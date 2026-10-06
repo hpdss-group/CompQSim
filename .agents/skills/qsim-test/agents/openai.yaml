@@ -1,0 +1,4 @@
+interface:
+  display_name: "CompQSim 测试"
+  short_description: "按改动选择并执行量子模拟器测试，验证数值、压缩写回与设备路径"
+  default_prompt: "使用 $qsim-test 为本次 CompQSim 改动补充并运行必要测试，报告实际证据与验证缺口。"

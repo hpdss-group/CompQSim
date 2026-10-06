@@ -1,3 +1,17 @@
 # Python bytecode caches
 __pycache__/
 *.py[cod]
+
+# Build directories and CMake artifacts
+build/
+compile_commands.json
+CMakeUserPresets.json
+CMakeUserPresets.json.local
+
+# Editor / tool caches
+.cache/
+.vscode/
+.idea/
+
+# development documentation
+dev-doc/

@@ -1,0 +1,137 @@
+cmake_minimum_required(VERSION 3.21)
+
+project(compqsim
+  VERSION 0.1.0
+  DESCRIPTION "CompQSim - a compression-centric quantum circuit simulator"
+  LANGUAGES CXX)
+
+option(COMPQSIM_BUILD_HIP "Build the optional HIP backend (requires Hygon DTK)" OFF)
+option(COMPQSIM_WITH_TESTS "Build tests" ON)
+option(COMPQSIM_WITH_EXAMPLES "Build examples" ON)
+
+enable_testing()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(COMPQSIM_BUILD_HIP)
+  set(CMAKE_HIP_STANDARD 17)
+  set(CMAKE_HIP_STANDARD_REQUIRED ON)
+  enable_language(HIP)
+endif()
+
+# ---------------------------------------------------------------------------
+# Generated version header (<compqsim/version.hpp> lands in the build tree).
+configure_file(
+  include/compqsim/version.hpp.in
+  ${CMAKE_CURRENT_BINARY_DIR}/include/compqsim/version.hpp
+  @ONLY)
+
+# ---------------------------------------------------------------------------
+# Core library: pure C++17, no HIP / MPI / compression-library dependency.
+add_library(compqsim
+  src/backend/backend_info.cpp
+  src/backend/cpu/executor.cpp
+  src/compression/codec.cpp
+  src/core/options.cpp
+  src/frontend/circuit_builder.cpp
+  src/planner/planner.cpp
+  src/runtime/runtime.cpp
+  src/runtime/simulator.cpp)
+add_library(compqsim::compqsim ALIAS compqsim)
+target_compile_features(compqsim PUBLIC cxx_std_17)
+target_include_directories(compqsim
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>)
+target_compile_definitions(compqsim PRIVATE COMPQSIM_HAS_HIP=$<BOOL:${COMPQSIM_BUILD_HIP}>)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(compqsim PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# ---------------------------------------------------------------------------
+# Optional HIP backend. HIP headers never leave src/backend/hip and tests/hip;
+# everything the rest of the project sees stays HIP-type-free.
+if(COMPQSIM_BUILD_HIP)
+  # Runtime link interface. Prefer the DTK CMake package; fall back to an
+  # explicit library lookup so consumers of compqsim_hip link the HIP runtime.
+  find_package(hip CONFIG QUIET
+    PATHS ${HIP_PATH} $ENV{HIP_PATH} ${ROCM_PATH} $ENV{ROCM_PATH}
+    PATH_SUFFIXES lib/cmake/hip)
+  if(TARGET hip::host)
+    add_library(compqsim_hip_runtime INTERFACE)
+    target_link_libraries(compqsim_hip_runtime INTERFACE hip::host)
+  else()
+    find_library(COMPQSIM_HIP_RUNTIME_LIB
+      NAMES amdhip64 galaxyhip
+      PATHS ${HIP_PATH} $ENV{HIP_PATH} ${ROCM_PATH} $ENV{ROCM_PATH}
+      PATH_SUFFIXES hip/lib lib
+      NO_DEFAULT_PATH)
+    if(NOT COMPQSIM_HIP_RUNTIME_LIB)
+      message(FATAL_ERROR
+        "compqsim: HIP runtime library not found; set HIP_PATH/ROCM_PATH "
+        "(e.g. /opt/dtk-26.04 and /opt/dtk-26.04/hip) via CMakeUserPresets.json")
+    endif()
+    add_library(compqsim_hip_runtime INTERFACE)
+    target_link_libraries(compqsim_hip_runtime INTERFACE ${COMPQSIM_HIP_RUNTIME_LIB})
+  endif()
+
+  add_library(compqsim_hip
+    src/backend/hip/hip_backend.hip
+    src/backend/hip/hip_smoke.hip)
+  target_link_libraries(compqsim_hip
+    PUBLIC compqsim::compqsim compqsim_hip_runtime)
+  if(CMAKE_HIP_COMPILER_ID MATCHES "Clang")
+    target_compile_options(compqsim_hip PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# CLI (thin entry; no simulation logic of its own).
+add_executable(compqsim_cli apps/compqsim_cli.cpp)
+target_link_libraries(compqsim_cli PRIVATE compqsim::compqsim)
+if(COMPQSIM_BUILD_HIP)
+  target_link_libraries(compqsim_cli PRIVATE compqsim_hip)
+endif()
+
+# ---------------------------------------------------------------------------
+# Examples: programmatic use of the public API. Run in ctest (exit code 0).
+if(COMPQSIM_WITH_EXAMPLES)
+  foreach(example IN ITEMS bell ghz)
+    add_executable(example_${example} examples/cpp/${example}.cpp)
+    target_link_libraries(example_${example} PRIVATE compqsim::compqsim)
+    add_test(NAME example_${example} COMMAND example_${example})
+  endforeach()
+endif()
+
+# ---------------------------------------------------------------------------
+# Build-time check: every public header compiles standalone (one TU each).
+add_library(compqsim_public_headers STATIC
+  tests/headers/circuit.tu.cpp
+  tests/headers/circuit_builder.tu.cpp
+  tests/headers/options.tu.cpp
+  tests/headers/result.tu.cpp
+  tests/headers/simulator.tu.cpp
+  tests/headers/version.tu.cpp)
+target_link_libraries(compqsim_public_headers PUBLIC compqsim::compqsim)
+
+# ---------------------------------------------------------------------------
+# Tests.
+if(COMPQSIM_WITH_TESTS)
+  include(cmake/dependencies.cmake)
+
+  add_executable(compqsim_tests
+    tests/unit/builder_tests.cpp
+    tests/unit/options_tests.cpp
+    tests/unit/simulate_tests.cpp)
+  target_link_libraries(compqsim_tests PRIVATE compqsim::compqsim Catch2::Catch2WithMain)
+  catch_discover_tests(compqsim_tests)
+
+  if(COMPQSIM_BUILD_HIP)
+    # Device smoke test: minimal kernel launch + readback verification.
+    add_executable(compqsim_hip_smoke_test tests/hip/hip_smoke_test.cpp)
+    target_link_libraries(compqsim_hip_smoke_test PRIVATE compqsim_hip)
+    add_test(NAME hip_smoke COMMAND compqsim_hip_smoke_test)
+  endif()
+endif()

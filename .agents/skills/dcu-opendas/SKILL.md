@@ -41,7 +41,7 @@ python3 <skill-root>/scripts/opendas.py "vllm" --offline  # 只用本地
 
 ## 使用边界
 
-`<skill-root>` 指复制后的 `skills/dcu-opendas` 绝对路径，或在该目录用 `python3 scripts/opendas.py`。
+`<skill-root>` 指本仓库 `.agents/skills/dcu-opendas` 的绝对路径，或在该目录用 `python3 scripts/opendas.py`。
 数据资源：[库列表](data/opendas_snapshot.json)、[snapshot 元数据](data/snapshot_meta.json)。
 ModelZoo/官方手册可从对应官网人工查询，本套不依赖未提供的 dcu-modelzoo 或个人记忆文件。
 README 正则抓到的 DTK 版本只是文本线索，可能是最低版本、镜像示例或历史要求；不代表经过兼容性验证。

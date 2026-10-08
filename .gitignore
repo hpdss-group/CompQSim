@@ -15,3 +15,6 @@ CMakeUserPresets.json.local
 
 # development documentation
 dev-doc/
+
+# Locally generated circuit corpora (regenerate via scripts/generate_mqt_corpus.sh)
+/corpus/

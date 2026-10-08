@@ -35,6 +35,9 @@ add_library(compqsim
   src/compression/codec.cpp
   src/core/options.cpp
   src/frontend/circuit_builder.cpp
+  src/frontend/circuit_dump.cpp
+  src/frontend/circuit_validation.cpp
+  src/frontend/qasm_parser.cpp
   src/planner/planner.cpp
   src/runtime/runtime.cpp
   src/runtime/simulator.cpp)
@@ -110,7 +113,9 @@ endif()
 add_library(compqsim_public_headers STATIC
   tests/headers/circuit.tu.cpp
   tests/headers/circuit_builder.tu.cpp
+  tests/headers/circuit_validation.tu.cpp
   tests/headers/options.tu.cpp
+  tests/headers/qasm.tu.cpp
   tests/headers/result.tu.cpp
   tests/headers/simulator.tu.cpp
   tests/headers/version.tu.cpp)
@@ -123,10 +128,32 @@ if(COMPQSIM_WITH_TESTS)
 
   add_executable(compqsim_tests
     tests/unit/builder_tests.cpp
+    tests/unit/circuit_validation_tests.cpp
     tests/unit/options_tests.cpp
+    tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp)
   target_link_libraries(compqsim_tests PRIVATE compqsim::compqsim Catch2::Catch2WithMain)
+  target_include_directories(compqsim_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_definitions(compqsim_tests PRIVATE
+    COMPQSIM_TESTS_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   catch_discover_tests(compqsim_tests)
+
+  add_test(NAME cli_frontend_tests
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/cli_tests.sh
+            $<TARGET_FILE:compqsim_cli> ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+
+  # 语料测试：与普通单元测试同样无条件注册；必需语料缺失时明确失败。
+  add_executable(compqsim_corpus_tests
+    tests/corpus/frontend_corpus_bmqsim.cpp
+    tests/corpus/frontend_corpus_mqt.cpp)
+  target_link_libraries(compqsim_corpus_tests PRIVATE compqsim::compqsim Catch2::Catch2WithMain)
+  target_include_directories(compqsim_corpus_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_definitions(compqsim_corpus_tests PRIVATE
+    COMPQSIM_TESTS_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+  # frontend_corpus_mqt 在 COMPQSIM_MQT_CORPUS_DIR 未设置时 SKIP；Catch2 对
+  # "全部跳过"默认返回退出码 4，此处放行为成功（仅限本目标；主测试目标
+  # 仍保持零收集/未匹配即失败）。测试收集数量由 ctest -N 核对。
+  catch_discover_tests(compqsim_corpus_tests EXTRA_ARGS --allow-running-no-tests)
 
   if(COMPQSIM_BUILD_HIP)
     # Device smoke test: minimal kernel launch + readback verification.

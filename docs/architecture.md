@@ -33,9 +33,9 @@ CompressedBlock（更新后的持久压缩态）
 
 | 目录 | 职责 | 第一阶段内容 | 扩展方向 |
 |---|---|---|---|
-| `include/compqsim/` | 公开接口 | Circuit/GateOp、CircuitBuilder、Options、SimulationResult 壳、simulate 声明 | 随第二阶段补全 Result 查询 |
+| `include/compqsim/` | 公开接口 | Circuit/GateOp/barrier/readout、CircuitBuilder（17 门）、validate_circuit、QASM 读取器、Options、SimulationResult 壳、simulate 声明 | 随第二阶段补全 Result 查询 |
 | `src/core/` | 共享类型（不依赖 HIP/MPI/压缩库） | types/block/working_set、Options::validate | 位映射与局部索引规则第二阶段在此定 |
-| `src/frontend/` | 产出统一 Circuit 的薄前端 | CircuitBuilder 实现 | QASM2 子集读取器（第二阶段） |
+| `src/frontend/` | 产出统一 Circuit 的薄前端 | CircuitBuilder、QASM2 子集读取器（qasm_parser）、共享追加/门目录/校验/dump 辅助 | 随真实输入需求扩展子集 |
 | `src/state/` | 压缩态组织与访问边界 | CompressedState 壳 | 初始化与块存取（第二阶段） |
 | `src/planner/` | Circuit → ExecutionPlan | plan() 入口 + Segment 初步形态 | 分段/融合/调度策略 |
 | `src/runtime/` | 执行流程与生命周期协调 | run() 入口、simulate() 占位 | 物化—计算—写回流程 |
@@ -56,7 +56,10 @@ CompressedBlock（更新后的持久压缩态）
 
 ## 关键类型关系
 
-- `Circuit`（公开）= 前端统一输出：`num_qubits + GateOp 序列`；Builder 与 QASM 读取器都产出它。
+- `Circuit`（公开）= 前端统一输出：`num_qubits + GateOp 序列`，附 `num_clbits`、
+  `global_phase`、`barriers`（按门序列位置 + 规范化作用位）与 `readout`
+  （有序赋值序列）；Builder 与 QASM 读取器都产出它，语义契约见
+  `docs/decisions/0001-frontend-circuit-contract.md`。
 - `CompressedBlock` = 块身份（BlockId）+ 编码标记（CodecTag）+ 载荷字节。
 - `CompressedState` = 压缩块组成的持久态（访问边界已声明）。
 - `WorkingSet` = 临时物化的稠密振幅 + 参与块身份，与持久压缩态分离。
@@ -72,8 +75,7 @@ CompressedBlock（更新后的持久压缩态）
 | 物化—计算—写回流程、内存 arena | `src/runtime/`、`src/memory/` |
 | host↔device 搬运 | `src/communication/` |
 | CPU/HIP 门计算 kernel | `src/backend/cpu/`、`src/backend/hip/` |
-| QASM2 子集读取器 | `src/frontend/` |
 | Result 概率/期望/振幅/统计 | `include/compqsim/result.hpp` 实现 |
-| 数值正确性体系（独立参考实现、金标） | `tests/` |
+| simulate 入口接入公共校验 | `src/runtime/simulator.cpp` |
 
 第二阶段允许依据真实执行需求修订内部类型与接口；修订须记入 `docs/decisions/`。

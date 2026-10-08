@@ -1,12 +1,19 @@
 // CompQSim 命令行入口（薄入口，不含模拟逻辑）。
 //
-// 第一阶段仅提供 --help / --version / --check-config；
-// --qasm 与内置电路运行在第二阶段提供。
+// 提供 --help / --version / --check-config 与前端电路检查：
+//   --qasm <file> --check-circuit   摘要与校验结果
+//   --qasm <file> --dump-circuit    摘要 + 规范门序列/barrier/读出映射
+// 退出码：0 成功；2 输入/语法/不支持功能/参数错误；1 意外内部失败。
 #include <cstdio>
+#include <exception>
 #include <string>
 
 #include "backend/backend_info.hpp"
+#include "compqsim/circuit.hpp"
+#include "compqsim/circuit_validation.hpp"
+#include "compqsim/qasm.hpp"
 #include "compqsim/version.hpp"
+#include "frontend/circuit_dump.hpp"
 
 namespace {
 
@@ -14,15 +21,15 @@ void print_help() {
   std::printf(
       "CompQSim %s - a compression-centric quantum circuit simulator\n"
       "\n"
-      "Usage: compqsim_cli [option]\n"
+      "Usage:\n"
+      "  compqsim_cli --qasm <file> --check-circuit\n"
+      "  compqsim_cli --qasm <file> --dump-circuit\n"
+      "  compqsim_cli --help | --version | --check-config\n"
       "\n"
-      "Options (stage 1):\n"
-      "  --help           Show this help\n"
-      "  --version        Show version\n"
-      "  --check-config   Show build info, compiled HIP support, and runtime devices\n"
-      "\n"
-      "Not yet available (stage 2): --qasm <file>, built-in circuit presets,\n"
-      "measurement/probability output.\n",
+      "Circuit inspection is front-end only: parse an OpenQASM 2 subset,\n"
+      "validate the circuit and print its canonical representation. No\n"
+      "simulation amplitudes or counts are produced (execution is a later\n"
+      "stage).\n",
       COMPQSIM_VERSION);
 }
 
@@ -44,6 +51,44 @@ void print_check_config() {
   }
 }
 
+bool run_sole_option(int argc, char** argv) {
+  const std::string option = argv[1];
+  if (argc != 2) {
+    std::fprintf(stderr, "compqsim_cli: '%s' does not take extra arguments\n", option.c_str());
+    return false;
+  }
+  if (option == "--help" || option == "-h") {
+    print_help();
+  } else if (option == "--version") {
+    print_version();
+  } else {
+    print_check_config();
+  }
+  return true;
+}
+
+int run_qasm(const std::string& path, const std::string& action) {
+  try {
+    const compqsim::Circuit circuit = compqsim::load_qasm2(path);
+    compqsim::validate_circuit(circuit);
+    std::printf("%s", compqsim::frontend::format_circuit_summary(circuit).c_str());
+    std::printf("validation: OK\n");
+    if (action == "--dump-circuit") {
+      std::printf("%s", compqsim::frontend::format_circuit_dump_detail(circuit).c_str());
+    }
+    return 0;
+  } catch (const compqsim::QasmError& error) {
+    std::fprintf(stderr, "compqsim_cli: %s\n", error.what());
+    return 2;
+  } catch (const std::invalid_argument& error) {
+    std::fprintf(stderr, "compqsim_cli: invalid circuit: %s\n", error.what());
+    return 2;
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "compqsim_cli: internal error: %s\n", error.what());
+    return 1;
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -51,22 +96,33 @@ int main(int argc, char** argv) {
     print_help();
     return 0;
   }
-  const std::string arg = argv[1];
-  if (arg == "--help" || arg == "-h") {
-    print_help();
-    return 0;
+  const std::string first = argv[1];
+  if (first == "--help" || first == "-h" || first == "--version" || first == "--check-config") {
+    return run_sole_option(argc, argv) ? 0 : 2;
   }
-  if (arg == "--version") {
-    print_version();
-    return 0;
+  if (first == "--check-circuit" || first == "--dump-circuit") {
+    std::fprintf(stderr, "compqsim_cli: '%s' requires a preceding --qasm <file>\n",
+                 first.c_str());
+    return 2;
   }
-  if (arg == "--check-config") {
-    print_check_config();
-    return 0;
+  if (first != "--qasm") {
+    std::fprintf(stderr, "compqsim_cli: unknown option '%s'\n", first.c_str());
+    return 2;
   }
-  std::fprintf(stderr,
-               "compqsim_cli: unknown option '%s' (stage 1 supports --help, --version, "
-               "--check-config)\n",
-               arg.c_str());
-  return 2;
+  if (argc != 4) {
+    std::fprintf(stderr,
+                 "compqsim_cli: --qasm requires exactly one file and one action "
+                 "(--check-circuit or --dump-circuit)\n");
+    return 2;
+  }
+  const std::string path = argv[2];
+  const std::string action = argv[3];
+  if (action != "--check-circuit" && action != "--dump-circuit") {
+    std::fprintf(stderr,
+                 "compqsim_cli: unknown action '%s' (expected --check-circuit or "
+                 "--dump-circuit)\n",
+                 action.c_str());
+    return 2;
+  }
+  return run_qasm(path, action);
 }

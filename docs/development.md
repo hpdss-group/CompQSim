@@ -106,8 +106,10 @@ scripts/run_checks.sh hip   # DTK 环境：dtk-hip-debug/release（含设备烟�
 scripts/check_deps.sh
 ```
 
-目录约定（沿用 cuda-quantum 风格）：`scripts/` 放不参与编译的驱动脚本；
-将来的编译型辅助程序（如 QASM 检查器）作为 CMake 目标放入 `utils/`，不与脚本混放。
+目录约定（沿用 cuda-quantum 风格）：`scripts/` 放不参与编译的工程驱动脚本
+（run_checks、check_deps）；具体工具放 `utils/`——语料生成工具
+（generate_mqt_corpus）已在此，将来的编译型辅助程序（如 QASM 检查器）
+作为 CMake 目标也放入 `utils/`，不与脚本混放。
 
 ## 工程检查清单（第一阶段）
 

@@ -138,16 +138,46 @@ inline void apply_reference_gate(std::vector<std::complex<double>>& amps, const 
 
 }  // namespace ref_detail
 
-// 返回电路的完整复振幅（末尾测量前、应用 global_phase 后）。
-// 尺寸防护是始终生效的检查：>8 qubit 在分配前抛 std::logic_error。
-inline std::vector<std::complex<double>> reference_statevector(const Circuit& circuit) {
-  if (circuit.num_qubits > 8) {
-    throw std::logic_error("reference_statevector: supports at most 8 qubits (got " +
-                           std::to_string(circuit.num_qubits) + ")");
+// 尺寸防护常量：单线程测试参考，P1 执行层交叉验证需要到 20 qubit；
+// 仍保持硬上限（分配前抛 std::logic_error），超出一律拒绝。
+inline constexpr unsigned kRefMaxQubits = 20;
+
+inline void ref_check_qubits(std::size_t num_qubits) {
+  if (num_qubits > kRefMaxQubits) {
+    throw std::logic_error("reference_statevector: supports at most " +
+                           std::to_string(kRefMaxQubits) + " qubits (got " +
+                           std::to_string(num_qubits) + ")");
   }
+}
+
+// 返回电路的完整复振幅（末尾测量前、应用 global_phase 后），自 |0...0> 起。
+inline std::vector<std::complex<double>> reference_statevector(const Circuit& circuit) {
+  ref_check_qubits(circuit.num_qubits);
   const std::size_t dim = std::size_t{1} << circuit.num_qubits;
   std::vector<std::complex<double>> amps(dim, std::complex<double>(0.0, 0.0));
   amps[0] = std::complex<double>(1.0, 0.0);
+  for (const GateOp& op : circuit.ops) {
+    ref_detail::apply_reference_gate(amps, op);
+  }
+  if (circuit.global_phase != 0.0) {
+    const std::complex<double> factor = std::polar(1.0, circuit.global_phase);
+    for (auto& amp : amps) {
+      amp *= factor;
+    }
+  }
+  return amps;
+}
+
+// 同上，但以调用方给定的初态出发（executor 测试用随机复初态做交叉验证；
+// 初态尺寸必须等于 2^num_qubits）。解释器数学与索引实现保持不变。
+inline std::vector<std::complex<double>> reference_statevector(
+    const Circuit& circuit, const std::vector<std::complex<double>>& initial) {
+  ref_check_qubits(circuit.num_qubits);
+  const std::size_t dim = std::size_t{1} << circuit.num_qubits;
+  if (initial.size() != dim) {
+    throw std::invalid_argument("reference_statevector: initial state size must equal 2^num_qubits");
+  }
+  std::vector<std::complex<double>> amps = initial;
   for (const GateOp& op : circuit.ops) {
     ref_detail::apply_reference_gate(amps, op);
   }

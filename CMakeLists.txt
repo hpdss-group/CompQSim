@@ -31,7 +31,7 @@ configure_file(
 # Core library: pure C++17, no HIP / MPI / compression-library dependency.
 add_library(compqsim
   src/backend/backend_info.cpp
-  src/backend/cpu/executor.cpp
+  src/backend/prepare_gates.cpp
   src/compression/codec.cpp
   src/core/options.cpp
   src/frontend/circuit_builder.cpp
@@ -81,6 +81,7 @@ if(COMPQSIM_BUILD_HIP)
   endif()
 
   add_library(compqsim_hip
+    src/backend/hip/executor.hip
     src/backend/hip/hip_backend.hip
     src/backend/hip/hip_smoke.hip)
   target_link_libraries(compqsim_hip
@@ -129,6 +130,7 @@ if(COMPQSIM_WITH_TESTS)
   add_executable(compqsim_tests
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
+    tests/unit/executor_prepare_tests.cpp
     tests/unit/options_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp)
@@ -160,5 +162,21 @@ if(COMPQSIM_WITH_TESTS)
     add_executable(compqsim_hip_smoke_test tests/hip/hip_smoke_test.cpp)
     target_link_libraries(compqsim_hip_smoke_test PRIVATE compqsim_hip)
     add_test(NAME hip_smoke COMMAND compqsim_hip_smoke_test)
+
+    # Dense executor numerical tests (Catch2; plain add_test, no build-time
+    # discovery — running the binary needs the device and DTK runtime libs).
+    add_executable(compqsim_hip_executor_tests
+      tests/hip/executor_corpus_hip.cpp
+      tests/hip/executor_hip_tests.cpp)
+    target_link_libraries(compqsim_hip_executor_tests
+      PRIVATE compqsim_hip Catch2::Catch2WithMain)
+    target_include_directories(compqsim_hip_executor_tests
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME hip_executor_tests COMMAND compqsim_hip_executor_tests)
+
+    # Gate-kernel benchmark (standalone; intentionally NOT a ctest entry —
+    # see benchmark/gate_kernel/README.md for the measurement protocol).
+    add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
+    target_link_libraries(compqsim_gate_bench PRIVATE compqsim_hip)
   endif()
 endif()

@@ -493,10 +493,10 @@ TEST_CASE("global phase is applied after gates", "[builder][semantic]") {
                            {C(0, 1) * inv, C(0, 1) * inv});
 }
 
-TEST_CASE("reference interpreter rejects circuits beyond 8 qubits", "[builder][semantic]") {
+TEST_CASE("reference interpreter rejects circuits beyond 20 qubits", "[builder][semantic]") {
   Circuit circuit;
-  circuit.num_qubits = 9;
+  circuit.num_qubits = 21;
   CHECK_THROWS_AS(reference_statevector(circuit), std::logic_error);
-  circuit.num_qubits = 8;
+  circuit.num_qubits = 20;
   REQUIRE_NOTHROW(reference_statevector(circuit));
 }

@@ -18,16 +18,17 @@ CompressedState ──┐      压缩块组织与访问（src/state/）
 WorkingSet ───────┘      临时计算数据，生命周期归 Runtime
    │  (Executor)
    ▼
-门计算（src/backend/cpu/、src/backend/hip/）
+门计算（src/backend/hip/；GPU-only 生产 + CPU-only 参考，见 ADR 0004）
    │  encode / write back
    ▼
 CompressedBlock（更新后的持久压缩态）
 ```
 
 第二阶段的 demo 验收主线：**给定电路 → 分段 → 工作集物化 → 门计算 → 编码写回 → 结果验证**。
-第一阶段所有执行入口（`simulate` / `planner::plan` / `runtime::run` / `compression::encode|decode` /
-`backend::apply_gates`）均已声明，调用即抛 `std::logic_error` 明确说明尚未实现，
-不返回空结果或伪造成功。
+其余未实现执行入口（`simulate` / `planner::plan` / `runtime::run` /
+`compression::encode|decode`）调用即抛 `std::logic_error` 明确说明尚未实现，
+不返回空结果或伪造成功；门计算边界已由 ADR 0004 的稠密 GPU 执行器契约替换
+（`prepare_gates` + HIP `apply_gates`，无生产级 CPU 执行路径）。
 
 ## 模块与职责
 
@@ -42,7 +43,7 @@ CompressedBlock（更新后的持久压缩态）
 | `src/compression/` | 编解码边界 | encode/decode 声明 | codec 表示与选择策略（首个 "raw"） |
 | `src/memory/` | 内存资源与放置 | 职责说明占位 | arena/pool、块驻留与迁移策略 |
 | `src/communication/` | 压缩块传输 | 职责说明占位 | host↔device 搬运；多卡/MPI 后续 |
-| `src/backend/` | 数值计算与设备能力 | executor 入口、backend_info 接口、CPU/HIP 占位 | CPU/HIP 门计算实现 |
+| `src/backend/` | 数值计算与设备能力 | prepare_gates 门预处理契约、backend_info 接口、HIP 门计算 kernel（GPU-only 生产；数值参考在 tests/support 独立解释器，见 ADR 0004） | M3 后按规模/位位置的分派与候选变体收编 |
 
 ## 依赖方向（由 scripts/check_deps.sh 守卫）
 
@@ -74,7 +75,7 @@ CompressedBlock（更新后的持久压缩态）
 | 状态初始化与块存取 | `src/state/` |
 | 物化—计算—写回流程、内存 arena | `src/runtime/`、`src/memory/` |
 | host↔device 搬运 | `src/communication/` |
-| CPU/HIP 门计算 kernel | `src/backend/cpu/`、`src/backend/hip/` |
+| GPU 门计算 kernel | `src/backend/hip/`（CPU 仅承担 Host 预处理 `prepare_gates` 与提交调度） |
 | Result 概率/期望/振幅/统计 | `include/compqsim/result.hpp` 实现 |
 | simulate 入口接入公共校验 | `src/runtime/simulator.cpp` |
 

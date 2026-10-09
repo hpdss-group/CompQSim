@@ -1,6 +1,7 @@
 // hipSZ 设备编解码实现(仅 COMPQSIM_WITH_HIPSZ=ON 编入)。
 #include "backend/hip/hipsz_codec.hpp"
 
+#include <cstddef>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -54,27 +55,37 @@ __global__ void maxabs_kernel(const double2* amps, std::uint64_t n, double* out_
 
 }  // namespace
 
-MaxAbsResult maxabs_scan(const void* amps_double2, std::uint64_t num_amps,
-                         hipStream_t stream) {
-  static double* out_max = nullptr;
-  static int* out_nonfinite = nullptr;
-  if (out_max == nullptr) {
-    hip_check(hipMalloc(&out_max, sizeof(double)), "hipMalloc(maxabs out)");
-    hip_check(hipMalloc(&out_nonfinite, sizeof(int)), "hipMalloc(maxabs nf)");
+MaxAbsScanner::MaxAbsScanner() {
+  // 一个 16B 设备块同时承载 double 输出与 int 标志:单次分配,失败即
+  // 抛出,无部分初始化需要回滚。
+  void* block = nullptr;
+  hip_check(hipMalloc(&block, sizeof(double) + sizeof(int)), "hipMalloc(maxabs out)");
+  out_max_ = static_cast<double*>(block);
+  out_nonfinite_ = reinterpret_cast<int*>(static_cast<std::byte*>(block) +
+                                         sizeof(double));
+}
+
+MaxAbsScanner::~MaxAbsScanner() {
+  if (out_max_ != nullptr) {
+    static_cast<void>(hipFree(out_max_));
   }
+}
+
+MaxAbsResult MaxAbsScanner::scan(const void* amps_double2, std::uint64_t num_amps,
+                                 hipStream_t stream) {
   hipLaunchKernelGGL(maxabs_kernel, dim3(1), dim3(kReduceThreads), 0, stream,
-                     static_cast<const double2*>(amps_double2), num_amps, out_max,
-                     out_nonfinite);
+                     static_cast<const double2*>(amps_double2), num_amps, out_max_,
+                     out_nonfinite_);
   const hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
     throw std::runtime_error(std::string("compqsim: HIP maxabs kernel launch failed: ") +
                              hipGetErrorString(err));
   }
   MaxAbsResult result;
-  hip_check(hipMemcpyAsync(&result.max_abs, out_max, sizeof(double),
+  hip_check(hipMemcpyAsync(&result.max_abs, out_max_, sizeof(double),
                            hipMemcpyDeviceToHost, stream),
             "hipMemcpyAsync(maxabs)");
-  hip_check(hipMemcpyAsync(&result.nonfinite, out_nonfinite, sizeof(int),
+  hip_check(hipMemcpyAsync(&result.nonfinite, out_nonfinite_, sizeof(int),
                            hipMemcpyDeviceToHost, stream),
             "hipMemcpyAsync(maxabs nf)");
   hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(maxabs)");
@@ -97,6 +108,9 @@ void hipsz_compress(const void* ws_slot_double2, unsigned char* out_dev,
   hipSZ_compress_plain_f64(
       const_cast<double*>(static_cast<const double*>(ws_slot_double2)), out_dev, nb_ele,
       cmp_size, error_bound, stream);
+  // 库入口返回 void:启动类失败只能经 per-thread 错误位捕获(异步运行
+  // 错误随后续流同步 surfaced)。
+  hip_check(hipGetLastError(), "hipSZ compress");
 }
 
 void hipsz_decompress(void* ws_slot_double2, const unsigned char* in_dev,
@@ -105,6 +119,7 @@ void hipsz_decompress(void* ws_slot_double2, const unsigned char* in_dev,
   hipSZ_decompress_plain_f64(static_cast<double*>(ws_slot_double2),
                              const_cast<unsigned char*>(in_dev), nb_ele, cmp_size,
                              error_bound, stream);
+  hip_check(hipGetLastError(), "hipSZ decompress");
 }
 
 }  // namespace compqsim::backend::hip

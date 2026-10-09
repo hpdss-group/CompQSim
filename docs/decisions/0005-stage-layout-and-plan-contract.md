@@ -39,7 +39,8 @@
 - **生成期**(`validate_plan_against_circuit`,持 Circuit):非 I 门恰被
   一个模板覆盖、映射与 CX 角色正确、select ⊆ condition、Gate 效果
   覆盖非 select 触位(条件模板的 Gate 效果必须是降级 X/Z 形态)、
-  barrier 引用完整。
+  barrier 引用完整(空计划——电路无非 I 门——除外:其 barrier 无执行
+  语义,计划不引用)。
 - **执行前**(`validate_plan_for_execute`,无需 Circuit):结构保序、
   select 位为 Outer、效果位号 ∈ 工作集、容量、布局一致。
 

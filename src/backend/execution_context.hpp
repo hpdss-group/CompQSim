@@ -52,7 +52,9 @@ class ExecutionContext {
                             const compression::CodecParams& requested,
                             compression::BlockMeta& out_meta,
                             std::uint64_t& out_len) = 0;
-  // 下载槽位 rank 的编码载荷(cap ≥ 该块编码容量上界)。
+  // 下载槽位 rank 的编码载荷(cap ≥ 该块编码容量上界)。必须紧跟同
+  // rank 的 encode_block 调用:下载源(工作集槽位 = raw 回退/恒等;
+  // 设备编码缓冲 = hipSZ)与实际长度由该次 encode 的产物决定。
   virtual void download_block(std::uint64_t rank, std::uint32_t block_qubits,
                               std::byte* payload, std::uint64_t cap) = 0;
   // 从工作集起始处读取字节(查询侧单块解码用)。

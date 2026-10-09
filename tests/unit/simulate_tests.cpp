@@ -33,6 +33,19 @@ TEST_CASE("simulate produces the bell state end to end", "[simulate]") {
   CHECK(std::abs(result.probability(0) - 0.5) < 1e-12);
 }
 
+TEST_CASE("simulate runs identity-only circuits with barriers", "[simulate]") {
+  // 全 I 门 + barrier 是合法输入:空计划 + barrier 无执行语义,
+  // 端到端保持 |0..0> 而非报错。
+  const auto circuit = CircuitBuilder(2).id(0).barrier({0, 1}).id(1).build();
+  const Options options;
+  auto result = compqsim::simulate(circuit, options);
+
+  CHECK(result.num_qubits() == 2);
+  CHECK(std::abs(result.amplitude(0) - 1.0) < 1e-12);
+  CHECK(std::abs(result.amplitude(3)) < 1e-12);
+  CHECK(std::abs(result.norm() - 1.0) < 1e-12);
+}
+
 #else
 
 TEST_CASE("simulate reports the missing hip backend", "[simulate]") {

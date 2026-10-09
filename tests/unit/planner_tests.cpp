@@ -253,6 +253,15 @@ TEST_CASE("planner handles identity-only and empty circuits", "[planner]") {
   const Circuit empty = CircuitBuilder(2).build();
   const ExecutionPlan p2 = plan(empty, opts);
   CHECK(p2.stages.empty());
+
+  // 空 stages 上的 barrier 无执行语义:接受而非拒绝(计划不引用;曾把
+  // 这种合法输入误报为 internal 错误)。
+  const Circuit only_i_with_barriers =
+      CircuitBuilder(3).id(0).barrier({0, 1}).id(1).barrier({0, 2}).build();
+  CHECK(plan(only_i_with_barriers, opts).stages.empty());
+
+  const Circuit empty_with_barrier = CircuitBuilder(2).barrier({0, 1}).build();
+  CHECK(plan(empty_with_barrier, opts).stages.empty());
 }
 
 namespace {

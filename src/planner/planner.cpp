@@ -290,20 +290,24 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options) {
 
   // barrier 分配:位置 p(= before_op_index)分给唯一满足 first < p <= last
   // 的 Stage;p == 0 归第一个 Stage。每条 barrier 恰被引用一次。
-  for (std::size_t bi = 0; bi < circuit.barriers.size(); ++bi) {
-    const std::size_t p = circuit.barriers[bi].before_op_index;
-    bool assigned = false;
-    for (std::size_t si = 0; si < stages.size(); ++si) {
-      if ((p > stages[si].first_op && p <= stages[si].last_op) ||
-          (p == 0 && si == 0)) {
-        stages[si].barrier_ids.push_back(bi);
-        assigned = true;
-        break;
+  // 空 stages(电路无非 I 门)时 barrier 无执行语义,不分配(validate
+  // 对空计划同样放行)。
+  if (!stages.empty()) {
+    for (std::size_t bi = 0; bi < circuit.barriers.size(); ++bi) {
+      const std::size_t p = circuit.barriers[bi].before_op_index;
+      bool assigned = false;
+      for (std::size_t si = 0; si < stages.size(); ++si) {
+        if ((p > stages[si].first_op && p <= stages[si].last_op) ||
+            (p == 0 && si == 0)) {
+          stages[si].barrier_ids.push_back(bi);
+          assigned = true;
+          break;
+        }
       }
-    }
-    if (!assigned) {
-      throw_invalid("internal: barrier " + std::to_string(bi) +
-                    " could not be assigned to any stage");
+      if (!assigned) {
+        throw_invalid("internal: barrier " + std::to_string(bi) +
+                      " could not be assigned to any stage");
+      }
     }
   }
 
@@ -502,7 +506,8 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
     }
   }
 
-  // 4) barrier 引用完整且不重复。
+  // 4) barrier 引用完整且不重复(空计划:电路无非 I 门,barrier 全部
+  //    无执行语义,不作引用完整性要求)。
   std::set<std::size_t> barriers_seen;
   for (const Stage& st : plan.stages) {
     for (std::size_t i = 0; i < st.barrier_ids.size(); ++i) {
@@ -518,7 +523,8 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
       }
     }
   }
-  if (barriers_seen.size() != circuit.barriers.size()) {
+  if (!plan.stages.empty() &&
+      barriers_seen.size() != circuit.barriers.size()) {
     throw_invalid("plan does not reference every circuit barrier");
   }
 }

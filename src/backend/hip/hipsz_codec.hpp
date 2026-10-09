@@ -13,13 +13,29 @@
 
 namespace compqsim::backend::hip {
 
-// 设备端 max-|x| 归约;同时检测非有限值(不忽略 NaN)。
+// 设备端 max-|x| 归约结果;非有限值走独立标志位(fmax 忽略 NaN)。
 struct MaxAbsResult {
   double max_abs = 0.0;
   bool nonfinite = false;
 };
-MaxAbsResult maxabs_scan(const void* amps_double2, std::uint64_t num_amps,
-                         hipStream_t stream);
+
+// 每实例独占归约输出缓冲的扫描器。不用共享 static 设备指针:并发
+// 上下文会互相覆盖,多设备下缓冲挂在错误的设备上;由唯一所有者
+// (ExecutionContext)持有,首个 hipSZ 编码前延迟创建。
+class MaxAbsScanner {
+ public:
+  MaxAbsScanner();   // 当前设备上分配归约输出块(16B)
+  ~MaxAbsScanner();  // 释放
+  MaxAbsScanner(const MaxAbsScanner&) = delete;
+  MaxAbsScanner& operator=(const MaxAbsScanner&) = delete;
+
+  MaxAbsResult scan(const void* amps_double2, std::uint64_t num_amps,
+                    hipStream_t stream);
+
+ private:
+  double* out_max_ = nullptr;        // 16B 设备块前 8 字节
+  int* out_nonfinite_ = nullptr;     // 同块后 4 字节
+};
 
 // 量化安全守护:量化值与差分/绝对值保守界带 4 倍余量 < INT_MAX。
 bool hipsz_quantization_safe(double max_abs, double error_bound);

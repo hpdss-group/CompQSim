@@ -163,14 +163,13 @@ double SimulationResult::norm() {
   }
   const StateLayout& layout = impl_->state.layout();
   double sum = 0.0;
+  // 流式:直接逐块解码,不经也不触碰单块缓存。
   for (BlockId id = 0; id < layout.num_blocks(); ++id) {
-    impl_->cached_block = ~BlockId{0};  // 流式:不复用上块缓存
     for (const Amplitude amp : decode_block(impl_->state.read_block(id), layout,
                                             impl_->options, impl_->query_context)) {
       sum += std::norm(amp);
     }
   }
-  impl_->cached_block = ~BlockId{0};
   return std::sqrt(sum);
 }
 
@@ -194,13 +193,13 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   const std::uint64_t block_count = layout.num_blocks();
 
   double sum = 0.0;
+  // 流式:直接逐块解码,不经也不触碰单块缓存。
   for (BlockId id = 0; id < block_count; ++id) {
-    // 块内低位变化、高位恒定:块基址贡献固定符号因子。
+    // 块内低位变化、高位恒定:块基址(id<<b 低 b 位恒 0,mask & base
+    // 天然只剩高位)贡献固定符号因子。
     const std::uint64_t base = id << b;
-    const bool high_parity_odd =
-        __builtin_parityll(mask & base & ~((std::uint64_t{1} << b) - 1)) != 0;
+    const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
     const double block_sign = high_parity_odd ? -1.0 : 1.0;
-    impl_->cached_block = ~BlockId{0};
     const std::vector<Amplitude> amps =
         decode_block(impl_->state.read_block(id), layout, impl_->options,
                      impl_->query_context);
@@ -210,7 +209,6 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
       sum += factor * std::norm(amps[j]);
     }
   }
-  impl_->cached_block = ~BlockId{0};
   return sum;
 }
 

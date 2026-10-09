@@ -252,9 +252,8 @@ class HipExecutionContext : public ExecutionContext {
       dst = slot_ptr(rank);  // 恒等解码:上传直达工作集槽位
     } else if (meta.codec == compression::kCodecHipSZ) {
 #if COMPQSIM_HIPSZ
-      ensure_encoded_io(std::max<std::uint64_t>(len, compression::max_encoded_bytes(
-                                                         compression::kCodecHipSZ,
-                                                         plan_layout_block_qubits())));
+      ensure_encoded_io(std::max<std::uint64_t>(
+          len, compression::max_encoded_bytes(compression::kCodecHipSZ, layout_b_)));
       dst = encoded_io_;
 #else
       throw std::runtime_error("compqsim: codec \"" + meta.codec +
@@ -284,12 +283,12 @@ class HipExecutionContext : public ExecutionContext {
     const auto t0 = std::chrono::steady_clock::now();
     ensure_device_window();
     void* slot = slot_ptr(rank);
-    const std::size_t nb_ele =
-        static_cast<std::size_t>(meta.amplitude_count) * 2;  // 交错 re/im
-    // 清零契约:rate-0 块不解码写入,输出必须先 memset 0。
-    hip_check(hipMemsetAsync(slot, 0,
-                             static_cast<std::size_t>(meta.amplitude_count) * 16, stream_),
-              "hipMemsetAsync(decode zero)");
+      const std::size_t nb_ele =
+          static_cast<std::size_t>(meta.amplitude_count) * 2;  // 交错 re/im
+      // 清零契约:rate-0 块不解码写入,输出必须先 memset 0。
+      hip_check(hipMemsetAsync(slot, 0,
+                               static_cast<std::size_t>(meta.amplitude_count) * 16, stream_),
+                "hipMemsetAsync(decode zero)");
     backend::hip::hipsz_decompress(slot, static_cast<const unsigned char*>(encoded_io_),
                                    nb_ele, meta.payload_len, params->error_bound,
                                    stream_);
@@ -346,8 +345,13 @@ class HipExecutionContext : public ExecutionContext {
                                                        block_qubits));
       void* slot = slot_ptr(rank);
 
+      // 扫描器延迟创建:Raw 编码路径不分配;归约输出缓冲为实例私有
+      // (不共享 static,多上下文/多设备并发安全)。
+      if (!maxabs_) {
+        maxabs_ = std::make_unique<backend::hip::MaxAbsScanner>();
+      }
       const backend::hip::MaxAbsResult scan =
-          backend::hip::maxabs_scan(slot, block_amps, stream_);
+          maxabs_->scan(slot, block_amps, stream_);
       if (scan.nonfinite) {
         // 非有限振幅:模拟失败,不是 Raw 回退。
         throw std::runtime_error(
@@ -446,8 +450,6 @@ class HipExecutionContext : public ExecutionContext {
   RunStats& stats() override { return stats_; }
 
  private:
-  std::uint32_t plan_layout_block_qubits() const { return layout_b_; }
-
   void finish_raw(compression::BlockMeta& out_meta, std::uint64_t& out_len,
                   std::uint32_t block_qubits) {
     out_meta.codec = compression::kCodecRaw;
@@ -507,6 +509,9 @@ class HipExecutionContext : public ExecutionContext {
   double host_submit_ms = 0.0;
   bool device_window_open_ = false;
 
+#if COMPQSIM_HIPSZ
+  std::unique_ptr<backend::hip::MaxAbsScanner> maxabs_;
+#endif
   hipStream_t stream_ = nullptr;
   void* workspace_ = nullptr;
   void* encoded_io_ = nullptr;

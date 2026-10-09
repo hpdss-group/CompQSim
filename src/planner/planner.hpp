@@ -30,7 +30,8 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits);
 // Outer 条件位(select),两遍构建——先定最终 Inner,再按它整体局部化
 // (后续 mixing 位会使更早的条件模板失效,不得边生成边回补)。
 // I 门跳过;单门 mixing 需求超容量抛 std::invalid_argument(先于任何
-// 资源分配);barrier 只记录引用,不触发切分。
+// 资源分配);barrier 只记录引用,不触发切分(空计划——电路无非 I 门
+// ——时 barrier 无执行语义,不引用)。
 // 返回前运行 validate_plan_against_circuit。
 ExecutionPlan plan(const Circuit& circuit, const Options& options);
 

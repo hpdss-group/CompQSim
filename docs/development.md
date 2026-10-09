@@ -91,16 +91,26 @@ ctest --preset cpu-release
   （DTK 的 hip-lang CMake 包依赖 ROCM_PATH 展开运行库路径）。
 - 运行 HIP 程序需要 `LD_LIBRARY_PATH` 含 `/opt/dtk-26.04/hip/lib`（测试预设已带）。
 
-探针记录见 [decisions/0002-build-and-optional-hip.md](decisions/0002-build-and-optional-hip.md)。
+（早期"构建与可选 HIP"探针的编号 0002/0003 从未成文——悬空引用；相关
+事实已并入本节与 [decisions/0004-dense-gpu-executor-contract.md](decisions/0004-dense-gpu-executor-contract.md)。）
 
 ## 一键检查
 
 ```bash
 scripts/run_checks.sh cpu   # 任意环境：依赖守卫 + cpu-debug/cpu-release 配置构建测试
-scripts/run_checks.sh hip   # DTK 环境：dtk-hip-debug/release（含设备烟雾测试，必须通过）
+scripts/run_checks.sh hip   # DTK 环境：三轮 —— dtk-hip-debug / dtk-hip-release
+                            # （COMPQSIM_WITH_HIPSZ=OFF，可选依赖隔离证明）
+                            # + dtk-hip-release-hipsz（ON：hipSZ 适配与契约测试），
+                            # 均含设备烟雾测试，必须通过
 ```
 
-依赖方向守卫（HIP 头只允许出现在 `src/backend/hip` 与 `tests/hip`）：
+hipSZ preset（`dtk-hip-release-hipsz`，本地 `CMakeUserPresets.json`，不提交）
+设 `COMPQSIM_WITH_HIPSZ=ON`；选项默认 OFF，绝不做目录探测自动开启，
+可用 `-DHIPSZ_ROOT=` 覆盖 vendored 安装路径（默认
+`third-party/hipSZ/install`）。
+
+依赖方向守卫（HIP 头只允许出现在 `src/backend/hip` 与 `tests/hip`；
+hipSZ 头只允许出现在 `src/backend/hip` 与 `tests/hip`）：
 
 ```bash
 scripts/check_deps.sh
@@ -111,7 +121,18 @@ scripts/check_deps.sh
 （generate_mqt_corpus）已在此，将来的编译型辅助程序（如 QASM 检查器）
 作为 CMake 目标也放入 `utils/`，不与脚本混放。
 
-## 工程检查清单（第一阶段）
+## 工程检查清单（第二阶段）
+
+- 公开头文件独立包含：构建期目标 `compqsim_public_headers`。
+- 单元测试（Catch2）：Builder/QASM/校验、Options、布局与计划、门语义、
+  两层验证、状态容器与编码格式。
+- HIP：烟雾、稠密执行器矩阵、块组 Runtime（Raw/hipSZ、D4 条件执行）、
+  公共头 simulate 端到端（链接验收）、MQT 49 金值（`COMPQSIM_MQT_CORPUS_DIR`）、
+  hipSZ 契约测试（仅 WITH_HIPSZ=ON）。
+- 基准：`benchmark/gate_kernel`（单门）与 `benchmark/blocked_sim`
+  （四组对照 + 三时间；均为独立可执行，不注册 ctest）。
+
+### 第一阶段遗留项（已被上面取代）
 
 - 公开头文件独立包含：构建期目标 `compqsim_public_headers`（每个公开头一个 TU，构建即验证）。
 - 单元测试（Catch2）：Builder 记录与校验、Options 正反用例、`simulate` 未实现报错。

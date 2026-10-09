@@ -1,0 +1,4 @@
+# hipSZ determinism verdict (14 cross-process cases, det probe ok=42 fail=0)
+cross_process_mismatch_count=0
+verdict=deterministic
+# verdict=deterministic => hipSZ byte-identical additional check ENABLED downstream

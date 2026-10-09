@@ -102,6 +102,9 @@ scripts/run_checks.sh hip   # DTK 环境：三轮 —— dtk-hip-debug / dtk-hip
                             # （COMPQSIM_WITH_HIPSZ=OFF，可选依赖隔离证明）
                             # + dtk-hip-release-hipsz（ON：hipSZ 适配与契约测试），
                             # 均含设备烟雾测试，必须通过
+scripts/run_checks.sh mpi   # DTK+MPI 环境：cpu-debug-mpi + dtk-hip-release-mpi +
+                            # dtk-hip-release-mpi-hipsz，含 np=1/2 冒烟（ADR 0008）
+scripts/run_dist_checks.sh  # np=8 全量（强制分片矩阵、金值、故障注入等）
 ```
 
 hipSZ preset（`dtk-hip-release-hipsz`，本地 `CMakeUserPresets.json`，不提交）
@@ -109,8 +112,49 @@ hipSZ preset（`dtk-hip-release-hipsz`，本地 `CMakeUserPresets.json`，不提
 可用 `-DHIPSZ_ROOT=` 覆盖 vendored 安装路径（默认
 `third-party/hipSZ/install`）。
 
+## MPI（分布式执行）配置
+
+分布式执行（ADR 0008）经 `COMPQSIM_WITH_MPI`（默认 OFF）开启，需要
+OpenMPI（本机验证基于 OpenMPI 5.0.3，`/opt/mpi`，`mpicc` 在 PATH）。
+新增 preset（本地 `CMakeUserPresets.json`，不提交）：`cpu-debug-mpi`、
+`dtk-hip-release-mpi`（hipSZ OFF）、`dtk-hip-release-mpi-hipsz`
+（**唯一开启 hipSZ 的 MPI preset**，继承 `dtk-hip-release-hipsz` 再设
+`COMPQSIM_WITH_MPI=ON`）。
+
+### 四配置构建矩阵
+
+| 配置 | 能力 | 测试注册 |
+|---|---|---|
+| CPU / MPI OFF | 前端+规划+纯逻辑 | `compqsim_tests`、corpus、cli（现状） |
+| CPU / MPI ON | + 通信层（wire/session/交换/回环 + FakeExecutor 端到端） | + `compqsim_mpi_tests`（np∈{1,2,3,5}，wrapper 启动） |
+| HIP / MPI OFF | + kernel/上下文级（不调 `simulate()`） | hip_smoke、executor 级、hipsz_contract（现状） |
+| HIP / MPI ON | 唯一执行路径（`simulate()` 集体） | simulate 级全部、dist 测试、examples、blocked_sim |
+
+stub 与真实 `simulate()` 实现编译期互斥（条件源选择）。既有测试迁移表：
+
+| 测试 | 处置 |
+|---|---|
+| unit/simulate_tests | 留 CPU/MPI OFF，stub 消息断言更新 |
+| unit/options_tests | device_id 默认与校验断言更新 |
+| unit/state_tests | 保留 + 增分片语义（R=1 等价） |
+| hip/hip_smoke、executor_hip_tests、executor_corpus_hip、hipsz_contract | 不动（HIP/MPI OFF） |
+| hip/d4_executor_tests（实调 simulate()） | 迁 HIP/MPI ON（session main） |
+| hip/runtime_raw_tests（直调旧 runtime 接口） | 改写为 execute_group/window_driver 调用，oracle 不变，迁 HIP/MPI ON |
+| hip/simulate_public_tests、simulate_corpus_hip | 迁 HIP/MPI ON |
+| hip/hipsz_runtime_tests | 迁 HIP+MPI+hipSZ preset |
+| examples bell/ghz、blocked_sim | 注册/构建移入 MPI ON 配置 |
+
+### R=1 冻结基线
+
+`tests/data/baseline/`：stage-2（commit `7c5ffdc`）的 R=1 逐块摘要清单
+（raw 42 例 + cc_n24 拒绝定位；hipSZ 42 例）与 hipSZ 确定性结论
+（verdict=deterministic ⇒ 字节级附加检查启用）。判据一次性固定：
+数值误差预算必过；字节一致 raw 强制、hipSZ 为附加检查；失败后不调整
+判据。再生成工具 `exp/baseline_dump.cpp`（临时，不入库）。
+
 依赖方向守卫（HIP 头只允许出现在 `src/backend/hip` 与 `tests/hip`；
-hipSZ 头只允许出现在 `src/backend/hip` 与 `tests/hip`）：
+hipSZ 头只允许出现在 `src/backend/hip` 与 `tests/hip`；
+**MPI 头只允许出现在 `src/communication/` 与 `tests/mpi/**`**）：
 
 ```bash
 scripts/check_deps.sh

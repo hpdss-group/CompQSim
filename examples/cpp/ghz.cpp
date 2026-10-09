@@ -1,11 +1,20 @@
-// 示例：程序化构造 4-qubit GHZ 电路并打印记录的操作。
-// 第一阶段只构造与展示 Circuit，不执行量子计算（simulate 尚未实现）。
+// 示例:程序化构造 4-qubit GHZ 电路,经分布式执行引擎(ADR 0008)模拟
+// 并查询 Pauli-Z 期望与振幅。simulate() 为 SPMD 集体调用 —— main 先初始
+// 化执行会话;不经 mpirun 直接运行 = singleton(np=1)。
+#include <cmath>
 #include <cstdio>
 
 #include "compqsim/circuit_builder.hpp"
+#include "compqsim/execution_session.hpp"
 #include "compqsim/options.hpp"
+#include "compqsim/simulator.hpp"
 
-int main() {
+int main(int argc, char** argv) {
+  int& argc_ref = argc;
+  char**& argv_ref = argv;
+  const compqsim::ExecutionSessionInfo info =
+      compqsim::initialize_execution_session(argc_ref, argv_ref);
+
   compqsim::CircuitBuilder builder(4);
   builder.h(0);
   for (std::uint32_t q = 0; q + 1 < 4; ++q) {
@@ -13,16 +22,17 @@ int main() {
   }
   const compqsim::Circuit circuit = builder.build();
 
-  std::printf("ghz circuit: %zu qubits, %zu ops\n", circuit.num_qubits, circuit.ops.size());
-  for (const auto& op : circuit.ops) {
-    std::printf("  op on %zu qubit(s)\n", op.qubits.size());
-  }
-
-  compqsim::Options options;  // defaults: raw codec, device 0
-  options.device_id = 0;
+  compqsim::Options options;
   options.validate();
-  std::printf("options: codec=%s device_id=%d (validated)\n", options.codec.c_str(),
-              options.device_id);
-  std::printf("note: simulate() is not implemented in stage 1; circuit is recorded only\n");
+  auto result = compqsim::simulate(circuit, options);
+
+  if (info.rank == 0) {
+    std::printf("ghz state: |0000> = %.6f |1111> = %.6f (norm %.6f)\n",
+                result.amplitude(0).real(), result.amplitude(15).real(), result.norm());
+    // GHZ 的 ZZ 串期望 = 1(两支路同号)。
+    std::printf("<Z0Z1> = %.6f  <Z0Z3> = %.6f\n",
+                result.z_expectation({0, 1}), result.z_expectation({0, 3}));
+  }
+  compqsim::finalize_execution_session();
   return 0;
 }

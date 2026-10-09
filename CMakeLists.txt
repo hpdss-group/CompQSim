@@ -178,13 +178,19 @@ target_link_libraries(compqsim_cli PRIVATE compqsim::compqsim)
 if(COMPQSIM_BUILD_HIP)
   target_link_libraries(compqsim_cli PRIVATE compqsim_hip)
 endif()
+if(COMPQSIM_WITH_MPI)
+  target_link_libraries(compqsim_cli PRIVATE compqsim_dist)
+  target_compile_definitions(compqsim_cli PRIVATE COMPQSIM_CLI_HAS_DIST=1)
+endif()
 
 # ---------------------------------------------------------------------------
-# Examples: programmatic use of the public API. Run in ctest (exit code 0).
-if(COMPQSIM_WITH_EXAMPLES)
+# Examples: programmatic use of the public API (session + simulate; requires
+# the HIP+MPI engine build — 四配置矩阵中的唯一执行配置). Run in ctest
+# (exit code 0, singleton).
+if(COMPQSIM_WITH_EXAMPLES AND COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP)
   foreach(example IN ITEMS bell ghz)
     add_executable(example_${example} examples/cpp/${example}.cpp)
-    target_link_libraries(example_${example} PRIVATE compqsim::compqsim)
+    target_link_libraries(example_${example} PRIVATE compqsim::compqsim compqsim_dist)
     add_test(NAME example_${example} COMMAND example_${example})
   endforeach()
 endif()

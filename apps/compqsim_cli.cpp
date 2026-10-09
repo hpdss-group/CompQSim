@@ -1,19 +1,39 @@
-// CompQSim 命令行入口（薄入口，不含模拟逻辑）。
+// CompQSim 命令行入口(薄入口,不含模拟逻辑)。
 //
-// 提供 --help / --version / --check-config 与前端电路检查：
+// 前端检查(任意构建可用):
 //   --qasm <file> --check-circuit   摘要与校验结果
 //   --qasm <file> --dump-circuit    摘要 + 规范门序列/barrier/读出映射
-// 退出码：0 成功；2 输入/语法/不支持功能/参数错误；1 意外内部失败。
+//   --help | --version | --check-config
+// 分布式执行(需 COMPQSIM_BUILD_HIP=ON + COMPQSIM_WITH_MPI=ON 构建,经
+// mpirun 启动;单进程直跑 = singleton np=1;ADR 0008):
+//   --qasm <file> --simulate [选项]
+//     --codec raw|hipsz            块编码(默认 raw)
+//     --abs-error-bound <eb>       hipSZ 每实分量绝对误差界(严格界)
+//     --block-qubits <b>           持久分块位宽(0 = 默认 min(n,16))
+//     --group-qubits <g>           工作集位宽上限(0 = 默认 min(n,22))
+//     --window-host-budget-mb <m>  有界组窗口 Host 缓冲预算(0 = 不限)
+// QASM 字节仅 rank0 读取并广播;每 rank 一行 [rank R] 摘要,root 打印
+// 结果摘要(范数/统计)。
+// 退出码:0 成功;2 输入/语法/不支持功能/参数错误;1 意外内部失败。
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <string>
+#include <vector>
 
 #include "backend/backend_info.hpp"
 #include "compqsim/circuit.hpp"
 #include "compqsim/circuit_validation.hpp"
+#include "compqsim/execution_session.hpp"
+#include "compqsim/options.hpp"
 #include "compqsim/qasm.hpp"
+#include "compqsim/simulator.hpp"
 #include "compqsim/version.hpp"
 #include "frontend/circuit_dump.hpp"
+
+#ifdef COMPQSIM_CLI_HAS_DIST
+#include "communication/mpi_session.hpp"
+#endif
 
 namespace {
 
@@ -24,12 +44,14 @@ void print_help() {
       "Usage:\n"
       "  compqsim_cli --qasm <file> --check-circuit\n"
       "  compqsim_cli --qasm <file> --dump-circuit\n"
+      "  compqsim_cli --qasm <file> --simulate [--codec raw|hipsz]\n"
+      "                 [--abs-error-bound <eb>] [--block-qubits <b>]\n"
+      "                 [--group-qubits <g>] [--window-host-budget-mb <m>]\n"
       "  compqsim_cli --help | --version | --check-config\n"
       "\n"
-      "Circuit inspection is front-end only: parse an OpenQASM 2 subset,\n"
-      "validate the circuit and print its canonical representation. No\n"
-      "simulation amplitudes or counts are produced (execution is a later\n"
-      "stage).\n",
+      "Simulation runs the distributed execution engine (one rank per\n"
+      "device, ADR 0008): launch under mpirun; a bare run is a singleton.\n"
+      "Requires a build with COMPQSIM_BUILD_HIP=ON and COMPQSIM_WITH_MPI=ON.\n",
       COMPQSIM_VERSION);
 }
 
@@ -89,6 +111,116 @@ int run_qasm(const std::string& path, const std::string& action) {
   }
 }
 
+#ifdef COMPQSIM_CLI_HAS_DIST
+
+// 读 QASM 文本(仅 rank0 读盘),字节广播(跨节点无共享路径假设)。
+std::string broadcast_qasm_text(const std::string& path) {
+  std::vector<std::byte> bytes;
+  const int rank = compqsim::execution_session_info().rank;
+  if (rank == 0) {
+    FILE* file = std::fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+      throw compqsim::QasmError(compqsim::QasmErrorKind::Io, path, 0, 0,
+                                "cannot open file");
+    }
+    char buf[4096];
+    std::size_t got = 0;
+    while ((got = std::fread(buf, 1, sizeof(buf), file)) > 0) {
+      const auto* raw = reinterpret_cast<const std::byte*>(buf);
+      bytes.insert(bytes.end(), raw, raw + got);
+    }
+    std::fclose(file);
+    if (bytes.empty()) {
+      throw compqsim::QasmError(compqsim::QasmErrorKind::Io, path, 0, 0, "empty file");
+    }
+  }
+  compqsim::communication::broadcast_bytes(bytes, 0);
+  return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+int run_simulate(const std::string& path, int extra_argc, char** extra_argv) {
+  const int rank = compqsim::execution_session_info().rank;
+  const int size = compqsim::execution_session_info().size;
+  try {
+    compqsim::Options options;
+    for (int i = 0; i < extra_argc; ++i) {
+      const std::string flag = extra_argv[i];
+      const std::string value = i + 1 < extra_argc ? extra_argv[i + 1] : "";
+      if (flag == "--codec") {
+        options.codec = value;
+        ++i;
+      } else if (flag == "--abs-error-bound") {
+        options.abs_error_bound = std::strtod(value.c_str(), nullptr);
+        ++i;
+      } else if (flag == "--block-qubits") {
+        options.block_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
+        ++i;
+      } else if (flag == "--group-qubits") {
+        options.group_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
+        ++i;
+      } else if (flag == "--window-host-budget-mb") {
+        options.window_host_budget_mb =
+            static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
+        ++i;
+      } else {
+        std::fprintf(stderr, "[rank %d] compqsim_cli: unknown simulate option '%s'\n",
+                     rank, flag.c_str());
+        return 2;
+      }
+    }
+    options.validate();
+
+    const std::string text = broadcast_qasm_text(path);
+    const compqsim::Circuit circuit =
+        compqsim::parse_qasm2(std::string_view(text), path);
+    compqsim::validate_circuit(circuit);
+
+    std::printf("[rank %d/%d] simulating %zu-qubit circuit (codec=%s b=%zu g=%zu)\n",
+                rank, size, circuit.num_qubits, options.codec.c_str(),
+                options.block_qubits, options.group_qubits);
+    std::fflush(stdout);
+
+    compqsim::SimulationResult result = compqsim::simulate(circuit, options);
+
+    // 每 rank 一行摘要;集体查询(norm)全体配对调用,仅 root 打印;
+    // 统计已归约缓存,root 单独读取不触发隐式集合。
+    const auto& stats = result.stats();
+    const double norm_value = result.norm();  // 集体调用:所有 rank 配对
+    std::printf("[rank %d/%d] done: groups=%llu blocks=%llu fallbacks=%llu\n", rank, size,
+                static_cast<unsigned long long>(stats.groups),
+                static_cast<unsigned long long>(stats.blocks_encoded),
+                static_cast<unsigned long long>(stats.raw_fallbacks));
+    if (rank == 0) {
+      std::printf("norm: %.12f\n", norm_value);
+      std::printf("stats: stages=%llu groups=%llu blocks_encoded=%llu "
+                  "encode_raw=%llu encode_hipsz=%llu fallbacks=%llu rounds=%zu\n",
+                  static_cast<unsigned long long>(stats.stages),
+                  static_cast<unsigned long long>(stats.groups),
+                  static_cast<unsigned long long>(stats.blocks_encoded),
+                  static_cast<unsigned long long>(stats.encode_calls_raw),
+                  static_cast<unsigned long long>(stats.encode_calls_hipsz),
+                  static_cast<unsigned long long>(stats.raw_fallbacks),
+                  stats.encode_round_error_bounds.size());
+      std::printf("timing_ms: init=%.1f execute=%.1f host_submit=%.1f device=%.1f\n",
+                  stats.init_wall_ms, stats.execute_wall_ms, stats.host_submit_ms,
+                  stats.device_ms);
+    }
+    std::fflush(stdout);
+    return 0;
+  } catch (const compqsim::QasmError& error) {
+    std::fprintf(stderr, "[rank %d] compqsim_cli: %s\n", rank, error.what());
+    return 2;
+  } catch (const std::invalid_argument& error) {
+    std::fprintf(stderr, "[rank %d] compqsim_cli: %s\n", rank, error.what());
+    return 2;
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "[rank %d] compqsim_cli: internal error: %s\n", rank, error.what());
+    return 1;
+  }
+}
+
+#endif  // COMPQSIM_CLI_HAS_DIST
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -100,7 +232,7 @@ int main(int argc, char** argv) {
   if (first == "--help" || first == "-h" || first == "--version" || first == "--check-config") {
     return run_sole_option(argc, argv) ? 0 : 2;
   }
-  if (first == "--check-circuit" || first == "--dump-circuit") {
+  if (first == "--check-circuit" || first == "--dump-circuit" || first == "--simulate") {
     std::fprintf(stderr, "compqsim_cli: '%s' requires a preceding --qasm <file>\n",
                  first.c_str());
     return 2;
@@ -109,19 +241,41 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "compqsim_cli: unknown option '%s'\n", first.c_str());
     return 2;
   }
-  if (argc != 4) {
-    std::fprintf(stderr,
-                 "compqsim_cli: --qasm requires exactly one file and one action "
-                 "(--check-circuit or --dump-circuit)\n");
+  if (argc < 4) {
+    std::fprintf(stderr, "compqsim_cli: --qasm requires a file and an action\n");
     return 2;
   }
   const std::string path = argv[2];
   const std::string action = argv[3];
+
+#ifdef COMPQSIM_CLI_HAS_DIST
+  if (action == "--simulate") {
+    int& argc_ref = argc;
+    char**& argv_ref = argv;
+    compqsim::initialize_execution_session(argc_ref, argv_ref);
+    const int rc = run_simulate(path, argc - 4, argv + 4);
+    compqsim::finalize_execution_session();
+    return rc;
+  }
+#endif
   if (action != "--check-circuit" && action != "--dump-circuit") {
+#ifdef COMPQSIM_CLI_HAS_DIST
     std::fprintf(stderr,
-                 "compqsim_cli: unknown action '%s' (expected --check-circuit or "
-                 "--dump-circuit)\n",
-                 action.c_str());
+                  "compqsim_cli: unknown action '%s' (expected --check-circuit, "
+                  "--dump-circuit or --simulate)\n",
+                  action.c_str());
+#else
+    std::fprintf(stderr,
+                  "compqsim_cli: unknown action '%s' (expected --check-circuit or "
+                  "--dump-circuit; --simulate requires COMPQSIM_WITH_MPI=ON)\n",
+                  action.c_str());
+#endif
+    return 2;
+  }
+  if (argc != 4) {
+    std::fprintf(stderr,
+                 "compqsim_cli: --check-circuit/--dump-circuit do not take extra "
+                 "arguments\n");
     return 2;
   }
   return run_qasm(path, action);

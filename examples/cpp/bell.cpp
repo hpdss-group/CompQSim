@@ -1,50 +1,41 @@
-// 示例：程序化构造 Bell 电路并打印记录的操作。
-// 第一阶段只构造与展示 Circuit，不执行量子计算（simulate 尚未实现）。
+// 示例:程序化构造 Bell 电路,经分布式执行引擎(ADR 0008)模拟并查询
+// 振幅。simulate() 为 SPMD 集体调用 —— main 先初始化执行会话;不经
+// mpirun 直接运行 = singleton(np=1),经 mpirun -np R 运行为一卡一 rank。
+#include <cmath>
 #include <cstdio>
 
 #include "compqsim/circuit.hpp"
 #include "compqsim/circuit_builder.hpp"
+#include "compqsim/execution_session.hpp"
 #include "compqsim/options.hpp"
+#include "compqsim/simulator.hpp"
 
-namespace {
+int main(int argc, char** argv) {
+  int& argc_ref = argc;
+  char**& argv_ref = argv;
+  const compqsim::ExecutionSessionInfo info =
+      compqsim::initialize_execution_session(argc_ref, argv_ref);
 
-const char* gate_name(compqsim::GateType type) {
-  using T = compqsim::GateType;
-  switch (type) {
-    case T::X: return "X";
-    case T::Y: return "Y";
-    case T::Z: return "Z";
-    case T::H: return "H";
-    case T::S: return "S";
-    case T::T: return "T";
-    case T::RX: return "RX";
-    case T::RY: return "RY";
-    case T::RZ: return "RZ";
-    case T::CX: return "CX";
-    case T::CZ: return "CZ";
-    case T::SWAP: return "SWAP";
-  }
-  return "?";
-}
-
-}  // namespace
-
-int main() {
   const compqsim::Circuit circuit =
       compqsim::CircuitBuilder(2).h(0).cnot(0, 1).build();
 
-  std::printf("bell circuit: %zu qubits, %zu ops\n", circuit.num_qubits, circuit.ops.size());
-  for (const auto& op : circuit.ops) {
-    std::printf("  %s", gate_name(op.type));
-    for (const auto q : op.qubits) {
-      std::printf(" q%u", q);
-    }
-    std::printf("\n");
-  }
-
-  compqsim::Options options;  // defaults: raw codec, device 0
+  compqsim::Options options;  // defaults: raw codec, device auto
   options.validate();
-  std::printf("options: codec=%s device_id=%d\n", options.codec.c_str(), options.device_id);
-  std::printf("note: simulate() is not implemented in stage 1; circuit is recorded only\n");
+
+  auto result = compqsim::simulate(circuit, options);
+
+  if (info.rank == 0) {
+    const double inv_sqrt2 = std::sqrt(0.5);
+    std::printf("bell state: |00> = %.6f |11> = %.6f (norm %.6f)\n",
+                result.amplitude(0).real(), result.amplitude(3).real(), result.norm());
+    std::printf("expectation |00|+|11| = %.6f %.6f\n", result.probability(0),
+                result.probability(3));
+    static_cast<void>(inv_sqrt2);
+    const auto& stats = result.stats();
+    std::printf("stats: groups=%llu blocks=%llu\n",
+                static_cast<unsigned long long>(stats.groups),
+                static_cast<unsigned long long>(stats.blocks_encoded));
+  }
+  compqsim::finalize_execution_session();
   return 0;
 }

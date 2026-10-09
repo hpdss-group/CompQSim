@@ -1,16 +1,79 @@
-// SimulationResult：运行结果边界。
+// SimulationResult:运行结果边界。结果拥有最终编码状态,按需解码查询,
+// 不强制暴露完整稠密数组;查询时延迟创建自有解码资源,绝不借用已销毁
+// Runtime 的缓冲或流;查询开销与模拟统计分开记录。
 //
-// 第一阶段只声明边界，不提供查询能力。第二阶段按已确认的契约填充：
-//   - 计算基概率（单个 / 区间）
-//   - Pauli-Z 串期望值
-//   - 振幅读取
-//   - 运行统计（物化块数、编码字节数、搬运字节数、耗时等）
+// 本轮提供:振幅(单点 / 批量按块合并)、计算基概率、二范数、Pauli-Z
+// 串期望、运行统计。shots 采样后移(未决契约见 ADR 0007)。
 #pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <complex>
+#include <memory>
+#include <vector>
+
+#include <compqsim/circuit.hpp>
 
 namespace compqsim {
 
-struct SimulationResult {
-  // 第二阶段填充。
+struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
+class CompressedState;  // src/state/(仅内部构造入口需要)
+
+// 运行统计。三时间口径:墙钟(端到端)、Host 提交(入队耗时)、
+// 设备事件(GPU 活动区间)——压缩器内部存在同步,局部耗时不可相加。
+struct RunStats {
+  // 计数
+  std::uint64_t stages = 0;
+  std::uint64_t groups = 0;
+  std::uint64_t blocks_materialized = 0;  // 解码进工作集的块次
+  std::uint64_t blocks_encoded = 0;       // 编码写回的块次
+  std::uint64_t encode_calls_raw = 0;
+  std::uint64_t encode_calls_hipsz = 0;
+  std::uint64_t raw_fallbacks = 0;        // hipSZ 越支持域/更大而落 Raw 的块次
+  // 字节
+  std::uint64_t bytes_h2d = 0;
+  std::uint64_t bytes_d2h = 0;
+  std::uint64_t host_peak_transient_bytes = 0;  // 提交期新旧载荷共存峰值
+  // 误差记录(D3):每个编码轮次的实际最大绝对误差界(含初始化轮)。
+  std::vector<double> encode_round_error_bounds;
+  // 时间(毫秒)
+  double init_wall_ms = 0.0;
+  double execute_wall_ms = 0.0;
+  double host_submit_ms = 0.0;
+  double device_ms = 0.0;
+};
+
+class SimulationResult {
+ public:
+  SimulationResult() = default;
+  ~SimulationResult();
+  SimulationResult(SimulationResult&&) noexcept;
+  SimulationResult& operator=(SimulationResult&&) noexcept;
+  SimulationResult(const SimulationResult&) = delete;
+  SimulationResult& operator=(const SimulationResult&) = delete;
+
+  std::size_t num_qubits() const;
+
+  // 振幅查询:统一乘 global_phase(恰一次;概率与 Z 期望不受影响)。
+  std::complex<double> amplitude(std::uint64_t index);
+  // 批量振幅:按 BlockId 合并请求,每块只解码一次;返回顺序与输入一致。
+  std::vector<std::complex<double>> amplitudes(const std::vector<std::uint64_t>& indices);
+  double probability(std::uint64_t index);
+  // 二范数:逐块流式,不解出整个状态。
+  double norm();
+  // Pauli-Z 串期望 ⟨⊗ Z_q⟩:逐块流式;qubits 须互异且 < num_qubits。
+  double z_expectation(const std::vector<std::uint32_t>& qubits);
+
+  const RunStats& stats() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+
+  friend SimulationResult simulate(const Circuit&, const Options&);
+  friend SimulationResult make_simulation_result(CompressedState&&, double,
+                                                 const RunStats&);
+  explicit SimulationResult(std::unique_ptr<Impl> impl);
 };
 
 }  // namespace compqsim

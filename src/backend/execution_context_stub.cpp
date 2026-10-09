@@ -1,0 +1,16 @@
+// 链接期工厂的 CPU 构建实现:生产执行路径唯一 = HIP(ADR 0004/0005),
+// 未编入 HIP 后端时明确报错,不提供替代执行路径。
+#include "backend/execution_context.hpp"
+
+#include <stdexcept>
+
+namespace compqsim {
+
+std::unique_ptr<ExecutionContext> create_execution_context(const Options&,
+                                                            const ExecutionPlan&) {
+  throw std::runtime_error(
+      "compqsim: HIP backend not built; production execution requires "
+      "COMPQSIM_BUILD_HIP=ON and linking compqsim_hip");
+}
+
+}  // namespace compqsim

@@ -1,0 +1,71 @@
+// 块编码格式与元数据契约(HIP-free)。
+//
+// 核心约定之一:编码格式独立于计算布局——AoS 交错是解码后的门计算
+// 布局;编码载荷可采用其它坐标表示、分量布局与压缩算法,由 Codec 负责
+// 还原计算布局。公共块描述(BlockMeta)与 Codec 私有参数(RawParams /
+// HipSZParams)分开:未来压缩器扩展自己的参数变体,不往顶层追加字段。
+//
+// 核心约定之四:编码缓冲可被传输层直接使用——Codec 只接受和产生编码
+// 载荷,缓冲驻留位置与搬运方式由存储/内存/通信层决定;D2H 只是首版
+// 持久化策略。通信聚合保持逻辑块边界(一个消息可含多块,附块 ID、长度、
+// 格式;聚合不改变逻辑块大小);跨节点网络格式需显式序列化元数据,
+// 进程内 BlockMeta 原生对象不得直接充当协议。
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <variant>
+#include <vector>
+
+#include "core/layout.hpp"
+
+namespace compqsim {
+namespace compression {
+
+inline constexpr const char* kCodecRaw = "raw";
+inline constexpr const char* kCodecHipSZ = "hipsz";
+
+// 当前编码格式版本(载荷布局随版本演进;解码按块自身 format_version)。
+inline constexpr std::uint16_t kFormatVersion = 1;
+
+// Codec 私有参数(按 codec 解释;Raw 无参数)。
+struct RawParams {};
+
+struct HipSZParams {
+  std::uint8_t mode = 0;              // 0 = plain(本 vendored 版本仅此模式)
+  double error_bound = 0.0;           // 实际编码采用的绝对误差界(每实分量)
+  std::uint8_t component_layout = 0;  // 0 = 交错 re/im(AoS)
+};
+
+using CodecParams = std::variant<RawParams, HipSZParams>;
+
+// 公共块描述:随块持久,解码仅凭块自身元数据,不依赖全局 Options。
+struct BlockMeta {
+  std::string codec = kCodecRaw;
+  std::uint16_t format_version = kFormatVersion;
+  std::uint32_t amplitude_count = 0;  // 2^b
+  std::uint32_t payload_len = 0;
+  CodecParams params = RawParams{};
+};
+
+// 编码块 = 逻辑块身份 + 块元数据 + 编码载荷。
+// BlockId 是量子态的逻辑身份(驻留与搬运独立于身份,核心约定之二)。
+struct CompressedBlock {
+  BlockId id = 0;
+  BlockMeta meta;
+  std::vector<std::byte> payload;
+};
+
+// 请求参数的规范化构造(Options → CodecParams;非法组合抛 invalid_argument)。
+CodecParams make_requested_params(const std::string& codec, double abs_error_bound);
+
+// 每块编码载荷的保守容量上界(字节)。
+//   raw:块字节精确(2^b × 16);
+//   hipsz(plain f64):ceil(nbEle/32)×129B + ceil(nbEle/32768)×1024B,
+//     nbEle = 2^(b+1)(交错 re/im 的 double 数)。推导前提与版本重验证
+//     约束记录在 ADR 0006;实例测试只能验证不能证明该界。
+std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits);
+
+}  // namespace compression
+}  // namespace compqsim

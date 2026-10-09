@@ -1,11 +1,222 @@
 #include "runtime/runtime.hpp"
 
+#include <chrono>
+#include <cstring>
 #include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "compression/block_format.hpp"
+#include "core/layout.hpp"
+#include "planner/plan_validation.hpp"
 
 namespace compqsim {
+namespace {
 
-void run(const ExecutionPlan&, CompressedState&, const Options&) {
-  throw std::logic_error("compqsim: runtime::run not implemented (stage 1)");
+[[noreturn]] void throw_invalid(const std::string& what) {
+  throw std::invalid_argument("compqsim: " + what);
+}
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+      .count();
+}
+
+// Host 预算 = 持久载荷 + 每块元数据开销 + 当前组新旧载荷共存。
+// host_memory_budget_mb == 0 时不检查,仅统计峰值。
+void check_host_budget(const CompressedState& state, const Options& options,
+                       std::uint64_t pending_bytes, std::uint64_t block_count) {
+  if (options.host_memory_budget_mb == 0) {
+    return;
+  }
+  const StorageStats storage = state.storage_statistics();
+  const std::uint64_t meta_overhead =
+      (storage.block_count + block_count) * sizeof(compression::BlockMeta);
+  const std::uint64_t required =
+      storage.payload_bytes + pending_bytes + meta_overhead;
+  const std::uint64_t budget = options.host_memory_budget_mb << 20;
+  if (required > budget) {
+    throw_invalid("host memory budget exceeded: required " +
+                  std::to_string(required >> 20) + " MiB (payload " +
+                  std::to_string(storage.payload_bytes >> 20) + " + pending " +
+                  std::to_string(pending_bytes >> 20) + " + meta), budget " +
+                  std::to_string(budget >> 20) + " MiB");
+  }
+}
+
+}  // namespace
+
+CompressedState initialize_state(const StateLayout& layout, const Options& options,
+                                 ExecutionContext& context) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const compression::CodecParams requested =
+      compression::make_requested_params(options.codec, options.abs_error_bound);
+  const bool identity_host_path =
+      std::holds_alternative<compression::RawParams>(requested);
+
+  CompressedState state(layout);
+  const std::uint64_t block_amps = layout.block_amplitudes();
+
+  for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+    // 纯数据块:块 0 的振幅 0 为 1,其余全零。
+    std::vector<Amplitude> amps(block_amps, Amplitude(0.0, 0.0));
+    if (id == 0) {
+      amps[0] = Amplitude(1.0, 0.0);
+    }
+
+    if (identity_host_path) {
+      // Raw 恒等编码:零设备操作,Host 直接构造载荷字节。
+      compression::BlockMeta meta;
+      meta.codec = compression::kCodecRaw;
+      meta.format_version = compression::kFormatVersion;
+      meta.amplitude_count = static_cast<std::uint32_t>(block_amps);
+      meta.payload_len = static_cast<std::uint32_t>(block_amps * 16);
+      meta.params = compression::RawParams{};
+      compression::CompressedBlock block;
+      block.id = id;
+      block.meta = meta;
+      block.payload.resize(meta.payload_len);
+      std::memcpy(block.payload.data(), amps.data(), meta.payload_len);
+      state.replace_block(std::move(block));
+      continue;
+    }
+
+    // 有损编码:上传槽位 0(Raw 载荷即振幅字节)→ 设备编码 → 回传。
+    compression::BlockMeta raw_meta;
+    raw_meta.codec = compression::kCodecRaw;
+    raw_meta.format_version = compression::kFormatVersion;
+    raw_meta.amplitude_count = static_cast<std::uint32_t>(block_amps);
+    raw_meta.payload_len = static_cast<std::uint32_t>(block_amps * 16);
+    raw_meta.params = compression::RawParams{};
+    context.upload_block(0, raw_meta,
+                         reinterpret_cast<const std::byte*>(amps.data()),
+                         raw_meta.payload_len);
+    compression::BlockMeta meta;
+    std::uint64_t len = 0;
+    context.encode_block(0, layout.block_qubits, requested, meta, len);
+    compression::CompressedBlock block;
+    block.id = id;
+    block.meta = meta;
+    block.payload.resize(len);
+    context.download_block(0, layout.block_qubits, block.payload.data(), len);
+    context.synchronize();
+    if (meta.payload_len != len) {
+      throw_invalid("initialization: encoded length mismatch");
+    }
+    state.note_transient(len);
+    state.replace_block(std::move(block));
+  }
+
+  if (!state.complete()) {
+    throw_invalid("initialization: state incomplete");
+  }
+  context.stats().init_wall_ms = ms_since(t0);
+  // 初始化本身是一个编码轮次(Raw 轮注入零误差)。
+  context.stats().encode_round_error_bounds.push_back(
+      std::holds_alternative<compression::RawParams>(requested)
+          ? 0.0
+          : options.abs_error_bound);
+  return state;
+}
+
+void execute(const ExecutionPlan& plan, CompressedState& state, const Options& options,
+             ExecutionContext& context) {
+  validate_plan_for_execute(plan, state.layout(), options);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::uint32_t b = plan.layout.block_qubits;
+  const compression::CodecParams requested =
+      compression::make_requested_params(options.codec, options.abs_error_bound);
+  RunStats& stats = context.stats();
+
+  for (const Stage& stage : plan.stages) {
+    // 执行准备(每 Stage 一次,先于任何提交;D2 阶段计划恒为无条件模板)。
+    for (const StageOp& op : stage.ops) {
+      if (op.select_bits[0] != kNoSelectBit || op.select_bits[1] != kNoSelectBit) {
+        throw std::logic_error(
+            "compqsim: conditional stage ops require the D4 executor path");
+      }
+    }
+    std::vector<GateOp> local_ops;
+    local_ops.reserve(stage.ops.size());
+    for (const StageOp& op : stage.ops) {
+      local_ops.push_back(op.effects[0].gate);
+    }
+    const std::uint32_t ws_qubits = b + static_cast<std::uint32_t>(stage.inner.size());
+    const std::vector<PreparedGate> prepared = prepare_gates(local_ops, ws_qubits);
+
+    BlockGroupIterator it(plan.layout, stage.inner);
+    const std::uint64_t blocks_per_group = it.blocks_per_group();
+    const std::uint64_t block_bytes = plan.layout.block_bytes();
+    const std::uint64_t capacity_bound =
+        compression::max_encoded_bytes(options.codec, b);
+
+    for (std::uint64_t group = 0; group < it.group_count(); ++group) {
+      // 输入:读块 → 上传 → 解码(输入完成)。
+      std::vector<BlockId> ids(static_cast<std::size_t>(blocks_per_group));
+      for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
+        const compression::CompressedBlock& block =
+            state.read_block(it.block_id(group, rank));
+        ids[static_cast<std::size_t>(rank)] = block.id;
+        context.upload_block(rank, block.meta, block.payload.data(),
+                             block.payload.size());
+      }
+      for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
+        context.decode_block(rank, state.read_block(ids[static_cast<std::size_t>(rank)]).meta);
+      }
+
+      // 门执行:整段按原序提交(先完成参数校验再提交任何 kernel)。
+      context.apply_gates_ws(prepared.data(), prepared.size(), ws_qubits);
+
+      // 编码 + 回传(长度完成 → 载荷完成),新载荷暂存,旧载荷不动。
+      std::vector<compression::CompressedBlock> updated;
+      updated.reserve(static_cast<std::size_t>(blocks_per_group));
+      std::uint64_t pending_bytes = 0;
+      for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
+        compression::BlockMeta meta;
+        std::uint64_t len = 0;
+        context.encode_block(rank, b, requested, meta, len);
+        if (meta.payload_len != len) {
+          throw_invalid("encode: metadata length mismatch");
+        }
+        if (len > capacity_bound) {
+          throw_invalid("encode: payload length " + std::to_string(len) +
+                        " exceeds capacity bound " + std::to_string(capacity_bound));
+        }
+        if (meta.codec == compression::kCodecRaw && len != block_bytes) {
+          throw_invalid("encode: raw payload length must equal block bytes");
+        }
+        compression::CompressedBlock block;
+        block.id = ids[static_cast<std::size_t>(rank)];
+        block.meta = meta;
+        block.payload.resize(len);
+        context.download_block(rank, b, block.payload.data(), len);
+        pending_bytes += len;
+        updated.push_back(std::move(block));
+      }
+      context.synchronize();  // 载荷完成:设备缓冲可复用
+
+      state.note_transient(pending_bytes);
+      stats.host_peak_transient_bytes = state.storage_statistics().peak_transient_bytes;
+      check_host_budget(state, options, pending_bytes, blocks_per_group);
+      for (auto& block : updated) {
+        state.replace_block(std::move(block));  // 提交:校验后原子替换
+      }
+
+      stats.groups++;
+      stats.blocks_materialized += blocks_per_group;
+      stats.blocks_encoded += blocks_per_group;
+    }
+    stats.stages++;
+    // 每个 Stage 一轮完整重编码;Raw 轮注入零误差。
+    stats.encode_round_error_bounds.push_back(
+        std::holds_alternative<compression::RawParams>(requested)
+            ? 0.0
+            : options.abs_error_bound);
+  }
+
+  stats.execute_wall_ms = ms_since(t0);
 }
 
 }  // namespace compqsim

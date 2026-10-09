@@ -6,6 +6,9 @@ project(compqsim
   LANGUAGES CXX)
 
 option(COMPQSIM_BUILD_HIP "Build the optional HIP backend (requires Hygon DTK)" OFF)
+option(COMPQSIM_WITH_HIPSZ
+       "Build the hipSZ compression adapter (requires a hipSZ install; enabled via the \
+dtk-hip-*-hipsz presets, never by directory sniffing)" OFF)
 option(COMPQSIM_WITH_TESTS "Build tests" ON)
 option(COMPQSIM_WITH_EXAMPLES "Build examples" ON)
 
@@ -29,10 +32,12 @@ configure_file(
 
 # ---------------------------------------------------------------------------
 # Core library: pure C++17, no HIP / MPI / compression-library dependency.
-add_library(compqsim
+# COMPQSIM_BUILD_HIP=OFF 时工厂 stub 编入本库;=ON 时强符号唯一存在于
+# compqsim_hip(漏链即构建期 undefined reference,无运行期注册)。
+set(COMPQSIM_CORE_SOURCES
   src/backend/backend_info.cpp
   src/backend/prepare_gates.cpp
-  src/compression/codec.cpp
+  src/compression/block_format.cpp
   src/core/layout.cpp
   src/core/options.cpp
   src/frontend/circuit_builder.cpp
@@ -42,8 +47,14 @@ add_library(compqsim
   src/planner/gate_semantics.cpp
   src/planner/plan_validation.cpp
   src/planner/planner.cpp
+  src/runtime/result.cpp
   src/runtime/runtime.cpp
-  src/runtime/simulator.cpp)
+  src/runtime/simulator.cpp
+  src/state/compressed_state.cpp)
+if(NOT COMPQSIM_BUILD_HIP)
+  list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp)
+endif()
+add_library(compqsim ${COMPQSIM_CORE_SOURCES})
 add_library(compqsim::compqsim ALIAS compqsim)
 target_compile_features(compqsim PUBLIC cxx_std_17)
 target_include_directories(compqsim
@@ -84,11 +95,13 @@ if(COMPQSIM_BUILD_HIP)
   endif()
 
   add_library(compqsim_hip
+    src/backend/hip/execution_context.hip
     src/backend/hip/executor.hip
     src/backend/hip/hip_backend.hip
     src/backend/hip/hip_smoke.hip)
   target_link_libraries(compqsim_hip
     PUBLIC compqsim::compqsim compqsim_hip_runtime)
+  target_compile_definitions(compqsim_hip PRIVATE COMPQSIM_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
   if(CMAKE_HIP_COMPILER_ID MATCHES "Clang")
     target_compile_options(compqsim_hip PRIVATE -Wall -Wextra -Wpedantic)
   endif()
@@ -138,8 +151,14 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/options_tests.cpp
     tests/unit/planner_tests.cpp
     tests/unit/qasm_tests.cpp
-    tests/unit/simulate_tests.cpp)
+    tests/unit/simulate_tests.cpp
+    tests/unit/state_tests.cpp)
   target_link_libraries(compqsim_tests PRIVATE compqsim::compqsim Catch2::Catch2WithMain)
+  if(COMPQSIM_BUILD_HIP)
+    # simulate() 引用工厂强符号:HIP 构建下单元测试同样链接 compqsim_hip。
+    target_link_libraries(compqsim_tests PRIVATE compqsim_hip)
+    target_compile_definitions(compqsim_tests PRIVATE COMPQSIM_TESTS_HAS_HIP=1)
+  endif()
   target_include_directories(compqsim_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_definitions(compqsim_tests PRIVATE
     COMPQSIM_TESTS_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
@@ -178,6 +197,20 @@ if(COMPQSIM_WITH_TESTS)
     target_include_directories(compqsim_hip_executor_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME hip_executor_tests COMMAND compqsim_hip_executor_tests)
+
+    # Blocked-runtime tests: manual plans + public simulate() + MQT gold values
+    # through the production blocked path (Catch2; plain add_test like above).
+    add_executable(compqsim_hip_runtime_tests
+      tests/hip/runtime_raw_tests.cpp
+      tests/hip/simulate_corpus_hip.cpp
+      tests/hip/simulate_public_tests.cpp)
+    target_link_libraries(compqsim_hip_runtime_tests
+      PRIVATE compqsim_hip Catch2::Catch2WithMain)
+    target_include_directories(compqsim_hip_runtime_tests
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_definitions(compqsim_hip_runtime_tests
+      PRIVATE COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
+    add_test(NAME hip_runtime_tests COMMAND compqsim_hip_runtime_tests)
 
     # Gate-kernel benchmark (standalone; intentionally NOT a ctest entry —
     # see benchmark/gate_kernel/README.md for the measurement protocol).

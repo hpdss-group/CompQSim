@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # 依赖方向守卫：HIP 头文件只允许出现在 src/backend/hip、tests/hip 与 benchmark/
 # （基准程序为 HIP 编译单元，属于被守卫边界的一部分）；
-# hipSZ 头文件（hipSZ.h / hipSZ/）只允许出现在 src/backend/hip 与 tests/hip。
+# hipSZ 头文件（hipSZ.h / hipSZ/）只允许出现在 src/backend/hip 与 tests/hip；
+# MPI 头文件（mpi.h 等）只允许出现在 src/communication 与 tests/mpi
+# （公开头与 core 数据模型保持 MPI-free，见 ADR 0008）。
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,4 +27,14 @@ if [[ -n "$hipsz_violations" ]]; then
   echo "$hipsz_violations" >&2
   exit 1
 fi
-echo "check_deps: OK (no HIP/hipSZ includes outside the guarded directories)"
+
+mpi_violations=$(grep -rlE '#include[[:space:]]*[<"]mpi' \
+  "$root/src" "$root/include" "$root/apps" "$root/examples" "$root/tests" "$root/benchmark" 2>/dev/null \
+  | grep -v -E "^$root/src/communication/|^$root/tests/mpi/" || true)
+
+if [[ -n "$mpi_violations" ]]; then
+  echo "check_deps: FAIL - MPI includes outside src/communication and tests/mpi:" >&2
+  echo "$mpi_violations" >&2
+  exit 1
+fi
+echo "check_deps: OK (no HIP/hipSZ/MPI includes outside the guarded directories)"

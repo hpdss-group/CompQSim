@@ -1,0 +1,277 @@
+#include "communication/wire_format.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace compqsim {
+namespace communication {
+namespace {
+
+[[noreturn]] void throw_wire(const std::string& what) {
+  throw std::runtime_error("compqsim: wire: " + what);
+}
+
+// 显式小端写/读(不假设主机字节序)。
+void put_u16(std::vector<std::byte>& out, std::uint16_t v) {
+  out.push_back(static_cast<std::byte>(v & 0xFF));
+  out.push_back(static_cast<std::byte>((v >> 8) & 0xFF));
+}
+void put_u32(std::vector<std::byte>& out, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFF));
+}
+void put_u64(std::vector<std::byte>& out, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i) out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFF));
+}
+struct Reader {
+  const std::byte* data;
+  std::size_t len;
+  std::size_t pos = 0;
+  std::size_t remaining() const { return len - pos; }
+  std::uint8_t u8() { need(1); return static_cast<std::uint8_t>(data[pos++]); }
+  std::uint16_t u16() {
+    need(2);
+    const std::uint16_t v = static_cast<std::uint16_t>(
+        static_cast<std::uint16_t>(static_cast<std::uint8_t>(data[pos])) |
+        (static_cast<std::uint16_t>(static_cast<std::uint8_t>(data[pos + 1])) << 8));
+    pos += 2;
+    return v;
+  }
+  std::uint32_t u32() {
+    need(4);
+    std::uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+      v |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[pos + i])) << (8 * i);
+    }
+    pos += 4;
+    return v;
+  }
+  std::uint64_t u64() {
+    need(8);
+    std::uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+      v |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(data[pos + i])) << (8 * i);
+    }
+    pos += 8;
+    return v;
+  }
+  double f64() {
+    std::uint64_t bits = u64();
+    double out;
+    std::memcpy(&out, &bits, sizeof(double));
+    return out;
+  }
+  void need(std::size_t n) const {
+    if (remaining() < n) {
+      throw_wire("truncated message: need " + std::to_string(n) + " bytes at offset " +
+                 std::to_string(pos) + ", have " + std::to_string(remaining()));
+    }
+  }
+};
+
+void put_f64(std::vector<std::byte>& out, double v) {
+  std::uint64_t bits;
+  std::memcpy(&bits, &v, sizeof(double));
+  put_u64(out, bits);
+}
+
+constexpr std::uint8_t kCodecRawCode = 0;
+constexpr std::uint8_t kCodecHipSZCode = 1;
+
+void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
+  put_u64(out, block.id);
+  out.push_back(static_cast<std::byte>(codec_to_code(block.meta.codec)));
+  put_u16(out, block.meta.format_version);
+  put_u32(out, block.meta.amplitude_count);
+  put_u32(out, block.meta.payload_len);
+  if (const auto* raw = std::get_if<compression::RawParams>(&block.meta.params)) {
+    (void)raw;  // raw 无参数
+  } else if (const auto* hipsz = std::get_if<compression::HipSZParams>(&block.meta.params)) {
+    out.push_back(static_cast<std::byte>(hipsz->mode));
+    put_f64(out, hipsz->error_bound);
+    out.push_back(static_cast<std::byte>(hipsz->component_layout));
+  } else {
+    throw_wire("block codec \"" + block.meta.codec + "\" has no wire encoding");
+  }
+  out.insert(out.end(), block.payload.begin(), block.payload.end());
+}
+
+}  // namespace
+
+std::uint8_t codec_to_code(const std::string& codec) {
+  if (codec == compression::kCodecRaw) return kCodecRawCode;
+  if (codec == compression::kCodecHipSZ) return kCodecHipSZCode;
+  throw_wire("unknown codec \"" + codec + "\" has no registry code");
+}
+
+std::string codec_from_code(std::uint8_t code) {
+  switch (code) {
+    case kCodecRawCode:
+      return compression::kCodecRaw;
+    case kCodecHipSZCode:
+      return compression::kCodecHipSZ;
+    default:
+      throw_wire("unknown codec code " + std::to_string(static_cast<int>(code)));
+  }
+}
+
+std::size_t envelope_header_size(const compression::BlockMeta& meta) {
+  if (meta.codec == compression::kCodecRaw) {
+    return kEnvelopePrefixSize;
+  }
+  if (meta.codec == compression::kCodecHipSZ) {
+    return kEnvelopePrefixSize + 10;  // mode u8 + error_bound f64 + layout u8
+  }
+  throw_wire("unknown codec \"" + meta.codec + "\"");
+}
+
+std::uint64_t single_block_upper_bound(const std::string& codec,
+                                       std::uint32_t block_qubits) {
+  // 覆盖 hipSZ 回退 Raw 的更大载荷:上界取 max(codec 编码上界, raw 块字节)
+  // —— 与 runtime 容量校验同式(ADR 0008 §6 双覆盖公式的块侧)。
+  const std::uint64_t raw_bytes = std::uint64_t{1} << (block_qubits + 4);  // 2^b × 16
+  const std::uint64_t block_bound =
+      std::max(compression::max_encoded_bytes(codec, block_qubits), raw_bytes);
+  // 信封参数部分按该 codec 的最大信封取(raw 信封更小,不影响上界)。
+  const std::uint64_t envelope =
+      codec == compression::kCodecHipSZ ? kEnvelopePrefixSize + 10 : kEnvelopePrefixSize;
+  return kMessageHeaderSize + envelope + block_bound;
+}
+
+std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
+                                  const std::string& codec, std::uint32_t block_qubits) {
+  const std::uint64_t single = single_block_upper_bound(codec, block_qubits);
+  return aggregate_bytes_cap > single ? aggregate_bytes_cap : single;
+}
+
+std::vector<std::byte> encode_message(
+    MessageType type, const std::vector<compression::CompressedBlock>& blocks) {
+  if (blocks.empty()) {
+    return {};
+  }
+  if (blocks.size() > 0xFFFF) {
+    throw_wire("message block count " + std::to_string(blocks.size()) +
+               " exceeds u16 count field");
+  }
+  std::vector<std::byte> out;
+  out.reserve(kMessageHeaderSize + blocks.size() * (kEnvelopePrefixSize + 64));
+  put_u32(out, kWireMagic);
+  put_u16(out, kWireVersion);
+  out.push_back(static_cast<std::byte>(type));
+  put_u16(out, static_cast<std::uint16_t>(blocks.size()));
+  const std::size_t payload_len_pos = out.size();
+  put_u32(out, 0);  // 占位,信封写完后回填
+  for (const compression::CompressedBlock& block : blocks) {
+    write_envelope(out, block);
+  }
+  const std::uint32_t payload_len =
+      static_cast<std::uint32_t>(out.size() - kMessageHeaderSize);
+  const std::uint64_t total = out.size();
+  if (total > 0x7FFFFFFF) {
+    throw_wire("message size " + std::to_string(total) + " exceeds MPI count limit");
+  }
+  for (int i = 0; i < 4; ++i) {
+    out[payload_len_pos + i] =
+        static_cast<std::byte>((payload_len >> (8 * i)) & 0xFF);
+  }
+  return out;
+}
+
+std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
+                                                          std::size_t len) {
+  if (len < kMessageHeaderSize) {
+    throw_wire("message shorter than header (" + std::to_string(len) + " bytes)");
+  }
+  Reader r{data, len};
+  const std::uint32_t magic = r.u32();
+  if (magic != kWireMagic) {
+    throw_wire("bad magic 0x" + std::to_string(magic));
+  }
+  const std::uint16_t version = r.u16();
+  if (version != kWireVersion) {
+    throw_wire("unsupported wire version " + std::to_string(version));
+  }
+  const std::uint8_t type = r.u8();
+  if (type < static_cast<std::uint8_t>(MessageType::kBlockBatch) ||
+      type > static_cast<std::uint8_t>(MessageType::kControl)) {
+    throw_wire("unknown message type " + std::to_string(static_cast<int>(type)));
+  }
+  const std::uint16_t count = r.u16();
+  const std::uint32_t payload_len = r.u32();
+  if (static_cast<std::uint64_t>(payload_len) + kMessageHeaderSize != len) {
+    throw_wire("payload_len " + std::to_string(payload_len) + " inconsistent with size " +
+               std::to_string(len));
+  }
+  std::vector<compression::CompressedBlock> blocks;
+  blocks.reserve(count);
+  for (std::uint16_t i = 0; i < count; ++i) {
+    compression::CompressedBlock block;
+    block.id = r.u64();
+    const std::uint8_t codec_code = r.u8();
+    block.meta.codec = codec_from_code(codec_code);
+    block.meta.format_version = r.u16();
+    block.meta.amplitude_count = r.u32();
+    block.meta.payload_len = r.u32();
+    if (block.meta.codec == compression::kCodecRaw) {
+      block.meta.params = compression::RawParams{};
+    } else {
+      compression::HipSZParams params;
+      params.mode = r.u8();
+      params.error_bound = r.f64();
+      params.component_layout = r.u8();
+      block.meta.params = params;
+    }
+    r.need(block.meta.payload_len);
+    block.payload.assign(data + r.pos, data + r.pos + block.meta.payload_len);
+    r.pos += block.meta.payload_len;
+    blocks.push_back(std::move(block));
+  }
+  if (r.remaining() != 0) {
+    throw_wire("trailing bytes after last envelope (" + std::to_string(r.remaining()) +
+               ")");
+  }
+  return blocks;
+}
+
+std::vector<std::vector<std::byte>> pack_blocks(
+    const std::vector<compression::CompressedBlock>& blocks, const PackingConfig& cfg) {
+  std::vector<std::vector<std::byte>> packets;
+  std::vector<compression::CompressedBlock> batch;
+  const auto flush = [&]() {
+    if (!batch.empty()) {
+      packets.push_back(encode_message(MessageType::kBlockBatch, batch));
+      batch.clear();
+    }
+  };
+  for (const compression::CompressedBlock& block : blocks) {
+    const std::uint64_t incremental = envelope_header_size(block.meta) +
+                                      block.meta.payload_len + kMessageHeaderSize;
+    if (incremental > cfg.max_message_bytes) {
+      // 单块超阈值:独立成包,允许超 B(kBlockSingle)。
+      flush();
+      packets.push_back(encode_message(
+          MessageType::kBlockSingle, std::vector<compression::CompressedBlock>{block}));
+      continue;
+    }
+    const std::uint64_t current = batch.empty() ? 0 : [&] {
+      // 当前批已含消息头与全部信封;精确累计避免重复计算头开销。
+      std::uint64_t bytes = kMessageHeaderSize;
+      for (const auto& b : batch) bytes += envelope_header_size(b.meta) + b.meta.payload_len;
+      return bytes;
+    }();
+    if (!batch.empty() &&
+        (batch.size() >= cfg.max_blocks_per_message ||
+         current + envelope_header_size(block.meta) + block.meta.payload_len >
+             cfg.max_message_bytes)) {
+      flush();
+    }
+    batch.push_back(block);
+  }
+  flush();
+  return packets;
+}
+
+}  // namespace communication
+}  // namespace compqsim

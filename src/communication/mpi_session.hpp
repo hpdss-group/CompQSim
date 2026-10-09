@@ -1,0 +1,37 @@
+// MPI 会话与集合通信薄封装(内部头;仅 src/communication/ 与 tests/mpi/
+// 可包含 <mpi.h> —— check_deps 守卫)。实现公共头
+// include/compqsim/execution_session.hpp 的契约(ADR 0008 §2)。
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "compqsim/execution_session.hpp"
+
+namespace compqsim {
+namespace communication {
+
+// ---- 集合通信薄封装(全部作用于会话通信域;未初始化会话抛错)----
+
+std::uint64_t allreduce_min_u64(std::uint64_t value);
+std::uint64_t allreduce_sum_u64(std::uint64_t value);
+bool allreduce_and(bool value);
+double allreduce_sum_f64(double value);
+
+// root 侧广播字节缓冲(先广播长度,再广播内容);非 root 侧 buf 被覆盖。
+void broadcast_bytes(std::vector<std::byte>& buffer, int root);
+
+// root 侧收集:各 rank 的 counts/字节按 rank 升序拼接返回(root);
+// 非 root 返回空。counts 为每 rank 待发字节(内部经 Allgather+Gatherv)。
+std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf);
+
+void session_barrier();
+
+// 不可恢复错误:诊断输出后 MPI_Abort(不返回)。
+[[noreturn]] void session_abort(int code);
+
+// 供驱动/查询使用的 run_id 分配(全体一致;会话内单调递增)。
+std::uint64_t allocate_run_id();
+
+}  // namespace communication
+}  // namespace compqsim

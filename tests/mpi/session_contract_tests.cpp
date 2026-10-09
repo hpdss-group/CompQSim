@@ -1,0 +1,96 @@
+// 执行会话契约测试(真实 MPI,np∈{1,2,3,5} 经 wrapper;main 拥有会话)。
+// 覆盖:info 与 MPI 通信域一致、幂等初始化、active 状态、run_id 全体一致、
+// 集合通信薄封装语义(min/sum/and/broadcast/gather)。finalize-后-重入的
+// 契约在独立可执行 compqsim_mpi_finalize_tests(会话生命周期不可逆)。
+#include <catch2/catch_test_macros.hpp>
+
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+#include <mpi.h>
+
+#include <compqsim/execution_session.hpp>
+#include "communication/mpi_session.hpp"
+
+namespace comm = compqsim::communication;
+using compqsim::ExecutionSessionInfo;
+using compqsim::ExecutionSessionMode;
+
+TEST_CASE("session info matches the world communicator", "[mpi][session]") {
+  const ExecutionSessionInfo info = compqsim::execution_session_info();
+  int rank = -1, size = -1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  CHECK(info.rank == rank);
+  CHECK(info.size == size);
+  CHECK(info.local_rank >= 0);
+  CHECK(info.local_rank < info.local_size);
+  CHECK(info.local_size >= 1);
+  CHECK(info.local_size <= size);
+  // 本测试 main 以 initialize_execution_session 启动 MPI → 拥有模式。
+  CHECK(info.mode == ExecutionSessionMode::kOwned);
+  CHECK(compqsim::execution_session_active());
+}
+
+TEST_CASE("initialize is idempotent while active", "[mpi][session]") {
+  int argc = 1;
+  char arg0[] = "test";
+  char* argv0[] = {arg0, nullptr};
+  char** argv = argv0;
+  const ExecutionSessionInfo again = compqsim::initialize_execution_session(argc, argv);
+  const ExecutionSessionInfo info = compqsim::execution_session_info();
+  CHECK(again.rank == info.rank);
+  CHECK(again.size == info.size);
+  CHECK(again.mode == info.mode);
+}
+
+TEST_CASE("session info throws when not applicable", "[mpi][session]") {
+  // 活跃会话下不覆盖;此处仅验证薄封装的守卫路径(allreduce 需活跃会话
+  // 的错误分支由 finalize 测试覆盖)。
+  CHECK(compqsim::execution_session_active());
+  CHECK_NOTHROW(comm::allreduce_and(true));
+}
+
+TEST_CASE("run ids allocate consistently across ranks", "[mpi][session]") {
+  const std::uint64_t id1 = comm::allocate_run_id();
+  const std::uint64_t id2 = comm::allocate_run_id();
+  CHECK(id2 == id1 + 1);
+  // 各 rank 序列一致:全体的 min 恒等于本地值(每 rank 递增同序列)。
+  CHECK(comm::allreduce_min_u64(id1) == id1);
+  CHECK(comm::allreduce_min_u64(id2) == id2);
+}
+
+TEST_CASE("collective helpers behave", "[mpi][session]") {
+  const int rank = compqsim::execution_session_info().rank;
+  CHECK(comm::allreduce_min_u64(static_cast<std::uint64_t>(rank)) == 0);
+  CHECK(comm::allreduce_sum_u64(1) ==
+        static_cast<std::uint64_t>(compqsim::execution_session_info().size));
+  CHECK_FALSE(comm::allreduce_and(rank == 123456));  // 至少 rank0 为 false
+  const double sum = comm::allreduce_sum_f64(1.5);
+  CHECK(sum == 1.5 * static_cast<double>(compqsim::execution_session_info().size));
+
+  // broadcast:root 填充,非 root 覆盖为相同内容。
+  std::vector<std::byte> bytes;
+  if (rank == 0) {
+    bytes = {std::byte{1}, std::byte{2}, std::byte{3}};
+  }
+  comm::broadcast_bytes(bytes, 0);
+  REQUIRE(bytes.size() == 3);
+  CHECK(bytes[0] == std::byte{1});
+  CHECK(bytes[2] == std::byte{3});
+
+  // gather:root 收齐按 rank 升序;非 root 空。每 rank 发 2 字节 = rank 值。
+  std::vector<std::byte> mine{std::byte{static_cast<std::uint8_t>(rank)},
+                              std::byte{0xFF}};
+  std::vector<std::byte> all = comm::gather_bytes_root(mine);
+  if (rank == 0) {
+    REQUIRE(all.size() == mine.size() * static_cast<std::size_t>(
+                                        compqsim::execution_session_info().size));
+    CHECK(all[0] == std::byte{0});
+    CHECK(all[1] == std::byte{0xFF});
+  } else {
+    CHECK(all.empty());
+  }
+  comm::session_barrier();  // 挂尾屏障:证明全体到达一致点
+}

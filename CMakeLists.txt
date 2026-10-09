@@ -9,6 +9,10 @@ option(COMPQSIM_BUILD_HIP "Build the optional HIP backend (requires Hygon DTK)" 
 option(COMPQSIM_WITH_HIPSZ
        "Build the hipSZ compression adapter (requires a hipSZ install; enabled via the \
 dtk-hip-*-hipsz presets, never by directory sniffing)" OFF)
+option(COMPQSIM_WITH_MPI
+       "Build the distributed execution layer (requires OpenMPI; ADR 0008). Enables \
+compqsim_dist and the MPI test suite; simulate() stays single-process until the \
+window driver lands" OFF)
 option(COMPQSIM_WITH_TESTS "Build tests" ON)
 option(COMPQSIM_WITH_EXAMPLES "Build examples" ON)
 
@@ -34,6 +38,8 @@ configure_file(
 # Core library: pure C++17, no HIP / MPI / compression-library dependency.
 # COMPQSIM_BUILD_HIP=OFF 时工厂 stub 编入本库;=ON 时强符号唯一存在于
 # compqsim_hip(漏链即构建期 undefined reference,无运行期注册)。
+# 执行会话 stub 同理:COMPQSIM_WITH_MPI=OFF 时编入本库(调用即抛错),
+# =ON 时真实现唯一存在于 compqsim_dist —— 编译期互斥。
 set(COMPQSIM_CORE_SOURCES
   src/backend/backend_info.cpp
   src/backend/prepare_gates.cpp
@@ -47,12 +53,17 @@ set(COMPQSIM_CORE_SOURCES
   src/planner/gate_semantics.cpp
   src/planner/plan_validation.cpp
   src/planner/planner.cpp
+  src/runtime/device_binding.cpp
   src/runtime/result.cpp
   src/runtime/runtime.cpp
   src/runtime/simulator.cpp
+  src/runtime/window_admission.cpp
   src/state/compressed_state.cpp)
 if(NOT COMPQSIM_BUILD_HIP)
   list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp)
+endif()
+if(NOT COMPQSIM_WITH_MPI)
+  list(APPEND COMPQSIM_CORE_SOURCES src/runtime/execution_session_stub.cpp)
 endif()
 add_library(compqsim ${COMPQSIM_CORE_SOURCES})
 add_library(compqsim::compqsim ALIAS compqsim)
@@ -124,6 +135,32 @@ if(COMPQSIM_BUILD_HIP)
 endif()
 
 # ---------------------------------------------------------------------------
+# Communication base (always built; MPI-free): wire format + loopback transport.
+# Runtime 只描述块传输;聚合/打包/线格式在此层(MPI 请求与描述协商留在
+# compqsim_dist 的 MPI 实现内 —— check_deps 守卫 <mpi.h> 边界)。
+add_library(compqsim_comm
+  src/communication/wire_format.cpp
+  src/communication/loopback_exchange.cpp)
+target_link_libraries(compqsim_comm PUBLIC compqsim::compqsim)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(compqsim_comm PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# ---------------------------------------------------------------------------
+# Distributed execution layer (COMPQSIM_WITH_MPI=ON; ADR 0008)。
+if(COMPQSIM_WITH_MPI)
+  find_package(MPI REQUIRED)
+  add_library(compqsim_dist
+    src/communication/mpi_session.cpp
+    src/communication/mpi_exchange.cpp)
+  target_link_libraries(compqsim_dist
+    PUBLIC compqsim::compqsim compqsim_comm MPI::MPI_CXX)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(compqsim_dist PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # CLI (thin entry; no simulation logic of its own).
 add_executable(compqsim_cli apps/compqsim_cli.cpp)
 target_link_libraries(compqsim_cli PRIVATE compqsim::compqsim)
@@ -147,6 +184,7 @@ add_library(compqsim_public_headers STATIC
   tests/headers/circuit.tu.cpp
   tests/headers/circuit_builder.tu.cpp
   tests/headers/circuit_validation.tu.cpp
+  tests/headers/execution_session.tu.cpp
   tests/headers/options.tu.cpp
   tests/headers/qasm.tu.cpp
   tests/headers/result.tu.cpp
@@ -162,14 +200,19 @@ if(COMPQSIM_WITH_TESTS)
   add_executable(compqsim_tests
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
+    tests/unit/device_binding_tests.cpp
     tests/unit/executor_prepare_tests.cpp
     tests/unit/layout_tests.cpp
     tests/unit/options_tests.cpp
     tests/unit/planner_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp
-    tests/unit/state_tests.cpp)
-  target_link_libraries(compqsim_tests PRIVATE compqsim::compqsim Catch2::Catch2WithMain)
+    tests/unit/state_tests.cpp
+    tests/unit/window_admission_tests.cpp
+    tests/unit/wire_format_tests.cpp
+    tests/unit/loopback_e2e_tests.cpp)
+  target_link_libraries(compqsim_tests
+    PRIVATE compqsim::compqsim compqsim_comm Catch2::Catch2WithMain)
   if(COMPQSIM_BUILD_HIP)
     # simulate() 引用工厂强符号:HIP 构建下单元测试同样链接 compqsim_hip。
     target_link_libraries(compqsim_tests PRIVATE compqsim_hip)
@@ -183,6 +226,36 @@ if(COMPQSIM_WITH_TESTS)
   add_test(NAME cli_frontend_tests
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/cli_tests.sh
             $<TARGET_FILE:compqsim_cli> ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+
+  # MPI 进程测试(COMPQSIM_WITH_MPI=ON;一可执行一集体场景,经 wrapper 以
+  # np∈{1,2,3,5} 注册 —— 超时/root 授权/退出码聚合见 tests/mpi/run_mpi.sh)。
+  if(COMPQSIM_WITH_MPI)
+    add_executable(compqsim_mpi_tests
+      tests/mpi/main.cpp
+      tests/mpi/session_contract_tests.cpp
+      tests/mpi/exchange_tests.cpp)
+    target_link_libraries(compqsim_mpi_tests
+      PRIVATE compqsim_dist Catch2::Catch2)
+    target_include_directories(compqsim_mpi_tests
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    foreach(np 1 2 3 5)
+      add_test(NAME mpi_tests_np${np}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
+                $<TARGET_FILE:compqsim_mpi_tests>)
+    endforeach()
+
+    # 会话生命周期契约(独立可执行:owned 重入拒绝 / borrowed 不碰 MPI)。
+    add_executable(compqsim_mpi_finalize_tests tests/mpi/finalize_lifecycle_tests.cpp)
+    target_link_libraries(compqsim_mpi_finalize_tests PRIVATE compqsim_dist)
+    add_test(NAME mpi_finalize_lifecycle_tests
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
+              $<TARGET_FILE:compqsim_mpi_finalize_tests>)
+    add_executable(compqsim_mpi_borrowed_tests tests/mpi/borrowed_session_tests.cpp)
+    target_link_libraries(compqsim_mpi_borrowed_tests PRIVATE compqsim_dist)
+    add_test(NAME mpi_borrowed_session_tests
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
+              $<TARGET_FILE:compqsim_mpi_borrowed_tests>)
+  endif()
 
   # 语料测试：与普通单元测试同样无条件注册；必需语料缺失时明确失败。
   add_executable(compqsim_corpus_tests

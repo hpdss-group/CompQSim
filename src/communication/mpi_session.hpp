@@ -14,9 +14,16 @@ namespace communication {
 // ---- 集合通信薄封装(全部作用于会话通信域;未初始化会话抛错)----
 
 std::uint64_t allreduce_min_u64(std::uint64_t value);
+std::uint64_t allreduce_max_u64(std::uint64_t value);
 std::uint64_t allreduce_sum_u64(std::uint64_t value);
 bool allreduce_and(bool value);
 double allreduce_sum_f64(double value);
+
+// 向量就地求和归约(单次 Allreduce;长度必须全体一致)。
+void allreduce_sum_f64_inplace(std::vector<double>& values);
+
+// 节点内(SHARED 通信域)交换 u64:设备物理唯一性检查用。
+std::vector<std::uint64_t> local_allgather_u64(std::uint64_t value);
 
 // root 侧广播字节缓冲(先广播长度,再广播内容);非 root 侧 buf 被覆盖。
 void broadcast_bytes(std::vector<std::byte>& buffer, int root);

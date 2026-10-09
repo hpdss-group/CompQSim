@@ -114,17 +114,19 @@ void MpiBlockExchange::submit(std::vector<OutboundBlocks> outbound) {
   std::vector<int> recv_counts(static_cast<std::size_t>(R), 0);
   MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT,
                MPI_COMM_WORLD);
-  std::vector<int> recv_displacements(static_cast<std::size_t>(R) + 1, 0);
+  // 位移 = 各源/目标的起始位置(先写 [r] 再累计;写 [r+1] 会整体错位,
+  // raw 块尺寸均一时重叠写入同值而侥幸掩盖,hipSZ 变长载荷即暴露)。
+  std::vector<int> recv_displacements(static_cast<std::size_t>(R), 0);
   int total_in = 0;
   for (int r = 0; r < R; ++r) {
-    recv_displacements[static_cast<std::size_t>(r) + 1] = total_in;
+    recv_displacements[static_cast<std::size_t>(r)] = total_in;
     total_in += recv_counts[static_cast<std::size_t>(r)];
   }
   std::vector<int> recv_lengths(static_cast<std::size_t>(std::max(total_in, 0)), 0);
-  std::vector<int> send_displacements(static_cast<std::size_t>(R) + 1, 0);
+  std::vector<int> send_displacements(static_cast<std::size_t>(R), 0);
   int total_out = 0;
   for (int r = 0; r < R; ++r) {
-    send_displacements[static_cast<std::size_t>(r) + 1] = total_out;
+    send_displacements[static_cast<std::size_t>(r)] = total_out;
     total_out += send_counts[static_cast<std::size_t>(r)];
   }
   MPI_Alltoallv(send_lengths.data(), send_counts.data(), send_displacements.data(),
@@ -229,7 +231,18 @@ std::vector<compression::CompressedBlock> MpiBlockExchange::wait() {
               MPI_BYTE, dst, kWireTag, MPI_COMM_WORLD, &requests[n_in + i]);
   }
   if (!requests.empty()) {
-    MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+    std::vector<MPI_Status> statuses(requests.size());
+    MPI_Waitall(static_cast<int>(requests.size()), requests.data(), statuses.data());
+    // 防御:实际到达字节数必须与协商长度一致(不依赖 decode 侧的间接症状)。
+    for (std::size_t i = 0; i < n_in; ++i) {
+      int actual = 0;
+      if (MPI_Get_count(&statuses[i], MPI_BYTE, &actual) != MPI_SUCCESS ||
+          static_cast<std::uint64_t>(actual) != st_->incoming[i].length) {
+        throw_exchange("received " + std::to_string(actual) + " bytes from rank " +
+                       std::to_string(st_->incoming[i].src) + ", negotiated " +
+                       std::to_string(st_->incoming[i].length));
+      }
+    }
   }
 
   // 解包(按源端点升序、源内保持发送序 —— incoming 已按 (src, 序) 排列)。

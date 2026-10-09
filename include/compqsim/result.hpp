@@ -72,7 +72,8 @@ class SimulationResult {
 
   friend SimulationResult simulate(const Circuit&, const Options&);
   friend SimulationResult make_simulation_result(CompressedState&&, double,
-                                                 const RunStats&, const Options&);
+                                                 const RunStats&, const Options&,
+                                                 std::uint64_t run_id);
   explicit SimulationResult(std::unique_ptr<Impl> impl);
 };
 

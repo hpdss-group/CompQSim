@@ -13,12 +13,16 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "communication/exchange.hpp"
+#include "communication/mpi_exchange.hpp"
+#include "communication/wire_format.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
 #include "planner/planner.hpp"
 #include "runtime/result_factory.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/window_driver.hpp"
 #include "state/compressed_state.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/reference_sim.hpp"
@@ -48,11 +52,30 @@ double l2_error(const std::vector<C>& got, const std::vector<C>& want) {
 
 Options hipsz_options(std::size_t b, std::size_t g, double eb) {
   Options options;
+  options.device_id = 0;  // 驱动级组合不含装配层解析,显式指定设备 0
   options.block_qubits = b;
   options.group_qubits = g;
   options.codec = "hipsz";
   options.abs_error_bound = eb;
   return options;
+}
+
+// 驱动级组合(与 simulate 生产路径同一 execute_distributed;R=1 分片)。
+struct DistRun {
+  compqsim::CompressedState state;
+  std::unique_ptr<ExecutionContext> context;
+};
+DistRun run_dist(const Circuit& circuit, const Options& options) {
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  auto context = compqsim::create_execution_context(options, p);
+  compqsim::CompressedState state(p.layout, 0, 1);
+  compqsim::initialize_state(state, options, *context);
+  compqsim::communication::ExchangeConfig cfg;
+  cfg.message_bound = compqsim::communication::message_upper_bound(
+      options.aggregate_bytes, options.codec, p.layout.block_qubits);
+  compqsim::communication::MpiBlockExchange exchange(cfg);
+  compqsim::execute_distributed(p, state, options, *context, exchange);
+  return DistRun{std::move(state), std::move(context)};
 }
 
 std::vector<C> full_state(SimulationResult& result, std::size_t n) {
@@ -155,7 +178,8 @@ TEST_CASE("hipsz streaming init never materializes a dense host state", "[runtim
 
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
   auto context = compqsim::create_execution_context(options, p);
-  auto state = compqsim::initialize_state(p.layout, options, *context);
+  compqsim::CompressedState state(p.layout, 0, 1);
+  compqsim::initialize_state(state, options, *context);
 
   const std::uint64_t dense_bytes = (std::uint64_t{1} << 14) * 16;
   const auto storage = state.storage_statistics();
@@ -172,10 +196,9 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
   const Circuit circuit = CircuitBuilder(12).h(0).cnot(0, 9).t(2).build();
   const Options options = hipsz_options(8, 10, 1e-6);
 
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
-  auto context = compqsim::create_execution_context(options, p);
-  auto state = compqsim::initialize_state(p.layout, options, *context);
-  compqsim::execute(p, state, options, *context);
+  DistRun run = run_dist(circuit, options);
+  auto& state = run.state;
+  auto& context = run.context;
   REQUIRE(state.storage_statistics().block_count == (std::uint64_t{1} << 4));
 
   // 用查询上下文解出块 3 的字节(与结果查询同一路径)。
@@ -202,7 +225,8 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
 
   // 混合状态查询:块 3 走 Raw 路径,其余走 hipSZ;与参考态在误差预算内。
   auto result = compqsim::make_simulation_result(std::move(state), circuit.global_phase,
-                                                 context->stats(), options);
+                                                 context->stats(), options,
+                                                 /*run_id=*/1);
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
   const std::vector<C> got = full_state(result, 12);
   double sum_eb = 0.0;

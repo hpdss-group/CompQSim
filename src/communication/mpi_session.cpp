@@ -137,6 +137,13 @@ std::uint64_t allreduce_min_u64(std::uint64_t value) {
   return out;
 }
 
+std::uint64_t allreduce_max_u64(std::uint64_t value) {
+  require_active("allreduce_max_u64");
+  std::uint64_t out = value;
+  MPI_Allreduce(&value, &out, 1, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+  return out;
+}
+
 std::uint64_t allreduce_sum_u64(std::uint64_t value) {
   require_active("allreduce_sum_u64");
   std::uint64_t out = value;
@@ -157,6 +164,19 @@ double allreduce_sum_f64(double value) {
   double out = value;
   MPI_Allreduce(&value, &out, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
   return out;
+}
+
+void allreduce_sum_f64_inplace(std::vector<double>& values) {
+  require_active("allreduce_sum_f64_inplace");
+  if (values.empty()) {
+    return;
+  }
+  if (values.size() > static_cast<std::size_t>(0x7FFFFFFF)) {
+    throw std::runtime_error(
+        "compqsim: allreduce_sum_f64_inplace: vector exceeds MPI count limit");
+  }
+  MPI_Allreduce(MPI_IN_PLACE, values.data(), static_cast<int>(values.size()), MPI_DOUBLE,
+                MPI_SUM, MPI_COMM_WORLD);
 }
 
 void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
@@ -206,6 +226,15 @@ std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) 
 void session_barrier() {
   require_active("session_barrier");
   MPI_Barrier(MPI_COMM_WORLD);
+}
+
+std::vector<std::uint64_t> local_allgather_u64(std::uint64_t value) {
+  require_active("local_allgather_u64");
+  const SessionState& st = state();
+  const std::size_t n = static_cast<std::size_t>(st.local_size);
+  std::vector<std::uint64_t> all(n, 0);
+  MPI_Allgather(&value, 1, MPI_UINT64_T, all.data(), 1, MPI_UINT64_T, st.local_comm);
+  return all;
 }
 
 void session_abort(int code) {

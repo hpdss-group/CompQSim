@@ -20,8 +20,18 @@ constexpr std::size_t kMaxBudgetMb = std::numeric_limits<std::size_t>::max() >> 
 }  // namespace
 
 void Options::validate() const {
-  if (device_id < 0) {
-    throw_invalid("Options::device_id must be >= 0, got " + std::to_string(device_id));
+  if (device_id < -1) {
+    throw_invalid("Options::device_id must be -1 (auto) or >= 0, got " +
+                  std::to_string(device_id));
+  }
+  if (aggregate_blocks == 0 || aggregate_blocks > 0xFFFF) {
+    throw_invalid("Options::aggregate_blocks must be in [1, 65535], got " +
+                  std::to_string(aggregate_blocks));
+  }
+  if (aggregate_bytes < 64) {
+    throw_invalid("Options::aggregate_bytes must be >= 64 (message header + envelope), "
+                  "got " +
+                  std::to_string(aggregate_bytes));
   }
   if (block_qubits != 0 && block_qubits > kMaxQubits) {
     throw_invalid("Options::block_qubits must be 0 (default) or in [1, 63], got " +
@@ -46,7 +56,8 @@ void Options::validate() const {
   } else if (abs_error_bound != 0.0) {
     throw_invalid("Options::abs_error_bound is only valid with codec \"hipsz\"");
   }
-  if (device_memory_budget_mb > kMaxBudgetMb || host_memory_budget_mb > kMaxBudgetMb) {
+  if (device_memory_budget_mb > kMaxBudgetMb || host_memory_budget_mb > kMaxBudgetMb ||
+      window_host_budget_mb > kMaxBudgetMb) {
     throw_invalid("Options memory budget too large to represent in bytes");
   }
 }

@@ -1,6 +1,7 @@
-// Options 契约测试(HIP-free)。backend 字段已删除(生产路径唯一 = HIP),
-// 新字段:block_qubits / group_qubits / codec / abs_error_bound /
-// device_memory_budget_mb / host_memory_budget_mb。
+// Options 契约测试(HIP-free)。backend 字段已删除(生产路径唯一 = HIP +
+// MPI 分布式引擎,ADR 0008);device_id 默认 -1 = auto(进入执行/查询
+// 上下文前一次性解析,见 runtime/device_binding.hpp);通信打包阈值与
+// 窗口预算为纯性能参数(不进计划指纹)。
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
@@ -13,18 +14,47 @@ using compqsim::Options;
 
 TEST_CASE("options defaults are valid", "[options]") {
   Options options;
-  REQUIRE(options.device_id == 0);
+  REQUIRE(options.device_id == -1);  // auto:可见设备数/local rank 规则解析
   REQUIRE(options.block_qubits == 0);
   REQUIRE(options.group_qubits == 0);
   REQUIRE(options.codec == "raw");
   REQUIRE(options.abs_error_bound == 0.0);
+  REQUIRE(options.aggregate_blocks == 8);
+  REQUIRE(options.aggregate_bytes == (std::uint64_t{4} << 20));
+  REQUIRE(options.window_host_budget_mb == 0);
   REQUIRE_NOTHROW(options.validate());
 }
 
-TEST_CASE("options rejects negative device id", "[options]") {
-  Options options;
-  options.device_id = -1;
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+TEST_CASE("options validates device id sentinel range", "[options]") {
+  Options auto_mode;
+  auto_mode.device_id = -1;
+  REQUIRE_NOTHROW(auto_mode.validate());
+
+  Options explicit_mode;
+  explicit_mode.device_id = 3;
+  REQUIRE_NOTHROW(explicit_mode.validate());
+
+  Options too_negative;
+  too_negative.device_id = -2;
+  CHECK_THROWS_AS(too_negative.validate(), std::invalid_argument);
+}
+
+TEST_CASE("options validates communication thresholds", "[options]") {
+  Options zero_blocks;
+  zero_blocks.aggregate_blocks = 0;
+  CHECK_THROWS_AS(zero_blocks.validate(), std::invalid_argument);
+
+  Options huge_blocks;
+  huge_blocks.aggregate_blocks = 70000;  // > u16 count 字段
+  CHECK_THROWS_AS(huge_blocks.validate(), std::invalid_argument);
+
+  Options tiny_bytes;
+  tiny_bytes.aggregate_bytes = 16;  // 小于消息头+信封
+  CHECK_THROWS_AS(tiny_bytes.validate(), std::invalid_argument);
+
+  Options fine;
+  fine.aggregate_bytes = 4096;
+  REQUIRE_NOTHROW(fine.validate());
 }
 
 TEST_CASE("options validates block and group widths", "[options]") {

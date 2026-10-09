@@ -54,16 +54,18 @@ set(COMPQSIM_CORE_SOURCES
   src/planner/plan_validation.cpp
   src/planner/planner.cpp
   src/runtime/device_binding.cpp
-  src/runtime/result.cpp
+  src/runtime/plan_digest.cpp
   src/runtime/runtime.cpp
-  src/runtime/simulator.cpp
   src/runtime/window_admission.cpp
   src/state/compressed_state.cpp)
 if(NOT COMPQSIM_BUILD_HIP)
   list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp)
 endif()
 if(NOT COMPQSIM_WITH_MPI)
-  list(APPEND COMPQSIM_CORE_SOURCES src/runtime/execution_session_stub.cpp)
+  list(APPEND COMPQSIM_CORE_SOURCES
+    src/runtime/execution_session_stub.cpp
+    src/runtime/result_stub.cpp
+    src/runtime/simulate_stub.cpp)
 endif()
 add_library(compqsim ${COMPQSIM_CORE_SOURCES})
 add_library(compqsim::compqsim ALIAS compqsim)
@@ -115,6 +117,7 @@ if(COMPQSIM_BUILD_HIP)
   endif()
 
   set(COMPQSIM_HIP_SOURCES
+    src/backend/hip/context_devices.hip
     src/backend/hip/execution_context.hip
     src/backend/hip/executor.hip
     src/backend/hip/hip_backend.hip
@@ -148,13 +151,21 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Distributed execution layer (COMPQSIM_WITH_MPI=ON; ADR 0008)。
+# simulate()/SimulationResult 的唯一实现在此(旧单进程实现已删除);
+# CPU 无 MPI 构建由 core 内 stub 提供编译期互斥的报错实现。
 if(COMPQSIM_WITH_MPI)
   find_package(MPI REQUIRED)
   add_library(compqsim_dist
     src/communication/mpi_session.cpp
-    src/communication/mpi_exchange.cpp)
+    src/communication/mpi_exchange.cpp
+    src/runtime/distributed_result.cpp
+    src/runtime/distributed_simulator.cpp
+    src/runtime/window_driver.cpp)
   target_link_libraries(compqsim_dist
     PUBLIC compqsim::compqsim compqsim_comm MPI::MPI_CXX)
+  if(COMPQSIM_BUILD_HIP)
+    target_link_libraries(compqsim_dist PUBLIC compqsim_hip)
+  endif()
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(compqsim_dist PRIVATE -Wall -Wextra -Wpedantic)
   endif()
@@ -214,9 +225,13 @@ if(COMPQSIM_WITH_TESTS)
   target_link_libraries(compqsim_tests
     PRIVATE compqsim::compqsim compqsim_comm Catch2::Catch2WithMain)
   if(COMPQSIM_BUILD_HIP)
-    # simulate() 引用工厂强符号:HIP 构建下单元测试同样链接 compqsim_hip。
+    # 执行工厂强符号:HIP 构建下单元测试同样链接 compqsim_hip。
     target_link_libraries(compqsim_tests PRIVATE compqsim_hip)
     target_compile_definitions(compqsim_tests PRIVATE COMPQSIM_TESTS_HAS_HIP=1)
+  endif()
+  if(COMPQSIM_WITH_MPI)
+    target_compile_definitions(compqsim_tests PRIVATE COMPQSIM_TESTS_HAS_MPI=1)
+    target_link_libraries(compqsim_tests PRIVATE compqsim_dist)
   endif()
   target_include_directories(compqsim_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_definitions(compqsim_tests PRIVATE
@@ -257,6 +272,24 @@ if(COMPQSIM_WITH_TESTS)
               $<TARGET_FILE:compqsim_mpi_borrowed_tests>)
   endif()
 
+  # 分布式执行正确性矩阵(需要 HIP+MPI:一卡一 rank,np∈{1,2,4,8})。
+  if(COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP)
+    add_executable(compqsim_dist_tests
+      tests/dist/main.cpp
+      tests/dist/dist_exec_tests.cpp)
+    target_link_libraries(compqsim_dist_tests
+      PRIVATE compqsim_dist compqsim_hip Catch2::Catch2)
+    target_include_directories(compqsim_dist_tests
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_definitions(compqsim_dist_tests
+      PRIVATE COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
+    foreach(np 1 2 4 8)
+      add_test(NAME dist_exec_np${np}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
+                $<TARGET_FILE:compqsim_dist_tests>)
+    endforeach()
+  endif()
+
   # 语料测试：与普通单元测试同样无条件注册；必需语料缺失时明确失败。
   add_executable(compqsim_corpus_tests
     tests/corpus/frontend_corpus_bmqsim.cpp
@@ -288,23 +321,29 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME hip_executor_tests COMMAND compqsim_hip_executor_tests)
 
     # Blocked-runtime tests: manual plans + public simulate() + MQT gold values
-    # through the production blocked path (Catch2; plain add_test like above).
-    set(COMPQSIM_RUNTIME_TEST_SOURCES
-      tests/hip/d4_executor_tests.cpp
-      tests/hip/runtime_raw_tests.cpp
-      tests/hip/simulate_corpus_hip.cpp
-      tests/hip/simulate_public_tests.cpp)
-    if(COMPQSIM_WITH_HIPSZ)
-      list(APPEND COMPQSIM_RUNTIME_TEST_SOURCES tests/hip/hipsz_runtime_tests.cpp)
+    # through the production blocked path。simulate() 为 SPMD 集体(ADR 0008)
+    # —— 这些测试只在 HIP+MPI 构建注册,经 session main 以 singleton 运行。
+    if(COMPQSIM_WITH_MPI)
+      set(COMPQSIM_RUNTIME_TEST_SOURCES
+        tests/hip/mpi/runtime_tests_main.cpp
+        tests/hip/d4_executor_tests.cpp
+        tests/hip/runtime_raw_tests.cpp
+        tests/hip/simulate_corpus_hip.cpp
+        tests/hip/simulate_public_tests.cpp)
+      if(COMPQSIM_WITH_HIPSZ)
+        list(APPEND COMPQSIM_RUNTIME_TEST_SOURCES tests/hip/hipsz_runtime_tests.cpp)
+      endif()
+      add_executable(compqsim_hip_runtime_tests ${COMPQSIM_RUNTIME_TEST_SOURCES})
+      target_link_libraries(compqsim_hip_runtime_tests
+        PRIVATE compqsim_hip compqsim_dist Catch2::Catch2)
+      target_include_directories(compqsim_hip_runtime_tests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+      target_compile_definitions(compqsim_hip_runtime_tests
+        PRIVATE COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
+      add_test(NAME hip_runtime_tests
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
+                $<TARGET_FILE:compqsim_hip_runtime_tests>)
     endif()
-    add_executable(compqsim_hip_runtime_tests ${COMPQSIM_RUNTIME_TEST_SOURCES})
-    target_link_libraries(compqsim_hip_runtime_tests
-      PRIVATE compqsim_hip Catch2::Catch2WithMain)
-    target_include_directories(compqsim_hip_runtime_tests
-      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    target_compile_definitions(compqsim_hip_runtime_tests
-      PRIVATE COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
-    add_test(NAME hip_runtime_tests COMMAND compqsim_hip_runtime_tests)
 
     if(COMPQSIM_WITH_HIPSZ)
       # hipSZ 数值与缓冲契约测试(仅 ON 构建)。
@@ -320,9 +359,11 @@ if(COMPQSIM_WITH_TESTS)
     add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
     target_link_libraries(compqsim_gate_bench PRIVATE compqsim_hip)
 
-    # Blocked-simulation e2e benchmark (standalone; NOT a ctest entry —
-    # four-way comparison protocol in benchmark/blocked_sim/README.md).
-    add_executable(compqsim_blocked_bench benchmark/blocked_sim/blocked_sim.cpp)
-    target_link_libraries(compqsim_blocked_bench PRIVATE compqsim_hip)
+    # Blocked-simulation e2e benchmark (调用 simulate() 集体入口 → 仅
+    # HIP+MPI 构建可运行;standalone,不注册 ctest)。
+    if(COMPQSIM_WITH_MPI)
+      add_executable(compqsim_blocked_bench benchmark/blocked_sim/blocked_sim.cpp)
+      target_link_libraries(compqsim_blocked_bench PRIVATE compqsim_hip compqsim_dist)
+    endif()
   endif()
 endif()

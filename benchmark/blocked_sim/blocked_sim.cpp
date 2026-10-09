@@ -11,6 +11,7 @@
 
 #include <compqsim/circuit.hpp>
 #include <compqsim/circuit_builder.hpp>
+#include <compqsim/execution_session.hpp>
 #include <compqsim/options.hpp>
 #include <compqsim/result.hpp>
 #include <compqsim/simulator.hpp>
@@ -108,6 +109,11 @@ void run_mode(const Mode& mode, std::size_t n, unsigned layers, unsigned seed) {
 
 int main(int argc, char** argv) {
   force_backend_link();
+  // simulate() 为 SPMD 集体(ADR 0008):基准以 singleton(np=1)运行;
+  // 多 rank 经 mpirun 启动本程序亦可(每 rank 输出各自视角)。
+  int& argc_ref = argc;
+  char**& argv_ref = argv;
+  compqsim::initialize_execution_session(argc_ref, argv_ref);
   const std::size_t n = argc > 1 ? static_cast<std::size_t>(std::atoi(argv[1])) : 20;
   const unsigned layers = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 8;
   const unsigned seed = argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 20261009;
@@ -123,8 +129,10 @@ int main(int argc, char** argv) {
       run_mode(mode, n, layers, seed);
     } catch (const std::exception& error) {
       std::printf("%-14s FAILED: %s\n", mode.name, error.what());
+      compqsim::finalize_execution_session();
       return 1;
     }
   }
+  compqsim::finalize_execution_session();
   return 0;
 }

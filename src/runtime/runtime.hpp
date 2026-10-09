@@ -17,12 +17,18 @@
 
 namespace compqsim {
 
-// 逐块流式初始化:纯数据块(块 0 = |0..0>,其余全零)→ 统一 Codec 编码
-// → 插入 CompressedState。Raw 恒等编码零设备操作(Host 直接构造字节);
-// hipSZ 编码经上下文设备路径(与执行共用同一上下文,单一资源流程)。
-// 任何时刻 Host 都不持有完整稠密态(每块临时缓冲 ≤ 单块)。
-CompressedState initialize_state(const StateLayout& layout, const Options& options,
-                                 ExecutionContext& context);
+// 逐块流式初始化(分布式,ADR 0008 §4):各 rank 只构造自己持有的块
+// (state 的分片身份决定块集;按 k 升序插入),零通信。块 0 的 owner
+// 构造振幅 0 为 1 的块,其余 owner 构造全零块。Raw 恒等编码零设备操作;
+// hipSZ 编码经上下文设备路径。任何时刻 Host 都不持有完整稠密态。
+// 初始化轮误差界照记入 context.stats()。
+void initialize_state(CompressedState& state, const Options& options,
+                      ExecutionContext& context);
+
+// Host 预算检查(持久载荷 + 元数据开销 + 当前 pending;0 预算 = 不检查)。
+// 分布式下由调用方(驱动/装配)在安全点协调使用。
+void check_host_budget(const CompressedState& state, const Options& options,
+                       std::uint64_t pending_bytes, std::uint64_t block_count);
 
 // Stage 执行准备(每 Stage 一次,先于任何提交):对模板中全部可能 Gate
 // 效果预生成 PreparedGate。prepare_stage(stage, b) 的结果只与 stage 配对
@@ -49,12 +55,5 @@ std::vector<compression::CompressedBlock> execute_group(
     const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
     std::uint64_t group, const Options& options, ExecutionContext& context,
     const std::vector<const compression::CompressedBlock*>& inputs);
-
-// 执行计划:逐 Stage(逻辑执行边界,首版每组计算后立即编码写回)逐块组
-// 完成统一流程。新载荷就绪并校验之前不覆盖旧载荷;任一步失败 ⇒ 本次
-// 模拟抛出,不返回貌似完整的结果;已完成块组可能已写回,不承诺回滚。
-// 入口先做执行前验证(validate_plan_for_execute)。
-void execute(const ExecutionPlan& plan, CompressedState& state, const Options& options,
-             ExecutionContext& context);
 
 }  // namespace compqsim

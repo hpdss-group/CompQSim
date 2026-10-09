@@ -25,6 +25,8 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
       .count();
 }
 
+}  // namespace
+
 // Host 预算 = 持久载荷 + 每块元数据开销 + 当前组新旧载荷共存。
 // host_memory_budget_mb == 0 时不检查,仅统计峰值。
 void check_host_budget(const CompressedState& state, const Options& options,
@@ -47,20 +49,22 @@ void check_host_budget(const CompressedState& state, const Options& options,
   }
 }
 
-}  // namespace
-
-CompressedState initialize_state(const StateLayout& layout, const Options& options,
-                                 ExecutionContext& context) {
+void initialize_state(CompressedState& state, const Options& options,
+                      ExecutionContext& context) {
   const auto t0 = std::chrono::steady_clock::now();
+  const StateLayout& layout = state.layout();
   const compression::CodecParams requested =
       compression::make_requested_params(options.codec, options.abs_error_bound);
   const bool identity_host_path =
       std::holds_alternative<compression::RawParams>(requested);
 
-  CompressedState state(layout);
   const std::uint64_t block_amps = layout.block_amplitudes();
 
-  for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+  // 各 rank 只构造自己持有的块(owned id = shard_rank + k·R,k 升序插入)。
+  for (std::uint64_t k = 0; k < state.owned_block_count(); ++k) {
+    const BlockId id =
+        static_cast<BlockId>(state.shard_rank()) +
+        k * static_cast<std::uint64_t>(state.shard_size());
     // 纯数据块:块 0 的振幅 0 为 1,其余全零。
     std::vector<Amplitude> amps(block_amps, Amplitude(0.0, 0.0));
     if (id == 0) {
@@ -119,7 +123,6 @@ CompressedState initialize_state(const StateLayout& layout, const Options& optio
       std::holds_alternative<compression::RawParams>(requested)
           ? 0.0
           : options.abs_error_bound);
-  return state;
 }
 
 StagePreparation prepare_stage(const Stage& stage, std::uint32_t block_qubits) {
@@ -145,8 +148,6 @@ std::vector<compression::CompressedBlock> execute_group(
     const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
     std::uint64_t group, const Options& options, ExecutionContext& context,
     const std::vector<const compression::CompressedBlock*>& inputs) {
-  const compression::CodecParams requested =
-      compression::make_requested_params(options.codec, options.abs_error_bound);
   const std::uint64_t blocks_per_group = it.blocks_per_group();
   if (inputs.size() != blocks_per_group) {
     throw_invalid("execute_group: inputs size " + std::to_string(inputs.size()) +
@@ -157,6 +158,8 @@ std::vector<compression::CompressedBlock> execute_group(
   }
   const std::uint32_t b = it.layout().block_qubits;
   const std::uint64_t block_bytes = it.layout().block_bytes();
+  const compression::CodecParams requested =
+      compression::make_requested_params(options.codec, options.abs_error_bound);
   // 容量校验上界 = 请求 codec 上界与 raw 块字节的较大者(回退载荷是
   // raw 字节,可超过 hipSZ 上界)。
   const std::uint64_t capacity_bound =
@@ -232,58 +235,6 @@ std::vector<compression::CompressedBlock> execute_group(
   }
   context.synchronize();  // 载荷完成:设备缓冲可复用
   return updated;
-}
-
-void execute(const ExecutionPlan& plan, CompressedState& state, const Options& options,
-             ExecutionContext& context) {
-  validate_plan_for_execute(plan, state.layout(), options);
-
-  const auto t0 = std::chrono::steady_clock::now();
-  const std::uint32_t b = plan.layout.block_qubits;
-  const compression::CodecParams requested =
-      compression::make_requested_params(options.codec, options.abs_error_bound);
-  RunStats& stats = context.stats();
-
-  for (const Stage& stage : plan.stages) {
-    const StagePreparation prep = prepare_stage(stage, b);
-
-    BlockGroupIterator it(plan.layout, stage.inner);
-    const std::uint64_t blocks_per_group = it.blocks_per_group();
-
-    for (std::uint64_t group = 0; group < it.group_count(); ++group) {
-      std::vector<const compression::CompressedBlock*> inputs(
-          static_cast<std::size_t>(blocks_per_group));
-      for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
-        inputs[static_cast<std::size_t>(rank)] =
-            &state.read_block(it.block_id(group, rank));
-      }
-      std::vector<compression::CompressedBlock> updated =
-          execute_group(stage, prep, it, group, options, context, inputs);
-
-      std::uint64_t pending_bytes = 0;
-      for (const auto& block : updated) {
-        pending_bytes += block.meta.payload_len;
-      }
-      state.note_transient(pending_bytes);
-      stats.host_peak_transient_bytes = state.storage_statistics().peak_transient_bytes;
-      check_host_budget(state, options, pending_bytes, blocks_per_group);
-      for (auto& block : updated) {
-        state.replace_block(std::move(block));  // 提交:校验后原子替换
-      }
-
-      stats.groups++;
-      stats.blocks_materialized += blocks_per_group;
-      stats.blocks_encoded += blocks_per_group;
-    }
-    stats.stages++;
-    // 每个 Stage 一轮完整重编码;Raw 轮注入零误差。
-    stats.encode_round_error_bounds.push_back(
-        std::holds_alternative<compression::RawParams>(requested)
-            ? 0.0
-            : options.abs_error_bound);
-  }
-
-  stats.execute_wall_ms = ms_since(t0);
 }
 
 }  // namespace compqsim

@@ -3,6 +3,7 @@
 #include "backend/execution_context.hpp"
 
 #include <stdexcept>
+#include <string>
 
 namespace compqsim {
 
@@ -18,6 +19,12 @@ std::unique_ptr<ExecutionContext> create_query_context(const Options&,
   throw std::runtime_error(
       "compqsim: HIP backend not built; query decode requires "
       "COMPQSIM_BUILD_HIP=ON and linking compqsim_hip");
+}
+
+int available_device_count() { return 0; }
+
+std::string device_physical_id(int) {
+  throw std::runtime_error("compqsim: HIP backend not built; no device physical id");
 }
 
 }  // namespace compqsim

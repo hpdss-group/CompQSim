@@ -1,10 +1,12 @@
-// 块组执行 Runtime × Raw 恒等编解码(HIP 设备测试)。
+// 块组执行 Runtime × Raw 恒等编解码(HIP 设备测试,singleton 会话运行)。
 // 覆盖:统一执行流程(Raw)、同块/跨块门、多 Stage 串行写回→再物化、
-// 上下文跨组复用统计、|0..0> 流式初始化、确定性、不同 b/g 容差一致、
-// 失败边界(规划期容量错误先于上下文创建;Stage 失败时已完成段保持、
-// 未开始段载荷完好)。
+// 上下文跨组复用统计、|0..0> 分片初始化、确定性、不同 b/g 容差一致、
+// 失败边界(规划期容量错误先于上下文创建;执行前验证保持已提交状态;
+// Host 预算一次性持久检查)。
 // 正确性对照:reference_sim(CPU 独立解释器,独立数值来源)与稠密 HIP
 // 执行(差分对照,共用执行器);容差口径见 ADR 0004/0005 分级。
+// 执行组织:window_driver(R=1 分片,交换层 self fast path)—— 与
+// simulate() 生产路径同一驱动(ADR 0008),仅省略装配层的指纹/容量协调。
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
@@ -12,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,12 +23,16 @@
 #include "backend/execution_context.hpp"
 #include "backend/executor.hpp"
 #include "backend/hip/executor.hpp"
+#include "communication/exchange.hpp"
+#include "communication/mpi_exchange.hpp"
+#include "communication/wire_format.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "core/layout.hpp"
 #include "hip/support/device_amplitude_buffer.hpp"
 #include "planner/planner.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/window_driver.hpp"
 #include "state/compressed_state.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/reference_sim.hpp"
@@ -37,10 +44,10 @@ using compqsim::ExecutionContext;
 using compqsim::ExecutionPlan;
 using compqsim::Options;
 using compqsim::StateLayout;
-using compqsim::execute;
 using compqsim::initialize_state;
 using compqsim::plan;
 using C = std::complex<double>;
+namespace comm = compqsim::communication;
 
 namespace {
 
@@ -84,19 +91,27 @@ std::vector<C> run_dense_hip(const Circuit& circuit) {
 
 struct BlockedRun {
   compqsim::CompressedState state;
-  const ExecutionPlan* plan;
+  std::unique_ptr<ExecutionContext> context;
 };
 
+// 驱动级组合(与 simulate 生产路径同一 execute_distributed;R=1 分片)。
 BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
   const ExecutionPlan p = plan(circuit, options);
   auto context = compqsim::create_execution_context(options, p);
-  auto state = initialize_state(p.layout, options, *context);
-  execute(p, state, options, *context);
-  return BlockedRun{std::move(state), nullptr};
+  compqsim::CompressedState state(p.layout, 0, 1);
+  initialize_state(state, options, *context);
+
+  comm::ExchangeConfig cfg;
+  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
+                                                p.layout.block_qubits);
+  comm::MpiBlockExchange exchange(cfg);
+  compqsim::execute_distributed(p, state, options, *context, exchange);
+  return BlockedRun{std::move(state), std::move(context)};
 }
 
 Options make_options(std::size_t b, std::size_t g) {
   Options options;
+  options.device_id = 0;  // 驱动级组合不含装配层解析,显式指定设备 0
   options.block_qubits = b;
   options.group_qubits = g;
   return options;
@@ -117,17 +132,14 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
                               .build();
   const Options options = make_options(2, 4);
 
-  const ExecutionPlan p = plan(circuit, options);
-  auto context = compqsim::create_execution_context(options, p);
-  auto state = initialize_state(p.layout, options, *context);
-  execute(p, state, options, *context);
-
-  const std::vector<C> got = state_to_vector(state);
+  const BlockedRun run = run_blocked(circuit, options);
+  const std::vector<C> got = state_to_vector(run.state);
   compqsim::test::require_amplitudes_close(got, run_reference(circuit));
   compqsim::test::require_amplitudes_close(got, run_dense_hip(circuit));
 
-  // 统计:单计划全量遍历,块次 = stages × num_blocks(上下文跨组/跨段复用)。
-  const auto& stats = context->stats();
+  // 统计(R=1:本 rank 执行全部组):块次 = stages × num_blocks。
+  const ExecutionPlan p = plan(circuit, options);
+  const auto& stats = run.context->stats();
   CHECK(stats.stages == p.stages.size());
   std::uint64_t expect_groups = 0;
   for (const auto& st : p.stages) {
@@ -135,8 +147,7 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
     expect_groups += it.group_count();
   }
   CHECK(stats.groups == expect_groups);
-  CHECK(stats.blocks_materialized ==
-        p.stages.size() * p.layout.num_blocks());
+  CHECK(stats.blocks_materialized == p.stages.size() * p.layout.num_blocks());
   CHECK(stats.blocks_encoded == stats.blocks_materialized);
   CHECK(stats.encode_calls_raw == stats.blocks_encoded);
   // Raw:每块字节数恒定,H2D 与 D2H 相等。
@@ -146,9 +157,8 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
   CHECK(stats.host_submit_ms >= 0.0);
   CHECK(stats.device_ms >= 0.0);
 
-  // 存储统计:raw 恰为全态字节;范数保持。
-  CHECK(state.storage_statistics().payload_bytes ==
-        (std::uint64_t{1} << 5) * 16);
+  // 存储统计:raw 恰为全态字节。
+  CHECK(run.state.storage_statistics().payload_bytes == (std::uint64_t{1} << 5) * 16);
 }
 
 TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runtime][raw]") {
@@ -160,7 +170,8 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
   const ExecutionPlan p = plan(circuit, options);
   REQUIRE(p.stages.size() == 2);  // cnot(0,1) 与 cnot(0,2) 分段;t(1) 不分段
   auto context = compqsim::create_execution_context(options, p);
-  auto state = initialize_state(p.layout, options, *context);
+  compqsim::CompressedState state(p.layout, 0, 1);
+  initialize_state(state, options, *context);
 
   // 初始化后即 |0..0>(流式初始化,Host 无全稠密态)。
   {
@@ -172,7 +183,11 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
     }
   }
 
-  execute(p, state, options, *context);
+  comm::ExchangeConfig cfg;
+  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
+                                                p.layout.block_qubits);
+  comm::MpiBlockExchange exchange(cfg);
+  compqsim::execute_distributed(p, state, options, *context, exchange);
   compqsim::test::require_amplitudes_close(state_to_vector(state), run_reference(circuit));
 }
 
@@ -218,40 +233,48 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
   const Options options = make_options(1, 2);
 
   // 基准:完整计划执行。
-  const ExecutionPlan full = plan(circuit, options);
-  auto context = compqsim::create_execution_context(options, full);
-  auto baseline = initialize_state(full.layout, options, *context);
-  execute(full, baseline, options, *context);
+  const BlockedRun baseline_run = run_blocked(circuit, options);
+  const auto& baseline = baseline_run.state;
 
   // 另一状态:先执行,再用“结构非法的计划”(第二段效果位号越界)执行
-  // ——执行前验证在任何提交之前抛出,状态保持已提交内容。
-  auto state = initialize_state(full.layout, options, *context);
-  execute(full, state, options, *context);
+  // ——执行前验证在任何交换/提交之前抛出,状态保持已提交内容。
+  const BlockedRun run = run_blocked(circuit, options);
+  auto& state = const_cast<compqsim::CompressedState&>(run.state);
+  ExecutionPlan full = plan(circuit, options);
   ExecutionPlan sabotaged;
   sabotaged.layout = full.layout;
   sabotaged.stages = full.stages;
   auto effect = sabotaged.stages[1].ops[0].effects[0];
   effect.gate.qubits = {0, 9};  // 局部位号越出工作集宽度
   sabotaged.stages[1].ops[0].effects[0] = effect;
-  REQUIRE_THROWS_AS(execute(sabotaged, state, options, *context),
-                    std::invalid_argument);
+
+  comm::ExchangeConfig cfg;
+  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
+                                                full.layout.block_qubits);
+  comm::MpiBlockExchange exchange(cfg);
+  auto context = compqsim::create_execution_context(options, full);
+  REQUIRE_THROWS_AS(
+      compqsim::execute_distributed(sabotaged, state, options, *context, exchange),
+      std::invalid_argument);
   for (compqsim::BlockId id = 0; id < state.layout().num_blocks(); ++id) {
     CHECK(state.read_block(id).payload == baseline.read_block(id).payload);
   }
 }
 
-TEST_CASE("host budget failure leaves committed groups intact", "[runtime][raw]") {
-  // 显式预算 1 MiB,状态 4 MiB:执行首组提交前即失败,载荷保持初始值。
+TEST_CASE("host budget check rejects oversized persistent state", "[runtime][raw]") {
+  // 显式预算 1 MiB,状态 4 MiB:一次性持久检查在执行前抛出(初始化本身
+  // 不做预算检查;窗口期暂存由集体准入约束 —— ADR 0008 §5/§6)。
   const Circuit circuit = CircuitBuilder(18).h(0).cnot(0, 9).build();
   Options options = make_options(10, 12);
   options.host_memory_budget_mb = 1;
 
   const ExecutionPlan p = plan(circuit, options);
   auto context = compqsim::create_execution_context(options, p);
-  auto state = initialize_state(p.layout, options, *context);
-  REQUIRE_THROWS_AS(execute(p, state, options, *context), std::invalid_argument);
-  // 初始化已完成(初始化不做预算检查),执行首组提交失败:
-  // 全部块保持 |0..0> 字节。
+  compqsim::CompressedState state(p.layout, 0, 1);
+  initialize_state(state, options, *context);
+  REQUIRE_THROWS_AS(compqsim::check_host_budget(state, options, 0, 0),
+                    std::invalid_argument);
+  // 未进入执行:全部块保持 |0..0> 字节。
   const std::vector<C> after = state_to_vector(state);
   REQUIRE(after.size() == (std::size_t{1} << 18));
   CHECK(after[0] == C(1.0, 0.0));
@@ -261,13 +284,13 @@ TEST_CASE("host budget failure leaves committed groups intact", "[runtime][raw]"
 TEST_CASE("codec mismatch is rejected clearly", "[runtime][raw]") {
   const Circuit circuit = CircuitBuilder(2).h(0).build();
   Options options;
+  options.device_id = 0;
   options.codec = "hipsz";
   options.abs_error_bound = 1e-6;
   // 本二进制未编入 hipSZ(测试目标以 WITH_HIPSZ=OFF 构建;ON 构建中
   // 该路径由 hipSZ 契约测试覆盖)。
-  #if !COMPQSIM_TESTS_WITH_HIPSZ
+#if !COMPQSIM_TESTS_WITH_HIPSZ
   const ExecutionPlan p = plan(circuit, options);
-  CHECK_THROWS_AS(compqsim::create_execution_context(options, p),
-                  std::runtime_error);
-  #endif
+  CHECK_THROWS_AS(compqsim::create_execution_context(options, p), std::runtime_error);
+#endif
 }

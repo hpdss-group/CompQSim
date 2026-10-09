@@ -122,6 +122,118 @@ CompressedState initialize_state(const StateLayout& layout, const Options& optio
   return state;
 }
 
+StagePreparation prepare_stage(const Stage& stage, std::uint32_t block_qubits) {
+  StagePreparation prep;
+  prep.ws_qubits = block_qubits + static_cast<std::uint32_t>(stage.inner.size());
+  std::vector<GateOp> local_ops;
+  prep.effect_index.resize(stage.ops.size());
+  for (std::size_t oi = 0; oi < stage.ops.size(); ++oi) {
+    const StageOp& op = stage.ops[oi];
+    prep.effect_index[oi].fill(-1);
+    for (int slot = 0; slot < 4; ++slot) {
+      if (op.effects[slot].kind == OpEffect::Kind::Gate) {
+        prep.effect_index[oi][slot] = static_cast<int>(local_ops.size());
+        local_ops.push_back(op.effects[slot].gate);
+      }
+    }
+  }
+  prep.prepared = prepare_gates(local_ops, prep.ws_qubits);
+  return prep;
+}
+
+std::vector<compression::CompressedBlock> execute_group(
+    const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
+    std::uint64_t group, const Options& options, ExecutionContext& context,
+    const std::vector<const compression::CompressedBlock*>& inputs) {
+  const compression::CodecParams requested =
+      compression::make_requested_params(options.codec, options.abs_error_bound);
+  const std::uint64_t blocks_per_group = it.blocks_per_group();
+  if (inputs.size() != blocks_per_group) {
+    throw_invalid("execute_group: inputs size " + std::to_string(inputs.size()) +
+                  " != blocks per group " + std::to_string(blocks_per_group));
+  }
+  if (prep.effect_index.size() != stage.ops.size()) {
+    throw_invalid("execute_group: preparation does not match stage ops");
+  }
+  const std::uint32_t b = it.layout().block_qubits;
+  const std::uint64_t block_bytes = it.layout().block_bytes();
+  // 容量校验上界 = 请求 codec 上界与 raw 块字节的较大者(回退载荷是
+  // raw 字节,可超过 hipSZ 上界)。
+  const std::uint64_t capacity_bound =
+      std::max(compression::max_encoded_bytes(options.codec, b), block_bytes);
+
+  // 输入:上传 → 解码,逐块完成(输入完成)。编码 IO 设备缓冲整组共用,
+  // 必须“上传一块、解码一块”——后一块的上传会覆盖缓冲中前一块的载荷
+  // (Raw 恒等解码不受影响,载荷直达各自的工作集槽位)。
+  std::vector<BlockId> ids(static_cast<std::size_t>(blocks_per_group));
+  for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
+    const compression::CompressedBlock& block = *inputs[static_cast<std::size_t>(rank)];
+    ids[static_cast<std::size_t>(rank)] = block.id;
+    context.upload_block(rank, block.meta, block.payload.data(), block.payload.size());
+    context.decode_block(rank, block.meta);
+  }
+
+  // 门执行:单一有序模板序列按原序解释。按组由 select 位取值查 effects
+  // 表选择局部效果;连续 Gate 效果合并为一次 apply 提交,遇 Scale 必须
+  // 先提交已收集的 Gate 批再执行 Scale(Scale 两侧的门不得合并提交——
+  // 原序即时应用契约)。
+  {
+    std::vector<PreparedGate> batch;
+    for (std::size_t oi = 0; oi < stage.ops.size(); ++oi) {
+      const StageOp& op = stage.ops[oi];
+      int slot = 0;
+      if (op.select_bits[0] != kNoSelectBit) {
+        slot |= static_cast<int>(it.outer_value(group, op.select_bits[0]));
+      }
+      if (op.select_bits[1] != kNoSelectBit) {
+        slot |= static_cast<int>(it.outer_value(group, op.select_bits[1])) << 1;
+      }
+      const OpEffect& effect = op.effects[slot];
+      if (effect.kind == OpEffect::Kind::Gate) {
+        const int idx = prep.effect_index[oi][slot];
+        batch.push_back(prep.prepared[static_cast<std::size_t>(idx)]);
+      } else if (effect.kind == OpEffect::Kind::Scale) {
+        if (!batch.empty()) {
+          context.apply_gates_ws(batch.data(), batch.size(), prep.ws_qubits);
+          batch.clear();
+        }
+        context.scale_working_set(effect.scale);
+      }
+      // Skip:只跳过当前操作
+    }
+    if (!batch.empty()) {
+      context.apply_gates_ws(batch.data(), batch.size(), prep.ws_qubits);
+    }
+  }
+
+  // 编码 + 回传(长度完成 → 载荷完成),新载荷暂存;不写持久分片。
+  std::vector<compression::CompressedBlock> updated;
+  updated.reserve(static_cast<std::size_t>(blocks_per_group));
+  for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
+    compression::BlockMeta meta;
+    std::uint64_t len = 0;
+    context.encode_block(rank, b, requested, meta, len);
+    if (meta.payload_len != len) {
+      throw_invalid("encode: metadata length mismatch");
+    }
+    if (len > capacity_bound) {
+      throw_invalid("encode: payload length " + std::to_string(len) +
+                    " exceeds capacity bound " + std::to_string(capacity_bound));
+    }
+    if (meta.codec == compression::kCodecRaw && len != block_bytes) {
+      throw_invalid("encode: raw payload length must equal block bytes");
+    }
+    compression::CompressedBlock block;
+    block.id = ids[static_cast<std::size_t>(rank)];
+    block.meta = meta;
+    block.payload.resize(len);
+    context.download_block(rank, b, block.payload.data(), len);
+    updated.push_back(std::move(block));
+  }
+  context.synchronize();  // 载荷完成:设备缓冲可复用
+  return updated;
+}
+
 void execute(const ExecutionPlan& plan, CompressedState& state, const Options& options,
              ExecutionContext& context) {
   validate_plan_for_execute(plan, state.layout(), options);
@@ -133,108 +245,25 @@ void execute(const ExecutionPlan& plan, CompressedState& state, const Options& o
   RunStats& stats = context.stats();
 
   for (const Stage& stage : plan.stages) {
-    // 执行准备(每 Stage 一次,先于任何提交):对模板中全部可能 Gate 效果
-    // 预生成 PreparedGate;每组按 Outer 取值查表选择效果,不为 Outer 组合
-    // 预生成指数规模的门表。
-    const std::uint32_t ws_qubits = b + static_cast<std::uint32_t>(stage.inner.size());
-    std::vector<GateOp> local_ops;
-    std::vector<std::array<int, 4>> effect_index(stage.ops.size());
-    for (std::size_t oi = 0; oi < stage.ops.size(); ++oi) {
-      const StageOp& op = stage.ops[oi];
-      effect_index[oi].fill(-1);
-      for (int slot = 0; slot < 4; ++slot) {
-        if (op.effects[slot].kind == OpEffect::Kind::Gate) {
-          effect_index[oi][slot] = static_cast<int>(local_ops.size());
-          local_ops.push_back(op.effects[slot].gate);
-        }
-      }
-    }
-    const std::vector<PreparedGate> prepared = prepare_gates(local_ops, ws_qubits);
+    const StagePreparation prep = prepare_stage(stage, b);
 
     BlockGroupIterator it(plan.layout, stage.inner);
     const std::uint64_t blocks_per_group = it.blocks_per_group();
-    const std::uint64_t block_bytes = plan.layout.block_bytes();
-    // 容量校验上界 = 请求 codec 上界与 raw 块字节的较大者(回退载荷是
-    // raw 字节,可超过 hipSZ 上界)。
-    const std::uint64_t capacity_bound =
-        std::max(compression::max_encoded_bytes(options.codec, b), block_bytes);
 
     for (std::uint64_t group = 0; group < it.group_count(); ++group) {
-      // 输入:读块 → 上传 → 解码,逐块完成(输入完成)。
-      // 编码 IO 设备缓冲整组共用,必须“上传一块、解码一块”——后一块的
-      // 上传会覆盖缓冲中前一块的载荷(Raw 恒等解码不受影响,载荷直达
-      // 各自的工作集槽位)。
-      std::vector<BlockId> ids(static_cast<std::size_t>(blocks_per_group));
+      std::vector<const compression::CompressedBlock*> inputs(
+          static_cast<std::size_t>(blocks_per_group));
       for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
-        const compression::CompressedBlock& block =
-            state.read_block(it.block_id(group, rank));
-        ids[static_cast<std::size_t>(rank)] = block.id;
-        context.upload_block(rank, block.meta, block.payload.data(),
-                             block.payload.size());
-        context.decode_block(rank, block.meta);
+        inputs[static_cast<std::size_t>(rank)] =
+            &state.read_block(it.block_id(group, rank));
       }
+      std::vector<compression::CompressedBlock> updated =
+          execute_group(stage, prep, it, group, options, context, inputs);
 
-      // 门执行:单一有序模板序列按原序解释。按组由 select 位取值查
-      // effects 表选择局部效果;连续 Gate 效果合并为一次 apply 提交,
-      // 遇 Scale 必须先提交已收集的 Gate 批再执行 Scale(Scale 两侧的
-      // 门不得合并提交——原序即时应用契约)。
-      {
-        std::vector<PreparedGate> batch;
-        for (std::size_t oi = 0; oi < stage.ops.size(); ++oi) {
-          const StageOp& op = stage.ops[oi];
-          int slot = 0;
-          if (op.select_bits[0] != kNoSelectBit) {
-            slot |= static_cast<int>(it.outer_value(group, op.select_bits[0]));
-          }
-          if (op.select_bits[1] != kNoSelectBit) {
-            slot |= static_cast<int>(it.outer_value(group, op.select_bits[1])) << 1;
-          }
-          const OpEffect& effect = op.effects[slot];
-          if (effect.kind == OpEffect::Kind::Gate) {
-            const int idx = effect_index[oi][slot];
-            batch.push_back(prepared[static_cast<std::size_t>(idx)]);
-          } else if (effect.kind == OpEffect::Kind::Scale) {
-            if (!batch.empty()) {
-              context.apply_gates_ws(batch.data(), batch.size(), ws_qubits);
-              batch.clear();
-            }
-            context.scale_working_set(effect.scale);
-          }
-          // Skip:只跳过当前操作
-        }
-        if (!batch.empty()) {
-          context.apply_gates_ws(batch.data(), batch.size(), ws_qubits);
-        }
-      }
-
-      // 编码 + 回传(长度完成 → 载荷完成),新载荷暂存,旧载荷不动。
-      std::vector<compression::CompressedBlock> updated;
-      updated.reserve(static_cast<std::size_t>(blocks_per_group));
       std::uint64_t pending_bytes = 0;
-      for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
-        compression::BlockMeta meta;
-        std::uint64_t len = 0;
-        context.encode_block(rank, b, requested, meta, len);
-        if (meta.payload_len != len) {
-          throw_invalid("encode: metadata length mismatch");
-        }
-        if (len > capacity_bound) {
-          throw_invalid("encode: payload length " + std::to_string(len) +
-                        " exceeds capacity bound " + std::to_string(capacity_bound));
-        }
-        if (meta.codec == compression::kCodecRaw && len != block_bytes) {
-          throw_invalid("encode: raw payload length must equal block bytes");
-        }
-        compression::CompressedBlock block;
-        block.id = ids[static_cast<std::size_t>(rank)];
-        block.meta = meta;
-        block.payload.resize(len);
-        context.download_block(rank, b, block.payload.data(), len);
-        pending_bytes += len;
-        updated.push_back(std::move(block));
+      for (const auto& block : updated) {
+        pending_bytes += block.meta.payload_len;
       }
-      context.synchronize();  // 载荷完成:设备缓冲可复用
-
       state.note_transient(pending_bytes);
       stats.host_peak_transient_bytes = state.storage_statistics().peak_transient_bytes;
       check_host_budget(state, options, pending_bytes, blocks_per_group);

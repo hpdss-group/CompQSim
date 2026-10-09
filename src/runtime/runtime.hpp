@@ -6,8 +6,12 @@
 //   → 创建上下文并检查预算 → 流式初始化 → 执行 → 构造结果。
 #pragma once
 
+#include <array>
+#include <vector>
+
 #include "backend/execution_context.hpp"
 #include "compqsim/options.hpp"
+#include "core/layout.hpp"
 #include "planner/execution_plan.hpp"
 #include "state/compressed_state.hpp"
 
@@ -19,6 +23,32 @@ namespace compqsim {
 // 任何时刻 Host 都不持有完整稠密态(每块临时缓冲 ≤ 单块)。
 CompressedState initialize_state(const StateLayout& layout, const Options& options,
                                  ExecutionContext& context);
+
+// Stage 执行准备(每 Stage 一次,先于任何提交):对模板中全部可能 Gate
+// 效果预生成 PreparedGate。prepare_stage(stage, b) 的结果只与 stage 配对
+// 使用(effect_index 按 stage.ops 下标);每组按 Outer 取值查表选择效果,
+// 不为 Outer 组合预生成指数规模的门表。
+struct StagePreparation {
+  std::uint32_t ws_qubits = 0;                   // b + |inner|
+  std::vector<PreparedGate> prepared;            // 本 Stage 全部可能 Gate 效果
+  std::vector<std::array<int, 4>> effect_index;  // 每 op 每槽 → prepared 下标(-1 无)
+};
+StagePreparation prepare_stage(const Stage& stage, std::uint32_t block_qubits);
+
+// 组执行(分布式执行的 executor 侧核心,ADR 0008 §7):
+//   编码输入(按工作集槽位序 inputs[rank])→ 门执行 → 设备编码 → 回传,
+//   返回更新块(槽位序,含新元数据与载荷)。
+// 边界:不读取、不写入 CompressedState —— 持久分片提交(归属校验 +
+// replace_block)归 owner 侧;返回前 context.synchronize() 已完成
+// (载荷完成)。三段校验失败(长度不符/超容量上界/raw 非恒等)抛
+// std::invalid_argument。容量校验上界 = max(请求 codec 上界, raw 块字节)
+// (回退载荷是 raw 字节,可超过 hipSZ 上界)。
+// 要求:inputs.size() == it.blocks_per_group(),且 inputs 按组内槽位序
+// 给出(调用方负责 it.block_id(group, rank) ↔ inputs[rank] 对应)。
+std::vector<compression::CompressedBlock> execute_group(
+    const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
+    std::uint64_t group, const Options& options, ExecutionContext& context,
+    const std::vector<const compression::CompressedBlock*>& inputs);
 
 // 执行计划:逐 Stage(逻辑执行边界,首版每组计算后立即编码写回)逐块组
 // 完成统一流程。新载荷就绪并校验之前不覆盖旧载荷;任一步失败 ⇒ 本次

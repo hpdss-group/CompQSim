@@ -18,6 +18,7 @@ std::uint64_t allreduce_max_u64(std::uint64_t value);
 std::uint64_t allreduce_sum_u64(std::uint64_t value);
 bool allreduce_and(bool value);
 double allreduce_sum_f64(double value);
+double allreduce_max_f64(double value);
 
 // 向量就地求和归约(单次 Allreduce;长度必须全体一致)。
 void allreduce_sum_f64_inplace(std::vector<double>& values);

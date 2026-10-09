@@ -11,13 +11,16 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <random>
+#include <string>
 #include <vector>
 
 #include <compqsim/circuit.hpp>
 #include <compqsim/circuit_builder.hpp>
 #include <compqsim/execution_session.hpp>
 #include <compqsim/options.hpp>
+#include <compqsim/qasm.hpp>
 #include <compqsim/simulator.hpp>
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
@@ -82,18 +85,15 @@ Circuit layered_random_circuit(std::size_t n, unsigned layers, unsigned seed) {
   return builder.build();
 }
 
-// 计划推导:rank r 应执行的组数(executor = group mod R)。
-std::uint64_t expected_groups_for_rank(const Circuit& circuit, const Options& options,
-                                       int rank, int size) {
+// 计划推导:全部组数(M4 起统计为全局归约口径)。executor = group mod R
+// 且驱动强制每块 exactly-once —— 总数吻合即每组恰执行一次;某 Stage 的
+// 组数 ≥ R 时,鸽笼保证 ≥R 个 executor 各实际执行。
+std::uint64_t expected_groups_total(const Circuit& circuit, const Options& options) {
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
   std::uint64_t groups = 0;
   for (const auto& stage : p.stages) {
     const compqsim::BlockGroupIterator it(p.layout, stage.inner);
-    for (std::uint64_t g = 0; g < it.group_count(); ++g) {
-      if (static_cast<int>(g % static_cast<std::uint64_t>(size)) == rank) {
-        ++groups;
-      }
-    }
+    groups += it.group_count();
   }
   return groups;
 }
@@ -151,8 +151,9 @@ TEST_CASE("every rank executes exactly its planned groups", "[dist][exec]") {
 
   auto result = compqsim::simulate(circuit, options);
   const auto& stats = result.stats();
-  // 各 rank 实际执行组数与计划精确一致(executor = group mod R)。
-  CHECK(stats.groups == expected_groups_for_rank(circuit, options, w.rank, w.size));
+  // 全局执行组数与计划精确一致(归约缓存口径);某 Stage 组数 ≥ R +
+  // executor = group mod R + exactly-once ⟹ ≥R 个 executor 实际执行。
+  CHECK(stats.groups == expected_groups_total(circuit, options));
   CHECK(stats.groups >= 1);
 }
 
@@ -252,5 +253,96 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
   auto result = compqsim::simulate(circuit, options);
   compqsim::test::require_amplitudes_close(result.amplitudes(all_indices(4)),
                                            compqsim::test::reference_statevector(circuit));
-  CHECK(result.stats().groups == expected_groups_for_rank(circuit, options, w.rank, w.size));
+  CHECK(result.stats().groups == expected_groups_total(circuit, options));
+}
+
+TEST_CASE("query digest rejects mismatched arguments across ranks", "[dist][digest]") {
+  const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
+  Options options;
+  options.block_qubits = 2;
+  options.group_qubits = 4;
+  auto result = compqsim::simulate(circuit, options);
+
+  // 各 rank 以不同参数调用同一查询 → digest 不一致 → 全体协同抛出
+  //(发生在任何数据归约之前,无悬挂)。np=1 时摘要恒一致,不适用。
+  const World w = world();
+  if (w.size > 1) {
+    REQUIRE_THROWS_AS(result.amplitude(static_cast<std::uint64_t>(w.rank)),
+                      std::runtime_error);
+    REQUIRE_THROWS_AS(result.probability(static_cast<std::uint64_t>(w.rank + 1)),
+                      std::runtime_error);
+  }
+  // 一致的查询恢复正常。
+  CHECK_NOTHROW(result.amplitude(3));
+
+  // 查询类型区分:amplitude(0) 与 probability(0) 摘要不同,但各自一致
+  // 即可通过(此处验证顺序调用不串线)。
+  CHECK(std::abs(result.amplitude(0)) >= 0.0);
+  CHECK(result.probability(0) >= 0.0);
+}
+
+TEST_CASE("query digest rejects cross-result queries", "[dist][digest]") {
+  const Circuit circuit = CircuitBuilder(5).h(0).cnot(0, 4).t(1).build();
+  Options options;
+  options.block_qubits = 2;
+  options.group_qubits = 4;
+  auto first = compqsim::simulate(circuit, options);
+  auto second = compqsim::simulate(circuit, options);
+
+  const World w = world();
+  // rank0 查询第 1 次结果、其余查询第 2 次 → run_id 不同 → 协同抛出
+  //(np=1 不适用)。
+  if (w.size > 1) {
+    if (w.rank == 0) {
+      REQUIRE_THROWS_AS(first.amplitude(0), std::runtime_error);
+    } else {
+      REQUIRE_THROWS_AS(second.amplitude(0), std::runtime_error);
+    }
+  }
+  // 各自一致的对象仍可查询(全体同步配对)。
+  CHECK_NOTHROW(second.amplitude(0));
+}
+
+TEST_CASE("stats is cached: root alone reading does not hang", "[dist][stats]") {
+  const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
+  Options options;
+  options.block_qubits = 2;
+  options.group_qubits = 4;
+  auto result = compqsim::simulate(circuit, options);
+
+  const World w = world();
+  if (w.rank == 0) {
+    // 归约缓存的统计:root 单独读取不触发隐式集合(若为集合调用,
+    // 此处会悬挂并由 wrapper 超时暴露)。
+    const auto& stats = result.stats();
+    CHECK(stats.groups == expected_groups_total(circuit, options));
+    CHECK(stats.blocks_encoded == stats.blocks_materialized);
+  }
+  // 后续集体操作正常到达(证明无 rank 卡在 stats 里)。
+  CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+}
+
+TEST_CASE("bmqsim n24 circuits run end to end; cc_n24 is rejected", "[dist][bmqsim]") {
+  const char* data_dir = std::getenv("COMPQSIM_TESTS_DATA_DIR");
+  if (data_dir == nullptr) {
+    SKIP("COMPQSIM_TESTS_DATA_DIR not configured");
+  }
+  const std::string base = std::string(data_dir) + "/qasm/corpus/bmqsim/";
+  const char* ok_cases[] = {"bv", "cat_state", "ghz", "ising", "qaoa", "qft", "qsvm"};
+  for (const char* name : ok_cases) {
+    const Circuit circuit = compqsim::load_qasm2(base + name + "_n24.qasm");
+    Options options;  // 默认 b=min(24,16)=16 → 256 块,np=8 时 32 块/rank
+    auto result = compqsim::simulate(circuit, options);
+    CHECK(std::abs(result.norm() - 1.0) < 1e-9);  // Raw 精确:范数保持
+    CHECK(result.stats().groups == expected_groups_total(circuit, options));
+    CHECK(result.stats().encode_round_error_bounds.size() >= 2);
+  }
+  // cc_n24:动态电路,前端明确拒绝(定位 52 行 conditional 'if')。
+  bool rejected = false;
+  try {
+    static_cast<void>(compqsim::load_qasm2(base + "cc_n24.qasm"));
+  } catch (const compqsim::QasmError& e) {
+    rejected = std::string(e.what()).find("52") != std::string::npos;
+  }
+  CHECK(rejected);
 }

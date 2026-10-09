@@ -270,6 +270,13 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME mpi_borrowed_session_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_mpi_borrowed_tests>)
+
+    # 可检测故障注入(np=2;位翻转静默损坏不在 v1 声称范围)。
+    add_executable(compqsim_wire_fault_tests tests/mpi/wire_fault_tests.cpp)
+    target_link_libraries(compqsim_wire_fault_tests PRIVATE compqsim_dist)
+    add_test(NAME wire_fault_tests
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+              $<TARGET_FILE:compqsim_wire_fault_tests> all)
   endif()
 
   # 分布式执行正确性矩阵(需要 HIP+MPI:一卡一 rank,np∈{1,2,4,8})。
@@ -282,7 +289,9 @@ if(COMPQSIM_WITH_TESTS)
     target_include_directories(compqsim_dist_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_compile_definitions(compqsim_dist_tests
-      PRIVATE COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
+      PRIVATE
+        COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>
+        COMPQSIM_TESTS_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     foreach(np 1 2 4 8)
       add_test(NAME dist_exec_np${np}
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}

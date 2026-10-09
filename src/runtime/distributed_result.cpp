@@ -39,6 +39,45 @@ void require_session(const char* where) {
   }
 }
 
+// 查询参数摘要(ADR 0008 §9):digest = FNV-1a(查询类型标签, run_id, 参数)。
+// 区分 amplitude(0) 与 probability(0),发现各 rank 查询不同次模拟的结果;
+// Allreduce MIN==MAX 校验(集体调用序由 SPMD 程序序保证)。
+[[noreturn]] void throw_protocol(const std::string& what) {
+  throw std::runtime_error("compqsim: protocol: " + what);
+}
+
+struct QueryDigest {
+  std::uint64_t state = 0xCBF29CE484222325ULL;
+  void byte(std::uint8_t b) {
+    state ^= b;
+    state *= 0x100000001B3ULL;
+  }
+  void bytes(const void* data, std::size_t n) {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    for (std::size_t i = 0; i < n; ++i) byte(p[i]);
+  }
+  void u64(std::uint64_t v) { bytes(&v, sizeof(v)); }
+  void u32(std::uint32_t v) { bytes(&v, sizeof(v)); }
+};
+
+// 校验各 rank 的查询一致(类型/run_id/参数);不一致 = 不可恢复错误。
+void verify_query_consistent(const char* tag, std::uint64_t run_id,
+                             const QueryDigest& args) {
+  QueryDigest digest;
+  for (const char c : std::string(tag)) digest.byte(static_cast<std::uint8_t>(c));
+  digest.byte(0);
+  digest.u64(run_id);
+  digest.u64(args.state);
+  const std::uint64_t local = digest.state;
+  const std::uint64_t lo = communication::allreduce_min_u64(local);
+  const std::uint64_t hi = communication::allreduce_max_u64(local);
+  if (lo != hi) {
+    throw_protocol(std::string(tag) +
+                   ": query digest mismatch across ranks (queries must use identical "
+                   "type, result identity and arguments)");
+  }
+}
+
 // 解码单个块为稠密振幅(按块自身元数据分派;不依赖全局 Options)。
 // hipSZ 块经查询上下文设备解码(延迟创建,结果自有,绝不借用已销毁
 // Runtime 的缓冲或流)。
@@ -147,6 +186,9 @@ std::complex<double> SimulationResult::amplitude(std::uint64_t index) {
     throw_invalid("amplitude: result has no complete state");
   }
   require_session("amplitude");
+  QueryDigest args;
+  args.u64(index);
+  verify_query_consistent("amplitude", impl_->run_id, args);
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
   if (index >= dim) {
@@ -165,6 +207,14 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
     throw_invalid("amplitudes: result has no complete state");
   }
   require_session("amplitudes");
+  {
+    QueryDigest args;
+    args.u32(static_cast<std::uint32_t>(indices.size()));
+    for (const std::uint64_t index : indices) {
+      args.u64(index);
+    }
+    verify_query_consistent("amplitudes", impl_->run_id, args);
+  }
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
   for (const std::uint64_t index : indices) {
@@ -193,6 +243,9 @@ double SimulationResult::probability(std::uint64_t index) {
     throw_invalid("probability: result has no complete state");
   }
   require_session("probability");
+  QueryDigest args;
+  args.u64(index);
+  verify_query_consistent("probability", impl_->run_id, args);
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
   if (index >= dim) {
@@ -209,6 +262,10 @@ double SimulationResult::norm() {
     throw_invalid("norm: result has no complete state");
   }
   require_session("norm");
+  {
+    QueryDigest args;  // 无参数:digest 仍覆盖类型与结果身份
+    verify_query_consistent("norm", impl_->run_id, args);
+  }
   const StateLayout& layout = impl_->state.layout();
   double partial = 0.0;
   // 流式:只遍历本 rank 持有的块(不解出整个状态,不经单块缓存)。
@@ -241,6 +298,14 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
       throw_invalid("z_expectation: qubits must be distinct");
     }
     mask |= std::uint64_t{1} << q;
+  }
+  {
+    QueryDigest args;
+    args.u32(static_cast<std::uint32_t>(qubits.size()));
+    for (const std::uint32_t q : qubits) {
+      args.u32(q);
+    }
+    verify_query_consistent("z_expectation", impl_->run_id, args);
   }
   const std::uint64_t low_mask = mask & ((std::uint64_t{1} << b) - 1);
 

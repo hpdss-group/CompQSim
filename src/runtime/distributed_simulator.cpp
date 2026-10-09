@@ -140,9 +140,31 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
     communication::session_abort(42);
   }
 
+  // 统计在集合区归约并缓存(ADR 0008 §9):计数求和、时间取 max、
+  // stages/误差轮次由驱动按全体一致值逐 Stage 记录(构造上相同)。
+  // stats() 事后纯本地读取 —— root 单独出报告不触发隐式集合。
+  RunStats merged = context->stats();
+  {
+    merged.stages = communication::allreduce_max_u64(merged.stages);
+    merged.groups = communication::allreduce_sum_u64(merged.groups);
+    merged.blocks_materialized = communication::allreduce_sum_u64(merged.blocks_materialized);
+    merged.blocks_encoded = communication::allreduce_sum_u64(merged.blocks_encoded);
+    merged.encode_calls_raw = communication::allreduce_sum_u64(merged.encode_calls_raw);
+    merged.encode_calls_hipsz = communication::allreduce_sum_u64(merged.encode_calls_hipsz);
+    merged.raw_fallbacks = communication::allreduce_sum_u64(merged.raw_fallbacks);
+    merged.bytes_h2d = communication::allreduce_sum_u64(merged.bytes_h2d);
+    merged.bytes_d2h = communication::allreduce_sum_u64(merged.bytes_d2h);
+    merged.host_peak_transient_bytes =
+        communication::allreduce_max_u64(merged.host_peak_transient_bytes);
+    merged.init_wall_ms = communication::allreduce_max_f64(merged.init_wall_ms);
+    merged.execute_wall_ms = communication::allreduce_max_f64(merged.execute_wall_ms);
+    merged.host_submit_ms = communication::allreduce_max_f64(merged.host_submit_ms);
+    merged.device_ms = communication::allreduce_max_f64(merged.device_ms);
+  }
+
   // 结果身份:会话内随每次集体 simulate 集体递增(查询 digest 的成分)。
   const std::uint64_t run_id = communication::allocate_run_id();
-  return make_simulation_result(std::move(state), circuit.global_phase, context->stats(),
+  return make_simulation_result(std::move(state), circuit.global_phase, merged,
                                effective, run_id);
 }
 

@@ -179,6 +179,13 @@ void allreduce_sum_f64_inplace(std::vector<double>& values) {
                 MPI_SUM, MPI_COMM_WORLD);
 }
 
+double allreduce_max_f64(double value) {
+  require_active("allreduce_max_f64");
+  double out = value;
+  MPI_Allreduce(&value, &out, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+  return out;
+}
+
 void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   require_active("broadcast_bytes");
   std::int64_t size = static_cast<std::int64_t>(buffer.size());

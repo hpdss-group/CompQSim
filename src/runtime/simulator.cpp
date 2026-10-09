@@ -23,7 +23,8 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
   CompressedState state = initialize_state(execution_plan.layout, options, *context);
   execute(execution_plan, state, options, *context);
 
-  return make_simulation_result(std::move(state), circuit.global_phase, context->stats());
+  return make_simulation_result(std::move(state), circuit.global_phase,
+                               context->stats(), options);
 }
 
 }  // namespace compqsim

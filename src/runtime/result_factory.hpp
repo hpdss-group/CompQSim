@@ -7,6 +7,6 @@
 namespace compqsim {
 
 SimulationResult make_simulation_result(CompressedState&& state, double global_phase,
-                                        const RunStats& stats);
+                                        const RunStats& stats, const Options& options);
 
 }  // namespace compqsim

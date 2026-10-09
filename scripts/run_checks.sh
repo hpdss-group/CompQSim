@@ -22,7 +22,7 @@ presets=()
 if [[ "$mode" == "cpu" ]]; then
   presets=(cpu-debug cpu-release)
 else
-  for preset in dtk-hip-debug dtk-hip-release; do
+  for preset in dtk-hip-debug dtk-hip-release dtk-hip-release-hipsz; do
     if ! (cd "$root" && cmake --list-presets=configure | grep -q "\"$preset\""); then
       echo "run_checks: preset '$preset' not found." >&2
       echo "  Create CMakeUserPresets.json using the template in docs/development.md" >&2
@@ -30,7 +30,8 @@ else
       exit 1
     fi
   done
-  presets=(dtk-hip-debug dtk-hip-release)
+  # 三轮:OFF×2(debug/release,证明可选依赖隔离)+ ON×1(hipSZ 适配)。
+  presets=(dtk-hip-debug dtk-hip-release dtk-hip-release-hipsz)
 fi
 
 cd "$root"

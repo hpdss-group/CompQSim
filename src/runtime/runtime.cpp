@@ -1,5 +1,6 @@
 #include "runtime/runtime.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -149,11 +150,16 @@ void execute(const ExecutionPlan& plan, CompressedState& state, const Options& o
     BlockGroupIterator it(plan.layout, stage.inner);
     const std::uint64_t blocks_per_group = it.blocks_per_group();
     const std::uint64_t block_bytes = plan.layout.block_bytes();
+    // 容量校验上界 = 请求 codec 上界与 raw 块字节的较大者(回退载荷是
+    // raw 字节,可超过 hipSZ 上界)。
     const std::uint64_t capacity_bound =
-        compression::max_encoded_bytes(options.codec, b);
+        std::max(compression::max_encoded_bytes(options.codec, b), block_bytes);
 
     for (std::uint64_t group = 0; group < it.group_count(); ++group) {
-      // 输入:读块 → 上传 → 解码(输入完成)。
+      // 输入:读块 → 上传 → 解码,逐块完成(输入完成)。
+      // 编码 IO 设备缓冲整组共用,必须“上传一块、解码一块”——后一块的
+      // 上传会覆盖缓冲中前一块的载荷(Raw 恒等解码不受影响,载荷直达
+      // 各自的工作集槽位)。
       std::vector<BlockId> ids(static_cast<std::size_t>(blocks_per_group));
       for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
         const compression::CompressedBlock& block =
@@ -161,9 +167,7 @@ void execute(const ExecutionPlan& plan, CompressedState& state, const Options& o
         ids[static_cast<std::size_t>(rank)] = block.id;
         context.upload_block(rank, block.meta, block.payload.data(),
                              block.payload.size());
-      }
-      for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
-        context.decode_block(rank, state.read_block(ids[static_cast<std::size_t>(rank)]).meta);
+        context.decode_block(rank, block.meta);
       }
 
       // 门执行:整段按原序提交(先完成参数校验再提交任何 kernel)。

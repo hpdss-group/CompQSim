@@ -94,14 +94,30 @@ if(COMPQSIM_BUILD_HIP)
     target_link_libraries(compqsim_hip_runtime INTERFACE ${COMPQSIM_HIP_RUNTIME_LIB})
   endif()
 
-  add_library(compqsim_hip
+  if(COMPQSIM_WITH_HIPSZ)
+    # 显式 preset 开启;默认查找 vendored 安装,可用 -DHIPSZ_ROOT 覆盖。
+    set(COMPQSIM_HIPSZ_ROOT "${HIPSZ_ROOT}")
+    if(NOT COMPQSIM_HIPSZ_ROOT)
+      set(COMPQSIM_HIPSZ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third-party/hipSZ/install")
+    endif()
+    find_package(hipSZ CONFIG REQUIRED PATHS "${COMPQSIM_HIPSZ_ROOT}/cmake")
+  endif()
+
+  set(COMPQSIM_HIP_SOURCES
     src/backend/hip/execution_context.hip
     src/backend/hip/executor.hip
     src/backend/hip/hip_backend.hip
     src/backend/hip/hip_smoke.hip)
+  if(COMPQSIM_WITH_HIPSZ)
+    list(APPEND COMPQSIM_HIP_SOURCES src/backend/hip/hipsz_codec.hip)
+  endif()
+  add_library(compqsim_hip ${COMPQSIM_HIP_SOURCES})
   target_link_libraries(compqsim_hip
     PUBLIC compqsim::compqsim compqsim_hip_runtime)
   target_compile_definitions(compqsim_hip PRIVATE COMPQSIM_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
+  if(COMPQSIM_WITH_HIPSZ)
+    target_link_libraries(compqsim_hip PUBLIC hipSZ::hipSZ_static)
+  endif()
   if(CMAKE_HIP_COMPILER_ID MATCHES "Clang")
     target_compile_options(compqsim_hip PRIVATE -Wall -Wextra -Wpedantic)
   endif()
@@ -200,10 +216,14 @@ if(COMPQSIM_WITH_TESTS)
 
     # Blocked-runtime tests: manual plans + public simulate() + MQT gold values
     # through the production blocked path (Catch2; plain add_test like above).
-    add_executable(compqsim_hip_runtime_tests
+    set(COMPQSIM_RUNTIME_TEST_SOURCES
       tests/hip/runtime_raw_tests.cpp
       tests/hip/simulate_corpus_hip.cpp
       tests/hip/simulate_public_tests.cpp)
+    if(COMPQSIM_WITH_HIPSZ)
+      list(APPEND COMPQSIM_RUNTIME_TEST_SOURCES tests/hip/hipsz_runtime_tests.cpp)
+    endif()
+    add_executable(compqsim_hip_runtime_tests ${COMPQSIM_RUNTIME_TEST_SOURCES})
     target_link_libraries(compqsim_hip_runtime_tests
       PRIVATE compqsim_hip Catch2::Catch2WithMain)
     target_include_directories(compqsim_hip_runtime_tests
@@ -212,9 +232,23 @@ if(COMPQSIM_WITH_TESTS)
       PRIVATE COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
     add_test(NAME hip_runtime_tests COMMAND compqsim_hip_runtime_tests)
 
+    if(COMPQSIM_WITH_HIPSZ)
+      # hipSZ 数值与缓冲契约测试(仅 ON 构建)。
+      add_executable(compqsim_hipsz_tests tests/hip/hipsz_contract_tests.cpp)
+      target_link_libraries(compqsim_hipsz_tests PRIVATE compqsim_hip Catch2::Catch2WithMain)
+      target_include_directories(compqsim_hipsz_tests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+      add_test(NAME hipsz_contract_tests COMMAND compqsim_hipsz_tests)
+    endif()
+
     # Gate-kernel benchmark (standalone; intentionally NOT a ctest entry —
     # see benchmark/gate_kernel/README.md for the measurement protocol).
     add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
     target_link_libraries(compqsim_gate_bench PRIVATE compqsim_hip)
+
+    # Blocked-simulation e2e benchmark (standalone; NOT a ctest entry —
+    # four-way comparison protocol in benchmark/blocked_sim/README.md).
+    add_executable(compqsim_blocked_bench benchmark/blocked_sim/blocked_sim.cpp)
+    target_link_libraries(compqsim_blocked_bench PRIVATE compqsim_hip)
   endif()
 endif()

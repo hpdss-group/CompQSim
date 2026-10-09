@@ -10,6 +10,7 @@
 // 保留余量 = max(64 MiB, 总显存 5%);超限抛 std::invalid_argument 并列明细。
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,9 @@
 #include "backend/execution_context.hpp"
 #include "backend/hip/executor.hpp"
 #include "compression/block_format.hpp"
+#if COMPQSIM_HIPSZ
+#include "backend/hip/hipsz_codec.hpp"
+#endif
 
 namespace compqsim {
 namespace {
@@ -132,6 +136,7 @@ class HipExecutionContext : public ExecutionContext {
           "(COMPQSIM_WITH_HIPSZ=OFF)");
     }
     last_block_shift_ = plan.layout.block_qubits + 4;
+    layout_b_ = plan.layout.block_qubits;
 
     // 工作集位宽 = max(b, max over stages(b + |inner|))。
     std::uint32_t ws_qubits = plan.layout.block_qubits;
@@ -196,10 +201,15 @@ class HipExecutionContext : public ExecutionContext {
     hip_check(hipMalloc(&workspace_, ws_amplitudes_ << 4), "hipMalloc(workspace)");
     if (requested_codec_bytes > 0 &&
         options_.codec == compression::kCodecHipSZ) {
-      hip_check(hipMalloc(&encoded_io_, requested_codec_bytes), "hipMalloc(encoded io)");
+      ensure_encoded_io(requested_codec_bytes);
     }
+    // staging 需同时容纳最大 raw 块字节(回退/恒等路径)与编码上界。
+    const std::uint64_t raw_block_bytes =
+        (std::uint64_t{1} << plan.layout.block_qubits) * 16;
     staging_ = std::make_unique<PinnedStaging>(
-        std::max<std::uint64_t>(16, requested_codec_bytes), stream_);
+        std::max<std::uint64_t>(std::max<std::uint64_t>(16, raw_block_bytes),
+                                requested_codec_bytes),
+        stream_);
 
     // 计时窗口事件必须带计时能力(DisableTiming 事件不能用于 ElapsedTime)。
     hip_check(hipEventCreate(&device_start_), "hipEventCreate(device start)");
@@ -237,24 +247,60 @@ class HipExecutionContext : public ExecutionContext {
                     const std::byte* payload, std::uint64_t len) override {
     const auto t0 = std::chrono::steady_clock::now();
     ensure_device_window();
-    if (meta.codec != compression::kCodecRaw) {
+    void* dst = nullptr;
+    if (meta.codec == compression::kCodecRaw) {
+      dst = slot_ptr(rank);  // 恒等解码:上传直达工作集槽位
+    } else if (meta.codec == compression::kCodecHipSZ) {
+#if COMPQSIM_HIPSZ
+      ensure_encoded_io(std::max<std::uint64_t>(len, compression::max_encoded_bytes(
+                                                         compression::kCodecHipSZ,
+                                                         plan_layout_block_qubits())));
+      dst = encoded_io_;
+#else
       throw std::runtime_error("compqsim: codec \"" + meta.codec +
                                "\" decode not built in this binary "
                                "(COMPQSIM_WITH_HIPSZ=OFF)");
+#endif
+    } else {
+      throw std::runtime_error("compqsim: unknown block codec \"" + meta.codec + "\"");
     }
-    void* dst = slot_ptr(rank);
     staging_->upload_async(payload, len, dst);
     stats_.bytes_h2d += len;
     host_submit_ms += ms_since(t0);
   }
 
-  void decode_block(std::uint64_t, const compression::BlockMeta& meta) override {
-    if (meta.codec != compression::kCodecRaw) {
-      throw std::runtime_error("compqsim: codec \"" + meta.codec +
-                               "\" decode not built in this binary "
-                               "(COMPQSIM_WITH_HIPSZ=OFF)");
+  void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) override {
+    if (meta.codec == compression::kCodecRaw) {
+      return;  // 恒等解码:上传已直达工作集槽位
     }
-    // Raw 恒等解码:上传已直达工作集槽位。
+#if COMPQSIM_HIPSZ
+    if (meta.codec != compression::kCodecHipSZ) {
+      throw std::runtime_error("compqsim: unknown block codec \"" + meta.codec + "\"");
+    }
+    const auto* params = std::get_if<compression::HipSZParams>(&meta.params);
+    if (params == nullptr) {
+      throw std::runtime_error("compqsim: hipsz block missing hipsz params");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    ensure_device_window();
+    void* slot = slot_ptr(rank);
+    const std::size_t nb_ele =
+        static_cast<std::size_t>(meta.amplitude_count) * 2;  // 交错 re/im
+    // 清零契约:rate-0 块不解码写入,输出必须先 memset 0。
+    hip_check(hipMemsetAsync(slot, 0,
+                             static_cast<std::size_t>(meta.amplitude_count) * 16, stream_),
+              "hipMemsetAsync(decode zero)");
+    backend::hip::hipsz_decompress(slot, static_cast<const unsigned char*>(encoded_io_),
+                                   nb_ele, meta.payload_len, params->error_bound,
+                                   stream_);
+    hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize(decode)");
+    host_submit_ms += ms_since(t0);
+#else
+    static_cast<void>(rank);
+    throw std::runtime_error("compqsim: codec \"" + meta.codec +
+                             "\" decode not built in this binary "
+                             "(COMPQSIM_WITH_HIPSZ=OFF)");
+#endif
   }
 
   void apply_gates_ws(const PreparedGate* gates, std::size_t count,
@@ -290,18 +336,61 @@ class HipExecutionContext : public ExecutionContext {
                     std::uint64_t& out_len) override {
     const auto t0 = std::chrono::steady_clock::now();
     ensure_device_window();
-    if (std::holds_alternative<compression::HipSZParams>(requested) && !kHipSZBuilt) {
+#if COMPQSIM_HIPSZ
+    if (const auto* req = std::get_if<compression::HipSZParams>(&requested)) {
+      // hipSZ 真设备编码:守护 → max-abs(含非有限检测)→ 压缩 → 回退判定。
+      const std::uint64_t block_amps = std::uint64_t{1} << block_qubits;
+      const std::uint64_t block_bytes = block_amps * 16;
+      const std::size_t nb_ele = static_cast<std::size_t>(block_amps) * 2;
+      ensure_encoded_io(compression::max_encoded_bytes(compression::kCodecHipSZ,
+                                                       block_qubits));
+      void* slot = slot_ptr(rank);
+
+      const backend::hip::MaxAbsResult scan =
+          backend::hip::maxabs_scan(slot, block_amps, stream_);
+      if (scan.nonfinite) {
+        // 非有限振幅:模拟失败,不是 Raw 回退。
+        throw std::runtime_error(
+            "compqsim: non-finite amplitude in working set; simulation failed");
+      }
+      if (!backend::hip::hipsz_quantization_safe(scan.max_abs, req->error_bound)) {
+        // 有限但超支持域:该块回退 Raw(载荷即工作集字节)。
+        finish_raw(out_meta, out_len, block_qubits);
+        stats_.raw_fallbacks++;
+        host_submit_ms += ms_since(t0);
+        return;
+      }
+      std::size_t cmp_size = 0;
+      backend::hip::hipsz_compress(slot, static_cast<unsigned char*>(encoded_io_),
+                                   nb_ele, req->error_bound, &cmp_size, stream_);
+      if (static_cast<std::uint64_t>(cmp_size) >= block_bytes) {
+        finish_raw(out_meta, out_len, block_qubits);
+        stats_.raw_fallbacks++;
+        host_submit_ms += ms_since(t0);
+        return;
+      }
+      out_meta.codec = compression::kCodecHipSZ;
+      out_meta.format_version = compression::kFormatVersion;
+      out_meta.amplitude_count = static_cast<std::uint32_t>(block_amps);
+      out_meta.payload_len = static_cast<std::uint32_t>(cmp_size);
+      compression::HipSZParams actual = *req;
+      actual.error_bound = req->error_bound;  // 实际编码采用的界
+      out_meta.params = actual;
+      out_len = cmp_size;
+      download_from_encoded_ = true;
+      download_len_ = cmp_size;
+      stats_.encode_calls_hipsz++;
+      host_submit_ms += ms_since(t0);
+      return;
+    }
+#endif
+    if (std::holds_alternative<compression::HipSZParams>(requested)) {
       throw std::runtime_error(
           "compqsim: hipSZ codec not built in this binary "
           "(COMPQSIM_WITH_HIPSZ=OFF)");
     }
     // Raw 恒等编码:载荷即工作集槽位字节。
-    out_meta.codec = compression::kCodecRaw;
-    out_meta.format_version = compression::kFormatVersion;
-    out_meta.amplitude_count = static_cast<std::uint32_t>(std::uint64_t{1} << block_qubits);
-    out_meta.payload_len = static_cast<std::uint32_t>(out_meta.amplitude_count * 16);
-    out_meta.params = compression::RawParams{};
-    out_len = out_meta.payload_len;
+    finish_raw(out_meta, out_len, block_qubits);
     static_cast<void>(rank);
     stats_.encode_calls_raw++;
     host_submit_ms += ms_since(t0);
@@ -310,15 +399,30 @@ class HipExecutionContext : public ExecutionContext {
   void download_block(std::uint64_t rank, std::uint32_t block_qubits,
                       std::byte* payload, std::uint64_t cap) override {
     const auto t0 = std::chrono::steady_clock::now();
-    const std::uint64_t len = std::uint64_t{1} << (block_qubits + 4);
+    std::uint64_t len = 0;
+    const void* src = nullptr;
+    if (download_from_encoded_) {
+      len = download_len_;  // 上一次 encode 的产物(设备编码缓冲)
+      src = encoded_io_;
+      download_from_encoded_ = false;
+    } else {
+      len = std::uint64_t{1} << (block_qubits + 4);  // 工作集槽位字节(raw)
+      src = slot_ptr(rank);
+    }
     if (cap < len) {
       throw std::invalid_argument("compqsim: download_block capacity " +
                                   std::to_string(cap) + " < block bytes " +
                                   std::to_string(len));
     }
-    const void* src = slot_ptr(rank);
     staging_->download_async(payload, len, src);
     stats_.bytes_d2h += len;
+    host_submit_ms += ms_since(t0);
+  }
+
+  void read_workspace(std::byte* out, std::uint64_t bytes) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    staging_->download_async(out, bytes, workspace_);
+    stats_.bytes_d2h += bytes;
     host_submit_ms += ms_since(t0);
   }
 
@@ -342,6 +446,33 @@ class HipExecutionContext : public ExecutionContext {
   RunStats& stats() override { return stats_; }
 
  private:
+  std::uint32_t plan_layout_block_qubits() const { return layout_b_; }
+
+  void finish_raw(compression::BlockMeta& out_meta, std::uint64_t& out_len,
+                  std::uint32_t block_qubits) {
+    out_meta.codec = compression::kCodecRaw;
+    out_meta.format_version = compression::kFormatVersion;
+    out_meta.amplitude_count = static_cast<std::uint32_t>(std::uint64_t{1} << block_qubits);
+    out_meta.payload_len = static_cast<std::uint32_t>(out_meta.amplitude_count * 16);
+    out_meta.params = compression::RawParams{};
+    out_len = out_meta.payload_len;
+    download_from_encoded_ = false;
+  }
+
+  void ensure_encoded_io(std::uint64_t bytes) {
+    if (encoded_capacity_ >= bytes) {
+      return;
+    }
+    if (encoded_io_ != nullptr) {
+      hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize(realloc io)");
+      hip_check(hipFree(encoded_io_), "hipFree(encoded io)");
+      encoded_io_ = nullptr;
+      encoded_capacity_ = 0;
+    }
+    hip_check(hipMalloc(&encoded_io_, bytes), "hipMalloc(encoded io)");
+    encoded_capacity_ = bytes;
+  }
+
   void* slot_ptr(std::uint64_t rank) const {
     const std::uint64_t slot_bytes = std::uint64_t{1} << last_block_shift_;
     const std::uint64_t max_rank = (ws_amplitudes_ << 4) / slot_bytes;
@@ -368,6 +499,7 @@ class HipExecutionContext : public ExecutionContext {
 
   Options options_;
   RunStats stats_;
+  std::uint32_t layout_b_ = 0;
   std::string device_name_;
   std::uint32_t ws_qubits_ = 0;
   std::uint64_t ws_amplitudes_ = 0;
@@ -378,6 +510,9 @@ class HipExecutionContext : public ExecutionContext {
   hipStream_t stream_ = nullptr;
   void* workspace_ = nullptr;
   void* encoded_io_ = nullptr;
+  std::uint64_t encoded_capacity_ = 0;
+  bool download_from_encoded_ = false;
+  std::uint64_t download_len_ = 0;
   hipEvent_t device_start_ = nullptr;
   hipEvent_t device_end_ = nullptr;
   std::unique_ptr<PinnedStaging> staging_;
@@ -388,6 +523,14 @@ class HipExecutionContext : public ExecutionContext {
 std::unique_ptr<ExecutionContext> create_execution_context(const Options& options,
                                                             const ExecutionPlan& plan) {
   return std::make_unique<HipExecutionContext>(options, plan);
+}
+
+std::unique_ptr<ExecutionContext> create_query_context(const Options& options,
+                                                        const StateLayout& layout) {
+  // 查询用最小上下文:工作集 = 单块(合成空 Stage 计划)。
+  ExecutionPlan single_block;
+  single_block.layout = layout;
+  return std::make_unique<HipExecutionContext>(options, single_block);
 }
 
 }  // namespace compqsim

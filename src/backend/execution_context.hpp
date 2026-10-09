@@ -55,6 +55,8 @@ class ExecutionContext {
   // 下载槽位 rank 的编码载荷(cap ≥ 该块编码容量上界)。
   virtual void download_block(std::uint64_t rank, std::uint32_t block_qubits,
                               std::byte* payload, std::uint64_t cap) = 0;
+  // 从工作集起始处读取字节(查询侧单块解码用)。
+  virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
   // 等待全部已提交设备操作完成(载荷完成边界)。
   virtual void synchronize() = 0;
 
@@ -70,5 +72,10 @@ class ExecutionContext {
 // (来源 = min(device_memory_budget_mb, 当前空闲 − 保留余量),超限列明细)。
 std::unique_ptr<ExecutionContext> create_execution_context(const Options& options,
                                                             const ExecutionPlan& plan);
+
+// 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
+// Runtime 的资源)。链接期选择语义同上。
+std::unique_ptr<ExecutionContext> create_query_context(const Options& options,
+                                                        const StateLayout& layout);
 
 }  // namespace compqsim

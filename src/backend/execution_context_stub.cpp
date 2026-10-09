@@ -13,4 +13,11 @@ std::unique_ptr<ExecutionContext> create_execution_context(const Options&,
       "COMPQSIM_BUILD_HIP=ON and linking compqsim_hip");
 }
 
+std::unique_ptr<ExecutionContext> create_query_context(const Options&,
+                                                        const StateLayout&) {
+  throw std::runtime_error(
+      "compqsim: HIP backend not built; query decode requires "
+      "COMPQSIM_BUILD_HIP=ON and linking compqsim_hip");
+}
+
 }  // namespace compqsim

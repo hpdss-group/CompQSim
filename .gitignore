@@ -19,3 +19,5 @@ exp/
 
 # Locally generated circuit corpora (regenerate via scripts/generate_mqt_corpus.sh)
 /corpus/
+
+third-party/

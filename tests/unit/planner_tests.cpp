@@ -1,0 +1,367 @@
+// 保守 Planner / 门语义 / 两层验证契约测试(HIP-free)。
+// 覆盖:语义表逐门断言、planner 属性(区间覆盖/保序/I 跳过/容量/CX 角色/
+// 映射)、不可变与可追踪、多配置反复规划、单门超容量报错、
+// 执行前验证与生成期验证对损坏计划的拒绝。
+#include <catch2/catch_test_macros.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "compqsim/circuit_builder.hpp"
+#include "compqsim/options.hpp"
+#include "planner/execution_plan.hpp"
+#include "planner/gate_semantics.hpp"
+#include "planner/plan_validation.hpp"
+#include "planner/planner.hpp"
+
+using compqsim::Circuit;
+using compqsim::CircuitBuilder;
+using compqsim::ExecutionPlan;
+using compqsim::GateOp;
+using compqsim::GateType;
+using compqsim::Options;
+using compqsim::PlanConfig;
+using compqsim::Stage;
+using compqsim::StageOp;
+using compqsim::mixing_qubits;
+using compqsim::condition_qubits;
+using compqsim::plan;
+using compqsim::resolve_plan_config;
+using compqsim::validate_plan_against_circuit;
+using compqsim::validate_plan_for_execute;
+
+namespace {
+
+void check_semantics(GateType type, std::vector<std::uint32_t> qubits,
+                     std::vector<double> params, std::vector<std::uint32_t> want_mix,
+                     std::vector<std::uint32_t> want_cond) {
+  GateOp op;
+  op.type = type;
+  op.qubits = std::move(qubits);
+  for (std::size_t i = 0; i < params.size() && i < 3; ++i) {
+    op.params[i] = params[i];
+  }
+  CHECK(mixing_qubits(op) == want_mix);
+  CHECK(condition_qubits(op) == want_cond);
+}
+
+}  // namespace
+
+TEST_CASE("gate semantics mixing/condition table", "[planner][semantics]") {
+  check_semantics(GateType::X, {3}, {}, {3}, {});
+  check_semantics(GateType::Y, {0}, {}, {0}, {});
+  check_semantics(GateType::H, {2}, {}, {2}, {});
+  check_semantics(GateType::RX, {1}, {}, {1}, {});
+  check_semantics(GateType::RY, {1}, {}, {1}, {});
+  check_semantics(GateType::U3, {4}, {}, {4}, {});
+  check_semantics(GateType::Z, {3}, {}, {}, {3});
+  check_semantics(GateType::S, {3}, {}, {}, {3});
+  check_semantics(GateType::SDG, {3}, {}, {}, {3});
+  check_semantics(GateType::T, {3}, {}, {}, {3});
+  check_semantics(GateType::TDG, {3}, {}, {}, {3});
+  check_semantics(GateType::RZ, {3}, {1.5}, {}, {3});
+  check_semantics(GateType::P, {3}, {0.25}, {}, {3});
+  check_semantics(GateType::CX, {5, 1}, {}, {1}, {5});
+  check_semantics(GateType::CZ, {5, 1}, {}, {}, {1, 5});
+  check_semantics(GateType::SWAP, {0, 4}, {}, {0, 4}, {});
+}
+
+TEST_CASE("resolve_plan_config defaults and clamps", "[planner]") {
+  PlanConfig cfg = resolve_plan_config(Options{}, 30);
+  CHECK(cfg.block_qubits == 16);
+  CHECK(cfg.group_qubits == 22);
+
+  cfg = resolve_plan_config(Options{}, 10);
+  CHECK(cfg.block_qubits == 10);
+  CHECK(cfg.group_qubits == 10);
+
+  Options opts;
+  opts.block_qubits = 20;
+  cfg = resolve_plan_config(opts, 24);
+  CHECK(cfg.block_qubits == 20);
+  CHECK(cfg.group_qubits == 22);
+
+  opts.block_qubits = 23;  // 默认 group(22)低于显式 block → 抬升到 block
+  cfg = resolve_plan_config(opts, 24);
+  CHECK(cfg.group_qubits == 23);
+
+  opts.block_qubits = 30;  // 超过电路位数
+  CHECK_THROWS_AS(resolve_plan_config(opts, 4), std::invalid_argument);
+
+  opts.block_qubits = 2;
+  opts.group_qubits = 40;  // 超过 n → 收敛为 n
+  cfg = resolve_plan_config(opts, 6);
+  CHECK(cfg.group_qubits == 6);
+}
+
+TEST_CASE("conservative planner stages fit capacity and cover ops", "[planner]") {
+  CircuitBuilder builder(6);
+  const Circuit circuit =
+      builder.h(0).cnot(0, 3).rz(1.0, 5).swap(0, 1).id(2).h(2).cnot(5, 0).barrier({0, 1}).build();
+  REQUIRE(circuit.ops.size() == 7);
+  REQUIRE(circuit.barriers.size() == 1);
+  REQUIRE(circuit.barriers[0].before_op_index == 7);
+
+  Options opts;
+  opts.block_qubits = 2;
+  opts.group_qubits = 3;
+  const ExecutionPlan p = plan(circuit, opts);
+  REQUIRE(p.stages.size() == 4);
+
+  // 手工推演的保守划分(b=2,g=3):
+  const std::vector<std::pair<std::pair<std::size_t, std::size_t>,
+                              std::vector<std::uint32_t>>> expected = {
+      {{0, 2}, {3}}, {{2, 5}, {5}}, {{5, 6}, {2}}, {{6, 7}, {5}},
+  };
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    CHECK(p.stages[i].first_op == expected[i].first.first);
+    CHECK(p.stages[i].last_op == expected[i].first.second);
+    CHECK(p.stages[i].inner == expected[i].second);
+    CHECK(!p.stages[i].ops.empty());
+    CHECK(2 + p.stages[i].inner.size() <= 3);
+  }
+  // 覆盖恰一次、I 门不进入、orig_index 严格递增。
+  std::vector<std::size_t> covered;
+  for (const Stage& st : p.stages) {
+    for (std::size_t i = 0; i < st.ops.size(); ++i) {
+      if (i > 0) {
+        CHECK(st.ops[i - 1].orig_index < st.ops[i].orig_index);
+      }
+      covered.push_back(st.ops[i].orig_index);
+    }
+  }
+  CHECK(covered == std::vector<std::size_t>({0, 1, 2, 3, 5, 6}));  // 无 4(I 门)
+
+  // 局部映射与 CX 角色保持:stage0 的 cx(0,3) → 局部 {0, 2}。
+  const StageOp& cx_tmpl = p.stages[0].ops[1];
+  REQUIRE(cx_tmpl.orig_index == 1);
+  REQUIRE(cx_tmpl.select_bits[0] == compqsim::kNoSelectBit);
+  REQUIRE(cx_tmpl.select_bits[1] == compqsim::kNoSelectBit);
+  REQUIRE(cx_tmpl.effects[0].kind == compqsim::OpEffect::Kind::Gate);
+  CHECK(cx_tmpl.effects[0].gate.type == GateType::CX);
+  CHECK(cx_tmpl.effects[0].gate.qubits ==
+        std::vector<std::uint32_t>({0, 2}));  // control→0, target→2
+  // barrier 归属末段(first < 7 <= last)。
+  CHECK(p.stages[3].barrier_ids == std::vector<std::size_t>({0}));
+
+  // 执行前验证通过。
+  CHECK_NOTHROW(validate_plan_for_execute(p, p.layout, opts));
+}
+
+TEST_CASE("planner rejects a gate the working set cannot hold", "[planner]") {
+  const Circuit circuit = CircuitBuilder(2).cnot(0, 1).build();
+  Options opts;
+  opts.block_qubits = 1;
+  opts.group_qubits = 1;
+  CHECK_THROWS_AS(plan(circuit, opts), std::invalid_argument);
+}
+
+TEST_CASE("planner handles identity-only and empty circuits", "[planner]") {
+  Options opts;
+  opts.block_qubits = 2;
+  opts.group_qubits = 4;
+  const Circuit only_i = CircuitBuilder(3).id(0).id(1).build();
+  const ExecutionPlan p1 = plan(only_i, opts);
+  CHECK(p1.stages.empty());
+
+  const Circuit empty = CircuitBuilder(2).build();
+  const ExecutionPlan p2 = plan(empty, opts);
+  CHECK(p2.stages.empty());
+}
+
+namespace {
+
+bool same_op(const GateOp& a, const GateOp& b) {
+  if (a.type != b.type || a.qubits != b.qubits) {
+    return false;
+  }
+  for (int i = 0; i < 3; ++i) {
+    if (a.params[i] != b.params[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool same_circuit_shape(const Circuit& a, const Circuit& b) {
+  if (a.num_qubits != b.num_qubits || a.ops.size() != b.ops.size() ||
+      a.barriers.size() != b.barriers.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.ops.size(); ++i) {
+    if (!same_op(a.ops[i], b.ops[i])) {
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < a.barriers.size(); ++i) {
+    if (a.barriers[i].before_op_index != b.barriers[i].before_op_index ||
+        a.barriers[i].qubits != b.barriers[i].qubits) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST_CASE("planning is deterministic and does not mutate the circuit", "[planner]") {
+  CircuitBuilder builder(5);
+  const Circuit circuit =
+      builder.h(0).cnot(0, 4).t(2).cnot(4, 1).rx(0.3, 3).swap(1, 2).build();
+  const Circuit snapshot = circuit;
+
+  Options opts;
+  opts.block_qubits = 2;
+  opts.group_qubits = 4;
+  const ExecutionPlan a = plan(circuit, opts);
+  const ExecutionPlan b = plan(circuit, opts);
+  CHECK(a.stages.size() == b.stages.size());
+  for (std::size_t i = 0; i < a.stages.size(); ++i) {
+    CHECK(a.stages[i].first_op == b.stages[i].first_op);
+    CHECK(a.stages[i].inner == b.stages[i].inner);
+    CHECK(a.stages[i].ops.size() == b.stages[i].ops.size());
+  }
+
+  // 同一电路换配置反复规划:原始门与位号始终不变。
+  Options wide;
+  wide.block_qubits = 3;
+  wide.group_qubits = 5;
+  static_cast<void>(plan(circuit, wide));
+  static_cast<void>(plan(circuit, opts));
+  CHECK(same_circuit_shape(circuit, snapshot));
+
+  // 可追踪:orig_index 指回原始门。
+  for (const Stage& st : a.stages) {
+    for (const StageOp& op : st.ops) {
+      CHECK(op.orig_index < circuit.ops.size());
+      CHECK(op.effects[0].gate.type == circuit.ops[op.orig_index].type);
+    }
+  }
+}
+
+TEST_CASE("validate_plan_for_execute rejects broken plans", "[planner][validate]") {
+  CircuitBuilder builder(4);
+  const Circuit circuit = builder.h(0).cnot(0, 2).h(1).build();
+  Options opts;
+  opts.block_qubits = 2;
+  opts.group_qubits = 3;
+  const ExecutionPlan good = plan(circuit, opts);
+  CHECK_NOTHROW(validate_plan_for_execute(good, good.layout, opts));
+
+  // 布局不一致。
+  const compqsim::StateLayout other(4, 1);
+  CHECK_THROWS_AS(validate_plan_for_execute(good, other, opts), std::invalid_argument);
+
+  // 容量不足。
+  Options tight;
+  tight.block_qubits = 2;
+  tight.group_qubits = 2;
+  CHECK_THROWS_AS(validate_plan_for_execute(good, good.layout, tight),
+                  std::invalid_argument);
+
+  // orig_index 重复。
+  {
+    ExecutionPlan bad = good;
+    bad.stages[0].ops[1].orig_index = bad.stages[0].ops[0].orig_index;
+    CHECK_THROWS_AS(validate_plan_for_execute(bad, bad.layout, opts),
+                    std::invalid_argument);
+  }
+  // select 位落在 inner。
+  {
+    ExecutionPlan bad = good;
+    bad.stages[0].ops[0].select_bits[0] = bad.stages[0].inner[0];
+    CHECK_THROWS_AS(validate_plan_for_execute(bad, bad.layout, opts),
+                    std::invalid_argument);
+  }
+  // select 位为低位(< b)。
+  {
+    ExecutionPlan bad = good;
+    bad.stages[0].ops[0].select_bits[0] = 0;
+    CHECK_THROWS_AS(validate_plan_for_execute(bad, bad.layout, opts),
+                    std::invalid_argument);
+  }
+  // 无条件模板的未用效果槽必须为 Skip。
+  {
+    ExecutionPlan bad = good;
+    bad.stages[0].ops[0].effects[1] = bad.stages[0].ops[0].effects[0];
+    CHECK_THROWS_AS(validate_plan_for_execute(bad, bad.layout, opts),
+                    std::invalid_argument);
+  }
+  // 效果位号越界(伪造局部位)。
+  {
+    ExecutionPlan bad = good;
+    auto effect = bad.stages[0].ops[1].effects[0];
+    effect.gate.qubits = {0, 6};
+    bad.stages[0].ops[1].effects[0] = effect;
+    CHECK_THROWS_AS(validate_plan_for_execute(bad, bad.layout, opts),
+                    std::invalid_argument);
+  }
+  // 非有限 scale(select 用合法 Outer 位 3,使该槽可达)。
+  {
+    ExecutionPlan bad = good;
+    compqsim::OpEffect effect;
+    effect.kind = compqsim::OpEffect::Kind::Scale;
+    effect.scale = std::complex<double>(std::nan(""), 0.0);
+    bad.stages[0].ops[0].effects[0] = effect;
+    bad.stages[0].ops[0].select_bits[0] = 3;
+    CHECK_THROWS_AS(validate_plan_for_execute(bad, bad.layout, opts),
+                    std::invalid_argument);
+  }
+}
+
+TEST_CASE("validate_plan_against_circuit rejects broken plans", "[planner][validate]") {
+  CircuitBuilder builder(4);
+  const Circuit circuit = builder.h(0).id(3).cnot(0, 2).h(1).barrier({0}).build();
+  Options opts;
+  opts.block_qubits = 2;
+  opts.group_qubits = 3;
+  const ExecutionPlan good = plan(circuit, opts);
+  CHECK_NOTHROW(validate_plan_against_circuit(circuit, good));
+
+  // 漏门。
+  {
+    ExecutionPlan bad = good;
+    bad.stages.back().ops.pop_back();
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad), std::invalid_argument);
+  }
+  // I 门进入计划。
+  {
+    ExecutionPlan bad = good;
+    StageOp tmpl;
+    tmpl.orig_index = bad.stages.back().last_op - 1;
+    compqsim::OpEffect effect;
+    effect.kind = compqsim::OpEffect::Kind::Gate;
+    effect.gate.type = GateType::I;
+    effect.gate.qubits = {0};
+    tmpl.effects[0] = effect;
+    bad.stages.back().ops.push_back(tmpl);
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad), std::invalid_argument);
+  }
+  // 映射错误(局部位改错)。
+  {
+    ExecutionPlan bad = good;
+    auto effect = bad.stages[0].ops[1].effects[0];
+    effect.gate.qubits = {1, 2};
+    bad.stages[0].ops[1].effects[0] = effect;
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad), std::invalid_argument);
+  }
+  // CX 控制目标角色互换(集合相同但顺序错)。
+  {
+    ExecutionPlan bad = good;
+    auto effect = bad.stages[0].ops[1].effects[0];
+    effect.gate.qubits = {2, 0};  // 正确为 {0, 2}
+    bad.stages[0].ops[1].effects[0] = effect;
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad), std::invalid_argument);
+  }
+  // barrier 引用缺失。
+  {
+    ExecutionPlan bad = good;
+    for (Stage& st : bad.stages) {
+      st.barrier_ids.clear();
+    }
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad), std::invalid_argument);
+  }
+}

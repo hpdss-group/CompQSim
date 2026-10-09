@@ -18,11 +18,10 @@ int main() {
     std::printf("  op on %zu qubit(s)\n", op.qubits.size());
   }
 
-  compqsim::Options options;
-  options.backend = "hip";  // 仅演示配置设置；hip 后端执行在第二阶段提供
+  compqsim::Options options;  // defaults: raw codec, device 0
   options.device_id = 0;
   options.validate();
-  std::printf("options: backend=%s device_id=%d (validated)\n", options.backend.c_str(),
+  std::printf("options: codec=%s device_id=%d (validated)\n", options.codec.c_str(),
               options.device_id);
   std::printf("note: simulate() is not implemented in stage 1; circuit is recorded only\n");
   return 0;

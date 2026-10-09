@@ -1,18 +1,53 @@
 #include "compqsim/options.hpp"
 
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
+#include "core/layout.hpp"
+
 namespace compqsim {
+namespace {
+
+[[noreturn]] void throw_invalid(const std::string& what) {
+  throw std::invalid_argument("compqsim: " + what);
+}
+
+// MiB → 字节的换算不得溢出 size_t。
+constexpr std::size_t kMaxBudgetMb = std::numeric_limits<std::size_t>::max() >> 20;
+
+}  // namespace
 
 void Options::validate() const {
-  if (backend != "cpu" && backend != "hip") {
-    throw std::invalid_argument(
-        "compqsim: Options::backend must be \"cpu\" or \"hip\", got \"" + backend + "\"");
-  }
   if (device_id < 0) {
-    throw std::invalid_argument("compqsim: Options::device_id must be >= 0, got " +
-                                std::to_string(device_id));
+    throw_invalid("Options::device_id must be >= 0, got " + std::to_string(device_id));
+  }
+  if (block_qubits != 0 && block_qubits > kMaxQubits) {
+    throw_invalid("Options::block_qubits must be 0 (default) or in [1, 63], got " +
+                  std::to_string(block_qubits));
+  }
+  if (group_qubits != 0 && group_qubits > kMaxQubits) {
+    throw_invalid("Options::group_qubits must be 0 (default) or in [1, 63], got " +
+                  std::to_string(group_qubits));
+  }
+  if (block_qubits != 0 && group_qubits != 0 && block_qubits > group_qubits) {
+    throw_invalid("Options::block_qubits must be <= group_qubits (got block=" +
+                  std::to_string(block_qubits) + ", group=" + std::to_string(group_qubits) + ")");
+  }
+  if (codec != "raw" && codec != "hipsz") {
+    throw_invalid("Options::codec must be \"raw\" or \"hipsz\", got \"" + codec + "\"");
+  }
+  if (codec == "hipsz") {
+    if (!(abs_error_bound > 0.0) || !std::isfinite(abs_error_bound)) {
+      throw_invalid("Options::abs_error_bound must be > 0 and finite when codec is "
+                    "\"hipsz\"");
+    }
+  } else if (abs_error_bound != 0.0) {
+    throw_invalid("Options::abs_error_bound is only valid with codec \"hipsz\"");
+  }
+  if (device_memory_budget_mb > kMaxBudgetMb || host_memory_budget_mb > kMaxBudgetMb) {
+    throw_invalid("Options memory budget too large to represent in bytes");
   }
 }
 

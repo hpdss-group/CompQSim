@@ -42,9 +42,9 @@ int main() {
     std::printf("\n");
   }
 
-  compqsim::Options options;  // defaults: cpu backend, device 0
+  compqsim::Options options;  // defaults: raw codec, device 0
   options.validate();
-  std::printf("options: backend=%s device_id=%d\n", options.backend.c_str(), options.device_id);
+  std::printf("options: codec=%s device_id=%d\n", options.codec.c_str(), options.device_id);
   std::printf("note: simulate() is not implemented in stage 1; circuit is recorded only\n");
   return 0;
 }

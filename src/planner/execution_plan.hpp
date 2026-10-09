@@ -1,24 +1,61 @@
-// ExecutionPlan：Planner 的输出、Runtime 的输入。
+// ExecutionPlan:Planner 的输出、Runtime 的输入。计划拥有局部化数据,
+// 执行不依赖原始 Circuit(可追踪性由 orig_index 与布局映射保证)。
 //
-// Segment 的初步形态（块集合 + 操作序列）为第二阶段的分段策略预留；
-// 块布局、操作在工作集内的局部表示与枚举方式届时确定，允许修订。
+// 记号(见 core/layout.hpp):Inner = 额外高位集合(升序,每个 ∈ [b, n));
+// 工作集局部位 = [0,b) ∪ Inner;工作集位宽 = b + |Inner|。
+//
+// “一个原始门一个操作模板、≤2 个 select 位、4 槽效果表”是适配现有 17 门
+// 集合的当前内部表示限制,不是永久架构契约(未来融合在独立的执行准备
+// 步骤产生融合操作,不修改公开 Circuit)。
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <complex>
 #include <vector>
 
 #include "compqsim/circuit.hpp"
-#include "core/types.hpp"
+#include "core/layout.hpp"
 
 namespace compqsim {
 
-// 物化为一个 WorkingSet 的块 + 在该工作集内执行的操作。
-struct Segment {
-  std::vector<BlockId> blocks;
-  std::vector<GateOp> gates;
+// select_bits 哨兵:该槽不引用任何 Outer 位。
+constexpr std::uint32_t kNoSelectBit = 0xFFFFFFFFu;
+
+// 单个操作在某个 Outer 取值组合下的局部效果。
+struct OpEffect {
+  enum class Kind : std::uint8_t { Skip, Gate, Scale };
+  Kind kind = Kind::Skip;
+  GateOp gate;                           // kind == Gate:qubits 为工作集局部位号,
+                                         // CX 保持 {control,target} 顺序
+  std::complex<double> scale{1.0, 0.0};  // kind == Scale:整工作集一致乘子
+};
+
+// 一个原始门对应一个操作模板。运行时按组由 select_bits 引用的 Outer 位
+// 取值拼出效果索引 idx = (bit1 << 1) | bit0,取 effects[idx] 生效;
+// select_bits 全为 kNoSelectBit 时仅 effects[0] 有效。保守计划
+// (D1–D3)select_bits 恒为空、effects[0] 为 Gate;D4 起填条件模板。
+struct StageOp {
+  std::size_t orig_index = 0;  // 原始 ops 下标;Stage 内严格递增,每门恰一个
+  std::uint32_t select_bits[2] = {kNoSelectBit, kNoSelectBit};
+  OpEffect effects[4];
+};
+
+// Stage = 逻辑执行边界(伙伴封闭性:组内任意振幅经本 Stage 全部操作作用
+// 所需的伙伴振幅仍在组内)。[first_op, last_op) 覆盖一段原始操作区间,
+// 相邻 Stage 区间首尾相接;inner 为额外高位;barrier_ids 引用区间内的
+// 原始 barrier(只记录,不触发切分)。
+struct Stage {
+  std::size_t first_op = 0;
+  std::size_t last_op = 0;
+  std::vector<std::uint32_t> inner;
+  std::vector<std::size_t> barrier_ids;
+  std::vector<StageOp> ops;
 };
 
 struct ExecutionPlan {
-  std::vector<Segment> segments;
+  StateLayout layout;
+  std::vector<Stage> stages;
 };
 
 }  // namespace compqsim

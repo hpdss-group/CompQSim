@@ -1,14 +1,42 @@
-// Planner：Circuit → ExecutionPlan 的入口（电路切分与调度策略的家）。
+// Planner:Circuit → ExecutionPlan 的入口(电路切分与调度策略的家)。
 //
-// 第一阶段只声明入口；分段策略（朴素逐门发射起步）在第二阶段实现。
+// 规划期完成生成期验证(持原始 Circuit);运行前验证见
+// planner/plan_validation.hpp(不依赖 Circuit)。Planner 不分配显存、
+// 不查询设备、不调用压缩库;可接收 Runtime/统计提供的成本信息
+// (编码大小、编解码耗时、驻留情况),首版只使用容量限制。
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
 #include "compqsim/circuit.hpp"
+#include "compqsim/options.hpp"
 #include "planner/execution_plan.hpp"
 
 namespace compqsim {
 
-// 第二阶段实现；当前调用即抛 std::logic_error。
-ExecutionPlan plan(const Circuit& circuit);
+// 解析后的规划配置(Options 的 0 值默认在此落地)。
+struct PlanConfig {
+  std::uint32_t block_qubits = 0;  // 持久分块位宽 b
+  std::uint32_t group_qubits = 0;  // 工作集总位宽上限(>= block_qubits)
+};
+
+// 解析默认:block 0 ⇒ min(n,16);group 0 ⇒ max(min(n,22), block)。
+// 显式 block > n 抛 std::invalid_argument;group 超过 n 时收敛为 n。
+PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits);
+
+// 保守 Greedy Planner(D1–D3 唯一策略,不是计划合法性定义):
+// 全触位(mixing ∪ condition)纳入 [0,b) ∪ Inner,容量满即封段;
+// I 门跳过(不切分、不占容量);单门需求超容量抛 std::invalid_argument
+// (先于任何资源分配);barrier 只记录引用,不触发切分。
+// 返回前运行 validate_plan_against_circuit。
+ExecutionPlan plan(const Circuit& circuit, const Options& options);
+
+// 生成期验证(持原始 Circuit):全部非 I 门恰被一个 StageOp 覆盖
+// (对照 Circuit 与 orig_index)、区间覆盖 [0, ops.size())、门语义与
+// 全局→局部映射正确、CX 控制目标角色保持、select 位 ⊆ condition 位、
+// Gate 效果覆盖非 select 触位、barrier 引用完整且不重复。
+// 违例抛 std::invalid_argument。
+void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& plan);
 
 }  // namespace compqsim

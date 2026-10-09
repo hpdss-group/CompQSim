@@ -33,11 +33,14 @@ add_library(compqsim
   src/backend/backend_info.cpp
   src/backend/prepare_gates.cpp
   src/compression/codec.cpp
+  src/core/layout.cpp
   src/core/options.cpp
   src/frontend/circuit_builder.cpp
   src/frontend/circuit_dump.cpp
   src/frontend/circuit_validation.cpp
   src/frontend/qasm_parser.cpp
+  src/planner/gate_semantics.cpp
+  src/planner/plan_validation.cpp
   src/planner/planner.cpp
   src/runtime/runtime.cpp
   src/runtime/simulator.cpp)
@@ -131,7 +134,9 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
     tests/unit/executor_prepare_tests.cpp
+    tests/unit/layout_tests.cpp
     tests/unit/options_tests.cpp
+    tests/unit/planner_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp)
   target_link_libraries(compqsim_tests PRIVATE compqsim::compqsim Catch2::Catch2WithMain)

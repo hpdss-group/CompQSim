@@ -48,22 +48,134 @@ std::vector<std::uint32_t> union_sorted(const std::vector<std::uint32_t>& a,
   return out;
 }
 
-// 保守模板:无条件,效果表仅 effects[0] = 局部 Gate。
-StageOp make_conservative_template(const GateOp& op, std::size_t orig_index,
-                                   const std::vector<std::uint32_t>& inner,
-                                   std::uint32_t block_qubits) {
+GateOp localize_gate(const GateOp& op, const std::vector<std::uint32_t>& inner,
+                     std::uint32_t block_qubits) {
+  GateOp local = op;
+  local.qubits.clear();
+  for (const std::uint32_t q : op.qubits) {  // 顺序保持 CX {control,target} 角色
+    local.qubits.push_back(ws_local_bit(inner, block_qubits, q));
+  }
+  return local;
+}
+
+OpEffect skip_effect() {
+  OpEffect effect;
+  effect.kind = OpEffect::Kind::Skip;
+  return effect;
+}
+
+OpEffect scale_effect(std::complex<double> factor) {
+  OpEffect effect;
+  effect.kind = OpEffect::Kind::Scale;
+  effect.scale = factor;
+  return effect;
+}
+
+// 单比特对角门在 bit=1 分支的乘性因子(bit=0 为 1;RZ 两分支都非 1)。
+std::complex<double> diagonal_factor_hi(const GateOp& op) {
+  constexpr double kPi = 3.14159265358979323846;
+  switch (op.type) {
+    case GateType::Z:
+      return {-1.0, 0.0};
+    case GateType::S:
+      return {0.0, 1.0};
+    case GateType::SDG:
+      return {0.0, -1.0};
+    case GateType::T:
+      return std::polar(1.0, kPi / 4.0);
+    case GateType::TDG:
+      return std::polar(1.0, -kPi / 4.0);
+    case GateType::P:
+      return std::polar(1.0, op.params[0]);
+    case GateType::RZ:
+      return std::polar(1.0, op.params[0] / 2.0);
+    default:
+      throw_invalid("diagonal_factor_hi: not a single-qubit diagonal gate");
+  }
+}
+
+// 操作模板(按最终 Inner 局部化;select = condition 位中未被
+// [0,b) ∪ Inner 覆盖的高位,可留作 Outer 条件位):
+//   - select 为空:普通局部门(effects[0] = Gate);
+//   - CX 控制位 Outer:{Skip, 局部 X(target)};
+//   - CZ 一外一内:{Skip, 局部 Z(另一位)};双外:仅 (1,1) 乘 -1;
+//   - 单比特对角位 Outer:{Scale(bit0), Scale(bit1)}(RZ 两分支不同,
+//     其余 bit0 = 1)。整组一致标量相位是组间相对相位,编码前应用于
+//     振幅,绝不并入 global_phase 丢弃。
+StageOp make_template(const GateOp& op, std::size_t orig_index,
+                      const std::vector<std::uint32_t>& inner,
+                      std::uint32_t block_qubits) {
   StageOp tmpl;
   tmpl.orig_index = orig_index;
-  OpEffect effect;
-  effect.kind = OpEffect::Kind::Gate;
-  effect.gate.type = op.type;
-  effect.gate.params[0] = op.params[0];
-  effect.gate.params[1] = op.params[1];
-  effect.gate.params[2] = op.params[2];
-  for (const std::uint32_t q : op.qubits) {  // 顺序保持 CX {control,target} 角色
-    effect.gate.qubits.push_back(ws_local_bit(inner, block_qubits, q));
+
+  const auto covered = [&inner, block_qubits](std::uint32_t q) {
+    return q < block_qubits ||
+           std::find(inner.begin(), inner.end(), q) != inner.end();
+  };
+
+  std::vector<std::uint32_t> select;  // condition 中未被覆盖的高位(升序)
+  for (const std::uint32_t q : condition_qubits(op)) {
+    if (!covered(q)) {
+      select.push_back(q);
+    }
   }
-  tmpl.effects[0] = effect;
+
+  if (select.empty()) {
+    tmpl.effects[0].kind = OpEffect::Kind::Gate;
+    tmpl.effects[0].gate = localize_gate(op, inner, block_qubits);
+    return tmpl;
+  }
+
+  if (select.size() > 2) {
+    throw_invalid("internal: more than two outer select bits");
+  }
+  for (std::size_t i = 0; i < select.size(); ++i) {
+    tmpl.select_bits[i] = select[i];
+  }
+
+  if (op.type == GateType::CX) {
+    // select 必为 {control}(target 是 mixing 位,恒被覆盖)。
+    if (select.size() != 1 || select[0] != op.qubits[0]) {
+      throw_invalid("internal: CX select must be the outer control bit");
+    }
+    GateOp x_op = op;
+    x_op.type = GateType::X;
+    x_op.qubits = {op.qubits[1]};
+    tmpl.effects[0] = skip_effect();
+    tmpl.effects[1].kind = OpEffect::Kind::Gate;
+    tmpl.effects[1].gate = localize_gate(x_op, inner, block_qubits);
+    return tmpl;
+  }
+  if (op.type == GateType::CZ) {
+    if (select.size() == 1) {
+      const std::uint32_t other =
+          select[0] == op.qubits[0] ? op.qubits[1] : op.qubits[0];
+      GateOp z_op = op;
+      z_op.type = GateType::Z;
+      z_op.qubits = {other};
+      tmpl.effects[0] = skip_effect();
+      tmpl.effects[1].kind = OpEffect::Kind::Gate;
+      tmpl.effects[1].gate = localize_gate(z_op, inner, block_qubits);
+    } else {
+      // 双外:仅 (1,1) 乘 -1。
+      tmpl.effects[0] = skip_effect();
+      tmpl.effects[1] = skip_effect();
+      tmpl.effects[2] = skip_effect();
+      tmpl.effects[3] = scale_effect({-1.0, 0.0});
+    }
+    return tmpl;
+  }
+  // 单比特对角门在 Outer 位。
+  if (op.qubits.size() != 1 || select.size() != 1 || select[0] != op.qubits[0]) {
+    throw_invalid("internal: diagonal select must be the single outer qubit");
+  }
+  if (op.type == GateType::RZ) {
+    tmpl.effects[0] = scale_effect(std::polar(1.0, -op.params[0] / 2.0));
+    tmpl.effects[1] = scale_effect(diagonal_factor_hi(op));
+  } else {
+    tmpl.effects[0] = scale_effect({1.0, 0.0});
+    tmpl.effects[1] = scale_effect(diagonal_factor_hi(op));
+  }
   return tmpl;
 }
 
@@ -110,13 +222,13 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options) {
     frontend::check_gate_op(op, circuit.num_qubits);
   }
 
-  // 单门容量预检:配置不可容纳即报错(先于任何 Stage 构建与资源分配)。
+  // 单门容量预检(mixing 位驱动;对角门的 condition 位可留 Outer,
   for (std::size_t i = 0; i < circuit.ops.size(); ++i) {
     const GateOp& op = circuit.ops[i];
     if (op.type == GateType::I) {
       continue;
     }
-    const std::size_t high = high_bits(touched_qubits(op), b).size();
+    const std::size_t high = high_bits(mixing_qubits(op), b).size();
     if (static_cast<std::uint64_t>(b) + high > g) {
       const frontend::GateSpec& spec = frontend::gate_spec(op.type);
       throw_invalid("gate " + std::string(spec.name) + " at op " + std::to_string(i) +
@@ -147,12 +259,12 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options) {
       continue;
     }
     std::vector<std::uint32_t> merged =
-        union_sorted(cur_inner, high_bits(touched_qubits(op), b));
+        union_sorted(cur_inner, high_bits(mixing_qubits(op), b));
     if (static_cast<std::uint64_t>(b) + merged.size() > g) {
       spans.push_back({span_begin, i, std::move(cur_inner)});
       cur_inner.clear();
       span_begin = i;
-      merged = high_bits(touched_qubits(op), b);  // 单门预检已保证可容纳
+      merged = high_bits(mixing_qubits(op), b);  // 单门预检已保证可容纳
     }
     cur_inner = std::move(merged);
     span_open = true;
@@ -171,8 +283,7 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options) {
       if (circuit.ops[i].type == GateType::I) {
         continue;
       }
-      st.ops.push_back(
-          make_conservative_template(circuit.ops[i], i, st.inner, b));
+      st.ops.push_back(make_template(circuit.ops[i], i, st.inner, b));
     }
     stages.push_back(std::move(st));
   }
@@ -325,14 +436,33 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
       for (int slot = 0; slot < 4; ++slot) {
         const OpEffect& effect = tmpl.effects[slot];
         if (effect.kind == OpEffect::Kind::Gate) {
-          if (effect.gate.type != src.type) {
-            throw_invalid("gate effect type mismatch at op " +
-                          std::to_string(tmpl.orig_index));
-          }
-          for (int p = 0; p < 3; ++p) {
-            if (effect.gate.params[p] != src.params[p]) {
-              throw_invalid("gate effect parameter mismatch at op " +
+          if (select.empty()) {
+            // 无条件模板:类型与参数必须与原始门一致。
+            if (effect.gate.type != src.type) {
+              throw_invalid("gate effect type mismatch at op " +
                             std::to_string(tmpl.orig_index));
+            }
+            for (int p = 0; p < 3; ++p) {
+              if (effect.gate.params[p] != src.params[p]) {
+                throw_invalid("gate effect parameter mismatch at op " +
+                              std::to_string(tmpl.orig_index));
+              }
+            }
+          } else {
+            // 条件模板的 Gate 效果是降级门:CX 控制外位 → X;
+            // CZ 一外一内 → Z。降级门不携带参数。
+            const bool lowered_ok =
+                (src.type == GateType::CX && effect.gate.type == GateType::X) ||
+                (src.type == GateType::CZ && effect.gate.type == GateType::Z);
+            if (!lowered_ok) {
+              throw_invalid("conditional gate effect must be the lowered X/Z form at op " +
+                            std::to_string(tmpl.orig_index));
+            }
+            for (int p = 0; p < 3; ++p) {
+              if (effect.gate.params[p] != 0.0) {
+                throw_invalid("lowered gate effect must keep parameters at 0 at op " +
+                              std::to_string(tmpl.orig_index));
+              }
             }
           }
           std::vector<std::uint32_t> mapped;

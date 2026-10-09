@@ -1,6 +1,7 @@
 #include "runtime/runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -132,19 +133,22 @@ void execute(const ExecutionPlan& plan, CompressedState& state, const Options& o
   RunStats& stats = context.stats();
 
   for (const Stage& stage : plan.stages) {
-    // 执行准备(每 Stage 一次,先于任何提交;D2 阶段计划恒为无条件模板)。
-    for (const StageOp& op : stage.ops) {
-      if (op.select_bits[0] != kNoSelectBit || op.select_bits[1] != kNoSelectBit) {
-        throw std::logic_error(
-            "compqsim: conditional stage ops require the D4 executor path");
+    // 执行准备(每 Stage 一次,先于任何提交):对模板中全部可能 Gate 效果
+    // 预生成 PreparedGate;每组按 Outer 取值查表选择效果,不为 Outer 组合
+    // 预生成指数规模的门表。
+    const std::uint32_t ws_qubits = b + static_cast<std::uint32_t>(stage.inner.size());
+    std::vector<GateOp> local_ops;
+    std::vector<std::array<int, 4>> effect_index(stage.ops.size());
+    for (std::size_t oi = 0; oi < stage.ops.size(); ++oi) {
+      const StageOp& op = stage.ops[oi];
+      effect_index[oi].fill(-1);
+      for (int slot = 0; slot < 4; ++slot) {
+        if (op.effects[slot].kind == OpEffect::Kind::Gate) {
+          effect_index[oi][slot] = static_cast<int>(local_ops.size());
+          local_ops.push_back(op.effects[slot].gate);
+        }
       }
     }
-    std::vector<GateOp> local_ops;
-    local_ops.reserve(stage.ops.size());
-    for (const StageOp& op : stage.ops) {
-      local_ops.push_back(op.effects[0].gate);
-    }
-    const std::uint32_t ws_qubits = b + static_cast<std::uint32_t>(stage.inner.size());
     const std::vector<PreparedGate> prepared = prepare_gates(local_ops, ws_qubits);
 
     BlockGroupIterator it(plan.layout, stage.inner);
@@ -170,8 +174,38 @@ void execute(const ExecutionPlan& plan, CompressedState& state, const Options& o
         context.decode_block(rank, block.meta);
       }
 
-      // 门执行:整段按原序提交(先完成参数校验再提交任何 kernel)。
-      context.apply_gates_ws(prepared.data(), prepared.size(), ws_qubits);
+      // 门执行:单一有序模板序列按原序解释。按组由 select 位取值查
+      // effects 表选择局部效果;连续 Gate 效果合并为一次 apply 提交,
+      // 遇 Scale 必须先提交已收集的 Gate 批再执行 Scale(Scale 两侧的
+      // 门不得合并提交——原序即时应用契约)。
+      {
+        std::vector<PreparedGate> batch;
+        for (std::size_t oi = 0; oi < stage.ops.size(); ++oi) {
+          const StageOp& op = stage.ops[oi];
+          int slot = 0;
+          if (op.select_bits[0] != kNoSelectBit) {
+            slot |= static_cast<int>(it.outer_value(group, op.select_bits[0]));
+          }
+          if (op.select_bits[1] != kNoSelectBit) {
+            slot |= static_cast<int>(it.outer_value(group, op.select_bits[1])) << 1;
+          }
+          const OpEffect& effect = op.effects[slot];
+          if (effect.kind == OpEffect::Kind::Gate) {
+            const int idx = effect_index[oi][slot];
+            batch.push_back(prepared[static_cast<std::size_t>(idx)]);
+          } else if (effect.kind == OpEffect::Kind::Scale) {
+            if (!batch.empty()) {
+              context.apply_gates_ws(batch.data(), batch.size(), ws_qubits);
+              batch.clear();
+            }
+            context.scale_working_set(effect.scale);
+          }
+          // Skip:只跳过当前操作
+        }
+        if (!batch.empty()) {
+          context.apply_gates_ws(batch.data(), batch.size(), ws_qubits);
+        }
+      }
 
       // 编码 + 回传(长度完成 → 载荷完成),新载荷暂存,旧载荷不动。
       std::vector<compression::CompressedBlock> updated;

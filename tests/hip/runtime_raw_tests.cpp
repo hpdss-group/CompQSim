@@ -152,12 +152,13 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
 }
 
 TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runtime][raw]") {
-  // b=1, g=2:inner {1} 与 {2} 的门交替,容量迫使逐段(写回→再物化)。
+  // b=1, g=2:两个 mixing 高位 {1} 与 {2} 超容量 → 分段(写回→再物化);
+  // t(1) 为对角门,不参与分段。
   const Circuit circuit = CircuitBuilder(3).cnot(0, 1).cnot(0, 2).t(1).build();
   const Options options = make_options(1, 2);
 
   const ExecutionPlan p = plan(circuit, options);
-  REQUIRE(p.stages.size() >= 3);  // 容量迫使 cnot(0,1)/cnot(0,2)/t(1) 分段
+  REQUIRE(p.stages.size() == 2);  // cnot(0,1) 与 cnot(0,2) 分段;t(1) 不分段
   auto context = compqsim::create_execution_context(options, p);
   auto state = initialize_state(p.layout, options, *context);
 
@@ -212,34 +213,28 @@ TEST_CASE("capacity error at planning precedes context creation", "[runtime][raw
   // 规划失败时不创建上下文(无设备分配)——异常即先行返回。
 }
 
-TEST_CASE("stage failure keeps committed stages and untouched payloads", "[runtime][raw]") {
-  const Circuit circuit = CircuitBuilder(3).cnot(0, 1).t(2).build();
+TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
+  const Circuit circuit = CircuitBuilder(3).cnot(0, 1).cnot(0, 2).build();
   const Options options = make_options(1, 2);
 
-  // 基准:只执行第一段(第一道门)。
+  // 基准:完整计划执行。
   const ExecutionPlan full = plan(circuit, options);
-  REQUIRE(full.stages.size() >= 2);
-  ExecutionPlan first_only;
-  first_only.layout = full.layout;
-  first_only.stages.push_back(full.stages[0]);
-
   auto context = compqsim::create_execution_context(options, full);
   auto baseline = initialize_state(full.layout, options, *context);
-  execute(first_only, baseline, options, *context);
+  execute(full, baseline, options, *context);
 
-  // 完整计划但伪造第二段含条件模板(D2 执行路径拒绝):
-  // 第一段已提交,第二段开始前抛出,未提交载荷保持第一段结果。
+  // 另一状态:先执行,再用“结构非法的计划”(第二段效果位号越界)执行
+  // ——执行前验证在任何提交之前抛出,状态保持已提交内容。
+  auto state = initialize_state(full.layout, options, *context);
+  execute(full, state, options, *context);
   ExecutionPlan sabotaged;
   sabotaged.layout = full.layout;
   sabotaged.stages = full.stages;
-  auto& second = sabotaged.stages[1];
-  REQUIRE(!second.ops.empty());
-  // 用合法 Outer 位(1)伪造条件模板:执行前验证通过,D2 执行器在第二段
-  // 开始前拒绝;第一段已提交。
-  second.ops[0].select_bits[0] = 1;
-
-  auto state = initialize_state(full.layout, options, *context);
-  REQUIRE_THROWS_AS(execute(sabotaged, state, options, *context), std::logic_error);
+  auto effect = sabotaged.stages[1].ops[0].effects[0];
+  effect.gate.qubits = {0, 9};  // 局部位号越出工作集宽度
+  sabotaged.stages[1].ops[0].effects[0] = effect;
+  REQUIRE_THROWS_AS(execute(sabotaged, state, options, *context),
+                    std::invalid_argument);
   for (compqsim::BlockId id = 0; id < state.layout().num_blocks(); ++id) {
     CHECK(state.read_block(id).payload == baseline.read_block(id).payload);
   }

@@ -25,10 +25,12 @@ struct PlanConfig {
 // 显式 block > n 抛 std::invalid_argument;group 超过 n 时收敛为 n。
 PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits);
 
-// 保守 Greedy Planner(D1–D3 唯一策略,不是计划合法性定义):
-// 全触位(mixing ∪ condition)纳入 [0,b) ∪ Inner,容量满即封段;
-// I 门跳过(不切分、不占容量);单门需求超容量抛 std::invalid_argument
-// (先于任何资源分配);barrier 只记录引用,不触发切分。
+// Greedy Planner(mixing 驱动,不是计划合法性定义):
+// Stage 的 Inner 只由 mixing 位闭包产生;condition 位未被覆盖时可留作
+// Outer 条件位(select),两遍构建——先定最终 Inner,再按它整体局部化
+// (后续 mixing 位会使更早的条件模板失效,不得边生成边回补)。
+// I 门跳过;单门 mixing 需求超容量抛 std::invalid_argument(先于任何
+// 资源分配);barrier 只记录引用,不触发切分。
 // 返回前运行 validate_plan_against_circuit。
 ExecutionPlan plan(const Circuit& circuit, const Options& options);
 

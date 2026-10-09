@@ -217,6 +217,7 @@ if(COMPQSIM_WITH_TESTS)
     # Blocked-runtime tests: manual plans + public simulate() + MQT gold values
     # through the production blocked path (Catch2; plain add_test like above).
     set(COMPQSIM_RUNTIME_TEST_SOURCES
+      tests/hip/d4_executor_tests.cpp
       tests/hip/runtime_raw_tests.cpp
       tests/hip/simulate_corpus_hip.cpp
       tests/hip/simulate_public_tests.cpp)

@@ -164,4 +164,4 @@ runtime.cpp 的 inputs/preparation/编码长度单分支守卫、2^31 MPI 计数
 
 - 2026-10-10:两固定构建全量测试通过;Release 集体通信探针精确计数
   断言通过(见 tests/mpi/collective_probe/,期望值独立推导自固定场景
-  与调用清单,不以实测反填);冻结基线只读比对通过(exp/verify_baseline.sh)。
+  与调用清单,不以实测反填);冻结基线只读比对通过(scripts/verify_baseline.sh)。

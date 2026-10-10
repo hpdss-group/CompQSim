@@ -226,13 +226,11 @@ if(COMPQSIM_WITH_EXAMPLES AND COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP)
     add_test(NAME example_${example} COMMAND example_${example})
   endforeach()
 
-  # 本地基线复现工具(exp/ 不入库,存在才构建;冻结基线只读比对的复现
-  # 方法见 docs/development.md 与 exp/verify_baseline.sh)。
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/exp/baseline_dump.cpp")
-    add_executable(compqsim_baseline_dump exp/baseline_dump.cpp)
-    target_link_libraries(compqsim_baseline_dump
-      PRIVATE compqsim::compqsim compqsim_dist compqsim_hip compqsim_build_config)
-  endif()
+  # 冻结基线复现工具(随仓库交付;scripts/verify_baseline.sh 的比对后端,
+  # 完整验收第 4 腿必需)。
+  add_executable(compqsim_baseline_dump utils/baseline_dump.cpp)
+  target_link_libraries(compqsim_baseline_dump
+    PRIVATE compqsim::compqsim compqsim_dist compqsim_hip compqsim_build_config)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -346,9 +344,10 @@ if(COMPQSIM_WITH_TESTS)
               compqsim_build_config)
     target_include_directories(compqsim_collective_probe_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    # 断言口径 = 正式路径(契约检查关、统计关):仅非契约构建注册为日常
-    # ctest;Debug 构建与验收脚本另行覆盖(scripts/run_dist_checks.sh)。
-    if(NOT COMPQSIM_ENABLE_CONTRACT_CHECKS)
+    # 断言口径 = 正式路径(契约检查关、统计关;统计构建会合法增加三次
+    # 统计归约):仅双关皆关的构建注册为日常 ctest;Debug/统计构建与验收
+    # 脚本另行覆盖(scripts/run_dist_checks.sh)。
+    if(NOT COMPQSIM_ENABLE_CONTRACT_CHECKS AND NOT COMPQSIM_ENABLE_PROFILING)
       add_test(NAME collective_probe_tests
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
                 $<TARGET_FILE:compqsim_collective_probe_tests> assert)

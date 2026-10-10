@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -13,17 +12,13 @@
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
 #include "planner/plan_validation.hpp"
+#include "profile_clock.hpp"
 
 namespace compqsim {
 namespace {
 
 [[noreturn]] void throw_invalid(const std::string& what) {
   throw std::invalid_argument("compqsim: " + what);
-}
-
-[[maybe_unused]] double ms_since(std::chrono::steady_clock::time_point t0) {
-  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-      .count();
 }
 
 }  // namespace
@@ -52,7 +47,7 @@ void check_host_budget(const CompressedState& state, const Options& options,
 
 void initialize_state(CompressedState& state, const Options& options,
                       ExecutionContext& context) {
-  [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
+  [[maybe_unused]] const auto t0 = profile_now();
   const StateLayout& layout = state.layout();
   const compression::CodecParams requested =
       compression::make_requested_params(options.codec, options.abs_error_bound);

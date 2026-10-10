@@ -11,7 +11,7 @@
 #      绝不原地翻转固定构建):np∈{1,2} stats 打包归约正确性 + singleton
 #      统计断言(计数/字节公式)。
 #   ④ 冻结基线只读比对:Release 数值字段 + 统计构建计数字段
-#      (exp/verify_baseline.sh;冻结文件只读)。
+#      (scripts/verify_baseline.sh;工具随仓库交付,冻结文件只读)。
 set -eo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,6 +28,7 @@ prof_build="$root/build/tmp-profiling"
 for exe in "$release_build/compqsim_dist_tests" \
            "$release_build/compqsim_hip_runtime_tests" \
            "$release_build/compqsim_collective_probe_tests" \
+           "$release_build/compqsim_baseline_dump" \
            "$debug_build/compqsim_dist_tests" \
            "$debug_build/compqsim_wire_fault_tests"; do
   if [[ ! -x "$exe" ]]; then
@@ -72,14 +73,7 @@ done
 bash "$run_mpi" 1 "$prof_build/compqsim_hip_runtime_tests"
 
 echo "==> [4/4] frozen baseline compare (read-only; release numerics + profiling counters)"
-if [[ -f "$root/exp/verify_baseline.sh" && -x "$root/build/tmp-profiling/compqsim_baseline_dump" ]]; then
-  bash "$root/exp/verify_baseline.sh" "$release_build" "$prof_build"
-else
-  # exp/ 复现工具按项目约定不入库(本地文件);缺失时明确提示而非静默
-  # 跳过 —— 本机验收必须完整执行本腿。
-  echo "run_dist_checks: SKIP leg 4/4 — exp/ baseline tooling not present" >&2
-  echo "  (exp/verify_baseline.sh 与 exp/baseline_dump.cpp 为本地文件,见 docs/development.md)" >&2
-fi
+bash "$root/scripts/verify_baseline.sh" "$release_build" "$prof_build"
 
 # 验收成功后清理临时构建目录(失败时保留以便排查;下次运行会重新配置)。
 rm -rf "$prof_build"

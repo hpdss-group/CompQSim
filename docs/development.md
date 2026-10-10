@@ -142,7 +142,7 @@ scripts/run_dist_checks.sh # 完整验收,四腿:
                            # ② Debug np∈{1,2} 负例 + 代表性正例 + 线路故障注入
                            # ③ 统计腿:临时 profiling 构建目录(用后清理)→
                            #    np∈{1,2} stats 打包归约正确性 + singleton 统计断言
-                           # ④ 冻结基线只读比对(exp/verify_baseline.sh)
+                           # ④ 冻结基线只读比对(scripts/verify_baseline.sh,工具随仓库交付)
 ```
 
 全部 MPI 测试经 `tests/mpi/run_mpi.sh` 启动(超时默认 120s,可用
@@ -158,7 +158,7 @@ hipSZ:选项默认 OFF,绝不做目录探测自动开启(ADR 0006);两固定 pre
 |---|---|---|
 | unit(wire/window/loopback/options/planner/…) | 两构建 | CPU 单元测试统一在 HIP 构建中运行 |
 | wire 五类故障注入、digest 负例、交换协同失败、loopback 超界 | 仅 Debug(契约 ON) | 与被测行为同一步门控(`COMPQSIM_CONTRACT_CHECKS`);unknown-codec/截断(count-lie)两构建都拒绝(解析必需/保留守卫) |
-| 集体通信探针(`compqsim_collective_probe_tests`,np=2,精确计数) | 仅 Release(契约 OFF) | 期望值独立推导自固定场景与调用清单;验证固定场景的通信契约,不代表证明所有程序路径 |
+| 集体通信探针(`compqsim_collective_probe_tests`,np=2,精确计数) | 仅正式双关构建(契约/统计均 OFF) | 期望值独立推导自固定场景与调用清单;验证固定场景的通信契约,不代表证明所有程序路径 |
 | stats 计数断言、`performance_collected` 真值 | 统计构建(临时目录)+ 未采集标记断言在 Release | 打包归约正确性:groups 总和=计划值、计数/字节公式、stages=计划值 |
 | dist 数值矩阵、MQT 金值、examples、CLI | 两构建(Release 跑全 np 矩阵) | 数值正确性与构建无关 |
 | hip_runtime_tests(singleton) | 两构建 + 统计腿 | Debug 含 hipSZ 路径 |
@@ -169,11 +169,12 @@ hipSZ:选项默认 OFF,绝不做目录探测自动开启(ADR 0006);两固定 pre
 (raw 42 例 + cc_n24 拒绝定位;hipSZ 42 例)与 hipSZ 确定性结论
 (verdict=deterministic ⇒ 字节级附加检查启用)。判据一次性固定:
 数值误差预算必过;字节一致 raw 强制、hipSZ 为附加检查;失败后不调整
-判据。**复核工具 `exp/verify_baseline.sh`(临时,不入库):只读比对,
+判据。**复核工具 `scripts/verify_baseline.sh`(随仓库交付):只读比对,
 绝不写冻结文件** —— Release 二进制比对数值字段(case/n/codec/eb/b/g/
 norm/digest/blocks/rounds/det + REJECT),临时统计构建额外比对
-enc_raw/enc_hipsz/fallbacks 计数;`exp/baseline_dump.cpp` 经本地存在的
-`compqsim_baseline_dump` 目标构建(CMake 检测文件存在才建)。
+enc_raw/enc_hipsz/fallbacks 计数;后端 `utils/baseline_dump.cpp` 构建为
+`compqsim_baseline_dump` 目标(执行配置无条件构建),MQT 语料缺失时本腿
+直接失败,不缩小比对范围。
 
 依赖方向守卫(HIP 头只允许出现在 `src/backend/hip` 与 `tests/hip`;
 hipSZ 头只允许出现在 `src/backend/hip` 与 `tests/hip`;
@@ -197,7 +198,8 @@ scripts/check_deps.sh
   公共头 simulate 端到端(链接验收)、MQT 49 金值(`COMPQSIM_MQT_CORPUS_DIR`)、
   hipSZ 契约测试(两固定构建均 WITH_HIPSZ=ON)。
 - 基准:`benchmark/gate_kernel`(单门)与 `benchmark/blocked_sim`
-  (四组对照;可选第 4 参数 `<queries>` 追加冷/热/批量查询计时,多 rank
+  (四组对照;可选第 4 参数 `<queries>` 追加单次冷查询/同块热循环/批量
+  查询计时,多 rank
   报告最慢 rank,归约在计时区间外;基准自行测端到端墙钟,不以统计构建
   数字冒充 Release 性能;均为独立可执行,不注册 ctest)。
 

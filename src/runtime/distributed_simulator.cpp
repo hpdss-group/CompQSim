@@ -71,7 +71,9 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
 
   try {
     // ---- 执行区(ADR 0009 §错误边界)----
-    // 设备绑定:一次性解析(-1=auto);失败 = 一致配置类 → UniformConfigError。
+    // 设备绑定:一次性解析(-1=auto);纯参数守卫失败 → UniformConfigError,
+    // 依赖本地设备状态的失败(可能单 rank)→ std::runtime_error,落入下方
+    // 执行失败 Abort(不新增归约)。
     const int device_count = available_device_count();
     Options effective = options;
     effective.device_id =

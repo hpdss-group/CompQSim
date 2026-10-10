@@ -1,6 +1,5 @@
 #include "runtime/window_driver.hpp"
 
-#include <chrono>
 #include <cstdint>
 #include <map>
 #include <stdexcept>
@@ -13,6 +12,7 @@
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
 #include "planner/plan_validation.hpp"
+#include "profile_clock.hpp"
 #include "runtime/errors.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/window_admission.hpp"
@@ -36,7 +36,7 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
                          communication::BlockExchange& exchange) {
   validate_plan_for_execute(plan, state.layout(), options);
 
-  [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
+  [[maybe_unused]] const auto t0 = profile_now();
   const std::uint32_t b = plan.layout.block_qubits;
   const int R = state.shard_size();
   const int me = state.shard_rank();
@@ -233,9 +233,7 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
   }
 
   if constexpr (kProfiling) {
-    stats.execute_wall_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - t0)
-                                .count();
+    stats.execute_wall_ms = ms_since(t0);
   }
 }
 

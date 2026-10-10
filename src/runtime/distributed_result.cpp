@@ -234,19 +234,21 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
   }
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
-  // 按 BlockId 合并请求:越界校验与分组单遍完成(全部本地,先于任何集体
-  // 取块;升序遍历 map 保证各 rank 调用序一致)。
-  std::map<BlockId, std::vector<std::uint64_t>> by_block;
-  for (std::size_t i = 0; i < indices.size(); ++i) {
-    const std::uint64_t index = indices[i];
+  // 越界校验先于任何分配(守卫类,普通抛出);分组与输出向量的分配属执行段
+  // —— 单 rank 失败走 Abort,其余 rank 不再进入取块归约等待(升序遍历
+  // map 保证各 rank 集体调用序一致)。
+  for (const std::uint64_t index : indices) {
     if (index >= dim) {
       throw_invalid("amplitudes: index " + std::to_string(index) + " out of range");
     }
-    by_block[block_of(index, layout)].push_back(i);
   }
-  std::vector<std::complex<double>> out(indices.size());
-  const std::complex<double> phase = std::polar(1.0, impl_->global_phase);
   try {
+    std::map<BlockId, std::vector<std::uint64_t>> by_block;
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+      by_block[block_of(indices[i], layout)].push_back(i);
+    }
+    std::vector<std::complex<double>> out(indices.size());
+    const std::complex<double> phase = std::polar(1.0, impl_->global_phase);
     for (const auto& [block_id, positions] : by_block) {
       const std::vector<Amplitude>& amps = impl_->block_amplitudes(block_id);
       for (const std::uint64_t pos : positions) {

@@ -4,7 +4,7 @@
 // 本程序不注册为 ctest,不含绝对值断言。
 //
 // 可选第 4 参数 <queries>(默认 0):每模式在 simulate 后追加查询计时
-// (冷单块循环 / 同块热循环 / 批量合并),多 rank 报告最慢 rank
+//(单次冷查询 / 同块热循环 / 批量合并),多 rank 报告最慢 rank
 //(归约在计时区间之外)。端到端墙钟由本程序自行测量,不依赖 RunStats,
 // 不得以统计构建(Profiling)的数字冒充 Release 性能。
 #include <chrono>
@@ -84,9 +84,13 @@ struct Mode {
   double eb;
 };
 
-// 查询计时(第 4 参数 K>0 时启用):冷单块循环(块循环取模,块数 < K 时
-// 后段命中缓存,两侧同口径可比)、同块热循环、批量合并一次。索引构造在
-// 计时区间外;多 rank 的最慢值经归约取得,归约本身也在计时区间外。
+// 查询计时(第 4 参数 K>0 时启用):
+//   cold  单次冷查询 —— norm() 为流式解码、不经单块缓存,simulate 后的
+//         首个单块查询必为冷(解码 + 取块归约),恰测一次;
+//   warm  同块热循环 —— 计时区间外显式预热目标块,K 次全部缓存命中;
+//   batch K 个索引一次 amplitudes() 调用(按块合并,每块一次取块归约)。
+// 索引构造在计时区间外;多 rank 的最慢值经归约取得,归约本身也在计时
+// 区间外。
 struct QueryTimings {
   double cold_ms = 0.0;
   double warm_ms = 0.0;
@@ -99,29 +103,28 @@ QueryTimings time_queries(compqsim::SimulationResult& result, std::size_t n,
   QueryTimings t;
   const std::uint64_t block_amps = std::uint64_t{1} << b;
   const std::uint64_t num_blocks = std::uint64_t{1} << (n - b);
-  std::vector<std::uint64_t> cold_idx(k);
   std::vector<std::uint64_t> batch_idx(k);
   for (unsigned i = 0; i < k; ++i) {
-    cold_idx[i] = (i % num_blocks) * block_amps + (i % block_amps);
     batch_idx[i] = ((i * 7ULL) % num_blocks) * block_amps + (i % block_amps);
   }
+  const std::uint64_t probe = block_amps - 1;  // 冷/热目标:块 0 内索引
   auto t0 = std::chrono::steady_clock::now();
-  for (unsigned i = 0; i < k; ++i) {
-    const auto a = result.amplitude(cold_idx[i]);
-    t.sink += std::abs(a);
-  }
+  const std::complex<double> cold = result.amplitude(probe);
   auto t1 = std::chrono::steady_clock::now();
+  t.sink += std::abs(cold);
+  result.amplitude(probe);  // 显式预热目标块(计时区间外)
+  auto t2 = std::chrono::steady_clock::now();
   for (unsigned i = 0; i < k; ++i) {
-    const auto a = result.amplitude(cold_idx[0]);
+    const auto a = result.amplitude(probe);
     t.sink -= std::abs(a) * 1e-30;  // 防优化;量级不影响计时口径
   }
-  auto t2 = std::chrono::steady_clock::now();
-  const auto batch = result.amplitudes(batch_idx);
   auto t3 = std::chrono::steady_clock::now();
+  const auto batch = result.amplitudes(batch_idx);
+  auto t4 = std::chrono::steady_clock::now();
   t.sink += static_cast<double>(batch.size()) * 1e-30;
   t.cold_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  t.warm_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
-  t.batch_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+  t.warm_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+  t.batch_ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
   return t;
 }
 
@@ -162,10 +165,10 @@ void run_mode(const Mode& mode, std::size_t n, unsigned layers, unsigned seed,
     const double batch = compqsim::communication::allreduce_max_f64(local.batch_ms);
     const compqsim::ExecutionSessionInfo info = compqsim::execution_session_info();
     if (info.rank == 0) {
-      std::printf("%-14s queries: k=%u cold=%.2fms(%.1fus/q) warm=%.2fms(%.1fus/q) "
+      std::printf("%-14s queries: k=%u cold=%.3fms(single) warm=%.2fms(%.1fus/q) "
                   "batch=%.2fms(%.1fus/q) [slowest rank]\n",
-                  mode.name, queries, cold, cold * 1000.0 / queries, warm,
-                  warm * 1000.0 / queries, batch, batch * 1000.0 / queries);
+                  mode.name, queries, cold, warm, warm * 1000.0 / queries,
+                  batch, batch * 1000.0 / queries);
     }
   }
 }

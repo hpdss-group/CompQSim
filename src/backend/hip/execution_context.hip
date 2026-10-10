@@ -9,7 +9,6 @@
 // 来源 = min(device_memory_budget_mb, 当前空闲 − 保留余量),
 // 保留余量 = max(64 MiB, 总显存 5%);超限抛 std::invalid_argument 并列明细。
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -25,6 +24,7 @@
 #include "backend/hip/executor.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
+#include "profile_clock.hpp"
 #if COMPQSIM_HIPSZ
 #include "backend/hip/hipsz_codec.hpp"
 #endif
@@ -252,7 +252,7 @@ class HipExecutionContext : public ExecutionContext {
 
   void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
                     const std::byte* payload, std::uint64_t len) override {
-    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     void* dst = nullptr;
     if (meta.codec == compression::kCodecRaw) {
@@ -289,7 +289,7 @@ class HipExecutionContext : public ExecutionContext {
     if (params == nullptr) {
       throw std::runtime_error("compqsim: hipsz block missing hipsz params");
     }
-    const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     void* slot = slot_ptr(rank);
       const std::size_t nb_ele =
@@ -315,7 +315,7 @@ class HipExecutionContext : public ExecutionContext {
 
   void apply_gates_ws(const PreparedGate* gates, std::size_t count,
                       std::uint32_t ws_qubits) override {
-    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     const std::uint64_t dim = std::uint64_t{1} << ws_qubits;
     backend::hip::apply_gates(static_cast<double2*>(workspace_), dim, gates, count,
@@ -326,7 +326,7 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   void scale_working_set(std::complex<double> factor) override {
-    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     const double2 f = make_double2(factor.real(), factor.imag());
     const std::uint64_t dim = std::uint64_t{1} << ws_qubits_;
@@ -348,7 +348,7 @@ class HipExecutionContext : public ExecutionContext {
                     const compression::CodecParams& requested,
                     compression::BlockMeta& out_meta,
                     std::uint64_t& out_len) override {
-    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
 #if COMPQSIM_HIPSZ
     if (const auto* req = std::get_if<compression::HipSZParams>(&requested)) {
@@ -425,7 +425,7 @@ class HipExecutionContext : public ExecutionContext {
 
   void download_block(std::uint64_t rank, std::uint32_t block_qubits,
                       std::byte* payload, std::uint64_t cap) override {
-    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = profile_now();
     std::uint64_t len = 0;
     const void* src = nullptr;
     if (download_from_encoded_) {
@@ -449,7 +449,7 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   void read_workspace(std::byte* out, std::uint64_t bytes) override {
-    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = profile_now();
     staging_->download_async(out, bytes, workspace_);
     if constexpr (kProfiling) {
       stats_.bytes_d2h += bytes;
@@ -523,12 +523,6 @@ class HipExecutionContext : public ExecutionContext {
         device_window_open_ = true;
       }
     }
-  }
-
-  static double ms_since(std::chrono::steady_clock::time_point t0) {
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - t0)
-        .count();
   }
 
   Options options_;

@@ -169,6 +169,7 @@ endif()
 # Runtime 只描述块传输;聚合/打包/线格式在此层(MPI 请求与描述协商留在
 # compqsim_dist 的 MPI 实现内 —— check_deps 守卫 <mpi.h> 边界)。
 add_library(compqsim_comm
+  src/communication/exchange.cpp
   src/communication/wire_format.cpp
   src/communication/loopback_exchange.cpp)
 target_link_libraries(compqsim_comm

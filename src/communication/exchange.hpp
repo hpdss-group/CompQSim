@@ -2,19 +2,43 @@
 // 块传输(dst + 逻辑块);聚合/打包/线格式/MPI 请求全部留在具体通信
 // 实现内(RCCL/设备直达等后续优化只替换实现,不改 Runtime)。
 //
-// 交换序列(输入交换与输出回送复用同一实现):
-//   ① submit:各端点提交发送意图;实现内部完成打包与描述协商
-//      (每 (src,dst) 包数与各包长度 —— 对称集体,无阻塞 Probe)
-//   ② 各端点本地校验并落实接收缓冲(包长 ≤ 消息上界;总量 ≤ 接收预算;
-//      分配前检查整数溢出与 MPI 计数限制)
-//   ③ wait:集体确认全体就绪(AND)→ 贴数据接收(Irecv 精确长度)
-//      → 发数据发送(Isend)→ Waitall → 解包返回收到的块
-// 就绪确认失败:所有端点在确认点协同抛出(本端有因带因,无因报 peer),
-// 不留未匹配请求;submit 与 wait 之间不得再 submit。
+// 交换生命周期(单槽:同一时刻至多一个未完成操作):
+//   begin(发送意图) → ExchangeOperation(移动所有权持有者)
+//   → complete() → 收到的块(按源端点升序、源内保持发送序)
+//
+// ExchangeOperation 失败语义状态机(多节点基线定稿):
+//   pending --complete() 成功--> done(资源释放,槽位可复用)
+//   pending --就绪确认失败(契约构建、贴出前、全体协同)--> failed-clean:
+//          抛出;请求未贴出、槽位释放、交换器可复用
+//   pending --保护区任何失败(接收缓冲/请求数组分配、贴出请求后的任何
+//          异常、MPI 错误、Waitall 非成功返回)--> 经注入的作业级失败
+//          入口立即中止:不返回、绝不带在途请求进入栈展开、绝不先释放
+//          相关缓冲 —— 只有 MPI_Waitall 成功返回才认定请求全部完成
+//   pending --Waitall 成功后的解包/长度校验失败--> failed-clean:请求
+//          已全部完成,抛协议错,交换器可复用
+//   pending --异常展开析构--> 本地清理(该状态下恒无在途请求:请求只
+//          存在于 complete() 保护区内部)+ 交换器毒化(后续 begin 拒绝)
+//          + 契约构建诊断;仅允许随后进入作业级失败路径 —— 正常控制流
+//          不得丢弃 pending 操作,异常清理不代表协议已取消或可以继续
+//   moved-from --> 无资源,析构 no-op,complete() 抛 std::invalid_argument
+//
+// 其他约定:
+//   - 发送缓冲为操作对象所有,complete() 成功前不可修改或释放
+//     (MPI 非阻塞发送的缓冲有效性要求)。
+//   - complete() 返回 = 解析所必需的线格式校验通过(magic/version/
+//     codec/载荷长度一致 —— 两构建一致;尾随字节等防御检查与描述协商
+//     的就绪确认仅契约构建)。窗口级集合核对(属于本窗口/无缺失/无
+//     重复)是驱动的职责:块数单计数 + 按 id 查找 + 契约构建期望集合
+//     核对(ADR 0009 §5),不在交换层重复。
+//   - 接收完成不等于持久状态已提交 —— 提交由 owner 侧显式进行。
+//   - 重复 complete() = std::invalid_argument(编程误用)。
+//   - 接口不承诺自动通信进展:begin 与 complete 之间无后台推进,命名
+//     不得暗示通信/计算重叠。
 #pragma once
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #include "communication/wire_format.hpp"
@@ -36,6 +60,34 @@ struct ExchangeConfig {
   std::uint64_t receive_budget = 0;   // 单次交换接收总字节预算(0 = 不限)
 };
 
+// 一次交换的生命周期持有者(move-only;具体实现经 make() 构造)。
+class ExchangeOperation {
+ public:
+  ExchangeOperation() = default;
+  ExchangeOperation(ExchangeOperation&&) noexcept = default;
+  ExchangeOperation& operator=(ExchangeOperation&&) noexcept = default;
+  ExchangeOperation(const ExchangeOperation&) = delete;
+  ExchangeOperation& operator=(const ExchangeOperation&) = delete;
+  ~ExchangeOperation();  // pending 析构 = 异常展开路径(状态机);余为 no-op
+
+  // 集体完成(见顶部状态机)。移动后/缺省对象上调用 = 抛
+  // std::invalid_argument。
+  std::vector<compression::CompressedBlock> complete();
+
+  // 内部实现接口(具体交换实现持有;非公共契约)。
+  struct Impl {
+    virtual ~Impl() = default;
+    virtual std::vector<compression::CompressedBlock> complete() = 0;
+    // pending 析构路径:本地清理 + 毒化 + 诊断(见状态机)。
+    virtual void abandon() = 0;
+    bool finished = false;  // 已完成/可清理失败 → 析构不再干预
+  };
+  static ExchangeOperation make(std::unique_ptr<Impl> impl);
+
+ private:
+  std::unique_ptr<Impl> impl_;
+};
+
 class BlockExchange {
  public:
   virtual ~BlockExchange() = default;
@@ -43,12 +95,10 @@ class BlockExchange {
   virtual int rank() const = 0;
   virtual int size() const = 0;
 
-  // 提交发送意图(集体入口 ①②:含描述协商与本地校验)。
-  virtual void submit(std::vector<OutboundBlocks> outbound) = 0;
-
-  // 完成交换(集体入口 ③:就绪确认 + 数据传输 + 解包)。返回本端点收到
-  // 的全部块(按源端点升序、源内保持发送序)。
-  virtual std::vector<compression::CompressedBlock> wait() = 0;
+  // 开启一次交换(集体入口:打包 + 描述协商 + 本地校验,原 submit 语义)。
+  // 单槽不变式:上一操作未完成时调用 = 抛错;被放弃操作毒化后的交换器
+  // 拒绝新 begin(作业必须走失败路径,不得继续下一轮)。
+  virtual ExchangeOperation begin(std::vector<OutboundBlocks> outbound) = 0;
 };
 
 }  // namespace communication

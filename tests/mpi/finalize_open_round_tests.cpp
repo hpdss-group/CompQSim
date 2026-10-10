@@ -1,7 +1,7 @@
 // finalize 前置守卫契约(独立可执行,np=1 经 wrapper):存在未完成交换轮
-// (submit 后未 wait)时 finalize 抛 std::invalid_argument、会话保持活跃且
-// 通信域未释放;完成 wait 后 finalize 正常,重复 finalize 为 no-op。
-// 证据链:抛错 → active() 仍真 → wait() 仍能集体完成 → finalize 成功。
+//(begin 后未 complete)时 finalize 抛 std::invalid_argument、会话保持活跃且
+// 通信域未释放;完成该轮后 finalize 正常,重复 finalize 为 no-op。
+// 证据链:抛错 → active() 仍真 → complete() 仍能集体完成 → finalize 成功。
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
@@ -18,7 +18,7 @@ int main(int argc, char** argv) {
 
   compqsim::communication::ExchangeConfig cfg;
   compqsim::communication::MpiBlockExchange exchange(cfg);
-  exchange.submit({});  // 空发送意图:合法开启一轮协商(集体)
+  compqsim::communication::ExchangeOperation op = exchange.begin({});  // 空意图:合法开启一轮
 
   bool threw = false;
   try {
@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[rank %d] session inactive after rejected finalize\n", info.rank);
     return 1;
   }
-  if (!exchange.wait().empty()) {  // 集体完成该轮;空意图 → 空结果
+  if (!op.complete().empty()) {  // 集体完成该轮;空意图 → 空结果
     std::fprintf(stderr, "[rank %d] unexpected blocks in empty exchange\n", info.rank);
     return 1;
   }

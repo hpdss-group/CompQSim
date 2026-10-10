@@ -64,11 +64,15 @@ std::vector<std::vector<cf::CompressedBlock>> run_input_exchange(
     }
   }
   std::vector<std::vector<cf::CompressedBlock>> received(static_cast<std::size_t>(R));
+  // 锁步的操作对象形态:全体 begin(未 complete 是合法中间态),再逐端点
+  // complete 取回(complete 才推进全网传输)。
+  std::vector<comm::ExchangeOperation> ops;
+  ops.reserve(static_cast<std::size_t>(R));
   for (int r = 0; r < R; ++r) {
-    net.endpoint(r).submit(std::move(outbound[static_cast<std::size_t>(r)]));
+    ops.push_back(net.endpoint(r).begin(std::move(outbound[static_cast<std::size_t>(r)])));
   }
   for (int r = 0; r < R; ++r) {
-    received[static_cast<std::size_t>(r)] = net.endpoint(r).wait();
+    received[static_cast<std::size_t>(r)] = ops[static_cast<std::size_t>(r)].complete();
   }
   return received;
 }
@@ -152,31 +156,76 @@ TEST_CASE("loopback detects protocol misuse", "[loopback]") {
   ob.dst = (0 + 1) % 3;
   ob.blocks.push_back(raw_block(1, std::byte{1}, 32));
   out.push_back(std::move(ob));
-  net.endpoint(0).submit(std::move(out));
+  auto op0 = net.endpoint(0).begin(std::move(out));
 
-  // 未全体 submit 即 wait → 死锁检测(抛错而非悬挂)。
-  CHECK_THROWS_AS(net.endpoint(0).wait(), std::runtime_error);
+  // 未全体 begin 即 complete → 死锁检测(抛错而非悬挂)。
+  CHECK_THROWS_AS(op0.complete(), std::runtime_error);
   CHECK(net.unsubmitted() == 2);
-
-  // 补齐其余端点后可推进。
-  net.endpoint(1).submit({});
-  net.endpoint(2).submit({});
-  std::vector<cf::CompressedBlock> got = net.endpoint(0).wait();
+  // 协同失败未发生、传输未推进:该操作对象仍可完成。
+  auto op1 = net.endpoint(1).begin({});
+  auto op2 = net.endpoint(2).begin({});
+  std::vector<cf::CompressedBlock> got = op0.complete();
   CHECK(got.empty());
-  net.endpoint(1).wait();
-  net.endpoint(2).wait();
+  (void)op1.complete();
+  (void)op2.complete();
 
-  // 双 submit(未 wait)拒绝。
-  net.endpoint(0).submit({});
-  CHECK_THROWS_AS(net.endpoint(0).submit({}), std::runtime_error);
-  net.endpoint(1).submit({});
-  net.endpoint(2).submit({});
-  (void)net.endpoint(0).wait();
-  (void)net.endpoint(1).wait();
-  (void)net.endpoint(2).wait();
+  // 单槽:操作在途时不得再 begin。
+  auto again0 = net.endpoint(0).begin({});
+  CHECK_THROWS_AS(net.endpoint(0).begin({}), std::runtime_error);
+  auto again1 = net.endpoint(1).begin({});
+  auto again2 = net.endpoint(2).begin({});
+  (void)again0.complete();
+  (void)again1.complete();
+  (void)again2.complete();
 
-  // 无 pending submit 的 wait 拒绝。
-  CHECK_THROWS_AS(net.endpoint(0).wait(), std::runtime_error);
+  // 缺省/移动后对象上 complete = invalid_argument(无 pending 轮)。
+  comm::ExchangeOperation absent;
+  CHECK_THROWS_AS(absent.complete(), std::invalid_argument);
+}
+
+TEST_CASE("loopback abandoned operation poisons its endpoint", "[loopback]") {
+  LoopbackNetwork net(2);
+  {
+    auto op = net.endpoint(0).begin({});
+    auto op1 = net.endpoint(1).begin({});
+    (void)op1.complete();
+  }  // op 未 complete 即析构(异常展开语义)→ 端点 0 毒化
+  CHECK_THROWS_AS(net.endpoint(0).begin({}), std::runtime_error);
+  // 毒化是端点局部的:其他端点仍可开启新轮;但锁步推进要求全体参与,
+  // 被毒化端点永远缺席 → 新轮不可推进(作业必须走失败路径,这正是
+  // 毒化语义的用途)。
+  {
+    auto other = net.endpoint(1).begin({});
+    CHECK_THROWS_AS(other.complete(), std::runtime_error);  // 等待缺席端点 = 死锁检测
+  }
+}
+
+TEST_CASE("loopback injected post-transfer failure takes the job-failure entry",
+          "[loopback]") {
+  // "已贴出请求后失败"用例(评审要求):注入点在全网传输完成之后
+  //(MPI 实现的 Irecv/Isend 贴出后等价时刻)。断言:经作业级失败入口
+  // (不普通返回;测试桩以抛出模拟"不返回")、入口被调用时操作仍处
+  // 在途(未进入可清理失败态)。
+  struct JobAbortMarker : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+  LoopbackNetwork net(2);
+  bool hook_called = false;
+  net.set_abort_hook([&hook_called] {
+    hook_called = true;
+    throw JobAbortMarker("injected job abort");
+  });
+  net.set_fail_after_post(true);
+
+  auto op0 = net.endpoint(0).begin({});
+  auto op1 = net.endpoint(1).begin({});
+  REQUIRE_THROWS_AS(op0.complete(), JobAbortMarker);
+  CHECK(hook_called);
+  // op0 未完成也未进入可清理失败态;异常路径析构(毒化)是唯一后继。
+  op0 = comm::ExchangeOperation{};  // 丢弃 = 异常展开语义
+  CHECK_THROWS_AS(net.endpoint(0).begin({}), std::runtime_error);
+  // 对端 op1 已"贴出"等待消费:其 complete 仍可推进(锁步投递已完成)。
+  CHECK(op1.complete().empty());
 }
 
 // 契约负例(ADR 0009):消息超界检查与就绪协同失败仅契约构建。
@@ -185,18 +234,26 @@ TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopba
   comm::ExchangeConfig cfg;
   cfg.message_bound = 100;  // 13+19+32=64 可过;13+19+256=288 不可
   LoopbackNetwork net(3, cfg);
-  net.endpoint(0).submit({});
-  net.endpoint(1).submit({});
+  auto op0 = net.endpoint(0).begin({});
+  auto op1 = net.endpoint(1).begin({});
   std::vector<OutboundBlocks> bad;
   OutboundBlocks ob;
   ob.dst = 0;
   ob.blocks.push_back(raw_block(5, std::byte{5}, 256));
   bad.push_back(std::move(ob));
-  net.endpoint(2).submit(std::move(bad));
-  // 与 MPI 实现一致:本地失败延迟到就绪确认,全体端点在 wait 处协同失败。
-  CHECK_THROWS_AS(net.endpoint(2).wait(), std::runtime_error);
-  CHECK_THROWS_AS(net.endpoint(0).wait(), std::runtime_error);
-  CHECK_THROWS_AS(net.endpoint(1).wait(), std::runtime_error);
+  auto op2 = net.endpoint(2).begin(std::move(bad));
+  // 与 MPI 实现一致:本地失败延迟到就绪确认,全体端点在 complete 处
+  // 协同失败(可清理失败:槽位释放,交换器可复用 —— 锁步网络中"复用"
+  // = 各端点可开启并完成新一轮)。
+  CHECK_THROWS_AS(op2.complete(), std::runtime_error);
+  CHECK_THROWS_AS(op0.complete(), std::runtime_error);
+  CHECK_THROWS_AS(op1.complete(), std::runtime_error);
+  auto r0 = net.endpoint(0).begin({});
+  auto r1 = net.endpoint(1).begin({});
+  auto r2 = net.endpoint(2).begin({});
+  CHECK(r0.complete().empty());
+  CHECK(r1.complete().empty());
+  CHECK(r2.complete().empty());
 }
 #endif  // COMPQSIM_CONTRACT_CHECKS
 
@@ -207,8 +264,7 @@ TEST_CASE("singleton loopback round-trips through the wire format", "[loopback]"
   ob.dst = 0;
   ob.blocks.push_back(raw_block(42, std::byte{0x5A}, 48));
   out.push_back(std::move(ob));
-  net.endpoint(0).submit(std::move(out));
-  std::vector<cf::CompressedBlock> got = net.endpoint(0).wait();
+  std::vector<cf::CompressedBlock> got = net.endpoint(0).begin(std::move(out)).complete();
   REQUIRE(got.size() == 1);
   CHECK(got[0].id == 42);
   CHECK(got[0].payload.front() == std::byte{0x5A});

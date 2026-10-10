@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -28,6 +29,30 @@ namespace {
 // 单块的线格式最坏字节(消息头 + 信封 + 容量上界;覆盖 Raw 回退)。
 std::uint64_t block_wire_bound(const Options& options, std::uint32_t block_qubits) {
   return communication::single_block_upper_bound(options.codec, block_qubits);
+}
+
+// 契约构建:窗口级期望集合核对 —— 与两构建一致的块数单计数互补,把
+// "缺失/重复/意外块"具体化(例:期望 {A,B} 实收 {A,A} 在计数核对通过
+// 时仍必须报错)。期望集合来自调度快照 + placement。Release 维持既定
+// 轻量守卫,不扩大其检测承诺(ADR 0009 §5)。
+void verify_expected_block_set(const std::vector<compression::CompressedBlock>& blocks,
+                               const std::set<BlockId>& expected, const char* stage) {
+  std::set<BlockId> got;
+  for (const auto& block : blocks) {
+    if (!got.insert(block.id).second) {
+      throw_protocol(std::string(stage) + ": duplicate block " +
+                     std::to_string(block.id));
+    }
+    if (expected.find(block.id) == expected.end()) {
+      throw_protocol(std::string(stage) + ": unexpected block " +
+                     std::to_string(block.id));
+    }
+  }
+  for (const BlockId id : expected) {
+    if (got.find(id) == got.end()) {
+      throw_protocol(std::string(stage) + ": missing block " + std::to_string(id));
+    }
+  }
 }
 
 // ---- 窗口四阶段的描述构造(Runtime 侧;executor 分配来自调度快照)----
@@ -229,12 +254,24 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
 
       // ---- 输入交换(owner → executor)----
       const WindowFlow flow = plan_input_flow(it, window, state, bpg, me);
-      exchange.submit(std::move(flow.outbound));
-      std::vector<compression::CompressedBlock> arrived = exchange.wait();
+      communication::ExchangeOperation input_op = exchange.begin(std::move(flow.outbound));
+      std::vector<compression::CompressedBlock> arrived = input_op.complete();
       if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
         throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
                        " blocks, expected " + std::to_string(flow.expected_arrivals) +
                        " for rank " + std::to_string(me) + "'s groups");
+      }
+      if constexpr (kContractChecks) {
+        // 期望集合:executor==me 的组的全部块 id。
+        std::set<BlockId> expected_arrival_ids;
+        for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
+          if (window.executor(g) == me) {
+            for (std::uint64_t r = 0; r < bpg; ++r) {
+              expected_arrival_ids.insert(it.block_id(g, r));
+            }
+          }
+        }
+        verify_expected_block_set(arrived, expected_arrival_ids, "input exchange");
       }
       std::map<BlockId, compression::CompressedBlock> inputs;
       for (auto& block : arrived) {
@@ -244,12 +281,26 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
       // ---- 组计算 → 输出回送(executor → 原 owner)----
       std::vector<communication::OutboundBlocks> returns = compute_window_groups(
           stage, prep, it, window, options, context, inputs, state, bpg, me, stats);
-      exchange.submit(std::move(returns));
-      std::vector<compression::CompressedBlock> back = exchange.wait();
+      communication::ExchangeOperation return_op = exchange.begin(std::move(returns));
+      std::vector<compression::CompressedBlock> back = return_op.complete();
       if (static_cast<std::uint64_t>(back.size()) != flow.expected_back) {
         throw_protocol("output exchange: received " + std::to_string(back.size()) +
                        " blocks, expected " + std::to_string(flow.expected_back) +
                        " owned blocks of rank " + std::to_string(me));
+      }
+      if constexpr (kContractChecks) {
+        // 期望集合:窗口组中本 rank owns 的块 id(与发送意图一致 —— 固定
+        // 回送必须原样归位)。
+        std::set<BlockId> expected_back_ids;
+        for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
+          for (std::uint64_t r = 0; r < bpg; ++r) {
+            const BlockId id = it.block_id(g, r);
+            if (state.owns(id)) {
+              expected_back_ids.insert(id);
+            }
+          }
+        }
+        verify_expected_block_set(back, expected_back_ids, "output exchange");
       }
 
       // ---- owner 提交 + 预算复查 ----

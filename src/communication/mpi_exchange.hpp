@@ -20,11 +20,14 @@ class MpiBlockExchange final : public BlockExchange {
   int rank() const override;
   int size() const override;
 
-  void submit(std::vector<OutboundBlocks> outbound) override;
-  std::vector<compression::CompressedBlock> wait() override;
+  // 开启一次交换(集体:打包 + Alltoall/Alltoallv 描述协商 + 本地校验),
+  // 返回移动所有权持有者;失败语义状态机见 exchange.hpp。MPI 请求仅
+  // 存在于操作对象 complete() 的保护区内部。
+  ExchangeOperation begin(std::vector<OutboundBlocks> outbound) override;
 
  private:
   struct State;
+  struct Op;  // ExchangeOperation::Impl 的 MPI 实现(定义在 .cpp)
   std::unique_ptr<State> st_;
 };
 

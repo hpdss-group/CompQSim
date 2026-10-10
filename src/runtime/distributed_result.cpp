@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "build_config.hpp"
 #include "communication/mpi_session.hpp"
 #include "compqsim/execution_session.hpp"
 #include "core/layout.hpp"
@@ -39,9 +41,19 @@ void require_session(const char* where) {
   }
 }
 
-// 查询参数摘要(ADR 0008 §9):digest = FNV-1a(查询类型标签, run_id, 参数)。
-// 区分 amplitude(0) 与 probability(0),发现各 rank 查询不同次模拟的结果;
-// Allreduce MIN==MAX 校验(集体调用序由 SPMD 程序序保证)。
+// 查询执行段失败(解码/取块归约/分配/HIP/MPI,ADR 0009 §错误边界):
+// 本 rank 诊断 + Abort。守卫类失败(参数/生命周期/契约)在进入执行段前
+// 已普通抛出;正确调用下其他 rank 由 Abort 终止,不承诺可恢复。
+[[noreturn]] void abort_execution(const char* where, const std::exception& e) {
+  std::fprintf(stderr, "compqsim: unrecoverable query failure in %s: %s\n", where, e.what());
+  std::fflush(stderr);
+  communication::session_abort(42);
+}
+
+// 查询参数摘要(原 ADR 0008 §9;ADR 0009 起为契约检查,正式构建不执行):
+// digest = FNV-1a(查询类型标签, run_id, 参数)。区分 amplitude(0) 与
+// probability(0),发现各 rank 查询不同次模拟的结果;Allreduce MIN==MAX
+// 校验(集体调用序由 SPMD 程序序保证)。
 [[noreturn]] void throw_protocol(const std::string& what) {
   throw std::runtime_error("compqsim: protocol: " + what);
 }
@@ -186,19 +198,24 @@ std::complex<double> SimulationResult::amplitude(std::uint64_t index) {
     throw_invalid("amplitude: result has no complete state");
   }
   require_session("amplitude");
-  QueryDigest args;
-  args.u64(index);
-  verify_query_consistent("amplitude", impl_->run_id, args);
+  if constexpr (kContractChecks) {
+    QueryDigest args;
+    args.u64(index);
+    verify_query_consistent("amplitude", impl_->run_id, args);
+  }
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
   if (index >= dim) {
     throw_invalid("amplitude: index " + std::to_string(index) + " out of range");
   }
-  const std::vector<Amplitude>& amps =
-      impl_->block_amplitudes(block_of(index, layout));
-  const Amplitude amp = amps[local_of(index, layout)];
-  // global_phase 恰乘一次(概率与 Z 期望不受影响,不走此路径)。
-  return amp * std::polar(1.0, impl_->global_phase);
+  try {
+    const std::vector<Amplitude>& amps = impl_->block_amplitudes(block_of(index, layout));
+    const Amplitude amp = amps[local_of(index, layout)];
+    // global_phase 恰乘一次(概率与 Z 期望不受影响,不走此路径)。
+    return amp * std::polar(1.0, impl_->global_phase);
+  } catch (const std::exception& e) {
+    abort_execution("amplitude", e);
+  }
 }
 
 std::vector<std::complex<double>> SimulationResult::amplitudes(
@@ -207,7 +224,7 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
     throw_invalid("amplitudes: result has no complete state");
   }
   require_session("amplitudes");
-  {
+  if constexpr (kContractChecks) {
     QueryDigest args;
     args.u32(static_cast<std::uint32_t>(indices.size()));
     for (const std::uint64_t index : indices) {
@@ -217,25 +234,29 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
   }
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
-  for (const std::uint64_t index : indices) {
+  // 按 BlockId 合并请求:越界校验与分组单遍完成(全部本地,先于任何集体
+  // 取块;升序遍历 map 保证各 rank 调用序一致)。
+  std::map<BlockId, std::vector<std::uint64_t>> by_block;
+  for (std::size_t i = 0; i < indices.size(); ++i) {
+    const std::uint64_t index = indices[i];
     if (index >= dim) {
       throw_invalid("amplitudes: index " + std::to_string(index) + " out of range");
     }
-  }
-  // 按 BlockId 合并请求:每块只集体取一次(升序,各 rank 调用序一致)。
-  std::map<BlockId, std::vector<std::uint64_t>> by_block;
-  for (std::size_t i = 0; i < indices.size(); ++i) {
-    by_block[block_of(indices[i], layout)].push_back(i);
+    by_block[block_of(index, layout)].push_back(i);
   }
   std::vector<std::complex<double>> out(indices.size());
   const std::complex<double> phase = std::polar(1.0, impl_->global_phase);
-  for (const auto& [block_id, positions] : by_block) {
-    const std::vector<Amplitude>& amps = impl_->block_amplitudes(block_id);
-    for (const std::uint64_t pos : positions) {
-      out[pos] = amps[local_of(indices[pos], layout)] * phase;
+  try {
+    for (const auto& [block_id, positions] : by_block) {
+      const std::vector<Amplitude>& amps = impl_->block_amplitudes(block_id);
+      for (const std::uint64_t pos : positions) {
+        out[pos] = amps[local_of(indices[pos], layout)] * phase;
+      }
     }
+    return out;
+  } catch (const std::exception& e) {
+    abort_execution("amplitudes", e);
   }
-  return out;
 }
 
 double SimulationResult::probability(std::uint64_t index) {
@@ -243,18 +264,23 @@ double SimulationResult::probability(std::uint64_t index) {
     throw_invalid("probability: result has no complete state");
   }
   require_session("probability");
-  QueryDigest args;
-  args.u64(index);
-  verify_query_consistent("probability", impl_->run_id, args);
+  if constexpr (kContractChecks) {
+    QueryDigest args;
+    args.u64(index);
+    verify_query_consistent("probability", impl_->run_id, args);
+  }
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
   if (index >= dim) {
     throw_invalid("probability: index " + std::to_string(index) + " out of range");
   }
-  // 概率不受 global_phase 影响:直接取块(不经相位乘法路径)。
-  const std::vector<Amplitude>& amps =
-      impl_->block_amplitudes(block_of(index, layout));
-  return std::norm(amps[local_of(index, layout)]);
+  try {
+    // 概率不受 global_phase 影响:直接取块(不经相位乘法路径)。
+    const std::vector<Amplitude>& amps = impl_->block_amplitudes(block_of(index, layout));
+    return std::norm(amps[local_of(index, layout)]);
+  } catch (const std::exception& e) {
+    abort_execution("probability", e);
+  }
 }
 
 double SimulationResult::norm() {
@@ -262,24 +288,28 @@ double SimulationResult::norm() {
     throw_invalid("norm: result has no complete state");
   }
   require_session("norm");
-  {
+  if constexpr (kContractChecks) {
     QueryDigest args;  // 无参数:digest 仍覆盖类型与结果身份
     verify_query_consistent("norm", impl_->run_id, args);
   }
   const StateLayout& layout = impl_->state.layout();
-  double partial = 0.0;
-  // 流式:只遍历本 rank 持有的块(不解出整个状态,不经单块缓存)。
-  for (std::uint64_t k = 0; k < impl_->state.owned_block_count(); ++k) {
-    const BlockId id = static_cast<BlockId>(impl_->state.shard_rank()) +
-                       k * static_cast<std::uint64_t>(impl_->state.shard_size());
-    for (const Amplitude amp :
-         decode_block(impl_->state.read_block(id), layout, impl_->options,
-                      impl_->query_context)) {
-      partial += std::norm(amp);
+  try {
+    double partial = 0.0;
+    // 流式:只遍历本 rank 持有的块(不解出整个状态,不经单块缓存)。
+    for (std::uint64_t k = 0; k < impl_->state.owned_block_count(); ++k) {
+      const BlockId id = static_cast<BlockId>(impl_->state.shard_rank()) +
+                         k * static_cast<std::uint64_t>(impl_->state.shard_size());
+      for (const Amplitude amp :
+           decode_block(impl_->state.read_block(id), layout, impl_->options,
+                        impl_->query_context)) {
+        partial += std::norm(amp);
+      }
     }
+    // 先全局汇总平方模,再开方一次(不汇总各 rank 已开根值)。
+    return std::sqrt(communication::allreduce_sum_f64(partial));
+  } catch (const std::exception& e) {
+    abort_execution("norm", e);
   }
-  // 先全局汇总平方模,再开方一次(不汇总各 rank 已开根值)。
-  return std::sqrt(communication::allreduce_sum_f64(partial));
 }
 
 double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits) {
@@ -299,7 +329,7 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
     }
     mask |= std::uint64_t{1} << q;
   }
-  {
+  if constexpr (kContractChecks) {
     QueryDigest args;
     args.u32(static_cast<std::uint32_t>(qubits.size()));
     for (const std::uint32_t q : qubits) {
@@ -309,25 +339,29 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   }
   const std::uint64_t low_mask = mask & ((std::uint64_t{1} << b) - 1);
 
-  double partial = 0.0;
-  // 流式:只遍历本 rank 持有的块。块内低位变化、高位恒定:块基址贡献
-  // 固定符号因子(mask & base 天然只剩高位)。
-  for (std::uint64_t k = 0; k < impl_->state.owned_block_count(); ++k) {
-    const BlockId id = static_cast<BlockId>(impl_->state.shard_rank()) +
-                       k * static_cast<std::uint64_t>(impl_->state.shard_size());
-    const std::uint64_t base = id << b;
-    const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
-    const double block_sign = high_parity_odd ? -1.0 : 1.0;
-    const std::vector<Amplitude> amps =
-        decode_block(impl_->state.read_block(id), layout, impl_->options,
-                     impl_->query_context);
-    for (std::uint64_t j = 0; j < amps.size(); ++j) {
-      const double factor =
-          block_sign * ((__builtin_parityll(low_mask & j) != 0) ? -1.0 : 1.0);
-      partial += factor * std::norm(amps[j]);
+  try {
+    double partial = 0.0;
+    // 流式:只遍历本 rank 持有的块。块内低位变化、高位恒定:块基址贡献
+    // 固定符号因子(mask & base 天然只剩高位)。
+    for (std::uint64_t k = 0; k < impl_->state.owned_block_count(); ++k) {
+      const BlockId id = static_cast<BlockId>(impl_->state.shard_rank()) +
+                         k * static_cast<std::uint64_t>(impl_->state.shard_size());
+      const std::uint64_t base = id << b;
+      const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
+      const double block_sign = high_parity_odd ? -1.0 : 1.0;
+      const std::vector<Amplitude> amps =
+          decode_block(impl_->state.read_block(id), layout, impl_->options,
+                       impl_->query_context);
+      for (std::uint64_t j = 0; j < amps.size(); ++j) {
+        const double factor =
+            block_sign * ((__builtin_parityll(low_mask & j) != 0) ? -1.0 : 1.0);
+        partial += factor * std::norm(amps[j]);
+      }
     }
+    return communication::allreduce_sum_f64(partial);
+  } catch (const std::exception& e) {
+    abort_execution("z_expectation", e);
   }
-  return communication::allreduce_sum_f64(partial);
 }
 
 const RunStats& SimulationResult::stats() const { return impl_->stats; }

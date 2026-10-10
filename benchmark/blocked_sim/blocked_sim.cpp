@@ -2,7 +2,14 @@
 // 宽工作集 hipSZ),报告三时间(端到端墙钟、Host 提交、设备事件)——
 // 压缩器内部存在同步,局部耗时不可相加。测量协议见 README.md;
 // 本程序不注册为 ctest,不含绝对值断言。
+//
+// 可选第 4 参数 <queries>(默认 0):每模式在 simulate 后追加查询计时
+// (冷单块循环 / 同块热循环 / 批量合并),多 rank 报告最慢 rank
+//(归约在计时区间之外)。端到端墙钟由本程序自行测量,不依赖 RunStats,
+// 不得以统计构建(Profiling)的数字冒充 Release 性能。
 #include <chrono>
+#include <cmath>
+#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -20,6 +27,7 @@
 // 本 TU 若不引用任何 compqsim_hip 符号,工厂实现所在成员不会被提取。
 // 内部基准显式引用工厂符号;纯公共头消费者见 ADR 0005 的链接注意事项。
 #include "backend/execution_context.hpp"
+#include "communication/mpi_session.hpp"
 
 namespace {
 volatile bool kForceLinkNever = false;
@@ -76,7 +84,49 @@ struct Mode {
   double eb;
 };
 
-void run_mode(const Mode& mode, std::size_t n, unsigned layers, unsigned seed) {
+// 查询计时(第 4 参数 K>0 时启用):冷单块循环(块循环取模,块数 < K 时
+// 后段命中缓存,两侧同口径可比)、同块热循环、批量合并一次。索引构造在
+// 计时区间外;多 rank 的最慢值经归约取得,归约本身也在计时区间外。
+struct QueryTimings {
+  double cold_ms = 0.0;
+  double warm_ms = 0.0;
+  double batch_ms = 0.0;
+  double sink = 0.0;
+};
+
+QueryTimings time_queries(compqsim::SimulationResult& result, std::size_t n,
+                          std::size_t b, unsigned k) {
+  QueryTimings t;
+  const std::uint64_t block_amps = std::uint64_t{1} << b;
+  const std::uint64_t num_blocks = std::uint64_t{1} << (n - b);
+  std::vector<std::uint64_t> cold_idx(k);
+  std::vector<std::uint64_t> batch_idx(k);
+  for (unsigned i = 0; i < k; ++i) {
+    cold_idx[i] = (i % num_blocks) * block_amps + (i % block_amps);
+    batch_idx[i] = ((i * 7ULL) % num_blocks) * block_amps + (i % block_amps);
+  }
+  auto t0 = std::chrono::steady_clock::now();
+  for (unsigned i = 0; i < k; ++i) {
+    const auto a = result.amplitude(cold_idx[i]);
+    t.sink += std::abs(a);
+  }
+  auto t1 = std::chrono::steady_clock::now();
+  for (unsigned i = 0; i < k; ++i) {
+    const auto a = result.amplitude(cold_idx[0]);
+    t.sink -= std::abs(a) * 1e-30;  // 防优化;量级不影响计时口径
+  }
+  auto t2 = std::chrono::steady_clock::now();
+  const auto batch = result.amplitudes(batch_idx);
+  auto t3 = std::chrono::steady_clock::now();
+  t.sink += static_cast<double>(batch.size()) * 1e-30;
+  t.cold_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  t.warm_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+  t.batch_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+  return t;
+}
+
+void run_mode(const Mode& mode, std::size_t n, unsigned layers, unsigned seed,
+              unsigned queries) {
   const compqsim::Circuit circuit = layered_circuit(n, layers, seed);
   compqsim::Options options;
   options.block_qubits = mode.b;
@@ -103,6 +153,21 @@ void run_mode(const Mode& mode, std::size_t n, unsigned layers, unsigned seed) {
               (std::uint64_t{1} << n) * 16 / 1048576.0,
               (unsigned long long)stats.raw_fallbacks, norm, wall_ms,
               stats.host_submit_ms, stats.device_ms);
+
+  if (queries > 0) {
+    const QueryTimings local = time_queries(result, n, mode.b, queries);
+    // 最慢 rank:归约在计时区间之外,仅用于汇总输出。
+    const double cold = compqsim::communication::allreduce_max_f64(local.cold_ms);
+    const double warm = compqsim::communication::allreduce_max_f64(local.warm_ms);
+    const double batch = compqsim::communication::allreduce_max_f64(local.batch_ms);
+    const compqsim::ExecutionSessionInfo info = compqsim::execution_session_info();
+    if (info.rank == 0) {
+      std::printf("%-14s queries: k=%u cold=%.2fms(%.1fus/q) warm=%.2fms(%.1fus/q) "
+                  "batch=%.2fms(%.1fus/q) [slowest rank]\n",
+                  mode.name, queries, cold, cold * 1000.0 / queries, warm,
+                  warm * 1000.0 / queries, batch, batch * 1000.0 / queries);
+    }
+  }
 }
 
 }  // namespace
@@ -117,6 +182,7 @@ int main(int argc, char** argv) {
   const std::size_t n = argc > 1 ? static_cast<std::size_t>(std::atoi(argv[1])) : 20;
   const unsigned layers = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 8;
   const unsigned seed = argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 20261009;
+  const unsigned queries = argc > 4 ? static_cast<unsigned>(std::atoi(argv[4])) : 0;
 
   const Mode modes[] = {
       {"dense", n, n, "raw", 0.0},          // 完整稠密(单块)
@@ -126,7 +192,7 @@ int main(int argc, char** argv) {
   };
   for (const Mode& mode : modes) {
     try {
-      run_mode(mode, n, layers, seed);
+      run_mode(mode, n, layers, seed, queries);
     } catch (const std::exception& error) {
       std::printf("%-14s FAILED: %s\n", mode.name, error.what());
       compqsim::finalize_execution_session();

@@ -34,13 +34,17 @@ struct RunStats {
   std::uint64_t bytes_h2d = 0;
   std::uint64_t bytes_d2h = 0;
   std::uint64_t host_peak_transient_bytes = 0;  // 提交期新旧载荷共存峰值
-  // 误差记录(D3):每个编码轮次的实际最大绝对误差界(含初始化轮)。
+  // 误差记录(D3):每个编码轮次的约定误差界(含初始化轮;非实测值)。
   std::vector<double> encode_round_error_bounds;
   // 时间(毫秒)
   double init_wall_ms = 0.0;
   double execute_wall_ms = 0.0;
   double host_submit_ms = 0.0;
   double device_ms = 0.0;
+  // 性能统计可用性(ADR 0009):仅 COMPQSIM_ENABLE_PROFILING 构建采集并
+  // 在 simulate() 集合区归约;false = 上方计数/时间未采集(不以全零冒充
+  // 有效结果,也不把本 rank 局部值当全局值)。误差界与此开关无关(恒记录)。
+  bool performance_collected = false;
 };
 
 class SimulationResult {

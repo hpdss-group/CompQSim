@@ -4,6 +4,8 @@
 #include <string>
 #include <utility>
 
+#include "build_config.hpp"
+
 namespace compqsim {
 namespace communication {
 namespace {
@@ -69,19 +71,25 @@ class LoopbackExchange final : public BlockExchange {
     st_.received.clear();
     for (OutboundBlocks& out : outbound) {
       if (out.dst < 0 || out.dst >= size()) {
-        // 与 MpiBlockExchange 一致:本地校验失败延迟到就绪确认协同抛出。
-        st_.errored = true;
-        st_.error = "outbound dst " + std::to_string(out.dst) + " out of range";
-        continue;
+        if constexpr (kContractChecks) {
+          // 与 MpiBlockExchange 一致:本地校验失败延迟到就绪确认协同抛出。
+          st_.errored = true;
+          st_.error = "outbound dst " + std::to_string(out.dst) + " out of range";
+          continue;
+        } else {
+          throw_loopback("outbound dst " + std::to_string(out.dst) + " out of range");
+        }
       }
       std::vector<std::vector<std::byte>> packets = pack_blocks(out.blocks, net_.cfg.packing);
-      if (net_.cfg.message_bound != 0) {
-        for (const auto& packet : packets) {
-          if (packet.size() > net_.cfg.message_bound) {
-            st_.errored = true;
-            st_.error = "packet of " + std::to_string(packet.size()) +
-                        " bytes exceeds message bound " +
-                        std::to_string(net_.cfg.message_bound);
+      if constexpr (kContractChecks) {
+        if (net_.cfg.message_bound != 0) {
+          for (const auto& packet : packets) {
+            if (packet.size() > net_.cfg.message_bound) {
+              st_.errored = true;
+              st_.error = "packet of " + std::to_string(packet.size()) +
+                          " bytes exceeds message bound " +
+                          std::to_string(net_.cfg.message_bound);
+            }
           }
         }
       }
@@ -104,10 +112,13 @@ class LoopbackExchange final : public BlockExchange {
       }
       transfer_once();
     }
-    // 就绪确认:任一端点校验失败 → 全体协同失败(不悬挂)。
-    for (const auto& ep : net_.endpoints) {
-      if (ep.errored) {
-        throw_loopback("peer rank " + std::to_string(ep.rank) + " failed: " + ep.error);
+    if constexpr (kContractChecks) {
+      // 就绪确认:任一端点校验失败 → 全体协同失败(不悬挂)。契约检查
+      // 专用(ADR 0009);正式构建无延迟失败机制。
+      for (const auto& ep : net_.endpoints) {
+        if (ep.errored) {
+          throw_loopback("peer rank " + std::to_string(ep.rank) + " failed: " + ep.error);
+        }
       }
     }
     st_.submitted = false;

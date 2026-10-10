@@ -1,35 +1,41 @@
-# CompQSim 架构(第三阶段现状:分布式统一执行,ADR 0008)
+# CompQSim 架构(第三阶段现状:分布式统一执行,ADR 0008/0009)
 
 CompQSim 以**压缩态为系统主体**:量子态由编码块(CompressedBlock)组成
 并持久存在;稠密振幅只在工作集内临时物化(设备侧),只有编码载荷过总线。
 执行模型为**一卡一 MPI rank 的 SPMD 分布式**(单节点 8 rank 已验收,
 双节点顺延);单进程直跑 = singleton,与多 rank 同一执行路径。
+构建制度为**两固定 HIP 构建**(ADR 0009):Debug=契约检查+宿主净化器,
+Release=正式路径;诊断通信与纯统计不进入 Release 执行路径。
 
-## 执行主线(已闭环:ADR 0005/0006/0007/0008)
+## 执行主线(已闭环:ADR 0005/0006/0007/0008/0009)
 
 ```text
-Circuit(不可变;各 rank 独立构造,指纹 Allreduce 校验)
+Circuit(不可变;各 rank 独立构造 —— 一致性是调用前提,
+   │        指纹 Allreduce 校验仅契约构建执行)
    │  Planner(mixing 驱动,两遍;条件位留 Outer;确定性纯函数)
    ▼
 ExecutionPlan(StageOp 有序模板,计划拥有局部化数据)
    │  装配(分布式 simulate,SPMD 集体):
-   │    会话检查 → 设备绑定(一次性解析 -1=auto + 节点内物理唯一性)
-   │    → 指纹校验 → 容量集体协调 → 分片初始化 → 有界窗口执行 → 统计归约缓存
+   │    会话检查 → 设备绑定(一次性解析 -1=auto)
+   │    → [契约]节点内物理唯一性 → [契约]指纹校验 → context 创建
+   │    → 分片初始化 → 有界窗口执行 → [统计]打包归约缓存
    ▼
 CompressedState(分片容器:本 rank 持有 id ≡ rank (mod R) 的块)
-   │  每 Stage 按组序切有界窗口(每 executor ≤1 组,集体准入):
-   │    输入交换(owner→executor,描述协商式)
+   │  每 Stage 按组序切有界窗口(每 executor ≤1 组;budget==0 直接采用
+   │    候选窗口,有限预算经准入 MIN 决定共同范围):
+   │    输入交换(owner→executor,描述协商式;Alltoall/Alltoallv)
    │    → execute_group(编码进→编码出,不写持久分片)
-   │    → 输出回送(executor→原 owner,固定回送)
-   │    → owner 校验归属+三段校验 → replace_block 提交(exactly-once)
+   │    → 输出回送(executor→原 owner,固定回送;[契约]就绪确认)
+   │    → owner 轻量守卫 → replace_block 提交(exactly-once)
    ▼
 SimulationResult(拥有本 rank 分片;查询为文档化集体调用,
-  digest=hash(类型,run_id,参数) 校验;统计已归约缓存,stats() 纯本地)
+  [契约]digest 校验;[统计]归约缓存,stats() 恒纯本地)
 ```
 
-simulate() 失败边界:启动期检查(指纹/绑定/唯一性/容量)失败 = 集体
-协调后普通异常路径(CLI 0/1/2 契约);交换/执行中的协议类错误 =
-rank 前缀诊断 + MPI_Abort(42);新载荷校验前不覆盖旧载荷;不承诺回滚。
+simulate()/查询失败边界(ADR 0009 §6,两构建一致):守卫与已协调配置
+类失败(UniformConfigError 封闭站点:设备解析/规划配置/准入 w==0)普通
+返回(CLI 0/1/2 契约);其余执行类失败(可能单 rank 的分配/HIP/MPI/
+协议错误)= 本 rank 诊断 + MPI_Abort(42);不承诺回滚与错误调用可检测。
 
 ## 四条核心架构约定(长期约束,详见 ADR 0005 §7)
 
@@ -87,10 +93,12 @@ rank 前缀诊断 + MPI_Abort(42);新载荷校验前不覆盖旧载荷;不承诺
   表示限制,非永久契约。
 - `BlockMeta`(公共)+ `CodecParams`(Raw/HipSZ 私有参数变体)随块
   持久,解码仅凭块自身元数据;线格式经 codec u8 注册表显式序列化。
-- `RunStats`:计数(raw/hipsz/回退分开)、字节、共存峰值、逐轮 eb、
-  三时间(墙钟/Host/设备;压缩器内部同步,局部耗时不可相加);
-  分布式下计数求和、时间取 max、stages/轮次全体一致,simulate 结束
-  归约缓存(事后 stats() 纯本地)。
+- `RunStats`:计数(raw/hipsz/回退分开)、字节、共存峰值、逐轮约定 eb、
+  三时间(墙钟/Host/设备;压缩器内部同步,局部耗时不可相加)+
+  `performance_collected` 可用性标记。仅统计构建(COMPQSIM_ENABLE_
+  PROFILING)采集,并在 simulate 集合区打包为 3 次归约(整数 SUM/整数
+  MAX/浮点 MAX)缓存;未采集时计数/时间不以全零冒充。逐轮 eb 与统计
+  开关无关,恒记录。
 
 ## 数值验收分级(ADR 0005 §6 / 0008 §11)
 

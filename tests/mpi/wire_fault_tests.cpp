@@ -1,7 +1,10 @@
-// 可检测故障注入(np=2,独立可执行;ADR 0008 §11 验收项)。
+// 可检测故障注入(np=2,独立可执行;ADR 0008 §11 / 0009 验收项)。
 // 场景(argv[1]):bad-length / unknown-codec / truncated / bad-magic /
 // corrupt-transfer(真实传输后损坏)。位翻转静默损坏不在 v1 声称范围
 //(无校验和,后移项)—— 此处只验证可检测类全部失败得响亮。
+// ADR 0009 门控:bad-length/bad-magic/corrupt-transfer 验证的头部一致性
+// 与 magic 检查为契约检查(仅契约构建编译);unknown-codec(解析必需)
+// 与 truncated(保留的 need 守卫)两构建都拒绝。
 // 每 rank 检查后经 AND 汇聚,保证双端一致判定,退出码非零即失败。
 #include <cstdio>
 #include <cstring>
@@ -11,6 +14,7 @@
 #include <mpi.h>
 
 #include <compqsim/execution_session.hpp>
+#include "build_config.hpp"
 #include "communication/mpi_session.hpp"
 #include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
@@ -66,11 +70,13 @@ int main(int argc, char** argv) {
   }
 
   const bool want = scenario == "all";
+#if COMPQSIM_CONTRACT_CHECKS
   if (ok && (want || scenario == "bad-length")) {
     std::vector<std::byte> bytes = good;
     bytes[9] = std::byte{0x7F};  // payload_len 低字节放大
     ok = expect_decode_throw(bytes, "inconsistent", info.rank) && ok;
   }
+#endif
   if (ok && (want || scenario == "unknown-codec")) {
     std::vector<std::byte> bytes = good;
     bytes[21] = std::byte{9};  // 信封 codec 码
@@ -83,6 +89,7 @@ int main(int argc, char** argv) {
     bytes[7] = std::byte{2};
     ok = expect_decode_throw(bytes, "truncated", info.rank) && ok;
   }
+#if COMPQSIM_CONTRACT_CHECKS
   if (ok && (want || scenario == "bad-magic")) {
     std::vector<std::byte> bytes = good;
     bytes[0] = std::byte{0x00};
@@ -103,6 +110,7 @@ int main(int argc, char** argv) {
       ok = expect_decode_throw(recv, "inconsistent", info.rank) && ok;
     }
   }
+#endif
 
   const bool all_ok = comm::allreduce_and(ok);
   if (info.rank == 0) {

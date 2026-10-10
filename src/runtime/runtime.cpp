@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
 #include "planner/plan_validation.hpp"
@@ -20,7 +21,7 @@ namespace {
   throw std::invalid_argument("compqsim: " + what);
 }
 
-double ms_since(std::chrono::steady_clock::time_point t0) {
+[[maybe_unused]] double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
       .count();
 }
@@ -51,7 +52,7 @@ void check_host_budget(const CompressedState& state, const Options& options,
 
 void initialize_state(CompressedState& state, const Options& options,
                       ExecutionContext& context) {
-  const auto t0 = std::chrono::steady_clock::now();
+  [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
   const StateLayout& layout = state.layout();
   const compression::CodecParams requested =
       compression::make_requested_params(options.codec, options.abs_error_bound);
@@ -117,8 +118,10 @@ void initialize_state(CompressedState& state, const Options& options,
   if (!state.complete()) {
     throw_invalid("initialization: state incomplete");
   }
-  context.stats().init_wall_ms = ms_since(t0);
-  // 初始化本身是一个编码轮次(Raw 轮注入零误差)。
+  if constexpr (kProfiling) {
+    context.stats().init_wall_ms = ms_since(t0);
+  }
+  // 初始化本身是一个编码轮次的约定误差界(Raw 轮为零);与统计开关无关。
   context.stats().encode_round_error_bounds.push_back(
       std::holds_alternative<compression::RawParams>(requested)
           ? 0.0

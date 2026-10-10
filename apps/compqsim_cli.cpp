@@ -183,27 +183,38 @@ int run_simulate(const std::string& path, int extra_argc, char** extra_argv) {
     compqsim::SimulationResult result = compqsim::simulate(circuit, options);
 
     // 每 rank 一行摘要;集体查询(norm)全体配对调用,仅 root 打印;
-    // 统计已归约缓存,root 单独读取不触发隐式集合。
+    // 统计已归约缓存,root 单独读取不触发隐式集合。统计未采集(未开
+    // COMPQSIM_ENABLE_PROFILING,ADR 0009)时明确标记不可用,不以全零
+    // 冒充;误差轮次恒有效。
     const auto& stats = result.stats();
     const double norm_value = result.norm();  // 集体调用:所有 rank 配对
-    std::printf("[rank %d/%d] done: groups=%llu blocks=%llu fallbacks=%llu\n", rank, size,
-                static_cast<unsigned long long>(stats.groups),
-                static_cast<unsigned long long>(stats.blocks_encoded),
-                static_cast<unsigned long long>(stats.raw_fallbacks));
-    if (rank == 0) {
-      std::printf("norm: %.12f\n", norm_value);
-      std::printf("stats: stages=%llu groups=%llu blocks_encoded=%llu "
-                  "encode_raw=%llu encode_hipsz=%llu fallbacks=%llu rounds=%zu\n",
-                  static_cast<unsigned long long>(stats.stages),
+    if (stats.performance_collected) {
+      std::printf("[rank %d/%d] done: groups=%llu blocks=%llu fallbacks=%llu\n", rank, size,
                   static_cast<unsigned long long>(stats.groups),
                   static_cast<unsigned long long>(stats.blocks_encoded),
-                  static_cast<unsigned long long>(stats.encode_calls_raw),
-                  static_cast<unsigned long long>(stats.encode_calls_hipsz),
-                  static_cast<unsigned long long>(stats.raw_fallbacks),
-                  stats.encode_round_error_bounds.size());
-      std::printf("timing_ms: init=%.1f execute=%.1f host_submit=%.1f device=%.1f\n",
-                  stats.init_wall_ms, stats.execute_wall_ms, stats.host_submit_ms,
-                  stats.device_ms);
+                  static_cast<unsigned long long>(stats.raw_fallbacks));
+      if (rank == 0) {
+        std::printf("norm: %.12f\n", norm_value);
+        std::printf("stats: stages=%llu groups=%llu blocks_encoded=%llu "
+                    "encode_raw=%llu encode_hipsz=%llu fallbacks=%llu rounds=%zu\n",
+                    static_cast<unsigned long long>(stats.stages),
+                    static_cast<unsigned long long>(stats.groups),
+                    static_cast<unsigned long long>(stats.blocks_encoded),
+                    static_cast<unsigned long long>(stats.encode_calls_raw),
+                    static_cast<unsigned long long>(stats.encode_calls_hipsz),
+                    static_cast<unsigned long long>(stats.raw_fallbacks),
+                    stats.encode_round_error_bounds.size());
+        std::printf("timing_ms: init=%.1f execute=%.1f host_submit=%.1f device=%.1f\n",
+                    stats.init_wall_ms, stats.execute_wall_ms, stats.host_submit_ms,
+                    stats.device_ms);
+      }
+    } else {
+      std::printf("[rank %d/%d] done: rounds=%zu (performance stats not collected; "
+                  "ADR 0009)\n",
+                  rank, size, stats.encode_round_error_bounds.size());
+      if (rank == 0) {
+        std::printf("norm: %.12f\n", norm_value);
+      }
     }
     std::fflush(stdout);
     return 0;

@@ -10,31 +10,6 @@
       "cacheVariables": { "CMAKE_EXPORT_COMPILE_COMMANDS": "ON" }
     },
     {
-      "name": "cpu-base",
-      "hidden": true,
-      "inherits": "base",
-      "cacheVariables": {
-        "COMPQSIM_BUILD_HIP": "OFF",
-        "CMAKE_CXX_COMPILER": "g++"
-      }
-    },
-    {
-      "name": "cpu-debug",
-      "displayName": "CPU debug (ASan + UBSan on library and tests)",
-      "inherits": "cpu-base",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g -fsanitize=address,undefined -fno-omit-frame-pointer",
-        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined"
-      }
-    },
-    {
-      "name": "cpu-release",
-      "displayName": "CPU release",
-      "inherits": "cpu-base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
-    },
-    {
       "name": "hip-base",
       "hidden": true,
       "inherits": "base",
@@ -45,9 +20,13 @@
     },
     {
       "name": "hip-debug",
-      "displayName": "HIP debug (toolchain via CMakeUserPresets.json)",
+      "displayName": "HIP debug (host C++ ASan/UBSan; .hip TUs stay -O0 -g; toolchain via CMakeUserPresets.json)",
       "inherits": "hip-base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS_DEBUG": "-O0 -g -fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined"
+      }
     },
     {
       "name": "hip-release",
@@ -57,19 +36,11 @@
     }
   ],
   "buildPresets": [
-    { "name": "cpu-debug", "configurePreset": "cpu-debug" },
-    { "name": "cpu-release", "configurePreset": "cpu-release" },
     { "name": "hip-debug", "configurePreset": "hip-debug" },
     { "name": "hip-release", "configurePreset": "hip-release" }
   ],
   "testPresets": [
-    {
-      "name": "cpu-debug",
-      "configurePreset": "cpu-debug",
-      "output": { "outputOnFailure": true }
-    },
-    { "name": "cpu-release", "configurePreset": "cpu-release" },
-    { "name": "hip-debug", "configurePreset": "hip-debug" },
-    { "name": "hip-release", "configurePreset": "hip-release" }
+    { "name": "hip-debug", "configurePreset": "hip-debug", "output": { "outputOnFailure": true } },
+    { "name": "hip-release", "configurePreset": "hip-release", "output": { "outputOnFailure": true } }
   ]
 }

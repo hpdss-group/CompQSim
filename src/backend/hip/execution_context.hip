@@ -23,6 +23,7 @@
 
 #include "backend/execution_context.hpp"
 #include "backend/hip/executor.hpp"
+#include "build_config.hpp"
 #include "compression/block_format.hpp"
 #if COMPQSIM_HIPSZ
 #include "backend/hip/hipsz_codec.hpp"
@@ -212,8 +213,12 @@ class HipExecutionContext : public ExecutionContext {
         stream_);
 
     // 计时窗口事件必须带计时能力(DisableTiming 事件不能用于 ElapsedTime)。
-    hip_check(hipEventCreate(&device_start_), "hipEventCreate(device start)");
-    hip_check(hipEventCreate(&device_end_), "hipEventCreate(device end)");
+    // 仅统计构建创建(ADR 0009):计时事件是纯统计用途;staging 生命周期
+    // 事件(PinnedStaging::Slot::done)与此无关,恒保留。
+    if constexpr (kProfiling) {
+      hip_check(hipEventCreate(&device_start_), "hipEventCreate(device start)");
+      hip_check(hipEventCreate(&device_end_), "hipEventCreate(device end)");
+    }
   }
 
   ~HipExecutionContext() override {
@@ -229,11 +234,13 @@ class HipExecutionContext : public ExecutionContext {
     if (stream_ != nullptr) {
       static_cast<void>(hipStreamDestroy(stream_));
     }
-    if (device_start_ != nullptr) {
-      static_cast<void>(hipEventDestroy(device_start_));
-    }
-    if (device_end_ != nullptr) {
-      static_cast<void>(hipEventDestroy(device_end_));
+    if constexpr (kProfiling) {
+      if (device_start_ != nullptr) {
+        static_cast<void>(hipEventDestroy(device_start_));
+      }
+      if (device_end_ != nullptr) {
+        static_cast<void>(hipEventDestroy(device_end_));
+      }
     }
   }
 
@@ -245,7 +252,7 @@ class HipExecutionContext : public ExecutionContext {
 
   void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
                     const std::byte* payload, std::uint64_t len) override {
-    const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
     ensure_device_window();
     void* dst = nullptr;
     if (meta.codec == compression::kCodecRaw) {
@@ -264,8 +271,10 @@ class HipExecutionContext : public ExecutionContext {
       throw std::runtime_error("compqsim: unknown block codec \"" + meta.codec + "\"");
     }
     staging_->upload_async(payload, len, dst);
-    stats_.bytes_h2d += len;
-    host_submit_ms += ms_since(t0);
+    if constexpr (kProfiling) {
+      stats_.bytes_h2d += len;
+      host_submit_ms += ms_since(t0);
+    }
   }
 
   void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) override {
@@ -293,7 +302,9 @@ class HipExecutionContext : public ExecutionContext {
                                    nb_ele, meta.payload_len, params->error_bound,
                                    stream_);
     hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize(decode)");
-    host_submit_ms += ms_since(t0);
+    if constexpr (kProfiling) {
+      host_submit_ms += ms_since(t0);
+    }
 #else
     static_cast<void>(rank);
     throw std::runtime_error("compqsim: codec \"" + meta.codec +
@@ -304,16 +315,18 @@ class HipExecutionContext : public ExecutionContext {
 
   void apply_gates_ws(const PreparedGate* gates, std::size_t count,
                       std::uint32_t ws_qubits) override {
-    const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
     ensure_device_window();
     const std::uint64_t dim = std::uint64_t{1} << ws_qubits;
     backend::hip::apply_gates(static_cast<double2*>(workspace_), dim, gates, count,
                               stream_);
-    host_submit_ms += ms_since(t0);
+    if constexpr (kProfiling) {
+      host_submit_ms += ms_since(t0);
+    }
   }
 
   void scale_working_set(std::complex<double> factor) override {
-    const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
     ensure_device_window();
     const double2 f = make_double2(factor.real(), factor.imag());
     const std::uint64_t dim = std::uint64_t{1} << ws_qubits_;
@@ -326,14 +339,16 @@ class HipExecutionContext : public ExecutionContext {
       throw std::runtime_error(std::string("compqsim: HIP scale kernel launch failed: ") +
                                hipGetErrorString(err));
     }
-    host_submit_ms += ms_since(t0);
+    if constexpr (kProfiling) {
+      host_submit_ms += ms_since(t0);
+    }
   }
 
   void encode_block(std::uint64_t rank, std::uint32_t block_qubits,
                     const compression::CodecParams& requested,
                     compression::BlockMeta& out_meta,
                     std::uint64_t& out_len) override {
-    const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
     ensure_device_window();
 #if COMPQSIM_HIPSZ
     if (const auto* req = std::get_if<compression::HipSZParams>(&requested)) {
@@ -360,8 +375,10 @@ class HipExecutionContext : public ExecutionContext {
       if (!backend::hip::hipsz_quantization_safe(scan.max_abs, req->error_bound)) {
         // 有限但超支持域:该块回退 Raw(载荷即工作集字节)。
         finish_raw(out_meta, out_len, block_qubits);
-        stats_.raw_fallbacks++;
-        host_submit_ms += ms_since(t0);
+        if constexpr (kProfiling) {
+          stats_.raw_fallbacks++;
+          host_submit_ms += ms_since(t0);
+        }
         return;
       }
       std::size_t cmp_size = 0;
@@ -369,8 +386,10 @@ class HipExecutionContext : public ExecutionContext {
                                    nb_ele, req->error_bound, &cmp_size, stream_);
       if (static_cast<std::uint64_t>(cmp_size) >= block_bytes) {
         finish_raw(out_meta, out_len, block_qubits);
-        stats_.raw_fallbacks++;
-        host_submit_ms += ms_since(t0);
+        if constexpr (kProfiling) {
+          stats_.raw_fallbacks++;
+          host_submit_ms += ms_since(t0);
+        }
         return;
       }
       out_meta.codec = compression::kCodecHipSZ;
@@ -383,8 +402,10 @@ class HipExecutionContext : public ExecutionContext {
       out_len = cmp_size;
       download_from_encoded_ = true;
       download_len_ = cmp_size;
-      stats_.encode_calls_hipsz++;
-      host_submit_ms += ms_since(t0);
+      if constexpr (kProfiling) {
+        stats_.encode_calls_hipsz++;
+        host_submit_ms += ms_since(t0);
+      }
       return;
     }
 #endif
@@ -396,13 +417,15 @@ class HipExecutionContext : public ExecutionContext {
     // Raw 恒等编码:载荷即工作集槽位字节。
     finish_raw(out_meta, out_len, block_qubits);
     static_cast<void>(rank);
-    stats_.encode_calls_raw++;
-    host_submit_ms += ms_since(t0);
+    if constexpr (kProfiling) {
+      stats_.encode_calls_raw++;
+      host_submit_ms += ms_since(t0);
+    }
   }
 
   void download_block(std::uint64_t rank, std::uint32_t block_qubits,
                       std::byte* payload, std::uint64_t cap) override {
-    const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
     std::uint64_t len = 0;
     const void* src = nullptr;
     if (download_from_encoded_) {
@@ -419,31 +442,38 @@ class HipExecutionContext : public ExecutionContext {
                                   std::to_string(len));
     }
     staging_->download_async(payload, len, src);
-    stats_.bytes_d2h += len;
-    host_submit_ms += ms_since(t0);
+    if constexpr (kProfiling) {
+      stats_.bytes_d2h += len;
+      host_submit_ms += ms_since(t0);
+    }
   }
 
   void read_workspace(std::byte* out, std::uint64_t bytes) override {
-    const auto t0 = std::chrono::steady_clock::now();
+    [[maybe_unused]] const auto t0 = std::chrono::steady_clock::now();
     staging_->download_async(out, bytes, workspace_);
-    stats_.bytes_d2h += bytes;
-    host_submit_ms += ms_since(t0);
+    if constexpr (kProfiling) {
+      stats_.bytes_d2h += bytes;
+      host_submit_ms += ms_since(t0);
+    }
   }
 
   void synchronize() override {
-    const auto t0 = std::chrono::steady_clock::now();
-    if (device_window_open_) {
-      hip_check(hipEventRecord(device_end_, stream_), "hipEventRecord(device end)");
-      hip_check(hipEventSynchronize(device_end_), "hipEventSynchronize(device end)");
-      float elapsed_ms = 0.0f;
-      hip_check(hipEventElapsedTime(&elapsed_ms, device_start_, device_end_),
-                "hipEventElapsedTime");
-      stats_.device_ms += static_cast<double>(elapsed_ms);
-      device_window_open_ = false;
+    if constexpr (kProfiling) {
+      if (device_window_open_) {
+        hip_check(hipEventRecord(device_end_, stream_), "hipEventRecord(device end)");
+        hip_check(hipEventSynchronize(device_end_), "hipEventSynchronize(device end)");
+        float elapsed_ms = 0.0f;
+        hip_check(hipEventElapsedTime(&elapsed_ms, device_start_, device_end_),
+                  "hipEventElapsedTime");
+        stats_.device_ms += static_cast<double>(elapsed_ms);
+        device_window_open_ = false;
+      }
     }
+    // 流同步是功能本体(staging/编码缓冲生命周期),与统计开关无关。
     hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize");
-    stats_.host_submit_ms = host_submit_ms;
-    static_cast<void>(t0);
+    if constexpr (kProfiling) {
+      stats_.host_submit_ms = host_submit_ms;
+    }
   }
 
   const RunStats& stats() const override { return stats_; }
@@ -487,9 +517,11 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   void ensure_device_window() {
-    if (!device_window_open_) {
-      hip_check(hipEventRecord(device_start_, stream_), "hipEventRecord(device start)");
-      device_window_open_ = true;
+    if constexpr (kProfiling) {
+      if (!device_window_open_) {
+        hip_check(hipEventRecord(device_start_, stream_), "hipEventRecord(device start)");
+        device_window_open_ = true;
+      }
     }
   }
 

@@ -137,7 +137,9 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
   compqsim::test::require_amplitudes_close(got, run_reference(circuit));
   compqsim::test::require_amplitudes_close(got, run_dense_hip(circuit));
 
-  // 统计(R=1:本 rank 执行全部组):块次 = stages × num_blocks。
+  // 统计(R=1:本 rank 执行全部组):块次 = stages × num_blocks。计数/时间
+  // 断言仅在统计构建(ADR 0009)。
+#if COMPQSIM_PROFILING
   const ExecutionPlan p = plan(circuit, options);
   const auto& stats = run.context->stats();
   CHECK(stats.stages == p.stages.size());
@@ -156,6 +158,7 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
   CHECK(stats.execute_wall_ms >= 0.0);
   CHECK(stats.host_submit_ms >= 0.0);
   CHECK(stats.device_ms >= 0.0);
+#endif
 
   // 存储统计:raw 恰为全态字节。
   CHECK(run.state.storage_statistics().payload_bytes == (std::uint64_t{1} << 5) * 16);

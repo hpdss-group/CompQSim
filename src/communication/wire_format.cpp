@@ -6,6 +6,8 @@
 #include <string>
 #include <utility>
 
+#include "build_config.hpp"
+
 namespace compqsim {
 namespace communication {
 namespace {
@@ -181,28 +183,43 @@ std::vector<std::byte> encode_message(
 
 std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
                                                           std::size_t len) {
-  if (len < kMessageHeaderSize) {
-    throw_wire("message shorter than header (" + std::to_string(len) + " bytes)");
-  }
+  // 解析必需骨架(两构建一致):头部/信封字段必须读出以推进位置,count
+  // 是循环边界,payload_len 是定位下一块的唯一依据,未知 codec 码无法
+  // 确定信封参数段长度。magic/version/类型/payload_len 一致性/尾随字节
+  // 五项验证为契约检查(ADR 0009):正式解码信任内部消息(协商长度与
+  // 自有编码器保证),Reader::need(保留的轻量守卫)仍防护一切越界读。
   Reader r{data, len};
+  if constexpr (kContractChecks) {
+    if (len < kMessageHeaderSize) {
+      throw_wire("message shorter than header (" + std::to_string(len) + " bytes)");
+    }
+  }
   const std::uint32_t magic = r.u32();
-  if (magic != kWireMagic) {
-    throw_wire("bad magic 0x" + std::to_string(magic));
-  }
   const std::uint16_t version = r.u16();
-  if (version != kWireVersion) {
-    throw_wire("unsupported wire version " + std::to_string(version));
-  }
   const std::uint8_t type = r.u8();
-  if (type < static_cast<std::uint8_t>(MessageType::kBlockBatch) ||
-      type > static_cast<std::uint8_t>(MessageType::kControl)) {
-    throw_wire("unknown message type " + std::to_string(static_cast<int>(type)));
-  }
   const std::uint16_t count = r.u16();
   const std::uint32_t payload_len = r.u32();
-  if (static_cast<std::uint64_t>(payload_len) + kMessageHeaderSize != len) {
-    throw_wire("payload_len " + std::to_string(payload_len) + " inconsistent with size " +
-               std::to_string(len));
+  if constexpr (kContractChecks) {
+    if (magic != kWireMagic) {
+      throw_wire("bad magic 0x" + std::to_string(magic));
+    }
+    if (version != kWireVersion) {
+      throw_wire("unsupported wire version " + std::to_string(version));
+    }
+    if (type < static_cast<std::uint8_t>(MessageType::kBlockBatch) ||
+        type > static_cast<std::uint8_t>(MessageType::kControl)) {
+      throw_wire("unknown message type " + std::to_string(static_cast<int>(type)));
+    }
+    if (static_cast<std::uint64_t>(payload_len) + kMessageHeaderSize != len) {
+      throw_wire("payload_len " + std::to_string(payload_len) +
+                 " inconsistent with size " + std::to_string(len));
+    }
+  } else {
+    // 正式构建不验证,字段仅用于推进解析位置。
+    (void)magic;
+    (void)version;
+    (void)type;
+    (void)payload_len;
   }
   std::vector<compression::CompressedBlock> blocks;
   blocks.reserve(count);
@@ -228,9 +245,11 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     r.pos += block.meta.payload_len;
     blocks.push_back(std::move(block));
   }
-  if (r.remaining() != 0) {
-    throw_wire("trailing bytes after last envelope (" + std::to_string(r.remaining()) +
-               ")");
+  if constexpr (kContractChecks) {
+    if (r.remaining() != 0) {
+      throw_wire("trailing bytes after last envelope (" + std::to_string(r.remaining()) +
+                 ")");
+    }
   }
   return blocks;
 }

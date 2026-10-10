@@ -123,6 +123,9 @@ TEST_CASE("empty and self-only submissions complete", "[mpi][exchange]") {
   }
 }
 
+// 契约负例(ADR 0009):接收预算与消息超界的检查(及就绪确认协同失败)
+// 仅存在于契约检查构建;与被测行为同一步门控。
+#if COMPQSIM_CONTRACT_CHECKS
 TEST_CASE("receive budget shortfall fails the readiness barrier on all ranks",
           "[mpi][exchange]") {
   ExchangeConfig cfg = permissive_config();
@@ -165,6 +168,8 @@ TEST_CASE("oversized declared packet fails readiness on all ranks", "[mpi][excha
   // R==1 时唯一 rank 即最高号 rank,同样发超界包 → 同样在就绪确认失败。
   REQUIRE_THROWS_AS(ex.wait(), std::runtime_error);
 }
+
+#endif  // COMPQSIM_CONTRACT_CHECKS
 
 TEST_CASE("double submit or wait without submit is rejected", "[mpi][exchange]") {
   MpiBlockExchange ex(permissive_config());

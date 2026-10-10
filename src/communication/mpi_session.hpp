@@ -23,6 +23,12 @@ double allreduce_max_f64(double value);
 // 向量就地求和归约(单次 Allreduce;长度必须全体一致)。
 void allreduce_sum_f64_inplace(std::vector<double>& values);
 
+// 打包归约(ADR 0009 统计):同类型同操作的多个字段一次 Allreduce,
+// 长度必须全体一致;n 超过 MPI 计数限制时抛错。
+void allreduce_sum_u64_span(std::uint64_t* values, std::size_t n);
+void allreduce_max_u64_span(std::uint64_t* values, std::size_t n);
+void allreduce_max_f64_span(double* values, std::size_t n);
+
 // 节点内(SHARED 通信域)交换 u64:设备物理唯一性检查用。
 std::vector<std::uint64_t> local_allgather_u64(std::uint64_t value);
 

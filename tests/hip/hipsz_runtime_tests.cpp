@@ -95,13 +95,16 @@ TEST_CASE("hipsz tiny blocks fall back to raw and stay exact", "[runtime][hipsz]
   const Options options = hipsz_options(5, 7, 1e-6);
   auto result = compqsim::simulate(circuit, options);
 
+  // 计数断言仅在统计构建(ADR 0009);误差轮次恒记录。
+#if COMPQSIM_PROFILING
   const auto& stats = result.stats();
   // 计数语义:raw_fallbacks(hipSZ 尝试后回退)与 encode_calls_raw(直接
   // raw 编码)分开计;小块全部回退。
   CHECK(stats.encode_calls_hipsz == 0);
   CHECK(stats.raw_fallbacks > 0);
   CHECK(stats.encode_calls_raw + stats.raw_fallbacks > 0);
-  CHECK(stats.encode_round_error_bounds.size() >= 2);  // init + stage
+#endif
+  CHECK(result.stats().encode_round_error_bounds.size() >= 2);  // init + stage
 
   // 全回退 → 无压缩误差:对参考解释器达到 Raw 级容差。
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
@@ -114,7 +117,9 @@ TEST_CASE("hipsz unsafe error bound falls back per block", "[runtime][hipsz]") {
   const Circuit circuit = CircuitBuilder(8).h(0).cnot(0, 4).h(2).build();
   const Options options = hipsz_options(8, 10, 1e-12);
   auto result = compqsim::simulate(circuit, options);
+#if COMPQSIM_PROFILING
   CHECK(result.stats().raw_fallbacks > 0);
+#endif
   compqsim::test::require_amplitudes_close(
       full_state(result, 8), compqsim::test::reference_statevector(circuit));
 }
@@ -129,10 +134,14 @@ TEST_CASE("hipsz engages for large blocks within the error budget", "[runtime][h
   const Options options = hipsz_options(10, 12, eb);
   auto result = compqsim::simulate(circuit, options);
 
+#if COMPQSIM_PROFILING
   const auto& stats = result.stats();
   INFO("encode hipsz=" << stats.encode_calls_hipsz << " raw=" << stats.encode_calls_raw
                       << " fallbacks=" << stats.raw_fallbacks);
   CHECK(stats.encode_calls_hipsz > 0);
+#else
+  const auto& stats = result.stats();
+#endif
 
   // 误差预算:‖ψ−ψ_ref‖₂ ≤ Σ_r ε_r · √(2N) + bound_fp。
   const std::size_t n = 14;

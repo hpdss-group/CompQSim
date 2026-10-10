@@ -178,6 +178,8 @@ TEST_CASE("loopback detects protocol misuse", "[loopback]") {
   CHECK_THROWS_AS(net.endpoint(0).wait(), std::runtime_error);
 }
 
+// 契约负例(ADR 0009):消息超界检查与就绪协同失败仅契约构建。
+#if COMPQSIM_CONTRACT_CHECKS
 TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopback]") {
   comm::ExchangeConfig cfg;
   cfg.message_bound = 100;  // 13+19+32=64 可过;13+19+256=288 不可
@@ -195,6 +197,7 @@ TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopba
   CHECK_THROWS_AS(net.endpoint(0).wait(), std::runtime_error);
   CHECK_THROWS_AS(net.endpoint(1).wait(), std::runtime_error);
 }
+#endif  // COMPQSIM_CONTRACT_CHECKS
 
 TEST_CASE("singleton loopback round-trips through the wire format", "[loopback]") {
   LoopbackNetwork net(1);

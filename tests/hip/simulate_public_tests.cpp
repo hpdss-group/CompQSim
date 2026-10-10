@@ -51,7 +51,9 @@ TEST_CASE("public simulate runs bell end to end", "[simulate][public]") {
   CHECK(std::abs(batch[1] - C(inv_sqrt2, 0.0)) < 1e-12);
   CHECK(std::abs(batch[2]) < 1e-12);
 
+#if COMPQSIM_PROFILING
   CHECK(result.stats().stages >= 1);
+#endif
 }
 
 TEST_CASE("public simulate applies global phase exactly once", "[simulate][public]") {

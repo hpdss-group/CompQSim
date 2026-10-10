@@ -114,12 +114,14 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
   std::vector<std::byte> bytes = comm::encode_message(MessageType::kBlockBatch, blocks);
   REQUIRE(bytes.size() == 13 + 19 + 32);
 
-  // 截断。
+  // 截断:Reader::need 为保留的轻量守卫(越界读防线),两构建都拒绝。
   CHECK_THROWS_AS(comm::decode_message(bytes.data(), bytes.size() - 1),
                   std::runtime_error);
   CHECK_THROWS_AS(comm::decode_message(bytes.data(), 5), std::runtime_error);
   CHECK_THROWS_AS(comm::decode_message(nullptr, 0), std::runtime_error);
 
+#if COMPQSIM_CONTRACT_CHECKS
+  // 以下五项为契约检查(ADR 0009):正式解码信任内部消息,不验证。
   // 坏 magic。
   std::vector<std::byte> bad_magic = bytes;
   bad_magic[0] = std::byte{0x00};
@@ -144,19 +146,22 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
   CHECK_THROWS_AS(comm::decode_message(bad_len.data(), bad_len.size()),
                   std::runtime_error);
 
-  // 未知 codec 码(信封 codec 字节在偏移 13+8=21)。
-  std::vector<std::byte> bad_codec = bytes;
-  bad_codec[21] = std::byte{0x5};
-  CHECK_THROWS_AS(comm::decode_message(bad_codec.data(), bad_codec.size()),
-                  std::runtime_error);
-
   // 尾随字节。
   std::vector<std::byte> trailing = bytes;
   trailing.push_back(std::byte{0});
   CHECK_THROWS_AS(comm::decode_message(trailing.data(), trailing.size()),
                   std::runtime_error);
+#endif  // COMPQSIM_CONTRACT_CHECKS
 
-  // count 与实际信封数不一致(count 改 2)。
+  // 未知 codec 码(信封 codec 字节在偏移 13+8=21):解析必需(无法定位
+  // 下一信封),两构建都拒绝。
+  std::vector<std::byte> bad_codec = bytes;
+  bad_codec[21] = std::byte{0x5};
+  CHECK_THROWS_AS(comm::decode_message(bad_codec.data(), bad_codec.size()),
+                  std::runtime_error);
+
+  // count 与实际信封数不一致(count 改 2):由保留的 need 守卫以截断
+  // 暴露,两构建都拒绝。
   std::vector<std::byte> bad_count = bytes;
   bad_count[7] = std::byte{2};
   CHECK_THROWS_AS(comm::decode_message(bad_count.data(), bad_count.size()),

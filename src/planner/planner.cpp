@@ -10,6 +10,7 @@
 
 #include "frontend/gate_catalog.hpp"
 #include "planner/gate_semantics.hpp"
+#include "runtime/errors.hpp"
 
 namespace compqsim {
 namespace {
@@ -184,16 +185,18 @@ StageOp make_template(const GateOp& op, std::size_t orig_index,
 PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits) {
   options.validate();
   if (num_qubits == 0 || num_qubits > kMaxQubits) {
-    throw_invalid("resolve_plan_config num_qubits must be in [1, 63], got " +
-                  std::to_string(num_qubits));
+    // 规划期确定性配置失败(一致,ADR 0009):UniformConfigError 普通返回。
+    throw UniformConfigError("resolve_plan_config num_qubits must be in [1, 63], got " +
+                             std::to_string(num_qubits));
   }
   PlanConfig cfg;
   cfg.block_qubits = options.block_qubits != 0
                          ? static_cast<std::uint32_t>(options.block_qubits)
                          : static_cast<std::uint32_t>(std::min<std::size_t>(num_qubits, 16));
   if (cfg.block_qubits > num_qubits) {
-    throw_invalid("Options::block_qubits (" + std::to_string(cfg.block_qubits) +
-                  ") exceeds circuit num_qubits (" + std::to_string(num_qubits) + ")");
+    throw UniformConfigError("Options::block_qubits (" + std::to_string(cfg.block_qubits) +
+                             ") exceeds circuit num_qubits (" + std::to_string(num_qubits) +
+                             ")");
   }
   const std::uint32_t default_group =
       static_cast<std::uint32_t>(std::min<std::size_t>(num_qubits, 22));

@@ -186,6 +186,47 @@ double allreduce_max_f64(double value) {
   return out;
 }
 
+namespace {
+
+// 打包归约共用:长度一致性由调用方(统计字段布局)保证,此处只守 MPI
+// 计数表示范围(执行能力,ADR 0009)。
+int span_count(std::size_t n, const char* where) {
+  if (n > static_cast<std::size_t>(0x7FFFFFFF)) {
+    throw std::runtime_error(std::string("compqsim: ") + where +
+                             ": span exceeds MPI count limit");
+  }
+  return static_cast<int>(n);
+}
+
+}  // namespace
+
+void allreduce_sum_u64_span(std::uint64_t* values, std::size_t n) {
+  require_active("allreduce_sum_u64_span");
+  if (n == 0) {
+    return;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_sum_u64_span"),
+                MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+}
+
+void allreduce_max_u64_span(std::uint64_t* values, std::size_t n) {
+  require_active("allreduce_max_u64_span");
+  if (n == 0) {
+    return;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_max_u64_span"),
+                MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+}
+
+void allreduce_max_f64_span(double* values, std::size_t n) {
+  require_active("allreduce_max_f64_span");
+  if (n == 0) {
+    return;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_max_f64_span"),
+                MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+}
+
 void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   require_active("broadcast_bytes");
   std::int64_t size = static_cast<std::int64_t>(buffer.size());

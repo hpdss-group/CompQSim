@@ -8,6 +8,7 @@
 
 #include <mpi.h>
 
+#include "build_config.hpp"
 #include "communication/mpi_session.hpp"
 
 namespace compqsim {
@@ -29,7 +30,10 @@ struct MpiBlockExchange::State {
   int rank = 0;
   int size = 1;
   bool submitted = false;
-  std::string error;  // submit 期本地校验失败原因(空 = 通过)
+  // submit 期本地校验失败原因(空 = 通过)。仅契约构建使用:正式构建的
+  // 本地失败直接抛出,由 simulate() 执行区统一 Abort(ADR 0009 —— 不假设
+  // 各 rank 同点失败,不做就绪协调)。
+  std::string error;
 
   // submit 产物:按目标端点分组的完整线格式消息(发送缓冲,wait 的
   // Waitall 完成前不得复用/释放 —— 生命周期规则)。
@@ -69,37 +73,51 @@ void MpiBlockExchange::submit(std::vector<OutboundBlocks> outbound) {
   st_->outbound_packets.clear();
   st_->incoming.clear();
 
-  // 打包 + 校验。本地失败不抛出链(保持集体对齐,经就绪确认协同失败)。
+  // 打包(dst 越界守卫两构建都保留,单分支轻量守卫;契约构建的本地失败
+  // —— 含打包抛错与超界遍历 —— 延迟到就绪确认协同失败,正式构建直接
+  // 抛出链,由执行区统一 Abort)。
   std::vector<std::vector<std::vector<std::byte>>> per_dst(
       static_cast<std::size_t>(st_->size));
-  try {
+  const auto pack_all = [&]() {
     for (OutboundBlocks& out : outbound) {
       if (out.dst < 0 || out.dst >= st_->size) {
         throw_exchange("outbound dst " + std::to_string(out.dst) + " out of range");
       }
       per_dst[static_cast<std::size_t>(out.dst)] = pack_blocks(out.blocks, st_->cfg.packing);
     }
-    if (st_->cfg.message_bound != 0) {
-      for (std::size_t dst = 0; dst < per_dst.size(); ++dst) {
-        for (const auto& packet : per_dst[dst]) {
-          if (packet.size() > st_->cfg.message_bound) {
-            throw_exchange("packet to rank " + std::to_string(dst) + " of " +
-                           std::to_string(packet.size()) + " bytes exceeds message bound " +
-                           std::to_string(st_->cfg.message_bound));
+    if constexpr (kContractChecks) {
+      if (st_->cfg.message_bound != 0) {
+        for (std::size_t dst = 0; dst < per_dst.size(); ++dst) {
+          for (const auto& packet : per_dst[dst]) {
+            if (packet.size() > st_->cfg.message_bound) {
+              throw_exchange("packet to rank " + std::to_string(dst) + " of " +
+                             std::to_string(packet.size()) +
+                             " bytes exceeds message bound " +
+                             std::to_string(st_->cfg.message_bound));
+            }
           }
         }
       }
     }
-  } catch (const std::exception& e) {
-    st_->error = e.what();
+  };
+  if constexpr (kContractChecks) {
+    try {
+      pack_all();
+    } catch (const std::exception& e) {
+      st_->error = e.what();
+    }
+  } else {
+    pack_all();
   }
 
   // 描述协商(对称集体,无阻塞 Probe):① Alltoall 每目标包数;
-  // ② Alltoallv 展平的每包长度。本地失败时以零描述参与,保持对齐。
+  // ② Alltoallv 展平的每包长度。契约构建下本地失败以零描述参与,保持
+  // 对齐;正式构建无延迟失败概念,恒为打包产物。
   const int R = st_->size;
+  const bool pack_ok = !kContractChecks || st_->error.empty();
   std::vector<int> send_counts(static_cast<std::size_t>(R), 0);
   std::vector<int> send_lengths;
-  if (st_->error.empty()) {
+  if (pack_ok) {
     for (int dst = 0; dst < R; ++dst) {
       send_counts[static_cast<std::size_t>(dst)] =
           static_cast<int>(per_dst[static_cast<std::size_t>(dst)].size());
@@ -133,29 +151,36 @@ void MpiBlockExchange::submit(std::vector<OutboundBlocks> outbound) {
                 MPI_INT, recv_lengths.data(), recv_counts.data(),
                 recv_displacements.data(), MPI_INT, MPI_COMM_WORLD);
 
-  // 本地校验并落实接收预算(整数溢出与 MPI 计数限制在分配前检查)。
-  std::uint64_t incoming_bytes = 0;
-  for (int src = 0; src < R; ++src) {
-    for (int i = 0; i < recv_counts[static_cast<std::size_t>(src)]; ++i) {
-      const std::uint64_t len =
-          static_cast<std::uint64_t>(recv_lengths[static_cast<std::size_t>(
-              recv_displacements[static_cast<std::size_t>(src)] + i)]);
-      if (st_->cfg.message_bound != 0 && len > st_->cfg.message_bound) {
-        if (st_->error.empty()) {
-          st_->error = "declared packet of " + std::to_string(len) +
-                       " bytes from rank " + std::to_string(src) +
-                       " exceeds message bound " + std::to_string(st_->cfg.message_bound);
+  if constexpr (kContractChecks) {
+    // 契约构建:声明长度超界遍历与接收预算检查(本地判定,延迟到就绪
+    // 确认协同失败)。
+    if (pack_ok) {
+      std::uint64_t incoming_bytes = 0;
+      for (int src = 0; src < R; ++src) {
+        for (int i = 0; i < recv_counts[static_cast<std::size_t>(src)]; ++i) {
+          const std::uint64_t len = static_cast<std::uint64_t>(
+              recv_lengths[static_cast<std::size_t>(
+                  recv_displacements[static_cast<std::size_t>(src)] + i)]);
+          if (st_->cfg.message_bound != 0 && len > st_->cfg.message_bound) {
+            if (st_->error.empty()) {
+              st_->error = "declared packet of " + std::to_string(len) +
+                           " bytes from rank " + std::to_string(src) +
+                           " exceeds message bound " +
+                           std::to_string(st_->cfg.message_bound);
+            }
+          }
+          incoming_bytes += len;
         }
       }
-      incoming_bytes += len;
+      if (st_->error.empty() && st_->cfg.receive_budget != 0 &&
+          incoming_bytes > st_->cfg.receive_budget) {
+        st_->error = "incoming bytes " + std::to_string(incoming_bytes) +
+                     " exceed receive budget " + std::to_string(st_->cfg.receive_budget);
+      }
     }
   }
-  if (st_->error.empty() && st_->cfg.receive_budget != 0 &&
-      incoming_bytes > st_->cfg.receive_budget) {
-    st_->error = "incoming bytes " + std::to_string(incoming_bytes) +
-                 " exceed receive budget " + std::to_string(st_->cfg.receive_budget);
-  }
-  if (st_->error.empty()) {
+  // 落实接收(功能骨架:发送缓冲移入 + 期望接收包列表)。
+  if (!kContractChecks || st_->error.empty()) {
     st_->outbound_packets.reserve(static_cast<std::size_t>(total_out));
     for (int dst = 0; dst < R; ++dst) {
       for (auto& packet : per_dst[static_cast<std::size_t>(dst)]) {
@@ -180,16 +205,19 @@ std::vector<compression::CompressedBlock> MpiBlockExchange::wait() {
   }
   st_->submitted = false;
 
-  // ③ 集体确认全体就绪:任一端点失败 → 全体协同抛出(本端带因,
-  // 无因报 peer),不留未匹配请求。R==1 的 fast path 也必须先过就绪确认
-  // (submit 期的本地校验失败同样要在此暴露)。
-  if (!allreduce_and(st_->error.empty())) {
-    std::string reason = st_->error.empty()
-                             ? std::string("peer rank failed exchange validation")
-                             : st_->error;
-    st_->error.clear();
-    st_->outbound_packets.clear();
-    throw_exchange(reason);
+  if constexpr (kContractChecks) {
+    // ③ 集体确认全体就绪:任一端点失败 → 全体协同抛出(本端带因,
+    // 无因报 peer),不留未匹配请求。R==1 的 fast path 也必须先过就绪确认
+    // (submit 期的本地校验失败同样要在此暴露)。正式构建不执行本确认
+    //(ADR 0009:诊断通信不进入正式路径;失败一律经执行区 Abort)。
+    if (!allreduce_and(st_->error.empty())) {
+      std::string reason = st_->error.empty()
+                               ? std::string("peer rank failed exchange validation")
+                               : st_->error;
+      st_->error.clear();
+      st_->outbound_packets.clear();
+      throw_exchange(reason);
+    }
   }
 
   // R == 1 fast path:self 消息直接内存移动(同一实现的内部捷径,非第二
@@ -231,17 +259,24 @@ std::vector<compression::CompressedBlock> MpiBlockExchange::wait() {
               MPI_BYTE, dst, kWireTag, MPI_COMM_WORLD, &requests[n_in + i]);
   }
   if (!requests.empty()) {
-    std::vector<MPI_Status> statuses(requests.size());
-    MPI_Waitall(static_cast<int>(requests.size()), requests.data(), statuses.data());
-    // 防御:实际到达字节数必须与协商长度一致(不依赖 decode 侧的间接症状)。
-    for (std::size_t i = 0; i < n_in; ++i) {
-      int actual = 0;
-      if (MPI_Get_count(&statuses[i], MPI_BYTE, &actual) != MPI_SUCCESS ||
-          static_cast<std::uint64_t>(actual) != st_->incoming[i].length) {
-        throw_exchange("received " + std::to_string(actual) + " bytes from rank " +
-                       std::to_string(st_->incoming[i].src) + ", negotiated " +
-                       std::to_string(st_->incoming[i].length));
+    if constexpr (kContractChecks) {
+      std::vector<MPI_Status> statuses(requests.size());
+      MPI_Waitall(static_cast<int>(requests.size()), requests.data(), statuses.data());
+      // 防御:实际到达字节数必须与协商长度一致(不依赖 decode 侧的间接症状)。
+      for (std::size_t i = 0; i < n_in; ++i) {
+        int actual = 0;
+        if (MPI_Get_count(&statuses[i], MPI_BYTE, &actual) != MPI_SUCCESS ||
+            static_cast<std::uint64_t>(actual) != st_->incoming[i].length) {
+          throw_exchange("received " + std::to_string(actual) + " bytes from rank " +
+                         std::to_string(st_->incoming[i].src) + ", negotiated " +
+                         std::to_string(st_->incoming[i].length));
+        }
       }
+    } else {
+      // 正式构建:描述协商已确定消息集合与精确长度,正常完成不必逐包
+      // 查询实际接收长度(MPI_STATUSES_IGNORE,QuEST exchangeArrays 同口径)。
+      MPI_Waitall(static_cast<int>(requests.size()), requests.data(),
+                  MPI_STATUSES_IGNORE);
     }
   }
 

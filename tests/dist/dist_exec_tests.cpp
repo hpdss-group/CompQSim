@@ -150,11 +150,15 @@ TEST_CASE("every rank executes exactly its planned groups", "[dist][exec]") {
   CHECK(min_groups_per_stage >= static_cast<std::uint64_t>(w.size));
 
   auto result = compqsim::simulate(circuit, options);
-  const auto& stats = result.stats();
+#if COMPQSIM_PROFILING
   // 全局执行组数与计划精确一致(归约缓存口径);某 Stage 组数 ≥ R +
   // executor = group mod R + exactly-once ⟹ ≥R 个 executor 实际执行。
+  const auto& stats = result.stats();
   CHECK(stats.groups == expected_groups_total(circuit, options));
   CHECK(stats.groups >= 1);
+#else
+  (void)result;
+#endif
 }
 
 TEST_CASE("collective queries agree with the reference", "[dist][query]") {
@@ -206,14 +210,16 @@ TEST_CASE("hipsz engages within the error budget across ranks", "[dist][hipsz]")
   options.abs_error_bound = 1e-6;
 
   auto result = compqsim::simulate(circuit, options);
+#if COMPQSIM_PROFILING
   const auto& stats = result.stats();
   CHECK(stats.encode_calls_hipsz > 0);   // 真实压缩路径
   CHECK(stats.raw_fallbacks < stats.blocks_encoded);  // 非全回退
+#endif
 
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
   const std::vector<C> got = result.amplitudes(all_indices(14));
   double sum_eb = 0.0;
-  for (const double eb : stats.encode_round_error_bounds) {
+  for (const double eb : result.stats().encode_round_error_bounds) {
     sum_eb += eb;
   }
   const double bound = sum_eb * std::sqrt(2.0 * static_cast<double>(std::uint64_t{1} << 14));
@@ -253,9 +259,14 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
   auto result = compqsim::simulate(circuit, options);
   compqsim::test::require_amplitudes_close(result.amplitudes(all_indices(4)),
                                            compqsim::test::reference_statevector(circuit));
+#if COMPQSIM_PROFILING
   CHECK(result.stats().groups == expected_groups_total(circuit, options));
+#endif
 }
 
+// 契约负例(ADR 0009):digest 校验仅存在于契约检查构建(Debug/显式开启),
+// 与被测行为同一步门控 —— 正式构建下这两条用例不编译。
+#if COMPQSIM_CONTRACT_CHECKS
 TEST_CASE("query digest rejects mismatched arguments across ranks", "[dist][digest]") {
   const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
@@ -302,6 +313,7 @@ TEST_CASE("query digest rejects cross-result queries", "[dist][digest]") {
   // 各自一致的对象仍可查询(全体同步配对)。
   CHECK_NOTHROW(second.amplitude(0));
 }
+#endif  // COMPQSIM_CONTRACT_CHECKS
 
 TEST_CASE("stats is cached: root alone reading does not hang", "[dist][stats]") {
   const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
@@ -313,28 +325,37 @@ TEST_CASE("stats is cached: root alone reading does not hang", "[dist][stats]") 
   const World w = world();
   if (w.rank == 0) {
     // 归约缓存的统计:root 单独读取不触发隐式集合(若为集合调用,
-    // 此处会悬挂并由 wrapper 超时暴露)。
+    // 此处会悬挂并由 wrapper 超时暴露)—— 两种构建都必须本地下读。
     const auto& stats = result.stats();
+#if COMPQSIM_PROFILING
     CHECK(stats.groups == expected_groups_total(circuit, options));
     CHECK(stats.blocks_encoded == stats.blocks_materialized);
+#else
+    CHECK(!stats.performance_collected);
+#endif
+    CHECK(stats.encode_round_error_bounds.size() >= 1);
   }
   // 后续集体操作正常到达(证明无 rank 卡在 stats 里)。
   CHECK(std::abs(result.norm() - 1.0) < 1e-9);
 }
 
 TEST_CASE("bmqsim n24 circuits run end to end; cc_n24 is rejected", "[dist][bmqsim]") {
-  const char* data_dir = std::getenv("COMPQSIM_TESTS_DATA_DIR");
-  if (data_dir == nullptr) {
-    SKIP("COMPQSIM_TESTS_DATA_DIR not configured");
-  }
-  const std::string base = std::string(data_dir) + "/qasm/corpus/bmqsim/";
+  // 语料路径经编译宏注入(同 qasm/corpus 测试);环境变量可覆盖。
+  // 历史缺陷修复:此前仅读环境变量,而 CMake 只传编译宏 —— 该用例在
+  // 直跑二进制的场景被静默 SKIP(SKIP 不计失败),矩阵覆盖实际缺失。
+  const char* env_dir = std::getenv("COMPQSIM_TESTS_DATA_DIR");
+  const std::string base =
+      std::string(env_dir != nullptr ? env_dir : COMPQSIM_TESTS_DATA_DIR) +
+      "/qasm/corpus/bmqsim/";
   const char* ok_cases[] = {"bv", "cat_state", "ghz", "ising", "qaoa", "qft", "qsvm"};
   for (const char* name : ok_cases) {
     const Circuit circuit = compqsim::load_qasm2(base + name + "_n24.qasm");
     Options options;  // 默认 b=min(24,16)=16 → 256 块,np=8 时 32 块/rank
     auto result = compqsim::simulate(circuit, options);
     CHECK(std::abs(result.norm() - 1.0) < 1e-9);  // Raw 精确:范数保持
+#if COMPQSIM_PROFILING
     CHECK(result.stats().groups == expected_groups_total(circuit, options));
+#endif
     CHECK(result.stats().encode_round_error_bounds.size() >= 2);
   }
   // cc_n24:动态电路,前端明确拒绝(定位 52 行 conditional 'if')。

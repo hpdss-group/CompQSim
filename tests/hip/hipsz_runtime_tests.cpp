@@ -74,7 +74,7 @@ DistRun run_dist(const Circuit& circuit, const Options& options) {
   cfg.message_bound = compqsim::communication::message_upper_bound(
       options.aggregate_bytes, options.codec, p.layout.block_qubits);
   compqsim::communication::MpiBlockExchange exchange(cfg);
-  compqsim::execute_distributed(p, state, options, *context, exchange);
+  { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler); }
   return DistRun{std::move(state), std::move(context)};
 }
 

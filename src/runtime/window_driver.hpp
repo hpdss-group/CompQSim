@@ -21,15 +21,20 @@
 #include "communication/exchange.hpp"
 #include "compqsim/options.hpp"
 #include "planner/execution_plan.hpp"
+#include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
 
 namespace compqsim {
 
 // 集体入口:所有 rank 以相同 plan/state 分片身份调用。state 的
 // shard_rank/shard_size 即 MPI rank/size(由 simulate 装配层保证)。
-// exchange 必须是与会话一致端点(MpiBlockExchange)。
+// exchange 必须是与会话一致端点(MpiBlockExchange)。scheduler 提供
+// executor 分配(装配层构造,测试可注入非默认策略;SPMD 前提:各 rank
+// 一致)。窗口内四阶段(输入交换/组计算/输出回送/owner 提交)共用同一
+// 份 WindowSchedule 不可变快照。
 void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
                          const Options& options, ExecutionContext& context,
-                         communication::BlockExchange& exchange);
+                         communication::BlockExchange& exchange,
+                         const WindowScheduler& scheduler);
 
 }  // namespace compqsim

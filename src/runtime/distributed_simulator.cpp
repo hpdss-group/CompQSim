@@ -36,6 +36,7 @@
 #include "runtime/plan_digest.hpp"
 #include "runtime/result_factory.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/simulate_internal.hpp"
 #include "runtime/window_driver.hpp"
 
 namespace compqsim {
@@ -82,6 +83,14 @@ namespace {
 }  // namespace
 
 SimulationResult simulate(const Circuit& circuit, const Options& options) {
+  // 公共入口 = 内部 SPMD 装配的默认策略委托(executor 轮转,ADR 0008 §6)。
+  return detail::simulate_spmd(circuit, options, ExecutorPolicy::kRoundRobin);
+}
+
+namespace detail {
+
+SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
+                               ExecutorPolicy executor_policy) {
   // 守卫与一致配置校验(可信相同输入下确定性)在执行区之外,普通抛出。
   if (!execution_session_active()) {
     throw_invalid(
@@ -176,6 +185,8 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
     check_host_budget(state, effective, 0, 0);
 
     // 有界窗口执行(唯一执行路径;R=1 时交换层走 self fast path)。
+    // executor 分配经调度器注入(默认轮转;测试可显式传入其他确定性
+    // 策略,SPMD 前提:各 rank 一致)。
     communication::ExchangeConfig exchange_cfg;
     exchange_cfg.packing.max_blocks_per_message = options.aggregate_blocks;
     exchange_cfg.packing.max_message_bytes = options.aggregate_bytes;
@@ -184,7 +195,8 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
     exchange_cfg.receive_budget = 0;  // 接收总量由窗口准入(集体)约束
     communication::MpiBlockExchange exchange(exchange_cfg);
 
-    execute_distributed(execution_plan, state, effective, *context, exchange);
+    const WindowScheduler scheduler(R, executor_policy);
+    execute_distributed(execution_plan, state, effective, *context, exchange, scheduler);
 
     // 统计(ADR 0009):仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
     // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间
@@ -212,4 +224,5 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
   }
 }
 
+}  // namespace detail
 }  // namespace compqsim

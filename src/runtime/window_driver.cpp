@@ -16,6 +16,7 @@
 #include "runtime/errors.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/window_admission.hpp"
+#include "runtime/window_scheduler.hpp"
 
 namespace compqsim {
 namespace {
@@ -29,17 +30,160 @@ std::uint64_t block_wire_bound(const Options& options, std::uint32_t block_qubit
   return communication::single_block_upper_bound(options.codec, block_qubits);
 }
 
+// ---- 窗口四阶段的描述构造(Runtime 侧;executor 分配来自调度快照)----
+
+struct WindowFlow {
+  std::uint64_t expected_arrivals = 0;  // executor 角色:应到的输入块数
+  std::uint64_t expected_back = 0;      // owner 角色:应回收的块数
+  std::vector<communication::OutboundBlocks> outbound;  // owner → executor
+};
+
+// 候选窗口内本 rank 的“容纳”对价:作为 owner 的发送+回送,加上作为
+// executor(至多一组)的接收+输出暂存。
+std::vector<std::uint64_t> window_footprints(const BlockGroupIterator& it,
+                                             const WindowSchedule& window,
+                                             const CompressedState& state,
+                                             std::uint64_t bpg,
+                                             std::uint64_t wire_bound, int me) {
+  std::vector<std::uint64_t> footprints;
+  footprints.reserve(static_cast<std::size_t>(window.group_count()));
+  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
+    std::uint64_t owned_in_group = 0;
+    const int executor = window.executor(g);
+    for (std::uint64_t r = 0; r < bpg; ++r) {
+      if (state.owns(it.block_id(g, r))) {
+        ++owned_in_group;
+      }
+    }
+    std::uint64_t bytes = owned_in_group * wire_bound * 2;
+    if (executor == me) {
+      bytes += bpg * wire_bound * 2;
+    }
+    footprints.push_back(bytes);
+  }
+  return footprints;
+}
+
+// 输入交换的发送意图与窗口流量对价(单计数,ADR 0009 §5 保留守卫):
+// executor 角色应到的输入块数与 owner 角色应回收的块数 —— 交换后以
+// 到达/回送块数核对,缺失、多余与重复均表现为计数不符;缺哪块由
+// 随后的按 id 查找指出。
+WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& window,
+                           const CompressedState& state, std::uint64_t bpg, int me) {
+  WindowFlow flow;
+  std::map<int, communication::OutboundBlocks> by_dst;
+  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
+    const int executor = window.executor(g);
+    if (executor == me) {
+      flow.expected_arrivals += bpg;
+    }
+    for (std::uint64_t r = 0; r < bpg; ++r) {
+      const BlockId id = it.block_id(g, r);
+      if (state.owns(id)) {
+        by_dst[executor].blocks.push_back(state.read_block(id));  // 拷贝:旧载荷保留至提交
+        ++flow.expected_back;
+      }
+    }
+  }
+  for (auto& [dst, out] : by_dst) {
+    out.dst = dst;
+    flow.outbound.push_back(std::move(out));
+  }
+  return flow;
+}
+
+// 组计算(executor 角色;MPI 请求不进入组计算)。输出按固定回送
+// 路由(原 owner,经 placement)分组。
+std::vector<communication::OutboundBlocks> compute_window_groups(
+    const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
+    const WindowSchedule& window, const Options& options, ExecutionContext& context,
+    const std::map<BlockId, compression::CompressedBlock>& inputs,
+    const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats) {
+  std::map<int, communication::OutboundBlocks> by_owner;
+  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
+    if (window.executor(g) != me) {
+      continue;
+    }
+    std::vector<const compression::CompressedBlock*> group_inputs(
+        static_cast<std::size_t>(bpg));
+    for (std::uint64_t r = 0; r < bpg; ++r) {
+      const BlockId id = it.block_id(g, r);
+      const auto found = inputs.find(id);
+      if (found == inputs.end()) {
+        throw_protocol("missing input block " + std::to_string(id) +
+                       " for group " + std::to_string(g));
+      }
+      group_inputs[static_cast<std::size_t>(r)] = &found->second;
+    }
+    std::vector<compression::CompressedBlock> updated =
+        execute_group(stage, prep, it, g, options, context, group_inputs);
+    for (auto& block : updated) {
+      const int owner = state.placement().owner(block.id);
+      by_owner[owner].blocks.push_back(std::move(block));  // 固定回送:回原 owner
+    }
+    if constexpr (kProfiling) {
+      stats.groups++;
+      stats.blocks_materialized += bpg;
+      stats.blocks_encoded += bpg;
+    }
+  }
+  std::vector<communication::OutboundBlocks> returns;
+  for (auto& [owner, out] : by_owner) {
+    out.dst = owner;
+    returns.push_back(std::move(out));
+  }
+  return returns;
+}
+
+// owner 提交:归属/容量/raw 长度为保留的轻量本地守卫(单比较,
+// ADR 0009 清单);块数核对已在回送处完成。
+void commit_window(CompressedState& state, const Options& options,
+                   std::vector<compression::CompressedBlock> back,
+                   std::uint64_t block_bytes, std::uint64_t capacity_bound,
+                   int me) {
+  std::uint64_t pending_bytes = 0;
+  for (auto& block : back) {
+    if (!state.owns(block.id)) {
+      throw_protocol("output block " + std::to_string(block.id) +
+                     " is not owned by rank " + std::to_string(me));
+    }
+    if (block.meta.payload_len > capacity_bound) {
+      throw_protocol("output block " + std::to_string(block.id) +
+                     " payload exceeds capacity bound");
+    }
+    if (block.meta.codec == compression::kCodecRaw &&
+        block.meta.payload_len != block_bytes) {
+      throw_protocol("raw output block " + std::to_string(block.id) +
+                     " payload length mismatch");
+    }
+    pending_bytes += block.meta.payload_len;
+    state.replace_block(std::move(block));  // 提交:校验后原子替换
+  }
+  state.note_transient(pending_bytes);
+  // 提交点安全点:持久分片量复查(host 预算;本 rank 分片判定,
+  // 失败归执行类 → Abort,ADR 0009 §错误边界)。
+  check_host_budget(state, options, 0, 0);
+}
+
 }  // namespace
 
 void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
                          const Options& options, ExecutionContext& context,
-                         communication::BlockExchange& exchange) {
+                         communication::BlockExchange& exchange,
+                         const WindowScheduler& scheduler) {
   validate_plan_for_execute(plan, state.layout(), options);
 
   [[maybe_unused]] const auto t0 = profile_now();
   const std::uint32_t b = plan.layout.block_qubits;
   const int R = state.shard_size();
   const int me = state.shard_rank();
+  // scheduler 的 rank 域必须与状态分片一致(装配层保证;调度与归属是
+  // 两个正交概念,此处仅核对域大小)。
+  if (scheduler.rank_count() != R) {
+    throw std::invalid_argument("compqsim: execute_distributed: scheduler rank count (" +
+                                std::to_string(scheduler.rank_count()) +
+                                ") != state shard size (" + std::to_string(R) + ")");
+  }
   const std::uint64_t wire_bound = block_wire_bound(options, b);
   const std::uint64_t block_bytes = plan.layout.block_bytes();
   const std::uint64_t capacity_bound =
@@ -58,8 +202,8 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
     std::uint64_t cursor = 0;
     while (cursor < group_count) {
       // ---- 集体窗口准入:候选 = 前至多 R 个组(每 executor ≤1 组)----
-      const std::uint64_t cand_size =
-          std::min<std::uint64_t>(group_count - cursor, static_cast<std::uint64_t>(R));
+      const std::uint64_t cand_size = scheduler.candidate_count(group_count - cursor);
+      const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
       // budget==0 且正式构建:不限预算,计划确定性保证候选各 rank 一致,
       // 直接采用候选窗口(跳过 footprint 构造与 MIN 归约,ADR 0009)。
       // 有限预算:各 rank 本地可容纳范围不同,MIN 决定共同执行范围
@@ -67,26 +211,9 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
       //"候选各 rank 一致"的内部契约)。
       std::uint64_t w = cand_size;
       if (window_budget != 0 || kContractChecks) {
-        std::vector<std::uint64_t> footprints;
-        footprints.reserve(static_cast<std::size_t>(cand_size));
-        for (std::uint64_t g = cursor; g < cursor + cand_size; ++g) {
-          // 本 rank 对该组的“容纳”对价:作为 owner 的发送+回送,加上作为
-          // executor(至多一组)的接收+输出暂存。
-          std::uint64_t owned_in_group = 0;
-          const int executor = static_cast<int>(g % static_cast<std::uint64_t>(R));
-          for (std::uint64_t r = 0; r < bpg; ++r) {
-            if (state.owns(it.block_id(g, r))) {
-              ++owned_in_group;
-            }
-          }
-          std::uint64_t bytes = owned_in_group * wire_bound * 2;
-          if (executor == me) {
-            bytes += bpg * wire_bound * 2;
-          }
-          footprints.push_back(bytes);
-        }
-        const std::uint64_t local_w =
-            longest_admissible_prefix(footprints, window_budget);
+        const std::vector<std::uint64_t> footprints = window_footprints(
+            it, candidate, state, bpg, wire_bound, me);
+        const std::uint64_t local_w = longest_admissible_prefix(footprints, window_budget);
         w = communication::allreduce_min_u64(local_w);
         if (w == 0) {
           // 安全点(上一窗口交换已全部完成):MIN 之后全体一致 → 一致配置类
@@ -96,40 +223,17 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
               std::to_string(footprints.front()) + " bytes needed)");
         }
       }
-      const std::uint64_t window_end = cursor + w;
+      // 缩窗 = 候选分配的前缀(executor 分配不变;准入内存估算与实际
+      // 执行一致 —— 调度契约 2)。
+      const WindowSchedule window = candidate.prefix(w);
 
       // ---- 输入交换(owner → executor)----
-      // 窗口流量对价(单计数,ADR 0009 §5 保留守卫):executor 角色应到的
-      // 输入块数与 owner 角色应回收的块数 —— 交换后以到达/回送块数核对,
-      // 缺失、多余与重复均表现为计数不符;缺哪块由随后的按 id 查找指出。
-      std::uint64_t expected_arrivals = 0;
-      std::uint64_t expected_back = 0;
-      std::vector<communication::OutboundBlocks> outbound;
-      {
-        std::map<int, communication::OutboundBlocks> by_dst;
-        for (std::uint64_t g = cursor; g < window_end; ++g) {
-          const int executor = static_cast<int>(g % static_cast<std::uint64_t>(R));
-          if (executor == me) {
-            expected_arrivals += bpg;
-          }
-          for (std::uint64_t r = 0; r < bpg; ++r) {
-            const BlockId id = it.block_id(g, r);
-            if (state.owns(id)) {
-              by_dst[executor].blocks.push_back(state.read_block(id));  // 拷贝:旧载荷保留至提交
-              ++expected_back;
-            }
-          }
-        }
-        for (auto& [dst, out] : by_dst) {
-          out.dst = dst;
-          outbound.push_back(std::move(out));
-        }
-      }
-      exchange.submit(std::move(outbound));
+      const WindowFlow flow = plan_input_flow(it, window, state, bpg, me);
+      exchange.submit(std::move(flow.outbound));
       std::vector<compression::CompressedBlock> arrived = exchange.wait();
-      if (static_cast<std::uint64_t>(arrived.size()) != expected_arrivals) {
+      if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
         throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
-                       " blocks, expected " + std::to_string(expected_arrivals) +
+                       " blocks, expected " + std::to_string(flow.expected_arrivals) +
                        " for rank " + std::to_string(me) + "'s groups");
       }
       std::map<BlockId, compression::CompressedBlock> inputs;
@@ -137,84 +241,24 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
         inputs.emplace(block.id, std::move(block));
       }
 
-      // ---- 组计算(executor 角色;MPI 请求不进入组计算)----
-      std::vector<communication::OutboundBlocks> returns;
-      {
-        std::map<int, communication::OutboundBlocks> by_owner;
-        for (std::uint64_t g = cursor; g < window_end; ++g) {
-          if (static_cast<int>(g % static_cast<std::uint64_t>(R)) != me) {
-            continue;
-          }
-          std::vector<const compression::CompressedBlock*> group_inputs(
-              static_cast<std::size_t>(bpg));
-          for (std::uint64_t r = 0; r < bpg; ++r) {
-            const BlockId id = it.block_id(g, r);
-            const auto found = inputs.find(id);
-            if (found == inputs.end()) {
-              throw_protocol("missing input block " + std::to_string(id) +
-                             " for group " + std::to_string(g));
-            }
-            group_inputs[static_cast<std::size_t>(r)] = &found->second;
-          }
-          std::vector<compression::CompressedBlock> updated =
-              execute_group(stage, prep, it, g, options, context, group_inputs);
-          for (auto& block : updated) {
-            const int owner =
-                static_cast<int>(CompressedState::owner_of(block.id, R));
-            by_owner[owner].blocks.push_back(std::move(block));  // 固定回送:回原 owner
-          }
-          if constexpr (kProfiling) {
-            stats.groups++;
-            stats.blocks_materialized += bpg;
-            stats.blocks_encoded += bpg;
-          }
-        }
-        for (auto& [owner, out] : by_owner) {
-          out.dst = owner;
-          returns.push_back(std::move(out));
-        }
-      }
-
-      // ---- 输出回送(executor → 原 owner)----
+      // ---- 组计算 → 输出回送(executor → 原 owner)----
+      std::vector<communication::OutboundBlocks> returns = compute_window_groups(
+          stage, prep, it, window, options, context, inputs, state, bpg, me, stats);
       exchange.submit(std::move(returns));
       std::vector<compression::CompressedBlock> back = exchange.wait();
-      if (static_cast<std::uint64_t>(back.size()) != expected_back) {
+      if (static_cast<std::uint64_t>(back.size()) != flow.expected_back) {
         throw_protocol("output exchange: received " + std::to_string(back.size()) +
-                       " blocks, expected " + std::to_string(expected_back) +
+                       " blocks, expected " + std::to_string(flow.expected_back) +
                        " owned blocks of rank " + std::to_string(me));
       }
 
-      // ---- owner 提交:归属/容量/raw 长度为保留的轻量本地守卫(单比较,
-      // ADR 0009 清单);块数核对已在回送处完成 ----
-      {
-        std::uint64_t pending_bytes = 0;
-        for (auto& block : back) {
-          if (!state.owns(block.id)) {
-            throw_protocol("output block " + std::to_string(block.id) +
-                           " is not owned by rank " + std::to_string(me));
-          }
-          if (block.meta.payload_len > capacity_bound) {
-            throw_protocol("output block " + std::to_string(block.id) +
-                           " payload exceeds capacity bound");
-          }
-          if (block.meta.codec == compression::kCodecRaw &&
-              block.meta.payload_len != block_bytes) {
-            throw_protocol("raw output block " + std::to_string(block.id) +
-                           " payload length mismatch");
-          }
-          pending_bytes += block.meta.payload_len;
-          state.replace_block(std::move(block));  // 提交:校验后原子替换
-        }
-        state.note_transient(pending_bytes);
-        if constexpr (kProfiling) {
-          stats.host_peak_transient_bytes = state.storage_statistics().peak_transient_bytes;
-        }
-        // 提交点安全点:持久分片量复查(host 预算;本 rank 分片判定,
-        // 失败归执行类 → Abort,ADR 0009 §错误边界)。
-        check_host_budget(state, options, 0, 0);
+      // ---- owner 提交 + 预算复查 ----
+      commit_window(state, options, std::move(back), block_bytes, capacity_bound, me);
+      if constexpr (kProfiling) {
+        stats.host_peak_transient_bytes = state.storage_statistics().peak_transient_bytes;
       }
 
-      cursor = window_end;
+      cursor = window.end_group();
     }
     if constexpr (kProfiling) {
       stats.stages++;

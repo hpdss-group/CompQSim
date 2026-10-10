@@ -263,6 +263,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/simulate_tests.cpp
     tests/unit/state_tests.cpp
     tests/unit/window_admission_tests.cpp
+    tests/unit/window_scheduler_tests.cpp
     tests/unit/wire_format_tests.cpp
     tests/unit/loopback_e2e_tests.cpp)
   target_link_libraries(compqsim_tests

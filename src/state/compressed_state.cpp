@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace compqsim {
 namespace {
@@ -16,28 +17,24 @@ namespace {
 CompressedState::CompressedState(StateLayout layout) : CompressedState(layout, 0, 1) {}
 
 CompressedState::CompressedState(StateLayout layout, int shard_rank, int shard_size)
-    : layout_(layout), shard_rank_(shard_rank), shard_size_(shard_size) {
-  if (shard_size < 1) {
-    throw_invalid("CompressedState: shard_size must be >= 1");
-  }
-  if (shard_rank < 0 || shard_rank >= shard_size) {
-    throw_invalid("CompressedState: shard_rank out of range [0, shard_size)");
+    : CompressedState(layout, shard_rank, BlockPlacement::round_robin(shard_size)) {}
+
+CompressedState::CompressedState(StateLayout layout, int shard_rank, BlockPlacement placement)
+    : layout_(layout), shard_rank_(shard_rank), placement_(std::move(placement)) {
+  const int size = placement_.shard_size();
+  if (shard_rank < 0 || shard_rank >= size) {
+    throw_invalid("CompressedState: shard_rank out of range [0, " +
+                  std::to_string(size) + ")");
   }
   blocks_.reserve(static_cast<std::size_t>(owned_block_count()));
 }
 
 bool CompressedState::owns(BlockId id) const {
-  return owner_of(id, shard_size_) == static_cast<BlockId>(shard_rank_);
+  return placement_.owns(shard_rank_, id);
 }
 
 std::uint64_t CompressedState::owned_block_count() const noexcept {
-  const std::uint64_t num_blocks = layout_.num_blocks();
-  if (static_cast<std::uint64_t>(shard_rank_) >= num_blocks) {
-    return 0;  // 空分片
-  }
-  return (num_blocks - 1 - static_cast<std::uint64_t>(shard_rank_)) /
-             static_cast<std::uint64_t>(shard_size_) +
-         1;
+  return placement_.owned_count(shard_rank_, layout_.num_blocks());
 }
 
 bool CompressedState::complete() const noexcept {
@@ -47,10 +44,11 @@ bool CompressedState::complete() const noexcept {
 const compression::CompressedBlock& CompressedState::read_block(BlockId id) const {
   if (!owns(id)) {
     throw_invalid("read_block: block " + std::to_string(id) + " owned by rank " +
-                  std::to_string(owner_of(id, shard_size_)) + ", not this shard (" +
-                  std::to_string(shard_rank_) + "/" + std::to_string(shard_size_) + ")");
+                  std::to_string(placement_.owner(id)) + ", not this shard (" +
+                  std::to_string(shard_rank_) + "/" +
+                  std::to_string(placement_.shard_size()) + ")");
   }
-  const std::uint64_t local = id / static_cast<std::uint64_t>(shard_size_);
+  const std::uint64_t local = placement_.local_index(id);
   if (local >= blocks_.size()) {
     throw_invalid("read_block: block " + std::to_string(id) + " (local " +
                   std::to_string(local) + ") not inserted yet (stored " +
@@ -62,12 +60,11 @@ const compression::CompressedBlock& CompressedState::read_block(BlockId id) cons
 void CompressedState::replace_block(compression::CompressedBlock&& block) {
   if (!owns(block.id)) {
     throw_invalid("replace_block: block " + std::to_string(block.id) +
-                  " owned by rank " +
-                  std::to_string(owner_of(block.id, shard_size_)) +
+                  " owned by rank " + std::to_string(placement_.owner(block.id)) +
                   ", not this shard (" + std::to_string(shard_rank_) + "/" +
-                  std::to_string(shard_size_) + ")");
+                  std::to_string(placement_.shard_size()) + ")");
   }
-  const std::uint64_t local = block.id / static_cast<std::uint64_t>(shard_size_);
+  const std::uint64_t local = placement_.local_index(block.id);
   if (local == blocks_.size()) {
     // 顺序插入(按 k 升序的流式初始化)。
     payload_bytes_ += block.meta.payload_len;

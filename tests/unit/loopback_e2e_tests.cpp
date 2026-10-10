@@ -129,9 +129,10 @@ TEST_CASE("loopback sharding invariant: owner rule matches state container",
     }
     CHECK(shard.complete());
     CHECK(shard.storage_statistics().block_count == 4);
-    // 分片规则:容器 owner_of 与取模一致,owns 精确划分。
+    // 分片规则:placement 归属与取模一致,owns 精确划分。
+    const compqsim::BlockPlacement& placement = shard.placement();
     for (std::uint64_t id = 0; id < layout.num_blocks(); ++id) {
-      CHECK(compqsim::CompressedState::owner_of(id, R) == id % 16);
+      CHECK(placement.owner(id) == static_cast<int>(id % 16));
       CHECK(shard.owns(id) == (id % 16 == static_cast<std::uint64_t>(r)));
     }
   }

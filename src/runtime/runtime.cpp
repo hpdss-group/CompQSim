@@ -56,11 +56,11 @@ void initialize_state(CompressedState& state, const Options& options,
 
   const std::uint64_t block_amps = layout.block_amplitudes();
 
-  // 各 rank 只构造自己持有的块(owned id = shard_rank + k·R,k 升序插入)。
+  // 各 rank 只构造自己持有的块(归属枚举经 placement:owned id = rank + k·R,
+  // k 升序插入)。
+  const BlockPlacement& placement = state.placement();
   for (std::uint64_t k = 0; k < state.owned_block_count(); ++k) {
-    const BlockId id =
-        static_cast<BlockId>(state.shard_rank()) +
-        k * static_cast<std::uint64_t>(state.shard_size());
+    const BlockId id = placement.owned_id(state.shard_rank(), k);
     // 纯数据块:块 0 的振幅 0 为 1,其余全零。
     std::vector<Amplitude> amps(block_amps, Amplitude(0.0, 0.0));
     if (id == 0) {

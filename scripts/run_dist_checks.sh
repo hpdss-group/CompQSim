@@ -65,7 +65,14 @@ echo "==> [2/4] wire fault injection (np=2)"
 bash "$run_mpi" 2 "$debug_build/compqsim_wire_fault_tests" all
 
 echo "==> [3/4] stats leg: temporary profiling build dir (not a standing preset)"
-cmake --preset dtk-hip-release -B "$prof_build" -DCOMPQSIM_ENABLE_PROFILING=ON >/dev/null
+# 离线机器可经 COMPQSIM_CATCH2_SOURCE 指向本地 Catch2 源码树(与
+# cmake/dependencies.cmake 的文档化开关同口径;有 git 代理时不需)。
+catch2_args=()
+if [[ -n "${COMPQSIM_CATCH2_SOURCE:-}" ]]; then
+  catch2_args+=(-DCOMPQSIM_CATCH2_SOURCE="${COMPQSIM_CATCH2_SOURCE}")
+fi
+cmake --preset dtk-hip-release -B "$prof_build" -DCOMPQSIM_ENABLE_PROFILING=ON \
+  "${catch2_args[@]}" >/dev/null
 cmake --build "$prof_build" -j >/dev/null
 for np in 1 2; do
   bash "$run_mpi" "$np" "$prof_build/compqsim_dist_tests"

@@ -127,7 +127,7 @@ struct SimulationResult::Impl {
   BlockId cached_block = ~BlockId{0};
   std::vector<Amplitude> cache;
 
-  int owner_of(BlockId id) const { return static_cast<int>(state.owner_of(id, state.shard_size())); }
+  int owner_of(BlockId id) const { return state.placement().owner(id); }
 
   // 集体取块:owner 本地解码,振幅字节经 Bcast 全体取回 —— 位精确,
   // 不经求和算术(-0.0 等位模式与 np 无关)。缓存命中零通信;顺序流式
@@ -274,10 +274,11 @@ double SimulationResult::norm() {
   const StateLayout& layout = impl_->state.layout();
   try {
     double partial = 0.0;
-    // 流式:只遍历本 rank 持有的块(不解出整个状态,不经单块缓存)。
+    // 流式:只遍历本 rank 持有的块(不解出整个状态,不经单块缓存;
+    // 归属枚举经 placement,与存储/初始化同一映射)。
+    const BlockPlacement& placement = impl_->state.placement();
     for (std::uint64_t k = 0; k < impl_->state.owned_block_count(); ++k) {
-      const BlockId id = static_cast<BlockId>(impl_->state.shard_rank()) +
-                         k * static_cast<std::uint64_t>(impl_->state.shard_size());
+      const BlockId id = placement.owned_id(impl_->state.shard_rank(), k);
       for (const Amplitude amp :
            decode_block(impl_->state.read_block(id), layout, impl_->options,
                         impl_->query_context)) {
@@ -321,10 +322,10 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   try {
     double partial = 0.0;
     // 流式:只遍历本 rank 持有的块。块内低位变化、高位恒定:块基址贡献
-    // 固定符号因子(mask & base 天然只剩高位)。
+    // 固定符号因子(mask & base 天然只剩高位);归属枚举经 placement。
+    const BlockPlacement& placement = impl_->state.placement();
     for (std::uint64_t k = 0; k < impl_->state.owned_block_count(); ++k) {
-      const BlockId id = static_cast<BlockId>(impl_->state.shard_rank()) +
-                         k * static_cast<std::uint64_t>(impl_->state.shard_size());
+      const BlockId id = placement.owned_id(impl_->state.shard_rank(), k);
       const std::uint64_t base = id << b;
       const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
       const double block_sign = high_parity_odd ? -1.0 : 1.0;

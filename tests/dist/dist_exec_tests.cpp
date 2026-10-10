@@ -24,6 +24,7 @@
 #include <compqsim/simulator.hpp>
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
+#include "runtime/simulate_internal.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/reference_sim.hpp"
 
@@ -108,6 +109,36 @@ std::vector<std::uint64_t> all_indices(std::size_t n) {
 }
 
 }  // namespace
+
+TEST_CASE("alternate deterministic executor policy yields identical results", "[dist][exec]") {
+  // 计算与固定调度公式解耦的证据:以 kRoundRobinShifted((group+1) mod R,
+  // 同为窗口内排列)走同一条模拟路径,结果与默认策略位级一致 —— 同一
+  // 计划下每组的门序列不变,executor 只决定计算发生的 rank。
+  const World w = world();
+  const Circuit circuit = layered_random_circuit(9, 4, 919191u);
+  Options options;
+  options.block_qubits = 3;
+  options.group_qubits = 5;
+
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  REQUIRE(p.layout.num_blocks() >= 2 * static_cast<std::uint64_t>(w.size));
+
+  auto baseline = compqsim::simulate(circuit, options);
+  auto shifted = compqsim::detail::simulate_spmd(
+      circuit, options, compqsim::ExecutorPolicy::kRoundRobinShifted);
+
+  // 位级一致:逐振幅 ==(不经容差;两路径每组浮点序列相同)。
+  const auto indices = all_indices(9);
+  const auto a = baseline.amplitudes(indices);
+  const auto b = shifted.amplitudes(indices);
+  REQUIRE(a.size() == b.size());
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    CHECK(a[i] == b[i]);
+  }
+  CHECK(baseline.norm() == shifted.norm());
+  compqsim::test::require_amplitudes_close(b,
+                                           compqsim::test::reference_statevector(circuit));
+}
 
 TEST_CASE("forced-sharding random circuits match the cpu reference", "[dist][exec]") {
   const World w = world();

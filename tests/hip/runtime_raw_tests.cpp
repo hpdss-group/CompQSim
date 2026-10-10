@@ -105,7 +105,7 @@ BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
   cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
                                                 p.layout.block_qubits);
   comm::MpiBlockExchange exchange(cfg);
-  compqsim::execute_distributed(p, state, options, *context, exchange);
+  { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler); }
   return BlockedRun{std::move(state), std::move(context)};
 }
 
@@ -190,7 +190,7 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
   cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
                                                 p.layout.block_qubits);
   comm::MpiBlockExchange exchange(cfg);
-  compqsim::execute_distributed(p, state, options, *context, exchange);
+  { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler); }
   compqsim::test::require_amplitudes_close(state_to_vector(state), run_reference(circuit));
 }
 
@@ -257,7 +257,11 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
   comm::MpiBlockExchange exchange(cfg);
   auto context = compqsim::create_execution_context(options, full);
   REQUIRE_THROWS_AS(
-      compqsim::execute_distributed(sabotaged, state, options, *context, exchange),
+      [&] {
+        const compqsim::WindowScheduler scheduler(state.shard_size());
+        compqsim::execute_distributed(sabotaged, state, options, *context, exchange,
+                                      scheduler);
+      }(),
       std::invalid_argument);
   for (compqsim::BlockId id = 0; id < state.layout().num_blocks(); ++id) {
     CHECK(state.read_block(id).payload == baseline.read_block(id).payload);

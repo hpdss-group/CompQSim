@@ -1,12 +1,12 @@
 // CompressedState:按 BlockId 索引的编码块容器(分布式分片,ADR 0008 §4)。
 //
-// 分片规则封装在本模块(取模规则不散落到 Runtime):owner(id) = id mod R,
+// 分片规则经 BlockPlacement 值类型注入(内部实现与外部查询共用同一映射,
+// 策略调整只改 block_placement.hpp 与装配点):owner(id) = id mod R,
 // 本 rank 持有 owned BlockId = shard_rank + k×R,local_index = id / R —— 仍用
 // vector,无 hash map。空分片合法(num_blocks < shard_size 时本 rank 可能
 // 一块不持有)。BlockId / 载荷驻留位置 / 工作集槽位三者概念分离(核心
 // 约定之二),Runtime 只经 read_block / replace_block / note_transient 访问;
-// 远端读取不经容器 —— 只存在于 Stage 协议点。将来所有权迁移时修改集中
-// 在 owner_of 与本地索引实现。
+// 远端读取不经容器 —— 只存在于 Stage 协议点。
 #pragma once
 
 #include <cstddef>
@@ -15,6 +15,7 @@
 
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
+#include "state/block_placement.hpp"
 
 namespace compqsim {
 
@@ -30,16 +31,19 @@ class CompressedState {
   CompressedState() = default;
   // 单分片(R=1)语义:与历史行为一致 —— 全部块驻留本进程。
   explicit CompressedState(StateLayout layout);
-  // 分布式分片:本 rank 持有 id ≡ shard_rank (mod shard_size) 的块。
+  // 分布式分片(轮转):本 rank 持有 id ≡ shard_rank (mod shard_size) 的块。
   CompressedState(StateLayout layout, int shard_rank, int shard_size);
+  // 显式归属注入:placement 决定 owner/local_index/枚举(内部统一委托)。
+  CompressedState(StateLayout layout, int shard_rank, BlockPlacement placement);
 
   const StateLayout& layout() const noexcept { return layout_; }
 
   int shard_rank() const noexcept { return shard_rank_; }
-  int shard_size() const noexcept { return shard_size_; }
+  int shard_size() const noexcept { return placement_.shard_size(); }
 
-  // 分片归属(取模规则唯一所在地;shard_size == 1 时恒 0)。
-  static BlockId owner_of(BlockId id, int shard_size) { return id % shard_size; }
+  // 归属映射(唯一规范入口;查询/初始化/回送路由统一经它)。
+  const BlockPlacement& placement() const noexcept { return placement_; }
+
   bool owns(BlockId id) const;
 
   // 本 rank 应持有的块数(可能为 0 —— 空分片)。
@@ -63,7 +67,7 @@ class CompressedState {
  private:
   StateLayout layout_;
   int shard_rank_ = 0;
-  int shard_size_ = 1;
+  BlockPlacement placement_;
   std::vector<compression::CompressedBlock> blocks_;  // local_index == 下标
   std::uint64_t payload_bytes_ = 0;
   std::uint64_t peak_transient_bytes_ = 0;

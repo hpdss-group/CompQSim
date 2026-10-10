@@ -326,6 +326,25 @@ if(COMPQSIM_WITH_TESTS)
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_mpi_open_round_tests>)
 
+    # 多节点验收驱动(ADR 0010):拓扑/挂起/中止路径由
+    # scripts/run_dist_multinode.sh 按腿调用,不注册 ctest(挂起驱动靠
+    # wrapper 超时收尾);通信域隔离注册 np=2(单节点亦可运行)。
+    add_executable(compqsim_topology_driver tests/mpi/topology_driver.cpp)
+    target_link_libraries(compqsim_topology_driver
+      PRIVATE compqsim_dist compqsim_build_config)
+    add_executable(compqsim_hang_driver tests/mpi/hang_driver.cpp)
+    target_link_libraries(compqsim_hang_driver
+      PRIVATE compqsim_dist compqsim_build_config)
+    add_executable(compqsim_exchange_abort_driver tests/mpi/exchange_abort_driver.cpp)
+    target_link_libraries(compqsim_exchange_abort_driver
+      PRIVATE compqsim_dist compqsim_build_config)
+    add_executable(compqsim_comm_isolation_tests tests/mpi/comm_isolation_tests.cpp)
+    target_link_libraries(compqsim_comm_isolation_tests
+      PRIVATE compqsim_dist compqsim_build_config)
+    add_test(NAME mpi_comm_isolation_tests
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+              $<TARGET_FILE:compqsim_comm_isolation_tests>)
+
     # 可检测故障注入(np=2;位翻转静默损坏不在 v1 声称范围)。契约类
     # 场景随解码检查门控 —— 仅契约构建注册为 ctest(ADR 0009;完整
     # 验收见 scripts/run_dist_checks.sh 的 Debug 腿)。

@@ -2,18 +2,18 @@
 
 A Compression-Centric Quantum Circuit Simulator（以压缩态为中心的量子电路模拟器）
 
-> 当前处于**第三阶段：分布式统一执行（一卡一 MPI rank，ADR 0008）**。
-> 前端、伙伴封闭块组规划、hipSZ 压缩编码与结果查询已闭环;执行引擎为
-> SPMD 分布式(有界组窗口 + 固定 owner + 描述协商式 MPI 交换),单节点
-> np∈{1,2,4,8} 已验收(R=1 冻结基线逐字节一致、np 无关性 raw/hipSZ 均
-> 字节级成立)。双节点验收与所有权迁移等后移项见 docs/architecture.md。
+> 当前处于**分布式多节点基线(ADR 0008/0010)**。前端、伙伴封闭块组规划、
+> hipSZ 压缩编码与结果查询已闭环;执行引擎为 SPMD 分布式(有界组窗口 +
+> 固定 owner + 描述协商式 MPI 交换),单节点 np∈{1,2,4,8} 已验收(R=1
+> 冻结基线逐字节一致、np 无关性 raw/hipSZ 均字节级成立)。多节点基线
+> (会话专用通信域/节点拓扑、placement/调度封装、交换生命周期、启动层,
+> ADR 0010)在 4 节点 DCU 集群验收。所有权迁移等后移项见 docs/architecture.md。
 
 ## 当前状态
 
 | 能力 | 状态 |
 |---|---|
 | C++17 + CMake + Ninja，CPU/HIP × MPI 四配置矩阵 | 已完成（见 docs/development.md） |
-| CPU 构建完全独立（无 DTK/MPI 环境可用） | 已完成，已验证 |
 | HIP 工具链（CMake 原生 HIP + DTK 底层 Clang，gfx936/BW1000） | 已完成，设备验证通过 |
 | 数据模型（Circuit / CompressedBlock / 分片 CompressedState / ExecutionPlan / Options / Result） | 已完成 |
 | CircuitBuilder（17 门规范集 + barrier + 末尾测量，共享校验路径） | 已完成 |
@@ -22,24 +22,25 @@ A Compression-Centric Quantum Circuit Simulator（以压缩态为中心的量子
 | 块组规划与条件位优化（mixing 闭包 Stage + D4 Outer 模板） | 已完成（ADR 0005） |
 | hipSZ 有损编码适配（守护/回退/混合编码/误差预算） | 已完成（ADR 0006） |
 | 分布式执行（窗口驱动/固定 owner/线格式 v1/会话契约/集体查询 digest） | 已完成（ADR 0008；单节点 8 rank 验收） |
+| 多节点执行基线（专用通信域+节点拓扑/BlockPlacement/WindowScheduler/交换生命周期 ExchangeOperation） | 已完成（ADR 0010；双节点 2×4/2×8 与四节点冒烟验收） |
+| 多节点启动层（2282 入口/PRRTE ssh agent/UCX 数据面/部署与验收分离/PASS-FAIL-NOT_RUN 证据口径） | 已完成（ADR 0010） |
 | CLI（前端检查 + `--qasm <file> --simulate`，mpirun 启动或 singleton 直跑） | 已完成 |
 | 电路语料（BMQSim 固定回归入库 + MQT Bench 主语料本地生成、显式传路径） | 已完成 |
 | 公开头独立包含检查、单元/MPI/dist 测试、依赖方向守卫（HIP/hipSZ/MPI） | 已完成 |
 | R=1 冻结基线（tests/data/baseline/）与 hipSZ 确定性结论 | 已冻结（M0，判据一次性固定） |
-| 双节点验收包、所有权迁移、双槽重叠、GPU-aware MPI/RCCL、shots | **后移**（ADR 0008 §后移清单） |
+| 所有权迁移、双槽重叠、GPU-aware MPI/RCCL、shots | **后移**（ADR 0008/0010 §范围） |
 
 ## 快速开始
 
 ```bash
-# CPU（任何有 CMake>=3.25 + Ninja + GCC 的环境）
-scripts/run_checks.sh cpu         # 依赖守卫 + cpu-debug/cpu-release 配置构建测试
+# 日常检查(两固定 HIP 构建,ADR 0009)
+scripts/run_checks.sh
 
-# HIP（DTK 环境：先按 docs/development.md 的模板创建本地 CMakeUserPresets.json）
-scripts/run_checks.sh hip         # dtk-hip-debug/release(-hipsz) 配置构建测试（含设备烟雾）
+# 分布式完整验收(单节点四腿,ADR 0009 §9)
+scripts/run_dist_checks.sh
 
-# 分布式（DTK+OpenMPI 环境）
-scripts/run_checks.sh mpi         # cpu-debug-mpi + dtk-hip-release-mpi(-hipsz)，含 np=1/2 冒烟
-scripts/run_dist_checks.sh        # np=8 全量矩阵（raw+hipsz）+ MQT 金值 + 故障注入 + 计时摘要
+# 多节点验收(4 节点 DCU 集群;hostfile 条目 "10.18.133.80 slots=8")
+scripts/run_dist_multinode.sh /path/to/hostfile
 
 # 模拟一个电路（一卡一 rank；单进程直跑 = singleton）
 mpirun --allow-run-as-root -np 8 compqsim_cli --qasm circuit.qasm --simulate \

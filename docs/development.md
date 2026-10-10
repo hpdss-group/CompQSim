@@ -143,10 +143,37 @@ scripts/run_dist_checks.sh # 完整验收,四腿:
                            # ③ 统计腿:临时 profiling 构建目录(用后清理)→
                            #    np∈{1,2} stats 打包归约正确性 + singleton 统计断言
                            # ④ 冻结基线只读比对(scripts/verify_baseline.sh,工具随仓库交付)
+scripts/run_dist_multinode.sh <hostfile>  # 多节点验收(ADR 0010;只核查/运行/
+                           # 收集证据,不部署):拓扑(块+交错映射)、数值矩阵
+                           # (2 节点全量 + 2×8 卡数允许时,否则 NOT_RUN)、
+                           # np 无关性 digest 对照、通信域隔离、借用生命周期、
+                           # 穿真实交换实现的失败路径、挂起超时 + 远端进程
+                           # 清理检查、四节点冒烟。
 ```
 
 全部 MPI 测试经 `tests/mpi/run_mpi.sh` 启动(超时默认 120s,可用
 `COMPQSIM_MPI_TIMEOUT` 覆盖;root 容器授权;ASan 泄漏检测按上述说明关闭)。
+
+## 多节点运行(ADR 0010)
+
+- **集群**:4 节点 dcu0–dcu3,入口 `10.18.133.8x:2282`(root 免密);
+  8 DCU/节点;/workspace 为同一 NFS 导出(二进制同路径,无需部署)。
+  hostfile 条目形如 `10.18.133.80 slots=8`(IP + slots,不含端口)。
+- **控制面**:SSH 端口经 PRRTE 参数传递(OpenMPI 5.0.3 实测入口):
+  `--prtemca plm_ssh_agent "ssh -p 2282"`;`run_mpi.sh` 以
+  `COMPQSIM_MPI_SSH_AGENT` 定制(设 `COMPQSIM_MPI_HOSTFILE` 后自动附加)。
+- **数据面(重要)**:跨节点走默认 UCX(RDMA/IB,实测 32 GB/s、16 MiB
+  校验和一致);**本系统 pml ob1 跨节点在 MPI_Init 挂起**(与网卡无关),
+  因此 `run_mpi.sh` 的 `COMPQSIM_MPI_PML` 默认:单节点 ob1(ASan 通道,
+  ADR 0009 §8)、跨节点不固定。数据网卡为独立启动配置
+  (`COMPQSIM_MPI_MCA_EXTRA`,如需 `btl_tcp_if_include`)。
+- **环境传播**:远端非交互 ssh 无 profile;`run_mpi.sh` 在多节点模式自动
+  `-x LD_LIBRARY_PATH/-x ASAN_OPTIONS/-x OMPI_ALLOW_RUN_AS_ROOT*`。
+- **部署**(仅非共享存储环境需要):`scripts/deploy_multinode.sh` 为独立
+  步骤,部署到带 git sha 的版本目录并做清单校验;验收脚本绝不兼任部署。
+- **验收证据口径**:每腿 PASS/FAIL/NOT_RUN(原因);资源不足记 NOT_RUN
+  不冒充全绿;Abort 口径 = 作业非零 + 失败标记 + 无遗留进程;超时腿检查
+  远端进程清理。
 
 hipSZ:选项默认 OFF,绝不做目录探测自动开启(ADR 0006);两固定 preset
 显式 ON,vendored 安装默认 `third-party/hipSZ/install`,可用 `-DHIPSZ_ROOT=`

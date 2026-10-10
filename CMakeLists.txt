@@ -10,9 +10,8 @@ option(COMPQSIM_WITH_HIPSZ
        "Build the hipSZ compression adapter (requires a hipSZ install; enabled via the \
 dtk-hip-*-hipsz presets, never by directory sniffing)" OFF)
 option(COMPQSIM_WITH_MPI
-       "Build the distributed execution layer (requires OpenMPI; ADR 0008). Enables \
-compqsim_dist and the MPI test suite; simulate() stays single-process until the \
-window driver lands" OFF)
+       "Build the distributed execution layer (requires OpenMPI; ADR 0008/0009). Enables \
+compqsim_dist (the sole simulate() implementation) and the MPI test suite" OFF)
 option(COMPQSIM_WITH_TESTS "Build tests" ON)
 option(COMPQSIM_WITH_EXAMPLES "Build examples" ON)
 

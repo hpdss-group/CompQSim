@@ -29,9 +29,6 @@ struct ExecutionSessionInfo {
   int local_rank = 0;  // 节点内 local rank(SHARED 通信域;单进程为 0)
   int local_size = 1;
   ExecutionSessionMode mode = ExecutionSessionMode::kNotInitialized;
-  // 会话内结果身份代号(ADR 0008 §9):每次集体 simulate 集体递增,
-  // 存入 SimulationResult,查询 digest 以此区分不同次模拟。
-  std::uint64_t next_run_id = 1;
 };
 
 // 初始化(或借用)执行会话;未 finalize 前重复调用幂等返回当前信息。

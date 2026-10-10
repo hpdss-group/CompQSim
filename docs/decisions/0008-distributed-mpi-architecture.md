@@ -132,8 +132,12 @@ for stage s:
 
 ### 8. 线格式 v1(小端、显式版本)
 
-消息头 `{magic "CQS1", version u16=1, type u8(BLOCK_BATCH/BLOCK_SINGLE/
-AMP_REPLY/CONTROL), count u16, payload_len u32}`;块信封 `{id u64, codec
+> **[2026-10-10 修订]** 预留类型 AMP_REPLY/CONTROL 随查询取块定案为
+> "owner 解码 + 振幅 Bcast"(不经线格式)而移除;类型集合收敛为
+> {BLOCK_BATCH, BLOCK_SINGLE},新增类型须改版本号。
+
+消息头 `{magic "CQS1", version u16=1, type u8(BLOCK_BATCH/BLOCK_SINGLE),
+count u16, payload_len u32}`;块信封 `{id u64, codec
 u8 注册表, format_version u16, amplitude_count u32, payload_len u32,
 [codec=hipsz: mode u8, error_bound f64, component_layout u8], payload}`。
 codec 字符串 ↔ u8 注册表;收端未知 codec/magic/版本 = 协议错误。进程内
@@ -147,6 +151,12 @@ codec 字符串 ↔ u8 注册表;收端未知 codec/magic/版本 = 协议错误�
 > `performance_collected` 标记与 3 次打包归约见 0009 §7。"RunStats 新增
 > comm_bytes" 未兑现,由 0009 的统计契约取代。查询集体语义与数值口径
 > 不变。
+>
+> **[2026-10-10 修订:振幅取块机制]** `amplitude(s)/probability()` 的取块
+> 由"单一 owner 贡献 + 求和归约"改为 **owner 解码 + 振幅 Bcast**(本节
+> 原文设计):求和路径对 -0.0 分量有位级 np 依赖(+0.0 + -0.0 = +0.0,
+> np≥2 时 -0.0 变 +0.0),Bcast 位精确且更便宜(2 次 Bcast 替代 2 次全块
+> Allreduce)。
 
 - 查询为文档化 **collective**:各 rank 参数一致(SPMD 程序序保证调用序),
   入口做参数摘要校验:**digest = hash(查询类型标签, 结果身份 run_id, 参数)**

@@ -206,8 +206,8 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     if (version != kWireVersion) {
       throw_wire("unsupported wire version " + std::to_string(version));
     }
-    if (type < static_cast<std::uint8_t>(MessageType::kBlockBatch) ||
-        type > static_cast<std::uint8_t>(MessageType::kControl)) {
+    if (type != static_cast<std::uint8_t>(MessageType::kBlockBatch) &&
+        type != static_cast<std::uint8_t>(MessageType::kBlockSingle)) {
       throw_wire("unknown message type " + std::to_string(static_cast<int>(type)));
     }
     if (static_cast<std::uint64_t>(payload_len) + kMessageHeaderSize != len) {

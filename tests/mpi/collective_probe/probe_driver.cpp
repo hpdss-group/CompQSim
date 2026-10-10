@@ -9,10 +9,11 @@
 //
 // 期望表口径 = ADR 0009 落地后的正式路径(契约检查/统计均关闭):
 //   simulate(budget==0): 每窗口 2 次交换 × (Alltoall + Alltoallv) 描述
-//     协商,无任何 Allreduce/Allgather;窗口数 W = Σ_stages ceil(组数/R)
+//     协商,无任何 Allreduce/Allgather/Bcast;窗口数 W = Σ_stages ceil(组数/R)
 //     (budget==0 直接采用候选窗口,候选 = min(剩余组数, R))。
 //   simulate(budget 充足): 每窗口额外 +1 次准入 MIN Allreduce。
-//   冷单块 amplitude: owner 贡献求和,实/虚各 1 次 = 2 次 Allreduce。
+//   冷单块 amplitude: owner 解码 + 振幅 Bcast(长度+数据)= 2 次 Bcast,
+//     位精确不经算术(ADR 0008 §9;-0.0 等位模式与 np 无关)。
 //   同块热查询: 缓存命中,0 次集体。
 //   norm(): 平方模求和 1 次 Allreduce。
 //   stats(): 纯本地读取,0 次集体。
@@ -54,7 +55,9 @@ constexpr int kKindAllreduce = 0;
 constexpr int kKindAlltoall = 1;
 constexpr int kKindAlltoallv = 2;
 constexpr int kKindAllgather = 3;
-const char* const kKindNames[4] = {"allreduce", "alltoall", "alltoallv", "allgather"};
+constexpr int kKindBcast = 4;
+const char* const kKindNames[5] = {"allreduce", "alltoall", "alltoallv", "allgather",
+                                   "bcast"};
 
 // 固定场景电路(与 dist_exec_tests 同型,种子固定 → 各 rank 构造一致)。
 Circuit layered_circuit() {
@@ -120,33 +123,33 @@ std::uint64_t derive_windows(const Circuit& circuit, const Options& options, int
 int g_rank = 0;
 
 struct Counts {
-  unsigned long long v[4];
+  unsigned long long v[5];
 };
 
 Counts snapshot() {
   Counts c;
-  for (int k = 0; k < 4; ++k) {
+  for (int k = 0; k < 5; ++k) {
     c.v[k] = compqsim_probe_count(k);
   }
   return c;
 }
 
-bool report(const char* scenario, const Counts& got, const unsigned long long want[4],
+bool report(const char* scenario, const Counts& got, const unsigned long long want[5],
             bool assert_mode) {
   if (g_rank == 0) {
     std::printf("probe %-20s measured: allreduce=%llu alltoall=%llu alltoallv=%llu "
-                "allgather=%llu\n",
-                scenario, got.v[0], got.v[1], got.v[2], got.v[3]);
+                "allgather=%llu bcast=%llu\n",
+                scenario, got.v[0], got.v[1], got.v[2], got.v[3], got.v[4]);
     if (assert_mode) {
       std::printf("probe %-20s expected: allreduce=%llu alltoall=%llu alltoallv=%llu "
-                  "allgather=%llu\n",
-                  scenario, want[0], want[1], want[2], want[3]);
+                  "allgather=%llu bcast=%llu\n",
+                  scenario, want[0], want[1], want[2], want[3], want[4]);
     }
   }
   if (!assert_mode) {
     return true;
   }
-  for (int k = 0; k < 4; ++k) {
+  for (int k = 0; k < 5; ++k) {
     if (got.v[k] != want[k]) {
       std::printf("[rank %d] probe %s: %s count %llu != expected %llu\n", g_rank, scenario,
                   kKindNames[k], got.v[k], want[k]);
@@ -189,7 +192,7 @@ int main(int argc, char** argv) {
     return r;
   }();
   {
-    const unsigned long long want[4] = {0, 2 * W, 2 * W, 0};
+    const unsigned long long want[5] = {0, 2 * W, 2 * W, 0, 0};
     ok = report("simulate-budget0", snapshot(), want, assert_mode) && ok;
   }
 
@@ -201,7 +204,7 @@ int main(int argc, char** argv) {
       compqsim_probe_end();
       return r;
     }();
-    const unsigned long long want[4] = {W, 2 * W, 2 * W, 0};
+    const unsigned long long want[5] = {W, 2 * W, 2 * W, 0, 0};
     ok = report("simulate-budget1m", snapshot(), want, assert_mode) && ok;
     // 数值自检(区间外):缩窗不变性。
     const C a = r1.amplitude(3);
@@ -214,7 +217,7 @@ int main(int argc, char** argv) {
     compqsim_probe_begin("cold-amplitude");
     cold = result0.amplitude(3);
     compqsim_probe_end();
-    const unsigned long long want[4] = {2, 0, 0, 0};
+    const unsigned long long want[5] = {0, 0, 0, 0, 2};
     ok = report("cold-amplitude", snapshot(), want, assert_mode) && ok;
     ok = (std::abs(cold - reference[3]) < 1e-9) && ok;
   }
@@ -224,7 +227,7 @@ int main(int argc, char** argv) {
     compqsim_probe_begin("warm-amplitude");
     const C warm = result0.amplitude(3);
     compqsim_probe_end();
-    const unsigned long long want[4] = {0, 0, 0, 0};
+    const unsigned long long want[5] = {0, 0, 0, 0, 0};
     ok = report("warm-amplitude", snapshot(), want, assert_mode) && ok;
     ok = (warm == cold) && ok;
   }
@@ -234,7 +237,7 @@ int main(int argc, char** argv) {
     compqsim_probe_begin("norm");
     const double nrm = result0.norm();
     compqsim_probe_end();
-    const unsigned long long want[4] = {1, 0, 0, 0};
+    const unsigned long long want[5] = {1, 0, 0, 0, 0};
     ok = report("norm", snapshot(), want, assert_mode) && ok;
     ok = (std::abs(nrm - 1.0) < 1e-9) && ok;
   }
@@ -244,7 +247,7 @@ int main(int argc, char** argv) {
     compqsim_probe_begin("stats");
     const std::size_t rounds = result0.stats().encode_round_error_bounds.size();
     compqsim_probe_end();
-    const unsigned long long want[4] = {0, 0, 0, 0};
+    const unsigned long long want[5] = {0, 0, 0, 0, 0};
     ok = report("stats", snapshot(), want, assert_mode) && ok;
     ok = (rounds >= 1) && ok;
   }

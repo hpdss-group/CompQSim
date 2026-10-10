@@ -1,7 +1,8 @@
 // 集体通信探针拦截库(ADR 0009 验收:验证正式构建未引入诊断通信)。
 // 标准 MPI profiling 接口:拦截 MPI_Allreduce / MPI_Alltoall / MPI_Alltoallv /
-// MPI_Allgather,直转对应 PMPI_*(无 dlsym)。驱动程序经链接序(本库先于
-// libmpi)使符号解析到此处;探针驱动通过下面的 C 接口划定计数区间:
+// MPI_Allgather / MPI_Bcast,直转对应 PMPI_*(无 dlsym)。驱动程序经链接序
+//(拦截库先于 libmpi)使符号解析到此处;探针驱动通过下面的 C 接口划定
+// 计数区间:
 //   compqsim_probe_begin(name) .. compqsim_probe_end()
 // 区间外的集体调用(Init/Finalize、测试自身通信)不计数。计数状态为
 // 单线程假设(MPMD 测试均为单线程 MPI);进程内全局,不经通信。
@@ -12,8 +13,9 @@
 
 extern "C" {
 
-enum { kProbeAllreduce = 0, kProbeAlltoall = 1, kProbeAlltoallv = 2, kProbeAllgather = 3 };
-constexpr int kProbeKinds = 4;
+enum { kProbeAllreduce = 0, kProbeAlltoall = 1, kProbeAlltoallv = 2,
+       kProbeAllgather = 3, kProbeBcast = 4 };
+constexpr int kProbeKinds = 5;
 
 unsigned long long g_probe_current[kProbeKinds];
 unsigned long long g_probe_last[kProbeKinds];
@@ -76,4 +78,9 @@ int MPI_Allgather(const void* sendbuf, int sendcount, MPI_Datatype sendtype, voi
                   int recvcount, MPI_Datatype recvtype, MPI_Comm comm) {
   if (g_probe_in_region) ++g_probe_current[kProbeAllgather];
   return PMPI_Allgather(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, comm);
+}
+
+int MPI_Bcast(void* buffer, int count, MPI_Datatype datatype, int root, MPI_Comm comm) {
+  if (g_probe_in_region) ++g_probe_current[kProbeBcast];
+  return PMPI_Bcast(buffer, count, datatype, root, comm);
 }

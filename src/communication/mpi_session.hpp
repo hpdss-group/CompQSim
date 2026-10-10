@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "compqsim/execution_session.hpp"
+#include "core/types.hpp"
 
 namespace compqsim {
 namespace communication {
@@ -20,9 +21,6 @@ bool allreduce_and(bool value);
 double allreduce_sum_f64(double value);
 double allreduce_max_f64(double value);
 
-// 向量就地求和归约(单次 Allreduce;长度必须全体一致)。
-void allreduce_sum_f64_inplace(std::vector<double>& values);
-
 // 打包归约(ADR 0009 统计):同类型同操作的多个字段一次 Allreduce,
 // 长度必须全体一致;n 超过 MPI 计数限制时抛错。
 void allreduce_sum_u64_span(std::uint64_t* values, std::size_t n);
@@ -34,6 +32,10 @@ std::vector<std::uint64_t> local_allgather_u64(std::uint64_t value);
 
 // root 侧广播字节缓冲(先广播长度,再广播内容);非 root 侧 buf 被覆盖。
 void broadcast_bytes(std::vector<std::byte>& buffer, int root);
+
+// root 侧广播振幅数组(先长度后字节,位精确、不经算术;查询取块用)。
+// 非 root 侧 amps 被覆盖为 root 内容。
+void broadcast_amplitudes(std::vector<Amplitude>& amps, int root);
 
 // root 侧收集:各 rank 的 counts/字节按 rank 升序拼接返回(root);
 // 非 root 返回空。counts 为每 rank 待发字节(内部经 Allgather+Gatherv)。

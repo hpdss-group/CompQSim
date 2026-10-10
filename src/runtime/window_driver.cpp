@@ -67,7 +67,7 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
       //"候选各 rank 一致"的内部契约)。
       std::uint64_t w = cand_size;
       if (window_budget != 0 || kContractChecks) {
-        std::vector<GroupFootprint> footprints;
+        std::vector<std::uint64_t> footprints;
         footprints.reserve(static_cast<std::size_t>(cand_size));
         for (std::uint64_t g = cursor; g < cursor + cand_size; ++g) {
           // 本 rank 对该组的“容纳”对价:作为 owner 的发送+回送,加上作为
@@ -83,7 +83,7 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
           if (executor == me) {
             bytes += bpg * wire_bound * 2;
           }
-          footprints.push_back(GroupFootprint{bytes});
+          footprints.push_back(bytes);
         }
         const std::uint64_t local_w =
             longest_admissible_prefix(footprints, window_budget);
@@ -93,21 +93,30 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
           // 失败,普通返回(ADR 0009 §错误边界)。
           throw UniformConfigError(
               "window admission: a single group exceeds the window host budget (" +
-              std::to_string(footprints.front().local_io_bytes) + " bytes needed)");
+              std::to_string(footprints.front()) + " bytes needed)");
         }
       }
       const std::uint64_t window_end = cursor + w;
 
       // ---- 输入交换(owner → executor)----
+      // 窗口流量对价(单计数,ADR 0009 §5 保留守卫):executor 角色应到的
+      // 输入块数与 owner 角色应回收的块数 —— 交换后以到达/回送块数核对,
+      // 缺失、多余与重复均表现为计数不符;缺哪块由随后的按 id 查找指出。
+      std::uint64_t expected_arrivals = 0;
+      std::uint64_t expected_back = 0;
       std::vector<communication::OutboundBlocks> outbound;
       {
         std::map<int, communication::OutboundBlocks> by_dst;
         for (std::uint64_t g = cursor; g < window_end; ++g) {
           const int executor = static_cast<int>(g % static_cast<std::uint64_t>(R));
+          if (executor == me) {
+            expected_arrivals += bpg;
+          }
           for (std::uint64_t r = 0; r < bpg; ++r) {
             const BlockId id = it.block_id(g, r);
             if (state.owns(id)) {
               by_dst[executor].blocks.push_back(state.read_block(id));  // 拷贝:旧载荷保留至提交
+              ++expected_back;
             }
           }
         }
@@ -118,27 +127,14 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
       }
       exchange.submit(std::move(outbound));
       std::vector<compression::CompressedBlock> arrived = exchange.wait();
-
-      // executor 视角:收到的块必须恰为本窗口自己组的块集(exactly-once
-      // 由驱动保证)。重复计数容器与验证遍历为契约检查 —— 正式构建不
-      // 构造、不二次遍历(ADR 0009)。
+      if (static_cast<std::uint64_t>(arrived.size()) != expected_arrivals) {
+        throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
+                       " blocks, expected " + std::to_string(expected_arrivals) +
+                       " for rank " + std::to_string(me) + "'s groups");
+      }
       std::map<BlockId, compression::CompressedBlock> inputs;
-      {
-        [[maybe_unused]] std::map<BlockId, int> arrival_counts;
-        for (auto& block : arrived) {
-          if constexpr (kContractChecks) {
-            arrival_counts[block.id]++;
-          }
-          inputs.emplace(block.id, std::move(block));
-        }
-        if constexpr (kContractChecks) {
-          for (const auto& [id, count] : arrival_counts) {
-            if (count != 1) {
-              throw_protocol("duplicate input block " + std::to_string(id) +
-                             " arrived " + std::to_string(count) + " times");
-            }
-          }
-        }
+      for (auto& block : arrived) {
+        inputs.emplace(block.id, std::move(block));
       }
 
       // ---- 组计算(executor 角色;MPI 请求不进入组计算)----
@@ -182,11 +178,15 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
       // ---- 输出回送(executor → 原 owner)----
       exchange.submit(std::move(returns));
       std::vector<compression::CompressedBlock> back = exchange.wait();
+      if (static_cast<std::uint64_t>(back.size()) != expected_back) {
+        throw_protocol("output exchange: received " + std::to_string(back.size()) +
+                       " blocks, expected " + std::to_string(expected_back) +
+                       " owned blocks of rank " + std::to_string(me));
+      }
 
       // ---- owner 提交:归属/容量/raw 长度为保留的轻量本地守卫(单比较,
-      // ADR 0009 清单);重复计数容器与二次遍历为契约检查 ----
+      // ADR 0009 清单);块数核对已在回送处完成 ----
       {
-        [[maybe_unused]] std::map<BlockId, int> commit_counts;
         std::uint64_t pending_bytes = 0;
         for (auto& block : back) {
           if (!state.owns(block.id)) {
@@ -202,23 +202,16 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
             throw_protocol("raw output block " + std::to_string(block.id) +
                            " payload length mismatch");
           }
-          if constexpr (kContractChecks) {
-            commit_counts[block.id]++;
-          }
           pending_bytes += block.meta.payload_len;
           state.replace_block(std::move(block));  // 提交:校验后原子替换
-        }
-        if constexpr (kContractChecks) {
-          for (const auto& [id, count] : commit_counts) {
-            if (count != 1) {
-              throw_protocol("duplicate output block " + std::to_string(id));
-            }
-          }
         }
         state.note_transient(pending_bytes);
         if constexpr (kProfiling) {
           stats.host_peak_transient_bytes = state.storage_statistics().peak_transient_bytes;
         }
+        // 提交点安全点:持久分片量复查(host 预算;本 rank 分片判定,
+        // 失败归执行类 → Abort,ADR 0009 §错误边界)。
+        check_host_budget(state, options, 0, 0);
       }
 
       cursor = window_end;

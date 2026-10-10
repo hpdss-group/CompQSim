@@ -188,6 +188,22 @@ TEST_CASE("collective queries agree with the reference", "[dist][query]") {
   CHECK(std::abs(result.z_expectation({0, 3}) - z_ref) < 1e-9);
 }
 
+TEST_CASE("amplitude fetch is bit-exact across np (owner decode + bcast)", "[dist][query]") {
+  // X(1);Z(1):index 3 的振幅经 Z 乘 -1 得精确 -0.0。取块为 owner 解码 +
+  // 振幅 Bcast(不经求和算术)—— 任何 np 下位模式必须一致;若实现退化为
+  // 求和归约(np>=2 时 +0.0 + -0.0 = +0.0),signbit 断言在此失败。
+  const Circuit circuit = CircuitBuilder(2).x(1).z(1).build();
+  Options options;
+  options.block_qubits = 1;  // 2 块;index 3 属块 1(owner = 1 mod R)
+  options.group_qubits = 2;
+
+  auto result = compqsim::simulate(circuit, options);
+  const C a3 = result.amplitude(3);
+  CHECK(a3.real() == 0.0);
+  CHECK(std::signbit(a3.real()));
+  CHECK_FALSE(std::signbit(result.amplitude(1).real()));  // 对照:+0.0 保持
+}
+
 TEST_CASE("tiny window budget preserves results", "[dist][window]") {
   const Circuit circuit = layered_random_circuit(8, 3, 31337u);
   Options options;

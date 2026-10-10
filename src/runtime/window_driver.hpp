@@ -4,7 +4,9 @@
 //   → 输入交换(owner→executor,经 BlockExchange)
 //   → 各 executor 复用 execute_group(编码进 → 编码出)
 //   → 输出回送(executor→原 owner,固定回送)
-//   → owner 校验归属 + 三段校验 → replace_block 提交(exactly-once)
+//   → owner 校验归属 + 三段校验 → replace_block 提交
+// 两次交换各以块数单计数核对收发集合(缺失/多余/重复均为计数不符,
+// 两构建一致,ADR 0009 §5);缺哪块由 executor 侧按 id 查找指出。
 // 窗口两次交换本身即同步点;Stage 屏障语义由交换边界承担(进入下一
 // 窗口前本 rank 无未完成设备工作与通信请求)。
 //

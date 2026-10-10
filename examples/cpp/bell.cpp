@@ -1,7 +1,6 @@
 // 示例:程序化构造 Bell 电路,经分布式执行引擎(ADR 0008)模拟并查询
 // 振幅。simulate() 为 SPMD 集体调用 —— main 先初始化执行会话;不经
 // mpirun 直接运行 = singleton(np=1),经 mpirun -np R 运行为一卡一 rank。
-#include <cmath>
 #include <cstdio>
 
 #include "compqsim/circuit.hpp"
@@ -25,16 +24,18 @@ int main(int argc, char** argv) {
   auto result = compqsim::simulate(circuit, options);
 
   if (info.rank == 0) {
-    const double inv_sqrt2 = std::sqrt(0.5);
     std::printf("bell state: |00> = %.6f |11> = %.6f (norm %.6f)\n",
                 result.amplitude(0).real(), result.amplitude(3).real(), result.norm());
     std::printf("expectation |00|+|11| = %.6f %.6f\n", result.probability(0),
                 result.probability(3));
-    static_cast<void>(inv_sqrt2);
     const auto& stats = result.stats();
-    std::printf("stats: groups=%llu blocks=%llu\n",
-                static_cast<unsigned long long>(stats.groups),
-                static_cast<unsigned long long>(stats.blocks_encoded));
+    if (stats.performance_collected) {
+      std::printf("stats: groups=%llu blocks=%llu\n",
+                  static_cast<unsigned long long>(stats.groups),
+                  static_cast<unsigned long long>(stats.blocks_encoded));
+    } else {
+      std::printf("stats: not collected (requires COMPQSIM_ENABLE_PROFILING; ADR 0009)\n");
+    }
   }
   compqsim::finalize_execution_session();
   return 0;

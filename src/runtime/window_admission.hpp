@@ -12,15 +12,10 @@
 
 namespace compqsim {
 
-// 单个候选组对本 rank 的最坏 Host 字节需求(上界;由驱动按容量上界公式
-// 与本 rank 在该组中的角色计算)。
-struct GroupFootprint {
-  std::uint64_t local_io_bytes = 0;
-};
-
 // 返回前缀长度 prefix ∈ [0, cand.size()],使 Σ_{i<prefix} 需求 ≤ 预算
-// 的最大值(budget == 0 视为不限,cand 为空返回 0)。
-std::size_t longest_admissible_prefix(const std::vector<GroupFootprint>& cand,
+// 的最大值(budget == 0 视为不限,cand 为空返回 0)。cand[i] 为第 i 个
+// 候选组对本 rank 的最坏 Host 字节需求(上界)。
+std::size_t longest_admissible_prefix(const std::vector<std::uint64_t>& cand,
                                       std::uint64_t budget_bytes);
 
 }  // namespace compqsim

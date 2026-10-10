@@ -16,12 +16,12 @@
 namespace compqsim {
 namespace communication {
 
-// 消息类型(信息性标注 + 校验提示):多块聚合 / 超阈值单块 / 查询应答 / 控制。
+// 消息类型:多块聚合 / 超阈值单块。查询不经线格式(振幅取回为
+// owner 解码 + Bcast,ADR 0008 §9);预留码 AMP_REPLY/CONTROL 已随该
+// 设计定案移除,新增类型须改版本号。
 enum class MessageType : std::uint8_t {
   kBlockBatch = 1,   // 聚合消息:块数 ≤ K 且整条 ≤ B
   kBlockSingle = 2,  // 单块消息:允许超过 B(上界见 single_block_upper_bound)
-  kAmpReply = 3,
-  kControl = 4,
 };
 
 constexpr std::uint32_t kWireMagic = 0x51534331;  // "CQS1"(小端读序)

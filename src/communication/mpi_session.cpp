@@ -101,7 +101,6 @@ ExecutionSessionInfo execution_session_info() {
   info.local_rank = st.local_rank;
   info.local_size = st.local_size;
   info.mode = st.owned ? ExecutionSessionMode::kOwned : ExecutionSessionMode::kBorrowed;
-  info.next_run_id = st.next_run_id;
   return info;
 }
 
@@ -166,19 +165,6 @@ double allreduce_sum_f64(double value) {
   return out;
 }
 
-void allreduce_sum_f64_inplace(std::vector<double>& values) {
-  require_active("allreduce_sum_f64_inplace");
-  if (values.empty()) {
-    return;
-  }
-  if (values.size() > static_cast<std::size_t>(0x7FFFFFFF)) {
-    throw std::runtime_error(
-        "compqsim: allreduce_sum_f64_inplace: vector exceeds MPI count limit");
-  }
-  MPI_Allreduce(MPI_IN_PLACE, values.data(), static_cast<int>(values.size()), MPI_DOUBLE,
-                MPI_SUM, MPI_COMM_WORLD);
-}
-
 double allreduce_max_f64(double value) {
   require_active("allreduce_max_f64");
   double out = value;
@@ -235,6 +221,21 @@ void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   if (size > 0) {
     MPI_Bcast(buffer.data(), static_cast<int>(size), MPI_BYTE, root, MPI_COMM_WORLD);
   }
+}
+
+void broadcast_amplitudes(std::vector<Amplitude>& amps, int root) {
+  require_active("broadcast_amplitudes");
+  std::uint64_t n = amps.size();
+  MPI_Bcast(&n, 1, MPI_UINT64_T, root, MPI_COMM_WORLD);
+  amps.resize(static_cast<std::size_t>(n));
+  const std::uint64_t bytes = n * 16;
+  if (bytes == 0) {
+    return;
+  }
+  if (bytes > 0x7FFFFFFFull) {
+    throw std::runtime_error("compqsim: broadcast_amplitudes: block exceeds MPI count limit");
+  }
+  MPI_Bcast(amps.data(), static_cast<int>(bytes), MPI_BYTE, root, MPI_COMM_WORLD);
 }
 
 std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) {

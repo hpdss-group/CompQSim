@@ -1,32 +1,11 @@
 #include "runtime/plan_digest.hpp"
 
-#include <cmath>
-#include <cstring>
+#include "runtime/fnv1a.hpp"
 
 namespace compqsim {
 namespace {
 
-struct Fnv1a {
-  std::uint64_t state = 0xCBF29CE484222325ULL;
-  void byte(std::uint8_t b) {
-    state ^= b;
-    state *= 0x100000001B3ULL;
-  }
-  void bytes(const void* data, std::size_t n) {
-    const auto* p = static_cast<const std::uint8_t*>(data);
-    for (std::size_t i = 0; i < n; ++i) byte(p[i]);
-  }
-  void u64(std::uint64_t v) { bytes(&v, sizeof(v)); }
-  void f64(double v) {
-    // 数值按规范位模式哈希:-0.0 归一为 +0.0,NaN 统一(合法配置不含 NaN)。
-    if (v == 0.0) v = 0.0;
-    if (std::isnan(v)) v = std::nan("");
-    std::uint64_t bits = 0;
-    std::memcpy(&bits, &v, sizeof(bits));
-    u64(bits);
-  }
-  void u32(std::uint32_t v) { bytes(&v, sizeof(v)); }
-};
+using detail::Fnv1a;
 
 void digest_op(Fnv1a& h, const GateOp& op) {
   h.byte(static_cast<std::uint8_t>(op.type));

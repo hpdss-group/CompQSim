@@ -32,6 +32,7 @@
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
 #include "runtime/errors.hpp"
+#include "runtime/fnv1a.hpp"
 #include "runtime/plan_digest.hpp"
 #include "runtime/result_factory.hpp"
 #include "runtime/runtime.hpp"
@@ -44,15 +45,38 @@ namespace {
   throw std::invalid_argument("compqsim: " + what);
 }
 
-// 稳定哈希(与 plan_digest 同族):物理标识字符串 → u64。仅契约构建使用
-//(if constexpr 丢弃的分支仍参与编译,保持类型检查)。
-[[maybe_unused]] std::uint64_t fnv1a(const std::string& s) {
-  std::uint64_t h = 0xCBF29CE484222325ULL;
-  for (const char c : s) {
-    h ^= static_cast<std::uint8_t>(c);
-    h *= 0x100000001B3ULL;
-  }
-  return h;
+// 打包归约(ADR 0009 统计):同类型同操作的字段一次 Allreduce。字段布局
+// 只在本函数定义(写入与读回成对相邻);RunStats 增删字段时只改这里。
+// 仅统计构建(COMPQSIM_ENABLE_PROFILING)在 simulate 集合区调用。
+[[maybe_unused]] void reduce_global_stats(RunStats& stats) {
+  std::uint64_t sums[8] = {stats.groups,
+                           stats.blocks_materialized,
+                           stats.blocks_encoded,
+                           stats.encode_calls_raw,
+                           stats.encode_calls_hipsz,
+                           stats.raw_fallbacks,
+                           stats.bytes_h2d,
+                           stats.bytes_d2h};
+  communication::allreduce_sum_u64_span(sums, 8);
+  stats.groups = sums[0];
+  stats.blocks_materialized = sums[1];
+  stats.blocks_encoded = sums[2];
+  stats.encode_calls_raw = sums[3];
+  stats.encode_calls_hipsz = sums[4];
+  stats.raw_fallbacks = sums[5];
+  stats.bytes_h2d = sums[6];
+  stats.bytes_d2h = sums[7];
+  std::uint64_t max_u64[2] = {stats.stages, stats.host_peak_transient_bytes};
+  communication::allreduce_max_u64_span(max_u64, 2);
+  stats.stages = max_u64[0];
+  stats.host_peak_transient_bytes = max_u64[1];
+  double max_f64[4] = {stats.init_wall_ms, stats.execute_wall_ms,
+                       stats.host_submit_ms, stats.device_ms};
+  communication::allreduce_max_f64_span(max_f64, 4);
+  stats.init_wall_ms = max_f64[0];
+  stats.execute_wall_ms = max_f64[1];
+  stats.host_submit_ms = max_f64[2];
+  stats.device_ms = max_f64[3];
 }
 
 }  // namespace
@@ -85,7 +109,10 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
       std::string physical_error;
       std::uint64_t physical_hash = 0;
       try {
-        physical_hash = fnv1a(device_physical_id(effective.device_id));
+        detail::Fnv1a h;
+        const std::string pid = device_physical_id(effective.device_id);
+        h.bytes(pid.data(), pid.size());
+        physical_hash = h.state;
       } catch (const std::exception& e) {
         physical_error = e.what();
       }
@@ -160,41 +187,13 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
     execute_distributed(execution_plan, state, effective, *context, exchange);
 
     // 统计(ADR 0009):仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
-    // 采集并打包归约 —— 同类型同操作的字段一次 Allreduce(整数 SUM /
-    // 整数 MAX / 浮点 MAX 共 3 次,替代逐字段 14 次);未开启时计数/时间
+    // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间
     // 保持未采集标记(不以全零冒充、不退化为本 rank 值)。误差轮次由驱动
     // 按全体一致值逐 Stage 记录,与此开关无关。stats() 事后纯本地读取。
     RunStats merged = context->stats();
     merged.performance_collected = kProfiling;
     if constexpr (kProfiling) {
-      std::uint64_t sums[8] = {merged.groups,
-                               merged.blocks_materialized,
-                               merged.blocks_encoded,
-                               merged.encode_calls_raw,
-                               merged.encode_calls_hipsz,
-                               merged.raw_fallbacks,
-                               merged.bytes_h2d,
-                               merged.bytes_d2h};
-      communication::allreduce_sum_u64_span(sums, 8);
-      merged.groups = sums[0];
-      merged.blocks_materialized = sums[1];
-      merged.blocks_encoded = sums[2];
-      merged.encode_calls_raw = sums[3];
-      merged.encode_calls_hipsz = sums[4];
-      merged.raw_fallbacks = sums[5];
-      merged.bytes_h2d = sums[6];
-      merged.bytes_d2h = sums[7];
-      std::uint64_t max_u64[2] = {merged.stages, merged.host_peak_transient_bytes};
-      communication::allreduce_max_u64_span(max_u64, 2);
-      merged.stages = max_u64[0];
-      merged.host_peak_transient_bytes = max_u64[1];
-      double max_f64[4] = {merged.init_wall_ms, merged.execute_wall_ms,
-                           merged.host_submit_ms, merged.device_ms};
-      communication::allreduce_max_f64_span(max_f64, 4);
-      merged.init_wall_ms = max_f64[0];
-      merged.execute_wall_ms = max_f64[1];
-      merged.host_submit_ms = max_f64[2];
-      merged.device_ms = max_f64[3];
+      reduce_global_stats(merged);
     }
 
     // 结果身份:会话内随每次集体 simulate 集体递增(分配本身无通信)。

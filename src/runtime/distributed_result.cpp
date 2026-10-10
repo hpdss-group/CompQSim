@@ -2,8 +2,9 @@
 // 结果拥有最终编码状态的本 rank 分片,按需解码查询;查询为文档化集体
 // 调用(各 rank 参数一致,SPMD 程序序保证配对)——
 //   norm()/z_expectation():owned 块部分和 → Allreduce → 聚合一次;
-//   amplitude(s)/probability():owner 解码,经“单一 owner 贡献 + 求和归约”
-//     取回(单块解码缓存,顺序流式时每块只归约一次);
+//   amplitude(s)/probability():owner 解码本块 → 振幅 Bcast 全体取回
+//     (位精确:不经求和算术,-0.0 等位模式与 np 无关;单块解码缓存,
+//     顺序流式时每块只广播一次);
 //   global_phase 恰乘一次(概率与 Z 期望不受相位影响,不走乘相位路径)。
 // 查询与结果生命周期不得跨 finalize_execution_session(debug 断言)。
 #include "compqsim/options.hpp"
@@ -24,6 +25,7 @@
 #include "communication/mpi_session.hpp"
 #include "compqsim/execution_session.hpp"
 #include "core/layout.hpp"
+#include "runtime/fnv1a.hpp"
 #include "state/compressed_state.hpp"
 
 namespace compqsim {
@@ -58,28 +60,16 @@ void require_session(const char* where) {
   throw std::runtime_error("compqsim: protocol: " + what);
 }
 
-struct QueryDigest {
-  std::uint64_t state = 0xCBF29CE484222325ULL;
-  void byte(std::uint8_t b) {
-    state ^= b;
-    state *= 0x100000001B3ULL;
-  }
-  void bytes(const void* data, std::size_t n) {
-    const auto* p = static_cast<const std::uint8_t*>(data);
-    for (std::size_t i = 0; i < n; ++i) byte(p[i]);
-  }
-  void u64(std::uint64_t v) { bytes(&v, sizeof(v)); }
-  void u32(std::uint32_t v) { bytes(&v, sizeof(v)); }
-};
+using detail::Fnv1a;
 
 // 校验各 rank 的查询一致(类型/run_id/参数);不一致 = 不可恢复错误。
 void verify_query_consistent(const char* tag, std::uint64_t run_id,
-                             const QueryDigest& args) {
-  QueryDigest digest;
+                             std::uint64_t args_state) {
+  Fnv1a digest;
   for (const char c : std::string(tag)) digest.byte(static_cast<std::uint8_t>(c));
   digest.byte(0);
   digest.u64(run_id);
-  digest.u64(args.state);
+  digest.u64(args_state);
   const std::uint64_t local = digest.state;
   const std::uint64_t lo = communication::allreduce_min_u64(local);
   const std::uint64_t hi = communication::allreduce_max_u64(local);
@@ -132,40 +122,27 @@ struct SimulationResult::Impl {
   Options options;  // 查询上下文延迟创建所需(device_id 已解析)
   std::uint64_t run_id = 0;
   std::unique_ptr<ExecutionContext> query_context;
-  // 单块解码缓存:同块连续查询不重复解码/归约。缓存填充为集体操作
-  //(单一 owner 贡献求和),各 rank 顺序流式时调用序一致。
+  // 单块解码缓存:同块连续查询不重复解码/广播。缓存填充为集体操作,
+  // 各 rank 顺序流式时调用序一致 —— 命中即全员命中(集体调用序保证)。
   BlockId cached_block = ~BlockId{0};
   std::vector<Amplitude> cache;
-  bool cache_valid_everywhere = false;
 
   int owner_of(BlockId id) const { return static_cast<int>(state.owner_of(id, state.shard_size())); }
 
-  // 集体取块:owner 解码贡献,其余 rank 贡献 0,向量级求和归约(实/虚
-  // 各一次 Allreduce)后全体持有该块振幅(恰一个 owner ⇒ 和 = 该块内容)。
-  // 缓存命中则零通信;顺序流式时每块只归约一次。
+  // 集体取块:owner 本地解码,振幅字节经 Bcast 全体取回 —— 位精确,
+  // 不经求和算术(-0.0 等位模式与 np 无关)。缓存命中零通信;顺序流式
+  // 时每块只广播一次。
   const std::vector<Amplitude>& block_amplitudes(BlockId id) {
-    if (cached_block == id && cache_valid_everywhere) {
+    if (cached_block == id) {
       return cache;
     }
-    const bool am_owner = state.owns(id);
-    if (am_owner) {
+    if (state.owns(id)) {
       cache = decode_block(state.read_block(id), state.layout(), options, query_context);
     } else {
-      cache.assign(state.layout().block_amplitudes(), Amplitude(0.0, 0.0));
+      cache.clear();
     }
-    const std::size_t n = cache.size();
-    std::vector<double> re(n), im(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      re[i] = cache[i].real();
-      im[i] = cache[i].imag();
-    }
-    communication::allreduce_sum_f64_inplace(re);
-    communication::allreduce_sum_f64_inplace(im);
-    for (std::size_t i = 0; i < n; ++i) {
-      cache[i] = Amplitude(re[i], im[i]);
-    }
+    communication::broadcast_amplitudes(cache, owner_of(id));
     cached_block = id;
-    cache_valid_everywhere = true;
     return cache;
   }
 };
@@ -199,9 +176,9 @@ std::complex<double> SimulationResult::amplitude(std::uint64_t index) {
   }
   require_session("amplitude");
   if constexpr (kContractChecks) {
-    QueryDigest args;
+    Fnv1a args;
     args.u64(index);
-    verify_query_consistent("amplitude", impl_->run_id, args);
+    verify_query_consistent("amplitude", impl_->run_id, args.state);
   }
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
@@ -225,12 +202,12 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
   }
   require_session("amplitudes");
   if constexpr (kContractChecks) {
-    QueryDigest args;
+    Fnv1a args;
     args.u32(static_cast<std::uint32_t>(indices.size()));
     for (const std::uint64_t index : indices) {
       args.u64(index);
     }
-    verify_query_consistent("amplitudes", impl_->run_id, args);
+    verify_query_consistent("amplitudes", impl_->run_id, args.state);
   }
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
@@ -267,9 +244,9 @@ double SimulationResult::probability(std::uint64_t index) {
   }
   require_session("probability");
   if constexpr (kContractChecks) {
-    QueryDigest args;
+    Fnv1a args;
     args.u64(index);
-    verify_query_consistent("probability", impl_->run_id, args);
+    verify_query_consistent("probability", impl_->run_id, args.state);
   }
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
@@ -291,8 +268,8 @@ double SimulationResult::norm() {
   }
   require_session("norm");
   if constexpr (kContractChecks) {
-    QueryDigest args;  // 无参数:digest 仍覆盖类型与结果身份
-    verify_query_consistent("norm", impl_->run_id, args);
+    Fnv1a args;  // 无参数:digest 仍覆盖类型与结果身份
+    verify_query_consistent("norm", impl_->run_id, args.state);
   }
   const StateLayout& layout = impl_->state.layout();
   try {
@@ -332,12 +309,12 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
     mask |= std::uint64_t{1} << q;
   }
   if constexpr (kContractChecks) {
-    QueryDigest args;
+    Fnv1a args;
     args.u32(static_cast<std::uint32_t>(qubits.size()));
     for (const std::uint32_t q : qubits) {
       args.u32(q);
     }
-    verify_query_consistent("z_expectation", impl_->run_id, args);
+    verify_query_consistent("z_expectation", impl_->run_id, args.state);
   }
   const std::uint64_t low_mask = mask & ((std::uint64_t{1} << b) - 1);
 

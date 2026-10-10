@@ -33,6 +33,23 @@ TEST_CASE("session info matches the world communicator", "[mpi][session]") {
   CHECK(compqsim::execution_session_active());
 }
 
+TEST_CASE("node topology snapshot is consistent", "[mpi][session]") {
+  const ExecutionSessionInfo info = compqsim::execution_session_info();
+  CHECK(info.node_count >= 1);
+  CHECK(info.node_id >= 0);
+  CHECK(info.node_id < info.node_count);
+  // 单节点部署(本 wrapper 腿的全部 rank 同一 SHARED 域):恒单节点。
+  if (info.local_size == info.size) {
+    CHECK(info.node_count == 1);
+    CHECK(info.node_id == 0);
+  }
+  // 拓扑发现为集合一致:node_id 的全域最小值恒 0,最大值落在界内。
+  CHECK(static_cast<int>(comm::allreduce_min_u64(
+            static_cast<std::uint64_t>(info.node_id))) == 0);
+  CHECK(static_cast<int>(comm::allreduce_max_u64(
+            static_cast<std::uint64_t>(info.node_id))) < info.node_count);
+}
+
 TEST_CASE("initialize is idempotent while active", "[mpi][session]") {
   int argc = 1;
   char arg0[] = "test";

@@ -23,7 +23,14 @@ int main(int argc, char** argv) {
   }
   compqsim::finalize_execution_session();
 
-  // 借用 finalize 后 MPI 仍可用(未被动 finalize)。
+  // 借用 finalize 后 MPI 仍可用(未被动 finalize),且调用者通信域完好:
+  // WORLD 上实际收发一次数据(root 广播),载荷不被库的资源释放破坏。
+  int payload = rank;
+  MPI_Bcast(&payload, 1, MPI_INT, 0, MPI_COMM_WORLD);
+  if (payload != 0) {
+    std::fprintf(stderr, "[rank %d] caller Bcast corrupted after library finalize\n", rank);
+    MPI_Abort(MPI_COMM_WORLD, 3);
+  }
   MPI_Barrier(MPI_COMM_WORLD);
   MPI_Finalize();
   std::printf("[rank %d] borrowed session OK\n", rank);

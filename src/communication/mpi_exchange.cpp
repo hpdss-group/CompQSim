@@ -9,6 +9,7 @@
 #include <mpi.h>
 
 #include "build_config.hpp"
+#include "communication/mpi_internal.hpp"
 #include "communication/mpi_session.hpp"
 
 namespace compqsim {
@@ -29,6 +30,7 @@ struct MpiBlockExchange::State {
   ExchangeConfig cfg;
   int rank = 0;
   int size = 1;
+  MPI_Comm comm = MPI_COMM_WORLD;  // 会话专用通信域(构造时快照)
   bool submitted = false;
   // submit 期本地校验失败原因(空 = 通过)。仅契约构建使用:正式构建的
   // 本地失败直接抛出,由 simulate() 执行区统一 Abort(ADR 0009 —— 不假设
@@ -56,9 +58,17 @@ MpiBlockExchange::MpiBlockExchange(ExchangeConfig cfg) : st_(new State) {
   const ExecutionSessionInfo info = execution_session_info();
   st_->rank = info.rank;
   st_->size = info.size;
+  st_->comm = detail::session_comm();
 }
 
-MpiBlockExchange::~MpiBlockExchange() = default;
+MpiBlockExchange::~MpiBlockExchange() {
+  // 兜底:未 wait 即销毁交换器(失败路径)时关闭交换轮,保持会话计数
+  // 平衡;协议要求正常控制流必须 submit→wait 成对。
+  if (st_ && st_->submitted) {
+    st_->submitted = false;
+    detail::note_exchange_round_closed();
+  }
+}
 
 int MpiBlockExchange::rank() const { return st_->rank; }
 int MpiBlockExchange::size() const { return st_->size; }
@@ -69,6 +79,8 @@ void MpiBlockExchange::submit(std::vector<OutboundBlocks> outbound) {
                    " submitted twice without wait()");
   }
   st_->submitted = true;
+  // 交换轮自此开启(含契约构建延迟失败路径);wait/析构关闭。
+  detail::note_exchange_round_open();
   st_->error.clear();
   st_->outbound_packets.clear();
   st_->incoming.clear();
@@ -131,7 +143,7 @@ void MpiBlockExchange::submit(std::vector<OutboundBlocks> outbound) {
   }
   std::vector<int> recv_counts(static_cast<std::size_t>(R), 0);
   MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT,
-               MPI_COMM_WORLD);
+               st_->comm);
   // 位移 = 各源/目标的起始位置(先写 [r] 再累计;写 [r+1] 会整体错位,
   // raw 块尺寸均一时重叠写入同值而侥幸掩盖,hipSZ 变长载荷即暴露)。
   std::vector<int> recv_displacements(static_cast<std::size_t>(R), 0);
@@ -149,7 +161,7 @@ void MpiBlockExchange::submit(std::vector<OutboundBlocks> outbound) {
   }
   MPI_Alltoallv(send_lengths.data(), send_counts.data(), send_displacements.data(),
                 MPI_INT, recv_lengths.data(), recv_counts.data(),
-                recv_displacements.data(), MPI_INT, MPI_COMM_WORLD);
+                recv_displacements.data(), MPI_INT, st_->comm);
 
   if constexpr (kContractChecks) {
     // 契约构建:声明长度超界遍历与接收预算检查(本地判定,延迟到就绪
@@ -204,6 +216,7 @@ std::vector<compression::CompressedBlock> MpiBlockExchange::wait() {
     throw_exchange("rank " + std::to_string(st_->rank) + " wait() without submit()");
   }
   st_->submitted = false;
+  detail::note_exchange_round_closed();  // 轮已消费:此后成败均不再占用计数
 
   if constexpr (kContractChecks) {
     // ③ 集体确认全体就绪:任一端点失败 → 全体协同抛出(本端带因,
@@ -248,7 +261,7 @@ std::vector<compression::CompressedBlock> MpiBlockExchange::wait() {
       throw_exchange("incoming packet exceeds MPI count limit");
     }
     MPI_Irecv(in.buffer.data(), static_cast<int>(in.length), MPI_BYTE, in.src, kWireTag,
-              MPI_COMM_WORLD, &requests[i]);
+              st_->comm, &requests[i]);
   }
   for (std::size_t i = 0; i < n_out; ++i) {
     auto& [dst, packet] = st_->outbound_packets[i];
@@ -256,7 +269,7 @@ std::vector<compression::CompressedBlock> MpiBlockExchange::wait() {
       throw_exchange("outgoing packet exceeds MPI count limit");
     }
     MPI_Isend(const_cast<std::byte*>(packet.data()), static_cast<int>(packet.size()),
-              MPI_BYTE, dst, kWireTag, MPI_COMM_WORLD, &requests[n_in + i]);
+              MPI_BYTE, dst, kWireTag, st_->comm, &requests[n_in + i]);
   }
   if (!requests.empty()) {
     if constexpr (kContractChecks) {

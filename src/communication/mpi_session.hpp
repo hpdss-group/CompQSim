@@ -49,5 +49,15 @@ void session_barrier();
 // 供驱动/查询使用的 run_id 分配(全体一致;会话内单调递增)。
 std::uint64_t allocate_run_id();
 
+namespace detail {
+
+// 未完成交换轮计数(供 MpiBlockExchange 记账;Loopback 无会话不参与):
+// submit 开启、wait 完成/交换器析构兜底关闭,严格成对。finalize 以
+// “计数 == 0” 为前置守卫(轻量本地守卫,两构建一致,ADR 0009 §5)。
+void note_exchange_round_open();
+void note_exchange_round_closed();
+
+}  // namespace detail
+
 }  // namespace communication
 }  // namespace compqsim

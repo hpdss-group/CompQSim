@@ -1,10 +1,14 @@
 #include "communication/mpi_session.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <mpi.h>
+
+#include "communication/mpi_internal.hpp"
 
 namespace compqsim {
 namespace {
@@ -13,29 +17,78 @@ namespace {
   throw std::invalid_argument("compqsim: " + what);
 }
 
-struct SessionState {
+// 会话状态(进程级单例;首版单会话,公共 API 内部转交本对象)。
+// comm = 库专用通信域(MPI_Comm_dup(MPI_COMM_WORLD)):库内全部通信都
+// 经过它,与调用者上下文天然隔离(tag/上下文不串扰)。local_comm 由 comm
+// 派生(SHARED 域),承载节点内身份;node_* 为节点拓扑快照(按节点代表
+// rank —— 节点内最小全局 rank —— 升序编号,不依赖主机名/IP)。
+struct ExecutionSession {
   bool initialized = false;
   bool finalized = false;
   bool owned = false;
   int rank = 0;
   int size = 1;
+  MPI_Comm comm = MPI_COMM_NULL;
   MPI_Comm local_comm = MPI_COMM_NULL;
   int local_rank = 0;
   int local_size = 1;
+  int node_id = 0;
+  int node_count = 1;
+  std::vector<int> node_of_rank;  // rank → node_id 快照(诊断/后续局部性优化)
   std::uint64_t next_run_id = 1;
+  // 未完成交换轮计数(submit 开启、wait/析构关闭):finalize 前置守卫。
+  std::uint64_t open_exchange_rounds = 0;
 };
 
-SessionState& state() {
-  static SessionState st;
+ExecutionSession& session() {
+  static ExecutionSession st;
   return st;
 }
 
 void require_active(const char* where) {
-  const SessionState& st = state();
+  const ExecutionSession& st = session();
   if (!st.initialized || st.finalized) {
     throw_invalid(std::string(where) +
                   ": execution session is not active (initialize_execution_session first)");
   }
+}
+
+// 会话建立期失败(d 类):可能单 rank 不对称,其他 rank 已进入下一次
+// 集合通信 —— 不做局部恢复(MPI_Comm_free 有集体调用要求,MPI 至多
+// init 一次),直接作业级失败。
+[[noreturn]] void abort_setup(const char* what) {
+  std::fprintf(stderr,
+               "compqsim: execution session setup failed: %s "
+               "(asymmetric per-rank failure, no local recovery, MPI_Abort 42)\n",
+               what);
+  std::fflush(stderr);
+  MPI_Abort(MPI_COMM_WORLD, 42);
+  std::abort();  // MPI_Abort 未生效时兜底
+}
+
+// 节点拓扑:节点代表 = 节点内(SHARED 域)最小全局 rank;全体 Allgather
+// 代表后按升序唯一化编号。确定性、与部署映射(块/交错)无关。
+void build_topology(ExecutionSession& st) {
+  int rep = st.rank;
+  if (MPI_Allreduce(MPI_IN_PLACE, &rep, 1, MPI_INT, MPI_MIN, st.local_comm) != MPI_SUCCESS) {
+    abort_setup("topology: node representative Allreduce failed");
+  }
+  std::vector<int> reps(static_cast<std::size_t>(st.size), 0);
+  if (MPI_Allgather(&rep, 1, MPI_INT, reps.data(), 1, MPI_INT, st.comm) != MPI_SUCCESS) {
+    abort_setup("topology: node representative Allgather failed");
+  }
+  std::vector<int> nodes = reps;
+  std::sort(nodes.begin(), nodes.end());
+  nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+  st.node_of_rank.assign(static_cast<std::size_t>(st.size), 0);
+  for (int r = 0; r < st.size; ++r) {
+    const auto it = std::lower_bound(nodes.begin(), nodes.end(),
+                                     reps[static_cast<std::size_t>(r)]);
+    st.node_of_rank[static_cast<std::size_t>(r)] =
+        static_cast<int>(it - nodes.begin());
+  }
+  st.node_count = static_cast<int>(nodes.size());
+  st.node_id = st.node_of_rank[static_cast<std::size_t>(st.rank)];
 }
 
 }  // namespace
@@ -43,7 +96,7 @@ void require_active(const char* where) {
 // ---- 公共 API(compqsim 顶层,见 include/compqsim/execution_session.hpp)----
 
 ExecutionSessionInfo initialize_execution_session(int& argc, char**& argv) {
-  SessionState& st = state();
+  ExecutionSession& st = session();
   if (st.finalized) {
     throw_invalid(
         "initialize_execution_session: session was finalized; MPI cannot be "
@@ -65,30 +118,42 @@ ExecutionSessionInfo initialize_execution_session(int& argc, char**& argv) {
   } else {
     st.owned = true;
     if (MPI_Init_thread(&argc, &argv, MPI_THREAD_SERIALIZED, &provided) != MPI_SUCCESS) {
+      // b 类:MPI 未建立,普通抛出,单例保持未初始化。
+      st.owned = false;
       throw std::runtime_error("compqsim: MPI_Init_thread failed");
     }
     if (provided < MPI_THREAD_SERIALIZED) {
+      // c 类:MPI 保证 provided 各 rank 一致 → 集体 MPI_Finalize 后一致
+      // 抛出;单例标记 finalized(MPI 至多 init 一次,不可重启)。
       MPI_Finalize();
       st.owned = false;
+      st.finalized = true;
       throw_invalid(
           "initialize_execution_session: MPI provides less than MPI_THREAD_SERIALIZED");
     }
   }
 
-  MPI_Comm_rank(MPI_COMM_WORLD, &st.rank);
-  MPI_Comm_size(MPI_COMM_WORLD, &st.size);
-  if (MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL,
+  // d 类:此后(通信域复制/节点拓扑)失败可能单 rank 不对称 → 作业级
+  // 失败,不释放、不重置单例(见 abort_setup)。
+  if (MPI_Comm_dup(MPI_COMM_WORLD, &st.comm) != MPI_SUCCESS) {
+    abort_setup("MPI_Comm_dup failed");
+  }
+  MPI_Comm_set_name(st.comm, "CompQSim");
+  MPI_Comm_rank(st.comm, &st.rank);
+  MPI_Comm_size(st.comm, &st.size);
+  if (MPI_Comm_split_type(st.comm, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL,
                           &st.local_comm) != MPI_SUCCESS) {
-    throw std::runtime_error("compqsim: MPI_Comm_split_type(SHARED) failed");
+    abort_setup("MPI_Comm_split_type(SHARED) failed");
   }
   MPI_Comm_rank(st.local_comm, &st.local_rank);
   MPI_Comm_size(st.local_comm, &st.local_size);
+  build_topology(st);
   st.initialized = true;
   return execution_session_info();
 }
 
 ExecutionSessionInfo execution_session_info() {
-  const SessionState& st = state();
+  const ExecutionSession& st = session();
   if (st.finalized) {
     throw_invalid("execution_session_info: session was finalized");
   }
@@ -100,24 +165,39 @@ ExecutionSessionInfo execution_session_info() {
   info.size = st.size;
   info.local_rank = st.local_rank;
   info.local_size = st.local_size;
+  info.node_id = st.node_id;
+  info.node_count = st.node_count;
   info.mode = st.owned ? ExecutionSessionMode::kOwned : ExecutionSessionMode::kBorrowed;
   return info;
 }
 
 bool execution_session_active() noexcept {
-  const SessionState& st = state();
+  const ExecutionSession& st = session();
   return st.initialized && !st.finalized;
 }
 
 void finalize_execution_session() {
-  SessionState& st = state();
+  ExecutionSession& st = session();
   if (!st.initialized || st.finalized) {
     return;  // no-op(未初始化)
+  }
+  // 关闭契约前置守卫(轻量本地守卫,两构建一致,ADR 0009 §5):未完成
+  // 交换轮 = 调用误用,本地抛出且不动任何会话资源;调用者可完成该轮后
+  // 重新 finalize。不插入 Barrier(Barrier 不能替代通信完成,也不建立
+  // 资源安全条件;通信资源由"各调用同步完成"的结构性质保证)。
+  if (st.open_exchange_rounds != 0) {
+    throw_invalid("finalize_execution_session: " +
+                  std::to_string(st.open_exchange_rounds) +
+                  " exchange round(s) still open (complete them before finalizing)");
   }
   // 清理本库资源(借用与拥有同);仅拥有模式调用 MPI_Finalize。
   if (st.local_comm != MPI_COMM_NULL) {
     MPI_Comm_free(&st.local_comm);
     st.local_comm = MPI_COMM_NULL;
+  }
+  if (st.comm != MPI_COMM_NULL) {
+    MPI_Comm_free(&st.comm);
+    st.comm = MPI_COMM_NULL;
   }
   st.initialized = false;
   st.finalized = true;
@@ -132,21 +212,21 @@ namespace communication {
 std::uint64_t allreduce_min_u64(std::uint64_t value) {
   require_active("allreduce_min_u64");
   std::uint64_t out = value;
-  MPI_Allreduce(&value, &out, 1, MPI_UINT64_T, MPI_MIN, MPI_COMM_WORLD);
+  MPI_Allreduce(&value, &out, 1, MPI_UINT64_T, MPI_MIN, session().comm);
   return out;
 }
 
 std::uint64_t allreduce_max_u64(std::uint64_t value) {
   require_active("allreduce_max_u64");
   std::uint64_t out = value;
-  MPI_Allreduce(&value, &out, 1, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(&value, &out, 1, MPI_UINT64_T, MPI_MAX, session().comm);
   return out;
 }
 
 std::uint64_t allreduce_sum_u64(std::uint64_t value) {
   require_active("allreduce_sum_u64");
   std::uint64_t out = value;
-  MPI_Allreduce(&value, &out, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&value, &out, 1, MPI_UINT64_T, MPI_SUM, session().comm);
   return out;
 }
 
@@ -154,21 +234,21 @@ bool allreduce_and(bool value) {
   require_active("allreduce_and");
   int in = value ? 1 : 0;
   int out = 0;
-  MPI_Allreduce(&in, &out, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+  MPI_Allreduce(&in, &out, 1, MPI_INT, MPI_LAND, session().comm);
   return out != 0;
 }
 
 double allreduce_sum_f64(double value) {
   require_active("allreduce_sum_f64");
   double out = value;
-  MPI_Allreduce(&value, &out, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&value, &out, 1, MPI_DOUBLE, MPI_SUM, session().comm);
   return out;
 }
 
 double allreduce_max_f64(double value) {
   require_active("allreduce_max_f64");
   double out = value;
-  MPI_Allreduce(&value, &out, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(&value, &out, 1, MPI_DOUBLE, MPI_MAX, session().comm);
   return out;
 }
 
@@ -192,7 +272,7 @@ void allreduce_sum_u64_span(std::uint64_t* values, std::size_t n) {
     return;
   }
   MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_sum_u64_span"),
-                MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+                MPI_UINT64_T, MPI_SUM, session().comm);
 }
 
 void allreduce_max_u64_span(std::uint64_t* values, std::size_t n) {
@@ -201,7 +281,7 @@ void allreduce_max_u64_span(std::uint64_t* values, std::size_t n) {
     return;
   }
   MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_max_u64_span"),
-                MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+                MPI_UINT64_T, MPI_MAX, session().comm);
 }
 
 void allreduce_max_f64_span(double* values, std::size_t n) {
@@ -210,23 +290,23 @@ void allreduce_max_f64_span(double* values, std::size_t n) {
     return;
   }
   MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_max_f64_span"),
-                MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+                MPI_DOUBLE, MPI_MAX, session().comm);
 }
 
 void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   require_active("broadcast_bytes");
   std::int64_t size = static_cast<std::int64_t>(buffer.size());
-  MPI_Bcast(&size, 1, MPI_INT64_T, root, MPI_COMM_WORLD);
+  MPI_Bcast(&size, 1, MPI_INT64_T, root, session().comm);
   buffer.resize(static_cast<std::size_t>(size));
   if (size > 0) {
-    MPI_Bcast(buffer.data(), static_cast<int>(size), MPI_BYTE, root, MPI_COMM_WORLD);
+    MPI_Bcast(buffer.data(), static_cast<int>(size), MPI_BYTE, root, session().comm);
   }
 }
 
 void broadcast_amplitudes(std::vector<Amplitude>& amps, int root) {
   require_active("broadcast_amplitudes");
   std::uint64_t n = amps.size();
-  MPI_Bcast(&n, 1, MPI_UINT64_T, root, MPI_COMM_WORLD);
+  MPI_Bcast(&n, 1, MPI_UINT64_T, root, session().comm);
   amps.resize(static_cast<std::size_t>(n));
   const std::uint64_t bytes = n * 16;
   if (bytes == 0) {
@@ -235,16 +315,16 @@ void broadcast_amplitudes(std::vector<Amplitude>& amps, int root) {
   if (bytes > 0x7FFFFFFFull) {
     throw std::runtime_error("compqsim: broadcast_amplitudes: block exceeds MPI count limit");
   }
-  MPI_Bcast(amps.data(), static_cast<int>(bytes), MPI_BYTE, root, MPI_COMM_WORLD);
+  MPI_Bcast(amps.data(), static_cast<int>(bytes), MPI_BYTE, root, session().comm);
 }
 
 std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) {
   require_active("gather_bytes_root");
   const int root = 0;
   const std::int64_t my_bytes = static_cast<std::int64_t>(sendbuf.size());
-  std::vector<std::int64_t> counts64(static_cast<std::size_t>(state().size));
+  std::vector<std::int64_t> counts64(static_cast<std::size_t>(session().size));
   MPI_Allgather(&my_bytes, 1, MPI_INT64_T, counts64.data(), 1, MPI_INT64_T,
-                MPI_COMM_WORLD);
+                session().comm);
   std::vector<int> counts(counts64.size());
   std::vector<int> displacements(counts64.size(), 0);
   std::int64_t total = 0;
@@ -258,28 +338,27 @@ std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) 
     total += counts64[i];
   }
   if (total > 0x7FFFFFFF) {
-    throw std::runtime_error(
-        "compqsim: gather_bytes_root: total bytes exceed MPI count limit");
+    throw std::runtime_error("compqsim: gather_bytes_root: total bytes exceed MPI count limit");
   }
   std::vector<std::byte> gathered;
-  if (state().rank == root && total > 0) {
+  if (session().rank == root && total > 0) {
     gathered.resize(static_cast<std::size_t>(total));
   }
   MPI_Gatherv(const_cast<std::byte*>(sendbuf.data()),
               static_cast<int>(sendbuf.size()), MPI_BYTE,
               gathered.empty() ? nullptr : gathered.data(), counts.data(),
-              displacements.data(), MPI_BYTE, root, MPI_COMM_WORLD);
+              displacements.data(), MPI_BYTE, root, session().comm);
   return gathered;
 }
 
 void session_barrier() {
   require_active("session_barrier");
-  MPI_Barrier(MPI_COMM_WORLD);
+  MPI_Barrier(session().comm);
 }
 
 std::vector<std::uint64_t> local_allgather_u64(std::uint64_t value) {
   require_active("local_allgather_u64");
-  const SessionState& st = state();
+  const ExecutionSession& st = session();
   const std::size_t n = static_cast<std::size_t>(st.local_size);
   std::vector<std::uint64_t> all(n, 0);
   MPI_Allgather(&value, 1, MPI_UINT64_T, all.data(), 1, MPI_UINT64_T, st.local_comm);
@@ -288,19 +367,41 @@ std::vector<std::uint64_t> local_allgather_u64(std::uint64_t value) {
 
 void session_abort(int code) {
   std::fprintf(stderr, "[rank %d] compqsim: unrecoverable distributed error, MPI_Abort(%d)\n",
-               state().rank, code);
+               session().rank, code);
   std::fflush(stderr);
-  MPI_Abort(MPI_COMM_WORLD, code);
+  MPI_Abort(session().comm != MPI_COMM_NULL ? session().comm : MPI_COMM_WORLD, code);
   std::abort();  // MPI_Abort 未生效时兜底
 }
 
 std::uint64_t allocate_run_id() {
   require_active("allocate_run_id");
-  SessionState& st = state();
+  ExecutionSession& st = session();
   const std::uint64_t id = st.next_run_id;
   ++st.next_run_id;  // SPMD 集体调用 → 各 rank 一致递增
   return id;
 }
+
+namespace detail {
+
+MPI_Comm session_comm() {
+  require_active("session_comm");
+  return session().comm;
+}
+
+void note_exchange_round_open() {
+  require_active("note_exchange_round_open");
+  ++session().open_exchange_rounds;
+}
+
+void note_exchange_round_closed() {
+  // 关闭与开启严格成对(submit 开启,wait/析构关闭);失衡即内部缺陷。
+  if (session().open_exchange_rounds == 0) {
+    throw_invalid("note_exchange_round_closed: exchange round accounting underflow");
+  }
+  --session().open_exchange_rounds;
+}
+
+}  // namespace detail
 
 }  // namespace communication
 }  // namespace compqsim

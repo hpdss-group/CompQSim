@@ -316,6 +316,13 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME mpi_borrowed_session_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_mpi_borrowed_tests>)
+    # finalize 前置守卫:未完成交换轮 → 抛错且会话可恢复(np=1)。
+    add_executable(compqsim_mpi_open_round_tests tests/mpi/finalize_open_round_tests.cpp)
+    target_link_libraries(compqsim_mpi_open_round_tests
+      PRIVATE compqsim_dist compqsim_build_config)
+    add_test(NAME mpi_finalize_open_round_tests
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
+              $<TARGET_FILE:compqsim_mpi_open_round_tests>)
 
     # 可检测故障注入(np=2;位翻转静默损坏不在 v1 声称范围)。契约类
     # 场景随解码检查门控 —— 仅契约构建注册为 ctest(ADR 0009;完整

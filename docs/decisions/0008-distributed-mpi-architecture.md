@@ -29,6 +29,18 @@ SPMD:每个 rank 一个进程、一张卡、自己的压缩态分片与设备上
 - 拥有模式 finalize 后再初始化/使用 = 抛错(MPI 不支持 finalize 后重启)。
 - 未初始化会话调用 `simulate()` 抛 `std::invalid_argument`。
 
+[2026-10-10 多节点基线修订]:会话内部对象化为 `ExecutionSession`(进程级
+单例,首版单会话),并新增:①**库专用通信域** `MPI_Comm_dup(MPI_COMM_WORLD)`
+—— 库内全部通信(交换/归约/广播/Abort)仅经它,与调用者上下文隔离,
+`ExecutionSessionInfo` 增加 `node_id`/`node_count`;②**节点拓扑快照**:
+节点代表 = SHARED 域内最小全局 rank,Allgather 代表后升序编号,不依赖
+主机名/IP(克隆镜像 machine-id 相同);③**初始化失败分类**:MPI 启动前/
+`MPI_Init_thread` 自身失败普通抛出;线程级别不足(provided 各 rank 一致)
+集体 Finalize 后抛出并标记不可重启;通信域复制/拓扑失败可能单 rank 不对
+称 → 作业级 `MPI_Abort(42)`,不做局部恢复(`MPI_Comm_free` 有集体调用
+要求);④**finalize 前置守卫**:未完成交换轮计数 != 0 时抛
+`std::invalid_argument`(会话保持活跃),关闭无额外 Barrier。
+
 `simulate(circuit, options)` 签名保留,旧单进程实现**完全删除**;语义改为
 SPMD 集体调用(所有 rank 以相同参数调用)。实现位于 `compqsim_dist` 目标
 (链接期与 CPU 无 MPI stub 互斥,沿用 stub/hip 强符号工厂先例)。

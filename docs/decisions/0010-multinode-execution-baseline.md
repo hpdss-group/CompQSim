@@ -117,6 +117,7 @@ moved-from --> 无资源;重复 complete = std::invalid_argument
 - **已验收环境事实**:四节点 × 8 DCU(BW1000/gfx936)、OpenMPI 5.0.3
   全网一致、/opt/dtk-26.04 一致;重构前双节点 np=2 与 2×8=16 的
   compqsim_dist_tests 即全绿(执行模型无需"多节点专用"改动)。
+- **[2026-10-11 增]网络环境唯一真实源**:`scripts/cluster.env`(环境数据:启动端点/hostfile/探测目标与兜底(`*_EXPLICIT` > 探测 > `*_FALLBACK`)/NUMA 表)+ `scripts/env.sh`(节点级探测与固定调优,`source scripts/env.sh` 即用;改编自 /workspace/env/env/env.sh,按"环境数据/固定策略"分离,注释块一并迁移;上游文件保持原样独立服务 Megatron 工作流)+ `scripts/launch_with_binding.sh`(每进程 NUMA 绑定)。消费脚本(run_mpi.sh/run_dist_multinode.sh/deploy_multinode.sh)统一 source env.sh 取端点(hostfile 参数缺省化);run_mpi.sh 仅跨节点 source(单节点环境与历史一致),并把 env.sh 引入的运行时变量(HSA_FORCE_FINE_GRAIN_PCIE/OMP_NUM_THREADS)经 -x 对齐到远端 rank;既无环境覆盖又无配置时显式报错。环境值以 cluster.env 为准。
 
 ### 6. 性能对照口径
 

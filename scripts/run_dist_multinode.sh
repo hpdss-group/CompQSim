@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # 多节点验收(只核查、运行、收集证据;不部署 —— 部署是独立步骤,见
 # scripts/deploy_multinode.sh)。用法:
-#   scripts/run_dist_multinode.sh <hostfile> [release-build] [debug-build]
-# hostfile 条目形如 "10.18.133.80 slots=8"(IP + slots,不含端口;SSH 端口
-# 经 COMPQSIM_MPI_SSH_AGENT 传给 PRRTE,默认 ssh -p 2282)。
+#   scripts/run_dist_multinode.sh [hostfile] [release-build] [debug-build]
+# hostfile 条目形如 "10.18.133.80 slots=8"(IP + slots,不含端口);缺省
+# hostfile 与 SSH 端点均取自 scripts/cluster.env 唯一真实源(端口经
+# COMPQSIM_MPI_SSH_AGENT 传给 PRRTE)。
 # 每腿输出 PASS/FAIL/NOT_RUN(原因);绝不静默缩小矩阵 —— 资源不足的
 # 目标规模记 NOT_RUN,不冒充全绿。任何 FAIL → 总体非零退出。
 # 网络/环境事实(ADR 0010):跨节点数据面走默认 UCX(pml ob1 在本系统
 # 跨节点 MPI_Init 挂起);节点间共享 NFS(/workspace 同一导出);节点
-# 入口 10.18.133.8x:2282 免密。
+# 入口/端口见 scripts/cluster.env。
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-hostfile="${1:?usage: run_dist_multinode.sh <hostfile> [release-build] [debug-build]}"
+# 网络端点唯一真实源入口(数据在其 source 的 cluster.env)
+. "$root/scripts/env.sh" || { echo "run_dist_multinode: 无法 source scripts/env.sh(唯一真实源)" >&2; exit 2; }
+hostfile="${1:-${COMPQSIM_HOSTFILE:-}}"
+[[ -n "$hostfile" ]] || { echo "usage: run_dist_multinode.sh [hostfile] [release-build] [debug-build](缺省 hostfile 取 cluster.env 的 COMPQSIM_HOSTFILE)" >&2; exit 2; }
 rel_build="${2:-$root/build/dtk-hip-release}"
 debug_build="${3:-$root/build/dtk-hip-debug}"
-ssh_agent="${COMPQSIM_MPI_SSH_AGENT:-ssh -p 2282 -o StrictHostKeyChecking=no}"
+ssh_agent="${COMPQSIM_MPI_SSH_AGENT:-ssh -p ${COMPQSIM_SSH_PORT:-} ${COMPQSIM_SSH_OPTS:-}}"
+[[ "$ssh_agent" != "ssh -p  " ]] || { echo "run_dist_multinode: SSH 端点缺失(source scripts/env.sh 或设 COMPQSIM_MPI_SSH_AGENT)" >&2; exit 2; }
 run_mpi="$root/tests/mpi/run_mpi.sh"
 logdir="$(mktemp -d /tmp/compqsim-multinode.XXXXXX)"
 verdicts="$logdir/verdicts.txt"
@@ -51,8 +56,8 @@ verdict() {  # verdict <LEG> <PASS|FAIL|NOT_RUN> <detail>
 }
 failed=0
 
-remote() {  # remote <host> <cmd...>
-  timeout 20 ssh -p 2282 -o BatchMode=yes -o StrictHostKeyChecking=no "root@$1" "${@:2}" 2>/dev/null
+remote() {  # remote <host> <cmd...>(端点取自 cluster.env 唯一真实源)
+  timeout 20 ssh -p "${COMPQSIM_SSH_PORT}" ${COMPQSIM_SSH_OPTS} "${COMPQSIM_SSH_USER}@$1" "${@:2}" 2>/dev/null
 }
 
 leftovers_on() {  # leftovers_on <host> <pattern> → 输出残留进程数

@@ -156,6 +156,9 @@ scripts/run_dist_multinode.sh <hostfile>  # 多节点验收(ADR 0010;只核查/�
 
 ## 多节点运行(ADR 0010)
 
+- **网络环境唯一真实源**:多节点工作前 `source scripts/env.sh`(环境数据在
+  `scripts/cluster.env`,换环境只改该文件;每进程 NUMA 绑定用
+  `scripts/launch_with_binding.sh`)。
 - **集群**:4 节点 dcu0–dcu3,入口 `10.18.133.8x:2282`(root 免密);
   8 DCU/节点;/workspace 为同一 NFS 导出(二进制同路径,无需部署)。
   hostfile 条目形如 `10.18.133.80 slots=8`(IP + slots,不含端口)。

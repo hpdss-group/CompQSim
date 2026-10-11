@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <stdexcept>
 #include <vector>
 
@@ -31,6 +32,10 @@ cf::CompressedBlock make_block(std::uint64_t id, std::byte fill, std::uint32_t l
   return block;
 }
 
+// 发送意图的块存储:deque 保证跨 push 的指针稳定(发送意图持非拥有
+// 指针,须存活至 begin() 返回)。
+using BlockStore = std::deque<cf::CompressedBlock>;
+
 ExchangeConfig permissive_config() {
   ExchangeConfig cfg;
   cfg.message_bound = 0;   // 不限(用例自行收紧)
@@ -46,12 +51,14 @@ TEST_CASE("all-to-all exchange preserves ids and payloads", "[mpi][exchange]") {
   const int me = ex.rank();
 
   // 每 rank 向每个目标发 1 块:id = me*R + dst,payload 首字节 = me。
+  BlockStore store;
   std::vector<OutboundBlocks> outbound;
   for (int dst = 0; dst < R; ++dst) {
     OutboundBlocks out;
     out.dst = dst;
-    out.blocks.push_back(make_block(static_cast<std::uint64_t>(me) * R + dst,
-                                    std::byte{static_cast<std::uint8_t>(me)}, 64));
+    store.push_back(make_block(static_cast<std::uint64_t>(me) * R + dst,
+                               std::byte{static_cast<std::uint8_t>(me)}, 64));
+    out.blocks.push_back(&store.back());
     outbound.push_back(std::move(out));
   }
   std::vector<cf::CompressedBlock> received = ex.begin(std::move(outbound)).complete();
@@ -74,11 +81,13 @@ TEST_CASE("aggregation splits by blocks-per-message and keeps order", "[mpi][exc
 
   // 全部发给 rank (me+1)%R:id 递增,payload 首字节随 id 变化。
   const int dst = (ex.rank() + 1) % ex.size();
+  BlockStore store;
   std::vector<OutboundBlocks> outbound;
   OutboundBlocks out;
   out.dst = dst;
   for (std::uint64_t i = 0; i < 5; ++i) {
-    out.blocks.push_back(make_block(100 + i, std::byte{static_cast<std::uint8_t>(i)}, 32));
+    store.push_back(make_block(100 + i, std::byte{static_cast<std::uint8_t>(i)}, 32));
+    out.blocks.push_back(&store.back());
   }
   outbound.push_back(std::move(out));
   std::vector<cf::CompressedBlock> received = ex.begin(std::move(outbound)).complete();
@@ -99,10 +108,11 @@ TEST_CASE("empty and self-only submissions complete", "[mpi][exchange]") {
   }
   SECTION("self-only delivery in singleton runs the fast path") {
     if (ex.size() == 1) {
+      cf::CompressedBlock block = make_block(7, std::byte{0x5A}, 48);
       std::vector<OutboundBlocks> outbound;
       OutboundBlocks out;
       out.dst = 0;
-      out.blocks.push_back(make_block(7, std::byte{0x5A}, 48));
+      out.blocks.push_back(&block);
       outbound.push_back(std::move(out));
       std::vector<cf::CompressedBlock> received = ex.begin(std::move(outbound)).complete();
       REQUIRE(received.size() == 1);
@@ -114,10 +124,11 @@ TEST_CASE("empty and self-only submissions complete", "[mpi][exchange]") {
 
 TEST_CASE("operation lifecycle: single slot, repeat, move, abandon", "[mpi][exchange]") {
   MpiBlockExchange ex(permissive_config());
+  cf::CompressedBlock block = make_block(1, std::byte{1}, 16);
   std::vector<OutboundBlocks> outbound;
   OutboundBlocks out;
   out.dst = ex.rank() % ex.size();
-  out.blocks.push_back(make_block(1, std::byte{1}, 16));
+  out.blocks.push_back(&block);
   outbound.push_back(std::move(out));
 
   ExchangeOperation op = ex.begin(std::move(outbound));
@@ -141,6 +152,33 @@ TEST_CASE("operation lifecycle: single slot, repeat, move, abandon", "[mpi][exch
   REQUIRE_THROWS_AS(ex.begin({}), std::runtime_error);
 }
 
+TEST_CASE("begin snapshots outbound blocks; caller storage is free after begin",
+          "[mpi][exchange]") {
+  // 发送意图持非拥有指针的生命周期契约(零拷贝发送的根据):begin()
+  // 在返回前完成打包,此后源块可修改/释放,交换内容不受影响。这防止
+  // 未来实现退化为"延迟读调用者存储"(会破坏 MPI 发送缓冲有效性)。
+  MpiBlockExchange ex(permissive_config());
+  const int dst = (ex.rank() + 1) % ex.size();  // R==1 时走自发 fast path
+
+  cf::CompressedBlock block = make_block(11, std::byte{0x11}, 64);
+  std::vector<OutboundBlocks> outbound;
+  OutboundBlocks out;
+  out.dst = dst;
+  out.blocks.push_back(&block);
+  outbound.push_back(std::move(out));
+
+  ExchangeOperation op = ex.begin(std::move(outbound));
+  block.payload.assign(64, std::byte{0xEE});  // begin 后改写源载荷
+  block.meta.payload_len = 0;                 // 及元数据
+  std::vector<cf::CompressedBlock> received = op.complete();
+
+  REQUIRE(received.size() == 1);
+  CHECK(received[0].id == 11);
+  CHECK(received[0].meta.payload_len == 64);
+  REQUIRE(received[0].payload.size() == 64);
+  CHECK(received[0].payload.front() == std::byte{0x11});
+}
+
 // 契约负例(ADR 0009):接收预算与消息超界的检查(及就绪确认协同失败)
 // 仅存在于契约检查构建;与被测行为同一步门控。
 #if COMPQSIM_CONTRACT_CHECKS
@@ -151,12 +189,15 @@ TEST_CASE("receive budget shortfall fails the readiness barrier on all ranks",
   cfg.receive_budget = 64;
   MpiBlockExchange ex(cfg);
 
+  BlockStore store;
   std::vector<OutboundBlocks> outbound;
   for (int dst = 0; dst < ex.size(); ++dst) {
     OutboundBlocks out;
     out.dst = dst;
-    out.blocks.push_back(make_block(1, std::byte{1}, 64));
-    out.blocks.push_back(make_block(2, std::byte{2}, 64));
+    store.push_back(make_block(1, std::byte{1}, 64));
+    out.blocks.push_back(&store.back());
+    store.push_back(make_block(2, std::byte{2}, 64));
+    out.blocks.push_back(&store.back());
     outbound.push_back(std::move(out));
   }
   // 集体确认:所有 rank 协同抛出(不留未匹配请求);可清理失败 →
@@ -173,14 +214,12 @@ TEST_CASE("oversized declared packet fails readiness on all ranks", "[mpi][excha
 
   // 仅一个 rank(最高号)发超界包;其余发合规小包。所有 rank 的
   // complete 都必须在就绪确认点协同失败。
+  cf::CompressedBlock block = ex.rank() == R - 1 ? make_block(9, std::byte{9}, 256)
+                                                : make_block(9, std::byte{9}, 32);
   std::vector<OutboundBlocks> outbound;
   OutboundBlocks out;
   out.dst = 0;
-  if (ex.rank() == R - 1) {
-    out.blocks.push_back(make_block(9, std::byte{9}, 256));
-  } else {
-    out.blocks.push_back(make_block(9, std::byte{9}, 32));
-  }
+  out.blocks.push_back(&block);
   outbound.push_back(std::move(out));
   // R==1 时唯一 rank 即最高号 rank,同样发超界包 → 同样在就绪确认失败。
   REQUIRE_THROWS_AS(ex.begin(std::move(outbound)).complete(), std::runtime_error);

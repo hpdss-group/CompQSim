@@ -194,8 +194,12 @@ TEST_CASE("hipsz streaming init never materializes a dense host state", "[runtim
   const auto storage = state.storage_statistics();
   INFO("payload=" << storage.payload_bytes << " peak=" << storage.peak_transient_bytes
                   << " dense=" << dense_bytes);
-  // 峰值 = 持久载荷 + 单块暂存,远小于全稠密态。
+  // 峰值 = 持久载荷 + 单块暂存,远小于全稠密态。峰值为统计字段:仅契约/
+  // 统计构建维护(正式构建恒 0,断言只在维护它的构建中有意义)。
+#if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
   CHECK(storage.peak_transient_bytes < dense_bytes / 2);
+#endif
+  CHECK(storage.payload_bytes < dense_bytes);
   CHECK(context->stats().init_wall_ms >= 0.0);
 }
 

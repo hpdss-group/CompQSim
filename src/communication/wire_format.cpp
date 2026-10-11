@@ -149,7 +149,7 @@ std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
 }
 
 std::vector<std::byte> encode_message(
-    MessageType type, const std::vector<compression::CompressedBlock>& blocks) {
+    MessageType type, const std::vector<const compression::CompressedBlock*>& blocks) {
   if (blocks.empty()) {
     return {};
   }
@@ -165,8 +165,8 @@ std::vector<std::byte> encode_message(
   put_u16(out, static_cast<std::uint16_t>(blocks.size()));
   const std::size_t payload_len_pos = out.size();
   put_u32(out, 0);  // 占位,信封写完后回填
-  for (const compression::CompressedBlock& block : blocks) {
-    write_envelope(out, block);
+  for (const compression::CompressedBlock* block : blocks) {
+    write_envelope(out, *block);
   }
   const std::uint32_t payload_len =
       static_cast<std::uint32_t>(out.size() - kMessageHeaderSize);
@@ -255,34 +255,37 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
 }
 
 std::vector<std::vector<std::byte>> pack_blocks(
-    const std::vector<compression::CompressedBlock>& blocks, const PackingConfig& cfg) {
+    const std::vector<const compression::CompressedBlock*>& blocks, const PackingConfig& cfg) {
   std::vector<std::vector<std::byte>> packets;
-  std::vector<compression::CompressedBlock> batch;
+  std::vector<const compression::CompressedBlock*> batch;
   const auto flush = [&]() {
     if (!batch.empty()) {
       packets.push_back(encode_message(MessageType::kBlockBatch, batch));
       batch.clear();
     }
   };
-  for (const compression::CompressedBlock& block : blocks) {
-    const std::uint64_t incremental = envelope_header_size(block.meta) +
-                                      block.meta.payload_len + kMessageHeaderSize;
+  for (const compression::CompressedBlock* block : blocks) {
+    const std::uint64_t incremental =
+        envelope_header_size(block->meta) + block->meta.payload_len + kMessageHeaderSize;
     if (incremental > cfg.max_message_bytes) {
       // 单块超阈值:独立成包,允许超 B(kBlockSingle)。
       flush();
       packets.push_back(encode_message(
-          MessageType::kBlockSingle, std::vector<compression::CompressedBlock>{block}));
+          MessageType::kBlockSingle,
+          std::vector<const compression::CompressedBlock*>{block}));
       continue;
     }
     const std::uint64_t current = batch.empty() ? 0 : [&] {
       // 当前批已含消息头与全部信封;精确累计避免重复计算头开销。
       std::uint64_t bytes = kMessageHeaderSize;
-      for (const auto& b : batch) bytes += envelope_header_size(b.meta) + b.meta.payload_len;
+      for (const compression::CompressedBlock* b : batch) {
+        bytes += envelope_header_size(b->meta) + b->meta.payload_len;
+      }
       return bytes;
     }();
     if (!batch.empty() &&
         (batch.size() >= cfg.max_blocks_per_message ||
-         current + envelope_header_size(block.meta) + block.meta.payload_len >
+         current + envelope_header_size(block->meta) + block->meta.payload_len >
              cfg.max_message_bytes)) {
       flush();
     }

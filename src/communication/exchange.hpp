@@ -47,10 +47,14 @@
 namespace compqsim {
 namespace communication {
 
-// 发送意图:目标端点 + 逻辑块(未打包;顺序保持)。
+// 发送意图:目标端点 + 逻辑块的非拥有指针(未打包;顺序保持)。指针
+// 仅须在 begin() 返回前有效且不被修改:begin 在返回前完成打包(载荷
+// 拷入操作对象所有的线格式消息),此后发送缓冲与调用者存储无别名,
+// 调用者可立即复用/修改/释放源块。发送侧因此无载荷拷贝(唯一拷贝是
+// 打包时的线格式成帧)。
 struct OutboundBlocks {
   int dst = 0;
-  std::vector<compression::CompressedBlock> blocks;
+  std::vector<const compression::CompressedBlock*> blocks;
 };
 
 // 交换配置(纯性能参数,不进计划指纹):打包阈值 + 校验上界与预算。

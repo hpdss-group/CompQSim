@@ -86,6 +86,29 @@ TEST_CASE("compressed state insert/replace/read", "[state]") {
   CHECK_THROWS_AS(state.read_block(4), std::invalid_argument);
 }
 
+TEST_CASE("replace_block rejects blocks owned by another shard", "[state]") {
+  // 归属错误的唯一拦截点(容器不变式;驱动层不再重复检查):非 owned
+  // id 的 local_index 是合法下标,无守卫将静默覆盖他块槽位。
+  const StateLayout layout(3, 1);  // 4 blocks
+  CompressedState state(layout, 0, 2);
+  cf::CompressedBlock mine;
+  mine.id = 0;  // owner = 0 mod 2
+  mine.meta.payload_len = 32;
+  mine.payload.assign(32, std::byte{0});
+  state.replace_block(std::move(mine));
+
+  cf::CompressedBlock foreign;
+  foreign.id = 1;  // owner = 1:非本分片
+  foreign.meta.payload_len = 32;
+  foreign.payload.assign(32, std::byte{0});
+  CHECK_THROWS_AS(state.replace_block(std::move(foreign)), std::invalid_argument);
+  CHECK(state.storage_statistics().block_count == 1);  // 未被污染
+  CHECK(state.read_block(0).payload.front() == std::byte{0});
+}
+
+// 峰值统计仅契约/统计构建维护(正式构建不执行任何峰值计算,ADR 0009
+// §7);与容器内的门控条件保持同一步。
+#if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
 TEST_CASE("storage statistics track transient peak", "[state]") {
   const StateLayout layout(3, 1);  // 4 blocks
   CompressedState state(layout);
@@ -106,3 +129,4 @@ TEST_CASE("storage statistics track transient peak", "[state]") {
   state.note_transient(64);
   CHECK(state.storage_statistics().peak_transient_bytes == 192);
 }
+#endif  // COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING

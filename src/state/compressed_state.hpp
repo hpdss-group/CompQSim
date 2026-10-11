@@ -23,7 +23,7 @@ struct StorageStats {
   std::uint64_t block_count = 0;           // 已插入块数(本 rank 持有)
   std::uint64_t payload_bytes = 0;         // 有效载荷字节(本 rank)
   std::uint64_t reserved_bytes = 0;        // 容器保留容量估计(字节)
-  std::uint64_t peak_transient_bytes = 0;  // 提交期新旧载荷共存峰值
+  std::uint64_t peak_transient_bytes = 0;  // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0)
 };
 
 class CompressedState {
@@ -59,7 +59,8 @@ class CompressedState {
   // < size(原地替换,写回提交)。
   void replace_block(compression::CompressedBlock&& block);
 
-  // 记录当前组待提交新载荷字节数(提交期新旧共存入峰值统计)。
+  // 记录当前组待提交新载荷字节数(提交期新旧共存入峰值统计;仅契约/
+  // 统计构建调用 —— 正式构建不维护峰值,ADR 0009 §7)。
   void note_transient(std::uint64_t pending_bytes);
 
   StorageStats storage_statistics() const;

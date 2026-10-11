@@ -40,6 +40,16 @@ cf::CompressedBlock hipsz_block(std::uint64_t id, double eb, std::uint32_t len) 
   return block;
 }
 
+// 指针视图(存储由调用点持有;encode/pack 仅在调用内解引用)。
+std::vector<const cf::CompressedBlock*> ptrs_of(const std::vector<cf::CompressedBlock>& bs) {
+  std::vector<const cf::CompressedBlock*> out;
+  out.reserve(bs.size());
+  for (const cf::CompressedBlock& b : bs) {
+    out.push_back(&b);
+  }
+  return out;
+}
+
 }  // namespace
 
 TEST_CASE("codec registry round-trips and rejects unknown", "[wire]") {
@@ -84,7 +94,8 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   blocks.push_back(hipsz_block(7, 1e-6, 48));
   blocks.push_back(raw_block(0xFFFFFFFFFFFFFFFFULL, std::byte{0xB}, 16));
 
-  const std::vector<std::byte> bytes = comm::encode_message(MessageType::kBlockBatch, blocks);
+  const std::vector<std::byte> bytes =
+      comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
   REQUIRE(!bytes.empty());
   std::vector<cf::CompressedBlock> decoded = comm::decode_message(bytes.data(), bytes.size());
 
@@ -111,7 +122,8 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
 
 TEST_CASE("malformed messages are rejected", "[wire]") {
   const std::vector<cf::CompressedBlock> blocks = {raw_block(3, std::byte{1}, 32)};
-  std::vector<std::byte> bytes = comm::encode_message(MessageType::kBlockBatch, blocks);
+  std::vector<std::byte> bytes =
+      comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
   REQUIRE(bytes.size() == 13 + 19 + 32);
 
   // 截断:Reader::need 为保留的轻量守卫(越界读防线),两构建都拒绝。
@@ -177,7 +189,7 @@ TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
   for (int i = 0; i < 5; ++i) {
     blocks.push_back(raw_block(static_cast<std::uint64_t>(i), std::byte{1}, 40));
   }
-  std::vector<std::vector<std::byte>> packets = comm::pack_blocks(blocks, cfg);
+  std::vector<std::vector<std::byte>> packets = comm::pack_blocks(ptrs_of(blocks), cfg);
   // 5 块、每包至多 2 块 → 3 包;逐包可解且保序。
   REQUIRE(packets.size() == 3);
   std::vector<std::uint64_t> ids;
@@ -202,7 +214,7 @@ TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
   mixed.push_back(raw_block(0, std::byte{1}, 16));
   mixed.push_back(raw_block(1, std::byte{2}, 256));  // 13+19+256=288 > 80
   mixed.push_back(raw_block(2, std::byte{3}, 16));
-  std::vector<std::vector<std::byte>> split = comm::pack_blocks(mixed, tight);
+  std::vector<std::vector<std::byte>> split = comm::pack_blocks(ptrs_of(mixed), tight);
   REQUIRE(split.size() == 3);
   CHECK(split[0].size() == 13 + 19 + 16);
   CHECK(static_cast<std::uint8_t>(split[0][6]) ==

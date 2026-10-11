@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
   block.meta.amplitude_count = 1;
   block.meta.payload_len = 16;
   block.payload.assign(16, std::byte{static_cast<std::uint8_t>(0x40 + rank)});
-  out.blocks.push_back(std::move(block));
+  out.blocks.push_back(&block);
   outbound.push_back(std::move(out));
   auto received = exchange.begin(std::move(outbound)).complete();
 

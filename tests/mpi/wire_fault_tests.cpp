@@ -61,8 +61,9 @@ int main(int argc, char** argv) {
   const std::string scenario = argc > 1 ? argv[1] : "all";
   bool ok = true;
 
+  const cf::CompressedBlock sample = sample_block(7);
   const std::vector<std::byte> good =
-      comm::encode_message(comm::MessageType::kBlockBatch, {sample_block(7)});
+      comm::encode_message(comm::MessageType::kBlockBatch, {&sample});
   if (good.size() != 13 + 19 + 64) {
     std::fprintf(stderr, "[rank %d] fault: unexpected sample size %zu\n", info.rank,
                  good.size());

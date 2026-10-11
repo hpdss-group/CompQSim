@@ -5,6 +5,8 @@
 #include <string>
 #include <utility>
 
+#include "build_config.hpp"
+
 namespace compqsim {
 namespace {
 
@@ -79,7 +81,10 @@ void CompressedState::replace_block(compression::CompressedBlock&& block) {
                   std::to_string(local) + ") skips insertion position " +
                   std::to_string(blocks_.size()));
   }
-  peak_transient_bytes_ = std::max(peak_transient_bytes_, payload_bytes_);
+  // 峰值为统计字段(消费者仅统计构建,ADR 0009 §7):正式构建不维护。
+  if constexpr (kContractChecks || kProfiling) {
+    peak_transient_bytes_ = std::max(peak_transient_bytes_, payload_bytes_);
+  }
 }
 
 void CompressedState::note_transient(std::uint64_t pending_bytes) {

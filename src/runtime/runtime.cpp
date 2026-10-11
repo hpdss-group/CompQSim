@@ -106,7 +106,9 @@ void initialize_state(CompressedState& state, const Options& options,
     if (meta.payload_len != len) {
       throw_invalid("initialization: encoded length mismatch");
     }
-    state.note_transient(len);
+    if constexpr (kContractChecks || kProfiling) {
+      state.note_transient(len);  // 初始化期暂存峰值:仅契约/统计构建维护
+    }
     state.replace_block(std::move(block));
   }
 

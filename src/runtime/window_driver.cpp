@@ -92,7 +92,9 @@ std::vector<std::uint64_t> window_footprints(const BlockGroupIterator& it,
 // 输入交换的发送意图与窗口流量对价(单计数,ADR 0009 §5 保留守卫):
 // executor 角色应到的输入块数与 owner 角色应回收的块数 —— 交换后以
 // 到达/回送块数核对,缺失、多余与重复均表现为计数不符;缺哪块由
-// 随后的按 id 查找指出。
+// 随后的按 id 查找指出。发送意图持有指向持久分片的非拥有指针:
+// begin() 打包即拷贝,分片在窗口内不被修改(提交发生在回送 complete
+// 之后),发送侧因此无载荷拷贝。
 WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& window,
                            const CompressedState& state, std::uint64_t bpg, int me) {
   WindowFlow flow;
@@ -105,7 +107,7 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
     for (std::uint64_t r = 0; r < bpg; ++r) {
       const BlockId id = it.block_id(g, r);
       if (state.owns(id)) {
-        by_dst[executor].blocks.push_back(state.read_block(id));  // 拷贝:旧载荷保留至提交
+        by_dst[executor].blocks.push_back(&state.read_block(id));
         ++flow.expected_back;
       }
     }
@@ -117,13 +119,30 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
   return flow;
 }
 
+// 组计算产物:块本体(回送意图的存储)+ 按 owner 分组的发送意图(指针)。
+// produced 预留精确容量后不再重分配,指针稳定性由此保证;存储仅须存活
+// 至 begin() 打包完成(调用点与 begin 同迭代,天然满足)。
+struct WindowOutput {
+  std::vector<compression::CompressedBlock> produced;
+  std::vector<communication::OutboundBlocks> returns;
+};
+
 // 组计算(executor 角色;MPI 请求不进入组计算)。输出按固定回送
 // 路由(原 owner,经 placement)分组。
-std::vector<communication::OutboundBlocks> compute_window_groups(
+WindowOutput compute_window_groups(
     const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
     const WindowSchedule& window, const Options& options, ExecutionContext& context,
     const std::map<BlockId, compression::CompressedBlock>& inputs,
     const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats) {
+  std::uint64_t my_groups = 0;
+  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
+    if (window.executor(g) == me) {
+      ++my_groups;
+    }
+  }
+  WindowOutput output;
+  output.produced.reserve(static_cast<std::size_t>(my_groups * bpg));
+
   std::map<int, communication::OutboundBlocks> by_owner;
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
     if (window.executor(g) != me) {
@@ -144,7 +163,8 @@ std::vector<communication::OutboundBlocks> compute_window_groups(
         execute_group(stage, prep, it, g, options, context, group_inputs);
     for (auto& block : updated) {
       const int owner = state.placement().owner(block.id);
-      by_owner[owner].blocks.push_back(std::move(block));  // 固定回送:回原 owner
+      output.produced.push_back(std::move(block));  // 移动;容量已预留,指针稳定
+      by_owner[owner].blocks.push_back(&output.produced.back());  // 固定回送:回原 owner
     }
     if constexpr (kProfiling) {
       stats.groups++;
@@ -152,26 +172,24 @@ std::vector<communication::OutboundBlocks> compute_window_groups(
       stats.blocks_encoded += bpg;
     }
   }
-  std::vector<communication::OutboundBlocks> returns;
-  for (auto& [owner, out] : by_owner) {
-    out.dst = owner;
-    returns.push_back(std::move(out));
+  for (auto& [owner, ret] : by_owner) {
+    ret.dst = owner;
+    output.returns.push_back(std::move(ret));
   }
-  return returns;
+  return output;
 }
 
-// owner 提交:归属/容量/raw 长度为保留的轻量本地守卫(单比较,
-// ADR 0009 清单);块数核对已在回送处完成。
+// owner 提交:容量/raw 长度为保留的轻量本地守卫(单比较,ADR 0009
+// 清单);归属不再在驱动层重复检查 —— CompressedState::replace_block 的
+// 容器不变式是唯一拦截点(非 owned id 的 local_index 是合法下标,无守卫
+// 将静默覆盖他块槽位,属表示安全而非数据通路验证)。块数核对已在回送
+// 处完成。新旧载荷共存峰值仅契约/统计构建维护(ADR 0009 §7):正式
+// 构建的 pending 累计与 note_transient 均不执行。
 void commit_window(CompressedState& state, const Options& options,
                    std::vector<compression::CompressedBlock> back,
-                   std::uint64_t block_bytes, std::uint64_t capacity_bound,
-                   int me) {
-  std::uint64_t pending_bytes = 0;
+                   std::uint64_t block_bytes, std::uint64_t capacity_bound) {
+  [[maybe_unused]] std::uint64_t pending_bytes = 0;
   for (auto& block : back) {
-    if (!state.owns(block.id)) {
-      throw_protocol("output block " + std::to_string(block.id) +
-                     " is not owned by rank " + std::to_string(me));
-    }
     if (block.meta.payload_len > capacity_bound) {
       throw_protocol("output block " + std::to_string(block.id) +
                      " payload exceeds capacity bound");
@@ -181,10 +199,14 @@ void commit_window(CompressedState& state, const Options& options,
       throw_protocol("raw output block " + std::to_string(block.id) +
                      " payload length mismatch");
     }
-    pending_bytes += block.meta.payload_len;
+    if constexpr (kContractChecks || kProfiling) {
+      pending_bytes += block.meta.payload_len;
+    }
     state.replace_block(std::move(block));  // 提交:校验后原子替换
   }
-  state.note_transient(pending_bytes);
+  if constexpr (kContractChecks || kProfiling) {
+    state.note_transient(pending_bytes);
+  }
   // 提交点安全点:持久分片量复查(host 预算;本 rank 分片判定,
   // 失败归执行类 → Abort,ADR 0009 §错误边界)。
   check_host_budget(state, options, 0, 0);
@@ -279,9 +301,11 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
       }
 
       // ---- 组计算 → 输出回送(executor → 原 owner)----
-      std::vector<communication::OutboundBlocks> returns = compute_window_groups(
+      WindowOutput output = compute_window_groups(
           stage, prep, it, window, options, context, inputs, state, bpg, me, stats);
-      communication::ExchangeOperation return_op = exchange.begin(std::move(returns));
+      // produced 与 returns 同迭代存活:begin() 在返回前完成打包,此后
+      // 发送缓冲(op 所有)与 produced 无别名。
+      communication::ExchangeOperation return_op = exchange.begin(std::move(output.returns));
       std::vector<compression::CompressedBlock> back = return_op.complete();
       if (static_cast<std::uint64_t>(back.size()) != flow.expected_back) {
         throw_protocol("output exchange: received " + std::to_string(back.size()) +
@@ -304,7 +328,7 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
       }
 
       // ---- owner 提交 + 预算复查 ----
-      commit_window(state, options, std::move(back), block_bytes, capacity_bound, me);
+      commit_window(state, options, std::move(back), block_bytes, capacity_bound);
       if constexpr (kProfiling) {
         stats.host_peak_transient_bytes = state.storage_statistics().peak_transient_bytes;
       }

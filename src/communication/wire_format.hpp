@@ -52,9 +52,10 @@ std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
                                   const std::string& codec, std::uint32_t block_qubits);
 
 // 序列化一条多块消息(块序保持输入序;payload_len 覆盖全部信封+载荷)。
-// blocks 为空时返回空 vector(不产生空消息)。
+// blocks 为非拥有指针,仅在本调用内解引用(调用者存储拷入消息即别名
+// 解除)。blocks 为空时返回空 vector(不产生空消息)。
 std::vector<std::byte> encode_message(
-    MessageType type, const std::vector<compression::CompressedBlock>& blocks);
+    MessageType type, const std::vector<const compression::CompressedBlock*>& blocks);
 
 // 解析并严格校验:magic/版本/类型已知/count 与实际信封数一致/payload_len
 // 与总长一致/未知 codec/整数溢出/剩余字节。失败抛 std::runtime_error
@@ -70,9 +71,10 @@ struct PackingConfig {
 };
 
 // 打包发送块集合:按 [K, B] 阈值切分为若干完整线格式消息;单块超过 B
-// 时独立成包(kBlockSingle,允许超 B)。空输入 → 无包。
+// 时独立成包(kBlockSingle,允许超 B)。空输入 → 无包。指针仅在本调用
+// 内解引用(与 encode_message 同一快照契约)。
 std::vector<std::vector<std::byte>> pack_blocks(
-    const std::vector<compression::CompressedBlock>& blocks, const PackingConfig& cfg);
+    const std::vector<const compression::CompressedBlock*>& blocks, const PackingConfig& cfg);
 
 }  // namespace communication
 }  // namespace compqsim

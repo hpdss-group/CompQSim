@@ -97,11 +97,12 @@ simulate,128 窗口,np=2)。
 
 `Reader::need`(兼载荷拷贝越界读防线)、`require_session`/`require_active`、
 结果 complete/null 守卫、R==1 dst 检查、double-submit/wait-without-submit、
-submit 侧 dst 范围分支、接收端缺失输入/owner/容量/raw 长度单比较分支、
-runtime.cpp 的 inputs/preparation/编码长度单分支守卫、2^31 MPI 计数限制
-检查。守卫有成本,保留是设计选择而非"便宜即可加":错误字符串仅在失败
-路径构造。**后续新增守卫在评审中说明必要性与成本;仅当改变架构边界或
-对外契约时才更新本 ADR。**
+submit 侧 dst 范围分支、接收端缺失输入/容量/raw 长度单比较分支(owner
+单比较已归并至 `CompressedState::replace_block` 容器不变式,见下方
+2026-10-11 修订)、runtime.cpp 的 inputs/preparation/编码长度单分支守卫、
+2^31 MPI 计数限制检查。守卫有成本,保留是设计选择而非"便宜即可加":
+错误字符串仅在失败路径构造。**后续新增守卫在评审中说明必要性与成本;
+仅当改变架构边界或对外契约时才更新本 ADR。**
 
 [2026-10-10 评审新增,两构建一致]:
 - **窗口到达/回送块数单计数核对**(各一次计数累计 + 一次比较):以计数
@@ -122,6 +123,24 @@ runtime.cpp 的 inputs/preparation/编码长度单分支守卫、2^31 MPI 计数
 - **窗口期望集合核对**(输入/输出各一次 set 构建 + 遍历比对):在两构建
   的块数单计数之上,把缺失/重复/意外块具体化(计数核对对 {A,A} vs
   {A,B} 类替换不敏感)。Release 维持既定轻量守卫,不扩大检测承诺。
+
+[2026-10-11 发送路径与统计精简修订,两构建一致]:
+- **发送意图改非拥有指针**(`OutboundBlocks::blocks` =
+  `vector<const CompressedBlock*>`):begin() 在返回前完成打包(载荷
+  拷入操作对象所有的线格式消息),此后与调用者存储无别名 —— 指针仅须
+  存活至 begin() 返回。发送侧由此消除两次载荷拷贝(驱动层 read_block
+  中间拷贝与 pack_blocks 的批暂存拷贝),唯一拷贝是线格式成帧;
+  encode_message/pack_blocks 签名随之改指针。快照契约由
+  exchange_tests/loopback 测试锁定(begin 后修改源块不影响传输)。
+- **接收端 owner 单比较去重**:commit_window 层删除,归属拦截唯一存在
+  于 `CompressedState::replace_block` 的容器不变式(非 owned id 的
+  local_index 是合法下标,无守卫将静默覆盖他块槽位 —— 表示安全,非
+  数据通路验证;§5 封闭清单中"owner"一项归并至此,负例由 state_tests
+  覆盖)。
+- **峰值统计维护门控**(`kContractChecks || kProfiling`):commit_window
+  的 pending 累计与 note_transient、initialize_state 的 note_transient、
+  replace_block 的峰值更新,仅在契约/统计构建执行;正式构建不维护无
+  消费者统计(§7 统计契约不变)。
 
 ### 6. 统一异常边界(两构建一致)
 

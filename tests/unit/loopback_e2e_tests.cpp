@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <stdexcept>
 #include <vector>
@@ -38,6 +39,8 @@ std::vector<std::vector<cf::CompressedBlock>> run_input_exchange(
     int R, std::uint64_t num_blocks, std::uint64_t blocks_per_group,
     std::uint64_t block_len) {
   LoopbackNetwork net(R);
+  // 发送意图持非拥有指针:块本体由本函数持有至 begin() 打包完成。
+  std::vector<std::deque<cf::CompressedBlock>> storage(static_cast<std::size_t>(R));
   std::vector<std::vector<OutboundBlocks>> outbound(static_cast<std::size_t>(R));
   const std::uint64_t group_count = num_blocks / blocks_per_group;
   for (std::uint64_t g = 0; g < group_count; ++g) {
@@ -46,10 +49,13 @@ std::vector<std::vector<cf::CompressedBlock>> run_input_exchange(
       // 组内块 id 布局无关紧要,这里用连续段模拟。
       const std::uint64_t id = g * blocks_per_group + k;
       const int owner = static_cast<int>(id % static_cast<std::uint64_t>(R));
+      storage[static_cast<std::size_t>(owner)].push_back(
+          raw_block(id, std::byte{static_cast<std::uint8_t>(g)}, block_len));
+      const cf::CompressedBlock* block = &storage[static_cast<std::size_t>(owner)].back();
       bool found = false;
       for (auto& out : outbound[static_cast<std::size_t>(owner)]) {
         if (out.dst == executor) {
-          out.blocks.push_back(raw_block(id, std::byte{static_cast<std::uint8_t>(g)}, block_len));
+          out.blocks.push_back(block);
           found = true;
           break;
         }
@@ -57,8 +63,7 @@ std::vector<std::vector<cf::CompressedBlock>> run_input_exchange(
       if (!found) {
         OutboundBlocks out;
         out.dst = executor;
-        out.blocks.push_back(
-            raw_block(id, std::byte{static_cast<std::uint8_t>(g)}, block_len));
+        out.blocks.push_back(block);
         outbound[static_cast<std::size_t>(owner)].push_back(std::move(out));
       }
     }
@@ -151,10 +156,11 @@ TEST_CASE("loopback sharding invariant: owner rule matches state container",
 
 TEST_CASE("loopback detects protocol misuse", "[loopback]") {
   LoopbackNetwork net(3);
+  cf::CompressedBlock block = raw_block(1, std::byte{1}, 32);
   std::vector<OutboundBlocks> out;
   OutboundBlocks ob;
   ob.dst = (0 + 1) % 3;
-  ob.blocks.push_back(raw_block(1, std::byte{1}, 32));
+  ob.blocks.push_back(&block);
   out.push_back(std::move(ob));
   auto op0 = net.endpoint(0).begin(std::move(out));
 
@@ -236,10 +242,11 @@ TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopba
   LoopbackNetwork net(3, cfg);
   auto op0 = net.endpoint(0).begin({});
   auto op1 = net.endpoint(1).begin({});
+  cf::CompressedBlock bad_block = raw_block(5, std::byte{5}, 256);
   std::vector<OutboundBlocks> bad;
   OutboundBlocks ob;
   ob.dst = 0;
-  ob.blocks.push_back(raw_block(5, std::byte{5}, 256));
+  ob.blocks.push_back(&bad_block);
   bad.push_back(std::move(ob));
   auto op2 = net.endpoint(2).begin(std::move(bad));
   // 与 MPI 实现一致:本地失败延迟到就绪确认,全体端点在 complete 处
@@ -259,13 +266,38 @@ TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopba
 
 TEST_CASE("singleton loopback round-trips through the wire format", "[loopback]") {
   LoopbackNetwork net(1);
+  cf::CompressedBlock block = raw_block(42, std::byte{0x5A}, 48);
   std::vector<OutboundBlocks> out;
   OutboundBlocks ob;
   ob.dst = 0;
-  ob.blocks.push_back(raw_block(42, std::byte{0x5A}, 48));
+  ob.blocks.push_back(&block);
   out.push_back(std::move(ob));
   std::vector<cf::CompressedBlock> got = net.endpoint(0).begin(std::move(out)).complete();
   REQUIRE(got.size() == 1);
   CHECK(got[0].id == 42);
   CHECK(got[0].payload.front() == std::byte{0x5A});
+}
+
+TEST_CASE("loopback begin snapshots payloads; caller storage is free after begin",
+          "[loopback]") {
+  // 与 MPI 实现同一快照契约(exchange_tests 的无 MPI 对应):begin()
+  // 返回前完成打包,此后源块修改不影响传输内容。
+  LoopbackNetwork net(2);
+  cf::CompressedBlock block = raw_block(9, std::byte{0x9}, 32);
+  std::vector<OutboundBlocks> out;
+  OutboundBlocks ob;
+  ob.dst = 1;
+  ob.blocks.push_back(&block);
+  out.push_back(std::move(ob));
+
+  auto op0 = net.endpoint(0).begin(std::move(out));
+  auto op1 = net.endpoint(1).begin({});
+  block.payload.assign(32, std::byte{0xD0});  // begin 后改写源载荷
+
+  CHECK(op0.complete().empty());  // 端点 1 未发块 → 端点 0 收空
+  std::vector<cf::CompressedBlock> got = op1.complete();
+  REQUIRE(got.size() == 1);
+  CHECK(got[0].id == 9);
+  REQUIRE(got[0].payload.size() == 32);
+  CHECK(got[0].payload.front() == std::byte{0x9});
 }

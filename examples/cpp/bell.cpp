@@ -1,4 +1,4 @@
-// 示例:程序化构造 Bell 电路,经分布式执行引擎(ADR 0008)模拟并查询
+// 示例:程序化构造 Bell 电路,经分布式执行引擎模拟并查询
 // 振幅。simulate() 为 SPMD 集体调用 —— main 先初始化执行会话;不经
 // mpirun 直接运行 = singleton(np=1),经 mpirun -np R 运行为一卡一 rank。
 #include <cstdio>
@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
                   static_cast<unsigned long long>(stats.groups),
                   static_cast<unsigned long long>(stats.blocks_encoded));
     } else {
-      std::printf("stats: not collected (requires COMPQSIM_ENABLE_PROFILING; ADR 0009)\n");
+      std::printf("stats: not collected (requires COMPQSIM_ENABLE_PROFILING)\n");
     }
   }
   compqsim::finalize_execution_session();

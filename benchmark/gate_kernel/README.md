@@ -15,7 +15,7 @@ LD_LIBRARY_PATH=/opt/dtk-26.04/hip/lib \
 参数：`--reps`（≥5，默认 20）、`--exp`（默认 all）、`--n 8,12,...`（默认
 8/12/16/20/24/28）、`--out FILE.csv`。CSV 同时打印到 stdout。
 
-## 测量协议（ADR 0004 附录为结论记录处）
+## 测量协议
 
 - **连续序列模式**：hipEvent 包住 ≥20 次连续提交，取均值；报告中如实标注。
   初态构造/恢复、采样、范数检查一律在计时区间外；态内容与计时无关
@@ -39,7 +39,7 @@ LD_LIBRARY_PATH=/opt/dtk-26.04/hip/lib \
 | C2 | 实验 C 的后续（bit0 病理定位与修复）：消融用独立 repro（本机 `build/opt-bit0/`：`repro_2q.hip`/`lx.hip`/`sweep.hip`/`vec3.hip` + hipprof PMC 产物），采纳后以实验 A 生产路径复测 | chunk/line/vec/grid/伙伴距离扫描 + lx（LDS 交换） |
 | D | 线程配置：代表性 kernel（X/P/CX）× 块 {128,256} × 每线程工作项 {1,2,4} × 位置 {0,n−1} | template |
 
-## 选型规则（结果记入 ADR 0004 附录）
+## 选型规则
 
 - 规模进入决策维度（门类 × 位置段 × 规模档）；
 - 候选与基线交替运行估计噪声带，晋级要求收益超出噪声带且各代表场景无回退；

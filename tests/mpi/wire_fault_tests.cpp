@@ -1,8 +1,8 @@
-// 可检测故障注入(np=2,独立可执行;ADR 0008 §11 / 0009 验收项)。
+// 可检测故障注入(np=2,独立可执行)。
 // 场景(argv[1]):bad-length / unknown-codec / truncated / bad-magic /
 // corrupt-transfer(真实传输后损坏)。位翻转静默损坏不在 v1 声称范围
 //(无校验和,后移项)—— 此处只验证可检测类全部失败得响亮。
-// ADR 0009 门控:bad-length/bad-magic/corrupt-transfer 验证的头部一致性
+// 门控:bad-length/bad-magic/corrupt-transfer 验证的头部一致性
 // 与 magic 检查为契约检查(仅契约构建编译);unknown-codec(解析必需)
 // 与 truncated(保留的 need 守卫)两构建都拒绝。
 // 每 rank 检查后经 AND 汇聚,保证双端一致判定,退出码非零即失败。

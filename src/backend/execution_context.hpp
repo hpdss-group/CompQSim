@@ -81,7 +81,7 @@ std::unique_ptr<ExecutionContext> create_query_context(const Options& options,
                                                         const StateLayout& layout);
 
 // 可见设备数(HIP 构建来自 hipGetDeviceCount;stub 返回 0)。设备绑定
-// (ADR 0008 §3)在进入执行/查询上下文前经 resolve_device_id 一次性解析。
+// 在进入执行/查询上下文前经 resolve_device_id 一次性解析。
 int available_device_count();
 
 // 设备稳定物理标识(节点内唯一性检查用):"pci:domain:bus:device"。

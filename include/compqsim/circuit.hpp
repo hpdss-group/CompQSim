@@ -4,9 +4,6 @@
 // 两个前端都产出 Circuit：
 //   - 程序化构造：compqsim::CircuitBuilder（compqsim/circuit_builder.hpp）
 //   - 文件读取：OpenQASM 2 子集读取器（compqsim/qasm.hpp）
-//
-// 语义契约（17 门集合、相位、位序、barrier、readout）固定在
-// docs/decisions/0001-frontend-circuit-contract.md。
 #pragma once
 
 #include <cstddef>

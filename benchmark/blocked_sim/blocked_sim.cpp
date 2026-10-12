@@ -1,6 +1,6 @@
 // 块组模拟端到端基准:四组对照(稠密 / 窄工作集 Raw / 宽工作集 Raw /
 // 宽工作集 hipSZ),报告三时间(端到端墙钟、Host 提交、设备事件)——
-// 压缩器内部存在同步,局部耗时不可相加。测量协议见 README.md;
+// 压缩器内部存在同步,局部耗时不可相加。
 // 本程序不注册为 ctest,不含绝对值断言。
 //
 // 可选第 4 参数 <queries>(默认 0):每模式在 simulate 后追加查询计时
@@ -23,9 +23,9 @@
 #include <compqsim/result.hpp>
 #include <compqsim/simulator.hpp>
 
-// 静态归档链接契约(ADR 0005):compqsim_hip.a 先于 compqsim.a 被扫描,
+// 静态归档链接契约:compqsim_hip.a 先于 compqsim.a 被扫描,
 // 本 TU 若不引用任何 compqsim_hip 符号,工厂实现所在成员不会被提取。
-// 内部基准显式引用工厂符号;纯公共头消费者见 ADR 0005 的链接注意事项。
+// 内部基准显式引用工厂符号;纯公共头消费者不受此约束影响。
 #include "backend/execution_context.hpp"
 #include "communication/mpi_session.hpp"
 
@@ -177,7 +177,7 @@ void run_mode(const Mode& mode, std::size_t n, unsigned layers, unsigned seed,
 
 int main(int argc, char** argv) {
   force_backend_link();
-  // simulate() 为 SPMD 集体(ADR 0008):基准以 singleton(np=1)运行;
+  // simulate() 为 SPMD 集体:基准以 singleton(np=1)运行;
   // 多 rank 经 mpirun 启动本程序亦可(每 rank 输出各自视角)。
   int& argc_ref = argc;
   char**& argv_ref = argv;

@@ -185,7 +185,7 @@ StageOp make_template(const GateOp& op, std::size_t orig_index,
 PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits) {
   options.validate();
   if (num_qubits == 0 || num_qubits > kMaxQubits) {
-    // 规划期确定性配置失败(一致,ADR 0009):UniformConfigError 普通返回。
+    // 规划期确定性配置失败(一致):UniformConfigError 普通返回。
     throw UniformConfigError("resolve_plan_config num_qubits must be in [1, 63], got " +
                              std::to_string(num_qubits));
   }

@@ -34,7 +34,7 @@ std::uint64_t block_wire_bound(const Options& options, std::uint32_t block_qubit
 // 契约构建:窗口级期望集合核对 —— 与两构建一致的块数单计数互补,把
 // "缺失/重复/意外块"具体化(例:期望 {A,B} 实收 {A,A} 在计数核对通过
 // 时仍必须报错)。期望集合来自调度快照 + placement。Release 维持既定
-// 轻量守卫,不扩大其检测承诺(ADR 0009 §5)。
+// 轻量守卫,不扩大其检测承诺。
 void verify_expected_block_set(const std::vector<compression::CompressedBlock>& blocks,
                                const std::set<BlockId>& expected, const char* stage) {
   std::set<BlockId> got;
@@ -89,7 +89,7 @@ std::vector<std::uint64_t> window_footprints(const BlockGroupIterator& it,
   return footprints;
 }
 
-// 输入交换的发送意图与窗口流量对价(单计数,ADR 0009 §5 保留守卫):
+// 输入交换的发送意图与窗口流量对价(单计数):
 // executor 角色应到的输入块数与 owner 角色应回收的块数 —— 交换后以
 // 到达/回送块数核对,缺失、多余与重复均表现为计数不符;缺哪块由
 // 随后的按 id 查找指出。发送意图持有指向持久分片的非拥有指针:
@@ -179,11 +179,11 @@ WindowOutput compute_window_groups(
   return output;
 }
 
-// owner 提交:容量/raw 长度为保留的轻量本地守卫(单比较,ADR 0009
-// 清单);归属不再在驱动层重复检查 —— CompressedState::replace_block 的
+// owner 提交:容量/raw 长度为保留的轻量本地守卫(单比较);归属不再在
+// 驱动层重复检查 —— CompressedState::replace_block 的
 // 容器不变式是唯一拦截点(非 owned id 的 local_index 是合法下标,无守卫
 // 将静默覆盖他块槽位,属表示安全而非数据通路验证)。块数核对已在回送
-// 处完成。新旧载荷共存峰值仅契约/统计构建维护(ADR 0009 §7):正式
+// 处完成。新旧载荷共存峰值仅契约/统计构建维护:正式
 // 构建的 pending 累计与 note_transient 均不执行。
 void commit_window(CompressedState& state, const Options& options,
                    std::vector<compression::CompressedBlock> back,
@@ -208,7 +208,7 @@ void commit_window(CompressedState& state, const Options& options,
     state.note_transient(pending_bytes);
   }
   // 提交点安全点:持久分片量复查(host 预算;本 rank 分片判定,
-  // 失败归执行类 → Abort,ADR 0009 §错误边界)。
+  // 失败归执行类 → Abort)。
   check_host_budget(state, options, 0, 0);
 }
 
@@ -252,7 +252,7 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
       const std::uint64_t cand_size = scheduler.candidate_count(group_count - cursor);
       const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
       // budget==0 且正式构建:不限预算,计划确定性保证候选各 rank 一致,
-      // 直接采用候选窗口(跳过 footprint 构造与 MIN 归约,ADR 0009)。
+      // 直接采用候选窗口(跳过 footprint 构造与 MIN 归约)。
       // 有限预算:各 rank 本地可容纳范围不同,MIN 决定共同执行范围
       //(功能本体,不可省)。budget==0 时的 MIN 仅契约构建执行(验证
       //"候选各 rank 一致"的内部契约)。
@@ -264,7 +264,7 @@ void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
         w = communication::allreduce_min_u64(local_w);
         if (w == 0) {
           // 安全点(上一窗口交换已全部完成):MIN 之后全体一致 → 一致配置类
-          // 失败,普通返回(ADR 0009 §错误边界)。
+          // 失败,普通返回。
           throw UniformConfigError(
               "window admission: a single group exceeds the window host budget (" +
               std::to_string(footprints.front()) + " bytes needed)");

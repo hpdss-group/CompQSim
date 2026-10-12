@@ -81,7 +81,7 @@ void CompressedState::replace_block(compression::CompressedBlock&& block) {
                   std::to_string(local) + ") skips insertion position " +
                   std::to_string(blocks_.size()));
   }
-  // 峰值为统计字段(消费者仅统计构建,ADR 0009 §7):正式构建不维护。
+  // 峰值为统计字段(消费者仅统计构建):正式构建不维护。
   if constexpr (kContractChecks || kProfiling) {
     peak_transient_bytes_ = std::max(peak_transient_bytes_, payload_bytes_);
   }

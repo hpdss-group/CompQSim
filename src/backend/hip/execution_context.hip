@@ -213,7 +213,7 @@ class HipExecutionContext : public ExecutionContext {
         stream_);
 
     // 计时窗口事件必须带计时能力(DisableTiming 事件不能用于 ElapsedTime)。
-    // 仅统计构建创建(ADR 0009):计时事件是纯统计用途;staging 生命周期
+    // 仅统计构建创建:计时事件是纯统计用途;staging 生命周期
     // 事件(PinnedStaging::Slot::done)与此无关,恒保留。
     if constexpr (kProfiling) {
       hip_check(hipEventCreate(&device_start_), "hipEventCreate(device start)");

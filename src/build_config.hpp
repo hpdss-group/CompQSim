@@ -1,4 +1,4 @@
-// 构建配置单源(ADR 0009)。CMake 的 compqsim_build_config 目标向每个消费
+// 构建配置单源。CMake 的 compqsim_build_config 目标向每个消费
 // 目标传入 COMPQSIM_CONTRACT_CHECKS / COMPQSIM_PROFILING 两个编译定义,
 // 本头把它们转为编译期常量;库与测试读同一头,不存在第二套开关宏。
 //

@@ -1,5 +1,5 @@
-// 设备绑定纯函数三分支(ADR 0008 §3):显式覆盖、单可见设备、local rank。
-// 错误分类(ADR 0009):依赖 device_count 的失败是执行类(std::runtime_error,
+// 设备绑定纯函数三分支:显式覆盖、单可见设备、local rank。
+// 错误分类:依赖 device_count 的失败是执行类(std::runtime_error,
 // simulate() 执行区 Abort);纯参数守卫是一致配置类(invalid_argument 基类,
 // CLI rc=2)。节点内物理唯一性检查在驱动层,不在本函数范围。
 #include <catch2/catch_test_macros.hpp>

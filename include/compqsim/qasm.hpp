@@ -1,8 +1,7 @@
 // OpenQASM 2 静态子集读取器：把 QASM 文本转换为保留门语义的 Circuit。
 //
-// 支持范围（门名映射、寄存器广播、表达式、末尾测量约定）与相位契约见
-// docs/decisions/0001-frontend-circuit-contract.md。解析成功不代表当前
-// simulate 已能执行——parser 的接受范围与 executor 的能力分别描述。
+// 解析成功不代表当前 simulate 已能执行——parser 的接受范围与 executor
+// 的能力分别描述。
 #pragma once
 
 #include <cstdint>

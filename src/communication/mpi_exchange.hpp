@@ -1,4 +1,4 @@
-// MpiBlockExchange:BlockExchange 的 MPI 实现(描述协商式,ADR 0008 §6)。
+// MpiBlockExchange:BlockExchange 的 MPI 实现(描述协商式)。
 // 使用当前执行会话的通信域;R==1 走 self 直接内存移动 fast path(仍经
 // 完整线格式编解码,同一实现路径)。
 #pragma once

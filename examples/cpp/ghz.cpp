@@ -1,4 +1,4 @@
-// 示例:程序化构造 4-qubit GHZ 电路,经分布式执行引擎(ADR 0008)模拟
+// 示例:程序化构造 4-qubit GHZ 电路,经分布式执行引擎模拟
 // 并查询 Pauli-Z 期望与振幅。simulate() 为 SPMD 集体调用 —— main 先初始
 // 化执行会话;不经 mpirun 直接运行 = singleton(np=1)。
 #include <cmath>

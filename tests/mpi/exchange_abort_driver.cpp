@@ -1,9 +1,9 @@
 // 交换中止路径驱动(独立可执行,仅验收脚本调用,Release 腿):以与
-// simulate() 执行区相同的异常边界(本 rank 诊断 + session_abort(42),
-// ADR 0009 §6)处理交换 begin 的本地失败(dst 越界,Release 构建在
+// simulate() 执行区相同的异常边界(本 rank 诊断 + session_abort(42))
+// 处理交换 begin 的本地失败(dst 越界,Release 构建在
 // begin 内直接抛出)。预期:作业非零退出、输出含失败标记行且无残留
 // 进程 —— 验收口径为 marker ≥ 1(Abort 时序下 stderr 不保证逐 rank
-// 可达,不要求两 rank 标记齐备;ADR 0010 §5 的 Abort 判据)。
+// 可达,不要求两 rank 标记齐备)。
 // 注意:仅 Release 腿调用 —— 契约构建的本地失败延迟到 complete() 的
 // 就绪确认,begin 不抛,本驱动会误报 "unexpectedly succeeded"。
 #include <cstdio>

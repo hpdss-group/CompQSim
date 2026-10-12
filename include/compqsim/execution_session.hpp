@@ -1,4 +1,4 @@
-// 执行会话(ADR 0008 §2):分布式执行的生命周期边界。公开头保持
+// 执行会话:分布式执行的生命周期边界。公开头保持
 // MPI-free —— 实现位于 compqsim_dist(COMPQSIM_WITH_MPI=ON),CPU 无 MPI
 // 构建由 stub 提供(调用即抛错)。
 //

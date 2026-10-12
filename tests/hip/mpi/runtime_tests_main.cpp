@@ -1,4 +1,4 @@
-// hip runtime 测试的 session main:simulate() 为 SPMD 集体(ADR 0008),
+// hip runtime 测试的 session main:simulate() 为 SPMD 集体,
 // 本目标经 run_mpi.sh 以 singleton(np=1)运行;多 rank 场景由 dist 测试
 // 目标覆盖(tests/dist)。
 #include <catch2/catch_session.hpp>

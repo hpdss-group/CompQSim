@@ -1,13 +1,13 @@
-# CompQSim 架构(第三阶段现状:分布式统一执行,ADR 0008/0009)
+# CompQSim 架构(第三阶段现状:分布式统一执行)
 
 CompQSim 以**压缩态为系统主体**:量子态由编码块(CompressedBlock)组成
 并持久存在;稠密振幅只在工作集内临时物化(设备侧),只有编码载荷过总线。
 执行模型为**一卡一 MPI rank 的 SPMD 分布式**(单节点 8 rank 已验收,
 双节点顺延);单进程直跑 = singleton,与多 rank 同一执行路径。
-构建制度为**两固定 HIP 构建**(ADR 0009):Debug=契约检查+宿主净化器,
+构建制度为**两固定 HIP 构建**:Debug=契约检查+宿主净化器,
 Release=正式路径;诊断通信与纯统计不进入 Release 执行路径。
 
-## 执行主线(已闭环:ADR 0005/0006/0007/0008/0009)
+## 执行主线(已闭环)
 
 ```text
 Circuit(不可变;各 rank 独立构造 —— 一致性是调用前提,
@@ -32,12 +32,12 @@ SimulationResult(拥有本 rank 分片;查询为文档化集体调用,
   [契约]digest 校验;[统计]归约缓存,stats() 恒纯本地)
 ```
 
-simulate()/查询失败边界(ADR 0009 §6,两构建一致):守卫与已协调配置
+simulate()/查询失败边界(两构建一致):守卫与已协调配置
 类失败(UniformConfigError 封闭站点:设备解析/规划配置/准入 w==0)普通
 返回(CLI 0/1/2 契约);其余执行类失败(可能单 rank 的分配/HIP/MPI/
 协议错误)= 本 rank 诊断 + MPI_Abort(42);不承诺回滚与错误调用可检测。
 
-## 四条核心架构约定(长期约束,详见 ADR 0005 §7)
+## 四条核心架构约定(长期约束)
 
 1. **编码格式独立于计算布局**:AoS 交错是解码后的门计算布局;载荷可
    采用其它坐标/分量/算法,由 Codec 还原;公共块描述与 Codec 私有参数
@@ -51,7 +51,7 @@ simulate()/查询失败边界(ADR 0009 §6,两构建一致):守卫与已协调�
    跨节点需显式序列化元数据 —— 线格式 v1 已落地
    (`src/communication/wire_format.hpp`,小端、版本化、严格校验)。
 
-分布式三条不变量(ADR 0008 §7):**取模规则只在分片/调度模块**
+分布式三条不变量:**取模规则只在分片/调度模块**
 (`CompressedState::owner_of` 与 executor 选择);**MPI 请求不进入组计算**
 (`execute_group` 只见编码块);**缓冲完成与状态发布分离**(owner 提交)。
 
@@ -81,7 +81,7 @@ simulate()/查询失败边界(ADR 0009 §6,两构建一致):守卫与已协调�
 - **HIP 头只在 `src/backend/hip/` 与 `tests/hip/`**;**hipSZ 头只在
   `src/backend/hip/` 与 `tests/hip/`**;**MPI 头只在 `src/communication/`
   与 `tests/mpi/`**。
-- 工厂为链接期强符号(ADR 0005 §5):HIP=OFF 时 stub 编入 compqsim;
+- 工厂为链接期强符号:HIP=OFF 时 stub 编入 compqsim;
   ON 时定义唯一在 compqsim_hip。simulate()/SimulationResult/执行会话
   同理:唯一实现在 compqsim_dist(COMPQSIM_WITH_MPI=ON),无 MPI 构建
   由 core 内 stub 编译期互斥提供(报错,不伪造结果)。
@@ -100,11 +100,11 @@ simulate()/查询失败边界(ADR 0009 §6,两构建一致):守卫与已协调�
   MAX/浮点 MAX)缓存;未采集时计数/时间不以全零冒充。逐轮 eb 与统计
   开关无关,恒记录。
 
-## 数值验收分级(ADR 0005 §6 / 0008 §11)
+## 数值验收分级
 
 字节精确(Raw/搬运/拆分拼接、R=1 冻结基线、np 无关性 —— M0 已证
 hipSZ 确定性成立,字节级附加检查启用)/ 预定容差+范数+相位(不同 b/g、
-kernel 分派、D4 优化)/ 独立误差预算(hipSZ,ADR 0006 §7,Σ ε_r√(2N)
+kernel 分派、D4 优化)/ 独立误差预算(hipSZ,Σ ε_r√(2N)
 +1e-10)。独立数值来源 = CPU 独立解释器 + MQT 金值;稠密 HIP 为差分
 对照。真实多卡覆盖:group_count ≥ R 用例 + 全局执行组数与计划精确一致。
 判据在 M0 一次性固定,失败后不调整。
@@ -118,4 +118,4 @@ hipSZ scratch 复用(vendor 补丁);块级自适应压缩;CPU–GPU 分层缓存
 MPI 请求与描述协商留在通信实现内);所有权迁移(owner_of 与本地索引
 封装在分片模块);局部性调度(executor 选择与组计算分离);GPU 编码
 缓存(BlockId 与 Host 驻留位置分离);通用信用/流水线框架;传输分片
-重组与消息校验和;双节点验收包与正式基准矩阵;shots 采样(ADR 0007 §5)。
+重组与消息校验和;双节点验收包与正式基准矩阵;shots 采样。

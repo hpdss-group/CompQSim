@@ -106,8 +106,8 @@ TEST_CASE("replace_block rejects blocks owned by another shard", "[state]") {
   CHECK(state.read_block(0).payload.front() == std::byte{0});
 }
 
-// 峰值统计仅契约/统计构建维护(正式构建不执行任何峰值计算,ADR 0009
-// §7);与容器内的门控条件保持同一步。
+// 峰值统计仅契约/统计构建维护(正式构建不执行任何峰值计算);与容器内
+// 的门控条件保持同一步。
 #if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
 TEST_CASE("storage statistics track transient peak", "[state]") {
   const StateLayout layout(3, 1);  // 4 blocks

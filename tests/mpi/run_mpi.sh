@@ -10,7 +10,7 @@
 #   COMPQSIM_MPI_SSH_AGENT(跨节点 ssh 启动代理,默认由 env.sh(→cluster.env)
 #     的端口/选项拼装;经 --prtemca plm_ssh_agent 传递 —— OpenMPI 5/PRRTE 实测入口)
 #   COMPQSIM_MPI_MCA_EXTRA(可选,追加的 --mca 参数,原样展开)
-#   COMPQSIM_MPI_PML(默认:单节点 ob1[绕开 UCX ABI 缺陷,ADR 0009 §8];
+#   COMPQSIM_MPI_PML(默认:单节点 ob1[绕开 UCX ABI 缺陷];
 #     跨节点 "none" = 不固定 pml,走默认 UCX —— 本机 OpenMPI 5.0.3 的
 #     pml ob1 跨节点在 MPI_Init 挂起[与网卡选择无关],数据面实测 UCX
 #     32 GB/s 且 16MiB 校验和一致。设为其他值则原样传递。)
@@ -70,7 +70,7 @@ fi
 # PML 固定为 ob1(单节点默认):本机 OpenMPI 5.0.3 与 UCX 1.15 ABI 不匹配
 # ("UCP API version is incompatible" 警告,每次运行可见),UCX 路径在
 # ASan 进程的大消息(b=16,1MiB 块)传输中损坏数据(首 4 字节归零 →
-# wire bad magic;45e60d0 旧代码同等复现,预存环境缺陷,ADR 0009 §8)。
+# wire bad magic;45e60d0 旧代码同等复现,预存环境缺陷)。
 # Release 未净化二进制凭内存布局侥幸未触发 —— 测试通道不依赖侥幸。
 # BTL 保持默认(节点内 vader),不额外限速。
 args=(--allow-run-as-root -np "${np}")

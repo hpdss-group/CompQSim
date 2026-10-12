@@ -5,7 +5,7 @@
 //   --qasm <file> --dump-circuit    摘要 + 规范门序列/barrier/读出映射
 //   --help | --version | --check-config
 // 分布式执行(需 COMPQSIM_BUILD_HIP=ON + COMPQSIM_WITH_MPI=ON 构建,经
-// mpirun 启动;单进程直跑 = singleton np=1;ADR 0008):
+// mpirun 启动;单进程直跑 = singleton np=1):
 //   --qasm <file> --simulate [选项]
 //     --codec raw|hipsz            块编码(默认 raw)
 //     --abs-error-bound <eb>       hipSZ 每实分量绝对误差界(严格界)
@@ -50,7 +50,7 @@ void print_help() {
       "  compqsim_cli --help | --version | --check-config\n"
       "\n"
       "Simulation runs the distributed execution engine (one rank per\n"
-      "device, ADR 0008): launch under mpirun; a bare run is a singleton.\n"
+      "device): launch under mpirun; a bare run is a singleton.\n"
       "Requires a build with COMPQSIM_BUILD_HIP=ON and COMPQSIM_WITH_MPI=ON.\n",
       COMPQSIM_VERSION);
 }
@@ -184,7 +184,7 @@ int run_simulate(const std::string& path, int extra_argc, char** extra_argv) {
 
     // 每 rank 一行摘要;集体查询(norm)全体配对调用,仅 root 打印;
     // 统计已归约缓存,root 单独读取不触发隐式集合。统计未采集(未开
-    // COMPQSIM_ENABLE_PROFILING,ADR 0009)时明确标记不可用,不以全零
+    // COMPQSIM_ENABLE_PROFILING)时明确标记不可用,不以全零
     // 冒充;误差轮次恒有效。
     const auto& stats = result.stats();
     const double norm_value = result.norm();  // 集体调用:所有 rank 配对
@@ -209,8 +209,7 @@ int run_simulate(const std::string& path, int extra_argc, char** extra_argv) {
                     stats.device_ms);
       }
     } else {
-      std::printf("[rank %d/%d] done: rounds=%zu (performance stats not collected; "
-                  "ADR 0009)\n",
+      std::printf("[rank %d/%d] done: rounds=%zu (performance stats not collected)\n",
                   rank, size, stats.encode_round_error_bounds.size());
       if (rank == 0) {
         std::printf("norm: %.12f\n", norm_value);

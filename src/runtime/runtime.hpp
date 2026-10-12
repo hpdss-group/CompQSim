@@ -17,7 +17,7 @@
 
 namespace compqsim {
 
-// 逐块流式初始化(分布式,ADR 0008 §4):各 rank 只构造自己持有的块
+// 逐块流式初始化(分布式):各 rank 只构造自己持有的块
 // (state 的分片身份决定块集;按 k 升序插入),零通信。块 0 的 owner
 // 构造振幅 0 为 1 的块,其余 owner 构造全零块。Raw 恒等编码零设备操作;
 // hipSZ 编码经上下文设备路径。任何时刻 Host 都不持有完整稠密态。
@@ -41,7 +41,7 @@ struct StagePreparation {
 };
 StagePreparation prepare_stage(const Stage& stage, std::uint32_t block_qubits);
 
-// 组执行(分布式执行的 executor 侧核心,ADR 0008 §7):
+// 组执行(分布式执行的 executor 侧核心):
 //   编码输入(按工作集槽位序 inputs[rank])→ 门执行 → 设备编码 → 回传,
 //   返回更新块(槽位序,含新元数据与载荷)。
 // 边界:不读取、不写入 CompressedState —— 持久分片提交(归属校验 +

@@ -133,7 +133,7 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
   CHECK_THROWS_AS(comm::decode_message(nullptr, 0), std::runtime_error);
 
 #if COMPQSIM_CONTRACT_CHECKS
-  // 以下五项为契约检查(ADR 0009):正式解码信任内部消息,不验证。
+  // 以下五项为契约检查:正式解码信任内部消息,不验证。
   // 坏 magic。
   std::vector<std::byte> bad_magic = bytes;
   bad_magic[0] = std::byte{0x00};

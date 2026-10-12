@@ -4,7 +4,7 @@
 // 同一 AoS 振幅顺序；对齐各自满足自身类型要求（Amplitude 8 / double2 16，
 // 字节拷贝不要求相等）。kernel 只依赖 double2，不使用 std::complex。
 //
-// 索引策略（M3 实测定案，证据见 docs/decisions/0004 附录与 benchmark/）：
+// 索引策略（M3 实测定案，实测证据见 benchmark/）：
 //   - 全部门采用"顺序合并访存 + 条件判断"骨架：grid-stride 连续遍历，命中的
 //     线程执行计算——在 BW1000 上稳定快于按有效索引稀疏枚举（8–18%），代价
 //     是部分线程空转；
@@ -234,7 +234,7 @@ __global__ void swap_kernel(double2* amps, std::uint64_t dim, std::uint64_t m0,
 
 // ---- lx 变体：控制位/操作数=0 的 CX/SWAP，LDS 片上交换（M3 实验 C2） ----
 //
-// 病理与形状结论（BW1000 实测，证据见 docs/decisions/0004 附录实验 C2）：
+// 病理与形状结论（BW1000 实测，实验 C2）：
 //   - 条件骨架下 CX(控制=0)/SWAP(含 0) 触及 N 个奇 16B 槽（64B 行的 1/4 利用），
 //     ~11.2 ms@n=28；旁观者满写变体（chunk/整行/向量/grid 扫描）无法逃离
 //     ~680 GiB/s 档——lane 需同时触及两个分离访存区域是其共性上限；
@@ -246,7 +246,7 @@ __global__ void swap_kernel(double2* amps, std::uint64_t dim, std::uint64_t m0,
 //     一支，无数据选择。
 //
 // 覆盖范围：伙伴 XOR 距离 < block span（512 振幅），即另一操作数位 ≤ 8；超出
-// 回退条件骨架（远距低位门仍为已知损失，见 ADR 0004 遗留）。
+// 回退条件骨架（远距低位门仍为已知损失）。
 
 constexpr std::uint64_t kLxSpanAmps = 512;  // kBlockThreads × 每 lane 2 振幅
 constexpr unsigned kLxMaxPartnerBit = 8;    // 2^8 = 256 < kLxSpanAmps

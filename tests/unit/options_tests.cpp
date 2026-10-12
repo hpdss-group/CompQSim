@@ -1,5 +1,5 @@
 // Options 契约测试(HIP-free)。backend 字段已删除(生产路径唯一 = HIP +
-// MPI 分布式引擎,ADR 0008);device_id 默认 -1 = auto(进入执行/查询
+// MPI 分布式引擎);device_id 默认 -1 = auto(进入执行/查询
 // 上下文前一次性解析,见 runtime/device_binding.hpp);通信打包阈值与
 // 窗口预算为纯性能参数(不进计划指纹)。
 #include <catch2/catch_test_macros.hpp>

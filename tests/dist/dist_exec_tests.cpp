@@ -1,4 +1,4 @@
-// 分布式执行正确性矩阵(np∈{1,2,4,8},一卡一 rank;ADR 0008 §11)。
+// 分布式执行正确性矩阵(np∈{1,2,4,8},一卡一 rank)。
 // 覆盖:强制分片(小 b/g,num_blocks ≥ 2R、单组跨多 owner)、真实多卡
 // 覆盖(group_count ≥ R 且各 rank 实际执行组数与计划精确一致)、随机电路
 // 对照 CPU 独立参考、集体查询(norm/amplitudes/z_expectation)、缩窗不变性
@@ -332,7 +332,7 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
 #endif
 }
 
-// 契约负例(ADR 0009):digest 校验仅存在于契约检查构建(Debug/显式开启),
+// 契约负例:digest 校验仅存在于契约检查构建(Debug/显式开启),
 // 与被测行为同一步门控 —— 正式构建下这两条用例不编译。
 #if COMPQSIM_CONTRACT_CHECKS
 TEST_CASE("query digest rejects mismatched arguments across ranks", "[dist][digest]") {

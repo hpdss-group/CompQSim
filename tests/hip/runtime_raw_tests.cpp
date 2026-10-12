@@ -4,9 +4,9 @@
 // 失败边界(规划期容量错误先于上下文创建;执行前验证保持已提交状态;
 // Host 预算一次性持久检查)。
 // 正确性对照:reference_sim(CPU 独立解释器,独立数值来源)与稠密 HIP
-// 执行(差分对照,共用执行器);容差口径见 ADR 0004/0005 分级。
+// 执行(差分对照,共用执行器);容差采用分级口径。
 // 执行组织:window_driver(R=1 分片,交换层 self fast path)—— 与
-// simulate() 生产路径同一驱动(ADR 0008),仅省略装配层的指纹/容量协调。
+// simulate() 生产路径同一驱动,仅省略装配层的指纹/容量协调。
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
@@ -138,7 +138,7 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
   compqsim::test::require_amplitudes_close(got, run_dense_hip(circuit));
 
   // 统计(R=1:本 rank 执行全部组):块次 = stages × num_blocks。计数/时间
-  // 断言仅在统计构建(ADR 0009)。
+  // 断言仅在统计构建。
 #if COMPQSIM_PROFILING
   const ExecutionPlan p = plan(circuit, options);
   const auto& stats = run.context->stats();
@@ -270,7 +270,7 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
 
 TEST_CASE("host budget check rejects oversized persistent state", "[runtime][raw]") {
   // 显式预算 1 MiB,状态 4 MiB:一次性持久检查在执行前抛出(初始化本身
-  // 不做预算检查;窗口期暂存由集体准入约束 —— ADR 0008 §5/§6)。
+  // 不做预算检查;窗口期暂存由集体准入约束)。
   const Circuit circuit = CircuitBuilder(18).h(0).cnot(0, 9).build();
   Options options = make_options(10, 12);
   options.host_memory_budget_mb = 1;

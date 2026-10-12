@@ -1,4 +1,4 @@
-// 集体通信探针驱动(ADR 0009 验收;配合 probe_interposer 使用,链接序使
+// 集体通信探针驱动(配合 probe_interposer 使用,链接序使
 // MPI 集体符号解析到拦截库)。在 Release 构建上以固定场景逐区间计数并
 // 断言精确等值 —— 验证"正式构建未引入诊断通信"。
 //
@@ -7,13 +7,13 @@
 //   assert        对照下方期望表断言精确等值;期望值由固定场景 + 计划
 //                 推导 + 调用清单独立得出,不以实测反填。
 //
-// 期望表口径 = ADR 0009 落地后的正式路径(契约检查/统计均关闭):
+// 期望表口径 = 正式路径(契约检查/统计均关闭):
 //   simulate(budget==0): 每窗口 2 次交换 × (Alltoall + Alltoallv) 描述
 //     协商,无任何 Allreduce/Allgather/Bcast;窗口数 W = Σ_stages ceil(组数/R)
 //     (budget==0 直接采用候选窗口,候选 = min(剩余组数, R))。
 //   simulate(budget 充足): 每窗口额外 +1 次准入 MIN Allreduce。
 //   冷单块 amplitude: owner 解码 + 振幅 Bcast(长度+数据)= 2 次 Bcast,
-//     位精确不经算术(ADR 0008 §9;-0.0 等位模式与 np 无关)。
+//     位精确不经算术。
 //   同块热查询: 缓存命中,0 次集体。
 //   norm(): 平方模求和 1 次 Allreduce。
 //   stats(): 纯本地读取,0 次集体。

@@ -1,4 +1,4 @@
-// CompressedState:按 BlockId 索引的编码块容器(分布式分片,ADR 0008 §4)。
+// CompressedState:按 BlockId 索引的编码块容器(分布式分片)。
 //
 // 分片规则经 BlockPlacement 值类型注入(内部实现与外部查询共用同一映射,
 // 策略调整只改 block_placement.hpp 与装配点):owner(id) = id mod R,
@@ -60,7 +60,7 @@ class CompressedState {
   void replace_block(compression::CompressedBlock&& block);
 
   // 记录当前组待提交新载荷字节数(提交期新旧共存入峰值统计;仅契约/
-  // 统计构建调用 —— 正式构建不维护峰值,ADR 0009 §7)。
+  // 统计构建调用 —— 正式构建不维护峰值)。
   void note_transient(std::uint64_t pending_bytes);
 
   StorageStats storage_statistics() const;

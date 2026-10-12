@@ -1,6 +1,6 @@
 // hipSZ 契约探针(仅测试使用;生产适配在 src/backend/hip/hipsz_codec.hip,
 // 逻辑同源:守护、容量上界、严格误差界、清零契约)。
-// 已核实的库事实(ADR 0006):
+// 已核实的库事实:
 //   - 专用 f64 接口 errorBound 为 double(通用接口经 float 截断,弃用);
 //   - compress 内部同步,长度获取发生 1 或 2 次阻塞 D2H(第二次有条件);
 //   - decompress 不清零输出,rate-0 块不解码写入——必须先 memset 0;
@@ -21,7 +21,7 @@
 
 namespace compqsim::test::hipsz {
 
-// 容量上界(plain f64;实例测试可验证不可证明,推导见 ADR 0006)。
+// 容量上界(plain f64;实例测试可验证不可证明)。
 inline std::uint64_t capacity_bound(std::size_t nb_ele) {
   const std::uint64_t blocks = (static_cast<std::uint64_t>(nb_ele) + 31) / 32;
   const std::uint64_t rate_ofs = ((static_cast<std::uint64_t>(nb_ele) + 32767) / 32768) * 1024;

@@ -234,7 +234,7 @@ TEST_CASE("loopback injected post-transfer failure takes the job-failure entry",
   CHECK(op1.complete().empty());
 }
 
-// 契约负例(ADR 0009):消息超界检查与就绪协同失败仅契约构建。
+// 契约负例:消息超界检查与就绪协同失败仅契约构建。
 #if COMPQSIM_CONTRACT_CHECKS
 TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopback]") {
   comm::ExchangeConfig cfg;

@@ -1,4 +1,4 @@
-// 窗口准入纯逻辑(ADR 0008 §6):local_max = 候选组序列的最长可容纳前缀。
+// 窗口准入纯逻辑:local_max = 候选组序列的最长可容纳前缀。
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>

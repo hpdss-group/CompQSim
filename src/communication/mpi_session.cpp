@@ -98,7 +98,7 @@ void build_topology(ExecutionSession& st) {
 ExecutionSessionInfo initialize_execution_session(int& argc, char**& argv) {
   ExecutionSession& st = session();
   if (st.finalized) {
-    // 首版单会话(ADR 0010 §2):finalize 后拒绝重建。拥有模式下这是
+    // 首版单会话:finalize 后拒绝重建。拥有模式下这是
     // MPI 的硬限制;借用模式下 MPI 仍活着,是本库的单会话选择。
     throw_invalid(
         st.owned
@@ -186,7 +186,7 @@ void finalize_execution_session() {
   if (!st.initialized || st.finalized) {
     return;  // no-op(未初始化)
   }
-  // 关闭契约前置守卫(轻量本地守卫,两构建一致,ADR 0009 §5):未完成
+  // 关闭契约前置守卫(轻量本地守卫,两构建一致):未完成
   // 交换轮 = 调用误用,本地抛出且不动任何会话资源;调用者可完成该轮后
   // 重新 finalize。不插入 Barrier(Barrier 不能替代通信完成,也不建立
   // 资源安全条件;通信资源由"各调用同步完成"的结构性质保证)。
@@ -261,7 +261,7 @@ double allreduce_max_f64(double value) {
 namespace {
 
 // 打包归约共用:长度一致性由调用方(统计字段布局)保证,此处只守 MPI
-// 计数表示范围(执行能力,ADR 0009)。
+// 计数表示范围(执行能力)。
 int span_count(std::size_t n, const char* where) {
   if (n > static_cast<std::size_t>(0x7FFFFFFF)) {
     throw std::runtime_error(std::string("compqsim: ") + where +

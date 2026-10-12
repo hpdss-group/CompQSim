@@ -1,4 +1,4 @@
-// 有界组窗口执行驱动(ADR 0008 §6)。替代旧单进程 execute 外层循环:
+// 有界组窗口执行驱动。替代旧单进程 execute 外层循环:
 // 每 Stage 按组序升序切窗口(每 executor 至多一组),窗口内
 //   集体准入(最长可容纳前缀,Allreduce MIN)
 //   → 输入交换(owner→executor,经 BlockExchange)
@@ -6,11 +6,11 @@
 //   → 输出回送(executor→原 owner,固定回送)
 //   → owner 校验归属 + 三段校验 → replace_block 提交
 // 两次交换各以块数单计数核对收发集合(缺失/多余/重复均为计数不符,
-// 两构建一致,ADR 0009 §5);缺哪块由 executor 侧按 id 查找指出。
+// 两构建一致);缺哪块由 executor 侧按 id 查找指出。
 // 窗口两次交换本身即同步点;Stage 屏障语义由交换边界承担(进入下一
 // 窗口前本 rank 无未完成设备工作与通信请求)。
 //
-// 错误分类(ADR 0008 §10):
+// 错误分类:
 //   - std::invalid_argument = 协调性配置不可行(窗口预算/Host 预算),
 //     各 rank 在安全点一致抛出,走普通异常路径;
 //   - std::runtime_error = 协议类不可恢复错误(意外块/重复块),由

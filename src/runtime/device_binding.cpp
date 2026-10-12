@@ -7,7 +7,7 @@
 
 namespace compqsim {
 
-// 设备解析的错误边界(ADR 0009):device_count 是本 rank 的本地设备
+// 设备解析的错误边界:device_count 是本 rank 的本地设备
 // 状态,依赖它的失败(无可见设备 / 序号越界 / auto 无卡可绑)可能只发生
 // 在一个 rank → std::runtime_error,simulate() 执行区统一 Abort,不做
 // 归约。仅纯参数守卫(device_id 取值非法、auto 模式 local_rank 非法)是

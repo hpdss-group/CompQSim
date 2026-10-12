@@ -1,4 +1,4 @@
-// 链接期工厂的 CPU 构建实现:生产执行路径唯一 = HIP(ADR 0004/0005),
+// 链接期工厂的 CPU 构建实现:生产执行路径唯一 = HIP,
 // 未编入 HIP 后端时明确报错,不提供替代执行路径。
 #include "backend/execution_context.hpp"
 

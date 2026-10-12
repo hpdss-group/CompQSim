@@ -1,6 +1,6 @@
 // Executor 契约：稠密门执行的 Host 预处理（GPU-only 生产 + CPU-only 参考）。
 //
-// 分工（见 docs/decisions/0004-dense-gpu-executor-contract.md）：
+// 分工：
 //   - CPU 只承担 Host 职责：门参数预计算（prepare_gates / PreparedGate）、
 //     kernel 提交调度与内存管理；不提供生产级 CPU 态模拟路径。
 //   - HIP 执行入口在 src/backend/hip/executor.hpp（HIP 类型不离开该目录）。

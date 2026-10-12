@@ -3,7 +3,7 @@
 // Runtime 的缓冲或流;查询开销与模拟统计分开记录。
 //
 // 本轮提供:振幅(单点 / 批量按块合并)、计算基概率、二范数、Pauli-Z
-// 串期望、运行统计。shots 采样后移(未决契约见 ADR 0007)。
+// 串期望、运行统计。shots 采样后移。
 #pragma once
 
 #include <cstddef>
@@ -41,7 +41,7 @@ struct RunStats {
   double execute_wall_ms = 0.0;
   double host_submit_ms = 0.0;
   double device_ms = 0.0;
-  // 性能统计可用性(ADR 0009):仅 COMPQSIM_ENABLE_PROFILING 构建采集并
+  // 性能统计可用性:仅 COMPQSIM_ENABLE_PROFILING 构建采集并
   // 在 simulate() 集合区归约;false = 上方计数/时间未采集(不以全零冒充
   // 有效结果,也不把本 rank 局部值当全局值)。误差界与此开关无关(恒记录)。
   bool performance_collected = false;

@@ -179,7 +179,7 @@ TEST_CASE("begin snapshots outbound blocks; caller storage is free after begin",
   CHECK(received[0].payload.front() == std::byte{0x11});
 }
 
-// 契约负例(ADR 0009):接收预算与消息超界的检查(及就绪确认协同失败)
+// 契约负例:接收预算与消息超界的检查(及就绪确认协同失败)
 // 仅存在于契约检查构建;与被测行为同一步门控。
 #if COMPQSIM_CONTRACT_CHECKS
 TEST_CASE("receive budget shortfall fails the readiness barrier on all ranks",

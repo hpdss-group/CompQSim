@@ -1,14 +1,14 @@
-// simulate():公共执行入口的分布式(SPMD 集体)装配,ADR 0008/0009。
+// simulate():公共执行入口的分布式(SPMD 集体)装配。
 // 本实现位于 compqsim_dist(COMPQSIM_WITH_MPI=ON);CPU 无 MPI 构建由
 // simulate_stub 提供编译期互斥的报错实现。
 //
-// 集体契约(ADR 0009):面向可信 SPMD 调用,各 rank 以相同 circuit/options
+// 集体契约:面向可信 SPMD 调用,各 rank 以相同 circuit/options
 // 调用;正式构建不验证该前提(计划指纹/物理唯一性检查仅契约构建执行)。
 // 流程:会话检查 → 校验(执行区外,一致)→ [契约]物理唯一性 → 规划
 // + [契约]指纹校验 → context 创建 → 分片初始化 → 有界窗口执行
 // → 统计归约 → 结果构造(结果身份 run_id 分配,无通信)。
 //
-// 错误边界(ADR 0009,两构建一致):执行区覆盖设备解析到结果构造全程;
+// 错误边界(两构建一致):执行区覆盖设备解析到结果构造全程;
 // UniformConfigError(可证全体一致的封闭站点)→ 普通重抛(CLI rc=2 经
 // invalid_argument 基类保持);其余一切失败(可能单 rank 的分配/HIP/MPI/
 // 协议错误)→ 本 rank 诊断 + MPI_Abort(42),不做集体协调恢复。
@@ -46,7 +46,7 @@ namespace {
   throw std::invalid_argument("compqsim: " + what);
 }
 
-// 打包归约(ADR 0009 统计):同类型同操作的字段一次 Allreduce。字段布局
+// 打包归约:同类型同操作的字段一次 Allreduce。字段布局
 // 只在本函数定义(写入与读回成对相邻);RunStats 增删字段时只改这里。
 // 仅统计构建(COMPQSIM_ENABLE_PROFILING)在 simulate 集合区调用。
 [[maybe_unused]] void reduce_global_stats(RunStats& stats) {
@@ -83,7 +83,7 @@ namespace {
 }  // namespace
 
 SimulationResult simulate(const Circuit& circuit, const Options& options) {
-  // 公共入口 = 内部 SPMD 装配的默认策略委托(executor 轮转,ADR 0008 §6)。
+  // 公共入口 = 内部 SPMD 装配的默认策略委托(executor 轮转)。
   return detail::simulate_spmd(circuit, options, ExecutorPolicy::kRoundRobin);
 }
 
@@ -103,7 +103,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   const int R = info.size;
 
   try {
-    // ---- 执行区(ADR 0009 §错误边界)----
+    // ---- 执行区----
     // 设备绑定:一次性解析(-1=auto);纯参数守卫失败 → UniformConfigError,
     // 依赖本地设备状态的失败(可能单 rank)→ std::runtime_error,落入下方
     // 执行失败 Abort(不新增归约)。
@@ -168,7 +168,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       }
     }
 
-    // context 创建:设备资源失败可能只发生在一个 rank(执行类,ADR 0009)。
+    // context 创建:设备资源失败可能只发生在一个 rank(执行类)。
     // 契约构建经 AND 协调后一致报错;正式构建本地失败即时进入 Abort
     //(不假设其余 rank 同点失败;它们由 MPI_Abort 终止)。
     std::unique_ptr<ExecutionContext> context;
@@ -208,7 +208,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     const WindowScheduler scheduler(R, executor_policy);
     execute_distributed(execution_plan, state, effective, *context, exchange, scheduler);
 
-    // 统计(ADR 0009):仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
+    // 统计:仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
     // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间
     // 保持未采集标记(不以全零冒充、不退化为本 rank 值)。误差轮次由驱动
     // 按全体一致值逐 Stage 记录,与此开关无关。stats() 事后纯本地读取。

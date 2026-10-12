@@ -2,12 +2,12 @@
 
 A Compression-Centric Quantum Circuit Simulator（以压缩态为中心的量子电路模拟器）
 
-> 当前处于**分布式多节点基线(ADR 0008/0010)**。前端、伙伴封闭块组规划、
+> 当前处于**分布式多节点基线**。前端、伙伴封闭块组规划、
 > hipSZ 压缩编码与结果查询已闭环;执行引擎为 SPMD 分布式(有界组窗口 +
 > 固定 owner + 描述协商式 MPI 交换),单节点 np∈{1,2,4,8} 已验收(R=1
 > 冻结基线逐字节一致、np 无关性 raw/hipSZ 均字节级成立)。多节点基线
-> (会话专用通信域/节点拓扑、placement/调度封装、交换生命周期、启动层,
-> ADR 0010)在 4 节点 DCU 集群验收。所有权迁移等后移项见 docs/architecture.md。
+> (会话专用通信域/节点拓扑、placement/调度封装、交换生命周期、启动层)
+> 在 4 节点 DCU 集群验收。所有权迁移等后移项见 docs/architecture.md。
 
 ## 当前状态
 
@@ -19,24 +19,24 @@ A Compression-Centric Quantum Circuit Simulator（以压缩态为中心的量子
 | CircuitBuilder（17 门规范集 + barrier + 末尾测量，共享校验路径） | 已完成 |
 | OpenQASM 2 静态子集读取器（`parse_qasm2` / `load_qasm2`，错误带行列） | 已完成 |
 | 公共电路校验（`validate_circuit`，覆盖 Builder/QASM/手工构造） | 已完成 |
-| 块组规划与条件位优化（mixing 闭包 Stage + D4 Outer 模板） | 已完成（ADR 0005） |
-| hipSZ 有损编码适配（守护/回退/混合编码/误差预算） | 已完成（ADR 0006） |
-| 分布式执行（窗口驱动/固定 owner/线格式 v1/会话契约/集体查询 digest） | 已完成（ADR 0008；单节点 8 rank 验收） |
-| 多节点执行基线（专用通信域+节点拓扑/BlockPlacement/WindowScheduler/交换生命周期 ExchangeOperation） | 已完成（ADR 0010；双节点 2×4/2×8 与四节点冒烟验收） |
-| 多节点启动层（2282 入口/PRRTE ssh agent/UCX 数据面/部署与验收分离/PASS-FAIL-NOT_RUN 证据口径） | 已完成（ADR 0010） |
+| 块组规划与条件位优化（mixing 闭包 Stage + D4 Outer 模板） | 已完成 |
+| hipSZ 有损编码适配（守护/回退/混合编码/误差预算） | 已完成 |
+| 分布式执行（窗口驱动/固定 owner/线格式 v1/会话契约/集体查询 digest） | 已完成（单节点 8 rank 验收） |
+| 多节点执行基线（专用通信域+节点拓扑/BlockPlacement/WindowScheduler/交换生命周期 ExchangeOperation） | 已完成（双节点 2×4/2×8 与四节点冒烟验收） |
+| 多节点启动层（2282 入口/PRRTE ssh agent/UCX 数据面/部署与验收分离/PASS-FAIL-NOT_RUN 证据口径） | 已完成 |
 | CLI（前端检查 + `--qasm <file> --simulate`，mpirun 启动或 singleton 直跑） | 已完成 |
 | 电路语料（BMQSim 固定回归入库 + MQT Bench 主语料本地生成、显式传路径） | 已完成 |
 | 公开头独立包含检查、单元/MPI/dist 测试、依赖方向守卫（HIP/hipSZ/MPI） | 已完成 |
 | R=1 冻结基线（tests/data/baseline/）与 hipSZ 确定性结论 | 已冻结（M0，判据一次性固定） |
-| 所有权迁移、双槽重叠、GPU-aware MPI/RCCL、shots | **后移**（ADR 0008/0010 §范围） |
+| 所有权迁移、双槽重叠、GPU-aware MPI/RCCL、shots | **后移** |
 
 ## 快速开始
 
 ```bash
-# 日常检查(两固定 HIP 构建,ADR 0009)
+# 日常检查(两固定 HIP 构建)
 scripts/run_checks.sh
 
-# 分布式完整验收(单节点四腿,ADR 0009 §9)
+# 分布式完整验收(单节点四腿)
 scripts/run_dist_checks.sh
 
 # 多节点验收(4 节点 DCU 集群;hostfile 条目 "10.18.133.80 slots=8")
@@ -82,10 +82,9 @@ corpus/mqtbench/ 的 PROVENANCE.md 与 MANIFEST.sha256。
 - `benchmark/` 性能基准（gate_kernel 单门 / blocked_sim 四组对照，经 mpirun 启动）
 - `scripts/` 工程驱动脚本（run_checks.sh cpu|hip|mpi 一键检查、run_dist_checks.sh np=8 全量、check_deps.sh 依赖方向守卫）
 - `utils/` 具体工具（语料生成 generate_mqt_corpus）；将来编译型辅助程序按 cuda-quantum 惯例作 CMake 目标也放这里
-- `docs/` 架构、开发指南与决策记录（ADR；分布式架构与协议见 0008）
+- `docs/` 架构与开发指南
 
 ## 文档
 
 - [docs/architecture.md](docs/architecture.md) —— 模块职责、依赖方向、分布式执行接入位置
 - [docs/development.md](docs/development.md) —— 构建方法、DTK/MPI 配置、四配置矩阵
-- [docs/decisions/](docs/decisions/) —— 决策记录（ADR，只增不改；分布式架构见 0008）

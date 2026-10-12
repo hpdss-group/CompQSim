@@ -1,4 +1,4 @@
-// BlockPlacement:BlockId → rank 的分片归属映射(值类型,ADR 0008 §4)。
+// BlockPlacement:BlockId → rank 的分片归属映射(值类型)。
 //
 // 职责边界:回答"这是什么逻辑块的 owner / 本地下标 / 某 rank 持有哪些块"。
 // 存储(CompressedState)、初始化、结果查询、窗口回送路由统一经本类型

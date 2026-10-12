@@ -3,13 +3,13 @@
 
 # 本文件分三段:
 #   ① CompQSim 当前实际消费的变量(活跃);
-#   ② RCCL/训练栈变量(为 ADR 0008 后移的 RCCL 接入预留,当前无消费者,
+#   ② RCCL/训练栈变量(为后移的 RCCL 接入预留,当前无消费者,
 #      整块注释 —— 取消注释即恢复);
 #   ③ 站点专属注释块(文末,选用时取消注释)。
 # 注意:本文件会被 source 进交互 shell 与 set -euo pipefail 的脚本,只
 # 导出有消费者的变量;尤其**不导出 COMPQSIM_MPI_HOSTFILE** —— 它是
 # tests/mpi/run_mpi.sh 的"跨节点开关",一旦进入 shell 环境,所有单节点
-# MPI 测试腿会静默切成跨节点(pml 翻 UCX,ADR 0009 §8 的 ASan 数据损坏
+# MPI 测试腿会静默切成跨节点(pml 翻 UCX 的 ASan 数据损坏
 # 路径)。需要手动跨节点时按需显式设置:
 #   COMPQSIM_MPI_HOSTFILE=$COMPQSIM_HOSTFILE bash tests/mpi/run_mpi.sh <np> <exe>
 
@@ -21,11 +21,11 @@ export OMP_NUM_THREADS=1
 export COMPQSIM_MPI_SSH_AGENT="ssh -p ${COMPQSIM_SSH_PORT} ${COMPQSIM_SSH_OPTS}"
 # COMPQSIM_MPI_HOSTFILE 有意不设(见文件头);COMPQSIM_MPI_PML 也不设:
 # run_mpi.sh 按单/跨节点自动选择(单节点 ob1、跨节点默认 UCX;ob1 跨节点
-# 在 MPI_Init 挂起 —— ADR 0010 §5)。
+# 在 MPI_Init 挂起)。
 
 # ===== ② RCCL / 训练栈变量(接入 RCCL 时取消注释;当前无消费者)=====
 # 说明:CompQSim 现走 MPI+UCX,HIP 之外的这些导出对当前路径无效;
-# RCCL/GPU-aware 传输接入(ADR 0008 后移项)时按需恢复。
+# RCCL/GPU-aware 传输接入(后移项)时按需恢复。
 # export PYTHONWARNINGS=ignore
 # export TOKENIZERS_PARALLELISM=false
 # export TORCH_CPP_LOG_LEVEL=fatal

@@ -1,4 +1,4 @@
-// 设备绑定纯函数(ADR 0008 §3)。requested 语义 = Options::device_id:
+// 设备绑定纯函数。requested 语义 = Options::device_id:
 //   -1 = auto:可见设备数 == 1 → 设备 0(“每进程一张可见卡”的调度器隔离
 //       部署);否则 device = local rank,local_rank ≥ device_count 抛错;
 //    ≥ 0 = 显式覆盖,校验 < device_count。

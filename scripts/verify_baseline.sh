@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 冻结基线只读复核(工具随仓库交付;ADR 0009 验收 §基线比对)。
+# 冻结基线只读复核(工具随仓库交付)。
 #
 # 与 exp/run_baseline.sh(当初的冻结驱动)不同:本脚本绝不写
 # tests/data/baseline/,新结果写入临时目录(用后即删),比对剔除元信息
@@ -42,7 +42,7 @@ bmq_ok=(bv cat_state ghz ising qaoa qft qsvm)
 for fam in "${mqt_families[@]}"; do
   for sz in 5q 8q; do
     if [[ ! -f "$root/corpus/mqtbench/${fam}_${sz}.qasm" ]]; then
-      echo "verify_baseline: missing corpus/mqtbench/${fam}_${sz}.qasm (frozen baseline covers the MQT corpus; see docs/development.md)" >&2
+      echo "verify_baseline: missing corpus/mqtbench/${fam}_${sz}.qasm (frozen baseline covers the MQT corpus; regenerate via utils/generate_mqt_corpus.sh)" >&2
       exit 2
     fi
   done

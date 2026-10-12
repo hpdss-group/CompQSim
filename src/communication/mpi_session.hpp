@@ -1,6 +1,6 @@
 // MPI 会话与集合通信薄封装(内部头;仅 src/communication/ 与 tests/mpi/
 // 可包含 <mpi.h> —— check_deps 守卫)。实现公共头
-// include/compqsim/execution_session.hpp 的契约(ADR 0008 §2)。
+// include/compqsim/execution_session.hpp 的契约。
 #pragma once
 
 #include <cstdint>
@@ -21,7 +21,7 @@ bool allreduce_and(bool value);
 double allreduce_sum_f64(double value);
 double allreduce_max_f64(double value);
 
-// 打包归约(ADR 0009 统计):同类型同操作的多个字段一次 Allreduce,
+// 打包归约:同类型同操作的多个字段一次 Allreduce,
 // 长度必须全体一致;n 超过 MPI 计数限制时抛错。
 void allreduce_sum_u64_span(std::uint64_t* values, std::size_t n);
 void allreduce_max_u64_span(std::uint64_t* values, std::size_t n);
@@ -54,7 +54,7 @@ namespace detail {
 // 未完成交换轮计数(供 MpiBlockExchange 记账;Loopback 无会话不参与):
 // begin 开启、complete 成功/可清理失败或操作对象放弃(abandon)关闭,
 // 严格成对。finalize 以“计数 == 0” 为前置守卫(轻量本地守卫,两构建
-// 一致,ADR 0009 §5)。
+// 一致)。
 void note_exchange_round_open();
 void note_exchange_round_closed();
 

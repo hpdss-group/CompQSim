@@ -1,4 +1,4 @@
-// 设备绑定支撑 API 的 HIP 实现(ADR 0008 §3):可见设备数与稳定物理标识。
+// 设备绑定支撑 API 的 HIP 实现:可见设备数与稳定物理标识。
 #include "backend/execution_context.hpp"
 
 #include <cstdio>

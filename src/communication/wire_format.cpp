@@ -132,7 +132,7 @@ std::size_t envelope_header_size(const compression::BlockMeta& meta) {
 std::uint64_t single_block_upper_bound(const std::string& codec,
                                        std::uint32_t block_qubits) {
   // 覆盖 hipSZ 回退 Raw 的更大载荷:上界取 max(codec 编码上界, raw 块字节)
-  // —— 与 runtime 容量校验同式(ADR 0008 §6 双覆盖公式的块侧)。
+  // —— 与 runtime 容量校验同式。
   const std::uint64_t raw_bytes = std::uint64_t{1} << (block_qubits + 4);  // 2^b × 16
   const std::uint64_t block_bound =
       std::max(compression::max_encoded_bytes(codec, block_qubits), raw_bytes);
@@ -186,7 +186,7 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
   // 解析必需骨架(两构建一致):头部/信封字段必须读出以推进位置,count
   // 是循环边界,payload_len 是定位下一块的唯一依据,未知 codec 码无法
   // 确定信封参数段长度。magic/version/类型/payload_len 一致性/尾随字节
-  // 五项验证为契约检查(ADR 0009):正式解码信任内部消息(协商长度与
+  // 五项验证为契约检查:正式解码信任内部消息(协商长度与
   // 自有编码器保证),Reader::need(保留的轻量守卫)仍防护一切越界读。
   Reader r{data, len};
   if constexpr (kContractChecks) {

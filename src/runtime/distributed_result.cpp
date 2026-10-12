@@ -1,4 +1,4 @@
-// SimulationResult 实现(分布式,ADR 0008 §9;本文件位于 compqsim_dist)。
+// SimulationResult 实现(分布式;本文件位于 compqsim_dist)。
 // 结果拥有最终编码状态的本 rank 分片,按需解码查询;查询为文档化集体
 // 调用(各 rank 参数一致,SPMD 程序序保证配对)——
 //   norm()/z_expectation():owned 块部分和 → Allreduce → 聚合一次;
@@ -43,7 +43,7 @@ void require_session(const char* where) {
   }
 }
 
-// 查询执行段失败(解码/取块归约/分配/HIP/MPI,ADR 0009 §错误边界):
+// 查询执行段失败(解码/取块归约/分配/HIP/MPI):
 // 本 rank 诊断 + Abort。守卫类失败(参数/生命周期/契约)在进入执行段前
 // 已普通抛出;正确调用下其他 rank 由 Abort 终止,不承诺可恢复。
 [[noreturn]] void abort_execution(const char* where, const std::exception& e) {
@@ -52,7 +52,7 @@ void require_session(const char* where) {
   communication::session_abort(42);
 }
 
-// 查询参数摘要(原 ADR 0008 §9;ADR 0009 起为契约检查,正式构建不执行):
+// 查询参数摘要(契约检查,正式构建不执行):
 // digest = FNV-1a(查询类型标签, run_id, 参数)。区分 amplitude(0) 与
 // probability(0),发现各 rank 查询不同次模拟的结果;Allreduce MIN==MAX
 // 校验(集体调用序由 SPMD 程序序保证)。

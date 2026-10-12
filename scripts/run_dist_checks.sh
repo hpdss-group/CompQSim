@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 分布式全量验收(ADR 0009 验收分层;需先 scripts/run_checks.sh 全绿,
+# 分布式全量验收(需先 scripts/run_checks.sh 全绿,
 # 两个固定构建已就绪)。四腿:
 #   ① Release(正式路径:契约检查关、统计关):dist 数值矩阵 np∈{1,2,4,8}
 #      (raw+hipSZ 场景在同一二进制,COMPQSIM_WITH_HIPSZ 恒 ON)+ MQT 金值

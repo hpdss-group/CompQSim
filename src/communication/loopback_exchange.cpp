@@ -106,7 +106,7 @@ struct LoopbackOp : ExchangeOperation::Impl {
     }
     if constexpr (kContractChecks) {
       // 就绪确认:任一端点校验失败 → 全体协同失败(不悬挂)。契约检查
-      // 专用(ADR 0009);正式构建无延迟失败机制。协同失败 = 可清理
+      // 专用;正式构建无延迟失败机制。协同失败 = 可清理
       // 失败(请求未"贴出"数据未消费语义对齐 MPI):消费本轮后抛出,
       // 交换器可复用。
       for (const auto& ep : net->endpoints) {

@@ -1,5 +1,5 @@
-// WindowScheduler:窗口 executor 分配与窗口切分的纯策略模块(ADR 0008 §6
-// 的策略收敛点)。不调用 MPI、不分配设备资源;相同输入产生相同输出。
+// WindowScheduler:窗口 executor 分配与窗口切分的纯策略模块。不调用
+// MPI、不分配设备资源;相同输入产生相同输出。
 //
 // 与 BlockPlacement 的边界:placement 回答"块的权威 owner 是谁"(持久),
 // 调度回答"这一轮哪个 rank 计算哪个组"(瞬态);两者可指向同一 rank,
@@ -18,7 +18,7 @@
 
 namespace compqsim {
 
-// executor 分配策略。kRoundRobin = group mod R(默认,ADR 0008 §6);
+// executor 分配策略。kRoundRobin = group mod R(默认);
 // kRoundRobinShifted = (group + 1) mod R —— 测试专用:同为窗口内排列,
 // 用于证明计算结果与调度公式解耦(经 detail::simulate_spmd 显式参数
 // 注入,无进程级全局状态)。

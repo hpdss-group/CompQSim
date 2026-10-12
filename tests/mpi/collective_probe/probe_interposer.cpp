@@ -1,4 +1,4 @@
-// 集体通信探针拦截库(ADR 0009 验收:验证正式构建未引入诊断通信)。
+// 集体通信探针拦截库(验证正式构建未引入诊断通信)。
 // 标准 MPI profiling 接口:拦截 MPI_Allreduce / MPI_Alltoall / MPI_Alltoallv /
 // MPI_Allgather / MPI_Bcast,直转对应 PMPI_*(无 dlsym)。驱动程序经链接序
 //(拦截库先于 libmpi)使符号解析到此处;探针驱动通过下面的 C 接口划定

@@ -3,7 +3,7 @@
 # （基准程序为 HIP 编译单元，属于被守卫边界的一部分）；
 # hipSZ 头文件（hipSZ.h / hipSZ/）只允许出现在 src/backend/hip 与 tests/hip；
 # MPI 头文件（mpi.h 等）只允许出现在 src/communication 与 tests/mpi
-# （公开头与 core 数据模型保持 MPI-free，见 ADR 0008）。
+# （公开头与 core 数据模型保持 MPI-free）。
 # 扫描范围含 utils/（其中的 baseline_dump 是链接 compqsim_dist 的编译单元）。
 set -euo pipefail
 

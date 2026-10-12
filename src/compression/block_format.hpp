@@ -63,8 +63,8 @@ CodecParams make_requested_params(const std::string& codec, double abs_error_bou
 // 每块编码载荷的保守容量上界(字节)。
 //   raw:块字节精确(2^b × 16);
 //   hipsz(plain f64):ceil(nbEle/32)×129B + ceil(nbEle/32768)×1024B,
-//     nbEle = 2^(b+1)(交错 re/im 的 double 数)。推导前提与版本重验证
-//     约束记录在 ADR 0006;实例测试只能验证不能证明该界。
+//     nbEle = 2^(b+1)(交错 re/im 的 double 数)。实例测试只能验证不能
+//     证明该界。
 std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits);
 
 }  // namespace compression

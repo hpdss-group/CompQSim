@@ -54,8 +54,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
 
   MpiBlockExchange::State* ex = nullptr;  // 非拥有;交换器须存活至本操作完成或析构
   // submit 期本地校验失败原因(空 = 通过)。仅契约构建使用:正式构建的
-  // 本地失败直接抛出,由 simulate() 执行区统一 Abort(ADR 0009 —— 不假设
-  // 各 rank 同点失败,不做就绪协调)。
+  // 本地失败直接抛出,由 simulate() 执行区统一 Abort(不假设各 rank
+  // 同点失败,不做就绪协调)。
   std::string error;
   // submit 产物:按目标端点分组的完整线格式消息(发送缓冲,complete 的
   // Waitall 成功前不得复用/释放 —— 生命周期规则)。
@@ -80,7 +80,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
       // ③ 集体确认全体就绪:任一端点失败 → 全体协同抛出(本端带因,
       // 无因报 peer),不留未匹配请求。R==1 的 fast path 也必须先过就绪
       // 确认(submit 期的本地校验失败同样要在此暴露)。正式构建不执行
-      // 本确认(ADR 0009:诊断通信不进入正式路径;失败一律经执行区 Abort)。
+      // 本确认(诊断通信不进入正式路径;失败一律经执行区 Abort)。
       if (!allreduce_and(error.empty())) {
         const std::string reason =
             error.empty() ? std::string("peer rank failed exchange validation") : error;

@@ -1,4 +1,4 @@
-// 线格式 v1(ADR 0008 §8):块消息的显式序列化。小端、版本化;
+// 线格式 v1:块消息的显式序列化。小端、版本化;
 // 进程内 BlockMeta 原生对象(std::string/variant)不得直接充当协议,
 // 跨进程序列化只经本模块。聚合保持逻辑块边界(核心约定四):一条消息
 // 可含多块,块信封自描述,聚合不改变逻辑块大小、不重新压缩。
@@ -17,7 +17,7 @@ namespace compqsim {
 namespace communication {
 
 // 消息类型:多块聚合 / 超阈值单块。查询不经线格式(振幅取回为
-// owner 解码 + Bcast,ADR 0008 §9);预留码 AMP_REPLY/CONTROL 已随该
+// owner 解码 + Bcast);预留码 AMP_REPLY/CONTROL 已随该
 // 设计定案移除,新增类型须改版本号。
 enum class MessageType : std::uint8_t {
   kBlockBatch = 1,   // 聚合消息:块数 ≤ K 且整条 ≤ B
@@ -46,7 +46,7 @@ std::size_t envelope_header_size(const compression::BlockMeta& meta);
 std::uint64_t single_block_upper_bound(const std::string& codec,
                                        std::uint32_t block_qubits);
 
-// 消息上界(双覆盖,ADR 0008 §6):max(B, 单块包上界)。B 为整条聚合消息
+// 消息上界(双覆盖):max(B, 单块包上界)。B 为整条聚合消息
 // 字节上限(含消息头与全部块信封)。
 std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
                                   const std::string& codec, std::uint32_t block_qubits);

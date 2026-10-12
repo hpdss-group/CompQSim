@@ -10,13 +10,13 @@ option(COMPQSIM_WITH_HIPSZ
        "Build the hipSZ compression adapter (requires a hipSZ install; enabled via the \
 dtk-hip-*-hipsz presets, never by directory sniffing)" OFF)
 option(COMPQSIM_WITH_MPI
-       "Build the distributed execution layer (requires OpenMPI; ADR 0008/0009). Enables \
+       "Build the distributed execution layer (requires OpenMPI). Enables \
 compqsim_dist (the sole simulate() implementation) and the MPI test suite" OFF)
 option(COMPQSIM_WITH_TESTS "Build tests" ON)
 option(COMPQSIM_WITH_EXAMPLES "Build examples" ON)
 
 # ---------------------------------------------------------------------------
-# 契约检查/性能统计双开关(ADR 0009)。正式构建信任调用者,诊断通信与纯
+# 契约检查/性能统计双开关。正式构建信任调用者,诊断通信与纯
 # 统计不进入执行路径;契约检查默认跟随 Debug 构建类型,统计默认关闭
 # (需要统计时用临时构建目录开启重建,见 scripts/run_dist_checks.sh)。
 # 同一次 MPI 作业必须使用一致构建 —— 调用前提,不做运行期检查。
@@ -28,10 +28,10 @@ endif()
 unset(_compqsim_build_type_upper)
 option(COMPQSIM_ENABLE_CONTRACT_CHECKS
        "Check internal SPMD contracts (query digest, plan fingerprint, wire \
-validation, exchange readiness); trusted-off in release builds (ADR 0009)"
+validation, exchange readiness); trusted-off in release builds"
        ${COMPQSIM_CONTRACT_CHECKS_DEFAULT})
 option(COMPQSIM_ENABLE_PROFILING
-       "Collect run statistics and reduce them inside simulate() (ADR 0009)"
+       "Collect run statistics and reduce them inside simulate()"
        OFF)
 
 # 配置单源:库与测试统一链接本目标、统一读取 src/build_config.hpp,
@@ -180,7 +180,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # ---------------------------------------------------------------------------
-# Distributed execution layer (COMPQSIM_WITH_MPI=ON; ADR 0008)。
+# Distributed execution layer (COMPQSIM_WITH_MPI=ON)。
 # simulate()/SimulationResult 的唯一实现在此(旧单进程实现已删除);
 # CPU 无 MPI 构建由 core 内 stub 提供编译期互斥的报错实现。
 if(COMPQSIM_WITH_MPI)
@@ -336,7 +336,7 @@ if(COMPQSIM_WITH_TESTS)
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
               $<TARGET_FILE:compqsim_mpi_open_round_tests>)
 
-    # 多节点验收驱动(ADR 0010):拓扑/挂起/中止路径由
+    # 多节点验收驱动:拓扑/挂起/中止路径由
     # scripts/run_dist_multinode.sh 按腿调用,不注册 ctest(挂起驱动靠
     # wrapper 超时收尾);通信域隔离注册 np=2(单节点亦可运行)。
     add_executable(compqsim_topology_driver tests/mpi/topology_driver.cpp)
@@ -356,8 +356,8 @@ if(COMPQSIM_WITH_TESTS)
               $<TARGET_FILE:compqsim_comm_isolation_tests>)
 
     # 可检测故障注入(np=2;位翻转静默损坏不在 v1 声称范围)。契约类
-    # 场景随解码检查门控 —— 仅契约构建注册为 ctest(ADR 0009;完整
-    # 验收见 scripts/run_dist_checks.sh 的 Debug 腿)。
+    # 场景随解码检查门控 —— 仅契约构建注册为 ctest(完整验收见
+    # scripts/run_dist_checks.sh 的 Debug 腿)。
     add_executable(compqsim_wire_fault_tests tests/mpi/wire_fault_tests.cpp)
     target_link_libraries(compqsim_wire_fault_tests
       PRIVATE compqsim_dist compqsim_build_config)
@@ -367,10 +367,10 @@ if(COMPQSIM_WITH_TESTS)
                 $<TARGET_FILE:compqsim_wire_fault_tests> all)
     endif()
 
-    # 集体通信探针(ADR 0009 验收:固定场景逐区间精确计数,验证正式构建
+    # 集体通信探针(固定场景逐区间精确计数,验证正式构建
     # 未引入诊断通信)。驱动经链接序(拦截库先于 libmpi)把 MPI 集体符号
     # 解析到拦截库,拦截库直转 PMPI_*;ctest 注册随验收脚本
-    # (scripts/run_dist_checks.sh,断言口径 = ADR 0009 最终状态)。
+    # (scripts/run_dist_checks.sh)。
     add_library(compqsim_collective_probe SHARED
       tests/mpi/collective_probe/probe_interposer.cpp)
     target_link_libraries(compqsim_collective_probe PRIVATE MPI::MPI_CXX)
@@ -448,7 +448,7 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME hip_executor_tests COMMAND compqsim_hip_executor_tests)
 
     # Blocked-runtime tests: manual plans + public simulate() + MQT gold values
-    # through the production blocked path。simulate() 为 SPMD 集体(ADR 0008)
+    # through the production blocked path。simulate() 为 SPMD 集体
     # —— 这些测试只在 HIP+MPI 构建注册,经 session main 以 singleton 运行。
     if(COMPQSIM_WITH_MPI)
       set(COMPQSIM_RUNTIME_TEST_SOURCES
@@ -482,8 +482,7 @@ if(COMPQSIM_WITH_TESTS)
       add_test(NAME hipsz_contract_tests COMMAND compqsim_hipsz_tests)
     endif()
 
-    # Gate-kernel benchmark (standalone; intentionally NOT a ctest entry —
-    # see benchmark/gate_kernel/README.md for the measurement protocol).
+    # Gate-kernel benchmark (standalone; intentionally NOT a ctest entry).
     add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
     target_link_libraries(compqsim_gate_bench
       PRIVATE compqsim_hip compqsim_build_config)

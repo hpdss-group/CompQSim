@@ -95,7 +95,7 @@ TEST_CASE("hipsz tiny blocks fall back to raw and stay exact", "[runtime][hipsz]
   const Options options = hipsz_options(5, 7, 1e-6);
   auto result = compqsim::simulate(circuit, options);
 
-  // 计数断言仅在统计构建(ADR 0009);误差轮次恒记录。
+  // 计数断言仅在统计构建;误差轮次恒记录。
 #if COMPQSIM_PROFILING
   const auto& stats = result.stats();
   // 计数语义:raw_fallbacks(hipSZ 尝试后回退)与 encode_calls_raw(直接

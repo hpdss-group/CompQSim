@@ -2,8 +2,7 @@
 //
 // 覆盖 17 门规范集、barrier 与末尾测量；校验、末尾测量限制、barrier
 // 规范化与 readout 追加统一由 src/frontend/circuit_append.hpp 的共享追加
-// 函数实现，本类只做命名转发（门与方法对应表见
-// docs/decisions/0001-frontend-circuit-contract.md）。
+// 函数实现，本类只做命名转发。
 #pragma once
 
 #include <cstddef>

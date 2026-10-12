@@ -158,7 +158,14 @@ scripts/run_dist_multinode.sh <hostfile>  # 多节点验收(ADR 0010;只核查/�
 
 - **网络环境唯一真实源**:多节点工作前 `source scripts/env.sh`(环境数据在
   `scripts/cluster.env`,换环境只改该文件;每进程 NUMA 绑定用
-  `scripts/launch_with_binding.sh`)。
+  `scripts/launch_with_binding.sh`)。env.sh 只导出 CompQSim 当前消费的
+  变量(HSA_FORCE_FINE_GRAIN_PCIE/OMP_NUM_THREADS/SSH agent);RCCL/
+  训练栈变量为后续 RCCL 接入预留,整块注释在文件内,接入时取消注释。
+  **注意**:env.sh 有意不导出 `COMPQSIM_MPI_HOSTFILE` —— 它是 run_mpi.sh
+  的跨节点开关,一旦进入 shell 环境会让所有单节点测试腿静默切成跨节点。
+  手动跨节点:
+  `COMPQSIM_MPI_HOSTFILE=scripts/hostfile bash tests/mpi/run_mpi.sh <np> <exe>`
+  (验收脚本按腿自行设置,不受影响)。
 - **集群**:4 节点 dcu0–dcu3,入口 `10.18.133.8x:2282`(root 免密);
   8 DCU/节点;/workspace 为同一 NFS 导出(二进制同路径,无需部署)。
   hostfile 条目形如 `10.18.133.80 slots=8`(IP + slots,不含端口)。

@@ -20,7 +20,12 @@ hostfile="${1:-${COMPQSIM_HOSTFILE:-}}"
 rel_build="${2:-$root/build/dtk-hip-release}"
 debug_build="${3:-$root/build/dtk-hip-debug}"
 ssh_agent="${COMPQSIM_MPI_SSH_AGENT:-ssh -p ${COMPQSIM_SSH_PORT:-} ${COMPQSIM_SSH_OPTS:-}}"
-[[ "$ssh_agent" != "ssh -p  " ]] || { echo "run_dist_multinode: SSH 端点缺失(source scripts/env.sh 或设 COMPQSIM_MPI_SSH_AGENT)" >&2; exit 2; }
+# 端点缺失守卫(变量化,与 run_mpi.sh 同口径):未显式给 agent 且无端口
+# 即视为缺失 —— 组合出 "ssh -p  -o ..." 之类悬空参数的字符串不在此判定。
+if [[ -z "${COMPQSIM_MPI_SSH_AGENT}" && -z "${COMPQSIM_SSH_PORT:-}" ]]; then
+  echo "run_dist_multinode: SSH 端点缺失(source scripts/env.sh 或设 COMPQSIM_MPI_SSH_AGENT/COMPQSIM_SSH_PORT)" >&2
+  exit 2
+fi
 run_mpi="$root/tests/mpi/run_mpi.sh"
 logdir="$(mktemp -d /tmp/compqsim-multinode.XXXXXX)"
 verdicts="$logdir/verdicts.txt"
@@ -92,8 +97,8 @@ verdict preflight PASS "identity/mpi/dtk/exe ok on ${#hosts[@]} nodes"
 
 export COMPQSIM_MPI_SSH_AGENT="$ssh_agent"
 
-# ---- 腿A:拓扑与统一执行路径 ----
-echo "==> leg A: topology (block + cyclic mapping, np=$((s0*1>$s1 ? s0 : s1)) style)"
+# ---- 腿A:拓扑与统一执行路径(np=4:每节点 2,块/交错映射都可判定)----
+echo "==> leg A: topology (block + cyclic mapping, np=4)"
 np_top=4  # 每节点 2:块/交错都可判定(2 节点 × 2)
 { echo "$node0 slots=2"; echo "$node1 slots=2"; } > "$logdir/hf-top"
 export COMPQSIM_MPI_HOSTFILE="$logdir/hf-top"

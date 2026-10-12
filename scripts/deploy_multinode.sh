@@ -59,9 +59,9 @@ for h in "${hosts[@]}"; do
     "mkdir -p '$remote_root'"
   timeout 300 rsync -a -e "ssh -p ${COMPQSIM_SSH_PORT} ${COMPQSIM_SSH_OPTS}" \
     "$target" "${COMPQSIM_SSH_USER}@$h:$remote_root/"
-  # 清单校验(远端逐文件 sha256)。
+  # 清单校验(远端逐文件 sha256;MANIFEST 为 "路径  哈希",sha256sum -c 要 "哈希  路径")。
   timeout 60 ssh -p "${COMPQSIM_SSH_PORT}" ${COMPQSIM_SSH_OPTS} "${COMPQSIM_SSH_USER}@$h" \
-    "cd '$target' && sha256sum -c <(awk '{print \$2 \"  \" \$1}' MANIFEST | sed 's|hipSZ/|hipSZ/|')" \
+    "cd '$target' && sha256sum -c <(awk '{print \$2 \"  \" \$1}' MANIFEST)" \
     >/dev/null && echo "    $h: manifest OK" || { echo "    $h: MANIFEST MISMATCH" >&2; exit 1; }
 done
 

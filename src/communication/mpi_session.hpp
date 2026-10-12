@@ -52,8 +52,9 @@ std::uint64_t allocate_run_id();
 namespace detail {
 
 // 未完成交换轮计数(供 MpiBlockExchange 记账;Loopback 无会话不参与):
-// submit 开启、wait 完成/交换器析构兜底关闭,严格成对。finalize 以
-// “计数 == 0” 为前置守卫(轻量本地守卫,两构建一致,ADR 0009 §5)。
+// begin 开启、complete 成功/可清理失败或操作对象放弃(abandon)关闭,
+// 严格成对。finalize 以“计数 == 0” 为前置守卫(轻量本地守卫,两构建
+// 一致,ADR 0009 §5)。
 void note_exchange_round_open();
 void note_exchange_round_closed();
 

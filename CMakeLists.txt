@@ -252,6 +252,11 @@ target_link_libraries(compqsim_public_headers PUBLIC compqsim::compqsim)
 if(COMPQSIM_WITH_TESTS)
   include(cmake/dependencies.cmake)
 
+  # 依赖方向守卫(HIP/hipSZ/MPI 头文件边界)挂进 ctest:原先仅由
+  # run_checks.sh 手动调用,漏跑不设防(scripts/check_deps.sh 自身只读)。
+  add_test(NAME deps_guard
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_deps.sh)
+
   add_executable(compqsim_tests
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
@@ -318,12 +323,17 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME mpi_borrowed_session_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_mpi_borrowed_tests>)
-    # finalize 前置守卫:未完成交换轮 → 抛错且会话可恢复(np=1)。
+    # finalize 前置守卫:未完成交换轮 → 抛错且会话可恢复。np=1 走
+    # self fast path;np=2 使 Release 构建也经真实线传输完成该轮(拒绝
+    # finalize 后通信域确未释放的 MPI 层证据不再仅限契约构建)。
     add_executable(compqsim_mpi_open_round_tests tests/mpi/finalize_open_round_tests.cpp)
     target_link_libraries(compqsim_mpi_open_round_tests
       PRIVATE compqsim_dist compqsim_build_config)
     add_test(NAME mpi_finalize_open_round_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
+              $<TARGET_FILE:compqsim_mpi_open_round_tests>)
+    add_test(NAME mpi_finalize_open_round_tests_np2
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
               $<TARGET_FILE:compqsim_mpi_open_round_tests>)
 
     # 多节点验收驱动(ADR 0010):拓扑/挂起/中止路径由
@@ -367,8 +377,12 @@ if(COMPQSIM_WITH_TESTS)
     add_executable(compqsim_collective_probe_tests
       tests/mpi/collective_probe/probe_driver.cpp)
     target_link_libraries(compqsim_collective_probe_tests
-      PRIVATE compqsim_collective_probe compqsim_dist compqsim_hip
-              compqsim_build_config)
+      PRIVATE compqsim_collective_probe compqsim_dist compqsim_build_config)
+    if(COMPQSIM_BUILD_HIP)
+      # HIP 构建下补链具体执行工厂(stub 已编入核心库,HIP-less MPI
+      # 配置只链 compqsim_dist —— 与 topology/hang 等驱动同口径)。
+      target_link_libraries(compqsim_collective_probe_tests PRIVATE compqsim_hip)
+    endif()
     target_include_directories(compqsim_collective_probe_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     # 断言口径 = 正式路径(契约检查关、统计关;统计构建会合法增加三次

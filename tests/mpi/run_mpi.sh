@@ -23,6 +23,10 @@ shift 2
 timeout_s="${COMPQSIM_MPI_TIMEOUT:-120}"
 hostfile="${COMPQSIM_MPI_HOSTFILE:-}"
 hosts="${COMPQSIM_MPI_HOSTS:-}"
+if [[ -n "$hostfile" && -n "$hosts" ]]; then
+  echo "mpi wrapper: COMPQSIM_MPI_HOSTFILE 与 COMPQSIM_MPI_HOSTS 二选一,不可同设" >&2
+  exit 2
+fi
 mapby="${COMPQSIM_MPI_MAPBY:-}"
 mca_extra="${COMPQSIM_MPI_MCA_EXTRA:-}"
 # 网络端点唯一真实源入口:scripts/env.sh(数据在其 source 的 cluster.env)。
@@ -35,7 +39,9 @@ if [[ "$multi" == 1 && -f "${_cq_env}" ]]; then
   . "${_cq_env}"
 fi
 ssh_agent="${COMPQSIM_MPI_SSH_AGENT:-ssh -p ${COMPQSIM_SSH_PORT:-} ${COMPQSIM_SSH_OPTS:-}}"
+# 置空的 COMPQSIM_MPI_PML 视同未设(避免透传空值给 --mca pml)。
 pml="${COMPQSIM_MPI_PML:-ob1}"
+[[ -z "$pml" ]] && pml="ob1"
 if [[ "$multi" == 1 && "$pml" == "ob1" ]]; then
   # 跨节点默认不走 ob1(见上方注释);显式 COMPQSIM_MPI_PML=ob1 仍可强制。
   pml="none"

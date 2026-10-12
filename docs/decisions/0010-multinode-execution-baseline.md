@@ -118,6 +118,13 @@ moved-from --> 无资源;重复 complete = std::invalid_argument
   全网一致、/opt/dtk-26.04 一致;重构前双节点 np=2 与 2×8=16 的
   compqsim_dist_tests 即全绿(执行模型无需"多节点专用"改动)。
 - **[2026-10-11 增]网络环境唯一真实源**:`scripts/cluster.env`(环境数据:启动端点/hostfile/探测目标与兜底(`*_EXPLICIT` > 探测 > `*_FALLBACK`)/NUMA 表)+ `scripts/env.sh`(节点级探测与固定调优,`source scripts/env.sh` 即用;改编自 /workspace/env/env/env.sh,按"环境数据/固定策略"分离,注释块一并迁移;上游文件保持原样独立服务 Megatron 工作流)+ `scripts/launch_with_binding.sh`(每进程 NUMA 绑定)。消费脚本(run_mpi.sh/run_dist_multinode.sh/deploy_multinode.sh)统一 source env.sh 取端点(hostfile 参数缺省化);run_mpi.sh 仅跨节点 source(单节点环境与历史一致),并把 env.sh 引入的运行时变量(HSA_FORCE_FINE_GRAIN_PCIE/OMP_NUM_THREADS)经 -x 对齐到远端 rank;既无环境覆盖又无配置时显式报错。环境值以 cluster.env 为准。
+- **[2026-10-12 修订]env.sh 只导出有消费者的变量**:①不再导出
+  `COMPQSIM_MPI_HOSTFILE`(run_mpi.sh 的跨节点开关)—— 被 source 进
+  shell 后会让全部单节点测试腿静默切跨节点(pml 翻 UCX,ADR 0009 §8
+  的 ASan 数据损坏路径);跨节点按需显式
+  `COMPQSIM_MPI_HOSTFILE=$COMPQSIM_HOSTFILE`。②RCCL/训练栈导出
+  (NCCL_*/GLOO_*/ROCSHMEM_*/探测段等,当前 MPI+UCX 路径无消费者)
+  整块注释保留,RCCL 接入(ADR 0008 后移项)时取消注释。
 
 ### 6. 性能对照口径
 

@@ -34,5 +34,14 @@ export HIP_VISIBLE_DEVICES
 LOCAL_RANK=$1
 shift
 
+if [[ -z "${1:-}" ]]; then
+    echo "[binding] usage: launch_with_binding.sh <LOCAL_RANK> <命令...>" >&2
+    exit 2
+fi
+if (( LOCAL_RANK < 0 || LOCAL_RANK >= ${#numa_map[@]} )); then
+    echo "[binding] LOCAL_RANK=${LOCAL_RANK} 超出 NUMA_MAP 范围 [0, ${#numa_map[@]})" >&2
+    exit 2
+fi
+
 NUMA_ID=${numa_map[$LOCAL_RANK]}
 numactl --cpunodebind=${NUMA_ID} --preferred=${NUMA_ID} "$@"

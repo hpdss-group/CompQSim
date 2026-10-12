@@ -156,6 +156,16 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         throw UniformConfigError(
             "plan fingerprint mismatch across ranks (circuits/options must be identical)");
       }
+      // executor 策略跨 rank 一致性:策略是 simulate_spmd 的显式输入,
+      // 与 circuit/options 同级的 SPMD 前提 —— MIN==MAX 校验(误用 =
+      // 协调后一致报错;同时为 dist 测试的策略注入提供传播证据)。
+      const std::uint64_t policy_code = static_cast<std::uint64_t>(executor_policy);
+      const std::uint64_t policy_min = communication::allreduce_min_u64(policy_code);
+      const std::uint64_t policy_max = communication::allreduce_max_u64(policy_code);
+      if (policy_min != policy_max) {
+        throw UniformConfigError(
+            "executor policy mismatch across ranks (all ranks must pass the same policy)");
+      }
     }
 
     // context 创建:设备资源失败可能只发生在一个 rank(执行类,ADR 0009)。

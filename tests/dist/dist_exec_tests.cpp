@@ -25,6 +25,7 @@
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
 #include "runtime/simulate_internal.hpp"
+#include "runtime/window_scheduler.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/reference_sim.hpp"
 
@@ -126,6 +127,26 @@ TEST_CASE("alternate deterministic executor policy yields identical results", "[
   auto baseline = compqsim::simulate(circuit, options);
   auto shifted = compqsim::detail::simulate_spmd(
       circuit, options, compqsim::ExecutorPolicy::kRoundRobinShifted);
+
+  // 控制腿(防“策略参数被静默忽略”):在本测试的 R 与组数下,两种策略
+  // 必须产生实质不同的 executor 分配 —— 若无差异,上面的位级一致断言对
+  // “simulate_spmd 丢弃 policy 参数”不敏感。R==1 时两策略恒同(合法),
+  // 控制腿自报告跳过。传播侧证据由 simulate_spmd 契约构建的策略一致性
+  // 检查承担(MIN==MAX)。
+  if (w.size >= 2) {
+    const std::uint64_t groups = count_groups(p);
+    const compqsim::WindowScheduler def(static_cast<int>(w.size),
+                                        compqsim::ExecutorPolicy::kRoundRobin);
+    const compqsim::WindowScheduler alt(static_cast<int>(w.size),
+                                        compqsim::ExecutorPolicy::kRoundRobinShifted);
+    const compqsim::WindowSchedule def_window = def.schedule(0, groups);
+    const compqsim::WindowSchedule alt_window = alt.schedule(0, groups);
+    bool any_differs = false;
+    for (std::uint64_t g = 0; g < groups && !any_differs; ++g) {
+      any_differs = def_window.executor(g) != alt_window.executor(g);
+    }
+    REQUIRE(any_differs);
+  }
 
   // 位级一致:逐振幅 ==(不经容差;两路径每组浮点序列相同)。
   const auto indices = all_indices(9);

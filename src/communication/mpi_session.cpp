@@ -98,9 +98,14 @@ void build_topology(ExecutionSession& st) {
 ExecutionSessionInfo initialize_execution_session(int& argc, char**& argv) {
   ExecutionSession& st = session();
   if (st.finalized) {
+    // 首版单会话(ADR 0010 §2):finalize 后拒绝重建。拥有模式下这是
+    // MPI 的硬限制;借用模式下 MPI 仍活着,是本库的单会话选择。
     throw_invalid(
-        "initialize_execution_session: session was finalized; MPI cannot be "
-        "re-initialized in this process");
+        st.owned
+            ? "initialize_execution_session: session was finalized; MPI cannot be "
+              "re-initialized in this process"
+            : "initialize_execution_session: session was finalized; the library "
+              "supports a single session per process in this version");
   }
   if (st.initialized) {
     return execution_session_info();  // 幂等
@@ -204,7 +209,8 @@ void finalize_execution_session() {
   if (st.owned) {
     MPI_Finalize();
   }
-  st.owned = false;
+  // st.owned 保留不清:finalize 后仅在“再 initialize”的诊断信息里区分
+  // 拥有/借用(MPI 限制 vs 单会话选择);活跃路径不再读取它。
 }
 
 namespace communication {

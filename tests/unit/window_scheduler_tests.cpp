@@ -103,6 +103,18 @@ TEST_CASE("shrinking to a prefix never changes executor assignment", "[scheduler
   }
 }
 
+TEST_CASE("zero-width and caller-trusted width semantics", "[scheduler]") {
+  const WindowScheduler s(3);
+  // 空窗:schedule(cursor, 0) 合法(驱动保证 w ≥ 1;空窗本身无害)。
+  const WindowSchedule empty = s.schedule(5, 0);
+  CHECK(empty.first_group() == 5);
+  CHECK(empty.group_count() == 0);
+  CHECK(empty.end_group() == 5);
+  // schedule 不钳制 w(契约:w ≤ candidate_count 是调用方纪律;钳制只
+  // 存在于 prefix()。显式钉住该差异,防止未来"顺手"加钳制改变语义)。
+  CHECK(s.schedule(0, 100).group_count() == 100);
+}
+
 TEST_CASE("scheduler is deterministic for identical inputs", "[scheduler]") {
   const WindowScheduler a(8);
   const WindowScheduler b(8);

@@ -37,9 +37,9 @@ struct MpiBlockExchange::State {
   ExchangeConfig cfg;
   int rank = 0;
   int size = 1;
-  MPI_Comm comm = MPI_COMM_WORLD;  // 会话专用通信域(构造时快照)
-  bool op_open = false;            // 单槽:存在未完成操作
-  bool poisoned = false;           // 曾有操作被放弃 → 拒绝后续 begin
+  MPI_Comm comm = MPI_COMM_NULL;  // 会话专用通信域(构造时快照;NULL=未建立)
+  bool op_open = false;           // 单槽:存在未完成操作
+  bool poisoned = false;          // 曾有操作被放弃 → 拒绝后续 begin
 };
 
 // 单次交换的操作实现:持有发送缓冲与协商接收(以及契约构建的本地

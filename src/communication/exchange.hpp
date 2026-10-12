@@ -23,6 +23,11 @@
 //   moved-from --> 无资源,析构 no-op,complete() 抛 std::invalid_argument
 //
 // 其他约定:
+//   - begin() 本身的抛出(dst 越界等本地失败、正式构建的打包失败)发生
+//     在返回操作对象之前:槽位保持占用、轮计数保持开启 —— 这类失败按
+//     ADR 0009 由执行区统一中止作业,不承诺交换器可复用(与 complete()
+//     的 failed-clean 不同);契约构建的本地校验失败不在此列(延迟到
+//     complete() 的就绪确认协同抛出,走 failed-clean)。
 //   - 发送缓冲为操作对象所有,complete() 成功前不可修改或释放
 //     (MPI 非阻塞发送的缓冲有效性要求)。
 //   - complete() 返回 = 解析所必需的线格式校验通过(magic/version/

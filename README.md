@@ -1,90 +1,41 @@
 # CompQSim
 
-A Compression-Centric Quantum Circuit Simulator（以压缩态为中心的量子电路模拟器）
+A compression-centric quantum circuit simulator（以压缩态为中心的量子电路模拟器）
 
-> 当前处于**分布式多节点基线**。前端、伙伴封闭块组规划、
-> hipSZ 压缩编码与结果查询已闭环;执行引擎为 SPMD 分布式(有界组窗口 +
-> 固定 owner + 描述协商式 MPI 交换),单节点 np∈{1,2,4,8} 已验收(R=1
-> 冻结基线逐字节一致、np 无关性 raw/hipSZ 均字节级成立)。多节点基线
-> (会话专用通信域/节点拓扑、placement/调度封装、交换生命周期、启动层)
-> 在 4 节点 DCU 集群验收。所有权迁移等后移项见 docs/architecture.md。
-
-## 当前状态
-
-| 能力 | 状态 |
-|---|---|
-| C++17 + CMake + Ninja，CPU/HIP × MPI 四配置矩阵 | 已完成（见 docs/development.md） |
-| HIP 工具链（CMake 原生 HIP + DTK 底层 Clang，gfx936/BW1000） | 已完成，设备验证通过 |
-| 数据模型（Circuit / CompressedBlock / 分片 CompressedState / ExecutionPlan / Options / Result） | 已完成 |
-| CircuitBuilder（17 门规范集 + barrier + 末尾测量，共享校验路径） | 已完成 |
-| OpenQASM 2 静态子集读取器（`parse_qasm2` / `load_qasm2`，错误带行列） | 已完成 |
-| 公共电路校验（`validate_circuit`，覆盖 Builder/QASM/手工构造） | 已完成 |
-| 块组规划与条件位优化（mixing 闭包 Stage + D4 Outer 模板） | 已完成 |
-| hipSZ 有损编码适配（守护/回退/混合编码/误差预算） | 已完成 |
-| 分布式执行（窗口驱动/固定 owner/线格式 v1/会话契约/集体查询 digest） | 已完成（单节点 8 rank 验收） |
-| 多节点执行基线（专用通信域+节点拓扑/BlockPlacement/WindowScheduler/交换生命周期 ExchangeOperation） | 已完成（双节点 2×4/2×8 与四节点冒烟验收） |
-| 多节点启动层（2282 入口/PRRTE ssh agent/UCX 数据面/部署与验收分离/PASS-FAIL-NOT_RUN 证据口径） | 已完成 |
-| CLI（前端检查 + `--qasm <file> --simulate`，mpirun 启动或 singleton 直跑） | 已完成 |
-| 电路语料（BMQSim 固定回归入库 + MQT Bench 主语料本地生成、显式传路径） | 已完成 |
-| 公开头独立包含检查、单元/MPI/dist 测试、依赖方向守卫（HIP/hipSZ/MPI） | 已完成 |
-| R=1 冻结基线（tests/data/baseline/）与 hipSZ 确定性结论 | 已冻结（M0，判据一次性固定） |
-| 所有权迁移、双槽重叠、GPU-aware MPI/RCCL、shots | **后移** |
+量子态持久保存为编码块（raw 或有损压缩），稠密振幅仅在设备侧工作集内临时物化，跨 rank 与跨节点只传输编码载荷。执行引擎为一卡一 rank 的 SPMD 分布式架构，运行于海光 DCU（HIP）集群。
 
 ## 快速开始
 
+环境要求与依赖获取（DTK 26.04 / OpenMPI ≥ 5 / CMake ≥ 3.25 / hipSZ）见[开发指南](docs/development.md)。
+
 ```bash
-# 日常检查(两固定 HIP 构建)
-scripts/run_checks.sh
-
-# 分布式完整验收(单节点四腿)
-scripts/run_dist_checks.sh
-
-# 多节点验收(4 节点 DCU 集群;hostfile 条目 "10.18.133.80 slots=8")
-scripts/run_dist_multinode.sh /path/to/hostfile
+# 按开发指南的模板创建本地 CMakeUserPresets.json，然后：
+scripts/run_checks.sh          # 两固定构建 + ctest
 
 # 模拟一个电路（一卡一 rank；单进程直跑 = singleton）
 mpirun --allow-run-as-root -np 8 compqsim_cli --qasm circuit.qasm --simulate \
     --codec hipsz --abs-error-bound 1e-6
-
-# 或手动
-cmake --preset cpu-release && cmake --build --preset cpu-release && ctest --preset cpu-release
 ```
 
-## 电路语料
+C++ API 示例见 `examples/cpp/`；CLI 全部选项见 `compqsim_cli --help`。
 
-语料按角色分置（SGLang 式"数据不入库、显式传路径"）：
+## 目录结构
 
-- **`tests/data/qasm/corpus/bmqsim/`（入库）**——8 个 n24 基准文件的固定回归
-  金值（结构金值 + cc_n24 拒绝），缺失即 `frontend_corpus_bmqsim` 失败。
-- **`corpus/mqtbench/`（不入库，gitignore）**——MQT Bench 主语料：7 族
-  （ghz/wstate/qft/qftentangled/qaoa/vqe_su2/randomcircuit）× 2–8 qubit
-  正确性实例（与生成期 Qiskit 参考态向量做全振幅对照）+ 每族一个 16 qubit
-  结构档。`frontend_corpus_mqt` 经环境变量取路径：未设置时跳过，设置后
-  缺失或损坏则失败：
-
-```bash
-utils/generate_mqt_corpus.sh    # 生成到 corpus/mqtbench/（需网络 + python3）
-# 用绝对路径传给 ctest（测试工作目录在构建树内，相对路径不可解析）：
-COMPQSIM_MQT_CORPUS_DIR="$PWD/corpus/mqtbench" ctest --preset cpu-debug -R frontend_corpus_mqt
 ```
-
-默认 `run_checks.sh cpu` 不依赖 MQT 语料（不联网、不装 Python）。再生成属
-**语料维护操作**（与日常验收分离）；版本、种子、位序与相位约定记录在
-corpus/mqtbench/ 的 PROVENANCE.md 与 MANIFEST.sha256。
-
-## 目录
-
-- `include/compqsim/` 公开 C++ 接口（circuit / circuit_builder / circuit_validation / qasm / options / execution_session / result / simulator / version；MPI-free）
-- `src/core|frontend|state|planner|runtime|compression|communication|backend` 内部模块（职责见 [docs/architecture.md](docs/architecture.md)；MPI 头只允许出现在 `src/communication/`）
-- `apps/` CLI 薄入口（前端检查 + 分布式 `--simulate`）；`examples/` 按入口类型严格分类：`examples/cpp/`（C++ API 示例，session + simulate），`examples/qasm/`（电路文件示例）
-- `tests/` 单元测试（含线格式/分片/准入/回环）、语料测试、CLI 集成测试、公开头包含检查、HIP 烟雾、`tests/mpi/`（会话/交换/故障注入）、`tests/dist/`（np 矩阵）、回归语料与 R=1 冻结基线（`tests/data/`）
-- `corpus/` 本地生成的电路语料（不入库；`corpus/mqtbench/` 由 `utils/generate_mqt_corpus.sh` 再生成，测试经 `COMPQSIM_MQT_CORPUS_DIR` 取路径）
-- `benchmark/` 性能基准（gate_kernel 单门 / blocked_sim 四组对照，经 mpirun 启动）
-- `scripts/` 工程驱动脚本（run_checks.sh cpu|hip|mpi 一键检查、run_dist_checks.sh np=8 全量、check_deps.sh 依赖方向守卫）
-- `utils/` 具体工具（语料生成 generate_mqt_corpus）；将来编译型辅助程序按 cuda-quantum 惯例作 CMake 目标也放这里
-- `docs/` 架构与开发指南
+include/compqsim/   公开 C++ 接口（MPI-free）
+src/                内部模块（core / frontend / planner / state / compression /
+                    communication / runtime / backend）
+apps/               CLI 入口
+examples/           C++ API 与 QASM 示例
+tests/              单元 / MPI / dist / 语料测试与冻结基线数据
+benchmark/          性能基准
+scripts/            构建检查与测试脚本
+utils/              工具
+docs/               开发目标、架构与开发指南
+```
 
 ## 文档
 
-- [docs/architecture.md](docs/architecture.md) —— 模块职责、依赖方向、分布式执行接入位置
-- [docs/development.md](docs/development.md) —— 构建方法、DTK/MPI 配置、四配置矩阵
+- [开发目标](docs/goals.md) —— 愿景与四个核心优化方向
+- [架构](docs/architecture.md) —— 执行流水线、模块职责、依赖方向、错误模型
+- [开发指南](docs/development.md) —— 构建配置、测试分层、语料与基线、多节点运行、工程约定

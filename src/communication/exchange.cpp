@@ -27,5 +27,15 @@ std::vector<compression::CompressedBlock> ExchangeOperation::complete() {
   return impl_->complete();
 }
 
+bool ExchangeOperation::poll() { return active_impl()->poll(); }
+
+ExchangeOperation::Impl* ExchangeOperation::active_impl() const {
+  if (!impl_) {
+    throw std::invalid_argument(
+        "compqsim: exchange: poll() on a moved-from or absent operation");
+  }
+  return impl_.get();
+}
+
 }  // namespace communication
 }  // namespace compqsim

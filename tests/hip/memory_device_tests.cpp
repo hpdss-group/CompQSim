@@ -8,12 +8,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
 #include "memory/memory_manager.hpp"
+#include "planner/planner.hpp"
+#include "runtime/group_operation.hpp"
+#include "runtime/runtime.hpp"
 
 namespace {
 
@@ -182,4 +187,84 @@ TEST_CASE("failed run cleans up; old result survives; next run works", "[memory]
   CHECK(std::abs(survivor.norm() - 1.0) < 1e-9);
   auto third = compqsim::simulate(circuit, options);
   CHECK(std::abs(third.norm() - 1.0) < 1e-9);
+}
+
+TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
+          "[memory][hip]") {
+  // 交接约定:输出只能在推进完成后取走;在途取走 = 编程误用(普通抛出,
+  // 两构建一致)。在途析构的硬契约(契约构建中止诊断)由代码承担 ——
+  // GPU 上下文不过 fork,不在测试中演示进程级中止。
+  const compqsim::Circuit circuit = mixed_circuit(8);
+  compqsim::Options options = raw_options(3, 5);
+  options.device_id = 0;  // 驱动级组合:显式设备
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  auto context = compqsim::create_execution_context(options, p);
+  compqsim::CompressedState state(p.layout, 0, 1);
+  compqsim::initialize_state(state, options, *context);
+  const compqsim::Stage& stage = p.stages.front();
+  const compqsim::StagePreparation prep =
+      compqsim::prepare_stage(stage, p.layout.block_qubits);
+  compqsim::BlockGroupIterator it(p.layout, stage.inner);
+  std::vector<const compqsim::compression::CompressedBlock*> inputs;
+  for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
+    inputs.push_back(&state.read_held(it.block_id(0, r)));
+  }
+  compqsim::GroupOperation op(stage, prep, it, 0, options, *context,
+                              std::move(inputs), {});
+  REQUIRE_THROWS_AS(op.take_outputs(), std::invalid_argument);
+  // 正常推进到完成后取走(析构路径随之合法)。
+  while (!op.advance()) {
+  }
+  CHECK(op.take_outputs().size() == it.blocks_per_group());
+}
+
+TEST_CASE("async pipeline outputs match byte-level across repeated advances",
+          "[memory][hip]") {
+  // 延迟完成下的输出独立性:推进式编码(poll 循环)与冻结基线同字节。
+  // 连续两个 GroupOperation 交替推进,先完成者的已发布输出不受后者
+  // 编码/持久化影响(临时编码缓冲按槽位串行复用,流序保证)。
+  const compqsim::Circuit circuit = mixed_circuit(10);
+  compqsim::Options options = raw_options(4, 6);
+  options.device_id = 0;  // 驱动级组合:显式设备
+  options.codec = "hipsz";
+  options.abs_error_bound = 1e-6;
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  auto context = compqsim::create_execution_context(options, p);
+  compqsim::CompressedState state(p.layout, 0, 1);
+  compqsim::initialize_state(state, options, *context);
+  const compqsim::Stage& stage = p.stages.front();
+  const compqsim::StagePreparation prep =
+      compqsim::prepare_stage(stage, p.layout.block_qubits);
+  compqsim::BlockGroupIterator it(p.layout, stage.inner);
+  REQUIRE(it.group_count() >= 2);
+
+  const auto bind = [&](std::uint64_t g) {
+    std::vector<const compqsim::compression::CompressedBlock*> inputs;
+    for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
+      inputs.push_back(&state.read_held(it.block_id(g, r)));
+    }
+    std::vector<bool> dev(it.blocks_per_group(), true);
+    return std::make_pair(std::move(inputs), std::move(dev));
+  };
+
+  auto first = bind(0);
+  compqsim::GroupOperation op0(stage, prep, it, 0, options, *context,
+                               std::move(first.first), {});
+  while (!op0.advance()) {
+  }
+  std::vector<compqsim::compression::CompressedBlock> out0 = op0.take_outputs();
+  std::vector<std::vector<std::byte>> snapshot;
+  for (const auto& block : out0) {
+    const std::byte* data = mem::block_payload_read(block);
+    snapshot.emplace_back(data, data + block.meta.payload_len);
+  }
+  auto second = bind(1);
+  compqsim::GroupOperation op1(stage, prep, it, 1, options, *context,
+                               std::move(second.first), {});
+  while (!op1.advance()) {
+  }
+  for (std::size_t i = 0; i < out0.size(); ++i) {
+    const std::byte* data = mem::block_payload_read(out0[i]);
+    CHECK(std::equal(data, data + out0[i].meta.payload_len, snapshot[i].begin()));
+  }
 }

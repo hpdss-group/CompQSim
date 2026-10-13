@@ -60,22 +60,35 @@ __global__ void maxabs_kernel(const double2* amps, std::uint64_t n, double* out_
 
 MaxAbsScanner::MaxAbsScanner() {
   // 一个 16B 设备块同时承载 double 输出与 int 标志:单次分配,失败即
-  // 抛出,无部分初始化需要回滚。
+  // 抛出,无部分初始化需要回滚。④:pinned 读回目标 + 完成事件。
   void* block = nullptr;
   hip_check(hipMalloc(&block, sizeof(double) + sizeof(int)), "hipMalloc(maxabs out)");
   out_max_ = static_cast<double*>(block);
   out_nonfinite_ = reinterpret_cast<int*>(static_cast<std::byte*>(block) +
                                          sizeof(double));
+  void* pinned = nullptr;
+  hip_check(hipHostMalloc(&pinned, sizeof(GuardReadback), hipHostMallocDefault),
+            "hipHostMalloc(maxabs pinned)");
+  pinned_ = static_cast<GuardReadback*>(pinned);
+  hip_check(hipEventCreateWithFlags(&done_, hipEventDisableTiming),
+            "hipEventCreate(maxabs done)");
 }
 
 MaxAbsScanner::~MaxAbsScanner() {
+  if (done_ != nullptr) {
+    static_cast<void>(hipEventSynchronize(done_));
+    static_cast<void>(hipEventDestroy(done_));
+  }
+  if (pinned_ != nullptr) {
+    static_cast<void>(hipHostFree(pinned_));
+  }
   if (out_max_ != nullptr) {
     static_cast<void>(hipFree(out_max_));
   }
 }
 
-MaxAbsResult MaxAbsScanner::scan(const void* amps_double2, std::uint64_t num_amps,
-                                 hipStream_t stream) {
+void MaxAbsScanner::scan_async(const void* amps_double2, std::uint64_t num_amps,
+                               hipStream_t stream) {
   hipLaunchKernelGGL(maxabs_kernel, dim3(1), dim3(kReduceThreads), 0, stream,
                      static_cast<const double2*>(amps_double2), num_amps, out_max_,
                      out_nonfinite_);
@@ -84,14 +97,40 @@ MaxAbsResult MaxAbsScanner::scan(const void* amps_double2, std::uint64_t num_amp
     throw std::runtime_error(std::string("compqsim: HIP maxabs kernel launch failed: ") +
                              hipGetErrorString(err));
   }
+  // 异步读回 pinned 目标:两段式(8B double + 4B int,与 ② 同构 ——
+  // 12B 联合拷贝在本 DTK 上报 invalid argument)。
+  hip_check(hipMemcpyAsync(&pinned_->max_abs, out_max_, sizeof(double),
+                           hipMemcpyDeviceToHost, stream),
+            "hipMemcpyAsync(maxabs pinned)");
+  hip_check(hipMemcpyAsync(&pinned_->nonfinite, out_nonfinite_, sizeof(int),
+                           hipMemcpyDeviceToHost, stream),
+            "hipMemcpyAsync(maxabs pinned nf)");
+  hip_check(hipEventRecord(done_, stream), "hipEventRecord(maxabs)");
+  in_flight_ = true;
+}
+
+bool MaxAbsScanner::poll_scan(MaxAbsResult& out) {
+  if (!in_flight_) {
+    return false;
+  }
+  const hipError_t state = hipEventQuery(done_);
+  if (state == hipErrorNotReady) {
+    return false;
+  }
+  hip_check(state, "hipEventQuery(maxabs)");
+  out.max_abs = pinned_->max_abs;                 // 事件完成 → 可读
+  out.nonfinite = pinned_->nonfinite != 0;         // int → bool 转换
+  in_flight_ = false;
+  return true;
+}
+
+MaxAbsResult MaxAbsScanner::scan(const void* amps_double2, std::uint64_t num_amps,
+                                hipStream_t stream) {
+  // 同步封装(查询上下文等安全点路径):异步提交 + 事件等待 + 推进。
+  scan_async(amps_double2, num_amps, stream);
+  hip_check(hipEventSynchronize(done_), "hipEventSynchronize(maxabs)");
   MaxAbsResult result;
-  hip_check(hipMemcpyAsync(&result.max_abs, out_max_, sizeof(double),
-                           hipMemcpyDeviceToHost, stream),
-            "hipMemcpyAsync(maxabs)");
-  hip_check(hipMemcpyAsync(&result.nonfinite, out_nonfinite_, sizeof(int),
-                           hipMemcpyDeviceToHost, stream),
-            "hipMemcpyAsync(maxabs nf)");
-  hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(maxabs)");
+  poll_scan(result);
   return result;
 }
 
@@ -128,6 +167,13 @@ std::size_t finalize_cmp_size(const unsigned int* d_cmp_offset,
 }  // namespace
 
 HipSZCodecScratch::~HipSZCodecScratch() {
+  if (len_done != nullptr) {
+    static_cast<void>(hipEventSynchronize(len_done));
+    static_cast<void>(hipEventDestroy(len_done));
+  }
+  if (pinned_len != nullptr) {
+    static_cast<void>(hipHostFree(pinned_len));
+  }
   if (cmp_offset != nullptr) {
     static_cast<void>(hipFree(cmp_offset));
   }
@@ -137,6 +183,17 @@ HipSZCodecScratch::~HipSZCodecScratch() {
   if (flag != nullptr) {
     static_cast<void>(hipFree(flag));
   }
+}
+
+void HipSZCodecScratch::ensure_len_readback() {
+  if (len_done != nullptr) {
+    return;
+  }
+  hip_check(hipHostMalloc(reinterpret_cast<void**>(&pinned_len), sizeof(unsigned int),
+                          hipHostMallocDefault),
+            "hipHostMalloc(cmp pinned)");
+  hip_check(hipEventCreateWithFlags(&len_done, hipEventDisableTiming),
+            "hipEventCreate(cmp done)");
 }
 
 void HipSZCodecScratch::ensure(std::size_t off_size, hipStream_t stream) {
@@ -158,9 +215,11 @@ void HipSZCodecScratch::ensure(std::size_t off_size, hipStream_t stream) {
   off_capacity_ = off_size;
 }
 
-void hipsz_compress(const void* ws_slot_double2, unsigned char* out_dev,
-                    std::size_t nb_ele, double error_bound, std::size_t* cmp_size,
-                    hipStream_t stream, HipSZCodecScratch& scratch) {
+void hipsz_compress_async(const void* ws_slot_double2, unsigned char* out_dev,
+                          std::size_t nb_ele, double error_bound,
+                          hipStream_t stream, HipSZCodecScratch& scratch) {
+  scratch.ensure_len_readback();
+  hipEvent_t const done = scratch.len_done;
   const std::size_t gsize = (nb_ele + 32u * 1024u - 1) / (32u * 1024u);
   const std::size_t off_size = gsize + 1;
   scratch.ensure(off_size, stream);
@@ -177,11 +236,52 @@ void hipsz_compress(const void* ws_slot_double2, unsigned char* out_dev,
                      scratch.cmp_offset, scratch.loc_offset, scratch.flag, error_bound,
                      nb_ele);
   hip_check(hipGetLastError(), "hipSZ compress launch");
-  // ② 同步取长度(与库入口同构);④ 改 pinned 目标 + 事件异步读回。
-  hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(compress)");
-  *cmp_size = finalize_cmp_size(scratch.cmp_offset, scratch.loc_offset,
-                                static_cast<int>(off_size), nb_ele);
-  hip_check(hipGetLastError(), "hipSZ compress");
+  // ④:尾部偏移元素(4B)异步读回 pinned + 完成事件 —— 不再流同步/
+  // 阻塞 D2H。poll_compress 经事件判定后按库同式推得最终长度。
+  hip_check(hipMemcpyAsync(scratch.pinned_len,
+                           scratch.cmp_offset + (off_size - 1), sizeof(unsigned int),
+                           hipMemcpyDeviceToHost, stream),
+            "hipMemcpyAsync(cmp size pinned)");
+  hip_check(hipEventRecord(done, stream), "hipEventRecord(compress)");
+}
+
+bool poll_compress(std::size_t* cmp_size, hipStream_t stream,
+                   HipSZCodecScratch& scratch, std::size_t nb_ele) {
+  static_cast<void>(stream);
+  const hipError_t state = hipEventQuery(scratch.len_done);
+  if (state == hipErrorNotReady) {
+    return false;
+  }
+  hip_check(state, "hipEventQuery(compress)");
+  // 与库 finalize 同式:glob_sync 为 0 时取 loc 尾部(此时为一次阻塞小
+  // 读 —— 事件已保证内核完成,读回即返回,无等待)。
+  const std::size_t gsize = (nb_ele + 32u * 1024u - 1) / (32u * 1024u);
+  const int off_size = static_cast<int>(gsize + 1);
+  unsigned int glob_sync = 0;
+  hip_check(hipMemcpy(&glob_sync, scratch.cmp_offset + off_size - 1,
+                      sizeof(unsigned int), hipMemcpyDeviceToHost),
+            "hipMemcpy(cmp tail)");
+  if (glob_sync == 0) {
+    unsigned int local_tail = 0;
+    hip_check(hipMemcpy(&local_tail, scratch.loc_offset + off_size - 1,
+                        sizeof(unsigned int), hipMemcpyDeviceToHost),
+              "hipMemcpy(cmp tail loc)");
+    glob_sync = local_tail;
+  }
+  static_cast<void>(scratch.pinned_len);  // 事件完成即长度的充分凭证
+  *cmp_size = static_cast<std::size_t>(glob_sync) +
+              (nb_ele + 32u * 1024u - 1) / (32u * 1024u) * (32u * 1024u) / 32u;
+  return true;
+}
+
+void hipsz_compress(const void* ws_slot_double2, unsigned char* out_dev,
+                    std::size_t nb_ele, double error_bound, std::size_t* cmp_size,
+                    hipStream_t stream, HipSZCodecScratch& scratch) {
+  // 同步封装(安全点路径):异步提交 + 事件等待 + 推进。
+  hipsz_compress_async(ws_slot_double2, out_dev, nb_ele, error_bound, stream, scratch);
+  hip_check(hipEventSynchronize(scratch.len_done), "hipEventSynchronize(compress)");
+  while (!poll_compress(cmp_size, stream, scratch, nb_ele)) {
+  }
 }
 
 void hipsz_decompress(void* ws_slot_double2, const unsigned char* in_dev,

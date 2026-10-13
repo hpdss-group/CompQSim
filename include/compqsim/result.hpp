@@ -44,7 +44,10 @@ struct RunStats {
   std::uint64_t persistent_reserved_bytes = 0;
   std::uint64_t pool_idle_retained_bytes = 0;
   std::uint64_t device_resident_bytes = 0;
-  std::uint64_t device_spill_count = 0;  // 提交期新旧载荷共存峰值
+  std::uint64_t device_spill_count = 0;
+  // ④重叠证据(统计构建):预取交换在组计算推进间隙被推进的次数
+  //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
+  std::uint64_t async_overlap_polls = 0;  // 提交期新旧载荷共存峰值
   // 误差记录(D3):每个编码轮次的约定误差界(含初始化轮;非实测值)。
   std::vector<double> encode_round_error_bounds;
   // 时间(毫秒)

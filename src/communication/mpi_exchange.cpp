@@ -57,11 +57,16 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   // 本地失败直接抛出,由 simulate() 执行区统一 Abort(不假设各 rank
   // 同点失败,不做就绪协调)。
   std::string error;
-  // submit 产物:按目标端点分组的完整线格式消息(发送缓冲,complete 的
-  // Waitall 成功前不得复用/释放 —— 生命周期规则)。
+  // submit 产物:按目标端点分组的完整线格式消息(发送缓冲,请求完成
+  // 前不得复用/释放 —— 生命周期规则)。
   std::vector<std::pair<int, std::vector<std::byte>>> outbound_packets;
   // 协商得到的期望接收包(源端点,长度)与接收缓冲。
   std::vector<Incoming> incoming;
+  // ④:贴出的请求(Irecv/Isend);posted_ 且 !requests_done_ 时在途。
+  std::vector<MPI_Request> requests;
+  std::vector<MPI_Status> statuses_;  // 仅契约构建填充
+  bool posted_ = false;
+  bool requests_done_ = false;
 
   // 保护区失败 → 作业级失败(先诊断后中止;绝不带在途请求展开)。
   [[noreturn]] void fail_job(const char* what) {
@@ -85,9 +90,22 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         const std::string reason =
             error.empty() ? std::string("peer rank failed exchange validation") : error;
         error.clear();
+        // ④:请求可能已贴出(错误在就绪确认才全体可见)。全体 rank 对称
+        // 进入本分支 → 双方请求终将匹配完成;排干后方可释放缓冲。
+        if (posted_ && !requests.empty()) {
+          const int rc =
+              MPI_Waitall(static_cast<int>(requests.size()), requests.data(),
+                          MPI_STATUSES_IGNORE);
+          if (rc != MPI_SUCCESS) {
+            fail_job("MPI_Waitall failed while draining a failed-clean exchange");
+          }
+          requests_done_ = true;
+        }
+        requests.clear();
+        posted_ = false;
         outbound_packets.clear();
         incoming.clear();
-        finish_clean();  // 协同失败(贴出前):槽位释放、可复用
+        finish_clean();  // 协同失败(请求已排干):槽位释放、可复用
         throw_exchange(reason);
       }
     }
@@ -95,6 +113,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     // R == 1 fast path:self 消息直接内存移动(同一实现的内部捷径,非第二
     // 路径;仍走完整线格式解析,保持与多 rank 一致的校验)。
     if (ex->size == 1) {
+      posted_ = false;  // 回环:无在途请求
       std::vector<compression::CompressedBlock> received;
       for (auto& [dst, packet] : outbound_packets) {
         if (dst != 0) {
@@ -111,61 +130,44 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
       return received;
     }
 
-    // ---- 保护区:分配先行(贴出前完成接收缓冲与请求数组);贴出后的
-    // 任何异常、MPI 错误、以及 Waitall 非成功返回(可能仍有 pending
-    // 请求)一律经作业级失败入口中止,不返回、不释放缓冲。----
-    const std::size_t n_in = incoming.size();
-    const std::size_t n_out = outbound_packets.size();
-    std::vector<MPI_Request> requests;
-    std::vector<MPI_Status> statuses;  // 仅契约构建填充
-    try {
-      for (Incoming& in : incoming) {
-        if (in.length > 0x7FFFFFFFull) {
-          throw_exchange("incoming packet exceeds MPI count limit");
-        }
-        in.buffer.resize(static_cast<std::size_t>(in.length));
-      }
-      requests.assign(n_in + n_out, MPI_REQUEST_NULL);
-      if constexpr (kContractChecks) {
-        statuses.assign(requests.size(), MPI_Status{});
-      }
-      for (std::size_t i = 0; i < n_in; ++i) {
-        Incoming& in = incoming[i];
-        MPI_Irecv(in.buffer.data(), static_cast<int>(in.length), MPI_BYTE, in.src,
-                  kWireTag, ex->comm, &requests[i]);
-      }
-      for (std::size_t i = 0; i < n_out; ++i) {
-        auto& [dst, packet] = outbound_packets[i];
-        if (packet.size() > 0x7FFFFFFFull) {
-          throw_exchange("outgoing packet exceeds MPI count limit");
-        }
-        MPI_Isend(const_cast<std::byte*>(packet.data()), static_cast<int>(packet.size()),
-                  MPI_BYTE, dst, kWireTag, ex->comm, &requests[n_in + i]);
-      }
-      if (!requests.empty()) {
-        const int rc =
-            MPI_Waitall(static_cast<int>(requests.size()), requests.data(),
-                        kContractChecks ? statuses.data() : MPI_STATUSES_IGNORE);
-        if (rc != MPI_SUCCESS) {
-          fail_job("MPI_Waitall failed (requests may still be pending)");
-        }
-      }
-    } catch (const std::exception& e) {
-      fail_job(e.what());
-    } catch (...) {
-      fail_job("unknown exception in exchange protected region");
+    // ---- ④:请求已由 begin() 贴出;此处轮询至完成(驱动可在计算推进
+    // 循环内穿插 poll() 实现重叠;本方法语义不变)。完成前的任何 MPI
+    // 错误一律经作业级失败入口中止,不返回、不释放缓冲。----
+    while (!poll()) {
     }
+    return finish_and_unpack();
+  }
 
-    // Waitall 成功返回:请求全部完成,后续失败走可清理路径(failed-clean:
-    // 轮计数关闭、槽位释放、交换器可复用 —— 与 abandon 的毒化路径不同)。
+  // 非阻塞推进:MPI_Testall(全部完成 → true 一次;未完成 → false)。
+  // MPI 错误 → 作业级失败(可能仍有 pending 请求)。
+  bool poll() override {
+    if (!posted_ || requests_done_ || requests.empty()) {
+      return true;
+    }
+    int flag = 0;
+    const int rc =
+        MPI_Testall(static_cast<int>(requests.size()), requests.data(), &flag,
+                    kContractChecks ? statuses_.data() : MPI_STATUSES_IGNORE);
+    if (rc != MPI_SUCCESS) {
+      fail_job("MPI_Testall failed (requests may still be pending)");
+    }
+    if (flag == 0) {
+      return false;
+    }
+    requests_done_ = true;
+    return true;
+  }
+
+  // Wait/Test 全部完成后的解包(failed-clean:轮计数关闭、槽位释放)。
+  std::vector<compression::CompressedBlock> finish_and_unpack() {
     std::vector<compression::CompressedBlock> received;
     try {
       if constexpr (kContractChecks) {
         // 防御:实际到达字节数必须与协商长度一致(不依赖 decode 侧的
         // 间接症状)。
-        for (std::size_t i = 0; i < n_in; ++i) {
+        for (std::size_t i = 0; i < incoming.size(); ++i) {
           int actual = 0;
-          if (MPI_Get_count(&statuses[i], MPI_BYTE, &actual) != MPI_SUCCESS ||
+          if (MPI_Get_count(&statuses_[i], MPI_BYTE, &actual) != MPI_SUCCESS ||
               static_cast<std::uint64_t>(actual) != incoming[i].length) {
             throw_exchange("received " + std::to_string(actual) + " bytes from rank " +
                            std::to_string(incoming[i].src) + ", negotiated " +
@@ -173,7 +175,6 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
           }
         }
       }
-
       // 解包(按源端点升序、源内保持发送序 —— incoming 已按 (src, 序) 排列)。
       for (Incoming& in : incoming) {
         std::vector<compression::CompressedBlock> blocks =
@@ -185,9 +186,11 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
       finish_clean();
       throw;
     }
-    // 发送缓冲 Waitall 后方可复用/释放(生命周期规则)。
+    // 发送缓冲请求完成后方可复用/释放(生命周期规则)。
     outbound_packets.clear();
     incoming.clear();
+    requests.clear();
+    posted_ = false;
     finish_clean();
     return received;
   }
@@ -201,10 +204,19 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   }
 
   void abandon() override {
-    // 仅异常展开路径到达(正常控制流不得丢弃 pending 操作):此状态恒无
-    // 在途请求(请求只存在于 complete() 保护区内部)→ 本地清理安全;
-    // 毒化交换器(后续 begin 拒绝:作业必须走失败路径,不得继续下一轮)
-    // + 计数兜底 + 契约构建诊断。
+    // 仅异常展开路径到达(正常控制流不得丢弃 pending 操作)。
+    // ④状态机:请求已在 begin() 贴出且未全部完成 → 本地清理不再可能
+    //(在途 MPI 请求与接收缓冲不可弃管)—— 诊断后经作业级失败入口
+    // 中止,不静默、不带在途请求展开。贴出前(协商/打包阶段失败)保持
+    // 原路径:毒化 + 计数兜底 + 契约诊断,允许随后进入作业级失败。
+    if (posted_ && !requests_done_ && !requests.empty()) {
+      std::fprintf(stderr,
+                   "[rank %d] compqsim: exchange operation abandoned with posted "
+                   "requests (job-level abort; local cleanup impossible)\n",
+                   ex->rank);
+      std::fflush(stderr);
+      fail_job("abandoned exchange operation with in-flight MPI requests");
+    }
     ex->poisoned = true;
     ex->op_open = false;
     detail::note_exchange_round_closed();
@@ -218,6 +230,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     finished = true;
     outbound_packets.clear();
     incoming.clear();
+    requests.clear();
+    posted_ = false;
   }
 };
 
@@ -379,6 +393,44 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       for (auto& packet : per_dst[static_cast<std::size_t>(dst)]) {
         op->outbound_packets.emplace_back(dst, std::move(packet));
       }
+    }
+  }
+  // ④:贴出(回环除外)—— 分配先行(接收缓冲与请求数组),Irecv/Isend
+  // 立即贴出;贴出段任何失败经作业级失败入口中止,不返回。此后请求由
+  // 操作对象持有,poll()/complete() 推进;发送缓冲在请求完成前不得复用。
+  if (!pack_error && st_->size > 1) {
+    try {
+      const std::size_t n_in = op->incoming.size();
+      const std::size_t n_out = op->outbound_packets.size();
+      for (Op::Incoming& in : op->incoming) {
+        if (in.length > 0x7FFFFFFFull) {
+          throw_exchange("incoming packet exceeds MPI count limit");
+        }
+        in.buffer.resize(static_cast<std::size_t>(in.length));
+      }
+      op->requests.assign(n_in + n_out, MPI_REQUEST_NULL);
+      if constexpr (kContractChecks) {
+        op->statuses_.assign(op->requests.size(), MPI_Status{});
+      }
+      for (std::size_t i = 0; i < n_in; ++i) {
+        Op::Incoming& in = op->incoming[i];
+        MPI_Irecv(in.buffer.data(), static_cast<int>(in.length), MPI_BYTE, in.src,
+                  kWireTag, st_->comm, &op->requests[i]);
+      }
+      for (std::size_t i = 0; i < n_out; ++i) {
+        auto& [dst, packet] = op->outbound_packets[i];
+        if (packet.size() > 0x7FFFFFFFull) {
+          throw_exchange("outgoing packet exceeds MPI count limit");
+        }
+        MPI_Isend(const_cast<std::byte*>(packet.data()),
+                  static_cast<int>(packet.size()), MPI_BYTE, dst, kWireTag, st_->comm,
+                  &op->requests[n_in + i]);
+      }
+      op->posted_ = true;
+    } catch (const std::exception& e) {
+      op->fail_job(e.what());
+    } catch (...) {
+      op->fail_job("unknown exception in exchange post region");
     }
   }
   return ExchangeOperation::make(std::move(op));

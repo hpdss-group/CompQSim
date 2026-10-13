@@ -88,6 +88,14 @@ class PinnedStaging {
   PinnedStaging(const PinnedStaging&) = delete;
   PinnedStaging& operator=(const PinnedStaging&) = delete;
 
+ private:
+  struct Slot {
+    void* ptr = nullptr;
+    hipEvent_t done = nullptr;
+    std::uint64_t bytes = 0;
+  };
+
+ public:
   std::uint64_t slot_bytes() const noexcept { return slots_[0].bytes; }
 
   // host → pinned → 异步 H2D。复用槽位前等待其事件(有界,无悬挂写)。
@@ -104,6 +112,22 @@ class PinnedStaging {
   }
 
   void download_async(std::byte* host, std::uint64_t len, const void* dev) {
+    // 同步语义封装(查询/初始化等安全点路径)。
+    DownloadPending pending = download_submit(host, len, dev);
+    while (poll_download(pending)) {
+    }
+  }
+
+  // 未完成的异步下载(staging 槽 + 最终落点;host 须存活至 poll 完成)。
+  struct DownloadPending {
+    Slot* slot = nullptr;
+    std::byte* host = nullptr;
+    std::uint64_t len = 0;
+  };
+
+  // ④:提交设备→pinned 的 D2H(不等待);最终 pinned→host 拷贝由
+  // poll_download 在事件完成后执行。host 须存活至 poll 报告完成。
+  DownloadPending download_submit(std::byte* host, std::uint64_t len, const void* dev) {
     Slot& slot = next();
     hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging)");
     if (len > slot.bytes) {
@@ -112,17 +136,22 @@ class PinnedStaging {
     hip_check(hipMemcpyAsync(slot.ptr, dev, len, hipMemcpyDeviceToHost, stream_),
               "hipMemcpyAsync(D2H)");
     hip_check(hipEventRecord(slot.done, stream_), "hipEventRecord(staging D2H)");
-    hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging D2H)");
-    std::memcpy(host, slot.ptr, len);
+    return DownloadPending{&slot, host, len};
+  }
+
+  // 推进单个提交:事件完成 → 执行最终 pinned→host 拷贝并返回 false;
+  // 未完成返回 true(不阻塞)。
+  bool poll_download(const DownloadPending& pending) {
+    const hipError_t state = hipEventQuery(pending.slot->done);
+    if (state == hipErrorNotReady) {
+      return true;
+    }
+    hip_check(state, "hipEventQuery(staging D2H)");
+    std::memcpy(pending.host, pending.slot->ptr, pending.len);
+    return false;
   }
 
  private:
-  struct Slot {
-    void* ptr = nullptr;
-    hipEvent_t done = nullptr;
-    std::uint64_t bytes = 0;
-  };
-
   Slot& next() { return slots_[cursor_++ & 1]; }
 
   Slot slots_[2];
@@ -348,10 +377,10 @@ class HipExecutionContext : public ExecutionContext {
     if (!codec_scratch_) {
       codec_scratch_ = std::make_unique<backend::hip::HipSZCodecScratch>();
     }
+    // ④:解码按流序推进(门计算/编码同流等待);边界 fence 统一收口。
     backend::hip::hipsz_decompress(slot, static_cast<const unsigned char*>(encoded_io_),
                                    nb_ele, meta.payload_len, params->error_bound,
                                    stream_, *codec_scratch_);
-    hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize(decode)");
     if constexpr (kProfiling) {
       host_submit_ms += ms_since(t0);
     }
@@ -396,86 +425,147 @@ class HipExecutionContext : public ExecutionContext {
 
   EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits,
                              const compression::CodecParams& requested) override {
+    // 同步语义 = 异步机器推进至就绪(查询/初始化等安全点路径)。
+    AsyncEncode state = begin_encode(rank, block_qubits, requested);
+    EncodedResult out;
+    while (!advance_encode(state, out)) {
+    }
+    return out;
+  }
+
+  AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits,
+                           const compression::CodecParams& requested) override {
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
+    AsyncEncode state;
+    state.ws_rank = rank;
+    state.block_qubits = block_qubits;
+    state.requested = requested;
+    state.token = issue_result_token();
+    if (!std::holds_alternative<compression::HipSZParams>(requested)) {
+      if (std::holds_alternative<compression::HipSZParams>(requested)) {
+        throw std::runtime_error("compqsim: hipSZ codec not built in this binary "
+                                 "(COMPQSIM_WITH_HIPSZ=OFF)");
+      }
+      state.phase = AsyncEncode::Phase::kRawReady;
+      if constexpr (kProfiling) {
+        stats_.encode_calls_raw++;
+        host_submit_ms += ms_since(t0);
+      }
+      return state;
+    }
 #if COMPQSIM_HIPSZ
-    if (const auto* req = std::get_if<compression::HipSZParams>(&requested)) {
-      // hipSZ 真设备编码:守护 → max-abs(含非有限检测)→ 压缩 → 回退判定。
-      const std::uint64_t block_amps = std::uint64_t{1} << block_qubits;
-      const std::uint64_t block_bytes = block_amps * 16;
-      const std::size_t nb_ele = static_cast<std::size_t>(block_amps) * 2;
-      ensure_encoded_io(compression::max_encoded_bytes(compression::kCodecHipSZ,
-                                                       block_qubits));
-      void* slot = slot_ptr(rank);
+    // hipSZ:提交守护扫描(异步读回);决策在 advance(守护结果就绪)。
+    ensure_encoded_io(compression::max_encoded_bytes(compression::kCodecHipSZ,
+                                                     block_qubits));
+    if (!maxabs_) {
+      maxabs_ = std::make_unique<backend::hip::MaxAbsScanner>();
+    }
+    if (!codec_scratch_) {
+      codec_scratch_ = std::make_unique<backend::hip::HipSZCodecScratch>();
+      report_ledger();
+    }
+    maxabs_->scan_async(slot_ptr(rank), std::uint64_t{1} << block_qubits, stream_);
+    state.phase = AsyncEncode::Phase::kGuardPending;
+    if constexpr (kProfiling) {
+      host_submit_ms += ms_since(t0);
+    }
+    return state;
+#else
+    throw std::runtime_error("compqsim: hipSZ codec not built in this binary "
+                             "(COMPQSIM_WITH_HIPSZ=OFF)");
+#endif
+  }
 
-      // 扫描器延迟创建:Raw 编码路径不分配;归约输出缓冲为实例私有
-      //(不共享 static,多上下文/多设备并发安全)。
-      if (!maxabs_) {
-        maxabs_ = std::make_unique<backend::hip::MaxAbsScanner>();
+  bool advance_encode(AsyncEncode& state, EncodedResult& out) override {
+    [[maybe_unused]] const auto t0 = profile_now();
+#if COMPQSIM_HIPSZ
+    if (state.phase == AsyncEncode::Phase::kGuardPending) {
+      backend::hip::MaxAbsResult guard;
+      if (!maxabs_->poll_scan(guard)) {
+        return false;  // 守护结果未就绪(不阻塞)
       }
-      if (!codec_scratch_) {
-        codec_scratch_ = std::make_unique<backend::hip::HipSZCodecScratch>();
-      }
-      const std::size_t scratch_before = codec_scratch_->bytes();
-      const backend::hip::MaxAbsResult scan =
-          maxabs_->scan(slot, block_amps, stream_);
-      if (scan.nonfinite) {
-        // 非有限振幅:模拟失败,不是 Raw 回退。
+      const auto* req = std::get_if<compression::HipSZParams>(&state.requested);
+      if (guard.nonfinite) {
+        state.phase = AsyncEncode::Phase::kFailed;
         throw std::runtime_error(
             "compqsim: non-finite amplitude in working set; simulation failed");
       }
-      if (!backend::hip::hipsz_quantization_safe(scan.max_abs, req->error_bound)) {
-        // 有限但超支持域:该块回退 Raw(载荷即工作集字节)。
+      const std::uint64_t block_bytes = (std::uint64_t{1} << state.block_qubits) * 16;
+      if (!backend::hip::hipsz_quantization_safe(guard.max_abs, req->error_bound)) {
+        // 有限但超支持域:Raw 回退(长度即块字节,来源 = 工作集槽位)。
+        state.phase = AsyncEncode::Phase::kRawReady;
         if constexpr (kProfiling) {
           stats_.raw_fallbacks++;
           host_submit_ms += ms_since(t0);
         }
-        return finish_raw(rank, block_qubits);
+        return advance_encode(state, out);
       }
+      const std::size_t nb_ele =
+          static_cast<std::size_t>(std::uint64_t{1} << state.block_qubits) * 2;
+      backend::hip::hipsz_compress_async(slot_ptr(state.ws_rank),
+                                         static_cast<unsigned char*>(encoded_io_), nb_ele,
+                                         req->error_bound, stream_, *codec_scratch_);
+      state.phase = AsyncEncode::Phase::kCompressPending;
+      return false;
+    }
+    if (state.phase == AsyncEncode::Phase::kCompressPending) {
       std::size_t cmp_size = 0;
-      backend::hip::hipsz_compress(slot, static_cast<unsigned char*>(encoded_io_),
-                                   nb_ele, req->error_bound, &cmp_size, stream_,
-                                   *codec_scratch_);
-      if (codec_scratch_->bytes() != scratch_before) {
-        report_ledger();  // scratch 增长入账
+      const std::size_t nb_ele =
+          static_cast<std::size_t>(std::uint64_t{1} << state.block_qubits) * 2;
+      if (!backend::hip::poll_compress(&cmp_size, stream_, *codec_scratch_, nb_ele)) {
+        return false;  // 编码长度未就绪
       }
+      const std::uint64_t block_bytes = (std::uint64_t{1} << state.block_qubits) * 16;
       if (static_cast<std::uint64_t>(cmp_size) >= block_bytes) {
+        // 压缩膨胀回退:Raw(长度即块字节)。
+        state.phase = AsyncEncode::Phase::kRawReady;
         if constexpr (kProfiling) {
           stats_.raw_fallbacks++;
           host_submit_ms += ms_since(t0);
         }
-        return finish_raw(rank, block_qubits);
+        return advance_encode(state, out);
       }
-      EncodedResult result;
-      result.meta.codec = compression::kCodecHipSZ;
-      result.meta.format_version = compression::kFormatVersion;
-      result.meta.amplitude_count = static_cast<std::uint32_t>(block_amps);
-      result.meta.payload_len = static_cast<std::uint32_t>(cmp_size);
-      compression::HipSZParams actual = *req;
-      actual.error_bound = req->error_bound;  // 实际编码采用的界
-      result.meta.params = actual;
-      result.length = cmp_size;
-      result.ws_rank = rank;
-      result.from_encoded_io = true;  // 载荷来源:设备编码缓冲
-      result.token = issue_result_token();
+      // 长度就绪:填出显式结果(载荷来源 = 设备编码缓冲)。
+      out.meta.codec = compression::kCodecHipSZ;
+      out.meta.format_version = compression::kFormatVersion;
+      out.meta.amplitude_count =
+          static_cast<std::uint32_t>(std::uint64_t{1} << state.block_qubits);
+      out.meta.payload_len = static_cast<std::uint32_t>(cmp_size);
+      out.meta.params = state.requested;
+      out.length = cmp_size;
+      out.ws_rank = state.ws_rank;
+      out.from_encoded_io = true;
+      out.token = state.token;
+      state.phase = AsyncEncode::Phase::kRawReady;  // 终态复用(已消费)
       if constexpr (kProfiling) {
         stats_.encode_calls_hipsz++;
         host_submit_ms += ms_since(t0);
       }
-      return result;
+      return true;
     }
 #endif
-    if (std::holds_alternative<compression::HipSZParams>(requested)) {
-      throw std::runtime_error(
-          "compqsim: hipSZ codec not built in this binary "
-          "(COMPQSIM_WITH_HIPSZ=OFF)");
+    if (state.phase == AsyncEncode::Phase::kRawReady) {
+      // Raw(恒等/回退):长度即块字节,载荷来源 = 工作集槽位。
+      out.meta.codec = compression::kCodecRaw;
+      out.meta.format_version = compression::kFormatVersion;
+      out.meta.amplitude_count =
+          static_cast<std::uint32_t>(std::uint64_t{1} << state.block_qubits);
+      out.meta.payload_len = out.meta.amplitude_count * 16;
+      out.meta.params = compression::RawParams{};
+      out.length = out.meta.payload_len;
+      out.ws_rank = state.ws_rank;
+      out.from_encoded_io = false;
+      out.token = state.token;
+      if constexpr (kProfiling) {
+        host_submit_ms += ms_since(t0);
+      }
+      return true;
     }
-    // Raw 恒等编码:载荷即工作集槽位字节。
-    if constexpr (kProfiling) {
-      stats_.encode_calls_raw++;
-      host_submit_ms += ms_since(t0);
+    if (state.phase == AsyncEncode::Phase::kFailed) {
+      throw std::runtime_error("compqsim: encode advancement already failed");
     }
-    return finish_raw(rank, block_qubits);
+    return false;
   }
 
   void persist(const EncodedResult& result, std::byte* dst, std::uint64_t cap) override {
@@ -526,6 +616,41 @@ class HipExecutionContext : public ExecutionContext {
     }
   }
 
+  void persist_async(const EncodedResult& result, std::byte* dst,
+                     std::uint64_t cap) override {
+    [[maybe_unused]] const auto t0 = profile_now();
+    if (result.token == 0 || result.token != result_token_ || result_consumed_) {
+      throw std::invalid_argument(
+          "compqsim: persist_async: encoded result is stale or already consumed");
+    }
+    if (cap < result.length) {
+      throw std::invalid_argument("compqsim: persist_async capacity " +
+                                  std::to_string(cap) + " < encoded length " +
+                                  std::to_string(result.length));
+    }
+    const void* src =
+        result.from_encoded_io ? static_cast<const void*>(encoded_io_)
+                               : slot_ptr(result.ws_rank);
+    pending_downloads_.push_back(staging_->download_submit(dst, result.length, src));
+    result_consumed_ = true;  // 来源的最后一次读取已提交,临时结果消费
+    if constexpr (kProfiling) {
+      stats_.bytes_d2h += result.length;
+      host_submit_ms += ms_since(t0);
+    }
+  }
+
+  bool poll_persists() override {
+    // 推进全部未完成异步下载(事件查询;完成即执行最终 pinned→host 拷贝)。
+    std::size_t write = 0;
+    for (std::size_t i = 0; i < pending_downloads_.size(); ++i) {
+      if (staging_->poll_download(pending_downloads_[i])) {
+        pending_downloads_[write++] = pending_downloads_[i];  // 仍在途
+      }
+    }
+    pending_downloads_.resize(write);
+    return !pending_downloads_.empty();
+  }
+
   void read_workspace(std::byte* out, std::uint64_t bytes) override {
     [[maybe_unused]] const auto t0 = profile_now();
     staging_->download_async(out, bytes, workspace_);
@@ -558,21 +683,6 @@ class HipExecutionContext : public ExecutionContext {
   RunStats& stats() override { return stats_; }
 
  private:
-  // Raw 结果构造(恒等编码:载荷即工作集槽位字节)。
-  EncodedResult finish_raw(std::uint64_t rank, std::uint32_t block_qubits) {
-    EncodedResult result;
-    result.meta.codec = compression::kCodecRaw;
-    result.meta.format_version = compression::kFormatVersion;
-    result.meta.amplitude_count = static_cast<std::uint32_t>(std::uint64_t{1} << block_qubits);
-    result.meta.payload_len = static_cast<std::uint32_t>(result.meta.amplitude_count * 16);
-    result.meta.params = compression::RawParams{};
-    result.length = result.meta.payload_len;
-    result.ws_rank = rank;
-    result.from_encoded_io = false;
-    result.token = issue_result_token();
-    return result;
-  }
-
   // 临时编码结果的消费身份:同槽位至多一个未消费结果(接口约束)。
   std::uint64_t issue_result_token() {
     result_consumed_ = false;
@@ -649,6 +759,7 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t encoded_capacity_ = 0;
   std::uint64_t result_token_ = 0;   // 编码结果消费身份(单调)
   bool result_consumed_ = false;     // 当前结果是否已被 persist 消费
+  std::vector<PinnedStaging::DownloadPending> pending_downloads_;  // ④在途异步 persist
   std::uint64_t ws_valid_amplitudes_ = 0;  // 有效工作集范围(0 = 全量)
   std::string ledger_key_;           // 账本登记键(执行资源进同一账本)
   hipEvent_t device_start_ = nullptr;

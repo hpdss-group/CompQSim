@@ -1,0 +1,87 @@
+// GroupOperation:④有界异步的组执行操作对象(move-only)。
+//
+// 资源持有者:已绑定输入(操作输入租约,由调用方块表/到达块持有)、
+// 执行槽位引用与输出预约(按实际长度分配)、编码结果(带完成状态)、
+// 未完成的设备/传输操作(异步 persist 由上下文推进)。
+//
+// 编码推进状态(操作内部,无通用 Future):
+//   守护结果就绪 → 编码或 Raw 决策;编码长度就绪 → 分配并持久化;
+//   持久载荷就绪(Host:最终拷贝落定;Device:边界 fence)→ 输出可发布。
+//
+// 交接约定:正常路径必须推进至 complete()(advance 返回 true)后取走
+// 输出;异常路径遵守作业中止协议。在途操作不支持无接管者的丢弃 ——
+// 析构时仍在途 = 编程误用(契约构建中止诊断)。
+#pragma once
+
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+#include "backend/execution_context.hpp"
+#include "compression/block_format.hpp"
+#include "core/layout.hpp"
+#include "planner/execution_plan.hpp"
+#include "runtime/runtime.hpp"
+
+namespace compqsim {
+
+class GroupOperation {
+ public:
+  GroupOperation() = default;
+
+  // 绑定输入并提交上传/解码(流序,不等待);inputs 按组内槽位序
+  //(调用方保证与 it.block_id(group, rank) 对应)。
+  GroupOperation(const Stage& stage, const StagePreparation& prep,
+                 const BlockGroupIterator& it, std::uint64_t group,
+                 const Options& options, ExecutionContext& context,
+                 std::vector<const compression::CompressedBlock*> inputs,
+                 std::vector<bool> device_outputs);
+  ~GroupOperation();
+  GroupOperation(GroupOperation&& other) noexcept;
+  GroupOperation& operator=(GroupOperation&& other) noexcept;
+  GroupOperation(const GroupOperation&) = delete;
+  GroupOperation& operator=(const GroupOperation&) = delete;
+
+  // 推进:门提交(一次)→ 逐槽 编码推进/分配/persist 提交 → 轮询在途
+  // persist → 全部落定并 fence 后返回 true(输出可发布)。不阻塞地
+  // 返回 false 表示尚有未完成工作。
+  bool advance();
+
+  bool complete() const noexcept { return phase_ == Phase::kDone; }
+
+  // 输出取走(complete 后;租约随块转移给调用方)。
+  std::vector<compression::CompressedBlock> take_outputs();
+
+ private:
+  enum class Phase : std::uint8_t {
+    kInputs = 0,   // 上传/解码已提交
+    kGates,        // 门已提交
+    kPipeline,     // 编码/持久化推进中
+    kDone,         // 全部落定(fence 已含)
+    kMoved,        // 被移动
+  };
+
+  void submit_inputs();
+  void submit_gates();
+  bool advance_pipeline();
+
+  const Stage* stage_ = nullptr;
+  const StagePreparation* prep_ = nullptr;
+  const BlockGroupIterator* it_ = nullptr;
+  std::uint64_t group_ = 0;
+  const Options* options_ = nullptr;
+  ExecutionContext* context_ = nullptr;
+  std::vector<const compression::CompressedBlock*> inputs_;
+  std::vector<bool> device_outputs_;
+  std::vector<BlockId> ids_;
+  std::vector<compression::CompressedBlock> outputs_;  // 租约持有(已提交 persist)
+  std::uint64_t capacity_bound_ = 0;
+  std::uint64_t block_bytes_ = 0;
+  // 编码流水线:当前推进槽位与在途状态(同槽位至多一个未消费结果)。
+  std::uint64_t encode_cursor_ = 0;
+  bool encode_in_flight_ = false;
+  AsyncEncode pending_encode_{};
+  Phase phase_ = Phase::kMoved;
+};
+
+}  // namespace compqsim

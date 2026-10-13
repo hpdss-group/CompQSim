@@ -27,16 +27,32 @@
 
 namespace compqsim {
 
-// 显式编码结果:encode_block 的产物。载荷来源(设备侧)保证存活至
+// 显式编码结果:persist 系列的唯一输入。载荷来源(设备侧)保证存活至
 // persist 的最后一次读取完成;同一执行槽位至多一个未消费的临时编码
-// 结果(接口约束 —— persist 消费后来源方可复用)。①为同步语义;④扩展
-// 为带完成状态的推进单元。
+// 结果(接口约束 —— persist 消费后来源方可复用)。
 struct EncodedResult {
   compression::BlockMeta meta;     // 实际元数据(最终 codec 与 payload_len)
   std::uint64_t length = 0;        // 实际编码长度(== meta.payload_len)
   std::uint64_t token = 0;         // 消费身份(上下文校验;防陈旧结果 persist)
   std::uint64_t ws_rank = 0;       // 载荷来源:工作集槽位(Raw/回退)
   bool from_encoded_io = false;    // 载荷来源:设备编码缓冲(hipSZ 成功路径)
+};
+
+// ④异步编码推进单元(操作内部状态;无通用 Future):守护结果就绪 →
+// 编码或 Raw 决策 → 编码长度就绪。同一执行槽位至多一个在途 AsyncEncode
+//(与 EncodedResult 的单结果约束同源)。
+struct AsyncEncode {
+  enum class Phase : std::uint8_t {
+    kRawReady = 0,      // Raw/回退:长度即块字节,可直接 persist
+    kGuardPending,      // hipSZ 守护(max-abs)在途
+    kCompressPending,   // 压缩在途,长度未就绪
+    kFailed = 0xFF,     // 推进失败(错误已抛出;终态)
+  };
+  Phase phase = Phase::kRawReady;
+  std::uint64_t token = 0;      // 消费身份(转 EncodedResult 时携带)
+  std::uint64_t ws_rank = 0;    // 工作集槽位
+  std::uint32_t block_qubits = 0;
+  compression::CodecParams requested;
 };
 
 class ExecutionContext {
@@ -67,9 +83,19 @@ class ExecutionContext {
   virtual void scale_working_set(std::complex<double> factor) = 0;
   // 设备编码:工作集槽位 rank → 临时编码输出,返回显式编码结果。
   // Raw:恒等(载荷即工作集字节);hipSZ:守护+压缩,越支持域或大于
-  // raw 字节时落 Raw 回退并如实写回 meta(D3)。
+  // raw 字节时落 Raw 回退并如实写回 meta(D3)。同步语义(查询/初始化
+  // 等安全点路径)= begin_encode + advance_encode 至就绪。
   virtual EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits,
                                      const compression::CodecParams& requested) = 0;
+
+  // ④:启动槽位 rank 的异步编码(Raw 立即 kRawReady;hipSZ 提交守护
+  // 扫描后返回 kGuardPending)。同一槽位至多一个在途 AsyncEncode。
+  virtual AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits,
+                                   const compression::CodecParams& requested) = 0;
+  // 推进:守护结果就绪 → 编码或 Raw 决策;压缩长度就绪 → 填 out 并返回
+  // true(此后可构造 EncodedResult 并 persist)。未就绪返回 false(不阻
+  // 塞)。非有限振幅仍为模拟失败(抛出)。同步等待由调用方循环实现。
+  virtual bool advance_encode(AsyncEncode& state, EncodedResult& out) = 0;
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;
   // ①同步语义 —— 返回即字节就绪)。同一结果至多 persist 一次(重复或
   // 陈旧结果抛 std::invalid_argument)。
@@ -78,6 +104,16 @@ class ExecutionContext {
   // 持久化的设备落点(D2D,同消费约束;产出即驻留路径)。
   virtual void persist_to_device(const EncodedResult& result, void* device_dst,
                                  std::uint64_t cap) = 0;
+
+  // ④:异步 persist(Host 落点)—— 提交设备→pinned staging 的 D2H,
+  // 不等待;最终 pinned→dst 拷贝由 poll_persists 在事件完成后执行。
+  // dst 须存活至 poll_persists 报告落定(操作持有租约保证)。同 EncodedResult
+  // 单次消费约束。
+  virtual void persist_async(const EncodedResult& result, std::byte* dst,
+                             std::uint64_t cap) = 0;
+  // 推进全部未完成的异步 persist(事件查询;完成即最终拷贝并释放
+  // staging 槽)。返回 false = 全部落定;true = 仍有在途。
+  virtual bool poll_persists() = 0;
   // 从工作集起始处读取字节(查询侧单块解码用)。
   virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
   // 等待全部已提交设备操作完成(载荷完成边界)。

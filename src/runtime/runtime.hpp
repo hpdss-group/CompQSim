@@ -43,20 +43,12 @@ struct StagePreparation {
 };
 StagePreparation prepare_stage(const Stage& stage, std::uint32_t block_qubits);
 
-// 组执行(分布式执行的 executor 侧核心):
-//   编码输入(按工作集槽位序 inputs[rank])→ 门执行 → 设备编码 → 回传,
-//   返回更新块(槽位序,含新元数据与载荷)。
-// 边界:不读取、不写入 CompressedState —— 持久分片提交(归属校验 +
-// replace_block)归 owner 侧;返回前 context.synchronize() 已完成
-// (载荷完成)。三段校验失败(长度不符/超容量上界/raw 非恒等)抛
-// std::invalid_argument。容量校验上界 = max(请求 codec 上界, raw 块字节)
-// (回退载荷是 raw 字节,可超过 hipSZ 上界)。
-// 要求:inputs.size() == it.blocks_per_group(),且 inputs 按组内槽位序
-// 给出(调用方负责 it.block_id(group, rank) ↔ inputs[rank] 对应)。
-std::vector<compression::CompressedBlock> execute_group(
-    const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
-    std::uint64_t group, const Options& options, ExecutionContext& context,
-    const std::vector<const compression::CompressedBlock*>& inputs,
-    const std::vector<bool>* device_outputs = nullptr);
+// 门模板提交(单一有序模板序列按原序;GroupOperation 与同步路径共用):
+// 按 group 的 Outer 取值查 effects 表,连续 Gate 合并提交,遇 Scale 先
+// flush 再缩放(原序即时应用契约)。
+void submit_gate_template(const Stage& stage, const StagePreparation& prep,
+                          const BlockGroupIterator& it, std::uint64_t group,
+                          ExecutionContext& context);
+
 
 }  // namespace compqsim

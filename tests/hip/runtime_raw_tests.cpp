@@ -32,6 +32,7 @@
 #include "core/layout.hpp"
 #include "hip/support/device_amplitude_buffer.hpp"
 #include "planner/planner.hpp"
+#include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/window_driver.hpp"
 #include "state/compressed_state.hpp"
@@ -235,7 +236,11 @@ TEST_CASE("published outputs survive subsequent group encodes", "[runtime][raw]"
     for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
       inputs.push_back(&state.read_held(it.block_id(g, r)));
     }
-    return compqsim::execute_group(stage, prep, it, g, options, *context, inputs);
+    compqsim::GroupOperation op(stage, prep, it, g, options, *context,
+                                std::move(inputs), {});
+    while (!op.advance()) {
+    }
+    return op.take_outputs();
   };
 
   std::vector<compqsim::compression::CompressedBlock> first = run_group(0);

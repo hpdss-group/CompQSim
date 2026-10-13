@@ -19,6 +19,7 @@
 #include "profile_clock.hpp"
 #include "runtime/distribution.hpp"
 #include "runtime/errors.hpp"
+#include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
@@ -201,13 +202,16 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
 
 // ---- 组计算与本地发布(③:executor 即新持有者)----
 
-// 组计算(executor 角色;MPI 请求不进入组计算):输出即本 rank 的持久
-// 结果,首选设备驻留(自身路径:下阶段本 rank 消费,D2D 直达)。
+// 前瞻预取的在途交换(驱动内类型;交替推进用)。
+// 组计算(executor 角色):输出即本 rank 的持久结果,首选设备驻留。
+// ④:经 GroupOperation 推进式执行,与预取交换交替推进(当前 Group 的
+// 设备工作期间推进下一窗口输入传输)。
 std::vector<compression::CompressedBlock> compute_window_groups(
     const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
     const WindowSchedule& window, const Options& options, ExecutionContext& context,
     const std::map<BlockId, compression::CompressedBlock>& inputs,
-    const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats) {
+    const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
+    communication::ExchangeOperation* prefetch_op) {
   std::uint64_t my_outputs = 0;
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
     if (window.executor(g) == me) {
@@ -224,7 +228,7 @@ std::vector<compression::CompressedBlock> compute_window_groups(
     std::vector<const compression::CompressedBlock*> group_inputs(
         static_cast<std::size_t>(bpg));
     // executor 即新持有者:全部输出首选设备驻留。
-    const std::vector<bool> device_outputs(static_cast<std::size_t>(bpg), true);
+    std::vector<bool> device_outputs(static_cast<std::size_t>(bpg), true);
     for (std::uint64_t r = 0; r < bpg; ++r) {
       const BlockId id = it.block_id(g, r);
       const auto found = inputs.find(id);
@@ -236,9 +240,17 @@ std::vector<compression::CompressedBlock> compute_window_groups(
       }
       group_inputs[static_cast<std::size_t>(r)] = src;
     }
-    std::vector<compression::CompressedBlock> updated = execute_group(
-        stage, prep, it, g, options, context, group_inputs, &device_outputs);
-    for (auto& block : updated) {
+    GroupOperation op(stage, prep, it, g, options, context, std::move(group_inputs),
+                      std::move(device_outputs));
+    while (!op.advance()) {
+      if (prefetch_op != nullptr) {
+        prefetch_op->poll();  // 交替推进:计算推进间隙推进预取传输
+        if constexpr (kProfiling) {
+          stats.async_overlap_polls++;
+        }
+      }
+    }
+    for (auto& block : op.take_outputs()) {
       outputs.push_back(std::move(block));  // 容量已预留,指针稳定
     }
     if constexpr (kProfiling) {
@@ -313,6 +325,58 @@ void verify_stage_distribution(const BlockGroupIterator& it,
   }
 }
 
+
+// ---- ④:窗口准入(打包 MIN:窗口长度 + 预取可行性位)----
+
+struct AdmitResult {
+  std::uint64_t w = 0;        // 共同执行的窗口组数
+  bool prefetch_ok = false;   // 下一窗口输入交换可随当前计算共存
+};
+
+// 打包值 = (w << 1) | pf:两分量各自取 MIN(字典序打包,MIN 保持分量
+// 语义),单次归约;全体 rank 由同一位分支(三分支:提交预取/暂不预取/
+// 静止点拒绝)。coexistence_bytes:下一窗口输入交换与当前在途计算的
+// 瞬态共存对价(调用方按当前窗口足迹估算)。
+AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
+                         const WindowScheduler& scheduler,
+                         const StageDistribution& source, CompressedState& state,
+                         const Options& options, std::uint64_t bpg,
+                         std::uint64_t capacity_bound, std::uint64_t window_budget,
+                         int me, std::uint64_t coexistence_bytes) {
+  const std::uint64_t cand_size =
+      scheduler.candidate_count(it.group_count() - cursor);
+  const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
+  const bool check_transient = window_budget != 0 || kContractChecks;
+  const bool check_persistent =
+      options.host_memory_budget_mb != 0 || kContractChecks;
+  if (!check_transient && !check_persistent) {
+    // 正式构建 + 无预算:计划确定性保证候选一致;预取恒可(分支恒一)。
+    // 零集体(诊断通信不进正式路径)。
+    return AdmitResult{cand_size, true};
+  }
+  std::uint64_t w = cand_size;
+  if (check_transient) {
+    const std::vector<std::uint64_t> footprints = transient_footprints(
+        it, candidate, source, state, bpg, capacity_bound, me);
+    w = longest_admissible_prefix(footprints, window_budget);
+  }
+  if (check_persistent) {
+    const std::vector<std::int64_t> deltas =
+        persistent_deltas(it, candidate, source, state, bpg, capacity_bound, me);
+    const std::uint64_t reserved_now = state.storage_statistics().reserved_bytes;
+    std::uint64_t pw = w;
+    while (pw > 0 && !persistent_admissible(deltas, reserved_now, pw, options)) {
+      --pw;
+    }
+    w = std::min(w, pw);
+  }
+  // 预取可行性:共存对价 ≤ 窗口预算;无预算 = 恒可(零通信路径分支恒一)。
+  const bool pf = window_budget == 0 || coexistence_bytes <= window_budget;
+  const std::uint64_t packed = (w << 1) | (pf ? std::uint64_t{1} : std::uint64_t{0});
+  const std::uint64_t decided = communication::allreduce_min_u64(packed);
+  return AdmitResult{decided >> 1, (decided & 1) != 0};
+}
+
 }  // namespace
 
 StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState& state,
@@ -355,51 +419,48 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     context.set_valid_range(bpg << b);
 
     std::uint64_t cursor = 0;
-    while (cursor < group_count) {
-      // ---- 集体窗口准入:候选 = 前至多 R 个组(每 executor ≤1 组)----
-      const std::uint64_t cand_size = scheduler.candidate_count(group_count - cursor);
-      const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
-      // 瞬态检查:有限窗口预算(或契约构建的内部一致性)时按足迹缩窗;
-      // 持久集中检查:执行后占用须有可完成放置路径(设备先行、溢出 Host)
-      // ——Host 预算 0 时恒可容纳(不检查,零通信),否则与瞬态同批 MIN。
-      // 任一检查启用即做 MIN;w==0 → 一致配置类失败,普通返回(此刻本
-      // 窗口尚无在途操作,安全点)。
-      const bool check_transient = window_budget != 0 || kContractChecks;
-      const bool check_persistent =
-          options.host_memory_budget_mb != 0 || kContractChecks;
-      std::uint64_t w = cand_size;
-      std::uint64_t first_group_demand = 0;
-      if (check_transient) {
-        const std::vector<std::uint64_t> footprints = transient_footprints(
-            it, candidate, current, state, bpg, capacity_bound, me);
-        first_group_demand = footprints.empty() ? 0 : footprints.front();
-        w = longest_admissible_prefix(footprints, window_budget);
-      }
-      if (check_persistent) {
-        const std::vector<std::int64_t> deltas = persistent_deltas(
-            it, candidate, current, state, bpg, capacity_bound, me);
-        const std::uint64_t reserved_now = state.storage_statistics().reserved_bytes;
-        std::uint64_t pw = w;
-        while (pw > 0 && !persistent_admissible(deltas, reserved_now, pw, options)) {
-          --pw;
-        }
-        w = std::min(w, pw);
-      }
-      if (check_transient || check_persistent) {
-        w = communication::allreduce_min_u64(w);
-        if (w == 0) {
-          throw UniformConfigError(
-              "window admission: a single group is inadmissible (transient demand " +
-              std::to_string(first_group_demand) +
-              " bytes / persistent occupancy exceeds every completable path)");
-        }
-      }
-      // 缩窗 = 候选分配的前缀(executor 分配不变;准入估算与执行一致)。
-      const WindowSchedule window = candidate.prefix(w);
+    // ④有界前瞻:至多一个计算 Group(GroupOperation,推进式)与一个已
+    // 准入的下一窗口输入交换(预取)在途。三分支:可容纳 → 提交预取;
+    // 暂不可容纳(当前窗口占用) → 完成当前窗口,下一循环重新准入;
+    // 静止点单组仍不可容纳 → 协调拒绝(安全点:当前交换已完成、计算
+    // 未开始、无在途请求)。所有 rank 按共同窗口序调用集体(打包 MIN
+    // 保证分支一致)。
+    struct Prefetch {
+      bool active = false;                 // 下一窗口已准入且交换已提交
+      WindowSchedule window;               // 下一窗口(已缩)
+      WindowFlow flow;                     // 其输入流(计数/撤销信息)
+      communication::ExchangeOperation op; // 在途交换(可能为空对象)
+    } prefetch;
 
-      // ---- 输入交换(旧持有者 → executor;自发输入不经线格式)----
-      WindowFlow flow = plan_input_flow(it, window, current, state, bpg, me);
-      communication::ExchangeOperation input_op = exchange.begin(std::move(flow.outbound));
+    auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
+      const AdmitResult res =
+          admit_window(it, at_cursor, scheduler, current, state, options, bpg,
+                       capacity_bound, window_budget, me, 0);
+      if (res.w == 0) {
+        throw UniformConfigError(
+            "window admission: a single group is inadmissible (transient/persistent "
+            "demand exceeds every completable path)");
+      }
+      const std::uint64_t cand_size =
+          scheduler.candidate_count(group_count - at_cursor);
+      return scheduler.schedule(at_cursor, cand_size).prefix(res.w);
+    };
+
+    while (cursor < group_count) {
+      // ---- 准入 + 输入交换(预取命中或现在提交)----
+      WindowSchedule window;
+      WindowFlow flow;
+      communication::ExchangeOperation input_op;
+      if (prefetch.active) {
+        window = prefetch.window;  // 上一轮已准入并提交的下一窗口
+        flow = std::move(prefetch.flow);
+        input_op = std::move(prefetch.op);
+        prefetch.active = false;
+      } else {
+        window = admit_or_throw(cursor);
+        flow = plan_input_flow(it, window, current, state, bpg, me);
+        input_op = exchange.begin(std::move(flow.outbound));
+      }
       std::vector<compression::CompressedBlock> arrived = input_op.complete();
       if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
         throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
@@ -426,9 +487,38 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         inputs.emplace(block.id, std::move(block));
       }
 
-      // ---- 组计算 → executor 本地发布(无回送;发布后撤销旧记录)----
+      // ---- ④:下一窗口三分支(先于计算 —— 集体与提交在计算推进间隙
+      // 发出,交换由此与当前计算重叠)。----
+      const std::uint64_t next_cursor = window.end_group();
+      if (next_cursor < group_count) {
+        const AdmitResult next_res =
+            admit_window(it, next_cursor, scheduler, current, state, options, bpg,
+                         capacity_bound, window_budget, me, 0);
+        if (next_res.w == 0) {
+          // 分支三(静止点拒绝):此刻当前窗口交换已完成、计算未开始、
+          // 无在途请求 —— 安全点,协调一致普通返回。
+          throw UniformConfigError(
+              "window admission: a single group is inadmissible (transient/persistent "
+              "demand exceeds every completable path)");
+        }
+        if (next_res.prefetch_ok) {
+          // 分支一(可容纳):提交下一窗口输入交换(与当前计算共存)。
+          const std::uint64_t cand_next =
+              scheduler.candidate_count(group_count - next_cursor);
+          prefetch.window =
+              scheduler.schedule(next_cursor, cand_next).prefix(next_res.w);
+          prefetch.flow =
+              plan_input_flow(it, prefetch.window, current, state, bpg, me);
+          prefetch.op = exchange.begin(std::move(prefetch.flow.outbound));
+          prefetch.active = true;
+        }
+        // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
+      }
+
+      // ---- 组计算(推进式;与预取交换交替推进)→ 本地发布 ----
       std::vector<compression::CompressedBlock> outputs = compute_window_groups(
-          stage, prep, it, window, options, context, inputs, state, bpg, me, stats);
+          stage, prep, it, window, options, context, inputs, state, bpg, me, stats,
+          prefetch.active ? &prefetch.op : nullptr);
       publish_outputs(state, options, std::move(outputs), block_bytes, capacity_bound);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
       for (const BlockId id : flow.sent_ids) {

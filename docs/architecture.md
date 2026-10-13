@@ -21,18 +21,23 @@ ExecutionPlan(StageOp 有序模板,计划拥有局部化数据)
    │  装配(分布式 simulate,SPMD 集体):
    │    会话检查 → 设备绑定(一次性解析 -1=auto)
    │    → [契约]节点内物理唯一性 → [契约]指纹校验 → context 创建
-   │    → 分片初始化 → 有界窗口执行 → [统计]打包归约缓存
+   │    → run_id 分配(前置守卫后;存储集合身份)→ 初始化 → 窗口执行
+   │    → [统计]打包归约缓存
    ▼
-CompressedState(分片容器:本 rank 持有 id ≡ rank (mod R) 的块)
-   │  每 Stage 按组序切有界窗口(每 executor ≤1 组;budget==0 直接采用
-   │    候选窗口,有限预算经准入 MIN 决定共同范围):
-   │    输入交换(owner→executor,描述协商式;Alltoall/Alltoallv)
-   │    → execute_group(编码进→编码出,不写持久分片)
-   │    → 输出回送(executor→原 owner,固定回送;[契约]就绪确认)
-   │    → owner 轻量守卫 → replace_block 提交(exactly-once)
+CompressedState(本地持有集合门面;块表唯一存在于 MemoryManager
+   │    的存储集合,按 run_id 划分;无固定 Owner —— 当前分布 =
+   │    初始轮转或最近 Stage 的 executor 分布,holder(b)=executor(group(b)))
+   │  每 Stage 按组序切有界窗口(每 executor ≤1 组;瞬态足迹 + 持久集中
+   │    增量经打包 MIN 决定共同范围与预取位):
+   │    输入交换(旧持有者→executor;请求在 begin 内贴出,可与计算重叠)
+   │    → GroupOperation(推进式编码:守护→压缩决策→长度→分配→persist;
+   │      输出独立于临时编码缓冲,按实际长度驻留设备/Host)
+   │    → executor 本地发布(publish);旧持有者撤销(retract,发送完成后)
+   │    → 下一窗口预取(三分支:提交/暂缓/静止点协调拒绝 —— 安全点)
    ▼
-SimulationResult(拥有本 rank 分片;查询为文档化集体调用,
-  [契约]digest 校验;[统计]归约缓存,stats() 恒纯本地)
+SimulationResult(拥有本 rank 持有集合 + 最终分布描述;查询为文档化
+  集体调用,振幅取回 root=当前持有者;[契约]digest 校验;[统计]归约
+  缓存,stats() 恒纯本地)
 ```
 
 ## 错误模型
@@ -50,10 +55,11 @@ simulate() 与查询的失败边界（两构建一致）：
 | `src/core/` | 持久布局与索引（不依赖 HIP/MPI/压缩库） | types、StateLayout、拆分/拼接、ws_local_bit、Options::validate |
 | `src/frontend/` | 产出统一 Circuit 的薄前端 | Builder、QASM2 子集、门目录/校验/dump |
 | `src/planner/` | Circuit → ExecutionPlan | mixing/condition 门语义分析、两遍贪心（条件模板）、两层验证；可接收成本信息，首版只用容量 |
-| `src/state/` | 逻辑块身份与分片访问 | CompressedState（owner_of 取模规则唯一所在、owned 索引、空分片合法、插入/替换/共存峰值） |
-| `src/compression/` | 编码格式与元数据 | BlockMeta+Codec 私有参数变体、容量上界公式 |
+| `src/state/` | 逻辑块身份与本地持有集合门面 | CompressedState（publish/retract/for_each_held;初始轮转分布仅用于初始化枚举）、BlockPlacement（初始分布） |
+| `src/compression/` | 编码格式与元数据 | BlockMeta+Codec 私有参数变体、容量上界公式、CompressedBlock（move-only 载荷租约持有者） |
+| `src/memory/` | 本地编码存储唯一权威 | MemoryManager（Host/Device 池、按 run_id 存储集合=唯一块表、容量预约、降级/回收、四口径核算）、DeviceAllocator 接口（HIP 实现在 backend/hip） |
 | `src/communication/` | 通信层（MPI 头唯一所在） | wire_format v1、BlockExchange 契约、MpiBlockExchange（描述协商→就绪确认→Irecv/Isend/Waitall；R=1 fast path）、LoopbackNetwork（测试回环）、mpi_session |
-| `src/runtime/` | 生命周期与执行组织 | distributed simulate 装配、分片初始化、prepare_stage/execute_group、window_driver（有界组窗口）、plan_digest、device_binding、window_admission、分布式结果 |
+| `src/runtime/` | 生命周期与执行组织 | distributed simulate 装配、分片初始化、prepare_stage/submit_gate_template、GroupOperation（推进式组执行）、window_driver（有界窗口 + 一窗口预取）、StageDistribution（紧凑分布描述）、plan_digest、device_binding、window_admission、分布式结果 |
 | `src/backend/` | 数值计算与设备能力 | prepare_gates、ExecutionContext 契约（链接期工厂）、设备计数/物理标识、backend_info |
 | `src/backend/hip/` | HIP 实现 | apply_gates（11 kernel）、ExecutionContext（预算/staging/计时）、scale_working_set、max-abs 归约、hipSZ 适配器 |
 
@@ -69,7 +75,8 @@ simulate() 与查询的失败边界（两构建一致）：
 
 - `StageOp` = 一原始门一模板：orig_index + select_bits（≤2 Outer 位）+ effects[4]（Skip/Gate/Scale）；"≤2 select / 4 槽"是当前 17 门的内部表示限制，非永久契约。
 - `BlockMeta`（公共）+ `CodecParams`（Raw/HipSZ 私有参数变体）随块持久，解码仅凭块自身元数据；线格式经 codec u8 注册表显式序列化。
-- `RunStats`：计数（raw/hipsz/回退分开）、字节、共存峰值、逐轮约定 eb、三时间（墙钟 / Host / 设备；压缩器内部同步，局部耗时不可相加）+ `performance_collected` 可用性标记。仅统计构建（`COMPQSIM_ENABLE_PROFILING`）采集，并在 simulate 集合区打包为 3 次归约缓存；未采集时不以全零冒充。逐轮 eb 与统计开关无关，恒记录。
+- `RunStats`：计数（raw/hipsz/回退分开）、字节、共存峰值、逐轮约定 eb、三时间（墙钟 / Host / 设备；压缩器内部同步，局部耗时不可相加）+ `performance_collected` 可用性标记。池统计（有效载荷/实际分配/池空闲保留/设备驻留/降级次数/预取推进计数）在驱动尾采集。仅统计构建（`COMPQSIM_ENABLE_PROFILING`）采集，并在 simulate 集合区打包为 3 次归约缓存；未采集时不以全零冒充。逐轮 eb 与统计开关无关，恒记录。
+- **预算口径**：`device_memory_budget_mb` = 会话内该设备总占用上界（工作集+scratch+持久池+预约+查询设备资源;0=占用+max(0,空闲−安全余量),增量判定,池空闲不重复计）;`host_memory_budget_mb` = 本 rank Host 层占用(持久+池保留+staging+查询缓存,超限先回收空闲);`window_host_budget_mb` = 单窗口瞬态(发送/接收/输出暂存)。执行与查询经同一账本。
 
 ## 数值验收分级
 
@@ -81,6 +88,6 @@ simulate() 与查询的失败边界（两构建一致）：
 
 ## 扩展点
 
-以下方向在架构上预留了接缝，当前均未实现：
+已落地（本轮四阶段）：显式编码结果与独立持久输出（EncodedResult/persist，临时编码缓冲单结果约束）；唯一块表与缓冲租约（MemoryManager 存储集合、generation 身份、Host/Device 分层驻留、受控降级）；hipSZ scratch 复用与内核头重实现入口（cmpSize 事件读回）；无固定 Owner 路由（StageDistribution、发布/撤销不变量、executor 本地发布、持有者查询）；有界异步（GroupOperation 推进、交换 begin 内贴出 + poll、一窗口预取三分支、安全点协调拒绝）。
 
-门融合与 k 参数（独立执行准备步骤，不改公开 Circuit）；双槽位 / 流水线 / 通信重叠（execute_group 与 owner-commit 的四段分离即接缝）；hipSZ scratch 复用；块级自适应压缩；CPU–GPU 分层缓存；压缩通信聚合 / RDMA、GPU-aware MPI 与 RCCL（Runtime 只描述块传输，MPI 请求与描述协商留在通信实现内）；所有权迁移（owner_of 与本地索引封装在分片模块）；局部性调度（executor 选择与组计算分离）；GPU 编码缓存（BlockId 与 Host 驻留位置分离）；通用信用 / 流水线框架；传输分片重组与消息校验和；双节点验收包与正式基准矩阵；shots 采样。
+仍预留的接缝（未实现）：门融合与 k 参数；块级自适应压缩；编码直写预留输出（按测量迭代）；局部性调度（executor 选择策略与组计算分离的接缝仍在 —— GPU 驻留与 executor 发布不等于调度优化已实现）；压缩通信聚合 / RDMA、GPU-aware MPI 与 RCCL；跨 Stage 保留稠密工作集 / 跳过重编码（改变编码轮次与误差行为，独立验收）；通用信用框架；传输分片重组与消息校验和；shots 采样。

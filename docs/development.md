@@ -234,3 +234,21 @@ scripts/verify_baseline.sh   # 只读复核，绝不写冻结文件
 - 依赖方向守卫（HIP / hipSZ / MPI 头文件边界）：`scripts/check_deps.sh`（挂进 ctest）。
 - 目录约定：`scripts/` 放不参与编译的工程驱动脚本；具体工具放 `utils/`（编译型辅助程序作为 CMake 目标也放这里，不与脚本混放）。
 - 代码格式基线见 `.clang-format`（LLVM 风格、列宽 100）。
+
+## 存储与生命周期重构(四阶段)后的口径
+
+- 池统计复现:临时统计构建(`cmake --preset dtk-hip-release -B build/tmp-profiling
+  -DCOMPQSIM_ENABLE_PROFILING=ON`)运行后读 `RunStats`:有效载荷
+  (`persistent_payload_bytes`)=Σ payload_len;实际分配
+  (`persistent_reserved_bytes`)=已发布编码载荷容量(不含工作集/scratch/
+  池空闲保留 —— `pool_idle_retained_bytes` 单列);`device_resident_bytes`
+  = Device 驻留载荷;`device_spill_count` = 设备降级次数;验收后清理目录。
+- 容量验收为纯实测口径:固定用例记录四个实测数,不与虚构的旧分配模式
+  对比;"实际分配 ≈ 有效载荷 + 有界取整"为编码载荷口径的目标线。
+- 多节点验收:`scripts/run_dist_multinode.sh`(PASS/FAIL/NOT_RUN 口径);
+  ③④里程碑各跑一轮,结果记录在本节(最近:12/12 PASS)。
+- 预算语义:`device_memory_budget_mb` 为会话内该设备总占用上界
+  (设备池+工作集+scratch+预约+查询设备资源;0=自动 = 当前占用 +
+  max(0, 空闲 − 安全余量),增量判定,池空闲可满足部分不新增物理);
+  `host_memory_budget_mb` 约束 Host 层占用(超限先回收池空闲);
+  `window_host_budget_mb` 约束单窗口瞬态。

@@ -12,7 +12,9 @@
 //   - abs_error_bound:仅 codec=="hipsz" 时有效,每实分量的绝对误差界
 //     (严格界,不是相对界);必须 > 0 且有限。
 //   - device_memory_budget_mb:设备显存预算(MiB);0 ⇒ 按设备当前空闲。
-//   - host_memory_budget_mb:Host 内存预算(MiB),按本 rank 分片判定,在
+//   - host_memory_budget_mb:Host 内存预算(MiB):会话内本 rank 的 Host 层
+//     总占用(持久载荷池+池空闲保留+pinned staging+查询缓存);超限时先
+//     回收池空闲保留再判定。0 = 不检查。判定按本 rank 分片,在
 //     初始化后与每个窗口提交点检查;0 ⇒ 不检查,仅统计峰值。
 //   - aggregate_blocks / aggregate_bytes:通信打包阈值(K 块 / 整条消息
 //     字节上限 B,含消息头与全部块信封;单块可超 B 独立成包)。纯性能

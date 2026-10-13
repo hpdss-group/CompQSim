@@ -1,11 +1,11 @@
 // CompressedState / BlockMeta / 编码格式契约测试(HIP-free)。
-// 覆盖:块容器语义(发布/替换/归属拒绝)、存储统计与共存峰值、请求参数
-// 规范化、raw/hipsz 容量上界。载荷经 MemoryManager 池分配(块表在存储
-// 集合内,CompressedState 为门面)。
+// ③持有模型:publish/retract/for_each_held;初始轮转分布仅用于初始化
+// 枚举。载荷经 MemoryManager 池分配(块表在存储集合内)。
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -58,46 +58,52 @@ TEST_CASE("max encoded bytes per codec", "[state][format]") {
   CHECK_THROWS_AS(cf::max_encoded_bytes("bogus", 4), std::invalid_argument);
 }
 
-TEST_CASE("compressed state publish/replace/read", "[state]") {
+TEST_CASE("held set: publish, replace, retract, iterate", "[state]") {
   const StateLayout layout(4, 2);  // 4 blocks × 4 amplitudes
   CompressedState state(layout);
-  CHECK(!state.complete());
-  CHECK(state.storage_statistics().block_count == 0);
+  CHECK(state.held_count() == 0);
 
-  state.replace_block(mem::make_block(0, raw_meta(4, 64), std::byte{0xAB}, 64));
-  CHECK(state.read_block(0).meta.payload_len == 64);
-  CHECK(mem::block_payload_read(state.read_block(0))[0] == std::byte{0xAB});
+  state.publish(mem::make_block(0, raw_meta(4, 64), std::byte{0xAB}, 64));
+  CHECK(state.is_held(0));
+  CHECK(state.read_held(0).meta.payload_len == 64);
+  CHECK(mem::block_payload_read(state.read_held(0))[0] == std::byte{0xAB});
 
-  // 乱序发布合法(块表按 BlockId 组织;complete 仍要求分片齐全)。
-  state.replace_block(mem::make_block(2, raw_meta(4, 64), std::byte{0}, 64));
-  CHECK(!state.complete());
+  // 乱序发布合法(块表按 BlockId 组织)。
+  state.publish(mem::make_block(2, raw_meta(4, 64), std::byte{0}, 64));
+  state.publish(mem::make_block(1, raw_meta(4, 64), std::byte{0}, 64));
+  CHECK(state.held_count() == 3);
 
-  // 补齐 1、3。
-  state.replace_block(mem::make_block(1, raw_meta(4, 64), std::byte{0}, 64));
-  state.replace_block(mem::make_block(3, raw_meta(4, 64), std::byte{0}, 64));
-  CHECK(state.complete());
-  CHECK(state.storage_statistics().payload_bytes == 4 * 64);
+  // 替换(发布同 id):字节量随之更新,旧载荷租约释放。
+  state.publish(mem::make_block(2, raw_meta(4, 64), std::byte{0xCD}, 64));
+  CHECK(state.held_count() == 3);
+  CHECK(mem::block_payload_read(state.read_held(2))[0] == std::byte{0xCD});
+  CHECK(state.storage_statistics().payload_bytes == 3 * 64);
 
-  // 替换(写回提交):新载荷就绪后替换,字节量随之更新,旧载荷租约释放。
-  state.replace_block(mem::make_block(2, raw_meta(4, 64), std::byte{0xCD}, 64));
-  CHECK(state.complete());
-  CHECK(mem::block_payload_read(state.read_block(2))[0] == std::byte{0xCD});
-  CHECK(state.storage_statistics().payload_bytes == 4 * 64);
+  // 撤销:记录移除、租约释放;未持有撤销抛错。
+  state.retract(1);
+  CHECK_FALSE(state.is_held(1));
+  CHECK(state.held_count() == 2);
+  CHECK_THROWS_AS(state.retract(1), std::invalid_argument);
+  CHECK_THROWS_AS(state.read_held(3), std::invalid_argument);
 
-  CHECK_THROWS_AS(state.read_block(4), std::invalid_argument);
+  // 升序遍历。
+  std::vector<BlockId> order;
+  state.for_each_held(
+      [&order](BlockId id, const cf::CompressedBlock&) { order.push_back(id); });
+  CHECK(order == std::vector<BlockId>{0, 2});
 }
 
-TEST_CASE("replace_block rejects blocks owned by another shard", "[state]") {
-  // 归属错误的唯一拦截点(容器不变式;驱动层不再重复检查)。
+TEST_CASE("initial placement enumerates the rotating shard", "[state]") {
   const StateLayout layout(3, 1);  // 4 blocks
-  CompressedState state(layout, 0, 2);
-  state.replace_block(mem::make_block(0, raw_meta(4, 32), std::byte{0}, 32));  // owner 0
+  CompressedState a(layout, 0, 2);
+  CHECK(a.initial_block_count() == 2);
+  CHECK(a.initial_block_id(0) == 0);
+  CHECK(a.initial_block_id(1) == 2);
 
-  CHECK_THROWS_AS(
-      state.replace_block(mem::make_block(1, raw_meta(4, 32), std::byte{0}, 32)),
-      std::invalid_argument);  // owner 1:非本分片
-  CHECK(state.storage_statistics().block_count == 1);  // 未被污染
-  CHECK(mem::block_payload_read(state.read_block(0))[0] == std::byte{0});
+  CompressedState b(layout, 1, 2);
+  CHECK(b.initial_block_count() == 2);
+  CHECK(b.initial_block_id(0) == 1);
+
 }
 
 TEST_CASE("storage set survives state move and dies with it", "[state]") {
@@ -107,10 +113,10 @@ TEST_CASE("storage set survives state move and dies with it", "[state]") {
   {
     CompressedState state(layout);
     set_id = state.storage_set();
-    state.replace_block(mem::make_block(0, raw_meta(2, 32), std::byte{1}, 32));
+    state.publish(mem::make_block(0, raw_meta(2, 32), std::byte{1}, 32));
     CompressedState moved = std::move(state);
     CHECK(moved.storage_set() == set_id);
-    CHECK((moved.complete() || moved.storage_statistics().block_count == 1));
+    CHECK(moved.held_count() == 1);
   }  // moved 析构 → 集合销毁
   CHECK_FALSE(mem::MemoryManager::instance().has_set(set_id));
 }
@@ -122,7 +128,7 @@ TEST_CASE("storage statistics track transient peak", "[state]") {
   const StateLayout layout(3, 1);  // 4 blocks
   CompressedState state(layout);
   for (BlockId id = 0; id < 4; ++id) {
-    state.replace_block(mem::make_block(id, raw_meta(2, 32), std::byte{0}, 32));
+    state.publish(mem::make_block(id, raw_meta(2, 32), std::byte{0}, 32));
   }
   const StorageStats stats = state.storage_statistics();
   CHECK(stats.block_count == 4);

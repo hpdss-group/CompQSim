@@ -303,6 +303,34 @@ TEST_CASE("hipsz engages within the error budget across ranks", "[dist][hipsz]")
 }
 #endif
 
+TEST_CASE("persistent concentration beyond every completable path is rejected",
+          "[dist][admission]") {
+  // ③容量集中:少组多 rank(8 块 × 4 MiB,inner=2 ⇒ 仅 2 个组)时
+  // executor 发布使全部状态集中于 2 个 rank;紧预算(设备 26 MiB = 工作
+  // 集 16 + 余量,Host 1 MiB)下,集中 rank 的执行后持久量(16 MiB)
+  // 超过设备余量 + Host 余量的所有可完成路径 → 集体一致明确拒绝
+  //(UniformConfigError,普通异常路径,不挂起/不 Abort)。
+  // np ≤ 2 时组数 ≥ rank 数,无集中(每 rank 恰一组,占用不增),紧
+  // 预算路径不触发 —— 仅在 np ≥ 4 断言拒绝;所有 np 断言放开预算正常。
+  const World w = world();
+  const Circuit circuit = layered_random_circuit(21, 3, 777u);
+
+  if (w.size >= 4) {
+    Options tight;
+    tight.block_qubits = 18;
+    tight.group_qubits = 20;
+    tight.device_memory_budget_mb = 26;
+    tight.host_memory_budget_mb = 1;
+    REQUIRE_THROWS_AS(compqsim::simulate(circuit, tight), std::invalid_argument);
+  }
+
+  Options open;
+  open.block_qubits = 18;
+  open.group_qubits = 20;
+  auto result = compqsim::simulate(circuit, open);
+  CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+}
+
 TEST_CASE("empty shard boundary: blocks fewer than ranks", "[dist][boundary]") {
   const World w = world();
   // n=3, b=2 → 2 块;R>2 时高号 rank 空分片(合法)。

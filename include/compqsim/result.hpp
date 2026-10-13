@@ -16,6 +16,8 @@
 
 namespace compqsim {
 
+class StageDistribution;  // 内部分布描述(仅工厂签名引用;定义在 src/runtime)
+
 struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
 class CompressedState;  // src/state/(仅内部构造入口需要)
 
@@ -84,7 +86,8 @@ class SimulationResult {
   std::unique_ptr<Impl> impl_;
 
   friend SimulationResult simulate(const Circuit&, const Options&);
-  friend SimulationResult make_simulation_result(CompressedState&&, double,
+  friend SimulationResult make_simulation_result(CompressedState&&, StageDistribution,
+                                                 double,
                                                  const RunStats&, const Options&,
                                                  std::uint64_t run_id);
   explicit SimulationResult(std::unique_ptr<Impl> impl);

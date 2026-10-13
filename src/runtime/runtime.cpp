@@ -72,9 +72,8 @@ void initialize_state(CompressedState& state, const Options& options,
 
   // 各 rank 只构造自己持有的块(归属枚举经 placement:owned id = rank + k·R,
   // k 升序插入)。
-  const BlockPlacement& placement = state.placement();
-  for (std::uint64_t k = 0; k < state.owned_block_count(); ++k) {
-    const BlockId id = placement.owned_id(state.shard_rank(), k);
+  for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
+    const BlockId id = state.initial_block_id(k);
     // 纯数据块:块 0 的振幅 0 为 1,其余全零。
     std::vector<Amplitude> amps(block_amps, Amplitude(0.0, 0.0));
     if (id == 0) {
@@ -113,7 +112,7 @@ void initialize_state(CompressedState& state, const Options& options,
         }
       }
       block.payload = handle;
-      state.replace_block(std::move(block));
+      state.publish(std::move(block));
       continue;
     }
 
@@ -153,10 +152,10 @@ void initialize_state(CompressedState& state, const Options& options,
     if constexpr (kContractChecks || kProfiling) {
       state.note_transient(encoded.length);  // 初始化期暂存峰值:仅契约/统计构建维护
     }
-    state.replace_block(std::move(block));
+    state.publish(std::move(block));
   }
 
-  if (!state.complete()) {
+  if (state.held_count() != state.initial_block_count()) {
     throw_invalid("initialization: state incomplete");
   }
   if constexpr (kProfiling) {

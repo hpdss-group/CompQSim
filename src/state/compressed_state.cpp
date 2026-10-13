@@ -1,6 +1,5 @@
 #include "state/compressed_state.hpp"
 
-#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -73,54 +72,64 @@ CompressedState& CompressedState::operator=(CompressedState&& other) noexcept {
   return *this;
 }
 
-bool CompressedState::owns(BlockId id) const {
-  return placement_.owns(shard_rank_, id);
+std::uint64_t CompressedState::held_count() const noexcept {
+  return set_ == 0 ? 0 : memory::MemoryManager::instance().block_count(set_);
 }
 
-std::uint64_t CompressedState::owned_block_count() const noexcept {
-  return placement_.owned_count(shard_rank_, layout_.num_blocks());
+bool CompressedState::is_held(BlockId id) const noexcept {
+  return set_ != 0 && memory::MemoryManager::instance().find_block(set_, id) != nullptr;
 }
 
-bool CompressedState::complete() const noexcept {
-  return set_ != 0 &&
-         memory::MemoryManager::instance().block_count(set_) == owned_block_count();
-}
-
-const compression::CompressedBlock& CompressedState::read_block(BlockId id) const {
-  if (!owns(id)) {
-    throw_invalid("read_block: block " + std::to_string(id) + " owned by rank " +
-                  std::to_string(placement_.owner(id)) + ", not this shard (" +
-                  std::to_string(shard_rank_) + "/" +
-                  std::to_string(placement_.shard_size()) + ")");
-  }
+const compression::CompressedBlock& CompressedState::read_held(BlockId id) const {
   const compression::CompressedBlock* block =
       memory::MemoryManager::instance().find_block(set_, id);
   if (block == nullptr) {
-    throw_invalid("read_block: block " + std::to_string(id) + " not published yet");
+    throw_invalid("read_held: block " + std::to_string(id) + " not held by rank " +
+                  std::to_string(shard_rank_));
   }
   return *block;
 }
 
-const std::byte* CompressedState::host_materialize(BlockId id) const {
-  const compression::CompressedBlock& block = read_block(id);  // 归属/发布校验
-  if (block.payload.tier == MemoryTier::kDevice) {
-    memory::MemoryManager::instance().demote_block(set_, id);
-    return memory::MemoryManager::instance().host_read(
-        memory::MemoryManager::instance().find_block(set_, id)->payload,
-        block.meta.payload_len);
+void CompressedState::for_each_held(
+    const std::function<void(BlockId, const compression::CompressedBlock&)>& fn) const {
+  if (set_ == 0) {
+    return;
   }
-  return memory::MemoryManager::instance().host_read(block.payload,
-                                                     block.meta.payload_len);
+  // 升序遍历(块表按 BlockId 组织);fn 只读,不改变持有集合。
+  memory::MemoryManager::instance().for_each_block(set_, fn);
 }
 
-void CompressedState::replace_block(compression::CompressedBlock&& block) {
-  if (!owns(block.id)) {
-    throw_invalid("replace_block: block " + std::to_string(block.id) +
-                  " owned by rank " + std::to_string(placement_.owner(block.id)) +
-                  ", not this shard (" + std::to_string(shard_rank_) + "/" +
-                  std::to_string(placement_.shard_size()) + ")");
+void CompressedState::publish(compression::CompressedBlock&& block) {
+  if (set_ == 0) {
+    throw_invalid("publish: null state facade");
   }
   memory::MemoryManager::instance().install_block(set_, std::move(block));
+}
+
+void CompressedState::retract(BlockId id) {
+  if (set_ == 0) {
+    throw_invalid("retract: null state facade");
+  }
+  memory::MemoryManager::instance().remove_block(set_, id);
+}
+
+std::uint64_t CompressedState::initial_block_count() const noexcept {
+  return placement_.owned_count(shard_rank_, layout_.num_blocks());
+}
+
+BlockId CompressedState::initial_block_id(std::uint64_t k) const {
+  return placement_.owned_id(shard_rank_, k);
+}
+
+const std::byte* CompressedState::host_materialize(BlockId id) const {
+  const compression::CompressedBlock& block = read_held(id);
+  auto& manager = memory::MemoryManager::instance();
+  if (block.payload.tier == MemoryTier::kDevice) {
+    manager.demote_block(set_, id);
+    return manager.host_read(manager.find_block(set_, id)->payload,
+                             block.meta.payload_len);
+  }
+  return manager.host_read(block.payload, block.meta.payload_len);
 }
 
 void CompressedState::note_transient(std::uint64_t pending_bytes) {
@@ -128,14 +137,12 @@ void CompressedState::note_transient(std::uint64_t pending_bytes) {
 }
 
 StorageStats CompressedState::storage_statistics() const {
-  const memory::Accounting acc =
-      memory::MemoryManager::instance().set_accounting(set_);
+  const memory::Accounting acc = memory::MemoryManager::instance().set_accounting(set_);
   StorageStats stats;
-  stats.block_count = set_ == 0 ? 0 : memory::MemoryManager::instance().block_count(set_);
+  stats.block_count = held_count();
   stats.payload_bytes = acc.payload_bytes;
   stats.reserved_bytes = acc.reserved_in_use;
-  stats.peak_transient_bytes =
-      memory::MemoryManager::instance().peak_transient(set_);
+  stats.peak_transient_bytes = memory::MemoryManager::instance().peak_transient(set_);
   return stats;
 }
 

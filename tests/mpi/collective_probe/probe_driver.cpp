@@ -192,7 +192,9 @@ int main(int argc, char** argv) {
     return r;
   }();
   {
-    const unsigned long long want[5] = {0, 2 * W, 2 * W, 0, 0};
+    // ③:回送交换已删除 —— 每窗口仅输入交换(owner→executor 旧持有者
+    // →executor)1 轮描述协商;budget==0 且正式构建无准入 MIN。
+    const unsigned long long want[5] = {0, W, W, 0, 0};
     ok = report("simulate-budget0", snapshot(), want, assert_mode) && ok;
   }
 
@@ -204,7 +206,8 @@ int main(int argc, char** argv) {
       compqsim_probe_end();
       return r;
     }();
-    const unsigned long long want[5] = {W, 2 * W, 2 * W, 0, 0};
+    // ③:每窗口准入 MIN ×1 + 输入交换 ×1(无回送)。
+    const unsigned long long want[5] = {W, W, W, 0, 0};
     ok = report("simulate-budget1m", snapshot(), want, assert_mode) && ok;
     // 数值自检(区间外):缩窗不变性。
     const C a = r1.amplitude(3);

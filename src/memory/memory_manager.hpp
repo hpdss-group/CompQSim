@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -67,6 +68,12 @@ class MemoryManager {
   void install_block(std::uint64_t set_id, compression::CompressedBlock&& block);
   const compression::CompressedBlock* find_block(std::uint64_t set_id, BlockId id) const;
   std::uint64_t block_count(std::uint64_t set_id) const;
+  // 撤销:移除记录并释放载荷租约(③:原持有者在最后一次使用后调用)。
+  void remove_block(std::uint64_t set_id, BlockId id);
+  // 升序遍历集合内块:fn(BlockId, const CompressedBlock&)(只读)。
+  void for_each_block(
+      std::uint64_t set_id,
+      const std::function<void(BlockId, const compression::CompressedBlock&)>& fn) const;
 
   // ---- 载荷租约(操作输入/临时缓冲;非块表) ----
   // 按实际长度选择容量(有界取整;浪费上界见 round_capacity)。

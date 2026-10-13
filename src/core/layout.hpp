@@ -74,6 +74,14 @@ class BlockGroupIterator {
   // rank 的比特 r 对应 inner[r];group 的比特 s 对应第 s 个 Outer 位(升序)。
   BlockId block_id(std::uint64_t group, std::uint64_t rank) const;
 
+  // 逆映射(与 block_id 互逆):块 → (组, 组内槽位)。分布描述经它把
+  // BlockId 折算到组,再由 executor 公式得到持有者。
+  struct GroupSlot {
+    std::uint64_t group = 0;
+    std::uint64_t slot = 0;
+  };
+  GroupSlot locate(BlockId id) const;
+
   // rank 对应块解码到工作集的振幅偏移(字节偏移 = ws_offset * 16)。
   std::uint64_t ws_offset(std::uint64_t rank) const;
 

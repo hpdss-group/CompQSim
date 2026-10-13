@@ -21,6 +21,7 @@
 #include "communication/exchange.hpp"
 #include "compqsim/options.hpp"
 #include "planner/execution_plan.hpp"
+#include "runtime/distribution.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
 
@@ -32,7 +33,7 @@ namespace compqsim {
 // executor 分配(装配层构造,测试可注入非默认策略;SPMD 前提:各 rank
 // 一致)。窗口内四阶段(输入交换/组计算/输出回送/owner 提交)共用同一
 // 份 WindowSchedule 不可变快照。
-void execute_distributed(const ExecutionPlan& plan, CompressedState& state,
+StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState& state,
                          const Options& options, ExecutionContext& context,
                          communication::BlockExchange& exchange,
                          const WindowScheduler& scheduler);

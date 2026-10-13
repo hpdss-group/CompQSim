@@ -57,7 +57,7 @@ std::vector<C> state_to_vector(const compqsim::CompressedState& state) {
   const StateLayout& layout = state.layout();
   std::vector<C> out(std::size_t{1} << layout.num_qubits, C(0.0, 0.0));
   for (compqsim::BlockId id = 0; id < layout.num_blocks(); ++id) {
-    const auto& block = state.read_block(id);
+    const auto& block = state.read_held(id);
     REQUIRE(block.meta.codec == "raw");
     std::memcpy(out.data() + id * layout.block_amplitudes(),
                 state.host_materialize(id), layout.block_bytes());
@@ -208,7 +208,7 @@ TEST_CASE("blocked raw execution is deterministic", "[runtime][raw]") {
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
     CHECK(std::memcmp(a.state.host_materialize(id),
                       b.state.host_materialize(id),
-                      a.state.read_block(id).meta.payload_len) == 0);
+                      a.state.read_held(id).meta.payload_len) == 0);
   }
 }
 
@@ -233,7 +233,7 @@ TEST_CASE("published outputs survive subsequent group encodes", "[runtime][raw]"
   const auto run_group = [&](std::uint64_t g) {
     std::vector<const compqsim::compression::CompressedBlock*> inputs;
     for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
-      inputs.push_back(&state.read_block(it.block_id(g, r)));
+      inputs.push_back(&state.read_held(it.block_id(g, r)));
     }
     return compqsim::execute_group(stage, prep, it, g, options, *context, inputs);
   };
@@ -266,11 +266,11 @@ TEST_CASE("window admission path leaves outputs byte-identical", "[runtime][raw]
   const BlockedRun b = run_blocked(circuit, budgeted);
   REQUIRE(a.state.layout().num_blocks() == b.state.layout().num_blocks());
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
-    REQUIRE(a.state.read_block(id).meta.payload_len ==
-            b.state.read_block(id).meta.payload_len);
+    REQUIRE(a.state.read_held(id).meta.payload_len ==
+            b.state.read_held(id).meta.payload_len);
     CHECK(std::memcmp(a.state.host_materialize(id),
                       b.state.host_materialize(id),
-                      a.state.read_block(id).meta.payload_len) == 0);
+                      a.state.read_held(id).meta.payload_len) == 0);
   }
   const auto& rounds_a = a.context->stats().encode_round_error_bounds;
   const auto& rounds_b = b.context->stats().encode_round_error_bounds;
@@ -301,11 +301,11 @@ TEST_CASE("shrunken windows leave published outputs byte-identical", "[runtime][
   const BlockedRun b = run_blocked(circuit, narrow);
   REQUIRE(a.state.layout().num_blocks() == 16);
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
-    REQUIRE(a.state.read_block(id).meta.payload_len ==
-            b.state.read_block(id).meta.payload_len);
+    REQUIRE(a.state.read_held(id).meta.payload_len ==
+            b.state.read_held(id).meta.payload_len);
     CHECK(std::memcmp(a.state.host_materialize(id),
                       b.state.host_materialize(id),
-                      a.state.read_block(id).meta.payload_len) == 0);
+                      a.state.read_held(id).meta.payload_len) == 0);
   }
   const auto& rounds_a = a.context->stats().encode_round_error_bounds;
   const auto& rounds_b = b.context->stats().encode_round_error_bounds;
@@ -376,7 +376,7 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
   for (compqsim::BlockId id = 0; id < state.layout().num_blocks(); ++id) {
     CHECK(std::memcmp(state.host_materialize(id),
                       baseline.host_materialize(id),
-                      state.read_block(id).meta.payload_len) == 0);
+                      state.read_held(id).meta.payload_len) == 0);
   }
 }
 

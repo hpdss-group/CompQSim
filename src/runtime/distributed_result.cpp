@@ -26,6 +26,7 @@
 #include "compqsim/execution_session.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/distribution.hpp"
 #include "runtime/fnv1a.hpp"
 #include "state/compressed_state.hpp"
 
@@ -142,6 +143,7 @@ struct SimulationResult::Impl {
   }
 
   CompressedState state;
+  StageDistribution distribution;  // 最终分布(空电路 = 初始轮转)
   double global_phase = 0.0;
   RunStats stats;
   Options options;  // 查询上下文延迟创建所需(device_id 已解析)
@@ -152,7 +154,14 @@ struct SimulationResult::Impl {
   BlockId cached_block = ~BlockId{0};
   std::vector<Amplitude> cache;
 
-  int owner_of(BlockId id) const { return state.placement().owner(id); }
+  // 当前持有者(最终分布;Bcast root 与本地解码判定)。
+  int holder_of(BlockId id) const { return distribution.holder(id); }
+
+  // 完整性:持有数 == 分布期望(调用守卫;集合级一致由驱动的发布/撤销
+  // 不变量与 Stage 末契约核对保证)。
+  bool held_complete() const {
+    return state.held_count() == distribution.held_count(state.shard_rank());
+  }
 
   // 集体取块:owner 本地解码,振幅字节经 Bcast 全体取回 —— 位精确,
   // 不经求和算术(-0.0 等位模式与 np 无关)。缓存命中零通信;顺序流式
@@ -161,12 +170,12 @@ struct SimulationResult::Impl {
     if (cached_block == id) {
       return cache;
     }
-    if (state.owns(id)) {
-      cache = decode_block(state.read_block(id), state.layout(), options, query_context);
+    if (state.is_held(id)) {
+      cache = decode_block(state.read_held(id), state.layout(), options, query_context);
     } else {
       cache.clear();
     }
-    communication::broadcast_amplitudes(cache, owner_of(id));
+    communication::broadcast_amplitudes(cache, holder_of(id));
     cached_block = id;
     // Host 查询缓存进同一账本(单块振幅缓存,上限 = 块振幅字节)。
     memory::MemoryManager::instance().note_external_host_usage(
@@ -183,11 +192,13 @@ SimulationResult::~SimulationResult() = default;
 SimulationResult::SimulationResult(SimulationResult&&) noexcept = default;
 SimulationResult& SimulationResult::operator=(SimulationResult&&) noexcept = default;
 
-SimulationResult make_simulation_result(CompressedState&& state, double global_phase,
-                                        const RunStats& stats, const Options& options,
-                                        std::uint64_t run_id) {
+SimulationResult make_simulation_result(CompressedState&& state,
+                                        StageDistribution final_distribution,
+                                        double global_phase, const RunStats& stats,
+                                        const Options& options, std::uint64_t run_id) {
   auto impl = std::make_unique<SimulationResult::Impl>();
   impl->state = std::move(state);
+  impl->distribution = std::move(final_distribution);
   impl->global_phase = global_phase;
   impl->stats = stats;
   impl->options = options;
@@ -200,7 +211,7 @@ std::size_t SimulationResult::num_qubits() const {
 }
 
 std::complex<double> SimulationResult::amplitude(std::uint64_t index) {
-  if (!impl_ || !impl_->state.complete()) {
+  if (!impl_ || !impl_->held_complete()) {
     throw_invalid("amplitude: result has no complete state");
   }
   require_session("amplitude");
@@ -226,7 +237,7 @@ std::complex<double> SimulationResult::amplitude(std::uint64_t index) {
 
 std::vector<std::complex<double>> SimulationResult::amplitudes(
     const std::vector<std::uint64_t>& indices) {
-  if (!impl_ || !impl_->state.complete()) {
+  if (!impl_ || !impl_->held_complete()) {
     throw_invalid("amplitudes: result has no complete state");
   }
   require_session("amplitudes");
@@ -268,7 +279,7 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
 }
 
 double SimulationResult::probability(std::uint64_t index) {
-  if (!impl_ || !impl_->state.complete()) {
+  if (!impl_ || !impl_->held_complete()) {
     throw_invalid("probability: result has no complete state");
   }
   require_session("probability");
@@ -292,7 +303,7 @@ double SimulationResult::probability(std::uint64_t index) {
 }
 
 double SimulationResult::norm() {
-  if (!impl_ || !impl_->state.complete()) {
+  if (!impl_ || !impl_->held_complete()) {
     throw_invalid("norm: result has no complete state");
   }
   require_session("norm");
@@ -303,17 +314,14 @@ double SimulationResult::norm() {
   const StateLayout& layout = impl_->state.layout();
   try {
     double partial = 0.0;
-    // 流式:只遍历本 rank 持有的块(不解出整个状态,不经单块缓存;
-    // 归属枚举经 placement,与存储/初始化同一映射)。
-    const BlockPlacement& placement = impl_->state.placement();
-    for (std::uint64_t k = 0; k < impl_->state.owned_block_count(); ++k) {
-      const BlockId id = placement.owned_id(impl_->state.shard_rank(), k);
-      for (const Amplitude amp :
-           decode_block(impl_->state.read_block(id), layout, impl_->options,
-                        impl_->query_context)) {
+    // 流式:只遍历本 rank 当前持有的块(每块全局恰被一个持有者归约 ——
+    // 发布/撤销不变量保证;不经单块缓存)。
+    impl_->state.for_each_held([&](BlockId, const compression::CompressedBlock& block) {
+      for (const Amplitude amp : decode_block(block, layout, impl_->options,
+                                             impl_->query_context)) {
         partial += std::norm(amp);
       }
-    }
+    });
     // 先全局汇总平方模,再开方一次(不汇总各 rank 已开根值)。
     return std::sqrt(communication::allreduce_sum_f64(partial));
   } catch (const std::exception& e) {
@@ -322,7 +330,7 @@ double SimulationResult::norm() {
 }
 
 double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits) {
-  if (!impl_ || !impl_->state.complete()) {
+  if (!impl_ || !impl_->held_complete()) {
     throw_invalid("z_expectation: result has no complete state");
   }
   require_session("z_expectation");
@@ -350,23 +358,20 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
 
   try {
     double partial = 0.0;
-    // 流式:只遍历本 rank 持有的块。块内低位变化、高位恒定:块基址贡献
-    // 固定符号因子(mask & base 天然只剩高位);归属枚举经 placement。
-    const BlockPlacement& placement = impl_->state.placement();
-    for (std::uint64_t k = 0; k < impl_->state.owned_block_count(); ++k) {
-      const BlockId id = placement.owned_id(impl_->state.shard_rank(), k);
+    // 流式:只遍历本 rank 当前持有的块(每块全局恰一次)。块内低位变化、
+    // 高位恒定:块基址贡献固定符号因子(mask & base 天然只剩高位)。
+    impl_->state.for_each_held([&](BlockId id, const compression::CompressedBlock& blk) {
       const std::uint64_t base = id << b;
       const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
       const double block_sign = high_parity_odd ? -1.0 : 1.0;
       const std::vector<Amplitude> amps =
-          decode_block(impl_->state.read_block(id), layout, impl_->options,
-                       impl_->query_context);
+          decode_block(blk, layout, impl_->options, impl_->query_context);
       for (std::uint64_t j = 0; j < amps.size(); ++j) {
         const double factor =
             block_sign * ((__builtin_parityll(low_mask & j) != 0) ? -1.0 : 1.0);
         partial += factor * std::norm(amps[j]);
       }
-    }
+    });
     return communication::allreduce_sum_f64(partial);
   } catch (const std::exception& e) {
     abort_execution("z_expectation", e);

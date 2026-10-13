@@ -31,6 +31,7 @@
 #include "compqsim/execution_session.hpp"
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
+#include "runtime/distribution.hpp"
 #include "runtime/errors.hpp"
 #include "runtime/fnv1a.hpp"
 #include "runtime/plan_digest.hpp"
@@ -210,7 +211,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     communication::MpiBlockExchange exchange(exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);
-    execute_distributed(execution_plan, state, effective, *context, exchange, scheduler);
+    StageDistribution final_distribution = execute_distributed(
+        execution_plan, state, effective, *context, exchange, scheduler);
 
     // 统计:仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
     // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间
@@ -223,8 +225,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     }
 
     // 结果身份已在前置守卫后分配(run_id,见上);存储集合随 state 创建。
-    return make_simulation_result(std::move(state), circuit.global_phase, merged,
-                                  effective, run_id);
+    return make_simulation_result(std::move(state), std::move(final_distribution),
+                                  circuit.global_phase, merged, effective, run_id);
   } catch (const UniformConfigError&) {
     throw;  // 已协调、全体一致的配置失败:普通异常路径(CLI rc=2 不变)
   } catch (const std::exception& e) {

@@ -263,6 +263,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
     tests/unit/device_binding_tests.cpp
+    tests/unit/distribution_tests.cpp
     tests/unit/executor_prepare_tests.cpp
     tests/unit/layout_tests.cpp
     tests/unit/memory_pool_tests.cpp

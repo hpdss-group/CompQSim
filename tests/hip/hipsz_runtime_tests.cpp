@@ -217,7 +217,7 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
 
   // 用查询上下文解出块 3 的字节(与结果查询同一路径)。
   const compqsim::StateLayout& layout = state.layout();
-  const compqsim::compression::CompressedBlock& block3 = state.read_block(3);
+  const compqsim::compression::CompressedBlock& block3 = state.read_held(3);
   REQUIRE(block3.meta.codec == compqsim::compression::kCodecHipSZ);
   auto query_ctx = compqsim::create_query_context(options, layout);
   query_ctx->upload_block(0, block3.meta, state.host_materialize(3),
@@ -240,10 +240,13 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
   std::memcpy(compqsim::memory::MemoryManager::instance().host_write(
                   raw_block.payload, raw_block.meta.payload_len),
               decoded.data(), decoded.size());
-  state.replace_block(std::move(raw_block));
+  state.publish(std::move(raw_block));
 
   // 混合状态查询:块 3 走 Raw 路径,其余走 hipSZ;与参考态在误差预算内。
-  auto result = compqsim::make_simulation_result(std::move(state), circuit.global_phase,
+  compqsim::StageDistribution final_dist =
+      compqsim::StageDistribution::initial(state.layout(), 1);
+  auto result = compqsim::make_simulation_result(std::move(state), std::move(final_dist),
+                                                 circuit.global_phase,
                                                  context->stats(), options,
                                                  /*run_id=*/1);
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
@@ -293,10 +296,10 @@ TEST_CASE("hipsz shrunken windows leave published outputs byte-identical",
   const DistRun b = run_dist(circuit, narrow);
   REQUIRE(a.state.layout().num_blocks() == 16);
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
-    REQUIRE(a.state.read_block(id).meta.payload_len ==
-            b.state.read_block(id).meta.payload_len);
+    REQUIRE(a.state.read_held(id).meta.payload_len ==
+            b.state.read_held(id).meta.payload_len);
     CHECK(std::memcmp(a.state.host_materialize(id),
                       b.state.host_materialize(id),
-                      a.state.read_block(id).meta.payload_len) == 0);
+                      a.state.read_held(id).meta.payload_len) == 0);
   }
 }

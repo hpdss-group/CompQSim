@@ -158,6 +158,37 @@ std::uint64_t MemoryManager::block_count(std::uint64_t set_id) const {
   return set_it == sets_.end() ? 0 : set_it->second.blocks.size();
 }
 
+void MemoryManager::remove_block(std::uint64_t set_id, BlockId id) {
+  auto set_it = sets_.find(set_id);
+  if (set_it == sets_.end()) {
+    throw_invalid("storage set " + std::to_string(set_id) + " does not exist");
+  }
+  Set& set = set_it->second;
+  const auto it = set.blocks.find(id);
+  if (it == set.blocks.end()) {
+    throw_invalid("remove_block: block " + std::to_string(id) + " not held");
+  }
+  set.payload_bytes -= it->second.meta.payload_len;
+  const auto order_it = std::find(set.device_publish_order.begin(),
+                                  set.device_publish_order.end(), id);
+  if (order_it != set.device_publish_order.end()) {
+    set.device_publish_order.erase(order_it);
+  }
+  set.blocks.erase(it);  // 块析构经 RAII 释放载荷租约
+}
+
+void MemoryManager::for_each_block(
+    std::uint64_t set_id,
+    const std::function<void(BlockId, const compression::CompressedBlock&)>& fn) const {
+  const auto set_it = sets_.find(set_id);
+  if (set_it == sets_.end()) {
+    return;
+  }
+  for (const auto& [id, block] : set_it->second.blocks) {
+    fn(id, block);
+  }
+}
+
 MemoryManager::Slot& MemoryManager::leased_slot(const BufferHandle& handle) const {
   if (handle.null()) {
     throw_invalid("null buffer handle");

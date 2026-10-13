@@ -3,14 +3,16 @@
 #pragma once
 
 #include "compqsim/result.hpp"
+#include "runtime/distribution.hpp"
 #include "state/compressed_state.hpp"
 
 #include <cstdint>
 
 namespace compqsim {
 
-SimulationResult make_simulation_result(CompressedState&& state, double global_phase,
-                                        const RunStats& stats, const Options& options,
-                                        std::uint64_t run_id);
+SimulationResult make_simulation_result(CompressedState&& state,
+                                        StageDistribution final_distribution,
+                                        double global_phase, const RunStats& stats,
+                                        const Options& options, std::uint64_t run_id);
 
 }  // namespace compqsim

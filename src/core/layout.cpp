@@ -128,6 +128,29 @@ BlockId BlockGroupIterator::block_id(std::uint64_t group, std::uint64_t rank) co
   return id;
 }
 
+BlockGroupIterator::GroupSlot BlockGroupIterator::locate(BlockId id) const {
+  if (id >= layout_.num_blocks()) {
+    throw_invalid("block " + to_str(id) + " out of range (blocks=" +
+                  to_str(layout_.num_blocks()) + ")");
+  }
+  // 与 block_id 同一比特交织的逆向抽取(互逆由单测穷举验证)。
+  GroupSlot out;
+  std::size_t inner_idx = 0;
+  std::size_t outer_idx = 0;
+  for (std::uint32_t j = layout_.block_qubits; j < layout_.num_qubits; ++j) {
+    const std::uint64_t bit = (id >> (j - layout_.block_qubits)) & 1;
+    const bool is_inner = inner_idx < inner_.size() && inner_[inner_idx] == j;
+    if (is_inner) {
+      out.slot |= bit << inner_idx;
+      ++inner_idx;
+    } else {
+      out.group |= bit << outer_idx;
+      ++outer_idx;
+    }
+  }
+  return out;
+}
+
 std::uint64_t BlockGroupIterator::ws_offset(std::uint64_t rank) const {
   if (rank >= blocks_per_group_) {
     throw_invalid("rank " + to_str(rank) + " out of range (blocks_per_group=" +

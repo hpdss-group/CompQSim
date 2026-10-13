@@ -60,7 +60,7 @@ std::vector<C> state_to_vector(const compqsim::CompressedState& state) {
     const auto& block = state.read_block(id);
     REQUIRE(block.meta.codec == "raw");
     std::memcpy(out.data() + id * layout.block_amplitudes(),
-                compqsim::memory::block_payload_read(block), layout.block_bytes());
+                state.host_materialize(id), layout.block_bytes());
   }
   return out;
 }
@@ -152,10 +152,14 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
   CHECK(stats.groups == expect_groups);
   CHECK(stats.blocks_materialized == p.stages.size() * p.layout.num_blocks());
   CHECK(stats.blocks_encoded == stats.blocks_materialized);
+  // ②口径(R=1 设备驻留):初始化轮设备持久化 = 分配器直拷 H2D(计入
+  // 上传字节,不产生编码调用);窗口输出 persist 走 D2D,不再有 D2H。
   CHECK(stats.encode_calls_raw == stats.blocks_encoded);
-  // Raw:每块字节数恒定,H2D 与 D2H 相等。
-  CHECK(stats.bytes_h2d == stats.blocks_materialized * p.layout.block_bytes());
-  CHECK(stats.bytes_d2h == stats.bytes_h2d);
+  CHECK(stats.bytes_h2d ==
+        (stats.blocks_materialized + p.layout.num_blocks()) *
+            p.layout.block_bytes());
+  CHECK(stats.bytes_d2h == 0);
+  CHECK(stats.device_resident_bytes > 0);
   CHECK(stats.execute_wall_ms >= 0.0);
   CHECK(stats.host_submit_ms >= 0.0);
   CHECK(stats.device_ms >= 0.0);
@@ -202,8 +206,8 @@ TEST_CASE("blocked raw execution is deterministic", "[runtime][raw]") {
   const BlockedRun a = run_blocked(circuit, options);
   const BlockedRun b = run_blocked(circuit, options);
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
-    CHECK(std::memcmp(compqsim::memory::block_payload_read(a.state.read_block(id)),
-                      compqsim::memory::block_payload_read(b.state.read_block(id)),
+    CHECK(std::memcmp(a.state.host_materialize(id),
+                      b.state.host_materialize(id),
                       a.state.read_block(id).meta.payload_len) == 0);
   }
 }
@@ -264,8 +268,8 @@ TEST_CASE("window admission path leaves outputs byte-identical", "[runtime][raw]
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
     REQUIRE(a.state.read_block(id).meta.payload_len ==
             b.state.read_block(id).meta.payload_len);
-    CHECK(std::memcmp(compqsim::memory::block_payload_read(a.state.read_block(id)),
-                      compqsim::memory::block_payload_read(b.state.read_block(id)),
+    CHECK(std::memcmp(a.state.host_materialize(id),
+                      b.state.host_materialize(id),
                       a.state.read_block(id).meta.payload_len) == 0);
   }
   const auto& rounds_a = a.context->stats().encode_round_error_bounds;
@@ -299,8 +303,8 @@ TEST_CASE("shrunken windows leave published outputs byte-identical", "[runtime][
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
     REQUIRE(a.state.read_block(id).meta.payload_len ==
             b.state.read_block(id).meta.payload_len);
-    CHECK(std::memcmp(compqsim::memory::block_payload_read(a.state.read_block(id)),
-                      compqsim::memory::block_payload_read(b.state.read_block(id)),
+    CHECK(std::memcmp(a.state.host_materialize(id),
+                      b.state.host_materialize(id),
                       a.state.read_block(id).meta.payload_len) == 0);
   }
   const auto& rounds_a = a.context->stats().encode_round_error_bounds;
@@ -370,28 +374,33 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
       }(),
       std::invalid_argument);
   for (compqsim::BlockId id = 0; id < state.layout().num_blocks(); ++id) {
-    CHECK(std::memcmp(compqsim::memory::block_payload_read(state.read_block(id)),
-                      compqsim::memory::block_payload_read(baseline.read_block(id)),
+    CHECK(std::memcmp(state.host_materialize(id),
+                      baseline.host_materialize(id),
                       state.read_block(id).meta.payload_len) == 0);
   }
 }
 
-TEST_CASE("host budget check rejects oversized persistent state", "[runtime][raw]") {
-  // 显式预算 1 MiB,状态 4 MiB:一次性持久检查在执行前抛出(初始化本身
-  // 不做预算检查;窗口期暂存由集体准入约束)。
-  const Circuit circuit = CircuitBuilder(18).h(0).cnot(0, 9).build();
-  Options options = make_options(10, 12);
+TEST_CASE("device spill respects host budget; persistent check rejects overflow",
+          "[runtime][raw]") {
+  // ②语义:设备层先驻留,容量不足降级 Host(可完成路径);Host 预算
+  // 约束 Host 层占用 —— 16 MiB 状态、设备预算 8 MiB(够建上下文,容不下
+  // 全部块 → 部分降级)、Host 预算 1 MiB:降级块落在 Host 后被持久检查
+  // 拒绝(初始化本身不做预算检查;窗口期暂存由集体准入约束)。
+  const Circuit circuit = CircuitBuilder(20).h(0).cnot(0, 9).build();
+  Options options = make_options(12, 14);
   options.host_memory_budget_mb = 1;
+  options.device_memory_budget_mb = 8;
 
   const ExecutionPlan p = plan(circuit, options);
   auto context = compqsim::create_execution_context(options, p);
   compqsim::CompressedState state(p.layout, 0, 1);
   initialize_state(state, options, *context);
+  CHECK(compqsim::memory::MemoryManager::instance().device_spill_count() > 0);
   REQUIRE_THROWS_AS(compqsim::check_host_budget(state, options, 0, 0),
                     std::invalid_argument);
   // 未进入执行:全部块保持 |0..0> 字节。
   const std::vector<C> after = state_to_vector(state);
-  REQUIRE(after.size() == (std::size_t{1} << 18));
+  REQUIRE(after.size() == (std::size_t{1} << 20));
   CHECK(after[0] == C(1.0, 0.0));
   CHECK(after[1] == C(0.0, 0.0));
 }

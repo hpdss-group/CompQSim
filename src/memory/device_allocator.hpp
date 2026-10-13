@@ -18,9 +18,13 @@ class DeviceAllocator {
   virtual void* allocate(std::uint64_t bytes) = 0;
   // 归还设备内存(调用前须保证无在途 stream 操作引用该缓冲)。
   virtual void deallocate(void* p) = 0;
-  // 设备当前空闲/总容量字节(②预算公式:可用空闲容量 = max(0, 空闲 − 安全余量))。
+  // 设备当前空闲/总容量字节(预算公式:可用空闲容量 = max(0, 空闲 − 安全余量))。
   virtual std::uint64_t free_bytes() const = 0;
   virtual std::uint64_t total_bytes() const = 0;
+  // 安全点同步拷贝(②:窗口边界后使用;④随异步化演进)。
+  virtual void copy_d2h(const void* device, void* host, std::uint64_t bytes) = 0;
+  virtual void copy_d2d(void* dst, const void* src, std::uint64_t bytes) = 0;
+  virtual void copy_h2d(const void* host, void* device, std::uint64_t bytes) = 0;
 };
 
 // 链接期工厂:HIP=OFF 时 stub 报错;ON 时强符号唯一存在于 compqsim_hip。

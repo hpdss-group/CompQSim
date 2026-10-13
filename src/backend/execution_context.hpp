@@ -51,12 +51,19 @@ class ExecutionContext {
   // 上传一个块的编码载荷到工作集槽位 rank(Raw:直达槽位,即恒等解码)。
   virtual void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
                             const std::byte* payload, std::uint64_t len) = 0;
+  // 设备驻留载荷的上传(D2D;同 upload_block 语义,来源为 MemoryManager
+  // Device 槽的设备指针)。②起可用。
+  virtual void upload_block_device(std::uint64_t rank, const compression::BlockMeta& meta,
+                                   const void* device_payload, std::uint64_t len) = 0;
   // 设备解码:槽位 rank 的载荷 → 工作集(Raw:no-op)。
   virtual void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) = 0;
   // 按原序提交整段门到工作集(先完成整段参数校验再提交任何 kernel)。
   virtual void apply_gates_ws(const PreparedGate* gates, std::size_t count,
                               std::uint32_t ws_qubits) = 0;
-  // 整工作集一致标量乘(组间相对相位用;D4 条件模板使用)。
+  // 设置当前有效工作集范围(振幅数;Stage 边界调用)。缩放/扫描只作用
+  // 于有效范围;工作集缓冲仍按计划最大位宽一次分配(不重分)。
+  virtual void set_valid_range(std::uint64_t amplitudes) = 0;
+  // 有效范围内的一致标量乘(组间相对相位用;D4 条件模板使用)。
   virtual void scale_working_set(std::complex<double> factor) = 0;
   // 设备编码:工作集槽位 rank → 临时编码输出,返回显式编码结果。
   // Raw:恒等(载荷即工作集字节);hipSZ:守护+压缩,越支持域或大于
@@ -68,6 +75,9 @@ class ExecutionContext {
   // 陈旧结果抛 std::invalid_argument)。
   virtual void persist(const EncodedResult& result, std::byte* dst,
                        std::uint64_t cap) = 0;
+  // 持久化的设备落点(D2D,同消费约束;产出即驻留路径)。
+  virtual void persist_to_device(const EncodedResult& result, void* device_dst,
+                                 std::uint64_t cap) = 0;
   // 从工作集起始处读取字节(查询侧单块解码用)。
   virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
   // 等待全部已提交设备操作完成(载荷完成边界)。

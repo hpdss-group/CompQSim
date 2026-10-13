@@ -6,7 +6,10 @@
 #include <stdexcept>
 #include <string>
 
-#include <hipSZ.h>
+// 直接使用 hipSZ 公共内核头重实现压缩/解压入口(third-party 源码零改动):
+// scratch 常驻于调用方、每轮 memset 重建必要初始化;线程几何与库入口
+// 逐参数一致(32 线程/1024 chunk,确定性由同一 kernel + 同一几何保证)。
+#include <hipSZ/hipSZ_kernels_f64.h>
 
 namespace compqsim::backend::hip {
 namespace {
@@ -101,24 +104,105 @@ bool hipsz_quantization_safe(double max_abs, double error_bound) {
   return max_quant <= std::numeric_limits<int>::max() / 4.0;
 }
 
+namespace {
+
+// 与库入口 hipSZ_finalize_cmp_size_f64 同式(字节级一致的前提)。
+std::size_t finalize_cmp_size(const unsigned int* d_cmp_offset,
+                              const unsigned int* d_loc_offset, int cmp_off_size,
+                              std::size_t nb_ele) {
+  unsigned int glob_sync = 0;
+  hip_check(hipMemcpy(&glob_sync, d_cmp_offset + cmp_off_size - 1, sizeof(unsigned int),
+                      hipMemcpyDeviceToHost),
+            "hipMemcpy(cmp size)");
+  if (glob_sync == 0) {
+    unsigned int local_tail = 0;
+    hip_check(hipMemcpy(&local_tail, d_loc_offset + cmp_off_size - 1,
+                        sizeof(unsigned int), hipMemcpyDeviceToHost),
+              "hipMemcpy(cmp size tail)");
+    glob_sync = local_tail;
+  }
+  return static_cast<std::size_t>(glob_sync) +
+         (nb_ele + 32u * 1024u - 1) / (32u * 1024u) * (32u * 1024u) / 32u;
+}
+
+}  // namespace
+
+HipSZCodecScratch::~HipSZCodecScratch() {
+  if (cmp_offset != nullptr) {
+    static_cast<void>(hipFree(cmp_offset));
+  }
+  if (loc_offset != nullptr) {
+    static_cast<void>(hipFree(loc_offset));
+  }
+  if (flag != nullptr) {
+    static_cast<void>(hipFree(flag));
+  }
+}
+
+void HipSZCodecScratch::ensure(std::size_t off_size, hipStream_t stream) {
+  if (off_capacity_ >= off_size) {
+    return;
+  }
+  // 增长:先同步流(旧缓冲可能仍被在途 kernel 引用)再释放重配。
+  hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(scratch grow)");
+  if (cmp_offset != nullptr) {
+    static_cast<void>(hipFree(cmp_offset));
+    static_cast<void>(hipFree(loc_offset));
+    static_cast<void>(hipFree(flag));
+  }
+  const std::size_t bytes = off_size * sizeof(unsigned int);
+  hip_check(hipMalloc(reinterpret_cast<void**>(&cmp_offset), bytes), "hipMalloc(scratch)");
+  hip_check(hipMalloc(reinterpret_cast<void**>(&loc_offset), bytes), "hipMalloc(scratch)");
+  hip_check(hipMalloc(reinterpret_cast<void**>(&flag), off_size * sizeof(int)),
+            "hipMalloc(scratch)");
+  off_capacity_ = off_size;
+}
+
 void hipsz_compress(const void* ws_slot_double2, unsigned char* out_dev,
                     std::size_t nb_ele, double error_bound, std::size_t* cmp_size,
-                    hipStream_t stream) {
-  // 专用 f64 接口:errorBound 为 true double(通用接口经 float 截断,弃用)。
-  hipSZ_compress_plain_f64(
-      const_cast<double*>(static_cast<const double*>(ws_slot_double2)), out_dev, nb_ele,
-      cmp_size, error_bound, stream);
-  // 库入口返回 void:启动类失败只能经 per-thread 错误位捕获(异步运行
-  // 错误随后续流同步 surfaced)。
+                    hipStream_t stream, HipSZCodecScratch& scratch) {
+  const std::size_t gsize = (nb_ele + 32u * 1024u - 1) / (32u * 1024u);
+  const std::size_t off_size = gsize + 1;
+  scratch.ensure(off_size, stream);
+  // 每轮必要初始化(与库入口逐字节同构;rate-0 路径依赖零初值)。
+  hip_check(hipMemsetAsync(scratch.cmp_offset, 0, off_size * sizeof(unsigned int), stream),
+            "hipMemsetAsync(scratch)");
+  hip_check(hipMemsetAsync(scratch.loc_offset, 0, off_size * sizeof(unsigned int), stream),
+            "hipMemsetAsync(scratch)");
+  hip_check(hipMemsetAsync(scratch.flag, 0, off_size * sizeof(int), stream),
+            "hipMemsetAsync(scratch)");
+  hipLaunchKernelGGL(hipSZ_compress_kernel_plain_f64, dim3(static_cast<unsigned>(gsize)),
+                     dim3(32), 2 * sizeof(unsigned int), stream,
+                     static_cast<const double*>(ws_slot_double2), out_dev,
+                     scratch.cmp_offset, scratch.loc_offset, scratch.flag, error_bound,
+                     nb_ele);
+  hip_check(hipGetLastError(), "hipSZ compress launch");
+  // ② 同步取长度(与库入口同构);④ 改 pinned 目标 + 事件异步读回。
+  hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(compress)");
+  *cmp_size = finalize_cmp_size(scratch.cmp_offset, scratch.loc_offset,
+                                static_cast<int>(off_size), nb_ele);
   hip_check(hipGetLastError(), "hipSZ compress");
 }
 
 void hipsz_decompress(void* ws_slot_double2, const unsigned char* in_dev,
                       std::size_t nb_ele, std::size_t cmp_size, double error_bound,
-                      hipStream_t stream) {
-  hipSZ_decompress_plain_f64(static_cast<double*>(ws_slot_double2),
-                             const_cast<unsigned char*>(in_dev), nb_ele, cmp_size,
-                             error_bound, stream);
+                      hipStream_t stream, HipSZCodecScratch& scratch) {
+  static_cast<void>(cmp_size);
+  const std::size_t gsize = (nb_ele + 32u * 1024u - 1) / (32u * 1024u);
+  const std::size_t off_size = gsize + 1;
+  scratch.ensure(off_size, stream);
+  hip_check(hipMemsetAsync(scratch.cmp_offset, 0, off_size * sizeof(unsigned int), stream),
+            "hipMemsetAsync(scratch)");
+  hip_check(hipMemsetAsync(scratch.loc_offset, 0, off_size * sizeof(unsigned int), stream),
+            "hipMemsetAsync(scratch)");
+  hip_check(hipMemsetAsync(scratch.flag, 0, off_size * sizeof(int), stream),
+            "hipMemsetAsync(scratch)");
+  hipLaunchKernelGGL(hipSZ_decompress_kernel_plain_f64, dim3(static_cast<unsigned>(gsize)),
+                     dim3(32), 2 * sizeof(unsigned int), stream,
+                     static_cast<double*>(ws_slot_double2),
+                     const_cast<unsigned char*>(in_dev), scratch.cmp_offset,
+                     scratch.loc_offset, scratch.flag, error_bound, nb_ele);
+  hip_check(hipGetLastError(), "hipSZ decompress launch");
   hip_check(hipGetLastError(), "hipSZ decompress");
 }
 

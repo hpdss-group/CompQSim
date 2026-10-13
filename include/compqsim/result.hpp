@@ -33,7 +33,16 @@ struct RunStats {
   // 字节
   std::uint64_t bytes_h2d = 0;
   std::uint64_t bytes_d2h = 0;
-  std::uint64_t host_peak_transient_bytes = 0;  // 提交期新旧载荷共存峰值
+  std::uint64_t host_peak_transient_bytes = 0;
+  // 阶段②池统计(仅统计构建采集,未采集为 0)。口径:有效载荷 =
+  // Σ payload_len;persistent_reserved = 已发布编码载荷容量(不含工作
+  // 集/scratch/池空闲保留);idle_retained = 池空闲保留;device_resident
+  // = Device 驻留编码载荷容量;device_spills = 设备层降级 Host 次数。
+  std::uint64_t persistent_payload_bytes = 0;
+  std::uint64_t persistent_reserved_bytes = 0;
+  std::uint64_t pool_idle_retained_bytes = 0;
+  std::uint64_t device_resident_bytes = 0;
+  std::uint64_t device_spill_count = 0;  // 提交期新旧载荷共存峰值
   // 误差记录(D3):每个编码轮次的约定误差界(含初始化轮;非实测值)。
   std::vector<double> encode_round_error_bounds;
   // 时间(毫秒)

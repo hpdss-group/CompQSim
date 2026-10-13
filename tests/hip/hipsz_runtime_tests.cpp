@@ -220,8 +220,7 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
   const compqsim::compression::CompressedBlock& block3 = state.read_block(3);
   REQUIRE(block3.meta.codec == compqsim::compression::kCodecHipSZ);
   auto query_ctx = compqsim::create_query_context(options, layout);
-  query_ctx->upload_block(0, block3.meta,
-                          compqsim::memory::block_payload_read(block3),
+  query_ctx->upload_block(0, block3.meta, state.host_materialize(3),
                           block3.meta.payload_len);
   query_ctx->decode_block(0, block3.meta);
   std::vector<std::byte> decoded(static_cast<std::size_t>(layout.block_bytes()));
@@ -296,8 +295,8 @@ TEST_CASE("hipsz shrunken windows leave published outputs byte-identical",
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
     REQUIRE(a.state.read_block(id).meta.payload_len ==
             b.state.read_block(id).meta.payload_len);
-    CHECK(std::memcmp(compqsim::memory::block_payload_read(a.state.read_block(id)),
-                      compqsim::memory::block_payload_read(b.state.read_block(id)),
+    CHECK(std::memcmp(a.state.host_materialize(id),
+                      b.state.host_materialize(id),
                       a.state.read_block(id).meta.payload_len) == 0);
   }
 }

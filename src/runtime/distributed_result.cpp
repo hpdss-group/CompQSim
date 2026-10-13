@@ -94,6 +94,18 @@ std::vector<Amplitude> decode_block(const compression::CompressedBlock& block,
     if (block.meta.payload_len != bytes) {
       throw_invalid("raw block payload length mismatch");
     }
+    if (block.payload.tier == MemoryTier::kDevice) {
+      // 设备驻留 Raw 块:经查询上下文取回(恒等上传直达工作集)。
+      if (!query_context) {
+        query_context = create_query_context(options, layout);
+      }
+      query_context->upload_block_device(
+          0, block.meta,
+          memory::MemoryManager::instance().device_read(block.payload), bytes);
+      query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()), bytes);
+      query_context->synchronize();
+      return amps;
+    }
     std::memcpy(amps.data(), memory::block_payload_read(block), bytes);
     return amps;
   }
@@ -104,8 +116,15 @@ std::vector<Amplitude> decode_block(const compression::CompressedBlock& block,
   if (!query_context) {
     query_context = create_query_context(options, layout);
   }
-  query_context->upload_block(0, block.meta, memory::block_payload_read(block),
-                              block.meta.payload_len);
+  if (block.payload.tier == MemoryTier::kDevice) {
+    query_context->upload_block_device(
+        0, block.meta,
+        memory::MemoryManager::instance().device_read(block.payload),
+        block.meta.payload_len);
+  } else {
+    query_context->upload_block(0, block.meta, memory::block_payload_read(block),
+                                block.meta.payload_len);
+  }
   query_context->decode_block(0, block.meta);
   std::vector<Amplitude> amps(block.meta.amplitude_count, Amplitude(0.0, 0.0));
   query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()),
@@ -117,6 +136,11 @@ std::vector<Amplitude> decode_block(const compression::CompressedBlock& block,
 }  // namespace
 
 struct SimulationResult::Impl {
+  ~Impl() {
+    memory::MemoryManager::instance().note_external_host_usage(
+        "querycache:" + std::to_string(run_id), 0);
+  }
+
   CompressedState state;
   double global_phase = 0.0;
   RunStats stats;
@@ -144,6 +168,10 @@ struct SimulationResult::Impl {
     }
     communication::broadcast_amplitudes(cache, owner_of(id));
     cached_block = id;
+    // Host 查询缓存进同一账本(单块振幅缓存,上限 = 块振幅字节)。
+    memory::MemoryManager::instance().note_external_host_usage(
+        "querycache:" + std::to_string(run_id),
+        cache.size() * sizeof(Amplitude));
     return cache;
   }
 };

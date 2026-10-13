@@ -40,15 +40,38 @@ class MaxAbsScanner {
 // 量化安全守护:量化值与差分/绝对值保守界带 4 倍余量 < INT_MAX。
 bool hipsz_quantization_safe(double max_abs, double error_bound);
 
-// 压缩:ws 槽(nbEle = 2·2^b 个 double)→ out_dev(容量须 ≥ 上界)。
-// cmpSize 仅在内部同步 + 1–2 次阻塞 D2H 之后有效(如实计入统计)。
+// 常驻压缩/解压 scratch(替代库入口的每轮 hipMalloc/Memset/Free 抖动):
+// 三组偏移/标志数组(gsize+1 元素),只增不减;每轮 memset 重建必要
+// 初始化。由唯一所有者(ExecutionContext)持有,同一 stream 串行使用。
+class HipSZCodecScratch {
+ public:
+  HipSZCodecScratch() = default;
+  ~HipSZCodecScratch();  // 释放(安全点:无在途 kernel 引用)
+  HipSZCodecScratch(const HipSZCodecScratch&) = delete;
+  HipSZCodecScratch& operator=(const HipSZCodecScratch&) = delete;
+
+  // 确保偏移数组容量 ≥ off_size(增长时同步流后重分配)。
+  void ensure(std::size_t off_size, hipStream_t stream);
+  std::size_t bytes() const noexcept { return off_capacity_ * 12; }
+
+  unsigned int* cmp_offset = nullptr;
+  unsigned int* loc_offset = nullptr;
+  int* flag = nullptr;
+
+ private:
+  std::size_t off_capacity_ = 0;  // 每数组的元素数(非字节)
+};
+
+// 压缩:ws 槽(nbEle = 2·2^b 个 double)→ out_dev(容量须 ≥ 上界),
+// 经调用方 scratch(常驻)。cmpSize 在内部同步 + 1–2 次阻塞 D2H 之后
+// 有效(②同步语义;④改 pinned + 事件异步读回)。
 void hipsz_compress(const void* ws_slot_double2, unsigned char* out_dev,
                     std::size_t nb_ele, double error_bound, std::size_t* cmp_size,
-                    hipStream_t stream);
+                    hipStream_t stream, HipSZCodecScratch& scratch);
 
-// 解压:输入设备编码缓冲 → ws 槽(调用方保证已 memset 0)。
+// 解压:输入设备编码缓冲 → ws 槽(调用方保证已 memset 0),经 scratch。
 void hipsz_decompress(void* ws_slot_double2, const unsigned char* in_dev,
                       std::size_t nb_ele, std::size_t cmp_size, double error_bound,
-                      hipStream_t stream);
+                      hipStream_t stream, HipSZCodecScratch& scratch);
 
 }  // namespace compqsim::backend::hip

@@ -24,6 +24,8 @@
 #include "backend/hip/executor.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
+#include "memory/device_allocator.hpp"
+#include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
 #if COMPQSIM_HIPSZ
 #include "backend/hip/hipsz_codec.hpp"
@@ -85,6 +87,8 @@ class PinnedStaging {
   }
   PinnedStaging(const PinnedStaging&) = delete;
   PinnedStaging& operator=(const PinnedStaging&) = delete;
+
+  std::uint64_t slot_bytes() const noexcept { return slots_[0].bytes; }
 
   // host → pinned → 异步 H2D。复用槽位前等待其事件(有界,无悬挂写)。
   void upload_async(const std::byte* host, std::uint64_t len, void* dev) {
@@ -148,6 +152,7 @@ class HipExecutionContext : public ExecutionContext {
     }
     ws_qubits_ = ws_qubits;
     ws_amplitudes_ = std::uint64_t{1} << ws_qubits;
+    ws_valid_amplitudes_ = ws_amplitudes_;  // 初始全量;Stage 边界收紧
     if ((ws_amplitudes_ << 4) < ws_amplitudes_) {  // ×16 溢出检查
       throw std::invalid_argument("compqsim: workspace byte size overflows");
     }
@@ -199,11 +204,17 @@ class HipExecutionContext : public ExecutionContext {
     }
 
     hip_check(hipStreamCreate(&stream_), "hipStreamCreate");
+    // 设备能力接入 MemoryManager(幂等:同设备重复挂载覆盖旧实例);
+    // 执行资源进同一账本(会话设备占用 + Host pinned staging)。
+    memory::MemoryManager::instance().attach_device_allocator(
+        options_.device_id, memory::create_device_allocator(options_.device_id));
+    ledger_key_ = "exec:" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
     hip_check(hipMalloc(&workspace_, ws_amplitudes_ << 4), "hipMalloc(workspace)");
     if (requested_codec_bytes > 0 &&
         options_.codec == compression::kCodecHipSZ) {
       ensure_encoded_io(requested_codec_bytes);
     }
+    report_ledger();
     // staging 需同时容纳最大 raw 块字节(回退/恒等路径)与编码上界。
     const std::uint64_t raw_block_bytes =
         (std::uint64_t{1} << plan.layout.block_qubits) * 16;
@@ -225,6 +236,9 @@ class HipExecutionContext : public ExecutionContext {
     if (staging_) {
       staging_.reset();  // 先于 stream 销毁(等待未完成事件)
     }
+    memory::MemoryManager::instance().note_external_device_usage(
+        options_.device_id, ledger_key_, 0);
+    memory::MemoryManager::instance().note_external_host_usage(ledger_key_, 0);
     if (workspace_ != nullptr) {
       static_cast<void>(hipFree(workspace_));
     }
@@ -277,6 +291,39 @@ class HipExecutionContext : public ExecutionContext {
     }
   }
 
+  void upload_block_device(std::uint64_t rank, const compression::BlockMeta& meta,
+                           const void* device_payload, std::uint64_t len) override {
+    [[maybe_unused]] const auto t0 = profile_now();
+    ensure_device_window();
+    void* dst = nullptr;
+    if (meta.codec == compression::kCodecRaw) {
+      dst = slot_ptr(rank);  // 恒等解码:D2D 直达工作集槽位
+    } else if (meta.codec == compression::kCodecHipSZ) {
+#if COMPQSIM_HIPSZ
+      ensure_encoded_io(std::max<std::uint64_t>(
+          len, compression::max_encoded_bytes(compression::kCodecHipSZ, layout_b_)));
+      dst = encoded_io_;
+#else
+      throw std::runtime_error("compqsim: codec \"" + meta.codec +
+                               "\" decode not built in this binary "
+                               "(COMPQSIM_WITH_HIPSZ=OFF)");
+#endif
+    } else {
+      throw std::runtime_error("compqsim: unknown block codec \"" + meta.codec + "\"");
+    }
+    hip_check(hipMemcpyAsync(dst, device_payload, len, hipMemcpyDeviceToDevice, stream_),
+              "hipMemcpyAsync(D2D upload)");
+    if constexpr (kProfiling) {
+      stats_.bytes_h2d += len;  // 设备内搬运计入上传口径(来源为持久载荷)
+      host_submit_ms += ms_since(t0);
+    }
+  }
+
+  void set_valid_range(std::uint64_t amplitudes) override {
+    // 有效范围收紧到当前 Stage 的组规模;缩放/扫描按此作用。
+    ws_valid_amplitudes_ = amplitudes == 0 ? ws_amplitudes_ : amplitudes;
+  }
+
   void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) override {
     if (meta.codec == compression::kCodecRaw) {
       return;  // 恒等解码:上传已直达工作集槽位
@@ -298,9 +345,12 @@ class HipExecutionContext : public ExecutionContext {
       hip_check(hipMemsetAsync(slot, 0,
                                static_cast<std::size_t>(meta.amplitude_count) * 16, stream_),
                 "hipMemsetAsync(decode zero)");
+    if (!codec_scratch_) {
+      codec_scratch_ = std::make_unique<backend::hip::HipSZCodecScratch>();
+    }
     backend::hip::hipsz_decompress(slot, static_cast<const unsigned char*>(encoded_io_),
                                    nb_ele, meta.payload_len, params->error_bound,
-                                   stream_);
+                                   stream_, *codec_scratch_);
     hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize(decode)");
     if constexpr (kProfiling) {
       host_submit_ms += ms_since(t0);
@@ -329,7 +379,7 @@ class HipExecutionContext : public ExecutionContext {
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     const double2 f = make_double2(factor.real(), factor.imag());
-    const std::uint64_t dim = std::uint64_t{1} << ws_qubits_;
+    const std::uint64_t dim = ws_valid_amplitudes_;  // 仅有效范围
     const std::uint64_t blocks = std::max<std::uint64_t>(1, dim / (2 * kStagingThreads));
     hipLaunchKernelGGL(scale_working_set_kernel, dim3(static_cast<unsigned>(blocks)),
                        dim3(kStagingThreads), 0, stream_,
@@ -363,6 +413,10 @@ class HipExecutionContext : public ExecutionContext {
       if (!maxabs_) {
         maxabs_ = std::make_unique<backend::hip::MaxAbsScanner>();
       }
+      if (!codec_scratch_) {
+        codec_scratch_ = std::make_unique<backend::hip::HipSZCodecScratch>();
+      }
+      const std::size_t scratch_before = codec_scratch_->bytes();
       const backend::hip::MaxAbsResult scan =
           maxabs_->scan(slot, block_amps, stream_);
       if (scan.nonfinite) {
@@ -380,7 +434,11 @@ class HipExecutionContext : public ExecutionContext {
       }
       std::size_t cmp_size = 0;
       backend::hip::hipsz_compress(slot, static_cast<unsigned char*>(encoded_io_),
-                                   nb_ele, req->error_bound, &cmp_size, stream_);
+                                   nb_ele, req->error_bound, &cmp_size, stream_,
+                                   *codec_scratch_);
+      if (codec_scratch_->bytes() != scratch_before) {
+        report_ledger();  // scratch 增长入账
+      }
       if (static_cast<std::uint64_t>(cmp_size) >= block_bytes) {
         if constexpr (kProfiling) {
           stats_.raw_fallbacks++;
@@ -441,6 +499,29 @@ class HipExecutionContext : public ExecutionContext {
     result_consumed_ = true;  // 临时编码结果自此消费,来源可复用
     if constexpr (kProfiling) {
       stats_.bytes_d2h += result.length;
+      host_submit_ms += ms_since(t0);
+    }
+  }
+
+  void persist_to_device(const EncodedResult& result, void* device_dst,
+                         std::uint64_t cap) override {
+    [[maybe_unused]] const auto t0 = profile_now();
+    if (result.token == 0 || result.token != result_token_ || result_consumed_) {
+      throw std::invalid_argument(
+          "compqsim: persist_to_device: encoded result is stale or already consumed");
+    }
+    if (cap < result.length) {
+      throw std::invalid_argument("compqsim: persist_to_device capacity " +
+                                  std::to_string(cap) + " < encoded length " +
+                                  std::to_string(result.length));
+    }
+    const void* src = result.from_encoded_io ? static_cast<const void*>(encoded_io_)
+                                            : slot_ptr(result.ws_rank);
+    hip_check(hipMemcpyAsync(device_dst, src, result.length, hipMemcpyDeviceToDevice,
+                             stream_),
+              "hipMemcpyAsync(D2D persist)");
+    result_consumed_ = true;
+    if constexpr (kProfiling) {
       host_submit_ms += ms_since(t0);
     }
   }
@@ -510,6 +591,22 @@ class HipExecutionContext : public ExecutionContext {
     }
     hip_check(hipMalloc(&encoded_io_, bytes), "hipMalloc(encoded io)");
     encoded_capacity_ = bytes;
+    report_ledger();
+  }
+
+  // 执行资源账本:设备(工作集 + 编码 IO + codec scratch)计入会话设备
+  // 占用;Host pinned staging 计入 Host 外部占用。查询上下文同一账本。
+  void report_ledger() {
+    std::uint64_t device_bytes = (ws_amplitudes_ << 4) + encoded_capacity_;
+#if COMPQSIM_HIPSZ
+    if (codec_scratch_) {
+      device_bytes += codec_scratch_->bytes();
+    }
+#endif
+    memory::MemoryManager::instance().note_external_device_usage(
+        options_.device_id, ledger_key_, device_bytes);
+    memory::MemoryManager::instance().note_external_host_usage(
+        ledger_key_, staging_ ? 2 * staging_->slot_bytes() : 0);
   }
 
   void* slot_ptr(std::uint64_t rank) const {
@@ -544,6 +641,7 @@ class HipExecutionContext : public ExecutionContext {
 
 #if COMPQSIM_HIPSZ
   std::unique_ptr<backend::hip::MaxAbsScanner> maxabs_;
+  std::unique_ptr<backend::hip::HipSZCodecScratch> codec_scratch_;
 #endif
   hipStream_t stream_ = nullptr;
   void* workspace_ = nullptr;
@@ -551,6 +649,8 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t encoded_capacity_ = 0;
   std::uint64_t result_token_ = 0;   // 编码结果消费身份(单调)
   bool result_consumed_ = false;     // 当前结果是否已被 persist 消费
+  std::uint64_t ws_valid_amplitudes_ = 0;  // 有效工作集范围(0 = 全量)
+  std::string ledger_key_;           // 账本登记键(执行资源进同一账本)
   hipEvent_t device_start_ = nullptr;
   hipEvent_t device_end_ = nullptr;
   std::unique_ptr<PinnedStaging> staging_;

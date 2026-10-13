@@ -145,6 +145,7 @@ if(COMPQSIM_BUILD_HIP)
 
   set(COMPQSIM_HIP_SOURCES
     src/backend/hip/context_devices.hip
+    src/backend/hip/device_allocator.hip
     src/backend/hip/execution_context.hip
     src/backend/hip/executor.hip
     src/backend/hip/hip_backend.hip
@@ -456,6 +457,7 @@ if(COMPQSIM_WITH_TESTS)
       set(COMPQSIM_RUNTIME_TEST_SOURCES
         tests/hip/mpi/runtime_tests_main.cpp
         tests/hip/d4_executor_tests.cpp
+        tests/hip/memory_device_tests.cpp
         tests/hip/runtime_raw_tests.cpp
         tests/hip/simulate_corpus_hip.cpp
         tests/hip/simulate_public_tests.cpp)

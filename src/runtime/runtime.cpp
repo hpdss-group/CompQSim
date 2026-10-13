@@ -46,8 +46,8 @@ void check_host_budget(const CompressedState& state, const Options& options,
   if (total_required() <= budget) {
     return;
   }
-  // 超限:回收池空闲保留后复查(回收不改在用量)。
-  manager.reclaim_idle();
+  // 超限:回收 Host 池空闲保留后复查(设备空闲与 Host 预算无关)。
+  manager.reclaim_idle(false);
   if (total_required() > budget) {
     const memory::Accounting host = manager.global_accounting(MemoryTier::kHost);
     throw_invalid("host memory budget exceeded: required " +
@@ -82,15 +82,38 @@ void initialize_state(CompressedState& state, const Options& options,
     }
 
     if (identity_host_path) {
-      // Raw 恒等编码:零设备操作,Host 直接构造载荷字节(池分配)。
+      // Raw 恒等编码:零设备操作,直接构造载荷字节(池分配;本 rank 持有
+      // 即潜在自身路径,先试设备驻留,无路径降级 Host)。
       compression::BlockMeta meta;
       meta.codec = compression::kCodecRaw;
       meta.format_version = compression::kFormatVersion;
       meta.amplitude_count = static_cast<std::uint32_t>(block_amps);
       meta.payload_len = static_cast<std::uint32_t>(block_amps * 16);
       meta.params = compression::RawParams{};
-      state.replace_block(
-          memory::make_block(id, meta, amps.data(), meta.payload_len));
+      auto& manager = memory::MemoryManager::instance();
+      BufferHandle handle = manager.try_allocate_device(
+          meta.payload_len, options.device_id, options.device_memory_budget_mb);
+      compression::CompressedBlock block;
+      block.id = id;
+      block.meta = meta;
+      if (handle.null()) {
+        handle = manager.allocate_payload(meta.payload_len);
+        std::memcpy(manager.host_write(handle, meta.payload_len), amps.data(),
+                    meta.payload_len);
+      } else {
+        // Raw 载荷即振幅字节:分配器直拷 H2D 落设备驻留缓冲(不经工作集
+        // 槽/编码调用 —— 恒等编码无设备计算)。
+        memory::DeviceAllocator* allocator =
+            manager.device_allocator(options.device_id);
+        allocator->copy_h2d(amps.data(), manager.device_write(handle,
+                                                              meta.payload_len),
+                            meta.payload_len);
+        if constexpr (kProfiling) {
+          context.stats().bytes_h2d += meta.payload_len;
+        }
+      }
+      block.payload = handle;
+      state.replace_block(std::move(block));
       continue;
     }
 
@@ -113,10 +136,19 @@ void initialize_state(CompressedState& state, const Options& options,
     compression::CompressedBlock block;
     block.id = id;
     block.meta = encoded.meta;
-    block.payload = memory::MemoryManager::instance().allocate_payload(encoded.length);
-    context.persist(encoded, memory::MemoryManager::instance().host_write(
-                                 block.payload, encoded.length),
-                    encoded.length);
+    auto& manager = memory::MemoryManager::instance();
+    block.payload = manager.try_allocate_device(encoded.length, options.device_id,
+                                                options.device_memory_budget_mb);
+    if (block.payload.null()) {
+      block.payload = manager.allocate_payload(encoded.length);
+      context.persist(encoded,
+                      manager.host_write(block.payload, encoded.length),
+                      encoded.length);
+    } else {
+      context.persist_to_device(
+          encoded, manager.device_write(block.payload, encoded.length),
+          encoded.length);
+    }
     context.synchronize();
     if constexpr (kContractChecks || kProfiling) {
       state.note_transient(encoded.length);  // 初始化期暂存峰值:仅契约/统计构建维护
@@ -159,7 +191,8 @@ StagePreparation prepare_stage(const Stage& stage, std::uint32_t block_qubits) {
 std::vector<compression::CompressedBlock> execute_group(
     const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
     std::uint64_t group, const Options& options, ExecutionContext& context,
-    const std::vector<const compression::CompressedBlock*>& inputs) {
+    const std::vector<const compression::CompressedBlock*>& inputs,
+    const std::vector<bool>* device_outputs) {
   const std::uint64_t blocks_per_group = it.blocks_per_group();
   if (inputs.size() != blocks_per_group) {
     throw_invalid("execute_group: inputs size " + std::to_string(inputs.size()) +
@@ -184,8 +217,16 @@ std::vector<compression::CompressedBlock> execute_group(
   for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
     const compression::CompressedBlock& block = *inputs[static_cast<std::size_t>(rank)];
     ids[static_cast<std::size_t>(rank)] = block.id;
-    context.upload_block(rank, block.meta, memory::block_payload_read(block),
-                         block.meta.payload_len);
+    auto& manager = memory::MemoryManager::instance();
+    if (block.payload.tier == MemoryTier::kDevice) {
+      // 设备驻留输入:D2D 上传(不经 Host staging)。
+      context.upload_block_device(rank, block.meta,
+                                  manager.device_read(block.payload),
+                                  block.meta.payload_len);
+    } else {
+      context.upload_block(rank, block.meta, memory::block_payload_read(block),
+                           block.meta.payload_len);
+    }
     context.decode_block(rank, block.meta);
   }
 
@@ -242,11 +283,25 @@ std::vector<compression::CompressedBlock> execute_group(
     compression::CompressedBlock block;
     block.id = ids[static_cast<std::size_t>(rank)];
     block.meta = encoded.meta;
-    // 按实际编码长度从池取持久缓冲(Raw 回退即 Raw 长度)。
-    block.payload = memory::MemoryManager::instance().allocate_payload(encoded.length);
-    context.persist(encoded, memory::MemoryManager::instance().host_write(
-                                 block.payload, encoded.length),
-                    encoded.length);
+    auto& manager = memory::MemoryManager::instance();
+    // 按实际编码长度取持久缓冲(Raw 回退即 Raw 长度);调用方指定的
+    // Device 首选输出先试设备驻留(预算无路径即降级 Host,可完成性
+    // 由 Host 路径保证)。
+    const bool prefer_device =
+        device_outputs != nullptr && (*device_outputs)[static_cast<std::size_t>(rank)];
+    if (prefer_device) {
+      block.payload = manager.try_allocate_device(encoded.length, options.device_id,
+                                                  options.device_memory_budget_mb);
+    }
+    if (block.payload.null()) {
+      block.payload = manager.allocate_payload(encoded.length);
+      context.persist(encoded, manager.host_write(block.payload, encoded.length),
+                      encoded.length);
+    } else {
+      context.persist_to_device(encoded, manager.device_write(block.payload,
+                                                              encoded.length),
+                                encoded.length);
+    }
     updated.push_back(std::move(block));
   }
   context.synchronize();  // 载荷完成:设备缓冲可复用

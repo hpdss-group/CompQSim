@@ -113,14 +113,30 @@ void MemoryManager::install_block(std::uint64_t set_id,
   }
   Set& set = set_it->second;
   const BlockId id = block.id;
+  const bool device_tier = block.payload.tier == MemoryTier::kDevice;
   auto [it, inserted] = set.blocks.try_emplace(id, std::move(block));
   if (inserted) {
     set.payload_bytes += it->second.meta.payload_len;
+    if (device_tier) {
+      set.device_publish_order.push_back(id);
+    }
   } else {
     // 替换:新载荷就绪并校验后才到达这里;旧块析构自动释放旧载荷租约。
+    const BufferHandle old_handle = it->second.payload;
+    const bool old_device = old_handle.tier == MemoryTier::kDevice;
     set.payload_bytes -= it->second.meta.payload_len;
     it->second = std::move(block);
     set.payload_bytes += it->second.meta.payload_len;
+    if (old_device && !device_tier) {
+      // 驻留层变化:从发布序移除(替换块自身析构释放旧租约)。
+      const auto order_it = std::find(set.device_publish_order.begin(),
+                                      set.device_publish_order.end(), id);
+      if (order_it != set.device_publish_order.end()) {
+        set.device_publish_order.erase(order_it);
+      }
+    } else if (!old_device && device_tier) {
+      set.device_publish_order.push_back(id);
+    }
   }
   if constexpr (kContractChecks || kProfiling) {
     set.peak_transient_bytes = std::max(set.peak_transient_bytes, set.payload_bytes);
@@ -161,37 +177,65 @@ MemoryManager::Slot& MemoryManager::leased_slot(const BufferHandle& handle) cons
   return slot;
 }
 
-BufferHandle MemoryManager::allocate_payload(std::uint64_t len, MemoryTier tier) {
-  if (tier == MemoryTier::kDevice) {
-    throw_invalid("device tier not enabled in this build stage");
+MemoryManager::Slot* MemoryManager::find_free_slot(
+    std::multimap<std::uint64_t, Slot*>& free_list, std::uint64_t capacity,
+    int device_id) {
+  const auto [begin, end] = free_list.equal_range(capacity);
+  for (auto it = begin; it != end; ++it) {
+    if (device_id < 0 || it->second->device_id == device_id) {
+      Slot* slot = it->second;
+      free_list.erase(it);
+      ++slot->generation;  // 租出推进身份:旧句柄自此失效
+      return slot;
+    }
   }
+  return nullptr;
+}
+
+MemoryManager::Slot& MemoryManager::create_slot(MemoryTier tier, std::uint64_t capacity,
+                                                int device_id) {
+  auto owned = std::make_unique<Slot>();
+  owned->tier = tier;
+  owned->capacity = capacity;
+  owned->generation = 1;  // 0 保留为空句柄
+  owned->device_id = device_id;
+  if (tier == MemoryTier::kHost) {
+    owned->host = new std::byte[capacity]();
+  } else {
+    DeviceAllocator* allocator = device_allocator(device_id);
+    if (allocator == nullptr) {
+      throw_invalid("no device allocator attached for device " +
+                    std::to_string(device_id));
+    }
+    owned->device = allocator->allocate(capacity);
+  }
+  std::uint32_t index = 0;
+  if (!free_slot_indices_.empty()) {
+    index = free_slot_indices_.back();
+    free_slot_indices_.pop_back();
+    slots_[index] = std::move(owned);
+  } else {
+    index = static_cast<std::uint32_t>(slots_.size());
+    if (static_cast<std::uint64_t>(index) >= 0xFFFFFFFFull) {
+      throw_invalid("slot index space exhausted");
+    }
+    slots_.push_back(std::move(owned));
+  }
+  slots_[index]->index = index;
+  return *slots_[index];
+}
+
+BufferHandle MemoryManager::allocate_payload(std::uint64_t len, MemoryTier tier,
+                                             int device_id) {
   const std::uint64_t capacity = round_capacity(len);
   Slot* slot = nullptr;
-  const auto free_it = host_free_.find(capacity);
-  if (free_it != host_free_.end()) {
-    slot = free_it->second;
-    host_free_.erase(free_it);
-    ++slot->generation;  // 租出推进身份:旧句柄自此失效
+  if (tier == MemoryTier::kHost) {
+    slot = find_free_slot(host_free_, capacity, -1);
   } else {
-    auto owned = std::make_unique<Slot>();
-    owned->tier = tier;
-    owned->host = new std::byte[capacity]();
-    owned->capacity = capacity;
-    owned->generation = 1;  // 0 保留为空句柄
-    std::uint32_t index = 0;
-    if (!free_slot_indices_.empty()) {
-      index = free_slot_indices_.back();
-      free_slot_indices_.pop_back();
-      slots_[index] = std::move(owned);
-    } else {
-      index = static_cast<std::uint32_t>(slots_.size());
-      if (static_cast<std::uint64_t>(index) >= 0xFFFFFFFFull) {
-        throw_invalid("slot index space exhausted");
-      }
-      slots_.push_back(std::move(owned));
-    }
-    slots_[index]->index = index;
-    slot = slots_[index].get();
+    slot = find_free_slot(device_free_, capacity, device_id);
+  }
+  if (slot == nullptr) {
+    slot = &create_slot(tier, capacity, device_id);
   }
   slot->leased = true;
   return BufferHandle{slot->index, slot->generation, slot->capacity, slot->tier};
@@ -281,7 +325,7 @@ std::uint64_t MemoryManager::peak_transient(std::uint64_t set_id) const {
   return set_it == sets_.end() ? 0 : set_it->second.peak_transient_bytes;
 }
 
-std::uint64_t MemoryManager::reclaim_idle() {
+std::uint64_t MemoryManager::reclaim_idle(bool device) {
   std::uint64_t reclaimed = 0;
   for (auto& [capacity, slot] : host_free_) {
     static_cast<void>(capacity);
@@ -292,10 +336,29 @@ std::uint64_t MemoryManager::reclaim_idle() {
     free_slot_indices_.push_back(index);
   }
   host_free_.clear();
-  // Device 层空闲回收(②接入设备分配器后生效):同构处理。
-  for (auto& [capacity, slot] : device_free_) {
-    static_cast<void>(capacity);
-    static_cast<void>(slot);  // ① 无设备槽;保留结构
+  if (device) {
+    // 设备空闲释放(延迟回收):安全点调用(无在途 stream 操作引用);
+    // 按设备分组归还分配器。
+    std::map<int, std::vector<void*>> to_free;
+    for (auto& [capacity, slot] : device_free_) {
+      static_cast<void>(capacity);
+      const std::uint32_t index = slot->index;
+      reclaimed += slot->capacity;
+      if (slot->device != nullptr) {
+        to_free[slot->device_id].push_back(slot->device);
+      }
+      slot->device = nullptr;
+      slots_[index] = nullptr;
+      free_slot_indices_.push_back(index);
+    }
+    device_free_.clear();
+    for (auto& [dev, ptrs] : to_free) {
+      if (DeviceAllocator* allocator = device_allocator(dev)) {
+        for (void* ptr : ptrs) {
+          allocator->deallocate(ptr);
+        }
+      }
+    }
   }
   return reclaimed;
 }
@@ -308,6 +371,180 @@ void MemoryManager::attach_device_allocator(int device_id,
 DeviceAllocator* MemoryManager::device_allocator(int device_id) const {
   const auto it = device_allocators_.find(device_id);
   return it == device_allocators_.end() ? nullptr : it->second.get();
+}
+
+bool MemoryManager::has_device_allocator(int device_id) const {
+  return device_allocators_.find(device_id) != device_allocators_.end();
+}
+
+std::uint64_t MemoryManager::device_idle_bytes(int device_id) const {
+  std::uint64_t bytes = 0;
+  for (const auto& [capacity, slot] : device_free_) {
+    if (slot->device_id == device_id) {
+      bytes += capacity;
+    }
+  }
+  return bytes;
+}
+
+std::uint64_t MemoryManager::device_external_bytes(int device_id) const {
+  std::uint64_t bytes = 0;
+  for (const auto& [key, value] : external_device_) {
+    if (key.first == device_id) {
+      bytes += value;
+    }
+  }
+  return bytes;
+}
+
+std::uint64_t MemoryManager::device_occupied_bytes(int device_id) const {
+  const Accounting device = global_accounting(MemoryTier::kDevice);
+  std::uint64_t bytes = device.reserved_in_use + device.reserved_awaiting_reclaim +
+                        device.reserved_idle_retained;
+  bytes += device_external_bytes(device_id);
+  return bytes;
+}
+
+std::uint64_t MemoryManager::device_budget_bytes(int device_id,
+                                                 std::uint64_t user_budget_mb) const {
+  const DeviceAllocator* allocator = device_allocator(device_id);
+  if (allocator == nullptr) {
+    throw_invalid("no device allocator attached for device " + std::to_string(device_id));
+  }
+  if (user_budget_mb != 0) {
+    return user_budget_mb << 20;
+  }
+  // 自动总预算 = 本库当前物理占用 + 可用空闲容量(空闲是可新增容量,
+  // 不是总占用上界);安全余量沿用执行上下文的保留约定。
+  const std::uint64_t total = allocator->total_bytes();
+  const std::uint64_t reserve = std::max<std::uint64_t>(64u << 20, total / 20);
+  const std::uint64_t free_now = allocator->free_bytes();
+  const std::uint64_t available = free_now > reserve ? free_now - reserve : 0;
+  return device_occupied_bytes(device_id) + available;
+}
+
+bool MemoryManager::device_admits(int device_id, std::uint64_t user_budget_mb,
+                                  std::uint64_t demand_bytes) const {
+  const std::uint64_t budget = device_budget_bytes(device_id, user_budget_mb);
+  const std::uint64_t occupied = device_occupied_bytes(device_id);
+  // 增量判定:池中空闲保留可满足的部分不新增物理容量。
+  const std::uint64_t idle = device_idle_bytes(device_id);
+  const std::uint64_t need_new = demand_bytes > idle ? demand_bytes - idle : 0;
+  return occupied + need_new <= budget;
+}
+
+BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id,
+                                                std::uint64_t user_budget_mb) {
+  if (device_allocator(device_id) == nullptr) {
+    return BufferHandle{};  // 设备层不可用:调用方降级 Host
+  }
+  const std::uint64_t capacity = round_capacity(len);
+  if (!device_admits(device_id, user_budget_mb, capacity)) {
+    // 先回收设备空闲保留再判(回收只减占用与空闲,不改判定结构)。
+    reclaim_idle(true);
+    if (!device_admits(device_id, user_budget_mb, capacity)) {
+      ++device_spills_;  // 无可完成设备路径:降级 Host(可完成性由 Host 保证)
+      return BufferHandle{};
+    }
+  }
+  return allocate_payload(len, MemoryTier::kDevice, device_id);
+}
+
+const void* MemoryManager::device_read(const BufferHandle& handle) const {
+  const Slot& slot = leased_slot(handle);
+  if (slot.tier != MemoryTier::kDevice) {
+    throw_invalid("device_read on non-device buffer");
+  }
+  return slot.device;
+}
+
+void* MemoryManager::device_write(const BufferHandle& handle, std::uint64_t len) {
+  Slot& slot = leased_slot(handle);
+  if (slot.tier != MemoryTier::kDevice) {
+    throw_invalid("device_write on non-device buffer");
+  }
+  if (len > slot.capacity) {
+    throw_invalid("write length " + std::to_string(len) + " exceeds capacity " +
+                  std::to_string(slot.capacity));
+  }
+  return slot.device;
+}
+
+bool MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
+  auto set_it = sets_.find(set_id);
+  if (set_it == sets_.end()) {
+    throw_invalid("storage set " + std::to_string(set_id) + " does not exist");
+  }
+  Set& set = set_it->second;
+  const auto block_it = set.blocks.find(id);
+  if (block_it == set.blocks.end()) {
+    throw_invalid("demote_block: block " + std::to_string(id) + " not published");
+  }
+  compression::CompressedBlock& block = block_it->second;
+  if (block.payload.tier != MemoryTier::kDevice) {
+    return true;  // 已在 Host:no-op
+  }
+  // 设备槽自持 device_id(分配时记录);按其归属设备取分配器。
+  const Slot& slot = leased_slot(block.payload);
+  DeviceAllocator* allocator = device_allocator(slot.device_id);
+  if (allocator == nullptr) {
+    throw_invalid("no device allocator for demotion (device " +
+                  std::to_string(slot.device_id) + ")");
+  }
+  const std::uint64_t len = block.meta.payload_len;
+  BufferHandle host = allocate_payload(len, MemoryTier::kHost);
+  allocator->copy_d2h(device_read(block.payload), host_write(host, len), len);
+  const BufferHandle old = block.payload;
+  block.payload = host;
+  release_payload(old);  // 设备槽进入空闲保留(延迟释放)
+  const auto order_it = std::find(set.device_publish_order.begin(),
+                                  set.device_publish_order.end(), id);
+  if (order_it != set.device_publish_order.end()) {
+    set.device_publish_order.erase(order_it);
+  }
+  return true;
+}
+
+std::uint64_t MemoryManager::demote_device_blocks(std::uint64_t set_id,
+                                                  std::uint64_t leave_bytes) {
+  auto set_it = sets_.find(set_id);
+  if (set_it == sets_.end()) {
+    return 0;
+  }
+  Set& set = set_it->second;
+  std::uint64_t freed = 0;
+  // 发布序先入先降(确定性序;安全点调用,同步拷贝)。
+  for (std::size_t i = 0; i < set.device_publish_order.size() && freed < leave_bytes;) {
+    const BlockId id = set.device_publish_order[i];
+    const auto block_it = set.blocks.find(id);
+    if (block_it == set.blocks.end() ||
+        block_it->second.payload.tier != MemoryTier::kDevice) {
+      set.device_publish_order.erase(set.device_publish_order.begin() +
+                                     static_cast<std::ptrdiff_t>(i));
+      continue;
+    }
+    freed += block_it->second.payload.capacity;
+    demote_block(set_id, id);
+    ++i;
+  }
+  return freed;
+}
+
+void MemoryManager::note_external_device_usage(int device_id, const std::string& key,
+                                               std::uint64_t bytes) {
+  external_device_[{device_id, key}] = bytes;
+}
+
+void MemoryManager::note_external_host_usage(const std::string& key, std::uint64_t bytes) {
+  external_host_[key] = bytes;
+}
+
+std::uint64_t MemoryManager::external_host_bytes() const {
+  std::uint64_t bytes = 0;
+  for (const auto& [key, value] : external_host_) {
+    bytes += value;
+  }
+  return bytes;
 }
 
 compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,

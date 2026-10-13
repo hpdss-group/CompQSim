@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "compression/block_format.hpp"
@@ -69,10 +70,42 @@ class MemoryManager {
 
   // ---- 载荷租约(操作输入/临时缓冲;非块表) ----
   // 按实际长度选择容量(有界取整;浪费上界见 round_capacity)。
+  // Host 层:无条件可用。Device 层:须先挂载该设备的分配器。
   BufferHandle allocate_payload(std::uint64_t len,
-                                MemoryTier tier = MemoryTier::kHost);
+                                MemoryTier tier = MemoryTier::kHost,
+                                int device_id = -1);
   // 归还租约(陈旧/重复释放抛 std::invalid_argument)。
   void release_payload(const BufferHandle& handle);
+
+  // ---- 设备层准入(②预算公式;调用时点确定上界,不随分配反复变化)----
+  // 本库在该设备的物理占用(在用 + 待回收 + 空闲保留 + 外部登记)。
+  std::uint64_t device_occupied_bytes(int device_id) const;
+  // 预算上界:非零用户预算 → 该值;零(自动)→ 当前物理占用 + 可用空闲
+  // (可用空闲 = max(0, 当前空闲 − 安全余量),安全余量 = max(64MiB, 总量/20))。
+  std::uint64_t device_budget_bytes(int device_id, std::uint64_t user_budget_mb) const;
+  // 增量判定:本次需新增物理容量 = max(0, demand − 设备空闲保留可满足
+  // 部分);池中已有空闲缓冲满足的预约不新增物理。占用 + 增量 ≤ 上界
+  // 即可容纳。
+  bool device_admits(int device_id, std::uint64_t user_budget_mb,
+                     std::uint64_t demand_bytes) const;
+  // 尝试设备分配:预算不满足时先回收设备空闲保留再判;仍不可容纳 →
+  // 返回空句柄(调用方降级 Host;可完成路径由 Host 预约保证)。
+  BufferHandle try_allocate_device(std::uint64_t len, int device_id,
+                                   std::uint64_t user_budget_mb);
+  // 设备指针访问(仅 Device 槽;Host 槽抛错)。
+  const void* device_read(const BufferHandle& handle) const;
+  void* device_write(const BufferHandle& handle, std::uint64_t len);
+  // 设备层降级 Host 的次数(池统计;try_allocate_device 无路径时递增)。
+  std::uint64_t device_spill_count() const noexcept { return device_spills_; }
+
+  // ---- 降级(受控 Host 后备) ----
+  // 单块 D→H(拷贝经设备分配器,安全点调用):Device 驻留块的宿主侧
+  // 取回语义(线格式发送前/测试读取)。块已在 Host 时为 no-op;返回
+  // 降级后的 Host 句柄是否有效。
+  bool demote_block(std::uint64_t set_id, BlockId id);
+  // 设备压力下把已发布的 Device 驻留块逐个 D→H(发布序先入先降,
+  // v1 确定性序)。返回实际腾出的设备容量字节数。
+  std::uint64_t demote_device_blocks(std::uint64_t set_id, std::uint64_t leave_bytes);
 
   // ---- Host 访问(仅 Host 槽;Device 槽抛错——设备数据只经设备侧接口移动) ----
   const std::byte* host_read(const BufferHandle& handle, std::uint64_t len) const;
@@ -88,11 +121,21 @@ class MemoryManager {
   std::uint64_t peak_transient(std::uint64_t set_id) const;
 
   // 空闲容量回收:归还池空闲保留(仅未租出槽),返回回收字节数。
-  std::uint64_t reclaim_idle();
+  // device=true 时连同设备层空闲槽(经分配器释放;安全点调用)。
+  std::uint64_t reclaim_idle(bool device = true);
 
-  // ②:设备分配器挂载(按 device_id 隔离);①仅接口占位。
+  // ②:设备分配器挂载(按 device_id 隔离)。
   void attach_device_allocator(int device_id, std::unique_ptr<DeviceAllocator> allocator);
   DeviceAllocator* device_allocator(int device_id) const;
+  bool has_device_allocator(int device_id) const;
+
+  // 外部设备资源登记(查询上下文等工作集/暂存;非池槽):按 key 覆盖
+  // 记账,计入会话设备占用;析构方负责清零。
+  void note_external_device_usage(int device_id, const std::string& key,
+                                  std::uint64_t bytes);
+  // Host 查询缓存登记(同口径,计入 Host 侧占用)。
+  void note_external_host_usage(const std::string& key, std::uint64_t bytes);
+  std::uint64_t external_host_bytes() const;
 
   // 容量取整(公开供测试断言有界性):浪费上界 = min(cap-1, 4095)。
   static std::uint64_t round_capacity(std::uint64_t len);
@@ -116,17 +159,28 @@ class MemoryManager {
     std::map<BlockId, compression::CompressedBlock> blocks;  // 唯一权威块表
     std::uint64_t payload_bytes = 0;
     std::uint64_t peak_transient_bytes = 0;
+    // Device 驻留块的发布顺序(降级的确定性序:先入先降)。
+    std::vector<BlockId> device_publish_order;
   };
 
   Slot& leased_slot(const BufferHandle& handle) const;  // 校验索引/generation/在租
+  Slot* find_free_slot(std::multimap<std::uint64_t, Slot*>& free_list,
+                       std::uint64_t capacity, int device_id);
+  Slot& create_slot(MemoryTier tier, std::uint64_t capacity, int device_id);
+  std::uint64_t device_idle_bytes(int device_id) const;
+  std::uint64_t device_external_bytes(int device_id) const;
 
   std::map<std::uint64_t, Set> sets_;
   std::uint64_t next_auto_set_ = 0;  // 自动身份从 1 起(0 保留 = 空门面)
   std::vector<std::unique_ptr<Slot>> slots_;
   std::vector<std::uint32_t> free_slot_indices_;
   std::multimap<std::uint64_t, Slot*> host_free_;   // capacity → 空闲 Host 槽
-  std::multimap<std::uint64_t, Slot*> device_free_; // capacity → 空闲 Device 槽(②)
+  std::multimap<std::uint64_t, Slot*> device_free_; // capacity → 空闲 Device 槽
   std::map<int, std::unique_ptr<DeviceAllocator>> device_allocators_;
+  // 外部资源登记(查询上下文/查询缓存;非池槽)。
+  std::map<std::pair<int, std::string>, std::uint64_t> external_device_;
+  std::map<std::string, std::uint64_t> external_host_;
+  std::uint64_t device_spills_ = 0;
 };
 
 // ---- 便利构造与块级只读访问(测试/线格式/初始化共用) ----

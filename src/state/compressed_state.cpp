@@ -101,6 +101,18 @@ const compression::CompressedBlock& CompressedState::read_block(BlockId id) cons
   return *block;
 }
 
+const std::byte* CompressedState::host_materialize(BlockId id) const {
+  const compression::CompressedBlock& block = read_block(id);  // 归属/发布校验
+  if (block.payload.tier == MemoryTier::kDevice) {
+    memory::MemoryManager::instance().demote_block(set_, id);
+    return memory::MemoryManager::instance().host_read(
+        memory::MemoryManager::instance().find_block(set_, id)->payload,
+        block.meta.payload_len);
+  }
+  return memory::MemoryManager::instance().host_read(block.payload,
+                                                     block.meta.payload_len);
+}
+
 void CompressedState::replace_block(compression::CompressedBlock&& block) {
   if (!owns(block.id)) {
     throw_invalid("replace_block: block " + std::to_string(block.id) +

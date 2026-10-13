@@ -67,6 +67,11 @@ class CompressedState {
   // 读块:非本 rank 持有或未发布抛 std::invalid_argument。
   const compression::CompressedBlock& read_block(BlockId id) const;
 
+  // 宿主侧取回(测试/线格式发送前的读取语义):Device 驻留块先降级
+  // D→H(逻辑内容不变,仅驻留层变化),返回 Host 只读指针
+  //(长度 = meta.payload_len)。
+  const std::byte* host_materialize(BlockId id) const;
+
   // 发布/插入块(须 owns(id)):新记录安装为新条目或替换当前记录
   //(旧载荷租约随替换释放)。载荷须来自持久化完成的输出。
   void replace_block(compression::CompressedBlock&& block);

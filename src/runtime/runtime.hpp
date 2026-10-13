@@ -15,6 +15,8 @@
 #include "planner/execution_plan.hpp"
 #include "state/compressed_state.hpp"
 
+#include <vector>
+
 namespace compqsim {
 
 // 逐块流式初始化(分布式):各 rank 只构造自己持有的块
@@ -54,6 +56,7 @@ StagePreparation prepare_stage(const Stage& stage, std::uint32_t block_qubits);
 std::vector<compression::CompressedBlock> execute_group(
     const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
     std::uint64_t group, const Options& options, ExecutionContext& context,
-    const std::vector<const compression::CompressedBlock*>& inputs);
+    const std::vector<const compression::CompressedBlock*>& inputs,
+    const std::vector<bool>* device_outputs = nullptr);
 
 }  // namespace compqsim

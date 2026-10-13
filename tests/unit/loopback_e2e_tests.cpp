@@ -13,23 +13,23 @@
 #include "communication/exchange.hpp"
 #include "communication/loopback_exchange.hpp"
 #include "compression/block_format.hpp"
+#include "memory/memory_manager.hpp"
 #include "state/compressed_state.hpp"
 
 namespace comm = compqsim::communication;
 namespace cf = compqsim::compression;
+namespace mem = compqsim::memory;
 using comm::LoopbackNetwork;
 using comm::OutboundBlocks;
 
 namespace {
 
 cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
-  cf::CompressedBlock block;
-  block.id = id;
-  block.meta.codec = cf::kCodecRaw;
-  block.meta.amplitude_count = len / 16;
-  block.meta.payload_len = len;
-  block.payload.assign(len, fill);
-  return block;
+  cf::BlockMeta meta;
+  meta.codec = cf::kCodecRaw;
+  meta.amplitude_count = len / 16;
+  meta.payload_len = len;
+  return mem::make_block(id, meta, fill, len);
 }
 
 // 模拟一个 Stage 的输入交换形态:num_blocks 块按 owner=id%R 分片,
@@ -115,7 +115,7 @@ TEST_CASE("loopback input exchange delivers exactly-once per executor", "[loopba
       for (const auto& block : blocks) {
         if (block.id == id) {
           found = true;
-          CHECK(block.payload.front() == std::byte{static_cast<std::uint8_t>(g)});
+          CHECK(mem::block_payload_read(block)[0] == std::byte{static_cast<std::uint8_t>(g)});
         }
       }
       CHECK(found);
@@ -275,7 +275,7 @@ TEST_CASE("singleton loopback round-trips through the wire format", "[loopback]"
   std::vector<cf::CompressedBlock> got = net.endpoint(0).begin(std::move(out)).complete();
   REQUIRE(got.size() == 1);
   CHECK(got[0].id == 42);
-  CHECK(got[0].payload.front() == std::byte{0x5A});
+  CHECK(mem::block_payload_read(got[0])[0] == std::byte{0x5A});
 }
 
 TEST_CASE("loopback begin snapshots payloads; caller storage is free after begin",
@@ -292,12 +292,14 @@ TEST_CASE("loopback begin snapshots payloads; caller storage is free after begin
 
   auto op0 = net.endpoint(0).begin(std::move(out));
   auto op1 = net.endpoint(1).begin({});
-  block.payload.assign(32, std::byte{0xD0});  // begin 后改写源载荷
+  // begin 后改写源载荷(池填充,模拟修改)。
+  std::byte* src = mem::MemoryManager::instance().host_write(block.payload, 32);
+  std::fill(src, src + 32, std::byte{0xD0});
 
   CHECK(op0.complete().empty());  // 端点 1 未发块 → 端点 0 收空
   std::vector<cf::CompressedBlock> got = op1.complete();
   REQUIRE(got.size() == 1);
   CHECK(got[0].id == 9);
-  REQUIRE(got[0].payload.size() == 32);
-  CHECK(got[0].payload.front() == std::byte{0x9});
+  REQUIRE(got[0].meta.payload_len == 32);
+  CHECK(mem::block_payload_read(got[0])[0] == std::byte{0x9});
 }

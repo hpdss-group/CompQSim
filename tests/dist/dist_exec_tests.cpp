@@ -134,7 +134,7 @@ TEST_CASE("alternate deterministic executor policy yields identical results", "[
   // 控制腿自报告跳过。传播侧证据由 simulate_spmd 契约构建的策略一致性
   // 检查承担(MIN==MAX)。
   if (w.size >= 2) {
-    const std::uint64_t groups = count_groups(p);
+    const std::uint64_t groups = expected_groups_total(circuit, options);
     const compqsim::WindowScheduler def(static_cast<int>(w.size),
                                         compqsim::ExecutorPolicy::kRoundRobin);
     const compqsim::WindowScheduler alt(static_cast<int>(w.size),

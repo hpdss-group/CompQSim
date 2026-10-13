@@ -24,7 +24,9 @@ int main(int argc, char** argv) {
 
   compqsim::Options options;
   options.validate();
-  auto result = compqsim::simulate(circuit, options);
+  // 结果生命周期不得跨 finalize_execution_session(公共契约)。
+  {
+    auto result = compqsim::simulate(circuit, options);
 
   if (info.rank == 0) {
     std::printf("ghz state: |0000> = %.6f |1111> = %.6f (norm %.6f)\n",
@@ -32,6 +34,7 @@ int main(int argc, char** argv) {
     // GHZ 的 ZZ 串期望 = 1(两支路同号)。
     std::printf("<Z0Z1> = %.6f  <Z0Z3> = %.6f\n",
                 result.z_expectation({0, 1}), result.z_expectation({0, 3}));
+  }  // result 析构(先于 finalize)
   }
   compqsim::finalize_execution_session();
   return 0;

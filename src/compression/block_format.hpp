@@ -16,8 +16,8 @@
 #include <cstdint>
 #include <string>
 #include <variant>
-#include <vector>
 
+#include "core/buffer_handle.hpp"
 #include "core/layout.hpp"
 
 namespace compqsim {
@@ -49,12 +49,26 @@ struct BlockMeta {
   CodecParams params = RawParams{};
 };
 
-// 编码块 = 逻辑块身份 + 块元数据 + 编码载荷。
+// 编码块 = 逻辑块身份 + 块元数据 + 载荷租约。
 // BlockId 是量子态的逻辑身份(驻留与搬运独立于身份,核心约定之二)。
+// payload 是 MemoryManager 槽位的持有型句柄:块对象存活期间租约保持,
+// 析构即归还(RAII);move-only —— 每份资源始终有明确持有者。载荷字节
+// 只经 memory 层访问接口读写(Host 槽);BlockMeta.payload_len 是有效
+// 编码长度的唯一来源,BufferHandle.capacity 是实际保留容量。
 struct CompressedBlock {
   BlockId id = 0;
   BlockMeta meta;
-  std::vector<std::byte> payload;
+  BufferHandle payload;
+
+  CompressedBlock() = default;
+  CompressedBlock(CompressedBlock&& other) noexcept;
+  CompressedBlock& operator=(CompressedBlock&& other) noexcept;
+  ~CompressedBlock();
+  CompressedBlock(const CompressedBlock&) = delete;
+  CompressedBlock& operator=(const CompressedBlock&) = delete;
+
+  // 显式释放租约并置空(析构同效)。
+  void reset() noexcept;
 };
 
 // 请求参数的规范化构造(Options → CodecParams;非法组合抛 invalid_argument)。

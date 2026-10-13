@@ -1,0 +1,31 @@
+// BufferHandle:编码载荷缓冲的本地分配身份(HIP-free;不拥有资源)。
+//
+// 核心约定:句柄是"分配身份"而非资源——MemoryManager 拥有全部物理缓冲;
+// 持久块表项与操作(交换/组计算)持有租约。槽位每次租出/归还都会推进
+// generation,陈旧句柄(旧 generation)经 MemoryManager 访问被拒,防止
+// 误读复用后的缓冲(这是缓冲安全,不是每块数据版本)。
+// Host/Device 访问接口分离:只有 Host 槽能取得可解引用指针,Device 数据
+// 只经设备侧接口(上传/persist/拷贝)移动,不暴露统一裸地址。
+#pragma once
+
+#include <cstdint>
+
+namespace compqsim {
+
+enum class MemoryTier : std::uint8_t {
+  kHost = 0,
+  kDevice = 1,
+};
+
+struct BufferHandle {
+  std::uint32_t slot = 0;         // MemoryManager 槽位索引(0 合法;索引稳定性由管理器保证)
+  std::uint64_t generation = 0;   // 分配身份:0 = 空句柄;非 0 为租约凭证
+  std::uint64_t capacity = 0;     // 实际保留容量(字节,有界取整后)
+  MemoryTier tier = MemoryTier::kHost;
+
+  bool null() const noexcept { return generation == 0; }
+};
+
+inline constexpr BufferHandle kNullBuffer{};
+
+}  // namespace compqsim

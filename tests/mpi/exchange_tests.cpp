@@ -12,6 +12,7 @@
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
 #include "compression/block_format.hpp"
+#include "memory/memory_manager.hpp"
 
 namespace comm = compqsim::communication;
 using comm::BlockExchange;
@@ -20,16 +21,15 @@ using comm::ExchangeOperation;
 using comm::MpiBlockExchange;
 using comm::OutboundBlocks;
 namespace cf = compqsim::compression;
+namespace mem = compqsim::memory;
 
 namespace {
 
 cf::CompressedBlock make_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
-  cf::CompressedBlock block;
-  block.id = id;
-  block.meta.amplitude_count = 4;
-  block.meta.payload_len = len;
-  block.payload.assign(len, fill);
-  return block;
+  cf::BlockMeta meta;
+  meta.amplitude_count = 4;
+  meta.payload_len = len;
+  return mem::make_block(id, meta, fill, len);
 }
 
 // 发送意图的块存储:deque 保证跨 push 的指针稳定(发送意图持非拥有
@@ -68,9 +68,9 @@ TEST_CASE("all-to-all exchange preserves ids and payloads", "[mpi][exchange]") {
   for (int src = 0; src < R; ++src) {
     const cf::CompressedBlock& block = received[static_cast<std::size_t>(src)];
     CHECK(block.id == static_cast<std::uint64_t>(src) * R + me);
-    REQUIRE(!block.payload.empty());
-    CHECK(block.payload.front() == std::byte{static_cast<std::uint8_t>(src)});
-    CHECK(block.payload.size() == 64);
+    REQUIRE(block.meta.payload_len != 0);
+    CHECK(mem::block_payload_read(block)[0] == std::byte{static_cast<std::uint8_t>(src)});
+    CHECK(block.meta.payload_len == 64);
   }
 }
 
@@ -95,7 +95,7 @@ TEST_CASE("aggregation splits by blocks-per-message and keeps order", "[mpi][exc
   REQUIRE(received.size() == 5);
   for (std::size_t i = 0; i < received.size(); ++i) {
     CHECK(received[i].id == 100 + i);
-    CHECK(received[i].payload.front() ==
+    CHECK(mem::block_payload_read(received[i])[0] ==
           std::byte{static_cast<std::uint8_t>(i)});
   }
 }
@@ -117,7 +117,7 @@ TEST_CASE("empty and self-only submissions complete", "[mpi][exchange]") {
       std::vector<cf::CompressedBlock> received = ex.begin(std::move(outbound)).complete();
       REQUIRE(received.size() == 1);
       CHECK(received[0].id == 7);
-      CHECK(received[0].payload.front() == std::byte{0x5A});
+      CHECK(mem::block_payload_read(received[0])[0] == std::byte{0x5A});
     }
   }
 }
@@ -168,15 +168,17 @@ TEST_CASE("begin snapshots outbound blocks; caller storage is free after begin",
   outbound.push_back(std::move(out));
 
   ExchangeOperation op = ex.begin(std::move(outbound));
-  block.payload.assign(64, std::byte{0xEE});  // begin 后改写源载荷
-  block.meta.payload_len = 0;                 // 及元数据
+  // begin 后改写源载荷(池填充)及元数据。
+  std::byte* src = mem::MemoryManager::instance().host_write(block.payload, 64);
+  std::fill(src, src + 64, std::byte{0xEE});
+  block.meta.payload_len = 0;
   std::vector<cf::CompressedBlock> received = op.complete();
 
   REQUIRE(received.size() == 1);
   CHECK(received[0].id == 11);
   CHECK(received[0].meta.payload_len == 64);
-  REQUIRE(received[0].payload.size() == 64);
-  CHECK(received[0].payload.front() == std::byte{0x11});
+  REQUIRE(received[0].meta.payload_len == 64);
+  CHECK(mem::block_payload_read(received[0])[0] == std::byte{0x11});
 }
 
 // 契约负例:接收预算与消息超界的检查(及就绪确认协同失败)

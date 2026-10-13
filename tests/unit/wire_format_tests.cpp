@@ -8,36 +8,34 @@
 
 #include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
+#include "memory/memory_manager.hpp"
 
 namespace comm = compqsim::communication;
 namespace cf = compqsim::compression;
+namespace mem = compqsim::memory;
 using comm::MessageType;
 
 namespace {
 
 cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
-  cf::CompressedBlock block;
-  block.id = id;
-  block.meta.codec = cf::kCodecRaw;
-  block.meta.amplitude_count = len / 16;
-  block.meta.payload_len = len;
-  block.payload.assign(len, fill);
-  return block;
+  cf::BlockMeta meta;
+  meta.codec = cf::kCodecRaw;
+  meta.amplitude_count = len / 16;
+  meta.payload_len = len;
+  return mem::make_block(id, meta, fill, len);
 }
 
 cf::CompressedBlock hipsz_block(std::uint64_t id, double eb, std::uint32_t len) {
-  cf::CompressedBlock block;
-  block.id = id;
-  block.meta.codec = cf::kCodecHipSZ;
-  block.meta.amplitude_count = 4;
-  block.meta.payload_len = len;
+  cf::BlockMeta meta;
+  meta.codec = cf::kCodecHipSZ;
+  meta.amplitude_count = 4;
+  meta.payload_len = len;
   cf::HipSZParams params;
   params.mode = 0;
   params.error_bound = eb;
   params.component_layout = 0;
-  block.meta.params = params;
-  block.payload.assign(len, std::byte{0x7});
-  return block;
+  meta.params = params;
+  return mem::make_block(id, meta, std::byte{0x7}, len);
 }
 
 // 指针视图(存储由调用点持有;encode/pack 仅在调用内解引用)。
@@ -103,8 +101,7 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   CHECK(decoded[0].id == 0);
   CHECK(decoded[0].meta.codec == "raw");
   CHECK(decoded[0].meta.payload_len == 64);
-  CHECK(decoded[0].payload.front() == std::byte{0xA});
-  CHECK(decoded[0].payload.size() == 64);
+  CHECK(mem::block_payload_read(decoded[0])[0] == std::byte{0xA});
 
   CHECK(decoded[1].id == 7);
   CHECK(decoded[1].meta.codec == "hipsz");
@@ -114,14 +111,16 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   CHECK(hp->mode == 0);
 
   CHECK(decoded[2].id == 0xFFFFFFFFFFFFFFFFULL);
-  CHECK(decoded[2].payload.back() == std::byte{0xB});
+  CHECK(mem::block_payload_read(decoded[2])[decoded[2].meta.payload_len - 1] ==
+        std::byte{0xB});
 
   // 空集合:不产生消息。
   CHECK(comm::encode_message(MessageType::kBlockBatch, {}).empty());
 }
 
 TEST_CASE("malformed messages are rejected", "[wire]") {
-  const std::vector<cf::CompressedBlock> blocks = {raw_block(3, std::byte{1}, 32)};
+  std::vector<cf::CompressedBlock> blocks;
+  blocks.push_back(raw_block(3, std::byte{1}, 32));
   std::vector<std::byte> bytes =
       comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
   REQUIRE(bytes.size() == 13 + 19 + 32);

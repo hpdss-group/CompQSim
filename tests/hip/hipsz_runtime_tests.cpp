@@ -16,6 +16,7 @@
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
 #include "communication/wire_format.hpp"
+#include "memory/memory_manager.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
@@ -219,7 +220,9 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
   const compqsim::compression::CompressedBlock& block3 = state.read_block(3);
   REQUIRE(block3.meta.codec == compqsim::compression::kCodecHipSZ);
   auto query_ctx = compqsim::create_query_context(options, layout);
-  query_ctx->upload_block(0, block3.meta, block3.payload.data(), block3.payload.size());
+  query_ctx->upload_block(0, block3.meta,
+                          compqsim::memory::block_payload_read(block3),
+                          block3.meta.payload_len);
   query_ctx->decode_block(0, block3.meta);
   std::vector<std::byte> decoded(static_cast<std::size_t>(layout.block_bytes()));
   query_ctx->read_workspace(decoded.data(), layout.block_bytes());
@@ -233,7 +236,11 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
   raw_block.meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
   raw_block.meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
   raw_block.meta.params = compqsim::compression::RawParams{};
-  raw_block.payload = decoded;
+  raw_block.payload = compqsim::memory::MemoryManager::instance().allocate_payload(
+      raw_block.meta.payload_len);
+  std::memcpy(compqsim::memory::MemoryManager::instance().host_write(
+                  raw_block.payload, raw_block.meta.payload_len),
+              decoded.data(), decoded.size());
   state.replace_block(std::move(raw_block));
 
   // 混合状态查询:块 3 走 Raw 路径,其余走 hipSZ;与参考态在误差预算内。
@@ -264,4 +271,33 @@ TEST_CASE("hipsz result queries use lazy device decode and stay correct", "[runt
   }
   CHECK(l2_error(got, want) <= sum_eb * std::sqrt(2.0 * 1024.0) + kBoundFp);
   CHECK(std::abs(result.z_expectation({0}) - 0.0) < 1e-3);  // H(0) 后 ⟨Z⟩≈0
+}
+
+TEST_CASE("hipsz shrunken windows leave published outputs byte-identical",
+          "[runtime][hipsz]") {
+  // ①输出独立性回归,hipSZ 腿:预算强制缩窗与不限窗产出逐字节一致
+  //(编码按块独立且确定,窗口划分不得改变已发布载荷;池槽复用不覆盖)。
+  const Circuit circuit = CircuitBuilder(12)
+                              .h(0)
+                              .cnot(0, 11)
+                              .t(5)
+                              .cnot(3, 11)
+                              .h(11)
+                              .cnot(1, 10)
+                              .rz(0.4, 7)
+                              .build();
+  const Options wide = hipsz_options(8, 10, 1e-6);  // 16 块,4 组
+  Options narrow = wide;
+  narrow.window_host_budget_mb = 1;  // 强制缩窗(raw 回退上界主导足印)
+
+  const DistRun a = run_dist(circuit, wide);
+  const DistRun b = run_dist(circuit, narrow);
+  REQUIRE(a.state.layout().num_blocks() == 16);
+  for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
+    REQUIRE(a.state.read_block(id).meta.payload_len ==
+            b.state.read_block(id).meta.payload_len);
+    CHECK(std::memcmp(compqsim::memory::block_payload_read(a.state.read_block(id)),
+                      compqsim::memory::block_payload_read(b.state.read_block(id)),
+                      a.state.read_block(id).meta.payload_len) == 0);
+  }
 }

@@ -168,6 +168,10 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       }
     }
 
+    // 结果身份提前分配:通过集体前置守卫后、创建状态存储集合前
+    //(存储集合以 run_id 划分);失败运行消耗身份,不回收重用。
+    const std::uint64_t run_id = communication::allocate_run_id();
+
     // context 创建:设备资源失败可能只发生在一个 rank(执行类)。
     // 契约构建经 AND 协调后一致报错;正式构建本地失败即时进入 Abort
     //(不假设其余 rank 同点失败;它们由 MPI_Abort 终止)。
@@ -190,7 +194,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 
     // 分片状态与初始化(各 owner 本地构造 |0..0> 对应块,零通信)。持久
     // host 预算按本 rank 分片量判定(不保证全体一致)→ 失败走 Abort。
-    CompressedState state(execution_plan.layout, info.rank, R);
+    CompressedState state(execution_plan.layout, info.rank, R, run_id);
     initialize_state(state, effective, *context);
     check_host_budget(state, effective, 0, 0);
 
@@ -218,8 +222,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       reduce_global_stats(merged);
     }
 
-    // 结果身份:会话内随每次集体 simulate 集体递增(分配本身无通信)。
-    const std::uint64_t run_id = communication::allocate_run_id();
+    // 结果身份已在前置守卫后分配(run_id,见上);存储集合随 state 创建。
     return make_simulation_result(std::move(state), circuit.global_phase, merged,
                                   effective, run_id);
   } catch (const UniformConfigError&) {

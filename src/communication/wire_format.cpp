@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "build_config.hpp"
+#include "memory/memory_manager.hpp"
 
 namespace compqsim {
 namespace communication {
@@ -97,7 +98,9 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
   } else {
     throw_wire("block codec \"" + block.meta.codec + "\" has no wire encoding");
   }
-  out.insert(out.end(), block.payload.begin(), block.payload.end());
+  // 载荷字节经 memory 层 Host 访问接口读取(校验租约有效性)。
+  const std::byte* payload = memory::block_payload_read(block);
+  out.insert(out.end(), payload, payload + block.meta.payload_len);
 }
 
 }  // namespace
@@ -241,7 +244,13 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
       block.meta.params = params;
     }
     r.need(block.meta.payload_len);
-    block.payload.assign(data + r.pos, data + r.pos + block.meta.payload_len);
+    // 接收块 = 操作输入:按实际长度池分配(不因身份立即安装进任何块表;
+    // 持久化发布由 Runtime 显式进行)。
+    block.payload = memory::MemoryManager::instance().allocate_payload(
+        block.meta.payload_len);
+    std::memcpy(memory::MemoryManager::instance().host_write(
+                    block.payload, block.meta.payload_len),
+                data + r.pos, block.meta.payload_len);
     r.pos += block.meta.payload_len;
     blocks.push_back(std::move(block));
   }

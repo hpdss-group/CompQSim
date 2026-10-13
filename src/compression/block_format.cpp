@@ -2,6 +2,9 @@
 
 #include <stdexcept>
 #include <string>
+#include <utility>
+
+#include "memory/memory_manager.hpp"
 
 namespace compqsim {
 namespace compression {
@@ -12,6 +15,33 @@ namespace {
 }
 
 }  // namespace
+
+CompressedBlock::CompressedBlock(CompressedBlock&& other) noexcept
+    : id(other.id), meta(std::move(other.meta)), payload(other.payload) {
+  other.payload = kNullBuffer;
+  other.id = 0;
+}
+
+CompressedBlock& CompressedBlock::operator=(CompressedBlock&& other) noexcept {
+  if (this != &other) {
+    reset();
+    id = other.id;
+    meta = std::move(other.meta);
+    payload = other.payload;
+    other.payload = kNullBuffer;
+    other.id = 0;
+  }
+  return *this;
+}
+
+CompressedBlock::~CompressedBlock() { reset(); }
+
+void CompressedBlock::reset() noexcept {
+  if (!payload.null()) {
+    memory::MemoryManager::instance().release_payload(payload);
+  }
+  payload = kNullBuffer;
+}
 
 CodecParams make_requested_params(const std::string& codec, double abs_error_bound) {
   if (codec == kCodecRaw) {

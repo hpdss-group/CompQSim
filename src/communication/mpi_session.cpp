@@ -8,7 +8,9 @@
 
 #include <mpi.h>
 
+#include "build_config.hpp"
 #include "communication/mpi_internal.hpp"
+#include "memory/memory_manager.hpp"
 
 namespace compqsim {
 namespace {
@@ -194,6 +196,15 @@ void finalize_execution_session() {
     throw_invalid("finalize_execution_session: " +
                   std::to_string(st.open_exchange_rounds) +
                   " exchange round(s) still open (complete them before finalizing)");
+  }
+  // 存储集合生命周期契约(仅契约构建):结果对象不得跨 finalize 存活
+  //(公共契约既有要求);集合残留 = 调用误用,本地抛出,不动会话资源。
+  if constexpr (kContractChecks) {
+    if (!memory::MemoryManager::instance().sets_empty()) {
+      throw_invalid(
+          "finalize_execution_session: storage set(s) still alive (results must be "
+          "destroyed before finalizing the session)");
+    }
   }
   // 清理本库资源(借用与拥有同);仅拥有模式调用 MPI_Finalize。
   if (st.local_comm != MPI_COMM_NULL) {

@@ -26,6 +26,7 @@
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
 #include "communication/wire_format.hpp"
+#include "memory/memory_manager.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "core/layout.hpp"
@@ -58,8 +59,8 @@ std::vector<C> state_to_vector(const compqsim::CompressedState& state) {
   for (compqsim::BlockId id = 0; id < layout.num_blocks(); ++id) {
     const auto& block = state.read_block(id);
     REQUIRE(block.meta.codec == "raw");
-    std::memcpy(out.data() + id * layout.block_amplitudes(), block.payload.data(),
-                layout.block_bytes());
+    std::memcpy(out.data() + id * layout.block_amplitudes(),
+                compqsim::memory::block_payload_read(block), layout.block_bytes());
   }
   return out;
 }
@@ -201,7 +202,112 @@ TEST_CASE("blocked raw execution is deterministic", "[runtime][raw]") {
   const BlockedRun a = run_blocked(circuit, options);
   const BlockedRun b = run_blocked(circuit, options);
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
-    CHECK(a.state.read_block(id).payload == b.state.read_block(id).payload);
+    CHECK(std::memcmp(compqsim::memory::block_payload_read(a.state.read_block(id)),
+                      compqsim::memory::block_payload_read(b.state.read_block(id)),
+                      a.state.read_block(id).meta.payload_len) == 0);
+  }
+}
+
+TEST_CASE("published outputs survive subsequent group encodes", "[runtime][raw]") {
+  // 输出独立性回归(阶段①核心验收):同一执行槽位连续执行两组,第一组
+  // 已持久化载荷在第二组编码/持久化后逐字节不变 —— 显式编码结果 +
+  // 按实际长度独立分配的池缓冲,使持久输出不被临时编码缓冲复用波及。
+  const Circuit circuit = CircuitBuilder(4).h(0).cnot(0, 2).t(1).swap(1, 3).build();
+  const Options options = make_options(2, 3);
+  const ExecutionPlan p = plan(circuit, options);
+  auto context = compqsim::create_execution_context(options, p);
+  compqsim::CompressedState state(p.layout, 0, 1);
+  initialize_state(state, options, *context);
+
+  REQUIRE(!p.stages.empty());
+  const compqsim::Stage& stage = p.stages.front();
+  compqsim::BlockGroupIterator it(p.layout, stage.inner);
+  REQUIRE(it.group_count() >= 2);
+  const compqsim::StagePreparation prep =
+      compqsim::prepare_stage(stage, p.layout.block_qubits);
+
+  const auto run_group = [&](std::uint64_t g) {
+    std::vector<const compqsim::compression::CompressedBlock*> inputs;
+    for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
+      inputs.push_back(&state.read_block(it.block_id(g, r)));
+    }
+    return compqsim::execute_group(stage, prep, it, g, options, *context, inputs);
+  };
+
+  std::vector<compqsim::compression::CompressedBlock> first = run_group(0);
+  // 快照第一组载荷字节(独立副本,不经池)。
+  std::vector<std::vector<std::byte>> snapshot;
+  for (const auto& block : first) {
+    const std::byte* data = compqsim::memory::block_payload_read(block);
+    snapshot.emplace_back(data, data + block.meta.payload_len);
+  }
+  const std::vector<compqsim::compression::CompressedBlock> second = run_group(1);
+  REQUIRE(first.size() == snapshot.size());
+  REQUIRE(second.size() == first.size());
+  for (std::size_t i = 0; i < first.size(); ++i) {
+    const std::byte* data = compqsim::memory::block_payload_read(first[i]);
+    CHECK(std::equal(data, data + first[i].meta.payload_len, snapshot[i].begin()));
+  }
+}
+
+TEST_CASE("window admission path leaves outputs byte-identical", "[runtime][raw]") {
+  // budget==0(跳过足迹/准入)与足额有限预算(走 footprint + Allreduce
+  // 准入路径)产出逐字节一致;编码轮次(逐轮约定误差界)一致。
+  const Circuit circuit = CircuitBuilder(5).h(0).cnot(0, 3).t(2).swap(1, 4).rx(0.5, 3).build();
+  Options unbudgeted = make_options(2, 4);
+  Options budgeted = unbudgeted;
+  budgeted.window_host_budget_mb = 64;  // 足额:不缩窗,仅启用准入路径
+
+  const BlockedRun a = run_blocked(circuit, unbudgeted);
+  const BlockedRun b = run_blocked(circuit, budgeted);
+  REQUIRE(a.state.layout().num_blocks() == b.state.layout().num_blocks());
+  for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
+    REQUIRE(a.state.read_block(id).meta.payload_len ==
+            b.state.read_block(id).meta.payload_len);
+    CHECK(std::memcmp(compqsim::memory::block_payload_read(a.state.read_block(id)),
+                      compqsim::memory::block_payload_read(b.state.read_block(id)),
+                      a.state.read_block(id).meta.payload_len) == 0);
+  }
+  const auto& rounds_a = a.context->stats().encode_round_error_bounds;
+  const auto& rounds_b = b.context->stats().encode_round_error_bounds;
+  REQUIRE(rounds_a.size() == rounds_b.size());
+  for (std::size_t i = 0; i < rounds_a.size(); ++i) {
+    CHECK(rounds_a[i] == rounds_b[i]);
+  }
+}
+
+TEST_CASE("shrunken windows leave published outputs byte-identical", "[runtime][raw]") {
+  // 预算强制缩窗(b=8:单组足印 ≈ 512 KiB,1 MiB 预算 → 每窗 1 组、
+  // 多窗口)与不限窗产出逐字节一致 —— 已发布块的载荷独立于后续窗口的
+  // 编码/持久化(池槽复用不覆盖;①输出独立性回归,raw 腿)。
+  const Circuit circuit = CircuitBuilder(12)
+                              .h(0)
+                              .cnot(0, 11)
+                              .t(5)
+                              .cnot(3, 11)
+                              .h(11)
+                              .cnot(1, 10)
+                              .rz(0.4, 7)
+                              .build();
+  Options wide = make_options(8, 10);  // 16 块,4 组
+  Options narrow = wide;
+  narrow.window_host_budget_mb = 1;  // 强制缩窗
+
+  const BlockedRun a = run_blocked(circuit, wide);
+  const BlockedRun b = run_blocked(circuit, narrow);
+  REQUIRE(a.state.layout().num_blocks() == 16);
+  for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
+    REQUIRE(a.state.read_block(id).meta.payload_len ==
+            b.state.read_block(id).meta.payload_len);
+    CHECK(std::memcmp(compqsim::memory::block_payload_read(a.state.read_block(id)),
+                      compqsim::memory::block_payload_read(b.state.read_block(id)),
+                      a.state.read_block(id).meta.payload_len) == 0);
+  }
+  const auto& rounds_a = a.context->stats().encode_round_error_bounds;
+  const auto& rounds_b = b.context->stats().encode_round_error_bounds;
+  REQUIRE(rounds_a.size() == rounds_b.size());
+  for (std::size_t i = 0; i < rounds_a.size(); ++i) {
+    CHECK(rounds_a[i] == rounds_b[i]);
   }
 }
 
@@ -264,7 +370,9 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
       }(),
       std::invalid_argument);
   for (compqsim::BlockId id = 0; id < state.layout().num_blocks(); ++id) {
-    CHECK(state.read_block(id).payload == baseline.read_block(id).payload);
+    CHECK(std::memcmp(compqsim::memory::block_payload_read(state.read_block(id)),
+                      compqsim::memory::block_payload_read(baseline.read_block(id)),
+                      state.read_block(id).meta.payload_len) == 0);
   }
 }
 

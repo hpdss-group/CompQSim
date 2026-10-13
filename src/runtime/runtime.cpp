@@ -11,6 +11,7 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
+#include "memory/memory_manager.hpp"
 #include "planner/plan_validation.hpp"
 #include "profile_clock.hpp"
 
@@ -23,23 +24,36 @@ namespace {
 
 }  // namespace
 
-// Host 预算 = 持久载荷 + 每块元数据开销 + 当前组新旧载荷共存。
-// host_memory_budget_mb == 0 时不检查,仅统计峰值。
+// Host 预算 = 持久保留(在用)+ 池空闲保留 + 待提交载荷 + 每块元数据开销;
+// 超限时先回收池空闲保留(空闲容量可回收)再复查。
+// host_memory_budget_mb == 0 时不检查。口径(阶段②定稿):本 rank 持久
+// 载荷与池保留总量;触发点不变(init + 每提交安全点),失败仍归执行类 Abort。
 void check_host_budget(const CompressedState& state, const Options& options,
                        std::uint64_t pending_bytes, std::uint64_t block_count) {
   if (options.host_memory_budget_mb == 0) {
     return;
   }
+  auto& manager = memory::MemoryManager::instance();
   const StorageStats storage = state.storage_statistics();
   const std::uint64_t meta_overhead =
       (storage.block_count + block_count) * sizeof(compression::BlockMeta);
-  const std::uint64_t required =
-      storage.payload_bytes + pending_bytes + meta_overhead;
+  const auto total_required = [&] {
+    const memory::Accounting host = manager.global_accounting(MemoryTier::kHost);
+    return host.reserved_in_use + host.reserved_idle_retained + pending_bytes +
+           meta_overhead;
+  };
   const std::uint64_t budget = options.host_memory_budget_mb << 20;
-  if (required > budget) {
+  if (total_required() <= budget) {
+    return;
+  }
+  // 超限:回收池空闲保留后复查(回收不改在用量)。
+  manager.reclaim_idle();
+  if (total_required() > budget) {
+    const memory::Accounting host = manager.global_accounting(MemoryTier::kHost);
     throw_invalid("host memory budget exceeded: required " +
-                  std::to_string(required >> 20) + " MiB (payload " +
-                  std::to_string(storage.payload_bytes >> 20) + " + pending " +
+                  std::to_string(total_required() >> 20) + " MiB (in-use " +
+                  std::to_string(host.reserved_in_use >> 20) + " + idle " +
+                  std::to_string(host.reserved_idle_retained >> 20) + " + pending " +
                   std::to_string(pending_bytes >> 20) + " + meta), budget " +
                   std::to_string(budget >> 20) + " MiB");
   }
@@ -68,23 +82,20 @@ void initialize_state(CompressedState& state, const Options& options,
     }
 
     if (identity_host_path) {
-      // Raw 恒等编码:零设备操作,Host 直接构造载荷字节。
+      // Raw 恒等编码:零设备操作,Host 直接构造载荷字节(池分配)。
       compression::BlockMeta meta;
       meta.codec = compression::kCodecRaw;
       meta.format_version = compression::kFormatVersion;
       meta.amplitude_count = static_cast<std::uint32_t>(block_amps);
       meta.payload_len = static_cast<std::uint32_t>(block_amps * 16);
       meta.params = compression::RawParams{};
-      compression::CompressedBlock block;
-      block.id = id;
-      block.meta = meta;
-      block.payload.resize(meta.payload_len);
-      std::memcpy(block.payload.data(), amps.data(), meta.payload_len);
-      state.replace_block(std::move(block));
+      state.replace_block(
+          memory::make_block(id, meta, amps.data(), meta.payload_len));
       continue;
     }
 
-    // 有损编码:上传槽位 0(Raw 载荷即振幅字节)→ 设备编码 → 回传。
+    // 有损编码:上传槽位 0(Raw 载荷即振幅字节)→ 设备编码 → 显式结果
+    // → persist 到池缓冲(Raw 回退按 Raw 长度)。
     compression::BlockMeta raw_meta;
     raw_meta.codec = compression::kCodecRaw;
     raw_meta.format_version = compression::kFormatVersion;
@@ -94,20 +105,21 @@ void initialize_state(CompressedState& state, const Options& options,
     context.upload_block(0, raw_meta,
                          reinterpret_cast<const std::byte*>(amps.data()),
                          raw_meta.payload_len);
-    compression::BlockMeta meta;
-    std::uint64_t len = 0;
-    context.encode_block(0, layout.block_qubits, requested, meta, len);
-    compression::CompressedBlock block;
-    block.id = id;
-    block.meta = meta;
-    block.payload.resize(len);
-    context.download_block(0, layout.block_qubits, block.payload.data(), len);
-    context.synchronize();
-    if (meta.payload_len != len) {
+    const EncodedResult encoded =
+        context.encode_block(0, layout.block_qubits, requested);
+    if (encoded.meta.payload_len != encoded.length) {
       throw_invalid("initialization: encoded length mismatch");
     }
+    compression::CompressedBlock block;
+    block.id = id;
+    block.meta = encoded.meta;
+    block.payload = memory::MemoryManager::instance().allocate_payload(encoded.length);
+    context.persist(encoded, memory::MemoryManager::instance().host_write(
+                                 block.payload, encoded.length),
+                    encoded.length);
+    context.synchronize();
     if constexpr (kContractChecks || kProfiling) {
-      state.note_transient(len);  // 初始化期暂存峰值:仅契约/统计构建维护
+      state.note_transient(encoded.length);  // 初始化期暂存峰值:仅契约/统计构建维护
     }
     state.replace_block(std::move(block));
   }
@@ -172,7 +184,8 @@ std::vector<compression::CompressedBlock> execute_group(
   for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
     const compression::CompressedBlock& block = *inputs[static_cast<std::size_t>(rank)];
     ids[static_cast<std::size_t>(rank)] = block.id;
-    context.upload_block(rank, block.meta, block.payload.data(), block.payload.size());
+    context.upload_block(rank, block.meta, memory::block_payload_read(block),
+                         block.meta.payload_len);
     context.decode_block(rank, block.meta);
   }
 
@@ -209,28 +222,31 @@ std::vector<compression::CompressedBlock> execute_group(
     }
   }
 
-  // 编码 + 回传(长度完成 → 载荷完成),新载荷暂存;不写持久分片。
+  // 编码 + 持久化(长度完成 → 载荷完成),新载荷独立于临时编码缓冲;
+  // 不写持久分片。顺序约束:编码完成 → persist 完成 → 临时缓冲可复用。
   std::vector<compression::CompressedBlock> updated;
   updated.reserve(static_cast<std::size_t>(blocks_per_group));
   for (std::uint64_t rank = 0; rank < blocks_per_group; ++rank) {
-    compression::BlockMeta meta;
-    std::uint64_t len = 0;
-    context.encode_block(rank, b, requested, meta, len);
-    if (meta.payload_len != len) {
+    const EncodedResult encoded =
+        context.encode_block(rank, b, requested);
+    if (encoded.meta.payload_len != encoded.length) {
       throw_invalid("encode: metadata length mismatch");
     }
-    if (len > capacity_bound) {
-      throw_invalid("encode: payload length " + std::to_string(len) +
+    if (encoded.length > capacity_bound) {
+      throw_invalid("encode: payload length " + std::to_string(encoded.length) +
                     " exceeds capacity bound " + std::to_string(capacity_bound));
     }
-    if (meta.codec == compression::kCodecRaw && len != block_bytes) {
+    if (encoded.meta.codec == compression::kCodecRaw && encoded.length != block_bytes) {
       throw_invalid("encode: raw payload length must equal block bytes");
     }
     compression::CompressedBlock block;
     block.id = ids[static_cast<std::size_t>(rank)];
-    block.meta = meta;
-    block.payload.resize(len);
-    context.download_block(rank, b, block.payload.data(), len);
+    block.meta = encoded.meta;
+    // 按实际编码长度从池取持久缓冲(Raw 回退即 Raw 长度)。
+    block.payload = memory::MemoryManager::instance().allocate_payload(encoded.length);
+    context.persist(encoded, memory::MemoryManager::instance().host_write(
+                                 block.payload, encoded.length),
+                    encoded.length);
     updated.push_back(std::move(block));
   }
   context.synchronize();  // 载荷完成:设备缓冲可复用

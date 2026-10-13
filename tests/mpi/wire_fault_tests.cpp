@@ -18,6 +18,7 @@
 #include "communication/mpi_session.hpp"
 #include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
+#include "memory/memory_manager.hpp"
 
 namespace comm = compqsim::communication;
 namespace cf = compqsim::compression;
@@ -30,7 +31,7 @@ cf::CompressedBlock sample_block(std::uint64_t id) {
   block.meta.codec = cf::kCodecRaw;
   block.meta.amplitude_count = 4;
   block.meta.payload_len = 64;
-  block.payload.assign(64, std::byte{0x5A});
+  block = compqsim::memory::make_block(block.id, block.meta, std::byte{0x5A}, 64);
   return block;
 }
 

@@ -11,6 +11,7 @@
 #include <compqsim/execution_session.hpp>
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
+#include "memory/memory_manager.hpp"
 
 namespace {
 
@@ -54,7 +55,8 @@ int main(int argc, char** argv) {
   block.id = 100 + rank;
   block.meta.amplitude_count = 1;
   block.meta.payload_len = 16;
-  block.payload.assign(16, std::byte{static_cast<std::uint8_t>(0x40 + rank)});
+  block = compqsim::memory::make_block(
+      block.id, block.meta, std::byte{static_cast<std::uint8_t>(0x40 + rank)}, 16);
   out.blocks.push_back(&block);
   outbound.push_back(std::move(out));
   auto received = exchange.begin(std::move(outbound)).complete();
@@ -70,8 +72,9 @@ int main(int argc, char** argv) {
     ok = false;
   }
   if (received.size() != 1 || received[0].id != static_cast<std::uint64_t>(100 + peer) ||
-      received[0].payload.size() != 16 ||
-      received[0].payload.front() != std::byte{static_cast<std::uint8_t>(0x40 + peer)}) {
+      received[0].meta.payload_len != 16 ||
+      compqsim::memory::block_payload_read(received[0])[0] !=
+          std::byte{static_cast<std::uint8_t>(0x40 + peer)}) {
     std::fprintf(stderr, "[rank %d] library exchange payload corrupted\n", rank);
     ok = false;
   }

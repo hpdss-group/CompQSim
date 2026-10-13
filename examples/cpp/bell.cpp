@@ -21,9 +21,12 @@ int main(int argc, char** argv) {
   compqsim::Options options;  // defaults: raw codec, device auto
   options.validate();
 
-  auto result = compqsim::simulate(circuit, options);
+  // 结果生命周期不得跨 finalize_execution_session(公共契约):查询在
+  // 作用域内完成,result 先于会话关闭析构。
+  {
+    auto result = compqsim::simulate(circuit, options);
 
-  if (info.rank == 0) {
+    if (info.rank == 0) {
     std::printf("bell state: |00> = %.6f |11> = %.6f (norm %.6f)\n",
                 result.amplitude(0).real(), result.amplitude(3).real(), result.norm());
     std::printf("expectation |00|+|11| = %.6f %.6f\n", result.probability(0),
@@ -35,6 +38,7 @@ int main(int argc, char** argv) {
                   static_cast<unsigned long long>(stats.blocks_encoded));
     } else {
       std::printf("stats: not collected (requires COMPQSIM_ENABLE_PROFILING)\n");
+    }
     }
   }
   compqsim::finalize_execution_session();

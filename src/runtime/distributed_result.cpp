@@ -25,6 +25,7 @@
 #include "communication/mpi_session.hpp"
 #include "compqsim/execution_session.hpp"
 #include "core/layout.hpp"
+#include "memory/memory_manager.hpp"
 #include "runtime/fnv1a.hpp"
 #include "state/compressed_state.hpp"
 
@@ -90,10 +91,10 @@ std::vector<Amplitude> decode_block(const compression::CompressedBlock& block,
     std::vector<Amplitude> amps(block.meta.amplitude_count, Amplitude(0.0, 0.0));
     const std::uint64_t bytes =
         static_cast<std::uint64_t>(block.meta.amplitude_count) * 16;
-    if (block.payload.size() != bytes) {
+    if (block.meta.payload_len != bytes) {
       throw_invalid("raw block payload length mismatch");
     }
-    std::memcpy(amps.data(), block.payload.data(), bytes);
+    std::memcpy(amps.data(), memory::block_payload_read(block), bytes);
     return amps;
   }
   if (block.meta.codec != compression::kCodecHipSZ) {
@@ -103,8 +104,8 @@ std::vector<Amplitude> decode_block(const compression::CompressedBlock& block,
   if (!query_context) {
     query_context = create_query_context(options, layout);
   }
-  query_context->upload_block(0, block.meta, block.payload.data(),
-                              block.payload.size());
+  query_context->upload_block(0, block.meta, memory::block_payload_read(block),
+                              block.meta.payload_len);
   query_context->decode_block(0, block.meta);
   std::vector<Amplitude> amps(block.meta.amplitude_count, Amplitude(0.0, 0.0));
   query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()),

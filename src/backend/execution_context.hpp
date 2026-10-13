@@ -1,16 +1,17 @@
 // ExecutionContext:设备执行上下文的 HIP-free 契约(实现在 src/backend/hip,
-// HIP=OFF 时由 compqsim 内 stub 提供)。单槽位阶段的唯一资源所有者:
+// HIP=OFF 时由 compqsim 内 stub 提供)。单槽位阶段的执行资源所有者:
 // 设备置位、单 Stream、工作集缓冲、每块编码 IO 缓冲(按启用 Codec 需求;
-// Raw 恒等编解码零额外设备缓冲)、有界 pinned staging。
+// Raw 恒等编解码零额外设备缓冲)、有界 pinned staging。持久块存储不在
+// 本类型 —— MemoryManager 管理编码载荷的本地存储。
 //
 // 三段完成条件(资源生命周期契约,v1 在边界同步,不实现状态机):
 //   输入完成 = 本组全部旧载荷上传完毕(旧 Host 输入缓冲可释放);
 //   长度完成 = 本组全部新编码长度可读(Host 可按实际长度安排输出);
-//   载荷完成 = 本组全部新载荷回传完毕(可提交新块,设备输出缓冲可复用)。
+//   载荷完成 = 本组全部新载荷 persist 完毕(可提交新块,设备输出缓冲可复用)。
 //
 // 统一执行流程(编解码接口统一,具体设备操作不同;Raw = 恒等实现):
 //   Host 编码载荷 → H2D → 设备解码到 WorkingSet → 门执行 → 设备编码
-//   → 取得编码长度 → D2H 编码载荷 → 校验 → 提交。
+//   → 显式编码结果 → persist 到持久缓冲 → 校验 → 提交。
 #pragma once
 
 #include <cstddef>
@@ -25,6 +26,18 @@
 #include "planner/execution_plan.hpp"
 
 namespace compqsim {
+
+// 显式编码结果:encode_block 的产物。载荷来源(设备侧)保证存活至
+// persist 的最后一次读取完成;同一执行槽位至多一个未消费的临时编码
+// 结果(接口约束 —— persist 消费后来源方可复用)。①为同步语义;④扩展
+// 为带完成状态的推进单元。
+struct EncodedResult {
+  compression::BlockMeta meta;     // 实际元数据(最终 codec 与 payload_len)
+  std::uint64_t length = 0;        // 实际编码长度(== meta.payload_len)
+  std::uint64_t token = 0;         // 消费身份(上下文校验;防陈旧结果 persist)
+  std::uint64_t ws_rank = 0;       // 载荷来源:工作集槽位(Raw/回退)
+  bool from_encoded_io = false;    // 载荷来源:设备编码缓冲(hipSZ 成功路径)
+};
 
 class ExecutionContext {
  public:
@@ -45,18 +58,16 @@ class ExecutionContext {
                               std::uint32_t ws_qubits) = 0;
   // 整工作集一致标量乘(组间相对相位用;D4 条件模板使用)。
   virtual void scale_working_set(std::complex<double> factor) = 0;
-  // 设备编码:工作集槽位 rank → 编码输出,产出块元数据与实际长度。
+  // 设备编码:工作集槽位 rank → 临时编码输出,返回显式编码结果。
   // Raw:恒等(载荷即工作集字节);hipSZ:守护+压缩,越支持域或大于
   // raw 字节时落 Raw 回退并如实写回 meta(D3)。
-  virtual void encode_block(std::uint64_t rank, std::uint32_t block_qubits,
-                            const compression::CodecParams& requested,
-                            compression::BlockMeta& out_meta,
-                            std::uint64_t& out_len) = 0;
-  // 下载槽位 rank 的编码载荷(cap ≥ 该块编码容量上界)。必须紧跟同
-  // rank 的 encode_block 调用:下载源(工作集槽位 = raw 回退/恒等;
-  // 设备编码缓冲 = hipSZ)与实际长度由该次 encode 的产物决定。
-  virtual void download_block(std::uint64_t rank, std::uint32_t block_qubits,
-                              std::byte* payload, std::uint64_t cap) = 0;
+  virtual EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits,
+                                     const compression::CodecParams& requested) = 0;
+  // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;
+  // ①同步语义 —— 返回即字节就绪)。同一结果至多 persist 一次(重复或
+  // 陈旧结果抛 std::invalid_argument)。
+  virtual void persist(const EncodedResult& result, std::byte* dst,
+                       std::uint64_t cap) = 0;
   // 从工作集起始处读取字节(查询侧单块解码用)。
   virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
   // 等待全部已提交设备操作完成(载荷完成边界)。

@@ -70,5 +70,13 @@ expect_status "unsupported if exits 2" 2 "$cli" --qasm "$data/qasm/unsupported_i
   --check-circuit
 expect_in "if error carries location" ":7:1:" "$last_err"
 
+
+# --simulate 主路径:小电路进真实引擎,退出码 0 且输出范数行(此前
+# 只测了 --check-circuit/--dump-circuit 与报错路径)。
+expect_status "simulate bell exit 0" 0 "$cli" --qasm "$bell" --simulate --codec raw
+expect_in "simulate prints norm" "norm: 1.000000000000" "$last_out"
+expect_status "simulate hipsz exit 0" 0 "$cli" --qasm "$bell" --simulate --codec hipsz --abs-error-bound 1e-6
+expect_in "simulate hipsz norm" "norm: 1.000000000000" "$last_out"
+
 echo "cli_tests: $pass passed, $fail failed"
 [[ "$fail" -eq 0 ]]

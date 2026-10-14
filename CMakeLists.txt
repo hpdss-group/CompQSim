@@ -274,6 +274,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/layout_tests.cpp
     tests/unit/memory_pool_tests.cpp
     tests/unit/options_tests.cpp
+    tests/unit/plan_digest_tests.cpp
     tests/unit/planner_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp

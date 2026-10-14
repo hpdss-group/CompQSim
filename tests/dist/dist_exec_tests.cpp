@@ -274,6 +274,12 @@ TEST_CASE("collective queries agree with the reference", "[dist][query]") {
     z_ref += (parity ? -1.0 : 1.0) * std::norm(want[i]);
   }
   CHECK(std::abs(result.z_expectation({0, 3}) - z_ref) < 1e-9);
+#if COMPQSIM_PROFILING
+  // stats() root 本地读取契约(统计专项):读取经归约缓存本地返回,不触发
+  // 集体 —— 若退化为集体,本用例在 np>=2 下挂起/超时即失败。
+  const auto& st = result.stats();
+  CHECK(st.stages >= 1);
+#endif
 }
 
 TEST_CASE("amplitude fetch is bit-exact across np (owner decode + bcast)", "[dist][query]") {
@@ -398,6 +404,34 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
 #if COMPQSIM_PROFILING
   CHECK(result.stats().groups == expected_groups_total(circuit, options));
 #endif
+}
+
+TEST_CASE("result batch and z-expectation boundaries", "[dist][query]") {
+  // Result 查询边界(普通构建可见;越界/重复 z qubit 由实现抛
+  // std::invalid_argument,空批次为合法空结果)。
+  const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
+  Options options;
+  options.block_qubits = 2;
+  options.group_qubits = 4;
+  auto result = compqsim::simulate(circuit, options);
+
+  // 空批次:合法,返回空(不是错误)。
+  CHECK(result.amplitudes({}).empty());
+  // 重复索引:合法,返回与输入同序(含重复)。
+  const std::vector<C> dup = result.amplitudes({3, 0, 3});
+  REQUIRE(dup.size() == 3);
+  CHECK(dup[0] == dup[2]);
+  // 跨块批量(块 0 与块 3 混合)与逐点一致。
+  const C a0 = result.amplitude(0);
+  const C a3 = result.amplitude(3);
+  const std::vector<C> mixed = result.amplitudes({3, 0});
+  CHECK(mixed[1] == a0);
+  CHECK(mixed[0] == a3);
+
+  // z_expectation 边界:越界、重复;空串为合法(空 Z 串期望恒 1)。
+  REQUIRE_THROWS_AS(result.z_expectation({0, 6}), std::invalid_argument);
+  REQUIRE_THROWS_AS(result.z_expectation({2, 2}), std::invalid_argument);
+  CHECK(std::abs(result.z_expectation({}) - 1.0) < 1e-12);
 }
 
 // 契约负例:digest 校验仅存在于契约检查构建(Debug/显式开启),

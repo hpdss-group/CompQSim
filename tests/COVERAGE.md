@@ -46,6 +46,21 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 的全部桶，memset 为防御性冗余）——复用测试守护的是 ensure/规模回归与显性状态
 泄漏，非该 memset。
 
+## 补缺口(第 4 步落地)
+
+- plan_fingerprint 纯函数单测(unit/plan_digest_tests.cpp):同输入稳定;
+  语义字段变化必改指纹(电路内容/global_phase/codec+eb/布局);rank 本地
+  与性能参数(device_id/聚合阈值/窗口与 host 预算)必不改。不钉哈希常量,
+  不声称无碰撞。Debug MPI 计划不一致场景仍由契约构建的 MIN==MAX 校验承载。
+- CLI --simulate 主路径(cli_tests.sh):bell 电路 raw/hipsz 两腿,退出码 0
+  + 范数行(此前 CLI 只测解析与报错路径)。
+- Result 边界(dist_exec_tests "result batch and z-expectation boundaries",
+  普通构建可见):空批次=空结果、重复索引按输入序返回、跨块批量与逐点一致、
+  z_expectation 越界/重复抛 invalid_argument、空 Z 串期望恒 1。
+- stats() root 本地读取契约(统计专项,profiling 断言):读取走归约缓存,
+  退化为集体则在 np≥2 挂起/超时即失败;collective_probe 精确计数单列
+  extended(“正式构建无诊断通信”仍按明示承诺保留验证)。
+
 ## 真实缺陷回归清单（必须保留）
 
 - `memory_device_tests.cpp:152` 显存溢出后的 staging 正确性；`:178` 多 Result 共存；

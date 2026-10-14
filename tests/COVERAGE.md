@@ -33,6 +33,19 @@ Outer 条件分支只在控制位携带非零 |1⟩ 分量时才真正生效；�
 拉进 Inner 制备，容量切分后于后续 Stage 以 select 身份条件执行（d4_executor_tests
 文件头注释有完整说明）。目标位需加 T 相位避免 X 本征态（|+⟩）下施加/跳过不可区分。
 
+### hipSZ 契约测试改为适配器直测（2026-10-15，1c）
+
+旧套件经 tests/hip/support/hipsz_probe.hpp 复刻守卫/容量/清零逻辑（头注释自认
+"逻辑同源"），生产异步适配器（compress_async/poll/scratch 复用/事件）零直接覆盖。
+重写为直测 src/backend/hip/hipsz_codec：往返严格界（跨分支元组替代 84 全积）、
+异步完成协议（不要求首次 poll 为 false；未就绪不写长度哨兵）、同一 scratch 串行
+复用与全新 scratch 字节一致（半零块跨轮 A/B/A）、零/非零交替、生产守护边界、
+MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw 回退判定、元数据）
+仍由 hipsz_runtime_tests 经 simulate 覆盖，未在适配器层复刻。
+诚实记录：mutation 抽查"禁用每轮 scratch memset"当前套件未抓住（内核覆写其读取
+的全部桶，memset 为防御性冗余）——复用测试守护的是 ensure/规模回归与显性状态
+泄漏，非该 memset。
+
 ## 真实缺陷回归清单（必须保留）
 
 - `memory_device_tests.cpp:152` 显存溢出后的 staging 正确性；`:178` 多 Result 共存；
@@ -51,3 +64,6 @@ Outer 条件分支只在控制位携带非零 |1⟩ 分量时才真正生效；�
 | d4 "working set shrinks versus all-touched planning"（混合闭包包含性断言） | 1a | 闭包包含性是 greedy 策略实现形状非契约；数值腿由压力用例覆盖 |
 | d4 stage 数/inner 列表钉板断言（11 条） | 1a | 逐条三分类：算法承诺→planner CPU 测试既有；路径触发→select 断言；实现形状→删除 |
 | "shrunken windows" 三条用例名 | 1b | 改名"预算启用等价性"+ 不可达性结论（见上） |
+| tests/hip/support/hipsz_probe.hpp（整体删除） | 1c | 适配器直测（守卫=生产纯函数、期望独立推导）；装配层契约在 hipsz_runtime_tests |
+| hipsz ":198 cost" 计时用例 | 1c | 删除（性能内容不进正确性套件；benchmark 无 ctest 注册，无需迁移） |
+| hipsz 84 长度×误差×类型全积 | 1c | 跨实际分支元组（小块/非 2 幂/rate 桶切换/大规模/小振幅/强 弱界） |

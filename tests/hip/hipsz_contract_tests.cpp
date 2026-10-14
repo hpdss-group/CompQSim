@@ -1,25 +1,51 @@
-// hipSZ 数值与缓冲契约测试(仅 COMPQSIM_WITH_HIPSZ=ON 构建注册)。
-// 覆盖:专用 f64 接口严格绝对误差界(非示例的 1.1×)、容量上界实例验证、
-// 解压清零契约(rate-0 阳性)、交错复振幅逐分量、量化守护拒绝、
-// 小块 Raw 回退必要性(nbEle=4 起)、开销与同步语义记录。
-// 溢出实证(eb=1e-12)不入正式套件——正式断言是“守护在进入 hipSZ 前拒绝”。
+// hipSZ 生产适配器(src/backend/hip/hipsz_codec)直接测试。
+// 不再经由测试侧探针复刻守卫/容量逻辑——期望全部独立推导(数学误差界、
+// 主机侧 max|x|、字节级一致),守卫与扫描器调用真实生产函数;编排链
+// (扫描 → 守护 → 异步压缩 → 轮询 → 解压)镜像 execution_context 的用法。
+// 装配层契约(解码前 memset 0 由 context 保证、cmpSize ≥ raw 判回退、
+// 元数据装配)在 hipsz_runtime_tests 经 simulate 生产链路覆盖;此处只
+// 保留一条厂商行为探针(rate-0 依赖清零输出)作为该 memset 的依据。
+// 完成协议:不要求提交后首次 poll 返回 false(设备可能已完成);断言的是
+// poll 未就绪时不写长度、就绪后长度与数据正确。
 #include <catch2/catch_test_macros.hpp>
 
-#include <chrono>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
+#include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
 
 #include <hip/hip_runtime.h>
 
-#include "hip/support/hipsz_probe.hpp"
+#include "backend/hip/hipsz_codec.hpp"
 
-namespace probe = compqsim::test::hipsz;
+namespace adapter = compqsim::backend::hip;
 
 namespace {
+
+struct DeviceBuf {
+  void* p = nullptr;
+  std::size_t bytes = 0;
+  explicit DeviceBuf(std::size_t n) : bytes(n) {
+    REQUIRE(hipMalloc(&p, n) == hipSuccess);
+  }
+  ~DeviceBuf() { hipFree(p); }
+  DeviceBuf(const DeviceBuf&) = delete;
+  DeviceBuf& operator=(const DeviceBuf&) = delete;
+  void upload(const void* host, hipStream_t stream) {
+    REQUIRE(hipMemcpyAsync(p, host, bytes, hipMemcpyHostToDevice, stream) == hipSuccess);
+  }
+  void zero(hipStream_t stream) {
+    REQUIRE(hipMemsetAsync(p, 0, bytes, stream) == hipSuccess);
+  }
+  void download(void* host, hipStream_t stream) {
+    REQUIRE(hipMemcpyAsync(host, p, bytes, hipMemcpyDeviceToHost, stream) == hipSuccess);
+    REQUIRE(hipStreamSynchronize(stream) == hipSuccess);
+  }
+};
 
 std::vector<double> make_data(const std::string& kind, std::size_t n, unsigned seed) {
   std::vector<double> data(n);
@@ -37,179 +63,305 @@ std::vector<double> make_data(const std::string& kind, std::size_t n, unsigned s
     for (double& v : data) {
       v = dist(rng);
     }
-  } else if (kind == "small_amp") {  // 振幅状小量级
+  } else if (kind == "small_amp") {
     std::uniform_real_distribution<double> dist(-1e-3, 1e-3);
     for (double& v : data) {
       v = dist(rng);
     }
   } else if (kind == "zeros") {
-    // 全零(rate-0 块)。
+    // 全零(rate-0)。
   }
   return data;
 }
 
-}  // namespace
+double host_max_abs(const std::vector<double>& data) {  // 独立于生产扫描器
+  double m = 0.0;
+  for (const double v : data) {
+    m = std::max(m, std::abs(v));
+  }
+  return m;
+}
 
-TEST_CASE("hipsz roundtrip holds the strict absolute bound", "[hipsz][contract]") {
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
-
-  const std::vector<std::size_t> lengths = {4, 8, 64, 1000, 1024, 32768, 131072};
-  const std::vector<double> ebs = {1e-3, 1e-6, 1e-9};
-  const std::vector<std::string> kinds = {"ramp", "sine", "random", "small_amp"};
-  std::size_t cases = 0;
-  double worst = 0.0;
-  for (const std::size_t n : lengths) {
-    for (const double eb : ebs) {
-      for (const std::string& kind : kinds) {
-        const unsigned seed = 7u + static_cast<unsigned>(n);
-        const probe::RoundtripResult r = probe::roundtrip(make_data(kind, n, seed), eb, stream);
-        INFO("n=" << n << " eb=" << eb << " kind=" << kind << " max_err=" << r.max_err
-                  << " note=" << r.note);
-        REQUIRE(r.encoded);
-        REQUIRE(r.strict_bound_held);
-        worst = std::max(worst, r.max_err / eb);  // 记录相对界占用
-        ++cases;
-      }
+bool within_strict_bound(const std::vector<double>& got, const std::vector<double>& want,
+                         double eb) {
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    if (std::abs(got[i] - want[i]) > eb * (1.0 + 1e-9)) {
+      return false;
     }
   }
-  CHECK(cases == lengths.size() * ebs.size() * kinds.size());
-  // 记录口径:最坏相对占用(= max_err / eb)≤ 1 + 单 ulp 余量。
-  CHECK(worst <= 1.0 + 1e-9);
-  static_cast<void>(hipStreamDestroy(stream));
+  return true;
 }
 
-TEST_CASE("hipsz capacity bound holds for tested lengths", "[hipsz][contract]") {
+// 单次编码结果(设备编码字节 + 长度),用于字节级一致比较。
+struct Encoded {
+  std::vector<unsigned char> bytes;
+  std::size_t cmp_size = 0;
+};
+
+// 镜像生产编排:守护(生产纯函数,主机侧 max)→ 异步提交 → 轮询至就绪。
+// 不要求首次 poll 为 false;未就绪时不得写入长度(哨兵校验)。
+Encoded compress_via_adapter(hipStream_t stream, adapter::HipSZCodecScratch& scratch,
+                             const DeviceBuf& ws, const DeviceBuf& out, std::size_t alloc,
+                             std::size_t nb_ele, double eb) {
+  std::size_t cmp_size = std::numeric_limits<std::size_t>::max();  // 哨兵
+  adapter::hipsz_compress_async(ws.p, static_cast<unsigned char*>(out.p), nb_ele, eb, stream,
+                                scratch);
+  bool ready = false;
+  for (int spin = 0; spin < 2000000 && !ready; ++spin) {
+    std::size_t got = std::numeric_limits<std::size_t>::max();
+    const bool done = adapter::poll_compress(&got, stream, scratch, nb_ele);
+    if (!done) {
+      REQUIRE(got == std::numeric_limits<std::size_t>::max());  // 未就绪不写长度
+    } else {
+      cmp_size = got;
+      ready = true;
+    }
+  }
+  REQUIRE(ready);
+  REQUIRE(cmp_size > 0);
+  REQUIRE(cmp_size <= alloc);
+  Encoded enc;
+  enc.bytes.resize(cmp_size);
+  REQUIRE(hipMemcpyAsync(enc.bytes.data(), out.p, cmp_size, hipMemcpyDeviceToHost, stream) ==
+          hipSuccess);
+  REQUIRE(hipStreamSynchronize(stream) == hipSuccess);
+  enc.cmp_size = cmp_size;
+  return enc;
+}
+
+}  // namespace
+
+TEST_CASE("adapter roundtrip holds the strict bound on branch-crossing tuples",
+          "[hipsz][contract]") {
   REQUIRE(hipSetDevice(0) == hipSuccess);
   hipStream_t stream = nullptr;
   REQUIRE(hipStreamCreate(&stream) == hipSuccess);
 
-  for (const std::size_t n : {std::size_t{4}, std::size_t{8}, std::size_t{64},
-                              std::size_t{1000}, std::size_t{1024}, std::size_t{32768},
-                              std::size_t{131072}}) {
-    const probe::RoundtripResult r = probe::roundtrip(make_data("random", n, 11u), 1e-6, stream);
-    INFO("n=" << n << " cmp=" << r.cmp_bytes << " bound=" << probe::capacity_bound(n));
-    REQUIRE(r.encoded);
-    REQUIRE(r.cmp_bytes <= probe::capacity_bound(n));
-    std::printf("[hipsz-capacity] n=%zu cmp=%llu bound=%llu\n", n,
-                static_cast<unsigned long long>(r.cmp_bytes),
-                static_cast<unsigned long long>(probe::capacity_bound(n)));
+  // 元组跨实际分支:小块(4/8,元数据主导)、非 2 幂(1000)、rate 桶切换
+  // (32768)、大规模(131072)、小振幅与强/弱误差界。全积无额外区分力,不跑。
+  struct Tuple {
+    std::size_t n;
+    double eb;
+    const char* kind;
+  };
+  const Tuple tuples[] = {
+      {4, 1e-6, "random"},    {8, 1e-3, "ramp"},      {64, 1e-9, "random"},
+      {1000, 1e-6, "sine"},   {32768, 1e-9, "small_amp"}, {131072, 1e-6, "random"},
+  };
+  for (const Tuple& t : tuples) {
+    const std::vector<double> data = make_data(t.kind, t.n, 7u + static_cast<unsigned>(t.n));
+    REQUIRE(adapter::hipsz_quantization_safe(host_max_abs(data), t.eb));  // 生产守护
+    const std::size_t alloc = t.n * 16 + 8192;
+    DeviceBuf ws(t.n * 8), out(alloc);
+    ws.upload(data.data(), stream);
+    adapter::HipSZCodecScratch scratch;
+    const Encoded enc =
+        compress_via_adapter(stream, scratch, ws, out, alloc, t.n, t.eb);
+    INFO("n=" << t.n << " eb=" << t.eb << " kind=" << t.kind
+              << " cmp=" << enc.cmp_size);
+    std::vector<double> back(t.n);
+    REQUIRE(hipMemsetAsync(ws.p, 0, ws.bytes, stream) == hipSuccess);  // 解码契约
+    adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), t.n, enc.cmp_size, t.eb, stream, scratch);
+    ws.download(back.data(), stream);
+    CHECK(within_strict_bound(back, data, t.eb));
   }
   static_cast<void>(hipStreamDestroy(stream));
 }
 
-TEST_CASE("hipsz decode requires zero-initialized output (rate-0 blocks)", "[hipsz][contract]") {
+TEST_CASE("adapter scratch serial reuse is byte-identical to fresh scratch",
+          "[hipsz][contract]") {
   REQUIRE(hipSetDevice(0) == hipSuccess);
   hipStream_t stream = nullptr;
   REQUIRE(hipStreamCreate(&stream) == hipSuccess);
 
-  // 半零半随机:零半区产生 rate-0 块。
-  std::vector<double> data = make_data("random", 1024, 5u);
-  for (std::size_t i = 0; i < 512; ++i) {
-    data[i] = 0.0;
+  // n=65536 → gsize=2(偏移数组两个组桶);半零块让零半区产生 rate-0
+  // 组 —— 组内核不写 rate-0 桶,scratch 初值(每轮 memset)由此承重,
+  // 陈旧状态跨轮泄漏才会显形。
+  const std::size_t n = 65536;
+  const double eb = 1e-6;
+  std::vector<double> a = make_data("random", n, 101u);
+  for (std::size_t i = 0; i < n / 2; ++i) {
+    a[i] = 0.0;  // 左半零(rate-0 组在低位桶)
   }
+  std::vector<double> b = make_data("random", n, 202u);
+  for (std::size_t i = n / 2; i < n; ++i) {
+    b[i] = 0.0;  // 右半零(rate-0 组在高位桶)
+  }
+  const std::size_t alloc = n * 16 + 8192;
 
-  const probe::RoundtripResult clean = probe::roundtrip(data, 1e-6, stream, true);
-  REQUIRE(clean.encoded);
-  REQUIRE(clean.strict_bound_held);
+  auto run = [&](const std::vector<double>& data, adapter::HipSZCodecScratch& scratch,
+                 DeviceBuf& ws, DeviceBuf& out) {
+    ws.upload(data.data(), stream);
+    return compress_via_adapter(stream, scratch, ws, out, alloc, n, eb);
+  };
 
-  // 阳性:不清零(rate-0 块保留毒化值)→ 违反严格界。
-  const probe::RoundtripResult poisoned = probe::roundtrip(data, 1e-6, stream, false);
-  REQUIRE(poisoned.encoded);
-  CHECK(!poisoned.strict_bound_held);
-  CHECK(poisoned.note.find("zero-initialized") != std::string::npos);
+  DeviceBuf ws_a(n * 8), out_a(alloc), ws_b(n * 8), out_b(alloc);
+  {  // 基线:各用全新 scratch。
+    adapter::HipSZCodecScratch fresh;
+    const Encoded a1 = run(a, fresh, ws_a, out_a);
+    const Encoded b1 = run(b, fresh, ws_b, out_b);
+    // 复用:同一 scratch 串行 A,B,A。
+    adapter::HipSZCodecScratch reused;
+    const Encoded a2 = run(a, reused, ws_a, out_a);
+    const Encoded b2 = run(b, reused, ws_b, out_b);
+    const Encoded a3 = run(a, reused, ws_a, out_a);
+    REQUIRE(a1.cmp_size == a2.cmp_size);
+    REQUIRE(std::memcmp(a1.bytes.data(), a2.bytes.data(), a1.cmp_size) == 0);
+    REQUIRE(a1.cmp_size == a3.cmp_size);  // 第三次(A)与首次字节一致:无残留
+    REQUIRE(std::memcmp(a1.bytes.data(), a3.bytes.data(), a1.cmp_size) == 0);
+    REQUIRE(b1.cmp_size == b2.cmp_size);
+    REQUIRE(std::memcmp(b1.bytes.data(), b2.bytes.data(), b1.cmp_size) == 0);
+  }
   static_cast<void>(hipStreamDestroy(stream));
 }
 
-TEST_CASE("hipsz interleaved complex amplitudes roundtrip per component", "[hipsz][contract]") {
+TEST_CASE("adapter alternates zero and nonzero blocks under one scratch",
+          "[hipsz][contract]") {
   REQUIRE(hipSetDevice(0) == hipSuccess);
   hipStream_t stream = nullptr;
   REQUIRE(hipStreamCreate(&stream) == hipSuccess);
 
-  // 交错 re/im:nbEle = 2 × 振幅数;32B 对齐与非 4 倍数长度都覆盖。
-  for (const std::size_t amps : {std::size_t{2}, std::size_t{32}, std::size_t{517}}) {
-    std::vector<double> interleaved(2 * amps);
+  const std::size_t n = 4096;
+  const double eb = 1e-6;
+  const std::vector<double> nonzero = make_data("random", n, 33u);
+  const std::vector<double> zeros(n, 0.0);
+  const std::size_t alloc = n * 16 + 8192;
+  DeviceBuf ws(n * 8), out(alloc);
+  adapter::HipSZCodecScratch scratch;
+
+  // A(非零) → Z(全零,rate-0) → A:同一 scratch,解码逐次校验。
+  for (int round = 0; round < 3; ++round) {
+    const std::vector<double>& data = (round == 1) ? zeros : nonzero;
+    ws.upload(data.data(), stream);
+    const Encoded enc = compress_via_adapter(stream, scratch, ws, out, alloc, n, eb);
+    std::vector<double> back(n);
+    REQUIRE(hipMemsetAsync(ws.p, 0, ws.bytes, stream) == hipSuccess);
+    adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), n, enc.cmp_size, eb, stream, scratch);
+    ws.download(back.data(), stream);
+    if (round == 1) {
+      CHECK(std::all_of(back.begin(), back.end(), [](double v) { return v == 0.0; }));
+    } else {
+      CHECK(within_strict_bound(back, nonzero, eb));
+    }
+  }
+  static_cast<void>(hipStreamDestroy(stream));
+}
+
+TEST_CASE("adapter decompress relies on zeroed output (vendor rate-0 contract)",
+          "[hipsz][contract]") {
+  // 厂商行为探针:rate-0 块不解码写入,输出保持调用前内容 —— 这是
+  // execution_context 解码前 memset 0 的依据。阳性:预置毒化值且不清零
+  // → 违反严格界。
+  REQUIRE(hipSetDevice(0) == hipSuccess);
+  hipStream_t stream = nullptr;
+  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+
+  const std::size_t n = 1024;
+  const double eb = 1e-6;
+  std::vector<double> data = make_data("random", n, 5u);
+  for (std::size_t i = 0; i < n / 2; ++i) {
+    data[i] = 0.0;  // 零半区产生 rate-0 块
+  }
+  std::vector<double> poison(n);
+  for (double& v : poison) {
+    v = 8.0;  // 远超误差界
+  }
+  const std::size_t alloc = n * 16 + 8192;
+  DeviceBuf ws(n * 8), out(alloc);
+  ws.upload(data.data(), stream);
+  adapter::HipSZCodecScratch scratch;
+  const Encoded enc = compress_via_adapter(stream, scratch, ws, out, alloc, n, eb);
+  REQUIRE(enc.cmp_size > 0);
+
+  std::vector<double> back(n);
+  ws.upload(poison.data(), stream);  // 故意不清零
+  adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), n, enc.cmp_size, eb, stream, scratch);
+  ws.download(back.data(), stream);
+  CHECK(!within_strict_bound(back, data, eb));  // 毒化残留 → 界被违反
+  static_cast<void>(hipStreamDestroy(stream));
+}
+
+TEST_CASE("production quantization guard boundaries", "[hipsz][contract]") {
+  const double limit = std::numeric_limits<int>::max() / 4.0;
+  const double eb = 1e-6;
+  CHECK(!adapter::hipsz_quantization_safe(1.0, 1e-12));  // 量化值溢出
+  CHECK(adapter::hipsz_quantization_safe(2.0, 1e-8));    // 归一化态安全域
+  CHECK(adapter::hipsz_quantization_safe(0.0, eb));      // 全零块
+  // 注:不用恰在等值的 (limit-1):max_abs 经 *2eb/(2eb) 往返有 ulp 误差,
+  // 等值点会因舍入落入拒绝侧;取离界一步的值测两侧语义。
+  const double max_true = (limit - 2.0) * 2.0 * eb;
+  const double max_false = (limit + 0.5) * 2.0 * eb;
+  CHECK(adapter::hipsz_quantization_safe(max_true, eb));
+  CHECK(!adapter::hipsz_quantization_safe(max_false, eb));
+}
+
+TEST_CASE("maxabs scanner async protocol and values", "[hipsz][contract]") {
+  REQUIRE(hipSetDevice(0) == hipSuccess);
+  hipStream_t stream = nullptr;
+  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+
+  const std::size_t amps = 4096;  // double2 元素
+  std::vector<double> flat(2 * amps);
+  std::mt19937_64 rng(64u);
+  std::uniform_real_distribution<double> dist(-0.5, 0.5);
+  for (double& v : flat) {
+    v = dist(rng);
+  }
+  flat[2 * 137 + 1] = 0.75;  // 已知最大幅
+  flat[2 * 900] = -0.75;
+  DeviceBuf ws(flat.size() * 8);
+  ws.upload(flat.data(), stream);
+
+  adapter::MaxAbsScanner scanner;
+  scanner.scan_async(ws.p, amps, stream);
+  adapter::MaxAbsResult got{};
+  bool ready = false;
+  for (int spin = 0; spin < 2000000 && !ready; ++spin) {
+    ready = scanner.poll_scan(got);  // 未就绪返回 false,不阻塞
+  }
+  REQUIRE(ready);
+  CHECK(got.nonfinite == false);
+  CHECK(got.max_abs == 0.75);  // 独立期望(主机侧注入)
+
+  std::vector<double> with_nan = flat;
+  with_nan[2 * 512] = std::nan("");
+  ws.upload(with_nan.data(), stream);
+  scanner.scan_async(ws.p, amps, stream);
+  ready = false;
+  for (int spin = 0; spin < 2000000 && !ready; ++spin) {
+    ready = scanner.poll_scan(got);
+  }
+  REQUIRE(ready);
+  CHECK(got.nonfinite == true);
+  static_cast<void>(hipStreamDestroy(stream));
+}
+
+TEST_CASE("adapter roundtrips interleaved amplitudes per component", "[hipsz][contract]") {
+  REQUIRE(hipSetDevice(0) == hipSuccess);
+  hipStream_t stream = nullptr;
+  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+
+  const double eb = 1e-6;
+  for (const std::size_t amps : {std::size_t{2}, std::size_t{517}, std::size_t{4096}}) {
+    const std::size_t nb = 2 * amps;  // 交错 re/im 的 double 数
+    std::vector<double> interleaved(nb);
     std::mt19937_64 rng(19u + amps);
     std::uniform_real_distribution<double> dist(-1.0, 1.0);
     for (double& v : interleaved) {
       v = dist(rng);
     }
-    const double eb = 1e-6;
-    const probe::RoundtripResult r = probe::roundtrip(interleaved, eb, stream);
-    INFO("amps=" << amps << " max_err=" << r.max_err);
-    REQUIRE(r.encoded);
-    REQUIRE(r.strict_bound_held);
+    REQUIRE(adapter::hipsz_quantization_safe(host_max_abs(interleaved), eb));
+    const std::size_t alloc = nb * 16 + 8192;
+    DeviceBuf ws(nb * 8), out(alloc);
+    ws.upload(interleaved.data(), stream);
+    adapter::HipSZCodecScratch scratch;
+    const Encoded enc = compress_via_adapter(stream, scratch, ws, out, alloc, nb, eb);
+    std::vector<double> back(nb);
+    REQUIRE(hipMemsetAsync(ws.p, 0, ws.bytes, stream) == hipSuccess);
+    adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), nb, enc.cmp_size, eb, stream, scratch);
+    ws.download(back.data(), stream);
+    INFO("amps=" << amps);
+    CHECK(within_strict_bound(back, interleaved, eb));
   }
-  static_cast<void>(hipStreamDestroy(stream));
-}
-
-TEST_CASE("hipsz guard rejects unsafe configurations before the library", "[hipsz][contract]") {
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
-
-  // 非有限输入:进入 hipSZ 前拒绝。
-  std::vector<double> with_nan = make_data("ramp", 64, 1u);
-  with_nan[17] = std::nan("");
-  const probe::RoundtripResult r_nan = probe::roundtrip(with_nan, 1e-6, stream);
-  CHECK(!r_nan.encoded);
-  CHECK(r_nan.note.find("non-finite") != std::string::npos);
-
-  // 量化不安全:|x|~1 且 eb=1e-12 → maxQuant ~5e11 超 int 范围,守护拒绝。
-  const probe::RoundtripResult r_unsafe =
-      probe::roundtrip(make_data("random", 64, 2u), 1e-12, stream);
-  CHECK(!r_unsafe.encoded);
-  CHECK(r_unsafe.note.find("guard") != std::string::npos);
-
-  // 安全边界内(振幅 ≤2 的归一化态):eb ≥ 1e-8 通过守护。
-  const probe::RoundtripResult r_safe =
-      probe::roundtrip(make_data("random", 64, 3u), 1e-8, stream);
-  REQUIRE(r_safe.encoded);
-  REQUIRE(r_safe.strict_bound_held);
-  static_cast<void>(hipStreamDestroy(stream));
-}
-
-TEST_CASE("hipsz tiny blocks can exceed raw size (fallback is necessary)", "[hipsz][contract]") {
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
-
-  // b=1 → nbEle=4:元数据区 1024B 恒大于 raw 16B×4=32B? 实测记录;
-  // 断言:回退判定(cmpSize >= raw 字节)对小块为真。
-  std::size_t raw_fallback_cases = 0;
-  for (const std::size_t n : {std::size_t{4}, std::size_t{8}}) {
-    for (const std::string& kind : {"random", "zeros"}) {
-      const probe::RoundtripResult r = probe::roundtrip(make_data(kind, n, 23u), 1e-6, stream);
-      REQUIRE(r.encoded);
-      std::printf("[hipsz-smallblock] n=%zu kind=%s cmp=%llu raw=%llu fallback=%d\n", n,
-                  kind.c_str(), static_cast<unsigned long long>(r.cmp_bytes),
-                  static_cast<unsigned long long>(n * 8),
-                  r.fell_back ? 1 : 0);
-      if (r.fell_back) {
-        ++raw_fallback_cases;
-      }
-    }
-  }
-  CHECK(raw_fallback_cases >= 1);  // 小块至少一例必须回退
-  static_cast<void>(hipStreamDestroy(stream));
-}
-
-TEST_CASE("hipsz call cost and sync behavior are recorded", "[hipsz][contract]") {
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
-
-  // 记录口径(不做绝对值断言):compress 内部同步 + 1–2 次阻塞 D2H 取长度,
-  // 因此无法“入队即忘”;单次往返墙钟如实记录进测试日志。
-  const std::size_t n = 131072;
-  const std::vector<double> data = make_data("random", n, 31u);
-  const auto t0 = std::chrono::steady_clock::now();
-  const probe::RoundtripResult r = probe::roundtrip(data, 1e-6, stream);
-  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  REQUIRE(r.encoded);
-  std::printf("[hipsz-cost] n=%zu roundtrip_ms=%.3f cmp=%llu ratio=%.3f\n", n, ms,
-              static_cast<unsigned long long>(r.cmp_bytes),
-              static_cast<double>(r.cmp_bytes) / static_cast<double>(n * 8));
   static_cast<void>(hipStreamDestroy(stream));
 }

@@ -1,6 +1,6 @@
 // hipSZ 设备编解码适配(HIP 类型只存在于 src/backend/hip;仅
-// COMPQSIM_WITH_HIPSZ=ON 编入)。数值与缓冲契约见
-// tests/hip/support/hipsz_probe.hpp(逻辑同源):
+// COMPQSIM_WITH_HIPSZ=ON 编入)。适配器由 tests/hip/hipsz_contract_tests.cpp
+// 直接测试;数值与缓冲契约:
 //   - 只用专用 f64 接口(double errorBound);
 //   - 编码前守护:量化值与差分/绝对值保守界带 4 倍余量 < INT_MAX;
 //   - 解码前 memset 0(rate-0 块不解码写入);

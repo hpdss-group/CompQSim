@@ -61,6 +61,15 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 
 | 删除/改名内容 | 时间 | 替代证据 |
 |---|---|---|
+| 恒真断言 6 条（wall_ms×3、init_wall_ms、abs()>=0、probability()>=0） | 3c | 无（恒真无检出能力）;probability 侧改为显式 NaN 检查保留其唯一可拦错误 |
+| 'session info throws when not applicable' 用例名 | 3c | 改名对齐实际断言（活跃路径可用）;会话外错误分支本就在 finalize 生命周期测试 |
+| options 默认值逐字段 pin（8→4） | 3c | 保留文档承诺语义（device_id auto/codec raw/eb 0/validate 通过）;调参默认由使用方测试覆盖 |
+| memory_pool 槽位编号 pin | 3c | 改内容隔离 + 释放同伴存活不变（别名安全性不变量,不依赖实现布局） |
+| hip_executor_transfer_roundtrip | 3c | 删除:零生产代码（测试自带 buffer 的 hipMemcpy 往返）;kernel 数学由同文件 basis/gates 矩阵覆盖 |
+| reference 20q 上限的 20q 实跑 | 3c | 保留 21q 拒绝路径;上限内实跑由日常 ≤16q 全态对照覆盖 |
+
+| 删除/改名内容 | 时间 | 替代证据 |
+|---|---|---|
 | d4 "working set shrinks versus all-touched planning"（混合闭包包含性断言） | 1a | 闭包包含性是 greedy 策略实现形状非契约；数值腿由压力用例覆盖 |
 | d4 stage 数/inner 列表钉板断言（11 条） | 1a | 逐条三分类：算法承诺→planner CPU 测试既有；路径触发→select 断言；实现形状→删除 |
 | "shrunken windows" 三条用例名 | 1b | 改名"预算启用等价性"+ 不可达性结论（见上） |

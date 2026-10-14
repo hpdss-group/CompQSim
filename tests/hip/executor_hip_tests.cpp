@@ -200,22 +200,6 @@ std::vector<std::array<std::uint32_t, 2>> two_qubit_pairs_for(std::uint32_t n) {
 
 }  // namespace
 
-TEST_CASE("hip_executor_transfer_roundtrip", "[hip][executor]") {
-  HipContext ctx;
-  constexpr std::size_t kDim = 1u << 10;
-  DeviceAmplitudeBuffer buffer(kDim);
-
-  // 随机位模式：上传 → 下载必须字节精确（sizeof/字段布局断言在生产侧）。
-  std::mt19937_64 rng(kSeed);
-  std::vector<C> host = random_state(kDim, rng);
-  buffer.upload(host.data(), ctx.stream());
-  REQUIRE(hipStreamSynchronize(ctx.stream()) == hipSuccess);
-  std::vector<C> back(kDim);
-  buffer.download(back.data(), ctx.stream());
-  REQUIRE(hipStreamSynchronize(ctx.stream()) == hipSuccess);
-  REQUIRE(std::memcmp(host.data(), back.data(), kDim * sizeof(C)) == 0);
-}
-
 TEST_CASE("hip_executor_all_gates_full_matrix", "[hip][executor]") {
   HipContext ctx;
   std::mt19937_64 rng(kSeed + 10);

@@ -432,8 +432,8 @@ TEST_CASE("query digest rejects mismatched arguments across ranks", "[dist][dige
 
   // 查询类型区分:amplitude(0) 与 probability(0) 摘要不同,但各自一致
   // 即可通过(此处验证顺序调用不串线)。
-  CHECK(std::abs(result.amplitude(0)) >= 0.0);
-  CHECK(result.probability(0) >= 0.0);
+  CHECK(!std::isnan(result.amplitude(0).real()));
+  CHECK(!std::isnan(result.probability(0)));
 }
 
 TEST_CASE("query digest rejects cross-result queries", "[dist][digest]") {

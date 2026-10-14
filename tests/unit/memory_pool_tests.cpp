@@ -81,12 +81,23 @@ TEST_CASE("stale handle after slot reuse is rejected", "[memory]") {
   mgr.reclaim_idle();
 }
 
-TEST_CASE("slots of different capacities are not confused", "[memory]") {
+TEST_CASE("concurrent payloads stay isolated and survive release of peers",
+          "[memory]") {
+  // 内容隔离(不钉内部槽位编号):两个同时存活的载荷互不串写;释放
+  // 其一后,另一载荷内容不变、仍可正常回收。
   auto& mgr = mem::MemoryManager::instance();
   const BufferHandle small = mgr.allocate_payload(64);
   const BufferHandle big = mgr.allocate_payload(8192);
-  CHECK(small.slot != big.slot);
+  std::byte* w_small = mgr.host_write(small, 4);
+  std::byte* w_big = mgr.host_write(big, 4);
+  const std::byte a = std::byte{0x5A};
+  const std::byte b = std::byte{0xA5};
+  w_small[0] = a;
+  w_big[0] = b;
+  CHECK(mgr.host_read(small, 1)[0] == a);
+  CHECK(mgr.host_read(big, 1)[0] == b);
   mgr.release_payload(small);
+  CHECK(mgr.host_read(big, 1)[0] == b);  // 释放同伴不影响存活的载荷
   mgr.release_payload(big);
   mgr.reclaim_idle();
 }

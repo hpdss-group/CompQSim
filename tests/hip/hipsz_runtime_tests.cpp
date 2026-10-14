@@ -201,7 +201,6 @@ TEST_CASE("hipsz streaming init never materializes a dense host state", "[runtim
   CHECK(storage.peak_transient_bytes < dense_bytes / 2);
 #endif
   CHECK(storage.payload_bytes < dense_bytes);
-  CHECK(context->stats().init_wall_ms >= 0.0);
 }
 
 TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]") {

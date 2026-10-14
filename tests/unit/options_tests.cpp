@@ -13,15 +13,13 @@
 using compqsim::Options;
 
 TEST_CASE("options defaults are valid", "[options]") {
+  // 只钉外部承诺的默认语义(auto 设备、无损 codec、零误差界、默认可
+  // 通过校验);内部调参默认(block/group/聚合/预算)是实现自由,不逐项
+  // 钉板 —— 它们的行为契约由各自的使用方测试覆盖。
   Options options;
   REQUIRE(options.device_id == -1);  // auto:可见设备数/local rank 规则解析
-  REQUIRE(options.block_qubits == 0);
-  REQUIRE(options.group_qubits == 0);
-  REQUIRE(options.codec == "raw");
+  REQUIRE(options.codec == "raw");   // 默认无损
   REQUIRE(options.abs_error_bound == 0.0);
-  REQUIRE(options.aggregate_blocks == 8);
-  REQUIRE(options.aggregate_bytes == (std::uint64_t{4} << 20));
-  REQUIRE(options.window_host_budget_mb == 0);
   REQUIRE_NOTHROW(options.validate());
 }
 

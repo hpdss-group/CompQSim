@@ -62,9 +62,10 @@ TEST_CASE("initialize is idempotent while active", "[mpi][session]") {
   CHECK(again.mode == info.mode);
 }
 
-TEST_CASE("session info throws when not applicable", "[mpi][session]") {
-  // 活跃会话下不覆盖;此处仅验证薄封装的守卫路径(allreduce 需活跃会话
-  // 的错误分支由 finalize 测试覆盖)。
+TEST_CASE("collective thin wrapper requires an active session (active here)",
+          "[mpi][session]") {
+  // 名实对齐:活跃会话下薄封装可用(不抛);"需活跃会话"的错误分支由
+  // finalize 生命周期测试在会话外覆盖 —— 本用例只声称它验证的内容。
   CHECK(compqsim::execution_session_active());
   CHECK_NOTHROW(comm::allreduce_and(true));
 }

@@ -161,9 +161,6 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
             p.layout.block_bytes());
   CHECK(stats.bytes_d2h == 0);
   CHECK(stats.device_resident_bytes > 0);
-  CHECK(stats.execute_wall_ms >= 0.0);
-  CHECK(stats.host_submit_ms >= 0.0);
-  CHECK(stats.device_ms >= 0.0);
 #endif
 
   // 存储统计:raw 恰为全态字节。

@@ -11,7 +11,9 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -24,6 +26,7 @@
 #include <compqsim/simulator.hpp>
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
+#include "communication/mpi_session.hpp"
 #include "runtime/simulate_internal.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "support/amplitude_checks.hpp"
@@ -183,7 +186,15 @@ TEST_CASE("forced-sharding random circuits match the cpu reference", "[dist][exe
   }
 }
 
-TEST_CASE("every rank executes exactly its planned groups", "[dist][exec]") {
+TEST_CASE("execution covers each planned group exactly once with exact results",
+          "[dist][exec]") {
+  // 三个独立证据,任一构建(含普通 Release)都完整:
+  //  ① 完整小态 vs 独立参考(数值正确性,不依赖统计构建);
+  //  ② 全局逐组恰一次:COMPQSIM_RUNTIME_TRACE 的 EXEC 事件给出每 rank
+  //    真实执行的 (stage,group) 集合,按计划枚举全部组 id 建指示向量,
+  //    span 求和归约后每个 id 恰为 1 —— 0=遗漏,>1=跨 rank 重复;
+  //    不复刻 executor 分配公式(与实现解耦);
+  //  ③ 至少一个 Stage 组数 ≥ R(多 executor 真实并行)。
   const World w = world();
   const Circuit circuit = layered_random_circuit(9, 4, 424242u);
   Options options;
@@ -193,24 +204,57 @@ TEST_CASE("every rank executes exactly its planned groups", "[dist][exec]") {
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
   std::uint64_t total_groups = 0;
   std::uint64_t min_groups_per_stage = ~std::uint64_t{0};
+  std::vector<std::uint64_t> stage_base;  // 每 Stage 组 id 的起始偏移
   for (const auto& stage : p.stages) {
     const compqsim::BlockGroupIterator it(p.layout, stage.inner);
+    stage_base.push_back(total_groups);
     total_groups += it.group_count();
     min_groups_per_stage = std::min(min_groups_per_stage, it.group_count());
   }
   // 真实多卡覆盖:至少一个 Stage 的组数 ≥ R(多 executor 并行执行)。
   CHECK(min_groups_per_stage >= static_cast<std::uint64_t>(w.size));
 
+  const std::string trace_path =
+      "/tmp/compqsim_trace_exactonce_r" + std::to_string(w.rank);
+  std::remove(trace_path.c_str());
+  ::setenv("COMPQSIM_RUNTIME_TRACE", trace_path.c_str(), 1);
   auto result = compqsim::simulate(circuit, options);
+  ::unsetenv("COMPQSIM_RUNTIME_TRACE");
+
+  // ① 数值:全态对照独立参考。
+  compqsim::test::require_amplitudes_close(
+      result.amplitudes(all_indices(9)),
+      compqsim::test::reference_statevector(circuit));
+
+  // ② 全局恰一次:本 rank EXEC 集合 → 指示向量;span 归约后全 1。
+  std::vector<std::uint64_t> executed(static_cast<std::size_t>(total_groups), 0);
+  std::size_t local_events = 0;
+  {
+    std::ifstream in(trace_path);
+    std::string line;
+    while (std::getline(in, line)) {
+      std::size_t stage = 0, group = 0;
+      if (std::sscanf(line.c_str(), "EXEC stage=%zu group=%zu", &stage, &group) != 2) {
+        continue;
+      }
+      REQUIRE(stage < stage_base.size());
+      const std::uint64_t id = stage_base[stage] + group;
+      REQUIRE(id < total_groups);                            // 执行集合 ⊆ 计划
+      REQUIRE(executed[static_cast<std::size_t>(id)] == 0);  // 本 rank 无重复
+      executed[static_cast<std::size_t>(id)] = 1;
+      ++local_events;
+    }
+  }
+  REQUIRE(local_events >= 1);  // 每 rank 都实际执行(组数 ≥ R 时)
+  compqsim::communication::allreduce_sum_u64_span(executed.data(), executed.size());
+  for (const std::uint64_t count : executed) {
+    REQUIRE(count == 1);  // 0 = 遗漏;>1 = 跨 rank 重复
+  }
 #if COMPQSIM_PROFILING
-  // 全局执行组数与计划精确一致(归约缓存口径);某 Stage 组数 ≥ R +
-  // executor = group mod R + exactly-once ⟹ ≥R 个 executor 实际执行。
-  const auto& stats = result.stats();
-  CHECK(stats.groups == expected_groups_total(circuit, options));
-  CHECK(stats.groups >= 1);
-#else
-  (void)result;
+  // ③(统计构建追加)全局执行组数与计划精确一致(与 ② 独立互证)。
+  CHECK(result.stats().groups == total_groups);
 #endif
+  std::remove(trace_path.c_str());
 }
 
 TEST_CASE("collective queries agree with the reference", "[dist][query]") {

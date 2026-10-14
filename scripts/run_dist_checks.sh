@@ -80,6 +80,19 @@ done
 bash "$run_mpi" 1 "$prof_build/compqsim_hip_runtime_tests"
 
 echo "==> [4/4] frozen baseline compare (read-only; release numerics + profiling counters)"
+# 设备列表经 COMPQSIM_VERIFY_DEVICES 透传给 verify_baseline.sh(分片调度);
+# 未提供时按运行时可见设备数生成全列表,不写死卡数。独立运行
+# verify_baseline.sh 时其自身默认单设备 "0",保持原默认使用体验。
+if [[ -z "${COMPQSIM_VERIFY_DEVICES:-}" ]]; then
+  vis="$("$release_build/compqsim_cli" --check-config | awk '/^devices \(runtime query\):/ {print $NF; exit}')"
+  if ! [[ "$vis" =~ ^[0-9]+$ ]] || (( vis < 1 )); then
+    echo "run_dist_checks: cannot determine visible device count for leg4 (compqsim_cli --check-config)" >&2
+    exit 1
+  fi
+  COMPQSIM_VERIFY_DEVICES="$(seq -s, 0 $((vis-1)))"
+fi
+export COMPQSIM_VERIFY_DEVICES
+echo "    leg4 devices: $COMPQSIM_VERIFY_DEVICES"
 bash "$root/scripts/verify_baseline.sh" "$release_build" "$prof_build"
 
 # 验收成功后清理临时构建目录(失败时保留以便排查;下次运行会重新配置)。

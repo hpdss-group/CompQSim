@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
-# 冻结基线只读复核(工具随仓库交付)。
+# 冻结基线只读复核(工具随仓库交付)——分片调度版。
 #
-# 与 exp/run_baseline.sh(当初的冻结驱动)不同:本脚本绝不写
-# tests/data/baseline/,新结果写入临时目录(用后即删),比对剔除元信息
-# (提交/日期注释行),只比固定数值记录:
-#   - <build-dir>(Release:统计未采集):case/n/codec/eb/b/g/norm/digest/
-#     blocks/rounds/det + REJECT 行 —— 正式路径数值正确性以此为准。
-#   - [profiling-build-dir](可选,COMPQSIM_ENABLE_PROFILING=ON):额外比对
-#     enc_raw/enc_hipsz/fallbacks 计数。
+# 纪律不变:本脚本绝不写 tests/data/baseline/;文末冻结比对器 heredoc 与判据
+# 一字不改;矩阵定义只有一份(matrix_cases),分片任务与完整性预期都由它生成。
+# 相对旧串行版的行为差异:
+#   - 执行改为分片调度:7 族 × 2 构建 = 14 片,动态队列在设备池上补位,
+#     每设备同时至多一片,分片经 --device 钉卡(utils/baseline_dump.cpp)。
+#   - 拒绝例 if_3q 挂 ghz 片,release 与 profiling 两遍各执行一次(每遍 85)。
+#   - 每例超时 = max(串行锚点实测同类最慢 ×3, 300s),超时按例失败,不静默不重试。
+#   - 中断(SIGINT/SIGTERM)只终止本次任务的分片子进程与在跑用例,日志保留,
+#     整体以 143 退出。
+#   - 输出目录带时间戳保留为验收产物(旧版临时目录用后即删)。
+# 完整性检查在冻结比对器之前(scripts/verify_completeness.py,按构建分别核对
+# 每遍 85 例:无缺例/无重例/无 RUN_FAIL/shard 退出码干净),通过后比对器才运行。
+# 环境变量:
+#   COMPQSIM_VERIFY_DEVICES  逗号分隔设备列表;默认 "0"(单设备 = 原默认体验)。
 # 用法: scripts/verify_baseline.sh <release-build-dir> [profiling-build-dir]
-# 依赖: build-dir 内已构建 compqsim_baseline_dump(utils/baseline_dump.cpp)。
+# 依赖: build-dir 内已构建 compqsim_baseline_dump 与 compqsim_cli(设备预检)。
 set -o pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source /opt/dtk/env.sh 2>/dev/null || true
@@ -17,8 +24,8 @@ export LD_LIBRARY_PATH="/opt/mpi/lib:${LD_LIBRARY_PATH:-}"
 
 rel_build="${1:?usage: verify_baseline.sh <release-build-dir> [profiling-build-dir]}"
 prof_build="${2:-}"
-out_dir="$(mktemp -d /tmp/compqsim_baseline_verify.XXXXXX)"
-trap 'rm -rf "$out_dir"' EXIT
+run_dir="/tmp/compqsim_baseline_verify_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$run_dir/logs"
 
 bin_for() {
   local b="$1/compqsim_baseline_dump"
@@ -47,44 +54,225 @@ for fam in "${mqt_families[@]}"; do
   done
 done
 
-run_case() {  # bin out qasm codec eb b g extra...
-  local bin="$1" out="$2" qasm="$3" codec="$4" eb="$5" b="$6" g="$7"; shift 7
-  "$bin" "$root/$qasm" "$codec" "$eb" "$b" "$g" "$@" >>"$out" 2>/dev/null
-  local rc=$?
-  if [[ $rc -ne 0 && $rc -ne 3 ]]; then
-    echo "RUN_FAIL rc=$rc $qasm $codec $b $g" >>"$out"
-  fi
-}
-
-# 与冻结清单同构:raw 无 --twice(det=-1);hipSZ 带 --twice(det=1 同进程
-# 确定性探针);if_3q 仅 raw(预期 REJECT)。
-run_matrix() {  # bin out
-  local bin="$1" out="$2"
+# ---- 单一矩阵定义:任务分片与完整性预期均由此生成,不维护第二份枚举 ----
+# 每行 spec: kind|qasm|codec|eb|b|g|flags  (kind ∈ ok|reject)
+matrix_cases() {
+  local fam sz
   for fam in "${mqt_families[@]}"; do
     for sz in 5q 8q; do
-      run_case "$bin" "$out" "corpus/mqtbench/${fam}_${sz}.qasm" raw 0 0 0
-      run_case "$bin" "$out" "corpus/mqtbench/${fam}_${sz}.qasm" raw 0 4 6
-      run_case "$bin" "$out" "corpus/mqtbench/${fam}_${sz}.qasm" hipsz 1e-6 0 0 --twice
-      run_case "$bin" "$out" "corpus/mqtbench/${fam}_${sz}.qasm" hipsz 1e-6 4 6 --twice
+      echo "ok|corpus/mqtbench/${fam}_${sz}.qasm|raw|0|0|0|"
+      echo "ok|corpus/mqtbench/${fam}_${sz}.qasm|raw|0|4|6|"
+      echo "ok|corpus/mqtbench/${fam}_${sz}.qasm|hipsz|1e-6|0|0|--twice"
+      echo "ok|corpus/mqtbench/${fam}_${sz}.qasm|hipsz|1e-6|4|6|--twice"
     done
   done
-  # 24q digest 档（入库副本，MQT 生成器发布）：规模档回归，同族延续。
+  # 24q digest 档(入库副本,MQT 生成器发布):规模档回归,同族延续。
   for fam in "${mqt_families[@]}"; do
-    run_case "$bin" "$out" "tests/data/qasm/corpus/mqt24/${fam}_24q.qasm" raw 0 0 0
-    run_case "$bin" "$out" "tests/data/qasm/corpus/mqt24/${fam}_24q.qasm" raw 0 14 16
-    run_case "$bin" "$out" "tests/data/qasm/corpus/mqt24/${fam}_24q.qasm" hipsz 1e-6 0 0 --twice
-    run_case "$bin" "$out" "tests/data/qasm/corpus/mqt24/${fam}_24q.qasm" hipsz 1e-6 14 16 --twice
+    echo "ok|tests/data/qasm/corpus/mqt24/${fam}_24q.qasm|raw|0|0|0|"
+    echo "ok|tests/data/qasm/corpus/mqt24/${fam}_24q.qasm|raw|0|14|16|"
+    echo "ok|tests/data/qasm/corpus/mqt24/${fam}_24q.qasm|hipsz|1e-6|0|0|--twice"
+    echo "ok|tests/data/qasm/corpus/mqt24/${fam}_24q.qasm|hipsz|1e-6|14|16|--twice"
   done
-  run_case "$bin" "$out" "tests/data/qasm/reject/if_3q.qasm" raw 0 0 0
+  echo "reject|tests/data/qasm/reject/if_3q.qasm|raw|0|0|0|"
+}
+matrix_cases >"$run_dir/matrix.txt"
+
+# ---- 每例超时:串行锚点实测同类最慢 ×3,下限 300s(2026-10-14 锚点耗时表) ----
+# 依据:24q:hipsz:14 最慢 randomcircuit 408.5s×3≈1226→1230;其余桶最慢 ≤60.7s,
+# ×3 均低于下限,取 300。
+case_timeout() {  # codec b class(5q/8q→small,24q→24q)
+  local codec=$1 b=$2 cls=$3
+  case "${cls}:${codec}:${b}" in
+    small:*)        echo 300;;
+    24q:raw:0)      echo 300;;
+    24q:raw:14)     echo 300;;
+    24q:hipsz:0)    echo 300;;
+    24q:hipsz:14)   echo 1230;;
+    *)              echo 600;;
+  esac
 }
 
-run_matrix "$raw_bin" "$out_dir/new_all.txt"
+# ---- 设备列表:解析、去重、越界检查、每卡并行探针 ----
+IFS=',' read -ra devices <<<"${COMPQSIM_VERIFY_DEVICES:-0}"
+if (( ${#devices[@]} == 0 )); then
+  echo "verify_baseline: empty COMPQSIM_VERIFY_DEVICES" >&2
+  exit 2
+fi
+declare -A dev_seen=()
+for d in "${devices[@]}"; do
+  if [[ ! "$d" =~ ^[0-9]+$ ]]; then
+    echo "verify_baseline: invalid device id '$d' in COMPQSIM_VERIFY_DEVICES" >&2
+    exit 2
+  fi
+  if [[ -n "${dev_seen[$d]:-}" ]]; then
+    echo "verify_baseline: duplicate device id $d in COMPQSIM_VERIFY_DEVICES" >&2
+    exit 2
+  fi
+  dev_seen[$d]=1
+done
+cli_bin="$rel_build/compqsim_cli"
+if [[ ! -x "$cli_bin" ]]; then
+  echo "verify_baseline: missing $cli_bin (device preflight needs compqsim_cli)" >&2
+  exit 2
+fi
+visible="$("$cli_bin" --check-config | awk '/^devices \(runtime query\):/ {print $NF; exit}')"
+if ! [[ "$visible" =~ ^[0-9]+$ ]] || (( visible < 1 )); then
+  echo "verify_baseline: cannot determine visible device count (compqsim_cli --check-config)" >&2
+  exit 2
+fi
+for d in "${devices[@]}"; do
+  if (( d >= visible )); then
+    echo "verify_baseline: device $d out of range (visible devices: $visible)" >&2
+    exit 2
+  fi
+done
+probe_t0=$(date +%s.%N)
+for d in "${devices[@]}"; do
+  (
+    "$raw_bin" "$root/corpus/mqtbench/ghz_5q.qasm" raw 0 0 0 --device "$d" \
+      >"$run_dir/probe_dev${d}.txt" 2>/dev/null
+    echo $? >"$run_dir/probe_dev${d}.rc"
+  ) &
+done
+wait
+probe_fail=0
+for d in "${devices[@]}"; do
+  prc="$(cat "$run_dir/probe_dev${d}.rc")"
+  if [[ "$prc" != 0 ]] || ! grep -q '^OK ' "$run_dir/probe_dev${d}.txt"; then
+    echo "verify_baseline: device $d probe failed (rc=$prc, log: $run_dir/probe_dev${d}.txt)" >&2
+    probe_fail=1
+  fi
+done
+if (( probe_fail )); then
+  exit 2
+fi
+probe_wall=$(awk -v a="$probe_t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f",b-a}')
+echo "verify_baseline: devices=[${devices[*]}] visible=$visible probe_wall_s=$probe_wall"
+
+# ---- 分片:族 × 遍;拒绝例挂 ghz 片;慢族(randomcircuit)两片排队列最前 ----
+gen_specs() {  # pass ∈ rel|prof → 生成 spec.<pass>_<fam>.txt
+  local pass=$1 fam line kind qasm codec eb b g flags file tf
+  for fam in "${mqt_families[@]}"; do
+    : >"$run_dir/spec.${pass}_${fam}.txt"
+  done
+  while IFS='|' read -r kind qasm codec eb b g flags; do
+    file="$(basename "$qasm")"; tf="${file%.qasm}"
+    fam="${tf%_5q}"; fam="${fam%_8q}"; fam="${fam%_24q}"
+    if [[ "$fam" == "$tf" ]]; then fam=ghz; fi  # 拒绝例(if_3q)挂 ghz 片
+    echo "${kind}|${qasm}|${codec}|${eb}|${b}|${g}|${flags}" >>"$run_dir/spec.${pass}_${fam}.txt"
+  done <"$run_dir/matrix.txt"
+}
+gen_specs rel
 if [[ -n "$prof_bin" ]]; then
-  run_matrix "$prof_bin" "$out_dir/prof_all.txt"
+  gen_specs prof
+fi
+
+run_shard() {  # task bin dev log specfile —— 经 & 作为子 shell 运行
+  local task="$1" bin="$2" dev="$3" log="$4" specfile="$5"
+  local t0 t1 rc kind qasm codec eb b g flags tmo start ms case_pid= fail=0 n=0 cls expected
+  t0=$(date +%s.%N)
+  trap '[[ -n "${case_pid:-}" ]] && kill -TERM "$case_pid" 2>/dev/null; exit 143' INT TERM
+  while IFS='|' read -r kind qasm codec eb b g flags; do
+    [[ -n "$kind" ]] || continue
+    cls=small; [[ "$qasm" == *_24q.qasm ]] && cls=24q
+    tmo="$(case_timeout "$codec" "$b" "$cls")"
+    start=$(date +%s.%N)
+    timeout -k 30 "$tmo" "$bin" "$root/$qasm" "$codec" "$eb" "$b" "$g" \
+      --device "$dev" $flags >>"$log" 2>/dev/null &
+    case_pid=$!
+    wait "$case_pid"
+    rc=$?
+    case_pid=
+    ms=$(awk -v a="$start" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f",(b-a)*1000}')
+    n=$((n+1))
+    expected=0; [[ "$kind" == reject ]] && expected=3
+    if (( rc != expected )); then
+      echo "RUN_FAIL rc=$rc $qasm $codec $b $g" >>"$log"
+      fail=$((fail+1))
+    fi
+    echo "CASE_MS task=$task dev=$dev case=$(basename "$qasm") codec=$codec b=$b g=$g rc=$rc ms=$ms" >>"$log"
+  done <"$specfile"
+  t1=$(date +%s.%N)
+  echo "SHARD task=$task dev=$dev rc=$(( fail == 0 ? 0 : 1 )) wall_s=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.1f",b-a}') cases=$n fail=$fail" >>"$log"
+  exit $(( fail == 0 ? 0 : 1 ))
+}
+
+# 队列顺序:randomcircuit 两片最前,其余按矩阵族序;串行 = 设备池只有一张卡。
+shard_order=(randomcircuit ghz wstate qft qftentangled qaoa vqe_su2)
+queue=()
+for fam in "${shard_order[@]}"; do queue+=("rel_${fam}"); done
+if [[ -n "$prof_bin" ]]; then
+  for fam in "${shard_order[@]}"; do queue+=("prof_${fam}"); done
+fi
+
+cleanup_and_exit() {
+  echo "verify_baseline: interrupted; terminating shard runners (logs preserved in $run_dir)" >&2
+  local p
+  for p in $(jobs -p); do kill -TERM "$p" 2>/dev/null; done
+  wait
+  exit 143
+}
+trap cleanup_and_exit INT TERM
+
+declare -A pid_task pid_dev
+free_devices=("${devices[@]}")
+sched_t0=$(date +%s.%N)
+while (( ${#queue[@]} > 0 || ${#pid_task[@]} > 0 )); do
+  while (( ${#queue[@]} > 0 && ${#free_devices[@]} > 0 )); do
+    dev="${free_devices[0]}"
+    if [[ ! "$dev" =~ ^[0-9]+$ ]]; then
+      free_devices=("${free_devices[@]:1}")
+      continue  # 防御:池内混入空/脏设备号时不派片,直接丢弃该槽位
+    fi
+    task="${queue[0]}"; queue=("${queue[@]:1}")
+    free_devices=("${free_devices[@]:1}")
+    pass="${task%%_*}"; fam="${task#*_}"
+    bin="$raw_bin"; [[ "$pass" == prof ]] && bin="$prof_bin"
+    run_shard "$task" "$bin" "$dev" "$run_dir/logs/${task}.txt" "$run_dir/spec.${task}.txt" &
+    pid_task[$!]="$task"
+    pid_dev[$!]="$dev"
+    echo "launch task=$task dev=$dev pid=$!" >>"$run_dir/schedule.txt"
+  done
+  (( ${#pid_task[@]} > 0 )) || continue
+  finished=""
+  wait -n -p finished || true
+  [[ -n "${finished:-}" ]] || continue
+  if [[ -z "${pid_task[$finished]:-}" ]]; then
+    continue  # 非本调度器启动的残留子进程(wait -n 可能返回外来 pid),跳过
+  fi
+  wait "$finished"
+  rc=$?
+  echo "finish task=${pid_task[$finished]} pid=$finished rc=$rc" >>"$run_dir/schedule.txt"
+  free_devices+=("${pid_dev[$finished]}")
+  unset "pid_task[$finished]" "pid_dev[$finished]"
+done
+trap - INT TERM
+sched_wall=$(awk -v a="$sched_t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f",b-a}')
+echo "verify_baseline: scheduler wall_s=$sched_wall (含设备预检 ${probe_wall}s)"
+echo "verify_baseline: run artifacts: $run_dir"
+grep -h '^SHARD ' "$run_dir/logs/"*.txt | sort
+
+# ---- 完整性检查(位于冻结比对器之前):按构建分别核对每遍 85 例 ----
+passes="rel"
+[[ -n "$prof_bin" ]] && passes="rel prof"
+if ! python3 "$root/scripts/verify_completeness.py" "$run_dir" $passes; then
+  exit 1
+fi
+
+# ---- 按矩阵族序确定性拼接,只取记录行,喂给原封不动的冻结比对器 ----
+: >"$run_dir/new_all.txt"
+for fam in ghz wstate qft qftentangled qaoa vqe_su2 randomcircuit; do
+  grep -hE '^(OK|REJECT) ' "$run_dir/logs/rel_${fam}.txt" >>"$run_dir/new_all.txt"
+done
+if [[ -n "$prof_bin" ]]; then
+  : >"$run_dir/prof_all.txt"
+  for fam in ghz wstate qft qftentangled qaoa vqe_su2 randomcircuit; do
+    grep -hE '^(OK|REJECT) ' "$run_dir/logs/prof_${fam}.txt" >>"$run_dir/prof_all.txt"
+  done
 fi
 
 python3 - "$root/tests/data/baseline/stage2_r1_raw.txt" \
-          "$root/tests/data/baseline/stage2_r1_hipsz.txt" "$out_dir" <<'PY'
+          "$root/tests/data/baseline/stage2_r1_hipsz.txt" "$run_dir" <<'PY'
 import re, sys
 
 OK_FIELDS = ["n", "codec", "eb", "b", "g", "norm", "digest", "blocks", "rounds", "det"]
@@ -146,3 +334,4 @@ for codec, frozen_file in (("raw", fraw), ("hipsz", fh)):
 print("verify_baseline:", "OK (frozen baseline reproduced)" if all_ok else "MISMATCH")
 sys.exit(0 if all_ok else 1)
 PY
+exit $?

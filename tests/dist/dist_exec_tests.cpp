@@ -483,23 +483,45 @@ TEST_CASE("stats is cached: root alone reading does not hang", "[dist][stats]") 
   CHECK(std::abs(result.norm() - 1.0) < 1e-9);
 }
 
-TEST_CASE("mqt 24q digest-tier circuits run end to end; dynamic circuit is rejected",
+TEST_CASE("mqt 24q tier: analytic families exact, others invariant; dynamic rejected",
           "[dist][mqt24]") {
   // 语料路径经编译宏注入(同 qasm/corpus 测试);环境变量可覆盖。
   // 历史缺陷修复:此前仅读环境变量,而 CMake 只传编译宏 —— 该用例在
   // 直跑二进制的场景被静默 SKIP(SKIP 不计失败),矩阵覆盖实际缺失。
   // 24q 档读取入库副本(tests/data/qasm/corpus/mqt24/,生成器自动发布),
-  // 不依赖本地 MQT 语料;数值验证走冻结基线,此处只查不变量。
+  // 不依赖本地 MQT 语料。
+  // 判据分层:GHZ/W 态解析可解,在此精确断言振幅模(端点与 weight-1
+  // 指数集合对位序约定不变,与生成器位序解耦);其余族无廉价解析解,
+  // 只查范数+轮次不变量 —— 范数不作独立正确性证据,非解析族的完整
+  // 数值校验由冻结基线腿(verify_baseline)承担。
   const char* env_dir = std::getenv("COMPQSIM_TESTS_DATA_DIR");
   const std::string data_dir =
       std::string(env_dir != nullptr ? env_dir : COMPQSIM_TESTS_DATA_DIR);
   const std::string base = data_dir + "/qasm/corpus/mqt24/";
   const char* ok_cases[] = {"ghz",    "wstate", "qft", "qftentangled",
                             "qaoa",   "vqe_su2", "randomcircuit"};
+  const std::uint64_t dim24 = std::uint64_t{1} << 24;
   for (const char* name : ok_cases) {
     const Circuit circuit = compqsim::load_qasm2(base + name + "_24q.qasm");
     Options options;  // 默认 b=min(24,16)=16 → 256 块,np=8 时 32 块/rank
     auto result = compqsim::simulate(circuit, options);
+    if (std::string(name) == "ghz") {
+      // GHZ = (|0…0⟩ + |1…1⟩)/√2:两端点模 1/√2,其余为 0。
+      const double inv = std::sqrt(0.5);
+      CHECK(std::abs(std::abs(result.amplitude(0)) - inv) < 1e-9);
+      CHECK(std::abs(std::abs(result.amplitude(dim24 - 1)) - inv) < 1e-9);
+      CHECK(std::abs(result.amplitude(1)) < 1e-9);
+      CHECK(std::abs(result.amplitude((dim24 >> 1) + 1)) < 1e-9);
+    } else if (std::string(name) == "wstate") {
+      // |W⟩ = Σ_k |e_k⟩/√24:weight-1 指数集合 {2^k} 模 1/√24,
+      // |0⟩ 与 weight-2 索引为 0(集合对位序翻转不变)。
+      const double w = 1.0 / std::sqrt(24.0);
+      for (unsigned k = 0; k < 24; ++k) {
+        CHECK(std::abs(std::abs(result.amplitude(std::uint64_t{1} << k)) - w) < 1e-9);
+      }
+      CHECK(std::abs(result.amplitude(0)) < 1e-9);
+      CHECK(std::abs(result.amplitude(3)) < 1e-9);
+    }
     CHECK(std::abs(result.norm() - 1.0) < 1e-9);  // Raw 精确:范数保持
 #if COMPQSIM_PROFILING
     CHECK(result.stats().groups == expected_groups_total(circuit, options));

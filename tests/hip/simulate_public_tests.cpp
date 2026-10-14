@@ -56,6 +56,20 @@ TEST_CASE("public simulate runs bell end to end", "[simulate][public]") {
 #endif
 }
 
+TEST_CASE("public simulate runs identity-only circuits with barriers", "[simulate][public]") {
+  // 全 I 门 + barrier 是合法输入:空计划 + barrier 无执行语义,
+  // 端到端保持 |0..0> 而非报错(自 unit/simulate_tests 迁入 —— 该用例
+  // 调用真实 simulate,属 E2E 而非 unit;CPU-only 构建的 stub 负例留在原处)。
+  const Circuit circuit = CircuitBuilder(2).id(0).barrier({0, 1}).id(1).build();
+  const Options options;
+  auto result = compqsim::simulate(circuit, options);
+
+  REQUIRE(result.num_qubits() == 2);
+  CHECK(std::abs(result.amplitude(0) - C(1.0, 0.0)) < 1e-12);
+  CHECK(std::abs(result.amplitude(3)) < 1e-12);
+  CHECK(std::abs(result.norm() - 1.0) < 1e-12);
+}
+
 TEST_CASE("public simulate applies global phase exactly once", "[simulate][public]") {
   Circuit circuit = CircuitBuilder(2).h(0).build();
   circuit.global_phase = 0.5;  // 程序化设置;QASM 无法表达

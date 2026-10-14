@@ -61,6 +61,11 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 
 | 删除/改名内容 | 时间 | 替代证据 |
 |---|---|---|
+| unit simulate 的 Bell/identity-barrier 用例（真实 simulate 调用） | 3b | Bell 为 simulate_public 纯重复（吸收 real/imag 拆分断言后删除）;identity/barrier 迁入 simulate_public（E2E 档）;CPU-only stub 负例保留原位 |
+| wire_fault 四类本地解码变异（bad-length/unknown-codec/truncated/bad-magic） | 3d | 与 unit/wire_format_tests 恶意报文逐字节相同,回归单元层;MPI 可执行只留 corrupt-transfer 真线增量;生产 exchange 协同失败由 exchange_tests 覆盖 |
+
+| 删除/改名内容 | 时间 | 替代证据 |
+|---|---|---|
 | executor_corpus_hip.cpp 完整 dense 语料重跑(49 金值 ×3 份样板之一) | 3a | kernel 数学由 executor_hip_tests 基矢/全门矩阵覆盖;生产路径金值由 hip_runtime_corpus(simulate)承担;加载样板并入 support/mqt_corpus.hpp |
 | simulate_corpus 逐例 probability 求和循环 | 3a | 全振幅已对照金值;probability 契约由 dist/collective 查询测试集中覆盖 |
 

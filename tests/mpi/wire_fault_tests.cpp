@@ -1,13 +1,12 @@
 // 可检测故障注入(np=2,独立可执行)。
-// 场景(argv[1]):bad-length / unknown-codec / truncated / bad-magic /
-// corrupt-transfer(真实传输后损坏)。位翻转静默损坏不在 v1 声称范围
-//(无校验和,后移项)—— 此处只验证可检测类全部失败得响亮。
-// 门控:bad-length/bad-magic/corrupt-transfer 验证的头部一致性
-// 与 magic 检查为契约检查(仅契约构建编译);unknown-codec(解析必需)
-// 与 truncated(保留的 need 守卫)两构建都拒绝。
-// 每 rank 检查后经 AND 汇聚,保证双端一致判定,退出码非零即失败。
+// 本可执行只承载"真实线路"增量:corrupt-transfer —— rank0 改坏
+// payload_len 后经真实 MPI_Send 传输,rank1 接收并解码必须抛错。
+// 四类本地解码变异(bad-length/unknown-codec/truncated/bad-magic)与
+// tests/unit/wire_format_tests 的恶意报文逐字节相同,已回归单元层,不再
+// 经 MPI 二进制重跑(删除-替代关系见 tests/COVERAGE.md)。
+// 生产 exchange 的协同失败/就绪拒绝路径由 mpi/exchange_tests 覆盖。
+// 每 rank 检查后经 AND 汇聚,双端一致判定,退出码非零即失败。
 #include <cstdio>
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -59,7 +58,7 @@ int main(int argc, char** argv) {
   char**& argv_ref = argv;
   const compqsim::ExecutionSessionInfo info =
       compqsim::initialize_execution_session(argc_ref, argv_ref);
-  const std::string scenario = argc > 1 ? argv[1] : "all";
+  static_cast<void>(argc > 1 ? argv[1] : "all");  // 场景参数保留兼容入口
   bool ok = true;
 
   const cf::CompressedBlock sample = sample_block(7);
@@ -71,33 +70,8 @@ int main(int argc, char** argv) {
     ok = false;
   }
 
-  const bool want = scenario == "all";
 #if COMPQSIM_CONTRACT_CHECKS
-  if (ok && (want || scenario == "bad-length")) {
-    std::vector<std::byte> bytes = good;
-    bytes[9] = std::byte{0x7F};  // payload_len 低字节放大
-    ok = expect_decode_throw(bytes, "inconsistent", info.rank) && ok;
-  }
-#endif
-  if (ok && (want || scenario == "unknown-codec")) {
-    std::vector<std::byte> bytes = good;
-    bytes[21] = std::byte{9};  // 信封 codec 码
-    ok = expect_decode_throw(bytes, "unknown codec", info.rank) && ok;
-  }
-  if (ok && (want || scenario == "truncated")) {
-    // 声明 2 个信封但只含 1 个 → 第二信封解析在中途耗尽(Reader 截断路径;
-    // 头部一致性检查不被触发)。
-    std::vector<std::byte> bytes = good;
-    bytes[7] = std::byte{2};
-    ok = expect_decode_throw(bytes, "truncated", info.rank) && ok;
-  }
-#if COMPQSIM_CONTRACT_CHECKS
-  if (ok && (want || scenario == "bad-magic")) {
-    std::vector<std::byte> bytes = good;
-    bytes[0] = std::byte{0x00};
-    ok = expect_decode_throw(bytes, "magic", info.rank) && ok;
-  }
-  if (ok && (want || scenario == "corrupt-transfer")) {
+  {
     // 真实传输后损坏:rank0 改坏 payload_len 再发送;rank1 接收并解码,
     // 必须抛错(描述协商长度的契约由 Get_count 防御另行覆盖)。
     std::vector<std::byte> bytes = good;
@@ -112,12 +86,20 @@ int main(int argc, char** argv) {
       ok = expect_decode_throw(recv, "inconsistent", info.rank) && ok;
     }
   }
+#else
+  // 非契约构建:头部一致性检查未编译,本可执行无可执行增量 —— 明确报
+  // NOT_RUN 而非假绿(契约场景由 Debug 构建的 ctest 注册承载)。
+  if (info.rank == 0) {
+    std::printf("wire fault tests: NOT_RUN (contract checks off; see debug build)\n");
+  }
+  compqsim::finalize_execution_session();
+  return 0;
 #endif
 
   const bool all_ok = comm::allreduce_and(ok);
   if (info.rank == 0) {
-    std::printf("wire fault tests [%s]: %s\n", scenario.c_str(),
-                all_ok ? "OK (all detectable corruptions rejected)" : "FAIL");
+    std::printf("wire fault tests [corrupt-transfer]: %s\n",
+                all_ok ? "OK (real-wire corruption rejected)" : "FAIL");
   }
   compqsim::finalize_execution_session();
   return all_ok ? 0 : 1;

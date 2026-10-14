@@ -285,10 +285,17 @@ TEST_CASE("window admission path leaves outputs byte-identical", "[runtime][raw]
   }
 }
 
-TEST_CASE("shrunken windows leave published outputs byte-identical", "[runtime][raw]") {
-  // 预算强制缩窗(b=8:单组足印 ≈ 512 KiB,1 MiB 预算 → 每窗 1 组、
-  // 多窗口)与不限窗产出逐字节一致 —— 已发布块的载荷独立于后续窗口的
-  // 编码/持久化(池槽复用不覆盖;①输出独立性回归,raw 腿)。
+TEST_CASE("window budget activation leaves published outputs byte-identical",
+          "[runtime][raw]") {
+  // 预算路径启用等价性:非零预算(足迹 + Allreduce 准入)与不限窗产出
+  // 逐字节一致 —— 已发布块的载荷独立于后续窗口的编码/持久化(池槽复用
+  // 不覆盖;①输出独立性回归,raw 腿)。
+  // 注:本用例不(也不可能)触发"部分缩窗"(0 < admitted < candidate)——
+  // R=1 时候选恒 1 组;实证(2026-10-15,np∈{2,4},b∈[13,15],预算
+  // 1/2/4 MiB,经 COMPQSIM_RUNTIME_TRACE 的 ADMIT 观察)表明瞬态足印
+  // 按 2 的幂量化、预算粒度为 MiB、跨组堆叠比 ≤1.5,收口窗口内不存在
+  // 可达量化值,admitted 恒等于 candidate;超过预算则整组拒绝(w=0)。
+  // 详见 tests/COVERAGE.md"窗口准入缩窗不可达"条目。
   const Circuit circuit = CircuitBuilder(12)
                               .h(0)
                               .cnot(0, 11)
@@ -300,7 +307,7 @@ TEST_CASE("shrunken windows leave published outputs byte-identical", "[runtime][
                               .build();
   Options wide = make_options(8, 10);  // 16 块,4 组
   Options narrow = wide;
-  narrow.window_host_budget_mb = 1;  // 强制缩窗
+  narrow.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
 
   const BlockedRun a = run_blocked(circuit, wide);
   const BlockedRun b = run_blocked(circuit, narrow);

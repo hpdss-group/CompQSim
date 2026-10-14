@@ -2,11 +2,15 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
 #include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -200,6 +204,50 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
   return after <= total_room;
 }
 
+// ---- 运行时观察点(仅测试/诊断消费;不进公开 API) ----
+// COMPQSIM_RUNTIME_TRACE=<file>:事件行经单次 append write 追加(行级原子),
+// 未设置环境变量时仅一次 fd 判断,零额外开销:
+//   EXEC stage=<i> group=<g> rank=<r>      —— 本 rank 真实执行完成的组
+//   ADMIT stage=<i> candidate=<c> admitted=<w> —— 窗口准入决策(仅 rank 0)
+int runtime_trace_fd() {
+  static const int fd = []() {
+    const char* path = std::getenv("COMPQSIM_RUNTIME_TRACE");
+    if (path == nullptr || *path == '\0') {
+      return -1;
+    }
+    return ::open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  }();
+  return fd;
+}
+
+void trace_exec(std::size_t stage_index, std::uint64_t group, int rank) {
+  const int fd = runtime_trace_fd();
+  if (fd < 0) {
+    return;
+  }
+  char buf[96];
+  const int n = std::snprintf(buf, sizeof buf, "EXEC stage=%zu group=%llu rank=%d\n",
+                              stage_index, static_cast<unsigned long long>(group), rank);
+  if (n > 0) {
+    (void)::write(fd, buf, static_cast<std::size_t>(n));
+  }
+}
+
+void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t admitted) {
+  const int fd = runtime_trace_fd();
+  if (fd < 0) {
+    return;
+  }
+  char buf[112];
+  const int n = std::snprintf(buf, sizeof buf,
+                              "ADMIT stage=%zu candidate=%llu admitted=%llu\n", stage_index,
+                              static_cast<unsigned long long>(candidate),
+                              static_cast<unsigned long long>(admitted));
+  if (n > 0) {
+    (void)::write(fd, buf, static_cast<std::size_t>(n));
+  }
+}
+
 // ---- 组计算与本地发布(③:executor 即新持有者)----
 
 // 前瞻预取的在途交换(驱动内类型;交替推进用)。
@@ -207,9 +255,9 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
 // ④:经 GroupOperation 推进式执行,与预取交换交替推进(当前 Group 的
 // 设备工作期间推进下一窗口输入传输)。
 std::vector<compression::CompressedBlock> compute_window_groups(
-    const Stage& stage, const StagePreparation& prep, const BlockGroupIterator& it,
-    const WindowSchedule& window, const Options& options, ExecutionContext& context,
-    const std::map<BlockId, compression::CompressedBlock>& inputs,
+    const Stage& stage, std::size_t stage_index, const StagePreparation& prep,
+    const BlockGroupIterator& it, const WindowSchedule& window, const Options& options,
+    ExecutionContext& context, const std::map<BlockId, compression::CompressedBlock>& inputs,
     const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
     communication::ExchangeOperation* prefetch_op) {
   std::uint64_t my_outputs = 0;
@@ -253,6 +301,7 @@ std::vector<compression::CompressedBlock> compute_window_groups(
     for (auto& block : op.take_outputs()) {
       outputs.push_back(std::move(block));  // 容量已预留,指针稳定
     }
+    trace_exec(stage_index, g, me);
     if constexpr (kProfiling) {
       stats.groups++;
       stats.blocks_materialized += bpg;
@@ -342,7 +391,8 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
                          const StageDistribution& source, CompressedState& state,
                          const Options& options, std::uint64_t bpg,
                          std::uint64_t capacity_bound, std::uint64_t window_budget,
-                         int me, std::uint64_t coexistence_bytes) {
+                         int me, std::uint64_t coexistence_bytes,
+                         std::size_t stage_index) {
   const std::uint64_t cand_size =
       scheduler.candidate_count(it.group_count() - cursor);
   const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
@@ -374,6 +424,9 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   const bool pf = window_budget == 0 || coexistence_bytes <= window_budget;
   const std::uint64_t packed = (w << 1) | (pf ? std::uint64_t{1} : std::uint64_t{0});
   const std::uint64_t decided = communication::allreduce_min_u64(packed);
+  if (me == 0) {
+    trace_admit(stage_index, cand_size, decided >> 1);
+  }
   return AdmitResult{decided >> 1, (decided & 1) != 0};
 }
 
@@ -410,7 +463,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   // Stage 更早窗口触碰),源推导因此静态可靠。
   StageDistribution current = StageDistribution::initial(plan.layout, R);
 
-  for (const Stage& stage : plan.stages) {
+  for (std::size_t si = 0; si < plan.stages.size(); ++si) {
+    const Stage& stage = plan.stages[si];
     const StagePreparation prep = prepare_stage(stage, b);
     BlockGroupIterator it(plan.layout, stage.inner);
     const std::uint64_t bpg = it.blocks_per_group();
@@ -435,7 +489,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
       const AdmitResult res =
           admit_window(it, at_cursor, scheduler, current, state, options, bpg,
-                       capacity_bound, window_budget, me, 0);
+                       capacity_bound, window_budget, me, 0, si);
       if (res.w == 0) {
         throw UniformConfigError(
             "window admission: a single group is inadmissible (transient/persistent "
@@ -493,7 +547,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       if (next_cursor < group_count) {
         const AdmitResult next_res =
             admit_window(it, next_cursor, scheduler, current, state, options, bpg,
-                         capacity_bound, window_budget, me, 0);
+                         capacity_bound, window_budget, me, 0, si);
         if (next_res.w == 0) {
           // 分支三(静止点拒绝):此刻当前窗口交换已完成、计算未开始、
           // 无在途请求 —— 安全点,协调一致普通返回。
@@ -517,7 +571,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
       // ---- 组计算(推进式;与预取交换交替推进)→ 本地发布 ----
       std::vector<compression::CompressedBlock> outputs = compute_window_groups(
-          stage, prep, it, window, options, context, inputs, state, bpg, me, stats,
+          stage, si, prep, it, window, options, context, inputs, state, bpg, me, stats,
           prefetch.active ? &prefetch.op : nullptr);
       publish_outputs(state, options, std::move(outputs), block_bytes, capacity_bound);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。

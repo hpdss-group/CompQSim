@@ -256,12 +256,16 @@ TEST_CASE("amplitude fetch is bit-exact across np (owner decode + bcast)", "[dis
   CHECK_FALSE(std::signbit(result.amplitude(1).real()));  // 对照:+0.0 保持
 }
 
-TEST_CASE("tiny window budget preserves results", "[dist][window]") {
+TEST_CASE("window budget activation preserves results across ranks", "[dist][window]") {
+  // 预算启用等价性(np≥2 腿):非零预算走足迹 + 集体准入,结果仍与
+  // 独立参考一致。注:本用例不触发部分缩窗(0 < admitted < candidate)
+  // ——该状态在当前运行时结构不可达,见 tests/COVERAGE.md"窗口准入
+  // 缩窗不可达"条目。
   const Circuit circuit = layered_random_circuit(8, 3, 31337u);
   Options options;
   options.block_qubits = 2;
   options.group_qubits = 4;
-  options.window_host_budget_mb = 1;  // 强制缩窗(单组可容纳)
+  options.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
 
   auto result = compqsim::simulate(circuit, options);
   compqsim::test::require_amplitudes_close(result.amplitudes(all_indices(8)),

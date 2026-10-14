@@ -275,10 +275,14 @@ TEST_CASE("hipsz result queries use lazy device decode and stay correct", "[runt
   CHECK(std::abs(result.z_expectation({0}) - 0.0) < 1e-3);  // H(0) 后 ⟨Z⟩≈0
 }
 
-TEST_CASE("hipsz shrunken windows leave published outputs byte-identical",
+TEST_CASE("hipsz window budget activation leaves published outputs byte-identical",
           "[runtime][hipsz]") {
-  // ①输出独立性回归,hipSZ 腿:预算强制缩窗与不限窗产出逐字节一致
-  //(编码按块独立且确定,窗口划分不得改变已发布载荷;池槽复用不覆盖)。
+  // ①输出独立性回归,hipSZ 腿:预算路径启用(足迹 + Allreduce 准入)与
+  // 不限窗产出逐字节一致(编码按块独立且确定,窗口划分不得改变已发布
+  // 载荷;池槽复用不覆盖)。
+  // 注:部分缩窗(0 < admitted < candidate)在当前运行时结构不可达,
+  // 本用例验证的是预算启用等价性而非缩窗 —— 依据见 runtime_raw_tests
+  // 同名用例注释与 tests/COVERAGE.md"窗口准入缩窗不可达"条目。
   const Circuit circuit = CircuitBuilder(12)
                               .h(0)
                               .cnot(0, 11)
@@ -290,7 +294,7 @@ TEST_CASE("hipsz shrunken windows leave published outputs byte-identical",
                               .build();
   const Options wide = hipsz_options(8, 10, 1e-6);  // 16 块,4 组
   Options narrow = wide;
-  narrow.window_host_budget_mb = 1;  // 强制缩窗(raw 回退上界主导足印)
+  narrow.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
 
   const DistRun a = run_dist(circuit, wide);
   const DistRun b = run_dist(circuit, narrow);

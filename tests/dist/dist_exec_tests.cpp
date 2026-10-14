@@ -30,6 +30,7 @@
 #include "runtime/simulate_internal.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "support/amplitude_checks.hpp"
+#include "support/index_helpers.hpp"
 #include "support/reference_sim.hpp"
 
 using compqsim::Circuit;
@@ -103,15 +104,6 @@ std::uint64_t expected_groups_total(const Circuit& circuit, const Options& optio
   return groups;
 }
 
-std::vector<std::uint64_t> all_indices(std::size_t n) {
-  const std::uint64_t dim = std::uint64_t{1} << n;
-  std::vector<std::uint64_t> indices(static_cast<std::size_t>(dim));
-  for (std::uint64_t i = 0; i < dim; ++i) {
-    indices[static_cast<std::size_t>(i)] = i;
-  }
-  return indices;
-}
-
 }  // namespace
 
 TEST_CASE("alternate deterministic executor policy yields identical results", "[dist][exec]") {
@@ -152,7 +144,7 @@ TEST_CASE("alternate deterministic executor policy yields identical results", "[
   }
 
   // 位级一致:逐振幅 ==(不经容差;两路径每组浮点序列相同)。
-  const auto indices = all_indices(9);
+  const auto indices = compqsim::test::all_indices(9);
   const auto a = baseline.amplitudes(indices);
   const auto b = shifted.amplitudes(indices);
   REQUIRE(a.size() == b.size());
@@ -179,7 +171,7 @@ TEST_CASE("forced-sharding random circuits match the cpu reference", "[dist][exe
     REQUIRE(p.layout.num_blocks() >= 2 * static_cast<std::uint64_t>(w.size));
 
     auto result = compqsim::simulate(circuit, options);
-    const std::vector<C> got = result.amplitudes(all_indices(n));
+    const std::vector<C> got = result.amplitudes(compqsim::test::all_indices(n));
     compqsim::test::require_amplitudes_close(got,
                                              compqsim::test::reference_statevector(circuit));
     CHECK(std::abs(result.norm() - 1.0) < 1e-9);
@@ -223,7 +215,7 @@ TEST_CASE("execution covers each planned group exactly once with exact results",
 
   // ① 数值:全态对照独立参考。
   compqsim::test::require_amplitudes_close(
-      result.amplitudes(all_indices(9)),
+      result.amplitudes(compqsim::test::all_indices(9)),
       compqsim::test::reference_statevector(circuit));
 
   // ② 全局恰一次:本 rank EXEC 集合 → 指示向量;span 归约后全 1。
@@ -273,7 +265,7 @@ TEST_CASE("collective queries agree with the reference", "[dist][query]") {
   const C a5 = result.amplitude(5);
   CHECK(std::abs(a5 - want[5]) < 1e-9);
   CHECK(std::abs(result.probability(5) - std::norm(want[5])) < 1e-9);
-  const std::vector<C> got = result.amplitudes(all_indices(8));
+  const std::vector<C> got = result.amplitudes(compqsim::test::all_indices(8));
   compqsim::test::require_amplitudes_close(got, want);
   // Pauli-Z 串期望:对照参考逐点求和。
   double z_ref = 0.0;
@@ -312,7 +304,7 @@ TEST_CASE("window budget activation preserves results across ranks", "[dist][win
   options.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
 
   auto result = compqsim::simulate(circuit, options);
-  compqsim::test::require_amplitudes_close(result.amplitudes(all_indices(8)),
+  compqsim::test::require_amplitudes_close(result.amplitudes(compqsim::test::all_indices(8)),
                                            compqsim::test::reference_statevector(circuit));
 }
 
@@ -333,7 +325,7 @@ TEST_CASE("hipsz engages within the error budget across ranks", "[dist][hipsz]")
 #endif
 
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  const std::vector<C> got = result.amplitudes(all_indices(14));
+  const std::vector<C> got = result.amplitudes(compqsim::test::all_indices(14));
   double sum_eb = 0.0;
   for (const double eb : result.stats().encode_round_error_bounds) {
     sum_eb += eb;
@@ -388,7 +380,7 @@ TEST_CASE("empty shard boundary: blocks fewer than ranks", "[dist][boundary]") {
   options.group_qubits = 3;
 
   auto result = compqsim::simulate(circuit, options);
-  const std::vector<C> got = result.amplitudes(all_indices(3));
+  const std::vector<C> got = result.amplitudes(compqsim::test::all_indices(3));
   compqsim::test::require_amplitudes_close(got,
                                            compqsim::test::reference_statevector(circuit));
   CHECK(std::abs(result.norm() - 1.0) < 1e-9);
@@ -401,7 +393,7 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
   Options options;  // 默认 b=min(n,16)=n → 单块单组
 
   auto result = compqsim::simulate(circuit, options);
-  compqsim::test::require_amplitudes_close(result.amplitudes(all_indices(4)),
+  compqsim::test::require_amplitudes_close(result.amplitudes(compqsim::test::all_indices(4)),
                                            compqsim::test::reference_statevector(circuit));
 #if COMPQSIM_PROFILING
   CHECK(result.stats().groups == expected_groups_total(circuit, options));

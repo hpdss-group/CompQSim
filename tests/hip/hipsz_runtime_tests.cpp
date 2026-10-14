@@ -25,6 +25,7 @@
 #include "runtime/runtime.hpp"
 #include "runtime/window_driver.hpp"
 #include "state/compressed_state.hpp"
+#include "hip/support/hip_diff_helpers.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/reference_sim.hpp"
 
@@ -79,14 +80,6 @@ DistRun run_dist(const Circuit& circuit, const Options& options) {
   return DistRun{std::move(state), std::move(context)};
 }
 
-std::vector<C> full_state(SimulationResult& result, std::size_t n) {
-  const std::uint64_t dim = std::uint64_t{1} << n;
-  std::vector<std::uint64_t> indices(dim);
-  for (std::uint64_t i = 0; i < dim; ++i) {
-    indices[static_cast<std::size_t>(i)] = i;
-  }
-  return result.amplitudes(indices);
-}
 
 }  // namespace
 
@@ -109,7 +102,7 @@ TEST_CASE("hipsz tiny blocks fall back to raw and stay exact", "[runtime][hipsz]
 
   // 全回退 → 无压缩误差:对参考解释器达到 Raw 级容差。
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  compqsim::test::require_amplitudes_close(full_state(result, 8), want);
+  compqsim::test::require_amplitudes_close(compqsim::test::all_amplitudes(result, 8), want);
 }
 
 TEST_CASE("hipsz unsafe error bound falls back per block", "[runtime][hipsz]") {
@@ -122,7 +115,7 @@ TEST_CASE("hipsz unsafe error bound falls back per block", "[runtime][hipsz]") {
   CHECK(result.stats().raw_fallbacks > 0);
 #endif
   compqsim::test::require_amplitudes_close(
-      full_state(result, 8), compqsim::test::reference_statevector(circuit));
+      compqsim::test::all_amplitudes(result, 8), compqsim::test::reference_statevector(circuit));
 }
 
 TEST_CASE("hipsz engages for large blocks within the error budget", "[runtime][hipsz]") {
@@ -147,7 +140,7 @@ TEST_CASE("hipsz engages for large blocks within the error budget", "[runtime][h
   // 误差预算:‖ψ−ψ_ref‖₂ ≤ Σ_r ε_r · √(2N) + bound_fp。
   const std::size_t n = 14;
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  const std::vector<C> got = full_state(result, n);
+  const std::vector<C> got = compqsim::test::all_amplitudes(result, n);
   double sum_eb = 0.0;
   for (const double round_eb : stats.encode_round_error_bounds) {
     sum_eb += round_eb;
@@ -172,7 +165,7 @@ TEST_CASE("hipsz zero blocks decode correctly from |0..0> across stages", "[runt
   auto result = compqsim::simulate(circuit, options);
 
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  const std::vector<C> got = full_state(result, 12);
+  const std::vector<C> got = compqsim::test::all_amplitudes(result, 12);
   double sum_eb = 0.0;
   for (const double round_eb : result.stats().encode_round_error_bounds) {
     sum_eb += round_eb;
@@ -249,7 +242,7 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
                                                  context->stats(), options,
                                                  /*run_id=*/1);
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  const std::vector<C> got = full_state(result, 12);
+  const std::vector<C> got = compqsim::test::all_amplitudes(result, 12);
   double sum_eb = 0.0;
   for (const double round_eb : result.stats().encode_round_error_bounds) {
     sum_eb += round_eb;
@@ -265,7 +258,7 @@ TEST_CASE("hipsz result queries use lazy device decode and stay correct", "[runt
   // 查询发生在模拟返回之后(结果拥有最终态与自有解码资源)。
   CHECK(std::abs(result.norm() - 1.0) < 1e-6);
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  const std::vector<C> got = full_state(result, 10);
+  const std::vector<C> got = compqsim::test::all_amplitudes(result, 10);
   double sum_eb = 0.0;
   for (const double round_eb : result.stats().encode_round_error_bounds) {
     sum_eb += round_eb;

@@ -37,6 +37,7 @@
 #include "runtime/window_driver.hpp"
 #include "state/compressed_state.hpp"
 #include "support/amplitude_checks.hpp"
+#include "hip/support/hip_diff_helpers.hpp"
 #include "support/reference_sim.hpp"
 
 using compqsim::Amplitude;
@@ -68,27 +69,6 @@ std::vector<C> state_to_vector(const compqsim::CompressedState& state) {
 
 std::vector<C> run_reference(const Circuit& circuit) {
   return compqsim::test::reference_statevector(circuit);
-}
-
-// 稠密 HIP 差分对照(P1 路径,整态单缓冲)。
-std::vector<C> run_dense_hip(const Circuit& circuit) {
-  const std::size_t dim = std::size_t{1} << circuit.num_qubits;
-  std::vector<C> initial(dim, C(0.0, 0.0));
-  initial[0] = C(1.0, 0.0);
-  const auto prepared = compqsim::prepare_gates(circuit.ops, circuit.num_qubits);
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
-  compqsim::test::DeviceAmplitudeBuffer buffer(dim);
-  buffer.upload(initial.data(), stream);
-  compqsim::backend::hip::apply_gates(buffer.data(), dim, prepared.data(),
-                                      prepared.size(), stream);
-  REQUIRE(hipStreamSynchronize(stream) == hipSuccess);
-  std::vector<C> got(dim);
-  buffer.download(got.data(), stream);
-  REQUIRE(hipStreamSynchronize(stream) == hipSuccess);
-  REQUIRE(hipStreamDestroy(stream) == hipSuccess);
-  return got;
 }
 
 struct BlockedRun {
@@ -137,7 +117,7 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
   const BlockedRun run = run_blocked(circuit, options);
   const std::vector<C> got = state_to_vector(run.state);
   compqsim::test::require_amplitudes_close(got, run_reference(circuit));
-  compqsim::test::require_amplitudes_close(got, run_dense_hip(circuit));
+  compqsim::test::require_amplitudes_close(got, compqsim::test::dense_hip(circuit));
 
   // 统计(R=1:本 rank 执行全部组):块次 = stages × num_blocks。计数/时间
   // 断言仅在统计构建。

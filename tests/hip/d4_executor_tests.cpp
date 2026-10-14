@@ -23,6 +23,7 @@
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
 #include "hip/support/device_amplitude_buffer.hpp"
+#include "hip/support/hip_diff_helpers.hpp"
 #include "backend/executor.hpp"
 #include "backend/hip/executor.hpp"
 #include "planner/planner.hpp"
@@ -37,45 +38,17 @@ using C = std::complex<double>;
 
 namespace {
 
-std::vector<C> dense_hip(const Circuit& circuit) {
-  const std::size_t dim = std::size_t{1} << circuit.num_qubits;
-  std::vector<C> initial(dim, C(0.0, 0.0));
-  initial[0] = C(1.0, 0.0);
-  const auto prepared = compqsim::prepare_gates(circuit.ops, circuit.num_qubits);
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
-  compqsim::test::DeviceAmplitudeBuffer buffer(dim);
-  buffer.upload(initial.data(), stream);
-  compqsim::backend::hip::apply_gates(buffer.data(), dim, prepared.data(),
-                                      prepared.size(), stream);
-  REQUIRE(hipStreamSynchronize(stream) == hipSuccess);
-  std::vector<C> got(dim);
-  buffer.download(got.data(), stream);
-  REQUIRE(hipStreamSynchronize(stream) == hipSuccess);
-  REQUIRE(hipStreamDestroy(stream) == hipSuccess);
-  return got;
-}
-
-std::vector<C> all_amplitudes(SimulationResult& result, std::size_t n) {
-  const std::uint64_t dim = std::uint64_t{1} << n;
-  std::vector<std::uint64_t> indices(dim);
-  for (std::uint64_t i = 0; i < dim; ++i) {
-    indices[static_cast<std::size_t>(i)] = i;
-  }
-  return result.amplitudes(indices);
-}
-
 void check_blocked(const Circuit& circuit, std::size_t b, std::size_t g) {
   Options options;
   options.block_qubits = b;
   options.group_qubits = g;
   SimulationResult result = compqsim::simulate(circuit, options);
   compqsim::test::require_amplitudes_close(
-      all_amplitudes(result, circuit.num_qubits),
+      compqsim::test::all_amplitudes(result, circuit.num_qubits),
       compqsim::test::reference_statevector(circuit));
   compqsim::test::require_amplitudes_close(
-      all_amplitudes(result, circuit.num_qubits), dense_hip(circuit));
+      compqsim::test::all_amplitudes(result, circuit.num_qubits),
+      compqsim::test::dense_hip(circuit));
   REQUIRE(std::abs(result.norm() - 1.0) < 1e-10);
 }
 

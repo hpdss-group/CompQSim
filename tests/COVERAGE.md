@@ -61,6 +61,10 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 
 | 删除/改名内容 | 时间 | 替代证据 |
 |---|---|---|
+| dense_hip ×2 具名副本 + 全索引 ×3 具名/内联 | 3e | tests/hip/support/hip_diff_helpers.hpp 与 tests/support/index_helpers.hpp 唯一定义(依赖方向守卫允许区拆分:纯索引无 HIP 头,dense 差分在 tests/hip);run_dist/run_blocked 两份驱动保留各自文件(合并即万能 harness,不做) |
+
+| 删除/改名内容 | 时间 | 替代证据 |
+|---|---|---|
 | unit simulate 的 Bell/identity-barrier 用例（真实 simulate 调用） | 3b | Bell 为 simulate_public 纯重复（吸收 real/imag 拆分断言后删除）;identity/barrier 迁入 simulate_public（E2E 档）;CPU-only stub 负例保留原位 |
 | wire_fault 四类本地解码变异（bad-length/unknown-codec/truncated/bad-magic） | 3d | 与 unit/wire_format_tests 恶意报文逐字节相同,回归单元层;MPI 可执行只留 corrupt-transfer 真线增量;生产 exchange 协同失败由 exchange_tests 覆盖 |
 

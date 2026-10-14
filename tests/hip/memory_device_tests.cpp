@@ -19,6 +19,8 @@
 #include "planner/planner.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
+#include "support/amplitude_checks.hpp"
+#include "support/reference_sim.hpp"
 
 namespace {
 
@@ -145,6 +147,32 @@ TEST_CASE("residency and demotion: publish, materialize, accounting", "[memory][
 
   mgr.destroy_set(set);
   mgr.reclaim_idle(true);
+}
+
+TEST_CASE("forced device spill: end-to-end correctness and queries", "[memory][hip]") {
+  // 回归:紧设备预算强制溢出(产出驻留装不下 → 降级 Host)。此前门禁
+  // 全部运行在自动预算(从不溢出),该路径的正确性未被覆盖 —— 曾暴露
+  // staging 上传/下载槽混用覆写(norm≈0.01)。全流程 simulate + 查询
+  // 必须:数值正确、确有降级。
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.attach_device_allocator(0, mem::create_device_allocator(0));
+
+  const compqsim::Circuit circuit = mixed_circuit(12);
+  compqsim::Options options;
+  options.device_id = 0;
+  options.block_qubits = 8;   // 块 32KiB × 16 块 = 512KiB 态
+  options.group_qubits = 10;
+  options.device_memory_budget_mb = 5;  // 上下文余量外仅 ~0.8MiB 池 → 必然溢出
+  auto result = compqsim::simulate(circuit, options);
+  CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+
+  const std::vector<C> want = compqsim::test::reference_statevector(circuit);
+  std::vector<std::uint64_t> indices(want.size());
+  for (std::size_t i = 0; i < indices.size(); ++i) {
+    indices[i] = i;
+  }
+  compqsim::test::require_amplitudes_close(result.amplitudes(indices), want);
+  CHECK(mgr.device_spill_count() > 0);
 }
 
 TEST_CASE("simulate under old-result occupancy completes and queries", "[memory][hip]") {

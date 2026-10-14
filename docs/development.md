@@ -258,6 +258,20 @@ scripts/verify_baseline.sh   # 只读复核，绝不写冻结文件
     查询路径与多节点墙钟未在本记录内(blocked_sim 第 4 参数可追加查询
     计时;多节点验收为功能矩阵)。复现:基线 `git worktree` + 上述
     cmake 参数构建 release 基准即可。
+- **溢出(GPU 显存不够 → 降级 Host)工况实测(2026-10-14,n=26、1 GiB 态、
+  设备预算 256 MiB、blocked_sim 同负载;经 COMPQSIM_BENCH_DEVICE_MB/
+  MODES 注入)**:
+  - raw-wide:基线 ~78s → **~30s(-62%)**;hipSZ:基线 ~445s → **~314s
+    (-29%)**;hipSZ 自动预算(全驻留):~311s(-30%)。
+  - 正确性:raw norm=1.000000;hipSZ 溢出与全驻留 norm 逐位一致
+    (0.982656,31 轮有损累积误差的合法值)。
+  - 该工况曾暴露两个真实缺陷并已修复(均有回归测试/门禁覆盖):
+    ①staging 上传/延迟下载共用槽位,未消费的 D2H 被 H2D 覆写 → 结果
+    错误(norm≈0.01)——上传/下载槽分离,下载槽以票据制在被消费或强制
+    排干前不得复用;②层级核算逐槽扫描 O(n),分配热路径上 O(n²)
+    (n=26 hipSZ 自动预算 2291s)——增量计数 O(1)+ hipMemGetInfo 1s
+    时间缓存;③溢出失败路径的回收曾清空 Host 空闲表 → 每块 new+清零
+    churn,改为仅回收设备空闲。
 - 多节点验收:`scripts/run_dist_multinode.sh`(PASS/FAIL/NOT_RUN 口径);
   ③④里程碑各跑一轮,结果记录在本节(最近:12/12 PASS)。
 - 预算语义:`device_memory_budget_mb` 为会话内该设备总占用上界

@@ -21,6 +21,7 @@
 //   尚不可回收     = 状态标记,不重复计分配
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -171,6 +172,18 @@ class MemoryManager {
   };
 
   Slot& leased_slot(const BufferHandle& handle) const;  // 校验索引/generation/在租
+  void reclaim_device_idle(int device_id);  // 仅设备层空闲回收(按设备)
+  // ④修正:层级占用增量记账(分配尝试频繁,核算必须 O(1) —— 逐槽扫描
+  // 会造成 O(n²) 的灾难性退化)。free 读取按时间缓存(自动预算路径的
+  // hipMemGetInfo 不再逐次调用)。
+  struct TierCounters {
+    std::uint64_t in_use = 0;
+    std::uint64_t idle = 0;
+  };
+  void note_leased(const Slot& slot);
+  void note_released(const Slot& slot);
+  void note_idle_gone(const Slot& slot);
+  std::uint64_t cached_device_free(int device_id) const;
   Slot* find_free_slot(std::multimap<std::uint64_t, Slot*>& free_list,
                        std::uint64_t capacity, int device_id);
   Slot& create_slot(MemoryTier tier, std::uint64_t capacity, int device_id);
@@ -188,6 +201,12 @@ class MemoryManager {
   std::map<std::pair<int, std::string>, std::uint64_t> external_device_;
   std::map<std::string, std::uint64_t> external_host_;
   std::uint64_t device_spills_ = 0;
+  // 增量层级计数 + 设备总量/free 缓存。
+  TierCounters host_counters_;
+  std::map<int, TierCounters> device_counters_;
+  mutable std::map<int, std::uint64_t> device_total_cache_;
+  mutable std::map<int, std::pair<std::uint64_t, std::chrono::steady_clock::time_point>>
+      device_free_cache_;
 };
 
 // ---- 便利构造与块级只读访问(测试/线格式/初始化共用) ----

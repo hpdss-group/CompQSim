@@ -7,6 +7,7 @@
 //(单次冷查询 / 同块热循环 / 批量合并),多 rank 报告最慢 rank
 //(归约在计时区间之外)。端到端墙钟由本程序自行测量,不依赖 RunStats,
 // 不得以统计构建(Profiling)的数字冒充 Release 性能。
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -136,6 +137,18 @@ void run_mode(const Mode& mode, std::size_t n, unsigned layers, unsigned seed,
   options.group_qubits = mode.g;
   options.codec = mode.codec;
   options.abs_error_bound = mode.eb;
+  // 测量注入(默认关闭,行为不变):预算/模式过滤经环境变量,便于 offload
+  // 工况与大 qubit 负载的 A/B(基线与当前代码打同款补丁)。
+  if (const char* env = std::getenv("COMPQSIM_BENCH_DEVICE_MB")) {
+    options.device_memory_budget_mb =
+        static_cast<std::size_t>(std::atoi(env));
+  }
+  if (const char* env = std::getenv("COMPQSIM_BENCH_HOST_MB")) {
+    options.host_memory_budget_mb = static_cast<std::size_t>(std::atoi(env));
+  }
+  if (const char* env = std::getenv("COMPQSIM_BENCH_WINDOW_MB")) {
+    options.window_host_budget_mb = static_cast<std::size_t>(std::atoi(env));
+  }
 
   const auto t0 = std::chrono::steady_clock::now();
   compqsim::SimulationResult result = compqsim::simulate(circuit, options);
@@ -193,7 +206,22 @@ int main(int argc, char** argv) {
       {"raw-wide", 12, 16, "raw", 0.0},     // 宽工作集:段合并
       {"hipsz-wide", 12, 16, "hipsz", 1e-6},
   };
+  // 模式过滤(逗号分隔;空 = 全跑)。大 qubit 时跳过 dense(单块工作集
+  // 装不下),只跑分块模式。
+  std::vector<std::string> only;
+  if (const char* env = std::getenv("COMPQSIM_BENCH_MODES")) {
+    std::string list(env);
+    std::string token;
+    for (const char c : list) {
+      if (c == ',') { only.push_back(token); token.clear(); } else { token += c; }
+    }
+    if (!token.empty()) only.push_back(token);
+  }
   for (const Mode& mode : modes) {
+    if (!only.empty() &&
+        std::find(only.begin(), only.end(), mode.name) == only.end()) {
+      continue;
+    }
     try {
       run_mode(mode, n, layers, seed, queries);
     } catch (const std::exception& error) {

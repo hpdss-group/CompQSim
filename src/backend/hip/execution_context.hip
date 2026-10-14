@@ -65,23 +65,22 @@ __global__ void scale_working_set_kernel(double2* amps, std::uint64_t dim, doubl
 class PinnedStaging {
  public:
   PinnedStaging(std::uint64_t bytes, hipStream_t stream) : stream_(stream) {
-    slots_[0].bytes = bytes;
-    slots_[1].bytes = bytes;
-    for (auto& slot : slots_) {
-      hip_check(hipHostMalloc(&slot.ptr, bytes, hipHostMallocDefault),
+    for (auto* slot : {&upload_[0], &upload_[1], &down_[0], &down_[1]}) {
+      slot->bytes = bytes;
+      hip_check(hipHostMalloc(&slot->ptr, bytes, hipHostMallocDefault),
                 "hipHostMalloc(staging)");
-      hip_check(hipEventCreateWithFlags(&slot.done, hipEventDisableTiming),
+      hip_check(hipEventCreateWithFlags(&slot->done, hipEventDisableTiming),
                 "hipEventCreate(staging)");
     }
   }
   ~PinnedStaging() {
-    for (auto& slot : slots_) {
-      if (slot.ptr != nullptr) {
-        static_cast<void>(hipEventSynchronize(slot.done));
-        static_cast<void>(hipHostFree(slot.ptr));
+    for (auto* slot : {&upload_[0], &upload_[1], &down_[0], &down_[1]}) {
+      if (slot->ptr != nullptr) {
+        static_cast<void>(hipEventSynchronize(slot->done));
+        static_cast<void>(hipHostFree(slot->ptr));
       }
-      if (slot.done != nullptr) {
-        static_cast<void>(hipEventDestroy(slot.done));
+      if (slot->done != nullptr) {
+        static_cast<void>(hipEventDestroy(slot->done));
       }
     }
   }
@@ -96,12 +95,13 @@ class PinnedStaging {
   };
 
  public:
-  std::uint64_t slot_bytes() const noexcept { return slots_[0].bytes; }
+  std::uint64_t slot_bytes() const noexcept { return upload_[0].bytes; }
 
-  // host → pinned → 异步 H2D。复用槽位前等待其事件(有界,无悬挂写)。
+  // host → pinned → 异步 H2D(上传专用槽)。复用前等待该槽事件:事件
+  // 完成即 pinned 源字节已被 DMA 取走,覆写安全。
   void upload_async(const std::byte* host, std::uint64_t len, void* dev) {
-    Slot& slot = next();
-    hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging)");
+    Slot& slot = upload_[up_cursor_++ & 1];
+    hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging up)");
     if (len > slot.bytes) {
       throw std::invalid_argument("compqsim: staging payload exceeds staging capacity");
     }
@@ -118,44 +118,84 @@ class PinnedStaging {
     }
   }
 
-  // 未完成的异步下载(staging 槽 + 最终落点;host 须存活至 poll 完成)。
+  // 未完成的异步下载:票据身份 + 最终落点。host 须存活至 poll 报告完成
+  // 或该票据被强制排干(见 download_submit)。
   struct DownloadPending {
-    Slot* slot = nullptr;
+    void* slot = nullptr;      // 下载槽(不透明)
+    std::uint64_t ticket = 0;  // 提交票据:识别本提交(槽可能已被复用)
     std::byte* host = nullptr;
     std::uint64_t len = 0;
   };
 
   // ④:提交设备→pinned 的 D2H(不等待);最终 pinned→host 拷贝由
-  // poll_download 在事件完成后执行。host 须存活至 poll 报告完成。
+  // poll_download 在事件完成后执行。下载槽在被消费(或强制排干)前
+  // 绝不复用 —— 设备事件完成只证明 DMA 结束,不证明数据已被拷出;
+  // 与上传槽彻底分离,消除 H2D/D2H 混用覆写。两下载槽均在途时,
+  // 同步排干最旧提交(有界:至多两个未消费下载)。
   DownloadPending download_submit(std::byte* host, std::uint64_t len, const void* dev) {
-    Slot& slot = next();
-    hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging)");
-    if (len > slot.bytes) {
+    if (len > down_[0].bytes) {
       throw std::invalid_argument("compqsim: staging payload exceeds staging capacity");
     }
-    hip_check(hipMemcpyAsync(slot.ptr, dev, len, hipMemcpyDeviceToHost, stream_),
+    // 选槽:未被在途下载占用的槽;全忙 → 排干最旧。
+    Slot* slot = nullptr;
+    if (down_ticket_slot_[0] == 0) {
+      slot = &down_[0];
+    } else if (down_ticket_slot_[1] == 0) {
+      slot = &down_[1];
+    } else {
+      // 两槽均在途:排干票据较小(最旧)者 —— 有界等待,至多两个未消费下载。
+      const int idx = down_ticket_slot_[0] < down_ticket_slot_[1] ? 0 : 1;
+      force_drain(&down_[idx]);
+      slot = &down_[idx];
+    }
+    hip_check(hipEventSynchronize(slot->done), "hipEventSynchronize(staging down)");
+    hip_check(hipMemcpyAsync(slot->ptr, dev, len, hipMemcpyDeviceToHost, stream_),
               "hipMemcpyAsync(D2H)");
-    hip_check(hipEventRecord(slot.done, stream_), "hipEventRecord(staging D2H)");
-    return DownloadPending{&slot, host, len};
+    hip_check(hipEventRecord(slot->done, stream_), "hipEventRecord(staging D2H)");
+    const std::uint64_t ticket = ++ticket_;
+    down_ticket_slot_[slot == &down_[0] ? 0 : 1] = ticket;
+    down_host_[slot == &down_[0] ? 0 : 1] = host;
+    down_len_[slot == &down_[0] ? 0 : 1] = len;
+    return DownloadPending{slot, ticket, host, len};
   }
 
   // 推进单个提交:事件完成 → 执行最终 pinned→host 拷贝并返回 false;
-  // 未完成返回 true(不阻塞)。
+  // 未完成返回 true(不阻塞)。票据已被强制排干 → 直接返回 false。
   bool poll_download(const DownloadPending& pending) {
-    const hipError_t state = hipEventQuery(pending.slot->done);
+    const int idx = pending.slot == &down_[0] ? 0 : 1;
+    if (down_ticket_slot_[idx] != pending.ticket) {
+      return false;  // 已被强制排干(数据已落 host)
+    }
+    const hipError_t state = hipEventQuery(down_[idx].done);
     if (state == hipErrorNotReady) {
       return true;
     }
     hip_check(state, "hipEventQuery(staging D2H)");
-    std::memcpy(pending.host, pending.slot->ptr, pending.len);
+    deliver(idx);
     return false;
   }
 
  private:
-  Slot& next() { return slots_[cursor_++ & 1]; }
+  // 把已完成的下载槽数据拷出到其落点并释放槽。
+  void deliver(int idx) {
+    std::memcpy(down_host_[idx], down_[idx].ptr, down_len_[idx]);
+    down_ticket_slot_[idx] = 0;  // 槽空闲,可复用
+  }
 
-  Slot slots_[2];
-  std::uint64_t cursor_ = 0;
+  // 强制排干:等待事件并立即拷出(用于两槽全忙时的有界回收)。
+  void force_drain(Slot* slot) {
+    const int idx = slot == &down_[0] ? 0 : 1;
+    hip_check(hipEventSynchronize(slot->done), "hipEventSynchronize(staging drain)");
+    deliver(idx);
+  }
+
+  Slot upload_[2];   // H2D 专用(事件即可复用)
+  Slot down_[2];     // D2H 专用(消费后才可复用)
+  std::uint64_t up_cursor_ = 0;
+  std::uint64_t ticket_ = 0;                 // 提交票据单调递增
+  std::uint64_t down_ticket_slot_[2] = {0, 0};  // 0 = 槽空闲
+  std::byte* down_host_[2] = {nullptr, nullptr};
+  std::uint64_t down_len_[2] = {0, 0};
   hipStream_t stream_ = nullptr;
 };
 

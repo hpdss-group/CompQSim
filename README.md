@@ -10,7 +10,7 @@ A compression-centric quantum circuit simulator（以压缩态为中心的量子
 
 ```bash
 # 按开发指南的模板创建本地 CMakeUserPresets.json，然后：
-scripts/run_checks.sh          # 两固定构建 + ctest
+scripts/run_tests.sh fast     # 档位入口:fast/premerge/extended
 
 # 模拟一个电路（一卡一 rank；单进程直跑 = singleton）
 mpirun --allow-run-as-root -np 8 compqsim_cli --qasm circuit.qasm --simulate \

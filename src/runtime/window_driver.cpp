@@ -205,46 +205,42 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
 }
 
 // ---- 运行时观察点(仅测试/诊断消费;不进公开 API) ----
-// COMPQSIM_RUNTIME_TRACE=<file>:事件行经单次 append write 追加(行级原子),
-// 未设置环境变量时仅一次 fd 判断,零额外开销:
+// COMPQSIM_RUNTIME_TRACE=<file>:事件行追加(每次事件独立 open+单次
+// append write+close,行级原子;同一进程内的多个用例可各自启停 ——
+// 不缓存 fd,避免先运行的无 trace 用例把 fd=-1 缓存给后续用例)。
+// 未设置环境变量时仅一次 getenv 判断,其余零开销:
 //   EXEC stage=<i> group=<g> rank=<r>      —— 本 rank 真实执行完成的组
 //   ADMIT stage=<i> candidate=<c> admitted=<w> —— 窗口准入决策(仅 rank 0)
-int runtime_trace_fd() {
-  static const int fd = []() {
-    const char* path = std::getenv("COMPQSIM_RUNTIME_TRACE");
-    if (path == nullptr || *path == '\0') {
-      return -1;
-    }
-    return ::open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-  }();
-  return fd;
-}
-
-void trace_exec(std::size_t stage_index, std::uint64_t group, int rank) {
-  const int fd = runtime_trace_fd();
+void trace_line(const char* line, std::size_t n) {
+  const char* path = std::getenv("COMPQSIM_RUNTIME_TRACE");
+  if (path == nullptr || *path == '\0') {
+    return;
+  }
+  const int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd < 0) {
     return;
   }
+  (void)::write(fd, line, n);
+  (void)::close(fd);
+}
+
+void trace_exec(std::size_t stage_index, std::uint64_t group, int rank) {
   char buf[96];
   const int n = std::snprintf(buf, sizeof buf, "EXEC stage=%zu group=%llu rank=%d\n",
                               stage_index, static_cast<unsigned long long>(group), rank);
   if (n > 0) {
-    (void)::write(fd, buf, static_cast<std::size_t>(n));
+    trace_line(buf, static_cast<std::size_t>(n));
   }
 }
 
 void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t admitted) {
-  const int fd = runtime_trace_fd();
-  if (fd < 0) {
-    return;
-  }
   char buf[112];
   const int n = std::snprintf(buf, sizeof buf,
                               "ADMIT stage=%zu candidate=%llu admitted=%llu\n", stage_index,
                               static_cast<unsigned long long>(candidate),
                               static_cast<unsigned long long>(admitted));
   if (n > 0) {
-    (void)::write(fd, buf, static_cast<std::size_t>(n));
+    trace_line(buf, static_cast<std::size_t>(n));
   }
 }
 

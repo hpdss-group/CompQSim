@@ -149,39 +149,30 @@ cmake --build build/tmp-profiling -j
 ### 日常检查
 
 ```bash
-scripts/run_checks.sh
-# dtk-hip-debug + dtk-hip-release 的 configure/build/ctest:
-#   Release ctest = 数值正例 + 集体通信探针 + 代表性负例子集
-#   Debug   ctest = 全部契约负例（digest/交换协同失败/wire 五类故障注入）
-#                  + 同套数值正例
+scripts/run_tests.sh fast      # 纯逻辑单元+守卫+CLI(Release 构建,仅必要目标)
+scripts/run_tests.sh premerge  # fast + 小规模 HIP/codec/公共 API/最小 MPI/
+                               #       Debug 契约负例(两固定构建)
+scripts/run_tests.sh extended -- -R '<名字>'   # 定向小范围(透传 ctest 参数)
 ```
 
-### 分布式全量验收
+三档累计、按标签选择（unit/component/integration/e2e × cpu/hip/mpi × 模块 ×
+档位，见 CMakeLists 注册）；设备测试统一 `RESOURCE_LOCK(compqsim_gpu)`，
+`--parallel` 下安全。缺测即失败（--no-tests=error）。原 run_checks.sh /
+run_dist_checks.sh 已由本入口取代（旧四腿内容分别落在 premerge/extended）。
+
+### 分布式全量验收（extended 档）
 
 ```bash
-scripts/run_dist_checks.sh
-# 四腿（需先 run_checks.sh 全绿；①④腿需 MQT 语料，见下节）:
-#   ① Release dist 数值矩阵 np∈{1,2,4,8}（raw+hipSZ 同二进制）
-#      + MQT 金值 singleton + 集体通信探针
-#   ② Debug np∈{1,2} 负例 + 代表性正例 + 线路故障注入
-#   ③ 统计腿:临时 profiling 构建目录（用后清理）
-#   ④ 冻结基线只读比对（scripts/verify_baseline.sh）
+scripts/run_tests.sh extended
+# fast+premerge 全部 + 4/8 rank、24q/语料、集体探针专项、冻结基线腿
 ```
 
-第④腿为分片调度：7 族 × 2 构建 = 14 片动态队列、每设备同时至多一片、
-分片经 `baseline_dump --device` 钉卡；矩阵定义只有一份（`matrix_cases`），
-分片任务与完整性预期同源。设备列表经 `COMPQSIM_VERIFY_DEVICES` 透传
-（`run_dist_checks.sh` 未设置时按运行时可见卡数自动生成全列表，不写死
-卡数；独立运行 `verify_baseline.sh` 默认单设备 "0"，保持原默认体验）。
-每例超时取串行锚点实测同类最慢 ×3（下限 300s）。完整性检查
-（`scripts/verify_completeness.py`：按构建分别核对每遍 85 例、退出码
-分布 84×0+1×3、无 RUN_FAIL、分片退出干净）通过后，冻结比对器才运行
-——比对器与冻结判据与旧串行版逐字一致。验收产物保存在带时间戳的
-`/tmp/compqsim_baseline_verify_*` 目录（分片日志/调度记录/拼接记录），
-失败时保留整目录取证。2026-10-14 实测（8×BW2000）：170 例单卡串行
-2725.4s、8 卡并行 520.7s（同源码同构建，实测加速比 5.2×），两臂均对
-冻结清单全绿；串行锚点判定、分片耗时估算与对照表见
-`/tmp/anchor_20261014_203345/`。
+冻结基线腿已注册为 ctest（`verify_baseline`，extended 标签）：包装脚本
+`scripts/ctest_verify_baseline.sh` 发现可见卡数并调用 `verify_baseline.sh`
+（分片调度与完整性检查原样保留，不另建调度/比对实现）。设备列表经
+`COMPQSIM_VERIFY_DEVICES` 透传；未设置时按运行时可见卡数自动生成全列表。
+临时 profiling 构建由入口在 extended 档准备、成功后清理。多节点验收仍走
+`scripts/run_dist_multinode.sh`（只提供环境/拓扑/调度，不维护第二套断言）。
 
 ### 多节点验收
 
@@ -219,7 +210,7 @@ utils/generate_mqt_corpus.sh
 COMPQSIM_MQT_CORPUS_DIR="$PWD/corpus/mqtbench" ctest --preset dtk-hip-debug -R frontend_corpus_mqt
 ```
 
-未设置 `COMPQSIM_MQT_CORPUS_DIR` 时金值/结构档测试跳过；设置后缺失或损坏即失败。日常 `run_checks.sh` 不依赖 MQT 语料（不联网、不装 Python，24q 端到端走入库副本）；语料再生成属维护操作，与日常验收分离。
+未设置 `COMPQSIM_MQT_CORPUS_DIR` 时金值/结构档测试跳过；设置后缺失或损坏即失败。fast/premerge 不依赖 MQT 语料（不联网、不装 Python，24q 端到端走入库副本）；extended 档选中语料后缺失即整体失败，不静默缩小范围；语料再生成属维护操作，与日常验收分离。
 
 ## 冻结基线
 

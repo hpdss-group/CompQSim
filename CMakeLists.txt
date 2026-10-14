@@ -33,6 +33,8 @@ validation, exchange readiness); trusted-off in release builds"
 option(COMPQSIM_ENABLE_PROFILING
        "Collect run statistics and reduce them inside simulate()"
        OFF)
+option(COMPQSIM_BUILD_BENCHMARKS
+       "Build gate-kernel and blocked-sim benchmarks (standalone; not ctest entries)" OFF)
 
 # 配置单源:库与测试统一链接本目标、统一读取 src/build_config.hpp,
 # 不存在第二套开关宏。
@@ -227,6 +229,8 @@ if(COMPQSIM_WITH_EXAMPLES AND COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP)
     target_link_libraries(example_${example}
       PRIVATE compqsim::compqsim compqsim_dist compqsim_build_config)
     add_test(NAME example_${example} COMMAND example_${example})
+    set_tests_properties(example_${example} PROPERTIES LABELS "premerge;e2e;hip;mpi"
+      RESOURCE_LOCK "compqsim_gpu")
   endforeach()
 
   # 冻结基线复现工具(随仓库交付;scripts/verify_baseline.sh 的比对后端,
@@ -259,6 +263,7 @@ if(COMPQSIM_WITH_TESTS)
   # run_checks.sh 手动调用,漏跑不设防(scripts/check_deps.sh 自身只读)。
   add_test(NAME deps_guard
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_deps.sh)
+    set_tests_properties(deps_guard PROPERTIES LABELS "fast;cpu;guard")
 
   add_executable(compqsim_tests
     tests/unit/builder_tests.cpp
@@ -292,11 +297,14 @@ if(COMPQSIM_WITH_TESTS)
   target_include_directories(compqsim_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_compile_definitions(compqsim_tests PRIVATE
     COMPQSIM_TESTS_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
-  catch_discover_tests(compqsim_tests)
+  # 单词标签:Catch2 发现宏的 PROPERTIES 传递会拆散分号列表,
+# 逐用例只挂档位标签(类型/运行域维度由具名注册承载)。
+  catch_discover_tests(compqsim_tests PROPERTIES LABELS fast)
 
   add_test(NAME cli_frontend_tests
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/cli_tests.sh
             $<TARGET_FILE:compqsim_cli> ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+    set_tests_properties(cli_frontend_tests PROPERTIES LABELS "fast;cpu;cli")
 
   # MPI 进程测试(COMPQSIM_WITH_MPI=ON;一可执行一集体场景,经 wrapper 以
   # np∈{1,2,3,5} 注册 —— 超时/root 授权/退出码聚合见 tests/mpi/run_mpi.sh)。
@@ -313,6 +321,8 @@ if(COMPQSIM_WITH_TESTS)
       add_test(NAME mpi_tests_np${np}
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
                 $<TARGET_FILE:compqsim_mpi_tests>)
+      set_tests_properties(mpi_tests_np${np} PROPERTIES LABELS "premerge;mpi;session"
+        RESOURCE_LOCK "compqsim_gpu")
     endforeach()
 
     # 会话生命周期契约(独立可执行:owned 重入拒绝 / borrowed 不碰 MPI)。
@@ -322,12 +332,14 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME mpi_finalize_lifecycle_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_mpi_finalize_tests>)
+    set_tests_properties(mpi_finalize_lifecycle_tests PROPERTIES LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu")
     add_executable(compqsim_mpi_borrowed_tests tests/mpi/borrowed_session_tests.cpp)
     target_link_libraries(compqsim_mpi_borrowed_tests
       PRIVATE compqsim_dist compqsim_build_config)
     add_test(NAME mpi_borrowed_session_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_mpi_borrowed_tests>)
+    set_tests_properties(mpi_borrowed_session_tests PROPERTIES LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu")
     # finalize 前置守卫:未完成交换轮 → 抛错且会话可恢复。np=1 走
     # self fast path;np=2 使 Release 构建也经真实线传输完成该轮(拒绝
     # finalize 后通信域确未释放的 MPI 层证据不再仅限契约构建)。
@@ -337,9 +349,11 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME mpi_finalize_open_round_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_mpi_open_round_tests>)
+    set_tests_properties(mpi_finalize_open_round_tests PROPERTIES LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu")
     add_test(NAME mpi_finalize_open_round_tests_np2
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
               $<TARGET_FILE:compqsim_mpi_open_round_tests>)
+    set_tests_properties(mpi_finalize_open_round_tests_np2 PROPERTIES LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu")
 
     # 多节点验收驱动:拓扑/挂起/中止路径由
     # scripts/run_dist_multinode.sh 按腿调用,不注册 ctest(挂起驱动靠
@@ -359,6 +373,7 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME mpi_comm_isolation_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
               $<TARGET_FILE:compqsim_comm_isolation_tests>)
+    set_tests_properties(mpi_comm_isolation_tests PROPERTIES LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu")
 
     # 可检测故障注入(np=2;位翻转静默损坏不在 v1 声称范围)。契约类
     # 场景随解码检查门控 —— 仅契约构建注册为 ctest(完整验收见
@@ -370,6 +385,7 @@ if(COMPQSIM_WITH_TESTS)
       add_test(NAME wire_fault_tests
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
                 $<TARGET_FILE:compqsim_wire_fault_tests> all)
+    set_tests_properties(wire_fault_tests PROPERTIES LABELS "premerge;mpi;wire" RESOURCE_LOCK "compqsim_gpu")
     endif()
 
     # 集体通信探针(固定场景逐区间精确计数,验证正式构建
@@ -397,6 +413,7 @@ if(COMPQSIM_WITH_TESTS)
       add_test(NAME collective_probe_tests
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
                 $<TARGET_FILE:compqsim_collective_probe_tests> assert)
+    set_tests_properties(collective_probe_tests PROPERTIES LABELS "extended;mpi;probe" RESOURCE_LOCK "compqsim_gpu")
     endif()
   endif()
 
@@ -413,11 +430,32 @@ if(COMPQSIM_WITH_TESTS)
       PRIVATE
         COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>
         COMPQSIM_TESTS_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
-    foreach(np 1 2 4 8)
+    # 收集粒度:np1/2 的非语料用例进 premerge(~[mqt24],24q 档归
+    # extended);np4/8 全量进 extended(规模/rank 专有风险)。
+    foreach(np 1 2)
+      add_test(NAME dist_exec_np${np}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
+                $<TARGET_FILE:compqsim_dist_tests> "~[mqt24]")
+      set_tests_properties(dist_exec_np${np} PROPERTIES LABELS "premerge;dist;hip;mpi"
+        RESOURCE_LOCK "compqsim_gpu")
+    endforeach()
+    foreach(np 4 8)
       add_test(NAME dist_exec_np${np}
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
                 $<TARGET_FILE:compqsim_dist_tests>)
+      set_tests_properties(dist_exec_np${np} PROPERTIES LABELS "extended;dist;hip;mpi"
+        RESOURCE_LOCK "compqsim_gpu")
     endforeach()
+
+    # 冻结基线复核(extended;分片调度与完整性检查在 verify_baseline.sh,
+    # 本注册只负责发现设备与透传,不另建调度/比对实现)。
+    if(COMPQSIM_WITH_EXAMPLES AND COMPQSIM_WITH_HIPSZ)
+      add_test(NAME verify_baseline
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/ctest_verify_baseline.sh
+                $<TARGET_FILE:compqsim_baseline_dump>)
+      set_tests_properties(verify_baseline PROPERTIES LABELS "extended;baseline;hip;mpi"
+        TIMEOUT 3600 RESOURCE_LOCK "compqsim_gpu")
+    endif()
   endif()
 
   # 语料测试：与普通单元测试同样无条件注册；必需语料缺失时明确失败。
@@ -433,7 +471,7 @@ if(COMPQSIM_WITH_TESTS)
   # frontend_corpus_mqt 在 COMPQSIM_MQT_CORPUS_DIR 未设置时 SKIP；Catch2 对
   # "全部跳过"默认返回退出码 4，此处放行为成功（仅限本目标；主测试目标
   # 仍保持零收集/未匹配即失败）。测试收集数量由 ctest -N 核对。
-  catch_discover_tests(compqsim_corpus_tests EXTRA_ARGS --allow-running-no-tests)
+  catch_discover_tests(compqsim_corpus_tests EXTRA_ARGS --allow-running-no-tests PROPERTIES LABELS extended)
 
   if(COMPQSIM_BUILD_HIP)
     # Device smoke test: minimal kernel launch + readback verification.
@@ -441,6 +479,7 @@ if(COMPQSIM_WITH_TESTS)
     target_link_libraries(compqsim_hip_smoke_test
       PRIVATE compqsim_hip compqsim_build_config)
     add_test(NAME hip_smoke COMMAND compqsim_hip_smoke_test)
+    set_tests_properties(hip_smoke PROPERTIES LABELS "premerge;component;hip" RESOURCE_LOCK "compqsim_gpu")
 
     # Dense executor numerical tests (Catch2; plain add_test, no build-time
     # discovery — running the binary needs the device and DTK runtime libs).
@@ -451,7 +490,12 @@ if(COMPQSIM_WITH_TESTS)
       PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
     target_include_directories(compqsim_hip_executor_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    add_test(NAME hip_executor_tests COMMAND compqsim_hip_executor_tests)
+    add_test(NAME hip_executor_kernel COMMAND compqsim_hip_executor_tests "~[corpus]")
+    set_tests_properties(hip_executor_kernel PROPERTIES LABELS "premerge;component;hip"
+      RESOURCE_LOCK "compqsim_gpu")
+    add_test(NAME hip_executor_corpus COMMAND compqsim_hip_executor_tests "[corpus]")
+    set_tests_properties(hip_executor_corpus PROPERTIES LABELS "extended;corpus;hip"
+      RESOURCE_LOCK "compqsim_gpu")
 
     # Blocked-runtime tests: manual plans + public simulate() + MQT gold values
     # through the production blocked path。simulate() 为 SPMD 集体
@@ -474,9 +518,16 @@ if(COMPQSIM_WITH_TESTS)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       target_compile_definitions(compqsim_hip_runtime_tests
         PRIVATE COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
-      add_test(NAME hip_runtime_tests
+      add_test(NAME hip_runtime_core
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
-                $<TARGET_FILE:compqsim_hip_runtime_tests>)
+                $<TARGET_FILE:compqsim_hip_runtime_tests> "~[corpus]")
+      set_tests_properties(hip_runtime_core PROPERTIES LABELS "premerge;e2e;hip;mpi"
+        RESOURCE_LOCK "compqsim_gpu")
+      add_test(NAME hip_runtime_corpus
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
+                $<TARGET_FILE:compqsim_hip_runtime_tests> "[corpus]")
+      set_tests_properties(hip_runtime_corpus PROPERTIES LABELS "extended;corpus;hip;mpi"
+        RESOURCE_LOCK "compqsim_gpu")
     endif()
 
     if(COMPQSIM_WITH_HIPSZ)
@@ -487,19 +538,25 @@ if(COMPQSIM_WITH_TESTS)
       target_include_directories(compqsim_hipsz_tests
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       add_test(NAME hipsz_contract_tests COMMAND compqsim_hipsz_tests)
+    set_tests_properties(hipsz_contract_tests PROPERTIES LABELS "premerge;component;hip;hipsz" RESOURCE_LOCK "compqsim_gpu")
     endif()
 
-    # Gate-kernel benchmark (standalone; intentionally NOT a ctest entry).
+    # Gate-kernel benchmark (standalone; intentionally NOT a ctest entry;
+    # 默认 OFF,correctness 检查不被迫编译 benchmark —— 按需显式开启)。
+    if(COMPQSIM_BUILD_BENCHMARKS)
     add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
     target_link_libraries(compqsim_gate_bench
       PRIVATE compqsim_hip compqsim_build_config)
+    endif()
 
     # Blocked-simulation e2e benchmark (调用 simulate() 集体入口 → 仅
     # HIP+MPI 构建可运行;standalone,不注册 ctest)。
     if(COMPQSIM_WITH_MPI)
+      if(COMPQSIM_BUILD_BENCHMARKS)
       add_executable(compqsim_blocked_bench benchmark/blocked_sim/blocked_sim.cpp)
       target_link_libraries(compqsim_blocked_bench
         PRIVATE compqsim_hip compqsim_dist compqsim_build_config)
+      endif()
     endif()
   endif()
 endif()

@@ -61,6 +61,11 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 
 | 删除/改名内容 | 时间 | 替代证据 |
 |---|---|---|
+| executor_corpus_hip.cpp 完整 dense 语料重跑(49 金值 ×3 份样板之一) | 3a | kernel 数学由 executor_hip_tests 基矢/全门矩阵覆盖;生产路径金值由 hip_runtime_corpus(simulate)承担;加载样板并入 support/mqt_corpus.hpp |
+| simulate_corpus 逐例 probability 求和循环 | 3a | 全振幅已对照金值;probability 契约由 dist/collective 查询测试集中覆盖 |
+
+| 删除/改名内容 | 时间 | 替代证据 |
+|---|---|---|
 | 恒真断言 6 条（wall_ms×3、init_wall_ms、abs()>=0、probability()>=0） | 3c | 无（恒真无检出能力）;probability 侧改为显式 NaN 检查保留其唯一可拦错误 |
 | 'session info throws when not applicable' 用例名 | 3c | 改名对齐实际断言（活跃路径可用）;会话外错误分支本就在 finalize 生命周期测试 |
 | options 默认值逐字段 pin（8→4） | 3c | 保留文档承诺语义（device_id auto/codec raw/eb 0/validate 通过）;调参默认由使用方测试覆盖 |

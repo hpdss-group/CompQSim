@@ -483,18 +483,17 @@ if(COMPQSIM_WITH_TESTS)
 
     # Dense executor numerical tests (Catch2; plain add_test, no build-time
     # discovery — running the binary needs the device and DTK runtime libs).
+    # dense executor 的完整语料重跑已删除:kernel 数学由 executor_hip_tests
+    # 的基矢/全门矩阵覆盖,生产路径金值由 hip_runtime_corpus(simulate)
+    # 承担(删除-替代关系见 tests/COVERAGE.md)。
     add_executable(compqsim_hip_executor_tests
-      tests/hip/executor_corpus_hip.cpp
       tests/hip/executor_hip_tests.cpp)
     target_link_libraries(compqsim_hip_executor_tests
       PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
     target_include_directories(compqsim_hip_executor_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    add_test(NAME hip_executor_kernel COMMAND compqsim_hip_executor_tests "~[corpus]")
+    add_test(NAME hip_executor_kernel COMMAND compqsim_hip_executor_tests)
     set_tests_properties(hip_executor_kernel PROPERTIES LABELS "premerge;component;hip"
-      RESOURCE_LOCK "compqsim_gpu")
-    add_test(NAME hip_executor_corpus COMMAND compqsim_hip_executor_tests "[corpus]")
-    set_tests_properties(hip_executor_corpus PROPERTIES LABELS "extended;corpus;hip"
       RESOURCE_LOCK "compqsim_gpu")
 
     # Blocked-runtime tests: manual plans + public simulate() + MQT gold values

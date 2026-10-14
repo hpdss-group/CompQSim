@@ -245,6 +245,19 @@ scripts/verify_baseline.sh   # 只读复核，绝不写冻结文件
   = Device 驻留载荷;`device_spill_count` = 设备降级次数;验收后清理目录。
 - 容量验收为纯实测口径:固定用例记录四个实测数,不与虚构的旧分配模式
   对比;"实际分配 ≈ 有效载荷 + 有界取整"为编码载荷口径的目标线。
+- **重构 A/B 实测记录(2026-10-14,dcu0 本机,基线 = 2b93368 worktree,
+  blocked_sim n=20 layers=8 seed=20261009,墙钟 ×3 取中位)**:
+  - 单进程: dense 207→116ms(-44%)、raw-narrow 894→178ms(-80%)、
+    raw-wide 407→66ms(-84%)、hipsz-wide 4025→2842ms(-29%)。
+  - np=4(rank0): dense 243→94ms(-61%)、raw-narrow 381→140ms(-63%)、
+    raw-wide 197→149ms(-24%)、hipsz-wide 1006→764ms(-24%)。
+  - 机制拆解(统计构建,单进程): D2H 全模式归零(基线 16/560/272/25.6
+    MiB → 0;产出驻留设备,HipSZ 持久化 D2D);H2D 基本持平(+3%,初始化
+    直拷入账);hipSZ host_submit 4057→500ms(库内同步拆除)。
+  - 口径:单机单负载、×3 中位;dense 首跑方差大(设备预热),已取中位;
+    查询路径与多节点墙钟未在本记录内(blocked_sim 第 4 参数可追加查询
+    计时;多节点验收为功能矩阵)。复现:基线 `git worktree` + 上述
+    cmake 参数构建 release 基准即可。
 - 多节点验收:`scripts/run_dist_multinode.sh`(PASS/FAIL/NOT_RUN 口径);
   ③④里程碑各跑一轮,结果记录在本节(最近:12/12 PASS)。
 - 预算语义:`device_memory_budget_mb` 为会话内该设备总占用上界

@@ -2,8 +2,10 @@
 # tool: exp/baseline_dump.cpp (simulate -> per-block sha256 of decoded amplitudes,
 #       global digest = sha256 over per-block digests; norm hexfloat)
 # presets: dtk-hip-release (raw) / dtk-hip-release-hipsz (hipsz eb=1e-6)
-# MQT subset: 7 families x {5q, 8q}; BMQSim n24: 7 success + cc_n24(expect REJECT)
-# configs: default(b=0,g=0) and smallb(b=4,g=6)[MQT] / midb(b=14,g=16)[BMQSim]
+# MQT subset: 7 families x {5q, 8q}; MQT 24q digest tier: 7 success + if_3q(expect REJECT)
+# configs: default(b=0,g=0) and smallb(b=4,g=6)[MQT] / midb(b=14,g=16)[24q tier]
+# revision 2026-10-14: 24q tier switched bmqsim n24 -> MQT 24q digest tier (same 7-family continuity, single generation chain);
+# REJECT row switched cc_n24 -> if_3q (rejection semantics are scale-free). All other criteria unchanged.
 # ---- raw ----
 OK case=ghz_5q.qasm n=5 codec=raw eb=0 b=5 g=0 norm=0x1.fffffffffffffp-1 digest=9325963baa76490fbebcd811bc5a9bdc5ff97e32c069c64d8a60d5b448bf8a60 blocks=1 enc_raw=1 enc_hipsz=0 fallbacks=0 rounds=2 det=-1
 OK case=ghz_5q.qasm n=5 codec=raw eb=0 b=4 g=6 norm=0x1.fffffffffffffp-1 digest=971bcddb0ae2b01fd64ec512f600e688470ef3917cc6ef20d06788a6d6e2299f blocks=2 enc_raw=2 enc_hipsz=0 fallbacks=0 rounds=2 det=-1
@@ -33,18 +35,18 @@ OK case=randomcircuit_5q.qasm n=5 codec=raw eb=0 b=5 g=0 norm=0x1.fffffffffffefp
 OK case=randomcircuit_5q.qasm n=5 codec=raw eb=0 b=4 g=6 norm=0x1.fffffffffffefp-1 digest=90cc7f11243f8857d0a83ffbbd865fbd7895452e1a779a5ba37a5f6395253417 blocks=2 enc_raw=2 enc_hipsz=0 fallbacks=0 rounds=2 det=-1
 OK case=randomcircuit_8q.qasm n=8 codec=raw eb=0 b=8 g=0 norm=0x1.fffffffffffa6p-1 digest=26beebd7700766eb6a1cc7ff7f1411b7b202e80ee3d1a3ef70a385c98f7c3f89 blocks=1 enc_raw=1 enc_hipsz=0 fallbacks=0 rounds=2 det=-1
 OK case=randomcircuit_8q.qasm n=8 codec=raw eb=0 b=4 g=6 norm=0x1.fffffffffffa6p-1 digest=d1b81a97a276b77e69f9b70af975efbe970b4f7b5c03e91bac8a1afb39fc1eae blocks=16 enc_raw=192 enc_hipsz=0 fallbacks=0 rounds=13 det=-1
-OK case=bv_n24.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.fffffffffffdep-1 digest=cbfa23a6760304a900e460290ed329fc758c7385c8ac2618463c8cf5b603dffd blocks=256 enc_raw=768 enc_hipsz=0 fallbacks=0 rounds=4 det=-1
-OK case=bv_n24.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.fffffffffffdep-1 digest=7cbedcaec6295cd4932d4211d18b0d04790ea983fc3a8a975bb0b68d8aeed104 blocks=1024 enc_raw=10240 enc_hipsz=0 fallbacks=0 rounds=11 det=-1
-OK case=cat_state_n24.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.fffffffffffffp-1 digest=2d7ac3382971509778d7930875aca7a4ab0c1b4a0cfe583f83f2d3563153f9ae blocks=256 enc_raw=512 enc_hipsz=0 fallbacks=0 rounds=3 det=-1
-OK case=cat_state_n24.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.fffffffffffffp-1 digest=ea52aab202abd8d7bf1a330b56fe42f203cafecea802a0902f94bf6f526bab93 blocks=1024 enc_raw=5120 enc_hipsz=0 fallbacks=0 rounds=6 det=-1
-OK case=ghz_n24.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.fffffffffffffp-1 digest=2d7ac3382971509778d7930875aca7a4ab0c1b4a0cfe583f83f2d3563153f9ae blocks=256 enc_raw=512 enc_hipsz=0 fallbacks=0 rounds=3 det=-1
-OK case=ghz_n24.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.fffffffffffffp-1 digest=ea52aab202abd8d7bf1a330b56fe42f203cafecea802a0902f94bf6f526bab93 blocks=1024 enc_raw=5120 enc_hipsz=0 fallbacks=0 rounds=6 det=-1
-OK case=ising_n24.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.fffffffffffffp-1 digest=ace08e02e73fe5e796af4cceb0033be8febd219e42c2f3638e6129526cffaf26 blocks=256 enc_raw=1024 enc_hipsz=0 fallbacks=0 rounds=5 det=-1
-OK case=ising_n24.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.fffffffffffffp-1 digest=adc783a28a923d4165226b9b3667c5890b39ab8366c1748dfe5a4fda43e4b45f blocks=1024 enc_raw=15360 enc_hipsz=0 fallbacks=0 rounds=16 det=-1
-OK case=qaoa_n24.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.00000000000c5p+0 digest=f3ab46e7d989e068fc3dfdd3dab9ee8325584b5ad0297fc7f5133e908ee9c04b blocks=256 enc_raw=512 enc_hipsz=0 fallbacks=0 rounds=3 det=-1
-OK case=qaoa_n24.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.00000000000c5p+0 digest=ed0578aaf50851895c67aea49b78c30e71ea7c9a9cf8c39940bba1228724ba1f blocks=1024 enc_raw=13312 enc_hipsz=0 fallbacks=0 rounds=14 det=-1
-OK case=qft_n24.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.fffffffffffffp-1 digest=7eef5b292bdf045fd40705129544e601e86166c6357b87bff52ad103d7ee251e blocks=256 enc_raw=768 enc_hipsz=0 fallbacks=0 rounds=4 det=-1
-OK case=qft_n24.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.fffffffffffffp-1 digest=efa8184cf1aa43478758ebcd53158e9c4d56a27682f129300c7bee8720aa90cd blocks=1024 enc_raw=26624 enc_hipsz=0 fallbacks=0 rounds=27 det=-1
-OK case=qsvm_n24.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.ffffffffffd0ep-1 digest=78cecf0e03c4d6b485c1d46001d77f67287f289a07f616eb68a372f54700dbf2 blocks=256 enc_raw=1280 enc_hipsz=0 fallbacks=0 rounds=6 det=-1
-OK case=qsvm_n24.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.ffffffffffd0ep-1 digest=090f4df6d662f77e7b103ac6d2729786f1972f14d0b6a88762e2f011f2a210ab blocks=1024 enc_raw=18432 enc_hipsz=0 fallbacks=0 rounds=19 det=-1
-REJECT case=cc_n24.qasm kind=qasm what=/workspace/CompQSim/tests/data/qasm/corpus/bmqsim/cc_n24.qasm:52:1: conditional 'if' operations are not supported
+OK case=ghz_24q.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.fffffffffffffp-1 digest=2d7ac3382971509778d7930875aca7a4ab0c1b4a0cfe583f83f2d3563153f9ae blocks=256 enc_raw=512 enc_hipsz=0 fallbacks=0 rounds=3 det=-1
+OK case=ghz_24q.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.fffffffffffffp-1 digest=ea52aab202abd8d7bf1a330b56fe42f203cafecea802a0902f94bf6f526bab93 blocks=1024 enc_raw=5120 enc_hipsz=0 fallbacks=0 rounds=6 det=-1
+OK case=wstate_24q.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.0000000000001p+0 digest=46cf54c7d753ad89a3aedd1079c26d9198fe0fa0bdac094c972e2c9517fb9418 blocks=256 enc_raw=1024 enc_hipsz=0 fallbacks=0 rounds=5 det=-1
+OK case=wstate_24q.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.0000000000001p+0 digest=912755a7bcd47460e1437204796c7d85d249c2591415c6a29dc93a825def464f blocks=1024 enc_raw=14336 enc_hipsz=0 fallbacks=0 rounds=15 det=-1
+OK case=qft_24q.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.fffffffffffffp-1 digest=b3bb9c6fe394be3737debb9013a9f4fd135d3cf57fe4f9a367025a9d76d89a5c blocks=256 enc_raw=768 enc_hipsz=0 fallbacks=0 rounds=4 det=-1
+OK case=qft_24q.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.fffffffffffffp-1 digest=fc72853f78a48069bb2546e6f061e784319a311fcf3a2ac576a3b2b3b3f458dd blocks=1024 enc_raw=10240 enc_hipsz=0 fallbacks=0 rounds=11 det=-1
+OK case=qftentangled_24q.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.fffffffffff8fp-1 digest=294c7565ecdc9bc279bf335a0df3b399520e22c543091b33e04d1200b80bfce9 blocks=256 enc_raw=1024 enc_hipsz=0 fallbacks=0 rounds=5 det=-1
+OK case=qftentangled_24q.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.fffffffffff8fp-1 digest=a349f8eca8e4db3dd9fe83b994dbfe86389bf429d92c7b9e2b979e4fd2749627 blocks=1024 enc_raw=15360 enc_hipsz=0 fallbacks=0 rounds=16 det=-1
+OK case=qaoa_24q.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.000000000005dp+0 digest=ba5dc57274c5267d3e6c717f208809762d2bfd7d9a51151d20b0c4f0a75f1802 blocks=256 enc_raw=1024 enc_hipsz=0 fallbacks=0 rounds=5 det=-1
+OK case=qaoa_24q.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.000000000005ep+0 digest=7a6d57fc6a0a977a920cbf8f750b0c47ab81f41bac8937274795d7b857188cc3 blocks=1024 enc_raw=21504 enc_hipsz=0 fallbacks=0 rounds=22 det=-1
+OK case=vqe_su2_24q.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.ffffffffffeap-1 digest=6361e120793305f287e24ab090ad742bfaab1cd2c250c8869c0ea7507fc1321a blocks=256 enc_raw=2048 enc_hipsz=0 fallbacks=0 rounds=9 det=-1
+OK case=vqe_su2_24q.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.ffffffffffeap-1 digest=e888f20cf9a61011f8d73d0b2281067e8153a0f70c4caa4951e7ce00e925e8af blocks=1024 enc_raw=29696 enc_hipsz=0 fallbacks=0 rounds=30 det=-1
+OK case=randomcircuit_24q.qasm n=24 codec=raw eb=0 b=16 g=0 norm=0x1.ffffffffff8fdp-1 digest=6bcb4769d73e1b4fde3b1d27b330efe19cf5105b8b268297057ce6d3bb4764d0 blocks=256 enc_raw=5632 enc_hipsz=0 fallbacks=0 rounds=23 det=-1
+OK case=randomcircuit_24q.qasm n=24 codec=raw eb=0 b=14 g=16 norm=0x1.ffffffffff8fbp-1 digest=d5cbb4551e8ac02a52bc06278ce2a6da88bdd0705a821f3db1e6e1484b754e5f blocks=1024 enc_raw=157696 enc_hipsz=0 fallbacks=0 rounds=155 det=-1
+REJECT case=if_3q.qasm kind=qasm what=/workspace/CompQSim/tests/data/qasm/reject/if_3q.qasm:11:1: conditional 'if' operations are not supported

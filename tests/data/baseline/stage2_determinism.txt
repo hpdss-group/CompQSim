@@ -1,4 +1,4 @@
-# hipSZ determinism verdict (14 cross-process cases, det probe ok=42 fail=0)
+# hipSZ determinism verdict (MQT 28 + 24q-tier 14 = 42 det probes, all det=1; 2026-10-14 revision replaced bmqsim n24 with MQT 24q digest tier)
 cross_process_mismatch_count=0
 verdict=deterministic
 # verdict=deterministic => hipSZ byte-identical additional check ENABLED downstream

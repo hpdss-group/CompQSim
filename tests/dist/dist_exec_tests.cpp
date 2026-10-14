@@ -435,17 +435,21 @@ TEST_CASE("stats is cached: root alone reading does not hang", "[dist][stats]") 
   CHECK(std::abs(result.norm() - 1.0) < 1e-9);
 }
 
-TEST_CASE("bmqsim n24 circuits run end to end; cc_n24 is rejected", "[dist][bmqsim]") {
+TEST_CASE("mqt 24q digest-tier circuits run end to end; dynamic circuit is rejected",
+          "[dist][mqt24]") {
   // 语料路径经编译宏注入(同 qasm/corpus 测试);环境变量可覆盖。
   // 历史缺陷修复:此前仅读环境变量,而 CMake 只传编译宏 —— 该用例在
   // 直跑二进制的场景被静默 SKIP(SKIP 不计失败),矩阵覆盖实际缺失。
+  // 24q 档读取入库副本(tests/data/qasm/corpus/mqt24/,生成器自动发布),
+  // 不依赖本地 MQT 语料;数值验证走冻结基线,此处只查不变量。
   const char* env_dir = std::getenv("COMPQSIM_TESTS_DATA_DIR");
-  const std::string base =
-      std::string(env_dir != nullptr ? env_dir : COMPQSIM_TESTS_DATA_DIR) +
-      "/qasm/corpus/bmqsim/";
-  const char* ok_cases[] = {"bv", "cat_state", "ghz", "ising", "qaoa", "qft", "qsvm"};
+  const std::string data_dir =
+      std::string(env_dir != nullptr ? env_dir : COMPQSIM_TESTS_DATA_DIR);
+  const std::string base = data_dir + "/qasm/corpus/mqt24/";
+  const char* ok_cases[] = {"ghz",    "wstate", "qft", "qftentangled",
+                            "qaoa",   "vqe_su2", "randomcircuit"};
   for (const char* name : ok_cases) {
-    const Circuit circuit = compqsim::load_qasm2(base + name + "_n24.qasm");
+    const Circuit circuit = compqsim::load_qasm2(base + name + "_24q.qasm");
     Options options;  // 默认 b=min(24,16)=16 → 256 块,np=8 时 32 块/rank
     auto result = compqsim::simulate(circuit, options);
     CHECK(std::abs(result.norm() - 1.0) < 1e-9);  // Raw 精确:范数保持
@@ -454,12 +458,13 @@ TEST_CASE("bmqsim n24 circuits run end to end; cc_n24 is rejected", "[dist][bmqs
 #endif
     CHECK(result.stats().encode_round_error_bounds.size() >= 2);
   }
-  // cc_n24:动态电路,前端明确拒绝(定位 52 行 conditional 'if')。
+  // if_3q:动态电路,前端明确拒绝(定位 11:1 的 conditional 'if';
+  // 拒绝语义与规模无关,故用 3q 夹具承载,替代原 cc_n24)。
   bool rejected = false;
   try {
-    static_cast<void>(compqsim::load_qasm2(base + "cc_n24.qasm"));
+    static_cast<void>(compqsim::load_qasm2(data_dir + "/qasm/reject/if_3q.qasm"));
   } catch (const compqsim::QasmError& e) {
-    rejected = std::string(e.what()).find("52") != std::string::npos;
+    rejected = std::string(e.what()).find("11:1") != std::string::npos;
   }
   CHECK(rejected);
 }

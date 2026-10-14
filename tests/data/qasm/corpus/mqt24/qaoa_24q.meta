@@ -1,0 +1,9 @@
+family: qaoa
+qubits: 24
+clbits: 0
+global_phase: 0.0
+gate_total: 876
+count.cx: 536
+count.h: 24
+count.rx: 48
+count.rz: 268

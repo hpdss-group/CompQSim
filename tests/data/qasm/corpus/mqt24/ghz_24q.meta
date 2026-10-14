@@ -1,0 +1,7 @@
+family: ghz
+qubits: 24
+clbits: 0
+global_phase: 0.0
+gate_total: 24
+count.cx: 23
+count.h: 1

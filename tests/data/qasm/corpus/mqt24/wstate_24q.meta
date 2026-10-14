@@ -1,0 +1,9 @@
+family: wstate
+qubits: 24
+clbits: 0
+global_phase: 0.0
+gate_total: 93
+count.cx: 23
+count.cz: 23
+count.ry: 46
+count.x: 1

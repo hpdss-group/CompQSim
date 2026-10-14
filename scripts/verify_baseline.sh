@@ -35,7 +35,6 @@ if [[ -n "$prof_build" ]]; then
 fi
 
 mqt_families=(ghz wstate qft qftentangled qaoa vqe_su2 randomcircuit)
-bmq_ok=(bv cat_state ghz ising qaoa qft qsvm)
 
 # 冻结基线覆盖 MQT 语料;语料缺失 = 本腿无法执行,必需步骤缺失直接失败,
 # 不静默缩小比对范围。
@@ -58,7 +57,7 @@ run_case() {  # bin out qasm codec eb b g extra...
 }
 
 # 与冻结清单同构:raw 无 --twice(det=-1);hipSZ 带 --twice(det=1 同进程
-# 确定性探针);cc_n24 仅 raw(预期 REJECT)。
+# 确定性探针);if_3q 仅 raw(预期 REJECT)。
 run_matrix() {  # bin out
   local bin="$1" out="$2"
   for fam in "${mqt_families[@]}"; do
@@ -69,13 +68,14 @@ run_matrix() {  # bin out
       run_case "$bin" "$out" "corpus/mqtbench/${fam}_${sz}.qasm" hipsz 1e-6 4 6 --twice
     done
   done
-  for c in "${bmq_ok[@]}"; do
-    run_case "$bin" "$out" "tests/data/qasm/corpus/bmqsim/${c}_n24.qasm" raw 0 0 0
-    run_case "$bin" "$out" "tests/data/qasm/corpus/bmqsim/${c}_n24.qasm" raw 0 14 16
-    run_case "$bin" "$out" "tests/data/qasm/corpus/bmqsim/${c}_n24.qasm" hipsz 1e-6 0 0 --twice
-    run_case "$bin" "$out" "tests/data/qasm/corpus/bmqsim/${c}_n24.qasm" hipsz 1e-6 14 16 --twice
+  # 24q digest 档（入库副本，MQT 生成器发布）：规模档回归，同族延续。
+  for fam in "${mqt_families[@]}"; do
+    run_case "$bin" "$out" "tests/data/qasm/corpus/mqt24/${fam}_24q.qasm" raw 0 0 0
+    run_case "$bin" "$out" "tests/data/qasm/corpus/mqt24/${fam}_24q.qasm" raw 0 14 16
+    run_case "$bin" "$out" "tests/data/qasm/corpus/mqt24/${fam}_24q.qasm" hipsz 1e-6 0 0 --twice
+    run_case "$bin" "$out" "tests/data/qasm/corpus/mqt24/${fam}_24q.qasm" hipsz 1e-6 14 16 --twice
   done
-  run_case "$bin" "$out" "tests/data/qasm/corpus/bmqsim/cc_n24.qasm" raw 0 0 0
+  run_case "$bin" "$out" "tests/data/qasm/reject/if_3q.qasm" raw 0 0 0
 }
 
 run_matrix "$raw_bin" "$out_dir/new_all.txt"

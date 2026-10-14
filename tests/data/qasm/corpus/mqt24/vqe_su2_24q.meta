@@ -1,0 +1,8 @@
+family: vqe_su2
+qubits: 24
+clbits: 0
+global_phase: 0.0
+gate_total: 261
+count.cx: 69
+count.ry: 96
+count.rz: 96

@@ -9,8 +9,12 @@
 
 七族（已对官方列表核对，最小规模均为 2）：
   ghz / wstate / qft / qftentangled / qaoa / vqe_su2 / randomcircuit
-正确性实例取每族 2..8 qubit（与生成期参考态向量做全振幅对照），
-每族另取一个 16 qubit 结构档（仅解析 + 校验 + 门计数对照）。
+三档规模：
+  - 2..8 qubit 正确性实例：带参考态向量（全振幅对照）。
+  - 16 qubit 结构档：仅解析 + 校验 + 门计数对照。
+  - 24 qubit digest 档：无参考态向量（文本金值不可行），数值验证走冻结
+    基线（scripts/verify_baseline.sh）；qasm+meta 同步发布入库副本到
+    tests/data/qasm/corpus/mqt24/，使日常检查不依赖本地语料与网络。
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ FAMILIES = ["ghz", "wstate", "qft", "qftentangled", "qaoa", "vqe_su2",
             "randomcircuit"]
 CORRECTNESS_SIZES = range(2, 9)   # 2..8：带参考态向量
 STRUCTURAL_SIZE = 16               # 仅结构档
+DIGEST_SIZE = 24                   # digest 回归档（数值验证走冻结基线）
 SEED = 20261008
 
 
@@ -65,7 +70,7 @@ def main() -> None:
     dst.mkdir(parents=True, exist_ok=True)
     manifest_lines = []
     for family in FAMILIES:
-        sizes = list(CORRECTNESS_SIZES) + [STRUCTURAL_SIZE]
+        sizes = list(CORRECTNESS_SIZES) + [STRUCTURAL_SIZE, DIGEST_SIZE]
         for size in sizes:
             qc = build_family_circuit(family, size)
             qc = qc.remove_final_measurements(inplace=False)
@@ -96,6 +101,37 @@ def main() -> None:
 
     (dst / "MANIFEST.txt").write_text("\n".join(manifest_lines) + "\n")
 
+    # 24q digest 档入库副本（tests/data/qasm/corpus/mqt24/，随仓库提交）：
+    # 内容与 corpus/mqtbench/ 中的 24q 文件字节一致；日常 dist 端到端与冻结
+    # 基线复核读取该副本，保证不依赖本地语料、网络与 Python。
+    commit_dir = dst.parent.parent / "tests/data/qasm/corpus/mqt24"
+    commit_dir.mkdir(parents=True, exist_ok=True)
+    digest_tier = [p for p in sorted(dst.iterdir())
+                   if p.name.endswith(".qasm") and f"_{DIGEST_SIZE}q." in p.name]
+    for path in digest_tier:
+        (commit_dir / path.name).write_bytes(path.read_bytes())
+        meta_path = dst / (path.stem + ".meta")
+        (commit_dir / meta_path.name).write_bytes(meta_path.read_bytes())
+    if len(digest_tier) != len(FAMILIES):
+        raise SystemExit(f"expected {len(FAMILIES)} digest-tier files, got {len(digest_tier)}")
+    commit_provenance = [
+        "# MQT 24q digest 回归档（入库副本）来源记录", "",
+        "- 生成入口: utils/generate_mqt_corpus.sh（本目录为其自动发布产物，勿手改）",
+        "- 依赖: mqt.bench==2.3.0, qiskit==2.5.2, SEED=%d" % SEED,
+        "- 作用: dist 端到端与冻结基线的 24q 规模档；无参考态向量（文本金值",
+        "  不可行），数值验证走 tests/data/baseline/ 冻结基线只读复核。",
+        "- 完整语料（含 ≤8q 金值档）在 corpus/mqtbench/（本地生成、不入库）。",
+        "",
+    ]
+    commit_sha = []
+    for path in sorted(commit_dir.iterdir()):
+        if path.suffix in (".qasm", ".meta"):
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            commit_provenance.append(f"- {path.name}: sha256={digest}")
+            commit_sha.append(f"{digest}  {path.name}")
+    (commit_dir / "PROVENANCE.md").write_text("\n".join(commit_provenance) + "\n")
+    (commit_dir / "MANIFEST.sha256").write_text("\n".join(commit_sha) + "\n")
+
     provenance = [
         "# MQT Bench 主语料来源记录", "",
         "- 生成日期: " + datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -105,6 +141,8 @@ def main() -> None:
         "- 约定: 位序 q0=LSB（与 Qiskit Statevector 一致）；.state 为末尾测量前",
         "  的完整复振幅（每行 re im，%.17g）；global_phase 为 QASM 2 无法表达、",
         "  由电路对象读出的全局相位，全振幅对照时先乘 exp(i*global_phase)。",
+        "- 规模档: 2..8q 金值档 / 16q 结构档 / 24q digest 档（数值验证走冻结",
+        "  基线；qasm+meta 另发布入库副本 tests/data/qasm/corpus/mqt24/）。",
         "- 许可: MQT Bench 为 MIT 许可；本目录为再生成的冻结产物。",
         "- 再生成: 唯一入口 utils/generate_mqt_corpus.sh（勿手改本目录）。",
         "",

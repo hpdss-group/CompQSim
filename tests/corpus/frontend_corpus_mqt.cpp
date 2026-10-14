@@ -83,7 +83,7 @@ GateType gate_from_qiskit_name(const std::string& name) {
 
 TEST_CASE("frontend_corpus_mqt", "[corpus][mqt]") {
   const std::vector<std::string> manifest = read_lines(corpus_path("MANIFEST.txt"));
-  REQUIRE(manifest.size() == 56);  // 7 族 x (2..8 正确性实例 + 16q 结构档)
+  REQUIRE(manifest.size() == 63);  // 7 族 x (2..8 金值档 + 16q 结构档 + 24q digest 档)
 
   std::size_t amplitude_checked = 0;
   std::size_t structural_only = 0;
@@ -151,6 +151,6 @@ TEST_CASE("frontend_corpus_mqt", "[corpus][mqt]") {
   }
 
   CHECK(amplitude_checked == 49);  // 7 族 x 7 个规模档
-  CHECK(structural_only == 7);     // 每族一个 16q 结构档
+  CHECK(structural_only == 14);    // 每族一个 16q 结构档 + 一个 24q digest 档
   CHECK(nonzero_phase_instances > 0);  // 相位处理路径被真实触发
 }

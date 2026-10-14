@@ -1,0 +1,9 @@
+family: qftentangled
+qubits: 24
+clbits: 0
+global_phase: 0.0
+gate_total: 1440
+count.cx: 575
+count.h: 25
+count.swap: 12
+count.u1: 828

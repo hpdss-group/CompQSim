@@ -192,10 +192,11 @@ scripts/run_dist_multinode.sh <hostfile>
 
 ## 电路语料
 
-语料按角色分置（数据不入库、显式传路径）：
+语料统一由 MQT 生成链产出（`utils/generate_mqt_corpus.sh`，固定 mqt.bench 2.3.0 / qiskit 2.5.2，种子、位序与相位约定记录在各目录 PROVENANCE.md 与 MANIFEST.sha256），按可用性分两层：
 
-- **`tests/data/qasm/corpus/bmqsim/`（入库）**——8 个 n24 基准文件的固定回归金值（结构金值 + cc_n24 拒绝），缺失即 `frontend_corpus_bmqsim` 失败。
-- **`corpus/mqtbench/`（不入库，gitignore）**——MQT Bench 主语料：7 族（ghz / wstate / qft / qftentangled / qaoa / vqe_su2 / randomcircuit）× 2–8 qubit 正确性实例（与生成期 Qiskit 参考态向量做全振幅对照）+ 每族一个 16 qubit 结构档。由 `utils/generate_mqt_corpus.sh` 一次性生成（需网络 + Python；固定 mqt.bench 2.3.0 / qiskit 2.5.2，种子、位序与相位约定记录在生成目录的 PROVENANCE.md 与 MANIFEST.sha256）：
+- **`corpus/mqtbench/`（不入库，gitignore）**——完整语料：7 族（ghz / wstate / qft / qftentangled / qaoa / vqe_su2 / randomcircuit）× 三档规模——2–8 qubit 金值档（与生成期 Qiskit 参考态向量做全振幅对照）、16 qubit 结构档（仅解析 + 校验 + 门计数）、24 qubit digest 档（文本金值不可行，数值验证走冻结基线）。测试经 `COMPQSIM_MQT_CORPUS_DIR` 取路径，未设置时跳过、设置后缺失即失败。
+- **`tests/data/qasm/corpus/mqt24/`（入库）**——24q digest 档的入库副本（生成器自动发布，字节与主语料一致）：`dist` 端到端与冻结基线复核读取该副本，保证日常验收不依赖本地语料、网络与 Python。
+- **`tests/data/qasm/reject/if_3q.qasm`（入库，手写）**——动态电路拒绝夹具（MQT 族均为幺正电路，无法生成；拒绝语义与规模无关）。
 
 ```bash
 utils/generate_mqt_corpus.sh
@@ -203,11 +204,11 @@ utils/generate_mqt_corpus.sh
 COMPQSIM_MQT_CORPUS_DIR="$PWD/corpus/mqtbench" ctest --preset dtk-hip-debug -R frontend_corpus_mqt
 ```
 
-未设置 `COMPQSIM_MQT_CORPUS_DIR` 时相关测试跳过；设置后缺失或损坏即失败。日常 `run_checks.sh` 不依赖 MQT 语料（不联网、不装 Python）；语料再生成属维护操作，与日常验收分离。
+未设置 `COMPQSIM_MQT_CORPUS_DIR` 时金值/结构档测试跳过；设置后缺失或损坏即失败。日常 `run_checks.sh` 不依赖 MQT 语料（不联网、不装 Python，24q 端到端走入库副本）；语料再生成属维护操作，与日常验收分离。
 
 ## 冻结基线
 
-`tests/data/baseline/` 保存 R=1 冻结基线：raw 42 例 + hipSZ 42 例的逐块摘要清单（case/n/codec/eb/b/g/norm/digest/blocks/rounds/det + REJECT 定位）与 hipSZ 确定性结论（verdict=deterministic ⇒ 字节级附加检查启用）。判据一次性固定：数值误差预算必过；字节一致 raw 强制、hipSZ 为附加检查；失败后不调整判据。
+`tests/data/baseline/` 保存 R=1 冻结基线：raw 42 例（MQT 5q/8q 28 + mqt24 14）+ hipSZ 42 例（同构）的逐块摘要清单（case/n/codec/eb/b/g/norm/digest/blocks/rounds/det + REJECT 定位）与 hipSZ 确定性结论（verdict=deterministic ⇒ 字节级附加检查启用）。2026-10-14 一次性修订：24q 规模档由 bmqsim n24 语料切换为 MQT 24q digest 档（同族延续、单一生成链），拒绝行由 cc_n24 换为 if_3q；其余判据未动。判据一次性固定：数值误差预算必过；字节一致 raw 强制、hipSZ 为附加检查；失败后不调整判据。
 
 ```bash
 scripts/verify_baseline.sh   # 只读复核，绝不写冻结文件

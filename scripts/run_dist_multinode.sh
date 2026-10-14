@@ -173,7 +173,7 @@ else
   verdict numeric-2x8 NOT_RUN "cards<8 per node (${s0}/${s1} slots)"
 fi
 # np 无关性:同计划 digest,单节点 np=8 vs 双节点 np=8
-qasm="$root/tests/data/qasm/corpus/bmqsim/ghz_n24.qasm"
+qasm="$root/tests/data/qasm/corpus/mqt24/ghz_24q.qasm"
 if [[ -x "$rel_build/compqsim_baseline_dump" && -r "$qasm" ]]; then
   unset COMPQSIM_MPI_HOSTFILE
   COMPQSIM_MPI_TIMEOUT=300 bash "$run_mpi" 8 "$rel_build/compqsim_baseline_dump" \

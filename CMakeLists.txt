@@ -421,8 +421,9 @@ if(COMPQSIM_WITH_TESTS)
   endif()
 
   # 语料测试：与普通单元测试同样无条件注册；必需语料缺失时明确失败。
+  # (24q digest 档的入库副本在 tests/data/qasm/corpus/mqt24/，由生成器
+  # 发布；dist 端到端与冻结基线消费该副本，前端结构校验随 MQT 清单走。)
   add_executable(compqsim_corpus_tests
-    tests/corpus/frontend_corpus_bmqsim.cpp
     tests/corpus/frontend_corpus_mqt.cpp)
   target_link_libraries(compqsim_corpus_tests
     PRIVATE compqsim::compqsim Catch2::Catch2WithMain compqsim_build_config)

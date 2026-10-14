@@ -1,0 +1,9 @@
+family: qft
+qubits: 24
+clbits: 0
+global_phase: 0.0
+gate_total: 1416
+count.cx: 552
+count.h: 24
+count.swap: 12
+count.u1: 828

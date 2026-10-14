@@ -57,7 +57,7 @@ std::vector<std::string> read_lines(const std::string& path) {
 
 TEST_CASE("simulate_corpus_mqt_hip", "[corpus][mqt][simulate]") {
   const std::vector<std::string> manifest = read_lines(corpus_path("MANIFEST.txt"));
-  REQUIRE(manifest.size() == 56);
+  REQUIRE(manifest.size() == 63);
 
   std::size_t amplitude_checked = 0;
   std::size_t nonzero_phase_instances = 0;

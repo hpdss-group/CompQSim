@@ -69,7 +69,7 @@ TEST_CASE("executor_corpus_mqt_hip", "[corpus][mqt][hip]") {
   REQUIRE(hipStreamCreate(&stream) == hipSuccess);
 
   const std::vector<std::string> manifest = read_lines(corpus_path("MANIFEST.txt"));
-  REQUIRE(manifest.size() == 56);  // 7 族 x (2..8 正确性实例 + 16q 结构档)
+  REQUIRE(manifest.size() == 63);  // 7 族 x (2..8 金值档 + 16q/24q 无金值档)
 
   std::size_t amplitude_checked = 0;
   std::size_t nonzero_phase_instances = 0;

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# 多节点验收(只核查、运行、收集证据;不部署 —— 部署是独立步骤,见
-# scripts/deploy_multinode.sh)。用法:
+# 多节点验收(只核查、运行、收集证据;不部署 —— 本集群 /workspace 为
+# 同一 NFS 导出,二进制同路径;非共享存储环境的部署属独立运维步骤,
+# 不在本仓库脚本内)。用法:
 #   scripts/run_dist_multinode.sh [hostfile] [release-build] [debug-build]
 # hostfile 条目形如 "10.18.133.80 slots=8"(IP + slots,不含端口);缺省
 # hostfile 与 SSH 端点均取自 scripts/cluster.env 唯一真实源(端口经

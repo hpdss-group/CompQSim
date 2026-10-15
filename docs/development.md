@@ -232,7 +232,7 @@ utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
 - **控制面**：SSH 端口经 PRRTE 参数传递（OpenMPI 5.0.3 实测入口）：`--prtemca plm_ssh_agent "ssh -p 2282"`；run_mpi.sh 以 `COMPQSIM_MPI_SSH_AGENT` 定制（设 `COMPQSIM_MPI_HOSTFILE` 后自动附加）。
 - **数据面**：跨节点走默认 UCX（RDMA/IB，实测 32 GB/s、16 MiB 校验和一致）；**本系统 pml ob1 跨节点在 MPI_Init 挂起**（与网卡无关），因此 run_mpi.sh 的 `COMPQSIM_MPI_PML` 默认：单节点 ob1（ASan 通道）、跨节点不固定。数据网卡为独立启动配置（`COMPQSIM_MPI_MCA_EXTRA`，如需 `btl_tcp_if_include`）。
 - **环境传播**：远端非交互 ssh 无 profile；run_mpi.sh 在多节点模式自动 `-x LD_LIBRARY_PATH / -x ASAN_OPTIONS / -x OMPI_ALLOW_RUN_AS_ROOT*`。
-- **部署**（仅非共享存储环境需要）：`scripts/deploy_multinode.sh` 为独立步骤，部署到带 git sha 的版本目录并做 sha256 清单校验；验收脚本绝不兼任部署。
+- **部署**：当前集群 /workspace 为同一 NFS 导出，二进制同路径，无需部署步骤；验收脚本绝不兼任部署。（原 deploy_multinode.sh 已删，非共享存储站点需要时从 git 历史恢复。）
 
 ## 工程约定
 

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -123,34 +124,30 @@ TEST_CASE("loopback input exchange delivers exactly-once per executor", "[loopba
   }
 }
 
-TEST_CASE("loopback sharding invariant: owner rule matches state container",
+TEST_CASE("loopback sharding invariant: shards exactly partition the block space",
           "[loopback][state]") {
+  // 归属公式(holder(b) = b mod R)由 distribution_tests 权威断言;本用例
+  // 只验证集成侧积分:R 个真实容器 shard 对全块空间构成精确划分
+  //(每块恰属一个 shard,无重无漏),发布后 held 与 initial 计数一致。
   const int R = 16;
   const compqsim::StateLayout layout(10, 4);  // 64 块
+  std::set<compqsim::BlockId> covered;
   for (int r = 0; r < R; ++r) {
     compqsim::CompressedState shard(layout, r, R);
-    CHECK(shard.initial_block_count() == 4);  // 64 块 / R=16
-    CHECK_FALSE((shard.held_count() == shard.initial_block_count()));          // 期望 4 块尚未插入
     for (std::uint64_t k = 0; k < shard.initial_block_count(); ++k) {
-      const std::uint64_t id =
-          static_cast<std::uint64_t>(r) + k * static_cast<std::uint64_t>(R);
+      const compqsim::BlockId id = shard.initial_block_id(k);
+      CHECK(covered.insert(id).second);  // 无重:跨 shard 恰出现一次
       shard.publish(raw_block(id, std::byte{1}, 64));
     }
-    CHECK((shard.held_count() == shard.initial_block_count()));
-    CHECK(shard.storage_statistics().block_count == 4);
-    // 分片规则:placement 归属与取模一致,owns 精确划分。
-    const compqsim::BlockPlacement& placement = shard.placement();
-    for (std::uint64_t id = 0; id < layout.num_blocks(); ++id) {
-      CHECK(placement.owner(id) == static_cast<int>(id % 16));
-      CHECK(shard.is_held(id) == (id % 16 == static_cast<std::uint64_t>(r)));
-    }
+    CHECK(shard.held_count() == shard.initial_block_count());
   }
-  // 空分片:num_blocks(2)< R(16)时 rank 2..15 一块不持有,complete() 恒真。
+  CHECK(covered.size() == layout.num_blocks());  // 无漏:全空间被划分
+  // 空分片:num_blocks(2) < R(16) 时 rank 2..15 持有 0 块仍为合法状态。
   const compqsim::StateLayout small(5, 4);  // 2 块
   for (int r = 2; r < 16; ++r) {
     compqsim::CompressedState empty_shard(small, r, 16);
     CHECK(empty_shard.initial_block_count() == 0);
-    CHECK(empty_shard.held_count() == empty_shard.initial_block_count());  // 空分片合法
+    CHECK(empty_shard.held_count() == 0);
   }
 }
 

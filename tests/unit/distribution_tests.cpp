@@ -1,6 +1,7 @@
 // StageDistribution / BlockGroupIterator::locate 契约测试(HIP/MPI-free)。
 // 覆盖:locate 与 block_id 互逆(穷举)、初始分布 = 轮转、Stage 分布 =
-// executor(group)、缩窗/窗口无关性、shifted 策略、held_count(空分片)。
+// executor(group)、缩窗/窗口无关性、shifted 与 WindowScheduler 一致、
+// held_count(空分片)。
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
@@ -9,11 +10,14 @@
 
 #include "core/layout.hpp"
 #include "runtime/distribution.hpp"
+#include "runtime/window_scheduler.hpp"
 
 using compqsim::BlockGroupIterator;
 using compqsim::ExecutorPolicy;
 using compqsim::StageDistribution;
 using compqsim::StateLayout;
+using compqsim::WindowSchedule;
+using compqsim::WindowScheduler;
 
 TEST_CASE("locate is the exact inverse of block_id (exhaustive)", "[distribution]") {
   const StateLayout layout(6, 2);  // 16 块
@@ -68,11 +72,13 @@ TEST_CASE("stage distribution: holder = executor(group), window-independent",
       CHECK(dist.holder(it.block_id(g, r)) == expected);  // 绝对组号函数
     }
   }
-  // shifted 策略:(group+1) mod R(与 WindowSchedule 同式)。
+  // shifted 策略:公式钉板由 window_scheduler_tests 权威承载;此处改为
+  // 逐组跨模块一致性(StageDistribution 与 WindowScheduler 必须同式)。
   const StageDistribution shifted(layout, inner, R, ExecutorPolicy::kRoundRobinShifted);
+  const WindowScheduler scheduler(R, ExecutorPolicy::kRoundRobinShifted);
+  const WindowSchedule window = scheduler.schedule(0, it.group_count());
   for (std::uint64_t g = 0; g < it.group_count(); ++g) {
-    CHECK(shifted.holder(it.block_id(g, 0)) ==
-          static_cast<int>((g + 1) % R));
+    CHECK(shifted.holder(it.block_id(g, 0)) == window.executor(g));
   }
   // held_count = 持有组数 × bpg(覆盖与分布一致:全局每块恰一持有者)。
   std::uint64_t total = 0;

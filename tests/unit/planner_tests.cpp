@@ -7,8 +7,11 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <algorithm>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "compqsim/circuit_builder.hpp"
@@ -99,6 +102,10 @@ TEST_CASE("resolve_plan_config defaults and clamps", "[planner]") {
 }
 
 TEST_CASE("mixing-driven planner stages fit capacity and cover ops", "[planner]") {
+  // 分裂策略的黄金形状钉板由 "mixing growth forces stage splits" 独占;
+  // 本用例断言计划契约(任何合法实现都须满足):容量、区间连续、恰一次
+  // 覆盖、barrier 唯一归属,以及按 orig_index 定位的模板编码契约
+  //(局部重映射/条件模板)—— 不钉具体分裂位置。
   CircuitBuilder builder(6);
   const Circuit circuit =
       builder.h(0).cnot(0, 3).rz(1.0, 5).swap(0, 1).id(2).h(2).cnot(5, 0).barrier({0, 1}).build();
@@ -111,74 +118,107 @@ TEST_CASE("mixing-driven planner stages fit capacity and cover ops", "[planner]"
   opts.group_qubits = 3;
   const ExecutionPlan p = plan(circuit, opts);
 
-  // mixing 驱动划分(b=2,g=3):cnot(0,3) 的目标位 3 与 h(2) 的目标位 2
-  // 都是 mixing 高位,{2,3} 超容量 → 两段;控制位/对角位留 Outer。
-  REQUIRE(p.stages.size() == 2);
-  const Stage& st0 = p.stages[0];
-  const Stage& st1 = p.stages[1];
-  CHECK(st0.first_op == 0);
-  CHECK(st0.last_op == 5);
-  CHECK(st0.inner == std::vector<std::uint32_t>({3}));
-  CHECK(st1.first_op == 5);
-  CHECK(st1.last_op == 7);
-  CHECK(st1.inner == std::vector<std::uint32_t>({2}));
+  // mixing 位 3 与 2 不可能同段(b + |{2,3}| > g)→ 必然分裂。
+  REQUIRE(p.stages.size() >= 2);
 
-  // 覆盖恰一次、orig_index 严格递增。
-  std::vector<std::size_t> covered;
-  for (const Stage* st : {&st0, &st1}) {
-    for (std::size_t i = 0; i < st->ops.size(); ++i) {
+  // 区间连续(首尾相接、无重叠/缝隙),整体覆盖 [0, ops.size())。
+  CHECK(p.stages.front().first_op == 0);
+  CHECK(p.stages.back().last_op == circuit.ops.size());
+  for (std::size_t s = 0; s + 1 < p.stages.size(); ++s) {
+    CHECK(p.stages[s].last_op == p.stages[s + 1].first_op);
+  }
+
+  // 容量:b + |inner| ≤ g;inner 为升序 mixing 高位(≥ b)。
+  for (const Stage& st : p.stages) {
+    CHECK(static_cast<std::uint64_t>(opts.block_qubits) + st.inner.size() <=
+          opts.group_qubits);
+    for (std::size_t i = 0; i < st.inner.size(); ++i) {
+      CHECK(st.inner[i] >= opts.block_qubits);
       if (i > 0) {
-        CHECK(st->ops[i - 1].orig_index < st->ops[i].orig_index);
+        CHECK(st.inner[i - 1] < st.inner[i]);
       }
-      covered.push_back(st->ops[i].orig_index);
     }
   }
-  CHECK(covered == std::vector<std::size_t>({0, 1, 2, 3, 5, 6}));  // 无 4(I 门)
 
+  // 覆盖恰一次、orig_index 严格递增、I 门消融(无 4)。
+  std::map<std::size_t, std::pair<const Stage*, const StageOp*>> by_orig;
+  bool first_op = true;
+  std::size_t prev = 0;
+  for (const Stage& st : p.stages) {
+    for (const StageOp& op : st.ops) {
+      if (!first_op) {
+        CHECK(prev < op.orig_index);
+      }
+      prev = op.orig_index;
+      first_op = false;
+      CHECK(by_orig.emplace(op.orig_index, std::make_pair(&st, &op)).second);
+    }
+  }
+  for (const std::size_t want : {std::size_t{0}, std::size_t{1}, std::size_t{2},
+                                 std::size_t{3}, std::size_t{5}, std::size_t{6}}) {
+    CHECK(by_orig.count(want) == 1);
+  }
+
+  // 模板编码契约(按 orig_index 定位;Inner 位重映射 = b + inner 序)。
   // h(0):普通局部门。
-  const StageOp& h_tmpl = st0.ops[0];
-  REQUIRE(h_tmpl.select_bits[0] == compqsim::kNoSelectBit);
-  REQUIRE(h_tmpl.effects[0].kind == compqsim::OpEffect::Kind::Gate);
-  CHECK(h_tmpl.effects[0].gate.qubits == std::vector<std::uint32_t>({0}));
+  const StageOp* h_tmpl = by_orig.at(0).second;
+  CHECK(h_tmpl->select_bits[0] == compqsim::kNoSelectBit);
+  REQUIRE(h_tmpl->effects[0].kind == compqsim::OpEffect::Kind::Gate);
+  CHECK(h_tmpl->effects[0].gate.qubits == std::vector<std::uint32_t>({0}));
 
-  // cx(0,3):目标位 3 在 Inner → 普通局部 CX(control 0 → local 0,
-  // target 3 → local 2),角色保持。
-  const StageOp& cx_tmpl = st0.ops[1];
-  REQUIRE(cx_tmpl.orig_index == 1);
-  REQUIRE(cx_tmpl.select_bits[0] == compqsim::kNoSelectBit);
-  REQUIRE(cx_tmpl.effects[0].kind == compqsim::OpEffect::Kind::Gate);
-  CHECK(cx_tmpl.effects[0].gate.type == GateType::CX);
-  CHECK(cx_tmpl.effects[0].gate.qubits == std::vector<std::uint32_t>({0, 2}));
+  // cx(0,3):目标位 3 在所在段 Inner → 局部 CX,角色保持(control 0 保持
+  // local 0,target 3 → b + 在该段 inner 中的序)。
+  const Stage* cx_stage = by_orig.at(1).first;
+  const StageOp* cx_tmpl = by_orig.at(1).second;
+  const auto inner_pos = [&cx_stage](std::uint32_t q) {
+    return static_cast<std::size_t>(
+        std::find(cx_stage->inner.begin(), cx_stage->inner.end(), q) -
+        cx_stage->inner.begin());
+  };
+  REQUIRE(cx_tmpl->select_bits[0] == compqsim::kNoSelectBit);
+  REQUIRE(cx_tmpl->effects[0].kind == compqsim::OpEffect::Kind::Gate);
+  CHECK(cx_tmpl->effects[0].gate.type == GateType::CX);
+  CHECK(cx_tmpl->effects[0].gate.qubits ==
+        std::vector<std::uint32_t>(
+            {0, static_cast<std::uint32_t>(opts.block_qubits + inner_pos(3))}));
 
   // rz(1.0, 5):Outer 对角位 → {Scale(e^{-iθ/2}), Scale(e^{+iθ/2})}。
-  const StageOp& rz_tmpl = st0.ops[2];
-  REQUIRE(rz_tmpl.select_bits[0] == 5);
-  REQUIRE(rz_tmpl.effects[0].kind == compqsim::OpEffect::Kind::Scale);
-  REQUIRE(rz_tmpl.effects[1].kind == compqsim::OpEffect::Kind::Scale);
-  CHECK(std::abs(rz_tmpl.effects[0].scale - std::polar(1.0, -0.5)) < 1e-15);
-  CHECK(std::abs(rz_tmpl.effects[1].scale - std::polar(1.0, +0.5)) < 1e-15);
+  const StageOp* rz_tmpl = by_orig.at(2).second;
+  REQUIRE(rz_tmpl->select_bits[0] == 5);
+  REQUIRE(rz_tmpl->effects[0].kind == compqsim::OpEffect::Kind::Scale);
+  REQUIRE(rz_tmpl->effects[1].kind == compqsim::OpEffect::Kind::Scale);
+  CHECK(std::abs(rz_tmpl->effects[0].scale - std::polar(1.0, -0.5)) < 1e-15);
+  CHECK(std::abs(rz_tmpl->effects[1].scale - std::polar(1.0, +0.5)) < 1e-15);
 
-  // swap(0,1):两位都在 [0,b) → 普局部门。
-  const StageOp& swap_tmpl = st0.ops[3];
-  CHECK(swap_tmpl.select_bits[0] == compqsim::kNoSelectBit);
-  CHECK(swap_tmpl.effects[0].gate.type == GateType::SWAP);
-
-  // h(2):目标位在 Inner → 普通局部门。
-  const StageOp& h2_tmpl = st1.ops[0];
-  REQUIRE(h2_tmpl.orig_index == 5);
-  CHECK(h2_tmpl.select_bits[0] == compqsim::kNoSelectBit);
-  CHECK(h2_tmpl.effects[0].gate.qubits == std::vector<std::uint32_t>({2}));
+  // h(2):目标位在所在段 Inner → 局部门,重映射同上。
+  const Stage* h2_stage = by_orig.at(5).first;
+  const StageOp* h2_tmpl = by_orig.at(5).second;
+  CHECK(h2_tmpl->select_bits[0] == compqsim::kNoSelectBit);
+  REQUIRE(h2_tmpl->effects[0].kind == compqsim::OpEffect::Kind::Gate);
+  CHECK(h2_tmpl->effects[0].gate.qubits ==
+        std::vector<std::uint32_t>({static_cast<std::uint32_t>(
+            opts.block_qubits +
+            static_cast<std::size_t>(std::find(h2_stage->inner.begin(),
+                                               h2_stage->inner.end(), 2) -
+                                     h2_stage->inner.begin()))}));
 
   // cx(5,0):控制位 5 为 Outer 条件,{Skip, X(local 0)}。
-  const StageOp& cx2_tmpl = st1.ops[1];
-  REQUIRE(cx2_tmpl.orig_index == 6);
-  REQUIRE(cx2_tmpl.select_bits[0] == 5);
-  CHECK(cx2_tmpl.effects[0].kind == compqsim::OpEffect::Kind::Skip);
-  CHECK(cx2_tmpl.effects[1].gate.type == GateType::X);
-  CHECK(cx2_tmpl.effects[1].gate.qubits == std::vector<std::uint32_t>({0}));
+  const StageOp* cx2_tmpl = by_orig.at(6).second;
+  REQUIRE(cx2_tmpl->select_bits[0] == 5);
+  CHECK(cx2_tmpl->effects[0].kind == compqsim::OpEffect::Kind::Skip);
+  CHECK(cx2_tmpl->effects[1].gate.type == GateType::X);
+  CHECK(cx2_tmpl->effects[1].gate.qubits == std::vector<std::uint32_t>({0}));
 
-  // barrier(before=7)归属末段(first 5 < 7 <= last 7)。
-  CHECK(st1.barrier_ids == std::vector<std::size_t>({0}));
+  // barrier(before=7)唯一归属满足 first < 7 <= last 的段。
+  std::size_t assigned = 0;
+  for (const Stage& st : p.stages) {
+    for (const std::size_t id : st.barrier_ids) {
+      static_cast<void>(id);
+      ++assigned;
+      CHECK((st.first_op < 7 && 7 <= st.last_op));
+    }
+  }
+  CHECK(assigned == 1);
 
   // 执行前验证通过。
   CHECK_NOTHROW(validate_plan_for_execute(p, p.layout, opts));

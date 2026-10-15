@@ -162,7 +162,12 @@ TEST_CASE("forced device spill: end-to-end correctness and queries", "[memory][h
   options.device_id = 0;
   options.block_qubits = 8;   // 块 32KiB × 16 块 = 512KiB 态
   options.group_qubits = 10;
-  options.device_memory_budget_mb = 5;  // 上下文余量外仅 ~0.8MiB 池 → 必然溢出
+  options.device_memory_budget_mb = 5;
+  // 必然溢出的前提:设备池 = 预算 − 上下文常驻(流/分级暂存/工作区,
+  // 未单列常量)≈ 0.8 MiB,小于态 512 KiB + 执行期驻留 → 产出装不下。
+  // 溢出是否真的发生由下方 device_spill_count() 断言自证:若上下文常驻
+  // 变化使 5 MiB 不再溢出,该断言显式失败 —— 届时按新常驻上调预算,
+  // 不改断言语义。
   auto result = compqsim::simulate(circuit, options);
   CHECK(std::abs(result.norm() - 1.0) < 1e-9);
 

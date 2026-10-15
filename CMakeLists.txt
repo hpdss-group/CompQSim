@@ -266,6 +266,7 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(deps_guard PROPERTIES LABELS "fast;cpu;guard")
 
   add_executable(compqsim_tests
+    tests/unit/backend_info_tests.cpp
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
     tests/unit/device_binding_tests.cpp

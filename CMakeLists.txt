@@ -233,9 +233,9 @@ if(COMPQSIM_WITH_EXAMPLES AND COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP)
       RESOURCE_LOCK "compqsim_gpu")
   endforeach()
 
-  # 冻结基线复现工具(随仓库交付;scripts/verify_baseline.sh 的比对后端,
-  # 完整验收第 4 腿必需)。
-  add_executable(compqsim_baseline_dump utils/baseline_dump.cpp)
+  # 冻结基线复现工具(随仓库交付;utils/correctness/verify_baseline.sh 的比对
+  # 后端,完整验收第 4 腿必需)。
+  add_executable(compqsim_baseline_dump utils/correctness/baseline_dump.cpp)
   target_link_libraries(compqsim_baseline_dump
     PRIVATE compqsim::compqsim compqsim_dist compqsim_hip compqsim_build_config)
 endif()
@@ -451,11 +451,12 @@ if(COMPQSIM_WITH_TESTS)
         RESOURCE_LOCK "compqsim_gpu")
     endforeach()
 
-    # 冻结基线复核(extended;分片调度与完整性检查在 verify_baseline.sh,
-    # 本注册只负责发现设备与透传,不另建调度/比对实现)。
+    # 冻结基线复核(extended;分片调度与完整性检查在
+    # utils/correctness/verify_baseline.sh。首参传 dump 二进制路径即进入
+    # ctest 模式:反推构建目录并自动发现可见卡,不另建调度/比对实现)。
     if(COMPQSIM_WITH_EXAMPLES AND COMPQSIM_WITH_HIPSZ)
       add_test(NAME verify_baseline
-        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/ctest_verify_baseline.sh
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/utils/correctness/verify_baseline.sh
                 $<TARGET_FILE:compqsim_baseline_dump>)
       set_tests_properties(verify_baseline PROPERTIES LABELS "extended;baseline;hip;mpi"
         TIMEOUT 3600 RESOURCE_LOCK "compqsim_gpu")

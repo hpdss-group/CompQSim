@@ -13,7 +13,7 @@
   - 2..8 qubit 正确性实例：带参考态向量（全振幅对照）。
   - 16 qubit 结构档：仅解析 + 校验 + 门计数对照。
   - 24 qubit digest 档：无参考态向量（文本金值不可行），数值验证走冻结
-    基线（scripts/verify_baseline.sh）；qasm+meta 同步发布入库副本到
+    基线（utils/correctness/verify_baseline.sh）；qasm+meta 同步发布入库副本到
     tests/data/qasm/corpus/mqt24/，使日常检查不依赖本地语料与网络。
 """
 from __future__ import annotations

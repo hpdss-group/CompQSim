@@ -168,9 +168,10 @@ scripts/run_tests.sh extended
 # fast+premerge 全部 + 4/8 rank、24q/语料、集体探针专项、冻结基线腿
 ```
 
-冻结基线腿已注册为 ctest（`verify_baseline`，extended 标签）：包装脚本
-`scripts/ctest_verify_baseline.sh` 发现可见卡数并调用 `verify_baseline.sh`
-（分片调度与完整性检查原样保留，不另建调度/比对实现）。设备列表经
+冻结基线腿已注册为 ctest（`verify_baseline`，extended 标签）：直接调用
+`utils/correctness/verify_baseline.sh` 并传入 dump 二进制路径——脚本据此
+进入 ctest 模式（反推构建目录、按运行时可见卡数生成全设备列表；分片
+调度与完整性检查原样保留，不另建调度/比对实现）。设备列表经
 `COMPQSIM_VERIFY_DEVICES` 透传；未设置时按运行时可见卡数自动生成全列表。
 临时 profiling 构建由入口在 extended 档准备、成功后清理。多节点验收仍走
 `scripts/run_dist_multinode.sh`（只提供环境/拓扑/调度，不维护第二套断言）。
@@ -218,10 +219,10 @@ COMPQSIM_MQT_CORPUS_DIR="$PWD/corpus/mqtbench" ctest --preset dtk-hip-debug -R f
 `tests/data/baseline/` 保存 R=1 冻结基线：raw 42 例（MQT 5q/8q 28 + mqt24 14）+ hipSZ 42 例（同构）的逐块摘要清单（case/n/codec/eb/b/g/norm/digest/blocks/rounds/det + REJECT 定位）与 hipSZ 确定性结论（verdict=deterministic ⇒ 字节级附加检查启用）。2026-10-14 一次性修订：24q 规模档由 bmqsim n24 语料切换为 MQT 24q digest 档（同族延续、单一生成链），拒绝行由 cc_n24 换为 if_3q；其余判据未动。判据一次性固定：数值误差预算必过；字节一致 raw 强制、hipSZ 为附加检查；失败后不调整判据。
 
 ```bash
-scripts/verify_baseline.sh   # 只读复核，绝不写冻结文件
+utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
 ```
 
-复核后端 `utils/baseline_dump.cpp` 构建为 `compqsim_baseline_dump` 目标（执行配置无条件构建）；MQT 语料缺失时本腿直接失败，不缩小比对范围。
+复核后端 `utils/correctness/baseline_dump.cpp` 构建为 `compqsim_baseline_dump` 目标（执行配置无条件构建）；MQT 语料缺失时本腿直接失败，不缩小比对范围。
 
 ## 多节点运行
 

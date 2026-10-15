@@ -18,7 +18,7 @@ import sys
 
 
 def effective_b(b_arg, case):
-    """与 utils/baseline_dump.cpp 的打印口径一致:b=0 时打印生效块宽 min(n,16)。"""
+    """与 utils/correctness/baseline_dump.cpp 的打印口径一致:b=0 时打印生效块宽 min(n,16)。"""
     m = re.search(r"_(\d+)q\.qasm$", case)
     n = int(m.group(1)) if m else 0
     return str(min(n, 16)) if b_arg == "0" else b_arg

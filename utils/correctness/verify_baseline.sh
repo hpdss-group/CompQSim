@@ -5,25 +5,53 @@
 # 一字不改;矩阵定义只有一份(matrix_cases),分片任务与完整性预期都由它生成。
 # 相对旧串行版的行为差异:
 #   - 执行改为分片调度:7 族 × 2 构建 = 14 片,动态队列在设备池上补位,
-#     每设备同时至多一片,分片经 --device 钉卡(utils/baseline_dump.cpp)。
+#     每设备同时至多一片,分片经 --device 钉卡(baseline_dump.cpp,同目录)。
 #   - 拒绝例 if_3q 挂 ghz 片,release 与 profiling 两遍各执行一次(每遍 85)。
 #   - 每例超时 = max(串行锚点实测同类最慢 ×3, 300s),超时按例失败,不静默不重试。
 #   - 中断(SIGINT/SIGTERM)只终止本次任务的分片子进程与在跑用例,日志保留,
 #     整体以 143 退出。
 #   - 输出目录带时间戳保留为验收产物(旧版临时目录用后即删)。
-# 完整性检查在冻结比对器之前(scripts/verify_completeness.py,按构建分别核对
+# 完整性检查在冻结比对器之前(同目录 verify_completeness.py,按构建分别核对
 # 每遍 85 例:无缺例/无重例/无 RUN_FAIL/shard 退出码干净),通过后比对器才运行。
 # 环境变量:
 #   COMPQSIM_VERIFY_DEVICES  逗号分隔设备列表;默认 "0"(单设备 = 原默认体验)。
-# 用法: scripts/verify_baseline.sh <release-build-dir> [profiling-build-dir]
+# 用法(独立模式): utils/correctness/verify_baseline.sh <release-build-dir> [profiling-build-dir]
+# 用法(ctest 模式):首参传 compqsim_baseline_dump 二进制路径 —— 自动反推
+#   release 构建目录、profiling 取其 ../tmp-profiling,并按运行时可见卡数
+#   生成设备列表(COMPQSIM_VERIFY_DEVICES 已设时尊重之)。原
+#   scripts/ctest_verify_baseline.sh 包装已折入本分支。
 # 依赖: build-dir 内已构建 compqsim_baseline_dump 与 compqsim_cli(设备预检)。
 set -o pipefail
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source /opt/dtk/env.sh 2>/dev/null || true
 export LD_LIBRARY_PATH="/opt/mpi/lib:${LD_LIBRARY_PATH:-}"
 
-rel_build="${1:?usage: verify_baseline.sh <release-build-dir> [profiling-build-dir]}"
-prof_build="${2:-}"
+rel_arg="${1:?usage: verify_baseline.sh <release-build-dir|release-dump-二进制> [profiling-build-dir]}"
+if [[ -f "$rel_arg" ]]; then
+  # ctest 模式:从 dump 二进制路径反推构建目录,自动发现可见卡。
+  rel_build="$(cd "$(dirname "$rel_arg")" && pwd)"
+  prof_build="${2:-$rel_build/../tmp-profiling}"
+  cli="$rel_build/compqsim_cli"
+  if [[ ! -x "$cli" ]]; then
+    echo "verify_baseline: missing $cli" >&2
+    exit 2
+  fi
+  if [[ ! -x "$prof_build/compqsim_baseline_dump" ]]; then
+    echo "verify_baseline: missing $prof_build/compqsim_baseline_dump (extended 档先备临时 profiling 构建)" >&2
+    exit 2
+  fi
+  if [[ -z "${COMPQSIM_VERIFY_DEVICES:-}" ]]; then
+    vis="$("$cli" --check-config | awk '/^devices \(runtime query\):/ {print $NF; exit}')"
+    if ! [[ "$vis" =~ ^[0-9]+$ ]] || (( vis < 1 )); then
+      echo "verify_baseline: cannot determine visible device count" >&2
+      exit 2
+    fi
+    export COMPQSIM_VERIFY_DEVICES="$(seq -s, 0 $((vis-1)))"
+  fi
+else
+  rel_build="$rel_arg"
+  prof_build="${2:-}"
+fi
 run_dir="/tmp/compqsim_baseline_verify_$(date +%Y%m%d_%H%M%S)"
 mkdir -p "$run_dir/logs"
 
@@ -255,7 +283,7 @@ grep -h '^SHARD ' "$run_dir/logs/"*.txt | sort
 # ---- 完整性检查(位于冻结比对器之前):按构建分别核对每遍 85 例 ----
 passes="rel"
 [[ -n "$prof_bin" ]] && passes="rel prof"
-if ! python3 "$root/scripts/verify_completeness.py" "$run_dir" $passes; then
+if ! python3 "$root/utils/correctness/verify_completeness.py" "$run_dir" $passes; then
   exit 1
 fi
 

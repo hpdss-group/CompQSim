@@ -161,6 +161,24 @@ scripts/run_tests.sh extended -- -R '<名字>'   # 定向小范围(透传 ctest 
 `--parallel` 下安全。缺测即失败（--no-tests=error）。原 run_checks.sh /
 run_dist_checks.sh 已由本入口取代（旧四腿内容分别落在 premerge/extended）。
 
+#### 档位选择原则（加快反馈；重量级只在必要时跑）
+
+三档成本差两个数量级（fast ≈16 s / premerge ctest ≈1 min+两构建全目标 /
+extended ≈44 min 含冻结基线腿 ≈9 min 与临时 profiling 构建）。**默认从
+最低充分档位起**，上调需要明确理由——重档位不是"更稳妥"，只是更慢。
+
+| 改动面 | 最低充分档位 |
+|---|---|
+| 文档、注释、脚本、纯 CPU 逻辑（前端/planner/内存池/线格式/回环） | fast |
+| HIP kernel、runtime 执行路径、公共 API、MPI 会话；合入前 | premerge |
+| 交换层 / window_driver / distributed_simulator、codec 误差界；里程碑或发布验收 | extended |
+
+- 反馈内环优先"只构建受影响目标 + 定向 ctest"，不整档：任意档位可透传
+  `-- -R '<正则>'`（如 `run_tests.sh premerge -- -R 'd4' --output-on-failure`）。
+- 某档失败也先用 `-R` 定向复现、修复，再跑一次所在档确认；不反复整档重跑。
+- extended 即使 `-R` 定向也要先付三构建（含临时 profiling 构建）成本，
+  定向排查优先在 premerge 档做；extended 留给上面第三行的场景。
+
 ### 分布式全量验收（extended 档）
 
 ```bash

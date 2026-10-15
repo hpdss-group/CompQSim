@@ -15,13 +15,15 @@
 
 ## 执行车道与频率
 
-以下是建立 CI 时的建议，当前不假设已有 CI 工作流或 runner。先复用现有目标，需要时才添加 label/资源配置。
+以下是建立 CI 时的建议，当前不假设已有 CI 工作流或 runner。先复用现有目标，需要时才添加 label/资源配置。本地已由 `scripts/run_tests.sh` 三档阶梯落地（档位累计、按 ctest 标签选择、缺测即失败）：
 
-| 车道 | 包含什么 | 何时运行 |
-| --- | --- | --- |
-| 快速 CPU | 工程检查、受影响单元、廉价小规模 reference | 开发反馈和提交检查；接口/核心语义变动增加相邻回归 |
-| 受影响链路/设备 | 小规模真实集成与 E2E、HIP 组件和必要跨卡用例 | 改动触及该路径时；对应 runner 可用时作为合入验证 |
-| 扩展/长期 | 多 seed、深电路、大布局、更多 rank、资源循环、性能样本 | 定时或按任务运行；不挤入每个单元测试 |
+| 车道 | 现行入口（实测成本） | 包含什么 | 何时运行 |
+| --- | --- | --- | --- |
+| 快速 CPU | `run_tests.sh fast`（≈16 s，138 项） | 工程检查（含 deps_guard）、纯 CPU 单元、CLI | 每轮修改的默认反馈；文档/脚本/纯逻辑改动通常到此为止 |
+| 受影响链路/设备 | `run_tests.sh premerge`（ctest ≈1 min + 两固定构建全目标） | + 小规模 HIP/codec/公共 API/最小 MPI、Debug 契约负例 | 改动触及该路径时；对应 runner 可用时作为合入验证 |
+| 扩展/长期 | `run_tests.sh extended`（≈44 min，含冻结基线腿 ≈9 min、临时 profiling 构建） | + 4/8 rank、24q 语料、集体探针、冻结基线 | 里程碑/发布验收；不挤入每个开发循环 |
+
+选择原则与加快手段见 SKILL.md「三档阶梯」：按改动面选最低充分档位；定向 `-R` 与"单目标构建 + 单用例"是最快内环；extended 即使定向也要先付三构建成本；重档位不是"更稳妥"，只是更慢。
 
 简单叶子改动从定向单元和相邻契约开始；公共接口、位映射、codec、调度或构建变动扩大至真实受影响链路。只修改文档时校验格式/示例，不重复所有硬件测试。
 
@@ -45,46 +47,31 @@
 
 ## 当前可执行入口
 
-在容器的 `/workspace/CompQSim`，先核对现有文件。现有预设和工具已检查，不创建机器路径相同的替代配置：
+在容器的 `/workspace/CompQSim`，先核对现有文件。统一测试入口是 `scripts/run_tests.sh`（三档；原 run_checks.sh / run_dist_checks.sh 与 CPU 专用 preset 已删除，不要按旧文档调用）：
 
 ```bash
-cmake --list-presets=configure
-cmake --list-presets=build
-cmake --list-presets=test
-bash scripts/check_deps.sh
+# 三档（累计、缺测即失败、设备测试统一 RESOURCE_LOCK）
+bash scripts/run_tests.sh fast        # ≈16 s：纯 CPU 单元 + deps_guard + CLI
+bash scripts/run_tests.sh premerge    # + 小规模 HIP/codec/公共 API/最小 MPI、Debug 契约负例
+bash scripts/run_tests.sh extended    # ≈44 min：+ 4/8 rank、24q 语料、集体探针、冻结基线
 
-cmake --preset cpu-release
-cmake --build --preset cpu-release
-ctest --preset cpu-release -N
-ctest --preset cpu-release --output-on-failure --no-tests=error
-
-# 只运行已有的明确用例；随后按改动范围运行相关集成集合
-ctest --preset cpu-release -R '^builder rejects cnot with equal control and target$' \
-  --output-on-failure --no-tests=error
-
-# 相关改动的现有完整 CPU 工程检查：debug ASan/UBSan + release
-bash scripts/run_checks.sh cpu
+# 定向小范围（任意档位透传 ctest 参数；extended 定向仍付三构建成本）
+bash scripts/run_tests.sh premerge -- -R 'd4' --output-on-failure
 ```
 
-`run_checks.sh` 目前没有传 `--no-tests=error`，也不检查过滤后覆盖；调用它不能代替新增用例的收集核对。只有出现实际风险或任务要求时再修改该工具。
+最快内环不经过入口脚本：只构建受影响目标再跑单用例（核对收集数量）：
 
 ```bash
-# 新的非交互 HIP 会话先初始化 DTK；执行前核对设备可用和空闲状况
-source /opt/dtk/env.sh
-cmake --list-presets=configure
-# 仓库当前 CMakeUserPresets.json 提供 dtk-hip-debug/release
-cmake --preset dtk-hip-release
-cmake --build --preset dtk-hip-release
-ctest --preset dtk-hip-release -N
-ctest --preset dtk-hip-release -R '^hip_smoke$' \
+cmake --build build/dtk-hip-release --target compqsim_tests -j
+ctest --preset dtk-hip-release -R '^planner rejects a gate the working set cannot hold$' \
   --output-on-failure --no-tests=error
-# HIP 相关改动的现有 debug/release 工程检查
-bash scripts/run_checks.sh hip
 ```
+
+新的非交互 HIP 会话先 `source /opt/dtk/env.sh`，执行前核对设备可用和空闲状况；预设为 dtk-hip-debug/release（`CMakeUserPresets.json`）。冻结基线腿独立入口：`utils/correctness/verify_baseline.sh`（ctest 模式由 extended 档自动调用）。依赖守卫 `bash scripts/check_deps.sh` 亦已注册为 ctest 条目 `deps_guard`。
 
 HIP 工具链来自本地 `CMakeUserPresets.json` 和当前开发文档，当前采用 CMake 原生 HIP 与 DTK 底层 Clang。不要直接复制上游 nvcc/cuStateVec/CUPTI/nvidia-smi 命令到 Hygon。
 
-测试/构建并行度按内存与设备资源决定。没有 CTest 设备锁定机制时，同一张卡的测试默认串行；`ctest -j` 不会自动分配 GPU。
+测试/构建并行度按内存与设备资源决定。设备测试经 `RESOURCE_LOCK(compqsim_gpu)` 串行化同一张卡；`ctest -j` 可安全并行不同测试。
 
 ## 新用例如何进入执行入口
 

@@ -43,6 +43,23 @@ description: 为 CompQSim 的 C++/HIP 实现增加、选择、运行和诊断测
 
 测试分层、注册及现有命令见 [coverage-and-execution.md](references/coverage-and-execution.md)。涉及量子语义或 codec 时读取 [quantum-correctness.md](references/quantum-correctness.md)。涉及设备生命周期、通信、性能或失败归因时读取 [evidence-and-performance.md](references/evidence-and-performance.md)。需要解释设计依据或追溯参考时读取 [sources-and-adaptation.md](references/sources-and-adaptation.md)。这些文件中的未来覆盖是按功能启用的规范，不是已存在的测试。
 
+## 三档阶梯：按改动面选最低充分档位
+
+统一入口 `scripts/run_tests.sh <fast|premerge|extended>`，档位累计，成本差两个数量级。**默认从最低充分档位起，上调要有明确理由；重量级档位不是"更稳妥"，只是更慢。**
+
+| 档位 | 实测成本 | 内容 | 何时运行 |
+| --- | --- | --- | --- |
+| fast | ≈16 s（138 项） | 纯 CPU 单元 + 依赖守卫 + CLI | 每轮修改的默认反馈；文档/脚本/纯逻辑改动通常到此为止 |
+| premerge | ctest ≈1 min + 两固定构建全目标 | + 小规模 HIP/codec/公共 API/最小 MPI、Debug 契约负例 | 改动触及 HIP kernel、runtime 执行路径、公共 API、MPI 会话；或合入前 |
+| extended | ≈44 min（含冻结基线腿 ≈9 min、临时 profiling 构建） | + 4/8 rank、24q 语料、集体探针、冻结基线 | 改动触及交换层/window_driver/distributed_simulator、codec 误差界；或里程碑/发布验收 |
+
+加快进度的首选是缩小范围，不是升档：
+
+- 定向运行：任意档位透传 `-- -R '<正则>'`（如 `run_tests.sh premerge -- -R 'd4' --output-on-failure`）；extended 即使定向也要先付三构建成本，排查优先在 premerge 档。
+- 最快内环：只构建受影响目标再跑单用例（`cmake --build build/dtk-hip-release --target <目标> -j` 后 `ctest --preset dtk-hip-release -R '<名字>'`），不经整档。
+- 某档失败先 `-R` 定向复现、修复，再跑一次所在档确认；不反复整档重跑。
+- 只改文档/注释/脚本时不跑设备档；fast 的 deps_guard 已覆盖依赖边界。
+
 ## 写能检测错误的测试
 
 - 一个用例说明一个行为或失败模式；用小型参数化覆盖相关维度。确定 seed，同时保存实际电路和参数，避免只靠随机库重放。

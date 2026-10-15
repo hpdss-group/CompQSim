@@ -5,7 +5,7 @@
 //
 // 语料经环境变量 COMPQSIM_MQT_CORPUS_DIR 传入（SGLang 式"数据不入库、
 // 显式传路径"）：未设置时本测试跳过（注册仍无条件，收集在任何环境一致）；
-// 设置后语料缺失或不完整则明确失败。生成入口 scripts/generate_mqt_corpus.sh。
+// 设置后语料缺失或不完整则明确失败。生成入口 utils/generate_mqt_corpus.sh。
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>

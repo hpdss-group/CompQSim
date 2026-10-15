@@ -18,7 +18,7 @@ option(COMPQSIM_WITH_EXAMPLES "Build examples" ON)
 # ---------------------------------------------------------------------------
 # 契约检查/性能统计双开关。正式构建信任调用者,诊断通信与纯
 # 统计不进入执行路径;契约检查默认跟随 Debug 构建类型,统计默认关闭
-# (需要统计时用临时构建目录开启重建,见 scripts/run_dist_checks.sh)。
+# (需要统计时用临时构建目录开启重建,见 scripts/run_tests.sh 的 extended 档)。
 # 同一次 MPI 作业必须使用一致构建 —— 调用前提,不做运行期检查。
 set(COMPQSIM_CONTRACT_CHECKS_DEFAULT OFF)
 string(TOUPPER "${CMAKE_BUILD_TYPE}" _compqsim_build_type_upper)
@@ -377,8 +377,8 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(mpi_comm_isolation_tests PROPERTIES LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu")
 
     # 可检测故障注入(np=2;位翻转静默损坏不在 v1 声称范围)。契约类
-    # 场景随解码检查门控 —— 仅契约构建注册为 ctest(完整验收见
-    # scripts/run_dist_checks.sh 的 Debug 腿)。
+    # 场景随解码检查门控 —— 仅契约构建注册为 ctest(run_tests.sh
+    # premerge/extended 的 Debug 腿即含该注册)。
     add_executable(compqsim_wire_fault_tests tests/mpi/wire_fault_tests.cpp)
     target_link_libraries(compqsim_wire_fault_tests
       PRIVATE compqsim_dist compqsim_build_config)
@@ -391,8 +391,8 @@ if(COMPQSIM_WITH_TESTS)
 
     # 集体通信探针(固定场景逐区间精确计数,验证正式构建
     # 未引入诊断通信)。驱动经链接序(拦截库先于 libmpi)把 MPI 集体符号
-    # 解析到拦截库,拦截库直转 PMPI_*;ctest 注册随验收脚本
-    # (scripts/run_dist_checks.sh)。
+    # 解析到拦截库,拦截库直转 PMPI_*;仅双关皆关的正式构建注册为
+    # ctest(run_tests.sh 的 extended 档执行)。
     add_library(compqsim_collective_probe SHARED
       tests/mpi/collective_probe/probe_interposer.cpp)
     target_link_libraries(compqsim_collective_probe PRIVATE MPI::MPI_CXX)
@@ -408,8 +408,8 @@ if(COMPQSIM_WITH_TESTS)
     target_include_directories(compqsim_collective_probe_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     # 断言口径 = 正式路径(契约检查关、统计关;统计构建会合法增加三次
-    # 统计归约):仅双关皆关的构建注册为日常 ctest;Debug/统计构建与验收
-    # 脚本另行覆盖(scripts/run_dist_checks.sh)。
+    # 统计归约):仅双关皆关的构建注册为日常 ctest;Debug/统计构建由
+    # run_tests.sh 的 premerge/extended 档覆盖。
     if(NOT COMPQSIM_ENABLE_CONTRACT_CHECKS AND NOT COMPQSIM_ENABLE_PROFILING)
       add_test(NAME collective_probe_tests
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2

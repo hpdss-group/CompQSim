@@ -5,6 +5,7 @@ __pycache__/
 # Build directories and CMake artifacts
 build/
 compile_commands.json
+Testing/
 CMakeUserPresets.json
 CMakeUserPresets.json.local
 
@@ -17,7 +18,7 @@ CMakeUserPresets.json.local
 dev-doc/
 exp/
 
-# Locally generated circuit corpora (regenerate via scripts/generate_mqt_corpus.sh)
+# Locally generated circuit corpora (regenerate via utils/generate_mqt_corpus.sh)
 /corpus/
 
 third-party/

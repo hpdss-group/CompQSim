@@ -1,10 +1,10 @@
 // 分布式执行正确性矩阵(np∈{1,2,4,8},一卡一 rank)。
 // 覆盖:强制分片(小 b/g,num_blocks ≥ 2R、单组跨多 owner)、真实多卡
 // 覆盖(group_count ≥ R 且各 rank 实际执行组数与计划精确一致)、随机电路
-// 对照 CPU 独立参考、集体查询(norm/amplitudes/z_expectation)、缩窗不变性
-// (极小窗口预算结果不变)、hipSZ 误差预算与 engage、空分片边界
+// 对照 CPU 独立参考、集体查询(norm/amplitudes/z_expectation)、预算启用
+// 等价性(极小窗口预算结果不变)、hipSZ 误差预算与 engage、空分片边界
 // (num_blocks < R)。MQT 全语料对照在 hip_runtime_tests(经 simulate)与
-// run_dist_checks 脚本(np 扫描)中覆盖。
+// frontend_corpus_mqt(前端+金值)中覆盖;24q 档见本文件 [mqt24] 用例。
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>

@@ -155,8 +155,9 @@ scripts/run_tests.sh premerge  # fast + 小规模 HIP/codec/公共 API/最小 MP
 scripts/run_tests.sh extended -- -R '<名字>'   # 定向小范围(透传 ctest 参数)
 ```
 
-三档累计、按标签选择（unit/component/integration/e2e × cpu/hip/mpi × 模块 ×
-档位，见 CMakeLists 注册）；设备测试统一 `RESOURCE_LOCK(compqsim_gpu)`，
+三档累计、按标签选择（档位 `fast/premerge/extended` + 运行域标签
+`cpu/cli/guard/hip/hipsz/mpi/dist/e2e/component/corpus/baseline/probe` 等，
+见 CMakeLists 注册；单元用例只挂 `fast`）；设备测试统一 `RESOURCE_LOCK(compqsim_gpu)`，
 `--parallel` 下安全。缺测即失败（--no-tests=error）。原 run_checks.sh /
 run_dist_checks.sh 已由本入口取代（旧四腿内容分别落在 premerge/extended）。
 

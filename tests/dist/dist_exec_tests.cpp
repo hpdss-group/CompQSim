@@ -40,8 +40,6 @@ using C = std::complex<double>;
 
 namespace {
 
-constexpr double kBoundFp = 1e-10;  // Raw 路径实测标定(hipsz_runtime_tests 同口径)
-
 struct World {
   int rank = 0;
   int size = 1;
@@ -298,11 +296,17 @@ TEST_CASE("amplitude fetch is bit-exact across np (owner decode + bcast)", "[dis
   CHECK_FALSE(std::signbit(result.amplitude(1).real()));  // 对照:+0.0 保持
 }
 
-TEST_CASE("window budget activation preserves results across ranks", "[dist][window]") {
-  // 预算启用等价性(np≥2 腿):非零预算走足迹 + 集体准入,结果仍与
-  // 独立参考一致。注:本用例不触发部分缩窗(0 < admitted < candidate)
-  // ——该状态在当前运行时结构不可达,见 tests/COVERAGE.md"窗口准入
-  // 缩窗不可达"条目。
+TEST_CASE("window budget activation preserves results across ranks (np>=2)",
+          "[dist][window]") {
+  // 集体准入增量(np≥2):非零预算走足迹 + Allreduce 集体准入,结果仍与
+  // 独立参考一致。np=1 的预算启用等价性(逐字节)由 hip_runtime 两腿
+  // (raw/hipSZ,support/window_budget_case.hpp)承载,此处不重复。
+  // 注:本用例不触发部分缩窗(0 < admitted < candidate)——该状态在当前
+  // 运行时结构不可达,见 tests/COVERAGE.md"窗口准入缩窗不可达"条目。
+  const World w = world();
+  if (w.size < 2) {
+    return;
+  }
   const Circuit circuit = layered_random_circuit(8, 3, 31337u);
   Options options;
   options.block_qubits = 2;
@@ -315,7 +319,15 @@ TEST_CASE("window budget activation preserves results across ranks", "[dist][win
 }
 
 #if COMPQSIM_TESTS_WITH_HIPSZ
-TEST_CASE("hipsz engages within the error budget across ranks", "[dist][hipsz]") {
+TEST_CASE("hipsz engages within the error budget across ranks (np>=2)",
+          "[dist][hipsz]") {
+  // 跨 rank 误差预算增量(np≥2):encode_round_error_bounds 经统计归约聚合
+  // 所有 rank 的编码轮次,Σε·√(2N) 判据据此覆盖全体块。np=1 的 engage
+  // 语义(engage/回退 + 同判据)由 hipsz_runtime_tests 承载,此处不重复。
+  const World w = world();
+  if (w.size < 2) {
+    return;
+  }
   const Circuit circuit = layered_random_circuit(14, 4, 991u);
   Options options;
   options.block_qubits = 10;
@@ -332,20 +344,10 @@ TEST_CASE("hipsz engages within the error budget across ranks", "[dist][hipsz]")
 
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
   const std::vector<C> got = result.amplitudes(compqsim::test::all_indices(14));
-  double sum_eb = 0.0;
-  for (const double eb : result.stats().encode_round_error_bounds) {
-    sum_eb += eb;
-  }
-  const double bound = sum_eb * std::sqrt(2.0 * static_cast<double>(std::uint64_t{1} << 14));
-  // 误差预算:‖ψ−ψ_ref‖₂ ≤ Σ ε_r √(2N) + bound_fp。
-  double err2 = 0.0;
-  for (std::size_t i = 0; i < got.size(); ++i) {
-    const double dre = got[i].real() - want[i].real();
-    const double dim = got[i].imag() - want[i].imag();
-    err2 += dre * dre + dim * dim;
-  }
-  CHECK(std::sqrt(err2) <= bound + kBoundFp);
-  CHECK(std::abs(result.norm() - 1.0) <= bound + kBoundFp);
+  const double bound = compqsim::test::encode_error_l2_bound(
+      result.stats().encode_round_error_bounds, std::uint64_t{1} << 14);
+  CHECK(compqsim::test::l2_error(got, want) <= bound + compqsim::test::kBoundFp);
+  CHECK(std::abs(result.norm() - 1.0) <= bound + compqsim::test::kBoundFp);
 }
 #endif
 

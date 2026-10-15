@@ -38,6 +38,7 @@
 #include "state/compressed_state.hpp"
 #include "support/amplitude_checks.hpp"
 #include "hip/support/hip_diff_helpers.hpp"
+#include "hip/support/window_budget_case.hpp"
 #include "support/reference_sim.hpp"
 
 using compqsim::Amplitude;
@@ -266,36 +267,16 @@ TEST_CASE("window budget activation leaves published outputs byte-identical",
           "[runtime][raw]") {
   // 预算路径启用等价性:非零预算(足迹 + Allreduce 准入)与不限窗产出
   // 逐字节一致 —— 已发布块的载荷独立于后续窗口的编码/持久化(池槽复用
-  // 不覆盖;①输出独立性回归,raw 腿)。
-  // 注:本用例不(也不可能)触发"部分缩窗"(0 < admitted < candidate)——
-  // R=1 时候选恒 1 组;实证(2026-10-15,np∈{2,4},b∈[13,15],预算
-  // 1/2/4 MiB,经 COMPQSIM_RUNTIME_TRACE 的 ADMIT 观察)表明瞬态足印
-  // 按 2 的幂量化、预算粒度为 MiB、跨组堆叠比 ≤1.5,收口窗口内不存在
-  // 可达量化值,admitted 恒等于 candidate;超过预算则整组拒绝(w=0)。
-  // 详见 tests/COVERAGE.md"窗口准入缩窗不可达"条目。
-  const Circuit circuit = CircuitBuilder(12)
-                              .h(0)
-                              .cnot(0, 11)
-                              .t(5)
-                              .cnot(3, 11)
-                              .h(11)
-                              .cnot(1, 10)
-                              .rz(0.4, 7)
-                              .build();
+  // 不覆盖;①输出独立性回归,raw 腿)。电路与比较循环与 hipSZ 腿共享
+  //(support/window_budget_case.hpp)。
+  const Circuit circuit = compqsim::test::window_budget_circuit();
   Options wide = make_options(8, 10);  // 16 块,4 组
   Options narrow = wide;
   narrow.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
 
   const BlockedRun a = run_blocked(circuit, wide);
   const BlockedRun b = run_blocked(circuit, narrow);
-  REQUIRE(a.state.layout().num_blocks() == 16);
-  for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
-    REQUIRE(a.state.read_held(id).meta.payload_len ==
-            b.state.read_held(id).meta.payload_len);
-    CHECK(std::memcmp(a.state.host_materialize(id),
-                      b.state.host_materialize(id),
-                      a.state.read_held(id).meta.payload_len) == 0);
-  }
+  compqsim::test::require_budget_equivalence(a, b);
   const auto& rounds_a = a.context->stats().encode_round_error_bounds;
   const auto& rounds_b = b.context->stats().encode_round_error_bounds;
   REQUIRE(rounds_a.size() == rounds_b.size());

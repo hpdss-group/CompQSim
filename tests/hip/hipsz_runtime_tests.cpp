@@ -26,6 +26,7 @@
 #include "runtime/window_driver.hpp"
 #include "state/compressed_state.hpp"
 #include "hip/support/hip_diff_helpers.hpp"
+#include "hip/support/window_budget_case.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/reference_sim.hpp"
 
@@ -37,20 +38,6 @@ using compqsim::SimulationResult;
 using C = std::complex<double>;
 
 namespace {
-
-// Raw 路径实测标定的浮点执行误差预算(测试预算,非理论界;
-// 口径:MQT 49 金值 + 参考解释器对照的最大二范数偏差量级 + 余量)。
-constexpr double kBoundFp = 1e-10;
-
-double l2_error(const std::vector<C>& got, const std::vector<C>& want) {
-  double sum = 0.0;
-  for (std::size_t i = 0; i < got.size(); ++i) {
-    const double dre = got[i].real() - want[i].real();
-    const double dim = got[i].imag() - want[i].imag();
-    sum += dre * dre + dim * dim;
-  }
-  return std::sqrt(sum);
-}
 
 Options hipsz_options(std::size_t b, std::size_t g, double eb) {
   Options options;
@@ -137,21 +124,19 @@ TEST_CASE("hipsz engages for large blocks within the error budget", "[runtime][h
   const auto& stats = result.stats();
 #endif
 
-  // 误差预算:‖ψ−ψ_ref‖₂ ≤ Σ_r ε_r · √(2N) + bound_fp。
+  // 误差预算:‖ψ−ψ_ref‖₂ ≤ Σ_r ε_r · √(2N) + bound_fp(共享判据)。
   const std::size_t n = 14;
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
   const std::vector<C> got = compqsim::test::all_amplitudes(result, n);
-  double sum_eb = 0.0;
-  for (const double round_eb : stats.encode_round_error_bounds) {
-    sum_eb += round_eb;
-  }
-  const double bound_codec = sum_eb * std::sqrt(2.0 * static_cast<double>(std::uint64_t{1} << n));
-  const double err = l2_error(got, want);
-  INFO("err=" << err << " bound_codec=" << bound_codec << " sum_eb=" << sum_eb);
-  CHECK(err <= bound_codec + kBoundFp);
+  const double bound_codec =
+      compqsim::test::encode_error_l2_bound(stats.encode_round_error_bounds,
+                                            std::uint64_t{1} << n);
+  const double err = compqsim::test::l2_error(got, want);
+  INFO("err=" << err << " bound_codec=" << bound_codec);
+  CHECK(err <= bound_codec + compqsim::test::kBoundFp);
 
   // 范数漂移记录(不做重归一化):漂移同样受编码误差界约束。
-  CHECK(std::abs(result.norm() - 1.0) <= bound_codec + kBoundFp);
+  CHECK(std::abs(result.norm() - 1.0) <= bound_codec + compqsim::test::kBoundFp);
 }
 
 TEST_CASE("hipsz zero blocks decode correctly from |0..0> across stages", "[runtime][hipsz]") {
@@ -166,12 +151,10 @@ TEST_CASE("hipsz zero blocks decode correctly from |0..0> across stages", "[runt
 
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
   const std::vector<C> got = compqsim::test::all_amplitudes(result, 12);
-  double sum_eb = 0.0;
-  for (const double round_eb : result.stats().encode_round_error_bounds) {
-    sum_eb += round_eb;
-  }
-  const double bound_codec = sum_eb * std::sqrt(2.0 * 4096.0);
-  CHECK(l2_error(got, want) <= bound_codec + kBoundFp);
+  CHECK(compqsim::test::l2_error(got, want) <=
+        compqsim::test::encode_error_l2_bound(
+            result.stats().encode_round_error_bounds, std::uint64_t{1} << 12) +
+            compqsim::test::kBoundFp);
 }
 
 TEST_CASE("hipsz streaming init never materializes a dense host state", "[runtime][hipsz]") {
@@ -243,11 +226,10 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
                                                  /*run_id=*/1);
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
   const std::vector<C> got = compqsim::test::all_amplitudes(result, 12);
-  double sum_eb = 0.0;
-  for (const double round_eb : result.stats().encode_round_error_bounds) {
-    sum_eb += round_eb;
-  }
-  CHECK(l2_error(got, want) <= sum_eb * std::sqrt(2.0 * 4096.0) + kBoundFp);
+  CHECK(compqsim::test::l2_error(got, want) <=
+        compqsim::test::encode_error_l2_bound(
+            result.stats().encode_round_error_bounds, std::uint64_t{1} << 12) +
+            compqsim::test::kBoundFp);
 }
 
 TEST_CASE("hipsz result queries use lazy device decode and stay correct", "[runtime][hipsz]") {
@@ -259,11 +241,10 @@ TEST_CASE("hipsz result queries use lazy device decode and stay correct", "[runt
   CHECK(std::abs(result.norm() - 1.0) < 1e-6);
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
   const std::vector<C> got = compqsim::test::all_amplitudes(result, 10);
-  double sum_eb = 0.0;
-  for (const double round_eb : result.stats().encode_round_error_bounds) {
-    sum_eb += round_eb;
-  }
-  CHECK(l2_error(got, want) <= sum_eb * std::sqrt(2.0 * 1024.0) + kBoundFp);
+  CHECK(compqsim::test::l2_error(got, want) <=
+        compqsim::test::encode_error_l2_bound(
+            result.stats().encode_round_error_bounds, std::uint64_t{1} << 10) +
+            compqsim::test::kBoundFp);
   CHECK(std::abs(result.z_expectation({0}) - 0.0) < 1e-3);  // H(0) 后 ⟨Z⟩≈0
 }
 
@@ -271,31 +252,14 @@ TEST_CASE("hipsz window budget activation leaves published outputs byte-identica
           "[runtime][hipsz]") {
   // ①输出独立性回归,hipSZ 腿:预算路径启用(足迹 + Allreduce 准入)与
   // 不限窗产出逐字节一致(编码按块独立且确定,窗口划分不得改变已发布
-  // 载荷;池槽复用不覆盖)。
-  // 注:部分缩窗(0 < admitted < candidate)在当前运行时结构不可达,
-  // 本用例验证的是预算启用等价性而非缩窗 —— 依据见 runtime_raw_tests
-  // 同名用例注释与 tests/COVERAGE.md"窗口准入缩窗不可达"条目。
-  const Circuit circuit = CircuitBuilder(12)
-                              .h(0)
-                              .cnot(0, 11)
-                              .t(5)
-                              .cnot(3, 11)
-                              .h(11)
-                              .cnot(1, 10)
-                              .rz(0.4, 7)
-                              .build();
+  // 载荷;池槽复用不覆盖)。电路与比较循环与 raw 腿共享
+  //(support/window_budget_case.hpp)。
+  const Circuit circuit = compqsim::test::window_budget_circuit();
   const Options wide = hipsz_options(8, 10, 1e-6);  // 16 块,4 组
   Options narrow = wide;
   narrow.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
 
   const DistRun a = run_dist(circuit, wide);
   const DistRun b = run_dist(circuit, narrow);
-  REQUIRE(a.state.layout().num_blocks() == 16);
-  for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
-    REQUIRE(a.state.read_held(id).meta.payload_len ==
-            b.state.read_held(id).meta.payload_len);
-    CHECK(std::memcmp(a.state.host_materialize(id),
-                      b.state.host_materialize(id),
-                      a.state.read_held(id).meta.payload_len) == 0);
-  }
+  compqsim::test::require_budget_equivalence(a, b);
 }

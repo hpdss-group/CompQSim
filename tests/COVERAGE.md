@@ -1,10 +1,12 @@
 # 测试覆盖台账（轻量）
 
-## 三档实测时长（2026-10-15，8×BW2000）
+## 三档实测时长（2026-10-15 第 4 轮去重后复测，8×BW2000）
 
-- fast ≈ 16 s（Release 构建，仅必要目标 + 135 项）
-- premerge ≈ 1m24s（两固定构建，151/154 项）
-- extended ≈ 44 min 全档（160 项；其中 legacy 冻结基线腿单独复跑 522.9 s 全绿。
+- fast ≈ 16 s（Release 构建，仅必要目标 + 138 项；第 4 轮净 -2 删重
+  /+5 补 backend_info/errors 覆盖）
+- premerge 两构建全绿（Release 154 / Debug 157 项；Debug 含契约门控
+  wire_fault 等 3 项，np5 注册已删）
+- extended 全档 160 项注册（其中 legacy 冻结基线腿单独复跑 522.9 s 全绿。
   首轮 extended 中基线 release 遍 3 例超时 rc=124——三分法"资源类"失败：
   当时 release 分片慢 ~10×（系统态 37%）而 profiling 分片正常、单例直跑正常，
   属机器瞬态争用；复跑即绿，数值比对从未失败）。
@@ -114,3 +116,31 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 | tests/hip/support/hipsz_probe.hpp（整体删除） | 1c | 适配器直测（守卫=生产纯函数、期望独立推导）；装配层契约在 hipsz_runtime_tests |
 | hipsz ":198 cost" 计时用例 | 1c | 删除（性能内容不进正确性套件；benchmark 无 ctest 注册，无需迁移） |
 | hipsz 84 长度×误差×类型全积 | 1c | 跨实际分支元组（小块/非 2 幂/rate 桶切换/大规模/小振幅/强 弱界） |
+
+## 删除-替代关系表（第 4 轮：跨层去重 + 钉板放松，2026-10-15）
+
+| 删除/改名内容 | 时间 | 替代证据 |
+|---|---|---|
+| loopback 逐 shard 逐 id 复钉 owner=b mod R 公式 | 4a | distribution_tests 权威承载公式；loopback 改为跨 shard 精确划分性质（每块恰属一个 shard，无重无漏） |
+| distribution shifted (g+1)%R 公式复钉 | 4a | window_scheduler_tests 权威承载公式；此处改为与 WindowScheduler 逐组跨模块一致性断言 |
+| runtime_raw/hipsz_runtime 预算用例逐字同电路+同比较循环 | 4b | support/window_budget_case.hpp 单一定义（raw/hipSZ 两腿注册保留，诊断互不掩盖）；dist 腿限 np≥2 只留集体准入增量（np=1 等价性即 runtime 两腿） |
+| dist hipsz engage 的 np=1 腿 + kBoundFp/L2 判据双份定义 | 4b | np=1 engage 语义由 hipsz_runtime_tests 承载；kBoundFp/encode_error_l2_bound 统一进 support/amplitude_checks.hpp；dist 留 np≥2 跨 rank 误差归约腿（用例名标注 np>=2） |
+| simulate_public "blocked options produce identical raw results across splits" | 4c | runtime_raw "different splits agree"（4 配置全向量对独立参考）+ dist 强制分片（public simulate 对参考）；两次运行相等本身是更弱 oracle |
+| qasm [semantic] 的 P/RZ 约定与 CX 方向两节 | 4c | builder_tests 同期望向量权威承载（同一参考解释器，无 oracle 增量）；u1/rz/cx 名字→门映射由 "all supported gate names mapped" + qasm==builder 等价用例承载；GHZ-3/u2/barrier 留（解析器特有） |
+| mpi_tests np=5 注册 | 4c | np=3 已覆盖奇数/非 2 幂 rank 数；更大规模属 dist 矩阵（np 4/8） |
+| tests/data/qasm/unsupported_if.qasm | 4c | reject/if_3q.qasm（sha256 溯源）统一承载 CLI/dist/baseline 三处拒绝路径；PROVENANCE 已记 CLI 消费 |
+| wire 上界测试手抄 hipSZ 129+1024 常数 | 4c | 经 cf::max_encoded_bytes() API 取值（生产同源）；codec 公式钉板权威在 state_tests；wire 层只手推封套/回退公式 |
+| planner 主用例 stage 边界/inner 集合/位置下标钉板 | 4d | 改契约性质：容量 b+|inner|≤g、区间连续、恰一次覆盖、barrier 唯一归属、模板按 orig_index 定位（Inner 重映射从所在段实际 inner 推导）；黄金分裂形状独占保留于 "mixing growth forces stage splits" |
+| runtime_raw PROFILING 物化次数/H2D 字节精确公式、multi-stage stages==2 | 4d | 改下界 + 整块对齐断言；精确计数随驻留策略（跨段缓存/持久化/直拷）属实现形状；stages 改 ≥2（分裂必然性由容量推出） |
+| memory_device 5 MiB 预算魔数 | 4d | 前提推导入注释（池=预算−上下文常驻）；溢出是否发生由 device_spill_count() 断言自证——常驻变化时调预算、不改断言 |
+
+第 4 轮新增（补缺口）：tests/unit/backend_info_tests.cpp —— backend_info
+（编译旗标一致性、设备条目良构、CPU 回退单条、查询不抛）与
+UniformConfigError 分类学（invalid_argument 通道、compqsim: 前缀、
+resolve_plan_config/resolve_device_id 封闭站点具体类型），两模块此前
+零直接覆盖。脚手架收敛：support/runtime_options.hpp（Options 工厂，
+消除三份工厂的 device_id 漂移）、support/group_harness.hpp
+（GroupOperation 样板 ×3 归一）、support/hip_context.hpp（stream RAII，
+hipsz_contract 六处样板归一）。同轮入口事实修复：run_dist_checks.sh
+幽灵引用 ×5、语料生成器路径、development.md 标签词汇对齐、
+untrack Testing/、删除 baseline/ 占位与空占位 skill。

@@ -66,9 +66,9 @@ expect_in "dump lists readout mapping" "readout[0] q[0] -> c[0]" "$last_out"
 expect_status "syntax error file exits 2" 2 "$cli" --qasm "$data/qasm/bad_syntax.qasm" \
   --check-circuit
 expect_in "syntax error carries location" ":5:1:" "$last_err"
-expect_status "unsupported if exits 2" 2 "$cli" --qasm "$data/qasm/unsupported_if.qasm" \
+expect_status "unsupported if exits 2" 2 "$cli" --qasm "$data/qasm/reject/if_3q.qasm" \
   --check-circuit
-expect_in "if error carries location" ":7:1:" "$last_err"
+expect_in "if error carries location" ":11:1:" "$last_err"
 
 
 # --simulate 主路径:小电路进真实引擎,退出码 0 且输出范数行(此前

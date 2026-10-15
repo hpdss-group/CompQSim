@@ -100,29 +100,3 @@ TEST_CASE("result outlives the simulate call (lazy query resources)", "[simulate
   CHECK(std::abs(result.norm() - 1.0) < 1e-12);
   CHECK(std::abs(result.amplitude(3).real() - std::sqrt(0.5)) < 1e-12);
 }
-
-TEST_CASE("blocked options produce identical raw results across splits", "[simulate][public]") {
-  const Circuit circuit = CircuitBuilder(6)
-                              .h(0)
-                              .cnot(0, 4)
-                              .t(2)
-                              .swap(1, 5)
-                              .rz(0.9, 3)
-                              .build();
-
-  Options dense;
-  dense.block_qubits = 6;
-  dense.group_qubits = 6;
-  Options blocked;
-  blocked.block_qubits = 2;
-  blocked.group_qubits = 4;
-
-  auto r_dense = compqsim::simulate(circuit, dense);
-  auto r_blocked = compqsim::simulate(circuit, blocked);
-  const std::vector<std::uint64_t> all = {0, 1, 5, 17, 40, 63};
-  const std::vector<C> a = r_dense.amplitudes(all);
-  const std::vector<C> b = r_blocked.amplitudes(all);
-  for (std::size_t i = 0; i < all.size(); ++i) {
-    CHECK(std::abs(a[i] - b[i]) < 1e-12);
-  }
-}

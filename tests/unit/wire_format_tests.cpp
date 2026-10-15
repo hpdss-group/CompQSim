@@ -75,9 +75,10 @@ TEST_CASE("envelope sizes follow the codec parameter layout", "[wire]") {
 TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]") {
   // raw:13 + 19 + 2^4×16 = 13+19+256 = 288。
   CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 19 + 256);
-  // hipsz:13 + 29 + max(raw, hipSZ 上界);b=1 时 hipSZ 上界 129+1024 > raw 32。
-  const std::uint64_t hipsz_bound = 13 + 29 + (129 + 1024);
-  CHECK(comm::single_block_upper_bound("hipsz", 1) == hipsz_bound);
+  // hipSZ 编码上界经 codec 模块 API 取得(公式钉板由 state_tests 权威
+  // 承载);wire 层只手推自身公式:封套 13+29 与 raw 回退 max。
+  CHECK(comm::single_block_upper_bound("hipsz", 1) ==
+        13 + 29 + cf::max_encoded_bytes("hipsz", 1));
   // b=16 时 raw(1 MiB)大于 hipSZ 上界 → 上界取 raw(回退路径)。
   CHECK(comm::single_block_upper_bound("hipsz", 16) ==
         13 + 29 + (std::uint64_t{1} << 20));

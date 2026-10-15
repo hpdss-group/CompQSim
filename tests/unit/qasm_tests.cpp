@@ -365,6 +365,9 @@ TEST_CASE("qasm load_qasm2 reads fixtures and reports io errors", "[qasm]") {
 }
 
 TEST_CASE("qasm small circuits match analytic amplitudes", "[qasm][semantic]") {
+  // 门语义(P/RZ 约定、CX 方向)的权威断言在 builder_tests;qasm→gate 的
+  // 类型映射由"all supported gate names mapped"与 qasm==builder 等价
+  // 用例承载。此处只保留解析器特有语义:多门电路、u2 合成、barrier。
   const double inv = 1.0 / std::sqrt(2.0);
   SECTION("GHZ-3") {
     const Circuit circuit = parse_body("qreg q[3];\nh q[0];\ncx q[0], q[1];\n"
@@ -374,17 +377,6 @@ TEST_CASE("qasm small circuits match analytic amplitudes", "[qasm][semantic]") {
     want[7] = C(inv, 0);
     require_amplitudes_close(reference_statevector(circuit), want);
   }
-  SECTION("RZ and P conventions stay distinct") {
-    const Circuit rz = parse_body("qreg q[1];\nx q[0];\nrz(pi/2) q[0];\n");
-    require_amplitudes_close(reference_statevector(rz),
-                             {C(0, 0), std::polar(1.0, kRefPi / 4)});
-    const Circuit p = parse_body("qreg q[1];\nx q[0];\nu1(pi/2) q[0];\n");
-    require_amplitudes_close(reference_statevector(p), {C(0, 0), C(0, 1)});
-    const Circuit rz_plus = parse_body("qreg q[1];\nh q[0];\nrz(pi/2) q[0];\n");
-    require_amplitudes_close(reference_statevector(rz_plus),
-                             {std::polar(1.0, -kRefPi / 4) * inv,
-                              std::polar(1.0, kRefPi / 4) * inv});
-  }
   SECTION("u2 second column carries lambda") {
     const double phi = 0.3;
     const double lambda = -0.8;
@@ -393,12 +385,6 @@ TEST_CASE("qasm small circuits match analytic amplitudes", "[qasm][semantic]") {
     require_amplitudes_close(reference_statevector(circuit),
                              {-std::polar(1.0, lambda) * inv,
                               std::polar(1.0, phi + lambda) * inv});
-  }
-  SECTION("CX direction with non-adjacent qubits") {
-    const Circuit circuit = parse_body("qreg q[3];\nx q[2];\ncx q[2], q[0];\n");
-    std::vector<C> want(8, C(0, 0));
-    want[5] = C(1, 0);
-    require_amplitudes_close(reference_statevector(circuit), want);
   }
   SECTION("barrier has no effect on the state") {
     const Circuit with_barrier = parse_body("qreg q[2];\nh q[0];\nbarrier q;\ncx q[0], q[1];\n");

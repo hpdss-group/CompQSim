@@ -308,7 +308,9 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(cli_frontend_tests PROPERTIES LABELS "fast;cpu;cli")
 
   # MPI 进程测试(COMPQSIM_WITH_MPI=ON;一可执行一集体场景,经 wrapper 以
-  # np∈{1,2,3,5} 注册 —— 超时/root 授权/退出码聚合见 tests/mpi/run_mpi.sh)。
+  # np∈{1,2,3} 注册 —— 1=self fast path,2=偶数,3=奇数/非 2 幂已覆盖,
+  # 更大规模属 dist 矩阵(np 4/8);超时/root 授权/退出码聚合见
+  # tests/mpi/run_mpi.sh)。
   if(COMPQSIM_WITH_MPI)
     add_executable(compqsim_mpi_tests
       tests/mpi/main.cpp
@@ -318,7 +320,7 @@ if(COMPQSIM_WITH_TESTS)
       PRIVATE compqsim_dist Catch2::Catch2 compqsim_build_config)
     target_include_directories(compqsim_mpi_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    foreach(np 1 2 3 5)
+    foreach(np 1 2 3)
       add_test(NAME mpi_tests_np${np}
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
                 $<TARGET_FILE:compqsim_mpi_tests>)

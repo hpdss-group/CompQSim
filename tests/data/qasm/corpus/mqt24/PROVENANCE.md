@@ -1,6 +1,6 @@
 # MQT 24q digest 回归档（入库副本）来源记录
 
-- 生成入口: utils/generate_mqt_corpus.sh（本目录为其自动发布产物，勿手改）
+- 生成入口: utils/mqt_corpus/generate.sh correctness（本目录为其自动发布产物，勿手改）
 - 依赖: mqt.bench==2.3.0, qiskit==2.5.2, SEED=20261008
 - 作用: dist 端到端与冻结基线的 24q 规模档；无参考态向量（文本金值
   不可行），数值验证走 tests/data/baseline/ 冻结基线只读复核。

@@ -218,14 +218,14 @@ scripts/run_dist_multinode.sh <hostfile>
 
 ## 电路语料
 
-语料统一由 MQT 生成链产出（`utils/generate_mqt_corpus.sh`，固定 mqt.bench 2.3.0 / qiskit 2.5.2，种子、位序与相位约定记录在各目录 PROVENANCE.md 与 MANIFEST.sha256），按可用性分两层：
+语料统一由 MQT 生成链产出（统一入口 `utils/mqt_corpus/generate.sh`，固定 mqt.bench 2.3.0 / qiskit 2.5.2，种子、位序与相位约定记录在各目录 PROVENANCE.md 与 MANIFEST.sha256）；`correctness` 子命令产出下述两层，`performance` 子命令产出性能语料 `corpus/mqtbench-performance/`（冻结电路 + manifest，供 benchmark/circuit，不入库）。按可用性分两层：
 
 - **`corpus/mqtbench/`（不入库，gitignore）**——完整语料：7 族（ghz / wstate / qft / qftentangled / qaoa / vqe_su2 / randomcircuit）× 三档规模——2–8 qubit 金值档（与生成期 Qiskit 参考态向量做全振幅对照）、16 qubit 结构档（仅解析 + 校验 + 门计数）、24 qubit digest 档（文本金值不可行，数值验证走冻结基线）。测试经 `COMPQSIM_MQT_CORPUS_DIR` 取路径，未设置时跳过、设置后缺失即失败。
 - **`tests/data/qasm/corpus/mqt24/`（入库）**——24q digest 档的入库副本（生成器自动发布，字节与主语料一致）：`dist` 端到端与冻结基线复核读取该副本，保证日常验收不依赖本地语料、网络与 Python。
 - **`tests/data/qasm/reject/if_3q.qasm`（入库，手写）**——动态电路拒绝夹具（MQT 族均为幺正电路，无法生成；拒绝语义与规模无关）。
 
 ```bash
-utils/generate_mqt_corpus.sh
+utils/mqt_corpus/generate.sh correctness
 # 测试经环境变量取路径；用绝对路径（测试工作目录在构建树内，相对路径不可解析）：
 COMPQSIM_MQT_CORPUS_DIR="$PWD/corpus/mqtbench" ctest --preset dtk-hip-debug -R frontend_corpus_mqt
 ```

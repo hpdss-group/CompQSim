@@ -220,6 +220,17 @@ if(COMPQSIM_WITH_MPI)
 endif()
 
 # ---------------------------------------------------------------------------
+# Circuit-level end-to-end benchmark (统一电路基准入口:冻结 MQT 电路 +
+# 结构化 JSONL + 预热/重复计时协议;外层 sweep 见 benchmark/circuit/scripts/)。
+# 调用 simulate() 集体入口 → 要求 HIP+MPI;standalone,不注册 ctest。
+# 顶层注册(不依赖 COMPQSIM_WITH_TESTS)。
+if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
+  add_executable(compqsim_circuit_bench benchmark/circuit/circuit_bench.cpp)
+  target_link_libraries(compqsim_circuit_bench
+    PRIVATE compqsim_hip compqsim_dist compqsim_build_config)
+endif()
+
+# ---------------------------------------------------------------------------
 # Examples: programmatic use of the public API (session + simulate; requires
 # the HIP+MPI engine build — 四配置矩阵中的唯一执行配置). Run in ctest
 # (exit code 0, singleton).
@@ -553,14 +564,8 @@ if(COMPQSIM_WITH_TESTS)
       PRIVATE compqsim_hip compqsim_build_config)
     endif()
 
-    # Blocked-simulation e2e benchmark (调用 simulate() 集体入口 → 仅
-    # HIP+MPI 构建可运行;standalone,不注册 ctest)。
-    if(COMPQSIM_WITH_MPI)
-      if(COMPQSIM_BUILD_BENCHMARKS)
-      add_executable(compqsim_blocked_bench benchmark/blocked_sim/blocked_sim.cpp)
-      target_link_libraries(compqsim_blocked_bench
-        PRIVATE compqsim_hip compqsim_dist compqsim_build_config)
-      endif()
-    endif()
+    # 旧 compqsim_blocked_bench 已删除(2026-10-15):四组对照/查询档由顶层
+    # compqsim_circuit_bench 统一承担;等价性复核与迁移留档见
+    # benchmark/circuit/MIGRATION.md。
   endif()
 endif()

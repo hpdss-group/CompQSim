@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MQT Bench 主语料生成（由 utils/generate_mqt_corpus.sh 调用）。
+"""MQT Bench 正确性金值语料生成(由 utils/mqt_corpus/generate.sh 调用)。
 
 流水线（离线、一次性，产物写入顶层 corpus/mqtbench/，不入库）：
   MQT 算法层电路（固定规模与种子、确定性参数绑定）
@@ -15,6 +15,9 @@
   - 24 qubit digest 档：无参考态向量（文本金值不可行），数值验证走冻结
     基线（utils/correctness/verify_baseline.sh）；qasm+meta 同步发布入库副本到
     tests/data/qasm/corpus/mqt24/，使日常检查不依赖本地语料与网络。
+
+与性能语料档(performance.py)的关系:共享 common.py 的门集/白名单/种子
+约定,但生成流程、产物目录与发布行为完全独立(互不覆盖;需求 R1)。
 """
 from __future__ import annotations
 
@@ -23,21 +26,23 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from mqt.bench import BenchmarkLevel, get_benchmark
-from qiskit import qasm2, transpile
-from qiskit.quantum_info import Statevector
+from common import (  # noqa: E402  (同目录脚本式 import)
+    BASIS_GATES,
+    DEFAULT_SEED,
+    assert_subset,
+    pkg_version,
+)
 
-# 17 门支持集的 Qiskit 名称（内部规范名 GateType::P/U3 与之分层对应）。
-BASIS_GATES = ["id", "x", "y", "z", "h", "s", "sdg", "t", "tdg",
-               "rx", "ry", "rz", "u1", "u3", "cx", "cz", "swap"]
-ALLOWED_HEADS = set(BASIS_GATES) | {"barrier", "measure", "qreg", "creg",
-                                    "OPENQASM", "include"}
+from mqt.bench import BenchmarkLevel, get_benchmark  # noqa: E402
+from qiskit import qasm2, transpile  # noqa: E402
+from qiskit.quantum_info import Statevector  # noqa: E402
+
 FAMILIES = ["ghz", "wstate", "qft", "qftentangled", "qaoa", "vqe_su2",
             "randomcircuit"]
 CORRECTNESS_SIZES = range(2, 9)   # 2..8：带参考态向量
 STRUCTURAL_SIZE = 16               # 仅结构档
 DIGEST_SIZE = 24                   # digest 回归档（数值验证走冻结基线）
-SEED = 20261008
+SEED = DEFAULT_SEED
 
 
 def build_family_circuit(family: str, size: int):
@@ -53,20 +58,11 @@ def build_family_circuit(family: str, size: int):
     return qc
 
 
-def assert_subset(text: str, family: str, size: int) -> None:
-    """对最终导出的 QASM 文本做子集断言（不止依赖 count_ops 白名单）。"""
-    for lineno, line in enumerate(text.splitlines(), 1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//"):
-            continue
-        head = stripped.split("(", 1)[0].split()[0]
-        if head not in ALLOWED_HEADS or stripped.startswith(("gate ", "opaque")):
-            msg = f"{family}({size}):qasm:{lineno}: 语句不在支持子集内: {stripped}"
-            raise SystemExit(msg)
-
-
-def main() -> None:
-    dst = Path(sys.argv[1])
+def main(argv=None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 1:
+        raise SystemExit("usage: correctness.py <dst>")
+    dst = Path(args[0])
     dst.mkdir(parents=True, exist_ok=True)
     manifest_lines = []
     for family in FAMILIES:
@@ -116,7 +112,7 @@ def main() -> None:
         raise SystemExit(f"expected {len(FAMILIES)} digest-tier files, got {len(digest_tier)}")
     commit_provenance = [
         "# MQT 24q digest 回归档（入库副本）来源记录", "",
-        "- 生成入口: utils/generate_mqt_corpus.sh（本目录为其自动发布产物，勿手改）",
+        "- 生成入口: utils/mqt_corpus/generate.sh correctness（本目录为其自动发布产物，勿手改）",
         "- 依赖: mqt.bench==2.3.0, qiskit==2.5.2, SEED=%d" % SEED,
         "- 作用: dist 端到端与冻结基线的 24q 规模档；无参考态向量（文本金值",
         "  不可行），数值验证走 tests/data/baseline/ 冻结基线只读复核。",
@@ -135,7 +131,8 @@ def main() -> None:
     provenance = [
         "# MQT Bench 主语料来源记录", "",
         "- 生成日期: " + datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "- 依赖: mqt.bench==2.3.0, qiskit==2.5.2 (python>=3.11)",
+        f"- 依赖: mqt.bench=={pkg_version('mqt.bench')}, "
+        f"qiskit=={pkg_version('qiskit')} (python>=3.11)",
         "- 种子: SEED=%d (get_benchmark seed/seed_transpiler), 参数绑定 p_i=0.1+0.037*i" % SEED,
         "- 层级: alg（目标无关，无耦合路由）；transpile basis=%s" % ",".join(BASIS_GATES),
         "- 约定: 位序 q0=LSB（与 Qiskit Statevector 一致）；.state 为末尾测量前",
@@ -144,7 +141,7 @@ def main() -> None:
         "- 规模档: 2..8q 金值档 / 16q 结构档 / 24q digest 档（数值验证走冻结",
         "  基线；qasm+meta 另发布入库副本 tests/data/qasm/corpus/mqt24/）。",
         "- 许可: MQT Bench 为 MIT 许可；本目录为再生成的冻结产物。",
-        "- 再生成: 唯一入口 utils/generate_mqt_corpus.sh（勿手改本目录）。",
+        "- 再生成: 唯一入口 utils/mqt_corpus/generate.sh correctness（勿手改本目录）。",
         "",
     ]
     (dst / "PROVENANCE.md").write_text("\n".join(provenance))

@@ -1,0 +1,32 @@
+{
+  "name": "profile",
+  "description": "固定 5 个代表 case(需求 §7.1):与正式基准同一冻结电路与执行入口;先跑无 profiler 计时,再用 --print-command 导出命令交外部采集(XProf/XCompute/hipprof 按仓库 dcu-profiler-report skill 选择)。",
+  "notes": "实例依赖深度扩展语料:--qaoa-reps 4 与 --vqe-reps 8 需另跑生成器(文件名 qaoa_p4_30q / vqe_su2_r8_30q)。规模可按短试跑下调。诊断口径:Release 计时 / 统计诊断构建 / 外部采集三种产物分开保存,不混图。",
+  "chains": false,
+  "defaults": {
+    "ranks": [1],
+    "repeats": 3,
+    "warmup": 1,
+    "timeout_s": 3600,
+    "verify": "auto",
+    "fidelity_min": 0.99,
+    "norm_tol": 0.001,
+    "epsilon": {"alpha": 0.001},
+    "queries": 0
+  },
+  "runs": [
+    {"instance": "ghz_32q", "modes": ["blocked-hipsz"], "b": 16, "g": 22,
+     "notes": "初始化、零块编码与调度固定成本"},
+    {"instance": "qftentangled_30q", "modes": ["blocked-raw", "blocked-hipsz"],
+     "b": 16, "g": 22, "notes": "长程相位门与 stage 组织是否反复物化"},
+    {"instance": "qaoa_p4_30q", "modes": ["blocked-raw", "blocked-hipsz"],
+     "b": 16, "g": 22, "notes": "编解码、重编码次数与工作集驻留"},
+    {"instance": "vqe_su2_r8_30q", "modes": ["blocked-hipsz"], "b": 16, "g": 22,
+     "notes": "连续非 Clifford 演化下压缩率与误差"},
+    {"instance": "randomcircuit_28q", "modes": ["blocked-raw", "blocked-hipsz"],
+     "b": 16, "g": 22, "notes": "难压缩/回退时的压缩与调度成本"},
+    {"instance": "qftentangled_30q", "modes": ["blocked-raw", "blocked-hipsz"],
+     "b": 16, "g": 22, "ranks": [4],
+     "notes": "同实例 4-rank 窗口/通信 case:owner→executor→commit 路径"}
+  ]
+}

@@ -50,16 +50,27 @@ namespace {
 // 打包归约:同类型同操作的字段一次 Allreduce。字段布局
 // 只在本函数定义(写入与读回成对相邻);RunStats 增删字段时只改这里。
 // 仅统计构建(COMPQSIM_ENABLE_PROFILING)在 simulate 集合区调用。
+// 归约口径(与 benchmark 语义一致):
+//   sum  = 全局总量(载荷/池/计数各 rank 相加有意义);
+//   max  = 作业耗时/瞬态峰值(慢 rank 决定墙钟)。
+// 归约后 RunStats 不再保留"每 rank"视图;各 rank 峰值细分与同一时刻的
+// 全局峰值需要对齐采样,属诊断接口后续项,不得以 sum 冒充。
 [[maybe_unused]] void reduce_global_stats(RunStats& stats) {
-  std::uint64_t sums[8] = {stats.groups,
-                           stats.blocks_materialized,
-                           stats.blocks_encoded,
-                           stats.encode_calls_raw,
-                           stats.encode_calls_hipsz,
-                           stats.raw_fallbacks,
-                           stats.bytes_h2d,
-                           stats.bytes_d2h};
-  communication::allreduce_sum_u64_span(sums, 8);
+  std::uint64_t sums[14] = {stats.groups,
+                            stats.blocks_materialized,
+                            stats.blocks_encoded,
+                            stats.encode_calls_raw,
+                            stats.encode_calls_hipsz,
+                            stats.raw_fallbacks,
+                            stats.bytes_h2d,
+                            stats.bytes_d2h,
+                            stats.persistent_payload_bytes,
+                            stats.persistent_reserved_bytes,
+                            stats.pool_idle_retained_bytes,
+                            stats.device_resident_bytes,
+                            stats.device_spill_count,
+                            stats.async_overlap_polls};
+  communication::allreduce_sum_u64_span(sums, 14);
   stats.groups = sums[0];
   stats.blocks_materialized = sums[1];
   stats.blocks_encoded = sums[2];
@@ -68,6 +79,12 @@ namespace {
   stats.raw_fallbacks = sums[5];
   stats.bytes_h2d = sums[6];
   stats.bytes_d2h = sums[7];
+  stats.persistent_payload_bytes = sums[8];
+  stats.persistent_reserved_bytes = sums[9];
+  stats.pool_idle_retained_bytes = sums[10];
+  stats.device_resident_bytes = sums[11];
+  stats.device_spill_count = sums[12];
+  stats.async_overlap_polls = sums[13];
   std::uint64_t max_u64[2] = {stats.stages, stats.host_peak_transient_bytes};
   communication::allreduce_max_u64_span(max_u64, 2);
   stats.stages = max_u64[0];

@@ -36,7 +36,11 @@ struct RunStats {
   std::uint64_t bytes_h2d = 0;
   std::uint64_t bytes_d2h = 0;
   std::uint64_t host_peak_transient_bytes = 0;
-  // 阶段②池统计(仅统计构建采集,未采集为 0)。口径:有效载荷 =
+  // 阶段②池统计(仅统计构建采集,未采集为 0)。统计构建下 simulate()
+  // 集合区已做全局归约:payload/reserved/idle/device_resident/spill 与
+  // overlap 计数为全体 rank 之和(sum),瞬态峰值为最大 rank(max)——
+  // 读取方不得再把它们当本 rank 局部值;非统计构建为 0 且
+  // performance_collected=false(不可用,非有效零值)。口径:有效载荷 =
   // Σ payload_len;persistent_reserved = 已发布编码载荷容量(不含工作
   // 集/scratch/池空闲保留);idle_retained = 池空闲保留;device_resident
   // = Device 驻留编码载荷容量;device_spills = 设备层降级 Host 次数。

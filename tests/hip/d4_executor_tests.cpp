@@ -17,15 +17,10 @@
 #include <cstdint>
 #include <vector>
 
-#include <hip/hip_runtime.h>
-
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
-#include "hip/support/device_amplitude_buffer.hpp"
 #include "hip/support/hip_diff_helpers.hpp"
-#include "backend/executor.hpp"
-#include "backend/hip/executor.hpp"
 #include "planner/planner.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/reference_sim.hpp"

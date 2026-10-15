@@ -21,6 +21,7 @@
 #include <hip/hip_runtime.h>
 
 #include "backend/hip/hipsz_codec.hpp"
+#include "hip/support/hip_context.hpp"
 
 namespace adapter = compqsim::backend::hip;
 
@@ -133,9 +134,8 @@ Encoded compress_via_adapter(hipStream_t stream, adapter::HipSZCodecScratch& scr
 
 TEST_CASE("adapter roundtrip holds the strict bound on branch-crossing tuples",
           "[hipsz][contract]") {
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+  const compqsim::test::HipContext hip_ctx;
+  hipStream_t stream = hip_ctx.stream();
 
   // 元组跨实际分支:小块(4/8,元数据主导)、非 2 幂(1000)、rate 桶切换
   // (32768)、大规模(131072)、小振幅与强/弱误差界。全积无额外区分力,不跑。
@@ -165,14 +165,12 @@ TEST_CASE("adapter roundtrip holds the strict bound on branch-crossing tuples",
     ws.download(back.data(), stream);
     CHECK(within_strict_bound(back, data, t.eb));
   }
-  static_cast<void>(hipStreamDestroy(stream));
 }
 
 TEST_CASE("adapter scratch serial reuse is byte-identical to fresh scratch",
           "[hipsz][contract]") {
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+  const compqsim::test::HipContext hip_ctx;
+  hipStream_t stream = hip_ctx.stream();
 
   // n=65536 → gsize=2(偏移数组两个组桶);半零块让零半区产生 rate-0
   // 组 —— 组内核不写 rate-0 桶,scratch 初值(每轮 memset)由此承重,
@@ -212,14 +210,12 @@ TEST_CASE("adapter scratch serial reuse is byte-identical to fresh scratch",
     REQUIRE(b1.cmp_size == b2.cmp_size);
     REQUIRE(std::memcmp(b1.bytes.data(), b2.bytes.data(), b1.cmp_size) == 0);
   }
-  static_cast<void>(hipStreamDestroy(stream));
 }
 
 TEST_CASE("adapter alternates zero and nonzero blocks under one scratch",
           "[hipsz][contract]") {
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+  const compqsim::test::HipContext hip_ctx;
+  hipStream_t stream = hip_ctx.stream();
 
   const std::size_t n = 4096;
   const double eb = 1e-6;
@@ -244,7 +240,6 @@ TEST_CASE("adapter alternates zero and nonzero blocks under one scratch",
       CHECK(within_strict_bound(back, nonzero, eb));
     }
   }
-  static_cast<void>(hipStreamDestroy(stream));
 }
 
 TEST_CASE("adapter decompress relies on zeroed output (vendor rate-0 contract)",
@@ -252,9 +247,8 @@ TEST_CASE("adapter decompress relies on zeroed output (vendor rate-0 contract)",
   // 厂商行为探针:rate-0 块不解码写入,输出保持调用前内容 —— 这是
   // execution_context 解码前 memset 0 的依据。阳性:预置毒化值且不清零
   // → 违反严格界。
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+  const compqsim::test::HipContext hip_ctx;
+  hipStream_t stream = hip_ctx.stream();
 
   const std::size_t n = 1024;
   const double eb = 1e-6;
@@ -278,7 +272,6 @@ TEST_CASE("adapter decompress relies on zeroed output (vendor rate-0 contract)",
   adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), n, enc.cmp_size, eb, stream, scratch);
   ws.download(back.data(), stream);
   CHECK(!within_strict_bound(back, data, eb));  // 毒化残留 → 界被违反
-  static_cast<void>(hipStreamDestroy(stream));
 }
 
 TEST_CASE("production quantization guard boundaries", "[hipsz][contract]") {
@@ -296,9 +289,8 @@ TEST_CASE("production quantization guard boundaries", "[hipsz][contract]") {
 }
 
 TEST_CASE("maxabs scanner async protocol and values", "[hipsz][contract]") {
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+  const compqsim::test::HipContext hip_ctx;
+  hipStream_t stream = hip_ctx.stream();
 
   const std::size_t amps = 4096;  // double2 元素
   std::vector<double> flat(2 * amps);
@@ -333,13 +325,11 @@ TEST_CASE("maxabs scanner async protocol and values", "[hipsz][contract]") {
   }
   REQUIRE(ready);
   CHECK(got.nonfinite == true);
-  static_cast<void>(hipStreamDestroy(stream));
 }
 
 TEST_CASE("adapter roundtrips interleaved amplitudes per component", "[hipsz][contract]") {
-  REQUIRE(hipSetDevice(0) == hipSuccess);
-  hipStream_t stream = nullptr;
-  REQUIRE(hipStreamCreate(&stream) == hipSuccess);
+  const compqsim::test::HipContext hip_ctx;
+  hipStream_t stream = hip_ctx.stream();
 
   const double eb = 1e-6;
   for (const std::size_t amps : {std::size_t{2}, std::size_t{517}, std::size_t{4096}}) {
@@ -363,5 +353,4 @@ TEST_CASE("adapter roundtrips interleaved amplitudes per component", "[hipsz][co
     INFO("amps=" << amps);
     CHECK(within_strict_bound(back, interleaved, eb));
   }
-  static_cast<void>(hipStreamDestroy(stream));
 }

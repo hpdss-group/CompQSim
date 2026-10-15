@@ -26,6 +26,7 @@
 #include "runtime/window_driver.hpp"
 #include "state/compressed_state.hpp"
 #include "hip/support/hip_diff_helpers.hpp"
+#include "hip/support/runtime_options.hpp"
 #include "hip/support/window_budget_case.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/reference_sim.hpp"
@@ -40,13 +41,7 @@ using C = std::complex<double>;
 namespace {
 
 Options hipsz_options(std::size_t b, std::size_t g, double eb) {
-  Options options;
-  options.device_id = 0;  // 驱动级组合不含装配层解析,显式指定设备 0
-  options.block_qubits = b;
-  options.group_qubits = g;
-  options.codec = "hipsz";
-  options.abs_error_bound = eb;
-  return options;
+  return compqsim::test::runtime_options(b, g, "hipsz", eb);
 }
 
 // 驱动级组合(与 simulate 生产路径同一 execute_distributed;R=1 分片)。

@@ -18,11 +18,8 @@
 #include <string>
 #include <vector>
 
-#include <hip/hip_runtime.h>
-
 #include "backend/execution_context.hpp"
 #include "backend/executor.hpp"
-#include "backend/hip/executor.hpp"
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
 #include "communication/wire_format.hpp"
@@ -30,7 +27,6 @@
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "core/layout.hpp"
-#include "hip/support/device_amplitude_buffer.hpp"
 #include "planner/planner.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
@@ -38,6 +34,8 @@
 #include "state/compressed_state.hpp"
 #include "support/amplitude_checks.hpp"
 #include "hip/support/hip_diff_helpers.hpp"
+#include "hip/support/group_harness.hpp"
+#include "hip/support/runtime_options.hpp"
 #include "hip/support/window_budget_case.hpp"
 #include "support/reference_sim.hpp"
 
@@ -93,11 +91,7 @@ BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
 }
 
 Options make_options(std::size_t b, std::size_t g) {
-  Options options;
-  options.device_id = 0;  // 驱动级组合不含装配层解析,显式指定设备 0
-  options.block_qubits = b;
-  options.group_qubits = g;
-  return options;
+  return compqsim::test::runtime_options(b, g);
 }
 
 }  // namespace
@@ -207,17 +201,9 @@ TEST_CASE("published outputs survive subsequent group encodes", "[runtime][raw]"
   REQUIRE(it.group_count() >= 2);
   const compqsim::StagePreparation prep =
       compqsim::prepare_stage(stage, p.layout.block_qubits);
-
   const auto run_group = [&](std::uint64_t g) {
-    std::vector<const compqsim::compression::CompressedBlock*> inputs;
-    for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
-      inputs.push_back(&state.read_held(it.block_id(g, r)));
-    }
-    compqsim::GroupOperation op(stage, prep, it, g, options, *context,
-                                std::move(inputs), {});
-    while (!op.advance()) {
-    }
-    return op.take_outputs();
+    return compqsim::test::run_group_to_completion(stage, prep, it, g, options,
+                                                   *context, state);
   };
 
   std::vector<compqsim::compression::CompressedBlock> first = run_group(0);

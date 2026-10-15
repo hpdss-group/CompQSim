@@ -30,6 +30,7 @@
 #include "backend/executor.hpp"
 #include "backend/hip/executor.hpp"
 #include "hip/support/device_amplitude_buffer.hpp"
+#include "hip/support/hip_context.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/reference_sim.hpp"
 
@@ -40,31 +41,11 @@ using compqsim::GateType;
 using compqsim::PreparedGate;
 using compqsim::prepare_gates;
 using compqsim::test::DeviceAmplitudeBuffer;
+using compqsim::test::HipContext;
 using C = std::complex<double>;
 
 constexpr std::uint64_t kSeed = 0x5eed1234u;
 constexpr double kPi = 3.14159265358979323846;  // -std=c++17 严格模式下自带常量
-
-// 设备 + stream 的 RAII 上下文（P1 单设备：device 0）。
-class HipContext {
- public:
-  HipContext() {
-    REQUIRE(hipGetDeviceCount(&count_) == hipSuccess);
-    REQUIRE(count_ > 0);
-    REQUIRE(hipSetDevice(0) == hipSuccess);
-    REQUIRE(hipStreamCreate(&stream_) == hipSuccess);
-  }
-  ~HipContext() { static_cast<void>(hipStreamDestroy(stream_)); }
-
-  HipContext(const HipContext&) = delete;
-  HipContext& operator=(const HipContext&) = delete;
-
-  hipStream_t stream() const noexcept { return stream_; }
-
- private:
-  int count_ = 0;
-  hipStream_t stream_ = nullptr;
-};
 
 std::vector<C> random_state(std::size_t dim, std::mt19937_64& rng) {
   std::normal_distribution<double> dist(0.0, 1.0);

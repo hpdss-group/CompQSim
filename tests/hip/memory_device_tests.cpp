@@ -8,13 +8,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <sys/wait.h>
-#include <unistd.h>
 #include <vector>
 
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
+#include "hip/support/group_harness.hpp"
+#include "hip/support/runtime_options.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
 #include "runtime/group_operation.hpp"
@@ -39,10 +39,7 @@ compqsim::Circuit mixed_circuit(std::size_t n) {
 }
 
 compqsim::Options raw_options(std::size_t b, std::size_t g) {
-  compqsim::Options options;
-  options.block_qubits = b;
-  options.group_qubits = g;
-  return options;
+  return compqsim::test::runtime_options(b, g);
 }
 
 }  // namespace
@@ -158,10 +155,7 @@ TEST_CASE("forced device spill: end-to-end correctness and queries", "[memory][h
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
 
   const compqsim::Circuit circuit = mixed_circuit(12);
-  compqsim::Options options;
-  options.device_id = 0;
-  options.block_qubits = 8;   // 块 32KiB × 16 块 = 512KiB 态
-  options.group_qubits = 10;
+  compqsim::Options options = raw_options(8, 10);  // 块 32KiB × 16 块 = 512KiB 态
   options.device_memory_budget_mb = 5;
   // 必然溢出的前提:设备池 = 预算 − 上下文常驻(流/分级暂存/工作区,
   // 未单列常量)≈ 0.8 MiB,小于态 512 KiB + 执行期驻留 → 产出装不下。
@@ -229,7 +223,6 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   // GPU 上下文不过 fork,不在测试中演示进程级中止。
   const compqsim::Circuit circuit = mixed_circuit(8);
   compqsim::Options options = raw_options(3, 5);
-  options.device_id = 0;  // 驱动级组合:显式设备
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
   auto context = compqsim::create_execution_context(options, p);
   compqsim::CompressedState state(p.layout, 0, 1);
@@ -238,12 +231,8 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   const compqsim::StagePreparation prep =
       compqsim::prepare_stage(stage, p.layout.block_qubits);
   compqsim::BlockGroupIterator it(p.layout, stage.inner);
-  std::vector<const compqsim::compression::CompressedBlock*> inputs;
-  for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
-    inputs.push_back(&state.read_held(it.block_id(0, r)));
-  }
   compqsim::GroupOperation op(stage, prep, it, 0, options, *context,
-                              std::move(inputs), {});
+                              compqsim::test::group_inputs(state, it, 0), {});
   REQUIRE_THROWS_AS(op.take_outputs(), std::invalid_argument);
   // 正常推进到完成后取走(析构路径随之合法)。
   while (!op.advance()) {
@@ -258,7 +247,6 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   // 编码/持久化影响(临时编码缓冲按槽位串行复用,流序保证)。
   const compqsim::Circuit circuit = mixed_circuit(10);
   compqsim::Options options = raw_options(4, 6);
-  options.device_id = 0;  // 驱动级组合:显式设备
   options.codec = "hipsz";
   options.abs_error_bound = 1e-6;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
@@ -271,31 +259,17 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   compqsim::BlockGroupIterator it(p.layout, stage.inner);
   REQUIRE(it.group_count() >= 2);
 
-  const auto bind = [&](std::uint64_t g) {
-    std::vector<const compqsim::compression::CompressedBlock*> inputs;
-    for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
-      inputs.push_back(&state.read_held(it.block_id(g, r)));
-    }
-    std::vector<bool> dev(it.blocks_per_group(), true);
-    return std::make_pair(std::move(inputs), std::move(dev));
-  };
-
-  auto first = bind(0);
-  compqsim::GroupOperation op0(stage, prep, it, 0, options, *context,
-                               std::move(first.first), {});
-  while (!op0.advance()) {
-  }
-  std::vector<compqsim::compression::CompressedBlock> out0 = op0.take_outputs();
+  const std::vector<compqsim::compression::CompressedBlock> out0 =
+      compqsim::test::run_group_to_completion(stage, prep, it, 0, options,
+                                              *context, state);
   std::vector<std::vector<std::byte>> snapshot;
   for (const auto& block : out0) {
     const std::byte* data = mem::block_payload_read(block);
     snapshot.emplace_back(data, data + block.meta.payload_len);
   }
-  auto second = bind(1);
-  compqsim::GroupOperation op1(stage, prep, it, 1, options, *context,
-                               std::move(second.first), {});
-  while (!op1.advance()) {
-  }
+  static_cast<void>(
+      compqsim::test::run_group_to_completion(stage, prep, it, 1, options,
+                                              *context, state));
   for (std::size_t i = 0; i < out0.size(); ++i) {
     const std::byte* data = mem::block_payload_read(out0[i]);
     CHECK(std::equal(data, data + out0[i].meta.payload_len, snapshot[i].begin()));

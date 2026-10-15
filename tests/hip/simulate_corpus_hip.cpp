@@ -29,10 +29,6 @@ using compqsim::load_qasm2;
 using compqsim::validate_circuit;
 using C = std::complex<double>;
 
-namespace {
-
-}  // namespace
-
 TEST_CASE("simulate_corpus_mqt_hip", "[corpus][mqt][simulate]") {
   const std::vector<mqt::ManifestEntry> manifest = mqt::read_manifest();
   REQUIRE(manifest.size() == 63);

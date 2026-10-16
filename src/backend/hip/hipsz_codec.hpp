@@ -42,6 +42,11 @@ class MaxAbsScanner {
  private:
   double* out_max_ = nullptr;        // 12B 设备块前 8 字节
   int* out_nonfinite_ = nullptr;     // 同块后 4 字节
+  // 两段归约的中间产物(单一分配):partial_max_[kMaxabsPartialBlocks] 前
+  // 段、partial_nonfinite_ 紧随其后。多 CTA 部分归约 + 单 CTA 终归约,
+  // 结果与单 CTA 逐位一致(fmax 结合序无关、非有限标志为 OR)。
+  double* partial_max_ = nullptr;
+  int* partial_nonfinite_ = nullptr;
   // pinned 读回目标(double + int 两段;MaxAbsResult 的 bool 标志在
   // poll 时转换)。
   struct GuardReadback {
@@ -68,20 +73,26 @@ class HipSZCodecScratch {
 
   // 确保偏移数组容量 ≥ off_size(增长时同步流后重分配)。
   void ensure(std::size_t off_size, hipStream_t stream);
+  // 每轮必要初始化:一次 memset 覆盖三数组有效段(rate-0 依赖零初值)。
+  void clear_async(hipStream_t stream);
   // ④:长度异步读回目标与完成事件(唯一所有者持有;同一 stream 串行
   // 复用 —— 上一次 poll 返回 true 前不得发起新压缩)。读回目标是尾部
   // 偏移元素(unsigned int,4B);poll 按库同式由它推得最终长度。
   void ensure_len_readback();
   unsigned int* pinned_len = nullptr;
   hipEvent_t len_done = nullptr;
-  std::size_t bytes() const noexcept { return off_capacity_ * 12; }
+  std::size_t bytes() const noexcept { return backing_bytes_; }
 
   unsigned int* cmp_offset = nullptr;
   unsigned int* loc_offset = nullptr;
   int* flag = nullptr;
 
  private:
-  std::size_t off_capacity_ = 0;  // 每数组的元素数(非字节)
+  std::size_t off_capacity_ = 0;   // 每数组的元素数(非字节)
+  unsigned char* backing_ = nullptr;  // 三数组的单一背衬分配(按 256B 对齐分
+                                      // 段;上三指针是其视图,memset 一次覆盖
+                                      // 全背衬)
+  std::size_t backing_bytes_ = 0;  // 实际分配字节数(账本与清零口径)
 };
 
 // 压缩(④异步):ws 槽(nbEle = 2·2^b 个 double)→ out_dev(容量须 ≥ 上

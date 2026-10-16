@@ -15,18 +15,18 @@
     "queries": 0
   },
   "runs": [
-    {"instance": "ghz_32q", "modes": ["blocked-hipsz"], "b": 16, "g": 22,
+    {"instance": "ghz_32q", "modes": ["blocked-hipsz"], "b": 20, "g": 26,
      "notes": "初始化、零块编码与调度固定成本"},
     {"instance": "qftentangled_30q", "modes": ["blocked-raw", "blocked-hipsz"],
-     "b": 16, "g": 22, "notes": "长程相位门与 stage 组织是否反复物化"},
+     "b": 20, "g": 26, "notes": "长程相位门与 stage 组织是否反复物化"},
     {"instance": "qaoa_p4_30q", "modes": ["blocked-raw", "blocked-hipsz"],
-     "b": 16, "g": 22, "notes": "编解码、重编码次数与工作集驻留"},
-    {"instance": "vqe_su2_r8_30q", "modes": ["blocked-hipsz"], "b": 16, "g": 22,
+     "b": 20, "g": 26, "notes": "编解码、重编码次数与工作集驻留"},
+    {"instance": "vqe_su2_r8_30q", "modes": ["blocked-hipsz"], "b": 20, "g": 26,
      "notes": "连续非 Clifford 演化下压缩率与误差"},
     {"instance": "randomcircuit_28q", "modes": ["blocked-raw", "blocked-hipsz"],
-     "b": 16, "g": 22, "notes": "难压缩/回退时的压缩与调度成本"},
+     "b": 20, "g": 26, "notes": "难压缩/回退时的压缩与调度成本"},
     {"instance": "qftentangled_30q", "modes": ["blocked-raw", "blocked-hipsz"],
-     "b": 16, "g": 22, "ranks": [4],
+     "b": 20, "g": 26, "ranks": [4],
      "notes": "同实例 4-rank 窗口/通信 case:owner→executor→commit 路径"}
   ]
 }

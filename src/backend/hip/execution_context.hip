@@ -27,6 +27,7 @@
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
+#include "spin_backoff.hpp"
 #if COMPQSIM_HIPSZ
 #include "backend/hip/hipsz_codec.hpp"
 #endif
@@ -112,9 +113,11 @@ class PinnedStaging {
   }
 
   void download_async(std::byte* host, std::uint64_t len, const void* dev) {
-    // 同步语义封装(查询/初始化等安全点路径)。
+    // 同步语义封装(查询/初始化等安全点路径):纯等待循环 → 有界退避。
     DownloadPending pending = download_submit(host, len, dev);
+    SpinBackoff backoff;
     while (poll_download(pending)) {
+      backoff.pause();
     }
   }
 
@@ -465,10 +468,13 @@ class HipExecutionContext : public ExecutionContext {
 
   EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits,
                              const compression::CodecParams& requested) override {
-    // 同步语义 = 异步机器推进至就绪(查询/初始化等安全点路径)。
+    // 同步语义 = 异步机器推进至就绪(查询/初始化等安全点路径)。纯等待
+    // 循环:自旋数次后让出核(见 spin_backoff.hpp 的使用边界)。
     AsyncEncode state = begin_encode(rank, block_qubits, requested);
     EncodedResult out;
+    SpinBackoff backoff;
     while (!advance_encode(state, out)) {
+      backoff.pause();
     }
     return out;
   }

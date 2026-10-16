@@ -6,8 +6,8 @@
   "defaults": {
     "ranks": [1],
     "modes": ["blocked-raw", "blocked-hipsz"],
-    "b": 16,
-    "g": 22,
+    "b": 20,
+    "g": 26,
     "repeats": 3,
     "warmup": 1,
     "timeout_s": 900,

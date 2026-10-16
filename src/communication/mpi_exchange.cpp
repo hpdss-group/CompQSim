@@ -12,6 +12,7 @@
 #include "build_config.hpp"
 #include "communication/mpi_internal.hpp"
 #include "communication/mpi_session.hpp"
+#include "spin_backoff.hpp"
 
 namespace compqsim {
 namespace communication {
@@ -131,9 +132,13 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     }
 
     // ---- ④:请求已由 begin() 贴出;此处轮询至完成(驱动可在计算推进
-    // 循环内穿插 poll() 实现重叠;本方法语义不变)。完成前的任何 MPI
-    // 错误一律经作业级失败入口中止,不返回、不释放缓冲。----
+    // 循环内穿插 poll() 实现重叠;本方法语义不变)。纯等待循环 → 有界
+    // 退避让出核(多 rank 同节点密度下避免与其它 rank 的主机侧工作互
+    // 相争抢)。完成前的任何 MPI 错误一律经作业级失败入口中止,不返回、
+    // 不释放缓冲。----
+    SpinBackoff backoff;
     while (!poll()) {
+      backoff.pause();
     }
     return finish_and_unpack();
   }

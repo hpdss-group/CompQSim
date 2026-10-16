@@ -6,8 +6,8 @@
   "defaults": {
     "ranks": [1],
     "modes": ["blocked-raw", "blocked-hipsz"],
-    "b": 16,
-    "g": 22,
+    "b": 20,
+    "g": 26,
     "repeats": 5,
     "warmup": 1,
     "timeout_s": 3600,
@@ -33,7 +33,7 @@
      "repeats": 3, "timeout_s": 1800},
 
     {"family": "qft", "sizes": [24, 28, 32], "modes": ["blocked-raw", "blocked-hipsz"],
-     "b": 16, "g": 18, "repeats": 3, "timeout_s": 3600,
+     "b": 20, "g": 22, "repeats": 3, "timeout_s": 3600,
      "notes": "narrow 对照:同 b=16 缩小工作集 g=18(与默认 g=22 配对,隔离分段/驻留收益)"}
   ]
 }

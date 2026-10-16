@@ -365,8 +365,8 @@ struct Args {
   std::size_t device_budget_mb = 0;
   std::size_t host_budget_mb = 0;
   std::size_t window_budget_mb = 0;
-  std::size_t aggregate_blocks = 8;
-  std::uint64_t aggregate_bytes = std::uint64_t{4} << 20;
+  std::size_t aggregate_blocks = 64;
+  std::uint64_t aggregate_bytes = std::uint64_t{64} << 20;
   unsigned warmup = 1;
   unsigned repeats = 5;
   unsigned queries = 0;
@@ -1225,8 +1225,8 @@ int main(int argc, char** argv) {
       }
       effective_b = effective_g = n;
     } else {
-      effective_b = args.block_qubits != 0 ? args.block_qubits : std::min<std::size_t>(n, 16);
-      effective_g = args.group_qubits != 0 ? args.group_qubits : std::min<std::size_t>(n, 22);
+      effective_b = args.block_qubits != 0 ? args.block_qubits : std::min<std::size_t>(n, 20);
+      effective_g = args.group_qubits != 0 ? args.group_qubits : std::min<std::size_t>(n, 26);
       if (effective_b > effective_g || effective_g > n) {
         return fail_uniform("config_error",
                             "requires b<=g<=n, got b=" + std::to_string(effective_b) +

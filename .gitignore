@@ -22,3 +22,6 @@ exp/
 /corpus/
 
 third-party/
+
+# Profiling 采集产物(digest/trace/采样日志;方法见 .agents/skills/dcu-profiler-report)
+.dcu-profile/

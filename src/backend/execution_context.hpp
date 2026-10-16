@@ -36,6 +36,9 @@ struct EncodedResult {
   std::uint64_t token = 0;         // 消费身份(上下文校验;防陈旧结果 persist)
   std::uint64_t ws_rank = 0;       // 载荷来源:工作集槽位(Raw/回退)
   bool from_encoded_io = false;    // 载荷来源:设备编码缓冲(hipSZ 成功路径)
+  // 载荷来源:全零块模板设备缓冲(守护判零的快路径;与逐块压缩输出逐
+  // 字节相同 —— 同一 kernel/几何/全零输入的确定性契约)。
+  bool from_zero_template = false;
 };
 
 // ④异步编码推进单元(操作内部状态;无通用 Future):守护结果就绪 →

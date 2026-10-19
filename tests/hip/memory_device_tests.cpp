@@ -90,6 +90,51 @@ TEST_CASE("device budget: idle satisfies demand without new physical bytes",
   CHECK(mgr.reclaim_idle(true) >= 4096);
 }
 
+TEST_CASE("device tier: incompatible idle under tight user budget reclaims within quota",
+          "[memory][hip]") {
+  // R1 真机边界:768 KiB 不兼容空闲 + 512 KiB 请求 + 1 MiB 用户预算。
+  // 缺陷形态(空闲总量抵扣)会保留 768K 空闲并新分配 512K,物理占用
+  // 1280K 突破配额;正确契约:准入拒绝 → 回收空闲 → 新物理 512K。
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.attach_device_allocator(0, mem::create_device_allocator(0));
+  REQUIRE(mgr.reclaim_idle(true) >= 0);
+  const std::uint64_t occupied_before = mgr.device_occupied_bytes(0);
+
+  const BufferHandle warm = mgr.allocate_payload(768 << 10, MemoryTier::kDevice, 0);
+  REQUIRE(!warm.null());
+  mgr.release_payload(warm);
+  REQUIRE(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained >= 768 << 10);
+
+  const BufferHandle h = mgr.try_allocate_device(512 << 10, 0, 1);  // 1 MiB 预算
+  REQUIRE(!h.null());
+  CHECK(h.tier == MemoryTier::kDevice);
+  CHECK(mgr.device_occupied_bytes(0) - occupied_before == 512 << 10);  // ≤ 预算
+  CHECK(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained == 0);
+  mgr.release_payload(h);
+  CHECK(mgr.reclaim_idle(true) >= 512 << 10);
+}
+
+TEST_CASE("device tier: external registration growth counts and invalidates free cache",
+          "[memory][hip]") {
+  // 外部登记增长:占用口径精确 +512 MiB(确定性);自动预算随之收缩
+  //(近似量,真机 free 读数可能受其他使用者影响,不锁绝对值,容差 64 MiB)。
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.attach_device_allocator(0, mem::create_device_allocator(0));
+  mgr.reclaim_idle(true);
+  const std::uint64_t budget_before = mgr.device_budget_bytes(0, 0);
+  const std::uint64_t occupied_before = mgr.device_occupied_bytes(0);
+
+  mgr.note_external_device_usage(0, "test:external-growth", 512 << 20);
+  CHECK(mgr.device_occupied_bytes(0) - occupied_before == 512u << 20);
+  const std::int64_t budget_delta =
+      static_cast<std::int64_t>(mgr.device_budget_bytes(0, 0)) -
+      static_cast<std::int64_t>(budget_before);
+  const std::int64_t expected = static_cast<std::int64_t>(512u << 20);
+  CHECK(budget_delta > expected - (64 << 20));
+  CHECK(budget_delta < expected + (64 << 20));
+  mgr.note_external_device_usage(0, "test:external-growth", 0);
+}
+
 TEST_CASE("try_allocate_device falls back to null under tight budget", "[memory][hip]") {
   auto& mgr = mem::MemoryManager::instance();
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));

@@ -303,6 +303,18 @@ utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
   ③④里程碑各跑一轮,结果记录在本节(最近:12/12 PASS)。
 - 预算语义:`device_memory_budget_mb` 为会话内该设备总占用上界
   (设备池+工作集+scratch+预约+查询设备资源;0=自动 = 当前占用 +
-  max(0, 空闲 − 安全余量),增量判定,池空闲可满足部分不新增物理);
+  max(0, 空闲 − 安全余量),增量判定;空闲保留按与租出同一选槽规则
+  判兼容,不兼容空闲不抵扣新增需求,准入失败时先回收再判)。自动预算
+  的空闲读数 1s 时间缓存 + 池自身物理净增校正;外部登记
+  (`note_external_device_usage`)值变化即失效缓存强制重采样。设备
+  物理申请 OOM(DeviceOOMError,容量类)恢复:失效缓存→回收该设备
+  空闲→重新准入→最多重试一次→仍失败降级 Host;普通错误不进恢复。
+  RunStats 池统计另含 `oom_events/oom_recovered/oom_spilled`(采集
+  时点进程累计,跨 rank 求和;oom_events=进入恢复流程的请求数,普通
+  错误异常逃出路径不闭合恒等式)。
   `host_memory_budget_mb` 约束 Host 层占用(超限先回收池空闲);
   `window_host_budget_mb` 约束单窗口瞬态。
+- 基准每 rank 诊断:`compqsim_circuit_bench --out X` 时每个 rank 追加
+  一行本地计量到 `X.rank<r>`(单次 simulate 前后快照差值:oom/spill/
+  物理申请/复用命中/保留水位),与 rank0 主记录的全局归约值分工;
+  MPI 验收以该文件确认每 rank 压力,不把各 rank 峰值之和当全局峰值。

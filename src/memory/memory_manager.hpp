@@ -46,6 +46,20 @@ struct Accounting {
   std::uint64_t reserved_pending = 0;          // 已预约未分配(准入)
 };
 
+// 设备层计量快照(进程累计计数;两次快照差值 = 区间增量)。
+// oom_*/spills/allocs/reuse 为进程级;retained_* 为指定设备口径
+//(device_id < 0 时取全部设备的最大值)。
+struct DeviceMeters {
+  std::uint64_t oom_events = 0;       // 进入 OOM 恢复流程的请求数
+  std::uint64_t oom_recovered = 0;    // 恢复成功(重试得到设备句柄)
+  std::uint64_t oom_spilled = 0;      // 恢复失败降级 Host(异常逃出路径不计)
+  std::uint64_t device_spills = 0;    // 设备层降级 Host 总次数(含预算拒绝)
+  std::uint64_t device_pool_allocs = 0;      // 池物理申请次数
+  std::uint64_t device_reuse_hits = 0;       // 空闲槽复用次数
+  std::uint64_t device_retained_now_bytes = 0;  // 当前池保留(在用+空闲)
+  std::uint64_t device_retained_peak_bytes = 0; // 池保留水位(自分配器挂载起)
+};
+
 class MemoryManager {
  public:
   MemoryManager(const MemoryManager&) = delete;
@@ -89,15 +103,19 @@ class MemoryManager {
   // 本库在该设备的物理占用(在用 + 待回收 + 空闲保留 + 外部登记)。
   std::uint64_t device_occupied_bytes(int device_id) const;
   // 预算上界:非零用户预算 → 该值;零(自动)→ 当前物理占用 + 可用空闲
-  // (可用空闲 = max(0, 当前空闲 − 安全余量),安全余量 = max(64MiB, 总量/20))。
+  // (可用空闲 = max(0, 缓存校正空闲 − 安全余量),安全余量 = max(64MiB,
+  // 总量/20);缓存窗口内以池自身物理净增校正,外部登记变化即失效重采样)。
   std::uint64_t device_budget_bytes(int device_id, std::uint64_t user_budget_mb) const;
-  // 增量判定:本次需新增物理容量 = max(0, demand − 设备空闲保留可满足
-  // 部分);池中已有空闲缓冲满足的预约不新增物理。占用 + 增量 ≤ 上界
-  // 即可容纳。
+  // 增量判定:本次需新增物理容量 = max(0, demand − 空闲保留**可满足**
+  // 部分);可满足 = 存在与租出同一选槽规则兼容的空闲槽(短路存在性,
+  // 不统计字节)。占用 + 增量 ≤ 上界 即可容纳。
   bool device_admits(int device_id, std::uint64_t user_budget_mb,
                      std::uint64_t demand_bytes) const;
   // 尝试设备分配:预算不满足时先回收设备空闲保留再判;仍不可容纳 →
-  // 返回空句柄(调用方降级 Host;可完成路径由 Host 预约保证)。
+  // 返回空句柄(调用方降级 Host;可完成路径由 Host 预约保证)。物理
+  // 申请抛 DeviceOOMError 时进入恢复:刷新实际状态(失效 free 缓存)→
+  // 回收该设备安全 idle → 重新准入 → 最多重试一次;仍失败降级 Host。
+  // 普通错误(非 OOM)不在恢复范围,原样上抛。
   BufferHandle try_allocate_device(std::uint64_t len, int device_id,
                                    std::uint64_t user_budget_mb);
   // 设备指针访问(仅 Device 槽;Host 槽抛错)。
@@ -105,6 +123,8 @@ class MemoryManager {
   void* device_write(const BufferHandle& handle, std::uint64_t len);
   // 设备层降级 Host 的次数(池统计;try_allocate_device 无路径时递增)。
   std::uint64_t device_spill_count() const noexcept { return device_spills_; }
+  // 设备层计量快照(诊断/基准差分;口径见 DeviceMeters)。
+  DeviceMeters device_meters(int device_id) const;
 
   // ---- 降级(受控 Host 后备) ----
   // 单块 D→H(拷贝经设备分配器,安全点调用):Device 驻留块的宿主侧
@@ -132,7 +152,8 @@ class MemoryManager {
   // device=true 时连同设备层空闲槽(经分配器释放;安全点调用)。
   std::uint64_t reclaim_idle(bool device = true);
 
-  // ②:设备分配器挂载(按 device_id 隔离)。
+  // ②:设备分配器挂载(按 device_id 隔离;重复挂载覆盖旧实例,同时
+  // 失效该设备 free/total 缓存并重置保留水位 —— 新分配器即新数据源)。
   void attach_device_allocator(int device_id, std::unique_ptr<DeviceAllocator> allocator);
   DeviceAllocator* device_allocator(int device_id) const;
   bool has_device_allocator(int device_id) const;
@@ -175,17 +196,32 @@ class MemoryManager {
   void reclaim_device_idle(int device_id);  // 仅设备层空闲回收(按设备)
   // ④修正:层级占用增量记账(分配尝试频繁,核算必须 O(1) —— 逐槽扫描
   // 会造成 O(n²) 的灾难性退化)。free 读取按时间缓存(自动预算路径的
-  // hipMemGetInfo 不再逐次调用)。
+  // hipMemGetInfo 不再逐次调用),窗口内以池自身物理净增校正;外部登记
+  // 变化或分配器重挂载即整条失效重采样。
   struct TierCounters {
     std::uint64_t in_use = 0;
     std::uint64_t idle = 0;
   };
+  // 单次 free 采样的完整周期状态(读数/时点/池自身净增,同生同灭)。
+  struct DeviceFreeSample {
+    bool sampled = false;        // 区分"未采样"与"读数恰为 0"
+    std::uint64_t free_bytes = 0;
+    std::chrono::steady_clock::time_point sampled_at{};
+    std::int64_t pool_delta = 0;  // 采样后池物理净增(申请+/释放-)
+  };
   void note_leased(const Slot& slot);
   void note_released(const Slot& slot);
   void note_idle_gone(const Slot& slot);
+  void touch_device_peak(int device_id);  // 保留水位 = max(在用+空闲)
   std::uint64_t cached_device_free(int device_id) const;
-  Slot* find_free_slot(std::multimap<std::uint64_t, Slot*>& free_list,
-                       std::uint64_t capacity, int device_id);
+  // 共享选槽规则:容量 ∈ [capacity, match_upper_bound] 的首条空闲槽
+  //(准入与租出同源,回收后自然重选,不存在跨回收的候选指针)。
+  using FreeList = std::multimap<std::uint64_t, Slot*>;
+  static std::uint64_t match_upper_bound(MemoryTier tier, std::uint64_t capacity);
+  static bool has_compatible_slot(const FreeList& free_list, std::uint64_t capacity,
+                                  std::uint64_t upper, int device_id);
+  Slot* lease_compatible_slot(FreeList& free_list, std::uint64_t capacity,
+                              std::uint64_t upper, int device_id);
   Slot& create_slot(MemoryTier tier, std::uint64_t capacity, int device_id);
   std::uint64_t device_idle_bytes(int device_id) const;
   std::uint64_t device_external_bytes(int device_id) const;
@@ -201,12 +237,20 @@ class MemoryManager {
   std::map<std::pair<int, std::string>, std::uint64_t> external_device_;
   std::map<std::string, std::uint64_t> external_host_;
   std::uint64_t device_spills_ = 0;
+  // OOM 恢复计量(oom_events 口径:进入恢复流程的请求数;异常逃出路径
+  // 不保证 events = recovered + spilled 闭合)。
+  std::uint64_t oom_events_ = 0;
+  std::uint64_t oom_recovered_ = 0;
+  std::uint64_t oom_spilled_ = 0;
+  // 池计量:物理申请/复用命中(进程级);保留水位(按设备,重挂载归零)。
+  std::uint64_t device_pool_allocs_ = 0;
+  std::uint64_t device_reuse_hits_ = 0;
+  std::map<int, std::uint64_t> device_pool_peak_;
   // 增量层级计数 + 设备总量/free 缓存。
   TierCounters host_counters_;
   std::map<int, TierCounters> device_counters_;
   mutable std::map<int, std::uint64_t> device_total_cache_;
-  mutable std::map<int, std::pair<std::uint64_t, std::chrono::steady_clock::time_point>>
-      device_free_cache_;
+  mutable std::map<int, DeviceFreeSample> device_free_cache_;
 };
 
 // ---- 便利构造与块级只读访问(测试/线格式/初始化共用) ----

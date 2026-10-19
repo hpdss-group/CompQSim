@@ -1,0 +1,488 @@
+// 设备层准入/缓存/OOM 恢复契约测试(CPU;FakeAllocator 注入,不触碰
+// 真实设备)。反例输入沿自 2026-10-19 探索轮(R1 空间/R2 时间/R3 失败
+// 语义),但断言的是修复后的唯一契约,不再做 F00/修复腿对照:
+//   R1 空间:不兼容空闲不得当作可用容量;配额(用户预算/自动推导)恒不被
+//           物理占用突破;兼容空闲复用零新物理。
+//   R2 时间:free 缓存窗口内以池自身物理净增校正;外部登记变化整条失效
+//           重采样;陈旧读数不得再放行超额申请。
+//   R3 失败:物理 OOM 走恢复(刷新→回收→重判→最多一次重试);普通错误
+//           原样上抛;计数恒等式仅约束正常返回路径。
+// 隔离方式:单例 + 每用例挂载自持状态的 FakeAllocator(挂载即失效该设备
+// free/total 缓存与保留水位);句柄 RAII 归还,REQUIRE 提前退出也不污染
+// 后续用例;无全局状态 reset。
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "compression/block_format.hpp"
+#include "core/buffer_handle.hpp"
+#include "memory/device_allocator.hpp"
+#include "memory/memory_manager.hpp"
+
+namespace mem = compqsim::memory;
+using compqsim::BufferHandle;
+using compqsim::MemoryTier;
+
+namespace {
+
+constexpr int kDev = 0;
+constexpr std::uint64_t KIB = 1024;
+constexpr std::uint64_t MIB = 1024 * 1024;
+// 自动预算余量 = max(64MiB, total/20);total = 1280MiB 时恰为 64MiB,
+// 使预算断言可用整 MiB 表达。
+constexpr std::uint64_t kAutoTotal = 1280 * MIB;
+
+// 可控分配器:自持全部状态(挂载进单例后由管理器持有,测试侧仅持观测
+// 指针)。容量模型确定性演进;可注入第 N 次物理申请 OOM(DeviceOOMError)
+// 或普通错误(runtime_error);维护活跃账本与采样计数供恒等式/缓存断言。
+class FakeAllocator final : public mem::DeviceAllocator {
+ public:
+  std::uint64_t total_b = 0;
+  std::uint64_t free_b = 0;
+  std::uint64_t alloc_calls = 0;
+  std::uint64_t dealloc_calls = 0;
+  mutable std::uint64_t free_samples = 0;  // free_bytes() 被真实读取的次数
+  long long oom_at = -1;           // 1-based;命中即抛 OOM(一次性)
+  long long hard_fail_at = -1;     // 1-based;命中抛普通 runtime_error
+  std::map<void*, std::uint64_t> live;  // 活跃物理账本
+
+  void* allocate(std::uint64_t bytes) override {
+    ++alloc_calls;
+    if (hard_fail_at == static_cast<long long>(alloc_calls)) {
+      throw std::runtime_error("fake: injected hard device error");
+    }
+    if (oom_at == static_cast<long long>(alloc_calls) || bytes > free_b) {
+      throw mem::DeviceOOMError("fake: device OOM at call " +
+                                std::to_string(alloc_calls));
+    }
+    free_b -= bytes;
+    void* p = const_cast<void*>(reinterpret_cast<const void*>(
+        0x10000000ull + alloc_calls * 0x1000000ull));
+    live[p] = bytes;
+    return p;
+  }
+
+  void deallocate(void* p) override {
+    if (p == nullptr) {
+      return;
+    }
+    ++dealloc_calls;
+    const auto it = live.find(p);
+    if (it != live.end()) {
+      free_b += it->second;
+      live.erase(it);
+    }
+  }
+
+  std::uint64_t free_bytes() const override {
+    ++free_samples;
+    return free_b;
+  }
+  std::uint64_t total_bytes() const override { return total_b; }
+  void copy_d2h(const void*, void*, std::uint64_t) override {}
+  void copy_d2d(void*, const void*, std::uint64_t) override {}
+  void copy_h2d(const void*, void*, std::uint64_t) override {}
+
+  std::uint64_t live_bytes() const {
+    std::uint64_t sum = 0;
+    for (const auto& [p, b] : live) {
+      static_cast<void>(p);
+      sum += b;
+    }
+    return sum;
+  }
+
+  FakeAllocator() = default;
+  FakeAllocator(const FakeAllocator&) = delete;
+  FakeAllocator& operator=(const FakeAllocator&) = delete;
+};
+
+// 句柄 RAII 守卫:作用域结束(含 REQUIRE 抛出提前退出)自动归还租约。
+struct HandleGuard {
+  mem::MemoryManager& mgr;
+  BufferHandle handle;
+
+  explicit HandleGuard(mem::MemoryManager& m) : mgr(m), handle() {}
+  HandleGuard(mem::MemoryManager& m, BufferHandle h) : mgr(m), handle(h) {}
+  ~HandleGuard() {
+    if (!handle.null()) {
+      mgr.release_payload(handle);
+    }
+  }
+  HandleGuard(const HandleGuard&) = delete;
+  HandleGuard& operator=(const HandleGuard&) = delete;
+  void reset(BufferHandle h) {
+    if (!handle.null()) {
+      mgr.release_payload(handle);
+    }
+    handle = h;
+  }
+};
+
+struct Fixture {
+  mem::MemoryManager& mgr = mem::MemoryManager::instance();
+  FakeAllocator* fake = nullptr;  // 观测指针;所有权在管理器(挂载后)
+
+  explicit Fixture(std::uint64_t total = 8 * MIB) {
+    // 前置:上一用例必须已清理设备层(无在租/无空闲保留)。
+    REQUIRE(mgr.global_accounting(MemoryTier::kDevice).reserved_in_use == 0);
+    REQUIRE(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained == 0);
+    auto owned = std::make_unique<FakeAllocator>();
+    owned->total_b = total;
+    owned->free_b = total;
+    fake = owned.get();
+    mgr.attach_device_allocator(kDev, std::move(owned));  // 挂载即失效缓存/水位
+  }
+
+  ~Fixture() {
+    mgr.reclaim_idle(true);
+    check_identity();
+    REQUIRE(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained == 0);
+    REQUIRE(fake->live_bytes() == 0);
+  }
+
+  // 资源恒等式:管理器占用口径(含外部登记) == 分配器活跃账本。
+  void check_identity(std::uint64_t external_bytes = 0) {
+    REQUIRE(mgr.device_occupied_bytes(kDev) == fake->live_bytes() + external_bytes);
+  }
+};
+
+std::uint64_t device_idle_now() {
+  return mem::MemoryManager::instance()
+      .global_accounting(MemoryTier::kDevice)
+      .reserved_idle_retained;
+}
+
+}  // namespace
+
+// ---- R1:空间可满足性与配额 ----
+
+TEST_CASE("R1a incompatible idle must not count as quota; reclaim first, stay within budget",
+          "[memory][contract]") {
+  Fixture fx;  // 8 MiB fake
+  // 建立不兼容空闲:768 KiB 槽空闲,随后 512 KiB 请求(exact 语义下互不
+  // 可复用)。1 MiB 用户预算。缺陷形态(空闲总量抵扣)会原样放行:
+  // 占用 768K + 新物理 512K = 1280K > 1024K,物理突破配额。
+  HandleGuard warm(fx.mgr, fx.mgr.allocate_payload(768 * KIB, MemoryTier::kDevice, kDev));
+  warm.reset(BufferHandle{});  // 归还 → 空闲保留 768 KiB
+  REQUIRE(device_idle_now() == 768 * KIB);
+
+  const BufferHandle h = fx.mgr.try_allocate_device(512 * KIB, kDev, 1);  // 1 MiB
+  REQUIRE(!h.null());
+  REQUIRE(h.tier == MemoryTier::kDevice);
+  HandleGuard payload(fx.mgr, h);
+  // 准入失败 → 回收 768K 空闲 → 重判通过 → 新物理 512K:配额恒被尊重。
+  CHECK(fx.fake->live_bytes() == 512 * KIB);
+  CHECK(fx.fake->dealloc_calls == 1);
+  CHECK(device_idle_now() == 0);
+  CHECK(fx.mgr.device_occupied_bytes(kDev) <= 1 * MIB);
+}
+
+TEST_CASE("R1b compatible idle serves demand without new physical bytes",
+          "[memory][contract]") {
+  Fixture fx;
+  HandleGuard warm(fx.mgr, fx.mgr.allocate_payload(512 * KIB, MemoryTier::kDevice, kDev));
+  warm.reset(BufferHandle{});
+  const std::uint64_t allocs_before = fx.fake->alloc_calls;
+  const std::uint64_t reuse_before = fx.mgr.device_meters(kDev).device_reuse_hits;
+
+  const BufferHandle h = fx.mgr.try_allocate_device(512 * KIB, kDev, 1);
+  REQUIRE(!h.null());
+  HandleGuard payload(fx.mgr, h);
+  CHECK(fx.fake->alloc_calls == allocs_before);  // 零新物理
+  CHECK(fx.mgr.device_meters(kDev).device_reuse_hits == reuse_before + 1);
+  CHECK(h.capacity == 512 * KIB);
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 512 * KIB);
+}
+
+TEST_CASE("R1c slot selection is device-isolated", "[memory][contract]") {
+  mem::MemoryManager& mgr = mem::MemoryManager::instance();
+  auto second = std::make_unique<FakeAllocator>();
+  second->total_b = 8 * MIB;
+  second->free_b = 8 * MIB;
+  FakeAllocator* fake1 = second.get();
+  mgr.attach_device_allocator(1, std::move(second));
+  Fixture fx;  // 设备 0 换新 fake(在设备 1 之后挂载,互不影响)
+
+  HandleGuard on_dev1(mgr, mgr.allocate_payload(512 * KIB, MemoryTier::kDevice, 1));
+  on_dev1.reset(BufferHandle{});  // 设备 1 空闲 512K
+  // 设备 0 的请求:不得借用设备 1 的空闲槽,也不得把设备 1 的空闲当
+  // 本设备可用容量。
+  const mem::DeviceMeters m0 = mgr.device_meters(0);
+  const BufferHandle h = mgr.try_allocate_device(512 * KIB, 0, 1);
+  REQUIRE(!h.null());
+  HandleGuard payload(mgr, h);
+  CHECK(h.capacity == 512 * KIB);
+  CHECK(mgr.device_meters(0).device_pool_allocs == m0.device_pool_allocs + 1);
+  CHECK(mgr.device_meters(0).device_reuse_hits == m0.device_reuse_hits);
+  CHECK(mgr.device_occupied_bytes(0) == 512 * KIB);
+  // 清理设备 1 的空闲(reclaim_idle 覆盖全部设备)。
+  mgr.reclaim_idle(true);
+  CHECK(fake1->live_bytes() == 0);
+}
+
+TEST_CASE("R1d external registration counts toward quota", "[memory][contract]") {
+  Fixture fx;
+  fx.mgr.note_external_device_usage(kDev, "ext", 512 * KIB);
+  // 占用 512K(外部) + 需新 768K = 1280K > 1 MiB 预算,且无空闲可回收 →
+  // 拒绝:空句柄降级 Host,设备零物理。
+  const BufferHandle h = fx.mgr.try_allocate_device(768 * KIB, kDev, 1);
+  REQUIRE(h.null());
+  CHECK(fx.fake->alloc_calls == 0);
+  CHECK(fx.fake->live_bytes() == 0);
+  // Host 后备无条件可用。
+  const BufferHandle host = fx.mgr.allocate_payload(768 * KIB);
+  HandleGuard host_guard(fx.mgr, host);
+  CHECK(!host.null());
+  fx.check_identity(512 * KIB);
+  fx.mgr.note_external_device_usage(kDev, "ext", 0);  // 清登记,恢复恒等式
+}
+
+// ---- R2:free 缓存的时间口径 ----
+
+TEST_CASE("R2a within-window pool growth corrects cached free (delta)", "[memory][contract]") {
+  Fixture fx(kAutoTotal);  // 余量恒 64 MiB,预算可用整 MiB 表达
+  (void)fx.mgr.device_budget_bytes(kDev, 0);  // 采样 #1:1280 MiB
+  REQUIRE(fx.fake->free_samples == 1);
+
+  HandleGuard held(fx.mgr, fx.mgr.allocate_payload(256 * MIB, MemoryTier::kDevice, kDev));
+  CHECK(fx.fake->free_b == 1024 * MIB);  // 真实 free 已下降;缓存读数陈旧
+
+  // 窗口内不重采样,校正后:预算 = 256M(占用) + (1280M − 256M − 64M) = 1216M。
+  // 1 GiB 需求(无兼容空闲):256M + 1024M = 1280M > 1216M → 拒绝。
+  // (缺陷形态:无校正时预算 1472M,会放行并物理突破安全余量。)
+  CHECK_FALSE(fx.mgr.device_admits(kDev, 0, 1024 * MIB));
+  CHECK(fx.fake->free_samples == 1);  // 校正来自 delta,非重采样
+  // 900 MiB 需求仍在校正后额度内:256M + 900M = 1156M ≤ 1216M。
+  CHECK(fx.mgr.device_admits(kDev, 0, 900 * MIB));
+}
+
+TEST_CASE("R2b stale free must not admit: end-to-end spill to host", "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  HandleGuard held(fx.mgr, fx.mgr.allocate_payload(256 * MIB, MemoryTier::kDevice, kDev));
+  const mem::DeviceMeters before = fx.mgr.device_meters(kDev);
+
+  const BufferHandle h = fx.mgr.try_allocate_device(1024 * MIB, kDev, 0);
+  REQUIRE(h.null());  // 自动预算(采样+校正后 1216M)拒绝 1280M 总需求
+  const mem::DeviceMeters after = fx.mgr.device_meters(kDev);
+  CHECK(after.device_spills == before.device_spills + 1);
+  CHECK(fx.fake->live_bytes() == 256 * MIB);  // 未发生任何超额物理申请
+  CHECK(fx.fake->alloc_calls == 1);
+}
+
+TEST_CASE("R2c external growth within window invalidates cache and re-admits by fresh headroom",
+          "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  fx.fake->free_samples = 0;
+  (void)fx.mgr.device_budget_bytes(kDev, 0);  // 采样 #1
+  REQUIRE(fx.fake->free_samples == 1);
+
+  // 外部资源真实增长 512M(先占物理,再登记):登记值变化 → 缓存整条失效。
+  fx.fake->free_b -= 512 * MIB;
+  fx.mgr.note_external_device_usage(kDev, "probe", 512 * MIB);
+  // 刷新后可新增额度 = 可用空闲(768M − 余量 64M)= 704M:容纳 iff 需求 ≤ 704M。
+  CHECK(fx.mgr.device_admits(kDev, 0, 700 * MIB));
+  CHECK_FALSE(fx.mgr.device_admits(kDev, 0, 900 * MIB));
+  CHECK_FALSE(fx.mgr.device_admits(kDev, 0, 1228 * MIB));
+  CHECK(fx.fake->free_samples == 2);  // 失效 → 强制重采样
+
+  // 登记清零(资源析构)同样失效重采样;恒等式恢复无外部口径。
+  fx.fake->free_b += 512 * MIB;
+  fx.mgr.note_external_device_usage(kDev, "probe", 0);
+  (void)fx.mgr.device_budget_bytes(kDev, 0);
+  CHECK(fx.fake->free_samples == 3);
+}
+
+TEST_CASE("R2d unchanged external registration does not disturb the cache", "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  fx.mgr.note_external_device_usage(kDev, "ext", 256 * MIB);
+  fx.fake->free_samples = 0;
+  (void)fx.mgr.device_budget_bytes(kDev, 0);
+  REQUIRE(fx.fake->free_samples == 1);
+  fx.mgr.note_external_device_usage(kDev, "ext", 256 * MIB);  // 同值覆盖
+  (void)fx.mgr.device_budget_bytes(kDev, 0);
+  CHECK(fx.fake->free_samples == 1);  // 窗口内复用,未失效
+  fx.mgr.note_external_device_usage(kDev, "ext", 0);
+}
+
+TEST_CASE("R2e free cache expires after the 1s window and resamples", "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  (void)fx.mgr.device_budget_bytes(kDev, 0);
+  const std::uint64_t samples = fx.fake->free_samples;
+  REQUIRE(samples == 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  (void)fx.mgr.device_budget_bytes(kDev, 0);
+  CHECK(fx.fake->free_samples == samples + 1);
+}
+
+// ---- R3:OOM 恢复的失败语义 ----
+
+TEST_CASE("R3a OOM with reclaimable idle: refresh, reclaim, retry once, succeed",
+          "[memory][contract]") {
+  Fixture fx;
+  HandleGuard warm(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
+  warm.reset(BufferHandle{});  // 空闲 1 MiB
+  fx.fake->oom_at = 2;         // 第 2 次物理申请(即本次新槽)抛 OOM
+
+  const mem::DeviceMeters before = fx.mgr.device_meters(kDev);
+  const BufferHandle h = fx.mgr.try_allocate_device(2 * MIB, kDev, 8);
+  REQUIRE(!h.null());
+  HandleGuard payload(fx.mgr, h);
+
+  const mem::DeviceMeters after = fx.mgr.device_meters(kDev);
+  CHECK(after.oom_events == before.oom_events + 1);
+  CHECK(after.oom_recovered == before.oom_recovered + 1);
+  CHECK(after.oom_spilled == before.oom_spilled);
+  // 恒等式以差值表达(进程累计值可能含此前用例留下的异常逃出"开口")。
+  CHECK(after.oom_events - before.oom_events ==
+        (after.oom_recovered - before.oom_recovered) +
+        (after.oom_spilled - before.oom_spilled));  // 正常返回路径闭合
+  CHECK(fx.fake->live_bytes() == 2 * MIB);  // 空闲 1M 已回收,新槽 2M 为唯一物理
+  CHECK(device_idle_now() == 0);
+  CHECK(fx.fake->dealloc_calls == 1);
+}
+
+TEST_CASE("R3b retry still OOM: spill to host, counters closed", "[memory][contract]") {
+  Fixture fx;
+  HandleGuard warm(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
+  warm.reset(BufferHandle{});   // 空闲 1 MiB(未物理释放)
+  fx.fake->free_b = 512 * KIB;  // 外部耗尽:回收 1M 后仍 < 2M 需求
+
+  const mem::DeviceMeters before = fx.mgr.device_meters(kDev);
+  const BufferHandle h = fx.mgr.try_allocate_device(2 * MIB, kDev, 8);
+  REQUIRE(h.null());
+  const mem::DeviceMeters after = fx.mgr.device_meters(kDev);
+  CHECK(after.oom_events == before.oom_events + 1);
+  CHECK(after.oom_recovered == before.oom_recovered);
+  CHECK(after.oom_spilled == before.oom_spilled + 1);
+  CHECK(after.device_spills == before.device_spills + 1);
+  // 恒等式以差值表达(进程累计值可能含此前用例留下的异常逃出"开口")。
+  CHECK(after.oom_events - before.oom_events ==
+        (after.oom_recovered - before.oom_recovered) +
+        (after.oom_spilled - before.oom_spilled));
+  CHECK(fx.fake->alloc_calls == 3);  // 1(预热) + 2(OOM 与重试各一次)
+  CHECK(fx.fake->live_bytes() == 0);
+  CHECK(device_idle_now() == 0);
+}
+
+TEST_CASE("R3c ordinary device error propagates, no recovery entered", "[memory][contract]") {
+  Fixture fx;
+  fx.fake->hard_fail_at = 1;
+  const mem::DeviceMeters before = fx.mgr.device_meters(kDev);
+  bool oom_seen = false;
+  bool runtime_seen = false;
+  try {
+    (void)fx.mgr.try_allocate_device(1 * MIB, kDev, 8);
+  } catch (const mem::DeviceOOMError&) {
+    oom_seen = true;
+  } catch (const std::runtime_error&) {
+    runtime_seen = true;
+  }
+  CHECK_FALSE(oom_seen);
+  CHECK(runtime_seen);
+  const mem::DeviceMeters after = fx.mgr.device_meters(kDev);
+  CHECK(after.oom_events == before.oom_events);  // 未进入恢复流程
+  CHECK(after.device_spills == before.device_spills);
+  CHECK(fx.fake->live_bytes() == 0);
+}
+
+TEST_CASE("R3d ordinary error during OOM retry propagates; identity intact, counters open",
+          "[memory][contract]") {
+  Fixture fx;
+  HandleGuard warm(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
+  warm.reset(BufferHandle{});
+  fx.fake->oom_at = 2;        // 首次新槽 OOM
+  fx.fake->hard_fail_at = 3;  // 重试时普通错误
+
+  const mem::DeviceMeters before = fx.mgr.device_meters(kDev);
+  bool runtime_seen = false;
+  try {
+    (void)fx.mgr.try_allocate_device(2 * MIB, kDev, 8);
+  } catch (const std::runtime_error&) {
+    runtime_seen = true;
+  }
+  CHECK(runtime_seen);
+  // 异常逃出路径:只断言传播与资源安全,不要求计数闭合
+  //(events=1, recovered=0, spilled=0 为合法状态)。
+  const mem::DeviceMeters after = fx.mgr.device_meters(kDev);
+  CHECK(after.oom_events == before.oom_events + 1);
+  CHECK(after.oom_recovered == before.oom_recovered);
+  CHECK(after.oom_spilled == before.oom_spilled);
+  CHECK(fx.fake->live_bytes() == 0);  // 空闲已回收,失败槽不留物理
+  CHECK(device_idle_now() == 0);
+}
+
+TEST_CASE("R3e external growth: refreshed state has no safe headroom, spill without retry",
+          "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  (void)fx.mgr.device_budget_bytes(kDev, 0);  // 采样 #1:1280 MiB
+  REQUIRE(fx.fake->free_samples == 1);
+  HandleGuard held(fx.mgr, fx.mgr.allocate_payload(256 * MIB, MemoryTier::kDevice, kDev));
+  // 外部消费者真实吃掉 900M,但尚未登记(登记前的窗口即陈旧窗口):
+  // 校正后缓存 free = 1280M − 256M(池内增量)= 1024M,而真实仅 124M。
+  fx.fake->free_b = kAutoTotal - 256 * MIB - 900 * MIB;
+
+  const mem::DeviceMeters before = fx.mgr.device_meters(kDev);
+  const BufferHandle h = fx.mgr.try_allocate_device(512 * MIB, kDev, 0);
+  // 准入(陈旧口径 1216M ≥ 768M)放行 → 物理申请因真实 free 124M 而 OOM
+  // → 恢复:失效缓存 → 重采样 124M → 重判可用仅 60M,容不下 512M → 降级。
+  REQUIRE(h.null());
+  const mem::DeviceMeters after = fx.mgr.device_meters(kDev);
+  CHECK(after.oom_events == before.oom_events + 1);
+  CHECK(after.oom_spilled == before.oom_spilled + 1);
+  CHECK(after.oom_recovered == before.oom_recovered);
+  // 恒等式以差值表达(进程累计值可能含此前用例留下的异常逃出"开口")。
+  CHECK(after.oom_events - before.oom_events ==
+        (after.oom_recovered - before.oom_recovered) +
+        (after.oom_spilled - before.oom_spilled));
+  // 重判失败 → 不重试:物理申请 = 预热 256M + 失败 512M,无第三次。
+  CHECK(fx.fake->alloc_calls == 2);
+  CHECK(fx.fake->live_bytes() == 256 * MIB);
+  CHECK(fx.fake->free_samples == 2);  // 恢复中的重判确实重采样了
+}
+
+// ---- 计量 ----
+
+TEST_CASE("M1 meters: pool allocs, reuse hits, retained watermark follow pool lifecycle",
+          "[memory][contract]") {
+  Fixture fx;
+  {
+    HandleGuard a(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
+    HandleGuard b(fx.mgr, fx.mgr.allocate_payload(512 * KIB, MemoryTier::kDevice, kDev));
+    CHECK(fx.mgr.device_meters(kDev).device_retained_now_bytes == 1536 * KIB);
+    CHECK(fx.mgr.device_meters(kDev).device_retained_peak_bytes == 1536 * KIB);
+  }  // 归还 → 空闲 1.5M(保留不降,峰值水位保持)
+  CHECK(fx.mgr.device_meters(kDev).device_retained_now_bytes == 1536 * KIB);
+  CHECK(fx.mgr.device_meters(kDev).device_retained_peak_bytes == 1536 * KIB);
+
+  const mem::DeviceMeters before = fx.mgr.device_meters(kDev);
+  HandleGuard reuse(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
+  HandleGuard fresh(fx.mgr, fx.mgr.allocate_payload(256 * KIB, MemoryTier::kDevice, kDev));
+  const mem::DeviceMeters after = fx.mgr.device_meters(kDev);
+  CHECK(after.device_pool_allocs == before.device_pool_allocs + 1);  // 仅 256K 新物理
+  CHECK(after.device_reuse_hits == before.device_reuse_hits + 1);    // 1M 槽复用
+  // Host 层复用不计入设备计量。
+  HandleGuard host(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kHost));
+  CHECK(fx.mgr.device_meters(kDev).device_reuse_hits == after.device_reuse_hits);
+  CHECK(fx.mgr.device_meters(kDev).device_retained_now_bytes == 1792 * KIB);
+}
+
+TEST_CASE("M2 re-attaching an allocator resets cache and watermark for that device",
+          "[memory][contract]") {
+  {
+    Fixture fx;
+    HandleGuard a(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
+    REQUIRE(fx.mgr.device_meters(kDev).device_retained_peak_bytes == 1 * MIB);
+  }
+  Fixture fresh_fx;  // 同设备重新挂载新 fake:水位/缓存归零重来
+  CHECK(fresh_fx.mgr.device_meters(kDev).device_retained_peak_bytes == 0);
+  CHECK(fresh_fx.fake->free_samples == 0);
+}

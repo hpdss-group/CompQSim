@@ -31,7 +31,13 @@ class HipDeviceAllocator final : public DeviceAllocator {
   void* allocate(std::uint64_t bytes) override {
     hip_check(hipSetDevice(device_id_), "hipSetDevice(alloc)");
     void* p = nullptr;
-    hip_check(hipMalloc(&p, bytes), "hipMalloc(pool)");
+    const hipError_t err = hipMalloc(&p, bytes);
+    if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) {
+      // 容量类失败单独分类:池的 OOM 恢复只认本类型,普通错误照旧上抛。
+      throw DeviceOOMError(std::string("compqsim: HIP hipMalloc(pool) OOM: ") +
+                           hipGetErrorString(err));
+    }
+    hip_check(err, "hipMalloc(pool)");
     return p;
   }
 

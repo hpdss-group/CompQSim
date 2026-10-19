@@ -208,11 +208,32 @@ MemoryManager::Slot& MemoryManager::leased_slot(const BufferHandle& handle) cons
   return slot;
 }
 
-MemoryManager::Slot* MemoryManager::find_free_slot(
-    std::multimap<std::uint64_t, Slot*>& free_list, std::uint64_t capacity,
-    int device_id) {
-  const auto [begin, end] = free_list.equal_range(capacity);
-  for (auto it = begin; it != end; ++it) {
+// 共享选槽规则的容量上界:Host 层恒精确;设备层当前同为精确匹配
+//(上界 = 容量本身,与准入判定同源;演进为受限复用时只改此处)。
+std::uint64_t MemoryManager::match_upper_bound(MemoryTier tier,
+                                               std::uint64_t capacity) {
+  static_cast<void>(tier);
+  return capacity;
+}
+
+bool MemoryManager::has_compatible_slot(const FreeList& free_list,
+                                        std::uint64_t capacity, std::uint64_t upper,
+                                        int device_id) {
+  for (auto it = free_list.lower_bound(capacity); it != free_list.end() && it->first <= upper;
+       ++it) {
+    if (device_id < 0 || it->second->device_id == device_id) {
+      return true;  // 短路:单槽请求只需存在性,不统计可复用字节
+    }
+  }
+  return false;
+}
+
+MemoryManager::Slot* MemoryManager::lease_compatible_slot(FreeList& free_list,
+                                                          std::uint64_t capacity,
+                                                          std::uint64_t upper,
+                                                          int device_id) {
+  for (auto it = free_list.lower_bound(capacity); it != free_list.end() && it->first <= upper;
+       ++it) {
     if (device_id < 0 || it->second->device_id == device_id) {
       Slot* slot = it->second;
       free_list.erase(it);
@@ -224,11 +245,24 @@ MemoryManager::Slot* MemoryManager::find_free_slot(
   return nullptr;
 }
 
+void MemoryManager::touch_device_peak(int device_id) {
+  const auto it = device_counters_.find(device_id);
+  if (it == device_counters_.end()) {
+    return;
+  }
+  const std::uint64_t retained = it->second.in_use + it->second.idle;
+  std::uint64_t& peak = device_pool_peak_[device_id];
+  if (retained > peak) {
+    peak = retained;
+  }
+}
+
 void MemoryManager::note_leased(const Slot& slot) {
   if (slot.tier == MemoryTier::kHost) {
     host_counters_.in_use += slot.capacity;
   } else {
     device_counters_[slot.device_id].in_use += slot.capacity;
+    touch_device_peak(slot.device_id);
   }
 }
 
@@ -239,6 +273,7 @@ void MemoryManager::note_released(const Slot& slot) {
   } else {
     device_counters_[slot.device_id].in_use -= slot.capacity;
     device_counters_[slot.device_id].idle += slot.capacity;
+    touch_device_peak(slot.device_id);
   }
 }
 
@@ -247,12 +282,14 @@ void MemoryManager::note_idle_gone(const Slot& slot) {
     host_counters_.idle -= slot.capacity;
   } else {
     device_counters_[slot.device_id].idle -= slot.capacity;
+    touch_device_peak(slot.device_id);
   }
 }
 
 // free 读取时间缓存(自动预算的 hipMemGetInfo 开销 ~百 µs,不允许随每次
-// 分配尝试调用;1s 内复用上次读数 —— 预算上界仍在准入时点确定,误差
-// 由安全余量吸收)。
+// 分配尝试调用;1s 内复用上次读数)。窗口内以 pool_delta 校正池自身的
+// 物理净增,使读数始终贴近真实剩余;外部资源变化不经过本池,由登记处
+// 失效整条采样强制重采。
 std::uint64_t MemoryManager::cached_device_free(int device_id) const {
   const DeviceAllocator* allocator = device_allocator(device_id);
   if (allocator == nullptr) {
@@ -260,13 +297,18 @@ std::uint64_t MemoryManager::cached_device_free(int device_id) const {
                   std::to_string(device_id));
   }
   const auto now = std::chrono::steady_clock::now();
-  auto& cache = device_free_cache_[device_id];
-  if (cache.first == 0 ||
-      std::chrono::duration_cast<std::chrono::milliseconds>(now - cache.second)
+  DeviceFreeSample& sample = device_free_cache_[device_id];
+  if (!sample.sampled ||
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - sample.sampled_at)
               .count() >= 1000) {
-    cache = {allocator->free_bytes(), now};
+    sample.free_bytes = allocator->free_bytes();
+    sample.sampled_at = now;
+    sample.pool_delta = 0;
+    sample.sampled = true;
   }
-  return cache.first;
+  const std::int64_t adjusted =
+      static_cast<std::int64_t>(sample.free_bytes) - sample.pool_delta;
+  return adjusted > 0 ? static_cast<std::uint64_t>(adjusted) : 0;
 }
 
 MemoryManager::Slot& MemoryManager::create_slot(MemoryTier tier, std::uint64_t capacity,
@@ -285,6 +327,9 @@ MemoryManager::Slot& MemoryManager::create_slot(MemoryTier tier, std::uint64_t c
                     std::to_string(device_id));
     }
     owned->device = allocator->allocate(capacity);
+    // 池自身物理净增:窗口内校正 free 缓存读数(申请后真实 free 已下降)。
+    device_free_cache_[device_id].pool_delta += static_cast<std::int64_t>(capacity);
+    ++device_pool_allocs_;
   }
   std::uint32_t index = 0;
   if (!free_slot_indices_.empty()) {
@@ -305,14 +350,14 @@ MemoryManager::Slot& MemoryManager::create_slot(MemoryTier tier, std::uint64_t c
 BufferHandle MemoryManager::allocate_payload(std::uint64_t len, MemoryTier tier,
                                              int device_id) {
   const std::uint64_t capacity = round_capacity(len);
-  Slot* slot = nullptr;
-  if (tier == MemoryTier::kHost) {
-    slot = find_free_slot(host_free_, capacity, -1);
-  } else {
-    slot = find_free_slot(device_free_, capacity, device_id);
-  }
+  const std::uint64_t upper = match_upper_bound(tier, capacity);
+  FreeList& free_list = tier == MemoryTier::kHost ? host_free_ : device_free_;
+  Slot* slot = lease_compatible_slot(free_list, capacity, upper,
+                                     tier == MemoryTier::kHost ? -1 : device_id);
   if (slot == nullptr) {
     slot = &create_slot(tier, capacity, device_id);
+  } else if (tier == MemoryTier::kDevice) {
+    ++device_reuse_hits_;
   }
   slot->leased = true;
   note_leased(*slot);
@@ -429,6 +474,8 @@ std::uint64_t MemoryManager::reclaim_idle(bool device) {
       }
       slot->device = nullptr;
       note_idle_gone(*slot);
+      device_free_cache_[slot->device_id].pool_delta -=
+          static_cast<std::int64_t>(slot->capacity);
       slots_[index] = nullptr;
       free_slot_indices_.push_back(index);
     }
@@ -447,6 +494,10 @@ std::uint64_t MemoryManager::reclaim_idle(bool device) {
 void MemoryManager::attach_device_allocator(int device_id,
                                             std::unique_ptr<DeviceAllocator> allocator) {
   device_allocators_[device_id] = std::move(allocator);
+  // 新分配器 = 新数据源:free/total 缓存与保留水位全部失效重来。
+  device_free_cache_.erase(device_id);
+  device_total_cache_.erase(device_id);
+  device_pool_peak_.erase(device_id);
 }
 
 DeviceAllocator* MemoryManager::device_allocator(int device_id) const {
@@ -471,6 +522,38 @@ std::uint64_t MemoryManager::device_external_bytes(int device_id) const {
     }
   }
   return bytes;
+}
+
+DeviceMeters MemoryManager::device_meters(int device_id) const {
+  DeviceMeters m;
+  m.oom_events = oom_events_;
+  m.oom_recovered = oom_recovered_;
+  m.oom_spilled = oom_spilled_;
+  m.device_spills = device_spills_;
+  m.device_pool_allocs = device_pool_allocs_;
+  m.device_reuse_hits = device_reuse_hits_;
+  const auto counters = [&](int dev) {
+    const auto it = device_counters_.find(dev);
+    if (it == device_counters_.end()) {
+      return;
+    }
+    const std::uint64_t retained = it->second.in_use + it->second.idle;
+    m.device_retained_now_bytes = std::max(m.device_retained_now_bytes, retained);
+    const auto peak = device_pool_peak_.find(dev);
+    if (peak != device_pool_peak_.end()) {
+      m.device_retained_peak_bytes =
+          std::max(m.device_retained_peak_bytes, peak->second);
+    }
+  };
+  if (device_id < 0) {
+    for (const auto& [dev, counter] : device_counters_) {
+      static_cast<void>(counter);
+      counters(dev);
+    }
+  } else {
+    counters(device_id);
+  }
+  return m;
 }
 
 std::uint64_t MemoryManager::device_occupied_bytes(int device_id) const {
@@ -508,9 +591,17 @@ bool MemoryManager::device_admits(int device_id, std::uint64_t user_budget_mb,
                                   std::uint64_t demand_bytes) const {
   const std::uint64_t budget = device_budget_bytes(device_id, user_budget_mb);
   const std::uint64_t occupied = device_occupied_bytes(device_id);
-  // 增量判定:池中空闲保留可满足的部分不新增物理容量。
-  const std::uint64_t idle = device_idle_bytes(device_id);
-  const std::uint64_t need_new = demand_bytes > idle ? demand_bytes - idle : 0;
+  // 增量判定:空闲保留中只有与租出同一选槽规则兼容的槽才能满足本次
+  // 需求(短路存在性判定,不把不兼容空闲当可用容量);无兼容槽则整笔
+  // 需求都需要新增物理容量。
+  const std::uint64_t demand_capacity =
+      demand_bytes == 0 ? 0 : round_capacity(demand_bytes);
+  const bool satisfied_by_idle =
+      demand_bytes == 0 ||
+      has_compatible_slot(device_free_, demand_capacity,
+                          match_upper_bound(MemoryTier::kDevice, demand_capacity),
+                          device_id);
+  const std::uint64_t need_new = satisfied_by_idle ? 0 : demand_bytes;
   return occupied + need_new <= budget;
 }
 
@@ -534,7 +625,32 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
       return BufferHandle{};
     }
   }
-  return allocate_payload(len, MemoryTier::kDevice, device_id);
+  try {
+    return allocate_payload(len, MemoryTier::kDevice, device_id);
+  } catch (const DeviceOOMError&) {
+    // OOM 恢复(低频慢路径,全量回收可接受):刷新实际状态(失效 free
+    // 缓存,下一次判读强制重采样)→ 回收该设备安全 idle → 重新准入 →
+    // 最多重试一次;普通错误(非 OOM)不进入本路径,原样上抛。
+    ++oom_events_;
+    device_free_cache_.erase(device_id);
+    if (device_idle_bytes(device_id) > 0) {
+      reclaim_device_idle(device_id);
+    }
+    if (!device_admits(device_id, user_budget_mb, capacity)) {
+      ++oom_spilled_;
+      ++device_spills_;
+      return BufferHandle{};
+    }
+    try {
+      BufferHandle handle = allocate_payload(len, MemoryTier::kDevice, device_id);
+      ++oom_recovered_;
+      return handle;
+    } catch (const DeviceOOMError&) {
+      ++oom_spilled_;
+      ++device_spills_;
+      return BufferHandle{};
+    }
+  }
 }
 
 // 仅回收设备层空闲槽(按设备隔离;安全点语义同 reclaim_idle 的设备段)。
@@ -547,6 +663,8 @@ void MemoryManager::reclaim_device_idle(int device_id) {
       to_free.push_back(slot->device);
       slot->device = nullptr;
       note_idle_gone(*slot);
+      // 池自身物理净减:窗口内校正 free 缓存读数(释放后真实 free 已回升)。
+      device_free_cache_[device_id].pool_delta -= static_cast<std::int64_t>(slot->capacity);
       slots_[index] = nullptr;
       free_slot_indices_.push_back(index);
       it = device_free_.erase(it);
@@ -643,7 +761,14 @@ std::uint64_t MemoryManager::demote_device_blocks(std::uint64_t set_id,
 
 void MemoryManager::note_external_device_usage(int device_id, const std::string& key,
                                                std::uint64_t bytes) {
+  const auto it = external_device_.find({device_id, key});
+  if (it != external_device_.end() && it->second == bytes) {
+    return;  // 登记值未变:不扰动 free 缓存
+  }
+  // 外部资源变化不经本池,无法用 pool_delta 表达 —— 失效该设备采样,
+  // 下一次预算判读强制重采样真实 free。
   external_device_[{device_id, key}] = bytes;
+  device_free_cache_.erase(device_id);
 }
 
 void MemoryManager::note_external_host_usage(const std::string& key, std::uint64_t bytes) {

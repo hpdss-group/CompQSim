@@ -43,12 +43,18 @@ struct RunStats {
   // performance_collected=false(不可用,非有效零值)。口径:有效载荷 =
   // Σ payload_len;persistent_reserved = 已发布编码载荷容量(不含工作
   // 集/scratch/池空闲保留);idle_retained = 池空闲保留;device_resident
-  // = Device 驻留编码载荷容量;device_spills = 设备层降级 Host 次数。
+  // = Device 驻留编码载荷容量;device_spills = 设备层降级 Host 次数;
+  // oom_* = 设备 OOM 恢复计量(oom_events = 进入恢复流程的请求数,
+  // oom_recovered = 恢复成功,oom_spilled = 恢复失败降级 Host;普通
+  // 错误异常逃出路径不闭合恒等式)。均为采集时点的进程累计值。
   std::uint64_t persistent_payload_bytes = 0;
   std::uint64_t persistent_reserved_bytes = 0;
   std::uint64_t pool_idle_retained_bytes = 0;
   std::uint64_t device_resident_bytes = 0;
   std::uint64_t device_spill_count = 0;
+  std::uint64_t oom_events = 0;
+  std::uint64_t oom_recovered = 0;
+  std::uint64_t oom_spilled = 0;
   // ④重叠证据(统计构建):预取交换在组计算推进间隙被推进的次数
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
   std::uint64_t async_overlap_polls = 0;  // 提交期新旧载荷共存峰值

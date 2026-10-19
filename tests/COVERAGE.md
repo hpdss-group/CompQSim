@@ -74,8 +74,19 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 
 ## 真实缺陷回归清单（必须保留）
 
+- **设备内存准入/缓存/OOM 三缺陷(2026-10-19 探索轮定位,生产化落地)**:
+  R1 空间(不兼容空闲当可用容量)、R2 时间(缓存窗口重复使用已耗额度)、
+  R3 失败(容量类 OOM 未进恢复)由 `unit/memory_admission_contract_tests.cpp`
+  16 用例承载(FakeAllocator 注入,反例输入沿自探索轮;计数恒等式仅约束
+  正常返回路径);真机边界由 `memory_device_tests.cpp` "incompatible idle
+  under tight user budget"(配额不被物理突破)与 "external registration
+  growth"(登记入账+缓存失效)承载。测试隔离 = 每用例挂载自持状态的
+  FakeAllocator + 句柄 RAII 归还,无全局状态 reset。
 - `memory_device_tests.cpp:152` 显存溢出后的 staging 正确性；`:178` 多 Result 共存；
   `:195` 拒绝后清理/旧结果可用/下一次成功。
+  （注:`forced device spill` 在 `--order lex` 下对既有代码即顺序敏感
+  （5 MiB 预算是否溢出受前序用例常驻影响）,与 2026-10-19 改动无关;
+  ctest 声明序恒绿。）
 - `runtime_raw_tests.cpp` "failing execution leaves committed state intact"（已提交
   输出不被失败回滚破坏；注：其对照电路控制位恒 0，强度有限，数值判据靠全零态一致性）。
 - 已发布输出不被后续编码覆盖（runtime_raw / hipsz_runtime 的 budget-activation 用例，

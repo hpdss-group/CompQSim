@@ -68,6 +68,7 @@
 #include "compqsim/result.hpp"
 #include "compqsim/simulator.hpp"
 #include "compqsim/version.hpp"
+#include "memory/memory_manager.hpp"
 
 // 静态归档链接契约:compqsim_hip.a 先于 compqsim.a 被扫描,本 TU 若不
 // 引用任何 compqsim_hip 符号,工厂实现所在成员不会被提取。
@@ -499,6 +500,23 @@ struct RepRecord {
   double device_ms = 0.0;
   double init_ms = 0.0;
   double execute_ms = 0.0;
+};
+
+// 每 rank 本地诊断(不同于主 JSONL 的全局归约值):单次 simulate 前后的
+// 计量快照差值,不继承进程累计;由每个 rank 各自追加到 <out>.rank<r>。
+// retained_watermark 为采集时点的进程内保留水位(自分配器挂载起单调,
+// 同构重复下 ≈ 单轮峰值,跨轮不可差分)。
+struct RunDiag {
+  bool warmup = false;
+  double wall_ms = 0.0;  // 本 rank 局部墙钟(未归约)
+  std::uint64_t oom_events = 0;
+  std::uint64_t oom_recovered = 0;
+  std::uint64_t oom_spilled = 0;
+  std::uint64_t device_spills = 0;
+  std::uint64_t device_pool_allocs = 0;
+  std::uint64_t device_reuse_hits = 0;
+  std::uint64_t device_retained_now_bytes = 0;
+  std::uint64_t device_retained_watermark_bytes = 0;
 };
 
 struct QueryTimings {
@@ -972,9 +990,12 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
           f.u64("pool_idle_retained_bytes", st->pool_idle_retained_bytes);
           f.u64("device_resident_bytes", st->device_resident_bytes);
           f.u64("device_spill_count", st->device_spill_count);
+          f.u64("oom_events", st->oom_events);
+          f.u64("oom_recovered", st->oom_recovered);
+          f.u64("oom_spilled", st->oom_spilled);
           f.u64("async_overlap_polls", st->async_overlap_polls);
           f.str("reduction",
-                "sum(payload/reserved/idle/device/spill/polls)+max(times/transient)");
+                "sum(payload/reserved/idle/device/spill/oom/polls)+max(times/transient)");
         } else {
           f.null("stages");
           f.null("groups");
@@ -991,6 +1012,9 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
           f.null("pool_idle_retained_bytes");
           f.null("device_resident_bytes");
           f.null("device_spill_count");
+          f.null("oom_events");
+          f.null("oom_recovered");
+          f.null("oom_spilled");
           f.null("async_overlap_polls");
           f.str("reduction", "unavailable: build without COMPQSIM_ENABLE_PROFILING");
         }
@@ -1271,16 +1295,21 @@ int main(int argc, char** argv) {
 
     // ---- 计时循环:新鲜初态;barrier 对齐;每轮墙钟取全局 max。----
     std::vector<RepRecord> reps;
+    std::vector<RunDiag> run_diags;
     compqsim::RunStats last_stats;
     bool have_stats = false;
     std::unique_ptr<compqsim::SimulationResult> last_result;
     const unsigned total_runs = args.warmup + args.repeats;
     for (unsigned r = 0; r < total_runs; ++r) {
       compqsim::communication::session_barrier();  // 全体对齐后起表
+      const compqsim::memory::DeviceMeters m0 =
+          compqsim::memory::MemoryManager::instance().device_meters(-1);
       const auto t0 = std::chrono::steady_clock::now();
       compqsim::SimulationResult result = compqsim::simulate(circuit, options);
       const double local_wall = steady_ms_since(t0);
       const double wall = compqsim::communication::allreduce_max_f64(local_wall);
+      const compqsim::memory::DeviceMeters m1 =
+          compqsim::memory::MemoryManager::instance().device_meters(-1);
       const bool collected = result.stats().performance_collected;
       const bool is_last = (r + 1 == total_runs);
       if (r >= args.warmup) {
@@ -1295,6 +1324,20 @@ int main(int argc, char** argv) {
         }
         reps.push_back(rec);
       }
+      {
+        RunDiag diag;
+        diag.warmup = r < args.warmup;
+        diag.wall_ms = local_wall;
+        diag.oom_events = m1.oom_events - m0.oom_events;
+        diag.oom_recovered = m1.oom_recovered - m0.oom_recovered;
+        diag.oom_spilled = m1.oom_spilled - m0.oom_spilled;
+        diag.device_spills = m1.device_spills - m0.device_spills;
+        diag.device_pool_allocs = m1.device_pool_allocs - m0.device_pool_allocs;
+        diag.device_reuse_hits = m1.device_reuse_hits - m0.device_reuse_hits;
+        diag.device_retained_now_bytes = m1.device_retained_now_bytes;
+        diag.device_retained_watermark_bytes = m1.device_retained_peak_bytes;
+        run_diags.push_back(diag);
+      }
       if (is_last) {
         last_stats = result.stats();
         have_stats = true;
@@ -1304,6 +1347,44 @@ int main(int argc, char** argv) {
       if (rank == 0) {
         std::fprintf(stderr, "[circuit_bench] run %u/%u%s wall=%.1fms%s\n", r + 1, total_runs,
                      r < args.warmup ? " (warmup)" : "", wall, collected ? "" : " [stats off]");
+      }
+    }
+
+    // ---- 每 rank 本地诊断(独立文件;<out>.rank<r>,全体 rank 各写一行;
+    // 与 rank0 主记录的全局归约值分工,见 RunDiag 注释)。----
+    if (!args.out.empty()) {
+      std::string diag = "{";
+      diag += "\"label\":" + quoted(args.label);
+      diag += ",\"mode\":" + quoted(args.mode);
+      diag += ",\"rank\":" + std::to_string(session.rank);
+      diag += ",\"local_rank\":" + std::to_string(session.local_rank);
+      diag += ",\"runs\":[";
+      for (std::size_t i = 0; i < run_diags.size(); ++i) {
+        const RunDiag& d = run_diags[i];
+        diag += std::string(i > 0 ? "," : "") + "{\"i\":" + std::to_string(i) +
+                ",\"warmup\":" + (d.warmup ? "true" : "false") +
+                ",\"local_wall_ms\":" + fmt_g(d.wall_ms) +
+                ",\"oom_events\":" + std::to_string(d.oom_events) +
+                ",\"oom_recovered\":" + std::to_string(d.oom_recovered) +
+                ",\"oom_spilled\":" + std::to_string(d.oom_spilled) +
+                ",\"device_spills\":" + std::to_string(d.device_spills) +
+                ",\"device_pool_allocs\":" + std::to_string(d.device_pool_allocs) +
+                ",\"device_reuse_hits\":" + std::to_string(d.device_reuse_hits) +
+                ",\"device_retained_now_bytes\":" +
+                std::to_string(d.device_retained_now_bytes) +
+                ",\"device_retained_watermark_bytes\":" +
+                std::to_string(d.device_retained_watermark_bytes) + "}";
+      }
+      diag += "]}";
+      const std::string path = args.out + ".rank" + std::to_string(session.rank);
+      if (std::FILE* f = std::fopen(path.c_str(), "a")) {
+        std::fputs(diag.c_str(), f);
+        std::fputc('\n', f);
+        std::fclose(f);
+      } else {
+        std::fprintf(stderr,
+                     "[circuit_bench] rank %d: cannot open rank diag %s (skipped)\n",
+                     session.rank, path.c_str());
       }
     }
 

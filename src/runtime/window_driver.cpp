@@ -609,6 +609,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const memory::Accounting device_all = manager.global_accounting(MemoryTier::kDevice);
     stats.device_resident_bytes = device_all.reserved_in_use;
     stats.device_spill_count = manager.device_spill_count();
+    // OOM 恢复计量(进程累计;跨 rank 求和见 reduce_global_stats)。
+    const memory::DeviceMeters meters = manager.device_meters(-1);
+    stats.oom_events = meters.oom_events;
+    stats.oom_recovered = meters.oom_recovered;
+    stats.oom_spilled = meters.oom_spilled;
   }
 
   // 最终分布(空电路 = 初始轮转分布):交给结果构造,查询按持有者路由。

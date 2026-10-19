@@ -6,15 +6,25 @@
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <string>
 
 namespace compqsim {
 namespace memory {
+
+// 设备内存耗尽(容量类失败):hipMalloc 返回 OOM 类错误码时抛出。
+// 继承 std::runtime_error —— 既有按基类捕获的调用方语义不变;池的
+// OOM 恢复路径只捕获本类型,普通错误(runtime_error 直抛)不进入恢复。
+class DeviceOOMError : public std::runtime_error {
+ public:
+  explicit DeviceOOMError(const std::string& what) : std::runtime_error(what) {}
+};
 
 class DeviceAllocator {
  public:
   virtual ~DeviceAllocator() = default;
 
-  // 分配设备内存(失败抛 std::runtime_error)。
+  // 分配设备内存(设备容量耗尽抛 DeviceOOMError;其余失败抛 std::runtime_error)。
   virtual void* allocate(std::uint64_t bytes) = 0;
   // 归还设备内存(调用前须保证无在途 stream 操作引用该缓冲)。
   virtual void deallocate(void* p) = 0;

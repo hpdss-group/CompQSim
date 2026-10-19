@@ -309,9 +309,13 @@ utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
   (`note_external_device_usage`)值变化即失效缓存强制重采样。设备
   物理申请 OOM(DeviceOOMError,容量类)恢复:失效缓存→回收该设备
   空闲→重新准入→最多重试一次→仍失败降级 Host;普通错误不进恢复。
-  RunStats 池统计另含 `oom_events/oom_recovered/oom_spilled`(采集
+  设备层槽位匹配为受限 best-fit:复用容量 ∈ [需求, 2×需求] 的空闲槽
+  (lower_bound 天然优先精确命中),超出转物理分配;准入与租出共用同一
+  选槽规则,核算/回收按实际槽容量。RunStats 池统计另含
+  `oom_events/oom_recovered/oom_spilled` 与 `device_reuse_hits`(采集
   时点进程累计,跨 rank 求和;oom_events=进入恢复流程的请求数,普通
-  错误异常逃出路径不闭合恒等式)。
+  错误异常逃出路径不闭合恒等式)及 `device_pool_peak_bytes`(池保留
+  水位,跨 rank 取最大 rank——各 rank 峰值之和不代表同时刻全局峰值)。
   `host_memory_budget_mb` 约束 Host 层占用(超限先回收池空闲);
   `window_host_budget_mb` 约束单窗口瞬态。
 - 基准每 rank 诊断:`compqsim_circuit_bench --out X` 时每个 rank 追加

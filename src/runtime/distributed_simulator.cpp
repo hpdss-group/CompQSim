@@ -56,7 +56,7 @@ namespace {
 // 归约后 RunStats 不再保留"每 rank"视图;各 rank 峰值细分与同一时刻的
 // 全局峰值需要对齐采样,属诊断接口后续项,不得以 sum 冒充。
 [[maybe_unused]] void reduce_global_stats(RunStats& stats) {
-  std::uint64_t sums[17] = {stats.groups,
+  std::uint64_t sums[18] = {stats.groups,
                             stats.blocks_materialized,
                             stats.blocks_encoded,
                             stats.encode_calls_raw,
@@ -72,8 +72,9 @@ namespace {
                             stats.async_overlap_polls,
                             stats.oom_events,
                             stats.oom_recovered,
-                            stats.oom_spilled};
-  communication::allreduce_sum_u64_span(sums, 17);
+                            stats.oom_spilled,
+                            stats.device_reuse_hits};
+  communication::allreduce_sum_u64_span(sums, 18);
   stats.groups = sums[0];
   stats.blocks_materialized = sums[1];
   stats.blocks_encoded = sums[2];
@@ -91,10 +92,13 @@ namespace {
   stats.oom_events = sums[14];
   stats.oom_recovered = sums[15];
   stats.oom_spilled = sums[16];
-  std::uint64_t max_u64[2] = {stats.stages, stats.host_peak_transient_bytes};
-  communication::allreduce_max_u64_span(max_u64, 2);
+  stats.device_reuse_hits = sums[17];
+  std::uint64_t max_u64[3] = {stats.stages, stats.host_peak_transient_bytes,
+                              stats.device_pool_peak_bytes};
+  communication::allreduce_max_u64_span(max_u64, 3);
   stats.stages = max_u64[0];
   stats.host_peak_transient_bytes = max_u64[1];
+  stats.device_pool_peak_bytes = max_u64[2];
   double max_f64[4] = {stats.init_wall_ms, stats.execute_wall_ms,
                        stats.host_submit_ms, stats.device_ms};
   communication::allreduce_max_f64_span(max_f64, 4);

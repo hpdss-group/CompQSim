@@ -55,6 +55,11 @@ struct RunStats {
   std::uint64_t oom_events = 0;
   std::uint64_t oom_recovered = 0;
   std::uint64_t oom_spilled = 0;
+  // 设备池复用命中次数(sum);池保留峰值 = 采集时点进程内水位(自分配
+  // 器挂载起,在用+空闲,不含外部登记;同构重复下 ≈ 单次模拟峰值),
+  // 跨 rank 取最大 rank(max)——不得把各 rank 峰值之和当同时刻全局峰值。
+  std::uint64_t device_reuse_hits = 0;
+  std::uint64_t device_pool_peak_bytes = 0;
   // ④重叠证据(统计构建):预取交换在组计算推进间隙被推进的次数
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
   std::uint64_t async_overlap_polls = 0;  // 提交期新旧载荷共存峰值

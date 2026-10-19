@@ -54,6 +54,7 @@ struct DeviceMeters {
   std::uint64_t oom_recovered = 0;    // 恢复成功(重试得到设备句柄)
   std::uint64_t oom_spilled = 0;      // 恢复失败降级 Host(异常逃出路径不计)
   std::uint64_t device_spills = 0;    // 设备层降级 Host 总次数(含预算拒绝)
+  std::uint64_t device_spilled_bytes = 0;  // 降级请求的容量累计
   std::uint64_t device_pool_allocs = 0;      // 池物理申请次数
   std::uint64_t device_reuse_hits = 0;       // 空闲槽复用次数
   std::uint64_t device_retained_now_bytes = 0;  // 当前池保留(在用+空闲)
@@ -107,8 +108,9 @@ class MemoryManager {
   // 总量/20);缓存窗口内以池自身物理净增校正,外部登记变化即失效重采样)。
   std::uint64_t device_budget_bytes(int device_id, std::uint64_t user_budget_mb) const;
   // 增量判定:本次需新增物理容量 = max(0, demand − 空闲保留**可满足**
-  // 部分);可满足 = 存在与租出同一选槽规则兼容的空闲槽(短路存在性,
-  // 不统计字节)。占用 + 增量 ≤ 上界 即可容纳。
+  // 部分);可满足 = 存在与租出同一选槽规则兼容的空闲槽(设备层受限
+  // best-fit:容量 ∈ [demand, 2×demand];短路存在性,不统计字节)。
+  // 占用 + 增量 ≤ 上界 即可容纳。
   bool device_admits(int device_id, std::uint64_t user_budget_mb,
                      std::uint64_t demand_bytes) const;
   // 尝试设备分配:预算不满足时先回收设备空闲保留再判;仍不可容纳 →
@@ -237,6 +239,7 @@ class MemoryManager {
   std::map<std::pair<int, std::string>, std::uint64_t> external_device_;
   std::map<std::string, std::uint64_t> external_host_;
   std::uint64_t device_spills_ = 0;
+  std::uint64_t device_spilled_bytes_ = 0;  // 降级请求容量累计
   // OOM 恢复计量(oom_events 口径:进入恢复流程的请求数;异常逃出路径
   // 不保证 events = recovered + spilled 闭合)。
   std::uint64_t oom_events_ = 0;

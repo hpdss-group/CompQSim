@@ -614,6 +614,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     stats.oom_events = meters.oom_events;
     stats.oom_recovered = meters.oom_recovered;
     stats.oom_spilled = meters.oom_spilled;
+    stats.device_reuse_hits = meters.device_reuse_hits;
+    stats.device_pool_peak_bytes = meters.device_retained_peak_bytes;
   }
 
   // 最终分布(空电路 = 初始轮转分布):交给结果构造,查询按持有者路由。

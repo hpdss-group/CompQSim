@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -208,12 +209,17 @@ MemoryManager::Slot& MemoryManager::leased_slot(const BufferHandle& handle) cons
   return slot;
 }
 
-// 共享选槽规则的容量上界:Host 层恒精确;设备层当前同为精确匹配
-//(上界 = 容量本身,与准入判定同源;演进为受限复用时只改此处)。
+// 共享选槽规则的容量上界:Host 层恒精确;设备层受限 best-fit —— 允许
+// 复用至多 2× 需求容量的更大空闲槽(lower_bound 天然优先精确命中),
+// 超出即转物理分配。上界同时约束准入判定与租出,两条路径不可分叉。
 std::uint64_t MemoryManager::match_upper_bound(MemoryTier tier,
                                                std::uint64_t capacity) {
-  static_cast<void>(tier);
-  return capacity;
+  if (tier == MemoryTier::kHost) {
+    return capacity;
+  }
+  return capacity > (std::numeric_limits<std::uint64_t>::max)() / 2
+             ? (std::numeric_limits<std::uint64_t>::max)()
+             : capacity * 2;
 }
 
 bool MemoryManager::has_compatible_slot(const FreeList& free_list,
@@ -530,6 +536,7 @@ DeviceMeters MemoryManager::device_meters(int device_id) const {
   m.oom_recovered = oom_recovered_;
   m.oom_spilled = oom_spilled_;
   m.device_spills = device_spills_;
+  m.device_spilled_bytes = device_spilled_bytes_;
   m.device_pool_allocs = device_pool_allocs_;
   m.device_reuse_hits = device_reuse_hits_;
   const auto counters = [&](int dev) {
@@ -618,10 +625,12 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
       reclaim_device_idle(device_id);
       if (!device_admits(device_id, user_budget_mb, capacity)) {
         ++device_spills_;  // 无可完成设备路径:降级 Host(可完成性由 Host 保证)
+        device_spilled_bytes_ += capacity;
         return BufferHandle{};
       }
     } else {
       ++device_spills_;
+      device_spilled_bytes_ += capacity;
       return BufferHandle{};
     }
   }
@@ -629,7 +638,7 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
     return allocate_payload(len, MemoryTier::kDevice, device_id);
   } catch (const DeviceOOMError&) {
     // OOM 恢复(低频慢路径,全量回收可接受):刷新实际状态(失效 free
-    // 缓存,下一次判读强制重采样)→ 回收该设备安全 idle → 重新准入 →
+    // 缓存,下判读强制重采样)→ 回收该设备安全 idle → 重新准入 →
     // 最多重试一次;普通错误(非 OOM)不进入本路径,原样上抛。
     ++oom_events_;
     device_free_cache_.erase(device_id);
@@ -639,6 +648,7 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
     if (!device_admits(device_id, user_budget_mb, capacity)) {
       ++oom_spilled_;
       ++device_spills_;
+      device_spilled_bytes_ += capacity;
       return BufferHandle{};
     }
     try {
@@ -648,6 +658,7 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
     } catch (const DeviceOOMError&) {
       ++oom_spilled_;
       ++device_spills_;
+      device_spilled_bytes_ += capacity;
       return BufferHandle{};
     }
   }

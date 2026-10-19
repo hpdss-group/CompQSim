@@ -92,26 +92,96 @@ TEST_CASE("device budget: idle satisfies demand without new physical bytes",
 
 TEST_CASE("device tier: incompatible idle under tight user budget reclaims within quota",
           "[memory][hip]") {
-  // R1 真机边界:768 KiB 不兼容空闲 + 512 KiB 请求 + 1 MiB 用户预算。
-  // 缺陷形态(空闲总量抵扣)会保留 768K 空闲并新分配 512K,物理占用
-  // 1280K 突破配额;正确契约:准入拒绝 → 回收空闲 → 新物理 512K。
+  // R1 真机边界(best-fit 口径):3 MiB 空闲槽对 1 MiB 请求不可借用
+  //(> 2× 上界)。2 MiB 用户预算。缺陷形态(空闲总量抵扣)会保留 3M
+  // 空闲并新分配 1M,物理占用 4M 突破配额;正确契约:准入拒绝 → 回收
+  // 空闲 → 新物理 1M。
   auto& mgr = mem::MemoryManager::instance();
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
   REQUIRE(mgr.reclaim_idle(true) >= 0);
   const std::uint64_t occupied_before = mgr.device_occupied_bytes(0);
 
-  const BufferHandle warm = mgr.allocate_payload(768 << 10, MemoryTier::kDevice, 0);
+  const BufferHandle warm = mgr.allocate_payload(3 << 20, MemoryTier::kDevice, 0);
   REQUIRE(!warm.null());
   mgr.release_payload(warm);
-  REQUIRE(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained >= 768 << 10);
+  REQUIRE(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained >= 3 << 20);
 
-  const BufferHandle h = mgr.try_allocate_device(512 << 10, 0, 1);  // 1 MiB 预算
+  const BufferHandle h = mgr.try_allocate_device(1 << 20, 0, 2);  // 2 MiB 预算
   REQUIRE(!h.null());
   CHECK(h.tier == MemoryTier::kDevice);
-  CHECK(mgr.device_occupied_bytes(0) - occupied_before == 512 << 10);  // ≤ 预算
+  CHECK(mgr.device_occupied_bytes(0) - occupied_before == 1 << 20);  // ≤ 预算
   CHECK(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained == 0);
   mgr.release_payload(h);
-  CHECK(mgr.reclaim_idle(true) >= 512 << 10);
+  CHECK(mgr.reclaim_idle(true) >= 1 << 20);  // 清基线(借用腿从零空闲开始)
+
+  // 借用腿:空闲 3 MiB 槽 + 2 MiB 请求(≤ 2× 上界)→ 直接借用,零新物理,
+  // 占用不增(真机不锁定 free 字节;零底层申请以计量计数验证)。
+  const BufferHandle warm2 = mgr.allocate_payload(3 << 20, MemoryTier::kDevice, 0);
+  REQUIRE(!warm2.null());
+  mgr.release_payload(warm2);
+  const mem::DeviceMeters before = mgr.device_meters(0);
+  const BufferHandle borrowed = mgr.try_allocate_device(2 << 20, 0, 16);
+  REQUIRE(!borrowed.null());
+  CHECK(borrowed.capacity == 3 << 20);  // 实际槽容量
+  const mem::DeviceMeters after = mgr.device_meters(0);
+  CHECK(after.device_pool_allocs == before.device_pool_allocs);
+  CHECK(after.device_reuse_hits == before.device_reuse_hits + 1);
+  CHECK(mgr.device_occupied_bytes(0) - occupied_before == 3 << 20);
+  mgr.release_payload(borrowed);
+  CHECK(mgr.reclaim_idle(true) >= 3 << 20);
+}
+
+TEST_CASE("best-fit borrow across block sizes: b17 slots serve b16 outputs; old-result coexistence",
+          "[memory][hip]") {
+  // 窗口定向审计:窗口模型按 capacity_bound 预测持久增长;best-fit 借用
+  // 更大槽时物理占用不变(idle→in_use),准入硬闸门按实际占用判定。
+  // 双向断言:不超卖(设备占用恒 ≤ 用户预算)、不错误拒绝(模拟完成、
+  // 数值正确、旧 Result 仍可查询)。b17 raw 块 = 2 MiB,b16 = 1 MiB:
+  // 恰为"2 MiB 槽借 1 MiB 请求"的边界构造(2 MiB = 2×1 MiB)。
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.attach_device_allocator(0, mem::create_device_allocator(0));
+  mgr.reclaim_idle(true);
+
+  const compqsim::Circuit circuit = mixed_circuit(18);
+  const std::uint64_t budget = 256u << 20;
+
+  // 腿 1:b17 产物释放 → 空闲 2 MiB 槽 → b16 输出借用。
+  {
+    compqsim::Options big = raw_options(17, 18);
+    {
+      auto donor = compqsim::simulate(circuit, big);
+      CHECK(std::abs(donor.norm() - 1.0) < 1e-9);
+    }  // 析构 → 2 MiB 槽进空闲保留
+    REQUIRE(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained >= 2 << 20);
+
+    compqsim::Options small = raw_options(16, 18);
+    small.device_memory_budget_mb = budget >> 20;
+    const mem::DeviceMeters before = mgr.device_meters(0);
+    auto result = compqsim::simulate(circuit, small);
+    CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+    CHECK(mgr.device_occupied_bytes(0) <= budget);  // 不超卖
+    CHECK(mgr.device_meters(0).device_reuse_hits > before.device_reuse_hits);  // 借用发生
+    const auto& want = compqsim::test::reference_statevector(circuit);
+    std::vector<std::uint64_t> indices(want.size());
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+      indices[i] = i;
+    }
+    compqsim::test::require_amplitudes_close(result.amplitudes(indices), want);
+  }
+
+  // 腿 2:旧 Result 共存(b17 驻留在租)下运行 b16:仍完成且互不串线。
+  {
+    compqsim::Options big = raw_options(17, 18);
+    compqsim::Options small = raw_options(16, 18);
+    small.device_memory_budget_mb = budget >> 20;
+    auto old_result = compqsim::simulate(circuit, big);
+    CHECK(mgr.device_occupied_bytes(0) > 0);  // 旧 Result 持久占用入账
+    auto result = compqsim::simulate(circuit, small);
+    CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+    CHECK(std::abs(old_result.norm() - 1.0) < 1e-9);
+    CHECK(old_result.amplitude(0).real() == result.amplitude(0).real());
+    CHECK(mgr.device_occupied_bytes(0) <= budget);
+  }
 }
 
 TEST_CASE("device tier: external registration growth counts and invalidates free cache",

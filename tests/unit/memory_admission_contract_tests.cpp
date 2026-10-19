@@ -168,22 +168,22 @@ std::uint64_t device_idle_now() {
 TEST_CASE("R1a incompatible idle must not count as quota; reclaim first, stay within budget",
           "[memory][contract]") {
   Fixture fx;  // 8 MiB fake
-  // 建立不兼容空闲:768 KiB 槽空闲,随后 512 KiB 请求(exact 语义下互不
-  // 可复用)。1 MiB 用户预算。缺陷形态(空闲总量抵扣)会原样放行:
-  // 占用 768K + 新物理 512K = 1280K > 1024K,物理突破配额。
-  HandleGuard warm(fx.mgr, fx.mgr.allocate_payload(768 * KIB, MemoryTier::kDevice, kDev));
-  warm.reset(BufferHandle{});  // 归还 → 空闲保留 768 KiB
-  REQUIRE(device_idle_now() == 768 * KIB);
+  // 建立不兼容空闲:3 MiB 槽空闲,随后 1 MiB 请求(best-fit 上界 2 MiB,
+  // 3 MiB 槽不可借用)。2 MiB 用户预算。缺陷形态(空闲总量抵扣)会原样
+  // 放行:占用 3M + 新物理 1M = 4M > 2M,物理突破配额。
+  HandleGuard warm(fx.mgr, fx.mgr.allocate_payload(3 * MIB, MemoryTier::kDevice, kDev));
+  warm.reset(BufferHandle{});  // 归还 → 空闲保留 3 MiB
+  REQUIRE(device_idle_now() == 3 * MIB);
 
-  const BufferHandle h = fx.mgr.try_allocate_device(512 * KIB, kDev, 1);  // 1 MiB
+  const BufferHandle h = fx.mgr.try_allocate_device(1 * MIB, kDev, 2);  // 2 MiB
   REQUIRE(!h.null());
   REQUIRE(h.tier == MemoryTier::kDevice);
   HandleGuard payload(fx.mgr, h);
-  // 准入失败 → 回收 768K 空闲 → 重判通过 → 新物理 512K:配额恒被尊重。
-  CHECK(fx.fake->live_bytes() == 512 * KIB);
+  // 准入失败 → 回收 3M 空闲 → 重判通过 → 新物理 1M:配额恒被尊重。
+  CHECK(fx.fake->live_bytes() == 1 * MIB);
   CHECK(fx.fake->dealloc_calls == 1);
   CHECK(device_idle_now() == 0);
-  CHECK(fx.mgr.device_occupied_bytes(kDev) <= 1 * MIB);
+  CHECK(fx.mgr.device_occupied_bytes(kDev) <= 2 * MIB);
 }
 
 TEST_CASE("R1b compatible idle serves demand without new physical bytes",
@@ -465,14 +465,16 @@ TEST_CASE("M1 meters: pool allocs, reuse hits, retained watermark follow pool li
 
   const mem::DeviceMeters before = fx.mgr.device_meters(kDev);
   HandleGuard reuse(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
-  HandleGuard fresh(fx.mgr, fx.mgr.allocate_payload(256 * KIB, MemoryTier::kDevice, kDev));
+  // 200K 请求:剩余空闲 512K 槽 > 2×200K 上界,不可借用 → 真新物理。
+  HandleGuard fresh(fx.mgr, fx.mgr.allocate_payload(200 * KIB, MemoryTier::kDevice, kDev));
   const mem::DeviceMeters after = fx.mgr.device_meters(kDev);
-  CHECK(after.device_pool_allocs == before.device_pool_allocs + 1);  // 仅 256K 新物理
+  CHECK(after.device_pool_allocs == before.device_pool_allocs + 1);  // 仅 200K 新物理
   CHECK(after.device_reuse_hits == before.device_reuse_hits + 1);    // 1M 槽复用
   // Host 层复用不计入设备计量。
   HandleGuard host(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kHost));
   CHECK(fx.mgr.device_meters(kDev).device_reuse_hits == after.device_reuse_hits);
-  CHECK(fx.mgr.device_meters(kDev).device_retained_now_bytes == 1792 * KIB);
+  CHECK(fx.mgr.device_meters(kDev).device_retained_now_bytes ==
+        1 * MIB + 512 * KIB + 200 * KIB);
 }
 
 TEST_CASE("M2 re-attaching an allocator resets cache and watermark for that device",
@@ -485,4 +487,139 @@ TEST_CASE("M2 re-attaching an allocator resets cache and watermark for that devi
   Fixture fresh_fx;  // 同设备重新挂载新 fake:水位/缓存归零重来
   CHECK(fresh_fx.mgr.device_meters(kDev).device_retained_peak_bytes == 0);
   CHECK(fresh_fx.fake->free_samples == 0);
+}
+
+// ---- B:受限 best-fit(≤2×)选槽契约 ----
+
+TEST_CASE("B1 exact-2x slot is borrowable; accounting by actual slot capacity",
+          "[memory][contract][bestfit]") {
+  Fixture fx(16 * MIB);
+  HandleGuard warm(fx.mgr, fx.mgr.allocate_payload(2 * MIB, MemoryTier::kDevice, kDev));
+  warm.reset(BufferHandle{});  // 空闲 2 MiB 槽
+  const std::uint64_t allocs = fx.fake->alloc_calls;
+  const std::uint64_t reuse = fx.mgr.device_meters(kDev).device_reuse_hits;
+
+  const BufferHandle h = fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev);
+  REQUIRE(!h.null());
+  HandleGuard payload(fx.mgr, h);
+  CHECK(h.capacity == 2 * MIB);  // 句柄容量 = 实际槽容量(有效载荷 ≤ 容量)
+  CHECK(fx.fake->alloc_calls == allocs);                    // 零新物理(借用)
+  CHECK(fx.mgr.device_meters(kDev).device_reuse_hits == reuse + 1);
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 2 * MIB);     // 核算按实际槽容量
+  payload.reset(BufferHandle{});
+  CHECK(device_idle_now() == 2 * MIB);  // 归还按槽容量回到空闲表
+}
+
+TEST_CASE("B2 beyond-2x slot is not borrowed; fresh physical instead", "[memory][contract][bestfit]") {
+  Fixture fx(16 * MIB);
+  HandleGuard warm(fx.mgr,
+                   fx.mgr.allocate_payload(2 * MIB + 4 * KIB, MemoryTier::kDevice, kDev));
+  warm.reset(BufferHandle{});  // 空闲 2M+4K 槽 > 2×1M 上界
+  const std::uint64_t reuse = fx.mgr.device_meters(kDev).device_reuse_hits;
+
+  const BufferHandle h = fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev);
+  REQUIRE(!h.null());
+  HandleGuard payload(fx.mgr, h);
+  CHECK(h.capacity == 1 * MIB);  // 新槽,非借用
+  CHECK(fx.mgr.device_meters(kDev).device_reuse_hits == reuse);
+  CHECK(fx.fake->live_bytes() == (2 * MIB + 4 * KIB) + 1 * MIB);  // 大槽原样保留
+}
+
+TEST_CASE("B3 exact capacity is preferred over larger compatible slot",
+          "[memory][contract][bestfit]") {
+  Fixture fx(16 * MIB);
+  HandleGuard big(fx.mgr, fx.mgr.allocate_payload(1536 * KIB, MemoryTier::kDevice, kDev));
+  HandleGuard exact(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
+  big.reset(BufferHandle{});
+  exact.reset(BufferHandle{});  // 空闲:{1M, 1536K}
+
+  const BufferHandle h = fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev);
+  REQUIRE(!h.null());
+  HandleGuard payload(fx.mgr, h);
+  CHECK(h.capacity == 1 * MIB);  // lower_bound 天然先取最小满足槽
+  CHECK(device_idle_now() == 1536 * KIB);
+}
+
+TEST_CASE("B4 borrow never crosses devices", "[memory][contract][bestfit]") {
+  mem::MemoryManager& mgr = mem::MemoryManager::instance();
+  auto second = std::make_unique<FakeAllocator>();
+  second->total_b = 16 * MIB;
+  second->free_b = 16 * MIB;
+  FakeAllocator* fake1 = second.get();
+  mgr.attach_device_allocator(1, std::move(second));
+  Fixture fx(16 * MIB);
+
+  HandleGuard on_dev1(mgr, mgr.allocate_payload(2 * MIB, MemoryTier::kDevice, 1));
+  on_dev1.reset(BufferHandle{});  // 设备 1 空闲 2M(对 dev0 的 1M 请求名义兼容)
+
+  const mem::DeviceMeters m0 = mgr.device_meters(0);
+  const BufferHandle h = mgr.try_allocate_device(1 * MIB, 0, 16);
+  REQUIRE(!h.null());
+  HandleGuard payload(mgr, h);
+  CHECK(mgr.device_meters(0).device_pool_allocs == m0.device_pool_allocs + 1);  // dev0 新物理
+  CHECK(mgr.device_meters(0).device_reuse_hits == m0.device_reuse_hits);
+  CHECK(fake1->live_bytes() == 2 * MIB);  // dev1 槽原样保留
+  mgr.reclaim_idle(true);
+  CHECK(fake1->live_bytes() == 0);
+}
+
+TEST_CASE("B5 admission agrees with borrow: satisfied idle needs no new physical under exact quota",
+          "[memory][contract][bestfit]") {
+  Fixture fx(16 * MIB);
+  HandleGuard warm(fx.mgr, fx.mgr.allocate_payload(2 * MIB, MemoryTier::kDevice, kDev));
+  warm.reset(BufferHandle{});  // 空闲 2M,占用恰 = 2 MiB 用户预算
+
+  const std::uint64_t allocs = fx.fake->alloc_calls;
+  const BufferHandle h = fx.mgr.try_allocate_device(1 * MIB, kDev, 2);  // 预算=占用
+  REQUIRE(!h.null());  // 借用满足:need_new=0,不触发回收
+  HandleGuard payload(fx.mgr, h);
+  CHECK(fx.fake->alloc_calls == allocs);
+  CHECK(fx.fake->dealloc_calls == 0);
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 2 * MIB);
+
+  // 同槽集合下超过 2× 的需求不可借用:回收也不够 → 拒绝降级。
+  payload.reset(BufferHandle{});
+  const BufferHandle over = fx.mgr.try_allocate_device(5 * MIB, kDev, 2);
+  REQUIRE(over.null());
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 0);  // 回收后仍 5M > 2M 预算
+}
+
+TEST_CASE("B6 continuous mixed-size lifecycle: quota invariant and identity never drift",
+          "[memory][contract][bestfit]") {
+  Fixture fx(64 * MIB);
+  const std::uint64_t budget_mb = 8;  // 8 MiB 用户预算
+  const std::uint64_t sizes[] = {256 * KIB, 1 * MIB, 1536 * KIB, 2 * MIB,
+                                 3 * MIB,  900 * KIB, 128 * KIB};
+  std::vector<BufferHandle> held;  // 模拟旧 Result 共存(不释放)
+  held.push_back(fx.mgr.try_allocate_device(1 * MIB, kDev, budget_mb));
+  REQUIRE(!held.back().null());
+
+  for (int round = 0; round < 24; ++round) {
+    const std::uint64_t len = sizes[round % (sizeof(sizes) / sizeof(sizes[0]))];
+    BufferHandle h = fx.mgr.try_allocate_device(len, kDev, budget_mb);
+    if (h.null()) {
+      h = fx.mgr.allocate_payload(len);  // Host 后备(降级路径)
+      CHECK(h.tier == MemoryTier::kHost);
+    } else {
+      CHECK(h.tier == MemoryTier::kDevice);
+      CHECK(h.capacity >= len);
+      CHECK(h.capacity <= 2 * ((len + 4095) / 4096) * 4096);  // 借用上界
+    }
+    // 配额不变量:设备物理占用(在用+空闲+外部)恒 ≤ 预算。
+    CHECK(fx.mgr.device_occupied_bytes(kDev) <= budget_mb * MIB);
+    // 恒等式:占用口径 == fake 活跃账本。
+    CHECK(fx.mgr.device_occupied_bytes(kDev) == fx.fake->live_bytes());
+    if (round % 3 == 2) {
+      fx.mgr.release_payload(h);  // 部分归还进空闲(下轮可借用/可回收)
+    } else {
+      held.push_back(h);
+    }
+  }
+  for (const BufferHandle& h : held) {
+    if (!h.null() && h.tier == MemoryTier::kDevice) {
+      fx.mgr.release_payload(h);
+    } else if (!h.null()) {
+      fx.mgr.release_payload(h);
+    }
+  }
 }

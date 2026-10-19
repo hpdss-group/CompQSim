@@ -513,6 +513,7 @@ struct RunDiag {
   std::uint64_t oom_recovered = 0;
   std::uint64_t oom_spilled = 0;
   std::uint64_t device_spills = 0;
+  std::uint64_t device_spilled_bytes = 0;
   std::uint64_t device_pool_allocs = 0;
   std::uint64_t device_reuse_hits = 0;
   std::uint64_t device_retained_now_bytes = 0;
@@ -993,9 +994,12 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
           f.u64("oom_events", st->oom_events);
           f.u64("oom_recovered", st->oom_recovered);
           f.u64("oom_spilled", st->oom_spilled);
+          f.u64("device_reuse_hits", st->device_reuse_hits);
+          f.u64("device_pool_peak_bytes", st->device_pool_peak_bytes);
           f.u64("async_overlap_polls", st->async_overlap_polls);
           f.str("reduction",
-                "sum(payload/reserved/idle/device/spill/oom/polls)+max(times/transient)");
+                "sum(payload/reserved/idle/device/spill/oom/reuse/polls)"
+                "+max(times/transient/pool_peak)");
         } else {
           f.null("stages");
           f.null("groups");
@@ -1015,6 +1019,8 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
           f.null("oom_events");
           f.null("oom_recovered");
           f.null("oom_spilled");
+          f.null("device_reuse_hits");
+          f.null("device_pool_peak_bytes");
           f.null("async_overlap_polls");
           f.str("reduction", "unavailable: build without COMPQSIM_ENABLE_PROFILING");
         }
@@ -1332,6 +1338,7 @@ int main(int argc, char** argv) {
         diag.oom_recovered = m1.oom_recovered - m0.oom_recovered;
         diag.oom_spilled = m1.oom_spilled - m0.oom_spilled;
         diag.device_spills = m1.device_spills - m0.device_spills;
+        diag.device_spilled_bytes = m1.device_spilled_bytes - m0.device_spilled_bytes;
         diag.device_pool_allocs = m1.device_pool_allocs - m0.device_pool_allocs;
         diag.device_reuse_hits = m1.device_reuse_hits - m0.device_reuse_hits;
         diag.device_retained_now_bytes = m1.device_retained_now_bytes;
@@ -1368,6 +1375,7 @@ int main(int argc, char** argv) {
                 ",\"oom_recovered\":" + std::to_string(d.oom_recovered) +
                 ",\"oom_spilled\":" + std::to_string(d.oom_spilled) +
                 ",\"device_spills\":" + std::to_string(d.device_spills) +
+                ",\"device_spilled_bytes\":" + std::to_string(d.device_spilled_bytes) +
                 ",\"device_pool_allocs\":" + std::to_string(d.device_pool_allocs) +
                 ",\"device_reuse_hits\":" + std::to_string(d.device_reuse_hits) +
                 ",\"device_retained_now_bytes\":" +

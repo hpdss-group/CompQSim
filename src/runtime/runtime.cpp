@@ -81,7 +81,9 @@ void initialize_state(CompressedState& state, const Options& options,
   // 逐字节确定(hipSZ 适配契约:同一 kernel + 同一几何)—— 完整编码一
   // 个零块取得模板载荷,其余零块复制模板,免除逐块的上传/守护/压缩/
   // 读回/同步往返(多 rank 大规模下 init 的主导成本)。设备侧模板为
-  // 临时暂存(≤ 单块字节;分配失败则零块全部走 Host 载荷)。
+  // 临时暂存(≤ 单块字节;容量不足(DeviceOOMError)则零块全部走 Host
+  // 载荷,普通错误仍上抛;裸分配不经池,经台账登记使自动预算可见)。
+  constexpr const char* kZeroTemplateLedgerKey = "init-zero-template";
   std::vector<std::byte> zero_template;
   compression::BlockMeta zero_meta;
   memory::DeviceAllocator* zero_template_allocator = nullptr;
@@ -106,8 +108,14 @@ void initialize_state(CompressedState& state, const Options& options,
     zero_template_allocator =
         memory::MemoryManager::instance().device_allocator(options.device_id);
     if (zero_template_allocator != nullptr) {
-      zero_template_dev = zero_template_allocator->allocate(zero_encoded.length);
+      try {
+        zero_template_dev = zero_template_allocator->allocate(zero_encoded.length);
+      } catch (const memory::DeviceOOMError&) {
+        zero_template_dev = nullptr;  // 容量不足:降级,零块走 Host 载荷
+      }
       if (zero_template_dev != nullptr) {
+        memory::MemoryManager::instance().note_external_device_usage(
+            options.device_id, kZeroTemplateLedgerKey, zero_encoded.length);
         zero_template_allocator->copy_h2d(zero_template.data(), zero_template_dev,
                                           zero_encoded.length);
       }
@@ -223,6 +231,8 @@ void initialize_state(CompressedState& state, const Options& options,
   if (zero_template_dev != nullptr) {
     // 零块 D2D 为分配器同步拷贝:模板最后一次读取已完成,可安全释放。
     zero_template_allocator->deallocate(zero_template_dev);
+    memory::MemoryManager::instance().note_external_device_usage(
+        options.device_id, kZeroTemplateLedgerKey, 0);
   }
 
   if (state.held_count() != state.initial_block_count()) {

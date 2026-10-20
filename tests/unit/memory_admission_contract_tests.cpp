@@ -246,6 +246,19 @@ TEST_CASE("R1d external registration counts toward quota", "[memory][contract]")
   fx.mgr.note_external_device_usage(kDev, "ext", 0);  // 清登记,恢复恒等式
 }
 
+TEST_CASE("R1e admission prices demand at rounded capacity", "[memory][contract]") {
+  // device_admits 是公共判定,外部可传未取整长度:需求 4097B 按池口径
+  // 取整到 8 KiB。按原始长度计价会放行(占用+4097 ≤ 预算),随后物理
+  // 申请 8 KiB 突破配额;取整计价则恰好拒绝。4000B → 4032B 对照放行。
+  Fixture fx;
+  const std::uint64_t budget = 1 * MIB;
+  const std::uint64_t occupied = budget - 5000;  // 外部登记构成全部占用
+  fx.mgr.note_external_device_usage(kDev, "ext", occupied);
+  CHECK(fx.mgr.device_admits(kDev, 1, 4097) == false);
+  CHECK(fx.mgr.device_admits(kDev, 1, 4000) == true);
+  fx.mgr.note_external_device_usage(kDev, "ext", 0);  // 清登记,恢复恒等式
+}
+
 // ---- R2:free 缓存的时间口径 ----
 
 TEST_CASE("R2a within-window pool growth corrects cached free (delta)", "[memory][contract]") {

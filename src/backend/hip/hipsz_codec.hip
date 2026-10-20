@@ -138,6 +138,10 @@ MaxAbsScanner::~MaxAbsScanner() {
   }
 }
 
+std::uint64_t MaxAbsScanner::device_bytes() const noexcept {
+  return (kMaxabsPartialBlocks + 1) * (sizeof(double) + sizeof(int));
+}
+
 void MaxAbsScanner::scan_async(const void* amps_double2, std::uint64_t num_amps,
                                hipStream_t stream) {
   // 块数:覆盖每线程 kMaxabsAmpsPerThread 个元素,截断到中间产物容量;
@@ -212,29 +216,6 @@ bool hipsz_quantization_safe(double max_abs, double error_bound) {
   const double max_quant = max_abs / (2.0 * error_bound) + 1.0;
   return max_quant <= std::numeric_limits<int>::max() / 4.0;
 }
-
-namespace {
-
-// 与库入口 hipSZ_finalize_cmp_size_f64 同式(字节级一致的前提)。
-std::size_t finalize_cmp_size(const unsigned int* d_cmp_offset,
-                              const unsigned int* d_loc_offset, int cmp_off_size,
-                              std::size_t nb_ele) {
-  unsigned int glob_sync = 0;
-  hip_check(hipMemcpy(&glob_sync, d_cmp_offset + cmp_off_size - 1, sizeof(unsigned int),
-                      hipMemcpyDeviceToHost),
-            "hipMemcpy(cmp size)");
-  if (glob_sync == 0) {
-    unsigned int local_tail = 0;
-    hip_check(hipMemcpy(&local_tail, d_loc_offset + cmp_off_size - 1,
-                        sizeof(unsigned int), hipMemcpyDeviceToHost),
-              "hipMemcpy(cmp size tail)");
-    glob_sync = local_tail;
-  }
-  return static_cast<std::size_t>(glob_sync) +
-         (nb_ele + 32u * 1024u - 1) / (32u * 1024u) * (32u * 1024u) / 32u;
-}
-
-}  // namespace
 
 HipSZCodecScratch::~HipSZCodecScratch() {
   if (len_done != nullptr) {

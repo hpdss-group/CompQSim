@@ -38,6 +38,9 @@ class MaxAbsScanner {
   // 兼容的同步封装(查询上下文等安全点路径)。
   MaxAbsResult scan(const void* amps_double2, std::uint64_t num_amps,
                     hipStream_t stream);
+  // 设备侧字节数(12B 结果块 + 两段归约中间产物;pinned 读回为 Host 侧):
+  // 供执行上下文台账登记。
+  std::uint64_t device_bytes() const noexcept;
 
  private:
   double* out_max_ = nullptr;        // 12B 设备块前 8 字节

@@ -34,6 +34,6 @@
 
     {"family": "qft", "sizes": [24, 28, 32], "modes": ["blocked-raw", "blocked-hipsz"],
      "b": 20, "g": 22, "repeats": 3, "timeout_s": 3600,
-     "notes": "narrow 对照:同 b=16 缩小工作集 g=18(与默认 g=22 配对,隔离分段/驻留收益)"}
+     "notes": "narrow 对照:同 b=20 缩小工作集 g=22(与默认 g=26 配对,隔离分段/驻留收益)"}
   ]
 }

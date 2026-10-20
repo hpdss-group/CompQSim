@@ -28,7 +28,6 @@
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
 #include "spin_backoff.hpp"
-#include "spin_backoff.hpp"
 #if COMPQSIM_HIPSZ
 #include "backend/hip/hipsz_codec.hpp"
 #endif
@@ -545,7 +544,6 @@ class HipExecutionContext : public ExecutionContext {
         throw std::runtime_error(
             "compqsim: non-finite amplitude in working set; simulation failed");
       }
-      const std::uint64_t block_bytes = (std::uint64_t{1} << state.block_qubits) * 16;
       if (!backend::hip::hipsz_quantization_safe(guard.max_abs, req->error_bound)) {
         // 有限但超支持域:Raw 回退(长度即块字节,来源 = 工作集槽位)。
         state.phase = AsyncEncode::Phase::kRawReady;
@@ -574,9 +572,6 @@ class HipExecutionContext : public ExecutionContext {
           static_cast<std::size_t>(std::uint64_t{1} << state.block_qubits) * 2;
       {
         [[maybe_unused]] const auto t0 = profile_now();
-        if constexpr (kProfiling) {
-          std::fprintf(stderr, "[cp] t0=%lld\n", (long long)t0.time_since_epoch().count());
-        }
         backend::hip::hipsz_compress_async(slot_ptr(state.ws_rank),
                                            static_cast<unsigned char*>(encoded_io_), nb_ele,
                                            req->error_bound, stream_, *codec_scratch_);
@@ -855,6 +850,9 @@ class HipExecutionContext : public ExecutionContext {
   void report_ledger() {
     std::uint64_t device_bytes = (ws_amplitudes_ << 4) + encoded_capacity_;
 #if COMPQSIM_HIPSZ
+    if (maxabs_) {
+      device_bytes += maxabs_->device_bytes();
+    }
     if (codec_scratch_) {
       device_bytes += codec_scratch_->bytes();
     }

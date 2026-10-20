@@ -75,9 +75,10 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 ## 真实缺陷回归清单（必须保留）
 
 - **设备内存准入/缓存/OOM 三缺陷(2026-10-19 探索轮定位,生产化落地)**:
-  R1 空间(不兼容空闲当可用容量)、R2 时间(缓存窗口重复使用已耗额度)、
-  R3 失败(容量类 OOM 未进恢复)由 `unit/memory_admission_contract_tests.cpp`
-  16 用例承载(FakeAllocator 注入,反例输入沿自探索轮;计数恒等式仅约束
+  R1 空间(不兼容空闲当可用容量;R1e 准入按取整后容量计价)、R2 时间
+  (缓存窗口重复使用已耗额度)、R3 失败(容量类 OOM 未进恢复)由
+  `unit/memory_admission_contract_tests.cpp`
+  17 用例承载(FakeAllocator 注入,反例输入沿自探索轮;计数恒等式仅约束
   正常返回路径);受限 best-fit(≤2×)契约由同文件 B1-B6 承载(恰好 2× 可借、超 2×
   不借、精确优先、跨设备不借、准入-租出一致、变尺寸连续生命周期配额
   不变量),真机窗口定向审计(b17 2MiB 槽借 b16 1MiB 输出 + 旧 Result

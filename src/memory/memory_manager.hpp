@@ -110,6 +110,7 @@ class MemoryManager {
   // 增量判定:本次需新增物理容量 = max(0, demand − 空闲保留**可满足**
   // 部分);可满足 = 存在与租出同一选槽规则兼容的空闲槽(设备层受限
   // best-fit:容量 ∈ [demand, 2×demand];短路存在性,不统计字节)。
+  // 增量按 round_capacity 取整口径计价(与物理申请容量一致)。
   // 占用 + 增量 ≤ 上界 即可容纳。
   bool device_admits(int device_id, std::uint64_t user_budget_mb,
                      std::uint64_t demand_bytes) const;

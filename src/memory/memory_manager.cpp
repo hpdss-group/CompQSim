@@ -600,7 +600,8 @@ bool MemoryManager::device_admits(int device_id, std::uint64_t user_budget_mb,
   const std::uint64_t occupied = device_occupied_bytes(device_id);
   // 增量判定:空闲保留中只有与租出同一选槽规则兼容的槽才能满足本次
   // 需求(短路存在性判定,不把不兼容空闲当可用容量);无兼容槽则整笔
-  // 需求都需要新增物理容量。
+  // 需求都需要新增物理容量 —— 按取整后容量计价(物理申请即该容量,
+  // 原始长度会把取整粒度内的差额漏出预算)。
   const std::uint64_t demand_capacity =
       demand_bytes == 0 ? 0 : round_capacity(demand_bytes);
   const bool satisfied_by_idle =
@@ -608,7 +609,7 @@ bool MemoryManager::device_admits(int device_id, std::uint64_t user_budget_mb,
       has_compatible_slot(device_free_, demand_capacity,
                           match_upper_bound(MemoryTier::kDevice, demand_capacity),
                           device_id);
-  const std::uint64_t need_new = satisfied_by_idle ? 0 : demand_bytes;
+  const std::uint64_t need_new = satisfied_by_idle ? 0 : demand_capacity;
   return occupied + need_new <= budget;
 }
 

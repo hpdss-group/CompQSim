@@ -31,11 +31,18 @@ inline Circuit window_budget_circuit() {
 }
 
 // 不限窗(a)与预算启用(b)两次运行的已发布载荷必须逐字节一致
-//(Run 为 BlockedRun/DistRun,均暴露 .state)。
+//(Run 为 BlockedRun/DistRun,均暴露 .state)。零证书块无载荷:两侧
+// 同持证书即一致(逐位语义下 Zero 块彼此等价)。
 template <typename Run>
 void require_budget_equivalence(const Run& a, const Run& b) {
   REQUIRE(a.state.layout().num_blocks() == 16);
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
+    const bool a_zero = a.state.read_held(id).meta.is_zero;
+    const bool b_zero = b.state.read_held(id).meta.is_zero;
+    if (a_zero || b_zero) {
+      CHECK(a_zero == b_zero);
+      continue;
+    }
     REQUIRE(a.state.read_held(id).meta.payload_len ==
             b.state.read_held(id).meta.payload_len);
     CHECK(std::memcmp(a.state.host_materialize(id),

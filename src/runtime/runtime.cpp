@@ -65,9 +65,6 @@ void initialize_state(CompressedState& state, const Options& options,
   const StateLayout& layout = state.layout();
   const compression::CodecParams requested =
       compression::make_requested_params(options.codec, options.abs_error_bound);
-  const bool identity_host_path =
-      std::holds_alternative<compression::RawParams>(requested);
-
   const std::uint64_t block_amps = layout.block_amplitudes();
 
   compression::BlockMeta raw_meta;
@@ -77,70 +74,32 @@ void initialize_state(CompressedState& state, const Options& options,
   raw_meta.payload_len = static_cast<std::uint32_t>(block_amps * 16);
   raw_meta.params = compression::RawParams{};
 
-  // 有损编码的零块模板:初始态除块 0 外全部为零块,而编码对相同输入
-  // 逐字节确定(hipSZ 适配契约:同一 kernel + 同一几何)—— 完整编码一
-  // 个零块取得模板载荷,其余零块复制模板,免除逐块的上传/守护/压缩/
-  // 读回/同步往返(多 rank 大规模下 init 的主导成本)。设备侧模板为
-  // 临时暂存(≤ 单块字节;容量不足(DeviceOOMError)则零块全部走 Host
-  // 载荷,普通错误仍上抛;裸分配不经池,经台账登记使自动预算可见)。
-  constexpr const char* kZeroTemplateLedgerKey = "init-zero-template";
-  std::vector<std::byte> zero_template;
-  compression::BlockMeta zero_meta;
-  memory::DeviceAllocator* zero_template_allocator = nullptr;
-  void* zero_template_dev = nullptr;
-  if (!identity_host_path) {
-    std::vector<Amplitude> zeros(block_amps, Amplitude(0.0, 0.0));
-    context.upload_block(0, raw_meta,
-                         reinterpret_cast<const std::byte*>(zeros.data()),
-                         raw_meta.payload_len);
-    const EncodedResult zero_encoded =
-        context.encode_block(0, layout.block_qubits, requested);
-    if (zero_encoded.meta.payload_len != zero_encoded.length) {
-      throw_invalid("initialization: zero template encoded length mismatch");
-    }
-    zero_meta = zero_encoded.meta;
-    zero_template.resize(zero_encoded.length);
-    context.persist(zero_encoded, zero_template.data(), zero_encoded.length);
-    context.synchronize();
-    if constexpr (kContractChecks || kProfiling) {
-      state.note_transient(zero_encoded.length);
-    }
-    zero_template_allocator =
-        memory::MemoryManager::instance().device_allocator(options.device_id);
-    if (zero_template_allocator != nullptr) {
-      try {
-        zero_template_dev = zero_template_allocator->allocate(zero_encoded.length);
-      } catch (const memory::DeviceOOMError&) {
-        zero_template_dev = nullptr;  // 容量不足:降级,零块走 Host 载荷
-      }
-      if (zero_template_dev != nullptr) {
-        memory::MemoryManager::instance().note_external_device_usage(
-            options.device_id, kZeroTemplateLedgerKey, zero_encoded.length);
-        zero_template_allocator->copy_h2d(zero_template.data(), zero_template_dev,
-                                          zero_encoded.length);
-      }
-    }
-  }
-
   // 各 rank 只构造自己持有的块(归属枚举经 placement:owned id = rank + k·R,
-  // k 升序插入)。
+  // k 升序插入)。初始态除块 0 外全部为零块,直接发布规范 Zero 状态
+  //(零证书 + 空载荷):无编码、无模板字节、无搬运。Zero 块的解码语义
+  // 是全 +0.0,与旧路径(恒等构造/模板复制的零编码字节)逐位一致。
   for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
     const BlockId id = state.initial_block_id(k);
 
-    if (identity_host_path) {
-      // 纯数据块:块 0 的振幅 0 为 1,其余全零。Raw 恒等编码:零设备操
-      // 作,直接构造载荷字节(池分配;本 rank 持有即潜在自身路径,先试
-      // 设备驻留,无路径降级 Host)。
+    if (id != 0) {
+      state.publish(compression::make_zero_block(
+          id, options.codec, requested, static_cast<std::uint32_t>(block_amps)));
+      continue;
+    }
+
+    // 块 0(唯一非零块):上传槽位 0(Raw 载荷即振幅字节)→ 设备编码 →
+    // 显式结果 → persist 到池缓冲(Raw 回退按 Raw 长度)。
+    // Raw 恒等路径:零设备操作,直接构造载荷字节(池分配;本 rank 持有
+    // 即潜在自身路径,先试设备驻留,无路径降级 Host)。
+    if (std::holds_alternative<compression::RawParams>(requested)) {
       std::vector<Amplitude> amps(block_amps, Amplitude(0.0, 0.0));
-      if (id == 0) {
-        amps[0] = Amplitude(1.0, 0.0);
-      }
+      amps[0] = Amplitude(1.0, 0.0);
       auto& manager = memory::MemoryManager::instance();
-      BufferHandle handle = manager.try_allocate_device(
-          raw_meta.payload_len, options.device_id, options.device_memory_budget_mb);
       compression::CompressedBlock block;
       block.id = id;
       block.meta = raw_meta;
+      BufferHandle handle = manager.try_allocate_device(
+          raw_meta.payload_len, options.device_id, options.device_memory_budget_mb);
       if (handle.null()) {
         handle = manager.allocate_payload(raw_meta.payload_len);
         std::memcpy(manager.host_write(handle, raw_meta.payload_len), amps.data(),
@@ -148,8 +107,7 @@ void initialize_state(CompressedState& state, const Options& options,
       } else {
         // Raw 载荷即振幅字节:分配器直拷 H2D 落设备驻留缓冲(不经工作集
         // 槽/编码调用 —— 恒等编码无设备计算)。
-        memory::DeviceAllocator* allocator =
-            manager.device_allocator(options.device_id);
+        memory::DeviceAllocator* allocator = manager.device_allocator(options.device_id);
         allocator->copy_h2d(amps.data(), manager.device_write(handle,
                                                               raw_meta.payload_len),
                             raw_meta.payload_len);
@@ -162,39 +120,6 @@ void initialize_state(CompressedState& state, const Options& options,
       continue;
     }
 
-    if (id != 0) {
-      // 零块:复制模板载荷(设备首选 D2D;无设备模板或无路径降级 Host)。
-      compression::CompressedBlock block;
-      block.id = id;
-      block.meta = zero_meta;
-      auto& manager = memory::MemoryManager::instance();
-      block.payload =
-          zero_template_dev != nullptr
-              ? manager.try_allocate_device(zero_meta.payload_len, options.device_id,
-                                            options.device_memory_budget_mb)
-              : BufferHandle{};
-      if (!block.payload.null()) {
-        zero_template_allocator->copy_d2d(
-            manager.device_write(block.payload, zero_meta.payload_len),
-            zero_template_dev, zero_meta.payload_len);
-        if constexpr (kProfiling) {
-          // 与 upload_block_device 同口径:D2D 搬运计入上传字节。
-          context.stats().bytes_h2d += zero_meta.payload_len;
-        }
-      } else {
-        block.payload = manager.allocate_payload(zero_meta.payload_len);
-        std::memcpy(manager.host_write(block.payload, zero_meta.payload_len),
-                    zero_template.data(), zero_meta.payload_len);
-      }
-      if constexpr (kContractChecks || kProfiling) {
-        state.note_transient(zero_meta.payload_len);
-      }
-      state.publish(std::move(block));
-      continue;
-    }
-
-    // 块 0(唯一非零块):上传槽位 0(Raw 载荷即振幅字节)→ 设备编码 →
-    // 显式结果 → persist 到池缓冲(Raw 回退按 Raw 长度)。
     std::vector<Amplitude> amps(block_amps, Amplitude(0.0, 0.0));
     amps[0] = Amplitude(1.0, 0.0);
     context.upload_block(0, raw_meta,
@@ -226,13 +151,6 @@ void initialize_state(CompressedState& state, const Options& options,
       state.note_transient(encoded.length);  // 初始化期暂存峰值:仅契约/统计构建维护
     }
     state.publish(std::move(block));
-  }
-
-  if (zero_template_dev != nullptr) {
-    // 零块 D2D 为分配器同步拷贝:模板最后一次读取已完成,可安全释放。
-    zero_template_allocator->deallocate(zero_template_dev);
-    memory::MemoryManager::instance().note_external_device_usage(
-        options.device_id, kZeroTemplateLedgerKey, 0);
   }
 
   if (state.held_count() != state.initial_block_count()) {

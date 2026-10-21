@@ -30,15 +30,21 @@ namespace compqsim {
 // 显式编码结果:persist 系列的唯一输入。载荷来源(设备侧)保证存活至
 // persist 的最后一次读取完成;同一执行槽位至多一个未消费的临时编码
 // 结果(接口约束 —— persist 消费后来源方可复用)。
+//
+// 编码结果生命周期(二类终态):
+//   零证书结果(meta.is_zero == true、length == 0):产出即终态 —— 无
+//   persist 义务、无在途异步状态、不分配;上下文在产出时即标记消费,
+//   对其调用 persist 系列按陈旧结果拒绝(防御误用)。载荷来源槽位可
+//   立即复用。
+//   编码结果(is_zero == false):必须 persist 恰一次(Host/Device/异步
+//   任一落点),persist 提交后载荷完成由 poll_persists/synchronize 收口
+//   —— 既有契约。
 struct EncodedResult {
   compression::BlockMeta meta;     // 实际元数据(最终 codec 与 payload_len)
   std::uint64_t length = 0;        // 实际编码长度(== meta.payload_len)
   std::uint64_t token = 0;         // 消费身份(上下文校验;防陈旧结果 persist)
   std::uint64_t ws_rank = 0;       // 载荷来源:工作集槽位(Raw/回退)
   bool from_encoded_io = false;    // 载荷来源:设备编码缓冲(hipSZ 成功路径)
-  // 载荷来源:全零块模板设备缓冲(守护判零的快路径;与逐块压缩输出逐
-  // 字节相同 —— 同一 kernel/几何/全零输入的确定性契约)。
-  bool from_zero_template = false;
 };
 
 // ④异步编码推进单元(操作内部状态;无通用 Future):守护结果就绪 →
@@ -76,6 +82,10 @@ class ExecutionContext {
                                    const void* device_payload, std::uint64_t len) = 0;
   // 设备解码:槽位 rank 的载荷 → 工作集(Raw:no-op)。
   virtual void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) = 0;
+  // 零证书输入的物化:把槽位 rank 的块区域(2^block_qubits 振幅)清为
+  // 全 +0.0。与解码零编码载荷逐位一致(适配契约:解码前 memset 0,
+  // rate-0 块不写入);替代上传+解码,不产生任何搬运字节。
+  virtual void zero_workspace_slot(std::uint64_t rank, std::uint32_t block_qubits) = 0;
   // 按原序提交整段门到工作集(先完成整段参数校验再提交任何 kernel)。
   virtual void apply_gates_ws(const PreparedGate* gates, std::size_t count,
                               std::uint32_t ws_qubits) = 0;

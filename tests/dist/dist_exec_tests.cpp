@@ -501,7 +501,10 @@ TEST_CASE("stats is cached: root alone reading does not hang", "[dist][stats]") 
     const auto& stats = result.stats();
 #if COMPQSIM_PROFILING
     CHECK(stats.groups == expected_groups_total(circuit, options));
-    CHECK(stats.blocks_encoded == stats.blocks_materialized);
+    // 输出守恒(零跳过语义):执行组的实际编码 + 守护零证书 == 物化输入;
+    // 整组跳过的组两端均为 0。
+    CHECK(stats.blocks_encoded + stats.blocks_zero_from_guard ==
+          stats.blocks_materialized);
 #else
     CHECK(!stats.performance_collected);
 #endif

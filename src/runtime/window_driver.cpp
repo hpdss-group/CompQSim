@@ -233,6 +233,17 @@ void trace_exec(std::size_t stage_index, std::uint64_t group, int rank) {
   }
 }
 
+// 零跳过事件:组以零证书快速路径完成(EXEC 仍照发 —— 组由该 rank 完成,
+// exactly-once 语义不变;ZSKIP 供测试/诊断证明快速路径确实被取用)。
+void trace_zskip(std::size_t stage_index, std::uint64_t group, int rank) {
+  char buf[96];
+  const int n = std::snprintf(buf, sizeof buf, "ZSKIP stage=%zu group=%llu rank=%d\n",
+                              stage_index, static_cast<unsigned long long>(group), rank);
+  if (n > 0) {
+    trace_line(buf, static_cast<std::size_t>(n));
+  }
+}
+
 void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t admitted) {
   char buf[112];
   const int n = std::snprintf(buf, sizeof buf,
@@ -284,6 +295,39 @@ std::vector<compression::CompressedBlock> compute_window_groups(
       }
       group_inputs[static_cast<std::size_t>(r)] = src;
     }
+    // 全零输入组快速路径:组内全部输入持零证书 → 线性映射把零映到零,
+    // 与程序无关(阶段效果 Gate/Scale/Skip 均为线性齐次)—— 上传/解码/
+    // 门计算/编码/持久化整体跳过,直接构造 bpg 个 Zero 输出块,仍走正常
+    // 发布/撤销协议与身份语义。证书按当前组判定、随发布更新:后续阶段
+    // 零块与非零伙伴重新同组时自然回到常规路径(无永久免算标记)。
+    bool all_zero = true;
+    for (const compression::CompressedBlock* src : group_inputs) {
+      if (!src->meta.is_zero) {
+        all_zero = false;
+        break;
+      }
+    }
+    if (all_zero) {
+      const compression::CodecParams requested = compression::make_requested_params(
+          options.codec, options.abs_error_bound);
+      const std::uint32_t block_amps =
+          static_cast<std::uint32_t>(std::uint64_t{1} << it.layout().block_qubits);
+      for (std::uint64_t r = 0; r < bpg; ++r) {
+        outputs.push_back(compression::make_zero_block(it.block_id(g, r), options.codec,
+                                                       requested, block_amps));
+      }
+      trace_exec(stage_index, g, me);  // 组由本 rank 完成(exactly-once 不变)
+      trace_zskip(stage_index, g, me);
+      if (prefetch_op != nullptr) {
+        prefetch_op->poll();  // 跳过分支仍推进预取传输(不饿死下一窗口)
+      }
+      if constexpr (kProfiling) {
+        stats.groups++;  // 逻辑组数(含零跳过组)
+        stats.groups_zero_skipped++;
+        stats.blocks_zero_from_skip += bpg;
+      }
+      continue;
+    }
     GroupOperation op(stage, prep, it, g, options, context, std::move(group_inputs),
                       std::move(device_outputs));
     while (!op.advance()) {
@@ -307,13 +351,25 @@ std::vector<compression::CompressedBlock> compute_window_groups(
   return outputs;
 }
 
-// executor 发布:容量/raw 长度为保留的轻量本地守卫(单比较);新旧载荷
-// 共存峰值仅契约/统计构建维护(正式构建不执行 pending 累计)。
+// executor 发布:容量/raw 长度为保留的轻量本地守卫(单比较);零证书块
+// 无载荷,守卫只验证证书不变量。新旧载荷共存峰值仅契约/统计构建维护
+//(正式构建不执行 pending 累计)。
 void publish_outputs(CompressedState& state, const Options& options,
                      std::vector<compression::CompressedBlock> outputs,
                      std::uint64_t block_bytes, std::uint64_t capacity_bound) {
   [[maybe_unused]] std::uint64_t pending_bytes = 0;
   for (auto& block : outputs) {
+    if (block.meta.is_zero) {
+      if constexpr (kContractChecks) {
+        if (!compression::zero_certificate_consistent(block.meta) ||
+            !block.payload.null()) {
+          throw_protocol("zero-certificated output block " + std::to_string(block.id) +
+                         " carries a payload");
+        }
+      }
+      state.publish(std::move(block));  // 发布:替换或安装当前记录
+      continue;
+    }
     if (block.meta.payload_len > capacity_bound) {
       throw_protocol("output block " + std::to_string(block.id) +
                      " payload exceeds capacity bound");

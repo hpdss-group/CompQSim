@@ -318,9 +318,6 @@ class HipExecutionContext : public ExecutionContext {
       static_cast<void>(hipFree(encoded_io_));
     }
 #if COMPQSIM_HIPSZ
-    if (zero_tmpl_dev_ != nullptr) {
-      static_cast<void>(hipFree(zero_tmpl_dev_));
-    }
 #endif
     if (stream_ != nullptr) {
       static_cast<void>(hipStreamDestroy(stream_));
@@ -392,6 +389,17 @@ class HipExecutionContext : public ExecutionContext {
               "hipMemcpyAsync(D2D upload)");
     if constexpr (kProfiling) {
       stats_.bytes_h2d += len;  // 设备内搬运计入上传口径(来源为持久载荷)
+      host_submit_ms += submit_span_ms(t0);
+    }
+  }
+
+  void zero_workspace_slot(std::uint64_t rank, std::uint32_t block_qubits) override {
+    [[maybe_unused]] const auto t0 = profile_now();
+    ensure_device_window();
+    const std::uint64_t bytes = (std::uint64_t{1} << block_qubits) * 16;
+    hip_check(hipMemsetAsync(slot_ptr(rank), 0, bytes, stream_),
+              "hipMemsetAsync(zero slot)");
+    if constexpr (kProfiling) {
       host_submit_ms += submit_span_ms(t0);
     }
   }
@@ -554,14 +562,16 @@ class HipExecutionContext : public ExecutionContext {
       }
       if (guard.max_abs == 0.0) {
         // 全零块快路径:逐块压缩需读满整块才能确认无有效数据(稀疏族
-        // 大规模的主导成本);模板与逐块输出逐字节相同,直接产出。
-        ensure_zero_template(state.block_qubits, req->error_bound, state.requested);
-        out.meta = zero_tmpl_meta_;
-        out.length = zero_tmpl_len_;
+        // 大规模的主导成本)。零证书结果:产出即终态,无载荷字节、无
+        // persist 义务、无在途异步状态 —— 即产出即消费,来源槽位可复用。
+        out.meta = compression::make_zero_meta(
+            compression::kCodecHipSZ, state.requested,
+            static_cast<std::uint32_t>(std::uint64_t{1} << state.block_qubits));
+        out.length = 0;
         out.ws_rank = state.ws_rank;
         out.from_encoded_io = false;
-        out.from_zero_template = true;
         out.token = state.token;
+        result_consumed_ = true;
         state.phase = AsyncEncode::Phase::kRawReady;  // 终态复用(已消费)
         if constexpr (kProfiling) {
           stats_.encode_calls_hipsz++;
@@ -608,7 +618,6 @@ class HipExecutionContext : public ExecutionContext {
       out.length = cmp_size;
       out.ws_rank = state.ws_rank;
       out.from_encoded_io = true;
-      out.from_zero_template = false;
       out.token = state.token;
       state.phase = AsyncEncode::Phase::kRawReady;  // 终态复用(已消费)
       if constexpr (kProfiling) {
@@ -628,7 +637,6 @@ class HipExecutionContext : public ExecutionContext {
       out.length = out.meta.payload_len;
       out.ws_rank = state.ws_rank;
       out.from_encoded_io = false;
-      out.from_zero_template = false;
       out.token = state.token;
       return true;
     }
@@ -649,14 +657,9 @@ class HipExecutionContext : public ExecutionContext {
       throw std::invalid_argument("compqsim: persist capacity " + std::to_string(cap) +
                                   " < encoded length " + std::to_string(result.length));
     }
-    const void* src = nullptr;
-    if (result.from_zero_template) {
-      src = zero_tmpl_dev_;  // 全零块模板(只读;与逐块压缩输出逐字节相同)
-    } else if (result.from_encoded_io) {
-      src = encoded_io_;  // 设备编码缓冲(来源存活至本次读取完成)
-    } else {
-      src = slot_ptr(result.ws_rank);  // 工作集槽位(raw 回退/恒等)
-    }
+    const void* src = result.from_encoded_io
+                          ? encoded_io_  // 设备编码缓冲(来源存活至本次读取完成)
+                          : slot_ptr(result.ws_rank);  // 工作集槽位(raw 回退/恒等)
     staging_->download_async(dst, result.length, src);
     result_consumed_ = true;  // 临时编码结果自此消费,来源可复用
     if constexpr (kProfiling) {
@@ -677,10 +680,9 @@ class HipExecutionContext : public ExecutionContext {
                                   std::to_string(cap) + " < encoded length " +
                                   std::to_string(result.length));
     }
-    const void* src = result.from_zero_template
-                          ? static_cast<const void*>(zero_tmpl_dev_)
-                          : (result.from_encoded_io ? static_cast<const void*>(encoded_io_)
-                                                    : slot_ptr(result.ws_rank));
+    const void* src = result.from_encoded_io
+                          ? static_cast<const void*>(encoded_io_)
+                          : slot_ptr(result.ws_rank);
     hip_check(hipMemcpyAsync(device_dst, src, result.length, hipMemcpyDeviceToDevice,
                              stream_),
               "hipMemcpyAsync(D2D persist)");
@@ -702,10 +704,9 @@ class HipExecutionContext : public ExecutionContext {
                                   std::to_string(cap) + " < encoded length " +
                                   std::to_string(result.length));
     }
-    const void* src = result.from_zero_template
-                          ? static_cast<const void*>(zero_tmpl_dev_)
-                          : (result.from_encoded_io ? static_cast<const void*>(encoded_io_)
-                                                    : slot_ptr(result.ws_rank));
+    const void* src = result.from_encoded_io
+                          ? static_cast<const void*>(encoded_io_)
+                          : slot_ptr(result.ws_rank);
     pending_downloads_.push_back(staging_->download_submit(dst, result.length, src));
     result_consumed_ = true;  // 来源的最后一次读取已提交,临时结果消费
     if constexpr (kProfiling) {
@@ -764,71 +765,6 @@ class HipExecutionContext : public ExecutionContext {
     return ++result_token_;
   }
 
-#if COMPQSIM_HIPSZ
-  // 全零块模板:一次性同步构建(零源 → compress → 长度 → 拷出)。
-  // 流序安全:模板构建对 encoded_io_ 的写入排在先前在途 persist 读取
-  // 之后(in-order 流);构建完成后模板独立于 encoded_io_。
-  void ensure_zero_template(std::uint32_t b, double error_bound,
-                            const compression::CodecParams& requested) {
-    if (zero_tmpl_ready_ && zero_tmpl_b_ == b && zero_tmpl_eb_ == error_bound) {
-      return;
-    }
-    ensure_device_window();
-    ensure_encoded_io(
-        compression::max_encoded_bytes(compression::kCodecHipSZ, b));
-    if (!codec_scratch_) {
-      codec_scratch_ = std::make_unique<backend::hip::HipSZCodecScratch>();
-      report_ledger();
-    }
-    const std::uint64_t block_bytes = (std::uint64_t{1} << b) * 16;
-    const std::size_t nb_ele = static_cast<std::size_t>(std::uint64_t{1} << b) * 2;
-    void* zero_src = nullptr;
-    hip_check(hipMalloc(&zero_src, block_bytes), "hipMalloc(zero template src)");
-    hip_check(hipMemsetAsync(zero_src, 0, block_bytes, stream_),
-              "hipMemsetAsync(zero template src)");
-    backend::hip::hipsz_compress_async(zero_src,
-                                       static_cast<unsigned char*>(encoded_io_), nb_ele,
-                                       error_bound, stream_, *codec_scratch_);
-    hip_check(hipEventSynchronize(codec_scratch_->len_done),
-              "hipEventSynchronize(zero template)");
-    std::size_t cmp_size = 0;
-    while (!backend::hip::poll_compress(&cmp_size, stream_, *codec_scratch_, nb_ele)) {
-    }
-    if (static_cast<std::uint64_t>(cmp_size) >= block_bytes) {
-      // 膨胀回退(理论不可达,保守保留):Raw 全零模板 = 零字节块。
-      zero_tmpl_meta_.codec = compression::kCodecRaw;
-      zero_tmpl_len_ = static_cast<std::size_t>(block_bytes);
-      zero_tmpl_meta_.params = compression::RawParams{};
-    } else {
-      zero_tmpl_meta_.codec = compression::kCodecHipSZ;
-      zero_tmpl_len_ = cmp_size;
-      zero_tmpl_meta_.params = requested;  // 与常规编码路径同参数(逐字节一致)
-    }
-    zero_tmpl_meta_.format_version = compression::kFormatVersion;
-    zero_tmpl_meta_.amplitude_count = static_cast<std::uint32_t>(std::uint64_t{1} << b);
-    zero_tmpl_meta_.payload_len = static_cast<std::uint32_t>(zero_tmpl_len_);
-    if (zero_tmpl_dev_ != nullptr) {
-      hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize(zero tmpl grow)");
-      static_cast<void>(hipFree(zero_tmpl_dev_));
-      zero_tmpl_dev_ = nullptr;
-    }
-    hip_check(hipMalloc(&zero_tmpl_dev_, zero_tmpl_len_), "hipMalloc(zero template)");
-    if (zero_tmpl_meta_.codec == compression::kCodecHipSZ) {
-      hip_check(hipMemcpyAsync(zero_tmpl_dev_, encoded_io_, zero_tmpl_len_,
-                               hipMemcpyDeviceToDevice, stream_),
-                "hipMemcpyAsync(zero template)");
-    } else {
-      hip_check(hipMemsetAsync(zero_tmpl_dev_, 0, zero_tmpl_len_, stream_),
-                "hipMemsetAsync(zero template raw)");
-    }
-    hip_check(hipFree(zero_src), "hipFree(zero template src)");
-    hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize(zero template)");
-    zero_tmpl_ready_ = true;
-    zero_tmpl_b_ = b;
-    zero_tmpl_eb_ = error_bound;
-    report_ledger();
-  }
-#endif
 
   void ensure_encoded_io(std::uint64_t bytes) {
     if (encoded_capacity_ >= bytes) {
@@ -855,9 +791,6 @@ class HipExecutionContext : public ExecutionContext {
     }
     if (codec_scratch_) {
       device_bytes += codec_scratch_->bytes();
-    }
-    if (zero_tmpl_dev_ != nullptr) {
-      device_bytes += zero_tmpl_len_;
     }
 #endif
     memory::MemoryManager::instance().note_external_device_usage(
@@ -901,12 +834,6 @@ class HipExecutionContext : public ExecutionContext {
   std::unique_ptr<backend::hip::HipSZCodecScratch> codec_scratch_;
   // 全零块编码模板(按 (b, eb) 键;首次判零时惰性同步构建,此后只读):
   // 元数据 + 模板长度 + 设备模板缓冲。与逐块压缩输出逐字节相同。
-  bool zero_tmpl_ready_ = false;
-  std::uint32_t zero_tmpl_b_ = 0;
-  double zero_tmpl_eb_ = 0.0;
-  std::size_t zero_tmpl_len_ = 0;
-  compression::BlockMeta zero_tmpl_meta_{};
-  void* zero_tmpl_dev_ = nullptr;
 #endif
   hipStream_t stream_ = nullptr;
   void* workspace_ = nullptr;

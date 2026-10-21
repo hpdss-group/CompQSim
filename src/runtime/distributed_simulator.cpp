@@ -56,7 +56,7 @@ namespace {
 // 归约后 RunStats 不再保留"每 rank"视图;各 rank 峰值细分与同一时刻的
 // 全局峰值需要对齐采样,属诊断接口后续项,不得以 sum 冒充。
 [[maybe_unused]] void reduce_global_stats(RunStats& stats) {
-  std::uint64_t sums[18] = {stats.groups,
+  std::uint64_t sums[23] = {stats.groups,
                             stats.blocks_materialized,
                             stats.blocks_encoded,
                             stats.encode_calls_raw,
@@ -73,8 +73,13 @@ namespace {
                             stats.oom_events,
                             stats.oom_recovered,
                             stats.oom_spilled,
-                            stats.device_reuse_hits};
-  communication::allreduce_sum_u64_span(sums, 18);
+                            stats.device_reuse_hits,
+                            stats.blocks_decoded,
+                            stats.groups_zero_skipped,
+                            stats.blocks_zero_from_skip,
+                            stats.blocks_zero_from_guard,
+                            stats.zero_input_memsets};
+  communication::allreduce_sum_u64_span(sums, 23);
   stats.groups = sums[0];
   stats.blocks_materialized = sums[1];
   stats.blocks_encoded = sums[2];
@@ -93,6 +98,11 @@ namespace {
   stats.oom_recovered = sums[15];
   stats.oom_spilled = sums[16];
   stats.device_reuse_hits = sums[17];
+  stats.blocks_decoded = sums[18];
+  stats.groups_zero_skipped = sums[19];
+  stats.blocks_zero_from_skip = sums[20];
+  stats.blocks_zero_from_guard = sums[21];
+  stats.zero_input_memsets = sums[22];
   std::uint64_t max_u64[3] = {stats.stages, stats.host_peak_transient_bytes,
                               stats.device_pool_peak_bytes};
   communication::allreduce_max_u64_span(max_u64, 3);

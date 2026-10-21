@@ -26,12 +26,23 @@ class CompressedState;  // src/state/(仅内部构造入口需要)
 struct RunStats {
   // 计数
   std::uint64_t stages = 0;
-  std::uint64_t groups = 0;
-  std::uint64_t blocks_materialized = 0;  // 解码进工作集的块次
-  std::uint64_t blocks_encoded = 0;       // 编码写回的块次
+  std::uint64_t groups = 0;  // 逻辑组数:计划覆盖的全部组(含零跳过组)
+  // 物化口径:写入稠密工作集的输入块次。零证书输入经 memset 物化(无
+  // 上传/解码)仍计入 —— 物化发生了,只是省去搬运与 codec 解码;整组
+  // 零跳过的组不物化任何输入,不计入。
+  std::uint64_t blocks_materialized = 0;
+  std::uint64_t blocks_decoded = 0;  // 实际 codec 解码调用块次(零输入 memset 不计)
+  std::uint64_t blocks_encoded = 0;  // 编码写回的块次(零证书输出无载荷,不计)
   std::uint64_t encode_calls_raw = 0;
   std::uint64_t encode_calls_hipsz = 0;
-  std::uint64_t raw_fallbacks = 0;        // hipSZ 越支持域/更大而落 Raw 的块次
+  std::uint64_t raw_fallbacks = 0;  // hipSZ 越支持域/更大而落 Raw 的块次
+  // 零跳过计量(逻辑/物理分离):整组跳过的组数及其输出块数;编码守护
+  //(max_abs==0)产生的零证书输出块数;混合组中经 memset 物化的零输入
+  // 块次(省去上传/解码,物化仍计入 blocks_materialized)。
+  std::uint64_t groups_zero_skipped = 0;
+  std::uint64_t blocks_zero_from_skip = 0;
+  std::uint64_t blocks_zero_from_guard = 0;
+  std::uint64_t zero_input_memsets = 0;
   // 字节
   std::uint64_t bytes_h2d = 0;
   std::uint64_t bytes_d2h = 0;

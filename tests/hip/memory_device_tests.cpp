@@ -318,11 +318,12 @@ TEST_CASE("failed run cleans up; old result survives; next run works", "[memory]
 
   compqsim::Options doomed = options;
   doomed.window_host_budget_mb = 1;  // 单组足印 > 1 MiB → w==0 协调拒绝
-  // b=3:块 128B;足印远小于 1MiB —— 加大块:b=14 单块 256KiB,
-  // 单组(2 组块)接收+输出 > 1 MiB。
-  doomed.block_qubits = 14;
-  doomed.group_qubits = 15;
-  const compqsim::Circuit wide = mixed_circuit(16);
+  // 零证书使发送侧足印如实归零(零块无载荷字节);拒绝阈值改由
+  // executor 侧上界项主导:b=15 单块 512KiB,单组(bpg=2)接收+输出
+  // 上界 ≈ 2 MiB > 1 MiB —— 与零结构无关地触发 w==0。
+  doomed.block_qubits = 15;
+  doomed.group_qubits = 16;
+  const compqsim::Circuit wide = mixed_circuit(18);
   REQUIRE_THROWS_AS(compqsim::simulate(wide, doomed), std::invalid_argument);
 
   // 旧 Result 完好,账本无残留集合(失败运行的 state 已析构)。

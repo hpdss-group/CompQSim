@@ -523,7 +523,8 @@ if(COMPQSIM_WITH_TESTS)
         tests/hip/memory_device_tests.cpp
         tests/hip/runtime_raw_tests.cpp
         tests/hip/simulate_corpus_hip.cpp
-        tests/hip/simulate_public_tests.cpp)
+        tests/hip/simulate_public_tests.cpp
+        tests/hip/zero_skip_runtime_tests.cpp)
       if(COMPQSIM_WITH_HIPSZ)
         list(APPEND COMPQSIM_RUNTIME_TEST_SOURCES tests/hip/hipsz_runtime_tests.cpp)
       endif()

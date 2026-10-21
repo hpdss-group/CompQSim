@@ -48,12 +48,21 @@ GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
 
 void GroupOperation::submit_inputs() {
   // 上传/解码按流序提交(设备驻留输入走 D2D;Host 输入经 staging,源
-  // 字节在提交时即拷入 pinned,输入租约此后可释放)。
+  // 字节在提交时即拷入 pinned,输入租约此后可释放)。零证书输入不经
+  // 上传/解码:槽位 memset 全 +0.0(与解码零编码载荷逐位一致)。
+  const std::uint32_t block_qubits = it_->layout().block_qubits;
   ids_.resize(inputs_.size());
   auto& manager = memory::MemoryManager::instance();
   for (std::size_t r = 0; r < inputs_.size(); ++r) {
     const compression::CompressedBlock& block = *inputs_[r];
     ids_[r] = block.id;
+    if (block.meta.is_zero) {
+      context_->zero_workspace_slot(static_cast<std::uint64_t>(r), block_qubits);
+      if constexpr (kProfiling) {
+        context_->stats().zero_input_memsets++;
+      }
+      continue;
+    }
     if (block.payload.tier == MemoryTier::kDevice) {
       context_->upload_block_device(static_cast<std::uint64_t>(r), block.meta,
                                     manager.device_read(block.payload),
@@ -64,6 +73,9 @@ void GroupOperation::submit_inputs() {
                              block.meta.payload_len);
     }
     context_->decode_block(static_cast<std::uint64_t>(r), block.meta);
+    if constexpr (kProfiling) {
+      context_->stats().blocks_decoded++;
+    }
   }
 }
 
@@ -90,6 +102,19 @@ bool GroupOperation::advance_pipeline() {
       break;  // 守护/长度未就绪:留待下次推进(不阻塞)
     }
     encode_in_flight_ = false;
+    if (encoded.meta.is_zero) {
+      // 零证书输出(编码守护 max_abs==0):结果已终态消费,无 persist
+      // 义务 —— 直接构造 Zero 块,不分配、不搬运。
+      compression::CompressedBlock block = compression::make_zero_block(
+          ids_[static_cast<std::size_t>(encode_cursor_)], encoded.meta.codec,
+          encoded.meta.params, encoded.meta.amplitude_count);
+      if constexpr (kProfiling) {
+        context_->stats().blocks_zero_from_guard++;
+      }
+      outputs_.push_back(std::move(block));
+      ++encode_cursor_;
+      continue;
+    }
     if (encoded.meta.payload_len != encoded.length) {
       throw_invalid("encode: metadata length mismatch");
     }

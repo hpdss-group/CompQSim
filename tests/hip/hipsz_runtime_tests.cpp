@@ -185,21 +185,23 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
   auto& context = run.context;
   REQUIRE(state.storage_statistics().block_count == (std::uint64_t{1} << 4));
 
-  // 用查询上下文解出块 3 的字节(与结果查询同一路径)。
+  // 用查询上下文解出块 0 的字节(与结果查询同一路径)。选块 0:它是
+  // 该电路唯一保证非零的块(其余块为零证书,无载荷可解)。
   const compqsim::StateLayout& layout = state.layout();
-  const compqsim::compression::CompressedBlock& block3 = state.read_held(3);
-  REQUIRE(block3.meta.codec == compqsim::compression::kCodecHipSZ);
+  const compqsim::compression::CompressedBlock& block0 = state.read_held(0);
+  REQUIRE(block0.meta.codec == compqsim::compression::kCodecHipSZ);
+  REQUIRE(!block0.meta.is_zero);
   auto query_ctx = compqsim::create_query_context(options, layout);
-  query_ctx->upload_block(0, block3.meta, state.host_materialize(3),
-                          block3.meta.payload_len);
-  query_ctx->decode_block(0, block3.meta);
+  query_ctx->upload_block(0, block0.meta, state.host_materialize(0),
+                          block0.meta.payload_len);
+  query_ctx->decode_block(0, block0.meta);
   std::vector<std::byte> decoded(static_cast<std::size_t>(layout.block_bytes()));
   query_ctx->read_workspace(decoded.data(), layout.block_bytes());
   query_ctx->synchronize();
 
-  // 手工把块 3 改写为 Raw(其载荷即上面解出的字节)。
+  // 手工把块 0 改写为 Raw(其载荷即上面解出的字节)。
   compqsim::compression::CompressedBlock raw_block;
-  raw_block.id = 3;
+  raw_block.id = 0;
   raw_block.meta.codec = compqsim::compression::kCodecRaw;
   raw_block.meta.format_version = compqsim::compression::kFormatVersion;
   raw_block.meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
@@ -212,7 +214,7 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
               decoded.data(), decoded.size());
   state.publish(std::move(raw_block));
 
-  // 混合状态查询:块 3 走 Raw 路径,其余走 hipSZ;与参考态在误差预算内。
+  // 混合状态查询:块 0 走 Raw 路径,其余走 hipSZ;与参考态在误差预算内。
   compqsim::StageDistribution final_dist =
       compqsim::StageDistribution::initial(state.layout(), 1);
   auto result = compqsim::make_simulation_result(std::move(state), std::move(final_dist),

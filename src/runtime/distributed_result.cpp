@@ -84,10 +84,14 @@ void verify_query_consistent(const char* tag, std::uint64_t run_id,
 
 // 解码单个块为稠密振幅(按块自身元数据分派;不依赖全局 Options)。
 // hipSZ 块经查询上下文设备解码(延迟创建,结果自有,绝不借用已销毁
-// Runtime 的缓冲或流)。
+// Runtime 的缓冲或流)。零证书块直接产生全 +0.0:无载荷可解码,与
+// 执行侧 memset 物化同一位型。
 std::vector<Amplitude> decode_block(const compression::CompressedBlock& block,
                                     const StateLayout& layout, const Options& options,
                                     std::unique_ptr<ExecutionContext>& query_context) {
+  if (block.meta.is_zero) {
+    return std::vector<Amplitude>(block.meta.amplitude_count, Amplitude(0.0, 0.0));
+  }
   if (block.meta.codec == compression::kCodecRaw) {
     std::vector<Amplitude> amps(block.meta.amplitude_count, Amplitude(0.0, 0.0));
     const std::uint64_t bytes =
@@ -317,6 +321,9 @@ double SimulationResult::norm() {
     // 流式:只遍历本 rank 当前持有的块(每块全局恰被一个持有者归约 ——
     // 发布/撤销不变量保证;不经单块缓存)。
     impl_->state.for_each_held([&](BlockId, const compression::CompressedBlock& block) {
+      if (block.meta.is_zero) {
+        return;  // 零证书块:贡献恰为 0(加 0.0 不改变部分和),不解码
+      }
       for (const Amplitude amp : decode_block(block, layout, impl_->options,
                                              impl_->query_context)) {
         partial += std::norm(amp);
@@ -361,6 +368,9 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
     // 流式:只遍历本 rank 当前持有的块(每块全局恰一次)。块内低位变化、
     // 高位恒定:块基址贡献固定符号因子(mask & base 天然只剩高位)。
     impl_->state.for_each_held([&](BlockId id, const compression::CompressedBlock& blk) {
+      if (blk.meta.is_zero) {
+        return;  // 零证书块:贡献恰为 0,不解码
+      }
       const std::uint64_t base = id << b;
       const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
       const double block_sign = high_parity_odd ? -1.0 : 1.0;

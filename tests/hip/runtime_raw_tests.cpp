@@ -60,10 +60,26 @@ std::vector<C> state_to_vector(const compqsim::CompressedState& state) {
   for (compqsim::BlockId id = 0; id < layout.num_blocks(); ++id) {
     const auto& block = state.read_held(id);
     REQUIRE(block.meta.codec == "raw");
+    if (block.meta.is_zero) {
+      continue;  // 零证书块:振幅即全 +0.0(out 已零初始化)
+    }
     std::memcpy(out.data() + id * layout.block_amplitudes(),
                 state.host_materialize(id), layout.block_bytes());
   }
   return out;
+}
+
+// 逐块逐位一致:零证书块无载荷,两侧同持证书即一致;普通块比对载荷。
+bool blocks_bitwise_equal(const compqsim::CompressedState& a,
+                          const compqsim::CompressedState& b, compqsim::BlockId id) {
+  const auto& x = a.read_held(id);
+  const auto& y = b.read_held(id);
+  if (x.meta.is_zero || y.meta.is_zero) {
+    return x.meta.is_zero && y.meta.is_zero;
+  }
+  return x.meta.payload_len == y.meta.payload_len &&
+         std::memcmp(a.host_materialize(id), b.host_materialize(id),
+                     x.meta.payload_len) == 0;
 }
 
 std::vector<C> run_reference(const Circuit& circuit) {
@@ -126,17 +142,31 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
     compqsim::BlockGroupIterator it(p.layout, st.inner);
     expect_groups += it.group_count();
   }
-  CHECK(stats.groups == expect_groups);
-  CHECK(stats.blocks_materialized >= p.layout.num_blocks());
-  CHECK(stats.blocks_encoded >= p.layout.num_blocks());  // 至少初始化编码轮
+  CHECK(stats.groups == expect_groups);  // 逻辑组数(含零跳过组)
+  // 输入槽位守恒:每段每块恰被一个组消费(物化或整组零跳过)。
+  CHECK(stats.blocks_materialized + stats.blocks_zero_from_skip ==
+        p.stages.size() * p.layout.num_blocks());
+  // 输出守恒:执行组的输出 = 实际编码 + 编码守护零证书;raw 请求无守护,
+  // 零证书只能来自整组跳过。
+  CHECK(stats.blocks_encoded + stats.blocks_zero_from_guard == stats.blocks_materialized);
   CHECK(stats.encode_calls_raw == stats.blocks_encoded);  // raw codec 恒等
-  CHECK(stats.bytes_h2d >= p.layout.num_blocks() * p.layout.block_bytes());
   CHECK(stats.bytes_h2d % p.layout.block_bytes() == 0);
   CHECK(stats.device_resident_bytes > 0);
 #endif
 
-  // 存储统计:raw 恰为全态字节。
-  CHECK(run.state.storage_statistics().payload_bytes == (std::uint64_t{1} << 5) * 16);
+  // 存储统计:raw 非零块恰为块字节;零证书块无载荷(数量守恒)。
+  {
+    std::uint64_t zero_blocks = 0;
+    run.state.for_each_held(
+        [&](compqsim::BlockId, const compqsim::compression::CompressedBlock& b) {
+          if (b.meta.is_zero) {
+            ++zero_blocks;
+          }
+        });
+    const std::uint64_t block_bytes = run.state.layout().block_bytes();
+    CHECK(run.state.storage_statistics().payload_bytes + zero_blocks * block_bytes ==
+          run.state.layout().num_blocks() * block_bytes);
+  }
 }
 
 TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runtime][raw]") {
@@ -178,9 +208,7 @@ TEST_CASE("blocked raw execution is deterministic", "[runtime][raw]") {
   const BlockedRun a = run_blocked(circuit, options);
   const BlockedRun b = run_blocked(circuit, options);
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
-    CHECK(std::memcmp(a.state.host_materialize(id),
-                      b.state.host_materialize(id),
-                      a.state.read_held(id).meta.payload_len) == 0);
+    CHECK(blocks_bitwise_equal(a.state, b.state, id));
   }
 }
 
@@ -234,11 +262,7 @@ TEST_CASE("window admission path leaves outputs byte-identical", "[runtime][raw]
   const BlockedRun b = run_blocked(circuit, budgeted);
   REQUIRE(a.state.layout().num_blocks() == b.state.layout().num_blocks());
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
-    REQUIRE(a.state.read_held(id).meta.payload_len ==
-            b.state.read_held(id).meta.payload_len);
-    CHECK(std::memcmp(a.state.host_materialize(id),
-                      b.state.host_materialize(id),
-                      a.state.read_held(id).meta.payload_len) == 0);
+    CHECK(blocks_bitwise_equal(a.state, b.state, id));
   }
   const auto& rounds_a = a.context->stats().encode_round_error_bounds;
   const auto& rounds_b = b.context->stats().encode_round_error_bounds;
@@ -329,35 +353,29 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
       }(),
       std::invalid_argument);
   for (compqsim::BlockId id = 0; id < state.layout().num_blocks(); ++id) {
-    CHECK(std::memcmp(state.host_materialize(id),
-                      baseline.host_materialize(id),
-                      state.read_held(id).meta.payload_len) == 0);
+    CHECK(blocks_bitwise_equal(state, baseline, id));
   }
 }
 
 TEST_CASE("device spill respects host budget; persistent check rejects overflow",
           "[runtime][raw]") {
-  // ②语义:设备层先驻留,容量不足降级 Host(可完成路径);Host 预算
-  // 约束 Host 层占用 —— 16 MiB 状态、设备预算 8 MiB(够建上下文,容不下
-  // 全部块 → 部分降级)、Host 预算 1 MiB:降级块落在 Host 后被持久检查
-  // 拒绝(初始化本身不做预算检查;窗口期暂存由集体准入约束)。
-  const Circuit circuit = CircuitBuilder(20).h(0).cnot(0, 9).build();
+  // ②语义:设备层先驻留,容量不足降级 Host(可完成路径);Host 预算约束
+  // Host 层占用。零证书使 init 不再为零块分配载荷 —— init 期溢出前提
+  // 不再成立,溢出语义移至执行期发布路径:控制线扩散幅度到全部 256 块
+  //(每块 64KiB,共 16 MiB),设备预算 8 MiB → 发布降级 Host(计数
+  // device_spills),Host 预算 1 MiB → 持久检查拒绝(invalid_argument)。
+  CircuitBuilder builder(20);
+  builder.h(0);
+  for (std::uint32_t k = 12; k <= 19; ++k) {
+    builder.cnot(0, k);
+  }
+  const Circuit circuit = builder.build();
   Options options = make_options(12, 14);
   options.host_memory_budget_mb = 1;
   options.device_memory_budget_mb = 8;
 
-  const ExecutionPlan p = plan(circuit, options);
-  auto context = compqsim::create_execution_context(options, p);
-  compqsim::CompressedState state(p.layout, 0, 1);
-  initialize_state(state, options, *context);
+  REQUIRE_THROWS_AS(compqsim::simulate(circuit, options), std::invalid_argument);
   CHECK(compqsim::memory::MemoryManager::instance().device_spill_count() > 0);
-  REQUIRE_THROWS_AS(compqsim::check_host_budget(state, options, 0, 0),
-                    std::invalid_argument);
-  // 未进入执行:全部块保持 |0..0> 字节。
-  const std::vector<C> after = state_to_vector(state);
-  REQUIRE(after.size() == (std::size_t{1} << 20));
-  CHECK(after[0] == C(1.0, 0.0));
-  CHECK(after[1] == C(0.0, 0.0));
 }
 
 TEST_CASE("codec mismatch is rejected clearly", "[runtime][raw]") {

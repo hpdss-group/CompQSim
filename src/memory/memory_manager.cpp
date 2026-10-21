@@ -112,6 +112,14 @@ void MemoryManager::install_block(std::uint64_t set_id,
   if (set_it == sets_.end()) {
     throw_invalid("storage set " + std::to_string(set_id) + " does not exist");
   }
+  if constexpr (kContractChecks) {
+    // 零证书不变量:Zero 块不携带载荷(空句柄;payload_len == 0)。
+    if (!compression::zero_certificate_consistent(block.meta) ||
+        (block.meta.is_zero && !block.payload.null())) {
+      throw_invalid("install_block: block " + std::to_string(block.id) +
+                    " violates zero certificate invariant");
+    }
+  }
   Set& set = set_it->second;
   const BlockId id = block.id;
   const bool device_tier = block.payload.tier == MemoryTier::kDevice;
@@ -797,6 +805,12 @@ std::uint64_t MemoryManager::external_host_bytes() const {
 
 compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,
                                         const void* data, std::uint64_t len) {
+  if constexpr (kContractChecks) {
+    if (meta.is_zero) {
+      throw_invalid("make_block: zero-certificated blocks carry no payload "
+                    "(use compression::make_zero_block)");
+    }
+  }
   compression::CompressedBlock block;
   block.id = id;
   block.meta = meta;
@@ -808,6 +822,12 @@ compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta
 
 compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,
                                         std::byte fill, std::uint64_t len) {
+  if constexpr (kContractChecks) {
+    if (meta.is_zero) {
+      throw_invalid("make_block: zero-certificated blocks carry no payload "
+                    "(use compression::make_zero_block)");
+    }
+  }
   compression::CompressedBlock block;
   block.id = id;
   block.meta = meta;
@@ -818,6 +838,10 @@ compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta
 }
 
 const std::byte* block_payload_read(const compression::CompressedBlock& block) {
+  if (block.meta.is_zero) {
+    throw_invalid("block_payload_read: block " + std::to_string(block.id) +
+                  " is zero-certificated and carries no payload");
+  }
   return MemoryManager::instance().host_read(block.payload, block.meta.payload_len);
 }
 

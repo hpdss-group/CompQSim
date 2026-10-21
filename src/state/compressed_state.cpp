@@ -123,6 +123,10 @@ BlockId CompressedState::initial_block_id(std::uint64_t k) const {
 
 const std::byte* CompressedState::host_materialize(BlockId id) const {
   const compression::CompressedBlock& block = read_held(id);
+  if (block.meta.is_zero) {
+    throw_invalid("host_materialize: block " + std::to_string(id) +
+                  " is zero-certificated and carries no payload bytes");
+  }
   auto& manager = memory::MemoryManager::instance();
   if (block.payload.tier == MemoryTier::kDevice) {
     manager.demote_block(set_, id);

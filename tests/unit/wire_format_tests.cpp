@@ -64,26 +64,26 @@ TEST_CASE("codec registry round-trips and rejects unknown", "[wire]") {
 TEST_CASE("envelope sizes follow the codec parameter layout", "[wire]") {
   cf::BlockMeta raw;
   raw.codec = cf::kCodecRaw;
-  CHECK(comm::envelope_header_size(raw) == 19);
+  CHECK(comm::envelope_header_size(raw) == 20);
 
   cf::BlockMeta hipsz;
   hipsz.codec = cf::kCodecHipSZ;
-  CHECK(comm::envelope_header_size(hipsz) == 29);
+  CHECK(comm::envelope_header_size(hipsz) == 30);
   CHECK(comm::kMessageHeaderSize == 13);
 }
 
 TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]") {
-  // raw:13 + 19 + 2^4×16 = 13+19+256 = 288。
-  CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 19 + 256);
+  // raw:13 + 20 + 2^4×16 = 289(v2 信封含 is_zero 标志字节)。
+  CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 20 + 256);
   // hipSZ 编码上界经 codec 模块 API 取得(公式钉板由 state_tests 权威
-  // 承载);wire 层只手推自身公式:封套 13+29 与 raw 回退 max。
+  // 承载);wire 层只手推自身公式:封套 13+30 与 raw 回退 max。
   CHECK(comm::single_block_upper_bound("hipsz", 1) ==
-        13 + 29 + cf::max_encoded_bytes("hipsz", 1));
+        13 + 30 + cf::max_encoded_bytes("hipsz", 1));
   // b=16 时 raw(1 MiB)大于 hipSZ 上界 → 上界取 raw(回退路径)。
   CHECK(comm::single_block_upper_bound("hipsz", 16) ==
-        13 + 29 + (std::uint64_t{1} << 20));
+        13 + 30 + (std::uint64_t{1} << 20));
   // 消息上界 = max(B, 单块包上界)。
-  CHECK(comm::message_upper_bound(100, "raw", 4) == 288);
+  CHECK(comm::message_upper_bound(100, "raw", 4) == 13 + 20 + 256);
   CHECK(comm::message_upper_bound(4096, "raw", 4) == 4096);
 }
 
@@ -119,12 +119,75 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   CHECK(comm::encode_message(MessageType::kBlockBatch, {}).empty());
 }
 
+TEST_CASE("zero-certificated blocks travel as envelopes without payload bytes", "[wire]") {
+  // 混合消息:零证书块(raw + hipsz)与普通块同批。
+  std::vector<cf::CompressedBlock> blocks;
+  blocks.push_back(raw_block(0, std::byte{0xA}, 64));
+  blocks.push_back(cf::make_zero_block(1, cf::kCodecRaw, cf::RawParams{}, 4));
+  cf::HipSZParams params;
+  params.mode = 0;
+  params.error_bound = 1e-6;
+  params.component_layout = 0;
+  blocks.push_back(cf::make_zero_block(7, cf::kCodecHipSZ, params, 4));
+
+  const std::vector<std::byte> bytes =
+      comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
+  // 恰好:头 13 + raw 信封 20 + 64 载荷 + 零 raw 信封 20 + 零 hipsz 信封 30。
+  REQUIRE(bytes.size() == 13 + (20 + 64) + 20 + 30);
+  std::vector<cf::CompressedBlock> decoded = comm::decode_message(bytes.data(), bytes.size());
+
+  REQUIRE(decoded.size() == 3);
+  CHECK(!decoded[0].meta.is_zero);
+  CHECK(decoded[0].meta.payload_len == 64);
+
+  CHECK(decoded[1].meta.is_zero);
+  CHECK(decoded[1].meta.payload_len == 0);
+  CHECK(decoded[1].payload.null());  // 无池租约
+  CHECK(decoded[1].meta.amplitude_count == 4);
+
+  CHECK(decoded[2].meta.is_zero);
+  CHECK(decoded[2].payload.null());
+  const auto* hp = std::get_if<cf::HipSZParams>(&decoded[2].meta.params);
+  REQUIRE(hp != nullptr);
+  CHECK(hp->error_bound == 1e-6);  // 编码参数随证书传播(下游一致性)
+
+  // 零块不参与载荷读取:明确的误用错误,而非空指针解引用。
+  CHECK_THROWS_AS(mem::block_payload_read(decoded[1]), std::invalid_argument);
+
+#if COMPQSIM_CONTRACT_CHECKS
+  // 契约拒绝:零证书 + 非零 payload_len(信封 payload_len 低字节在
+  // 13+8+1+2+4=28,is_zero 在其后偏移 32)。
+  const std::vector<const cf::CompressedBlock*> zero_ptr{&blocks[1]};
+  std::vector<std::byte> bogus =
+      comm::encode_message(MessageType::kBlockBatch, zero_ptr);
+  REQUIRE(bogus.size() == 13 + 20);
+  bogus[28] = std::byte{4};  // payload_len = 4
+  CHECK_THROWS_AS(comm::decode_message(bogus.data(), bogus.size()), std::runtime_error);
+  // 契约拒绝:is_zero 标志字节非 0/1。
+  std::vector<std::byte> bad_flag =
+      comm::encode_message(MessageType::kBlockBatch, zero_ptr);
+  bad_flag[32] = std::byte{2};
+  CHECK_THROWS_AS(comm::decode_message(bad_flag.data(), bad_flag.size()),
+                  std::runtime_error);
+#endif
+
+  // 打包:零块按信封字节计入 K/B 阈值(20/30,无载荷)。
+  comm::PackingConfig cfg;
+  cfg.max_blocks_per_message = 8;
+  cfg.max_message_bytes = 13 + 30;  // 恰容一块零 hipsz
+  std::vector<cf::CompressedBlock> zeros;
+  zeros.push_back(cf::make_zero_block(0, cf::kCodecHipSZ, params, 4));
+  zeros.push_back(cf::make_zero_block(1, cf::kCodecHipSZ, params, 4));
+  std::vector<std::vector<std::byte>> packets = comm::pack_blocks(ptrs_of(zeros), cfg);
+  REQUIRE(packets.size() == 2);  // 第二块超 B 独立成批
+}
+
 TEST_CASE("malformed messages are rejected", "[wire]") {
   std::vector<cf::CompressedBlock> blocks;
   blocks.push_back(raw_block(3, std::byte{1}, 32));
   std::vector<std::byte> bytes =
       comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
-  REQUIRE(bytes.size() == 13 + 19 + 32);
+  REQUIRE(bytes.size() == 13 + 20 + 32);
 
   // 截断:Reader::need 为保留的轻量守卫(越界读防线),两构建都拒绝。
   CHECK_THROWS_AS(comm::decode_message(bytes.data(), bytes.size() - 1),
@@ -183,7 +246,7 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
 TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
   comm::PackingConfig cfg;
   cfg.max_blocks_per_message = 2;
-  cfg.max_message_bytes = 13 + 2 * (19 + 40);  // 恰容 2 块 40B 载荷
+  cfg.max_message_bytes = 13 + 2 * (20 + 40);  // 恰容 2 块 40B 载荷
 
   std::vector<cf::CompressedBlock> blocks;
   for (int i = 0; i < 5; ++i) {
@@ -209,20 +272,20 @@ TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
   // 各自成批(块序保持,不可跨越大块合并)。
   comm::PackingConfig tight;
   tight.max_blocks_per_message = 8;
-  tight.max_message_bytes = 13 + 19 + 48;  // 一块 ≤48B 可入批
+  tight.max_message_bytes = 13 + 20 + 48;  // 一块 ≤48B 可入批
   std::vector<cf::CompressedBlock> mixed;
   mixed.push_back(raw_block(0, std::byte{1}, 16));
   mixed.push_back(raw_block(1, std::byte{2}, 256));  // 13+19+256=288 > 80
   mixed.push_back(raw_block(2, std::byte{3}, 16));
   std::vector<std::vector<std::byte>> split = comm::pack_blocks(ptrs_of(mixed), tight);
   REQUIRE(split.size() == 3);
-  CHECK(split[0].size() == 13 + 19 + 16);
+  CHECK(split[0].size() == 13 + 20 + 16);
   CHECK(static_cast<std::uint8_t>(split[0][6]) ==
         static_cast<std::uint8_t>(MessageType::kBlockBatch));
-  CHECK(split[1].size() == 13 + 19 + 256);
+  CHECK(split[1].size() == 13 + 20 + 256);
   CHECK(static_cast<std::uint8_t>(split[1][6]) ==
         static_cast<std::uint8_t>(MessageType::kBlockSingle));
-  CHECK(split[2].size() == 13 + 19 + 16);
+  CHECK(split[2].size() == 13 + 20 + 16);
   CHECK(static_cast<std::uint8_t>(split[2][6]) ==
         static_cast<std::uint8_t>(MessageType::kBlockBatch));
 

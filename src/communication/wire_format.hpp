@@ -25,13 +25,16 @@ enum class MessageType : std::uint8_t {
 };
 
 constexpr std::uint32_t kWireMagic = 0x51534331;  // "CQS1"(小端读序)
-constexpr std::uint16_t kWireVersion = 1;
+// v2:块信封前缀追加 is_zero u8;零证书块只传信封(元数据 + 零标志),
+// 不传载荷字节 —— 接收方按证书重建 Zero 块,到达计数语义不变(每块
+// 仍是一条信封)。Raw/hipSZ 非零载荷布局未变(kFormatVersion 不动)。
+constexpr std::uint16_t kWireVersion = 2;
 
 // 消息头:固定 13 字节(magic u32, version u16, type u8, count u16, payload_len u32)。
 constexpr std::size_t kMessageHeaderSize = 13;
 // 块信封固定前缀:id u64, codec u8, format_version u16, amplitude_count u32,
-// payload_len u32(19 字节);codec 参数随 codec 追加(hipsz 再 +10)。
-constexpr std::size_t kEnvelopePrefixSize = 19;
+// payload_len u32, is_zero u8(20 字节);codec 参数随 codec 追加(hipsz 再 +10)。
+constexpr std::size_t kEnvelopePrefixSize = 20;
 
 // codec 注册表:线格式用 u8,进程内用字符串;两端必须一致。
 // 未知 codec(字符串或码)在此模块即抛错 —— 协议错误,不容忍转发。

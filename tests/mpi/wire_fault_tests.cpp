@@ -64,7 +64,7 @@ int main(int argc, char** argv) {
   const cf::CompressedBlock sample = sample_block(7);
   const std::vector<std::byte> good =
       comm::encode_message(comm::MessageType::kBlockBatch, {&sample});
-  if (good.size() != 13 + 19 + 64) {
+  if (good.size() != 13 + 20 + 64) {
     std::fprintf(stderr, "[rank %d] fault: unexpected sample size %zu\n", info.rank,
                  good.size());
     ok = false;

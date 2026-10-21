@@ -47,7 +47,24 @@ struct BlockMeta {
   std::uint32_t amplitude_count = 0;  // 2^b
   std::uint32_t payload_len = 0;
   CodecParams params = RawParams{};
+  // 零证书:is_zero=true 表示该块振幅严格为零,不携带编码载荷
+  //(payload_len == 0 且 payload 为空句柄)。证书只由可信来源产生
+  //(初始化零块、编码守护 max_abs==0、全零组快速路径输出)。
+  // is_zero=false 仅表示无证书,不保证数值非零 —— 允许保守漏判
+  //(如量化归零的近零块),后续版本可从 codec 量化结果补源。
+  bool is_zero = false;
 };
+
+// 规范 Zero 元数据:is_zero=true、payload_len=0。codec/params/振幅数
+// 保留(块几何与下游编码参数一致);载荷不存在,无需任何零编码字节。
+BlockMeta make_zero_meta(const std::string& codec, const CodecParams& params,
+                         std::uint32_t amplitude_count);
+
+// 零证书不变量:is_zero ⟹ 无载荷(payload_len == 0)。发布/安装/线格式
+// 解码在契约构建下断言;违反 = 编程误用,不是数据错误。
+constexpr bool zero_certificate_consistent(const BlockMeta& meta) {
+  return !meta.is_zero || meta.payload_len == 0;
+}
 
 // 编码块 = 逻辑块身份 + 块元数据 + 载荷租约。
 // BlockId 是量子态的逻辑身份(驻留与搬运独立于身份,核心约定之二)。
@@ -73,6 +90,11 @@ struct CompressedBlock {
 
 // 请求参数的规范化构造(Options → CodecParams;非法组合抛 invalid_argument)。
 CodecParams make_requested_params(const std::string& codec, double abs_error_bound);
+
+// Zero 状态块:零证书 + 空载荷(无池租约、无编码字节、无设备驻留对象)。
+// 身份/发布/撤销/传输语义与普通块一致 —— Zero 是载荷表示,不是旁路路径。
+CompressedBlock make_zero_block(BlockId id, const std::string& codec,
+                                const CodecParams& params, std::uint32_t amplitude_count);
 
 // 每块编码载荷的保守容量上界(字节)。
 //   raw:块字节精确(2^b × 16);

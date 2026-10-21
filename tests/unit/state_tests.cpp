@@ -140,3 +140,61 @@ TEST_CASE("storage statistics track transient peak", "[state]") {
   CHECK(state.storage_statistics().peak_transient_bytes == 192);
 }
 #endif  // COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
+
+TEST_CASE("zero-certificated blocks: canonical state, accounting, lifecycle", "[state][zero]") {
+  // 规范 Zero 状态:证书 + 零长度 + 空载荷;make_zero_meta/make_zero_block
+  // 是唯一构造入口。
+  const cf::BlockMeta zmeta = cf::make_zero_meta(cf::kCodecHipSZ,
+                                                 cf::make_requested_params("hipsz", 1e-6),
+                                                 16);
+  CHECK(zmeta.is_zero);
+  CHECK(zmeta.payload_len == 0);
+  CHECK(zmeta.amplitude_count == 16);
+  CHECK(cf::zero_certificate_consistent(zmeta));
+
+  const StateLayout layout(4, 2);
+  CompressedState state(layout);
+  state.publish(cf::make_zero_block(1, cf::kCodecRaw, cf::RawParams{}, 16));
+  state.publish(cf::make_zero_block(2, cf::kCodecHipSZ,
+                                    cf::make_requested_params("hipsz", 1e-6), 16));
+  REQUIRE(state.held_count() == 2);
+  CHECK(state.read_held(1).meta.is_zero);
+  CHECK(state.read_held(1).payload.null());
+
+  // 记账:零块计入块数,不计载荷字节与保留容量(无租约)。
+  const StorageStats stats = state.storage_statistics();
+  CHECK(stats.payload_bytes == 0);
+  CHECK(stats.reserved_bytes == 0);
+
+  // 替换:零块被普通块替换 / 普通块被零块替换,租约随块析构归还。
+  state.publish(mem::make_block(1, raw_meta(16, 256), std::byte{5}, 256));
+  CHECK(!state.read_held(1).meta.is_zero);
+  CHECK(state.storage_statistics().payload_bytes == 256);
+  state.publish(cf::make_zero_block(1, cf::kCodecRaw, cf::RawParams{}, 16));
+  CHECK(state.storage_statistics().payload_bytes == 0);
+
+  // 撤销与析构正常(RAII 无租约可归还,不报错)。
+  state.retract(2);
+  CHECK(state.held_count() == 1);
+}
+
+TEST_CASE("zero certificate misuse is rejected", "[state][zero]") {
+#if COMPQSIM_CONTRACT_CHECKS
+  // 契约构建:带证书又带载荷/长度的构造被拒绝(make_block 与 install)。
+  cf::BlockMeta bogus = cf::make_zero_meta(cf::kCodecRaw, cf::RawParams{}, 16);
+  bogus.payload_len = 4;
+  CHECK(!cf::zero_certificate_consistent(bogus));
+  CHECK_THROWS_AS(mem::make_block(0, bogus, std::byte{1}, 4), std::invalid_argument);
+
+  const StateLayout layout(4, 2);
+  CompressedState state(layout);
+  cf::CompressedBlock bad = cf::make_zero_block(0, cf::kCodecRaw, cf::RawParams{}, 16);
+  bad.meta.payload_len = 4;
+  CHECK_THROWS_AS(state.publish(std::move(bad)), std::invalid_argument);
+#endif
+  // 两构建一致:载荷读取对零块是明确误用。
+  CompressedState state2(StateLayout(4, 2));
+  state2.publish(cf::make_zero_block(0, cf::kCodecRaw, cf::RawParams{}, 16));
+  CHECK_THROWS_AS(mem::block_payload_read(state2.read_held(0)), std::invalid_argument);
+  CHECK_THROWS_AS(state2.host_materialize(0), std::invalid_argument);
+}

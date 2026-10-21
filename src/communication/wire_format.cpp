@@ -84,11 +84,16 @@ constexpr std::uint8_t kCodecRawCode = 0;
 constexpr std::uint8_t kCodecHipSZCode = 1;
 
 void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
+  if (!compression::zero_certificate_consistent(block.meta)) {
+    throw_wire("zero-certificated block " + std::to_string(block.id) +
+               " carries payload_len " + std::to_string(block.meta.payload_len));
+  }
   put_u64(out, block.id);
   out.push_back(static_cast<std::byte>(codec_to_code(block.meta.codec)));
   put_u16(out, block.meta.format_version);
   put_u32(out, block.meta.amplitude_count);
   put_u32(out, block.meta.payload_len);
+  out.push_back(static_cast<std::byte>(block.meta.is_zero ? 1 : 0));
   if (const auto* raw = std::get_if<compression::RawParams>(&block.meta.params)) {
     (void)raw;  // raw 无参数
   } else if (const auto* hipsz = std::get_if<compression::HipSZParams>(&block.meta.params)) {
@@ -97,6 +102,9 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
     out.push_back(static_cast<std::byte>(hipsz->component_layout));
   } else {
     throw_wire("block codec \"" + block.meta.codec + "\" has no wire encoding");
+  }
+  if (block.meta.is_zero) {
+    return;  // 零证书块:信封即完整描述,无载荷字节
   }
   // 载荷字节经 memory 层 Host 访问接口读取(校验租约有效性)。
   const std::byte* payload = memory::block_payload_read(block);
@@ -234,6 +242,13 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     block.meta.format_version = r.u16();
     block.meta.amplitude_count = r.u32();
     block.meta.payload_len = r.u32();
+    const std::uint8_t is_zero_raw = r.u8();
+    if constexpr (kContractChecks) {
+      if (is_zero_raw > 1) {
+        throw_wire("invalid is_zero flag " + std::to_string(static_cast<int>(is_zero_raw)));
+      }
+    }
+    block.meta.is_zero = is_zero_raw != 0;
     if (block.meta.codec == compression::kCodecRaw) {
       block.meta.params = compression::RawParams{};
     } else {
@@ -242,6 +257,17 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
       params.error_bound = r.f64();
       params.component_layout = r.u8();
       block.meta.params = params;
+    }
+    if constexpr (kContractChecks) {
+      if (!compression::zero_certificate_consistent(block.meta)) {
+        throw_wire("zero-certificated block " + std::to_string(block.id) +
+                   " declares payload_len " + std::to_string(block.meta.payload_len));
+      }
+    }
+    if (block.meta.is_zero) {
+      // 零证书块:信封即完整描述,不分配池、不拷贝载荷。
+      blocks.push_back(std::move(block));
+      continue;
     }
     r.need(block.meta.payload_len);
     // 接收块 = 操作输入:按实际长度池分配(不因身份立即安装进任何块表;

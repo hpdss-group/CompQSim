@@ -60,6 +60,26 @@ CodecParams make_requested_params(const std::string& codec, double abs_error_bou
   throw_invalid("unknown codec \"" + codec + "\"");
 }
 
+BlockMeta make_zero_meta(const std::string& codec, const CodecParams& params,
+                         std::uint32_t amplitude_count) {
+  BlockMeta meta;
+  meta.codec = codec;
+  meta.format_version = kFormatVersion;
+  meta.amplitude_count = amplitude_count;
+  meta.payload_len = 0;
+  meta.params = params;
+  meta.is_zero = true;
+  return meta;
+}
+
+CompressedBlock make_zero_block(BlockId id, const std::string& codec,
+                                const CodecParams& params, std::uint32_t amplitude_count) {
+  CompressedBlock block;
+  block.id = id;
+  block.meta = make_zero_meta(codec, params, amplitude_count);
+  return block;  // payload 保持空句柄:无租约、无编码字节
+}
+
 std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits) {
   const std::uint64_t amps = std::uint64_t{1} << block_qubits;
   if (codec == kCodecRaw) {

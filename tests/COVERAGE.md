@@ -57,6 +57,33 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
 的全部桶，memset 为防御性冗余）——复用测试守护的是 ensure/规模回归与显性状态
 泄漏，非该 memset。
 
+### 零跳过（Zero 状态 + 全零组快速路径，2026-10-21 产品化）
+
+- **语义**：Zero 为规范块状态（`BlockMeta.is_zero` + `payload_len=0` + 空载荷）；
+  `is_zero=false` 仅表示无零证书，不保证数值非零（保守漏判是契约内行为——量化归零的
+  近零块不产生证书，跳过数可低于内容级普查数）。
+- **证书来源**（可信三源）：初始化零块、hipSZ 编码守护（max_abs==0 严格零）、
+  全零组快速路径输出。证书按当前组判定、随发布更新——不存在"永久免算"注册表；
+  阶段重组使零块与非零伙伴同组时自然回到常规路径（zero_skip revival 用例钉死）。
+- **风险→测试映射**：错误跳过非零组 → 相位敏感守护用例（t/rz/s 使跳过必然偏离
+  1e-12 级参考）；路径未取用 → ZSKIP trace + PROFILING 计数（每个"期望跳过"用例
+  断言跳过确实发生）；混合组零输入物化 → memset 位型契约（+0.0，与解码零载荷一致，
+  适配器"解码前 memset 0"契约 + 查询位型用例）；跨 rank 对称 → wire v2 零信封
+  （到达计数协议不变）+ dist np 无关性。
+- **统计口径修订**：`blocks_materialized` 重定义为"写入稠密工作集的输入槽位"
+  （零证书输入经 memset 物化仍计入——物化发生了，只是无上传/解码）；新增
+  `blocks_decoded`（实际解码）、`blocks_zero_from_skip/guard`、`zero_input_memsets`、
+  `groups_zero_skipped`。守恒恒等式：物化 + 跳过输出块 == 每段块数；
+  实际编码 + 守护零证书 == 物化。
+- **冻结基线拆分验收**：数值行（digest/norm/REJECT/det/rounds/blocks）原样保护
+  （前置位型探针 56/56 腿证实现行路径零值振幅均为 +0.0，证据
+  exp/zeroskip-probe-20261021/results/probe.tsv）；enc_raw/enc_hipsz/fallbacks
+  计数列按新路径独立期望一次性更新（修订记录见基线文件头），不让物理计数虚报
+  未执行的编码。
+- **前提被合法推翻的用例重构**：init 期设备溢出/Host 预算拒绝两用例——零证书使
+  init 不再为零块分配载荷，溢出语义移至执行期发布路径（触发点更新，语义等价）；
+  窗口预算协调拒绝阈值改由 executor 侧上界项主导（发送侧足印如实归零）。
+
 ## 补缺口(第 4 步落地)
 
 - plan_fingerprint 纯函数单测(unit/plan_digest_tests.cpp):同输入稳定;

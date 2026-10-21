@@ -75,7 +75,7 @@ simulate() 与查询的失败边界（两构建一致）：
 
 - `StageOp` = 一原始门一模板：orig_index + select_bits（≤2 Outer 位）+ effects[4]（Skip/Gate/Scale）；"≤2 select / 4 槽"是当前 17 门的内部表示限制，非永久契约。
 - `BlockMeta`（公共）+ `CodecParams`（Raw/HipSZ 私有参数变体）随块持久，解码仅凭块自身元数据；线格式经 codec u8 注册表显式序列化。
-- `RunStats`：计数（raw/hipsz/回退分开）、字节、共存峰值、逐轮约定 eb、三时间（墙钟 / Host / 设备；压缩器内部同步，局部耗时不可相加）+ `performance_collected` 可用性标记。池统计（有效载荷/实际分配/池空闲保留/设备驻留/降级次数/预取推进计数）在驱动尾采集。仅统计构建（`COMPQSIM_ENABLE_PROFILING`）采集，并在 simulate 集合区打包为 3 次归约缓存；未采集时不以全零冒充。逐轮 eb 与统计开关无关，恒记录。
+- `RunStats`：计数（raw/hipsz/回退分开）、字节、共存峰值、逐轮约定 eb、三时间（墙钟 / Host / 设备；压缩器内部同步，局部耗时不可相加）+ `performance_collected` 可用性标记。池统计（有效载荷/实际分配/池空闲保留/设备驻留/降级次数/预取推进计数）在驱动尾采集。仅统计构建（`COMPQSIM_ENABLE_PROFILING`）采集，并在 simulate 集合区打包为 3 次归约缓存；未采集时不以全零冒充。逐轮 eb 与统计开关无关，恒记录。零跳过计量按逻辑/物理分离：`groups` 为逻辑组数（含零跳过组）；`blocks_materialized` 为写入稠密工作集的输入槽位（零证书输入经 memset 物化仍计入）；`blocks_decoded`/`blocks_encoded`/`bytes_*` 只计实际解码/编码/搬运；`groups_zero_skipped`、`blocks_zero_from_skip`、`blocks_zero_from_guard`、`zero_input_memsets` 单列。
 - **预算口径**：`device_memory_budget_mb` = 会话内该设备总占用上界（工作集+scratch+持久池+预约+查询设备资源;0=占用+max(0,空闲−安全余量),增量判定;空闲保留只有与租出同一选槽规则兼容的槽才可满足需求——设备层受限 best-fit,可复用容量 ∈ [需求, 2×需求] 的空闲槽、超出转物理分配;不兼容空闲在准入时先回收）;自动预算的空闲读数按 1s 窗口缓存,窗口内以池自身物理净增校正,外部登记变化即失效重采样。设备物理申请的 OOM(容量类)走恢复:刷新实际状态→回收该设备空闲→重新准入→最多重试一次,仍失败降级 Host;普通错误原样上抛。`host_memory_budget_mb` = 本 rank Host 层占用(持久+池保留+staging+查询缓存,超限先回收空闲);`window_host_budget_mb` = 单窗口瞬态(发送/接收/输出暂存)。执行与查询经同一账本。
 
 ## 数值验收分级
@@ -90,4 +90,6 @@ simulate() 与查询的失败边界（两构建一致）：
 
 已落地（本轮四阶段）：显式编码结果与独立持久输出（EncodedResult/persist，临时编码缓冲单结果约束）；唯一块表与缓冲租约（MemoryManager 存储集合、generation 身份、Host/Device 分层驻留、受控降级）；hipSZ scratch 复用与内核头重实现入口（cmpSize 事件读回）；无固定 Owner 路由（StageDistribution、发布/撤销不变量、executor 本地发布、持有者查询）；有界异步（GroupOperation 推进、交换 begin 内贴出 + poll、一窗口预取三分支、安全点协调拒绝）。
 
-仍预留的接缝（未实现）：门融合与 k 参数；块级自适应压缩；编码直写预留输出（按测量迭代）；局部性调度（executor 选择策略与组计算分离的接缝仍在 —— GPU 驻留与 executor 发布不等于调度优化已实现）；压缩通信聚合 / RDMA、GPU-aware MPI 与 RCCL；跨 Stage 保留稠密工作集 / 跳过重编码（改变编码轮次与误差行为，独立验收）；通用信用框架；传输分片重组与消息校验和；shots 采样。
+零跳过（已落地）：Zero 是规范块状态（`BlockMeta.is_zero` + 零长度 + 空载荷；`is_zero=false` 仅表示无证书，允许保守漏判）。证书来源 = 初始化零块、hipSZ 编码守护（max_abs==0，严格零）、全零组快速路径输出；无任何模板字节机制。组内全部输入持证书 → 线性映射把零映到零，上传/解码/门计算/编码/持久化整体跳过，直接构造 Zero 输出块，仍走正常发布/撤销协议（证书按当前组判定、随发布更新，无永久免算标记）。混合组的零输入经工作区 memset（+0.0，与解码零载荷逐位一致）物化，输出编码不跳。零块线格式为信封描述（wire v2，无载荷字节），到达计数协议不变。误差契约：跳过轮无损失编解码往返，逐轮误差界不增。量化归零的近零块允许漏判（跳过数可低于内容级普查数）。
+
+仍预留的接缝（未实现）：门融合与 k 参数；块级自适应压缩；编码直写预留输出（按测量迭代）；局部性调度（executor 选择策略与组计算分离的接缝仍在 —— GPU 驻留与 executor 发布不等于调度优化已实现）；压缩通信聚合 / RDMA、GPU-aware MPI 与 RCCL；跨 Stage 保留稠密工作集（非零块的中间态保留，改变编码轮次与误差行为，独立验收）；零证书补源（codec 量化结果识别量化归零块）；通用信用框架；传输分片重组与消息校验和；shots 采样。

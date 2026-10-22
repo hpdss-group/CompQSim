@@ -80,8 +80,8 @@ bool CompressedState::is_held(BlockId id) const noexcept {
   return set_ != 0 && memory::MemoryManager::instance().find_block(set_, id) != nullptr;
 }
 
-const compression::CompressedBlock& CompressedState::read_held(BlockId id) const {
-  const compression::CompressedBlock* block =
+const codec::CompressedBlock& CompressedState::read_held(BlockId id) const {
+  const codec::CompressedBlock* block =
       memory::MemoryManager::instance().find_block(set_, id);
   if (block == nullptr) {
     throw_invalid("read_held: block " + std::to_string(id) + " not held by rank " +
@@ -91,7 +91,7 @@ const compression::CompressedBlock& CompressedState::read_held(BlockId id) const
 }
 
 void CompressedState::for_each_held(
-    const std::function<void(BlockId, const compression::CompressedBlock&)>& fn) const {
+    const std::function<void(BlockId, const codec::CompressedBlock&)>& fn) const {
   if (set_ == 0) {
     return;
   }
@@ -99,7 +99,7 @@ void CompressedState::for_each_held(
   memory::MemoryManager::instance().for_each_block(set_, fn);
 }
 
-void CompressedState::publish(compression::CompressedBlock&& block) {
+void CompressedState::publish(codec::CompressedBlock&& block) {
   if (set_ == 0) {
     throw_invalid("publish: null state facade");
   }
@@ -122,7 +122,7 @@ BlockId CompressedState::initial_block_id(std::uint64_t k) const {
 }
 
 const std::byte* CompressedState::host_materialize(BlockId id) const {
-  const compression::CompressedBlock& block = read_held(id);
+  const codec::CompressedBlock& block = read_held(id);
   if (block.meta.is_zero) {
     throw_invalid("host_materialize: block " + std::to_string(id) +
                   " is zero-certificated and carries no payload bytes");

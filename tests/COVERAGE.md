@@ -33,7 +33,7 @@
   admitted 恒等于 candidate（共 ~20 组配置，无一缩窗；b=15/win=1 为合法硬拒绝）。
 
 影响与处置：三条曾名为 "shrunken windows" 的用例改名为"预算启用等价性"
-（runtime_raw_tests / hipsz_runtime_tests / dist_exec_tests），只声称验证预算路径
+（runtime_raw_tests / hipszp_runtime_tests / dist_exec_tests），只声称验证预算路径
 启用且结果不变。若未来需要真缩窗覆盖，需先做生产变更（如字节级窗口预算粒度），
 届时用 ADMIT 观察点可直接验证 `0<admitted<candidate`——该决定需维护者批准。
 
@@ -90,7 +90,7 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
   语义字段变化必改指纹(电路内容/global_phase/codec+eb/布局);rank 本地
   与性能参数(device_id/聚合阈值/窗口与 host 预算)必不改。不钉哈希常量,
   不声称无碰撞。Debug MPI 计划不一致场景仍由契约构建的 MIN==MAX 校验承载。
-- CLI --simulate 主路径(cli_tests.sh):bell 电路 raw/hipsz 两腿,退出码 0
+- CLI --simulate 主路径(cli_tests.sh):bell 电路 raw/hipszp 两腿,退出码 0
   + 范数行(此前 CLI 只测解析与报错路径)。
 - Result 边界(dist_exec_tests "result batch and z-expectation boundaries",
   普通构建可见):空批次=空结果、重复索引按输入序返回、跨块批量与逐点一致、
@@ -121,7 +121,7 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
   ctest 声明序恒绿。）
 - `runtime_raw_tests.cpp` "failing execution leaves committed state intact"（已提交
   输出不被失败回滚破坏；注：其对照电路控制位恒 0，强度有限，数值判据靠全零态一致性）。
-- 已发布输出不被后续编码覆盖（runtime_raw / hipsz_runtime 的 budget-activation 用例，
+- 已发布输出不被后续编码覆盖（runtime_raw / hipszp_runtime 的 budget-activation 用例，
   原"shrunken windows"两腿）。
 - 跨 stage 重新物化、混合 codec 元数据解码、空 shard、通信域隔离、协同失败与 Abort。
 - `dist_exec_tests` "amplitude fetch is bit-exact across np"（-0.0 位模式回归）。

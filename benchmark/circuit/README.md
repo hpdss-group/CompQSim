@@ -22,7 +22,7 @@ cmake --build build/dtk-hip-release-bench -j
 mpirun -np 1 build/dtk-hip-release-bench/compqsim_circuit_bench \
   --qasm corpus/mqtbench-performance/ghz_32q.qasm \
   --meta corpus/mqtbench-performance/ghz_32q.meta \
-  --mode blocked-hipsz --block-qubits 16 --group-qubits 22 \
+  --mode blocked-hipszp --block-qubits 16 --group-qubits 22 \
   --epsilon 1.5e-8 --verify analytic:ghz --fidelity-min 0.99 \
   --repeats 5 --warmup 1 --label ghz32.hipsz --out runs.jsonl
 
@@ -41,7 +41,7 @@ python3 benchmark/circuit/scripts/summarize.py --results build/benchmark-results
 |---|---|---|---|---|
 | `dense-raw` | n | n | raw | 稠密参照;**仅真实预算允许时由配置显式给出**,禁止大规模默认先试 |
 | `blocked-raw` | 可配 | 可配 | raw | 与压缩模式相同 b/g/rank/预算/布局 → 隔离压缩净收益 |
-| `blocked-hipsz` | 可配 | 可配 | hipsz | 同组织下扫描 `--epsilon`;质量经验证档判定 |
+| `blocked-hipszp` | 可配 | 可配 | hipsz | 同组织下扫描 `--epsilon`;质量经验证档判定 |
 
 narrow/wide 对照 = 同 `b` 不同 `g` 的两条 blocked-raw/hipsz 配置(见
 `configs/standard.json` 的 qft narrow 档;四档清单 smoke / standard /
@@ -138,6 +138,6 @@ runtime_error、timeout)。
 
 旧入口的四组对照在本 runner 中表达为:dense=`dense-raw`、
 raw-narrow/raw-wide=同 b 不同 g 的两条 `blocked-raw`、hipsz-wide=
-`blocked-hipsz`。迁移于 2026-10-15 完成(条件核对、等价性复核数据与
+`blocked-hipszp`。迁移于 2026-10-15 完成(条件核对、等价性复核数据与
 语义差异说明见 [MIGRATION.md](MIGRATION.md));旧口径历史结果不与新
 口径混表。

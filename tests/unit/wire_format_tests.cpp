@@ -1,4 +1,4 @@
-// 线格式 v1 契约测试(HIP/MPI-free):注册表、信封大小、往返保真、
+// 线格式契约测试(HIP/MPI-free):注册表、信封大小、往返保真、
 // 上界公式、畸形拒绝、打包阈值(K/B 与单大块独立成包)。
 #include <catch2/catch_test_macros.hpp>
 
@@ -7,11 +7,11 @@
 #include <vector>
 
 #include "communication/wire_format.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "memory/memory_manager.hpp"
 
 namespace comm = compqsim::communication;
-namespace cf = compqsim::compression;
+namespace cf = compqsim::codec;
 namespace mem = compqsim::memory;
 using comm::MessageType;
 
@@ -25,16 +25,12 @@ cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t le
   return mem::make_block(id, meta, fill, len);
 }
 
-cf::CompressedBlock hipsz_block(std::uint64_t id, double eb, std::uint32_t len) {
+cf::CompressedBlock hipszp_block(std::uint64_t id, double eb, std::uint32_t len) {
   cf::BlockMeta meta;
-  meta.codec = cf::kCodecHipSZ;
+  meta.codec = cf::kCodecHipSZp;
   meta.amplitude_count = 4;
   meta.payload_len = len;
-  cf::HipSZParams params;
-  params.mode = 0;
-  params.error_bound = eb;
-  params.component_layout = 0;
-  meta.params = params;
+  meta.params = cf::make_requested_params(cf::kCodecHipSZp, eb, 0.0);
   return mem::make_block(id, meta, std::byte{0x7}, len);
 }
 
@@ -52,13 +48,16 @@ std::vector<const cf::CompressedBlock*> ptrs_of(const std::vector<cf::Compressed
 
 TEST_CASE("codec registry round-trips and rejects unknown", "[wire]") {
   CHECK(comm::codec_to_code("raw") == 0);
-  CHECK(comm::codec_to_code("hipsz") == 1);
+  CHECK(comm::codec_to_code("hipszp") == 2);
   CHECK(comm::codec_from_code(0) == "raw");
-  CHECK(comm::codec_from_code(1) == "hipsz");
+  CHECK(comm::codec_from_code(2) == "hipszp");
   CHECK_THROWS_AS(comm::codec_to_code("bitcomp"), std::runtime_error);
   CHECK_THROWS_AS(comm::codec_from_code(9), std::runtime_error);
+  // 退役码不复用:hipsz(u8=1)载荷已不可解码,遇之显式报协议错误。
+  CHECK_THROWS_AS(comm::codec_from_code(1), std::runtime_error);
+  CHECK_THROWS_AS(comm::codec_to_code("hipsz"), std::runtime_error);
   CHECK(std::string_view(cf::kCodecRaw) == "raw");
-  CHECK(std::string_view(cf::kCodecHipSZ) == "hipsz");
+  CHECK(std::string_view(cf::kCodecHipSZp) == "hipszp");
 }
 
 TEST_CASE("envelope sizes follow the codec parameter layout", "[wire]") {
@@ -66,22 +65,22 @@ TEST_CASE("envelope sizes follow the codec parameter layout", "[wire]") {
   raw.codec = cf::kCodecRaw;
   CHECK(comm::envelope_header_size(raw) == 20);
 
-  cf::BlockMeta hipsz;
-  hipsz.codec = cf::kCodecHipSZ;
-  CHECK(comm::envelope_header_size(hipsz) == 30);
+  cf::BlockMeta hipszp;
+  hipszp.codec = cf::kCodecHipSZp;
+  CHECK(comm::envelope_header_size(hipszp) == 37);  // 前缀 20 + 参数 17
   CHECK(comm::kMessageHeaderSize == 13);
 }
 
 TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]") {
   // raw:13 + 20 + 2^4×16 = 289(v2 信封含 is_zero 标志字节)。
   CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 20 + 256);
-  // hipSZ 编码上界经 codec 模块 API 取得(公式钉板由 state_tests 权威
-  // 承载);wire 层只手推自身公式:封套 13+30 与 raw 回退 max。
-  CHECK(comm::single_block_upper_bound("hipsz", 1) ==
-        13 + 30 + cf::max_encoded_bytes("hipsz", 1));
-  // b=16 时 raw(1 MiB)大于 hipSZ 上界 → 上界取 raw(回退路径)。
-  CHECK(comm::single_block_upper_bound("hipsz", 16) ==
-        13 + 30 + (std::uint64_t{1} << 20));
+  // hipszp 编码上界经 codec 模块 API 取得(公式钉板由 state_tests 权威
+  // 承载);wire 层只手推自身公式:封套 13+37 与 raw 回退 max。
+  CHECK(comm::single_block_upper_bound("hipszp", 1) ==
+        13 + 37 + cf::max_encoded_bytes("hipszp", 1));
+  // b=16 时 raw(1 MiB)大于 hipszp 上界 → 上界取 raw(回退路径)。
+  CHECK(comm::single_block_upper_bound("hipszp", 16) ==
+        13 + 37 + (std::uint64_t{1} << 20));
   // 消息上界 = max(B, 单块包上界)。
   CHECK(comm::message_upper_bound(100, "raw", 4) == 13 + 20 + 256);
   CHECK(comm::message_upper_bound(4096, "raw", 4) == 4096);
@@ -90,7 +89,7 @@ TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]
 TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wire]") {
   std::vector<cf::CompressedBlock> blocks;
   blocks.push_back(raw_block(0, std::byte{0xA}, 64));
-  blocks.push_back(hipsz_block(7, 1e-6, 48));
+  blocks.push_back(hipszp_block(7, 1e-6, 48));
   blocks.push_back(raw_block(0xFFFFFFFFFFFFFFFFULL, std::byte{0xB}, 16));
 
   const std::vector<std::byte> bytes =
@@ -105,11 +104,12 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   CHECK(mem::block_payload_read(decoded[0])[0] == std::byte{0xA});
 
   CHECK(decoded[1].id == 7);
-  CHECK(decoded[1].meta.codec == "hipsz");
-  const auto* hp = std::get_if<cf::HipSZParams>(&decoded[1].meta.params);
+  CHECK(decoded[1].meta.codec == "hipszp");
+  const auto* hp = std::get_if<cf::HipSZpParams>(&decoded[1].meta.params);
   REQUIRE(hp != nullptr);
+  CHECK(hp->bound_mode == cf::kBoundModeAbs);
   CHECK(hp->error_bound == 1e-6);
-  CHECK(hp->mode == 0);
+  CHECK(hp->rel_error_bound == 0.0);
 
   CHECK(decoded[2].id == 0xFFFFFFFFFFFFFFFFULL);
   CHECK(mem::block_payload_read(decoded[2])[decoded[2].meta.payload_len - 1] ==
@@ -124,16 +124,16 @@ TEST_CASE("zero-certificated blocks travel as envelopes without payload bytes", 
   std::vector<cf::CompressedBlock> blocks;
   blocks.push_back(raw_block(0, std::byte{0xA}, 64));
   blocks.push_back(cf::make_zero_block(1, cf::kCodecRaw, cf::RawParams{}, 4));
-  cf::HipSZParams params;
-  params.mode = 0;
+  cf::HipSZpParams params;
+  params.bound_mode = cf::kBoundModeAbs;
   params.error_bound = 1e-6;
-  params.component_layout = 0;
-  blocks.push_back(cf::make_zero_block(7, cf::kCodecHipSZ, params, 4));
+  params.rel_error_bound = 0.0;
+  blocks.push_back(cf::make_zero_block(7, cf::kCodecHipSZp, params, 4));
 
   const std::vector<std::byte> bytes =
       comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
-  // 恰好:头 13 + raw 信封 20 + 64 载荷 + 零 raw 信封 20 + 零 hipsz 信封 30。
-  REQUIRE(bytes.size() == 13 + (20 + 64) + 20 + 30);
+  // 恰好:头 13 + raw 信封 20 + 64 载荷 + 零 raw 信封 20 + 零 hipszp 信封 37。
+  REQUIRE(bytes.size() == 13 + (20 + 64) + 20 + 37);
   std::vector<cf::CompressedBlock> decoded = comm::decode_message(bytes.data(), bytes.size());
 
   REQUIRE(decoded.size() == 3);
@@ -147,7 +147,7 @@ TEST_CASE("zero-certificated blocks travel as envelopes without payload bytes", 
 
   CHECK(decoded[2].meta.is_zero);
   CHECK(decoded[2].payload.null());
-  const auto* hp = std::get_if<cf::HipSZParams>(&decoded[2].meta.params);
+  const auto* hp = std::get_if<cf::HipSZpParams>(&decoded[2].meta.params);
   REQUIRE(hp != nullptr);
   CHECK(hp->error_bound == 1e-6);  // 编码参数随证书传播(下游一致性)
 
@@ -171,13 +171,13 @@ TEST_CASE("zero-certificated blocks travel as envelopes without payload bytes", 
                   std::runtime_error);
 #endif
 
-  // 打包:零块按信封字节计入 K/B 阈值(20/30,无载荷)。
+  // 打包:零块按信封字节计入 K/B 阈值(20/37,无载荷)。
   comm::PackingConfig cfg;
   cfg.max_blocks_per_message = 8;
-  cfg.max_message_bytes = 13 + 30;  // 恰容一块零 hipsz
+  cfg.max_message_bytes = 13 + 37;  // 恰容一块零 hipszp
   std::vector<cf::CompressedBlock> zeros;
-  zeros.push_back(cf::make_zero_block(0, cf::kCodecHipSZ, params, 4));
-  zeros.push_back(cf::make_zero_block(1, cf::kCodecHipSZ, params, 4));
+  zeros.push_back(cf::make_zero_block(0, cf::kCodecHipSZp, params, 4));
+  zeros.push_back(cf::make_zero_block(1, cf::kCodecHipSZp, params, 4));
   std::vector<std::vector<std::byte>> packets = comm::pack_blocks(ptrs_of(zeros), cfg);
   REQUIRE(packets.size() == 2);  // 第二块超 B 独立成批
 }

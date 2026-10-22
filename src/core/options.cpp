@@ -45,16 +45,34 @@ void Options::validate() const {
     throw_invalid("Options::block_qubits must be <= group_qubits (got block=" +
                   std::to_string(block_qubits) + ", group=" + std::to_string(group_qubits) + ")");
   }
-  if (codec != "raw" && codec != "hipsz") {
-    throw_invalid("Options::codec must be \"raw\" or \"hipsz\", got \"" + codec + "\"");
+  if (codec != "raw" && codec != "hipszp") {
+    throw_invalid("Options::codec must be \"raw\" or \"hipszp\", got \"" + codec + "\"");
   }
-  if (codec == "hipsz") {
-    if (!(abs_error_bound > 0.0) || !std::isfinite(abs_error_bound)) {
-      throw_invalid("Options::abs_error_bound must be > 0 and finite when codec is "
-                    "\"hipsz\"");
+  const bool abs_mode = abs_error_bound != 0.0;
+  const bool rel_mode = rel_error_bound != 0.0;
+  if (codec == "hipszp") {
+    // 误差界二选一:恰一个 > 0(显式同时给两个或都不给均非法)。
+    if (abs_mode == rel_mode) {
+      throw_invalid("Options: codec \"hipszp\" requires exactly one of "
+                    "abs_error_bound / rel_error_bound > 0");
     }
-  } else if (abs_error_bound != 0.0) {
-    throw_invalid("Options::abs_error_bound is only valid with codec \"hipsz\"");
+    if (abs_mode) {
+      if (!(abs_error_bound > 0.0) || !std::isfinite(abs_error_bound)) {
+        throw_invalid("Options::abs_error_bound must be > 0 and finite when codec is "
+                      "\"hipszp\"");
+      }
+    } else {
+      // 下限 = 量化守护的可满足域(rel 过小 → 量化值溢出 INT_MAX,
+      // 每块都会回退 Raw);上限保持相对界语义(rel ≥ 1 无意义)。
+      if (!std::isfinite(rel_error_bound) || rel_error_bound < 1e-9 ||
+          rel_error_bound > 1.0) {
+        throw_invalid("Options::rel_error_bound must be finite in [1e-9, 1] when "
+                      "codec is \"hipszp\"");
+      }
+    }
+  } else if (abs_mode || rel_mode) {
+    throw_invalid("Options: abs_error_bound / rel_error_bound are only valid with "
+                  "codec \"hipszp\"");
   }
   if (device_memory_budget_mb > kMaxBudgetMb || host_memory_budget_mb > kMaxBudgetMb ||
       window_host_budget_mb > kMaxBudgetMb) {

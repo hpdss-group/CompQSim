@@ -107,14 +107,14 @@ bool MemoryManager::has_set(std::uint64_t set_id) const {
 bool MemoryManager::sets_empty() const { return sets_.empty(); }
 
 void MemoryManager::install_block(std::uint64_t set_id,
-                                  compression::CompressedBlock&& block) {
+                                  codec::CompressedBlock&& block) {
   auto set_it = sets_.find(set_id);
   if (set_it == sets_.end()) {
     throw_invalid("storage set " + std::to_string(set_id) + " does not exist");
   }
   if constexpr (kContractChecks) {
     // 零证书不变量:Zero 块不携带载荷(空句柄;payload_len == 0)。
-    if (!compression::zero_certificate_consistent(block.meta) ||
+    if (!codec::zero_certificate_consistent(block.meta) ||
         (block.meta.is_zero && !block.payload.null())) {
       throw_invalid("install_block: block " + std::to_string(block.id) +
                     " violates zero certificate invariant");
@@ -152,7 +152,7 @@ void MemoryManager::install_block(std::uint64_t set_id,
   }
 }
 
-const compression::CompressedBlock* MemoryManager::find_block(std::uint64_t set_id,
+const codec::CompressedBlock* MemoryManager::find_block(std::uint64_t set_id,
                                                               BlockId id) const {
   const auto set_it = sets_.find(set_id);
   if (set_it == sets_.end()) {
@@ -188,7 +188,7 @@ void MemoryManager::remove_block(std::uint64_t set_id, BlockId id) {
 
 void MemoryManager::for_each_block(
     std::uint64_t set_id,
-    const std::function<void(BlockId, const compression::CompressedBlock&)>& fn) const {
+    const std::function<void(BlockId, const codec::CompressedBlock&)>& fn) const {
   const auto set_it = sets_.find(set_id);
   if (set_it == sets_.end()) {
     return;
@@ -729,7 +729,7 @@ bool MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
   if (block_it == set.blocks.end()) {
     throw_invalid("demote_block: block " + std::to_string(id) + " not published");
   }
-  compression::CompressedBlock& block = block_it->second;
+  codec::CompressedBlock& block = block_it->second;
   if (block.payload.tier != MemoryTier::kDevice) {
     return true;  // 已在 Host:no-op
   }
@@ -803,15 +803,15 @@ std::uint64_t MemoryManager::external_host_bytes() const {
   return bytes;
 }
 
-compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,
+codec::CompressedBlock make_block(BlockId id, const codec::BlockMeta& meta,
                                         const void* data, std::uint64_t len) {
   if constexpr (kContractChecks) {
     if (meta.is_zero) {
       throw_invalid("make_block: zero-certificated blocks carry no payload "
-                    "(use compression::make_zero_block)");
+                    "(use codec::make_zero_block)");
     }
   }
-  compression::CompressedBlock block;
+  codec::CompressedBlock block;
   block.id = id;
   block.meta = meta;
   block.payload = MemoryManager::instance().allocate_payload(len);
@@ -820,15 +820,15 @@ compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta
   return block;
 }
 
-compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,
+codec::CompressedBlock make_block(BlockId id, const codec::BlockMeta& meta,
                                         std::byte fill, std::uint64_t len) {
   if constexpr (kContractChecks) {
     if (meta.is_zero) {
       throw_invalid("make_block: zero-certificated blocks carry no payload "
-                    "(use compression::make_zero_block)");
+                    "(use codec::make_zero_block)");
     }
   }
-  compression::CompressedBlock block;
+  codec::CompressedBlock block;
   block.id = id;
   block.meta = meta;
   block.payload = MemoryManager::instance().allocate_payload(len);
@@ -837,7 +837,7 @@ compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta
   return block;
 }
 
-const std::byte* block_payload_read(const compression::CompressedBlock& block) {
+const std::byte* block_payload_read(const codec::CompressedBlock& block) {
   if (block.meta.is_zero) {
     throw_invalid("block_payload_read: block " + std::to_string(block.id) +
                   " is zero-certificated and carries no payload");

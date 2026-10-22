@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "core/buffer_handle.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"

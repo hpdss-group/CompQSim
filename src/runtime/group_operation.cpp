@@ -1,5 +1,6 @@
 #include "runtime/group_operation.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -7,7 +8,7 @@
 #include <utility>
 
 #include "build_config.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "runtime/runtime.hpp"
 
@@ -23,7 +24,7 @@ namespace {
 GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
                                const BlockGroupIterator& it, std::uint64_t group,
                                const Options& options, ExecutionContext& context,
-                               std::vector<const compression::CompressedBlock*> inputs,
+                               std::vector<const codec::CompressedBlock*> inputs,
                                std::vector<bool> device_outputs)
     : stage_(&stage),
       prep_(&prep),
@@ -36,7 +37,7 @@ GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
   const std::uint32_t b = it.layout().block_qubits;
   block_bytes_ = it.layout().block_bytes();
   capacity_bound_ =
-      std::max(compression::max_encoded_bytes(options.codec, b), block_bytes_);
+      std::max(codec::max_encoded_bytes(options.codec, b), block_bytes_);
   const std::uint64_t blocks_per_group = it.blocks_per_group();
   if (inputs_.size() != blocks_per_group) {
     throw_invalid("GroupOperation: inputs size " + std::to_string(inputs_.size()) +
@@ -54,7 +55,7 @@ void GroupOperation::submit_inputs() {
   ids_.resize(inputs_.size());
   auto& manager = memory::MemoryManager::instance();
   for (std::size_t r = 0; r < inputs_.size(); ++r) {
-    const compression::CompressedBlock& block = *inputs_[r];
+    const codec::CompressedBlock& block = *inputs_[r];
     ids_[r] = block.id;
     if (block.meta.is_zero) {
       context_->zero_workspace_slot(static_cast<std::uint64_t>(r), block_qubits);
@@ -92,8 +93,8 @@ bool GroupOperation::advance_pipeline() {
       const std::uint32_t b = it_->layout().block_qubits;
       pending_encode_ = context_->begin_encode(
           encode_cursor_, b,
-          compression::make_requested_params(options_->codec,
-                                             options_->abs_error_bound));
+          codec::make_requested_params(options_->codec, options_->abs_error_bound,
+                                       options_->rel_error_bound));
       encode_in_flight_ = true;
       continue;
     }
@@ -102,10 +103,16 @@ bool GroupOperation::advance_pipeline() {
       break;  // 守护/长度未就绪:留待下次推进(不阻塞)
     }
     encode_in_flight_ = false;
+    // 本轮约定误差界累计(rel 模式逐块解析后的实际绝对界;abs 模式即
+    // 请求值;Raw 回退贡献 0)。驱动在轮末推入 encode_round_error_bounds。
+    if (const auto* p = std::get_if<codec::HipSZpParams>(&encoded.meta.params)) {
+      context_->stats().round_codec_eb_max =
+          std::max(context_->stats().round_codec_eb_max, p->error_bound);
+    }
     if (encoded.meta.is_zero) {
       // 零证书输出(编码守护 max_abs==0):结果已终态消费,无 persist
       // 义务 —— 直接构造 Zero 块,不分配、不搬运。
-      compression::CompressedBlock block = compression::make_zero_block(
+      codec::CompressedBlock block = codec::make_zero_block(
           ids_[static_cast<std::size_t>(encode_cursor_)], encoded.meta.codec,
           encoded.meta.params, encoded.meta.amplitude_count);
       if constexpr (kProfiling) {
@@ -122,10 +129,10 @@ bool GroupOperation::advance_pipeline() {
       throw_invalid("encode: payload length " + std::to_string(encoded.length) +
                     " exceeds capacity bound " + std::to_string(capacity_bound_));
     }
-    if (encoded.meta.codec == compression::kCodecRaw && encoded.length != block_bytes_) {
+    if (encoded.meta.codec == codec::kCodecRaw && encoded.length != block_bytes_) {
       throw_invalid("encode: raw payload length must equal block bytes");
     }
-    compression::CompressedBlock block;
+    codec::CompressedBlock block;
     block.id = ids_[static_cast<std::size_t>(encode_cursor_)];
     block.meta = encoded.meta;
     const bool prefer_device =
@@ -175,7 +182,7 @@ bool GroupOperation::advance() {
   return false;
 }
 
-std::vector<compression::CompressedBlock> GroupOperation::take_outputs() {
+std::vector<codec::CompressedBlock> GroupOperation::take_outputs() {
   if (phase_ != Phase::kDone) {
     throw_invalid("GroupOperation: take_outputs before completion");
   }

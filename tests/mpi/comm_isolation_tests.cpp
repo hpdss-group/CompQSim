@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
   std::vector<compqsim::communication::OutboundBlocks> outbound;
   compqsim::communication::OutboundBlocks out;
   out.dst = peer;
-  compqsim::compression::CompressedBlock block;
+  compqsim::codec::CompressedBlock block;
   block.id = 100 + rank;
   block.meta.amplitude_count = 1;
   block.meta.payload_len = 16;

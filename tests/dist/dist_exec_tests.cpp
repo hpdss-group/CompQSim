@@ -318,12 +318,12 @@ TEST_CASE("window budget activation preserves results across ranks (np>=2)",
                                            compqsim::test::reference_statevector(circuit));
 }
 
-#if COMPQSIM_TESTS_WITH_HIPSZ
-TEST_CASE("hipsz engages within the error budget across ranks (np>=2)",
-          "[dist][hipsz]") {
+#if COMPQSIM_TESTS_WITH_HIPSZP
+TEST_CASE("hipszp engages within the error budget across ranks (np>=2)",
+          "[dist][hipszp]") {
   // 跨 rank 误差预算增量(np≥2):encode_round_error_bounds 经统计归约聚合
   // 所有 rank 的编码轮次,Σε·√(2N) 判据据此覆盖全体块。np=1 的 engage
-  // 语义(engage/回退 + 同判据)由 hipsz_runtime_tests 承载,此处不重复。
+  // 语义(engage/回退 + 同判据)由 hipszp_runtime_tests 承载,此处不重复。
   const World w = world();
   if (w.size < 2) {
     return;
@@ -332,13 +332,13 @@ TEST_CASE("hipsz engages within the error budget across ranks (np>=2)",
   Options options;
   options.block_qubits = 10;
   options.group_qubits = 12;
-  options.codec = "hipsz";
+  options.codec = "hipszp";
   options.abs_error_bound = 1e-6;
 
   auto result = compqsim::simulate(circuit, options);
 #if COMPQSIM_PROFILING
   const auto& stats = result.stats();
-  CHECK(stats.encode_calls_hipsz > 0);   // 真实压缩路径
+  CHECK(stats.encode_calls_hipszp > 0);   // 真实压缩路径
   CHECK(stats.raw_fallbacks < stats.blocks_encoded);  // 非全回退
 #endif
 

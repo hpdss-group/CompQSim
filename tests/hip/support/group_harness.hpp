@@ -20,10 +20,10 @@
 namespace compqsim::test {
 
 // 组 g 的输入块指针视图(块持有者仍是 state)。
-inline std::vector<const compqsim::compression::CompressedBlock*> group_inputs(
+inline std::vector<const compqsim::codec::CompressedBlock*> group_inputs(
     const compqsim::CompressedState& state, const compqsim::BlockGroupIterator& it,
     std::uint64_t g) {
-  std::vector<const compqsim::compression::CompressedBlock*> inputs;
+  std::vector<const compqsim::codec::CompressedBlock*> inputs;
   for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
     inputs.push_back(&state.read_held(it.block_id(g, r)));
   }
@@ -31,7 +31,7 @@ inline std::vector<const compqsim::compression::CompressedBlock*> group_inputs(
 }
 
 // 构造组 g 的 GroupOperation 并轮询推进至完成,返回其输出块。
-inline std::vector<compqsim::compression::CompressedBlock> run_group_to_completion(
+inline std::vector<compqsim::codec::CompressedBlock> run_group_to_completion(
     const compqsim::Stage& stage, const compqsim::StagePreparation& prep,
     const compqsim::BlockGroupIterator& it, std::uint64_t g,
     const compqsim::Options& options, compqsim::ExecutionContext& context,

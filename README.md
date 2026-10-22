@@ -6,7 +6,7 @@ A compression-centric quantum circuit simulator（以压缩态为中心的量子
 
 ## 快速开始
 
-环境要求与依赖获取（DTK 26.04 / OpenMPI ≥ 5 / CMake ≥ 3.25 / hipSZ）见[开发指南](docs/development.md)。
+环境要求与依赖获取（DTK 26.04 / OpenMPI ≥ 5 / CMake ≥ 3.25 / hipSZp）见[开发指南](docs/development.md)。
 
 ```bash
 # 按开发指南的模板创建本地 CMakeUserPresets.json，然后：
@@ -14,7 +14,8 @@ scripts/run_tests.sh fast     # 档位入口:fast/premerge/extended
 
 # 模拟一个电路（一卡一 rank；单进程直跑 = singleton）
 mpirun --allow-run-as-root -np 8 compqsim_cli --qasm circuit.qasm --simulate \
-    --codec hipsz --abs-error-bound 1e-6
+    --codec hipszp --rel-error-bound 1e-6     # 逐块相对误差界(rel 模式)
+#   或 --codec hipszp --abs-error-bound 1e-6  # 每实分量绝对误差界
 ```
 
 C++ API 示例见 `examples/cpp/`；CLI 全部选项见 `compqsim_cli --help`。

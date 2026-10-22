@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "core/layout.hpp"
 #include "planner/execution_plan.hpp"
 #include "runtime/runtime.hpp"
@@ -34,7 +34,7 @@ class GroupOperation {
   GroupOperation(const Stage& stage, const StagePreparation& prep,
                  const BlockGroupIterator& it, std::uint64_t group,
                  const Options& options, ExecutionContext& context,
-                 std::vector<const compression::CompressedBlock*> inputs,
+                 std::vector<const codec::CompressedBlock*> inputs,
                  std::vector<bool> device_outputs);
   ~GroupOperation();
   GroupOperation(GroupOperation&& other) noexcept;
@@ -50,7 +50,7 @@ class GroupOperation {
   bool complete() const noexcept { return phase_ == Phase::kDone; }
 
   // 输出取走(complete 后;租约随块转移给调用方)。
-  std::vector<compression::CompressedBlock> take_outputs();
+  std::vector<codec::CompressedBlock> take_outputs();
 
  private:
   enum class Phase : std::uint8_t {
@@ -71,10 +71,10 @@ class GroupOperation {
   std::uint64_t group_ = 0;
   const Options* options_ = nullptr;
   ExecutionContext* context_ = nullptr;
-  std::vector<const compression::CompressedBlock*> inputs_;
+  std::vector<const codec::CompressedBlock*> inputs_;
   std::vector<bool> device_outputs_;
   std::vector<BlockId> ids_;
-  std::vector<compression::CompressedBlock> outputs_;  // 租约持有(已提交 persist)
+  std::vector<codec::CompressedBlock> outputs_;  // 租约持有(已提交 persist)
   std::uint64_t capacity_bound_ = 0;
   std::uint64_t block_bytes_ = 0;
   // 编码流水线:当前推进槽位与在途状态(同槽位至多一个未消费结果)。

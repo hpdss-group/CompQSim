@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "build_config.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/plan_validation.hpp"
@@ -36,7 +36,7 @@ void check_host_budget(const CompressedState& state, const Options& options,
   auto& manager = memory::MemoryManager::instance();
   const StorageStats storage = state.storage_statistics();
   const std::uint64_t meta_overhead =
-      (storage.block_count + block_count) * sizeof(compression::BlockMeta);
+      (storage.block_count + block_count) * sizeof(codec::BlockMeta);
   const auto total_required = [&] {
     const memory::Accounting host = manager.global_accounting(MemoryTier::kHost);
     return host.reserved_in_use + host.reserved_idle_retained + pending_bytes +
@@ -63,16 +63,20 @@ void initialize_state(CompressedState& state, const Options& options,
                       ExecutionContext& context) {
   [[maybe_unused]] const auto t0 = profile_now();
   const StateLayout& layout = state.layout();
-  const compression::CodecParams requested =
-      compression::make_requested_params(options.codec, options.abs_error_bound);
+  const codec::CodecParams requested =
+      codec::make_requested_params(options.codec, options.abs_error_bound,
+                                   options.rel_error_bound);
   const std::uint64_t block_amps = layout.block_amplitudes();
+  // 本轮约定误差界:各块解析后的实际绝对界取最大(rel 模式逐块为
+  // rel × max|x|;abs 模式即请求值;Raw 块贡献 0)。轮末推入记录。
+  double round_eb = 0.0;
 
-  compression::BlockMeta raw_meta;
-  raw_meta.codec = compression::kCodecRaw;
-  raw_meta.format_version = compression::kFormatVersion;
+  codec::BlockMeta raw_meta;
+  raw_meta.codec = codec::kCodecRaw;
+  raw_meta.format_version = codec::kFormatVersion;
   raw_meta.amplitude_count = static_cast<std::uint32_t>(block_amps);
   raw_meta.payload_len = static_cast<std::uint32_t>(block_amps * 16);
-  raw_meta.params = compression::RawParams{};
+  raw_meta.params = codec::RawParams{};
 
   // 各 rank 只构造自己持有的块(归属枚举经 placement:owned id = rank + k·R,
   // k 升序插入)。初始态除块 0 外全部为零块,直接发布规范 Zero 状态
@@ -82,7 +86,7 @@ void initialize_state(CompressedState& state, const Options& options,
     const BlockId id = state.initial_block_id(k);
 
     if (id != 0) {
-      state.publish(compression::make_zero_block(
+      state.publish(codec::make_zero_block(
           id, options.codec, requested, static_cast<std::uint32_t>(block_amps)));
       continue;
     }
@@ -91,11 +95,11 @@ void initialize_state(CompressedState& state, const Options& options,
     // 显式结果 → persist 到池缓冲(Raw 回退按 Raw 长度)。
     // Raw 恒等路径:零设备操作,直接构造载荷字节(池分配;本 rank 持有
     // 即潜在自身路径,先试设备驻留,无路径降级 Host)。
-    if (std::holds_alternative<compression::RawParams>(requested)) {
+    if (std::holds_alternative<codec::RawParams>(requested)) {
       std::vector<Amplitude> amps(block_amps, Amplitude(0.0, 0.0));
       amps[0] = Amplitude(1.0, 0.0);
       auto& manager = memory::MemoryManager::instance();
-      compression::CompressedBlock block;
+      codec::CompressedBlock block;
       block.id = id;
       block.meta = raw_meta;
       BufferHandle handle = manager.try_allocate_device(
@@ -130,7 +134,7 @@ void initialize_state(CompressedState& state, const Options& options,
     if (encoded.meta.payload_len != encoded.length) {
       throw_invalid("initialization: encoded length mismatch");
     }
-    compression::CompressedBlock block;
+    codec::CompressedBlock block;
     block.id = id;
     block.meta = encoded.meta;
     auto& manager = memory::MemoryManager::instance();
@@ -150,6 +154,9 @@ void initialize_state(CompressedState& state, const Options& options,
     if constexpr (kContractChecks || kProfiling) {
       state.note_transient(encoded.length);  // 初始化期暂存峰值:仅契约/统计构建维护
     }
+    if (const auto* p = std::get_if<codec::HipSZpParams>(&encoded.meta.params)) {
+      round_eb = std::max(round_eb, p->error_bound);  // 解析后的实际绝对界
+    }
     state.publish(std::move(block));
   }
 
@@ -159,11 +166,9 @@ void initialize_state(CompressedState& state, const Options& options,
   if constexpr (kProfiling) {
     context.stats().init_wall_ms = ms_since(t0);
   }
-  // 初始化本身是一个编码轮次的约定误差界(Raw 轮为零);与统计开关无关。
-  context.stats().encode_round_error_bounds.push_back(
-      std::holds_alternative<compression::RawParams>(requested)
-          ? 0.0
-          : options.abs_error_bound);
+  // 初始化本身是一个编码轮次的约定误差界(各块解析后的实际界取最大;
+  // Raw 轮为零);与统计开关无关。
+  context.stats().encode_round_error_bounds.push_back(round_eb);
 }
 
 StagePreparation prepare_stage(const Stage& stage, std::uint32_t block_qubits) {

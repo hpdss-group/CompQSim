@@ -16,7 +16,7 @@
 #include <functional>
 #include <utility>
 
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "core/layout.hpp"
 #include "state/block_placement.hpp"
 
@@ -62,15 +62,15 @@ class CompressedState {
   std::uint64_t held_count() const noexcept;
   bool is_held(BlockId id) const noexcept;
   // 读本地持有的块;未持有抛 std::invalid_argument。
-  const compression::CompressedBlock& read_held(BlockId id) const;
+  const codec::CompressedBlock& read_held(BlockId id) const;
   // 升序遍历本地持有块:fn(BlockId, const CompressedBlock&)。
   void for_each_held(
-      const std::function<void(BlockId, const compression::CompressedBlock&)>& fn) const;
+      const std::function<void(BlockId, const codec::CompressedBlock&)>& fn) const;
 
   // ---- 发布/撤销(不变量见文件头) ----
   // 发布/替换:安装新块(整块所有权转移);替换时旧块析构自动释放旧
   // 载荷租约。载荷须来自持久化完成的输出。
-  void publish(compression::CompressedBlock&& block);
+  void publish(codec::CompressedBlock&& block);
   // 撤销本地记录并释放载荷租约;未持有抛 std::invalid_argument。
   void retract(BlockId id);
 

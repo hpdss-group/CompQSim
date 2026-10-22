@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 
 namespace compqsim {
 namespace communication {
@@ -25,15 +25,17 @@ enum class MessageType : std::uint8_t {
 };
 
 constexpr std::uint32_t kWireMagic = 0x51534331;  // "CQS1"(小端读序)
-// v2:块信封前缀追加 is_zero u8;零证书块只传信封(元数据 + 零标志),
-// 不传载荷字节 —— 接收方按证书重建 Zero 块,到达计数语义不变(每块
-// 仍是一条信封)。Raw/hipSZ 非零载荷布局未变(kFormatVersion 不动)。
-constexpr std::uint16_t kWireVersion = 2;
+// v3:codec 注册表退役 hipsz(u8=1),新增 hipszp(u8=2;参数 = 误差界
+// 模式 u8 + 实际绝对界 f64 + 请求相对界 f64)。v2:块信封前缀追加
+// is_zero u8;零证书块只传信封(元数据 + 零标志),不传载荷字节 ——
+// 接收方按证书重建 Zero 块,到达计数语义不变(每块仍是一条信封)。
+constexpr std::uint16_t kWireVersion = 3;
 
 // 消息头:固定 13 字节(magic u32, version u16, type u8, count u16, payload_len u32)。
 constexpr std::size_t kMessageHeaderSize = 13;
 // 块信封固定前缀:id u64, codec u8, format_version u16, amplitude_count u32,
-// payload_len u32, is_zero u8(20 字节);codec 参数随 codec 追加(hipsz 再 +10)。
+// payload_len u32, is_zero u8(20 字节);codec 参数随 codec 追加
+// (hipszp 再 +17:bound_mode u8 + error_bound f64 + rel_error_bound f64)。
 constexpr std::size_t kEnvelopePrefixSize = 20;
 
 // codec 注册表:线格式用 u8,进程内用字符串;两端必须一致。
@@ -42,10 +44,10 @@ std::uint8_t codec_to_code(const std::string& codec);
 std::string codec_from_code(std::uint8_t code);
 
 // 信封头大小(不含 payload):按块元数据的 codec 参数部分。
-std::size_t envelope_header_size(const compression::BlockMeta& meta);
+std::size_t envelope_header_size(const codec::BlockMeta& meta);
 
 // 单块包上界 = 消息头 + 信封 + max(Raw 字节, 请求 codec 编码上界)
-// (回退载荷是 raw 字节,可超过 hipSZ 上界 —— 与 runtime 容量校验同式)。
+// (回退载荷是 raw 字节,可超过有损 codec 上界 —— 与 runtime 容量校验同式)。
 std::uint64_t single_block_upper_bound(const std::string& codec,
                                        std::uint32_t block_qubits);
 
@@ -58,12 +60,12 @@ std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
 // blocks 为非拥有指针,仅在本调用内解引用(调用者存储拷入消息即别名
 // 解除)。blocks 为空时返回空 vector(不产生空消息)。
 std::vector<std::byte> encode_message(
-    MessageType type, const std::vector<const compression::CompressedBlock*>& blocks);
+    MessageType type, const std::vector<const codec::CompressedBlock*>& blocks);
 
 // 解析并严格校验:magic/版本/类型已知/count 与实际信封数一致/payload_len
 // 与总长一致/未知 codec/整数溢出/剩余字节。失败抛 std::runtime_error
 // ("compqsim: wire: ..." —— 协议错误类)。
-std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
+std::vector<codec::CompressedBlock> decode_message(const std::byte* data,
                                                           std::size_t len);
 
 // 打包参数:K = 每条聚合消息的最大块数;B = 整条聚合消息字节上限(默认
@@ -77,7 +79,7 @@ struct PackingConfig {
 // 时独立成包(kBlockSingle,允许超 B)。空输入 → 无包。指针仅在本调用
 // 内解引用(与 encode_message 同一快照契约)。
 std::vector<std::vector<std::byte>> pack_blocks(
-    const std::vector<const compression::CompressedBlock*>& blocks, const PackingConfig& cfg);
+    const std::vector<const codec::CompressedBlock*>& blocks, const PackingConfig& cfg);
 
 }  // namespace communication
 }  // namespace compqsim

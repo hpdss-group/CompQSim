@@ -158,7 +158,7 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
   {
     std::uint64_t zero_blocks = 0;
     run.state.for_each_held(
-        [&](compqsim::BlockId, const compqsim::compression::CompressedBlock& b) {
+        [&](compqsim::BlockId, const compqsim::codec::CompressedBlock& b) {
           if (b.meta.is_zero) {
             ++zero_blocks;
           }
@@ -234,14 +234,14 @@ TEST_CASE("published outputs survive subsequent group encodes", "[runtime][raw]"
                                                    *context, state);
   };
 
-  std::vector<compqsim::compression::CompressedBlock> first = run_group(0);
+  std::vector<compqsim::codec::CompressedBlock> first = run_group(0);
   // 快照第一组载荷字节(独立副本,不经池)。
   std::vector<std::vector<std::byte>> snapshot;
   for (const auto& block : first) {
     const std::byte* data = compqsim::memory::block_payload_read(block);
     snapshot.emplace_back(data, data + block.meta.payload_len);
   }
-  const std::vector<compqsim::compression::CompressedBlock> second = run_group(1);
+  const std::vector<compqsim::codec::CompressedBlock> second = run_group(1);
   REQUIRE(first.size() == snapshot.size());
   REQUIRE(second.size() == first.size());
   for (std::size_t i = 0; i < first.size(); ++i) {
@@ -382,11 +382,11 @@ TEST_CASE("codec mismatch is rejected clearly", "[runtime][raw]") {
   const Circuit circuit = CircuitBuilder(2).h(0).build();
   Options options;
   options.device_id = 0;
-  options.codec = "hipsz";
+  options.codec = "hipszp";
   options.abs_error_bound = 1e-6;
-  // 本二进制未编入 hipSZ(测试目标以 WITH_HIPSZ=OFF 构建;ON 构建中
-  // 该路径由 hipSZ 契约测试覆盖)。
-#if !COMPQSIM_TESTS_WITH_HIPSZ
+  // 本二进制未编入 hipSZp(测试目标以 WITH_HIPSZP=OFF 构建;ON 构建中
+  // 该路径由 hipSZp 契约测试覆盖)。
+#if !COMPQSIM_TESTS_WITH_HIPSZP
   const ExecutionPlan p = plan(circuit, options);
   CHECK_THROWS_AS(compqsim::create_execution_context(options, p), std::runtime_error);
 #endif

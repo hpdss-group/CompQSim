@@ -18,7 +18,7 @@ CompQSim 的核心是构建一个 **Compressed-State-Native Quantum Simulator**�
 - 设计更适合量子态的压缩表示，如 Cartesian / Polar / cuSZp3；
 - 支持 block-level adaptive compression：按块选择表示与编码参数。
 
-*现状基础：块级 raw / hipSZ 双编码已是持久表示（严格误差界、守护 / 回退 / 混合编码）；尚未针对量子态分布特化表示，亦无块级自适应。*
+*现状基础：块级 raw / hipSZp 双编码已是持久表示（abs/rel 双误差界模式、守护 / 回退 / 混合编码；codec 经 src/codec 隔离层接入）；尚未针对量子态分布特化表示，亦无块级自适应。*
 
 ### 2. 优化电路切分｜Compression-Aware Execution
 

@@ -90,23 +90,23 @@ matrix_cases() {
     for sz in 5q 8q; do
       echo "ok|corpus/mqtbench/${fam}_${sz}.qasm|raw|0|0|0|"
       echo "ok|corpus/mqtbench/${fam}_${sz}.qasm|raw|0|4|6|"
-      echo "ok|corpus/mqtbench/${fam}_${sz}.qasm|hipsz|1e-6|0|0|--twice"
-      echo "ok|corpus/mqtbench/${fam}_${sz}.qasm|hipsz|1e-6|4|6|--twice"
+      echo "ok|corpus/mqtbench/${fam}_${sz}.qasm|hipszp|1e-6|0|0|--twice"
+      echo "ok|corpus/mqtbench/${fam}_${sz}.qasm|hipszp|1e-6|4|6|--twice"
     done
   done
   # 24q digest 档(入库副本,MQT 生成器发布):规模档回归,同族延续。
   for fam in "${mqt_families[@]}"; do
     echo "ok|tests/data/qasm/corpus/mqt24/${fam}_24q.qasm|raw|0|0|0|"
     echo "ok|tests/data/qasm/corpus/mqt24/${fam}_24q.qasm|raw|0|14|16|"
-    echo "ok|tests/data/qasm/corpus/mqt24/${fam}_24q.qasm|hipsz|1e-6|0|0|--twice"
-    echo "ok|tests/data/qasm/corpus/mqt24/${fam}_24q.qasm|hipsz|1e-6|14|16|--twice"
+    echo "ok|tests/data/qasm/corpus/mqt24/${fam}_24q.qasm|hipszp|1e-6|0|0|--twice"
+    echo "ok|tests/data/qasm/corpus/mqt24/${fam}_24q.qasm|hipszp|1e-6|14|16|--twice"
   done
   echo "reject|tests/data/qasm/reject/if_3q.qasm|raw|0|0|0|"
 }
 matrix_cases >"$run_dir/matrix.txt"
 
 # ---- 每例超时:串行锚点实测同类最慢 ×3,下限 300s(2026-10-14 锚点耗时表) ----
-# 依据:24q:hipsz:14 最慢 randomcircuit 408.5s×3≈1226→1230;其余桶最慢 ≤60.7s,
+# 依据:24q:hipszp:14 最慢 randomcircuit 408.5s×3≈1226→1230;其余桶最慢 ≤60.7s,
 # ×3 均低于下限,取 300。
 case_timeout() {  # codec b class(5q/8q→small,24q→24q)
   local codec=$1 b=$2 cls=$3
@@ -114,8 +114,8 @@ case_timeout() {  # codec b class(5q/8q→small,24q→24q)
     small:*)        echo 300;;
     24q:raw:0)      echo 300;;
     24q:raw:14)     echo 300;;
-    24q:hipsz:0)    echo 300;;
-    24q:hipsz:14)   echo 1230;;
+    24q:hipszp:0)    echo 300;;
+    24q:hipszp:14)   echo 1230;;
     *)              echo 600;;
   esac
 }
@@ -300,11 +300,11 @@ if [[ -n "$prof_bin" ]]; then
 fi
 
 python3 - "$root/tests/data/baseline/stage2_r1_raw.txt" \
-          "$root/tests/data/baseline/stage2_r1_hipsz.txt" "$run_dir" <<'PY'
+          "$root/tests/data/baseline/stage2_r1_hipszp.txt" "$run_dir" <<'PY'
 import re, sys
 
 OK_FIELDS = ["n", "codec", "eb", "b", "g", "norm", "digest", "blocks", "rounds", "det"]
-CNT_FIELDS = ["enc_raw", "enc_hipsz", "fallbacks"]
+CNT_FIELDS = ["enc_raw", "enc_hipszp", "fallbacks"]
 
 def load(path, codec_filter):
     ok, rej = {}, {}
@@ -347,7 +347,7 @@ for case in sorted(set(f_rej) | set(n_rej)):
     if f_rej.get(case) != n_rej.get(case):
         print(f"REJECT case={case} frozen={f_rej.get(case)} new={n_rej.get(case)}")
         all_ok = False
-for codec, frozen_file in (("raw", fraw), ("hipsz", fh)):
+for codec, frozen_file in (("raw", fraw), ("hipszp", fh)):
     f_ok, _ = load(frozen_file, codec)
     n_ok, _ = load(out + "/new_all.txt", codec)
     # Release 构建:统计字段未采集,只比数值记录。

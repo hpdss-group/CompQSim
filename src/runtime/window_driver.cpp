@@ -16,7 +16,7 @@
 
 #include "communication/mpi_session.hpp"
 #include "build_config.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/plan_validation.hpp"
@@ -37,7 +37,7 @@ namespace {
 
 // 契约构建:窗口级期望集合核对 —— 与两构建一致的块数单计数互补,把
 // "缺失/重复/意外块"具体化。期望集合来自调度快照 + 当前分布描述。
-void verify_expected_block_set(const std::vector<compression::CompressedBlock>& blocks,
+void verify_expected_block_set(const std::vector<codec::CompressedBlock>& blocks,
                                const std::set<BlockId>& expected, const char* stage) {
   std::set<BlockId> got;
   for (const auto& block : blocks) {
@@ -261,10 +261,10 @@ void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t
 // 组计算(executor 角色):输出即本 rank 的持久结果,首选设备驻留。
 // ④:经 GroupOperation 推进式执行,与预取交换交替推进(当前 Group 的
 // 设备工作期间推进下一窗口输入传输)。
-std::vector<compression::CompressedBlock> compute_window_groups(
+std::vector<codec::CompressedBlock> compute_window_groups(
     const Stage& stage, std::size_t stage_index, const StagePreparation& prep,
     const BlockGroupIterator& it, const WindowSchedule& window, const Options& options,
-    ExecutionContext& context, const std::map<BlockId, compression::CompressedBlock>& inputs,
+    ExecutionContext& context, const std::map<BlockId, codec::CompressedBlock>& inputs,
     const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
     communication::ExchangeOperation* prefetch_op) {
   std::uint64_t my_outputs = 0;
@@ -273,21 +273,21 @@ std::vector<compression::CompressedBlock> compute_window_groups(
       my_outputs += bpg;
     }
   }
-  std::vector<compression::CompressedBlock> outputs;
+  std::vector<codec::CompressedBlock> outputs;
   outputs.reserve(static_cast<std::size_t>(my_outputs));
 
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
     if (window.executor(g) != me) {
       continue;
     }
-    std::vector<const compression::CompressedBlock*> group_inputs(
+    std::vector<const codec::CompressedBlock*> group_inputs(
         static_cast<std::size_t>(bpg));
     // executor 即新持有者:全部输出首选设备驻留。
     std::vector<bool> device_outputs(static_cast<std::size_t>(bpg), true);
     for (std::uint64_t r = 0; r < bpg; ++r) {
       const BlockId id = it.block_id(g, r);
       const auto found = inputs.find(id);
-      const compression::CompressedBlock* src = nullptr;
+      const codec::CompressedBlock* src = nullptr;
       if (found != inputs.end()) {
         src = &found->second;  // 线格式到达的操作输入
       } else {
@@ -301,19 +301,19 @@ std::vector<compression::CompressedBlock> compute_window_groups(
     // 发布/撤销协议与身份语义。证书按当前组判定、随发布更新:后续阶段
     // 零块与非零伙伴重新同组时自然回到常规路径(无永久免算标记)。
     bool all_zero = true;
-    for (const compression::CompressedBlock* src : group_inputs) {
+    for (const codec::CompressedBlock* src : group_inputs) {
       if (!src->meta.is_zero) {
         all_zero = false;
         break;
       }
     }
     if (all_zero) {
-      const compression::CodecParams requested = compression::make_requested_params(
-          options.codec, options.abs_error_bound);
+      const codec::CodecParams requested = codec::make_requested_params(
+          options.codec, options.abs_error_bound, options.rel_error_bound);
       const std::uint32_t block_amps =
           static_cast<std::uint32_t>(std::uint64_t{1} << it.layout().block_qubits);
       for (std::uint64_t r = 0; r < bpg; ++r) {
-        outputs.push_back(compression::make_zero_block(it.block_id(g, r), options.codec,
+        outputs.push_back(codec::make_zero_block(it.block_id(g, r), options.codec,
                                                        requested, block_amps));
       }
       trace_exec(stage_index, g, me);  // 组由本 rank 完成(exactly-once 不变)
@@ -355,13 +355,13 @@ std::vector<compression::CompressedBlock> compute_window_groups(
 // 无载荷,守卫只验证证书不变量。新旧载荷共存峰值仅契约/统计构建维护
 //(正式构建不执行 pending 累计)。
 void publish_outputs(CompressedState& state, const Options& options,
-                     std::vector<compression::CompressedBlock> outputs,
+                     std::vector<codec::CompressedBlock> outputs,
                      std::uint64_t block_bytes, std::uint64_t capacity_bound) {
   [[maybe_unused]] std::uint64_t pending_bytes = 0;
   for (auto& block : outputs) {
     if (block.meta.is_zero) {
       if constexpr (kContractChecks) {
-        if (!compression::zero_certificate_consistent(block.meta) ||
+        if (!codec::zero_certificate_consistent(block.meta) ||
             !block.payload.null()) {
           throw_protocol("zero-certificated output block " + std::to_string(block.id) +
                          " carries a payload");
@@ -374,7 +374,7 @@ void publish_outputs(CompressedState& state, const Options& options,
       throw_protocol("output block " + std::to_string(block.id) +
                      " payload exceeds capacity bound");
     }
-    if (block.meta.codec == compression::kCodecRaw &&
+    if (block.meta.codec == codec::kCodecRaw &&
         block.meta.payload_len != block_bytes) {
       throw_protocol("raw output block " + std::to_string(block.id) +
                      " payload length mismatch");
@@ -406,7 +406,7 @@ void verify_stage_distribution(const BlockGroupIterator& it,
     }
   }
   std::set<BlockId> held;
-  state.for_each_held([&held](BlockId id, const compression::CompressedBlock&) {
+  state.for_each_held([&held](BlockId id, const codec::CompressedBlock&) {
     held.insert(id);
   });
   if (held != expected) {
@@ -503,7 +503,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   }
   const std::uint64_t block_bytes = plan.layout.block_bytes();
   const std::uint64_t capacity_bound =
-      std::max(compression::max_encoded_bytes(options.codec, b), block_bytes);
+      std::max(codec::max_encoded_bytes(options.codec, b), block_bytes);
   const std::uint64_t window_budget =
       options.window_host_budget_mb == 0
           ? 0
@@ -521,6 +521,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     BlockGroupIterator it(plan.layout, stage.inner);
     const std::uint64_t bpg = it.blocks_per_group();
     const std::uint64_t group_count = it.group_count();
+    // 本轮(Stage)编码误差界累计:GroupOperation 在每个编码结果就绪时
+    // 更新(rel 模式为逐块解析后的实际绝对界);轮末推入记录后复位。
+    stats.round_codec_eb_max = 0.0;
     // 有效工作集范围 = 当前 Stage 的组规模(Gate/Scale/扫描按此作用)。
     context.set_valid_range(bpg << b);
 
@@ -567,7 +570,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         flow = plan_input_flow(it, window, current, state, bpg, me);
         input_op = exchange.begin(std::move(flow.outbound));
       }
-      std::vector<compression::CompressedBlock> arrived = input_op.complete();
+      std::vector<codec::CompressedBlock> arrived = input_op.complete();
       if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
         throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
                        " blocks, expected " + std::to_string(flow.expected_arrivals) +
@@ -588,7 +591,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         }
         verify_expected_block_set(arrived, expected_arrival_ids, "input exchange");
       }
-      std::map<BlockId, compression::CompressedBlock> inputs;
+      std::map<BlockId, codec::CompressedBlock> inputs;
       for (auto& block : arrived) {
         inputs.emplace(block.id, std::move(block));
       }
@@ -622,7 +625,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       }
 
       // ---- 组计算(推进式;与预取交换交替推进)→ 本地发布 ----
-      std::vector<compression::CompressedBlock> outputs = compute_window_groups(
+      std::vector<codec::CompressedBlock> outputs = compute_window_groups(
           stage, si, prep, it, window, options, context, inputs, state, bpg, me, stats,
           prefetch.active ? &prefetch.op : nullptr);
       publish_outputs(state, options, std::move(outputs), block_bytes, capacity_bound);
@@ -645,10 +648,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     if constexpr (kProfiling) {
       stats.stages++;
     }
-    // 每个 Stage 一轮完整重编码的约定误差界(Raw 轮为零);与统计开关
+    // 每个 Stage 一轮完整重编码的约定误差界(各块解析后实际界取最大;
+    // 无编码块的轮为 0 —— 零跳过轮是无损往返,界不增);与统计开关
     // 无关,恒记录(D3 数值契约)。
-    stats.encode_round_error_bounds.push_back(
-        options.codec == compression::kCodecRaw ? 0.0 : options.abs_error_bound);
+    stats.encode_round_error_bounds.push_back(stats.round_codec_eb_max);
   }
 
 

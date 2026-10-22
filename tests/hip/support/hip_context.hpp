@@ -1,5 +1,5 @@
 // 设备 + stream 的 RAII 上下文(P1 单设备:device 0)。此前
-// executor_hip_tests 本地持有同名类,hipsz_contract_tests 六个用例逐处
+// executor_hip_tests 本地持有同名类,hipszp_contract_tests 各用例逐处
 // 手写 SetDevice/Create/Destroy 样板 —— 统一收敛到此。
 #pragma once
 

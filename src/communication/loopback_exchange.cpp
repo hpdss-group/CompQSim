@@ -26,7 +26,7 @@ struct LoopbackNetwork::Impl {
     bool errored = false;     // begin 校验失败(仍参与本轮确认)
     bool poisoned = false;    // 曾有操作被放弃 → 拒绝后续 begin
     std::vector<std::pair<int, std::vector<std::vector<std::byte>>>> outbound;
-    std::vector<compression::CompressedBlock> received;
+    std::vector<codec::CompressedBlock> received;
     std::string error;
   };
 
@@ -73,7 +73,7 @@ struct LoopbackOp : ExchangeOperation::Impl {
       for (const auto& [dst, packets] : ep.outbound) {
         for (const auto& packet : packets) {
           // 回环传输:逐包走完整线格式解析与校验(与 MPI 接收路径同源)。
-          std::vector<compression::CompressedBlock> blocks =
+          std::vector<codec::CompressedBlock> blocks =
               decode_message(packet.data(), packet.size());
           auto& dst_state = net->endpoints[static_cast<std::size_t>(dst)];
           dst_state.received.insert(dst_state.received.end(),
@@ -84,7 +84,7 @@ struct LoopbackOp : ExchangeOperation::Impl {
     }
   }
 
-  std::vector<compression::CompressedBlock> complete() override {
+  std::vector<codec::CompressedBlock> complete() override {
     if (finished) {
       throw std::invalid_argument("compqsim: loopback: rank " + std::to_string(st->rank) +
                                   " complete() called twice on the same exchange operation");
@@ -142,7 +142,7 @@ struct LoopbackOp : ExchangeOperation::Impl {
     finished = true;
   }
 
-  std::vector<compression::CompressedBlock> consume_and_take() {
+  std::vector<codec::CompressedBlock> consume_and_take() {
     consume();
     return std::move(st->received);
   }

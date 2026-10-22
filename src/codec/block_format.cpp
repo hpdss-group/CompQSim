@@ -1,4 +1,4 @@
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -7,7 +7,7 @@
 #include "memory/memory_manager.hpp"
 
 namespace compqsim {
-namespace compression {
+namespace codec {
 namespace {
 
 [[noreturn]] void throw_invalid(const std::string& what) {
@@ -43,18 +43,29 @@ void CompressedBlock::reset() noexcept {
   payload = kNullBuffer;
 }
 
-CodecParams make_requested_params(const std::string& codec, double abs_error_bound) {
+CodecParams make_requested_params(const std::string& codec, double abs_error_bound,
+                                  double rel_error_bound) {
   if (codec == kCodecRaw) {
     return RawParams{};
   }
-  if (codec == kCodecHipSZ) {
-    if (!(abs_error_bound > 0.0)) {
-      throw_invalid("hipsz codec requires abs_error_bound > 0");
+  if (codec == kCodecHipSZp) {
+    const bool abs_mode = abs_error_bound > 0.0;
+    const bool rel_mode = rel_error_bound > 0.0;
+    if (abs_mode == rel_mode) {
+      throw_invalid("hipszp codec requires exactly one of abs_error_bound / "
+                    "rel_error_bound > 0");
     }
-    HipSZParams params;
-    params.mode = 0;
-    params.error_bound = abs_error_bound;
-    params.component_layout = 0;
+    HipSZpParams params;
+    if (abs_mode) {
+      params.bound_mode = kBoundModeAbs;
+      params.error_bound = abs_error_bound;  // 即内核消费值,无需解析
+      params.rel_error_bound = 0.0;
+    } else {
+      params.bound_mode = kBoundModeRel;
+      // error_bound 留 0:编码守护就绪后按 rel × max|x| 逐块解析回填。
+      params.error_bound = 0.0;
+      params.rel_error_bound = rel_error_bound;
+    }
     return params;
   }
   throw_invalid("unknown codec \"" + codec + "\"");
@@ -85,7 +96,7 @@ std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qu
   if (codec == kCodecRaw) {
     return amps * 16;
   }
-  if (codec == kCodecHipSZ) {
+  if (codec == kCodecHipSZp) {
     const std::uint64_t nb_ele = amps * 2;  // 交错 re/im 的 double 数
     const std::uint64_t payload_blocks = (nb_ele + 31) / 32;
     const std::uint64_t rate_ofs = ((nb_ele + 32767) / 32768) * 1024;
@@ -94,5 +105,5 @@ std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qu
   throw_invalid("max_encoded_bytes: unknown codec \"" + codec + "\"");
 }
 
-}  // namespace compression
+}  // namespace codec
 }  // namespace compqsim

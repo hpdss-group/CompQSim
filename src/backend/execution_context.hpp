@@ -22,7 +22,7 @@
 #include "backend/executor.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "planner/execution_plan.hpp"
 
 namespace compqsim {
@@ -40,7 +40,7 @@ namespace compqsim {
 //   任一落点),persist 提交后载荷完成由 poll_persists/synchronize 收口
 //   —— 既有契约。
 struct EncodedResult {
-  compression::BlockMeta meta;     // 实际元数据(最终 codec 与 payload_len)
+  codec::BlockMeta meta;     // 实际元数据(最终 codec 与 payload_len)
   std::uint64_t length = 0;        // 实际编码长度(== meta.payload_len)
   std::uint64_t token = 0;         // 消费身份(上下文校验;防陈旧结果 persist)
   std::uint64_t ws_rank = 0;       // 载荷来源:工作集槽位(Raw/回退)
@@ -61,7 +61,7 @@ struct AsyncEncode {
   std::uint64_t token = 0;      // 消费身份(转 EncodedResult 时携带)
   std::uint64_t ws_rank = 0;    // 工作集槽位
   std::uint32_t block_qubits = 0;
-  compression::CodecParams requested;
+  codec::CodecParams requested;
 };
 
 class ExecutionContext {
@@ -74,14 +74,14 @@ class ExecutionContext {
   virtual const void* workspace_handle() const = 0;
 
   // 上传一个块的编码载荷到工作集槽位 rank(Raw:直达槽位,即恒等解码)。
-  virtual void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
+  virtual void upload_block(std::uint64_t rank, const codec::BlockMeta& meta,
                             const std::byte* payload, std::uint64_t len) = 0;
   // 设备驻留载荷的上传(D2D;同 upload_block 语义,来源为 MemoryManager
   // Device 槽的设备指针)。②起可用。
-  virtual void upload_block_device(std::uint64_t rank, const compression::BlockMeta& meta,
+  virtual void upload_block_device(std::uint64_t rank, const codec::BlockMeta& meta,
                                    const void* device_payload, std::uint64_t len) = 0;
   // 设备解码:槽位 rank 的载荷 → 工作集(Raw:no-op)。
-  virtual void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) = 0;
+  virtual void decode_block(std::uint64_t rank, const codec::BlockMeta& meta) = 0;
   // 零证书输入的物化:把槽位 rank 的块区域(2^block_qubits 振幅)清为
   // 全 +0.0。与解码零编码载荷逐位一致(适配契约:解码前 memset 0,
   // rate-0 块不写入);替代上传+解码,不产生任何搬运字节。
@@ -99,12 +99,12 @@ class ExecutionContext {
   // raw 字节时落 Raw 回退并如实写回 meta(D3)。同步语义(查询/初始化
   // 等安全点路径)= begin_encode + advance_encode 至就绪。
   virtual EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits,
-                                     const compression::CodecParams& requested) = 0;
+                                     const codec::CodecParams& requested) = 0;
 
   // ④:启动槽位 rank 的异步编码(Raw 立即 kRawReady;hipSZ 提交守护
   // 扫描后返回 kGuardPending)。同一槽位至多一个在途 AsyncEncode。
   virtual AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits,
-                                   const compression::CodecParams& requested) = 0;
+                                   const codec::CodecParams& requested) = 0;
   // 推进:守护结果就绪 → 编码或 Raw 决策;压缩长度就绪 → 填 out 并返回
   // true(此后可构造 EncodedResult 并 persist)。未就绪返回 false(不阻
   // 塞)。非有限振幅仍为模拟失败(抛出)。同步等待由调用方循环实现。

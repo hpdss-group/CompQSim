@@ -88,7 +88,7 @@ class Job:
         self.ranks = ranks
         self.eps_spec = eps_spec
         self.eps, self.alpha = resolve_epsilon(eps_spec, size) if (
-            mode == "blocked-hipsz" and eps_spec is not None) else (None, None)
+            mode == "blocked-hipszp" and eps_spec is not None) else (None, None)
         merged = dict(defaults)
         merged.update({k: v for k, v in run_cfg.items()
                        if k not in ("family", "sizes", "modes", "instance",

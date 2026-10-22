@@ -227,13 +227,13 @@ TEST_CASE("residency and demotion: publish, materialize, accounting", "[memory][
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
   const std::uint64_t set = mgr.create_auto_set();
 
-  compqsim::compression::BlockMeta meta;
-  meta.codec = compqsim::compression::kCodecRaw;
+  compqsim::codec::BlockMeta meta;
+  meta.codec = compqsim::codec::kCodecRaw;
   meta.amplitude_count = 16;
   meta.payload_len = 256;
 
   // 设备驻留发布 → 宿主取回语义(降级 D2H)。
-  compqsim::compression::CompressedBlock block;
+  compqsim::codec::CompressedBlock block;
   block.id = 1;
   block.meta = meta;
   block.payload = mgr.allocate_payload(256, MemoryTier::kDevice, 0);
@@ -363,7 +363,7 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   // 编码/持久化影响(临时编码缓冲按槽位串行复用,流序保证)。
   const compqsim::Circuit circuit = mixed_circuit(10);
   compqsim::Options options = raw_options(4, 6);
-  options.codec = "hipsz";
+  options.codec = "hipszp";
   options.abs_error_bound = 1e-6;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
   auto context = compqsim::create_execution_context(options, p);
@@ -375,7 +375,7 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   compqsim::BlockGroupIterator it(p.layout, stage.inner);
   REQUIRE(it.group_count() >= 2);
 
-  const std::vector<compqsim::compression::CompressedBlock> out0 =
+  const std::vector<compqsim::codec::CompressedBlock> out0 =
       compqsim::test::run_group_to_completion(stage, prep, it, 0, options,
                                               *context, state);
   std::vector<std::vector<std::byte>> snapshot;

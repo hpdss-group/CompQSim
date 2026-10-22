@@ -16,11 +16,11 @@
 #include "build_config.hpp"
 #include "communication/mpi_session.hpp"
 #include "communication/wire_format.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "memory/memory_manager.hpp"
 
 namespace comm = compqsim::communication;
-namespace cf = compqsim::compression;
+namespace cf = compqsim::codec;
 
 namespace {
 

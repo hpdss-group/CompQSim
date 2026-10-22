@@ -5,7 +5,7 @@
   "chains": true,
   "defaults": {
     "ranks": [1],
-    "modes": ["blocked-hipsz"],
+    "modes": ["blocked-hipszp"],
     "b": 20,
     "g": 26,
     "repeats": 1,

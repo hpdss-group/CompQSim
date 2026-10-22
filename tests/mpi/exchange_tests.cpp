@@ -11,7 +11,7 @@
 
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "memory/memory_manager.hpp"
 
 namespace comm = compqsim::communication;
@@ -20,7 +20,7 @@ using comm::ExchangeConfig;
 using comm::ExchangeOperation;
 using comm::MpiBlockExchange;
 using comm::OutboundBlocks;
-namespace cf = compqsim::compression;
+namespace cf = compqsim::codec;
 namespace mem = compqsim::memory;
 
 namespace {

@@ -47,7 +47,7 @@
 #include <vector>
 
 #include "communication/wire_format.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 
 namespace compqsim {
 namespace communication {
@@ -59,7 +59,7 @@ namespace communication {
 // 打包时的线格式成帧)。
 struct OutboundBlocks {
   int dst = 0;
-  std::vector<const compression::CompressedBlock*> blocks;
+  std::vector<const codec::CompressedBlock*> blocks;
 };
 
 // 交换配置(纯性能参数,不进计划指纹):打包阈值 + 校验上界与预算。
@@ -81,7 +81,7 @@ class ExchangeOperation {
 
   // 集体完成(见顶部状态机;④ = 轮询至完成后解包)。移动后/缺省对象
   // 上调用 = 抛 std::invalid_argument。
-  std::vector<compression::CompressedBlock> complete();
+  std::vector<codec::CompressedBlock> complete();
 
   // 非阻塞推进:在途请求全部完成 → 返回 true(此后 complete() 仅解包,
   // 不再等待);未完成返回 false。无在途(未贴出/已完成/回环)→ 恒 true。
@@ -90,7 +90,7 @@ class ExchangeOperation {
   // 内部实现接口(具体交换实现持有;非公共契约)。
   struct Impl {
     virtual ~Impl() = default;
-    virtual std::vector<compression::CompressedBlock> complete() = 0;
+    virtual std::vector<codec::CompressedBlock> complete() = 0;
     // ④:非阻塞推进(默认无在途 → true)。
     virtual bool poll() { return true; }
     // pending 析构路径:贴出前的本地清理 + 毒化 + 诊断;贴出后的中止

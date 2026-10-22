@@ -8,9 +8,12 @@
 //   - block_qubits:持久分块位宽 b;0 ⇒ min(n, 16)。
 //   - group_qubits:工作集总位宽上限(= b + 额外高位数);0 ⇒ min(n, 22)。
 //     工作集字节 = 16 * 2^group_qubits。
-//   - codec:块编码格式,"raw" | "hipsz"。
-//   - abs_error_bound:仅 codec=="hipsz" 时有效,每实分量的绝对误差界
-//     (严格界,不是相对界);必须 > 0 且有限。
+//   - codec:块编码格式,"raw" | "hipszp"。
+//   - abs_error_bound / rel_error_bound:仅 codec=="hipszp" 时有效,且
+//     二选一(恰一个 > 0)。abs = 每实分量的绝对误差界(严格界);
+//     rel = 逐块相对误差控制:每块实际绝对界 = rel × 块内最大 |实分量|,
+//     由编码守护解析并随块元数据持久。rel ∈ [1e-9, 1](下限保证量化
+//     值不溢出,见 hipszp 适配的 quantization_safe)。
 //   - device_memory_budget_mb:设备显存预算(MiB);0 ⇒ 按设备当前空闲。
 //   - host_memory_budget_mb:Host 内存预算(MiB):会话内本 rank 的 Host 层
 //     总占用(持久载荷池+池空闲保留+pinned staging+查询缓存);超限时先
@@ -35,6 +38,7 @@ struct Options {
   std::size_t group_qubits = 0;
   std::string codec = "raw";
   double abs_error_bound = 0.0;
+  double rel_error_bound = 0.0;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;
   std::size_t aggregate_blocks = 8;

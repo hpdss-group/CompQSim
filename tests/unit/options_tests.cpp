@@ -83,23 +83,43 @@ TEST_CASE("options validates codec and error bound", "[options]") {
   bad_codec.codec = "cuda";
   CHECK_THROWS_AS(bad_codec.validate(), std::invalid_argument);
 
-  Options hipsz;
-  hipsz.codec = "hipsz";
-  hipsz.abs_error_bound = 1e-6;
-  REQUIRE_NOTHROW(hipsz.validate());
+  Options hipszp;
+  hipszp.codec = "hipszp";
+  hipszp.abs_error_bound = 1e-6;
+  REQUIRE_NOTHROW(hipszp.validate());
+
+  Options rel_bound;
+  rel_bound.codec = "hipszp";
+  rel_bound.rel_error_bound = 1e-4;
+  REQUIRE_NOTHROW(rel_bound.validate());
 
   Options zero_bound;
-  zero_bound.codec = "hipsz";
+  zero_bound.codec = "hipszp";
   CHECK_THROWS_AS(zero_bound.validate(), std::invalid_argument);
 
+  Options both_bounds;
+  both_bounds.codec = "hipszp";
+  both_bounds.abs_error_bound = 1e-6;
+  both_bounds.rel_error_bound = 1e-4;
+  CHECK_THROWS_AS(both_bounds.validate(), std::invalid_argument);
+
+  Options tiny_rel;
+  tiny_rel.codec = "hipszp";
+  tiny_rel.rel_error_bound = 1e-12;  // 低于量化可满足域 [1e-9, 1]
+  CHECK_THROWS_AS(tiny_rel.validate(), std::invalid_argument);
+
   Options nan_bound;
-  nan_bound.codec = "hipsz";
+  nan_bound.codec = "hipszp";
   nan_bound.abs_error_bound = std::nan("");
   CHECK_THROWS_AS(nan_bound.validate(), std::invalid_argument);
 
   Options raw_with_bound;
   raw_with_bound.abs_error_bound = 1e-6;
   CHECK_THROWS_AS(raw_with_bound.validate(), std::invalid_argument);
+
+  Options raw_with_rel;
+  raw_with_rel.rel_error_bound = 1e-4;
+  CHECK_THROWS_AS(raw_with_rel.validate(), std::invalid_argument);
 }
 
 TEST_CASE("options validates memory budgets", "[options]") {

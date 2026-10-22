@@ -81,10 +81,12 @@ void put_f64(std::vector<std::byte>& out, double v) {
 }
 
 constexpr std::uint8_t kCodecRawCode = 0;
-constexpr std::uint8_t kCodecHipSZCode = 1;
+// u8=1 已随 hipsz codec 退役(载荷不可解码,不复用:跨版本混跑必须
+// 显式报"未知 codec",不得静默误解参数)。
+constexpr std::uint8_t kCodecHipSZpCode = 2;
 
-void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
-  if (!compression::zero_certificate_consistent(block.meta)) {
+void write_envelope(std::vector<std::byte>& out, const codec::CompressedBlock& block) {
+  if (!codec::zero_certificate_consistent(block.meta)) {
     throw_wire("zero-certificated block " + std::to_string(block.id) +
                " carries payload_len " + std::to_string(block.meta.payload_len));
   }
@@ -94,12 +96,12 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
   put_u32(out, block.meta.amplitude_count);
   put_u32(out, block.meta.payload_len);
   out.push_back(static_cast<std::byte>(block.meta.is_zero ? 1 : 0));
-  if (const auto* raw = std::get_if<compression::RawParams>(&block.meta.params)) {
+  if (const auto* raw = std::get_if<codec::RawParams>(&block.meta.params)) {
     (void)raw;  // raw 无参数
-  } else if (const auto* hipsz = std::get_if<compression::HipSZParams>(&block.meta.params)) {
-    out.push_back(static_cast<std::byte>(hipsz->mode));
-    put_f64(out, hipsz->error_bound);
-    out.push_back(static_cast<std::byte>(hipsz->component_layout));
+  } else if (const auto* hipszp = std::get_if<codec::HipSZpParams>(&block.meta.params)) {
+    out.push_back(static_cast<std::byte>(hipszp->bound_mode));
+    put_f64(out, hipszp->error_bound);
+    put_f64(out, hipszp->rel_error_bound);
   } else {
     throw_wire("block codec \"" + block.meta.codec + "\" has no wire encoding");
   }
@@ -114,28 +116,28 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
 }  // namespace
 
 std::uint8_t codec_to_code(const std::string& codec) {
-  if (codec == compression::kCodecRaw) return kCodecRawCode;
-  if (codec == compression::kCodecHipSZ) return kCodecHipSZCode;
+  if (codec == codec::kCodecRaw) return kCodecRawCode;
+  if (codec == codec::kCodecHipSZp) return kCodecHipSZpCode;
   throw_wire("unknown codec \"" + codec + "\" has no registry code");
 }
 
 std::string codec_from_code(std::uint8_t code) {
   switch (code) {
     case kCodecRawCode:
-      return compression::kCodecRaw;
-    case kCodecHipSZCode:
-      return compression::kCodecHipSZ;
+      return codec::kCodecRaw;
+    case kCodecHipSZpCode:
+      return codec::kCodecHipSZp;
     default:
       throw_wire("unknown codec code " + std::to_string(static_cast<int>(code)));
   }
 }
 
-std::size_t envelope_header_size(const compression::BlockMeta& meta) {
-  if (meta.codec == compression::kCodecRaw) {
+std::size_t envelope_header_size(const codec::BlockMeta& meta) {
+  if (meta.codec == codec::kCodecRaw) {
     return kEnvelopePrefixSize;
   }
-  if (meta.codec == compression::kCodecHipSZ) {
-    return kEnvelopePrefixSize + 10;  // mode u8 + error_bound f64 + layout u8
+  if (meta.codec == codec::kCodecHipSZp) {
+    return kEnvelopePrefixSize + 17;  // bound_mode u8 + error_bound f64 + rel f64
   }
   throw_wire("unknown codec \"" + meta.codec + "\"");
 }
@@ -146,10 +148,10 @@ std::uint64_t single_block_upper_bound(const std::string& codec,
   // —— 与 runtime 容量校验同式。
   const std::uint64_t raw_bytes = std::uint64_t{1} << (block_qubits + 4);  // 2^b × 16
   const std::uint64_t block_bound =
-      std::max(compression::max_encoded_bytes(codec, block_qubits), raw_bytes);
+      std::max(codec::max_encoded_bytes(codec, block_qubits), raw_bytes);
   // 信封参数部分按该 codec 的最大信封取(raw 信封更小,不影响上界)。
   const std::uint64_t envelope =
-      codec == compression::kCodecHipSZ ? kEnvelopePrefixSize + 10 : kEnvelopePrefixSize;
+      codec == codec::kCodecHipSZp ? kEnvelopePrefixSize + 17 : kEnvelopePrefixSize;
   return kMessageHeaderSize + envelope + block_bound;
 }
 
@@ -160,7 +162,7 @@ std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
 }
 
 std::vector<std::byte> encode_message(
-    MessageType type, const std::vector<const compression::CompressedBlock*>& blocks) {
+    MessageType type, const std::vector<const codec::CompressedBlock*>& blocks) {
   if (blocks.empty()) {
     return {};
   }
@@ -176,7 +178,7 @@ std::vector<std::byte> encode_message(
   put_u16(out, static_cast<std::uint16_t>(blocks.size()));
   const std::size_t payload_len_pos = out.size();
   put_u32(out, 0);  // 占位,信封写完后回填
-  for (const compression::CompressedBlock* block : blocks) {
+  for (const codec::CompressedBlock* block : blocks) {
     write_envelope(out, *block);
   }
   const std::uint32_t payload_len =
@@ -192,7 +194,7 @@ std::vector<std::byte> encode_message(
   return out;
 }
 
-std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
+std::vector<codec::CompressedBlock> decode_message(const std::byte* data,
                                                           std::size_t len) {
   // 解析必需骨架(两构建一致):头部/信封字段必须读出以推进位置,count
   // 是循环边界,payload_len 是定位下一块的唯一依据,未知 codec 码无法
@@ -232,10 +234,10 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     (void)type;
     (void)payload_len;
   }
-  std::vector<compression::CompressedBlock> blocks;
+  std::vector<codec::CompressedBlock> blocks;
   blocks.reserve(count);
   for (std::uint16_t i = 0; i < count; ++i) {
-    compression::CompressedBlock block;
+    codec::CompressedBlock block;
     block.id = r.u64();
     const std::uint8_t codec_code = r.u8();
     block.meta.codec = codec_from_code(codec_code);
@@ -249,17 +251,17 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
       }
     }
     block.meta.is_zero = is_zero_raw != 0;
-    if (block.meta.codec == compression::kCodecRaw) {
-      block.meta.params = compression::RawParams{};
+    if (block.meta.codec == codec::kCodecRaw) {
+      block.meta.params = codec::RawParams{};
     } else {
-      compression::HipSZParams params;
-      params.mode = r.u8();
+      codec::HipSZpParams params;
+      params.bound_mode = r.u8();
       params.error_bound = r.f64();
-      params.component_layout = r.u8();
+      params.rel_error_bound = r.f64();
       block.meta.params = params;
     }
     if constexpr (kContractChecks) {
-      if (!compression::zero_certificate_consistent(block.meta)) {
+      if (!codec::zero_certificate_consistent(block.meta)) {
         throw_wire("zero-certificated block " + std::to_string(block.id) +
                    " declares payload_len " + std::to_string(block.meta.payload_len));
       }
@@ -290,16 +292,16 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
 }
 
 std::vector<std::vector<std::byte>> pack_blocks(
-    const std::vector<const compression::CompressedBlock*>& blocks, const PackingConfig& cfg) {
+    const std::vector<const codec::CompressedBlock*>& blocks, const PackingConfig& cfg) {
   std::vector<std::vector<std::byte>> packets;
-  std::vector<const compression::CompressedBlock*> batch;
+  std::vector<const codec::CompressedBlock*> batch;
   const auto flush = [&]() {
     if (!batch.empty()) {
       packets.push_back(encode_message(MessageType::kBlockBatch, batch));
       batch.clear();
     }
   };
-  for (const compression::CompressedBlock* block : blocks) {
+  for (const codec::CompressedBlock* block : blocks) {
     const std::uint64_t incremental =
         envelope_header_size(block->meta) + block->meta.payload_len + kMessageHeaderSize;
     if (incremental > cfg.max_message_bytes) {
@@ -307,13 +309,13 @@ std::vector<std::vector<std::byte>> pack_blocks(
       flush();
       packets.push_back(encode_message(
           MessageType::kBlockSingle,
-          std::vector<const compression::CompressedBlock*>{block}));
+          std::vector<const codec::CompressedBlock*>{block}));
       continue;
     }
     const std::uint64_t current = batch.empty() ? 0 : [&] {
       // 当前批已含消息头与全部信封;精确累计避免重复计算头开销。
       std::uint64_t bytes = kMessageHeaderSize;
-      for (const compression::CompressedBlock* b : batch) {
+      for (const codec::CompressedBlock* b : batch) {
         bytes += envelope_header_size(b->meta) + b->meta.payload_len;
       }
       return bytes;

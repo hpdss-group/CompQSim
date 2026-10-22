@@ -60,7 +60,7 @@ namespace {
                             stats.blocks_materialized,
                             stats.blocks_encoded,
                             stats.encode_calls_raw,
-                            stats.encode_calls_hipsz,
+                            stats.encode_calls_hipszp,
                             stats.raw_fallbacks,
                             stats.bytes_h2d,
                             stats.bytes_d2h,
@@ -84,7 +84,7 @@ namespace {
   stats.blocks_materialized = sums[1];
   stats.blocks_encoded = sums[2];
   stats.encode_calls_raw = sums[3];
-  stats.encode_calls_hipsz = sums[4];
+  stats.encode_calls_hipszp = sums[4];
   stats.raw_fallbacks = sums[5];
   stats.bytes_h2d = sums[6];
   stats.bytes_d2h = sums[7];

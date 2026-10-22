@@ -19,7 +19,7 @@ ExchangeOperation::~ExchangeOperation() {
   }
 }
 
-std::vector<compression::CompressedBlock> ExchangeOperation::complete() {
+std::vector<codec::CompressedBlock> ExchangeOperation::complete() {
   if (!impl_) {
     throw std::invalid_argument(
         "compqsim: exchange: complete() on a moved-from or absent operation");

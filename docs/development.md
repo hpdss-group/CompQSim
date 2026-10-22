@@ -17,20 +17,27 @@ cmake --preset dtk-hip-release -DCOMPQSIM_CATCH2_SOURCE=/path/to/Catch2-v3.5.2
 cmake --preset dtk-hip-release -DCOMPQSIM_CATCH2_TAG=<tag>
 ```
 
-### hipSZ（vendored，不入库）
+### hipSZp（vendored，不入库）
 
-`COMPQSIM_WITH_HIPSZ=ON` 时默认查找 vendored 安装 `third-party/hipSZ/install`，可用 `-DHIPSZ_ROOT=` 指向其它安装；不做目录探测自动开启。首次使用需获取并构建（上游：<https://gitee.com/li-zixuan01/hipSZ.git>，BSD-3-Clause）：
+`COMPQSIM_WITH_HIPSZP=ON` 时默认查找 vendored 安装 `third-party/hipSZp/install`，可用 `-DHIPSZP_ROOT=` 指向其它安装；不做目录探测自动开启。hipSZp 是 cuSZp v3.0.0 的 HIP 移植版（<https://github.com/Lizixuan05/hipSZp>，BSD-3-Clause；vendored 版本与提交号见 `third-party/hipSZp/NOTICE.md`）。首次使用需获取并构建：
 
 ```bash
-git clone https://gitee.com/li-zixuan01/hipSZ.git third-party/hipSZ
-cmake -S third-party/hipSZ -B third-party/hipSZ/build \
+git clone https://github.com/Lizixuan05/hipSZp.git third-party/hipSZp
+cmake -S third-party/hipSZp -B third-party/hipSZp/build \
       -DCMAKE_HIP_COMPILER=/opt/dtk-26.04/llvm/bin/clang++ \
+      -DCMAKE_HIP_PLATFORM=amd \
       -DCMAKE_HIP_ARCHITECTURES=gfx936 \
       -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_INSTALL_PREFIX="$PWD/third-party/hipSZ/install"
-cmake --build third-party/hipSZ/build -j
-cmake --install third-party/hipSZ/build
+      -DCMAKE_INSTALL_PREFIX="$PWD/third-party/hipSZp/install"
+cmake --build third-party/hipSZp/build -j
+cmake --install third-party/hipSZp/build
+rm -rf third-party/hipSZp/install && cp -r third-party/hipSZp/build/install third-party/hipSZp/install
 ```
+
+codec 隔离层：`src/codec/`（块格式与元数据 + `DeviceCodec` 设备接口），
+hipSZp 实现在 `src/codec/hipszp/`（hipSZp 头唯一允许出现的源码目录，
+`scripts/check_deps.sh` 守卫）。接入新 codec = 新增 `src/codec/<name>/`
+实现 DeviceCodec + 工厂加臂 + 参数变体/容量公式/线注册表各一条。
 
 ## 构建配置
 
@@ -40,7 +47,7 @@ cmake --install third-party/hipSZ/build
 |---|---|---|
 | `COMPQSIM_BUILD_HIP` | OFF | HIP 后端（生产执行路径唯一） |
 | `COMPQSIM_WITH_MPI` | OFF | 分布式执行层 `compqsim_dist`（`simulate()` 唯一实现）与 MPI 测试 |
-| `COMPQSIM_WITH_HIPSZ` | OFF | hipSZ 压缩适配 |
+| `COMPQSIM_WITH_HIPSZP` | OFF | hipSZp 压缩适配（abs / rel 误差界） |
 | `COMPQSIM_ENABLE_CONTRACT_CHECKS` | = Debug 构建类型 | 内部 SPMD 契约检查（digest / 交换协同失败 / wire 故障注入） |
 | `COMPQSIM_ENABLE_PROFILING` | OFF | 运行统计采集 |
 | `COMPQSIM_WITH_TESTS` | ON | 测试 |
@@ -55,7 +62,7 @@ cmake --install third-party/hipSZ/build
 | HIP Debug | `dtk-hip-debug` | 开发、排障、故障注入 | ON（随 Debug） | 宿主 ASan/UBSan（`.hip` TU 保持 `-O0 -g`） |
 | HIP Release | `dtk-hip-release` | 正式运行、性能验收 | OFF | 无 |
 
-两构建均 `COMPQSIM_WITH_MPI=ON`、`COMPQSIM_WITH_HIPSZ=ON`（raw / hipSZ 为运行时选择，同一二进制双 codec 验收）。需要统计时给 Release **临时**叠加统计开关重建到独立目录（验收脚本自动完成并清理，不原地翻转固定构建目录）：
+两构建均 `COMPQSIM_WITH_MPI=ON`、`COMPQSIM_WITH_HIPSZP=ON`（raw / hipszp 为运行时选择，同一二进制双 codec 验收）。需要统计时给 Release **临时**叠加统计开关重建到独立目录（验收脚本自动完成并清理，不原地翻转固定构建目录）：
 
 ```bash
 cmake --preset dtk-hip-release -B build/tmp-profiling -DCOMPQSIM_ENABLE_PROFILING=ON
@@ -73,7 +80,7 @@ cmake --build build/tmp-profiling -j
   "configurePresets": [
     {
       "name": "dtk-hip-debug",
-      "displayName": "DTK 26.04 HIP debug + MPI + hipSZ (local, not committed)",
+      "displayName": "DTK 26.04 HIP debug + MPI + hipSZp (local, not committed)",
       "inherits": "hip-debug",
       "binaryDir": "${sourceDir}/build/dtk-hip-debug",
       "environment": {
@@ -87,12 +94,12 @@ cmake --build build/tmp-profiling -j
         "CMAKE_HIP_ARCHITECTURES": "gfx936",
         "CMAKE_HIP_PLATFORM": "amd",
         "COMPQSIM_WITH_MPI": "ON",
-        "COMPQSIM_WITH_HIPSZ": "ON"
+        "COMPQSIM_WITH_HIPSZP": "ON"
       }
     },
     {
       "name": "dtk-hip-release",
-      "displayName": "DTK 26.04 HIP release + MPI + hipSZ (local, not committed)",
+      "displayName": "DTK 26.04 HIP release + MPI + hipSZp (local, not committed)",
       "inherits": "hip-release",
       "binaryDir": "${sourceDir}/build/dtk-hip-release",
       "environment": {
@@ -106,7 +113,7 @@ cmake --build build/tmp-profiling -j
         "CMAKE_HIP_ARCHITECTURES": "gfx936",
         "CMAKE_HIP_PLATFORM": "amd",
         "COMPQSIM_WITH_MPI": "ON",
-        "COMPQSIM_WITH_HIPSZ": "ON"
+        "COMPQSIM_WITH_HIPSZP": "ON"
       }
     }
   ],
@@ -119,7 +126,7 @@ cmake --build build/tmp-profiling -j
       "name": "dtk-hip-debug",
       "configurePreset": "dtk-hip-debug",
       "environment": {
-        "LD_LIBRARY_PATH": "/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib:/opt/dtk-26.04/.hyhal/hydm/lib:/opt/mpi/lib:${sourceDir}/third-party/hipSZ/install/lib",
+        "LD_LIBRARY_PATH": "/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib:/opt/dtk-26.04/.hyhal/hydm/lib:/opt/mpi/lib:${sourceDir}/third-party/hipSZp/install/lib",
         "ASAN_OPTIONS": "detect_leaks=0"
       },
       "output": { "outputOnFailure": true }
@@ -128,7 +135,7 @@ cmake --build build/tmp-profiling -j
       "name": "dtk-hip-release",
       "configurePreset": "dtk-hip-release",
       "environment": {
-        "LD_LIBRARY_PATH": "/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib:/opt/dtk-26.04/.hyhal/hydm/lib:/opt/mpi/lib:${sourceDir}/third-party/hipSZ/install/lib"
+        "LD_LIBRARY_PATH": "/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib:/opt/dtk-26.04/.hyhal/hydm/lib:/opt/mpi/lib:${sourceDir}/third-party/hipSZp/install/lib"
       },
       "output": { "outputOnFailure": true }
     }
@@ -156,7 +163,7 @@ scripts/run_tests.sh extended -- -R '<名字>'   # 定向小范围(透传 ctest 
 ```
 
 三档累计、按标签选择（档位 `fast/premerge/extended` + 运行域标签
-`cpu/cli/guard/hip/hipsz/mpi/dist/e2e/component/corpus/baseline/probe` 等，
+`cpu/cli/guard/hip/hipszp/mpi/dist/e2e/component/corpus/baseline/probe` 等，
 见 CMakeLists 注册；单元用例只挂 `fast`）；设备测试统一 `RESOURCE_LOCK(compqsim_gpu)`，
 `--parallel` 下安全。缺测即失败（--no-tests=error）。原 run_checks.sh /
 run_dist_checks.sh 已由本入口取代（旧四腿内容分别落在 premerge/extended）。
@@ -212,7 +219,7 @@ scripts/run_dist_multinode.sh <hostfile>
 | 集体通信探针（np=2，精确计数） | 仅正式构建（契约/统计均 OFF） | 期望值独立推导自固定场景与调用清单；验证通信契约 |
 | stats 计数断言、`performance_collected` 真值 | 统计构建（临时目录）+ Release 未采集断言 | 打包归约正确性：计数/字节公式、groups/stages=计划值 |
 | dist 数值矩阵、MQT 金值、examples、CLI | 两构建（Release 跑全 np 矩阵） | 数值正确性与构建无关 |
-| hip_runtime_tests（singleton） | 两构建 + 统计腿 | Debug 含 hipSZ 路径 |
+| hip_runtime_tests（singleton） | 两构建 + 统计腿 | Debug 含 hipSZp 路径 |
 
 全部 MPI 测试经 `tests/mpi/run_mpi.sh` 启动（超时默认 120s，可用 `COMPQSIM_MPI_TIMEOUT` 覆盖；root 容器授权；ASan 泄漏检测按上文说明关闭）。
 
@@ -234,7 +241,7 @@ COMPQSIM_MQT_CORPUS_DIR="$PWD/corpus/mqtbench" ctest --preset dtk-hip-debug -R f
 
 ## 冻结基线
 
-`tests/data/baseline/` 保存 R=1 冻结基线：raw 42 例（MQT 5q/8q 28 + mqt24 14）+ hipSZ 42 例（同构）的逐块摘要清单（case/n/codec/eb/b/g/norm/digest/blocks/rounds/det + REJECT 定位）与 hipSZ 确定性结论（verdict=deterministic ⇒ 字节级附加检查启用）。2026-10-14 一次性修订：24q 规模档由 bmqsim n24 语料切换为 MQT 24q digest 档（同族延续、单一生成链），拒绝行由 cc_n24 换为 if_3q；其余判据未动。判据一次性固定：数值误差预算必过；字节一致 raw 强制、hipSZ 为附加检查；失败后不调整判据。
+`tests/data/baseline/` 保存 R=1 冻结基线：raw 42 例（MQT 5q/8q 28 + mqt24 14）+ hipSZp 42 例（同构）的逐块摘要清单（case/n/codec/eb/b/g/norm/digest/blocks/rounds/det + REJECT 定位）与 hipSZp 确定性结论（verdict=deterministic ⇒ 字节级附加检查启用）。2026-10-14 一次性修订：24q 规模档由 bmqsim n24 语料切换为 MQT 24q digest 档（同族延续、单一生成链），拒绝行由 cc_n24 换为 if_3q；其余判据未动。判据一次性固定：数值误差预算必过；字节一致 raw 强制、hipSZp 为附加检查；失败后不调整判据。
 
 ```bash
 utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
@@ -258,7 +265,7 @@ utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
 - 未实现的执行入口必须抛 `std::logic_error` 且消息含 "not implemented"；禁止空实现或伪造结果。
 - 第三方类型（HIP 等）不出现在公开头文件与 core 数据模型。
 - 错误边界：守卫 / 已协调配置类失败（`UniformConfigError` 封闭站点）普通返回；执行类失败一律本 rank 诊断 + `MPI_Abort(42)`。新增轻量守卫在评审中说明必要性与成本。
-- 依赖方向守卫（HIP / hipSZ / MPI 头文件边界）：`scripts/check_deps.sh`（挂进 ctest）。
+- 依赖方向守卫（HIP / hipSZp / MPI 头文件边界，hipSZp 头限 `src/codec/hipszp/`）：`scripts/check_deps.sh`（挂进 ctest）。
 - 目录约定：`scripts/` 放不参与编译的工程驱动脚本；具体工具放 `utils/`（编译型辅助程序作为 CMake 目标也放这里，不与脚本混放）。
 - 代码格式基线见 `.clang-format`（LLVM 风格、列宽 100）。
 

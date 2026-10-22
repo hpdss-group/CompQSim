@@ -6,8 +6,8 @@
     * 状态计数总览;
     * 分族×模式明细表(规模 → 中位墙钟 / payload 压缩率 / fidelity / 状态);
     * raw vs hipSz 配对表:同 实例×b/g×ranks×规模 的 blocked-raw 与
-      blocked-hipsz(同 alpha 组)中位墙钟之比 —— 仅当双方均 success
-      时给出;accuracy_failed 的 hipsz 点不参与速度比(不以牺牲 fidelity
+      blocked-hipszp(同 alpha 组)中位墙钟之比 —— 仅当双方均 success
+      时给出;accuracy_failed 的 hipszp 点不参与速度比(不以牺牲 fidelity
       的点宣称提速,需求 §9);
     * 失败/未运行清单(带原因),保证失败结果可见。
 
@@ -33,7 +33,7 @@ CSV_COLUMNS = [
     "persistent_payload_bytes", "persistent_reserved_bytes",
     "pool_idle_retained_bytes", "device_resident_bytes",
     "host_peak_transient_bytes", "blocks_materialized", "blocks_encoded",
-    "encode_calls_hipsz", "encode_calls_raw", "raw_fallbacks",
+    "encode_calls_hipszp", "encode_calls_raw", "raw_fallbacks",
     "performance_collected", "encode_rounds",
     "fidelity", "norm", "l2_phase_aligned", "norm_dev",
     "raw_state_bytes", "qasm_sha256", "runner_status", "mpirun_cmd",
@@ -115,7 +115,7 @@ def main() -> None:
                 "host_peak_transient_bytes": stats.get("host_peak_transient_bytes"),
                 "blocks_materialized": stats.get("blocks_materialized"),
                 "blocks_encoded": stats.get("blocks_encoded"),
-                "encode_calls_hipsz": stats.get("encode_calls_hipsz"),
+                "encode_calls_hipszp": stats.get("encode_calls_hipszp"),
                 "encode_calls_raw": stats.get("encode_calls_raw"),
                 "raw_fallbacks": stats.get("raw_fallbacks"),
                 "performance_collected": stats.get("performance_collected"),
@@ -178,9 +178,9 @@ def main() -> None:
         mode = rec.get("mode")
         if mode in ("blocked-raw", "dense-raw"):
             by_key[key].setdefault("raw", (mode, median))
-        elif mode == "blocked-hipsz":
-            by_key[key].setdefault("hipsz", (mode, median, rec.get("epsilon")))
-    pairs = [(k, v) for k, v in by_key.items() if "raw" in v and "hipsz" in v]
+        elif mode == "blocked-hipszp":
+            by_key[key].setdefault("hipszp", (mode, median, rec.get("epsilon")))
+    pairs = [(k, v) for k, v in by_key.items() if "raw" in v and "hipszp" in v]
     if pairs:
         md += ["## raw / hipSZ 配对(仅双方均 success;fidelity 门槛未过的点"
                "不参与速度比)", "",
@@ -190,7 +190,7 @@ def main() -> None:
         for key in sorted(pairs, key=lambda kv: (kv[0][0], kv[0][1] or 0)):
             (family, size, b, g, ranks), v = key
             raw_mode, raw_ms = v["raw"]
-            _, hip_ms, eps = v["hipsz"]
+            _, hip_ms, eps = v["hipszp"]
             md.append(f"| {family} | {size}q | {b} | {g} | {ranks} "
                       f"| {raw_mode} | {fmt(raw_ms,5)} | {fmt(hip_ms,5)} "
                       f"| {fmt(eps,3)} | {fmt(raw_ms / hip_ms, 4)} |")

@@ -50,13 +50,18 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
   }
   SECTION("codec with its error bound") {
     Options hip = options;
-    hip.codec = "hipsz";
-    hip.abs_error_bound = 1e-6;  // hipSZ 要求 eb>0(Options 校验)
+    hip.codec = "hipszp";
+    hip.abs_error_bound = 1e-6;  // hipszp 要求误差界二选一(Options 校验)
     CHECK(fingerprint_of(circuit, hip) != base);
     // 同 codec、不同 eb → 指纹仍须不同(误差预算影响数值)。
     Options eb2 = hip;
     eb2.abs_error_bound = 1e-9;
     CHECK(fingerprint_of(circuit, eb2) != fingerprint_of(circuit, hip));
+    // rel 模式与 abs 模式 → 指纹不同(误差界语义进入计划指纹)。
+    Options rel = options;
+    rel.codec = "hipszp";
+    rel.rel_error_bound = 1e-4;
+    CHECK(fingerprint_of(circuit, rel) != fingerprint_of(circuit, hip));
   }
   SECTION("layout via block/group qubits") {
     Options wider = options;

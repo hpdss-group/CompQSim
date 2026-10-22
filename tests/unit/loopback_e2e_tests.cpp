@@ -13,12 +13,12 @@
 
 #include "communication/exchange.hpp"
 #include "communication/loopback_exchange.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "state/compressed_state.hpp"
 
 namespace comm = compqsim::communication;
-namespace cf = compqsim::compression;
+namespace cf = compqsim::codec;
 namespace mem = compqsim::memory;
 using comm::LoopbackNetwork;
 using comm::OutboundBlocks;

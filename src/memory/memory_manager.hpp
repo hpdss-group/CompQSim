@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "core/buffer_handle.hpp"
 #include "core/types.hpp"
 #include "memory/device_allocator.hpp"
@@ -81,15 +81,15 @@ class MemoryManager {
   // ---- 块表(已发布记录;按 BlockId 组织) ----
   // 发布/替换:安装新块(整块所有权转移);替换时旧块析构自动释放旧
   // 载荷租约(旧记录撤销与租约释放在当前同步实现中同点完成)。
-  void install_block(std::uint64_t set_id, compression::CompressedBlock&& block);
-  const compression::CompressedBlock* find_block(std::uint64_t set_id, BlockId id) const;
+  void install_block(std::uint64_t set_id, codec::CompressedBlock&& block);
+  const codec::CompressedBlock* find_block(std::uint64_t set_id, BlockId id) const;
   std::uint64_t block_count(std::uint64_t set_id) const;
   // 撤销:移除记录并释放载荷租约(③:原持有者在最后一次使用后调用)。
   void remove_block(std::uint64_t set_id, BlockId id);
   // 升序遍历集合内块:fn(BlockId, const CompressedBlock&)(只读)。
   void for_each_block(
       std::uint64_t set_id,
-      const std::function<void(BlockId, const compression::CompressedBlock&)>& fn) const;
+      const std::function<void(BlockId, const codec::CompressedBlock&)>& fn) const;
 
   // ---- 载荷租约(操作输入/临时缓冲;非块表) ----
   // 按实际长度选择容量(有界取整;浪费上界见 round_capacity)。
@@ -188,7 +188,7 @@ class MemoryManager {
   };
 
   struct Set {
-    std::map<BlockId, compression::CompressedBlock> blocks;  // 唯一权威块表
+    std::map<BlockId, codec::CompressedBlock> blocks;  // 唯一权威块表
     std::uint64_t payload_bytes = 0;
     std::uint64_t peak_transient_bytes = 0;
     // Device 驻留块的发布顺序(降级的确定性序:先入先降)。
@@ -260,13 +260,13 @@ class MemoryManager {
 // ---- 便利构造与块级只读访问(测试/线格式/初始化共用) ----
 
 // 按实际长度分配池缓冲并拷入字节,构造完整编码块。
-compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,
+codec::CompressedBlock make_block(BlockId id, const codec::BlockMeta& meta,
                                         const void* data, std::uint64_t len);
 // 填充式构造(len 字节 fill)。
-compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,
+codec::CompressedBlock make_block(BlockId id, const codec::BlockMeta& meta,
                                         std::byte fill, std::uint64_t len);
 // 块载荷的 Host 只读指针(长度 = meta.payload_len;校验同 host_read)。
-const std::byte* block_payload_read(const compression::CompressedBlock& block);
+const std::byte* block_payload_read(const codec::CompressedBlock& block);
 
 }  // namespace memory
 }  // namespace compqsim

@@ -7,8 +7,11 @@
 // 分布式执行(需 COMPQSIM_BUILD_HIP=ON + COMPQSIM_WITH_MPI=ON 构建,经
 // mpirun 启动;单进程直跑 = singleton np=1):
 //   --qasm <file> --simulate [选项]
-//     --codec raw|hipsz            块编码(默认 raw)
-//     --abs-error-bound <eb>       hipSZ 每实分量绝对误差界(严格界)
+//     --codec raw|hipszp           块编码(默认 raw)
+//     --abs-error-bound <eb>       hipszp 每实分量绝对误差界(严格界;
+//                                  与 --rel-error-bound 二选一)
+//     --rel-error-bound <rel>      hipszp 逐块相对误差界(每块实际绝对界
+//                                  = rel × 块内最大振幅;∈ [1e-9, 1])
 //     --block-qubits <b>           持久分块位宽(0 = 默认 min(n,16))
 //     --group-qubits <g>           工作集位宽上限(0 = 默认 min(n,22))
 //     --window-host-budget-mb <m>  有界组窗口 Host 缓冲预算(0 = 不限)
@@ -44,9 +47,10 @@ void print_help() {
       "Usage:\n"
       "  compqsim_cli --qasm <file> --check-circuit\n"
       "  compqsim_cli --qasm <file> --dump-circuit\n"
-      "  compqsim_cli --qasm <file> --simulate [--codec raw|hipsz]\n"
-      "                 [--abs-error-bound <eb>] [--block-qubits <b>]\n"
-      "                 [--group-qubits <g>] [--window-host-budget-mb <m>]\n"
+      "  compqsim_cli --qasm <file> --simulate [--codec raw|hipszp]\n"
+      "                 [--abs-error-bound <eb> | --rel-error-bound <rel>]\n"
+      "                 [--block-qubits <b>] [--group-qubits <g>]\n"
+      "                 [--window-host-budget-mb <m>]\n"
       "  compqsim_cli --help | --version | --check-config\n"
       "\n"
       "Simulation runs the distributed execution engine (one rank per\n"
@@ -152,6 +156,9 @@ int run_simulate(const std::string& path, int extra_argc, char** extra_argv) {
       } else if (flag == "--abs-error-bound") {
         options.abs_error_bound = std::strtod(value.c_str(), nullptr);
         ++i;
+      } else if (flag == "--rel-error-bound") {
+        options.rel_error_bound = std::strtod(value.c_str(), nullptr);
+        ++i;
       } else if (flag == "--block-qubits") {
         options.block_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
         ++i;
@@ -196,12 +203,12 @@ int run_simulate(const std::string& path, int extra_argc, char** extra_argv) {
       if (rank == 0) {
         std::printf("norm: %.12f\n", norm_value);
         std::printf("stats: stages=%llu groups=%llu blocks_encoded=%llu "
-                    "encode_raw=%llu encode_hipsz=%llu fallbacks=%llu rounds=%zu\n",
+                    "encode_raw=%llu encode_hipszp=%llu fallbacks=%llu rounds=%zu\n",
                     static_cast<unsigned long long>(stats.stages),
                     static_cast<unsigned long long>(stats.groups),
                     static_cast<unsigned long long>(stats.blocks_encoded),
                     static_cast<unsigned long long>(stats.encode_calls_raw),
-                    static_cast<unsigned long long>(stats.encode_calls_hipsz),
+                    static_cast<unsigned long long>(stats.encode_calls_hipszp),
                     static_cast<unsigned long long>(stats.raw_fallbacks),
                     stats.encode_round_error_bounds.size());
         std::printf("timing_ms: init=%.1f execute=%.1f host_submit=%.1f device=%.1f\n",

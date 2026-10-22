@@ -9,7 +9,7 @@
 //                  大规模禁止默认先试 dense)
 //   blocked-raw    分块 raw(与压缩模式相同的 b/g/rank/预算/布局,
 //                  隔离压缩净收益;narrow/wide = 同 b 不同 g 的两条配置)
-//   blocked-hipsz  分块 hipSZ(扫描 --epsilon;质量经验证档判定)
+//   blocked-hipszpp 分块 hipSZp(扫描 --epsilon;质量经验证档判定)
 //
 // 计时协议(R4):
 //   - session 初始化、QASM 读取/广播、解析各自单独计时,不混入 simulate;
@@ -389,12 +389,12 @@ void print_usage() {
       "Modes (--mode):\n"
       "  dense-raw       b=g=n, codec=raw (single block; only when budget truly allows)\n"
       "  blocked-raw     codec=raw with --block-qubits/--group-qubits (0 = planner default)\n"
-      "  blocked-hipsz   codec=hipsz, requires --epsilon (per-real-component abs bound)\n"
+      "  blocked-hipszpp  codec=hipszp, requires --epsilon (per-real-component abs bound)\n"
       "\n"
       "Options:\n"
       "  --block-qubits <b>       persistent block width (b<=g<=n; not with dense-raw)\n"
       "  --group-qubits <g>       working-set width cap\n"
-      "  --epsilon <e>            hipSZ abs error bound (blocked-hipsz only)\n"
+      "  --epsilon <e>            hipszp abs error bound (blocked-hipszpp only)\n"
       "  --device <id>            device id (-1 = auto)\n"
       "  --device-budget-mb <m>   device memory budget (0 = default)\n"
       "  --host-budget-mb <m>     host memory budget (0 = no check)\n"
@@ -478,8 +478,8 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   if (args.qasm.empty()) {
     return fail("--qasm is required");
   }
-  if (args.mode != "dense-raw" && args.mode != "blocked-raw" && args.mode != "blocked-hipsz") {
-    return fail("unknown --mode '" + args.mode + "' (dense-raw|blocked-raw|blocked-hipsz)");
+  if (args.mode != "dense-raw" && args.mode != "blocked-raw" && args.mode != "blocked-hipszpp") {
+    return fail("unknown --mode '" + args.mode + "' (dense-raw|blocked-raw|blocked-hipszpp)");
   }
   if (args.verify != "none" && args.verify != "light" && args.verify != "ref" &&
       args.verify != "analytic:ghz" && args.verify != "analytic:w") {
@@ -829,7 +829,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
   }));
   add("config", json_section([&](JsonFields& f) {
     f.str("mode", ctx.args.mode);
-    f.str("codec", ctx.args.mode == "blocked-hipsz" ? "hipsz" : "raw");
+    f.str("codec", ctx.args.mode == "blocked-hipszpp" ? "hipszp" : "raw");
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
     f.num("abs_error_bound", ctx.args.epsilon);
@@ -981,7 +981,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
           f.u64("blocks_materialized", st->blocks_materialized);
           f.u64("blocks_encoded", st->blocks_encoded);
           f.u64("encode_calls_raw", st->encode_calls_raw);
-          f.u64("encode_calls_hipsz", st->encode_calls_hipsz);
+          f.u64("encode_calls_hipszp", st->encode_calls_hipszp);
           f.u64("raw_fallbacks", st->raw_fallbacks);
           f.u64("bytes_h2d", st->bytes_h2d);
           f.u64("bytes_d2h", st->bytes_d2h);
@@ -1006,7 +1006,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
           f.null("blocks_materialized");
           f.null("blocks_encoded");
           f.null("encode_calls_raw");
-          f.null("encode_calls_hipsz");
+          f.null("encode_calls_hipszp");
           f.null("raw_fallbacks");
           f.null("bytes_h2d");
           f.null("bytes_d2h");
@@ -1266,11 +1266,11 @@ int main(int argc, char** argv) {
     }
     options.block_qubits = effective_b;
     options.group_qubits = effective_g;
-    options.codec = args.mode == "blocked-hipsz" ? "hipsz" : "raw";
-    options.abs_error_bound = options.codec == "hipsz" ? args.epsilon : 0.0;
-    if (options.codec == "hipsz" && !(args.epsilon > 0.0 && std::isfinite(args.epsilon))) {
+    options.codec = args.mode == "blocked-hipszp" ? "hipsz" : "raw";
+    options.abs_error_bound = options.codec == "hipszp" ? args.epsilon : 0.0;
+    if (options.codec == "hipszp" && !(args.epsilon > 0.0 && std::isfinite(args.epsilon))) {
       return fail_uniform("config_error",
-                          "blocked-hipsz requires --epsilon > 0 (per-real abs bound; "
+                          "blocked-hipszp requires --epsilon > 0 (per-real abs bound; "
                           "scale as alpha*2^(-n/2), not a flat 1e-6)");
     }
     options.device_id = args.device_id;

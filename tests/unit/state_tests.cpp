@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
 #include "state/compressed_state.hpp"
@@ -19,7 +19,7 @@ using compqsim::BlockId;
 using compqsim::CompressedState;
 using compqsim::StateLayout;
 using compqsim::StorageStats;
-namespace cf = compqsim::compression;
+namespace cf = compqsim::codec;
 namespace mem = compqsim::memory;
 
 namespace {
@@ -40,21 +40,32 @@ TEST_CASE("block meta defaults and requested params", "[state][format]") {
   CHECK(meta.format_version == cf::kFormatVersion);
   CHECK(std::holds_alternative<cf::RawParams>(meta.params));
 
-  CHECK(std::holds_alternative<cf::RawParams>(cf::make_requested_params("raw", 0.0)));
-  const auto hipsz = cf::make_requested_params("hipsz", 1e-6);
-  const auto* hp = std::get_if<cf::HipSZParams>(&hipsz);
-  REQUIRE(hp != nullptr);
-  CHECK(hp->error_bound == 1e-6);
-  CHECK_THROWS_AS(cf::make_requested_params("hipsz", 0.0), std::invalid_argument);
-  CHECK_THROWS_AS(cf::make_requested_params("bitcomp", 1e-3), std::invalid_argument);
+  CHECK(std::holds_alternative<cf::RawParams>(cf::make_requested_params("raw", 0.0, 0.0)));
+  // abs 模式:error_bound 即请求值,rel 恒 0。
+  const auto abs_params = cf::make_requested_params("hipszp", 1e-6, 0.0);
+  const auto* ap = std::get_if<cf::HipSZpParams>(&abs_params);
+  REQUIRE(ap != nullptr);
+  CHECK(ap->bound_mode == cf::kBoundModeAbs);
+  CHECK(ap->error_bound == 1e-6);
+  CHECK(ap->rel_error_bound == 0.0);
+  // rel 模式:error_bound 留 0(编码守护逐块解析回填),rel 记录请求。
+  const auto rel_params = cf::make_requested_params("hipszp", 0.0, 1e-4);
+  const auto* rp = std::get_if<cf::HipSZpParams>(&rel_params);
+  REQUIRE(rp != nullptr);
+  CHECK(rp->bound_mode == cf::kBoundModeRel);
+  CHECK(rp->error_bound == 0.0);
+  CHECK(rp->rel_error_bound == 1e-4);
+  CHECK_THROWS_AS(cf::make_requested_params("hipszp", 0.0, 0.0), std::invalid_argument);
+  CHECK_THROWS_AS(cf::make_requested_params("hipszp", 1e-6, 1e-4), std::invalid_argument);
+  CHECK_THROWS_AS(cf::make_requested_params("bitcomp", 1e-3, 0.0), std::invalid_argument);
 }
 
 TEST_CASE("max encoded bytes per codec", "[state][format]") {
   CHECK(cf::max_encoded_bytes("raw", 4) == 256);  // 2^4 × 16
-  // hipsz(b=1):nbEle=4 → ceil(4/32)×129 + ceil(4/32768)×1024 = 129 + 1024
-  CHECK(cf::max_encoded_bytes("hipsz", 1) == 129 + 1024);
-  // hipsz(b=16):nbEle=131072 → 4096×129 + 4×1024
-  CHECK(cf::max_encoded_bytes("hipsz", 16) == 4096 * 129 + 4 * 1024);
+  // hipszp(b=1):nbEle=4 → ceil(4/32)×129 + ceil(4/32768)×1024 = 129 + 1024
+  CHECK(cf::max_encoded_bytes("hipszp", 1) == 129 + 1024);
+  // hipszp(b=16):nbEle=131072 → 4096×129 + 4×1024
+  CHECK(cf::max_encoded_bytes("hipszp", 16) == 4096 * 129 + 4 * 1024);
   CHECK_THROWS_AS(cf::max_encoded_bytes("bogus", 4), std::invalid_argument);
 }
 
@@ -144,8 +155,8 @@ TEST_CASE("storage statistics track transient peak", "[state]") {
 TEST_CASE("zero-certificated blocks: canonical state, accounting, lifecycle", "[state][zero]") {
   // 规范 Zero 状态:证书 + 零长度 + 空载荷;make_zero_meta/make_zero_block
   // 是唯一构造入口。
-  const cf::BlockMeta zmeta = cf::make_zero_meta(cf::kCodecHipSZ,
-                                                 cf::make_requested_params("hipsz", 1e-6),
+  const cf::BlockMeta zmeta = cf::make_zero_meta(cf::kCodecHipSZp,
+                                                 cf::make_requested_params("hipszp", 1e-6, 0.0),
                                                  16);
   CHECK(zmeta.is_zero);
   CHECK(zmeta.payload_len == 0);
@@ -155,8 +166,8 @@ TEST_CASE("zero-certificated blocks: canonical state, accounting, lifecycle", "[
   const StateLayout layout(4, 2);
   CompressedState state(layout);
   state.publish(cf::make_zero_block(1, cf::kCodecRaw, cf::RawParams{}, 16));
-  state.publish(cf::make_zero_block(2, cf::kCodecHipSZ,
-                                    cf::make_requested_params("hipsz", 1e-6), 16));
+  state.publish(cf::make_zero_block(2, cf::kCodecHipSZp,
+                                    cf::make_requested_params("hipszp", 1e-6, 0.0), 16));
   REQUIRE(state.held_count() == 2);
   CHECK(state.read_held(1).meta.is_zero);
   CHECK(state.read_held(1).payload.null());

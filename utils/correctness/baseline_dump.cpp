@@ -267,11 +267,11 @@ int main(int argc, char** argv) {
 
   std::fprintf(stdout,
                "OK case=%s n=%zu codec=%s eb=%.17g b=%zu g=%zu norm=%a digest=%s "
-               "blocks=%zu enc_raw=%llu enc_hipsz=%llu fallbacks=%llu rounds=%zu det=%d\n",
+               "blocks=%zu enc_raw=%llu enc_hipszp=%llu fallbacks=%llu rounds=%zu det=%d\n",
                base_name(qasm_path).c_str(), n, codec.c_str(), eb, b, g_arg, rd.norm,
                rd.state_digest.c_str(), rd.block_digests.size(),
                static_cast<unsigned long long>(rd.stats.encode_calls_raw),
-               static_cast<unsigned long long>(rd.stats.encode_calls_hipsz),
+               static_cast<unsigned long long>(rd.stats.encode_calls_hipszp),
                static_cast<unsigned long long>(rd.stats.raw_fallbacks),
                rd.stats.encode_round_error_bounds.size(), det);
   compqsim::finalize_execution_session();

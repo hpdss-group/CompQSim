@@ -75,8 +75,8 @@ expect_in "if error carries location" ":11:1:" "$last_err"
 # 只测了 --check-circuit/--dump-circuit 与报错路径)。
 expect_status "simulate bell exit 0" 0 "$cli" --qasm "$bell" --simulate --codec raw
 expect_in "simulate prints norm" "norm: 1.000000000000" "$last_out"
-expect_status "simulate hipsz exit 0" 0 "$cli" --qasm "$bell" --simulate --codec hipsz --abs-error-bound 1e-6
-expect_in "simulate hipsz norm" "norm: 1.000000000000" "$last_out"
+expect_status "simulate hipszp exit 0" 0 "$cli" --qasm "$bell" --simulate --codec hipszp --abs-error-bound 1e-6
+expect_in "simulate hipszp norm" "norm: 1.000000000000" "$last_out"
 
 echo "cli_tests: $pass passed, $fail failed"
 [[ "$fail" -eq 0 ]]

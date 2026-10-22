@@ -77,7 +77,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     mpi_job_abort();
   }
 
-  std::vector<compression::CompressedBlock> complete() override {
+  std::vector<codec::CompressedBlock> complete() override {
     if (finished) {
       throw std::invalid_argument("compqsim: exchange: rank " + std::to_string(ex->rank) +
                                   " complete() called twice on the same exchange operation");
@@ -115,12 +115,12 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     // 路径;仍走完整线格式解析,保持与多 rank 一致的校验)。
     if (ex->size == 1) {
       posted_ = false;  // 回环:无在途请求
-      std::vector<compression::CompressedBlock> received;
+      std::vector<codec::CompressedBlock> received;
       for (auto& [dst, packet] : outbound_packets) {
         if (dst != 0) {
           throw_exchange("singleton exchange with dst " + std::to_string(dst));
         }
-        std::vector<compression::CompressedBlock> blocks =
+        std::vector<codec::CompressedBlock> blocks =
             decode_message(packet.data(), packet.size());
         received.insert(received.end(), std::make_move_iterator(blocks.begin()),
                         std::make_move_iterator(blocks.end()));
@@ -164,8 +164,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   }
 
   // Wait/Test 全部完成后的解包(failed-clean:轮计数关闭、槽位释放)。
-  std::vector<compression::CompressedBlock> finish_and_unpack() {
-    std::vector<compression::CompressedBlock> received;
+  std::vector<codec::CompressedBlock> finish_and_unpack() {
+    std::vector<codec::CompressedBlock> received;
     try {
       if constexpr (kContractChecks) {
         // 防御:实际到达字节数必须与协商长度一致(不依赖 decode 侧的
@@ -182,7 +182,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
       }
       // 解包(按源端点升序、源内保持发送序 —— incoming 已按 (src, 序) 排列)。
       for (Incoming& in : incoming) {
-        std::vector<compression::CompressedBlock> blocks =
+        std::vector<codec::CompressedBlock> blocks =
             decode_message(in.buffer.data(), in.buffer.size());
         received.insert(received.end(), std::make_move_iterator(blocks.begin()),
                         std::make_move_iterator(blocks.end()));
@@ -336,7 +336,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   std::vector<int> recv_counts(static_cast<std::size_t>(R), 0);
   MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, st_->comm);
   // 位移 = 各源/目标的起始位置(先写 [r] 再累计;写 [r+1] 会整体错位,
-  // raw 块尺寸均一时重叠写入同值而侥幸掩盖,hipSZ 变长载荷即暴露)。
+  // raw 块尺寸均一时重叠写入同值而侥幸掩盖,变长编码载荷即暴露)。
   std::vector<int> recv_displacements(static_cast<std::size_t>(R), 0);
   int total_in = 0;
   for (int r = 0; r < R; ++r) {

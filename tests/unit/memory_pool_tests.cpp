@@ -12,12 +12,12 @@
 #include <vector>
 
 #include "build_config.hpp"
-#include "compression/block_format.hpp"
+#include "codec/block_format.hpp"
 #include "core/buffer_handle.hpp"
 #include "memory/memory_manager.hpp"
 
 namespace mem = compqsim::memory;
-namespace cf = compqsim::compression;
+namespace cf = compqsim::codec;
 using compqsim::BlockId;
 using compqsim::BufferHandle;
 using compqsim::MemoryTier;

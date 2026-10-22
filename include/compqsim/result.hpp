@@ -34,8 +34,8 @@ struct RunStats {
   std::uint64_t blocks_decoded = 0;  // 实际 codec 解码调用块次(零输入 memset 不计)
   std::uint64_t blocks_encoded = 0;  // 编码写回的块次(零证书输出无载荷,不计)
   std::uint64_t encode_calls_raw = 0;
-  std::uint64_t encode_calls_hipsz = 0;
-  std::uint64_t raw_fallbacks = 0;  // hipSZ 越支持域/更大而落 Raw 的块次
+  std::uint64_t encode_calls_hipszp = 0;
+  std::uint64_t raw_fallbacks = 0;  // 有损 codec 越支持域/更大而落 Raw 的块次
   // 零跳过计量(逻辑/物理分离):整组跳过的组数及其输出块数;编码守护
   //(max_abs==0)产生的零证书输出块数;混合组中经 memset 物化的零输入
   // 块次(省去上传/解码,物化仍计入 blocks_materialized)。
@@ -74,8 +74,13 @@ struct RunStats {
   // ④重叠证据(统计构建):预取交换在组计算推进间隙被推进的次数
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
   std::uint64_t async_overlap_polls = 0;  // 提交期新旧载荷共存峰值
-  // 误差记录(D3):每个编码轮次的约定误差界(含初始化轮;非实测值)。
+  // 误差记录(D3):每个编码轮次的约定误差界(含初始化轮;rel 模式 =
+  // 该轮各块解析后实际绝对界的最大值,见 round_codec_eb_max)。
   std::vector<double> encode_round_error_bounds;
+  // 轮内在途累计器(运行时内部用,非对外统计):当前轮各编码块解析后
+  // 实际绝对界的最大值;驱动在轮开始时复位、轮末推入
+  // encode_round_error_bounds。不参与跨 rank 归约。
+  double round_codec_eb_max = 0.0;
   // 时间(毫秒)
   double init_wall_ms = 0.0;
   double execute_wall_ms = 0.0;

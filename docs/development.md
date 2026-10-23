@@ -31,7 +31,6 @@ cmake -S third-party/hipSZp -B third-party/hipSZp/build \
       -DCMAKE_INSTALL_PREFIX="$PWD/third-party/hipSZp/install"
 cmake --build third-party/hipSZp/build -j
 cmake --install third-party/hipSZp/build
-rm -rf third-party/hipSZp/install && cp -r third-party/hipSZp/build/install third-party/hipSZp/install
 ```
 
 codec 隔离层：`src/codec/`（块格式与元数据 + `DeviceCodec` 设备接口），
@@ -86,7 +85,7 @@ cmake --build build/tmp-profiling -j
       "environment": {
         "ROCM_PATH": "/opt/dtk-26.04",
         "HIP_PATH": "/opt/dtk-26.04/hip",
-        "LD_LIBRARY_PATH": "/opt/dtk-26.04/hip/lib",
+        "LD_LIBRARY_PATH": "/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib",
         "MPI_HOME": "/opt/mpi"
       },
       "cacheVariables": {
@@ -105,7 +104,7 @@ cmake --build build/tmp-profiling -j
       "environment": {
         "ROCM_PATH": "/opt/dtk-26.04",
         "HIP_PATH": "/opt/dtk-26.04/hip",
-        "LD_LIBRARY_PATH": "/opt/dtk-26.04/hip/lib",
+        "LD_LIBRARY_PATH": "/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib",
         "MPI_HOME": "/opt/mpi"
       },
       "cacheVariables": {
@@ -118,8 +117,20 @@ cmake --build build/tmp-profiling -j
     }
   ],
   "buildPresets": [
-    { "name": "dtk-hip-debug", "configurePreset": "dtk-hip-debug" },
-    { "name": "dtk-hip-release", "configurePreset": "dtk-hip-release" }
+    {
+      "name": "dtk-hip-debug",
+      "configurePreset": "dtk-hip-debug",
+      "environment": {
+        "LD_LIBRARY_PATH": "/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib"
+      }
+    },
+    {
+      "name": "dtk-hip-release",
+      "configurePreset": "dtk-hip-release",
+      "environment": {
+        "LD_LIBRARY_PATH": "/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib"
+      }
+    }
   ],
   "testPresets": [
     {
@@ -149,6 +160,11 @@ cmake --build build/tmp-profiling -j
 - `CMAKE_HIP_ARCHITECTURES`：本机 BW1000 为 `gfx936`。
 - 环境变量 `ROCM_PATH` / `HIP_PATH` **必须在配置期存在**（DTK 的 hip-lang CMake 包依赖 ROCM_PATH 展开运行库路径）。
 - 运行 HIP 程序需 `LD_LIBRARY_PATH` 含 `/opt/dtk-26.04/hip/lib`（测试 preset 已带）。
+- **链接 `.hip` 可执行文件**时 HIP 链接助手会 dlopen `libamd_comgr.so`（位于
+  `/opt/dtk-26.04/lib`）：configure/build preset 环境均已带该路径；不经 preset
+  直接 `cmake --build <dir>` 时 shell 侧需已含（`source /opt/dtk/env.sh` 即含，
+  `scripts/run_tests.sh` 已如此）——缺失时链接结尾报两条 comgr 加载错误
+  （非致命，退出码 0、产物有效，仅噪音）。
 - Debug 净化器的两处显式环境调整：① testPreset 的 `LD_LIBRARY_PATH` 追加 `/opt/dtk-26.04/lib` 与 `/opt/dtk-26.04/.hyhal/hydm/lib`（净化器二进制下 DTK 运行库惰性 dlopen 的搜索路径）；② `ASAN_OPTIONS=detect_leaks=0`（LeakSanitizer 报告的退出期泄漏栈帧全部位于厂商运行库内部，非本库缺陷；ASan 内存错误检测与 UBSan 保持全开）。
 
 ## 构建与测试

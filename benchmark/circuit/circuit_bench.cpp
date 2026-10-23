@@ -9,7 +9,7 @@
 //                  大规模禁止默认先试 dense)
 //   blocked-raw    分块 raw(与压缩模式相同的 b/g/rank/预算/布局,
 //                  隔离压缩净收益;narrow/wide = 同 b 不同 g 的两条配置)
-//   blocked-hipszpp 分块 hipSZp(扫描 --epsilon;质量经验证档判定)
+//   blocked-hipszp 分块 hipSZp(扫描 --epsilon;质量经验证档判定)
 //
 // 计时协议(R4):
 //   - session 初始化、QASM 读取/广播、解析各自单独计时,不混入 simulate;
@@ -389,12 +389,12 @@ void print_usage() {
       "Modes (--mode):\n"
       "  dense-raw       b=g=n, codec=raw (single block; only when budget truly allows)\n"
       "  blocked-raw     codec=raw with --block-qubits/--group-qubits (0 = planner default)\n"
-      "  blocked-hipszpp  codec=hipszp, requires --epsilon (per-real-component abs bound)\n"
+      "  blocked-hipszp  codec=hipszp, requires --epsilon (per-real-component abs bound)\n"
       "\n"
       "Options:\n"
       "  --block-qubits <b>       persistent block width (b<=g<=n; not with dense-raw)\n"
       "  --group-qubits <g>       working-set width cap\n"
-      "  --epsilon <e>            hipszp abs error bound (blocked-hipszpp only)\n"
+      "  --epsilon <e>            hipszp abs error bound (blocked-hipszp only)\n"
       "  --device <id>            device id (-1 = auto)\n"
       "  --device-budget-mb <m>   device memory budget (0 = default)\n"
       "  --host-budget-mb <m>     host memory budget (0 = no check)\n"
@@ -478,8 +478,8 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   if (args.qasm.empty()) {
     return fail("--qasm is required");
   }
-  if (args.mode != "dense-raw" && args.mode != "blocked-raw" && args.mode != "blocked-hipszpp") {
-    return fail("unknown --mode '" + args.mode + "' (dense-raw|blocked-raw|blocked-hipszpp)");
+  if (args.mode != "dense-raw" && args.mode != "blocked-raw" && args.mode != "blocked-hipszp") {
+    return fail("unknown --mode '" + args.mode + "' (dense-raw|blocked-raw|blocked-hipszp)");
   }
   if (args.verify != "none" && args.verify != "light" && args.verify != "ref" &&
       args.verify != "analytic:ghz" && args.verify != "analytic:w") {
@@ -829,7 +829,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
   }));
   add("config", json_section([&](JsonFields& f) {
     f.str("mode", ctx.args.mode);
-    f.str("codec", ctx.args.mode == "blocked-hipszpp" ? "hipszp" : "raw");
+    f.str("codec", ctx.args.mode == "blocked-hipszp" ? "hipszp" : "raw");
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
     f.num("abs_error_bound", ctx.args.epsilon);
@@ -1266,7 +1266,7 @@ int main(int argc, char** argv) {
     }
     options.block_qubits = effective_b;
     options.group_qubits = effective_g;
-    options.codec = args.mode == "blocked-hipszp" ? "hipsz" : "raw";
+    options.codec = args.mode == "blocked-hipszp" ? "hipszp" : "raw";
     options.abs_error_bound = options.codec == "hipszp" ? args.epsilon : 0.0;
     if (options.codec == "hipszp" && !(args.epsilon > 0.0 && std::isfinite(args.epsilon))) {
       return fail_uniform("config_error",

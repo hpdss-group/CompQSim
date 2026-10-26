@@ -330,6 +330,98 @@ TEST_CASE("range tracker: stale generation tickets fail the slot gate", "[runtim
   mock.drain();
 }
 
+TEST_CASE("group stream: budget increment admits exactly-fits and rejects tight",
+          "[runtime]") {
+  using namespace compqsim;
+  // MiB 粒度的精确边界:b=16(块 1 MiB)× bpg=4 ⇒ 单组增量 4 MiB。
+  // 恰好容纳(预算 = 实测占用 + 增量,按 MiB 对齐)→ 准入;预算不足
+  // 容纳增量 → 首组即拒(先判后预约,不留任何预约)。每腿现测占用,
+  // 不受前腿池残留影响。
+  const std::string codec = cf::kCodecRaw;
+  Circuit circuit = CircuitBuilder(20).h(0).cnot(0, 15).t(7).swap(3, 11).rx(0.3, 9).build();
+  Options options;
+  options.block_qubits = 16;
+  options.group_qubits = 18;
+  options.codec = codec;
+  const compqsim::ExecutionPlan plan = compqsim::plan(circuit, options);
+  const Stage& stage = plan.stages.front();
+  const StagePreparation prep = prepare_stage(stage, plan.layout.block_qubits);
+  BlockGroupIterator it(plan.layout, stage.inner);
+  const std::uint64_t bpg = it.blocks_per_group();
+  REQUIRE(bpg >= 1);  // 首 Stage 的 inner 由规划器决定
+  const std::uint64_t block_bytes = it.layout().block_bytes();
+  const std::uint64_t capacity_bound =
+      std::max(cf::max_encoded_bytes(codec, 16), block_bytes);
+  REQUIRE(capacity_bound == (std::uint64_t{1} << 20));
+  const std::uint64_t increment = it.blocks_per_group() * capacity_bound;
+
+  std::vector<cf::CompressedBlock> inputs0;
+  for (std::uint64_t r = 0; r < bpg; ++r) {
+    const Bytes bytes = payload_for(it.block_id(0, r), block_bytes);
+    inputs0.push_back(mem::make_block(it.block_id(0, r),
+                                      raw_meta(1u << 12, (std::uint32_t)block_bytes),
+                                      bytes.data(), bytes.size()));
+  }
+  auto input_ptrs = [&] {
+    std::vector<const cf::CompressedBlock*> ptrs;
+    for (const auto& block : inputs0) {
+      ptrs.push_back(&block);
+    }
+    return ptrs;
+  };
+
+  struct Sink final : GroupStreamSink {
+    void on_output(cf::CompressedBlock&&, Ticket) override {}
+    void on_group_complete(std::uint64_t) override {}
+  };
+
+  auto host_used_bytes = [&] {
+    auto& manager = mem::MemoryManager::instance();
+    const mem::Accounting acc = manager.global_accounting(MemoryTier::kHost);
+    return acc.reserved_in_use + acc.reserved_idle_retained +
+           manager.external_host_bytes();
+  };
+
+  auto& manager = mem::MemoryManager::instance();
+  // 恰好容纳:预算(字节)= 实测占用 + 增量(按 MiB 向上取整后仍容纳)。
+  {
+    const std::uint64_t set = manager.create_auto_set();
+    const std::uint64_t used = host_used_bytes();
+    options.host_memory_budget_mb =
+        static_cast<std::size_t>((used + increment + (1 << 20) - 1) >> 20);
+    test::MockExecutionContext::Config cfg;
+    cfg.slots = 4;
+    test::MockExecutionContext mock{cfg};
+    Sink sink;
+    GroupStream stream(stage, prep, it, options, mock, set, 1, sink);
+    CHECK(stream.try_admit(0, input_ptrs(), {}));
+    while (!stream.empty()) {
+      stream.advance();
+    }
+    stream.finish();
+    mock.drain();
+    CHECK(manager.pending_reservation_bytes(set) == 0);
+    manager.destroy_set(set);
+  }
+  // 紧预算:预算不足容纳单组增量 → 首组即拒。
+  {
+    const std::uint64_t set = manager.create_auto_set();
+    const std::uint64_t used = host_used_bytes();
+    options.host_memory_budget_mb =
+        static_cast<std::size_t>(std::max<std::uint64_t>(1, used >> 20));
+    test::MockExecutionContext::Config cfg;
+    cfg.slots = 4;
+    test::MockExecutionContext mock{cfg};
+    Sink sink;
+    GroupStream stream(stage, prep, it, options, mock, set, 1, sink);
+    CHECK_FALSE(stream.try_admit(0, input_ptrs(), {}));
+    CHECK(manager.pending_reservation_bytes(set) == 0);  // 拒绝不留预约
+    stream.finish();
+    mock.drain();
+    manager.destroy_set(set);
+  }
+}
+
 TEST_CASE("mock context: waiting on unrecorded ticket is rejected", "[runtime]") {
   compqsim::test::MockExecutionContext::Config cfg;
   compqsim::test::MockExecutionContext mock{cfg};

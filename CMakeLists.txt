@@ -526,7 +526,8 @@ if(COMPQSIM_WITH_TESTS)
         tests/hip/runtime_raw_tests.cpp
         tests/hip/simulate_corpus_hip.cpp
         tests/hip/simulate_public_tests.cpp
-        tests/hip/zero_skip_runtime_tests.cpp)
+        tests/hip/zero_skip_runtime_tests.cpp
+        tests/hip/s3_engine_lifecycle_tests.cpp)
       if(COMPQSIM_WITH_HIPSZP)
         list(APPEND COMPQSIM_RUNTIME_TEST_SOURCES tests/hip/hipszp_runtime_tests.cpp)
       endif()

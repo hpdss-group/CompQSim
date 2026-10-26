@@ -106,8 +106,8 @@ bool MemoryManager::has_set(std::uint64_t set_id) const {
 
 bool MemoryManager::sets_empty() const { return sets_.empty(); }
 
-void MemoryManager::install_block(std::uint64_t set_id,
-                                  codec::CompressedBlock&& block) {
+BufferHandle MemoryManager::install_block(std::uint64_t set_id,
+                                          codec::CompressedBlock&& block) {
   auto set_it = sets_.find(set_id);
   if (set_it == sets_.end()) {
     throw_invalid("storage set " + std::to_string(set_id) + " does not exist");
@@ -129,27 +129,64 @@ void MemoryManager::install_block(std::uint64_t set_id,
     if (device_tier) {
       set.device_publish_order.push_back(id);
     }
-  } else {
-    // 替换:新载荷就绪并校验后才到达这里;旧块析构自动释放旧载荷租约。
-    const BufferHandle old_handle = it->second.payload;
-    const bool old_device = old_handle.tier == MemoryTier::kDevice;
-    set.payload_bytes -= it->second.meta.payload_len;
-    it->second = std::move(block);
-    set.payload_bytes += it->second.meta.payload_len;
-    if (old_device && !device_tier) {
-      // 驻留层变化:从发布序移除(替换块自身析构释放旧租约)。
-      const auto order_it = std::find(set.device_publish_order.begin(),
-                                      set.device_publish_order.end(), id);
-      if (order_it != set.device_publish_order.end()) {
-        set.device_publish_order.erase(order_it);
-      }
-    } else if (!old_device && device_tier) {
-      set.device_publish_order.push_back(id);
+    if constexpr (kContractChecks || kProfiling) {
+      set.peak_transient_bytes = std::max(set.peak_transient_bytes, set.payload_bytes);
     }
+    return kNullBuffer;
+  }
+  // 替换:新载荷就绪并校验后才到达这里;旧载荷所有权移出(调用方挂
+  // 完成条件后延迟回收,不得在此释放 —— 读取方可能仍在途)。
+  set.payload_bytes -= it->second.meta.payload_len;
+  // BufferHandle 是平凡句柄:显式置空旧块载荷,旧块析构不再释放租约。
+  const BufferHandle old_handle = it->second.payload;
+  it->second.payload = kNullBuffer;
+  it->second = std::move(block);
+  set.payload_bytes += it->second.meta.payload_len;
+  const bool old_device = old_handle.tier == MemoryTier::kDevice;
+  if (old_device && !device_tier) {
+    // 驻留层变化:从发布序移除。
+    const auto order_it = std::find(set.device_publish_order.begin(),
+                                    set.device_publish_order.end(), id);
+    if (order_it != set.device_publish_order.end()) {
+      set.device_publish_order.erase(order_it);
+    }
+  } else if (!old_device && device_tier) {
+    set.device_publish_order.push_back(id);
   }
   if constexpr (kContractChecks || kProfiling) {
     set.peak_transient_bytes = std::max(set.peak_transient_bytes, set.payload_bytes);
   }
+  return old_handle;
+}
+
+void MemoryManager::reserve_pending(std::uint64_t set_id, std::uint64_t bytes) {
+  auto set_it = sets_.find(set_id);
+  if (set_it == sets_.end()) {
+    throw_invalid("storage set " + std::to_string(set_id) + " does not exist");
+  }
+  if (bytes > std::numeric_limits<std::uint64_t>::max() -
+                 set_it->second.pending_reservation_bytes) {
+    throw_invalid("pending reservation overflow");
+  }
+  set_it->second.pending_reservation_bytes += bytes;
+}
+
+void MemoryManager::release_pending(std::uint64_t set_id, std::uint64_t bytes) {
+  auto set_it = sets_.find(set_id);
+  if (set_it == sets_.end()) {
+    throw_invalid("storage set " + std::to_string(set_id) + " does not exist");
+  }
+  if (bytes > set_it->second.pending_reservation_bytes) {
+    throw_invalid("pending reservation underflow (release " + std::to_string(bytes) +
+                  " > reserved " +
+                  std::to_string(set_it->second.pending_reservation_bytes) + ")");
+  }
+  set_it->second.pending_reservation_bytes -= bytes;
+}
+
+std::uint64_t MemoryManager::pending_reservation_bytes(std::uint64_t set_id) const {
+  const auto set_it = sets_.find(set_id);
+  return set_it == sets_.end() ? 0 : set_it->second.pending_reservation_bytes;
 }
 
 const codec::CompressedBlock* MemoryManager::find_block(std::uint64_t set_id,

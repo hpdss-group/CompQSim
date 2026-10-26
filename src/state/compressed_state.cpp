@@ -99,11 +99,13 @@ void CompressedState::for_each_held(
   memory::MemoryManager::instance().for_each_block(set_, fn);
 }
 
-void CompressedState::publish(codec::CompressedBlock&& block) {
+BufferHandle CompressedState::publish(codec::CompressedBlock&& block) {
   if (set_ == 0) {
     throw_invalid("publish: null state facade");
   }
-  memory::MemoryManager::instance().install_block(set_, std::move(block));
+  // 替换时旧载荷所有权移出(调用方挂完成条件后延迟回收);新插入返回
+  // 空句柄。
+  return memory::MemoryManager::instance().install_block(set_, std::move(block));
 }
 
 void CompressedState::retract(BlockId id) {

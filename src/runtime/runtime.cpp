@@ -150,7 +150,7 @@ void initialize_state(CompressedState& state, const Options& options,
           encoded, manager.device_write(block.payload, encoded.length),
           encoded.length);
     }
-    context.synchronize();
+    context.drain();
     if constexpr (kContractChecks || kProfiling) {
       state.note_transient(encoded.length);  // 初始化期暂存峰值:仅契约/统计构建维护
     }

@@ -1,8 +1,6 @@
-// 运行时档 GroupOperation 测试共享脚手架:组输入收集与"构造→轮询推进
-// →取输出"样板。此前三处逐字重复(runtime_raw 的 run_group、
-// memory_device 的两段 bind/advance 循环),漂移风险已在 device_id 上
-// 发生过一次。误用路径(在途 take_outputs 抛出)需要裸 GroupOperation,
-// 由用例自行构造,只用 group_inputs。
+// 运行时档 GroupStream 测试共享脚手架:组输入收集与"接纳→六步推进
+// →逐块输出收集"样板。误用路径(在途 take_output 抛出)需要裸
+// GroupOperation 状态机,由用例自行按槽序驱动,只用 group_inputs。
 #pragma once
 
 #include <cstdint>
@@ -14,6 +12,7 @@
 #include "core/layout.hpp"
 #include "planner/execution_plan.hpp"
 #include "runtime/group_operation.hpp"
+#include "runtime/group_stream.hpp"
 #include "runtime/runtime.hpp"
 #include "state/compressed_state.hpp"
 
@@ -30,17 +29,49 @@ inline std::vector<const compqsim::codec::CompressedBlock*> group_inputs(
   return inputs;
 }
 
-// 构造组 g 的 GroupOperation 并轮询推进至完成,返回其输出块。
+// 单组顺序流:接纳组 g → 推进至完成 → 返回逐块收集的输出(槽位序)。
+// max_active=1(组末完成;与 P0 同一引擎)。结束时 drain 保证设备收尾。
 inline std::vector<compqsim::codec::CompressedBlock> run_group_to_completion(
     const compqsim::Stage& stage, const compqsim::StagePreparation& prep,
     const compqsim::BlockGroupIterator& it, std::uint64_t g,
     const compqsim::Options& options, compqsim::ExecutionContext& context,
     const compqsim::CompressedState& state) {
-  compqsim::GroupOperation op(stage, prep, it, g, options, context,
-                              group_inputs(state, it, g), {});
-  while (!op.advance()) {
+  std::vector<compqsim::codec::CompressedBlock> outputs;
+  struct CollectSink final : compqsim::GroupStreamSink {
+    explicit CollectSink(std::vector<compqsim::codec::CompressedBlock>& sink,
+                         std::vector<compqsim::Ticket>& leases)
+        : out(&sink), leases(&leases) {}
+    void on_output(compqsim::codec::CompressedBlock&& block,
+                   compqsim::Ticket lease) override {
+      out->push_back(std::move(block));
+      if (lease.valid()) {
+        leases->push_back(lease);  // 设备源读取票据:drain 后销毁
+      }
+    }
+    void on_group_complete(std::uint64_t) override {}
+
+    std::vector<compqsim::codec::CompressedBlock>* out;
+    std::vector<compqsim::Ticket>* leases;
+  };
+  std::vector<compqsim::Ticket> leases;
+  CollectSink sink(outputs, leases);
+  compqsim::GroupStream stream(stage, prep, it, options, context,
+                               state.storage_set(), 1, sink);
+  // 测试默认 Host 输出(与旧脚手架语义一致:设备输出偏好由生产驱动
+  // 路径单独覆盖)。
+  if (!stream.try_admit(g, group_inputs(state, it, g), {})) {
+    FAIL("run_group_to_completion: group inadmissible (engine budget)");
   }
-  return op.take_outputs();
+  while (!stream.empty()) {
+    stream.advance();
+  }
+  stream.finish();
+  context.drain();
+  for (const compqsim::Ticket lease : leases) {
+    context.ticket_destroy(lease);
+  }
+  leases.clear();
+  return outputs;
 }
 
 }  // namespace compqsim::test

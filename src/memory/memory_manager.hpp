@@ -79,9 +79,11 @@ class MemoryManager {
   bool sets_empty() const;  // finalize 契约断言用
 
   // ---- 块表(已发布记录;按 BlockId 组织) ----
-  // 发布/替换:安装新块(整块所有权转移);替换时旧块析构自动释放旧
-  // 载荷租约(旧记录撤销与租约释放在当前同步实现中同点完成)。
-  void install_block(std::uint64_t set_id, codec::CompressedBlock&& block);
+  // 发布/替换:安装新块(整块所有权转移)。替换时旧载荷所有权移出返
+  // 回给调用方(不释放 —— 调用方挂完成条件后延迟回收;指针稳定契约:
+  // 引擎在绑定输入时快照元数据与指针,退休持有期保证快照有效)。新
+  // 插入返回空句柄。
+  BufferHandle install_block(std::uint64_t set_id, codec::CompressedBlock&& block);
   const codec::CompressedBlock* find_block(std::uint64_t set_id, BlockId id) const;
   std::uint64_t block_count(std::uint64_t set_id) const;
   // 撤销:移除记录并释放载荷租约(③:原持有者在最后一次使用后调用)。
@@ -146,6 +148,14 @@ class MemoryManager {
   Accounting set_accounting(std::uint64_t set_id) const;   // 集合内已发布口径
   Accounting global_accounting(MemoryTier tier) const;     // 该层整账(含操作持有/空闲)
 
+  // ---- 准入预约(已预约未分配的完成路径增量;互斥口径第五项) ----
+  // 预约/释放按字节累计(集合级);分配落实时调用方以 release 冲销。
+  // 统一预算公式:占用 = 外部执行资源 + 池中在用 + 待回收(退休未完成)
+  // + 池空闲保留 + 本预约。已有分配不得再次预约(不重复计费)。
+  void reserve_pending(std::uint64_t set_id, std::uint64_t bytes);
+  void release_pending(std::uint64_t set_id, std::uint64_t bytes);
+  std::uint64_t pending_reservation_bytes(std::uint64_t set_id) const;
+
   // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0——与
   // StorageStats.peak_transient_bytes 的既定门控一致)。
   void note_transient(std::uint64_t set_id, std::uint64_t pending_bytes);
@@ -191,6 +201,7 @@ class MemoryManager {
     std::map<BlockId, codec::CompressedBlock> blocks;  // 唯一权威块表
     std::uint64_t payload_bytes = 0;
     std::uint64_t peak_transient_bytes = 0;
+    std::uint64_t pending_reservation_bytes = 0;  // 准入预约未分配增量
     // Device 驻留块的发布顺序(降级的确定性序:先入先降)。
     std::vector<BlockId> device_publish_order;
   };

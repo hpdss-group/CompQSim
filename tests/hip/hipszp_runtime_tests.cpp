@@ -202,7 +202,7 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
   query_ctx->decode_block(0, block0.meta);
   std::vector<std::byte> decoded(static_cast<std::size_t>(layout.block_bytes()));
   query_ctx->read_workspace(decoded.data(), layout.block_bytes());
-  query_ctx->synchronize();
+  query_ctx->drain();
 
   // 手工把块 0 改写为 Raw(其载荷即上面解出的字节)。
   compqsim::codec::CompressedBlock raw_block;
@@ -217,7 +217,9 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
   std::memcpy(compqsim::memory::MemoryManager::instance().host_write(
                   raw_block.payload, raw_block.meta.payload_len),
               decoded.data(), decoded.size());
-  state.publish(std::move(raw_block));
+  // 替换:旧载荷所有权移出(块 0 的原 hipszp 载荷),测试内即时释放。
+  compqsim::memory::MemoryManager::instance().release_payload(
+      state.publish(std::move(raw_block)));
 
   // 混合状态查询:块 0 走 Raw 路径,其余走 hipszp;与参考态在误差预算内。
   compqsim::StageDistribution final_dist =

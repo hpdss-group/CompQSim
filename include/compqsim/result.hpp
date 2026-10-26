@@ -74,6 +74,11 @@ struct RunStats {
   // ④重叠证据(统计构建):预取交换在组计算推进间隙被推进的次数
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
   std::uint64_t async_overlap_polls = 0;  // 提交期新旧载荷共存峰值
+  // S3 执行器计量(与统计开关无关的进程内计数):PersistTask 满导致的
+  // 等待块次;峰值并发编码通道占用;预算增量不足退化为单组推进的次数。
+  std::uint64_t persist_task_waits = 0;
+  std::uint32_t peak_lanes_busy = 0;
+  std::uint64_t degraded_admissions = 0;
   // 误差记录(D3):每个编码轮次的约定误差界(含初始化轮;rel 模式 =
   // 该轮各块解析后实际绝对界的最大值,见 round_codec_eb_max)。
   std::vector<double> encode_round_error_bounds;

@@ -332,11 +332,11 @@ TEST_CASE("failed run cleans up; old result survives; next run works", "[memory]
   CHECK(std::abs(third.norm() - 1.0) < 1e-9);
 }
 
-TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
+TEST_CASE("GroupOperation misuse: taking outputs before ready throws",
           "[memory][hip]") {
-  // 交接约定:输出只能在推进完成后取走;在途取走 = 编程误用(普通抛出,
-  // 两构建一致)。在途析构的硬契约(契约构建中止诊断)由代码承担 ——
-  // GPU 上下文不过 fork,不在测试中演示进程级中止。
+  // 交接约定:输出只能在 PayloadReady 后逐块取走;未就绪取走 = 编程误用
+  //(普通抛出,两构建一致)。在途析构的硬契约(契约构建中止诊断)由代码
+  // 承担 —— GPU 上下文不过 fork,不在测试中演示进程级中止。
   const compqsim::Circuit circuit = mixed_circuit(8);
   compqsim::Options options = raw_options(3, 5);
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
@@ -347,13 +347,98 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   const compqsim::StagePreparation prep =
       compqsim::prepare_stage(stage, p.layout.block_qubits);
   compqsim::BlockGroupIterator it(p.layout, stage.inner);
-  compqsim::GroupOperation op(stage, prep, it, 0, options, *context,
-                              compqsim::test::group_inputs(state, it, 0), {});
-  REQUIRE_THROWS_AS(op.take_outputs(), std::invalid_argument);
-  // 正常推进到完成后取走(析构路径随之合法)。
-  while (!op.advance()) {
+  compqsim::RangeTracker tracker;
+  tracker.reset(it.blocks_per_group());
+  compqsim::GroupOperation op(stage, prep, it, 0, 1, options, *context, tracker,
+                              state.storage_set(),
+                              compqsim::test::group_inputs(state, it, 0),
+                              std::vector<bool>(static_cast<std::size_t>(
+                                                    it.blocks_per_group()),
+                                                true));
+  REQUIRE_THROWS_AS(op.take_output(0), std::invalid_argument);
+  // 裸驱动同 GroupStream::try_admit 口径预约(每槽保守容量);取走时
+  // 在用例侧冲销。
+  auto& mem_mgr = compqsim::memory::MemoryManager::instance();
+  const std::uint64_t capacity_bound =
+      std::max(compqsim::codec::max_encoded_bytes(
+                   options.codec, p.layout.block_qubits),
+               p.layout.block_bytes());
+  mem_mgr.reserve_pending(state.storage_set(),
+                          it.blocks_per_group() * capacity_bound);
+  // 单通道逐槽推进到完成(裸状态机直驱:输入→门→逐块编码→逐块取走)。
+  while (!op.inputs_complete()) {
+    op.submit_next_inputs();
   }
-  CHECK(op.take_outputs().size() == it.blocks_per_group());
+  op.submit_gates_once();
+  std::size_t taken = 0;
+  int busy_lane = -1;
+  std::size_t busy_slot = 0;
+  std::uint64_t guard_iterations = 0;
+  while (taken < it.blocks_per_group()) {
+    REQUIRE(++guard_iterations < 100000);  // 死循环保护(裸驱动正确性)
+    context->poll_persists();
+    if (busy_lane < 0) {
+      const std::size_t r = op.next_encode_slot();
+      if (r != compqsim::GroupOperation::kNoSlot) {
+        op.start_encode(r, 0);
+        busy_lane = 0;
+        busy_slot = r;
+        continue;
+      }
+      // 释放通道上的 raw 待提交块:借通道提交 persist。
+      for (std::size_t r2 = 0; r2 < it.blocks_per_group(); ++r2) {
+        if (op.slot_phase(r2) ==
+                compqsim::GroupOperation::SlotPhase::kWaitPersistTask &&
+            !op.slot_persist_owns_lane(r2)) {
+          op.try_submit_raw_persist(r2, 0);
+          busy_lane = 0;
+          busy_slot = r2;
+          break;
+        }
+      }
+      if (busy_lane < 0) {
+        continue;
+      }
+    }
+    const auto phase = op.slot_phase(busy_slot);
+    if (phase == compqsim::GroupOperation::SlotPhase::kGuardPending ||
+        phase == compqsim::GroupOperation::SlotPhase::kCompressPending ||
+        phase == compqsim::GroupOperation::SlotPhase::kWaitPersistTask) {
+      const auto outcome = op.poll_encode(busy_slot, busy_lane, true);
+      if (outcome == compqsim::GroupOperation::PollOutcome::kZeroDone) {
+        op.take_output(busy_slot);  // 零证书:产出即可发布
+        mem_mgr.release_pending(state.storage_set(), capacity_bound);
+        ++taken;
+        busy_lane = -1;
+        continue;
+      }
+      if (outcome == compqsim::GroupOperation::PollOutcome::kTaskWaitRaw) {
+        busy_lane = -1;  // raw 回退释放通道(persist 稍后借通道)
+        continue;
+      }
+    }
+    if (op.slot_phase(busy_slot) ==
+            compqsim::GroupOperation::SlotPhase::kPersistSubmitted &&
+        op.persist_ready(busy_slot)) {
+      op.take_output(busy_slot);
+      mem_mgr.release_pending(state.storage_set(), capacity_bound);
+      ++taken;
+      busy_lane = -1;
+    }
+  }
+  CHECK(taken == it.blocks_per_group());
+  // 票据收尾:输入来源读取票据(裸驱动无退休路径)+ 范围票据。
+  for (std::size_t r = 0; r < it.blocks_per_group(); ++r) {
+    const compqsim::Ticket lease = op.input_lease(r);
+    if (lease.valid()) {
+      while (!context->ticket_done(lease)) {
+        context->poll_persists();
+      }
+      context->ticket_destroy(lease);
+    }
+  }
+  tracker.destroy_all(*context);
+  context->drain();
 }
 
 TEST_CASE("async pipeline outputs match byte-level across repeated advances",

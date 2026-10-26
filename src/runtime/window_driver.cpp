@@ -1,9 +1,11 @@
 #include "runtime/window_driver.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <fcntl.h>
 #include <limits>
 #include <map>
@@ -24,9 +26,11 @@
 #include "runtime/distribution.hpp"
 #include "runtime/errors.hpp"
 #include "runtime/group_operation.hpp"
+#include "runtime/group_stream.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
+#include "spin_backoff.hpp"
 
 namespace compqsim {
 namespace {
@@ -34,6 +38,10 @@ namespace {
 [[noreturn]] void throw_protocol(const std::string& what) {
   throw std::runtime_error("compqsim: protocol: " + what);
 }
+
+// 看门狗:墙钟上限(依赖永不满足的挂死如实失败,不无限自旋;~1s 级
+// 门 kernel 合法,不得用自旋计数判停滞)。
+constexpr double kStallSeconds = 120.0;
 
 // 契约构建:窗口级期望集合核对 —— 与两构建一致的块数单计数互补,把
 // "缺失/重复/意外块"具体化。期望集合来自调度快照 + 当前分布描述。
@@ -64,10 +72,9 @@ struct WindowFlow {
   std::set<BlockId> local_input_ids;  // 源与 executor 都是我(不经线格式)
 };
 
-// 输入交换的发送意图与流量对价(单计数):
-//   到达核对以 expected_arrivals 与交换后块数一致为准;缺哪块由随后
-//   按组绑定的按 id 查找指出。发送意图持有指向本地持有块的非拥有指针:
-//   begin() 打包即拷贝;发送完成的块随后撤销(最后一次使用之后)。
+// 输入交换的发送意图与流量对价(单计数)。发送意图持有指向本地持有块
+// 的非拥有指针:begin() 打包即拷贝(消息缓冲为操作所有);原块的撤销
+// 在交换完成后(最后一次使用之后)。
 WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& window,
                            const StageDistribution& source, CompressedState& state,
                            std::uint64_t bpg, int me) {
@@ -204,13 +211,8 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
   return after <= total_room;
 }
 
-// ---- 运行时观察点(仅测试/诊断消费;不进公开 API) ----
-// COMPQSIM_RUNTIME_TRACE=<file>:事件行追加(每次事件独立 open+单次
-// append write+close,行级原子;同一进程内的多个用例可各自启停 ——
-// 不缓存 fd,避免先运行的无 trace 用例把 fd=-1 缓存给后续用例)。
-// 未设置环境变量时仅一次 getenv 判断,其余零开销:
-//   EXEC stage=<i> group=<g> rank=<r>      —— 本 rank 真实执行完成的组
-//   ADMIT stage=<i> candidate=<c> admitted=<w> —— 窗口准入决策(仅 rank 0)
+// ---- 运行时观察点(仅测试/诊断消费;不进公开 API)----
+// COMPQSIM_RUNTIME_TRACE=<file>:事件行追加。未设置时零开销。
 void trace_line(const char* line, std::size_t n) {
   const char* path = std::getenv("COMPQSIM_RUNTIME_TRACE");
   if (path == nullptr || *path == '\0') {
@@ -233,8 +235,6 @@ void trace_exec(std::size_t stage_index, std::uint64_t group, int rank) {
   }
 }
 
-// 零跳过事件:组以零证书快速路径完成(EXEC 仍照发 —— 组由该 rank 完成,
-// exactly-once 语义不变;ZSKIP 供测试/诊断证明快速路径确实被取用)。
 void trace_zskip(std::size_t stage_index, std::uint64_t group, int rank) {
   char buf[96];
   const int n = std::snprintf(buf, sizeof buf, "ZSKIP stage=%zu group=%llu rank=%d\n",
@@ -255,141 +255,129 @@ void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t
   }
 }
 
-// ---- 组计算与本地发布(③:executor 即新持有者)----
+// ---- 逐块发布 + 退休(所有权移动;完成条件分型)----
 
-// 前瞻预取的在途交换(驱动内类型;交替推进用)。
-// 组计算(executor 角色):输出即本 rank 的持久结果,首选设备驻留。
-// ④:经 GroupOperation 推进式执行,与预取交换交替推进(当前 Group 的
-// 设备工作期间推进下一窗口输入传输)。
-std::vector<codec::CompressedBlock> compute_window_groups(
-    const Stage& stage, std::size_t stage_index, const StagePreparation& prep,
-    const BlockGroupIterator& it, const WindowSchedule& window, const Options& options,
-    ExecutionContext& context, const std::map<BlockId, codec::CompressedBlock>& inputs,
-    const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
-    communication::ExchangeOperation* prefetch_op) {
-  std::uint64_t my_outputs = 0;
-  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
-    if (window.executor(g) == me) {
-      my_outputs += bpg;
-    }
-  }
-  std::vector<codec::CompressedBlock> outputs;
-  outputs.reserve(static_cast<std::size_t>(my_outputs));
+// 发布侧:PayloadReady 完成的输出逐块安装;替换的旧载荷所有权移出并
+// 挂该槽输入来源读取票据退休(设备源 = D2D 读取完成;Host 源/Zero =
+// 读取义务在提交时已完成,即时回收)。退休回收在推进循环安全点执行。
+class PublishSink final : public GroupStreamSink {
+ public:
+  PublishSink(CompressedState& state, const Options& options, ExecutionContext& context,
+              std::uint64_t block_bytes, std::uint64_t capacity_bound,
+              std::size_t stage_index, int me,
+              std::vector<std::uint64_t>& completed_groups)
+      : state_(state),
+        options_(options),
+        context_(context),
+        block_bytes_(block_bytes),
+        capacity_bound_(capacity_bound),
+        stage_index_(stage_index),
+        me_(me),
+        completed_groups_(completed_groups) {}
 
-  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
-    if (window.executor(g) != me) {
-      continue;
-    }
-    std::vector<const codec::CompressedBlock*> group_inputs(
-        static_cast<std::size_t>(bpg));
-    // executor 即新持有者:全部输出首选设备驻留。
-    std::vector<bool> device_outputs(static_cast<std::size_t>(bpg), true);
-    for (std::uint64_t r = 0; r < bpg; ++r) {
-      const BlockId id = it.block_id(g, r);
-      const auto found = inputs.find(id);
-      const codec::CompressedBlock* src = nullptr;
-      if (found != inputs.end()) {
-        src = &found->second;  // 线格式到达的操作输入
-      } else {
-        src = &state.read_held(id);  // 自发输入:引用本地记录
-      }
-      group_inputs[static_cast<std::size_t>(r)] = src;
-    }
-    // 全零输入组快速路径:组内全部输入持零证书 → 线性映射把零映到零,
-    // 与程序无关(阶段效果 Gate/Scale/Skip 均为线性齐次)—— 上传/解码/
-    // 门计算/编码/持久化整体跳过,直接构造 bpg 个 Zero 输出块,仍走正常
-    // 发布/撤销协议与身份语义。证书按当前组判定、随发布更新:后续阶段
-    // 零块与非零伙伴重新同组时自然回到常规路径(无永久免算标记)。
-    bool all_zero = true;
-    for (const codec::CompressedBlock* src : group_inputs) {
-      if (!src->meta.is_zero) {
-        all_zero = false;
-        break;
-      }
-    }
-    if (all_zero) {
-      const codec::CodecParams requested = codec::make_requested_params(
-          options.codec, options.abs_error_bound, options.rel_error_bound);
-      const std::uint32_t block_amps =
-          static_cast<std::uint32_t>(std::uint64_t{1} << it.layout().block_qubits);
-      for (std::uint64_t r = 0; r < bpg; ++r) {
-        outputs.push_back(codec::make_zero_block(it.block_id(g, r), options.codec,
-                                                       requested, block_amps));
-      }
-      trace_exec(stage_index, g, me);  // 组由本 rank 完成(exactly-once 不变)
-      trace_zskip(stage_index, g, me);
-      if (prefetch_op != nullptr) {
-        prefetch_op->poll();  // 跳过分支仍推进预取传输(不饿死下一窗口)
-      }
-      if constexpr (kProfiling) {
-        stats.groups++;  // 逻辑组数(含零跳过组)
-        stats.groups_zero_skipped++;
-        stats.blocks_zero_from_skip += bpg;
-      }
-      continue;
-    }
-    GroupOperation op(stage, prep, it, g, options, context, std::move(group_inputs),
-                      std::move(device_outputs));
-    while (!op.advance()) {
-      if (prefetch_op != nullptr) {
-        prefetch_op->poll();  // 交替推进:计算推进间隙推进预取传输
-        if constexpr (kProfiling) {
-          stats.async_overlap_polls++;
-        }
-      }
-    }
-    for (auto& block : op.take_outputs()) {
-      outputs.push_back(std::move(block));  // 容量已预留,指针稳定
-    }
-    trace_exec(stage_index, g, me);
-    if constexpr (kProfiling) {
-      stats.groups++;
-      stats.blocks_materialized += bpg;
-      stats.blocks_encoded += bpg;
-    }
-  }
-  return outputs;
-}
-
-// executor 发布:容量/raw 长度为保留的轻量本地守卫(单比较);零证书块
-// 无载荷,守卫只验证证书不变量。新旧载荷共存峰值仅契约/统计构建维护
-//(正式构建不执行 pending 累计)。
-void publish_outputs(CompressedState& state, const Options& options,
-                     std::vector<codec::CompressedBlock> outputs,
-                     std::uint64_t block_bytes, std::uint64_t capacity_bound) {
-  [[maybe_unused]] std::uint64_t pending_bytes = 0;
-  for (auto& block : outputs) {
+  void on_output(codec::CompressedBlock&& block, Ticket input_lease) override {
     if (block.meta.is_zero) {
       if constexpr (kContractChecks) {
-        if (!codec::zero_certificate_consistent(block.meta) ||
-            !block.payload.null()) {
+        if (!codec::zero_certificate_consistent(block.meta) || !block.payload.null()) {
           throw_protocol("zero-certificated output block " + std::to_string(block.id) +
                          " carries a payload");
         }
       }
-      state.publish(std::move(block));  // 发布:替换或安装当前记录
-      continue;
+      retire_or_release(state_.publish(std::move(block)), input_lease);
+      return;
     }
-    if (block.meta.payload_len > capacity_bound) {
+    if (block.meta.payload_len > capacity_bound_) {
       throw_protocol("output block " + std::to_string(block.id) +
                      " payload exceeds capacity bound");
     }
-    if (block.meta.codec == codec::kCodecRaw &&
-        block.meta.payload_len != block_bytes) {
+    if (block.meta.codec == codec::kCodecRaw && block.meta.payload_len != block_bytes_) {
       throw_protocol("raw output block " + std::to_string(block.id) +
                      " payload length mismatch");
     }
     if constexpr (kContractChecks || kProfiling) {
-      pending_bytes += block.meta.payload_len;
+      state_.note_transient(block.meta.payload_len);
     }
-    state.publish(std::move(block));  // 发布:替换或安装当前记录
+    retire_or_release(state_.publish(std::move(block)), input_lease);
   }
-  if constexpr (kContractChecks || kProfiling) {
-    state.note_transient(pending_bytes);
+
+  void on_group_complete(std::uint64_t group) override {
+    completed_groups_.push_back(group);
+    trace_exec(stage_index_, group, me_);
   }
-  // 提交点安全点:持久量复查(本 rank 持有量判定,失败归执行类 Abort)。
-  check_host_budget(state, options, 0, 0);
-}
+
+  // 安全点推进退休回收;返回回收字节数。
+  std::uint64_t poll_retired() {
+    if (retired_.empty()) {
+      return 0;
+    }
+    auto& manager = memory::MemoryManager::instance();
+    std::uint64_t bytes = 0;
+    std::size_t write = 0;
+    for (std::size_t i = 0; i < retired_.size(); ++i) {
+      if (context_.ticket_done(retired_[i].lease)) {
+        if (!retired_[i].handle.null()) {
+          manager.release_payload(retired_[i].handle);
+          bytes += retired_[i].handle.capacity;
+        }
+        context_.ticket_destroy(retired_[i].lease);
+      } else {
+        retired_[write++] = retired_[i];
+      }
+    }
+    retired_.resize(write);
+    return bytes;
+  }
+
+  bool retired_empty() const noexcept { return retired_.empty(); }
+  std::uint64_t retired_bytes() const noexcept {
+    std::uint64_t bytes = 0;
+    for (const auto& entry : retired_) {
+      bytes += entry.handle.capacity;
+    }
+    return bytes;
+  }
+
+ private:
+  struct Retired {
+    BufferHandle handle;  // 所有权:旧块载荷已移入(块表不再持有)
+    Ticket lease;         // 完成条件(设备源 D2D 读取完成)
+  };
+
+  void retire_or_release(const BufferHandle old, Ticket lease) {
+    if constexpr (kContractChecks) {
+      if (old.null() && lease.valid()) {
+        // 组输出替换其自身输入(已持有):新插入且携带输入票据 = 身份
+        // 错配,契约构建即失败。
+        throw_protocol("output publish inserted a new record with an input lease");
+      }
+    }
+    if (lease.valid() && !context_.ticket_done(lease)) {
+      if (!old.null()) {
+        retired_.push_back(Retired{old, lease});
+        return;
+      }
+      // old 为空 + 票据未完成(新插入,契约构建已拦):仅等待销毁票据。
+      retired_.push_back(Retired{BufferHandle{}, lease});
+      return;
+    }
+    if (lease.valid()) {
+      context_.ticket_destroy(lease);
+    }
+    if (!old.null()) {
+      memory::MemoryManager::instance().release_payload(old);
+    }
+  }
+
+  CompressedState& state_;
+  const Options& options_;
+  ExecutionContext& context_;
+  std::uint64_t block_bytes_ = 0;
+  std::uint64_t capacity_bound_ = 0;
+  std::size_t stage_index_ = 0;
+  int me_ = 0;
+  std::vector<std::uint64_t>& completed_groups_;
+  std::vector<Retired> retired_;
+};
 
 // Stage 完成不变量(契约构建):本地集合 == 该 Stage 分布描述的期望集合。
 void verify_stage_distribution(const BlockGroupIterator& it,
@@ -410,7 +398,6 @@ void verify_stage_distribution(const BlockGroupIterator& it,
     held.insert(id);
   });
   if (held != expected) {
-    // 数量一致但集合不符 = "重复一个、遗漏一个"级别的破坏:必须逐集合核对。
     std::string detail;
     for (const BlockId id : held) {
       if (expected.find(id) == expected.end()) {
@@ -434,10 +421,6 @@ struct AdmitResult {
   bool prefetch_ok = false;   // 下一窗口输入交换可随当前计算共存
 };
 
-// 打包值 = (w << 1) | pf:两分量各自取 MIN(字典序打包,MIN 保持分量
-// 语义),单次归约;全体 rank 由同一位分支(三分支:提交预取/暂不预取/
-// 静止点拒绝)。coexistence_bytes:下一窗口输入交换与当前在途计算的
-// 瞬态共存对价(调用方按当前窗口足迹估算)。
 AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
                          const WindowScheduler& scheduler,
                          const StageDistribution& source, CompressedState& state,
@@ -452,8 +435,6 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   const bool check_persistent =
       options.host_memory_budget_mb != 0 || kContractChecks;
   if (!check_transient && !check_persistent) {
-    // 正式构建 + 无预算:计划确定性保证候选一致;预取恒可(分支恒一)。
-    // 零集体(诊断通信不进正式路径)。
     return AdmitResult{cand_size, true};
   }
   std::uint64_t w = cand_size;
@@ -472,7 +453,6 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
     }
     w = std::min(w, pw);
   }
-  // 预取可行性:共存对价 ≤ 窗口预算;无预算 = 恒可(零通信路径分支恒一)。
   const bool pf = window_budget == 0 || coexistence_bytes <= window_budget;
   const std::uint64_t packed = (w << 1) | (pf ? std::uint64_t{1} : std::uint64_t{0});
   const std::uint64_t decided = communication::allreduce_min_u64(packed);
@@ -480,6 +460,19 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
     trace_admit(stage_index, cand_size, decided >> 1);
   }
   return AdmitResult{decided >> 1, (decided & 1) != 0};
+}
+
+// 执行模式:COMPQSIM_EXEC_MODE=p0|p3(默认 p3,逐块交接)。仅 R==1 生效;
+// R>1 过渡期恒单组(同一引擎,组末完成)。
+int resolve_max_active(int ranks) {
+  if (ranks > 1) {
+    return 1;
+  }
+  const char* mode = std::getenv("COMPQSIM_EXEC_MODE");
+  if (mode != nullptr && std::string(mode) == "p0") {
+    return 1;
+  }
+  return 2;
 }
 
 }  // namespace
@@ -494,8 +487,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   const std::uint32_t b = plan.layout.block_qubits;
   const int R = state.shard_size();
   const int me = state.shard_rank();
-  // scheduler 的 rank 域必须与状态分片一致(装配层保证;调度与分布描述
-  // 共用 executor 公式,此处核对域大小)。
   if (scheduler.rank_count() != R) {
     throw std::invalid_argument("compqsim: execute_distributed: scheduler rank count (" +
                                 std::to_string(scheduler.rank_count()) +
@@ -509,10 +500,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           ? 0
           : options.window_host_budget_mb << 20;
   RunStats& stats = context.stats();
+  const int max_active = resolve_max_active(R);
 
   // 当前分布:初始轮转;每 Stage 完成后演化为该 Stage 的 executor 分布。
-  // Stage 内组不相交 ⇒ 窗口 N+1 的输入源仍是上一 Stage 的分布(未被本
-  // Stage 更早窗口触碰),源推导因此静态可靠。
   StageDistribution current = StageDistribution::initial(plan.layout, R);
 
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
@@ -521,31 +511,69 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     BlockGroupIterator it(plan.layout, stage.inner);
     const std::uint64_t bpg = it.blocks_per_group();
     const std::uint64_t group_count = it.group_count();
-    // 本轮(Stage)编码误差界累计:GroupOperation 在每个编码结果就绪时
-    // 更新(rel 模式为逐块解析后的实际绝对界);轮末推入记录后复位。
     stats.round_codec_eb_max = 0.0;
     // 有效工作集范围 = 当前 Stage 的组规模(Gate/Scale/扫描按此作用)。
     context.set_valid_range(bpg << b);
 
+    std::vector<std::uint64_t> completed_groups;
+    PublishSink sink(state, options, context, block_bytes, capacity_bound, si, me,
+                     completed_groups);
+    GroupStream stream(stage, prep, it, options, context, state.storage_set(),
+                       max_active, sink);
+
+    // ---- 窗口/交换状态 ----
+    struct WindowState {
+      std::map<BlockId, codec::CompressedBlock> inputs;  // 到达 + 自发查找用
+      std::uint64_t next_group = 0;   // 窗口内我方组枚举游标(准入序)
+      std::vector<std::uint64_t> my_groups;  // executor == me 的组
+      std::uint64_t groups_admitted = 0;
+      std::uint64_t groups_done = 0;
+      bool all_zero(const std::uint64_t g, const BlockGroupIterator& it,
+                    const CompressedState& state) const {
+        for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
+          const BlockId id = it.block_id(g, r);
+          const auto found = inputs.find(id);
+          if (found != inputs.end()) {
+            if (!found->second.meta.is_zero) {
+              return false;
+            }
+          } else if (!state.read_held(id).meta.is_zero) {
+            return false;
+          }
+        }
+        return true;
+      }
+    };
+    std::deque<WindowState> windows;
     std::uint64_t cursor = 0;
-    // ④有界前瞻:至多一个计算 Group(GroupOperation,推进式)与一个已
-    // 准入的下一窗口输入交换(预取)在途。三分支:可容纳 → 提交预取;
-    // 暂不可容纳(当前窗口占用) → 完成当前窗口,下一循环重新准入;
-    // 静止点单组仍不可容纳 → 协调拒绝(安全点:当前交换已完成、计算
-    // 未开始、无在途请求)。所有 rank 按共同窗口序调用集体(打包 MIN
-    // 保证分支一致)。
     struct Prefetch {
-      bool active = false;                 // 下一窗口已准入且交换已提交
-      WindowSchedule window;               // 下一窗口(已缩)
-      WindowFlow flow;                     // 其输入流(计数/撤销信息)
-      communication::ExchangeOperation op; // 在途交换(可能为空对象)
+      bool active = false;
+      WindowSchedule window;
+      WindowFlow flow;
+      communication::ExchangeOperation op;
     } prefetch;
 
+    // 拒绝/预算类抛出前先排干活跃组(其预算已准入,可独立完成)——
+    // 在飞操作不支持无接管者丢弃,排干后抛出保持合同并保留原始错误。
+    auto drain_stream = [&]() {
+      while (!stream.empty()) {
+        stream.advance();
+        sink.poll_retired();
+      }
+      SpinBackoff backoff;
+      while (!sink.retired_empty()) {
+        if (sink.poll_retired() == 0) {
+          backoff.pause();
+        }
+      }
+      stream.finish();
+    };
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
       const AdmitResult res =
           admit_window(it, at_cursor, scheduler, current, state, options, bpg,
                        capacity_bound, window_budget, me, 0, si);
       if (res.w == 0) {
+        drain_stream();
         throw UniformConfigError(
             "window admission: a single group is inadmissible (transient/persistent "
             "demand exceeds every completable path)");
@@ -555,20 +583,35 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       return scheduler.schedule(at_cursor, cand_size).prefix(res.w);
     };
 
-    while (cursor < group_count) {
-      // ---- 准入 + 输入交换(预取命中或现在提交)----
+    // 获取一个窗口的输入交换并完成(预取命中或现在提交;等待间隙推进
+    // 本地流)。随后执行下一窗口三分支(集体;与既有次序一致)。
+    auto obtain_window = [&](void) {
       WindowSchedule window;
       WindowFlow flow;
       communication::ExchangeOperation input_op;
       if (prefetch.active) {
-        window = prefetch.window;  // 上一轮已准入并提交的下一窗口
+        window = std::move(prefetch.window);
         flow = std::move(prefetch.flow);
         input_op = std::move(prefetch.op);
         prefetch.active = false;
+        // 等待预取完成的同时推进本地计算(交替推进)。
+        SpinBackoff backoff;
+        while (!input_op.poll()) {
+          stream.advance();
+          sink.poll_retired();
+          backoff.pause();
+        }
       } else {
         window = admit_or_throw(cursor);
         flow = plan_input_flow(it, window, current, state, bpg, me);
         input_op = exchange.begin(std::move(flow.outbound));
+        SpinBackoff backoff;
+        while (!input_op.poll()) {
+          // 回环即时;多 rank 单组模式下无跨组重叠需求。
+          stream.advance();
+          sink.poll_retired();
+          backoff.pause();
+        }
       }
       std::vector<codec::CompressedBlock> arrived = input_op.complete();
       if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
@@ -577,7 +620,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                        " for rank " + std::to_string(me) + "'s groups");
       }
       if constexpr (kContractChecks) {
-        // 期望集合:executor==me 的组的块 id 去掉自发输入。
         std::set<BlockId> expected_arrival_ids;
         for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
           if (window.executor(g) == me) {
@@ -591,27 +633,34 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         }
         verify_expected_block_set(arrived, expected_arrival_ids, "input exchange");
       }
-      std::map<BlockId, codec::CompressedBlock> inputs;
+      WindowState ws;
       for (auto& block : arrived) {
-        inputs.emplace(block.id, std::move(block));
+        ws.inputs.emplace(block.id, std::move(block));
       }
-
-      // ---- ④:下一窗口三分支(先于计算 —— 集体与提交在计算推进间隙
-      // 发出,交换由此与当前计算重叠)。----
+      for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
+        if (window.executor(g) == me) {
+          ws.my_groups.push_back(g);
+        }
+      }
+      windows.push_back(std::move(ws));
+      // 撤销:我发出的旧记录(发送已打包进操作自有消息缓冲;complete 后
+      // 原块最后一次使用已结束 —— 与输入租约分属不同完成条件)。
+      for (const BlockId id : flow.sent_ids) {
+        state.retract(id);
+      }
+      // ---- 下一窗口三分支(集体;先于计算,与既有调用次序一致)----
       const std::uint64_t next_cursor = window.end_group();
       if (next_cursor < group_count) {
         const AdmitResult next_res =
             admit_window(it, next_cursor, scheduler, current, state, options, bpg,
                          capacity_bound, window_budget, me, 0, si);
         if (next_res.w == 0) {
-          // 分支三(静止点拒绝):此刻当前窗口交换已完成、计算未开始、
-          // 无在途请求 —— 安全点,协调一致普通返回。
+          drain_stream();
           throw UniformConfigError(
               "window admission: a single group is inadmissible (transient/persistent "
               "demand exceeds every completable path)");
         }
         if (next_res.prefetch_ok) {
-          // 分支一(可容纳):提交下一窗口输入交换(与当前计算共存)。
           const std::uint64_t cand_next =
               scheduler.candidate_count(group_count - next_cursor);
           prefetch.window =
@@ -621,23 +670,174 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           prefetch.op = exchange.begin(std::move(prefetch.flow.outbound));
           prefetch.active = true;
         }
-        // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
+      }
+      cursor = next_cursor;
+    };
+
+    // ---- 主循环:获取窗口 → 准入(组序)→ 六步推进 → 窗口收尾 ----
+    auto last_progress = std::chrono::steady_clock::now();
+    auto note_progress = [&last_progress]() {
+      last_progress = std::chrono::steady_clock::now();
+    };
+    while (true) {
+      bool progressed = false;
+
+      // A. 获取窗口:无窗口且无预取(首个/回退直取);预取在途且完成。
+      if (windows.empty() && !prefetch.active && cursor < group_count) {
+        obtain_window();
+        progressed = true;
+      } else if (prefetch.active && prefetch.op.poll()) {
+        obtain_window();  // 命中预取(内部推进等待间隙)
+        progressed = true;
+      }
+      if (progressed) {
+        note_progress();
       }
 
-      // ---- 组计算(推进式;与预取交换交替推进)→ 本地发布 ----
-      std::vector<codec::CompressedBlock> outputs = compute_window_groups(
-          stage, si, prep, it, window, options, context, inputs, state, bpg, me, stats,
-          prefetch.active ? &prefetch.op : nullptr);
-      publish_outputs(state, options, std::move(outputs), block_bytes, capacity_bound);
-      // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
-      for (const BlockId id : flow.sent_ids) {
-        state.retract(id);
-      }
-      if constexpr (kProfiling) {
-        stats.host_peak_transient_bytes = state.storage_statistics().peak_transient_bytes;
+      // B. 准入:按组序(最早未消化窗口的未准入组);预算不足 → 退化
+      //    (本轮跳过,推进排出前驱结果后重试)。
+      bool admission_blocked = false;
+      for (auto& ws : windows) {
+        if (admission_blocked) {
+          break;
+        }
+        while (ws.groups_admitted < ws.my_groups.size()) {
+          const std::uint64_t g = ws.my_groups[ws.groups_admitted];
+          if (ws.all_zero(g, it, state)) {
+            // 全零输入快速路径:不经工作集(不推进范围占用者);零证书
+            // 输出直接发布,仍走正常替换/撤销协议与身份语义。
+            const codec::CodecParams requested = codec::make_requested_params(
+                options.codec, options.abs_error_bound, options.rel_error_bound);
+            const std::uint32_t block_amps =
+                static_cast<std::uint32_t>(std::uint64_t{1} << b);
+            for (std::uint64_t r = 0; r < bpg; ++r) {
+              sink.on_output(
+                  codec::make_zero_block(it.block_id(g, r), options.codec, requested,
+                                         block_amps),
+                  Ticket{});
+            }
+            trace_exec(si, g, me);
+            trace_zskip(si, g, me);
+            if constexpr (kProfiling) {
+              stats.groups++;
+              stats.groups_zero_skipped++;
+              stats.blocks_zero_from_skip += bpg;
+            }
+            ++ws.groups_admitted;
+            ++ws.groups_done;
+            progressed = true;
+            continue;
+          }
+          std::vector<const codec::CompressedBlock*> group_inputs(
+              static_cast<std::size_t>(bpg));
+          std::vector<bool> device_outputs(static_cast<std::size_t>(bpg), true);
+          for (std::uint64_t r = 0; r < bpg; ++r) {
+            const BlockId id = it.block_id(g, r);
+            const auto found = ws.inputs.find(id);
+            group_inputs[static_cast<std::size_t>(r)] =
+                found != ws.inputs.end() ? &found->second : &state.read_held(id);
+          }
+          if (!stream.try_admit(g, std::move(group_inputs), std::move(device_outputs))) {
+            if (stream.empty()) {
+              throw UniformConfigError(
+                  "group admission: single group exceeds every completable path "
+                  "(engine budget increment inadmissible)");
+            }
+            if constexpr (kProfiling) {
+              stats.degraded_admissions++;
+            }
+            admission_blocked = true;  // 退化:排空前驱结果后重试(组序保持)
+            break;
+          }
+          ++ws.groups_admitted;
+          progressed = true;
+        }
       }
 
-      cursor = window.end_group();
+      // C. 六步推进 + 预取交替 + 退休回收;完成的组经 sink 逐块发布。
+      if (stream.advance()) {
+        progressed = true;
+      }
+      if (sink.poll_retired() > 0) {
+        progressed = true;
+      }
+      if (prefetch.active) {
+        prefetch.op.poll();  // 交替推进下一窗口传输(重叠证据)
+        if constexpr (kProfiling) {
+          stats.async_overlap_polls++;
+        }
+      }
+
+      // D. 组完成回填(发布完毕的组按 id 归入所属窗口)→ 窗口收尾
+      //    (全部我方组完成 → Host 预算安全点 + 峰值统计,弹出)。
+      for (const std::uint64_t g : completed_groups) {
+        for (auto& ws : windows) {
+          for (const std::uint64_t mine : ws.my_groups) {
+            if (mine == g) {
+              ++ws.groups_done;
+              break;
+            }
+          }
+        }
+      }
+      completed_groups.clear();
+      bool window_popped = true;
+      while (window_popped && !windows.empty()) {
+        WindowState& front = windows.front();
+        if (front.groups_done < front.my_groups.size()) {
+          window_popped = false;
+          break;
+        }
+        try {
+          check_host_budget(state, options, 0, 0);
+        } catch (...) {
+          drain_stream();
+          throw;
+        }
+        if constexpr (kProfiling) {
+          stats.host_peak_transient_bytes =
+              state.storage_statistics().peak_transient_bytes;
+        }
+        windows.pop_front();
+        progressed = true;
+      }
+
+      if (progressed) {
+        note_progress();
+      } else {
+        const auto stalled = std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - last_progress)
+                                 .count();
+        if (stalled > kStallSeconds) {
+          throw_protocol("stage execution stalled for " + std::to_string(stalled) +
+                         "s (dependency never satisfied)");
+        }
+      }
+
+      // 终止:全部窗口消化完成(退休在 Stage 末统一排干)。
+      if (windows.empty() && cursor >= group_count && !prefetch.active &&
+          stream.empty()) {
+        break;
+      }
+    }
+
+    // Stage 末:排干退休(票据随设备进度完成)→ 范围票据销毁。
+    {
+      SpinBackoff backoff;
+      while (!sink.retired_empty()) {
+        sink.poll_retired();
+        if (sink.retired_empty()) {
+          break;
+        }
+        backoff.pause();
+      }
+    }
+    stream.finish();
+    if constexpr (kContractChecks) {
+      if (context.live_ticket_count() != 0) {
+        throw_protocol("stage end: " + std::to_string(context.live_ticket_count()) +
+                       " live ticket(s) remain");
+      }
     }
 
     // Stage 完成:分布演化(holder(b) = executor_s(group_s(b)))。
@@ -648,17 +848,13 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     if constexpr (kProfiling) {
       stats.stages++;
     }
-    // 每个 Stage 一轮完整重编码的约定误差界(各块解析后实际界取最大;
-    // 无编码块的轮为 0 —— 零跳过轮是无损往返,界不增);与统计开关
-    // 无关,恒记录(D3 数值契约)。
+    // 每个 Stage 一轮完整重编码的约定误差界(D3 数值契约,恒记录)。
     stats.encode_round_error_bounds.push_back(stats.round_codec_eb_max);
   }
 
 
   if constexpr (kProfiling) {
     stats.execute_wall_ms = ms_since(t0);
-    // 池统计(本地值;口径见 RunStats 字段注释):执行尾采集,驱动级
-    // 组合与 simulate 装配同源。
     auto& manager = memory::MemoryManager::instance();
     const memory::Accounting set_acc = manager.set_accounting(state.storage_set());
     stats.persistent_payload_bytes = set_acc.payload_bytes;
@@ -668,7 +864,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const memory::Accounting device_all = manager.global_accounting(MemoryTier::kDevice);
     stats.device_resident_bytes = device_all.reserved_in_use;
     stats.device_spill_count = manager.device_spill_count();
-    // OOM 恢复计量(进程累计;跨 rank 求和见 reduce_global_stats)。
     const memory::DeviceMeters meters = manager.device_meters(-1);
     stats.oom_events = meters.oom_events;
     stats.oom_recovered = meters.oom_recovered;

@@ -68,9 +68,10 @@ class CompressedState {
       const std::function<void(BlockId, const codec::CompressedBlock&)>& fn) const;
 
   // ---- 发布/撤销(不变量见文件头) ----
-  // 发布/替换:安装新块(整块所有权转移);替换时旧块析构自动释放旧
-  // 载荷租约。载荷须来自持久化完成的输出。
-  void publish(codec::CompressedBlock&& block);
+  // 发布/替换:安装新块(整块所有权转移)。替换时旧载荷所有权移出
+  // 返回(不释放 —— 调用方挂完成条件后延迟回收);新插入返回空句柄。
+  // 载荷须来自持久化完成的输出(PayloadReady 之后)。
+  BufferHandle publish(codec::CompressedBlock&& block);
   // 撤销本地记录并释放载荷租约;未持有抛 std::invalid_argument。
   void retract(BlockId id);
 

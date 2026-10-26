@@ -144,8 +144,9 @@ TEST_CASE("published record is not overwritten by operation input", "[memory]") 
   CHECK(mem::block_payload_read(*mgr.find_block(set, 3))[0] == std::byte{0xA});
   CHECK(mem::block_payload_read(received)[0] == std::byte{0xB});
 
-  // 显式发布才替换;随后操作输入块析构(释放其自有租约)。
-  mgr.install_block(set, std::move(received));
+  // 显式发布才替换(旧载荷所有权移出,由调用方释放);随后操作输入块
+  // 析构(释放其自有租约)。
+  mgr.release_payload(mgr.install_block(set, std::move(received)));
   CHECK(mem::block_payload_read(*mgr.find_block(set, 3))[0] == std::byte{0xB});
   CHECK(mgr.block_count(set) == 1);
 
@@ -170,9 +171,10 @@ TEST_CASE("accounting identity counts each physical allocation once", "[memory]"
   CHECK(global.reserved_awaiting_reclaim == 0);
   CHECK(global.reserved_pending == 0);
 
-  // 替换:旧载荷(128B 容量类)释放入空闲,新载荷(32→64B 容量类)另配
-  // —— 在用/空闲各自精确核对,每份物理分配只计一次。
-  mgr.install_block(set, mem::make_block(1, raw_meta(32), std::byte{0}, 32));
+  // 替换:旧载荷(128B 容量类)所有权移出后释放回空闲,新载荷(32→64B
+  // 容量类)另配 —— 在用/空闲各自精确核对,每份物理分配只计一次。
+  mgr.release_payload(mgr.install_block(set, mem::make_block(1, raw_meta(32),
+                                                             std::byte{0}, 32)));
   const mem::Accounting after = mgr.global_accounting(MemoryTier::kHost);
   CHECK(after.reserved_in_use == 64 + 64 + 256);    // 新 b1 + b2 + 操作持有
   CHECK(after.reserved_idle_retained == 128);       // 旧 b1 载荷空闲保留

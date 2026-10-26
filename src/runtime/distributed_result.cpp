@@ -108,7 +108,7 @@ std::vector<Amplitude> decode_block(const codec::CompressedBlock& block,
           0, block.meta,
           memory::MemoryManager::instance().device_read(block.payload), bytes);
       query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()), bytes);
-      query_context->synchronize();
+      query_context->drain();
       return amps;
     }
     std::memcpy(amps.data(), memory::block_payload_read(block), bytes);
@@ -134,7 +134,7 @@ std::vector<Amplitude> decode_block(const codec::CompressedBlock& block,
   std::vector<Amplitude> amps(block.meta.amplitude_count, Amplitude(0.0, 0.0));
   query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()),
                                 static_cast<std::uint64_t>(block.meta.amplitude_count) * 16);
-  query_context->synchronize();
+  query_context->drain();
   return amps;
 }
 

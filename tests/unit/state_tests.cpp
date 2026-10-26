@@ -84,8 +84,9 @@ TEST_CASE("held set: publish, replace, retract, iterate", "[state]") {
   state.publish(mem::make_block(1, raw_meta(4, 64), std::byte{0}, 64));
   CHECK(state.held_count() == 3);
 
-  // 替换(发布同 id):字节量随之更新,旧载荷租约释放。
-  state.publish(mem::make_block(2, raw_meta(4, 64), std::byte{0xCD}, 64));
+  // 替换(发布同 id):字节量随之更新;旧载荷所有权移出,由调用方释放。
+  mem::MemoryManager::instance().release_payload(
+      state.publish(mem::make_block(2, raw_meta(4, 64), std::byte{0xCD}, 64)));
   CHECK(state.held_count() == 3);
   CHECK(mem::block_payload_read(state.read_held(2))[0] == std::byte{0xCD});
   CHECK(state.storage_statistics().payload_bytes == 3 * 64);
@@ -177,11 +178,13 @@ TEST_CASE("zero-certificated blocks: canonical state, accounting, lifecycle", "[
   CHECK(stats.payload_bytes == 0);
   CHECK(stats.reserved_bytes == 0);
 
-  // 替换:零块被普通块替换 / 普通块被零块替换,租约随块析构归还。
+  // 替换:零块被普通块替换 / 普通块被零块替换;替换出的旧载荷所有权
+  // 移出(零块无载荷 → 空句柄),由调用方释放。
   state.publish(mem::make_block(1, raw_meta(16, 256), std::byte{5}, 256));
   CHECK(!state.read_held(1).meta.is_zero);
   CHECK(state.storage_statistics().payload_bytes == 256);
-  state.publish(cf::make_zero_block(1, cf::kCodecRaw, cf::RawParams{}, 16));
+  mem::MemoryManager::instance().release_payload(
+      state.publish(cf::make_zero_block(1, cf::kCodecRaw, cf::RawParams{}, 16)));
   CHECK(state.storage_statistics().payload_bytes == 0);
 
   // 撤销与析构正常(RAII 无租约可归还,不报错)。

@@ -169,13 +169,15 @@ class TicketPool {
     slot.host_done = false;
     free_indices_.push_back(static_cast<std::uint32_t>((t.opaque >> 1) - 1));
     if (slot.kind == Kind::kEvent) {
-      // 双条件之"事件完成":未完成的事件挂起,完成后经 sweep 回池。
+      // 双条件之"事件完成":未完成(NotReady)的事件挂起,完成后经
+      // sweep 回池;其它错误如实失败。
       const hipError_t state = hipEventQuery(slot.ev);
       if (state == hipSuccess) {
         event_pool_.push_back(slot.ev);
+      } else if (state == hipErrorNotReady) {
+        pending_recycle_.push_back(slot.ev);
       } else {
         hip_check(state, "hipEventQuery(ticket recycle)");
-        pending_recycle_.push_back(slot.ev);
       }
       slot.ev = nullptr;
     }
@@ -188,9 +190,10 @@ class TicketPool {
       const hipError_t state = hipEventQuery(pending_recycle_[i]);
       if (state == hipSuccess) {
         event_pool_.push_back(pending_recycle_[i]);
+      } else if (state == hipErrorNotReady) {
+        pending_recycle_[write++] = pending_recycle_[i];
       } else {
         hip_check(state, "hipEventQuery(ticket recycle)");
-        pending_recycle_[write++] = pending_recycle_[i];
       }
     }
     pending_recycle_.resize(write);

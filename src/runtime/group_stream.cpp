@@ -276,6 +276,18 @@ bool GroupStream::advance() {
   return progress;
 }
 
+std::string GroupStream::debug_state() const {
+  std::string out;
+  for (const auto& entry : active_) {
+    out += "g" + std::to_string(entry.group) + ":";
+    for (std::size_t r = 0; r < entry.op->slot_count(); ++r) {
+      out += std::to_string(static_cast<int>(entry.op->slot_phase(r)));
+    }
+    out += " ";
+  }
+  return out;
+}
+
 void GroupStream::finish() {
   if (!active_.empty()) {
     throw_invalid("GroupStream::finish with active groups");

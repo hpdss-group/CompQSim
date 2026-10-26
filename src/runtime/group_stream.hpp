@@ -71,6 +71,9 @@ class GroupStream {
   // Stage 末收尾:活跃必须已清空;销毁范围追踪票据(等待方已全部越过)。
   void finish();
 
+  // 诊断观察点(测试/调试):活跃组与槽相位快照。
+  std::string debug_state() const;
+
  private:
   struct Active {
     std::uint64_t group = 0;

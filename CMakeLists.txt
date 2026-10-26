@@ -284,6 +284,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/device_binding_tests.cpp
     tests/unit/distribution_tests.cpp
     tests/unit/executor_prepare_tests.cpp
+    tests/unit/group_stream_engine_tests.cpp
     tests/unit/layout_tests.cpp
     tests/unit/memory_admission_contract_tests.cpp
     tests/unit/memory_pool_tests.cpp

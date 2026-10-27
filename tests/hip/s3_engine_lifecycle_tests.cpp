@@ -9,14 +9,23 @@
 
 #include <complex>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 #include <set>
 #include <vector>
 
 #include <compqsim/circuit_builder.hpp>
+#include <compqsim/qasm.hpp>
 #include <compqsim/simulator.hpp>
 #include "backend/execution_context.hpp"
+#include "communication/exchange.hpp"
+#include "communication/mpi_exchange.hpp"
+#include "runtime/window_driver.hpp"
+#include "runtime/window_scheduler.hpp"
+#include "state/compressed_state.hpp"
+#include "runtime/result_factory.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
 #include "support/amplitude_checks.hpp"
@@ -29,6 +38,7 @@ namespace {
 
 namespace cf = compqsim::codec;
 namespace mem = compqsim::memory;
+namespace comm = compqsim::communication;
 using C = std::complex<double>;
 
 // 运行一次完整 simulate 并返回全振幅(按序)。
@@ -43,61 +53,174 @@ std::vector<C> simulate_amplitudes(const compqsim::Circuit& circuit,
 
 TEST_CASE("s3: three consecutive 256-slot groups share the working set",
           "[runtime][hip]") {
-  // n=20, b=10, g=18 → 256 槽/组 × 4 组连续交接(第 3 组起才会出现的
-  // 陈旧范围票据场景);raw 与参考解释器逐位一致。
-  const compqsim::Circuit circuit = compqsim::CircuitBuilder(20)
-                                        .h(0)
-                                        .cnot(0, 15)
-                                        .t(7)
-                                        .swap(3, 11)
-                                        .rx(0.3, 9)
-                                        .build();
+  // 真实语料电路(qft_24q, b=10, g=18):计划含 3 个 256 槽 Stage ×
+  // 64 组(planner 实际输出,非参数推导)。断言(从计划与运行时轨迹):
+  //   · 存在 bpg ≥ 256 的 Stage;
+  //   · 该 Stage 非零执行组(EXEC − ZSKIP)≥ 3(多代共享工作集);
+  //   · raw 范数精确为 1(数值正确性由冻结基线/MQT 金值腿独立承担)。
+  const std::string qasm = [] {
+    const char* dir = std::getenv("COMPQSIM_TESTS_DATA_DIR");
+    return std::string(dir != nullptr ? dir : "tests/data") +
+           "/qasm/corpus/mqt24/qft_24q.qasm";
+  }();
   compqsim::Options options;
   options.block_qubits = 10;
   options.group_qubits = 18;
   options.codec = cf::kCodecRaw;
-  const std::vector<C> got = simulate_amplitudes(circuit, options);
-  const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  REQUIRE(got.size() == want.size());
-  std::uint64_t mismatch = 0;
-  for (std::size_t i = 0; i < got.size(); ++i) {
-    if (got[i] != want[i]) {
-      ++mismatch;
+
+  // 计划结构硬断言(CPU 侧,planner 实际输出)。
+  const compqsim::Circuit circuit = compqsim::load_qasm2(qasm);
+  const compqsim::ExecutionPlan plan = compqsim::plan(circuit, options);
+  std::size_t wide_stage = plan.stages.size();
+  std::uint64_t max_bpg = 0;
+  std::map<std::size_t, std::uint64_t> stage_bpg;
+  for (std::size_t si = 0; si < plan.stages.size(); ++si) {
+    const compqsim::BlockGroupIterator it(plan.layout, plan.stages[si].inner);
+    stage_bpg[si] = it.blocks_per_group();
+    if (it.blocks_per_group() >= max_bpg) {
+      max_bpg = it.blocks_per_group();
+      wide_stage = si;  // 并列时取最末宽段:入口态已充分扩散
     }
   }
-  CHECK(mismatch == 0);  // raw:逐位一致
+  REQUIRE(max_bpg >= 256);
+  REQUIRE(wide_stage > 0);  // 宽段非首段:入口态已扩散,多组非零
+
+  // 轨迹断言:宽段非零执行组数(真实交接代数)。
+  const char* trace_path = "/tmp/s3_m1_trace_256slot.txt";
+  ::unlink(trace_path);
+  ::setenv("COMPQSIM_RUNTIME_TRACE", trace_path, 1);
+  auto result = compqsim::simulate(circuit, options);
+  ::unsetenv("COMPQSIM_RUNTIME_TRACE");
+  std::FILE* trace = std::fopen(trace_path, "r");
+  REQUIRE(trace != nullptr);
+  std::uint64_t exec_n = 0;
+  std::uint64_t zskip_n = 0;
+  char line[128];
+  while (std::fgets(line, sizeof line, trace) != nullptr) {
+    unsigned long long stage = 0;
+    if (std::sscanf(line, "EXEC stage=%llu", &stage) == 1 && stage == wide_stage) {
+      ++exec_n;
+    } else if (std::sscanf(line, "ZSKIP stage=%llu", &stage) == 1 &&
+               stage == wide_stage) {
+      ++zskip_n;
+    }
+  }
+  std::fclose(trace);
+  ::unlink(trace_path);
+  CAPTURE(wide_stage, exec_n, zskip_n);
+  REQUIRE(exec_n >= 3);            // 该段执行组数
+  REQUIRE(exec_n - zskip_n >= 3);  // 非零组(多代逐块交接真实发生)
+  CHECK(std::abs(result.norm() - 1.0) < 1e-12);  // raw:精确范数
 }
 
-TEST_CASE("s3: P0 group-end mode and P3 per-block mode agree byte-level",
-          "[runtime][hip]") {
-  // 同底座双路径:COMPQSIM_EXEC_MODE=p0|p3 全块逐字节一致(编码确定性
-  // 下 raw 逐位;hipszp 确定性字节一致)。
-  const compqsim::Circuit circuit = compqsim::CircuitBuilder(16)
-                                        .h(0)
-                                        .cnot(0, 9)
-                                        .t(4)
-                                        .swap(2, 12)
-                                        .rz(0.5, 7)
-                                        .build();
-  for (const std::string codec : {std::string(cf::kCodecRaw)}) {
-    compqsim::Options options;
-    options.block_qubits = 8;
-    options.group_qubits = 12;
-    options.codec = codec;
-    CAPTURE(codec);
-    const char* saved = std::getenv("COMPQSIM_EXEC_MODE");
-    std::string saved_value = saved != nullptr ? saved : "";
-    ::setenv("COMPQSIM_EXEC_MODE", "p0", 1);
-    const std::vector<C> leg_p0 = simulate_amplitudes(circuit, options);
-    ::setenv("COMPQSIM_EXEC_MODE", "p3", 1);
-    const std::vector<C> leg_p3 = simulate_amplitudes(circuit, options);
-    if (saved != nullptr) {
-      ::setenv("COMPQSIM_EXEC_MODE", saved_value.c_str(), 1);
+// 读取块载荷字节(Device 驻留经分配器 D2H,不改块表)。
+std::vector<std::byte> block_bytes(const cf::CompressedBlock& block, int device_id) {
+  if (block.meta.is_zero) {
+    return {};
+  }
+  std::vector<std::byte> bytes(block.meta.payload_len);
+  if (block.payload.tier == compqsim::MemoryTier::kDevice) {
+    mem::DeviceAllocator* allocator =
+        mem::MemoryManager::instance().device_allocator(device_id);
+    allocator->copy_d2h(mem::MemoryManager::instance().device_read(block.payload),
+                        bytes.data(), block.meta.payload_len);
+  } else {
+    std::memcpy(bytes.data(), mem::block_payload_read(block), block.meta.payload_len);
+  }
+  return bytes;
+}
+
+void require_block_tables_identical(compqsim::CompressedState& a,
+                                    compqsim::CompressedState& b, int device_id) {
+  REQUIRE(a.held_count() == b.held_count());
+  a.for_each_held([&](compqsim::BlockId id, const cf::CompressedBlock& ba) {
+    REQUIRE(b.is_held(id));
+    const cf::CompressedBlock& bb = b.read_held(id);
+    CHECK(ba.meta.codec == bb.meta.codec);
+    CHECK(ba.meta.format_version == bb.meta.format_version);
+    CHECK(ba.meta.amplitude_count == bb.meta.amplitude_count);
+    CHECK(ba.meta.payload_len == bb.meta.payload_len);
+    CHECK(ba.meta.is_zero == bb.meta.is_zero);
+    const auto* pa = std::get_if<cf::HipSZpParams>(&ba.meta.params);
+    const auto* pb = std::get_if<cf::HipSZpParams>(&bb.meta.params);
+    if (pa != nullptr && pb != nullptr) {
+      CHECK(pa->bound_mode == pb->bound_mode);
+      CHECK(pa->error_bound == pb->error_bound);
+      CHECK(pa->rel_error_bound == pb->rel_error_bound);
     } else {
-      ::unsetenv("COMPQSIM_EXEC_MODE");
+      CHECK((pa == nullptr) == (pb == nullptr));  // 参数变体一致
     }
-    REQUIRE(leg_p0.size() == leg_p3.size());
-    CHECK(std::equal(leg_p0.begin(), leg_p0.end(), leg_p3.begin()));
+    CHECK(block_bytes(ba, device_id) == block_bytes(bb, device_id));  // 全载荷字节
+  });
+}
+
+TEST_CASE("s3: P0 and P3 produce identical encoded block tables", "[runtime][hip]") {
+  // 同底座双路径的完整差分:同一内部生产管线(execute_distributed)在
+  // P0/P3 下各跑一遍,全部块表逐块比对(元数据 + 载荷字节;hipSZp 确
+  // 定性下逐字节一致)。多代共享:8 个 mixing 高位 ⇒ 末段 256 槽 ×
+  // 4 个非零组连续交接。hipSZp 腿另对独立参考在误差预算内验证。
+  const compqsim::Circuit circuit = [] {
+    compqsim::CircuitBuilder builder(20);
+    builder.h(0);
+    for (unsigned hi = 10; hi <= 17; ++hi) {
+      builder.cnot(0, hi);
+    }
+    builder.t(3);
+    builder.rx(0.42, 7);
+    return builder.build();
+  }();
+
+  auto run_mode = [&](const std::string& mode, const compqsim::Options& options) {
+    ::setenv("COMPQSIM_EXEC_MODE", mode.c_str(), 1);
+    const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+    auto context = compqsim::create_execution_context(options, p);
+    compqsim::CompressedState state(p.layout, 0, 1);
+    compqsim::initialize_state(state, options, *context);
+    comm::ExchangeConfig cfg;
+    cfg.message_bound = comm::message_upper_bound(
+        options.aggregate_bytes, options.codec, p.layout.block_qubits);
+    comm::MpiBlockExchange exchange(cfg);
+    const compqsim::WindowScheduler scheduler(state.shard_size());
+    compqsim::execute_distributed(p, state, options, *context, exchange, scheduler);
+    context->drain();
+    ::unsetenv("COMPQSIM_EXEC_MODE");
+    return state;
+  };
+
+  for (const std::string codec : {std::string(cf::kCodecRaw),
+                                  std::string(cf::kCodecHipSZp)}) {
+    compqsim::Options options;
+    options.device_id = 0;
+    options.block_qubits = 10;
+    options.group_qubits = 18;
+    options.codec = codec;
+    if (codec == cf::kCodecHipSZp) {
+      options.rel_error_bound = 1e-6;
+    }
+    CAPTURE(codec);
+    // 数值锚先跑(公共 simulate;独立参考,raw 逐位、hipSZp 误差预算),
+    // 避免与直跑管线的自动存储集合身份交叉。
+    const std::vector<C> want = compqsim::test::reference_statevector(circuit);
+    const std::vector<C> got = simulate_amplitudes(circuit, options);
+    REQUIRE(got.size() == want.size());
+    if (codec == cf::kCodecRaw) {
+      std::uint64_t mismatch = 0;
+      for (std::size_t i = 0; i < want.size(); ++i) {
+        mismatch += got[i] != want[i] ? 1 : 0;
+      }
+      CHECK(mismatch == 0);
+    } else {
+      auto result = compqsim::simulate(circuit, options);
+      const double bound = compqsim::test::encode_error_l2_bound(
+          result.stats().encode_round_error_bounds, std::uint64_t{1} << 20);
+      CHECK(compqsim::test::l2_error(got, want) <= bound + compqsim::test::kBoundFp);
+      CHECK(std::abs(result.norm() - 1.0) <= bound + compqsim::test::kBoundFp);
+    }
+
+    // 双路径直跑(内部生产管线)并逐块比对全块表。
+    compqsim::CompressedState leg_p0 = run_mode("p0", options);
+    compqsim::CompressedState leg_p3 = run_mode("p3", options);
+    require_block_tables_identical(leg_p0, leg_p3, options.device_id);
   }
 }
 

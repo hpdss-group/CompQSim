@@ -18,6 +18,7 @@
 // QASM 字节仅 rank0 读取并广播;每 rank 一行 [rank R] 摘要,root 打印
 // 结果摘要(范数/统计)。
 // 退出码:0 成功;2 输入/语法/不支持功能/参数错误;1 意外内部失败。
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -187,7 +188,12 @@ int run_simulate(const std::string& path, int extra_argc, char** extra_argv) {
                 options.block_qubits, options.group_qubits);
     std::fflush(stdout);
 
+    // 计时观察点(COMPQSIM_TIMING=1 时输出;诊断/基准工具消费,不影响
+    // 正常输出义务 —— 各 rank 同样执行全部查询,仅 root 打印)。
+    const bool timing_dump = std::getenv("COMPQSIM_TIMING") != nullptr;
+    const auto t_simulate0 = std::chrono::steady_clock::now();
     compqsim::SimulationResult result = compqsim::simulate(circuit, options);
+    const auto t_simulate1 = std::chrono::steady_clock::now();
 
     // 每 rank 一行摘要;集体查询(norm)全体配对调用,仅 root 打印;
     // 统计已归约缓存,root 单独读取不触发隐式集合。统计未采集(未开
@@ -195,6 +201,24 @@ int run_simulate(const std::string& path, int extra_argc, char** extra_argv) {
     // 冒充;误差轮次恒有效。
     const auto& stats = result.stats();
     const double norm_value = result.norm();  // 集体调用:所有 rank 配对
+    const auto t_norm1 = std::chrono::steady_clock::now();
+    if (timing_dump && rank == 0) {
+      const auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      std::printf("timing_segments_ms: simulate=%.1f norm=%.1f\n",
+                  ms(t_simulate0, t_simulate1), ms(t_simulate1, t_norm1));
+      // 执行器观察点(计数器在非统计构建下可能未采集,如实标注)。
+      std::printf("engine_counters: peak_lanes_busy=%u persist_task_waits=%llu "
+                  "degraded_admissions=%llu overlap_polls=%llu "
+                  "performance_collected=%d\n",
+                  stats.peak_lanes_busy,
+                  static_cast<unsigned long long>(stats.persist_task_waits),
+                  static_cast<unsigned long long>(stats.degraded_admissions),
+                  static_cast<unsigned long long>(stats.async_overlap_polls),
+                  static_cast<int>(stats.performance_collected));
+      std::fflush(stdout);
+    }
     if (stats.performance_collected) {
       std::printf("[rank %d/%d] done: groups=%llu blocks=%llu fallbacks=%llu\n", rank, size,
                   static_cast<unsigned long long>(stats.groups),

@@ -373,3 +373,10 @@ utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
     np1/np2/np4 矩阵绿;np8 环境受阻(4 卡可见,每 rank 一卡)。
   - np=2 收益(探索性 ×2 重复,vs 旧生产):qaoa hipszp ~1.75s vs ~1.90s
     (约 -8%)、rc hipszp ~4.77s vs ~5.67s(约 -16%)。
+
+- **冻结基线复核补跑(2026-10-27 追记)**:S3 引擎接入后 verify_baseline
+  完整通过(85 例 × release/profiling 两遍,3 卡分片 739s,"frozen
+  baseline reproduced")。此前"外部语料不可得"结论有误 —— 实验室
+  worktree 存有同管线语料副本(corpus/mqtbench 为仓库根相对路径,
+  /corpus/ 已 gitignore,副本接入即跑,无需 mqt.bench 再生成)。
+  该副本已置于本仓库 corpus/mqtbench 供后续复用。

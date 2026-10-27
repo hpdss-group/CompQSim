@@ -59,9 +59,14 @@ TEST_CASE("s3: three consecutive 256-slot groups share the working set",
   //   · 该 Stage 非零执行组(EXEC − ZSKIP)≥ 3(多代共享工作集);
   //   · raw 范数精确为 1(数值正确性由冻结基线/MQT 金值腿独立承担)。
   const std::string qasm = [] {
+    // 优先环境/编译定义;以本源文件路径锚定仓库根(任意工作目录可用)。
     const char* dir = std::getenv("COMPQSIM_TESTS_DATA_DIR");
-    return std::string(dir != nullptr ? dir : "tests/data") +
-           "/qasm/corpus/mqt24/qft_24q.qasm";
+    if (dir != nullptr) {
+      return std::string(dir) + "/qasm/corpus/mqt24/qft_24q.qasm";
+    }
+    std::string here = __FILE__;
+    const std::size_t cut = here.rfind("tests/hip/");
+    return here.substr(0, cut) + "tests/data/qasm/corpus/mqt24/qft_24q.qasm";
   }();
   compqsim::Options options;
   options.block_qubits = 10;

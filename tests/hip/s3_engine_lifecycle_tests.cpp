@@ -159,11 +159,11 @@ void require_block_tables_identical(compqsim::CompressedState& a,
   });
 }
 
-TEST_CASE("s3: P0 and P3 produce identical encoded block tables", "[runtime][hip]") {
-  // 同底座双路径的完整差分:同一内部生产管线(execute_distributed)在
-  // P0/P3 下各跑一遍,全部块表逐块比对(元数据 + 载荷字节;hipSZp 确
-  // 定性下逐字节一致)。多代共享:8 个 mixing 高位 ⇒ 末段 256 槽 ×
-  // 4 个非零组连续交接。hipSZp 腿另对独立参考在误差预算内验证。
+TEST_CASE("s3: encoded block tables are deterministic across repeated runs",
+          "[runtime][hip]") {
+  // P3 唯一路径的确定性回归:同一内部生产管线(execute_distributed)
+  // 重复运行,全部块表逐块比对(元数据 + 载荷字节;hipSZp 确定性契约)。
+  // 多代共享:8 个 mixing 高位 ⇒ 末段 256 槽 × 多个非零组连续交接。
   const compqsim::Circuit circuit = [] {
     compqsim::CircuitBuilder builder(20);
     builder.h(0);
@@ -175,8 +175,7 @@ TEST_CASE("s3: P0 and P3 produce identical encoded block tables", "[runtime][hip
     return builder.build();
   }();
 
-  auto run_mode = [&](const std::string& mode, const compqsim::Options& options) {
-    ::setenv("COMPQSIM_EXEC_MODE", mode.c_str(), 1);
+  auto run_mode = [&](const compqsim::Options& options) {
     const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
     auto context = compqsim::create_execution_context(options, p);
     compqsim::CompressedState state(p.layout, 0, 1);
@@ -188,7 +187,6 @@ TEST_CASE("s3: P0 and P3 produce identical encoded block tables", "[runtime][hip
     const compqsim::WindowScheduler scheduler(state.shard_size());
     compqsim::execute_distributed(p, state, options, *context, exchange, scheduler);
     context->drain();
-    ::unsetenv("COMPQSIM_EXEC_MODE");
     return state;
   };
 
@@ -222,10 +220,11 @@ TEST_CASE("s3: P0 and P3 produce identical encoded block tables", "[runtime][hip
       CHECK(std::abs(result.norm() - 1.0) <= bound + compqsim::test::kBoundFp);
     }
 
-    // 双路径直跑(内部生产管线)并逐块比对全块表。
-    compqsim::CompressedState leg_p0 = run_mode("p0", options);
-    compqsim::CompressedState leg_p3 = run_mode("p3", options);
-    require_block_tables_identical(leg_p0, leg_p3, options.device_id);
+    // P3 唯一路径的确定性回归:同一管线重复运行,全块表逐字节一致
+    //(hipSZp 确定性契约;逐块交接不得影响已发布载荷)。
+    compqsim::CompressedState run_a = run_mode(options);
+    compqsim::CompressedState run_b = run_mode(options);
+    require_block_tables_identical(run_a, run_b, options.device_id);
   }
 }
 

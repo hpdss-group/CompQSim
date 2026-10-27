@@ -462,17 +462,10 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   return AdmitResult{decided >> 1, (decided & 1) != 0};
 }
 
-// 执行模式:COMPQSIM_EXEC_MODE=p0|p3(默认 p3,逐块交接)。仅 R==1 生效;
-// R>1 过渡期恒单组(同一引擎,组末完成)。
+// 执行模式:P3(逐块交接)为唯一生产路径。R==1 允许同 Stage 最多两代
+// 活跃组;R>1 过渡期恒单组(同一引擎,组末完成;双组批次见 M3)。
 int resolve_max_active(int ranks) {
-  if (ranks > 1) {
-    return 1;
-  }
-  const char* mode = std::getenv("COMPQSIM_EXEC_MODE");
-  if (mode != nullptr && std::string(mode) == "p0") {
-    return 1;
-  }
-  return 2;
+  return ranks > 1 ? 1 : 2;
 }
 
 }  // namespace

@@ -27,13 +27,20 @@ ExecutionPlan(StageOp 有序模板,计划拥有局部化数据)
 CompressedState(本地持有集合门面;块表唯一存在于 MemoryManager
    │    的存储集合,按 run_id 划分;无固定 Owner —— 当前分布 =
    │    初始轮转或最近 Stage 的 executor 分布,holder(b)=executor(group(b)))
-   │  每 Stage 按组序切有界窗口(每 executor ≤1 组;瞬态足迹 + 持久集中
-   │    增量经打包 MIN 决定共同范围与预取位):
-   │    输入交换(旧持有者→executor;请求在 begin 内贴出,可与计算重叠)
-   │    → GroupOperation(推进式编码:守护→压缩决策→长度→分配→persist;
-   │      输出独立于临时编码缓冲,按实际长度驻留设备/Host)
-   │    → executor 本地发布(publish);旧持有者撤销(retract,发送完成后)
-   │    → 下一窗口预取(三分支:提交/暂缓/静止点协调拒绝 —— 安全点)
+   │  每 Stage 按组序切有界窗口(瞬态足迹 + 持久集中增量经打包 MIN 决定
+   │    共同范围与预取位;R=1 时窗口边界不阻塞组级重叠):
+   │    输入交换(旧持有者→executor;请求在 begin 内贴出,可与计算重叠;
+   │      交换完成后即可撤销已发送旧记录 —— 消息缓冲为操作所有)
+   │    → GroupStream 本地推进器(S3 固定配置:1 工作集流 qD=1 + 2 编码
+   │      通道 qE=2 各自独占 codec/IO/守护;同 Stage 最多两代活跃组共享
+   │      工作集,前驱逐块交还/后继逐块接入;六步循环:完成 persist 发布
+   │      回收→通道推进→后继输入(槽位序)→组门提交→空闲通道分配→预算
+   │      增量准入)
+   │    → GroupOperation(单组按块状态机:范围等待→输入分型提交→门→
+   │      通道编码守护/压缩决策→persist 按实际长度驻留设备/Host;
+   │      完成票据两段式:范围/门/输入租约/PayloadReady)
+   │    → executor 逐块发布(publish,替换旧载荷所有权移出并按输入读取
+   │      票据退休);下一窗口预取(三分支:提交/暂缓/静止点协调拒绝)
    ▼
 SimulationResult(拥有本 rank 持有集合 + 最终分布描述;查询为文档化
   集体调用,振幅取回 root=当前持有者;[契约]digest 校验;[统计]归约
@@ -59,9 +66,9 @@ simulate() 与查询的失败边界（两构建一致）：
 | `src/codec/` | 编码格式、元数据与设备 codec 隔离层 | BlockMeta+Codec 私有参数变体、容量上界公式、CompressedBlock（move-only 载荷租约持有者）、DeviceCodec 接口（守护/解析/编解码/scratch 字节数的抽象缝）；hipSZp 实现在 `src/codec/hipszp/`（hipSZp 头唯一源码目录） |
 | `src/memory/` | 本地编码存储唯一权威 | MemoryManager（Host/Device 池、按 run_id 存储集合=唯一块表、容量预约、降级/回收、四口径核算）、DeviceAllocator 接口（HIP 实现在 backend/hip） |
 | `src/communication/` | 通信层（MPI 头唯一所在） | wire_format v1、BlockExchange 契约、MpiBlockExchange（描述协商→就绪确认→Irecv/Isend/Waitall；R=1 fast path）、LoopbackNetwork（测试回环）、mpi_session |
-| `src/runtime/` | 生命周期与执行组织 | distributed simulate 装配、分片初始化、prepare_stage/submit_gate_template、GroupOperation（推进式组执行）、window_driver（有界窗口 + 一窗口预取）、StageDistribution（紧凑分布描述）、plan_digest、device_binding、window_admission、分布式结果 |
+| `src/runtime/` | 生命周期与执行组织 | distributed simulate 装配、分片初始化、prepare_stage/submit_gate_template、GroupOperation（单组按块状态机）、GroupStream（六步推进器：逐块交接/预算增量准入/退休回收）、RangeTracker（工作集范围票据与代身份）、window_driver（有界窗口 + 一窗口预取 + 组流解耦）、StageDistribution（紧凑分布描述）、plan_digest、device_binding、window_admission、分布式结果 |
 | `src/backend/` | 数值计算与设备能力 | prepare_gates、ExecutionContext 契约（链接期工厂）、设备计数/物理标识、backend_info |
-| `src/backend/hip/` | HIP 实现 | apply_gates（11 kernel）、ExecutionContext（预算/staging/计时）、scale_working_set；codec 经 `src/codec` 的 DeviceCodec 接口接入，不感知具体压缩器 |
+| `src/backend/hip/` | HIP 实现 | apply_gates（11 kernel）、ExecutionContext（1 ws 流 + 2 编码通道流、完成票据池双条件回池、有界 pinned 上传/下载池、drain 安全点、预算/staging/计时）、scale_working_set；codec 经 `src/codec` 的 DeviceCodec 接口接入，实例按流独占，不感知具体压缩器 |
 
 ## 依赖方向
 
@@ -88,7 +95,7 @@ simulate() 与查询的失败边界（两构建一致）：
 
 ## 扩展点
 
-已落地（本轮四阶段）：显式编码结果与独立持久输出（EncodedResult/persist，临时编码缓冲单结果约束）；唯一块表与缓冲租约（MemoryManager 存储集合、generation 身份、Host/Device 分层驻留、受控降级）；hipSZp 适配（src/codec/hipszp，scratch 复用 + cmpSize 事件读回 + DeviceCodec 隔离缝）；无固定 Owner 路由（StageDistribution、发布/撤销不变量、executor 本地发布、持有者查询）；有界异步（GroupOperation 推进、交换 begin 内贴出 + poll、一窗口预取三分支、安全点协调拒绝）。
+已落地（本轮四阶段 + S3 执行器生产化）：显式编码结果与独立持久输出（EncodedResult/persist，通道作用域消费身份）；唯一块表与缓冲租约（MemoryManager 存储集合、generation 身份、Host/Device 分层驻留、受控降级、发布替换旧载荷所有权移出与票据退休、准入预约增量口径）；hipSZp 适配（src/codec/hipszp，scratch 复用 + cmpSize 事件读回 + DeviceCodec 隔离缝）；无固定 Owner 路由（StageDistribution、发布/撤销不变量、executor 本地发布、持有者查询）；有界异步（GroupStream 六步推进、逐块交接（范围票据代身份门）、两编码通道、PersistTask 上限、交换 begin 内贴出 + poll、一窗口预取三分支、安全点协调拒绝、组流与窗口交换解耦、墙钟看门狗）。
 
 零跳过（已落地）：Zero 是规范块状态（`BlockMeta.is_zero` + 零长度 + 空载荷；`is_zero=false` 仅表示无证书，允许保守漏判）。证书来源 = 初始化零块、hipSZp 编码守护（max_abs==0，严格零）、全零组快速路径输出；无任何模板字节机制。组内全部输入持证书 → 线性映射把零映到零，上传/解码/门计算/编码/持久化整体跳过，直接构造 Zero 输出块，仍走正常发布/撤销协议（证书按当前组判定、随发布更新，无永久免算标记）。混合组的零输入经工作区 memset（+0.0，与解码零载荷逐位一致）物化，输出编码不跳。零块线格式为信封描述（wire v3，无载荷字节），到达计数协议不变。误差契约：跳过轮无损失编解码往返，逐轮误差界不增。量化归零的近零块允许漏判（跳过数可低于内容级普查数）。
 

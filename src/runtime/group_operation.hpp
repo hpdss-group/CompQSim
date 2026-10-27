@@ -75,7 +75,7 @@ class GroupOperation {
     kWaitLane,          // 门已提交,等空闲编码通道
     kGuardPending,      // 守护在途
     kCompressPending,   // 压缩在途
-    kWaitPersistTask,   // 判定就绪但 PersistTask 满(压缩保留通道/raw 释放通道)
+    kWaitPersistTask,   // 判定就绪但 PersistTask 满(通道保留至余量出现)
     kPersistSubmitted,  // persist 已提交,等 PayloadReady(通道持有)
     kZeroDone,          // 零证书输出已产出(等推进循环取走)
     kDone,
@@ -86,8 +86,9 @@ class GroupOperation {
     kBusy = 0,             // 守护/压缩在途(通道保持占用)
     kZeroDone,             // 零证书:槽完成,通道空闲
     kPersistSubmitted,     // persist 已提交(通道保持占用至 PayloadReady)
-    kTaskWaitRaw,          // PersistTask 满;Raw 回退,通道已释放
-    kTaskWaitOwned,        // PersistTask 满;压缩成功保留通道(io 所有权)
+    kTaskWait,             // PersistTask 满;通道保留至余量出现(persist
+                           // 在本通道提交:压缩成功者因编码缓冲所有权,
+                           // raw 者因读取源 = 工作集槽位)
   };
 
   // 绑定输入并快照读取身份(不提交任何设备操作;指针稳定:块表/退休
@@ -126,11 +127,9 @@ class GroupOperation {
   // 在空闲通道上启动槽 r 编码(通道先等待本组 gates_done)。
   void start_encode(std::size_t r, int lane);
   // 推进通道上的编码任务;就绪时按 persist_room 分配输出并提交 persist
-  //(或挂 kWaitPersistTask)。零证书即时记录范围票据并产出。
+  //(或挂 kWaitPersistTask —— 通道保留,PersistTask 余量出现即在本通道
+  // 提交)。零证书即时记录范围票据并产出。
   PollOutcome poll_encode(std::size_t r, int lane, bool persist_room);
-  // kWaitPersistTask 的 raw 槽借空闲通道提交 persist(通道先等待
-  // gates_done —— raw persist 读取工作集槽位)。
-  void try_submit_raw_persist(std::size_t r, int lane);
 
   // ---- 完成 ----
   // PayloadReady 完成查询(persist 已提交的槽)。
@@ -140,11 +139,6 @@ class GroupOperation {
   codec::CompressedBlock take_output(std::size_t r);
   // 该槽输入来源读取票据(退休完成条件;Host 源/Zero 输入为空)。
   Ticket input_lease(std::size_t r) const { return slots_[r].input_lease; }
-  // kWaitPersistTask 槽是否保留自有通道(压缩成功者 persist 必须在其
-  // 产出通道提交;raw 回退者可借任意通道)。
-  bool slot_persist_owns_lane(std::size_t r) const {
-    return slots_[r].encoded.from_encoded_io;
-  }
 
  private:
   struct InputBind {

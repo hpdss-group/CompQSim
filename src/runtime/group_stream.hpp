@@ -1,11 +1,13 @@
 // GroupStream:本地推进器 —— 同 Stage 最多 max_active 代活跃组共享工作集
-// 的逐块交接引擎(S3)。生产 P3:max_active = 2(前驱逐块交还、后继逐块
-// 接入);P0/R>1 过渡:max_active = 1(组末完成后进下一组;同一引擎)。
+// 的逐块交接引擎(S3)。生产配置:max_active = 2(任意 rank 数;前驱逐
+// 块交还、后继逐块接入,组对可跨相邻窗口);max_active = 1 仅供测试
+//(组末完成;同一引擎)。
 //
 // 六步推进循环(每轮固定次序):
 //   ① 处理已完成 persist:发布结果、回收资源(退休由 sink 承接);
-//   ② 推进编码通道(守护→决策→压缩→persist 提交;压缩成功保留通道
-//      直至 PayloadReady,raw 回退可借任意已等待 gates_done 的通道);
+//   ② 推进编码通道(守护→决策→压缩→persist 提交;PersistTask 满时
+//      通道保留 —— persist 的读取源(编码缓冲/工作集槽位)绑定产出
+//      通道,余量出现即在本通道提交);
 //   ③ 按序推进后继输入(仅最年轻组;槽位序,Pending 不消费源);
 //   ④ 输入完整时提交该组门;
 //   ⑤ 有空闲通道时提交下一块(组序:前驱优先;槽位序);
@@ -14,9 +16,10 @@
 //
 // 预算准入(完成路径保障,先判后预约):增量 = 该组未落实输出 × 保守
 // capacity_bound;统一口径 = 外部执行资源 + 池中在用(含退休持有)+
-// 预约未分配 + 增量 ≤ 设备预算,或同一口径 ≤ Host 预算(0 = 不限)。
-// 设备优先;Host 完成额度即预约。放不下时不准入,调用方排空前驱结果
-// 后重试(退化为单组推进;正确性与容量优先于维持流水)。
+// 预约未分配 + (增量 − 设备空闲可复用抵扣)≤ 设备预算,或同一口径 ≤
+// Host 预算(0 = 不限;Host 空闲为精确匹配复用,不抵扣)。设备优先;
+// Host 完成额度即预约。放不下时不准入,调用方排空前驱结果后重试
+//(退化为单组推进;正确性与容量优先于维持流水)。
 #pragma once
 
 #include <cstddef>
@@ -56,10 +59,12 @@ class GroupStream {
   GroupStream(const GroupStream&) = delete;
   GroupStream& operator=(const GroupStream&) = delete;
 
-  // 准入条件:活跃数 < max_active 且最老组门已提交(P3:门提交即可
-  // 准入;max_active=1 即组末完成)。
+  // 准入条件:活跃数 < max_active 且最老组门已提交(门提交即可准入
+  // 后继;max_active=1 即组末完成)。
   bool can_admit() const;
   // 预算增量判定 + 绑定输入 + 预约。false = 不可接纳(未预约未构造)。
+  // device_outputs:逐槽设备输出偏好;生产调用方恒全 true(设备优先,
+  // 无设备路径自然降级 Host),空向量 = 强制 Host 输出(测试入口)。
   bool try_admit(std::uint64_t group,
                  std::vector<const codec::CompressedBlock*> inputs,
                  std::vector<bool> device_outputs);

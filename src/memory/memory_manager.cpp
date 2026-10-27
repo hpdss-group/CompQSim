@@ -658,6 +658,23 @@ bool MemoryManager::device_admits(int device_id, std::uint64_t user_budget_mb,
   return occupied + need_new <= budget;
 }
 
+std::uint64_t MemoryManager::device_idle_reusable_bytes(
+    int device_id, std::uint64_t demand_bytes) const {
+  if (demand_bytes == 0) {
+    return 0;
+  }
+  const std::uint64_t cap = round_capacity(demand_bytes);
+  const std::uint64_t upper = match_upper_bound(MemoryTier::kDevice, cap);
+  std::uint64_t bytes = 0;
+  for (auto it = device_free_.lower_bound(cap);
+       it != device_free_.end() && it->first <= upper; ++it) {
+    if (it->second->device_id == device_id) {
+      bytes += it->first;
+    }
+  }
+  return bytes;
+}
+
 BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id,
                                                 std::uint64_t user_budget_mb) {
   if (device_allocator(device_id) == nullptr) {

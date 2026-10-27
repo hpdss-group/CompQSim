@@ -227,10 +227,6 @@ class TicketPool {
     return n;
   }
 
-  // 排水末尾:全部事件已完成,未销毁的挂起事件可直接回池(票据仍存活,
-    // 仅事件对象提前复用安全 —— 后续 record 前提是重新 create/record)。
-  void recycle_all_completed() { sweep(); }
-
  private:
   struct Slot {
     Kind kind = Kind::kEvent;
@@ -547,8 +543,8 @@ class HipExecutionContext : public ExecutionContext {
       decode_capacity_ = codec_io_bytes;
       for (int l = 0; l < lane_count_; ++l) {
         hip_check(hipMalloc(&lane_io_[l], codec_io_bytes), "hipMalloc(lane io)");
-        lane_io_capacity_ = codec_io_bytes;
       }
+      lane_io_capacity_ = codec_io_bytes;
     }
     // staging 需同时容纳最大 raw 块字节(回退/恒等路径)与编码上界。
     const std::uint64_t raw_block_bytes =

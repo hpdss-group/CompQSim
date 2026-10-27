@@ -33,6 +33,18 @@
 - **删除-替代**:P0 路径与 COMPQSIM_EXEC_MODE 开关随 M1 收官删除
   (归因测量完成,底座留档于会话外档);原 P0/P3 差分用例改为 P3 重复
   运行确定性回归(同一比对机制)。
+- **2026-10-27 审阅修缮后的映射更新**:
+  - raw 回退"借通道"机制整体删除(kTaskWaitRaw/try_submit_raw_persist/
+    slot_persist_owns_lane;raw 与压缩成功者同等保留通道至 persist 余量
+    出现)——mock 交错测试的字节无关性断言天然覆盖新路径(通道保持
+    单占用 + persist 源绑定产出通道);`memory_device_tests` 裸驱动用例
+    随之简化(恒 persist_room=true,kWaitPersistTask 不再出现)。
+  - GroupStream ② persist_room 改逐通道现读(修复同轮多通道提交突破
+    kMaxPersistTasks 的缺陷)——由引擎单测的"输出字节无关于完成序"
+    承担行为面;上限不变式由代码结构保证(单点递增/递减配对)。
+  - M3 重落(max_active=2 任意 R):R=1 的 mock/真机多代交接测试
+    (同一引擎机制)承担;R>1 需真机 np 矩阵复跑(dev 记录见
+    development.md M3 勘误条)。
 标签/设备/档位由 CMake 承载；缺陷说明写在测试文件头注释附近；不复制逐测试四维元数据。
 
 ## 结构性发现

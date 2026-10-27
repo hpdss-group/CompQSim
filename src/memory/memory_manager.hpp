@@ -116,6 +116,13 @@ class MemoryManager {
   // 占用 + 增量 ≤ 上界 即可容纳。
   bool device_admits(int device_id, std::uint64_t user_budget_mb,
                      std::uint64_t demand_bytes) const;
+  // 空闲保留中与单笔 demand_bytes 需求**可复用**的字节合计(设备层
+  // 受限 best-fit 同一选槽规则:容量 ∈ [round(demand), 2×round(demand)]
+  // 的空闲槽)。保守口径:只计能完整吸收一笔该规模需求的槽;更小的
+  // 实际需求虽也可复用更小空闲,但不在此抵扣。供组级预算增量的空闲
+  // 抵扣(与 device_admits 的单笔短路存在性同一规则的字节版)。
+  std::uint64_t device_idle_reusable_bytes(int device_id,
+                                           std::uint64_t demand_bytes) const;
   // 尝试设备分配:预算不满足时先回收设备空闲保留再判;仍不可容纳 →
   // 返回空句柄(调用方降级 Host;可完成路径由 Host 预约保证)。物理
   // 申请抛 DeviceOOMError 时进入恢复:刷新实际状态(失效 free 缓存)→

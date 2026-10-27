@@ -148,9 +148,6 @@ bool GroupOperation::submit_next_inputs() {
       context_->ws_wait_ticket(range);
       s.range_waited = true;
     }
-    if (pred_gen_ != ~0ull && !s.range_waited) {
-      break;  // 防御(上一分支已 break;保持显式)
-    }
     // 首次实际写之前推进占用者(零 memset 也是写;仅实际占用者推进)。
     if (!occupant_noted_) {
       tracker_->note_occupant(generation_);
@@ -237,15 +234,12 @@ GroupOperation::PollOutcome GroupOperation::poll_encode(std::size_t r, int lane,
                                                         bool persist_room) {
   SlotRun& s = slots_[r];
   if (s.phase == SlotPhase::kWaitPersistTask) {
-    // 压缩成功者保留通道(io 所有权):余量出现即在本通道提交;raw 回退
-    // 者的通道已释放(persist 读工作集,借任意已等待 gates_done 的通道)。
-    if (!s.encoded.from_encoded_io) {
-      return PollOutcome::kTaskWaitRaw;
-    }
+    // PersistTask 满:通道保留(persist 在本通道提交 —— 压缩成功者的
+    // 编码缓冲所有权 / raw 者的读取源都在本通道),余量出现即提交。
     if (!persist_room) {
-      return PollOutcome::kTaskWaitOwned;
+      return PollOutcome::kTaskWait;
     }
-    allocate_and_submit_persist(r, s.encoded.lane);
+    allocate_and_submit_persist(r, lane);
     return PollOutcome::kPersistSubmitted;
   }
   if (s.phase != SlotPhase::kGuardPending && s.phase != SlotPhase::kCompressPending) {
@@ -287,14 +281,11 @@ GroupOperation::PollOutcome GroupOperation::poll_encode(std::size_t r, int lane,
   }
   s.encoded = out;
   if (!persist_room) {
-    // PersistTask 满:压缩成功者保留通道(编码缓冲所有权);Raw 回退
-    // 者释放通道(persist 读工作集,可借任意已等待 gates_done 的通道)。
+    // PersistTask 满:通道保留(persist 的读取源 —— 编码缓冲或工作集
+    // 槽位 —— 均绑定本通道),余量出现即在本通道提交。
     s.phase = SlotPhase::kWaitPersistTask;
-    if constexpr (kProfiling) {
-      context_->stats().persist_task_waits++;
-    }
-    return out.from_encoded_io ? PollOutcome::kTaskWaitOwned
-                               : PollOutcome::kTaskWaitRaw;
+    context_->stats().persist_task_waits++;
+    return PollOutcome::kTaskWait;
   }
   allocate_and_submit_persist(r, lane);
   return PollOutcome::kPersistSubmitted;
@@ -307,7 +298,9 @@ void GroupOperation::allocate_and_submit_persist(std::size_t r, int lane) {
   block.id = ids_[r];
   block.meta = s.encoded.meta;
   // 输出优先 Device(按实际编码长度分配;OOM 恢复由管理器处理);无
-  // 设备路径降级 Host —— 完成额度已由准入预约保证。
+  // 设备路径或设备分配失败(如自动预算下外部占用挤占)降级 Host ——
+  // 此处不复核 Host 预算:预约的完成额度按设备口径持有,降级属设备侧
+  // 意外,Host 超限由下一安全点(check_host_budget)如实失败(执行类)。
   const bool prefer_device = !device_outputs_.empty() && device_outputs_[r];
   if (prefer_device) {
     block.payload = manager.try_allocate_device(
@@ -329,16 +322,6 @@ void GroupOperation::allocate_and_submit_persist(std::size_t r, int lane) {
   tracker_->record(*context_, static_cast<std::uint64_t>(r), range, generation_);
   s.output = std::move(block);
   s.phase = SlotPhase::kPersistSubmitted;
-}
-
-void GroupOperation::try_submit_raw_persist(std::size_t r, int lane) {
-  SlotRun& s = slots_[r];
-  if (s.phase != SlotPhase::kWaitPersistTask || s.encoded.from_encoded_io) {
-    throw_invalid("GroupOperation: raw persist on slot not waiting lane-free");
-  }
-  // Raw persist 读取工作集槽位:通道先等待本组 gates_done。
-  context_->lane_wait_ticket(lane, gates_done_);
-  allocate_and_submit_persist(r, lane);
 }
 
 bool GroupOperation::persist_ready(std::size_t r) {

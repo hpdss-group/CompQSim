@@ -373,6 +373,44 @@ utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
     np1/np2/np4 矩阵绿;np8 环境受阻(4 卡可见,每 rank 一卡)。
   - np=2 收益(探索性 ×2 重复,vs 旧生产):qaoa hipszp ~1.75s vs ~1.90s
     (约 -8%)、rc hipszp ~4.77s vs ~5.67s(约 -16%)。
+  - **勘误(2026-10-27 审阅发现)**:M3 的两项代码改动从未进入本仓库 ——
+    补丁在 worktree 清理事故中丢失(见下方"工作区清理"条),193a543
+    仅含本文档。仓库内 R>1 一直运行过渡期单组(resolve_max_active=
+    ranks>1?1:2),打包 MIN 及其掩蔽缺陷一直在(因 pf 位恒真而潜伏);
+    上方 np=2 数字对应的治疗组二进制无法由仓库源码重建。已在同日
+    重落(见下方"M3 重落"条),测量需以重落后代码复跑。
+
+- **M3 重落与执行器修缮(2026-10-27,代码审阅驱动)**:
+  - M3 功能重落:max_active = 2 对任意 rank 数(组对跨相邻窗口,交换
+    完成即门输入;引擎与测试沿用 R=1 已验证的同一机制)。
+  - 窗口准入取更简修复:删除恒真的 pf 预取位与 coexistence_bytes 参数
+    (自引入起恒传 0 → pf 恒真,为死位),单标量 MIN;掩蔽缺陷随之不
+    存在,零集体快速路径保持。
+  - 缺陷修复:GroupStream ② 的 persist_room 原为整轮预读,多通道同轮
+    相继提交可突破 kMaxPersistTasks(8)达 9;改为逐通道现读。
+  - 简化:删除 raw 回退的"借通道"机制(kTaskWaitRaw/try_submit_raw_
+    persist/slot_persist_owns_lane/⑤ 第二重扫描)——raw 与压缩成功者
+    同等保留通道至 persist 余量出现(kMaxPersistTasks 8 ≫ 通道 2,
+    饱和罕见,吞吐代价可忽略)。
+  - 预算口径统一:budget_admits 增加设备空闲可复用抵扣(新
+    MemoryManager::device_idle_reusable_bytes,与租出同一受限 best-fit
+    选槽规则的字节版),消除与 device_admits 的双公式分歧;保守口径
+    只计能完整吸收一笔 capacity_bound 需求的空闲槽。
+  - 看门狗补齐:StallGuard 统一墙钟口径,覆盖主循环/交换等待/
+    drain_stream/退休排干(原仅主循环有 120s 上限,交换等待可无限挂)。
+  - 其余:persist_task_waits/degraded_admissions 按 result.hpp 声明的
+    "与统计开关无关"语义解除 kProfiling 门控;删除 TicketPool::
+    recycle_all_completed(无调用者)、submit_next_inputs 不可达防御
+    分支;设备分配意外失败降级 Host 的注释改为如实描述(下一安全点
+    check_host_budget 失败,执行类)。
+  - 重落验证(同日,4×BW150):premerge 档位两树 190/190 全绿(np1/np2
+    分布执行含新双组路径);extended 193/195 —— np8 为既记环境限制
+    (4 卡对 8 rank,无卡 rank 无可见设备),debug 树 verify 腿 raw
+    randomcircuit_24q b14g16 超 300s 逐例预算系 ASan 构建 4.65× 开销
+    贴边(预算按 release 63s 标定),非代码回归;release 树 verify
+    裁定 "frozen baseline reproduced"(85 例 × release/profiling 两遍
+    606.9s)。A/B 同卡独占定时:旧/新代码 randomcircuit_24q raw 14/16
+    62.4/62.6s、hipszp 14/16 124.5/124.4s —— 无性能回归。
 
 - **冻结基线复核补跑(2026-10-27 追记)**:S3 引擎接入后 verify_baseline
   完整通过(85 例 × release/profiling 两遍,3 卡分片 739s,"frozen

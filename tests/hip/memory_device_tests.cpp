@@ -383,22 +383,8 @@ TEST_CASE("GroupOperation misuse: taking outputs before ready throws",
         op.start_encode(r, 0);
         busy_lane = 0;
         busy_slot = r;
-        continue;
       }
-      // 释放通道上的 raw 待提交块:借通道提交 persist。
-      for (std::size_t r2 = 0; r2 < it.blocks_per_group(); ++r2) {
-        if (op.slot_phase(r2) ==
-                compqsim::GroupOperation::SlotPhase::kWaitPersistTask &&
-            !op.slot_persist_owns_lane(r2)) {
-          op.try_submit_raw_persist(r2, 0);
-          busy_lane = 0;
-          busy_slot = r2;
-          break;
-        }
-      }
-      if (busy_lane < 0) {
-        continue;
-      }
+      continue;
     }
     const auto phase = op.slot_phase(busy_slot);
     if (phase == compqsim::GroupOperation::SlotPhase::kGuardPending ||
@@ -412,10 +398,9 @@ TEST_CASE("GroupOperation misuse: taking outputs before ready throws",
         busy_lane = -1;
         continue;
       }
-      if (outcome == compqsim::GroupOperation::PollOutcome::kTaskWaitRaw) {
-        busy_lane = -1;  // raw 回退释放通道(persist 稍后借通道)
-        continue;
-      }
+      // kPersistSubmitted:通道保持占用,转入就绪等待;本驱动恒有余量,
+      // kWaitPersistTask 不会出现(仅 PersistTask 满时挂起,由推进循环
+      // 余量出现时在本通道提交)。
     }
     if (op.slot_phase(busy_slot) ==
             compqsim::GroupOperation::SlotPhase::kPersistSubmitted &&

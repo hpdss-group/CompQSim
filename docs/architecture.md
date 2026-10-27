@@ -27,20 +27,22 @@ ExecutionPlan(StageOp 有序模板,计划拥有局部化数据)
 CompressedState(本地持有集合门面;块表唯一存在于 MemoryManager
    │    的存储集合,按 run_id 划分;无固定 Owner —— 当前分布 =
    │    初始轮转或最近 Stage 的 executor 分布,holder(b)=executor(group(b)))
-   │  每 Stage 按组序切有界窗口(瞬态足迹 + 持久集中增量经打包 MIN 决定
-   │    共同范围与预取位;R=1 时窗口边界不阻塞组级重叠):
+   │  每 Stage 按组序切有界窗口(瞬态足迹 + 持久集中增量经标量 MIN 决定
+   │    共同范围;任意 R 下窗口边界不阻塞组级重叠 —— 组级重叠由引擎的
+   │    两代活跃组承接):
    │    输入交换(旧持有者→executor;请求在 begin 内贴出,可与计算重叠;
    │      交换完成后即可撤销已发送旧记录 —— 消息缓冲为操作所有)
    │    → GroupStream 本地推进器(S3 固定配置:1 工作集流 qD=1 + 2 编码
    │      通道 qE=2 各自独占 codec/IO/守护;同 Stage 最多两代活跃组共享
-   │      工作集,前驱逐块交还/后继逐块接入;六步循环:完成 persist 发布
+   │      工作集(任意 rank 数,组对可跨相邻窗口),前驱逐块交还/后继
+   │      逐块接入;六步循环:完成 persist 发布
    │      回收→通道推进→后继输入(槽位序)→组门提交→空闲通道分配→预算
    │      增量准入)
    │    → GroupOperation(单组按块状态机:范围等待→输入分型提交→门→
    │      通道编码守护/压缩决策→persist 按实际长度驻留设备/Host;
    │      完成票据两段式:范围/门/输入租约/PayloadReady)
    │    → executor 逐块发布(publish,替换旧载荷所有权移出并按输入读取
-   │      票据退休);下一窗口预取(三分支:提交/暂缓/静止点协调拒绝)
+   │      票据退休);下一窗口预取(两分支:提交/静止点协调拒绝)
    ▼
 SimulationResult(拥有本 rank 持有集合 + 最终分布描述;查询为文档化
   集体调用,振幅取回 root=当前持有者;[契约]digest 校验;[统计]归约
@@ -95,7 +97,7 @@ simulate() 与查询的失败边界（两构建一致）：
 
 ## 扩展点
 
-已落地（本轮四阶段 + S3 执行器生产化）：显式编码结果与独立持久输出（EncodedResult/persist，通道作用域消费身份）；唯一块表与缓冲租约（MemoryManager 存储集合、generation 身份、Host/Device 分层驻留、受控降级、发布替换旧载荷所有权移出与票据退休、准入预约增量口径）；hipSZp 适配（src/codec/hipszp，scratch 复用 + cmpSize 事件读回 + DeviceCodec 隔离缝）；无固定 Owner 路由（StageDistribution、发布/撤销不变量、executor 本地发布、持有者查询）；有界异步（GroupStream 六步推进、逐块交接（范围票据代身份门）、两编码通道、PersistTask 上限、交换 begin 内贴出 + poll、一窗口预取三分支、安全点协调拒绝、组流与窗口交换解耦、墙钟看门狗）。
+已落地（本轮四阶段 + S3 执行器生产化）：显式编码结果与独立持久输出（EncodedResult/persist，通道作用域消费身份）；唯一块表与缓冲租约（MemoryManager 存储集合、generation 身份、Host/Device 分层驻留、受控降级、发布替换旧载荷所有权移出与票据退休、准入预约增量口径 + 设备空闲可复用抵扣）；hipSZp 适配（src/codec/hipszp，scratch 复用 + cmpSize 事件读回 + DeviceCodec 隔离缝）；无固定 Owner 路由（StageDistribution、发布/撤销不变量、executor 本地发布、持有者查询）；有界异步（GroupStream 六步推进、逐块交接（范围票据代身份门）、两编码通道、PersistTask 上限、交换 begin 内贴出 + poll、一窗口预取两分支、安全点协调拒绝、组流与窗口交换解耦、墙钟看门狗全路径覆盖）。
 
 零跳过（已落地）：Zero 是规范块状态（`BlockMeta.is_zero` + 零长度 + 空载荷；`is_zero=false` 仅表示无证书，允许保守漏判）。证书来源 = 初始化零块、hipSZp 编码守护（max_abs==0，严格零）、全零组快速路径输出；无任何模板字节机制。组内全部输入持证书 → 线性映射把零映到零，上传/解码/门计算/编码/持久化整体跳过，直接构造 Zero 输出块，仍走正常发布/撤销协议（证书按当前组判定、随发布更新，无永久免算标记）。混合组的零输入经工作区 memset（+0.0，与解码零载荷逐位一致）物化，输出编码不跳。零块线格式为信封描述（wire v3，无载荷字节），到达计数协议不变。误差契约：跳过轮无损失编解码往返，逐轮误差界不增。量化归零的近零块允许漏判（跳过数可低于内容级普查数）。
 

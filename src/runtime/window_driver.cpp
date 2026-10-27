@@ -43,6 +43,26 @@ namespace {
 // 门 kernel 合法,不得用自旋计数判停滞)。
 constexpr double kStallSeconds = 120.0;
 
+// 停滞检测器:任一路径(主循环/交换等待/排干)统一墙钟口径 —— 有进展
+// 即 note,连续无进展超限即失败。
+class StallGuard {
+ public:
+  void note() { last_ = std::chrono::steady_clock::now(); }
+  void check() const {
+    const auto stalled = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - last_)
+                             .count();
+    if (stalled > kStallSeconds) {
+      throw_protocol("stage execution stalled for " +
+                     std::to_string(stalled) +
+                     "s (dependency never satisfied)");
+    }
+  }
+
+ private:
+  std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
+};
+
 // 契约构建:窗口级期望集合核对 —— 与两构建一致的块数单计数互补,把
 // "缺失/重复/意外块"具体化。期望集合来自调度快照 + 当前分布描述。
 void verify_expected_block_set(const std::vector<codec::CompressedBlock>& blocks,
@@ -414,20 +434,21 @@ void verify_stage_distribution(const BlockGroupIterator& it,
 }
 
 
-// ---- ④:窗口准入(打包 MIN:窗口长度 + 预取可行性位)----
+// ---- ④:窗口准入(单分量 MIN:窗口组数)----
 
-struct AdmitResult {
-  std::uint64_t w = 0;        // 共同执行的窗口组数
-  bool prefetch_ok = false;   // 下一窗口输入交换可随当前计算共存
-};
-
-AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
-                         const WindowScheduler& scheduler,
-                         const StageDistribution& source, CompressedState& state,
-                         const Options& options, std::uint64_t bpg,
-                         std::uint64_t capacity_bound, std::uint64_t window_budget,
-                         int me, std::uint64_t coexistence_bytes,
-                         std::size_t stage_index) {
+// 返回共同执行的窗口组数(全体 rank 一致;0 = 单组不可容纳,调用方在
+// 静止点协调拒绝)。历史:曾以 (w<<1)|pf 打包 MIN 归约,预取可行性位 pf
+// 的字典序可能掩盖对端拒绝;该位自引入起 coexistence_bytes 恒传 0
+//(pf 恒真,为死位),修复取更简形式 —— 删除 pf 位与参数,预取恒随
+// 下一窗口存在而提交(与删除前行为一致:预取与当前计算共存期间瞬态
+// 可短暂超出单窗口预算至多一倍,由使用方以 window_host_budget_mb 预留
+// 余量),掩蔽缺陷随之不存在。
+std::uint64_t admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
+                           const WindowScheduler& scheduler,
+                           const StageDistribution& source, CompressedState& state,
+                           const Options& options, std::uint64_t bpg,
+                           std::uint64_t capacity_bound, std::uint64_t window_budget,
+                           int me, std::size_t stage_index) {
   const std::uint64_t cand_size =
       scheduler.candidate_count(it.group_count() - cursor);
   const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
@@ -435,7 +456,9 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   const bool check_persistent =
       options.host_memory_budget_mb != 0 || kContractChecks;
   if (!check_transient && !check_persistent) {
-    return AdmitResult{cand_size, true};
+    // 正式构建 + 无预算:计划确定性保证候选一致。零集体(诊断通信
+    // 不进正式路径)。
+    return cand_size;
   }
   std::uint64_t w = cand_size;
   if (check_transient) {
@@ -453,20 +476,17 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
     }
     w = std::min(w, pw);
   }
-  const bool pf = window_budget == 0 || coexistence_bytes <= window_budget;
-  const std::uint64_t packed = (w << 1) | (pf ? std::uint64_t{1} : std::uint64_t{0});
-  const std::uint64_t decided = communication::allreduce_min_u64(packed);
+  const std::uint64_t decided = communication::allreduce_min_u64(w);
   if (me == 0) {
-    trace_admit(stage_index, cand_size, decided >> 1);
+    trace_admit(stage_index, cand_size, decided);
   }
-  return AdmitResult{decided >> 1, (decided & 1) != 0};
+  return decided;
 }
 
-// 执行模式:P3(逐块交接)为唯一生产路径。R==1 允许同 Stage 最多两代
-// 活跃组;R>1 过渡期恒单组(同一引擎,组末完成;双组批次见 M3)。
-int resolve_max_active(int ranks) {
-  return ranks > 1 ? 1 : 2;
-}
+// 执行模式:S3 逐块交接,任意 rank 数同 Stage 最多两代活跃组(组对可跨
+// 相邻窗口,交换完成即门输入;见 GroupStream)。max_active=1 仅为测试
+// 构造保留。
+constexpr int kMaxActiveGenerations = 2;
 
 }  // namespace
 
@@ -493,7 +513,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           ? 0
           : options.window_host_budget_mb << 20;
   RunStats& stats = context.stats();
-  const int max_active = resolve_max_active(R);
+  constexpr int max_active = kMaxActiveGenerations;
 
   // 当前分布:初始轮转;每 Stage 完成后演化为该 Stage 的 executor 分布。
   StageDistribution current = StageDistribution::initial(plan.layout, R);
@@ -548,24 +568,34 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
     // 拒绝/预算类抛出前先排干活跃组(其预算已准入,可独立完成)——
     // 在飞操作不支持无接管者丢弃,排干后抛出保持合同并保留原始错误。
+    // 排干同样受停滞看门狗约束(依赖永不满足 = 如实失败,不无限自旋)。
+    StallGuard drain_guard;
     auto drain_stream = [&]() {
       while (!stream.empty()) {
-        stream.advance();
-        sink.poll_retired();
+        if (stream.advance()) {
+          drain_guard.note();
+        }
+        if (sink.poll_retired() > 0) {
+          drain_guard.note();
+        }
+        drain_guard.check();
       }
       SpinBackoff backoff;
       while (!sink.retired_empty()) {
-        if (sink.poll_retired() == 0) {
+        if (sink.poll_retired() > 0) {
+          drain_guard.note();
+        } else {
           backoff.pause();
         }
+        drain_guard.check();
       }
       stream.finish();
     };
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
-      const AdmitResult res =
+      const std::uint64_t w =
           admit_window(it, at_cursor, scheduler, current, state, options, bpg,
-                       capacity_bound, window_budget, me, 0, si);
-      if (res.w == 0) {
+                       capacity_bound, window_budget, me, si);
+      if (w == 0) {
         drain_stream();
         throw UniformConfigError(
             "window admission: a single group is inadmissible (transient/persistent "
@@ -573,7 +603,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       }
       const std::uint64_t cand_size =
           scheduler.candidate_count(group_count - at_cursor);
-      return scheduler.schedule(at_cursor, cand_size).prefix(res.w);
+      return scheduler.schedule(at_cursor, cand_size).prefix(w);
     };
 
     // 获取一个窗口的输入交换并完成(预取命中或现在提交;等待间隙推进
@@ -582,6 +612,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       WindowSchedule window;
       WindowFlow flow;
       communication::ExchangeOperation input_op;
+      StallGuard exchange_guard;
       if (prefetch.active) {
         window = std::move(prefetch.window);
         flow = std::move(prefetch.flow);
@@ -590,9 +621,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         // 等待预取完成的同时推进本地计算(交替推进)。
         SpinBackoff backoff;
         while (!input_op.poll()) {
-          stream.advance();
-          sink.poll_retired();
+          if (stream.advance() || sink.poll_retired() > 0) {
+            exchange_guard.note();
+          }
           backoff.pause();
+          exchange_guard.check();
         }
       } else {
         window = admit_or_throw(cursor);
@@ -600,10 +633,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         input_op = exchange.begin(std::move(flow.outbound));
         SpinBackoff backoff;
         while (!input_op.poll()) {
-          // 回环即时;多 rank 单组模式下无跨组重叠需求。
-          stream.advance();
-          sink.poll_retired();
+          // 回环即时;多 rank 下等待与本地计算交替推进。
+          if (stream.advance() || sink.poll_retired() > 0) {
+            exchange_guard.note();
+          }
           backoff.pause();
+          exchange_guard.check();
         }
       }
       std::vector<codec::CompressedBlock> arrived = input_op.complete();
@@ -641,37 +676,31 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       for (const BlockId id : flow.sent_ids) {
         state.retract(id);
       }
-      // ---- 下一窗口三分支(集体;先于计算,与既有调用次序一致)----
+      // ---- 下一窗口两分支(集体;先于计算,与既有调用次序一致):
+      //      预取提交 / 静止点协调拒绝。----
       const std::uint64_t next_cursor = window.end_group();
       if (next_cursor < group_count) {
-        const AdmitResult next_res =
+        const std::uint64_t next_w =
             admit_window(it, next_cursor, scheduler, current, state, options, bpg,
-                         capacity_bound, window_budget, me, 0, si);
-        if (next_res.w == 0) {
+                         capacity_bound, window_budget, me, si);
+        if (next_w == 0) {
           drain_stream();
           throw UniformConfigError(
               "window admission: a single group is inadmissible (transient/persistent "
               "demand exceeds every completable path)");
         }
-        if (next_res.prefetch_ok) {
-          const std::uint64_t cand_next =
-              scheduler.candidate_count(group_count - next_cursor);
-          prefetch.window =
-              scheduler.schedule(next_cursor, cand_next).prefix(next_res.w);
-          prefetch.flow =
-              plan_input_flow(it, prefetch.window, current, state, bpg, me);
-          prefetch.op = exchange.begin(std::move(prefetch.flow.outbound));
-          prefetch.active = true;
-        }
+        const std::uint64_t cand_next =
+            scheduler.candidate_count(group_count - next_cursor);
+        prefetch.window = scheduler.schedule(next_cursor, cand_next).prefix(next_w);
+        prefetch.flow = plan_input_flow(it, prefetch.window, current, state, bpg, me);
+        prefetch.op = exchange.begin(std::move(prefetch.flow.outbound));
+        prefetch.active = true;
       }
       cursor = next_cursor;
     };
 
     // ---- 主循环:获取窗口 → 准入(组序)→ 六步推进 → 窗口收尾 ----
-    auto last_progress = std::chrono::steady_clock::now();
-    auto note_progress = [&last_progress]() {
-      last_progress = std::chrono::steady_clock::now();
-    };
+    StallGuard main_guard;
     while (true) {
       bool progressed = false;
 
@@ -684,7 +713,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         progressed = true;
       }
       if (progressed) {
-        note_progress();
+        main_guard.note();
       }
 
       // B. 准入:按组序(最早未消化窗口的未准入组);预算不足 → 退化
@@ -736,9 +765,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                   "group admission: single group exceeds every completable path "
                   "(engine budget increment inadmissible)");
             }
-            if constexpr (kProfiling) {
-              stats.degraded_admissions++;
-            }
+            stats.degraded_admissions++;
             admission_blocked = true;  // 退化:排空前驱结果后重试(组序保持)
             break;
           }
@@ -796,15 +823,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       }
 
       if (progressed) {
-        note_progress();
+        main_guard.note();
       } else {
-        const auto stalled = std::chrono::duration<double>(
-                                 std::chrono::steady_clock::now() - last_progress)
-                                 .count();
-        if (stalled > kStallSeconds) {
-          throw_protocol("stage execution stalled for " + std::to_string(stalled) +
-                         "s (dependency never satisfied)");
-        }
+        main_guard.check();
       }
 
       // 终止:全部窗口消化完成(退休在 Stage 末统一排干)。
@@ -816,13 +837,15 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
     // Stage 末:排干退休(票据随设备进度完成)→ 范围票据销毁。
     {
+      StallGuard retired_guard;
       SpinBackoff backoff;
       while (!sink.retired_empty()) {
-        sink.poll_retired();
-        if (sink.retired_empty()) {
-          break;
+        if (sink.poll_retired() > 0) {
+          retired_guard.note();
+        } else {
+          backoff.pause();
         }
-        backoff.pause();
+        retired_guard.check();
       }
     }
     stream.finish();

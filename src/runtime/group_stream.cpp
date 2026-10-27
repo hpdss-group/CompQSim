@@ -68,13 +68,18 @@ bool GroupStream::budget_admits(std::uint64_t increment) const {
   auto& manager = memory::MemoryManager::instance();
   const std::uint64_t pending = manager.pending_reservation_bytes(storage_set_);
   // 设备优先:统一口径占用(外部执行资源 + 在用[含退休持有] + 待回收
-  // [退休已释放部分] + 空闲保留)+ 预约 + 增量 ≤ 预算。
+  //[退休已释放部分] + 空闲保留)+ 预约 + (增量 − 空闲可复用抵扣)
+  // ≤ 预算。抵扣与租出同一选槽规则(能完整吸收一笔 capacity_bound 需求
+  // 的空闲槽),保守口径 —— 实际更小的输出可复用更小空闲但不抵扣。
   if (manager.has_device_allocator(options_.device_id)) {
     const std::uint64_t budget =
         manager.device_budget_bytes(options_.device_id, options_.device_memory_budget_mb);
     const std::uint64_t occupied =
         manager.device_occupied_bytes(options_.device_id);
-    if (occupied + pending + increment <= budget) {
+    const std::uint64_t reusable =
+        manager.device_idle_reusable_bytes(options_.device_id, capacity_bound_);
+    const std::uint64_t need_new = increment > reusable ? increment - reusable : 0;
+    if (occupied + pending + need_new <= budget) {
       return true;
     }
   }
@@ -177,8 +182,8 @@ bool GroupStream::advance() {
     ++gi;
   }
 
-  // ② 推进编码通道。
-  const bool persist_room = persist_tasks_ < kMaxPersistTasks;
+  // ② 推进编码通道。persist_room 逐通道现读:同一轮内多条通道相继
+  // 提交 persist 会推进在飞计数,预读会让上限被突破。
   for (int lane = 0; lane < context_->lane_count(); ++lane) {
     LaneUse& use = lane_use_[lane];
     if (use.op == nullptr) {
@@ -193,7 +198,8 @@ bool GroupStream::advance() {
         lane_phase != GroupOperation::SlotPhase::kWaitPersistTask) {
       continue;  // 防御:非可推进相位不 poll
     }
-    const auto outcome = use.op->poll_encode(use.slot, lane, persist_room);
+    const auto outcome =
+        use.op->poll_encode(use.slot, lane, persist_tasks_ < kMaxPersistTasks);
     switch (outcome) {
       case GroupOperation::PollOutcome::kBusy:
         break;  // 守护/压缩在途;通道保持占用
@@ -206,13 +212,9 @@ bool GroupStream::advance() {
         ++persist_tasks_;
         progress = true;
         break;  // 通道保持占用至 PayloadReady(① 释放)
-      case GroupOperation::PollOutcome::kTaskWaitOwned:
+      case GroupOperation::PollOutcome::kTaskWait:
         progress = true;
-        break;  // PersistTask 满;压缩成功保留通道(io 所有权)
-      case GroupOperation::PollOutcome::kTaskWaitRaw:
-        use.op = nullptr;  // Raw 回退:通道释放,persist 稍后借通道
-        progress = true;
-        break;
+        break;  // PersistTask 满;通道保留(persist 读取源绑定本通道)
     }
   }
   note_lane_peak();
@@ -232,43 +234,18 @@ bool GroupStream::advance() {
     }
   }
 
-  // ⑤ 有空闲通道 → 提交下一块(前驱组优先,槽位序);随后为
-  //    kWaitPersistTask 的 raw 槽借通道提交 persist。
+  // ⑤ 有空闲通道 → 提交下一块(前驱组优先,槽位序)。
   for (int lane = 0; lane < context_->lane_count(); ++lane) {
     if (lane_use_[lane].op != nullptr) {
       continue;
     }
-    bool submitted = false;
     for (auto& entry : active_) {
       const std::size_t r = entry.op->next_encode_slot();
       if (r != GroupOperation::kNoSlot) {
         entry.op->start_encode(r, lane);
         lane_use_[lane] = LaneUse{entry.op.get(), r};
-        submitted = true;
         progress = true;
         break;
-      }
-    }
-    if (submitted) {
-      continue;
-    }
-    if (persist_tasks_ < kMaxPersistTasks) {
-      for (auto& entry : active_) {
-        bool done = false;
-        for (std::size_t r = 0; r < entry.op->slot_count() && !done; ++r) {
-          if (entry.op->slot_phase(r) ==
-                  GroupOperation::SlotPhase::kWaitPersistTask &&
-              !entry.op->slot_persist_owns_lane(r)) {
-            entry.op->try_submit_raw_persist(r, lane);
-            lane_use_[lane] = LaneUse{entry.op.get(), r};
-            ++persist_tasks_;
-            done = true;
-            progress = true;
-          }
-        }
-        if (done) {
-          break;
-        }
       }
     }
   }

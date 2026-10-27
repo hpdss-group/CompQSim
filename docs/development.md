@@ -380,3 +380,13 @@ utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
   worktree 存有同管线语料副本(corpus/mqtbench 为仓库根相对路径,
   /corpus/ 已 gitignore,副本接入即跑,无需 mqt.bench 再生成)。
   该副本已置于本仓库 corpus/mqtbench 供后续复用。
+
+- **工作区清理与来源修正(2026-10-27 追记)**:删除三个实验/参照
+  worktree(async-lab、lifecycle-probes、f5f867c 参照),只保留主仓库;
+  exp/* 分支与其提交数据保留在库内。清理时发现并修正一处来源事故:
+  M3 的分量归约补丁曾因工作目录残留误入参照树,随后一次失败的
+  premerge 使参照 release 二进制被污染源码重编;M1 两轮测量的
+  old_binary 哈希记录(38f86e38)证实未受影响,参照树还原后可复现
+  构建(同哈希),np=2 探索性对比已用纯净参照复测,结论不变
+  (qaoa ~−8.7%、rc ~−15.6%)。实验流二进制(1.5 GiB,未入 git)移存
+  会话外档 lab-streams/;语料 qasm 已在 exp 分支与主仓库 corpus/ 各有一份。

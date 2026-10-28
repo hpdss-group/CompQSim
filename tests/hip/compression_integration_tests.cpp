@@ -81,6 +81,20 @@ void run_matrix(const std::string& codec, ErrorControl control, unsigned family)
   REQUIRE(planned.stages.size() >= 2);
   const auto reference = compqsim::test::reference_statevector(circuit);
   auto result = simulate(circuit, options);
+  const auto meters_before = memory::MemoryManager::instance().device_meters(-1);
+  const auto storage = result.storage_summary();
+  const auto meters_after = memory::MemoryManager::instance().device_meters(-1);
+  // The final snapshot is available for ABS too, without creating a decoder
+  // context or using allocator capacity as the compressed-state size.
+  CHECK(meters_after.device_pool_allocs == meters_before.device_pool_allocs);
+  CHECK(meters_after.device_reuse_hits == meters_before.device_reuse_hits);
+  CHECK(storage.raw_state_bytes == (std::uint64_t{8} << circuit.num_qubits));
+  CHECK(storage.block_count == 4);
+  CHECK(storage.raw_blocks + storage.zero_blocks + storage.planar_blocks == 4);
+  CHECK(storage.native_planes + storage.raw_planes + storage.zero_planes ==
+        2 * storage.planar_blocks);
+  CHECK(storage.serialized_state_bytes == storage.payload_bytes +
+        21 * (storage.raw_blocks + storage.zero_blocks) + 47 * storage.planar_blocks);
   std::vector<std::uint64_t> indices(reference.size());
   std::iota(indices.begin(), indices.end(), std::uint64_t{0});
   const auto values = result.amplitudes(indices);
@@ -111,6 +125,9 @@ void run_matrix(const std::string& codec, ErrorControl control, unsigned family)
     }
     CHECK(accepted == planned.stages.size());
     CHECK(selected_native > 0);
+    REQUIRE_FALSE(stats.compression_trials.empty());
+    REQUIRE(stats.compression_trials.back().accepted);
+    CHECK(storage.serialized_state_bytes == stats.compression_trials.back().stored_bytes);
   }
   // Query cache and scalar statistics preserve the same decoded state.
   CHECK(std::abs(result.probability(37) - std::norm(values[37])) <= 1e-14);

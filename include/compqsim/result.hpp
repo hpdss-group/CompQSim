@@ -109,9 +109,26 @@ struct RunStats {
   bool performance_collected = false;
 };
 
+// Final encoded state, summed over all ranks. This is the serialized block
+// representation, not resident memory: headers include each block envelope and
+// codec parameters, but not MPI message framing, allocator capacity or scratch.
+struct StorageSummary {
+  std::uint64_t raw_state_bytes = 0;
+  std::uint64_t payload_bytes = 0;
+  std::uint64_t serialized_state_bytes = 0;
+  std::uint64_t block_count = 0;
+  std::uint64_t raw_blocks = 0;
+  std::uint64_t zero_blocks = 0;
+  std::uint64_t planar_blocks = 0;
+  // Plane counts are only for planar blocks; whole Raw/Zero blocks are above.
+  std::uint64_t native_planes = 0;
+  std::uint64_t raw_planes = 0;
+  std::uint64_t zero_planes = 0;
+};
+
 class SimulationResult {
  public:
-  SimulationResult() = default;
+  SimulationResult();
   ~SimulationResult();
   SimulationResult(SimulationResult&&) noexcept;
   SimulationResult& operator=(SimulationResult&&) noexcept;
@@ -131,6 +148,11 @@ class SimulationResult {
   double z_expectation(const std::vector<std::uint32_t>& qubits);
 
   const RunStats& stats() const;
+
+  // Collective, read-only metadata query, available in every build. Call on all
+  // ranks while the execution session is active. No decode, payload transfer or
+  // query-cache allocation; intended for use after simulation timing ends.
+  StorageSummary storage_summary() const;
 
  private:
   struct Impl;

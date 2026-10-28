@@ -4,6 +4,7 @@
 // tests/hip/simulate_public_tests.cpp(E2E 档,经 session main 运行);
 // HIP=OFF+MPI=ON 的行为由 dist 目标侧测试覆盖。
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 
 #include <cmath>
 #include <stdexcept>
@@ -11,6 +12,7 @@
 
 #include <compqsim/circuit_builder.hpp>
 #include <compqsim/options.hpp>
+#include <compqsim/result.hpp>
 #include <compqsim/simulator.hpp>
 
 using compqsim::CircuitBuilder;
@@ -34,6 +36,11 @@ TEST_CASE("simulate reports the missing execution engine", "[simulate]") {
   }
   REQUIRE(threw);
   CHECK(message.find("execution engine not built") != std::string::npos);
+}
+
+TEST_CASE("final storage summary reports the missing execution engine", "[simulate]") {
+  const compqsim::SimulationResult result;
+  CHECK_THROWS_WITH(result.storage_summary(), "compqsim: execution engine not built");
 }
 
 #endif

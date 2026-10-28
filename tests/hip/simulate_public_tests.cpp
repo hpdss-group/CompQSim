@@ -9,6 +9,8 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <compqsim/circuit.hpp>
@@ -120,3 +122,83 @@ TEST_CASE("result outlives the simulate call (lazy query resources)", "[simulate
   CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.atol);
   CHECK(std::abs(result.amplitude(3).real() - std::sqrt(0.5)) <= compqsim::test::kFp32Short.atol);
 }
+
+TEST_CASE("final storage summary includes Raw block headers without changing results",
+          "[simulate][public][storage-summary]") {
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 2;
+  options.group_qubits = 3;
+  auto result = compqsim::simulate(CircuitBuilder(4).h(0).rx(.37, 3).build(), options);
+  const auto before = result.storage_summary();
+  // Four FP32 blocks, each with its 21-byte v2 block envelope. No MPI batch
+  // framing, allocator capacity or decoder buffers belong in this number.
+  CHECK(before.raw_state_bytes == 16 * 8);
+  CHECK(before.payload_bytes == 16 * 8);
+  CHECK(before.serialized_state_bytes == 16 * 8 + 4 * 21);
+  CHECK(before.block_count == 4);
+  CHECK(before.raw_blocks == 4);
+  CHECK(before.zero_blocks == 0);
+  CHECK(before.planar_blocks == 0);
+  CHECK(before.native_planes == 0);
+  CHECK(before.raw_planes == 0);
+  CHECK(before.zero_planes == 0);
+  const auto values = result.amplitudes({0, 1, 8, 9});
+  const auto after = result.storage_summary();
+  CHECK(after.serialized_state_bytes == before.serialized_state_bytes);
+  CHECK(after.payload_bytes == before.payload_bytes);
+  CHECK(result.amplitudes({0, 1, 8, 9}) == values);
+  auto moved = std::move(result);
+  CHECK_THROWS_AS(result.storage_summary(), std::invalid_argument);
+  CHECK(moved.storage_summary().serialized_state_bytes == before.serialized_state_bytes);
+}
+
+#if COMPQSIM_TESTS_WITH_HIPSZ
+TEST_CASE("final storage summary counts retained native planes and zero blocks",
+          "[simulate][public][storage-summary]") {
+  CircuitBuilder builder(13);
+  for (unsigned q = 0; q < 12; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "hipsz";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
+  options.abs_error_bound = 1e-6;
+  options.block_qubits = 12;
+  options.group_qubits = 12;
+  Options raw_options = options;
+  raw_options.codec = "raw";
+  raw_options.abs_error_bound = 0;
+  auto raw = compqsim::simulate(circuit, raw_options);
+  auto result = compqsim::simulate(circuit, options);
+  // The exact initialization and one actual encode stage are recorded. The
+  // local ABS contract compares with that stage's FP32 input, including its
+  // gate rounding; the ideal FP64 amplitude 1/64 is not that input.
+  REQUIRE(raw.stats().encode_round_error_bounds.size() == 2);
+  REQUIRE(result.stats().encode_round_error_bounds.size() == 2);
+  const std::vector<std::uint64_t> indices{0, 4095, 4096, 8191};
+  const auto before = result.amplitudes(indices);
+  const auto summary = result.storage_summary();
+  // Lower half: uniform real plane plus exact-zero imaginary plane. Upper
+  // half: an exact whole-block zero marker, which still needs its envelope.
+  CHECK(summary.raw_state_bytes == 8192 * 8);
+  CHECK(summary.block_count == 2);
+  CHECK(summary.raw_blocks == 0);
+  CHECK(summary.zero_blocks == 1);
+  CHECK(summary.planar_blocks == 1);
+  CHECK(summary.native_planes == 1);
+  CHECK(summary.raw_planes == 0);
+  CHECK(summary.zero_planes == 1);
+  CHECK(summary.payload_bytes > 0);
+  CHECK(summary.serialized_state_bytes == summary.payload_bytes + 47 + 21);
+  CHECK(summary.serialized_state_bytes < summary.raw_state_bytes);
+  CHECK(result.amplitudes(indices) == before);
+  const auto raw_values = raw.amplitudes(indices);
+  REQUIRE(raw_values.size() == before.size());
+  for (std::size_t i = 0; i < before.size(); ++i) {
+    CHECK(std::abs(before[i].real() - raw_values[i].real()) <= options.abs_error_bound);
+    CHECK(std::abs(before[i].imag() - raw_values[i].imag()) <= options.abs_error_bound);
+  }
+  CHECK(before[2] == C(0, 0));
+  CHECK(before[3] == C(0, 0));
+}
+#endif

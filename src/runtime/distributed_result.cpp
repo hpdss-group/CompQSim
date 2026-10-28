@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,7 @@
 #include "backend/execution_context.hpp"
 #include "build_config.hpp"
 #include "communication/mpi_session.hpp"
+#include "communication/wire_format.hpp"
 #include "compqsim/execution_session.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
@@ -189,6 +191,7 @@ struct SimulationResult::Impl {
   }
 };
 
+SimulationResult::SimulationResult() = default;
 SimulationResult::SimulationResult(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 
@@ -383,5 +386,64 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
 }
 
 const RunStats& SimulationResult::stats() const { return impl_->stats; }
+
+StorageSummary SimulationResult::storage_summary() const {
+  if (!impl_ || !impl_->held_complete()) {
+    throw_invalid("storage_summary: result has no complete state");
+  }
+  require_session("storage_summary");
+  if constexpr (kContractChecks) {
+    Fnv1a args;
+    verify_query_consistent("storage_summary", impl_->run_id, args.state);
+  }
+  const StateLayout& layout = impl_->state.layout();
+  const auto max = std::numeric_limits<std::uint64_t>::max();
+  // A valid block never exceeds Raw plus its fixed envelope. Establish a
+  // global bound before the sum so even the collective cannot wrap uint64.
+  if (layout.block_bytes() > max - communication::kEnvelopePrefixSize ||
+      layout.num_blocks() > max / (layout.block_bytes() + communication::kEnvelopePrefixSize)) {
+    throw_invalid("storage_summary: state byte count exceeds uint64 range");
+  }
+  try {
+    std::uint64_t counts[10]{};
+    const auto add = [max](std::uint64_t& dst, std::uint64_t value) {
+      if (value > max - dst) throw std::overflow_error("storage summary overflow");
+      dst += value;
+    };
+    impl_->state.for_each_held([&](BlockId, const compression::CompressedBlock& block) {
+      const auto& meta = block.meta;
+      compression::validate_block_meta(meta);
+      if (meta.amplitude_count != layout.block_amplitudes()) {
+        throw_invalid("storage_summary: block geometry differs from result layout");
+      }
+      add(counts[0], std::uint64_t(meta.amplitude_count) * sizeof(StateAmplitude));
+      add(counts[1], meta.payload_len);
+      add(counts[2], communication::envelope_header_size(meta) + std::uint64_t(meta.payload_len));
+      add(counts[3], 1);
+      if (meta.codec == compression::kCodecRaw) {
+        add(counts[4], 1);
+      } else if (meta.codec == compression::kCodecZero) {
+        add(counts[5], 1);
+      } else {
+        add(counts[6], 1);
+        const auto& planes = std::get<compression::PlanarParams>(meta.params).planes;
+        for (const auto& plane : planes) {
+          if (plane.kind == compression::PlaneKind::kNative) add(counts[7], 1);
+          else if (plane.kind == compression::PlaneKind::kRaw) add(counts[8], 1);
+          else add(counts[9], 1);  // validate_block_meta already checked the kind.
+        }
+      }
+    });
+    communication::allreduce_sum_u64_span(counts, 10);
+    if (counts[3] != layout.num_blocks() ||
+        counts[0] != layout.num_blocks() * layout.block_bytes()) {
+      throw_protocol("storage_summary: incomplete global state");
+    }
+    return {counts[0], counts[1], counts[2], counts[3], counts[4],
+            counts[5], counts[6], counts[7], counts[8], counts[9]};
+  } catch (const std::exception& e) {
+    abort_execution("storage_summary", e);
+  }
+}
 
 }  // namespace compqsim

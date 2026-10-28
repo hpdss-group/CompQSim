@@ -47,11 +47,13 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <memory>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -69,6 +71,7 @@
 #include "compqsim/simulator.hpp"
 #include "compqsim/version.hpp"
 #include "memory/memory_manager.hpp"
+#include "planner/planner.hpp"
 
 // 静态归档链接契约:compqsim_hip.a 先于 compqsim.a 被扫描,本 TU 若不
 // 引用任何 compqsim_hip 符号,工厂实现所在成员不会被提取。
@@ -264,7 +267,7 @@ class JsonFields {
   }
   void num(const std::string& key, double value) {
     sep();
-    *sink_ += quoted(key) + ":" + fmt_g(value);
+    *sink_ += quoted(key) + ":" + (std::isfinite(value) ? fmt_g(value) : "null");
   }
   void u64(const std::string& key, std::uint64_t value) {
     sep();
@@ -370,13 +373,15 @@ struct Args {
   std::size_t device_budget_mb = 0;
   std::size_t host_budget_mb = 0;
   std::size_t window_budget_mb = 0;
-  std::size_t aggregate_blocks = 64;
-  std::uint64_t aggregate_bytes = std::uint64_t{64} << 20;
+  std::size_t aggregate_blocks = compqsim::Options{}.aggregate_blocks;
+  std::uint64_t aggregate_bytes = compqsim::Options{}.aggregate_bytes;
   unsigned warmup = 1;
   unsigned repeats = 5;
   unsigned queries = 0;
-  std::string verify = "none";  // none|light|ref|analytic:ghz|analytic:w
-  std::string state_file;       // verify=ref 的参考态(.state,每行 "re im")
+  std::string verify = "none";  // none|light|ref|ref-h|analytic:ghz|analytic:w
+  std::string state_file;
+  std::string state_format = "text";
+  double h_min = 0.999;
   double fidelity_min = 0.0;    // 0 = 只报告不判失败
   double norm_tol = 1e-3;
   std::string label;
@@ -414,8 +419,10 @@ void print_usage() {
       "  --warmup <k>             untimed warmup runs (default 1)\n"
       "  --repeats <k>            timed runs (default 5; median/IQR reported)\n"
       "  --queries <k>            cold/warm/batch query timing (k indices)\n"
-      "  --verify <mode>          none | light | ref | analytic:ghz | analytic:w\n"
-      "  --state-file <f>         reference statevector for --verify ref (<=24q)\n"
+      "  --verify <mode>          none | light | ref | ref-h | analytic:ghz | analytic:w\n"
+      "  --state-file <f>         reference statevector for ref/ref-h (<=24q)\n"
+      "  --state-format <mode>    text | binary-fp64 (headerless LE re/im doubles)\n"
+      "  --h-min <h>              ref-h final independent H gate (default .999)\n"
       "  --fidelity-min <f>       accuracy gate (0 = report only)\n"
       "  --norm-tol <t>           |norm-1| tolerance (default 1e-3)\n"
       "  --label <s>              run label recorded in JSONL\n"
@@ -502,6 +509,10 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
       args.verify = value;
     } else if (flag == "--state-file") {
       args.state_file = value;
+    } else if (flag == "--state-format") {
+      args.state_format = value;
+    } else if (flag == "--h-min") {
+      if (!finite_number(value, args.h_min)) return fail("invalid number for " + flag);
     } else if (flag == "--fidelity-min") {
       args.fidelity_min = std::strtod(value.c_str(), nullptr);
     } else if (flag == "--norm-tol") {
@@ -544,13 +555,19 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   } catch (const std::invalid_argument& e) {
     return fail(e.what());
   }
-  if (args.verify != "none" && args.verify != "light" && args.verify != "ref" &&
+  if (args.verify != "none" && args.verify != "light" && args.verify != "ref" && args.verify != "ref-h" &&
       args.verify != "analytic:ghz" && args.verify != "analytic:w") {
     return fail("unknown --verify '" + args.verify + "'");
   }
   if (args.repeats < 1) {
     return fail("--repeats must be >= 1");
   }
+  if (args.state_format != "text" && args.state_format != "binary-fp64")
+    return fail("--state-format must be text or binary-fp64");
+  if (!(args.h_min > 0.0 && args.h_min <= 1.0))
+    return fail("--h-min must be in (0,1]");
+  if (args.warmup > std::numeric_limits<unsigned>::max() - args.repeats)
+    return fail("warmup + repeats overflow");
   if (args.error_control == compqsim::ErrorControl::kFidelity && args.verify == "light") {
     return fail("fidelity verification requires ref or analytic verification; light cannot measure H");
   }
@@ -559,15 +576,6 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
 
 // ---------------------------------------------------------------------------
 // 计时与验证产物。
-struct RepRecord {
-  double wall_ms = 0.0;  // 全局 max(各 rank simulate 墙钟)
-  bool has_stats = false;
-  double host_submit_ms = 0.0;
-  double device_ms = 0.0;
-  double init_ms = 0.0;
-  double execute_ms = 0.0;
-};
-
 // 每 rank 本地诊断(不同于主 JSONL 的全局归约值):单次 simulate 前后的
 // 计量快照差值,不继承进程累计;由每个 rank 各自追加到 <out>.rank<r>。
 // retained_watermark 为采集时点的进程内保留水位(自分配器挂载起单调,
@@ -611,6 +619,18 @@ struct VerifyResult {
   std::vector<double> z_single;
   std::vector<double> z_pair;
   std::vector<std::string> samples;  // "re im"
+};
+
+struct RepRecord {
+  double wall_ms = 0.0;  // Global max of simulate() walls, excluding all queries.
+  bool has_stats = false;
+  double host_submit_ms = 0.0;
+  double device_ms = 0.0;
+  double init_ms = 0.0;
+  double execute_ms = 0.0;
+  compqsim::StorageSummary storage;
+  compqsim::RunStats codec_stats;
+  VerifyResult verification;
 };
 
 void enforce_h_target(VerifyResult& result, double target) {
@@ -664,39 +684,67 @@ QueryTimings time_queries(compqsim::SimulationResult& result, std::size_t n, std
   return t;
 }
 
-// 全振幅参考:批 4096 分块流式累积 overlap/范数;参考态文本由 rank 0
-// 读取并广播(<=24q 上限在外层守卫)。
+// Decode the frozen independent reference once, outside all simulate() timers.
+std::vector<std::complex<double>> parse_reference(
+    const std::vector<std::byte>& bytes, std::size_t n, const std::string& format) {
+  if (n > 24) throw std::invalid_argument("reference state supports at most 24 qubits");
+  const std::size_t amps = std::size_t{1} << n;
+  std::vector<std::complex<double>> ref(amps);
+  if (format == "binary-fp64") {
+    static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559,
+                  "binary-fp64 requires IEEE-754 binary64");
+    if (bytes.size() != amps * 16)
+      throw std::invalid_argument("binary-fp64 reference: expected exactly " +
+                                  std::to_string(amps * 16) + " bytes");
+    auto component = [&](std::size_t offset) {
+      std::uint64_t bits = 0;
+      for (unsigned k = 0; k < 8; ++k)
+        bits |= std::uint64_t(std::to_integer<unsigned char>(bytes[offset + k])) << (8 * k);
+      double value = 0;
+      std::memcpy(&value, &bits, sizeof(value));
+      return value;
+    };
+    for (std::size_t i = 0; i < amps; ++i)
+      ref[i] = {component(16 * i), component(16 * i + 8)};
+  } else {
+    // Own a terminator: strtod must never read beyond the file buffer.
+    const std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const char* cursor = text.c_str();
+    for (std::size_t i = 0; i < amps; ++i) {
+      char* end = nullptr;
+      const double re = std::strtod(cursor, &end);
+      if (end == cursor) throw std::invalid_argument("reference state: missing real component at " + std::to_string(i));
+      cursor = end;
+      const double im = std::strtod(cursor, &end);
+      if (end == cursor) throw std::invalid_argument("reference state: missing imaginary component at " + std::to_string(i));
+      cursor = end;
+      ref[i] = {re, im};
+    }
+    while (*cursor && std::isspace(static_cast<unsigned char>(*cursor))) ++cursor;
+    if (cursor != text.c_str() + text.size())
+      throw std::invalid_argument("reference state: trailing data");
+  }
+  bool nonzero = false;
+  for (const auto& value : ref) {
+    if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
+      throw std::invalid_argument("reference state: nonfinite component");
+    nonzero = nonzero || value != std::complex<double>{};
+  }
+  if (!nonzero) throw std::invalid_argument("reference state: zero state");
+  return ref;
+}
+
+// Full-amplitude independent comparison. No normalization or codec decisions.
 VerifyResult verify_ref(compqsim::SimulationResult& result, std::size_t n,
-                        const std::vector<std::byte>& ref_text, double fidelity_min,
-                        double norm_tol) {
+                        const std::vector<std::complex<double>>& ref, double fidelity_min,
+                        double norm_tol, bool h_only, double h_min) {
   VerifyResult vr;
-  vr.mode = "ref";
+  vr.mode = h_only ? "ref-h" : "ref";
   vr.ran = true;
   vr.evaluated = true;
   const auto t0 = std::chrono::steady_clock::now();
   const std::uint64_t amps = std::uint64_t{1} << n;
-  std::vector<std::complex<double>> ref(amps);
-  {
-    const char* p = reinterpret_cast<const char*>(ref_text.data());
-    const char* const end = p + ref_text.size();
-    for (std::uint64_t i = 0; i < amps; ++i) {
-      char* cursor = nullptr;
-      const double re = std::strtod(p, &cursor);
-      if (cursor == p) {
-        throw std::invalid_argument("reference state file: expected " +
-                                    std::to_string(amps) + " 're im' lines, ran out at " +
-                                    std::to_string(i));
-      }
-      p = cursor;
-      const double im = std::strtod(p, &cursor);
-      if (cursor == p) {
-        throw std::invalid_argument("reference state file: missing imaginary part at line " +
-                                    std::to_string(i + 1));
-      }
-      p = cursor;
-      ref[i] = std::complex<double>(re, im);
-    }
-  }
+  if (ref.size() != amps) throw std::invalid_argument("reference state: dimension mismatch");
   long double sum_re = 0.0L, sum_im = 0.0L;  // overlap = Σ conj(ref)·psi
   long double psi_sq = 0.0L, ref_sq = 0.0L;
   const std::uint64_t batch = 4096;
@@ -711,6 +759,11 @@ VerifyResult verify_ref(compqsim::SimulationResult& result, std::size_t n,
     for (std::size_t j = 0; j < idx.size(); ++j) {
       const std::complex<double> psi = vals[j];
       const std::complex<double> r = ref[idx[j]];
+      if (!std::isfinite(psi.real()) || !std::isfinite(psi.imag())) {
+        vr.fail_reason = "nonfinite output amplitude at " + std::to_string(idx[j]);
+        vr.wall_ms = steady_ms_since(t0);
+        return vr;
+      }
       sum_re += static_cast<long double>(r.real()) * psi.real() +
                 static_cast<long double>(r.imag()) * psi.imag();
       sum_im += static_cast<long double>(r.real()) * psi.imag() -
@@ -728,6 +781,17 @@ VerifyResult verify_ref(compqsim::SimulationResult& result, std::size_t n,
   vr.overlap_abs = overlap_abs;
   vr.phase = static_cast<double>(std::arg(overlap));
   vr.ref_norm = ref_norm;
+  if (!std::isfinite(overlap_abs) || !std::isfinite(psi_norm) || !std::isfinite(ref_norm)) {
+    vr.fail_reason = "nonfinite overlap or norm";
+    vr.wall_ms = steady_ms_since(t0);
+    return vr;
+  }
+  if (h_only) {
+    vr.passed = true;
+    enforce_h_target(vr, h_min);
+    vr.wall_ms = steady_ms_since(t0);
+    return vr;
+  }
   vr.norm = result.norm();
   const double denom = psi_norm * ref_norm;
   vr.fidelity = denom > 0.0 ? (overlap_abs * overlap_abs) / (denom * denom) : 0.0;
@@ -835,160 +899,8 @@ VerifyResult verify_light(compqsim::SimulationResult& result, std::size_t n, dou
 
 // ---------------------------------------------------------------------------
 // JSONL 记录(单对象;分节拼装)。
-struct RecordCtx {
-  const Args& args;
-  const compqsim::ExecutionSessionInfo& session;
-  const std::vector<std::pair<std::string, std::string>>& meta;
-  std::string qasm_sha;
-  std::uint64_t qasm_bytes = 0;
-  const compqsim::Circuit* circuit = nullptr;
-  const std::vector<RepRecord>* reps = nullptr;
-  double session_init_ms = 0.0;
-  double parse_ms = 0.0;
-  double broadcast_ms = 0.0;
-  const QueryTimings* queries = nullptr;
-  const VerifyResult* verify = nullptr;
-  const compqsim::RunStats* last_stats = nullptr;
-  std::size_t effective_b = 0;
-  std::size_t effective_g = 0;
-};
-
-std::string build_record(const RecordCtx& ctx, const std::string& status,
-                         const std::string& fail_detail) {
-  // 分节(key + JSON 对象),最终拼为单个 JSON 对象。
-  std::vector<std::pair<std::string, std::string>> sections;
-  auto add = [&sections](const char* key, std::string object_json) {
-    sections.emplace_back(key, std::move(object_json));
-  };
-  add("run", json_section([&](JsonFields& f) {
-    f.str("schema", "compqsim.circuit_bench.run/1");
-    f.str("runner_version", COMPQSIM_VERSION);
-    f.str("label", ctx.args.label);
-    f.str("status", status);
-    if (!fail_detail.empty()) {
-      f.str("fail_detail", fail_detail);
-    }
-    f.str("timestamp_utc", utc_timestamp());
-  }));
-  add("session", json_section([&](JsonFields& f) {
-    f.u64("ranks", static_cast<std::uint64_t>(ctx.session.size));
-    f.u64("nodes", static_cast<std::uint64_t>(ctx.session.node_count));
-    f.u64("rank", static_cast<std::uint64_t>(ctx.session.rank));
-    f.u64("local_rank", static_cast<std::uint64_t>(ctx.session.local_rank));
-    f.u64("local_size", static_cast<std::uint64_t>(ctx.session.local_size));
-  }));
-  add("source", json_section([&](JsonFields& f) {
-    f.str("qasm_path", ctx.args.qasm);
-    f.str("qasm_sha256", ctx.qasm_sha);
-    f.u64("qasm_bytes", ctx.qasm_bytes);
-    f.str("meta_path", ctx.args.meta);
-    std::string meta_json = "{";
-    {
-      JsonFields m(meta_json);
-      for (const auto& kv : ctx.meta) {
-        m.raw(kv.first, quoted(kv.second));
-      }
-    }
-    meta_json += "}";
-    f.raw("meta", meta_json);
-  }));
-  add("circuit", json_section([&](JsonFields& f) {
-    if (ctx.circuit != nullptr) {
-      f.u64("num_qubits", ctx.circuit->num_qubits);
-      f.u64("num_ops", ctx.circuit->ops.size());
-      f.u64("num_barriers", ctx.circuit->barriers.size());
-      f.u64("num_clbits", ctx.circuit->num_clbits);
-      f.num("global_phase", ctx.circuit->global_phase);
-    } else {
-      f.null("num_qubits");
-      f.null("num_ops");
-      f.null("num_barriers");
-      f.null("num_clbits");
-    }
-  }));
-  add("config", json_section([&](JsonFields& f) {
-    f.str("mode", ctx.args.mode);
-    f.str("codec", ctx.args.codec);
-    f.str("error_control", control_name(ctx.args.error_control));
-    f.num("rms_tolerance", ctx.args.rms_tolerance);
-    f.num("fidelity_target", ctx.args.fidelity_target);
-    f.u64("block_qubits", ctx.effective_b);
-    f.u64("group_qubits", ctx.effective_g);
-    f.num("abs_error_bound", ctx.args.epsilon);
-    f.i64("device_id", static_cast<std::int64_t>(ctx.args.device_id));
-    f.u64("device_memory_budget_mb", ctx.args.device_budget_mb);
-    f.u64("host_memory_budget_mb", ctx.args.host_budget_mb);
-    f.u64("window_host_budget_mb", ctx.args.window_budget_mb);
-    f.u64("aggregate_blocks", ctx.args.aggregate_blocks);
-    f.u64("aggregate_bytes", ctx.args.aggregate_bytes);
-    f.u64("warmup", ctx.args.warmup);
-    f.u64("repeats", ctx.args.repeats);
-    f.u64("queries", ctx.args.queries);
-    f.str("verify_mode", ctx.args.verify);
-    f.num("fidelity_min", ctx.args.fidelity_min);
-    f.num("norm_tol", ctx.args.norm_tol);
-  }));
-  add("timing", json_section([&](JsonFields& f) {
-    f.num("session_init_ms", ctx.session_init_ms);
-    f.num("parse_ms", ctx.parse_ms);
-    f.num("broadcast_ms", ctx.broadcast_ms);
-    if (ctx.reps != nullptr && !ctx.reps->empty()) {
-      std::string reps_json = "[";
-      for (std::size_t i = 0; i < ctx.reps->size(); ++i) {
-        if (i > 0) {
-          reps_json += ",";
-        }
-        reps_json += json_section([&](JsonFields& r) {
-          r.u64("rep", i);
-          r.num("wall_ms", (*ctx.reps)[i].wall_ms);
-          if ((*ctx.reps)[i].has_stats) {
-            r.num("host_submit_ms", (*ctx.reps)[i].host_submit_ms);
-            r.num("device_ms", (*ctx.reps)[i].device_ms);
-            r.num("init_wall_ms", (*ctx.reps)[i].init_ms);
-            r.num("execute_wall_ms", (*ctx.reps)[i].execute_ms);
-          } else {
-            r.null("host_submit_ms");
-            r.null("device_ms");
-            r.null("init_wall_ms");
-            r.null("execute_wall_ms");
-          }
-        });
-      }
-      reps_json += "]";
-      f.raw("reps", reps_json);
-      std::vector<double> walls;
-      walls.reserve(ctx.reps->size());
-      for (const RepRecord& r : *ctx.reps) {
-        walls.push_back(r.wall_ms);
-      }
-      std::sort(walls.begin(), walls.end());
-      const std::size_t N = walls.size();
-      const double median =
-          N % 2 == 1 ? walls[N / 2] : 0.5 * (walls[N / 2 - 1] + walls[N / 2]);
-      // 近端秩四分位(整数索引,不插值;小样本口径稳定)。
-      const double q1 = walls[(N - 1) / 4];
-      const double q3 = walls[3 * (N - 1) / 4];
-      f.num("wall_median_ms", median);
-      f.num("wall_iqr_ms", q3 - q1);
-      f.num("wall_min_ms", walls.front());
-      f.num("wall_max_ms", walls.back());
-    } else {
-      f.null("reps");
-      f.null("wall_median_ms");
-      f.null("wall_iqr_ms");
-    }
-  }));
-  if (ctx.queries != nullptr && ctx.queries->ran) {
-    add("queries", json_section([&](JsonFields& f) {
-      f.u64("k", ctx.queries->k);
-      f.num("cold_ms", ctx.queries->cold_ms);
-      f.num("warm_ms", ctx.queries->warm_ms);
-      f.num("batch_ms", ctx.queries->batch_ms);
-    }));
-  }
-  if (ctx.verify != nullptr) {
-    const VerifyResult& v = *ctx.verify;
-    add("verification", json_section([&](JsonFields& f) {
+std::string verification_json(const VerifyResult& v) {
+  return json_section([&](JsonFields& f) {
       f.str("mode", v.mode);
       f.boolean("ran", v.ran);
       f.boolean("evaluated", v.evaluated);
@@ -997,6 +909,13 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
         f.str("fail_reason", v.fail_reason);
       }
       f.num("wall_ms", v.wall_ms);
+      if (v.mode == "ref-h") {
+        f.str("criterion", "H only; no normalized fidelity or norm threshold");
+        if (v.overlap_abs >= 0.0 && std::isfinite(v.overlap_abs))
+          f.num("H", 1.0 - std::abs(v.overlap_abs * v.overlap_abs - 1.0));
+        else f.null("H");
+        return;
+      }
       if (v.norm >= 0.0) {
         f.num("norm", v.norm);
       } else {
@@ -1044,8 +963,219 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
         arr += "]";
         f.raw("samples", arr);
       }
+  });
+}
+
+std::string storage_json(const compqsim::StorageSummary& s) {
+  return json_section([&](JsonFields& f) {
+    f.u64("raw_state_bytes", s.raw_state_bytes);
+    f.u64("payload_bytes", s.payload_bytes);
+    f.u64("serialized_state_bytes", s.serialized_state_bytes);
+    f.u64("block_count", s.block_count);
+    f.u64("raw_blocks", s.raw_blocks);
+    f.u64("zero_blocks", s.zero_blocks);
+    f.u64("planar_blocks", s.planar_blocks);
+    f.u64("native_planes", s.native_planes);
+    f.u64("raw_planes", s.raw_planes);
+    f.u64("zero_planes", s.zero_planes);
+    f.str("scope", "final complete state; block envelopes plus payload; no message framing or capacity");
+  });
+}
+
+std::string codec_work_json(const compqsim::RunStats& st) {
+  return json_section([&](JsonFields& f) {
+    f.u64("encode_rounds", st.encode_round_error_bounds.size());
+    f.u64("native_compress_calls", st.native_compress_calls);
+    f.u64("native_planes_attempted", st.native_planes);
+    f.u64("attempted_groups", st.attempted_groups);
+    f.u64("abs_rejections", st.abs_rejections);
+    std::uint64_t rejected = 0, exact = 0;
+    for (const auto& trial : st.compression_trials) {
+      rejected += !trial.accepted;
+      exact += trial.accepted && trial.exact;
+    }
+    f.u64("rejected_trials", rejected);
+    f.u64("accepted_exact_trials", exact);
+    f.num("compress_ms", st.codec_compress_ms);
+    f.num("validation_ms", st.codec_validation_ms);
+    f.num("decode_ms", st.codec_decode_ms);
+    f.num("split_join_ms", st.codec_split_join_ms);
+  });
+}
+
+struct RecordCtx {
+  const Args& args;
+  const compqsim::ExecutionSessionInfo& session;
+  const std::vector<std::pair<std::string, std::string>>& meta;
+  std::string qasm_sha;
+  std::uint64_t qasm_bytes = 0;
+  const compqsim::Circuit* circuit = nullptr;
+  const std::vector<RepRecord>* reps = nullptr;
+  double session_init_ms = 0.0;
+  double parse_ms = 0.0;
+  double broadcast_ms = 0.0;
+  const QueryTimings* queries = nullptr;
+  const VerifyResult* verify = nullptr;
+  const compqsim::RunStats* last_stats = nullptr;
+  std::size_t effective_b = 0;
+  std::size_t effective_g = 0;
+  std::string reference_sha;
+  double reference_parse_ms = 0.0;
+};
+
+std::string build_record(const RecordCtx& ctx, const std::string& status,
+                         const std::string& fail_detail) {
+  // 分节(key + JSON 对象),最终拼为单个 JSON 对象。
+  std::vector<std::pair<std::string, std::string>> sections;
+  auto add = [&sections](const char* key, std::string object_json) {
+    sections.emplace_back(key, std::move(object_json));
+  };
+  add("run", json_section([&](JsonFields& f) {
+    f.str("schema", "compqsim.circuit_bench.run/2");
+    f.str("runner_version", COMPQSIM_VERSION);
+    f.str("label", ctx.args.label);
+    f.str("status", status);
+    if (!fail_detail.empty()) {
+      f.str("fail_detail", fail_detail);
+    }
+    f.str("timestamp_utc", utc_timestamp());
+  }));
+  add("session", json_section([&](JsonFields& f) {
+    f.u64("ranks", static_cast<std::uint64_t>(ctx.session.size));
+    f.u64("nodes", static_cast<std::uint64_t>(ctx.session.node_count));
+    f.u64("rank", static_cast<std::uint64_t>(ctx.session.rank));
+    f.u64("local_rank", static_cast<std::uint64_t>(ctx.session.local_rank));
+    f.u64("local_size", static_cast<std::uint64_t>(ctx.session.local_size));
+  }));
+  add("source", json_section([&](JsonFields& f) {
+    f.str("qasm_path", ctx.args.qasm);
+    f.str("qasm_sha256", ctx.qasm_sha);
+    f.u64("qasm_bytes", ctx.qasm_bytes);
+    f.str("meta_path", ctx.args.meta);
+    f.str("reference_path", ctx.args.state_file);
+    f.str("reference_format", ctx.args.state_format);
+    f.str("reference_sha256", ctx.reference_sha);
+    std::string meta_json = "{";
+    {
+      JsonFields m(meta_json);
+      for (const auto& kv : ctx.meta) {
+        m.raw(kv.first, quoted(kv.second));
+      }
+    }
+    meta_json += "}";
+    f.raw("meta", meta_json);
+  }));
+  add("circuit", json_section([&](JsonFields& f) {
+    if (ctx.circuit != nullptr) {
+      f.u64("num_qubits", ctx.circuit->num_qubits);
+      f.u64("num_ops", ctx.circuit->ops.size());
+      f.u64("num_barriers", ctx.circuit->barriers.size());
+      f.u64("num_clbits", ctx.circuit->num_clbits);
+      f.num("global_phase", ctx.circuit->global_phase);
+    } else {
+      f.null("num_qubits");
+      f.null("num_ops");
+      f.null("num_barriers");
+      f.null("num_clbits");
+    }
+  }));
+  add("config", json_section([&](JsonFields& f) {
+    f.str("mode", ctx.args.mode);
+    f.str("codec", ctx.args.codec);
+    f.str("error_control", control_name(ctx.args.error_control));
+    f.num("rms_tolerance", ctx.args.rms_tolerance);
+    f.num("fidelity_target", ctx.args.fidelity_target);
+    f.u64("block_qubits", ctx.effective_b);
+    f.u64("group_qubits", ctx.effective_g);
+    f.u64("requested_block_qubits", ctx.args.block_qubits);
+    f.u64("requested_group_qubits", ctx.args.group_qubits);
+    f.num("abs_error_bound", ctx.args.epsilon);
+    f.i64("device_id", static_cast<std::int64_t>(ctx.args.device_id));
+    f.u64("device_memory_budget_mb", ctx.args.device_budget_mb);
+    f.u64("host_memory_budget_mb", ctx.args.host_budget_mb);
+    f.u64("window_host_budget_mb", ctx.args.window_budget_mb);
+    f.u64("aggregate_blocks", ctx.args.aggregate_blocks);
+    f.u64("aggregate_bytes", ctx.args.aggregate_bytes);
+    f.u64("warmup", ctx.args.warmup);
+    f.u64("repeats", ctx.args.repeats);
+    f.u64("queries", ctx.args.queries);
+    f.str("verify_mode", ctx.args.verify);
+    f.num("h_min", ctx.args.h_min);
+    if (ctx.args.verify == "ref-h") {
+      f.null("fidelity_min");
+      f.null("norm_tol");
+    } else {
+      f.num("fidelity_min", ctx.args.fidelity_min);
+      f.num("norm_tol", ctx.args.norm_tol);
+    }
+  }));
+  add("timing", json_section([&](JsonFields& f) {
+    f.num("session_init_ms", ctx.session_init_ms);
+    f.num("parse_ms", ctx.parse_ms);
+    f.num("broadcast_ms", ctx.broadcast_ms);
+    f.num("reference_parse_ms", ctx.reference_parse_ms);
+    f.str("wall_scope", "simulate() including native initialization, execution and internal checks; all result queries excluded");
+    if (ctx.reps != nullptr && !ctx.reps->empty()) {
+      std::string reps_json = "[";
+      for (std::size_t i = 0; i < ctx.reps->size(); ++i) {
+        if (i > 0) {
+          reps_json += ",";
+        }
+        reps_json += json_section([&](JsonFields& r) {
+          r.u64("rep", i);
+          r.num("wall_ms", (*ctx.reps)[i].wall_ms);
+          r.raw("storage", storage_json((*ctx.reps)[i].storage));
+          r.raw("verification", verification_json((*ctx.reps)[i].verification));
+          r.raw("codec_work", codec_work_json((*ctx.reps)[i].codec_stats));
+          if ((*ctx.reps)[i].has_stats) {
+            r.num("host_submit_ms", (*ctx.reps)[i].host_submit_ms);
+            r.num("device_ms", (*ctx.reps)[i].device_ms);
+            r.num("init_wall_ms", (*ctx.reps)[i].init_ms);
+            r.num("execute_wall_ms", (*ctx.reps)[i].execute_ms);
+          } else {
+            r.null("host_submit_ms");
+            r.null("device_ms");
+            r.null("init_wall_ms");
+            r.null("execute_wall_ms");
+          }
+        });
+      }
+      reps_json += "]";
+      f.raw("reps", reps_json);
+      std::vector<double> walls;
+      walls.reserve(ctx.reps->size());
+      for (const RepRecord& r : *ctx.reps) {
+        walls.push_back(r.wall_ms);
+      }
+      std::sort(walls.begin(), walls.end());
+      const std::size_t N = walls.size();
+      const double median =
+          N % 2 == 1 ? walls[N / 2] : 0.5 * (walls[N / 2 - 1] + walls[N / 2]);
+      // 近端秩四分位(整数索引,不插值;小样本口径稳定)。
+      const double q1 = walls[(N - 1) / 4];
+      const double q3 = walls[3 * (N - 1) / 4];
+      f.num("wall_median_ms", median);
+      f.num("wall_iqr_ms", q3 - q1);
+      f.num("wall_min_ms", walls.front());
+      f.num("wall_max_ms", walls.back());
+    } else {
+      f.null("reps");
+      f.null("wall_median_ms");
+      f.null("wall_iqr_ms");
+    }
+  }));
+  if (ctx.queries != nullptr && ctx.queries->ran) {
+    add("queries", json_section([&](JsonFields& f) {
+      f.u64("k", ctx.queries->k);
+      f.num("cold_ms", ctx.queries->cold_ms);
+      f.num("warm_ms", ctx.queries->warm_ms);
+      f.num("batch_ms", ctx.queries->batch_ms);
     }));
   }
+  if (ctx.verify != nullptr) add("verification", verification_json(*ctx.verify));
+  if (ctx.reps != nullptr && !ctx.reps->empty())
+    add("storage", storage_json(ctx.reps->back().storage));
+
   {
     // Legacy performance fields require profiling and are null otherwise.
     // Codec/trial work and encode-round bounds are collected in every build.
@@ -1157,25 +1287,20 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
       if (ctx.circuit != nullptr) {
         const std::uint64_t raw_bytes = (std::uint64_t{1} << ctx.circuit->num_qubits) * 8;
         f.u64("raw_state_bytes", raw_bytes);
-        const compqsim::CompressionTrialStats* selected = nullptr;
-        if (ctx.last_stats != nullptr) {
-          for (const auto& trial : ctx.last_stats->compression_trials)
-            if (trial.accepted) selected = &trial;
-        }
-        if (selected != nullptr && selected->stored_bytes > 0) {
-          f.num("serialized_ratio", static_cast<double>(selected->raw_bytes) /
-                                     static_cast<double>(selected->stored_bytes));
+        const compqsim::StorageSummary* storage =
+            ctx.reps && !ctx.reps->empty() ? &ctx.reps->back().storage : nullptr;
+        if (storage && storage->serialized_state_bytes > 0) {
+          f.u64("serialized_state_bytes", storage->serialized_state_bytes);
+          f.num("serialized_ratio", static_cast<double>(storage->raw_state_bytes) /
+                                     static_cast<double>(storage->serialized_state_bytes));
         } else {
+          f.null("serialized_state_bytes");
           f.null("serialized_ratio");
         }
+        if (storage && storage->payload_bytes > 0)
+          f.num("payload_ratio", static_cast<double>(raw_bytes) / storage->payload_bytes);
+        else f.null("payload_ratio");
         const bool ok = ctx.last_stats != nullptr && ctx.last_stats->performance_collected;
-        if (ok && ctx.last_stats->persistent_payload_bytes > 0) {
-          f.num("payload_ratio",
-                static_cast<double>(raw_bytes) /
-                    static_cast<double>(ctx.last_stats->persistent_payload_bytes));
-        } else {
-          f.null("payload_ratio");
-        }
         if (ok) {
           const double amps_per_block = static_cast<double>(std::uint64_t{1} << ctx.effective_b);
           const double total_amps =
@@ -1274,6 +1399,7 @@ int main(int argc, char** argv) {
   std::uint64_t qasm_bytes = 0;
   std::vector<std::byte> qasm_vec;
   std::vector<std::byte> ref_state_text;
+  const bool uses_reference = args.verify == "ref" || args.verify == "ref-h";
 
   // 统一失败出口:输入/解析/配置类错误各 rank 一致到达;rank 0 落盘记录。
   // 不能用于执行中途(此时可能已破坏集合对齐)—— 那类失败走 MPI_Abort。
@@ -1319,9 +1445,9 @@ int main(int argc, char** argv) {
             }
           }
         }
-        if (input_error.empty() && args.verify == "ref") {
+        if (input_error.empty() && uses_reference) {
           if (args.state_file.empty()) {
-            input_error = "--verify ref requires --state-file";
+            input_error = "--verify ref/ref-h requires --state-file";
           } else if (!read_file_bytes(args.state_file, ref_state_text, err)) {
             input_error = args.state_file + ": " + err;
           } else if (ref_state_text.size() > (std::uint64_t{3} << 30)) {
@@ -1348,7 +1474,7 @@ int main(int argc, char** argv) {
     }
     const auto t_b0 = std::chrono::steady_clock::now();
     compqsim::communication::broadcast_bytes(qasm_vec, 0);
-    if (args.verify == "ref") {
+    if (uses_reference) {
       compqsim::communication::broadcast_bytes(ref_state_text, 0);
     }
     const double broadcast_ms = steady_ms_since(t_b0);
@@ -1379,26 +1505,18 @@ int main(int argc, char** argv) {
 
     // ---- 模式 → Options(约束违反 = 配置错误,不静默纠正)----
     compqsim::Options options;
-    std::size_t effective_b = 0;
-    std::size_t effective_g = 0;
     if (args.mode == "dense-raw") {
       if (args.block_qubits != 0 || args.group_qubits != 0) {
         return fail_uniform("config_error",
                             "dense-raw fixes b=g=n; do not pass --block/--group-qubits");
       }
-      effective_b = effective_g = n;
+      options.block_qubits = options.group_qubits = n;
     } else {
-      effective_b = args.block_qubits != 0 ? args.block_qubits : std::min<std::size_t>(n, 20);
-      effective_g = args.group_qubits != 0 ? args.group_qubits : std::min<std::size_t>(n, 26);
-      if (effective_b > effective_g || effective_g > n) {
-        return fail_uniform("config_error",
-                            "requires b<=g<=n, got b=" + std::to_string(effective_b) +
-                                " g=" + std::to_string(effective_g) + " n=" +
-                                std::to_string(n));
-      }
+      // Preserve production defaults. Resolve only for reporting; simulate()
+      // receives the same zero/default Options as a normal application.
+      options.block_qubits = args.block_qubits;
+      options.group_qubits = args.group_qubits;
     }
-    options.block_qubits = effective_b;
-    options.group_qubits = effective_g;
     options.codec = args.codec;
     options.error_control = args.error_control;
     options.abs_error_bound = args.epsilon;
@@ -1410,16 +1528,52 @@ int main(int argc, char** argv) {
     options.window_host_budget_mb = args.window_budget_mb;
     options.aggregate_blocks = args.aggregate_blocks;
     options.aggregate_bytes = args.aggregate_bytes;
+    compqsim::PlanConfig resolved;
     try {
-      options.validate();
+      resolved = compqsim::resolve_plan_config(options, n);
     } catch (const std::invalid_argument& e) {
       return fail_uniform("config_error", std::string("options: ") + e.what());
     }
-    if (args.verify == "ref" && n > 24) {
+    const std::size_t effective_b = resolved.block_qubits;
+    const std::size_t effective_g = resolved.group_qubits;
+    if (uses_reference && n > 24) {
       return fail_uniform("config_error",
                           "--verify ref limited to <=24q (got n=" + std::to_string(n) +
                               "); use light/analytic tiers at scale");
     }
+
+    std::vector<std::complex<double>> reference;
+    std::string reference_sha;
+    const auto ref_parse_start = std::chrono::steady_clock::now();
+    if (uses_reference) {
+      try {
+        reference = parse_reference(ref_state_text, n, args.state_format);
+        reference_sha = Sha256::hex_of(ref_state_text);
+      } catch (const std::invalid_argument& e) {
+        return fail_uniform("config_error", std::string("reference: ") + e.what());
+      }
+    }
+    const double reference_parse_ms = uses_reference ? steady_ms_since(ref_parse_start) : 0.0;
+    std::vector<std::byte>().swap(ref_state_text);
+    auto verify_one = [&](compqsim::SimulationResult& result) {
+      VerifyResult verification;
+      if (uses_reference) {
+        verification = verify_ref(result, n, reference, args.fidelity_min, args.norm_tol,
+                                  args.verify == "ref-h", args.h_min);
+      } else if (args.verify == "light") {
+        verification = verify_light(result, n, args.norm_tol);
+      } else if (args.verify == "analytic:ghz" || args.verify == "analytic:w") {
+        verification = verify_analytic(result, n, args.verify == "analytic:ghz",
+                                       args.fidelity_min, args.norm_tol);
+      } else {
+        verification.mode = "none";
+        verification.passed = true;
+      }
+      if (args.verify != "none" && args.verify != "ref-h" &&
+          args.error_control == compqsim::ErrorControl::kFidelity)
+        enforce_h_target(verification, args.fidelity_target);
+      return verification;
+    };
 
     if (rank == 0) {
       std::fprintf(stderr,
@@ -1436,6 +1590,10 @@ int main(int argc, char** argv) {
     compqsim::RunStats last_stats;
     bool have_stats = false;
     std::unique_ptr<compqsim::SimulationResult> last_result;
+    VerifyResult verify_result;
+    QueryTimings query_timings;
+    bool accuracy_ok = true;
+    std::string accuracy_failures;
     const unsigned total_runs = args.warmup + args.repeats;
     for (unsigned r = 0; r < total_runs; ++r) {
       compqsim::communication::session_barrier();  // 全体对齐后起表
@@ -1449,10 +1607,25 @@ int main(int argc, char** argv) {
           compqsim::memory::MemoryManager::instance().device_meters(-1);
       const bool collected = result.stats().performance_collected;
       const bool is_last = (r + 1 == total_runs);
+      // Snapshot native work before queries. Everything below is outside the
+      // simulate() timer and cannot affect its compression decisions.
+      const compqsim::RunStats native_stats = result.stats();
+      const compqsim::StorageSummary storage = result.storage_summary();
+      if (is_last && args.queries > 0)
+        query_timings = time_queries(result, n, effective_b, args.queries);
+      const VerifyResult verification = verify_one(result);
       if (r >= args.warmup) {
         RepRecord rec;
         rec.wall_ms = wall;
         rec.has_stats = collected;
+        rec.storage = storage;
+        rec.codec_stats = native_stats;
+        rec.verification = verification;
+        if (verification.evaluated && !verification.passed) {
+          accuracy_ok = false;
+          if (!accuracy_failures.empty()) accuracy_failures += "; ";
+          accuracy_failures += "rep " + std::to_string(r - args.warmup) + ": " + verification.fail_reason;
+        }
         if (collected) {
           rec.host_submit_ms = result.stats().host_submit_ms;
           rec.device_ms = result.stats().device_ms;
@@ -1477,7 +1650,8 @@ int main(int argc, char** argv) {
         run_diags.push_back(diag);
       }
       if (is_last) {
-        last_stats = result.stats();
+        last_stats = native_stats;
+        verify_result = verification;
         have_stats = true;
         last_result = std::make_unique<compqsim::SimulationResult>(std::move(result));
       }
@@ -1485,6 +1659,13 @@ int main(int argc, char** argv) {
       if (rank == 0) {
         std::fprintf(stderr, "[circuit_bench] run %u/%u%s wall=%.1fms%s\n", r + 1, total_runs,
                      r < args.warmup ? " (warmup)" : "", wall, collected ? "" : " [stats off]");
+        if (verification.evaluated) {
+          const double g = verification.overlap_abs;
+          std::fprintf(stderr, "[circuit_bench] verification=%s H=%s%s\n",
+                       verification.passed ? "PASS" : "FAIL",
+                       g >= 0.0 ? fmt_g(1.0 - std::abs(g * g - 1.0)).c_str() : "unavailable",
+                       verification.fail_reason.empty() ? "" : (" " + verification.fail_reason).c_str());
+        }
       }
     }
 
@@ -1527,41 +1708,11 @@ int main(int argc, char** argv) {
       }
     }
 
-    // ---- 查询计时(计时区间外;先于验证保持冷查询语义)----
-    QueryTimings query_timings;
-    if (args.queries > 0) {
-      query_timings = time_queries(*last_result, n, effective_b, args.queries);
+    // Every timed repetition participates in the final status, not only the last.
+    if (!accuracy_ok) {
+      verify_result.passed = false;
+      verify_result.fail_reason = accuracy_failures;
     }
-
-    // ---- 数值验证(集体查询;与性能计时分开)----
-    VerifyResult verify_result;
-    try {
-      if (args.verify == "light") {
-        verify_result = verify_light(*last_result, n, args.norm_tol);
-      } else if (args.verify == "ref") {
-        verify_result =
-            verify_ref(*last_result, n, ref_state_text, args.fidelity_min, args.norm_tol);
-      } else if (args.verify == "analytic:ghz") {
-        verify_result =
-            verify_analytic(*last_result, n, true, args.fidelity_min, args.norm_tol);
-      } else if (args.verify == "analytic:w") {
-        verify_result =
-            verify_analytic(*last_result, n, false, args.fidelity_min, args.norm_tol);
-      } else {
-        verify_result.mode = "none";
-        verify_result.passed = true;  // 未评估,不算失败
-      }
-    } catch (const std::invalid_argument& e) {
-      // 参考态文件问题(各 rank 文本一致 → 一致抛出)。
-      return fail_uniform("config_error", std::string("verify: ") + e.what());
-    }
-    if (args.verify != "none" && args.error_control == compqsim::ErrorControl::kFidelity) {
-      enforce_h_target(verify_result, args.fidelity_target);
-    }
-
-    // ---- 记录与退出码 ----
-    const bool accuracy_ok =
-        (args.verify == "none") || (!verify_result.evaluated || verify_result.passed);
     const std::string status = accuracy_ok ? "success" : "accuracy_failed";
     if (rank == 0) {
       RecordCtx ctx{args,
@@ -1578,7 +1729,9 @@ int main(int argc, char** argv) {
                     args.verify == "none" ? nullptr : &verify_result,
                     have_stats ? &last_stats : nullptr,
                     effective_b,
-                    effective_g};
+                    effective_g,
+                    reference_sha,
+                    reference_parse_ms};
       const std::string json = build_record(ctx, status, verify_result.fail_reason);
       std::puts(json.c_str());
       std::fflush(stdout);

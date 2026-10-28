@@ -12,6 +12,7 @@ namespace compqsim {
 
 struct SimulationResult::Impl {};
 
+SimulationResult::SimulationResult() = default;
 SimulationResult::SimulationResult(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 SimulationResult::~SimulationResult() = default;
 SimulationResult::SimulationResult(SimulationResult&&) noexcept = default;
@@ -41,6 +42,9 @@ double SimulationResult::norm() {
   throw std::runtime_error("compqsim: execution engine not built");
 }
 double SimulationResult::z_expectation(const std::vector<std::uint32_t>&) {
+  throw std::runtime_error("compqsim: execution engine not built");
+}
+StorageSummary SimulationResult::storage_summary() const {
   throw std::runtime_error("compqsim: execution engine not built");
 }
 

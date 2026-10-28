@@ -239,6 +239,12 @@ endif()
 # 结构化 JSONL + 预热/重复计时协议;外层 sweep 见 benchmark/circuit/scripts/)。
 # 调用 simulate() 集体入口 → 要求 HIP+MPI;standalone,不注册 ctest。
 # 顶层注册(不依赖 COMPQSIM_WITH_TESTS)。
+if(COMPQSIM_BUILD_BENCHMARKS)
+  # Independent FP64 oracle for frozen-circuit benchmarks; CPU only.
+  add_executable(compqsim_reference_export benchmark/circuit/reference_export.cpp)
+  target_link_libraries(compqsim_reference_export PRIVATE compqsim::compqsim)
+  target_include_directories(compqsim_reference_export PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+endif()
 if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
   add_executable(compqsim_circuit_bench benchmark/circuit/circuit_bench.cpp)
   target_link_libraries(compqsim_circuit_bench
@@ -284,6 +290,22 @@ target_link_libraries(compqsim_public_headers PUBLIC compqsim::compqsim)
 # Tests.
 if(COMPQSIM_WITH_TESTS)
   include(cmake/dependencies.cmake)
+
+  if(COMPQSIM_BUILD_BENCHMARKS)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME corpus_bench_helpers
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/circuit/scripts/test_corpus_bench.py)
+    set_tests_properties(corpus_bench_helpers PROPERTIES LABELS "fast;cpu;benchmark")
+    if(COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
+      add_executable(compqsim_circuit_bench_helpers_tests
+        tests/benchmark/circuit_bench_helpers_tests.cpp)
+      target_link_libraries(compqsim_circuit_bench_helpers_tests
+        PRIVATE compqsim_hip compqsim_dist compqsim_build_config Catch2::Catch2WithMain)
+      add_test(NAME circuit_bench_helpers COMMAND compqsim_circuit_bench_helpers_tests)
+      set_tests_properties(circuit_bench_helpers PROPERTIES LABELS "fast;cpu;benchmark")
+    endif()
+  endif()
 
   # 依赖方向守卫(HIP/hipSZ/MPI 头文件边界)挂进 ctest:原先仅由
   # run_checks.sh 手动调用,漏跑不设防(scripts/check_deps.sh 自身只读)。

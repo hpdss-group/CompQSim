@@ -427,7 +427,7 @@ StorageSummary SimulationResult::storage_summary() const {
         add(counts[4], 1);
       } else if (meta.codec == compression::kCodecZero) {
         add(counts[5], 1);
-      } else if (std::holds_alternative<compression::HipSZParams>(meta.params)) {
+      } else if (meta.layout == compression::PayloadLayout::kAoS) {
         add(counts[10], 1);
       } else {
         add(counts[6], 1);

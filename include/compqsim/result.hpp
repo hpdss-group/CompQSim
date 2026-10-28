@@ -127,7 +127,7 @@ struct StorageSummary {
   std::uint64_t native_planes = 0;
   std::uint64_t raw_planes = 0;
   std::uint64_t zero_planes = 0;
-  std::uint64_t interleaved_blocks = 0;  // Single-stream AoS hipSZ, not planar.
+  std::uint64_t interleaved_blocks = 0;  // Single-stream AoS packets, any native codec.
 };
 
 class SimulationResult {

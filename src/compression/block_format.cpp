@@ -1,7 +1,9 @@
 #include "compression/block_format.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <utility>
@@ -14,6 +16,13 @@ namespace {
 
 [[noreturn]] void throw_invalid(const std::string& what) {
   throw std::invalid_argument("compqsim: " + what);
+}
+
+std::uint64_t load_le(const std::byte* data, unsigned width) {
+  std::uint64_t value = 0;
+  for (unsigned i = 0; i < width; ++i)
+    value |= std::uint64_t(std::to_integer<unsigned>(data[i])) << (8 * i);
+  return value;
 }
 
 }  // namespace
@@ -89,6 +98,20 @@ void validate_block_meta(const BlockMeta& meta) {
       throw_invalid("invalid interleaved hipSZ block metadata");
     return;
   }
+  if (is_lossy_codec(meta.codec) && meta.layout == PayloadLayout::kAoS) {
+    const auto* p = std::get_if<InterleavedParams>(&meta.params);
+    const bool pcodec = meta.codec == kCodecPcodec;
+    const auto header_bytes = pcodec
+        ? 64 + 16 * ((std::uint64_t(meta.amplitude_count) * 2 + 131071) / 131072) + 8
+        : 16 + 2 * ((raw + 16383) / 16384);
+    if (!p || !(p->error_bound > 0.0) || !std::isfinite(p->error_bound) ||
+        double(float(p->error_bound)) != p->error_bound ||
+        meta.payload_len < header_bytes ||
+        std::uint64_t(meta.payload_len) + kInterleavedParamsBytes >= raw ||
+        (pcodec && raw % 16384))
+      throw_invalid("invalid interleaved PFPL block metadata");
+    return;
+  }
   const auto* p = std::get_if<PlanarParams>(&meta.params);
   if (!is_lossy_codec(meta.codec) || meta.layout != PayloadLayout::kPlanar || !p ||
       p->codec != meta.codec) throw_invalid("invalid planar block metadata");
@@ -122,8 +145,53 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
   validate_block_meta(meta);
   if (length != meta.payload_len || (length && !payload))
     throw_invalid("invalid host block payload length or pointer");
-  if (meta.codec != kCodecHipSZ || meta.layout != PayloadLayout::kAoS) return;
+  if (!is_lossy_codec(meta.codec) || meta.layout != PayloadLayout::kAoS) return;
   const std::uint64_t scalars = std::uint64_t(meta.amplitude_count) * 2;
+  if (meta.codec != kCodecHipSZ) {
+    const auto eb = std::get<InterleavedParams>(meta.params).error_bound;
+    const std::uint64_t raw = scalars * sizeof(float);
+    if (meta.codec != kCodecPcodec) {
+      const auto chunks = (raw + 16383) / 16384;
+      const auto bound_bits = std::uint32_t(load_le(payload + 8, 4));
+      float bound = 0.0f;
+      std::memcpy(&bound, &bound_bits, sizeof(bound));
+      if (load_le(payload, 8) != raw || double(bound) != eb ||
+          load_le(payload + 12, 4) != 0)
+        throw_invalid("invalid interleaved PFPL native header");
+      std::uint64_t total = 16 + 2 * chunks;
+      for (std::uint64_t i = 0; i < chunks; ++i) {
+        const auto bytes = load_le(payload + 16 + 2 * i, 2);
+        const auto remaining = raw - i * 16384;
+        if (!bytes || bytes > std::min<std::uint64_t>(remaining, 16384) ||
+            total > length || bytes > length - total)
+          throw_invalid("invalid interleaved PFPL packet extent");
+        total += bytes;
+      }
+      if (total != length) throw_invalid("inconsistent interleaved PFPL packet length");
+    } else {
+      const auto chunks = (scalars + 131071) / 131072;
+      const auto bound_bits = load_le(payload + 48, 8);
+      double bound = 0.0;
+      std::memcpy(&bound, &bound_bits, sizeof(bound));
+      if (load_le(payload, 8) != 0x323350474f435042ULL ||
+          load_le(payload + 8, 8) != raw || load_le(payload + 16, 8) != 131072 ||
+          load_le(payload + 24, 8) != chunks || load_le(payload + 32, 8) != length ||
+          load_le(payload + 40, 8) != 0 || load_le(payload + 56, 8) != 512 || bound != eb)
+        throw_invalid("invalid interleaved Pcodec native header");
+      std::uint64_t end = 64 + 16 * chunks;
+      for (std::uint64_t i = 0; i < chunks; ++i) {
+        const auto offset = load_le(payload + 64 + 16 * i, 8);
+        const auto bytes = load_le(payload + 72 + 16 * i, 8);
+        if (offset != end || offset % 8 || offset > length - 8 ||
+            bytes < 16 || bytes % 8 || bytes > length - 8 - offset)
+          throw_invalid("invalid interleaved Pcodec packet extent");
+        end = offset + bytes;
+      }
+      if (end != length - 8 || load_le(payload + length - 8, 8) != 0)
+        throw_invalid("inconsistent interleaved Pcodec packet length");
+    }
+    return;
+  }
   const std::uint64_t rates = ((scalars + 32767) / 32768) * 1024;
   const std::uint64_t lanes = (scalars + 31) / 32;
   std::uint64_t total = rates;

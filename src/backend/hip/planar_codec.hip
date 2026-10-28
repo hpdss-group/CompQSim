@@ -79,8 +79,9 @@ __global__ void split_scan(const float2* input, float* real, float* imaginary, s
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
     const float2 v = input[i];
-    real[i] = v.x;
-    imaginary[i] = v.y;
+    // Null planes scan AoS in place without creating component copies.
+    if (real) real[i] = v.x;
+    if (imaginary) imaginary[i] = v.y;
     const float values[2] = {v.x, v.y};
     for (unsigned p = 0; p < 2; ++p) {
       local.flags[p + 2] += __float_as_uint(values[p]) != 0u;
@@ -118,13 +119,14 @@ __global__ void preflight(const float* input, std::size_t n, float eb, bool hips
 
 __global__ void moments(const float2* input, const float* real, const float* imaginary,
                         std::size_t n,
-                        bool exact, Reduction* partial) {
+                        bool exact, bool interleaved, Reduction* partial) {
   __shared__ Reduction shared[kThreads];
   Reduction local{};
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
     const float2 u = input[i];
-    const float2 v = exact ? u : make_float2(real[i], imaginary[i]);
+    const float2 v = exact ? u : interleaved ? reinterpret_cast<const float2*>(real)[i]
+                                           : make_float2(real[i], imaginary[i]);
     if (!isfinite(u.x) || !isfinite(u.y) || !isfinite(v.x) || !isfinite(v.y)) {
       ++local.flags[0];
       continue;
@@ -163,13 +165,15 @@ __global__ void plane_error(const float* input, const float* decoded, std::size_
 
 __global__ void residuals(const float2* input, const float* real, const float* imaginary,
                           std::size_t n,
-                          double cr, double ci, bool exact, Reduction* partial) {
+                          double cr, double ci, bool exact, bool interleaved,
+                          Reduction* partial) {
   __shared__ Reduction shared[kThreads];
   Reduction local{};
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
     const float2 u = input[i];
-    const float2 v = exact ? u : make_float2(real[i], imaginary[i]);
+    const float2 v = exact ? u : interleaved ? reinterpret_cast<const float2*>(real)[i]
+                                           : make_float2(real[i], imaginary[i]);
     if (!isfinite(u.x) || !isfinite(u.y) || !isfinite(v.x) || !isfinite(v.y)) continue;
     const double ar = double(u.x), ai = double(u.y);
     const double rr = exact ? 0.0 : double(v.x) - (cr * ar - ci * ai);
@@ -346,6 +350,8 @@ struct DeviceBuffer {
 struct PlanarCodec::Impl {
   std::string codec;
   std::size_t n;
+  PayloadLayout layout;
+  std::size_t native_values;
   hipStream_t stream;
   int device = 0;
   unsigned blocks;
@@ -359,25 +365,34 @@ struct PlanarCodec::Impl {
   std::unique_ptr<HipSZCodecScratch> hipsz;
 #endif
 
-  Impl(const std::string& name, std::size_t count, hipStream_t producing_stream)
-      : codec(name), n(count), stream(producing_stream), blocks(partial_count(count)) {
+  Impl(const std::string& name, std::size_t count, hipStream_t producing_stream,
+       PayloadLayout packet_layout)
+      : codec(name), n(count), layout(packet_layout),
+        native_values(packet_layout == PayloadLayout::kAoS ? 2 * count : count),
+        stream(producing_stream), blocks(partial_count(count)) {
     validate_configuration(codec, n);
-    const auto expected = PlanarCodec::estimate_device_bytes(codec, n);
+    const auto expected = PlanarCodec::estimate_device_bytes(codec, n, layout);
     checked(hipGetDevice(&device), "get device");
     device_mutex = native_device_mutex(device);
-    // Separate allocations preserve native vector alignment for odd N too.
-    for (auto& plane : split) plane.allocate(std::uint64_t(n) * sizeof(float));
-    for (auto& plane : trial) plane.allocate(std::uint64_t(n) * sizeof(float));
-    concat.allocate(std::uint64_t(n) * sizeof(float2));
+    // AoS borrows the original input and needs only its distinct roundtrip
+    // destination. Planar keeps aligned component and concatenation buffers.
+    if (layout == PayloadLayout::kPlanar) {
+      for (auto& plane : split) plane.allocate(std::uint64_t(n) * sizeof(float));
+      for (auto& plane : trial) plane.allocate(std::uint64_t(n) * sizeof(float));
+      concat.allocate(std::uint64_t(n) * sizeof(float2));
+    } else {
+      trial[0].allocate(std::uint64_t(n) * sizeof(float2));
+    }
     reduction.allocate((std::uint64_t(blocks) + 1) * sizeof(Reduction));
-    const auto capacity = packet_capacity(codec, n);
-    for (auto& packet : packets) packet.allocate(capacity);
+    const auto capacity = packet_capacity(codec, native_values);
+    packets[0].allocate(capacity);
+    if (layout == PayloadLayout::kPlanar) packets[1].allocate(capacity);
     std::uint64_t scratch = 0;
     if (capacity) {
       if (codec == "hipsz") {
 #if COMPQSIM_HIPSZ
         hipsz = std::make_unique<HipSZCodecScratch>();
-        hipsz->ensure((n + 32767) / 32768 + 1, stream);
+        hipsz->ensure((native_values + 32767) / 32768 + 1, stream);
         hipsz->ensure_len_readback();
         scratch = hipsz->bytes();
 #endif
@@ -388,7 +403,7 @@ struct PlanarCodec::Impl {
                            : codec == "pfpl_xor" ? hippfpl::Backend::xor_predictor
                                                  : hippfpl::Backend::pcodec;
         std::lock_guard<std::mutex> lock(*device_mutex);
-        native = std::make_unique<hippfpl::Codec>(backend, hippfpl::ScalarType::fp32, n);
+        native = std::make_unique<hippfpl::Codec>(backend, hippfpl::ScalarType::fp32, native_values);
         scratch = native->workspace_bytes();
         if (native->max_compressed_bytes() != capacity)
           throw std::runtime_error("compqsim: native packet capacity changed");
@@ -439,7 +454,8 @@ struct PlanarCodec::Impl {
   }
   BlockQuality quality(const float2* input, bool exact, std::array<double, 2>* abs_error) {
     hipLaunchKernelGGL(moments, dim3(blocks), dim3(kThreads), 0, stream,
-                       input, trial_plane(0), trial_plane(1), n, exact, partial());
+                       input, trial_plane(0), trial_plane(1), n, exact,
+                       layout == PayloadLayout::kAoS, partial());
     const auto sums = finish_reduction();
     BlockQuality q;
     q.moments = {sums.value[0], sums.value[1], sums.value[2], sums.value[3],
@@ -450,7 +466,8 @@ struct PlanarCodec::Impl {
       q.projection = std::complex<double>(q.moments.d_re, q.moments.d_im) / q.moments.n;
     hipLaunchKernelGGL(residuals, dim3(blocks), dim3(kThreads), 0, stream,
                        input, trial_plane(0), trial_plane(1), n,
-                       q.projection.real(), q.projection.imag(), exact, partial());
+                       q.projection.real(), q.projection.imag(), exact,
+                       layout == PayloadLayout::kAoS, partial());
     const auto tail = finish_reduction();
     q.residual = tail.value[0];
     q.residual_overlap = {tail.value[1], tail.value[2]};
@@ -462,12 +479,12 @@ struct PlanarCodec::Impl {
     return q;
   }
 
-  std::size_t compress_plane(unsigned p, float eb) {
+  std::size_t compress_plane(unsigned p, float eb, const float* input) {
     checked(hipStreamSynchronize(stream), "order producer before native encode");
     std::size_t length = 0;
     if (codec == "hipsz") {
 #if COMPQSIM_HIPSZ
-      hipsz_compress(original_plane(p), static_cast<unsigned char*>(packets[p].data), n,
+      hipsz_compress(input, static_cast<unsigned char*>(packets[p].data), native_values,
                      double(eb), &length, stream, *hipsz);
 #endif
     } else {
@@ -477,7 +494,7 @@ struct PlanarCodec::Impl {
         checked(hipMemsetAsync(static_cast<unsigned char*>(packets[p].data) + 12, 0, 4,
                                native->stream()), "clear native FP32 header padding");
       }
-      length = native->compress(original_plane(p), packets[p].data,
+      length = native->compress(input, packets[p].data,
                                 std::size_t(packets[p].bytes), double(eb));
       checked(hipStreamSynchronize(native->stream()), "finish native encode");
 #endif
@@ -493,20 +510,20 @@ struct PlanarCodec::Impl {
     if (codec == "hipsz") {
 #if COMPQSIM_HIPSZ
       hipLaunchKernelGGL(validate_hipsz_packet, dim3(1), dim3(1), 0, stream,
-                         static_cast<const unsigned char*>(packets[p].data), length, n,
+                         static_cast<const unsigned char*>(packets[p].data), length, native_values,
                          reduced());
       checked(hipGetLastError(), "hipSZ packet validation launch");
       if (read_result().flags[0])
         throw std::invalid_argument("compqsim: invalid hipSZ plane rate or extent");
-      checked(hipMemsetAsync(output, 0, n * sizeof(float), stream), "clear hipSZ output");
-      hipsz_decompress(output, static_cast<const unsigned char*>(packets[p].data), n,
+      checked(hipMemsetAsync(output, 0, native_values * sizeof(float), stream), "clear hipSZ output");
+      hipsz_decompress(output, static_cast<const unsigned char*>(packets[p].data), native_values,
                        length, eb, stream, *hipsz);
       checked(hipStreamSynchronize(stream), "finish hipSZ decode");
 #endif
     } else {
 #if COMPQSIM_HIPPFPL
       hipLaunchKernelGGL(validate_native_packet, dim3(1), dim3(1), 0, stream,
-                         static_cast<const unsigned char*>(packets[p].data), length, n,
+                         static_cast<const unsigned char*>(packets[p].data), length, native_values,
                          codec == "pcodec", eb, reduced());
       checked(hipGetLastError(), "native packet validation launch");
       if (read_result().flags[0])
@@ -519,6 +536,72 @@ struct PlanarCodec::Impl {
     }
   }
 
+  PlanarEncodeResult encode_interleaved(const float2* input, double bound, bool relative) {
+    PlanarEncodeStats stats;
+    auto started = Clock::now();
+    hipLaunchKernelGGL(split_scan, dim3(blocks), dim3(kThreads), 0, stream,
+                       input, nullptr, nullptr, n, partial());
+    const auto scan = finish_reduction();
+    stats.validation_ms += elapsed_ms(started);
+    for (unsigned p = 0; p < 2; ++p)
+      stats.plane_rms[p] = std::sqrt(scan.value[p] / double(n));
+    stats.joint_scalar_rms = std::sqrt((scan.value[0] + scan.value[1]) / double(native_values));
+    if (scan.flags[2] == 0 && scan.flags[3] == 0) {
+      PlanarEncodeResult result;
+      result.meta.codec = compression::kCodecZero;
+      result.meta.amplitude_count = std::uint32_t(n);
+      result.meta.params = compression::ZeroParams{};
+      started = Clock::now();
+      result.quality = quality(input, true, nullptr);
+      stats.validation_ms += elapsed_ms(started);
+      result.stats = stats;
+      return result;
+    }
+    float eb = 0.0f;
+    const double requested = relative ? bound * stats.joint_scalar_rms : bound;
+    if (scan.flags[0] || scan.flags[1] || !geometry_supported(codec, native_values) ||
+        !normalize_bound(requested, eb)) return raw(input, stats);
+    started = Clock::now();
+    hipLaunchKernelGGL(preflight, dim3(blocks), dim3(kThreads), 0, stream,
+                       reinterpret_cast<const float*>(input), native_values, eb,
+                       codec == "hipsz", partial());
+    const auto guard = finish_reduction();
+    stats.validation_ms += elapsed_ms(started);
+    if (guard.flags[0]) return raw(input, stats);
+    started = Clock::now();
+    const auto length = compress_plane(0, eb, reinterpret_cast<const float*>(input));
+    stats.compress_ms += elapsed_ms(started);
+    ++stats.native_compress_calls;
+    // Input is immutable. Quality describes the actual candidate decoded into
+    // a distinct AoS buffer, including both norm and complex phase information.
+    started = Clock::now();
+    decompress_plane(0, length, double(eb), trial_plane(0));
+    const auto measured = quality(input, false, &stats.max_abs_error);
+    stats.validation_ms += elapsed_ms(started);
+    if (measured.moments.nonfinite || stats.max_abs_error[0] > double(eb) ||
+        stats.max_abs_error[1] > double(eb)) {
+      stats.abs_rejected = true;
+      return raw(input, stats);
+    }
+    const auto param_bytes = codec == "hipsz" ? compression::kHipSZParamsBytes
+                                               : compression::kInterleavedParamsBytes;
+    if (length + param_bytes >= n * sizeof(float2)) return raw(input, stats);
+    PlanarEncodeResult result;
+    result.meta.codec = codec;
+    result.meta.layout = PayloadLayout::kAoS;
+    result.meta.amplitude_count = std::uint32_t(n);
+    result.meta.payload_len = std::uint32_t(length);
+    if (codec == "hipsz") result.meta.params = compression::HipSZParams{0, double(eb), 0};
+    else result.meta.params = compression::InterleavedParams{double(eb)};
+    result.device_payload = packets[0].data;
+    result.quality = measured;
+    stats.native_streams = 1;
+    stats.effective_bounds = {double(eb), double(eb)};
+    result.stats = stats;
+    compression::validate_block_meta(result.meta);
+    return result;
+  }
+
   PlanarEncodeResult raw(const float2* input, PlanarEncodeStats stats) {
     PlanarEncodeResult result;
     result.meta.amplitude_count = std::uint32_t(n);
@@ -526,8 +609,9 @@ struct PlanarCodec::Impl {
     result.device_payload = input;
     stats.raw_fallback = codec != "raw";
     stats.native_planes = 0;
+    stats.native_streams = 0;
     stats.zero_planes = 0;
-    stats.raw_planes = 2;
+    stats.raw_planes = layout == PayloadLayout::kPlanar ? 2 : 0;
     stats.effective_bounds = {};
     const auto started = Clock::now();
     result.quality = quality(input, true, nullptr);
@@ -537,19 +621,27 @@ struct PlanarCodec::Impl {
   }
 };
 
-PlanarCodec::PlanarCodec(const std::string& codec, std::size_t n, hipStream_t stream)
-    : impl_(std::make_unique<Impl>(codec, n, stream)) {}
+PlanarCodec::PlanarCodec(const std::string& codec, std::size_t n, hipStream_t stream,
+                         PayloadLayout layout)
+    : impl_(std::make_unique<Impl>(codec, n, stream, layout)) {}
 PlanarCodec::~PlanarCodec() = default;
 
-std::uint64_t PlanarCodec::estimate_device_bytes(const std::string& codec, std::size_t n) {
+std::uint64_t PlanarCodec::estimate_device_bytes(const std::string& codec, std::size_t n,
+                                               PayloadLayout layout) {
   validate_configuration(codec, n);
+  if (layout != PayloadLayout::kPlanar && layout != PayloadLayout::kAoS)
+    throw std::invalid_argument("compqsim: unsupported native packet layout");
+  if (layout == PayloadLayout::kAoS)
+    return std::uint64_t(n) * sizeof(float2) + packet_capacity(codec, 2 * n) +
+           (std::uint64_t(partial_count(n)) + 1) * sizeof(Reduction) +
+           native_scratch_bytes(codec, 2 * n);
   return std::uint64_t(n) * sizeof(float2) * 3 + 2 * packet_capacity(codec, n) +
          (std::uint64_t(partial_count(n)) + 1) * sizeof(Reduction) +
          native_scratch_bytes(codec, n);
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept {
-  if (!geometry_supported(impl_->codec, impl_->n)) return 0;
+  if (!geometry_supported(impl_->codec, impl_->native_values)) return 0;
   return impl_->codec == "pcodec" ? 16 : impl_->codec == "hipsz" ? 4 : 0;
 }
 
@@ -560,6 +652,7 @@ PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool r
     throw std::invalid_argument("compqsim: invalid planar encode input or bound");
   PlanarEncodeStats stats;
   if (p.codec == "raw") return p.raw(input, stats);
+  if (p.layout == PayloadLayout::kAoS) return p.encode_interleaved(input, bound, relative);
   const auto split_started = Clock::now();
   hipLaunchKernelGGL(split_scan, dim3(p.blocks), dim3(kThreads), 0, p.stream,
                      input, p.original_plane(0), p.original_plane(1), p.n, p.partial());
@@ -605,7 +698,7 @@ PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool r
         stats.validation_ms += elapsed_ms(started);
         if (!guard.flags[0]) {
           started = Clock::now();
-          const std::size_t length = p.compress_plane(plane, eb);
+          const std::size_t length = p.compress_plane(plane, eb, p.original_plane(plane));
           stats.compress_ms += elapsed_ms(started);
           ++stats.native_compress_calls;
           // Verify every actual native attempt, including packets later rejected for size.
@@ -689,9 +782,27 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
                              p.stream), "decode Raw block");
   } else if (meta.codec == compression::kCodecZero) {
     checked(hipMemsetAsync(output, 0, p.n * sizeof(float2), p.stream), "decode zero block");
+  } else if (meta.layout == PayloadLayout::kAoS) {
+    if (p.layout != PayloadLayout::kAoS || meta.codec != p.codec)
+      throw std::invalid_argument("compqsim: interleaved codec metadata does not match context");
+    double bound = 0.0;
+    if (const auto* params = std::get_if<compression::InterleavedParams>(&meta.params))
+      bound = params->error_bound;
+    else if (const auto* params = std::get_if<compression::HipSZParams>(&meta.params))
+      bound = params->error_bound;
+    else
+      throw std::invalid_argument("compqsim: missing interleaved codec parameters");
+    float effective = 0.0f;
+    if (meta.payload_len > p.packets[0].bytes || !normalize_bound(bound, effective) ||
+        double(effective) != bound)
+      throw std::invalid_argument("compqsim: interleaved packet exceeds decode capacity");
+    if (packet != p.packets[0].data)
+      checked(hipMemcpyAsync(p.packets[0].data, packet, meta.payload_len,
+                             hipMemcpyDeviceToDevice, p.stream), "align interleaved packet");
+    p.decompress_plane(0, meta.payload_len, bound, reinterpret_cast<float*>(output));
   } else {
     const auto* params = std::get_if<compression::PlanarParams>(&meta.params);
-    if (meta.codec != p.codec || !params)
+    if (p.layout != PayloadLayout::kPlanar || meta.codec != p.codec || !params)
       throw std::invalid_argument("compqsim: planar codec metadata does not match context");
     std::size_t offset = 0;
     for (unsigned plane = 0; plane < 2; ++plane) {

@@ -98,6 +98,8 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
     out.push_back(static_cast<std::byte>(hipsz->mode));
     put_f64(out, hipsz->error_bound);
     out.push_back(static_cast<std::byte>(hipsz->component_layout));
+  } else if (const auto* stream = std::get_if<compression::InterleavedParams>(&block.meta.params)) {
+    put_f64(out, stream->error_bound);
   } else if (const auto* planar = std::get_if<compression::PlanarParams>(&block.meta.params)) {
     for (const auto& plane : planar->planes) {
       out.push_back(static_cast<std::byte>(plane.kind));
@@ -154,6 +156,8 @@ std::size_t envelope_header_size(const compression::BlockMeta& meta) {
   }
   if (meta.codec == compression::kCodecHipSZ && meta.layout == compression::PayloadLayout::kAoS)
     return kEnvelopePrefixSize + compression::kHipSZParamsBytes;
+  if (compression::is_lossy_codec(meta.codec) && meta.layout == compression::PayloadLayout::kAoS)
+    return kEnvelopePrefixSize + compression::kInterleavedParamsBytes;
   throw_wire("unknown codec \"" + meta.codec + "\"");
 }
 
@@ -252,6 +256,9 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
       params.error_bound = r.f64();
       params.component_layout = r.u8();
       block.meta.params = params;
+    } else if (compression::is_lossy_codec(block.meta.codec) &&
+               block.meta.layout == compression::PayloadLayout::kAoS) {
+      block.meta.params = compression::InterleavedParams{r.f64()};
     } else if (block.meta.layout == compression::PayloadLayout::kPlanar) {
       compression::PlanarParams params;
       params.codec = block.meta.codec;

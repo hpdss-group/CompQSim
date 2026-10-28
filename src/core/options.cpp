@@ -74,6 +74,12 @@ void Options::validate() const {
   if (fidelity_proposal != FidelityProposal::kPlaneRms &&
       fidelity_proposal != FidelityProposal::kAbsolute)
     throw_invalid("unknown fidelity proposal");
+  if (fidelity_layout != FidelityLayout::kPlanar &&
+      fidelity_layout != FidelityLayout::kInterleaved)
+    throw_invalid("unknown fidelity layout");
+  if (fidelity_layout == FidelityLayout::kInterleaved &&
+      (error_control != ErrorControl::kFidelity || codec == "raw"))
+    throw_invalid("interleaved fidelity layout requires a lossy codec with fidelity control");
   if (fidelity_proposal == FidelityProposal::kAbsolute) {
     if (error_control != ErrorControl::kFidelity || codec == "raw")
       throw_invalid("absolute fidelity proposals require a lossy codec with fidelity control");

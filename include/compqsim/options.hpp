@@ -40,8 +40,11 @@ enum class ErrorControl { kAbsolute, kRms, kFidelity };
 // Experimental proposal searches; all retain the same fidelity acceptance rule.
 enum class FidelitySearch { kBaseline, kGentle, kFinalSearch, kCombined };
 enum class FidelityProposal { kPlaneRms, kAbsolute };
+// Layout of the stream passed to the codec under H control. The gate working
+// state remains AoS; interleaved RMS proposals use all 2N scalar components.
+enum class FidelityLayout { kPlanar, kInterleaved };
 // hipSZ ABS can preserve the original interleaved stream or use two planes.
-// RMS and fidelity always use the independently controlled planar path.
+// Fidelity has its own layout selection and always measures roundtrip quality.
 enum class HipSZLayout { kInterleaved, kPlanar };
 
 struct Options {
@@ -62,6 +65,7 @@ struct Options {
   // The initial factor 1.5 gives this bound; rejection/search scales it by f/1.5.
   // The factor is inherited across stages and reset after exact fallback.
   FidelityProposal fidelity_proposal = FidelityProposal::kPlaneRms;
+  FidelityLayout fidelity_layout = FidelityLayout::kPlanar;
   double fidelity_abs_error_bound = 0.0;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;

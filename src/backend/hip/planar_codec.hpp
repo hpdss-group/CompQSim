@@ -1,4 +1,5 @@
-// FP32 AoS <-> independent component packets. All operations complete on return.
+// FP32 AoS <-> component packets or one interleaved native stream.
+// All operations complete on return, including the measured round trip.
 #pragma once
 
 #include <array>
@@ -17,6 +18,7 @@ namespace compqsim::backend::hip {
 struct PlanarEncodeStats {
   unsigned native_compress_calls = 0;
   unsigned native_planes = 0;
+  unsigned native_streams = 0;  // Retained interleaved streams; not component planes.
   unsigned raw_planes = 0;
   unsigned zero_planes = 0;
   bool raw_fallback = false;
@@ -25,6 +27,7 @@ struct PlanarEncodeStats {
   double validation_ms = 0.0;
   double split_join_ms = 0.0;
   std::array<double, 2> plane_rms{};
+  double joint_scalar_rms = 0.0;
   std::array<double, 2> effective_bounds{};
   std::array<double, 2> max_abs_error{};
 };
@@ -43,7 +46,8 @@ class PlanarCodec {
   // codec: raw / pfpl / pfpl_raw / pfpl_xor / pcodec / hipsz. A context is bound to
   // the current device and fixed N. Serialize use of each instance; native
   // PFPL calls across all instances use a shared mutex for their device.
-  PlanarCodec(const std::string& codec, std::size_t amplitude_count, hipStream_t stream);
+  PlanarCodec(const std::string& codec, std::size_t amplitude_count, hipStream_t stream,
+              compression::PayloadLayout layout = compression::PayloadLayout::kPlanar);
   ~PlanarCodec();
   PlanarCodec(const PlanarCodec&) = delete;
   PlanarCodec& operator=(const PlanarCodec&) = delete;
@@ -51,13 +55,16 @@ class PlanarCodec {
   // Complete device allocation budget, including native scratch and all IO.
   // Pcodec's vendor hipCUB temporary-size query allocates/launches no work.
   static std::uint64_t estimate_device_bytes(const std::string& codec,
-                                            std::size_t amplitude_count);
+                                            std::size_t amplitude_count,
+                                            compression::PayloadLayout layout =
+                                                compression::PayloadLayout::kPlanar);
   std::uint64_t workspace_bytes() const noexcept;
   // Persistent pinned host readback only; excludes ordinary C++ control
   // objects and HIP runtime resources, which are not payload allocations.
   std::uint64_t host_workspace_bytes() const noexcept;
 
-  // relative: each plane's requested ABS bound is bound * original plane RMS.
+  // relative: planar uses each original plane RMS; interleaved uses the joint
+  // scalar RMS sqrt(sum(re²+im²)/(2N)) for its one 2N-value stream.
   // Otherwise bound is the common ABS bound. Zero requests encode exactly.
   // Input is never modified. Native API/device failures throw; unsupported
   // quantization, failed strict ABS verification, or packet growth use Raw.

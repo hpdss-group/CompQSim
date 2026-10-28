@@ -46,7 +46,15 @@ struct HipSZParams {
 };
 inline constexpr std::uint64_t kHipSZParamsBytes = 10;
 
-using CodecParams = std::variant<RawParams, HipSZParams, PlanarParams, ZeroParams>;
+// PFPL-family AoS packets also encode one stream of 2N FP32 scalars. The
+// codec identity is already in BlockMeta; only its effective ABS bound is extra.
+struct InterleavedParams {
+  double error_bound = 0.0;
+};
+inline constexpr std::uint64_t kInterleavedParamsBytes = 8;
+
+using CodecParams = std::variant<RawParams, HipSZParams, PlanarParams, ZeroParams,
+                                 InterleavedParams>;
 
 // 公共块描述:随块持久,解码仅凭块自身元数据,不依赖全局 Options。
 struct BlockMeta {

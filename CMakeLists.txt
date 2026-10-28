@@ -611,7 +611,7 @@ if(COMPQSIM_WITH_TESTS)
     endif()
     if(COMPQSIM_WITH_HIPPFPL AND COMPQSIM_WITH_HIPSZ AND COMPQSIM_WITH_MPI)
       add_executable(compqsim_compression_tests tests/dist/main.cpp tests/hip/compression_integration_tests.cpp
-                     tests/hip/compression_transaction_tests.cpp)
+                     tests/hip/compression_transaction_tests.cpp tests/hip/fidelity_aos_tests.cpp)
       target_link_libraries(compqsim_compression_tests PRIVATE compqsim_hip compqsim_dist Catch2::Catch2 compqsim_build_config)
       target_include_directories(compqsim_compression_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       foreach(np 1 2 4)

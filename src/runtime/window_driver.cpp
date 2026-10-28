@@ -759,6 +759,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         if (const auto* planes = std::get_if<compression::PlanarParams>(&block.meta.params))
           for (const auto& plane : planes->planes)
             local_max_bound = std::max(local_max_bound, plane.error_bound);
+        if (const auto* stream = std::get_if<compression::HipSZParams>(&block.meta.params))
+          local_max_bound = std::max(local_max_bound, stream->error_bound);
+        if (const auto* stream = std::get_if<compression::InterleavedParams>(&block.meta.params))
+          local_max_bound = std::max(local_max_bound, stream->error_bound);
       });
       std::uint64_t counts[3] = {local_bytes, stats.native_compress_calls - native_before,
                                   stats.native_planes - native_planes_before};

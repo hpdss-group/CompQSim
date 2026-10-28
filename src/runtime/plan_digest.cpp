@@ -66,6 +66,8 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   h.f64(options.fidelity_target);
   h.u32(static_cast<std::uint32_t>(options.fidelity_search));
   h.u32(static_cast<std::uint32_t>(options.fidelity_proposal));
+  // Preserve the established planar fingerprint; distinguish the opt-in stream.
+  if (options.fidelity_layout == FidelityLayout::kInterleaved) h.u32(0xA05F0001);
   h.f64(options.fidelity_abs_error_bound);
 
   return h.state;

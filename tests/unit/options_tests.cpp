@@ -23,6 +23,7 @@ TEST_CASE("options defaults are valid", "[options]") {
   REQUIRE(options.fidelity_target == 0.999);
   REQUIRE(options.fidelity_search == compqsim::FidelitySearch::kBaseline);
   REQUIRE(options.fidelity_proposal == compqsim::FidelityProposal::kPlaneRms);
+  REQUIRE(options.fidelity_layout == compqsim::FidelityLayout::kPlanar);
   REQUIRE(options.fidelity_abs_error_bound == 0.0);
   REQUIRE(options.abs_error_bound == 0.0);
   REQUIRE_NOTHROW(options.validate());
@@ -224,4 +225,28 @@ TEST_CASE("hipSZ layout selection preserves both ABS paths", "[options][hipsz-la
   CHECK_NOTHROW(options.validate());
   options.hipsz_layout = static_cast<compqsim::HipSZLayout>(99);
   CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+}
+
+TEST_CASE("interleaved fidelity layout requires a lossy H configuration", "[options][fidelity-aos]") {
+  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec"}) {
+    Options options;
+    options.codec = codec;
+    options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+    CHECK_NOTHROW(options.validate());
+    options.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
+    options.fidelity_abs_error_bound = 1e-6;
+    CHECK_NOTHROW(options.validate());
+  }
+  Options invalid;
+  invalid.fidelity_layout = static_cast<compqsim::FidelityLayout>(99);
+  CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
+  invalid.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+  invalid.codec = "raw";
+  CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
+  invalid.codec = "pfpl_raw";
+  invalid.error_control = compqsim::ErrorControl::kRms;
+  CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
+  invalid.error_control = compqsim::ErrorControl::kAbsolute;
+  invalid.abs_error_bound = 1e-6;
+  CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
 }

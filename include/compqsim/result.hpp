@@ -25,6 +25,8 @@ struct CompressionTrialStats {
   std::size_t stage = 0;
   unsigned attempt = 0;
   bool accepted = false;
+  bool feasible = false;  // Passed the unchanged controller; may not be selected.
+  unsigned search_probe = 0;  // 0 = ordinary attempt; 1..2 = final-stage search.
   bool exact = false;
   double tau = 0.0;
   double factor = 0.0;

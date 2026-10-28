@@ -209,10 +209,11 @@ double TrialProposal::native_tolerance(double component_norm_squared,
 }
 
 ErrorController::ErrorController(ControlMode mode, double rms_tolerance,
-                                 double fidelity_target, std::size_t stage_count)
+                                 double fidelity_target, std::size_t stage_count,
+                                 bool gentle_rejection)
     : mode_(mode), rms_tolerance_(rms_tolerance),
       loss_(kMargin * (1.0 - fidelity_target)), angle_cap_(0.0),
-      stage_count_(stage_count) {
+      stage_count_(stage_count), gentle_rejection_(gentle_rejection) {
   if ((mode != ControlMode::kExact && mode != ControlMode::kRms &&
        mode != ControlMode::kFidelityModel) ||
       !std::isfinite(rms_tolerance) || rms_tolerance < 0.0 ||
@@ -303,7 +304,8 @@ double ErrorController::model_scale(const StageQuality& candidate) const {
       hi = mid;
     }
   }
-  return std::clamp(0.8 * lo, 0.0625, 0.5);
+  return gentle_rejection_ ? std::clamp(0.9 * lo, 0.0625, 0.9)
+                           : std::clamp(0.8 * lo, 0.0625, 0.5);
 }
 
 void ErrorController::reject(const StageQuality& candidate) {
@@ -316,6 +318,20 @@ void ErrorController::reject(const StageQuality& candidate) {
   }
   factor_ *= mode_ == ControlMode::kFidelityModel ? model_scale(candidate) : 0.5;
   ++attempt_;
+}
+
+void ErrorController::set_trial_factor(double factor) {
+  if (mode_ != ControlMode::kFidelityModel || complete()) {
+    throw std::logic_error("compqsim: trial exploration requires a live H stage");
+  }
+  const auto current = proposal();
+  if (current.exact) {
+    throw std::logic_error("compqsim: cannot explore an exact compression proposal");
+  }
+  if (!(factor > 0.0) || !std::isfinite(factor) || !(current.tau * factor > 0.0)) {
+    throw std::invalid_argument("compqsim: trial factor must produce a positive finite scale");
+  }
+  factor_ = factor;
 }
 
 void ErrorController::commit(const StageQuality& candidate) {

@@ -550,7 +550,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   compression::ErrorController controller(
       options.error_control == ErrorControl::kRms ? compression::ControlMode::kRms
           : compression::ControlMode::kFidelityModel,
-      options.rms_tolerance, options.fidelity_target, plan.stages.size());
+      options.rms_tolerance, options.fidelity_target, plan.stages.size(),
+      options.fidelity_search == FidelitySearch::kGentle ||
+          options.fidelity_search == FidelitySearch::kCombined);
 
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const Stage& stage = plan.stages[si];
@@ -563,6 +565,20 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
     bool accepted_stage = false;
     double accepted_max_bound = 0.0;
+    // Search only the final stage: earlier states and the ordinary first
+    // accepted candidate remain intact. Explicit memory budgets conservatively
+    // disable the optional third coexisting state in this experimental path.
+    const bool search_final = controlled && si + 1 == plan.stages.size() &&
+        (options.fidelity_search == FidelitySearch::kFinalSearch ||
+         options.fidelity_search == FidelitySearch::kCombined) &&
+        options.host_memory_budget_mb == 0 && options.device_memory_budget_mb == 0 &&
+        options.window_host_budget_mb == 0;
+    std::unique_ptr<CompressedState> best;
+    compression::StageQuality best_quality;
+    double best_factor = 0.0, best_bound = 0.0, base_factor = 0.0;
+    std::uint64_t best_bytes = 0;
+    std::size_t best_trial = 0;
+    unsigned search_probe = 0;
     while (!accepted_stage) {
     const auto attempt_start = std::chrono::steady_clock::now();
     compression::TrialProposal proposal;
@@ -724,7 +740,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const bool accepted = root_decision(controller.accepts(quality), me);
       CompressionTrialStats trial;
       trial.stage = si; trial.attempt = proposal.attempt;
-      trial.accepted = accepted; trial.exact = proposal.exact;
+      trial.feasible = accepted; trial.exact = proposal.exact;
+      trial.search_probe = search_probe;
       trial.tau = proposal.tau; trial.factor = proposal.factor;
       trial.relative_l2 = quality.relative_l2;
       trial.angle = quality.alpha; trial.log_norm = quality.log_norm;
@@ -748,7 +765,48 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           local_max_bound};
       communication::allreduce_max_f64_span(times, 4);
       trial.wall_ms = times[0]; trial.compression_ms = times[1]; trial.validation_ms = times[2];
-      if (accepted) {
+      const bool searching = search_final && !proposal.exact &&
+          (best || (accepted && trial.stored_bytes >= .005 * trial.raw_bytes));
+      bool continue_search = false;
+      if (searching) {
+        // Feasibility and packet selection are separate. Never debit the ledger
+        // for an unselected probe, and never replay from a lossy candidate.
+        trial.certificate_lower = std::exp(controller.used_log_norm() + quality.log_norm) *
+            std::pow(std::cos(controller.used_angle() + quality.alpha), 2);
+        trial.certificate_upper = std::exp(controller.used_log_norm() + quality.log_norm);
+        if (accepted && (!best || trial.stored_bytes < best_bytes)) {
+          if (!best) base_factor = proposal.factor;
+          best = std::move(candidate);
+          best_quality = quality;
+          best_factor = proposal.factor;
+          best_bound = times[3];
+          best_bytes = trial.stored_bytes;
+          best_trial = stats.compression_trials.size();
+        }
+        stats.compression_trials.push_back(trial);
+        const double next_factor = base_factor *
+            (search_probe == 0 ? 2.0 : (accepted ? 3.0 : 1.5));
+        continue_search = root_decision(search_probe < 2 &&
+            best_bytes >= .005 * trial.raw_bytes && std::isfinite(next_factor) &&
+            next_factor > 0.0, me);
+        if (continue_search) {
+          ++search_probe;
+          controller.set_trial_factor(next_factor);
+          stats.groups = logical_groups_before;
+        } else {
+          controller.set_trial_factor(best_factor);
+          // Commit exactly one already-validated candidate, possibly an earlier
+          // record. Preserve chronological probe records for auditability.
+          std::swap(state, *best);
+          current = std::move(next_distribution);
+          controller.commit(best_quality);
+          communication::session_barrier();
+          stats.compression_trials[best_trial].accepted = true;
+          accepted_stage = true;
+          accepted_max_bound = best_bound;
+          best.reset();
+        }
+      } else if (accepted) {
         // All native, persist and exchange work is drained. Old source survives
         // the common commit fence and is destroyed only after every rank swaps.
         std::swap(state, *candidate);
@@ -757,17 +815,20 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         communication::session_barrier();
         accepted_stage = true;
         accepted_max_bound = times[3];
+        trial.accepted = true;
       } else {
         stats.groups = logical_groups_before;
         controller.reject(quality);  // Exact failure is terminal, preserving the ledger.
       }
-      trial.certificate_lower = std::exp(controller.used_log_norm()) *
-                                std::pow(std::cos(controller.used_angle()), 2);
-      trial.certificate_upper = std::exp(controller.used_log_norm());
-      stats.compression_trials.push_back(trial);
+      if (!searching) {
+        trial.certificate_lower = std::exp(controller.used_log_norm()) *
+                                  std::pow(std::cos(controller.used_angle()), 2);
+        trial.certificate_upper = std::exp(controller.used_log_norm());
+        stats.compression_trials.push_back(trial);
+      }
       verify_shared_controller(controller, me);
       candidate.reset();
-      if (!accepted) manager.reclaim_idle(true);
+      if (!accepted || continue_search) manager.reclaim_idle(true);
     } else {
       current = std::move(next_distribution);
       accepted_stage = true;

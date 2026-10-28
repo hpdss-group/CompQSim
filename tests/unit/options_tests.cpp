@@ -21,6 +21,7 @@ TEST_CASE("options defaults are valid", "[options]") {
   REQUIRE(options.codec == "pfpl_raw");
   REQUIRE(options.error_control == compqsim::ErrorControl::kFidelity);
   REQUIRE(options.fidelity_target == 0.999);
+  REQUIRE(options.fidelity_search == compqsim::FidelitySearch::kBaseline);
   REQUIRE(options.abs_error_bound == 0.0);
   REQUIRE_NOTHROW(options.validate());
 }
@@ -148,4 +149,27 @@ TEST_CASE("all lossy codecs expose independent ABS RMS and fidelity controls", "
   Options impossible;
   impossible.fidelity_target = 1.001;
   CHECK_THROWS_AS(impossible.validate(), std::invalid_argument);
+}
+
+TEST_CASE("fidelity search requires a known policy and lossy fidelity control", "[options][fidelity-search]") {
+  for (const auto policy : {compqsim::FidelitySearch::kGentle,
+                            compqsim::FidelitySearch::kFinalSearch,
+                            compqsim::FidelitySearch::kCombined}) {
+    Options options;
+    options.fidelity_search = policy;
+    CHECK_NOTHROW(options.validate());
+    Options raw = options;
+    raw.codec = "raw";
+    CHECK_THROWS_AS(raw.validate(), std::invalid_argument);
+    Options rms = options;
+    rms.error_control = compqsim::ErrorControl::kRms;
+    CHECK_THROWS_AS(rms.validate(), std::invalid_argument);
+    Options absolute = options;
+    absolute.error_control = compqsim::ErrorControl::kAbsolute;
+    absolute.abs_error_bound = 1e-6;
+    CHECK_THROWS_AS(absolute.validate(), std::invalid_argument);
+  }
+  Options unknown;
+  unknown.fidelity_search = static_cast<compqsim::FidelitySearch>(99);
+  CHECK_THROWS_AS(unknown.validate(), std::invalid_argument);
 }

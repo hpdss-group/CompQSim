@@ -71,6 +71,13 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
     Options tighter = fidelity;
     tighter.fidelity_target = 0.9999;
     CHECK(fingerprint_of(circuit, tighter) != h);
+    for (const auto policy : {compqsim::FidelitySearch::kGentle,
+                              compqsim::FidelitySearch::kFinalSearch,
+                              compqsim::FidelitySearch::kCombined}) {
+      Options searched = fidelity;
+      searched.fidelity_search = policy;
+      CHECK(fingerprint_of(circuit, searched) != h);
+    }
     Options rms = fidelity;
     rms.error_control = compqsim::ErrorControl::kRms;
     const auto r = fingerprint_of(circuit, rms);

@@ -1,9 +1,11 @@
 // End-to-end production stages against an independent FP64 gate interpreter.
 #include <catch2/catch_test_macros.hpp>
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -190,4 +192,110 @@ TEST_CASE("repeated controlled runs and retained query results own separate sets
     CHECK(next.amplitudes({0, 1, 8, 15}) == old_values);
     CHECK(first.amplitudes({0, 1, 8, 15}) == old_values);
   }
+}
+
+TEST_CASE("final fidelity search preserves earlier stages and publishes the smallest feasible packet",
+          "[integration][fidelity-search]") {
+  using namespace compqsim;
+  const auto circuit = workload(3);
+  const auto reference = test::reference_statevector(circuit);
+  std::vector<std::uint64_t> indices(reference.size());
+  std::iota(indices.begin(), indices.end(), std::uint64_t{0});
+  Options options;
+  options.block_qubits = 12; options.group_qubits = 13;
+  const auto planned = plan(circuit, options);
+  REQUIRE(planned.stages.size() >= 2);
+  auto baseline = simulate(circuit, options);
+  const auto baseline_storage = baseline.storage_summary();
+  const auto baseline_values = baseline.amplitudes(indices);
+  CHECK(quality(baseline_values, reference).h >= options.fidelity_target);
+
+  options.fidelity_search = FidelitySearch::kFinalSearch;
+  auto searched = simulate(circuit, options);
+  const auto storage = searched.storage_summary();
+  CHECK(quality(searched.amplitudes(indices), reference).h >= options.fidelity_target);
+  CHECK(storage.serialized_state_bytes <= baseline_storage.serialized_state_bytes);
+  const auto& ordinary = baseline.stats().compression_trials;
+  const auto& trials = searched.stats().compression_trials;
+  REQUIRE_FALSE(ordinary.empty());
+  REQUIRE_FALSE(trials.empty());
+  const auto last_stage = planned.stages.size() - 1;
+  std::vector<unsigned> selected(planned.stages.size(), 0);
+  std::uint64_t smallest = std::numeric_limits<std::uint64_t>::max();
+  unsigned probes = 0;
+  std::size_t selected_final = trials.size();
+  for (std::size_t i = 0; i < trials.size(); ++i) {
+    const auto& trial = trials[i];
+    INFO("trial=" << i << " stage=" << trial.stage << " probe=" << trial.search_probe
+         << " feasible=" << trial.feasible << " selected=" << trial.accepted
+         << " bytes=" << trial.stored_bytes);
+    REQUIRE(trial.stage < selected.size());
+    if (trial.accepted) {
+      CHECK(trial.feasible);
+      ++selected[trial.stage];
+      CHECK(trial.certificate_lower >= options.fidelity_target);
+      CHECK(trial.certificate_upper <= 2.0 - options.fidelity_target);
+      if (trial.stage == last_stage) selected_final = i;
+    }
+    if (trial.search_probe != 0) {
+      CHECK(trial.stage == last_stage);
+      ++probes;
+    }
+    if (trial.stage == last_stage && trial.feasible)
+      smallest = std::min(smallest, trial.stored_bytes);
+    if (trial.stage < last_stage) {
+      REQUIRE(i < ordinary.size());
+      const auto& old = ordinary[i];
+      CHECK(trial.stage == old.stage);
+      CHECK(trial.attempt == old.attempt);
+      CHECK(trial.accepted == old.accepted);
+      CHECK(trial.factor == old.factor);
+      CHECK(trial.tau == old.tau);
+      CHECK(trial.stored_bytes == old.stored_bytes);
+      CHECK(trial.angle == old.angle);
+      CHECK(trial.log_norm == old.log_norm);
+    }
+  }
+  for (const auto count : selected) CHECK(count == 1);
+  REQUIRE(probes > 0);  // A no-op policy must not satisfy this regression.
+  CHECK(probes <= 2);
+  REQUIRE(selected_final < trials.size());
+  CHECK(storage.serialized_state_bytes == smallest);
+  CHECK(storage.serialized_state_bytes == trials[selected_final].stored_bytes);
+  // This fixture must exercise retaining an earlier candidate after a later
+  // rejected or larger probe, rather than merely committing the last trial.
+  REQUIRE(selected_final + 1 < trials.size());
+  CHECK_FALSE(trials.back().accepted);
+  CHECK((!trials.back().feasible || trials.back().stored_bytes >= smallest));
+  CHECK(searched.stats().encode_round_error_bounds.size() == planned.stages.size() + 1);
+  CHECK(baseline.amplitudes(indices) == baseline_values);
+}
+
+TEST_CASE("an explicit window budget skips optional final fidelity probes",
+          "[integration][fidelity-search]") {
+  using namespace compqsim;
+  const auto circuit = workload(3);
+  Options options;
+  options.block_qubits = 12; options.group_qubits = 13;
+  options.window_host_budget_mb = 64;  // Ample for this 128 KiB state.
+  auto baseline = simulate(circuit, options);
+  options.fidelity_search = FidelitySearch::kFinalSearch;
+  auto searched = simulate(circuit, options);
+  const auto& original = baseline.stats().compression_trials;
+  const auto& trials = searched.stats().compression_trials;
+  REQUIRE(trials.size() == original.size());
+  for (std::size_t i = 0; i < trials.size(); ++i) {
+    CHECK(trials[i].search_probe == 0);
+    CHECK(trials[i].accepted == original[i].accepted);
+    CHECK(trials[i].factor == original[i].factor);
+    CHECK(trials[i].stored_bytes == original[i].stored_bytes);
+  }
+  CHECK(searched.storage_summary().serialized_state_bytes ==
+        baseline.storage_summary().serialized_state_bytes);
+  const auto reference = test::reference_statevector(circuit);
+  std::vector<std::uint64_t> indices(reference.size());
+  std::iota(indices.begin(), indices.end(), std::uint64_t{0});
+  const auto values = searched.amplitudes(indices);
+  CHECK(values == baseline.amplitudes(indices));
+  CHECK(quality(values, reference).h >= options.fidelity_target);
 }

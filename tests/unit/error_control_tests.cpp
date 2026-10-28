@@ -218,6 +218,94 @@ TEST_CASE("six lossy failures fall back to exact without erasing earlier ledger"
   CHECK(controller.used_log_norm() == log_norm);
 }
 
+TEST_CASE("gentle H rejection retains a wider candidate under the same acceptance bound",
+          "[compression][control]") {
+  ec::ErrorController baseline(ec::ControlMode::kFidelityModel, 1e-3, .999, 1);
+  ec::ErrorController gentle(ec::ControlMode::kFidelityModel, 1e-3, .999, 1, true);
+  const auto bad = scale_quality(1.0006);
+  REQUIRE_FALSE(baseline.accepts(bad));
+  REQUIRE_FALSE(gentle.accepts(bad));
+  baseline.reject(bad);
+  gentle.reject(bad);
+  // Independent scalar boundary: (1 + .0006*s)^2 <= 1 + .00099.
+  const double boundary = (std::sqrt(1.00099) - 1.0) / .0006;
+  const double baseline_scale = baseline.proposal().factor / 1.5;
+  const double gentle_scale = gentle.proposal().factor / 1.5;
+  CHECK(baseline_scale == .5);
+  CHECK(std::abs(gentle_scale - .9 * boundary) < 3e-10);
+  CHECK(gentle_scale > baseline_scale);
+  const auto candidate = scale_quality(1.0 + .0006 * gentle_scale);
+  CHECK(baseline.accepts(candidate));
+  CHECK(gentle.accepts(candidate));
+  CHECK_FALSE(gentle.accepts(bad));  // A wider proposal never relaxes acceptance.
+  CHECK(gentle.used_angle() == 0.0);
+  CHECK(gentle.used_log_norm() == 0.0);
+  CHECK(gentle.completed_stages() == 0);
+
+  ec::ErrorController low(ec::ControlMode::kFidelityModel, 1e-3, .999, 1, true);
+  low.reject(scale_quality(2.0));
+  CHECK(low.proposal().factor == 1.5 * .0625);
+  for (unsigned i = 1; i < 6; ++i) low.reject(scale_quality(2.0));
+  CHECK(low.proposal().exact);
+  CHECK(low.proposal().attempt == 6);
+
+  ec::ErrorController rms(ec::ControlMode::kRms, 1e-3, .999, 1, true);
+  rms.reject(scale_quality(1.01));
+  CHECK(rms.proposal().factor == .5);
+}
+
+TEST_CASE("H factor exploration preserves the ledger and rejection count",
+          "[compression][control]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2);
+  controller.commit(rotation_quality(.01, 1.0001));
+  const auto bad = scale_quality(1.002);
+  REQUIRE_FALSE(controller.accepts(bad));
+  controller.reject(bad);
+  const auto before = controller.proposal();
+  const double angle = controller.used_angle(), norm = controller.used_log_norm();
+  controller.set_trial_factor(before.factor * 1.25);
+  const auto after = controller.proposal();
+  CHECK(after.factor == before.factor * 1.25);
+  CHECK(after.stage == before.stage);
+  CHECK(after.attempt == before.attempt);
+  CHECK(after.tau == before.tau);
+  CHECK(after.delta == before.delta);
+  CHECK_FALSE(after.exact);
+  CHECK(controller.completed_stages() == 1);
+  CHECK(controller.used_angle() == angle);
+  CHECK(controller.used_log_norm() == norm);
+  CHECK_FALSE(controller.accepts(bad));
+  CHECK_THROWS_AS(controller.commit(bad), std::invalid_argument);
+  controller.commit(scale_quality(1.0));
+  CHECK(controller.complete());
+  CHECK(controller.used_angle() == angle);
+  CHECK(controller.used_log_norm() == norm);
+  CHECK_THROWS_AS(controller.set_trial_factor(1.5), std::logic_error);
+}
+
+TEST_CASE("H factor exploration rejects invalid factors and exact proposals",
+          "[compression][control]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 1);
+  for (const double factor : {0.0, -1.0, std::numeric_limits<double>::infinity(),
+                              std::numeric_limits<double>::quiet_NaN(),
+                              std::numeric_limits<double>::denorm_min()}) {
+    CHECK_THROWS_AS(controller.set_trial_factor(factor), std::invalid_argument);
+    CHECK(controller.proposal().factor == 1.5);
+    CHECK(controller.proposal().attempt == 0);
+    CHECK(controller.completed_stages() == 0);
+  }
+  for (const auto mode : {ec::ControlMode::kExact, ec::ControlMode::kRms}) {
+    ec::ErrorController other(mode, 1e-3, .999, 1);
+    CHECK_THROWS_AS(other.set_trial_factor(2.0), std::logic_error);
+  }
+  ec::ErrorController no_loss(ec::ControlMode::kFidelityModel, 1e-3, 1.0, 1);
+  CHECK_THROWS_AS(no_loss.set_trial_factor(2.0), std::logic_error);
+  for (unsigned i = 0; i < 6; ++i) controller.reject(scale_quality(2.0));
+  CHECK_THROWS_AS(controller.set_trial_factor(2.0), std::logic_error);
+  CHECK(controller.proposal().exact);
+  CHECK(controller.proposal().attempt == 6);
+}
+
 TEST_CASE("signed norm changes can cancel without resetting the ledger",
           "[compression][control]") {
   ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, 0.999, 2);

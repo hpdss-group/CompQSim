@@ -61,6 +61,14 @@ void Options::validate() const {
     throw_invalid("Options::rms_tolerance must be positive and finite");
   if (!(fidelity_target > 0.0 && fidelity_target <= 1.0))
     throw_invalid("Options::fidelity_target must be in (0,1]");
+  if (fidelity_search != FidelitySearch::kBaseline &&
+      fidelity_search != FidelitySearch::kGentle &&
+      fidelity_search != FidelitySearch::kFinalSearch &&
+      fidelity_search != FidelitySearch::kCombined)
+    throw_invalid("unknown fidelity search");
+  if (fidelity_search != FidelitySearch::kBaseline &&
+      (error_control != ErrorControl::kFidelity || codec == "raw"))
+    throw_invalid("fidelity search requires a lossy codec with fidelity control");
   if (device_memory_budget_mb > kMaxBudgetMb || host_memory_budget_mb > kMaxBudgetMb ||
       window_host_budget_mb > kMaxBudgetMb) {
     throw_invalid("Options memory budget too large to represent in bytes");

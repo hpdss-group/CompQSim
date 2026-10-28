@@ -70,13 +70,17 @@ struct TrialProposal {
 class ErrorController {
  public:
   ErrorController(ControlMode mode, double rms_tolerance,
-                  double fidelity_target, std::size_t stage_count);
+                  double fidelity_target, std::size_t stage_count,
+                  bool gentle_rejection = false);
 
   TrialProposal proposal() const;
   bool accepts(const StageQuality& candidate) const;
   // A rejected candidate only changes the next proposal, never the ledger.
   // Exact failure is terminal. A new proposal still requires a real round trip.
   void reject(const StageQuality& candidate);
+  // Changes only a live lossy H proposal. The new factor is not an acceptance
+  // decision; candidates still require a real round trip and the same ledger.
+  void set_trial_factor(double factor);
   // Rechecks acceptance; the caller publishes the accepted transaction before
   // advancing this ledger. Failed/retried attempts are never committed here.
   void commit(const StageQuality& candidate);
@@ -95,6 +99,7 @@ class ErrorController {
   double loss_;
   double angle_cap_;
   std::size_t stage_count_;
+  bool gentle_rejection_;
   std::size_t completed_stages_ = 0;
   unsigned attempt_ = 0;
   double used_angle_ = 0.0;

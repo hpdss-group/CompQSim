@@ -35,6 +35,8 @@
 namespace compqsim {
 
 enum class ErrorControl { kAbsolute, kRms, kFidelity };
+// Experimental proposal searches; all retain the same fidelity acceptance rule.
+enum class FidelitySearch { kBaseline, kGentle, kFinalSearch, kCombined };
 
 struct Options {
   int device_id = -1;
@@ -45,6 +47,10 @@ struct Options {
   ErrorControl error_control = ErrorControl::kFidelity;
   double rms_tolerance = 1e-3;
   double fidelity_target = .999;
+  // Opt-in experiment: gentle rejection and/or at most two final-stage probes.
+  // Explicit host/device/window budgets disable the optional final-stage probes.
+  // The baseline acceptance certificate and H target are unchanged.
+  FidelitySearch fidelity_search = FidelitySearch::kBaseline;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;
   std::size_t aggregate_blocks = 8;

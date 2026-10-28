@@ -366,6 +366,7 @@ struct Args {
   compqsim::ErrorControl error_control = compqsim::ErrorControl::kFidelity;
   double rms_tolerance = 1e-3;
   double fidelity_target = 0.999;
+  compqsim::FidelitySearch fidelity_search = compqsim::FidelitySearch::kBaseline;
   std::size_t block_qubits = 0;  // 0 = 默认(min(n,16));dense 模式固定 n
   std::size_t group_qubits = 0;
   double epsilon = 0.0;
@@ -409,6 +410,7 @@ void print_usage() {
       "  --abs-error-bound <e>    ABS bound; --epsilon is a compatibility alias\n"
       "  --rms-tolerance <t>      RMS relative L2 target (default .001)\n"
       "  --fidelity-target <h>    cumulative H target (default .999)\n"
+      "  --fidelity-search <s>    baseline|gentle|final-search|combined (experimental)\n"
       "  ABS parameters select abs unless another explicit control conflicts.\n"
       "  --device <id>            device id (-1 = auto)\n"
       "  --device-budget-mb <m>   device memory budget (0 = default)\n"
@@ -487,6 +489,12 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
       if (!finite_number(value, args.rms_tolerance)) return fail("invalid number for " + flag);
     } else if (flag == "--fidelity-target") {
       if (!finite_number(value, args.fidelity_target)) return fail("invalid number for " + flag);
+    } else if (flag == "--fidelity-search") {
+      if (value == "baseline") args.fidelity_search = compqsim::FidelitySearch::kBaseline;
+      else if (value == "gentle") args.fidelity_search = compqsim::FidelitySearch::kGentle;
+      else if (value == "final-search") args.fidelity_search = compqsim::FidelitySearch::kFinalSearch;
+      else if (value == "combined") args.fidelity_search = compqsim::FidelitySearch::kCombined;
+      else return fail("unknown --fidelity-search '" + value + "'");
     } else if (flag == "--device") {
       args.device_id = static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
     } else if (flag == "--device-budget-mb") {
@@ -550,6 +558,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   controls.abs_error_bound = args.epsilon;
   controls.rms_tolerance = args.rms_tolerance;
   controls.fidelity_target = args.fidelity_target;
+  controls.fidelity_search = args.fidelity_search;
   try {
     controls.validate();
   } catch (const std::invalid_argument& e) {
@@ -989,12 +998,14 @@ std::string codec_work_json(const compqsim::RunStats& st) {
     f.u64("native_planes_attempted", st.native_planes);
     f.u64("attempted_groups", st.attempted_groups);
     f.u64("abs_rejections", st.abs_rejections);
-    std::uint64_t rejected = 0, exact = 0;
+    std::uint64_t rejected = 0, exact = 0, probes = 0;
     for (const auto& trial : st.compression_trials) {
-      rejected += !trial.accepted;
+      rejected += !trial.feasible;
+      probes += trial.search_probe != 0;
       exact += trial.accepted && trial.exact;
     }
     f.u64("rejected_trials", rejected);
+    f.u64("search_probes", probes);
     f.u64("accepted_exact_trials", exact);
     f.num("compress_ms", st.codec_compress_ms);
     f.num("validation_ms", st.codec_validation_ms);
@@ -1085,6 +1096,10 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.str("error_control", control_name(ctx.args.error_control));
     f.num("rms_tolerance", ctx.args.rms_tolerance);
     f.num("fidelity_target", ctx.args.fidelity_target);
+    const char* search = ctx.args.fidelity_search == compqsim::FidelitySearch::kGentle ? "gentle"
+        : ctx.args.fidelity_search == compqsim::FidelitySearch::kFinalSearch ? "final-search"
+        : ctx.args.fidelity_search == compqsim::FidelitySearch::kCombined ? "combined" : "baseline";
+    f.str("fidelity_search", search);
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
     f.u64("requested_block_qubits", ctx.args.block_qubits);
@@ -1208,6 +1223,8 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
             t.u64("stage", trial.stage);
             t.u64("attempt", trial.attempt);
             t.boolean("accepted", trial.accepted);
+            t.boolean("feasible", trial.feasible);
+            t.u64("search_probe", trial.search_probe);
             t.boolean("exact", trial.exact);
             t.num("tau", trial.tau);
             t.num("factor", trial.factor);
@@ -1522,6 +1539,7 @@ int main(int argc, char** argv) {
     options.abs_error_bound = args.epsilon;
     options.rms_tolerance = args.rms_tolerance;
     options.fidelity_target = args.fidelity_target;
+    options.fidelity_search = args.fidelity_search;
     options.device_id = args.device_id;
     options.device_memory_budget_mb = args.device_budget_mb;
     options.host_memory_budget_mb = args.host_budget_mb;

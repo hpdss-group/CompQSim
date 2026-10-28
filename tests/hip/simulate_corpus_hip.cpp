@@ -54,7 +54,11 @@ TEST_CASE("simulate_corpus_mqt_hip", "[corpus][mqt][simulate]") {
     // (与 executor_corpus_hip 的对照口径一致,结果查询恰乘一次)。
     circuit.global_phase = std::stod(meta.at("global_phase"));
 
-    const compqsim::Options options;  // 默认:raw、b=min(n,16)、g=min(n,22)
+    compqsim::Options options;  // 显式 Raw；默认 b=min(n,16)、g=min(n,22)
+
+    options.codec = "raw";
+
+    options.error_control = compqsim::ErrorControl::kAbsolute;
     auto result = compqsim::simulate(circuit, options);
 
     // 全索引批量查询(按块合并,每块只解码一次);global_phase 恰乘一次。

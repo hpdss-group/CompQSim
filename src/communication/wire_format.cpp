@@ -84,23 +84,32 @@ constexpr std::uint8_t kCodecRawCode = 0;
 constexpr std::uint8_t kCodecHipSZCode = 1;
 
 void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
+  compression::validate_block_meta(block.meta);
   put_u64(out, block.id);
   out.push_back(static_cast<std::byte>(codec_to_code(block.meta.codec)));
   put_u16(out, block.meta.format_version);
   put_u32(out, block.meta.amplitude_count);
   put_u32(out, block.meta.payload_len);
+  out.push_back(static_cast<std::byte>(block.meta.scalar_type));
+  out.push_back(static_cast<std::byte>(block.meta.layout));
   if (const auto* raw = std::get_if<compression::RawParams>(&block.meta.params)) {
     (void)raw;  // raw 无参数
-  } else if (const auto* hipsz = std::get_if<compression::HipSZParams>(&block.meta.params)) {
-    out.push_back(static_cast<std::byte>(hipsz->mode));
-    put_f64(out, hipsz->error_bound);
-    out.push_back(static_cast<std::byte>(hipsz->component_layout));
+  } else if (const auto* planar = std::get_if<compression::PlanarParams>(&block.meta.params)) {
+    for (const auto& plane : planar->planes) {
+      out.push_back(static_cast<std::byte>(plane.kind));
+      put_f64(out, plane.error_bound);
+      put_u32(out, plane.payload_len);
+    }
+  } else if (std::holds_alternative<compression::ZeroParams>(block.meta.params)) {
+    // Exact zero marker has no parameters or payload.
   } else {
     throw_wire("block codec \"" + block.meta.codec + "\" has no wire encoding");
   }
   // 载荷字节经 memory 层 Host 访问接口读取(校验租约有效性)。
-  const std::byte* payload = memory::block_payload_read(block);
-  out.insert(out.end(), payload, payload + block.meta.payload_len);
+  if (block.meta.payload_len) {
+    const std::byte* payload = memory::block_payload_read(block);
+    out.insert(out.end(), payload, payload + block.meta.payload_len);
+  }
 }
 
 }  // namespace
@@ -108,6 +117,11 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
 std::uint8_t codec_to_code(const std::string& codec) {
   if (codec == compression::kCodecRaw) return kCodecRawCode;
   if (codec == compression::kCodecHipSZ) return kCodecHipSZCode;
+  if (codec == compression::kCodecPFPL) return 2;
+  if (codec == compression::kCodecPFPLRaw) return 3;
+  if (codec == compression::kCodecPFPLXor) return 4;
+  if (codec == compression::kCodecPcodec) return 5;
+  if (codec == compression::kCodecZero) return 6;
   throw_wire("unknown codec \"" + codec + "\" has no registry code");
 }
 
@@ -117,17 +131,22 @@ std::string codec_from_code(std::uint8_t code) {
       return compression::kCodecRaw;
     case kCodecHipSZCode:
       return compression::kCodecHipSZ;
+    case 2: return compression::kCodecPFPL;
+    case 3: return compression::kCodecPFPLRaw;
+    case 4: return compression::kCodecPFPLXor;
+    case 5: return compression::kCodecPcodec;
+    case 6: return compression::kCodecZero;
     default:
       throw_wire("unknown codec code " + std::to_string(static_cast<int>(code)));
   }
 }
 
 std::size_t envelope_header_size(const compression::BlockMeta& meta) {
-  if (meta.codec == compression::kCodecRaw) {
+  if (meta.codec == compression::kCodecRaw || meta.codec == compression::kCodecZero) {
     return kEnvelopePrefixSize;
   }
-  if (meta.codec == compression::kCodecHipSZ) {
-    return kEnvelopePrefixSize + 10;  // mode u8 + error_bound f64 + layout u8
+  if (meta.layout == compression::PayloadLayout::kPlanar && compression::is_lossy_codec(meta.codec)) {
+    return kEnvelopePrefixSize + compression::kPlanarParamsBytes;
   }
   throw_wire("unknown codec \"" + meta.codec + "\"");
 }
@@ -141,7 +160,7 @@ std::uint64_t single_block_upper_bound(const std::string& codec,
       std::max(compression::max_encoded_bytes(codec, block_qubits), raw_bytes);
   // 信封参数部分按该 codec 的最大信封取(raw 信封更小,不影响上界)。
   const std::uint64_t envelope =
-      codec == compression::kCodecHipSZ ? kEnvelopePrefixSize + 10 : kEnvelopePrefixSize;
+      compression::is_lossy_codec(codec) ? kEnvelopePrefixSize + compression::kPlanarParamsBytes : kEnvelopePrefixSize;
   return kMessageHeaderSize + envelope + block_bound;
 }
 
@@ -186,45 +205,20 @@ std::vector<std::byte> encode_message(
 
 std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
                                                           std::size_t len) {
-  // 解析必需骨架(两构建一致):头部/信封字段必须读出以推进位置,count
-  // 是循环边界,payload_len 是定位下一块的唯一依据,未知 codec 码无法
-  // 确定信封参数段长度。magic/version/类型/payload_len 一致性/尾随字节
-  // 五项验证为契约检查:正式解码信任内部消息(协商长度与
-  // 自有编码器保证),Reader::need(保留的轻量守卫)仍防护一切越界读。
   Reader r{data, len};
-  if constexpr (kContractChecks) {
-    if (len < kMessageHeaderSize) {
-      throw_wire("message shorter than header (" + std::to_string(len) + " bytes)");
-    }
-  }
-  const std::uint32_t magic = r.u32();
-  const std::uint16_t version = r.u16();
-  const std::uint8_t type = r.u8();
-  const std::uint16_t count = r.u16();
-  const std::uint32_t payload_len = r.u32();
-  // FP64 v1 payloads must never be interpreted as FP32, including Release.
-  if (version != kWireVersion) {
-    throw_wire("unsupported wire version " + std::to_string(version));
-  }
-  if constexpr (kContractChecks) {
-    if (magic != kWireMagic) {
-      throw_wire("bad magic 0x" + std::to_string(magic));
-    }
-    if (type != static_cast<std::uint8_t>(MessageType::kBlockBatch) &&
-        type != static_cast<std::uint8_t>(MessageType::kBlockSingle)) {
-      throw_wire("unknown message type " + std::to_string(static_cast<int>(type)));
-    }
-    if (static_cast<std::uint64_t>(payload_len) + kMessageHeaderSize != len) {
-      throw_wire("payload_len " + std::to_string(payload_len) +
-                 " inconsistent with size " + std::to_string(len));
-    }
-  } else {
-    // 正式构建不验证,字段仅用于推进解析位置。
-    (void)magic;
-    (void)version;
-    (void)type;
-    (void)payload_len;
-  }
+  if (len < kMessageHeaderSize) throw_wire("message shorter than header");
+  const auto magic = r.u32();
+  const auto version = r.u16();
+  const auto type = r.u8();
+  const auto count = r.u16();
+  const auto payload_len = r.u32();
+  if (magic != kWireMagic) throw_wire("bad magic");
+  if (version != kWireVersion) throw_wire("unsupported wire version");
+  if (type != static_cast<std::uint8_t>(MessageType::kBlockBatch) &&
+      type != static_cast<std::uint8_t>(MessageType::kBlockSingle))
+    throw_wire("unknown message type");
+  if (std::uint64_t(payload_len) + kMessageHeaderSize != len)
+    throw_wire("payload_len inconsistent with message size");
   std::vector<compression::CompressedBlock> blocks;
   blocks.reserve(count);
   for (std::uint16_t i = 0; i < count; ++i) {
@@ -239,32 +233,37 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     }
     block.meta.amplitude_count = r.u32();
     block.meta.payload_len = r.u32();
+    block.meta.scalar_type = static_cast<compression::ScalarType>(r.u8());
+    block.meta.layout = static_cast<compression::PayloadLayout>(r.u8());
     if (block.meta.codec == compression::kCodecRaw) {
       block.meta.params = compression::RawParams{};
-    } else {
-      compression::HipSZParams params;
-      params.mode = r.u8();
-      params.error_bound = r.f64();
-      params.component_layout = r.u8();
+    } else if (block.meta.codec == compression::kCodecZero) {
+      block.meta.params = compression::ZeroParams{};
+    } else if (block.meta.layout == compression::PayloadLayout::kPlanar) {
+      compression::PlanarParams params;
+      params.codec = block.meta.codec;
+      for (auto& plane : params.planes) {
+        plane.kind = static_cast<compression::PlaneKind>(r.u8());
+        plane.error_bound = r.f64();
+        plane.payload_len = r.u32();
+      }
       block.meta.params = params;
+    } else {
+      throw_wire("unsupported payload layout");
     }
+    compression::validate_block_meta(block.meta);
     r.need(block.meta.payload_len);
     // 接收块 = 操作输入:按实际长度池分配(不因身份立即安装进任何块表;
     // 持久化发布由 Runtime 显式进行)。
-    block.payload = memory::MemoryManager::instance().allocate_payload(
-        block.meta.payload_len);
-    std::memcpy(memory::MemoryManager::instance().host_write(
-                    block.payload, block.meta.payload_len),
-                data + r.pos, block.meta.payload_len);
+    if (block.meta.payload_len) {
+      block.payload = memory::MemoryManager::instance().allocate_payload(block.meta.payload_len);
+      std::memcpy(memory::MemoryManager::instance().host_write(block.payload, block.meta.payload_len),
+                  data + r.pos, block.meta.payload_len);
+    }
     r.pos += block.meta.payload_len;
     blocks.push_back(std::move(block));
   }
-  if constexpr (kContractChecks) {
-    if (r.remaining() != 0) {
-      throw_wire("trailing bytes after last envelope (" + std::to_string(r.remaining()) +
-                 ")");
-    }
-  }
+  if (r.remaining() != 0) throw_wire("trailing bytes after last envelope");
   return blocks;
 }
 

@@ -105,6 +105,12 @@ bool GroupOperation::advance_pipeline() {
     block.meta = encoded.meta;
     const bool prefer_device =
         !device_outputs_.empty() && device_outputs_[static_cast<std::size_t>(encode_cursor_)];
+    if (encoded.length == 0) {
+      context_->persist(encoded, nullptr, 0);
+      outputs_.push_back(std::move(block));
+      ++encode_cursor_;
+      continue;
+    }
     if (prefer_device) {
       block.payload = manager.try_allocate_device(encoded.length, options_->device_id,
                                                   options_->device_memory_budget_mb);

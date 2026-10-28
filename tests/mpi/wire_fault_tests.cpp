@@ -64,13 +64,12 @@ int main(int argc, char** argv) {
   const cf::CompressedBlock sample = sample_block(7);
   const std::vector<std::byte> good =
       comm::encode_message(comm::MessageType::kBlockBatch, {&sample});
-  if (good.size() != 13 + 19 + 64) {
+  if (good.size() != 13 + 21 + 64) {
     std::fprintf(stderr, "[rank %d] fault: unexpected sample size %zu\n", info.rank,
                  good.size());
     ok = false;
   }
 
-#if COMPQSIM_CONTRACT_CHECKS
   {
     // 真实传输后损坏:rank0 改坏 payload_len 再发送;rank1 接收并解码,
     // 必须抛错(描述协商长度的契约由 Get_count 防御另行覆盖)。
@@ -86,15 +85,7 @@ int main(int argc, char** argv) {
       ok = expect_decode_throw(recv, "inconsistent", info.rank) && ok;
     }
   }
-#else
-  // 非契约构建:头部一致性检查未编译,本可执行无可执行增量 —— 明确报
-  // NOT_RUN 而非假绿(契约场景由 Debug 构建的 ctest 注册承载)。
-  if (info.rank == 0) {
-    std::printf("wire fault tests: NOT_RUN (contract checks off; see debug build)\n");
-  }
-  compqsim::finalize_execution_session();
-  return 0;
-#endif
+
 
   const bool all_ok = comm::allreduce_and(ok);
   if (info.rank == 0) {

@@ -26,7 +26,9 @@ using C = std::complex<double>;
 
 TEST_CASE("public simulate runs bell end to end", "[simulate][public]") {
   const Circuit circuit = CircuitBuilder(2).h(0).cnot(0, 1).build();
-  const Options options;  // 默认:raw、b=min(n,16)、g=min(n,22)
+  Options options;  // 显式 Raw；默认 b=min(n,16)、g=min(n,22)
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   auto result = compqsim::simulate(circuit, options);
 
   const double inv_sqrt2 = std::sqrt(0.5);
@@ -67,7 +69,9 @@ TEST_CASE("public simulate runs identity-only circuits with barriers", "[simulat
   // 端到端保持 |0..0> 而非报错(自 unit/simulate_tests 迁入 —— 该用例
   // 调用真实 simulate,属 E2E 而非 unit;CPU-only 构建的 stub 负例留在原处)。
   const Circuit circuit = CircuitBuilder(2).id(0).barrier({0, 1}).id(1).build();
-  const Options options;
+  Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   auto result = compqsim::simulate(circuit, options);
 
   REQUIRE(result.num_qubits() == 2);
@@ -79,7 +83,9 @@ TEST_CASE("public simulate runs identity-only circuits with barriers", "[simulat
 TEST_CASE("public simulate applies global phase exactly once", "[simulate][public]") {
   Circuit circuit = CircuitBuilder(2).h(0).build();
   circuit.global_phase = 0.5;  // 程序化设置;QASM 无法表达
-  const Options options;
+  Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   auto result = compqsim::simulate(circuit, options);
 
   const C phase = std::polar(1.0, 0.5);
@@ -95,7 +101,9 @@ TEST_CASE("public simulate applies global phase exactly once", "[simulate][publi
 
 TEST_CASE("public simulate z expectation on a product state", "[simulate][public]") {
   const Circuit circuit = CircuitBuilder(3).x(0).x(2).build();
-  const Options options;
+  Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   auto result = compqsim::simulate(circuit, options);
   CHECK(std::abs(result.z_expectation({0}) + 1.0) < 1e-12);
   CHECK(std::abs(result.z_expectation({1}) - 1.0) < 1e-12);
@@ -104,7 +112,10 @@ TEST_CASE("public simulate z expectation on a product state", "[simulate][public
 }
 
 TEST_CASE("result outlives the simulate call (lazy query resources)", "[simulate][public]") {
-  auto result = compqsim::simulate(CircuitBuilder(2).h(0).cnot(0, 1).build(), Options{});
+  Options raw;
+  raw.codec = "raw";
+  raw.error_control = compqsim::ErrorControl::kAbsolute;
+  auto result = compqsim::simulate(CircuitBuilder(2).h(0).cnot(0, 1).build(), raw);
   // 查询发生在模拟返回之后;结果拥有最终编码状态与自有解码资源。
   CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.atol);
   CHECK(std::abs(result.amplitude(3).real() - std::sqrt(0.5)) <= compqsim::test::kFp32Short.atol);

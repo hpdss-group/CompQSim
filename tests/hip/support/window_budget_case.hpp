@@ -36,8 +36,27 @@ template <typename Run>
 void require_budget_equivalence(const Run& a, const Run& b) {
   REQUIRE(a.state.layout().num_blocks() == 16);
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
+    const auto& ma = a.state.read_held(id).meta;
+    const auto& mb = b.state.read_held(id).meta;
+    REQUIRE(ma.codec == mb.codec);
+    REQUIRE(ma.layout == mb.layout);
+    REQUIRE(ma.scalar_type == mb.scalar_type);
+    REQUIRE(ma.amplitude_count == mb.amplitude_count);
+    if (const auto* pa = std::get_if<compqsim::compression::PlanarParams>(&ma.params)) {
+      const auto* pb = std::get_if<compqsim::compression::PlanarParams>(&mb.params);
+      REQUIRE(pb != nullptr);
+      for (std::size_t plane = 0; plane < 2; ++plane) {
+        REQUIRE(pa->planes[plane].kind == pb->planes[plane].kind);
+        REQUIRE(pa->planes[plane].error_bound == pb->planes[plane].error_bound);
+        REQUIRE(pa->planes[plane].payload_len == pb->planes[plane].payload_len);
+      }
+    }
     REQUIRE(a.state.read_held(id).meta.payload_len ==
             b.state.read_held(id).meta.payload_len);
+    if (ma.payload_len == 0) {
+      REQUIRE(ma.codec == "zero");
+      continue;  // Zero markers have no payload pointer to compare.
+    }
     CHECK(std::memcmp(a.state.host_materialize(id),
                       b.state.host_materialize(id),
                       a.state.read_held(id).meta.payload_len) == 0);

@@ -21,9 +21,41 @@ class StageDistribution;  // 内部分布描述(仅工厂签名引用;定义在 
 struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
 class CompressedState;  // src/state/(仅内部构造入口需要)
 
+struct CompressionTrialStats {
+  std::size_t stage = 0;
+  unsigned attempt = 0;
+  bool accepted = false;
+  bool exact = false;
+  double tau = 0.0;
+  double factor = 0.0;
+  double relative_l2 = 0.0;
+  double angle = 0.0;
+  double log_norm = 0.0;
+  double certificate_lower = 1.0;
+  double certificate_upper = 1.0;
+  std::uint64_t raw_bytes = 0;
+  std::uint64_t stored_bytes = 0;  // Serialized block headers and selected payloads.
+  std::uint64_t native_compress_calls = 0;
+  std::uint64_t native_planes = 0;  // Native streams retained in this candidate.
+  double wall_ms = 0.0;  // Includes replay, exchange, validation and decision.
+  double compression_ms = 0.0;
+  double validation_ms = 0.0;
+};
+
 // 运行统计。三时间口径:墙钟(端到端)、Host 提交(入队耗时)、
 // 设备事件(GPU 活动区间)——压缩器内部存在同步,局部耗时不可相加。
 struct RunStats {
+  // Codec work includes rejected attempts. Trial records distinguish selected work.
+  // Quality and these synchronous codec counters are collected in every build.
+  std::vector<CompressionTrialStats> compression_trials;
+  std::uint64_t native_compress_calls = 0;
+  std::uint64_t native_planes = 0;  // Includes all attempts; selected counts are in trials.
+  std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
+  std::uint64_t abs_rejections = 0;
+  double codec_compress_ms = 0.0;
+  double codec_validation_ms = 0.0;
+  double codec_decode_ms = 0.0;
+  double codec_split_join_ms = 0.0;
   // 计数
   std::uint64_t stages = 0;
   std::uint64_t groups = 0;
@@ -31,7 +63,7 @@ struct RunStats {
   std::uint64_t blocks_encoded = 0;       // 编码写回的块次
   std::uint64_t encode_calls_raw = 0;
   std::uint64_t encode_calls_hipsz = 0;
-  std::uint64_t raw_fallbacks = 0;        // hipSZ 越支持域/更大而落 Raw 的块次
+  std::uint64_t raw_fallbacks = 0;        // 有损编码越支持域/超误差界/更大而落 Raw 的块次
   // 字节
   std::uint64_t bytes_h2d = 0;
   std::uint64_t bytes_d2h = 0;
@@ -62,8 +94,9 @@ struct RunStats {
   std::uint64_t device_pool_peak_bytes = 0;
   // ④重叠证据(统计构建):预取交换在组计算推进间隙被推进的次数
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
-  std::uint64_t async_overlap_polls = 0;  // 提交期新旧载荷共存峰值
-  // 误差记录(D3):每个编码轮次的约定误差界(含初始化轮;非实测值)。
+  std::uint64_t async_overlap_polls = 0;
+  // 误差记录(D3):初始化为0;ABS记录请求界,RMS/H记录接受候选的
+  // 最大实际平面ABS界(精确回退为0)。这是编码界,不是最终态实测误差。
   std::vector<double> encode_round_error_bounds;
   // 时间(毫秒)
   double init_wall_ms = 0.0;
@@ -71,8 +104,8 @@ struct RunStats {
   double host_submit_ms = 0.0;
   double device_ms = 0.0;
   // 性能统计可用性:仅 COMPQSIM_ENABLE_PROFILING 构建采集并
-  // 在 simulate() 集合区归约;false = 上方计数/时间未采集(不以全零冒充
-  // 有效结果,也不把本 rank 局部值当全局值)。误差界与此开关无关(恒记录)。
+  // 在 simulate() 集合区归约;false = stages/groups 至 device_ms 的传统
+  // 性能字段未采集。文件顶部的 codec/trial 字段及误差界恒记录。
   bool performance_collected = false;
 };
 

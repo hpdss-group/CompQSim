@@ -28,12 +28,16 @@ cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t le
 cf::CompressedBlock hipsz_block(std::uint64_t id, double eb, std::uint32_t len) {
   cf::BlockMeta meta;
   meta.codec = cf::kCodecHipSZ;
-  meta.amplitude_count = 4;
+  meta.amplitude_count = 4096;
   meta.payload_len = len;
-  cf::HipSZParams params;
-  params.mode = 0;
-  params.error_bound = eb;
-  params.component_layout = 0;
+  cf::PlanarParams params;
+  params.codec = "hipsz";
+  meta.layout = cf::PayloadLayout::kPlanar;
+  for (auto& plane : params.planes) {
+    plane.kind = cf::PlaneKind::kNative;
+    plane.error_bound = static_cast<double>(static_cast<float>(eb));
+    plane.payload_len = len / 2;
+  }
   meta.params = params;
   return mem::make_block(id, meta, std::byte{0x7}, len);
 }
@@ -64,26 +68,27 @@ TEST_CASE("codec registry round-trips and rejects unknown", "[wire]") {
 TEST_CASE("envelope sizes follow the codec parameter layout", "[wire]") {
   cf::BlockMeta raw;
   raw.codec = cf::kCodecRaw;
-  CHECK(comm::envelope_header_size(raw) == 19);
+  CHECK(comm::envelope_header_size(raw) == 21);
 
   cf::BlockMeta hipsz;
   hipsz.codec = cf::kCodecHipSZ;
-  CHECK(comm::envelope_header_size(hipsz) == 29);
+  hipsz.layout = cf::PayloadLayout::kPlanar;
+  CHECK(comm::envelope_header_size(hipsz) == 47);
   CHECK(comm::kMessageHeaderSize == 13);
 }
 
 TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]") {
-  // raw:13 + 19 + 2^4×8 = 13+19+128 = 160。
-  CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 19 + 128);
+  // raw:13 + 21 + 2^4×8 = 13+21+128 = 162。
+  CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 21 + 128);
   // hipSZ 编码上界经 codec 模块 API 取得(公式钉板由 state_tests 权威
-  // 承载);wire 层只手推自身公式:封套 13+29 与 raw 回退 max。
+  // 承载);wire 层只手推自身公式:封套 13+47 与 raw 回退 max。
   CHECK(comm::single_block_upper_bound("hipsz", 1) ==
-        13 + 29 + cf::max_encoded_bytes("hipsz", 1));
-  // b=16 时 raw(512 KiB)小于 hipSZ 上界 → 上界取 hipSZ。
+        13 + 47 + cf::max_encoded_bytes("hipsz", 1));
+  // b=16 时持久上界为 Raw 的 512 KiB；另加最大平面参数封套。
   CHECK(comm::single_block_upper_bound("hipsz", 16) ==
-        13 + 29 + cf::max_encoded_bytes("hipsz", 16));
+        13 + 47 + cf::max_encoded_bytes("hipsz", 16));
   // 消息上界 = max(B, 单块包上界)。
-  CHECK(comm::message_upper_bound(100, "raw", 4) == 160);
+  CHECK(comm::message_upper_bound(100, "raw", 4) == 162);
   CHECK(comm::message_upper_bound(4096, "raw", 4) == 4096);
 }
 
@@ -106,10 +111,11 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
 
   CHECK(decoded[1].id == 7);
   CHECK(decoded[1].meta.codec == "hipsz");
-  const auto* hp = std::get_if<cf::HipSZParams>(&decoded[1].meta.params);
+  const auto* hp = std::get_if<cf::PlanarParams>(&decoded[1].meta.params);
   REQUIRE(hp != nullptr);
-  CHECK(hp->error_bound == 1e-6);
-  CHECK(hp->mode == 0);
+  CHECK(hp->codec == "hipsz");
+  CHECK(hp->planes[0].error_bound == static_cast<double>(1e-6f));
+  CHECK(hp->planes[1].payload_len == 24);
 
   CHECK(decoded[2].id == 0xFFFFFFFFFFFFFFFFULL);
   CHECK(mem::block_payload_read(decoded[2])[decoded[2].meta.payload_len - 1] ==
@@ -124,7 +130,7 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
   blocks.push_back(raw_block(3, std::byte{1}, 32));
   std::vector<std::byte> bytes =
       comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
-  REQUIRE(bytes.size() == 13 + 19 + 32);
+  REQUIRE(bytes.size() == 13 + 21 + 32);
 
   // 截断:Reader::need 为保留的轻量守卫(越界读防线),两构建都拒绝。
   CHECK_THROWS_AS(comm::decode_message(bytes.data(), bytes.size() - 1),
@@ -150,8 +156,7 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
   CHECK_THROWS_AS(comm::decode_message(bad_version.data(), bad_version.size()),
                   std::runtime_error);
 
-#if COMPQSIM_CONTRACT_CHECKS
-  // 以下四项为契约检查:正式解码信任内部消息,不验证。
+  // 消息结构检查在 Debug/Release 均执行。
   // 坏 magic。
   std::vector<std::byte> bad_magic = bytes;
   bad_magic[0] = std::byte{0x00};
@@ -175,12 +180,11 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
   trailing.push_back(std::byte{0});
   CHECK_THROWS_AS(comm::decode_message(trailing.data(), trailing.size()),
                   std::runtime_error);
-#endif  // COMPQSIM_CONTRACT_CHECKS
 
   // 未知 codec 码(信封 codec 字节在偏移 13+8=21):解析必需(无法定位
   // 下一信封),两构建都拒绝。
   std::vector<std::byte> bad_codec = bytes;
-  bad_codec[21] = std::byte{0x5};
+  bad_codec[21] = std::byte{0xFF};
   CHECK_THROWS_AS(comm::decode_message(bad_codec.data(), bad_codec.size()),
                   std::runtime_error);
 
@@ -195,7 +199,7 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
 TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
   comm::PackingConfig cfg;
   cfg.max_blocks_per_message = 2;
-  cfg.max_message_bytes = 13 + 2 * (19 + 40);  // 恰容 2 块 40B 载荷
+  cfg.max_message_bytes = 13 + 2 * (21 + 40);  // 恰容 2 块 40B 载荷
 
   std::vector<cf::CompressedBlock> blocks;
   for (int i = 0; i < 5; ++i) {
@@ -221,23 +225,89 @@ TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
   // 各自成批(块序保持,不可跨越大块合并)。
   comm::PackingConfig tight;
   tight.max_blocks_per_message = 8;
-  tight.max_message_bytes = 13 + 19 + 48;  // 一块 ≤48B 可入批
+  tight.max_message_bytes = 13 + 21 + 48;  // 一块 ≤48B 可入批
   std::vector<cf::CompressedBlock> mixed;
   mixed.push_back(raw_block(0, std::byte{1}, 16));
-  mixed.push_back(raw_block(1, std::byte{2}, 256));  // 13+19+256=288 > 80
+  mixed.push_back(raw_block(1, std::byte{2}, 256));  // 13+21+256=290 > 82
   mixed.push_back(raw_block(2, std::byte{3}, 16));
   std::vector<std::vector<std::byte>> split = comm::pack_blocks(ptrs_of(mixed), tight);
   REQUIRE(split.size() == 3);
-  CHECK(split[0].size() == 13 + 19 + 16);
+  CHECK(split[0].size() == 13 + 21 + 16);
   CHECK(static_cast<std::uint8_t>(split[0][6]) ==
         static_cast<std::uint8_t>(MessageType::kBlockBatch));
-  CHECK(split[1].size() == 13 + 19 + 256);
+  CHECK(split[1].size() == 13 + 21 + 256);
   CHECK(static_cast<std::uint8_t>(split[1][6]) ==
         static_cast<std::uint8_t>(MessageType::kBlockSingle));
-  CHECK(split[2].size() == 13 + 19 + 16);
+  CHECK(split[2].size() == 13 + 21 + 16);
   CHECK(static_cast<std::uint8_t>(split[2][6]) ==
         static_cast<std::uint8_t>(MessageType::kBlockBatch));
 
   // 空输入无包。
   CHECK(comm::pack_blocks({}, cfg).empty());
+}
+
+TEST_CASE("wire rejects incompatible scalar layout and plane lengths in every build",
+          "[wire][format]") {
+  auto raw = raw_block(7, std::byte{3}, 32);
+  const auto raw_bytes = comm::encode_message(MessageType::kBlockBatch, {&raw});
+  auto bad = raw_bytes;
+  bad[32] = std::byte{8};  // FP64 scalar discriminator
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  bad = raw_bytes;
+  bad[33] = std::byte{2};  // unsupported SoA
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  bad = raw_bytes;
+  bad[24] = std::byte{5};  // 5 amplitudes cannot occupy a 32-byte Raw payload
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+
+  auto planar = hipsz_block(9, 1e-6, 48);
+  const auto planar_bytes = comm::encode_message(MessageType::kBlockBatch, {&planar});
+  bad = planar_bytes;
+  bad[43] = std::byte{25};  // plane lengths no longer sum to the payload length
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  bad = planar_bytes;
+  bad[34] = std::byte{0xFF};  // unsupported plane kind
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  bad = planar_bytes;
+  bad[33] = std::byte{2};
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::runtime_error);
+  bad = planar_bytes;
+  bad[33] = std::byte{0};  // v2 hipSZ cannot masquerade as the old AoS format.
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::runtime_error);
+  planar.meta.layout = cf::PayloadLayout::kAoS;
+  planar.meta.params = cf::HipSZParams{0, 1e-6, 0};
+  CHECK_THROWS_AS(comm::encode_message(MessageType::kBlockBatch, {&planar}),
+                  std::invalid_argument);
+}
+
+TEST_CASE("all native codecs and exact zero have distinct wire identities", "[wire][format]") {
+  const char* codecs[] = {"raw", "hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec", "zero"};
+  for (std::uint8_t code = 0; code < 7; ++code) {
+    CHECK(comm::codec_to_code(codecs[code]) == code);
+    CHECK(comm::codec_from_code(code) == codecs[code]);
+  }
+  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec"}) {
+    auto block = hipsz_block(19, 1e-6, 48);
+    block.meta.codec = codec;
+    std::get<cf::PlanarParams>(block.meta.params).codec = codec;
+    const auto bytes = comm::encode_message(MessageType::kBlockBatch, {&block});
+    const auto decoded = comm::decode_message(bytes.data(), bytes.size());
+    REQUIRE(decoded.size() == 1);
+    CHECK(decoded[0].meta.codec == codec);
+    CHECK(decoded[0].meta.scalar_type == cf::ScalarType::kFp32);
+    CHECK(decoded[0].meta.layout == cf::PayloadLayout::kPlanar);
+    CHECK(decoded[0].meta.amplitude_count == 4096);
+  }
+  cf::CompressedBlock zero;
+  zero.id = 7;
+  zero.meta.codec = "zero";
+  zero.meta.amplitude_count = 16;
+  zero.meta.params = cf::ZeroParams{};
+  const auto bytes = comm::encode_message(MessageType::kBlockBatch, {&zero});
+  CHECK(bytes.size() == 13 + 21);
+  const auto decoded = comm::decode_message(bytes.data(), bytes.size());
+  REQUIRE(decoded.size() == 1);
+  CHECK(decoded[0].payload.null());
+  CHECK(decoded[0].meta.payload_len == 0);
+  CHECK(std::holds_alternative<cf::ZeroParams>(decoded[0].meta.params));
 }

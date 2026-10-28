@@ -137,7 +137,7 @@ TEST_CASE("loopback sharding invariant: shards exactly partition the block space
     for (std::uint64_t k = 0; k < shard.initial_block_count(); ++k) {
       const compqsim::BlockId id = shard.initial_block_id(k);
       CHECK(covered.insert(id).second);  // 无重:跨 shard 恰出现一次
-      shard.publish(raw_block(id, std::byte{1}, 64));
+      shard.publish(raw_block(id, std::byte{1}, 128));
     }
     CHECK(shard.held_count() == shard.initial_block_count());
   }
@@ -235,7 +235,7 @@ TEST_CASE("loopback injected post-transfer failure takes the job-failure entry",
 #if COMPQSIM_CONTRACT_CHECKS
 TEST_CASE("loopback readiness fails collectively on oversized packets", "[loopback]") {
   comm::ExchangeConfig cfg;
-  cfg.message_bound = 100;  // 13+19+32=64 可过;13+19+256=288 不可
+  cfg.message_bound = 100;  // 13+21+32=66 可过;13+21+256=290 不可
   LoopbackNetwork net(3, cfg);
   auto op0 = net.endpoint(0).begin({});
   auto op1 = net.endpoint(1).begin({});

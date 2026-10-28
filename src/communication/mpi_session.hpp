@@ -26,6 +26,7 @@ double allreduce_max_f64(double value);
 void allreduce_sum_u64_span(std::uint64_t* values, std::size_t n);
 void allreduce_max_u64_span(std::uint64_t* values, std::size_t n);
 void allreduce_max_f64_span(double* values, std::size_t n);
+void allreduce_sum_f64_span(double* values, std::size_t n);
 
 // 节点内(SHARED 通信域)交换 u64:设备物理唯一性检查用。
 std::vector<std::uint64_t> local_allgather_u64(std::uint64_t value);

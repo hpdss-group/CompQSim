@@ -23,6 +23,8 @@ std::uint64_t fingerprint_of(const compqsim::Circuit& circuit, const Options& op
 TEST_CASE("plan fingerprint is stable for identical inputs", "[plan][digest]") {
   const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).rz(0.4, 3).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   CHECK(fingerprint_of(circuit, options) == fingerprint_of(circuit, options));
@@ -35,6 +37,8 @@ TEST_CASE("plan fingerprint is stable for identical inputs", "[plan][digest]") {
 TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]") {
   const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   const std::uint64_t base = fingerprint_of(circuit, options);
@@ -58,6 +62,22 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
     eb2.abs_error_bound = 1e-9;
     CHECK(fingerprint_of(circuit, eb2) != fingerprint_of(circuit, hip));
   }
+  SECTION("compression control and its target") {
+    Options fidelity = options;
+    fidelity.codec = "pfpl_raw";
+    fidelity.error_control = compqsim::ErrorControl::kFidelity;
+    const auto h = fingerprint_of(circuit, fidelity);
+    CHECK(h != base);
+    Options tighter = fidelity;
+    tighter.fidelity_target = 0.9999;
+    CHECK(fingerprint_of(circuit, tighter) != h);
+    Options rms = fidelity;
+    rms.error_control = compqsim::ErrorControl::kRms;
+    const auto r = fingerprint_of(circuit, rms);
+    CHECK(r != h);
+    rms.rms_tolerance = 1e-4;
+    CHECK(fingerprint_of(circuit, rms) != r);
+  }
   SECTION("layout via block/group qubits") {
     Options wider = options;
     wider.block_qubits = 3;
@@ -71,6 +91,8 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
 TEST_CASE("plan fingerprint excludes rank-local and performance knobs", "[plan][digest]") {
   const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   const std::uint64_t base = fingerprint_of(circuit, options);

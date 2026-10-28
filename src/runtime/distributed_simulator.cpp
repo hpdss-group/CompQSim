@@ -247,6 +247,24 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     // 按全体一致值逐 Stage 记录,与此开关无关。stats() 事后纯本地读取。
     RunStats merged = context->stats();
     merged.performance_collected = kProfiling;
+    if (compression::is_lossy_codec(effective.codec)) {
+      std::uint64_t counts[] = {merged.native_compress_calls, merged.native_planes,
+                                merged.abs_rejections, merged.attempted_groups};
+      communication::allreduce_sum_u64_span(counts, 4);
+      merged.native_compress_calls = counts[0]; merged.native_planes = counts[1];
+      merged.abs_rejections = counts[2]; merged.attempted_groups = counts[3];
+      double times[] = {merged.codec_compress_ms, merged.codec_validation_ms,
+                        merged.codec_decode_ms, merged.codec_split_join_ms};
+      communication::allreduce_max_f64_span(times, 4);
+      merged.codec_compress_ms = times[0]; merged.codec_validation_ms = times[1];
+      merged.codec_decode_ms = times[2]; merged.codec_split_join_ms = times[3];
+    } else {
+      // Raw executes every planned group exactly once. Compute the global
+      // count without adding collectives to its unbudgeted execution path.
+      merged.attempted_groups = 0;
+      for (const auto& stage : execution_plan.stages)
+        merged.attempted_groups += BlockGroupIterator(execution_plan.layout, stage.inner).group_count();
+    }
     if constexpr (kProfiling) {
       reduce_global_stats(merged);
     }

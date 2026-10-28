@@ -9,6 +9,7 @@
 // simulate() 生产路径同一驱动,仅省略装配层的指纹/容量协调。
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -342,8 +343,8 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
           "[runtime][raw]") {
   // ②语义:设备层先驻留,容量不足降级 Host(可完成路径);Host 预算
   // 约束 Host 层占用 —— 16 MiB 状态、设备预算 8 MiB(够建上下文,容不下
-  // 全部块 → 部分降级)、Host 预算 1 MiB:降级块落在 Host 后被持久检查
-  // 拒绝(初始化本身不做预算检查;窗口期暂存由集体准入约束)。
+  // 全部块 → 部分降级)、Host 预算 1 MiB:初始化逐块检查预算并拒绝
+  // 后续增长；已发布的前缀仍是精确初态，尚未执行任何门。
   const Circuit circuit = CircuitBuilder(21).h(0).cnot(0, 9).build();
   Options options = make_options(13, 15);
   options.host_memory_budget_mb = 1;
@@ -352,15 +353,22 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
   const ExecutionPlan p = plan(circuit, options);
   auto context = compqsim::create_execution_context(options, p);
   compqsim::CompressedState state(p.layout, 0, 1);
-  initialize_state(state, options, *context);
-  CHECK(compqsim::memory::MemoryManager::instance().device_spill_count() > 0);
-  REQUIRE_THROWS_AS(compqsim::check_host_budget(state, options, 0, 0),
-                    std::invalid_argument);
-  // 未进入执行:全部块保持 |0..0> 字节。
-  const std::vector<C> after = state_to_vector(state);
-  REQUIRE(after.size() == (std::size_t{1} << 21));
-  CHECK(after[0] == C(1.0, 0.0));
-  CHECK(after[1] == C(0.0, 0.0));
+  const auto spills_before = compqsim::memory::MemoryManager::instance().device_spill_count();
+  REQUIRE_THROWS_AS(initialize_state(state, options, *context), std::invalid_argument);
+  CHECK(compqsim::memory::MemoryManager::instance().device_spill_count() > spills_before);
+  REQUIRE(state.held_count() > 0);
+  CHECK(state.held_count() < state.initial_block_count());
+  std::vector<StateAmplitude> after(p.layout.block_amplitudes());
+  state.for_each_held([&](compqsim::BlockId id, const auto& block) {
+    CAPTURE(id);
+    REQUIRE(block.meta.codec == "raw");
+    std::memcpy(after.data(), state.host_materialize(id), p.layout.block_bytes());
+    CHECK(after[0] == (id == 0 ? StateAmplitude(1.0f, 0.0f)
+                               : StateAmplitude(0.0f, 0.0f)));
+    CHECK(std::all_of(after.begin() + 1, after.end(), [](StateAmplitude amplitude) {
+      return amplitude == StateAmplitude(0.0f, 0.0f);
+    }));
+  });
 }
 
 TEST_CASE("codec mismatch is rejected clearly", "[runtime][raw]") {
@@ -368,6 +376,7 @@ TEST_CASE("codec mismatch is rejected clearly", "[runtime][raw]") {
   Options options;
   options.device_id = 0;
   options.codec = "hipsz";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.abs_error_bound = 1e-6;
   // 本二进制未编入 hipSZ(测试目标以 WITH_HIPSZ=OFF 构建;ON 构建中
   // 该路径由 hipSZ 契约测试覆盖)。

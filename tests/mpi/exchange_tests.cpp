@@ -210,7 +210,7 @@ TEST_CASE("receive budget shortfall fails the readiness barrier on all ranks",
 
 TEST_CASE("oversized declared packet fails readiness on all ranks", "[mpi][exchange]") {
   ExchangeConfig cfg = permissive_config();
-  cfg.message_bound = 128;  // 一块 64B 载荷 + 信封 ≈ 83B 可过;256B 超界
+  cfg.message_bound = 128;  // 一块 64B 载荷 + 信封 = 85B 可过;256B 超界
   MpiBlockExchange ex(cfg);
   const int R = ex.size();
 

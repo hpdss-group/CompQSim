@@ -1,6 +1,12 @@
 #include "runtime/window_driver.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <numeric>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -111,7 +117,7 @@ std::vector<std::uint64_t> transient_footprints(const BlockGroupIterator& it,
                                                 std::uint64_t bpg,
                                                 std::uint64_t capacity_bound, int me) {
   const std::uint64_t envelope = communication::kMessageHeaderSize +
-                                 communication::kEnvelopePrefixSize + 10;
+                                 communication::kEnvelopePrefixSize + compression::kPlanarParamsBytes;
   std::vector<std::uint64_t> footprints;
   footprints.reserve(static_cast<std::size_t>(window.group_count()));
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
@@ -141,7 +147,9 @@ std::vector<std::int64_t> persistent_deltas(const BlockGroupIterator& it,
                                             const StageDistribution& source,
                                             const CompressedState& state,
                                             std::uint64_t bpg,
-                                            std::uint64_t capacity_bound, int me) {
+                                            std::uint64_t capacity_bound, int me,
+                                            bool transactional) {
+  capacity_bound = memory::MemoryManager::round_capacity(capacity_bound);
   std::vector<std::int64_t> deltas;
   deltas.reserve(static_cast<std::size_t>(window.group_count()));
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
@@ -153,10 +161,10 @@ std::vector<std::int64_t> persistent_deltas(const BlockGroupIterator& it,
       if (executor == me) {
         // 发布:新块按上界;替换按增量(旧容量可能更小)。
         const std::int64_t held_cap =
-            mine_now ? static_cast<std::int64_t>(state.read_held(id).payload.capacity)
-                     : 0;
+            mine_now && !transactional ? static_cast<std::int64_t>(state.read_held(id).payload.capacity)
+                                      : 0;
         delta += static_cast<std::int64_t>(capacity_bound) - held_cap;
-      } else if (source.holder(id) == me) {
+      } else if (!transactional && source.holder(id) == me) {
         // 撤销:发出的旧记录释放。
         delta -= static_cast<std::int64_t>(state.read_held(id).payload.capacity);
       }
@@ -170,7 +178,8 @@ std::vector<std::int64_t> persistent_deltas(const BlockGroupIterator& it,
 // 的可完成路径;Host 预算 0 = 不限)。上界在准入时点一次确定。
 bool persistent_admissible(const std::vector<std::int64_t>& deltas,
                            std::uint64_t current_reserved, std::uint64_t prefix_groups,
-                           const Options& options) {
+                           const Options& options, std::uint64_t host_only,
+                           std::uint64_t pending_payload) {
   std::int64_t running = 0;
   for (std::size_t i = 0; i < prefix_groups; ++i) {
     running += deltas[i];
@@ -178,8 +187,8 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
       running = 0;  // 撤销释放的容量即时可用
     }
   }
-  const std::uint64_t after =
-      current_reserved + static_cast<std::uint64_t>(running);
+  (void)current_reserved;  // Existing allocations are already included in occupied bytes.
+  const std::uint64_t after = static_cast<std::uint64_t>(running) + pending_payload;
   auto& manager = memory::MemoryManager::instance();
   std::uint64_t device_room = 0;
   if (manager.has_device_allocator(options.device_id)) {
@@ -193,10 +202,13 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
   if (options.host_memory_budget_mb != 0) {
     const memory::Accounting host = manager.global_accounting(MemoryTier::kHost);
     const std::uint64_t used =
-        host.reserved_in_use + host.reserved_idle_retained + manager.external_host_bytes();
+        host.reserved_in_use + host.reserved_idle_retained + manager.external_host_bytes() +
+        manager.metadata_bytes();
     const std::uint64_t budget = options.host_memory_budget_mb << 20;
     host_room = budget > used ? budget - used : 0;
   }
+  if (host_only > host_room) return false;
+  host_room -= host_only;
   const std::uint64_t total_room =
       device_room > std::numeric_limits<std::uint64_t>::max() - host_room
           ? std::numeric_limits<std::uint64_t>::max()
@@ -298,6 +310,7 @@ std::vector<compression::CompressedBlock> compute_window_groups(
       outputs.push_back(std::move(block));  // 容量已预留,指针稳定
     }
     trace_exec(stage_index, g, me);
+    ++stats.attempted_groups;
     if constexpr (kProfiling) {
       stats.groups++;
       stats.blocks_materialized += bpg;
@@ -371,24 +384,23 @@ void verify_stage_distribution(const BlockGroupIterator& it,
 }
 
 
-// ---- ④:窗口准入(打包 MIN:窗口长度 + 预取可行性位)----
+// ---- Window admission: independent width and prefetch reductions ----
 
 struct AdmitResult {
   std::uint64_t w = 0;        // 共同执行的窗口组数
   bool prefetch_ok = false;   // 下一窗口输入交换可随当前计算共存
 };
 
-// 打包值 = (w << 1) | pf:两分量各自取 MIN(字典序打包,MIN 保持分量
-// 语义),单次归约;全体 rank 由同一位分支(三分支:提交预取/暂不预取/
-// 静止点拒绝)。coexistence_bytes:下一窗口输入交换与当前在途计算的
-// 瞬态共存对价(调用方按当前窗口足迹估算)。
+// Width and prefetch feasibility are reduced independently. Coexistence includes
+// the current window and the prospective next window's retained allocations.
 AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
                          const WindowScheduler& scheduler,
                          const StageDistribution& source, CompressedState& state,
                          const Options& options, std::uint64_t bpg,
                          std::uint64_t capacity_bound, std::uint64_t window_budget,
                          int me, std::uint64_t coexistence_bytes,
-                         std::size_t stage_index) {
+                         std::size_t stage_index, bool transactional,
+                         std::uint64_t pending_payload = 0, std::uint64_t pending_meta = 0) {
   const std::uint64_t cand_size =
       scheduler.candidate_count(it.group_count() - cursor);
   const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
@@ -408,22 +420,96 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   }
   if (check_persistent) {
     const std::vector<std::int64_t> deltas =
-        persistent_deltas(it, candidate, source, state, bpg, capacity_bound, me);
+        persistent_deltas(it, candidate, source, state, bpg, capacity_bound, me, transactional);
     const std::uint64_t reserved_now = state.storage_statistics().reserved_bytes;
     std::uint64_t pw = w;
-    while (pw > 0 && !persistent_admissible(deltas, reserved_now, pw, options)) {
+    while (pw > 0) {
+      std::uint64_t host_only = pending_meta;
+      const std::uint64_t envelope = communication::kMessageHeaderSize +
+          communication::kEnvelopePrefixSize + compression::kPlanarParamsBytes;
+      for (std::uint64_t g = candidate.first_group(); g < candidate.first_group() + pw; ++g) {
+        for (std::uint64_t r = 0; r < bpg; ++r) {
+          const auto id = it.block_id(g, r);
+          const int executor = candidate.executor(g);
+          if (executor == me && (transactional || !state.is_held(id)))
+            host_only += sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*);
+          if (source.holder(id) == me && executor != me) {
+            const auto& block = state.read_held(id);
+            if (block.payload.tier == MemoryTier::kDevice && block.meta.payload_len)
+              host_only += memory::MemoryManager::round_capacity(block.meta.payload_len);
+            host_only += block.meta.payload_len + envelope; // Outgoing frame.
+          } else if (source.holder(id) != me && executor == me) {
+            // Incoming frame and decoded payload coexist until complete().
+            host_only += capacity_bound + envelope +
+                         memory::MemoryManager::round_capacity(capacity_bound) +
+                         sizeof(compression::CompressedBlock) + 4 * sizeof(void*);
+          }
+        }
+      }
+      // A publish-order vector may grow with existing entries retained during
+      // reallocation. Account its full prospective capacity as Host-only scratch.
+      host_only += 2 * (state.held_count() + bpg * pw) * sizeof(BlockId);
+      if (persistent_admissible(deltas, reserved_now, pw, options, host_only, pending_payload)) break;
       --pw;
     }
     w = std::min(w, pw);
   }
-  // 预取可行性:共存对价 ≤ 窗口预算;无预算 = 恒可(零通信路径分支恒一)。
-  const bool pf = window_budget == 0 || coexistence_bytes <= window_budget;
-  const std::uint64_t packed = (w << 1) | (pf ? std::uint64_t{1} : std::uint64_t{0});
-  const std::uint64_t decided = communication::allreduce_min_u64(packed);
-  if (me == 0) {
-    trace_admit(stage_index, cand_size, decided >> 1);
+  // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
+  // a component-wise reduction. Include current and next transient allocations.
+  const auto next_footprints = transient_footprints(
+      it, candidate.prefix(w), source, state, bpg, capacity_bound, me);
+  const auto next_bytes = std::accumulate(next_footprints.begin(), next_footprints.end(),
+                                         std::uint64_t{0});
+  const bool pf = window_budget == 0 ||
+      (coexistence_bytes <= window_budget && next_bytes <= window_budget - coexistence_bytes);
+  const auto decided_w = communication::allreduce_min_u64(w);
+  const bool decided_pf = communication::allreduce_and(pf);
+  if (me == 0) trace_admit(stage_index, cand_size, decided_w);
+  return AdmitResult{decided_w, decided_pf};
+}
+
+compression::StageQuality reduce_quality(const std::vector<compression::BlockQuality>& blocks, std::uint64_t expected_blocks) {
+  double sums[7]{};
+  sums[6] = double(blocks.size());
+  for (const auto& b : blocks) {
+    sums[0] += b.moments.n;
+    sums[1] += b.moments.o;
+    sums[2] += b.moments.d_re;
+    sums[3] += b.moments.d_im;
+    sums[4] += b.moments.e;
+    sums[5] += double(b.moments.nonfinite != 0);
   }
-  return AdmitResult{decided >> 1, (decided & 1) != 0};
+  communication::allreduce_sum_f64_span(sums, 7);
+  if (sums[6] != double(expected_blocks)) throw_protocol("incomplete stage quality summaries");
+  const std::complex<double> projection = sums[0] > 0
+      ? std::complex<double>(sums[2], sums[3]) / sums[0] : std::complex<double>{};
+  double residual = 0.0;
+  for (const auto& b : blocks) residual += compression::corrected_residual(b, projection);
+  residual = communication::allreduce_sum_f64(residual);
+  compression::QualityMoments moments;
+  moments.n = sums[0]; moments.o = sums[1];
+  moments.d_re = sums[2]; moments.d_im = sums[3]; moments.e = sums[4];
+  moments.nonfinite = sums[5] != 0;
+  return compression::finish_quality(moments, residual);
+}
+
+bool root_decision(bool local_accepted, int rank) {
+  std::vector<std::byte> message;
+  if (rank == 0) message.push_back(local_accepted ? std::byte{1} : std::byte{0});
+  communication::broadcast_bytes(message, 0);
+  if (message.size() != 1) throw_protocol("invalid compression decision");
+  return message[0] == std::byte{1};
+}
+
+void verify_shared_controller(const compression::ErrorController& controller, int rank) {
+  std::array<double, 3> values{controller.used_angle(), controller.used_log_norm(),
+                              controller.complete() ? 0.0 : controller.proposal().factor};
+  std::vector<std::byte> message(sizeof(values));
+  if (rank == 0) std::memcpy(message.data(), values.data(), sizeof(values));
+  communication::broadcast_bytes(message, 0);
+  if (message.size() != sizeof(values) ||
+      std::memcmp(message.data(), values.data(), sizeof(values)) != 0)
+    throw_protocol("compression controller ledger differs from root");
 }
 
 }  // namespace
@@ -459,6 +545,13 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   // Stage 更早窗口触碰),源推导因此静态可靠。
   StageDistribution current = StageDistribution::initial(plan.layout, R);
 
+  const bool controlled = options.codec != compression::kCodecRaw &&
+      options.error_control != ErrorControl::kAbsolute;
+  compression::ErrorController controller(
+      options.error_control == ErrorControl::kRms ? compression::ControlMode::kRms
+          : compression::ControlMode::kFidelityModel,
+      options.rms_tolerance, options.fidelity_target, plan.stages.size());
+
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const Stage& stage = plan.stages[si];
     const StagePreparation prep = prepare_stage(stage, b);
@@ -468,6 +561,35 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // 有效工作集范围 = 当前 Stage 的组规模(Gate/Scale/扫描按此作用)。
     context.set_valid_range(bpg << b);
 
+    bool accepted_stage = false;
+    double accepted_max_bound = 0.0;
+    while (!accepted_stage) {
+    const auto attempt_start = std::chrono::steady_clock::now();
+    compression::TrialProposal proposal;
+    std::unique_ptr<CompressedState> candidate;
+    if (controlled) {
+      proposal = controller.proposal();
+      candidate = std::make_unique<CompressedState>(plan.layout, me, R,
+                                                    communication::allocate_run_id());
+      std::string trial_resource_error;
+      try {
+        const StageDistribution proposed_distribution(plan.layout, stage.inner, R, scheduler.policy());
+        context.configure_trial(.99 * proposal.factor * proposal.tau, proposal.exact,
+                                proposed_distribution.held_count(me));
+      } catch (const std::exception& error) {
+        trial_resource_error = error.what();
+      }
+      if (!communication::allreduce_and(trial_resource_error.empty())) {
+        throw UniformConfigError("stage quality reservation failed: " +
+            (trial_resource_error.empty() ? std::string("peer rank resource limit") : trial_resource_error));
+      }
+    }
+    CompressedState& destination = controlled ? *candidate : state;
+    const auto native_before = stats.native_compress_calls;
+    const auto native_planes_before = stats.native_planes;
+    const auto logical_groups_before = stats.groups;
+    const auto comp_before = stats.codec_compress_ms;
+    const auto validation_before = stats.codec_validation_ms;
     std::uint64_t cursor = 0;
     // ④有界前瞻:至多一个计算 Group(GroupOperation,推进式)与一个已
     // 准入的下一窗口输入交换(预取)在途。三分支:可容纳 → 提交预取;
@@ -485,7 +607,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
       const AdmitResult res =
           admit_window(it, at_cursor, scheduler, current, state, options, bpg,
-                       capacity_bound, window_budget, me, 0, si);
+                       capacity_bound, window_budget, me, 0, si, controlled);
       if (res.w == 0) {
         throw UniformConfigError(
             "window admission: a single group is inadmissible (transient/persistent "
@@ -541,17 +663,22 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       // 发出,交换由此与当前计算重叠)。----
       const std::uint64_t next_cursor = window.end_group();
       if (next_cursor < group_count) {
+        const auto footprints = transient_footprints(
+            it, window, current, state, bpg, capacity_bound, me);
+        const auto coexistence = std::accumulate(footprints.begin(), footprints.end(),
+                                                 std::uint64_t{0});
+        std::uint64_t pending_blocks = 0;
+        for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g)
+          if (window.executor(g) == me) pending_blocks += bpg;
+        const std::uint64_t pending_payload = pending_blocks *
+            memory::MemoryManager::round_capacity(capacity_bound);
+        const std::uint64_t pending_meta = pending_blocks *
+            (sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*));
         const AdmitResult next_res =
             admit_window(it, next_cursor, scheduler, current, state, options, bpg,
-                         capacity_bound, window_budget, me, 0, si);
-        if (next_res.w == 0) {
-          // 分支三(静止点拒绝):此刻当前窗口交换已完成、计算未开始、
-          // 无在途请求 —— 安全点,协调一致普通返回。
-          throw UniformConfigError(
-              "window admission: a single group is inadmissible (transient/persistent "
-              "demand exceeds every completable path)");
-        }
-        if (next_res.prefetch_ok) {
+                         capacity_bound, window_budget, me, coexistence, si, controlled,
+                         pending_payload, pending_meta);
+        if (next_res.w != 0 && next_res.prefetch_ok) {
           // 分支一(可容纳):提交下一窗口输入交换(与当前计算共存)。
           const std::uint64_t cand_next =
               scheduler.candidate_count(group_count - next_cursor);
@@ -569,10 +696,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       std::vector<compression::CompressedBlock> outputs = compute_window_groups(
           stage, si, prep, it, window, options, context, inputs, state, bpg, me, stats,
           prefetch.active ? &prefetch.op : nullptr);
-      publish_outputs(state, options, std::move(outputs), block_bytes, capacity_bound);
+      publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
-      for (const BlockId id : flow.sent_ids) {
-        state.retract(id);
+      if (!controlled) {
+        for (const BlockId id : flow.sent_ids) state.retract(id);
       }
       if constexpr (kProfiling) {
         stats.host_peak_transient_bytes = state.storage_statistics().peak_transient_bytes;
@@ -581,18 +708,79 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       cursor = window.end_group();
     }
 
-    // Stage 完成:分布演化(holder(b) = executor_s(group_s(b)))。
-    current = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
+    StageDistribution next_distribution(plan.layout, stage.inner, R, scheduler.policy());
     if constexpr (kContractChecks) {
-      verify_stage_distribution(it, current, state, bpg, me);
+      verify_stage_distribution(it, next_distribution, destination, bpg, me);
     }
+    if (controlled) {
+      context.synchronize();
+      auto quality_blocks = context.take_trial_quality();
+      auto& manager = memory::MemoryManager::instance();
+      const std::string quality_key = "trial-quality:" + std::to_string(candidate->storage_set());
+      manager.note_external_host_usage(quality_key, quality_blocks.capacity() * sizeof(compression::BlockQuality));
+      const auto quality = reduce_quality(quality_blocks, plan.layout.num_blocks());
+      std::vector<compression::BlockQuality>().swap(quality_blocks);
+      manager.note_external_host_usage(quality_key, 0);
+      const bool accepted = root_decision(controller.accepts(quality), me);
+      CompressionTrialStats trial;
+      trial.stage = si; trial.attempt = proposal.attempt;
+      trial.accepted = accepted; trial.exact = proposal.exact;
+      trial.tau = proposal.tau; trial.factor = proposal.factor;
+      trial.relative_l2 = quality.relative_l2;
+      trial.angle = quality.alpha; trial.log_norm = quality.log_norm;
+      trial.raw_bytes = plan.layout.num_blocks() * block_bytes;
+      std::uint64_t local_bytes = 0;
+      double local_max_bound = 0.0;
+      candidate->for_each_held([&](BlockId, const compression::CompressedBlock& block) {
+        local_bytes += communication::envelope_header_size(block.meta) + block.meta.payload_len;
+        if (const auto* planes = std::get_if<compression::PlanarParams>(&block.meta.params))
+          for (const auto& plane : planes->planes)
+            local_max_bound = std::max(local_max_bound, plane.error_bound);
+      });
+      std::uint64_t counts[3] = {local_bytes, stats.native_compress_calls - native_before,
+                                  stats.native_planes - native_planes_before};
+      communication::allreduce_sum_u64_span(counts, 3);
+      trial.stored_bytes = counts[0]; trial.native_compress_calls = counts[1];
+      trial.native_planes = counts[2];
+      double times[4] = {std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - attempt_start).count(),
+          stats.codec_compress_ms - comp_before, stats.codec_validation_ms - validation_before,
+          local_max_bound};
+      communication::allreduce_max_f64_span(times, 4);
+      trial.wall_ms = times[0]; trial.compression_ms = times[1]; trial.validation_ms = times[2];
+      if (accepted) {
+        // All native, persist and exchange work is drained. Old source survives
+        // the common commit fence and is destroyed only after every rank swaps.
+        std::swap(state, *candidate);
+        current = std::move(next_distribution);
+        controller.commit(quality);
+        communication::session_barrier();
+        accepted_stage = true;
+        accepted_max_bound = times[3];
+      } else {
+        stats.groups = logical_groups_before;
+        controller.reject(quality);  // Exact failure is terminal, preserving the ledger.
+      }
+      trial.certificate_lower = std::exp(controller.used_log_norm()) *
+                                std::pow(std::cos(controller.used_angle()), 2);
+      trial.certificate_upper = std::exp(controller.used_log_norm());
+      stats.compression_trials.push_back(trial);
+      verify_shared_controller(controller, me);
+      candidate.reset();
+      if (!accepted) manager.reclaim_idle(true);
+    } else {
+      current = std::move(next_distribution);
+      accepted_stage = true;
+    }
+    }  // Whole-stage attempt, replayed from the unchanged source on rejection.
     if constexpr (kProfiling) {
       stats.stages++;
     }
     // 每个 Stage 一轮完整重编码的约定误差界(Raw 轮为零);与统计开关
     // 无关,恒记录(D3 数值契约)。
     stats.encode_round_error_bounds.push_back(
-        options.codec == compression::kCodecRaw ? 0.0 : options.abs_error_bound);
+        controlled ? accepted_max_bound :
+            (options.codec == compression::kCodecRaw ? 0.0 : options.abs_error_bound));
   }
 
 

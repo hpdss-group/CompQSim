@@ -1,0 +1,337 @@
+#include "compression/error_control.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace compqsim::compression {
+namespace {
+
+constexpr double kHalfPi = 1.57079632679489661923;
+constexpr double kMargin = 0.99;
+constexpr unsigned kLossyAttempts = 6;
+
+struct Sum {
+  double sum = 0.0;
+  double correction = 0.0;
+  void add(double value) {
+    const double next = sum + value;
+    correction += std::abs(sum) >= std::abs(value)
+                      ? (sum - next) + value
+                      : (value - next) + sum;
+    sum = next;
+  }
+  double value() const { return sum + correction; }
+};
+
+bool finite(std::complex<double> value) {
+  return std::isfinite(value.real()) && std::isfinite(value.imag());
+}
+
+bool valid_moments(const QualityMoments& m) {
+  return m.nonfinite == 0 && std::isfinite(m.n) && m.n >= 0.0 &&
+         std::isfinite(m.o) && m.o >= 0.0 && std::isfinite(m.d_re) &&
+         std::isfinite(m.d_im) && std::isfinite(m.e) && m.e >= 0.0;
+}
+
+bool valid_quality(const StageQuality& q) {
+  return q.valid && valid_moments(q.moments) && q.moments.n > 0.0 &&
+         q.moments.o > 0.0 && std::isfinite(q.residual) && q.residual >= 0.0 &&
+         std::isfinite(q.alpha) && q.alpha >= 0.0 && q.alpha <= kHalfPi &&
+         std::isfinite(q.log_norm) && std::isfinite(q.relative_l2) &&
+         q.relative_l2 >= 0.0;
+}
+
+template <class Scalar>
+BlockQuality measure(const std::complex<Scalar>* input,
+                     const std::complex<Scalar>* output, std::size_t count) {
+  if (count != 0 && (input == nullptr || output == nullptr)) {
+    throw std::invalid_argument("compqsim: null quality measurement input");
+  }
+  BlockQuality block;
+  Sum n, o, dr, di, e;
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::complex<double> u(input[i]), v(output[i]);
+    if (!finite(u) || !finite(v)) {
+      ++block.moments.nonfinite;
+      continue;
+    }
+    n.add(std::norm(u));
+    o.add(std::norm(v));
+    const auto d = std::conj(u) * v;
+    dr.add(d.real());
+    di.add(d.imag());
+    e.add(std::norm(v - u));
+  }
+  block.moments.n = n.value();
+  block.moments.o = o.value();
+  block.moments.d_re = dr.value();
+  block.moments.d_im = di.value();
+  block.moments.e = e.value();
+  if (!valid_moments(block.moments)) {
+    if (block.moments.nonfinite == 0) {
+      ++block.moments.nonfinite;
+    }
+    return block;
+  }
+  if (block.moments.n > 0.0) {
+    block.projection = std::complex<double>(block.moments.d_re, block.moments.d_im) /
+                       block.moments.n;
+  }
+  Sum residual, zr, zi;
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::complex<double> u(input[i]), v(output[i]);
+    const auto r = v - block.projection * u;
+    const auto z = std::conj(u) * r;
+    residual.add(std::norm(r));
+    zr.add(z.real());
+    zi.add(z.imag());
+  }
+  block.residual = residual.value();
+  block.residual_overlap = {zr.value(), zi.value()};
+  if (!finite(block.projection) || !std::isfinite(block.residual) ||
+      !finite(block.residual_overlap)) {
+    ++block.moments.nonfinite;
+  }
+  return block;
+}
+
+}  // namespace
+
+BlockQuality measure_block_quality(const std::complex<float>* input,
+                                   const std::complex<float>* output,
+                                   std::size_t count) {
+  return measure(input, output, count);
+}
+
+BlockQuality measure_block_quality(const std::complex<double>* input,
+                                   const std::complex<double>* output,
+                                   std::size_t count) {
+  return measure(input, output, count);
+}
+
+double corrected_residual(const BlockQuality& block,
+                          std::complex<double> global_projection) {
+  const double invalid = std::numeric_limits<double>::quiet_NaN();
+  if (!valid_moments(block.moments) || !finite(block.projection) ||
+      !finite(global_projection) || !finite(block.residual_overlap) ||
+      !std::isfinite(block.residual) || block.residual < 0.0) {
+    return invalid;
+  }
+  const auto delta = block.projection - global_projection;
+  const double spread = block.moments.n * std::norm(delta);
+  const double cross = 2.0 * std::real(std::conj(delta) * block.residual_overlap);
+  const double result = (block.residual + spread) + cross;
+  if (!std::isfinite(result)) {
+    return invalid;
+  }
+  if (result < 0.0) {
+    // Bound cancellation using the terms actually summed, not the state norm:
+    // a large norm must not hide a materially inconsistent negative residual.
+    const double roundoff = 64.0 * std::numeric_limits<double>::epsilon() *
+                            (block.residual + spread + std::abs(cross));
+    return result >= -roundoff ? 0.0 : invalid;
+  }
+  return result;
+}
+
+StageQuality finish_quality(const QualityMoments& global_moments,
+                            double global_residual) {
+  StageQuality q;
+  q.moments = global_moments;
+  q.residual = global_residual;
+  if (!valid_moments(q.moments) || !(q.moments.n > 0.0) ||
+      !(q.moments.o > 0.0) || !std::isfinite(q.residual) || q.residual < 0.0) {
+    return q;
+  }
+  const double residual_fraction = q.residual / q.moments.o;
+  if (residual_fraction > 1.0 + 64.0 * std::numeric_limits<double>::epsilon()) {
+    return q;
+  }
+  q.alpha = std::asin(std::sqrt(std::min(1.0, residual_fraction)));
+  const double ratio = q.moments.o / q.moments.n;
+  q.log_norm = ratio > 0.0 && std::isfinite(ratio)
+                   ? std::log(ratio)
+                   : std::log(q.moments.o) - std::log(q.moments.n);
+  q.relative_l2 = std::sqrt(q.moments.e) / std::sqrt(q.moments.n);
+  q.valid = std::isfinite(q.alpha) && std::isfinite(q.log_norm) &&
+            std::isfinite(q.relative_l2);
+  return q;
+}
+
+StageQuality summarize_quality(const std::vector<BlockQuality>& blocks) {
+  QualityMoments total;
+  Sum n, o, dr, di, e;
+  for (const auto& block : blocks) {
+    n.add(block.moments.n);
+    o.add(block.moments.o);
+    dr.add(block.moments.d_re);
+    di.add(block.moments.d_im);
+    e.add(block.moments.e);
+    const auto room = std::numeric_limits<std::uint64_t>::max() - total.nonfinite;
+    total.nonfinite += std::min(room, block.moments.nonfinite);
+    if (!valid_moments(block.moments)) {
+      total.nonfinite = std::max<std::uint64_t>(total.nonfinite, 1);
+    }
+  }
+  total.n = n.value();
+  total.o = o.value();
+  total.d_re = dr.value();
+  total.d_im = di.value();
+  total.e = e.value();
+  if (!valid_moments(total) || total.n <= 0.0) {
+    return finish_quality(total, 0.0);
+  }
+  const std::complex<double> global_projection =
+      std::complex<double>(total.d_re, total.d_im) / total.n;
+  Sum residual;
+  for (const auto& block : blocks) {
+    residual.add(corrected_residual(block, global_projection));
+  }
+  return finish_quality(total, residual.value());
+}
+
+double TrialProposal::native_tolerance(double component_norm_squared,
+                                       std::size_t component_count) const {
+  if (!std::isfinite(component_norm_squared) || component_norm_squared < 0.0) {
+    throw std::invalid_argument("compqsim: invalid component norm for compression");
+  }
+  if (exact || component_norm_squared == 0.0 || component_count == 0) {
+    return 0.0;
+  }
+  const double value = kMargin * tau * factor *
+                       (std::sqrt(component_norm_squared) /
+                        std::sqrt(static_cast<double>(component_count)));
+  return std::isfinite(value) && value >= std::numeric_limits<double>::min()
+             ? value
+             : 0.0;
+}
+
+ErrorController::ErrorController(ControlMode mode, double rms_tolerance,
+                                 double fidelity_target, std::size_t stage_count)
+    : mode_(mode), rms_tolerance_(rms_tolerance),
+      loss_(kMargin * (1.0 - fidelity_target)), angle_cap_(0.0),
+      stage_count_(stage_count) {
+  if ((mode != ControlMode::kExact && mode != ControlMode::kRms &&
+       mode != ControlMode::kFidelityModel) ||
+      !std::isfinite(rms_tolerance) || rms_tolerance < 0.0 ||
+      !std::isfinite(fidelity_target) || fidelity_target <= 0.0 ||
+      fidelity_target > 1.0) {
+    throw std::invalid_argument("compqsim: invalid compression error controller options");
+  }
+  angle_cap_ = std::acos(std::sqrt((1.0 - loss_) / (1.0 + loss_)));
+  if (mode_ == ControlMode::kRms) {
+    factor_ = 1.0;
+  }
+}
+
+TrialProposal ErrorController::proposal() const {
+  if (complete()) {
+    throw std::logic_error("compqsim: no compression stage remains");
+  }
+  TrialProposal out;
+  out.stage = completed_stages_;
+  out.attempt = attempt_;
+  out.factor = factor_;
+  out.delta = loss_ * (static_cast<double>(completed_stages_ + 1) /
+                       static_cast<double>(stage_count_));
+  out.tau = mode_ == ControlMode::kRms
+                ? rms_tolerance_
+                : std::sin(std::max(0.0, angle_cap_ - used_angle_) /
+                           static_cast<double>(stage_count_ - completed_stages_));
+  out.exact = mode_ == ControlMode::kExact || attempt_ >= kLossyAttempts ||
+              !(out.tau * out.factor > 0.0);
+  return out;
+}
+
+bool ErrorController::accepts_increment(double alpha, double log_norm) const {
+  if (complete()) {
+    return false;
+  }
+  const double a = used_angle_ + alpha;
+  const double l = used_log_norm_ + log_norm;
+  const double delta = proposal().delta;
+  return std::isfinite(a) && std::isfinite(l) && a >= 0.0 && a < kHalfPi &&
+         l + 2.0 * std::log(std::cos(a)) >= std::log1p(-delta) &&
+         l <= std::log1p(delta);
+}
+
+bool ErrorController::accepts(const StageQuality& candidate) const {
+  if (complete() || !valid_quality(candidate)) {
+    return false;
+  }
+  if (proposal().exact && (candidate.moments.e != 0.0 || candidate.alpha != 0.0 ||
+                           candidate.log_norm != 0.0)) {
+    return false;
+  }
+  switch (mode_) {
+    case ControlMode::kExact:
+      return true;
+    case ControlMode::kRms:
+      return candidate.relative_l2 <= rms_tolerance_;
+    case ControlMode::kFidelityModel:
+      return accepts_increment(candidate.alpha, candidate.log_norm);
+  }
+  return false;
+}
+
+double ErrorController::model_scale(const StageQuality& candidate) const {
+  if (!valid_quality(candidate)) {
+    return 0.5;
+  }
+  const double c = candidate.moments.e / candidate.moments.n;
+  const double b = std::expm1(candidate.log_norm) - c;
+  const double r = candidate.residual / candidate.moments.n;
+  if (!std::isfinite(b) || !std::isfinite(c) || !std::isfinite(r)) {
+    return 0.5;
+  }
+  const auto feasible = [&](double s) {
+    const double norm_ratio = 1.0 + b * s + c * s * s;
+    if (!(norm_ratio > 0.0) || !std::isfinite(norm_ratio)) {
+      return false;
+    }
+    const double alpha = std::asin(std::sqrt(std::min(1.0, s * s * r / norm_ratio)));
+    return accepts_increment(alpha, std::log(norm_ratio));
+  };
+  double lo = 0.0, hi = 1.0;
+  for (unsigned i = 0; i < 32; ++i) {
+    const double mid = (lo + hi) * 0.5;
+    if (feasible(mid)) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return std::clamp(0.8 * lo, 0.0625, 0.5);
+}
+
+void ErrorController::reject(const StageQuality& candidate) {
+  const auto current = proposal();
+  if (current.exact) {
+    throw std::runtime_error("compqsim: exact fallback failed compression acceptance");
+  }
+  if (accepts(candidate)) {
+    throw std::logic_error("compqsim: cannot reject an accepted compression candidate");
+  }
+  factor_ *= mode_ == ControlMode::kFidelityModel ? model_scale(candidate) : 0.5;
+  ++attempt_;
+}
+
+void ErrorController::commit(const StageQuality& candidate) {
+  if (!accepts(candidate)) {
+    throw std::invalid_argument("compqsim: cannot commit a rejected compression candidate");
+  }
+  const bool exact = proposal().exact;
+  used_angle_ += candidate.alpha;
+  used_log_norm_ += candidate.log_norm;
+  ++completed_stages_;
+  attempt_ = 0;
+  if (mode_ == ControlMode::kRms) {
+    factor_ = 1.0;
+  } else if (exact) {
+    factor_ = 1.5;
+  }
+}
+
+}  // namespace compqsim::compression

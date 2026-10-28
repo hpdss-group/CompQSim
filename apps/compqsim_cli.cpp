@@ -7,15 +7,20 @@
 // 分布式执行(需 COMPQSIM_BUILD_HIP=ON + COMPQSIM_WITH_MPI=ON 构建,经
 // mpirun 启动;单进程直跑 = singleton np=1):
 //   --qasm <file> --simulate [选项]
-//     --codec raw|hipsz            块编码(默认 raw)
-//     --abs-error-bound <eb>       hipSZ 每实分量绝对误差界(严格界)
+//     --codec <name>               块编码(默认 pfpl_raw)
+//     --error-control abs|rms|fidelity  默认 fidelity，目标 .999
+//     --abs-error-bound <eb>       每实分量 ABS 参数；未显式指定控制时选择 abs
 //     --block-qubits <b>           持久分块位宽(0 = 默认 min(n,16))
 //     --group-qubits <g>           工作集位宽上限(0 = 默认 min(n,22))
 //     --window-host-budget-mb <m>  有界组窗口 Host 缓冲预算(0 = 不限)
 // QASM 字节仅 rank0 读取并广播;每 rank 一行 [rank R] 摘要,root 打印
 // 结果摘要(范数/统计)。
 // 退出码:0 成功;2 输入/语法/不支持功能/参数错误;1 意外内部失败。
+#include <cerrno>
+#include <cmath>
 #include <cstdio>
+#include <limits>
+#include <stdexcept>
 #include <cstdlib>
 #include <exception>
 #include <string>
@@ -44,10 +49,17 @@ void print_help() {
       "Usage:\n"
       "  compqsim_cli --qasm <file> --check-circuit\n"
       "  compqsim_cli --qasm <file> --dump-circuit\n"
-      "  compqsim_cli --qasm <file> --simulate [--codec raw|hipsz]\n"
-      "                 [--abs-error-bound <eb>] [--block-qubits <b>]\n"
+      "  compqsim_cli --qasm <file> --simulate [--codec <name>]\n"
+      "                 [--error-control abs|rms|fidelity]\n"
+      "                 [--abs-error-bound <eb>] [--rms-tolerance <t>]\n"
+      "                 [--fidelity-target <h>] [--block-qubits <b>]\n"
       "                 [--group-qubits <g>] [--window-host-budget-mb <m>]\n"
       "  compqsim_cli --help | --version | --check-config\n"
+      "\n"
+      "Codecs: raw, hipsz, pfpl, pfpl_raw, pfpl_xor, pcodec.\n"
+      "Defaults: pfpl_raw, fidelity target 0.999; RMS tolerance 0.001.\n"
+      "--abs-error-bound selects abs unless --error-control is explicit;\n"
+      "combining it with rms or fidelity is an error.\n"
       "\n"
       "Simulation runs the distributed execution engine (one rank per\n"
       "device): launch under mpirun; a bare run is a singleton.\n"
@@ -111,6 +123,81 @@ int run_qasm(const std::string& path, const std::string& action) {
   }
 }
 
+
+[[maybe_unused]] const char* control_name(compqsim::ErrorControl mode) {
+  switch (mode) {
+    case compqsim::ErrorControl::kAbsolute: return "abs";
+    case compqsim::ErrorControl::kRms: return "rms";
+    case compqsim::ErrorControl::kFidelity: return "fidelity";
+  }
+  return "unknown";
+}
+
+double parse_number(const std::string& flag, const std::string& value) {
+  char* end = nullptr;
+  errno = 0;
+  const double parsed = std::strtod(value.c_str(), &end);
+  if (value.empty() || end != value.c_str() + value.size() || errno == ERANGE ||
+      !std::isfinite(parsed)) {
+    throw std::invalid_argument("invalid finite number for " + flag + ": " + value);
+  }
+  return parsed;
+}
+
+std::size_t parse_size(const std::string& flag, const std::string& value) {
+  char* end = nullptr;
+  errno = 0;
+  const auto parsed = std::strtoull(value.c_str(), &end, 10);
+  if (value.empty() || value[0] == '-' || end != value.c_str() + value.size() ||
+      errno == ERANGE || parsed > std::numeric_limits<std::size_t>::max()) {
+    throw std::invalid_argument("invalid unsigned integer for " + flag + ": " + value);
+  }
+  return static_cast<std::size_t>(parsed);
+}
+
+compqsim::Options parse_simulate_options(int argc, char** argv) {
+  compqsim::Options options;
+  bool explicit_control = false;
+  bool explicit_abs = false;
+  for (int i = 0; i < argc; ++i) {
+    const std::string flag = argv[i];
+    if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
+    const std::string value = argv[++i];
+    if (flag == "--codec") {
+      options.codec = value;
+    } else if (flag == "--error-control") {
+      explicit_control = true;
+      if (value == "abs") options.error_control = compqsim::ErrorControl::kAbsolute;
+      else if (value == "rms") options.error_control = compqsim::ErrorControl::kRms;
+      else if (value == "fidelity") options.error_control = compqsim::ErrorControl::kFidelity;
+      else throw std::invalid_argument("unknown --error-control: " + value);
+    } else if (flag == "--abs-error-bound") {
+      explicit_abs = true;
+      options.abs_error_bound = parse_number(flag, value);
+    } else if (flag == "--rms-tolerance") {
+      options.rms_tolerance = parse_number(flag, value);
+    } else if (flag == "--fidelity-target") {
+      options.fidelity_target = parse_number(flag, value);
+    } else if (flag == "--block-qubits") {
+      options.block_qubits = parse_size(flag, value);
+    } else if (flag == "--group-qubits") {
+      options.group_qubits = parse_size(flag, value);
+    } else if (flag == "--window-host-budget-mb") {
+      options.window_host_budget_mb = parse_size(flag, value);
+    } else {
+      throw std::invalid_argument("unknown simulate option '" + flag + "'");
+    }
+  }
+  if (explicit_abs) {
+    if (explicit_control && options.error_control != compqsim::ErrorControl::kAbsolute) {
+      throw std::invalid_argument("--abs-error-bound conflicts with --error-control rms/fidelity");
+    }
+    options.error_control = compqsim::ErrorControl::kAbsolute;
+  }
+  options.validate();
+  return options;
+}
+
 #ifdef COMPQSIM_CLI_HAS_DIST
 
 // 读 QASM 文本(仅 rank0 读盘),字节广播(跨节点无共享路径假设)。
@@ -138,45 +225,18 @@ std::string broadcast_qasm_text(const std::string& path) {
   return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 
-int run_simulate(const std::string& path, int extra_argc, char** extra_argv) {
+int run_simulate(const std::string& path, const compqsim::Options& options) {
   const int rank = compqsim::execution_session_info().rank;
   const int size = compqsim::execution_session_info().size;
   try {
-    compqsim::Options options;
-    for (int i = 0; i < extra_argc; ++i) {
-      const std::string flag = extra_argv[i];
-      const std::string value = i + 1 < extra_argc ? extra_argv[i + 1] : "";
-      if (flag == "--codec") {
-        options.codec = value;
-        ++i;
-      } else if (flag == "--abs-error-bound") {
-        options.abs_error_bound = std::strtod(value.c_str(), nullptr);
-        ++i;
-      } else if (flag == "--block-qubits") {
-        options.block_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-        ++i;
-      } else if (flag == "--group-qubits") {
-        options.group_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-        ++i;
-      } else if (flag == "--window-host-budget-mb") {
-        options.window_host_budget_mb =
-            static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-        ++i;
-      } else {
-        std::fprintf(stderr, "[rank %d] compqsim_cli: unknown simulate option '%s'\n",
-                     rank, flag.c_str());
-        return 2;
-      }
-    }
-    options.validate();
 
     const std::string text = broadcast_qasm_text(path);
     const compqsim::Circuit circuit =
         compqsim::parse_qasm2(std::string_view(text), path);
     compqsim::validate_circuit(circuit);
 
-    std::printf("[rank %d/%d] simulating %zu-qubit circuit (codec=%s b=%zu g=%zu)\n",
-                rank, size, circuit.num_qubits, options.codec.c_str(),
+    std::printf("[rank %d/%d] simulating %zu-qubit circuit (codec=%s control=%s b=%zu g=%zu)\n",
+                rank, size, circuit.num_qubits, options.codec.c_str(), control_name(options.error_control),
                 options.block_qubits, options.group_qubits);
     std::fflush(stdout);
 
@@ -213,6 +273,23 @@ int run_simulate(const std::string& path, int extra_argc, char** extra_argv) {
                   rank, size, stats.encode_round_error_bounds.size());
       if (rank == 0) {
         std::printf("norm: %.12f\n", norm_value);
+      }
+    }
+    if (rank == 0) {
+      std::printf("compression: native_calls=%llu abs_rejections=%llu compress_ms=%.3f "
+                  "validation_ms=%.3f decode_ms=%.3f trials=%zu\n",
+                  static_cast<unsigned long long>(stats.native_compress_calls),
+                  static_cast<unsigned long long>(stats.abs_rejections),
+                  stats.codec_compress_ms, stats.codec_validation_ms, stats.codec_decode_ms,
+                  stats.compression_trials.size());
+      for (const auto& trial : stats.compression_trials) {
+        std::printf("compression_trial: stage=%zu attempt=%u accepted=%d exact=%d "
+                    "raw_bytes=%llu stored_bytes=%llu relative_l2=%.9g "
+                    "certificate_lower=%.12g certificate_upper=%.12g wall_ms=%.3f\n",
+                    trial.stage, trial.attempt, trial.accepted, trial.exact,
+                    static_cast<unsigned long long>(trial.raw_bytes),
+                    static_cast<unsigned long long>(trial.stored_bytes), trial.relative_l2,
+                    trial.certificate_lower, trial.certificate_upper, trial.wall_ms);
       }
     }
     std::fflush(stdout);
@@ -258,16 +335,26 @@ int main(int argc, char** argv) {
   const std::string path = argv[2];
   const std::string action = argv[3];
 
-#ifdef COMPQSIM_CLI_HAS_DIST
   if (action == "--simulate") {
+    compqsim::Options options;
+    try {
+      options = parse_simulate_options(argc - 4, argv + 4);
+    } catch (const std::invalid_argument& error) {
+      std::fprintf(stderr, "compqsim_cli: %s\n", error.what());
+      return 2;
+    }
+#ifdef COMPQSIM_CLI_HAS_DIST
     int& argc_ref = argc;
     char**& argv_ref = argv;
     compqsim::initialize_execution_session(argc_ref, argv_ref);
-    const int rc = run_simulate(path, argc - 4, argv + 4);
+    const int rc = run_simulate(path, options);
     compqsim::finalize_execution_session();
     return rc;
-  }
+#else
+    std::fprintf(stderr, "compqsim_cli: --simulate requires HIP and MPI support\n");
+    return 2;
 #endif
+  }
   if (action != "--check-circuit" && action != "--dump-circuit") {
 #ifdef COMPQSIM_CLI_HAS_DIST
     std::fprintf(stderr,

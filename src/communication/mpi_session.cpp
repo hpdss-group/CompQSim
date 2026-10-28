@@ -310,6 +310,13 @@ void allreduce_max_f64_span(double* values, std::size_t n) {
                 MPI_DOUBLE, MPI_MAX, session().comm);
 }
 
+void allreduce_sum_f64_span(double* values, std::size_t n) {
+  require_active("allreduce_sum_f64_span");
+  if (n == 0) return;
+  MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_sum_f64_span"),
+                MPI_DOUBLE, MPI_SUM, session().comm);
+}
+
 void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   require_active("broadcast_bytes");
   std::int64_t size = static_cast<std::int64_t>(buffer.size());
@@ -393,6 +400,8 @@ void session_abort(int code) {
 std::uint64_t allocate_run_id() {
   require_active("allocate_run_id");
   ExecutionSession& st = session();
+  if (st.next_run_id >= (std::uint64_t{1} << 63))
+    throw_invalid("session storage identity exhausted");
   const std::uint64_t id = st.next_run_id;
   ++st.next_run_id;  // SPMD 集体调用 → 各 rank 一致递增
   return id;

@@ -23,6 +23,7 @@
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
 #include "compression/block_format.hpp"
+#include "compression/error_control.hpp"
 #include "planner/execution_plan.hpp"
 
 namespace compqsim {
@@ -49,6 +50,7 @@ struct AsyncEncode {
     kRawReady = 0,      // Raw/回退:长度即块字节,可直接 persist
     kGuardPending,      // hipSZ 守护(max-abs)在途
     kCompressPending,   // 压缩在途,长度未就绪
+    kPlanarReady,       // Synchronous native roundtrip and quality are complete.
     kFailed = 0xFF,     // 推进失败(错误已抛出;终态)
   };
   Phase phase = Phase::kRawReady;
@@ -121,6 +123,11 @@ class ExecutionContext {
   virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
   // 等待全部已提交设备操作完成(载荷完成边界)。
   virtual void synchronize() = 0;
+
+  // A whole-stage attempt collects quality before any output replaces its source.
+  // relative_bound = .99 * trial.factor * trial.tau; exact keeps FP32 bits.
+  virtual void configure_trial(double relative_bound, bool exact, std::size_t expected_blocks) = 0;
+  virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;
 
   virtual const RunStats& stats() const = 0;
   virtual RunStats& stats() = 0;

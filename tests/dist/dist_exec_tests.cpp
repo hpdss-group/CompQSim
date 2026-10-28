@@ -27,6 +27,7 @@
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
 #include "communication/mpi_session.hpp"
+#include "runtime/errors.hpp"
 #include "runtime/simulate_internal.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "support/amplitude_checks.hpp"
@@ -111,6 +112,8 @@ TEST_CASE("alternate deterministic executor policy yields identical results", "[
   const World w = world();
   const Circuit circuit = layered_random_circuit(9, 4, 919191u);
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 3;
   options.group_qubits = 5;
 
@@ -150,6 +153,8 @@ TEST_CASE("alternate deterministic executor policy yields identical results", "[
     CHECK(a[i] == b[i]);
   }
   CHECK(baseline.norm() == shifted.norm());
+  CHECK(baseline.stats().attempted_groups == expected_groups_total(circuit, options));
+  CHECK(shifted.stats().attempted_groups == expected_groups_total(circuit, options));
   compqsim::test::require_fp32_amplitudes_close(
       b, compqsim::test::reference_statevector(circuit),
       compqsim::test::fp32_tolerance(circuit.ops.size()));
@@ -163,6 +168,8 @@ TEST_CASE("forced-sharding random circuits match the cpu reference", "[dist][exe
     const std::size_t n = cfg[0], b = cfg[1];
     const Circuit circuit = layered_random_circuit(n, 5, 20261009u + n);
     Options options;
+    options.codec = "raw";
+    options.error_control = compqsim::ErrorControl::kAbsolute;
     options.block_qubits = b;
     options.group_qubits = b + 2;
 
@@ -190,6 +197,8 @@ TEST_CASE("execution covers each planned group exactly once with exact results",
   const World w = world();
   const Circuit circuit = layered_random_circuit(9, 4, 424242u);
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 3;
   options.group_qubits = 5;  // num_blocks = 64,组数充足(group_count ≥ R)
 
@@ -254,6 +263,8 @@ TEST_CASE("collective queries agree with the reference", "[dist][query]") {
   const World w = world();
   const Circuit circuit = layered_random_circuit(8, 4, 777u);
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
 
@@ -290,6 +301,8 @@ TEST_CASE("amplitude fetch is bit-exact across np (owner decode + bcast)", "[dis
   // 求和归约(np>=2 时 +0.0 + -0.0 = +0.0),signbit 断言在此失败。
   const Circuit circuit = CircuitBuilder(2).x(1).z(1).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 1;  // 2 块;index 3 属块 1(owner = 1 mod R)
   options.group_qubits = 2;
 
@@ -313,6 +326,8 @@ TEST_CASE("window budget activation preserves results across ranks (np>=2)",
   }
   const Circuit circuit = layered_random_circuit(8, 3, 31337u);
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   options.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
@@ -336,6 +351,8 @@ TEST_CASE("hipsz engages within the error budget across ranks (np>=2)",
   }
   const Circuit circuit = layered_random_circuit(14, 4, 991u);
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 10;
   options.group_qubits = 12;
   options.codec = "hipsz";
@@ -360,9 +377,11 @@ TEST_CASE("hipsz engages within the error budget across ranks (np>=2)",
 TEST_CASE("persistent concentration beyond every completable path is rejected",
           "[dist][admission]") {
   // ③容量集中:少组多 rank(8 块 × 4 MiB,inner=2 ⇒ 仅 2 个组)时
-  // executor 发布使全部状态集中于 2 个 rank;紧预算(设备 26 MiB = 工作
-  // 集 16 + 余量,Host 1 MiB)下,集中 rank 的执行后持久量(16 MiB)
-  // 超过设备余量 + Host 余量的所有可完成路径 → 集体一致明确拒绝
+  // executor 发布使全部状态集中于 2 个 rank。Host 21 MiB 先容纳
+  // 4 个 pinned 槽(16 MiB)、初始化 seed(4 MiB)及元数据,避免提前
+  // 拒绝上下文。np=4 时设备 26 MiB 扣除工作集 16 MiB 与源分片
+  // 8 MiB 后剩 2 MiB;Host 扣除 pinned 后仅余不足 5 MiB,不足以
+  // 容纳 16 MiB 输出组的持久增量及交换 → 集体一致明确拒绝
   //(UniformConfigError,普通异常路径,不挂起/不 Abort)。
   // np ≤ 2 时组数 ≥ rank 数,无集中(每 rank 恰一组,占用不增),紧
   // 预算路径不触发 —— 仅在 np ≥ 4 断言拒绝;所有 np 断言放开预算正常。
@@ -371,14 +390,28 @@ TEST_CASE("persistent concentration beyond every completable path is rejected",
 
   if (w.size >= 4) {
     Options tight;
+    tight.codec = "raw";
+    tight.error_control = compqsim::ErrorControl::kAbsolute;
     tight.block_qubits = 19;
     tight.group_qubits = 21;
     tight.device_memory_budget_mb = 26;
-    tight.host_memory_budget_mb = 1;
-    REQUIRE_THROWS_AS(compqsim::simulate(circuit, tight), std::invalid_argument);
+    tight.host_memory_budget_mb = 21;
+    bool rejected_at_window = false;
+    try {
+      auto result = compqsim::simulate(circuit, tight);
+    } catch (const compqsim::UniformConfigError& error) {
+      rejected_at_window = true;
+      CHECK(std::string(error.what()).find(
+                "window admission: a single group is inadmissible") != std::string::npos);
+    }
+    REQUIRE(rejected_at_window);
   }
 
   Options open;
+
+  open.codec = "raw";
+
+  open.error_control = compqsim::ErrorControl::kAbsolute;
   open.block_qubits = 19;
   open.group_qubits = 21;
   auto result = compqsim::simulate(circuit, open);
@@ -390,6 +423,8 @@ TEST_CASE("empty shard boundary: blocks fewer than ranks", "[dist][boundary]") {
   // n=3, b=2 → 2 块;R>2 时高号 rank 空分片(合法)。
   const Circuit circuit = CircuitBuilder(3).h(0).cnot(0, 1).t(2).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 3;
 
@@ -406,6 +441,8 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
   // b = n(单块)且 g = n → 每 Stage 恰一组:窗口恒为单组。
   const Circuit circuit = CircuitBuilder(4).h(0).cnot(0, 3).t(1).build();
   Options options;  // 默认 b=min(n,16)=n → 单块单组
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
 
   auto result = compqsim::simulate(circuit, options);
   compqsim::test::require_fp32_amplitudes_close(
@@ -422,6 +459,8 @@ TEST_CASE("result batch and z-expectation boundaries", "[dist][query]") {
   // std::invalid_argument,空批次为合法空结果)。
   const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   auto result = compqsim::simulate(circuit, options);
@@ -451,6 +490,8 @@ TEST_CASE("result batch and z-expectation boundaries", "[dist][query]") {
 TEST_CASE("query digest rejects mismatched arguments across ranks", "[dist][digest]") {
   const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   auto result = compqsim::simulate(circuit, options);
@@ -476,6 +517,8 @@ TEST_CASE("query digest rejects mismatched arguments across ranks", "[dist][dige
 TEST_CASE("query digest rejects cross-result queries", "[dist][digest]") {
   const Circuit circuit = CircuitBuilder(5).h(0).cnot(0, 4).t(1).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   auto first = compqsim::simulate(circuit, options);
@@ -499,6 +542,8 @@ TEST_CASE("query digest rejects cross-result queries", "[dist][digest]") {
 TEST_CASE("stats is cached: root alone reading does not hang", "[dist][stats]") {
   const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   auto result = compqsim::simulate(circuit, options);
@@ -541,6 +586,8 @@ TEST_CASE("mqt 24q tier: analytic families exact, others invariant; dynamic reje
   for (const char* name : ok_cases) {
     const Circuit circuit = compqsim::load_qasm2(base + name + "_24q.qasm");
     Options options;  // 默认 b=min(24,16)=16 → 256 块,np=8 时 32 块/rank
+    options.codec = "raw";
+    options.error_control = compqsim::ErrorControl::kAbsolute;
     auto result = compqsim::simulate(circuit, options);
     if (std::string(name) == "ghz") {
       // GHZ = (|0…0⟩ + |1…1⟩)/√2:两端点模 1/√2,其余为 0。

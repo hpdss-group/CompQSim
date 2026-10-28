@@ -8,9 +8,14 @@
 //   - block_qubits:持久分块位宽 b;0 ⇒ min(n, 16)。
 //   - group_qubits:工作集总位宽上限(= b + 额外高位数);0 ⇒ min(n, 22)。
 //     工作集字节 = 8 * 2^group_qubits。
-//   - codec:块编码格式,"raw" | "hipsz"。
-//   - abs_error_bound:仅 codec=="hipsz" 时有效,每实分量的绝对误差界
-//     (严格界,不是相对界);必须 > 0 且有限。
+//   - codec:"raw" | "hipsz" | "pfpl" | "pfpl_raw" | "pfpl_xor" | "pcodec"。
+//     默认 pfpl_raw;生产态及门工作集均为 FP32 AoS。
+//   - error_control:有损编码使用 ABS、每阶段 RMS 或 basic fidelity model。
+//     默认 fidelity,目标 .999;Raw 恒等保存,忽略误差控制参数。
+//   - abs_error_bound:ABS 模式每实分量的严格绝对误差界,必须 > 0 且有限。
+//   - rms_tolerance:RMS 模式每阶段相对 L2 界;默认 1e-3。
+//   - fidelity_target:未归一化重叠 H 的目标,通过累计角度及范数预算
+//     约束压缩误差;该模型不包含 FP32 门计算舍入误差。
 //   - device_memory_budget_mb:设备显存预算(MiB);0 ⇒ 按设备当前空闲。
 //   - host_memory_budget_mb:Host 内存预算(MiB):会话内本 rank 的 Host 层
 //     总占用(持久载荷池+池空闲保留+pinned staging+查询缓存);超限时先
@@ -29,12 +34,17 @@
 
 namespace compqsim {
 
+enum class ErrorControl { kAbsolute, kRms, kFidelity };
+
 struct Options {
   int device_id = -1;
   std::size_t block_qubits = 0;
   std::size_t group_qubits = 0;
-  std::string codec = "raw";
+  std::string codec = "pfpl_raw";
   double abs_error_bound = 0.0;
+  ErrorControl error_control = ErrorControl::kFidelity;
+  double rms_tolerance = 1e-3;
+  double fidelity_target = .999;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;
   std::size_t aggregate_blocks = 8;

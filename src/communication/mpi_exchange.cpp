@@ -10,6 +10,7 @@
 #include <mpi.h>
 
 #include "build_config.hpp"
+#include "memory/memory_manager.hpp"
 #include "communication/mpi_internal.hpp"
 #include "communication/mpi_session.hpp"
 #include "spin_backoff.hpp"
@@ -69,6 +70,18 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   bool posted_ = false;
   bool requests_done_ = false;
 
+  std::string ledger_key = "exchange:" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
+  ~Op() override {
+    memory::MemoryManager::instance().note_external_host_usage(ledger_key, 0);
+  }
+  void report_ledger() {
+    std::uint64_t bytes = 0;
+    for (const auto& packet : outbound_packets) bytes += packet.second.capacity();
+    for (const auto& in : incoming) bytes += in.buffer.capacity();
+    bytes += requests.capacity() * sizeof(MPI_Request) + statuses_.capacity() * sizeof(MPI_Status);
+    memory::MemoryManager::instance().note_external_host_usage(ledger_key, bytes);
+  }
+
   // 保护区失败 → 作业级失败(先诊断后中止;绝不带在途请求展开)。
   [[noreturn]] void fail_job(const char* what) {
     std::fprintf(stderr, "[rank %d] compqsim: exchange protected region failure: %s\n",
@@ -106,6 +119,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         posted_ = false;
         outbound_packets.clear();
         incoming.clear();
+        report_ledger();
         finish_clean();  // 协同失败(请求已排干):槽位释放、可复用
         throw_exchange(reason);
       }
@@ -127,6 +141,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
       }
       outbound_packets.clear();
       incoming.clear();
+      report_ledger();
       finish_clean();
       return received;
     }
@@ -194,6 +209,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     // 发送缓冲请求完成后方可复用/释放(生命周期规则)。
     outbound_packets.clear();
     incoming.clear();
+    report_ledger();
     requests.clear();
     posted_ = false;
     finish_clean();
@@ -235,6 +251,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     finished = true;
     outbound_packets.clear();
     incoming.clear();
+    report_ledger();
     requests.clear();
     posted_ = false;
   }
@@ -417,6 +434,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       if constexpr (kContractChecks) {
         op->statuses_.assign(op->requests.size(), MPI_Status{});
       }
+      op->report_ledger();  // All potentially allocating bookkeeping precedes MPI posts.
       for (std::size_t i = 0; i < n_in; ++i) {
         Op::Incoming& in = op->incoming[i];
         MPI_Irecv(in.buffer.data(), static_cast<int>(in.length), MPI_BYTE, in.src,
@@ -438,6 +456,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       op->fail_job("unknown exception in exchange post region");
     }
   }
+  if (!op->posted_) op->report_ledger();
   return ExchangeOperation::make(std::move(op));
 }
 

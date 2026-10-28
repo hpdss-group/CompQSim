@@ -8,10 +8,10 @@
 //                 推导 + 调用清单独立得出,不以实测反填。
 //
 // 期望表口径 = 正式路径(契约检查/统计均关闭):
-//   simulate(budget==0): 每窗口 2 次交换 × (Alltoall + Alltoallv) 描述
+//   simulate(budget==0): 每窗口 1 次交换 × (Alltoall + Alltoallv) 描述
 //     协商,无任何 Allreduce/Allgather/Bcast;窗口数 W = Σ_stages ceil(组数/R)
 //     (budget==0 直接采用候选窗口,候选 = min(剩余组数, R))。
-//   simulate(budget 充足): 每窗口额外 +1 次准入 MIN Allreduce。
+//   simulate(budget 充足): 每窗口额外 MIN(宽度) + AND(预取) 两次 Allreduce。
 //   冷单块 amplitude: owner 解码 + 振幅 Bcast(长度+数据)= 2 次 Bcast,
 //     位精确不经算术。
 //   同块热查询: 缓存命中,0 次集体。
@@ -102,6 +102,8 @@ Circuit layered_circuit() {
 
 Options base_options() {
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   options.codec = "raw";
@@ -200,7 +202,7 @@ int main(int argc, char** argv) {
     ok = report("simulate-budget0", snapshot(), want, assert_mode) && ok;
   }
 
-  // ② simulate,budget=1MiB(充足;每窗口 +1 次准入 MIN)。
+  // ② simulate,budget=1MiB(充足;每窗口 MIN + AND)。
   {
     compqsim::SimulationResult r1 = [&] {
       compqsim_probe_begin("simulate-budget1m");
@@ -208,8 +210,9 @@ int main(int argc, char** argv) {
       compqsim_probe_end();
       return r;
     }();
-    // ③:每窗口准入 MIN ×1 + 输入交换 ×1(无回送)。
-    const unsigned long long want[5] = {W, W, W, 0, 0};
+    // Width and prefetch are distinct component-wise reductions; packing them
+    // into lexicographic MIN cannot implement both decisions correctly.
+    const unsigned long long want[5] = {2 * W, W, W, 0, 0};
     ok = report("simulate-budget1m", snapshot(), want, assert_mode) && ok;
     // 数值自检(区间外):缩窗不变性。
     const C a = r1.amplitude(3);

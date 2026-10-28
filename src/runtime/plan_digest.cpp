@@ -59,6 +59,9 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   for (const char c : options.codec) h.byte(static_cast<std::uint8_t>(c));
   h.byte(0);
   h.f64(options.abs_error_bound);
+  h.u32(static_cast<std::uint32_t>(options.error_control));
+  h.f64(options.rms_tolerance);
+  h.f64(options.fidelity_target);
 
   return h.state;
 }

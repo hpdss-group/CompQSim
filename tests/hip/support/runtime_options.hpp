@@ -16,10 +16,11 @@ inline Options runtime_options(std::size_t b, std::size_t g,
                                double abs_error_bound = 0.0) {
   Options options;
   options.device_id = 0;
+  options.codec = codec;
+  options.error_control = ErrorControl::kAbsolute;
   options.block_qubits = b;
   options.group_qubits = g;
   if (codec != "raw") {
-    options.codec = codec;
     options.abs_error_bound = abs_error_bound;
   }
   return options;

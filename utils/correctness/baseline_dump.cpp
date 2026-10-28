@@ -248,6 +248,7 @@ int main(int argc, char** argv) {
   options.block_qubits = b_arg;
   options.group_qubits = g_arg;
   options.codec = codec;
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.abs_error_bound = eb;
   options.validate();
 

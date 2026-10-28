@@ -269,12 +269,11 @@ TEST_CASE("forced device spill: end-to-end correctness and queries", "[memory][h
   auto& mgr = mem::MemoryManager::instance();
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
 
-  const compqsim::Circuit circuit = mixed_circuit(13);
-  compqsim::Options options = raw_options(9, 11);  // FP32 块 4KiB × 16 块 = 64KiB 态
+  const compqsim::Circuit circuit = mixed_circuit(20);
+  compqsim::Options options = raw_options(9, 11);  // FP32 块 4KiB，完整态 8MiB
   options.device_memory_budget_mb = 5;
-  // FP32 下 n/b/g 各增 1，保持迁移前状态、块与工作区的实际字节规模。
-  // 溢出由下方 device_spill_count() 断言验证；预算或上下文足迹的变化
-  // 不得把用例静默退化成未触发降级的成功路径。
+  // 状态自身 8MiB > 5MiB 设备预算，保证溢出而不依赖上下文内部常量；
+  // b/g 保持小工作区，Host 不限额，因此应可完成并正确查询。
   auto result = compqsim::simulate(circuit, options);
   CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
 
@@ -377,6 +376,11 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
                                               *context, state);
   std::vector<std::vector<std::byte>> snapshot;
   for (const auto& block : out0) {
+    if (block.meta.payload_len == 0) {
+      REQUIRE(block.meta.codec == compqsim::compression::kCodecZero);
+      snapshot.emplace_back();
+      continue;
+    }
     const std::byte* data = mem::block_payload_read(block);
     snapshot.emplace_back(data, data + block.meta.payload_len);
   }
@@ -384,6 +388,10 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
       compqsim::test::run_group_to_completion(stage, prep, it, 1, options,
                                               *context, state));
   for (std::size_t i = 0; i < out0.size(); ++i) {
+    if (out0[i].meta.payload_len == 0) {
+      CHECK(snapshot[i].empty());
+      continue;
+    }
     const std::byte* data = mem::block_payload_read(out0[i]);
     CHECK(std::equal(data, data + out0[i].meta.payload_len, snapshot[i].begin()));
   }

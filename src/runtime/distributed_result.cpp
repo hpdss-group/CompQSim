@@ -88,6 +88,10 @@ void verify_query_consistent(const char* tag, std::uint64_t run_id,
 std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& block,
                                     const StateLayout& layout, const Options& options,
                                     std::unique_ptr<ExecutionContext>& query_context) {
+  compression::validate_block_meta(block.meta);
+  if (block.meta.codec == compression::kCodecZero) {
+    return std::vector<StateAmplitude>(block.meta.amplitude_count, {0.0f, 0.0f});
+  }
   if (block.meta.codec == compression::kCodecRaw) {
     std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
     const std::uint64_t bytes =
@@ -110,7 +114,7 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
     std::memcpy(amps.data(), memory::block_payload_read(block), bytes);
     return amps;
   }
-  if (block.meta.codec != compression::kCodecHipSZ) {
+  if (!compression::is_lossy_codec(block.meta.codec)) {
     throw std::runtime_error("compqsim: unknown block codec \"" + block.meta.codec +
                              "\" in query decode");
   }

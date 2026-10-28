@@ -76,6 +76,7 @@ class MemoryManager {
   std::uint64_t create_auto_set();
   void destroy_set(std::uint64_t set_id);  // 释放全部记录与租约
   bool has_set(std::uint64_t set_id) const;
+  std::uint64_t metadata_bytes() const;
   bool sets_empty() const;  // finalize 契约断言用
 
   // ---- 块表(已发布记录;按 BlockId 组织) ----
@@ -230,7 +231,7 @@ class MemoryManager {
   std::uint64_t device_external_bytes(int device_id) const;
 
   std::map<std::uint64_t, Set> sets_;
-  std::uint64_t next_auto_set_ = 0;  // 自动身份从 1 起(0 保留 = 空门面)
+  std::uint64_t next_auto_set_ = std::uint64_t{1} << 63;  // Standalone sets cannot collide with session IDs.
   std::vector<std::unique_ptr<Slot>> slots_;
   std::vector<std::uint32_t> free_slot_indices_;
   std::multimap<std::uint64_t, Slot*> host_free_;   // capacity → 空闲 Host 槽

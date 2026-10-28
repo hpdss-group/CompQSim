@@ -13,12 +13,14 @@
 using compqsim::Options;
 
 TEST_CASE("options defaults are valid", "[options]") {
-  // 只钉外部承诺的默认语义(auto 设备、无损 codec、零误差界、默认可
+  // 只钉外部承诺的默认语义(auto 设备、pfpl_raw/H 控制、零 ABS 参数、默认可
   // 通过校验);内部调参默认(block/group/聚合/预算)是实现自由,不逐项
   // 钉板 —— 它们的行为契约由各自的使用方测试覆盖。
   Options options;
   REQUIRE(options.device_id == -1);  // auto:可见设备数/local rank 规则解析
-  REQUIRE(options.codec == "raw");   // 默认无损
+  REQUIRE(options.codec == "pfpl_raw");
+  REQUIRE(options.error_control == compqsim::ErrorControl::kFidelity);
+  REQUIRE(options.fidelity_target == 0.999);
   REQUIRE(options.abs_error_bound == 0.0);
   REQUIRE_NOTHROW(options.validate());
 }
@@ -85,19 +87,23 @@ TEST_CASE("options validates codec and error bound", "[options]") {
 
   Options hipsz;
   hipsz.codec = "hipsz";
+  hipsz.error_control = compqsim::ErrorControl::kAbsolute;
   hipsz.abs_error_bound = 1e-6;
   REQUIRE_NOTHROW(hipsz.validate());
 
   Options zero_bound;
   zero_bound.codec = "hipsz";
+  zero_bound.error_control = compqsim::ErrorControl::kAbsolute;
   CHECK_THROWS_AS(zero_bound.validate(), std::invalid_argument);
 
   Options nan_bound;
   nan_bound.codec = "hipsz";
+  nan_bound.error_control = compqsim::ErrorControl::kAbsolute;
   nan_bound.abs_error_bound = std::nan("");
   CHECK_THROWS_AS(nan_bound.validate(), std::invalid_argument);
 
   Options raw_with_bound;
+  raw_with_bound.codec = "raw";
   raw_with_bound.abs_error_bound = 1e-6;
   CHECK_THROWS_AS(raw_with_bound.validate(), std::invalid_argument);
 }
@@ -111,4 +117,35 @@ TEST_CASE("options validates memory budgets", "[options]") {
   Options overflow;
   overflow.device_memory_budget_mb = std::numeric_limits<std::size_t>::max();
   CHECK_THROWS_AS(overflow.validate(), std::invalid_argument);
+}
+
+TEST_CASE("all lossy codecs expose independent ABS RMS and fidelity controls", "[options]") {
+  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec"}) {
+    Options options;
+    options.codec = codec;
+    options.error_control = compqsim::ErrorControl::kAbsolute;
+    options.abs_error_bound = 1e-6;
+    CHECK_NOTHROW(options.validate());
+    for (const auto mode : {compqsim::ErrorControl::kRms, compqsim::ErrorControl::kFidelity}) {
+      options.error_control = mode;
+      CHECK_THROWS_AS(options.validate(), std::invalid_argument);  // explicit ABS conflicts
+      options.abs_error_bound = 0.0;
+      CHECK_NOTHROW(options.validate());
+      options.abs_error_bound = 1e-6;
+    }
+  }
+  Options bad;
+  bad.error_control = static_cast<compqsim::ErrorControl>(99);
+  CHECK_THROWS_AS(bad.validate(), std::invalid_argument);
+  for (const double value : {0.0, -1.0, std::nan(""), std::numeric_limits<double>::infinity()}) {
+    Options rms;
+    rms.rms_tolerance = value;
+    CHECK_THROWS_AS(rms.validate(), std::invalid_argument);
+    Options fidelity;
+    fidelity.fidelity_target = value;
+    CHECK_THROWS_AS(fidelity.validate(), std::invalid_argument);
+  }
+  Options impossible;
+  impossible.fidelity_target = 1.001;
+  CHECK_THROWS_AS(impossible.validate(), std::invalid_argument);
 }

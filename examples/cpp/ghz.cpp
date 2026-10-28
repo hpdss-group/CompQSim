@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
   const compqsim::Circuit circuit = builder.build();
 
   compqsim::Options options;
+  options.codec = "raw";  // 基础 HIP+MPI 示例不要求可选压缩库。
   options.validate();
   // 结果生命周期不得跨 finalize_execution_session(公共契约)。
   {

@@ -106,6 +106,17 @@ bool MemoryManager::has_set(std::uint64_t set_id) const {
 
 bool MemoryManager::sets_empty() const { return sets_.empty(); }
 
+std::uint64_t MemoryManager::metadata_bytes() const {
+  // Include every live source/candidate/result set and ordered-map node links.
+  std::uint64_t total = sets_.size() * (sizeof(Set) + sizeof(std::uint64_t) + 4 * sizeof(void*));
+  for (const auto& entry : sets_) {
+    total += entry.second.device_publish_order.capacity() * sizeof(BlockId);
+    total += entry.second.blocks.size() *
+             (sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*));
+  }
+  return total;
+}
+
 void MemoryManager::install_block(std::uint64_t set_id,
                                   compression::CompressedBlock&& block) {
   auto set_it = sets_.find(set_id);
@@ -773,6 +784,16 @@ std::uint64_t MemoryManager::demote_device_blocks(std::uint64_t set_id,
 
 void MemoryManager::note_external_device_usage(int device_id, const std::string& key,
                                                std::uint64_t bytes) {
+  if (bytes == 0) {
+    for (auto it = external_device_.begin(); it != external_device_.end(); ++it) {
+      if (it->first.first == device_id && it->first.second == key) {
+        external_device_.erase(it);
+        device_free_cache_.erase(device_id);
+        break;
+      }
+    }
+    return;
+  }
   const auto it = external_device_.find({device_id, key});
   if (it != external_device_.end() && it->second == bytes) {
     return;  // 登记值未变:不扰动 free 缓存
@@ -784,7 +805,8 @@ void MemoryManager::note_external_device_usage(int device_id, const std::string&
 }
 
 void MemoryManager::note_external_host_usage(const std::string& key, std::uint64_t bytes) {
-  external_host_[key] = bytes;
+  if (bytes == 0) external_host_.erase(key);
+  else external_host_[key] = bytes;
 }
 
 std::uint64_t MemoryManager::external_host_bytes() const {
@@ -818,6 +840,7 @@ compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta
 }
 
 const std::byte* block_payload_read(const compression::CompressedBlock& block) {
+  if (!block.meta.payload_len && block.meta.codec == compression::kCodecZero) return nullptr;
   return MemoryManager::instance().host_read(block.payload, block.meta.payload_len);
 }
 

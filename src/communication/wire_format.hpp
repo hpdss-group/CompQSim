@@ -1,4 +1,4 @@
-// 线格式 v1:块消息的显式序列化。小端、版本化;
+// 线格式 v2:块消息的显式序列化。小端、版本化;
 // 进程内 BlockMeta 原生对象(std::string/variant)不得直接充当协议,
 // 跨进程序列化只经本模块。聚合保持逻辑块边界(核心约定四):一条消息
 // 可含多块,块信封自描述,聚合不改变逻辑块大小、不重新压缩。
@@ -30,8 +30,8 @@ constexpr std::uint16_t kWireVersion = 2;
 // 消息头:固定 13 字节(magic u32, version u16, type u8, count u16, payload_len u32)。
 constexpr std::size_t kMessageHeaderSize = 13;
 // 块信封固定前缀:id u64, codec u8, format_version u16, amplitude_count u32,
-// payload_len u32(19 字节);codec 参数随 codec 追加(hipsz 再 +10)。
-constexpr std::size_t kEnvelopePrefixSize = 19;
+// payload_len u32, scalar_type u8, layout u8 (21 bytes).
+constexpr std::size_t kEnvelopePrefixSize = 21;
 
 // codec 注册表:线格式用 u8,进程内用字符串;两端必须一致。
 // 未知 codec(字符串或码)在此模块即抛错 —— 协议错误,不容忍转发。

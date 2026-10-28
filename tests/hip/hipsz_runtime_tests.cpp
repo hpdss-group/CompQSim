@@ -65,43 +65,40 @@ DistRun run_dist(const Circuit& circuit, const Options& options) {
 
 }  // namespace
 
-TEST_CASE("hipsz tiny blocks fall back to raw and stay exact", "[runtime][hipsz]") {
-  // b=5:nbEle=64,元数据区 1024B ≥ raw 256B → 逐块回退,结果应为精确 Raw。
+TEST_CASE("hipsz tiny blocks retain exact raw or zero planes", "[runtime][hipsz]") {
+  // b=5:原生平面包大于 Raw 平面；保留 Raw/Zero 平面，结果不含量化误差。
   const Circuit circuit = CircuitBuilder(8).h(0).cnot(0, 5).t(3).rz(0.5, 7).build();
   const Options options = hipsz_options(5, 7, 1e-6);
   auto result = compqsim::simulate(circuit, options);
 
-  // 计数断言仅在统计构建;误差轮次恒记录。
-#if COMPQSIM_PROFILING
-  const auto& stats = result.stats();
-  // 计数语义:raw_fallbacks(hipSZ 尝试后回退)与 encode_calls_raw(直接
-  // raw 编码)分开计;小块全部回退。
-  CHECK(stats.encode_calls_hipsz == 0);
-  CHECK(stats.raw_fallbacks > 0);
-  CHECK(stats.encode_calls_raw + stats.raw_fallbacks > 0);
-#endif
-  CHECK(result.stats().encode_round_error_bounds.size() >= 2);  // init + stage
+  // 每个真实原生尝试都记录；无收益的候选必须恢复原平面。
+  CHECK(result.stats().native_compress_calls > 0);
+  REQUIRE(result.stats().encode_round_error_bounds.size() >= 2);  // exact init + stage
+  CHECK(result.stats().encode_round_error_bounds.front() == 0.0);
 
   // 全回退 → 无压缩误差:对参考解释器达到 Raw 级容差。
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
   compqsim::test::require_fp32_amplitudes_close(compqsim::test::all_amplitudes(result, 8), want);
+  auto raw_result = compqsim::simulate(circuit, compqsim::test::runtime_options(5, 7));
+  CHECK(compqsim::test::all_amplitudes(result, 8) ==
+        compqsim::test::all_amplitudes(raw_result, 8));
 }
 
-TEST_CASE("hipsz unsafe error bound falls back per block", "[runtime][hipsz]") {
-  // eb=1e-12,|amp|~0.7:量化不安全 → 每块回退 Raw(有限但超支持域 ⇒ 回退,
-  // 不是模拟失败)。结果应与 Raw 同级精确。
+TEST_CASE("hipsz unsafe error bound retains planes exactly", "[runtime][hipsz]") {
+  // eb=1e-12,|amp|~0.7:量化不安全 → Raw/Zero 平面，不调用原生量化。
   const Circuit circuit = CircuitBuilder(8).h(0).cnot(0, 4).h(2).build();
   const Options options = hipsz_options(8, 10, 1e-12);
   auto result = compqsim::simulate(circuit, options);
-#if COMPQSIM_PROFILING
-  CHECK(result.stats().raw_fallbacks > 0);
-#endif
+  CHECK(result.stats().native_compress_calls == 0);
   compqsim::test::require_fp32_amplitudes_close(
       compqsim::test::all_amplitudes(result, 8), compqsim::test::reference_statevector(circuit));
+  auto raw_result = compqsim::simulate(circuit, compqsim::test::runtime_options(8, 10));
+  CHECK(compqsim::test::all_amplitudes(result, 8) ==
+        compqsim::test::all_amplitudes(raw_result, 8));
 }
 
 TEST_CASE("hipsz engages for large blocks within the error budget", "[runtime][hipsz]") {
-  // n=14, b=10, g=12:2 段 + 初始化 = 3 个编码轮次,全部 engage。
+  // n=14, b=10, g=12:初始化精确保留，门执行后才尝试有损编码。
   CircuitBuilder builder(14);
   builder.h(0).cnot(0, 11).cnot(0, 12).cnot(0, 13).t(1).rz(0.3, 5);
   const Circuit circuit = builder.build();
@@ -109,6 +106,9 @@ TEST_CASE("hipsz engages for large blocks within the error budget", "[runtime][h
   const double eb = 1e-6;
   const Options options = hipsz_options(10, 12, eb);
   auto result = compqsim::simulate(circuit, options);
+  CHECK(result.stats().native_compress_calls > 0);
+  REQUIRE_FALSE(result.stats().encode_round_error_bounds.empty());
+  CHECK(result.stats().encode_round_error_bounds.front() == 0.0);
 
 #if COMPQSIM_PROFILING
   const auto& stats = result.stats();
@@ -164,6 +164,15 @@ TEST_CASE("hipsz streaming init never materializes a dense host state", "[runtim
 
   const std::uint64_t dense_bytes = (std::uint64_t{1} << 14) * 8;
   const auto storage = state.storage_statistics();
+  REQUIRE(context->stats().encode_round_error_bounds.size() == 1);
+  CHECK(context->stats().encode_round_error_bounds.front() == 0.0);
+  CHECK(context->stats().native_compress_calls == 0);
+  CHECK(state.read_held(0).meta.codec == compqsim::compression::kCodecRaw);
+  for (compqsim::BlockId id = 1; id < p.layout.num_blocks(); ++id) {
+    CHECK(state.read_held(id).meta.codec == compqsim::compression::kCodecZero);
+    CHECK(state.read_held(id).meta.payload_len == 0);
+    CHECK(state.read_held(id).payload.null());
+  }
   INFO("payload=" << storage.payload_bytes << " peak=" << storage.peak_transient_bytes
                   << " dense=" << dense_bytes);
   // 峰值 = 持久载荷 + 单块暂存,远小于全稠密态。峰值为统计字段:仅契约/
@@ -177,29 +186,29 @@ TEST_CASE("hipsz streaming init never materializes a dense host state", "[runtim
 TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]") {
   // 大块 engage hipSZ 后,把一个块手工改写为 Raw(载荷 = 该块解码后的字节),
   // 查询仍正确:解码按块自身元数据分派,不依赖全局 codec。
-  const Circuit circuit = CircuitBuilder(12).h(0).cnot(0, 9).t(2).build();
-  const Options options = hipsz_options(8, 10, 1e-6);
+  const Circuit circuit = CircuitBuilder(14).h(0).cnot(0, 11).t(2).build();
+  const Options options = hipsz_options(10, 12, 1e-6);
 
   DistRun run = run_dist(circuit, options);
   auto& state = run.state;
   auto& context = run.context;
   REQUIRE(state.storage_statistics().block_count == (std::uint64_t{1} << 4));
 
-  // 用查询上下文解出块 3 的字节(与结果查询同一路径)。
+  // 用查询上下文解出块 0 的字节(与结果查询同一路径)。
   const compqsim::StateLayout& layout = state.layout();
-  const compqsim::compression::CompressedBlock& block3 = state.read_held(3);
-  REQUIRE(block3.meta.codec == compqsim::compression::kCodecHipSZ);
+  const compqsim::compression::CompressedBlock& block0 = state.read_held(0);
+  REQUIRE(block0.meta.codec == compqsim::compression::kCodecHipSZ);
   auto query_ctx = compqsim::create_query_context(options, layout);
-  query_ctx->upload_block(0, block3.meta, state.host_materialize(3),
-                          block3.meta.payload_len);
-  query_ctx->decode_block(0, block3.meta);
+  query_ctx->upload_block(0, block0.meta, state.host_materialize(0),
+                          block0.meta.payload_len);
+  query_ctx->decode_block(0, block0.meta);
   std::vector<std::byte> decoded(static_cast<std::size_t>(layout.block_bytes()));
   query_ctx->read_workspace(decoded.data(), layout.block_bytes());
   query_ctx->synchronize();
 
-  // 手工把块 3 改写为 Raw(其载荷即上面解出的字节)。
+  // 手工把块 0 改写为 Raw(其载荷即上面解出的字节)。
   compqsim::compression::CompressedBlock raw_block;
-  raw_block.id = 3;
+  raw_block.id = 0;
   raw_block.meta.codec = compqsim::compression::kCodecRaw;
   raw_block.meta.format_version = compqsim::compression::kFormatVersion;
   raw_block.meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
@@ -212,7 +221,7 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
               decoded.data(), decoded.size());
   state.publish(std::move(raw_block));
 
-  // 混合状态查询:块 3 走 Raw 路径,其余走 hipSZ;与参考态在误差预算内。
+  // 混合状态查询:块 0 走 Raw 路径,其余走 hipSZ;与参考态在误差预算内。
   compqsim::StageDistribution final_dist =
       compqsim::StageDistribution::initial(state.layout(), 1);
   auto result = compqsim::make_simulation_result(std::move(state), std::move(final_dist),
@@ -220,10 +229,10 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
                                                  context->stats(), options,
                                                  /*run_id=*/1);
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  const std::vector<C> got = compqsim::test::all_amplitudes(result, 12);
+  const std::vector<C> got = compqsim::test::all_amplitudes(result, 14);
   CHECK(compqsim::test::l2_error(got, want) <=
         compqsim::test::encode_error_l2_bound(
-            result.stats().encode_round_error_bounds, std::uint64_t{1} << 12) +
+            result.stats().encode_round_error_bounds, std::uint64_t{1} << 14) +
             compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 }
 

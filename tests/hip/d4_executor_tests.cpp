@@ -35,6 +35,8 @@ namespace {
 
 void check_blocked(const Circuit& circuit, std::size_t b, std::size_t g) {
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = b;
   options.group_qubits = g;
   SimulationResult result = compqsim::simulate(circuit, options);
@@ -83,6 +85,8 @@ TEST_CASE("outer cx applies x on matched groups of a superposed control",
   const Circuit circuit =
       CircuitBuilder(6).h(0).t(0).h(4).h(5).cnot(4, 0).t(1).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 3;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
@@ -103,6 +107,8 @@ TEST_CASE("outer cx with control prepared to one applies in every group",
   const Circuit circuit =
       CircuitBuilder(6).h(0).t(0).x(4).h(5).cnot(4, 0).t(1).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 3;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
@@ -119,6 +125,8 @@ TEST_CASE("outer cz applies z on the 11 sector of a live control",
   // 局部 Z 真实施加;恒 Skip/错位 Z 均可检出。
   const Circuit circuit = CircuitBuilder(6).h(1).h(3).h(5).cz(3, 1).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 3;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
@@ -136,6 +144,8 @@ TEST_CASE("both-outer cz scales only the 11 sector", "[runtime][d4]") {
   // 错行/错符号都会偏离参考。
   const Circuit circuit = CircuitBuilder(6).h(2).h(3).h(5).cz(2, 3).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 3;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
@@ -157,6 +167,8 @@ TEST_CASE("outer rz applies both branch phases on a superposed control",
   const Circuit circuit =
       CircuitBuilder(6).h(0).t(0).h(3).h(5).rz(0.9, 3).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 3;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
@@ -184,6 +196,8 @@ TEST_CASE("outer diagonal family applies per-group factors with live controls",
                               .rz(1.3, 4)
                               .build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 3;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
@@ -212,6 +226,8 @@ TEST_CASE("scale and gate interleave preserves order under a live control",
                               .t(0)
                               .build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 3;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
@@ -228,6 +244,8 @@ TEST_CASE("later mixing demotes an earlier conditional to a plain local gate",
   // (select 为空)——路径层面的降级断言,不钉 Inner 列表本身。
   const Circuit circuit = CircuitBuilder(4).h(0).rz(1.0, 3).h(3).build();
   Options options;
+  options.codec = "raw";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 3;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);

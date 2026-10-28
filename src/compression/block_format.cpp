@@ -1,6 +1,8 @@
 #include "compression/block_format.hpp"
 
 #include <stdexcept>
+#include <cmath>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -43,35 +45,75 @@ void CompressedBlock::reset() noexcept {
   payload = kNullBuffer;
 }
 
+bool is_lossy_codec(const std::string& codec) noexcept {
+  return codec == kCodecHipSZ || codec == kCodecPFPL || codec == kCodecPFPLRaw ||
+         codec == kCodecPFPLXor || codec == kCodecPcodec;
+}
+
 CodecParams make_requested_params(const std::string& codec, double abs_error_bound) {
-  if (codec == kCodecRaw) {
-    return RawParams{};
+  if (codec == kCodecRaw) return RawParams{};
+  if (!is_lossy_codec(codec)) throw_invalid("unknown codec: " + codec);
+  if (!(abs_error_bound >= 0.0) || !std::isfinite(abs_error_bound)) {
+    throw_invalid("invalid compression bound");
   }
-  if (codec == kCodecHipSZ) {
-    if (!(abs_error_bound > 0.0)) {
-      throw_invalid("hipsz codec requires abs_error_bound > 0");
+  PlanarParams params;
+  params.codec = codec;
+  for (auto& plane : params.planes) plane.error_bound = abs_error_bound;
+  return params;
+}
+
+void validate_block_meta(const BlockMeta& meta) {
+  if (meta.format_version != kFormatVersion || meta.scalar_type != ScalarType::kFp32)
+    throw_invalid("unsupported block version or scalar type");
+  if (!meta.amplitude_count) throw_invalid("empty amplitude block");
+  const std::uint64_t raw = std::uint64_t(meta.amplitude_count) * 8;
+  if (meta.codec == kCodecRaw) {
+    if (meta.layout != PayloadLayout::kAoS ||
+        !std::holds_alternative<RawParams>(meta.params) || meta.payload_len != raw)
+      throw_invalid("invalid FP32 AoS Raw metadata");
+    return;
+  }
+  if (meta.codec == kCodecZero) {
+    if (meta.layout != PayloadLayout::kAoS || meta.payload_len ||
+        !std::holds_alternative<ZeroParams>(meta.params))
+      throw_invalid("invalid zero-block metadata");
+    return;
+  }
+  const auto* p = std::get_if<PlanarParams>(&meta.params);
+  if (!is_lossy_codec(meta.codec) || meta.layout != PayloadLayout::kPlanar || !p ||
+      p->codec != meta.codec) throw_invalid("invalid planar block metadata");
+  std::uint64_t length = 0;
+  for (const auto& plane : p->planes) {
+    length += plane.payload_len;
+    switch (plane.kind) {
+      case PlaneKind::kZero:
+        if (plane.payload_len || plane.error_bound != 0) throw_invalid("invalid zero plane");
+        break;
+      case PlaneKind::kRaw:
+        if (plane.payload_len != raw / 2 || plane.error_bound != 0)
+          throw_invalid("invalid Raw plane");
+        break;
+      case PlaneKind::kNative:
+        if (!plane.payload_len || !(plane.error_bound > 0) || !std::isfinite(plane.error_bound) ||
+            double(float(plane.error_bound)) != plane.error_bound)
+          throw_invalid("invalid native plane");
+        if (meta.codec == kCodecPcodec && (raw / 2) % 16384)
+          throw_invalid("unaligned Pcodec plane geometry");
+        break;
+      default: throw_invalid("unknown plane kind");
     }
-    HipSZParams params;
-    params.mode = 0;
-    params.error_bound = abs_error_bound;
-    params.component_layout = 0;
-    return params;
   }
-  throw_invalid("unknown codec \"" + codec + "\"");
+  if (length != meta.payload_len || length + kPlanarParamsBytes >= raw)
+    throw_invalid("invalid planar payload length");
 }
 
 std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits) {
-  const std::uint64_t amps = std::uint64_t{1} << block_qubits;
-  if (codec == kCodecRaw) {
-    return amps * sizeof(StateAmplitude);
-  }
-  if (codec == kCodecHipSZ) {
-    const std::uint64_t nb_ele = amps * 2;  // 交错 re/im 的 float 数
-    const std::uint64_t payload_blocks = (nb_ele + 31) / 32;
-    const std::uint64_t rate_ofs = ((nb_ele + 32767) / 32768) * 1024;
-    return payload_blocks * 129 + rate_ofs;
-  }
-  throw_invalid("max_encoded_bytes: unknown codec \"" + codec + "\"");
+  if (block_qubits > 59) throw_invalid("block width exceeds byte-count range");
+  if (codec != kCodecRaw && codec != kCodecZero && !is_lossy_codec(codec))
+    throw_invalid("max_encoded_bytes: unknown codec: " + codec);
+  // Persisted capacity is distinct from native scratch capacity. The adapter
+  // selects whole-block Raw whenever a serialized planar block is no smaller.
+  return (std::uint64_t{1} << block_qubits) * 8;
 }
 
 }  // namespace compression

@@ -19,12 +19,18 @@
 
 #include "core/buffer_handle.hpp"
 #include "core/layout.hpp"
+#include "compression/plane_format.hpp"
 
 namespace compqsim {
 namespace compression {
 
 inline constexpr const char* kCodecRaw = "raw";
 inline constexpr const char* kCodecHipSZ = "hipsz";
+inline constexpr const char* kCodecPFPL = "pfpl";
+inline constexpr const char* kCodecPFPLRaw = "pfpl_raw";
+inline constexpr const char* kCodecPFPLXor = "pfpl_xor";
+inline constexpr const char* kCodecPcodec = "pcodec";
+inline constexpr const char* kCodecZero = "zero";
 
 // 当前编码格式版本(载荷布局随版本演进;解码按块自身 format_version)。
 inline constexpr std::uint16_t kFormatVersion = 2;
@@ -32,18 +38,21 @@ inline constexpr std::uint16_t kFormatVersion = 2;
 // Codec 私有参数(按 codec 解释;Raw 无参数)。
 struct RawParams {};
 
+// Compatibility for internal encode requests only; v2 persisted blocks use PlanarParams.
 struct HipSZParams {
   std::uint8_t mode = 0;              // 0 = plain(本 vendored 版本仅此模式)
   double error_bound = 0.0;           // 实际编码采用的绝对误差界(每实分量)
   std::uint8_t component_layout = 0;  // 0 = 交错 re/im(AoS)
 };
 
-using CodecParams = std::variant<RawParams, HipSZParams>;
+using CodecParams = std::variant<RawParams, HipSZParams, PlanarParams, ZeroParams>;
 
 // 公共块描述:随块持久,解码仅凭块自身元数据,不依赖全局 Options。
 struct BlockMeta {
   std::string codec = kCodecRaw;
   std::uint16_t format_version = kFormatVersion;
+  ScalarType scalar_type = ScalarType::kFp32;
+  PayloadLayout layout = PayloadLayout::kAoS;
   std::uint32_t amplitude_count = 0;  // 2^b
   std::uint32_t payload_len = 0;
   CodecParams params = RawParams{};
@@ -74,11 +83,12 @@ struct CompressedBlock {
 // 请求参数的规范化构造(Options → CodecParams;非法组合抛 invalid_argument)。
 CodecParams make_requested_params(const std::string& codec, double abs_error_bound);
 
-// 每块编码载荷的保守容量上界(字节)。
-//   raw:块字节精确(2^b × 8);
-//   hipsz(plain f32):ceil(nbEle/32)×129B + ceil(nbEle/32768)×1024B,
-//     nbEle = 2^(b+1)(交错 re/im 的 float 数)。实例测试只能验证不能
-//     证明该界。
+bool is_lossy_codec(const std::string& codec) noexcept;
+// These checks are required in Release as well as Debug before any device decode.
+void validate_block_meta(const BlockMeta& meta);
+
+// 最终持久载荷上界(2^b × 8 字节)。平面压缩加元数据不更小时选 Raw;
+// 原生编码输出和 scratch 的分配上界由 backend 独立计算。
 std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits);
 
 }  // namespace compression

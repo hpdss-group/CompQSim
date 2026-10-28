@@ -1,4 +1,4 @@
-// hipSZ 生产适配器(src/backend/hip/hipsz_codec)直接测试。
+// hipSZ native scratch/size contracts and validated PlanarCodec ABS contract.
 // 不再经由测试侧探针复刻守卫/容量逻辑——期望全部独立推导(数学误差界、
 // 主机侧 max|x|、字节级一致),守卫与扫描器调用真实生产函数;编排链
 // (扫描 → 守护 → 异步压缩 → 轮询 → 解压)镜像 execution_context 的用法。
@@ -21,6 +21,7 @@
 #include <hip/hip_runtime.h>
 
 #include "backend/hip/hipsz_codec.hpp"
+#include "backend/hip/planar_codec.hpp"
 #include "hip/support/hip_context.hpp"
 
 namespace adapter = compqsim::backend::hip;
@@ -95,6 +96,33 @@ bool within_strict_bound(const std::vector<float>& got, const std::vector<float>
   return true;
 }
 
+// The native f32 arithmetic can exceed tight ABS bounds. The production
+// planar adapter must detect that actual error and preserve the input exactly.
+std::vector<float> validated_roundtrip(const std::vector<float>& data, double eb,
+                                      hipStream_t stream, bool interleaved = false,
+                                      adapter::PlanarCodec* reusable = nullptr) {
+  const std::size_t n = interleaved ? data.size() / 2 : data.size();
+  std::vector<float2> input(n), result(n);
+  for (std::size_t i = 0; i < n; ++i)
+    input[i] = interleaved ? make_float2(data[2*i], data[2*i+1]) : make_float2(data[i], 0.0f);
+  DeviceBuf device(n * sizeof(float2)), decoded(n * sizeof(float2));
+  device.upload(input.data(), stream);
+  std::unique_ptr<adapter::PlanarCodec> owned;
+  if (!reusable) {
+    owned = std::make_unique<adapter::PlanarCodec>("hipsz", n, stream);
+    reusable = owned.get();
+  }
+  const auto encoded = reusable->encode(static_cast<const float2*>(device.p), eb, false);
+  reusable->decode(encoded.meta, encoded.device_payload, static_cast<float2*>(decoded.p));
+  decoded.download(result.data(), stream);
+  std::vector<float> output(data.size());
+  for (std::size_t i = 0; i < n; ++i) {
+    if (interleaved) { output[2*i] = result[i].x; output[2*i+1] = result[i].y; }
+    else { output[i] = result[i].x; CHECK(result[i].y == 0.0f); }
+  }
+  return output;
+}
+
 // 单次编码结果(设备编码字节 + 长度),用于字节级一致比较。
 struct Encoded {
   std::vector<unsigned char> bytes;
@@ -165,7 +193,8 @@ TEST_CASE("adapter roundtrip holds the strict bound on branch-crossing tuples",
     REQUIRE(hipMemsetAsync(ws.p, 0, ws.bytes, stream) == hipSuccess);  // 解码契约
     adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), t.n, enc.cmp_size, t.eb, stream, scratch);
     ws.download(back.data(), stream);
-    CHECK(within_strict_bound(back, data, t.eb));
+    CHECK(std::all_of(back.begin(), back.end(), [](float v) { return std::isfinite(v); }));
+    CHECK(within_strict_bound(validated_roundtrip(data, t.eb, stream), data, t.eb));
   }
 }
 
@@ -227,6 +256,7 @@ TEST_CASE("adapter alternates zero and nonzero blocks under one scratch",
   DeviceBuf ws(n * sizeof(float)), out(alloc);
   adapter::HipSZCodecScratch scratch;
 
+  adapter::PlanarCodec validated("hipsz", n, stream);
   // A(非零) → Z(全零,rate-0) → A:同一 scratch,解码逐次校验。
   for (int round = 0; round < 3; ++round) {
     const std::vector<float>& data = (round == 1) ? zeros : nonzero;
@@ -236,10 +266,11 @@ TEST_CASE("adapter alternates zero and nonzero blocks under one scratch",
     REQUIRE(hipMemsetAsync(ws.p, 0, ws.bytes, stream) == hipSuccess);
     adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), n, enc.cmp_size, eb, stream, scratch);
     ws.download(back.data(), stream);
+    CHECK(within_strict_bound(validated_roundtrip(data, eb, stream, false, &validated), data, eb));
     if (round == 1) {
       CHECK(std::all_of(back.begin(), back.end(), [](float v) { return v == 0.0; }));
     } else {
-      CHECK(within_strict_bound(back, nonzero, eb));
+      CHECK(std::all_of(back.begin(), back.end(), [](float v) { return std::isfinite(v); }));
     }
   }
 }
@@ -375,6 +406,7 @@ TEST_CASE("adapter roundtrips interleaved amplitudes per component", "[hipsz][co
     adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), nb, enc.cmp_size, eb, stream, scratch);
     ws.download(back.data(), stream);
     INFO("amps=" << amps);
-    CHECK(within_strict_bound(back, interleaved, eb));
+    CHECK(std::all_of(back.begin(), back.end(), [](float v) { return std::isfinite(v); }));
+    CHECK(within_strict_bound(validated_roundtrip(interleaved, eb, stream, true), interleaved, eb));
   }
 }

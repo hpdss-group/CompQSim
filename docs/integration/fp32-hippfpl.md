@@ -66,7 +66,7 @@ RMS/basic H 都先构建独立候选存储集合，全部 rank 完成质量归�
 
 | 依赖 | 本轮固定版本 | 本地验收位置 |
 |---|---|---|
-| hipPFPL | `207fc1b30f973162fddc18ccfc54a8ded9a2c9de` | `/workspace/hipPFPL-dcu`，源码只读 |
+| hipPFPL | `b8e1945a68d82666786e8af181a060dc2a3d6159` | `/workspace/hipPFPL-dcu`，源码只读 |
 | hipSZ | `edaa03ffb5f8bfaea8190ea84d8c359ae0a8c1de` | `third-party/hipSZ/install` |
 | Catch2 | v3.5.2 / `05e10dfccc28c7f973727c54f850237d07d5e10f` | `third-party/Catch2` |
 | 工具链 | DTK 26.04，HIP target `gfx936` | `/opt/dtk-26.04` |
@@ -88,6 +88,8 @@ CMake 校验 hipPFPL 提交和 native 源码状态，在 CompQSim 构建树内�
 设备准入包括工作集、持久载荷、编码输入、split/trial/concat、两个原生包缓冲、归约和原生 scratch；Host 包括四个 pinned staging 槽、原生 pinned 读回及整阶段质量摘要。Pcodec scratch 包括模型表、排序和 hipCUB 构造期临时容量，不能只用最终 Raw 包界估算。候选与旧状态提交前共存，预算需计入该峰值。
 
 ## 验收证据
+
+2026-10-28 更正了本次工作的 Git 作者与提交者。下述日志中的旧提交号保持当时记录；对应的新提交内容树完全相同，见[署名更正映射](authorship-rewrite-20261028.md)。当前依赖固定值已更新为更正后的 hipPFPL 提交。
 
 本轮最终代码为 `dev_ztx` 上的 `d945be254c88b0a9138bd7f3a2f28e30dff16c44`，前序 FP32 提交为 `6855905`。以下 2026-10-28 日志记录开发期间各轮工作树，最终定向回归覆盖后续增量；不将它们表述为同一个最终 HEAD 上重新全跑。日志路径相对仓库根，属于本地构建产物，不保证随源码分发。测试期间未修改固定 hipPFPL 原生源码。Catch2 用例数、矩阵场景数和 CTest 注册项数是不同口径。
 

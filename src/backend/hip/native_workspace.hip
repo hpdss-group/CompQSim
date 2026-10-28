@@ -21,7 +21,7 @@ constexpr std::uint64_t kStreams = 256;
 constexpr std::uint64_t kScratchWords = 512 * 10 / 8 + 2;
 
 // Only allocation-layout mirrors, not codec implementation. These correspond
-// to codecs/Pcodec/src/detail/{engine,histogram}.cuh at 207fc1b. CMake rejects
+// to codecs/Pcodec/src/detail/{engine,histogram}.cuh at b8e1945. CMake rejects
 // native source changes; the assertions make a different host ABI fail closed.
 using Word = unsigned long long;
 struct BinLayout {

@@ -1,0 +1,91 @@
+{
+  "date": "2026-10-28",
+  "author_name": "moranzhiyuan",
+  "author_email": "269915272+moranzhiyuan@users.noreply.github.com",
+  "committer_name": "moranzhiyuan",
+  "committer_email": "269915272+moranzhiyuan@users.noreply.github.com",
+  "trees_and_messages_preserved": true,
+  "author_and_committer_dates_preserved": true,
+  "mappings": [
+    {
+      "repository": "hipPFPL",
+      "old": "91ae3446b017ba516a18bb20fea69080b61c72d5",
+      "new": "4db30325c116af325435ea848409922fbf4b1bdc"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "3b0d73305eb94e553dcc275dc28344fa172eaae4",
+      "new": "7036ebae7c0997f411af296e39bf02f991eba495"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "cd841acc4a5939cbfdebf8cd8963d5cf7c1da6ce",
+      "new": "49590b21383805e3bff6b873c294d4e3fb7f1e62"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "877605f7e5be93d4fb22bfe7a36d97e379781056",
+      "new": "c0cc8861f968292ac6d375300eb507c59a6b862e"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "82e031bf54c459aacb912c3653f07e0349c52c33",
+      "new": "5bc0900ba68d4f3db6a63e18f2bd20b15456005c"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "3eef312e10abc56c529b1f20c09ff945bc12b9ca",
+      "new": "d8cf92d0128cda1df63cdc515f4290b6ae47d0fe"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "db6bf5ec204aa73b1f56e90c999d41ace187704a",
+      "new": "4590d5510daea37dfae192a3d1efe392a4193a5e"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "91b216040b1f53889d151a309b248fa9939b1d55",
+      "new": "c82a9ad29ab13bfa8149e3ccdd005ce506bc965d"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "1d4ad844398cb6503ccbab90d29d29ccb7dd5919",
+      "new": "833795cc5f099d6a1c793c64cef5990cdb7e2ca1"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "6c37f582475e660e5696d24f501fcc8b9537a73c",
+      "new": "a9ddf5d92fd97c24502bc6aa5cd42e177db1af73"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "f9635be07eba2799be40aa2328549625875d2953",
+      "new": "bc512df66b3541d5433a2dd7697bba44fe1b4a0d"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "ddeacc85a9eeef48d6c274ff750d733f6d8f8c8d",
+      "new": "2a04ddb5bdecf22b8c7502b1d7347629e684a644"
+    },
+    {
+      "repository": "hipPFPL",
+      "old": "207fc1b30f973162fddc18ccfc54a8ded9a2c9de",
+      "new": "b8e1945a68d82666786e8af181a060dc2a3d6159"
+    },
+    {
+      "repository": "CompQSim",
+      "old": "6855905e353c30f5b656597c8b8e85c80b289d30",
+      "new": "28d246266f2395e13f8dda01c495dafc69cb67c7"
+    },
+    {
+      "repository": "CompQSim",
+      "old": "d945be254c88b0a9138bd7f3a2f28e30dff16c44",
+      "new": "b340238de4e1d5abe39a5587b79a8c9786b8b6d1"
+    },
+    {
+      "repository": "CompQSim",
+      "old": "4b85edf7d1c14c120b6a07fe9486299922b84a09",
+      "new": "1fbee37b3b48a8ecdfaa9044f400ffa6c14b4a81"
+    }
+  ]
+}

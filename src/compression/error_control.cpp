@@ -334,6 +334,96 @@ void ErrorController::set_trial_factor(double factor) {
   factor_ = factor;
 }
 
+double ErrorController::predict_next_factor(const StageQuality& quality,
+                                            const TrialProposal& accepted,
+                                            bool absolute) const {
+  // Forecast only immediately after an accepted lossy H stage. In particular,
+  // a stale summary must not undo a real rejection or the exact reset to 1.5.
+  if (mode_ != ControlMode::kFidelityModel || complete() || completed_stages_ == 0 ||
+      attempt_ != 0 || accepted.stage != completed_stages_ - 1 || accepted.exact ||
+      accepted.attempt >= kLossyAttempts || !(accepted.factor > 0.0) ||
+      !std::isfinite(accepted.factor) || accepted.factor != factor_ ||
+      !(accepted.tau > 0.0) || !std::isfinite(accepted.tau) || !valid_quality(quality))
+    return factor_;
+  const auto next = proposal();
+  if (next.exact || !(next.tau > 0.0) || !std::isfinite(next.tau)) return factor_;
+
+  const double c = quality.moments.e / quality.moments.n;
+  const double b = std::expm1(quality.log_norm) - c;
+  const double r = quality.residual / quality.moments.n;
+  // An exact Raw/zero fallback contains no useful information about how much a
+  // larger quantization step would cost. Never grow solely from its zero error.
+  if (!(c > 0.0) || !std::isfinite(c) || !std::isfinite(b) ||
+      !(r >= 0.0) || !std::isfinite(r)) return factor_;
+
+  const double log_cos = std::log(std::cos(used_angle_));
+  const double lower_slack = used_log_norm_ + 2.0 * log_cos - std::log1p(-next.delta);
+  const double upper_slack = std::log1p(next.delta) - used_log_norm_;
+  const double angle_share = std::max(0.0, angle_cap_ - used_angle_) /
+                            double(stage_count_ - completed_stages_);
+  if (!(lower_slack > 0.0) || !std::isfinite(lower_slack) ||
+      !(upper_slack > 0.0) || !std::isfinite(upper_slack) ||
+      !(angle_share > 0.0) || !std::isfinite(angle_share)) return factor_;
+
+  constexpr double utilization = 0.8;
+  constexpr double max_scale = 2.0;
+  const auto feasible = [&](double s) {
+    // v(s)=u+s*(v-u) predicts a fixed error direction, not a native-codec
+    // guarantee. log1p retains tiny signed norm changes in the model budget.
+    const double norm_change = s * std::fma(c, s, b);
+    const double norm_ratio = 1.0 + norm_change;
+    if (!(norm_ratio > 0.0) || !std::isfinite(norm_ratio)) return false;
+    const double orthogonal_fraction = s * s * r / norm_ratio;
+    if (!(orthogonal_fraction >= 0.0) || orthogonal_fraction > 1.0) return false;
+    const double alpha = std::asin(std::sqrt(orthogonal_fraction));
+    if (alpha > angle_share || !(used_angle_ + alpha < kHalfPi)) return false;
+    const double log_norm = std::log1p(norm_change);
+    const double lower_cost = -log_norm +
+        2.0 * (log_cos - std::log(std::cos(used_angle_ + alpha)));
+    return std::isfinite(log_norm) && std::isfinite(lower_cost) &&
+           log_norm <= utilization * upper_slack && lower_cost <= utilization * lower_slack;
+  };
+
+  double scale = max_scale;
+  if (!feasible(scale)) {
+    // Signed norm changes can make the model nonmonotone. Look from the growth
+    // cap downward before refining a feasible/infeasible local bracket; do not
+    // assume the entire interval has a single acceptance boundary. This bounded
+    // CPU solve may conservatively miss a narrow disconnected feasible region.
+    constexpr unsigned intervals = 64;
+    double lo = 0.0, hi = max_scale;
+    for (unsigned i = intervals; i > 0; --i) {
+      const double candidate = max_scale * double(i - 1) / double(intervals);
+      if (feasible(candidate)) {
+        lo = candidate;
+        break;
+      }
+      hi = candidate;
+    }
+    for (unsigned i = 0; i < 48; ++i) {
+      const double mid = lo + (hi - lo) * 0.5;
+      if (feasible(mid)) lo = mid;
+      else hi = mid;
+    }
+    scale = lo;
+  }
+  if (!(scale > 0.0)) return factor_;
+
+  // The model scale is an actual error-scale ratio. RMS already changes its
+  // base tolerance through tau, so cancel that change instead of counting it
+  // a second time. Wider intermediates avoid avoidable product/ratio overflow.
+  long double prediction = static_cast<long double>(accepted.factor) * scale;
+  if (!absolute)
+    prediction *= static_cast<long double>(accepted.tau) / next.tau;
+  if (!(prediction > 0.0L) || !std::isfinite(prediction) ||
+      prediction > std::numeric_limits<double>::max()) return factor_;
+  const double factor = static_cast<double>(prediction);
+  const double tolerance = next.tau * factor;
+  if (!(factor > 0.0) || !std::isfinite(factor) ||
+      !(tolerance > 0.0) || !std::isfinite(tolerance)) return factor_;
+  return factor;
+}
+
 void ErrorController::commit(const StageQuality& candidate) {
   if (!accepts(candidate)) {
     throw std::invalid_argument("compqsim: cannot commit a rejected compression candidate");

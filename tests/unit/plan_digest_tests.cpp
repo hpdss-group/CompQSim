@@ -88,6 +88,9 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
     Options interleaved = fidelity;
     interleaved.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
     CHECK(fingerprint_of(circuit, interleaved) != h);
+    Options predictive = fidelity;
+    predictive.fidelity_predictor = compqsim::FidelityPredictor::kFeedback;
+    CHECK(fingerprint_of(circuit, predictive) != h);
     Options rms = fidelity;
     rms.error_control = compqsim::ErrorControl::kRms;
     const auto r = fingerprint_of(circuit, rms);

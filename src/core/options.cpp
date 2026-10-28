@@ -80,6 +80,12 @@ void Options::validate() const {
   if (fidelity_layout == FidelityLayout::kInterleaved &&
       (error_control != ErrorControl::kFidelity || codec == "raw"))
     throw_invalid("interleaved fidelity layout requires a lossy codec with fidelity control");
+  if (fidelity_predictor != FidelityPredictor::kBaseline &&
+      fidelity_predictor != FidelityPredictor::kFeedback)
+    throw_invalid("unknown fidelity predictor");
+  if (fidelity_predictor == FidelityPredictor::kFeedback &&
+      (error_control != ErrorControl::kFidelity || codec == "raw"))
+    throw_invalid("fidelity prediction requires a lossy codec with fidelity control");
   if (fidelity_proposal == FidelityProposal::kAbsolute) {
     if (error_control != ErrorControl::kFidelity || codec == "raw")
       throw_invalid("absolute fidelity proposals require a lossy codec with fidelity control");

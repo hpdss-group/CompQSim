@@ -43,6 +43,8 @@ enum class FidelityProposal { kPlaneRms, kAbsolute };
 // Layout of the stream passed to the codec under H control. The gate working
 // state remains AoS; interleaved RMS proposals use all 2N scalar components.
 enum class FidelityLayout { kPlanar, kInterleaved };
+// Predict the next stage's first proposal from accepted roundtrip quality.
+enum class FidelityPredictor { kBaseline, kFeedback };
 // hipSZ ABS can preserve the original interleaved stream or use two planes.
 // Fidelity has its own layout selection and always measures roundtrip quality.
 enum class HipSZLayout { kInterleaved, kPlanar };
@@ -66,6 +68,7 @@ struct Options {
   // The factor is inherited across stages and reset after exact fallback.
   FidelityProposal fidelity_proposal = FidelityProposal::kPlaneRms;
   FidelityLayout fidelity_layout = FidelityLayout::kPlanar;
+  FidelityPredictor fidelity_predictor = FidelityPredictor::kBaseline;
   double fidelity_abs_error_bound = 0.0;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;

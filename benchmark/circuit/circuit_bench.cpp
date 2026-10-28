@@ -370,6 +370,7 @@ struct Args {
   compqsim::FidelitySearch fidelity_search = compqsim::FidelitySearch::kBaseline;
   compqsim::FidelityProposal fidelity_proposal = compqsim::FidelityProposal::kPlaneRms;
   compqsim::FidelityLayout fidelity_layout = compqsim::FidelityLayout::kPlanar;
+  compqsim::FidelityPredictor fidelity_predictor = compqsim::FidelityPredictor::kBaseline;
   double fidelity_abs_error_bound = 0.0;
   std::size_t block_qubits = 0;  // 0 = 默认(min(n,16));dense 模式固定 n
   std::size_t group_qubits = 0;
@@ -418,6 +419,7 @@ void print_usage() {
       "  --fidelity-search <s>    baseline|gentle|final-search|combined (experimental)\n"
       "  --fidelity-proposal <p>  rms|abs (default rms)\n"
       "  --fidelity-layout <l>   planar|interleaved (default planar)\n"
+      "  --fidelity-predictor <p> baseline|feedback (default baseline)\n"
       "  --fidelity-abs-bound <e> initial uniform ABS proposal; H acceptance stays active\n"
       "  ABS parameters select abs unless another explicit control conflicts.\n"
       "  --device <id>            device id (-1 = auto)\n"
@@ -515,6 +517,10 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
       if (value == "planar") args.fidelity_layout = compqsim::FidelityLayout::kPlanar;
       else if (value == "interleaved") args.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
       else return fail("unknown --fidelity-layout '" + value + "'");
+    } else if (flag == "--fidelity-predictor") {
+      if (value == "baseline") args.fidelity_predictor = compqsim::FidelityPredictor::kBaseline;
+      else if (value == "feedback") args.fidelity_predictor = compqsim::FidelityPredictor::kFeedback;
+      else return fail("unknown --fidelity-predictor '" + value + "'");
     } else if (flag == "--fidelity-abs-bound") {
       if (!finite_number(value, args.fidelity_abs_error_bound)) return fail("invalid number for " + flag);
     } else if (flag == "--device") {
@@ -584,6 +590,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   controls.fidelity_search = args.fidelity_search;
   controls.fidelity_proposal = args.fidelity_proposal;
   controls.fidelity_layout = args.fidelity_layout;
+  controls.fidelity_predictor = args.fidelity_predictor;
   controls.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
   try {
     controls.validate();
@@ -1136,6 +1143,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.str("fidelity_search", search);
     f.str("fidelity_proposal", ctx.args.fidelity_proposal == compqsim::FidelityProposal::kAbsolute ? "abs" : "rms");
     f.str("fidelity_layout", fidelity_interleaved ? "interleaved" : "planar");
+    f.str("fidelity_predictor", ctx.args.fidelity_predictor == compqsim::FidelityPredictor::kFeedback ? "feedback" : "baseline");
     f.num("fidelity_abs_error_bound", ctx.args.fidelity_abs_error_bound);
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
@@ -1581,6 +1589,7 @@ int main(int argc, char** argv) {
     options.fidelity_search = args.fidelity_search;
     options.fidelity_proposal = args.fidelity_proposal;
     options.fidelity_layout = args.fidelity_layout;
+    options.fidelity_predictor = args.fidelity_predictor;
     options.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
     options.device_id = args.device_id;
     options.device_memory_budget_mb = args.device_budget_mb;

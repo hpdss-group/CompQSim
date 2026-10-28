@@ -501,6 +501,32 @@ bool root_decision(bool local_accepted, int rank) {
   return message[0] == std::byte{1};
 }
 
+void predict_next_proposal(compression::ErrorController& controller,
+                           const compression::StageQuality& quality,
+                           const compression::TrialProposal& accepted,
+                           const Options& options, int rank) {
+  if (options.fidelity_predictor != FidelityPredictor::kFeedback ||
+      controller.complete() || accepted.exact) return;
+  double factor = controller.proposal().factor;
+  const bool absolute = options.fidelity_proposal == FidelityProposal::kAbsolute;
+  if (rank == 0) {
+    const double predicted = controller.predict_next_factor(quality, accepted, absolute);
+    const double relative = controller.proposal().tau * predicted;
+    const double epsilon = options.fidelity_abs_error_bound * (predicted / 1.5);
+    const bool supported_abs = !absolute ||
+        (std::isfinite(epsilon) && epsilon >= std::numeric_limits<float>::min() &&
+         epsilon <= double(std::numeric_limits<float>::max()) / 2.0);
+    if (predicted > 0.0 && std::isfinite(predicted) && relative > 0.0 &&
+        std::isfinite(relative) && supported_abs) factor = predicted;
+  }
+  std::vector<std::byte> message(sizeof(factor));
+  if (rank == 0) std::memcpy(message.data(), &factor, sizeof(factor));
+  communication::broadcast_bytes(message, 0);
+  if (message.size() != sizeof(factor)) throw_protocol("invalid predicted compression factor");
+  std::memcpy(&factor, message.data(), sizeof(factor));
+  controller.set_trial_factor(factor);
+}
+
 void verify_shared_controller(const compression::ErrorController& controller, int rank) {
   std::array<double, 3> values{controller.used_angle(), controller.used_log_norm(),
                               controller.complete() ? 0.0 : controller.proposal().factor};
@@ -824,6 +850,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         std::swap(state, *candidate);
         current = std::move(next_distribution);
         controller.commit(quality);
+        predict_next_proposal(controller, quality, proposal, options, me);
         communication::session_barrier();
         accepted_stage = true;
         accepted_max_bound = times[3];

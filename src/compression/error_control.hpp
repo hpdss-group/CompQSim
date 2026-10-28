@@ -81,6 +81,14 @@ class ErrorController {
   // Changes only a live lossy H proposal. The new factor is not an acceptance
   // decision; candidates still require a real round trip and the same ledger.
   void set_trial_factor(double factor);
+  // Optional CPU forecast for the first proposal after commit(). Uses the last
+  // measured error direction and the new cumulative ledger; it neither mutates
+  // the controller nor certifies an unmeasured candidate. The returned factor
+  // accounts for tau's change in RMS proposals. Unusable forecasts retain the
+  // current factor, including exact/zero-error and completed-stage boundaries.
+  double predict_next_factor(const StageQuality& accepted_quality,
+                             const TrialProposal& accepted_proposal,
+                             bool absolute) const;
   // Rechecks acceptance; the caller publishes the accepted transaction before
   // advancing this ledger. Failed/retried attempts are never committed here.
   void commit(const StageQuality& candidate);

@@ -22,6 +22,9 @@
 
 #include "backend/hip/hipsz_codec.hpp"
 #include "backend/hip/planar_codec.hpp"
+#include "backend/execution_context.hpp"
+#include "compqsim/circuit_builder.hpp"
+#include "planner/planner.hpp"
 #include "hip/support/hip_context.hpp"
 
 namespace adapter = compqsim::backend::hip;
@@ -161,6 +164,94 @@ Encoded compress_via_adapter(hipStream_t stream, adapter::HipSZCodecScratch& scr
 }
 
 }  // namespace
+
+TEST_CASE("interleaved context preserves original async native packets and zero template",
+          "[hipsz][contract][hipsz-interleaved]") {
+  using namespace compqsim;
+  const test::HipContext hip_ctx;
+  const auto stream = hip_ctx.stream();
+  constexpr std::uint32_t b = 12;
+  constexpr std::size_t amplitudes = std::size_t{1} << b;
+  constexpr std::size_t scalars = amplitudes * 2;
+  const double bound = double(1e-6f);
+  Options options;
+  options.device_id = 0; options.codec = "hipsz";
+  options.error_control = ErrorControl::kAbsolute;
+  options.abs_error_bound = bound;
+  options.block_qubits = b; options.group_qubits = b;
+  const auto planned = plan(CircuitBuilder(b).build(), options);
+  auto context = create_execution_context(options, planned);
+  Options raw = options;
+  raw.codec = "raw"; raw.abs_error_bound = 0;
+  auto decoder = create_execution_context(raw, planned);
+  compression::BlockMeta raw_meta;
+  raw_meta.amplitude_count = amplitudes;
+  raw_meta.payload_len = scalars * sizeof(float);
+  DeviceBuf native_input(raw_meta.payload_len), native_output(raw_meta.payload_len * 2),
+            native_decoded(raw_meta.payload_len);
+  adapter::HipSZCodecScratch scratch;
+  std::uint64_t calls_before_cached_zero = 0;
+  unsigned sequence = 0;
+  for (const auto* kind : {"small_amp", "zeros", "small_amp", "zeros"}) {
+    CAPTURE(kind, sequence);
+    const auto input = make_data(kind, scalars, 41);
+    native_input.upload(input.data(), stream);
+    // The pre-port adapter remains the byte-level oracle: one 2N stream, not
+    // a concatenation of independently compressed real and imaginary planes.
+    const auto expected = compress_via_adapter(stream, scratch, native_input, native_output,
+                                                native_output.bytes, scalars, bound);
+    REQUIRE(expected.cmp_size < raw_meta.payload_len);
+    context->upload_block(0, raw_meta, reinterpret_cast<const std::byte*>(input.data()),
+                           raw_meta.payload_len);
+    auto pending = context->begin_encode(0, b, compression::make_requested_params("hipsz", bound));
+    CHECK(pending.phase == AsyncEncode::Phase::kGuardPending);
+    EncodedResult encoded;
+    bool done = false;
+    for (unsigned spin = 0; spin < 2000000 && !done; ++spin)
+      done = context->advance_encode(pending, encoded);
+    REQUIRE(done);
+    REQUIRE(std::holds_alternative<compression::HipSZParams>(encoded.meta.params));
+    CHECK(encoded.meta.layout == compression::PayloadLayout::kAoS);
+    CHECK(encoded.length == expected.cmp_size);
+    CHECK(encoded.from_zero_template == (std::string(kind) == "zeros"));
+    std::vector<std::byte> payload(encoded.length);
+    context->persist(encoded, payload.data(), payload.size());
+    CHECK(std::memcmp(payload.data(), expected.bytes.data(), payload.size()) == 0);
+    if (sequence == 2) calls_before_cached_zero = context->stats().native_compress_calls;
+    if (sequence == 3) CHECK(context->stats().native_compress_calls == calls_before_cached_zero);
+
+    // Decode from metadata in a context whose global codec is Raw. A dirty
+    // destination verifies the native rate-zero lanes are cleared first.
+    native_decoded.zero(stream);
+    adapter::hipsz_decompress(native_decoded.p, static_cast<const unsigned char*>(native_output.p),
+        scalars, expected.cmp_size, bound, stream, scratch);
+    std::vector<float> want(scalars), got(scalars);
+    native_decoded.download(want.data(), stream);
+    std::vector<float> dirty(scalars, 17.0f);
+    decoder->upload_block(0, raw_meta, reinterpret_cast<const std::byte*>(dirty.data()), raw_meta.payload_len);
+    decoder->upload_block(0, encoded.meta, payload.data(), payload.size());
+    decoder->decode_block(0, encoded.meta);
+    const auto decoded = decoder->encode_block(0, b, compression::RawParams{});
+    decoder->persist(decoded, reinterpret_cast<std::byte*>(got.data()), raw_meta.payload_len);
+    CHECK(got == want);
+    auto malformed = payload;
+    malformed[0] = std::byte{32};
+    CHECK_THROWS_AS(decoder->upload_block(0, encoded.meta, malformed.data(), malformed.size()),
+                    std::invalid_argument);
+    ++sequence;
+  }
+
+  // Unsafe quantization must exit at the guard, before any native kernel call.
+  const auto unsafe = make_data("random", scalars, 19);
+  context->upload_block(0, raw_meta, reinterpret_cast<const std::byte*>(unsafe.data()), raw_meta.payload_len);
+  const auto calls = context->stats().native_compress_calls;
+  const auto fallback = context->encode_block(0, b, compression::make_requested_params("hipsz", 1e-12));
+  CHECK(fallback.meta.codec == compression::kCodecRaw);
+  CHECK(context->stats().native_compress_calls == calls);
+  std::vector<float> exact(scalars);
+  context->persist(fallback, reinterpret_cast<std::byte*>(exact.data()), raw_meta.payload_len);
+  CHECK(exact == unsafe);
+}
 
 TEST_CASE("adapter roundtrip holds the strict bound on branch-crossing tuples",
           "[hipsz][contract]") {

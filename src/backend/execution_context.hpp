@@ -51,6 +51,7 @@ struct AsyncEncode {
     kGuardPending,      // hipSZ 守护(max-abs)在途
     kCompressPending,   // 压缩在途,长度未就绪
     kPlanarReady,       // Synchronous native roundtrip and quality are complete.
+    kInterleavedReady,  // Original hipSZ async guard/compress pipeline is complete.
     kFailed = 0xFF,     // 推进失败(错误已抛出;终态)
   };
   Phase phase = Phase::kRawReady;

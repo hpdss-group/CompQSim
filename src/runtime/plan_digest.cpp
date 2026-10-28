@@ -60,6 +60,8 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   h.byte(0);
   h.f64(options.abs_error_bound);
   h.u32(static_cast<std::uint32_t>(options.error_control));
+  if (options.codec == "hipsz" && options.error_control == ErrorControl::kAbsolute)
+    h.u32(static_cast<std::uint32_t>(options.hipsz_layout));
   h.f64(options.rms_tolerance);
   h.f64(options.fidelity_target);
   h.u32(static_cast<std::uint32_t>(options.fidelity_search));

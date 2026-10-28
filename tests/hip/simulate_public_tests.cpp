@@ -161,6 +161,7 @@ TEST_CASE("final storage summary counts retained native planes and zero blocks",
   const Circuit circuit = builder.build();
   Options options;
   options.codec = "hipsz";
+  options.hipsz_layout = compqsim::HipSZLayout::kPlanar;
   options.error_control = compqsim::ErrorControl::kAbsolute;
   options.abs_error_bound = 1e-6;
   options.block_qubits = 12;
@@ -185,6 +186,7 @@ TEST_CASE("final storage summary counts retained native planes and zero blocks",
   CHECK(summary.raw_blocks == 0);
   CHECK(summary.zero_blocks == 1);
   CHECK(summary.planar_blocks == 1);
+  CHECK(summary.interleaved_blocks == 0);
   CHECK(summary.native_planes == 1);
   CHECK(summary.raw_planes == 0);
   CHECK(summary.zero_planes == 1);

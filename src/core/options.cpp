@@ -51,6 +51,8 @@ void Options::validate() const {
   }
   if (error_control != ErrorControl::kAbsolute && error_control != ErrorControl::kRms &&
       error_control != ErrorControl::kFidelity) throw_invalid("unknown error control");
+  if (hipsz_layout != HipSZLayout::kInterleaved && hipsz_layout != HipSZLayout::kPlanar)
+    throw_invalid("unknown hipSZ layout");
   if (codec != "raw" && error_control == ErrorControl::kAbsolute) {
     if (!(abs_error_bound > 0.0) || !std::isfinite(abs_error_bound))
       throw_invalid("Options::abs_error_bound must be > 0 and finite for ABS compression");

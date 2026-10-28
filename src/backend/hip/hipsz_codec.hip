@@ -100,27 +100,37 @@ __global__ void maxabs_final_kernel(const double* partial_max,
 }  // namespace
 
 MaxAbsScanner::MaxAbsScanner() {
-  // 一个 16B 设备块同时承载 double 输出与 int 标志:单次分配,失败即
-  // 抛出,无部分初始化需要回滚。④:pinned 读回目标 + 完成事件。
-  void* block = nullptr;
-  hip_check(hipMalloc(&block, sizeof(double) + sizeof(int)), "hipMalloc(maxabs out)");
-  out_max_ = static_cast<double*>(block);
-  out_nonfinite_ = reinterpret_cast<int*>(static_cast<std::byte*>(block) +
-                                         sizeof(double));
-  // 两段归约中间产物(单一分配,定容 kMaxabsPartialBlocks)。
-  void* partials = nullptr;
-  hip_check(hipMalloc(&partials,
-                      kMaxabsPartialBlocks * (sizeof(double) + sizeof(int))),
-            "hipMalloc(maxabs partials)");
-  partial_max_ = static_cast<double*>(partials);
-  partial_nonfinite_ = reinterpret_cast<int*>(
-      static_cast<std::byte*>(partials) + kMaxabsPartialBlocks * sizeof(double));
-  void* pinned = nullptr;
-  hip_check(hipHostMalloc(&pinned, sizeof(GuardReadback), hipHostMallocDefault),
-            "hipHostMalloc(maxabs pinned)");
-  pinned_ = static_cast<GuardReadback*>(pinned);
-  hip_check(hipEventCreateWithFlags(&done_, hipEventDisableTiming),
-            "hipEventCreate(maxabs done)");
+  try {
+    // 一个 16B 设备块同时承载 double 输出与 int 标志:单次分配,失败即
+    // 抛出,无部分初始化需要回滚。④:pinned 读回目标 + 完成事件。
+    void* block = nullptr;
+    hip_check(hipMalloc(&block, sizeof(double) + sizeof(int)), "hipMalloc(maxabs out)");
+    out_max_ = static_cast<double*>(block);
+    out_nonfinite_ = reinterpret_cast<int*>(static_cast<std::byte*>(block) +
+                                           sizeof(double));
+    // 两段归约中间产物(单一分配,定容 kMaxabsPartialBlocks)。
+    void* partials = nullptr;
+    hip_check(hipMalloc(&partials,
+                        kMaxabsPartialBlocks * (sizeof(double) + sizeof(int))),
+              "hipMalloc(maxabs partials)");
+    partial_max_ = static_cast<double*>(partials);
+    partial_nonfinite_ = reinterpret_cast<int*>(
+        static_cast<std::byte*>(partials) + kMaxabsPartialBlocks * sizeof(double));
+    void* pinned = nullptr;
+    hip_check(hipHostMalloc(&pinned, sizeof(GuardReadback), hipHostMallocDefault),
+              "hipHostMalloc(maxabs pinned)");
+    pinned_ = static_cast<GuardReadback*>(pinned);
+    hip_check(hipEventCreateWithFlags(&done_, hipEventDisableTiming),
+              "hipEventCreate(maxabs done)");
+  } catch (...) {
+    // A throwing constructor has no destructor: release each allocation that
+    // was already obtained before a later allocation/event creation failed.
+    if (done_) static_cast<void>(hipEventDestroy(done_));
+    if (pinned_) static_cast<void>(hipHostFree(pinned_));
+    if (partial_max_) static_cast<void>(hipFree(partial_max_));
+    if (out_max_) static_cast<void>(hipFree(out_max_));
+    throw;
+  }
 }
 
 MaxAbsScanner::~MaxAbsScanner() {

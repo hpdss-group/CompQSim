@@ -41,7 +41,9 @@ using C = std::complex<double>;
 namespace {
 
 Options hipsz_options(std::size_t b, std::size_t g, double eb) {
-  return compqsim::test::runtime_options(b, g, "hipsz", eb);
+  auto options = compqsim::test::runtime_options(b, g, "hipsz", eb);
+  options.hipsz_layout = compqsim::HipSZLayout::kPlanar;
+  return options;
 }
 
 // 驱动级组合(与 simulate 生产路径同一 execute_distributed;R=1 分片)。
@@ -64,6 +66,68 @@ DistRun run_dist(const Circuit& circuit, const Options& options) {
 
 
 }  // namespace
+
+TEST_CASE("interleaved ABS empty circuit retains original encoded seed and zero templates",
+          "[runtime][hipsz-interleaved]") {
+  const auto circuit = CircuitBuilder(14).build();
+  auto options = compqsim::test::runtime_options(12, 13, "hipsz", 1e-6);
+  REQUIRE(compqsim::plan(circuit, options).stages.empty());
+  auto result = compqsim::simulate(circuit, options);
+  REQUIRE(result.stats().encode_round_error_bounds.size() == 1);
+  CHECK(result.stats().encode_round_error_bounds.front() == options.abs_error_bound);
+  CHECK(result.stats().native_compress_calls == 2);  // One zero template, one |0> block.
+  const auto storage = result.storage_summary();
+  CHECK(storage.block_count == 4);
+  CHECK(storage.interleaved_blocks == 4);
+  CHECK(storage.zero_blocks == 0);
+  CHECK(storage.raw_blocks == 0);
+  CHECK(storage.planar_blocks == 0);
+  CHECK(storage.payload_bytes >= 4 * 1024);
+  CHECK(storage.serialized_state_bytes == storage.payload_bytes + 4 * 31);
+  const auto values = compqsim::test::all_amplitudes(result, 14);
+  REQUIRE(values.size() == (std::size_t{1} << 14));
+  CHECK(std::abs(values[0] - C{1.0, 0.0}) <= 1e-6);
+  for (std::size_t i = 1; i < values.size(); ++i) CHECK(values[i] == C{});
+}
+
+TEST_CASE("interleaved ABS preserves multi-stage FP32 simulation and complete storage",
+          "[runtime][hipsz-interleaved]") {
+  CircuitBuilder builder(14);
+  for (unsigned q = 0; q < 14; ++q) builder.ry(.13 + .031*q, q).rz(-.17 + .017*q, q);
+  builder.cnot(0, 12).ry(.37, 13).cnot(3, 12).rx(.23, 13).ry(-.31, 12);
+  const auto circuit = builder.build();
+  auto options = compqsim::test::runtime_options(12, 13, "hipsz", 1e-6);
+  REQUIRE(compqsim::plan(circuit, options).stages.size() >= 2);
+  const auto reference = compqsim::test::reference_statevector(circuit);
+  auto result = compqsim::simulate(circuit, options);
+  const auto values = compqsim::test::all_amplitudes(result, 14);
+  std::complex<double> overlap{};
+  for (std::size_t i = 0; i < values.size(); ++i) overlap += std::conj(reference[i]) * values[i];
+  const double h = 1.0 - std::abs(1.0 - std::norm(overlap));
+  CHECK(h >= .999);
+  const auto storage = result.storage_summary();
+  CHECK(storage.interleaved_blocks > 0);
+  CHECK(storage.planar_blocks == 0);
+  CHECK(storage.block_count == storage.raw_blocks + storage.zero_blocks + storage.interleaved_blocks);
+  CHECK(storage.serialized_state_bytes == storage.payload_bytes +
+        21 * storage.block_count + 10 * storage.interleaved_blocks);
+}
+
+TEST_CASE("interleaved ABS retains exact Raw on unsafe quantization and packet expansion",
+          "[runtime][hipsz-interleaved]") {
+  for (const unsigned bits : {5u, 12u}) {
+    const double bound = bits == 5 ? 1e-6 : 1e-12;
+    const auto circuit = CircuitBuilder(bits).h(0).ry(.37, bits - 1).cnot(0, bits - 1).build();
+    auto options = compqsim::test::runtime_options(bits, bits, "hipsz", bound);
+    auto compressed = compqsim::simulate(circuit, options);
+    const auto storage = compressed.storage_summary();
+    CHECK(storage.raw_blocks == 1);
+    CHECK(storage.interleaved_blocks == 0);
+    auto raw = compqsim::simulate(circuit, compqsim::test::runtime_options(bits, bits));
+    CHECK(compqsim::test::all_amplitudes(compressed, bits) ==
+          compqsim::test::all_amplitudes(raw, bits));
+  }
+}
 
 TEST_CASE("hipsz tiny blocks retain exact raw or zero planes", "[runtime][hipsz]") {
   // b=5:原生平面包大于 Raw 平面；保留 Raw/Zero 平面，结果不含量化误差。

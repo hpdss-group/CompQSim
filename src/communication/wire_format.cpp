@@ -94,6 +94,10 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
   out.push_back(static_cast<std::byte>(block.meta.layout));
   if (const auto* raw = std::get_if<compression::RawParams>(&block.meta.params)) {
     (void)raw;  // raw 无参数
+  } else if (const auto* hipsz = std::get_if<compression::HipSZParams>(&block.meta.params)) {
+    out.push_back(static_cast<std::byte>(hipsz->mode));
+    put_f64(out, hipsz->error_bound);
+    out.push_back(static_cast<std::byte>(hipsz->component_layout));
   } else if (const auto* planar = std::get_if<compression::PlanarParams>(&block.meta.params)) {
     for (const auto& plane : planar->planes) {
       out.push_back(static_cast<std::byte>(plane.kind));
@@ -148,6 +152,8 @@ std::size_t envelope_header_size(const compression::BlockMeta& meta) {
   if (meta.layout == compression::PayloadLayout::kPlanar && compression::is_lossy_codec(meta.codec)) {
     return kEnvelopePrefixSize + compression::kPlanarParamsBytes;
   }
+  if (meta.codec == compression::kCodecHipSZ && meta.layout == compression::PayloadLayout::kAoS)
+    return kEnvelopePrefixSize + compression::kHipSZParamsBytes;
   throw_wire("unknown codec \"" + meta.codec + "\"");
 }
 
@@ -239,6 +245,13 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
       block.meta.params = compression::RawParams{};
     } else if (block.meta.codec == compression::kCodecZero) {
       block.meta.params = compression::ZeroParams{};
+    } else if (block.meta.codec == compression::kCodecHipSZ &&
+               block.meta.layout == compression::PayloadLayout::kAoS) {
+      compression::HipSZParams params;
+      params.mode = r.u8();
+      params.error_bound = r.f64();
+      params.component_layout = r.u8();
+      block.meta.params = params;
     } else if (block.meta.layout == compression::PayloadLayout::kPlanar) {
       compression::PlanarParams params;
       params.codec = block.meta.codec;
@@ -253,6 +266,7 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     }
     compression::validate_block_meta(block.meta);
     r.need(block.meta.payload_len);
+    compression::validate_host_block_payload(block.meta, data + r.pos, block.meta.payload_len);
     // 接收块 = 操作输入:按实际长度池分配(不因身份立即安装进任何块表;
     // 持久化发布由 Runtime 显式进行)。
     if (block.meta.payload_len) {

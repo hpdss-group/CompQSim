@@ -38,12 +38,13 @@ inline constexpr std::uint16_t kFormatVersion = 2;
 // Codec 私有参数(按 codec 解释;Raw 无参数)。
 struct RawParams {};
 
-// Compatibility for internal encode requests only; v2 persisted blocks use PlanarParams.
+// Version-2 AoS hipSZ packets contain one native stream of 2N FP32 scalars.
 struct HipSZParams {
   std::uint8_t mode = 0;              // 0 = plain(本 vendored 版本仅此模式)
   double error_bound = 0.0;           // 实际编码采用的绝对误差界(每实分量)
   std::uint8_t component_layout = 0;  // 0 = 交错 re/im(AoS)
 };
+inline constexpr std::uint64_t kHipSZParamsBytes = 10;
 
 using CodecParams = std::variant<RawParams, HipSZParams, PlanarParams, ZeroParams>;
 
@@ -86,6 +87,12 @@ CodecParams make_requested_params(const std::string& codec, double abs_error_bou
 bool is_lossy_codec(const std::string& codec) noexcept;
 // These checks are required in Release as well as Debug before any device decode.
 void validate_block_meta(const BlockMeta& meta);
+
+// Host ingress checks the native interleaved header and its encoded extents
+// before uploading bytes. Internal device packets come from the guarded native
+// encoder; validating them must not add a synchronization to its async path.
+void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload,
+                                 std::size_t length);
 
 // 最终持久载荷上界(2^b × 8 字节)。平面压缩加元数据不更小时选 Raw;
 // 原生编码输出和 scratch 的分配上界由 backend 独立计算。

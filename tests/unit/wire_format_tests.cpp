@@ -74,7 +74,75 @@ TEST_CASE("envelope sizes follow the codec parameter layout", "[wire]") {
   hipsz.codec = cf::kCodecHipSZ;
   hipsz.layout = cf::PayloadLayout::kPlanar;
   CHECK(comm::envelope_header_size(hipsz) == 47);
+  hipsz.layout = cf::PayloadLayout::kAoS;
+  CHECK(comm::envelope_header_size(hipsz) == 31);
   CHECK(comm::kMessageHeaderSize == 13);
+}
+
+TEST_CASE("v2 messages preserve interleaved hipSZ beside planar and Raw blocks", "[wire][hipsz-interleaved]") {
+  cf::BlockMeta meta;
+  meta.codec = "hipsz";
+  meta.amplitude_count = 4096;
+  meta.payload_len = 2048;
+  meta.params = cf::HipSZParams{0, double(1e-6f), 0};
+  std::vector<cf::CompressedBlock> blocks;
+  blocks.push_back(mem::make_block(1, meta, std::byte{0}, meta.payload_len));
+  auto* native = mem::MemoryManager::instance().host_write(blocks.back().payload, meta.payload_len);
+  for (unsigned i = 0; i < 128; ++i) native[i] = std::byte{1};  // 128 * 8 data bytes.
+  native[2047] = std::byte{0x35};
+  blocks.push_back(hipsz_block(2, 1e-6, 2048));
+  blocks.push_back(raw_block(3, std::byte{0x42}, 32768));
+  const auto bytes = comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
+  const auto decoded = comm::decode_message(bytes.data(), bytes.size());
+  REQUIRE(decoded.size() == 3);
+  CHECK(decoded[0].meta.format_version == cf::kFormatVersion);
+  CHECK(decoded[0].meta.scalar_type == cf::ScalarType::kFp32);
+  CHECK(decoded[0].meta.layout == cf::PayloadLayout::kAoS);
+  const auto* params = std::get_if<cf::HipSZParams>(&decoded[0].meta.params);
+  REQUIRE(params != nullptr);
+  CHECK(params->mode == 0);
+  CHECK(params->component_layout == 0);
+  CHECK(params->error_bound == double(1e-6f));
+  CHECK(decoded[0].meta.payload_len == meta.payload_len);
+  CHECK(mem::block_payload_read(decoded[0])[2047] == std::byte{0x35});
+  CHECK(std::holds_alternative<cf::PlanarParams>(decoded[1].meta.params));
+  CHECK(std::holds_alternative<cf::RawParams>(decoded[2].meta.params));
+  auto bad = meta;
+  std::get<cf::HipSZParams>(bad.params).component_layout = 1;
+  CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
+  bad = meta;
+  bad.payload_len = 1023;  // Shorter than the native format's fixed header.
+  CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
+  bad = meta;
+  bad.payload_len = 32768;  // The original compressor must select Raw on expansion.
+  CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
+}
+
+TEST_CASE("host ingress rejects malformed interleaved rates and extents before device decode",
+          "[wire][hipsz-interleaved]") {
+  cf::BlockMeta meta;
+  meta.codec = "hipsz";
+  meta.amplitude_count = 4096;
+  meta.payload_len = 1024;
+  meta.params = cf::HipSZParams{0, double(1e-6f), 0};
+  auto block = mem::make_block(1, meta, std::byte{0}, meta.payload_len);
+  const auto good = comm::encode_message(MessageType::kBlockSingle, {&block});
+  REQUIRE(comm::decode_message(good.data(), good.size()).size() == 1);
+  constexpr std::size_t payload_offset = comm::kMessageHeaderSize + 31;
+  for (const auto rate : {std::byte{1}, std::byte{32}, std::byte{255}}) {
+    auto bad = good;
+    bad[payload_offset] = rate;
+    CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  }
+  auto bad = good;
+  bad[payload_offset + 256] = std::byte{1};  // Outside the 8192-scalar lane range.
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  std::vector<std::byte> extra(1032, std::byte{0});
+  meta.payload_len = extra.size();
+  CHECK_THROWS_AS(cf::validate_host_block_payload(meta, extra.data(), extra.size()),
+                  std::invalid_argument);
+  CHECK_THROWS_AS(cf::validate_host_block_payload(meta, nullptr, extra.size()),
+                  std::invalid_argument);
 }
 
 TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]") {
@@ -272,8 +340,8 @@ TEST_CASE("wire rejects incompatible scalar layout and plane lengths in every bu
   bad[33] = std::byte{2};
   CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::runtime_error);
   bad = planar_bytes;
-  bad[33] = std::byte{0};  // v2 hipSZ cannot masquerade as the old AoS format.
-  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::runtime_error);
+  bad[33] = std::byte{0};  // Planar parameters do not form valid AoS hipSZ metadata.
+  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
   planar.meta.layout = cf::PayloadLayout::kAoS;
   planar.meta.params = cf::HipSZParams{0, 1e-6, 0};
   CHECK_THROWS_AS(comm::encode_message(MessageType::kBlockBatch, {&planar}),

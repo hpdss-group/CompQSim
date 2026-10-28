@@ -212,3 +212,16 @@ TEST_CASE("absolute fidelity proposals require a separate finite positive bound 
   absolute.fidelity_target = 1.0;  // Exact fallback remains a valid H request.
   CHECK_NOTHROW(absolute.validate());
 }
+
+TEST_CASE("hipSZ layout selection preserves both ABS paths", "[options][hipsz-layout]") {
+  Options options;
+  options.codec = "hipsz";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
+  options.abs_error_bound = 1e-6;
+  CHECK(options.hipsz_layout == compqsim::HipSZLayout::kInterleaved);
+  CHECK_NOTHROW(options.validate());
+  options.hipsz_layout = compqsim::HipSZLayout::kPlanar;
+  CHECK_NOTHROW(options.validate());
+  options.hipsz_layout = static_cast<compqsim::HipSZLayout>(99);
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+}

@@ -12,7 +12,9 @@
 //     默认 pfpl_raw;生产态及门工作集均为 FP32 AoS。
 //   - error_control:有损编码使用 ABS、每阶段 RMS 或 basic fidelity model。
 //     默认 fidelity,目标 .999;Raw 恒等保存,忽略误差控制参数。
-//   - abs_error_bound:ABS 模式每实分量的严格绝对误差界,必须 > 0 且有限。
+//   - abs_error_bound:ABS 模式每实分量的误差参数,必须 > 0 且有限。
+//     planar 路径真解码检查严格界；原 hipSZ interleaved 路径保留原生
+//     量化守护与异步编码，不额外真解码验证 FP32 算术舍入误差。
 //   - rms_tolerance:RMS 模式每阶段相对 L2 界;默认 1e-3。
 //   - fidelity_target:未归一化重叠 H 的目标,通过累计角度及范数预算
 //     约束压缩误差;该模型不包含 FP32 门计算舍入误差。
@@ -38,6 +40,9 @@ enum class ErrorControl { kAbsolute, kRms, kFidelity };
 // Experimental proposal searches; all retain the same fidelity acceptance rule.
 enum class FidelitySearch { kBaseline, kGentle, kFinalSearch, kCombined };
 enum class FidelityProposal { kPlaneRms, kAbsolute };
+// hipSZ ABS can preserve the original interleaved stream or use two planes.
+// RMS and fidelity always use the independently controlled planar path.
+enum class HipSZLayout { kInterleaved, kPlanar };
 
 struct Options {
   int device_id = -1;
@@ -46,6 +51,7 @@ struct Options {
   std::string codec = "pfpl_raw";
   double abs_error_bound = 0.0;
   ErrorControl error_control = ErrorControl::kFidelity;
+  HipSZLayout hipsz_layout = HipSZLayout::kInterleaved;
   double rms_tolerance = 1e-3;
   double fidelity_target = .999;
   // Opt-in experiment: gentle rejection and/or at most two final-stage probes.

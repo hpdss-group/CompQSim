@@ -119,3 +119,14 @@ TEST_CASE("plan fingerprint excludes rank-local and performance knobs", "[plan][
   tuned.host_memory_budget_mb = 4;
   CHECK(fingerprint_of(circuit, tuned) == base);
 }
+
+TEST_CASE("plan fingerprint distinguishes hipSZ ABS layouts", "[plan][digest][hipsz-layout]") {
+  const auto circuit = CircuitBuilder(3).h(0).cnot(0, 2).build();
+  Options options;
+  options.codec = "hipsz";
+  options.error_control = compqsim::ErrorControl::kAbsolute;
+  options.abs_error_bound = 1e-6;
+  const auto interleaved = fingerprint_of(circuit, options);
+  options.hipsz_layout = compqsim::HipSZLayout::kPlanar;
+  CHECK(fingerprint_of(circuit, options) != interleaved);
+}

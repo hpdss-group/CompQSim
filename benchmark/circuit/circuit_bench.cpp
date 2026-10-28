@@ -363,6 +363,7 @@ struct Args {
   std::string meta;
   std::string mode = "blocked";
   std::string codec = "pfpl_raw";
+  compqsim::HipSZLayout hipsz_layout = compqsim::HipSZLayout::kInterleaved;
   compqsim::ErrorControl error_control = compqsim::ErrorControl::kFidelity;
   double rms_tolerance = 1e-3;
   double fidelity_target = 0.999;
@@ -408,6 +409,7 @@ void print_usage() {
       "  --block-qubits <b>       persistent block width (b<=g<=n; not with dense-raw)\n"
       "  --group-qubits <g>       working-set width cap\n"
       "  --codec <name>           raw|hipsz|pfpl|pfpl_raw|pfpl_xor|pcodec\n"
+      "  --hipsz-layout <layout> interleaved|planar for hipSZ ABS (default interleaved)\n"
       "  --error-control <mode>   abs|rms|fidelity (default fidelity)\n"
       "  --abs-error-bound <e>    ABS bound; --epsilon is a compatibility alias\n"
       "  --rms-tolerance <t>      RMS relative L2 target (default .001)\n"
@@ -480,6 +482,10 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
     } else if (flag == "--codec") {
       explicit_codec = true;
       args.codec = value;
+    } else if (flag == "--hipsz-layout") {
+      if (value == "interleaved") args.hipsz_layout = compqsim::HipSZLayout::kInterleaved;
+      else if (value == "planar") args.hipsz_layout = compqsim::HipSZLayout::kPlanar;
+      else return fail("unknown --hipsz-layout '" + value + "'");
     } else if (flag == "--error-control") {
       explicit_control = true;
       if (value == "abs") args.error_control = compqsim::ErrorControl::kAbsolute;
@@ -564,6 +570,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   }
   compqsim::Options controls;
   controls.codec = args.codec;
+  controls.hipsz_layout = args.hipsz_layout;
   controls.error_control = args.error_control;
   controls.abs_error_bound = args.epsilon;
   controls.rms_tolerance = args.rms_tolerance;
@@ -996,6 +1003,7 @@ std::string storage_json(const compqsim::StorageSummary& s) {
     f.u64("raw_blocks", s.raw_blocks);
     f.u64("zero_blocks", s.zero_blocks);
     f.u64("planar_blocks", s.planar_blocks);
+    f.u64("interleaved_blocks", s.interleaved_blocks);
     f.u64("native_planes", s.native_planes);
     f.u64("raw_planes", s.raw_planes);
     f.u64("zero_planes", s.zero_planes);
@@ -1105,6 +1113,10 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
   add("config", json_section([&](JsonFields& f) {
     f.str("mode", ctx.args.mode);
     f.str("codec", ctx.args.codec);
+    const bool interleaved = ctx.args.codec == "hipsz" &&
+        ctx.args.error_control == compqsim::ErrorControl::kAbsolute &&
+        ctx.args.hipsz_layout == compqsim::HipSZLayout::kInterleaved;
+    f.str("hipsz_layout", interleaved ? "interleaved" : "planar");
     f.str("error_control", control_name(ctx.args.error_control));
     f.num("rms_tolerance", ctx.args.rms_tolerance);
     f.num("fidelity_target", ctx.args.fidelity_target);
@@ -1550,6 +1562,7 @@ int main(int argc, char** argv) {
       options.group_qubits = args.group_qubits;
     }
     options.codec = args.codec;
+    options.hipsz_layout = args.hipsz_layout;
     options.error_control = args.error_control;
     options.abs_error_bound = args.epsilon;
     options.rms_tolerance = args.rms_tolerance;

@@ -398,14 +398,17 @@ StorageSummary SimulationResult::storage_summary() const {
   }
   const StateLayout& layout = impl_->state.layout();
   const auto max = std::numeric_limits<std::uint64_t>::max();
-  // A valid block never exceeds Raw plus its fixed envelope. Establish a
+  // Include the largest codec envelope: original interleaved hipSZ selects
+  // Raw by payload length, so its parameter bytes can exceed Raw's envelope.
+  // Establish a
   // global bound before the sum so even the collective cannot wrap uint64.
-  if (layout.block_bytes() > max - communication::kEnvelopePrefixSize ||
-      layout.num_blocks() > max / (layout.block_bytes() + communication::kEnvelopePrefixSize)) {
+  constexpr auto max_header = communication::kEnvelopePrefixSize + compression::kPlanarParamsBytes;
+  if (layout.block_bytes() > max - max_header ||
+      layout.num_blocks() > max / (layout.block_bytes() + max_header)) {
     throw_invalid("storage_summary: state byte count exceeds uint64 range");
   }
   try {
-    std::uint64_t counts[10]{};
+    std::uint64_t counts[11]{};
     const auto add = [max](std::uint64_t& dst, std::uint64_t value) {
       if (value > max - dst) throw std::overflow_error("storage summary overflow");
       dst += value;
@@ -424,6 +427,8 @@ StorageSummary SimulationResult::storage_summary() const {
         add(counts[4], 1);
       } else if (meta.codec == compression::kCodecZero) {
         add(counts[5], 1);
+      } else if (std::holds_alternative<compression::HipSZParams>(meta.params)) {
+        add(counts[10], 1);
       } else {
         add(counts[6], 1);
         const auto& planes = std::get<compression::PlanarParams>(meta.params).planes;
@@ -434,13 +439,13 @@ StorageSummary SimulationResult::storage_summary() const {
         }
       }
     });
-    communication::allreduce_sum_u64_span(counts, 10);
+    communication::allreduce_sum_u64_span(counts, 11);
     if (counts[3] != layout.num_blocks() ||
         counts[0] != layout.num_blocks() * layout.block_bytes()) {
       throw_protocol("storage_summary: incomplete global state");
     }
     return {counts[0], counts[1], counts[2], counts[3], counts[4],
-            counts[5], counts[6], counts[7], counts[8], counts[9]};
+            counts[5], counts[6], counts[7], counts[8], counts[9], counts[10]};
   } catch (const std::exception& e) {
     abort_execution("storage_summary", e);
   }

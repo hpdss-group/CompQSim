@@ -79,6 +79,16 @@ void validate_block_meta(const BlockMeta& meta) {
       throw_invalid("invalid zero-block metadata");
     return;
   }
+  if (meta.codec == kCodecHipSZ && meta.layout == PayloadLayout::kAoS) {
+    const auto* p = std::get_if<HipSZParams>(&meta.params);
+    const auto header_bytes = ((std::uint64_t(meta.amplitude_count) * 2 + 32767) / 32768) * 1024;
+    if (!p || p->mode != 0 || p->component_layout != 0 ||
+        !(p->error_bound > 0.0) || !std::isfinite(p->error_bound) ||
+        double(float(p->error_bound)) != p->error_bound ||
+        meta.payload_len < header_bytes || meta.payload_len >= raw)
+      throw_invalid("invalid interleaved hipSZ block metadata");
+    return;
+  }
   const auto* p = std::get_if<PlanarParams>(&meta.params);
   if (!is_lossy_codec(meta.codec) || meta.layout != PayloadLayout::kPlanar || !p ||
       p->codec != meta.codec) throw_invalid("invalid planar block metadata");
@@ -105,6 +115,30 @@ void validate_block_meta(const BlockMeta& meta) {
   }
   if (length != meta.payload_len || length + kPlanarParamsBytes >= raw)
     throw_invalid("invalid planar payload length");
+}
+
+void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload,
+                                 std::size_t length) {
+  validate_block_meta(meta);
+  if (length != meta.payload_len || (length && !payload))
+    throw_invalid("invalid host block payload length or pointer");
+  if (meta.codec != kCodecHipSZ || meta.layout != PayloadLayout::kAoS) return;
+  const std::uint64_t scalars = std::uint64_t(meta.amplitude_count) * 2;
+  const std::uint64_t rates = ((scalars + 32767) / 32768) * 1024;
+  const std::uint64_t lanes = (scalars + 31) / 32;
+  std::uint64_t total = rates;
+  // Same format checks as the planar decoder: each lane has 32 values, a
+  // nonzero rate consumes one sign word plus rate bit-plane words.
+  for (std::uint64_t i = 0; i < rates; ++i) {
+    const unsigned rate = std::to_integer<unsigned>(payload[i]);
+    if (rate > 31 || (i >= lanes && rate != 0))
+      throw_invalid("invalid interleaved hipSZ packet rate");
+    const unsigned bytes = rate ? 4 + 4 * rate : 0;
+    if (total > length || bytes > length - total)
+      throw_invalid("truncated interleaved hipSZ packet data");
+    total += bytes;
+  }
+  if (total != length) throw_invalid("inconsistent interleaved hipSZ packet length");
 }
 
 std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits) {

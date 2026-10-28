@@ -18,6 +18,12 @@ ec::StageQuality perturbation(double angle, double scale = 1.0) {
   return ec::summarize_quality({ec::measure_block_quality(input, output, 2)});
 }
 
+ec::StageQuality orthogonal_step(double error) {
+  const C input[] = {{1.0, 0.0}, {0.0, 0.0}};
+  const C output[] = {{1.0, 0.0}, {error, 0.0}};
+  return ec::summarize_quality({ec::measure_block_quality(input, output, 2)});
+}
+
 void close(double actual, double expected, double tolerance = 2e-8) {
   CAPTURE(actual, expected);
   CHECK(std::abs(actual - expected) <= tolerance * std::max(1.0, std::abs(expected)));
@@ -218,4 +224,128 @@ TEST_CASE("feedback prediction fails closed for invalid stale or overflowing mod
     CHECK(std::isfinite(factor));
     CHECK(factor == large_previous.factor);  // Would overflow when multiplied by growth.
   }
+}
+
+TEST_CASE("calibrated ABS reserves the terminal angle without spending future norm gains",
+          "[compression][prediction][calibrated]") {
+  constexpr std::size_t stages = 8;
+  constexpr double error = .005;
+  constexpr double loss = .99 * (1.0 - .999);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, stages);
+  const auto previous = controller.proposal();
+  const auto measured = orthogonal_step(error);
+  REQUIRE(controller.accepts(measured));
+  controller.commit(measured);
+  const double a = controller.used_angle(), l = controller.used_log_norm();
+  // v(s)=(1,s*error): alpha(s)=atan(s*error), norm(s)=1+(s*error)^2.
+  // With no future positive-norm credit, the terminal angle has this closed root.
+  const double terminal_cap = std::acos(std::sqrt((1.0 - loss) * std::exp(-l)));
+  const double root = std::tan((terminal_cap - a) / double(stages - 1)) / error;
+  REQUIRE(root > 0.0);
+  REQUIRE(root < 2.0);
+  const double calibrated = controller.predict_next_factor(measured, previous, true, true);
+  const double ordinary = controller.predict_next_factor(measured, previous, true);
+  close(calibrated / previous.factor, root);
+  CHECK(calibrated < ordinary);
+  const double alpha = std::atan(error * calibrated / previous.factor);
+  const double reserved_lower = std::exp(l) *
+      std::pow(std::cos(a + double(stages - 1) * alpha), 2);
+  CHECK(reserved_lower >= 1.0 - loss - 1e-14);
+  close(reserved_lower, 1.0 - loss, 2e-13);
+  CHECK(controller.used_angle() == a);
+  CHECK(controller.used_log_norm() == l);
+  CHECK(controller.proposal().factor == previous.factor);
+  const auto bad = perturbation(.04);
+  CHECK_FALSE(controller.accepts(bad));
+  controller.set_trial_factor(calibrated);
+  CHECK_FALSE(controller.accepts(bad));  // The real certificate was not relaxed.
+}
+
+TEST_CASE("calibrated ABS reserves cumulative terminal norm growth and loss",
+          "[compression][prediction][calibrated]") {
+  constexpr std::size_t stages = 10;
+  constexpr double loss = .99 * (1.0 - .999);
+  for (const double scale : {1.00003, .99997}) {
+    CAPTURE(scale);
+    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, stages);
+    const auto previous = controller.proposal();
+    const auto measured = perturbation(0.0, scale);
+    REQUIRE(controller.accepts(measured));
+    controller.commit(measured);
+    const double l = controller.used_log_norm();
+    const double terminal_log = scale > 1.0 ? std::log1p(loss) : std::log1p(-loss);
+    // For scalar norm drift, m equal remaining steps multiply the squared norm
+    // by (1+(scale-1)*s)^(2m). Solve this directly, without the predictor's model.
+    const double root = std::expm1((terminal_log - l) / (2.0 * double(stages - 1))) /
+                        (scale - 1.0);
+    REQUIRE(root > 0.0);
+    REQUIRE(root < 2.0);
+    const double factor = controller.predict_next_factor(measured, previous, true, true);
+    close(factor / previous.factor, root);
+    const double terminal = l + 2.0 * double(stages - 1) *
+        std::log1p((scale - 1.0) * factor / previous.factor);
+    close(terminal, terminal_log, 2e-12);
+    if (scale > 1.0) CHECK(terminal <= terminal_log + 1e-12);
+    else CHECK(terminal >= terminal_log - 1e-12);
+    CHECK(controller.predict_next_factor(measured, previous, true) > factor);
+  }
+}
+
+TEST_CASE("calibrated ABS permits fourfold growth only at a qualified final stage",
+          "[compression][prediction][calibrated]") {
+  const auto measured = orthogonal_step(.0001);
+  for (const std::size_t stages : {std::size_t{3}, std::size_t{4}}) {
+    CAPTURE(stages);
+    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, stages);
+    controller.commit(measured);
+    const auto previous = controller.proposal();
+    controller.commit(measured);
+    const double factor = controller.predict_next_factor(measured, previous, true, true);
+    CHECK(factor == (stages == 3 ? 4.0 : 2.0) * previous.factor);
+    CHECK(controller.predict_next_factor(measured, previous, true) == 2.0 * previous.factor);
+  }
+  SECTION("one accepted sample does not qualify even when the next stage is final") {
+    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 2);
+    const auto previous = controller.proposal();
+    controller.commit(measured);
+    CHECK(controller.predict_next_factor(measured, previous, true, true) == 2.0 * previous.factor);
+  }
+  SECTION("a preceding rejected attempt retains the twofold growth cap") {
+    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 3);
+    controller.commit(measured);
+    controller.reject(perturbation(0.0, 2.0));
+    const auto previous = controller.proposal();
+    REQUIRE(previous.attempt == 1);
+    controller.commit(measured);
+    CHECK(controller.predict_next_factor(measured, previous, true, true) == 2.0 * previous.factor);
+  }
+}
+
+TEST_CASE("calibrated ABS retains zero exact completed and unsupported-mode behavior",
+          "[compression][prediction][calibrated]") {
+  const auto identity = perturbation(0.0);
+  const auto measured = orthogonal_step(.0001);
+  ec::ErrorController zero(ec::ControlMode::kFidelityModel, .001, .999, 3);
+  const auto zero_previous = zero.proposal();
+  zero.commit(identity);
+  CHECK(zero.predict_next_factor(identity, zero_previous, true, true) == zero.proposal().factor);
+
+  ec::ErrorController exact(ec::ControlMode::kFidelityModel, .001, 1.0, 3);
+  const auto exact_previous = exact.proposal();
+  REQUIRE(exact_previous.exact);
+  exact.commit(identity);
+  CHECK(exact.predict_next_factor(identity, exact_previous, true, true) == 1.5);
+
+  ec::ErrorController completed(ec::ControlMode::kFidelityModel, .001, .999, 1);
+  const auto last = completed.proposal();
+  completed.commit(measured);
+  CHECK(completed.predict_next_factor(measured, last, true, true) == last.factor);
+
+  ec::ErrorController relative(ec::ControlMode::kFidelityModel, .001, .999, 3);
+  const auto previous = relative.proposal();
+  relative.commit(measured);
+  CHECK(relative.predict_next_factor(measured, previous, false, true) == relative.proposal().factor);
+  auto invalid = measured;
+  invalid.valid = false;
+  CHECK(relative.predict_next_factor(invalid, previous, true, true) == relative.proposal().factor);
 }

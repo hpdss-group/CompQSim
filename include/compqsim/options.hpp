@@ -44,7 +44,7 @@ enum class FidelityProposal { kPlaneRms, kAbsolute };
 // state remains AoS; interleaved RMS proposals use all 2N scalar components.
 enum class FidelityLayout { kPlanar, kInterleaved };
 // Predict the next stage's first proposal from accepted roundtrip quality.
-enum class FidelityPredictor { kBaseline, kFeedback };
+enum class FidelityPredictor { kBaseline, kFeedback, kCalibrated };
 // hipSZ ABS can preserve the original interleaved stream or use two planes.
 // Fidelity has its own layout selection and always measures roundtrip quality.
 enum class HipSZLayout { kInterleaved, kPlanar };

@@ -86,9 +86,11 @@ class ErrorController {
   // the controller nor certifies an unmeasured candidate. The returned factor
   // accounts for tau's change in RMS proposals. Unusable forecasts retain the
   // current factor, including exact/zero-error and completed-stage boundaries.
+  // calibrated is ABS-only: reserve the remaining-stage terminal budget without
+  // assuming future positive norm drift, with bounded extra growth at the end.
   double predict_next_factor(const StageQuality& accepted_quality,
                              const TrialProposal& accepted_proposal,
-                             bool absolute) const;
+                             bool absolute, bool calibrated = false) const;
   // Rechecks acceptance; the caller publishes the accepted transaction before
   // advancing this ledger. Failed/retried attempts are never committed here.
   void commit(const StageQuality& candidate);

@@ -419,7 +419,7 @@ void print_usage() {
       "  --fidelity-search <s>    baseline|gentle|final-search|combined (experimental)\n"
       "  --fidelity-proposal <p>  rms|abs (default rms)\n"
       "  --fidelity-layout <l>   planar|interleaved (default planar)\n"
-      "  --fidelity-predictor <p> baseline|feedback (default baseline)\n"
+      "  --fidelity-predictor <p> baseline|feedback|calibrated (default baseline)\n"
       "  --fidelity-abs-bound <e> initial uniform ABS proposal; H acceptance stays active\n"
       "  ABS parameters select abs unless another explicit control conflicts.\n"
       "  --device <id>            device id (-1 = auto)\n"
@@ -520,6 +520,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
     } else if (flag == "--fidelity-predictor") {
       if (value == "baseline") args.fidelity_predictor = compqsim::FidelityPredictor::kBaseline;
       else if (value == "feedback") args.fidelity_predictor = compqsim::FidelityPredictor::kFeedback;
+      else if (value == "calibrated") args.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
       else return fail("unknown --fidelity-predictor '" + value + "'");
     } else if (flag == "--fidelity-abs-bound") {
       if (!finite_number(value, args.fidelity_abs_error_bound)) return fail("invalid number for " + flag);
@@ -1143,7 +1144,9 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.str("fidelity_search", search);
     f.str("fidelity_proposal", ctx.args.fidelity_proposal == compqsim::FidelityProposal::kAbsolute ? "abs" : "rms");
     f.str("fidelity_layout", fidelity_interleaved ? "interleaved" : "planar");
-    f.str("fidelity_predictor", ctx.args.fidelity_predictor == compqsim::FidelityPredictor::kFeedback ? "feedback" : "baseline");
+    f.str("fidelity_predictor",
+          ctx.args.fidelity_predictor == compqsim::FidelityPredictor::kCalibrated ? "calibrated" :
+          ctx.args.fidelity_predictor == compqsim::FidelityPredictor::kFeedback ? "feedback" : "baseline");
     f.num("fidelity_abs_error_bound", ctx.args.fidelity_abs_error_bound);
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);

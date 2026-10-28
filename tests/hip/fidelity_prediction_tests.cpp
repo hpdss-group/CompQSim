@@ -110,32 +110,40 @@ TEST_CASE("feedback predicts only next first H proposal and preserves actual mul
       REQUIRE(planned.stages.size() > 2);
       auto baseline = simulate(circuit, options);
       check_ledger_and_work(baseline, planned, options.fidelity_target);
-      options.fidelity_predictor = FidelityPredictor::kFeedback;
-      auto predicted = simulate(circuit, options);
-      check_ledger_and_work(predicted, planned, options.fidelity_target);
-      const auto& trials = predicted.stats().compression_trials;
-      REQUIRE(trials.front().factor == 1.5);
-      CHECK(trials.front().factor == baseline.stats().compression_trials.front().factor);
-      unsigned changes = 0;
-      double preceding_factor = 1.5;
-      for (const auto& trial : trials) {
-        if (trial.attempt == 0 && trial.stage > 0)
-          changes += std::abs(trial.factor - preceding_factor) >
-                     1e-12 * std::max(1.0, std::abs(preceding_factor));
-        if (trial.accepted) preceding_factor = trial.exact ? 1.5 : trial.factor;
+      const std::vector<FidelityPredictor> predictors =
+          proposal == FidelityProposal::kAbsolute
+              ? std::vector<FidelityPredictor>{FidelityPredictor::kFeedback, FidelityPredictor::kCalibrated}
+              : std::vector<FidelityPredictor>{FidelityPredictor::kFeedback};
+      for (const auto predictor : predictors) {
+        options.fidelity_predictor = predictor;
+        CAPTURE(predictor);
+        auto predicted = simulate(circuit, options);
+        check_ledger_and_work(predicted, planned, options.fidelity_target);
+        const auto& trials = predicted.stats().compression_trials;
+        REQUIRE(trials.front().factor == 1.5);
+        CHECK(trials.front().factor == baseline.stats().compression_trials.front().factor);
+        unsigned changes = 0;
+        double preceding_factor = 1.5;
+        for (const auto& trial : trials) {
+          if (trial.attempt == 0 && trial.stage > 0)
+            changes += std::abs(trial.factor - preceding_factor) >
+                       1e-12 * std::max(1.0, std::abs(preceding_factor));
+          if (trial.accepted) preceding_factor = trial.exact ? 1.5 : trial.factor;
+        }
+        CHECK(changes > 0);  // A silently ignored opt-in cannot pass.
+        REQUIRE(predicted.stats().native_compress_calls > 0);
+        const auto values = predicted.amplitudes(all);
+        const double h = check_h(values, reference);
+        CHECK(h >= options.fidelity_target);
+        CHECK(check_h(baseline.amplitudes(all), reference) >= options.fidelity_target);
+        const std::vector<std::complex<double>> retained{values[37], values[4096], values[16383]};
+        CHECK(predicted.amplitudes({37, 4096, 16383}) == retained);
+        if (execution_session_info().rank == 0)
+          std::cout << "PREDICTION codec=" << codec << " proposal=" << int(proposal)
+                    << " predictor=" << int(predictor)
+                    << " stages=" << planned.stages.size() << " changes=" << changes
+                    << " trials=" << trials.size() << " H=" << h << '\n';
       }
-      CHECK(changes > 0);  // A silently ignored opt-in cannot pass.
-      REQUIRE(predicted.stats().native_compress_calls > 0);
-      const auto values = predicted.amplitudes(all);
-      const double h = check_h(values, reference);
-      CHECK(h >= options.fidelity_target);
-      CHECK(check_h(baseline.amplitudes(all), reference) >= options.fidelity_target);
-      const std::vector<std::complex<double>> retained{values[37], values[4096], values[16383]};
-      CHECK(predicted.amplitudes({37, 4096, 16383}) == retained);
-      if (execution_session_info().rank == 0)
-        std::cout << "PREDICTION codec=" << codec << " proposal=" << int(proposal)
-                  << " stages=" << planned.stages.size() << " changes=" << changes
-                  << " trials=" << trials.size() << " H=" << h << '\n';
     }
   }
 }
@@ -161,24 +169,27 @@ TEST_CASE("feedback preserves six retries and exact fallback without extra GPU c
     options.fidelity_target = target;
     const auto planned = plan(circuit, options);
     auto baseline = simulate(circuit, options);
-    options.fidelity_predictor = FidelityPredictor::kFeedback;
-    auto predicted = simulate(circuit, options);
-    const auto& before = baseline.stats().compression_trials;
-    const auto& after = predicted.stats().compression_trials;
-    REQUIRE(after.size() == planned.stages.size() * (target == 1.0 ? 1 : 7));
-    REQUIRE(after.size() == before.size());
-    for (std::size_t i = 0; i < after.size(); ++i) {
-      CHECK(after[i].factor == before[i].factor);
-      CHECK(after[i].attempt == before[i].attempt);
-      CHECK(after[i].accepted == before[i].accepted);
-      CHECK(after[i].exact == before[i].exact);
-      CHECK(after[i].native_compress_calls == before[i].native_compress_calls);
-      CHECK(after[i].stored_bytes == before[i].stored_bytes);
-      CHECK(after[i].certificate_lower == before[i].certificate_lower);
-      CHECK(after[i].certificate_upper == before[i].certificate_upper);
+    for (const auto predictor : {FidelityPredictor::kFeedback, FidelityPredictor::kCalibrated}) {
+      options.fidelity_predictor = predictor;
+      CAPTURE(predictor);
+      auto predicted = simulate(circuit, options);
+      const auto& before = baseline.stats().compression_trials;
+      const auto& after = predicted.stats().compression_trials;
+      REQUIRE(after.size() == planned.stages.size() * (target == 1.0 ? 1 : 7));
+      REQUIRE(after.size() == before.size());
+      for (std::size_t i = 0; i < after.size(); ++i) {
+        CHECK(after[i].factor == before[i].factor);
+        CHECK(after[i].attempt == before[i].attempt);
+        CHECK(after[i].accepted == before[i].accepted);
+        CHECK(after[i].exact == before[i].exact);
+        CHECK(after[i].native_compress_calls == before[i].native_compress_calls);
+        CHECK(after[i].stored_bytes == before[i].stored_bytes);
+        CHECK(after[i].certificate_lower == before[i].certificate_lower);
+        CHECK(after[i].certificate_upper == before[i].certificate_upper);
+      }
+      check_ledger_and_work(predicted, planned, target);
+      CHECK(predicted.amplitudes(all) == expected);
+      CHECK(baseline.amplitudes(all) == expected);
     }
-    check_ledger_and_work(predicted, planned, target);
-    CHECK(predicted.amplitudes(all) == expected);
-    CHECK(baseline.amplitudes(all) == expected);
   }
 }

@@ -272,3 +272,17 @@ TEST_CASE("fidelity feedback accepts both proposals and rejects incompatible con
   options.abs_error_bound = 1e-6;
   CHECK_THROWS_AS(options.validate(), std::invalid_argument);
 }
+
+TEST_CASE("calibrated prediction requires a lossy H codec with ABS proposals", "[options][fidelity-prediction]") {
+  Options options;
+  options.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+  options.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
+  options.fidelity_abs_error_bound = 1e-6;
+  CHECK_NOTHROW(options.validate());
+  options.codec = "raw";
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+  options.codec = "pfpl_raw";
+  options.error_control = compqsim::ErrorControl::kRms;
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+}

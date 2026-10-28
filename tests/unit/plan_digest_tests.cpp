@@ -91,6 +91,11 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
     Options predictive = fidelity;
     predictive.fidelity_predictor = compqsim::FidelityPredictor::kFeedback;
     CHECK(fingerprint_of(circuit, predictive) != h);
+    Options calibrated = absolute;
+    calibrated.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
+    CHECK(fingerprint_of(circuit, calibrated) != fingerprint_of(circuit, absolute));
+    absolute.fidelity_predictor = compqsim::FidelityPredictor::kFeedback;
+    CHECK(fingerprint_of(circuit, calibrated) != fingerprint_of(circuit, absolute));
     Options rms = fidelity;
     rms.error_control = compqsim::ErrorControl::kRms;
     const auto r = fingerprint_of(circuit, rms);

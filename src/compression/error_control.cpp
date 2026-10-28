@@ -336,10 +336,11 @@ void ErrorController::set_trial_factor(double factor) {
 
 double ErrorController::predict_next_factor(const StageQuality& quality,
                                             const TrialProposal& accepted,
-                                            bool absolute) const {
+                                            bool absolute, bool calibrated) const {
   // Forecast only immediately after an accepted lossy H stage. In particular,
   // a stale summary must not undo a real rejection or the exact reset to 1.5.
-  if (mode_ != ControlMode::kFidelityModel || complete() || completed_stages_ == 0 ||
+  if ((calibrated && !absolute) || mode_ != ControlMode::kFidelityModel ||
+      complete() || completed_stages_ == 0 ||
       attempt_ != 0 || accepted.stage != completed_stages_ - 1 || accepted.exact ||
       accepted.attempt >= kLossyAttempts || !(accepted.factor > 0.0) ||
       !std::isfinite(accepted.factor) || accepted.factor != factor_ ||
@@ -366,7 +367,9 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
       !(angle_share > 0.0) || !std::isfinite(angle_share)) return factor_;
 
   constexpr double utilization = 0.8;
-  constexpr double max_scale = 2.0;
+  const auto remaining = stage_count_ - completed_stages_;
+  const double max_scale = calibrated && remaining == 1 && completed_stages_ >= 2 &&
+                          accepted.attempt == 0 ? 4.0 : 2.0;
   const auto feasible = [&](double s) {
     // v(s)=u+s*(v-u) predicts a fixed error direction, not a native-codec
     // guarantee. log1p retains tiny signed norm changes in the model budget.
@@ -376,12 +379,25 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
     const double orthogonal_fraction = s * s * r / norm_ratio;
     if (!(orthogonal_fraction >= 0.0) || orthogonal_fraction > 1.0) return false;
     const double alpha = std::asin(std::sqrt(orthogonal_fraction));
-    if (alpha > angle_share || !(used_angle_ + alpha < kHalfPi)) return false;
+    if ((!calibrated && alpha > angle_share) || !(used_angle_ + alpha < kHalfPi)) return false;
     const double log_norm = std::log1p(norm_change);
     const double lower_cost = -log_norm +
         2.0 * (log_cos - std::log(std::cos(used_angle_ + alpha)));
-    return std::isfinite(log_norm) && std::isfinite(lower_cost) &&
-           log_norm <= utilization * upper_slack && lower_cost <= utilization * lower_slack;
+    if (!(std::isfinite(log_norm) && std::isfinite(lower_cost) &&
+          log_norm <= utilization * upper_slack && lower_cost <= utilization * lower_slack))
+      return false;
+    if (!calibrated) return true;
+    // Plan as if the remaining stages had this measured error scale. The lower
+    // terminal certificate does not spend prospective positive norm drift as
+    // credit against angular loss; negative drift must still be reserved. The
+    // upper certificate separately budgets every predicted norm increment.
+    // This is only a proposal forecast, never a replacement for real acceptance.
+    const double terminal_angle = used_angle_ + double(remaining) * alpha;
+    const double norm_drift = double(remaining) * log_norm;
+    if (!(terminal_angle < kHalfPi) || !std::isfinite(norm_drift)) return false;
+    return used_log_norm_ + std::min(0.0, norm_drift) +
+               2.0 * std::log(std::cos(terminal_angle)) >= std::log1p(-loss_) &&
+           used_log_norm_ + norm_drift <= std::log1p(loss_);
   };
 
   double scale = max_scale;

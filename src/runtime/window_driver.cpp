@@ -505,12 +505,14 @@ void predict_next_proposal(compression::ErrorController& controller,
                            const compression::StageQuality& quality,
                            const compression::TrialProposal& accepted,
                            const Options& options, int rank) {
-  if (options.fidelity_predictor != FidelityPredictor::kFeedback ||
+  if (options.fidelity_predictor == FidelityPredictor::kBaseline ||
       controller.complete() || accepted.exact) return;
   double factor = controller.proposal().factor;
   const bool absolute = options.fidelity_proposal == FidelityProposal::kAbsolute;
   if (rank == 0) {
-    const double predicted = controller.predict_next_factor(quality, accepted, absolute);
+    const double predicted = controller.predict_next_factor(
+        quality, accepted, absolute,
+        options.fidelity_predictor == FidelityPredictor::kCalibrated);
     const double relative = controller.proposal().tau * predicted;
     const double epsilon = options.fidelity_abs_error_bound * (predicted / 1.5);
     const bool supported_abs = !absolute ||

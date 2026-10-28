@@ -63,6 +63,8 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   h.f64(options.rms_tolerance);
   h.f64(options.fidelity_target);
   h.u32(static_cast<std::uint32_t>(options.fidelity_search));
+  h.u32(static_cast<std::uint32_t>(options.fidelity_proposal));
+  h.f64(options.fidelity_abs_error_bound);
 
   return h.state;
 }

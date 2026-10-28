@@ -362,10 +362,10 @@ class HipExecutionContext : public ExecutionContext {
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
   }
 
-  void configure_trial(double relative_bound, bool exact,
+  void configure_trial(double bound, bool exact,
                        std::size_t expected_blocks) override {
-    if (!(relative_bound >= 0.0) || !std::isfinite(relative_bound)) {
-      throw std::invalid_argument("compqsim: invalid relative trial bound");
+    if (!(bound >= 0.0) || !std::isfinite(bound)) {
+      throw std::invalid_argument("compqsim: invalid trial bound");
     }
     collect_quality_ = false;
     expected_trial_blocks_ = 0;
@@ -379,7 +379,7 @@ class HipExecutionContext : public ExecutionContext {
       require_host_capacity(std::uint64_t(expected_blocks) * sizeof(compression::BlockQuality));
       trial_quality_.reserve(expected_blocks);
     }
-    relative_bound_ = relative_bound;
+    trial_bound_ = bound;
     exact_trial_ = exact;
     expected_trial_blocks_ = expected_blocks;
     collect_quality_ = true;
@@ -445,9 +445,11 @@ class HipExecutionContext : public ExecutionContext {
     } else if (!raw_request) {
       throw std::invalid_argument("compqsim: unsupported codec request");
     }
-    if (collect_quality_) bound = exact_trial_ ? 0.0 : relative_bound_;
+    if (collect_quality_) bound = exact_trial_ ? 0.0 : trial_bound_;
     ensure_planar_codec(codec);
-    const auto encoded = planar_codec_->encode(input, bound, collect_quality_ && !exact_trial_);
+    const bool relative = collect_quality_ && !exact_trial_ &&
+        options_.fidelity_proposal != FidelityProposal::kAbsolute;
+    const auto encoded = planar_codec_->encode(input, bound, relative);
     if (encoded.quality.moments.nonfinite != 0) {
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
     }
@@ -813,7 +815,7 @@ class HipExecutionContext : public ExecutionContext {
   bool result_consumed_ = false;
   bool collect_quality_ = false;
   bool exact_trial_ = false;
-  double relative_bound_ = 0.0;
+  double trial_bound_ = 0.0;
   std::size_t expected_trial_blocks_ = 0;
   std::vector<compression::BlockQuality> trial_quality_;
   std::vector<PinnedStaging::DownloadPending> pending_downloads_;

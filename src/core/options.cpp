@@ -69,6 +69,17 @@ void Options::validate() const {
   if (fidelity_search != FidelitySearch::kBaseline &&
       (error_control != ErrorControl::kFidelity || codec == "raw"))
     throw_invalid("fidelity search requires a lossy codec with fidelity control");
+  if (fidelity_proposal != FidelityProposal::kPlaneRms &&
+      fidelity_proposal != FidelityProposal::kAbsolute)
+    throw_invalid("unknown fidelity proposal");
+  if (fidelity_proposal == FidelityProposal::kAbsolute) {
+    if (error_control != ErrorControl::kFidelity || codec == "raw")
+      throw_invalid("absolute fidelity proposals require a lossy codec with fidelity control");
+    if (!(fidelity_abs_error_bound > 0.0) || !std::isfinite(fidelity_abs_error_bound))
+      throw_invalid("absolute fidelity proposal bound must be positive and finite");
+  } else if (fidelity_abs_error_bound != 0.0) {
+    throw_invalid("fidelity_abs_error_bound requires absolute fidelity proposals");
+  }
   if (device_memory_budget_mb > kMaxBudgetMb || host_memory_budget_mb > kMaxBudgetMb ||
       window_host_budget_mb > kMaxBudgetMb) {
     throw_invalid("Options memory budget too large to represent in bytes");

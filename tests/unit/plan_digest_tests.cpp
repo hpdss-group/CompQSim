@@ -78,6 +78,13 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
       searched.fidelity_search = policy;
       CHECK(fingerprint_of(circuit, searched) != h);
     }
+    Options absolute = fidelity;
+    absolute.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
+    absolute.fidelity_abs_error_bound = 1e-6;
+    const auto abs_h = fingerprint_of(circuit, absolute);
+    CHECK(abs_h != h);
+    absolute.fidelity_abs_error_bound = 5e-7;
+    CHECK(fingerprint_of(circuit, absolute) != abs_h);
     Options rms = fidelity;
     rms.error_control = compqsim::ErrorControl::kRms;
     const auto r = fingerprint_of(circuit, rms);

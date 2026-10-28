@@ -22,6 +22,8 @@ TEST_CASE("options defaults are valid", "[options]") {
   REQUIRE(options.error_control == compqsim::ErrorControl::kFidelity);
   REQUIRE(options.fidelity_target == 0.999);
   REQUIRE(options.fidelity_search == compqsim::FidelitySearch::kBaseline);
+  REQUIRE(options.fidelity_proposal == compqsim::FidelityProposal::kPlaneRms);
+  REQUIRE(options.fidelity_abs_error_bound == 0.0);
   REQUIRE(options.abs_error_bound == 0.0);
   REQUIRE_NOTHROW(options.validate());
 }
@@ -172,4 +174,41 @@ TEST_CASE("fidelity search requires a known policy and lossy fidelity control", 
   Options unknown;
   unknown.fidelity_search = static_cast<compqsim::FidelitySearch>(99);
   CHECK_THROWS_AS(unknown.validate(), std::invalid_argument);
+}
+
+TEST_CASE("absolute fidelity proposals require a separate finite positive bound and H control",
+          "[options][fidelity-absolute]") {
+  Options absolute;
+  absolute.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
+  absolute.fidelity_abs_error_bound = 1e-6;
+  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec"}) {
+    absolute.codec = codec;
+    CHECK_NOTHROW(absolute.validate());
+  }
+  absolute.codec = "pfpl_raw";
+  for (const double value : {0.0, -1.0, std::nan(""), std::numeric_limits<double>::infinity()}) {
+    Options invalid = absolute;
+    invalid.fidelity_abs_error_bound = value;
+    CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
+  }
+  Options wrong_control = absolute;
+  wrong_control.error_control = compqsim::ErrorControl::kRms;
+  CHECK_THROWS_AS(wrong_control.validate(), std::invalid_argument);
+  wrong_control.error_control = compqsim::ErrorControl::kAbsolute;
+  wrong_control.abs_error_bound = 1e-6;
+  CHECK_THROWS_AS(wrong_control.validate(), std::invalid_argument);
+  Options raw = absolute;
+  raw.codec = "raw";
+  CHECK_THROWS_AS(raw.validate(), std::invalid_argument);
+  Options wrong_bound = absolute;
+  wrong_bound.abs_error_bound = 1e-6;
+  CHECK_THROWS_AS(wrong_bound.validate(), std::invalid_argument);
+  Options unused_bound;
+  unused_bound.fidelity_abs_error_bound = 1e-6;
+  CHECK_THROWS_AS(unused_bound.validate(), std::invalid_argument);
+  Options unknown;
+  unknown.fidelity_proposal = static_cast<compqsim::FidelityProposal>(99);
+  CHECK_THROWS_AS(unknown.validate(), std::invalid_argument);
+  absolute.fidelity_target = 1.0;  // Exact fallback remains a valid H request.
+  CHECK_NOTHROW(absolute.validate());
 }

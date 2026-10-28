@@ -299,3 +299,164 @@ TEST_CASE("an explicit window budget skips optional final fidelity probes",
   CHECK(values == baseline.amplitudes(indices));
   CHECK(quality(values, reference).h >= options.fidelity_target);
 }
+
+TEST_CASE("absolute H proposals reproduce direct ABS before feedback and preserve zero planes",
+          "[integration][fidelity-absolute]") {
+  using namespace compqsim;
+  CircuitBuilder builder(12);
+  for (unsigned q = 0; q < 12; ++q) builder.ry(.13 + .021 * q, q);
+  const auto circuit = builder.cnot(0, 11).ry(.317, 3).build();
+  const auto reference = test::reference_statevector(circuit);
+  std::vector<std::uint64_t> indices(reference.size());
+  std::iota(indices.begin(), indices.end(), std::uint64_t{0});
+  Options direct;
+  direct.block_qubits = 12; direct.group_qubits = 12;
+  direct.error_control = ErrorControl::kAbsolute;
+  direct.abs_error_bound = 1e-6;
+  REQUIRE(plan(circuit, direct).stages.size() == 1);
+  auto absolute = simulate(circuit, direct);
+  const auto absolute_values = absolute.amplitudes(indices);
+  const auto absolute_storage = absolute.storage_summary();
+  REQUIRE(absolute_storage.native_planes > 0);
+  REQUIRE(absolute_storage.zero_planes == 1);
+
+  Options controlled = direct;
+  controlled.error_control = ErrorControl::kFidelity;
+  controlled.abs_error_bound = 0.0;
+  controlled.fidelity_proposal = FidelityProposal::kAbsolute;
+  controlled.fidelity_abs_error_bound = direct.abs_error_bound;
+  auto result = simulate(circuit, controlled);
+  const auto& trials = result.stats().compression_trials;
+  REQUIRE(trials.size() == 1);
+  CHECK(trials.front().accepted);
+  CHECK(trials.front().feasible);
+  CHECK_FALSE(trials.front().exact);
+  CHECK(trials.front().absolute_bound == direct.abs_error_bound);
+  CHECK(trials.front().native_planes > 0);
+  CHECK(result.storage_summary().serialized_state_bytes == absolute_storage.serialized_state_bytes);
+  const auto values = result.amplitudes(indices);
+  CHECK(values == absolute_values);  // Fails if RMS or the .99 margin scales this ABS proposal.
+  CHECK(quality(values, reference).h >= controlled.fidelity_target);
+  for (const auto value : values) CHECK(value.imag() == 0.0);
+
+  Options defaults;
+  defaults.block_qubits = 12; defaults.group_qubits = 12;
+  auto default_result = simulate(circuit, defaults);
+  defaults.fidelity_proposal = FidelityProposal::kPlaneRms;
+  auto explicit_rms = simulate(circuit, defaults);
+  CHECK(default_result.amplitudes(indices) == explicit_rms.amplitudes(indices));
+  CHECK(default_result.storage_summary().serialized_state_bytes ==
+        explicit_rms.storage_summary().serialized_state_bytes);
+  for (const auto& trial : default_result.stats().compression_trials)
+    CHECK(trial.absolute_bound == 0.0);
+}
+
+TEST_CASE("absolute H proposals retain whole-stage feedback and cumulative fidelity certification",
+          "[integration][fidelity-absolute]") {
+  using namespace compqsim;
+  const auto circuit = workload(3);
+  const auto reference = test::reference_statevector(circuit);
+  std::vector<std::uint64_t> indices(reference.size());
+  std::iota(indices.begin(), indices.end(), std::uint64_t{0});
+  Options options;
+  options.block_qubits = 12; options.group_qubits = 13;
+  options.fidelity_proposal = FidelityProposal::kAbsolute;
+  options.fidelity_abs_error_bound = .001 / std::sqrt(double(reference.size()));
+  const auto planned = plan(circuit, options);
+  REQUIRE(planned.stages.size() >= 2);
+  auto result = simulate(circuit, options);
+  CHECK(quality(result.amplitudes(indices), reference).h >= options.fidelity_target);
+  REQUIRE(result.stats().native_compress_calls > 0);
+  const auto& trials = result.stats().compression_trials;
+  REQUIRE_FALSE(trials.empty());
+  std::size_t committed = 0;
+  double previous_factor = 1.5;
+  bool previous_exact = false;
+  for (const auto& trial : trials) {
+    INFO("stage=" << trial.stage << " attempt=" << trial.attempt
+         << " bound=" << trial.absolute_bound << " factor=" << trial.factor);
+    CHECK(trial.stage == committed);
+    CHECK(trial.attempt <= 6);
+    if (trial.attempt == 0)
+      CHECK(trial.factor == (previous_exact ? 1.5 : previous_factor));
+    if (trial.exact) CHECK(trial.absolute_bound == 0.0);
+    else CHECK(trial.absolute_bound == options.fidelity_abs_error_bound * (trial.factor / 1.5));
+    if (!trial.accepted) {
+      CHECK_FALSE(trial.feasible);
+      continue;
+    }
+    CHECK(trial.feasible);
+    CHECK(trial.certificate_lower >= options.fidelity_target);
+    CHECK(trial.certificate_upper <= 2.0 - options.fidelity_target);
+    previous_factor = trial.factor;
+    previous_exact = trial.exact;
+    ++committed;
+  }
+  CHECK(committed == planned.stages.size());
+  REQUIRE(trials.back().accepted);
+  CHECK(result.storage_summary().serialized_state_bytes == trials.back().stored_bytes);
+}
+
+TEST_CASE("absolute H proposals retain rejection exact fallback and finite search boundaries",
+          "[integration][fidelity-absolute]") {
+  using namespace compqsim;
+  SECTION("large bounds tighten six times and H target one starts exact") {
+    CircuitBuilder builder(12);
+    for (unsigned q = 0; q < 12; ++q) builder.ry(.13 + .021 * q, q);
+    const auto circuit = builder.cnot(0, 11).ry(.317, 3).build();
+    const auto reference = test::reference_statevector(circuit);
+    std::vector<std::uint64_t> indices(reference.size());
+    std::iota(indices.begin(), indices.end(), std::uint64_t{0});
+    Options raw;
+    raw.codec = "raw"; raw.block_qubits = 12; raw.group_qubits = 12;
+    auto exact_reference = simulate(circuit, raw);
+    const auto exact_values = exact_reference.amplitudes(indices);
+    for (const double target : {.999, 1.0}) {
+      Options options;
+      options.block_qubits = 12; options.group_qubits = 12;
+      options.fidelity_proposal = FidelityProposal::kAbsolute;
+      options.fidelity_abs_error_bound = 1e6;
+      options.fidelity_target = target;
+      auto result = simulate(circuit, options);
+      const auto& trials = result.stats().compression_trials;
+      REQUIRE(trials.size() == (target == 1.0 ? 1 : 7));
+      for (std::size_t i = 0; i + 1 < trials.size(); ++i) {
+        CHECK_FALSE(trials[i].accepted);
+        CHECK_FALSE(trials[i].feasible);
+        CHECK_FALSE(trials[i].exact);
+        CHECK(trials[i].attempt == i);
+        CHECK(trials[i].native_planes > 0);
+        CHECK(trials[i + 1].absolute_bound < trials[i].absolute_bound);
+      }
+      CHECK(trials.back().accepted);
+      CHECK(trials.back().feasible);
+      CHECK(trials.back().exact);
+      CHECK(trials.back().absolute_bound == 0.0);
+      CHECK(result.amplitudes(indices) == exact_values);
+      // The compression certificate excludes FP32 gate rounding, so H=1 is
+      // checked against the exact FP32 execution, not asserted against FP64.
+      if (target < 1.0) CHECK(quality(exact_values, reference).h >= target);
+    }
+  }
+  SECTION("an overflowing optional ABS probe preserves its finite accepted candidate") {
+    const auto circuit = CircuitBuilder(4).h(0).ry(.31, 3).cnot(0, 3).build();
+    Options options;
+    options.block_qubits = 4; options.group_qubits = 4;
+    options.fidelity_proposal = FidelityProposal::kAbsolute;
+    options.fidelity_abs_error_bound = std::numeric_limits<double>::max();
+    auto baseline = simulate(circuit, options);
+    options.fidelity_search = FidelitySearch::kFinalSearch;
+    auto searched = simulate(circuit, options);
+    const auto& trials = searched.stats().compression_trials;
+    REQUIRE(trials.size() == 1);
+    CHECK(trials.front().accepted);
+    CHECK(trials.front().feasible);
+    CHECK(trials.front().search_probe == 0);
+    CHECK(std::isfinite(trials.front().absolute_bound));
+    CHECK(searched.storage_summary().serialized_state_bytes ==
+          baseline.storage_summary().serialized_state_bytes);
+    std::vector<std::uint64_t> indices(16);
+    std::iota(indices.begin(), indices.end(), std::uint64_t{0});
+    CHECK(searched.amplitudes(indices) == baseline.amplitudes(indices));
+  }
+}

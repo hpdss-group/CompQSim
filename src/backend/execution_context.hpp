@@ -125,8 +125,9 @@ class ExecutionContext {
   virtual void synchronize() = 0;
 
   // A whole-stage attempt collects quality before any output replaces its source.
-  // relative_bound = .99 * trial.factor * trial.tau; exact keeps FP32 bits.
-  virtual void configure_trial(double relative_bound, bool exact, std::size_t expected_blocks) = 0;
+  // Bound is .99*f*tau for RMS-derived proposals, or a common ABS bound when
+  // Options selects absolute H proposals. Exact keeps FP32 bits in either case.
+  virtual void configure_trial(double bound, bool exact, std::size_t expected_blocks) = 0;
   virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;
 
   virtual const RunStats& stats() const = 0;

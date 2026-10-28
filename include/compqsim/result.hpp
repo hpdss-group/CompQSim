@@ -30,6 +30,7 @@ struct CompressionTrialStats {
   bool exact = false;
   double tau = 0.0;
   double factor = 0.0;
+  double absolute_bound = 0.0;  // Uniform ABS proposal, zero for RMS-derived/exact.
   double relative_l2 = 0.0;
   double angle = 0.0;
   double log_norm = 0.0;

@@ -582,6 +582,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     while (!accepted_stage) {
     const auto attempt_start = std::chrono::steady_clock::now();
     compression::TrialProposal proposal;
+    double absolute_bound = 0.0;
     std::unique_ptr<CompressedState> candidate;
     if (controlled) {
       proposal = controller.proposal();
@@ -590,7 +591,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       std::string trial_resource_error;
       try {
         const StageDistribution proposed_distribution(plan.layout, stage.inner, R, scheduler.policy());
-        context.configure_trial(.99 * proposal.factor * proposal.tau, proposal.exact,
+        const bool absolute = options.fidelity_proposal == FidelityProposal::kAbsolute;
+        if (absolute && !proposal.exact)
+          absolute_bound = options.fidelity_abs_error_bound * (proposal.factor / 1.5);
+        context.configure_trial(absolute ? absolute_bound : .99 * proposal.factor * proposal.tau,
+                                proposal.exact,
                                 proposed_distribution.held_count(me));
       } catch (const std::exception& error) {
         trial_resource_error = error.what();
@@ -743,6 +748,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       trial.feasible = accepted; trial.exact = proposal.exact;
       trial.search_probe = search_probe;
       trial.tau = proposal.tau; trial.factor = proposal.factor;
+      trial.absolute_bound = absolute_bound;
       trial.relative_l2 = quality.relative_l2;
       trial.angle = quality.alpha; trial.log_norm = quality.log_norm;
       trial.raw_bytes = plan.layout.num_blocks() * block_bytes;
@@ -786,9 +792,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         stats.compression_trials.push_back(trial);
         const double next_factor = base_factor *
             (search_probe == 0 ? 2.0 : (accepted ? 3.0 : 1.5));
+        const bool finite_absolute = options.fidelity_proposal != FidelityProposal::kAbsolute ||
+            std::isfinite(options.fidelity_abs_error_bound * (next_factor / 1.5));
         continue_search = root_decision(search_probe < 2 &&
             best_bytes >= .005 * trial.raw_bytes && std::isfinite(next_factor) &&
-            next_factor > 0.0, me);
+            next_factor > 0.0 && finite_absolute, me);
         if (continue_search) {
           ++search_probe;
           controller.set_trial_factor(next_factor);

@@ -367,6 +367,8 @@ struct Args {
   double rms_tolerance = 1e-3;
   double fidelity_target = 0.999;
   compqsim::FidelitySearch fidelity_search = compqsim::FidelitySearch::kBaseline;
+  compqsim::FidelityProposal fidelity_proposal = compqsim::FidelityProposal::kPlaneRms;
+  double fidelity_abs_error_bound = 0.0;
   std::size_t block_qubits = 0;  // 0 = 默认(min(n,16));dense 模式固定 n
   std::size_t group_qubits = 0;
   double epsilon = 0.0;
@@ -411,6 +413,8 @@ void print_usage() {
       "  --rms-tolerance <t>      RMS relative L2 target (default .001)\n"
       "  --fidelity-target <h>    cumulative H target (default .999)\n"
       "  --fidelity-search <s>    baseline|gentle|final-search|combined (experimental)\n"
+      "  --fidelity-proposal <p>  rms|abs (default rms)\n"
+      "  --fidelity-abs-bound <e> initial uniform ABS proposal; H acceptance stays active\n"
       "  ABS parameters select abs unless another explicit control conflicts.\n"
       "  --device <id>            device id (-1 = auto)\n"
       "  --device-budget-mb <m>   device memory budget (0 = default)\n"
@@ -495,6 +499,12 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
       else if (value == "final-search") args.fidelity_search = compqsim::FidelitySearch::kFinalSearch;
       else if (value == "combined") args.fidelity_search = compqsim::FidelitySearch::kCombined;
       else return fail("unknown --fidelity-search '" + value + "'");
+    } else if (flag == "--fidelity-proposal") {
+      if (value == "rms") args.fidelity_proposal = compqsim::FidelityProposal::kPlaneRms;
+      else if (value == "abs") args.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
+      else return fail("unknown --fidelity-proposal '" + value + "'");
+    } else if (flag == "--fidelity-abs-bound") {
+      if (!finite_number(value, args.fidelity_abs_error_bound)) return fail("invalid number for " + flag);
     } else if (flag == "--device") {
       args.device_id = static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
     } else if (flag == "--device-budget-mb") {
@@ -559,6 +569,8 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   controls.rms_tolerance = args.rms_tolerance;
   controls.fidelity_target = args.fidelity_target;
   controls.fidelity_search = args.fidelity_search;
+  controls.fidelity_proposal = args.fidelity_proposal;
+  controls.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
   try {
     controls.validate();
   } catch (const std::invalid_argument& e) {
@@ -1100,6 +1112,8 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
         : ctx.args.fidelity_search == compqsim::FidelitySearch::kFinalSearch ? "final-search"
         : ctx.args.fidelity_search == compqsim::FidelitySearch::kCombined ? "combined" : "baseline";
     f.str("fidelity_search", search);
+    f.str("fidelity_proposal", ctx.args.fidelity_proposal == compqsim::FidelityProposal::kAbsolute ? "abs" : "rms");
+    f.num("fidelity_abs_error_bound", ctx.args.fidelity_abs_error_bound);
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
     f.u64("requested_block_qubits", ctx.args.block_qubits);
@@ -1228,6 +1242,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
             t.boolean("exact", trial.exact);
             t.num("tau", trial.tau);
             t.num("factor", trial.factor);
+            t.num("absolute_bound", trial.absolute_bound);
             t.num("relative_l2", trial.relative_l2);
             t.num("angle", trial.angle);
             t.num("log_norm", trial.log_norm);
@@ -1540,6 +1555,8 @@ int main(int argc, char** argv) {
     options.rms_tolerance = args.rms_tolerance;
     options.fidelity_target = args.fidelity_target;
     options.fidelity_search = args.fidelity_search;
+    options.fidelity_proposal = args.fidelity_proposal;
+    options.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
     options.device_id = args.device_id;
     options.device_memory_budget_mb = args.device_budget_mb;
     options.host_memory_budget_mb = args.host_budget_mb;

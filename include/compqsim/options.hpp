@@ -37,6 +37,7 @@ namespace compqsim {
 enum class ErrorControl { kAbsolute, kRms, kFidelity };
 // Experimental proposal searches; all retain the same fidelity acceptance rule.
 enum class FidelitySearch { kBaseline, kGentle, kFinalSearch, kCombined };
+enum class FidelityProposal { kPlaneRms, kAbsolute };
 
 struct Options {
   int device_id = -1;
@@ -51,6 +52,11 @@ struct Options {
   // Explicit host/device/window budgets disable the optional final-stage probes.
   // The baseline acceptance certificate and H target are unchanged.
   FidelitySearch fidelity_search = FidelitySearch::kBaseline;
+  // Absolute proposals use one component bound across every block/plane.
+  // The initial factor 1.5 gives this bound; rejection/search scales it by f/1.5.
+  // The factor is inherited across stages and reset after exact fallback.
+  FidelityProposal fidelity_proposal = FidelityProposal::kPlaneRms;
+  double fidelity_abs_error_bound = 0.0;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;
   std::size_t aggregate_blocks = 8;

@@ -21,6 +21,7 @@
 #include <compqsim/simulator.hpp>
 
 #include "support/mqt_corpus.hpp"
+#include "support/amplitude_checks.hpp"
 
 namespace mqt = compqsim::test::mqt;
 
@@ -70,15 +71,8 @@ TEST_CASE("simulate_corpus_mqt_hip", "[corpus][mqt][simulate]") {
     if (global_phase != 0.0) {
       ++nonzero_phase_instances;
     }
-    const double atol = 1e-12;
-    const double rtol = 1e-10;
-    double max_abs_dev = 0.0;
-    for (std::size_t i = 0; i < want.size(); ++i) {
-      const double dev = std::abs(got[i] - want[i]);
-      max_abs_dev = std::max(max_abs_dev, dev);
-      INFO("index " << i << " got " << got[i] << " want " << want[i]);
-      REQUIRE(dev <= atol + rtol * std::abs(want[i]));
-    }
+    compqsim::test::require_fp32_amplitudes_close(got, want,
+                                                compqsim::test::kFp32Long);
 
     // 注:不再逐例求 probability 总和 —— 全振幅已对照金值,probability
     // 的契约由 Result 查询测试集中覆盖(避免 63×dim 次重复查询)。

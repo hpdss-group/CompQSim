@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "support/fp32_tolerance.hpp"
+
 namespace compqsim::test {
 
 inline void require_amplitudes_close(const std::vector<std::complex<double>>& got,
@@ -35,6 +37,23 @@ inline double l2_error(const std::vector<std::complex<double>>& got,
     sum += dre * dre + dim * dim;
   }
   return std::sqrt(sum);
+}
+
+inline void require_fp32_amplitudes_close(
+    const std::vector<std::complex<double>>& got,
+    const std::vector<std::complex<double>>& want,
+    Fp32Tolerance tolerance = kFp32Short) {
+  REQUIRE(got.size() == want.size());
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    CAPTURE(i);
+    REQUIRE(std::isfinite(got[i].real()));
+    REQUIRE(std::isfinite(got[i].imag()));
+    REQUIRE(std::isfinite(want[i].real()));
+    REQUIRE(std::isfinite(want[i].imag()));
+    CHECK(std::abs(got[i] - want[i]) <=
+          tolerance.atol + tolerance.rtol * std::abs(want[i]));
+  }
+  CHECK(l2_error(got, want) <= tolerance.l2);
 }
 
 // hipSZ 逐轮编码误差预算的 L2 判据:‖ψ−ψ_ref‖₂ ≤ Σ ε_r·√(2N) + bound_fp。

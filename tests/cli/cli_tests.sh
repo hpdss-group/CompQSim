@@ -37,6 +37,16 @@ expect_in() {  # desc substring haystack_var
   fi
 }
 
+expect_fp32_norm() {
+  local desc="$1"
+  if awk '/^norm:/ { n=$2; found=1 } END { d=n-1; if(d<0)d=-d; exit !(found && d <= 1e-5) }' <<<"$last_out"; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL ($desc): expected finite norm within 1e-5 of one"
+    fail=$((fail + 1))
+  fi
+}
+
 bell="$data/qasm/bell.qasm"
 
 expect_status "help exits 0" 0 "$cli" --help
@@ -74,9 +84,9 @@ expect_in "if error carries location" ":11:1:" "$last_err"
 # --simulate 主路径:小电路进真实引擎,退出码 0 且输出范数行(此前
 # 只测了 --check-circuit/--dump-circuit 与报错路径)。
 expect_status "simulate bell exit 0" 0 "$cli" --qasm "$bell" --simulate --codec raw
-expect_in "simulate prints norm" "norm: 1.000000000000" "$last_out"
+expect_fp32_norm "simulate prints norm"
 expect_status "simulate hipsz exit 0" 0 "$cli" --qasm "$bell" --simulate --codec hipsz --abs-error-bound 1e-6
-expect_in "simulate hipsz norm" "norm: 1.000000000000" "$last_out"
+expect_fp32_norm "simulate hipsz norm"
 
 echo "cli_tests: $pass passed, $fail failed"
 [[ "$fail" -eq 0 ]]

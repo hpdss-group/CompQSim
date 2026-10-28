@@ -66,7 +66,7 @@ DistRun run_dist(const Circuit& circuit, const Options& options) {
 }  // namespace
 
 TEST_CASE("hipsz tiny blocks fall back to raw and stay exact", "[runtime][hipsz]") {
-  // b=5:nbEle=64,元数据区 1024B ≥ raw 512B → 逐块回退,结果应为精确 Raw。
+  // b=5:nbEle=64,元数据区 1024B ≥ raw 256B → 逐块回退,结果应为精确 Raw。
   const Circuit circuit = CircuitBuilder(8).h(0).cnot(0, 5).t(3).rz(0.5, 7).build();
   const Options options = hipsz_options(5, 7, 1e-6);
   auto result = compqsim::simulate(circuit, options);
@@ -84,7 +84,7 @@ TEST_CASE("hipsz tiny blocks fall back to raw and stay exact", "[runtime][hipsz]
 
   // 全回退 → 无压缩误差:对参考解释器达到 Raw 级容差。
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  compqsim::test::require_amplitudes_close(compqsim::test::all_amplitudes(result, 8), want);
+  compqsim::test::require_fp32_amplitudes_close(compqsim::test::all_amplitudes(result, 8), want);
 }
 
 TEST_CASE("hipsz unsafe error bound falls back per block", "[runtime][hipsz]") {
@@ -96,7 +96,7 @@ TEST_CASE("hipsz unsafe error bound falls back per block", "[runtime][hipsz]") {
 #if COMPQSIM_PROFILING
   CHECK(result.stats().raw_fallbacks > 0);
 #endif
-  compqsim::test::require_amplitudes_close(
+  compqsim::test::require_fp32_amplitudes_close(
       compqsim::test::all_amplitudes(result, 8), compqsim::test::reference_statevector(circuit));
 }
 
@@ -128,10 +128,10 @@ TEST_CASE("hipsz engages for large blocks within the error budget", "[runtime][h
                                             std::uint64_t{1} << n);
   const double err = compqsim::test::l2_error(got, want);
   INFO("err=" << err << " bound_codec=" << bound_codec);
-  CHECK(err <= bound_codec + compqsim::test::kBoundFp);
+  CHECK(err <= bound_codec + compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 
   // 范数漂移记录(不做重归一化):漂移同样受编码误差界约束。
-  CHECK(std::abs(result.norm() - 1.0) <= bound_codec + compqsim::test::kBoundFp);
+  CHECK(std::abs(result.norm() - 1.0) <= bound_codec + compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 }
 
 TEST_CASE("hipsz zero blocks decode correctly from |0..0> across stages", "[runtime][hipsz]") {
@@ -149,7 +149,7 @@ TEST_CASE("hipsz zero blocks decode correctly from |0..0> across stages", "[runt
   CHECK(compqsim::test::l2_error(got, want) <=
         compqsim::test::encode_error_l2_bound(
             result.stats().encode_round_error_bounds, std::uint64_t{1} << 12) +
-            compqsim::test::kBoundFp);
+            compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 }
 
 TEST_CASE("hipsz streaming init never materializes a dense host state", "[runtime][hipsz]") {
@@ -162,7 +162,7 @@ TEST_CASE("hipsz streaming init never materializes a dense host state", "[runtim
   compqsim::CompressedState state(p.layout, 0, 1);
   compqsim::initialize_state(state, options, *context);
 
-  const std::uint64_t dense_bytes = (std::uint64_t{1} << 14) * 16;
+  const std::uint64_t dense_bytes = (std::uint64_t{1} << 14) * 8;
   const auto storage = state.storage_statistics();
   INFO("payload=" << storage.payload_bytes << " peak=" << storage.peak_transient_bytes
                   << " dense=" << dense_bytes);
@@ -224,7 +224,7 @@ TEST_CASE("mixed per-block codec decodes by its own metadata", "[runtime][hipsz]
   CHECK(compqsim::test::l2_error(got, want) <=
         compqsim::test::encode_error_l2_bound(
             result.stats().encode_round_error_bounds, std::uint64_t{1} << 12) +
-            compqsim::test::kBoundFp);
+            compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 }
 
 TEST_CASE("hipsz result queries use lazy device decode and stay correct", "[runtime][hipsz]") {
@@ -239,7 +239,7 @@ TEST_CASE("hipsz result queries use lazy device decode and stay correct", "[runt
   CHECK(compqsim::test::l2_error(got, want) <=
         compqsim::test::encode_error_l2_bound(
             result.stats().encode_round_error_bounds, std::uint64_t{1} << 10) +
-            compqsim::test::kBoundFp);
+            compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
   CHECK(std::abs(result.z_expectation({0}) - 0.0) < 1e-3);  // H(0) 后 ⟨Z⟩≈0
 }
 

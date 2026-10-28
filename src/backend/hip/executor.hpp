@@ -17,7 +17,7 @@
 
 namespace compqsim::backend::hip {
 
-void apply_gates(double2* amps, std::size_t dim, const PreparedGate* gates,
+void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates,
                  std::size_t count, hipStream_t stream);
 
 }  // namespace compqsim::backend::hip

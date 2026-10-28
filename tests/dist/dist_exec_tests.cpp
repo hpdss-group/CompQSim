@@ -150,8 +150,9 @@ TEST_CASE("alternate deterministic executor policy yields identical results", "[
     CHECK(a[i] == b[i]);
   }
   CHECK(baseline.norm() == shifted.norm());
-  compqsim::test::require_amplitudes_close(b,
-                                           compqsim::test::reference_statevector(circuit));
+  compqsim::test::require_fp32_amplitudes_close(
+      b, compqsim::test::reference_statevector(circuit),
+      compqsim::test::fp32_tolerance(circuit.ops.size()));
 }
 
 TEST_CASE("forced-sharding random circuits match the cpu reference", "[dist][exec]") {
@@ -170,9 +171,10 @@ TEST_CASE("forced-sharding random circuits match the cpu reference", "[dist][exe
 
     auto result = compqsim::simulate(circuit, options);
     const std::vector<C> got = result.amplitudes(compqsim::test::all_indices(n));
-    compqsim::test::require_amplitudes_close(got,
-                                             compqsim::test::reference_statevector(circuit));
-    CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+    compqsim::test::require_fp32_amplitudes_close(
+        got, compqsim::test::reference_statevector(circuit),
+        compqsim::test::fp32_tolerance(circuit.ops.size()));
+    CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
   }
 }
 
@@ -212,9 +214,10 @@ TEST_CASE("execution covers each planned group exactly once with exact results",
   ::unsetenv("COMPQSIM_RUNTIME_TRACE");
 
   // ① 数值:全态对照独立参考。
-  compqsim::test::require_amplitudes_close(
+  compqsim::test::require_fp32_amplitudes_close(
       result.amplitudes(compqsim::test::all_indices(9)),
-      compqsim::test::reference_statevector(circuit));
+      compqsim::test::reference_statevector(circuit),
+      compqsim::test::fp32_tolerance(circuit.ops.size()));
 
   // ② 全局恰一次:本 rank EXEC 集合 → 指示向量;span 归约后全 1。
   std::vector<std::uint64_t> executed(static_cast<std::size_t>(total_groups), 0);
@@ -258,20 +261,21 @@ TEST_CASE("collective queries agree with the reference", "[dist][query]") {
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
 
   // norm:全局汇总平方模后开方一次。
-  CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+  CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
   // 单点/批量振幅与概率。
   const C a5 = result.amplitude(5);
-  CHECK(std::abs(a5 - want[5]) < 1e-9);
-  CHECK(std::abs(result.probability(5) - std::norm(want[5])) < 1e-9);
+  CHECK(std::abs(a5 - want[5]) <= compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
+  CHECK(std::abs(result.probability(5) - std::norm(want[5])) <= compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
   const std::vector<C> got = result.amplitudes(compqsim::test::all_indices(8));
-  compqsim::test::require_amplitudes_close(got, want);
+  compqsim::test::require_fp32_amplitudes_close(
+      got, want, compqsim::test::fp32_tolerance(circuit.ops.size()));
   // Pauli-Z 串期望:对照参考逐点求和。
   double z_ref = 0.0;
   for (std::size_t i = 0; i < want.size(); ++i) {
     const int parity = (__builtin_parityll(static_cast<std::uint64_t>(i) & 0b1001) != 0);
     z_ref += (parity ? -1.0 : 1.0) * std::norm(want[i]);
   }
-  CHECK(std::abs(result.z_expectation({0, 3}) - z_ref) < 1e-9);
+  CHECK(std::abs(result.z_expectation({0, 3}) - z_ref) <= compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
 #if COMPQSIM_PROFILING
   // stats() root 本地读取契约(统计专项):读取经归约缓存本地返回,不触发
   // 集体 —— 若退化为集体,本用例在 np>=2 下挂起/超时即失败。
@@ -314,8 +318,10 @@ TEST_CASE("window budget activation preserves results across ranks (np>=2)",
   options.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
 
   auto result = compqsim::simulate(circuit, options);
-  compqsim::test::require_amplitudes_close(result.amplitudes(compqsim::test::all_indices(8)),
-                                           compqsim::test::reference_statevector(circuit));
+  compqsim::test::require_fp32_amplitudes_close(
+      result.amplitudes(compqsim::test::all_indices(8)),
+      compqsim::test::reference_statevector(circuit),
+      compqsim::test::fp32_tolerance(circuit.ops.size()));
 }
 
 #if COMPQSIM_TESTS_WITH_HIPSZ
@@ -346,8 +352,8 @@ TEST_CASE("hipsz engages within the error budget across ranks (np>=2)",
   const std::vector<C> got = result.amplitudes(compqsim::test::all_indices(14));
   const double bound = compqsim::test::encode_error_l2_bound(
       result.stats().encode_round_error_bounds, std::uint64_t{1} << 14);
-  CHECK(compqsim::test::l2_error(got, want) <= bound + compqsim::test::kBoundFp);
-  CHECK(std::abs(result.norm() - 1.0) <= bound + compqsim::test::kBoundFp);
+  CHECK(compqsim::test::l2_error(got, want) <= bound + compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
+  CHECK(std::abs(result.norm() - 1.0) <= bound + compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 }
 #endif
 
@@ -361,22 +367,22 @@ TEST_CASE("persistent concentration beyond every completable path is rejected",
   // np ≤ 2 时组数 ≥ rank 数,无集中(每 rank 恰一组,占用不增),紧
   // 预算路径不触发 —— 仅在 np ≥ 4 断言拒绝;所有 np 断言放开预算正常。
   const World w = world();
-  const Circuit circuit = layered_random_circuit(21, 3, 777u);
+  const Circuit circuit = layered_random_circuit(22, 3, 777u);
 
   if (w.size >= 4) {
     Options tight;
-    tight.block_qubits = 18;
-    tight.group_qubits = 20;
+    tight.block_qubits = 19;
+    tight.group_qubits = 21;
     tight.device_memory_budget_mb = 26;
     tight.host_memory_budget_mb = 1;
     REQUIRE_THROWS_AS(compqsim::simulate(circuit, tight), std::invalid_argument);
   }
 
   Options open;
-  open.block_qubits = 18;
-  open.group_qubits = 20;
+  open.block_qubits = 19;
+  open.group_qubits = 21;
   auto result = compqsim::simulate(circuit, open);
-  CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+  CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 }
 
 TEST_CASE("empty shard boundary: blocks fewer than ranks", "[dist][boundary]") {
@@ -389,9 +395,10 @@ TEST_CASE("empty shard boundary: blocks fewer than ranks", "[dist][boundary]") {
 
   auto result = compqsim::simulate(circuit, options);
   const std::vector<C> got = result.amplitudes(compqsim::test::all_indices(3));
-  compqsim::test::require_amplitudes_close(got,
-                                           compqsim::test::reference_statevector(circuit));
-  CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+  compqsim::test::require_fp32_amplitudes_close(
+      got, compqsim::test::reference_statevector(circuit),
+      compqsim::test::fp32_tolerance(circuit.ops.size()));
+  CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 }
 
 TEST_CASE("single group window boundary", "[dist][boundary]") {
@@ -401,8 +408,10 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
   Options options;  // 默认 b=min(n,16)=n → 单块单组
 
   auto result = compqsim::simulate(circuit, options);
-  compqsim::test::require_amplitudes_close(result.amplitudes(compqsim::test::all_indices(4)),
-                                           compqsim::test::reference_statevector(circuit));
+  compqsim::test::require_fp32_amplitudes_close(
+      result.amplitudes(compqsim::test::all_indices(4)),
+      compqsim::test::reference_statevector(circuit),
+      compqsim::test::fp32_tolerance(circuit.ops.size()));
 #if COMPQSIM_PROFILING
   CHECK(result.stats().groups == expected_groups_total(circuit, options));
 #endif
@@ -433,7 +442,7 @@ TEST_CASE("result batch and z-expectation boundaries", "[dist][query]") {
   // z_expectation 边界:越界、重复;空串为合法(空 Z 串期望恒 1)。
   REQUIRE_THROWS_AS(result.z_expectation({0, 6}), std::invalid_argument);
   REQUIRE_THROWS_AS(result.z_expectation({2, 2}), std::invalid_argument);
-  CHECK(std::abs(result.z_expectation({}) - 1.0) < 1e-12);
+  CHECK(std::abs(result.z_expectation({}) - 1.0) <= compqsim::test::kFp32Short.l2);
 }
 
 // 契约负例:digest 校验仅存在于契约检查构建(Debug/显式开启),
@@ -508,7 +517,7 @@ TEST_CASE("stats is cached: root alone reading does not hang", "[dist][stats]") 
     CHECK(stats.encode_round_error_bounds.size() >= 1);
   }
   // 后续集体操作正常到达(证明无 rank 卡在 stats 里)。
-  CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+  CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 }
 
 TEST_CASE("mqt 24q tier: analytic families exact, others invariant; dynamic rejected",
@@ -536,21 +545,21 @@ TEST_CASE("mqt 24q tier: analytic families exact, others invariant; dynamic reje
     if (std::string(name) == "ghz") {
       // GHZ = (|0…0⟩ + |1…1⟩)/√2:两端点模 1/√2,其余为 0。
       const double inv = std::sqrt(0.5);
-      CHECK(std::abs(std::abs(result.amplitude(0)) - inv) < 1e-9);
-      CHECK(std::abs(std::abs(result.amplitude(dim24 - 1)) - inv) < 1e-9);
-      CHECK(std::abs(result.amplitude(1)) < 1e-9);
-      CHECK(std::abs(result.amplitude((dim24 >> 1) + 1)) < 1e-9);
+      CHECK(std::abs(std::abs(result.amplitude(0)) - inv) <= compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
+      CHECK(std::abs(std::abs(result.amplitude(dim24 - 1)) - inv) <= compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
+      CHECK(std::abs(result.amplitude(1)) <= compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
+      CHECK(std::abs(result.amplitude((dim24 >> 1) + 1)) <= compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
     } else if (std::string(name) == "wstate") {
       // |W⟩ = Σ_k |e_k⟩/√24:weight-1 指数集合 {2^k} 模 1/√24,
       // |0⟩ 与 weight-2 索引为 0(集合对位序翻转不变)。
       const double w = 1.0 / std::sqrt(24.0);
       for (unsigned k = 0; k < 24; ++k) {
-        CHECK(std::abs(std::abs(result.amplitude(std::uint64_t{1} << k)) - w) < 1e-9);
+        CHECK(std::abs(std::abs(result.amplitude(std::uint64_t{1} << k)) - w) <= compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
       }
-      CHECK(std::abs(result.amplitude(0)) < 1e-9);
-      CHECK(std::abs(result.amplitude(3)) < 1e-9);
+      CHECK(std::abs(result.amplitude(0)) <= compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
+      CHECK(std::abs(result.amplitude(3)) <= compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
     }
-    CHECK(std::abs(result.norm() - 1.0) < 1e-9);  // Raw 精确:范数保持
+    CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::fp32_tolerance(circuit.ops.size()).l2);  // Raw FP32:预设执行误差内范数保持
 #if COMPQSIM_PROFILING
     CHECK(result.stats().groups == expected_groups_total(circuit, options));
 #endif

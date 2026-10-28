@@ -74,7 +74,7 @@ void initialize_state(CompressedState& state, const Options& options,
   raw_meta.codec = compression::kCodecRaw;
   raw_meta.format_version = compression::kFormatVersion;
   raw_meta.amplitude_count = static_cast<std::uint32_t>(block_amps);
-  raw_meta.payload_len = static_cast<std::uint32_t>(block_amps * 16);
+  raw_meta.payload_len = static_cast<std::uint32_t>(block_amps * sizeof(StateAmplitude));
   raw_meta.params = compression::RawParams{};
 
   // 有损编码的零块模板:初始态除块 0 外全部为零块,而编码对相同输入
@@ -89,7 +89,7 @@ void initialize_state(CompressedState& state, const Options& options,
   memory::DeviceAllocator* zero_template_allocator = nullptr;
   void* zero_template_dev = nullptr;
   if (!identity_host_path) {
-    std::vector<Amplitude> zeros(block_amps, Amplitude(0.0, 0.0));
+    std::vector<StateAmplitude> zeros(block_amps, StateAmplitude(0.0f, 0.0f));
     context.upload_block(0, raw_meta,
                          reinterpret_cast<const std::byte*>(zeros.data()),
                          raw_meta.payload_len);
@@ -131,9 +131,9 @@ void initialize_state(CompressedState& state, const Options& options,
       // 纯数据块:块 0 的振幅 0 为 1,其余全零。Raw 恒等编码:零设备操
       // 作,直接构造载荷字节(池分配;本 rank 持有即潜在自身路径,先试
       // 设备驻留,无路径降级 Host)。
-      std::vector<Amplitude> amps(block_amps, Amplitude(0.0, 0.0));
+      std::vector<StateAmplitude> amps(block_amps, StateAmplitude(0.0f, 0.0f));
       if (id == 0) {
-        amps[0] = Amplitude(1.0, 0.0);
+        amps[0] = StateAmplitude(1.0f, 0.0f);
       }
       auto& manager = memory::MemoryManager::instance();
       BufferHandle handle = manager.try_allocate_device(
@@ -195,8 +195,8 @@ void initialize_state(CompressedState& state, const Options& options,
 
     // 块 0(唯一非零块):上传槽位 0(Raw 载荷即振幅字节)→ 设备编码 →
     // 显式结果 → persist 到池缓冲(Raw 回退按 Raw 长度)。
-    std::vector<Amplitude> amps(block_amps, Amplitude(0.0, 0.0));
-    amps[0] = Amplitude(1.0, 0.0);
+    std::vector<StateAmplitude> amps(block_amps, StateAmplitude(0.0f, 0.0f));
+    amps[0] = StateAmplitude(1.0f, 0.0f);
     context.upload_block(0, raw_meta,
                          reinterpret_cast<const std::byte*>(amps.data()),
                          raw_meta.payload_len);

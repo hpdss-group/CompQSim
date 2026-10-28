@@ -63,10 +63,10 @@ CodecParams make_requested_params(const std::string& codec, double abs_error_bou
 std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits) {
   const std::uint64_t amps = std::uint64_t{1} << block_qubits;
   if (codec == kCodecRaw) {
-    return amps * 16;
+    return amps * sizeof(StateAmplitude);
   }
   if (codec == kCodecHipSZ) {
-    const std::uint64_t nb_ele = amps * 2;  // 交错 re/im 的 double 数
+    const std::uint64_t nb_ele = amps * 2;  // 交错 re/im 的 float 数
     const std::uint64_t payload_blocks = (nb_ele + 31) / 32;
     const std::uint64_t rate_ofs = ((nb_ele + 32767) / 32768) * 1024;
     return payload_blocks * 129 + rate_ofs;

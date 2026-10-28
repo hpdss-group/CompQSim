@@ -16,22 +16,23 @@ namespace {
 // -std=c++17 严格模式下 <cmath> 不保证提供 M_PI，自带常量（与测试侧参考一致）。
 constexpr double kPi = 3.14159265358979323846;
 
-// Host/设备缓冲的幅度大小一致（布局契约）；对齐各自满足自身类型要求
-//（Amplitude 对齐 8、设备 double2 对齐 16，字节拷贝不要求两者相同）。
+// 公共振幅与独立参考保留 FP64；设备态为 FP32，两者交接必须显式转换。
 static_assert(sizeof(Amplitude) == 16, "Amplitude must be 16 bytes (re + im doubles)");
+static_assert(sizeof(StateAmplitude) == 8, "StateAmplitude must be 8 bytes (re + im floats)");
 
 // coeff 布局的唯一写入点（读取一律经由 executor.hpp 的具名访问器）。
+// 所有角度与矩阵计算保留 double，仅在写入 float coeff 时舍入一次。
 void store_matrix(PreparedGate& g, const std::complex<double>& m00,
                   const std::complex<double>& m01, const std::complex<double>& m10,
                   const std::complex<double>& m11) {
-  g.coeff[0] = m00.real();
-  g.coeff[1] = m00.imag();
-  g.coeff[2] = m01.real();
-  g.coeff[3] = m01.imag();
-  g.coeff[4] = m10.real();
-  g.coeff[5] = m10.imag();
-  g.coeff[6] = m11.real();
-  g.coeff[7] = m11.imag();
+  g.coeff[0] = static_cast<float>(m00.real());
+  g.coeff[1] = static_cast<float>(m00.imag());
+  g.coeff[2] = static_cast<float>(m01.real());
+  g.coeff[3] = static_cast<float>(m01.imag());
+  g.coeff[4] = static_cast<float>(m10.real());
+  g.coeff[5] = static_cast<float>(m10.imag());
+  g.coeff[6] = static_cast<float>(m11.real());
+  g.coeff[7] = static_cast<float>(m11.imag());
 }
 
 void fill_coefficients(PreparedGate& g, const double (&params)[3]) {
@@ -53,39 +54,39 @@ void fill_coefficients(PreparedGate& g, const double (&params)[3]) {
       return;
     }
     case GateType::H:
-      g.coeff[0] = 1.0 / std::sqrt(2.0);  // half_c；half_s 未用保持 0
+      g.coeff[0] = static_cast<float>(1.0 / std::sqrt(2.0));  // half_c；half_s 未用保持 0
       return;
     case GateType::RX:
     case GateType::RY:
-      g.coeff[0] = std::cos(params[0] / 2.0);  // half_c
-      g.coeff[1] = std::sin(params[0] / 2.0);  // half_s
+      g.coeff[0] = static_cast<float>(std::cos(params[0] / 2.0));  // half_c
+      g.coeff[1] = static_cast<float>(std::sin(params[0] / 2.0));  // half_s
       return;
     case GateType::RZ:
-      g.coeff[0] = std::polar(1.0, -params[0] / 2.0).real();  // lo re
-      g.coeff[1] = std::polar(1.0, -params[0] / 2.0).imag();  // lo im
-      g.coeff[2] = std::polar(1.0, params[0] / 2.0).real();   // hi re
-      g.coeff[3] = std::polar(1.0, params[0] / 2.0).imag();   // hi im
+      g.coeff[0] = static_cast<float>(std::polar(1.0, -params[0] / 2.0).real());  // lo re
+      g.coeff[1] = static_cast<float>(std::polar(1.0, -params[0] / 2.0).imag());  // lo im
+      g.coeff[2] = static_cast<float>(std::polar(1.0, params[0] / 2.0).real());   // hi re
+      g.coeff[3] = static_cast<float>(std::polar(1.0, params[0] / 2.0).imag());   // hi im
       return;
     case GateType::Z:
-      g.coeff[0] = -1.0;
+      g.coeff[0] = static_cast<float>(-1.0);
       return;
     case GateType::S:
-      g.coeff[1] = 1.0;
+      g.coeff[1] = static_cast<float>(1.0);
       return;
     case GateType::SDG:
-      g.coeff[1] = -1.0;
+      g.coeff[1] = static_cast<float>(-1.0);
       return;
     case GateType::T:
-      g.coeff[0] = std::polar(1.0, kPi / 4).real();
-      g.coeff[1] = std::polar(1.0, kPi / 4).imag();
+      g.coeff[0] = static_cast<float>(std::polar(1.0, kPi / 4).real());
+      g.coeff[1] = static_cast<float>(std::polar(1.0, kPi / 4).imag());
       return;
     case GateType::TDG:
-      g.coeff[0] = std::polar(1.0, -kPi / 4).real();
-      g.coeff[1] = std::polar(1.0, -kPi / 4).imag();
+      g.coeff[0] = static_cast<float>(std::polar(1.0, -kPi / 4).real());
+      g.coeff[1] = static_cast<float>(std::polar(1.0, -kPi / 4).imag());
       return;
     case GateType::P:
-      g.coeff[0] = std::polar(1.0, params[0]).real();
-      g.coeff[1] = std::polar(1.0, params[0]).imag();
+      g.coeff[0] = static_cast<float>(std::polar(1.0, params[0]).real());
+      g.coeff[1] = static_cast<float>(std::polar(1.0, params[0]).imag());
       return;
   }
   throw std::invalid_argument("compqsim: unknown gate type (enum value " +
@@ -151,7 +152,7 @@ void check_apply_args(const void* amps, std::size_t dim, const PreparedGate* gat
     throw std::invalid_argument("compqsim: apply_gates requires dim to be a power of two (got " +
                                 std::to_string(dim) + ")");
   }
-  if (dim > std::numeric_limits<std::size_t>::max() / (2 * sizeof(double))) {
+  if (dim > std::numeric_limits<std::size_t>::max() / (2 * sizeof(float))) {
     throw std::invalid_argument("compqsim: dim overflows addressable amplitude bytes");
   }
   for (std::size_t i = 0; i < count; ++i) {

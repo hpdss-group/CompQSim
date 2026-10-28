@@ -39,7 +39,7 @@
 #include "hip/support/window_budget_case.hpp"
 #include "support/reference_sim.hpp"
 
-using compqsim::Amplitude;
+using compqsim::StateAmplitude;
 using compqsim::Circuit;
 using compqsim::CircuitBuilder;
 using compqsim::ExecutionContext;
@@ -57,11 +57,14 @@ namespace {
 std::vector<C> state_to_vector(const compqsim::CompressedState& state) {
   const StateLayout& layout = state.layout();
   std::vector<C> out(std::size_t{1} << layout.num_qubits, C(0.0, 0.0));
+  std::vector<StateAmplitude> decoded(layout.block_amplitudes());
   for (compqsim::BlockId id = 0; id < layout.num_blocks(); ++id) {
     const auto& block = state.read_held(id);
     REQUIRE(block.meta.codec == "raw");
-    std::memcpy(out.data() + id * layout.block_amplitudes(),
-                state.host_materialize(id), layout.block_bytes());
+    std::memcpy(decoded.data(), state.host_materialize(id), layout.block_bytes());
+    for (std::size_t i = 0; i < decoded.size(); ++i) {
+      out[id * layout.block_amplitudes() + i] = C(decoded[i]);
+    }
   }
   return out;
 }
@@ -111,8 +114,8 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
 
   const BlockedRun run = run_blocked(circuit, options);
   const std::vector<C> got = state_to_vector(run.state);
-  compqsim::test::require_amplitudes_close(got, run_reference(circuit));
-  compqsim::test::require_amplitudes_close(got, compqsim::test::dense_hip(circuit));
+  compqsim::test::require_fp32_amplitudes_close(got, run_reference(circuit));
+  compqsim::test::require_fp32_amplitudes_close(got, compqsim::test::dense_hip(circuit));
 
   // 统计(R=1:本 rank 执行全部组)。计数断言仅在统计构建;组/段数钉
   // 计划覆盖(契约),物化/H2D 只钉下界与整块对齐 —— 精确计数随驻留
@@ -136,7 +139,7 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
 #endif
 
   // 存储统计:raw 恰为全态字节。
-  CHECK(run.state.storage_statistics().payload_bytes == (std::uint64_t{1} << 5) * 16);
+  CHECK(run.state.storage_statistics().payload_bytes == (std::uint64_t{1} << 5) * sizeof(StateAmplitude));
 }
 
 TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runtime][raw]") {
@@ -168,7 +171,7 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
                                                 p.layout.block_qubits);
   comm::MpiBlockExchange exchange(cfg);
   { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler); }
-  compqsim::test::require_amplitudes_close(state_to_vector(state), run_reference(circuit));
+  compqsim::test::require_fp32_amplitudes_close(state_to_vector(state), run_reference(circuit));
 }
 
 TEST_CASE("blocked raw execution is deterministic", "[runtime][raw]") {
@@ -285,7 +288,7 @@ TEST_CASE("different block/group splits agree within tolerance", "[runtime][raw]
       {1, 3}, {2, 4}, {3, 5}, {6, 6}};
   for (const auto& [b, g] : configs) {
     const BlockedRun run = run_blocked(circuit, make_options(b, g));
-    compqsim::test::require_amplitudes_close(state_to_vector(run.state), want);
+    compqsim::test::require_fp32_amplitudes_close(state_to_vector(run.state), want);
   }
 }
 
@@ -341,8 +344,8 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
   // 约束 Host 层占用 —— 16 MiB 状态、设备预算 8 MiB(够建上下文,容不下
   // 全部块 → 部分降级)、Host 预算 1 MiB:降级块落在 Host 后被持久检查
   // 拒绝(初始化本身不做预算检查;窗口期暂存由集体准入约束)。
-  const Circuit circuit = CircuitBuilder(20).h(0).cnot(0, 9).build();
-  Options options = make_options(12, 14);
+  const Circuit circuit = CircuitBuilder(21).h(0).cnot(0, 9).build();
+  Options options = make_options(13, 15);
   options.host_memory_budget_mb = 1;
   options.device_memory_budget_mb = 8;
 
@@ -355,7 +358,7 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
                     std::invalid_argument);
   // 未进入执行:全部块保持 |0..0> 字节。
   const std::vector<C> after = state_to_vector(state);
-  REQUIRE(after.size() == (std::size_t{1} << 20));
+  REQUIRE(after.size() == (std::size_t{1} << 21));
   CHECK(after[0] == C(1.0, 0.0));
   CHECK(after[1] == C(0.0, 0.0));
 }

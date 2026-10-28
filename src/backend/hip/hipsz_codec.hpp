@@ -1,10 +1,10 @@
 // hipSZ 设备编解码适配(HIP 类型只存在于 src/backend/hip;仅
 // COMPQSIM_WITH_HIPSZ=ON 编入)。适配器由 tests/hip/hipsz_contract_tests.cpp
 // 直接测试;数值与缓冲契约:
-//   - 只用专用 f64 接口(double errorBound);
+//   - 只用专用 f32 接口(float errorBound);
 //   - 编码前守护:量化值与差分/绝对值保守界带 4 倍余量 < INT_MAX;
 //   - 解码前 memset 0(rate-0 块不解码写入);
-//   - 容量按 plain f64 上界预分配(调用前保证,不用“压完发现更大再回退”)。
+//   - 容量按 plain f32 上界预分配(调用前保证,不用“压完发现更大再回退”)。
 #pragma once
 
 #include <cstdint>
@@ -30,13 +30,13 @@ class MaxAbsScanner {
   MaxAbsScanner& operator=(const MaxAbsScanner&) = delete;
 
   // ④:启动扫描并异步读回 pinned 目标(不等待);完成判定经 poll_scan。
-  void scan_async(const void* amps_double2, std::uint64_t num_amps,
+  void scan_async(const void* amps_float2, std::uint64_t num_amps,
                   hipStream_t stream);
   // 完成推进:事件完成 → 取回 pinned 结果并返回 true;未完成返回 false
   //(不阻塞)。结果仅在返回 true 后有效(下次 scan_async 前读取)。
   bool poll_scan(MaxAbsResult& out);
   // 兼容的同步封装(查询上下文等安全点路径)。
-  MaxAbsResult scan(const void* amps_double2, std::uint64_t num_amps,
+  MaxAbsResult scan(const void* amps_float2, std::uint64_t num_amps,
                     hipStream_t stream);
   // 设备侧字节数(12B 结果块 + 两段归约中间产物;pinned 读回为 Host 侧):
   // 供执行上下文台账登记。
@@ -61,7 +61,12 @@ class MaxAbsScanner {
   bool in_flight_ = false;
 };
 
-// 量化安全守护:量化值与差分/绝对值保守界带 4 倍余量 < INT_MAX。
+// 请求界向下舍入到 FP32;超出有限 normal 范围或倒数/重建步长不支持时返回 false。
+// effective 只在成功时写入;调用方将 double(effective) 持久化为实际误差界。
+bool hipsz_effective_bound(double requested, float& effective) noexcept;
+
+// 按实际 FP32 倒数/乘法计算量化安全界,差分/绝对值带 4 倍余量 < INT_MAX。
+// 此守护只保证整数转换范围,不代替严格 ABS 往返验收。
 bool hipsz_quantization_safe(double max_abs, double error_bound);
 
 // 常驻压缩/解压 scratch(替代库入口的每轮 hipMalloc/Memset/Free 抖动):
@@ -98,11 +103,11 @@ class HipSZCodecScratch {
   std::size_t backing_bytes_ = 0;  // 实际分配字节数(账本与清零口径)
 };
 
-// 压缩(④异步):ws 槽(nbEle = 2·2^b 个 double)→ out_dev(容量须 ≥ 上
+// 压缩(④异步):ws 槽(nbEle = 2·2^b 个 float)→ out_dev(容量须 ≥ 上
 // 界),经调用方 scratch(常驻)。内核与 memset 异步提交;cmpSize 异步读
 // 回 pinned_scratch 目标 + 记录 done 事件 —— poll_compress 完成前长度
 // 未知(推进状态机的"长度就绪"点)。
-void hipsz_compress_async(const void* ws_slot_double2, unsigned char* out_dev,
+void hipsz_compress_async(const void* ws_slot_float2, unsigned char* out_dev,
                           std::size_t nb_ele, double error_bound,
                           hipStream_t stream, HipSZCodecScratch& scratch);
 // 完成推进:len_done 事件完成 → 按库同式从 scratch 偏移数组推得长度,
@@ -111,12 +116,12 @@ bool poll_compress(std::size_t* cmp_size, hipStream_t stream,
                    HipSZCodecScratch& scratch, std::size_t nb_ele);
 
 // 同步封装(查询上下文等安全点路径;内部即 异步 + 事件等待)。
-void hipsz_compress(const void* ws_slot_double2, unsigned char* out_dev,
+void hipsz_compress(const void* ws_slot_float2, unsigned char* out_dev,
                     std::size_t nb_ele, double error_bound, std::size_t* cmp_size,
                     hipStream_t stream, HipSZCodecScratch& scratch);
 
 // 解压:输入设备编码缓冲 → ws 槽(调用方保证已 memset 0),经 scratch。
-void hipsz_decompress(void* ws_slot_double2, const unsigned char* in_dev,
+void hipsz_decompress(void* ws_slot_float2, const unsigned char* in_dev,
                       std::size_t nb_ele, std::size_t cmp_size, double error_bound,
                       hipStream_t stream, HipSZCodecScratch& scratch);
 

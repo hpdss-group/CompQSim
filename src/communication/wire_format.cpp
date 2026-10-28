@@ -136,7 +136,7 @@ std::uint64_t single_block_upper_bound(const std::string& codec,
                                        std::uint32_t block_qubits) {
   // 覆盖 hipSZ 回退 Raw 的更大载荷:上界取 max(codec 编码上界, raw 块字节)
   // —— 与 runtime 容量校验同式。
-  const std::uint64_t raw_bytes = std::uint64_t{1} << (block_qubits + 4);  // 2^b × 16
+  const std::uint64_t raw_bytes = std::uint64_t{1} << (block_qubits + 3);  // 2^b × 8
   const std::uint64_t block_bound =
       std::max(compression::max_encoded_bytes(codec, block_qubits), raw_bytes);
   // 信封参数部分按该 codec 的最大信封取(raw 信封更小,不影响上界)。
@@ -202,12 +202,13 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
   const std::uint8_t type = r.u8();
   const std::uint16_t count = r.u16();
   const std::uint32_t payload_len = r.u32();
+  // FP64 v1 payloads must never be interpreted as FP32, including Release.
+  if (version != kWireVersion) {
+    throw_wire("unsupported wire version " + std::to_string(version));
+  }
   if constexpr (kContractChecks) {
     if (magic != kWireMagic) {
       throw_wire("bad magic 0x" + std::to_string(magic));
-    }
-    if (version != kWireVersion) {
-      throw_wire("unsupported wire version " + std::to_string(version));
     }
     if (type != static_cast<std::uint8_t>(MessageType::kBlockBatch) &&
         type != static_cast<std::uint8_t>(MessageType::kBlockSingle)) {
@@ -232,6 +233,10 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     const std::uint8_t codec_code = r.u8();
     block.meta.codec = codec_from_code(codec_code);
     block.meta.format_version = r.u16();
+    if (block.meta.format_version != compression::kFormatVersion) {
+      throw_wire("unsupported block format version " +
+                 std::to_string(block.meta.format_version));
+    }
     block.meta.amplitude_count = r.u32();
     block.meta.payload_len = r.u32();
     if (block.meta.codec == compression::kCodecRaw) {

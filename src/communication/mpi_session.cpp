@@ -320,12 +320,12 @@ void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   }
 }
 
-void broadcast_amplitudes(std::vector<Amplitude>& amps, int root) {
+void broadcast_amplitudes(std::vector<StateAmplitude>& amps, int root) {
   require_active("broadcast_amplitudes");
   std::uint64_t n = amps.size();
   MPI_Bcast(&n, 1, MPI_UINT64_T, root, session().comm);
   amps.resize(static_cast<std::size_t>(n));
-  const std::uint64_t bytes = n * 16;
+  const std::uint64_t bytes = n * sizeof(StateAmplitude);
   if (bytes == 0) {
     return;
   }

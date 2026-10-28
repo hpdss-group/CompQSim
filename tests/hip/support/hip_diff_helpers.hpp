@@ -23,7 +23,8 @@
 
 namespace compqsim::test {
 
-// 稠密 HIP 差分对照(P1 路径,整态单缓冲;独立于被测的 blocked/dist 路径)。
+// 稠密 FP32 HIP 差分对照(P1 路径,整态单缓冲;独立于 blocked/dist 路径)。
+// Host 侧 complex<double> 仅用于输入转换和查询比较，不充当独立 FP64 oracle。
 inline std::vector<std::complex<double>> dense_hip(const Circuit& circuit) {
   using C = std::complex<double>;
   const std::size_t dim = std::size_t{1} << circuit.num_qubits;

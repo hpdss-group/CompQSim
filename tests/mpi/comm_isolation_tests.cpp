@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
   out.dst = peer;
   compqsim::compression::CompressedBlock block;
   block.id = 100 + rank;
-  block.meta.amplitude_count = 1;
+  block.meta.amplitude_count = 2;
   block.meta.payload_len = 16;
   block = compqsim::memory::make_block(
       block.id, block.meta, std::byte{static_cast<std::uint8_t>(0x40 + rank)}, 16);

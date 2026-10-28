@@ -17,6 +17,8 @@
 #include <compqsim/result.hpp>
 #include <compqsim/simulator.hpp>
 
+#include "support/amplitude_checks.hpp"
+
 using compqsim::Circuit;
 using compqsim::CircuitBuilder;
 using compqsim::Options;
@@ -29,27 +31,31 @@ TEST_CASE("public simulate runs bell end to end", "[simulate][public]") {
 
   const double inv_sqrt2 = std::sqrt(0.5);
   REQUIRE(result.num_qubits() == 2);
-  CHECK(std::abs(result.amplitude(0) - C(inv_sqrt2, 0.0)) < 1e-12);
-  CHECK(std::abs(result.amplitude(3) - C(inv_sqrt2, 0.0)) < 1e-12);
-  CHECK(std::abs(result.amplitude(1)) < 1e-12);
-  CHECK(std::abs(result.amplitude(2)) < 1e-12);
+  CHECK(std::abs(result.amplitude(0) - C(inv_sqrt2, 0.0)) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.amplitude(3) - C(inv_sqrt2, 0.0)) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.amplitude(1)) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.amplitude(2)) <= compqsim::test::kFp32Short.atol);
+
+  compqsim::test::require_fp32_amplitudes_close(
+      result.amplitudes({0, 1, 2, 3}),
+      {C(inv_sqrt2, 0.0), C(0.0, 0.0), C(0.0, 0.0), C(inv_sqrt2, 0.0)});
 
   // 概率与范数不受 global_phase 影响。
-  CHECK(std::abs(result.probability(0) - 0.5) < 1e-12);
-  CHECK(std::abs(result.probability(3) - 0.5) < 1e-12);
-  CHECK(std::abs(result.norm() - 1.0) < 1e-12);
+  CHECK(std::abs(result.probability(0) - 0.5) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.probability(3) - 0.5) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.atol);
 
   // Bell 态上 ⟨Z_q⟩ = 0。
-  CHECK(std::abs(result.z_expectation({0})) < 1e-12);
-  CHECK(std::abs(result.z_expectation({0, 1}) - 1.0) < 1e-12);  // |00> 与 |11> 的 ZZ 均为 +1
+  CHECK(std::abs(result.z_expectation({0})) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.z_expectation({0, 1}) - 1.0) <= compqsim::test::kFp32Short.atol);  // |00> 与 |11> 的 ZZ 均为 +1
 
   // 批量振幅:返回顺序与输入一致。
   const std::vector<C> batch =
       result.amplitudes({3, 0, 1});
   REQUIRE(batch.size() == 3);
-  CHECK(std::abs(batch[0] - C(inv_sqrt2, 0.0)) < 1e-12);
-  CHECK(std::abs(batch[1] - C(inv_sqrt2, 0.0)) < 1e-12);
-  CHECK(std::abs(batch[2]) < 1e-12);
+  CHECK(std::abs(batch[0] - C(inv_sqrt2, 0.0)) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(batch[1] - C(inv_sqrt2, 0.0)) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(batch[2]) <= compqsim::test::kFp32Short.atol);
 
 #if COMPQSIM_PROFILING
   CHECK(result.stats().stages >= 1);
@@ -78,10 +84,13 @@ TEST_CASE("public simulate applies global phase exactly once", "[simulate][publi
 
   const C phase = std::polar(1.0, 0.5);
   const double inv_sqrt2 = std::sqrt(0.5);
-  CHECK(std::abs(result.amplitude(0) - inv_sqrt2 * phase) < 1e-12);
-  CHECK(std::abs(result.amplitude(1) - inv_sqrt2 * phase) < 1e-12);
+  CHECK(std::abs(result.amplitude(0) - inv_sqrt2 * phase) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.amplitude(1) - inv_sqrt2 * phase) <= compqsim::test::kFp32Short.atol);
+  compqsim::test::require_fp32_amplitudes_close(
+      result.amplitudes({0, 1, 2, 3}),
+      {inv_sqrt2 * phase, inv_sqrt2 * phase, C(0.0, 0.0), C(0.0, 0.0)});
   // 概率不走相位路径。
-  CHECK(std::abs(result.probability(0) - 0.5) < 1e-12);
+  CHECK(std::abs(result.probability(0) - 0.5) <= compqsim::test::kFp32Short.atol);
 }
 
 TEST_CASE("public simulate z expectation on a product state", "[simulate][public]") {
@@ -97,6 +106,6 @@ TEST_CASE("public simulate z expectation on a product state", "[simulate][public
 TEST_CASE("result outlives the simulate call (lazy query resources)", "[simulate][public]") {
   auto result = compqsim::simulate(CircuitBuilder(2).h(0).cnot(0, 1).build(), Options{});
   // 查询发生在模拟返回之后;结果拥有最终编码状态与自有解码资源。
-  CHECK(std::abs(result.norm() - 1.0) < 1e-12);
-  CHECK(std::abs(result.amplitude(3).real() - std::sqrt(0.5)) < 1e-12);
+  CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.amplitude(3).real() - std::sqrt(0.5)) <= compqsim::test::kFp32Short.atol);
 }

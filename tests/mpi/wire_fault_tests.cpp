@@ -28,7 +28,7 @@ cf::CompressedBlock sample_block(std::uint64_t id) {
   cf::CompressedBlock block;
   block.id = id;
   block.meta.codec = cf::kCodecRaw;
-  block.meta.amplitude_count = 4;
+  block.meta.amplitude_count = 8;
   block.meta.payload_len = 64;
   block = compqsim::memory::make_block(block.id, block.meta, std::byte{0x5A}, 64);
   return block;

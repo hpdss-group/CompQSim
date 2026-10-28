@@ -38,13 +38,13 @@ void check_blocked(const Circuit& circuit, std::size_t b, std::size_t g) {
   options.block_qubits = b;
   options.group_qubits = g;
   SimulationResult result = compqsim::simulate(circuit, options);
-  compqsim::test::require_amplitudes_close(
+  compqsim::test::require_fp32_amplitudes_close(
       compqsim::test::all_amplitudes(result, circuit.num_qubits),
       compqsim::test::reference_statevector(circuit));
-  compqsim::test::require_amplitudes_close(
+  compqsim::test::require_fp32_amplitudes_close(
       compqsim::test::all_amplitudes(result, circuit.num_qubits),
       compqsim::test::dense_hip(circuit));
-  REQUIRE(std::abs(result.norm() - 1.0) < 1e-10);
+  REQUIRE(std::abs(result.norm() - 1.0) <= compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 }
 
 // 路径触发断言的辅助:按 orig_index 取回操作模板。

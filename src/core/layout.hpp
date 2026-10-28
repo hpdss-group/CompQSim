@@ -32,7 +32,7 @@ struct StateLayout {
 
   std::uint64_t num_blocks() const noexcept { return num_blocks_; }        // 2^(n-b)
   std::uint64_t block_amplitudes() const noexcept { return block_amps_; }  // 2^b
-  std::uint64_t block_bytes() const noexcept { return block_bytes_; }      // 2^b * 16
+  std::uint64_t block_bytes() const noexcept { return block_bytes_; }      // 2^b * 8
 
  private:
   std::uint64_t num_blocks_ = 0;
@@ -82,7 +82,7 @@ class BlockGroupIterator {
   };
   GroupSlot locate(BlockId id) const;
 
-  // rank 对应块解码到工作集的振幅偏移(字节偏移 = ws_offset * 16)。
+  // rank 对应块解码到工作集的振幅偏移(字节偏移 = ws_offset * 8)。
   std::uint64_t ws_offset(std::uint64_t rank) const;
 
   // 全局位 → 工作集局部位(规则同 ws_local_bit 自由函数)。

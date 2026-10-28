@@ -1,10 +1,11 @@
 // HIP 稠密门执行：Host 分派 + kernel 同文件（体量显著增长后再议拆分）。
 //
-// 布局契约：设备缓冲为 double2（re=x, im=y），与 Host Amplitude 同为 16 字节、
-// 同一 AoS 振幅顺序；对齐各自满足自身类型要求（Amplitude 8 / double2 16，
-// 字节拷贝不要求相等）。kernel 只依赖 double2，不使用 std::complex。
+// 布局契约：设备缓冲为 8 字节 float2（re=x, im=y），采用 FP32 AoS。
+// 公共查询与独立参考保留 complex<double>，交接时显式转换。
+// kernel 的系数与局部算术均为 float，不使用 std::complex。
 //
-// 索引策略（M3 实测定案，实测证据见 benchmark/）：
+// 索引策略沿用 M3 FP64 基线（下列性能数字仅属历史 FP64 证据，
+// 不能作为本次 FP32 的性能结论；实测证据见 benchmark/）：
 //   - 全部门采用"顺序合并访存 + 条件判断"骨架：grid-stride 连续遍历，命中的
 //     线程执行计算——在 BW1000 上稳定快于按有效索引稀疏枚举（8–18%），代价
 //     是部分线程空转；
@@ -28,66 +29,66 @@
 namespace compqsim::backend::hip {
 namespace {
 
-static_assert(sizeof(double2) == 16, "double2 must be 16 bytes (re + im doubles)");
-static_assert(offsetof(double2, y) == sizeof(double), "double2.y must follow double2.x");
+static_assert(sizeof(float2) == 8, "float2 must be 8 bytes (re + im floats)");
+static_assert(offsetof(float2, y) == sizeof(float), "float2.y must follow float2.x");
 
 constexpr unsigned kBlockThreads = 256;  // M3 实验 D 定案（块 128/256 差异在噪声内）
 
-__device__ __forceinline__ double2 dadd(double2 a, double2 b) {
-  return make_double2(a.x + b.x, a.y + b.y);
+__device__ __forceinline__ float2 dadd(float2 a, float2 b) {
+  return make_float2(a.x + b.x, a.y + b.y);
 }
 
-__device__ __forceinline__ double2 dmul(double2 a, double2 b) {
-  return make_double2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+__device__ __forceinline__ float2 dmul(float2 a, float2 b) {
+  return make_float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
 // ---- 每门 Op 计算函数（成对门原地更新两个振幅） ----
 
 struct U3Op {
-  double2 m00, m01, m10, m11;
-  __device__ __forceinline__ void operator()(double2& a, double2& b) const {
-    const double2 ra = a;
-    const double2 rb = b;
+  float2 m00, m01, m10, m11;
+  __device__ __forceinline__ void operator()(float2& a, float2& b) const {
+    const float2 ra = a;
+    const float2 rb = b;
     a = dadd(dmul(m00, ra), dmul(m01, rb));
     b = dadd(dmul(m10, ra), dmul(m11, rb));
   }
 };
 
 struct HOp {
-  double inv_sqrt2;
-  __device__ __forceinline__ void operator()(double2& a, double2& b) const {
-    const double2 ra = a;
-    const double2 rb = b;
-    a = make_double2((ra.x + rb.x) * inv_sqrt2, (ra.y + rb.y) * inv_sqrt2);
-    b = make_double2((ra.x - rb.x) * inv_sqrt2, (ra.y - rb.y) * inv_sqrt2);
+  float inv_sqrt2;
+  __device__ __forceinline__ void operator()(float2& a, float2& b) const {
+    const float2 ra = a;
+    const float2 rb = b;
+    a = make_float2((ra.x + rb.x) * inv_sqrt2, (ra.y + rb.y) * inv_sqrt2);
+    b = make_float2((ra.x - rb.x) * inv_sqrt2, (ra.y - rb.y) * inv_sqrt2);
   }
 };
 
 // RX：a' = c·a − i·s·b，b' = −i·s·a + c·b（c=cos(θ/2)，s=sin(θ/2)）。
 struct RXOp {
-  double c, s;
-  __device__ __forceinline__ void operator()(double2& a, double2& b) const {
-    const double2 ra = a;
-    const double2 rb = b;
-    a = make_double2(c * ra.x + s * rb.y, c * ra.y - s * rb.x);
-    b = make_double2(c * rb.x + s * ra.y, c * rb.y - s * ra.x);
+  float c, s;
+  __device__ __forceinline__ void operator()(float2& a, float2& b) const {
+    const float2 ra = a;
+    const float2 rb = b;
+    a = make_float2(c * ra.x + s * rb.y, c * ra.y - s * rb.x);
+    b = make_float2(c * rb.x + s * ra.y, c * rb.y - s * ra.x);
   }
 };
 
 // RY：a' = c·a − s·b，b' = s·a + c·b（无虚数因子）。
 struct RYOp {
-  double c, s;
-  __device__ __forceinline__ void operator()(double2& a, double2& b) const {
-    const double2 ra = a;
-    const double2 rb = b;
-    a = make_double2(c * ra.x - s * rb.x, c * ra.y - s * rb.y);
-    b = make_double2(s * ra.x + c * rb.x, s * ra.y + c * rb.y);
+  float c, s;
+  __device__ __forceinline__ void operator()(float2& a, float2& b) const {
+    const float2 ra = a;
+    const float2 rb = b;
+    a = make_float2(c * ra.x - s * rb.x, c * ra.y - s * rb.y);
+    b = make_float2(s * ra.x + c * rb.x, s * ra.y + c * rb.y);
   }
 };
 
 struct XOp {
-  __device__ __forceinline__ void operator()(double2& a, double2& b) const {
-    const double2 t = a;
+  __device__ __forceinline__ void operator()(float2& a, float2& b) const {
+    const float2 t = a;
     a = b;
     b = t;
   }
@@ -95,20 +96,20 @@ struct XOp {
 
 // Y（带相位的置换，非纯交换）：a' = −i·b = (b.y, −b.x)，b' = i·a = (−a.y, a.x)。
 struct YOp {
-  __device__ __forceinline__ void operator()(double2& a, double2& b) const {
-    const double2 ra = a;
-    const double2 rb = b;
-    a = make_double2(rb.y, -rb.x);
-    b = make_double2(-ra.y, ra.x);
+  __device__ __forceinline__ void operator()(float2& a, float2& b) const {
+    const float2 ra = a;
+    const float2 rb = b;
+    a = make_float2(rb.y, -rb.x);
+    b = make_float2(-ra.y, ra.x);
   }
 };
 
 // RZ：两分支分别乘 e^{∓iθ/2}。
 struct RZOp {
-  double2 lo, hi;
-  __device__ __forceinline__ void operator()(double2& a, double2& b) const {
-    const double2 ra = a;
-    const double2 rb = b;
+  float2 lo, hi;
+  __device__ __forceinline__ void operator()(float2& a, float2& b) const {
+    const float2 ra = a;
+    const float2 rb = b;
     a = dmul(lo, ra);
     b = dmul(hi, rb);
   }
@@ -117,7 +118,7 @@ struct RZOp {
 // ---- 遍历骨架：grid-stride 连续遍历 + 条件判断（命中线程计算） ----
 
 template <typename Op>
-__global__ void pair_kernel(double2* amps, std::uint64_t dim, std::uint64_t mask, Op op) {
+__global__ void pair_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask, Op op) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -132,8 +133,8 @@ __global__ void pair_kernel(double2* amps, std::uint64_t dim, std::uint64_t mask
 }
 
 // 相位族（Z/S/SDG/T/TDG/P）稀疏条件版：目标位=1 时乘因子。
-__global__ void phase_kernel(double2* amps, std::uint64_t dim, std::uint64_t mask,
-                             double2 factor) {
+__global__ void phase_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask,
+                             float2 factor) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -149,8 +150,8 @@ __global__ void phase_kernel(double2* amps, std::uint64_t dim, std::uint64_t mas
 
 // 相位族 select 版（目标位 q0==0 专用）：连续无条件写回，按位选择因子；
 // 未命中振幅逐位不变（乘 (1,0) 的恒等映射按位精确）。
-__global__ void phase_select_kernel(double2* amps, std::uint64_t dim, std::uint64_t mask,
-                                    double2 factor) {
+__global__ void phase_select_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask,
+                                    float2 factor) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -158,15 +159,15 @@ __global__ void phase_select_kernel(double2* amps, std::uint64_t dim, std::uint6
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     const bool hit = (i & mask) != 0;
-    const double fx = hit ? factor.x : 1.0;
-    const double fy = hit ? factor.y : 0.0;
-    amps[i] = make_double2(fx * amps[i].x - fy * amps[i].y, fx * amps[i].y + fy * amps[i].x);
+    const float fx = hit ? factor.x : 1.0f;
+    const float fy = hit ? factor.y : 0.0f;
+    amps[i] = make_float2(fx * amps[i].x - fy * amps[i].y, fx * amps[i].y + fy * amps[i].x);
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
 // CX：控制位=1 且目标位=0 的线程交换 (i, i|t_mask)。
-__global__ void cx_kernel(double2* amps, std::uint64_t dim, std::uint64_t c_mask,
+__global__ void cx_kernel(float2* amps, std::uint64_t dim, std::uint64_t c_mask,
                           std::uint64_t t_mask) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -175,7 +176,7 @@ __global__ void cx_kernel(double2* amps, std::uint64_t dim, std::uint64_t c_mask
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & c_mask) != 0 && (i & t_mask) == 0) {
-      const double2 t = amps[i];
+      const float2 t = amps[i];
       amps[i] = amps[i | t_mask];
       amps[i | t_mask] = t;
     }
@@ -184,7 +185,7 @@ __global__ void cx_kernel(double2* amps, std::uint64_t dim, std::uint64_t c_mask
 }
 
 // CZ 稀疏条件版：两位均=1 时取负。
-__global__ void cz_kernel(double2* amps, std::uint64_t dim, std::uint64_t m0, std::uint64_t m1) {
+__global__ void cz_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0, std::uint64_t m1) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -192,14 +193,14 @@ __global__ void cz_kernel(double2* amps, std::uint64_t dim, std::uint64_t m0, st
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & m0) != 0 && (i & m1) != 0) {
-      amps[i] = make_double2(-amps[i].x, -amps[i].y);
+      amps[i] = make_float2(-amps[i].x, -amps[i].y);
     }
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
 // CZ select 版（{0,1}/{0,2} 类低掩码组合专用）：连续无条件写回。
-__global__ void cz_select_kernel(double2* amps, std::uint64_t dim, std::uint64_t m0,
+__global__ void cz_select_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0,
                                  std::uint64_t m1) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -208,13 +209,13 @@ __global__ void cz_select_kernel(double2* amps, std::uint64_t dim, std::uint64_t
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     const bool hit = (i & m0) != 0 && (i & m1) != 0;
-    amps[i] = hit ? make_double2(-amps[i].x, -amps[i].y) : amps[i];
+    amps[i] = hit ? make_float2(-amps[i].x, -amps[i].y) : amps[i];
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
 // SWAP：两作用位相异的线程交换 (i, i^(m0|m1))；第一版真实交换数据。
-__global__ void swap_kernel(double2* amps, std::uint64_t dim, std::uint64_t m0,
+__global__ void swap_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0,
                             std::uint64_t m1) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -224,7 +225,7 @@ __global__ void swap_kernel(double2* amps, std::uint64_t dim, std::uint64_t m0,
   const std::uint64_t flip = m0 | m1;
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & m0) != 0 && (i & m1) == 0) {
-      const double2 t = amps[i];
+      const float2 t = amps[i];
       amps[i] = amps[i ^ flip];
       amps[i ^ flip] = t;
     }
@@ -253,8 +254,8 @@ constexpr unsigned kLxMaxPartnerBit = 8;    // 2^8 = 256 < kLxSpanAmps
 
 // CX(控制=0, 目标=t≥1)：奇成员 (i0+1) 与 (i0+1)^t_mask 交换；偶成员照抄。
 // 全部 lane 满写（控制位=0 时每个 sector 恰有一个奇成员参与，无旁观 sector）。
-__global__ void cx_lx_kernel(double2* amps, std::uint64_t dim, std::uint64_t t_mask) {
-  __shared__ double2 buf[kLxSpanAmps];
+__global__ void cx_lx_kernel(float2* amps, std::uint64_t dim, std::uint64_t t_mask) {
+  __shared__ float2 buf[kLxSpanAmps];
   const std::uint64_t base = static_cast<std::uint64_t>(blockIdx.x) * kLxSpanAmps;
   const unsigned l = threadIdx.x;  // lane ↔ sector base+2l..+1
   const std::uint64_t i0 = base + 2 * l;
@@ -276,8 +277,8 @@ __global__ void cx_lx_kernel(double2* amps, std::uint64_t dim, std::uint64_t t_m
 // SWAP(0, j≥1)：偶成员 (0,j=1) 与 (i0)^(1|j_mask) 交换、奇成员 (1,j=0) 与
 // (i0+1)^(1|j_mask) 交换；同 sector 两槽条件互补（bit j 相同、bit0 相反），
 // 分支 store 无数据选择。全部 lane 满写。
-__global__ void swap_lx_kernel(double2* amps, std::uint64_t dim, std::uint64_t j_mask) {
-  __shared__ double2 buf[kLxSpanAmps];
+__global__ void swap_lx_kernel(float2* amps, std::uint64_t dim, std::uint64_t j_mask) {
+  __shared__ float2 buf[kLxSpanAmps];
   const std::uint64_t base = static_cast<std::uint64_t>(blockIdx.x) * kLxSpanAmps;
   const unsigned l = threadIdx.x;
   const std::uint64_t i0 = base + 2 * l;
@@ -316,7 +317,7 @@ void check_launch(hipError_t err, const char* what) {
 }
 
 template <typename Op>
-void launch_pair(double2* amps, std::size_t dim, const PreparedGate& g, Op op, const char* what,
+void launch_pair(float2* amps, std::size_t dim, const PreparedGate& g, Op op, const char* what,
                  hipStream_t stream) {
   pair_kernel<Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
                                                                              op);
@@ -324,9 +325,9 @@ void launch_pair(double2* amps, std::size_t dim, const PreparedGate& g, Op op, c
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
 }
 
-void launch_phase(double2* amps, std::size_t dim, const PreparedGate& g, hipStream_t stream) {
-  const double2 factor =
-      make_double2(compqsim::coeff_phase_re(g), compqsim::coeff_phase_im(g));
+void launch_phase(float2* amps, std::size_t dim, const PreparedGate& g, hipStream_t stream) {
+  const float2 factor =
+      make_float2(compqsim::coeff_phase_re(g), compqsim::coeff_phase_im(g));
   if (g.q0 == 0) {
     phase_select_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
         amps, dim, g.mask0, factor);
@@ -343,7 +344,7 @@ unsigned int lx_blocks(std::uint64_t dim) {
   return static_cast<unsigned int>((dim + kLxSpanAmps - 1) / kLxSpanAmps);
 }
 
-void launch_two_bit(double2* amps, std::size_t dim, const PreparedGate& g, hipStream_t stream) {
+void launch_two_bit(float2* amps, std::size_t dim, const PreparedGate& g, hipStream_t stream) {
   if (g.type == GateType::CX) {
     if (g.q0 == 0 && g.q1 <= kLxMaxPartnerBit) {
       // 控制位=0：奇 16B 槽病理（~3.2×），LDS 交换恢复满速档（实验 C2）。
@@ -382,7 +383,7 @@ void launch_two_bit(double2* amps, std::size_t dim, const PreparedGate& g, hipSt
 
 }  // namespace
 
-void apply_gates(double2* amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
+void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
                  hipStream_t stream) {
   check_apply_args(amps, dim, gates, count);
   if (count == 0) {
@@ -393,13 +394,13 @@ void apply_gates(double2* amps, std::size_t dim, const PreparedGate* gates, std:
     switch (g.type) {
       case GateType::U3:
         launch_pair(amps, dim, g,
-                    U3Op{make_double2(compqsim::coeff_matrix_re(g, 0, 0),
+                    U3Op{make_float2(compqsim::coeff_matrix_re(g, 0, 0),
                                       compqsim::coeff_matrix_im(g, 0, 0)),
-                         make_double2(compqsim::coeff_matrix_re(g, 0, 1),
+                         make_float2(compqsim::coeff_matrix_re(g, 0, 1),
                                       compqsim::coeff_matrix_im(g, 0, 1)),
-                         make_double2(compqsim::coeff_matrix_re(g, 1, 0),
+                         make_float2(compqsim::coeff_matrix_re(g, 1, 0),
                                       compqsim::coeff_matrix_im(g, 1, 0)),
-                         make_double2(compqsim::coeff_matrix_re(g, 1, 1),
+                         make_float2(compqsim::coeff_matrix_re(g, 1, 1),
                                       compqsim::coeff_matrix_im(g, 1, 1))},
                     "U3 kernel launch", stream);
         break;
@@ -424,9 +425,9 @@ void apply_gates(double2* amps, std::size_t dim, const PreparedGate* gates, std:
         break;
       case GateType::RZ:
         launch_pair(amps, dim, g,
-                    RZOp{make_double2(compqsim::coeff_phase_lo_re(g),
+                    RZOp{make_float2(compqsim::coeff_phase_lo_re(g),
                                       compqsim::coeff_phase_lo_im(g)),
-                         make_double2(compqsim::coeff_phase_hi_re(g),
+                         make_float2(compqsim::coeff_phase_hi_re(g),
                                       compqsim::coeff_phase_hi_im(g))},
                     "RZ kernel launch", stream);
         break;

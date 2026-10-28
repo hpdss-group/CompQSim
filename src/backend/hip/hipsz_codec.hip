@@ -1,6 +1,7 @@
 // hipSZ 设备编解码实现(仅 COMPQSIM_WITH_HIPSZ=ON 编入)。
 #include "backend/hip/hipsz_codec.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -9,7 +10,7 @@
 // 直接使用 hipSZ 公共内核头重实现压缩/解压入口(third-party 源码零改动):
 // scratch 常驻于调用方、每轮 memset 重建必要初始化;线程几何与库入口
 // 逐参数一致(32 线程/1024 chunk,确定性由同一 kernel + 同一几何保证)。
-#include <hipSZ/hipSZ_kernels_f64.h>
+#include <hipSZ/hipSZ_kernels_f32.h>
 
 namespace compqsim::backend::hip {
 namespace {
@@ -17,7 +18,7 @@ namespace {
 constexpr unsigned kReduceThreads = 256;
 
 // 两段归约的部分归约块数上界(中间产物数组容量)。原单 CTA 实现在大块
-//(b>=20,>=16MiB)下受单线程块带宽限制,是编码守护的主导成本。
+//(b>=20,>=8MiB)下受单线程块带宽限制,是编码守护的主导成本。
 constexpr unsigned kMaxabsPartialBlocks = 512;
 // 部分归约的每线程目标元素数(2 的幂;块数 = ceil(n/(threads*此值)) 截断)。
 constexpr std::uint64_t kMaxabsAmpsPerThread = 8;
@@ -31,7 +32,7 @@ void hip_check(hipError_t err, const char* what) {
 
 // 部分归约:grid-stride 扫描 + 共享内存两级归约,每块写部分最大/非有限
 // 标志。fmax 忽略 NaN,非有限检测走独立标志位。
-__global__ void maxabs_partial_kernel(const double2* amps, std::uint64_t n,
+__global__ void maxabs_partial_kernel(const float2* amps, std::uint64_t n,
                                       double* partial_max, int* partial_nonfinite) {
   __shared__ double shared_max[kReduceThreads];
   __shared__ int shared_nonfinite[kReduceThreads];
@@ -42,11 +43,11 @@ __global__ void maxabs_partial_kernel(const double2* amps, std::uint64_t n,
   int local_nonfinite = 0;
   for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * kReduceThreads + tid;
        i < n; i += stride) {
-    const double2 v = amps[i];
+    const float2 v = amps[i];
     if (!isfinite(v.x) || !isfinite(v.y)) {
       local_nonfinite = 1;
     }
-    local_max = fmax(local_max, fmax(fabs(v.x), fabs(v.y)));
+    local_max = fmax(local_max, fmax(fabs(double(v.x)), fabs(double(v.y))));
   }
   shared_max[threadIdx.x] = local_max;
   shared_nonfinite[threadIdx.x] = local_nonfinite;
@@ -142,7 +143,7 @@ std::uint64_t MaxAbsScanner::device_bytes() const noexcept {
   return (kMaxabsPartialBlocks + 1) * (sizeof(double) + sizeof(int));
 }
 
-void MaxAbsScanner::scan_async(const void* amps_double2, std::uint64_t num_amps,
+void MaxAbsScanner::scan_async(const void* amps_float2, std::uint64_t num_amps,
                                hipStream_t stream) {
   // 块数:覆盖每线程 kMaxabsAmpsPerThread 个元素,截断到中间产物容量;
   // 下界 1(空输入也写出确定结果 0/无标志)。
@@ -156,7 +157,7 @@ void MaxAbsScanner::scan_async(const void* amps_double2, std::uint64_t num_amps,
   }
   hipLaunchKernelGGL(maxabs_partial_kernel, dim3(static_cast<unsigned>(blocks)),
                      dim3(kReduceThreads), 0, stream,
-                     static_cast<const double2*>(amps_double2), num_amps,
+                     static_cast<const float2*>(amps_float2), num_amps,
                      partial_max_, partial_nonfinite_);
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
@@ -198,23 +199,49 @@ bool MaxAbsScanner::poll_scan(MaxAbsResult& out) {
   return true;
 }
 
-MaxAbsResult MaxAbsScanner::scan(const void* amps_double2, std::uint64_t num_amps,
+MaxAbsResult MaxAbsScanner::scan(const void* amps_float2, std::uint64_t num_amps,
                                 hipStream_t stream) {
   // 同步封装(查询上下文等安全点路径):异步提交 + 事件等待 + 推进。
-  scan_async(amps_double2, num_amps, stream);
+  scan_async(amps_float2, num_amps, stream);
   hip_check(hipEventSynchronize(done_), "hipEventSynchronize(maxabs)");
   MaxAbsResult result;
   poll_scan(result);
   return result;
 }
 
-bool hipsz_quantization_safe(double max_abs, double error_bound) {
-  if (!(error_bound > 0.0) || !std::isfinite(error_bound) ||
-      !std::isfinite(max_abs) || max_abs < 0.0) {
+bool hipsz_effective_bound(double requested, float& effective) noexcept {
+  if (!(requested > 0.0) || !std::isfinite(requested) ||
+      requested > double(std::numeric_limits<float>::max())) {
     return false;
   }
-  const double max_quant = max_abs / (2.0 * error_bound) + 1.0;
-  return max_quant <= std::numeric_limits<int>::max() / 4.0;
+  float bound = static_cast<float>(requested);
+  if (double(bound) > requested) {
+    bound = std::nextafter(bound, 0.0f);
+  }
+  if (bound < std::numeric_limits<float>::min() ||
+      !std::isfinite(2.0f * bound) || !std::isfinite(0.5f / bound)) {
+    return false;
+  }
+  effective = bound;
+  return true;
+}
+
+bool hipsz_quantization_safe(double max_abs, double error_bound) {
+  float bound = 0.0f;
+  if (!hipsz_effective_bound(error_bound, bound) || !std::isfinite(max_abs) ||
+      max_abs < 0.0 || max_abs > double(std::numeric_limits<float>::max())) {
+    return false;
+  }
+  // 扫描器返回精确提升的 float 最大幅值。其它调用者的上界向上取整,
+  // 再复现厂商 f32 的 reciprocal/product,避免用 double 商低估实际量化值。
+  float upper = static_cast<float>(max_abs);
+  if (double(upper) < max_abs) {
+    upper = std::nextafter(upper, std::numeric_limits<float>::infinity());
+  }
+  const float inverse = 0.5f / bound;
+  const float scaled = upper * inverse;
+  const double max_quant = double(scaled) + 1.0;
+  return std::isfinite(scaled) && max_quant <= std::numeric_limits<int>::max() / 4.0;
 }
 
 HipSZCodecScratch::~HipSZCodecScratch() {
@@ -283,9 +310,13 @@ void HipSZCodecScratch::clear_async(hipStream_t stream) {
             "hipMemsetAsync(scratch)");
 }
 
-void hipsz_compress_async(const void* ws_slot_double2, unsigned char* out_dev,
+void hipsz_compress_async(const void* ws_slot_float2, unsigned char* out_dev,
                           std::size_t nb_ele, double error_bound,
                           hipStream_t stream, HipSZCodecScratch& scratch) {
+  float effective_bound = 0.0f;
+  if (!hipsz_effective_bound(error_bound, effective_bound)) {
+    throw std::invalid_argument("compqsim: hipSZ bound is outside the supported FP32 domain");
+  }
   scratch.ensure_len_readback();
   hipEvent_t const done = scratch.len_done;
   const std::size_t gsize = (nb_ele + 32u * 1024u - 1) / (32u * 1024u);
@@ -293,10 +324,10 @@ void hipsz_compress_async(const void* ws_slot_double2, unsigned char* out_dev,
   scratch.ensure(off_size, stream);
   // 每轮必要初始化(与库入口逐字节同构;rate-0 路径依赖零初值)。
   scratch.clear_async(stream);
-  hipLaunchKernelGGL(hipSZ_compress_kernel_plain_f64, dim3(static_cast<unsigned>(gsize)),
+  hipLaunchKernelGGL(hipSZ_compress_kernel_plain_f32, dim3(static_cast<unsigned>(gsize)),
                      dim3(32), 2 * sizeof(unsigned int), stream,
-                     static_cast<const double*>(ws_slot_double2), out_dev,
-                     scratch.cmp_offset, scratch.loc_offset, scratch.flag, error_bound,
+                     static_cast<const float*>(ws_slot_float2), out_dev,
+                     scratch.cmp_offset, scratch.loc_offset, scratch.flag, effective_bound,
                      nb_ele);
   hip_check(hipGetLastError(), "hipSZ compress launch");
   // ④:尾部偏移元素(4B)异步读回 pinned + 完成事件 —— 不再流同步/
@@ -335,29 +366,33 @@ bool poll_compress(std::size_t* cmp_size, hipStream_t stream,
   return true;
 }
 
-void hipsz_compress(const void* ws_slot_double2, unsigned char* out_dev,
+void hipsz_compress(const void* ws_slot_float2, unsigned char* out_dev,
                     std::size_t nb_ele, double error_bound, std::size_t* cmp_size,
                     hipStream_t stream, HipSZCodecScratch& scratch) {
   // 同步封装(安全点路径):异步提交 + 事件等待 + 推进。
-  hipsz_compress_async(ws_slot_double2, out_dev, nb_ele, error_bound, stream, scratch);
+  hipsz_compress_async(ws_slot_float2, out_dev, nb_ele, error_bound, stream, scratch);
   hip_check(hipEventSynchronize(scratch.len_done), "hipEventSynchronize(compress)");
   while (!poll_compress(cmp_size, stream, scratch, nb_ele)) {
   }
 }
 
-void hipsz_decompress(void* ws_slot_double2, const unsigned char* in_dev,
+void hipsz_decompress(void* ws_slot_float2, const unsigned char* in_dev,
                       std::size_t nb_ele, std::size_t cmp_size, double error_bound,
                       hipStream_t stream, HipSZCodecScratch& scratch) {
   static_cast<void>(cmp_size);
+  float effective_bound = 0.0f;
+  if (!hipsz_effective_bound(error_bound, effective_bound)) {
+    throw std::invalid_argument("compqsim: hipSZ decode bound is outside the supported FP32 domain");
+  }
   const std::size_t gsize = (nb_ele + 32u * 1024u - 1) / (32u * 1024u);
   const std::size_t off_size = gsize + 1;
   scratch.ensure(off_size, stream);
   scratch.clear_async(stream);
-  hipLaunchKernelGGL(hipSZ_decompress_kernel_plain_f64, dim3(static_cast<unsigned>(gsize)),
+  hipLaunchKernelGGL(hipSZ_decompress_kernel_plain_f32, dim3(static_cast<unsigned>(gsize)),
                      dim3(32), 2 * sizeof(unsigned int), stream,
-                     static_cast<double*>(ws_slot_double2),
+                     static_cast<float*>(ws_slot_float2),
                      const_cast<unsigned char*>(in_dev), scratch.cmp_offset,
-                     scratch.loc_offset, scratch.flag, error_bound, nb_ele);
+                     scratch.loc_offset, scratch.flag, effective_bound, nb_ele);
   hip_check(hipGetLastError(), "hipSZ decompress launch");
   hip_check(hipGetLastError(), "hipSZ decompress");
 }

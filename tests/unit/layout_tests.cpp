@@ -27,7 +27,7 @@ TEST_CASE("layout construction validates inputs", "[layout]") {
   const StateLayout layout(4, 2);
   CHECK(layout.num_blocks() == 4);
   CHECK(layout.block_amplitudes() == 4);
-  CHECK(layout.block_bytes() == 64);
+  CHECK(layout.block_bytes() == 32);
   CHECK(StateLayout(4, 2) == StateLayout(4, 2));
   CHECK(StateLayout(4, 2) != StateLayout(4, 3));
 }

@@ -35,7 +35,7 @@ void broadcast_bytes(std::vector<std::byte>& buffer, int root);
 
 // root 侧广播振幅数组(先长度后字节,位精确、不经算术;查询取块用)。
 // 非 root 侧 amps 被覆盖为 root 内容。
-void broadcast_amplitudes(std::vector<Amplitude>& amps, int root);
+void broadcast_amplitudes(std::vector<StateAmplitude>& amps, int root);
 
 // root 侧收集:各 rank 的 counts/字节按 rank 升序拼接返回(root);
 // 非 root 返回空。counts 为每 rank 待发字节(内部经 Allgather+Gatherv)。

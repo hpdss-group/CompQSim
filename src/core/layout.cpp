@@ -15,8 +15,8 @@ std::string to_str(std::uint64_t v) { return std::to_string(v); }
 
 }  // namespace
 
-// 每振幅 16 字节(AoS double2 / complex<double>);block_bytes 需在 uint64
-// 内可表示,故 block_qubits <= 59(2^59 * 16 = 2^63)。
+// 每振幅 8 字节(AoS float2 / complex<float>);block_bytes 需在 uint64
+// 内可表示,故 block_qubits <= 59(2^59 * 8 = 2^62)。
 constexpr std::uint32_t kMaxBlockQubits = 59;
 
 StateLayout::StateLayout(std::size_t num_qubits_in, std::uint32_t block_qubits_in)
@@ -35,7 +35,7 @@ StateLayout::StateLayout(std::size_t num_qubits_in, std::uint32_t block_qubits_i
   }
   num_blocks_ = std::uint64_t{1} << (num_qubits - block_qubits);
   block_amps_ = std::uint64_t{1} << block_qubits;
-  block_bytes_ = block_amps_ * 16;
+  block_bytes_ = block_amps_ * 8;
 }
 
 BlockId block_of(std::uint64_t global_index, const StateLayout& layout) {

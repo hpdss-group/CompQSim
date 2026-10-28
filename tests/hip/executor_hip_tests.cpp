@@ -9,8 +9,8 @@
 //   3. 语义区分：U3(0,φ,λ) ≡ P(φ+λ)；RZ(λ) = e^{-iλ/2}·P(λ)；
 //   4. 规模梯度：n=12/16 随机序列逐振幅交叉；n=20 解析可追踪输入（必查预期
 //      非零位置与复数值，再抽查零位置）；
-//   5. 长电路预设验收容差（实现前固定：≤500 门、n≤8，atol=1e-10/rtol=1e-8，
-//      范数漂移 ≤1e-10）；
+//   5. 长电路预设验收容差（实现前固定：≤500 门、n≤8，FP32 atol=1e-5/rtol=1e-4，
+//      相对范数平方漂移 ≤1e-4）；
 //   6. 契约防线（整段校验先行、count==0 直通）与同路径两次运行 bit 一致。
 #include <catch2/catch_test_macros.hpp>
 
@@ -36,7 +36,6 @@
 
 namespace {
 
-using compqsim::Amplitude;
 using compqsim::GateType;
 using compqsim::PreparedGate;
 using compqsim::prepare_gates;
@@ -56,6 +55,38 @@ std::vector<C> random_state(std::size_t dim, std::mt19937_64& rng) {
   return state;
 }
 
+// 字节契约针对实际存入设备的 FP32 值；这里只做表示转换，不执行门数学。
+std::vector<C> fp32_storage_values(const std::vector<C>& input) {
+  std::vector<C> stored;
+  stored.reserve(input.size());
+  for (const C& amp : input) {
+    stored.emplace_back(static_cast<float>(amp.real()), static_cast<float>(amp.imag()));
+  }
+  return stored;
+}
+
+// 随机初态未归一化；仅用原始输入范数缩放误差预算，不改变候选或参考态。
+void require_relative_l2_close(const std::vector<C>& got, const std::vector<C>& want,
+                              const std::vector<C>& initial, double tolerance) {
+  REQUIRE(got.size() == want.size());
+  REQUIRE(initial.size() == want.size());
+  double initial_norm2 = 0.0;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    CAPTURE(i);
+    REQUIRE(std::isfinite(got[i].real()));
+    REQUIRE(std::isfinite(got[i].imag()));
+    REQUIRE(std::isfinite(want[i].real()));
+    REQUIRE(std::isfinite(want[i].imag()));
+    initial_norm2 += std::norm(initial[i]);
+  }
+  REQUIRE(std::isfinite(initial_norm2));
+  REQUIRE(initial_norm2 > 0.0);
+  const double relative_l2 =
+      compqsim::test::l2_error(got, want) / std::sqrt(initial_norm2);
+  INFO("relative_l2=" << relative_l2 << " tolerance=" << tolerance);
+  CHECK(relative_l2 <= tolerance);
+}
+
 compqsim::GateOp make_op(GateType type, std::vector<std::uint32_t> qubits,
                          const double (&params)[3]) {
   compqsim::GateOp op;
@@ -67,7 +98,7 @@ compqsim::GateOp make_op(GateType type, std::vector<std::uint32_t> qubits,
   return op;
 }
 
-// 上传初态 → prepare → HIP 执行 → 单次同步 → 下载。
+// 上传初态时转 FP32 → prepare → HIP 执行 → 同步 → 下载时提升 FP64。
 std::vector<C> run_on_hip(HipContext& ctx, DeviceAmplitudeBuffer& buffer,
                           const std::vector<C>& initial, std::uint32_t num_qubits,
                           const std::vector<compqsim::GateOp>& ops) {
@@ -199,7 +230,8 @@ TEST_CASE("hip_executor_all_gates_full_matrix", "[hip][executor]") {
         const std::vector<C> got = run_on_hip(ctx, buffer, initial, n, circuit.ops);
         const std::vector<C> want = compqsim::test::reference_statevector(circuit, initial);
         INFO("n=" << n << " gate=" << static_cast<unsigned>(gate.type) << " target=" << target);
-        compqsim::test::require_amplitudes_close(got, want);
+        compqsim::test::require_amplitudes_close(got, want, 1e-6, 1e-5);
+        require_relative_l2_close(got, want, initial, compqsim::test::kFp32Short.l2);
       }
     }
 
@@ -215,7 +247,8 @@ TEST_CASE("hip_executor_all_gates_full_matrix", "[hip][executor]") {
           const std::vector<C> want = compqsim::test::reference_statevector(circuit, initial);
           INFO("n=" << n << " two-qubit gate=" << static_cast<unsigned>(type) << " q=("
                     << pair[0] << "," << pair[1] << ")");
-          compqsim::test::require_amplitudes_close(got, want);
+          compqsim::test::require_amplitudes_close(got, want, 1e-6, 1e-5);
+          require_relative_l2_close(got, want, initial, compqsim::test::kFp32Short.l2);
         }
       }
     }
@@ -223,7 +256,7 @@ TEST_CASE("hip_executor_all_gates_full_matrix", "[hip][executor]") {
 }
 
 TEST_CASE("hip_executor_bit_pattern_permutations", "[hip][executor]") {
-  // 位模式验证（与数值验证分开）：纯置换门对随机输入做字节级比较。
+  // 位模式验证（与数值验证分开）：纯置换门严格保持已量化 FP32 输入的字节。
   HipContext ctx;
   std::mt19937_64 rng(kSeed + 20);
   const std::uint32_t n = 8;
@@ -240,7 +273,7 @@ TEST_CASE("hip_executor_bit_pattern_permutations", "[hip][executor]") {
     std::vector<C> got(dim);
     buffer.download(got.data(), ctx.stream());
     REQUIRE(hipStreamSynchronize(ctx.stream()) == hipSuccess);
-    const std::vector<C> want = permute_expectation(initial, ops);
+    const std::vector<C> want = permute_expectation(fp32_storage_values(initial), ops);
     for (std::size_t i = 0; i < dim; ++i) {
       if (std::memcmp(&got[i], &want[i], sizeof(C)) != 0) {
         CAPTURE(label, i, got[i], want[i], initial[i], initial[1], initial[3]);
@@ -359,7 +392,8 @@ TEST_CASE("hip_executor_phase_semantics", "[hip][executor]") {
   p_gate.num_qubits = n;
   p_gate.ops.push_back(make_op(GateType::P, {2}, {0.9 + lambda, 0, 0}));
   const std::vector<C> via_p = run_on_hip(ctx, buffer, initial, n, p_gate.ops);
-  compqsim::test::require_amplitudes_close(via_u3, via_p);
+  compqsim::test::require_amplitudes_close(via_u3, via_p, 1e-6, 1e-5);
+  require_relative_l2_close(via_u3, via_p, initial, compqsim::test::kFp32Short.l2);
 
   // RZ(λ) = e^{-iλ/2}·P(λ)：两者相差全局相位 e^{-iλ/2}（对照单独执行的 P(λ)）。
   compqsim::Circuit rz;
@@ -375,7 +409,8 @@ TEST_CASE("hip_executor_phase_semantics", "[hip][executor]") {
   for (std::size_t i = 0; i < dim; ++i) {
     shifted[i] = via_p_lambda[i] * factor;
   }
-  compqsim::test::require_amplitudes_close(via_rz, shifted);
+  compqsim::test::require_amplitudes_close(via_rz, shifted, 1e-6, 1e-5);
+  require_relative_l2_close(via_rz, shifted, initial, compqsim::test::kFp32Short.l2);
 }
 
 TEST_CASE("hip_executor_scale_cross_12_16", "[hip][executor]") {
@@ -409,7 +444,8 @@ TEST_CASE("hip_executor_scale_cross_12_16", "[hip][executor]") {
     }
     const std::vector<C> got = run_on_hip(ctx, buffer, initial, n, circuit.ops);
     const std::vector<C> want = compqsim::test::reference_statevector(circuit, initial);
-    compqsim::test::require_amplitudes_close(got, want);
+    compqsim::test::require_amplitudes_close(got, want, 1e-6, 1e-5);
+    require_relative_l2_close(got, want, initial, compqsim::test::kFp32Short.l2);
   }
 }
 
@@ -507,7 +543,7 @@ TEST_CASE("hip_executor_n20_analytical", "[hip][executor]") {
   const std::vector<C> got = run_on_hip(ctx, buffer, initial, n, circuit.ops);
   // 必查：预期非零位置与复数值。
   CHECK((index != basis || factor != C(1.0, 0.0)));  // 序列确实改变了态
-  CHECK(std::abs(got[index] - factor) <= 1e-12 + 1e-10 * std::abs(factor));
+  CHECK(std::abs(got[index] - factor) <= 1e-6 + 1e-5 * std::abs(factor));
   // 再抽查零位置：确定性抽若干哈希索引 + 与非零位相邻的索引。
   std::mt19937_64 probe(kSeed + 51);
   std::uniform_int_distribution<std::uint64_t> pick(0, dim - 1);
@@ -526,12 +562,12 @@ TEST_CASE("hip_executor_n20_analytical", "[hip][executor]") {
   for (std::size_t i = 0; i < dim; ++i) {
     norm2 += std::norm(got[i]);
   }
-  CHECK(std::abs(norm2 - 1.0) <= 1e-10);
+  CHECK(std::abs(norm2 - 1.0) <= 2e-5);
 }
 
 TEST_CASE("hip_executor_long_circuit_tolerance", "[hip][executor]") {
   // 长电路预设验收容差（实现前固定，超界保留失败并定位，禁止为过测放宽）：
-  // ≤500 门、n=8，atol=1e-10、rtol=1e-8，范数漂移 ≤1e-10。
+  // ≤500 门、n=8，FP32 atol=1e-5、rtol=1e-4，相对范数平方漂移 ≤1e-4。
   HipContext ctx;
   const std::uint32_t n = 8;
   const std::size_t dim = std::size_t{1} << n;
@@ -577,11 +613,12 @@ TEST_CASE("hip_executor_long_circuit_tolerance", "[hip][executor]") {
 
   const std::vector<C> got = run_on_hip(ctx, buffer, initial, n, circuit.ops);
   const std::vector<C> want = compqsim::test::reference_statevector(circuit, initial);
+  require_relative_l2_close(got, want, initial, compqsim::test::kFp32Long.l2);
   double max_abs_dev = 0.0;
   double max_rel_dev = 0.0;
   for (std::size_t i = 0; i < dim; ++i) {
     const double dev = std::abs(got[i] - want[i]);
-    const double bound = 1e-10 + 1e-8 * std::abs(want[i]);
+    const double bound = 1e-5 + 1e-4 * std::abs(want[i]);
     if (dev > bound) {
       CAPTURE(i, got[i], want[i]);
       FAIL("long-circuit deviation exceeds preset acceptance tolerance");
@@ -594,7 +631,7 @@ TEST_CASE("hip_executor_long_circuit_tolerance", "[hip][executor]") {
   for (const C& amp : got) {
     norm2_after += std::norm(amp);
   }
-  CHECK(std::abs(norm2_after - norm2_before) / norm2_before <= 1e-10);
+  CHECK(std::abs(norm2_after - norm2_before) / norm2_before <= 1e-4);
 }
 
 TEST_CASE("hip_executor_contract_guards", "[hip][executor]") {
@@ -604,6 +641,7 @@ TEST_CASE("hip_executor_contract_guards", "[hip][executor]") {
   DeviceAmplitudeBuffer buffer(dim);
   std::mt19937_64 rng(kSeed + 2);
   const std::vector<C> initial = random_state(dim, rng);
+  const std::vector<C> stored_initial = fp32_storage_values(initial);
 
   // count == 0：合法 no-op（空指针亦不校验）。
   buffer.upload(initial.data(), ctx.stream());
@@ -612,7 +650,7 @@ TEST_CASE("hip_executor_contract_guards", "[hip][executor]") {
   std::vector<C> after(dim);
   buffer.download(after.data(), ctx.stream());
   REQUIRE(hipStreamSynchronize(ctx.stream()) == hipSuccess);
-  REQUIRE(std::memcmp(initial.data(), after.data(), dim * sizeof(C)) == 0);
+  REQUIRE(std::memcmp(stored_initial.data(), after.data(), dim * sizeof(C)) == 0);
 
   // 整段校验先行：后段含非法 prepared gate（伪造）时，前段不得执行。
   const double params[3] = {0.7, 1.3, -0.4};
@@ -629,7 +667,7 @@ TEST_CASE("hip_executor_contract_guards", "[hip][executor]") {
     std::vector<C> untouched(dim);
     buffer.download(untouched.data(), ctx.stream());
     REQUIRE(hipStreamSynchronize(ctx.stream()) == hipSuccess);
-    REQUIRE(std::memcmp(initial.data(), untouched.data(), dim * sizeof(C)) == 0);
+    REQUIRE(std::memcmp(stored_initial.data(), untouched.data(), dim * sizeof(C)) == 0);
   };
 
   std::vector<PreparedGate> bad = gates;

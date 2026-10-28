@@ -85,13 +85,13 @@ void verify_query_consistent(const char* tag, std::uint64_t run_id,
 // 解码单个块为稠密振幅(按块自身元数据分派;不依赖全局 Options)。
 // hipSZ 块经查询上下文设备解码(延迟创建,结果自有,绝不借用已销毁
 // Runtime 的缓冲或流)。
-std::vector<Amplitude> decode_block(const compression::CompressedBlock& block,
+std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& block,
                                     const StateLayout& layout, const Options& options,
                                     std::unique_ptr<ExecutionContext>& query_context) {
   if (block.meta.codec == compression::kCodecRaw) {
-    std::vector<Amplitude> amps(block.meta.amplitude_count, Amplitude(0.0, 0.0));
+    std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
     const std::uint64_t bytes =
-        static_cast<std::uint64_t>(block.meta.amplitude_count) * 16;
+        static_cast<std::uint64_t>(block.meta.amplitude_count) * sizeof(StateAmplitude);
     if (block.meta.payload_len != bytes) {
       throw_invalid("raw block payload length mismatch");
     }
@@ -127,9 +127,9 @@ std::vector<Amplitude> decode_block(const compression::CompressedBlock& block,
                                 block.meta.payload_len);
   }
   query_context->decode_block(0, block.meta);
-  std::vector<Amplitude> amps(block.meta.amplitude_count, Amplitude(0.0, 0.0));
+  std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
   query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()),
-                                static_cast<std::uint64_t>(block.meta.amplitude_count) * 16);
+                                static_cast<std::uint64_t>(block.meta.amplitude_count) * sizeof(StateAmplitude));
   query_context->synchronize();
   return amps;
 }
@@ -152,7 +152,7 @@ struct SimulationResult::Impl {
   // 单块解码缓存:同块连续查询不重复解码/广播。缓存填充为集体操作,
   // 各 rank 顺序流式时调用序一致 —— 命中即全员命中(集体调用序保证)。
   BlockId cached_block = ~BlockId{0};
-  std::vector<Amplitude> cache;
+  std::vector<StateAmplitude> cache;
 
   // 当前持有者(最终分布;Bcast root 与本地解码判定)。
   int holder_of(BlockId id) const { return distribution.holder(id); }
@@ -166,7 +166,7 @@ struct SimulationResult::Impl {
   // 集体取块:owner 本地解码,振幅字节经 Bcast 全体取回 —— 位精确,
   // 不经求和算术(-0.0 等位模式与 np 无关)。缓存命中零通信;顺序流式
   // 时每块只广播一次。
-  const std::vector<Amplitude>& block_amplitudes(BlockId id) {
+  const std::vector<StateAmplitude>& block_amplitudes(BlockId id) {
     if (cached_block == id) {
       return cache;
     }
@@ -180,7 +180,7 @@ struct SimulationResult::Impl {
     // Host 查询缓存进同一账本(单块振幅缓存,上限 = 块振幅字节)。
     memory::MemoryManager::instance().note_external_host_usage(
         "querycache:" + std::to_string(run_id),
-        cache.size() * sizeof(Amplitude));
+        cache.size() * sizeof(StateAmplitude));
     return cache;
   }
 };
@@ -226,8 +226,8 @@ std::complex<double> SimulationResult::amplitude(std::uint64_t index) {
     throw_invalid("amplitude: index " + std::to_string(index) + " out of range");
   }
   try {
-    const std::vector<Amplitude>& amps = impl_->block_amplitudes(block_of(index, layout));
-    const Amplitude amp = amps[local_of(index, layout)];
+    const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_of(index, layout));
+    const Amplitude amp = promote(amps[local_of(index, layout)]);
     // global_phase 恰乘一次(概率与 Z 期望不受影响,不走此路径)。
     return amp * std::polar(1.0, impl_->global_phase);
   } catch (const std::exception& e) {
@@ -267,9 +267,9 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
     std::vector<std::complex<double>> out(indices.size());
     const std::complex<double> phase = std::polar(1.0, impl_->global_phase);
     for (const auto& [block_id, positions] : by_block) {
-      const std::vector<Amplitude>& amps = impl_->block_amplitudes(block_id);
+      const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_id);
       for (const std::uint64_t pos : positions) {
-        out[pos] = amps[local_of(indices[pos], layout)] * phase;
+        out[pos] = promote(amps[local_of(indices[pos], layout)]) * phase;
       }
     }
     return out;
@@ -295,8 +295,8 @@ double SimulationResult::probability(std::uint64_t index) {
   }
   try {
     // 概率不受 global_phase 影响:直接取块(不经相位乘法路径)。
-    const std::vector<Amplitude>& amps = impl_->block_amplitudes(block_of(index, layout));
-    return std::norm(amps[local_of(index, layout)]);
+    const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_of(index, layout));
+    return std::norm(promote(amps[local_of(index, layout)]));
   } catch (const std::exception& e) {
     abort_execution("probability", e);
   }
@@ -364,12 +364,12 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
       const std::uint64_t base = id << b;
       const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
       const double block_sign = high_parity_odd ? -1.0 : 1.0;
-      const std::vector<Amplitude> amps =
+      const std::vector<StateAmplitude> amps =
           decode_block(blk, layout, impl_->options, impl_->query_context);
       for (std::uint64_t j = 0; j < amps.size(); ++j) {
         const double factor =
             block_sign * ((__builtin_parityll(low_mask & j) != 0) ? -1.0 : 1.0);
-        partial += factor * std::norm(amps[j]);
+        partial += factor * std::norm(promote(amps[j]));
       }
     });
     return communication::allreduce_sum_f64(partial);

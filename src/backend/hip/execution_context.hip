@@ -52,13 +52,13 @@ void hip_check(hipError_t err, const char* what) {
 }
 
 // 整工作集一致标量乘(组间相对相位;D4 条件模板使用)。
-__global__ void scale_working_set_kernel(double2* amps, std::uint64_t dim, double2 f) {
+__global__ void scale_working_set_kernel(float2* amps, std::uint64_t dim, float2 f) {
   const std::uint64_t stride =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint32_t>(blockDim.x);
   for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < dim; i += stride) {
-    const double2 v = amps[i];
-    amps[i] = make_double2(v.x * f.x - v.y * f.y, v.x * f.y + v.y * f.x);
+    const float2 v = amps[i];
+    amps[i] = make_float2(v.x * f.x - v.y * f.y, v.x * f.y + v.y * f.x);
   }
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
 }
@@ -212,7 +212,7 @@ class HipExecutionContext : public ExecutionContext {
           "compqsim: hipSZ codec not built in this binary "
           "(COMPQSIM_WITH_HIPSZ=OFF)");
     }
-    last_block_shift_ = plan.layout.block_qubits + 4;
+    last_block_shift_ = plan.layout.block_qubits + 3;
     layout_b_ = plan.layout.block_qubits;
 
     // 工作集位宽 = max(b, max over stages(b + |inner|))。
@@ -225,7 +225,7 @@ class HipExecutionContext : public ExecutionContext {
     ws_qubits_ = ws_qubits;
     ws_amplitudes_ = std::uint64_t{1} << ws_qubits;
     ws_valid_amplitudes_ = ws_amplitudes_;  // 初始全量;Stage 边界收紧
-    if ((ws_amplitudes_ << 4) < ws_amplitudes_) {  // ×16 溢出检查
+    if ((ws_amplitudes_ << 3) < ws_amplitudes_) {  // ×8 溢出检查
       throw std::invalid_argument("compqsim: workspace byte size overflows");
     }
 
@@ -254,7 +254,7 @@ class HipExecutionContext : public ExecutionContext {
       throw;  // 未知 codec 在此明确失败
     }
     const std::uint64_t required =
-        (ws_amplitudes_ << 4) + requested_codec_bytes + (4u << 20);
+        (ws_amplitudes_ << 3) + requested_codec_bytes + (4u << 20);
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     hip_check(hipMemGetInfo(&free_bytes, &total_bytes), "hipMemGetInfo");
@@ -270,7 +270,7 @@ class HipExecutionContext : public ExecutionContext {
       throw std::invalid_argument(
           "compqsim: device memory budget exceeded: required " +
           std::to_string(required >> 20) + " MiB (workspace " +
-          std::to_string((ws_amplitudes_ << 4) >> 20) + " MiB + codec io " +
+          std::to_string((ws_amplitudes_ << 3) >> 20) + " MiB + codec io " +
           std::to_string(requested_codec_bytes >> 20) + " MiB), available " +
           std::to_string(budget >> 20) + " MiB on device " + device_name_);
     }
@@ -281,7 +281,7 @@ class HipExecutionContext : public ExecutionContext {
     memory::MemoryManager::instance().attach_device_allocator(
         options_.device_id, memory::create_device_allocator(options_.device_id));
     ledger_key_ = "exec:" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
-    hip_check(hipMalloc(&workspace_, ws_amplitudes_ << 4), "hipMalloc(workspace)");
+    hip_check(hipMalloc(&workspace_, ws_amplitudes_ << 3), "hipMalloc(workspace)");
     if (requested_codec_bytes > 0 &&
         options_.codec == compression::kCodecHipSZ) {
       ensure_encoded_io(requested_codec_bytes);
@@ -289,7 +289,7 @@ class HipExecutionContext : public ExecutionContext {
     report_ledger();
     // staging 需同时容纳最大 raw 块字节(回退/恒等路径)与编码上界。
     const std::uint64_t raw_block_bytes =
-        (std::uint64_t{1} << plan.layout.block_qubits) * 16;
+        (std::uint64_t{1} << plan.layout.block_qubits) * 8;
     staging_ = std::make_unique<PinnedStaging>(
         std::max<std::uint64_t>(std::max<std::uint64_t>(16, raw_block_bytes),
                                 requested_codec_bytes),
@@ -420,7 +420,7 @@ class HipExecutionContext : public ExecutionContext {
           static_cast<std::size_t>(meta.amplitude_count) * 2;  // 交错 re/im
       // 清零契约:rate-0 块不解码写入,输出必须先 memset 0。
       hip_check(hipMemsetAsync(slot, 0,
-                               static_cast<std::size_t>(meta.amplitude_count) * 16, stream_),
+                               static_cast<std::size_t>(meta.amplitude_count) * 8, stream_),
                 "hipMemsetAsync(decode zero)");
     if (!codec_scratch_) {
       codec_scratch_ = std::make_unique<backend::hip::HipSZCodecScratch>();
@@ -445,7 +445,7 @@ class HipExecutionContext : public ExecutionContext {
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     const std::uint64_t dim = std::uint64_t{1} << ws_qubits;
-    backend::hip::apply_gates(static_cast<double2*>(workspace_), dim, gates, count,
+    backend::hip::apply_gates(static_cast<float2*>(workspace_), dim, gates, count,
                               stream_);
     if constexpr (kProfiling) {
       host_submit_ms += submit_span_ms(t0);
@@ -455,12 +455,13 @@ class HipExecutionContext : public ExecutionContext {
   void scale_working_set(std::complex<double> factor) override {
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
-    const double2 f = make_double2(factor.real(), factor.imag());
+    const float2 f = make_float2(static_cast<float>(factor.real()),
+                                 static_cast<float>(factor.imag()));
     const std::uint64_t dim = ws_valid_amplitudes_;  // 仅有效范围
     const std::uint64_t blocks = std::max<std::uint64_t>(1, dim / (2 * kStagingThreads));
     hipLaunchKernelGGL(scale_working_set_kernel, dim3(static_cast<unsigned>(blocks)),
                        dim3(kStagingThreads), 0, stream_,
-                       static_cast<double2*>(workspace_), dim, f);
+                       static_cast<float2*>(workspace_), dim, f);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
       throw std::runtime_error(std::string("compqsim: HIP scale kernel launch failed: ") +
@@ -538,13 +539,15 @@ class HipExecutionContext : public ExecutionContext {
       if (!maxabs_->poll_scan(guard)) {
         return false;  // 守护结果未就绪(不阻塞)
       }
-      const auto* req = std::get_if<compression::HipSZParams>(&state.requested);
+      auto* req = std::get_if<compression::HipSZParams>(&state.requested);
       if (guard.nonfinite) {
         state.phase = AsyncEncode::Phase::kFailed;
         throw std::runtime_error(
             "compqsim: non-finite amplitude in working set; simulation failed");
       }
-      if (!backend::hip::hipsz_quantization_safe(guard.max_abs, req->error_bound)) {
+      float effective_bound = 0.0f;
+      if (!backend::hip::hipsz_effective_bound(req->error_bound, effective_bound) ||
+          !backend::hip::hipsz_quantization_safe(guard.max_abs, double(effective_bound))) {
         // 有限但超支持域:Raw 回退(长度即块字节,来源 = 工作集槽位)。
         state.phase = AsyncEncode::Phase::kRawReady;
         if constexpr (kProfiling) {
@@ -552,6 +555,8 @@ class HipExecutionContext : public ExecutionContext {
         }
         return advance_encode(state, out);
       }
+      // 元数据和零模板记录实际传给 f32 内核的界,不记录向上舍入的请求值。
+      req->error_bound = double(effective_bound);
       if (guard.max_abs == 0.0) {
         // 全零块快路径:逐块压缩需读满整块才能确认无有效数据(稀疏族
         // 大规模的主导成本);模板与逐块输出逐字节相同,直接产出。
@@ -589,7 +594,7 @@ class HipExecutionContext : public ExecutionContext {
       if (!backend::hip::poll_compress(&cmp_size, stream_, *codec_scratch_, nb_ele)) {
         return false;  // 编码长度未就绪
       }
-      const std::uint64_t block_bytes = (std::uint64_t{1} << state.block_qubits) * 16;
+      const std::uint64_t block_bytes = (std::uint64_t{1} << state.block_qubits) * 8;
       if (static_cast<std::uint64_t>(cmp_size) >= block_bytes) {
         // 压缩膨胀回退:Raw(长度即块字节)。
         state.phase = AsyncEncode::Phase::kRawReady;
@@ -623,7 +628,7 @@ class HipExecutionContext : public ExecutionContext {
       out.meta.format_version = compression::kFormatVersion;
       out.meta.amplitude_count =
           static_cast<std::uint32_t>(std::uint64_t{1} << state.block_qubits);
-      out.meta.payload_len = out.meta.amplitude_count * 16;
+      out.meta.payload_len = out.meta.amplitude_count * 8;
       out.meta.params = compression::RawParams{};
       out.length = out.meta.payload_len;
       out.ws_rank = state.ws_rank;
@@ -780,7 +785,7 @@ class HipExecutionContext : public ExecutionContext {
       codec_scratch_ = std::make_unique<backend::hip::HipSZCodecScratch>();
       report_ledger();
     }
-    const std::uint64_t block_bytes = (std::uint64_t{1} << b) * 16;
+    const std::uint64_t block_bytes = (std::uint64_t{1} << b) * 8;
     const std::size_t nb_ele = static_cast<std::size_t>(std::uint64_t{1} << b) * 2;
     void* zero_src = nullptr;
     hip_check(hipMalloc(&zero_src, block_bytes), "hipMalloc(zero template src)");
@@ -848,7 +853,7 @@ class HipExecutionContext : public ExecutionContext {
   // 执行资源账本:设备(工作集 + 编码 IO + codec scratch)计入会话设备
   // 占用;Host pinned staging 计入 Host 外部占用。查询上下文同一账本。
   void report_ledger() {
-    std::uint64_t device_bytes = (ws_amplitudes_ << 4) + encoded_capacity_;
+    std::uint64_t device_bytes = (ws_amplitudes_ << 3) + encoded_capacity_;
 #if COMPQSIM_HIPSZ
     if (maxabs_) {
       device_bytes += maxabs_->device_bytes();
@@ -868,7 +873,7 @@ class HipExecutionContext : public ExecutionContext {
 
   void* slot_ptr(std::uint64_t rank) const {
     const std::uint64_t slot_bytes = std::uint64_t{1} << last_block_shift_;
-    const std::uint64_t max_rank = (ws_amplitudes_ << 4) / slot_bytes;
+    const std::uint64_t max_rank = (ws_amplitudes_ << 3) / slot_bytes;
     if (rank >= max_rank) {
       throw std::invalid_argument("compqsim: workspace slot rank " +
                                   std::to_string(rank) + " out of range (" +
@@ -892,7 +897,7 @@ class HipExecutionContext : public ExecutionContext {
   std::string device_name_;
   std::uint32_t ws_qubits_ = 0;
   std::uint64_t ws_amplitudes_ = 0;
-  std::uint64_t last_block_shift_ = 0;  // rank 槽位字节移位(b + 4)
+  std::uint64_t last_block_shift_ = 0;  // rank 槽位字节移位(b + 3)
   double host_submit_ms = 0.0;
   bool device_window_open_ = false;
 

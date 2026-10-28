@@ -28,7 +28,7 @@ namespace {
 cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
   cf::BlockMeta meta;
   meta.codec = cf::kCodecRaw;
-  meta.amplitude_count = len / 16;
+  meta.amplitude_count = len / 8;
   meta.payload_len = len;
   return mem::make_block(id, meta, fill, len);
 }

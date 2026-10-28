@@ -27,7 +27,7 @@ namespace {
 cf::BlockMeta raw_meta(std::uint32_t payload_len) {
   cf::BlockMeta meta;
   meta.codec = cf::kCodecRaw;
-  meta.amplitude_count = payload_len / 16;
+  meta.amplitude_count = payload_len / 8;
   meta.payload_len = payload_len;
   return meta;
 }

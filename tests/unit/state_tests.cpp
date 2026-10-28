@@ -50,7 +50,7 @@ TEST_CASE("block meta defaults and requested params", "[state][format]") {
 }
 
 TEST_CASE("max encoded bytes per codec", "[state][format]") {
-  CHECK(cf::max_encoded_bytes("raw", 4) == 256);  // 2^4 × 16
+  CHECK(cf::max_encoded_bytes("raw", 4) == 128);  // 2^4 × 8
   // hipsz(b=1):nbEle=4 → ceil(4/32)×129 + ceil(4/32768)×1024 = 129 + 1024
   CHECK(cf::max_encoded_bytes("hipsz", 1) == 129 + 1024);
   // hipsz(b=16):nbEle=131072 → 4096×129 + 4×1024
@@ -63,21 +63,21 @@ TEST_CASE("held set: publish, replace, retract, iterate", "[state]") {
   CompressedState state(layout);
   CHECK(state.held_count() == 0);
 
-  state.publish(mem::make_block(0, raw_meta(4, 64), std::byte{0xAB}, 64));
+  state.publish(mem::make_block(0, raw_meta(4, 32), std::byte{0xAB}, 32));
   CHECK(state.is_held(0));
-  CHECK(state.read_held(0).meta.payload_len == 64);
+  CHECK(state.read_held(0).meta.payload_len == 32);
   CHECK(mem::block_payload_read(state.read_held(0))[0] == std::byte{0xAB});
 
   // 乱序发布合法(块表按 BlockId 组织)。
-  state.publish(mem::make_block(2, raw_meta(4, 64), std::byte{0}, 64));
-  state.publish(mem::make_block(1, raw_meta(4, 64), std::byte{0}, 64));
+  state.publish(mem::make_block(2, raw_meta(4, 32), std::byte{0}, 32));
+  state.publish(mem::make_block(1, raw_meta(4, 32), std::byte{0}, 32));
   CHECK(state.held_count() == 3);
 
   // 替换(发布同 id):字节量随之更新,旧载荷租约释放。
-  state.publish(mem::make_block(2, raw_meta(4, 64), std::byte{0xCD}, 64));
+  state.publish(mem::make_block(2, raw_meta(4, 32), std::byte{0xCD}, 32));
   CHECK(state.held_count() == 3);
   CHECK(mem::block_payload_read(state.read_held(2))[0] == std::byte{0xCD});
-  CHECK(state.storage_statistics().payload_bytes == 3 * 64);
+  CHECK(state.storage_statistics().payload_bytes == 3 * 32);
 
   // 撤销:记录移除、租约释放;未持有撤销抛错。
   state.retract(1);
@@ -113,7 +113,7 @@ TEST_CASE("storage set survives state move and dies with it", "[state]") {
   {
     CompressedState state(layout);
     set_id = state.storage_set();
-    state.publish(mem::make_block(0, raw_meta(2, 32), std::byte{1}, 32));
+    state.publish(mem::make_block(0, raw_meta(2, 16), std::byte{1}, 16));
     CompressedState moved = std::move(state);
     CHECK(moved.storage_set() == set_id);
     CHECK(moved.held_count() == 1);
@@ -128,15 +128,15 @@ TEST_CASE("storage statistics track transient peak", "[state]") {
   const StateLayout layout(3, 1);  // 4 blocks
   CompressedState state(layout);
   for (BlockId id = 0; id < 4; ++id) {
-    state.publish(mem::make_block(id, raw_meta(2, 32), std::byte{0}, 32));
+    state.publish(mem::make_block(id, raw_meta(2, 16), std::byte{0}, 16));
   }
   const StorageStats stats = state.storage_statistics();
   CHECK(stats.block_count == 4);
-  CHECK(stats.payload_bytes == 128);
-  CHECK(stats.peak_transient_bytes == 128);
+  CHECK(stats.payload_bytes == 64);
+  CHECK(stats.peak_transient_bytes == 64);
 
-  // 当前组新旧载荷共存:128(旧)+ 64(新)→ 峰值 192。
-  state.note_transient(64);
-  CHECK(state.storage_statistics().peak_transient_bytes == 192);
+  // 当前组新旧载荷共存:64(旧)+ 32(新)→ 峰值 96。
+  state.note_transient(32);
+  CHECK(state.storage_statistics().peak_transient_bytes == 96);
 }
 #endif  // COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING

@@ -41,11 +41,14 @@ namespace {
 using compqsim::GateType;
 using compqsim::PreparedGate;
 
+static_assert(sizeof(compqsim::StateAmplitude) == sizeof(float2),
+              "host/device FP32 AoS sizes must match");
+
 // ---------------------------------------------------------------- 基础 kernel
 
 __global__ void empty_kernel() { return; }
 
-__device__ __forceinline__ double2 dneg(double2 v) { return make_double2(-v.x, -v.y); }
+__device__ __forceinline__ float2 dneg(float2 v) { return make_float2(-v.x, -v.y); }
 
 __device__ __forceinline__ std::uint64_t insert_zero(std::uint64_t k, unsigned q) {
   const std::uint64_t low_mask = (std::uint64_t{1} << q) - 1;
@@ -53,21 +56,23 @@ __device__ __forceinline__ std::uint64_t insert_zero(std::uint64_t k, unsigned q
 }
 
 // 范数约减（单 block grid-stride + atomicAdd double；gfx936 支持）。
-__global__ void norm2_kernel(const double2* amps, std::uint64_t n, double* out) {
+__global__ void norm2_kernel(const float2* amps, std::uint64_t n, double* out) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
       static_cast<std::uint64_t>(blockIdx.x) * static_cast<std::uint64_t>(blockDim.x) +
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < n; i += total) {
-    atomicAdd(out, amps[i].x * amps[i].x + amps[i].y * amps[i].y);
+    const double re = static_cast<double>(amps[i].x);
+    const double im = static_cast<double>(amps[i].y);
+    atomicAdd(out, re * re + im * im);
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
 // ------------------------------------------------- 实验 B：条件判断变体 kernel
 
-__global__ void cx_conditional_kernel(double2* amps, std::uint64_t dim, std::uint64_t c_mask,
+__global__ void cx_conditional_kernel(float2* amps, std::uint64_t dim, std::uint64_t c_mask,
                                       std::uint64_t t_mask) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -76,7 +81,7 @@ __global__ void cx_conditional_kernel(double2* amps, std::uint64_t dim, std::uin
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & c_mask) != 0 && (i & t_mask) == 0) {
-      const double2 t = amps[i];
+      const float2 t = amps[i];
       amps[i] = amps[i | t_mask];
       amps[i | t_mask] = t;
     }
@@ -84,7 +89,7 @@ __global__ void cx_conditional_kernel(double2* amps, std::uint64_t dim, std::uin
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
-__global__ void cz_conditional_kernel(double2* amps, std::uint64_t dim, std::uint64_t m0,
+__global__ void cz_conditional_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0,
                                       std::uint64_t m1) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -99,7 +104,7 @@ __global__ void cz_conditional_kernel(double2* amps, std::uint64_t dim, std::uin
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
-__global__ void swap_conditional_kernel(double2* amps, std::uint64_t dim, std::uint64_t m0,
+__global__ void swap_conditional_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0,
                                         std::uint64_t m1) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -109,7 +114,7 @@ __global__ void swap_conditional_kernel(double2* amps, std::uint64_t dim, std::u
   const std::uint64_t flip = m0 | m1;
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & m0) != 0 && (i & m1) == 0) {
-      const double2 t = amps[i];
+      const float2 t = amps[i];
       amps[i] = amps[i ^ flip];
       amps[i ^ flip] = t;
     }
@@ -118,7 +123,7 @@ __global__ void swap_conditional_kernel(double2* amps, std::uint64_t dim, std::u
 }
 
 // 1Q 门的条件判断对照：顺序合并访存 + 分支发散（X：目标位=0 的线程执行交换）。
-__global__ void x_conditional_kernel(double2* amps, std::uint64_t dim, std::uint64_t mask) {
+__global__ void x_conditional_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -126,7 +131,7 @@ __global__ void x_conditional_kernel(double2* amps, std::uint64_t dim, std::uint
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & mask) == 0) {
-      const double2 t = amps[i];
+      const float2 t = amps[i];
       amps[i] = amps[i | mask];
       amps[i | mask] = t;
     }
@@ -135,8 +140,8 @@ __global__ void x_conditional_kernel(double2* amps, std::uint64_t dim, std::uint
 }
 
 // 相位族条件判断对照：遍历全部振幅（顺序访问），目标位=1 时乘因子。
-__global__ void p_conditional_kernel(double2* amps, std::uint64_t dim, std::uint64_t mask,
-                                     double2 factor) {
+__global__ void p_conditional_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask,
+                                     float2 factor) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -144,7 +149,7 @@ __global__ void p_conditional_kernel(double2* amps, std::uint64_t dim, std::uint
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & mask) != 0) {
-      amps[i] = make_double2(factor.x * amps[i].x - factor.y * amps[i].y,
+      amps[i] = make_float2(factor.x * amps[i].x - factor.y * amps[i].y,
                              factor.x * amps[i].y + factor.y * amps[i].x);
     }
   }
@@ -152,8 +157,8 @@ __global__ void p_conditional_kernel(double2* amps, std::uint64_t dim, std::uint
 }
 
 // 算术型成对门条件对照（以 H 为代表）：目标位=0 的线程计算并写回两个振幅。
-__global__ void h_conditional_kernel(double2* amps, std::uint64_t dim, std::uint64_t mask,
-                                     double inv_sqrt2) {
+__global__ void h_conditional_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask,
+                                     float inv_sqrt2) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -161,10 +166,10 @@ __global__ void h_conditional_kernel(double2* amps, std::uint64_t dim, std::uint
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & mask) == 0) {
-      const double2 a = amps[i];
-      const double2 b = amps[i | mask];
-      amps[i] = make_double2((a.x + b.x) * inv_sqrt2, (a.y + b.y) * inv_sqrt2);
-      amps[i | mask] = make_double2((a.x - b.x) * inv_sqrt2, (a.y - b.y) * inv_sqrt2);
+      const float2 a = amps[i];
+      const float2 b = amps[i | mask];
+      amps[i] = make_float2((a.x + b.x) * inv_sqrt2, (a.y + b.y) * inv_sqrt2);
+      amps[i | mask] = make_float2((a.x - b.x) * inv_sqrt2, (a.y - b.y) * inv_sqrt2);
     }
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
@@ -172,8 +177,8 @@ __global__ void h_conditional_kernel(double2* amps, std::uint64_t dim, std::uint
 
 // 相位族 select 变体：连续遍历全部振幅，按位选择因子（目标位=1 乘 f，否则 1），
 // 无缓存行浪费（低位相位门的候选）。
-__global__ void p_select_kernel(double2* amps, std::uint64_t dim, std::uint64_t mask,
-                                double2 factor) {
+__global__ void p_select_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask,
+                                float2 factor) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -181,16 +186,16 @@ __global__ void p_select_kernel(double2* amps, std::uint64_t dim, std::uint64_t 
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     const bool hit = (i & mask) != 0;
-    const double fx = hit ? factor.x : 1.0;
-    const double fy = hit ? factor.y : 0.0;
-    amps[i] = make_double2(fx * amps[i].x - fy * amps[i].y, fx * amps[i].y + fy * amps[i].x);
+    const float fx = hit ? factor.x : 1.0f;
+    const float fy = hit ? factor.y : 0.0f;
+    amps[i] = make_float2(fx * amps[i].x - fy * amps[i].y, fx * amps[i].y + fy * amps[i].x);
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
 // CZ select 变体：连续遍历并**无条件写回**（两位均=1 取负否则原值），
 // 以连续满写避免稀疏写的写分配浪费（低位 CZ 的候选）。
-__global__ void cz_select_kernel(double2* amps, std::uint64_t dim, std::uint64_t m0,
+__global__ void cz_select_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0,
                                  std::uint64_t m1) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -199,7 +204,7 @@ __global__ void cz_select_kernel(double2* amps, std::uint64_t dim, std::uint64_t
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     const bool hit = (i & m0) != 0 && (i & m1) != 0;
-    amps[i] = hit ? make_double2(-amps[i].x, -amps[i].y) : amps[i];
+    amps[i] = hit ? make_float2(-amps[i].x, -amps[i].y) : amps[i];
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
@@ -207,7 +212,7 @@ __global__ void cz_select_kernel(double2* amps, std::uint64_t dim, std::uint64_t
 // ------------------------------------------------- 实验 D：可配置 launch 变体
 
 template <int Items>
-__global__ void bench_x_kernel(double2* amps, std::uint64_t pair_count, unsigned int qubit,
+__global__ void bench_x_kernel(float2* amps, std::uint64_t pair_count, unsigned int qubit,
                                std::uint64_t mask) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -221,7 +226,7 @@ __global__ void bench_x_kernel(double2* amps, std::uint64_t pair_count, unsigned
       break;
     }
     const std::uint64_t pos0 = insert_zero(k, qubit);
-    const double2 t = amps[pos0];
+    const float2 t = amps[pos0];
     amps[pos0] = amps[pos0 | mask];
     amps[pos0 | mask] = t;
   }
@@ -229,8 +234,8 @@ __global__ void bench_x_kernel(double2* amps, std::uint64_t pair_count, unsigned
 }
 
 template <int Items>
-__global__ void bench_p_kernel(double2* amps, std::uint64_t item_count, unsigned int qubit,
-                               std::uint64_t mask, double2 factor) {
+__global__ void bench_p_kernel(float2* amps, std::uint64_t item_count, unsigned int qubit,
+                               std::uint64_t mask, float2 factor) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -243,14 +248,14 @@ __global__ void bench_p_kernel(double2* amps, std::uint64_t item_count, unsigned
       break;
     }
     const std::uint64_t pos = insert_zero(k, qubit) | mask;
-    amps[pos] = make_double2(factor.x * amps[pos].x - factor.y * amps[pos].y,
+    amps[pos] = make_float2(factor.x * amps[pos].x - factor.y * amps[pos].y,
                              factor.x * amps[pos].y + factor.y * amps[pos].x);
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
 template <int Items>
-__global__ void bench_cx_kernel(double2* amps, std::uint64_t pair_count, unsigned int lo,
+__global__ void bench_cx_kernel(float2* amps, std::uint64_t pair_count, unsigned int lo,
                                 unsigned int hi, std::uint64_t c_mask, std::uint64_t t_mask) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -264,7 +269,7 @@ __global__ void bench_cx_kernel(double2* amps, std::uint64_t pair_count, unsigne
       break;
     }
     const std::uint64_t p0 = insert_zero(insert_zero(k, lo), hi) | c_mask;
-    const double2 t = amps[p0];
+    const float2 t = amps[p0];
     amps[p0] = amps[p0 | t_mask];
     amps[p0 | t_mask] = t;
   }
@@ -322,7 +327,7 @@ double time_batch(Launch launch, int reps, double* submit_us_per_launch) {
   return static_cast<double>(ms) / static_cast<double>(reps);
 }
 
-double device_norm2(double2* dev, std::uint64_t dim) {
+double device_norm2(float2* dev, std::uint64_t dim) {
   double* out = nullptr;
   check(hipMalloc(&out, sizeof(double)), "hipMalloc(norm)");
   check(hipMemset(out, 0, sizeof(double)), "hipMemset");
@@ -336,10 +341,11 @@ double device_norm2(double2* dev, std::uint64_t dim) {
 
 // 值编码初态：amp[i] = (i/dim, -i/dim)，实部即来源索引（连续序列模式下无法
 // 校验置换映射，故自检在计时外单独执行一次并恢复初态）。
-void fill_value_encoded(std::vector<compqsim::Amplitude>& host) {
+void fill_value_encoded(std::vector<compqsim::StateAmplitude>& host) {
   const double dim = static_cast<double>(host.size());
   for (std::size_t i = 0; i < host.size(); ++i) {
-    host[i] = {static_cast<double>(i) / dim, -static_cast<double>(i) / dim};
+    const float value = static_cast<float>(static_cast<double>(i) / dim);
+    host[i] = {value, -value};
   }
   return;  // DTK clang 对 void 函数误报 -Wreturn-type，显式 return 消除
 }
@@ -405,7 +411,7 @@ int main(int argc, char** argv) {
   check(hipGetDeviceProperties(&prop, 0), "hipGetDeviceProperties");
   int cus = 0;
   check(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, 0), "CU count");
-  std::printf("# gate_bench device=%s cu=%d wave=%d reps=%d mode=continuous-sequence\n",
+  std::printf("# gate_bench device=%s cu=%d wave=%d reps=%d mode=continuous-sequence dtype=fp32-aos\n",
               prop.name, cus, prop.warpSize, reps);
   std::printf("# timing: hipEvent over batch (device per-kernel avg); submit: host enqueue avg\n");
 
@@ -435,8 +441,8 @@ int main(int argc, char** argv) {
   };
 
   std::vector<CsvRow> rows;
-  std::vector<compqsim::Amplitude> host;
-  double2* dev = nullptr;
+  std::vector<compqsim::StateAmplitude> host;
+  float2* dev = nullptr;
   std::uint64_t dev_dim = 0;
   double initial_norm2 = 0.0;
 
@@ -448,18 +454,18 @@ int main(int argc, char** argv) {
     if (dev != nullptr) {
       check(hipFree(dev), "hipFree");
     }
-    check(hipMalloc(&dev, dim * sizeof(double2)), "hipMalloc(state)");
+    check(hipMalloc(&dev, dim * sizeof(float2)), "hipMalloc(state)");
     dev_dim = dim;
     host.assign(dim, {0.0, 0.0});
     fill_value_encoded(host);
     initial_norm2 = 0.0;
     for (std::size_t i = 0; i < host.size(); ++i) {
-      initial_norm2 += std::norm(host[i]);
+      initial_norm2 += std::norm(compqsim::promote(host[i]));
     }
   };
 
   auto upload_initial = [&]() {
-    check(hipMemcpyAsync(dev, host.data(), dev_dim * sizeof(double2), hipMemcpyHostToDevice,
+    check(hipMemcpyAsync(dev, host.data(), dev_dim * sizeof(float2), hipMemcpyHostToDevice,
                          stream),
           "upload initial");
     check(hipStreamSynchronize(stream), "sync upload");
@@ -470,12 +476,12 @@ int main(int argc, char** argv) {
     double submit_us = 0.0;
     const double ms = time_batch(
         [&] {
-          check(hipMemcpyAsync(dev, dev, dev_dim * sizeof(double2), hipMemcpyDeviceToDevice,
+          check(hipMemcpyAsync(dev, dev, dev_dim * sizeof(float2), hipMemcpyDeviceToDevice,
                                stream),
                 "d2d");
         },
         reps, &submit_us);
-    return 2.0 * static_cast<double>(dev_dim) * 16.0 / (ms * 1e-3) / 1e9;  // 读写合计
+    return 2.0 * static_cast<double>(dev_dim) * sizeof(float2) / (ms * 1e-3) / 1e9;  // 读写合计
   };
 
   // 自检：范数 +（置换门）值编码映射抽样（got[π(i)] 必须持有初值 initial[i]）。
@@ -486,7 +492,8 @@ int main(int argc, char** argv) {
     run_once();
     check(hipStreamSynchronize(stream), "sync self-check");
     const double norm2 = device_norm2(dev, dev_dim);
-    if (std::abs(norm2 - initial_norm2) > 1e-9 * initial_norm2) {
+    // 单门 FP32 验证前固定的相对范数平方预算；归约仍用 double。
+    if (!std::isfinite(norm2) || std::abs(norm2 - initial_norm2) > 2e-5 * initial_norm2) {
       std::fprintf(stderr, "gate_bench: SELF-CHECK FAIL (norm) exp=%s gate=%s n=%d\n", exp_name,
                    gate.name, n);
       std::exit(1);
@@ -495,27 +502,25 @@ int main(int argc, char** argv) {
       const std::uint64_t dim = dev_dim;
       const std::size_t sample_count = 4096;
       std::vector<std::uint64_t> images(sample_count);
-      std::vector<compqsim::Amplitude> got(sample_count);
+      std::vector<compqsim::StateAmplitude> got(sample_count);
       for (std::size_t s = 0; s < sample_count; ++s) {
         const std::uint64_t i =
             (std::uint64_t{s} * 2654435761u + 11400714819323198485ull) % dim;
         images[s] = permute_index(gate.type, i, a, b);
-        check(hipMemcpyAsync(&got[s], dev + images[s], sizeof(double2), hipMemcpyDeviceToHost,
+        check(hipMemcpyAsync(&got[s], dev + images[s], sizeof(float2), hipMemcpyDeviceToHost,
                              stream),
               "sample read");
       }
       check(hipStreamSynchronize(stream), "sync samples");
       for (std::size_t s = 0; s < sample_count; ++s) {
         const std::uint64_t i = permute_index(gate.type, images[s], a, b);  // π 为对合
-        const double want_re =
-            static_cast<double>(i) / static_cast<double>(dim);  // got[π(i)] = initial[i]
-        if (std::abs(got[s].real() - want_re) > 1e-12 ||
-            std::abs(got[s].imag() + want_re) > 1e-12) {
+        const compqsim::StateAmplitude want = host[i];  // got[π(i)] = stored initial[i]
+        if (std::memcmp(&got[s], &want, sizeof(want)) != 0) {
           std::fprintf(stderr,
                        "gate_bench: SELF-CHECK FAIL (mapping) exp=%s gate=%s n=%d image=%llu "
                        "got=(%g,%g) want=(%g,%g)\n",
                        exp_name, gate.name, n, (unsigned long long)images[s], got[s].real(),
-                       got[s].imag(), want_re, -want_re);
+                       got[s].imag(), want.real(), want.imag());
           std::exit(1);
         }
       }
@@ -653,8 +658,9 @@ int main(int argc, char** argv) {
                                      stream>>>(dev, dev_dim, m0);
             } else {
               p_conditional_kernel<<<dim3(static_cast<unsigned>(blocks)), dim3(256), 0,
-                                    stream>>>(dev, dev_dim, m0, make_double2(0.7648421873,
-                                                                             0.6442176872));
+                                    stream>>>(dev, dev_dim, m0, make_float2(
+                                        compqsim::coeff_phase_re(prepared[0]),
+                                        compqsim::coeff_phase_im(prepared[0])));
             }
             if (hipGetLastError() != hipSuccess) {
               die("conditional kernel launch");
@@ -717,8 +723,9 @@ int main(int argc, char** argv) {
         rows.push_back({"B2", gate_name, variant, n, pos, 256, 0, ms, ms, ms, submit_us, d2d});
       };
 
-      const double inv_sqrt2 = 1.0 / std::sqrt(2.0);
-      const double2 factor = make_double2(0.7648421873, 0.6442176872);  // polar(1, 0.7)
+      const float inv_sqrt2 = static_cast<float>(1.0 / std::sqrt(2.0));
+      const float2 factor = make_float2(static_cast<float>(std::cos(0.7)),
+                                           static_cast<float>(std::sin(0.7)));  // polar(1, 0.7)
       for (const int pos : {0, 1, n - 1}) {
         const std::uint64_t mask = std::uint64_t{1} << pos;
         // H 条件对
@@ -814,7 +821,8 @@ int main(int argc, char** argv) {
                     static_cast<std::uint64_t>(block) * static_cast<std::uint64_t>(items);
                 const unsigned blocks =
                     static_cast<unsigned>(std::max<std::uint64_t>(1, (work + total - 1) / total));
-                const double2 factor = make_double2(0.7648421873, 0.6442176872);  // polar(1,0.7)
+                const float2 factor = make_float2(static_cast<float>(std::cos(0.7)),
+                                           static_cast<float>(std::sin(0.7)));  // polar(1,0.7)
                 switch (kc.type) {
                   case GateType::X:
                     switch (items) {

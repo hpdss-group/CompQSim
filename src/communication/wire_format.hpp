@@ -25,7 +25,7 @@ enum class MessageType : std::uint8_t {
 };
 
 constexpr std::uint32_t kWireMagic = 0x51534331;  // "CQS1"(小端读序)
-constexpr std::uint16_t kWireVersion = 1;
+constexpr std::uint16_t kWireVersion = 2;
 
 // 消息头:固定 13 字节(magic u32, version u16, type u8, count u16, payload_len u32)。
 constexpr std::size_t kMessageHeaderSize = 13;

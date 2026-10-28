@@ -1033,7 +1033,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     // 派生指标:仅当分子分母均为有效采集时给出,否则 null(缺失不填 0)。
     add("metrics", json_section([&](JsonFields& f) {
       if (ctx.circuit != nullptr) {
-        const std::uint64_t raw_bytes = (std::uint64_t{1} << ctx.circuit->num_qubits) * 16;
+        const std::uint64_t raw_bytes = (std::uint64_t{1} << ctx.circuit->num_qubits) * 8;
         f.u64("raw_state_bytes", raw_bytes);
         const bool ok = ctx.last_stats != nullptr && ctx.last_stats->performance_collected;
         if (ok && ctx.last_stats->persistent_payload_bytes > 0) {

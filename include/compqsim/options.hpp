@@ -7,7 +7,7 @@
 //     ≥ 0 = 显式覆盖(校验 < 可见设备数)。默认 -1。
 //   - block_qubits:持久分块位宽 b;0 ⇒ min(n, 16)。
 //   - group_qubits:工作集总位宽上限(= b + 额外高位数);0 ⇒ min(n, 22)。
-//     工作集字节 = 16 * 2^group_qubits。
+//     工作集字节 = 8 * 2^group_qubits。
 //   - codec:块编码格式,"raw" | "hipsz"。
 //   - abs_error_bound:仅 codec=="hipsz" 时有效,每实分量的绝对误差界
 //     (严格界,不是相对界);必须 > 0 且有限。

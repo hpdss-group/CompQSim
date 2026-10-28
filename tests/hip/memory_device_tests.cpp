@@ -131,34 +131,34 @@ TEST_CASE("device tier: incompatible idle under tight user budget reclaims withi
   CHECK(mgr.reclaim_idle(true) >= 3 << 20);
 }
 
-TEST_CASE("best-fit borrow across block sizes: b17 slots serve b16 outputs; old-result coexistence",
+TEST_CASE("best-fit borrow across block sizes: b18 slots serve b17 outputs; old-result coexistence",
           "[memory][hip]") {
   // 窗口定向审计:窗口模型按 capacity_bound 预测持久增长;best-fit 借用
   // 更大槽时物理占用不变(idle→in_use),准入硬闸门按实际占用判定。
   // 双向断言:不超卖(设备占用恒 ≤ 用户预算)、不错误拒绝(模拟完成、
-  // 数值正确、旧 Result 仍可查询)。b17 raw 块 = 2 MiB,b16 = 1 MiB:
+  // 数值正确、旧 Result 仍可查询)。b18 raw 块 = 2 MiB,b17 = 1 MiB:
   // 恰为"2 MiB 槽借 1 MiB 请求"的边界构造(2 MiB = 2×1 MiB)。
   auto& mgr = mem::MemoryManager::instance();
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
   mgr.reclaim_idle(true);
 
-  const compqsim::Circuit circuit = mixed_circuit(18);
+  const compqsim::Circuit circuit = mixed_circuit(19);
   const std::uint64_t budget = 256u << 20;
 
-  // 腿 1:b17 产物释放 → 空闲 2 MiB 槽 → b16 输出借用。
+  // 腿 1:b18 产物释放 → 空闲 2 MiB 槽 → b17 输出借用。
   {
-    compqsim::Options big = raw_options(17, 18);
+    compqsim::Options big = raw_options(18, 19);
     {
       auto donor = compqsim::simulate(circuit, big);
-      CHECK(std::abs(donor.norm() - 1.0) < 1e-9);
+      CHECK(std::abs(donor.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
     }  // 析构 → 2 MiB 槽进空闲保留
     REQUIRE(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained >= 2 << 20);
 
-    compqsim::Options small = raw_options(16, 18);
+    compqsim::Options small = raw_options(17, 19);
     small.device_memory_budget_mb = budget >> 20;
     const mem::DeviceMeters before = mgr.device_meters(0);
     auto result = compqsim::simulate(circuit, small);
-    CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+    CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
     CHECK(mgr.device_occupied_bytes(0) <= budget);  // 不超卖
     CHECK(mgr.device_meters(0).device_reuse_hits > before.device_reuse_hits);  // 借用发生
     const auto& want = compqsim::test::reference_statevector(circuit);
@@ -166,19 +166,19 @@ TEST_CASE("best-fit borrow across block sizes: b17 slots serve b16 outputs; old-
     for (std::size_t i = 0; i < indices.size(); ++i) {
       indices[i] = i;
     }
-    compqsim::test::require_amplitudes_close(result.amplitudes(indices), want);
+    compqsim::test::require_fp32_amplitudes_close(result.amplitudes(indices), want);
   }
 
-  // 腿 2:旧 Result 共存(b17 驻留在租)下运行 b16:仍完成且互不串线。
+  // 腿 2:旧 Result 共存(b18 驻留在租)下运行 b17:仍完成且互不串线。
   {
-    compqsim::Options big = raw_options(17, 18);
-    compqsim::Options small = raw_options(16, 18);
+    compqsim::Options big = raw_options(18, 19);
+    compqsim::Options small = raw_options(17, 19);
     small.device_memory_budget_mb = budget >> 20;
     auto old_result = compqsim::simulate(circuit, big);
     CHECK(mgr.device_occupied_bytes(0) > 0);  // 旧 Result 持久占用入账
     auto result = compqsim::simulate(circuit, small);
-    CHECK(std::abs(result.norm() - 1.0) < 1e-9);
-    CHECK(std::abs(old_result.norm() - 1.0) < 1e-9);
+    CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
+    CHECK(std::abs(old_result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
     CHECK(old_result.amplitude(0).real() == result.amplitude(0).real());
     CHECK(mgr.device_occupied_bytes(0) <= budget);
   }
@@ -229,7 +229,7 @@ TEST_CASE("residency and demotion: publish, materialize, accounting", "[memory][
 
   compqsim::compression::BlockMeta meta;
   meta.codec = compqsim::compression::kCodecRaw;
-  meta.amplitude_count = 16;
+  meta.amplitude_count = 32;
   meta.payload_len = 256;
 
   // 设备驻留发布 → 宿主取回语义(降级 D2H)。
@@ -269,23 +269,21 @@ TEST_CASE("forced device spill: end-to-end correctness and queries", "[memory][h
   auto& mgr = mem::MemoryManager::instance();
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
 
-  const compqsim::Circuit circuit = mixed_circuit(12);
-  compqsim::Options options = raw_options(8, 10);  // 块 32KiB × 16 块 = 512KiB 态
+  const compqsim::Circuit circuit = mixed_circuit(13);
+  compqsim::Options options = raw_options(9, 11);  // FP32 块 4KiB × 16 块 = 64KiB 态
   options.device_memory_budget_mb = 5;
-  // 必然溢出的前提:设备池 = 预算 − 上下文常驻(流/分级暂存/工作区,
-  // 未单列常量)≈ 0.8 MiB,小于态 512 KiB + 执行期驻留 → 产出装不下。
-  // 溢出是否真的发生由下方 device_spill_count() 断言自证:若上下文常驻
-  // 变化使 5 MiB 不再溢出,该断言显式失败 —— 届时按新常驻上调预算,
-  // 不改断言语义。
+  // FP32 下 n/b/g 各增 1，保持迁移前状态、块与工作区的实际字节规模。
+  // 溢出由下方 device_spill_count() 断言验证；预算或上下文足迹的变化
+  // 不得把用例静默退化成未触发降级的成功路径。
   auto result = compqsim::simulate(circuit, options);
-  CHECK(std::abs(result.norm() - 1.0) < 1e-9);
+  CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
 
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
   std::vector<std::uint64_t> indices(want.size());
   for (std::size_t i = 0; i < indices.size(); ++i) {
     indices[i] = i;
   }
-  compqsim::test::require_amplitudes_close(result.amplitudes(indices), want);
+  compqsim::test::require_fp32_amplitudes_close(result.amplitudes(indices), want);
   CHECK(mgr.device_spill_count() > 0);
 }
 
@@ -301,8 +299,8 @@ TEST_CASE("simulate under old-result occupancy completes and queries", "[memory]
   CHECK(mgr.device_occupied_bytes(0) > 0);  // 旧 Result 的持久占用入账
 
   auto second = compqsim::simulate(circuit, options);
-  CHECK(std::abs(second.norm() - 1.0) < 1e-9);
-  CHECK(std::abs(first.norm() - 1.0) < 1e-9);  // 旧 Result 仍可查询
+  CHECK(std::abs(second.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
+  CHECK(std::abs(first.norm() - 1.0) <= compqsim::test::kFp32Short.l2);  // 旧 Result 仍可查询
   CHECK(first.amplitude(0).real() == second.amplitude(0).real());
 }
 
@@ -318,17 +316,17 @@ TEST_CASE("failed run cleans up; old result survives; next run works", "[memory]
 
   compqsim::Options doomed = options;
   doomed.window_host_budget_mb = 1;  // 单组足印 > 1 MiB → w==0 协调拒绝
-  // b=3:块 128B;足印远小于 1MiB —— 加大块:b=14 单块 256KiB,
+  // b=3:块 64B;足印远小于 1MiB —— 加大块:b=15 单块 256KiB,
   // 单组(2 组块)接收+输出 > 1 MiB。
-  doomed.block_qubits = 14;
-  doomed.group_qubits = 15;
-  const compqsim::Circuit wide = mixed_circuit(16);
+  doomed.block_qubits = 15;
+  doomed.group_qubits = 16;
+  const compqsim::Circuit wide = mixed_circuit(17);
   REQUIRE_THROWS_AS(compqsim::simulate(wide, doomed), std::invalid_argument);
 
   // 旧 Result 完好,账本无残留集合(失败运行的 state 已析构)。
-  CHECK(std::abs(survivor.norm() - 1.0) < 1e-9);
+  CHECK(std::abs(survivor.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
   auto third = compqsim::simulate(circuit, options);
-  CHECK(std::abs(third.norm() - 1.0) < 1e-9);
+  CHECK(std::abs(third.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
 }
 
 TEST_CASE("GroupOperation misuse: taking outputs before completion throws",

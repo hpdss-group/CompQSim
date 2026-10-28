@@ -48,26 +48,26 @@ struct DeviceBuf {
   }
 };
 
-std::vector<double> make_data(const std::string& kind, std::size_t n, unsigned seed) {
-  std::vector<double> data(n);
+std::vector<float> make_data(const std::string& kind, std::size_t n, unsigned seed) {
+  std::vector<float> data(n);
   std::mt19937_64 rng(seed);
   if (kind == "ramp") {
     for (std::size_t i = 0; i < n; ++i) {
-      data[i] = static_cast<double>(i) / static_cast<double>(n);
+      data[i] = static_cast<float>(static_cast<double>(i) / static_cast<double>(n));
     }
   } else if (kind == "sine") {
     for (std::size_t i = 0; i < n; ++i) {
-      data[i] = std::sin(static_cast<double>(i) * 0.01);
+      data[i] = static_cast<float>(std::sin(static_cast<double>(i) * 0.01));
     }
   } else if (kind == "random") {
     std::uniform_real_distribution<double> dist(-1.0, 1.0);
-    for (double& v : data) {
-      v = dist(rng);
+    for (float& v : data) {
+      v = static_cast<float>(dist(rng));
     }
   } else if (kind == "small_amp") {
     std::uniform_real_distribution<double> dist(-1e-3, 1e-3);
-    for (double& v : data) {
-      v = dist(rng);
+    for (float& v : data) {
+      v = static_cast<float>(dist(rng));
     }
   } else if (kind == "zeros") {
     // 全零(rate-0)。
@@ -75,18 +75,20 @@ std::vector<double> make_data(const std::string& kind, std::size_t n, unsigned s
   return data;
 }
 
-double host_max_abs(const std::vector<double>& data) {  // 独立于生产扫描器
+double host_max_abs(const std::vector<float>& data) {  // 独立于生产扫描器
   double m = 0.0;
-  for (const double v : data) {
-    m = std::max(m, std::abs(v));
+  for (const float v : data) {
+    m = std::max(m, std::abs(double(v)));
   }
   return m;
 }
 
-bool within_strict_bound(const std::vector<double>& got, const std::vector<double>& want,
+bool within_strict_bound(const std::vector<float>& got, const std::vector<float>& want,
                          double eb) {
   for (std::size_t i = 0; i < want.size(); ++i) {
-    if (std::abs(got[i] - want[i]) > eb * (1.0 + 1e-9)) {
+    // 期望是实际 FP32 输入的精确提升;差值在 FP64 中计算,不增加 FP32 容差。
+    if (!std::isfinite(got[i]) || !std::isfinite(want[i]) ||
+        std::abs(double(got[i]) - double(want[i])) > eb * (1.0 + 1e-9)) {
       return false;
     }
   }
@@ -149,17 +151,17 @@ TEST_CASE("adapter roundtrip holds the strict bound on branch-crossing tuples",
       {1000, 1e-6, "sine"},   {32768, 1e-9, "small_amp"}, {131072, 1e-6, "random"},
   };
   for (const Tuple& t : tuples) {
-    const std::vector<double> data = make_data(t.kind, t.n, 7u + static_cast<unsigned>(t.n));
+    const std::vector<float> data = make_data(t.kind, t.n, 7u + static_cast<unsigned>(t.n));
     REQUIRE(adapter::hipsz_quantization_safe(host_max_abs(data), t.eb));  // 生产守护
     const std::size_t alloc = t.n * 16 + 8192;
-    DeviceBuf ws(t.n * 8), out(alloc);
+    DeviceBuf ws(t.n * sizeof(float)), out(alloc);
     ws.upload(data.data(), stream);
     adapter::HipSZCodecScratch scratch;
     const Encoded enc =
         compress_via_adapter(stream, scratch, ws, out, alloc, t.n, t.eb);
     INFO("n=" << t.n << " eb=" << t.eb << " kind=" << t.kind
               << " cmp=" << enc.cmp_size);
-    std::vector<double> back(t.n);
+    std::vector<float> back(t.n);
     REQUIRE(hipMemsetAsync(ws.p, 0, ws.bytes, stream) == hipSuccess);  // 解码契约
     adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), t.n, enc.cmp_size, t.eb, stream, scratch);
     ws.download(back.data(), stream);
@@ -177,23 +179,23 @@ TEST_CASE("adapter scratch serial reuse is byte-identical to fresh scratch",
   // 陈旧状态跨轮泄漏才会显形。
   const std::size_t n = 65536;
   const double eb = 1e-6;
-  std::vector<double> a = make_data("random", n, 101u);
+  std::vector<float> a = make_data("random", n, 101u);
   for (std::size_t i = 0; i < n / 2; ++i) {
     a[i] = 0.0;  // 左半零(rate-0 组在低位桶)
   }
-  std::vector<double> b = make_data("random", n, 202u);
+  std::vector<float> b = make_data("random", n, 202u);
   for (std::size_t i = n / 2; i < n; ++i) {
     b[i] = 0.0;  // 右半零(rate-0 组在高位桶)
   }
   const std::size_t alloc = n * 16 + 8192;
 
-  auto run = [&](const std::vector<double>& data, adapter::HipSZCodecScratch& scratch,
+  auto run = [&](const std::vector<float>& data, adapter::HipSZCodecScratch& scratch,
                  DeviceBuf& ws, DeviceBuf& out) {
     ws.upload(data.data(), stream);
     return compress_via_adapter(stream, scratch, ws, out, alloc, n, eb);
   };
 
-  DeviceBuf ws_a(n * 8), out_a(alloc), ws_b(n * 8), out_b(alloc);
+  DeviceBuf ws_a(n * sizeof(float)), out_a(alloc), ws_b(n * sizeof(float)), out_b(alloc);
   {  // 基线:各用全新 scratch。
     adapter::HipSZCodecScratch fresh;
     const Encoded a1 = run(a, fresh, ws_a, out_a);
@@ -219,23 +221,23 @@ TEST_CASE("adapter alternates zero and nonzero blocks under one scratch",
 
   const std::size_t n = 4096;
   const double eb = 1e-6;
-  const std::vector<double> nonzero = make_data("random", n, 33u);
-  const std::vector<double> zeros(n, 0.0);
+  const std::vector<float> nonzero = make_data("random", n, 33u);
+  const std::vector<float> zeros(n, 0.0);
   const std::size_t alloc = n * 16 + 8192;
-  DeviceBuf ws(n * 8), out(alloc);
+  DeviceBuf ws(n * sizeof(float)), out(alloc);
   adapter::HipSZCodecScratch scratch;
 
   // A(非零) → Z(全零,rate-0) → A:同一 scratch,解码逐次校验。
   for (int round = 0; round < 3; ++round) {
-    const std::vector<double>& data = (round == 1) ? zeros : nonzero;
+    const std::vector<float>& data = (round == 1) ? zeros : nonzero;
     ws.upload(data.data(), stream);
     const Encoded enc = compress_via_adapter(stream, scratch, ws, out, alloc, n, eb);
-    std::vector<double> back(n);
+    std::vector<float> back(n);
     REQUIRE(hipMemsetAsync(ws.p, 0, ws.bytes, stream) == hipSuccess);
     adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), n, enc.cmp_size, eb, stream, scratch);
     ws.download(back.data(), stream);
     if (round == 1) {
-      CHECK(std::all_of(back.begin(), back.end(), [](double v) { return v == 0.0; }));
+      CHECK(std::all_of(back.begin(), back.end(), [](float v) { return v == 0.0; }));
     } else {
       CHECK(within_strict_bound(back, nonzero, eb));
     }
@@ -252,26 +254,45 @@ TEST_CASE("adapter decompress relies on zeroed output (vendor rate-0 contract)",
 
   const std::size_t n = 1024;
   const double eb = 1e-6;
-  std::vector<double> data = make_data("random", n, 5u);
+  std::vector<float> data = make_data("random", n, 5u);
   for (std::size_t i = 0; i < n / 2; ++i) {
     data[i] = 0.0;  // 零半区产生 rate-0 块
   }
-  std::vector<double> poison(n);
-  for (double& v : poison) {
+  std::vector<float> poison(n);
+  for (float& v : poison) {
     v = 8.0;  // 远超误差界
   }
   const std::size_t alloc = n * 16 + 8192;
-  DeviceBuf ws(n * 8), out(alloc);
+  DeviceBuf ws(n * sizeof(float)), out(alloc);
   ws.upload(data.data(), stream);
   adapter::HipSZCodecScratch scratch;
   const Encoded enc = compress_via_adapter(stream, scratch, ws, out, alloc, n, eb);
   REQUIRE(enc.cmp_size > 0);
 
-  std::vector<double> back(n);
+  std::vector<float> back(n);
   ws.upload(poison.data(), stream);  // 故意不清零
   adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), n, enc.cmp_size, eb, stream, scratch);
   ws.download(back.data(), stream);
   CHECK(!within_strict_bound(back, data, eb));  // 毒化残留 → 界被违反
+}
+
+TEST_CASE("adapter records a downward FP32 bound and rejects unsupported scalar bounds",
+          "[hipsz][contract]") {
+  float effective = -1.0f;
+  REQUIRE(adapter::hipsz_effective_bound(0.1, effective));
+  CHECK(double(effective) <= 0.1);
+  CHECK(double(std::nextafter(effective, std::numeric_limits<float>::infinity())) > 0.1);
+  REQUIRE(adapter::hipsz_effective_bound(0.125, effective));
+  CHECK(effective == 0.125f);
+  for (const double requested : {0.0, -1.0, std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::quiet_NaN(),
+                                double(std::numeric_limits<float>::denorm_min()),
+                                double(std::numeric_limits<float>::max())}) {
+    effective = -1.0f;
+    CHECK(!adapter::hipsz_effective_bound(requested, effective));
+    CHECK(effective == -1.0f);
+    CHECK(!adapter::hipsz_quantization_safe(0.0, requested));
+  }
 }
 
 TEST_CASE("production quantization guard boundaries", "[hipsz][contract]") {
@@ -280,28 +301,31 @@ TEST_CASE("production quantization guard boundaries", "[hipsz][contract]") {
   CHECK(!adapter::hipsz_quantization_safe(1.0, 1e-12));  // 量化值溢出
   CHECK(adapter::hipsz_quantization_safe(2.0, 1e-8));    // 归一化态安全域
   CHECK(adapter::hipsz_quantization_safe(0.0, eb));      // 全零块
-  // 注:不用恰在等值的 (limit-1):max_abs 经 *2eb/(2eb) 往返有 ulp 误差,
-  // 等值点会因舍入落入拒绝侧;取离界一步的值测两侧语义。
-  const double max_true = (limit - 2.0) * 2.0 * eb;
-  const double max_false = (limit + 0.5) * 2.0 * eb;
-  CHECK(adapter::hipsz_quantization_safe(max_true, eb));
-  CHECK(!adapter::hipsz_quantization_safe(max_false, eb));
+  // eb=.5 的倒数精确为 1。2^29 已越过 INT_MAX/4;前一个 float 在域内。
+  const float first_unsafe = 0x1p29f;
+  const float last_safe = std::nextafter(first_unsafe, 0.0f);
+  REQUIRE(double(last_safe) + 1.0 <= limit);
+  REQUIRE(double(first_unsafe) > limit);
+  CHECK(adapter::hipsz_quantization_safe(double(last_safe), 0.5));
+  CHECK(!adapter::hipsz_quantization_safe(double(first_unsafe), 0.5));
+  CHECK(!adapter::hipsz_quantization_safe(std::numeric_limits<double>::infinity(), eb));
+  CHECK(!adapter::hipsz_quantization_safe(std::numeric_limits<double>::quiet_NaN(), eb));
 }
 
 TEST_CASE("maxabs scanner async protocol and values", "[hipsz][contract]") {
   const compqsim::test::HipContext hip_ctx;
   hipStream_t stream = hip_ctx.stream();
 
-  const std::size_t amps = 4096;  // double2 元素
-  std::vector<double> flat(2 * amps);
+  const std::size_t amps = 4096;  // float2 元素
+  std::vector<float> flat(2 * amps);
   std::mt19937_64 rng(64u);
   std::uniform_real_distribution<double> dist(-0.5, 0.5);
-  for (double& v : flat) {
-    v = dist(rng);
+  for (float& v : flat) {
+    v = static_cast<float>(dist(rng));
   }
   flat[2 * 137 + 1] = 0.75;  // 已知最大幅
   flat[2 * 900] = -0.75;
-  DeviceBuf ws(flat.size() * 8);
+  DeviceBuf ws(flat.size() * sizeof(float));
   ws.upload(flat.data(), stream);
 
   adapter::MaxAbsScanner scanner;
@@ -315,8 +339,8 @@ TEST_CASE("maxabs scanner async protocol and values", "[hipsz][contract]") {
   CHECK(got.nonfinite == false);
   CHECK(got.max_abs == 0.75);  // 独立期望(主机侧注入)
 
-  std::vector<double> with_nan = flat;
-  with_nan[2 * 512] = std::nan("");
+  std::vector<float> with_nan = flat;
+  with_nan[2 * 512] = std::numeric_limits<float>::quiet_NaN();
   ws.upload(with_nan.data(), stream);
   scanner.scan_async(ws.p, amps, stream);
   ready = false;
@@ -333,20 +357,20 @@ TEST_CASE("adapter roundtrips interleaved amplitudes per component", "[hipsz][co
 
   const double eb = 1e-6;
   for (const std::size_t amps : {std::size_t{2}, std::size_t{517}, std::size_t{4096}}) {
-    const std::size_t nb = 2 * amps;  // 交错 re/im 的 double 数
-    std::vector<double> interleaved(nb);
+    const std::size_t nb = 2 * amps;  // 交错 re/im 的 float 数
+    std::vector<float> interleaved(nb);
     std::mt19937_64 rng(19u + amps);
     std::uniform_real_distribution<double> dist(-1.0, 1.0);
-    for (double& v : interleaved) {
-      v = dist(rng);
+    for (float& v : interleaved) {
+      v = static_cast<float>(dist(rng));
     }
     REQUIRE(adapter::hipsz_quantization_safe(host_max_abs(interleaved), eb));
     const std::size_t alloc = nb * 16 + 8192;
-    DeviceBuf ws(nb * 8), out(alloc);
+    DeviceBuf ws(nb * sizeof(float)), out(alloc);
     ws.upload(interleaved.data(), stream);
     adapter::HipSZCodecScratch scratch;
     const Encoded enc = compress_via_adapter(stream, scratch, ws, out, alloc, nb, eb);
-    std::vector<double> back(nb);
+    std::vector<float> back(nb);
     REQUIRE(hipMemsetAsync(ws.p, 0, ws.bytes, stream) == hipSuccess);
     adapter::hipsz_decompress(ws.p, static_cast<const unsigned char*>(out.p), nb, enc.cmp_size, eb, stream, scratch);
     ws.download(back.data(), stream);

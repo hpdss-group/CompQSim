@@ -28,35 +28,36 @@ namespace compqsim {
 
 // 固定大小 POD：门类型、作用位（CX/CZ: q0=control, q1=target；SWAP: q0=a,
 // q1=b；单比特门只用 q0）与预计算系数。coeff 布局由下方具名访问器唯一定义，
-// CPU/HIP 两端禁止裸下标解释。
+// CPU/HIP 两端禁止裸下标解释。参数预计算保留 double，写入 coeff 时
+// 舍入为 FP32；设备门系数与门算术均为 float。
 struct PreparedGate {
   GateType type = GateType::I;
   std::uint32_t q0 = 0;
   std::uint32_t q1 = 0;
   std::uint64_t mask0 = 0;  // 1 << q0
   std::uint64_t mask1 = 0;  // 1 << q1（单比特门保持 0）
-  double coeff[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  float coeff[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 };
 
 // U3 通用 2x2 复矩阵（re/im 交错：coeff[2*(2*r+c)] 为实部、+1 为虚部）。
-inline double coeff_matrix_re(const PreparedGate& g, unsigned r, unsigned c) {
+inline float coeff_matrix_re(const PreparedGate& g, unsigned r, unsigned c) {
   return g.coeff[2 * (2 * r + c)];
 }
-inline double coeff_matrix_im(const PreparedGate& g, unsigned r, unsigned c) {
+inline float coeff_matrix_im(const PreparedGate& g, unsigned r, unsigned c) {
   return g.coeff[2 * (2 * r + c) + 1];
 }
 // H/RX/RY 半角系数：half_c = cos(θ/2)，half_s = sin(θ/2)（H 固定 half_c = 1/√2，
 // half_s 未用为 0）。
-inline double coeff_half_c(const PreparedGate& g) { return g.coeff[0]; }
-inline double coeff_half_s(const PreparedGate& g) { return g.coeff[1]; }
+inline float coeff_half_c(const PreparedGate& g) { return g.coeff[0]; }
+inline float coeff_half_s(const PreparedGate& g) { return g.coeff[1]; }
 // 相位族（Z/S/SDG/T/TDG/P）乘性因子，作用于目标位为 1 的振幅。
-inline double coeff_phase_re(const PreparedGate& g) { return g.coeff[0]; }
-inline double coeff_phase_im(const PreparedGate& g) { return g.coeff[1]; }
+inline float coeff_phase_re(const PreparedGate& g) { return g.coeff[0]; }
+inline float coeff_phase_im(const PreparedGate& g) { return g.coeff[1]; }
 // RZ 两分支因子：bit=0 乘 lo，bit=1 乘 hi。
-inline double coeff_phase_lo_re(const PreparedGate& g) { return g.coeff[0]; }
-inline double coeff_phase_lo_im(const PreparedGate& g) { return g.coeff[1]; }
-inline double coeff_phase_hi_re(const PreparedGate& g) { return g.coeff[2]; }
-inline double coeff_phase_hi_im(const PreparedGate& g) { return g.coeff[3]; }
+inline float coeff_phase_lo_re(const PreparedGate& g) { return g.coeff[0]; }
+inline float coeff_phase_lo_im(const PreparedGate& g) { return g.coeff[1]; }
+inline float coeff_phase_hi_re(const PreparedGate& g) { return g.coeff[2]; }
+inline float coeff_phase_hi_im(const PreparedGate& g) { return g.coeff[3]; }
 
 // Host 预计算：每个 op 先经 frontend::check_gate_op（枚举/arity/参数/位号/
 // 双位互异的唯一规则来源），再预计算掩码与系数；I 门剔除。
@@ -66,7 +67,7 @@ std::vector<PreparedGate> prepare_gates(const std::vector<GateOp>& gates,
 
 // apply 前置校验（HIP 执行入口在提交任何 kernel 之前整体调用）。
 // count == 0 直接返回；否则要求 amps/gates 非空、dim 为 2 的幂且
-// dim * sizeof(double2) 不溢出，并逐门校验（仅该门使用的字段）：
+// dim * sizeof(float2) 不溢出，并逐门校验（仅该门使用的字段）：
 // q < 64、mask == (1 << q)、mask < dim，双位门另验 q0 != q1；含 I 判非法。
 // 违例抛 std::invalid_argument。
 void check_apply_args(const void* amps, std::size_t dim, const PreparedGate* gates,

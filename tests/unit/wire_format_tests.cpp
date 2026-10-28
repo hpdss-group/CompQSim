@@ -1,4 +1,4 @@
-// 线格式 v1 契约测试(HIP/MPI-free):注册表、信封大小、往返保真、
+// 线格式 v2 契约测试(HIP/MPI-free):注册表、信封大小、往返保真、
 // 上界公式、畸形拒绝、打包阈值(K/B 与单大块独立成包)。
 #include <catch2/catch_test_macros.hpp>
 
@@ -20,7 +20,7 @@ namespace {
 cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
   cf::BlockMeta meta;
   meta.codec = cf::kCodecRaw;
-  meta.amplitude_count = len / 16;
+  meta.amplitude_count = len / 8;
   meta.payload_len = len;
   return mem::make_block(id, meta, fill, len);
 }
@@ -73,17 +73,17 @@ TEST_CASE("envelope sizes follow the codec parameter layout", "[wire]") {
 }
 
 TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]") {
-  // raw:13 + 19 + 2^4×16 = 13+19+256 = 288。
-  CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 19 + 256);
+  // raw:13 + 19 + 2^4×8 = 13+19+128 = 160。
+  CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 19 + 128);
   // hipSZ 编码上界经 codec 模块 API 取得(公式钉板由 state_tests 权威
   // 承载);wire 层只手推自身公式:封套 13+29 与 raw 回退 max。
   CHECK(comm::single_block_upper_bound("hipsz", 1) ==
         13 + 29 + cf::max_encoded_bytes("hipsz", 1));
-  // b=16 时 raw(1 MiB)大于 hipSZ 上界 → 上界取 raw(回退路径)。
+  // b=16 时 raw(512 KiB)小于 hipSZ 上界 → 上界取 hipSZ。
   CHECK(comm::single_block_upper_bound("hipsz", 16) ==
-        13 + 29 + (std::uint64_t{1} << 20));
+        13 + 29 + cf::max_encoded_bytes("hipsz", 16));
   // 消息上界 = max(B, 单块包上界)。
-  CHECK(comm::message_upper_bound(100, "raw", 4) == 288);
+  CHECK(comm::message_upper_bound(100, "raw", 4) == 160);
   CHECK(comm::message_upper_bound(4096, "raw", 4) == 4096);
 }
 
@@ -132,18 +132,30 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
   CHECK_THROWS_AS(comm::decode_message(bytes.data(), 5), std::runtime_error);
   CHECK_THROWS_AS(comm::decode_message(nullptr, 0), std::runtime_error);
 
+  // FP64 v1 消息/载荷在 Debug 与 Release 均拒绝，不能误读为 FP32。
+  std::vector<std::byte> old_wire = bytes;
+  old_wire[4] = std::byte{1};
+  old_wire[5] = std::byte{0};
+  CHECK_THROWS_AS(comm::decode_message(old_wire.data(), old_wire.size()),
+                  std::runtime_error);
+  std::vector<std::byte> old_block = bytes;
+  old_block[22] = std::byte{1};  // message 13 + id 8 + codec 1
+  old_block[23] = std::byte{0};
+  CHECK_THROWS_AS(comm::decode_message(old_block.data(), old_block.size()),
+                  std::runtime_error);
+
+  // 不支持的未来版本同样在两种构建中拒绝。
+  std::vector<std::byte> bad_version = bytes;
+  bad_version[4] = std::byte{0x63};
+  CHECK_THROWS_AS(comm::decode_message(bad_version.data(), bad_version.size()),
+                  std::runtime_error);
+
 #if COMPQSIM_CONTRACT_CHECKS
-  // 以下五项为契约检查:正式解码信任内部消息,不验证。
+  // 以下四项为契约检查:正式解码信任内部消息,不验证。
   // 坏 magic。
   std::vector<std::byte> bad_magic = bytes;
   bad_magic[0] = std::byte{0x00};
   CHECK_THROWS_AS(comm::decode_message(bad_magic.data(), bad_magic.size()),
-                  std::runtime_error);
-
-  // 不支持的版本。
-  std::vector<std::byte> bad_version = bytes;
-  bad_version[4] = std::byte{0x63};
-  CHECK_THROWS_AS(comm::decode_message(bad_version.data(), bad_version.size()),
                   std::runtime_error);
 
   // 未知消息类型。

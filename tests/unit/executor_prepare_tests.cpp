@@ -94,36 +94,36 @@ TEST_CASE("prepared coefficients match gate formulas", "[executor][prepare]") {
   REQUIRE(u3.size() == 1);
   const double c = std::cos(theta / 2.0);
   const double s = std::sin(theta / 2.0);
-  CHECK(compqsim::coeff_matrix_re(u3[0], 0, 0) == c);
+  CHECK(compqsim::coeff_matrix_re(u3[0], 0, 0) == static_cast<float>(c));
   CHECK(compqsim::coeff_matrix_im(u3[0], 0, 0) == 0.0);
-  CHECK(compqsim::coeff_matrix_re(u3[0], 0, 1) == (-std::polar(1.0, lambda) * s).real());
-  CHECK(compqsim::coeff_matrix_im(u3[0], 0, 1) == (-std::polar(1.0, lambda) * s).imag());
-  CHECK(compqsim::coeff_matrix_re(u3[0], 1, 0) == (std::polar(1.0, phi) * s).real());
-  CHECK(compqsim::coeff_matrix_im(u3[0], 1, 0) == (std::polar(1.0, phi) * s).imag());
-  CHECK(compqsim::coeff_matrix_re(u3[0], 1, 1) == (std::polar(1.0, phi + lambda) * c).real());
-  CHECK(compqsim::coeff_matrix_im(u3[0], 1, 1) == (std::polar(1.0, phi + lambda) * c).imag());
+  CHECK(compqsim::coeff_matrix_re(u3[0], 0, 1) == static_cast<float>((-std::polar(1.0, lambda) * s).real()));
+  CHECK(compqsim::coeff_matrix_im(u3[0], 0, 1) == static_cast<float>((-std::polar(1.0, lambda) * s).imag()));
+  CHECK(compqsim::coeff_matrix_re(u3[0], 1, 0) == static_cast<float>((std::polar(1.0, phi) * s).real()));
+  CHECK(compqsim::coeff_matrix_im(u3[0], 1, 0) == static_cast<float>((std::polar(1.0, phi) * s).imag()));
+  CHECK(compqsim::coeff_matrix_re(u3[0], 1, 1) == static_cast<float>((std::polar(1.0, phi + lambda) * c).real()));
+  CHECK(compqsim::coeff_matrix_im(u3[0], 1, 1) == static_cast<float>((std::polar(1.0, phi + lambda) * c).imag()));
 
   // H：half_c 固定 1/√2，half_s 未用为 0。
   const std::vector<PreparedGate> h = one(GateType::H, 1, {0});
-  CHECK(compqsim::coeff_half_c(h[0]) == 1.0 / std::sqrt(2.0));
+  CHECK(compqsim::coeff_half_c(h[0]) == static_cast<float>(1.0 / std::sqrt(2.0)));
   CHECK(compqsim::coeff_half_s(h[0]) == 0.0);
 
   // RX/RY：半角三角。
   const std::vector<PreparedGate> rx = one(GateType::RX, 1, {0}, {0.9});
-  CHECK(compqsim::coeff_half_c(rx[0]) == std::cos(0.9 / 2.0));
-  CHECK(compqsim::coeff_half_s(rx[0]) == std::sin(0.9 / 2.0));
+  CHECK(compqsim::coeff_half_c(rx[0]) == static_cast<float>(std::cos(0.9 / 2.0)));
+  CHECK(compqsim::coeff_half_s(rx[0]) == static_cast<float>(std::sin(0.9 / 2.0)));
   const std::vector<PreparedGate> ry = one(GateType::RY, 1, {0}, {-2.7});
-  CHECK(compqsim::coeff_half_c(ry[0]) == std::cos(-2.7 / 2.0));
-  CHECK(compqsim::coeff_half_s(ry[0]) == std::sin(-2.7 / 2.0));
+  CHECK(compqsim::coeff_half_c(ry[0]) == static_cast<float>(std::cos(-2.7 / 2.0)));
+  CHECK(compqsim::coeff_half_s(ry[0]) == static_cast<float>(std::sin(-2.7 / 2.0)));
 
   // RZ：两分支 e^{∓iθ/2}。
   const std::vector<PreparedGate> rz = one(GateType::RZ, 1, {0}, {1.1});
   const C lo = std::polar(1.0, -1.1 / 2.0);
   const C hi = std::polar(1.0, 1.1 / 2.0);
-  CHECK(compqsim::coeff_phase_lo_re(rz[0]) == lo.real());
-  CHECK(compqsim::coeff_phase_lo_im(rz[0]) == lo.imag());
-  CHECK(compqsim::coeff_phase_hi_re(rz[0]) == hi.real());
-  CHECK(compqsim::coeff_phase_hi_im(rz[0]) == hi.imag());
+  CHECK(compqsim::coeff_phase_lo_re(rz[0]) == static_cast<float>(lo.real()));
+  CHECK(compqsim::coeff_phase_lo_im(rz[0]) == static_cast<float>(lo.imag()));
+  CHECK(compqsim::coeff_phase_hi_re(rz[0]) == static_cast<float>(hi.real()));
+  CHECK(compqsim::coeff_phase_hi_im(rz[0]) == static_cast<float>(hi.imag()));
 
   // 相位族。
   const std::vector<PreparedGate> z = one(GateType::Z, 1, {0});
@@ -136,14 +136,14 @@ TEST_CASE("prepared coefficients match gate formulas", "[executor][prepare]") {
   CHECK(compqsim::coeff_phase_re(sdg[0]) == 0.0);
   CHECK(compqsim::coeff_phase_im(sdg[0]) == -1.0);
   const std::vector<PreparedGate> t = one(GateType::T, 1, {0});
-  CHECK(compqsim::coeff_phase_re(t[0]) == std::polar(1.0, kPi / 4).real());
-  CHECK(compqsim::coeff_phase_im(t[0]) == std::polar(1.0, kPi / 4).imag());
+  CHECK(compqsim::coeff_phase_re(t[0]) == static_cast<float>(std::polar(1.0, kPi / 4).real()));
+  CHECK(compqsim::coeff_phase_im(t[0]) == static_cast<float>(std::polar(1.0, kPi / 4).imag()));
   const std::vector<PreparedGate> tdg = one(GateType::TDG, 1, {0});
-  CHECK(compqsim::coeff_phase_re(tdg[0]) == std::polar(1.0, -kPi / 4).real());
-  CHECK(compqsim::coeff_phase_im(tdg[0]) == std::polar(1.0, -kPi / 4).imag());
+  CHECK(compqsim::coeff_phase_re(tdg[0]) == static_cast<float>(std::polar(1.0, -kPi / 4).real()));
+  CHECK(compqsim::coeff_phase_im(tdg[0]) == static_cast<float>(std::polar(1.0, -kPi / 4).imag()));
   const std::vector<PreparedGate> p = one(GateType::P, 1, {0}, {0.6});
-  CHECK(compqsim::coeff_phase_re(p[0]) == std::polar(1.0, 0.6).real());
-  CHECK(compqsim::coeff_phase_im(p[0]) == std::polar(1.0, 0.6).imag());
+  CHECK(compqsim::coeff_phase_re(p[0]) == static_cast<float>(std::polar(1.0, 0.6).real()));
+  CHECK(compqsim::coeff_phase_im(p[0]) == static_cast<float>(std::polar(1.0, 0.6).imag()));
 
   // 置换类：全部系数为 0。
   for (const GateType type :
@@ -172,7 +172,7 @@ TEST_CASE("check_apply_args validates dim and pointers", "[executor][apply]") {
   CHECK_THROWS_AS(check_apply_args(amps, 0, h.data(), h.size()), std::invalid_argument);
   CHECK_THROWS_AS(check_apply_args(amps, 6, h.data(), h.size()), std::invalid_argument);
   CHECK_THROWS_AS(check_apply_args(amps, 12, h.data(), h.size()), std::invalid_argument);
-  // 字节数溢出（dim * 16 > size_t 上限）。
+  // 字节数溢出（dim * 8 > size_t 上限）。
   CHECK_THROWS_AS(check_apply_args(amps, std::size_t{1} << 63, h.data(), h.size()),
                   std::invalid_argument);
 }

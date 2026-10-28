@@ -37,6 +37,7 @@
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
 #include "support/reference_sim.hpp"
+#include "support/fp32_tolerance.hpp"
 
 extern "C" {
 void compqsim_probe_begin(const char* name);
@@ -170,6 +171,7 @@ int main(int argc, char** argv) {
   const bool assert_mode = argc > 1 && std::strcmp(argv[1], "assert") == 0;
 
   const Circuit circuit = layered_circuit();
+  const auto tolerance = compqsim::test::fp32_tolerance(circuit.ops.size());
   Options options0 = base_options();  // budget==0(不限)
   Options options1m = base_options();
   options1m.window_host_budget_mb = 1;  // 充足预算:整候选窗口可容纳(本电路足印 << 1MiB)
@@ -211,7 +213,7 @@ int main(int argc, char** argv) {
     ok = report("simulate-budget1m", snapshot(), want, assert_mode) && ok;
     // 数值自检(区间外):缩窗不变性。
     const C a = r1.amplitude(3);
-    ok = (std::abs(a - reference[3]) < 1e-9) && ok;
+    ok = (std::abs(a - reference[3]) <= tolerance.atol + tolerance.rtol * std::abs(reference[3])) && ok;
   }
 
   // ③ 冷单块 amplitude(首个查询,缓存空):owner 求和实/虚 = 2 次。
@@ -222,7 +224,7 @@ int main(int argc, char** argv) {
     compqsim_probe_end();
     const unsigned long long want[5] = {0, 0, 0, 0, 2};
     ok = report("cold-amplitude", snapshot(), want, assert_mode) && ok;
-    ok = (std::abs(cold - reference[3]) < 1e-9) && ok;
+    ok = (std::abs(cold - reference[3]) <= tolerance.atol + tolerance.rtol * std::abs(reference[3])) && ok;
   }
 
   // ④ 同块热查询:缓存命中,零集体。
@@ -242,7 +244,7 @@ int main(int argc, char** argv) {
     compqsim_probe_end();
     const unsigned long long want[5] = {1, 0, 0, 0, 0};
     ok = report("norm", snapshot(), want, assert_mode) && ok;
-    ok = (std::abs(nrm - 1.0) < 1e-9) && ok;
+    ok = (std::abs(nrm - 1.0) <= tolerance.l2) && ok;
   }
 
   // ⑥ stats():纯本地读取,零集体。

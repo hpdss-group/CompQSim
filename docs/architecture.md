@@ -8,7 +8,9 @@ CompQSim 以**压缩态为系统主体**：
 - 稠密振幅只在设备侧**工作集内临时物化**；
 - 跨 rank 与跨节点**只传输编码载荷**。
 
-执行模型为**一卡一 MPI rank 的 SPMD 分布式**：单进程直跑即 singleton，与多 rank 走同一执行路径。构建制度为两固定 HIP 构建——Debug = 契约检查 + 宿主净化器，Release = 正式路径；诊断通信与纯统计不进入 Release 执行路径。
+执行模型为**一卡一 MPI rank 的 SPMD 分布式**：单进程直跑即 singleton，与多 rank 走同一执行路径。构建制度为两固定 HIP 构建——Debug = 契约检查 + 宿主净化器，Release = 正式路径；Release 默认关闭契约诊断和可选 profiling，压缩质量验收及其必要通信在两构建中均执行。
+
+生产状态、工作集和门运算采用 FP32 AoS（8 字节/复振幅），公开角度/查询结果与质量归约采用 FP64；SoA 尚未启用。
 
 ## 执行流水线
 
@@ -22,7 +24,7 @@ ExecutionPlan(StageOp 有序模板,计划拥有局部化数据)
    │    会话检查 → 设备绑定(一次性解析 -1=auto)
    │    → [契约]节点内物理唯一性 → [契约]指纹校验 → context 创建
    │    → run_id 分配(前置守卫后;存储集合身份)→ 初始化 → 窗口执行
-   │    → [统计]打包归约缓存
+   │    → codec/阶段质量归约缓存 + [profiling]扩展统计归约
    ▼
 CompressedState(本地持有集合门面;块表唯一存在于 MemoryManager
    │    的存储集合,按 run_id 划分;无固定 Owner —— 当前分布 =
@@ -36,7 +38,7 @@ CompressedState(本地持有集合门面;块表唯一存在于 MemoryManager
    │    → 下一窗口预取(三分支:提交/暂缓/静止点协调拒绝 —— 安全点)
    ▼
 SimulationResult(拥有本 rank 持有集合 + 最终分布描述;查询为文档化
-  集体调用,振幅取回 root=当前持有者;[契约]digest 校验;[统计]归约
+  集体调用,振幅取回 root=当前持有者;[契约]digest 校验;运行统计归约
   缓存,stats() 恒纯本地)
 ```
 
@@ -46,6 +48,8 @@ simulate() 与查询的失败边界（两构建一致）：
 
 - **守卫 / 已协调配置类失败**（`UniformConfigError` 封闭站点：设备解析、规划配置、准入 w==0）→ 普通返回（CLI 退出码 0/1/2 契约）；
 - **其余执行类失败**（可能单 rank 的分配 / HIP / MPI / 协议错误）→ 本 rank 诊断 + `MPI_Abort(42)`，不承诺回滚与错误调用可检测。
+
+RMS/basic H 的候选质量拒绝属于正常压缩控制：保持阶段输入、丢弃独立候选后重试，全部 rank 接受后才共同提交；精确回退仍不满足验收时属于执行失败。
 
 ## 模块与职责
 
@@ -58,10 +62,10 @@ simulate() 与查询的失败边界（两构建一致）：
 | `src/state/` | 逻辑块身份与本地持有集合门面 | CompressedState（publish/retract/for_each_held;初始轮转分布仅用于初始化枚举）、BlockPlacement（初始分布） |
 | `src/compression/` | 编码格式与元数据 | BlockMeta+Codec 私有参数变体、容量上界公式、CompressedBlock（move-only 载荷租约持有者） |
 | `src/memory/` | 本地编码存储唯一权威 | MemoryManager（Host/Device 池、按 run_id 存储集合=唯一块表、容量预约、降级/回收、四口径核算）、DeviceAllocator 接口（HIP 实现在 backend/hip） |
-| `src/communication/` | 通信层（MPI 头唯一所在） | wire_format v1、BlockExchange 契约、MpiBlockExchange（描述协商→就绪确认→Irecv/Isend/Waitall；R=1 fast path）、LoopbackNetwork（测试回环）、mpi_session |
+| `src/communication/` | 通信层（MPI 头唯一所在） | wire_format v2（FP32/布局标记）、BlockExchange 契约、MpiBlockExchange（描述协商→就绪确认→Irecv/Isend/Waitall；R=1 fast path）、LoopbackNetwork（测试回环）、mpi_session |
 | `src/runtime/` | 生命周期与执行组织 | distributed simulate 装配、分片初始化、prepare_stage/submit_gate_template、GroupOperation（推进式组执行）、window_driver（有界窗口 + 一窗口预取）、StageDistribution（紧凑分布描述）、plan_digest、device_binding、window_admission、分布式结果 |
 | `src/backend/` | 数值计算与设备能力 | prepare_gates、ExecutionContext 契约（链接期工厂）、设备计数/物理标识、backend_info |
-| `src/backend/hip/` | HIP 实现 | apply_gates（11 kernel）、ExecutionContext（预算/staging/计时）、scale_working_set、max-abs 归约、hipSZ 适配器 |
+| `src/backend/hip/` | HIP 实现 | FP32 apply_gates（11 kernel）、ExecutionContext（预算/staging/计时）、scale_working_set、FP64 质量归约、PlanarCodec（hipSZ/hipPFPL 四算法与 Raw） |
 
 ## 依赖方向
 
@@ -74,17 +78,18 @@ simulate() 与查询的失败边界（两构建一致）：
 ## 关键类型
 
 - `StageOp` = 一原始门一模板：orig_index + select_bits（≤2 Outer 位）+ effects[4]（Skip/Gate/Scale）；"≤2 select / 4 槽"是当前 17 门的内部表示限制，非永久契约。
-- `BlockMeta`（公共）+ `CodecParams`（Raw/HipSZ 私有参数变体）随块持久，解码仅凭块自身元数据；线格式经 codec u8 注册表显式序列化。
-- `RunStats`：计数（raw/hipsz/回退分开）、字节、共存峰值、逐轮约定 eb、三时间（墙钟 / Host / 设备；压缩器内部同步，局部耗时不可相加）+ `performance_collected` 可用性标记。池统计（有效载荷/实际分配/池空闲保留/设备驻留/降级次数/预取推进计数）在驱动尾采集。仅统计构建（`COMPQSIM_ENABLE_PROFILING`）采集，并在 simulate 集合区打包为 3 次归约缓存；未采集时不以全零冒充。逐轮 eb 与统计开关无关，恒记录。
+- `BlockMeta`（公共）和持久 `CodecParams`（`RawParams` / `ZeroParams` / `PlanarParams`）随块保存，包含 v2、FP32、布局及平面长度/误差界，解码仅凭块自身元数据；线格式经 codec u8 注册表显式序列化。`HipSZParams` 仅保留为旧请求兼容入口，当前适配器不读取旧 AoS hipSZ 持久载荷，v1 被拒绝。
+- `RunStats` 分两种采集口径：codec 原生调用/保留平面/ABS 拒绝、编解码与验收计时、逐轮 eb，以及 RMS/H 的 `compression_trials` 在所有构建中记录；试验记录区分候选接受/拒绝、序列化字节和压缩证书，拒绝尝试的工作量不被隐去。有损作业尾部对 codec 计数求和、计时取 rank 最大值，阶段事务另有质量归约和共同决策；这些不受 profiling 开关控制。
+- 扩展 profiling 才采集执行计数、传输字节、池占用/峰值和墙钟/Host/设备时间，并在 simulate 集合区另打包为 3 次归约。`performance_collected` 标记这部分的可用性，关闭时不能把零值当测量结果，也不能据此认定恒采集的 codec/事务统计无效。压缩器包含同步与嵌套计时，各局部耗时不可简单相加。
 - **预算口径**：`device_memory_budget_mb` = 会话内该设备总占用上界（工作集+scratch+持久池+预约+查询设备资源;0=占用+max(0,空闲−安全余量),增量判定;空闲保留只有与租出同一选槽规则兼容的槽才可满足需求——设备层受限 best-fit,可复用容量 ∈ [需求, 2×需求] 的空闲槽、超出转物理分配;不兼容空闲在准入时先回收）;自动预算的空闲读数按 1s 窗口缓存,窗口内以池自身物理净增校正,外部登记变化即失效重采样。设备物理申请的 OOM(容量类)走恢复:刷新实际状态→回收该设备空闲→重新准入→最多重试一次,仍失败降级 Host;普通错误原样上抛。`host_memory_budget_mb` = 本 rank Host 层占用(持久+池保留+staging+查询缓存,超限先回收空闲);`window_host_budget_mb` = 单窗口瞬态(发送/接收/输出暂存)。执行与查询经同一账本。
 
 ## 数值验收分级
 
-1. **字节精确**：Raw / 搬运 / 拆分拼接、R=1 冻结基线、np 无关性；hipSZ 确定性已证，字节级附加检查启用。
-2. **预定容差 + 范数 + 相位**：不同 b/g、kernel 分派、D4 优化。
-3. **独立误差预算**（hipSZ）：Σ ε_r√(2N) + 1e-10。
+1. **字节精确**：当前 FP32 Raw 搬运、零误差编解码和拆分/拼接，包括 signed zero；有损 codec 的字节稳定性按实际用例单独检查。旧 FP64/v1 冻结摘要不适用于新格式，本轮未运行旧 digest 验收。
+2. **FP32 门数值**：对独立 FP64 解释器/MQT 金值按预设 FP32 舍入容差检查振幅、范数与相位，覆盖门 kernel、不同 b/g 和真实分布式执行。
+3. **压缩误差**：五种有损 codec 先真实解码验收逐分量 ABS；RMS 验收逐阶段相对 L2，basic H 验收累计压缩证书，且另对最终独立 FP64 参考测 H。FP32 门舍入不包含在压缩证书中。
 
-独立数值来源 = CPU 独立解释器 + MQT 金值；稠密 HIP 为差分对照。真实多卡覆盖：group_count ≥ R 用例 + 全局执行组数与计划精确一致。判据一次性固定，失败后不调整。
+独立数值来源 = CPU 独立 FP64 解释器 + MQT 金值；稠密 HIP 为差分对照。算法覆盖同时要求实际 native 调用和最终保留的 native 平面，不能以全 Raw 回退代替通过。具体设备/rank/场景和原生边界以 [FP32 与 hipPFPL 接入记录](integration/fp32-hippfpl.md)为准；本轮单节点最多四 rank，不能外推为八 rank 或多节点已验收。
 
 ## 扩展点
 

@@ -3,7 +3,9 @@
 ## 环境要求
 
 - **两固定构建均为 HIP 构建**：Hygon DTK（本机验证基于 26.04 / HIP 6.3.26113 / Clang 17）+ OpenMPI（本机 5.0.3）。CMake ≥ 3.25、Ninja、GCC ≥ 11（C++17，主机编译器）。
-- 无 DTK 环境只能做源码级检查（`scripts/check_deps.sh`）；CPU 专用 preset 已随两固定构建制度取消，MPI=OFF stub 路径无常驻构建覆盖（外部消费者面，需要时临时配置验证）。
+- 无 DTK 环境可做纯 C++ core 构建与依赖守卫检查（`scripts/check_deps.sh`），不能执行生产模拟。CPU 专用 preset 已随两固定构建制度取消，MPI=OFF stub 路径无常驻构建覆盖（外部消费者面，需要时临时配置验证）。
+
+当前生产状态与门运算为 FP32 AoS，公开角度/结果、质量归约及独立参考为 FP64。工作集占用 `8 × 2^group_qubits` 字节，SoA 尚未接入。完整压缩配置与本轮验证状态见 [FP32 与 hipPFPL 接入说明](integration/fp32-hippfpl.md)。
 
 ## 依赖获取
 
@@ -13,24 +15,37 @@
 
 ```bash
 cmake --preset dtk-hip-release -DCOMPQSIM_CATCH2_SOURCE=/path/to/Catch2-v3.5.2
-# 或改用其他已发布 tag
-cmake --preset dtk-hip-release -DCOMPQSIM_CATCH2_TAG=<tag>
 ```
+
+本轮验收使用 v3.5.2 对应提交 `05e10dfccc28c7f973727c54f850237d07d5e10f`，本地目录为 `third-party/Catch2`。改变依赖版本需要重新验证。
 
 ### hipSZ（vendored，不入库）
 
-`COMPQSIM_WITH_HIPSZ=ON` 时默认查找 vendored 安装 `third-party/hipSZ/install`，可用 `-DHIPSZ_ROOT=` 指向其它安装；不做目录探测自动开启。首次使用需获取并构建（上游：<https://gitee.com/li-zixuan01/hipSZ.git>，BSD-3-Clause）：
+`COMPQSIM_WITH_HIPSZ=ON` 时默认查找 vendored 安装 `third-party/hipSZ/install`，可用 `-DHIPSZ_ROOT=` 指向其它安装；不做目录探测自动开启。本轮固定提交为 `edaa03ffb5f8bfaea8190ea84d8c359ae0a8c1de`（上游：<https://gitee.com/li-zixuan01/hipSZ.git>，BSD-3-Clause）。以下获取步骤用于尚不存在的依赖目录：
 
 ```bash
 git clone https://gitee.com/li-zixuan01/hipSZ.git third-party/hipSZ
+git -C third-party/hipSZ checkout --detach edaa03ffb5f8bfaea8190ea84d8c359ae0a8c1de
+source /opt/dtk-26.04/env.sh
 cmake -S third-party/hipSZ -B third-party/hipSZ/build \
       -DCMAKE_HIP_COMPILER=/opt/dtk-26.04/llvm/bin/clang++ \
       -DCMAKE_HIP_ARCHITECTURES=gfx936 \
+      -DHIPSZ_HIP_ARCHITECTURES=gfx936 \
       -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_INCLUDEDIR=include \
+      -DhipSZ_BUILD_EXAMPLES=OFF \
       -DCMAKE_INSTALL_PREFIX="$PWD/third-party/hipSZ/install"
 cmake --build third-party/hipSZ/build -j
 cmake --install third-party/hipSZ/build
 ```
+
+`HIPSZ_HIP_ARCHITECTURES` 是厂商项目自身的架构选项，必须与 `CMAKE_HIP_ARCHITECTURES` 一起设置；仅设置后者可能仍编译厂商默认架构。CompQSim 直接调用其 FP32 plain kernel，并在适配层完成真实解码误差验收。
+
+### hipPFPL（固定的只读源码依赖）
+
+启用 `COMPQSIM_WITH_HIPPFPL=ON` 并显式指定 `COMPQSIM_HIPPFPL_SOURCE_DIR`。当前验收目录是 `/workspace/hipPFPL-dcu`，必须保持在提交 `207fc1b30f973162fddc18ccfc54a8ded9a2c9de`。`cmake/hippfpl.cmake` 检查 HEAD 和 `include/`、`src/`、`codecs/`、`makefile` 下的源码状态；文档变更可保留。
+
+依赖由 CompQSim 的 CMake 在自己的构建树内编译，不运行依赖的 makefile、不采用预编译 archive，也不向依赖目录写构建产物。四种运行时算法为 `pfpl`、`pfpl_raw`、`pfpl_xor`、`pcodec`；当前不提供额外 profile 开关。原生 TU 保留固定实现所需的编译参数，host OpenMP runtime 通过目标依赖链接。
 
 ## 构建配置
 
@@ -41,8 +56,10 @@ cmake --install third-party/hipSZ/build
 | `COMPQSIM_BUILD_HIP` | OFF | HIP 后端（生产执行路径唯一） |
 | `COMPQSIM_WITH_MPI` | OFF | 分布式执行层 `compqsim_dist`（`simulate()` 唯一实现）与 MPI 测试 |
 | `COMPQSIM_WITH_HIPSZ` | OFF | hipSZ 压缩适配 |
+| `COMPQSIM_WITH_HIPPFPL` | OFF | 固定 hipPFPL 四算法适配 |
+| `COMPQSIM_HIPPFPL_SOURCE_DIR` | 空 | 启用 hipPFPL 时必须指定的固定源码目录 |
 | `COMPQSIM_ENABLE_CONTRACT_CHECKS` | = Debug 构建类型 | 内部 SPMD 契约检查（digest / 交换协同失败 / wire 故障注入） |
-| `COMPQSIM_ENABLE_PROFILING` | OFF | 运行统计采集 |
+| `COMPQSIM_ENABLE_PROFILING` | OFF | 扩展运行/内存统计；压缩尝试质量与 codec 计时始终采集 |
 | `COMPQSIM_WITH_TESTS` | ON | 测试 |
 | `COMPQSIM_WITH_EXAMPLES` | ON | 示例 |
 
@@ -55,7 +72,7 @@ cmake --install third-party/hipSZ/build
 | HIP Debug | `dtk-hip-debug` | 开发、排障、故障注入 | ON（随 Debug） | 宿主 ASan/UBSan（`.hip` TU 保持 `-O0 -g`） |
 | HIP Release | `dtk-hip-release` | 正式运行、性能验收 | OFF | 无 |
 
-两构建均 `COMPQSIM_WITH_MPI=ON`、`COMPQSIM_WITH_HIPSZ=ON`（raw / hipSZ 为运行时选择，同一二进制双 codec 验收）。需要统计时给 Release **临时**叠加统计开关重建到独立目录（验收脚本自动完成并清理，不原地翻转固定构建目录）：
+本轮完整两构建均启用 `COMPQSIM_WITH_MPI=ON`、`COMPQSIM_WITH_HIPSZ=ON`、`COMPQSIM_WITH_HIPPFPL=ON`，同一二进制可运行六种 codec。默认 `pfpl_raw` 需要 hipPFPL；没有编入对应依赖时必须显式选择可用的 codec，不会静默改为 Raw。需要扩展统计时给 Release **临时**叠加统计开关重建到独立目录（不原地翻转固定构建目录）：
 
 ```bash
 cmake --preset dtk-hip-release -B build/tmp-profiling -DCOMPQSIM_ENABLE_PROFILING=ON
@@ -73,7 +90,7 @@ cmake --build build/tmp-profiling -j
   "configurePresets": [
     {
       "name": "dtk-hip-debug",
-      "displayName": "DTK 26.04 HIP debug + MPI + hipSZ (local, not committed)",
+      "displayName": "DTK 26.04 HIP debug + MPI + six codecs (local, not committed)",
       "inherits": "hip-debug",
       "binaryDir": "${sourceDir}/build/dtk-hip-debug",
       "environment": {
@@ -87,12 +104,15 @@ cmake --build build/tmp-profiling -j
         "CMAKE_HIP_ARCHITECTURES": "gfx936",
         "CMAKE_HIP_PLATFORM": "amd",
         "COMPQSIM_WITH_MPI": "ON",
-        "COMPQSIM_WITH_HIPSZ": "ON"
+        "COMPQSIM_WITH_HIPSZ": "ON",
+        "COMPQSIM_WITH_HIPPFPL": "ON",
+        "COMPQSIM_HIPPFPL_SOURCE_DIR": "/workspace/hipPFPL-dcu",
+        "COMPQSIM_CATCH2_SOURCE": "${sourceDir}/third-party/Catch2"
       }
     },
     {
       "name": "dtk-hip-release",
-      "displayName": "DTK 26.04 HIP release + MPI + hipSZ (local, not committed)",
+      "displayName": "DTK 26.04 HIP release + MPI + six codecs (local, not committed)",
       "inherits": "hip-release",
       "binaryDir": "${sourceDir}/build/dtk-hip-release",
       "environment": {
@@ -106,7 +126,10 @@ cmake --build build/tmp-profiling -j
         "CMAKE_HIP_ARCHITECTURES": "gfx936",
         "CMAKE_HIP_PLATFORM": "amd",
         "COMPQSIM_WITH_MPI": "ON",
-        "COMPQSIM_WITH_HIPSZ": "ON"
+        "COMPQSIM_WITH_HIPSZ": "ON",
+        "COMPQSIM_WITH_HIPPFPL": "ON",
+        "COMPQSIM_HIPPFPL_SOURCE_DIR": "/workspace/hipPFPL-dcu",
+        "COMPQSIM_CATCH2_SOURCE": "${sourceDir}/third-party/Catch2"
       }
     }
   ],
@@ -143,6 +166,19 @@ cmake --build build/tmp-profiling -j
 - 环境变量 `ROCM_PATH` / `HIP_PATH` **必须在配置期存在**（DTK 的 hip-lang CMake 包依赖 ROCM_PATH 展开运行库路径）。
 - 运行 HIP 程序需 `LD_LIBRARY_PATH` 含 `/opt/dtk-26.04/hip/lib`（测试 preset 已带）。
 - Debug 净化器的两处显式环境调整：① testPreset 的 `LD_LIBRARY_PATH` 追加 `/opt/dtk-26.04/lib` 与 `/opt/dtk-26.04/.hyhal/hydm/lib`（净化器二进制下 DTK 运行库惰性 dlopen 的搜索路径）；② `ASAN_OPTIONS=detect_leaks=0`（LeakSanitizer 报告的退出期泄漏栈帧全部位于厂商运行库内部，非本库缺陷；ASan 内存错误检测与 UBSan 保持全开）。
+- hipPFPL 原生 TU 按依赖要求保留 `-O3 -ffp-contract=off`，包括 Debug 构建；宿主 ASan/UBSan 不等于对第三方 GPU kernel 做了净化器验证。
+
+### 运行时编码与误差选项
+
+| 配置 | CLI | 默认与含义 |
+|---|---|---|
+| `Options::codec` | `--codec` | `pfpl_raw`；可选 `raw/hipsz/pfpl/pfpl_raw/pfpl_xor/pcodec` |
+| `Options::error_control` | `--error-control abs\|rms\|fidelity` | `fidelity`，即 basic H 控制 |
+| `Options::abs_error_bound` | `--abs-error-bound` | `0`；有损 ABS 模式必须显式给正有限值 |
+| `Options::rms_tolerance` | `--rms-tolerance` | `1e-3`；逐阶段相对 L2 验收界 |
+| `Options::fidelity_target` | `--fidelity-target` | `0.999`；取值 `(0,1]` |
+
+CLI 单独传 `--abs-error-bound` 会选择 ABS；与显式 `--error-control rms/fidelity` 同时传入时报错。C++ API 使用 ABS 时需同时设置 `error_control=ErrorControl::kAbsolute`。`raw` 只作精确存储，仍使用 FP32 门运算，不是 FP64 参考模拟器。RMS 与 H 的阶段定义、重试及证书边界见[接入说明](integration/fp32-hippfpl.md)。
 
 ## 构建与测试
 
@@ -213,6 +249,9 @@ scripts/run_dist_multinode.sh <hostfile>
 | stats 计数断言、`performance_collected` 真值 | 统计构建（临时目录）+ Release 未采集断言 | 打包归约正确性：计数/字节公式、groups/stages=计划值 |
 | dist 数值矩阵、MQT 金值、examples、CLI | 两构建（Release 跑全 np 矩阵） | 数值正确性与构建无关 |
 | hip_runtime_tests（singleton） | 两构建 + 统计腿 | Debug 含 hipSZ 路径 |
+| planar_codec_contract / hipsz_contract_tests | 两构建 | FP32 真实往返、严格 ABS、预检/零流/载荷边界 |
+| compression_matrix_np1 / np2 / np4 | 完整六 codec 构建 | hipPFPL 四算法 × 三控制模式；另含 hipSZ RMS/H、事务与独立 FP64 参考 |
+| compression_boundaries_np4 | 完整六 codec 构建 | 空 rank、零/单阶段与查询生命周期；不是四卡完整算法矩阵 |
 
 全部 MPI 测试经 `tests/mpi/run_mpi.sh` 启动（超时默认 120s，可用 `COMPQSIM_MPI_TIMEOUT` 覆盖；root 容器授权；ASan 泄漏检测按上文说明关闭）。
 
@@ -235,6 +274,8 @@ COMPQSIM_MQT_CORPUS_DIR="$PWD/corpus/mqtbench" ctest --preset dtk-hip-debug -R f
 ## 冻结基线
 
 `tests/data/baseline/` 保存 R=1 冻结基线：raw 42 例（MQT 5q/8q 28 + mqt24 14）+ hipSZ 42 例（同构）的逐块摘要清单（case/n/codec/eb/b/g/norm/digest/blocks/rounds/det + REJECT 定位）与 hipSZ 确定性结论（verdict=deterministic ⇒ 字节级附加检查启用）。2026-10-14 一次性修订：24q 规模档由 bmqsim n24 语料切换为 MQT 24q digest 档（同族延续、单一生成链），拒绝行由 cc_n24 换为 if_3q；其余判据未动。判据一次性固定：数值误差预算必过；字节一致 raw 强制、hipSZ 为附加检查；失败后不调整判据。
+
+以上是历史冻结数据，不适用于本轮 FP32 状态与 v2 载荷契约，本轮未运行旧 digest 验收、未修改冻结文件。当前通过独立 FP64 数值参考、MQT 金值和编解码/单多 rank 回归验收；对 FP32 的重新解释或建立新字节基线必须单独评审，证据以[接入说明](integration/fp32-hippfpl.md)列出的实际日志为准。
 
 ```bash
 utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
@@ -263,6 +304,8 @@ utils/correctness/verify_baseline.sh   # 只读复核，绝不写冻结文件
 - 代码格式基线见 `.clang-format`（LLVM 风格、列宽 100）。
 
 ## 存储与生命周期重构(四阶段)后的口径
+
+本节保留此前四阶段重构的历史测量与资源口径，所列性能和多节点结果不是本轮 FP32/hipPFPL 接入的新验收结论。本轮独立 profiling、benchmark 冒烟、单节点四 rank 及未运行范围见[接入记录](integration/fp32-hippfpl.md)。
 
 - 池统计复现:临时统计构建(`cmake --preset dtk-hip-release -B build/tmp-profiling
   -DCOMPQSIM_ENABLE_PROFILING=ON`)运行后读 `RunStats`:有效载荷

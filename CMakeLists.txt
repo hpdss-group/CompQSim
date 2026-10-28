@@ -250,6 +250,11 @@ if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
   target_link_libraries(compqsim_circuit_bench
     PRIVATE compqsim_hip compqsim_dist compqsim_build_config)
 endif()
+if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_HIPPFPL)
+  # Research-only pipe bridge; reuses the guarded production codec unchanged.
+  add_executable(compqsim_research_roundtrip benchmark/research/pfpl_roundtrip.hip)
+  target_link_libraries(compqsim_research_roundtrip PRIVATE compqsim_hip)
+endif()
 
 # ---------------------------------------------------------------------------
 # Examples: programmatic use of the public API (session + simulate; requires

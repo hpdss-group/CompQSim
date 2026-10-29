@@ -253,27 +253,29 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options) {
     std::vector<std::uint32_t> inner;
   };
   std::vector<StageSpan> spans;
-  std::vector<std::uint32_t> cur_inner;
-  std::size_t span_begin = 0;
-  bool span_open = false;
-  for (std::size_t i = 0; i < circuit.ops.size(); ++i) {
-    const GateOp& op = circuit.ops[i];
-    if (op.type == GateType::I) {
-      continue;
+  {
+    std::vector<std::uint32_t> cur_inner;
+    std::size_t span_begin = 0;
+    bool span_open = false;
+    for (std::size_t i = 0; i < circuit.ops.size(); ++i) {
+      const GateOp& op = circuit.ops[i];
+      if (op.type == GateType::I) {
+        continue;
+      }
+      std::vector<std::uint32_t> merged =
+          union_sorted(cur_inner, high_bits(mixing_qubits(op), b));
+      if (static_cast<std::uint64_t>(b) + merged.size() > g) {
+        spans.push_back({span_begin, i, std::move(cur_inner)});
+        cur_inner.clear();
+        span_begin = i;
+        merged = high_bits(mixing_qubits(op), b);  // 单门预检已保证可容纳
+      }
+      cur_inner = std::move(merged);
+      span_open = true;
     }
-    std::vector<std::uint32_t> merged =
-        union_sorted(cur_inner, high_bits(mixing_qubits(op), b));
-    if (static_cast<std::uint64_t>(b) + merged.size() > g) {
-      spans.push_back({span_begin, i, std::move(cur_inner)});
-      cur_inner.clear();
-      span_begin = i;
-      merged = high_bits(mixing_qubits(op), b);  // 单门预检已保证可容纳
+    if (span_open) {
+      spans.push_back({span_begin, circuit.ops.size(), std::move(cur_inner)});
     }
-    cur_inner = std::move(merged);
-    span_open = true;
-  }
-  if (span_open) {
-    spans.push_back({span_begin, circuit.ops.size(), std::move(cur_inner)});
   }
 
   std::vector<Stage>& stages = out.stages;

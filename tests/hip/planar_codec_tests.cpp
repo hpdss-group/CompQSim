@@ -655,3 +655,47 @@ TEST_CASE("adapter dither same-input timing includes validation and persisted de
   }
 }
 #endif
+
+#if COMPQSIM_TESTS_WITH_HIPPFPL
+TEST_CASE("dither guard fallback keeps exact source before native encode", "[hip][dither]") {
+  compqsim::test::HipContext context;
+  constexpr std::size_t n = 4096;
+  const auto input = signal(n);
+  Buffer source(n), decoded(n);
+  source.upload(input, context.stream());
+  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  const compqsim::backend::hip::SubtractiveDither key{19, 2, 0};
+  const auto encoded = codec.encode(source.pointer, 1e-12, false, &key);
+  REQUIRE(encoded.meta.codec == "raw");
+  CHECK(encoded.stats.raw_fallback);
+  CHECK(encoded.stats.native_compress_calls == 0);
+  CHECK_FALSE(encoded.stats.abs_rejected);
+  codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
+  const auto actual = decoded.read(context.stream());
+  CHECK(std::memcmp(actual.data(), input.data(), n * sizeof(C)) == 0);
+  CHECK(encoded.quality.moments.e == 0);
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_HIPPFPL
+TEST_CASE("dither packet growth fallback discards trial without changing source bits", "[hip][dither]") {
+  compqsim::test::HipContext context;
+  // Eight scalar values are valid native geometry. The 48-byte dither header
+  // alone exceeds this 32-byte source, so whole-block size fallback is certain.
+  constexpr std::size_t n = 4;
+  const auto input = signal(n);
+  Buffer source(n), decoded(n);
+  source.upload(input, context.stream());
+  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  const compqsim::backend::hip::SubtractiveDither key{23, 9, 7};
+  const auto encoded = codec.encode(source.pointer, double(.001f), false, &key);
+  REQUIRE(encoded.meta.codec == "raw");
+  CHECK(encoded.stats.raw_fallback);
+  CHECK(encoded.stats.native_compress_calls == 1);
+  CHECK_FALSE(encoded.stats.abs_rejected);
+  codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
+  const auto actual = decoded.read(context.stream());
+  CHECK(std::memcmp(actual.data(), input.data(), n * sizeof(C)) == 0);
+  CHECK(encoded.quality.moments.e == 0);
+}
+#endif

@@ -229,7 +229,7 @@ TEST_CASE("stage norm controller commits gains across real multi-stage execution
 
 #if COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE
 TEST_CASE("compensated rejection commits and consumes its forced gain on real HIP states",
-          "[hip][compression][stage-norm][compensated-response][stage-storage]") {
+          "[hip][compression][stage-norm][compensated-response][stage-storage][dither-runtime]") {
   REQUIRE(execution_session_info().size == 1);
   CircuitBuilder builder(13);
   // Dense, unequal complex amplitudes produce directional quantization error;
@@ -249,6 +249,11 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
   options.fidelity_target = .999;
   options.block_qubits = 11;
   options.group_qubits = 12;
+  SECTION("deterministic PFPLraw") {}
+  SECTION("subtractive dither uses real retries and retained gain") {
+    options.pfpl_dither = true;
+    options.pfpl_dither_seed = 13;
+  }
   const auto planned = plan(circuit, options);
   REQUIRE(planned.stages.size() >= 2);
   auto result = simulate(circuit, options);
@@ -261,8 +266,11 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
   double retry_factor = 0.0, ledger_lower = 0.0, ledger_upper = 0.0;
   float committed_gain = 1.0f;
   std::size_t committed = 0;
+  unsigned expected_attempt = 0;
   for (const auto& trial : trials) {
     REQUIRE(trial.compensated_response_active);
+    CHECK(trial.stage == committed);
+    CHECK(trial.attempt == expected_attempt);
     CHECK(trial.input_reconstruction_gain == committed_gain);
     if (retained_forced_gain && trial.input_reconstruction_gain != 1.0f)
       consumed_forced_gain = true;
@@ -295,12 +303,14 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
       CHECK(stage_storage[committed].raw_bytes == trial.raw_bytes);
       CHECK(stage_storage[committed].stored_bytes == trial.stored_bytes);
       ++committed;
+      expected_attempt = 0;
       committed_gain = trial.reconstruction_gain;
       retained_forced_gain = trial.forced_compensated && committed_gain != 1.0f;
       saw_forced_commit = saw_forced_commit || retained_forced_gain;
       ledger_lower = trial.cumulative_log_norm_lower;
       ledger_upper = trial.cumulative_log_norm_upper;
     } else {
+      ++expected_attempt;
       CHECK(trial.cumulative_log_norm_lower == ledger_lower);
       CHECK(trial.cumulative_log_norm_upper == ledger_upper);
     }
@@ -332,5 +342,24 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
   const double h = 1.0 - std::abs(std::norm(overlap) - 1.0);
   INFO("independent raw H=" << h);
   CHECK(h >= options.fidelity_target);
+  if (options.pfpl_dither) {
+    // Re-enter the public multi-stage pipeline: packet replay must not depend
+    // on an RNG cursor left behind by a prior run, retry, or materialization.
+    CHECK(result.storage_summary().interleaved_blocks > 0);
+    auto replay = simulate(circuit, options);
+    CHECK(replay.amplitudes(indices) == actual);
+    ++options.pfpl_dither_seed;
+    auto changed_seed = simulate(circuit, options);
+    const auto changed = changed_seed.amplitudes(indices);
+    REQUIRE(changed.size() == reference.size());
+    CHECK(changed != actual);
+    C changed_overlap{};
+    for (std::size_t i = 0; i < changed.size(); ++i) {
+      REQUIRE(std::isfinite(changed[i].real()));
+      REQUIRE(std::isfinite(changed[i].imag()));
+      changed_overlap += std::conj(reference[i]) * changed[i];
+    }
+    CHECK(1.0 - std::abs(std::norm(changed_overlap) - 1.0) >= options.fidelity_target);
+  }
 }
 #endif

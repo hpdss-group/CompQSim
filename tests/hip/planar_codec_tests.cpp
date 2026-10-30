@@ -12,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "backend/hip/planar_codec.hpp"
@@ -91,6 +92,14 @@ void check_quality(const compqsim::compression::BlockQuality& got,
   close(got.moments.e, want.moments.e);
   close(got.projection.real(), want.projection.real());
   close(got.projection.imag(), want.projection.imag());
+  if (!got.moments.nonfinite && got.moments.n > 0.0) {
+    // Identical reduced operands isolate host/device division from summation
+    // order. An approximate reciprocal in the deferred path must fail here.
+    const auto host_projection = std::complex<double>(got.moments.d_re, got.moments.d_im) / got.moments.n;
+    const double actual_components[] = {got.projection.real(), got.projection.imag()};
+    const double host_components[] = {host_projection.real(), host_projection.imag()};
+    CHECK(std::memcmp(actual_components, host_components, sizeof(host_components)) == 0);
+  }
   close(got.residual, want.residual);
   close(got.residual_overlap.real(), want.residual_overlap.real());
   close(got.residual_overlap.imag(), want.residual_overlap.imag());
@@ -98,6 +107,91 @@ void check_quality(const compqsim::compression::BlockQuality& got,
 }  // namespace
 
 #if COMPQSIM_TESTS_WITH_HIPPFPL
+TEST_CASE("deferred quality projection matches host division across scales", "[hip][scan-sync]") {
+  compqsim::test::HipContext context;
+  constexpr std::size_t n = 4099;
+  Buffer source(n), decoded(n);
+  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  CHECK(codec.workspace_bytes() == PlanarCodec::estimate_device_bytes(
+      "pfpl_raw", n, compqsim::compression::PayloadLayout::kAoS));
+  bool complex_projection_observed = false;
+  for (int exponent : {-40, -8, 0, 17, 40}) {
+    CAPTURE(exponent);
+    auto input = signal(n);
+    const float scale = std::ldexp(1.0f, exponent);
+    for (auto& value : input) value *= scale;
+    source.upload(input, context.stream());
+    const compqsim::backend::hip::SubtractiveDither key{7, 13, (std::uint64_t{1} << 40) + 3};
+    const auto encoded = codec.encode(source.pointer, double(scale) * double(.001f), false, &key);
+    REQUIRE(encoded.meta.codec == "pfpl_raw");
+    REQUIRE(encoded.stats.native_compress_calls == 1);
+    codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
+    const auto actual = decoded.read(context.stream());
+    const auto& q = encoded.quality;
+    const auto host = std::complex<double>(q.moments.d_re, q.moments.d_im) / q.moments.n;
+    const double a[] = {q.projection.real(), q.projection.imag()};
+    const double b[] = {host.real(), host.imag()};
+    CHECK(std::memcmp(a, b, sizeof(a)) == 0);
+    complex_projection_observed |= q.projection.imag() != 0.0;
+    // Scaled residuals remain finite and nonnegative over this range. The
+    // independent CPU comparison uses the unscaled case for a useful tolerance.
+    CHECK(std::isfinite(q.residual));
+    CHECK(q.residual >= 0.0);
+    if (exponent == 0) check_quality(q, input, actual);
+  }
+  CHECK(complex_projection_observed);
+}
+
+TEST_CASE("deferred quality preserves zero and nonfinite early results", "[hip][scan-sync]") {
+  compqsim::test::HipContext context;
+  constexpr std::size_t n = 517;
+  Buffer source(n), decoded(n);
+  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  std::vector<C> input(n);
+  source.upload(input, context.stream());
+  const auto zero = codec.encode(source.pointer, 0.0, false);
+  CHECK(zero.meta.codec == "zero");
+  CHECK(zero.quality.moments.n == 0.0);
+  CHECK(zero.quality.projection == std::complex<double>{});
+  CHECK(zero.quality.residual == 0.0);
+  for (float exceptional : {std::numeric_limits<float>::infinity(),
+                             std::numeric_limits<float>::quiet_NaN()}) {
+    input = signal(n);
+    input.back() = {exceptional, 0.0f};
+    source.upload(input, context.stream());
+    const auto bad = codec.encode(source.pointer, .001, false);
+    CHECK(bad.meta.codec == "raw");
+    CHECK(bad.stats.native_compress_calls == 0);
+    CHECK(bad.quality.moments.nonfinite == 1);
+    CHECK(bad.quality.projection == std::complex<double>{});
+    CHECK(bad.quality.residual == 0.0);
+    codec.decode(bad.meta, bad.device_payload, decoded.pointer);
+    const auto actual = decoded.read(context.stream());
+    CHECK(std::memcmp(input.data(), actual.data(), n * sizeof(C)) == 0);
+  }
+}
+
+TEST_CASE("fused absolute preflight preserves integer conversion boundaries", "[hip][scan-sync]") {
+  compqsim::test::HipContext context;
+  constexpr std::size_t n = 4096;
+  constexpr double bound = 1.0 / 1024;
+  Buffer source(n);
+  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  const std::pair<float, bool> cases[] = {
+      {std::nextafter(4194304.0f, 0.0f), true}, {4194304.0f, false},
+      {-4194304.0f, true}, {std::nextafter(-4194304.0f, -INFINITY), false}};
+  for (const auto& [value, safe] : cases) {
+    CAPTURE(value, safe);
+    std::vector<C> input(n, {value, 0.0f});
+    source.upload(input, context.stream());
+    const auto encoded = codec.encode(source.pointer, bound, false);
+    CHECK(encoded.stats.native_compress_calls == (safe ? 1 : 0));
+    CHECK(encoded.quality.moments.nonfinite == 0);
+    CHECK(encoded.quality.moments.e == 0.0);
+    if (!safe) CHECK(encoded.meta.codec == "raw");
+  }
+}
+
 TEST_CASE("PFPL AoS quantization boundaries retain ABS without packet expansion",
           "[hip][interleaved][quantizer-boundary]") {
   compqsim::test::HipContext context;

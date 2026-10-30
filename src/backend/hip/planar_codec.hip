@@ -55,6 +55,20 @@ struct Reduction {
 };
 static_assert(sizeof(Reduction) == 96);
 
+// Preserve moments while the second, numerically stable residual pass reuses
+// partials. Both reductions and the exact projection used on device return in
+// one readback. This adds only 112 bytes to the existing reduction workspace.
+struct QualityReduction {
+  Reduction sums;
+  Reduction tail;
+  double projection[2];
+};
+static_assert(sizeof(QualityReduction) == 208);
+constexpr std::uint64_t reduction_bytes(unsigned blocks) {
+  return std::uint64_t(blocks) * sizeof(Reduction) +
+      (COMPQSIM_RESEARCH_CODEC_SCAN_SYNC ? sizeof(QualityReduction) : sizeof(Reduction));
+}
+
 __device__ void combine(Reduction& a, const Reduction& b) {
   for (unsigned j = 0; j < 5; ++j) a.value[j] += b.value[j];
   a.value[5] = fmax(a.value[5], b.value[5]);
@@ -83,10 +97,39 @@ __global__ void reduce_final(const Reduction* partial, unsigned count, Reduction
   return;
 }
 
-__global__ void split_scan(const float2* input, float* real, float* imaginary, std::size_t n,
-                           Reduction* partial) {
+__global__ void reduce_quality_moments(const Reduction* partial, unsigned count,
+                                      QualityReduction* out) {
   __shared__ Reduction shared[kThreads];
   Reduction local{};
+  for (unsigned i = threadIdx.x; i < count; i += kThreads) combine(local, partial[i]);
+  finish_partial(local, shared, &out->sums);
+  if (threadIdx.x == 0) {
+    out->projection[0] = 0.0;
+    out->projection[1] = 0.0;
+    if (!shared[0].flags[0] && shared[0].value[0] > 0.0) {
+      // Match std::complex<double> / double: separate rounded component
+      // divisions, not multiplication by an approximate reciprocal.
+      out->projection[0] = __ddiv_rn(shared[0].value[2], shared[0].value[0]);
+      out->projection[1] = __ddiv_rn(shared[0].value[3], shared[0].value[0]);
+    }
+  }
+}
+
+__device__ bool invalid_quantization(float value, float inverse, bool hipsz) {
+  const float scaled = value * inverse;
+  const float rounded = roundf(scaled);
+  bool invalid = !isfinite(value) || !isfinite(scaled) || !isfinite(rounded) ||
+                 double(rounded) < -2147483648.0 || double(rounded) >= 2147483648.0;
+  if (hipsz) invalid |= double(fabsf(scaled)) + 1.0 > 2147483647.0 / 4.0;
+  return invalid;
+}
+
+template<bool CheckRange>
+__global__ void split_scan(const float2* input, float* real, float* imaginary, std::size_t n,
+                           Reduction* partial, float bound, bool hipsz) {
+  __shared__ Reduction shared[kThreads];
+  Reduction local{};
+  const float inverse = CheckRange ? 0.5f / bound : 0.0f;
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
     const float2 v = input[i];
@@ -101,6 +144,10 @@ __global__ void split_scan(const float2* input, float* real, float* imaginary, s
       local.value[2] += (bits & 0x7fffffffu) == 0u;
       local.value[3] += bits == 0x80000000u;
       local.flags[p + 2] += bits != 0u;
+      // value[7] is an otherwise unused additive slot. The integer count is
+      // exactly representable for every supported native input extent.
+      if constexpr (CheckRange)
+        local.value[7] += invalid_quantization(values[p], inverse, hipsz);
       if (!isfinite(values[p])) {
         ++local.flags[p];
       } else {
@@ -122,13 +169,7 @@ __global__ void preflight(const float* input, std::size_t n, float eb, bool hips
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
     const float value = input[i];
-    const float scaled = value * inverse;
-    const float rounded = roundf(scaled);
-    bool invalid = !isfinite(value) || !isfinite(scaled) || !isfinite(rounded) ||
-                   double(rounded) < -2147483648.0 || double(rounded) >= 2147483648.0;
-    // hipSZ additionally subtracts neighbouring integer bins and takes abs.
-    if (hipsz) invalid |= double(fabsf(scaled)) + 1.0 > 2147483647.0 / 4.0;
-    local.flags[0] += invalid;
+    local.flags[0] += invalid_quantization(value, inverse, hipsz);
   }
   finish_partial(local, shared, partial);
   return;
@@ -180,12 +221,21 @@ __global__ void plane_error(const float* input, const float* decoded, std::size_
   return;
 }
 
+template<bool DeviceProjection>
 __global__ void residuals(const float2* input, const float* real, const float* imaginary,
                           std::size_t n,
                           double cr, double ci, bool exact, bool interleaved,
-                          Reduction* partial) {
+                          Reduction* partial, const QualityReduction* quality) {
   __shared__ Reduction shared[kThreads];
   Reduction local{};
+  if constexpr (DeviceProjection) {
+    if (quality->sums.flags[0]) {
+      if (threadIdx.x == 0) partial[blockIdx.x] = local;
+      return;
+    }
+    cr = quality->projection[0];
+    ci = quality->projection[1];
+  }
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
     const float2 u = input[i];
@@ -425,7 +475,7 @@ struct PlanarCodec::Impl {
     } else {
       trial[0].allocate(std::uint64_t(n) * sizeof(float2));
     }
-    reduction.allocate((std::uint64_t(blocks) + 1) * sizeof(Reduction));
+    reduction.allocate(reduction_bytes(blocks));
     const auto capacity = packet_capacity(codec, native_values);
     packets[0].allocate(capacity);
     if (layout == PayloadLayout::kPlanar) packets[1].allocate(capacity);
@@ -495,22 +545,47 @@ struct PlanarCodec::Impl {
     return read_result();
   }
   BlockQuality quality(const float2* input, bool exact, std::array<double, 2>* abs_error) {
+    BlockQuality q;
+    Reduction sums{}, tail{};
     hipLaunchKernelGGL(moments, dim3(blocks), dim3(kThreads), 0, stream,
                        input, trial_plane(0), trial_plane(1), n, exact,
                        layout == PayloadLayout::kAoS, partial());
-    const auto sums = finish_reduction();
-    BlockQuality q;
+#if COMPQSIM_RESEARCH_CODEC_SCAN_SYNC
+    auto* device_quality = reinterpret_cast<QualityReduction*>(reduced());
+    checked(hipGetLastError(), "moments partial launch");
+    hipLaunchKernelGGL(reduce_quality_moments, dim3(1), dim3(kThreads), 0, stream,
+                       partial(), blocks, device_quality);
+    checked(hipGetLastError(), "moments projection reduction launch");
+    hipLaunchKernelGGL(residuals<true>, dim3(blocks), dim3(kThreads), 0, stream,
+                       input, trial_plane(0), trial_plane(1), n, 0.0, 0.0, exact,
+                       layout == PayloadLayout::kAoS, partial(), device_quality);
+    checked(hipGetLastError(), "residual partial launch");
+    hipLaunchKernelGGL(reduce_final, dim3(1), dim3(kThreads), 0, stream,
+                       partial(), blocks, &device_quality->tail);
+    checked(hipGetLastError(), "residual final launch");
+    QualityReduction measured{};
+    checked(hipMemcpyAsync(&measured, device_quality, sizeof(measured), hipMemcpyDeviceToHost, stream),
+            "read complete quality");
+    checked(hipStreamSynchronize(stream), "finish complete quality");
+    sums = measured.sums;
+    tail = measured.tail;
+    q.projection = {measured.projection[0], measured.projection[1]};
+#else
+    sums = finish_reduction();
+#endif
     q.moments = {sums.value[0], sums.value[1], sums.value[2], sums.value[3],
                  sums.value[4], sums.flags[0]};
     if (abs_error) *abs_error = {sums.value[5], sums.value[6]};
     if (q.moments.nonfinite) return q;
+#if !COMPQSIM_RESEARCH_CODEC_SCAN_SYNC
     if (q.moments.n > 0.0)
       q.projection = std::complex<double>(q.moments.d_re, q.moments.d_im) / q.moments.n;
-    hipLaunchKernelGGL(residuals, dim3(blocks), dim3(kThreads), 0, stream,
+    hipLaunchKernelGGL(residuals<false>, dim3(blocks), dim3(kThreads), 0, stream,
                        input, trial_plane(0), trial_plane(1), n,
                        q.projection.real(), q.projection.imag(), exact,
-                       layout == PayloadLayout::kAoS, partial());
-    const auto tail = finish_reduction();
+                       layout == PayloadLayout::kAoS, partial(), nullptr);
+    tail = finish_reduction();
+#endif
     q.residual = tail.value[0];
     q.residual_overlap = {tail.value[1], tail.value[2]};
     if (!std::isfinite(q.moments.n) || !std::isfinite(q.moments.o) ||
@@ -590,8 +665,16 @@ struct PlanarCodec::Impl {
                                          const SubtractiveDither* dither) {
     PlanarEncodeStats stats;
     auto started = Clock::now();
-    hipLaunchKernelGGL(split_scan, dim3(blocks), dim3(kThreads), 0, stream,
-                       input, nullptr, nullptr, n, partial());
+    float eb = 0.0f;
+    const bool fused_preflight = COMPQSIM_RESEARCH_CODEC_SCAN_SYNC && !relative &&
+        normalize_bound(bound, eb);
+    if (fused_preflight) {
+      hipLaunchKernelGGL(split_scan<true>, dim3(blocks), dim3(kThreads), 0, stream,
+                         input, nullptr, nullptr, n, partial(), eb, codec == "hipsz");
+    } else {
+      hipLaunchKernelGGL(split_scan<false>, dim3(blocks), dim3(kThreads), 0, stream,
+                         input, nullptr, nullptr, n, partial(), 0.0f, false);
+    }
     const auto scan = finish_reduction();
     stats.validation_ms += elapsed_ms(started);
     for (unsigned p = 0; p < 2; ++p)
@@ -608,10 +691,9 @@ struct PlanarCodec::Impl {
       result.stats = stats;
       return result;
     }
-    float eb = 0.0f;
     const double requested = relative ? bound * stats.joint_scalar_rms : bound;
     if (scan.flags[0] || scan.flags[1] || !geometry_supported(codec, native_values) ||
-        !normalize_bound(requested, eb)) return raw(input, stats);
+        (!fused_preflight && !normalize_bound(requested, eb))) return raw(input, stats);
     const float maximum = float(std::max(scan.value[5], scan.value[6]));
 #if COMPQSIM_HIPPFPL
     if (dither) {
@@ -619,13 +701,17 @@ struct PlanarCodec::Impl {
       catch (const std::invalid_argument&) { return raw(input, stats); }
     }
 #endif
-    started = Clock::now();
-    hipLaunchKernelGGL(preflight, dim3(blocks), dim3(kThreads), 0, stream,
-                       reinterpret_cast<const float*>(input), native_values, eb,
-                       codec == "hipsz", partial());
-    const auto guard = finish_reduction();
-    stats.validation_ms += elapsed_ms(started);
-    if (guard.flags[0]) return raw(input, stats);
+    if (fused_preflight) {
+      if (scan.value[7] != 0.0) return raw(input, stats);
+    } else {
+      started = Clock::now();
+      hipLaunchKernelGGL(preflight, dim3(blocks), dim3(kThreads), 0, stream,
+                         reinterpret_cast<const float*>(input), native_values, eb,
+                         codec == "hipsz", partial());
+      const auto guard = finish_reduction();
+      stats.validation_ms += elapsed_ms(started);
+      if (guard.flags[0]) return raw(input, stats);
+    }
     SubtractiveDither selected;
     const double zero_ratio = scan.value[2] / double(native_values);
     if (dither) {
@@ -708,10 +794,10 @@ std::uint64_t PlanarCodec::estimate_device_bytes(const std::string& codec, std::
     throw std::invalid_argument("compqsim: unsupported native packet layout");
   if (layout == PayloadLayout::kAoS)
     return std::uint64_t(n) * sizeof(float2) + packet_capacity(codec, 2 * n) +
-           (std::uint64_t(partial_count(n)) + 1) * sizeof(Reduction) +
+           reduction_bytes(partial_count(n)) +
            native_scratch_bytes(codec, 2 * n);
   return std::uint64_t(n) * sizeof(float2) * 3 + 2 * packet_capacity(codec, n) +
-         (std::uint64_t(partial_count(n)) + 1) * sizeof(Reduction) +
+         reduction_bytes(partial_count(n)) +
          native_scratch_bytes(codec, n);
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
@@ -737,8 +823,8 @@ PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool r
   if (p.codec == "raw") return p.raw(input, stats);
   if (p.layout == PayloadLayout::kAoS) return p.encode_interleaved(input, bound, relative, dither);
   const auto split_started = Clock::now();
-  hipLaunchKernelGGL(split_scan, dim3(p.blocks), dim3(kThreads), 0, p.stream,
-                     input, p.original_plane(0), p.original_plane(1), p.n, p.partial());
+  hipLaunchKernelGGL(split_scan<false>, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                     input, p.original_plane(0), p.original_plane(1), p.n, p.partial(), 0.0f, false);
   const auto scan = p.finish_reduction();
   stats.split_join_ms += elapsed_ms(split_started);
   for (unsigned plane = 0; plane < 2; ++plane)

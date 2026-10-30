@@ -36,6 +36,8 @@ option(COMPQSIM_ENABLE_PROFILING
        OFF)
 option(COMPQSIM_BUILD_BENCHMARKS
        "Build gate-kernel and blocked-sim benchmarks (standalone; not ctest entries)" OFF)
+option(COMPQSIM_RESEARCH_CODEC_SCAN_SYNC
+       "Research only: fuse known ABS input checks and defer quality readback" OFF)
 option(COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
        "Research only: accumulate H angles by root-sum-square; no fidelity guarantee" OFF)
 option(COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH
@@ -154,6 +156,7 @@ endif()
 add_library(compqsim_build_config INTERFACE)
 target_compile_definitions(compqsim_build_config INTERFACE
   COMPQSIM_CONTRACT_CHECKS=$<BOOL:${COMPQSIM_ENABLE_CONTRACT_CHECKS}>
+  COMPQSIM_RESEARCH_CODEC_SCAN_SYNC=$<BOOL:${COMPQSIM_RESEARCH_CODEC_SCAN_SYNC}>
   COMPQSIM_PROFILING=$<BOOL:${COMPQSIM_ENABLE_PROFILING}>)
 
 enable_testing()

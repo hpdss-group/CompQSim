@@ -1466,6 +1466,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.str("pfpl_dither", ctx.args.pfpl_dither ? (ctx.args.pfpl_dither_preserve_zero ? "subtractive-zero" : "subtractive") : "off");
     f.u64("pfpl_dither_seed", ctx.args.pfpl_dither_seed);
     f.num("pfpl_dither_zero_threshold", ctx.args.pfpl_dither_zero_threshold);
+    f.boolean("research_codec_scan_sync", COMPQSIM_RESEARCH_CODEC_SCAN_SYNC != 0);
     const bool fidelity_interleaved =
         ctx.args.error_control == compqsim::ErrorControl::kFidelity &&
         ctx.args.fidelity_layout == compqsim::FidelityLayout::kInterleaved;

@@ -100,6 +100,24 @@ Options make_options(std::size_t b, std::size_t g) {
 
 }  // namespace
 
+TEST_CASE("completed raw stages count every payload and envelope without initialization",
+          "[runtime][raw][stage-storage]") {
+  const Circuit circuit = CircuitBuilder(3).cnot(0, 1).cnot(0, 2).t(1).build();
+  const Options options = make_options(1, 2);
+  const auto planned = plan(circuit, options);
+  REQUIRE(planned.stages.size() >= 2);
+  const auto run = run_blocked(circuit, options);
+  const auto& stages = run.context->stats().stage_storage;
+  REQUIRE(stages.size() == planned.stages.size());
+  const std::uint64_t raw_bytes = (std::uint64_t{1} << 3) * sizeof(StateAmplitude);
+  const std::uint64_t stored_bytes = raw_bytes + planned.layout.num_blocks() * 21;
+  for (std::size_t i = 0; i < stages.size(); ++i) {
+    CHECK(stages[i].stage == i);
+    CHECK(stages[i].raw_bytes == raw_bytes);
+    CHECK(stages[i].stored_bytes == stored_bytes);
+  }
+}
+
 TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][raw]") {
   const Circuit circuit = CircuitBuilder(5)
                               .h(0)

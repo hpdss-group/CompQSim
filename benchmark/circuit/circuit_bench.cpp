@@ -26,7 +26,7 @@
 //   none            不验证(正式结论不得只依赖该档)
 //   light           范数 + 预先指定的 Z/ZZ 可观测量 + 抽样振幅
 //                   (大规模一般电路:状态=部分验证,由汇总层标注)
-//   ref             全振幅参考态(小中规模,<=24q,--state-file):
+//   ref             全振幅参考态(二进制单rank<=32q,文本<=24q,--state-file):
 //                   归一化 fidelity、范数偏差、相位对齐后 L2;分块批量
 //                   流式累积,不将全态一次聚合到单点
 //   analytic:ghz    GHZ 解析参考(两个非零振幅;大规模可用的流式 overlap)
@@ -52,6 +52,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <limits>
 #include <stdexcept>
@@ -138,11 +140,14 @@ class Sha256 {
     }
   }
   static std::string hex_of(const std::vector<std::byte>& bytes) {
-    static const char* digits = "0123456789abcdef";
     Sha256 sha;
     sha.update(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size());
+    return sha.final_hex();
+  }
+  std::string final_hex() {
+    static const char* digits = "0123456789abcdef";
     std::uint8_t digest[32];
-    sha.final(digest);
+    final(digest);
     std::string out;
     out.reserve(64);
     for (const std::uint8_t b : digest) {
@@ -251,7 +256,7 @@ std::string json_escape(std::string_view s) {
   return out;
 }
 
-std::string quoted(std::string_view s) { return "\"" + json_escape(s) + "\""; }
+std::string json_quoted(std::string_view s) { return "\"" + json_escape(s) + "\""; }
 
 // JSON 字段拼接器:只负责逗号分隔与转义,大括号由调用方显式添加
 //(避免 RAII 析构补括号在拷贝/嵌套时产生的作用域陷阱)。
@@ -263,33 +268,33 @@ class JsonFields {
 
   void str(const std::string& key, std::string_view value) {
     sep();
-    *sink_ += quoted(key) + ":" + quoted(value);
+    *sink_ += json_quoted(key) + ":" + json_quoted(value);
   }
   void num(const std::string& key, double value) {
     sep();
-    *sink_ += quoted(key) + ":" + (std::isfinite(value) ? fmt_g(value) : "null");
+    *sink_ += json_quoted(key) + ":" + (std::isfinite(value) ? fmt_g(value) : "null");
   }
   void u64(const std::string& key, std::uint64_t value) {
     sep();
-    *sink_ += quoted(key) + ":" + fmt_u64(value);
+    *sink_ += json_quoted(key) + ":" + fmt_u64(value);
   }
   void i64(const std::string& key, std::int64_t value) {
     sep();
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(value));
-    *sink_ += quoted(key) + ":" + buf;
+    *sink_ += json_quoted(key) + ":" + buf;
   }
   void boolean(const std::string& key, bool value) {
     sep();
-    *sink_ += quoted(key) + ":" + (value ? "true" : "false");
+    *sink_ += json_quoted(key) + ":" + (value ? "true" : "false");
   }
   void null(const std::string& key) {
     sep();
-    *sink_ += quoted(key) + ":null";
+    *sink_ += json_quoted(key) + ":null";
   }
   void raw(const std::string& key, std::string_view raw_json) {
     sep();
-    *sink_ += quoted(key);
+    *sink_ += json_quoted(key);
     *sink_ += ":";
     *sink_ += raw_json;
   }
@@ -432,7 +437,7 @@ void print_usage() {
       "  --repeats <k>            timed runs (default 5; median/IQR reported)\n"
       "  --queries <k>            cold/warm/batch query timing (k indices)\n"
       "  --verify <mode>          none | light | ref | ref-h | analytic:ghz | analytic:w\n"
-      "  --state-file <f>         reference statevector for ref/ref-h (<=24q)\n"
+      "  --state-file <f>         reference statevector: streamed binary single-rank <=32q, text <=24q\n"
       "  --state-format <mode>    text | binary-fp64 (headerless LE re/im doubles)\n"
       "  --h-min <h>              ref-h final independent H gate (default .999)\n"
       "  --fidelity-min <f>       accuracy gate (0 = report only)\n"
@@ -727,18 +732,102 @@ QueryTimings time_queries(compqsim::SimulationResult& result, std::size_t n, std
   return t;
 }
 
-// Decode the frozen independent reference once, outside all simulate() timers.
+constexpr std::size_t kReferenceBatchAmplitudes = 65536;
+
+std::uint64_t binary_reference_extent(std::size_t n) {
+  if (n > 32 || std::numeric_limits<std::streamoff>::max() < (std::uint64_t{16} << n))
+    throw std::invalid_argument("streamed binary-fp64 reference requires <=32q and 64-bit file offsets");
+  return std::uint64_t{16} << n;
+}
+
+// Sequential little-endian FP64 input, bounded to one amplitude batch. The
+// preflight hashes and validates in the same pass; later verification passes
+// retain finite/extent checks without loading or rehashing the complete state.
+class BinaryReferenceReader {
+ public:
+  BinaryReferenceReader(const std::string& path, std::size_t n, bool hash = false)
+      : file_(path, std::ios::binary | std::ios::ate), hash_(hash) {
+    static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559,
+                  "binary-fp64 requires IEEE-754 binary64");
+    const auto expected = binary_reference_extent(n);
+    if (!file_) throw std::invalid_argument("cannot open binary-fp64 reference");
+    const auto length = file_.tellg();
+    if (length < 0 || static_cast<std::uint64_t>(length) != expected)
+      throw std::invalid_argument("binary-fp64 reference: expected exactly " +
+                                  std::to_string(expected) + " bytes");
+    file_.seekg(0);
+    if (!file_) throw std::invalid_argument("cannot seek binary-fp64 reference");
+    remaining_ = expected / 16;
+    bytes_.resize(std::min<std::uint64_t>(remaining_, kReferenceBatchAmplitudes) * 16);
+  }
+
+  std::uint64_t remaining() const { return remaining_; }
+  std::size_t buffer_bytes() const { return bytes_.size(); }
+  void read(std::size_t count, std::vector<std::complex<double>>& out) {
+    if (count == 0 || count > kReferenceBatchAmplitudes || count > remaining_)
+      throw std::invalid_argument("binary-fp64 reference: invalid sequential batch");
+    const auto size = static_cast<std::streamsize>(count * 16);
+    file_.read(reinterpret_cast<char*>(bytes_.data()), size);
+    if (file_.gcount() != size || !file_)
+      throw std::invalid_argument("binary-fp64 reference: truncated batch or read error");
+    if (hash_) sha_.update(reinterpret_cast<const std::uint8_t*>(bytes_.data()), count * 16);
+    const auto component = [&](std::size_t offset) {
+      std::uint64_t bits = 0;
+      for (unsigned k = 0; k < 8; ++k)
+        bits |= std::uint64_t(std::to_integer<unsigned char>(bytes_[offset + k])) << (8 * k);
+      double value = 0;
+      std::memcpy(&value, &bits, sizeof(value));
+      return value;
+    };
+    out.resize(count);
+    for (std::size_t j = 0; j < count; ++j) {
+      out[j] = {component(j * 16), component(j * 16 + 8)};
+      if (!std::isfinite(out[j].real()) || !std::isfinite(out[j].imag()))
+        throw std::invalid_argument("binary-fp64 reference: nonfinite component");
+      nonzero_ = nonzero_ || out[j] != std::complex<double>{};
+    }
+    remaining_ -= count;
+  }
+
+  std::string finish() {
+    if (remaining_ != 0) throw std::invalid_argument("binary-fp64 reference: unread amplitudes");
+    if (file_.peek() != std::char_traits<char>::eof() || file_.bad())
+      throw std::invalid_argument("binary-fp64 reference: trailing data or read error");
+    if (!nonzero_) throw std::invalid_argument("binary-fp64 reference: zero state");
+    return hash_ ? sha_.final_hex() : std::string{};
+  }
+
+ private:
+  std::ifstream file_;
+  bool hash_ = false, nonzero_ = false;
+  std::uint64_t remaining_ = 0;
+  std::vector<std::byte> bytes_;
+  Sha256 sha_;
+};
+
+std::string inspect_binary_reference(const std::string& path, std::size_t n) {
+  BinaryReferenceReader reader(path, n, true);
+  std::vector<std::complex<double>> batch;
+  while (reader.remaining())
+    reader.read(static_cast<std::size_t>(std::min<std::uint64_t>(
+        reader.remaining(), kReferenceBatchAmplitudes)), batch);
+  return reader.finish();
+}
+
+// Legacy text / small multi-rank input, decoded outside simulate() timers.
 std::vector<std::complex<double>> parse_reference(
     const std::vector<std::byte>& bytes, std::size_t n, const std::string& format) {
-  if (n > 24) throw std::invalid_argument("reference state supports at most 24 qubits");
+  if (n > 28 || (n > 24 && format != "binary-fp64"))
+    throw std::invalid_argument("reference state supports binary-fp64 <=28q and text <=24q");
   const std::size_t amps = std::size_t{1} << n;
+  // Check binary extent before allocating a potentially 4 GiB reference.
+  if (format == "binary-fp64" && bytes.size() != amps * 16)
+    throw std::invalid_argument("binary-fp64 reference: expected exactly " +
+                                std::to_string(amps * 16) + " bytes");
   std::vector<std::complex<double>> ref(amps);
   if (format == "binary-fp64") {
     static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559,
                   "binary-fp64 requires IEEE-754 binary64");
-    if (bytes.size() != amps * 16)
-      throw std::invalid_argument("binary-fp64 reference: expected exactly " +
-                                  std::to_string(amps * 16) + " bytes");
     auto component = [&](std::size_t offset) {
       std::uint64_t bits = 0;
       for (unsigned k = 0; k < 8; ++k)
@@ -777,31 +866,38 @@ std::vector<std::complex<double>> parse_reference(
   return ref;
 }
 
-// Full-amplitude independent comparison. No normalization or codec decisions.
-VerifyResult verify_ref(compqsim::SimulationResult& result, std::size_t n,
-                        const std::vector<std::complex<double>>& ref, double fidelity_min,
-                        double norm_tol, bool h_only, double h_min) {
+// Full-amplitude independent comparison. Providers change input storage only;
+// preserve the old base/j traversal and long-double accumulation order exactly.
+template <class ReadReference, class QueryAmplitudes, class QueryNorm, class FinishReference>
+VerifyResult verify_ref_batches(std::size_t n, ReadReference read_reference,
+                               QueryAmplitudes query_amplitudes, QueryNorm query_norm,
+                               FinishReference finish_reference, double fidelity_min,
+                               double norm_tol, bool h_only, double h_min) {
+  if (n > 32) throw std::invalid_argument("full reference verification supports <=32q");
   VerifyResult vr;
   vr.mode = h_only ? "ref-h" : "ref";
   vr.ran = true;
   vr.evaluated = true;
   const auto t0 = std::chrono::steady_clock::now();
   const std::uint64_t amps = std::uint64_t{1} << n;
-  if (ref.size() != amps) throw std::invalid_argument("reference state: dimension mismatch");
   long double sum_re = 0.0L, sum_im = 0.0L;  // overlap = Σ conj(ref)·psi
   long double psi_sq = 0.0L, ref_sq = 0.0L;
-  const std::uint64_t batch = 4096;
+  const std::uint64_t batch = n > 24 ? kReferenceBatchAmplitudes : 4096;
   std::vector<std::uint64_t> idx;
+  std::vector<std::complex<double>> ref;
   idx.reserve(batch);
   for (std::uint64_t base = 0; base < amps; base += batch) {
     idx.clear();
     for (std::uint64_t j = base; j < std::min(base + batch, amps); ++j) {
       idx.push_back(j);
     }
-    const std::vector<std::complex<double>> vals = result.amplitudes(idx);
+    read_reference(base, idx.size(), ref);
+    const std::vector<std::complex<double>> vals = query_amplitudes(idx);
+    if (vals.size() != idx.size() || ref.size() != idx.size())
+      throw std::invalid_argument("reference verification: batch dimension mismatch");
     for (std::size_t j = 0; j < idx.size(); ++j) {
       const std::complex<double> psi = vals[j];
-      const std::complex<double> r = ref[idx[j]];
+      const std::complex<double> r = ref[j];
       if (!std::isfinite(psi.real()) || !std::isfinite(psi.imag())) {
         vr.fail_reason = "nonfinite output amplitude at " + std::to_string(idx[j]);
         vr.wall_ms = steady_ms_since(t0);
@@ -817,6 +913,7 @@ VerifyResult verify_ref(compqsim::SimulationResult& result, std::size_t n,
                 static_cast<long double>(r.imag()) * r.imag();
     }
   }
+  finish_reference();
   const std::complex<long double> overlap(sum_re, sum_im);
   const double overlap_abs = static_cast<double>(std::abs(overlap));
   const double psi_norm = static_cast<double>(std::sqrt(psi_sq));
@@ -830,12 +927,14 @@ VerifyResult verify_ref(compqsim::SimulationResult& result, std::size_t n,
     return vr;
   }
   if (h_only) {
+    // Already accumulated in the independent reference pass; diagnostics only.
+    vr.norm = psi_norm;
     vr.passed = true;
     enforce_h_target(vr, h_min);
     vr.wall_ms = steady_ms_since(t0);
     return vr;
   }
-  vr.norm = result.norm();
+  vr.norm = query_norm();
   const double denom = psi_norm * ref_norm;
   vr.fidelity = denom > 0.0 ? (overlap_abs * overlap_abs) / (denom * denom) : 0.0;
   vr.l2_phase_aligned =
@@ -853,6 +952,41 @@ VerifyResult verify_ref(compqsim::SimulationResult& result, std::size_t n,
   }
   vr.wall_ms = steady_ms_since(t0);
   return vr;
+}
+
+VerifyResult verify_ref(compqsim::SimulationResult& result, std::size_t n,
+                        const std::vector<std::complex<double>>& ref, double fidelity_min,
+                        double norm_tol, bool h_only, double h_min) {
+  if (n > 28 || ref.size() != (std::uint64_t{1} << n))
+    throw std::invalid_argument("reference state: dimension mismatch");
+  return verify_ref_batches(n,
+      [&](std::uint64_t base, std::size_t count, std::vector<std::complex<double>>& out) {
+        out.assign(ref.begin() + base, ref.begin() + base + count);
+      }, [&](const auto& idx) { return result.amplitudes(idx); },
+      [&]() { return result.norm(); }, []() {}, fidelity_min, norm_tol, h_only, h_min);
+}
+
+VerifyResult verify_ref_binary(compqsim::SimulationResult& result, std::size_t n,
+                               const std::string& path, double fidelity_min,
+                               double norm_tol, bool h_only, double h_min) {
+  const auto started = std::chrono::steady_clock::now();
+  VerifyResult verification;
+  try {
+    BinaryReferenceReader reader(path, n);
+    verification = verify_ref_batches(n,
+        [&](std::uint64_t, std::size_t count, std::vector<std::complex<double>>& out) {
+          reader.read(count, out);
+        }, [&](const auto& idx) { return result.amplitudes(idx); },
+        [&]() { return result.norm(); }, [&]() { reader.finish(); },
+        fidelity_min, norm_tol, h_only, h_min);
+  } catch (const std::exception& error) {
+    verification.mode = h_only ? "ref-h" : "ref";
+    verification.ran = verification.evaluated = true;
+    verification.passed = false;
+    verification.fail_reason = std::string("streamed reference: ") + error.what();
+  }
+  verification.wall_ms = steady_ms_since(started);
+  return verification;
 }
 
 // 解析参考(GHZ / W):O(n) 次振幅查询即得 overlap,大规模 fidelity
@@ -954,6 +1088,17 @@ std::string verification_json(const VerifyResult& v) {
       f.num("wall_ms", v.wall_ms);
       if (v.mode == "ref-h") {
         f.str("criterion", "H only; no normalized fidelity or norm threshold");
+        if (v.norm >= 0.0 && std::isfinite(v.norm)) f.num("norm", v.norm);
+        else f.null("norm");
+        if (v.ref_norm >= 0.0 && std::isfinite(v.ref_norm)) f.num("ref_norm", v.ref_norm);
+        else f.null("ref_norm");
+        if (v.overlap_abs >= 0.0 && std::isfinite(v.overlap_abs)) {
+          f.num("overlap_abs", v.overlap_abs);
+          f.num("phase", v.phase);
+        } else {
+          f.null("overlap_abs");
+          f.null("phase");
+        }
         if (v.overlap_abs >= 0.0 && std::isfinite(v.overlap_abs))
           f.num("H", 1.0 - std::abs(v.overlap_abs * v.overlap_abs - 1.0));
         else f.null("H");
@@ -1001,7 +1146,7 @@ std::string verification_json(const VerifyResult& v) {
         std::string arr = "[";
         for (std::size_t i = 0; i < v.samples.size(); ++i) {
           if (i > 0) arr += ",";
-          arr += quoted(v.samples[i]);
+          arr += json_quoted(v.samples[i]);
         }
         arr += "]";
         f.raw("samples", arr);
@@ -1014,6 +1159,8 @@ std::string storage_json(const compqsim::StorageSummary& s) {
     f.u64("raw_state_bytes", s.raw_state_bytes);
     f.u64("payload_bytes", s.payload_bytes);
     f.u64("serialized_state_bytes", s.serialized_state_bytes);
+    f.u64("state_metadata_bytes", s.state_metadata_bytes);
+    f.num("reconstruction_gain", s.reconstruction_gain);
     f.u64("block_count", s.block_count);
     f.u64("raw_blocks", s.raw_blocks);
     f.u64("zero_blocks", s.zero_blocks);
@@ -1022,7 +1169,7 @@ std::string storage_json(const compqsim::StorageSummary& s) {
     f.u64("native_planes", s.native_planes);
     f.u64("raw_planes", s.raw_planes);
     f.u64("zero_planes", s.zero_planes);
-    f.str("scope", "final complete state; block envelopes plus payload; no message framing or capacity");
+    f.str("scope", "final complete state; block envelopes plus payload plus global state metadata; no message framing or capacity");
   });
 }
 
@@ -1047,6 +1194,127 @@ std::string codec_work_json(const compqsim::RunStats& st) {
     f.num("decode_ms", st.codec_decode_ms);
     f.num("split_join_ms", st.codec_split_join_ms);
   });
+}
+
+double stage_compression_ratio_mean(const compqsim::RunStats& stats) {
+  if (stats.stage_storage.empty()) return std::numeric_limits<double>::quiet_NaN();
+  long double reciprocal_sum = 0;
+  for (const auto& stage : stats.stage_storage) {
+    if (stage.raw_bytes == 0 || stage.stored_bytes == 0)
+      return std::numeric_limits<double>::quiet_NaN();
+    reciprocal_sum += static_cast<long double>(stage.stored_bytes) / stage.raw_bytes;
+  }
+  return static_cast<double>(stats.stage_storage.size() / reciprocal_sum);
+}
+
+void stage_storage_fields(JsonFields& fields, const compqsim::RunStats& stats) {
+  std::string stages = "[";
+  for (std::size_t i = 0; i < stats.stage_storage.size(); ++i) {
+    if (i) stages += ',';
+    const auto& stage = stats.stage_storage[i];
+    stages += json_section([&](JsonFields& item) {
+      item.u64("stage", stage.stage);
+      item.u64("raw_bytes", stage.raw_bytes);
+      item.u64("stored_bytes", stage.stored_bytes);
+      if (stage.raw_bytes && stage.stored_bytes)
+        item.num("compression_ratio", static_cast<double>(stage.raw_bytes) / stage.stored_bytes);
+      else item.null("compression_ratio");
+    });
+  }
+  stages += ']';
+  fields.raw("stage_storage", stages);
+  fields.str("stage_compression_ratio_mean_method", "harmonic");
+  const double mean = stage_compression_ratio_mean(stats);
+  if (std::isfinite(mean)) fields.num("stage_compression_ratio_mean", mean);
+  else fields.null("stage_compression_ratio_mean");
+}
+
+std::string compression_trials_json(const compqsim::RunStats& st) {
+  std::string trials = "[";
+  for (std::size_t i = 0; i < st.compression_trials.size(); ++i) {
+    if (i) trials += ",";
+    const auto& trial = st.compression_trials[i];
+    trials += json_section([&](JsonFields& t) {
+      t.u64("stage", trial.stage);
+      t.u64("attempt", trial.attempt);
+      t.boolean("accepted", trial.accepted);
+      t.boolean("feasible", trial.feasible);
+      t.u64("search_probe", trial.search_probe);
+      t.boolean("exact", trial.exact);
+      t.num("tau", trial.tau);
+      t.num("factor", trial.factor);
+      t.num("absolute_bound", trial.absolute_bound);
+      t.boolean("compensated_response_active", trial.compensated_response_active);
+      if (trial.compensated_response_active) {
+        t.boolean("proposal_compensated", trial.proposal_compensated);
+        t.boolean("forced_compensated", trial.forced_compensated);
+        t.boolean("compensated_retry", trial.compensated_retry);
+        t.boolean("next_proposal_compensated", trial.next_proposal_compensated);
+        t.boolean("dynamic_response_compensated", trial.dynamic_response_compensated);
+        t.num("retry_factor", trial.retry_factor);
+        t.num("raw_next_factor", trial.raw_next_factor);
+        t.num("compensated_next_factor", trial.compensated_next_factor);
+        t.boolean("compensated_quality_valid", trial.compensated_quality_valid);
+        if (trial.compensated_quality_valid) {
+          t.num("compensated_angle", trial.compensated_angle);
+          t.num("compensated_angle_roundoff", trial.compensated_angle_roundoff);
+          t.num("compensated_log_norm_lower", trial.compensated_log_norm_lower);
+          t.num("compensated_log_norm_upper", trial.compensated_log_norm_upper);
+          t.num("compensated_gain", trial.compensated_gain);
+        }
+      }
+      if (trial.dynamic_lambda_active) {
+        t.boolean("dynamic_model_valid", trial.dynamic_model_valid);
+        t.boolean("dynamic_budget_feedback_active", trial.dynamic_budget_feedback_active);
+        t.boolean("dynamic_first_growth", trial.dynamic_first_growth);
+        t.boolean("dynamic_first_growth_capped", trial.dynamic_first_growth_capped);
+        t.u64("dynamic_update_reason", trial.dynamic_update_reason);
+        t.num("dynamic_a", trial.dynamic_a);
+        t.num("dynamic_p", trial.dynamic_p);
+        t.num("dynamic_lambda_proposal", trial.dynamic_lambda_proposal);
+        t.num("dynamic_lambda_before", trial.dynamic_lambda_before);
+        t.num("dynamic_lambda_after", trial.dynamic_lambda_after);
+        t.num("dynamic_predicted_energy", trial.dynamic_predicted_energy);
+        t.num("dynamic_predicted_log_norm", trial.dynamic_predicted_log_norm);
+        t.num("dynamic_observed_energy", trial.dynamic_observed_energy);
+        t.num("dynamic_mismatch", trial.dynamic_mismatch);
+        t.num("dynamic_energy_log_error", trial.dynamic_energy_log_error);
+        t.num("dynamic_norm_budget_error", trial.dynamic_norm_budget_error);
+        t.num("dynamic_lower_slack", trial.dynamic_lower_slack);
+        t.num("dynamic_upper_slack", trial.dynamic_upper_slack);
+      }
+      t.num("relative_l2", trial.relative_l2);
+      t.num("angle", trial.angle);
+      t.num("log_norm", trial.log_norm);
+      t.boolean("terminal_norm_gain_active", trial.terminal_norm_gain_active);
+      t.boolean("norm_gain_active", trial.norm_gain_active);
+      t.num("input_reconstruction_gain", trial.input_reconstruction_gain);
+      t.num("cumulative_log_norm_lower", trial.cumulative_log_norm_lower);
+      t.num("cumulative_log_norm_upper", trial.cumulative_log_norm_upper);
+      t.num("reconstruction_gain", trial.reconstruction_gain);
+      t.u64("state_metadata_bytes", trial.state_metadata_bytes);
+      if (trial.terminal_norm_gain_active || trial.norm_gain_active || trial.compensated_response_active) {
+        t.num("unscaled_angle", trial.unscaled_angle);
+        t.num("unscaled_log_norm", trial.unscaled_log_norm);
+        t.num("unscaled_relative_l2", trial.unscaled_relative_l2);
+        t.num("norm_gain_alpha_roundoff", trial.norm_gain_alpha_roundoff);
+        t.num("norm_gain_log_norm_lower", trial.norm_gain_log_norm_lower);
+        t.num("norm_gain_log_norm_upper", trial.norm_gain_log_norm_upper);
+        t.num("norm_gain_relative_l2_upper", trial.norm_gain_relative_l2_upper);
+      }
+      t.num("certificate_lower", trial.certificate_lower);
+      t.num("certificate_upper", trial.certificate_upper);
+      t.u64("raw_bytes", trial.raw_bytes);
+      t.u64("stored_bytes", trial.stored_bytes);
+      t.u64("native_compress_calls", trial.native_compress_calls);
+      t.u64("native_planes", trial.native_planes);
+      t.num("wall_ms", trial.wall_ms);
+      t.num("compression_ms", trial.compression_ms);
+      t.num("validation_ms", trial.validation_ms);
+    });
+  }
+  trials += "]";
+  return trials;
 }
 
 struct RecordCtx {
@@ -1101,11 +1369,14 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.str("reference_path", ctx.args.state_file);
     f.str("reference_format", ctx.args.state_format);
     f.str("reference_sha256", ctx.reference_sha);
+    f.str("reference_access", (ctx.args.verify == "ref" || ctx.args.verify == "ref-h")
+        ? (ctx.args.state_format == "binary-fp64" && ctx.session.size == 1
+            ? "streamed-binary-fp64" : "in-memory") : "none");
     std::string meta_json = "{";
     {
       JsonFields m(meta_json);
       for (const auto& kv : ctx.meta) {
-        m.raw(kv.first, quoted(kv.second));
+        m.raw(kv.first, json_quoted(kv.second));
       }
     }
     meta_json += "}";
@@ -1138,6 +1409,52 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.str("error_control", control_name(ctx.args.error_control));
     f.num("rms_tolerance", ctx.args.rms_tolerance);
     f.num("fidelity_target", ctx.args.fidelity_target);
+    f.num("research_fidelity_angle_usage_percent", COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT);
+    f.num("research_fidelity_compensated_response", COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE);
+    f.num("research_fidelity_compensated_retry_percent", COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT);
+    f.boolean("research_fidelity_angle_usage_strict", COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT < 100);
+#if COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 1
+    f.str("research_fidelity_stage_norm_gain", "rescue");
+#elif COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 2
+    f.str("research_fidelity_stage_norm_gain", "always");
+#else
+    f.str("research_fidelity_stage_norm_gain", "off");
+#endif
+#if COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN
+    f.str("research_fidelity_terminal_norm_gain", "pfplraw_abs_aos_baseline_final_rescue_fp32");
+#else
+    f.str("research_fidelity_terminal_norm_gain", "off");
+#endif
+    f.num("research_fidelity_growth_cap", COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP);
+    f.num("research_fidelity_first_growth_cap", COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP);
+#if COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION
+    f.str("research_fidelity_interpolation", "log_abs");
+#else
+    f.str("research_fidelity_interpolation", "linear_abs");
+#endif
+#if defined(COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA) && COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA
+#if COMPQSIM_RESEARCH_FIDELITY_BUDGET_FEEDBACK
+#if COMPQSIM_RESEARCH_FIDELITY_TERMINAL_FEEDBACK
+    f.str("research_fidelity_dynamic_lambda", "terminal_budget_feedback_v3");
+#else
+    f.str("research_fidelity_dynamic_lambda", "budget_feedback_v2");
+#endif
+#else
+    f.str("research_fidelity_dynamic_lambda", "mismatch_ema_v1");
+#endif
+#else
+    f.str("research_fidelity_dynamic_lambda", "off");
+#endif
+#if defined(COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH) && COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH
+    f.str("research_fidelity_parameter_search", "budget_local_bracket");
+#else
+    f.str("research_fidelity_parameter_search", "fixed_growth_cap");
+#endif
+#if defined(COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM) && COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
+    f.str("fidelity_accumulation", "square_sum_research_no_guarantee");
+#else
+    f.str("fidelity_accumulation", "triangle");
+#endif
     const char* search = ctx.args.fidelity_search == compqsim::FidelitySearch::kGentle ? "gentle"
         : ctx.args.fidelity_search == compqsim::FidelitySearch::kFinalSearch ? "final-search"
         : ctx.args.fidelity_search == compqsim::FidelitySearch::kCombined ? "combined" : "baseline";
@@ -1190,6 +1507,8 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
           r.raw("storage", storage_json((*ctx.reps)[i].storage));
           r.raw("verification", verification_json((*ctx.reps)[i].verification));
           r.raw("codec_work", codec_work_json((*ctx.reps)[i].codec_stats));
+          r.raw("compression_trials", compression_trials_json((*ctx.reps)[i].codec_stats));
+          stage_storage_fields(r, (*ctx.reps)[i].codec_stats);
           if ((*ctx.reps)[i].has_stats) {
             r.num("host_submit_ms", (*ctx.reps)[i].host_submit_ms);
             r.num("device_ms", (*ctx.reps)[i].device_ms);
@@ -1263,36 +1582,8 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
         f.num("codec_validation_ms", st->codec_validation_ms);
         f.num("codec_decode_ms", st->codec_decode_ms);
         f.num("codec_split_join_ms", st->codec_split_join_ms);
-        std::string trials = "[";
-        for (std::size_t i = 0; i < st->compression_trials.size(); ++i) {
-          if (i) trials += ",";
-          const auto& trial = st->compression_trials[i];
-          trials += json_section([&](JsonFields& t) {
-            t.u64("stage", trial.stage);
-            t.u64("attempt", trial.attempt);
-            t.boolean("accepted", trial.accepted);
-            t.boolean("feasible", trial.feasible);
-            t.u64("search_probe", trial.search_probe);
-            t.boolean("exact", trial.exact);
-            t.num("tau", trial.tau);
-            t.num("factor", trial.factor);
-            t.num("absolute_bound", trial.absolute_bound);
-            t.num("relative_l2", trial.relative_l2);
-            t.num("angle", trial.angle);
-            t.num("log_norm", trial.log_norm);
-            t.num("certificate_lower", trial.certificate_lower);
-            t.num("certificate_upper", trial.certificate_upper);
-            t.u64("raw_bytes", trial.raw_bytes);
-            t.u64("stored_bytes", trial.stored_bytes);
-            t.u64("native_compress_calls", trial.native_compress_calls);
-            t.u64("native_planes", trial.native_planes);
-            t.num("wall_ms", trial.wall_ms);
-            t.num("compression_ms", trial.compression_ms);
-            t.num("validation_ms", trial.validation_ms);
-          });
-        }
-        trials += "]";
-        f.raw("compression_trials", trials);
+        f.raw("compression_trials", compression_trials_json(*st));
+        stage_storage_fields(f, *st);
         if (collected) {
           f.u64("stages", st->stages);
           f.u64("groups", st->groups);
@@ -1393,7 +1684,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     if (i > 0) {
       json += ",";
     }
-    json += quoted(sections[i].first) + ":" + sections[i].second;
+    json += json_quoted(sections[i].first) + ":" + sections[i].second;
   }
   json += "}";
   return json;
@@ -1466,6 +1757,8 @@ int main(int argc, char** argv) {
   std::vector<std::byte> qasm_vec;
   std::vector<std::byte> ref_state_text;
   const bool uses_reference = args.verify == "ref" || args.verify == "ref-h";
+  const bool stream_reference = uses_reference && args.state_format == "binary-fp64" &&
+                                session.size == 1;
 
   // 统一失败出口:输入/解析/配置类错误各 rank 一致到达;rank 0 落盘记录。
   // 不能用于执行中途(此时可能已破坏集合对齐)—— 那类失败走 MPI_Abort。
@@ -1514,10 +1807,20 @@ int main(int argc, char** argv) {
         if (input_error.empty() && uses_reference) {
           if (args.state_file.empty()) {
             input_error = "--verify ref/ref-h requires --state-file";
-          } else if (!read_file_bytes(args.state_file, ref_state_text, err)) {
-            input_error = args.state_file + ": " + err;
-          } else if (ref_state_text.size() > (std::uint64_t{3} << 30)) {
-            input_error = "reference state file >3GiB; --verify ref is for <=24q";
+          } else if (!stream_reference) {
+            std::error_code file_error;
+            const auto extent = std::filesystem::file_size(args.state_file, file_error);
+            if (file_error) {
+              input_error = args.state_file + ": cannot determine reference size";
+            } else if (extent >
+                       (std::uint64_t{args.state_format == "binary-fp64" ? 4u : 3u} << 30)) {
+              input_error = "in-memory reference exceeds binary 4 GiB or text 3 GiB limit";
+            } else if (session.size > 1 && extent >
+                       std::uint64_t(std::numeric_limits<int>::max())) {
+              input_error = "reference larger than MPI count limit requires one rank";
+            } else if (!read_file_bytes(args.state_file, ref_state_text, err)) {
+              input_error = args.state_file + ": " + err;
+            }
           }
         }
       }
@@ -1540,7 +1843,9 @@ int main(int argc, char** argv) {
     }
     const auto t_b0 = std::chrono::steady_clock::now();
     compqsim::communication::broadcast_bytes(qasm_vec, 0);
-    if (uses_reference) {
+    // The frozen broadcast API has an int count. A singleton already owns
+    // every reference byte; do not truncate a 4 GiB buffer through that API.
+    if (uses_reference && session.size > 1) {
       compqsim::communication::broadcast_bytes(ref_state_text, 0);
     }
     const double broadcast_ms = steady_ms_since(t_b0);
@@ -1608,10 +1913,10 @@ int main(int argc, char** argv) {
     }
     const std::size_t effective_b = resolved.block_qubits;
     const std::size_t effective_g = resolved.group_qubits;
-    if (uses_reference && n > 24) {
+    if (uses_reference && (n > 32 ||
+        (n > 24 && (args.state_format != "binary-fp64" || session.size != 1)))) {
       return fail_uniform("config_error",
-                          "--verify ref limited to <=24q (got n=" + std::to_string(n) +
-                              "); use light/analytic tiers at scale");
+                          "full reference requires <=32q; above 24q use streamed binary-fp64 and one rank");
     }
 
     std::vector<std::complex<double>> reference;
@@ -1619,8 +1924,12 @@ int main(int argc, char** argv) {
     const auto ref_parse_start = std::chrono::steady_clock::now();
     if (uses_reference) {
       try {
-        reference = parse_reference(ref_state_text, n, args.state_format);
-        reference_sha = Sha256::hex_of(ref_state_text);
+        if (stream_reference) {
+          reference_sha = inspect_binary_reference(args.state_file, n);
+        } else {
+          reference = parse_reference(ref_state_text, n, args.state_format);
+          reference_sha = Sha256::hex_of(ref_state_text);
+        }
       } catch (const std::invalid_argument& e) {
         return fail_uniform("config_error", std::string("reference: ") + e.what());
       }
@@ -1630,8 +1939,11 @@ int main(int argc, char** argv) {
     auto verify_one = [&](compqsim::SimulationResult& result) {
       VerifyResult verification;
       if (uses_reference) {
-        verification = verify_ref(result, n, reference, args.fidelity_min, args.norm_tol,
-                                  args.verify == "ref-h", args.h_min);
+        verification = stream_reference
+            ? verify_ref_binary(result, n, args.state_file, args.fidelity_min, args.norm_tol,
+                                args.verify == "ref-h", args.h_min)
+            : verify_ref(result, n, reference, args.fidelity_min, args.norm_tol,
+                         args.verify == "ref-h", args.h_min);
       } else if (args.verify == "light") {
         verification = verify_light(result, n, args.norm_tol);
       } else if (args.verify == "analytic:ghz" || args.verify == "analytic:w") {
@@ -1745,8 +2057,8 @@ int main(int argc, char** argv) {
     // 与 rank0 主记录的全局归约值分工,见 RunDiag 注释)。----
     if (!args.out.empty()) {
       std::string diag = "{";
-      diag += "\"label\":" + quoted(args.label);
-      diag += ",\"mode\":" + quoted(args.mode);
+      diag += "\"label\":" + json_quoted(args.label);
+      diag += ",\"mode\":" + json_quoted(args.mode);
       diag += ",\"rank\":" + std::to_string(session.rank);
       diag += ",\"local_rank\":" + std::to_string(session.local_rank);
       diag += ",\"runs\":[";

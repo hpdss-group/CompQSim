@@ -11,6 +11,7 @@
 
 #if COMPQSIM_HIPPFPL
 #include <hippfpl/codec.hpp>
+#include <hippfpl/fp32_format.hpp>
 #include "backend/hip/native_workspace.hpp"
 #endif
 #if COMPQSIM_HIPSZ
@@ -19,6 +20,12 @@
 
 namespace compqsim::backend::hip {
 namespace {
+#if COMPQSIM_HIPPFPL
+static_assert(compression::kPfplFp32GridPacketMagic == hippfpl::kFp32GridPacketMagic);
+static_assert(compression::kPfplFp32SelectiveGridPacketMagic == hippfpl::kFp32SelectiveGridPacketMagic);
+static_assert(compression::kPfplFp32ChunkGridFlag == hippfpl::kFp32ChunkGridFlag);
+static_assert(compression::kPfplFp32ChunkLengthMask == hippfpl::kFp32ChunkLengthMask);
+#endif
 using compression::BlockQuality;
 using compression::PayloadLayout;
 using compression::PlaneKind;
@@ -208,15 +215,31 @@ __global__ void validate_native_packet(const unsigned char* packet, std::size_t 
   bool valid = stored >= (pcodec ? 64u : 16u);
   if (valid && !pcodec) {
     const std::size_t bytes = n * sizeof(float), chunks = (bytes + 16383) / 16384;
-    valid = load_le(packet, 8) == bytes && stored >= 16 + 2 * chunks &&
-            double(__uint_as_float(unsigned(load_le(packet + 8, 4)))) == eb &&
-            load_le(packet + 12, 4) == 0;
+    const auto header = load_le(packet, 8);
+    const auto version = unsigned(header >> 32);
+    const bool selective = version == compression::kPfplFp32SelectiveGridPacketMagic;
+    const float advertised = __uint_as_float(unsigned(load_le(packet + 8, 4)));
+    bool format_valid = version == 0 && load_le(packet + 12, 4) == 0;
+#if COMPQSIM_HIPPFPL
+    if (version == hippfpl::kFp32GridPacketMagic || selective) {
+      const float grid = __uint_as_float(unsigned(load_le(packet + 12, 4)));
+      // The smaller grid is a reconstruction parameter. The block metadata
+      // and strict round-trip check retain the advertised ABS allowance.
+      format_valid = grid >= std::numeric_limits<float>::min() &&
+                     isfinite(grid) && grid <= advertised;
+    }
+#endif
+    valid = (header & 0xffffffffULL) == bytes && format_valid &&
+            stored >= 16 + 2 * chunks && double(advertised) == eb;
     std::size_t total = 16 + 2 * chunks;
     for (std::size_t i = 0; valid && i < chunks; ++i) {
-      const std::size_t len = std::size_t(load_le(packet + 16 + 2 * i, 2));
+      const auto entry = load_le(packet + 16 + 2 * i, 2);
+      const std::size_t len = std::size_t(selective ? entry & compression::kPfplFp32ChunkLengthMask : entry);
       const std::size_t left = bytes - i * 16384;
       valid = len && len <= (left < 16384 ? left : 16384) && total <= stored &&
-              len <= stored - total;
+              len <= stored - total &&
+              !(selective && (entry & compression::kPfplFp32ChunkGridFlag) &&
+                len == (left < 16384 ? left : 16384));
       total += len;
     }
     valid &= total == stored;

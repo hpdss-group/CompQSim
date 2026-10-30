@@ -239,6 +239,56 @@ TEST_CASE("v2 mixed stream envelopes retain codec identity and exact serialized 
   CHECK(serialized_bytes == bytes.size() - 13);
 }
 
+TEST_CASE("host ingress preserves versioned PFPL grid and its external ABS",
+          "[wire][fidelity-aos][quantizer-boundary]") {
+  for (const auto* codec : {"pfpl", "pfpl_raw", "pfpl_xor"}) {
+    CAPTURE(codec);
+    auto block = interleaved_block(1, codec);
+    const auto legacy = comm::encode_message(MessageType::kBlockSingle, {&block});
+    constexpr std::size_t offset = 13 + 29;
+    const float bound = float(std::get<cf::InterleavedParams>(block.meta.params).error_bound);
+    auto versioned = legacy;
+    put_le(versioned.data() + offset + 4, cf::kPfplFp32GridPacketMagic, 4);
+    const auto with_grid = [&](float grid) {
+      auto message = versioned;
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, &grid, sizeof(bits));
+      put_le(message.data() + offset + 12, bits, 4);
+      return message;
+    };
+    for (const float grid : {bound, bound * 0.5f}) {
+      const auto message = with_grid(grid);
+      const auto decoded = comm::decode_message(message.data(), message.size());
+      REQUIRE(decoded.size() == 1);
+      CHECK(std::get<cf::InterleavedParams>(decoded[0].meta.params).error_bound == double(bound));
+      CHECK(std::memcmp(mem::block_payload_read(decoded[0]), message.data() + offset,
+                        decoded[0].meta.payload_len) == 0);
+    }
+    for (const float grid : {0.0f, -bound, bound * 2, std::numeric_limits<float>::denorm_min(),
+                             std::numeric_limits<float>::infinity(),
+                             std::numeric_limits<float>::quiet_NaN()}) {
+      const auto message = with_grid(grid);
+      CHECK_THROWS_AS(comm::decode_message(message.data(), message.size()), std::invalid_argument);
+    }
+    auto unknown = with_grid(bound);
+    unknown[offset + 4] ^= std::byte{1};
+    CHECK_THROWS_AS(comm::decode_message(unknown.data(), unknown.size()), std::invalid_argument);
+    auto selective = with_grid(bound * 0.5f);
+    put_le(selective.data() + offset + 4, cf::kPfplFp32SelectiveGridPacketMagic, 4);
+    // Only the first chunk uses the finer grid. Length accounting must strip
+    // its flag while preserving both the flag and the advertised ABS on wire.
+    put_le(selective.data() + offset + 16, 32 | cf::kPfplFp32ChunkGridFlag, 2);
+    const auto decoded = comm::decode_message(selective.data(), selective.size());
+    REQUIRE(decoded.size() == 1);
+    CHECK(std::get<cf::InterleavedParams>(decoded[0].meta.params).error_bound == double(bound));
+    CHECK(std::memcmp(mem::block_payload_read(decoded[0]), selective.data() + offset,
+                      decoded[0].meta.payload_len) == 0);
+    put_le(selective.data() + offset + 4, cf::kPfplFp32GridPacketMagic, 4);
+    CHECK_THROWS_AS(comm::decode_message(selective.data(), selective.size()), std::invalid_argument);
+    CHECK(comm::decode_message(legacy.data(), legacy.size()).size() == 1);
+  }
+}
+
 TEST_CASE("interleaved PFPL metadata rejects incompatible bounds layouts and geometry",
           "[wire][fidelity-aos]") {
   auto block = interleaved_block(1, "pfpl_raw");

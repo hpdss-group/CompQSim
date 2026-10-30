@@ -35,6 +35,11 @@ struct StageQuality {
   double log_norm = 0.0;
   double relative_l2 = 0.0;
   bool valid = false;
+  // Interval for the real FP32 reconstruction multiplication. Raw trials use
+  // the measured log_norm as both endpoints.
+  bool norm_interval = false;
+  double log_norm_lower = 0.0;
+  double log_norm_upper = 0.0;
 };
 
 // CPU measurement helpers; FP32 inputs are promoted before multiplication.
@@ -71,13 +76,20 @@ class ErrorController {
  public:
   ErrorController(ControlMode mode, double rms_tolerance,
                   double fidelity_target, std::size_t stage_count,
-                  bool gentle_rejection = false);
+                  bool gentle_rejection = false, bool normalize_proposals = false);
 
   TrialProposal proposal() const;
   bool accepts(const StageQuality& candidate) const;
   // A rejected candidate only changes the next proposal, never the ledger.
   // Exact failure is terminal. A new proposal still requires a real round trip.
   void reject(const StageQuality& candidate);
+  // Explicit compensated response; the caller must apply the newly measured
+  // gain on every retry selected by this model. corrected.alpha includes the
+  // fixed angle_roundoff, and corrected must carry its gain norm interval.
+  // False means unavailable and leaves factor, attempt and ledger unchanged.
+  // True only changes the next proposal; it never accepts an unmeasured state.
+  bool reject_compensated(const StageQuality& corrected,
+                          double angle_roundoff = 0.0);
   // Changes only a live lossy H proposal. The new factor is not an acceptance
   // decision; candidates still require a real round trip and the same ledger.
   void set_trial_factor(double factor);
@@ -91,6 +103,12 @@ class ErrorController {
   double predict_next_factor(const StageQuality& accepted_quality,
                              const TrialProposal& accepted_proposal,
                              bool absolute, bool calibrated = false) const;
+  // ABS-only forecast for a candidate that will actually retain its gain.
+  // Does not change the original raw/always API or its response selection.
+  // Zero explicitly denotes an unavailable forecast, including zero response.
+  double predict_compensated_factor(const StageQuality& corrected,
+                                   const TrialProposal& accepted_proposal,
+                                   double angle_roundoff = 0.0) const;
   // Rechecks acceptance; the caller publishes the accepted transaction before
   // advancing this ledger. Failed/retried attempts are never committed here.
   void commit(const StageQuality& candidate);
@@ -99,9 +117,18 @@ class ErrorController {
   std::size_t completed_stages() const noexcept { return completed_stages_; }
   double used_angle() const noexcept { return used_angle_; }
   double used_log_norm() const noexcept { return used_log_norm_; }
+  double used_log_norm_lower() const noexcept { return used_log_norm_lower_; }
+  double used_log_norm_upper() const noexcept { return used_log_norm_upper_; }
+  // Research angular allowance only: the ledger retains measured angles while
+  // acceptance and forecasts evaluate their once-scaled budget equivalent.
+  // Exact and RMS controllers retain their original semantics.
+  double angle_usage_ratio() const noexcept;
+  double budget_angle(double actual_angle) const noexcept;
 
  private:
+  bool satisfies_lower_budget(double lower_log_overlap, double delta) const;
   bool accepts_increment(double alpha, double log_norm) const;
+  bool accepts_interval(double alpha, double lower, double upper) const;
   double model_scale(const StageQuality& candidate) const;
 
   ControlMode mode_;
@@ -110,10 +137,13 @@ class ErrorController {
   double angle_cap_;
   std::size_t stage_count_;
   bool gentle_rejection_;
+  bool normalize_proposals_;
   std::size_t completed_stages_ = 0;
   unsigned attempt_ = 0;
   double used_angle_ = 0.0;
   double used_log_norm_ = 0.0;
+  double used_log_norm_lower_ = 0.0;
+  double used_log_norm_upper_ = 0.0;
   double factor_ = 1.5;
 };
 

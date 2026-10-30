@@ -3,6 +3,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +20,7 @@
 #include "communication/wire_format.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/execution_session.hpp"
+#include "compqsim/simulator.hpp"
 #include "compression/error_control.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
@@ -45,10 +48,11 @@ Options transaction_options() {
   return options;
 }
 
-Circuit transaction_circuit(int ranks) {
-  unsigned n = 6;
+Circuit transaction_circuit(int ranks, unsigned minimum_qubits = 6,
+                            unsigned group_qubits = 3) {
+  unsigned n = minimum_qubits;
   // Every rank executes at least two windows even in the larger MPI fixtures.
-  while ((std::uint64_t{1} << (n - 3)) < 2 * std::uint64_t(ranks)) ++n;
+  while ((std::uint64_t{1} << (n - group_qubits)) < 2 * std::uint64_t(ranks)) ++n;
   CircuitBuilder builder(n);
   for (unsigned q = 0; q < n; ++q)
     builder.ry(.21 + .03 * q, q).rz(-.17 + .07 * q, q);
@@ -59,6 +63,7 @@ Circuit transaction_circuit(int ranks) {
 
 class RejectingQualityContext final : public ExecutionContext {
  public:
+  enum class Rejection { kEveryLossy, kFinalProbes };
   struct Trial {
     bool exact;
     std::size_t expected_blocks;
@@ -68,8 +73,10 @@ class RejectingQualityContext final : public ExecutionContext {
     bool valid_summary = false;
   };
 
-  RejectingQualityContext(std::unique_ptr<ExecutionContext> real, bool last)
-      : real_(std::move(real)), last_(last) {}
+  RejectingQualityContext(std::unique_ptr<ExecutionContext> real, bool last,
+                          Rejection mode = Rejection::kEveryLossy,
+                          std::size_t final_stage = 0)
+      : real_(std::move(real)), last_(last), mode_(mode), final_stage_(final_stage) {}
 
   std::uint64_t workspace_amplitudes() const override {
     return real_->workspace_amplitudes();
@@ -132,7 +139,12 @@ class RejectingQualityContext final : public ExecutionContext {
     auto blocks = real_->take_trial_quality();
     auto& trial = trials.back();
     trial.observed_blocks = blocks.size();
-    if (!trial.exact && !blocks.empty()) {
+    const auto& previous = real_->stats().compression_trials;
+    const bool reject = mode_ == Rejection::kEveryLossy ||
+        std::any_of(previous.begin(), previous.end(), [&](const auto& prior) {
+          return prior.stage == final_stage_ && prior.feasible;
+        });
+    if (reject && !trial.exact && !blocks.empty()) {
       trial.injected_index = last_ ? blocks.size() - 1 : 0;
       // Exact moments of u=(1), v=(10): finite, internally consistent, and
       // deliberately outside H's norm budget even if this window was all zero.
@@ -152,6 +164,8 @@ class RejectingQualityContext final : public ExecutionContext {
  private:
   std::unique_ptr<ExecutionContext> real_;
   bool last_;
+  Rejection mode_;
+  std::size_t final_stage_;
 };
 
 comm::ExchangeConfig exchange_config(const Options& options, const StateLayout& layout) {
@@ -330,6 +344,122 @@ TEST_CASE("whole-stage rejection replays early and late windows from the origina
           "[integration][transaction][replay]") {
   SECTION("first window supplies the rejected quality") { require_replay_from_source(false); }
   SECTION("last window supplies the rejected quality") { require_replay_from_source(true); }
+}
+
+TEST_CASE("final search retains its earlier candidate when later real probes are rejected",
+          "[integration][transaction][fidelity-search][earlier-candidate][stage-storage]") {
+  using namespace compqsim;
+  const auto session = execution_session_info();
+  auto options = transaction_options();
+  options.block_qubits = 12;
+  options.group_qubits = 13;
+  options.fidelity_layout = FidelityLayout::kInterleaved;
+  const auto circuit = transaction_circuit(session.size, 14, options.group_qubits);
+  const auto planned = plan(circuit, options);
+  REQUIRE(planned.stages.size() >= 2);
+  const auto final_stage = planned.stages.size() - 1;
+  const auto expected = test::reference_statevector(circuit);
+  std::vector<std::uint64_t> indices(expected.size());
+  std::iota(indices.begin(), indices.end(), std::uint64_t{0});
+  const auto check_reference = [&](const std::vector<std::complex<double>>& values) {
+    REQUIRE(values.size() == expected.size());
+    std::complex<double> overlap{};
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      REQUIRE(std::isfinite(values[i].real()));
+      REQUIRE(std::isfinite(values[i].imag()));
+      overlap += std::conj(expected[i]) * values[i];
+    }
+    CHECK(1.0 - std::abs(1.0 - std::norm(overlap)) >= options.fidelity_target);
+  };
+
+  auto& manager = memory::MemoryManager::instance();
+  REQUIRE(manager.sets_empty());
+  std::vector<std::complex<double>> baseline_values;
+  std::vector<CompressionTrialStats> baseline_trials;
+  std::vector<double> baseline_bounds;
+  std::uint64_t baseline_bytes = 0;
+  {
+    auto baseline = simulate(circuit, options);
+    baseline_values = baseline.amplitudes(indices);
+    baseline_trials = baseline.stats().compression_trials;
+    baseline_bounds = baseline.stats().encode_round_error_bounds;
+    baseline_bytes = baseline.storage_summary().serialized_state_bytes;
+    check_reference(baseline_values);
+  }
+  REQUIRE(manager.sets_empty());
+  REQUIRE_FALSE(baseline_trials.empty());
+
+  options.fidelity_search = FidelitySearch::kFinalSearch;
+  {
+    // Every encode and packet is real. Only the later probes' measured quality
+    // is replaced, so this coverage does not depend on a quantizer's winner.
+    RejectingQualityContext context(create_execution_context(options, planned), false,
+        RejectingQualityContext::Rejection::kFinalProbes, final_stage);
+    CompressedState state(planned.layout, session.rank, session.size);
+    initialize_state(state, options, context);
+    comm::MpiBlockExchange exchange(exchange_config(options, planned.layout));
+    const WindowScheduler scheduler(session.size);
+    auto distribution = execute_distributed(planned, state, options, context, exchange, scheduler);
+    const auto& trials = context.stats().compression_trials;
+    REQUIRE(trials.size() == baseline_trials.size() + 2);
+    const auto& stages = context.stats().stage_storage;
+    REQUIRE(stages.size() == planned.stages.size());
+    REQUIRE(context.trials.size() == trials.size());
+    REQUIRE(context.stats().native_compress_calls > 0);
+    std::size_t chosen = trials.size();
+    unsigned probes = 0;
+    for (std::size_t i = 0; i < trials.size(); ++i) {
+      CAPTURE(i);
+      const auto& trial = trials[i];
+      const auto& observed = context.trials[i];
+      if (i < baseline_trials.size()) {
+        const auto& baseline = baseline_trials[i];
+        CHECK_FALSE(observed.injected);
+        CHECK(trial.stage == baseline.stage);
+        CHECK(trial.attempt == baseline.attempt);
+        CHECK(trial.accepted == baseline.accepted);
+        CHECK(trial.factor == baseline.factor);
+        CHECK(trial.tau == baseline.tau);
+        CHECK(trial.stored_bytes == baseline.stored_bytes);
+        CHECK(trial.angle == baseline.angle);
+        CHECK(trial.log_norm == baseline.log_norm);
+        CHECK(trial.certificate_lower == baseline.certificate_lower);
+        CHECK(trial.certificate_upper == baseline.certificate_upper);
+      } else {
+        CHECK(observed.injected);
+        CHECK(observed.valid_summary);
+        CHECK(trial.stage == final_stage);
+        CHECK(trial.search_probe != 0);
+        CHECK_FALSE(trial.feasible);
+        CHECK_FALSE(trial.accepted);
+        ++probes;
+      }
+      if (trial.stage == final_stage && trial.accepted) {
+        REQUIRE(chosen == trials.size());
+        chosen = i;
+      }
+      if (trial.accepted) {
+        REQUIRE(trial.stage < stages.size());
+        CHECK(stages[trial.stage].stage == trial.stage);
+        CHECK(stages[trial.stage].raw_bytes == trial.raw_bytes);
+        CHECK(stages[trial.stage].stored_bytes == trial.stored_bytes);
+      }
+    }
+    CHECK(probes == 2);
+    REQUIRE(chosen + 1 < trials.size());
+    CHECK(chosen + 1 == baseline_trials.size());
+    CHECK(context.stats().encode_round_error_bounds == baseline_bounds);
+    const auto run_id = comm::allocate_run_id();
+    auto result = make_simulation_result(std::move(state), std::move(distribution),
+        circuit.global_phase, context.stats(), options, run_id);
+    CHECK(result.storage_summary().serialized_state_bytes == baseline_bytes);
+    CHECK(result.storage_summary().serialized_state_bytes == trials[chosen].stored_bytes);
+    CHECK(stages.back().stored_bytes == trials[chosen].stored_bytes);
+    const auto values = result.amplitudes(indices);
+    CHECK(values == baseline_values);
+    check_reference(values);
+  }
+  CHECK(manager.sets_empty());
 }
 
 TEST_CASE("explicit device budget rejects context before private allocation",

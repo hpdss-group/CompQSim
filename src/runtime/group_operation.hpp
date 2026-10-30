@@ -35,7 +35,8 @@ class GroupOperation {
                  const BlockGroupIterator& it, std::uint64_t group,
                  const Options& options, ExecutionContext& context,
                  std::vector<const compression::CompressedBlock*> inputs,
-                 std::vector<bool> device_outputs);
+                 std::vector<bool> device_outputs,
+                 float input_reconstruction_gain = 1.0f);
   ~GroupOperation();
   GroupOperation(GroupOperation&& other) noexcept;
   GroupOperation& operator=(GroupOperation&& other) noexcept;
@@ -69,6 +70,7 @@ class GroupOperation {
   const StagePreparation* prep_ = nullptr;
   const BlockGroupIterator* it_ = nullptr;
   std::uint64_t group_ = 0;
+  float input_reconstruction_gain_ = 1.0f;
   const Options* options_ = nullptr;
   ExecutionContext* context_ = nullptr;
   std::vector<const compression::CompressedBlock*> inputs_;

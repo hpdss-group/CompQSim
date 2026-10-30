@@ -58,6 +58,17 @@ class CompressedState {
   // 本状态的存储集合身份(0 = 空门面)。
   std::uint64_t storage_set() const noexcept { return set_; }
 
+  // Decode each component, then multiply by this whole-state FP32 gain and
+  // round to FP32 before exposing amplitudes. The stage-norm research path
+  // also applies it once per materialized group before subsequent gates.
+  // This global metadata is independent of every block's codec; it must never
+  // be applied independently as a different normalization for each block.
+  float reconstruction_gain() const noexcept { return reconstruction_gain_; }
+  void set_reconstruction_gain(float gain);
+  std::uint64_t state_metadata_bytes() const noexcept {
+    return reconstruction_gain_ == 1.0f ? 0 : sizeof(float);
+  }
+
   // ---- 持有集合 ----
   std::uint64_t held_count() const noexcept;
   bool is_held(BlockId id) const noexcept;
@@ -91,6 +102,7 @@ class CompressedState {
   int shard_rank_ = 0;
   BlockPlacement placement_;
   std::uint64_t set_ = 0;  // MemoryManager 存储集合身份
+  float reconstruction_gain_ = 1.0f;
 };
 
 }  // namespace compqsim

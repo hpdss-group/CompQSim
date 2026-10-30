@@ -1,5 +1,6 @@
 #include "runtime/group_operation.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -24,11 +25,13 @@ GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
                                const BlockGroupIterator& it, std::uint64_t group,
                                const Options& options, ExecutionContext& context,
                                std::vector<const compression::CompressedBlock*> inputs,
-                               std::vector<bool> device_outputs)
+                               std::vector<bool> device_outputs,
+                               float input_reconstruction_gain)
     : stage_(&stage),
       prep_(&prep),
       it_(&it),
       group_(group),
+      input_reconstruction_gain_(input_reconstruction_gain),
       options_(&options),
       context_(&context),
       inputs_(std::move(inputs)),
@@ -41,6 +44,9 @@ GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
   if (inputs_.size() != blocks_per_group) {
     throw_invalid("GroupOperation: inputs size " + std::to_string(inputs_.size()) +
                   " != blocks per group " + std::to_string(blocks_per_group));
+  }
+  if (!(input_reconstruction_gain_ > 0.0f) || !std::isfinite(input_reconstruction_gain_)) {
+    throw_invalid("GroupOperation: input reconstruction gain must be finite and positive");
   }
   submit_inputs();
   phase_ = Phase::kInputs;
@@ -68,6 +74,12 @@ void GroupOperation::submit_inputs() {
 }
 
 void GroupOperation::submit_gates() {
+  // All block decodes are ordered on the same stream. Apply the one whole-state
+  // FP32 gain once to this group's valid range, including Raw/Zero inputs,
+  // before any gate. A rejected stage rebuilds from the unchanged source.
+  if (input_reconstruction_gain_ != 1.0f) {
+    context_->scale_working_set({double(input_reconstruction_gain_), 0.0});
+  }
   submit_gate_template(*stage_, *prep_, *it_, group_, *context_);
 }
 
@@ -184,6 +196,7 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       prep_(other.prep_),
       it_(other.it_),
       group_(other.group_),
+      input_reconstruction_gain_(other.input_reconstruction_gain_),
       options_(other.options_),
       context_(other.context_),
       inputs_(std::move(other.inputs_)),
@@ -205,6 +218,7 @@ GroupOperation& GroupOperation::operator=(GroupOperation&& other) noexcept {
     prep_ = other.prep_;
     it_ = other.it_;
     group_ = other.group_;
+    input_reconstruction_gain_ = other.input_reconstruction_gain_;
     options_ = other.options_;
     context_ = other.context_;
     inputs_ = std::move(other.inputs_);

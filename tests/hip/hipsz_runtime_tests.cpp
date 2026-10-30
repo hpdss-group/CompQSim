@@ -68,13 +68,14 @@ DistRun run_dist(const Circuit& circuit, const Options& options) {
 }  // namespace
 
 TEST_CASE("interleaved ABS empty circuit retains original encoded seed and zero templates",
-          "[runtime][hipsz-interleaved]") {
+          "[runtime][hipsz-interleaved][stage-storage]") {
   const auto circuit = CircuitBuilder(14).build();
   auto options = compqsim::test::runtime_options(12, 13, "hipsz", 1e-6);
   REQUIRE(compqsim::plan(circuit, options).stages.empty());
   auto result = compqsim::simulate(circuit, options);
   REQUIRE(result.stats().encode_round_error_bounds.size() == 1);
   CHECK(result.stats().encode_round_error_bounds.front() == options.abs_error_bound);
+  CHECK(result.stats().stage_storage.empty());
   CHECK(result.stats().native_compress_calls == 2);  // One zero template, one |0> block.
   const auto storage = result.storage_summary();
   CHECK(storage.block_count == 4);
@@ -91,13 +92,14 @@ TEST_CASE("interleaved ABS empty circuit retains original encoded seed and zero 
 }
 
 TEST_CASE("interleaved ABS preserves multi-stage FP32 simulation and complete storage",
-          "[runtime][hipsz-interleaved]") {
+          "[runtime][hipsz-interleaved][stage-storage]") {
   CircuitBuilder builder(14);
   for (unsigned q = 0; q < 14; ++q) builder.ry(.13 + .031*q, q).rz(-.17 + .017*q, q);
   builder.cnot(0, 12).ry(.37, 13).cnot(3, 12).rx(.23, 13).ry(-.31, 12);
   const auto circuit = builder.build();
   auto options = compqsim::test::runtime_options(12, 13, "hipsz", 1e-6);
-  REQUIRE(compqsim::plan(circuit, options).stages.size() >= 2);
+  const auto planned = compqsim::plan(circuit, options);
+  REQUIRE(planned.stages.size() >= 2);
   const auto reference = compqsim::test::reference_statevector(circuit);
   auto result = compqsim::simulate(circuit, options);
   const auto values = compqsim::test::all_amplitudes(result, 14);
@@ -111,6 +113,17 @@ TEST_CASE("interleaved ABS preserves multi-stage FP32 simulation and complete st
   CHECK(storage.block_count == storage.raw_blocks + storage.zero_blocks + storage.interleaved_blocks);
   CHECK(storage.serialized_state_bytes == storage.payload_bytes +
         21 * storage.block_count + 10 * storage.interleaved_blocks);
+  // Native ABS has no controller trials; its completed states still use the
+  // same payload-plus-envelope denominator as H, without counting init.
+  CHECK(result.stats().compression_trials.empty());
+  const auto& stages = result.stats().stage_storage;
+  REQUIRE(stages.size() == planned.stages.size());
+  for (std::size_t i = 0; i < stages.size(); ++i) {
+    CHECK(stages[i].stage == i);
+    CHECK(stages[i].raw_bytes == (std::uint64_t{1} << 14) * sizeof(compqsim::StateAmplitude));
+    CHECK(stages[i].stored_bytes >= storage.block_count * 21);
+  }
+  CHECK(stages.back().stored_bytes == storage.serialized_state_bytes);
 }
 
 TEST_CASE("interleaved ABS retains exact Raw on unsafe quantization and packet expansion",

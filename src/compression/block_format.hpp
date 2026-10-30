@@ -52,6 +52,12 @@ struct InterleavedParams {
   double error_bound = 0.0;
 };
 inline constexpr std::uint64_t kInterleavedParamsBytes = 8;
+// Native FP32 PFPL version tag; the HIP adapter checks it against the pinned
+// dependency. Host payload validation must also work without a HIP build.
+inline constexpr std::uint32_t kPfplFp32GridPacketMagic = 0x31475150U;
+inline constexpr std::uint32_t kPfplFp32SelectiveGridPacketMagic = 0x32475150U;
+inline constexpr std::uint16_t kPfplFp32ChunkGridFlag = 0x8000U;
+inline constexpr std::uint16_t kPfplFp32ChunkLengthMask = 0x7fffU;
 
 using CodecParams = std::variant<RawParams, HipSZParams, PlanarParams, ZeroParams,
                                  InterleavedParams>;

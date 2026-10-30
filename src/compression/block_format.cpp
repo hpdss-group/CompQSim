@@ -155,15 +155,28 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
       const auto bound_bits = std::uint32_t(load_le(payload + 8, 4));
       float bound = 0.0f;
       std::memcpy(&bound, &bound_bits, sizeof(bound));
-      if (load_le(payload, 8) != raw || double(bound) != eb ||
-          load_le(payload + 12, 4) != 0)
+      const auto header = load_le(payload, 8);
+      const auto version = std::uint32_t(header >> 32);
+      bool format_valid = version == 0 && load_le(payload + 12, 4) == 0;
+      const bool selective = version == kPfplFp32SelectiveGridPacketMagic;
+      if (version == kPfplFp32GridPacketMagic || selective) {
+        const auto grid_bits = std::uint32_t(load_le(payload + 12, 4));
+        float grid = 0.0f;
+        std::memcpy(&grid, &grid_bits, sizeof(grid));
+        format_valid = std::isfinite(grid) && grid >= std::numeric_limits<float>::min() &&
+                       grid <= bound;
+      }
+      if ((header & 0xffffffffULL) != raw || double(bound) != eb || !format_valid)
         throw_invalid("invalid interleaved PFPL native header");
       std::uint64_t total = 16 + 2 * chunks;
       for (std::uint64_t i = 0; i < chunks; ++i) {
-        const auto bytes = load_le(payload + 16 + 2 * i, 2);
+        const auto entry = load_le(payload + 16 + 2 * i, 2);
+        const auto bytes = selective ? entry & kPfplFp32ChunkLengthMask : entry;
         const auto remaining = raw - i * 16384;
         if (!bytes || bytes > std::min<std::uint64_t>(remaining, 16384) ||
-            total > length || bytes > length - total)
+            total > length || bytes > length - total ||
+            (selective && (entry & kPfplFp32ChunkGridFlag) &&
+             bytes == std::min<std::uint64_t>(remaining, 16384)))
           throw_invalid("invalid interleaved PFPL packet extent");
         total += bytes;
       }

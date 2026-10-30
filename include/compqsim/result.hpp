@@ -28,12 +28,45 @@ struct CompressionTrialStats {
   bool feasible = false;  // Passed the unchanged controller; may not be selected.
   unsigned search_probe = 0;  // 0 = ordinary attempt; 1..2 = final-stage search.
   bool exact = false;
+  bool dynamic_lambda_active = false;
+  bool dynamic_model_valid = false;
+  bool dynamic_budget_feedback_active = false;
+  bool dynamic_first_growth = false;
+  bool dynamic_first_growth_capped = false;
+  unsigned dynamic_update_reason = 0;
+  double dynamic_a = 0, dynamic_p = 0, dynamic_lambda_proposal = 0;
+  double dynamic_lambda_before = 0, dynamic_lambda_after = 0;
+  double dynamic_predicted_energy = 0, dynamic_predicted_log_norm = 0;
+  double dynamic_observed_energy = 0, dynamic_mismatch = 0;
+  double dynamic_energy_log_error = 0, dynamic_norm_budget_error = 0;
+  double dynamic_lower_slack = 0, dynamic_upper_slack = 0;
+  bool compensated_response_active = false;
+  bool proposal_compensated = false, forced_compensated = false;
+  bool compensated_retry = false, next_proposal_compensated = false;
+  bool dynamic_response_compensated = false;
+  double retry_factor = 0.0, raw_next_factor = 0.0, compensated_next_factor = 0.0;
+  bool compensated_quality_valid = false;
+  double compensated_angle = 0.0, compensated_angle_roundoff = 0.0;
+  double compensated_log_norm_lower = 0.0, compensated_log_norm_upper = 0.0;
+  float compensated_gain = 1.0f;
   double tau = 0.0;
   double factor = 0.0;
   double absolute_bound = 0.0;  // Uniform ABS proposal, zero for RMS-derived/exact.
   double relative_l2 = 0.0;
   double angle = 0.0;
   double log_norm = 0.0;
+  // Terminal reconstruction experiment: unscaled fields are measured; corrected
+  // angle/log_norm and the rounding interval are analytical, not a second scan.
+  bool terminal_norm_gain_active = false;
+  bool norm_gain_active = false;
+  float input_reconstruction_gain = 1.0f;
+  double cumulative_log_norm_lower = 0.0, cumulative_log_norm_upper = 0.0;
+  float reconstruction_gain = 1.0f;
+  double unscaled_angle = 0.0, unscaled_log_norm = 0.0, unscaled_relative_l2 = 0.0;
+  double norm_gain_alpha_roundoff = 0.0;
+  double norm_gain_log_norm_lower = 0.0, norm_gain_log_norm_upper = 0.0;
+  double norm_gain_relative_l2_upper = 0.0;
+  std::uint64_t state_metadata_bytes = 0;
   double certificate_lower = 1.0;
   double certificate_upper = 1.0;
   std::uint64_t raw_bytes = 0;
@@ -45,12 +78,25 @@ struct CompressionTrialStats {
   double validation_ms = 0.0;
 };
 
+// One complete encoded state after a planned stage commits. Initialization,
+// rejected trials and unselected search probes are excluded. Bytes are global
+// across ranks: payloads plus block envelopes plus whole-state gain metadata
+// once; allocator capacity, scratch and message framing are excluded.
+struct StageStorageStats {
+  std::size_t stage = 0;
+  std::uint64_t raw_bytes = 0;
+  std::uint64_t stored_bytes = 0;
+};
+
 // 运行统计。三时间口径:墙钟(端到端)、Host 提交(入队耗时)、
 // 设备事件(GPU 活动区间)——压缩器内部存在同步,局部耗时不可相加。
 struct RunStats {
   // Codec work includes rejected attempts. Trial records distinguish selected work.
   // Quality and these synchronous codec counters are collected in every build.
   std::vector<CompressionTrialStats> compression_trials;
+  // All codecs and control modes, including native ABS, in stage order.
+  // Independent of profiling; empty when the plan contains no stages.
+  std::vector<StageStorageStats> stage_storage;
   std::uint64_t native_compress_calls = 0;
   std::uint64_t native_planes = 0;  // Includes all attempts; selected counts are in trials.
   std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
@@ -108,7 +154,7 @@ struct RunStats {
   double device_ms = 0.0;
   // 性能统计可用性:仅 COMPQSIM_ENABLE_PROFILING 构建采集并
   // 在 simulate() 集合区归约;false = stages/groups 至 device_ms 的传统
-  // 性能字段未采集。文件顶部的 codec/trial 字段及误差界恒记录。
+  // 性能字段未采集。文件顶部的 codec/trial/stage_storage 字段及误差界恒记录。
   bool performance_collected = false;
 };
 
@@ -128,6 +174,10 @@ struct StorageSummary {
   std::uint64_t raw_planes = 0;
   std::uint64_t zero_planes = 0;
   std::uint64_t interleaved_blocks = 0;  // Single-stream AoS packets, any native codec.
+  // Logical global state metadata, charged once across ranks. There is no
+  // persisted whole-state wire format; the gain accompanies this result object.
+  std::uint64_t state_metadata_bytes = 0;
+  float reconstruction_gain = 1.0f;
 };
 
 class SimulationResult {

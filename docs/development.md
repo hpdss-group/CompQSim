@@ -43,7 +43,7 @@ cmake --install third-party/hipSZ/build
 
 ### hipPFPL（固定的只读源码依赖）
 
-启用 `COMPQSIM_WITH_HIPPFPL=ON` 并显式指定 `COMPQSIM_HIPPFPL_SOURCE_DIR`。当前验收目录是 `/workspace/hipPFPL-dcu`，必须保持在提交 `b8e1945a68d82666786e8af181a060dc2a3d6159`。`cmake/hippfpl.cmake` 检查 HEAD 和 `include/`、`src/`、`codecs/`、`makefile` 下的源码状态；文档变更可保留。
+启用 `COMPQSIM_WITH_HIPPFPL=ON` 并显式指定 `COMPQSIM_HIPPFPL_SOURCE_DIR`。当前验收目录是 `/workspace/hipPFPL-quantizer-fix`，必须保持在提交 `7c09bcdfafa65d1c8ae6da2dc06cf5d4aa7798a8`。`cmake/hippfpl.cmake` 检查 HEAD 和 `include/`、`src/`、`codecs/`、`makefile` 下的源码状态；文档变更可保留。新版 FP32 原生包分别保存对外 ABS 和内部量化网格；新版解码器兼容旧包，新包需要新版解码器。
 
 依赖由 CompQSim 的 CMake 在自己的构建树内编译，不运行依赖的 makefile、不采用预编译 archive，也不向依赖目录写构建产物。四种运行时算法为 `pfpl`、`pfpl_raw`、`pfpl_xor`、`pcodec`；当前不提供额外 profile 开关。原生 TU 保留固定实现所需的编译参数，host OpenMP runtime 通过目标依赖链接。
 

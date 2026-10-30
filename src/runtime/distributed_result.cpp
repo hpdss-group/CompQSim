@@ -140,6 +140,22 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
   return amps;
 }
 
+// A retained gain changes the represented FP32 state itself. Apply it once
+// after every codec's decode, before promotion, phase or any observable. The
+// unit-gain path preserves the original decoded bit patterns without arithmetic.
+std::vector<StateAmplitude> decode_state_block(
+    const compression::CompressedBlock& block, const CompressedState& state,
+    const Options& options, std::unique_ptr<ExecutionContext>& query_context) {
+  auto amps = decode_block(block, state.layout(), options, query_context);
+  const float gain = state.reconstruction_gain();
+  if (gain != 1.0f) {
+    for (StateAmplitude& amp : amps) {
+      amp = StateAmplitude(amp.real() * gain, amp.imag() * gain);
+    }
+  }
+  return amps;
+}
+
 }  // namespace
 
 struct SimulationResult::Impl {
@@ -177,7 +193,7 @@ struct SimulationResult::Impl {
       return cache;
     }
     if (state.is_held(id)) {
-      cache = decode_block(state.read_held(id), state.layout(), options, query_context);
+      cache = decode_state_block(state.read_held(id), state, options, query_context);
     } else {
       cache.clear();
     }
@@ -318,14 +334,13 @@ double SimulationResult::norm() {
     Fnv1a args;  // 无参数:digest 仍覆盖类型与结果身份
     verify_query_consistent("norm", impl_->run_id, args.state);
   }
-  const StateLayout& layout = impl_->state.layout();
   try {
     double partial = 0.0;
     // 流式:只遍历本 rank 当前持有的块(每块全局恰被一个持有者归约 ——
     // 发布/撤销不变量保证;不经单块缓存)。
     impl_->state.for_each_held([&](BlockId, const compression::CompressedBlock& block) {
-      for (const Amplitude amp : decode_block(block, layout, impl_->options,
-                                             impl_->query_context)) {
+      for (const Amplitude amp : decode_state_block(block, impl_->state, impl_->options,
+                                                   impl_->query_context)) {
         partial += std::norm(amp);
       }
     });
@@ -372,7 +387,7 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
       const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
       const double block_sign = high_parity_odd ? -1.0 : 1.0;
       const std::vector<StateAmplitude> amps =
-          decode_block(blk, layout, impl_->options, impl_->query_context);
+          decode_state_block(blk, impl_->state, impl_->options, impl_->query_context);
       for (std::uint64_t j = 0; j < amps.size(); ++j) {
         const double factor =
             block_sign * ((__builtin_parityll(low_mask & j) != 0) ? -1.0 : 1.0);
@@ -444,8 +459,14 @@ StorageSummary SimulationResult::storage_summary() const {
         counts[0] != layout.num_blocks() * layout.block_bytes()) {
       throw_protocol("storage_summary: incomplete global state");
     }
+    // Global reconstruction metadata is counted once after the block sum,
+    // even though all ranks retain the same scalar. This describes the logical
+    // complete-state representation; there is no whole-state export format.
+    const auto metadata_bytes = impl_->state.state_metadata_bytes();
+    add(counts[2], metadata_bytes);
     return {counts[0], counts[1], counts[2], counts[3], counts[4],
-            counts[5], counts[6], counts[7], counts[8], counts[9], counts[10]};
+            counts[5], counts[6], counts[7], counts[8], counts[9], counts[10],
+            metadata_bytes, impl_->state.reconstruction_gain()};
   } catch (const std::exception& e) {
     abort_execution("storage_summary", e);
   }

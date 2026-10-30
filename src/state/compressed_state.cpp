@@ -1,5 +1,6 @@
 #include "state/compressed_state.hpp"
 
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -54,8 +55,10 @@ CompressedState::CompressedState(CompressedState&& other) noexcept
     : layout_(other.layout_),
       shard_rank_(other.shard_rank_),
       placement_(std::move(other.placement_)),
-      set_(other.set_) {
+      set_(other.set_),
+      reconstruction_gain_(other.reconstruction_gain_) {
   other.set_ = 0;  // 移动后源为空门面:不再销毁集合
+  other.reconstruction_gain_ = 1.0f;
 }
 
 CompressedState& CompressedState::operator=(CompressedState&& other) noexcept {
@@ -67,9 +70,19 @@ CompressedState& CompressedState::operator=(CompressedState&& other) noexcept {
     shard_rank_ = other.shard_rank_;
     placement_ = std::move(other.placement_);
     set_ = other.set_;
+    reconstruction_gain_ = other.reconstruction_gain_;
     other.set_ = 0;
+    other.reconstruction_gain_ = 1.0f;
   }
   return *this;
+}
+
+void CompressedState::set_reconstruction_gain(float gain) {
+  static_assert(sizeof(float) == 4, "global FP32 reconstruction metadata requires four bytes");
+  if (!(gain > 0.0f) || !std::isfinite(gain)) {
+    throw_invalid("CompressedState: reconstruction gain must be positive and finite");
+  }
+  reconstruction_gain_ = gain;
 }
 
 std::uint64_t CompressedState::held_count() const noexcept {

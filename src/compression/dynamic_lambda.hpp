@@ -34,7 +34,7 @@ struct DynamicLambdaTrace {
   bool model_valid=false;
   bool budget_feedback_active=false;
   bool first_growth=false, first_growth_capped=false;
-  unsigned reason=0; // 0=no model, 1=observed, 2=rejected, 3=invalid/zero model
+  unsigned reason=0; // 0=no model, 1=observed, 2=rejected, 3=invalid/zero model, 4=unusable measurement
 };
 class DynamicLambda {
  public:
@@ -62,6 +62,14 @@ class DynamicLambda {
     pending_growth_factor=0;
     pending_growth_capped=false;
     proposal_lambda=lambda;
+  }
+  DynamicLambdaTrace invalidate_response() {
+    DynamicLambdaTrace trace;
+    trace.lambda_before = trace.lambda_after = lambda;
+    trace.lambda_proposal = proposal_lambda;
+    trace.reason = 4;
+    clear_response();
+    return trace;
   }
   double propose(double current, double budget, double c, double log_norm) {
     pending_growth_factor=0;pending_growth_capped=false;

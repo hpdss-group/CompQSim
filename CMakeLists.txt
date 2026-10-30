@@ -50,6 +50,8 @@ option(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_FEEDBACK
        "Research only: apply budget feedback when proposing the final stage" OFF)
 option(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN
        "Research only: rescue a rejected final PFPLraw H/ABS AoS candidate by norm compensation" OFF)
+option(COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY
+       "Research only: recover invalid ABS candidates and probe unresolved responses" OFF)
 set(COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN "0" CACHE STRING
     "Research per-stage PFPLraw H/ABS AoS compensation: 0 off, 1 rescue, 2 always")
 if(NOT COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN MATCHES "^[012]$")
@@ -81,6 +83,12 @@ if(NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT STREQUAL "98" AND
     NOT COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT STREQUAL "98"))
   message(FATAL_ERROR "Tuned compensated retry requires response mode 1 or 2 and angular usage 98")
 endif()
+if(COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY AND
+   (NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE STREQUAL "2" OR
+    NOT COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT STREQUAL "98" OR
+    NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT STREQUAL "90"))
+  message(FATAL_ERROR "Invalid recovery requires dual response and the frozen 98/90 policy")
+endif()
 set_property(SOURCE benchmark/circuit/circuit_bench.cpp tests/benchmark/circuit_bench_helpers_tests.cpp
   APPEND PROPERTY COMPILE_DEFINITIONS
   COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT=${COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT}
@@ -110,6 +118,7 @@ set_property(SOURCE src/runtime/window_driver.cpp benchmark/circuit/circuit_benc
   tests/benchmark/circuit_bench_helpers_tests.cpp
   tests/hip/stage_norm_runtime_tests.cpp
   APPEND PROPERTY COMPILE_DEFINITIONS
+  COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY}>
   COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE=${COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE}
   COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN=${COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN}
   COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP=${COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP}
@@ -404,6 +413,17 @@ target_link_libraries(compqsim_public_headers PUBLIC compqsim::compqsim)
 # Tests.
 if(COMPQSIM_WITH_TESTS)
   include(cmake/dependencies.cmake)
+
+  add_executable(compqsim_invalid_recovery_tests tests/unit/invalid_recovery_tests.cpp
+    src/compression/error_control.cpp)
+  target_include_directories(compqsim_invalid_recovery_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(compqsim_invalid_recovery_tests PRIVATE
+    COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT=90
+    COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT=98
+    COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=1 COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=1)
+  target_link_libraries(compqsim_invalid_recovery_tests PRIVATE Catch2::Catch2WithMain)
+  add_test(NAME invalid_recovery_control COMMAND compqsim_invalid_recovery_tests)
+  set_tests_properties(invalid_recovery_control PROPERTIES LABELS "research;cpu")
 
   add_executable(compqsim_compensated_response_tests tests/unit/compensated_response_tests.cpp
     tests/unit/compensated_response_path_tests.cpp src/compression/error_control.cpp)

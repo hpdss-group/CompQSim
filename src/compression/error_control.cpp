@@ -462,6 +462,11 @@ bool ErrorController::reject_compensated(const StageQuality& corrected,
   return true;
 }
 
+void ErrorController::require_exact_fallback() {
+  if (complete()) throw std::logic_error("compqsim: no live stage for exact fallback");
+  attempt_ = kLossyAttempts;
+}
+
 void ErrorController::set_trial_factor(double factor) {
   if (mode_ != ControlMode::kFidelityModel || complete()) {
     throw std::logic_error("compqsim: trial exploration requires a live H stage");

@@ -41,6 +41,12 @@ struct CompressionTrialStats {
   double dynamic_energy_log_error = 0, dynamic_norm_budget_error = 0;
   double dynamic_lower_slack = 0, dynamic_upper_slack = 0;
   bool compensated_response_active = false;
+  bool invalid_recovery_active = false, invalid_recovery_applied = false;
+  bool invalid_compensation_raw_fallback = false;
+  unsigned invalid_quality_reason = 0, invalid_recovery_origin = 0;
+  double recovery_anchor_absolute_bound = 0.0, recovery_invalid_ceiling = 0.0;
+  double recovery_next_absolute_bound = 0.0;
+  bool raw_low_response_probe = false, compensated_low_response_probe = false;
   bool proposal_compensated = false, forced_compensated = false;
   bool compensated_retry = false, next_proposal_compensated = false;
   bool dynamic_response_compensated = false;

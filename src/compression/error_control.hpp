@@ -93,6 +93,8 @@ class ErrorController {
   // Changes only a live lossy H proposal. The new factor is not an acceptance
   // decision; candidates still require a real round trip and the same ledger.
   void set_trial_factor(double factor);
+  // Research recovery: no representable smaller ABS remains. No ledger debit.
+  void require_exact_fallback();
   // Optional CPU forecast for the first proposal after commit(). Uses the last
   // measured error direction and the new cumulative ledger; it neither mutates
   // the controller nor certifies an unmeasured candidate. The returned factor

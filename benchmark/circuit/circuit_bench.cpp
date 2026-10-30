@@ -73,6 +73,7 @@
 #include "compqsim/result.hpp"
 #include "compqsim/simulator.hpp"
 #include "compqsim/version.hpp"
+#include "compression/invalid_recovery.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
 
@@ -1261,6 +1262,19 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.num("factor", trial.factor);
       t.num("absolute_bound", trial.absolute_bound);
       t.boolean("compensated_response_active", trial.compensated_response_active);
+      if (trial.invalid_recovery_active) {
+        t.boolean("invalid_recovery_active", true);
+        t.str("invalid_quality_reason", compqsim::compression::invalid_quality_reason_name(
+            static_cast<compqsim::compression::InvalidQualityReason>(trial.invalid_quality_reason)));
+        t.boolean("invalid_recovery_applied", trial.invalid_recovery_applied);
+        t.boolean("invalid_compensation_raw_fallback", trial.invalid_compensation_raw_fallback);
+        t.u64("invalid_recovery_origin", trial.invalid_recovery_origin);
+        t.num("recovery_anchor_absolute_bound", trial.recovery_anchor_absolute_bound);
+        t.num("recovery_invalid_ceiling", trial.recovery_invalid_ceiling);
+        t.num("recovery_next_absolute_bound", trial.recovery_next_absolute_bound);
+        t.boolean("raw_low_response_probe", trial.raw_low_response_probe);
+        t.boolean("compensated_low_response_probe", trial.compensated_low_response_probe);
+      }
       if (trial.compensated_response_active) {
         t.boolean("proposal_compensated", trial.proposal_compensated);
         t.boolean("forced_compensated", trial.forced_compensated);
@@ -1430,6 +1444,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.num("research_fidelity_angle_usage_percent", COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT);
     f.num("research_fidelity_compensated_response", COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE);
     f.num("research_fidelity_compensated_retry_percent", COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT);
+    f.boolean("research_fidelity_invalid_recovery", COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY);
     f.boolean("research_fidelity_angle_usage_strict", COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT < 100);
 #if COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 1
     f.str("research_fidelity_stage_norm_gain", "rescue");

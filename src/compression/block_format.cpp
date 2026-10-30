@@ -166,7 +166,8 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
         format_valid = std::isfinite(grid) && grid >= std::numeric_limits<float>::min() &&
                        grid <= bound;
       }
-      const bool dither = version == kPfplFp32DitherPacketMagic;
+      const bool dither = version == kPfplFp32DitherPacketMagic ||
+                          version == kPfplFp32ZeroDitherPacketMagic;
       const auto header_bytes = dither ? kPfplFp32DitherHeaderBytes : 16;
       // Check the complete extended header before reading its fields.
       if (length < header_bytes + 2 * chunks)

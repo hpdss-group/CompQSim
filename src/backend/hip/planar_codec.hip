@@ -23,6 +23,7 @@ namespace compqsim::backend::hip {
 namespace {
 #if COMPQSIM_HIPPFPL
 static_assert(compression::kPfplFp32DitherPacketMagic == hippfpl::kFp32DitherPacketMagic);
+static_assert(compression::kPfplFp32ZeroDitherPacketMagic == hippfpl::kFp32ZeroDitherPacketMagic);
 static_assert(compression::kPfplFp32DitherHeaderBytes == hippfpl::kFp32DitherHeaderBytes);
 static_assert(compression::kPfplFp32GridPacketMagic == hippfpl::kFp32GridPacketMagic);
 static_assert(compression::kPfplFp32SelectiveGridPacketMagic == hippfpl::kFp32SelectiveGridPacketMagic);
@@ -222,7 +223,8 @@ __global__ void validate_native_packet(const unsigned char* packet, std::size_t 
     const auto header = load_le(packet, 8);
     const auto version = unsigned(header >> 32);
     const bool selective = version == compression::kPfplFp32SelectiveGridPacketMagic;
-    const bool dither = version == compression::kPfplFp32DitherPacketMagic;
+    const bool dither = version == compression::kPfplFp32DitherPacketMagic ||
+                        version == compression::kPfplFp32ZeroDitherPacketMagic;
     const std::size_t header_bytes = dither ? compression::kPfplFp32DitherHeaderBytes : 16;
     const float advertised = __uint_as_float(unsigned(load_le(packet + 8, 4)));
     bool format_valid = version == 0 && load_le(packet + 12, 4) == 0;
@@ -532,7 +534,7 @@ struct PlanarCodec::Impl {
       }
       if (dither) {
         const hippfpl::DitherOptions request{
-            dither->seed, dither->sequence, dither->scalar_offset, maximum};
+            dither->seed, dither->sequence, dither->scalar_offset, maximum, dither->preserve_zero};
         length = native->compress_dither(input, packets[p].data,
                                          std::size_t(packets[p].bytes), double(eb), request);
       } else {

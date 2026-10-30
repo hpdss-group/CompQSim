@@ -17,6 +17,7 @@ namespace compqsim::backend::hip {
 
 struct SubtractiveDither {
   std::uint64_t seed = 0, sequence = 0, scalar_offset = 0;
+  bool preserve_zero = false;
 };
 
 struct PlanarEncodeStats {

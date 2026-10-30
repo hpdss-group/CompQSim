@@ -606,6 +606,8 @@ TEST_CASE("PFPL dither envelope preserves keys and rejects malformed extended he
   put_le(payload.data() + 48, 32, 2);
   put_le(payload.data() + 50, 32, 2);
   REQUIRE_NOTHROW(cf::validate_host_block_payload(meta, payload.data(), payload.size()));
+  put_le(payload.data() + 4, cf::kPfplFp32ZeroDitherPacketMagic, 4);
+  REQUIRE_NOTHROW(cf::validate_host_block_payload(meta, payload.data(), payload.size()));
   for (const char* codec : {"pfpl", "pfpl_xor"}) {
     auto bad = meta; bad.codec = codec;
     CHECK_THROWS_AS(cf::validate_host_block_payload(bad, payload.data(), payload.size()), std::invalid_argument);

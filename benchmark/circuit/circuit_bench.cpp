@@ -380,6 +380,7 @@ struct Args {
   compqsim::FidelityPredictor fidelity_predictor = compqsim::FidelityPredictor::kBaseline;
   double fidelity_abs_error_bound = 0.0;
   bool pfpl_dither = false;
+  bool pfpl_dither_preserve_zero = false;
   std::uint64_t pfpl_dither_seed = 0;
   std::size_t block_qubits = 0;  // 0 = 默认(min(n,16));dense 模式固定 n
   std::size_t group_qubits = 0;
@@ -430,7 +431,7 @@ void print_usage() {
       "  --fidelity-layout <l>   planar|interleaved (default planar)\n"
       "  --fidelity-predictor <p> baseline|feedback|calibrated (default baseline)\n"
       "  --fidelity-abs-bound <e> initial uniform ABS proposal; H acceptance stays active\n"
-      "  --pfpl-dither <mode>     off|subtractive (experimental; PFPLraw interleaved H)\n"
+      "  --pfpl-dither <mode>     off|subtractive|subtractive-zero (experimental; PFPLraw interleaved H)\n"
       "  --pfpl-dither-seed <u64>  reproducible logical counter key (default 0)\n"
       "  ABS parameters select abs unless another explicit control conflicts.\n"
       "  --device <id>            device id (-1 = auto)\n"
@@ -536,8 +537,10 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
     } else if (flag == "--fidelity-abs-bound") {
       if (!finite_number(value, args.fidelity_abs_error_bound)) return fail("invalid number for " + flag);
     } else if (flag == "--pfpl-dither") {
-      if (value == "off") args.pfpl_dither = false;
-      else if (value == "subtractive") args.pfpl_dither = true;
+      if (value == "off" || value == "subtractive" || value == "subtractive-zero") {
+        args.pfpl_dither = value != "off";
+        args.pfpl_dither_preserve_zero = value == "subtractive-zero";
+      }
       else return fail("unknown --pfpl-dither '" + value + "'");
     } else if (flag == "--pfpl-dither-seed") {
       const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
@@ -614,6 +617,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   controls.fidelity_predictor = args.fidelity_predictor;
   controls.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
   controls.pfpl_dither = args.pfpl_dither;
+  controls.pfpl_dither_preserve_zero = args.pfpl_dither_preserve_zero;
   controls.pfpl_dither_seed = args.pfpl_dither_seed;
   try {
     controls.validate();
@@ -1433,7 +1437,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
   add("config", json_section([&](JsonFields& f) {
     f.str("mode", ctx.args.mode);
     f.str("codec", ctx.args.codec);
-    f.str("pfpl_dither", ctx.args.pfpl_dither ? "subtractive" : "off");
+    f.str("pfpl_dither", ctx.args.pfpl_dither ? (ctx.args.pfpl_dither_preserve_zero ? "subtractive-zero" : "subtractive") : "off");
     f.u64("pfpl_dither_seed", ctx.args.pfpl_dither_seed);
     const bool fidelity_interleaved =
         ctx.args.error_control == compqsim::ErrorControl::kFidelity &&
@@ -1938,6 +1942,7 @@ int main(int argc, char** argv) {
     options.fidelity_predictor = args.fidelity_predictor;
     options.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
     options.pfpl_dither = args.pfpl_dither;
+    options.pfpl_dither_preserve_zero = args.pfpl_dither_preserve_zero;
     options.pfpl_dither_seed = args.pfpl_dither_seed;
     options.device_id = args.device_id;
     options.device_memory_budget_mb = args.device_budget_mb;

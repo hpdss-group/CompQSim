@@ -73,6 +73,7 @@ struct Options {
   // Experimental fused subtractive dither; FP32 PFPLraw + interleaved H only.
   // Packet keys are logical stage/attempt/scalar identities, persisted in-band.
   bool pfpl_dither = false;
+  bool pfpl_dither_preserve_zero = false;
   std::uint64_t pfpl_dither_seed = 0;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;

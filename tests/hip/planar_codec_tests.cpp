@@ -1,5 +1,6 @@
 // Safe adapter acceptance, independent CPU quality, and representation contracts.
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -501,17 +502,19 @@ TEST_CASE("planar_adapter_unsafe_integer_conversion_avoids_native", "[hip][plana
 
 #if COMPQSIM_TESTS_WITH_HIPPFPL
 TEST_CASE("fused subtractive dither persists logical keys and exact decoded values", "[hip][dither]") {
+  const bool preserve_zero = GENERATE(false, true);
   compqsim::test::HipContext context;
   constexpr std::size_t n = 4096;
   constexpr double bound = double(0.001f);
   auto input = signal(n);
-  for (std::size_t i = 0; i < n; i += 64) input[i] = {0.0f, 0.0f};
+  for (std::size_t i = 0; i < n; i += 64) input[i] = {0.0f, -0.0f};
+  input[1] = {1e-9f, -1e-9f}; // Nonzero inputs may quantize to bin 0 but must still subtract dither.
   Buffer source(n), decoded(n), persisted(n);
   source.upload(input, context.stream());
   const auto layout = compqsim::compression::PayloadLayout::kAoS;
   PlanarCodec codec("pfpl_raw", n, context.stream(), layout);
   compqsim::backend::hip::SubtractiveDither key{0xfedcba9876543210ULL,
-      (std::uint64_t{7} << 32) | 3, (std::uint64_t{1} << 40) + 8192};
+      (std::uint64_t{7} << 32) | 3, (std::uint64_t{1} << 40) + 8195, preserve_zero};
   const auto first = codec.encode(source.pointer, bound, false, &key);
   REQUIRE(first.meta.codec == "pfpl_raw");
   REQUIRE(first.stats.native_streams == 1);
@@ -521,7 +524,8 @@ TEST_CASE("fused subtractive dither persists logical keys and exact decoded valu
   REQUIRE(hipMemcpy(packet.data(), first.device_payload, packet.size(), hipMemcpyDeviceToHost) == hipSuccess);
   std::uint64_t header[6]{};
   std::memcpy(header, packet.data(), sizeof(header));
-  CHECK(std::uint32_t(header[0] >> 32) == hippfpl::kFp32DitherPacketMagic);
+  CHECK(std::uint32_t(header[0] >> 32) == (preserve_zero ? hippfpl::kFp32ZeroDitherPacketMagic :
+                                                                      hippfpl::kFp32DitherPacketMagic));
   CHECK(header[3] == key.seed);
   CHECK(header[4] == key.sequence);
   CHECK(header[5] == key.scalar_offset);
@@ -537,7 +541,16 @@ TEST_CASE("fused subtractive dither persists logical keys and exact decoded valu
     REQUIRE(std::abs(double(actual[i].imag()) - input[i].imag()) <= bound);
   }
   // Zero-valued scalars in a nonzero packet get minus-dither, not the source-zero shortcut.
-  CHECK(actual.front() != C(0.0f, 0.0f));
+  if (preserve_zero) {
+    for (std::size_t i = 0; i < n; i += 64) {
+      CHECK(actual[i].real() == 0.0f);
+      CHECK_FALSE(std::signbit(actual[i].real()));
+      CHECK(actual[i].imag() == 0.0f);
+      CHECK(std::signbit(actual[i].imag()));
+    }
+  } else CHECK(actual.front() != C(0.0f, 0.0f));
+  CHECK(actual[1].real() != 0.0f);
+  CHECK(actual[1].imag() != 0.0f);
   CHECK(source.read(context.stream()) == input);
   const auto repeated = codec.encode(source.pointer, bound, false, &key);
   REQUIRE(repeated.meta.payload_len == packet.size());

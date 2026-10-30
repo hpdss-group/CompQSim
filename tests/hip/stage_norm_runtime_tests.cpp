@@ -254,6 +254,11 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
     options.pfpl_dither = true;
     options.pfpl_dither_seed = 13;
   }
+  SECTION("zero-preserving dither uses real retries and retained gain") {
+    options.pfpl_dither = true;
+    options.pfpl_dither_preserve_zero = true;
+    options.pfpl_dither_seed = 13;
+  }
   const auto planned = plan(circuit, options);
   REQUIRE(planned.stages.size() >= 2);
   auto result = simulate(circuit, options);

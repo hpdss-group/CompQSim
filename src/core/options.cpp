@@ -98,6 +98,8 @@ void Options::validate() const {
   } else if (fidelity_abs_error_bound != 0.0) {
     throw_invalid("fidelity_abs_error_bound requires absolute fidelity proposals");
   }
+  if (pfpl_dither_preserve_zero && !pfpl_dither)
+    throw_invalid("zero-preserving dither requires dither to be enabled");
   if (pfpl_dither && (codec != "pfpl_raw" || error_control != ErrorControl::kFidelity ||
                       fidelity_layout != FidelityLayout::kInterleaved))
     throw_invalid("subtractive dither requires PFPLraw with interleaved fidelity control");

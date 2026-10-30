@@ -286,6 +286,17 @@ TEST_CASE("benchmark parses explicit subtractive dither and full uint64 seeds", 
                      "--pfpl-dither", "subtractive", "--pfpl-dither-seed", "18446744073709551615"}, args));
   CHECK(args.pfpl_dither);
   CHECK(args.pfpl_dither_seed == UINT64_MAX);
+  CHECK_FALSE(args.pfpl_dither_preserve_zero);
+  compqsim_bench::Args zero;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
+                     "--pfpl-dither", "subtractive-zero"}, zero));
+  CHECK(zero.pfpl_dither);
+  CHECK(zero.pfpl_dither_preserve_zero);
+  compqsim_bench::Args disabled;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
+                     "--pfpl-dither", "subtractive-zero", "--pfpl-dither", "off"}, disabled));
+  CHECK_FALSE(disabled.pfpl_dither);
+  CHECK_FALSE(disabled.pfpl_dither_preserve_zero);
   for (const auto* invalid : {"-1", "18446744073709551616", "2x", "+3", ""}) {
     compqsim_bench::Args bad;
     CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--pfpl-dither-seed", invalid}, bad));

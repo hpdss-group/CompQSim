@@ -497,7 +497,8 @@ class HipExecutionContext : public ExecutionContext {
     const bool relative = collect_quality_ && !exact_trial_ &&
         options_.fidelity_proposal != FidelityProposal::kAbsolute;
     const backend::hip::SubtractiveDither dither{
-        options_.pfpl_dither_seed, dither_sequence_, dither_scalar_offset_};
+        options_.pfpl_dither_seed, dither_sequence_, dither_scalar_offset_,
+        options_.pfpl_dither_preserve_zero};
     const auto encoded = planar_codec_->encode(input, bound, relative,
         options_.pfpl_dither && collect_quality_ && !exact_trial_ ? &dither : nullptr);
     if (encoded.quality.moments.nonfinite != 0) {

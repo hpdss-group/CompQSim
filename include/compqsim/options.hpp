@@ -74,6 +74,9 @@ struct Options {
   // Packet keys are logical stage/attempt/scalar identities, persisted in-band.
   bool pfpl_dither = false;
   bool pfpl_dither_preserve_zero = false;
+  // Experimental packet selection: -1 disables; [0,1] selects PTD2 when the
+  // input contains exact signed zeros and their scalar fraction meets this.
+  double pfpl_dither_zero_threshold = -1.0;
   std::uint64_t pfpl_dither_seed = 0;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;

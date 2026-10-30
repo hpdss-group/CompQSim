@@ -74,6 +74,10 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   if (options.pfpl_dither) {
     h.u32(options.pfpl_dither_preserve_zero ? 0x32445450 : 0x31445450);
     h.u64(options.pfpl_dither_seed);
+    if (options.pfpl_dither_zero_threshold >= 0.0) {
+      h.u32(0x5a525401);  // Explicit ratio selection; disabled fingerprints stay unchanged.
+      h.f64(options.pfpl_dither_zero_threshold);
+    }
   }
 
   return h.state;

@@ -501,6 +501,82 @@ TEST_CASE("planar_adapter_unsafe_integer_conversion_avoids_native", "[hip][plana
 }
 
 #if COMPQSIM_TESTS_WITH_HIPPFPL
+TEST_CASE("zero ratio selects one self describing native packet at threshold boundaries", "[hip][dither-ratio]") {
+  compqsim::test::HipContext context;
+  constexpr std::size_t n = 4096, scalars = 2 * n;
+  constexpr double bound = double(.001f);
+  Buffer source(n), decoded(n);
+  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  for (double threshold : {0.0, .01, .1, 1.0}) {
+    for (std::size_t zeros : {std::size_t{0}, std::size_t{2}, std::size_t{80},
+                              std::size_t{82}, std::size_t{818}, std::size_t{820}}) {
+      CAPTURE(threshold, zeros);
+      std::vector<C> input(n, C(.2f, -.3f));
+      for (std::size_t i = 0; i < zeros / 2; ++i) input[i] = {0.0f, -0.0f};
+      // A nonzero quantizer-bin-zero value is not part of the zero count.
+      input.back() = {1e-9f, -1e-9f};
+      source.upload(input, context.stream());
+      compqsim::backend::hip::SubtractiveDither key{7, 13, 8195, false, threshold};
+      const auto encoded = codec.encode(source.pointer, bound, false, &key);
+      const bool ptd2 = zeros > 0 && double(zeros) / scalars >= threshold;
+      REQUIRE(encoded.stats.native_compress_calls == 1);
+      CHECK(encoded.stats.dither.ptd1_calls == (ptd2 ? 0 : 1));
+      CHECK(encoded.stats.dither.ptd2_calls == (ptd2 ? 1 : 0));
+      CHECK(encoded.stats.dither.scalar_count == scalars);
+      CHECK(encoded.stats.dither.zero_count == zeros);
+      CHECK(encoded.stats.dither.negative_zero_count == zeros / 2);
+      const unsigned bin = zeros == 0 ? 0 : double(zeros) / scalars < .01 ? 1 :
+                           double(zeros) / scalars < .1 ? 2 : 3;
+      for (unsigned b = 0; b < 5; ++b)
+        CHECK(encoded.stats.dither.zero_ratio_histogram[b] == (b == bin ? 1 : 0));
+      REQUIRE(encoded.meta.codec == "pfpl_raw");
+      std::uint64_t header = 0;
+      REQUIRE(hipMemcpy(&header, encoded.device_payload, sizeof(header), hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(std::uint32_t(header >> 32) == (ptd2 ? hippfpl::kFp32ZeroDitherPacketMagic :
+                                                               hippfpl::kFp32DitherPacketMagic));
+      codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
+      const auto actual = decoded.read(context.stream());
+      for (std::size_t i = 0; i < n; ++i) {
+        REQUIRE(std::abs(double(actual[i].real()) - input[i].real()) <= bound);
+        REQUIRE(std::abs(double(actual[i].imag()) - input[i].imag()) <= bound);
+      }
+      if (ptd2) for (std::size_t i = 0; i < zeros / 2; ++i) {
+        CHECK(actual[i].real() == 0.0f); CHECK_FALSE(std::signbit(actual[i].real()));
+        CHECK(actual[i].imag() == 0.0f); CHECK(std::signbit(actual[i].imag()));
+      }
+      CHECK(actual.back().real() != 0.0f);
+      CHECK(actual.back().imag() != 0.0f);
+    }
+  }
+  compqsim::backend::hip::SubtractiveDither key{7, 13, 8195, false, 0.0};
+  source.upload(std::vector<C>(n), context.stream());
+  const auto zero = codec.encode(source.pointer, bound, false, &key);
+  CHECK(zero.meta.codec == "zero");
+  CHECK(zero.stats.native_compress_calls == 0);
+  CHECK(zero.stats.dither.ptd1_calls + zero.stats.dither.ptd2_calls == 0);
+  CHECK(zero.stats.dither.scalar_count == 0);
+  // Signed zeros must retain their original signs; a 100% ratio does not
+  // authorize the existing all-positive-zero marker for mixed signed zeros.
+  source.upload(std::vector<C>(n, C(0.0f, -0.0f)), context.stream());
+  key.zero_threshold = 1.0;
+  const auto signed_zero = codec.encode(source.pointer, bound, false, &key);
+  CHECK(signed_zero.meta.codec != "zero");
+  CHECK(signed_zero.stats.native_compress_calls == 1);
+  CHECK(signed_zero.stats.dither.ptd2_calls == 1);
+  CHECK(signed_zero.stats.dither.zero_ratio_histogram[4] == 1);
+  codec.decode(signed_zero.meta, signed_zero.device_payload, decoded.pointer);
+  for (const auto& value : decoded.read(context.stream())) {
+    REQUIRE(value.real() == 0.0f); REQUIRE_FALSE(std::signbit(value.real()));
+    REQUIRE(value.imag() == 0.0f); REQUIRE(std::signbit(value.imag()));
+  }
+  source.upload(std::vector<C>(n, C(1.0f, -1.0f)), context.stream());
+  const auto guarded = codec.encode(source.pointer, 1e-9, false, &key);
+  CHECK(guarded.meta.codec == "raw");
+  CHECK(guarded.stats.native_compress_calls == 0);
+  CHECK(guarded.stats.dither.ptd1_calls + guarded.stats.dither.ptd2_calls == 0);
+  CHECK(guarded.stats.dither.scalar_count == 0);
+}
+
 TEST_CASE("fused subtractive dither persists logical keys and exact decoded values", "[hip][dither]") {
   const bool preserve_zero = GENERATE(false, true);
   compqsim::test::HipContext context;

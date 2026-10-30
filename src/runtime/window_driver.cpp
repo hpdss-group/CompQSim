@@ -787,6 +787,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     }
     CompressedState& destination = controlled ? *candidate : state;
     const auto native_before = stats.native_compress_calls;
+    const auto dither_before = stats.dither;
     const auto native_planes_before = stats.native_planes;
     const auto logical_groups_before = stats.groups;
     const auto comp_before = stats.codec_compress_ms;
@@ -1144,15 +1145,26 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         if (const auto* stream = std::get_if<compression::InterleavedParams>(&block.meta.params))
           local_max_bound = std::max(local_max_bound, stream->error_bound);
       });
-      std::uint64_t counts[3] = {local_bytes, stats.native_compress_calls - native_before,
-                                  stats.native_planes - native_planes_before};
-      communication::allreduce_sum_u64_span(counts, 3);
+      std::uint64_t counts[13] = {local_bytes, stats.native_compress_calls - native_before,
+          stats.native_planes - native_planes_before,
+          stats.dither.ptd1_calls - dither_before.ptd1_calls,
+          stats.dither.ptd2_calls - dither_before.ptd2_calls,
+          stats.dither.scalar_count - dither_before.scalar_count,
+          stats.dither.zero_count - dither_before.zero_count,
+          stats.dither.negative_zero_count - dither_before.negative_zero_count};
+      for (unsigned b = 0; b < 5; ++b)
+        counts[8 + b] = stats.dither.zero_ratio_histogram[b] - dither_before.zero_ratio_histogram[b];
+      communication::allreduce_sum_u64_span(counts, 13);
       // The reconstruction gain belongs to the complete state, so count its
       // metadata once after summing block storage across ranks.
       trial.state_metadata_bytes = candidate->state_metadata_bytes();
       trial.stored_bytes = counts[0] + trial.state_metadata_bytes;
       trial.native_compress_calls = counts[1];
       trial.native_planes = counts[2];
+      trial.dither.ptd1_calls = counts[3]; trial.dither.ptd2_calls = counts[4];
+      trial.dither.scalar_count = counts[5]; trial.dither.zero_count = counts[6];
+      trial.dither.negative_zero_count = counts[7];
+      for (unsigned b = 0; b < 5; ++b) trial.dither.zero_ratio_histogram[b] = counts[8 + b];
       double times[4] = {std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - attempt_start).count(),
           stats.codec_compress_ms - comp_before, stats.codec_validation_ms - validation_before,

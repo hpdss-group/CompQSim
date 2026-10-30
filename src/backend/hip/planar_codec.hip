@@ -95,7 +95,12 @@ __global__ void split_scan(const float2* input, float* real, float* imaginary, s
     if (imaginary) imaginary[i] = v.y;
     const float values[2] = {v.x, v.y};
     for (unsigned p = 0; p < 2; ++p) {
-      local.flags[p + 2] += __float_as_uint(values[p]) != 0u;
+      // Reuse unused additive scan slots. Counts are exact over supported
+      // extents; preserve the separate bitwise +0 shortcut below.
+      const unsigned bits = __float_as_uint(values[p]);
+      local.value[2] += (bits & 0x7fffffffu) == 0u;
+      local.value[3] += bits == 0x80000000u;
+      local.flags[p + 2] += bits != 0u;
       if (!isfinite(values[p])) {
         ++local.flags[p];
       } else {
@@ -621,10 +626,27 @@ struct PlanarCodec::Impl {
     const auto guard = finish_reduction();
     stats.validation_ms += elapsed_ms(started);
     if (guard.flags[0]) return raw(input, stats);
+    SubtractiveDither selected;
+    const double zero_ratio = scan.value[2] / double(native_values);
+    if (dither) {
+      selected = *dither;
+      if (selected.zero_threshold >= 0.0)
+        selected.preserve_zero = scan.value[2] > 0.0 && zero_ratio >= selected.zero_threshold;
+      dither = &selected;
+    }
     started = Clock::now();
     const auto length = compress_plane(0, eb, reinterpret_cast<const float*>(input), dither, maximum);
     stats.compress_ms += elapsed_ms(started);
     ++stats.native_compress_calls;
+    if (dither) {
+      (dither->preserve_zero ? stats.dither.ptd2_calls : stats.dither.ptd1_calls) = 1;
+      stats.dither.scalar_count = native_values;
+      stats.dither.zero_count = std::uint64_t(scan.value[2]);
+      stats.dither.negative_zero_count = std::uint64_t(scan.value[3]);
+      const unsigned bin = zero_ratio == 0.0 ? 0 : zero_ratio < .01 ? 1 :
+                           zero_ratio < .1 ? 2 : zero_ratio < 1.0 ? 3 : 4;
+      stats.dither.zero_ratio_histogram[bin] = 1;
+    }
     // Input is immutable. Quality describes the actual candidate decoded into
     // a distinct AoS buffer, including both norm and complex phase information.
     started = Clock::now();
@@ -707,6 +729,10 @@ PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool r
   if (dither && (p.codec != "pfpl_raw" || p.layout != PayloadLayout::kAoS ||
                  dither->scalar_offset > UINT64_MAX - p.native_values))
     throw std::invalid_argument("compqsim: invalid subtractive dither codec/layout/offset");
+  if (dither && (!std::isfinite(dither->zero_threshold) ||
+      (dither->zero_threshold != -1.0 &&
+       (dither->zero_threshold < 0.0 || dither->zero_threshold > 1.0 || dither->preserve_zero))))
+    throw std::invalid_argument("compqsim: invalid dither zero-ratio threshold");
   PlanarEncodeStats stats;
   if (p.codec == "raw") return p.raw(input, stats);
   if (p.layout == PayloadLayout::kAoS) return p.encode_interleaved(input, bound, relative, dither);

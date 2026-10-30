@@ -259,6 +259,11 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
     options.pfpl_dither_preserve_zero = true;
     options.pfpl_dither_seed = 13;
   }
+  SECTION("ratio-selected dither records actual packet choices through retries") {
+    options.pfpl_dither = true;
+    options.pfpl_dither_zero_threshold = .01;
+    options.pfpl_dither_seed = 13;
+  }
   const auto planned = plan(circuit, options);
   REQUIRE(planned.stages.size() >= 2);
   auto result = simulate(circuit, options);
@@ -348,6 +353,19 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
   INFO("independent raw H=" << h);
   CHECK(h >= options.fidelity_target);
   if (options.pfpl_dither) {
+    const auto& choice = result.stats().dither;
+    CHECK(choice.ptd1_calls + choice.ptd2_calls > 0);
+    CHECK(choice.ptd1_calls + choice.ptd2_calls <= result.stats().native_compress_calls);
+    CHECK(std::accumulate(choice.zero_ratio_histogram.begin(), choice.zero_ratio_histogram.end(),
+                          std::uint64_t{0}) == choice.ptd1_calls + choice.ptd2_calls);
+    std::uint64_t trial_ptd1 = 0, trial_ptd2 = 0;
+    for (const auto& trial : trials) {
+      trial_ptd1 += trial.dither.ptd1_calls; trial_ptd2 += trial.dither.ptd2_calls;
+      CHECK(trial.dither.zero_count <= trial.dither.scalar_count);
+      CHECK(trial.dither.negative_zero_count <= trial.dither.zero_count);
+    }
+    CHECK(trial_ptd1 == choice.ptd1_calls);
+    CHECK(trial_ptd2 == choice.ptd2_calls);
     // Re-enter the public multi-stage pipeline: packet replay must not depend
     // on an RNG cursor left behind by a prior run, retry, or materialization.
     CHECK(result.storage_summary().interleaved_blocks > 0);

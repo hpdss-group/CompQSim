@@ -498,7 +498,7 @@ class HipExecutionContext : public ExecutionContext {
         options_.fidelity_proposal != FidelityProposal::kAbsolute;
     const backend::hip::SubtractiveDither dither{
         options_.pfpl_dither_seed, dither_sequence_, dither_scalar_offset_,
-        options_.pfpl_dither_preserve_zero};
+        options_.pfpl_dither_preserve_zero, options_.pfpl_dither_zero_threshold};
     const auto encoded = planar_codec_->encode(input, bound, relative,
         options_.pfpl_dither && collect_quality_ && !exact_trial_ ? &dither : nullptr);
     if (encoded.quality.moments.nonfinite != 0) {
@@ -516,6 +516,13 @@ class HipExecutionContext : public ExecutionContext {
       throw std::runtime_error("compqsim: planar encoder returned a null nonempty payload");
     }
     stats_.native_compress_calls += encoded.stats.native_compress_calls;
+    stats_.dither.ptd1_calls += encoded.stats.dither.ptd1_calls;
+    stats_.dither.ptd2_calls += encoded.stats.dither.ptd2_calls;
+    stats_.dither.scalar_count += encoded.stats.dither.scalar_count;
+    stats_.dither.zero_count += encoded.stats.dither.zero_count;
+    stats_.dither.negative_zero_count += encoded.stats.dither.negative_zero_count;
+    for (unsigned b = 0; b < stats_.dither.zero_ratio_histogram.size(); ++b)
+      stats_.dither.zero_ratio_histogram[b] += encoded.stats.dither.zero_ratio_histogram[b];
     // Historical work counters count retained native streams per attempt;
     // final StorageSummary::native_planes remains planar-only.
     stats_.native_planes += encoded.stats.native_planes + encoded.stats.native_streams;

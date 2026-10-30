@@ -304,3 +304,31 @@ TEST_CASE("benchmark parses explicit subtractive dither and full uint64 seeds", 
   compqsim_bench::Args bad;
   CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--pfpl-dither", "subtractive"}, bad));
 }
+
+TEST_CASE("benchmark parses zero-ratio threshold and exposes native-only choices", "[benchmark][dither-ratio]") {
+  for (const auto* threshold : {"-1", "0", "0.01", "0.1", "1"}) {
+    compqsim_bench::Args args;
+    CHECK(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
+        "--pfpl-dither", "subtractive", "--pfpl-dither-zero-threshold", threshold}, args));
+    CHECK(args.pfpl_dither_zero_threshold == std::strtod(threshold, nullptr));
+  }
+  for (const auto* threshold : {"-2", "-0.1", "1.01", "nan", "inf", "0.1x", ""}) {
+    compqsim_bench::Args args;
+    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
+        "--pfpl-dither", "subtractive", "--pfpl-dither-zero-threshold", threshold}, args));
+  }
+  compqsim_bench::Args fixed;
+  CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
+      "--pfpl-dither", "subtractive-zero", "--pfpl-dither-zero-threshold", "0.1"}, fixed));
+  compqsim::DitherChoiceStats stats;
+  stats.ptd1_calls = 2; stats.ptd2_calls = 3;
+  stats.scalar_count = 1000; stats.zero_count = 201; stats.negative_zero_count = 1;
+  stats.zero_ratio_histogram = {1, 1, 0, 2, 1};
+  const auto json = compqsim_bench::json_section([&](compqsim_bench::JsonFields& f) {
+    compqsim_bench::dither_choice_fields(f, stats);
+  });
+  CHECK(json.find("\"dither_ptd1_calls\":2") != std::string::npos);
+  CHECK(json.find("\"dither_ptd2_calls\":3") != std::string::npos);
+  CHECK(json.find("\"dither_native_negative_zero_count\":1") != std::string::npos);
+  CHECK(json.find("\"dither_zero_ratio_histogram\":[1,1,0,2,1]") != std::string::npos);
+}

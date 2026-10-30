@@ -305,3 +305,24 @@ TEST_CASE("subtractive dither is opt in and restricted to PFPLraw interleaved H"
   options.error_control = compqsim::ErrorControl::kRms;
   CHECK_THROWS_AS(options.validate(), std::invalid_argument);
 }
+
+TEST_CASE("zero ratio selection is opt in with a finite fraction", "[options][dither-ratio]") {
+  compqsim::Options options;
+  REQUIRE(options.pfpl_dither_zero_threshold == -1.0);
+  options.pfpl_dither_zero_threshold = .01;
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+  options.pfpl_dither = true;
+  options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+  for (double threshold : {-1.0, 0.0, .01, .1, 1.0}) {
+    options.pfpl_dither_zero_threshold = threshold;
+    CHECK_NOTHROW(options.validate());
+  }
+  for (double threshold : {-2.0, -.1, 1.01, std::numeric_limits<double>::infinity(),
+                            std::numeric_limits<double>::quiet_NaN()}) {
+    options.pfpl_dither_zero_threshold = threshold;
+    CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+  }
+  options.pfpl_dither_zero_threshold = .1;
+  options.pfpl_dither_preserve_zero = true;
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+}

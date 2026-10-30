@@ -100,6 +100,12 @@ void Options::validate() const {
   }
   if (pfpl_dither_preserve_zero && !pfpl_dither)
     throw_invalid("zero-preserving dither requires dither to be enabled");
+  if (!std::isfinite(pfpl_dither_zero_threshold) ||
+      (pfpl_dither_zero_threshold != -1.0 &&
+       (pfpl_dither_zero_threshold < 0.0 || pfpl_dither_zero_threshold > 1.0)))
+    throw_invalid("dither zero threshold must be -1 (off) or within [0,1]");
+  if (pfpl_dither_zero_threshold >= 0.0 && (!pfpl_dither || pfpl_dither_preserve_zero))
+    throw_invalid("dither zero threshold requires ordinary subtractive dither");
   if (pfpl_dither && (codec != "pfpl_raw" || error_control != ErrorControl::kFidelity ||
                       fidelity_layout != FidelityLayout::kInterleaved))
     throw_invalid("subtractive dither requires PFPLraw with interleaved fidelity control");

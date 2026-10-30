@@ -381,6 +381,7 @@ struct Args {
   double fidelity_abs_error_bound = 0.0;
   bool pfpl_dither = false;
   bool pfpl_dither_preserve_zero = false;
+  double pfpl_dither_zero_threshold = -1.0;
   std::uint64_t pfpl_dither_seed = 0;
   std::size_t block_qubits = 0;  // 0 = 默认(min(n,16));dense 模式固定 n
   std::size_t group_qubits = 0;
@@ -433,6 +434,7 @@ void print_usage() {
       "  --fidelity-abs-bound <e> initial uniform ABS proposal; H acceptance stays active\n"
       "  --pfpl-dither <mode>     off|subtractive|subtractive-zero (experimental; PFPLraw interleaved H)\n"
       "  --pfpl-dither-seed <u64>  reproducible logical counter key (default 0)\n"
+      "  --pfpl-dither-zero-threshold <fraction>  -1 off; [0,1] selects zero-preserving packets\n"
       "  ABS parameters select abs unless another explicit control conflicts.\n"
       "  --device <id>            device id (-1 = auto)\n"
       "  --device-budget-mb <m>   device memory budget (0 = default)\n"
@@ -542,6 +544,11 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
         args.pfpl_dither_preserve_zero = value == "subtractive-zero";
       }
       else return fail("unknown --pfpl-dither '" + value + "'");
+    } else if (flag == "--pfpl-dither-zero-threshold") {
+      char* end = nullptr;
+      args.pfpl_dither_zero_threshold = std::strtod(value.c_str(), &end);
+      if (value.empty() || end != value.c_str() + value.size() ||
+          !std::isfinite(args.pfpl_dither_zero_threshold)) return fail("invalid fraction for " + flag);
     } else if (flag == "--pfpl-dither-seed") {
       const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
                                            args.pfpl_dither_seed);
@@ -618,6 +625,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   controls.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
   controls.pfpl_dither = args.pfpl_dither;
   controls.pfpl_dither_preserve_zero = args.pfpl_dither_preserve_zero;
+  controls.pfpl_dither_zero_threshold = args.pfpl_dither_zero_threshold;
   controls.pfpl_dither_seed = args.pfpl_dither_seed;
   try {
     controls.validate();
@@ -1194,10 +1202,27 @@ std::string storage_json(const compqsim::StorageSummary& s) {
   });
 }
 
+void dither_choice_fields(JsonFields& f, const compqsim::DitherChoiceStats& d) {
+  f.u64("dither_ptd1_calls", d.ptd1_calls);
+  f.u64("dither_ptd2_calls", d.ptd2_calls);
+  f.u64("dither_native_scalar_count", d.scalar_count);
+  f.u64("dither_native_zero_count", d.zero_count);
+  f.u64("dither_native_negative_zero_count", d.negative_zero_count);
+  std::string histogram = "[";
+  for (unsigned b = 0; b < d.zero_ratio_histogram.size(); ++b) {
+    if (b) histogram += ",";
+    histogram += std::to_string(d.zero_ratio_histogram[b]);
+  }
+  f.raw("dither_zero_ratio_histogram", histogram + "]");
+  f.str("dither_zero_ratio_bins", "0;(0,0.01);[0.01,0.1);[0.1,1);1");
+  f.str("dither_count_scope", "actual native dither calls; includes rejected or discarded candidates; excludes zero-marker and guard exits");
+}
+
 std::string codec_work_json(const compqsim::RunStats& st) {
   return json_section([&](JsonFields& f) {
     f.u64("encode_rounds", st.encode_round_error_bounds.size());
     f.u64("native_compress_calls", st.native_compress_calls);
+    dither_choice_fields(f, st.dither);
     f.u64("native_planes_attempted", st.native_planes);
     f.u64("attempted_groups", st.attempted_groups);
     f.u64("abs_rejections", st.abs_rejections);
@@ -1345,6 +1370,7 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.u64("raw_bytes", trial.raw_bytes);
       t.u64("stored_bytes", trial.stored_bytes);
       t.u64("native_compress_calls", trial.native_compress_calls);
+      dither_choice_fields(t, trial.dither);
       t.u64("native_planes", trial.native_planes);
       t.num("wall_ms", trial.wall_ms);
       t.num("compression_ms", trial.compression_ms);
@@ -1439,6 +1465,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.str("codec", ctx.args.codec);
     f.str("pfpl_dither", ctx.args.pfpl_dither ? (ctx.args.pfpl_dither_preserve_zero ? "subtractive-zero" : "subtractive") : "off");
     f.u64("pfpl_dither_seed", ctx.args.pfpl_dither_seed);
+    f.num("pfpl_dither_zero_threshold", ctx.args.pfpl_dither_zero_threshold);
     const bool fidelity_interleaved =
         ctx.args.error_control == compqsim::ErrorControl::kFidelity &&
         ctx.args.fidelity_layout == compqsim::FidelityLayout::kInterleaved;
@@ -1617,6 +1644,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
         rounds += "]";
         f.raw("encode_round_error_bounds", rounds);
         f.u64("native_compress_calls", st->native_compress_calls);
+        dither_choice_fields(f, st->dither);
         f.u64("native_planes", st->native_planes);
         f.u64("attempted_groups", st->attempted_groups);
         f.u64("abs_rejections", st->abs_rejections);
@@ -1943,6 +1971,7 @@ int main(int argc, char** argv) {
     options.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
     options.pfpl_dither = args.pfpl_dither;
     options.pfpl_dither_preserve_zero = args.pfpl_dither_preserve_zero;
+    options.pfpl_dither_zero_threshold = args.pfpl_dither_zero_threshold;
     options.pfpl_dither_seed = args.pfpl_dither_seed;
     options.device_id = args.device_id;
     options.device_memory_budget_mb = args.device_budget_mb;

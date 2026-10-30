@@ -9,6 +9,7 @@
 #include <string>
 
 #include <hip/hip_runtime.h>
+#include <compqsim/result.hpp>
 
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
@@ -18,10 +19,12 @@ namespace compqsim::backend::hip {
 struct SubtractiveDither {
   std::uint64_t seed = 0, sequence = 0, scalar_offset = 0;
   bool preserve_zero = false;
+  double zero_threshold = -1.0;
 };
 
 struct PlanarEncodeStats {
   unsigned native_compress_calls = 0;
+  DitherChoiceStats dither;
   unsigned native_planes = 0;
   unsigned native_streams = 0;  // Retained interleaved streams; not component planes.
   unsigned raw_planes = 0;

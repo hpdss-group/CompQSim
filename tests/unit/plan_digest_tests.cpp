@@ -155,6 +155,13 @@ TEST_CASE("dither fingerprint includes seed only when experiment is enabled", "[
   options.pfpl_dither_preserve_zero = true;
   CHECK(fingerprint_of(circuit, options) != enabled);
   options.pfpl_dither_preserve_zero = false;
+  options.pfpl_dither_zero_threshold = .01;
+  const auto ratio = fingerprint_of(circuit, options);
+  CHECK(ratio != enabled);
+  options.pfpl_dither_zero_threshold = .1;
+  CHECK(fingerprint_of(circuit, options) != ratio);
+  options.pfpl_dither_zero_threshold = -1.0;
+  CHECK(fingerprint_of(circuit, options) == enabled);
   --options.pfpl_dither_seed;
   CHECK(fingerprint_of(circuit, options) != enabled);
 }

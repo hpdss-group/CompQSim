@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <complex>
 #include <memory>
@@ -20,6 +21,16 @@ class StageDistribution;  // 内部分布描述(仅工厂签名引用;定义在 
 
 struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
 class CompressedState;  // src/state/(仅内部构造入口需要)
+
+// Counts only actual native dither calls, including rejected candidates and
+// native calls later discarded as Raw. Zero markers and preflight exits are
+// excluded. Fractions concern scalar real/imaginary values, not amplitudes.
+struct DitherChoiceStats {
+  std::uint64_t ptd1_calls = 0, ptd2_calls = 0;
+  std::uint64_t scalar_count = 0, zero_count = 0, negative_zero_count = 0;
+  // 0; (0,.01); [.01,.1); [.1,1); 1. Each native call increments one bin.
+  std::array<std::uint64_t, 5> zero_ratio_histogram{};
+};
 
 struct CompressionTrialStats {
   std::size_t stage = 0;
@@ -80,6 +91,7 @@ struct CompressionTrialStats {
   std::uint64_t raw_bytes = 0;
   std::uint64_t stored_bytes = 0;  // Serialized block headers and selected payloads.
   std::uint64_t native_compress_calls = 0;
+  DitherChoiceStats dither;
   std::uint64_t native_planes = 0;  // Native streams retained in this candidate.
   double wall_ms = 0.0;  // Includes replay, exchange, validation and decision.
   double compression_ms = 0.0;
@@ -106,6 +118,7 @@ struct RunStats {
   // Independent of profiling; empty when the plan contains no stages.
   std::vector<StageStorageStats> stage_storage;
   std::uint64_t native_compress_calls = 0;
+  DitherChoiceStats dither;
   std::uint64_t native_planes = 0;  // Includes all attempts; selected counts are in trials.
   std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
   std::uint64_t abs_rejections = 0;

@@ -580,3 +580,52 @@ TEST_CASE("all native codecs and exact zero have distinct wire identities", "[wi
   CHECK(decoded[0].meta.payload_len == 0);
   CHECK(std::holds_alternative<cf::ZeroParams>(decoded[0].meta.params));
 }
+
+TEST_CASE("PFPL dither envelope preserves keys and rejects malformed extended headers", "[wire][dither]") {
+  cf::BlockMeta meta;
+  meta.codec = "pfpl_raw";
+  meta.amplitude_count = 4096;
+  meta.params = cf::InterleavedParams{double(1e-6f)};
+  meta.payload_len = 116;
+  std::vector<std::byte> payload(meta.payload_len);
+  const float bound = 1e-6f;
+  std::uint32_t bound_bits;
+  std::memcpy(&bound_bits, &bound, sizeof(bound_bits));
+  put_le(payload.data(), 32768, 4);
+  put_le(payload.data() + 4, cf::kPfplFp32DitherPacketMagic, 4);
+  put_le(payload.data() + 8, bound_bits, 4);
+  const auto set_delta = [&](std::vector<std::byte>& p, double delta) {
+    std::uint64_t bits;
+    std::memcpy(&bits, &delta, sizeof(bits));
+    put_le(p.data() + 16, bits, 8);
+  };
+  set_delta(payload, double(bound));
+  put_le(payload.data() + 24, UINT64_MAX, 8);
+  put_le(payload.data() + 32, UINT64_MAX - 1, 8);
+  put_le(payload.data() + 40, UINT64_MAX - 8192, 8);
+  put_le(payload.data() + 48, 32, 2);
+  put_le(payload.data() + 50, 32, 2);
+  REQUIRE_NOTHROW(cf::validate_host_block_payload(meta, payload.data(), payload.size()));
+  for (const char* codec : {"pfpl", "pfpl_xor"}) {
+    auto bad = meta; bad.codec = codec;
+    CHECK_THROWS_AS(cf::validate_host_block_payload(bad, payload.data(), payload.size()), std::invalid_argument);
+  }
+  for (double delta : {0., -1., double(bound) * 2, std::numeric_limits<double>::infinity(),
+                       std::numeric_limits<double>::quiet_NaN()}) {
+    auto bad = payload; set_delta(bad, delta);
+    CHECK_THROWS_AS(cf::validate_host_block_payload(meta, bad.data(), bad.size()), std::invalid_argument);
+  }
+  auto bad = payload;
+  put_le(bad.data() + 40, UINT64_MAX - 8191, 8);
+  CHECK_THROWS_AS(cf::validate_host_block_payload(meta, bad.data(), bad.size()), std::invalid_argument);
+  bad = payload; bad[12] = std::byte{1};
+  CHECK_THROWS_AS(cf::validate_host_block_payload(meta, bad.data(), bad.size()), std::invalid_argument);
+  bad = payload; put_le(bad.data() + 48, 32 | cf::kPfplFp32ChunkGridFlag, 2);
+  CHECK_THROWS_AS(cf::validate_host_block_payload(meta, bad.data(), bad.size()), std::invalid_argument);
+  for (std::uint32_t length : {20u, 47u, 49u, 51u}) {
+    auto short_meta = meta; short_meta.payload_len = length;
+    auto short_packet = payload; short_packet.resize(length);
+    CHECK_THROWS_AS(cf::validate_host_block_payload(short_meta, short_packet.data(), short_packet.size()),
+                    std::invalid_argument);
+  }
+}

@@ -71,6 +71,10 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   if (options.fidelity_predictor == FidelityPredictor::kFeedback) h.u32(0xF33D0001);
   if (options.fidelity_predictor == FidelityPredictor::kCalibrated) h.u32(0xF33D0002);
   h.f64(options.fidelity_abs_error_bound);
+  if (options.pfpl_dither) {
+    h.u32(0x31445450);
+    h.u64(options.pfpl_dither_seed);
+  }
 
   return h.state;
 }

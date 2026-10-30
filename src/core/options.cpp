@@ -98,6 +98,9 @@ void Options::validate() const {
   } else if (fidelity_abs_error_bound != 0.0) {
     throw_invalid("fidelity_abs_error_bound requires absolute fidelity proposals");
   }
+  if (pfpl_dither && (codec != "pfpl_raw" || error_control != ErrorControl::kFidelity ||
+                      fidelity_layout != FidelityLayout::kInterleaved))
+    throw_invalid("subtractive dither requires PFPLraw with interleaved fidelity control");
   if (device_memory_budget_mb > kMaxBudgetMb || host_memory_budget_mb > kMaxBudgetMb ||
       window_host_budget_mb > kMaxBudgetMb) {
     throw_invalid("Options memory budget too large to represent in bytes");

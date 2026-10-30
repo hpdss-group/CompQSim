@@ -279,3 +279,17 @@ TEST_CASE("stage compression average is equal-weight harmonic over completed sta
   stats.stage_storage = {{0, 0, 100}};
   CHECK_FALSE(std::isfinite(stage_compression_ratio_mean(stats)));
 }
+
+TEST_CASE("benchmark parses explicit subtractive dither and full uint64 seeds", "[benchmark][dither]") {
+  compqsim_bench::Args args;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
+                     "--pfpl-dither", "subtractive", "--pfpl-dither-seed", "18446744073709551615"}, args));
+  CHECK(args.pfpl_dither);
+  CHECK(args.pfpl_dither_seed == UINT64_MAX);
+  for (const auto* invalid : {"-1", "18446744073709551616", "2x", "+3", ""}) {
+    compqsim_bench::Args bad;
+    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--pfpl-dither-seed", invalid}, bad));
+  }
+  compqsim_bench::Args bad;
+  CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--pfpl-dither", "subtractive"}, bad));
+}

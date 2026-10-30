@@ -90,6 +90,7 @@ bool GroupOperation::advance_pipeline() {
   while (encode_cursor_ < ids_.size()) {
     if (!encode_in_flight_) {
       const std::uint32_t b = it_->layout().block_qubits;
+      if (options_->pfpl_dither) context_->set_encode_block_id(ids_[encode_cursor_]);
       pending_encode_ = context_->begin_encode(
           encode_cursor_, b,
           compression::make_requested_params(options_->codec,

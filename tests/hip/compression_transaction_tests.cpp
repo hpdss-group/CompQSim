@@ -135,6 +135,12 @@ class RejectingQualityContext final : public ExecutionContext {
     real_->configure_trial(relative_bound, exact, expected_blocks);
     trials.push_back(Trial{exact, expected_blocks});
   }
+  void configure_dither_trial(std::uint64_t stage, std::uint64_t attempt) override {
+    real_->configure_dither_trial(stage, attempt);
+  }
+  void set_encode_block_id(std::uint64_t block_id) override {
+    real_->set_encode_block_id(block_id);
+  }
   std::vector<compression::BlockQuality> take_trial_quality() override {
     auto blocks = real_->take_trial_quality();
     auto& trial = trials.back();

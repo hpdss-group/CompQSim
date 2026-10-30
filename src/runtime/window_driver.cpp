@@ -739,6 +739,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         const bool absolute = options.fidelity_proposal == FidelityProposal::kAbsolute;
         if (absolute && !proposal.exact)
           absolute_bound = options.fidelity_abs_error_bound * (proposal.factor / 1.5);
+        if (options.pfpl_dither) context.configure_dither_trial(si, proposal.attempt);
         context.configure_trial(absolute ? absolute_bound : .99 * proposal.factor * proposal.tau,
                                 proposal.exact,
                                 proposed_distribution.held_count(me));

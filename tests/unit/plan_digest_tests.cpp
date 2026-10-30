@@ -141,3 +141,17 @@ TEST_CASE("plan fingerprint distinguishes hipSZ ABS layouts", "[plan][digest][hi
   options.hipsz_layout = compqsim::HipSZLayout::kPlanar;
   CHECK(fingerprint_of(circuit, options) != interleaved);
 }
+
+TEST_CASE("dither fingerprint includes seed only when experiment is enabled", "[plan][digest][dither]") {
+  const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).build();
+  Options options;
+  options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+  const auto base = fingerprint_of(circuit, options);
+  options.pfpl_dither_seed = UINT64_MAX;
+  CHECK(fingerprint_of(circuit, options) == base);
+  options.pfpl_dither = true;
+  const auto enabled = fingerprint_of(circuit, options);
+  CHECK(enabled != base);
+  --options.pfpl_dither_seed;
+  CHECK(fingerprint_of(circuit, options) != enabled);
+}

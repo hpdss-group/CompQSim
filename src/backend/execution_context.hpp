@@ -129,6 +129,9 @@ class ExecutionContext {
   // Bound is .99*f*tau for RMS-derived proposals, or a common ABS bound when
   // Options selects absolute H proposals. Exact keeps FP32 bits in either case.
   virtual void configure_trial(double bound, bool exact, std::size_t expected_blocks) = 0;
+  // Experimental codec keys use logical identities, never scheduling order.
+  virtual void configure_dither_trial(std::uint64_t, std::uint64_t) {}
+  virtual void set_encode_block_id(std::uint64_t) {}
   virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;
 
   virtual const RunStats& stats() const = 0;

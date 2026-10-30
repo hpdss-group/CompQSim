@@ -286,3 +286,19 @@ TEST_CASE("calibrated prediction requires a lossy H codec with ABS proposals", "
   options.error_control = compqsim::ErrorControl::kRms;
   CHECK_THROWS_AS(options.validate(), std::invalid_argument);
 }
+
+TEST_CASE("subtractive dither is opt in and restricted to PFPLraw interleaved H", "[options][dither]") {
+  compqsim::Options options;
+  REQUIRE_FALSE(options.pfpl_dither);
+  options.pfpl_dither = true;
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+  options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+  CHECK_NOTHROW(options.validate());
+  for (const auto* codec : {"pfpl", "pfpl_xor", "pcodec", "hipsz", "raw"}) {
+    auto incompatible = options;
+    incompatible.codec = codec;
+    CHECK_THROWS_AS(incompatible.validate(), std::invalid_argument);
+  }
+  options.error_control = compqsim::ErrorControl::kRms;
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+}

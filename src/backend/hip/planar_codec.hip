@@ -11,6 +11,7 @@
 
 #if COMPQSIM_HIPPFPL
 #include <hippfpl/codec.hpp>
+#include <hippfpl/dither.hpp>
 #include <hippfpl/fp32_format.hpp>
 #include "backend/hip/native_workspace.hpp"
 #endif
@@ -21,6 +22,8 @@
 namespace compqsim::backend::hip {
 namespace {
 #if COMPQSIM_HIPPFPL
+static_assert(compression::kPfplFp32DitherPacketMagic == hippfpl::kFp32DitherPacketMagic);
+static_assert(compression::kPfplFp32DitherHeaderBytes == hippfpl::kFp32DitherHeaderBytes);
 static_assert(compression::kPfplFp32GridPacketMagic == hippfpl::kFp32GridPacketMagic);
 static_assert(compression::kPfplFp32SelectiveGridPacketMagic == hippfpl::kFp32SelectiveGridPacketMagic);
 static_assert(compression::kPfplFp32ChunkGridFlag == hippfpl::kFp32ChunkGridFlag);
@@ -97,6 +100,7 @@ __global__ void split_scan(const float2* input, float* real, float* imaginary, s
       } else {
         const double promoted = double(values[p]);
         local.value[p] += promoted * promoted;
+        local.value[5 + p] = fmax(local.value[5 + p], fabs(promoted));
       }
     }
   }
@@ -209,7 +213,7 @@ __device__ unsigned long long load_le(const unsigned char* data, unsigned width)
 }
 
 __global__ void validate_native_packet(const unsigned char* packet, std::size_t stored,
-                                       std::size_t n, bool pcodec, double eb,
+                                       std::size_t n, bool pcodec, bool allow_dither, double eb,
                                        Reduction* result) {
   Reduction out{};
   bool valid = stored >= (pcodec ? 64u : 16u);
@@ -218,6 +222,8 @@ __global__ void validate_native_packet(const unsigned char* packet, std::size_t 
     const auto header = load_le(packet, 8);
     const auto version = unsigned(header >> 32);
     const bool selective = version == compression::kPfplFp32SelectiveGridPacketMagic;
+    const bool dither = version == compression::kPfplFp32DitherPacketMagic;
+    const std::size_t header_bytes = dither ? compression::kPfplFp32DitherHeaderBytes : 16;
     const float advertised = __uint_as_float(unsigned(load_le(packet + 8, 4)));
     bool format_valid = version == 0 && load_le(packet + 12, 4) == 0;
 #if COMPQSIM_HIPPFPL
@@ -229,11 +235,17 @@ __global__ void validate_native_packet(const unsigned char* packet, std::size_t 
                      isfinite(grid) && grid <= advertised;
     }
 #endif
+    if (dither && allow_dither && stored >= header_bytes + 2 * chunks) {
+      const double delta = __longlong_as_double((long long)load_le(packet + 16, 8));
+      format_valid = load_le(packet + 12, 4) == 0 && isfinite(delta) &&
+          delta > 0.0 && delta < 2.0 * double(advertised) &&
+          load_le(packet + 40, 8) <= UINT64_MAX - n;
+    }
     valid = (header & 0xffffffffULL) == bytes && format_valid &&
-            stored >= 16 + 2 * chunks && double(advertised) == eb;
-    std::size_t total = 16 + 2 * chunks;
+            stored >= header_bytes + 2 * chunks && double(advertised) == eb;
+    std::size_t total = header_bytes + 2 * chunks;
     for (std::size_t i = 0; valid && i < chunks; ++i) {
-      const auto entry = load_le(packet + 16 + 2 * i, 2);
+      const auto entry = load_le(packet + header_bytes + 2 * i, 2);
       const std::size_t len = std::size_t(selective ? entry & compression::kPfplFp32ChunkLengthMask : entry);
       const std::size_t left = bytes - i * 16384;
       valid = len && len <= (left < 16384 ? left : 16384) && total <= stored &&
@@ -319,7 +331,7 @@ std::uint64_t packet_capacity(const std::string& codec, std::size_t n) {
   if (codec == "hipsz") return 129 * ((std::uint64_t(n) + 31) / 32) +
                                1024 * ((std::uint64_t(n) + 32767) / 32768);
   const std::uint64_t bytes = std::uint64_t(n) * sizeof(float);
-  return 16 + 2 * ((bytes + 16383) / 16384) + bytes;
+  return (codec == "pfpl_raw" ? 48 : 16) + 2 * ((bytes + 16383) / 16384) + bytes;
 }
 
 std::uint64_t native_scratch_bytes(const std::string& codec, std::size_t n) {
@@ -502,7 +514,8 @@ struct PlanarCodec::Impl {
     return q;
   }
 
-  std::size_t compress_plane(unsigned p, float eb, const float* input) {
+  std::size_t compress_plane(unsigned p, float eb, const float* input,
+                             const SubtractiveDither* dither = nullptr, float maximum = 0) {
     checked(hipStreamSynchronize(stream), "order producer before native encode");
     std::size_t length = 0;
     if (codec == "hipsz") {
@@ -517,8 +530,15 @@ struct PlanarCodec::Impl {
         checked(hipMemsetAsync(static_cast<unsigned char*>(packets[p].data) + 12, 0, 4,
                                native->stream()), "clear native FP32 header padding");
       }
-      length = native->compress(input, packets[p].data,
-                                std::size_t(packets[p].bytes), double(eb));
+      if (dither) {
+        const hippfpl::DitherOptions request{
+            dither->seed, dither->sequence, dither->scalar_offset, maximum};
+        length = native->compress_dither(input, packets[p].data,
+                                         std::size_t(packets[p].bytes), double(eb), request);
+      } else {
+        length = native->compress(input, packets[p].data,
+                                  std::size_t(packets[p].bytes), double(eb));
+      }
       checked(hipStreamSynchronize(native->stream()), "finish native encode");
 #endif
     }
@@ -547,7 +567,7 @@ struct PlanarCodec::Impl {
 #if COMPQSIM_HIPPFPL
       hipLaunchKernelGGL(validate_native_packet, dim3(1), dim3(1), 0, stream,
                          static_cast<const unsigned char*>(packets[p].data), length, native_values,
-                         codec == "pcodec", eb, reduced());
+                         codec == "pcodec", codec == "pfpl_raw", eb, reduced());
       checked(hipGetLastError(), "native packet validation launch");
       if (read_result().flags[0])
         throw std::invalid_argument("compqsim: invalid native plane header or extent");
@@ -559,7 +579,8 @@ struct PlanarCodec::Impl {
     }
   }
 
-  PlanarEncodeResult encode_interleaved(const float2* input, double bound, bool relative) {
+  PlanarEncodeResult encode_interleaved(const float2* input, double bound, bool relative,
+                                         const SubtractiveDither* dither) {
     PlanarEncodeStats stats;
     auto started = Clock::now();
     hipLaunchKernelGGL(split_scan, dim3(blocks), dim3(kThreads), 0, stream,
@@ -584,6 +605,13 @@ struct PlanarCodec::Impl {
     const double requested = relative ? bound * stats.joint_scalar_rms : bound;
     if (scan.flags[0] || scan.flags[1] || !geometry_supported(codec, native_values) ||
         !normalize_bound(requested, eb)) return raw(input, stats);
+    const float maximum = float(std::max(scan.value[5], scan.value[6]));
+#if COMPQSIM_HIPPFPL
+    if (dither) {
+      try { static_cast<void>(hippfpl::guarded_dither_delta(eb, maximum)); }
+      catch (const std::invalid_argument&) { return raw(input, stats); }
+    }
+#endif
     started = Clock::now();
     hipLaunchKernelGGL(preflight, dim3(blocks), dim3(kThreads), 0, stream,
                        reinterpret_cast<const float*>(input), native_values, eb,
@@ -592,7 +620,7 @@ struct PlanarCodec::Impl {
     stats.validation_ms += elapsed_ms(started);
     if (guard.flags[0]) return raw(input, stats);
     started = Clock::now();
-    const auto length = compress_plane(0, eb, reinterpret_cast<const float*>(input));
+    const auto length = compress_plane(0, eb, reinterpret_cast<const float*>(input), dither, maximum);
     stats.compress_ms += elapsed_ms(started);
     ++stats.native_compress_calls;
     // Input is immutable. Quality describes the actual candidate decoded into
@@ -668,14 +696,18 @@ std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept {
   return impl_->codec == "pcodec" ? 16 : impl_->codec == "hipsz" ? 4 : 0;
 }
 
-PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool relative) {
+PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool relative,
+                                       const SubtractiveDither* dither) {
   auto& p = *impl_;
   p.require_device();
   if (!input || !std::isfinite(bound) || bound < 0.0)
     throw std::invalid_argument("compqsim: invalid planar encode input or bound");
+  if (dither && (p.codec != "pfpl_raw" || p.layout != PayloadLayout::kAoS ||
+                 dither->scalar_offset > UINT64_MAX - p.native_values))
+    throw std::invalid_argument("compqsim: invalid subtractive dither codec/layout/offset");
   PlanarEncodeStats stats;
   if (p.codec == "raw") return p.raw(input, stats);
-  if (p.layout == PayloadLayout::kAoS) return p.encode_interleaved(input, bound, relative);
+  if (p.layout == PayloadLayout::kAoS) return p.encode_interleaved(input, bound, relative, dither);
   const auto split_started = Clock::now();
   hipLaunchKernelGGL(split_scan, dim3(p.blocks), dim3(kThreads), 0, p.stream,
                      input, p.original_plane(0), p.original_plane(1), p.n, p.partial());

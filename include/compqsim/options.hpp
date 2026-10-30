@@ -70,6 +70,10 @@ struct Options {
   FidelityLayout fidelity_layout = FidelityLayout::kPlanar;
   FidelityPredictor fidelity_predictor = FidelityPredictor::kBaseline;
   double fidelity_abs_error_bound = 0.0;
+  // Experimental fused subtractive dither; FP32 PFPLraw + interleaved H only.
+  // Packet keys are logical stage/attempt/scalar identities, persisted in-band.
+  bool pfpl_dither = false;
+  std::uint64_t pfpl_dither_seed = 0;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;
   std::size_t aggregate_blocks = 8;

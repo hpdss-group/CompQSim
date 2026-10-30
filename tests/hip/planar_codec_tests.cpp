@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <cstdio>
 #include <complex>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +21,7 @@
 #include "hip/support/hip_context.hpp"
 #if COMPQSIM_TESTS_WITH_HIPPFPL
 #include <hippfpl/fp32_format.hpp>
+#include <hippfpl/dither.hpp>
 #endif
 
 namespace {
@@ -495,3 +498,160 @@ TEST_CASE("planar_adapter_unsafe_integer_conversion_avoids_native", "[hip][plana
     CHECK(encoded.quality.moments.e == 0.0);
   }
 }
+
+#if COMPQSIM_TESTS_WITH_HIPPFPL
+TEST_CASE("fused subtractive dither persists logical keys and exact decoded values", "[hip][dither]") {
+  compqsim::test::HipContext context;
+  constexpr std::size_t n = 4096;
+  constexpr double bound = double(0.001f);
+  auto input = signal(n);
+  for (std::size_t i = 0; i < n; i += 64) input[i] = {0.0f, 0.0f};
+  Buffer source(n), decoded(n), persisted(n);
+  source.upload(input, context.stream());
+  const auto layout = compqsim::compression::PayloadLayout::kAoS;
+  PlanarCodec codec("pfpl_raw", n, context.stream(), layout);
+  compqsim::backend::hip::SubtractiveDither key{0xfedcba9876543210ULL,
+      (std::uint64_t{7} << 32) | 3, (std::uint64_t{1} << 40) + 8192};
+  const auto first = codec.encode(source.pointer, bound, false, &key);
+  REQUIRE(first.meta.codec == "pfpl_raw");
+  REQUIRE(first.stats.native_streams == 1);
+  REQUIRE_FALSE(first.stats.abs_rejected);
+  CHECK(first.stats.effective_bounds[0] == bound);
+  std::vector<std::byte> packet(first.meta.payload_len);
+  REQUIRE(hipMemcpy(packet.data(), first.device_payload, packet.size(), hipMemcpyDeviceToHost) == hipSuccess);
+  std::uint64_t header[6]{};
+  std::memcpy(header, packet.data(), sizeof(header));
+  CHECK(std::uint32_t(header[0] >> 32) == hippfpl::kFp32DitherPacketMagic);
+  CHECK(header[3] == key.seed);
+  CHECK(header[4] == key.sequence);
+  CHECK(header[5] == key.scalar_offset);
+  REQUIRE_NOTHROW(compqsim::compression::validate_host_block_payload(first.meta, packet.data(), packet.size()));
+  REQUIRE(hipMemcpy(persisted.pointer, packet.data(), packet.size(), hipMemcpyHostToDevice) == hipSuccess);
+  // A newly constructed decoder has no seed or RNG history: packet alone must reproduce output.
+  PlanarCodec fresh("pfpl_raw", n, context.stream(), layout);
+  fresh.decode(first.meta, persisted.pointer, decoded.pointer);
+  const auto actual = decoded.read(context.stream());
+  check_quality(first.quality, input, actual);
+  for (std::size_t i = 0; i < n; ++i) {
+    REQUIRE(std::abs(double(actual[i].real()) - input[i].real()) <= bound);
+    REQUIRE(std::abs(double(actual[i].imag()) - input[i].imag()) <= bound);
+  }
+  // Zero-valued scalars in a nonzero packet get minus-dither, not the source-zero shortcut.
+  CHECK(actual.front() != C(0.0f, 0.0f));
+  CHECK(source.read(context.stream()) == input);
+  const auto repeated = codec.encode(source.pointer, bound, false, &key);
+  REQUIRE(repeated.meta.payload_len == packet.size());
+  std::vector<std::byte> replay(packet.size());
+  REQUIRE(hipMemcpy(replay.data(), repeated.device_payload, replay.size(), hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(replay == packet);
+  for (unsigned field = 0; field < 3; ++field) {
+    auto changed = key;
+    if (field == 0) ++changed.seed;
+    if (field == 1) ++changed.sequence;
+    if (field == 2) changed.scalar_offset += 8192;
+    const auto result = codec.encode(source.pointer, bound, false, &changed);
+    REQUIRE(result.meta.codec == "pfpl_raw");
+    codec.decode(result.meta, result.device_payload, decoded.pointer);
+    CHECK(decoded.read(context.stream()) != actual);
+  }
+  const auto exact = codec.encode(source.pointer, 0.0, false, &key);
+  REQUIRE(exact.meta.codec == "raw");
+  codec.decode(exact.meta, exact.device_payload, decoded.pointer);
+  CHECK(decoded.read(context.stream()) == input);
+  std::vector<C> zeros(n);
+  source.upload(zeros, context.stream());
+  const auto zero = codec.encode(source.pointer, bound, false, &key);
+  CHECK(zero.meta.codec == "zero");
+  CHECK(zero.stats.native_compress_calls == 0);
+  codec.decode(zero.meta, zero.device_payload, decoded.pointer);
+  CHECK(decoded.read(context.stream()) == zeros);
+  key.scalar_offset = UINT64_MAX - 8191;
+  CHECK_THROWS_AS(codec.encode(source.pointer, bound, false, &key), std::invalid_argument);
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_HIPPFPL
+TEST_CASE("execution context uses logical stage attempt and global block dither keys", "[hip][dither]") {
+  using namespace compqsim;
+  test::HipContext hip;
+  constexpr std::size_t n = 4096;
+  Options options;
+  options.device_id = 0;
+  options.block_qubits = options.group_qubits = 12;
+  options.fidelity_layout = FidelityLayout::kInterleaved;
+  options.fidelity_proposal = FidelityProposal::kAbsolute;
+  options.fidelity_abs_error_bound = double(.001f);
+  options.pfpl_dither = true;
+  options.pfpl_dither_seed = 13;
+  const auto planned = plan(CircuitBuilder(34).build(), options);
+  auto context = create_execution_context(options, planned);
+  const auto input = signal(n);
+  compression::BlockMeta raw;
+  raw.amplitude_count = n;
+  raw.payload_len = n * sizeof(C);
+  context->upload_block(0, raw, reinterpret_cast<const std::byte*>(input.data()), raw.payload_len);
+  context->decode_block(0, raw);
+  const std::uint64_t block = (std::uint64_t{1} << 20) + 7;
+  context->configure_dither_trial(9, 4);
+  context->configure_trial(options.fidelity_abs_error_bound, false, 1);
+  context->set_encode_block_id(block);
+  const auto encoded = context->encode_block(0, 12,
+      compression::make_requested_params("pfpl_raw", 0));
+  REQUIRE(encoded.meta.codec == "pfpl_raw");
+  std::vector<std::byte> payload(encoded.length);
+  context->persist(encoded, payload.data(), payload.size());
+  std::uint64_t header[6]{};
+  REQUIRE(payload.size() >= sizeof(header));
+  std::memcpy(header, payload.data(), sizeof(header));
+  CHECK(header[3] == 13);
+  CHECK(header[4] == ((std::uint64_t{9} << 32) | 4));
+  CHECK(header[5] == block * n * 2);
+  CHECK(context->take_trial_quality().size() == 1);
+  CHECK_THROWS_AS(context->configure_dither_trial(std::uint64_t{1} << 32, 0), std::invalid_argument);
+  CHECK_THROWS_AS(context->configure_dither_trial(0, std::uint64_t{1} << 32), std::invalid_argument);
+  CHECK_THROWS_AS(context->set_encode_block_id(UINT64_MAX), std::invalid_argument);
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_HIPPFPL
+TEST_CASE("adapter dither same-input timing includes validation and persisted decode", "[hip][dither][dither-timing]") {
+  compqsim::test::HipContext context;
+  constexpr std::size_t n = std::size_t{1} << 18;
+  constexpr double bound = double(.0001f);
+  const auto input = signal(n);
+  Buffer source(n), decoded(n);
+  source.upload(input, context.stream());
+  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  const compqsim::backend::hip::SubtractiveDither key{7, 11, std::uint64_t{1} << 40};
+  const auto ms = [](auto start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  };
+  // One warmup then five recorded trials; alternate treatments on the same
+  // immutable device input. Timings are evidence, never correctness thresholds.
+  for (int repeat = -1; repeat < 5; ++repeat) {
+    for (bool dither : {false, true}) {
+      const auto encode_start = std::chrono::steady_clock::now();
+      const auto encoded = codec.encode(source.pointer, bound, false, dither ? &key : nullptr);
+      const double encode_ms = ms(encode_start);
+      REQUIRE(encoded.meta.codec == "pfpl_raw");
+      const auto decode_start = std::chrono::steady_clock::now();
+      codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
+      const double decode_ms = ms(decode_start);
+      const auto actual = decoded.read(context.stream());
+      double maximum = 0;
+      for (std::size_t i = 0; i < n; ++i) {
+        maximum = std::max(maximum, std::abs(double(actual[i].real()) - input[i].real()));
+        maximum = std::max(maximum, std::abs(double(actual[i].imag()) - input[i].imag()));
+      }
+      CHECK(maximum <= bound);
+      CHECK_FALSE(encoded.stats.abs_rejected);
+      if (repeat >= 0)
+        std::printf("DITHER_ADAPTER {\"dither\":%s,\"repeat\":%d,\"amplitudes\":%zu,"
+                    "\"native_payload_bytes\":%u,\"encode_wall_ms\":%.9g,\"native_compress_ms\":%.9g,"
+                    "\"validation_ms\":%.9g,\"external_decode_ms\":%.9g,\"max_abs_error\":%.9g}\n",
+                    dither ? "true" : "false", repeat, n, encoded.meta.payload_len, encode_ms,
+                    encoded.stats.compress_ms, encoded.stats.validation_ms, decode_ms, maximum);
+    }
+  }
+}
+#endif

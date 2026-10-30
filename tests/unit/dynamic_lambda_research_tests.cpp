@@ -303,3 +303,112 @@ TEST_CASE("terminal budget invalid observations use the selected policy floor", 
     }
   }
 }
+
+TEST_CASE("low response recalibration restores the conservative GHZ proposal without erasing confidence", "[research][lambda][recalibration]") {
+  DynamicLambda d(0,true,false,false);
+  d.projective_response=true;
+  d.mark_low_response();
+  CHECK(d.lambda==.25);
+  CHECK(d.a==0);
+  CHECK_FALSE(d.model);
+  constexpr double current=7.806156838, budget=12892.819720;
+  const double candidate=d.propose(current,budget,1e-6,0);
+  const double expected=current*std::pow(budget/current,.125);
+  CHECK(std::abs(candidate-expected)<1e-12);
+  CHECK(candidate<34.468071); // The old raw proposal should win this GHZ choice.
+  CHECK(current*std::pow(budget/current,.25)>34.468071);
+  CHECK(d.proposal_lambda==.125);
+  CHECK(d.lambda==.25);
+  CHECK(d.recalibration_pending);
+  // The actually selected raw factor also gives a real comparison of this
+  // compensated response; no additional trial is needed to recalibrate it.
+  const double actual=34.468071;
+  const double measured=1e-6*std::pow(actual/current,2);
+  const auto trace=d.observe(actual,measured,0,true);
+  REQUIRE(trace.model_valid);
+  CHECK(trace.recalibration_proposal);
+  CHECK(trace.recalibration_completed);
+  CHECK_FALSE(d.recalibration_pending);
+  CHECK(d.lambda>.6);
+  d.propose(actual,100,measured,0);
+  CHECK(d.proposal_lambda==d.lambda);
+}
+
+TEST_CASE("repeated low responses and untried proposals do not compound recalibration", "[research][lambda][recalibration]") {
+  DynamicLambda d(0,true,false,false);
+  d.projective_response=true;
+  d.lambda=.4;
+  for (unsigned i=0;i<3;++i) {
+    d.mark_low_response();
+    CHECK(d.observe(2,0,0,true).lambda_after==.4);
+    CHECK(d.recalibration_pending);
+  }
+  for (unsigned i=0;i<2;++i) {
+    CHECK(std::abs(d.propose(2,200,1e-6,0)-2*std::pow(100.,.2))<1e-12);
+    CHECK(d.proposal_lambda==.2);
+    CHECK(d.lambda==.4);
+    CHECK(d.recalibration_pending);
+  }
+  // A zero response still carries no usable slope, even after an extrapolation.
+  const auto zero=d.observe(2,0,0,false);
+  CHECK_FALSE(zero.model_valid);
+  CHECK_FALSE(zero.recalibration_completed);
+  CHECK(d.lambda==.4);
+  CHECK(d.recalibration_pending);
+}
+
+TEST_CASE("invalid observations preserve pending recalibration while exact reset cancels it", "[research][lambda][recalibration]") {
+  DynamicLambda d(0,true,false,false);
+  d.mark_low_response();
+  d.propose(2,200,1e-6,0);
+  const auto invalid=d.invalidate_response();
+  CHECK(invalid.reason==4);
+  CHECK(invalid.lambda_before==invalid.lambda_after);
+  CHECK(d.lambda==.25);
+  CHECK(d.recalibration_pending);
+  CHECK_FALSE(d.model);
+  d.propose(2,200,1e-6,0);
+  CHECK(d.proposal_lambda==.125);
+  d.clear_response(); // Exact fallback is not a failed lossy response.
+  CHECK_FALSE(d.recalibration_pending);
+  d.propose(2,200,1e-6,0);
+  CHECK(d.proposal_lambda==.25);
+}
+
+TEST_CASE("raw and compensated recalibration are independent and rejection resumes measured feedback", "[research][lambda][recalibration]") {
+  DynamicLambda raw(0,true,false,false),compensated(0,true,false,false);
+  compensated.projective_response=true;
+  compensated.mark_low_response();
+  CHECK(raw.propose(2,200,1e-6,0)>compensated.propose(2,200,1e-6,0));
+  CHECK(raw.proposal_lambda==.25);
+  CHECK(compensated.proposal_lambda==.125);
+  const auto trace=compensated.observe(4,4e-6,0,false);
+  REQUIRE(trace.model_valid);
+  CHECK(trace.recalibration_completed);
+  CHECK(trace.reason==2);
+  CHECK(compensated.lambda==.125);
+  CHECK_FALSE(compensated.recalibration_pending);
+  CHECK(raw.lambda==.25);
+  CHECK_FALSE(raw.recalibration_pending);
+}
+
+TEST_CASE("marking an unresolved positive response before observation prevents misleading training", "[research][lambda][recalibration]") {
+  for (bool accepted:{false,true}) {
+    DynamicLambda d(0,true,false,false);
+    d.projective_response=true;
+    d.lambda=.4;
+    d.propose(2,200,1e-6,0);
+    REQUIRE(d.model);
+    // Runtime classifies this positive residual as below its response floor.
+    // With the old anchor intact it would look like a large prediction miss.
+    d.mark_low_response();
+    const auto trace=d.observe(4,1e-16,0,accepted);
+    CHECK_FALSE(trace.model_valid);
+    CHECK_FALSE(trace.recalibration_completed);
+    CHECK(trace.observed_energy==1e-16);
+    CHECK(d.lambda==.4);
+    CHECK(d.recalibration_pending);
+    d.propose(4,400,1e-6,0);
+    CHECK(d.proposal_lambda==.2);
+  }
+}

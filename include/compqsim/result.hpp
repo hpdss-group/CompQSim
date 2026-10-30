@@ -47,6 +47,8 @@ struct CompressionTrialStats {
   double recovery_anchor_absolute_bound = 0.0, recovery_invalid_ceiling = 0.0;
   double recovery_next_absolute_bound = 0.0;
   bool raw_low_response_probe = false, compensated_low_response_probe = false;
+  bool raw_lambda_recalibrated = false, compensated_lambda_recalibrated = false;
+  double raw_next_lambda = 0.0, compensated_next_lambda = 0.0;
   bool proposal_compensated = false, forced_compensated = false;
   bool compensated_retry = false, next_proposal_compensated = false;
   bool dynamic_response_compensated = false;

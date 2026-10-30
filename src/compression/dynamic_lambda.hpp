@@ -34,6 +34,7 @@ struct DynamicLambdaTrace {
   bool model_valid=false;
   bool budget_feedback_active=false;
   bool first_growth=false, first_growth_capped=false;
+  bool recalibration_proposal=false, recalibration_completed=false;
   unsigned reason=0; // 0=no model, 1=observed, 2=rejected, 3=invalid/zero model, 4=unusable measurement
 };
 class DynamicLambda {
@@ -54,6 +55,7 @@ class DynamicLambda {
   double lambda=.25;
   double a=0, p=0, proposal_lambda=.25, energy=0, linear=0;
   bool model=false;
+  bool recalibration_pending=false, proposal_recalibration=false;
   // An exact fallback supplies no lossy response to learn from. Preserve the
   // learned confidence, but do not compare a later stage with a stale anchor.
   void clear_response() {
@@ -62,17 +64,29 @@ class DynamicLambda {
     pending_growth_factor=0;
     pending_growth_capped=false;
     proposal_lambda=lambda;
+    recalibration_pending=false;
+    proposal_recalibration=false;
+  }
+  // A near-zero response cannot identify the local slope. Drop that anchor,
+  // retaining learned confidence, and temper the next usable extrapolation.
+  // Repeated low responses do not repeatedly halve the learned confidence.
+  void mark_low_response() {
+    clear_response();
+    recalibration_pending=true;
   }
   DynamicLambdaTrace invalidate_response() {
     DynamicLambdaTrace trace;
     trace.lambda_before = trace.lambda_after = lambda;
     trace.lambda_proposal = proposal_lambda;
     trace.reason = 4;
+    const bool pending = recalibration_pending;
     clear_response();
+    recalibration_pending = pending;
     return trace;
   }
   double propose(double current, double budget, double c, double log_norm) {
     pending_growth_factor=0;pending_growth_capped=false;
+    proposal_recalibration=false;
     a=current; p=budget; proposal_lambda=lambda;
     energy=c; linear=std::expm1(log_norm)-c;
     model=current>0 && std::isfinite(current) && c>0 && std::isfinite(c) &&
@@ -80,7 +94,9 @@ class DynamicLambda {
     if (current>0 && std::isfinite(current) && budget>0 &&
         std::isfinite(budget) && budget<=current) return budget;
     if (!model) return current;
-    double candidate=interpolate_growth(current,budget,lambda,log_interpolation);
+    proposal_recalibration=recalibration_pending;
+    if (proposal_recalibration) proposal_lambda=.5*lambda;
+    double candidate=interpolate_growth(current,budget,proposal_lambda,log_interpolation);
     if (!first_growth_consumed && first_growth_cap>1 &&
         std::isfinite(candidate) && candidate/current>first_growth_cap) {
       candidate=current*first_growth_cap;
@@ -109,6 +125,7 @@ class DynamicLambda {
     }
     pending_growth_factor=0;pending_growth_capped=false;
     t.a=a;t.p=p;t.lambda_proposal=proposal_lambda;t.lambda_before=lambda;
+    t.recalibration_proposal=proposal_recalibration;
     t.observed_energy=std::isfinite(c)?c:0;
     t.lower_slack=std::isfinite(lower_slack)?lower_slack:0;
     t.upper_slack=std::isfinite(upper_slack)?upper_slack:0;
@@ -121,6 +138,11 @@ class DynamicLambda {
         (!effective_v2 || (lower_slack>0 && std::isfinite(lower_slack) &&
                           upper_slack>0 && std::isfinite(upper_slack)));
     if (valid) {
+      // Both raw and compensated models are measured at the actual trial
+      // factor. A usable comparison revalidates either model, even when the
+      // other proposal won; an untried propose() alone cannot consume this.
+      t.recalibration_completed=recalibration_pending;
+      recalibration_pending=false;
       t.model_valid=true;t.predicted_energy=prediction;
       t.predicted_log_norm=std::log1p(norm_change);
       const double em=std::abs(c-prediction)/std::max({c,prediction,1e-30});
@@ -146,7 +168,7 @@ class DynamicLambda {
         lambda=std::clamp(accepted?updated:std::min(updated,.5*lambda),.05,1.);
       }
       t.reason=accepted?1:2;
-    } else if (a>0 || !accepted) {
+    } else if (!recalibration_pending && (a>0 || !accepted)) {
       lambda=effective_v2?lambda*.5:std::max(.05,lambda*.5);t.reason=3;
     }
     t.lambda_after=lambda;

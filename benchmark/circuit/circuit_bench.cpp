@@ -1274,6 +1274,10 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
         t.num("recovery_next_absolute_bound", trial.recovery_next_absolute_bound);
         t.boolean("raw_low_response_probe", trial.raw_low_response_probe);
         t.boolean("compensated_low_response_probe", trial.compensated_low_response_probe);
+        t.boolean("raw_lambda_recalibrated", trial.raw_lambda_recalibrated);
+        t.boolean("compensated_lambda_recalibrated", trial.compensated_lambda_recalibrated);
+        t.num("raw_next_lambda", trial.raw_next_lambda);
+        t.num("compensated_next_lambda", trial.compensated_next_lambda);
       }
       if (trial.compensated_response_active) {
         t.boolean("proposal_compensated", trial.proposal_compensated);
@@ -1445,6 +1449,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.num("research_fidelity_compensated_response", COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE);
     f.num("research_fidelity_compensated_retry_percent", COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT);
     f.boolean("research_fidelity_invalid_recovery", COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY);
+    f.num("research_fidelity_low_response_policy", COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY);
     f.boolean("research_fidelity_angle_usage_strict", COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT < 100);
 #if COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 1
     f.str("research_fidelity_stage_norm_gain", "rescue");

@@ -47,6 +47,9 @@
 #ifndef COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY
 #define COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY 0
 #endif
+#ifndef COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY
+#define COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY 1
+#endif
 
 namespace compqsim {
 namespace {
@@ -567,16 +570,20 @@ void predict_next_response(compression::ErrorController& controller,
       controller.complete() || accepted.exact) return;
   // Rank zero publishes both the physical factor and the response that was
   // used to choose it. A projective forecast must never silently become raw.
-  std::array<double, 6> values{controller.proposal().factor, 0.0, 0.0, 0.0, 0.0, 0.0};
+  std::array<double, 8> values{controller.proposal().factor, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   if (rank == 0) {
-    const bool raw_probe = recovery_enabled && compression::unresolved_raw_response(raw);
-    const bool compensated_probe = recovery_enabled && dual &&
+    const bool probe_enabled = recovery_enabled && COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY != 0;
+    const bool raw_probe = probe_enabled && compression::unresolved_raw_response(raw);
+    const bool compensated_probe = probe_enabled && dual &&
         compression::unresolved_directional_response(compensated);
     double raw_factor = controller.predict_next_factor(raw, accepted, true,
         options.fidelity_predictor == FidelityPredictor::kCalibrated);
     if (raw_probe) {
       raw_factor = compression::low_response_probe_factor(accepted.factor);
-      if (raw_dynamic) raw_dynamic->clear_response();
+      if (raw_dynamic) {
+        if (COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY == 2) raw_dynamic->mark_low_response();
+        else raw_dynamic->clear_response();
+      }
     } else if (raw_dynamic) raw_factor = raw_dynamic->propose(accepted.factor, raw_factor,
         raw.moments.e / raw.moments.n, raw.log_norm);
     raw_factor = compression::supported_absolute_response_factor(
@@ -585,7 +592,10 @@ void predict_next_response(compression::ErrorController& controller,
     if (compensated.valid) {
       if (compensated_probe) {
         compensated_factor = compression::low_response_probe_factor(accepted.factor);
-        if (compensated_dynamic) compensated_dynamic->clear_response();
+        if (compensated_dynamic) {
+          if (COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY == 2) compensated_dynamic->mark_low_response();
+          else compensated_dynamic->clear_response();
+        }
       } else if (dual) compensated_factor = controller.predict_compensated_factor(
           compensated.quality, accepted, compensated.gain.alpha_roundoff);
       if (!compensated_probe && compensated_factor > 0.0 && compensated_dynamic) {
@@ -603,7 +613,9 @@ void predict_next_response(compression::ErrorController& controller,
     const auto choice = compression::select_response_factor(
         raw_factor, compensated_factor, values[0]);
     values = {choice.factor, raw_factor, compensated_factor, choice.compensated ? 1.0 : 0.0,
-              raw_probe ? 1.0 : 0.0, compensated_probe ? 1.0 : 0.0};
+              raw_probe ? 1.0 : 0.0, compensated_probe ? 1.0 : 0.0,
+              raw_dynamic && !raw_probe ? raw_dynamic->proposal_lambda : 0.0,
+              compensated_dynamic && !compensated_probe ? compensated_dynamic->proposal_lambda : 0.0};
   }
   std::vector<std::byte> message(sizeof(values));
   if (rank == 0) std::memcpy(message.data(), values.data(), sizeof(values));
@@ -615,6 +627,8 @@ void predict_next_response(compression::ErrorController& controller,
   trial.compensated_next_factor = values[2];
   trial.raw_low_response_probe = values[4] != 0.0;
   trial.compensated_low_response_probe = values[5] != 0.0;
+  trial.raw_next_lambda = values[6];
+  trial.compensated_next_lambda = values[7];
   next_compensated = values[3] != 0.0;
   trial.next_proposal_compensated = next_compensated;
 }
@@ -1070,6 +1084,13 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           trace = dynamic->observe(proposal.factor, 0.0, 0.0, true,
               lower_slack, upper_slack, si + 2 >= plan.stages.size());
         } else if (compensated_response_enabled) {
+          // An unresolved positive residual cannot revalidate the slope either.
+          // Mark it before feedback so tiny measurements never train lambda.
+          if (invalid_recovery_enabled && COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY == 2) {
+            if (compression::unresolved_raw_response(raw_quality)) dynamic->mark_low_response();
+            if (compression::unresolved_directional_response(compensated))
+              compensated_dynamic_state.mark_low_response();
+          }
           const auto raw_trace = invalid_recovery_enabled && !raw_quality.valid
               ? dynamic->invalidate_response() : dynamic->observe(proposal.factor,
               raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm,
@@ -1079,6 +1100,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
               compensated.valid ? compensated.energy : 0.0, 0.0,
               compensated.valid && corrected_accepted,
               lower_slack, upper_slack, si + 2 >= plan.stages.size());
+          trial.raw_lambda_recalibrated = raw_trace.recalibration_completed;
+          trial.compensated_lambda_recalibrated = compensated_trace.recalibration_completed;
           trial.dynamic_response_compensated = !proposal.exact && !invalid_compensation_raw_fallback &&
               (response_proposal_compensated || norm_gain_active ||
                (!raw_accepted && compensated.valid));
@@ -1245,8 +1268,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
               }
             }
             if (dynamic && me == 0) {
-              dynamic->clear_response();
-              compensated_dynamic_state.clear_response();
+              // Recovery changes the ABS anchor, not the outstanding need to
+              // revalidate confidence after a low response.
+              dynamic->invalidate_response();
+              compensated_dynamic_state.invalidate_response();
             }
           }
           force_compensated = force_compensated || compensated_retry;
@@ -1265,10 +1290,14 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
               !invalid_retry_needed) {
             // Re-anchor both physical response models at this real failed
             // candidate; the controller has already chosen the smaller factor.
-            dynamic->propose(proposal.factor, retry[0],
-                raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm);
-            if (compensated.valid) compensated_dynamic_state.propose(
-                proposal.factor, retry[0], compensated.energy, 0.0);
+            const bool recalibrate_low_response = invalid_recovery_enabled &&
+                COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY == 2;
+            if (!recalibrate_low_response || !compression::unresolved_raw_response(raw_quality))
+              dynamic->propose(proposal.factor, retry[0],
+                  raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm);
+            if (compensated.valid && (!recalibrate_low_response ||
+                !compression::unresolved_directional_response(compensated)))
+              compensated_dynamic_state.propose(proposal.factor, retry[0], compensated.energy, 0.0);
           }
         } else {
           controller.reject(rejection_quality);  // Exact failure preserves the ledger.

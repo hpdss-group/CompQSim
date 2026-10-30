@@ -31,11 +31,12 @@ struct DynamicLambdaTrace {
   double a=0, p=0, lambda_proposal=.25, lambda_before=.25, lambda_after=.25;
   double predicted_energy=0, predicted_log_norm=0, observed_energy=0, mismatch=0;
   double energy_log_error=0, norm_budget_error=0, lower_slack=0, upper_slack=0;
+  double anchor_participation=-1, observed_participation=-1, participation_ratio=1;
   bool model_valid=false;
   bool budget_feedback_active=false;
   bool first_growth=false, first_growth_capped=false;
   bool recalibration_proposal=false, recalibration_completed=false;
-  unsigned reason=0; // 0=no model, 1=observed, 2=rejected, 3=invalid/zero model, 4=unusable measurement
+  unsigned reason=0; // 0=no model, 1=observed, 2=rejected, 3=invalid/zero model, 4=unusable measurement, 5=unavailable participation
 };
 class DynamicLambda {
  public:
@@ -55,11 +56,14 @@ class DynamicLambda {
   double lambda=.25;
   double a=0, p=0, proposal_lambda=.25, energy=0, linear=0;
   bool model=false;
+  // Negative means the legacy response has no participation statistic.
+  double participation=-1;
   bool recalibration_pending=false, proposal_recalibration=false;
   // An exact fallback supplies no lossy response to learn from. Preserve the
   // learned confidence, but do not compare a later stage with a stale anchor.
   void clear_response() {
     a=p=energy=linear=0;
+    participation=-1;
     model=false;
     pending_growth_factor=0;
     pending_growth_capped=false;
@@ -84,11 +88,19 @@ class DynamicLambda {
     recalibration_pending = pending;
     return trace;
   }
-  double propose(double current, double budget, double c, double log_norm) {
+  double propose(double current, double budget, double c, double log_norm,
+                 double response_participation=-1) {
+    // Known zero participation provides no slope; retain confidence without
+    // manufacturing an arbitrarily large next ABS from its zero energy.
+    if (response_participation == 0) {
+      clear_response();
+      return budget > 0 && std::isfinite(budget) ? std::min(current, budget) : current;
+    }
     pending_growth_factor=0;pending_growth_capped=false;
     proposal_recalibration=false;
     a=current; p=budget; proposal_lambda=lambda;
     energy=c; linear=std::expm1(log_norm)-c;
+    participation=response_participation;
     model=current>0 && std::isfinite(current) && c>0 && std::isfinite(c) &&
           std::isfinite(linear) && budget>0 && std::isfinite(budget);
     if (current>0 && std::isfinite(current) && budget>0 &&
@@ -113,7 +125,7 @@ class DynamicLambda {
   }
   DynamicLambdaTrace observe(double factor, double c, double log_norm, bool accepted,
                             double lower_slack=0, double upper_slack=0,
-                            bool terminal_window=false) {
+                            bool terminal_window=false, double response_participation=-1) {
     DynamicLambdaTrace t;
     const bool effective_v2=budget_feedback && (!terminal_feedback || terminal_window);
     t.budget_feedback_active=effective_v2;
@@ -129,7 +141,20 @@ class DynamicLambda {
     t.observed_energy=std::isfinite(c)?c:0;
     t.lower_slack=std::isfinite(lower_slack)?lower_slack:0;
     t.upper_slack=std::isfinite(upper_slack)?upper_slack:0;
-    const double s=model?factor/a:0;
+    t.anchor_participation=participation;
+    t.observed_participation=response_participation;
+    const bool anchor_known=participation>=0 && std::isfinite(participation);
+    const bool observed_known=response_participation>=0 && std::isfinite(response_participation);
+    if (anchor_known != observed_known || (anchor_known &&
+        (!(participation>0) || !(response_participation>0)))) {
+      // Missing/zero participation is not model surprise. A rejected trial
+      // must not replace the response anchor; accepted trials re-anchor later.
+      t.reason=5;t.lambda_after=lambda;return t;
+    }
+    if (anchor_known) t.participation_ratio=response_participation/participation;
+    // The signed linear term uses the same error-amplitude coordinate as the
+    // quadratic energy. This remains a response heuristic, not a norm law.
+    const double s=model?(factor/a)*std::sqrt(t.participation_ratio):0;
     const double prediction=energy*s*s;
     const double norm_change=projective_response ? 0.0 : s*(linear+energy*s);
     const bool valid=model && factor>0 && std::isfinite(factor) &&

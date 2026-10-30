@@ -217,7 +217,13 @@ StageQuality finish_quality(const QualityMoments& global_moments,
 StageQuality summarize_quality(const std::vector<BlockQuality>& blocks) {
   QualityMoments total;
   Sum n, o, dr, di, e;
+  std::uint64_t response_scalars = 0;
+  bool response_known = !blocks.empty();
   for (const auto& block : blocks) {
+    response_known = response_known && block.response_scalars_known;
+    if (block.response_scalars > std::numeric_limits<std::uint64_t>::max() - response_scalars)
+      response_known = false;
+    else response_scalars += block.response_scalars;
     n.add(block.moments.n);
     o.add(block.moments.o);
     dr.add(block.moments.d_re);
@@ -243,7 +249,10 @@ StageQuality summarize_quality(const std::vector<BlockQuality>& blocks) {
   for (const auto& block : blocks) {
     residual.add(corrected_residual(block, global_projection));
   }
-  return finish_quality(total, residual.value());
+  auto quality = finish_quality(total, residual.value());
+  quality.response_scalars = response_scalars;
+  quality.response_scalars_known = response_known;
+  return quality;
 }
 
 double TrialProposal::native_tolerance(double component_norm_squared,
@@ -483,7 +492,8 @@ void ErrorController::set_trial_factor(double factor) {
 
 double ErrorController::predict_compensated_factor(const StageQuality& corrected,
                                                     const TrialProposal& accepted,
-                                                    double angle_roundoff) const {
+                                                    double angle_roundoff, double response_scale) const {
+  if (!(response_scale > 0.0) || !std::isfinite(response_scale)) return 0.0;
   if (mode_ != ControlMode::kFidelityModel || complete() || completed_stages_ == 0 ||
       attempt_ != 0 || accepted.stage != completed_stages_ - 1 || accepted.exact ||
       accepted.attempt >= kLossyAttempts || !(accepted.factor > 0.0) ||
@@ -525,7 +535,7 @@ double ErrorController::predict_compensated_factor(const StageQuality& corrected
   const double directional_allowance = allowed - angle_roundoff;
   if (!(directional_allowance > 0.0)) return 0.0;
   const long double prediction = static_cast<long double>(accepted.factor) *
-      (std::sin(directional_allowance) / static_cast<long double>(sine));
+      (std::sin(directional_allowance) / static_cast<long double>(sine)) / response_scale;
   if (!(prediction > 0.0L) || !std::isfinite(prediction) ||
       prediction > std::numeric_limits<double>::max()) return 0.0;
   const double factor = static_cast<double>(prediction);
@@ -537,7 +547,8 @@ double ErrorController::predict_compensated_factor(const StageQuality& corrected
 
 double ErrorController::predict_next_factor(const StageQuality& quality,
                                             const TrialProposal& accepted,
-                                            bool absolute, bool calibrated) const {
+                                            bool absolute, bool calibrated, double response_scale) const {
+  if (!(response_scale > 0.0) || !std::isfinite(response_scale)) return factor_;
   // Forecast only immediately after an accepted lossy H stage. In particular,
   // a stale summary must not undo a real rejection or the exact reset to 1.5.
   if ((calibrated && !absolute) || mode_ != ControlMode::kFidelityModel ||
@@ -584,7 +595,7 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
         remaining_angle_share(mode_, terminal_cap, used_angle_, remaining));
     if (!(allowed > 0.0)) return factor_;
     const long double prediction = static_cast<long double>(accepted.factor) *
-        (std::sin(allowed) / static_cast<long double>(sine));
+        (std::sin(allowed) / static_cast<long double>(sine)) / response_scale;
     if (!(prediction > 0.0L) || !std::isfinite(prediction) ||
         prediction > std::numeric_limits<double>::max()) return factor_;
     return static_cast<double>(prediction);
@@ -719,7 +730,7 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
   // The model scale is an actual error-scale ratio. RMS already changes its
   // base tolerance through tau, so cancel that change instead of counting it
   // a second time. Wider intermediates avoid avoidable product/ratio overflow.
-  long double prediction = static_cast<long double>(accepted.factor) * scale;
+  long double prediction = static_cast<long double>(accepted.factor) * scale / response_scale;
   if (!absolute)
     prediction *= static_cast<long double>(accepted.tau) / next.tau;
   if (!(prediction > 0.0L) || !std::isfinite(prediction) ||

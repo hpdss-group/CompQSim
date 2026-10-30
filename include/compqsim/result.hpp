@@ -51,6 +51,9 @@ struct CompressionTrialStats {
   double dynamic_observed_energy = 0, dynamic_mismatch = 0;
   double dynamic_energy_log_error = 0, dynamic_norm_budget_error = 0;
   double dynamic_lower_slack = 0, dynamic_upper_slack = 0;
+  bool response_participation_active = false, response_scalars_known = false;
+  std::uint64_t response_scalars = 0;
+  double next_participation_upper = 0, dynamic_participation_ratio = 1;
   bool compensated_response_active = false;
   bool invalid_recovery_active = false, invalid_recovery_applied = false;
   bool invalid_compensation_raw_fallback = false;

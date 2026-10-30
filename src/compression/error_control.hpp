@@ -23,6 +23,12 @@ struct QualityMoments {
 
 struct BlockQuality {
   QualityMoments moments;
+  // Scalars that enter the retained dither quantizer, excluding native Raw
+  // chunks, scalar escapes and preserved PTD2 zeros. A quantized scalar can
+  // still happen to reconstruct exactly. Raw/zero output has known zero
+  // participation; non-dither paths are unknown.
+  std::uint64_t response_scalars = 0;
+  bool response_scalars_known = false;
   std::complex<double> projection{};       // local d/n; zero when n==0
   double residual = 0.0;                   // ||output-projection*input||²
   std::complex<double> residual_overlap{}; // <input,output-projection*input>
@@ -30,6 +36,8 @@ struct BlockQuality {
 
 struct StageQuality {
   QualityMoments moments;
+  std::uint64_t response_scalars = 0;
+  bool response_scalars_known = false;
   double residual = 0.0;
   double alpha = 0.0;
   double log_norm = 0.0;
@@ -104,13 +112,18 @@ class ErrorController {
   // assuming future positive norm drift, with bounded extra growth at the end.
   double predict_next_factor(const StageQuality& accepted_quality,
                              const TrialProposal& accepted_proposal,
-                             bool absolute, bool calibrated = false) const;
+                             bool absolute, bool calibrated = false,
+                             double response_scale = 1.0) const;
+  // response_scale maps physical ABS to the forecast error amplitude, e.g.
+  // sqrt(next_participation_upper / measured_participation). It affects only
+  // proposal parameters, never the measured quality or accumulated ledger.
   // ABS-only forecast for a candidate that will actually retain its gain.
   // Does not change the original raw/always API or its response selection.
   // Zero explicitly denotes an unavailable forecast, including zero response.
   double predict_compensated_factor(const StageQuality& corrected,
                                    const TrialProposal& accepted_proposal,
-                                   double angle_roundoff = 0.0) const;
+                                   double angle_roundoff = 0.0,
+                                   double response_scale = 1.0) const;
   // Rechecks acceptance; the caller publishes the accepted transaction before
   // advancing this ledger. Failed/retried attempts are never committed here.
   void commit(const StageQuality& candidate);

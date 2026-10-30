@@ -259,3 +259,32 @@ TEST_CASE("compensated forecasts explicitly decline stale zero or unusable respo
   CHECK(controller.completed_stages() == 1);
   CHECK(controller.proposal().attempt == 0);
 }
+
+TEST_CASE("participation forecast rescales raw and compensated physical ABS", "[research][compensated_response][participation]") {
+  for (unsigned stages : {2u, 5u}) {
+    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, stages);
+    const auto raw = rotation(.002, 1e-6);
+    const auto accepted = controller.proposal();
+    controller.commit(raw);
+    const auto gain = ec::make_norm_gain_quality(raw, 2);
+    REQUIRE(gain.valid);
+    const auto compensated = corrected_gain(gain);
+    const double raw_base = controller.predict_next_factor(raw, accepted, true, true);
+    const double comp_base = controller.predict_compensated_factor(compensated, accepted, gain.alpha_roundoff);
+    REQUIRE(raw_base > 0);
+    REQUIRE(comp_base > 0);
+    // Unknown next participation is bounded by the full 4096 scalars. Both
+    // proposal branches must pay the 64->4096 factor, not just train lambda.
+    const double scale = std::sqrt(4096. / 64.);
+    CHECK(close(controller.predict_next_factor(raw, accepted, true, true, scale), raw_base / scale));
+    CHECK(close(controller.predict_compensated_factor(compensated, accepted,
+        gain.alpha_roundoff, scale), comp_base / scale));
+    CHECK(controller.predict_next_factor(raw, accepted, true, true, 1) == raw_base);
+    CHECK(controller.predict_compensated_factor(compensated, accepted,
+        gain.alpha_roundoff, 1) == comp_base);
+    CHECK(controller.used_angle() == raw.alpha);
+    CHECK(controller.used_log_norm() == raw.log_norm);
+    CHECK(controller.predict_next_factor(raw, accepted, true, true, 0) == controller.proposal().factor);
+    CHECK(controller.predict_compensated_factor(compensated, accepted, gain.alpha_roundoff, 0) == 0);
+  }
+}

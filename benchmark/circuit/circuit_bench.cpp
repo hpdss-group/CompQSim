@@ -1345,6 +1345,11 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
         t.num("dynamic_norm_budget_error", trial.dynamic_norm_budget_error);
         t.num("dynamic_lower_slack", trial.dynamic_lower_slack);
         t.num("dynamic_upper_slack", trial.dynamic_upper_slack);
+        t.boolean("response_participation_active", trial.response_participation_active);
+        t.boolean("response_scalars_known", trial.response_scalars_known);
+        t.num("response_scalars", trial.response_scalars);
+        t.num("next_participation_upper", trial.next_participation_upper);
+        t.num("dynamic_participation_ratio", trial.dynamic_participation_ratio);
       }
       t.num("relative_l2", trial.relative_l2);
       t.num("angle", trial.angle);

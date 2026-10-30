@@ -175,11 +175,21 @@ __global__ void preflight(const float* input, std::size_t n, float eb, bool hips
   return;
 }
 
+__device__ unsigned long long load_le(const unsigned char* data, unsigned width);
+
 __global__ void moments(const float2* input, const float* real, const float* imaginary,
                         std::size_t n,
-                        bool exact, bool interleaved, Reduction* partial) {
+                        bool exact, bool interleaved, Reduction* partial,
+                        const unsigned char* dither_packet) {
   __shared__ Reduction shared[kThreads];
   Reduction local{};
+  // The packet directory was validated before decode. Count scalars that
+  // actually enter the retained quantizer, not merely nonzero input scalars.
+  const bool count_dither = dither_packet && !exact;
+  const bool preserve_zero = count_dither && unsigned(load_le(dither_packet + 4, 4)) ==
+      compression::kPfplFp32ZeroDitherPacketMagic;
+  const double delta = count_dither
+      ? __longlong_as_double((long long)load_le(dither_packet + 16, 8)) : 1.0;
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
     const float2 u = input[i];
@@ -200,6 +210,23 @@ __global__ void moments(const float2* input, const float* real, const float* ima
     local.value[4] += re * re + im * im;
     local.value[5] = fmax(local.value[5], fabs(re));
     local.value[6] = fmax(local.value[6], fabs(im));
+    if (count_dither) {
+      // Native 16 KiB chunks never split a complex FP32 value. An exact Raw
+      // chunk and a scalar escape contribute no retained dither response.
+      const std::size_t chunk = i * sizeof(float2) / 16384;
+      const std::size_t left = n * sizeof(float2) - chunk * 16384;
+      const std::size_t original_bytes = left < 16384 ? left : 16384;
+      const auto stored_bytes = load_le(dither_packet +
+          compression::kPfplFp32DitherHeaderBytes + 2 * chunk, 2);
+      if (stored_bytes < original_bytes) {
+        const float values[2] = {u.x, u.y};
+        for (unsigned p = 0; p < 2; ++p) {
+          const bool zero = (__float_as_uint(values[p]) & 0x7fffffffu) == 0u;
+          local.value[7] += !(preserve_zero && zero) &&
+              fabs(double(values[p]) / delta) + 1.0 < double(1 << 22);
+        }
+      }
+    }
   }
   finish_partial(local, shared, partial);
   return;
@@ -544,12 +571,13 @@ struct PlanarCodec::Impl {
     checked(hipGetLastError(), "final reduction launch");
     return read_result();
   }
-  BlockQuality quality(const float2* input, bool exact, std::array<double, 2>* abs_error) {
+  BlockQuality quality(const float2* input, bool exact, std::array<double, 2>* abs_error,
+                       const unsigned char* dither_packet = nullptr) {
     BlockQuality q;
     Reduction sums{}, tail{};
     hipLaunchKernelGGL(moments, dim3(blocks), dim3(kThreads), 0, stream,
                        input, trial_plane(0), trial_plane(1), n, exact,
-                       layout == PayloadLayout::kAoS, partial());
+                       layout == PayloadLayout::kAoS, partial(), dither_packet);
 #if COMPQSIM_RESEARCH_CODEC_SCAN_SYNC
     auto* device_quality = reinterpret_cast<QualityReduction*>(reduced());
     checked(hipGetLastError(), "moments partial launch");
@@ -575,6 +603,8 @@ struct PlanarCodec::Impl {
 #endif
     q.moments = {sums.value[0], sums.value[1], sums.value[2], sums.value[3],
                  sums.value[4], sums.flags[0]};
+    q.response_scalars_known = dither_packet != nullptr && !exact;
+    if (q.response_scalars_known) q.response_scalars = std::uint64_t(sums.value[7]);
     if (abs_error) *abs_error = {sums.value[5], sums.value[6]};
     if (q.moments.nonfinite) return q;
 #if !COMPQSIM_RESEARCH_CODEC_SCAN_SYNC
@@ -664,6 +694,7 @@ struct PlanarCodec::Impl {
   PlanarEncodeResult encode_interleaved(const float2* input, double bound, bool relative,
                                          const SubtractiveDither* dither) {
     PlanarEncodeStats stats;
+    stats.response_scalars_known = dither != nullptr;
     auto started = Clock::now();
     float eb = 0.0f;
     const bool fused_preflight = COMPQSIM_RESEARCH_CODEC_SCAN_SYNC && !relative &&
@@ -687,6 +718,7 @@ struct PlanarCodec::Impl {
       result.meta.params = compression::ZeroParams{};
       started = Clock::now();
       result.quality = quality(input, true, nullptr);
+      result.quality.response_scalars_known = stats.response_scalars_known;
       stats.validation_ms += elapsed_ms(started);
       result.stats = stats;
       return result;
@@ -737,7 +769,8 @@ struct PlanarCodec::Impl {
     // a distinct AoS buffer, including both norm and complex phase information.
     started = Clock::now();
     decompress_plane(0, length, double(eb), trial_plane(0));
-    const auto measured = quality(input, false, &stats.max_abs_error);
+    const auto measured = quality(input, false, &stats.max_abs_error,
+        dither ? static_cast<const unsigned char*>(packets[0].data) : nullptr);
     stats.validation_ms += elapsed_ms(started);
     if (measured.moments.nonfinite || stats.max_abs_error[0] > double(eb) ||
         stats.max_abs_error[1] > double(eb)) {
@@ -756,6 +789,7 @@ struct PlanarCodec::Impl {
     else result.meta.params = compression::InterleavedParams{double(eb)};
     result.device_payload = packets[0].data;
     result.quality = measured;
+    result.quality.response_scalars_known = stats.response_scalars_known;
     stats.native_streams = 1;
     stats.effective_bounds = {double(eb), double(eb)};
     result.stats = stats;
@@ -776,6 +810,7 @@ struct PlanarCodec::Impl {
     stats.effective_bounds = {};
     const auto started = Clock::now();
     result.quality = quality(input, true, nullptr);
+    result.quality.response_scalars_known = stats.response_scalars_known;
     stats.validation_ms += elapsed_ms(started);
     result.stats = stats;
     return result;

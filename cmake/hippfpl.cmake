@@ -18,8 +18,8 @@ execute_process(COMMAND ${_hippfpl_git} rev-parse HEAD
   RESULT_VARIABLE _hippfpl_result OUTPUT_VARIABLE _hippfpl_revision
   ERROR_VARIABLE _hippfpl_error OUTPUT_STRIP_TRAILING_WHITESPACE)
 if(NOT _hippfpl_result EQUAL 0 OR
-   NOT _hippfpl_revision STREQUAL "935b986d02df22987b639244532d5e5759e7caa8")
-  message(FATAL_ERROR "compqsim: hipPFPL must be at pinned revision 935b986d02df22987b639244532d5e5759e7caa8: ${_hippfpl_error}")
+   NOT _hippfpl_revision STREQUAL "4e2c56c8b964abb3b1e60a83cea45dcacfe113c6")
+  message(FATAL_ERROR "compqsim: hipPFPL must be at pinned revision 4e2c56c8b964abb3b1e60a83cea45dcacfe113c6: ${_hippfpl_error}")
 endif()
 # Documentation changes under docs/ are allowed. All native implementation and
 # public headers must still match the pinned source used by workspace accounting.

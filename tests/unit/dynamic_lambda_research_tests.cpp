@@ -412,3 +412,84 @@ TEST_CASE("marking an unresolved positive response before observation prevents m
     CHECK(d.proposal_lambda==.2);
   }
 }
+
+TEST_CASE("participation growth does not masquerade as response mismatch", "[research][lambda][participation]") {
+  for (bool terminal : {false, true}) {
+    for (bool projective : {false, true}) {
+      DynamicLambda d(0, true, true, true);
+      d.projective_response = projective;
+      double count = 64, energy = 1e-8, linear = projective ? 0 : -2e-8;
+      double factor = 2;
+      for (double next_count : {512., 4096.}) {
+        d.propose(factor, 2 * factor, energy,
+                  projective ? 0 : std::log1p(linear + energy), count);
+        const double old_confidence = d.lambda;
+        const double ratio = next_count / count;
+        const double next_factor = factor * 1.5;
+        const double scale = 1.5 * std::sqrt(ratio);
+        const double next_energy = energy * scale * scale;
+        const double next_linear = linear * scale;
+        const auto t = d.observe(next_factor, next_energy,
+            projective ? 0 : std::log1p(next_linear + next_energy), true,
+            1e-3, 1e-3, terminal, next_count);
+        REQUIRE(t.model_valid);
+        CHECK(t.participation_ratio == ratio);
+        CHECK(t.mismatch < 1e-10);
+        CHECK(t.lambda_after >= old_confidence);
+        CHECK(t.budget_feedback_active == terminal);
+        count = next_count; energy = next_energy; linear = next_linear; factor = next_factor;
+      }
+    }
+  }
+}
+
+TEST_CASE("fixed full participation matches the legacy response exactly", "[research][lambda][participation]") {
+  for (bool terminal : {false, true}) {
+    DynamicLambda legacy(0, true, true, true), counted(0, true, true, true);
+    CHECK(legacy.propose(2, 20, 1e-6, 1e-7) ==
+          counted.propose(2, 20, 1e-6, 1e-7, 4096));
+    const auto a = legacy.observe(3, 3e-6, -1e-7, true, 1e-3, 1e-3, terminal);
+    const auto b = counted.observe(3, 3e-6, -1e-7, true, 1e-3, 1e-3, terminal, 4096);
+    CHECK(a.predicted_energy == b.predicted_energy);
+    CHECK(a.predicted_log_norm == b.predicted_log_norm);
+    CHECK(a.lambda_after == b.lambda_after);
+  }
+}
+
+TEST_CASE("zero and unavailable participation do not train or grow a response", "[research][lambda][participation]") {
+  for (double observed : {0., -1.}) {
+    DynamicLambda d(0, true, true, false);
+    d.propose(2, 20, 1e-6, 0, 64);
+    const double confidence = d.lambda;
+    const auto skipped = d.observe(3, 0, 0, false, 1e-3, 1e-3, false, observed);
+    CHECK_FALSE(skipped.model_valid);
+    CHECK(skipped.reason == 5);
+    CHECK(d.lambda == confidence);
+    CHECK(d.participation == 64); // An uninformative rejection cannot replace the anchor.
+    CHECK(d.propose(3, 30, 0, 0, 0) == 3);
+    CHECK_FALSE(d.model);
+    CHECK(d.lambda == confidence);
+    CHECK(d.propose(3, 1, 0, 0, 0) == 1);
+    d.clear_response();
+    CHECK(d.participation == -1);
+  }
+  DynamicLambda bootstrap(0, true, true, false);
+  CHECK(bootstrap.observe(2, 1e-6, 0, true, 1e-3, 1e-3, false, 64).lambda_after == .25);
+}
+
+TEST_CASE("rejected participation-aware response reanchors the actual retry", "[research][lambda][participation]") {
+  DynamicLambda d(0, true, false, false);
+  d.projective_response = true;
+  d.propose(2, 20, 1e-6, 0, 64);
+  const auto rejected = d.observe(2, 8e-6, 0, false, 0, 0, false, 512);
+  REQUIRE(rejected.model_valid);
+  CHECK(std::abs(rejected.predicted_energy - 8e-6) < 1e-20);
+  CHECK(d.lambda <= .125);
+  CHECK(d.participation == 64);
+  CHECK(d.propose(2, 1, 8e-6, 0, 512) == 1);
+  const auto retried = d.observe(1, 1e-6, 0, true, 0, 0, false, 256);
+  REQUIRE(retried.model_valid);
+  CHECK(retried.participation_ratio == .5);
+  CHECK(std::abs(retried.predicted_energy - 1e-6) < 1e-20);
+  CHECK(retried.mismatch < 1e-12);
+}

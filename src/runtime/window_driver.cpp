@@ -490,7 +490,7 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
 }
 
 compression::StageQuality reduce_quality(const std::vector<compression::BlockQuality>& blocks, std::uint64_t expected_blocks) {
-  double sums[7]{};
+  double sums[9]{};
   sums[6] = double(blocks.size());
   for (const auto& b : blocks) {
     sums[0] += b.moments.n;
@@ -499,8 +499,10 @@ compression::StageQuality reduce_quality(const std::vector<compression::BlockQua
     sums[3] += b.moments.d_im;
     sums[4] += b.moments.e;
     sums[5] += double(b.moments.nonfinite != 0);
+    sums[7] += double(b.response_scalars);
+    sums[8] += double(b.response_scalars_known);
   }
-  communication::allreduce_sum_f64_span(sums, 7);
+  communication::allreduce_sum_f64_span(sums, 9);
   if (sums[6] != double(expected_blocks)) throw_protocol("incomplete stage quality summaries");
   const std::complex<double> projection = sums[0] > 0
       ? std::complex<double>(sums[2], sums[3]) / sums[0] : std::complex<double>{};
@@ -511,7 +513,10 @@ compression::StageQuality reduce_quality(const std::vector<compression::BlockQua
   moments.n = sums[0]; moments.o = sums[1];
   moments.d_re = sums[2]; moments.d_im = sums[3]; moments.e = sums[4];
   moments.nonfinite = sums[5] != 0;
-  return compression::finish_quality(moments, residual);
+  auto quality = compression::finish_quality(moments, residual);
+  quality.response_scalars = std::uint64_t(sums[7]);
+  quality.response_scalars_known = sums[8] == double(expected_blocks);
+  return quality;
 }
 
 bool root_decision(bool local_accepted, int rank) {
@@ -564,7 +569,8 @@ void predict_next_response(compression::ErrorController& controller,
                            compression::DynamicLambda* raw_dynamic,
                            compression::DynamicLambda* compensated_dynamic,
                            bool dual, bool recovery_enabled, bool& next_compensated,
-                           CompressionTrialStats& trial) {
+                           CompressionTrialStats& trial,
+                           double response_participation, double next_participation_upper) {
   next_compensated = false;
   if (options.fidelity_predictor == FidelityPredictor::kBaseline ||
       controller.complete() || accepted.exact) return;
@@ -572,12 +578,21 @@ void predict_next_response(compression::ErrorController& controller,
   // used to choose it. A projective forecast must never silently become raw.
   std::array<double, 8> values{controller.proposal().factor, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   if (rank == 0) {
-    const bool probe_enabled = recovery_enabled && COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY != 0;
+    // The next stage has not run its block scans. Use the full scalar extent
+    // as an explicit forecast bound, never the last stage count as new data.
+    const double response_scale = response_participation > 0
+        ? std::sqrt(next_participation_upper / response_participation) : 1.0;
+    if (response_participation == 0) {
+      if (raw_dynamic) raw_dynamic->clear_response();
+      if (compensated_dynamic) compensated_dynamic->clear_response();
+    }
+    const bool probe_enabled = recovery_enabled && response_participation != 0 &&
+        COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY != 0;
     const bool raw_probe = probe_enabled && compression::unresolved_raw_response(raw);
     const bool compensated_probe = probe_enabled && dual &&
         compression::unresolved_directional_response(compensated);
     double raw_factor = controller.predict_next_factor(raw, accepted, true,
-        options.fidelity_predictor == FidelityPredictor::kCalibrated);
+        options.fidelity_predictor == FidelityPredictor::kCalibrated, response_scale);
     if (raw_probe) {
       raw_factor = compression::low_response_probe_factor(accepted.factor);
       if (raw_dynamic) {
@@ -585,7 +600,7 @@ void predict_next_response(compression::ErrorController& controller,
         else raw_dynamic->clear_response();
       }
     } else if (raw_dynamic) raw_factor = raw_dynamic->propose(accepted.factor, raw_factor,
-        raw.moments.e / raw.moments.n, raw.log_norm);
+        raw.moments.e / raw.moments.n, raw.log_norm, response_participation);
     raw_factor = compression::supported_absolute_response_factor(
         raw_factor, controller.proposal().tau, options.fidelity_abs_error_bound);
     double compensated_factor = 0.0;
@@ -597,15 +612,15 @@ void predict_next_response(compression::ErrorController& controller,
           else compensated_dynamic->clear_response();
         }
       } else if (dual) compensated_factor = controller.predict_compensated_factor(
-          compensated.quality, accepted, compensated.gain.alpha_roundoff);
+          compensated.quality, accepted, compensated.gain.alpha_roundoff, response_scale);
       if (!compensated_probe && compensated_factor > 0.0 && compensated_dynamic) {
         compensated_factor = compensated_dynamic->propose(accepted.factor,
-            compensated_factor, compensated.energy, 0.0);
+            compensated_factor, compensated.energy, 0.0, response_participation);
       } else if (!compensated_probe && compensated_dynamic) {
         // Keep an independent response anchor even when this stage chooses raw.
         // This is not another proposal or a synthetic norm observation.
         compensated_dynamic->propose(accepted.factor, accepted.factor,
-                                     compensated.energy, 0.0);
+                                     compensated.energy, 0.0, response_participation);
       }
       compensated_factor = compression::supported_absolute_response_factor(
           compensated_factor, controller.proposal().tau, options.fidelity_abs_error_bound);
@@ -711,6 +726,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       controller.angle_usage_ratio() == .98;
   const bool dual_response = compensated_response_enabled &&
       COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE == 2;
+  const bool participation_model_enabled = compensated_response_enabled &&
+      options.pfpl_dither &&
+      (options.pfpl_dither_preserve_zero || options.pfpl_dither_zero_threshold >= 0.0);
+  const double full_stage_scalars = 2.0 * double(plan.layout.num_blocks()) *
+      double(plan.layout.block_amplitudes());
   const bool invalid_recovery_enabled = compensated_response_enabled &&
       COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY;
   compression::InvalidCandidateRecovery invalid_recovery;
@@ -924,6 +944,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const auto raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks());
       std::vector<compression::BlockQuality>().swap(quality_blocks);
       manager.note_external_host_usage(quality_key, 0);
+      const double response_participation = participation_model_enabled &&
+          raw_quality.response_scalars_known ? double(raw_quality.response_scalars) : -1.0;
       auto quality = raw_quality;
       auto rejection_quality = raw_quality;
       compression::NormGainQuality norm_gain;
@@ -1036,6 +1058,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const bool accepted = root_decision(locally_accepted, me);
       CompressionTrialStats trial;
       trial.stage = si; trial.attempt = proposal.attempt;
+      trial.response_scalars = raw_quality.response_scalars;
+      trial.response_scalars_known = raw_quality.response_scalars_known;
+      trial.response_participation_active = participation_model_enabled;
+      trial.next_participation_upper = participation_model_enabled && si + 1 < plan.stages.size()
+          ? full_stage_scalars : 0.0;
       trial.feasible = accepted; trial.exact = proposal.exact;
       trial.search_probe = search_probe;
       trial.tau = proposal.tau; trial.factor = proposal.factor;
@@ -1095,12 +1122,13 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           const auto raw_trace = invalid_recovery_enabled && !raw_quality.valid
               ? dynamic->invalidate_response() : dynamic->observe(proposal.factor,
               raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm,
-              raw_accepted, lower_slack, upper_slack, si + 2 >= plan.stages.size());
+              raw_accepted, lower_slack, upper_slack, si + 2 >= plan.stages.size(),
+              response_participation);
           const auto compensated_trace = invalid_recovery_enabled && !compensated.valid
               ? compensated_dynamic_state.invalidate_response() : compensated_dynamic_state.observe(proposal.factor,
               compensated.valid ? compensated.energy : 0.0, 0.0,
               compensated.valid && corrected_accepted,
-              lower_slack, upper_slack, si + 2 >= plan.stages.size());
+              lower_slack, upper_slack, si + 2 >= plan.stages.size(), response_participation);
           trial.raw_lambda_recalibrated = raw_trace.recalibration_completed;
           trial.compensated_lambda_recalibrated = compensated_trace.recalibration_completed;
           trial.dynamic_response_compensated = !proposal.exact && !invalid_compensation_raw_fallback &&
@@ -1131,6 +1159,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.dynamic_norm_budget_error=trace.norm_budget_error;
         trial.dynamic_lower_slack=trace.lower_slack;
         trial.dynamic_upper_slack=trace.upper_slack;
+        trial.dynamic_participation_ratio=trace.participation_ratio;
       }
       trial.raw_bytes = plan.layout.num_blocks() * block_bytes;
       std::uint64_t local_bytes = 0;
@@ -1232,7 +1261,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         if (compensated_response_enabled) {
           predict_next_response(controller, raw_quality, compensated, proposal, options, me,
               dynamic, dynamic ? &compensated_dynamic_state : nullptr,
-              dual_response, invalid_recovery_enabled, next_response_compensated, trial);
+              dual_response, invalid_recovery_enabled, next_response_compensated, trial,
+              response_participation, full_stage_scalars);
         } else {
           predict_next_proposal(controller, quality, proposal, options, me, dynamic, stage_norm_always);
         }
@@ -1306,10 +1336,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                 COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY == 2;
             if (!recalibrate_low_response || !compression::unresolved_raw_response(raw_quality))
               dynamic->propose(proposal.factor, retry[0],
-                  raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm);
+                  raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm,
+                  response_participation);
             if (compensated.valid && (!recalibrate_low_response ||
                 !compression::unresolved_directional_response(compensated)))
-              compensated_dynamic_state.propose(proposal.factor, retry[0], compensated.energy, 0.0);
+              compensated_dynamic_state.propose(proposal.factor, retry[0], compensated.energy, 0.0,
+                  response_participation);
           }
         } else {
           controller.reject(rejection_quality);  // Exact failure preserves the ledger.

@@ -29,6 +29,7 @@ struct PlanarEncodeStats {
   unsigned native_streams = 0;  // Retained interleaved streams; not component planes.
   unsigned raw_planes = 0;
   unsigned zero_planes = 0;
+  bool response_scalars_known = false;
   bool raw_fallback = false;
   bool abs_rejected = false;
   double compress_ms = 0.0;

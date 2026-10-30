@@ -619,6 +619,8 @@ TEST_CASE("zero ratio selects one self describing native packet at threshold bou
       CHECK(encoded.stats.dither.scalar_count == scalars);
       CHECK(encoded.stats.dither.zero_count == zeros);
       CHECK(encoded.stats.dither.negative_zero_count == zeros / 2);
+      CHECK(encoded.quality.response_scalars_known);
+      CHECK(encoded.quality.response_scalars == (ptd2 ? scalars - zeros : scalars));
       const unsigned bin = zeros == 0 ? 0 : double(zeros) / scalars < .01 ? 1 :
                            double(zeros) / scalars < .1 ? 2 : 3;
       for (unsigned b = 0; b < 5; ++b)
@@ -636,7 +638,7 @@ TEST_CASE("zero ratio selects one self describing native packet at threshold bou
       }
       if (ptd2) for (std::size_t i = 0; i < zeros / 2; ++i) {
         CHECK(actual[i].real() == 0.0f); CHECK_FALSE(std::signbit(actual[i].real()));
-        CHECK(actual[i].imag() == 0.0f); CHECK(std::signbit(actual[i].imag()));
+        CHECK(actual[i].imag() == 0.0f); CHECK_FALSE(std::signbit(actual[i].imag()));
       }
       CHECK(actual.back().real() != 0.0f);
       CHECK(actual.back().imag() != 0.0f);
@@ -649,8 +651,8 @@ TEST_CASE("zero ratio selects one self describing native packet at threshold bou
   CHECK(zero.stats.native_compress_calls == 0);
   CHECK(zero.stats.dither.ptd1_calls + zero.stats.dither.ptd2_calls == 0);
   CHECK(zero.stats.dither.scalar_count == 0);
-  // Signed zeros must retain their original signs; a 100% ratio does not
-  // authorize the existing all-positive-zero marker for mixed signed zeros.
+  // The input scan keeps both zero signs, while PTD2 canonicalizes their
+  // numerical value without changing the exact or zero-marker paths.
   source.upload(std::vector<C>(n, C(0.0f, -0.0f)), context.stream());
   key.zero_threshold = 1.0;
   const auto signed_zero = codec.encode(source.pointer, bound, false, &key);
@@ -658,8 +660,14 @@ TEST_CASE("zero ratio selects one self describing native packet at threshold bou
   CHECK(signed_zero.stats.native_compress_calls == 1);
   CHECK(signed_zero.stats.dither.ptd2_calls == 1);
   CHECK(signed_zero.stats.dither.zero_ratio_histogram[4] == 1);
+  CHECK(signed_zero.quality.response_scalars_known);
+  CHECK(signed_zero.quality.response_scalars == 0);
   codec.decode(signed_zero.meta, signed_zero.device_payload, decoded.pointer);
   for (const auto& value : decoded.read(context.stream())) {
+    REQUIRE(value.real() == 0.0f); REQUIRE_FALSE(std::signbit(value.real()));
+    REQUIRE(value.imag() == 0.0f); REQUIRE_FALSE(std::signbit(value.imag()));
+  }
+  for (const auto& value : source.read(context.stream())) {
     REQUIRE(value.real() == 0.0f); REQUIRE_FALSE(std::signbit(value.real()));
     REQUIRE(value.imag() == 0.0f); REQUIRE(std::signbit(value.imag()));
   }
@@ -669,6 +677,46 @@ TEST_CASE("zero ratio selects one self describing native packet at threshold bou
   CHECK(guarded.stats.native_compress_calls == 0);
   CHECK(guarded.stats.dither.ptd1_calls + guarded.stats.dither.ptd2_calls == 0);
   CHECK(guarded.stats.dither.scalar_count == 0);
+}
+
+TEST_CASE("dither participation excludes exact scalar escapes", "[hip][dither-ratio]") {
+  compqsim::test::HipContext context;
+  constexpr std::size_t n = 4096;
+  const double bound = double(1.3e-7f);
+  // At max|x|=1 the FP32 reconstruction guard is 2^-23 < ABS, so
+  // delta=2*(ABS-2^-23) is valid while +/-1 still exceeds the 22-bit grid.
+  // max|x|=2 would make the guard 2^-22 > ABS and skip native encoding.
+  std::vector<C> input(n, C(1.0f, -1.0f));
+  std::fill(input.begin(), input.begin() + n / 2, C(1e-4f, -2e-4f));
+  input.front() = {0.0f, -0.0f};
+  Buffer source(n), decoded(n);
+  source.upload(input, context.stream());
+  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  compqsim::backend::hip::SubtractiveDither key{7, 3, 8195, true};
+  const auto encoded = codec.encode(source.pointer, bound, false, &key);
+  REQUIRE(encoded.meta.codec == "pfpl_raw");
+  REQUIRE(encoded.stats.native_compress_calls == 1);
+  // Both chunks must be retained compressed streams: a Raw second chunk
+  // would preserve its values without exercising scalar-escape counting.
+  std::uint16_t chunk_bytes[2]{};
+  REQUIRE(encoded.meta.payload_len >= hippfpl::kFp32DitherHeaderBytes + sizeof(chunk_bytes));
+  REQUIRE(hipMemcpy(chunk_bytes, static_cast<const std::byte*>(encoded.device_payload) +
+      hippfpl::kFp32DitherHeaderBytes, sizeof(chunk_bytes), hipMemcpyDeviceToHost) == hipSuccess);
+  REQUIRE(chunk_bytes[0] < 16384);
+  REQUIRE(chunk_bytes[1] < 16384);
+  REQUIRE(encoded.quality.response_scalars_known);
+  // The first native chunk contains two preserved zeros and 4094 small
+  // quantized scalars. The second contains exact +/-1 scalar escapes.
+  CHECK(encoded.quality.response_scalars == n - 2);
+  codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
+  const auto actual = decoded.read(context.stream());
+  for (std::size_t i = 0; i < n; ++i) {
+    REQUIRE(std::abs(double(actual[i].real()) - input[i].real()) <= bound);
+    REQUIRE(std::abs(double(actual[i].imag()) - input[i].imag()) <= bound);
+  }
+  for (std::size_t i = n / 2; i < n; ++i) CHECK(actual[i] == input[i]);
+  const auto unchanged = source.read(context.stream());
+  CHECK(std::memcmp(unchanged.data(), input.data(), n * sizeof(C)) == 0);
 }
 
 TEST_CASE("fused subtractive dither persists logical keys and exact decoded values", "[hip][dither]") {
@@ -716,12 +764,14 @@ TEST_CASE("fused subtractive dither persists logical keys and exact decoded valu
       CHECK(actual[i].real() == 0.0f);
       CHECK_FALSE(std::signbit(actual[i].real()));
       CHECK(actual[i].imag() == 0.0f);
-      CHECK(std::signbit(actual[i].imag()));
+      CHECK_FALSE(std::signbit(actual[i].imag()));
     }
   } else CHECK(actual.front() != C(0.0f, 0.0f));
   CHECK(actual[1].real() != 0.0f);
   CHECK(actual[1].imag() != 0.0f);
-  CHECK(source.read(context.stream()) == input);
+  const auto unchanged_input = source.read(context.stream());
+  REQUIRE(unchanged_input.size() == input.size());
+  CHECK(std::memcmp(unchanged_input.data(), input.data(), input.size() * sizeof(C)) == 0);
   const auto repeated = codec.encode(source.pointer, bound, false, &key);
   REQUIRE(repeated.meta.payload_len == packet.size());
   std::vector<std::byte> replay(packet.size());

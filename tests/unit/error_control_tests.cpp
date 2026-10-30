@@ -346,3 +346,24 @@ TEST_CASE("controller rejects invalid configuration", "[compression][control]") 
   CHECK_THROWS_AS(ec::ErrorController(static_cast<ec::ControlMode>(99), 1e-3, 0.999, 1),
                   std::invalid_argument);
 }
+
+TEST_CASE("quality preserves retained response participation and unknown blocks", "[compression][control][participation]") {
+  const C input[] = {{1, 0}, {0, 0}}, output[] = {{1, 0}, {.001, 0}};
+  auto native = ec::measure_block_quality(input, output, 2);
+  native.response_scalars = 3;
+  native.response_scalars_known = true;
+  auto exact = ec::measure_block_quality(input, input, 2);
+  exact.response_scalars_known = true;
+  const auto known = ec::summarize_quality({native, exact});
+  REQUIRE(known.valid);
+  CHECK(known.response_scalars_known);
+  CHECK(known.response_scalars == 3);
+  CHECK(known.moments.e == native.moments.e);
+  exact.response_scalars_known = false;
+  const auto mixed = ec::summarize_quality({native, exact});
+  CHECK_FALSE(mixed.response_scalars_known);
+  CHECK(mixed.moments.e == known.moments.e);
+  const auto zero = ec::summarize_quality({exact});
+  CHECK_FALSE(zero.response_scalars_known);
+  CHECK(zero.response_scalars == 0);
+}

@@ -63,4 +63,23 @@ inline ResponseFactorSelection select_response_factor(double raw, double compens
   return {raw_valid ? raw : fallback, false};
 }
 
+// Research selection only; the measured quality and the controller ledger are
+// unchanged. The default three-argument API above retains the frozen policy.
+enum class ResponseSelectionPolicy { kLargestBound, kNormBottleneckOnly };
+
+inline ResponseFactorSelection select_response_factor(double raw, double compensated,
+                                                       double accepted,
+                                                       ResponseSelectionPolicy policy) {
+  const auto largest = select_response_factor(raw, compensated, accepted);
+  if (policy == ResponseSelectionPolicy::kLargestBound || !largest.compensated)
+    return largest;
+  const bool raw_valid = raw > 0.0 && std::isfinite(raw);
+  const bool accepted_valid = accepted > 0.0 && std::isfinite(accepted);
+  // A growing raw proposal has not demonstrated a norm bottleneck. Preserve
+  // that trajectory instead of forcing compensation merely for a larger ABS.
+  // An unavailable raw forecast may still use a valid compensated proposal.
+  if (raw_valid && (!accepted_valid || raw >= accepted)) return {raw, false};
+  return largest;
+}
+
 }  // namespace compqsim::compression

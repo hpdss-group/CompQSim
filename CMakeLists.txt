@@ -83,6 +83,12 @@ if(NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE STREQUAL "0" AND
     NOT COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA))
   message(FATAL_ERROR "Compensated response requires stage rescue and dynamic lambda")
 endif()
+option(COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY
+       "Research only: prefer compensated response only when raw forecast shrinks" OFF)
+if(COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY AND
+   NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE STREQUAL "2")
+  message(FATAL_ERROR "Norm-bottleneck response selection requires dual response")
+endif()
 set(COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT "98" CACHE STRING
     "Research compensated retry response margin: 98, 92 or 90 percent; angular usage unchanged")
 set_property(CACHE COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT PROPERTY STRINGS 98 92 90)
@@ -132,6 +138,7 @@ set_property(SOURCE src/runtime/window_driver.cpp benchmark/circuit/circuit_benc
   COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY}>
   COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY=${COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY}
   COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE=${COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE}
+  COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY}>
   COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN=${COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN}
   COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP=${COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP}
   COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION}>
@@ -439,7 +446,8 @@ if(COMPQSIM_WITH_TESTS)
   set_tests_properties(invalid_recovery_control PROPERTIES LABELS "research;cpu")
 
   add_executable(compqsim_compensated_response_tests tests/unit/compensated_response_tests.cpp
-    tests/unit/compensated_response_path_tests.cpp src/compression/error_control.cpp)
+    tests/unit/compensated_response_path_tests.cpp tests/unit/response_selection_tests.cpp
+    src/compression/error_control.cpp)
   target_include_directories(compqsim_compensated_response_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_compile_definitions(compqsim_compensated_response_tests PRIVATE
     COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT=98

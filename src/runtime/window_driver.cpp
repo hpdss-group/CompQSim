@@ -44,6 +44,9 @@
 #ifndef COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE
 #define COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE 0
 #endif
+#ifndef COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY
+#define COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY 0
+#endif
 #ifndef COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY
 #define COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY 0
 #endif
@@ -626,7 +629,10 @@ void predict_next_response(compression::ErrorController& controller,
           compensated_factor, controller.proposal().tau, options.fidelity_abs_error_bound);
     }
     const auto choice = compression::select_response_factor(
-        raw_factor, compensated_factor, values[0]);
+        raw_factor, compensated_factor, values[0],
+        COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY
+            ? compression::ResponseSelectionPolicy::kNormBottleneckOnly
+            : compression::ResponseSelectionPolicy::kLargestBound);
     values = {choice.factor, raw_factor, compensated_factor, choice.compensated ? 1.0 : 0.0,
               raw_probe ? 1.0 : 0.0, compensated_probe ? 1.0 : 0.0,
               raw_dynamic && !raw_probe ? raw_dynamic->proposal_lambda : 0.0,

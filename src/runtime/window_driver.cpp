@@ -1048,7 +1048,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 #if COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER
       // Re-target only an already feasible final packet which already carries
       // a gain. No codec call, proposal, prefix, payload or future trajectory is
-      // changed. This remains a raw-H proposal under the existing RSS model.
+      // changed. This remains a raw-H proposal under the configured angular model.
       if (si + 1 == plan.stages.size() && !proposal.exact && locally_accepted &&
           norm_gain_active && norm_gain.valid &&
           options.error_control == ErrorControl::kFidelity) {

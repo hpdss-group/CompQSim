@@ -433,6 +433,21 @@ if(COMPQSIM_WITH_TESTS)
   add_test(NAME invalid_recovery_control COMMAND compqsim_invalid_recovery_tests)
   set_tests_properties(invalid_recovery_control PROPERTIES LABELS "research;cpu")
 
+  # Dedicated current-policy triangle regression. Do not reuse the RSS-only
+  # compensated-response targets as evidence for this accumulation model.
+  add_executable(compqsim_linear_angle_control_tests
+    tests/unit/linear_angle_control_tests.cpp src/compression/error_control.cpp)
+  target_include_directories(compqsim_linear_angle_control_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(compqsim_linear_angle_control_tests PRIVATE
+    COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT=90
+    COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT=98
+    COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=1
+    COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA=1
+    COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=0)
+  target_link_libraries(compqsim_linear_angle_control_tests PRIVATE Catch2::Catch2WithMain)
+  add_test(NAME linear_angle_control COMMAND compqsim_linear_angle_control_tests)
+  set_tests_properties(linear_angle_control PROPERTIES LABELS "research;cpu")
+
   add_executable(compqsim_compensated_response_tests tests/unit/compensated_response_tests.cpp
     tests/unit/compensated_response_path_tests.cpp tests/unit/response_selection_tests.cpp
     src/compression/error_control.cpp)

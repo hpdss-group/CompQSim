@@ -1,13 +1,19 @@
 {
   "version": 6,
-  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
   "configurePresets": [
     {
       "name": "base",
       "hidden": true,
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
-      "cacheVariables": { "CMAKE_EXPORT_COMPILE_COMMANDS": "ON" }
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
     },
     {
       "name": "hip-base",
@@ -32,15 +38,92 @@
       "name": "hip-release",
       "displayName": "HIP release (toolchain via CMakeUserPresets.json)",
       "inherits": "hip-base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "linear-high-cr-dynamic",
+      "displayName": "Independent triangle q98/r90 dynamic experiment",
+      "inherits": "hip-release",
+      "cacheVariables": {
+        "COMPQSIM_RESEARCH_CODEC_SCAN_SYNC": "ON",
+        "COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT": "98",
+        "COMPQSIM_RESEARCH_FIDELITY_BUDGET_FEEDBACK": "ON",
+        "COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH": "ON",
+        "COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE": "2",
+        "COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT": "90",
+        "COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA": "ON",
+        "COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP": "0",
+        "COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP": "2",
+        "COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY": "ON",
+        "COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION": "ON",
+        "COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM": "OFF",
+        "COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN": "1",
+        "COMPQSIM_RESEARCH_FIDELITY_TERMINAL_FEEDBACK": "ON",
+        "COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER": "ON",
+        "COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN": "ON",
+        "COMPQSIM_WITH_MPI": "ON",
+        "COMPQSIM_WITH_HIPPFPL": "ON",
+        "COMPQSIM_WITH_HIPSZ": "ON",
+        "COMPQSIM_BUILD_BENCHMARKS": "ON",
+        "COMPQSIM_WITH_TESTS": "ON",
+        "COMPQSIM_HIPPFPL_SOURCE_DIR": "/workspace/hipPFPL-zero-final",
+        "HIPSZ_ROOT": "/workspace/CompQSim/third-party/hipSZ/install",
+        "MPI_CXX_COMPILER": "/opt/mpi/bin/mpicxx",
+        "CMAKE_HIP_COMPILER": "/opt/dtk-26.04/llvm/bin/clang++",
+        "CMAKE_HIP_ARCHITECTURES": "gfx936",
+        "CMAKE_HIP_PLATFORM": "amd",
+        "COMPQSIM_CATCH2_SOURCE": "/workspace/CompQSim/third-party/Catch2"
+      }
     }
   ],
   "buildPresets": [
-    { "name": "hip-debug", "configurePreset": "hip-debug" },
-    { "name": "hip-release", "configurePreset": "hip-release" }
+    {
+      "name": "hip-debug",
+      "configurePreset": "hip-debug"
+    },
+    {
+      "name": "hip-release",
+      "configurePreset": "hip-release"
+    },
+    {
+      "name": "linear-high-cr-dynamic",
+      "configurePreset": "linear-high-cr-dynamic",
+      "jobs": 4,
+      "targets": [
+        "compqsim_linear_angle_control_tests",
+        "compqsim_circuit_bench",
+        "compqsim_planar_codec_tests"
+      ]
+    }
   ],
   "testPresets": [
-    { "name": "hip-debug", "configurePreset": "hip-debug", "output": { "outputOnFailure": true } },
-    { "name": "hip-release", "configurePreset": "hip-release", "output": { "outputOnFailure": true } }
+    {
+      "name": "hip-debug",
+      "configurePreset": "hip-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "hip-release",
+      "configurePreset": "hip-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linear-high-cr-dynamic",
+      "configurePreset": "linear-high-cr-dynamic",
+      "filter": {
+        "include": {
+          "name": "^linear_angle_control$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    }
   ]
 }

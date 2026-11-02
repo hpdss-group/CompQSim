@@ -46,14 +46,21 @@ TEST_CASE("identity and invalid gain responses do not invent rounding or directi
   CHECK_FALSE(ec::make_compensated_response(invalid, 2).valid);
 }
 
-TEST_CASE("response selection carries compensation only for a useful supported gain",
+TEST_CASE("response selection releases a shrinking raw forecast with a useful supported gain",
           "[research][compensated_response]") {
-  const auto larger = ec::select_response_factor(2, 3, 1);
+  // A larger compensated bound alone is insufficient: raw is still growing
+  // from its accepted anchor, so it must keep the measured raw trajectory.
+  const auto growing = ec::select_response_factor(2, 3, 1);
+  CHECK(growing.factor == 2);
+  CHECK_FALSE(growing.compensated);
+
+  // With the same forecasts and a larger accepted anchor, raw is shrinking.
+  const auto larger = ec::select_response_factor(2, 3, 3);
   CHECK(larger.factor == 3);
   CHECK(larger.compensated);
   for (double comp : {2.0, 2.0 * (1 + 5e-7), 0.0,
                       std::numeric_limits<double>::quiet_NaN()}) {
-    const auto choice = ec::select_response_factor(2, comp, 1);
+    const auto choice = ec::select_response_factor(2, comp, 3);
     CHECK(choice.factor == 2);
     CHECK_FALSE(choice.compensated);
   }

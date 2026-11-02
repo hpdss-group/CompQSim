@@ -23,8 +23,12 @@ struct NormGainQuality {
   double relative_l2_upper = 0.0;
 };
 
-inline NormGainQuality make_norm_gain_quality(const StageQuality& raw,
-                                               std::uint64_t amplitudes) {
+// Evaluate this packet with the actual represented gain. This shares the frozen
+// arithmetic and guards with the original norm-restoring two-argument API;
+// choosing the gain is a separate proposal policy, never a measured state scan.
+inline NormGainQuality make_norm_gain_quality_for_gain(const StageQuality& raw,
+                                                        std::uint64_t amplitudes,
+                                                        float actual_gain) {
   NormGainQuality out;
   const auto& m = raw.moments;
   if (!raw.valid || amplitudes == 0 || m.nonfinite != 0 ||
@@ -39,10 +43,7 @@ inline NormGainQuality make_norm_gain_quality(const StageQuality& raw,
       !(raw.relative_l2 >= 0.0) || !std::isfinite(raw.relative_l2)) return out;
 
   const long double n = m.n, o = m.o;
-  const long double requested = std::sqrt(n / o);
-  if (!(requested >= std::numeric_limits<float>::min()) ||
-      requested > std::numeric_limits<float>::max()) return out;
-  out.gain = static_cast<float>(requested);
+  out.gain = actual_gain;
   if (!std::isfinite(out.gain) || out.gain < std::numeric_limits<float>::min()) return out;
 
   out.nominal = raw;
@@ -113,6 +114,29 @@ inline NormGainQuality make_norm_gain_quality(const StageQuality& raw,
       std::isfinite(out.alpha_roundoff) && std::isfinite(out.log_norm_lower) &&
       std::isfinite(out.log_norm_upper) && std::isfinite(out.relative_l2_upper);
   return out;
+}
+
+// Preserve the original two-argument gain selection and all its guards.
+inline NormGainQuality make_norm_gain_quality(const StageQuality& raw,
+                                               std::uint64_t amplitudes) {
+  NormGainQuality out;
+  const auto& m = raw.moments;
+  if (!raw.valid || amplitudes == 0 || m.nonfinite != 0 ||
+      !(m.n > 0.0) || !std::isfinite(m.n) ||
+      !(m.o > 0.0) || !std::isfinite(m.o) ||
+      !(m.e >= 0.0) || !std::isfinite(m.e) ||
+      !std::isfinite(m.d_re) || !std::isfinite(m.d_im) ||
+      !(raw.residual >= 0.0) || !std::isfinite(raw.residual) ||
+      raw.residual > m.o * (1.0 + 64.0 * std::numeric_limits<double>::epsilon()) ||
+      !(raw.alpha >= 0.0) || !(raw.alpha <= std::acos(0.0)) ||
+      !std::isfinite(raw.log_norm) ||
+      !(raw.relative_l2 >= 0.0) || !std::isfinite(raw.relative_l2)) return out;
+
+  const long double n = m.n, o = m.o;
+  const long double requested = std::sqrt(n / o);
+  if (!(requested >= std::numeric_limits<float>::min()) ||
+      requested > std::numeric_limits<float>::max()) return out;
+  return make_norm_gain_quality_for_gain(raw, amplitudes, static_cast<float>(requested));
 }
 
 }  // namespace compqsim::compression

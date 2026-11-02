@@ -53,16 +53,9 @@ option(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_FEEDBACK
 option(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN
        "Research only: rescue a rejected final PFPLraw H/ABS AoS candidate by norm compensation" OFF)
 option(COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY
-       "Research only: recover invalid ABS candidates and probe unresolved responses" OFF)
-set(COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY "1" CACHE STRING
-    "Research low response policy: 0 ordinary prediction, 1 legacy twofold probe, 2 probe with lambda recalibration")
-if(NOT COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY MATCHES "^[012]$")
-  message(FATAL_ERROR "Low response policy must be 0, 1 or 2")
-endif()
-if(NOT COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY STREQUAL "1" AND
-   NOT COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY)
-  message(FATAL_ERROR "Low response ablations require invalid recovery")
-endif()
+       "Research only: recover invalid ABS candidates from a physical tolerance anchor" OFF)
+option(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER
+       "Research only: center the existing final gained packet's modeled raw-H interval" OFF)
 set(COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN "0" CACHE STRING
     "Research per-stage PFPLraw H/ABS AoS compensation: 0 off, 1 rescue, 2 always")
 if(NOT COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN MATCHES "^[012]$")
@@ -82,12 +75,6 @@ if(NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE STREQUAL "0" AND
    (NOT COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN STREQUAL "1" OR
     NOT COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA))
   message(FATAL_ERROR "Compensated response requires stage rescue and dynamic lambda")
-endif()
-option(COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY
-       "Research only: prefer compensated response only when raw forecast shrinks" OFF)
-if(COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY AND
-   NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE STREQUAL "2")
-  message(FATAL_ERROR "Norm-bottleneck response selection requires dual response")
 endif()
 set(COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT "98" CACHE STRING
     "Research compensated retry response margin: 98, 92 or 90 percent; angular usage unchanged")
@@ -136,9 +123,10 @@ set_property(SOURCE src/runtime/window_driver.cpp benchmark/circuit/circuit_benc
   tests/hip/stage_norm_runtime_tests.cpp
   APPEND PROPERTY COMPILE_DEFINITIONS
   COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY}>
-  COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY=${COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY}
+  COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY=0
   COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE=${COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE}
-  COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY}>
+  COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY=1
+  COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER}>
   COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN=${COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN}
   COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP=${COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP}
   COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION}>
@@ -505,6 +493,7 @@ if(COMPQSIM_WITH_TESTS)
   endforeach()
 
   add_executable(compqsim_norm_gain_research_tests tests/unit/norm_gain_research_tests.cpp
+    tests/unit/terminal_gain_target_tests.cpp
     src/compression/error_control.cpp)
   target_include_directories(compqsim_norm_gain_research_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(compqsim_norm_gain_research_tests PRIVATE Catch2::Catch2WithMain)

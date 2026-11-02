@@ -1356,6 +1356,12 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.num("log_norm", trial.log_norm);
       t.boolean("terminal_norm_gain_active", trial.terminal_norm_gain_active);
       t.boolean("norm_gain_active", trial.norm_gain_active);
+      if (trial.terminal_h_centered) {
+        t.boolean("terminal_h_centered", true);
+        t.num("terminal_h_original_gain", trial.terminal_h_original_gain);
+        t.num("terminal_h_model_min_before", trial.terminal_h_model_min_before);
+        t.num("terminal_h_model_min_after", trial.terminal_h_model_min_after);
+      }
       t.num("input_reconstruction_gain", trial.input_reconstruction_gain);
       t.num("cumulative_log_norm_lower", trial.cumulative_log_norm_lower);
       t.num("cumulative_log_norm_upper", trial.cumulative_log_norm_upper);
@@ -1487,6 +1493,9 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.num("research_fidelity_compensated_retry_percent", COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT);
     f.boolean("research_fidelity_invalid_recovery", COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY);
     f.num("research_fidelity_low_response_policy", COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY);
+    f.str("research_fidelity_response_selection", "norm_bottleneck_only");
+    f.str("research_fidelity_terminal_gain_target",
+        COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER ? "modeled_raw_H_center_existing_gain" : "legacy_norm_target");
     f.boolean("research_fidelity_angle_usage_strict", COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT < 100);
 #if COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 1
     f.str("research_fidelity_stage_norm_gain", "rescue");

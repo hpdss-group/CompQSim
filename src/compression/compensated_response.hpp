@@ -52,28 +52,17 @@ struct ResponseFactorSelection {
 };
 
 inline ResponseFactorSelection select_response_factor(double raw, double compensated,
-                                                       double fallback) {
+                                                       double accepted) {
   const bool raw_valid = raw > 0.0 && std::isfinite(raw);
   const bool compensated_valid = compensated > 0.0 && std::isfinite(compensated);
   // A few FP32 ulps of extra ABS are not worth an additional scaling pass.
   constexpr double close_fraction = 1e-6;
-  if (compensated_valid && (!raw_valid ||
-      (compensated > raw && (compensated - raw) / compensated > close_fraction)))
-    return {compensated, true};
-  return {raw_valid ? raw : fallback, false};
-}
-
-// Research selection only; the measured quality and the controller ledger are
-// unchanged. The default three-argument API above retains the frozen policy.
-enum class ResponseSelectionPolicy { kLargestBound, kNormBottleneckOnly };
-
-inline ResponseFactorSelection select_response_factor(double raw, double compensated,
-                                                       double accepted,
-                                                       ResponseSelectionPolicy policy) {
-  const auto largest = select_response_factor(raw, compensated, accepted);
-  if (policy == ResponseSelectionPolicy::kLargestBound || !largest.compensated)
-    return largest;
-  const bool raw_valid = raw > 0.0 && std::isfinite(raw);
+  const bool compensated_larger = compensated_valid && (!raw_valid ||
+      (compensated > raw && (compensated - raw) / compensated > close_fraction));
+  const ResponseFactorSelection largest = compensated_larger
+      ? ResponseFactorSelection{compensated, true}
+      : ResponseFactorSelection{raw_valid ? raw : accepted, false};
+  if (!largest.compensated) return largest;
   const bool accepted_valid = accepted > 0.0 && std::isfinite(accepted);
   // A growing raw proposal has not demonstrated a norm bottleneck. Preserve
   // that trajectory instead of forcing compensation merely for a larger ABS.

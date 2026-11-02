@@ -81,6 +81,13 @@ struct CompressionTrialStats {
   // angle/log_norm and the rounding interval are analytical, not a second scan.
   bool terminal_norm_gain_active = false;
   bool norm_gain_active = false;
+  // Final-stage proposal using only this candidate's existing empirical model.
+  // This changes the actual rounded gain before the ordinary acceptance check;
+  // it does not improve normalized F or certify RSS against a reference.
+  bool terminal_h_centered = false;
+  float terminal_h_original_gain = 1.0f;
+  double terminal_h_model_min_before = 0.0;
+  double terminal_h_model_min_after = 0.0;
   float input_reconstruction_gain = 1.0f;
   double cumulative_log_norm_lower = 0.0, cumulative_log_norm_upper = 0.0;
   float reconstruction_gain = 1.0f;

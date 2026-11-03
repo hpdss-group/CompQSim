@@ -48,14 +48,15 @@ std::vector<StateAmplitude> stage_values(const StateLayout& layout) {
   return values;
 }
 
-void fill_mixed_state(CompressedState& state, const std::vector<StateAmplitude>& values) {
+void fill_mixed_state(CompressedState& state, const std::vector<StateAmplitude>& values,
+                      FidelityLayout layout_kind) {
   const auto& layout = state.layout();
   const auto raw = stage_raw_meta(layout);
   Options codec;
   codec.device_id = 0;
   codec.codec = "pfpl_raw";
   codec.error_control = ErrorControl::kFidelity;
-  codec.fidelity_layout = FidelityLayout::kInterleaved;
+  codec.fidelity_layout = layout_kind;
   codec.fidelity_proposal = FidelityProposal::kAbsolute;
   codec.fidelity_abs_error_bound = 1.0 / 1024;
   auto encoder = create_query_context(codec, layout);
@@ -74,7 +75,8 @@ void fill_mixed_state(CompressedState& state, const std::vector<StateAmplitude>&
       const auto encoded = encoder->encode_block(0, layout.block_qubits,
           compression::make_requested_params("pfpl_raw", codec.fidelity_abs_error_bound));
       REQUIRE(encoded.meta.codec == compression::kCodecPFPLRaw);
-      REQUIRE(encoded.meta.layout == compression::PayloadLayout::kAoS);
+      REQUIRE(encoded.meta.layout == (layout_kind == FidelityLayout::kInterleaved
+          ? compression::PayloadLayout::kAoS : compression::PayloadLayout::kPlanar));
       compression::CompressedBlock block;
       block.id = id;
       block.meta = encoded.meta;
@@ -146,7 +148,10 @@ TEST_CASE("stage norm gain reaches every decoded codec before gates and survives
   auto context = create_execution_context(options, planned);
   CompressedState state(planned.layout, 0, 1);
   const auto initial = stage_values(planned.layout);
-  fill_mixed_state(state, initial);
+  auto layout_kind = FidelityLayout::kInterleaved;
+  SECTION("interleaved packet") {}
+  SECTION("planar packet") { layout_kind = FidelityLayout::kPlanar; }
+  fill_mixed_state(state, initial, layout_kind);
   state.set_reconstruction_gain(1.234567f);
   std::vector<C> expected(initial.begin(), initial.end());
   for (std::size_t s = 0; s < planned.stages.size(); ++s) {
@@ -186,6 +191,10 @@ TEST_CASE("stage norm controller commits gains across real multi-stage execution
   options.fidelity_target = .999;
   options.block_qubits = 11;
   options.group_qubits = 12;
+  SECTION("interleaved compensation") {}
+#if COMPQSIM_RESEARCH_FIDELITY_PLANAR_STAGE_GAIN
+  SECTION("planar compensation") { options.fidelity_layout = FidelityLayout::kPlanar; }
+#endif
   const auto planned = plan(circuit, options);
   REQUIRE(planned.stages.size() >= 2);
   auto result = simulate(circuit, options);

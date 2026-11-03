@@ -1497,6 +1497,9 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.str("research_fidelity_terminal_gain_target",
         COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER ? "modeled_raw_H_center_existing_gain" : "legacy_norm_target");
     f.boolean("research_fidelity_angle_usage_strict", COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT < 100);
+#if COMPQSIM_RESEARCH_FIDELITY_PLANAR_STAGE_GAIN
+    f.boolean("research_fidelity_planar_stage_gain", true);
+#endif
 #if COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 1
     f.str("research_fidelity_stage_norm_gain", "rescue");
 #elif COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 2

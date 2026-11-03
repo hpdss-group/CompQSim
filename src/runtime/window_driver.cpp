@@ -40,6 +40,9 @@
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
 
+#ifndef COMPQSIM_RESEARCH_FIDELITY_PLANAR_STAGE_GAIN
+#define COMPQSIM_RESEARCH_FIDELITY_PLANAR_STAGE_GAIN 0
+#endif
 #ifndef COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN
 #define COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN 0
 #endif
@@ -724,7 +727,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       options.codec == compression::kCodecPFPLRaw &&
       options.fidelity_proposal == FidelityProposal::kAbsolute &&
       options.fidelity_search == FidelitySearch::kBaseline &&
-      options.fidelity_layout == FidelityLayout::kInterleaved;
+      (options.fidelity_layout == FidelityLayout::kInterleaved ||
+       (COMPQSIM_RESEARCH_FIDELITY_PLANAR_STAGE_GAIN &&
+        options.fidelity_layout == FidelityLayout::kPlanar));
   const bool stage_norm_always = stage_norm_supported &&
       COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 2;
   compression::ErrorController controller(

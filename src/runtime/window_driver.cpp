@@ -803,6 +803,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     std::uint64_t best_bytes = 0;
     std::size_t best_trial = 0;
     unsigned search_probe = 0;
+    // In ABS mode the factor is proportional to the physical epsilon.
+    // A previous real rejection bounds this optional local exploration only.
+    double rejected_tail_factor = 0.0;
     while (!accepted_stage) {
     const auto attempt_start = std::chrono::steady_clock::now();
     std::uint64_t local_attempt_storage_bytes = 0;
@@ -1269,6 +1272,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           local_max_bound};
       communication::allreduce_max_f64_span(times, 4);
       trial.wall_ms = times[0]; trial.compression_ms = times[1]; trial.validation_ms = times[2];
+      if (probe_tail && search_probe == 0 && !accepted && !proposal.exact &&
+          proposal.factor > 0.0 && std::isfinite(proposal.factor) &&
+          (rejected_tail_factor == 0.0 || proposal.factor < rejected_tail_factor))
+        rejected_tail_factor = proposal.factor;
       const double probe_angle = controller.budget_angle(controller.used_angle() + quality.alpha);
       const double probe_log_lower = controller.used_log_norm_lower() +
           (quality.norm_interval ? quality.log_norm_lower : quality.log_norm);
@@ -1312,13 +1319,21 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           best_trial = stats.compression_trials.size();
         }
         stats.compression_trials.push_back(trial);
-        const double next_factor = base_factor *
+        double next_factor = base_factor *
             (probe_tail ? 1.18 : (search_probe == 0 ? 2.0 : (accepted ? 3.0 : 1.5)));
+        if (probe_tail && rejected_tail_factor > 0.0 && next_factor >= rejected_tail_factor) {
+          // Preserve the 1.18x proposal while it stays below a rejection.
+          // Otherwise stay within the measured bracket without testing its
+          // failed endpoint. No monotonicity assumption enters acceptance.
+          next_factor = rejected_tail_factor > base_factor
+              ? std::min(next_factor, base_factor + .5 * (rejected_tail_factor - base_factor))
+              : base_factor;
+        }
         const bool finite_absolute = options.fidelity_proposal != FidelityProposal::kAbsolute ||
             std::isfinite(options.fidelity_abs_error_bound * (next_factor / 1.5));
         continue_search = root_decision(search_probe < (probe_tail ? 1u : 2u) &&
             best_bytes >= .005 * trial.raw_bytes && std::isfinite(next_factor) &&
-            next_factor > 0.0 && finite_absolute, me);
+            next_factor > (probe_tail ? base_factor : 0.0) && finite_absolute, me);
         if (continue_search) {
           ++search_probe;
           controller.set_trial_factor(next_factor);

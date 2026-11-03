@@ -770,6 +770,13 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
          options.fidelity_search == FidelitySearch::kCombined) &&
         options.host_memory_budget_mb == 0 && options.device_memory_budget_mb == 0 &&
         options.window_host_budget_mb == 0;
+    // The experimental probe reuses the ordinary calibrated and rescue path.
+    // Cap the additional incumbent and restrict this trial to single rank n28.
+    const bool probe_tail = controlled && si + 1 == plan.stages.size() &&
+        R == 1 && stage_norm_supported && compensated_response_enabled &&
+        options.fidelity_search == FidelitySearch::kBaseline &&
+        options.host_memory_budget_mb == 0 && options.device_memory_budget_mb == 0 &&
+        options.window_host_budget_mb == 0;
     std::unique_ptr<CompressedState> best;
     compression::StageQuality best_quality;
     double best_factor = 0.0, best_bound = 0.0, base_factor = 0.0;
@@ -1230,8 +1237,19 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           local_max_bound};
       communication::allreduce_max_f64_span(times, 4);
       trial.wall_ms = times[0]; trial.compression_ms = times[1]; trial.validation_ms = times[2];
-      const bool searching = search_final && !proposal.exact &&
-          (best || (accepted && trial.stored_bytes >= .005 * trial.raw_bytes));
+      const double probe_angle = controller.budget_angle(controller.used_angle() + quality.alpha);
+      const double probe_log_lower = controller.used_log_norm_lower() +
+          (quality.norm_interval ? quality.log_norm_lower : quality.log_norm);
+      const double probe_log_upper = controller.used_log_norm_upper() +
+          (quality.norm_interval ? quality.log_norm_upper : quality.log_norm);
+      const double probe_lower = probe_tail ? std::exp(probe_log_lower) * std::pow(std::cos(probe_angle), 2) : 0.0;
+      const double probe_upper = probe_tail ? std::exp(probe_log_upper) : 0.0;
+      const bool room_for_probe = accepted && trial.raw_bytes == (1ULL << 31) &&
+          trial.stored_bytes >= .005 * trial.raw_bytes && trial.stored_bytes <= (768ULL << 20) &&
+          std::min(probe_lower, 2.0 - probe_upper) >= options.fidelity_target + 2e-5;
+      const bool searching = !proposal.exact &&
+          ((search_final && (best || (accepted && trial.stored_bytes >= .005 * trial.raw_bytes))) ||
+           (probe_tail && (best || room_for_probe)));
       bool continue_search = false;
       if (searching) {
         // Feasibility and packet selection are separate. Never debit the ledger
@@ -1246,6 +1264,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.certificate_lower = std::exp(controller.used_log_norm() + quality.log_norm) *
             std::pow(std::cos(controller.budget_angle(trial_angle)), 2);
         trial.certificate_upper = std::exp(controller.used_log_norm() + quality.log_norm);
+        if (probe_tail) {
+          trial.cumulative_log_norm_lower = probe_log_lower;
+          trial.cumulative_log_norm_upper = probe_log_upper;
+          trial.certificate_lower = probe_lower;
+          trial.certificate_upper = probe_upper;
+        }
         if (accepted && (!best || trial.stored_bytes < best_bytes)) {
           if (!best) base_factor = proposal.factor;
           best = std::move(candidate);
@@ -1257,10 +1281,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         }
         stats.compression_trials.push_back(trial);
         const double next_factor = base_factor *
-            (search_probe == 0 ? 2.0 : (accepted ? 3.0 : 1.5));
+            (probe_tail ? 1.18 : (search_probe == 0 ? 2.0 : (accepted ? 3.0 : 1.5)));
         const bool finite_absolute = options.fidelity_proposal != FidelityProposal::kAbsolute ||
             std::isfinite(options.fidelity_abs_error_bound * (next_factor / 1.5));
-        continue_search = root_decision(search_probe < 2 &&
+        continue_search = root_decision(search_probe < (probe_tail ? 1u : 2u) &&
             best_bytes >= .005 * trial.raw_bytes && std::isfinite(next_factor) &&
             next_factor > 0.0 && finite_absolute, me);
         if (continue_search) {

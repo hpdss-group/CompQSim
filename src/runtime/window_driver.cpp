@@ -991,7 +991,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         compensated = compression::make_compensated_response(raw_quality, amplitudes);
         // The ordinary global summaries and prior controller state are common to
         // all ranks, so they agree on the two additional reductions.
-        if (raw_quality.valid && !compensated.valid &&
+        if (probe_tail && raw_quality.valid && !compensated.valid &&
             (response_proposal_compensated || !raw_accepted)) {
           const auto stable_quality = reduce_quality<true>(quality_blocks, plan.layout.num_blocks());
           const auto stable = compression::make_compensated_response(stable_quality, amplitudes);

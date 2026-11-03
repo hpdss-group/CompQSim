@@ -24,6 +24,7 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "compression/compensated_response.hpp"
+#include "compression/compensated_sum.hpp"
 #include "compression/dynamic_lambda.hpp"
 #include "compression/invalid_recovery.hpp"
 #include "compression/norm_gain.hpp"
@@ -504,25 +505,44 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   return AdmitResult{decided_w, decided_pf};
 }
 
+template <bool Stable = false>
 compression::StageQuality reduce_quality(const std::vector<compression::BlockQuality>& blocks, std::uint64_t expected_blocks) {
   double sums[9]{};
+  compression::CompensatedSum local_moments[5];
   sums[6] = double(blocks.size());
   for (const auto& b : blocks) {
-    sums[0] += b.moments.n;
-    sums[1] += b.moments.o;
-    sums[2] += b.moments.d_re;
-    sums[3] += b.moments.d_im;
-    sums[4] += b.moments.e;
+    if constexpr (Stable) {
+      local_moments[0].add(b.moments.n);
+      local_moments[1].add(b.moments.o);
+      local_moments[2].add(b.moments.d_re);
+      local_moments[3].add(b.moments.d_im);
+      local_moments[4].add(b.moments.e);
+    } else {
+      sums[0] += b.moments.n;
+      sums[1] += b.moments.o;
+      sums[2] += b.moments.d_re;
+      sums[3] += b.moments.d_im;
+      sums[4] += b.moments.e;
+    }
     sums[5] += double(b.moments.nonfinite != 0);
     sums[7] += double(b.response_scalars);
     sums[8] += double(b.response_scalars_known);
+  }
+  if constexpr (Stable) {
+    for (std::size_t i = 0; i < 5; ++i) sums[i] = local_moments[i].value();
   }
   communication::allreduce_sum_f64_span(sums, 9);
   if (sums[6] != double(expected_blocks)) throw_protocol("incomplete stage quality summaries");
   const std::complex<double> projection = sums[0] > 0
       ? std::complex<double>(sums[2], sums[3]) / sums[0] : std::complex<double>{};
   double residual = 0.0;
-  for (const auto& b : blocks) residual += compression::corrected_residual(b, projection);
+  if constexpr (Stable) {
+    compression::CompensatedSum local_residual;
+    for (const auto& b : blocks) local_residual.add(compression::corrected_residual(b, projection));
+    residual = local_residual.value();
+  } else {
+    for (const auto& b : blocks) residual += compression::corrected_residual(b, projection);
+  }
   residual = communication::allreduce_sum_f64(residual);
   compression::QualityMoments moments;
   moments.n = sums[0]; moments.o = sums[1];
@@ -948,8 +968,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const std::string quality_key = "trial-quality:" + std::to_string(candidate->storage_set());
       manager.note_external_host_usage(quality_key, quality_blocks.capacity() * sizeof(compression::BlockQuality));
       const auto raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks());
-      std::vector<compression::BlockQuality>().swap(quality_blocks);
-      manager.note_external_host_usage(quality_key, 0);
       const double response_participation = participation_model_enabled &&
           raw_quality.response_scalars_known ? double(raw_quality.response_scalars) : -1.0;
       auto quality = raw_quality;
@@ -966,8 +984,22 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const double prior_angle = controller.used_angle();
       const double prior_log_norm = controller.used_log_norm();
       if (compensated_response_enabled && !proposal.exact) {
-        compensated = compression::make_compensated_response(
-            raw_quality, plan.layout.num_blocks() * plan.layout.block_amplitudes());
+        const auto amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
+        compensated = compression::make_compensated_response(raw_quality, amplitudes);
+        // The ordinary global summaries and prior controller state are common to
+        // all ranks, so they agree on the two additional reductions.
+        if (raw_quality.valid && !compensated.valid &&
+            (response_proposal_compensated || !raw_accepted)) {
+          const auto stable_quality = reduce_quality<true>(quality_blocks, plan.layout.num_blocks());
+          const auto stable = compression::make_compensated_response(stable_quality, amplitudes);
+          if (stable.valid && controller.accepts(stable.quality)) {
+            compensated = stable;
+          }
+        }
+      }
+      std::vector<compression::BlockQuality>().swap(quality_blocks);
+      manager.note_external_host_usage(quality_key, 0);
+      if (compensated_response_enabled && !proposal.exact) {
         if (compensated.valid) {
           norm_gain = compensated.gain;
           corrected_accepted = controller.accepts(compensated.quality);

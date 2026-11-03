@@ -1055,10 +1055,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       }
       // Preserve the frozen terminal-only path for builds/policies that do not
       // enable intermediate compensation.
-#if defined(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN) && COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN
+#if defined(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN) && COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN && COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 0
       // Rescue only a rejected final candidate. A candidate that already
       // passes keeps its original represented state and incurs no gain work.
-      if (!stage_norm_supported && !locally_accepted && si + 1 == plan.stages.size() && !proposal.exact &&
+      if (!locally_accepted && si + 1 == plan.stages.size() && !proposal.exact &&
           options.error_control == ErrorControl::kFidelity &&
           options.codec == compression::kCodecPFPLRaw &&
           options.fidelity_proposal == FidelityProposal::kAbsolute &&
@@ -1293,21 +1293,22 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       if (searching) {
         // Feasibility and packet selection are separate. Never debit the ledger
         // for an unselected probe, and never replay from a lossy candidate.
-#if defined(COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM) && COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
-        // Match the experimental ledger in probe diagnostics; this value is
-        // an empirical model score, not a certified lower fidelity bound.
-        const double trial_angle = std::hypot(controller.used_angle(), quality.alpha);
-#else
-        const double trial_angle = controller.used_angle() + quality.alpha;
-#endif
-        trial.certificate_lower = std::exp(controller.used_log_norm() + quality.log_norm) *
-            std::pow(std::cos(controller.budget_angle(trial_angle)), 2);
-        trial.certificate_upper = std::exp(controller.used_log_norm() + quality.log_norm);
         if (probe_tail) {
           trial.cumulative_log_norm_lower = probe_log_lower;
           trial.cumulative_log_norm_upper = probe_log_upper;
           trial.certificate_lower = probe_lower;
           trial.certificate_upper = probe_upper;
+        } else {
+#if defined(COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM) && COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
+          // Match the experimental ledger in probe diagnostics; this value is
+          // an empirical model score, not a certified lower fidelity bound.
+          const double trial_angle = std::hypot(controller.used_angle(), quality.alpha);
+#else
+          const double trial_angle = controller.used_angle() + quality.alpha;
+#endif
+          trial.certificate_lower = std::exp(controller.used_log_norm() + quality.log_norm) *
+              std::pow(std::cos(controller.budget_angle(trial_angle)), 2);
+          trial.certificate_upper = std::exp(controller.used_log_norm() + quality.log_norm);
         }
         if (accepted && (!best || trial.stored_bytes < best_bytes)) {
           if (!best) base_factor = proposal.factor;

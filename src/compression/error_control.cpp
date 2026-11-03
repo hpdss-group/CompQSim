@@ -460,7 +460,10 @@ bool ErrorController::reject_compensated(const StageQuality& corrected,
   // old mandatory halving. This parameter-response margin is distinct from q,
   // the cumulative angular usage ratio; neither changes the measured ledger.
   constexpr double retry_fraction = COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT / 100.0;
-  const double scale = retry_fraction * lo;
+  // The terminal stage has no later allocation to protect. Try the
+  // modeled boundary on its first retry, then use the usual backoff.
+  const bool first_terminal_retry = completed_stages_ + 1 == stage_count_ && attempt_ == 0;
+  const double scale = (first_terminal_retry ? 1.0 : retry_fraction) * lo;
   const double factor = current.factor * scale;
   const double tolerance = current.tau * factor;
   if (!(scale > 0.0 && scale < 1.0) || !(factor > 0.0 && factor < current.factor) ||

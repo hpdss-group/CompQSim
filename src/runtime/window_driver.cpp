@@ -721,7 +721,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   const bool compensated_response_enabled =
       COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE != 0 &&
       COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 1 && stage_norm_supported &&
-      controller.angle_usage_ratio() == .98;
+      (controller.angle_usage_ratio() == .98 ||
+       (!COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM && controller.angle_usage_ratio() == 1.0));
   const bool dual_response = compensated_response_enabled &&
       COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE == 2;
   const bool participation_model_enabled = compensated_response_enabled &&

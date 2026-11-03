@@ -124,7 +124,7 @@ __device__ bool invalid_quantization(float value, float inverse, bool hipsz) {
   return invalid;
 }
 
-template<bool CheckRange>
+template<bool CheckRange, bool PerPlaneRange = false>
 __global__ void split_scan(const float2* input, float* real, float* imaginary, std::size_t n,
                            Reduction* partial, float bound, bool hipsz) {
   __shared__ Reduction shared[kThreads];
@@ -146,8 +146,11 @@ __global__ void split_scan(const float2* input, float* real, float* imaginary, s
       local.flags[p + 2] += bits != 0u;
       // value[7] is an otherwise unused additive slot. The integer count is
       // exactly representable for every supported native input extent.
-      if constexpr (CheckRange)
-        local.value[7] += invalid_quantization(values[p], inverse, hipsz);
+      if constexpr (CheckRange) {
+        const bool invalid = invalid_quantization(values[p], inverse, hipsz);
+        if constexpr (PerPlaneRange) local.flags[p] += invalid;
+        else local.value[7] += invalid;
+      }
       if (!isfinite(values[p])) {
         ++local.flags[p];
       } else {
@@ -858,8 +861,17 @@ PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool r
   if (p.codec == "raw") return p.raw(input, stats);
   if (p.layout == PayloadLayout::kAoS) return p.encode_interleaved(input, bound, relative, dither);
   const auto split_started = Clock::now();
-  hipLaunchKernelGGL(split_scan<false>, dim3(p.blocks), dim3(kThreads), 0, p.stream,
-                     input, p.original_plane(0), p.original_plane(1), p.n, p.partial(), 0.0f, false);
+  float absolute_eb = 0.0f;
+  const bool fused_preflight = COMPQSIM_RESEARCH_CODEC_SCAN_SYNC && !relative &&
+      normalize_bound(bound, absolute_eb);
+  if (fused_preflight) {
+    hipLaunchKernelGGL((split_scan<true, true>), dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                       input, p.original_plane(0), p.original_plane(1), p.n, p.partial(),
+                       absolute_eb, p.codec == "hipsz");
+  } else {
+    hipLaunchKernelGGL(split_scan<false>, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                       input, p.original_plane(0), p.original_plane(1), p.n, p.partial(), 0.0f, false);
+  }
   const auto scan = p.finish_reduction();
   stats.split_join_ms += elapsed_ms(split_started);
   for (unsigned plane = 0; plane < 2; ++plane)
@@ -892,16 +904,19 @@ PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool r
       checked(hipMemsetAsync(p.trial_plane(plane), 0, p.n * sizeof(float), p.stream),
               "clear exact zero plane");
     } else {
-      float eb = 0.0f;
+      float eb = absolute_eb;
       const double requested = relative ? bound * stats.plane_rms[plane] : bound;
-      if (!scan.flags[plane] && normalize_bound(requested, eb)) {
-        auto started = Clock::now();
-        hipLaunchKernelGGL(preflight, dim3(p.blocks), dim3(kThreads), 0, p.stream,
-                           p.original_plane(plane), p.n, eb, p.codec == "hipsz", p.partial());
-        const auto guard = p.finish_reduction();
-        stats.validation_ms += elapsed_ms(started);
-        if (!guard.flags[0]) {
-          started = Clock::now();
+      if (!scan.flags[plane] && (fused_preflight || normalize_bound(requested, eb))) {
+        bool range_valid = true;
+        if (!fused_preflight) {
+          const auto started = Clock::now();
+          hipLaunchKernelGGL(preflight, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                             p.original_plane(plane), p.n, eb, p.codec == "hipsz", p.partial());
+          range_valid = p.finish_reduction().flags[0] == 0;
+          stats.validation_ms += elapsed_ms(started);
+        }
+        if (range_valid) {
+          auto started = Clock::now();
           const std::size_t length = p.compress_plane(plane, eb, p.original_plane(plane));
           stats.compress_ms += elapsed_ms(started);
           ++stats.native_compress_calls;

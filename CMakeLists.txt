@@ -659,6 +659,9 @@ if(COMPQSIM_WITH_TESTS)
         target_link_libraries(compqsim_soa_codec_view_tests
           PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
         target_include_directories(compqsim_soa_codec_view_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_compile_definitions(compqsim_soa_codec_view_tests PRIVATE
+          COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>
+          COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
         add_test(NAME soa_codec_view_contract COMMAND compqsim_soa_codec_view_tests)
         set_tests_properties(soa_codec_view_contract PROPERTIES LABELS "premerge;component;hip"
           RESOURCE_LOCK "compqsim_gpu")

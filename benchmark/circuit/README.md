@@ -141,3 +141,28 @@ raw-narrow/raw-wide=同 b 不同 g 的两条 `blocked-raw`、hipsz-wide=
 `blocked-hipsz`。迁移于 2026-10-15 完成(条件核对、等价性复核数据与
 语义差异说明见 [MIGRATION.md](MIGRATION.md));旧口径历史结果不与新
 口径混表。
+
+
+## 四个固定保真度配置
+
+同一个 `compqsim_circuit_bench` 二进制通过
+`--fidelity-profile triangle-aos|triangle-soa|rss-aos|rss-soa` 选择四个已验收配置。
+前缀选择角度直接累加或经验 RSS 模型，后缀选择编码流的交错或双平面布局；
+门工作集仍为 AoS。四个配置均使用 ABS 提案和 calibrated 动态控制。
+profile 固定策略及其末段处理，不能与旧的保真度调参选项混用。
+
+`--abs-budget delta` 同时设置控制目标和独立验收门槛
+`H = 1 - delta`；默认 delta 为 0.001。解析电路宽度 n 后，初始
+ABS 实分量参数为 `delta * 2^(-n/2)`。单阶段首包再按剩余预算选取初值，
+多阶段保持已验收的动态提案流程。例：
+
+```sh
+compqsim_circuit_bench --qasm circuit.qasm --fidelity-profile rss-soa \
+  --abs-budget .001 --verify ref-h --state-file state.f64 \
+  --state-format binary-fp64 --warmup 1 --repeats 2 --out results.jsonl
+```
+
+JSONL 记录 profile、实际 strategy/layout、共享预算和解析后的分量界。
+三角累加模型在其计算假设下提供方向误差上界；RSS 是经验模型，
+必须保留独立参考态测得的原始未归一 H，不能将模型判据或归一 F 当作 H。
+Raw、固定 ABS 与裸 RMS 接口保持可用；移除的实验参数明确报错。

@@ -21,7 +21,8 @@ exp/
 # Locally generated circuit corpora (regenerate via utils/generate_mqt_corpus.sh)
 /corpus/
 
-third-party/
+# Local dependency directory or worktree symlink.
+/third-party
 
 # Profiling 采集产物(digest/trace/采样日志;方法见 .agents/skills/dcu-profiler-report)
 .dcu-profile/

@@ -14,6 +14,7 @@
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
 #include "planner/planner.hpp"
+#include "runtime/distribution.hpp"
 #include "memory/memory_manager.hpp"
 #include "support/reference_sim.hpp"
 
@@ -72,6 +73,18 @@ Metrics quality(const std::vector<std::complex<double>>& got,
   return m;
 }
 
+void check_storage(const StorageSummary& st, FidelityLayout layout) {
+  CHECK(st.block_count == st.raw_blocks + st.zero_blocks + st.interleaved_blocks + st.planar_blocks);
+  CHECK(st.serialized_state_bytes == st.payload_bytes + 21 * (st.raw_blocks + st.zero_blocks) +
+        29 * st.interleaved_blocks + 47 * st.planar_blocks + st.state_metadata_bytes);
+  if (layout == FidelityLayout::kInterleaved) {
+    CHECK(st.planar_blocks == 0);
+    CHECK(st.native_planes == 0);
+    CHECK(st.raw_planes == 0);
+    CHECK(st.zero_planes == 0);
+  } else CHECK(st.interleaved_blocks == 0);
+}
+
 void run_matrix(FidelityStrategy strategy, FidelityLayout layout, unsigned family) {
   const auto info = execution_session_info();
   const Circuit circuit = workload(family);
@@ -93,9 +106,7 @@ void run_matrix(FidelityStrategy strategy, FidelityLayout layout, unsigned famil
   CHECK(storage.raw_blocks + storage.zero_blocks + storage.planar_blocks + storage.interleaved_blocks == 4);
   CHECK(storage.native_planes + storage.raw_planes + storage.zero_planes ==
         2 * storage.planar_blocks);
-  CHECK(storage.serialized_state_bytes == storage.payload_bytes +
-        21 * (storage.raw_blocks + storage.zero_blocks) + 47 * storage.planar_blocks +
-        29 * storage.interleaved_blocks + storage.state_metadata_bytes);
+  check_storage(storage, layout);
   std::vector<std::uint64_t> indices(reference.size());
   std::iota(indices.begin(), indices.end(), std::uint64_t{0});
   const auto values = result.amplitudes(indices);
@@ -190,16 +201,20 @@ TEST_CASE("single-stage profiles preserve the budget seed and H1 exact boundary"
         REQUIRE(plan(circuit, options).stages.size() == 1);
         auto result = simulate(circuit, options);
         const auto& trials = result.stats().compression_trials;
-        REQUIRE_FALSE(trials.empty());
+        REQUIRE(trials.size() == 1);
         CHECK(trials.front().stage == 0);
         CHECK(trials.front().attempt == 0);
         REQUIRE(trials.back().accepted);
-        CHECK(result.storage_summary().serialized_state_bytes == trials.back().stored_bytes);
+        CHECK(trials.front().feasible);
+        const auto storage = result.storage_summary();
+        check_storage(storage, layout);
+        CHECK(storage.serialized_state_bytes == trials.back().stored_bytes);
         const auto values = result.amplitudes(indices);
         if (budget == 0.0) {
           CHECK(trials.size() == 1);
           CHECK(trials.front().exact);
           CHECK(trials.front().absolute_bound == 0.0);
+          CHECK(trials.front().native_planes == 0);
           CHECK(result.stats().native_compress_calls == 0);
           CHECK(values == exact_values);
         } else {
@@ -211,6 +226,8 @@ TEST_CASE("single-stage profiles preserve the budget seed and H1 exact boundary"
           const double expected = initial * ((1.5 * (seed / initial)) / 1.5);
           CHECK_FALSE(trials.front().exact);
           CHECK(trials.front().absolute_bound == expected);
+          CHECK(std::abs(trials.front().absolute_bound - seed) < 1e-18);
+          CHECK(trials.front().native_planes > 0);
           CHECK(quality(values, reference).h >= options.fidelity_target());
           REQUIRE(result.stats().native_compress_calls > 0);
           if (layout == FidelityLayout::kPlanar) CHECK(result.storage_summary().zero_planes == 1);
@@ -229,34 +246,73 @@ TEST_CASE("multi-stage profiles retain ABS scaling and complete accepted ledgers
   const auto reference = test::reference_statevector(circuit);
   std::vector<std::uint64_t> indices(reference.size());
   std::iota(indices.begin(), indices.end(), std::uint64_t{0});
+  const auto session = execution_session_info();
   for (const auto strategy : {FidelityStrategy::kTriangle, FidelityStrategy::kRss}) {
     for (const auto layout : {FidelityLayout::kInterleaved, FidelityLayout::kPlanar}) {
       Options options;
       options.block_qubits = 12; options.group_qubits = 13;
+      options.aggregate_blocks = 1; options.aggregate_bytes = 4096;
       options.fidelity_strategy = strategy; options.fidelity_layout = layout;
+      CAPTURE(int(strategy), int(layout), session.size);
       const double initial = options.fidelity_error_budget * std::exp2(-.5 * double(circuit.num_qubits));
       const auto planned = plan(circuit, options);
       REQUIRE(planned.stages.size() >= 2);
+      std::size_t remote_after_compression = 0;
+      for (std::size_t stage = 1; stage < planned.stages.size(); ++stage) {
+        const StageDistribution before(planned.layout, planned.stages[stage - 1].inner,
+                                       session.size, ExecutorPolicy::kRoundRobin);
+        const StageDistribution after(planned.layout, planned.stages[stage].inner,
+                                      session.size, ExecutorPolicy::kRoundRobin);
+        for (BlockId id = 0; id < planned.layout.num_blocks(); ++id)
+          remote_after_compression += before.holder(id) != after.holder(id);
+      }
+      if (session.size == 2) REQUIRE(remote_after_compression > 0);
       auto result = simulate(circuit, options);
-      CHECK(quality(result.amplitudes(indices), reference).h >= options.fidelity_target());
+      const auto values = result.amplitudes(indices);
+      // Keep the frozen RSS complex-fixture failure visible during refactoring.
+      CHECK(quality(values, reference).h >= options.fidelity_target());
+      const auto storage = result.storage_summary();
+      check_storage(storage, layout);
+      CHECK(storage.raw_state_bytes == (std::uint64_t{8} << circuit.num_qubits));
       const auto& trials = result.stats().compression_trials;
       REQUIRE_FALSE(trials.empty());
       CHECK(trials.front().factor == 1.5);
+      double angle = 0.0, lower = 0.0, upper = 0.0;
       std::size_t committed = 0;
+      std::uint64_t selected_native = 0;
       for (const auto& trial : trials) {
+        CAPTURE(trial.stage, trial.attempt);
         CHECK(trial.stage == committed);
         CHECK(trial.attempt <= 6);
         if (trial.exact) CHECK(trial.absolute_bound == 0.0);
         else CHECK(trial.absolute_bound == initial * (trial.factor / 1.5));
-        if (!trial.accepted) continue;
-        CHECK(trial.feasible);
-        CHECK(trial.certificate_lower >= options.fidelity_target());
-        CHECK(trial.certificate_upper <= 2.0 - options.fidelity_target());
-        ++committed;
+        if (trial.accepted) {
+          REQUIRE(trial.feasible);
+          CHECK(trial.certificate_lower >= options.fidelity_target());
+          CHECK(trial.certificate_upper <= 2.0 - options.fidelity_target());
+          angle = strategy == FidelityStrategy::kRss
+              ? std::hypot(angle, trial.angle) : angle + trial.angle;
+          lower += trial.norm_gain_active ? trial.norm_gain_log_norm_lower : trial.log_norm;
+          upper += trial.norm_gain_active ? trial.norm_gain_log_norm_upper : trial.log_norm;
+          ++committed;
+          selected_native += trial.native_planes;
+          const double delta = .99 * (1.0 - options.fidelity_target()) *
+              double(committed) / double(planned.stages.size());
+          CHECK(std::exp(lower) * std::pow(std::cos(std::min(std::acos(0.0), angle / .98)), 2) >= 1.0 - delta);
+          CHECK(std::exp(upper) <= 1.0 + delta);
+        } else CHECK_FALSE(trial.feasible);
+        CHECK(std::abs(trial.certificate_lower - std::exp(lower) *
+            std::pow(std::cos(std::min(std::acos(0.0), angle / .98)), 2)) < 1e-14);
+        CHECK(std::abs(trial.certificate_upper - std::exp(upper)) < 1e-14);
       }
       CHECK(committed == planned.stages.size());
+      CHECK(selected_native > 0);
       REQUIRE(trials.back().accepted);
-      CHECK(result.storage_summary().serialized_state_bytes == trials.back().stored_bytes);
+      CHECK(storage.serialized_state_bytes == trials.back().stored_bytes);
+      CHECK(trials.back().native_planes == (layout == FidelityLayout::kInterleaved
+          ? storage.interleaved_blocks : storage.native_planes));
+      CHECK(result.amplitudes({0, 37, 4096, 16383}) ==
+          std::vector<std::complex<double>>{values[0], values[37], values[4096], values[16383]});
     }
   }
 }

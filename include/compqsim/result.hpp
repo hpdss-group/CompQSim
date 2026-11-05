@@ -7,7 +7,6 @@
 #pragma once
 
 #include <cstddef>
-#include <array>
 #include <cstdint>
 #include <complex>
 #include <memory>
@@ -22,22 +21,12 @@ class StageDistribution;  // 内部分布描述(仅工厂签名引用;定义在 
 struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
 class CompressedState;  // src/state/(仅内部构造入口需要)
 
-// Counts only actual native dither calls, including rejected candidates and
-// native calls later discarded as Raw. Zero markers and preflight exits are
-// excluded. Fractions concern scalar real/imaginary values, not amplitudes.
-struct DitherChoiceStats {
-  std::uint64_t ptd1_calls = 0, ptd2_calls = 0;
-  std::uint64_t scalar_count = 0, zero_count = 0, negative_zero_count = 0;
-  // 0; (0,.01); [.01,.1); [.1,1); 1. Each native call increments one bin.
-  std::array<std::uint64_t, 5> zero_ratio_histogram{};
-};
-
 struct CompressionTrialStats {
   std::size_t stage = 0;
   unsigned attempt = 0;
   bool accepted = false;
   bool feasible = false;  // Passed the unchanged controller; may not be selected.
-  unsigned search_probe = 0;  // 0 = ordinary attempt; 1..2 = final-stage search.
+  unsigned search_probe = 0;  // 0 = ordinary attempt; positive = fixed triangle terminal probe.
   bool exact = false;
   bool dynamic_lambda_active = false;
   bool dynamic_model_valid = false;
@@ -51,17 +40,12 @@ struct CompressionTrialStats {
   double dynamic_observed_energy = 0, dynamic_mismatch = 0;
   double dynamic_energy_log_error = 0, dynamic_norm_budget_error = 0;
   double dynamic_lower_slack = 0, dynamic_upper_slack = 0;
-  bool response_participation_active = false, response_scalars_known = false;
-  std::uint64_t response_scalars = 0;
-  double next_participation_upper = 0, dynamic_participation_ratio = 1;
   bool compensated_response_active = false;
   bool invalid_recovery_active = false, invalid_recovery_applied = false;
   bool invalid_compensation_raw_fallback = false;
   unsigned invalid_quality_reason = 0, invalid_recovery_origin = 0;
   double recovery_anchor_absolute_bound = 0.0, recovery_invalid_ceiling = 0.0;
   double recovery_next_absolute_bound = 0.0;
-  bool raw_low_response_probe = false, compensated_low_response_probe = false;
-  bool raw_lambda_recalibrated = false, compensated_lambda_recalibrated = false;
   double raw_next_lambda = 0.0, compensated_next_lambda = 0.0;
   bool proposal_compensated = false, forced_compensated = false;
   bool compensated_retry = false, next_proposal_compensated = false;
@@ -79,7 +63,6 @@ struct CompressionTrialStats {
   double log_norm = 0.0;
   // Terminal reconstruction experiment: unscaled fields are measured; corrected
   // angle/log_norm and the rounding interval are analytical, not a second scan.
-  bool terminal_norm_gain_active = false;
   bool norm_gain_active = false;
   // Final-stage proposal using only this candidate's existing empirical model.
   // This changes the actual rounded gain before the ordinary acceptance check;
@@ -101,7 +84,6 @@ struct CompressionTrialStats {
   std::uint64_t raw_bytes = 0;
   std::uint64_t stored_bytes = 0;  // Serialized block headers and selected payloads.
   std::uint64_t native_compress_calls = 0;
-  DitherChoiceStats dither;
   std::uint64_t native_planes = 0;  // Native streams retained in this candidate.
   double wall_ms = 0.0;  // Includes replay, exchange, validation and decision.
   double compression_ms = 0.0;
@@ -128,7 +110,6 @@ struct RunStats {
   // Independent of profiling; empty when the plan contains no stages.
   std::vector<StageStorageStats> stage_storage;
   std::uint64_t native_compress_calls = 0;
-  DitherChoiceStats dither;
   std::uint64_t native_planes = 0;  // Includes all attempts; selected counts are in trials.
   std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
   std::uint64_t abs_rejections = 0;

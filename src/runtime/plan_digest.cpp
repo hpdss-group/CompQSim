@@ -64,21 +64,14 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
     h.u32(static_cast<std::uint32_t>(options.hipsz_layout));
   h.f64(options.rms_tolerance);
   h.f64(options.fidelity_target);
-  h.u32(static_cast<std::uint32_t>(options.fidelity_search));
+  h.u32(0);  // Preserve the former baseline-search fingerprint slot.
   h.u32(static_cast<std::uint32_t>(options.fidelity_proposal));
   // Preserve the established planar fingerprint; distinguish the opt-in stream.
   if (options.fidelity_layout == FidelityLayout::kInterleaved) h.u32(0xA05F0001);
-  if (options.fidelity_predictor == FidelityPredictor::kFeedback) h.u32(0xF33D0001);
+  if (options.fidelity_strategy == FidelityStrategy::kRss) h.u32(0x52535301);
   if (options.fidelity_predictor == FidelityPredictor::kCalibrated) h.u32(0xF33D0002);
   h.f64(options.fidelity_abs_error_bound);
-  if (options.pfpl_dither) {
-    h.u32(options.pfpl_dither_preserve_zero ? 0x32445450 : 0x31445450);
-    h.u64(options.pfpl_dither_seed);
-    if (options.pfpl_dither_zero_threshold >= 0.0) {
-      h.u32(0x5a525401);  // Explicit ratio selection; disabled fingerprints stay unchanged.
-      h.f64(options.pfpl_dither_zero_threshold);
-    }
-  }
+
 
   return h.state;
 }

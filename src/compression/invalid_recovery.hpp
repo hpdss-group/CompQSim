@@ -94,24 +94,4 @@ class InvalidCandidateRecovery {
   double historical_ = 0.0, current_valid_ = 0.0, invalid_ceiling_ = 0.0;
 };
 
-// Confidence test only, never a quality-acceptance tolerance. Near the
-// multiplication/FP64 residual scale, a single tiny positive response cannot
-// identify an ABS slope. Such a response earns one factor-two probe, not an
-// inverse-response extrapolation. Reliable responses retain their old model.
-inline double directional_response_floor(double multiplication_roundoff = 0.0) {
-  return std::max(8.0 * multiplication_roundoff,
-                  std::sqrt(64.0 * std::numeric_limits<double>::epsilon()));
-}
-inline bool unresolved_directional_response(const CompensatedResponse& response) {
-  const double floor = directional_response_floor(response.gain.alpha_roundoff);
-  return response.valid && response.energy <= floor * floor;
-}
-inline bool unresolved_raw_response(const StageQuality& raw) {
-  return raw.valid && raw.relative_l2 <= directional_response_floor();
-}
-inline double low_response_probe_factor(double current) {
-  return current > 0.0 && std::isfinite(current) &&
-      current <= std::numeric_limits<double>::max() / 2.0 ? current * 2.0 : current;
-}
-
 }  // namespace compqsim::compression

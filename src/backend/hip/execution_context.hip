@@ -385,19 +385,6 @@ class HipExecutionContext : public ExecutionContext {
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
   }
 
-  void configure_dither_trial(std::uint64_t stage, std::uint64_t attempt) override {
-    if (stage > UINT32_MAX || attempt > UINT32_MAX)
-      throw std::invalid_argument("compqsim: dither stage/attempt key overflow");
-    dither_sequence_ = (stage << 32) | attempt;
-  }
-
-  void set_encode_block_id(std::uint64_t block_id) override {
-    const auto scalars = std::uint64_t(block_amplitudes_) * 2;
-    if (!scalars || block_id > (UINT64_MAX - scalars) / scalars)
-      throw std::invalid_argument("compqsim: dither logical scalar offset overflow");
-    dither_scalar_offset_ = block_id * scalars;
-  }
-
   void configure_trial(double bound, bool exact,
                        std::size_t expected_blocks) override {
     if (!(bound >= 0.0) || !std::isfinite(bound)) {
@@ -496,11 +483,7 @@ class HipExecutionContext : public ExecutionContext {
     ensure_planar_codec(codec, quality_packet_layout());
     const bool relative = collect_quality_ && !exact_trial_ &&
         options_.fidelity_proposal != FidelityProposal::kAbsolute;
-    const backend::hip::SubtractiveDither dither{
-        options_.pfpl_dither_seed, dither_sequence_, dither_scalar_offset_,
-        options_.pfpl_dither_preserve_zero, options_.pfpl_dither_zero_threshold};
-    const auto encoded = planar_codec_->encode(input, bound, relative,
-        options_.pfpl_dither && collect_quality_ && !exact_trial_ ? &dither : nullptr);
+    const auto encoded = planar_codec_->encode(input, bound, relative);
     if (encoded.quality.moments.nonfinite != 0) {
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
     }
@@ -516,13 +499,6 @@ class HipExecutionContext : public ExecutionContext {
       throw std::runtime_error("compqsim: planar encoder returned a null nonempty payload");
     }
     stats_.native_compress_calls += encoded.stats.native_compress_calls;
-    stats_.dither.ptd1_calls += encoded.stats.dither.ptd1_calls;
-    stats_.dither.ptd2_calls += encoded.stats.dither.ptd2_calls;
-    stats_.dither.scalar_count += encoded.stats.dither.scalar_count;
-    stats_.dither.zero_count += encoded.stats.dither.zero_count;
-    stats_.dither.negative_zero_count += encoded.stats.dither.negative_zero_count;
-    for (unsigned b = 0; b < stats_.dither.zero_ratio_histogram.size(); ++b)
-      stats_.dither.zero_ratio_histogram[b] += encoded.stats.dither.zero_ratio_histogram[b];
     // Historical work counters count retained native streams per attempt;
     // final StorageSummary::native_planes remains planar-only.
     stats_.native_planes += encoded.stats.native_planes + encoded.stats.native_streams;
@@ -1051,7 +1027,6 @@ class HipExecutionContext : public ExecutionContext {
   bool collect_quality_ = false;
   bool exact_trial_ = false;
   double trial_bound_ = 0.0;
-  std::uint64_t dither_sequence_ = 0, dither_scalar_offset_ = 0;
   std::size_t expected_trial_blocks_ = 0;
   std::vector<compression::BlockQuality> trial_quality_;
   std::vector<PinnedStaging::DownloadPending> pending_downloads_;

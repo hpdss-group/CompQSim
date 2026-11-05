@@ -37,14 +37,14 @@
 namespace compqsim {
 
 enum class ErrorControl { kAbsolute, kRms, kFidelity };
-// Experimental proposal searches; all retain the same fidelity acceptance rule.
-enum class FidelitySearch { kBaseline, kGentle, kFinalSearch, kCombined };
 enum class FidelityProposal { kPlaneRms, kAbsolute };
+// Triangle bounds accumulated direction error; RSS is an empirical model.
+enum class FidelityStrategy { kTriangle, kRss };
 // Layout of the stream passed to the codec under H control. The gate working
 // state remains AoS; interleaved RMS proposals use all 2N scalar components.
 enum class FidelityLayout { kPlanar, kInterleaved };
 // Predict the next stage's first proposal from accepted roundtrip quality.
-enum class FidelityPredictor { kBaseline, kFeedback, kCalibrated };
+enum class FidelityPredictor { kBaseline = 0, kCalibrated = 2 };
 // hipSZ ABS can preserve the original interleaved stream or use two planes.
 // Fidelity has its own layout selection and always measures roundtrip quality.
 enum class HipSZLayout { kInterleaved, kPlanar };
@@ -59,25 +59,14 @@ struct Options {
   HipSZLayout hipsz_layout = HipSZLayout::kInterleaved;
   double rms_tolerance = 1e-3;
   double fidelity_target = .999;
-  // Opt-in experiment: gentle rejection and/or at most two final-stage probes.
-  // Explicit host/device/window budgets disable the optional final-stage probes.
-  // The baseline acceptance certificate and H target are unchanged.
-  FidelitySearch fidelity_search = FidelitySearch::kBaseline;
   // Absolute proposals use one component bound across every block/plane.
   // The initial factor 1.5 gives this bound; rejection/search scales it by f/1.5.
   // The factor is inherited across stages and reset after exact fallback.
   FidelityProposal fidelity_proposal = FidelityProposal::kPlaneRms;
   FidelityLayout fidelity_layout = FidelityLayout::kPlanar;
+  FidelityStrategy fidelity_strategy = FidelityStrategy::kTriangle;
   FidelityPredictor fidelity_predictor = FidelityPredictor::kBaseline;
   double fidelity_abs_error_bound = 0.0;
-  // Experimental fused subtractive dither; FP32 PFPLraw + interleaved H only.
-  // Packet keys are logical stage/attempt/scalar identities, persisted in-band.
-  bool pfpl_dither = false;
-  bool pfpl_dither_preserve_zero = false;
-  // Experimental packet selection: -1 disables; [0,1] selects PTD2 when the
-  // input contains exact signed zeros and their scalar fraction meets this.
-  double pfpl_dither_zero_threshold = -1.0;
-  std::uint64_t pfpl_dither_seed = 0;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;
   std::size_t aggregate_blocks = 8;

@@ -166,21 +166,11 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
         format_valid = std::isfinite(grid) && grid >= std::numeric_limits<float>::min() &&
                        grid <= bound;
       }
-      const bool dither = version == kPfplFp32DitherPacketMagic ||
-                          version == kPfplFp32ZeroDitherPacketMagic;
-      const auto header_bytes = dither ? kPfplFp32DitherHeaderBytes : 16;
-      // Check the complete extended header before reading its fields.
+      constexpr std::uint64_t header_bytes = 16;
+      // Check the complete native header and directory before reading chunks.
       if (length < header_bytes + 2 * chunks)
         throw_invalid("truncated interleaved PFPL native header");
       std::uint64_t total = header_bytes + 2 * chunks;
-      if (dither) {
-        const auto delta_bits = load_le(payload + 16, 8);
-        double delta;
-        std::memcpy(&delta, &delta_bits, sizeof(delta));
-        format_valid = meta.codec == kCodecPFPLRaw && load_le(payload + 12, 4) == 0 &&
-            std::isfinite(delta) && delta > 0.0 && delta < 2.0 * double(bound) &&
-            load_le(payload + 40, 8) <= std::numeric_limits<std::uint64_t>::max() - scalars;
-      }
       if ((header & 0xffffffffULL) != raw || double(bound) != eb || !format_valid)
         throw_invalid("invalid interleaved PFPL native header");
       for (std::uint64_t i = 0; i < chunks; ++i) {

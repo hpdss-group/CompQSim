@@ -43,38 +43,23 @@
       }
     },
     {
-      "name": "linear-high-cr-dynamic",
-      "displayName": "Independent triangle q98/r90 dynamic experiment",
-      "inherits": "hip-release",
+      "name": "cpu-debug",
+      "displayName": "CPU debug",
+      "inherits": "base",
       "cacheVariables": {
-        "COMPQSIM_RESEARCH_CODEC_SCAN_SYNC": "ON",
-        "COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT": "98",
-        "COMPQSIM_RESEARCH_FIDELITY_BUDGET_FEEDBACK": "ON",
-        "COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH": "ON",
-        "COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE": "2",
-        "COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT": "90",
-        "COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA": "ON",
-        "COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP": "0",
-        "COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP": "2",
-        "COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY": "ON",
-        "COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION": "ON",
-        "COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM": "OFF",
-        "COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN": "1",
-        "COMPQSIM_RESEARCH_FIDELITY_TERMINAL_FEEDBACK": "ON",
-        "COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER": "ON",
-        "COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN": "ON",
-        "COMPQSIM_WITH_MPI": "ON",
-        "COMPQSIM_WITH_HIPPFPL": "ON",
-        "COMPQSIM_WITH_HIPSZ": "ON",
-        "COMPQSIM_BUILD_BENCHMARKS": "ON",
-        "COMPQSIM_WITH_TESTS": "ON",
-        "COMPQSIM_HIPPFPL_SOURCE_DIR": "/workspace/hipPFPL-zero-final",
-        "HIPSZ_ROOT": "/workspace/CompQSim/third-party/hipSZ/install",
-        "MPI_CXX_COMPILER": "/opt/mpi/bin/mpicxx",
-        "CMAKE_HIP_COMPILER": "/opt/dtk-26.04/llvm/bin/clang++",
-        "CMAKE_HIP_ARCHITECTURES": "gfx936",
-        "CMAKE_HIP_PLATFORM": "amd",
-        "COMPQSIM_CATCH2_SOURCE": "/workspace/CompQSim/third-party/Catch2"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "COMPQSIM_BUILD_HIP": "OFF",
+        "COMPQSIM_WITH_MPI": "OFF"
+      }
+    },
+    {
+      "name": "cpu-release",
+      "displayName": "CPU release",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "COMPQSIM_BUILD_HIP": "OFF",
+        "COMPQSIM_WITH_MPI": "OFF"
       }
     }
   ],
@@ -88,14 +73,12 @@
       "configurePreset": "hip-release"
     },
     {
-      "name": "linear-high-cr-dynamic",
-      "configurePreset": "linear-high-cr-dynamic",
-      "jobs": 4,
-      "targets": [
-        "compqsim_linear_angle_control_tests",
-        "compqsim_circuit_bench",
-        "compqsim_planar_codec_tests"
-      ]
+      "name": "cpu-debug",
+      "configurePreset": "cpu-debug"
+    },
+    {
+      "name": "cpu-release",
+      "configurePreset": "cpu-release"
     }
   ],
   "testPresets": [
@@ -114,13 +97,15 @@
       }
     },
     {
-      "name": "linear-high-cr-dynamic",
-      "configurePreset": "linear-high-cr-dynamic",
-      "filter": {
-        "include": {
-          "name": "^linear_angle_control$"
-        }
-      },
+      "name": "cpu-debug",
+      "configurePreset": "cpu-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cpu-release",
+      "configurePreset": "cpu-release",
       "output": {
         "outputOnFailure": true
       }

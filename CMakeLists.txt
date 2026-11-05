@@ -36,129 +36,22 @@ option(COMPQSIM_ENABLE_PROFILING
        OFF)
 option(COMPQSIM_BUILD_BENCHMARKS
        "Build gate-kernel and blocked-sim benchmarks (standalone; not ctest entries)" OFF)
-option(COMPQSIM_RESEARCH_CODEC_SCAN_SYNC
-       "Research only: fuse known ABS input checks and defer quality readback" OFF)
-option(COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
-       "Research only: accumulate H angles by root-sum-square; no fidelity guarantee" OFF)
-option(COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH
-       "Research only: derive calibrated ABS search range from modeled norm budget" OFF)
-option(COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA
-       "Research only: damp budget proposals using observed model mismatch" OFF)
-option(COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION
-       "Research only: interpolate dynamic ABS proposals in logarithmic coordinates" OFF)
-option(COMPQSIM_RESEARCH_FIDELITY_BUDGET_FEEDBACK
-       "Research only: update dynamic confidence from error ratios and remaining H budget" OFF)
-option(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_FEEDBACK
-       "Research only: apply budget feedback when proposing the final stage" OFF)
-option(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN
-       "Research only: rescue a rejected final PFPLraw H/ABS AoS candidate by norm compensation" OFF)
-option(COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY
-       "Research only: recover invalid ABS candidates from a physical tolerance anchor" OFF)
-option(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER
-       "Research only: center the existing final gained packet's modeled raw-H interval" OFF)
-option(COMPQSIM_RESEARCH_FIDELITY_PLANAR_STAGE_GAIN
-       "Research only: enable per-stage PFPLraw compensation for planar packets" OFF)
-set(COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN "0" CACHE STRING
-    "Research per-stage PFPLraw H/ABS AoS compensation: 0 off, 1 rescue, 2 always")
-if(NOT COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN MATCHES "^[012]$")
-  message(FATAL_ERROR "Stage norm gain must be 0, 1 or 2")
-endif()
-set(COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT "100" CACHE STRING
-    "Research H angle budget utilization: 100 legacy, 99 or 98 strict upper limit")
-if(NOT COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT MATCHES "^(100|99|98)$")
-  message(FATAL_ERROR "Research angle usage must be 100, 99 or 98")
-endif()
-set(COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE "0" CACHE STRING
-    "Research compensated response: 0 legacy, 1 retry and feedback, 2 dual next-stage prediction")
-if(NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE MATCHES "^[012]$")
-  message(FATAL_ERROR "Research compensated response must be 0, 1 or 2")
-endif()
-if(NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE STREQUAL "0" AND
-   (NOT COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN STREQUAL "1" OR
-    NOT COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA))
-  message(FATAL_ERROR "Compensated response requires stage rescue and dynamic lambda")
-endif()
-set(COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT "98" CACHE STRING
-    "Research compensated retry response margin: 98, 92 or 90 percent; angular usage unchanged")
-set_property(CACHE COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT PROPERTY STRINGS 98 92 90)
-if(NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT MATCHES "^(98|92|90)$")
-  message(FATAL_ERROR "Compensated retry percent must be 98, 92 or 90")
-endif()
-if(NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT STREQUAL "98" AND
-   (COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE STREQUAL "0" OR
-    (NOT COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT STREQUAL "98" AND
-     (COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM OR
-      NOT COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT STREQUAL "100"))))
-  message(FATAL_ERROR "Tuned compensated retry requires response mode 1 or 2 and angular usage 98 (or triangle 100)")
-endif()
-if(COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY AND
-   (NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE STREQUAL "2" OR
-    (NOT COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT STREQUAL "98" AND
-     (COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM OR
-      NOT COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT STREQUAL "100")) OR
-    NOT COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT STREQUAL "90"))
-  message(FATAL_ERROR "Invalid recovery requires dual response and retry90 with angle98 or triangle angle100")
-endif()
-set_property(SOURCE benchmark/circuit/circuit_bench.cpp tests/benchmark/circuit_bench_helpers_tests.cpp
-  APPEND PROPERTY COMPILE_DEFINITIONS
-  COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT=${COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT}
-  COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT=${COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT})
-if(COMPQSIM_RESEARCH_FIDELITY_TERMINAL_FEEDBACK AND NOT COMPQSIM_RESEARCH_FIDELITY_BUDGET_FEEDBACK)
-  message(FATAL_ERROR "Terminal feedback requires budget feedback")
-endif()
-if(COMPQSIM_RESEARCH_FIDELITY_BUDGET_FEEDBACK AND NOT COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION)
-  message(FATAL_ERROR "Budget feedback requires logarithmic dynamic interpolation")
-endif()
-if(COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION AND NOT COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA)
-  message(FATAL_ERROR "Log interpolation requires dynamic lambda")
-endif()
-if(COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA AND NOT COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH)
-  message(FATAL_ERROR "Dynamic lambda requires modeled budget search")
-endif()
-set(COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP "0" CACHE STRING
-    "Research dynamic-lambda first upward proposal cap: 0 (unlimited) or 3")
-if(NOT COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP MATCHES "^(0|3)$")
-  message(FATAL_ERROR "Research first growth cap must be 0 or 3")
-endif()
-if(NOT COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP STREQUAL "0" AND
-   NOT COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA)
-  message(FATAL_ERROR "First growth cap requires dynamic lambda")
-endif()
-set_property(SOURCE src/runtime/window_driver.cpp benchmark/circuit/circuit_bench.cpp
-  tests/benchmark/circuit_bench_helpers_tests.cpp
-  tests/hip/stage_norm_runtime_tests.cpp
-  APPEND PROPERTY COMPILE_DEFINITIONS
-  COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY}>
-  COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY=0
-  COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE=${COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE}
-  COMPQSIM_RESEARCH_FIDELITY_NORM_BOTTLENECK_ONLY=1
-  COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER}>
-  COMPQSIM_RESEARCH_FIDELITY_PLANAR_STAGE_GAIN=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_PLANAR_STAGE_GAIN}>
-  COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN=${COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN}
-  COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP=${COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP}
-  COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION}>
-  COMPQSIM_RESEARCH_FIDELITY_BUDGET_FEEDBACK=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_BUDGET_FEEDBACK}>
-  COMPQSIM_RESEARCH_FIDELITY_TERMINAL_FEEDBACK=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_TERMINAL_FEEDBACK}>
-  COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN}>)
-set(COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP "2" CACHE STRING
-    "Research ordinary-stage H predictor growth cap (2, 3, or 4); terminal cap stays 4")
-if(NOT COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP MATCHES "^[234]$")
-  message(FATAL_ERROR "Research fidelity growth cap must be 2, 3, or 4")
-endif()
-set_property(SOURCE src/compression/error_control.cpp benchmark/circuit/circuit_bench.cpp
-  tests/unit/square_sum_research_tests.cpp tests/benchmark/circuit_bench_helpers_tests.cpp
-  APPEND PROPERTY COMPILE_DEFINITIONS
-  COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP=${COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP})
-if(COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM)
-  message(WARNING "Research H root-sum-square model enabled: this is not a fidelity certificate")
-endif()
+# Removed experiment knobs must not silently select another algorithm.
+get_cmake_property(_compqsim_cache_variables CACHE_VARIABLES)
+foreach(_compqsim_option IN LISTS _compqsim_cache_variables)
+  if(_compqsim_option MATCHES "^COMPQSIM_RESEARCH_")
+    message(FATAL_ERROR
+      "${_compqsim_option} was removed; use the four fixed --fidelity-profile configurations")
+  endif()
+endforeach()
+unset(_compqsim_option)
+unset(_compqsim_cache_variables)
 
 # 配置单源:库与测试统一链接本目标、统一读取 src/build_config.hpp,
 # 不存在第二套开关宏。
 add_library(compqsim_build_config INTERFACE)
 target_compile_definitions(compqsim_build_config INTERFACE
   COMPQSIM_CONTRACT_CHECKS=$<BOOL:${COMPQSIM_ENABLE_CONTRACT_CHECKS}>
-  COMPQSIM_RESEARCH_CODEC_SCAN_SYNC=$<BOOL:${COMPQSIM_RESEARCH_CODEC_SCAN_SYNC}>
   COMPQSIM_PROFILING=$<BOOL:${COMPQSIM_ENABLE_PROFILING}>)
 
 enable_testing()
@@ -225,13 +118,6 @@ target_include_directories(compqsim
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>)
 target_compile_definitions(compqsim PRIVATE COMPQSIM_HAS_HIP=$<BOOL:${COMPQSIM_BUILD_HIP}>)
-target_compile_definitions(compqsim PRIVATE
-  COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT=${COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT}
-  COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT=${COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT}
-  COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM}>)
-target_compile_definitions(compqsim PRIVATE
-  COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH}>
-    COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA}>)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(compqsim PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -338,9 +224,6 @@ if(COMPQSIM_WITH_MPI)
   target_link_libraries(compqsim_dist
     PUBLIC compqsim::compqsim compqsim_comm MPI::MPI_CXX
     PRIVATE compqsim_build_config)
-  target_compile_definitions(compqsim_dist PRIVATE
-    COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM}>
-    COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA}>)
   if(COMPQSIM_BUILD_HIP)
     target_link_libraries(compqsim_dist PUBLIC compqsim_hip)
   endif()
@@ -377,16 +260,6 @@ if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
   add_executable(compqsim_circuit_bench benchmark/circuit/circuit_bench.cpp)
   target_link_libraries(compqsim_circuit_bench
     PRIVATE compqsim_hip compqsim_dist compqsim_build_config)
-  target_compile_definitions(compqsim_circuit_bench PRIVATE
-    COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM}>)
-  target_compile_definitions(compqsim_circuit_bench PRIVATE
-    COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH}>
-    COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA=$<BOOL:${COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA}>)
-endif()
-if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_HIPPFPL)
-  # Research-only pipe bridge; reuses the guarded production codec unchanged.
-  add_executable(compqsim_research_roundtrip benchmark/research/pfpl_roundtrip.hip)
-  target_link_libraries(compqsim_research_roundtrip PRIVATE compqsim_hip)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -429,127 +302,27 @@ target_link_libraries(compqsim_public_headers PUBLIC compqsim::compqsim)
 if(COMPQSIM_WITH_TESTS)
   include(cmake/dependencies.cmake)
 
-  add_executable(compqsim_invalid_recovery_tests tests/unit/invalid_recovery_tests.cpp
-    src/compression/error_control.cpp)
-  target_include_directories(compqsim_invalid_recovery_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_compile_definitions(compqsim_invalid_recovery_tests PRIVATE
-    COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT=90
-    COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT=98
-    COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=1 COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=1)
-  target_link_libraries(compqsim_invalid_recovery_tests PRIVATE Catch2::Catch2WithMain)
-  add_test(NAME invalid_recovery_control COMMAND compqsim_invalid_recovery_tests)
-  set_tests_properties(invalid_recovery_control PROPERTIES LABELS "research;cpu")
-
-  # Dedicated current-policy triangle regression. Do not reuse the RSS-only
-  # compensated-response targets as evidence for this accumulation model.
-  add_executable(compqsim_linear_angle_control_tests
-    tests/unit/linear_angle_control_tests.cpp src/compression/error_control.cpp)
-  target_include_directories(compqsim_linear_angle_control_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_compile_definitions(compqsim_linear_angle_control_tests PRIVATE
-    COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT=90
-    COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT=98
-    COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=1
-    COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA=1
-    COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=0)
-  target_link_libraries(compqsim_linear_angle_control_tests PRIVATE Catch2::Catch2WithMain)
-  add_test(NAME linear_angle_control COMMAND compqsim_linear_angle_control_tests)
-  set_tests_properties(linear_angle_control PROPERTIES LABELS "research;cpu")
-
-  add_executable(compqsim_compensated_response_tests tests/unit/compensated_response_tests.cpp
-    tests/unit/compensated_response_path_tests.cpp tests/unit/response_selection_tests.cpp
-    src/compression/error_control.cpp)
-  target_include_directories(compqsim_compensated_response_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_compile_definitions(compqsim_compensated_response_tests PRIVATE
-    COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT=98
-    COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT=98
-    COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=1
-    COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=1)
-  target_link_libraries(compqsim_compensated_response_tests PRIVATE Catch2::Catch2WithMain)
-  add_test(NAME compensated_response_control COMMAND compqsim_compensated_response_tests)
-  set_tests_properties(compensated_response_control PROPERTIES LABELS "research;cpu")
-
-  # Preserve the complete default-98 regression and add only focused margin
-  # geometry checks for the two new local retry settings. All use angular q=98.
-  foreach(retry_percent IN ITEMS 92 90)
-    set(retry_margin_test compqsim_compensated_retry_margin_tests_${retry_percent})
-    add_executable(${retry_margin_test} tests/unit/compensated_response_tests.cpp
-      src/compression/error_control.cpp)
-    target_include_directories(${retry_margin_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_compile_definitions(${retry_margin_test} PRIVATE
-      COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT=${retry_percent}
-      COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT=98
-      COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=1
-      COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=1)
-    target_link_libraries(${retry_margin_test} PRIVATE Catch2::Catch2WithMain)
-    add_test(NAME compensated_retry_margin_${retry_percent}
-      COMMAND ${retry_margin_test} "[compensated_retry_margin]")
-    set_tests_properties(compensated_retry_margin_${retry_percent}
-      PROPERTIES LABELS "research;cpu")
-  endforeach()
-
-  foreach(usage IN ITEMS 100 99 98)
-    set(angle_usage_test compqsim_fidelity_angle_usage_tests_${usage})
-    add_executable(${angle_usage_test} tests/unit/fidelity_angle_usage_tests.cpp
-      src/compression/error_control.cpp)
-    target_include_directories(${angle_usage_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_compile_definitions(${angle_usage_test} PRIVATE
-      COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT=${usage}
-      COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=1
-      COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=1)
-    target_link_libraries(${angle_usage_test} PRIVATE Catch2::Catch2WithMain)
-    add_test(NAME fidelity_angle_usage_${usage} COMMAND ${angle_usage_test})
-    set_tests_properties(fidelity_angle_usage_${usage} PROPERTIES LABELS "research;cpu")
-  endforeach()
-
-  foreach(accumulation IN ITEMS 0 1)
-    set(stage_norm_test compqsim_stage_norm_control_tests_${accumulation})
-    add_executable(${stage_norm_test} tests/unit/stage_norm_control_tests.cpp
-      src/compression/error_control.cpp)
-    target_include_directories(${stage_norm_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_compile_definitions(${stage_norm_test} PRIVATE
-      COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=1
-      COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=${accumulation})
-    target_link_libraries(${stage_norm_test} PRIVATE Catch2::Catch2WithMain)
-    add_test(NAME stage_norm_control_${accumulation} COMMAND ${stage_norm_test})
-    set_tests_properties(stage_norm_control_${accumulation} PROPERTIES LABELS "research;cpu")
-  endforeach()
-
-  add_executable(compqsim_norm_gain_research_tests tests/unit/norm_gain_research_tests.cpp
-    tests/unit/terminal_gain_target_tests.cpp
-    src/compression/error_control.cpp)
-  target_include_directories(compqsim_norm_gain_research_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(compqsim_norm_gain_research_tests PRIVATE Catch2::Catch2WithMain)
-  add_test(NAME norm_gain_research_control COMMAND compqsim_norm_gain_research_tests)
-  set_tests_properties(norm_gain_research_control PROPERTIES LABELS "research;cpu")
-
-  # Isolated empirical-model tests do not alter the production unit-test oracle.
-  add_executable(compqsim_square_sum_research_tests
-    tests/unit/square_sum_research_tests.cpp
-    src/compression/error_control.cpp)
-  target_include_directories(compqsim_square_sum_research_tests
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_compile_definitions(compqsim_square_sum_research_tests
-    PRIVATE COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=1)
-  target_link_libraries(compqsim_square_sum_research_tests PRIVATE Catch2::Catch2WithMain)
-  add_test(NAME square_sum_research_control COMMAND compqsim_square_sum_research_tests)
-  set_tests_properties(square_sum_research_control PROPERTIES LABELS "research;cpu")
-  add_executable(compqsim_dynamic_lambda_tests tests/unit/dynamic_lambda_research_tests.cpp)
-  target_include_directories(compqsim_dynamic_lambda_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(compqsim_dynamic_lambda_tests PRIVATE Catch2::Catch2WithMain)
-  add_test(NAME dynamic_lambda_research COMMAND compqsim_dynamic_lambda_tests)
-  set_tests_properties(dynamic_lambda_research PROPERTIES LABELS "research;cpu")
-  foreach(accumulation IN ITEMS 0 1)
-    set(budget_test compqsim_budget_search_tests_${accumulation})
-    add_executable(${budget_test} tests/unit/budget_search_research_tests.cpp
-      src/compression/error_control.cpp)
-    target_include_directories(${budget_test} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_compile_definitions(${budget_test} PRIVATE
-      COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH=1
-      COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM=${accumulation})
-    target_link_libraries(${budget_test} PRIVATE Catch2::Catch2WithMain)
-    add_test(NAME budget_search_research_${accumulation} COMMAND ${budget_test})
-    set_tests_properties(budget_search_research_${accumulation} PROPERTIES LABELS "research;cpu")
-  endforeach()
+  # Every controller test links the same implementation and fixed policy.
+  function(compqsim_control_test name)
+    add_executable(compqsim_${name}_tests ${ARGN})
+    target_link_libraries(compqsim_${name}_tests
+      PRIVATE compqsim::compqsim Catch2::Catch2WithMain)
+    add_test(NAME ${name}_control COMMAND compqsim_${name}_tests)
+    set_tests_properties(${name}_control PROPERTIES LABELS "fast;cpu;compression")
+  endfunction()
+  compqsim_control_test(invalid_recovery tests/unit/invalid_recovery_tests.cpp)
+  compqsim_control_test(linear_angle tests/unit/linear_angle_control_tests.cpp)
+  compqsim_control_test(compensated_response
+    tests/unit/compensated_response_tests.cpp
+    tests/unit/compensated_response_path_tests.cpp
+    tests/unit/response_selection_tests.cpp)
+  compqsim_control_test(fidelity_angle_usage tests/unit/fidelity_angle_usage_tests.cpp)
+  compqsim_control_test(stage_norm tests/unit/stage_norm_control_tests.cpp)
+  compqsim_control_test(norm_gain
+    tests/unit/norm_gain_research_tests.cpp tests/unit/terminal_gain_target_tests.cpp)
+  compqsim_control_test(square_sum tests/unit/rss_control_tests.cpp)
+  compqsim_control_test(dynamic_lambda tests/unit/dynamic_lambda_tests.cpp)
+  compqsim_control_test(budget_search tests/unit/budget_search_tests.cpp)
 
   if(COMPQSIM_BUILD_BENCHMARKS)
     add_executable(compqsim_reference_large_tests tests/benchmark/reference_large_tests.cpp)

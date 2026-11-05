@@ -43,7 +43,6 @@
 // 由外层脚本按退出码与 stderr 分类。
 #include <algorithm>
 #include <chrono>
-#include <charconv>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -57,6 +56,7 @@
 #include <fstream>
 #include <memory>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -365,6 +365,8 @@ const std::string* meta_get(const std::vector<std::pair<std::string, std::string
 
 // ---------------------------------------------------------------------------
 // 命令行。
+constexpr double kDefaultAbsBudget = 1e-3;
+
 struct Args {
   std::string qasm;
   std::string meta;
@@ -374,18 +376,16 @@ struct Args {
   compqsim::ErrorControl error_control = compqsim::ErrorControl::kFidelity;
   double rms_tolerance = 1e-3;
   double fidelity_target = 0.999;
-  compqsim::FidelitySearch fidelity_search = compqsim::FidelitySearch::kBaseline;
   compqsim::FidelityProposal fidelity_proposal = compqsim::FidelityProposal::kPlaneRms;
   compqsim::FidelityLayout fidelity_layout = compqsim::FidelityLayout::kPlanar;
+  compqsim::FidelityStrategy fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+  std::string fidelity_profile;
   compqsim::FidelityPredictor fidelity_predictor = compqsim::FidelityPredictor::kBaseline;
   double fidelity_abs_error_bound = 0.0;
-  bool pfpl_dither = false;
-  bool pfpl_dither_preserve_zero = false;
-  double pfpl_dither_zero_threshold = -1.0;
-  std::uint64_t pfpl_dither_seed = 0;
   std::size_t block_qubits = 0;  // 0 = 默认(min(n,16));dense 模式固定 n
   std::size_t group_qubits = 0;
   double epsilon = 0.0;
+  std::optional<double> abs_budget;
   int device_id = -1;
   std::size_t device_budget_mb = 0;
   std::size_t host_budget_mb = 0;
@@ -424,17 +424,16 @@ void print_usage() {
       "  --codec <name>           raw|hipsz|pfpl|pfpl_raw|pfpl_xor|pcodec\n"
       "  --hipsz-layout <layout> interleaved|planar for hipSZ ABS (default interleaved)\n"
       "  --error-control <mode>   abs|rms|fidelity (default fidelity)\n"
-      "  --abs-error-bound <e>    ABS bound; --epsilon is a compatibility alias\n"
+      "  --fidelity-profile <p>  triangle-aos|triangle-soa|rss-aos|rss-soa (fixed ABS profiles)\n"
+      "  --abs-budget <e>        shared ABS/H budget, 0<e<1; H=1-e (default .001 for PFPLraw fidelity)\n"
+      "                          also scales native ABS with --error-control abs\n"
+      "  --abs-error-bound <e>    native component ABS bound; --epsilon is a compatibility alias\n"
       "  --rms-tolerance <t>      RMS relative L2 target (default .001)\n"
       "  --fidelity-target <h>    cumulative H target (default .999)\n"
-      "  --fidelity-search <s>    baseline|gentle|final-search|combined (experimental)\n"
-      "  --fidelity-proposal <p>  rms|abs (default rms)\n"
+      "  --fidelity-proposal <p>  rms|abs (legacy explicit control)\n"
       "  --fidelity-layout <l>   planar|interleaved (default planar)\n"
-      "  --fidelity-predictor <p> baseline|feedback|calibrated (default baseline)\n"
+      "  --fidelity-predictor <p> baseline|calibrated (ABS budget uses calibrated)\n"
       "  --fidelity-abs-bound <e> initial uniform ABS proposal; H acceptance stays active\n"
-      "  --pfpl-dither <mode>     off|subtractive|subtractive-zero (experimental; PFPLraw interleaved H)\n"
-      "  --pfpl-dither-seed <u64>  reproducible logical counter key (default 0)\n"
-      "  --pfpl-dither-zero-threshold <fraction>  -1 off; [0,1] selects zero-preserving packets\n"
       "  ABS parameters select abs unless another explicit control conflicts.\n"
       "  --device <id>            device id (-1 = auto)\n"
       "  --device-budget-mb <m>   device memory budget (0 = default)\n"
@@ -469,6 +468,7 @@ const char* control_name(compqsim::ErrorControl mode) {
 
 bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   bool explicit_codec = false, explicit_control = false, explicit_abs = false;
+  bool legacy_fidelity_control = false, explicit_layout = false;
   auto finite_number = [](const std::string& value, double& number) {
     char* end = nullptr;
     number = std::strtod(value.c_str(), &end);
@@ -510,50 +510,49 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
       else if (value == "rms") args.error_control = compqsim::ErrorControl::kRms;
       else if (value == "fidelity") args.error_control = compqsim::ErrorControl::kFidelity;
       else return fail("unknown --error-control '" + value + "'");
+    } else if (flag == "--fidelity-profile") {
+      if (!args.fidelity_profile.empty()) return fail("repeated --fidelity-profile");
+      if (value != "triangle-aos" && value != "triangle-soa" &&
+          value != "rss-aos" && value != "rss-soa")
+        return fail("unknown --fidelity-profile '" + value + "'");
+      args.fidelity_profile = value;
+    } else if (flag == "--abs-budget") {
+      double budget = 0.0;
+      if (args.abs_budget || !finite_number(value, budget))
+        return fail("invalid or repeated --abs-budget");
+      args.abs_budget = budget;
     } else if (flag == "--epsilon" || flag == "--abs-error-bound") {
       explicit_abs = true;
       if (!finite_number(value, args.epsilon)) return fail("invalid number for " + flag);
     } else if (flag == "--rms-tolerance") {
+      legacy_fidelity_control = true;
       if (!finite_number(value, args.rms_tolerance)) return fail("invalid number for " + flag);
     } else if (flag == "--fidelity-target") {
+      legacy_fidelity_control = true;
       if (!finite_number(value, args.fidelity_target)) return fail("invalid number for " + flag);
     } else if (flag == "--fidelity-search") {
-      if (value == "baseline") args.fidelity_search = compqsim::FidelitySearch::kBaseline;
-      else if (value == "gentle") args.fidelity_search = compqsim::FidelitySearch::kGentle;
-      else if (value == "final-search") args.fidelity_search = compqsim::FidelitySearch::kFinalSearch;
-      else if (value == "combined") args.fidelity_search = compqsim::FidelitySearch::kCombined;
-      else return fail("unknown --fidelity-search '" + value + "'");
+      return fail("removed experimental option '--fidelity-search'");
     } else if (flag == "--fidelity-proposal") {
+      legacy_fidelity_control = true;
       if (value == "rms") args.fidelity_proposal = compqsim::FidelityProposal::kPlaneRms;
       else if (value == "abs") args.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
       else return fail("unknown --fidelity-proposal '" + value + "'");
     } else if (flag == "--fidelity-layout") {
+      explicit_layout = true;
       if (value == "planar") args.fidelity_layout = compqsim::FidelityLayout::kPlanar;
       else if (value == "interleaved") args.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
       else return fail("unknown --fidelity-layout '" + value + "'");
     } else if (flag == "--fidelity-predictor") {
+      legacy_fidelity_control = true;
       if (value == "baseline") args.fidelity_predictor = compqsim::FidelityPredictor::kBaseline;
-      else if (value == "feedback") args.fidelity_predictor = compqsim::FidelityPredictor::kFeedback;
+      else if (value == "feedback") return fail("removed fidelity predictor 'feedback'");
       else if (value == "calibrated") args.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
       else return fail("unknown --fidelity-predictor '" + value + "'");
     } else if (flag == "--fidelity-abs-bound") {
+      legacy_fidelity_control = true;
       if (!finite_number(value, args.fidelity_abs_error_bound)) return fail("invalid number for " + flag);
-    } else if (flag == "--pfpl-dither") {
-      if (value == "off" || value == "subtractive" || value == "subtractive-zero") {
-        args.pfpl_dither = value != "off";
-        args.pfpl_dither_preserve_zero = value == "subtractive-zero";
-      }
-      else return fail("unknown --pfpl-dither '" + value + "'");
-    } else if (flag == "--pfpl-dither-zero-threshold") {
-      char* end = nullptr;
-      args.pfpl_dither_zero_threshold = std::strtod(value.c_str(), &end);
-      if (value.empty() || end != value.c_str() + value.size() ||
-          !std::isfinite(args.pfpl_dither_zero_threshold)) return fail("invalid fraction for " + flag);
-    } else if (flag == "--pfpl-dither-seed") {
-      const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
-                                           args.pfpl_dither_seed);
-      if (value.empty() || parsed.ec != std::errc{} ||
-          parsed.ptr != value.data() + value.size()) return fail("invalid uint64 for " + flag);
+    } else if (flag.rfind("--pfpl-dither", 0) == 0) {
+      return fail("removed experimental option '" + flag + "'");
     } else if (flag == "--device") {
       args.device_id = static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
     } else if (flag == "--device-budget-mb") {
@@ -579,6 +578,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
     } else if (flag == "--state-format") {
       args.state_format = value;
     } else if (flag == "--h-min") {
+      legacy_fidelity_control = true;
       if (!finite_number(value, args.h_min)) return fail("invalid number for " + flag);
     } else if (flag == "--fidelity-min") {
       args.fidelity_min = std::strtod(value.c_str(), nullptr);
@@ -611,6 +611,39 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   if (args.codec == "raw" && !explicit_control) {
     args.error_control = compqsim::ErrorControl::kAbsolute;
   }
+  if (!args.fidelity_profile.empty()) {
+    if (args.mode != "blocked" || args.codec != "pfpl_raw" ||
+        args.error_control != compqsim::ErrorControl::kFidelity)
+      return fail("--fidelity-profile requires blocked PFPLraw fidelity control");
+    if (legacy_fidelity_control || explicit_abs || explicit_layout)
+      return fail("--fidelity-profile conflicts with legacy fidelity tuning; use --abs-budget");
+    args.fidelity_strategy = args.fidelity_profile.rfind("rss-", 0) == 0
+        ? compqsim::FidelityStrategy::kRss : compqsim::FidelityStrategy::kTriangle;
+    args.fidelity_layout = args.fidelity_profile.substr(args.fidelity_profile.size() - 3) == "aos"
+        ? compqsim::FidelityLayout::kInterleaved : compqsim::FidelityLayout::kPlanar;
+  }
+  const bool default_abs_budget = args.mode == "blocked" && args.codec == "pfpl_raw" &&
+      args.error_control == compqsim::ErrorControl::kFidelity && !legacy_fidelity_control;
+  if (args.abs_budget) {
+    if (explicit_abs || legacy_fidelity_control)
+      return fail("--abs-budget conflicts with explicit ABS, RMS or H tuning parameters");
+    if (!default_abs_budget && (args.error_control != compqsim::ErrorControl::kAbsolute ||
+                                args.codec == "raw"))
+      return fail("--abs-budget requires PFPLraw fidelity or a lossy ABS codec");
+  } else if (default_abs_budget) {
+    args.abs_budget = kDefaultAbsBudget;
+  }
+  if (args.abs_budget) {
+    const double budget = *args.abs_budget;
+    const double h = 1.0 - budget;
+    if (!(budget > 0.0 && budget < 1.0 && h < 1.0))
+      return fail("--abs-budget must be in (0,1) and give a representable H below 1");
+    args.fidelity_target = args.h_min = h;
+    if (args.error_control == compqsim::ErrorControl::kFidelity) {
+      args.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
+      args.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
+    }
+  }
   compqsim::Options controls;
   controls.codec = args.codec;
   controls.hipsz_layout = args.hipsz_layout;
@@ -618,17 +651,14 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   controls.abs_error_bound = args.epsilon;
   controls.rms_tolerance = args.rms_tolerance;
   controls.fidelity_target = args.fidelity_target;
-  controls.fidelity_search = args.fidelity_search;
   controls.fidelity_proposal = args.fidelity_proposal;
   controls.fidelity_layout = args.fidelity_layout;
+  controls.fidelity_strategy = args.fidelity_strategy;
   controls.fidelity_predictor = args.fidelity_predictor;
   controls.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
-  controls.pfpl_dither = args.pfpl_dither;
-  controls.pfpl_dither_preserve_zero = args.pfpl_dither_preserve_zero;
-  controls.pfpl_dither_zero_threshold = args.pfpl_dither_zero_threshold;
-  controls.pfpl_dither_seed = args.pfpl_dither_seed;
   try {
-    controls.validate();
+    // Circuit width resolves the shared budget to a physical component bound.
+    if (!args.abs_budget) controls.validate();
   } catch (const std::invalid_argument& e) {
     return fail(e.what());
   }
@@ -1202,27 +1232,10 @@ std::string storage_json(const compqsim::StorageSummary& s) {
   });
 }
 
-void dither_choice_fields(JsonFields& f, const compqsim::DitherChoiceStats& d) {
-  f.u64("dither_ptd1_calls", d.ptd1_calls);
-  f.u64("dither_ptd2_calls", d.ptd2_calls);
-  f.u64("dither_native_scalar_count", d.scalar_count);
-  f.u64("dither_native_zero_count", d.zero_count);
-  f.u64("dither_native_negative_zero_count", d.negative_zero_count);
-  std::string histogram = "[";
-  for (unsigned b = 0; b < d.zero_ratio_histogram.size(); ++b) {
-    if (b) histogram += ",";
-    histogram += std::to_string(d.zero_ratio_histogram[b]);
-  }
-  f.raw("dither_zero_ratio_histogram", histogram + "]");
-  f.str("dither_zero_ratio_bins", "0;(0,0.01);[0.01,0.1);[0.1,1);1");
-  f.str("dither_count_scope", "actual native dither calls; includes rejected or discarded candidates; excludes zero-marker and guard exits");
-}
-
 std::string codec_work_json(const compqsim::RunStats& st) {
   return json_section([&](JsonFields& f) {
     f.u64("encode_rounds", st.encode_round_error_bounds.size());
     f.u64("native_compress_calls", st.native_compress_calls);
-    dither_choice_fields(f, st.dither);
     f.u64("native_planes_attempted", st.native_planes);
     f.u64("attempted_groups", st.attempted_groups);
     f.u64("abs_rejections", st.abs_rejections);
@@ -1301,14 +1314,10 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
         t.num("recovery_anchor_absolute_bound", trial.recovery_anchor_absolute_bound);
         t.num("recovery_invalid_ceiling", trial.recovery_invalid_ceiling);
         t.num("recovery_next_absolute_bound", trial.recovery_next_absolute_bound);
-        t.boolean("raw_low_response_probe", trial.raw_low_response_probe);
-        t.boolean("compensated_low_response_probe", trial.compensated_low_response_probe);
-        t.boolean("raw_lambda_recalibrated", trial.raw_lambda_recalibrated);
-        t.boolean("compensated_lambda_recalibrated", trial.compensated_lambda_recalibrated);
-        t.num("raw_next_lambda", trial.raw_next_lambda);
-        t.num("compensated_next_lambda", trial.compensated_next_lambda);
       }
       if (trial.compensated_response_active) {
+        t.num("raw_next_lambda", trial.raw_next_lambda);
+        t.num("compensated_next_lambda", trial.compensated_next_lambda);
         t.boolean("proposal_compensated", trial.proposal_compensated);
         t.boolean("forced_compensated", trial.forced_compensated);
         t.boolean("compensated_retry", trial.compensated_retry);
@@ -1345,16 +1354,10 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
         t.num("dynamic_norm_budget_error", trial.dynamic_norm_budget_error);
         t.num("dynamic_lower_slack", trial.dynamic_lower_slack);
         t.num("dynamic_upper_slack", trial.dynamic_upper_slack);
-        t.boolean("response_participation_active", trial.response_participation_active);
-        t.boolean("response_scalars_known", trial.response_scalars_known);
-        t.num("response_scalars", trial.response_scalars);
-        t.num("next_participation_upper", trial.next_participation_upper);
-        t.num("dynamic_participation_ratio", trial.dynamic_participation_ratio);
       }
       t.num("relative_l2", trial.relative_l2);
       t.num("angle", trial.angle);
       t.num("log_norm", trial.log_norm);
-      t.boolean("terminal_norm_gain_active", trial.terminal_norm_gain_active);
       t.boolean("norm_gain_active", trial.norm_gain_active);
       if (trial.terminal_h_centered) {
         t.boolean("terminal_h_centered", true);
@@ -1367,7 +1370,7 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.num("cumulative_log_norm_upper", trial.cumulative_log_norm_upper);
       t.num("reconstruction_gain", trial.reconstruction_gain);
       t.u64("state_metadata_bytes", trial.state_metadata_bytes);
-      if (trial.terminal_norm_gain_active || trial.norm_gain_active || trial.compensated_response_active) {
+      if (trial.norm_gain_active || trial.compensated_response_active) {
         t.num("unscaled_angle", trial.unscaled_angle);
         t.num("unscaled_log_norm", trial.unscaled_log_norm);
         t.num("unscaled_relative_l2", trial.unscaled_relative_l2);
@@ -1381,7 +1384,6 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.u64("raw_bytes", trial.raw_bytes);
       t.u64("stored_bytes", trial.stored_bytes);
       t.u64("native_compress_calls", trial.native_compress_calls);
-      dither_choice_fields(t, trial.dither);
       t.u64("native_planes", trial.native_planes);
       t.num("wall_ms", trial.wall_ms);
       t.num("compression_ms", trial.compression_ms);
@@ -1474,10 +1476,6 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
   add("config", json_section([&](JsonFields& f) {
     f.str("mode", ctx.args.mode);
     f.str("codec", ctx.args.codec);
-    f.str("pfpl_dither", ctx.args.pfpl_dither ? (ctx.args.pfpl_dither_preserve_zero ? "subtractive-zero" : "subtractive") : "off");
-    f.u64("pfpl_dither_seed", ctx.args.pfpl_dither_seed);
-    f.num("pfpl_dither_zero_threshold", ctx.args.pfpl_dither_zero_threshold);
-    f.boolean("research_codec_scan_sync", COMPQSIM_RESEARCH_CODEC_SCAN_SYNC != 0);
     const bool fidelity_interleaved =
         ctx.args.error_control == compqsim::ErrorControl::kFidelity &&
         ctx.args.fidelity_layout == compqsim::FidelityLayout::kInterleaved;
@@ -1488,69 +1486,15 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.str("error_control", control_name(ctx.args.error_control));
     f.num("rms_tolerance", ctx.args.rms_tolerance);
     f.num("fidelity_target", ctx.args.fidelity_target);
-    f.num("research_fidelity_angle_usage_percent", COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT);
-    f.num("research_fidelity_compensated_response", COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE);
-    f.num("research_fidelity_compensated_retry_percent", COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT);
-    f.boolean("research_fidelity_invalid_recovery", COMPQSIM_RESEARCH_FIDELITY_INVALID_RECOVERY);
-    f.num("research_fidelity_low_response_policy", COMPQSIM_RESEARCH_FIDELITY_LOW_RESPONSE_POLICY);
-    f.str("research_fidelity_response_selection", "norm_bottleneck_only");
-    f.str("research_fidelity_terminal_gain_target",
-        COMPQSIM_RESEARCH_FIDELITY_TERMINAL_H_CENTER ? "modeled_raw_H_center_existing_gain" : "legacy_norm_target");
-    f.boolean("research_fidelity_angle_usage_strict", COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT < 100);
-#if COMPQSIM_RESEARCH_FIDELITY_PLANAR_STAGE_GAIN
-    f.boolean("research_fidelity_planar_stage_gain", true);
-#endif
-#if COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 1
-    f.str("research_fidelity_stage_norm_gain", "rescue");
-#elif COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN == 2
-    f.str("research_fidelity_stage_norm_gain", "always");
-#else
-    f.str("research_fidelity_stage_norm_gain", "off");
-#endif
-#if COMPQSIM_RESEARCH_FIDELITY_TERMINAL_NORM_GAIN
-    f.str("research_fidelity_terminal_norm_gain", "pfplraw_abs_aos_baseline_final_rescue_fp32");
-#else
-    f.str("research_fidelity_terminal_norm_gain", "off");
-#endif
-    f.num("research_fidelity_growth_cap", COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP);
-    f.num("research_fidelity_first_growth_cap", COMPQSIM_RESEARCH_FIDELITY_FIRST_GROWTH_CAP);
-#if COMPQSIM_RESEARCH_FIDELITY_LOG_INTERPOLATION
-    f.str("research_fidelity_interpolation", "log_abs");
-#else
-    f.str("research_fidelity_interpolation", "linear_abs");
-#endif
-#if defined(COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA) && COMPQSIM_RESEARCH_FIDELITY_DYNAMIC_LAMBDA
-#if COMPQSIM_RESEARCH_FIDELITY_BUDGET_FEEDBACK
-#if COMPQSIM_RESEARCH_FIDELITY_TERMINAL_FEEDBACK
-    f.str("research_fidelity_dynamic_lambda", "terminal_budget_feedback_v3");
-#else
-    f.str("research_fidelity_dynamic_lambda", "budget_feedback_v2");
-#endif
-#else
-    f.str("research_fidelity_dynamic_lambda", "mismatch_ema_v1");
-#endif
-#else
-    f.str("research_fidelity_dynamic_lambda", "off");
-#endif
-#if defined(COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH) && COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH
-    f.str("research_fidelity_parameter_search", "budget_local_bracket");
-#else
-    f.str("research_fidelity_parameter_search", "fixed_growth_cap");
-#endif
-#if defined(COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM) && COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
-    f.str("fidelity_accumulation", "square_sum_research_no_guarantee");
-#else
-    f.str("fidelity_accumulation", "triangle");
-#endif
-    const char* search = ctx.args.fidelity_search == compqsim::FidelitySearch::kGentle ? "gentle"
-        : ctx.args.fidelity_search == compqsim::FidelitySearch::kFinalSearch ? "final-search"
-        : ctx.args.fidelity_search == compqsim::FidelitySearch::kCombined ? "combined" : "baseline";
-    f.str("fidelity_search", search);
+    if (ctx.args.abs_budget) f.num("abs_budget", *ctx.args.abs_budget);
+    if (!ctx.args.fidelity_profile.empty()) f.str("fidelity_profile", ctx.args.fidelity_profile);
+    f.str("fidelity_accumulation", ctx.args.fidelity_strategy == compqsim::FidelityStrategy::kRss
+        ? "rss_empirical" : "triangle");
     f.str("fidelity_proposal", ctx.args.fidelity_proposal == compqsim::FidelityProposal::kAbsolute ? "abs" : "rms");
     f.str("fidelity_layout", fidelity_interleaved ? "interleaved" : "planar");
     f.str("fidelity_predictor",
           ctx.args.fidelity_predictor == compqsim::FidelityPredictor::kCalibrated ? "calibrated" :
-          ctx.args.fidelity_predictor == compqsim::FidelityPredictor::kFeedback ? "feedback" : "baseline");
+          "baseline");
     f.num("fidelity_abs_error_bound", ctx.args.fidelity_abs_error_bound);
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
@@ -1662,7 +1606,6 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
         rounds += "]";
         f.raw("encode_round_error_bounds", rounds);
         f.u64("native_compress_calls", st->native_compress_calls);
-        dither_choice_fields(f, st->dither);
         f.u64("native_planes", st->native_planes);
         f.u64("attempted_groups", st->attempted_groups);
         f.u64("abs_rejections", st->abs_rejections);
@@ -1961,6 +1904,14 @@ int main(int argc, char** argv) {
     }
     const double parse_ms = steady_ms_since(t_p0);
     const std::size_t n = circuit.num_qubits;
+    if (args.abs_budget) {
+      const double component_bound = *args.abs_budget * std::exp2(-.5 * double(n));
+      if (args.error_control == compqsim::ErrorControl::kFidelity)
+        args.fidelity_abs_error_bound = component_bound;
+      else
+        args.epsilon = component_bound;
+    }
+
 
     // ---- 模式 → Options(约束违反 = 配置错误,不静默纠正)----
     compqsim::Options options;
@@ -1982,15 +1933,11 @@ int main(int argc, char** argv) {
     options.abs_error_bound = args.epsilon;
     options.rms_tolerance = args.rms_tolerance;
     options.fidelity_target = args.fidelity_target;
-    options.fidelity_search = args.fidelity_search;
     options.fidelity_proposal = args.fidelity_proposal;
     options.fidelity_layout = args.fidelity_layout;
+    options.fidelity_strategy = args.fidelity_strategy;
     options.fidelity_predictor = args.fidelity_predictor;
     options.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
-    options.pfpl_dither = args.pfpl_dither;
-    options.pfpl_dither_preserve_zero = args.pfpl_dither_preserve_zero;
-    options.pfpl_dither_zero_threshold = args.pfpl_dither_zero_threshold;
-    options.pfpl_dither_seed = args.pfpl_dither_seed;
     options.device_id = args.device_id;
     options.device_memory_budget_mb = args.device_budget_mb;
     options.host_memory_budget_mb = args.host_budget_mb;
@@ -1999,6 +1946,7 @@ int main(int argc, char** argv) {
     options.aggregate_bytes = args.aggregate_bytes;
     compqsim::PlanConfig resolved;
     try {
+      if (args.abs_budget) options.validate();
       resolved = compqsim::resolve_plan_config(options, n);
     } catch (const std::invalid_argument& e) {
       return fail_uniform("config_error", std::string("options: ") + e.what());

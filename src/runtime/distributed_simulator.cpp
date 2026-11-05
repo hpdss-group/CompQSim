@@ -248,18 +248,11 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     RunStats merged = context->stats();
     merged.performance_collected = kProfiling;
     if (compression::is_lossy_codec(effective.codec)) {
-      std::uint64_t counts[14] = {merged.native_compress_calls, merged.native_planes,
-          merged.abs_rejections, merged.attempted_groups,
-          merged.dither.ptd1_calls, merged.dither.ptd2_calls,
-          merged.dither.scalar_count, merged.dither.zero_count, merged.dither.negative_zero_count};
-      for (unsigned b = 0; b < 5; ++b) counts[9 + b] = merged.dither.zero_ratio_histogram[b];
-      communication::allreduce_sum_u64_span(counts, 14);
+      std::uint64_t counts[4] = {merged.native_compress_calls, merged.native_planes,
+          merged.abs_rejections, merged.attempted_groups};
+      communication::allreduce_sum_u64_span(counts, 4);
       merged.native_compress_calls = counts[0]; merged.native_planes = counts[1];
       merged.abs_rejections = counts[2]; merged.attempted_groups = counts[3];
-      merged.dither.ptd1_calls = counts[4]; merged.dither.ptd2_calls = counts[5];
-      merged.dither.scalar_count = counts[6]; merged.dither.zero_count = counts[7];
-      merged.dither.negative_zero_count = counts[8];
-      for (unsigned b = 0; b < 5; ++b) merged.dither.zero_ratio_histogram[b] = counts[9 + b];
       double times[] = {merged.codec_compress_ms, merged.codec_validation_ms,
                         merged.codec_decode_ms, merged.codec_split_join_ms};
       communication::allreduce_max_f64_span(times, 4);

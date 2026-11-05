@@ -1,6 +1,8 @@
 // HIP-free quality reduction and whole-stage compression acceptance.
 #pragma once
 
+#include <compqsim/options.hpp>
+
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -23,12 +25,6 @@ struct QualityMoments {
 
 struct BlockQuality {
   QualityMoments moments;
-  // Scalars that enter the retained dither quantizer, excluding native Raw
-  // chunks, scalar escapes and preserved PTD2 zeros. A quantized scalar can
-  // still happen to reconstruct exactly. Raw/zero output has known zero
-  // participation; non-dither paths are unknown.
-  std::uint64_t response_scalars = 0;
-  bool response_scalars_known = false;
   std::complex<double> projection{};       // local d/n; zero when n==0
   double residual = 0.0;                   // ||output-projection*input||²
   std::complex<double> residual_overlap{}; // <input,output-projection*input>
@@ -36,8 +32,6 @@ struct BlockQuality {
 
 struct StageQuality {
   QualityMoments moments;
-  std::uint64_t response_scalars = 0;
-  bool response_scalars_known = false;
   double residual = 0.0;
   double alpha = 0.0;
   double log_norm = 0.0;
@@ -84,9 +78,12 @@ class ErrorController {
  public:
   ErrorController(ControlMode mode, double rms_tolerance,
                   double fidelity_target, std::size_t stage_count,
-                  bool gentle_rejection = false, bool normalize_proposals = false);
+                  FidelityStrategy strategy = FidelityStrategy::kTriangle);
 
   TrialProposal proposal() const;
+  // Uniform initial ABS proposal from the configured error budget. The runtime
+  // uses it for single-stage circuits; zero retains the ordinary proposal.
+  double initial_budget_abs_seed(std::uint64_t amplitudes) const;
   bool accepts(const StageQuality& candidate) const;
   // A rejected candidate only changes the next proposal, never the ledger.
   // Exact failure is terminal. A new proposal still requires a real round trip.
@@ -101,7 +98,7 @@ class ErrorController {
   // Changes only a live lossy H proposal. The new factor is not an acceptance
   // decision; candidates still require a real round trip and the same ledger.
   void set_trial_factor(double factor);
-  // Research recovery: no representable smaller ABS remains. No ledger debit.
+  // Candidate recovery: no representable smaller ABS remains. No ledger debit.
   void require_exact_fallback();
   // Optional CPU forecast for the first proposal after commit(). Uses the last
   // measured error direction and the new cumulative ledger; it neither mutates
@@ -112,21 +109,18 @@ class ErrorController {
   // assuming future positive norm drift, with bounded extra growth at the end.
   double predict_next_factor(const StageQuality& accepted_quality,
                              const TrialProposal& accepted_proposal,
-                             bool absolute, bool calibrated = false,
-                             double response_scale = 1.0) const;
-  // response_scale maps physical ABS to the forecast error amplitude, e.g.
-  // sqrt(next_participation_upper / measured_participation). It affects only
-  // proposal parameters, never the measured quality or accumulated ledger.
+                             bool absolute, bool calibrated = false) const;
   // ABS-only forecast for a candidate that will actually retain its gain.
   // Does not change the original raw/always API or its response selection.
   // Zero explicitly denotes an unavailable forecast, including zero response.
   double predict_compensated_factor(const StageQuality& corrected,
                                    const TrialProposal& accepted_proposal,
-                                   double angle_roundoff = 0.0,
-                                   double response_scale = 1.0) const;
+                                   double angle_roundoff = 0.0) const;
   // Rechecks acceptance; the caller publishes the accepted transaction before
   // advancing this ledger. Failed/retried attempts are never committed here.
   void commit(const StageQuality& candidate);
+
+  FidelityStrategy strategy() const noexcept { return strategy_; }
 
   bool complete() const noexcept { return completed_stages_ == stage_count_; }
   std::size_t completed_stages() const noexcept { return completed_stages_; }
@@ -134,7 +128,7 @@ class ErrorController {
   double used_log_norm() const noexcept { return used_log_norm_; }
   double used_log_norm_lower() const noexcept { return used_log_norm_lower_; }
   double used_log_norm_upper() const noexcept { return used_log_norm_upper_; }
-  // Research angular allowance only: the ledger retains measured angles while
+  // Policy angular allowance only: the ledger retains measured angles while
   // acceptance and forecasts evaluate their once-scaled budget equivalent.
   // Exact and RMS controllers retain their original semantics.
   double angle_usage_ratio() const noexcept;
@@ -147,12 +141,12 @@ class ErrorController {
   double model_scale(const StageQuality& candidate) const;
 
   ControlMode mode_;
+  // Non-fidelity modes retain their original additive angle diagnostics.
+  FidelityStrategy strategy_;
   double rms_tolerance_;
   double loss_;
   double angle_cap_;
   std::size_t stage_count_;
-  bool gentle_rejection_;
-  bool normalize_proposals_;
   std::size_t completed_stages_ = 0;
   unsigned attempt_ = 0;
   double used_angle_ = 0.0;

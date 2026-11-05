@@ -63,17 +63,15 @@ void Options::validate() const {
     throw_invalid("Options::rms_tolerance must be positive and finite");
   if (!(fidelity_target > 0.0 && fidelity_target <= 1.0))
     throw_invalid("Options::fidelity_target must be in (0,1]");
-  if (fidelity_search != FidelitySearch::kBaseline &&
-      fidelity_search != FidelitySearch::kGentle &&
-      fidelity_search != FidelitySearch::kFinalSearch &&
-      fidelity_search != FidelitySearch::kCombined)
-    throw_invalid("unknown fidelity search");
-  if (fidelity_search != FidelitySearch::kBaseline &&
-      (error_control != ErrorControl::kFidelity || codec == "raw"))
-    throw_invalid("fidelity search requires a lossy codec with fidelity control");
   if (fidelity_proposal != FidelityProposal::kPlaneRms &&
       fidelity_proposal != FidelityProposal::kAbsolute)
     throw_invalid("unknown fidelity proposal");
+  if (fidelity_strategy != FidelityStrategy::kTriangle &&
+      fidelity_strategy != FidelityStrategy::kRss)
+    throw_invalid("unknown fidelity strategy");
+  if (fidelity_strategy == FidelityStrategy::kRss &&
+      (error_control != ErrorControl::kFidelity || codec == "raw"))
+    throw_invalid("RSS strategy requires a lossy codec with fidelity control");
   if (fidelity_layout != FidelityLayout::kPlanar &&
       fidelity_layout != FidelityLayout::kInterleaved)
     throw_invalid("unknown fidelity layout");
@@ -81,7 +79,6 @@ void Options::validate() const {
       (error_control != ErrorControl::kFidelity || codec == "raw"))
     throw_invalid("interleaved fidelity layout requires a lossy codec with fidelity control");
   if (fidelity_predictor != FidelityPredictor::kBaseline &&
-      fidelity_predictor != FidelityPredictor::kFeedback &&
       fidelity_predictor != FidelityPredictor::kCalibrated)
     throw_invalid("unknown fidelity predictor");
   if (fidelity_predictor != FidelityPredictor::kBaseline &&
@@ -98,17 +95,6 @@ void Options::validate() const {
   } else if (fidelity_abs_error_bound != 0.0) {
     throw_invalid("fidelity_abs_error_bound requires absolute fidelity proposals");
   }
-  if (pfpl_dither_preserve_zero && !pfpl_dither)
-    throw_invalid("zero-preserving dither requires dither to be enabled");
-  if (!std::isfinite(pfpl_dither_zero_threshold) ||
-      (pfpl_dither_zero_threshold != -1.0 &&
-       (pfpl_dither_zero_threshold < 0.0 || pfpl_dither_zero_threshold > 1.0)))
-    throw_invalid("dither zero threshold must be -1 (off) or within [0,1]");
-  if (pfpl_dither_zero_threshold >= 0.0 && (!pfpl_dither || pfpl_dither_preserve_zero))
-    throw_invalid("dither zero threshold requires ordinary subtractive dither");
-  if (pfpl_dither && (codec != "pfpl_raw" || error_control != ErrorControl::kFidelity ||
-                      fidelity_layout != FidelityLayout::kInterleaved))
-    throw_invalid("subtractive dither requires PFPLraw with interleaved fidelity control");
   if (device_memory_budget_mb > kMaxBudgetMb || host_memory_budget_mb > kMaxBudgetMb ||
       window_host_budget_mb > kMaxBudgetMb) {
     throw_invalid("Options memory budget too large to represent in bytes");

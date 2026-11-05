@@ -16,20 +16,12 @@
 
 namespace compqsim::backend::hip {
 
-struct SubtractiveDither {
-  std::uint64_t seed = 0, sequence = 0, scalar_offset = 0;
-  bool preserve_zero = false;
-  double zero_threshold = -1.0;
-};
-
 struct PlanarEncodeStats {
   unsigned native_compress_calls = 0;
-  DitherChoiceStats dither;
   unsigned native_planes = 0;
   unsigned native_streams = 0;  // Retained interleaved streams; not component planes.
   unsigned raw_planes = 0;
   unsigned zero_planes = 0;
-  bool response_scalars_known = false;
   bool raw_fallback = false;
   bool abs_rejected = false;
   double compress_ms = 0.0;
@@ -77,8 +69,7 @@ class PlanarCodec {
   // Otherwise bound is the common ABS bound. Zero requests encode exactly.
   // Input is never modified. Native API/device failures throw; unsupported
   // quantization, failed strict ABS verification, or packet growth use Raw.
-  PlanarEncodeResult encode(const float2* input, double bound, bool relative,
-                             const SubtractiveDither* dither = nullptr);
+  PlanarEncodeResult encode(const float2* input, double bound, bool relative);
   void decode(const compression::BlockMeta& meta, const void* device_payload,
               float2* output);
 

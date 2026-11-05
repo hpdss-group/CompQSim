@@ -1,26 +1,10 @@
 #include "compression/error_control.hpp"
+#include "compression/fidelity_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
-
-#ifndef COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP
-#define COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP 2
-#endif
-#ifndef COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT
-#define COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT 98
-#endif
-static_assert(COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT == 98 ||
-              COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT == 92 ||
-              COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT == 90,
-              "compensated retry percent must be 98, 92 or 90");
-#ifndef COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT
-#define COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT 100
-#endif
-static_assert(COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT > 0 &&
-              COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT <= 100,
-              "fidelity angle usage percent must be in (0, 100]");
 
 namespace compqsim::compression {
 namespace {
@@ -28,40 +12,6 @@ namespace {
 constexpr double kHalfPi = 1.57079632679489661923;
 constexpr double kMargin = 0.99;
 constexpr unsigned kLossyAttempts = 6;
-
-double accumulated_angle(ControlMode mode, double used, double increment) {
-#if COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
-  // Empirical research model only: omitting inter-stage correlations does not
-  // establish either a deterministic or a probabilistic fidelity certificate.
-  if (mode == ControlMode::kFidelityModel) return std::hypot(used, increment);
-#else
-  static_cast<void>(mode);
-#endif
-  return used + increment;
-}
-
-double remaining_angle_share(ControlMode mode, double cap, double used,
-                             std::size_t remaining) {
-#if COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
-  if (mode == ControlMode::kFidelityModel)
-    return std::sqrt(std::max(0.0, (cap - used) * (cap + used)) /
-                     static_cast<double>(remaining));
-#else
-  static_cast<void>(mode);
-#endif
-  return std::max(0.0, cap - used) / static_cast<double>(remaining);
-}
-
-double forecast_angle(ControlMode mode, double used, double increment,
-                      std::size_t remaining) {
-#if COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
-  if (mode == ControlMode::kFidelityModel)
-    return std::hypot(used, std::sqrt(static_cast<double>(remaining)) * increment);
-#else
-  static_cast<void>(mode);
-#endif
-  return used + static_cast<double>(remaining) * increment;
-}
 
 struct Sum {
   double sum = 0.0;
@@ -217,13 +167,7 @@ StageQuality finish_quality(const QualityMoments& global_moments,
 StageQuality summarize_quality(const std::vector<BlockQuality>& blocks) {
   QualityMoments total;
   Sum n, o, dr, di, e;
-  std::uint64_t response_scalars = 0;
-  bool response_known = !blocks.empty();
   for (const auto& block : blocks) {
-    response_known = response_known && block.response_scalars_known;
-    if (block.response_scalars > std::numeric_limits<std::uint64_t>::max() - response_scalars)
-      response_known = false;
-    else response_scalars += block.response_scalars;
     n.add(block.moments.n);
     o.add(block.moments.o);
     dr.add(block.moments.d_re);
@@ -249,10 +193,7 @@ StageQuality summarize_quality(const std::vector<BlockQuality>& blocks) {
   for (const auto& block : blocks) {
     residual.add(corrected_residual(block, global_projection));
   }
-  auto quality = finish_quality(total, residual.value());
-  quality.response_scalars = response_scalars;
-  quality.response_scalars_known = response_known;
-  return quality;
+  return finish_quality(total, residual.value());
 }
 
 double TrialProposal::native_tolerance(double component_norm_squared,
@@ -273,24 +214,23 @@ double TrialProposal::native_tolerance(double component_norm_squared,
 
 ErrorController::ErrorController(ControlMode mode, double rms_tolerance,
                                  double fidelity_target, std::size_t stage_count,
-                                 bool gentle_rejection, bool normalize_proposals)
-    : mode_(mode), rms_tolerance_(rms_tolerance),
+                                 FidelityStrategy strategy)
+    : mode_(mode), strategy_(mode == ControlMode::kFidelityModel
+                                ? strategy : FidelityStrategy::kTriangle),
+      rms_tolerance_(rms_tolerance),
       loss_(kMargin * (1.0 - fidelity_target)), angle_cap_(0.0),
-      stage_count_(stage_count), gentle_rejection_(gentle_rejection),
-      normalize_proposals_(normalize_proposals) {
+      stage_count_(stage_count) {
   if ((mode != ControlMode::kExact && mode != ControlMode::kRms &&
        mode != ControlMode::kFidelityModel) ||
+      (strategy != FidelityStrategy::kTriangle && strategy != FidelityStrategy::kRss) ||
       !std::isfinite(rms_tolerance) || rms_tolerance < 0.0 ||
       !std::isfinite(fidelity_target) || fidelity_target <= 0.0 ||
       fidelity_target > 1.0) {
     throw std::invalid_argument("compqsim: invalid compression error controller options");
   }
-  angle_cap_ = normalize_proposals_ ? std::acos(std::sqrt(1.0 - loss_))
-      : std::acos(std::sqrt((1.0 - loss_) / (1.0 + loss_)));
-#if COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT < 100
+  angle_cap_ = std::acos(std::sqrt((1.0 - loss_) / (1.0 + loss_)));
   // Store the cap in actual measured-angle units, just like used_angle_.
-  angle_cap_ *= angle_usage_ratio();
-#endif
+  if (angle_usage_ratio() < 1.0) angle_cap_ *= angle_usage_ratio();
   if (mode_ == ControlMode::kRms) {
     factor_ = 1.0;
   }
@@ -298,23 +238,17 @@ ErrorController::ErrorController(ControlMode mode, double rms_tolerance,
 
 double ErrorController::angle_usage_ratio() const noexcept {
   return mode_ == ControlMode::kFidelityModel
-      ? COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT / 100.0 : 1.0;
+      ? kFidelityAngleUsageRatio : 1.0;
 }
 
 double ErrorController::budget_angle(double actual_angle) const noexcept {
-#if COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT < 100
-  return actual_angle / angle_usage_ratio();
-#else
-  // Preserve the original arithmetic exactly for the control arm.
-  return actual_angle;
-#endif
+  return angle_usage_ratio() < 1.0 ? actual_angle / angle_usage_ratio() : actual_angle;
 }
 
 bool ErrorController::satisfies_lower_budget(double lower_log_overlap, double delta) const {
-#if COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT < 100
   // A zero budget must still accept an exact round trip (target H == 1).
-  if (delta > 0.0) return lower_log_overlap > std::log1p(-delta);
-#endif
+  if (angle_usage_ratio() < 1.0 && delta > 0.0)
+    return lower_log_overlap > std::log1p(-delta);
   return lower_log_overlap >= std::log1p(-delta);
 }
 
@@ -330,11 +264,27 @@ TrialProposal ErrorController::proposal() const {
                        static_cast<double>(stage_count_));
   out.tau = mode_ == ControlMode::kRms
                 ? rms_tolerance_
-                : std::sin(remaining_angle_share(mode_, angle_cap_, used_angle_,
+                : std::sin(remaining_angle_share(strategy_, angle_cap_, used_angle_,
                                                  stage_count_ - completed_stages_));
   out.exact = mode_ == ControlMode::kExact || attempt_ >= kLossyAttempts ||
               !(out.tau * out.factor > 0.0);
   return out;
+}
+
+double ErrorController::initial_budget_abs_seed(std::uint64_t amplitudes) const {
+  if (mode_ != ControlMode::kFidelityModel || complete() || completed_stages_ != 0 ||
+      attempt_ != 0 || amplitudes == 0) return 0.0;
+  const auto first = proposal();
+  if (first.exact || !(first.delta > 0.0)) return 0.0;
+
+  // The virgin ledger has unit norm and zero accumulated angle. Use the
+  // tighter of the next-stage allowance and the share of the terminal one.
+  const double q = angle_usage_ratio();
+  const double prefix_cap = q * std::asin(std::sqrt(first.delta));
+  const double terminal_cap = q * std::asin(std::sqrt(loss_));
+  const double angle = std::min(prefix_cap,
+      remaining_angle_share(strategy_, terminal_cap, 0.0, stage_count_));
+  return kMargin * std::sin(angle) / std::sqrt(2.0 * double(amplitudes));
 }
 
 bool ErrorController::accepts_increment(double alpha, double log_norm) const {
@@ -343,7 +293,7 @@ bool ErrorController::accepts_increment(double alpha, double log_norm) const {
 
 bool ErrorController::accepts_interval(double alpha, double lower, double upper) const {
   if (complete()) return false;
-  const double a = budget_angle(accumulated_angle(mode_, used_angle_, alpha));
+  const double a = budget_angle(accumulated_angle(strategy_, used_angle_, alpha));
   const double lo = used_log_norm_lower_ + lower;
   const double hi = used_log_norm_upper_ + upper;
   const double delta = proposal().delta;
@@ -380,22 +330,6 @@ double ErrorController::model_scale(const StageQuality& candidate) const {
   if (!valid_quality(candidate)) {
     return 0.5;
   }
-  if (normalize_proposals_) {
-    // Forecast only directional response after norm compensation. This remains
-    // a proposal heuristic; every actual candidate must pass its endpoint check.
-    const double sine = std::sin(candidate.alpha);
-    const double lower = candidate.norm_interval ? candidate.log_norm_lower : candidate.log_norm;
-    const double upper = candidate.norm_interval ? candidate.log_norm_upper : candidate.log_norm;
-    double lo = 0.0, hi = 1.0;
-    for (unsigned i = 0; i < 48; ++i) {
-      const double mid = (lo + hi) * 0.5;
-      const double alpha = std::asin(std::clamp(mid * sine, 0.0, 1.0));
-      if (accepts_interval(alpha, lower, upper)) lo = mid;
-      else hi = mid;
-    }
-    return gentle_rejection_ ? std::clamp(0.9 * lo, 0.0625, 0.9)
-                             : std::clamp(0.8 * lo, 0.0625, 0.5);
-  }
   const double c = candidate.moments.e / candidate.moments.n;
   const double b = std::expm1(candidate.log_norm) - c;
   const double r = candidate.residual / candidate.moments.n;
@@ -419,8 +353,7 @@ double ErrorController::model_scale(const StageQuality& candidate) const {
       hi = mid;
     }
   }
-  return gentle_rejection_ ? std::clamp(0.9 * lo, 0.0625, 0.9)
-                           : std::clamp(0.8 * lo, 0.0625, 0.5);
+  return std::clamp(0.8 * lo, 0.0625, 0.5);
 }
 
 void ErrorController::reject(const StageQuality& candidate) {
@@ -459,10 +392,11 @@ bool ErrorController::reject_compensated(const StageQuality& corrected,
   // A small interior step guards prediction/quantization mismatch without the
   // old mandatory halving. This parameter-response margin is distinct from q,
   // the cumulative angular usage ratio; neither changes the measured ledger.
-  constexpr double retry_fraction = COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT / 100.0;
+  constexpr double retry_fraction = kCompensatedRetryRatio;
   // The terminal stage has no later allocation to protect. Try the
   // modeled boundary on its first retry, then use the usual backoff.
-  const bool first_terminal_retry = completed_stages_ + 1 == stage_count_ && attempt_ == 0;
+  const bool first_terminal_retry = strategy_ == FidelityStrategy::kTriangle &&
+      completed_stages_ + 1 == stage_count_ && attempt_ == 0;
   const double scale = (first_terminal_retry ? 1.0 : retry_fraction) * lo;
   const double factor = current.factor * scale;
   const double tolerance = current.tau * factor;
@@ -495,8 +429,7 @@ void ErrorController::set_trial_factor(double factor) {
 
 double ErrorController::predict_compensated_factor(const StageQuality& corrected,
                                                     const TrialProposal& accepted,
-                                                    double angle_roundoff, double response_scale) const {
-  if (!(response_scale > 0.0) || !std::isfinite(response_scale)) return 0.0;
+                                                    double angle_roundoff) const {
   if (mode_ != ControlMode::kFidelityModel || complete() || completed_stages_ == 0 ||
       attempt_ != 0 || accepted.stage != completed_stages_ - 1 || accepted.exact ||
       accepted.attempt >= kLossyAttempts || !(accepted.factor > 0.0) ||
@@ -532,13 +465,13 @@ double ErrorController::predict_compensated_factor(const StageQuality& corrected
     return angle_usage_ratio() * std::acos(cosine);
   };
   const double allowed = std::min(
-      remaining_angle_share(mode_, physical_cap(local_log_cos), used_angle_, 1),
-      remaining_angle_share(mode_, physical_cap(terminal_log_cos), used_angle_, remaining));
+      remaining_angle_share(strategy_, physical_cap(local_log_cos), used_angle_, 1),
+      remaining_angle_share(strategy_, physical_cap(terminal_log_cos), used_angle_, remaining));
   // Gain multiplication roundoff does not decrease with a smaller ABS step.
   const double directional_allowance = allowed - angle_roundoff;
   if (!(directional_allowance > 0.0)) return 0.0;
   const long double prediction = static_cast<long double>(accepted.factor) *
-      (std::sin(directional_allowance) / static_cast<long double>(sine)) / response_scale;
+      (std::sin(directional_allowance) / static_cast<long double>(sine));
   if (!(prediction > 0.0L) || !std::isfinite(prediction) ||
       prediction > std::numeric_limits<double>::max()) return 0.0;
   const double factor = static_cast<double>(prediction);
@@ -550,8 +483,7 @@ double ErrorController::predict_compensated_factor(const StageQuality& corrected
 
 double ErrorController::predict_next_factor(const StageQuality& quality,
                                             const TrialProposal& accepted,
-                                            bool absolute, bool calibrated, double response_scale) const {
-  if (!(response_scale > 0.0) || !std::isfinite(response_scale)) return factor_;
+                                            bool absolute, bool calibrated) const {
   // Forecast only immediately after an accepted lossy H stage. In particular,
   // a stale summary must not undo a real rejection or the exact reset to 1.5.
   if ((calibrated && !absolute) || mode_ != ControlMode::kFidelityModel ||
@@ -563,46 +495,6 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
     return factor_;
   const auto next = proposal();
   if (next.exact || !(next.tau > 0.0) || !std::isfinite(next.tau)) return factor_;
-
-  if (normalize_proposals_) {
-    const double sine = std::sin(quality.alpha);
-    if (!(sine > 0.0) || !std::isfinite(sine)) return factor_;
-    // A measured rounded gain leaves a tiny residual interval. Reserve its
-    // magnitude at every remaining stage instead of assuming exact norm one.
-    const double pad = quality.norm_interval
-        ? std::max(std::abs(quality.log_norm_lower), std::abs(quality.log_norm_upper))
-        : std::abs(quality.log_norm);
-    const auto remaining = stage_count_ - completed_stages_;
-    const double log_cos = std::log(std::cos(budget_angle(used_angle_)));
-    const double slack = used_log_norm_lower_ + 2.0 * log_cos - std::log1p(-next.delta);
-    const double upper_slack = std::log1p(next.delta) - used_log_norm_upper_;
-    if (!(slack > 0.0) || pad > .8 * upper_slack ||
-        used_log_norm_upper_ + double(remaining) * pad > std::log1p(loss_)) return factor_;
-    const double local_log_cos = log_cos + .5 * (pad - .8 * slack);
-    const double terminal_log_cos = .5 *
-        (std::log1p(-loss_) - used_log_norm_lower_ + double(remaining) * pad);
-    if (!(local_log_cos <= 0.0) || !(terminal_log_cos <= 0.0)) return factor_;
-    const auto physical_cap = [&](double log_cos_limit) {
-      double cosine = std::clamp(std::exp(log_cos_limit), 0.0, 1.0);
-#if COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT < 100
-      // The limited-usage arm requires a strict lower bound. Approach the
-      // angular endpoint from inside, rather than forecasting equality.
-      cosine = std::nextafter(cosine, 1.0);
-#endif
-      return angle_usage_ratio() * std::acos(cosine);
-    };
-    const double local_cap = physical_cap(local_log_cos);
-    const double terminal_cap = physical_cap(terminal_log_cos);
-    const double allowed = std::min(
-        remaining_angle_share(mode_, local_cap, used_angle_, 1),
-        remaining_angle_share(mode_, terminal_cap, used_angle_, remaining));
-    if (!(allowed > 0.0)) return factor_;
-    const long double prediction = static_cast<long double>(accepted.factor) *
-        (std::sin(allowed) / static_cast<long double>(sine)) / response_scale;
-    if (!(prediction > 0.0L) || !std::isfinite(prediction) ||
-        prediction > std::numeric_limits<double>::max()) return factor_;
-    return static_cast<double>(prediction);
-  }
 
   const double c = quality.moments.e / quality.moments.n;
   const double b = std::expm1(quality.log_norm) - c;
@@ -616,14 +508,14 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
   const double lower_slack = used_log_norm_lower_ + 2.0 * log_cos - std::log1p(-next.delta);
   const double upper_slack = std::log1p(next.delta) - used_log_norm_upper_;
   const double angle_share = remaining_angle_share(
-      mode_, angle_cap_, used_angle_, stage_count_ - completed_stages_);
+      strategy_, angle_cap_, used_angle_, stage_count_ - completed_stages_);
   if (!(lower_slack > 0.0) || !std::isfinite(lower_slack) ||
       !(upper_slack > 0.0) || !std::isfinite(upper_slack) ||
       !(angle_share > 0.0) || !std::isfinite(angle_share)) return factor_;
 
   constexpr double utilization = 0.8;
   const auto remaining = stage_count_ - completed_stages_;
-  const double ordinary_cap = calibrated ? COMPQSIM_RESEARCH_FIDELITY_GROWTH_CAP : 2.0;
+  constexpr double ordinary_cap = 2.0;
   const double max_scale = calibrated && remaining == 1 && completed_stages_ >= 2 &&
                           accepted.attempt == 0 ? 4.0 : ordinary_cap;
   const auto feasible = [&](double s) {
@@ -635,7 +527,7 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
     const double orthogonal_fraction = s * s * r / norm_ratio;
     if (!(orthogonal_fraction >= 0.0) || orthogonal_fraction > 1.0) return false;
     const double alpha = std::asin(std::sqrt(orthogonal_fraction));
-    const double next_angle = budget_angle(accumulated_angle(mode_, used_angle_, alpha));
+    const double next_angle = budget_angle(accumulated_angle(strategy_, used_angle_, alpha));
     if ((!calibrated && alpha > angle_share) || !(next_angle < kHalfPi)) return false;
     const double log_norm = std::log1p(norm_change);
     const double lower_cost = -log_norm +
@@ -649,7 +541,7 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
     // credit against angular loss; negative drift must still be reserved. The
     // upper certificate separately budgets every predicted norm increment.
     // This is only a proposal forecast, never a replacement for real acceptance.
-    const double terminal_angle = budget_angle(forecast_angle(mode_, used_angle_, alpha, remaining));
+    const double terminal_angle = budget_angle(forecast_angle(strategy_, used_angle_, alpha, remaining));
     const double norm_drift = double(remaining) * log_norm;
     if (!(terminal_angle < kHalfPi) || !std::isfinite(norm_drift)) return false;
     return satisfies_lower_budget(used_log_norm_lower_ + std::min(0.0, norm_drift) +
@@ -658,7 +550,6 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
   };
 
   double scale = max_scale;
-#if defined(COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH) && COMPQSIM_RESEARCH_FIDELITY_BUDGET_SEARCH
   if (calibrated && absolute) {
     // The norm model gives a necessary finite upper bound for EVERY feasible
     // scale, including disconnected intervals. It is not a measured-codec bound.
@@ -704,9 +595,7 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
       else hi = mid;
     }
     scale = lo;
-  } else
-#endif
-  if (!feasible(scale)) {
+  } else if (!feasible(scale)) {
     // Signed norm changes can make the model nonmonotone. Look from the growth
     // cap downward before refining a feasible/infeasible local bracket; do not
     // assume the entire interval has a single acceptance boundary. This bounded
@@ -733,7 +622,7 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
   // The model scale is an actual error-scale ratio. RMS already changes its
   // base tolerance through tau, so cancel that change instead of counting it
   // a second time. Wider intermediates avoid avoidable product/ratio overflow.
-  long double prediction = static_cast<long double>(accepted.factor) * scale / response_scale;
+  long double prediction = static_cast<long double>(accepted.factor) * scale;
   if (!absolute)
     prediction *= static_cast<long double>(accepted.tau) / next.tau;
   if (!(prediction > 0.0L) || !std::isfinite(prediction) ||
@@ -750,7 +639,7 @@ void ErrorController::commit(const StageQuality& candidate) {
     throw std::invalid_argument("compqsim: cannot commit a rejected compression candidate");
   }
   const bool exact = proposal().exact;
-  used_angle_ = accumulated_angle(mode_, used_angle_, candidate.alpha);
+  used_angle_ = accumulated_angle(strategy_, used_angle_, candidate.alpha);
   used_log_norm_ += candidate.log_norm;
   used_log_norm_lower_ += candidate.norm_interval ? candidate.log_norm_lower : candidate.log_norm;
   used_log_norm_upper_ += candidate.norm_interval ? candidate.log_norm_upper : candidate.log_norm;

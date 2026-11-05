@@ -44,9 +44,14 @@ GateOp gate(GateType type, std::vector<std::uint32_t> qubits,
   GateOp op;
   op.type = type;
   op.qubits = std::move(qubits);
-  op.params[0] = a;
-  op.params[1] = b;
-  op.params[2] = c;
+  if (type == GateType::U3) {
+    op.params[0] = a;
+    op.params[1] = b;
+    op.params[2] = c;
+  } else if (type == GateType::RX || type == GateType::RY ||
+             type == GateType::RZ || type == GateType::P) {
+    op.params[0] = a;
+  }
   return op;
 }
 

@@ -7,13 +7,10 @@
 #include <complex>
 #include <stdexcept>
 
-#ifndef COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT
-#define COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT 100
-#endif
 
 namespace {
 namespace ec = compqsim::compression;
-constexpr double kUsage = COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT / 100.0;
+constexpr double kUsage = .98;
 constexpr double kLoss = .99 * (1.0 - .999);
 
 // An independently specified two-dimensional unit-state rotation, optionally
@@ -37,10 +34,10 @@ bool close(double actual, double expected, double tolerance = 3e-13) {
 }
 }  // namespace
 
-TEST_CASE("angular usage distinguishes 100 99 and 98 percent at the actual boundary",
-          "[research][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 1);
-  // These physical rotations distinguish all three separately built arms.
+TEST_CASE("fixed angular margin rejects rotations beyond 98 percent of the bound",
+          "[compression][angle_usage]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 1, compqsim::FidelityStrategy::kRss);
+  // Independent physical rotations exercise the fixed policy margin.
   CHECK(controller.accepts(rotation(.985 * norm_one_cap())) == (kUsage > .985));
   CHECK(controller.accepts(rotation(.995 * norm_one_cap())) == (kUsage > .995));
   CHECK(controller.accepts(rotation(.97 * norm_one_cap())));
@@ -49,8 +46,8 @@ TEST_CASE("angular usage distinguishes 100 99 and 98 percent at the actual bound
 }
 
 TEST_CASE("limited angular usage makes the lower bound strict but preserves norm upper bound",
-          "[research][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 1);
+          "[compression][angle_usage]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 1, compqsim::FidelityStrategy::kRss);
   const double delta = controller.proposal().delta;
   const auto lower_equality = rotation(0, std::log1p(-delta));
   CHECK(controller.accepts(lower_equality) == (kUsage == 1));
@@ -61,8 +58,8 @@ TEST_CASE("limited angular usage makes the lower bound strict but preserves norm
 }
 
 TEST_CASE("angular usage keeps the measured RSS history unscaled across commits and retries",
-          "[research][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 4);
+          "[compression][angle_usage]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 4, compqsim::FidelityStrategy::kRss);
   for (unsigned stage = 1; stage <= 3; ++stage) {
     const auto quality = rotation(.004);
     REQUIRE(controller.accepts(quality));
@@ -83,72 +80,20 @@ TEST_CASE("angular usage keeps the measured RSS history unscaled across commits 
   CHECK(controller.used_angle() == used);
 }
 
-TEST_CASE("initial and remaining proposal shares use physical angular allowance",
-          "[research][angle_usage]") {
-  for (const bool normalized : {false, true}) {
-    ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 4,
-                                   false, normalized);
-    const double cap = kUsage * (normalized ? norm_one_cap()
-        : std::acos(std::sqrt((1 - kLoss) / (1 + kLoss))));
-    CHECK(close(controller.proposal().tau, std::sin(cap / 2)));
-    controller.commit(rotation(.004));
-    const double next_share = std::sqrt((cap * cap - .004 * .004) / 3);
-    CHECK(close(controller.proposal().tau, std::sin(next_share)));
-  }
-}
-
-TEST_CASE("normalized rejection scaling responds before the next round trip",
-          "[research][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 1,
-                                 true, true);
-  const auto bad = rotation(.04);
-  REQUIRE_FALSE(controller.accepts(bad));
-  const double before = controller.proposal().factor;
-  controller.reject(bad);
-  // The measured sin(alpha) response permits this analytic scale. A controller
-  // that applies q only at acceptance keeps the old, over-large retry factor.
-  const double expected_scale = .9 * std::sin(kUsage * norm_one_cap()) / std::sin(.04);
-  CHECK(close(controller.proposal().factor / before, expected_scale));
-  CHECK(controller.used_angle() == 0);
-}
-
-TEST_CASE("normalized forecast respects local and terminal budgets without mutating history",
-          "[research][angle_usage]") {
-  for (const double angle : {.01, .012}) {
-    CAPTURE(angle, kUsage);
-    ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 4,
-                                   false, true);
-    const auto quality = rotation(angle);
-    const auto accepted = controller.proposal();
-    controller.commit(quality);
-    const auto before = controller.proposal();
-    const double factor = controller.predict_next_factor(quality, accepted, true, true);
-    const double terminal_share = std::sqrt(
-        (std::pow(kUsage * norm_one_cap(), 2) - angle * angle) / 3);
-    // Spending 80% of the next-stage log-overlap slack means a weighted
-    // geometric mean in overlap-squared units. Derive the physical angular
-    // allowance independently in that domain, including both active limits.
-    const double old_overlap = std::pow(std::cos(angle / kUsage), 2);
-    const double local_overlap = std::pow(old_overlap, .2) * std::pow(1 - kLoss / 2, .8);
-    const double local_cap = kUsage * std::acos(std::sqrt(local_overlap));
-    const double local_share = std::sqrt(local_cap * local_cap - angle * angle);
-    CHECK((local_share < terminal_share) == (angle == .012));
-    const double allowed = std::min(local_share, terminal_share);
-    const double expected = accepted.factor * std::sin(allowed) / std::sin(angle);
-    CHECK(close(factor, expected, 2e-11));
-    CHECK(factor > accepted.factor);
-    CHECK(controller.used_angle() == angle);
-    CHECK(controller.proposal().factor == before.factor);
-    CHECK(controller.proposal().tau == before.tau);
-    // Exercise the forecast against a fresh real candidate, not only an equation.
-    const double predicted_angle = std::asin(std::sin(angle) * factor / accepted.factor);
-    CHECK(controller.accepts(rotation(predicted_angle)));
-  }
+TEST_CASE("initial and remaining RSS proposal shares use physical angular allowance",
+          "[compression][angle_usage]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 4,
+                                 compqsim::FidelityStrategy::kRss);
+  const double cap = .98 * std::acos(std::sqrt((1-kLoss)/(1+kLoss)));
+  CHECK(close(controller.proposal().tau, std::sin(cap/2)));
+  controller.commit(rotation(.004));
+  const double share = std::sqrt((cap-.004)*(cap+.004)/3);
+  CHECK(close(controller.proposal().tau, std::sin(share)));
 }
 
 TEST_CASE("unnormalized budget search obeys angular usage while retaining its norm model",
-          "[research][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 4);
+          "[compression][angle_usage]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 4, compqsim::FidelityStrategy::kRss);
   const auto quality = rotation(.012);
   const auto accepted = controller.proposal();
   controller.commit(quality);
@@ -166,8 +111,8 @@ TEST_CASE("unnormalized budget search obeys angular usage while retaining its no
 }
 
 TEST_CASE("angular usage respects norm interval endpoints rather than their center",
-          "[research][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2);
+          "[compression][angle_usage]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2, compqsim::FidelityStrategy::kRss);
   auto first = rotation(.001);
   first.norm_interval = true;
   first.log_norm_lower = -.0002;
@@ -185,7 +130,7 @@ TEST_CASE("angular usage respects norm interval endpoints rather than their cent
 }
 
 TEST_CASE("angular usage leaves RMS and exact control and zero H budgets operational",
-          "[research][angle_usage]") {
+          "[compression][angle_usage]") {
   ec::ErrorController rms(ec::ControlMode::kRms, .02, .999, 1);
   CHECK(rms.proposal().tau == .02);
   CHECK(rms.angle_usage_ratio() == 1);
@@ -196,7 +141,7 @@ TEST_CASE("angular usage leaves RMS and exact control and zero H budgets operati
   REQUIRE(exact.proposal().exact);
   CHECK(exact.budget_angle(.123) == .123);
   CHECK(exact.accepts(rotation(0)));
-  ec::ErrorController no_loss(ec::ControlMode::kFidelityModel, 1e-3, 1, 1);
+  ec::ErrorController no_loss(ec::ControlMode::kFidelityModel, 1e-3, 1, 1, compqsim::FidelityStrategy::kRss);
   REQUIRE(no_loss.proposal().exact);
   CHECK(no_loss.accepts(rotation(0)));
   no_loss.commit(rotation(0));

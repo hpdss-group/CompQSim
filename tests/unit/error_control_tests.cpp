@@ -145,8 +145,10 @@ TEST_CASE("stage progress matches the documented three-stage example",
   CHECK(first.factor == 1.5);
   CHECK_FALSE(first.exact);
   CHECK(std::abs(first.delta - 0.00033) < 1e-16);
-  CHECK(std::abs(first.tau - 0.0148294086) < 5e-11);
-  CHECK(std::abs(first.native_tolerance(1e-6, 1) - 2.20216718e-5) < 5e-14);
+  const double cap = .98 * std::acos(std::sqrt((1-.99*.001)/(1+.99*.001)));
+  const double expected_tau = std::sin(cap / 3.0);
+  CHECK(std::abs(first.tau - expected_tau) < 1e-14);
+  CHECK(std::abs(first.native_tolerance(1e-6, 1) - .99*1.5*expected_tau*.001) < 5e-14);
   CHECK(first.native_tolerance(0.0, 16) == 0.0);
   CHECK_FALSE(controller.accepts(rotation_quality(0.02)));
 
@@ -216,42 +218,6 @@ TEST_CASE("six lossy failures fall back to exact without erasing earlier ledger"
   CHECK(controller.complete());
   CHECK(controller.used_angle() == angle);
   CHECK(controller.used_log_norm() == log_norm);
-}
-
-TEST_CASE("gentle H rejection retains a wider candidate under the same acceptance bound",
-          "[compression][control]") {
-  ec::ErrorController baseline(ec::ControlMode::kFidelityModel, 1e-3, .999, 1);
-  ec::ErrorController gentle(ec::ControlMode::kFidelityModel, 1e-3, .999, 1, true);
-  const auto bad = scale_quality(1.0006);
-  REQUIRE_FALSE(baseline.accepts(bad));
-  REQUIRE_FALSE(gentle.accepts(bad));
-  baseline.reject(bad);
-  gentle.reject(bad);
-  // Independent scalar boundary: (1 + .0006*s)^2 <= 1 + .00099.
-  const double boundary = (std::sqrt(1.00099) - 1.0) / .0006;
-  const double baseline_scale = baseline.proposal().factor / 1.5;
-  const double gentle_scale = gentle.proposal().factor / 1.5;
-  CHECK(baseline_scale == .5);
-  CHECK(std::abs(gentle_scale - .9 * boundary) < 3e-10);
-  CHECK(gentle_scale > baseline_scale);
-  const auto candidate = scale_quality(1.0 + .0006 * gentle_scale);
-  CHECK(baseline.accepts(candidate));
-  CHECK(gentle.accepts(candidate));
-  CHECK_FALSE(gentle.accepts(bad));  // A wider proposal never relaxes acceptance.
-  CHECK(gentle.used_angle() == 0.0);
-  CHECK(gentle.used_log_norm() == 0.0);
-  CHECK(gentle.completed_stages() == 0);
-
-  ec::ErrorController low(ec::ControlMode::kFidelityModel, 1e-3, .999, 1, true);
-  low.reject(scale_quality(2.0));
-  CHECK(low.proposal().factor == 1.5 * .0625);
-  for (unsigned i = 1; i < 6; ++i) low.reject(scale_quality(2.0));
-  CHECK(low.proposal().exact);
-  CHECK(low.proposal().attempt == 6);
-
-  ec::ErrorController rms(ec::ControlMode::kRms, 1e-3, .999, 1, true);
-  rms.reject(scale_quality(1.01));
-  CHECK(rms.proposal().factor == .5);
 }
 
 TEST_CASE("H factor exploration preserves the ledger and rejection count",
@@ -345,25 +311,4 @@ TEST_CASE("controller rejects invalid configuration", "[compression][control]") 
   CHECK_THROWS_AS(ec::ErrorController(mode, 1e-3, std::nan(""), 1), std::invalid_argument);
   CHECK_THROWS_AS(ec::ErrorController(static_cast<ec::ControlMode>(99), 1e-3, 0.999, 1),
                   std::invalid_argument);
-}
-
-TEST_CASE("quality preserves retained response participation and unknown blocks", "[compression][control][participation]") {
-  const C input[] = {{1, 0}, {0, 0}}, output[] = {{1, 0}, {.001, 0}};
-  auto native = ec::measure_block_quality(input, output, 2);
-  native.response_scalars = 3;
-  native.response_scalars_known = true;
-  auto exact = ec::measure_block_quality(input, input, 2);
-  exact.response_scalars_known = true;
-  const auto known = ec::summarize_quality({native, exact});
-  REQUIRE(known.valid);
-  CHECK(known.response_scalars_known);
-  CHECK(known.response_scalars == 3);
-  CHECK(known.moments.e == native.moments.e);
-  exact.response_scalars_known = false;
-  const auto mixed = ec::summarize_quality({native, exact});
-  CHECK_FALSE(mixed.response_scalars_known);
-  CHECK(mixed.moments.e == known.moments.e);
-  const auto zero = ec::summarize_quality({exact});
-  CHECK_FALSE(zero.response_scalars_known);
-  CHECK(zero.response_scalars == 0);
 }

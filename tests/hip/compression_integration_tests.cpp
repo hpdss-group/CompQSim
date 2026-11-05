@@ -194,110 +194,7 @@ TEST_CASE("repeated controlled runs and retained query results own separate sets
   }
 }
 
-TEST_CASE("final fidelity search preserves earlier stages and publishes the smallest feasible packet",
-          "[integration][fidelity-search]") {
-  using namespace compqsim;
-  const auto circuit = workload(3);
-  const auto reference = test::reference_statevector(circuit);
-  std::vector<std::uint64_t> indices(reference.size());
-  std::iota(indices.begin(), indices.end(), std::uint64_t{0});
-  Options options;
-  options.block_qubits = 12; options.group_qubits = 13;
-  const auto planned = plan(circuit, options);
-  REQUIRE(planned.stages.size() >= 2);
-  auto baseline = simulate(circuit, options);
-  const auto baseline_storage = baseline.storage_summary();
-  const auto baseline_values = baseline.amplitudes(indices);
-  CHECK(quality(baseline_values, reference).h >= options.fidelity_target);
-
-  options.fidelity_search = FidelitySearch::kFinalSearch;
-  auto searched = simulate(circuit, options);
-  const auto storage = searched.storage_summary();
-  CHECK(quality(searched.amplitudes(indices), reference).h >= options.fidelity_target);
-  CHECK(storage.serialized_state_bytes <= baseline_storage.serialized_state_bytes);
-  const auto& ordinary = baseline.stats().compression_trials;
-  const auto& trials = searched.stats().compression_trials;
-  REQUIRE_FALSE(ordinary.empty());
-  REQUIRE_FALSE(trials.empty());
-  const auto last_stage = planned.stages.size() - 1;
-  std::vector<unsigned> selected(planned.stages.size(), 0);
-  std::uint64_t smallest = std::numeric_limits<std::uint64_t>::max();
-  unsigned probes = 0;
-  std::size_t selected_final = trials.size();
-  for (std::size_t i = 0; i < trials.size(); ++i) {
-    const auto& trial = trials[i];
-    INFO("trial=" << i << " stage=" << trial.stage << " probe=" << trial.search_probe
-         << " feasible=" << trial.feasible << " selected=" << trial.accepted
-         << " bytes=" << trial.stored_bytes);
-    REQUIRE(trial.stage < selected.size());
-    if (trial.accepted) {
-      CHECK(trial.feasible);
-      ++selected[trial.stage];
-      CHECK(trial.certificate_lower >= options.fidelity_target);
-      CHECK(trial.certificate_upper <= 2.0 - options.fidelity_target);
-      if (trial.stage == last_stage) selected_final = i;
-    }
-    if (trial.search_probe != 0) {
-      CHECK(trial.stage == last_stage);
-      ++probes;
-    }
-    if (trial.stage == last_stage && trial.feasible)
-      smallest = std::min(smallest, trial.stored_bytes);
-    if (trial.stage < last_stage) {
-      REQUIRE(i < ordinary.size());
-      const auto& old = ordinary[i];
-      CHECK(trial.stage == old.stage);
-      CHECK(trial.attempt == old.attempt);
-      CHECK(trial.accepted == old.accepted);
-      CHECK(trial.factor == old.factor);
-      CHECK(trial.tau == old.tau);
-      CHECK(trial.stored_bytes == old.stored_bytes);
-      CHECK(trial.angle == old.angle);
-      CHECK(trial.log_norm == old.log_norm);
-    }
-  }
-  for (const auto count : selected) CHECK(count == 1);
-  REQUIRE(probes > 0);  // A no-op policy must not satisfy this regression.
-  CHECK(probes <= 2);
-  REQUIRE(selected_final < trials.size());
-  CHECK(storage.serialized_state_bytes == smallest);
-  CHECK(storage.serialized_state_bytes == trials[selected_final].stored_bytes);
-  // Which probe wins depends on the quantizer. The transaction regression
-  // injects rejected later probes to exercise retaining an earlier candidate.
-  CHECK(searched.stats().encode_round_error_bounds.size() == planned.stages.size() + 1);
-  CHECK(baseline.amplitudes(indices) == baseline_values);
-}
-
-TEST_CASE("an explicit window budget skips optional final fidelity probes",
-          "[integration][fidelity-search]") {
-  using namespace compqsim;
-  const auto circuit = workload(3);
-  Options options;
-  options.block_qubits = 12; options.group_qubits = 13;
-  options.window_host_budget_mb = 64;  // Ample for this 128 KiB state.
-  auto baseline = simulate(circuit, options);
-  options.fidelity_search = FidelitySearch::kFinalSearch;
-  auto searched = simulate(circuit, options);
-  const auto& original = baseline.stats().compression_trials;
-  const auto& trials = searched.stats().compression_trials;
-  REQUIRE(trials.size() == original.size());
-  for (std::size_t i = 0; i < trials.size(); ++i) {
-    CHECK(trials[i].search_probe == 0);
-    CHECK(trials[i].accepted == original[i].accepted);
-    CHECK(trials[i].factor == original[i].factor);
-    CHECK(trials[i].stored_bytes == original[i].stored_bytes);
-  }
-  CHECK(searched.storage_summary().serialized_state_bytes ==
-        baseline.storage_summary().serialized_state_bytes);
-  const auto reference = test::reference_statevector(circuit);
-  std::vector<std::uint64_t> indices(reference.size());
-  std::iota(indices.begin(), indices.end(), std::uint64_t{0});
-  const auto values = searched.amplitudes(indices);
-  CHECK(values == baseline.amplitudes(indices));
-  CHECK(quality(values, reference).h >= options.fidelity_target);
-}
-
-TEST_CASE("absolute H proposals reproduce direct ABS before feedback and preserve zero planes",
+TEST_CASE("single-stage H seed reproduces its direct ABS packet and preserves zero planes",
           "[integration][fidelity-absolute]") {
   using namespace compqsim;
   CircuitBuilder builder(12);
@@ -309,7 +206,9 @@ TEST_CASE("absolute H proposals reproduce direct ABS before feedback and preserv
   Options direct;
   direct.block_qubits = 12; direct.group_qubits = 12;
   direct.error_control = ErrorControl::kAbsolute;
-  direct.abs_error_bound = 1e-6;
+  const double seed = .99 * std::sin(.98 * std::asin(std::sqrt(.99 * (1.0 - direct.fidelity_target)))) /
+                      std::sqrt(2.0 * double(reference.size()));
+  direct.abs_error_bound = 1e-6 * ((1.5 * (seed / 1e-6)) / 1.5);
   REQUIRE(plan(circuit, direct).stages.size() == 1);
   auto absolute = simulate(circuit, direct);
   const auto absolute_values = absolute.amplitudes(indices);
@@ -321,18 +220,19 @@ TEST_CASE("absolute H proposals reproduce direct ABS before feedback and preserv
   controlled.error_control = ErrorControl::kFidelity;
   controlled.abs_error_bound = 0.0;
   controlled.fidelity_proposal = FidelityProposal::kAbsolute;
-  controlled.fidelity_abs_error_bound = direct.abs_error_bound;
+  controlled.fidelity_abs_error_bound = 1e-6;
   auto result = simulate(circuit, controlled);
   const auto& trials = result.stats().compression_trials;
   REQUIRE(trials.size() == 1);
   CHECK(trials.front().accepted);
   CHECK(trials.front().feasible);
   CHECK_FALSE(trials.front().exact);
+  CHECK(std::abs(trials.front().absolute_bound - seed) < 1e-18);
   CHECK(trials.front().absolute_bound == direct.abs_error_bound);
   CHECK(trials.front().native_planes > 0);
   CHECK(result.storage_summary().serialized_state_bytes == absolute_storage.serialized_state_bytes);
   const auto values = result.amplitudes(indices);
-  CHECK(values == absolute_values);  // Fails if RMS or the .99 margin scales this ABS proposal.
+  CHECK(values == absolute_values);  // Same physical ABS packet, independent of the seed scale.
   CHECK(quality(values, reference).h >= controlled.fidelity_target);
   for (const auto value : values) CHECK(value.imag() == 0.0);
 
@@ -394,10 +294,10 @@ TEST_CASE("absolute H proposals retain whole-stage feedback and cumulative fidel
   CHECK(result.storage_summary().serialized_state_bytes == trials.back().stored_bytes);
 }
 
-TEST_CASE("absolute H proposals retain rejection exact fallback and finite search boundaries",
+TEST_CASE("single-stage absolute H seed bounds oversized hints and retains exact target",
           "[integration][fidelity-absolute]") {
   using namespace compqsim;
-  SECTION("large bounds tighten six times and H target one starts exact") {
+  SECTION("oversized hints use the angular seed and H target one starts exact") {
     CircuitBuilder builder(12);
     for (unsigned q = 0; q < 12; ++q) builder.ry(.13 + .021 * q, q);
     const auto circuit = builder.cnot(0, 11).ry(.317, 3).build();
@@ -416,44 +316,22 @@ TEST_CASE("absolute H proposals retain rejection exact fallback and finite searc
       options.fidelity_target = target;
       auto result = simulate(circuit, options);
       const auto& trials = result.stats().compression_trials;
-      REQUIRE(trials.size() == (target == 1.0 ? 1 : 7));
-      for (std::size_t i = 0; i + 1 < trials.size(); ++i) {
-        CHECK_FALSE(trials[i].accepted);
-        CHECK_FALSE(trials[i].feasible);
-        CHECK_FALSE(trials[i].exact);
-        CHECK(trials[i].attempt == i);
-        CHECK(trials[i].native_planes > 0);
-        CHECK(trials[i + 1].absolute_bound < trials[i].absolute_bound);
+      REQUIRE(trials.size() == 1);
+      CHECK(trials.front().accepted);
+      CHECK(trials.front().feasible);
+      if (target == 1.0) {
+        CHECK(trials.front().exact);
+        CHECK(trials.front().absolute_bound == 0.0);
+        CHECK(result.amplitudes(indices) == exact_values);
+      } else {
+        const double seed = .99 * std::sin(.98 * std::asin(std::sqrt(.99 * (1.0 - target)))) /
+                            std::sqrt(2.0 * double(indices.size()));
+        CHECK_FALSE(trials.front().exact);
+        CHECK(std::abs(trials.front().absolute_bound - seed) < 1e-18);
+        CHECK(quality(result.amplitudes(indices), reference).h >= target);
       }
-      CHECK(trials.back().accepted);
-      CHECK(trials.back().feasible);
-      CHECK(trials.back().exact);
-      CHECK(trials.back().absolute_bound == 0.0);
-      CHECK(result.amplitudes(indices) == exact_values);
-      // The compression certificate excludes FP32 gate rounding, so H=1 is
-      // checked against the exact FP32 execution, not asserted against FP64.
-      if (target < 1.0) CHECK(quality(exact_values, reference).h >= target);
+      CHECK(exact_reference.amplitudes(indices) == exact_values);
     }
   }
-  SECTION("an overflowing optional ABS probe preserves its finite accepted candidate") {
-    const auto circuit = CircuitBuilder(4).h(0).ry(.31, 3).cnot(0, 3).build();
-    Options options;
-    options.block_qubits = 4; options.group_qubits = 4;
-    options.fidelity_proposal = FidelityProposal::kAbsolute;
-    options.fidelity_abs_error_bound = std::numeric_limits<double>::max();
-    auto baseline = simulate(circuit, options);
-    options.fidelity_search = FidelitySearch::kFinalSearch;
-    auto searched = simulate(circuit, options);
-    const auto& trials = searched.stats().compression_trials;
-    REQUIRE(trials.size() == 1);
-    CHECK(trials.front().accepted);
-    CHECK(trials.front().feasible);
-    CHECK(trials.front().search_probe == 0);
-    CHECK(std::isfinite(trials.front().absolute_bound));
-    CHECK(searched.storage_summary().serialized_state_bytes ==
-          baseline.storage_summary().serialized_state_bytes);
-    std::vector<std::uint64_t> indices(16);
-    std::iota(indices.begin(), indices.end(), std::uint64_t{0});
-    CHECK(searched.amplitudes(indices) == baseline.amplitudes(indices));
-  }
+
 }

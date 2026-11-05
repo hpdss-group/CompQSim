@@ -121,7 +121,7 @@ TEST_CASE("feedback prediction reserves an independent angular share for every r
   REQUIRE(controller.accepts(measured));
   controller.commit(measured);
   const double loss = .99 * (1.0 - target);
-  const double total_angle = std::acos(std::sqrt((1.0 - loss) / (1.0 + loss)));
+  const double total_angle = .98 * std::acos(std::sqrt((1.0 - loss) / (1.0 + loss)));
   const double tangent = std::tan((total_angle - controller.used_angle()) / 99.0);
   // Exact geometry of (1+s*(cos(a)-1), s*sin(a)), without using the
   // predictor's moments or numerical feasible-region search.
@@ -239,7 +239,7 @@ TEST_CASE("calibrated ABS reserves the terminal angle without spending future no
   const double a = controller.used_angle(), l = controller.used_log_norm();
   // v(s)=(1,s*error): alpha(s)=atan(s*error), norm(s)=1+(s*error)^2.
   // With no future positive-norm credit, the terminal angle has this closed root.
-  const double terminal_cap = std::acos(std::sqrt((1.0 - loss) * std::exp(-l)));
+  const double terminal_cap = .98 * std::acos(std::sqrt((1.0 - loss) * std::exp(-l)));
   const double root = std::tan((terminal_cap - a) / double(stages - 1)) / error;
   REQUIRE(root > 0.0);
   REQUIRE(root < 2.0);
@@ -249,7 +249,7 @@ TEST_CASE("calibrated ABS reserves the terminal angle without spending future no
   CHECK(calibrated < ordinary);
   const double alpha = std::atan(error * calibrated / previous.factor);
   const double reserved_lower = std::exp(l) *
-      std::pow(std::cos(a + double(stages - 1) * alpha), 2);
+      std::pow(std::cos((a + double(stages - 1) * alpha) / .98), 2);
   CHECK(reserved_lower >= 1.0 - loss - 1e-14);
   close(reserved_lower, 1.0 - loss, 2e-13);
   CHECK(controller.used_angle() == a);
@@ -288,36 +288,6 @@ TEST_CASE("calibrated ABS reserves cumulative terminal norm growth and loss",
     if (scale > 1.0) CHECK(terminal <= terminal_log + 1e-12);
     else CHECK(terminal >= terminal_log - 1e-12);
     CHECK(controller.predict_next_factor(measured, previous, true) > factor);
-  }
-}
-
-TEST_CASE("calibrated ABS permits fourfold growth only at a qualified final stage",
-          "[compression][prediction][calibrated]") {
-  const auto measured = orthogonal_step(.0001);
-  for (const std::size_t stages : {std::size_t{3}, std::size_t{4}}) {
-    CAPTURE(stages);
-    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, stages);
-    controller.commit(measured);
-    const auto previous = controller.proposal();
-    controller.commit(measured);
-    const double factor = controller.predict_next_factor(measured, previous, true, true);
-    CHECK(factor == (stages == 3 ? 4.0 : 2.0) * previous.factor);
-    CHECK(controller.predict_next_factor(measured, previous, true) == 2.0 * previous.factor);
-  }
-  SECTION("one accepted sample does not qualify even when the next stage is final") {
-    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 2);
-    const auto previous = controller.proposal();
-    controller.commit(measured);
-    CHECK(controller.predict_next_factor(measured, previous, true, true) == 2.0 * previous.factor);
-  }
-  SECTION("a preceding rejected attempt retains the twofold growth cap") {
-    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 3);
-    controller.commit(measured);
-    controller.reject(perturbation(0.0, 2.0));
-    const auto previous = controller.proposal();
-    REQUIRE(previous.attempt == 1);
-    controller.commit(measured);
-    CHECK(controller.predict_next_factor(measured, previous, true, true) == 2.0 * previous.factor);
   }
 }
 

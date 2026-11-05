@@ -21,7 +21,6 @@ TEST_CASE("options defaults are valid", "[options]") {
   REQUIRE(options.codec == "pfpl_raw");
   REQUIRE(options.error_control == compqsim::ErrorControl::kFidelity);
   REQUIRE(options.fidelity_target == 0.999);
-  REQUIRE(options.fidelity_search == compqsim::FidelitySearch::kBaseline);
   REQUIRE(options.fidelity_proposal == compqsim::FidelityProposal::kPlaneRms);
   REQUIRE(options.fidelity_layout == compqsim::FidelityLayout::kPlanar);
   REQUIRE(options.fidelity_predictor == compqsim::FidelityPredictor::kBaseline);
@@ -155,29 +154,6 @@ TEST_CASE("all lossy codecs expose independent ABS RMS and fidelity controls", "
   CHECK_THROWS_AS(impossible.validate(), std::invalid_argument);
 }
 
-TEST_CASE("fidelity search requires a known policy and lossy fidelity control", "[options][fidelity-search]") {
-  for (const auto policy : {compqsim::FidelitySearch::kGentle,
-                            compqsim::FidelitySearch::kFinalSearch,
-                            compqsim::FidelitySearch::kCombined}) {
-    Options options;
-    options.fidelity_search = policy;
-    CHECK_NOTHROW(options.validate());
-    Options raw = options;
-    raw.codec = "raw";
-    CHECK_THROWS_AS(raw.validate(), std::invalid_argument);
-    Options rms = options;
-    rms.error_control = compqsim::ErrorControl::kRms;
-    CHECK_THROWS_AS(rms.validate(), std::invalid_argument);
-    Options absolute = options;
-    absolute.error_control = compqsim::ErrorControl::kAbsolute;
-    absolute.abs_error_bound = 1e-6;
-    CHECK_THROWS_AS(absolute.validate(), std::invalid_argument);
-  }
-  Options unknown;
-  unknown.fidelity_search = static_cast<compqsim::FidelitySearch>(99);
-  CHECK_THROWS_AS(unknown.validate(), std::invalid_argument);
-}
-
 TEST_CASE("absolute fidelity proposals require a separate finite positive bound and H control",
           "[options][fidelity-absolute]") {
   Options absolute;
@@ -252,27 +228,6 @@ TEST_CASE("interleaved fidelity layout requires a lossy H configuration", "[opti
   CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
 }
 
-TEST_CASE("fidelity feedback accepts both proposals and rejects incompatible controls", "[options][fidelity-prediction]") {
-  Options options;
-  options.fidelity_predictor = compqsim::FidelityPredictor::kFeedback;
-  CHECK_NOTHROW(options.validate());
-  options.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
-  options.fidelity_abs_error_bound = 1e-6;
-  CHECK_NOTHROW(options.validate());
-  options = Options{};
-  options.fidelity_predictor = static_cast<compqsim::FidelityPredictor>(99);
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.fidelity_predictor = compqsim::FidelityPredictor::kFeedback;
-  options.codec = "raw";
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.codec = "pfpl_raw";
-  options.error_control = compqsim::ErrorControl::kRms;
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.error_control = compqsim::ErrorControl::kAbsolute;
-  options.abs_error_bound = 1e-6;
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-}
-
 TEST_CASE("calibrated prediction requires a lossy H codec with ABS proposals", "[options][fidelity-prediction]") {
   Options options;
   options.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
@@ -287,42 +242,27 @@ TEST_CASE("calibrated prediction requires a lossy H codec with ABS proposals", "
   CHECK_THROWS_AS(options.validate(), std::invalid_argument);
 }
 
-TEST_CASE("subtractive dither is opt in and restricted to PFPLraw interleaved H", "[options][dither]") {
-  compqsim::Options options;
-  REQUIRE_FALSE(options.pfpl_dither);
-  REQUIRE_FALSE(options.pfpl_dither_preserve_zero);
-  options.pfpl_dither_preserve_zero = true;
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.pfpl_dither = true;
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+
+
+TEST_CASE("fidelity strategies reject unknown and incompatible modes", "[options][fidelity-strategy]") {
+  Options options;
+  CHECK(options.fidelity_strategy == compqsim::FidelityStrategy::kTriangle);
+  options.fidelity_strategy = compqsim::FidelityStrategy::kRss;
   CHECK_NOTHROW(options.validate());
-  for (const auto* codec : {"pfpl", "pfpl_xor", "pcodec", "hipsz", "raw"}) {
-    auto incompatible = options;
-    incompatible.codec = codec;
-    CHECK_THROWS_AS(incompatible.validate(), std::invalid_argument);
-  }
   options.error_control = compqsim::ErrorControl::kRms;
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+  options.error_control = compqsim::ErrorControl::kFidelity;
+  options.codec = "raw";
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+  options.codec = "pfpl_raw";
+  options.fidelity_strategy = static_cast<compqsim::FidelityStrategy>(99);
   CHECK_THROWS_AS(options.validate(), std::invalid_argument);
 }
 
-TEST_CASE("zero ratio selection is opt in with a finite fraction", "[options][dither-ratio]") {
-  compqsim::Options options;
-  REQUIRE(options.pfpl_dither_zero_threshold == -1.0);
-  options.pfpl_dither_zero_threshold = .01;
+TEST_CASE("fidelity predictor rejects retired and unknown selectors", "[options][fidelity-prediction]") {
+  Options options;
+  options.fidelity_predictor = static_cast<compqsim::FidelityPredictor>(1);
   CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.pfpl_dither = true;
-  options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
-  for (double threshold : {-1.0, 0.0, .01, .1, 1.0}) {
-    options.pfpl_dither_zero_threshold = threshold;
-    CHECK_NOTHROW(options.validate());
-  }
-  for (double threshold : {-2.0, -.1, 1.01, std::numeric_limits<double>::infinity(),
-                            std::numeric_limits<double>::quiet_NaN()}) {
-    options.pfpl_dither_zero_threshold = threshold;
-    CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  }
-  options.pfpl_dither_zero_threshold = .1;
-  options.pfpl_dither_preserve_zero = true;
+  options.fidelity_predictor = static_cast<compqsim::FidelityPredictor>(99);
   CHECK_THROWS_AS(options.validate(), std::invalid_argument);
 }

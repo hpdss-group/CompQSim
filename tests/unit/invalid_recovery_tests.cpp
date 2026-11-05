@@ -108,29 +108,6 @@ TEST_CASE("historical ABS cannot certify new input and valid overshoot retains 9
   CHECK(controller.used_angle() == 0);
 }
 
-TEST_CASE("unresolved directional response probes without limiting reliable response", "[invalid_recovery]") {
-  const auto tiny = ec::make_compensated_response(measured(1e-10, .97), 2);
-  const auto normal = ec::make_compensated_response(measured(.001, .97), 2);
-  REQUIRE(tiny.valid);
-  REQUIRE(normal.valid);
-  CHECK(ec::unresolved_directional_response(tiny));
-  CHECK_FALSE(ec::unresolved_directional_response(normal));
-  CHECK(ec::low_response_probe_factor(1.5) == 3.0);
-  CHECK(ec::unresolved_raw_response(measured(0)));
-  CHECK_FALSE(ec::unresolved_raw_response(measured(.001)));
-  // A finite but tiny response formerly fed an arbitrarily large inverse.
-  CHECK(std::sin(.03) / std::sqrt(tiny.energy) > 530000);
-  ec::DynamicLambda model(0, true, true, true);
-  model.propose(1.5, 100, .01, .001);
-  const double confidence = model.lambda;
-  const auto invalid = model.invalidate_response();
-  CHECK_FALSE(model.model);
-  CHECK(model.a == 0);
-  CHECK(model.lambda == confidence);
-  CHECK(invalid.reason == 4);
-  CHECK_FALSE(invalid.model_valid);
-}
-
 TEST_CASE("unrepresentable smaller ABS requests exact without a ledger debit", "[invalid_recovery]") {
   ec::InvalidCandidateRecovery recovery;
   const auto next = recovery.recover(std::numeric_limits<float>::min(), 0x1p-26);

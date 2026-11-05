@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "compression/dynamic_lambda.hpp"
 #include "compression/error_control.hpp"
@@ -29,22 +30,16 @@ ec::StageQuality interval(ec::StageQuality quality, double lower_pad, double upp
   return quality;
 }
 
-double angle_after(double used, double local, unsigned repetitions = 1) {
-#if COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
-  return std::hypot(used, std::sqrt(double(repetitions)) * local);
-#else
-  return used + repetitions * local;
-#endif
-}
-
 bool close(double actual, double expected, double tolerance = 2e-14) {
   return std::abs(actual - expected) <= tolerance;
 }
 }  // namespace
 
 TEST_CASE("stage norm endpoints can reject a candidate whose center passes",
-          "[research][stage_norm]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2);
+          "[compression][stage_norm]") {
+  const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
+                                 compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2, strategy);
   const auto center = rotation(0.0);
   REQUIRE(controller.accepts(center));
   // First-stage allowance is .000495. Either endpoint independently fails.
@@ -56,8 +51,10 @@ TEST_CASE("stage norm endpoints can reject a candidate whose center passes",
 }
 
 TEST_CASE("opposite norm centers cancel while uncertainty widths accumulate",
-          "[research][stage_norm]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 3);
+          "[compression][stage_norm]") {
+  const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
+                                 compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 3, strategy);
   const auto first = interval(rotation(.001, .0001), .00002, .00003);
   const auto second = interval(rotation(.001, -.0001), .00004, .00005);
   REQUIRE(controller.accepts(first));
@@ -75,8 +72,10 @@ TEST_CASE("opposite norm centers cancel while uncertainty widths accumulate",
 }
 
 TEST_CASE("earlier gain uncertainty is included in a later stage acceptance",
-          "[research][stage_norm]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2);
+          "[compression][stage_norm]") {
+  const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
+                                 compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2, strategy);
   const auto first = interval(rotation(0.0), .0004, .0004);
   REQUIRE(controller.accepts(first));
   controller.commit(first);
@@ -84,7 +83,7 @@ TEST_CASE("earlier gain uncertainty is included in a later stage acceptance",
   const auto second = interval(rotation(0.0), .0007, .0007);
   // The new uncertainty alone fits the final .00099 allowance; its sum with
   // the already committed .0004 does not. Resetting the ledger would accept it.
-  ec::ErrorController fresh(ec::ControlMode::kFidelityModel, 1e-3, .999, 1);
+  ec::ErrorController fresh(ec::ControlMode::kFidelityModel, 1e-3, .999, 1, strategy);
   REQUIRE(fresh.accepts(second));
   CHECK_FALSE(controller.accepts(second));
   CHECK_THROWS_AS(controller.commit(second), std::invalid_argument);
@@ -93,9 +92,11 @@ TEST_CASE("earlier gain uncertainty is included in a later stage acceptance",
 }
 
 TEST_CASE("rejections and exact fallback preserve cumulative gain uncertainty",
-          "[research][stage_norm]") {
+          "[compression][stage_norm]") {
+  const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
+                                 compqsim::FidelityStrategy::kRss);
   ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2,
-                                 false, true);
+                                 strategy);
   const auto first = interval(rotation(.001), .00002, .00003);
   REQUIRE(controller.accepts(first));
   controller.commit(first);
@@ -122,8 +123,10 @@ TEST_CASE("rejections and exact fallback preserve cumulative gain uncertainty",
 }
 
 TEST_CASE("active norm intervals must be finite and enclose their center",
-          "[research][stage_norm]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 1);
+          "[compression][stage_norm]") {
+  const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
+                                 compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 1, strategy);
   auto candidate = interval(rotation(0.0), 1e-7, 1e-7);
   REQUIRE(controller.accepts(candidate));
   SECTION("lower exceeds center") { candidate.log_norm_lower = candidate.log_norm + 1e-8; }
@@ -135,76 +138,9 @@ TEST_CASE("active norm intervals must be finite and enclose their center",
   CHECK(controller.completed_stages() == 0);
 }
 
-TEST_CASE("normalized proposal uses the unit norm angular allowance",
-          "[research][stage_norm]") {
-  constexpr double loss = .99 * (1.0 - .999);
-  const double cap = std::acos(std::sqrt(1.0 - loss));
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 4,
-                                 false, true);
-#if COMPQSIM_RESEARCH_FIDELITY_SQUARE_SUM
-  const double share = cap / 2;
-#else
-  const double share = cap / 4;
-#endif
-  CHECK(close(controller.proposal().tau, std::sin(share)));
-  // A unit-norm candidate beyond this cap cannot borrow positive norm drift.
-  ec::ErrorController one(ec::ControlMode::kFidelityModel, 1e-3, .999, 1,
-                          false, true);
-  CHECK(one.accepts(rotation(.999 * cap)));
-  CHECK_FALSE(one.accepts(rotation(1.001 * cap)));
-}
-
-TEST_CASE("normalized forecast respects remaining angular budget and is read only",
-          "[research][stage_norm]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 4,
-                                 false, true);
-  const auto quality = interval(rotation(.002), 1e-7, 1e-7);
-  const auto accepted = controller.proposal();
-  REQUIRE(controller.accepts(quality));
-  controller.commit(quality);
-  const auto next = controller.proposal();
-  const double old_angle = controller.used_angle();
-  const double old_lower = controller.used_log_norm_lower(), old_upper = controller.used_log_norm_upper();
-  const double predicted = controller.predict_next_factor(quality, accepted, true, true);
-  REQUIRE(std::isfinite(predicted));
-  REQUIRE(predicted > accepted.factor);
-  const double scaled_sine = (predicted / accepted.factor) * std::sin(quality.alpha);
-  REQUIRE(scaled_sine < 1);
-  const double predicted_angle = std::asin(scaled_sine);
-  const double next_angle = angle_after(old_angle, predicted_angle);
-  const double terminal_angle = angle_after(old_angle, predicted_angle, 3);
-  CHECK(old_lower + 2 * std::log(std::cos(next_angle)) >= std::log1p(-next.delta) - 1e-12);
-  CHECK(old_lower + 2 * std::log(std::cos(terminal_angle)) >= std::log1p(-.99 * (1-.999)) - 1e-12);
-  CHECK(controller.used_angle() == old_angle);
-  CHECK(controller.used_log_norm_lower() == old_lower);
-  CHECK(controller.used_log_norm_upper() == old_upper);
-  CHECK(controller.completed_stages() == 1);
-}
-
-TEST_CASE("normalized forecast uses direction rather than global phase L2 distance",
-          "[research][stage_norm]") {
-  ec::ErrorController real(ec::ControlMode::kFidelityModel, 1e-3, .999, 4, false, true);
-  ec::ErrorController imaginary(ec::ControlMode::kFidelityModel, 1e-3, .999, 4, false, true);
-  const auto qr = rotation(.002), qi = rotation(.002, 0.0, true);
-  REQUIRE(qi.relative_l2 > 1);
-  REQUIRE(qr.relative_l2 < .003);
-  REQUIRE(close(qr.alpha, qi.alpha));
-  const auto ar = real.proposal(), ai = imaginary.proposal();
-  real.commit(qr);
-  imaginary.commit(qi);
-  const double pr = real.predict_next_factor(qr, ar, true, true);
-  const double pi = imaginary.predict_next_factor(qi, ai, true, true);
-  CHECK(std::abs(pr / pi - 1) < 1e-10);
-  ec::ErrorController zero(ec::ControlMode::kFidelityModel, 1e-3, .999, 4, false, true);
-  const auto qzero = rotation(0.0, 0.0, true);
-  const auto azero = zero.proposal();
-  zero.commit(qzero);
-  CHECK(zero.predict_next_factor(qzero, azero, true, true) == azero.factor);
-}
-
 TEST_CASE("projective lambda does not invent a norm penalty during growth",
-          "[research][stage_norm]") {
-  ec::DynamicLambda dynamic(0.0, true, true, true);
+          "[compression][stage_norm]") {
+  ec::DynamicLambda dynamic;
   dynamic.projective_response = true;
   constexpr double current = 2, budget = 8, energy = 1e-6;
   const double proposed = dynamic.propose(current, budget, energy, 0.0);

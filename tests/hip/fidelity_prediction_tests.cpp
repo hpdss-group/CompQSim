@@ -54,7 +54,7 @@ void check_ledger_and_work(const SimulationResult& result, const ExecutionPlan& 
   std::size_t stage = 0;
   unsigned attempt = 0;
   std::uint64_t calls = 0, groups = 0;
-  double angle = 0.0, norm = 0.0;
+  double angle = 0.0, lower_norm = 0.0, upper_norm = 0.0;
   for (const auto& trial : stats.compression_trials) {
     CAPTURE(trial.stage, trial.attempt);
     REQUIRE(trial.stage < plan.stages.size());
@@ -68,18 +68,19 @@ void check_ledger_and_work(const SimulationResult& result, const ExecutionPlan& 
     if (trial.accepted) {
       REQUIRE(trial.feasible);
       angle += trial.angle;
-      norm += trial.log_norm;
+      lower_norm += trial.norm_gain_active ? trial.norm_gain_log_norm_lower : trial.log_norm;
+      upper_norm += trial.norm_gain_active ? trial.norm_gain_log_norm_upper : trial.log_norm;
       ++stage;
       attempt = 0;
       const double delta = .99 * (1.0 - h_target) * double(stage) / double(plan.stages.size());
-      CHECK(std::exp(norm) * std::pow(std::cos(angle), 2) >= 1.0 - delta);
-      CHECK(std::exp(norm) <= 1.0 + delta);
+      CHECK(std::exp(lower_norm) * std::pow(std::cos(angle / .98), 2) >= 1.0 - delta);
+      CHECK(std::exp(upper_norm) <= 1.0 + delta);
     } else {
       CHECK_FALSE(trial.feasible);
       ++attempt;
     }
-    CHECK(std::abs(trial.certificate_lower - std::exp(norm) * std::pow(std::cos(angle), 2)) < 1e-14);
-    CHECK(std::abs(trial.certificate_upper - std::exp(norm)) < 1e-14);
+    CHECK(std::abs(trial.certificate_lower - std::exp(lower_norm) * std::pow(std::cos(angle / .98), 2)) < 1e-14);
+    CHECK(std::abs(trial.certificate_upper - std::exp(upper_norm)) < 1e-14);
   }
   CHECK(stage == plan.stages.size());
   CHECK(calls == stats.native_compress_calls);  // Exact init contributes no native calls.
@@ -90,7 +91,7 @@ void check_ledger_and_work(const SimulationResult& result, const ExecutionPlan& 
 }
 }  // namespace
 
-TEST_CASE("feedback predicts only next first H proposal and preserves actual multistage acceptance",
+TEST_CASE("calibrated ABS predicts only the next first H proposal and preserves multistage acceptance",
           "[integration][fidelity-prediction]") {
   using namespace compqsim;
   const auto circuit = workload();
@@ -110,11 +111,11 @@ TEST_CASE("feedback predicts only next first H proposal and preserves actual mul
       REQUIRE(planned.stages.size() > 2);
       auto baseline = simulate(circuit, options);
       check_ledger_and_work(baseline, planned, options.fidelity_target);
-      const std::vector<FidelityPredictor> predictors =
-          proposal == FidelityProposal::kAbsolute
-              ? std::vector<FidelityPredictor>{FidelityPredictor::kFeedback, FidelityPredictor::kCalibrated}
-              : std::vector<FidelityPredictor>{FidelityPredictor::kFeedback};
-      for (const auto predictor : predictors) {
+      CHECK(check_h(baseline.amplitudes(all), reference) >= options.fidelity_target);
+      // Bare plane-RMS remains covered above. The retained dynamic forecast is
+      // calibrated ABS; the old RMS/feedback proposal experiments are retired.
+      if (proposal != FidelityProposal::kAbsolute) continue;
+      for (const auto predictor : {FidelityPredictor::kCalibrated}) {
         options.fidelity_predictor = predictor;
         CAPTURE(predictor);
         auto predicted = simulate(circuit, options);
@@ -148,7 +149,7 @@ TEST_CASE("feedback predicts only next first H proposal and preserves actual mul
   }
 }
 
-TEST_CASE("feedback preserves six retries and exact fallback without extra GPU candidates",
+TEST_CASE("calibrated ABS preserves six retries and exact fallback without extra GPU candidates",
           "[integration][fidelity-prediction][boundary]") {
   using namespace compqsim;
   const auto circuit = workload();
@@ -169,7 +170,7 @@ TEST_CASE("feedback preserves six retries and exact fallback without extra GPU c
     options.fidelity_target = target;
     const auto planned = plan(circuit, options);
     auto baseline = simulate(circuit, options);
-    for (const auto predictor : {FidelityPredictor::kFeedback, FidelityPredictor::kCalibrated}) {
+    for (const auto predictor : {FidelityPredictor::kCalibrated}) {
       options.fidelity_predictor = predictor;
       CAPTURE(predictor);
       auto predicted = simulate(circuit, options);

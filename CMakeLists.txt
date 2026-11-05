@@ -657,9 +657,15 @@ if(COMPQSIM_WITH_TESTS)
       target_link_libraries(compqsim_compression_tests PRIVATE compqsim_hip compqsim_dist Catch2::Catch2 compqsim_build_config)
       target_include_directories(compqsim_compression_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       foreach(np 1 2 4)
+        # The three direct gain fixtures require a singleton session and run
+        # in np1; the distributed matrix retains all other codec/gain tests.
+        set(_compression_matrix_filter)
+        if(np GREATER 1)
+          set(_compression_matrix_filter "~[stage-norm]")
+        endif()
         add_test(NAME compression_matrix_np${np}
           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
-                  $<TARGET_FILE:compqsim_compression_tests>)
+                  $<TARGET_FILE:compqsim_compression_tests> ${_compression_matrix_filter})
         set_tests_properties(compression_matrix_np${np} PROPERTIES LABELS "extended;hip;mpi;compression" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 600)
       endforeach()
       add_test(NAME compression_boundaries_np4

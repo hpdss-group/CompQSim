@@ -71,13 +71,9 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
     Options tighter = fidelity;
     tighter.fidelity_target = 0.9999;
     CHECK(fingerprint_of(circuit, tighter) != h);
-    for (const auto policy : {compqsim::FidelitySearch::kGentle,
-                              compqsim::FidelitySearch::kFinalSearch,
-                              compqsim::FidelitySearch::kCombined}) {
-      Options searched = fidelity;
-      searched.fidelity_search = policy;
-      CHECK(fingerprint_of(circuit, searched) != h);
-    }
+    Options rss = fidelity;
+    rss.fidelity_strategy = compqsim::FidelityStrategy::kRss;
+    CHECK(fingerprint_of(circuit, rss) != h);
     Options absolute = fidelity;
     absolute.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
     absolute.fidelity_abs_error_bound = 1e-6;
@@ -88,13 +84,8 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
     Options interleaved = fidelity;
     interleaved.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
     CHECK(fingerprint_of(circuit, interleaved) != h);
-    Options predictive = fidelity;
-    predictive.fidelity_predictor = compqsim::FidelityPredictor::kFeedback;
-    CHECK(fingerprint_of(circuit, predictive) != h);
     Options calibrated = absolute;
     calibrated.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
-    CHECK(fingerprint_of(circuit, calibrated) != fingerprint_of(circuit, absolute));
-    absolute.fidelity_predictor = compqsim::FidelityPredictor::kFeedback;
     CHECK(fingerprint_of(circuit, calibrated) != fingerprint_of(circuit, absolute));
     Options rms = fidelity;
     rms.error_control = compqsim::ErrorControl::kRms;
@@ -140,28 +131,4 @@ TEST_CASE("plan fingerprint distinguishes hipSZ ABS layouts", "[plan][digest][hi
   const auto interleaved = fingerprint_of(circuit, options);
   options.hipsz_layout = compqsim::HipSZLayout::kPlanar;
   CHECK(fingerprint_of(circuit, options) != interleaved);
-}
-
-TEST_CASE("dither fingerprint includes seed only when experiment is enabled", "[plan][digest][dither]") {
-  const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).build();
-  Options options;
-  options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
-  const auto base = fingerprint_of(circuit, options);
-  options.pfpl_dither_seed = UINT64_MAX;
-  CHECK(fingerprint_of(circuit, options) == base);
-  options.pfpl_dither = true;
-  const auto enabled = fingerprint_of(circuit, options);
-  CHECK(enabled != base);
-  options.pfpl_dither_preserve_zero = true;
-  CHECK(fingerprint_of(circuit, options) != enabled);
-  options.pfpl_dither_preserve_zero = false;
-  options.pfpl_dither_zero_threshold = .01;
-  const auto ratio = fingerprint_of(circuit, options);
-  CHECK(ratio != enabled);
-  options.pfpl_dither_zero_threshold = .1;
-  CHECK(fingerprint_of(circuit, options) != ratio);
-  options.pfpl_dither_zero_threshold = -1.0;
-  CHECK(fingerprint_of(circuit, options) == enabled);
-  --options.pfpl_dither_seed;
-  CHECK(fingerprint_of(circuit, options) != enabled);
 }

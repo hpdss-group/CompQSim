@@ -123,3 +123,27 @@ TEST_CASE("linear raw H interval is rechecked for the actual rounded terminal ga
   // Conditional compression geometry, not a proof about FP32 gate arithmetic
   // or the conservativeness of all GPU quality reductions.
 }
+TEST_CASE("single-stage ABS seed follows the selected H budget and amplitude count",
+          "[compression][control][initial_seed]") {
+  for (auto strategy : {compqsim::FidelityStrategy::kTriangle,compqsim::FidelityStrategy::kRss}) {
+    for (std::uint64_t amplitudes : {std::uint64_t{16},std::uint64_t{1}<<20,std::uint64_t{1}<<28}) {
+      ec::ErrorController c(ec::ControlMode::kFidelityModel,.001,.999,1,strategy);
+      const double cap=.98*std::asin(std::sqrt(.99*(1-.999)));
+      const double expected=.99*std::sin(cap)/std::sqrt(2.*double(amplitudes));
+      CHECK(c.initial_budget_abs_seed(amplitudes)==Catch::Approx(expected).epsilon(1e-14));
+      CHECK(c.initial_budget_abs_seed(0)==0);
+      CHECK(c.used_angle()==0);
+      CHECK(c.completed_stages()==0);
+      c.reject(quality(rotation(0),rotation(.1)));
+      CHECK(c.initial_budget_abs_seed(amplitudes)==0);
+    }
+  }
+  for(auto mode:{ec::ControlMode::kExact,ec::ControlMode::kRms}) {
+    ec::ErrorController c(mode,.001,.999,1);
+    CHECK(c.initial_budget_abs_seed(16)==0);
+  }
+  ec::ErrorController no_loss(ec::ControlMode::kFidelityModel,.001,1,1);
+  ec::ErrorController empty(ec::ControlMode::kFidelityModel,.001,.999,0);
+  CHECK(no_loss.initial_budget_abs_seed(16)==0);
+  CHECK(empty.initial_budget_abs_seed(16)==0);
+}

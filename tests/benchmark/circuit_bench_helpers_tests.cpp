@@ -280,55 +280,91 @@ TEST_CASE("stage compression average is equal-weight harmonic over completed sta
   CHECK_FALSE(std::isfinite(stage_compression_ratio_mean(stats)));
 }
 
-TEST_CASE("benchmark parses explicit subtractive dither and full uint64 seeds", "[benchmark][dither]") {
-  compqsim_bench::Args args;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
-                     "--pfpl-dither", "subtractive", "--pfpl-dither-seed", "18446744073709551615"}, args));
-  CHECK(args.pfpl_dither);
-  CHECK(args.pfpl_dither_seed == UINT64_MAX);
-  CHECK_FALSE(args.pfpl_dither_preserve_zero);
-  compqsim_bench::Args zero;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
-                     "--pfpl-dither", "subtractive-zero"}, zero));
-  CHECK(zero.pfpl_dither);
-  CHECK(zero.pfpl_dither_preserve_zero);
-  compqsim_bench::Args disabled;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
-                     "--pfpl-dither", "subtractive-zero", "--pfpl-dither", "off"}, disabled));
-  CHECK_FALSE(disabled.pfpl_dither);
-  CHECK_FALSE(disabled.pfpl_dither_preserve_zero);
-  for (const auto* invalid : {"-1", "18446744073709551616", "2x", "+3", ""}) {
-    compqsim_bench::Args bad;
-    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--pfpl-dither-seed", invalid}, bad));
+TEST_CASE("benchmark fixed profiles select strategy layout and shared ABS budget", "[benchmark][profiles]") {
+  using namespace compqsim;
+  for (const auto* name : {"triangle-aos", "triangle-soa", "rss-aos", "rss-soa"}) {
+    compqsim_bench::Args args;
+    REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-profile", name}, args));
+    const std::string profile = name;
+    CHECK(args.fidelity_profile == profile);
+    CHECK(args.fidelity_strategy == (profile.rfind("rss-", 0) == 0
+        ? FidelityStrategy::kRss : FidelityStrategy::kTriangle));
+    CHECK(args.fidelity_layout == (profile.substr(profile.size() - 3) == "aos"
+        ? FidelityLayout::kInterleaved : FidelityLayout::kPlanar));
+    CHECK(args.fidelity_proposal == FidelityProposal::kAbsolute);
+    CHECK(args.fidelity_predictor == FidelityPredictor::kCalibrated);
+    REQUIRE(args.abs_budget.has_value());
+    CHECK(*args.abs_budget == .001);
+    CHECK(args.fidelity_target == 1.0 - *args.abs_budget);
+    CHECK(args.h_min == args.fidelity_target);
   }
-  compqsim_bench::Args bad;
-  CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--pfpl-dither", "subtractive"}, bad));
+  compqsim_bench::Args unknown;
+  CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-profile", "unknown"}, unknown));
+  for (const auto& extra : std::vector<std::vector<std::string>>{
+           {"--fidelity-profile", "unknown"}, {"--codec", "raw"},
+           {"--error-control", "rms"}, {"--fidelity-layout", "planar"},
+           {"--fidelity-target", ".99"}, {"--fidelity-proposal", "rms"},
+           {"--abs-error-bound", ".001"}, {"--fidelity-profile", "rss-soa"}}) {
+    std::vector<std::string> argv{"bench", "--qasm", "c.qasm",
+                                  "--fidelity-profile", "triangle-soa"};
+    argv.insert(argv.end(), extra.begin(), extra.end());
+    compqsim_bench::Args bad;
+    CHECK_FALSE(arguments(argv, bad));
+  }
 }
 
-TEST_CASE("benchmark parses zero-ratio threshold and exposes native-only choices", "[benchmark][dither-ratio]") {
-  for (const auto* threshold : {"-1", "0", "0.01", "0.1", "1"}) {
-    compqsim_bench::Args args;
-    CHECK(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
-        "--pfpl-dither", "subtractive", "--pfpl-dither-zero-threshold", threshold}, args));
-    CHECK(args.pfpl_dither_zero_threshold == std::strtod(threshold, nullptr));
+TEST_CASE("shared ABS budget retains the accepted H mapping and rejects ambiguity", "[benchmark][abs-budget]") {
+  compqsim_bench::Args defaults;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm"}, defaults));
+  REQUIRE(defaults.abs_budget.has_value());
+  CHECK(*defaults.abs_budget == .001);
+  CHECK(defaults.fidelity_target == .999);
+  CHECK(defaults.h_min == .999);
+  compqsim_bench::Args selected;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-profile", "rss-soa",
+                     "--abs-budget", ".002"}, selected));
+  CHECK(selected.fidelity_target == .998);
+  CHECK(selected.h_min == .998);
+  compqsim_bench::Args native;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--codec", "hipsz",
+                     "--error-control", "abs", "--abs-budget", ".001"}, native));
+  CHECK(native.abs_budget == .001);
+  CHECK(native.error_control == compqsim::ErrorControl::kAbsolute);
+  for (const auto* budget : {"0", "1", "-.001", "nan", "inf", ".001x", "1e-20"}) {
+    compqsim_bench::Args bad;
+    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", budget}, bad));
   }
-  for (const auto* threshold : {"-2", "-0.1", "1.01", "nan", "inf", "0.1x", ""}) {
-    compqsim_bench::Args args;
-    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
-        "--pfpl-dither", "subtractive", "--pfpl-dither-zero-threshold", threshold}, args));
+  for (const auto& extra : std::vector<std::vector<std::string>>{
+           {"--fidelity-target", ".999"}, {"--h-min", ".999"},
+           {"--rms-tolerance", ".001"}, {"--abs-error-bound", ".001"},
+           {"--error-control", "rms"}, {"--codec", "raw"},
+           {"--abs-budget", ".001"}}) {
+    std::vector<std::string> argv{"bench", "--qasm", "c.qasm", "--abs-budget", ".001"};
+    argv.insert(argv.end(), extra.begin(), extra.end());
+    compqsim_bench::Args bad;
+    CHECK_FALSE(arguments(argv, bad));
   }
-  compqsim_bench::Args fixed;
-  CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-layout", "interleaved",
-      "--pfpl-dither", "subtractive-zero", "--pfpl-dither-zero-threshold", "0.1"}, fixed));
-  compqsim::DitherChoiceStats stats;
-  stats.ptd1_calls = 2; stats.ptd2_calls = 3;
-  stats.scalar_count = 1000; stats.zero_count = 201; stats.negative_zero_count = 1;
-  stats.zero_ratio_histogram = {1, 1, 0, 2, 1};
-  const auto json = compqsim_bench::json_section([&](compqsim_bench::JsonFields& f) {
-    compqsim_bench::dither_choice_fields(f, stats);
-  });
-  CHECK(json.find("\"dither_ptd1_calls\":2") != std::string::npos);
-  CHECK(json.find("\"dither_ptd2_calls\":3") != std::string::npos);
-  CHECK(json.find("\"dither_native_negative_zero_count\":1") != std::string::npos);
-  CHECK(json.find("\"dither_zero_ratio_histogram\":[1,1,0,2,1]") != std::string::npos);
+  compqsim_bench::Args rms;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--error-control", "rms",
+                     "--rms-tolerance", ".001"}, rms));
+  CHECK_FALSE(rms.abs_budget.has_value());
+  compqsim_bench::Args legacy;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-proposal", "abs",
+                     "--fidelity-abs-bound", "1e-7", "--fidelity-predictor", "calibrated"}, legacy));
+  CHECK_FALSE(legacy.abs_budget.has_value());
+  CHECK(legacy.fidelity_abs_error_bound == 1e-7);
+}
+
+TEST_CASE("retired experimental CLI options fail explicitly", "[benchmark][options]") {
+  for (const auto* flag : {"--pfpl-dither", "--pfpl-dither-seed",
+                          "--pfpl-dither-zero-threshold", "--fidelity-gate-budget",
+                          "--fidelity-plane-tolerances", "--fidelity-rms-calibration", "--fidelity-search"}) {
+    compqsim_bench::Args args;
+    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", flag, "0"}, args));
+  }
+}
+
+TEST_CASE("retired feedback predictor fails explicitly", "[benchmark][options]") {
+  compqsim_bench::Args args;
+  CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-predictor", "feedback"}, args));
 }

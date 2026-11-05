@@ -85,14 +85,14 @@ TEST_CASE("unsupported ABS predictions cannot select a response path",
 
 TEST_CASE("projective lambda response never invents radial drift on extrapolation",
           "[research][compensated_response]") {
-  ec::DynamicLambda raw(0, true, true, false), corrected(0, true, true, false);
+  ec::DynamicLambda raw, corrected;
   corrected.projective_response = true;
   raw.lambda = corrected.lambda = 1;
   constexpr double energy = 1e-5;
   REQUIRE(raw.propose(1, 3, energy, 0) == 3);
   REQUIRE(corrected.propose(1, 3, energy, 0) == 3);
-  const auto projected = corrected.observe(3, 9 * energy, 0, true, .001, .001);
-  const auto radial = raw.observe(3, 9 * energy, 0, true, .001, .001);
+  const auto projected = corrected.observe(3, 9 * energy, 0, true, .001, .001, true);
+  const auto radial = raw.observe(3, 9 * energy, 0, true, .001, .001, true);
   REQUIRE(projected.model_valid);
   REQUIRE(radial.model_valid);
   CHECK(projected.predicted_log_norm == 0);
@@ -104,12 +104,12 @@ TEST_CASE("projective lambda response never invents radial drift on extrapolatio
 
 TEST_CASE("independent lambda banks preserve signed raw observations",
           "[research][compensated_response]") {
-  ec::DynamicLambda raw(0, true, true, false), corrected(0, true, true, false);
+  ec::DynamicLambda raw, corrected;
   corrected.projective_response = true;
   raw.propose(1, 2, 1e-4, -.001);
   corrected.propose(1, 2, 2e-5, 0);
-  const auto c = corrected.observe(1, 2e-5, 0, true, .002, .002);
-  const auto r = raw.observe(1, 1e-4, -.001, true, .002, .002);
+  const auto c = corrected.observe(1, 2e-5, 0, true, .002, .002, true);
+  const auto r = raw.observe(1, 1e-4, -.001, true, .002, .002, true);
   REQUIRE(c.model_valid);
   REQUIRE(r.model_valid);
   CHECK(c.predicted_log_norm == 0);
@@ -120,10 +120,9 @@ TEST_CASE("independent lambda banks preserve signed raw observations",
 
 TEST_CASE("exact fallback clears stale response while preserving learned confidence",
           "[research][compensated_response]") {
-  ec::DynamicLambda bank(2, true, true, false);
+  ec::DynamicLambda bank;
   bank.projective_response = true;
   bank.lambda = .75;
-  bank.first_growth_consumed = true;
   bank.propose(1, 4, 1e-4, 0);
   REQUIRE(bank.model);
   bank.clear_response();
@@ -131,10 +130,8 @@ TEST_CASE("exact fallback clears stale response while preserving learned confide
   CHECK(bank.a == 0);
   CHECK(bank.p == 0);
   CHECK(bank.energy == 0);
-  CHECK(bank.pending_growth_factor == 0);
-  CHECK(bank.first_growth_consumed);
   CHECK(bank.projective_response);
-  const auto next = bank.observe(1.5, 1e-4, 0, true, .001, .001);
+  const auto next = bank.observe(1.5, 1e-4, 0, true, .001, .001, true);
   CHECK_FALSE(next.model_valid);
   CHECK(next.lambda_after == .75);
   CHECK(next.reason == 0);

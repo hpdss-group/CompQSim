@@ -106,7 +106,7 @@ TEST_CASE("interleaved H proposals preserve complex quality and multistage certi
       REQUIRE_FALSE(trials.empty());
       REQUIRE_FALSE(result.stats().encode_round_error_bounds.empty());
       CHECK(result.stats().encode_round_error_bounds.front() == 0.0);
-      double a = 0.0, l = 0.0;
+      double a = 0.0, lower_log = 0.0, upper_log = 0.0;
       std::size_t committed = 0;
       std::uint64_t selected_native = 0;
       for (const auto& trial : trials) {
@@ -119,17 +119,19 @@ TEST_CASE("interleaved H proposals preserve complex quality and multistage certi
         else CHECK(trial.absolute_bound == 0.0);
         if (trial.accepted) {
           REQUIRE(trial.feasible);
-          a += trial.angle; l += trial.log_norm;
+          a += trial.angle;
+          lower_log += trial.norm_gain_active ? trial.norm_gain_log_norm_lower : trial.log_norm;
+          upper_log += trial.norm_gain_active ? trial.norm_gain_log_norm_upper : trial.log_norm;
           ++committed;
           selected_native += trial.native_planes;
           const double delta = .99 * (1.0 - options.fidelity_target) *
                                double(committed) / double(planned.stages.size());
-          CHECK(std::exp(l) * std::pow(std::cos(a), 2) >= 1.0 - delta);
-          CHECK(std::exp(l) <= 1.0 + delta);
+          CHECK(std::exp(lower_log) * std::pow(std::cos(std::min(std::acos(0.0), a / .98)), 2) >= 1.0 - delta);
+          CHECK(std::exp(upper_log) <= 1.0 + delta);
         } else CHECK_FALSE(trial.feasible);
         // Rejected trials must leave exactly the preceding committed ledger.
-        CHECK(std::abs(trial.certificate_lower - std::exp(l) * std::pow(std::cos(a), 2)) < 1e-14);
-        CHECK(std::abs(trial.certificate_upper - std::exp(l)) < 1e-14);
+        CHECK(std::abs(trial.certificate_lower - std::exp(lower_log) * std::pow(std::cos(std::min(std::acos(0.0), a / .98)), 2)) < 1e-14);
+        CHECK(std::abs(trial.certificate_upper - std::exp(upper_log)) < 1e-14);
       }
       CHECK(committed == planned.stages.size());
       CHECK(selected_native > 0);
@@ -149,7 +151,7 @@ TEST_CASE("interleaved H proposals preserve complex quality and multistage certi
   }
 }
 
-TEST_CASE("interleaved H rejection keeps exact fallback and the original source state",
+TEST_CASE("interleaved single-stage seed and exact target preserve the original source state",
           "[integration][fidelity-aos][boundary]") {
   using namespace compqsim;
   CircuitBuilder builder(12);
@@ -173,27 +175,28 @@ TEST_CASE("interleaved H rejection keeps exact fallback and the original source 
       options.fidelity_target = target;
       auto result = simulate(circuit, options);
       const auto& trials = result.stats().compression_trials;
-      REQUIRE(trials.size() == (target == 1.0 ? 1 : 7));
-      for (std::size_t i = 0; i + 1 < trials.size(); ++i) {
-        CHECK_FALSE(trials[i].accepted);
-        CHECK_FALSE(trials[i].feasible);
-        CHECK_FALSE(trials[i].exact);
-        CHECK(trials[i].attempt == i);
-        CHECK(trials[i].native_planes > 0);
-        CHECK(trials[i].certificate_lower == 1.0);
-        CHECK(trials[i].certificate_upper == 1.0);
-        CHECK(trials[i + 1].absolute_bound < trials[i].absolute_bound);
-      }
-      CHECK(trials.back().accepted);
-      CHECK(trials.back().feasible);
-      CHECK(trials.back().exact);
-      CHECK(trials.back().absolute_bound == 0.0);
-      CHECK(trials.back().native_planes == 0);
+      REQUIRE(trials.size() == 1);
+      const auto& selected = trials.front();
+      CHECK(selected.accepted);
+      CHECK(selected.feasible);
       const auto storage = result.storage_summary();
       check_single_stream_storage(storage, codec);
-      CHECK(storage.interleaved_blocks == 0);
-      CHECK(trials.back().stored_bytes == storage.serialized_state_bytes);
-      CHECK(result.amplitudes(indices) == exact_values);
+      CHECK(selected.stored_bytes == storage.serialized_state_bytes);
+      if (target == 1.0) {
+        CHECK(selected.exact);
+        CHECK(selected.absolute_bound == 0.0);
+        CHECK(selected.native_planes == 0);
+        CHECK(storage.interleaved_blocks == 0);
+        CHECK(result.amplitudes(indices) == exact_values);
+      } else {
+        const double seed = .99 * std::sin(.98 * std::asin(std::sqrt(.99 * (1.0 - target)))) /
+                            std::sqrt(2.0 * double(indices.size()));
+        CHECK_FALSE(selected.exact);
+        CHECK(std::abs(selected.absolute_bound - seed) < 1e-18);
+        CHECK(selected.native_planes > 0);
+        CHECK(storage.interleaved_blocks > 0);
+        CHECK(external_h(result.amplitudes(indices), test::reference_statevector(circuit)) >= target);
+      }
       CHECK(exact_result.amplitudes(indices) == exact_values);
     }
   }

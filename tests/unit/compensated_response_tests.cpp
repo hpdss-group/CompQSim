@@ -8,17 +8,11 @@
 #include <complex>
 #include <limits>
 
-#ifndef COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT
-#define COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT 98
-#endif
-#ifndef COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT
-#define COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT 100
-#endif
 
 namespace {
 namespace ec = compqsim::compression;
-constexpr double kRetryFraction = COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RETRY_PERCENT / 100.0;
-constexpr double kUsage = COMPQSIM_RESEARCH_FIDELITY_ANGLE_USAGE_PERCENT / 100.0;
+constexpr double kRetryFraction = .90;
+constexpr double kUsage = .98;
 constexpr double kLoss = .99 * (1 - .999);
 
 ec::StageQuality rotation(double angle, double log_norm = 0.0,
@@ -59,8 +53,8 @@ bool close(double a, double b, double tolerance = 2e-11) {
 }  // namespace
 
 TEST_CASE("compensated slight angular excess retries without mandatory halving",
-          "[research][compensated_response][compensated_retry_margin]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 1);
+          "[compression][compensated_response][compensated_retry_margin]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 1, compqsim::FidelityStrategy::kRss);
   const double angle = 1.03 * kUsage * std::acos(std::sqrt(1 - kLoss));
   const auto quality = corrected(angle);
   REQUIRE_FALSE(controller.accepts(quality));
@@ -81,8 +75,8 @@ TEST_CASE("compensated slight angular excess retries without mandatory halving",
 }
 
 TEST_CASE("compensated retries retain fixed gain roundoff instead of shrinking it",
-          "[research][compensated_response][compensated_retry_margin]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 1);
+          "[compression][compensated_response][compensated_retry_margin]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 1, compqsim::FidelityStrategy::kRss);
   constexpr double measured_angle = .04, angle_pad = .003;
   const auto quality = corrected(measured_angle, 0, angle_pad);
   const double before = controller.proposal().factor;
@@ -95,7 +89,7 @@ TEST_CASE("compensated retries retain fixed gain roundoff instead of shrinking i
 }
 
 TEST_CASE("opposite original radial errors give the same compensated angular response",
-          "[research][compensated_response]") {
+          "[compression][compensated_response]") {
   // Power-of-two gains are exactly representable. Both raw states have the
   // same direction, despite a factor sixteen difference in squared norm.
   const auto high_gain = ec::make_norm_gain_quality(rotation(.04, std::log(4.0)), 2);
@@ -104,16 +98,16 @@ TEST_CASE("opposite original radial errors give the same compensated angular res
   REQUIRE(low_gain.valid);
   CHECK(high_gain.gain == .5f);
   CHECK(low_gain.gain == 2.0f);
-  ec::ErrorController high(ec::ControlMode::kFidelityModel, .001, .999, 1);
-  ec::ErrorController low(ec::ControlMode::kFidelityModel, .001, .999, 1);
+  ec::ErrorController high(ec::ControlMode::kFidelityModel, .001, .999, 1, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController low(ec::ControlMode::kFidelityModel, .001, .999, 1, compqsim::FidelityStrategy::kRss);
   REQUIRE(high.reject_compensated(corrected_gain(high_gain), high_gain.alpha_roundoff));
   REQUIRE(low.reject_compensated(corrected_gain(low_gain), low_gain.alpha_roundoff));
   CHECK(close(high.proposal().factor, low.proposal().factor));
 }
 
 TEST_CASE("compensated retry preserves prior angular and norm interval history",
-          "[research][compensated_response][compensated_retry_margin]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 3);
+          "[compression][compensated_response][compensated_retry_margin]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 3, compqsim::FidelityStrategy::kRss);
   controller.commit(corrected(.005, 2e-5));
   const double angle = controller.used_angle();
   const double lower = controller.used_log_norm_lower(), upper = controller.used_log_norm_upper();
@@ -137,8 +131,8 @@ TEST_CASE("compensated retry preserves prior angular and norm interval history",
 }
 
 TEST_CASE("unavailable compensated retries leave the entire controller untouched",
-          "[research][compensated_response]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 2);
+          "[compression][compensated_response]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 2, compqsim::FidelityStrategy::kRss);
   controller.commit(corrected(.001));
   auto quality = corrected(.04);
   double angle_pad = 0;
@@ -161,8 +155,8 @@ TEST_CASE("unavailable compensated retries leave the entire controller untouched
 }
 
 TEST_CASE("six compensated rejections still terminate in the original exact fallback",
-          "[research][compensated_response]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 2);
+          "[compression][compensated_response]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 2, compqsim::FidelityStrategy::kRss);
   controller.commit(corrected(.001));
   const double angle = controller.used_angle(), lower = controller.used_log_norm_lower();
   for (unsigned attempt = 0; attempt < 6; ++attempt) {
@@ -179,10 +173,10 @@ TEST_CASE("six compensated rejections still terminate in the original exact fall
 }
 
 TEST_CASE("compensated forecasting honors both next-stage and terminal angular limits",
-          "[research][compensated_response]") {
+          "[compression][compensated_response]") {
   for (double angle : {.01, .012}) {
     CAPTURE(angle, kUsage);
-    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 4);
+    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 4, compqsim::FidelityStrategy::kRss);
     const auto quality = corrected(angle, 0);
     const auto accepted = controller.proposal();
     controller.commit(quality);
@@ -205,8 +199,8 @@ TEST_CASE("compensated forecasting honors both next-stage and terminal angular l
 }
 
 TEST_CASE("compensated forecasting is phase invariant and reserves multiplication roundoff",
-          "[research][compensated_response]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 4);
+          "[compression][compensated_response]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 4, compqsim::FidelityStrategy::kRss);
   const auto real = corrected(.01, 0), imaginary = corrected(.01, 0, 0, {0, 1});
   REQUIRE(imaginary.relative_l2 > 1);
   REQUIRE(real.relative_l2 < .02);
@@ -225,8 +219,8 @@ TEST_CASE("compensated forecasting is phase invariant and reserves multiplicatio
 }
 
 TEST_CASE("shadow compensated forecast preserves the actual raw norm ledger and old predictor",
-          "[research][compensated_response]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 6);
+          "[compression][compensated_response]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 6, compqsim::FidelityStrategy::kRss);
   for (unsigned i = 0; i < 3; ++i) controller.commit(rotation(0));
   const auto raw = rotation(.003, .000266);
   const auto accepted = controller.proposal();
@@ -244,8 +238,8 @@ TEST_CASE("shadow compensated forecast preserves the actual raw norm ledger and 
 }
 
 TEST_CASE("compensated forecasts explicitly decline stale zero or unusable responses",
-          "[research][compensated_response]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 3);
+          "[compression][compensated_response]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, 3, compqsim::FidelityStrategy::kRss);
   auto quality = corrected(.002);
   auto accepted = controller.proposal();
   CHECK(controller.predict_compensated_factor(quality, accepted) == 0);
@@ -260,31 +254,28 @@ TEST_CASE("compensated forecasts explicitly decline stale zero or unusable respo
   CHECK(controller.proposal().attempt == 0);
 }
 
-TEST_CASE("participation forecast rescales raw and compensated physical ABS", "[research][compensated_response][participation]") {
-  for (unsigned stages : {2u, 5u}) {
-    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, .999, stages);
-    const auto raw = rotation(.002, 1e-6);
-    const auto accepted = controller.proposal();
-    controller.commit(raw);
-    const auto gain = ec::make_norm_gain_quality(raw, 2);
-    REQUIRE(gain.valid);
-    const auto compensated = corrected_gain(gain);
-    const double raw_base = controller.predict_next_factor(raw, accepted, true, true);
-    const double comp_base = controller.predict_compensated_factor(compensated, accepted, gain.alpha_roundoff);
-    REQUIRE(raw_base > 0);
-    REQUIRE(comp_base > 0);
-    // Unknown next participation is bounded by the full 4096 scalars. Both
-    // proposal branches must pay the 64->4096 factor, not just train lambda.
-    const double scale = std::sqrt(4096. / 64.);
-    CHECK(close(controller.predict_next_factor(raw, accepted, true, true, scale), raw_base / scale));
-    CHECK(close(controller.predict_compensated_factor(compensated, accepted,
-        gain.alpha_roundoff, scale), comp_base / scale));
-    CHECK(controller.predict_next_factor(raw, accepted, true, true, 1) == raw_base);
-    CHECK(controller.predict_compensated_factor(compensated, accepted,
-        gain.alpha_roundoff, 1) == comp_base);
-    CHECK(controller.used_angle() == raw.alpha);
-    CHECK(controller.used_log_norm() == raw.log_norm);
-    CHECK(controller.predict_next_factor(raw, accepted, true, true, 0) == controller.proposal().factor);
-    CHECK(controller.predict_compensated_factor(compensated, accepted, gain.alpha_roundoff, 0) == 0);
-  }
+TEST_CASE("triangle terminal first retry retains its accepted boundary policy",
+          "[compression][compensated_response]") {
+  ec::ErrorController triangle(ec::ControlMode::kFidelityModel,.001,.999,1,
+                               compqsim::FidelityStrategy::kTriangle);
+  ec::ErrorController rss(ec::ControlMode::kFidelityModel,.001,.999,1,
+                          compqsim::FidelityStrategy::kRss);
+  const auto quality=corrected(.08);
+  REQUIRE_FALSE(triangle.accepts(quality));
+  REQUIRE_FALSE(rss.accepts(quality));
+  REQUIRE(triangle.reject_compensated(quality));
+  REQUIRE(rss.reject_compensated(quality));
+  // Both solve the same one-stage physical boundary. Only RSS retains the
+  // retry90 margin on the first terminal retry; triangle uses the boundary.
+  CHECK(close(rss.proposal().factor,.9*triangle.proposal().factor,1e-14));
+  const double triangle_first=triangle.proposal().factor;
+  const double rss_first=rss.proposal().factor;
+  REQUIRE(triangle.reject_compensated(quality));
+  REQUIRE(rss.reject_compensated(quality));
+  CHECK(close(triangle.proposal().factor/triangle_first,
+              rss.proposal().factor/rss_first,1e-14));
+  CHECK(triangle.completed_stages()==0);
+  CHECK(rss.completed_stages()==0);
+  CHECK(triangle.used_angle()==0);
+  CHECK(rss.used_angle()==0);
 }

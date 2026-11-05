@@ -2,6 +2,7 @@
 // The artificial-state oracle distinguishes applying gain to actual amplitudes
 // from merely changing the controller ledger or final H evaluator.
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -172,7 +173,6 @@ TEST_CASE("stage norm gain reaches every decoded codec before gates and survives
   }
 }
 
-#if COMPQSIM_RESEARCH_FIDELITY_STAGE_NORM_GAIN
 TEST_CASE("stage norm controller commits gains across real multi-stage execution",
           "[hip][compression][stage-norm][stage-norm-controller][stage-storage]") {
   REQUIRE(execution_session_info().size == 1);
@@ -191,10 +191,9 @@ TEST_CASE("stage norm controller commits gains across real multi-stage execution
   options.fidelity_target = .999;
   options.block_qubits = 11;
   options.group_qubits = 12;
-  SECTION("interleaved compensation") {}
-#if COMPQSIM_RESEARCH_FIDELITY_PLANAR_STAGE_GAIN
-  SECTION("planar compensation") { options.fidelity_layout = FidelityLayout::kPlanar; }
-#endif
+  options.fidelity_layout = GENERATE(FidelityLayout::kInterleaved, FidelityLayout::kPlanar);
+  options.fidelity_strategy = GENERATE(FidelityStrategy::kTriangle, FidelityStrategy::kRss);
+  CAPTURE(int(options.fidelity_layout), int(options.fidelity_strategy));
   const auto planned = plan(circuit, options);
   REQUIRE(planned.stages.size() >= 2);
   auto result = simulate(circuit, options);
@@ -204,8 +203,14 @@ TEST_CASE("stage norm controller commits gains across real multi-stage execution
   REQUIRE(stage_storage.size() == planned.stages.size());
   bool intermediate_gain = false, consumed_gain = false;
   float committed_gain = 1.0f;
+  std::vector<float> stage_input_gain(planned.stages.size(), 1.0f);
   for (const auto& trial : trials) {
-    CHECK(trial.input_reconstruction_gain == committed_gain);
+    if (trial.accepted && trial.stage + 1 < stage_input_gain.size())
+      stage_input_gain[trial.stage + 1] = trial.reconstruction_gain;
+  }
+  for (const auto& trial : trials) {
+    REQUIRE(trial.stage < stage_input_gain.size());
+    CHECK(trial.input_reconstruction_gain == stage_input_gain[trial.stage]);
     if (trial.input_reconstruction_gain != 1.0f) consumed_gain = true;
     if (trial.accepted) {
       REQUIRE(trial.stage < stage_storage.size());
@@ -234,11 +239,9 @@ TEST_CASE("stage norm controller commits gains across real multi-stage execution
   }
   CHECK(1.0 - std::abs(std::norm(overlap) - 1.0) >= options.fidelity_target);
 }
-#endif
 
-#if COMPQSIM_RESEARCH_FIDELITY_COMPENSATED_RESPONSE
 TEST_CASE("compensated rejection commits and consumes its forced gain on real HIP states",
-          "[hip][compression][stage-norm][compensated-response][stage-storage][dither-runtime]") {
+          "[hip][compression][stage-norm][compensated-response][stage-storage]") {
   REQUIRE(execution_session_info().size == 1);
   CircuitBuilder builder(13);
   // Dense, unequal complex amplitudes produce directional quantization error;
@@ -258,21 +261,9 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
   options.fidelity_target = .999;
   options.block_qubits = 11;
   options.group_qubits = 12;
-  SECTION("deterministic PFPLraw") {}
-  SECTION("subtractive dither uses real retries and retained gain") {
-    options.pfpl_dither = true;
-    options.pfpl_dither_seed = 13;
-  }
-  SECTION("zero-preserving dither uses real retries and retained gain") {
-    options.pfpl_dither = true;
-    options.pfpl_dither_preserve_zero = true;
-    options.pfpl_dither_seed = 13;
-  }
-  SECTION("ratio-selected dither records actual packet choices through retries") {
-    options.pfpl_dither = true;
-    options.pfpl_dither_zero_threshold = .01;
-    options.pfpl_dither_seed = 13;
-  }
+  options.fidelity_layout = GENERATE(FidelityLayout::kInterleaved, FidelityLayout::kPlanar);
+  options.fidelity_strategy = GENERATE(FidelityStrategy::kTriangle, FidelityStrategy::kRss);
+  CAPTURE(int(options.fidelity_layout), int(options.fidelity_strategy));
   const auto planned = plan(circuit, options);
   REQUIRE(planned.stages.size() >= 2);
   auto result = simulate(circuit, options);
@@ -280,24 +271,43 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
   REQUIRE_FALSE(trials.empty());
   const auto& stage_storage = result.stats().stage_storage;
   REQUIRE(stage_storage.size() == planned.stages.size());
+  std::vector<const CompressionTrialStats*> selected(planned.stages.size(), nullptr);
+  for (const auto& trial : trials) {
+    if (trial.accepted) {
+      REQUIRE(trial.stage < selected.size());
+      REQUIRE(selected[trial.stage] == nullptr);
+      selected[trial.stage] = &trial;
+    }
+  }
+  for (const auto* trial : selected) REQUIRE(trial != nullptr);
   bool saw_retry = false, saw_forced_commit = false, consumed_forced_gain = false;
-  bool pending_retry = false, retained_forced_gain = false;
-  double retry_factor = 0.0, ledger_lower = 0.0, ledger_upper = 0.0;
-  float committed_gain = 1.0f;
-  std::size_t committed = 0;
+  bool pending_retry = false;
+  double retry_factor = 0.0;
+  std::size_t ordinary_stage = 0;
   unsigned expected_attempt = 0;
   for (const auto& trial : trials) {
     REQUIRE(trial.compensated_response_active);
-    CHECK(trial.stage == committed);
-    CHECK(trial.attempt == expected_attempt);
-    CHECK(trial.input_reconstruction_gain == committed_gain);
-    if (retained_forced_gain && trial.input_reconstruction_gain != 1.0f)
+    REQUIRE(trial.stage < selected.size());
+    const auto* previous = trial.stage ? selected[trial.stage - 1] : nullptr;
+    CHECK(trial.input_reconstruction_gain == (previous ? previous->reconstruction_gain : 1.0f));
+    if (previous && previous->forced_compensated && previous->reconstruction_gain != 1.0f)
       consumed_forced_gain = true;
-    if (pending_retry) {
-      CHECK(trial.factor == retry_factor);
-      CHECK(trial.forced_compensated == !trial.exact);
-      CHECK(trial.proposal_compensated == !trial.exact);
-      pending_retry = false;
+    if (!trial.search_probe) {
+      if (trial.stage != ordinary_stage) {
+        CHECK_FALSE(pending_retry);
+        ordinary_stage = trial.stage;
+        expected_attempt = 0;
+      }
+      CHECK(trial.attempt == expected_attempt++);
+      if (pending_retry) {
+        CHECK(trial.factor == retry_factor);
+        CHECK(trial.forced_compensated == !trial.exact);
+        CHECK(trial.proposal_compensated == !trial.exact);
+        pending_retry = false;
+      }
+    } else {
+      CHECK(options.fidelity_strategy == FidelityStrategy::kTriangle);
+      CHECK(trial.stage + 1 == planned.stages.size());
     }
     if (trial.exact) {
       CHECK_FALSE(trial.proposal_compensated);
@@ -307,7 +317,17 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
       CHECK_FALSE(trial.dynamic_model_valid);
     } else if (trial.proposal_compensated && trial.compensated_quality_valid) {
       CHECK(trial.norm_gain_active);
-      CHECK(trial.reconstruction_gain == trial.compensated_gain);
+      if (trial.terminal_h_centered) {
+        CHECK(options.fidelity_strategy == FidelityStrategy::kRss);
+        CHECK(trial.stage + 1 == planned.stages.size());
+        CHECK(trial.terminal_h_original_gain == trial.compensated_gain);
+        CHECK(trial.reconstruction_gain != trial.terminal_h_original_gain);
+        CHECK(std::isfinite(trial.terminal_h_model_min_before));
+        CHECK(std::isfinite(trial.terminal_h_model_min_after));
+        CHECK(trial.terminal_h_model_min_after > trial.terminal_h_model_min_before);
+      } else {
+        CHECK(trial.reconstruction_gain == trial.compensated_gain);
+      }
       CHECK(trial.angle == trial.compensated_angle);
     }
     if (trial.dynamic_response_compensated && trial.dynamic_model_valid) {
@@ -317,31 +337,23 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
       CHECK(trial.dynamic_predicted_log_norm == 0.0);
     }
     if (trial.accepted) {
-      REQUIRE(committed < stage_storage.size());
-      CHECK(stage_storage[committed].stage == trial.stage);
-      CHECK(stage_storage[committed].raw_bytes == trial.raw_bytes);
-      CHECK(stage_storage[committed].stored_bytes == trial.stored_bytes);
-      ++committed;
-      expected_attempt = 0;
-      committed_gain = trial.reconstruction_gain;
-      retained_forced_gain = trial.forced_compensated && committed_gain != 1.0f;
-      saw_forced_commit = saw_forced_commit || retained_forced_gain;
-      ledger_lower = trial.cumulative_log_norm_lower;
-      ledger_upper = trial.cumulative_log_norm_upper;
+      CHECK(stage_storage[trial.stage].stage == trial.stage);
+      CHECK(stage_storage[trial.stage].raw_bytes == trial.raw_bytes);
+      CHECK(stage_storage[trial.stage].stored_bytes == trial.stored_bytes);
+      saw_forced_commit |= trial.forced_compensated && trial.reconstruction_gain != 1.0f;
     } else {
-      ++expected_attempt;
-      CHECK(trial.cumulative_log_norm_lower == ledger_lower);
-      CHECK(trial.cumulative_log_norm_upper == ledger_upper);
+      CHECK(trial.cumulative_log_norm_lower == (previous ? previous->cumulative_log_norm_lower : 0.0));
+      CHECK(trial.cumulative_log_norm_upper == (previous ? previous->cumulative_log_norm_upper : 0.0));
     }
     if (trial.compensated_retry) {
       REQUIRE_FALSE(trial.accepted);
+      CHECK_FALSE(trial.search_probe);
       CHECK(trial.retry_factor > 0.0);
       CHECK(trial.retry_factor < trial.factor);
       pending_retry = saw_retry = true;
       retry_factor = trial.retry_factor;
     }
   }
-  CHECK(committed == planned.stages.size());
   CHECK_FALSE(pending_retry);
   CHECK(saw_retry);
   CHECK(saw_forced_commit);
@@ -361,37 +373,4 @@ TEST_CASE("compensated rejection commits and consumes its forced gain on real HI
   const double h = 1.0 - std::abs(std::norm(overlap) - 1.0);
   INFO("independent raw H=" << h);
   CHECK(h >= options.fidelity_target);
-  if (options.pfpl_dither) {
-    const auto& choice = result.stats().dither;
-    CHECK(choice.ptd1_calls + choice.ptd2_calls > 0);
-    CHECK(choice.ptd1_calls + choice.ptd2_calls <= result.stats().native_compress_calls);
-    CHECK(std::accumulate(choice.zero_ratio_histogram.begin(), choice.zero_ratio_histogram.end(),
-                          std::uint64_t{0}) == choice.ptd1_calls + choice.ptd2_calls);
-    std::uint64_t trial_ptd1 = 0, trial_ptd2 = 0;
-    for (const auto& trial : trials) {
-      trial_ptd1 += trial.dither.ptd1_calls; trial_ptd2 += trial.dither.ptd2_calls;
-      CHECK(trial.dither.zero_count <= trial.dither.scalar_count);
-      CHECK(trial.dither.negative_zero_count <= trial.dither.zero_count);
-    }
-    CHECK(trial_ptd1 == choice.ptd1_calls);
-    CHECK(trial_ptd2 == choice.ptd2_calls);
-    // Re-enter the public multi-stage pipeline: packet replay must not depend
-    // on an RNG cursor left behind by a prior run, retry, or materialization.
-    CHECK(result.storage_summary().interleaved_blocks > 0);
-    auto replay = simulate(circuit, options);
-    CHECK(replay.amplitudes(indices) == actual);
-    ++options.pfpl_dither_seed;
-    auto changed_seed = simulate(circuit, options);
-    const auto changed = changed_seed.amplitudes(indices);
-    REQUIRE(changed.size() == reference.size());
-    CHECK(changed != actual);
-    C changed_overlap{};
-    for (std::size_t i = 0; i < changed.size(); ++i) {
-      REQUIRE(std::isfinite(changed[i].real()));
-      REQUIRE(std::isfinite(changed[i].imag()));
-      changed_overlap += std::conj(reference[i]) * changed[i];
-    }
-    CHECK(1.0 - std::abs(std::norm(changed_overlap) - 1.0) >= options.fidelity_target);
-  }
 }
-#endif

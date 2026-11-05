@@ -7,7 +7,6 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
-#include <cstdint>
 #include <vector>
 
 #include "support/fp32_tolerance.hpp"
@@ -23,10 +22,6 @@ inline void require_amplitudes_close(const std::vector<std::complex<double>>& go
     CHECK(std::abs(got[i] - want[i]) <= atol + rtol * std::abs(want[i]));
   }
 }
-
-// Raw 路径实测标定的浮点执行误差余量(测试预算,非理论界;口径:MQT 49
-// 金值 + 参考解释器对照的最大二范数偏差量级 + 余量)。跨二进制统一一份。
-inline constexpr double kBoundFp = 1e-10;
 
 inline double l2_error(const std::vector<std::complex<double>>& got,
                        const std::vector<std::complex<double>>& want) {
@@ -54,16 +49,6 @@ inline void require_fp32_amplitudes_close(
           tolerance.atol + tolerance.rtol * std::abs(want[i]));
   }
   CHECK(l2_error(got, want) <= tolerance.l2);
-}
-
-// hipSZ 逐轮编码误差预算的 L2 判据:‖ψ−ψ_ref‖₂ ≤ Σ ε_r·√(2N) + bound_fp。
-inline double encode_error_l2_bound(const std::vector<double>& encode_round_error_bounds,
-                                    std::uint64_t amplitude_count) {
-  double sum_eb = 0.0;
-  for (const double round_eb : encode_round_error_bounds) {
-    sum_eb += round_eb;
-  }
-  return sum_eb * std::sqrt(2.0 * static_cast<double>(amplitude_count));
 }
 
 }  // namespace compqsim::test

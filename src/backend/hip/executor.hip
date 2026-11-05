@@ -71,7 +71,8 @@ struct RXOp {
     const float2 ra = a;
     const float2 rb = b;
     a = make_float2(c * ra.x + s * rb.y, c * ra.y - s * rb.x);
-    b = make_float2(c * rb.x + s * ra.y, c * rb.y - s * ra.x);
+    // Preserve the fused operand chosen by the frozen AoS kernel in both layouts.
+    b = make_float2(__fmaf_rn(c, rb.x, __fmul_rn(s, ra.y)), c * rb.y - s * ra.x);
   }
 };
 

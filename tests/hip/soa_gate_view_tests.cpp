@@ -138,8 +138,8 @@ class GateBuffers {
   float* soa_ = nullptr;
 };
 
-std::vector<float2> initial_state(std::size_t dim) {
-  std::mt19937_64 rng(0x50a6a7e0u + dim);
+std::vector<float2> initial_state(std::size_t dim, std::uint64_t seed = 0) {
+  std::mt19937_64 rng(0x50a6a7e0u + dim + seed);
   std::uniform_real_distribution<float> dist(-.75f, .75f);
   std::vector<float2> initial(dim);
   for (std::size_t i = 0; i < dim; ++i) {
@@ -156,11 +156,23 @@ void compare_gates(HipContext& context, GateBuffers& buffers,
                    const std::vector<GateOp>& ops) {
   const auto prepared = compqsim::prepare_gates(ops, n);
   buffers.reset(initial);
-  compqsim::backend::hip::apply_gates(buffers.aos(), initial.size(), prepared.data(),
-                                     prepared.size(), context.stream());
-  compqsim::backend::hip::apply_gates(buffers.soa(), initial.size(), prepared.data(),
-                                     prepared.size(), context.stream(), WorkspaceLayout::kSoA);
-  const auto got = buffers.compare();
+  std::vector<float2> got;
+  if (prepared.empty()) {
+    compqsim::backend::hip::apply_gates(buffers.aos(), initial.size(), prepared.data(),
+                                       prepared.size(), context.stream());
+    compqsim::backend::hip::apply_gates(buffers.soa(), initial.size(), prepared.data(),
+                                       prepared.size(), context.stream(), WorkspaceLayout::kSoA);
+    got = buffers.compare();
+  } else {
+    for (std::size_t stage = 0; stage < prepared.size(); ++stage) {
+      INFO("gate sequence index=" << stage << " type=" << unsigned(prepared[stage].type));
+      compqsim::backend::hip::apply_gates(buffers.aos(), initial.size(), &prepared[stage],
+                                         1, context.stream());
+      compqsim::backend::hip::apply_gates(buffers.soa(), initial.size(), &prepared[stage],
+                                         1, context.stream(), WorkspaceLayout::kSoA);
+      got = buffers.compare();
+    }
+  }
   if (n <= 4) {
     std::vector<C> input(initial.size()), values(initial.size());
     for (std::size_t i = 0; i < initial.size(); ++i) {
@@ -220,6 +232,34 @@ TEST_CASE("soa_gate_views_match_all_FP32_gates_and_preserve_guards", "[hip][exec
                      gate(GateType::CX, {0, n - 1}), gate(GateType::RY, {1}),
                      gate(GateType::RZ, {0}), gate(GateType::SWAP, {0, 1}),
                      gate(GateType::U3, {n - 1}), gate(GateType::CZ, {n - 1, 0})});
+    }
+  }
+}
+
+TEST_CASE("soa_gate_views_match_mixed_prefixes_for_multiple_inputs", "[hip][executor][soa-workspace]") {
+  HipContext context;
+  const std::array<GateType, 8> types{
+      GateType::RX, GateType::RY, GateType::RZ, GateType::U3,
+      GateType::P, GateType::H, GateType::CX, GateType::SWAP};
+  for (const std::uint32_t n : {4u, 10u}) {
+    const std::size_t dim = std::size_t{1} << n;
+    GateBuffers buffers(dim, context.stream());
+    for (const std::uint64_t seed : {1u, 7u, 31u, 109u, 509u, 2027u, 8191u, 65521u}) {
+      INFO("qubits=" << n << " input_seed=" << seed);
+      std::mt19937_64 rng(seed);
+      std::uniform_real_distribution<double> angle(-6.0, 6.0);
+      std::vector<GateOp> sequence;
+      for (std::size_t i = 0; i < 64; ++i) {
+        const auto type = types[i % types.size()];
+        const auto q = static_cast<std::uint32_t>(rng() % n);
+        if (type == GateType::CX || type == GateType::SWAP) {
+          const auto partner = (q + 1 + static_cast<std::uint32_t>(rng() % (n - 1))) % n;
+          sequence.push_back(gate(type, {q, partner}));
+        } else {
+          sequence.push_back(gate(type, {q}, angle(rng), angle(rng), angle(rng)));
+        }
+      }
+      compare_gates(context, buffers, initial_state(dim, seed), n, sequence);
     }
   }
 }

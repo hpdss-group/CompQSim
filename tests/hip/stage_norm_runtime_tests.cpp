@@ -291,8 +291,7 @@ TEST_CASE("measured invalid recovery and compensated retry preserve a live runti
   CHECK(recovered.origin == 2);
   CHECK(raw_state_values(source) == initial);
 
-  compression::ErrorController controller(compression::ControlMode::kFidelityModel,
-      options.fidelity_error_budget, planned.stages.size(), options.fidelity_strategy);
+  compression::ErrorController controller(options.fidelity_error_budget, planned.stages.size(), options.fidelity_strategy);
   double bound = recovered.absolute_bound;
   bool saw_retry = false;
   std::unique_ptr<CompressedState> accepted;

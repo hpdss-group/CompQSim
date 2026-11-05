@@ -61,3 +61,9 @@ The original hipSZ ABS source is restored by 104 per-file SHA256 values under or
 The oracles directory outside this repository preserves each historical version plus only the accepted single-stage seed and shared ABS/H repairs. Their source patches, compiler cache, native dependency, and binaries are sealed independently of the refactored implementation.
 
 The user canceled the proposed four-profile 103-case rerun. Final acceptance uses a small representative A/B set, CPU tests, existing candidate ledgers, and single/two-rank GPU checks. Prepared full-run tooling is archive-only and has never been launched or queued.
+
+## Existing RSS H counterexample found during closeout
+
+Expanded canonical-profile coverage on 2026-11-05 found a 14-qubit, 141-gate, 16-stage complex workload with raw H=0.9988739956560143 in both RSS layouts. The frozen 6fcc binary and the refactored implementation produce identical H, FP32 tolerances, gains, complete bytes and candidate traces (AoS 8023 bytes; SoA 7971 bytes). This is an existing model limitation, not a refactoring regression. The hard H>=0.999 assertions and failure artifacts remain; the test suite is not fully green. No threshold or algorithm was changed to conceal it.
+
+Evidence: /workspace/recovery-20261031/four-only-refactor-20261105/rss-complex-ab/attempt2/result.json. The user stopped further testing; no full n28 rerun or pending GPU queue remains.

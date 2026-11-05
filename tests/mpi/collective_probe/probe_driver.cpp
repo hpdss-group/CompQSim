@@ -103,7 +103,6 @@ Circuit layered_circuit() {
 Options base_options() {
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   options.codec = "raw";

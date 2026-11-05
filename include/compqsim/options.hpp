@@ -8,16 +8,12 @@
 //   - block_qubits:持久分块位宽 b;0 ⇒ min(n, 16)。
 //   - group_qubits:工作集总位宽上限(= b + 额外高位数);0 ⇒ min(n, 22)。
 //     工作集字节 = 8 * 2^group_qubits。
-//   - codec:"raw" | "hipsz" | "pfpl" | "pfpl_raw" | "pfpl_xor" | "pcodec"。
-//     默认 pfpl_raw;生产幅度为 FP32。固定 SoA ABS/calibrated H 配置使用 SoA 门工作集。
-//   - error_control:有损编码使用 ABS、每阶段 RMS 或 basic fidelity model。
-//     默认 fidelity,目标 .999;Raw 恒等保存,忽略误差控制参数。
-//   - abs_error_bound:ABS 模式每实分量的误差参数,必须 > 0 且有限。
-//     planar 路径真解码检查严格界；原 hipSZ interleaved 路径保留原生
-//     量化守护与异步编码，不额外真解码验证 FP32 算术舍入误差。
-//   - rms_tolerance:RMS 模式每阶段相对 L2 界;默认 1e-3。
-//   - fidelity_target:未归一化重叠 H 的目标,通过累计角度及范数预算
-//     约束压缩误差;该模型不包含 FP32 门计算舍入误差。
+//   - codec:"pfpl_raw" 为四种有损配置共用的压缩器；"raw" 只供内部精确
+//     存储、回退与参考计算使用。
+//   - fidelity_strategy / fidelity_layout:triangle 或 RSS，AoS 或 SoA，
+//     恰好四种组合；默认 triangle/AoS。
+//   - fidelity_error_budget:唯一的无量纲误差预算；目标 H = 1 - budget。
+//     原始 double 直接生成物理 ABS 初值，不从 H 反推。0 请求精确回退。
 //   - device_memory_budget_mb:设备显存预算(MiB);0 ⇒ 按设备当前空闲。
 //   - host_memory_budget_mb:Host 内存预算(MiB):会话内本 rank 的 Host 层
 //     总占用(持久载荷池+池空闲保留+pinned staging+查询缓存);超限时先
@@ -36,42 +32,26 @@
 
 namespace compqsim {
 
-enum class ErrorControl { kAbsolute, kRms, kFidelity };
-enum class FidelityProposal { kPlaneRms, kAbsolute };
 // Triangle bounds accumulated direction error; RSS is an empirical model.
 enum class FidelityStrategy { kTriangle, kRss };
-// Layout of the stream passed to the codec under H control. The gate working
-// state is selected internally; interleaved RMS proposals use all 2N scalar components.
+// Layout of the gate working state and its matching native packet stream.
 enum class FidelityLayout { kPlanar, kInterleaved };
-// Predict the next stage's first proposal from accepted roundtrip quality.
-enum class FidelityPredictor { kBaseline = 0, kCalibrated = 2 };
-// hipSZ ABS can preserve the original interleaved stream or use two planes.
-// Fidelity has its own layout selection and always measures roundtrip quality.
-enum class HipSZLayout { kInterleaved, kPlanar };
 
 struct Options {
   int device_id = -1;
   std::size_t block_qubits = 0;
   std::size_t group_qubits = 0;
   std::string codec = "pfpl_raw";
-  double abs_error_bound = 0.0;
-  ErrorControl error_control = ErrorControl::kFidelity;
-  HipSZLayout hipsz_layout = HipSZLayout::kInterleaved;
-  double rms_tolerance = 1e-3;
-  double fidelity_target = .999;
-  // Absolute proposals use one component bound across every block/plane.
-  // The initial factor 1.5 gives this bound; rejection/search scales it by f/1.5.
-  // The factor is inherited across stages and reset after exact fallback.
-  FidelityProposal fidelity_proposal = FidelityProposal::kPlaneRms;
-  FidelityLayout fidelity_layout = FidelityLayout::kPlanar;
+  double fidelity_error_budget = .001;
+  FidelityLayout fidelity_layout = FidelityLayout::kInterleaved;
   FidelityStrategy fidelity_strategy = FidelityStrategy::kTriangle;
-  FidelityPredictor fidelity_predictor = FidelityPredictor::kBaseline;
-  double fidelity_abs_error_bound = 0.0;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;
   std::size_t aggregate_blocks = 8;
   std::uint64_t aggregate_bytes = std::uint64_t{4} << 20;  // 4 MiB
   std::size_t window_host_budget_mb = 0;
+
+  double fidelity_target() const noexcept { return 1.0 - fidelity_error_budget; }
 
   // 校验配置(纯静态检查,不依赖电路规模);非法时抛 std::invalid_argument。
   void validate() const;

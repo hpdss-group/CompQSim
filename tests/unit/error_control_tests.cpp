@@ -77,7 +77,7 @@ TEST_CASE("global projection detects opposite block phases", "[compression][cont
   CHECK(q.moments.d_re == 0.0);
   CHECK(q.residual == 2.0);
   CHECK(q.alpha > 1.57);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, 0.999, 1);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 1);
   CHECK_FALSE(controller.accepts(q));
 
   // One common phase rotates the entire state and has no direction error.
@@ -103,7 +103,7 @@ TEST_CASE("residual correction retains complex overlap cross term",
 }
 
 TEST_CASE("quality rejects zero stage norm and nonfinite data", "[compression][control]") {
-  ec::ErrorController controller(ec::ControlMode::kRms, 1e-3, 0.999, 1);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 1);
   CHECK_FALSE(controller.accepts(quality({C(0.0, 0.0)}, {C(0.0, 0.0)})));
   CHECK_FALSE(controller.accepts(quality({C(1.0, 0.0)}, {C(0.0, 0.0)})));
   for (const double bad : {std::numeric_limits<double>::infinity(),
@@ -120,25 +120,18 @@ TEST_CASE("quality rejects zero stage norm and nonfinite data", "[compression][c
                   std::invalid_argument);
 }
 
-TEST_CASE("rms scales by input norm and differs from fidelity H", "[compression][control]") {
-  ec::ErrorController rms(ec::ControlMode::kRms, 1e-3, 0.999, 1);
-  CHECK(rms.accepts(quality({C(2.0, 0.0)}, {C(2.0018, 0.0)})));
-  CHECK_FALSE(rms.accepts(quality({C(2.0, 0.0)}, {C(2.0022, 0.0)})));
-
-  // Documented counterexample: normalized fidelity is 1, G=1.001,
-  // H=1-|G²-1|=.997999. Local RMS .001 cannot imply H>=.999.
+TEST_CASE("raw H rejects radial error even at unit normalized fidelity", "[compression][control]") {
   const auto q = scale_quality(1.001);
   REQUIRE(q.valid);
   CHECK(q.alpha == 0.0);
-  CHECK(rms.accepts(q));
-  ec::ErrorController h(ec::ControlMode::kFidelityModel, 1e-3, 0.999, 1);
+  ec::ErrorController h(ec::ControlMode::kFidelityModel, .001, 1);
   CHECK_FALSE(h.accepts(q));
-  CHECK_FALSE(h.accepts(scale_quality(0.999)));  // lower norm bound also matters
+  CHECK_FALSE(h.accepts(scale_quality(0.999)));
 }
 
 TEST_CASE("stage progress matches the documented three-stage example",
           "[compression][control]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, 0.999, 3);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 3);
   const auto first = controller.proposal();
   CHECK(first.stage == 0);
   CHECK(first.attempt == 0);
@@ -148,8 +141,6 @@ TEST_CASE("stage progress matches the documented three-stage example",
   const double cap = .98 * std::acos(std::sqrt((1-.99*.001)/(1+.99*.001)));
   const double expected_tau = std::sin(cap / 3.0);
   CHECK(std::abs(first.tau - expected_tau) < 1e-14);
-  CHECK(std::abs(first.native_tolerance(1e-6, 1) - .99*1.5*expected_tau*.001) < 5e-14);
-  CHECK(first.native_tolerance(0.0, 16) == 0.0);
   CHECK_FALSE(controller.accepts(rotation_quality(0.02)));
 
   const auto good = rotation_quality(0.01);
@@ -166,7 +157,7 @@ TEST_CASE("stage progress matches the documented three-stage example",
 
 TEST_CASE("model proposals match a closed-form scaling boundary and clamp",
           "[compression][control]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, 0.999, 2);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2);
   const auto before = controller.proposal();
   const auto bad = scale_quality(1.002);
   REQUIRE_FALSE(controller.accepts(bad));
@@ -182,17 +173,17 @@ TEST_CASE("model proposals match a closed-form scaling boundary and clamp",
   controller.commit(scale_quality(1.0001));
   CHECK(controller.proposal().factor < 1.5);  // accepted reduced factor inherited
 
-  ec::ErrorController low(ec::ControlMode::kFidelityModel, 1e-3, 0.999, 1);
+  ec::ErrorController low(ec::ControlMode::kFidelityModel, .001, 1);
   low.reject(scale_quality(2.0));
   CHECK(low.proposal().factor == 1.5 * 0.0625);
-  ec::ErrorController high(ec::ControlMode::kFidelityModel, 1e-3, 0.999, 1);
+  ec::ErrorController high(ec::ControlMode::kFidelityModel, .001, 1);
   high.reject(scale_quality(1.0006));
   CHECK(high.proposal().factor == 1.5 * 0.5);
 }
 
 TEST_CASE("six lossy failures fall back to exact without erasing earlier ledger",
           "[compression][control]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, 0.999, 2);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2);
   controller.commit(rotation_quality(0.01, 1.0001));
   const double angle = controller.used_angle();
   const double log_norm = controller.used_log_norm();
@@ -210,7 +201,6 @@ TEST_CASE("six lossy failures fall back to exact without erasing earlier ledger"
   }
   CHECK(controller.proposal().exact);
   CHECK(controller.proposal().attempt == 6);
-  CHECK(controller.proposal().native_tolerance(1.0, 1) == 0.0);
   CHECK_FALSE(controller.accepts(scale_quality(1.0000001)));  // raw must be exact
   CHECK_THROWS_AS(controller.reject(bad), std::runtime_error);
   REQUIRE(controller.accepts(scale_quality(1.0)));
@@ -222,7 +212,7 @@ TEST_CASE("six lossy failures fall back to exact without erasing earlier ledger"
 
 TEST_CASE("H factor exploration preserves the ledger and rejection count",
           "[compression][control]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2);
   controller.commit(rotation_quality(.01, 1.0001));
   const auto bad = scale_quality(1.002);
   REQUIRE_FALSE(controller.accepts(bad));
@@ -251,7 +241,7 @@ TEST_CASE("H factor exploration preserves the ledger and rejection count",
 
 TEST_CASE("H factor exploration rejects invalid factors and exact proposals",
           "[compression][control]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 1);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 1);
   for (const double factor : {0.0, -1.0, std::numeric_limits<double>::infinity(),
                               std::numeric_limits<double>::quiet_NaN(),
                               std::numeric_limits<double>::denorm_min()}) {
@@ -260,11 +250,11 @@ TEST_CASE("H factor exploration rejects invalid factors and exact proposals",
     CHECK(controller.proposal().attempt == 0);
     CHECK(controller.completed_stages() == 0);
   }
-  for (const auto mode : {ec::ControlMode::kExact, ec::ControlMode::kRms}) {
-    ec::ErrorController other(mode, 1e-3, .999, 1);
+  for (const auto mode : {ec::ControlMode::kExact}) {
+    ec::ErrorController other(mode, .001, 1);
     CHECK_THROWS_AS(other.set_trial_factor(2.0), std::logic_error);
   }
-  ec::ErrorController no_loss(ec::ControlMode::kFidelityModel, 1e-3, 1.0, 1);
+  ec::ErrorController no_loss(ec::ControlMode::kFidelityModel, 0.0, 1);
   CHECK_THROWS_AS(no_loss.set_trial_factor(2.0), std::logic_error);
   for (unsigned i = 0; i < 6; ++i) controller.reject(scale_quality(2.0));
   CHECK_THROWS_AS(controller.set_trial_factor(2.0), std::logic_error);
@@ -274,7 +264,7 @@ TEST_CASE("H factor exploration rejects invalid factors and exact proposals",
 
 TEST_CASE("signed norm changes can cancel without resetting the ledger",
           "[compression][control]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, 0.999, 2);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2);
   controller.commit(scale_quality(0.9999));
   REQUIRE(controller.used_log_norm() < 0.0);
   controller.commit(scale_quality(1.0 / 0.9999));
@@ -283,16 +273,15 @@ TEST_CASE("signed norm changes can cancel without resetting the ledger",
 }
 
 TEST_CASE("empty plans and zero loss budgets use exact behavior", "[compression][control]") {
-  ec::ErrorController empty(ec::ControlMode::kFidelityModel, 1e-3, 0.999, 0);
+  ec::ErrorController empty(ec::ControlMode::kFidelityModel, .001, 0);
   CHECK(empty.complete());
   CHECK(empty.used_angle() == 0.0);
   CHECK(empty.used_log_norm() == 0.0);
   CHECK_THROWS_AS(empty.proposal(), std::logic_error);
   CHECK_FALSE(empty.accepts(scale_quality(1.0)));
 
-  for (const auto mode : {ec::ControlMode::kExact, ec::ControlMode::kRms,
-                          ec::ControlMode::kFidelityModel}) {
-    ec::ErrorController controller(mode, 0.0, 1.0, 1);
+  for (const auto mode : {ec::ControlMode::kExact, ec::ControlMode::kFidelityModel}) {
+    ec::ErrorController controller(mode, 0.0, 1);
     CHECK(controller.proposal().exact);
     CHECK_FALSE(controller.accepts(scale_quality(1.00001)));
     controller.commit(scale_quality(1.0));
@@ -304,11 +293,11 @@ TEST_CASE("empty plans and zero loss budgets use exact behavior", "[compression]
 
 TEST_CASE("controller rejects invalid configuration", "[compression][control]") {
   const auto mode = ec::ControlMode::kFidelityModel;
-  CHECK_THROWS_AS(ec::ErrorController(mode, -1.0, 0.999, 1), std::invalid_argument);
-  CHECK_THROWS_AS(ec::ErrorController(mode, 1e-3, 0.0, 1), std::invalid_argument);
-  CHECK_THROWS_AS(ec::ErrorController(mode, 1e-3, 1.1, 1), std::invalid_argument);
-  CHECK_THROWS_AS(ec::ErrorController(mode, std::nan(""), 0.999, 1), std::invalid_argument);
-  CHECK_THROWS_AS(ec::ErrorController(mode, 1e-3, std::nan(""), 1), std::invalid_argument);
-  CHECK_THROWS_AS(ec::ErrorController(static_cast<ec::ControlMode>(99), 1e-3, 0.999, 1),
+  for (const double budget : {-1.0, 1.0, std::numeric_limits<double>::infinity(),
+                              std::numeric_limits<double>::quiet_NaN()})
+    CHECK_THROWS_AS(ec::ErrorController(mode, budget, 1), std::invalid_argument);
+  CHECK_THROWS_AS(ec::ErrorController(static_cast<ec::ControlMode>(99), .001, 1),
+                  std::invalid_argument);
+  CHECK_THROWS_AS(ec::ErrorController(mode, .001, 1, static_cast<compqsim::FidelityStrategy>(99)),
                   std::invalid_argument);
 }

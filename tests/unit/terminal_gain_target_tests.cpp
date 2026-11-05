@@ -45,7 +45,6 @@ TEST_CASE("terminal raw H model centers using the actually rounded float gain",
   // Independent exact-center case: S=1/4, k=2 and total gain1.
   const auto exact=ec::terminal_gain_target(.5f,.25,.25);
   REQUIRE(exact.available);CHECK(exact.gain==1);
-  CHECK(exact.scale_squared==4);
   CHECK(exact.predicted_min_H_after==1);
 }
 

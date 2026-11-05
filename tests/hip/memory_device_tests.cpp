@@ -359,8 +359,6 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   // 编码/持久化影响(临时编码缓冲按槽位串行复用,流序保证)。
   const compqsim::Circuit circuit = mixed_circuit(10);
   compqsim::Options options = raw_options(4, 6);
-  options.codec = "hipsz";
-  options.abs_error_bound = 1e-6;
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
   auto context = compqsim::create_execution_context(options, p);
   compqsim::CompressedState state(p.layout, 0, 1);

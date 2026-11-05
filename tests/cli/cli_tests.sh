@@ -52,8 +52,8 @@ bell="$data/qasm/bell.qasm"
 
 expect_status "help exits 0" 0 "$cli" --help
 expect_in "help mentions --qasm" "--qasm" "$last_out"
-expect_in "help documents error controls" "--error-control abs|rms|fidelity" "$last_out"
-expect_in "help documents default codec" "Defaults: pfpl_raw" "$last_out"
+expect_in "help documents four profiles" "triangle-aos, triangle-soa, rss-aos, rss-soa" "$last_out"
+expect_in "help documents default budget" "Defaults: triangle-aos, ABS/H budget0.001" "$last_out"
 expect_status "no args prints help" 0 "$cli"
 expect_status "version exits 0" 0 "$cli" --version
 expect_status "help rejects extra args" 2 "$cli" --help extra
@@ -83,39 +83,40 @@ expect_status "unsupported if exits 2" 2 "$cli" --qasm "$data/qasm/reject/if_3q.
   --check-circuit
 expect_in "if error carries location" ":11:1:" "$last_err"
 
-expect_status "unknown error control" 2 "$cli" --qasm "$bell" --simulate --error-control unknown
-expect_in "unknown control diagnostic" "unknown --error-control" "$last_err"
-expect_status "missing error control value" 2 "$cli" --qasm "$bell" --simulate --error-control
-expect_in "missing control diagnostic" "missing value" "$last_err"
-expect_status "ABS conflicts with fidelity" 2 "$cli" --qasm "$bell" --simulate --abs-error-bound 1e-6 --error-control fidelity
-expect_in "ABS conflict diagnostic" "conflicts" "$last_err"
-expect_status "ABS conflicts with RMS in reverse order" 2 "$cli" --qasm "$bell" --simulate --error-control rms --abs-error-bound 1e-6
-expect_in "reverse conflict diagnostic" "conflicts" "$last_err"
-expect_status "reject nonfinite RMS tolerance" 2 "$cli" --qasm "$bell" --simulate --rms-tolerance nan
-expect_status "reject malformed numeric suffix" 2 "$cli" --qasm "$bell" --simulate --fidelity-target 0.999junk
-expect_status "reject impossible fidelity" 2 "$cli" --qasm "$bell" --simulate --fidelity-target 1.1
-expect_status "reject zero RMS tolerance" 2 "$cli" --qasm "$bell" --simulate --error-control rms --rms-tolerance 0
+for flag in --codec --mode --hipsz-layout --error-control --abs-error-bound --eb --epsilon \
+            --rms-tolerance --fidelity-target --h-min --fidelity-proposal --fidelity-layout \
+            --fidelity-predictor --fidelity-abs-bound; do
+  expect_status "retired $flag exits2" 2 "$cli" --qasm "$bell" --simulate "$flag" old
+  expect_in "retired $flag diagnostic" "retired compression option" "$last_err"
+done
+expect_status "unknown profile" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile unknown
+expect_status "missing profile value" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile
+expect_status "duplicate profile" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile triangle-aos --fidelity-profile rss-soa
+expect_status "duplicate budget" 2 "$cli" --qasm "$bell" --simulate --abs-budget .001 --abs-budget .002
+for budget in nan inf .001x -.001 1 1e-20; do
+  expect_status "invalid budget $budget" 2 "$cli" --qasm "$bell" --simulate --abs-budget "$budget"
+done
 expect_status "reject negative block size" 2 "$cli" --qasm "$bell" --simulate --block-qubits -1
 
+for profile in triangle-aos triangle-soa rss-aos rss-soa; do
+  if [[ "$mode" == "cpu-only" ]]; then
+    expect_status "valid $profile parsed without runtime" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --abs-budget .001
+    expect_in "valid $profile reaches runtime guard" "requires HIP and MPI support" "$last_err"
+  else
+    expect_status "simulate $profile exits0" 0 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --abs-budget .001
+    expect_fp32_norm "$profile prints norm"
+    expect_in "$profile selected" "profile=$profile" "$last_out"
+    expect_in "$profile compression statistics" "compression:" "$last_out"
+  fi
+done
 if [[ "$mode" == "cpu-only" ]]; then
-  expect_status "valid RMS reaches unavailable runtime" 2 "$cli" --qasm "$bell" --simulate --codec pfpl_raw --error-control rms --rms-tolerance 1e-3
-  expect_in "valid RMS parsed" "requires HIP and MPI support" "$last_err"
-  expect_status "legacy ABS selects ABS" 2 "$cli" --qasm "$bell" --simulate --codec hipsz --abs-error-bound 1e-6
-  expect_in "legacy ABS parsed" "requires HIP and MPI support" "$last_err"
+  expect_status "zero budget parsed" 2 "$cli" --qasm "$bell" --simulate --abs-budget 0
+  expect_in "zero budget reaches runtime guard" "requires HIP and MPI support" "$last_err"
 else
-
-# --simulate 主路径:小电路进真实引擎,退出码 0 且输出范数行(此前
-# 只测了 --check-circuit/--dump-circuit 与报错路径)。
-expect_status "simulate bell exit 0" 0 "$cli" --qasm "$bell" --simulate --codec raw
-expect_fp32_norm "simulate prints norm"
-expect_status "simulate hipsz exit 0" 0 "$cli" --qasm "$bell" --simulate --codec hipsz --abs-error-bound 1e-6
-expect_fp32_norm "simulate hipsz norm"
-expect_in "legacy ABS reports selected control" "control=abs" "$last_out"
-expect_status "default fidelity simulation" 0 "$cli" --qasm "$bell" --simulate
-expect_in "default control reported" "codec=pfpl_raw control=fidelity" "$last_out"
-expect_status "explicit RMS simulation" 0 "$cli" --qasm "$bell" --simulate --codec pfpl_raw --error-control rms --rms-tolerance 1e-3
-expect_in "RMS control reported" "control=rms" "$last_out"
-expect_in "compression statistics reported" "compression:" "$last_out"
+  expect_status "default profile simulation" 0 "$cli" --qasm "$bell" --simulate
+  expect_in "default profile reported" "profile=triangle-aos" "$last_out"
+  expect_status "zero budget uses exact boundary" 0 "$cli" --qasm "$bell" --simulate --abs-budget 0
+  expect_fp32_norm "zero budget norm"
 fi
 
 echo "cli_tests: $pass passed, $fail failed"

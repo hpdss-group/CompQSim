@@ -58,7 +58,6 @@ TEST_CASE("simulate_corpus_mqt_hip", "[corpus][mqt][simulate]") {
 
     options.codec = "raw";
 
-    options.error_control = compqsim::ErrorControl::kAbsolute;
     auto result = compqsim::simulate(circuit, options);
 
     // 全索引批量查询(按块合并,每块只解码一次);global_phase 恰乘一次。

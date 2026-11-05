@@ -13,19 +13,14 @@
 using compqsim::Options;
 
 TEST_CASE("options defaults are valid", "[options]") {
-  // 只钉外部承诺的默认语义(auto 设备、pfpl_raw/H 控制、零 ABS 参数、默认可
-  // 通过校验);内部调参默认(block/group/聚合/预算)是实现自由,不逐项
-  // 钉板 —— 它们的行为契约由各自的使用方测试覆盖。
   Options options;
-  REQUIRE(options.device_id == -1);  // auto:可见设备数/local rank 规则解析
-  REQUIRE(options.codec == "pfpl_raw");
-  REQUIRE(options.error_control == compqsim::ErrorControl::kFidelity);
-  REQUIRE(options.fidelity_target == 0.999);
-  REQUIRE(options.fidelity_proposal == compqsim::FidelityProposal::kPlaneRms);
-  REQUIRE(options.fidelity_layout == compqsim::FidelityLayout::kPlanar);
-  REQUIRE(options.fidelity_predictor == compqsim::FidelityPredictor::kBaseline);
-  REQUIRE(options.fidelity_abs_error_bound == 0.0);
-  REQUIRE(options.abs_error_bound == 0.0);
+  CHECK(options.device_id == -1);
+  CHECK(options.codec == "pfpl_raw");
+  CHECK(options.fidelity_strategy == compqsim::FidelityStrategy::kTriangle);
+  CHECK(options.fidelity_layout == compqsim::FidelityLayout::kInterleaved);
+  CHECK(options.fidelity_error_budget == .001);
+  CHECK(options.fidelity_target() == 1.0 - .001);
+  static_assert(noexcept(options.fidelity_target()));
   REQUIRE_NOTHROW(options.validate());
 }
 
@@ -84,32 +79,15 @@ TEST_CASE("options validates block and group widths", "[options]") {
   CHECK_THROWS_AS(block_above_group.validate(), std::invalid_argument);
 }
 
-TEST_CASE("options validates codec and error bound", "[options]") {
-  Options bad_codec;
-  bad_codec.codec = "cuda";
-  CHECK_THROWS_AS(bad_codec.validate(), std::invalid_argument);
-
-  Options hipsz;
-  hipsz.codec = "hipsz";
-  hipsz.error_control = compqsim::ErrorControl::kAbsolute;
-  hipsz.abs_error_bound = 1e-6;
-  REQUIRE_NOTHROW(hipsz.validate());
-
-  Options zero_bound;
-  zero_bound.codec = "hipsz";
-  zero_bound.error_control = compqsim::ErrorControl::kAbsolute;
-  CHECK_THROWS_AS(zero_bound.validate(), std::invalid_argument);
-
-  Options nan_bound;
-  nan_bound.codec = "hipsz";
-  nan_bound.error_control = compqsim::ErrorControl::kAbsolute;
-  nan_bound.abs_error_bound = std::nan("");
-  CHECK_THROWS_AS(nan_bound.validate(), std::invalid_argument);
-
-  Options raw_with_bound;
-  raw_with_bound.codec = "raw";
-  raw_with_bound.abs_error_bound = 1e-6;
-  CHECK_THROWS_AS(raw_with_bound.validate(), std::invalid_argument);
+TEST_CASE("options rejects retired codecs and keeps internal Raw", "[options]") {
+  for (const auto* codec : {"hipsz", "pfpl", "pfpl_xor", "pcodec", "cuda"}) {
+    Options options;
+    options.codec = codec;
+    CHECK_THROWS_AS(options.validate(), std::invalid_argument);
+  }
+  Options exact;
+  exact.codec = "raw";
+  CHECK_NOTHROW(exact.validate());
 }
 
 TEST_CASE("options validates memory budgets", "[options]") {
@@ -123,146 +101,33 @@ TEST_CASE("options validates memory budgets", "[options]") {
   CHECK_THROWS_AS(overflow.validate(), std::invalid_argument);
 }
 
-TEST_CASE("all lossy codecs expose independent ABS RMS and fidelity controls", "[options]") {
-  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec"}) {
-    Options options;
-    options.codec = codec;
-    options.error_control = compqsim::ErrorControl::kAbsolute;
-    options.abs_error_bound = 1e-6;
-    CHECK_NOTHROW(options.validate());
-    for (const auto mode : {compqsim::ErrorControl::kRms, compqsim::ErrorControl::kFidelity}) {
-      options.error_control = mode;
-      CHECK_THROWS_AS(options.validate(), std::invalid_argument);  // explicit ABS conflicts
-      options.abs_error_bound = 0.0;
+TEST_CASE("options has exactly four strategy and layout combinations", "[options][fidelity]") {
+  for (const auto strategy : {compqsim::FidelityStrategy::kTriangle, compqsim::FidelityStrategy::kRss}) {
+    for (const auto layout : {compqsim::FidelityLayout::kInterleaved, compqsim::FidelityLayout::kPlanar}) {
+      Options options;
+      options.fidelity_strategy = strategy;
+      options.fidelity_layout = layout;
       CHECK_NOTHROW(options.validate());
-      options.abs_error_bound = 1e-6;
     }
   }
-  Options bad;
-  bad.error_control = static_cast<compqsim::ErrorControl>(99);
-  CHECK_THROWS_AS(bad.validate(), std::invalid_argument);
-  for (const double value : {0.0, -1.0, std::nan(""), std::numeric_limits<double>::infinity()}) {
-    Options rms;
-    rms.rms_tolerance = value;
-    CHECK_THROWS_AS(rms.validate(), std::invalid_argument);
-    Options fidelity;
-    fidelity.fidelity_target = value;
-    CHECK_THROWS_AS(fidelity.validate(), std::invalid_argument);
-  }
-  Options impossible;
-  impossible.fidelity_target = 1.001;
-  CHECK_THROWS_AS(impossible.validate(), std::invalid_argument);
+  Options strategy;
+  strategy.fidelity_strategy = static_cast<compqsim::FidelityStrategy>(99);
+  CHECK_THROWS_AS(strategy.validate(), std::invalid_argument);
+  Options layout;
+  layout.fidelity_layout = static_cast<compqsim::FidelityLayout>(99);
+  CHECK_THROWS_AS(layout.validate(), std::invalid_argument);
 }
 
-TEST_CASE("absolute fidelity proposals require a separate finite positive bound and H control",
-          "[options][fidelity-absolute]") {
-  Options absolute;
-  absolute.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
-  absolute.fidelity_abs_error_bound = 1e-6;
-  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec"}) {
-    absolute.codec = codec;
-    CHECK_NOTHROW(absolute.validate());
-  }
-  absolute.codec = "pfpl_raw";
-  for (const double value : {0.0, -1.0, std::nan(""), std::numeric_limits<double>::infinity()}) {
-    Options invalid = absolute;
-    invalid.fidelity_abs_error_bound = value;
-    CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
-  }
-  Options wrong_control = absolute;
-  wrong_control.error_control = compqsim::ErrorControl::kRms;
-  CHECK_THROWS_AS(wrong_control.validate(), std::invalid_argument);
-  wrong_control.error_control = compqsim::ErrorControl::kAbsolute;
-  wrong_control.abs_error_bound = 1e-6;
-  CHECK_THROWS_AS(wrong_control.validate(), std::invalid_argument);
-  Options raw = absolute;
-  raw.codec = "raw";
-  CHECK_THROWS_AS(raw.validate(), std::invalid_argument);
-  Options wrong_bound = absolute;
-  wrong_bound.abs_error_bound = 1e-6;
-  CHECK_THROWS_AS(wrong_bound.validate(), std::invalid_argument);
-  Options unused_bound;
-  unused_bound.fidelity_abs_error_bound = 1e-6;
-  CHECK_THROWS_AS(unused_bound.validate(), std::invalid_argument);
-  Options unknown;
-  unknown.fidelity_proposal = static_cast<compqsim::FidelityProposal>(99);
-  CHECK_THROWS_AS(unknown.validate(), std::invalid_argument);
-  absolute.fidelity_target = 1.0;  // Exact fallback remains a valid H request.
-  CHECK_NOTHROW(absolute.validate());
-}
-
-TEST_CASE("hipSZ layout selection preserves both ABS paths", "[options][hipsz-layout]") {
+TEST_CASE("one fidelity budget derives H without a second parameter", "[options][fidelity]") {
   Options options;
-  options.codec = "hipsz";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
-  options.abs_error_bound = 1e-6;
-  CHECK(options.hipsz_layout == compqsim::HipSZLayout::kInterleaved);
+  options.fidelity_error_budget = .002;
+  CHECK(options.fidelity_target() == 1.0 - .002);
   CHECK_NOTHROW(options.validate());
-  options.hipsz_layout = compqsim::HipSZLayout::kPlanar;
+  options.fidelity_error_budget = 0.0;
+  CHECK(options.fidelity_target() == 1.0);
   CHECK_NOTHROW(options.validate());
-  options.hipsz_layout = static_cast<compqsim::HipSZLayout>(99);
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-}
-
-TEST_CASE("interleaved fidelity layout requires a lossy H configuration", "[options][fidelity-aos]") {
-  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec"}) {
-    Options options;
-    options.codec = codec;
-    options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
-    CHECK_NOTHROW(options.validate());
-    options.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
-    options.fidelity_abs_error_bound = 1e-6;
-    CHECK_NOTHROW(options.validate());
+  for (const auto budget : {-1.0, 1.0, 1.001, std::nan(""), std::numeric_limits<double>::infinity()}) {
+    options.fidelity_error_budget = budget;
+    CHECK_THROWS_AS(options.validate(), std::invalid_argument);
   }
-  Options invalid;
-  invalid.fidelity_layout = static_cast<compqsim::FidelityLayout>(99);
-  CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
-  invalid.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
-  invalid.codec = "raw";
-  CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
-  invalid.codec = "pfpl_raw";
-  invalid.error_control = compqsim::ErrorControl::kRms;
-  CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
-  invalid.error_control = compqsim::ErrorControl::kAbsolute;
-  invalid.abs_error_bound = 1e-6;
-  CHECK_THROWS_AS(invalid.validate(), std::invalid_argument);
-}
-
-TEST_CASE("calibrated prediction requires a lossy H codec with ABS proposals", "[options][fidelity-prediction]") {
-  Options options;
-  options.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
-  options.fidelity_abs_error_bound = 1e-6;
-  CHECK_NOTHROW(options.validate());
-  options.codec = "raw";
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.codec = "pfpl_raw";
-  options.error_control = compqsim::ErrorControl::kRms;
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-}
-
-
-
-TEST_CASE("fidelity strategies reject unknown and incompatible modes", "[options][fidelity-strategy]") {
-  Options options;
-  CHECK(options.fidelity_strategy == compqsim::FidelityStrategy::kTriangle);
-  options.fidelity_strategy = compqsim::FidelityStrategy::kRss;
-  CHECK_NOTHROW(options.validate());
-  options.error_control = compqsim::ErrorControl::kRms;
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.error_control = compqsim::ErrorControl::kFidelity;
-  options.codec = "raw";
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.codec = "pfpl_raw";
-  options.fidelity_strategy = static_cast<compqsim::FidelityStrategy>(99);
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-}
-
-TEST_CASE("fidelity predictor rejects retired and unknown selectors", "[options][fidelity-prediction]") {
-  Options options;
-  options.fidelity_predictor = static_cast<compqsim::FidelityPredictor>(1);
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
-  options.fidelity_predictor = static_cast<compqsim::FidelityPredictor>(99);
-  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
 }

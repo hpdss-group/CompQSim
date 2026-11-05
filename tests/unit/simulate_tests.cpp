@@ -24,7 +24,6 @@ TEST_CASE("simulate reports the missing execution engine", "[simulate]") {
   const auto circuit = CircuitBuilder(2).h(0).cnot(0, 1).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
 
   bool threw = false;
   std::string message;

@@ -115,14 +115,10 @@ TEST_CASE("benchmark H gate retains amplitude scale and rejects both sides of on
 
 TEST_CASE("benchmark default options defer to production planner and packing", "[benchmark][options]") {
   compqsim_bench::Args args;
-  REQUIRE(arguments({"bench", "--qasm", "unused.qasm", "--codec", "raw"}, args));
+  REQUIRE(arguments({"bench", "--qasm", "unused.qasm"}, args));
   CHECK(args.block_qubits == 0);
   CHECK(args.group_qubits == 0);
-  compqsim::Options options;
-  options.codec = args.codec;
-  options.error_control = args.error_control;
-  options.block_qubits = args.block_qubits;
-  options.group_qubits = args.group_qubits;
+  const compqsim::Options options = compqsim_bench::make_options(args);
   const auto cfg = compqsim::resolve_plan_config(options, 20);
   CHECK(cfg.block_qubits == 16);
   CHECK(cfg.group_qubits == 20);
@@ -132,10 +128,10 @@ TEST_CASE("benchmark default options defer to production planner and packing", "
   CHECK(args.aggregate_bytes == (std::uint64_t{4} << 20));
 
   compqsim_bench::Args ref_args;
-  CHECK(arguments({"bench", "--qasm", "unused.qasm", "--codec", "raw", "--verify", "ref-h",
-                   "--h-min", ".999", "--state-format", "binary-fp64"}, ref_args));
+  CHECK(arguments({"bench", "--qasm", "unused.qasm", "--verify", "ref-h",
+                   "--abs-budget", ".001", "--state-format", "binary-fp64"}, ref_args));
   compqsim_bench::Args bad_h;
-  CHECK_FALSE(arguments({"bench", "--qasm", "unused.qasm", "--h-min", "nan"}, bad_h));
+  CHECK_FALSE(arguments({"bench", "--qasm", "unused.qasm", "--abs-budget", "nan"}, bad_h));
   compqsim_bench::Args bad_format;
   CHECK_FALSE(arguments({"bench", "--qasm", "unused.qasm", "--state-format", "float32"}, bad_format));
 }
@@ -280,113 +276,77 @@ TEST_CASE("stage compression average is equal-weight harmonic over completed sta
   CHECK_FALSE(std::isfinite(stage_compression_ratio_mean(stats)));
 }
 
-TEST_CASE("benchmark fixed profiles select strategy layout and shared ABS budget", "[benchmark][profiles]") {
+TEST_CASE("benchmark four profiles preserve budget and select the actual layout", "[benchmark][profiles]") {
   using namespace compqsim;
   for (const auto* name : {"triangle-aos", "triangle-soa", "rss-aos", "rss-soa"}) {
     compqsim_bench::Args args;
-    REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-profile", name}, args));
+    REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--meta", "c.meta",
+        "--fidelity-profile", name, "--abs-budget", ".001", "--warmup", "1", "--repeats", "2",
+        "--verify", "ref-h", "--state-format", "binary-fp64", "--state-file", "c.f64",
+        "--label", "four-profiles", "--out", "runner.jsonl"}, args));
     const std::string profile = name;
+    const bool soa = profile.substr(profile.size() - 3) == "soa";
+    const Options options = compqsim_bench::make_options(args);
     CHECK(args.fidelity_profile == profile);
-    CHECK(args.fidelity_strategy == (profile.rfind("rss-", 0) == 0
+    CHECK(options.fidelity_strategy == (profile.rfind("rss-", 0) == 0
         ? FidelityStrategy::kRss : FidelityStrategy::kTriangle));
-    CHECK(args.fidelity_layout == (profile.substr(profile.size() - 3) == "aos"
-        ? FidelityLayout::kInterleaved : FidelityLayout::kPlanar));
-    CHECK(args.fidelity_proposal == FidelityProposal::kAbsolute);
-    CHECK(args.fidelity_predictor == FidelityPredictor::kCalibrated);
-    REQUIRE(args.abs_budget.has_value());
-    CHECK(*args.abs_budget == .001);
-    CHECK(args.fidelity_target == 1.0 - *args.abs_budget);
-    CHECK(args.h_min == args.fidelity_target);
+    CHECK(options.fidelity_layout == (soa ? FidelityLayout::kPlanar : FidelityLayout::kInterleaved));
+    CHECK(options.fidelity_error_budget == .001);
+    CHECK(options.fidelity_target() == 1.0 - .001);
+    CHECK_NOTHROW(options.validate());
+    compqsim_bench::Args exact;
+    REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-profile", name,
+                       "--abs-budget", "0"}, exact));
+    CHECK(compqsim_bench::make_options(exact).fidelity_target() == 1.0);
+    const ExecutionSessionInfo session{};
+    const std::vector<std::pair<std::string, std::string>> meta;
+    const compqsim_bench::RecordCtx context{args, session, meta};
+    const auto record = compqsim_bench::build_record(context, "prepared", "");
+    CHECK(record.find(soa ? "\"workspace_layout\":\"soa\"" : "\"workspace_layout\":\"aos\"") != std::string::npos);
+    for (const auto* retired_field : {"error_control", "rms_tolerance", "hipsz_layout",
+                                      "fidelity_proposal", "fidelity_predictor", "fidelity_abs_error_bound", "h_min"})
+      CHECK(record.find("\"" + std::string(retired_field) + "\":") == std::string::npos);
   }
-  compqsim_bench::Args unknown;
-  CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-profile", "unknown"}, unknown));
-  for (const auto& extra : std::vector<std::vector<std::string>>{
-           {"--fidelity-profile", "unknown"}, {"--codec", "raw"},
-           {"--error-control", "rms"}, {"--fidelity-layout", "planar"},
-           {"--fidelity-target", ".99"}, {"--fidelity-proposal", "rms"},
-           {"--abs-error-bound", ".001"}, {"--fidelity-profile", "rss-soa"}}) {
-    std::vector<std::string> argv{"bench", "--qasm", "c.qasm",
-                                  "--fidelity-profile", "triangle-soa"};
-    argv.insert(argv.end(), extra.begin(), extra.end());
-    compqsim_bench::Args bad;
-    CHECK_FALSE(arguments(argv, bad));
-  }
-}
-
-TEST_CASE("shared ABS budget retains the accepted H mapping and rejects ambiguity", "[benchmark][abs-budget]") {
   compqsim_bench::Args defaults;
   REQUIRE(arguments({"bench", "--qasm", "c.qasm"}, defaults));
-  REQUIRE(defaults.abs_budget.has_value());
-  CHECK(*defaults.abs_budget == .001);
-  CHECK(defaults.fidelity_target == .999);
-  CHECK(defaults.h_min == .999);
-  compqsim_bench::Args selected;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-profile", "rss-soa",
-                     "--abs-budget", ".002"}, selected));
-  CHECK(selected.fidelity_target == .998);
-  CHECK(selected.h_min == .998);
-  compqsim_bench::Args native;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--codec", "hipsz",
-                     "--error-control", "abs", "--abs-budget", ".001"}, native));
-  CHECK(native.abs_budget == .001);
-  CHECK(native.error_control == compqsim::ErrorControl::kAbsolute);
-  for (const auto* budget : {"0", "1", "-.001", "nan", "inf", ".001x", "1e-20"}) {
+  CHECK(defaults.fidelity_profile == "triangle-aos");
+}
+
+TEST_CASE("benchmark keeps the original ABS budget double and rejects ambiguous input", "[benchmark][profiles]") {
+  compqsim_bench::Args args;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", ".001"}, args));
+  const auto options = compqsim_bench::make_options(args);
+  CHECK(options.fidelity_error_budget == .001);
+  // Reconstructing the budget from rounded H would change the seed.
+  CHECK(options.fidelity_error_budget != 1.0 - options.fidelity_target());
+  for (const auto* budget : {"1", "-.001", "nan", "inf", ".001x", "1e-20"}) {
     compqsim_bench::Args bad;
     CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", budget}, bad));
   }
   for (const auto& extra : std::vector<std::vector<std::string>>{
-           {"--fidelity-target", ".999"}, {"--h-min", ".999"},
-           {"--rms-tolerance", ".001"}, {"--abs-error-bound", ".001"},
-           {"--error-control", "rms"}, {"--codec", "raw"},
-           {"--abs-budget", ".001"}}) {
-    std::vector<std::string> argv{"bench", "--qasm", "c.qasm", "--abs-budget", ".001"};
+           {"--fidelity-profile", "unknown"},
+           {"--fidelity-profile", "triangle-aos", "--fidelity-profile", "rss-soa"},
+           {"--abs-budget", ".001", "--abs-budget", ".002"}}) {
+    std::vector<std::string> argv{"bench", "--qasm", "c.qasm"};
     argv.insert(argv.end(), extra.begin(), extra.end());
     compqsim_bench::Args bad;
     CHECK_FALSE(arguments(argv, bad));
   }
-  compqsim_bench::Args rms;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--error-control", "rms",
-                     "--rms-tolerance", ".001"}, rms));
-  CHECK_FALSE(rms.abs_budget.has_value());
-  compqsim_bench::Args legacy;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-proposal", "abs",
-                     "--fidelity-abs-bound", "1e-7", "--fidelity-predictor", "calibrated"}, legacy));
-  CHECK_FALSE(legacy.abs_budget.has_value());
-  CHECK(legacy.fidelity_abs_error_bound == 1e-7);
 }
 
-TEST_CASE("retired experimental CLI options fail explicitly", "[benchmark][options]") {
-  for (const auto* flag : {"--pfpl-dither", "--pfpl-dither-seed",
+TEST_CASE("retired compression entry points fail explicitly", "[benchmark][options]") {
+  for (const auto* flag : {"--mode", "--codec", "--hipsz-layout", "--error-control",
+                          "--epsilon", "--abs-error-bound", "--rms-tolerance", "--fidelity-target",
+                          "--h-min", "--fidelity-proposal", "--fidelity-layout", "--fidelity-predictor",
+                          "--fidelity-abs-bound", "--fidelity-search", "--pfpl-dither", "--pfpl-dither-seed",
                           "--pfpl-dither-zero-threshold", "--fidelity-gate-budget",
-                          "--fidelity-plane-tolerances", "--fidelity-rms-calibration", "--fidelity-search"}) {
+                          "--fidelity-plane-tolerances", "--fidelity-rms-calibration"}) {
+    std::vector<std::string> words{"bench", "--qasm", "c.qasm", flag, "0"};
+    std::vector<char*> argv;
+    for (auto& word : words) argv.push_back(word.data());
     compqsim_bench::Args args;
-    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", flag, "0"}, args));
-  }
-}
-
-TEST_CASE("retired feedback predictor fails explicitly", "[benchmark][options]") {
-  compqsim_bench::Args args;
-  CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-predictor", "feedback"}, args));
-}
-
-TEST_CASE("SoA gate A/B commands parse on CPU and report the actual workspace selector",
-          "[benchmark][profiles][workspace]") {
-  for (const auto* profile : {"triangle-soa", "rss-soa", "triangle-aos", "rss-aos"}) {
-    compqsim_bench::Args args;
-    REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--meta", "c.meta",
-        "--mode", "blocked", "--codec", "pfpl_raw", "--fidelity-profile", profile,
-        "--abs-budget", ".001", "--warmup", "1", "--repeats", "2",
-        "--verify", "ref-h", "--state-format", "binary-fp64", "--state-file", "c.f64",
-        "--label", "soa-gate-ab", "--out", "runner.jsonl"}, args));
-    CHECK(args.h_min == .999);
-    CHECK(args.fidelity_target == .999);
-    const compqsim::ExecutionSessionInfo session{};
-    const std::vector<std::pair<std::string, std::string>> meta;
-    const compqsim_bench::RecordCtx context{args, session, meta};
-    const auto record = compqsim_bench::build_record(context, "prepared", "");
-    const std::string name = profile;
-    const bool soa = name.substr(name.size() - 3) == "soa";
-    CHECK(record.find(soa ? "\"workspace_layout\":\"soa\""
-                          : "\"workspace_layout\":\"aos\"") != std::string::npos);
+    std::string error;
+    CHECK_FALSE(compqsim_bench::parse_args(static_cast<int>(argv.size()), argv.data(), args, error));
+    CHECK(error.find("retired compression option") != std::string::npos);
   }
 }

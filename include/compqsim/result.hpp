@@ -28,7 +28,6 @@ struct CompressionTrialStats {
   bool feasible = false;  // Passed the unchanged controller; may not be selected.
   unsigned search_probe = 0;  // 0 = ordinary attempt; positive = fixed triangle terminal probe.
   bool exact = false;
-  bool dynamic_lambda_active = false;
   bool dynamic_model_valid = false;
   bool dynamic_budget_feedback_active = false;
   unsigned dynamic_update_reason = 0;
@@ -38,8 +37,7 @@ struct CompressionTrialStats {
   double dynamic_observed_energy = 0, dynamic_mismatch = 0;
   double dynamic_energy_log_error = 0, dynamic_norm_budget_error = 0;
   double dynamic_lower_slack = 0, dynamic_upper_slack = 0;
-  bool compensated_response_active = false;
-  bool invalid_recovery_active = false, invalid_recovery_applied = false;
+  bool invalid_recovery_applied = false;
   bool invalid_compensation_raw_fallback = false;
   unsigned invalid_quality_reason = 0, invalid_recovery_origin = 0;
   double recovery_anchor_absolute_bound = 0.0, recovery_invalid_ceiling = 0.0;
@@ -55,11 +53,11 @@ struct CompressionTrialStats {
   float compensated_gain = 1.0f;
   double tau = 0.0;
   double factor = 0.0;
-  double absolute_bound = 0.0;  // Uniform ABS proposal, zero for RMS-derived/exact.
+  double absolute_bound = 0.0;  // Uniform ABS proposal, zero for exact.
   double relative_l2 = 0.0;
   double angle = 0.0;
   double log_norm = 0.0;
-  // Terminal reconstruction experiment: unscaled fields are measured; corrected
+  // Norm reconstruction: unscaled fields are measured; corrected
   // angle/log_norm and the rounding interval are analytical, not a second scan.
   bool norm_gain_active = false;
   // Final-stage proposal using only this candidate's existing empirical model.
@@ -104,7 +102,7 @@ struct RunStats {
   // Codec work includes rejected attempts. Trial records distinguish selected work.
   // Quality and these synchronous codec counters are collected in every build.
   std::vector<CompressionTrialStats> compression_trials;
-  // All codecs and control modes, including native ABS, in stage order.
+  // All four profiles and internal exact fixtures, in stage order.
   // Independent of profiling; empty when the plan contains no stages.
   std::vector<StageStorageStats> stage_storage;
   std::uint64_t native_compress_calls = 0;
@@ -114,14 +112,14 @@ struct RunStats {
   double codec_compress_ms = 0.0;
   double codec_validation_ms = 0.0;
   double codec_decode_ms = 0.0;
-  double codec_split_join_ms = 0.0;
+  double codec_prepare_ms = 0.0;
   // 计数
   std::uint64_t stages = 0;
   std::uint64_t groups = 0;
   std::uint64_t blocks_materialized = 0;  // 解码进工作集的块次
   std::uint64_t blocks_encoded = 0;       // 编码写回的块次
   std::uint64_t encode_calls_raw = 0;
-  std::uint64_t encode_calls_hipsz = 0;
+  std::uint64_t encode_calls_lossy = 0;
   std::uint64_t raw_fallbacks = 0;        // 有损编码越支持域/超误差界/更大而落 Raw 的块次
   // 字节
   std::uint64_t bytes_h2d = 0;
@@ -154,7 +152,7 @@ struct RunStats {
   // ④重叠证据(统计构建):预取交换在组计算推进间隙被推进的次数
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
   std::uint64_t async_overlap_polls = 0;
-  // 误差记录(D3):初始化为0;ABS记录请求界,RMS/H记录接受候选的
+  // 误差记录(D3):初始化为0;记录接受候选的
   // 最大实际平面ABS界(精确回退为0)。这是编码界,不是最终态实测误差。
   std::vector<double> encode_round_error_bounds;
   // 时间(毫秒)
@@ -183,7 +181,7 @@ struct StorageSummary {
   std::uint64_t native_planes = 0;
   std::uint64_t raw_planes = 0;
   std::uint64_t zero_planes = 0;
-  std::uint64_t interleaved_blocks = 0;  // Single-stream AoS packets, any native codec.
+  std::uint64_t interleaved_blocks = 0;  // Single-stream AoS packets.
   // Logical global state metadata, charged once across ranks. There is no
   // persisted whole-state wire format; the gain accompanies this result object.
   std::uint64_t state_metadata_bytes = 0;

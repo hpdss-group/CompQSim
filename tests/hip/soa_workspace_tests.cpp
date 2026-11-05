@@ -26,10 +26,7 @@ Options soa_options() {
   options.codec = compression::kCodecPFPLRaw;
   options.block_qubits = 8;
   options.group_qubits = 10;
-  options.fidelity_proposal = FidelityProposal::kAbsolute;
-  options.fidelity_predictor = FidelityPredictor::kCalibrated;
   options.fidelity_layout = FidelityLayout::kPlanar;
-  options.fidelity_abs_error_bound = 1e-6;
   return options;
 }
 
@@ -161,8 +158,7 @@ TEST_CASE("SoA Raw outputs retain bytes while queries and pinned slots are reuse
   DeviceBytes device_output(count);
 
   for (std::uint64_t rank = 0; rank < 4; ++rank) {
-    const auto result = context->encode_block(rank, plan.layout.block_qubits,
-                                              compression::RawParams{});
+    const auto result = context->encode_block(rank, plan.layout.block_qubits);
     REQUIRE(result.meta.codec == compression::kCodecRaw);
     REQUIRE(result.length == count);
     // Reading must not overwrite the unconsumed Raw output's scratch.

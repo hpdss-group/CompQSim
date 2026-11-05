@@ -36,29 +36,15 @@ struct EncodedResult {
   std::uint64_t length = 0;        // 实际编码长度(== meta.payload_len)
   std::uint64_t token = 0;         // 消费身份(上下文校验;防陈旧结果 persist)
   std::uint64_t ws_rank = 0;       // 载荷来源:工作集槽位(Raw/回退)
-  bool from_encoded_io = false;    // 载荷来源:设备编码缓冲(hipSZ 成功路径)
-  // 载荷来源:全零块模板设备缓冲(守护判零的快路径;与逐块压缩输出逐
-  // 字节相同 —— 同一 kernel/几何/全零输入的确定性契约)。
-  bool from_zero_template = false;
+  bool from_encoded_io = false;    // 载荷来源:codec-owned output; Raw AoS borrows its slot.
 };
 
-// ④异步编码推进单元(操作内部状态;无通用 Future):守护结果就绪 →
-// 编码或 Raw 决策 → 编码长度就绪。同一执行槽位至多一个在途 AsyncEncode
-//(与 EncodedResult 的单结果约束同源)。
+// 编码完成状态；载荷仍由单结果token约束，持久化可异步推进。
 struct AsyncEncode {
-  enum class Phase : std::uint8_t {
-    kRawReady = 0,      // Raw/回退:长度即块字节,可直接 persist
-    kGuardPending,      // hipSZ 守护(max-abs)在途
-    kCompressPending,   // 压缩在途,长度未就绪
-    kPlanarReady,       // Synchronous native roundtrip and quality are complete.
-    kInterleavedReady,  // Original hipSZ async guard/compress pipeline is complete.
-    kFailed = 0xFF,     // 推进失败(错误已抛出;终态)
-  };
+  enum class Phase : std::uint8_t { kRawReady, kReady };
   Phase phase = Phase::kRawReady;
   std::uint64_t token = 0;      // 消费身份(转 EncodedResult 时携带)
   std::uint64_t ws_rank = 0;    // 工作集槽位
-  std::uint32_t block_qubits = 0;
-  compression::CodecParams requested;
 };
 
 class ExecutionContext {
@@ -87,20 +73,12 @@ class ExecutionContext {
   virtual void set_valid_range(std::uint64_t amplitudes) = 0;
   // 有效范围内的一致标量乘(组间相对相位用;D4 条件模板使用)。
   virtual void scale_working_set(std::complex<double> factor) = 0;
-  // 设备编码:工作集槽位 rank → 临时编码输出,返回显式编码结果。
-  // Raw:保持原 AoS 载荷字节序;hipSZ:守护+压缩,越支持域或大于
-  // raw 字节时落 Raw 回退并如实写回 meta(D3)。同步语义(查询/初始化
-  // 等安全点路径)= begin_encode + advance_encode 至就绪。
-  virtual EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits,
-                                     const compression::CodecParams& requested) = 0;
+  // 设备编码:阶段试验使用配置的ABS界并测量质量；其他内部调用精确导出Raw。
+  virtual EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits) = 0;
 
-  // ④:启动槽位 rank 的异步编码(Raw 立即 kRawReady;hipSZ 提交守护
-  // 扫描后返回 kGuardPending)。同一槽位至多一个在途 AsyncEncode。
-  virtual AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits,
-                                   const compression::CodecParams& requested) = 0;
-  // 推进:守护结果就绪 → 编码或 Raw 决策;压缩长度就绪 → 填 out 并返回
-  // true(此后可构造 EncodedResult 并 persist)。未就绪返回 false(不阻
-  // 塞)。非有限振幅仍为模拟失败(抛出)。同步等待由调用方循环实现。
+  // 产生编码完成状态；同一上下文至多保留一个未消费结果。
+  virtual AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits) = 0;
+  // 取回已完成的编码结果；返回true后可持久化并消费其token。
   virtual bool advance_encode(AsyncEncode& state, EncodedResult& out) = 0;
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;
   // ①同步语义 —— 返回即字节就绪)。同一结果至多 persist 一次(重复或
@@ -125,9 +103,8 @@ class ExecutionContext {
   // 等待全部已提交设备操作完成(载荷完成边界)。
   virtual void synchronize() = 0;
 
-  // A whole-stage attempt collects quality before any output replaces its source.
-  // Bound is .99*f*tau for RMS-derived proposals, or a common ABS bound when
-  // Options selects absolute H proposals. Exact keeps FP32 bits in either case.
+  // A whole-stage attempt uses one common ABS bound and collects quality before
+  // any candidate replaces its source. Exact preserves every FP32 input bit.
   virtual void configure_trial(double bound, bool exact, std::size_t expected_blocks) = 0;
   virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;
 

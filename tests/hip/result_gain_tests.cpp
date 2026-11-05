@@ -54,11 +54,8 @@ SimulationResult retained_result(const StateLayout& layout,
   Options options;
   options.device_id = session.local_rank;
   options.codec = native ? "pfpl_raw" : "raw";
-  options.error_control = native ? ErrorControl::kFidelity : ErrorControl::kAbsolute;
   if (native) {
     options.fidelity_layout = FidelityLayout::kInterleaved;
-    options.fidelity_proposal = FidelityProposal::kAbsolute;
-    options.fidelity_abs_error_bound = 1.0 / 1024;
   }
   REQUIRE_NOTHROW(options.validate());
   std::unique_ptr<ExecutionContext> encoder;
@@ -76,11 +73,11 @@ SimulationResult retained_result(const StateLayout& layout,
       state.publish(std::move(zero));
     } else if (native && id == 2) {
       encoder = create_query_context(options, layout);
+      encoder->configure_trial(1.0 / 1024, false, 1);
       encoder->upload_block(0, meta, reinterpret_cast<const std::byte*>(source), meta.payload_len);
       // Power-of-two ABS and dyadic source give an independently known exact
       // native reconstruction, while retaining a real PFPLraw packet.
-      const auto encoded = encoder->encode_block(0, layout.block_qubits,
-          compression::make_requested_params("pfpl_raw", options.fidelity_abs_error_bound));
+      const auto encoded = encoder->encode_block(0, layout.block_qubits);
       REQUIRE(encoded.meta.codec == "pfpl_raw");
       REQUIRE(encoded.meta.layout == compression::PayloadLayout::kAoS);
       compression::CompressedBlock block;

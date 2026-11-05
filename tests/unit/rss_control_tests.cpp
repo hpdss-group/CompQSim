@@ -17,8 +17,8 @@ ec::StageQuality rotation(double angle, double scale = 1.0) {
 }
 }  // namespace
 
-TEST_CASE("research H accumulates a three-four-five angle pair", "[compression][control]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .997, 2, compqsim::FidelityStrategy::kRss);
+TEST_CASE("RSS H accumulates a three-four-five angle pair", "[compression][control]") {
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .003, 2, compqsim::FidelityStrategy::kRss);
   const auto first = rotation(.03), second = rotation(.04);
   REQUIRE(controller.accepts(first));
   controller.commit(first);
@@ -29,11 +29,11 @@ TEST_CASE("research H accumulates a three-four-five angle pair", "[compression][
   CHECK(controller.complete());
 }
 
-TEST_CASE("research acceptance is an empirical estimate not a coherent-error guarantee",
+TEST_CASE("RSS acceptance is an empirical estimate not a coherent-error guarantee",
           "[compression][control]") {
   constexpr double target = .997;
   constexpr double loss = .99 * (1.0 - target);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, target, 2, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1.0 - (target), 2, compqsim::FidelityStrategy::kRss);
   controller.commit(rotation(.03));
   REQUIRE(controller.accepts(rotation(.04)));
   // Same-sign rotations can really add to .07. The old triangle certificate
@@ -42,30 +42,30 @@ TEST_CASE("research acceptance is an empirical estimate not a coherent-error gua
   CHECK(std::pow(std::cos(.07), 2) < target);
 }
 
-TEST_CASE("research H proposal divides remaining squared angular budget",
+TEST_CASE("RSS H proposal divides remaining squared angular budget",
           "[compression][control]") {
   constexpr double target = .99;
   constexpr double loss = .99 * (1.0 - target);
   const double cap = .98 * std::acos(std::sqrt((1-loss)/(1+loss)));
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, target, 4, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1.0 - (target), 4, compqsim::FidelityStrategy::kRss);
   CHECK(std::abs(controller.proposal().tau - std::sin(cap/2)) < 2e-15);
   controller.commit(rotation(.03));
   const double expected = std::sin(std::sqrt((cap*cap-.03*.03)/3));
   CHECK(std::abs(controller.proposal().tau - expected) < 2e-15);
 }
 
-TEST_CASE("research H still rejects excessive positive and negative norm drift",
+TEST_CASE("RSS H still rejects excessive positive and negative norm drift",
           "[compression][control]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .997, 2, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .003, 2, compqsim::FidelityStrategy::kRss);
   CHECK_FALSE(controller.accepts(rotation(0.0, 1.01)));
   CHECK_FALSE(controller.accepts(rotation(0.0, .99)));
   CHECK(controller.completed_stages() == 0);
 }
 
-TEST_CASE("research calibrated forecast retains the remaining norm budget",
+TEST_CASE("RSS calibrated forecast retains the remaining norm budget",
           "[compression][control]") {
   constexpr double target = .999, error = .008;
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, target, 8, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1.0 - (target), 8, compqsim::FidelityStrategy::kRss);
   const std::complex<double> input[] = {{1.0, 0.0}, {0.0, 0.0}};
   const std::complex<double> output[] = {{1.0, 0.0}, {error, 0.0}};
   const auto measured = ec::summarize_quality(
@@ -75,7 +75,7 @@ TEST_CASE("research calibrated forecast retains the remaining norm budget",
   controller.commit(measured);
   const double before_angle = controller.used_angle();
   const double before_norm = controller.used_log_norm();
-  const double predicted = controller.predict_next_factor(measured, accepted, true, true);
+  const double predicted = controller.predict_next_factor(measured, accepted);
   // The independent analytic limit is seven equal factors 1+(s*error)^2
   // multiplying the already observed norm. At this fixture the angular and
   // next-stage limits are looser. Linear angle forecasting would be too tight.
@@ -89,9 +89,9 @@ TEST_CASE("research calibrated forecast retains the remaining norm budget",
   CHECK(controller.completed_stages() == 1);
 }
 
-TEST_CASE("research rejection and exact fallback retain accepted history",
+TEST_CASE("RSS rejection and exact fallback retain accepted history",
           "[compression][control]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .997, 2, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .003, 2, compqsim::FidelityStrategy::kRss);
   controller.commit(rotation(.03));
   const double angle = controller.used_angle(), norm = controller.used_log_norm();
   const auto bad = rotation(1.0);
@@ -110,18 +110,4 @@ TEST_CASE("research rejection and exact fallback retain accepted history",
   CHECK(controller.used_angle() == angle);
   CHECK(controller.used_log_norm() == norm);
   CHECK(controller.complete());
-}
-
-TEST_CASE("research switch leaves RMS and exact control semantics unchanged",
-          "[compression][control]") {
-  ec::ErrorController rms(ec::ControlMode::kRms, .1, .997, 2);
-  CHECK(rms.proposal().tau == .1);
-  rms.commit(rotation(.03));
-  rms.commit(rotation(.04));
-  CHECK(std::abs(rms.used_angle()-.07) < 2e-15);
-  ec::ErrorController exact(ec::ControlMode::kExact, .1, .997, 1);
-  CHECK(exact.proposal().exact);
-  CHECK_FALSE(exact.accepts(rotation(.001)));
-  exact.commit(rotation(0.0));
-  CHECK(exact.used_angle() == 0.0);
 }

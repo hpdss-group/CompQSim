@@ -22,7 +22,7 @@ namespace compqsim {
 // 逐块流式初始化(分布式):各 rank 只构造自己持有的块
 // (state 的分片身份决定块集;按 k 升序插入),零通信。块 0 的 owner
 // 构造振幅 0 为 1 的块,其余 owner 构造全零块。Raw 恒等编码零设备操作;
-// hipSZ 编码经上下文设备路径。任何时刻 Host 都不持有完整稠密态。
+// 有损编码经上下文设备路径。任何时刻 Host 都不持有完整稠密态。
 // 初始化轮误差界照记入 context.stats()。
 void initialize_state(CompressedState& state, const Options& options,
                       ExecutionContext& context);

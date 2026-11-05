@@ -72,13 +72,12 @@ Metrics quality(const std::vector<std::complex<double>>& got,
   return m;
 }
 
-void run_matrix(const std::string& codec, ErrorControl control, unsigned family) {
+void run_matrix(FidelityStrategy strategy, FidelityLayout layout, unsigned family) {
   const auto info = execution_session_info();
   const Circuit circuit = workload(family);
   Options options;
-  options.codec = codec; options.error_control = control;
+  options.fidelity_strategy = strategy; options.fidelity_layout = layout;
   options.block_qubits = 12; options.group_qubits = 13;
-  if (control == ErrorControl::kAbsolute) options.abs_error_bound = 1e-6;
   const auto planned = plan(circuit, options);
   REQUIRE(planned.stages.size() >= 2);
   const auto reference = compqsim::test::reference_statevector(circuit);
@@ -86,56 +85,44 @@ void run_matrix(const std::string& codec, ErrorControl control, unsigned family)
   const auto meters_before = memory::MemoryManager::instance().device_meters(-1);
   const auto storage = result.storage_summary();
   const auto meters_after = memory::MemoryManager::instance().device_meters(-1);
-  // The final snapshot is available for ABS too, without creating a decoder
-  // context or using allocator capacity as the compressed-state size.
+  // Storage queries must not allocate a decoder or report allocator capacity.
   CHECK(meters_after.device_pool_allocs == meters_before.device_pool_allocs);
   CHECK(meters_after.device_reuse_hits == meters_before.device_reuse_hits);
   CHECK(storage.raw_state_bytes == (std::uint64_t{8} << circuit.num_qubits));
   CHECK(storage.block_count == 4);
-  CHECK(storage.raw_blocks + storage.zero_blocks + storage.planar_blocks == 4);
+  CHECK(storage.raw_blocks + storage.zero_blocks + storage.planar_blocks + storage.interleaved_blocks == 4);
   CHECK(storage.native_planes + storage.raw_planes + storage.zero_planes ==
         2 * storage.planar_blocks);
   CHECK(storage.serialized_state_bytes == storage.payload_bytes +
-        21 * (storage.raw_blocks + storage.zero_blocks) + 47 * storage.planar_blocks);
+        21 * (storage.raw_blocks + storage.zero_blocks) + 47 * storage.planar_blocks +
+        29 * storage.interleaved_blocks + storage.state_metadata_bytes);
   std::vector<std::uint64_t> indices(reference.size());
   std::iota(indices.begin(), indices.end(), std::uint64_t{0});
   const auto values = result.amplitudes(indices);
   const auto m = quality(values, reference);
   const auto& stats = result.stats();
-  INFO("codec=" << codec << " control=" << int(control) << " family=" << family
+  INFO("strategy=" << int(strategy) << " layout=" << int(layout) << " family=" << family
        << " stages=" << planned.stages.size() << " H=" << m.h << " L2=" << m.l2);
   REQUIRE(stats.native_compress_calls > 0);
-  REQUIRE(stats.native_planes > 0);
-  if (control == ErrorControl::kFidelity) CHECK(m.h >= options.fidelity_target);
-  else if (control == ErrorControl::kRms)
-    CHECK(m.l2 <= planned.stages.size() * options.rms_tolerance + 1e-4);
-  else CHECK(m.l2 <= planned.stages.size() * options.abs_error_bound *
-                      std::sqrt(2.0 * reference.size()) + 1e-4);
-  if (control != ErrorControl::kAbsolute) {
-    std::size_t accepted = 0;
-    std::uint64_t selected_native = 0;
-    for (const auto& trial : stats.compression_trials) {
-      CHECK(trial.attempt <= 6);
-      if (!trial.accepted) continue;
-      CHECK(trial.stage == accepted++);
-      selected_native += trial.native_planes;
-      if (control == ErrorControl::kRms) CHECK(trial.relative_l2 <= options.rms_tolerance);
-      else {
-        CHECK(trial.certificate_lower >= options.fidelity_target);
-        CHECK(trial.certificate_upper <= 2.0 - options.fidelity_target);
-      }
-    }
-    CHECK(accepted == planned.stages.size());
-    CHECK(selected_native > 0);
-    REQUIRE_FALSE(stats.compression_trials.empty());
-    REQUIRE(stats.compression_trials.back().accepted);
-    CHECK(storage.serialized_state_bytes == stats.compression_trials.back().stored_bytes);
+  REQUIRE(storage.native_planes + storage.interleaved_blocks > 0);
+  CHECK(m.h >= options.fidelity_target());
+  std::size_t accepted = 0;
+  for (const auto& trial : stats.compression_trials) {
+    CHECK(trial.attempt <= 6);
+    if (!trial.accepted) continue;
+    CHECK(trial.stage == accepted++);
+    CHECK(trial.certificate_lower >= options.fidelity_target());
+    CHECK(trial.certificate_upper <= 2.0 - options.fidelity_target());
   }
+  CHECK(accepted == planned.stages.size());
+  REQUIRE_FALSE(stats.compression_trials.empty());
+  REQUIRE(stats.compression_trials.back().accepted);
+  CHECK(storage.serialized_state_bytes == stats.compression_trials.back().stored_bytes);
   // Query cache and scalar statistics preserve the same decoded state.
   CHECK(std::abs(result.probability(37) - std::norm(values[37])) <= 1e-14);
   CHECK(std::abs(result.norm() * result.norm() - m.norm2) <= 1e-11);
   if (info.rank == 0)
-    std::cout << "MATRIX codec=" << codec << " control=" << int(control)
+    std::cout << "MATRIX strategy=" << int(strategy) << " layout=" << int(layout)
               << " family=" << family << " ranks=" << info.size
               << " stages=" << planned.stages.size() << " attempts="
               << stats.compression_trials.size() << " native_planes=" << stats.native_planes
@@ -143,24 +130,10 @@ void run_matrix(const std::string& codec, ErrorControl control, unsigned family)
 }
 }  // namespace
 
-TEST_CASE("four hipPFPL algorithms use native packets in complete circuits", "[integration][matrix]") {
-  const auto ranks = compqsim::execution_session_info().size;
-  for (const std::string codec : {"pfpl", "pfpl_raw", "pfpl_xor", "pcodec"}) {
-    for (const auto control : {compqsim::ErrorControl::kAbsolute,
-                              compqsim::ErrorControl::kRms,
-                              compqsim::ErrorControl::kFidelity}) {
-      // 48 singleton cases; distributed 4*(1 ABS + 2 RMS + 2 fidelity)=20.
-      const unsigned families = ranks == 1 ? 4 :
-          (control == compqsim::ErrorControl::kAbsolute ? 1 : 2);
-      for (unsigned family = 0; family < families; ++family)
-        run_matrix(codec, control, family);
-    }
-  }
-}
-
-TEST_CASE("hipSZ shares whole-stage RMS and fidelity validation", "[integration][hipsz-control]") {
-  for (const auto control : {compqsim::ErrorControl::kRms, compqsim::ErrorControl::kFidelity})
-    run_matrix("hipsz", control, 3);
+TEST_CASE("four profiles retain native packets and H in four circuit families", "[integration][matrix]") {
+  for (const auto strategy : {compqsim::FidelityStrategy::kTriangle, compqsim::FidelityStrategy::kRss})
+    for (const auto layout : {compqsim::FidelityLayout::kInterleaved, compqsim::FidelityLayout::kPlanar})
+      for (unsigned family = 0; family < 4; ++family) run_matrix(strategy, layout, family);
 }
 
 TEST_CASE("zero and one-stage fidelity runs have exact seeds and valid empty ranks", "[integration][boundary]") {
@@ -174,7 +147,7 @@ TEST_CASE("zero and one-stage fidelity runs have exact seeds and valid empty ran
     auto result = simulate(circuit, options);
     const auto values = result.amplitudes({0, 1});
     const auto m = quality(values, compqsim::test::reference_statevector(circuit));
-    CHECK(m.h >= .999);
+    CHECK(m.h >= options.fidelity_target());
     CHECK(result.stats().compression_trials.size() == gates);
     CHECK(result.stats().encode_round_error_bounds.front() == 0.0);
   }
@@ -194,8 +167,8 @@ TEST_CASE("repeated controlled runs and retained query results own separate sets
   }
 }
 
-TEST_CASE("single-stage H seed reproduces its direct ABS packet and preserves zero planes",
-          "[integration][fidelity-absolute]") {
+TEST_CASE("single-stage profiles preserve the budget seed and H1 exact boundary",
+          "[integration][fidelity]") {
   using namespace compqsim;
   CircuitBuilder builder(12);
   for (unsigned q = 0; q < 12; ++q) builder.ry(.13 + .021 * q, q);
@@ -203,135 +176,87 @@ TEST_CASE("single-stage H seed reproduces its direct ABS packet and preserves ze
   const auto reference = test::reference_statevector(circuit);
   std::vector<std::uint64_t> indices(reference.size());
   std::iota(indices.begin(), indices.end(), std::uint64_t{0});
-  Options direct;
-  direct.block_qubits = 12; direct.group_qubits = 12;
-  direct.error_control = ErrorControl::kAbsolute;
-  const double seed = .99 * std::sin(.98 * std::asin(std::sqrt(.99 * (1.0 - direct.fidelity_target)))) /
-                      std::sqrt(2.0 * double(reference.size()));
-  direct.abs_error_bound = 1e-6 * ((1.5 * (seed / 1e-6)) / 1.5);
-  REQUIRE(plan(circuit, direct).stages.size() == 1);
-  auto absolute = simulate(circuit, direct);
-  const auto absolute_values = absolute.amplitudes(indices);
-  const auto absolute_storage = absolute.storage_summary();
-  REQUIRE(absolute_storage.native_planes > 0);
-  REQUIRE(absolute_storage.zero_planes == 1);
-
-  Options controlled = direct;
-  controlled.error_control = ErrorControl::kFidelity;
-  controlled.abs_error_bound = 0.0;
-  controlled.fidelity_proposal = FidelityProposal::kAbsolute;
-  controlled.fidelity_abs_error_bound = 1e-6;
-  auto result = simulate(circuit, controlled);
-  const auto& trials = result.stats().compression_trials;
-  REQUIRE(trials.size() == 1);
-  CHECK(trials.front().accepted);
-  CHECK(trials.front().feasible);
-  CHECK_FALSE(trials.front().exact);
-  CHECK(std::abs(trials.front().absolute_bound - seed) < 1e-18);
-  CHECK(trials.front().absolute_bound == direct.abs_error_bound);
-  CHECK(trials.front().native_planes > 0);
-  CHECK(result.storage_summary().serialized_state_bytes == absolute_storage.serialized_state_bytes);
-  const auto values = result.amplitudes(indices);
-  CHECK(values == absolute_values);  // Same physical ABS packet, independent of the seed scale.
-  CHECK(quality(values, reference).h >= controlled.fidelity_target);
-  for (const auto value : values) CHECK(value.imag() == 0.0);
-
-  Options defaults;
-  defaults.block_qubits = 12; defaults.group_qubits = 12;
-  auto default_result = simulate(circuit, defaults);
-  defaults.fidelity_proposal = FidelityProposal::kPlaneRms;
-  auto explicit_rms = simulate(circuit, defaults);
-  CHECK(default_result.amplitudes(indices) == explicit_rms.amplitudes(indices));
-  CHECK(default_result.storage_summary().serialized_state_bytes ==
-        explicit_rms.storage_summary().serialized_state_bytes);
-  for (const auto& trial : default_result.stats().compression_trials)
-    CHECK(trial.absolute_bound == 0.0);
+  Options raw;
+  raw.codec = "raw"; raw.block_qubits = 12; raw.group_qubits = 12;
+  auto exact_reference = simulate(circuit, raw);
+  const auto exact_values = exact_reference.amplitudes(indices);
+  for (const auto strategy : {FidelityStrategy::kTriangle, FidelityStrategy::kRss}) {
+    for (const auto layout : {FidelityLayout::kInterleaved, FidelityLayout::kPlanar}) {
+      for (const double budget : {.001, 0.0}) {
+        Options options;
+        options.block_qubits = 12; options.group_qubits = 12;
+        options.fidelity_strategy = strategy; options.fidelity_layout = layout;
+        options.fidelity_error_budget = budget;
+        REQUIRE(plan(circuit, options).stages.size() == 1);
+        auto result = simulate(circuit, options);
+        const auto& trials = result.stats().compression_trials;
+        REQUIRE_FALSE(trials.empty());
+        CHECK(trials.front().stage == 0);
+        CHECK(trials.front().attempt == 0);
+        REQUIRE(trials.back().accepted);
+        CHECK(result.storage_summary().serialized_state_bytes == trials.back().stored_bytes);
+        const auto values = result.amplitudes(indices);
+        if (budget == 0.0) {
+          CHECK(trials.size() == 1);
+          CHECK(trials.front().exact);
+          CHECK(trials.front().absolute_bound == 0.0);
+          CHECK(result.stats().native_compress_calls == 0);
+          CHECK(values == exact_values);
+        } else {
+          // Frozen first-stage formula, independent of the runtime helper.
+          const double seed = .99 * std::sin(.98 * std::asin(
+              std::sqrt(.99 * (1.0 - options.fidelity_target())))) /
+              std::sqrt(2.0 * double(reference.size()));
+          const double initial = budget * std::exp2(-.5 * double(circuit.num_qubits));
+          const double expected = initial * ((1.5 * (seed / initial)) / 1.5);
+          CHECK_FALSE(trials.front().exact);
+          CHECK(trials.front().absolute_bound == expected);
+          CHECK(quality(values, reference).h >= options.fidelity_target());
+          REQUIRE(result.stats().native_compress_calls > 0);
+          if (layout == FidelityLayout::kPlanar) CHECK(result.storage_summary().zero_planes == 1);
+        }
+        for (const auto value : values) CHECK(value.imag() == 0.0);
+        CHECK(exact_reference.amplitudes(indices) == exact_values);
+      }
+    }
+  }
 }
 
-TEST_CASE("absolute H proposals retain whole-stage feedback and cumulative fidelity certification",
-          "[integration][fidelity-absolute]") {
+TEST_CASE("multi-stage profiles retain ABS scaling and complete accepted ledgers",
+          "[integration][fidelity]") {
   using namespace compqsim;
   const auto circuit = workload(3);
   const auto reference = test::reference_statevector(circuit);
   std::vector<std::uint64_t> indices(reference.size());
   std::iota(indices.begin(), indices.end(), std::uint64_t{0});
-  Options options;
-  options.block_qubits = 12; options.group_qubits = 13;
-  options.fidelity_proposal = FidelityProposal::kAbsolute;
-  options.fidelity_abs_error_bound = .001 / std::sqrt(double(reference.size()));
-  const auto planned = plan(circuit, options);
-  REQUIRE(planned.stages.size() >= 2);
-  auto result = simulate(circuit, options);
-  CHECK(quality(result.amplitudes(indices), reference).h >= options.fidelity_target);
-  REQUIRE(result.stats().native_compress_calls > 0);
-  const auto& trials = result.stats().compression_trials;
-  REQUIRE_FALSE(trials.empty());
-  std::size_t committed = 0;
-  double previous_factor = 1.5;
-  bool previous_exact = false;
-  for (const auto& trial : trials) {
-    INFO("stage=" << trial.stage << " attempt=" << trial.attempt
-         << " bound=" << trial.absolute_bound << " factor=" << trial.factor);
-    CHECK(trial.stage == committed);
-    CHECK(trial.attempt <= 6);
-    if (trial.attempt == 0)
-      CHECK(trial.factor == (previous_exact ? 1.5 : previous_factor));
-    if (trial.exact) CHECK(trial.absolute_bound == 0.0);
-    else CHECK(trial.absolute_bound == options.fidelity_abs_error_bound * (trial.factor / 1.5));
-    if (!trial.accepted) {
-      CHECK_FALSE(trial.feasible);
-      continue;
-    }
-    CHECK(trial.feasible);
-    CHECK(trial.certificate_lower >= options.fidelity_target);
-    CHECK(trial.certificate_upper <= 2.0 - options.fidelity_target);
-    previous_factor = trial.factor;
-    previous_exact = trial.exact;
-    ++committed;
-  }
-  CHECK(committed == planned.stages.size());
-  REQUIRE(trials.back().accepted);
-  CHECK(result.storage_summary().serialized_state_bytes == trials.back().stored_bytes);
-}
-
-TEST_CASE("single-stage absolute H seed bounds oversized hints and retains exact target",
-          "[integration][fidelity-absolute]") {
-  using namespace compqsim;
-  SECTION("oversized hints use the angular seed and H target one starts exact") {
-    CircuitBuilder builder(12);
-    for (unsigned q = 0; q < 12; ++q) builder.ry(.13 + .021 * q, q);
-    const auto circuit = builder.cnot(0, 11).ry(.317, 3).build();
-    const auto reference = test::reference_statevector(circuit);
-    std::vector<std::uint64_t> indices(reference.size());
-    std::iota(indices.begin(), indices.end(), std::uint64_t{0});
-    Options raw;
-    raw.codec = "raw"; raw.block_qubits = 12; raw.group_qubits = 12;
-    auto exact_reference = simulate(circuit, raw);
-    const auto exact_values = exact_reference.amplitudes(indices);
-    for (const double target : {.999, 1.0}) {
+  for (const auto strategy : {FidelityStrategy::kTriangle, FidelityStrategy::kRss}) {
+    for (const auto layout : {FidelityLayout::kInterleaved, FidelityLayout::kPlanar}) {
       Options options;
-      options.block_qubits = 12; options.group_qubits = 12;
-      options.fidelity_proposal = FidelityProposal::kAbsolute;
-      options.fidelity_abs_error_bound = 1e6;
-      options.fidelity_target = target;
+      options.block_qubits = 12; options.group_qubits = 13;
+      options.fidelity_strategy = strategy; options.fidelity_layout = layout;
+      const double initial = options.fidelity_error_budget * std::exp2(-.5 * double(circuit.num_qubits));
+      const auto planned = plan(circuit, options);
+      REQUIRE(planned.stages.size() >= 2);
       auto result = simulate(circuit, options);
+      CHECK(quality(result.amplitudes(indices), reference).h >= options.fidelity_target());
       const auto& trials = result.stats().compression_trials;
-      REQUIRE(trials.size() == 1);
-      CHECK(trials.front().accepted);
-      CHECK(trials.front().feasible);
-      if (target == 1.0) {
-        CHECK(trials.front().exact);
-        CHECK(trials.front().absolute_bound == 0.0);
-        CHECK(result.amplitudes(indices) == exact_values);
-      } else {
-        const double seed = .99 * std::sin(.98 * std::asin(std::sqrt(.99 * (1.0 - target)))) /
-                            std::sqrt(2.0 * double(indices.size()));
-        CHECK_FALSE(trials.front().exact);
-        CHECK(std::abs(trials.front().absolute_bound - seed) < 1e-18);
-        CHECK(quality(result.amplitudes(indices), reference).h >= target);
+      REQUIRE_FALSE(trials.empty());
+      CHECK(trials.front().factor == 1.5);
+      std::size_t committed = 0;
+      for (const auto& trial : trials) {
+        CHECK(trial.stage == committed);
+        CHECK(trial.attempt <= 6);
+        if (trial.exact) CHECK(trial.absolute_bound == 0.0);
+        else CHECK(trial.absolute_bound == initial * (trial.factor / 1.5));
+        if (!trial.accepted) continue;
+        CHECK(trial.feasible);
+        CHECK(trial.certificate_lower >= options.fidelity_target());
+        CHECK(trial.certificate_upper <= 2.0 - options.fidelity_target());
+        ++committed;
       }
-      CHECK(exact_reference.amplitudes(indices) == exact_values);
+      CHECK(committed == planned.stages.size());
+      REQUIRE(trials.back().accepted);
+      CHECK(result.storage_summary().serialized_state_bytes == trials.back().stored_bytes);
     }
   }
-
 }

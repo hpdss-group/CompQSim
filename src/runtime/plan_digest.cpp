@@ -58,19 +58,9 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   h.u64(options.group_qubits);
   for (const char c : options.codec) h.byte(static_cast<std::uint8_t>(c));
   h.byte(0);
-  h.f64(options.abs_error_bound);
-  h.u32(static_cast<std::uint32_t>(options.error_control));
-  if (options.codec == "hipsz" && options.error_control == ErrorControl::kAbsolute)
-    h.u32(static_cast<std::uint32_t>(options.hipsz_layout));
-  h.f64(options.rms_tolerance);
-  h.f64(options.fidelity_target);
-  h.u32(0);  // Preserve the former baseline-search fingerprint slot.
-  h.u32(static_cast<std::uint32_t>(options.fidelity_proposal));
-  // Preserve the established planar fingerprint; distinguish the opt-in stream.
-  if (options.fidelity_layout == FidelityLayout::kInterleaved) h.u32(0xA05F0001);
-  if (options.fidelity_strategy == FidelityStrategy::kRss) h.u32(0x52535301);
-  if (options.fidelity_predictor == FidelityPredictor::kCalibrated) h.u32(0xF33D0002);
-  h.f64(options.fidelity_abs_error_bound);
+  h.f64(options.fidelity_error_budget);
+  h.u32(static_cast<std::uint32_t>(options.fidelity_layout));
+  h.u32(static_cast<std::uint32_t>(options.fidelity_strategy));
 
 
   return h.state;

@@ -9,7 +9,6 @@ namespace compqsim::compression {
 struct TerminalGainTarget {
   bool available = false;
   float gain = 1.0f;
-  double scale_squared = 1.0;
   double predicted_min_H_before = 0.0;
   double predicted_min_H_after = 0.0;
 };
@@ -41,11 +40,11 @@ inline TerminalGainTarget terminal_gain_target(float old_gain,
   const long double before=std::min(lower,2.0L-upper);
   const long double after=std::min(scale_squared*lower,2.0L-scale_squared*upper);
   out.gain=gain;
-  out.scale_squared=static_cast<double>(scale_squared);
   out.predicted_min_H_before=static_cast<double>(before);
   out.predicted_min_H_after=static_cast<double>(after);
-  out.available=std::isfinite(out.scale_squared) && out.scale_squared>0.0 &&
-      std::isfinite(out.predicted_min_H_before) && std::isfinite(out.predicted_min_H_after);
+  // Both represented gains are normal float: their squared ratio is always
+  // positive and finite in double. Only the modeled H endpoints need guards.
+  out.available=std::isfinite(out.predicted_min_H_before) && std::isfinite(out.predicted_min_H_after);
   return out;
 }
 

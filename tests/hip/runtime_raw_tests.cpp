@@ -388,18 +388,3 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
     }));
   });
 }
-
-TEST_CASE("codec mismatch is rejected clearly", "[runtime][raw]") {
-  const Circuit circuit = CircuitBuilder(2).h(0).build();
-  Options options;
-  options.device_id = 0;
-  options.codec = "hipsz";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
-  options.abs_error_bound = 1e-6;
-  // 本二进制未编入 hipSZ(测试目标以 WITH_HIPSZ=OFF 构建;ON 构建中
-  // 该路径由 hipSZ 契约测试覆盖)。
-#if !COMPQSIM_TESTS_WITH_HIPSZ
-  const ExecutionPlan p = plan(circuit, options);
-  CHECK_THROWS_AS(compqsim::create_execution_context(options, p), std::runtime_error);
-#endif
-}

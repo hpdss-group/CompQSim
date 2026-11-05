@@ -113,7 +113,6 @@ TEST_CASE("alternate deterministic executor policy yields identical results", "[
   const Circuit circuit = layered_random_circuit(9, 4, 919191u);
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 3;
   options.group_qubits = 5;
 
@@ -169,7 +168,6 @@ TEST_CASE("forced-sharding random circuits match the cpu reference", "[dist][exe
     const Circuit circuit = layered_random_circuit(n, 5, 20261009u + n);
     Options options;
     options.codec = "raw";
-    options.error_control = compqsim::ErrorControl::kAbsolute;
     options.block_qubits = b;
     options.group_qubits = b + 2;
 
@@ -198,7 +196,6 @@ TEST_CASE("execution covers each planned group exactly once with exact results",
   const Circuit circuit = layered_random_circuit(9, 4, 424242u);
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 3;
   options.group_qubits = 5;  // num_blocks = 64,组数充足(group_count ≥ R)
 
@@ -264,7 +261,6 @@ TEST_CASE("collective queries agree with the reference", "[dist][query]") {
   const Circuit circuit = layered_random_circuit(8, 4, 777u);
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
 
@@ -302,7 +298,6 @@ TEST_CASE("amplitude fetch is bit-exact across np (owner decode + bcast)", "[dis
   const Circuit circuit = CircuitBuilder(2).x(1).z(1).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 1;  // 2 块;index 3 属块 1(owner = 1 mod R)
   options.group_qubits = 2;
 
@@ -317,7 +312,7 @@ TEST_CASE("window budget activation preserves results across ranks (np>=2)",
           "[dist][window]") {
   // 集体准入增量(np≥2):非零预算走足迹 + Allreduce 集体准入,结果仍与
   // 独立参考一致。np=1 的预算启用等价性(逐字节)由 hip_runtime 两腿
-  // (raw/hipSZ,support/window_budget_case.hpp)承载,此处不重复。
+  // (Raw窗口预算夹具,support/window_budget_case.hpp)承载,此处不重复。
   // 注:本用例不触发部分缩窗(0 < admitted < candidate)——该状态在当前
   // 运行时结构不可达,见 tests/COVERAGE.md"窗口准入缩窗不可达"条目。
   const World w = world();
@@ -327,7 +322,6 @@ TEST_CASE("window budget activation preserves results across ranks (np>=2)",
   const Circuit circuit = layered_random_circuit(8, 3, 31337u);
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   options.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
@@ -339,38 +333,43 @@ TEST_CASE("window budget activation preserves results across ranks (np>=2)",
       compqsim::test::fp32_tolerance(circuit.ops.size()));
 }
 
-#if COMPQSIM_TESTS_WITH_HIPSZ
-TEST_CASE("hipsz engages within the error budget across ranks (np>=2)",
-          "[dist][hipsz]") {
-  // 跨 rank 误差预算增量(np≥2):encode_round_error_bounds 经统计归约聚合
-  // 所有 rank 的编码轮次,Σε·√(2N) 判据据此覆盖全体块。np=1 的 engage
-  // 语义(engage/回退 + 同判据)由 hipsz_runtime_tests 承载,此处不重复。
+#if COMPQSIM_TESTS_WITH_HIPPFPL
+TEST_CASE("four profiles preserve raw H and complete packets across ranks (np>=2)",
+          "[dist][fidelity]") {
   const World w = world();
-  if (w.size < 2) {
-    return;
-  }
+  if (w.size < 2) return;
   const Circuit circuit = layered_random_circuit(14, 4, 991u);
-  Options options;
-  options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
-  options.block_qubits = 10;
-  options.group_qubits = 12;
-  options.codec = "hipsz";
-  options.abs_error_bound = 1e-6;
-
-  auto result = compqsim::simulate(circuit, options);
+  const auto want = compqsim::test::reference_statevector(circuit);
+  const auto indices = compqsim::test::all_indices(14);
+  for (const auto strategy : {compqsim::FidelityStrategy::kTriangle, compqsim::FidelityStrategy::kRss}) {
+    for (const auto layout : {compqsim::FidelityLayout::kInterleaved, compqsim::FidelityLayout::kPlanar}) {
+      Options options;
+      options.fidelity_strategy = strategy; options.fidelity_layout = layout;
+      options.block_qubits = 10; options.group_qubits = 12;
+      auto result = compqsim::simulate(circuit, options);
+      const auto got = result.amplitudes(indices);
+      REQUIRE(got.size() == want.size());
+      std::complex<long double> overlap{};
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        REQUIRE(std::isfinite(got[i].real()));
+        REQUIRE(std::isfinite(got[i].imag()));
+        overlap += std::conj(std::complex<long double>(want[i].real(), want[i].imag())) *
+                   std::complex<long double>(got[i].real(), got[i].imag());
+      }
+      CHECK(1.0L - std::abs(1.0L - std::norm(overlap)) >= options.fidelity_target());
+      REQUIRE(result.stats().native_compress_calls > 0);
+      const auto storage = result.storage_summary();
+      CHECK(storage.raw_state_bytes == (std::uint64_t{8} << 14));
+      CHECK(storage.serialized_state_bytes == storage.payload_bytes +
+          21 * (storage.raw_blocks + storage.zero_blocks) + 47 * storage.planar_blocks +
+          29 * storage.interleaved_blocks + storage.state_metadata_bytes);
+      REQUIRE_FALSE(result.stats().compression_trials.empty());
+      CHECK(storage.serialized_state_bytes == result.stats().compression_trials.back().stored_bytes);
 #if COMPQSIM_PROFILING
-  const auto& stats = result.stats();
-  CHECK(stats.encode_calls_hipsz > 0);   // 真实压缩路径
-  CHECK(stats.raw_fallbacks < stats.blocks_encoded);  // 非全回退
+      CHECK(result.stats().encode_calls_lossy > 0);
 #endif
-
-  const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  const std::vector<C> got = result.amplitudes(compqsim::test::all_indices(14));
-  const double bound = compqsim::test::encode_error_l2_bound(
-      result.stats().encode_round_error_bounds, std::uint64_t{1} << 14);
-  CHECK(compqsim::test::l2_error(got, want) <= bound + compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
-  CHECK(std::abs(result.norm() - 1.0) <= bound + compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
+    }
+  }
 }
 #endif
 
@@ -391,7 +390,6 @@ TEST_CASE("persistent concentration beyond every completable path is rejected",
   if (w.size >= 4) {
     Options tight;
     tight.codec = "raw";
-    tight.error_control = compqsim::ErrorControl::kAbsolute;
     tight.block_qubits = 19;
     tight.group_qubits = 21;
     tight.device_memory_budget_mb = 26;
@@ -410,8 +408,6 @@ TEST_CASE("persistent concentration beyond every completable path is rejected",
   Options open;
 
   open.codec = "raw";
-
-  open.error_control = compqsim::ErrorControl::kAbsolute;
   open.block_qubits = 19;
   open.group_qubits = 21;
   auto result = compqsim::simulate(circuit, open);
@@ -424,7 +420,6 @@ TEST_CASE("empty shard boundary: blocks fewer than ranks", "[dist][boundary]") {
   const Circuit circuit = CircuitBuilder(3).h(0).cnot(0, 1).t(2).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 3;
 
@@ -442,7 +437,6 @@ TEST_CASE("single group window boundary", "[dist][boundary]") {
   const Circuit circuit = CircuitBuilder(4).h(0).cnot(0, 3).t(1).build();
   Options options;  // 默认 b=min(n,16)=n → 单块单组
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
 
   auto result = compqsim::simulate(circuit, options);
   compqsim::test::require_fp32_amplitudes_close(
@@ -460,7 +454,6 @@ TEST_CASE("result batch and z-expectation boundaries", "[dist][query]") {
   const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   auto result = compqsim::simulate(circuit, options);
@@ -491,7 +484,6 @@ TEST_CASE("query digest rejects mismatched arguments across ranks", "[dist][dige
   const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   auto result = compqsim::simulate(circuit, options);
@@ -518,7 +510,6 @@ TEST_CASE("query digest rejects cross-result queries", "[dist][digest]") {
   const Circuit circuit = CircuitBuilder(5).h(0).cnot(0, 4).t(1).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   auto first = compqsim::simulate(circuit, options);
@@ -543,7 +534,6 @@ TEST_CASE("stats is cached: root alone reading does not hang", "[dist][stats]") 
   const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   auto result = compqsim::simulate(circuit, options);
@@ -587,7 +577,6 @@ TEST_CASE("mqt 24q tier: analytic families exact, others invariant; dynamic reje
     const Circuit circuit = compqsim::load_qasm2(base + name + "_24q.qasm");
     Options options;  // 默认 b=min(24,16)=16 → 256 块,np=8 时 32 块/rank
     options.codec = "raw";
-    options.error_control = compqsim::ErrorControl::kAbsolute;
     auto result = compqsim::simulate(circuit, options);
     if (std::string(name) == "ghz") {
       // GHZ = (|0…0⟩ + |1…1⟩)/√2:两端点模 1/√2,其余为 0。

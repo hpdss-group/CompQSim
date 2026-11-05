@@ -17,21 +17,20 @@ ec::StageQuality quality(double angle, double scale=1.0) {
 TEST_CASE("budget search grows beyond four with genuine modeled headroom", "[compression][budget]") {
   const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
                                  compqsim::FidelityStrategy::kRss);
-  ec::ErrorController c(ec::ControlMode::kFidelityModel,1e-3,.999,4,strategy);
+  ec::ErrorController c(ec::ControlMode::kFidelityModel, .001, 4, strategy);
   const auto q=quality(1e-6);const auto accepted=c.proposal();
   REQUIRE(c.accepts(q));c.commit(q);
   const auto before=c.used_angle();
-  const auto factor=c.predict_next_factor(q,accepted,true,true);
+  const auto factor=c.predict_next_factor(q, accepted);
   CHECK(std::isfinite(factor));CHECK(factor/accepted.factor>4.0);
   CHECK(c.used_angle()==before);CHECK(c.completed_stages()==1);
-  CHECK(c.predict_next_factor(q,accepted,true,false)/accepted.factor==2.0);
 }
 
 TEST_CASE("budget search obeys analytic remaining positive norm budget", "[compression][budget]") {
   const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
                                  compqsim::FidelityStrategy::kRss);
   constexpr double eps=1e-6,loss=.99*(1-.999);
-  ec::ErrorController c(ec::ControlMode::kFidelityModel,1e-3,.999,4,strategy);
+  ec::ErrorController c(ec::ControlMode::kFidelityModel, .001, 4, strategy);
   const auto q=quality(0.,1.+eps);const auto accepted=c.proposal();
   REQUIRE(c.accepts(q));c.commit(q);
   const auto next=c.proposal();
@@ -39,7 +38,7 @@ TEST_CASE("budget search obeys analytic remaining positive norm budget", "[compr
                             (std::log1p(loss)-c.used_log_norm())/3.);
   const double actual_eps=(1.+eps)-1.;
   const double expected=std::expm1(cap/2.)/actual_eps;
-  const double scale=c.predict_next_factor(q,accepted,true,true)/accepted.factor;
+  const double scale=c.predict_next_factor(q, accepted)/accepted.factor;
   CHECK(scale>4.);CHECK(std::abs(scale/expected-1.)<1e-8);
 }
 
@@ -47,7 +46,7 @@ TEST_CASE("budget search avoids disconnected radial phase-flip island", "[compre
   const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
                                  compqsim::FidelityStrategy::kRss);
   constexpr double eps=1e-6,loss=.99*(1-.999);
-  ec::ErrorController c(ec::ControlMode::kFidelityModel,1e-3,.999,4,strategy);
+  ec::ErrorController c(ec::ControlMode::kFidelityModel, .001, 4, strategy);
   const auto q=quality(0.,1.-eps);const auto accepted=c.proposal();
   REQUIRE(c.accepts(q));c.commit(q);
   const auto next=c.proposal();
@@ -55,7 +54,7 @@ TEST_CASE("budget search avoids disconnected radial phase-flip island", "[compre
                                (std::log1p(-loss)-c.used_log_norm())/3.);
   const double actual_eps=1.-(1.-eps);
   const double expected=-std::expm1(min_log/2.)/actual_eps;
-  const double scale=c.predict_next_factor(q,accepted,true,true)/accepted.factor;
+  const double scale=c.predict_next_factor(q, accepted)/accepted.factor;
   CHECK(scale>4.);CHECK(scale<1000.);CHECK(std::abs(scale/expected-1.)<1e-8);
   // The remote feasible norm island is near scale 2/eps; it must not be selected.
 }
@@ -63,20 +62,20 @@ TEST_CASE("budget search avoids disconnected radial phase-flip island", "[compre
 TEST_CASE("budget search keeps zero-error and rejected proposals unchanged", "[compression][budget]") {
   const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
                                  compqsim::FidelityStrategy::kRss);
-  ec::ErrorController c(ec::ControlMode::kFidelityModel,1e-3,.999,4,strategy);
+  ec::ErrorController c(ec::ControlMode::kFidelityModel, .001, 4, strategy);
   const auto q=quality(0.);const auto accepted=c.proposal();c.commit(q);
-  CHECK(c.predict_next_factor(q,accepted,true,true)==accepted.factor);
+  CHECK(c.predict_next_factor(q, accepted)==accepted.factor);
   const auto bad=quality(.5);REQUIRE_FALSE(c.accepts(bad));c.reject(bad);
   const double reduced=c.proposal().factor;
-  CHECK(c.predict_next_factor(quality(1e-6),accepted,true,true)==reduced);
+  CHECK(c.predict_next_factor(quality(1e-6), accepted)==reduced);
 }
 
 TEST_CASE("budget search remains finite for extremely small local error", "[compression][budget]") {
   const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
                                  compqsim::FidelityStrategy::kRss);
-  ec::ErrorController c(ec::ControlMode::kFidelityModel,1e-3,.999,4,strategy);
+  ec::ErrorController c(ec::ControlMode::kFidelityModel, .001, 4, strategy);
   const auto q=quality(1e-160);const auto accepted=c.proposal();
   REQUIRE(c.accepts(q));c.commit(q);
-  const double predicted=c.predict_next_factor(q,accepted,true,true);
+  const double predicted=c.predict_next_factor(q, accepted);
   CHECK(std::isfinite(predicted));CHECK(predicted>0.);
 }

@@ -6,9 +6,6 @@ project(compqsim
   LANGUAGES CXX)
 
 option(COMPQSIM_BUILD_HIP "Build the optional HIP backend (requires Hygon DTK)" OFF)
-option(COMPQSIM_WITH_HIPSZ
-       "Build the hipSZ compression adapter (requires a hipSZ install; enabled via the \
-dtk-hip-*-hipsz presets, never by directory sniffing)" OFF)
 option(COMPQSIM_WITH_HIPPFPL "Build pinned hipPFPL compression algorithms" OFF)
 option(COMPQSIM_WITH_MPI
        "Build the distributed execution layer (requires OpenMPI). Enables \
@@ -37,6 +34,12 @@ option(COMPQSIM_ENABLE_PROFILING
 option(COMPQSIM_BUILD_BENCHMARKS
        "Build gate-kernel and blocked-sim benchmarks (standalone; not ctest entries)" OFF)
 # Removed experiment knobs must not silently select another algorithm.
+foreach(_compqsim_retired IN ITEMS COMPQSIM_WITH_HIPSZ COMPQSIM_HIPSZ_ROOT HIPSZ_ROOT)
+  if(DEFINED ${_compqsim_retired})
+    message(FATAL_ERROR "${_compqsim_retired} was removed; use the four fixed profiles")
+  endif()
+endforeach()
+unset(_compqsim_retired)
 get_cmake_property(_compqsim_cache_variables CACHE_VARIABLES)
 foreach(_compqsim_option IN LISTS _compqsim_cache_variables)
   if(_compqsim_option MATCHES "^COMPQSIM_RESEARCH_")
@@ -152,14 +155,6 @@ if(COMPQSIM_BUILD_HIP)
   if(COMPQSIM_WITH_HIPPFPL)
     include(cmake/hippfpl.cmake)
   endif()
-  if(COMPQSIM_WITH_HIPSZ)
-    # 显式 preset 开启;默认查找 vendored 安装,可用 -DHIPSZ_ROOT 覆盖。
-    set(COMPQSIM_HIPSZ_ROOT "${HIPSZ_ROOT}")
-    if(NOT COMPQSIM_HIPSZ_ROOT)
-      set(COMPQSIM_HIPSZ_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third-party/hipSZ/install")
-    endif()
-    find_package(hipSZ CONFIG REQUIRED PATHS "${COMPQSIM_HIPSZ_ROOT}/cmake")
-  endif()
 
   set(COMPQSIM_HIP_SOURCES
     src/backend/hip/context_devices.hip
@@ -169,26 +164,18 @@ if(COMPQSIM_BUILD_HIP)
     src/backend/hip/hip_backend.hip
     src/backend/hip/hip_smoke.hip
     src/backend/hip/planar_codec.hip)
-  if(COMPQSIM_WITH_HIPPFPL)
-    list(APPEND COMPQSIM_HIP_SOURCES src/backend/hip/native_workspace.hip)
-  endif()
-  if(COMPQSIM_WITH_HIPSZ)
-    list(APPEND COMPQSIM_HIP_SOURCES src/backend/hip/hipsz_codec.hip)
-  endif()
+
   add_library(compqsim_hip ${COMPQSIM_HIP_SOURCES})
   target_link_libraries(compqsim_hip
     PUBLIC compqsim::compqsim compqsim_hip_runtime
     PRIVATE compqsim_build_config)
   target_compile_definitions(compqsim_hip PRIVATE
-    COMPQSIM_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>
     COMPQSIM_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>
     HIP_ENABLE_WARP_SYNC_BUILTINS)
   if(COMPQSIM_WITH_HIPPFPL)
     target_link_libraries(compqsim_hip PUBLIC compqsim::hippfpl)
   endif()
-  if(COMPQSIM_WITH_HIPSZ)
-    target_link_libraries(compqsim_hip PUBLIC hipSZ::hipSZ_static)
-  endif()
+
   if(CMAKE_HIP_COMPILER_ID MATCHES "Clang")
     target_compile_options(compqsim_hip PRIVATE -Wall -Wextra -Wpedantic)
   endif()
@@ -276,11 +263,6 @@ if(COMPQSIM_WITH_EXAMPLES AND COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP)
       RESOURCE_LOCK "compqsim_gpu")
   endforeach()
 
-  # 冻结基线复现工具(随仓库交付;utils/correctness/verify_baseline.sh 的比对
-  # 后端,完整验收第 4 腿必需)。
-  add_executable(compqsim_baseline_dump utils/correctness/baseline_dump.cpp)
-  target_link_libraries(compqsim_baseline_dump
-    PRIVATE compqsim::compqsim compqsim_dist compqsim_hip compqsim_build_config)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -345,7 +327,7 @@ if(COMPQSIM_WITH_TESTS)
     endif()
   endif()
 
-  # 依赖方向守卫(HIP/hipSZ/MPI 头文件边界)挂进 ctest:原先仅由
+  # 依赖方向守卫(HIP/native-codec/MPI 头文件边界)挂进 ctest:原先仅由
   # run_checks.sh 手动调用,漏跑不设防(scripts/check_deps.sh 自身只读)。
   add_test(NAME deps_guard
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_deps.sh)
@@ -526,7 +508,7 @@ if(COMPQSIM_WITH_TESTS)
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_compile_definitions(compqsim_dist_tests
       PRIVATE
-        COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>
+        COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>
         COMPQSIM_TESTS_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     # 收集粒度:np1/2 的非语料用例进 premerge(~[mqt24],24q 档归
     # extended);np4/8 全量进 extended(规模/rank 专有风险)。
@@ -545,16 +527,6 @@ if(COMPQSIM_WITH_TESTS)
         RESOURCE_LOCK "compqsim_gpu")
     endforeach()
 
-    # 冻结基线复核(extended;分片调度与完整性检查在
-    # utils/correctness/verify_baseline.sh。首参传 dump 二进制路径即进入
-    # ctest 模式:反推构建目录并自动发现可见卡,不另建调度/比对实现)。
-    if(COMPQSIM_WITH_EXAMPLES AND COMPQSIM_WITH_HIPSZ)
-      add_test(NAME verify_baseline
-        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/utils/correctness/verify_baseline.sh
-                $<TARGET_FILE:compqsim_baseline_dump>)
-      set_tests_properties(verify_baseline PROPERTIES LABELS "extended;baseline;hip;mpi"
-        TIMEOUT 3600 RESOURCE_LOCK "compqsim_gpu")
-    endif()
   endif()
 
   # 语料测试：与普通单元测试同样无条件注册；必需语料缺失时明确失败。
@@ -614,16 +586,14 @@ if(COMPQSIM_WITH_TESTS)
         tests/hip/runtime_raw_tests.cpp
         tests/hip/simulate_corpus_hip.cpp
         tests/hip/simulate_public_tests.cpp)
-      if(COMPQSIM_WITH_HIPSZ)
-        list(APPEND COMPQSIM_RUNTIME_TEST_SOURCES tests/hip/hipsz_runtime_tests.cpp)
-      endif()
+
       add_executable(compqsim_hip_runtime_tests ${COMPQSIM_RUNTIME_TEST_SOURCES})
       target_link_libraries(compqsim_hip_runtime_tests
         PRIVATE compqsim_hip compqsim_dist Catch2::Catch2 compqsim_build_config)
       target_include_directories(compqsim_hip_runtime_tests
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       target_compile_definitions(compqsim_hip_runtime_tests
-        PRIVATE COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
+        PRIVATE COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>)
       add_test(NAME hip_runtime_core
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
                 $<TARGET_FILE:compqsim_hip_runtime_tests> "~[corpus]")
@@ -636,32 +606,19 @@ if(COMPQSIM_WITH_TESTS)
         RESOURCE_LOCK "compqsim_gpu")
     endif()
 
-    if(COMPQSIM_WITH_HIPSZ)
-      # hipSZ 数值与缓冲契约测试(仅 ON 构建)。
-      add_executable(compqsim_hipsz_tests tests/hip/hipsz_contract_tests.cpp)
-      target_link_libraries(compqsim_hipsz_tests
-        PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
-      target_include_directories(compqsim_hipsz_tests
-        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-      add_test(NAME hipsz_contract_tests COMMAND compqsim_hipsz_tests)
-    set_tests_properties(hipsz_contract_tests PROPERTIES LABELS "premerge;component;hip;hipsz" RESOURCE_LOCK "compqsim_gpu")
-    endif()
-
-    if(COMPQSIM_WITH_HIPSZ OR COMPQSIM_WITH_HIPPFPL)
+    if(COMPQSIM_WITH_HIPPFPL)
       add_executable(compqsim_planar_codec_tests tests/hip/planar_codec_tests.cpp)
       target_link_libraries(compqsim_planar_codec_tests PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
       target_include_directories(compqsim_planar_codec_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       target_compile_definitions(compqsim_planar_codec_tests PRIVATE
-        COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>
-        COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
+        COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>)
       if(COMPQSIM_WITH_HIPPFPL)
         add_executable(compqsim_soa_codec_view_tests tests/hip/soa_codec_view_tests.cpp)
         target_link_libraries(compqsim_soa_codec_view_tests
           PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
         target_include_directories(compqsim_soa_codec_view_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
         target_compile_definitions(compqsim_soa_codec_view_tests PRIVATE
-          COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>
-          COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
+          COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>)
         add_test(NAME soa_codec_view_contract COMMAND compqsim_soa_codec_view_tests)
         set_tests_properties(soa_codec_view_contract PROPERTIES LABELS "premerge;component;hip"
           RESOURCE_LOCK "compqsim_gpu")
@@ -678,11 +635,10 @@ if(COMPQSIM_WITH_TESTS)
       add_test(NAME planar_codec_contract COMMAND compqsim_planar_codec_tests)
       set_tests_properties(planar_codec_contract PROPERTIES LABELS "premerge;hip;component" RESOURCE_LOCK "compqsim_gpu")
     endif()
-    if(COMPQSIM_WITH_HIPPFPL AND COMPQSIM_WITH_HIPSZ AND COMPQSIM_WITH_MPI)
+    if(COMPQSIM_WITH_HIPPFPL AND COMPQSIM_WITH_MPI)
       add_executable(compqsim_compression_tests tests/dist/main.cpp tests/hip/compression_integration_tests.cpp
                      tests/hip/compression_transaction_tests.cpp tests/hip/fidelity_aos_tests.cpp
-                     tests/hip/result_gain_tests.cpp tests/hip/stage_norm_runtime_tests.cpp
-                     tests/hip/fidelity_prediction_tests.cpp)
+                     tests/hip/result_gain_tests.cpp tests/hip/stage_norm_runtime_tests.cpp)
       target_link_libraries(compqsim_compression_tests PRIVATE compqsim_hip compqsim_dist Catch2::Catch2 compqsim_build_config)
       target_include_directories(compqsim_compression_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       foreach(np 1 2 4)

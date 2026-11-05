@@ -8,11 +8,7 @@ namespace compqsim {
 enum class WorkspaceLayout { kAoS, kSoA };
 
 inline WorkspaceLayout workspace_layout_for_options(const Options& options) noexcept {
-  return options.codec == "pfpl_raw" &&
-      options.error_control == ErrorControl::kFidelity &&
-      options.fidelity_proposal == FidelityProposal::kAbsolute &&
-      options.fidelity_predictor == FidelityPredictor::kCalibrated &&
-      options.fidelity_layout == FidelityLayout::kPlanar
+  return options.codec != "raw" && options.fidelity_layout == FidelityLayout::kPlanar
       ? WorkspaceLayout::kSoA : WorkspaceLayout::kAoS;
 }
 

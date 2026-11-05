@@ -59,7 +59,6 @@ class InvalidCandidateRecovery {
   void accepted(double epsilon, bool exact) {
     if (!exact && epsilon > 0.0 && std::isfinite(epsilon)) historical_ = epsilon;
   }
-  double historical_absolute_bound() const { return historical_; }
   InvalidRecoveryProposal recover(double failed, double initial) {
     InvalidRecoveryProposal out;
     if (!(failed > 0.0) || !std::isfinite(failed)) return out;

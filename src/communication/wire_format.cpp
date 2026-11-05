@@ -81,7 +81,6 @@ void put_f64(std::vector<std::byte>& out, double v) {
 }
 
 constexpr std::uint8_t kCodecRawCode = 0;
-constexpr std::uint8_t kCodecHipSZCode = 1;
 
 void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
   compression::validate_block_meta(block.meta);
@@ -94,10 +93,6 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
   out.push_back(static_cast<std::byte>(block.meta.layout));
   if (const auto* raw = std::get_if<compression::RawParams>(&block.meta.params)) {
     (void)raw;  // raw 无参数
-  } else if (const auto* hipsz = std::get_if<compression::HipSZParams>(&block.meta.params)) {
-    out.push_back(static_cast<std::byte>(hipsz->mode));
-    put_f64(out, hipsz->error_bound);
-    out.push_back(static_cast<std::byte>(hipsz->component_layout));
   } else if (const auto* stream = std::get_if<compression::InterleavedParams>(&block.meta.params)) {
     put_f64(out, stream->error_bound);
   } else if (const auto* planar = std::get_if<compression::PlanarParams>(&block.meta.params)) {
@@ -122,11 +117,7 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
 
 std::uint8_t codec_to_code(const std::string& codec) {
   if (codec == compression::kCodecRaw) return kCodecRawCode;
-  if (codec == compression::kCodecHipSZ) return kCodecHipSZCode;
-  if (codec == compression::kCodecPFPL) return 2;
   if (codec == compression::kCodecPFPLRaw) return 3;
-  if (codec == compression::kCodecPFPLXor) return 4;
-  if (codec == compression::kCodecPcodec) return 5;
   if (codec == compression::kCodecZero) return 6;
   throw_wire("unknown codec \"" + codec + "\" has no registry code");
 }
@@ -135,12 +126,7 @@ std::string codec_from_code(std::uint8_t code) {
   switch (code) {
     case kCodecRawCode:
       return compression::kCodecRaw;
-    case kCodecHipSZCode:
-      return compression::kCodecHipSZ;
-    case 2: return compression::kCodecPFPL;
     case 3: return compression::kCodecPFPLRaw;
-    case 4: return compression::kCodecPFPLXor;
-    case 5: return compression::kCodecPcodec;
     case 6: return compression::kCodecZero;
     default:
       throw_wire("unknown codec code " + std::to_string(static_cast<int>(code)));
@@ -154,8 +140,6 @@ std::size_t envelope_header_size(const compression::BlockMeta& meta) {
   if (meta.layout == compression::PayloadLayout::kPlanar && compression::is_lossy_codec(meta.codec)) {
     return kEnvelopePrefixSize + compression::kPlanarParamsBytes;
   }
-  if (meta.codec == compression::kCodecHipSZ && meta.layout == compression::PayloadLayout::kAoS)
-    return kEnvelopePrefixSize + compression::kHipSZParamsBytes;
   if (compression::is_lossy_codec(meta.codec) && meta.layout == compression::PayloadLayout::kAoS)
     return kEnvelopePrefixSize + compression::kInterleavedParamsBytes;
   throw_wire("unknown codec \"" + meta.codec + "\"");
@@ -163,8 +147,7 @@ std::size_t envelope_header_size(const compression::BlockMeta& meta) {
 
 std::uint64_t single_block_upper_bound(const std::string& codec,
                                        std::uint32_t block_qubits) {
-  // 覆盖 hipSZ 回退 Raw 的更大载荷:上界取 max(codec 编码上界, raw 块字节)
-  // —— 与 runtime 容量校验同式。
+  // Exact fallback bounds every block without changing its logical partition.
   const std::uint64_t raw_bytes = std::uint64_t{1} << (block_qubits + 3);  // 2^b × 8
   const std::uint64_t block_bound =
       std::max(compression::max_encoded_bytes(codec, block_qubits), raw_bytes);
@@ -249,19 +232,11 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
       block.meta.params = compression::RawParams{};
     } else if (block.meta.codec == compression::kCodecZero) {
       block.meta.params = compression::ZeroParams{};
-    } else if (block.meta.codec == compression::kCodecHipSZ &&
-               block.meta.layout == compression::PayloadLayout::kAoS) {
-      compression::HipSZParams params;
-      params.mode = r.u8();
-      params.error_bound = r.f64();
-      params.component_layout = r.u8();
-      block.meta.params = params;
     } else if (compression::is_lossy_codec(block.meta.codec) &&
                block.meta.layout == compression::PayloadLayout::kAoS) {
       block.meta.params = compression::InterleavedParams{r.f64()};
     } else if (block.meta.layout == compression::PayloadLayout::kPlanar) {
       compression::PlanarParams params;
-      params.codec = block.meta.codec;
       for (auto& plane : params.planes) {
         plane.kind = static_cast<compression::PlaneKind>(r.u8());
         plane.error_bound = r.f64();

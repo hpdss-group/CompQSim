@@ -14,10 +14,6 @@
 #include <vector>
 
 #include "backend/hip/planar_codec.hpp"
-#include "backend/execution_context.hpp"
-#include "compqsim/circuit_builder.hpp"
-#include "compression/plane_format.hpp"
-#include "planner/planner.hpp"
 #include "hip/support/hip_context.hpp"
 #if COMPQSIM_TESTS_WITH_HIPPFPL
 #include <hippfpl/fp32_format.hpp>
@@ -43,6 +39,8 @@ struct Buffer {
     REQUIRE(hipMemcpyAsync(pointer, values.data(), count * sizeof(float2),
                            hipMemcpyHostToDevice, stream) == hipSuccess);
   }
+  compqsim::backend::hip::ConstComplexView input() const { return {pointer, nullptr, nullptr}; }
+  compqsim::backend::hip::ComplexView output() { return {pointer, nullptr, nullptr}; }
   std::vector<C> read(hipStream_t stream) const {
     std::vector<C> values(count);
     REQUIRE(hipMemcpyAsync(values.data(), pointer, count * sizeof(float2),
@@ -52,17 +50,7 @@ struct Buffer {
   }
 };
 
-std::vector<std::string> lossy_codecs() {
-  std::vector<std::string> codecs;
-#if COMPQSIM_TESTS_WITH_HIPPFPL
-  codecs.insert(codecs.end(), {"pfpl", "pfpl_raw", "pfpl_xor", "pcodec"});
-#endif
-#if COMPQSIM_TESTS_WITH_HIPSZ
-  codecs.push_back("hipsz");
-#endif
-  if (codecs.empty()) SKIP("no lossy backend was enabled in this build");
-  return codecs;
-}
+std::vector<std::string> lossy_codecs() { return {"pfpl_raw"}; }
 
 std::vector<C> signal(std::size_t n) {
   std::vector<C> values(n);
@@ -108,9 +96,9 @@ TEST_CASE("deferred quality projection matches host division across scales", "[h
   compqsim::test::HipContext context;
   constexpr std::size_t n = 4099;
   Buffer source(n), decoded(n);
-  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  PlanarCodec codec(n, context.stream(), compqsim::WorkspaceLayout::kAoS);
   CHECK(codec.workspace_bytes() == PlanarCodec::estimate_device_bytes(
-      "pfpl_raw", n, compqsim::compression::PayloadLayout::kAoS));
+      n, compqsim::WorkspaceLayout::kAoS));
   bool complex_projection_observed = false;
   for (int exponent : {-40, -8, 0, 17, 40}) {
     CAPTURE(exponent);
@@ -118,10 +106,10 @@ TEST_CASE("deferred quality projection matches host division across scales", "[h
     const float scale = std::ldexp(1.0f, exponent);
     for (auto& value : input) value *= scale;
     source.upload(input, context.stream());
-    const auto encoded = codec.encode(source.pointer, double(scale) * double(.001f), false);
+    const auto encoded = codec.encode(source.input(), double(scale) * double(.001f));
     REQUIRE(encoded.meta.codec == "pfpl_raw");
     REQUIRE(encoded.stats.native_compress_calls == 1);
-    codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
+    codec.decode(encoded.meta, encoded.device_payload, decoded.output());
     const auto actual = decoded.read(context.stream());
     const auto& q = encoded.quality;
     const auto host = std::complex<double>(q.moments.d_re, q.moments.d_im) / q.moments.n;
@@ -142,10 +130,10 @@ TEST_CASE("deferred quality preserves zero and nonfinite early results", "[hip][
   compqsim::test::HipContext context;
   constexpr std::size_t n = 517;
   Buffer source(n), decoded(n);
-  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  PlanarCodec codec(n, context.stream(), compqsim::WorkspaceLayout::kAoS);
   std::vector<C> input(n);
   source.upload(input, context.stream());
-  const auto zero = codec.encode(source.pointer, 0.0, false);
+  const auto zero = codec.encode(source.input(), 0.0);
   CHECK(zero.meta.codec == "zero");
   CHECK(zero.quality.moments.n == 0.0);
   CHECK(zero.quality.projection == std::complex<double>{});
@@ -155,13 +143,13 @@ TEST_CASE("deferred quality preserves zero and nonfinite early results", "[hip][
     input = signal(n);
     input.back() = {exceptional, 0.0f};
     source.upload(input, context.stream());
-    const auto bad = codec.encode(source.pointer, .001, false);
+    const auto bad = codec.encode(source.input(), .001);
     CHECK(bad.meta.codec == "raw");
     CHECK(bad.stats.native_compress_calls == 0);
     CHECK(bad.quality.moments.nonfinite == 1);
     CHECK(bad.quality.projection == std::complex<double>{});
     CHECK(bad.quality.residual == 0.0);
-    codec.decode(bad.meta, bad.device_payload, decoded.pointer);
+    codec.decode(bad.meta, bad.device_payload, decoded.output());
     const auto actual = decoded.read(context.stream());
     CHECK(std::memcmp(input.data(), actual.data(), n * sizeof(C)) == 0);
   }
@@ -172,7 +160,7 @@ TEST_CASE("fused absolute preflight preserves integer conversion boundaries", "[
   constexpr std::size_t n = 4096;
   constexpr double bound = 1.0 / 1024;
   Buffer source(n);
-  PlanarCodec codec("pfpl_raw", n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+  PlanarCodec codec(n, context.stream(), compqsim::WorkspaceLayout::kAoS);
   const std::pair<float, bool> cases[] = {
       {std::nextafter(4194304.0f, 0.0f), true}, {4194304.0f, false},
       {-4194304.0f, true}, {std::nextafter(-4194304.0f, -INFINITY), false}};
@@ -180,7 +168,7 @@ TEST_CASE("fused absolute preflight preserves integer conversion boundaries", "[
     CAPTURE(value, safe);
     std::vector<C> input(n, {value, 0.0f});
     source.upload(input, context.stream());
-    const auto encoded = codec.encode(source.pointer, bound, false);
+    const auto encoded = codec.encode(source.input(), bound);
     CHECK(encoded.stats.native_compress_calls == (safe ? 1 : 0));
     CHECK(encoded.quality.moments.nonfinite == 0);
     CHECK(encoded.quality.moments.e == 0.0);
@@ -208,11 +196,11 @@ TEST_CASE("PFPL AoS quantization boundaries retain ABS without packet expansion"
   for (std::size_t i = 0; i < n; ++i)
     input[i] = C(value(bits[(2 * i) % 11]), value(bits[(2 * i + 1) % 11]));
   Buffer source(n), decoded(n);
-  for (const std::string name : {"pfpl", "pfpl_raw", "pfpl_xor"}) {
+  for (const std::string name : {"pfpl_raw"}) {
     CAPTURE(name);
-    PlanarCodec codec(name, n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+    PlanarCodec codec(n, context.stream(), compqsim::WorkspaceLayout::kAoS);
     source.upload(input, context.stream());
-    const auto encoded = codec.encode(source.pointer, bound, false);
+    const auto encoded = codec.encode(source.input(), bound);
     REQUIRE(encoded.meta.codec == name);
     CHECK(std::get<compqsim::compression::InterleavedParams>(encoded.meta.params).error_bound == bound);
     CHECK(encoded.stats.effective_bounds[0] == bound);
@@ -225,84 +213,13 @@ TEST_CASE("PFPL AoS quantization boundaries retain ABS without packet expansion"
     CHECK(double(value(header[3])) < bound);
     if (name == "pfpl_raw")
       CHECK(encoded.meta.payload_len < n * sizeof(C) / 2);
-    codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
+    codec.decode(encoded.meta, encoded.device_payload, decoded.output());
     const auto actual = decoded.read(context.stream());
     for (std::size_t i = 0; i < n; ++i) {
       CHECK(std::abs(double(actual[i].real()) - double(input[i].real())) <= bound);
       CHECK(std::abs(double(actual[i].imag()) - double(input[i].imag())) <= bound);
     }
     check_quality(encoded.quality, input, actual);
-  }
-}
-#endif
-
-TEST_CASE("interleaved adapter retains one native packet and measures complex quality",
-          "[hip][interleaved][fidelity-aos]") {
-  compqsim::test::HipContext context;
-  constexpr std::size_t n = 4096;
-  const auto input = signal(n);
-  Buffer source(n), decoded(n);
-  for (const auto& name : lossy_codecs()) {
-    CAPTURE(name);
-    const auto layout = compqsim::compression::PayloadLayout::kAoS;
-    PlanarCodec codec(name, n, context.stream(), layout);
-    CHECK(codec.workspace_bytes() == PlanarCodec::estimate_device_bytes(name, n, layout));
-    // Pcodec's single larger native model workspace can outweigh removed IO.
-    if (name != "pcodec")
-      CHECK(codec.workspace_bytes() < PlanarCodec::estimate_device_bytes(name, n));
-    source.upload(input, context.stream());
-    const double bound = 1.0 / 1024;
-    const auto encoded = codec.encode(source.pointer, bound, false);
-    REQUIRE(encoded.meta.codec == name);
-    CHECK(encoded.meta.layout == layout);
-    CHECK(encoded.stats.native_compress_calls == 1);
-    CHECK(encoded.stats.native_streams == 1);
-    CHECK(encoded.stats.native_planes == 0);
-    CHECK(encoded.stats.split_join_ms == 0);
-    CHECK(encoded.stats.effective_bounds[0] == bound);
-    CHECK(encoded.stats.effective_bounds[1] == bound);
-    if (name == "hipsz") {
-      REQUIRE(std::holds_alternative<compqsim::compression::HipSZParams>(encoded.meta.params));
-      CHECK(encoded.meta.payload_len + compqsim::compression::kHipSZParamsBytes < n * sizeof(C));
-    } else {
-      REQUIRE(std::holds_alternative<compqsim::compression::InterleavedParams>(encoded.meta.params));
-      CHECK(encoded.meta.payload_len + compqsim::compression::kInterleavedParamsBytes < n * sizeof(C));
-    }
-    codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
-    const auto actual = decoded.read(context.stream());
-    const auto unchanged = source.read(context.stream());
-    CHECK(std::memcmp(input.data(), unchanged.data(), n * sizeof(C)) == 0);
-    for (std::size_t i = 0; i < n; ++i) {
-      CHECK(std::abs(double(actual[i].real()) - double(input[i].real())) <= bound);
-      CHECK(std::abs(double(actual[i].imag()) - double(input[i].imag())) <= bound);
-    }
-    check_quality(encoded.quality, input, actual);
-    CHECK(encoded.quality.moments.e > 0);
-  }
-}
-
-TEST_CASE("interleaved relative proposals use one joint scalar RMS with denominator 2N",
-          "[hip][interleaved][fidelity-aos]") {
-  compqsim::test::HipContext context;
-  constexpr std::size_t n = 4096;
-  // 1²+7²=2*5²: unequal real/imaginary RMS, with exact joint RMS 5/32.
-  const std::vector<C> input(n, C(1.0f / 32, 7.0f / 32));
-  Buffer source(n), decoded(n);
-  for (const auto& name : lossy_codecs()) {
-    CAPTURE(name);
-    PlanarCodec codec(name, n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
-    source.upload(input, context.stream());
-    const auto encoded = codec.encode(source.pointer, 1.0 / 8, true);
-    REQUIRE(encoded.meta.codec == name);
-    CHECK(encoded.stats.native_compress_calls == 1);
-    CHECK(encoded.stats.joint_scalar_rms == 5.0 / 32);
-    CHECK(encoded.stats.effective_bounds[0] == 5.0 / 256);
-    CHECK(encoded.stats.effective_bounds[1] == 5.0 / 256);
-    codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
-    const auto actual = decoded.read(context.stream());
-    check_quality(encoded.quality, input, actual);
-    CHECK(std::sqrt(encoded.quality.moments.e / encoded.quality.moments.n) <= 1.0 / 8);
-    CHECK(std::abs(encoded.quality.moments.d_im) > 0);  // Complex phase is measured.
   }
 }
 
@@ -313,30 +230,31 @@ TEST_CASE("interleaved exact fallback preserves input bits and never calls unsaf
   Buffer source(n), decoded(n);
   for (const auto& name : lossy_codecs()) {
     CAPTURE(name);
-    PlanarCodec codec(name, n, context.stream(), compqsim::compression::PayloadLayout::kAoS);
+    PlanarCodec codec(n, context.stream(), compqsim::WorkspaceLayout::kAoS);
     std::vector<C> input(n, C{});
     source.upload(input, context.stream());
-    const auto zero = codec.encode(source.pointer, 1e-3, true);
+    const auto zero = codec.encode(source.input(), 1e-3);
     REQUIRE(zero.meta.codec == "zero");
     CHECK(zero.meta.payload_len == 0);
     CHECK(zero.stats.native_compress_calls == 0);
-    codec.decode(zero.meta, zero.device_payload, decoded.pointer);
+    codec.decode(zero.meta, zero.device_payload, decoded.output());
     CHECK(decoded.read(context.stream()) == input);
     input[0] = C(-0.0f, 0.0f);
     input[n - 1] = C(0.0f, -0.0f);
     source.upload(input, context.stream());
-    const auto exact = codec.encode(source.pointer, 0.0, false);
+    const auto exact = codec.encode_raw(source.input());
     REQUIRE(exact.meta.codec == "raw");
     CHECK(exact.stats.native_compress_calls == 0);
-    codec.decode(exact.meta, exact.device_payload, decoded.pointer);
+    CHECK_FALSE(exact.stats.raw_fallback);
+    codec.decode(exact.meta, exact.device_payload, decoded.output());
     const auto exact_values = decoded.read(context.stream());
     CHECK(std::memcmp(exact_values.data(), input.data(), n * sizeof(C)) == 0);
     input = signal(n);
     source.upload(input, context.stream());
-    const auto unsafe = codec.encode(source.pointer, 1e-20, false);
+    const auto unsafe = codec.encode(source.input(), 1e-20);
     REQUIRE(unsafe.meta.codec == "raw");
     CHECK(unsafe.stats.native_compress_calls == 0);
-    codec.decode(unsafe.meta, unsafe.device_payload, decoded.pointer);
+    codec.decode(unsafe.meta, unsafe.device_payload, decoded.output());
     const auto raw = decoded.read(context.stream());
     CHECK(std::memcmp(raw.data(), input.data(), n * sizeof(C)) == 0);
     CHECK(unsafe.quality.moments.e == 0);
@@ -344,248 +262,18 @@ TEST_CASE("interleaved exact fallback preserves input bits and never calls unsaf
     check_quality(unsafe.quality, input, raw);
   }
 }
-
-#if COMPQSIM_TESTS_WITH_HIPPFPL
-TEST_CASE("Raw execution context decodes PFPL AoS and planar packets by block metadata",
-          "[hip][interleaved][fidelity-aos]") {
-  using namespace compqsim;
-  test::HipContext hip;
-  constexpr std::size_t n = 4096;
-  const auto input = signal(n);
-  Buffer source(n), decoded(n);
-  Options options;
-  options.codec = "raw";
-  options.error_control = ErrorControl::kAbsolute;
-  options.device_id = 0;
-  options.block_qubits = 12;
-  options.group_qubits = 12;
-  const auto planned = plan(CircuitBuilder(12).build(), options);
-  auto context = create_execution_context(options, planned);
-  for (const auto layout : {compression::PayloadLayout::kAoS,
-                            compression::PayloadLayout::kPlanar,
-                            compression::PayloadLayout::kAoS}) {
-    CAPTURE(int(layout));
-    PlanarCodec codec("pfpl_raw", n, hip.stream(), layout);
-    source.upload(input, hip.stream());
-    const auto encoded = codec.encode(source.pointer, 1.0 / 1024, false);
-    REQUIRE(encoded.meta.codec == "pfpl_raw");
-    REQUIRE(encoded.meta.layout == layout);
-    std::vector<std::byte> payload(encoded.meta.payload_len);
-    REQUIRE(hipMemcpyAsync(payload.data(), encoded.device_payload, payload.size(),
-                           hipMemcpyDeviceToHost, hip.stream()) == hipSuccess);
-    REQUIRE(hipStreamSynchronize(hip.stream()) == hipSuccess);
-    codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
-    const auto expected = decoded.read(hip.stream());
-    context->upload_block(0, encoded.meta, payload.data(), payload.size());
-    context->decode_block(0, encoded.meta);
-    std::vector<C> actual(n);
-    context->read_workspace(reinterpret_cast<std::byte*>(actual.data()), n * sizeof(C));
-    context->synchronize();
-    CHECK(std::memcmp(expected.data(), actual.data(), n * sizeof(C)) == 0);
-  }
+TEST_CASE("PFPLRaw device decode rejects a corrupted native header", "[hip][interleaved][packet]") {
+  compqsim::test::HipContext context;
+  constexpr std::size_t n=4096;
+  Buffer source(n), corrupted(n), decoded(n);
+  source.upload(std::vector<C>(n,C(.125f,0.f)),context.stream());
+  PlanarCodec codec(n,context.stream(),compqsim::WorkspaceLayout::kAoS);
+  const auto encoded=codec.encode(source.input(),1.0/1024);
+  REQUIRE(encoded.meta.codec=="pfpl_raw");
+  REQUIRE(hipMemcpyAsync(corrupted.pointer,encoded.device_payload,encoded.meta.payload_len,
+                         hipMemcpyDeviceToDevice,context.stream())==hipSuccess);
+  REQUIRE(hipMemsetAsync(corrupted.pointer,0,sizeof(std::uint32_t),context.stream())==hipSuccess);
+  CHECK_THROWS_AS(codec.decode(encoded.meta,corrupted.pointer,decoded.output()),std::invalid_argument);
 }
+
 #endif
-
-TEST_CASE("planar_adapter_strict_abs_and_gpu_quality", "[hip][planar]") {
-  compqsim::test::HipContext context;
-  constexpr std::size_t n = 4096;
-  const auto input = signal(n);
-  Buffer source(n), decoded(n);
-  for (const auto& name : lossy_codecs()) {
-    INFO("codec=" << name);
-    const auto estimate = PlanarCodec::estimate_device_bytes(name, n);
-    PlanarCodec codec(name, n, context.stream());
-    REQUIRE(codec.workspace_bytes() == estimate);
-    source.upload(input, context.stream());
-    const double bound = 0.001;
-    const auto encoded = codec.encode(source.pointer, bound, false);
-    REQUIRE(encoded.stats.native_compress_calls > 0);
-    codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
-    const auto actual = decoded.read(context.stream());
-    const auto unchanged = source.read(context.stream());
-    REQUIRE(std::memcmp(input.data(), unchanged.data(), n * sizeof(C)) == 0);
-    for (std::size_t i = 0; i < n; ++i) {
-      CAPTURE(i);
-      REQUIRE(std::isfinite(actual[i].real()));
-      REQUIRE(std::isfinite(actual[i].imag()));
-      CHECK(std::abs(double(actual[i].real()) - double(input[i].real())) <= bound);
-      CHECK(std::abs(double(actual[i].imag()) - double(input[i].imag())) <= bound);
-    }
-    if (encoded.stats.abs_rejected) {
-      REQUIRE(encoded.meta.codec == "raw");
-      CHECK(encoded.quality.moments.e == 0.0);
-      CHECK(encoded.quality.residual == 0.0);
-      CHECK(std::memcmp(input.data(), actual.data(), n * sizeof(C)) == 0);
-    }
-    check_quality(encoded.quality, input, actual);
-    if (const auto* params = std::get_if<compqsim::compression::PlanarParams>(&encoded.meta.params)) {
-      CHECK(encoded.meta.payload_len + compqsim::compression::kPlanarParamsBytes < n * sizeof(C));
-      for (const auto& plane : params->planes) {
-        if (plane.kind == PlaneKind::kNative) {
-          CHECK(plane.error_bound <= bound);
-          CHECK(double(float(plane.error_bound)) == plane.error_bound);
-        }
-      }
-    }
-  }
-}
-
-TEST_CASE("planar_adapter_relative_components_have_independent_bounds", "[hip][planar]") {
-  compqsim::test::HipContext context;
-  constexpr std::size_t n = 4096;
-  const auto input = signal(n);
-  Buffer source(n), decoded(n);
-  double rms[2]{};
-  for (const auto value : input) {
-    rms[0] += double(value.real()) * double(value.real());
-    rms[1] += double(value.imag()) * double(value.imag());
-  }
-  for (auto& value : rms) value = std::sqrt(value / double(n));
-  for (const auto& name : lossy_codecs()) {
-    INFO("codec=" << name);
-    PlanarCodec codec(name, n, context.stream());
-    source.upload(input, context.stream());
-    constexpr double relative_bound = 0.01;
-    const auto encoded = codec.encode(source.pointer, relative_bound, true);
-    codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
-    const auto actual = decoded.read(context.stream());
-    for (std::size_t i = 0; i < n; ++i) {
-      CAPTURE(i);
-      CHECK(std::abs(double(actual[i].real()) - double(input[i].real())) <= relative_bound * rms[0]);
-      CHECK(std::abs(double(actual[i].imag()) - double(input[i].imag())) <= relative_bound * rms[1]);
-    }
-    check_quality(encoded.quality, input, actual);
-  }
-}
-
-TEST_CASE("planar_adapter_native_packet_path_and_extent_guard", "[hip][planar]") {
-  compqsim::test::HipContext context;
-  constexpr std::size_t n = 4096;
-  const std::vector<C> input(n, C(0.125f, 0.0f));
-  Buffer source(n), decoded(n), corrupt(n);
-  for (const auto& name : lossy_codecs()) {
-    INFO("codec=" << name);
-    PlanarCodec codec(name, n, context.stream());
-    source.upload(input, context.stream());
-    // A power-of-two bound reconstructs this constant exactly in every backend.
-    const auto encoded = codec.encode(source.pointer, 1.0 / 1024.0, false);
-    REQUIRE(encoded.meta.codec == name);
-    REQUIRE(encoded.stats.native_planes == 1);
-    REQUIRE(encoded.stats.zero_planes == 1);
-    REQUIRE(encoded.stats.native_compress_calls == 1);
-    REQUIRE(hipMemcpyAsync(corrupt.pointer, encoded.device_payload, encoded.meta.payload_len,
-                           hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
-    codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
-    const auto actual = decoded.read(context.stream());
-    CHECK(std::memcmp(input.data(), actual.data(), n * sizeof(C)) == 0);
-    check_quality(encoded.quality, input, actual);
-
-    // This invalid directory/header byte must be rejected before native decode.
-    REQUIRE(hipMemsetAsync(corrupt.pointer, 255, 1, context.stream()) == hipSuccess);
-    REQUIRE_THROWS_AS(codec.decode(encoded.meta, corrupt.pointer, decoded.pointer),
-                      std::invalid_argument);
-    const auto untouched = decoded.read(context.stream());
-    CHECK(std::memcmp(input.data(), untouched.data(), n * sizeof(C)) == 0);
-  }
-}
-
-TEST_CASE("planar_adapter_zero_preserves_signed_zero_bits", "[hip][planar]") {
-  compqsim::test::HipContext context;
-  constexpr std::size_t n = 4096;
-  Buffer source(n), decoded(n);
-  for (const auto& name : lossy_codecs()) {
-    INFO("codec=" << name);
-    PlanarCodec codec(name, n, context.stream());
-    std::vector<C> input(n, C(0.0f, 0.0f));
-    source.upload(input, context.stream());
-    const auto zero = codec.encode(source.pointer, 1e-3, false);
-    REQUIRE(zero.meta.codec == "zero");
-    CHECK(zero.meta.payload_len == 0);
-    CHECK(zero.device_payload == nullptr);
-    codec.decode(zero.meta, zero.device_payload, decoded.pointer);
-    auto actual = decoded.read(context.stream());
-    CHECK(std::memcmp(input.data(), actual.data(), n * sizeof(C)) == 0);
-    input[0] = C(-0.0f, 0.0f);
-    input[n - 1] = C(0.0f, -0.0f);
-    source.upload(input, context.stream());
-    const auto signed_zero = codec.encode(source.pointer, 0.0, false);
-    REQUIRE(signed_zero.meta.codec != "zero");
-    CHECK(signed_zero.stats.native_compress_calls == 0);
-    codec.decode(signed_zero.meta, signed_zero.device_payload, decoded.pointer);
-    actual = decoded.read(context.stream());
-    CHECK(std::memcmp(input.data(), actual.data(), n * sizeof(C)) == 0);
-  }
-}
-
-TEST_CASE("planar_adapter_raw_exact_quality_and_preflight", "[hip][planar]") {
-  compqsim::test::HipContext context;
-  constexpr std::size_t n = 517;
-  const auto input = signal(n);
-  Buffer source(n), decoded(n);
-  PlanarCodec codec("raw", n, context.stream());
-  CHECK(codec.workspace_bytes() == PlanarCodec::estimate_device_bytes("raw", n));
-  source.upload(input, context.stream());
-  const auto encoded = codec.encode(source.pointer, 1.0, true);
-  REQUIRE(encoded.meta.codec == "raw");
-  CHECK(encoded.device_payload == source.pointer);
-  CHECK(encoded.stats.native_compress_calls == 0);
-  CHECK(encoded.quality.moments.e == 0.0);
-  CHECK(encoded.quality.moments.d_im == 0.0);
-  CHECK(encoded.quality.residual == 0.0);
-  codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
-  const auto actual = decoded.read(context.stream());
-  CHECK(std::memcmp(input.data(), actual.data(), n * sizeof(C)) == 0);
-  check_quality(encoded.quality, input, actual);
-
-#if COMPQSIM_TESTS_WITH_HIPPFPL
-  PlanarCodec small_pcodec("pcodec", n, context.stream());
-  const auto fallback = small_pcodec.encode(source.pointer, 1e-3, false);
-  CHECK(fallback.meta.codec == "raw");
-  CHECK(fallback.stats.native_compress_calls == 0);
-  CHECK(small_pcodec.host_workspace_bytes() == 0);
-#endif
-}
-
-#if COMPQSIM_TESTS_WITH_HIPPFPL
-TEST_CASE("planar_adapter_small_pcodec_zero_uses_marker", "[hip][planar]") {
-  compqsim::test::HipContext context;
-  // This odd size cannot enter Pcodec's native block path, but zero elision
-  // remains valid and must happen before the unsupported-size Raw fallback.
-  constexpr std::size_t n = 517;
-  const std::vector<C> input(n, C(0.0f, 0.0f));
-  const auto sentinel = signal(n);
-  Buffer source(n), decoded(n);
-  source.upload(input, context.stream());
-  decoded.upload(sentinel, context.stream());
-  PlanarCodec codec("pcodec", n, context.stream());
-  const auto encoded = codec.encode(source.pointer, 1e-3, false);
-  REQUIRE(encoded.meta.codec == "zero");
-  CHECK(encoded.meta.payload_len == 0);
-  CHECK(encoded.device_payload == nullptr);
-  CHECK(encoded.stats.native_compress_calls == 0);
-  CHECK(encoded.stats.zero_planes == 2);
-  CHECK(codec.host_workspace_bytes() == 0);
-  codec.decode(encoded.meta, encoded.device_payload, decoded.pointer);
-  const auto actual = decoded.read(context.stream());
-  CHECK(std::memcmp(input.data(), actual.data(), n * sizeof(C)) == 0);
-  check_quality(encoded.quality, input, actual);
-}
-#endif
-
-TEST_CASE("planar_adapter_unsafe_integer_conversion_avoids_native", "[hip][planar]") {
-  compqsim::test::HipContext context;
-  constexpr std::size_t n = 4096;
-  Buffer source(n);
-  std::vector<C> input(n, C(std::numeric_limits<float>::max(),
-                           -std::numeric_limits<float>::max()));
-  for (const auto& name : lossy_codecs()) {
-    INFO("codec=" << name);
-    PlanarCodec codec(name, n, context.stream());
-    source.upload(input, context.stream());
-    const auto encoded = codec.encode(source.pointer, 1e-6, false);
-    CHECK(encoded.meta.codec == "raw");
-    CHECK(encoded.stats.native_compress_calls == 0);
-    CHECK(encoded.quality.moments.nonfinite == 0);
-    CHECK(encoded.quality.moments.e == 0.0);
-  }
-}

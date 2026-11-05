@@ -1,9 +1,8 @@
 // 块编码格式与元数据契约(HIP-free)。
 //
-// 核心约定之一:编码格式独立于计算布局——AoS 交错是解码后的门计算
-// 布局;编码载荷可采用其它坐标表示、分量布局与压缩算法,由 Codec 负责
-// 还原计算布局。公共块描述(BlockMeta)与 Codec 私有参数(RawParams /
-// HipSZParams)分开:未来压缩器扩展自己的参数变体,不往顶层追加字段。
+// Four profiles use PFPLRaw with matching AoS/interleaved or SoA/planar storage.
+// Raw and Zero are exact internal representations. Persistent block parameters
+// belong to the payload and are not user-selectable compression modes.
 //
 // 核心约定之四:编码缓冲可被传输层直接使用——Codec 只接受和产生编码
 // 载荷,缓冲驻留位置与搬运方式由存储/内存/通信层决定;D2H 只是首版
@@ -25,11 +24,7 @@ namespace compqsim {
 namespace compression {
 
 inline constexpr const char* kCodecRaw = "raw";
-inline constexpr const char* kCodecHipSZ = "hipsz";
-inline constexpr const char* kCodecPFPL = "pfpl";
 inline constexpr const char* kCodecPFPLRaw = "pfpl_raw";
-inline constexpr const char* kCodecPFPLXor = "pfpl_xor";
-inline constexpr const char* kCodecPcodec = "pcodec";
 inline constexpr const char* kCodecZero = "zero";
 
 // 当前编码格式版本(载荷布局随版本演进;解码按块自身 format_version)。
@@ -37,14 +32,6 @@ inline constexpr std::uint16_t kFormatVersion = 2;
 
 // Codec 私有参数(按 codec 解释;Raw 无参数)。
 struct RawParams {};
-
-// Version-2 AoS hipSZ packets contain one native stream of 2N FP32 scalars.
-struct HipSZParams {
-  std::uint8_t mode = 0;              // 0 = plain(本 vendored 版本仅此模式)
-  double error_bound = 0.0;           // 实际编码采用的绝对误差界(每实分量)
-  std::uint8_t component_layout = 0;  // 0 = 交错 re/im(AoS)
-};
-inline constexpr std::uint64_t kHipSZParamsBytes = 10;
 
 // PFPL-family AoS packets also encode one stream of 2N FP32 scalars. The
 // codec identity is already in BlockMeta; only its effective ABS bound is extra.
@@ -59,8 +46,7 @@ inline constexpr std::uint32_t kPfplFp32SelectiveGridPacketMagic = 0x32475150U;
 inline constexpr std::uint16_t kPfplFp32ChunkGridFlag = 0x8000U;
 inline constexpr std::uint16_t kPfplFp32ChunkLengthMask = 0x7fffU;
 
-using CodecParams = std::variant<RawParams, HipSZParams, PlanarParams, ZeroParams,
-                                 InterleavedParams>;
+using CodecParams = std::variant<RawParams, PlanarParams, ZeroParams, InterleavedParams>;
 
 // 公共块描述:随块持久,解码仅凭块自身元数据,不依赖全局 Options。
 struct BlockMeta {
@@ -94,9 +80,6 @@ struct CompressedBlock {
   // 显式释放租约并置空(析构同效)。
   void reset() noexcept;
 };
-
-// 请求参数的规范化构造(Options → CodecParams;非法组合抛 invalid_argument)。
-CodecParams make_requested_params(const std::string& codec, double abs_error_bound);
 
 bool is_lossy_codec(const std::string& codec) noexcept;
 // These checks are required in Release as well as Debug before any device decode.

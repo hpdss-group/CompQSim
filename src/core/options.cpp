@@ -6,7 +6,6 @@
 #include <string>
 
 #include "core/layout.hpp"
-#include "compression/block_format.hpp"
 
 namespace compqsim {
 namespace {
@@ -46,55 +45,18 @@ void Options::validate() const {
     throw_invalid("Options::block_qubits must be <= group_qubits (got block=" +
                   std::to_string(block_qubits) + ", group=" + std::to_string(group_qubits) + ")");
   }
-  if (codec != "raw" && !compression::is_lossy_codec(codec)) {
-    throw_invalid("Options::codec must be raw, hipsz, pfpl, pfpl_raw, pfpl_xor or pcodec");
+  if (codec != "raw" && codec != "pfpl_raw") {
+    throw_invalid("Options::codec must be pfpl_raw, or raw for internal exact storage");
   }
-  if (error_control != ErrorControl::kAbsolute && error_control != ErrorControl::kRms &&
-      error_control != ErrorControl::kFidelity) throw_invalid("unknown error control");
-  if (hipsz_layout != HipSZLayout::kInterleaved && hipsz_layout != HipSZLayout::kPlanar)
-    throw_invalid("unknown hipSZ layout");
-  if (codec != "raw" && error_control == ErrorControl::kAbsolute) {
-    if (!(abs_error_bound > 0.0) || !std::isfinite(abs_error_bound))
-      throw_invalid("Options::abs_error_bound must be > 0 and finite for ABS compression");
-  } else if (abs_error_bound != 0.0) {
-    throw_invalid("Options::abs_error_bound is only valid with lossy ABS compression");
-  }
-  if (!(rms_tolerance > 0.0) || !std::isfinite(rms_tolerance))
-    throw_invalid("Options::rms_tolerance must be positive and finite");
-  if (!(fidelity_target > 0.0 && fidelity_target <= 1.0))
-    throw_invalid("Options::fidelity_target must be in (0,1]");
-  if (fidelity_proposal != FidelityProposal::kPlaneRms &&
-      fidelity_proposal != FidelityProposal::kAbsolute)
-    throw_invalid("unknown fidelity proposal");
+  if (!(fidelity_error_budget >= 0.0 && fidelity_error_budget < 1.0) ||
+      !std::isfinite(fidelity_error_budget))
+    throw_invalid("Options::fidelity_error_budget must be finite and in [0,1)");
   if (fidelity_strategy != FidelityStrategy::kTriangle &&
       fidelity_strategy != FidelityStrategy::kRss)
     throw_invalid("unknown fidelity strategy");
-  if (fidelity_strategy == FidelityStrategy::kRss &&
-      (error_control != ErrorControl::kFidelity || codec == "raw"))
-    throw_invalid("RSS strategy requires a lossy codec with fidelity control");
   if (fidelity_layout != FidelityLayout::kPlanar &&
       fidelity_layout != FidelityLayout::kInterleaved)
     throw_invalid("unknown fidelity layout");
-  if (fidelity_layout == FidelityLayout::kInterleaved &&
-      (error_control != ErrorControl::kFidelity || codec == "raw"))
-    throw_invalid("interleaved fidelity layout requires a lossy codec with fidelity control");
-  if (fidelity_predictor != FidelityPredictor::kBaseline &&
-      fidelity_predictor != FidelityPredictor::kCalibrated)
-    throw_invalid("unknown fidelity predictor");
-  if (fidelity_predictor != FidelityPredictor::kBaseline &&
-      (error_control != ErrorControl::kFidelity || codec == "raw"))
-    throw_invalid("fidelity prediction requires a lossy codec with fidelity control");
-  if (fidelity_predictor == FidelityPredictor::kCalibrated &&
-      fidelity_proposal != FidelityProposal::kAbsolute)
-    throw_invalid("calibrated fidelity prediction requires absolute proposals");
-  if (fidelity_proposal == FidelityProposal::kAbsolute) {
-    if (error_control != ErrorControl::kFidelity || codec == "raw")
-      throw_invalid("absolute fidelity proposals require a lossy codec with fidelity control");
-    if (!(fidelity_abs_error_bound > 0.0) || !std::isfinite(fidelity_abs_error_bound))
-      throw_invalid("absolute fidelity proposal bound must be positive and finite");
-  } else if (fidelity_abs_error_bound != 0.0) {
-    throw_invalid("fidelity_abs_error_bound requires absolute fidelity proposals");
-  }
   if (device_memory_budget_mb > kMaxBudgetMb || host_memory_budget_mb > kMaxBudgetMb ||
       window_host_budget_mb > kMaxBudgetMb) {
     throw_invalid("Options memory budget too large to represent in bytes");

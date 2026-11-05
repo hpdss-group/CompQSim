@@ -1,14 +1,13 @@
-// Persistent FP32 component streams. The working set remains complex AoS.
+// Persistent FP32 component streams for the four AoS/SoA profiles.
 #pragma once
 
 #include <array>
 #include <cstdint>
-#include <string>
 
 namespace compqsim::compression {
 
 enum class ScalarType : std::uint8_t { kFp32 = 4 };
-enum class PayloadLayout : std::uint8_t { kAoS = 0, kPlanar = 1, kSoA = 2 };
+enum class PayloadLayout : std::uint8_t { kAoS = 0, kPlanar = 1 };
 enum class PlaneKind : std::uint8_t { kRaw = 0, kZero = 1, kNative = 2 };
 
 struct ZeroParams {};  // Exact positive-zero AoS block; no payload.
@@ -19,8 +18,6 @@ struct PlaneParams {
 };
 
 struct PlanarParams {
-  // In-memory discriminator; the wire stores this once in BlockMeta::codec.
-  std::string codec = "pfpl_raw";
   std::array<PlaneParams, 2> planes{};  // real then imaginary
 };
 

@@ -30,7 +30,6 @@ TEST_CASE("public simulate runs bell end to end", "[simulate][public]") {
   const Circuit circuit = CircuitBuilder(2).h(0).cnot(0, 1).build();
   Options options;  // 显式 Raw；默认 b=min(n,16)、g=min(n,22)
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   auto result = compqsim::simulate(circuit, options);
 
   const double inv_sqrt2 = std::sqrt(0.5);
@@ -73,7 +72,6 @@ TEST_CASE("public simulate runs identity-only circuits with barriers", "[simulat
   const Circuit circuit = CircuitBuilder(2).id(0).barrier({0, 1}).id(1).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   auto result = compqsim::simulate(circuit, options);
 
   REQUIRE(result.num_qubits() == 2);
@@ -87,7 +85,6 @@ TEST_CASE("public simulate applies global phase exactly once", "[simulate][publi
   circuit.global_phase = 0.5;  // 程序化设置;QASM 无法表达
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   auto result = compqsim::simulate(circuit, options);
 
   const C phase = std::polar(1.0, 0.5);
@@ -105,7 +102,6 @@ TEST_CASE("public simulate z expectation on a product state", "[simulate][public
   const Circuit circuit = CircuitBuilder(3).x(0).x(2).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   auto result = compqsim::simulate(circuit, options);
   CHECK(std::abs(result.z_expectation({0}) + 1.0) < 1e-12);
   CHECK(std::abs(result.z_expectation({1}) - 1.0) < 1e-12);
@@ -116,7 +112,6 @@ TEST_CASE("public simulate z expectation on a product state", "[simulate][public
 TEST_CASE("result outlives the simulate call (lazy query resources)", "[simulate][public]") {
   Options raw;
   raw.codec = "raw";
-  raw.error_control = compqsim::ErrorControl::kAbsolute;
   auto result = compqsim::simulate(CircuitBuilder(2).h(0).cnot(0, 1).build(), raw);
   // 查询发生在模拟返回之后;结果拥有最终编码状态与自有解码资源。
   CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.atol);
@@ -153,54 +148,46 @@ TEST_CASE("final storage summary includes Raw block headers without changing res
   CHECK(moved.storage_summary().serialized_state_bytes == before.serialized_state_bytes);
 }
 
-#if COMPQSIM_TESTS_WITH_HIPSZ
-TEST_CASE("final storage summary counts retained native planes and zero blocks",
+#if COMPQSIM_TESTS_WITH_HIPPFPL
+TEST_CASE("four profile storage summaries preserve packet envelopes gain and zero blocks",
           "[simulate][public][storage-summary]") {
   CircuitBuilder builder(13);
   for (unsigned q = 0; q < 12; ++q) builder.h(q);
   const Circuit circuit = builder.build();
-  Options options;
-  options.codec = "hipsz";
-  options.hipsz_layout = compqsim::HipSZLayout::kPlanar;
-  options.error_control = compqsim::ErrorControl::kAbsolute;
-  options.abs_error_bound = 1e-6;
-  options.block_qubits = 12;
-  options.group_qubits = 12;
-  Options raw_options = options;
-  raw_options.codec = "raw";
-  raw_options.abs_error_bound = 0;
-  auto raw = compqsim::simulate(circuit, raw_options);
-  auto result = compqsim::simulate(circuit, options);
-  // The exact initialization and one actual encode stage are recorded. The
-  // local ABS contract compares with that stage's FP32 input, including its
-  // gate rounding; the ideal FP64 amplitude 1/64 is not that input.
-  REQUIRE(raw.stats().encode_round_error_bounds.size() == 2);
-  REQUIRE(result.stats().encode_round_error_bounds.size() == 2);
-  const std::vector<std::uint64_t> indices{0, 4095, 4096, 8191};
-  const auto before = result.amplitudes(indices);
-  const auto summary = result.storage_summary();
-  // Lower half: uniform real plane plus exact-zero imaginary plane. Upper
-  // half: an exact whole-block zero marker, which still needs its envelope.
-  CHECK(summary.raw_state_bytes == 8192 * 8);
-  CHECK(summary.block_count == 2);
-  CHECK(summary.raw_blocks == 0);
-  CHECK(summary.zero_blocks == 1);
-  CHECK(summary.planar_blocks == 1);
-  CHECK(summary.interleaved_blocks == 0);
-  CHECK(summary.native_planes == 1);
-  CHECK(summary.raw_planes == 0);
-  CHECK(summary.zero_planes == 1);
-  CHECK(summary.payload_bytes > 0);
-  CHECK(summary.serialized_state_bytes == summary.payload_bytes + 47 + 21);
-  CHECK(summary.serialized_state_bytes < summary.raw_state_bytes);
-  CHECK(result.amplitudes(indices) == before);
-  const auto raw_values = raw.amplitudes(indices);
-  REQUIRE(raw_values.size() == before.size());
-  for (std::size_t i = 0; i < before.size(); ++i) {
-    CHECK(std::abs(before[i].real() - raw_values[i].real()) <= options.abs_error_bound);
-    CHECK(std::abs(before[i].imag() - raw_values[i].imag()) <= options.abs_error_bound);
+  std::vector<std::uint64_t> indices(8192);
+  for (std::size_t i = 0; i < indices.size(); ++i) indices[i] = i;
+  for (const auto strategy : {compqsim::FidelityStrategy::kTriangle, compqsim::FidelityStrategy::kRss}) {
+    for (const auto layout : {compqsim::FidelityLayout::kInterleaved, compqsim::FidelityLayout::kPlanar}) {
+      Options options;
+      options.fidelity_strategy = strategy; options.fidelity_layout = layout;
+      options.block_qubits = 12; options.group_qubits = 12;
+      auto result = compqsim::simulate(circuit, options);
+      const auto values = result.amplitudes(indices);
+      const auto summary = result.storage_summary();
+      CHECK(summary.raw_state_bytes == 8192 * 8);
+      CHECK(summary.block_count == 2);
+      CHECK(summary.raw_blocks == 0);
+      CHECK(summary.zero_blocks == 1);
+      CHECK(summary.planar_blocks == (layout == compqsim::FidelityLayout::kPlanar ? 1 : 0));
+      CHECK(summary.interleaved_blocks == (layout == compqsim::FidelityLayout::kInterleaved ? 1 : 0));
+      if (layout == compqsim::FidelityLayout::kPlanar) {
+        CHECK(summary.native_planes == 1);
+        CHECK(summary.raw_planes == 0);
+        CHECK(summary.zero_planes == 1);
+      }
+      CHECK(summary.serialized_state_bytes == summary.payload_bytes + 21 * summary.zero_blocks +
+          47 * summary.planar_blocks + 29 * summary.interleaved_blocks + summary.state_metadata_bytes);
+      CHECK(summary.state_metadata_bytes == (summary.reconstruction_gain == 1.0f ? 0 : sizeof(float)));
+      CHECK(summary.serialized_state_bytes < summary.raw_state_bytes);
+      // Independent analytic FP64 reference: lower half amplitude1/64, upper0.
+      std::complex<long double> overlap{};
+      for (std::size_t i = 0; i < 4096; ++i)
+        overlap += std::complex<long double>(values[i].real(), values[i].imag()) / 64.0L;
+      CHECK(1.0L - std::abs(1.0L - std::norm(overlap)) >= options.fidelity_target());
+      for (std::size_t i = 4096; i < values.size(); ++i) CHECK(values[i] == C(0, 0));
+      CHECK(result.amplitudes(indices) == values);
+      CHECK(result.storage_summary().serialized_state_bytes == summary.serialized_state_bytes);
+    }
   }
-  CHECK(before[2] == C(0, 0));
-  CHECK(before[3] == C(0, 0));
 }
 #endif

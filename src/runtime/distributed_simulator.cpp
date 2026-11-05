@@ -60,7 +60,7 @@ namespace {
                             stats.blocks_materialized,
                             stats.blocks_encoded,
                             stats.encode_calls_raw,
-                            stats.encode_calls_hipsz,
+                            stats.encode_calls_lossy,
                             stats.raw_fallbacks,
                             stats.bytes_h2d,
                             stats.bytes_d2h,
@@ -79,7 +79,7 @@ namespace {
   stats.blocks_materialized = sums[1];
   stats.blocks_encoded = sums[2];
   stats.encode_calls_raw = sums[3];
-  stats.encode_calls_hipsz = sums[4];
+  stats.encode_calls_lossy = sums[4];
   stats.raw_fallbacks = sums[5];
   stats.bytes_h2d = sums[6];
   stats.bytes_d2h = sums[7];
@@ -254,10 +254,10 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       merged.native_compress_calls = counts[0]; merged.native_planes = counts[1];
       merged.abs_rejections = counts[2]; merged.attempted_groups = counts[3];
       double times[] = {merged.codec_compress_ms, merged.codec_validation_ms,
-                        merged.codec_decode_ms, merged.codec_split_join_ms};
+                        merged.codec_decode_ms, merged.codec_prepare_ms};
       communication::allreduce_max_f64_span(times, 4);
       merged.codec_compress_ms = times[0]; merged.codec_validation_ms = times[1];
-      merged.codec_decode_ms = times[2]; merged.codec_split_join_ms = times[3];
+      merged.codec_decode_ms = times[2]; merged.codec_prepare_ms = times[3];
     } else {
       // Raw executes every planned group exactly once. Compute the global
       // count without adding collectives to its unbudgeted execution path.

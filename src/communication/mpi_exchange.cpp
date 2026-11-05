@@ -353,7 +353,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   std::vector<int> recv_counts(static_cast<std::size_t>(R), 0);
   MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, st_->comm);
   // 位移 = 各源/目标的起始位置(先写 [r] 再累计;写 [r+1] 会整体错位,
-  // raw 块尺寸均一时重叠写入同值而侥幸掩盖,hipSZ 变长载荷即暴露)。
+  // raw 块尺寸均一时重叠写入同值而侥幸掩盖,有损变长载荷即暴露)。
   std::vector<int> recv_displacements(static_cast<std::size_t>(R), 0);
   int total_in = 0;
   for (int r = 0; r < R; ++r) {

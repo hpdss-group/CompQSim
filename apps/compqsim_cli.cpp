@@ -7,9 +7,8 @@
 // 分布式执行(需 COMPQSIM_BUILD_HIP=ON + COMPQSIM_WITH_MPI=ON 构建,经
 // mpirun 启动;单进程直跑 = singleton np=1):
 //   --qasm <file> --simulate [选项]
-//     --codec <name>               块编码(默认 pfpl_raw)
-//     --error-control abs|rms|fidelity  默认 fidelity，目标 .999
-//     --abs-error-bound <eb>       每实分量 ABS 参数；未显式指定控制时选择 abs
+//     --fidelity-profile <p>       triangle-aos|triangle-soa|rss-aos|rss-soa
+//     --abs-budget <budget>       H=1-budget，默认.001；0使用精确回退
 //     --block-qubits <b>           持久分块位宽(0 = 默认 min(n,16))
 //     --group-qubits <g>           工作集位宽上限(0 = 默认 min(n,22))
 //     --window-host-budget-mb <m>  有界组窗口 Host 缓冲预算(0 = 不限)
@@ -49,17 +48,15 @@ void print_help() {
       "Usage:\n"
       "  compqsim_cli --qasm <file> --check-circuit\n"
       "  compqsim_cli --qasm <file> --dump-circuit\n"
-      "  compqsim_cli --qasm <file> --simulate [--codec <name>]\n"
-      "                 [--error-control abs|rms|fidelity]\n"
-      "                 [--abs-error-bound <eb>] [--rms-tolerance <t>]\n"
-      "                 [--fidelity-target <h>] [--block-qubits <b>]\n"
+      "  compqsim_cli --qasm <file> --simulate [--fidelity-profile <p>]\n"
+      "                 [--abs-budget <e>] [--block-qubits <b>]\n"
       "                 [--group-qubits <g>] [--window-host-budget-mb <m>]\n"
       "  compqsim_cli --help | --version | --check-config\n"
       "\n"
-      "Codecs: raw, hipsz, pfpl, pfpl_raw, pfpl_xor, pcodec.\n"
-      "Defaults: pfpl_raw, fidelity target 0.999; RMS tolerance 0.001.\n"
-      "--abs-error-bound selects abs unless --error-control is explicit;\n"
-      "combining it with rms or fidelity is an error.\n"
+      "Profiles: triangle-aos, triangle-soa, rss-aos, rss-soa.\n"
+      "Defaults: triangle-aos, ABS/H budget0.001; H=1-budget.\n"
+      "Budget0 requests the existing exact-fallback boundary.\n"
+      "Retired codec/control/epsilon/RMS/proposal/predictor selectors fail.\n"
       "\n"
       "Simulation runs the distributed execution engine (one rank per\n"
       "device): launch under mpirun; a bare run is a singleton.\n"
@@ -124,15 +121,6 @@ int run_qasm(const std::string& path, const std::string& action) {
 }
 
 
-[[maybe_unused]] const char* control_name(compqsim::ErrorControl mode) {
-  switch (mode) {
-    case compqsim::ErrorControl::kAbsolute: return "abs";
-    case compqsim::ErrorControl::kRms: return "rms";
-    case compqsim::ErrorControl::kFidelity: return "fidelity";
-  }
-  return "unknown";
-}
-
 double parse_number(const std::string& flag, const std::string& value) {
   char* end = nullptr;
   errno = 0;
@@ -157,44 +145,38 @@ std::size_t parse_size(const std::string& flag, const std::string& value) {
 
 compqsim::Options parse_simulate_options(int argc, char** argv) {
   compqsim::Options options;
-  bool explicit_control = false;
-  bool explicit_abs = false;
+  bool profile_set = false, budget_set = false;
   for (int i = 0; i < argc; ++i) {
     const std::string flag = argv[i];
+    if (flag == "--codec" || flag == "--mode" || flag == "--error-control" ||
+        flag == "--hipsz-layout" || flag == "--abs-error-bound" || flag == "--eb" ||
+        flag == "--epsilon" || flag == "--rms-tolerance" || flag == "--fidelity-target" ||
+        flag == "--h-min" || flag == "--fidelity-proposal" || flag == "--fidelity-layout" ||
+        flag == "--fidelity-predictor" || flag == "--fidelity-abs-bound")
+      throw std::invalid_argument("retired compression option '" + flag + "'; use --fidelity-profile and --abs-budget");
     if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
     const std::string value = argv[++i];
-    if (flag == "--codec") {
-      options.codec = value;
-    } else if (flag == "--error-control") {
-      explicit_control = true;
-      if (value == "abs") options.error_control = compqsim::ErrorControl::kAbsolute;
-      else if (value == "rms") options.error_control = compqsim::ErrorControl::kRms;
-      else if (value == "fidelity") options.error_control = compqsim::ErrorControl::kFidelity;
-      else throw std::invalid_argument("unknown --error-control: " + value);
-    } else if (flag == "--abs-error-bound") {
-      explicit_abs = true;
-      options.abs_error_bound = parse_number(flag, value);
-    } else if (flag == "--rms-tolerance") {
-      options.rms_tolerance = parse_number(flag, value);
-    } else if (flag == "--fidelity-target") {
-      options.fidelity_target = parse_number(flag, value);
-    } else if (flag == "--block-qubits") {
-      options.block_qubits = parse_size(flag, value);
-    } else if (flag == "--group-qubits") {
-      options.group_qubits = parse_size(flag, value);
-    } else if (flag == "--window-host-budget-mb") {
-      options.window_host_budget_mb = parse_size(flag, value);
-    } else {
-      throw std::invalid_argument("unknown simulate option '" + flag + "'");
-    }
-  }
-  if (explicit_abs) {
-    if (explicit_control && options.error_control != compqsim::ErrorControl::kAbsolute) {
-      throw std::invalid_argument("--abs-error-bound conflicts with --error-control rms/fidelity");
-    }
-    options.error_control = compqsim::ErrorControl::kAbsolute;
+    if (flag == "--fidelity-profile") {
+      if (profile_set) throw std::invalid_argument("repeated --fidelity-profile");
+      profile_set = true;
+      if (value != "triangle-aos" && value != "triangle-soa" && value != "rss-aos" && value != "rss-soa")
+        throw std::invalid_argument("unknown --fidelity-profile: " + value);
+      options.fidelity_strategy = value.rfind("rss-", 0) == 0
+          ? compqsim::FidelityStrategy::kRss : compqsim::FidelityStrategy::kTriangle;
+      options.fidelity_layout = value.substr(value.size() - 3) == "soa"
+          ? compqsim::FidelityLayout::kPlanar : compqsim::FidelityLayout::kInterleaved;
+    } else if (flag == "--abs-budget") {
+      if (budget_set) throw std::invalid_argument("repeated --abs-budget");
+      budget_set = true;
+      options.fidelity_error_budget = parse_number(flag, value);
+    } else if (flag == "--block-qubits") options.block_qubits = parse_size(flag, value);
+    else if (flag == "--group-qubits") options.group_qubits = parse_size(flag, value);
+    else if (flag == "--window-host-budget-mb") options.window_host_budget_mb = parse_size(flag, value);
+    else throw std::invalid_argument("unknown simulate option '" + flag + "'");
   }
   options.validate();
+  if (options.fidelity_error_budget > 0.0 && !(options.fidelity_target() < 1.0))
+    throw std::invalid_argument("positive --abs-budget must give representable H below1");
   return options;
 }
 
@@ -235,8 +217,11 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
         compqsim::parse_qasm2(std::string_view(text), path);
     compqsim::validate_circuit(circuit);
 
-    std::printf("[rank %d/%d] simulating %zu-qubit circuit (codec=%s control=%s b=%zu g=%zu)\n",
-                rank, size, circuit.num_qubits, options.codec.c_str(), control_name(options.error_control),
+    const bool soa = options.fidelity_layout == compqsim::FidelityLayout::kPlanar;
+    const char* profile = options.fidelity_strategy == compqsim::FidelityStrategy::kRss
+        ? (soa ? "rss-soa" : "rss-aos") : (soa ? "triangle-soa" : "triangle-aos");
+    std::printf("[rank %d/%d] simulating %zu-qubit circuit (profile=%s budget=%.17g b=%zu g=%zu)\n",
+                rank, size, circuit.num_qubits, profile, options.fidelity_error_budget,
                 options.block_qubits, options.group_qubits);
     std::fflush(stdout);
 
@@ -256,12 +241,12 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
       if (rank == 0) {
         std::printf("norm: %.12f\n", norm_value);
         std::printf("stats: stages=%llu groups=%llu blocks_encoded=%llu "
-                    "encode_raw=%llu encode_hipsz=%llu fallbacks=%llu rounds=%zu\n",
+                    "encode_raw=%llu encode_lossy=%llu fallbacks=%llu rounds=%zu\n",
                     static_cast<unsigned long long>(stats.stages),
                     static_cast<unsigned long long>(stats.groups),
                     static_cast<unsigned long long>(stats.blocks_encoded),
                     static_cast<unsigned long long>(stats.encode_calls_raw),
-                    static_cast<unsigned long long>(stats.encode_calls_hipsz),
+                    static_cast<unsigned long long>(stats.encode_calls_lossy),
                     static_cast<unsigned long long>(stats.raw_fallbacks),
                     stats.encode_round_error_bounds.size());
         std::printf("timing_ms: init=%.1f execute=%.1f host_submit=%.1f device=%.1f\n",

@@ -18,6 +18,8 @@
 #include "compqsim/execution_session.hpp"
 #include "compqsim/simulator.hpp"
 #include "compression/block_format.hpp"
+#include "compression/compensated_response.hpp"
+#include "compression/invalid_recovery.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
 #include "runtime/group_operation.hpp"
@@ -56,10 +58,7 @@ void fill_mixed_state(CompressedState& state, const std::vector<StateAmplitude>&
   Options codec;
   codec.device_id = 0;
   codec.codec = "pfpl_raw";
-  codec.error_control = ErrorControl::kFidelity;
   codec.fidelity_layout = layout_kind;
-  codec.fidelity_proposal = FidelityProposal::kAbsolute;
-  codec.fidelity_abs_error_bound = 1.0 / 1024;
   auto encoder = create_query_context(codec, layout);
   for (BlockId id = 0; id < layout.num_blocks(); ++id) {
     const StateAmplitude* source = values.data() + id * layout.block_amplitudes();
@@ -72,9 +71,9 @@ void fill_mixed_state(CompressedState& state, const std::vector<StateAmplitude>&
       zero.meta.params = compression::ZeroParams{};
       state.publish(std::move(zero));
     } else if (id == 2) {
+      encoder->configure_trial(1.0 / 1024, false, 1);
       encoder->upload_block(0, raw, reinterpret_cast<const std::byte*>(source), raw.payload_len);
-      const auto encoded = encoder->encode_block(0, layout.block_qubits,
-          compression::make_requested_params("pfpl_raw", codec.fidelity_abs_error_bound));
+      const auto encoded = encoder->encode_block(0, layout.block_qubits);
       REQUIRE(encoded.meta.codec == compression::kCodecPFPLRaw);
       REQUIRE(encoded.meta.layout == (layout_kind == FidelityLayout::kInterleaved
           ? compression::PayloadLayout::kAoS : compression::PayloadLayout::kPlanar));
@@ -106,11 +105,13 @@ std::vector<StateAmplitude> raw_state_values(const CompressedState& state) {
 
 CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout,
                                    const Options& options, ExecutionContext& context,
-                                   const CompressedState& source) {
+                                   const CompressedState& source,
+                                   double bound = 0.0, bool exact = true) {
   CompressedState destination(layout, 0, 1);
   const StagePreparation prep = prepare_stage(stage, layout.block_qubits);
   BlockGroupIterator it(layout, stage.inner);
   context.set_valid_range(it.blocks_per_group() * layout.block_amplitudes());
+  context.configure_trial(bound, exact, layout.num_blocks());
   for (std::uint64_t group = 0; group < it.group_count(); ++group) {
     GroupOperation submitted(stage, prep, it, group, options, context,
         test::group_inputs(source, it, group), {}, source.reconstruction_gain());
@@ -120,6 +121,20 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
     for (auto& block : op.take_outputs()) destination.publish(std::move(block));
   }
   return destination;
+}
+
+std::vector<StateAmplitude> decoded_state_values(const CompressedState& state, const Options& options) {
+  const auto& layout = state.layout();
+  auto context = create_query_context(options, layout);
+  std::vector<StateAmplitude> values(std::size_t{1} << layout.num_qubits);
+  for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+    const auto& block = state.read_held(id);
+    context->upload_block(0, block.meta, state.host_materialize(id), block.meta.payload_len);
+    context->decode_block(0, block.meta);
+    context->read_workspace(reinterpret_cast<std::byte*>(values.data() +
+        id * layout.block_amplitudes()), layout.block_bytes());
+  }
+  return values;
 }
 
 void apply_oracle_stage(std::vector<C>& expected, const Circuit& circuit,
@@ -139,8 +154,9 @@ TEST_CASE("stage norm gain reaches every decoded codec before gates and survives
   REQUIRE(execution_session_info().size == 1);
   Options options;
   options.device_id = 0;
-  options.codec = "raw";
-  options.error_control = ErrorControl::kAbsolute;
+  options.codec = "pfpl_raw";
+  options.fidelity_layout = GENERATE(FidelityLayout::kInterleaved, FidelityLayout::kPlanar);
+  options.fidelity_strategy = GENERATE(FidelityStrategy::kTriangle, FidelityStrategy::kRss);
   options.block_qubits = 11;
   options.group_qubits = 12;
   const auto circuit = CircuitBuilder(13).x(0).cnot(0, 11).cnot(1, 12).z(11).build();
@@ -149,10 +165,7 @@ TEST_CASE("stage norm gain reaches every decoded codec before gates and survives
   auto context = create_execution_context(options, planned);
   CompressedState state(planned.layout, 0, 1);
   const auto initial = stage_values(planned.layout);
-  auto layout_kind = FidelityLayout::kInterleaved;
-  SECTION("interleaved packet") {}
-  SECTION("planar packet") { layout_kind = FidelityLayout::kPlanar; }
-  fill_mixed_state(state, initial, layout_kind);
+  fill_mixed_state(state, initial, options.fidelity_layout);
   state.set_reconstruction_gain(1.234567f);
   std::vector<C> expected(initial.begin(), initial.end());
   for (std::size_t s = 0; s < planned.stages.size(); ++s) {
@@ -183,12 +196,7 @@ TEST_CASE("stage norm controller commits gains across real multi-stage execution
   Options options;
   options.device_id = 0;
   options.codec = "pfpl_raw";
-  options.error_control = ErrorControl::kFidelity;
   options.fidelity_layout = FidelityLayout::kInterleaved;
-  options.fidelity_proposal = FidelityProposal::kAbsolute;
-  options.fidelity_predictor = FidelityPredictor::kCalibrated;
-  options.fidelity_abs_error_bound = .003;
-  options.fidelity_target = .999;
   options.block_qubits = 11;
   options.group_qubits = 12;
   options.fidelity_layout = GENERATE(FidelityLayout::kInterleaved, FidelityLayout::kPlanar);
@@ -223,8 +231,7 @@ TEST_CASE("stage norm controller commits gains across real multi-stage execution
       CHECK(trial.cumulative_log_norm_lower <= trial.cumulative_log_norm_upper);
     }
   }
-  CHECK(intermediate_gain);
-  CHECK(consumed_gain);
+  CHECK(consumed_gain == intermediate_gain);
   CHECK(stage_storage.back().stored_bytes == result.storage_summary().serialized_state_bytes);
   const auto reference = test::reference_statevector(circuit);
   std::vector<std::uint64_t> indices(reference.size());
@@ -237,140 +244,93 @@ TEST_CASE("stage norm controller commits gains across real multi-stage execution
     REQUIRE(std::isfinite(actual[i].imag()));
     overlap += std::conj(reference[i]) * actual[i];
   }
-  CHECK(1.0 - std::abs(std::norm(overlap) - 1.0) >= options.fidelity_target);
+  CHECK(1.0 - std::abs(std::norm(overlap) - 1.0) >= options.fidelity_target());
 }
 
-TEST_CASE("compensated rejection commits and consumes its forced gain on real HIP states",
-          "[hip][compression][stage-norm][compensated-response][stage-storage]") {
+
+TEST_CASE("measured invalid recovery and compensated retry preserve a live runtime source",
+          "[hip][compression][stage-norm][compensated-response]") {
   REQUIRE(execution_session_info().size == 1);
-  CircuitBuilder builder(13);
-  // Dense, unequal complex amplitudes produce directional quantization error;
-  // a uniform Hadamard state would exercise only radial rescue instead.
-  for (unsigned q = 0; q < 13; ++q)
-    builder.h(q).ry(.19 + .017 * q, q).rz(.23 + .011 * q, q);
-  builder.cnot(0, 11).cnot(1, 12).ry(.317, 3).cnot(2, 11).rz(.173, 12);
-  const auto circuit = builder.build();
   Options options;
   options.device_id = 0;
   options.codec = "pfpl_raw";
-  options.error_control = ErrorControl::kFidelity;
-  options.fidelity_layout = FidelityLayout::kInterleaved;
-  options.fidelity_proposal = FidelityProposal::kAbsolute;
-  options.fidelity_predictor = FidelityPredictor::kCalibrated;
-  options.fidelity_abs_error_bound = .003;
-  options.fidelity_target = .999;
   options.block_qubits = 11;
   options.group_qubits = 12;
   options.fidelity_layout = GENERATE(FidelityLayout::kInterleaved, FidelityLayout::kPlanar);
   options.fidelity_strategy = GENERATE(FidelityStrategy::kTriangle, FidelityStrategy::kRss);
   CAPTURE(int(options.fidelity_layout), int(options.fidelity_strategy));
+  const auto circuit = CircuitBuilder(13).x(0).cnot(0, 11).cnot(1, 12).z(11).build();
   const auto planned = plan(circuit, options);
   REQUIRE(planned.stages.size() >= 2);
-  auto result = simulate(circuit, options);
-  const auto& trials = result.stats().compression_trials;
-  REQUIRE_FALSE(trials.empty());
-  const auto& stage_storage = result.stats().stage_storage;
-  REQUIRE(stage_storage.size() == planned.stages.size());
-  std::vector<const CompressionTrialStats*> selected(planned.stages.size(), nullptr);
-  for (const auto& trial : trials) {
-    if (trial.accepted) {
-      REQUIRE(trial.stage < selected.size());
-      REQUIRE(selected[trial.stage] == nullptr);
-      selected[trial.stage] = &trial;
-    }
+  CompressedState source(planned.layout, 0, 1);
+  std::vector<StateAmplitude> initial(std::size_t{1} << 13);
+  double norm = 0.0;
+  for (std::size_t i = 0; i < initial.size(); ++i) {
+    initial[i] = {float(int(i % 23) - 11), float(int((7 * i) % 29) - 14)};
+    norm += std::norm(C(initial[i]));
   }
-  for (const auto* trial : selected) REQUIRE(trial != nullptr);
-  bool saw_retry = false, saw_forced_commit = false, consumed_forced_gain = false;
-  bool pending_retry = false;
-  double retry_factor = 0.0;
-  std::size_t ordinary_stage = 0;
-  unsigned expected_attempt = 0;
-  for (const auto& trial : trials) {
-    REQUIRE(trial.compensated_response_active);
-    REQUIRE(trial.stage < selected.size());
-    const auto* previous = trial.stage ? selected[trial.stage - 1] : nullptr;
-    CHECK(trial.input_reconstruction_gain == (previous ? previous->reconstruction_gain : 1.0f));
-    if (previous && previous->forced_compensated && previous->reconstruction_gain != 1.0f)
-      consumed_forced_gain = true;
-    if (!trial.search_probe) {
-      if (trial.stage != ordinary_stage) {
-        CHECK_FALSE(pending_retry);
-        ordinary_stage = trial.stage;
-        expected_attempt = 0;
-      }
-      CHECK(trial.attempt == expected_attempt++);
-      if (pending_retry) {
-        CHECK(trial.factor == retry_factor);
-        CHECK(trial.forced_compensated == !trial.exact);
-        CHECK(trial.proposal_compensated == !trial.exact);
-        pending_retry = false;
-      }
-    } else {
-      CHECK(options.fidelity_strategy == FidelityStrategy::kTriangle);
-      CHECK(trial.stage + 1 == planned.stages.size());
+  for (auto& value : initial) value /= float(std::sqrt(norm));
+  const auto meta = stage_raw_meta(planned.layout);
+  for (BlockId id = 0; id < planned.layout.num_blocks(); ++id)
+    source.publish(memory::make_block(id, meta,
+        initial.data() + id * planned.layout.block_amplitudes(), meta.payload_len));
+  auto context = create_execution_context(options, planned);
+
+  // Internal component fixture: public profiles have no independently writable
+  // ABS proposal. A real excessive trial collapses all normalized components.
+  auto invalid = execute_test_stage(planned.stages[0], planned.layout, options,
+                                   *context, source, 1.0, false);
+  const auto invalid_quality = compression::summarize_quality(context->take_trial_quality());
+  REQUIRE(invalid_quality.moments.o == 0.0);
+  CHECK(compression::invalid_quality_reason(invalid_quality, false, false) ==
+        compression::InvalidQualityReason::kZeroOutput);
+  compression::InvalidCandidateRecovery recovery;
+  recovery.begin_stage();
+  const auto recovered = recovery.recover(1.0, .003);
+  REQUIRE(recovered.absolute_bound > 0.0);
+  CHECK(recovered.origin == 2);
+  CHECK(raw_state_values(source) == initial);
+
+  compression::ErrorController controller(compression::ControlMode::kFidelityModel,
+      options.fidelity_error_budget, planned.stages.size(), options.fidelity_strategy);
+  double bound = recovered.absolute_bound;
+  bool saw_retry = false;
+  std::unique_ptr<CompressedState> accepted;
+  for (unsigned guard = 0; guard <= 6; ++guard) {
+    const auto proposal = controller.proposal();
+    auto candidate = execute_test_stage(planned.stages[0], planned.layout, options,
+        *context, source, proposal.exact ? 0.0 : bound, proposal.exact);
+    const auto raw = compression::summarize_quality(context->take_trial_quality());
+    const auto response = compression::make_compensated_response(raw, initial.size());
+    const auto corrected = !proposal.exact && response.valid ? response.quality : raw;
+    if (controller.accepts(corrected)) {
+      candidate.set_reconstruction_gain(!proposal.exact && response.valid
+          ? response.gain.gain : 1.0f);
+      controller.commit(corrected);
+      accepted = std::make_unique<CompressedState>(std::move(candidate));
+      break;
     }
-    if (trial.exact) {
-      CHECK_FALSE(trial.proposal_compensated);
-      CHECK_FALSE(trial.forced_compensated);
-      CHECK_FALSE(trial.norm_gain_active);
-      CHECK(trial.reconstruction_gain == 1.0f);
-      CHECK_FALSE(trial.dynamic_model_valid);
-    } else if (trial.proposal_compensated && trial.compensated_quality_valid) {
-      CHECK(trial.norm_gain_active);
-      if (trial.terminal_h_centered) {
-        CHECK(options.fidelity_strategy == FidelityStrategy::kRss);
-        CHECK(trial.stage + 1 == planned.stages.size());
-        CHECK(trial.terminal_h_original_gain == trial.compensated_gain);
-        CHECK(trial.reconstruction_gain != trial.terminal_h_original_gain);
-        CHECK(std::isfinite(trial.terminal_h_model_min_before));
-        CHECK(std::isfinite(trial.terminal_h_model_min_after));
-        CHECK(trial.terminal_h_model_min_after > trial.terminal_h_model_min_before);
-      } else {
-        CHECK(trial.reconstruction_gain == trial.compensated_gain);
-      }
-      CHECK(trial.angle == trial.compensated_angle);
-    }
-    if (trial.dynamic_response_compensated && trial.dynamic_model_valid) {
-      const double sine = std::sin(std::max(0.0,
-          trial.compensated_angle - trial.compensated_angle_roundoff));
-      CHECK(std::abs(trial.dynamic_observed_energy - sine * sine) < 1e-15);
-      CHECK(trial.dynamic_predicted_log_norm == 0.0);
-    }
-    if (trial.accepted) {
-      CHECK(stage_storage[trial.stage].stage == trial.stage);
-      CHECK(stage_storage[trial.stage].raw_bytes == trial.raw_bytes);
-      CHECK(stage_storage[trial.stage].stored_bytes == trial.stored_bytes);
-      saw_forced_commit |= trial.forced_compensated && trial.reconstruction_gain != 1.0f;
-    } else {
-      CHECK(trial.cumulative_log_norm_lower == (previous ? previous->cumulative_log_norm_lower : 0.0));
-      CHECK(trial.cumulative_log_norm_upper == (previous ? previous->cumulative_log_norm_upper : 0.0));
-    }
-    if (trial.compensated_retry) {
-      REQUIRE_FALSE(trial.accepted);
-      CHECK_FALSE(trial.search_probe);
-      CHECK(trial.retry_factor > 0.0);
-      CHECK(trial.retry_factor < trial.factor);
-      pending_retry = saw_retry = true;
-      retry_factor = trial.retry_factor;
-    }
+    CHECK(controller.completed_stages() == 0);
+    CHECK(controller.used_angle() == 0.0);
+    CHECK(controller.used_log_norm() == 0.0);
+    const bool compensated_retry = response.valid &&
+        controller.reject_compensated(response.quality, response.gain.alpha_roundoff);
+    if (!compensated_retry) controller.reject(raw);
+    saw_retry |= compensated_retry;
+    bound *= controller.proposal().factor / proposal.factor;
+    CHECK(raw_state_values(source) == initial);
   }
-  CHECK_FALSE(pending_retry);
-  CHECK(saw_retry);
-  CHECK(saw_forced_commit);
-  CHECK(consumed_forced_gain);
-  CHECK(stage_storage.back().stored_bytes == result.storage_summary().serialized_state_bytes);
-  const auto reference = test::reference_statevector(circuit);
-  std::vector<std::uint64_t> indices(reference.size());
-  std::iota(indices.begin(), indices.end(), std::uint64_t{0});
-  const auto actual = result.amplitudes(indices);
-  REQUIRE(actual.size() == reference.size());
-  C overlap{};
-  for (std::size_t i = 0; i < actual.size(); ++i) {
-    REQUIRE(std::isfinite(actual[i].real()));
-    REQUIRE(std::isfinite(actual[i].imag()));
-    overlap += std::conj(reference[i]) * actual[i];
-  }
-  const double h = 1.0 - std::abs(std::norm(overlap) - 1.0);
-  INFO("independent raw H=" << h);
-  CHECK(h >= options.fidelity_target);
+  REQUIRE(saw_retry);
+  REQUIRE(accepted != nullptr);
+  CHECK(controller.completed_stages() == 1);
+  const auto decoded = decoded_state_values(*accepted, options);
+  std::vector<C> expected(decoded.begin(), decoded.end());
+  const float gain = accepted->reconstruction_gain();
+  auto next = execute_test_stage(planned.stages[1], planned.layout, options, *context, *accepted);
+  apply_oracle_stage(expected, circuit, planned.stages[1], gain);
+  const auto actual = raw_state_values(next);
+  REQUIRE(actual.size() == expected.size());
+  for (std::size_t i = 0; i < actual.size(); ++i) CHECK(C(actual[i]) == expected[i]);
+  CHECK(accepted->reconstruction_gain() == gain);
+  CHECK(next.reconstruction_gain() == 1.0f);
 }

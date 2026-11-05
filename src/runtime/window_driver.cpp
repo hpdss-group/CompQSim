@@ -545,80 +545,46 @@ bool root_decision(bool local_accepted, int rank) {
   return message[0] == std::byte{1};
 }
 
-void predict_next_proposal(compression::ErrorController& controller,
-                           const compression::StageQuality& quality,
-                           const compression::TrialProposal& accepted,
-                           const Options& options, int rank,
-                           compression::DynamicLambda* dynamic) {
-  if (options.fidelity_predictor == FidelityPredictor::kBaseline ||
-      controller.complete() || accepted.exact) return;
-  double factor = controller.proposal().factor;
-  const bool absolute = options.fidelity_proposal == FidelityProposal::kAbsolute;
-  if (rank == 0) {
-    double predicted = controller.predict_next_factor(
-        quality, accepted, absolute,
-        options.fidelity_predictor == FidelityPredictor::kCalibrated);
-    if (dynamic) predicted = dynamic->propose(accepted.factor, predicted,
-        quality.moments.e / quality.moments.n, quality.log_norm);
-    const double relative = controller.proposal().tau * predicted;
-    const double epsilon = options.fidelity_abs_error_bound * (predicted / 1.5);
-    const bool supported_abs = !absolute ||
-        (std::isfinite(epsilon) && epsilon >= std::numeric_limits<float>::min() &&
-         epsilon <= double(std::numeric_limits<float>::max()) / 2.0);
-    if (predicted > 0.0 && std::isfinite(predicted) && relative > 0.0 &&
-        std::isfinite(relative) && supported_abs) factor = predicted;
-  }
-  std::vector<std::byte> message(sizeof(factor));
-  if (rank == 0) std::memcpy(message.data(), &factor, sizeof(factor));
-  communication::broadcast_bytes(message, 0);
-  if (message.size() != sizeof(factor)) throw_protocol("invalid predicted compression factor");
-  std::memcpy(&factor, message.data(), sizeof(factor));
-  controller.set_trial_factor(factor);
-}
-
 void predict_next_response(compression::ErrorController& controller,
                            const compression::StageQuality& raw,
                            const compression::CompensatedResponse& compensated,
                            const compression::TrialProposal& accepted,
-                           const Options& options, int rank,
-                           compression::DynamicLambda* raw_dynamic,
-                           compression::DynamicLambda* compensated_dynamic,
+                           double initial_abs_bound, int rank,
+                           compression::DynamicLambda& raw_dynamic,
+                           compression::DynamicLambda& compensated_dynamic,
                            bool& next_compensated,
                            CompressionTrialStats& trial) {
   next_compensated = false;
-  if (options.fidelity_predictor == FidelityPredictor::kBaseline ||
-      controller.complete() || accepted.exact) return;
+  if (controller.complete() || accepted.exact) return;
   // Rank zero publishes both the physical factor and the response that was
   // used to choose it. A projective forecast must never silently become raw.
   std::array<double, 6> values{controller.proposal().factor, 0.0, 0.0, 0.0, 0.0, 0.0};
   if (rank == 0) {
-    double raw_factor = controller.predict_next_factor(raw, accepted, true,
-        options.fidelity_predictor == FidelityPredictor::kCalibrated);
-    if (raw_dynamic) raw_factor = raw_dynamic->propose(accepted.factor, raw_factor,
+    double raw_factor = controller.predict_next_factor(raw, accepted);
+    raw_factor = raw_dynamic.propose(accepted.factor, raw_factor,
         raw.moments.e / raw.moments.n, raw.log_norm);
     raw_factor = compression::supported_absolute_response_factor(
-        raw_factor, controller.proposal().tau, options.fidelity_abs_error_bound);
+        raw_factor, controller.proposal().tau, initial_abs_bound);
     double compensated_factor = 0.0;
     if (compensated.valid) {
       compensated_factor = controller.predict_compensated_factor(
           compensated.quality, accepted, compensated.gain.alpha_roundoff);
-      if (compensated_factor > 0.0 && compensated_dynamic) {
-        compensated_factor = compensated_dynamic->propose(accepted.factor,
+      if (compensated_factor > 0.0) {
+        compensated_factor = compensated_dynamic.propose(accepted.factor,
             compensated_factor, compensated.energy, 0.0);
-      } else if (compensated_dynamic) {
+      } else {
         // Keep an independent response anchor even when this stage chooses raw.
         // This is not another proposal or a synthetic norm observation.
-        compensated_dynamic->propose(accepted.factor, accepted.factor,
+        compensated_dynamic.propose(accepted.factor, accepted.factor,
                                      compensated.energy, 0.0);
       }
       compensated_factor = compression::supported_absolute_response_factor(
-          compensated_factor, controller.proposal().tau, options.fidelity_abs_error_bound);
+          compensated_factor, controller.proposal().tau, initial_abs_bound);
     }
     const auto choice = compression::select_response_factor(
         raw_factor, compensated_factor, values[0]);
     values = {choice.factor, raw_factor, compensated_factor, choice.compensated ? 1.0 : 0.0,
-              raw_dynamic ? raw_dynamic->proposal_lambda : 0.0,
-              compensated_dynamic ? compensated_dynamic->proposal_lambda : 0.0};
+              raw_dynamic.proposal_lambda, compensated_dynamic.proposal_lambda};
   }
   std::vector<std::byte> message(sizeof(values));
   if (rank == 0) std::memcpy(message.data(), values.data(), sizeof(values));
@@ -680,49 +646,37 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   // Stage 更早窗口触碰),源推导因此静态可靠。
   StageDistribution current = StageDistribution::initial(plan.layout, R);
 
-  const bool controlled = options.codec != compression::kCodecRaw &&
-      options.error_control != ErrorControl::kAbsolute;
-  const bool stage_norm_supported = controlled &&
-      options.error_control == ErrorControl::kFidelity &&
-      options.codec == compression::kCodecPFPLRaw &&
-      options.fidelity_proposal == FidelityProposal::kAbsolute;
-  compression::ErrorController controller(
-      options.error_control == ErrorControl::kRms ? compression::ControlMode::kRms
-          : compression::ControlMode::kFidelityModel,
-      options.rms_tolerance, options.fidelity_target, plan.stages.size(),
-      options.fidelity_strategy);
+  const bool controlled = options.codec != compression::kCodecRaw;
+  const double initial_abs_bound =
+      options.fidelity_error_budget * std::exp2(-.5 * double(plan.layout.num_qubits));
+  compression::ErrorController controller(compression::ControlMode::kFidelityModel,
+      options.fidelity_error_budget, plan.stages.size(), options.fidelity_strategy);
   // Accepted generic repair: only a single-stage run seeds its first ABS
   // proposal from the whole available angular budget.
-  if (controlled && options.error_control == ErrorControl::kFidelity &&
-      options.fidelity_proposal == FidelityProposal::kAbsolute &&
-      plan.stages.size() == 1 && !controller.complete() &&
-      options.fidelity_abs_error_bound > 0.0) {
+  if (controlled && plan.stages.size() == 1 && !controller.complete() &&
+      initial_abs_bound > 0.0) {
     const double seed = controller.initial_budget_abs_seed(
         plan.layout.num_blocks() * plan.layout.block_amplitudes());
     const double factor = compression::supported_absolute_response_factor(
-        1.5 * (seed / options.fidelity_abs_error_bound), controller.proposal().tau,
-        options.fidelity_abs_error_bound);
+        1.5 * (seed / initial_abs_bound), controller.proposal().tau,
+        initial_abs_bound);
     if (factor > 0.0) controller.set_trial_factor(factor);
   }
 
   compression::DynamicLambda dynamic_state;
   compression::DynamicLambda compensated_dynamic_state;
   compensated_dynamic_state.projective_response = true;
-  const bool compensated_response_enabled = stage_norm_supported;
-  const bool invalid_recovery_enabled = compensated_response_enabled;
+
   compression::InvalidCandidateRecovery invalid_recovery;
   bool next_response_compensated = false;
-  compression::DynamicLambda* dynamic = nullptr;
-  if (controlled && options.error_control == ErrorControl::kFidelity &&
-      options.fidelity_proposal == FidelityProposal::kAbsolute &&
-      options.fidelity_predictor == FidelityPredictor::kCalibrated) dynamic = &dynamic_state;
+
 
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     invalid_recovery.begin_stage();
     bool proposed_compensated = next_response_compensated;
     bool force_compensated = false;
     next_response_compensated = false;
-    if (state.reconstruction_gain() != 1.0f && !stage_norm_supported) {
+    if (state.reconstruction_gain() != 1.0f && !controlled) {
       throw std::logic_error("compqsim: a terminal reconstruction gain cannot feed another stage");
     }
     const float input_reconstruction_gain = state.reconstruction_gain();
@@ -741,7 +695,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // Keep the source, feasibility checks and accepted incumbent unchanged.
     const bool probe_tail = options.fidelity_strategy == FidelityStrategy::kTriangle &&
         controlled && si + 1 == plan.stages.size() &&
-        R == 1 && stage_norm_supported && compensated_response_enabled &&
+        R == 1 &&
         options.host_memory_budget_mb == 0 && options.device_memory_budget_mb == 0 &&
         options.window_host_budget_mb == 0;
     std::unique_ptr<CompressedState> best;
@@ -766,11 +720,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       std::string trial_resource_error;
       try {
         const StageDistribution proposed_distribution(plan.layout, stage.inner, R, scheduler.policy());
-        const bool absolute = options.fidelity_proposal == FidelityProposal::kAbsolute;
-        if (absolute && !proposal.exact)
-          absolute_bound = options.fidelity_abs_error_bound * (proposal.factor / 1.5);
-        context.configure_trial(absolute ? absolute_bound : .99 * proposal.factor * proposal.tau,
-                                proposal.exact,
+        if (!proposal.exact)
+          absolute_bound = initial_abs_bound * (proposal.factor / 1.5);
+        context.configure_trial(absolute_bound, proposal.exact,
                                 proposed_distribution.held_count(me));
       } catch (const std::exception& error) {
         trial_resource_error = error.what();
@@ -929,9 +881,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       bool locally_accepted = raw_accepted;
       bool corrected_accepted = false;
       bool invalid_compensation_raw_fallback = false;
-      const bool response_proposal_compensated = compensated_response_enabled &&
+      const bool response_proposal_compensated =
           !proposal.exact && (proposed_compensated || force_compensated);
-      if (compensated_response_enabled && !proposal.exact) {
+      if (!proposal.exact) {
         const auto amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
         compensated = compression::make_compensated_response(raw_quality, amplitudes);
         // The ordinary global summaries and prior controller state are common to
@@ -949,7 +901,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         std::vector<compression::BlockQuality>().swap(quality_blocks);
         manager.note_external_host_usage(quality_key, 0);
       }
-      if (compensated_response_enabled && !proposal.exact) {
+      if (!proposal.exact) {
         if (compensated.valid) {
           norm_gain = compensated.gain;
           corrected_accepted = controller.accepts(compensated.quality);
@@ -963,7 +915,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         } else if (response_proposal_compensated) {
           // An invalid gain cannot turn a projective proposal into a raw one.
           // Tighten and eventually take the existing exact fallback instead.
-          if (invalid_recovery_enabled && compression::can_use_raw_after_invalid_compensation(
+          if (compression::can_use_raw_after_invalid_compensation(
                   raw_quality, compensated, response_proposal_compensated)) {
             // Explicitly select the independently measured raw response. Its
             // own acceptance or overshoot model decides the next action.
@@ -983,8 +935,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       // changed. This remains a raw-H proposal under the configured angular model.
       if (options.fidelity_strategy == FidelityStrategy::kRss &&
           si + 1 == plan.stages.size() && !proposal.exact && locally_accepted &&
-          norm_gain_active && norm_gain.valid &&
-          options.error_control == ErrorControl::kFidelity) {
+          norm_gain_active && norm_gain.valid) {
         const auto before = modeled_overlap_interval(controller, quality);
         const auto target = compression::terminal_gain_target(norm_gain.gain, before[0], before[1]);
         if (target.available && target.gain != norm_gain.gain) {
@@ -1008,15 +959,15 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           }
         }
       }
-      const auto invalid_reason = invalid_recovery_enabled && !proposal.exact
+      const auto invalid_reason = controlled && !proposal.exact
           ? compression::invalid_quality_reason(raw_quality, response_proposal_compensated,
                                                 compensated.valid)
           : compression::InvalidQualityReason::kNone;
       if (invalid_reason == compression::InvalidQualityReason::kInputNorm)
         throw_protocol("invalid input norm cannot be repaired by an ABS retry");
-      const bool invalid_retry_needed = invalid_recovery_enabled &&
+      const bool invalid_retry_needed =
           invalid_reason != compression::InvalidQualityReason::kNone && !invalid_compensation_raw_fallback;
-      if (invalid_recovery_enabled && !invalid_retry_needed &&
+      if (!invalid_retry_needed &&
           !proposal.exact && quality.valid)
         invalid_recovery.observe_valid(absolute_bound);
       const bool accepted = root_decision(locally_accepted, me);
@@ -1038,12 +989,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       trial.terminal_h_model_min_after = terminal_h_model_after;
       trial.input_reconstruction_gain = input_reconstruction_gain;
       trial.reconstruction_gain = candidate->reconstruction_gain();
-      trial.compensated_response_active = compensated_response_enabled;
-      trial.invalid_recovery_active = invalid_recovery_enabled;
+
       trial.invalid_quality_reason = static_cast<unsigned>(invalid_reason);
       trial.invalid_compensation_raw_fallback = invalid_compensation_raw_fallback;
       trial.proposal_compensated = response_proposal_compensated;
-      trial.forced_compensated = compensated_response_enabled && force_compensated && !proposal.exact;
+      trial.forced_compensated = force_compensated && !proposal.exact;
       trial.compensated_quality_valid = compensated.valid;
       if (compensated.valid) {
         trial.compensated_angle = compensated.quality.alpha;
@@ -1058,7 +1008,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.norm_gain_log_norm_upper = norm_gain.log_norm_upper;
         trial.norm_gain_relative_l2_upper = norm_gain.relative_l2_upper;
       }
-      if (dynamic && me == 0) {
+      if (me == 0) {
         double lower_slack = 0.0, upper_slack = 0.0;
         // Before commit/reject: measure prediction surprise against the actual
         // room left by the previously accepted state at this stage's boundary.
@@ -1066,31 +1016,27 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
             2.0 * std::log(std::cos(controller.budget_angle(controller.used_angle()))) - std::log1p(-proposal.delta);
         upper_slack = std::log1p(proposal.delta) - controller.used_log_norm_upper();
         compression::DynamicLambdaTrace trace;
-        if (compensated_response_enabled && proposal.exact) {
-          dynamic->clear_response();
+        if (proposal.exact) {
+          dynamic_state.clear_response();
           compensated_dynamic_state.clear_response();
-          trace = dynamic->observe(proposal.factor, 0.0, 0.0, true,
+          trace = dynamic_state.observe(proposal.factor, 0.0, 0.0, true,
               lower_slack, upper_slack, si + 2 >= plan.stages.size());
-        } else if (compensated_response_enabled) {
-          const auto raw_trace = invalid_recovery_enabled && !raw_quality.valid
-              ? dynamic->invalidate_response() : dynamic->observe(proposal.factor,
+        } else {
+          const auto raw_trace = !raw_quality.valid
+              ? dynamic_state.invalidate_response() : dynamic_state.observe(proposal.factor,
               raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm,
               raw_accepted, lower_slack, upper_slack, si + 2 >= plan.stages.size());
-          const auto compensated_trace = invalid_recovery_enabled && !compensated.valid
+          const auto compensated_trace = !compensated.valid
               ? compensated_dynamic_state.invalidate_response() : compensated_dynamic_state.observe(proposal.factor,
-              compensated.valid ? compensated.energy : 0.0, 0.0,
-              compensated.valid && corrected_accepted,
+              compensated.energy, 0.0,
+              corrected_accepted,
               lower_slack, upper_slack, si + 2 >= plan.stages.size());
           trial.dynamic_response_compensated = !proposal.exact && !invalid_compensation_raw_fallback &&
               (response_proposal_compensated || norm_gain_active ||
                (!raw_accepted && compensated.valid));
           trace = trial.dynamic_response_compensated ? compensated_trace : raw_trace;
-        } else {
-          trace = dynamic->observe(proposal.factor,
-              raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm, accepted,
-              lower_slack, upper_slack, si + 2 >= plan.stages.size());
         }
-        trial.dynamic_lambda_active = true;
+
         trial.dynamic_model_valid = trace.model_valid;
         trial.dynamic_budget_feedback_active = trace.budget_feedback_active;
         trial.dynamic_update_reason = trace.reason;
@@ -1113,8 +1059,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         if (const auto* planes = std::get_if<compression::PlanarParams>(&block.meta.params))
           for (const auto& plane : planes->planes)
             local_max_bound = std::max(local_max_bound, plane.error_bound);
-        if (const auto* stream = std::get_if<compression::HipSZParams>(&block.meta.params))
-          local_max_bound = std::max(local_max_bound, stream->error_bound);
         if (const auto* stream = std::get_if<compression::InterleavedParams>(&block.meta.params))
           local_max_bound = std::max(local_max_bound, stream->error_bound);
       });
@@ -1146,7 +1090,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const double probe_upper = probe_tail ? std::exp(probe_log_upper) : 0.0;
       const bool room_for_probe = accepted && trial.raw_bytes == (1ULL << 31) &&
           trial.stored_bytes >= .005 * trial.raw_bytes && trial.stored_bytes <= (768ULL << 20) &&
-          std::min(probe_lower, 2.0 - probe_upper) >= options.fidelity_target + 2e-5;
+          std::min(probe_lower, 2.0 - probe_upper) >= options.fidelity_target() + 2e-5;
       const bool searching = !proposal.exact && probe_tail && (best || room_for_probe);
       bool continue_search = false;
       if (searching) {
@@ -1175,8 +1119,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
               ? std::min(next_factor, base_factor + .5 * (rejected_tail_factor - base_factor))
               : base_factor;
         }
-        const bool finite_absolute = options.fidelity_proposal != FidelityProposal::kAbsolute ||
-            std::isfinite(options.fidelity_abs_error_bound * (next_factor / 1.5));
+        const bool finite_absolute =
+            std::isfinite(initial_abs_bound * (next_factor / 1.5));
         continue_search = root_decision(search_probe < 1u &&
             best_bytes >= .005 * trial.raw_bytes && std::isfinite(next_factor) &&
             next_factor > base_factor && finite_absolute, me);
@@ -1204,14 +1148,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         std::swap(state, *candidate);
         current = std::move(next_distribution);
         controller.commit(quality);
-        if (invalid_recovery_enabled) invalid_recovery.accepted(absolute_bound, proposal.exact);
-        if (compensated_response_enabled) {
-          predict_next_response(controller, raw_quality, compensated, proposal, options, me,
-              dynamic, dynamic ? &compensated_dynamic_state : nullptr,
-              next_response_compensated, trial);
-        } else {
-          predict_next_proposal(controller, quality, proposal, options, me, dynamic);
-        }
+        invalid_recovery.accepted(absolute_bound, proposal.exact);
+        predict_next_response(controller, raw_quality, compensated, proposal, initial_abs_bound, me,
+            dynamic_state, compensated_dynamic_state, next_response_compensated, trial);
         communication::session_barrier();
         accepted_stage = true;
         accepted_max_bound = times[3];
@@ -1219,71 +1158,67 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.accepted = true;
       } else {
         stats.groups = logical_groups_before;
-        if (compensated_response_enabled) {
-          if (invalid_compensation_raw_fallback) {
-            proposed_compensated = false;
-            force_compensated = false;
-          }
-          bool compensated_retry = false;
-          const bool can_retry_compensated = !proposal.exact && compensated.valid &&
-              !corrected_accepted && (!raw_accepted || response_proposal_compensated);
-          if (can_retry_compensated && me == 0)
-            compensated_retry = controller.reject_compensated(
-                compensated.quality, compensated.gain.alpha_roundoff);
-          compensated_retry = root_decision(compensated_retry, me);
-          if (compensated_retry && me != 0 && !controller.reject_compensated(
-                  compensated.quality, compensated.gain.alpha_roundoff))
-            throw_protocol("compensated rejection differs between ranks");
-          if (!compensated_retry) controller.reject(rejection_quality);
-          if (invalid_retry_needed) {
-            // reject() consumed exactly one lossy attempt; only its parameter
-            // fallback changes. No ledger update, extra replay, or state copy.
-            const auto recovered = invalid_recovery.recover(absolute_bound,
-                options.fidelity_abs_error_bound);
-            trial.invalid_recovery_applied = true;
-            trial.invalid_recovery_origin = recovered.origin;
-            trial.recovery_anchor_absolute_bound = recovered.anchor_absolute_bound;
-            trial.recovery_invalid_ceiling = recovered.invalid_ceiling;
-            if (!controller.proposal().exact) {
-              const double recovered_factor = compression::supported_absolute_response_factor(
-                  1.5 * (recovered.absolute_bound / options.fidelity_abs_error_bound),
-                  controller.proposal().tau, options.fidelity_abs_error_bound);
-              if (recovered_factor > 0.0) {
-                controller.set_trial_factor(recovered_factor);
-                trial.recovery_next_absolute_bound = recovered.absolute_bound;
-              } else {
-                controller.require_exact_fallback();
-              }
-            }
-            if (dynamic && me == 0) {
-              // Recovery changes the ABS anchor, so discard the stale slopes.
-              dynamic->invalidate_response();
-              compensated_dynamic_state.invalidate_response();
+        if (invalid_compensation_raw_fallback) {
+          proposed_compensated = false;
+          force_compensated = false;
+        }
+        bool compensated_retry = false;
+        const bool can_retry_compensated = !proposal.exact && compensated.valid &&
+            !corrected_accepted && (!raw_accepted || response_proposal_compensated);
+        if (can_retry_compensated && me == 0)
+          compensated_retry = controller.reject_compensated(
+              compensated.quality, compensated.gain.alpha_roundoff);
+        compensated_retry = root_decision(compensated_retry, me);
+        if (compensated_retry && me != 0 && !controller.reject_compensated(
+                compensated.quality, compensated.gain.alpha_roundoff))
+          throw_protocol("compensated rejection differs between ranks");
+        if (!compensated_retry) controller.reject(rejection_quality);
+        if (invalid_retry_needed) {
+          // reject() consumed exactly one lossy attempt; only its parameter
+          // fallback changes. No ledger update, extra replay, or state copy.
+          const auto recovered = invalid_recovery.recover(absolute_bound,
+              initial_abs_bound);
+          trial.invalid_recovery_applied = true;
+          trial.invalid_recovery_origin = recovered.origin;
+          trial.recovery_anchor_absolute_bound = recovered.anchor_absolute_bound;
+          trial.recovery_invalid_ceiling = recovered.invalid_ceiling;
+          if (!controller.proposal().exact) {
+            const double recovered_factor = compression::supported_absolute_response_factor(
+                1.5 * (recovered.absolute_bound / initial_abs_bound),
+                controller.proposal().tau, initial_abs_bound);
+            if (recovered_factor > 0.0) {
+              controller.set_trial_factor(recovered_factor);
+              trial.recovery_next_absolute_bound = recovered.absolute_bound;
+            } else {
+              controller.require_exact_fallback();
             }
           }
-          force_compensated = force_compensated || compensated_retry;
-          std::array<double, 2> retry{controller.proposal().factor,
-                                      force_compensated ? 1.0 : 0.0};
-          std::vector<std::byte> message(sizeof(retry));
-          if (me == 0) std::memcpy(message.data(), retry.data(), sizeof(retry));
-          communication::broadcast_bytes(message, 0);
-          if (message.size() != sizeof(retry)) throw_protocol("invalid compensated retry");
-          std::memcpy(retry.data(), message.data(), sizeof(retry));
-          force_compensated = retry[1] != 0.0;
-          if (!controller.proposal().exact) controller.set_trial_factor(retry[0]);
-          trial.compensated_retry = compensated_retry;
-          trial.retry_factor = retry[0];
-          if (dynamic && me == 0 && !controller.proposal().exact &&
-              !invalid_retry_needed) {
-            // Re-anchor both physical response models at this real failed
-            // candidate; the controller has already chosen the smaller factor.
-            dynamic->propose(proposal.factor, retry[0],
-                raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm);
-            if (compensated.valid)
-              compensated_dynamic_state.propose(proposal.factor, retry[0], compensated.energy, 0.0);
+          if (me == 0) {
+            // Recovery changes the ABS anchor, so discard the stale slopes.
+            dynamic_state.invalidate_response();
+            compensated_dynamic_state.invalidate_response();
           }
-        } else {
-          controller.reject(rejection_quality);  // Exact failure preserves the ledger.
+        }
+        force_compensated = force_compensated || compensated_retry;
+        std::array<double, 2> retry{controller.proposal().factor,
+                                    force_compensated ? 1.0 : 0.0};
+        std::vector<std::byte> message(sizeof(retry));
+        if (me == 0) std::memcpy(message.data(), retry.data(), sizeof(retry));
+        communication::broadcast_bytes(message, 0);
+        if (message.size() != sizeof(retry)) throw_protocol("invalid compensated retry");
+        std::memcpy(retry.data(), message.data(), sizeof(retry));
+        force_compensated = retry[1] != 0.0;
+        if (!controller.proposal().exact) controller.set_trial_factor(retry[0]);
+        trial.compensated_retry = compensated_retry;
+        trial.retry_factor = retry[0];
+        if (me == 0 && !controller.proposal().exact &&
+            !invalid_retry_needed) {
+          // Re-anchor both physical response models at this real failed
+          // candidate; the controller has already chosen the smaller factor.
+          dynamic_state.propose(proposal.factor, retry[0],
+              raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm);
+          if (compensated.valid)
+            compensated_dynamic_state.propose(proposal.factor, retry[0], compensated.energy, 0.0);
         }
       }
       if (!searching) {
@@ -1314,11 +1249,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // 每个 Stage 一轮完整重编码的约定误差界(Raw 轮为零);与统计开关
     // 无关,恒记录(D3 数值契约)。
     stats.encode_round_error_bounds.push_back(
-        controlled ? accepted_max_bound :
-            (options.codec == compression::kCodecRaw ? 0.0 : options.abs_error_bound));
+        controlled ? accepted_max_bound : 0.0);
   }
 
-  // H/RMS reused their existing global candidate counts. ABS/Raw need only one
+  // H uses its global candidate counts. Raw needs only one
   // host-only batched reduction at the end, with no new per-stage collective;
   // a singleton already owns the complete count and needs no reduction.
   if (!controlled && R > 1 && stats.stage_storage.size() > stage_storage_begin) {

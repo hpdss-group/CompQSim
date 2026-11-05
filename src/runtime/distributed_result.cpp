@@ -85,7 +85,7 @@ void verify_query_consistent(const char* tag, std::uint64_t run_id,
 }
 
 // 解码单个块为稠密振幅(按块自身元数据分派;不依赖全局 Options)。
-// hipSZ 块经查询上下文设备解码(延迟创建,结果自有,绝不借用已销毁
+// 有损块经查询上下文设备解码(延迟创建,结果自有,绝不借用已销毁
 // Runtime 的缓冲或流)。
 std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& block,
                                     const StateLayout& layout, const Options& options,
@@ -413,7 +413,7 @@ StorageSummary SimulationResult::storage_summary() const {
   }
   const StateLayout& layout = impl_->state.layout();
   const auto max = std::numeric_limits<std::uint64_t>::max();
-  // Include the largest codec envelope: original interleaved hipSZ selects
+  // Include the largest codec envelope: interleaved native encoding selects
   // Raw by payload length, so its parameter bytes can exceed Raw's envelope.
   // Establish a
   // global bound before the sum so even the collective cannot wrap uint64.

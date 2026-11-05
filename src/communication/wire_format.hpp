@@ -42,7 +42,7 @@ std::string codec_from_code(std::uint8_t code);
 std::size_t envelope_header_size(const compression::BlockMeta& meta);
 
 // 单块包上界 = 消息头 + 信封 + max(Raw 字节, 请求 codec 编码上界)
-// (回退载荷是 raw 字节,可超过 hipSZ 上界 —— 与 runtime 容量校验同式)。
+// (回退载荷是 raw 字节,可超过 原生编码上界 —— 与 runtime 容量校验同式)。
 std::uint64_t single_block_upper_bound(const std::string& codec,
                                        std::uint32_t block_qubits);
 

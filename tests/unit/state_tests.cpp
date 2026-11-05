@@ -34,34 +34,24 @@ cf::BlockMeta raw_meta(std::uint32_t amps, std::uint32_t payload_len) {
 
 }  // namespace
 
-TEST_CASE("block meta defaults and requested params", "[state][format]") {
+TEST_CASE("block meta defaults", "[state][format]") {
   const cf::BlockMeta meta;
   CHECK(meta.codec == cf::kCodecRaw);
   CHECK(meta.format_version == cf::kFormatVersion);
   CHECK(std::holds_alternative<cf::RawParams>(meta.params));
 
-  CHECK(std::holds_alternative<cf::RawParams>(cf::make_requested_params("raw", 0.0)));
-  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec"}) {
-    const auto requested = cf::make_requested_params(codec, 1e-6);
-    const auto* planes = std::get_if<cf::PlanarParams>(&requested);
-    REQUIRE(planes != nullptr);
-    CHECK(planes->codec == codec);
-    CHECK(planes->planes[0].error_bound == 1e-6);
-    CHECK(planes->planes[1].error_bound == 1e-6);
-    CHECK_NOTHROW(cf::make_requested_params(codec, 0.0));  // runtime RMS/H proposal
-    CHECK_THROWS_AS(cf::make_requested_params(codec, -1.0), std::invalid_argument);
-  }
-  CHECK_THROWS_AS(cf::make_requested_params("bitcomp", 1e-3), std::invalid_argument);
+
 }
 
 TEST_CASE("max encoded bytes per codec", "[state][format]") {
   CHECK(cf::max_encoded_bytes("raw", 4) == 128);  // 2^4 × 8
   // Persisted blocks fall back to Raw; native scratch bounds are separate.
-  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec", "zero"}) {
+  for (const auto* codec : {"pfpl_raw", "zero"}) {
     CHECK(cf::max_encoded_bytes(codec, 1) == 16);
     CHECK(cf::max_encoded_bytes(codec, 16) == 524288);
   }
-  CHECK_THROWS_AS(cf::max_encoded_bytes("bogus", 4), std::invalid_argument);
+  for (const auto* codec : {"hipsz", "pfpl", "pfpl_xor", "pcodec", "bogus"})
+    CHECK_THROWS_AS(cf::max_encoded_bytes(codec, 4), std::invalid_argument);
 }
 
 TEST_CASE("held set: publish, replace, retract, iterate", "[state]") {

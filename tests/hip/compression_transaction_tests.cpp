@@ -44,7 +44,6 @@ Options transaction_options() {
   options.block_qubits = 2;
   options.group_qubits = 3;
   options.codec = "pfpl_raw";
-  options.error_control = ErrorControl::kFidelity;
   return options;
 }
 
@@ -100,13 +99,11 @@ class RejectingQualityContext final : public ExecutionContext {
   void scale_working_set(std::complex<double> factor) override {
     real_->scale_working_set(factor);
   }
-  EncodedResult encode_block(std::uint64_t rank, std::uint32_t b,
-                             const compression::CodecParams& requested) override {
-    return real_->encode_block(rank, b, requested);
+  EncodedResult encode_block(std::uint64_t rank, std::uint32_t b) override {
+    return real_->encode_block(rank, b);
   }
-  AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t b,
-                           const compression::CodecParams& requested) override {
-    return real_->begin_encode(rank, b, requested);
+  AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t b) override {
+    return real_->begin_encode(rank, b);
   }
   bool advance_encode(AsyncEncode& state, EncodedResult& out) override {
     return real_->advance_encode(state, out);
@@ -127,9 +124,9 @@ class RejectingQualityContext final : public ExecutionContext {
     real_->read_workspace(out, bytes);
   }
   void synchronize() override { real_->synchronize(); }
-  void configure_trial(double relative_bound, bool exact,
+  void configure_trial(double abs_bound, bool exact,
                         std::size_t expected_blocks) override {
-    real_->configure_trial(relative_bound, exact, expected_blocks);
+    real_->configure_trial(abs_bound, exact, expected_blocks);
     trials.push_back(Trial{exact, expected_blocks});
   }
   std::vector<compression::BlockQuality> take_trial_quality() override {

@@ -10,7 +10,7 @@
 
 namespace compqsim::compression {
 
-enum class ControlMode { kExact, kRms, kFidelityModel };
+enum class ControlMode { kExact, kFidelityModel };
 
 // All sums use FP64. n/o are squared norms, d=<input,output>, e=||output-input||².
 // These five sums and nonfinite are additive across blocks/ranks.
@@ -69,15 +69,13 @@ struct TrialProposal {
   double delta = 0.0;
   bool exact = true;
 
-  // Zero streams or an unrepresentable positive tolerance are kept exact.
-  double native_tolerance(double component_norm_squared,
-                          std::size_t component_count) const;
+
 };
 
 class ErrorController {
  public:
-  ErrorController(ControlMode mode, double rms_tolerance,
-                  double fidelity_target, std::size_t stage_count,
+  ErrorController(ControlMode mode, double fidelity_error_budget,
+                  std::size_t stage_count,
                   FidelityStrategy strategy = FidelityStrategy::kTriangle);
 
   TrialProposal proposal() const;
@@ -100,18 +98,14 @@ class ErrorController {
   void set_trial_factor(double factor);
   // Candidate recovery: no representable smaller ABS remains. No ledger debit.
   void require_exact_fallback();
-  // Optional CPU forecast for the first proposal after commit(). Uses the last
-  // measured error direction and the new cumulative ledger; it neither mutates
-  // the controller nor certifies an unmeasured candidate. The returned factor
-  // accounts for tau's change in RMS proposals. Unusable forecasts retain the
-  // current factor, including exact/zero-error and completed-stage boundaries.
-  // calibrated is ABS-only: reserve the remaining-stage terminal budget without
-  // assuming future positive norm drift, with bounded extra growth at the end.
+  // Calibrated ABS forecast after commit(): reserve the remaining-stage
+  // terminal budget using the last measured response and cumulative ledger.
+  // An unavailable forecast retains the current factor; no unmeasured
+  // candidate is certified or committed.
   double predict_next_factor(const StageQuality& accepted_quality,
-                             const TrialProposal& accepted_proposal,
-                             bool absolute, bool calibrated = false) const;
+                             const TrialProposal& accepted_proposal) const;
   // ABS-only forecast for a candidate that will actually retain its gain.
-  // Does not change the original raw/always API or its response selection.
+  // Does not change the raw response forecast or its selection.
   // Zero explicitly denotes an unavailable forecast, including zero response.
   double predict_compensated_factor(const StageQuality& corrected,
                                    const TrialProposal& accepted_proposal,
@@ -130,7 +124,7 @@ class ErrorController {
   double used_log_norm_upper() const noexcept { return used_log_norm_upper_; }
   // Policy angular allowance only: the ledger retains measured angles while
   // acceptance and forecasts evaluate their once-scaled budget equivalent.
-  // Exact and RMS controllers retain their original semantics.
+  // Internal exact transactions retain their original semantics.
   double angle_usage_ratio() const noexcept;
   double budget_angle(double actual_angle) const noexcept;
 
@@ -141,9 +135,8 @@ class ErrorController {
   double model_scale(const StageQuality& candidate) const;
 
   ControlMode mode_;
-  // Non-fidelity modes retain their original additive angle diagnostics.
+  // Internal exact transactions retain additive angle diagnostics.
   FidelityStrategy strategy_;
-  double rms_tolerance_;
   double loss_;
   double angle_cap_;
   std::size_t stage_count_;

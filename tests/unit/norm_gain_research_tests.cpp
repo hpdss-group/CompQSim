@@ -32,7 +32,7 @@ std::vector<Complex> multiply(const std::vector<Complex>& values, float gain,
 }
 }  // namespace
 
-TEST_CASE("terminal gain identity skips arithmetic and keeps raw quality", "[research][norm_gain]") {
+TEST_CASE("terminal gain identity skips arithmetic and keeps raw quality", "[compression][norm_gain]") {
   const std::vector<Complex> input{{1,0}, {0,std::numeric_limits<float>::denorm_min()}};
   const auto raw = quality(input,input);
   const auto scaled = make_norm_gain_quality(raw,input.size());
@@ -45,7 +45,7 @@ TEST_CASE("terminal gain identity skips arithmetic and keeps raw quality", "[res
   CHECK(multiply(input,scaled.gain,true) == input);
 }
 
-TEST_CASE("terminal gain exactly corrects a binary radial scale", "[research][norm_gain]") {
+TEST_CASE("terminal gain exactly corrects a binary radial scale", "[compression][norm_gain]") {
   const std::vector<Complex> input{{.5f,.25f}, {-.5f,.25f}};
   const auto output = multiply(input,2);
   const auto raw = quality(input,output);
@@ -58,7 +58,7 @@ TEST_CASE("terminal gain exactly corrects a binary radial scale", "[research][no
   CHECK(multiply(output,scaled.gain) == input);
 }
 
-TEST_CASE("terminal gain keeps the residual norm of the rounded float gain", "[research][norm_gain]") {
+TEST_CASE("terminal gain keeps the residual norm of the rounded float gain", "[compression][norm_gain]") {
   const std::vector<Complex> input{{1,0}}, output{{1.1f,0}};
   const auto scaled = make_norm_gain_quality(quality(input,output),input.size());
   REQUIRE(scaled.valid);
@@ -71,7 +71,7 @@ TEST_CASE("terminal gain keeps the residual norm of the rounded float gain", "[r
   CHECK(actual.relative_l2 <= scaled.relative_l2_upper);
 }
 
-TEST_CASE("terminal gain bounds real float multiplication with nonzero angular error", "[research][norm_gain]") {
+TEST_CASE("terminal gain bounds real float multiplication with nonzero angular error", "[compression][norm_gain]") {
   const std::vector<Complex> input{{.25f,.5f}, {-.75f,.125f}, {.375f,-.5f}};
   const std::vector<Complex> output{{.251f,.498f}, {-.752f,.128f}, {.373f,-.499f}};
   const auto raw = quality(input,output);
@@ -87,7 +87,7 @@ TEST_CASE("terminal gain bounds real float multiplication with nonzero angular e
   CHECK(scaled.alpha_roundoff < 6e-8);
 }
 
-TEST_CASE("terminal gain preserves global phase in its nominal L2 error", "[research][norm_gain]") {
+TEST_CASE("terminal gain preserves global phase in its nominal L2 error", "[compression][norm_gain]") {
   const std::vector<Complex> input{{1,0}}, output{{0,2}};
   const auto scaled = make_norm_gain_quality(quality(input,output),input.size());
   REQUIRE(scaled.valid);
@@ -97,7 +97,7 @@ TEST_CASE("terminal gain preserves global phase in its nominal L2 error", "[rese
   CHECK(scaled.relative_l2_upper >= std::sqrt(2.));
 }
 
-TEST_CASE("terminal gain bound includes input and output subnormal flushing", "[research][norm_gain]") {
+TEST_CASE("terminal gain bound includes input and output subnormal flushing", "[compression][norm_gain]") {
   const float tiny = std::numeric_limits<float>::min();
   const std::vector<Complex> output{{8*tiny,0}, {.75f*tiny,.25f*tiny}};
   const auto input = multiply(output,2);
@@ -111,7 +111,7 @@ TEST_CASE("terminal gain bound includes input and output subnormal flushing", "[
   CHECK(flushed.relative_l2 <= scaled.relative_l2_upper);
 }
 
-TEST_CASE("terminal gain declines an uncertifiable subnormal state and invalid summaries", "[research][norm_gain]") {
+TEST_CASE("terminal gain declines an uncertifiable subnormal state and invalid summaries", "[compression][norm_gain]") {
   const float tiny = std::numeric_limits<float>::denorm_min();
   CHECK_FALSE(make_norm_gain_quality(quality({{tiny*2,0}},{{tiny,0}}),1).valid);
   const auto valid = quality({{1,0}},{{2,0}});
@@ -128,7 +128,7 @@ TEST_CASE("terminal gain declines an uncertifiable subnormal state and invalid s
   CHECK_FALSE(make_norm_gain_quality(invalid,1).valid);
 }
 
-TEST_CASE("terminal gain detects inconsistent negative reconstructed error", "[research][norm_gain]") {
+TEST_CASE("terminal gain detects inconsistent negative reconstructed error", "[compression][norm_gain]") {
   auto raw=quality({{1,0}},{{2,0}});
   raw.moments.e=0;
   CHECK_FALSE(make_norm_gain_quality(raw,1).valid);

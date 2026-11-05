@@ -24,7 +24,6 @@ TEST_CASE("plan fingerprint is stable for identical inputs", "[plan][digest]") {
   const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).rz(0.4, 3).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   CHECK(fingerprint_of(circuit, options) == fingerprint_of(circuit, options));
@@ -38,7 +37,6 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
   const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   const std::uint64_t base = fingerprint_of(circuit, options);
@@ -52,47 +50,20 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
     phased.global_phase = 0.5;
     CHECK(fingerprint_of(phased, options) != base);
   }
-  SECTION("codec with its error bound") {
-    Options hip = options;
-    hip.codec = "hipsz";
-    hip.abs_error_bound = 1e-6;  // hipSZ 要求 eb>0(Options 校验)
-    CHECK(fingerprint_of(circuit, hip) != base);
-    // 同 codec、不同 eb → 指纹仍须不同(误差预算影响数值)。
-    Options eb2 = hip;
-    eb2.abs_error_bound = 1e-9;
-    CHECK(fingerprint_of(circuit, eb2) != fingerprint_of(circuit, hip));
-  }
-  SECTION("compression control and its target") {
+  SECTION("four-profile compression semantics") {
     Options fidelity = options;
     fidelity.codec = "pfpl_raw";
-    fidelity.error_control = compqsim::ErrorControl::kFidelity;
     const auto h = fingerprint_of(circuit, fidelity);
     CHECK(h != base);
     Options tighter = fidelity;
-    tighter.fidelity_target = 0.9999;
+    tighter.fidelity_error_budget = 0.0001;
     CHECK(fingerprint_of(circuit, tighter) != h);
     Options rss = fidelity;
     rss.fidelity_strategy = compqsim::FidelityStrategy::kRss;
     CHECK(fingerprint_of(circuit, rss) != h);
-    Options absolute = fidelity;
-    absolute.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
-    absolute.fidelity_abs_error_bound = 1e-6;
-    const auto abs_h = fingerprint_of(circuit, absolute);
-    CHECK(abs_h != h);
-    absolute.fidelity_abs_error_bound = 5e-7;
-    CHECK(fingerprint_of(circuit, absolute) != abs_h);
-    Options interleaved = fidelity;
-    interleaved.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
-    CHECK(fingerprint_of(circuit, interleaved) != h);
-    Options calibrated = absolute;
-    calibrated.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
-    CHECK(fingerprint_of(circuit, calibrated) != fingerprint_of(circuit, absolute));
-    Options rms = fidelity;
-    rms.error_control = compqsim::ErrorControl::kRms;
-    const auto r = fingerprint_of(circuit, rms);
-    CHECK(r != h);
-    rms.rms_tolerance = 1e-4;
-    CHECK(fingerprint_of(circuit, rms) != r);
+    Options planar = fidelity;
+    planar.fidelity_layout = compqsim::FidelityLayout::kPlanar;
+    CHECK(fingerprint_of(circuit, planar) != h);
   }
   SECTION("layout via block/group qubits") {
     Options wider = options;
@@ -108,7 +79,6 @@ TEST_CASE("plan fingerprint excludes rank-local and performance knobs", "[plan][
   const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;
   options.codec = "raw";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
   options.block_qubits = 2;
   options.group_qubits = 4;
   const std::uint64_t base = fingerprint_of(circuit, options);
@@ -120,15 +90,4 @@ TEST_CASE("plan fingerprint excludes rank-local and performance knobs", "[plan][
   tuned.window_host_budget_mb = 8;
   tuned.host_memory_budget_mb = 4;
   CHECK(fingerprint_of(circuit, tuned) == base);
-}
-
-TEST_CASE("plan fingerprint distinguishes hipSZ ABS layouts", "[plan][digest][hipsz-layout]") {
-  const auto circuit = CircuitBuilder(3).h(0).cnot(0, 2).build();
-  Options options;
-  options.codec = "hipsz";
-  options.error_control = compqsim::ErrorControl::kAbsolute;
-  options.abs_error_bound = 1e-6;
-  const auto interleaved = fingerprint_of(circuit, options);
-  options.hipsz_layout = compqsim::HipSZLayout::kPlanar;
-  CHECK(fingerprint_of(circuit, options) != interleaved);
 }

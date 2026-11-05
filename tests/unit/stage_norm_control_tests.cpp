@@ -39,7 +39,7 @@ TEST_CASE("stage norm endpoints can reject a candidate whose center passes",
           "[compression][stage_norm]") {
   const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
                                  compqsim::FidelityStrategy::kRss);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2, strategy);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2, strategy);
   const auto center = rotation(0.0);
   REQUIRE(controller.accepts(center));
   // First-stage allowance is .000495. Either endpoint independently fails.
@@ -54,7 +54,7 @@ TEST_CASE("opposite norm centers cancel while uncertainty widths accumulate",
           "[compression][stage_norm]") {
   const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
                                  compqsim::FidelityStrategy::kRss);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 3, strategy);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 3, strategy);
   const auto first = interval(rotation(.001, .0001), .00002, .00003);
   const auto second = interval(rotation(.001, -.0001), .00004, .00005);
   REQUIRE(controller.accepts(first));
@@ -75,7 +75,7 @@ TEST_CASE("earlier gain uncertainty is included in a later stage acceptance",
           "[compression][stage_norm]") {
   const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
                                  compqsim::FidelityStrategy::kRss);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2, strategy);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2, strategy);
   const auto first = interval(rotation(0.0), .0004, .0004);
   REQUIRE(controller.accepts(first));
   controller.commit(first);
@@ -83,7 +83,7 @@ TEST_CASE("earlier gain uncertainty is included in a later stage acceptance",
   const auto second = interval(rotation(0.0), .0007, .0007);
   // The new uncertainty alone fits the final .00099 allowance; its sum with
   // the already committed .0004 does not. Resetting the ledger would accept it.
-  ec::ErrorController fresh(ec::ControlMode::kFidelityModel, 1e-3, .999, 1, strategy);
+  ec::ErrorController fresh(ec::ControlMode::kFidelityModel, .001, 1, strategy);
   REQUIRE(fresh.accepts(second));
   CHECK_FALSE(controller.accepts(second));
   CHECK_THROWS_AS(controller.commit(second), std::invalid_argument);
@@ -95,8 +95,7 @@ TEST_CASE("rejections and exact fallback preserve cumulative gain uncertainty",
           "[compression][stage_norm]") {
   const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
                                  compqsim::FidelityStrategy::kRss);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 2,
-                                 strategy);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2, strategy);
   const auto first = interval(rotation(.001), .00002, .00003);
   REQUIRE(controller.accepts(first));
   controller.commit(first);
@@ -126,7 +125,7 @@ TEST_CASE("active norm intervals must be finite and enclose their center",
           "[compression][stage_norm]") {
   const auto strategy = GENERATE(compqsim::FidelityStrategy::kTriangle,
                                  compqsim::FidelityStrategy::kRss);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, 1e-3, .999, 1, strategy);
+  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 1, strategy);
   auto candidate = interval(rotation(0.0), 1e-7, 1e-7);
   REQUIRE(controller.accepts(candidate));
   SECTION("lower exceeds center") { candidate.log_norm_lower = candidate.log_norm + 1e-8; }

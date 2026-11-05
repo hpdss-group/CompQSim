@@ -44,7 +44,7 @@ TEST_CASE("aligned local rotations cannot spend an RSS budget in the linear cont
   REQUIRE(second.valid);
   CHECK(basic_h(x0, x2) < .999);
   CHECK(std::pow(std::cos(std::sqrt(2.0) * .018 / .98), 2) > .999);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2);
+  ec::ErrorController controller(.001, 2);
   REQUIRE(controller.accepts(first));
   controller.commit(first);
   const double angle = controller.used_angle();
@@ -71,7 +71,7 @@ TEST_CASE("linear remaining stage tolerance uses the remaining angle divided by 
           "[unit][linear_angle]") {
   constexpr double loss = .99 * (1.0 - .999);
   const double cap = .98 * std::acos(std::sqrt((1.0 - loss) / (1.0 + loss)));
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 3);
+  ec::ErrorController controller(.001, 3);
   CHECK(controller.proposal().tau == Catch::Approx(std::sin(cap / 3.0)).margin(1e-14));
   const auto first = quality(rotation(0.0), rotation(.005));
   REQUIRE(first.valid);
@@ -94,7 +94,7 @@ TEST_CASE("linear raw H interval is rechecked for the actual rounded terminal ga
   const auto block = ec::measure_block_quality(input.data(), output.data(), input.size());
   const auto raw = ec::finish_quality(block.moments, block.residual);
   REQUIRE(raw.valid);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 1);
+  ec::ErrorController controller(.001, 1);
   const double lower = std::exp(raw.log_norm) * std::pow(std::cos(raw.alpha / .98), 2);
   const double upper = std::exp(raw.log_norm);
   const auto target = ec::terminal_gain_target(1.0f, lower, upper);
@@ -127,7 +127,7 @@ TEST_CASE("single-stage ABS seed follows the selected H budget and amplitude cou
           "[compression][control][initial_seed]") {
   for (auto strategy : {compqsim::FidelityStrategy::kTriangle,compqsim::FidelityStrategy::kRss}) {
     for (std::uint64_t amplitudes : {std::uint64_t{16},std::uint64_t{1}<<20,std::uint64_t{1}<<28}) {
-      ec::ErrorController c(ec::ControlMode::kFidelityModel, .001, 1, strategy);
+      ec::ErrorController c(.001, 1, strategy);
       const double cap=.98*std::asin(std::sqrt(.99*(1-.999)));
       const double expected=.99*std::sin(cap)/std::sqrt(2.*double(amplitudes));
       CHECK(c.initial_budget_abs_seed(amplitudes)==Catch::Approx(expected).epsilon(1e-14));
@@ -138,12 +138,8 @@ TEST_CASE("single-stage ABS seed follows the selected H budget and amplitude cou
       CHECK(c.initial_budget_abs_seed(amplitudes)==0);
     }
   }
-  for(auto mode:{ec::ControlMode::kExact}) {
-    ec::ErrorController c(mode, .001, 1);
-    CHECK(c.initial_budget_abs_seed(16)==0);
-  }
-  ec::ErrorController no_loss(ec::ControlMode::kFidelityModel, 0.0, 1);
-  ec::ErrorController empty(ec::ControlMode::kFidelityModel, .001, 0);
+  ec::ErrorController no_loss(0.0, 1);
+  ec::ErrorController empty(.001, 0);
   CHECK(no_loss.initial_budget_abs_seed(16)==0);
   CHECK(empty.initial_budget_abs_seed(16)==0);
 }

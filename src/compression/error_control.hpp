@@ -10,8 +10,6 @@
 
 namespace compqsim::compression {
 
-enum class ControlMode { kExact, kFidelityModel };
-
 // All sums use FP64. n/o are squared norms, d=<input,output>, e=||output-input||².
 // These five sums and nonfinite are additive across blocks/ranks.
 struct QualityMoments {
@@ -74,7 +72,7 @@ struct TrialProposal {
 
 class ErrorController {
  public:
-  ErrorController(ControlMode mode, double fidelity_error_budget,
+  ErrorController(double fidelity_error_budget,
                   std::size_t stage_count,
                   FidelityStrategy strategy = FidelityStrategy::kTriangle);
 
@@ -124,7 +122,6 @@ class ErrorController {
   double used_log_norm_upper() const noexcept { return used_log_norm_upper_; }
   // Policy angular allowance only: the ledger retains measured angles while
   // acceptance and forecasts evaluate their once-scaled budget equivalent.
-  // Internal exact transactions retain their original semantics.
   double angle_usage_ratio() const noexcept;
   double budget_angle(double actual_angle) const noexcept;
 
@@ -134,8 +131,6 @@ class ErrorController {
   bool accepts_interval(double alpha, double lower, double upper) const;
   double model_scale(const StageQuality& candidate) const;
 
-  ControlMode mode_;
-  // Internal exact transactions retain additive angle diagnostics.
   FidelityStrategy strategy_;
   double loss_;
   double angle_cap_;

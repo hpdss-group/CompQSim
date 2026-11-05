@@ -36,7 +36,7 @@ bool close(double actual, double expected, double tolerance = 3e-13) {
 
 TEST_CASE("fixed angular margin rejects rotations beyond 98 percent of the bound",
           "[compression][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 1, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(.001, 1, compqsim::FidelityStrategy::kRss);
   // Independent physical rotations exercise the fixed policy margin.
   CHECK(controller.accepts(rotation(.985 * norm_one_cap())) == (kUsage > .985));
   CHECK(controller.accepts(rotation(.995 * norm_one_cap())) == (kUsage > .995));
@@ -47,7 +47,7 @@ TEST_CASE("fixed angular margin rejects rotations beyond 98 percent of the bound
 
 TEST_CASE("limited angular usage makes the lower bound strict but preserves norm upper bound",
           "[compression][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 1, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(.001, 1, compqsim::FidelityStrategy::kRss);
   const double delta = controller.proposal().delta;
   const auto lower_equality = rotation(0, std::log1p(-delta));
   CHECK(controller.accepts(lower_equality) == (kUsage == 1));
@@ -59,7 +59,7 @@ TEST_CASE("limited angular usage makes the lower bound strict but preserves norm
 
 TEST_CASE("angular usage keeps the measured RSS history unscaled across commits and retries",
           "[compression][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 4, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(.001, 4, compqsim::FidelityStrategy::kRss);
   for (unsigned stage = 1; stage <= 3; ++stage) {
     const auto quality = rotation(.004);
     REQUIRE(controller.accepts(quality));
@@ -82,7 +82,7 @@ TEST_CASE("angular usage keeps the measured RSS history unscaled across commits 
 
 TEST_CASE("initial and remaining RSS proposal shares use physical angular allowance",
           "[compression][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 4, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(.001, 4, compqsim::FidelityStrategy::kRss);
   const double cap = .98 * std::acos(std::sqrt((1-kLoss)/(1+kLoss)));
   CHECK(close(controller.proposal().tau, std::sin(cap/2)));
   controller.commit(rotation(.004));
@@ -92,7 +92,7 @@ TEST_CASE("initial and remaining RSS proposal shares use physical angular allowa
 
 TEST_CASE("unnormalized budget search obeys angular usage while retaining its norm model",
           "[compression][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 4, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(.001, 4, compqsim::FidelityStrategy::kRss);
   const auto quality = rotation(.012);
   const auto accepted = controller.proposal();
   controller.commit(quality);
@@ -111,7 +111,7 @@ TEST_CASE("unnormalized budget search obeys angular usage while retaining its no
 
 TEST_CASE("angular usage respects norm interval endpoints rather than their center",
           "[compression][angle_usage]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController controller(.001, 2, compqsim::FidelityStrategy::kRss);
   auto first = rotation(.001);
   first.norm_interval = true;
   first.log_norm_lower = -.0002;
@@ -128,13 +128,9 @@ TEST_CASE("angular usage respects norm interval endpoints rather than their cent
   CHECK(controller.used_log_norm_upper() == .0002);
 }
 
-TEST_CASE("angular usage preserves internal exact control and zero H budgets",
+TEST_CASE("angular usage preserves zero H budgets",
           "[compression][angle_usage]") {
-  ec::ErrorController exact(ec::ControlMode::kExact, .001, 1);
-  REQUIRE(exact.proposal().exact);
-  CHECK(exact.budget_angle(.123) == .123);
-  CHECK(exact.accepts(rotation(0)));
-  ec::ErrorController no_loss(ec::ControlMode::kFidelityModel, 0.0, 1, compqsim::FidelityStrategy::kRss);
+  ec::ErrorController no_loss(0.0, 1, compqsim::FidelityStrategy::kRss);
   REQUIRE(no_loss.proposal().exact);
   CHECK(no_loss.accepts(rotation(0)));
   no_loss.commit(rotation(0));

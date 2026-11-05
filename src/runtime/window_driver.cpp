@@ -649,8 +649,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   const bool controlled = options.codec != compression::kCodecRaw;
   const double initial_abs_bound =
       options.fidelity_error_budget * std::exp2(-.5 * double(plan.layout.num_qubits));
-  compression::ErrorController controller(compression::ControlMode::kFidelityModel,
-      options.fidelity_error_budget, plan.stages.size(), options.fidelity_strategy);
+  compression::ErrorController controller(options.fidelity_error_budget,
+      plan.stages.size(), options.fidelity_strategy);
   // Accepted generic repair: only a single-stage run seeds its first ABS
   // proposal from the whole available angular budget.
   if (controlled && plan.stages.size() == 1 && !controller.complete() &&

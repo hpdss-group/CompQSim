@@ -9,7 +9,7 @@
 
 namespace compqsim::compression {
 
-// Analytic terminal-only quality for the actual rounded float gain. `nominal`
+// Analytic quality for the actual rounded float gain at any stage. `nominal`
 // describes exact multiplication by that gain, not another measured round trip.
 // The bounds additionally cover FP32 multiplication, including input/output
 // subnormal flushing. They inherit the accuracy of the supplied quality sums.

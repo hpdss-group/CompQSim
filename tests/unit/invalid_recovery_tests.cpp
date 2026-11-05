@@ -58,7 +58,7 @@ TEST_CASE("half-million-fold invalid extrapolation returns to measured parameter
 }
 
 TEST_CASE("invalid recovery has bounded attempts and only a measured commit debits ledger", "[invalid_recovery]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2);
+  ec::ErrorController controller(.001, 2);
   ec::InvalidCandidateRecovery recovery;
   recovery.accepted(0x1p-20, false);
   recovery.begin_stage();
@@ -87,7 +87,7 @@ TEST_CASE("invalid recovery has bounded attempts and only a measured commit debi
 }
 
 TEST_CASE("historical ABS cannot certify new input and valid overshoot retains 90 percent retry", "[invalid_recovery]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 2);
+  ec::ErrorController controller(.001, 2);
   auto response = ec::make_compensated_response(measured(.08, .97), 2);
   REQUIRE(response.valid);
   REQUIRE_FALSE(controller.accepts(response.quality));
@@ -111,7 +111,7 @@ TEST_CASE("unrepresentable smaller ABS requests exact without a ledger debit", "
   ec::InvalidCandidateRecovery recovery;
   const auto next = recovery.recover(std::numeric_limits<float>::min(), 0x1p-26);
   CHECK(next.absolute_bound == 0);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 1);
+  ec::ErrorController controller(.001, 1);
   controller.require_exact_fallback();
   CHECK(controller.proposal().exact);
   CHECK(controller.completed_stages() == 0);
@@ -119,7 +119,7 @@ TEST_CASE("unrepresentable smaller ABS requests exact without a ledger debit", "
 }
 
 TEST_CASE("invalid compensation switches to independently measured raw acceptance or rejection", "[invalid_recovery]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 1);
+  ec::ErrorController controller(.001, 1);
   const auto raw = measured(.001);
   const auto unavailable = ec::make_compensated_response(raw, 0);
   REQUIRE_FALSE(unavailable.valid);

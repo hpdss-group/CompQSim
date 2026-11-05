@@ -185,36 +185,33 @@ StageQuality summarize_quality(const std::vector<BlockQuality>& blocks) {
   return finish_quality(total, residual.value());
 }
 
-ErrorController::ErrorController(ControlMode mode, double fidelity_error_budget,
+ErrorController::ErrorController(double fidelity_error_budget,
                                  std::size_t stage_count,
                                  FidelityStrategy strategy)
-    : mode_(mode), strategy_(mode == ControlMode::kFidelityModel
-                                ? strategy : FidelityStrategy::kTriangle),
+    : strategy_(strategy),
       loss_(kMargin * (1.0 - (1.0 - fidelity_error_budget))), angle_cap_(0.0),
       stage_count_(stage_count) {
-  if ((mode != ControlMode::kExact && mode != ControlMode::kFidelityModel) ||
-      (strategy != FidelityStrategy::kTriangle && strategy != FidelityStrategy::kRss) ||
+  if ((strategy != FidelityStrategy::kTriangle && strategy != FidelityStrategy::kRss) ||
       !std::isfinite(fidelity_error_budget) || fidelity_error_budget < 0.0 ||
       fidelity_error_budget >= 1.0) {
     throw std::invalid_argument("compqsim: invalid compression error controller options");
   }
   angle_cap_ = std::acos(std::sqrt((1.0 - loss_) / (1.0 + loss_)));
   // Store the cap in actual measured-angle units, just like used_angle_.
-  if (angle_usage_ratio() < 1.0) angle_cap_ *= angle_usage_ratio();
+  angle_cap_ *= angle_usage_ratio();
 }
 
 double ErrorController::angle_usage_ratio() const noexcept {
-  return mode_ == ControlMode::kFidelityModel
-      ? kFidelityAngleUsageRatio : 1.0;
+  return kFidelityAngleUsageRatio;
 }
 
 double ErrorController::budget_angle(double actual_angle) const noexcept {
-  return angle_usage_ratio() < 1.0 ? actual_angle / angle_usage_ratio() : actual_angle;
+  return actual_angle / angle_usage_ratio();
 }
 
 bool ErrorController::satisfies_lower_budget(double lower_log_overlap, double delta) const {
   // A zero budget must still accept an exact round trip (target H == 1).
-  if (angle_usage_ratio() < 1.0 && delta > 0.0)
+  if (delta > 0.0)
     return lower_log_overlap > std::log1p(-delta);
   return lower_log_overlap >= std::log1p(-delta);
 }
@@ -231,13 +228,13 @@ TrialProposal ErrorController::proposal() const {
                        static_cast<double>(stage_count_));
   out.tau = std::sin(remaining_angle_share(strategy_, angle_cap_, used_angle_,
                                            stage_count_ - completed_stages_));
-  out.exact = mode_ == ControlMode::kExact || attempt_ >= kLossyAttempts ||
+  out.exact = attempt_ >= kLossyAttempts ||
               !(out.tau * out.factor > 0.0);
   return out;
 }
 
 double ErrorController::initial_budget_abs_seed(std::uint64_t amplitudes) const {
-  if (mode_ != ControlMode::kFidelityModel || complete() || completed_stages_ != 0 ||
+  if (complete() || completed_stages_ != 0 ||
       attempt_ != 0 || amplitudes == 0) return 0.0;
   const auto first = proposal();
   if (first.exact || !(first.delta > 0.0)) return 0.0;
@@ -278,15 +275,9 @@ bool ErrorController::accepts(const StageQuality& candidate) const {
                                                         candidate.log_norm_upper != 0.0)))) {
     return false;
   }
-  switch (mode_) {
-    case ControlMode::kExact:
-      return true;
-    case ControlMode::kFidelityModel:
-      return accepts_interval(candidate.alpha,
-          candidate.norm_interval ? candidate.log_norm_lower : candidate.log_norm,
-          candidate.norm_interval ? candidate.log_norm_upper : candidate.log_norm);
-  }
-  return false;
+  return accepts_interval(candidate.alpha,
+      candidate.norm_interval ? candidate.log_norm_lower : candidate.log_norm,
+      candidate.norm_interval ? candidate.log_norm_upper : candidate.log_norm);
 }
 
 double ErrorController::model_scale(const StageQuality& candidate) const {
@@ -333,7 +324,7 @@ void ErrorController::reject(const StageQuality& candidate) {
 
 bool ErrorController::reject_compensated(const StageQuality& corrected,
                                          double angle_roundoff) {
-  if (mode_ != ControlMode::kFidelityModel || complete() ||
+  if (complete() ||
       !valid_quality(corrected) || !corrected.norm_interval ||
       !std::isfinite(angle_roundoff) || angle_roundoff < 0.0 ||
       !(corrected.alpha > angle_roundoff)) return false;
@@ -377,7 +368,7 @@ void ErrorController::require_exact_fallback() {
 }
 
 void ErrorController::set_trial_factor(double factor) {
-  if (mode_ != ControlMode::kFidelityModel || complete()) {
+  if (complete()) {
     throw std::logic_error("compqsim: trial exploration requires a live H stage");
   }
   const auto current = proposal();
@@ -393,7 +384,7 @@ void ErrorController::set_trial_factor(double factor) {
 double ErrorController::predict_compensated_factor(const StageQuality& corrected,
                                                     const TrialProposal& accepted,
                                                     double angle_roundoff) const {
-  if (mode_ != ControlMode::kFidelityModel || complete() || completed_stages_ == 0 ||
+  if (complete() || completed_stages_ == 0 ||
       attempt_ != 0 || accepted.stage != completed_stages_ - 1 || accepted.exact ||
       accepted.attempt >= kLossyAttempts || !(accepted.factor > 0.0) ||
       !std::isfinite(accepted.factor) || accepted.factor != factor_ ||
@@ -448,8 +439,7 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
                                             const TrialProposal& accepted) const {
   // Forecast only immediately after an accepted lossy H stage. In particular,
   // a stale summary must not undo a real rejection or the exact reset to 1.5.
-  if (mode_ != ControlMode::kFidelityModel ||
-      complete() || completed_stages_ == 0 ||
+  if (complete() || completed_stages_ == 0 ||
       attempt_ != 0 || accepted.stage != completed_stages_ - 1 || accepted.exact ||
       accepted.attempt >= kLossyAttempts || !(accepted.factor > 0.0) ||
       !std::isfinite(accepted.factor) || accepted.factor != factor_ ||

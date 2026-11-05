@@ -32,7 +32,7 @@ void close(double actual, double expected, double tolerance = 2e-8) {
 
 TEST_CASE("feedback prediction fails closed for invalid stale or overflowing model data",
           "[compression][prediction]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 4);
+  ec::ErrorController controller(.001, 4);
   const auto previous = controller.proposal();
   const auto measured = perturbation(.006);
   CHECK(controller.predict_next_factor(measured, previous) == previous.factor);
@@ -59,7 +59,7 @@ TEST_CASE("feedback prediction fails closed for invalid stale or overflowing mod
   controller.reject(perturbation(0.0, 2.0));
   CHECK(controller.predict_next_factor(measured, previous) == controller.proposal().factor);
 
-  ec::ErrorController large(ec::ControlMode::kFidelityModel, .001, 4);
+  ec::ErrorController large(.001, 4);
   large.set_trial_factor(std::numeric_limits<double>::max());
   const auto large_previous = large.proposal();
   const auto tiny = perturbation(.0001);
@@ -74,7 +74,7 @@ TEST_CASE("calibrated ABS reserves the terminal angle without spending future no
   constexpr std::size_t stages = 8;
   constexpr double error = .005;
   constexpr double loss = .99 * (1.0 - .999);
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, stages);
+  ec::ErrorController controller(.001, stages);
   const auto previous = controller.proposal();
   const auto measured = orthogonal_step(error);
   REQUIRE(controller.accepts(measured));
@@ -108,7 +108,7 @@ TEST_CASE("calibrated ABS reserves cumulative terminal norm growth and loss",
   constexpr double loss = .99 * (1.0 - .999);
   for (const double scale : {1.00003, .99997}) {
     CAPTURE(scale);
-    ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, stages);
+    ec::ErrorController controller(.001, stages);
     const auto previous = controller.proposal();
     const auto measured = perturbation(0.0, scale);
     REQUIRE(controller.accepts(measured));
@@ -135,23 +135,23 @@ TEST_CASE("ABS prediction retains zero exact completed and invalid-response beha
           "[compression][prediction][calibrated]") {
   const auto identity = perturbation(0.0);
   const auto measured = orthogonal_step(.0001);
-  ec::ErrorController zero(ec::ControlMode::kFidelityModel, .001, 3);
+  ec::ErrorController zero(.001, 3);
   const auto zero_previous = zero.proposal();
   zero.commit(identity);
   CHECK(zero.predict_next_factor(identity, zero_previous) == zero.proposal().factor);
 
-  ec::ErrorController exact(ec::ControlMode::kFidelityModel, 0.0, 3);
+  ec::ErrorController exact(0.0, 3);
   const auto exact_previous = exact.proposal();
   REQUIRE(exact_previous.exact);
   exact.commit(identity);
   CHECK(exact.predict_next_factor(identity, exact_previous) == 1.5);
 
-  ec::ErrorController completed(ec::ControlMode::kFidelityModel, .001, 1);
+  ec::ErrorController completed(.001, 1);
   const auto last = completed.proposal();
   completed.commit(measured);
   CHECK(completed.predict_next_factor(measured, last) == last.factor);
 
-  ec::ErrorController relative(ec::ControlMode::kFidelityModel, .001, 3);
+  ec::ErrorController relative(.001, 3);
   const auto previous = relative.proposal();
   relative.commit(measured);
   auto invalid = measured;

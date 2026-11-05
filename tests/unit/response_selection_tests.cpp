@@ -69,7 +69,7 @@ TEST_CASE("norm-bottleneck selection handles unavailable and invalid forecasts",
 
 TEST_CASE("compensated response selection cannot accept an unmeasured candidate",
           "[research][compensated_response][response_selection]") {
-  ec::ErrorController controller(ec::ControlMode::kFidelityModel, .001, 1);
+  ec::ErrorController controller(.001, 1);
   const auto before = controller.proposal();
   const auto selected = ec::select_response_factor(1.0, 8.0, before.factor);
   REQUIRE(selected.compensated);

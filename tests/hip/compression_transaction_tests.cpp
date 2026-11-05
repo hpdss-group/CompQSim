@@ -296,7 +296,9 @@ void require_replay_from_source(bool last) {
         if (attempt != 6) {
           CHECK(observed.valid_summary);
           CHECK(observed.injected_index == (last ? observed.observed_blocks - 1 : 0));
-          CHECK(reported.log_norm > 1.0);
+          // Four-profile trials may report the compensated response; the
+          // injected norm fault remains visible in its unscaled measurement.
+          CHECK(reported.unscaled_log_norm > 1.0);
         } else {
           CHECK(reported.relative_l2 == 0.0);
           CHECK(reported.angle == 0.0);

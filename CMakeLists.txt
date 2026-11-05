@@ -591,6 +591,14 @@ if(COMPQSIM_WITH_TESTS)
       PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
     target_include_directories(compqsim_hip_executor_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_executable(compqsim_soa_gate_view_tests tests/hip/soa_gate_view_tests.cpp)
+    target_link_libraries(compqsim_soa_gate_view_tests
+      PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
+    target_include_directories(compqsim_soa_gate_view_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME soa_gate_view_contract COMMAND compqsim_soa_gate_view_tests)
+    set_tests_properties(soa_gate_view_contract PROPERTIES LABELS "premerge;component;hip"
+      RESOURCE_LOCK "compqsim_gpu")
+
     add_test(NAME hip_executor_kernel COMMAND compqsim_hip_executor_tests)
     set_tests_properties(hip_executor_kernel PROPERTIES LABELS "premerge;component;hip"
       RESOURCE_LOCK "compqsim_gpu")
@@ -646,6 +654,24 @@ if(COMPQSIM_WITH_TESTS)
       target_compile_definitions(compqsim_planar_codec_tests PRIVATE
         COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>
         COMPQSIM_TESTS_WITH_HIPSZ=$<BOOL:${COMPQSIM_WITH_HIPSZ}>)
+      if(COMPQSIM_WITH_HIPPFPL)
+        add_executable(compqsim_soa_codec_view_tests tests/hip/soa_codec_view_tests.cpp)
+        target_link_libraries(compqsim_soa_codec_view_tests
+          PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
+        target_include_directories(compqsim_soa_codec_view_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        add_test(NAME soa_codec_view_contract COMMAND compqsim_soa_codec_view_tests)
+        set_tests_properties(soa_codec_view_contract PROPERTIES LABELS "premerge;component;hip"
+          RESOURCE_LOCK "compqsim_gpu")
+
+        add_executable(compqsim_soa_workspace_tests tests/hip/soa_workspace_tests.cpp)
+        target_link_libraries(compqsim_soa_workspace_tests
+          PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
+        target_include_directories(compqsim_soa_workspace_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        add_test(NAME soa_workspace_contract COMMAND compqsim_soa_workspace_tests)
+        set_tests_properties(soa_workspace_contract PROPERTIES LABELS "premerge;component;hip"
+          RESOURCE_LOCK "compqsim_gpu")
+      endif()
+
       add_test(NAME planar_codec_contract COMMAND compqsim_planar_codec_tests)
       set_tests_properties(planar_codec_contract PROPERTIES LABELS "premerge;hip;component" RESOURCE_LOCK "compqsim_gpu")
     endif()

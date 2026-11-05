@@ -14,10 +14,16 @@
 #include <hip/hip_runtime.h>
 
 #include "backend/executor.hpp"
+#include "backend/hip/complex_view.hpp"
 
 namespace compqsim::backend::hip {
 
 void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates,
                  std::size_t count, hipStream_t stream);
+
+// Selected once on Host. Both instantiations share the same FP32 gate formulas;
+// the SoA planes must cover dim elements and be disjoint.
+void apply_gates(ComplexView amps, std::size_t dim, const PreparedGate* gates,
+                 std::size_t count, hipStream_t stream, WorkspaceLayout layout);
 
 }  // namespace compqsim::backend::hip

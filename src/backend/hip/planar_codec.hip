@@ -120,18 +120,21 @@ __device__ bool invalid_quantization(float value, float inverse, bool hipsz) {
   return invalid;
 }
 
-template<bool CheckRange, bool PerPlaneRange = false>
-__global__ void split_scan(const float2* input, float* real, float* imaginary, std::size_t n,
+template<bool CheckRange, bool PerPlaneRange = false, WorkspaceLayout InputLayout = WorkspaceLayout::kAoS>
+__global__ void split_scan(ConstComplexView input, float* real, float* imaginary, std::size_t n,
                            Reduction* partial, float bound, bool hipsz) {
   __shared__ Reduction shared[kThreads];
   Reduction local{};
   const float inverse = CheckRange ? 0.5f / bound : 0.0f;
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
-    const float2 v = input[i];
-    // Null planes scan AoS in place without creating component copies.
-    if (real) real[i] = v.x;
-    if (imaginary) imaginary[i] = v.y;
+    const float2 v = load<InputLayout>(input, i);
+    // SoA input already is the component stream. Preserve scan arithmetic
+    // while AoS retains its original split destination and traversal.
+    if constexpr (InputLayout == WorkspaceLayout::kAoS) {
+      if (real) real[i] = v.x;
+      if (imaginary) imaginary[i] = v.y;
+    }
     const float values[2] = {v.x, v.y};
     for (unsigned p = 0; p < 2; ++p) {
       const unsigned bits = __float_as_uint(values[p]);
@@ -169,14 +172,15 @@ __global__ void preflight(const float* input, std::size_t n, float eb, bool hips
   return;
 }
 
-__global__ void moments(const float2* input, const float* real, const float* imaginary,
+template <WorkspaceLayout InputLayout>
+__global__ void moments(ConstComplexView input, const float* real, const float* imaginary,
                         std::size_t n,
                         bool exact, bool interleaved, Reduction* partial) {
   __shared__ Reduction shared[kThreads];
   Reduction local{};
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
-    const float2 u = input[i];
+    const float2 u = load<InputLayout>(input, i);
     const float2 v = exact ? u : interleaved ? reinterpret_cast<const float2*>(real)[i]
                                            : make_float2(real[i], imaginary[i]);
     if (!isfinite(u.x) || !isfinite(u.y) || !isfinite(v.x) || !isfinite(v.y)) {
@@ -215,7 +219,8 @@ __global__ void plane_error(const float* input, const float* decoded, std::size_
   return;
 }
 
-__global__ void residuals(const float2* input, const float* real, const float* imaginary,
+template <WorkspaceLayout InputLayout>
+__global__ void residuals(ConstComplexView input, const float* real, const float* imaginary,
                           std::size_t n,
                           bool exact, bool interleaved,
                           Reduction* partial, const QualityReduction* quality) {
@@ -229,7 +234,7 @@ __global__ void residuals(const float2* input, const float* real, const float* i
   const double ci = quality->projection[1];
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
-    const float2 u = input[i];
+    const float2 u = load<InputLayout>(input, i);
     const float2 v = exact ? u : interleaved ? reinterpret_cast<const float2*>(real)[i]
                                            : make_float2(real[i], imaginary[i]);
     if (!isfinite(u.x) || !isfinite(u.y) || !isfinite(v.x) || !isfinite(v.y)) continue;
@@ -248,6 +253,20 @@ __global__ void join_planes(const float* real, const float* imaginary, std::size
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step)
     output[i] = make_float2(real[i], imaginary[i]);
+  return;
+}
+
+__global__ void pack_planes(ConstComplexView input, std::size_t n, float2* output) {
+  const std::size_t step = std::size_t(gridDim.x) * kThreads;
+  for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step)
+    output[i] = load<WorkspaceLayout::kSoA>(input, i);
+  return;
+}
+
+__global__ void unpack_planes(const float2* input, std::size_t n, ComplexView output) {
+  const std::size_t step = std::size_t(gridDim.x) * kThreads;
+  for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step)
+    store<WorkspaceLayout::kSoA>(output, i, input[i]);
   return;
 }
 
@@ -426,6 +445,7 @@ struct PlanarCodec::Impl {
   std::string codec;
   std::size_t n;
   PayloadLayout layout;
+  WorkspaceLayout workspace_layout;
   std::size_t native_values;
   hipStream_t stream;
   int device = 0;
@@ -441,18 +461,19 @@ struct PlanarCodec::Impl {
 #endif
 
   Impl(const std::string& name, std::size_t count, hipStream_t producing_stream,
-       PayloadLayout packet_layout)
-      : codec(name), n(count), layout(packet_layout),
+       PayloadLayout packet_layout, WorkspaceLayout working_layout)
+      : codec(name), n(count), layout(packet_layout), workspace_layout(working_layout),
         native_values(packet_layout == PayloadLayout::kAoS ? 2 * count : count),
         stream(producing_stream), blocks(partial_count(count)) {
     validate_configuration(codec, n);
-    const auto expected = PlanarCodec::estimate_device_bytes(codec, n, layout);
+    const auto expected = PlanarCodec::estimate_device_bytes(codec, n, layout, workspace_layout);
     checked(hipGetDevice(&device), "get device");
     device_mutex = native_device_mutex(device);
     // AoS borrows the original input and needs only its distinct roundtrip
     // destination. Planar keeps aligned component and concatenation buffers.
     if (layout == PayloadLayout::kPlanar) {
-      for (auto& plane : split) plane.allocate(std::uint64_t(n) * sizeof(float));
+      if (workspace_layout == WorkspaceLayout::kAoS)
+        for (auto& plane : split) plane.allocate(std::uint64_t(n) * sizeof(float));
       for (auto& plane : trial) plane.allocate(std::uint64_t(n) * sizeof(float));
       concat.allocate(std::uint64_t(n) * sizeof(float2));
     } else {
@@ -527,10 +548,11 @@ struct PlanarCodec::Impl {
     checked(hipGetLastError(), "final reduction launch");
     return read_result();
   }
-  BlockQuality quality(const float2* input, bool exact, std::array<double, 2>* abs_error) {
+  template <WorkspaceLayout InputLayout>
+  BlockQuality quality_impl(ConstComplexView input, bool exact, std::array<double, 2>* abs_error) {
     BlockQuality q;
     Reduction sums{}, tail{};
-    hipLaunchKernelGGL(moments, dim3(blocks), dim3(kThreads), 0, stream,
+    hipLaunchKernelGGL((moments<InputLayout>), dim3(blocks), dim3(kThreads), 0, stream,
                        input, trial_plane(0), trial_plane(1), n, exact,
                        layout == PayloadLayout::kAoS, partial());
     auto* device_quality = reinterpret_cast<QualityReduction*>(reduced());
@@ -538,7 +560,7 @@ struct PlanarCodec::Impl {
     hipLaunchKernelGGL(reduce_quality_moments, dim3(1), dim3(kThreads), 0, stream,
                        partial(), blocks, device_quality);
     checked(hipGetLastError(), "moments projection reduction launch");
-    hipLaunchKernelGGL(residuals, dim3(blocks), dim3(kThreads), 0, stream,
+    hipLaunchKernelGGL((residuals<InputLayout>), dim3(blocks), dim3(kThreads), 0, stream,
                        input, trial_plane(0), trial_plane(1), n, exact,
                        layout == PayloadLayout::kAoS, partial(), device_quality);
     checked(hipGetLastError(), "residual partial launch");
@@ -564,6 +586,27 @@ struct PlanarCodec::Impl {
         !std::isfinite(q.residual_overlap.real()) || !std::isfinite(q.residual_overlap.imag()))
       ++q.moments.nonfinite;
     return q;
+  }
+
+  BlockQuality quality(ConstComplexView input, bool exact, std::array<double, 2>* abs_error) {
+    if (workspace_layout == WorkspaceLayout::kSoA)
+      return quality_impl<WorkspaceLayout::kSoA>(input, exact, abs_error);
+    return quality_impl<WorkspaceLayout::kAoS>(input, exact, abs_error);
+  }
+  BlockQuality quality(const float2* input, bool exact, std::array<double, 2>* abs_error) {
+    return quality(ConstComplexView{input, nullptr, nullptr}, exact, abs_error);
+  }
+
+  const void* pack_raw(ConstComplexView input, std::size_t count) {
+    if (!count || count > n) throw std::invalid_argument("compqsim: Raw pack extent exceeds codec block");
+    if (workspace_layout == WorkspaceLayout::kAoS) {
+      if (!input.aos) throw std::invalid_argument("compqsim: null AoS Raw pack input");
+      return input.aos;
+    }
+    if (layout != PayloadLayout::kPlanar)
+      throw std::invalid_argument("compqsim: interleaved packet contexts only decode to SoA");
+    pack_interleaved(input, workspace_layout, count, static_cast<float2*>(concat.data), stream);
+    return concat.data;
   }
 
   std::size_t compress_plane(unsigned p, float eb, const float* input) {
@@ -631,10 +674,10 @@ struct PlanarCodec::Impl {
         normalize_bound(bound, eb);
     if (fused_preflight) {
       hipLaunchKernelGGL(split_scan<true>, dim3(blocks), dim3(kThreads), 0, stream,
-                         input, nullptr, nullptr, n, partial(), eb, codec == "hipsz");
+                         ConstComplexView{input, nullptr, nullptr}, nullptr, nullptr, n, partial(), eb, codec == "hipsz");
     } else {
       hipLaunchKernelGGL(split_scan<false>, dim3(blocks), dim3(kThreads), 0, stream,
-                         input, nullptr, nullptr, n, partial(), 0.0f, false);
+                         ConstComplexView{input, nullptr, nullptr}, nullptr, nullptr, n, partial(), 0.0f, false);
     }
     const auto scan = finish_reduction();
     stats.validation_ms += elapsed_ms(started);
@@ -700,11 +743,11 @@ struct PlanarCodec::Impl {
     return result;
   }
 
-  PlanarEncodeResult raw(const float2* input, PlanarEncodeStats stats) {
+  PlanarEncodeResult raw(ConstComplexView input, PlanarEncodeStats stats) {
     PlanarEncodeResult result;
     result.meta.amplitude_count = std::uint32_t(n);
     result.meta.payload_len = std::uint32_t(n * sizeof(float2));
-    result.device_payload = input;
+    result.device_payload = pack_raw(input, n);
     stats.raw_fallback = codec != "raw";
     stats.native_planes = 0;
     stats.native_streams = 0;
@@ -717,23 +760,29 @@ struct PlanarCodec::Impl {
     result.stats = stats;
     return result;
   }
+  PlanarEncodeResult raw(const float2* input, PlanarEncodeStats stats) {
+    return raw(ConstComplexView{input, nullptr, nullptr}, stats);
+  }
 };
 
 PlanarCodec::PlanarCodec(const std::string& codec, std::size_t n, hipStream_t stream,
-                         PayloadLayout layout)
-    : impl_(std::make_unique<Impl>(codec, n, stream, layout)) {}
+                         PayloadLayout layout, WorkspaceLayout workspace_layout)
+    : impl_(std::make_unique<Impl>(codec, n, stream, layout, workspace_layout)) {}
 PlanarCodec::~PlanarCodec() = default;
 
 std::uint64_t PlanarCodec::estimate_device_bytes(const std::string& codec, std::size_t n,
-                                               PayloadLayout layout) {
+                                               PayloadLayout layout, WorkspaceLayout workspace_layout) {
   validate_configuration(codec, n);
   if (layout != PayloadLayout::kPlanar && layout != PayloadLayout::kAoS)
     throw std::invalid_argument("compqsim: unsupported native packet layout");
+  if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
+    throw std::invalid_argument("compqsim: unsupported codec workspace layout");
   if (layout == PayloadLayout::kAoS)
     return std::uint64_t(n) * sizeof(float2) + packet_capacity(codec, 2 * n) +
            reduction_bytes(partial_count(n)) +
            native_scratch_bytes(codec, 2 * n);
-  return std::uint64_t(n) * sizeof(float2) * 3 + 2 * packet_capacity(codec, n) +
+  return std::uint64_t(n) * sizeof(float2) *
+             (workspace_layout == WorkspaceLayout::kSoA ? 2 : 3) + 2 * packet_capacity(codec, n) +
          reduction_bytes(partial_count(n)) +
          native_scratch_bytes(codec, n);
 }
@@ -744,18 +793,59 @@ std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept {
 }
 
 PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool relative) {
+  return encode(ConstComplexView{input, nullptr, nullptr}, bound, relative);
+}
+
+const void* PlanarCodec::pack_raw(ConstComplexView input, std::size_t count) {
+  impl_->require_device();
+  return impl_->pack_raw(input, count);
+}
+
+void pack_interleaved(ConstComplexView input, WorkspaceLayout layout, std::size_t n,
+                      float2* output, hipStream_t stream) {
+  if (!n) return;
+  if (!output) throw std::invalid_argument("compqsim: null Raw pack output");
+  if (layout == WorkspaceLayout::kAoS) {
+    if (!input.aos) throw std::invalid_argument("compqsim: null Raw pack input");
+    if (output != input.aos)
+      checked(hipMemcpyAsync(output, input.aos, n * sizeof(float2), hipMemcpyDeviceToDevice, stream),
+              "pack AoS Raw input");
+  } else if (layout == WorkspaceLayout::kSoA) {
+    if (!input.real || !input.imaginary) throw std::invalid_argument("compqsim: null SoA Raw pack input");
+    hipLaunchKernelGGL(pack_planes, dim3(partial_count(n)), dim3(kThreads), 0, stream,
+                       input, n, output);
+    checked(hipGetLastError(), "pack SoA Raw input");
+  } else throw std::invalid_argument("compqsim: unsupported Raw pack layout");
+  return;
+}
+
+PlanarEncodeResult PlanarCodec::encode(ConstComplexView input, double bound, bool relative) {
   auto& p = *impl_;
   p.require_device();
-  if (!input || !std::isfinite(bound) || bound < 0.0)
+  if (p.workspace_layout == WorkspaceLayout::kSoA && p.layout != PayloadLayout::kPlanar)
+    throw std::invalid_argument("compqsim: interleaved packet contexts only decode to SoA");
+  const bool valid_input = p.workspace_layout == WorkspaceLayout::kSoA
+      ? input.real && input.imaginary : input.aos != nullptr;
+  if (!valid_input || !std::isfinite(bound) || bound < 0.0)
     throw std::invalid_argument("compqsim: invalid planar encode input or bound");
   PlanarEncodeStats stats;
   if (p.codec == "raw") return p.raw(input, stats);
-  if (p.layout == PayloadLayout::kAoS) return p.encode_interleaved(input, bound, relative);
+  if (p.layout == PayloadLayout::kAoS) return p.encode_interleaved(input.aos, bound, relative);
   const auto split_started = Clock::now();
   float absolute_eb = 0.0f;
   const bool fused_preflight = !relative &&
       normalize_bound(bound, absolute_eb);
-  if (fused_preflight) {
+  if (p.workspace_layout == WorkspaceLayout::kSoA) {
+    if (fused_preflight) {
+      hipLaunchKernelGGL((split_scan<true, true, WorkspaceLayout::kSoA>),
+                         dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                         input, nullptr, nullptr, p.n, p.partial(), absolute_eb, p.codec == "hipsz");
+    } else {
+      hipLaunchKernelGGL((split_scan<false, false, WorkspaceLayout::kSoA>),
+                         dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                         input, nullptr, nullptr, p.n, p.partial(), 0.0f, false);
+    }
+  } else if (fused_preflight) {
     hipLaunchKernelGGL((split_scan<true, true>), dim3(p.blocks), dim3(kThreads), 0, p.stream,
                        input, p.original_plane(0), p.original_plane(1), p.n, p.partial(),
                        absolute_eb, p.codec == "hipsz");
@@ -782,13 +872,16 @@ PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool r
   if (!geometry_supported(p.codec, p.n)) return p.raw(input, stats);
   compression::PlanarParams params;
   params.codec = p.codec;
+  const float* original[2] = {
+      p.workspace_layout == WorkspaceLayout::kSoA ? input.real : p.original_plane(0),
+      p.workspace_layout == WorkspaceLayout::kSoA ? input.imaginary : p.original_plane(1)};
   const void* chosen[2]{};
   std::size_t total = 0;
   for (unsigned plane = 0; plane < 2; ++plane) {
     auto& meta = params.planes[plane];
     meta.kind = PlaneKind::kRaw;
     meta.payload_len = std::uint32_t(p.n * sizeof(float));
-    chosen[plane] = p.original_plane(plane);
+    chosen[plane] = original[plane];
     if (scan.flags[plane + 2] == 0) {
       meta.kind = PlaneKind::kZero;
       meta.payload_len = 0;
@@ -802,20 +895,20 @@ PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool r
         if (!fused_preflight) {
           const auto started = Clock::now();
           hipLaunchKernelGGL(preflight, dim3(p.blocks), dim3(kThreads), 0, p.stream,
-                             p.original_plane(plane), p.n, eb, p.codec == "hipsz", p.partial());
+                             original[plane], p.n, eb, p.codec == "hipsz", p.partial());
           range_valid = p.finish_reduction().flags[0] == 0;
           stats.validation_ms += elapsed_ms(started);
         }
         if (range_valid) {
           auto started = Clock::now();
-          const std::size_t length = p.compress_plane(plane, eb, p.original_plane(plane));
+          const std::size_t length = p.compress_plane(plane, eb, original[plane]);
           stats.compress_ms += elapsed_ms(started);
           ++stats.native_compress_calls;
           // Verify every actual native attempt, including packets later rejected for size.
           started = Clock::now();
           p.decompress_plane(plane, length, double(eb), p.trial_plane(plane));
           hipLaunchKernelGGL(plane_error, dim3(p.blocks), dim3(kThreads), 0, p.stream,
-                             p.original_plane(plane), p.trial_plane(plane), p.n, p.partial());
+                             original[plane], p.trial_plane(plane), p.n, p.partial());
           const auto errors = p.finish_reduction();
           stats.validation_ms += elapsed_ms(started);
           stats.max_abs_error[plane] = errors.value[5];
@@ -832,7 +925,7 @@ PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool r
         }
       }
       if (meta.kind == PlaneKind::kRaw) {
-        checked(hipMemcpyAsync(p.trial_plane(plane), p.original_plane(plane),
+        checked(hipMemcpyAsync(p.trial_plane(plane), original[plane],
                                p.n * sizeof(float), hipMemcpyDeviceToDevice, p.stream),
                 "restore Raw trial plane");
       }
@@ -881,17 +974,31 @@ PlanarEncodeResult PlanarCodec::encode(const float2* input, double bound, bool r
 }
 
 void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet, float2* output) {
+  decode(meta, packet, ComplexView{output, nullptr, nullptr});
+  return;
+}
+
+void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet, ComplexView output) {
   auto& p = *impl_;
   p.require_device();
   compression::validate_block_meta(meta);
-  if (!output || meta.amplitude_count != p.n || (meta.payload_len && !packet))
+  const bool valid_output = p.workspace_layout == WorkspaceLayout::kSoA
+      ? output.real && output.imaginary : output.aos != nullptr;
+  if (!valid_output || meta.amplitude_count != p.n || (meta.payload_len && !packet))
     throw std::invalid_argument("compqsim: invalid planar decode buffers or count");
   if (meta.codec == compression::kCodecRaw) {
-    if (output != packet)
-      checked(hipMemcpyAsync(output, packet, p.n * sizeof(float2), hipMemcpyDeviceToDevice,
-                             p.stream), "decode Raw block");
+    if (p.workspace_layout == WorkspaceLayout::kSoA) {
+      hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                         static_cast<const float2*>(packet), p.n, output);
+      checked(hipGetLastError(), "unpack Raw block");
+    } else if (output.aos != packet)
+      checked(hipMemcpyAsync(output.aos, packet, p.n * sizeof(float2), hipMemcpyDeviceToDevice,
+                            p.stream), "decode Raw block");
   } else if (meta.codec == compression::kCodecZero) {
-    checked(hipMemsetAsync(output, 0, p.n * sizeof(float2), p.stream), "decode zero block");
+    if (p.workspace_layout == WorkspaceLayout::kSoA) {
+      checked(hipMemsetAsync(output.real, 0, p.n * sizeof(float), p.stream), "decode zero real plane");
+      checked(hipMemsetAsync(output.imaginary, 0, p.n * sizeof(float), p.stream), "decode zero imaginary plane");
+    } else checked(hipMemsetAsync(output.aos, 0, p.n * sizeof(float2), p.stream), "decode zero block");
   } else if (meta.layout == PayloadLayout::kAoS) {
     if (p.layout != PayloadLayout::kAoS || meta.codec != p.codec)
       throw std::invalid_argument("compqsim: interleaved codec metadata does not match context");
@@ -909,19 +1016,31 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
     if (packet != p.packets[0].data)
       checked(hipMemcpyAsync(p.packets[0].data, packet, meta.payload_len,
                              hipMemcpyDeviceToDevice, p.stream), "align interleaved packet");
-    p.decompress_plane(0, meta.payload_len, bound, reinterpret_cast<float*>(output));
+    // Historical AoS streams retain their own scalar ordering. The existing
+    // roundtrip buffer is sufficient for decode-only layout conversion.
+    auto* decoded = p.workspace_layout == WorkspaceLayout::kSoA
+        ? reinterpret_cast<float2*>(p.trial_plane(0)) : output.aos;
+    p.decompress_plane(0, meta.payload_len, bound, reinterpret_cast<float*>(decoded));
+    if (p.workspace_layout == WorkspaceLayout::kSoA) {
+      hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                         decoded, p.n, output);
+      checked(hipGetLastError(), "unpack historical interleaved stream");
+    }
   } else {
     const auto* params = std::get_if<compression::PlanarParams>(&meta.params);
     if (p.layout != PayloadLayout::kPlanar || meta.codec != p.codec || !params)
       throw std::invalid_argument("compqsim: planar codec metadata does not match context");
+    float* destination[2] = {
+        p.workspace_layout == WorkspaceLayout::kSoA ? output.real : p.original_plane(0),
+        p.workspace_layout == WorkspaceLayout::kSoA ? output.imaginary : p.original_plane(1)};
     std::size_t offset = 0;
     for (unsigned plane = 0; plane < 2; ++plane) {
       const auto& desc = params->planes[plane];
       if (desc.kind == PlaneKind::kZero) {
-        checked(hipMemsetAsync(p.original_plane(plane), 0, p.n * sizeof(float), p.stream),
+        checked(hipMemsetAsync(destination[plane], 0, p.n * sizeof(float), p.stream),
                 "decode zero plane");
       } else if (desc.kind == PlaneKind::kRaw) {
-        checked(hipMemcpyAsync(p.original_plane(plane),
+        checked(hipMemcpyAsync(destination[plane],
                                static_cast<const unsigned char*>(packet) + offset,
                                desc.payload_len, hipMemcpyDeviceToDevice, p.stream),
                 "decode Raw plane");
@@ -937,13 +1056,15 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
                                static_cast<const unsigned char*>(packet) + offset,
                                desc.payload_len, hipMemcpyDeviceToDevice, p.stream),
                 "align native decode packet");
-        p.decompress_plane(plane, desc.payload_len, desc.error_bound, p.original_plane(plane));
+        p.decompress_plane(plane, desc.payload_len, desc.error_bound, destination[plane]);
       }
       offset += desc.payload_len;
     }
-    hipLaunchKernelGGL(join_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
-                       p.original_plane(0), p.original_plane(1), p.n, output);
-    checked(hipGetLastError(), "join component planes");
+    if (p.workspace_layout == WorkspaceLayout::kAoS) {
+      hipLaunchKernelGGL(join_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                         destination[0], destination[1], p.n, output.aos);
+      checked(hipGetLastError(), "join component planes");
+    }
   }
   checked(hipStreamSynchronize(p.stream), "finish planar decode");
 }

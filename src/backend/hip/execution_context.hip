@@ -2,8 +2,8 @@
 //
 // 资源:设备置位 + 单 Stream + 工作集缓冲(计划最大位宽一次分配)
 // + 有界双缓冲 pinned staging(H2D/D2H 各 2 槽,事件保护复用)。
-// Raw 编解码为恒等实现(载荷即工作集字节,零额外设备操作与缓冲);
-// 有损块经 PlanarCodec 双流编码、真解码验收,按块元数据分派。
+// Raw 载荷保持 AoS 字节序;SoA 工作态仅在上传/持久化边界转换。
+// 有损块经 PlanarCodec 分平面编码、真解码验收,按块元数据分派。
 //
 // 设备预算 = 工作集 + 编码 IO 设备缓冲 + Codec 设备临时;
 // 私有分配先计入全局占用准入;同时核对实际空闲与保留余量。
@@ -25,6 +25,8 @@
 
 #include "backend/execution_context.hpp"
 #include "backend/hip/executor.hpp"
+#include "backend/hip/complex_view.hpp"
+#include "backend/workspace_layout.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "memory/device_allocator.hpp"
@@ -49,13 +51,15 @@ void hip_check(hipError_t err, const char* what) {
 }
 
 // 整工作集一致标量乘(组间相对相位;D4 条件模板使用)。
-__global__ void scale_working_set_kernel(float2* amps, std::uint64_t dim, float2 f) {
+template <WorkspaceLayout Layout>
+__global__ void scale_working_set_kernel(backend::hip::ComplexView amps, std::uint64_t dim, float2 f) {
   const std::uint64_t stride =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint32_t>(blockDim.x);
   for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < dim; i += stride) {
-    const float2 v = amps[i];
-    amps[i] = make_float2(v.x * f.x - v.y * f.y, v.x * f.y + v.y * f.x);
+    const float2 v = backend::hip::load<Layout>(amps, i);
+    backend::hip::store<Layout>(amps, i,
+        make_float2(v.x * f.x - v.y * f.y, v.x * f.y + v.y * f.x));
   }
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
 }
@@ -206,7 +210,8 @@ class PinnedStaging {
 
 class HipExecutionContext : public ExecutionContext {
  public:
-  HipExecutionContext(const Options& options, const ExecutionPlan& plan) : options_(options) {
+  HipExecutionContext(const Options& options, const ExecutionPlan& plan)
+      : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();
     layout_b_ = plan.layout.block_qubits;
     if (layout_b_ >= 29) {
@@ -246,7 +251,7 @@ class HipExecutionContext : public ExecutionContext {
       const bool lossy = compression::is_lossy_codec(options_.codec) && !interleaved;
       const auto packet_layout = quality_packet_layout();
       const std::uint64_t codec_estimate = lossy
-          ? backend::hip::PlanarCodec::estimate_device_bytes(options_.codec, block_amplitudes_, packet_layout) : 0;
+          ? backend::hip::PlanarCodec::estimate_device_bytes(options_.codec, block_amplitudes_, packet_layout, workspace_layout_) : 0;
       const std::uint64_t io_estimate = lossy ? raw_block_bytes_ : 0;
       const std::uint64_t device_estimate = checked_sum(checked_sum(ws_bytes_, io_estimate), codec_estimate);
       const std::uint64_t host_estimate = checked_sum(raw_block_bytes_ * 4,
@@ -262,7 +267,7 @@ class HipExecutionContext : public ExecutionContext {
         hip_check(hipMalloc(&encoded_io_, io_estimate), "hipMalloc(encoded input)");
         encoded_capacity_ = io_estimate;
         planar_codec_ = std::make_unique<backend::hip::PlanarCodec>(
-            options_.codec, block_amplitudes_, stream_, packet_layout);
+            options_.codec, block_amplitudes_, stream_, packet_layout, workspace_layout_);
         planar_codec_name_ = options_.codec;
         planar_codec_layout_ = packet_layout;
         verify_codec_allocation(codec_estimate, native_host_estimate(options_.codec, packet_layout));
@@ -296,12 +301,16 @@ class HipExecutionContext : public ExecutionContext {
     compression::validate_host_block_payload(meta, payload, len);
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
-    void* destination = slot_ptr(rank);
+    void* destination = workspace_layout_ == WorkspaceLayout::kSoA ? encoded_io_ : slot_ptr(rank);
     if (meta.codec != compression::kCodecRaw) {
       ensure_payload_codec(meta);
       destination = encoded_io_;
     }
     staging_->upload_async(payload, len, destination);
+    if (workspace_layout_ == WorkspaceLayout::kSoA && meta.codec == compression::kCodecRaw) {
+      // Device Raw queries intentionally upload then read without decode_block.
+      planar_codec_->decode(meta, encoded_io_, slot_view(rank));
+    }
     if constexpr (kProfiling) {
       stats_.bytes_h2d += len;
       host_submit_ms_ += submit_span_ms(t0);
@@ -317,13 +326,16 @@ class HipExecutionContext : public ExecutionContext {
     if (payload == nullptr) throw std::invalid_argument("compqsim: null device block payload");
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
-    void* destination = slot_ptr(rank);
+    void* destination = workspace_layout_ == WorkspaceLayout::kSoA ? encoded_io_ : slot_ptr(rank);
     if (meta.codec != compression::kCodecRaw) {
       ensure_payload_codec(meta);
       destination = encoded_io_;
     }
     hip_check(hipMemcpyAsync(destination, payload, len, hipMemcpyDeviceToDevice, stream_),
               "hipMemcpyAsync(D2D upload)");
+    if (workspace_layout_ == WorkspaceLayout::kSoA && meta.codec == compression::kCodecRaw) {
+      planar_codec_->decode(meta, encoded_io_, slot_view(rank));
+    }
     if constexpr (kProfiling) {
       stats_.bytes_h2d += len;
       host_submit_ms_ += submit_span_ms(t0);
@@ -339,11 +351,19 @@ class HipExecutionContext : public ExecutionContext {
 
   void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) override {
     validate_meta(meta);
-    void* output = slot_ptr(rank);
+    const auto output = slot_view(rank);
     if (meta.codec == compression::kCodecRaw) return;
     ensure_device_window();
     if (meta.codec == compression::kCodecZero) {
-      hip_check(hipMemsetAsync(output, 0, raw_block_bytes_, stream_), "hipMemsetAsync(zero block)");
+      if (workspace_layout_ == WorkspaceLayout::kSoA) {
+        // Keep the original asynchronous Zero decode contract.
+        hip_check(hipMemsetAsync(output.real, 0, block_amplitudes_ * sizeof(float), stream_),
+                  "clear zero real plane");
+        hip_check(hipMemsetAsync(output.imaginary, 0, block_amplitudes_ * sizeof(float), stream_),
+                  "clear zero imaginary plane");
+      } else {
+        hip_check(hipMemsetAsync(output.aos, 0, raw_block_bytes_, stream_), "hipMemsetAsync(zero block)");
+      }
       return;
     }
     ensure_payload_codec(meta);
@@ -352,12 +372,12 @@ class HipExecutionContext : public ExecutionContext {
 #if COMPQSIM_HIPSZ
       const auto& params = std::get<compression::HipSZParams>(meta.params);
       // Original f32 decoder leaves rate-zero lanes untouched.
-      hip_check(hipMemsetAsync(output, 0, raw_block_bytes_, stream_), "clear interleaved decode");
-      backend::hip::hipsz_decompress(output, static_cast<const unsigned char*>(encoded_io_),
+      hip_check(hipMemsetAsync(output.aos, 0, raw_block_bytes_, stream_), "clear interleaved decode");
+      backend::hip::hipsz_decompress(output.aos, static_cast<const unsigned char*>(encoded_io_),
           2 * block_amplitudes_, meta.payload_len, params.error_bound, stream_, *interleaved_scratch_);
 #endif
     } else {
-      planar_codec_->decode(meta, encoded_io_, static_cast<float2*>(output));
+      planar_codec_->decode(meta, encoded_io_, output);
     }
     stats_.codec_decode_ms += milliseconds_since(start);
     report_ledger();
@@ -368,8 +388,8 @@ class HipExecutionContext : public ExecutionContext {
     if (ws_qubits > ws_qubits_) throw std::invalid_argument("compqsim: gate workspace exceeds capacity");
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
-    backend::hip::apply_gates(static_cast<float2*>(workspace_), std::uint64_t{1} << ws_qubits,
-                              gates, count, stream_);
+    backend::hip::apply_gates(workspace_view(), std::uint64_t{1} << ws_qubits,
+                              gates, count, stream_, workspace_layout_);
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
   }
 
@@ -378,9 +398,15 @@ class HipExecutionContext : public ExecutionContext {
     ensure_device_window();
     const float2 f = make_float2(static_cast<float>(factor.real()), static_cast<float>(factor.imag()));
     const std::uint64_t blocks = std::max<std::uint64_t>(1, ws_valid_amplitudes_ / (2 * kStagingThreads));
-    hipLaunchKernelGGL(scale_working_set_kernel, dim3(static_cast<unsigned>(blocks)),
-                       dim3(kStagingThreads), 0, stream_, static_cast<float2*>(workspace_),
-                       ws_valid_amplitudes_, f);
+    if (workspace_layout_ == WorkspaceLayout::kSoA) {
+      hipLaunchKernelGGL((scale_working_set_kernel<WorkspaceLayout::kSoA>),
+                         dim3(static_cast<unsigned>(blocks)), dim3(kStagingThreads), 0,
+                         stream_, workspace_view(), ws_valid_amplitudes_, f);
+    } else {
+      hipLaunchKernelGGL((scale_working_set_kernel<WorkspaceLayout::kAoS>),
+                         dim3(static_cast<unsigned>(blocks)), dim3(kStagingThreads), 0,
+                         stream_, workspace_view(), ws_valid_amplitudes_, f);
+    }
     hip_check(hipGetLastError(), "scale kernel launch");
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
   }
@@ -439,9 +465,16 @@ class HipExecutionContext : public ExecutionContext {
     state.block_qubits = block_qubits;
     state.requested = requested;
     state.token = issue_result_token();
-    const float2* input = static_cast<const float2*>(slot_ptr(rank));
+    const auto input = backend::hip::as_const(slot_view(rank));
     const bool raw_request = std::holds_alternative<compression::RawParams>(requested);
     if (raw_request && !collect_quality_) {
+      if (workspace_layout_ == WorkspaceLayout::kSoA) {
+        // Borrow codec output storage; the token protects it until persist queues
+        // its final source read. Query packing uses the separate input buffer.
+        if (!planar_codec_ || planar_codec_layout_ != compression::PayloadLayout::kPlanar)
+          ensure_planar_codec(compression::kCodecRaw, compression::PayloadLayout::kPlanar);
+        planar_source_ = planar_codec_->pack_raw(input, block_amplitudes_);
+      }
       state.phase = AsyncEncode::Phase::kRawReady;
       if constexpr (kProfiling) {
         ++stats_.encode_calls_raw;
@@ -474,7 +507,7 @@ class HipExecutionContext : public ExecutionContext {
 #if COMPQSIM_HIPSZ
       state.requested = compression::HipSZParams{0, bound, 0};
       interleaved_started_ = std::chrono::steady_clock::now();
-      interleaved_scanner_->scan_async(input, block_amplitudes_, stream_);
+      interleaved_scanner_->scan_async(input.aos, block_amplitudes_, stream_);
       state.phase = AsyncEncode::Phase::kGuardPending;
       if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
       return state;
@@ -606,7 +639,7 @@ class HipExecutionContext : public ExecutionContext {
       out.length = raw_block_bytes_;
       out.ws_rank = state.ws_rank;
       out.token = state.token;
-      out.from_encoded_io = false;
+      out.from_encoded_io = workspace_layout_ == WorkspaceLayout::kSoA;
       out.from_zero_template = false;
       return true;
     }
@@ -669,7 +702,23 @@ class HipExecutionContext : public ExecutionContext {
     if (bytes == 0) return;
     if (output == nullptr) throw std::invalid_argument("compqsim: null workspace read output");
     [[maybe_unused]] const auto t0 = profile_now();
-    staging_->download_async(output, bytes, workspace_);
+    if (workspace_layout_ == WorkspaceLayout::kSoA) {
+      // Preserve the external AoS byte prefix, including a partial final
+      // amplitude, without allocating an AoS mirror of the whole workspace.
+      std::uint64_t offset = 0;
+      while (offset < bytes) {
+        const auto length = std::min(raw_block_bytes_, bytes - offset);
+        const auto amplitudes = (length + sizeof(float2) - 1) / sizeof(float2);
+        const auto input = backend::hip::as_const(backend::hip::offset_view(
+            workspace_view(), offset / sizeof(float2)));
+        backend::hip::pack_interleaved(input, workspace_layout_, amplitudes,
+            static_cast<float2*>(encoded_io_), stream_);
+        staging_->download_async(output + offset, length, encoded_io_);
+        offset += length;
+      }
+    } else {
+      staging_->download_async(output, bytes, workspace_);
+    }
     if constexpr (kProfiling) {
       stats_.bytes_d2h += bytes;
       host_submit_ms_ += submit_span_ms(t0);
@@ -843,7 +892,7 @@ class HipExecutionContext : public ExecutionContext {
     planar_codec_.reset();
     planar_codec_name_.clear();
     report_ledger();
-    const std::uint64_t estimate = backend::hip::PlanarCodec::estimate_device_bytes(codec, block_amplitudes_, layout);
+    const std::uint64_t estimate = backend::hip::PlanarCodec::estimate_device_bytes(codec, block_amplitudes_, layout, workspace_layout_);
     const std::uint64_t input_growth = codec != compression::kCodecRaw && encoded_capacity_ == 0
                                         ? raw_block_bytes_ : 0;
     const std::uint64_t host_estimate = native_host_estimate(codec, layout);
@@ -858,7 +907,7 @@ class HipExecutionContext : public ExecutionContext {
         hip_check(hipMalloc(&encoded_io_, input_growth), "hipMalloc(encoded input)");
         encoded_capacity_ = input_growth;
       }
-      planar_codec_ = std::make_unique<backend::hip::PlanarCodec>(codec, block_amplitudes_, stream_, layout);
+      planar_codec_ = std::make_unique<backend::hip::PlanarCodec>(codec, block_amplitudes_, stream_, layout, workspace_layout_);
       planar_codec_name_ = codec;
       planar_codec_layout_ = layout;
       verify_codec_allocation(estimate, host_estimate);
@@ -885,7 +934,7 @@ class HipExecutionContext : public ExecutionContext {
 
   void validate_upload(std::uint64_t rank, const compression::BlockMeta& meta, std::uint64_t len) const {
     validate_meta(meta);
-    static_cast<void>(slot_ptr(rank));
+    validate_slot(rank);
     if (len != meta.payload_len) throw std::invalid_argument("compqsim: upload payload length mismatch");
   }
 
@@ -947,11 +996,29 @@ class HipExecutionContext : public ExecutionContext {
     manager.note_external_host_usage(ledger_key_, host_bytes());
   }
 
-  void* slot_ptr(std::uint64_t rank) const {
+  void validate_slot(std::uint64_t rank) const {
     if (rank >= ws_amplitudes_ / block_amplitudes_) {
       throw std::invalid_argument("compqsim: workspace slot rank is out of range");
     }
-    return static_cast<std::byte*>(workspace_) + rank * raw_block_bytes_;
+  }
+
+  backend::hip::ComplexView workspace_view() const {
+    if (workspace_layout_ == WorkspaceLayout::kAoS)
+      return {static_cast<float2*>(workspace_), nullptr, nullptr};
+    auto* real = static_cast<float*>(workspace_);
+    // The plane stride is allocated capacity, never the stage's valid extent.
+    return {nullptr, real, real + ws_amplitudes_};
+  }
+
+  backend::hip::ComplexView slot_view(std::uint64_t rank) const {
+    validate_slot(rank);
+    return backend::hip::offset_view(workspace_view(), rank * block_amplitudes_);
+  }
+
+  void* slot_ptr(std::uint64_t rank) const {
+    if (workspace_layout_ != WorkspaceLayout::kAoS)
+      throw std::logic_error("compqsim: contiguous slot pointer requested for SoA workspace");
+    return slot_view(rank).aos;
   }
 
   void ensure_device_window() {
@@ -994,6 +1061,7 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   Options options_;
+  WorkspaceLayout workspace_layout_ = WorkspaceLayout::kAoS;
   RunStats stats_;
   std::uint32_t layout_b_ = 0;
   std::uint32_t ws_qubits_ = 0;

@@ -70,7 +70,7 @@ class ExecutionContext {
   // 工作集设备句柄(不透明非空,仅用于指针非空类校验)。
   virtual const void* workspace_handle() const = 0;
 
-  // 上传一个块的编码载荷到工作集槽位 rank(Raw:直达槽位,即恒等解码)。
+  // 上传一个块的编码载荷到工作集槽位 rank(Raw:上传时完成工作态布局适配)。
   virtual void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
                             const std::byte* payload, std::uint64_t len) = 0;
   // 设备驻留载荷的上传(D2D;同 upload_block 语义,来源为 MemoryManager
@@ -88,7 +88,7 @@ class ExecutionContext {
   // 有效范围内的一致标量乘(组间相对相位用;D4 条件模板使用)。
   virtual void scale_working_set(std::complex<double> factor) = 0;
   // 设备编码:工作集槽位 rank → 临时编码输出,返回显式编码结果。
-  // Raw:恒等(载荷即工作集字节);hipSZ:守护+压缩,越支持域或大于
+  // Raw:保持原 AoS 载荷字节序;hipSZ:守护+压缩,越支持域或大于
   // raw 字节时落 Raw 回退并如实写回 meta(D3)。同步语义(查询/初始化
   // 等安全点路径)= begin_encode + advance_encode 至就绪。
   virtual EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits,

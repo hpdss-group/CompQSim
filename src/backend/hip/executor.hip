@@ -1,6 +1,6 @@
 // HIP 稠密门执行：Host 分派 + kernel 同文件（体量显著增长后再议拆分）。
 //
-// 布局契约：设备缓冲为 8 字节 float2（re=x, im=y），采用 FP32 AoS。
+// 布局契约：工作态可为 FP32 AoS 或实/虚两平面 SoA；寄存器仍用 float2。
 // 公共查询与独立参考保留 complex<double>，交接时显式转换。
 // kernel 的系数与局部算术均为 float，不使用 std::complex。
 //
@@ -117,8 +117,8 @@ struct RZOp {
 
 // ---- 遍历骨架：grid-stride 连续遍历 + 条件判断（命中线程计算） ----
 
-template <typename Op>
-__global__ void pair_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask, Op op) {
+template <WorkspaceLayout Layout, typename Op>
+__global__ void pair_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t mask, Op op) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -126,14 +126,23 @@ __global__ void pair_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask,
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & mask) == 0) {  // 每对 (i, i|mask) 只在目标位=0 的线程处理一次
-      op(amps[i], amps[i | mask]);
+      if constexpr (Layout == WorkspaceLayout::kAoS) {
+        op(amps.aos[i], amps.aos[i | mask]);
+      } else {
+        float2 a = load<Layout>(amps, i);
+        float2 b = load<Layout>(amps, i | mask);
+        op(a, b);
+        store<Layout>(amps, i, a);
+        store<Layout>(amps, i | mask, b);
+      }
     }
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type，显式 return 消除
 }
 
 // 相位族（Z/S/SDG/T/TDG/P）稀疏条件版：目标位=1 时乘因子。
-__global__ void phase_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask,
+template <WorkspaceLayout Layout>
+__global__ void phase_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t mask,
                              float2 factor) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -142,7 +151,7 @@ __global__ void phase_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & mask) != 0) {
-      amps[i] = dmul(factor, amps[i]);
+      store<Layout>(amps, i, dmul(factor, load<Layout>(amps, i)));
     }
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
@@ -150,7 +159,8 @@ __global__ void phase_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask
 
 // 相位族 select 版（目标位 q0==0 专用）：连续无条件写回，按位选择因子；
 // 未命中振幅逐位不变（乘 (1,0) 的恒等映射按位精确）。
-__global__ void phase_select_kernel(float2* amps, std::uint64_t dim, std::uint64_t mask,
+template <WorkspaceLayout Layout>
+__global__ void phase_select_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t mask,
                                     float2 factor) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -161,13 +171,15 @@ __global__ void phase_select_kernel(float2* amps, std::uint64_t dim, std::uint64
     const bool hit = (i & mask) != 0;
     const float fx = hit ? factor.x : 1.0f;
     const float fy = hit ? factor.y : 0.0f;
-    amps[i] = make_float2(fx * amps[i].x - fy * amps[i].y, fx * amps[i].y + fy * amps[i].x);
+    const float2 value = load<Layout>(amps, i);
+    store<Layout>(amps, i, make_float2(fx * value.x - fy * value.y, fx * value.y + fy * value.x));
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
 // CX：控制位=1 且目标位=0 的线程交换 (i, i|t_mask)。
-__global__ void cx_kernel(float2* amps, std::uint64_t dim, std::uint64_t c_mask,
+template <WorkspaceLayout Layout>
+__global__ void cx_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t c_mask,
                           std::uint64_t t_mask) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -176,16 +188,17 @@ __global__ void cx_kernel(float2* amps, std::uint64_t dim, std::uint64_t c_mask,
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & c_mask) != 0 && (i & t_mask) == 0) {
-      const float2 t = amps[i];
-      amps[i] = amps[i | t_mask];
-      amps[i | t_mask] = t;
+      const float2 t = load<Layout>(amps, i);
+      store<Layout>(amps, i, load<Layout>(amps, i | t_mask));
+      store<Layout>(amps, i | t_mask, t);
     }
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
 // CZ 稀疏条件版：两位均=1 时取负。
-__global__ void cz_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0, std::uint64_t m1) {
+template <WorkspaceLayout Layout>
+__global__ void cz_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t m0, std::uint64_t m1) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
@@ -193,14 +206,16 @@ __global__ void cz_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0, std
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & m0) != 0 && (i & m1) != 0) {
-      amps[i] = make_float2(-amps[i].x, -amps[i].y);
+      const float2 value = load<Layout>(amps, i);
+      store<Layout>(amps, i, make_float2(-value.x, -value.y));
     }
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
 // CZ select 版（{0,1}/{0,2} 类低掩码组合专用）：连续无条件写回。
-__global__ void cz_select_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0,
+template <WorkspaceLayout Layout>
+__global__ void cz_select_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t m0,
                                  std::uint64_t m1) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -209,13 +224,15 @@ __global__ void cz_select_kernel(float2* amps, std::uint64_t dim, std::uint64_t 
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     const bool hit = (i & m0) != 0 && (i & m1) != 0;
-    amps[i] = hit ? make_float2(-amps[i].x, -amps[i].y) : amps[i];
+    const float2 value = load<Layout>(amps, i);
+    store<Layout>(amps, i, hit ? make_float2(-value.x, -value.y) : value);
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
 // SWAP：两作用位相异的线程交换 (i, i^(m0|m1))；第一版真实交换数据。
-__global__ void swap_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0,
+template <WorkspaceLayout Layout>
+__global__ void swap_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t m0,
                             std::uint64_t m1) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
@@ -225,9 +242,9 @@ __global__ void swap_kernel(float2* amps, std::uint64_t dim, std::uint64_t m0,
   const std::uint64_t flip = m0 | m1;
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & m0) != 0 && (i & m1) == 0) {
-      const float2 t = amps[i];
-      amps[i] = amps[i ^ flip];
-      amps[i ^ flip] = t;
+      const float2 t = load<Layout>(amps, i);
+      store<Layout>(amps, i, load<Layout>(amps, i ^ flip));
+      store<Layout>(amps, i ^ flip, t);
     }
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
@@ -254,22 +271,23 @@ constexpr unsigned kLxMaxPartnerBit = 8;    // 2^8 = 256 < kLxSpanAmps
 
 // CX(控制=0, 目标=t≥1)：奇成员 (i0+1) 与 (i0+1)^t_mask 交换；偶成员照抄。
 // 全部 lane 满写（控制位=0 时每个 sector 恰有一个奇成员参与，无旁观 sector）。
-__global__ void cx_lx_kernel(float2* amps, std::uint64_t dim, std::uint64_t t_mask) {
+template <WorkspaceLayout Layout>
+__global__ void cx_lx_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t t_mask) {
   __shared__ float2 buf[kLxSpanAmps];
   const std::uint64_t base = static_cast<std::uint64_t>(blockIdx.x) * kLxSpanAmps;
   const unsigned l = threadIdx.x;  // lane ↔ sector base+2l..+1
   const std::uint64_t i0 = base + 2 * l;
   const bool ok = i0 + 1 < dim;  // 尾块守卫（dim < span 或非整块时部分 lane 空转）
   if (ok) {
-    buf[2 * l] = amps[i0];
-    buf[2 * l + 1] = amps[i0 + 1];
+    buf[2 * l] = load<Layout>(amps, i0);
+    buf[2 * l + 1] = load<Layout>(amps, i0 + 1);
   }
   __syncthreads();  // 无条件抵达：不放进 ok 分支（发散 barrier 未定义）
   if (ok) {
     // 自值从 LDS 回读而非跨 barrier 保活寄存器：实测编译器会对跨 barrier 的
     // 存活值改用重复全局加载（多出第三次 global_load）。
-    amps[i0] = buf[2 * l];
-    amps[i0 + 1] = buf[((i0 + 1) ^ t_mask) - base];
+    store<Layout>(amps, i0, buf[2 * l]);
+    store<Layout>(amps, i0 + 1, buf[((i0 + 1) ^ t_mask) - base]);
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
@@ -277,7 +295,8 @@ __global__ void cx_lx_kernel(float2* amps, std::uint64_t dim, std::uint64_t t_ma
 // SWAP(0, j≥1)：偶成员 (0,j=1) 与 (i0)^(1|j_mask) 交换、奇成员 (1,j=0) 与
 // (i0+1)^(1|j_mask) 交换；同 sector 两槽条件互补（bit j 相同、bit0 相反），
 // 分支 store 无数据选择。全部 lane 满写。
-__global__ void swap_lx_kernel(float2* amps, std::uint64_t dim, std::uint64_t j_mask) {
+template <WorkspaceLayout Layout>
+__global__ void swap_lx_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t j_mask) {
   __shared__ float2 buf[kLxSpanAmps];
   const std::uint64_t base = static_cast<std::uint64_t>(blockIdx.x) * kLxSpanAmps;
   const unsigned l = threadIdx.x;
@@ -285,17 +304,17 @@ __global__ void swap_lx_kernel(float2* amps, std::uint64_t dim, std::uint64_t j_
   const std::uint64_t flip = 1 | j_mask;
   const bool ok = i0 + 1 < dim;
   if (ok) {
-    buf[2 * l] = amps[i0];
-    buf[2 * l + 1] = amps[i0 + 1];
+    buf[2 * l] = load<Layout>(amps, i0);
+    buf[2 * l + 1] = load<Layout>(amps, i0 + 1);
   }
   __syncthreads();
   if (ok) {
     if (i0 & j_mask) {
-      amps[i0] = buf[(i0 ^ flip) - base];
-      amps[i0 + 1] = buf[2 * l + 1];
+      store<Layout>(amps, i0, buf[(i0 ^ flip) - base]);
+      store<Layout>(amps, i0 + 1, buf[2 * l + 1]);
     } else {
-      amps[i0] = buf[2 * l];
-      amps[i0 + 1] = buf[((i0 + 1) ^ flip) - base];
+      store<Layout>(amps, i0, buf[2 * l]);
+      store<Layout>(amps, i0 + 1, buf[((i0 + 1) ^ flip) - base]);
     }
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
@@ -316,24 +335,25 @@ void check_launch(hipError_t err, const char* what) {
   }
 }
 
-template <typename Op>
-void launch_pair(float2* amps, std::size_t dim, const PreparedGate& g, Op op, const char* what,
+template <WorkspaceLayout Layout, typename Op>
+void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op, const char* what,
                  hipStream_t stream) {
-  pair_kernel<Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
+  pair_kernel<Layout, Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
                                                                              op);
   check_launch(hipGetLastError(), what);
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
 }
 
-void launch_phase(float2* amps, std::size_t dim, const PreparedGate& g, hipStream_t stream) {
+template <WorkspaceLayout Layout>
+void launch_phase(ComplexView amps, std::size_t dim, const PreparedGate& g, hipStream_t stream) {
   const float2 factor =
       make_float2(compqsim::coeff_phase_re(g), compqsim::coeff_phase_im(g));
   if (g.q0 == 0) {
-    phase_select_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
+    phase_select_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
         amps, dim, g.mask0, factor);
     check_launch(hipGetLastError(), "phase-select kernel launch");
   } else {
-    phase_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
+    phase_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
         amps, dim, g.mask0, factor);
     check_launch(hipGetLastError(), "phase kernel launch");
   }
@@ -344,24 +364,25 @@ unsigned int lx_blocks(std::uint64_t dim) {
   return static_cast<unsigned int>((dim + kLxSpanAmps - 1) / kLxSpanAmps);
 }
 
-void launch_two_bit(float2* amps, std::size_t dim, const PreparedGate& g, hipStream_t stream) {
+template <WorkspaceLayout Layout>
+void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hipStream_t stream) {
   if (g.type == GateType::CX) {
     if (g.q0 == 0 && g.q1 <= kLxMaxPartnerBit) {
       // 控制位=0：奇 16B 槽病理（~3.2×），LDS 交换恢复满速档（实验 C2）。
-      cx_lx_kernel<<<dim3(lx_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask1);
+      cx_lx_kernel<Layout><<<dim3(lx_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask1);
       check_launch(hipGetLastError(), "CX-lx kernel launch");
     } else {
-      cx_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
+      cx_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
                                                                           g.mask1);
       check_launch(hipGetLastError(), "CX kernel launch");
     }
   } else if (g.type == GateType::CZ) {
     if ((g.mask0 | g.mask1) <= 5) {  // {0,1}/{0,2} 类：奇 16B 槽错对齐，select 快 1.4–1.6×
-      cz_select_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
+      cz_select_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, g.mask0, g.mask1);
       check_launch(hipGetLastError(), "CZ-select kernel launch");
     } else {
-      cz_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
+      cz_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
                                                                            g.mask1);
       check_launch(hipGetLastError(), "CZ kernel launch");
     }
@@ -369,11 +390,11 @@ void launch_two_bit(float2* amps, std::size_t dim, const PreparedGate& g, hipStr
     const unsigned other = g.q0 == 0 ? g.q1 : g.q0;  // 非零操作数（SWAP 无控制/目标之分）
     if ((g.q0 == 0 || g.q1 == 0) && other <= kLxMaxPartnerBit) {
       // 含 bit0 操作数：奇 16B 槽病理（~3.2×），LDS 交换恢复满速档（实验 C2）。
-      swap_lx_kernel<<<dim3(lx_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
+      swap_lx_kernel<Layout><<<dim3(lx_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, g.q0 == 0 ? g.mask1 : g.mask0);
       check_launch(hipGetLastError(), "SWAP-lx kernel launch");
     } else {
-      swap_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
+      swap_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
                                                                            g.mask1);
       check_launch(hipGetLastError(), "SWAP kernel launch");
     }
@@ -381,11 +402,9 @@ void launch_two_bit(float2* amps, std::size_t dim, const PreparedGate& g, hipStr
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
 }
 
-}  // namespace
-
-void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
-                 hipStream_t stream) {
-  check_apply_args(amps, dim, gates, count);
+template <WorkspaceLayout Layout>
+void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
+                      hipStream_t stream) {
   if (count == 0) {
     return;
   }
@@ -393,7 +412,7 @@ void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates, std::
     const PreparedGate& g = gates[i];
     switch (g.type) {
       case GateType::U3:
-        launch_pair(amps, dim, g,
+        launch_pair<Layout>(amps, dim, g,
                     U3Op{make_float2(compqsim::coeff_matrix_re(g, 0, 0),
                                       compqsim::coeff_matrix_im(g, 0, 0)),
                          make_float2(compqsim::coeff_matrix_re(g, 0, 1),
@@ -405,26 +424,26 @@ void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates, std::
                     "U3 kernel launch", stream);
         break;
       case GateType::H:
-        launch_pair(amps, dim, g, HOp{compqsim::coeff_half_c(g)}, "H kernel launch", stream);
+        launch_pair<Layout>(amps, dim, g, HOp{compqsim::coeff_half_c(g)}, "H kernel launch", stream);
         break;
       case GateType::RX:
-        launch_pair(amps, dim, g,
+        launch_pair<Layout>(amps, dim, g,
                     RXOp{compqsim::coeff_half_c(g), compqsim::coeff_half_s(g)},
                     "RX kernel launch", stream);
         break;
       case GateType::RY:
-        launch_pair(amps, dim, g,
+        launch_pair<Layout>(amps, dim, g,
                     RYOp{compqsim::coeff_half_c(g), compqsim::coeff_half_s(g)},
                     "RY kernel launch", stream);
         break;
       case GateType::X:
-        launch_pair(amps, dim, g, XOp{}, "X kernel launch", stream);
+        launch_pair<Layout>(amps, dim, g, XOp{}, "X kernel launch", stream);
         break;
       case GateType::Y:
-        launch_pair(amps, dim, g, YOp{}, "Y kernel launch", stream);
+        launch_pair<Layout>(amps, dim, g, YOp{}, "Y kernel launch", stream);
         break;
       case GateType::RZ:
-        launch_pair(amps, dim, g,
+        launch_pair<Layout>(amps, dim, g,
                     RZOp{make_float2(compqsim::coeff_phase_lo_re(g),
                                       compqsim::coeff_phase_lo_im(g)),
                          make_float2(compqsim::coeff_phase_hi_re(g),
@@ -437,17 +456,41 @@ void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates, std::
       case GateType::T:
       case GateType::TDG:
       case GateType::P:
-        launch_phase(amps, dim, g, stream);
+        launch_phase<Layout>(amps, dim, g, stream);
         break;
       case GateType::CX:
       case GateType::CZ:
       case GateType::SWAP:
-        launch_two_bit(amps, dim, g, stream);
+        launch_two_bit<Layout>(amps, dim, g, stream);
         break;
       case GateType::I:
         break;  // check_apply_args 已拒绝含 I 的序列，此处不可达
     }
   }
+}
+
+}  // namespace
+
+void apply_gates(ComplexView amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
+                 hipStream_t stream, WorkspaceLayout layout) {
+  if (layout != WorkspaceLayout::kAoS && layout != WorkspaceLayout::kSoA)
+    throw std::invalid_argument("compqsim: unknown gate workspace layout");
+  check_apply_args(layout == WorkspaceLayout::kAoS ? static_cast<const void*>(amps.aos)
+                                                : static_cast<const void*>(amps.real),
+                   dim, gates, count);
+  if (layout == WorkspaceLayout::kSoA && (!amps.imaginary || amps.real == amps.imaginary))
+    throw std::invalid_argument("compqsim: SoA gates require distinct real and imaginary planes");
+  if (layout == WorkspaceLayout::kAoS)
+    apply_gates_impl<WorkspaceLayout::kAoS>(amps, dim, gates, count, stream);
+  else
+    apply_gates_impl<WorkspaceLayout::kSoA>(amps, dim, gates, count, stream);
+  return;
+}
+
+void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
+                 hipStream_t stream) {
+  apply_gates({amps, nullptr, nullptr}, dim, gates, count, stream, WorkspaceLayout::kAoS);
+  return;
 }
 
 }  // namespace compqsim::backend::hip

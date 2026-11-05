@@ -64,6 +64,7 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "backend/workspace_layout.hpp"
 #include "communication/mpi_session.hpp"
 #include "compqsim/circuit.hpp"
 #include "compqsim/circuit_validation.hpp"
@@ -1490,6 +1491,14 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
         ? "rss_empirical" : "triangle");
     f.str("fidelity_proposal", ctx.args.fidelity_proposal == compqsim::FidelityProposal::kAbsolute ? "abs" : "rms");
     f.str("fidelity_layout", fidelity_interleaved ? "interleaved" : "planar");
+    compqsim::Options storage_options;
+    storage_options.codec = ctx.args.codec;
+    storage_options.error_control = ctx.args.error_control;
+    storage_options.fidelity_proposal = ctx.args.fidelity_proposal;
+    storage_options.fidelity_predictor = ctx.args.fidelity_predictor;
+    storage_options.fidelity_layout = ctx.args.fidelity_layout;
+    f.str("workspace_layout", compqsim::workspace_layout_name(
+        compqsim::workspace_layout_for_options(storage_options)));
     f.str("fidelity_predictor",
           ctx.args.fidelity_predictor == compqsim::FidelityPredictor::kCalibrated ? "calibrated" :
           "baseline");

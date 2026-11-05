@@ -1,5 +1,6 @@
-// FP32 AoS <-> component packets or one interleaved native stream.
-// All operations complete on return, including the measured round trip.
+// FP32 complex working views <-> component packets or an interleaved stream.
+// encode/decode complete on return, including the measured round trip.
+// Explicit packing helpers only enqueue work on the supplied stream.
 #pragma once
 
 #include <array>
@@ -11,6 +12,7 @@
 #include <hip/hip_runtime.h>
 #include <compqsim/result.hpp>
 
+#include "backend/hip/complex_view.hpp"
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
 
@@ -36,19 +38,25 @@ struct PlanarEncodeStats {
 struct PlanarEncodeResult {
   compression::BlockMeta meta;
   // Borrowed until the next encode/decode or destruction. Raw fallback points
-  // at input, whose lifetime remains the caller's responsibility; zero is null.
+  // at AoS input or codec-owned packed SoA scratch; zero is null.
   const void* device_payload = nullptr;
   compression::BlockQuality quality;
   PlanarEncodeStats stats;
 };
+
+// Queue a bounded AoS readback packing to caller-owned scratch on stream.
+void pack_interleaved(ConstComplexView input, WorkspaceLayout layout, std::size_t count,
+                      float2* output, hipStream_t stream);
 
 class PlanarCodec {
  public:
   // codec: raw / pfpl / pfpl_raw / pfpl_xor / pcodec / hipsz. A context is bound to
   // the current device and fixed N. Serialize use of each instance; native
   // PFPL calls across all instances use a shared mutex for their device.
+  // AoS packets can decode to a SoA view; encoding that combination is disabled.
   PlanarCodec(const std::string& codec, std::size_t amplitude_count, hipStream_t stream,
-              compression::PayloadLayout layout = compression::PayloadLayout::kPlanar);
+              compression::PayloadLayout layout = compression::PayloadLayout::kPlanar,
+              WorkspaceLayout workspace_layout = WorkspaceLayout::kAoS);
   ~PlanarCodec();
   PlanarCodec(const PlanarCodec&) = delete;
   PlanarCodec& operator=(const PlanarCodec&) = delete;
@@ -58,20 +66,27 @@ class PlanarCodec {
   static std::uint64_t estimate_device_bytes(const std::string& codec,
                                             std::size_t amplitude_count,
                                             compression::PayloadLayout layout =
-                                                compression::PayloadLayout::kPlanar);
+                                                compression::PayloadLayout::kPlanar,
+                                            WorkspaceLayout workspace_layout = WorkspaceLayout::kAoS);
   std::uint64_t workspace_bytes() const noexcept;
   // Persistent pinned host readback only; excludes ordinary C++ control
   // objects and HIP runtime resources, which are not payload allocations.
   std::uint64_t host_workspace_bytes() const noexcept;
 
   // relative: planar uses each original plane RMS; interleaved uses the joint
-  // scalar RMS sqrt(sum(re²+im²)/(2N)) for its one 2N-value stream.
+  // scalar RMS sqrt(sum(re^2+im^2)/(2N)) for its one 2N-value stream.
   // Otherwise bound is the common ABS bound. Zero requests encode exactly.
   // Input is never modified. Native API/device failures throw; unsupported
   // quantization, failed strict ABS verification, or packet growth use Raw.
   PlanarEncodeResult encode(const float2* input, double bound, bool relative);
+  PlanarEncodeResult encode(ConstComplexView input, double bound, bool relative);
+  // Queues a bounded exact AoS packing only; no quality/native work. The
+  // caller must retain input and consume the borrowed output before reuse.
+  const void* pack_raw(ConstComplexView input, std::size_t count);
   void decode(const compression::BlockMeta& meta, const void* device_payload,
               float2* output);
+  void decode(const compression::BlockMeta& meta, const void* device_payload,
+              ComplexView output);
 
  private:
   struct Impl;

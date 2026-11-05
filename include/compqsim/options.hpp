@@ -9,7 +9,7 @@
 //   - group_qubits:工作集总位宽上限(= b + 额外高位数);0 ⇒ min(n, 22)。
 //     工作集字节 = 8 * 2^group_qubits。
 //   - codec:"raw" | "hipsz" | "pfpl" | "pfpl_raw" | "pfpl_xor" | "pcodec"。
-//     默认 pfpl_raw;生产态及门工作集均为 FP32 AoS。
+//     默认 pfpl_raw;生产幅度为 FP32。固定 SoA ABS/calibrated H 配置使用 SoA 门工作集。
 //   - error_control:有损编码使用 ABS、每阶段 RMS 或 basic fidelity model。
 //     默认 fidelity,目标 .999;Raw 恒等保存,忽略误差控制参数。
 //   - abs_error_bound:ABS 模式每实分量的误差参数,必须 > 0 且有限。
@@ -41,7 +41,7 @@ enum class FidelityProposal { kPlaneRms, kAbsolute };
 // Triangle bounds accumulated direction error; RSS is an empirical model.
 enum class FidelityStrategy { kTriangle, kRss };
 // Layout of the stream passed to the codec under H control. The gate working
-// state remains AoS; interleaved RMS proposals use all 2N scalar components.
+// state is selected internally; interleaved RMS proposals use all 2N scalar components.
 enum class FidelityLayout { kPlanar, kInterleaved };
 // Predict the next stage's first proposal from accepted roundtrip quality.
 enum class FidelityPredictor { kBaseline = 0, kCalibrated = 2 };

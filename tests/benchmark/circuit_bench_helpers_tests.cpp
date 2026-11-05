@@ -368,3 +368,25 @@ TEST_CASE("retired feedback predictor fails explicitly", "[benchmark][options]")
   compqsim_bench::Args args;
   CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-predictor", "feedback"}, args));
 }
+
+TEST_CASE("SoA gate A/B commands parse on CPU and report the actual workspace selector",
+          "[benchmark][profiles][workspace]") {
+  for (const auto* profile : {"triangle-soa", "rss-soa", "triangle-aos", "rss-aos"}) {
+    compqsim_bench::Args args;
+    REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--meta", "c.meta",
+        "--mode", "blocked", "--codec", "pfpl_raw", "--fidelity-profile", profile,
+        "--abs-budget", ".001", "--warmup", "1", "--repeats", "2",
+        "--verify", "ref-h", "--state-format", "binary-fp64", "--state-file", "c.f64",
+        "--label", "soa-gate-ab", "--out", "runner.jsonl"}, args));
+    CHECK(args.h_min == .999);
+    CHECK(args.fidelity_target == .999);
+    const compqsim::ExecutionSessionInfo session{};
+    const std::vector<std::pair<std::string, std::string>> meta;
+    const compqsim_bench::RecordCtx context{args, session, meta};
+    const auto record = compqsim_bench::build_record(context, "prepared", "");
+    const std::string name = profile;
+    const bool soa = name.substr(name.size() - 3) == "soa";
+    CHECK(record.find(soa ? "\"workspace_layout\":\"soa\""
+                          : "\"workspace_layout\":\"aos\"") != std::string::npos);
+  }
+}

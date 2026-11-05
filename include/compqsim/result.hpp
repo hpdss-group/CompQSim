@@ -31,8 +31,6 @@ struct CompressionTrialStats {
   bool dynamic_lambda_active = false;
   bool dynamic_model_valid = false;
   bool dynamic_budget_feedback_active = false;
-  bool dynamic_first_growth = false;
-  bool dynamic_first_growth_capped = false;
   unsigned dynamic_update_reason = 0;
   double dynamic_a = 0, dynamic_p = 0, dynamic_lambda_proposal = 0;
   double dynamic_lambda_before = 0, dynamic_lambda_after = 0;

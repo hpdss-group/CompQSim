@@ -1338,8 +1338,6 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       if (trial.dynamic_lambda_active) {
         t.boolean("dynamic_model_valid", trial.dynamic_model_valid);
         t.boolean("dynamic_budget_feedback_active", trial.dynamic_budget_feedback_active);
-        t.boolean("dynamic_first_growth", trial.dynamic_first_growth);
-        t.boolean("dynamic_first_growth_capped", trial.dynamic_first_growth_capped);
         t.u64("dynamic_update_reason", trial.dynamic_update_reason);
         t.num("dynamic_a", trial.dynamic_a);
         t.num("dynamic_p", trial.dynamic_p);

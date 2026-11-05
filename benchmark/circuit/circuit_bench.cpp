@@ -1,15 +1,10 @@
 // 电路级端到端基准:统一入口(R2),输入为冻结的 MQT 电路 QASM + 元数据,
 // 经生产 simulate() 集体入口执行。每个进程只运行一个 实例×模式×精度
-// 配置;批量扫描/超时/失败分类由外层 benchmark/circuit/scripts/sweep.py 承担
+// 配置;批量扫描/超时/失败分类由外层 benchmark/circuit/scripts/corpus_bench.py 承担
 //(执行类失败在 simulate 内走 MPI_Abort,本进程无法就地落盘,由外层按
 // 退出码与 stderr 分类补记)。
 //
-// 对照模式(R3):
-//   dense-raw      b=g=n 单块 raw(仅真实预算允许时由配置显式给出;
-//                  大规模禁止默认先试 dense)
-//   blocked-raw    分块 raw(与压缩模式相同的 b/g/rank/预算/布局,
-//                  隔离压缩净收益;narrow/wide = 同 b 不同 g 的两条配置)
-//   blocked-hipsz  分块 hipSZ(扫描 --epsilon;质量经验证档判定)
+// 压缩入口仅为四种固定 fidelity profile；预算统一为 --abs-budget。
 //
 // 计时协议(R4):
 //   - session 初始化、QASM 读取/广播、解析各自单独计时,不混入 simulate;
@@ -24,7 +19,6 @@
 //
 // 数值验证(§5.2 分层;全部为集体查询,各 rank 成对调用):
 //   none            不验证(正式结论不得只依赖该档)
-//   light           范数 + 预先指定的 Z/ZZ 可观测量 + 抽样振幅
 //                   (大规模一般电路:状态=部分验证,由汇总层标注)
 //   ref             全振幅参考态(二进制单rank<=32q,文本<=24q,--state-file):
 //                   归一化 fidelity、范数偏差、相位对齐后 L2;分块批量
@@ -56,7 +50,6 @@
 #include <fstream>
 #include <memory>
 #include <limits>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -371,22 +364,12 @@ constexpr double kDefaultAbsBudget = 1e-3;
 struct Args {
   std::string qasm;
   std::string meta;
-  std::string mode = "blocked";
-  std::string codec = "pfpl_raw";
-  compqsim::HipSZLayout hipsz_layout = compqsim::HipSZLayout::kInterleaved;
-  compqsim::ErrorControl error_control = compqsim::ErrorControl::kFidelity;
-  double rms_tolerance = 1e-3;
-  double fidelity_target = 0.999;
-  compqsim::FidelityProposal fidelity_proposal = compqsim::FidelityProposal::kPlaneRms;
-  compqsim::FidelityLayout fidelity_layout = compqsim::FidelityLayout::kPlanar;
+  compqsim::FidelityLayout fidelity_layout = compqsim::FidelityLayout::kInterleaved;
   compqsim::FidelityStrategy fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
-  std::string fidelity_profile;
-  compqsim::FidelityPredictor fidelity_predictor = compqsim::FidelityPredictor::kBaseline;
-  double fidelity_abs_error_bound = 0.0;
-  std::size_t block_qubits = 0;  // 0 = 默认(min(n,16));dense 模式固定 n
+  std::string fidelity_profile = "triangle-aos";
+  double abs_budget = kDefaultAbsBudget;
+  std::size_t block_qubits = 0;
   std::size_t group_qubits = 0;
-  double epsilon = 0.0;
-  std::optional<double> abs_budget;
   int device_id = -1;
   std::size_t device_budget_mb = 0;
   std::size_t host_budget_mb = 0;
@@ -396,289 +379,143 @@ struct Args {
   unsigned warmup = 1;
   unsigned repeats = 5;
   unsigned queries = 0;
-  std::string verify = "none";  // none|light|ref|ref-h|analytic:ghz|analytic:w
+  std::string verify = "none";
   std::string state_file;
   std::string state_format = "text";
-  double h_min = 0.999;
-  double fidelity_min = 0.0;    // 0 = 只报告不判失败
+  double fidelity_min = 0.0;
   double norm_tol = 1e-3;
   std::string label;
-  std::string out;  // JSONL 追加目标;空 = 仅 stdout
+  std::string out;
+
+  double fidelity_target() const noexcept { return 1.0 - abs_budget; }
 };
+
+compqsim::Options make_options(const Args& args) {
+  compqsim::Options options;
+  options.fidelity_error_budget = args.abs_budget;
+  options.fidelity_strategy = args.fidelity_strategy;
+  options.fidelity_layout = args.fidelity_layout;
+  options.block_qubits = args.block_qubits;
+  options.group_qubits = args.group_qubits;
+  options.device_id = args.device_id;
+  options.device_memory_budget_mb = args.device_budget_mb;
+  options.host_memory_budget_mb = args.host_budget_mb;
+  options.window_host_budget_mb = args.window_budget_mb;
+  options.aggregate_blocks = args.aggregate_blocks;
+  options.aggregate_bytes = args.aggregate_bytes;
+  return options;
+}
 
 void print_usage() {
   std::fprintf(stderr,
-      "compqsim_circuit_bench - frozen-circuit end-to-end benchmark (one instance per process)\n"
-      "\n"
-      "Usage:\n"
-      "  compqsim_circuit_bench --qasm <file> [--meta <file>] [options]\n"
-      "\n"
-      "Modes (--mode):\n"
-      "  blocked         configurable codec/control (default pfpl_raw, fidelity .999)\n"
-      "  dense-raw       b=g=n, codec=raw (single block; only when budget truly allows)\n"
-      "  blocked-raw     codec=raw with --block-qubits/--group-qubits (0 = planner default)\n"
-      "  blocked-hipsz   alias for blocked --codec hipsz\n"
-      "\n"
-      "Options:\n"
-      "  --block-qubits <b>       persistent block width (b<=g<=n; not with dense-raw)\n"
-      "  --group-qubits <g>       working-set width cap\n"
-      "  --codec <name>           raw|hipsz|pfpl|pfpl_raw|pfpl_xor|pcodec\n"
-      "  --hipsz-layout <layout> interleaved|planar for hipSZ ABS (default interleaved)\n"
-      "  --error-control <mode>   abs|rms|fidelity (default fidelity)\n"
-      "  --fidelity-profile <p>  triangle-aos|triangle-soa|rss-aos|rss-soa (fixed ABS profiles)\n"
-      "  --abs-budget <e>        shared ABS/H budget, 0<e<1; H=1-e (default .001 for PFPLraw fidelity)\n"
-      "                          also scales native ABS with --error-control abs\n"
-      "  --abs-error-bound <e>    native component ABS bound; --epsilon is a compatibility alias\n"
-      "  --rms-tolerance <t>      RMS relative L2 target (default .001)\n"
-      "  --fidelity-target <h>    cumulative H target (default .999)\n"
-      "  --fidelity-proposal <p>  rms|abs (legacy explicit control)\n"
-      "  --fidelity-layout <l>   planar|interleaved (default planar)\n"
-      "  --fidelity-predictor <p> baseline|calibrated (ABS budget uses calibrated)\n"
-      "  --fidelity-abs-bound <e> initial uniform ABS proposal; H acceptance stays active\n"
-      "  ABS parameters select abs unless another explicit control conflicts.\n"
-      "  --device <id>            device id (-1 = auto)\n"
-      "  --device-budget-mb <m>   device memory budget (0 = default)\n"
-      "  --host-budget-mb <m>     host memory budget (0 = no check)\n"
-      "  --window-budget-mb <m>   window host buffer budget (0 = unlimited)\n"
-      "  --aggregate-blocks <k>   comm packing threshold (blocks)\n"
-      "  --aggregate-bytes <b>    comm packing threshold (bytes)\n"
-      "  --warmup <k>             untimed warmup runs (default 1)\n"
-      "  --repeats <k>            timed runs (default 5; median/IQR reported)\n"
-      "  --queries <k>            cold/warm/batch query timing (k indices)\n"
-      "  --verify <mode>          none | light | ref | ref-h | analytic:ghz | analytic:w\n"
-      "  --state-file <f>         reference statevector: streamed binary single-rank <=32q, text <=24q\n"
-      "  --state-format <mode>    text | binary-fp64 (headerless LE re/im doubles)\n"
-      "  --h-min <h>              ref-h final independent H gate (default .999)\n"
-      "  --fidelity-min <f>       accuracy gate (0 = report only)\n"
-      "  --norm-tol <t>           |norm-1| tolerance (default 1e-3)\n"
-      "  --label <s>              run label recorded in JSONL\n"
-      "  --out <file>             append JSONL record here (rank 0 only)\n"
-      "\n"
+      "compqsim_circuit_bench - four-profile PFPLRaw circuit benchmark\n\n"
+      "Usage: compqsim_circuit_bench --qasm <file> [options]\n\n"
+      "  --fidelity-profile <p> triangle-aos|triangle-soa|rss-aos|rss-soa\n"
+      "                         default triangle-aos\n"
+      "  --abs-budget <e>       shared ABS/H budget, 0<=e<1; H=1-e (default .001)\n"
+      "  --meta <file>          frozen circuit metadata\n"
+      "  --block-qubits <b>     persistent block width (0 = production default)\n"
+      "  --group-qubits <g>     working-set width cap (0 = production default)\n"
+      "  --device <id>          device id (-1 = auto)\n"
+      "  --device-budget-mb <m> device memory budget (0 = default)\n"
+      "  --host-budget-mb <m>   host memory budget (0 = no check)\n"
+      "  --window-budget-mb <m> window host buffer budget (0 = unlimited)\n"
+      "  --aggregate-blocks <k> communication packing threshold (blocks)\n"
+      "  --aggregate-bytes <b>  communication packing threshold (bytes)\n"
+      "  --warmup <k>           untimed warmup runs (default 1)\n"
+      "  --repeats <k>          timed runs (default 5)\n"
+      "  --queries <k>          cold/warm/batch query timing\n"
+      "  --verify <mode>        none|ref|ref-h|analytic:ghz|analytic:w\n"
+      "  --state-file <f>       independent reference statevector\n"
+      "  --state-format <mode>  text|binary-fp64\n"
+      "  --fidelity-min <f>     optional normalized-F diagnostic threshold\n"
+      "  --norm-tol <e>         optional norm diagnostic threshold\n"
+      "                         ref-h uses only H=1-budget\n"
+      "  --label <s>            experiment label\n"
+      "  --out <file>           append JSONL output\n\n"
+      "Retired codec/control/mode/epsilon/RMS/proposal/predictor selectors fail.\n"
       "Exit codes: 0 success; 2 config/unsupported; 3 accuracy_failed;\n"
-      "execution failures abort MPI (42) and are classified by the sweep driver.\n");
-}
-
-const char* control_name(compqsim::ErrorControl mode) {
-  switch (mode) {
-    case compqsim::ErrorControl::kAbsolute: return "abs";
-    case compqsim::ErrorControl::kRms: return "rms";
-    case compqsim::ErrorControl::kFidelity: return "fidelity";
-  }
-  return "unknown";
+      "execution failures abort MPI (42).\n");
 }
 
 bool parse_args(int argc, char** argv, Args& args, std::string& error) {
-  bool explicit_codec = false, explicit_control = false, explicit_abs = false;
-  bool legacy_fidelity_control = false, explicit_layout = false;
+  bool explicit_profile = false, explicit_budget = false;
   auto finite_number = [](const std::string& value, double& number) {
     char* end = nullptr;
     number = std::strtod(value.c_str(), &end);
     return !value.empty() && end == value.c_str() + value.size() && std::isfinite(number);
   };
-  auto value_of = [&](int& i) -> std::string {
-    return i + 1 < argc ? std::string(argv[++i]) : std::string();
-  };
-  auto fail = [&](const std::string& msg) {
-    error = msg;
-    return false;
-  };
+  auto fail = [&](const std::string& message) { error = message; return false; };
   for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
-    if (i + 1 >= argc) {
-      return fail("missing value for " + flag);
-    }
-    const std::string value = value_of(i);
-    if (flag == "--qasm") {
-      args.qasm = value;
-    } else if (flag == "--meta") {
-      args.meta = value;
-    } else if (flag == "--mode") {
-      args.mode = value;
-    } else if (flag == "--block-qubits") {
-      args.block_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    } else if (flag == "--group-qubits") {
-      args.group_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    } else if (flag == "--codec") {
-      explicit_codec = true;
-      args.codec = value;
-    } else if (flag == "--hipsz-layout") {
-      if (value == "interleaved") args.hipsz_layout = compqsim::HipSZLayout::kInterleaved;
-      else if (value == "planar") args.hipsz_layout = compqsim::HipSZLayout::kPlanar;
-      else return fail("unknown --hipsz-layout '" + value + "'");
-    } else if (flag == "--error-control") {
-      explicit_control = true;
-      if (value == "abs") args.error_control = compqsim::ErrorControl::kAbsolute;
-      else if (value == "rms") args.error_control = compqsim::ErrorControl::kRms;
-      else if (value == "fidelity") args.error_control = compqsim::ErrorControl::kFidelity;
-      else return fail("unknown --error-control '" + value + "'");
-    } else if (flag == "--fidelity-profile") {
-      if (!args.fidelity_profile.empty()) return fail("repeated --fidelity-profile");
+    if (flag == "--mode" || flag == "--codec" || flag == "--hipsz-layout" ||
+        flag == "--error-control" || flag == "--epsilon" || flag == "--abs-error-bound" ||
+        flag == "--rms-tolerance" || flag == "--fidelity-target" || flag == "--h-min" ||
+        flag == "--fidelity-proposal" || flag == "--fidelity-layout" ||
+        flag == "--fidelity-predictor" || flag == "--fidelity-abs-bound" ||
+        flag == "--fidelity-search" || flag.rfind("--pfpl-dither", 0) == 0 ||
+        flag.rfind("--fidelity-rms-", 0) == 0 || flag == "--fidelity-gate-budget" ||
+        flag == "--fidelity-plane-tolerances")
+      return fail("retired compression option '" + flag + "'; use --fidelity-profile and --abs-budget");
+    if (i + 1 >= argc) return fail("missing value for " + flag);
+    const std::string value = argv[++i];
+    if (flag == "--qasm") args.qasm = value;
+    else if (flag == "--meta") args.meta = value;
+    else if (flag == "--fidelity-profile") {
+      if (explicit_profile) return fail("repeated --fidelity-profile");
+      explicit_profile = true;
       if (value != "triangle-aos" && value != "triangle-soa" &&
           value != "rss-aos" && value != "rss-soa")
         return fail("unknown --fidelity-profile '" + value + "'");
       args.fidelity_profile = value;
     } else if (flag == "--abs-budget") {
-      double budget = 0.0;
-      if (args.abs_budget || !finite_number(value, budget))
+      if (explicit_budget || !finite_number(value, args.abs_budget))
         return fail("invalid or repeated --abs-budget");
-      args.abs_budget = budget;
-    } else if (flag == "--epsilon" || flag == "--abs-error-bound") {
-      explicit_abs = true;
-      if (!finite_number(value, args.epsilon)) return fail("invalid number for " + flag);
-    } else if (flag == "--rms-tolerance") {
-      legacy_fidelity_control = true;
-      if (!finite_number(value, args.rms_tolerance)) return fail("invalid number for " + flag);
-    } else if (flag == "--fidelity-target") {
-      legacy_fidelity_control = true;
-      if (!finite_number(value, args.fidelity_target)) return fail("invalid number for " + flag);
-    } else if (flag == "--fidelity-search") {
-      return fail("removed experimental option '--fidelity-search'");
-    } else if (flag == "--fidelity-proposal") {
-      legacy_fidelity_control = true;
-      if (value == "rms") args.fidelity_proposal = compqsim::FidelityProposal::kPlaneRms;
-      else if (value == "abs") args.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
-      else return fail("unknown --fidelity-proposal '" + value + "'");
-    } else if (flag == "--fidelity-layout") {
-      explicit_layout = true;
-      if (value == "planar") args.fidelity_layout = compqsim::FidelityLayout::kPlanar;
-      else if (value == "interleaved") args.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
-      else return fail("unknown --fidelity-layout '" + value + "'");
-    } else if (flag == "--fidelity-predictor") {
-      legacy_fidelity_control = true;
-      if (value == "baseline") args.fidelity_predictor = compqsim::FidelityPredictor::kBaseline;
-      else if (value == "feedback") return fail("removed fidelity predictor 'feedback'");
-      else if (value == "calibrated") args.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
-      else return fail("unknown --fidelity-predictor '" + value + "'");
-    } else if (flag == "--fidelity-abs-bound") {
-      legacy_fidelity_control = true;
-      if (!finite_number(value, args.fidelity_abs_error_bound)) return fail("invalid number for " + flag);
-    } else if (flag.rfind("--pfpl-dither", 0) == 0) {
-      return fail("removed experimental option '" + flag + "'");
-    } else if (flag == "--device") {
-      args.device_id = static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
-    } else if (flag == "--device-budget-mb") {
+      explicit_budget = true;
+    } else if (flag == "--block-qubits")
+      args.block_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
+    else if (flag == "--group-qubits")
+      args.group_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
+    else if (flag == "--device") args.device_id = static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
+    else if (flag == "--device-budget-mb")
       args.device_budget_mb = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    } else if (flag == "--host-budget-mb") {
+    else if (flag == "--host-budget-mb")
       args.host_budget_mb = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    } else if (flag == "--window-budget-mb") {
+    else if (flag == "--window-budget-mb")
       args.window_budget_mb = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    } else if (flag == "--aggregate-blocks") {
+    else if (flag == "--aggregate-blocks")
       args.aggregate_blocks = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    } else if (flag == "--aggregate-bytes") {
-      args.aggregate_bytes = std::strtoull(value.c_str(), nullptr, 10);
-    } else if (flag == "--warmup") {
-      args.warmup = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
-    } else if (flag == "--repeats") {
-      args.repeats = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
-    } else if (flag == "--queries") {
-      args.queries = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
-    } else if (flag == "--verify") {
-      args.verify = value;
-    } else if (flag == "--state-file") {
-      args.state_file = value;
-    } else if (flag == "--state-format") {
-      args.state_format = value;
-    } else if (flag == "--h-min") {
-      legacy_fidelity_control = true;
-      if (!finite_number(value, args.h_min)) return fail("invalid number for " + flag);
-    } else if (flag == "--fidelity-min") {
-      args.fidelity_min = std::strtod(value.c_str(), nullptr);
-    } else if (flag == "--norm-tol") {
-      args.norm_tol = std::strtod(value.c_str(), nullptr);
-    } else if (flag == "--label") {
-      args.label = value;
-    } else if (flag == "--out") {
-      args.out = value;
-    } else {
-      return fail("unknown option '" + flag + "'");
-    }
+    else if (flag == "--aggregate-bytes") args.aggregate_bytes = std::strtoull(value.c_str(), nullptr, 10);
+    else if (flag == "--warmup") args.warmup = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
+    else if (flag == "--repeats") args.repeats = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
+    else if (flag == "--queries") args.queries = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
+    else if (flag == "--verify") args.verify = value;
+    else if (flag == "--state-file") args.state_file = value;
+    else if (flag == "--state-format") args.state_format = value;
+    else if (flag == "--fidelity-min") args.fidelity_min = std::strtod(value.c_str(), nullptr);
+    else if (flag == "--norm-tol") args.norm_tol = std::strtod(value.c_str(), nullptr);
+    else if (flag == "--label") args.label = value;
+    else if (flag == "--out") args.out = value;
+    else return fail("unknown option '" + flag + "'");
   }
-  if (args.qasm.empty()) {
-    return fail("--qasm is required");
-  }
-  if (args.mode != "blocked" && args.mode != "dense-raw" && args.mode != "blocked-raw" && args.mode != "blocked-hipsz") {
-    return fail("unknown --mode '" + args.mode + "' (blocked|dense-raw|blocked-raw|blocked-hipsz)");
-  }
-  if (args.mode != "blocked") {
-    const std::string mode_codec = args.mode == "blocked-hipsz" ? "hipsz" : "raw";
-    if (explicit_codec && args.codec != mode_codec) return fail("--codec conflicts with --mode");
-    args.codec = mode_codec;
-  }
-  if (explicit_abs) {
-    if (explicit_control && args.error_control != compqsim::ErrorControl::kAbsolute)
-      return fail("--abs-error-bound/--epsilon conflicts with --error-control rms/fidelity");
-    args.error_control = compqsim::ErrorControl::kAbsolute;
-  }
-  if (args.codec == "raw" && !explicit_control) {
-    args.error_control = compqsim::ErrorControl::kAbsolute;
-  }
-  if (!args.fidelity_profile.empty()) {
-    if (args.mode != "blocked" || args.codec != "pfpl_raw" ||
-        args.error_control != compqsim::ErrorControl::kFidelity)
-      return fail("--fidelity-profile requires blocked PFPLraw fidelity control");
-    if (legacy_fidelity_control || explicit_abs || explicit_layout)
-      return fail("--fidelity-profile conflicts with legacy fidelity tuning; use --abs-budget");
-    args.fidelity_strategy = args.fidelity_profile.rfind("rss-", 0) == 0
-        ? compqsim::FidelityStrategy::kRss : compqsim::FidelityStrategy::kTriangle;
-    args.fidelity_layout = args.fidelity_profile.substr(args.fidelity_profile.size() - 3) == "aos"
-        ? compqsim::FidelityLayout::kInterleaved : compqsim::FidelityLayout::kPlanar;
-  }
-  const bool default_abs_budget = args.mode == "blocked" && args.codec == "pfpl_raw" &&
-      args.error_control == compqsim::ErrorControl::kFidelity && !legacy_fidelity_control;
-  if (args.abs_budget) {
-    if (explicit_abs || legacy_fidelity_control)
-      return fail("--abs-budget conflicts with explicit ABS, RMS or H tuning parameters");
-    if (!default_abs_budget && (args.error_control != compqsim::ErrorControl::kAbsolute ||
-                                args.codec == "raw"))
-      return fail("--abs-budget requires PFPLraw fidelity or a lossy ABS codec");
-  } else if (default_abs_budget) {
-    args.abs_budget = kDefaultAbsBudget;
-  }
-  if (args.abs_budget) {
-    const double budget = *args.abs_budget;
-    const double h = 1.0 - budget;
-    if (!(budget > 0.0 && budget < 1.0 && h < 1.0))
-      return fail("--abs-budget must be in (0,1) and give a representable H below 1");
-    args.fidelity_target = args.h_min = h;
-    if (args.error_control == compqsim::ErrorControl::kFidelity) {
-      args.fidelity_proposal = compqsim::FidelityProposal::kAbsolute;
-      args.fidelity_predictor = compqsim::FidelityPredictor::kCalibrated;
-    }
-  }
-  compqsim::Options controls;
-  controls.codec = args.codec;
-  controls.hipsz_layout = args.hipsz_layout;
-  controls.error_control = args.error_control;
-  controls.abs_error_bound = args.epsilon;
-  controls.rms_tolerance = args.rms_tolerance;
-  controls.fidelity_target = args.fidelity_target;
-  controls.fidelity_proposal = args.fidelity_proposal;
-  controls.fidelity_layout = args.fidelity_layout;
-  controls.fidelity_strategy = args.fidelity_strategy;
-  controls.fidelity_predictor = args.fidelity_predictor;
-  controls.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
-  try {
-    // Circuit width resolves the shared budget to a physical component bound.
-    if (!args.abs_budget) controls.validate();
-  } catch (const std::invalid_argument& e) {
-    return fail(e.what());
-  }
-  if (args.verify != "none" && args.verify != "light" && args.verify != "ref" && args.verify != "ref-h" &&
-      args.verify != "analytic:ghz" && args.verify != "analytic:w") {
-    return fail("unknown --verify '" + args.verify + "'");
-  }
-  if (args.repeats < 1) {
-    return fail("--repeats must be >= 1");
-  }
+  if (args.qasm.empty()) return fail("--qasm is required");
+  if (!(args.abs_budget >= 0.0 && args.abs_budget < 1.0) ||
+      (args.abs_budget > 0.0 && !(args.fidelity_target() < 1.0)))
+    return fail("--abs-budget must be in [0,1); a positive budget must give representable H below 1");
+  args.fidelity_strategy = args.fidelity_profile.rfind("rss-", 0) == 0
+      ? compqsim::FidelityStrategy::kRss : compqsim::FidelityStrategy::kTriangle;
+  args.fidelity_layout = args.fidelity_profile.substr(args.fidelity_profile.size() - 3) == "aos"
+      ? compqsim::FidelityLayout::kInterleaved : compqsim::FidelityLayout::kPlanar;
+  try { make_options(args).validate(); }
+  catch (const std::invalid_argument& e) { return fail(e.what()); }
+  if (args.verify != "none" && args.verify != "ref" && args.verify != "ref-h" &&
+      args.verify != "analytic:ghz" && args.verify != "analytic:w")
+    return fail("unknown --verify '" + args.verify + "'; H requires a reference or analytic verifier");
+  if (args.repeats < 1) return fail("--repeats must be >= 1");
   if (args.state_format != "text" && args.state_format != "binary-fp64")
     return fail("--state-format must be text or binary-fp64");
-  if (!(args.h_min > 0.0 && args.h_min <= 1.0))
-    return fail("--h-min must be in (0,1]");
   if (args.warmup > std::numeric_limits<unsigned>::max() - args.repeats)
     return fail("warmup + repeats overflow");
-  if (args.error_control == compqsim::ErrorControl::kFidelity && args.verify == "light") {
-    return fail("fidelity verification requires ref or analytic verification; light cannot measure H");
-  }
   return true;
 }
 
@@ -724,9 +561,6 @@ struct VerifyResult {
   double ref_norm = -1.0;
   double overlap_abs = -1.0;
   double phase = 0.0;  // arg(overlap)
-  std::vector<double> z_single;
-  std::vector<double> z_pair;
-  std::vector<std::string> samples;  // "re im"
 };
 
 struct RepRecord {
@@ -1103,37 +937,6 @@ VerifyResult verify_analytic(compqsim::SimulationResult& result, std::size_t n, 
   return vr;
 }
 
-// 轻量档:范数 + 预先指定的 Z/ZZ 可观测量 + 抽样振幅;无参考,可观测量
-// 不设阈值(范数阈值仍判定);"部分验证"状态由汇总层标注。
-VerifyResult verify_light(compqsim::SimulationResult& result, std::size_t n, double norm_tol) {
-  VerifyResult vr;
-  vr.mode = "light";
-  vr.ran = true;
-  vr.evaluated = true;
-  const auto t0 = std::chrono::steady_clock::now();
-  vr.norm = result.norm();
-  vr.z_single.push_back(result.z_expectation({0}));
-  vr.z_single.push_back(result.z_expectation({static_cast<std::uint32_t>(n - 1)}));
-  if (n >= 2) {
-    vr.z_pair.push_back(result.z_expectation({0, 1}));
-    vr.z_pair.push_back(result.z_expectation({0, static_cast<std::uint32_t>(n - 1)}));
-  }
-  std::vector<std::uint64_t> sample_idx = {0, std::uint64_t{1} << (n - 1),
-                                           (std::uint64_t{1} << n) - 1};
-  const auto samples = result.amplitudes(sample_idx);
-  for (const auto& a : samples) {
-    char buf[80];
-    std::snprintf(buf, sizeof(buf), "%.17g %.17g", a.real(), a.imag());
-    vr.samples.emplace_back(buf);
-  }
-  vr.passed = std::fabs(vr.norm - 1.0) <= norm_tol;
-  if (!vr.passed) {
-    vr.fail_reason = "norm dev " + fmt_g(std::fabs(vr.norm - 1.0)) + " > " + fmt_g(norm_tol);
-  }
-  vr.wall_ms = steady_ms_since(t0);
-  return vr;
-}
-
 // ---------------------------------------------------------------------------
 // JSONL 记录(单对象;分节拼装)。
 std::string verification_json(const VerifyResult& v) {
@@ -1184,33 +987,6 @@ std::string verification_json(const VerifyResult& v) {
         f.null("G");
         f.null("H");
       }
-      if (!v.z_single.empty()) {
-        std::string arr = "[";
-        for (std::size_t i = 0; i < v.z_single.size(); ++i) {
-          if (i > 0) arr += ",";
-          arr += fmt_g(v.z_single[i]);
-        }
-        arr += "]";
-        f.raw("z_single", arr);
-      }
-      if (!v.z_pair.empty()) {
-        std::string arr = "[";
-        for (std::size_t i = 0; i < v.z_pair.size(); ++i) {
-          if (i > 0) arr += ",";
-          arr += fmt_g(v.z_pair[i]);
-        }
-        arr += "]";
-        f.raw("z_pair", arr);
-      }
-      if (!v.samples.empty()) {
-        std::string arr = "[";
-        for (std::size_t i = 0; i < v.samples.size(); ++i) {
-          if (i > 0) arr += ",";
-          arr += json_quoted(v.samples[i]);
-        }
-        arr += "]";
-        f.raw("samples", arr);
-      }
   });
 }
 
@@ -1252,7 +1028,7 @@ std::string codec_work_json(const compqsim::RunStats& st) {
     f.num("compress_ms", st.codec_compress_ms);
     f.num("validation_ms", st.codec_validation_ms);
     f.num("decode_ms", st.codec_decode_ms);
-    f.num("split_join_ms", st.codec_split_join_ms);
+    f.num("prepare_ms", st.codec_prepare_ms);
   });
 }
 
@@ -1304,56 +1080,48 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.num("tau", trial.tau);
       t.num("factor", trial.factor);
       t.num("absolute_bound", trial.absolute_bound);
-      t.boolean("compensated_response_active", trial.compensated_response_active);
-      if (trial.invalid_recovery_active) {
-        t.boolean("invalid_recovery_active", true);
-        t.str("invalid_quality_reason", compqsim::compression::invalid_quality_reason_name(
-            static_cast<compqsim::compression::InvalidQualityReason>(trial.invalid_quality_reason)));
-        t.boolean("invalid_recovery_applied", trial.invalid_recovery_applied);
-        t.boolean("invalid_compensation_raw_fallback", trial.invalid_compensation_raw_fallback);
-        t.u64("invalid_recovery_origin", trial.invalid_recovery_origin);
-        t.num("recovery_anchor_absolute_bound", trial.recovery_anchor_absolute_bound);
-        t.num("recovery_invalid_ceiling", trial.recovery_invalid_ceiling);
-        t.num("recovery_next_absolute_bound", trial.recovery_next_absolute_bound);
+      t.str("invalid_quality_reason", compqsim::compression::invalid_quality_reason_name(
+          static_cast<compqsim::compression::InvalidQualityReason>(trial.invalid_quality_reason)));
+      t.boolean("invalid_recovery_applied", trial.invalid_recovery_applied);
+      t.boolean("invalid_compensation_raw_fallback", trial.invalid_compensation_raw_fallback);
+      t.u64("invalid_recovery_origin", trial.invalid_recovery_origin);
+      t.num("recovery_anchor_absolute_bound", trial.recovery_anchor_absolute_bound);
+      t.num("recovery_invalid_ceiling", trial.recovery_invalid_ceiling);
+      t.num("recovery_next_absolute_bound", trial.recovery_next_absolute_bound);
+      t.num("raw_next_lambda", trial.raw_next_lambda);
+      t.num("compensated_next_lambda", trial.compensated_next_lambda);
+      t.boolean("proposal_compensated", trial.proposal_compensated);
+      t.boolean("forced_compensated", trial.forced_compensated);
+      t.boolean("compensated_retry", trial.compensated_retry);
+      t.boolean("next_proposal_compensated", trial.next_proposal_compensated);
+      t.boolean("dynamic_response_compensated", trial.dynamic_response_compensated);
+      t.num("retry_factor", trial.retry_factor);
+      t.num("raw_next_factor", trial.raw_next_factor);
+      t.num("compensated_next_factor", trial.compensated_next_factor);
+      t.boolean("compensated_quality_valid", trial.compensated_quality_valid);
+      if (trial.compensated_quality_valid) {
+        t.num("compensated_angle", trial.compensated_angle);
+        t.num("compensated_angle_roundoff", trial.compensated_angle_roundoff);
+        t.num("compensated_log_norm_lower", trial.compensated_log_norm_lower);
+        t.num("compensated_log_norm_upper", trial.compensated_log_norm_upper);
+        t.num("compensated_gain", trial.compensated_gain);
       }
-      if (trial.compensated_response_active) {
-        t.num("raw_next_lambda", trial.raw_next_lambda);
-        t.num("compensated_next_lambda", trial.compensated_next_lambda);
-        t.boolean("proposal_compensated", trial.proposal_compensated);
-        t.boolean("forced_compensated", trial.forced_compensated);
-        t.boolean("compensated_retry", trial.compensated_retry);
-        t.boolean("next_proposal_compensated", trial.next_proposal_compensated);
-        t.boolean("dynamic_response_compensated", trial.dynamic_response_compensated);
-        t.num("retry_factor", trial.retry_factor);
-        t.num("raw_next_factor", trial.raw_next_factor);
-        t.num("compensated_next_factor", trial.compensated_next_factor);
-        t.boolean("compensated_quality_valid", trial.compensated_quality_valid);
-        if (trial.compensated_quality_valid) {
-          t.num("compensated_angle", trial.compensated_angle);
-          t.num("compensated_angle_roundoff", trial.compensated_angle_roundoff);
-          t.num("compensated_log_norm_lower", trial.compensated_log_norm_lower);
-          t.num("compensated_log_norm_upper", trial.compensated_log_norm_upper);
-          t.num("compensated_gain", trial.compensated_gain);
-        }
-      }
-      if (trial.dynamic_lambda_active) {
-        t.boolean("dynamic_model_valid", trial.dynamic_model_valid);
-        t.boolean("dynamic_budget_feedback_active", trial.dynamic_budget_feedback_active);
-        t.u64("dynamic_update_reason", trial.dynamic_update_reason);
-        t.num("dynamic_a", trial.dynamic_a);
-        t.num("dynamic_p", trial.dynamic_p);
-        t.num("dynamic_lambda_proposal", trial.dynamic_lambda_proposal);
-        t.num("dynamic_lambda_before", trial.dynamic_lambda_before);
-        t.num("dynamic_lambda_after", trial.dynamic_lambda_after);
-        t.num("dynamic_predicted_energy", trial.dynamic_predicted_energy);
-        t.num("dynamic_predicted_log_norm", trial.dynamic_predicted_log_norm);
-        t.num("dynamic_observed_energy", trial.dynamic_observed_energy);
-        t.num("dynamic_mismatch", trial.dynamic_mismatch);
-        t.num("dynamic_energy_log_error", trial.dynamic_energy_log_error);
-        t.num("dynamic_norm_budget_error", trial.dynamic_norm_budget_error);
-        t.num("dynamic_lower_slack", trial.dynamic_lower_slack);
-        t.num("dynamic_upper_slack", trial.dynamic_upper_slack);
-      }
+      t.boolean("dynamic_model_valid", trial.dynamic_model_valid);
+      t.boolean("dynamic_budget_feedback_active", trial.dynamic_budget_feedback_active);
+      t.u64("dynamic_update_reason", trial.dynamic_update_reason);
+      t.num("dynamic_a", trial.dynamic_a);
+      t.num("dynamic_p", trial.dynamic_p);
+      t.num("dynamic_lambda_proposal", trial.dynamic_lambda_proposal);
+      t.num("dynamic_lambda_before", trial.dynamic_lambda_before);
+      t.num("dynamic_lambda_after", trial.dynamic_lambda_after);
+      t.num("dynamic_predicted_energy", trial.dynamic_predicted_energy);
+      t.num("dynamic_predicted_log_norm", trial.dynamic_predicted_log_norm);
+      t.num("dynamic_observed_energy", trial.dynamic_observed_energy);
+      t.num("dynamic_mismatch", trial.dynamic_mismatch);
+      t.num("dynamic_energy_log_error", trial.dynamic_energy_log_error);
+      t.num("dynamic_norm_budget_error", trial.dynamic_norm_budget_error);
+      t.num("dynamic_lower_slack", trial.dynamic_lower_slack);
+      t.num("dynamic_upper_slack", trial.dynamic_upper_slack);
       t.num("relative_l2", trial.relative_l2);
       t.num("angle", trial.angle);
       t.num("log_norm", trial.log_norm);
@@ -1369,15 +1137,13 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.num("cumulative_log_norm_upper", trial.cumulative_log_norm_upper);
       t.num("reconstruction_gain", trial.reconstruction_gain);
       t.u64("state_metadata_bytes", trial.state_metadata_bytes);
-      if (trial.norm_gain_active || trial.compensated_response_active) {
-        t.num("unscaled_angle", trial.unscaled_angle);
-        t.num("unscaled_log_norm", trial.unscaled_log_norm);
-        t.num("unscaled_relative_l2", trial.unscaled_relative_l2);
-        t.num("norm_gain_alpha_roundoff", trial.norm_gain_alpha_roundoff);
-        t.num("norm_gain_log_norm_lower", trial.norm_gain_log_norm_lower);
-        t.num("norm_gain_log_norm_upper", trial.norm_gain_log_norm_upper);
-        t.num("norm_gain_relative_l2_upper", trial.norm_gain_relative_l2_upper);
-      }
+      t.num("unscaled_angle", trial.unscaled_angle);
+      t.num("unscaled_log_norm", trial.unscaled_log_norm);
+      t.num("unscaled_relative_l2", trial.unscaled_relative_l2);
+      t.num("norm_gain_alpha_roundoff", trial.norm_gain_alpha_roundoff);
+      t.num("norm_gain_log_norm_lower", trial.norm_gain_log_norm_lower);
+      t.num("norm_gain_log_norm_upper", trial.norm_gain_log_norm_upper);
+      t.num("norm_gain_relative_l2_upper", trial.norm_gain_relative_l2_upper);
       t.num("certificate_lower", trial.certificate_lower);
       t.num("certificate_upper", trial.certificate_upper);
       t.u64("raw_bytes", trial.raw_bytes);
@@ -1473,41 +1239,19 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     }
   }));
   add("config", json_section([&](JsonFields& f) {
-    f.str("mode", ctx.args.mode);
-    f.str("codec", ctx.args.codec);
-    const bool fidelity_interleaved =
-        ctx.args.error_control == compqsim::ErrorControl::kFidelity &&
-        ctx.args.fidelity_layout == compqsim::FidelityLayout::kInterleaved;
-    const bool interleaved = ctx.args.codec == "hipsz" &&
-        ((ctx.args.error_control == compqsim::ErrorControl::kAbsolute &&
-          ctx.args.hipsz_layout == compqsim::HipSZLayout::kInterleaved) || fidelity_interleaved);
-    f.str("hipsz_layout", interleaved ? "interleaved" : "planar");
-    f.str("error_control", control_name(ctx.args.error_control));
-    f.num("rms_tolerance", ctx.args.rms_tolerance);
-    f.num("fidelity_target", ctx.args.fidelity_target);
-    if (ctx.args.abs_budget) f.num("abs_budget", *ctx.args.abs_budget);
-    if (!ctx.args.fidelity_profile.empty()) f.str("fidelity_profile", ctx.args.fidelity_profile);
+    f.str("fidelity_profile", ctx.args.fidelity_profile);
+    f.num("abs_budget", ctx.args.abs_budget);
+    f.num("fidelity_target", ctx.args.fidelity_target());
     f.str("fidelity_accumulation", ctx.args.fidelity_strategy == compqsim::FidelityStrategy::kRss
         ? "rss_empirical" : "triangle");
-    f.str("fidelity_proposal", ctx.args.fidelity_proposal == compqsim::FidelityProposal::kAbsolute ? "abs" : "rms");
-    f.str("fidelity_layout", fidelity_interleaved ? "interleaved" : "planar");
-    compqsim::Options storage_options;
-    storage_options.codec = ctx.args.codec;
-    storage_options.error_control = ctx.args.error_control;
-    storage_options.fidelity_proposal = ctx.args.fidelity_proposal;
-    storage_options.fidelity_predictor = ctx.args.fidelity_predictor;
-    storage_options.fidelity_layout = ctx.args.fidelity_layout;
+    f.str("fidelity_layout", ctx.args.fidelity_layout == compqsim::FidelityLayout::kInterleaved
+        ? "interleaved" : "planar");
     f.str("workspace_layout", compqsim::workspace_layout_name(
-        compqsim::workspace_layout_for_options(storage_options)));
-    f.str("fidelity_predictor",
-          ctx.args.fidelity_predictor == compqsim::FidelityPredictor::kCalibrated ? "calibrated" :
-          "baseline");
-    f.num("fidelity_abs_error_bound", ctx.args.fidelity_abs_error_bound);
+        compqsim::workspace_layout_for_options(make_options(ctx.args))));
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
     f.u64("requested_block_qubits", ctx.args.block_qubits);
     f.u64("requested_group_qubits", ctx.args.group_qubits);
-    f.num("abs_error_bound", ctx.args.epsilon);
     f.i64("device_id", static_cast<std::int64_t>(ctx.args.device_id));
     f.u64("device_memory_budget_mb", ctx.args.device_budget_mb);
     f.u64("host_memory_budget_mb", ctx.args.host_budget_mb);
@@ -1518,7 +1262,6 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.u64("repeats", ctx.args.repeats);
     f.u64("queries", ctx.args.queries);
     f.str("verify_mode", ctx.args.verify);
-    f.num("h_min", ctx.args.h_min);
     if (ctx.args.verify == "ref-h") {
       f.null("fidelity_min");
       f.null("norm_tol");
@@ -1619,7 +1362,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
         f.num("codec_compress_ms", st->codec_compress_ms);
         f.num("codec_validation_ms", st->codec_validation_ms);
         f.num("codec_decode_ms", st->codec_decode_ms);
-        f.num("codec_split_join_ms", st->codec_split_join_ms);
+        f.num("codec_prepare_ms", st->codec_prepare_ms);
         f.raw("compression_trials", compression_trials_json(*st));
         stage_storage_fields(f, *st);
         if (collected) {
@@ -1628,7 +1371,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
           f.u64("blocks_materialized", st->blocks_materialized);
           f.u64("blocks_encoded", st->blocks_encoded);
           f.u64("encode_calls_raw", st->encode_calls_raw);
-          f.u64("encode_calls_hipsz", st->encode_calls_hipsz);
+          f.u64("encode_calls_lossy", st->encode_calls_lossy);
           f.u64("raw_fallbacks", st->raw_fallbacks);
           f.u64("bytes_h2d", st->bytes_h2d);
           f.u64("bytes_d2h", st->bytes_d2h);
@@ -1653,7 +1396,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
           f.null("blocks_materialized");
           f.null("blocks_encoded");
           f.null("encode_calls_raw");
-          f.null("encode_calls_hipsz");
+          f.null("encode_calls_lossy");
           f.null("raw_fallbacks");
           f.null("bytes_h2d");
           f.null("bytes_d2h");
@@ -1911,49 +1654,12 @@ int main(int argc, char** argv) {
     }
     const double parse_ms = steady_ms_since(t_p0);
     const std::size_t n = circuit.num_qubits;
-    if (args.abs_budget) {
-      const double component_bound = *args.abs_budget * std::exp2(-.5 * double(n));
-      if (args.error_control == compqsim::ErrorControl::kFidelity)
-        args.fidelity_abs_error_bound = component_bound;
-      else
-        args.epsilon = component_bound;
-    }
-
-
-    // ---- 模式 → Options(约束违反 = 配置错误,不静默纠正)----
-    compqsim::Options options;
-    if (args.mode == "dense-raw") {
-      if (args.block_qubits != 0 || args.group_qubits != 0) {
-        return fail_uniform("config_error",
-                            "dense-raw fixes b=g=n; do not pass --block/--group-qubits");
-      }
-      options.block_qubits = options.group_qubits = n;
-    } else {
-      // Preserve production defaults. Resolve only for reporting; simulate()
-      // receives the same zero/default Options as a normal application.
-      options.block_qubits = args.block_qubits;
-      options.group_qubits = args.group_qubits;
-    }
-    options.codec = args.codec;
-    options.hipsz_layout = args.hipsz_layout;
-    options.error_control = args.error_control;
-    options.abs_error_bound = args.epsilon;
-    options.rms_tolerance = args.rms_tolerance;
-    options.fidelity_target = args.fidelity_target;
-    options.fidelity_proposal = args.fidelity_proposal;
-    options.fidelity_layout = args.fidelity_layout;
-    options.fidelity_strategy = args.fidelity_strategy;
-    options.fidelity_predictor = args.fidelity_predictor;
-    options.fidelity_abs_error_bound = args.fidelity_abs_error_bound;
-    options.device_id = args.device_id;
-    options.device_memory_budget_mb = args.device_budget_mb;
-    options.host_memory_budget_mb = args.host_budget_mb;
-    options.window_host_budget_mb = args.window_budget_mb;
-    options.aggregate_blocks = args.aggregate_blocks;
-    options.aggregate_bytes = args.aggregate_bytes;
+    // Keep the production plan defaults and the original budget double. The
+    // runtime derives its ABS seed from the budget and circuit amplitudes.
+    compqsim::Options options = make_options(args);
     compqsim::PlanConfig resolved;
     try {
-      if (args.abs_budget) options.validate();
+      options.validate();
       resolved = compqsim::resolve_plan_config(options, n);
     } catch (const std::invalid_argument& e) {
       return fail_uniform("config_error", std::string("options: ") + e.what());
@@ -1988,11 +1694,9 @@ int main(int argc, char** argv) {
       if (uses_reference) {
         verification = stream_reference
             ? verify_ref_binary(result, n, args.state_file, args.fidelity_min, args.norm_tol,
-                                args.verify == "ref-h", args.h_min)
+                                args.verify == "ref-h", args.fidelity_target())
             : verify_ref(result, n, reference, args.fidelity_min, args.norm_tol,
-                         args.verify == "ref-h", args.h_min);
-      } else if (args.verify == "light") {
-        verification = verify_light(result, n, args.norm_tol);
+                         args.verify == "ref-h", args.fidelity_target());
       } else if (args.verify == "analytic:ghz" || args.verify == "analytic:w") {
         verification = verify_analytic(result, n, args.verify == "analytic:ghz",
                                        args.fidelity_min, args.norm_tol);
@@ -2000,19 +1704,17 @@ int main(int argc, char** argv) {
         verification.mode = "none";
         verification.passed = true;
       }
-      if (args.verify != "none" && args.verify != "ref-h" &&
-          args.error_control == compqsim::ErrorControl::kFidelity)
-        enforce_h_target(verification, args.fidelity_target);
+      if (args.verify != "none" && args.verify != "ref-h")
+        enforce_h_target(verification, options.fidelity_target());
       return verification;
     };
 
     if (rank == 0) {
       std::fprintf(stderr,
-                   "[circuit_bench] mode=%s n=%zu ops=%zu b=%zu g=%zu codec=%s "
-                   "control=%s eps=%s warmup=%u repeats=%u verify=%s\n",
-                   args.mode.c_str(), n, circuit.ops.size(), effective_b, effective_g,
-                   options.codec.c_str(), control_name(options.error_control), fmt_g(args.epsilon).c_str(), args.warmup,
-                   args.repeats, args.verify.c_str());
+                   "[circuit_bench] profile=%s n=%zu ops=%zu b=%zu g=%zu "
+                   "budget=%s warmup=%u repeats=%u verify=%s\n",
+                   args.fidelity_profile.c_str(), n, circuit.ops.size(), effective_b, effective_g,
+                   fmt_g(args.abs_budget).c_str(), args.warmup, args.repeats, args.verify.c_str());
     }
 
     // ---- 计时循环:新鲜初态;barrier 对齐;每轮墙钟取全局 max。----
@@ -2105,7 +1807,7 @@ int main(int argc, char** argv) {
     if (!args.out.empty()) {
       std::string diag = "{";
       diag += "\"label\":" + json_quoted(args.label);
-      diag += ",\"mode\":" + json_quoted(args.mode);
+      diag += ",\"fidelity_profile\":" + json_quoted(args.fidelity_profile);
       diag += ",\"rank\":" + std::to_string(session.rank);
       diag += ",\"local_rank\":" + std::to_string(session.local_rank);
       diag += ",\"runs\":[";

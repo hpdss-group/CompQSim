@@ -7,7 +7,7 @@
 | 目录 | 类别 | 状态 |
 |---|---|---|
 | `gate_kernel/` | 门 kernel（单门：索引策略/线程配置/位置与规模扫描、bit0 病理消融） | P1 已交付 |
-| `circuit/` | **统一电路级端到端**（冻结 MQT 电路 + 结构化 JSONL + 预热/重复计时 + 分层数值验证；含 `configs/` 四档作业清单与 `scripts/` sweep/汇总驱动） | P0 已交付 |
+| `circuit/` | **统一电路级端到端**（冻结 MQT 电路 + 结构化 JSONL + 预热/重复计时 + 分层数值验证；含 `scripts/` 四配置语料/汇总驱动） | P0 已交付 |
 
 约定：基准目标仅 `COMPQSIM_BUILD_HIP=ON` 时构建、**不注册 ctest**；
 测量协议与选型规则见 `gate_kernel/README.md`（后续类别沿用同一协议：
@@ -19,11 +19,9 @@ ADR）。电路输入不入库，由顶层 `corpus/`（本地生成）或显式�
 - 语料生成（离线、一次性，钉版本入口）：`utils/mqt_corpus/generate.sh performance`
   → `corpus/mqtbench-performance/`（10 族 × 规模档，含 SHA-256 冻结
   manifest；与正确性金值档 `corpus/mqtbench/` 完全独立）。
-- 运行：`compqsim_circuit_bench`（单实例，直接可复现）+
-  `benchmark/circuit/scripts/sweep.py`（矩阵：失败分类、容量链边界、
-  超时杀进程组、run_manifest 运行清单）+ `summarize.py`（CSV/Markdown
-  汇总，缺失值留空）；作业清单在 `benchmark/circuit/configs/`
-  （smoke / standard / capacity / profile 四档）。
+- 运行：compqsim_circuit_bench（单实例）与
+  benchmark/circuit/scripts/corpus_bench.py（四配置语料矩阵），
+  summarize.py 输出 CSV/Markdown，缺测留空。旧 sweep 和固定 ABS 作业清单已归档。
 - 对照与计时协议、验证分层、JSONL schema、profiling 导出：见
   `circuit/README.md`。
 - 结论口径：任何一个性能数字可追溯到同一份冻结电路、明确精度状态、
@@ -35,5 +33,4 @@ ADR）。电路输入不入库，由顶层 `corpus/`（本地生成）或显式�
 旧 `blocked_sim/`(内置分层电路四组对照入口)已删除:四组对照在新
 runner 的表达、查询档覆盖与数值验证条件全部满足,等价性复核数据与
 语义差异说明留档于 `circuit/MIGRATION.md`。旧口径历史结果在各构建
-目录的既有日志中,不与新口径混表;`docs/development.md` 中对其的历史
-测量记录按当时口径保留,不回溯改写。
+目录的既有日志中,不与新口径混表;历史测量记录保留在冻结归档中,不回溯改写。

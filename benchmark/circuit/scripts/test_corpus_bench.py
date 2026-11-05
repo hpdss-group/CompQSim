@@ -7,34 +7,56 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import corpus_bench as bench
+import summarize as summary
 
 
 class CorpusProtocolTests(unittest.TestCase):
-    def test_matrix_contains_every_codec_control_and_one_raw(self):
+    def test_matrix_contains_exactly_the_four_profiles(self):
         configs = bench.configurations()
-        self.assertEqual(len(configs), 16)
-        self.assertEqual(len({c['id'] for c in configs}), 16)
-        self.assertEqual(sum(c['codec'] == 'raw' for c in configs), 1)
-        self.assertEqual({(c['codec'], c['control']) for c in configs if c['codec'] != 'raw'},
-                         {(c, e) for c in bench.CODECS for e in bench.CONTROLS})
+        self.assertEqual([c["id"] for c in configs],
+                         ["triangle-aos", "triangle-soa", "rss-aos", "rss-soa"])
+        self.assertEqual(len({c["id"] for c in configs}), 4)
 
-    def test_command_preserves_native_planner_and_forwards_control(self):
-        args = argparse.Namespace(mpirun='mpirun', mpirun_arg=[], runner='/runner',
-                                  warmup=1, repeats=5, h_min=.999, abs_alpha=.001,
-                                  rms_tolerance=.001)
-        job = {'case': 'some_qaoa', 'absolute_qasm': '/frozen/circuit.qasm', 'qubits': 20}
+    def test_command_preserves_native_planner_and_forwards_one_budget(self):
+        args = argparse.Namespace(mpirun="mpirun", mpirun_arg=[], runner="/runner",
+                                  warmup=1, repeats=5, abs_budget=.001)
+        job = {"case":"some_qaoa","absolute_qasm":"/frozen/circuit.qasm","qubits":20}
         for config in bench.configurations():
-            with self.subTest(config=config['id']):
-                command = bench.benchmark_command(job, config, args, '/reference', '/out', '/meta')
-                self.assertNotIn('--block-qubits', command)
-                self.assertNotIn('--group-qubits', command)
-                self.assertNotIn('--aggregate-blocks', command)
-                self.assertNotIn('--device-budget-mb', command)
-                self.assertEqual(command[command.index('--verify')+1], 'ref-h')
-                self.assertEqual(command[command.index('--codec')+1], config['codec'])
-                self.assertEqual(command[command.index('--error-control')+1], config['control'])
-                if config['codec'] != 'raw' and config['control'] == 'abs':
-                    self.assertEqual(float(command[command.index('--epsilon')+1]), 9.765625e-7)
+            with self.subTest(config=config["id"]):
+                command=bench.benchmark_command(job,config,args,"/reference","/out","/meta")
+                for retired in ("--mode","--codec","--error-control","--epsilon",
+                                "--rms-tolerance","--fidelity-target","--h-min"):
+                    self.assertNotIn(retired,command)
+                for override in ("--block-qubits","--group-qubits","--aggregate-blocks","--device-budget-mb"):
+                    self.assertNotIn(override,command)
+                self.assertEqual(command[command.index("--verify")+1],"ref-h")
+                self.assertEqual(command[command.index("--fidelity-profile")+1],config["id"])
+                self.assertEqual(float(command[command.index("--abs-budget")+1]),.001)
+
+    def test_original_budget_double_is_forwarded_without_h_roundtrip(self):
+        budget=math.nextafter(.001,0.0)
+        args=argparse.Namespace(mpirun="mpirun",mpirun_arg=[],runner="/runner",
+                                warmup=1,repeats=5,abs_budget=budget)
+        command=bench.benchmark_command({"case":"a","absolute_qasm":"/c"},
+                                       {"id":"triangle-aos"},args,"/r","/o","/m")
+        self.assertEqual(float(command[command.index("--abs-budget")+1]),budget)
+        self.assertNotEqual(budget,1.0-(1.0-budget))
+
+    def test_summary_retains_failed_h_cr_below_one_and_new_statistics(self):
+        record={"status":"accuracy_failed","runner_record":{
+            "config":{"fidelity_profile":"rss-soa","abs_budget":.001,"fidelity_target":.999},
+            "timing":{"reps":[{"storage":{"raw_state_bytes":800,"serialized_state_bytes":1000,"payload_bytes":900},
+                                "verification":{"H":.998,"fidelity":.997,"norm":1.01}}]},
+            "stats":{"encode_calls_lossy":3,"codec_prepare_ms":.25}}}
+        row=summary.summarize_row(record)
+        self.assertEqual(row["compression_ratio"],.8)
+        self.assertEqual(row["H"],.998)
+        self.assertEqual(row["status"],"accuracy_failed")
+        self.assertEqual(row["encode_calls_lossy"],3)
+        self.assertEqual(row["codec_prepare_ms"],.25)
+        self.assertIsNone(row["wall_median_ms"])
+        with self.assertRaises(ValueError):
+            summary.summarize_row({"status":"success","runner_record":{}})
 
     @staticmethod
     def record(h=.9995, passed=True, raw=8*2**20, stored=100):
@@ -82,27 +104,25 @@ class CorpusProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bench.extract_samples(record, 1, 20, .999)
 
-    def test_native_defaults_and_requested_error_parameters_are_checked(self):
-        args = argparse.Namespace(warmup=1, repeats=5, h_min=.999, abs_alpha=.001, rms_tolerance=.001)
-        config = {'codec': 'pfpl', 'control': 'abs'}
-        plan = {'block_qubits': 16, 'group_qubits': 20, 'num_qubits': 20}
-        actual = {'mode': 'blocked', 'codec': 'pfpl', 'error_control': 'abs',
-                  'block_qubits': 16, 'group_qubits': 20,
-                  'requested_block_qubits': 0, 'requested_group_qubits': 0,
-                  'aggregate_blocks': 8, 'aggregate_bytes': 4 << 20,
-                  'device_memory_budget_mb': 0, 'host_memory_budget_mb': 0,
-                  'window_host_budget_mb': 0, 'warmup': 1, 'repeats': 5, 'queries': 0,
-                  'verify_mode': 'ref-h', 'h_min': .999, 'fidelity_min': None, 'norm_tol': None,
-                  'abs_error_bound': 9.765625e-7}
-        record = {'config': actual, 'session': {'ranks': 1}}
-        bench.validate_config(record, config, args, plan)
-        for key, bad in [('requested_group_qubits', 20), ('aggregate_blocks', 64),
-                         ('abs_error_bound', 1e-6), ('norm_tol', 1e-3)]:
-            original = actual[key]
-            actual[key] = bad
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                bench.validate_config(record, config, args, plan)
-            actual[key] = original
+    def test_native_defaults_profile_and_original_budget_are_checked(self):
+        args=argparse.Namespace(warmup=1,repeats=5,abs_budget=.001)
+        config={"id":"rss-soa"}
+        plan={"block_qubits":16,"group_qubits":20,"num_qubits":20}
+        actual={"fidelity_profile":"rss-soa","abs_budget":.001,"fidelity_target":.999,
+                "fidelity_accumulation":"rss_empirical","fidelity_layout":"planar","workspace_layout":"soa",
+                "block_qubits":16,"group_qubits":20,"requested_block_qubits":0,"requested_group_qubits":0,
+                "aggregate_blocks":8,"aggregate_bytes":4<<20,"device_memory_budget_mb":0,
+                "host_memory_budget_mb":0,"window_host_budget_mb":0,"warmup":1,"repeats":5,
+                "queries":0,"verify_mode":"ref-h","fidelity_min":None,"norm_tol":None}
+        record={"config":actual,"session":{"ranks":1}}
+        bench.validate_config(record,config,args,plan)
+        for key,bad in [("requested_group_qubits",20),("aggregate_blocks",64),
+                        ("abs_budget",.002),("fidelity_target",.998),("workspace_layout","aos"),
+                        ("fidelity_profile","triangle-soa"),("norm_tol",1e-3)]:
+            original=actual[key];actual[key]=bad
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                bench.validate_config(record,config,args,plan)
+            actual[key]=original
 
     def test_hierarchy_does_not_weight_large_subfamily_more(self):
         jobs = [{'case': f'a{i}', 'subfamily': 'a', 'structural_stratum': 'a1'} for i in range(10)]
@@ -126,17 +146,15 @@ class CorpusProtocolTests(unittest.TestCase):
                'subfamily': 'bv', 'structural_stratum': 'hidden-string'}
         with tempfile.TemporaryDirectory() as directory:
             args = argparse.Namespace(results=directory)
-            bench.atomic_json(Path(directory)/'records/a.raw.json',
-                              {'case': 'a', 'family': 'BV', 'config_id': 'raw', 'codec': 'raw',
-                               'control': 'abs', 'status': 'runtime_error', 'failure_reason': 'failed',
+            bench.atomic_json(Path(directory)/'records/a.triangle-aos.json',
+                              {'case': 'a', 'family': 'BV', 'schema':'compqsim.corpus-point/2', 'config_id':'triangle-aos', 'status': 'runtime_error', 'failure_reason': 'failed',
                                'samples': []})
             bench.summarize(args, [job])
             import json
             summary = json.loads((Path(directory)/'summary.json').read_text())
-            group = next(g for g in summary['groups'] if g['config_id'] == 'raw')
+            group = next(g for g in summary['groups'] if g['config_id'] == 'triangle-aos')
             self.assertEqual(group['measured'], 0)
             self.assertEqual(group['all_measured'], {})
-            self.assertIsNone(group['paired_raw']['speedup_geomean'])
 
 
 if __name__ == '__main__':

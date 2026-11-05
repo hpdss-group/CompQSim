@@ -5,12 +5,12 @@
 #   fast      纯逻辑单元 + 工程守卫 + CLI(Release 构建,仅构建必要目标)
 #   premerge  fast + 小规模 HIP、生产 codec、公共 API/CLI、最小必要 MPI、
 #             Debug 契约负例(两固定构建全目标)
-#   extended  premerge + 4/8 rank、24q/语料、集体探针专项、冻结基线
-#             (两固定构建 + 临时 profiling 构建,用后清理)
+#   extended  premerge + 4/8 rank、24q/语料、集体探针专项
+#             (两固定构建)
 #
 # 用法: run_tests.sh <fast|premerge|extended> [-- ctest 参数透传]
 #   例: run_tests.sh premerge -- -R 'd4' --output-on-failure   # 定向小范围
-# 缺测即失败(--no-tests=error);extended 选中语料/基线后缺失即失败。
+# 缺测即失败(--no-tests=error);extended 选中语料后缺失即失败。
 # 设备测试统一 RESOURCE_LOCK(compqsim_gpu),ctest --parallel 下安全。
 set -eo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,9 +31,8 @@ set -u
 export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
 export LD_LIBRARY_PATH="/opt/mpi/lib:${LD_LIBRARY_PATH:-}"
 
-rel="$root/build/dtk-hip-release"
-dbg="$root/build/dtk-hip-debug"
-prof="$root/build/tmp-profiling"
+rel="$root/build/hip-release"
+dbg="$root/build/hip-debug"
 
 label_for() {  # 累计档位 → 标签正则
   case "$1" in
@@ -53,7 +52,7 @@ build_targets() {  # 构建目录 目标...
 
 case "$tier" in
   fast)
-    build_targets "$rel" compqsim_tests compqsim_cli
+    build_targets "$root/build/cpu-release" all
     ;;
   premerge)
     build_targets "$rel" all
@@ -62,17 +61,7 @@ case "$tier" in
   extended)
     build_targets "$rel" all
     build_targets "$dbg" all
-    # 临时 profiling 构建(统计/基线腿消费;成功后清理,失败保留排查)
-    catch2_args=()
-    if [[ -n "${COMPQSIM_CATCH2_SOURCE:-}" ]]; then
-      catch2_args+=(-DCOMPQSIM_CATCH2_SOURCE="${COMPQSIM_CATCH2_SOURCE}")
-    fi
-    if [[ ! -d "$prof" ]]; then
-      cmake --preset dtk-hip-release -B "$prof" -DCOMPQSIM_ENABLE_PROFILING=ON \
-            "${catch2_args[@]}" >/dev/null
-    fi
-    build_targets "$prof" all
-    # extended 选中语料/基线后缺失即失败(不许静默跳过)
+    # extended 选中语料后缺失即失败(不许静默跳过)
     if [[ ! -d "$root/corpus/mqtbench" ]]; then
       echo "run_tests: extended 需要语料 corpus/mqtbench(缺失即失败,不缩小范围)" >&2
       exit 1
@@ -92,16 +81,14 @@ run_ctest() {  # test preset(携带 LD_LIBRARY_PATH/ASAN_OPTIONS 的净化器口
 
 rc=0
 case "$tier" in
-  fast)     run_ctest dtk-hip-release "${extra[@]+"${extra[@]}"}" || rc=1 ;;
+  fast)     run_ctest cpu-release "${extra[@]+"${extra[@]}"}" || rc=1 ;;
   premerge)
-            run_ctest dtk-hip-release "${extra[@]+"${extra[@]}"}" || rc=1
-            run_ctest dtk-hip-debug "${extra[@]+"${extra[@]}"}" || rc=1 ;;
+            run_ctest hip-release "${extra[@]+"${extra[@]}"}" || rc=1
+            run_ctest hip-debug "${extra[@]+"${extra[@]}"}" || rc=1 ;;
   extended)
-            run_ctest dtk-hip-release "${extra[@]+"${extra[@]}"}" || rc=1
-            run_ctest dtk-hip-debug "${extra[@]+"${extra[@]}"}" || rc=1
-            if (( rc == 0 )); then
-              rm -rf "$prof"   # 验收成功后清理(失败保留以便排查)
-            fi ;;
+            run_ctest hip-release "${extra[@]+"${extra[@]}"}" || rc=1
+            run_ctest hip-debug "${extra[@]+"${extra[@]}"}" || rc=1
+            ;;
 esac
 (( rc == 0 )) && echo "run_tests[$tier]: ALL GREEN"
 exit $rc

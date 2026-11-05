@@ -14,17 +14,72 @@ import os
 from pathlib import Path
 import platform
 import random
+import re
 import signal
 import statistics
 import subprocess
 import sys
 import time
 
-from sweep import classify, read_runner_record, sha256_file
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def read_runner_record(out_json: Path, stdout_text: str) -> dict | None:
+    """优先读 runner 落盘记录;否则从 stdout 提取(UCX 等可能污染 stdout,
+    只取以 '{' 开头且可解析的行,取最后一条)。"""
+    if out_json.exists():
+        try:
+            lines = [l for l in out_json.read_text().splitlines() if l.strip()]
+            return json.loads(lines[-1])
+        except Exception:
+            pass
+    for line in reversed(stdout_text.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                rec = json.loads(line)
+                if isinstance(rec, dict) and "run" in rec:
+                    return rec
+            except Exception:
+                continue
+    return None
+
+def classify(rc: int, stderr_text: str, runner_record: dict | None,
+             timed_out: bool) -> tuple:
+    """返回 (status, failure_reason)。"""
+    if timed_out:
+        return "timeout", "wall-clock timeout exceeded"
+    if runner_record is not None:
+        status = runner_record.get("run", {}).get("status")
+        if status == "success":
+            return "success", ""
+        if status == "accuracy_failed":
+            return "accuracy_failed", runner_record.get("verification", {}).get(
+                "fail_reason", "")
+        if status:  # config_error / unsupported
+            return status, runner_record.get("run", {}).get("fail_detail", "")
+    m = re.findall(r"unrecoverable execution failure: (.*)", stderr_text)
+    reason = m[-1].strip() if m else ""
+    if "host memory budget" in stderr_text:
+        return "host_budget", reason or "host memory budget exceeded"
+    low = stderr_text.lower()
+    if ("device memory budget" in stderr_text or "out of memory" in low
+            or "outofmemory" in low.replace(" ", "") or "oom" in low.split()):
+        return "device_budget", reason or "device memory/OOM"
+    if rc == 0:
+        return "success", ""
+    if rc == 2:
+        return "config_error", reason or "runner exit 2"
+    if rc == 3:
+        return "accuracy_failed", reason
+    return "runtime_error", reason or f"mpirun exit {rc}"
 
 ROOT = Path(__file__).resolve().parents[3]
-CODECS = ("hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec")
-CONTROLS = ("abs", "rms", "fidelity")
+PROFILES = ("triangle-aos", "triangle-soa", "rss-aos", "rss-soa")
 GOOD_STATUSES = {"success", "accuracy_failed"}
 
 
@@ -52,9 +107,7 @@ def git_identity():
 
 
 def configurations():
-    return [{"id": "raw", "codec": "raw", "control": "abs"}] + [
-        {"id": f"{codec}_{control}", "codec": codec, "control": control}
-        for codec in CODECS for control in CONTROLS]
+    return [{"id": profile} for profile in PROFILES]
 
 
 def selection_jobs(path):
@@ -214,18 +267,11 @@ def benchmark_command(job, config, args, reference, output, meta):
         command.append("--allow-run-as-root")
     command.extend(args.mpirun_arg)
     command += [str(Path(args.runner).resolve()), "--qasm", job["absolute_qasm"],
-                "--meta", str(meta), "--mode", "blocked", "--codec", config["codec"],
-                "--error-control", config["control"], "--warmup", str(args.warmup),
-                "--repeats", str(args.repeats), "--verify", "ref-h", "--h-min", repr(args.h_min),
+                "--meta", str(meta), "--fidelity-profile", config["id"],
+                "--abs-budget", repr(args.abs_budget), "--warmup", str(args.warmup),
+                "--repeats", str(args.repeats), "--verify", "ref-h",
                 "--state-format", "binary-fp64", "--state-file", str(reference),
                 "--label", f"{job['case']}.{config['id']}", "--out", str(output)]
-    if config["codec"] != "raw":
-        if config["control"] == "abs":
-            command += ["--epsilon", repr(args.abs_alpha * 2.0 ** (-job["qubits"] / 2))]
-        elif config["control"] == "rms":
-            command += ["--rms-tolerance", repr(args.rms_tolerance)]
-        else:
-            command += ["--fidelity-target", repr(args.h_min)]
     return command
 
 
@@ -239,21 +285,17 @@ def classify_outcome(rc, stderr, runner_record, timed_out):
 
 def validate_config(record, config, args, plan):
     actual = record["config"]
-    expected = {"mode": "blocked", "codec": config["codec"], "error_control": config["control"],
+    expected = {"fidelity_profile": config["id"], "abs_budget": args.abs_budget,
+                "fidelity_target": 1.0 - args.abs_budget,
+                "fidelity_accumulation": "rss_empirical" if config["id"].startswith("rss-") else "triangle",
+                "fidelity_layout": "planar" if config["id"].endswith("-soa") else "interleaved",
+                "workspace_layout": "soa" if config["id"].endswith("-soa") else "aos",
                 "block_qubits": plan["block_qubits"], "group_qubits": plan["group_qubits"],
                 "requested_block_qubits": 0, "requested_group_qubits": 0,
                 "aggregate_blocks": 8, "aggregate_bytes": 4 << 20,
                 "device_memory_budget_mb": 0, "host_memory_budget_mb": 0,
                 "window_host_budget_mb": 0, "warmup": args.warmup, "repeats": args.repeats,
-                "queries": 0, "verify_mode": "ref-h", "h_min": args.h_min,
-                "fidelity_min": None, "norm_tol": None}
-    if config["codec"] != "raw":
-        if config["control"] == "abs":
-            expected["abs_error_bound"] = args.abs_alpha * 2.0 ** (-plan["num_qubits"] / 2)
-        elif config["control"] == "rms":
-            expected["rms_tolerance"] = args.rms_tolerance
-        else:
-            expected["fidelity_target"] = args.h_min
+                "queries": 0, "verify_mode": "ref-h", "fidelity_min": None, "norm_tol": None}
     for key, value in expected.items():
         if actual[key] != value:
             raise ValueError(f"runner changed requested/native configuration: {key}={actual[key]!r}, expected {value!r}")
@@ -320,10 +362,12 @@ def summarize(args, jobs):
     records, sample_rows, detail = [], [], []
     for path in sorted((root / "records").glob("*.json")):
         rec = json.loads(path.read_text())
+        if rec.get("schema") != "compqsim.corpus-point/2" or rec.get("config_id") not in PROFILES:
+            raise ValueError("retired corpus result schema/profile requires its archived summarizer")
         if rec["case"] not in by_case:
             raise ValueError("record outside selected corpus")
         records.append(rec)
-        row = {key: rec.get(key) for key in ("case", "family", "config_id", "codec", "control",
+        row = {key: rec.get(key) for key in ("case", "family", "config_id",
                                             "status", "failure_reason", "qasm_sha256", "duration_s")}
         job = by_case[rec["case"]]
         row.update(view=job["view"], parameter_status=job["parameter_status"],
@@ -341,18 +385,12 @@ def summarize(args, jobs):
                        quality_passes=sum(x["quality_eligible"] for x in samples),
                        repeats=len(samples), quality_eligible=all(x["quality_eligible"] for x in samples))
             for sample in samples:
-                sample_rows.append({**{k: row[k] for k in ("case", "family", "config_id", "codec", "control")},
+                sample_rows.append({**{k: row[k] for k in ("case", "family", "config_id")},
                                     **{k: v for k, v in sample.items() if k != "storage"}})
         else:
             row["quality_eligible"] = False
         detail.append(row)
     lookup = {(x["case"], x["config_id"]): x for x in detail}
-    for row in detail:
-        for baseline in ("raw", "hipsz_abs"):
-            base = lookup.get((row["case"], baseline))
-            row[f"speedup_vs_{baseline}"] = (
-                base["wall_median_ms"] / row["wall_median_ms"]
-                if base and base["quality_eligible"] and row["quality_eligible"] else None)
     groups = defaultdict(list)
     for job in jobs:
         groups[(job["family"], job["view"], job["parameter_status"])].append(job)
@@ -370,18 +408,9 @@ def summarize(args, jobs):
                        "statuses": dict(Counter(r["status"] for r in rows)),
                        "all_measured": aggregate(measured, by_case),
                        "eligible_only": aggregate(eligible, by_case)}
-            for baseline in ("raw", "hipsz_abs"):
-                pairs = [r for r in eligible if r[f"speedup_vs_{baseline}"] is not None]
-                weights = hierarchical_weights([by_case[r["case"]] for r in pairs])
-                summary[f"paired_{baseline}"] = {
-                    "count": len(pairs), "cases": sorted(r["case"] for r in pairs),
-                    "speedup_geomean": math.exp(sum(weights[r["case"]] * math.log(r[f"speedup_vs_{baseline}"])
-                                                      for r in pairs)) if pairs else None,
-                    "candidate": aggregate(pairs, by_case),
-                    "baseline": aggregate([lookup[(r["case"], baseline)] for r in pairs], by_case)}
             summaries.append(summary)
-    atomic_json(root / "summary.json", {"schema": "compqsim.corpus-summary/1",
-                "generated_utc": utc(), "expected_points": len(jobs)*16,
+    atomic_json(root / "summary.json", {"schema": "compqsim.corpus-summary/2",
+                "generated_utc": utc(), "expected_points": len(jobs)*len(PROFILES),
                 "recorded_points": len(records), "statuses": dict(Counter(r["status"] for r in records)),
                 "groups": summaries})
     for name, rows in (("per-run.csv", sample_rows), ("per-circuit.csv", detail)):
@@ -390,7 +419,7 @@ def summarize(args, jobs):
             writer = csv.DictWriter(stream, columns)
             writer.writeheader()
             writer.writerows(rows)
-    print(json.dumps({"recorded": len(records), "expected": len(jobs)*16,
+    print(json.dumps({"recorded": len(records), "expected": len(jobs)*len(PROFILES),
                       "statuses": dict(Counter(r["status"] for r in records))}), flush=True)
 
 
@@ -401,8 +430,7 @@ def freeze_manifest(args, selection, jobs):
                 "reference_exporter_sha256": sha256_file(args.reference_exporter),
                 "driver_sha256": sha256_file(__file__),
                 "native_planner_defaults": True, "final_state_only": True,
-                "warmup": args.warmup, "repeats": args.repeats, "h_min": args.h_min,
-                "abs_alpha": args.abs_alpha, "rms_tolerance": args.rms_tolerance,
+                "warmup": args.warmup, "repeats": args.repeats, "abs_budget": args.abs_budget,
                 "mpirun": str(Path(args.mpirun).resolve()), "mpirun_args": args.mpirun_arg,
                 "env": {k: os.environ.get(k) for k in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
                         "OMP_NUM_THREADS", "LD_LIBRARY_PATH", "HSA_FORCE_FINE_GRAIN_PCIE")}}
@@ -412,11 +440,11 @@ def freeze_manifest(args, selection, jobs):
         if saved["identity"] != identity:
             raise ValueError("run identity differs; resume requires identical binaries and protocol")
         return saved
-    saved = {"schema": "compqsim.corpus-run/1", "identity": identity,
+    saved = {"schema": "compqsim.corpus-run/2", "identity": identity,
              "started_utc": utc(), "git": git_identity(), "host": platform.platform(),
              "hostname": platform.node(), "dataset_id": selection["dataset_id"],
              "families": dict(Counter(j["family"] for j in jobs)), "configurations": configurations(),
-             "expected_points": len(jobs)*16,
+             "expected_points": len(jobs)*len(PROFILES),
              "selection": [{k: j[k] for k in ("case", "family", "qasm_sha256", "metadata_sha256",
                                              "view", "parameter_status", "subfamily", "structural_stratum")}
                            for j in jobs]}
@@ -461,13 +489,13 @@ def run_matrix(args, selection, all_jobs, selected):
                         raise ValueError("runner input hash mismatch")
                     if runner_record["source"]["reference_sha256"] != ref_meta["sha256"]:
                         raise ValueError("runner reference hash mismatch")
-                    samples = extract_samples(runner_record, args.repeats, job["qubits"], args.h_min,
+                    samples = extract_samples(runner_record, args.repeats, job["qubits"], 1.0 - args.abs_budget,
                                               expected_stages=plan["stages"])
                     status = "success" if all(s["quality_eligible"] for s in samples) else "accuracy_failed"
                 except (KeyError, TypeError, ValueError) as exc:
                     status, reason = "data_error", str(exc)
-            record = {"schema": "compqsim.corpus-point/1", "case": job["case"], "family": job["family"],
-                      "config_id": config["id"], "codec": config["codec"], "control": config["control"],
+            record = {"schema": "compqsim.corpus-point/2", "case": job["case"], "family": job["family"],
+                      "config_id": config["id"], "abs_budget": args.abs_budget,
                       "qasm_sha256": job["qasm_sha256"], "reference_sha256": ref_meta["sha256"],
                       "status": status, "failure_reason": reason, "rc": rc, "duration_s": duration,
                       "command": command, "plan": plan, "samples": samples,
@@ -496,21 +524,22 @@ def main():
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--h-min", type=float, default=.999)
-    parser.add_argument("--abs-alpha", type=float, default=.001)
-    parser.add_argument("--rms-tolerance", type=float, default=.001)
+    parser.add_argument("--abs-budget", type=float, default=.001)
     parser.add_argument("--mpirun", default="/opt/mpi/bin/mpirun")
     parser.add_argument("--mpirun-arg", action="append", default=[])
     args = parser.parse_args()
     if args.reference_workers < 1 or args.reference_workers > 8 or args.repeats < 1 or args.warmup < 0:
         parser.error("workers must be 1..8, repeats positive and warmup nonnegative")
+    if (not math.isfinite(args.abs_budget) or not 0 <= args.abs_budget < 1 or
+            (args.abs_budget > 0 and 1.0 - args.abs_budget == 1.0)):
+        parser.error("--abs-budget must be zero or a finite value in (0,1) with representable H<1")
     selection, jobs = selection_jobs(args.selection)
     selected = pilot_jobs(jobs) if args.pilot else jobs
     if args.only_case:
         selected = [j for j in selected if j["case"] in args.only_case]
         if {j["case"] for j in selected} != set(args.only_case):
             parser.error("unknown or excluded --only-case")
-    print(json.dumps({"action": args.action, "circuits": len(selected), "points": len(selected)*16,
+    print(json.dumps({"action": args.action, "circuits": len(selected), "points": len(selected)*len(PROFILES),
                       "families": dict(Counter(j["family"] for j in selected)),
                       "configurations": configurations(), "native_planner_defaults": True}), flush=True)
     if args.dry_run:

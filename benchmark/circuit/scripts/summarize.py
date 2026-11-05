@@ -1,212 +1,124 @@
 #!/usr/bin/env python3
-"""汇总 sweep 结果(results.jsonl)为 CSV 与 Markdown(需求 R6/最终报告)。
+"""Summarize current four-profile sweep JSONL as CSV and Markdown.
 
-- CSV:固定列,缺失值留空(不填 0),便于后续任何工具消费;
-- Markdown:
-    * 状态计数总览;
-    * 分族×模式明细表(规模 → 中位墙钟 / payload 压缩率 / fidelity / 状态);
-    * raw vs hipSz 配对表:同 实例×b/g×ranks×规模 的 blocked-raw 与
-      blocked-hipsz(同 alpha 组)中位墙钟之比 —— 仅当双方均 success
-      时给出;accuracy_failed 的 hipsz 点不参与速度比(不以牺牲 fidelity
-      的点宣称提速,需求 §9);
-    * 失败/未运行清单(带原因),保证失败结果可见。
-
-用法:
-  python3 benchmark/circuit/scripts/summarize.py --results build/benchmark-results/smoke
+Every result is retained, including failed H and CR<1. Missing measurements stay
+blank. H is the only acceptance quantity; normalized F and norm are descriptive.
+Historical codec/control matrices require their archived summarizer.
 """
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import csv
 import json
-from collections import defaultdict
 from pathlib import Path
 
+PROFILES = ("triangle-aos", "triangle-soa", "rss-aos", "rss-soa")
 CSV_COLUMNS = [
-    "job_id", "family", "size", "mode", "ranks", "b", "g", "epsilon",
-    "epsilon_alpha", "verify", "repeats", "status", "failure_reason",
-    "duration_s",
+    "job_id", "family", "size", "fidelity_profile", "abs_budget", "fidelity_target",
+    "ranks", "b", "g", "verify", "repeats", "status", "failure_reason", "duration_s",
     "wall_median_ms", "wall_iqr_ms", "wall_min_ms", "wall_max_ms",
-    "host_submit_ms_last", "device_ms_last", "init_wall_ms_last",
-    "execute_wall_ms_last",
+    "host_submit_ms_last", "device_ms_last", "init_wall_ms_last", "execute_wall_ms_last",
+    "compression_ratio", "raw_state_bytes", "serialized_state_bytes", "payload_bytes",
     "payload_ratio", "materialization_amplification", "raw_fallback_ratio",
-    "persistent_payload_bytes", "persistent_reserved_bytes",
-    "pool_idle_retained_bytes", "device_resident_bytes",
-    "host_peak_transient_bytes", "blocks_materialized", "blocks_encoded",
-    "encode_calls_hipsz", "encode_calls_raw", "raw_fallbacks",
-    "performance_collected", "encode_rounds",
-    "fidelity", "norm", "l2_phase_aligned", "norm_dev",
-    "raw_state_bytes", "qasm_sha256", "runner_status", "mpirun_cmd",
+    "persistent_payload_bytes", "persistent_reserved_bytes", "pool_idle_retained_bytes",
+    "device_resident_bytes", "host_peak_transient_bytes", "blocks_materialized", "blocks_encoded",
+    "encode_calls_lossy", "encode_calls_raw", "raw_fallbacks", "codec_prepare_ms",
+    "codec_compress_ms", "codec_validation_ms", "codec_decode_ms",
+    "performance_collected", "encode_rounds", "H", "normalized_F", "norm",
+    "l2_phase_aligned", "norm_dev", "qasm_sha256", "runner_status", "mpirun_cmd",
 ]
 
 
-def runner_field(rec: dict, section: str, key: str):
-    rr = rec.get("runner_record") or {}
-    return (rr.get(section) or {}).get(key)
-
-
-def fmt(v, digits=6):
-    if v is None:
+def fmt(value, digits=6):
+    if value is None:
         return ""
-    if isinstance(v, float):
-        return f"{v:.{digits}g}"
-    return str(v)
+    return f"{value:.{digits}g}" if isinstance(value, float) else str(value)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--results", required=True, help="sweep 结果目录")
-    ap.add_argument("--jsonl", default=None,
-                    help="显式 JSONL 路径(默认 <results>/results.jsonl)")
-    args = ap.parse_args()
+def summarize_row(record):
+    runner = record.get("runner_record") or {}
+    config = runner.get("config") or {}
+    profile = record.get("fidelity_profile", config.get("fidelity_profile"))
+    if profile not in PROFILES and record.get("status") == "success":
+        raise ValueError("retired sweep profile/schema requires its archived summarizer")
+    if profile is not None and profile not in PROFILES:
+        raise ValueError("unknown four-profile result")
+    timing = runner.get("timing") or {}
+    last = (timing.get("reps") or [{}])[-1]
+    stats = runner.get("stats") or {}
+    quality = last.get("verification") or runner.get("verification") or {}
+    storage = last.get("storage") or {}
+    metrics = runner.get("metrics") or {}
+    raw, stored = storage.get("raw_state_bytes"), storage.get("serialized_state_bytes")
+    norm = quality.get("norm")
+    row = {key: record.get(key) for key in
+           ("job_id", "family", "size", "ranks", "b", "g", "verify", "repeats",
+            "status", "failure_reason", "duration_s", "mpirun_cmd")}
+    row.update(
+        fidelity_profile=profile,
+        abs_budget=record.get("abs_budget", config.get("abs_budget")),
+        fidelity_target=config.get("fidelity_target"),
+        compression_ratio=raw / stored if isinstance(raw, (int, float)) and
+            isinstance(stored, (int, float)) and stored > 0 else None,
+        raw_state_bytes=raw, serialized_state_bytes=stored, payload_bytes=storage.get("payload_bytes"),
+        H=quality.get("H"), normalized_F=quality.get("fidelity"), norm=norm,
+        l2_phase_aligned=quality.get("l2_phase_aligned"),
+        norm_dev=abs(norm - 1.0) if isinstance(norm, (int, float)) else None,
+        qasm_sha256=(runner.get("source") or {}).get("qasm_sha256"),
+        runner_status=(runner.get("run") or {}).get("status"))
+    for key in ("wall_median_ms", "wall_iqr_ms", "wall_min_ms", "wall_max_ms"):
+        row[key] = timing.get(key)
+    for key in ("host_submit_ms", "device_ms", "init_wall_ms", "execute_wall_ms"):
+        row[key + "_last"] = last.get(key)
+    for key in ("payload_ratio", "materialization_amplification", "raw_fallback_ratio"):
+        row[key] = metrics.get(key)
+    for key in ("persistent_payload_bytes", "persistent_reserved_bytes", "pool_idle_retained_bytes",
+                "device_resident_bytes", "host_peak_transient_bytes", "blocks_materialized",
+                "blocks_encoded", "encode_calls_lossy", "encode_calls_raw", "raw_fallbacks",
+                "codec_prepare_ms", "codec_compress_ms", "codec_validation_ms", "codec_decode_ms",
+                "performance_collected", "encode_rounds"):
+        row[key] = stats.get(key)
+    return row
 
-    results_dir = Path(args.results)
-    jsonl = Path(args.jsonl) if args.jsonl else results_dir / "results.jsonl"
-    records = []
-    for line in jsonl.read_text().splitlines():
-        line = line.strip()
-        if line:
-            records.append(json.loads(line))
 
-    # ---- CSV ----
-    csv_path = results_dir / "summary.csv"
-    with open(csv_path, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(CSV_COLUMNS)
-        for rec in records:
-            rr = rec.get("runner_record") or {}
-            timing = rr.get("timing") or {}
-            reps = timing.get("reps") or []
-            last = reps[-1] if reps else {}
-            stats = rr.get("stats") or {}
-            ver = rr.get("verification") or {}
-            metrics = rr.get("metrics") or {}
-            norm = ver.get("norm")
-            row = {
-                "job_id": rec.get("job_id"),
-                "family": rec.get("family"),
-                "size": rec.get("size"),
-                "mode": rec.get("mode"),
-                "ranks": rec.get("ranks"),
-                "b": rec.get("b"), "g": rec.get("g"),
-                "epsilon": rec.get("epsilon"),
-                "epsilon_alpha": rec.get("epsilon_alpha"),
-                "verify": rec.get("verify"),
-                "repeats": rec.get("repeats"),
-                "status": rec.get("status"),
-                "failure_reason": rec.get("failure_reason"),
-                "duration_s": rec.get("duration_s"),
-                "wall_median_ms": timing.get("wall_median_ms"),
-                "wall_iqr_ms": timing.get("wall_iqr_ms"),
-                "wall_min_ms": timing.get("wall_min_ms"),
-                "wall_max_ms": timing.get("wall_max_ms"),
-                "host_submit_ms_last": last.get("host_submit_ms"),
-                "device_ms_last": last.get("device_ms"),
-                "init_wall_ms_last": last.get("init_wall_ms"),
-                "execute_wall_ms_last": last.get("execute_wall_ms"),
-                "payload_ratio": metrics.get("payload_ratio"),
-                "materialization_amplification": metrics.get("materialization_amplification"),
-                "raw_fallback_ratio": metrics.get("raw_fallback_ratio"),
-                "persistent_payload_bytes": stats.get("persistent_payload_bytes"),
-                "persistent_reserved_bytes": stats.get("persistent_reserved_bytes"),
-                "pool_idle_retained_bytes": stats.get("pool_idle_retained_bytes"),
-                "device_resident_bytes": stats.get("device_resident_bytes"),
-                "host_peak_transient_bytes": stats.get("host_peak_transient_bytes"),
-                "blocks_materialized": stats.get("blocks_materialized"),
-                "blocks_encoded": stats.get("blocks_encoded"),
-                "encode_calls_hipsz": stats.get("encode_calls_hipsz"),
-                "encode_calls_raw": stats.get("encode_calls_raw"),
-                "raw_fallbacks": stats.get("raw_fallbacks"),
-                "performance_collected": stats.get("performance_collected"),
-                "encode_rounds": stats.get("encode_rounds"),
-                "fidelity": ver.get("fidelity"),
-                "norm": norm,
-                "l2_phase_aligned": ver.get("l2_phase_aligned"),
-                "norm_dev": (abs(norm - 1.0) if isinstance(norm, float) else None),
-                "raw_state_bytes": metrics.get("raw_state_bytes"),
-                "qasm_sha256": runner_field(rec, "source", "qasm_sha256"),
-                "runner_status": (rr.get("run") or {}).get("status"),
-                "mpirun_cmd": rec.get("mpirun_cmd"),
-            }
-            w.writerow([fmt(row[c]) for c in CSV_COLUMNS])
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--results", required=True)
+    parser.add_argument("--jsonl", help="defaults to <results>/results.jsonl")
+    args = parser.parse_args()
+    results = Path(args.results)
+    source = Path(args.jsonl) if args.jsonl else results / "results.jsonl"
+    records = [json.loads(line) for line in source.read_text().splitlines() if line.strip()]
+    rows = [summarize_row(record) for record in records]
+    csv_path = results / "summary.csv"
+    with csv_path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, CSV_COLUMNS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: fmt(row.get(column)) for column in CSV_COLUMNS})
 
-    # ---- Markdown ----
-    md = ["# 电路基准汇总", "",
-          f"- 来源: `{jsonl}`",
-          f"- 记录数: {len(records)}", ""]
-    counts = defaultdict(int)
-    for rec in records:
-        counts[rec.get("status", "?")] += 1
-    md += ["## 状态总览", "",
-           "| 状态 | 数量 |", "|---|---|"]
-    for status in sorted(counts):
-        md.append(f"| {status} | {counts[status]} |")
-    md.append("")
-
-    md += ["## 分组明细(family × mode)", "",
-           "| family | mode | b | g | ranks | size | 状态 | median(ms) | "
-           "payload比 | fidelity | norm | 备注 |",
-           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
-    for rec in records:
-        rr = rec.get("runner_record") or {}
-        timing = rr.get("timing") or {}
-        ver = rr.get("verification") or {}
-        metrics = rr.get("metrics") or {}
-        note = rec.get("failure_reason") or ""
-        md.append(
-            f"| {rec.get('family','')} | {rec.get('mode','')} "
-            f"| {rec.get('b','')} | {rec.get('g','')} | {rec.get('ranks','')} "
-            f"| {rec.get('size','')}q | {rec.get('status','')} "
-            f"| {fmt(timing.get('wall_median_ms'), 5)} "
-            f"| {fmt(metrics.get('payload_ratio'), 4)} "
-            f"| {fmt(ver.get('fidelity'), 6)} | {fmt(ver.get('norm'), 6)} "
-            f"| {note[:60]} |")
-    md.append("")
-
-    # raw vs hipSz 配对(同 family/size/b/g/ranks;raw=blocked-raw 或 dense-raw)
-    by_key = defaultdict(dict)
-    for rec in records:
-        if rec.get("status") != "success":
-            continue
-        rr = rec.get("runner_record") or {}
-        median = (rr.get("timing") or {}).get("wall_median_ms")
-        if median is None:
-            continue
-        key = (rec.get("family"), rec.get("size"), rec.get("b"), rec.get("g"),
-               rec.get("ranks"))
-        mode = rec.get("mode")
-        if mode in ("blocked-raw", "dense-raw"):
-            by_key[key].setdefault("raw", (mode, median))
-        elif mode == "blocked-hipsz":
-            by_key[key].setdefault("hipsz", (mode, median, rec.get("epsilon")))
-    pairs = [(k, v) for k, v in by_key.items() if "raw" in v and "hipsz" in v]
-    if pairs:
-        md += ["## raw / hipSZ 配对(仅双方均 success;fidelity 门槛未过的点"
-               "不参与速度比)", "",
-               "| family | size | b | g | ranks | raw 模式 | raw(ms) | "
-               "hipsz(ms) | epsilon | speedup(raw/hipsz) |",
-               "|---|---|---|---|---|---|---|---|---|---|"]
-        for key in sorted(pairs, key=lambda kv: (kv[0][0], kv[0][1] or 0)):
-            (family, size, b, g, ranks), v = key
-            raw_mode, raw_ms = v["raw"]
-            _, hip_ms, eps = v["hipsz"]
-            md.append(f"| {family} | {size}q | {b} | {g} | {ranks} "
-                      f"| {raw_mode} | {fmt(raw_ms,5)} | {fmt(hip_ms,5)} "
-                      f"| {fmt(eps,3)} | {fmt(raw_ms / hip_ms, 4)} |")
-        md.append("")
-
-    problems = [r for r in records if r.get("status") not in ("success",)]
+    lines = ["# Four-profile circuit benchmark", "", f"Source: {source}", "",
+             "CR uses FP32 raw bytes / the complete serialized final state, including metadata.",
+             "H is unnormalized and is the only acceptance quantity. F and norm are descriptive.",
+             "Failed H and CR<1 rows remain visible; missing measurements stay blank.", "",
+             "| Status | Count |", "|---|---:|"]
+    for status, count in sorted(Counter(row.get("status") or "?" for row in rows).items()):
+        lines.append(f"| {status} | {count} |")
+    lines += ["", "| Family | Profile | b | g | Ranks | Qubits | Status | Median ms | CR | H | F |",
+              "|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|"]
+    for row in rows:
+        values = [row.get(key) for key in ("family", "fidelity_profile", "b", "g", "ranks", "size",
+                                           "status", "wall_median_ms", "compression_ratio", "H", "normalized_F")]
+        lines.append("| " + " | ".join(fmt(value) for value in values) + " |")
+    problems = [row for row in rows if row.get("status") != "success"]
     if problems:
-        md += ["## 失败 / 未运行清单", "",
-               "| job | 状态 | 原因 |", "|---|---|---|"]
-        for rec in problems:
-            md.append(f"| {rec.get('job_id')} | {rec.get('status')} "
-                      f"| {(rec.get('failure_reason') or rec.get('reason') or '')[:100]} |")
-        md.append("")
-
-    md_path = results_dir / "summary.md"
-    md_path.write_text("\n".join(md) + "\n")
+        lines += ["", "| Job | Status | Reason |", "|---|---|---|"]
+        for row in problems:
+            lines.append(f"| {row.get('job_id') or ''} | {row.get('status') or ''} | "
+                         f"{(row.get('failure_reason') or '')[:100]} |")
+    md_path = results / "summary.md"
+    md_path.write_text("\n".join(lines) + "\n")
     print(f"wrote {csv_path}")
     print(f"wrote {md_path}")
 

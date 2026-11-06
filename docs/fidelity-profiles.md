@@ -42,7 +42,7 @@ The scalar packet and gate workspace layout match: AoS profiles use one interlea
 | backend/hip/execution_context.hip | Owns codec workspace, candidate summaries, and applies retained gain | GPU codec/gain/transaction tests |
 | block_format.* and wire_format.* | Current packet validation and complete storage/transport byte contracts | CPU malformed-packet/wire tests; GPU round trips |
 | options, plan_digest, circuit_bench | Exactly four strategy/layout combinations, one original budget double, reproducible identity and H/bytes/timing evidence | CPU options/digest/benchmark helper tests |
-| cmake/hippfpl.cmake | Fixes native dependency at 23a6cab30c06b8c22ab44df2385fad103c0fb06f | Exact revision/dirty-source guards; HIP build |
+| cmake/hippfpl.cmake | Pins the Raw FP32 SDK main revision and links hippfpl::raw_fp32 | Exact revision/dirty-source guards; HIP build |
 
 No gate grouping, block partition, or execution-plan algorithm was changed.
 
@@ -50,7 +50,7 @@ No gate grouping, block partition, or execution-plan algorithm was changed.
 
 The active implementation also removes fixed ABS, bare RMS, PlaneRMS proposals, baseline prediction, direct hipSZ/PFPL/pcodec alternatives, and their dedicated fields/tests. It removes subtractive dither and PTD1/PTD2 packets; dither participation counts; calibration/mixed RMS proposals; gate-count budget experiments; two-tolerance plane proposals; old low-response probes and recalibration; first-growth research caps; always-normalized proposal variants; arbitrary gentle/final-search combinations; and abandoned async-thread/fused-decode prototypes. The historical research runner directory is removed. Old research CMake cache options and removed CLI selectors fail explicitly.
 
-PTD historical packets remain readable by archived old programs. The current parser rejects them. Accepted ABS quantization boundaries, selective-grid correction, and native arithmetic are preserved.
+PTD and PQG1/PQG2 historical packets remain readable by archived old programs. Current decoders reject these versions. This integration explicitly rolls back the two native quantization/grid repairs and retains the original PFPL Raw arithmetic and normal 16-byte packet header. Actual decoded ABS checking and the existing exact fallback remain unchanged; no new tolerance or control mechanism is added. Historical four-profile results stay archived under their original dependency and do not establish results for this rollback.
 
 ## Archive and restoration
 

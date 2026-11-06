@@ -15,9 +15,6 @@
 
 #include "backend/hip/planar_codec.hpp"
 #include "hip/support/hip_context.hpp"
-#if COMPQSIM_TESTS_WITH_HIPPFPL
-#include <hippfpl/fp32_format.hpp>
-#endif
 
 namespace {
 using compqsim::backend::hip::PlanarCodec;
@@ -176,8 +173,8 @@ TEST_CASE("fused absolute preflight preserves integer conversion boundaries", "[
   }
 }
 
-TEST_CASE("PFPL AoS quantization boundaries retain ABS without packet expansion",
-          "[hip][interleaved][quantizer-boundary]") {
+TEST_CASE("native ABS escapes use the existing exact fallback",
+          "[hip][interleaved][abs-rejection]") {
   compqsim::test::HipContext context;
   constexpr std::size_t n = 4096;
   // These exact FP32 values repeatedly escaped quantization in the 24q QFT
@@ -196,31 +193,16 @@ TEST_CASE("PFPL AoS quantization boundaries retain ABS without packet expansion"
   for (std::size_t i = 0; i < n; ++i)
     input[i] = C(value(bits[(2 * i) % 11]), value(bits[(2 * i + 1) % 11]));
   Buffer source(n), decoded(n);
-  for (const std::string name : {"pfpl_raw"}) {
-    CAPTURE(name);
-    PlanarCodec codec(n, context.stream(), compqsim::WorkspaceLayout::kAoS);
-    source.upload(input, context.stream());
-    const auto encoded = codec.encode(source.input(), bound);
-    REQUIRE(encoded.meta.codec == name);
-    CHECK(std::get<compqsim::compression::InterleavedParams>(encoded.meta.params).error_bound == bound);
-    CHECK(encoded.stats.effective_bounds[0] == bound);
-    std::uint32_t header[4]{};
-    REQUIRE(hipMemcpy(header, encoded.device_payload, sizeof(header), hipMemcpyDeviceToHost) == hipSuccess);
-    CHECK(header[0] == n * sizeof(C));
-    CHECK(header[1] == hippfpl::kFp32SelectiveGridPacketMagic);
-    CHECK(double(value(header[2])) == bound);
-    CHECK(value(header[3]) > 0.0f);
-    CHECK(double(value(header[3])) < bound);
-    if (name == "pfpl_raw")
-      CHECK(encoded.meta.payload_len < n * sizeof(C) / 2);
-    codec.decode(encoded.meta, encoded.device_payload, decoded.output());
-    const auto actual = decoded.read(context.stream());
-    for (std::size_t i = 0; i < n; ++i) {
-      CHECK(std::abs(double(actual[i].real()) - double(input[i].real())) <= bound);
-      CHECK(std::abs(double(actual[i].imag()) - double(input[i].imag())) <= bound);
-    }
-    check_quality(encoded.quality, input, actual);
-  }
+  PlanarCodec codec(n, context.stream(), compqsim::WorkspaceLayout::kAoS);
+  source.upload(input, context.stream());
+  const auto encoded = codec.encode(source.input(), bound);
+  CHECK(encoded.stats.native_compress_calls == 1);
+  CHECK(encoded.stats.abs_rejected);
+  REQUIRE(encoded.meta.codec == "raw");
+  codec.decode(encoded.meta, encoded.device_payload, decoded.output());
+  const auto actual = decoded.read(context.stream());
+  CHECK(std::memcmp(actual.data(), input.data(), n * sizeof(C)) == 0);
+  check_quality(encoded.quality, input, actual);
 }
 
 TEST_CASE("interleaved exact fallback preserves input bits and never calls unsafe native quantization",

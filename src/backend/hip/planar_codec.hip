@@ -10,18 +10,11 @@
 #include <utility>
 
 #if COMPQSIM_HIPPFPL
-#include <hippfpl/codec.hpp>
-#include <hippfpl/fp32_format.hpp>
+#include <hippfpl/raw_codec.hpp>
 #endif
 
 namespace compqsim::backend::hip {
 namespace {
-#if COMPQSIM_HIPPFPL
-static_assert(compression::kPfplFp32GridPacketMagic == hippfpl::kFp32GridPacketMagic);
-static_assert(compression::kPfplFp32SelectiveGridPacketMagic == hippfpl::kFp32SelectiveGridPacketMagic);
-static_assert(compression::kPfplFp32ChunkGridFlag == hippfpl::kFp32ChunkGridFlag);
-static_assert(compression::kPfplFp32ChunkLengthMask == hippfpl::kFp32ChunkLengthMask);
-#endif
 using compression::BlockQuality;
 using compression::PayloadLayout;
 using compression::PlaneKind;
@@ -256,30 +249,19 @@ __global__ void validate_native_packet(const unsigned char* packet, std::size_t 
     const std::size_t bytes = n * sizeof(float), chunks = (bytes + 16383) / 16384;
     const auto header = load_le(packet, 8);
     const auto version = unsigned(header >> 32);
-    const bool selective = version == compression::kPfplFp32SelectiveGridPacketMagic;
     constexpr std::size_t header_bytes = 16;
     const float advertised = __uint_as_float(unsigned(load_le(packet + 8, 4)));
-    bool format_valid = version == 0 && load_le(packet + 12, 4) == 0;
-#if COMPQSIM_HIPPFPL
-    if (version == hippfpl::kFp32GridPacketMagic || selective) {
-      const float grid = __uint_as_float(unsigned(load_le(packet + 12, 4)));
-      // The smaller grid is a reconstruction parameter. The block metadata
-      // and strict round-trip check retain the advertised ABS allowance.
-      format_valid = grid >= std::numeric_limits<float>::min() &&
-                     isfinite(grid) && grid <= advertised;
-    }
-#endif
+    // Bytes 12..15 are native FP32 padding, not a reconstruction parameter.
+    const bool format_valid = version == 0;
     valid = (header & 0xffffffffULL) == bytes && format_valid &&
             stored >= header_bytes + 2 * chunks && double(advertised) == eb;
     std::size_t total = header_bytes + 2 * chunks;
     for (std::size_t i = 0; valid && i < chunks; ++i) {
       const auto entry = load_le(packet + header_bytes + 2 * i, 2);
-      const std::size_t len = std::size_t(selective ? entry & compression::kPfplFp32ChunkLengthMask : entry);
+      const std::size_t len = std::size_t(entry);
       const std::size_t left = bytes - i * 16384;
       valid = len && len <= (left < 16384 ? left : 16384) && total <= stored &&
-              len <= stored - total &&
-              !(selective && (entry & compression::kPfplFp32ChunkGridFlag) &&
-                len == (left < 16384 ? left : 16384));
+              len <= stored - total;
       total += len;
     }
     valid &= total == stored;
@@ -361,7 +343,7 @@ struct PlanarCodec::Impl {
   DeviceBuffer trial[2], packets[2], concat, reduction;
   std::shared_ptr<std::mutex> device_mutex;
 #if COMPQSIM_HIPPFPL
-  std::unique_ptr<hippfpl::Codec> native;
+  std::unique_ptr<hippfpl::RawCodec<float>> native;
 #endif
   Impl(std::size_t count, hipStream_t producing_stream, WorkspaceLayout working_layout)
       : n(count), layout(working_layout == WorkspaceLayout::kSoA ? PayloadLayout::kPlanar : PayloadLayout::kAoS),
@@ -384,7 +366,7 @@ struct PlanarCodec::Impl {
 #if COMPQSIM_HIPPFPL
     if (capacity) {
       std::lock_guard<std::mutex> lock(*device_mutex);
-      native = std::make_unique<hippfpl::Codec>(hippfpl::Backend::raw, hippfpl::ScalarType::fp32, native_values);
+      native = std::make_unique<hippfpl::RawCodec<float>>(native_values);
       scratch = native->workspace_bytes();
       if (native->max_compressed_bytes() != capacity)
         throw std::runtime_error("compqsim: native packet capacity changed");
@@ -488,9 +470,8 @@ struct PlanarCodec::Impl {
 #if COMPQSIM_HIPPFPL
     std::lock_guard<std::mutex> lock(*device_mutex);
     checked(hipMemsetAsync(static_cast<unsigned char*>(packets[p].data) + 12, 0, 4,
-                          native->stream()), "clear native FP32 header padding");
-    length = native->compress(input, packets[p].data, std::size_t(packets[p].bytes), double(eb));
-    checked(hipStreamSynchronize(native->stream()), "finish native encode");
+                          nullptr), "clear native FP32 header padding");
+    length = native->compress(input, packets[p].data, std::size_t(packets[p].bytes), eb);
 #endif
     if (!length || length > packets[p].bytes)
       throw std::runtime_error("compqsim: native compression returned invalid length");
@@ -505,7 +486,6 @@ struct PlanarCodec::Impl {
     if (read_result().flags[0]) throw std::invalid_argument("compqsim: invalid native plane header or extent");
     std::lock_guard<std::mutex> lock(*device_mutex);
     native->decompress(packets[p].data, length, output);
-    checked(hipStreamSynchronize(native->stream()), "finish native decode");
 #endif
   }
   PlanarEncodeResult encode_interleaved(ConstComplexView input, double bound) {

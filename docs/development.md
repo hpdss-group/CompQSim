@@ -10,14 +10,14 @@ cmake --build --preset cpu-release -j8
 ctest --preset cpu-release --output-on-failure
 ```
 
-设备构建只使用固定 hipPFPL 源码提交 23a6cab30c06b8c22ab44df2385fad103c0fb06f；当前容器目录为 /workspace/hipPFPL-four-profiles-refactor。cmake/hippfpl.cmake 校验 HEAD 与源码状态，在 CompQSim 构建树内编译，不写依赖目录。底层统一库的未用算法符号仍是它自身的链接依赖；CompQSim 不再暴露这些算法。
+设备构建只使用 cmake/hippfpl.cmake 中固定的 hipPFPL 主线提交；当前容器目录为 /workspace/hipPFPL-main。构建校验 HEAD 与源码状态，通过 add_subdirectory(EXCLUDE_FROM_ALL) 在 CompQSim 构建树内连接 hippfpl::raw_fp32，不写依赖目录，也不编译旧统一接口或未用算法。后端仅使用 hippfpl::RawCodec<float>，默认流同步完成，调用者保持输入就绪与每设备串行。
 
 ```bash
 source /opt/dtk-26.04/env.sh
 cmake --preset hip-release \
     -DCMAKE_HIP_COMPILER=/opt/dtk-26.04/llvm/bin/clang++ \
     -DCMAKE_HIP_ARCHITECTURES=gfx936 -DCOMPQSIM_WITH_MPI=ON \
-    -DCOMPQSIM_HIPPFPL_SOURCE_DIR=/workspace/hipPFPL-four-profiles-refactor \
+    -DCOMPQSIM_HIPPFPL_SOURCE_DIR=/workspace/hipPFPL-main \
     -DCOMPQSIM_CATCH2_SOURCE=/path/to/Catch2-v3.5.2
 cmake --build --preset hip-release -j8
 export LD_LIBRARY_PATH=/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib:/opt/dtk-26.04/.hyhal/hydm/lib:/opt/mpi/lib
@@ -32,9 +32,9 @@ CPU-only 构建可以验证控制器、格式、参数和公开头文件；它�
 
 四配置与一个预算的完整契约见[配置说明](fidelity-profiles.md)，CLI 帮助列出实际支持的参数。旧选择器显式报错。Options 内部的 raw 用于精确基础设施与参考验证，不是公开第五种有损配置。
 
-FP32 状态的工作集大小为 8×2^group_qubits 字节。AoS 直接编码交错标量流；SoA 直接编码两个平面。实际解码输出按请求的可表示 FP32 ABS 界校验，候选由 H 控制器整阶段验收后提交。存储字节包含块封套、有效载荷与一次全局 gain 元数据；scratch、allocator capacity、MPI framing 不计入压缩率。
+FP32 状态的工作集大小为 8×2^group_qubits 字节。AoS 直接编码交错标量流；SoA 直接编码两个平面。实际解码输出按请求的可表示 FP32 ABS 界校验，候选由 H 控制器整阶段验收后提交。本轮明确回退原生量化边界和细网格两项修复，恢复原始 PFPL 量化与网格；若实际解码越过 ABS 界，仍按既有规则精确回退，不增加容差或补偿机制。存储字节包含块封套、有效载荷与一次全局 gain 元数据；scratch、allocator capacity、MPI framing 不计入压缩率。
 
-当前 wire v2 的编码号保持 raw=0、pfpl_raw=3、zero=6；历史算法和 dither 包由归档旧程序读取。累加/RSS、gain、重试及末段行为不得通过任意研究开关拼接。
+当前 wire v2 的编码号保持 raw=0、pfpl_raw=3、zero=6；历史算法、dither 和 PQG1/PQG2 包由归档旧程序读取，当前解码只接受原生正常 16 字节头格式。FP32 头末四字节为 padding，不是量化网格。累加/RSS、gain、重试及末段行为不得通过任意研究开关拼接。
 
 ## 测试
 

@@ -10,7 +10,7 @@ cmake --build --preset cpu-release -j8
 ctest --preset cpu-release --output-on-failure
 ```
 
-设备构建只使用 cmake/hippfpl.cmake 中固定的 hipPFPL 主线提交；当前容器目录为 /workspace/hipPFPL-three-codecs。构建校验 HEAD 与源码状态，通过 add_subdirectory(EXCLUDE_FROM_ALL) 在 CompQSim 构建树内连接 hippfpl::fp32，不写依赖目录，也不编译旧统一接口或未用算法。后端使用 hippfpl::Codec<float> 与 Raw/XOR/Pcodec 三个 CodecKind，不引入运行时精度或其他算法。Raw/XOR 在默认流完成，Pcodec 保持原生私有 nonblocking 流；调用前完成输入 producer，返回时操作已完成，并保持每设备串行。SDK estimate 是 packet、device workspace、pinned host workspace 的唯一来源，Host 预算与 external ledger 实际计入后一项。
+设备构建只使用 cmake/hippfpl.cmake 中固定的 hipPFPL 三后端候选提交；当前容器目录为 /workspace/hipPFPL-three-codecs。GPU 验收通过后再推进本地 main/develop 并切换到主线工作树。构建校验 HEAD 与源码状态，通过 add_subdirectory(EXCLUDE_FROM_ALL) 在 CompQSim 构建树内连接 hippfpl::fp32，不写依赖目录，也不编译旧统一接口或未用算法。后端使用 hippfpl::Codec<float> 与 Raw/XOR/Pcodec 三个 CodecKind，不引入运行时精度或其他算法。Raw/XOR 在默认流完成，Pcodec 保持原生私有 nonblocking 流；调用前完成输入 producer，返回时操作已完成，并保持每设备串行。SDK estimate 是 packet、device workspace、pinned host workspace 的唯一来源，Host 预算与 external ledger 实际计入后一项。
 
 ```bash
 source /opt/dtk-26.04/env.sh

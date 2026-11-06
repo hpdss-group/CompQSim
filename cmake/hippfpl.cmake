@@ -3,7 +3,7 @@
 include_guard(GLOBAL)
 
 set(COMPQSIM_HIPPFPL_SOURCE_DIR "" CACHE PATH
-    "Local hipPFPL source checkout at eb68f44076276cc313d86d1518c30041bc52a3aa")
+    "Local hipPFPL source checkout at 2957a47ae002ab9749111b5e96467e9118acb9fc")
 if(NOT COMPQSIM_HIPPFPL_SOURCE_DIR)
   message(FATAL_ERROR "compqsim: set COMPQSIM_HIPPFPL_SOURCE_DIR to the pinned hipPFPL checkout")
 endif()
@@ -18,8 +18,8 @@ execute_process(COMMAND ${_hippfpl_git} rev-parse HEAD
   RESULT_VARIABLE _hippfpl_result OUTPUT_VARIABLE _hippfpl_revision
   ERROR_VARIABLE _hippfpl_error OUTPUT_STRIP_TRAILING_WHITESPACE)
 if(NOT _hippfpl_result EQUAL 0 OR
-   NOT _hippfpl_revision STREQUAL "eb68f44076276cc313d86d1518c30041bc52a3aa")
-  message(FATAL_ERROR "compqsim: hipPFPL must be at pinned revision eb68f44076276cc313d86d1518c30041bc52a3aa: ${_hippfpl_error}")
+   NOT _hippfpl_revision STREQUAL "2957a47ae002ab9749111b5e96467e9118acb9fc")
+  message(FATAL_ERROR "compqsim: hipPFPL must be at pinned revision 2957a47ae002ab9749111b5e96467e9118acb9fc: ${_hippfpl_error}")
 endif()
 # Documentation changes under docs/ are allowed. All native implementation and
 # public headers must still match the pinned source used by workspace accounting.
@@ -37,13 +37,13 @@ file(GLOB_RECURSE _hippfpl_inputs CONFIGURE_DEPENDS
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   ${_hippfpl_inputs} "${_hippfpl_root}/CMakeLists.txt")
 
-# The dependency owns the Raw FP32 implementation and its compiler/link flags.
+# The dependency owns the FP32 implementation and its compiler/link flags.
 # Excluding its default targets keeps SDK tests and unused scalar modes out of
 # CompQSim's ordinary all target.
 add_subdirectory("${_hippfpl_root}" "${CMAKE_CURRENT_BINARY_DIR}/hippfpl" EXCLUDE_FROM_ALL)
-if(NOT TARGET hippfpl::raw_fp32)
-  message(FATAL_ERROR "compqsim: pinned hipPFPL must provide hippfpl::raw_fp32")
+if(NOT TARGET hippfpl::fp32)
+  message(FATAL_ERROR "compqsim: pinned hipPFPL must provide hippfpl::fp32")
 endif()
 add_library(compqsim_hippfpl INTERFACE)
 add_library(compqsim::hippfpl ALIAS compqsim_hippfpl)
-target_link_libraries(compqsim_hippfpl INTERFACE hippfpl::raw_fp32)
+target_link_libraries(compqsim_hippfpl INTERFACE hippfpl::fp32)

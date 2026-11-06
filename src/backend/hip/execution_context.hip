@@ -242,12 +242,14 @@ class HipExecutionContext : public ExecutionContext {
         manager.attach_device_allocator(options_.device_id,
                                          memory::create_device_allocator(options_.device_id));
       }
-      const bool lossy = options_.codec == compression::kCodecPFPLRaw;
+      const bool lossy = compression::is_lossy_codec(options_.codec);
       const std::uint64_t codec_estimate = lossy
-          ? backend::hip::PlanarCodec::estimate_device_bytes(block_amplitudes_, workspace_layout_) : 0;
+          ? backend::hip::PlanarCodec::estimate_device_bytes(block_amplitudes_, workspace_layout_, options_.codec) : 0;
       const std::uint64_t io_estimate = lossy ? raw_block_bytes_ : 0;
       const std::uint64_t device_estimate = checked_sum(checked_sum(ws_bytes_, io_estimate), codec_estimate);
-      const std::uint64_t host_estimate = raw_block_bytes_ * 4;
+      const std::uint64_t native_host_estimate = lossy
+          ? backend::hip::PlanarCodec::estimate_host_bytes(block_amplitudes_, workspace_layout_, options_.codec) : 0;
+      const std::uint64_t host_estimate = checked_sum(raw_block_bytes_ * 4, native_host_estimate);
       require_device_capacity(device_estimate);
       require_host_capacity(host_estimate);
       // Reserve the complete footprint before creating any private buffers.
@@ -259,8 +261,9 @@ class HipExecutionContext : public ExecutionContext {
         hip_check(hipMalloc(&encoded_io_, io_estimate), "hipMalloc(encoded input)");
         encoded_capacity_ = io_estimate;
         planar_codec_ = std::make_unique<backend::hip::PlanarCodec>(
-            block_amplitudes_, stream_, workspace_layout_);
-        verify_codec_allocation(codec_estimate);
+            block_amplitudes_, stream_, workspace_layout_, options_.codec);
+        planar_codec_name_ = options_.codec;
+        verify_codec_allocation(codec_estimate, native_host_estimate);
       }
       staging_ = std::make_unique<PinnedStaging>(raw_block_bytes_, stream_);
       report_ledger();
@@ -442,7 +445,7 @@ class HipExecutionContext : public ExecutionContext {
     const auto input = backend::hip::as_const(slot_view(rank));
     if (!collect_quality_) {
       if (workspace_layout_ == WorkspaceLayout::kSoA) {
-        ensure_codec();
+        ensure_codec(options_.codec);
         planar_source_ = planar_codec_->pack_raw(input, block_amplitudes_);
       }
       state.phase = AsyncEncode::Phase::kRawReady;
@@ -452,7 +455,7 @@ class HipExecutionContext : public ExecutionContext {
       }
       return state;
     }
-    ensure_codec();
+    ensure_codec(options_.codec);
     const auto encoded = exact_trial_ ? planar_codec_->encode_raw(input)
                                       : planar_codec_->encode(input, trial_bound_);
     if (encoded.quality.moments.nonfinite != 0)
@@ -660,8 +663,9 @@ class HipExecutionContext : public ExecutionContext {
     }
   }
 
-  void verify_codec_allocation(std::uint64_t device_estimate) const {
-    if (planar_codec_->workspace_bytes() != device_estimate) {
+  void verify_codec_allocation(std::uint64_t device_estimate, std::uint64_t host_estimate) const {
+    if (planar_codec_->workspace_bytes() != device_estimate ||
+        planar_codec_->host_workspace_bytes() != host_estimate) {
       throw std::runtime_error("compqsim: native codec allocation exceeded its reserved estimate");
     }
   }
@@ -669,28 +673,37 @@ class HipExecutionContext : public ExecutionContext {
   void ensure_payload_codec(const compression::BlockMeta& meta) {
     const auto layout = workspace_layout_ == WorkspaceLayout::kSoA
         ? compression::PayloadLayout::kPlanar : compression::PayloadLayout::kAoS;
-    if (meta.codec != compression::kCodecPFPLRaw || meta.layout != layout)
+    if (!compression::is_lossy_codec(meta.codec) || meta.layout != layout)
       throw std::invalid_argument("compqsim: packet layout differs from the selected profile");
-    ensure_codec();
+    ensure_codec(meta.codec);
   }
 
-  void ensure_codec() {
-    if (planar_codec_) return;
-    const auto estimate = backend::hip::PlanarCodec::estimate_device_bytes(block_amplitudes_, workspace_layout_);
+  void ensure_codec(const std::string& codec) {
+    if (planar_codec_ && planar_codec_name_ == codec) return;
+    hip_check(hipStreamSynchronize(stream_), "drain before codec replacement");
+    planar_codec_.reset();
+    planar_codec_name_.clear();
+    report_ledger();
+    const auto estimate = backend::hip::PlanarCodec::estimate_device_bytes(block_amplitudes_, workspace_layout_, codec);
+    const auto host_estimate = backend::hip::PlanarCodec::estimate_host_bytes(block_amplitudes_, workspace_layout_, codec);
     const auto input_growth = encoded_capacity_ == 0 ? raw_block_bytes_ : 0;
     require_device_capacity(checked_sum(estimate, input_growth));
+    require_host_capacity(host_estimate);
     auto& manager = memory::MemoryManager::instance();
     manager.note_external_device_usage(options_.device_id, ledger_key_,
         checked_sum(device_bytes(), checked_sum(estimate, input_growth)));
+    manager.note_external_host_usage(ledger_key_, checked_sum(host_bytes(), host_estimate));
     try {
       if (input_growth) {
         hip_check(hipMalloc(&encoded_io_, input_growth), "allocate encoded input");
         encoded_capacity_ = input_growth;
       }
-      planar_codec_ = std::make_unique<backend::hip::PlanarCodec>(block_amplitudes_, stream_, workspace_layout_);
-      verify_codec_allocation(estimate);
+      planar_codec_ = std::make_unique<backend::hip::PlanarCodec>(block_amplitudes_, stream_, workspace_layout_, codec);
+      planar_codec_name_ = codec;
+      verify_codec_allocation(estimate, host_estimate);
     } catch (...) {
       planar_codec_.reset();
+      planar_codec_name_.clear();
       if (input_growth && encoded_io_) {
         static_cast<void>(hipFree(encoded_io_));
         encoded_io_ = nullptr;
@@ -758,6 +771,7 @@ class HipExecutionContext : public ExecutionContext {
 
   std::uint64_t host_bytes() const {
     return (staging_ ? 4 * staging_->slot_bytes() : 0) +
+           (planar_codec_ ? planar_codec_->host_workspace_bytes() : 0) +
            std::uint64_t(trial_quality_.capacity()) * sizeof(compression::BlockQuality);
   }
 
@@ -841,6 +855,7 @@ class HipExecutionContext : public ExecutionContext {
   void* encoded_io_ = nullptr;
   std::uint64_t encoded_capacity_ = 0;
   std::unique_ptr<backend::hip::PlanarCodec> planar_codec_;
+  std::string planar_codec_name_;
   const void* planar_source_ = nullptr;
   EncodedResult ready_result_;
   std::uint64_t result_token_ = 0;

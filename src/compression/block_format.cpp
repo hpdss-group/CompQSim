@@ -1,6 +1,6 @@
 #include "compression/block_format.hpp"
+#include "compression/native_packet.hpp"
 
-#include <algorithm>
 #include <stdexcept>
 #include <cmath>
 #include <cstring>
@@ -18,12 +18,6 @@ namespace {
   throw std::invalid_argument("compqsim: " + what);
 }
 
-std::uint64_t load_le(const std::byte* data, unsigned width) {
-  std::uint64_t value = 0;
-  for (unsigned i = 0; i < width; ++i)
-    value |= std::uint64_t(std::to_integer<unsigned>(data[i])) << (8 * i);
-  return value;
-}
 
 }  // namespace
 
@@ -55,7 +49,7 @@ void CompressedBlock::reset() noexcept {
 }
 
 bool is_lossy_codec(const std::string& codec) noexcept {
-  return codec == kCodecPFPLRaw;
+  return codec == kCodecPFPLRaw || codec == kCodecPFPLXor || codec == kCodecPcodec;
 }
 
 void validate_block_meta(const BlockMeta& meta) {
@@ -77,11 +71,14 @@ void validate_block_meta(const BlockMeta& meta) {
   }
   if (is_lossy_codec(meta.codec) && meta.layout == PayloadLayout::kAoS) {
     const auto* p = std::get_if<InterleavedParams>(&meta.params);
-    const auto header_bytes = 16 + 2 * ((raw + 16383) / 16384);
+    const bool pcodec = meta.codec == kCodecPcodec;
+    const auto header_bytes = pcodec ? 64 + 16 * ((raw + 524287) / 524288) + 8
+                                    : 16 + 2 * ((raw + 16383) / 16384);
     if (!p || !(p->error_bound > 0.0) || !std::isfinite(p->error_bound) ||
         double(float(p->error_bound)) != p->error_bound ||
         meta.payload_len < header_bytes ||
-        std::uint64_t(meta.payload_len) + kInterleavedParamsBytes >= raw)
+        std::uint64_t(meta.payload_len) + kInterleavedParamsBytes >= raw ||
+        (pcodec && raw % 16384))
       throw_invalid("invalid interleaved PFPL block metadata");
     return;
   }
@@ -99,7 +96,7 @@ void validate_block_meta(const BlockMeta& meta) {
           throw_invalid("invalid Raw plane");
         break;
       case PlaneKind::kNative:
-        if (!plane.payload_len || !(plane.error_bound > 0) || !std::isfinite(plane.error_bound) ||
+        if ((meta.codec == kCodecPcodec && (raw / 2) % 16384) || !plane.payload_len || !(plane.error_bound > 0) || !std::isfinite(plane.error_bound) ||
             double(float(plane.error_bound)) != plane.error_bound)
           throw_invalid("invalid native plane");
         break;
@@ -117,32 +114,18 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
     throw_invalid("invalid host block payload length or pointer");
   if (!is_lossy_codec(meta.codec) || meta.layout != PayloadLayout::kAoS) return;
   const auto eb = std::get<InterleavedParams>(meta.params).error_bound;
-  const std::uint64_t raw = std::uint64_t(meta.amplitude_count) * 2 * sizeof(float);
-  const auto chunks = (raw + 16383) / 16384;
-  const auto bound_bits = std::uint32_t(load_le(payload + 8, 4));
-  float bound = 0.0f;
-  std::memcpy(&bound, &bound_bits, sizeof(bound));
-  const auto header = load_le(payload, 8);
-  const auto version = std::uint32_t(header >> 32);
-  // FP32 bytes 12..15 are padding in the original native format.
-  const bool format_valid = version == 0;
-  constexpr std::uint64_t header_bytes = 16;
-  // Check the complete native header and directory before reading chunks.
-  if (length < header_bytes + 2 * chunks)
-    throw_invalid("truncated interleaved PFPL native header");
-  std::uint64_t total = header_bytes + 2 * chunks;
-  if ((header & 0xffffffffULL) != raw || double(bound) != eb || !format_valid)
-    throw_invalid("invalid interleaved PFPL native header");
-  for (std::uint64_t i = 0; i < chunks; ++i) {
-    const auto entry = load_le(payload + header_bytes + 2 * i, 2);
-    const auto bytes = entry;
-    const auto remaining = raw - i * 16384;
-    if (!bytes || bytes > std::min<std::uint64_t>(remaining, 16384) ||
-        total > length || bytes > length - total)
-      throw_invalid("invalid interleaved PFPL packet extent");
-    total += bytes;
+  const bool pcodec = meta.codec == kCodecPcodec;
+  std::uint64_t bound_bits = 0;
+  if (pcodec) std::memcpy(&bound_bits, &eb, sizeof(eb));
+  else {
+    const float bound = float(eb);
+    std::uint32_t fp32_bits;
+    std::memcpy(&fp32_bits, &bound, sizeof(bound));
+    bound_bits = fp32_bits;
   }
-  if (total != length) throw_invalid("inconsistent interleaved PFPL packet length");
+  if (!native_packet_valid(reinterpret_cast<const unsigned char*>(payload), length,
+                           std::size_t(meta.amplitude_count) * 2 * sizeof(float), pcodec, bound_bits))
+    throw_invalid("invalid native interleaved header or extent");
 }
 
 std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits) {

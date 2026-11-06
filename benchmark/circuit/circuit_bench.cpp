@@ -367,6 +367,7 @@ struct Args {
   compqsim::FidelityLayout fidelity_layout = compqsim::FidelityLayout::kInterleaved;
   compqsim::FidelityStrategy fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
   std::string fidelity_profile = "triangle-aos";
+  std::string codec = "pfpl_raw";
   double abs_budget = kDefaultAbsBudget;
   std::size_t block_qubits = 0;
   std::size_t group_qubits = 0;
@@ -392,6 +393,7 @@ struct Args {
 
 compqsim::Options make_options(const Args& args) {
   compqsim::Options options;
+  options.codec = args.codec;
   options.fidelity_error_budget = args.abs_budget;
   options.fidelity_strategy = args.fidelity_strategy;
   options.fidelity_layout = args.fidelity_layout;
@@ -408,10 +410,11 @@ compqsim::Options make_options(const Args& args) {
 
 void print_usage() {
   std::fprintf(stderr,
-      "compqsim_circuit_bench - four-profile PFPLRaw circuit benchmark\n\n"
+      "compqsim_circuit_bench - four-profile native-codec circuit benchmark\n\n"
       "Usage: compqsim_circuit_bench --qasm <file> [options]\n\n"
       "  --fidelity-profile <p> triangle-aos|triangle-soa|rss-aos|rss-soa\n"
       "                         default triangle-aos\n"
+      "  --codec <name>        pfpl_raw|pfpl_xor|pcodec (default pfpl_raw)\n"
       "  --abs-budget <e>       shared ABS/H budget, 0<=e<1; H=1-e (default .001)\n"
       "  --meta <file>          frozen circuit metadata\n"
       "  --block-qubits <b>     persistent block width (0 = production default)\n"
@@ -433,13 +436,13 @@ void print_usage() {
       "                         ref-h uses only H=1-budget\n"
       "  --label <s>            experiment label\n"
       "  --out <file>           append JSONL output\n\n"
-      "Retired codec/control/mode/epsilon/RMS/proposal/predictor selectors fail.\n"
+      "Retired control/mode/epsilon/RMS/proposal/predictor selectors fail.\n"
       "Exit codes: 0 success; 2 config/unsupported; 3 accuracy_failed;\n"
       "execution failures abort MPI (42).\n");
 }
 
 bool parse_args(int argc, char** argv, Args& args, std::string& error) {
-  bool explicit_profile = false, explicit_budget = false;
+  bool explicit_profile = false, explicit_budget = false, explicit_codec = false;
   auto finite_number = [](const std::string& value, double& number) {
     char* end = nullptr;
     number = std::strtod(value.c_str(), &end);
@@ -448,7 +451,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   auto fail = [&](const std::string& message) { error = message; return false; };
   for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
-    if (flag == "--mode" || flag == "--codec" || flag == "--hipsz-layout" ||
+    if (flag == "--mode" || flag == "--hipsz-layout" ||
         flag == "--error-control" || flag == "--epsilon" || flag == "--abs-error-bound" ||
         flag == "--rms-tolerance" || flag == "--fidelity-target" || flag == "--h-min" ||
         flag == "--fidelity-proposal" || flag == "--fidelity-layout" ||
@@ -461,7 +464,13 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
     const std::string value = argv[++i];
     if (flag == "--qasm") args.qasm = value;
     else if (flag == "--meta") args.meta = value;
-    else if (flag == "--fidelity-profile") {
+    else if (flag == "--codec") {
+      if (explicit_codec) return fail("repeated --codec");
+      explicit_codec = true;
+      if (value != "pfpl_raw" && value != "pfpl_xor" && value != "pcodec")
+        return fail("unknown --codec '" + value + "'");
+      args.codec = value;
+    } else if (flag == "--fidelity-profile") {
       if (explicit_profile) return fail("repeated --fidelity-profile");
       explicit_profile = true;
       if (value != "triangle-aos" && value != "triangle-soa" &&
@@ -1240,6 +1249,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
   }));
   add("config", json_section([&](JsonFields& f) {
     f.str("fidelity_profile", ctx.args.fidelity_profile);
+    f.str("codec", ctx.args.codec);
     f.num("abs_budget", ctx.args.abs_budget);
     f.num("fidelity_target", ctx.args.fidelity_target());
     f.str("fidelity_accumulation", ctx.args.fidelity_strategy == compqsim::FidelityStrategy::kRss

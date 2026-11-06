@@ -46,11 +46,11 @@ TEST_CASE("block meta defaults", "[state][format]") {
 TEST_CASE("max encoded bytes per codec", "[state][format]") {
   CHECK(cf::max_encoded_bytes("raw", 4) == 128);  // 2^4 × 8
   // Persisted blocks fall back to Raw; native scratch bounds are separate.
-  for (const auto* codec : {"pfpl_raw", "zero"}) {
+  for (const auto* codec : {"pfpl_raw", "pfpl_xor", "pcodec", "zero"}) {
     CHECK(cf::max_encoded_bytes(codec, 1) == 16);
     CHECK(cf::max_encoded_bytes(codec, 16) == 524288);
   }
-  for (const auto* codec : {"hipsz", "pfpl", "pfpl_xor", "pcodec", "bogus"})
+  for (const auto* codec : {"hipsz", "pfpl", "bogus"})
     CHECK_THROWS_AS(cf::max_encoded_bytes(codec, 4), std::invalid_argument);
 }
 

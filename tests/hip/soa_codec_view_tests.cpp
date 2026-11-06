@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "backend/hip/planar_codec.hpp"
@@ -167,4 +168,54 @@ TEST_CASE("native packets from the other profile layout are rejected", "[hip][so
   REQUIRE(encoded.meta.codec=="pfpl_raw");
   CHECK_THROWS_AS(decoder.decode(encoded.meta,encoded.device_payload,ComplexView{nullptr,real.pointer,imaginary.pointer}),std::invalid_argument);
 }
+
+TEST_CASE("three native backends preserve dyadic inputs in both working layouts", "[hip][soa-codec][native]") {
+  compqsim::test::HipContext context;
+  constexpr std::size_t n = 4096;
+  constexpr double bound = 1.0 / 1024;
+  std::vector<C> input(n);
+  std::vector<float> re(n), im(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    re[i] = float(int(i % 9) - 4) / 64;
+    im[i] = float(int(i % 7) - 3) / 128;
+    input[i] = {re[i], im[i]};
+  }
+  for (const std::string name : {"pfpl_raw", "pfpl_xor", "pcodec"}) {
+    for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+      CAPTURE(name, int(layout));
+      DeviceArray<C> source(n), decoded(n);
+      DeviceArray<float> source_re(n), source_im(n), decoded_re(n), decoded_im(n);
+      source.upload(input, context.stream());
+      source_re.upload(re, context.stream()); source_im.upload(im, context.stream());
+      PlanarCodec codec(n, context.stream(), layout, name);
+      CHECK(codec.workspace_bytes() == PlanarCodec::estimate_device_bytes(n, layout, name));
+      CHECK(codec.host_workspace_bytes() == PlanarCodec::estimate_host_bytes(n, layout, name));
+      const auto result = codec.encode(layout == WorkspaceLayout::kSoA
+          ? ConstComplexView{nullptr, source_re.pointer, source_im.pointer}
+          : ConstComplexView{reinterpret_cast<const float2*>(source.pointer), nullptr, nullptr}, bound);
+      REQUIRE(result.meta.codec == name);
+      CHECK(result.meta.layout == (layout == WorkspaceLayout::kSoA ? PayloadLayout::kPlanar : PayloadLayout::kAoS));
+      CHECK(result.stats.native_compress_calls == (layout == WorkspaceLayout::kSoA ? 2 : 1));
+      codec.decode(result.meta, result.device_payload, layout == WorkspaceLayout::kSoA
+          ? ComplexView{nullptr, decoded_re.pointer, decoded_im.pointer}
+          : ComplexView{reinterpret_cast<float2*>(decoded.pointer), nullptr, nullptr});
+      if (layout == WorkspaceLayout::kSoA) {
+        const auto actual_re = decoded_re.read(context.stream()), actual_im = decoded_im.read(context.stream());
+        check_bits(actual_re.data(), re.data(), n); check_bits(actual_im.data(), im.data(), n);
+      } else {
+        const auto actual = decoded.read(context.stream());
+        check_bits(actual.data(), input.data(), n);
+      }
+    }
+  }
+  DeviceArray<float> short_re(2048), short_im(2048);
+  short_re.upload(std::vector<float>(2048, .125f), context.stream());
+  short_im.upload(std::vector<float>(2048, .25f), context.stream());
+  PlanarCodec unsupported(2048, context.stream(), WorkspaceLayout::kSoA, "pcodec");
+  const auto exact = unsupported.encode({nullptr, short_re.pointer, short_im.pointer}, bound);
+  CHECK(exact.meta.codec == "raw");
+  CHECK(exact.stats.native_compress_calls == 0);
+  CHECK(unsupported.host_workspace_bytes() == 0);
+}
+
 #endif

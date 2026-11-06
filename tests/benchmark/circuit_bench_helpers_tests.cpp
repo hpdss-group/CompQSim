@@ -310,6 +310,7 @@ TEST_CASE("benchmark four profiles preserve budget and select the actual layout"
   compqsim_bench::Args defaults;
   REQUIRE(arguments({"bench", "--qasm", "c.qasm"}, defaults));
   CHECK(defaults.fidelity_profile == "triangle-aos");
+  CHECK(compqsim_bench::make_options(defaults).codec == "pfpl_raw");
 }
 
 TEST_CASE("benchmark keeps the original ABS budget double and rejects ambiguous input", "[benchmark][profiles]") {
@@ -335,7 +336,7 @@ TEST_CASE("benchmark keeps the original ABS budget double and rejects ambiguous 
 }
 
 TEST_CASE("retired compression entry points fail explicitly", "[benchmark][options]") {
-  for (const auto* flag : {"--mode", "--codec", "--hipsz-layout", "--error-control",
+  for (const auto* flag : {"--mode", "--hipsz-layout", "--error-control",
                           "--epsilon", "--abs-error-bound", "--rms-tolerance", "--fidelity-target",
                           "--h-min", "--fidelity-proposal", "--fidelity-layout", "--fidelity-predictor",
                           "--fidelity-abs-bound", "--fidelity-search", "--pfpl-dither", "--pfpl-dither-seed",
@@ -349,4 +350,31 @@ TEST_CASE("retired compression entry points fail explicitly", "[benchmark][optio
     CHECK_FALSE(compqsim_bench::parse_args(static_cast<int>(argv.size()), argv.data(), args, error));
     CHECK(error.find("retired compression option") != std::string::npos);
   }
+}
+
+TEST_CASE("benchmark selects each native codec without changing the four profiles", "[benchmark][profiles]") {
+  for (const auto* codec : {"pfpl_raw", "pfpl_xor", "pcodec"}) {
+    for (const auto* profile : {"triangle-aos", "triangle-soa", "rss-aos", "rss-soa"}) {
+      CAPTURE(codec, profile);
+      compqsim_bench::Args args;
+      REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--codec", codec,
+                         "--fidelity-profile", profile}, args));
+      const auto options = compqsim_bench::make_options(args);
+      CHECK(options.codec == codec);
+      CHECK(options.fidelity_error_budget == .001);
+      const compqsim::ExecutionSessionInfo session{};
+      const std::vector<std::pair<std::string, std::string>> meta;
+      const compqsim_bench::RecordCtx context{args, session, meta};
+      const auto record = compqsim_bench::build_record(context, "prepared", "");
+      CHECK(record.find("\"codec\":\"" + std::string(codec) + "\"") != std::string::npos);
+    }
+  }
+  for (const auto* codec : {"raw", "zero", "pfpl", "hipsz", "unknown"}) {
+    compqsim_bench::Args args;
+    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--codec", codec}, args));
+  }
+  compqsim_bench::Args missing, duplicate;
+  CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--codec"}, missing));
+  CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--codec", "pfpl_raw",
+                         "--codec", "pfpl_xor"}, duplicate));
 }

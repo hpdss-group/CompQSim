@@ -1,4 +1,5 @@
 #include "backend/hip/planar_codec.hpp"
+#include "compression/native_packet.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -10,7 +11,7 @@
 #include <utility>
 
 #if COMPQSIM_HIPPFPL
-#include <hippfpl/raw_codec.hpp>
+#include <hippfpl/codec.hpp>
 #endif
 
 namespace compqsim::backend::hip {
@@ -232,69 +233,54 @@ __global__ void unpack_planes(const float2* input, std::size_t n, ComplexView ou
   return;
 }
 
-// Packet extent validation reads only bounded header/directory bytes. Native
-// bitstreams must still originate from this adapter and remain unchanged.
-__device__ unsigned long long load_le(const unsigned char* data, unsigned width) {
-  unsigned long long value = 0;
-  for (unsigned i = 0; i < width; ++i) value |= (unsigned long long)data[i] << (8 * i);
-  return value;
-}
-
+// The same bounded byte validator serves host ingress and device decode.
 __global__ void validate_native_packet(const unsigned char* packet, std::size_t stored,
-                                       std::size_t n, double eb,
+                                       std::size_t n, bool pcodec, double eb,
                                        Reduction* result) {
+  const auto bound_bits = pcodec ? static_cast<unsigned long long>(__double_as_longlong(eb))
+                                : static_cast<unsigned long long>(__float_as_uint(float(eb)));
   Reduction out{};
-  bool valid = stored >= 16u;
-  if (valid) {
-    const std::size_t bytes = n * sizeof(float), chunks = (bytes + 16383) / 16384;
-    const auto header = load_le(packet, 8);
-    const auto version = unsigned(header >> 32);
-    constexpr std::size_t header_bytes = 16;
-    const float advertised = __uint_as_float(unsigned(load_le(packet + 8, 4)));
-    // Bytes 12..15 are native FP32 padding, not a reconstruction parameter.
-    const bool format_valid = version == 0;
-    valid = (header & 0xffffffffULL) == bytes && format_valid &&
-            stored >= header_bytes + 2 * chunks && double(advertised) == eb;
-    std::size_t total = header_bytes + 2 * chunks;
-    for (std::size_t i = 0; valid && i < chunks; ++i) {
-      const auto entry = load_le(packet + header_bytes + 2 * i, 2);
-      const std::size_t len = std::size_t(entry);
-      const std::size_t left = bytes - i * 16384;
-      valid = len && len <= (left < 16384 ? left : 16384) && total <= stored &&
-              len <= stored - total;
-      total += len;
-    }
-    valid &= total == stored;
-  }
-  out.flags[0] = !valid;
+  out.flags[0] = !compression::native_packet_valid(packet, stored, n * sizeof(float), pcodec, bound_bits);
   *result = out;
-  return;
 }
-
-
 
 unsigned partial_count(std::size_t n) {
   return unsigned(std::min<std::size_t>(kMaxPartials, (n + 2047) / 2048));
 }
 
-bool geometry_supported(std::size_t n) {
-  return n <= std::size_t(2147483647 - 262176) / sizeof(float);
+bool geometry_supported(const std::string& codec, std::size_t n) {
+  return n <= std::size_t(2147483647 - 262176) / sizeof(float) &&
+      (codec != compression::kCodecPcodec || (n >= 4096 && n % 4096 == 0));
 }
-void validate_configuration(std::size_t n) {
+void validate_configuration(const std::string& codec, std::size_t n) {
+  if (!compression::is_lossy_codec(codec))
+    throw std::invalid_argument("compqsim: unknown native codec");
   if (!n || n > std::numeric_limits<std::uint32_t>::max() / sizeof(float2))
     throw std::invalid_argument("compqsim: amplitude count exceeds packet size domain");
 #if !COMPQSIM_HIPPFPL
-  throw std::invalid_argument("compqsim: PFPLRaw support is disabled");
+  throw std::invalid_argument("compqsim: native compression support is disabled");
 #endif
 }
-std::uint64_t packet_capacity(std::size_t n) {
-  if (!geometry_supported(n)) return 0;
-  const std::uint64_t bytes = std::uint64_t(n) * sizeof(float);
-  return 16 + 2 * ((bytes + 16383) / 16384) + bytes;
+#if COMPQSIM_HIPPFPL
+hippfpl::CodecKind native_kind(const std::string& codec) {
+  if (codec == compression::kCodecPFPLRaw) return hippfpl::CodecKind::kRaw;
+  if (codec == compression::kCodecPFPLXor) return hippfpl::CodecKind::kXor;
+  if (codec == compression::kCodecPcodec) return hippfpl::CodecKind::kPcodec;
+  throw std::invalid_argument("compqsim: unknown native codec");
 }
-std::uint64_t native_scratch_bytes(std::size_t n) {
-  if (!geometry_supported(n)) return 0;
-  return sizeof(int) + ((std::uint64_t(n) * sizeof(float) + 16383) / 16384) * sizeof(int);
+#endif
+
+struct NativeMemory {
+  std::uint64_t packet_bytes = 0, workspace_bytes = 0, host_workspace_bytes = 0;
+};
+NativeMemory native_memory(const std::string& codec, std::size_t n) {
+  if (!geometry_supported(codec, n)) return {};
+#if COMPQSIM_HIPPFPL
+  const auto memory = hippfpl::Codec<float>::estimate(native_kind(codec), n);
+  return {memory.packet_bytes, memory.workspace_bytes, memory.host_workspace_bytes};
+#else
+  return {};
+#endif
 }
 bool normalize_bound(double requested, float& bound) {
   if (!(requested > 0.0) || !std::isfinite(requested) ||
@@ -332,6 +318,7 @@ struct DeviceBuffer {
 }  // namespace
 
 struct PlanarCodec::Impl {
+  std::string codec;
   std::size_t n;
   PayloadLayout layout;
   WorkspaceLayout workspace_layout;
@@ -339,17 +326,17 @@ struct PlanarCodec::Impl {
   hipStream_t stream;
   int device = 0;
   unsigned blocks;
-  std::uint64_t total_bytes = 0;
+  std::uint64_t total_bytes = 0, host_bytes = 0;
   DeviceBuffer trial[2], packets[2], concat, reduction;
   std::shared_ptr<std::mutex> device_mutex;
 #if COMPQSIM_HIPPFPL
-  std::unique_ptr<hippfpl::RawCodec<float>> native;
+  std::unique_ptr<hippfpl::Codec<float>> native;
 #endif
-  Impl(std::size_t count, hipStream_t producing_stream, WorkspaceLayout working_layout)
-      : n(count), layout(working_layout == WorkspaceLayout::kSoA ? PayloadLayout::kPlanar : PayloadLayout::kAoS),
+  Impl(const std::string& name, std::size_t count, hipStream_t producing_stream, WorkspaceLayout working_layout)
+      : codec(name), n(count), layout(working_layout == WorkspaceLayout::kSoA ? PayloadLayout::kPlanar : PayloadLayout::kAoS),
         workspace_layout(working_layout), native_values(working_layout == WorkspaceLayout::kSoA ? count : 2 * count),
         stream(producing_stream), blocks(partial_count(count)) {
-    const auto expected = PlanarCodec::estimate_device_bytes(n, workspace_layout);
+    const auto expected = PlanarCodec::estimate_device_bytes(n, workspace_layout, codec);
     checked(hipGetDevice(&device), "get device");
     device_mutex = native_device_mutex(device);
     if (workspace_layout == WorkspaceLayout::kSoA) {
@@ -359,14 +346,16 @@ struct PlanarCodec::Impl {
       trial[0].allocate(std::uint64_t(n) * sizeof(float2));
     }
     reduction.allocate(reduction_bytes(blocks));
-    const auto capacity = packet_capacity(native_values);
+    const auto requirements = native_memory(codec, native_values);
+    const auto capacity = requirements.packet_bytes;
+    host_bytes = requirements.host_workspace_bytes;
     packets[0].allocate(capacity);
     if (workspace_layout == WorkspaceLayout::kSoA) packets[1].allocate(capacity);
     std::uint64_t scratch = 0;
 #if COMPQSIM_HIPPFPL
     if (capacity) {
       std::lock_guard<std::mutex> lock(*device_mutex);
-      native = std::make_unique<hippfpl::RawCodec<float>>(native_values);
+      native = std::make_unique<hippfpl::Codec<float>>(native_kind(codec), native_values);
       scratch = native->workspace_bytes();
       if (native->max_compressed_bytes() != capacity)
         throw std::runtime_error("compqsim: native packet capacity changed");
@@ -469,8 +458,9 @@ struct PlanarCodec::Impl {
     std::size_t length = 0;
 #if COMPQSIM_HIPPFPL
     std::lock_guard<std::mutex> lock(*device_mutex);
-    checked(hipMemsetAsync(static_cast<unsigned char*>(packets[p].data) + 12, 0, 4,
-                          nullptr), "clear native FP32 header padding");
+    if (codec != compression::kCodecPcodec)
+      checked(hipMemsetAsync(static_cast<unsigned char*>(packets[p].data) + 12, 0, 4,
+                            nullptr), "clear native FP32 header padding");
     length = native->compress(input, packets[p].data, std::size_t(packets[p].bytes), eb);
 #endif
     if (!length || length > packets[p].bytes)
@@ -481,7 +471,7 @@ struct PlanarCodec::Impl {
     if (!length || length > packets[p].bytes) throw std::invalid_argument("compqsim: native plane exceeds decode workspace");
 #if COMPQSIM_HIPPFPL
     hipLaunchKernelGGL(validate_native_packet, dim3(1), dim3(1), 0, stream,
-                       static_cast<const unsigned char*>(packets[p].data), length, native_values, eb, reduced());
+                       static_cast<const unsigned char*>(packets[p].data), length, native_values, codec == compression::kCodecPcodec, eb, reduced());
     checked(hipGetLastError(), "native packet validation launch");
     if (read_result().flags[0]) throw std::invalid_argument("compqsim: invalid native plane header or extent");
     std::lock_guard<std::mutex> lock(*device_mutex);
@@ -513,7 +503,7 @@ struct PlanarCodec::Impl {
       result.stats = stats;
       return result;
     }
-    if (scan.flags[0] || scan.flags[1] || !geometry_supported(native_values) ||
+    if (scan.flags[0] || scan.flags[1] || !geometry_supported(codec, native_values) ||
         (!fused_preflight && !normalize_bound(bound, eb))) return raw(input, stats);
     if (fused_preflight) {
       if (scan.value[7] != 0.0) return raw(input, stats);
@@ -536,7 +526,7 @@ struct PlanarCodec::Impl {
     const auto param_bytes = compression::kInterleavedParamsBytes;
     if (length + param_bytes >= n * sizeof(float2)) return raw(input, stats);
     PlanarEncodeResult result;
-    result.meta.codec = compression::kCodecPFPLRaw;
+    result.meta.codec = codec;
     result.meta.layout = PayloadLayout::kAoS;
     result.meta.amplitude_count = std::uint32_t(n);
     result.meta.payload_len = std::uint32_t(length);
@@ -567,20 +557,31 @@ struct PlanarCodec::Impl {
     return result;
   }
 };
-PlanarCodec::PlanarCodec(std::size_t n, hipStream_t stream, WorkspaceLayout workspace_layout)
-    : impl_(std::make_unique<Impl>(n, stream, workspace_layout)) {}
+PlanarCodec::PlanarCodec(std::size_t n, hipStream_t stream, WorkspaceLayout workspace_layout,
+                         const std::string& codec)
+    : impl_(std::make_unique<Impl>(codec, n, stream, workspace_layout)) {}
 PlanarCodec::~PlanarCodec() = default;
-std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout workspace_layout) {
-  validate_configuration(n);
+std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout workspace_layout,
+                                               const std::string& codec) {
+  validate_configuration(codec, n);
   if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
+  const auto memory = native_memory(codec, workspace_layout == WorkspaceLayout::kAoS ? 2 * n : n);
   if (workspace_layout == WorkspaceLayout::kAoS)
-    return std::uint64_t(n) * sizeof(float2) + packet_capacity(2 * n) +
-           reduction_bytes(partial_count(n)) + native_scratch_bytes(2 * n);
-  return std::uint64_t(n) * sizeof(float2) * 2 + 2 * packet_capacity(n) +
-         reduction_bytes(partial_count(n)) + native_scratch_bytes(n);
+    return std::uint64_t(n) * sizeof(float2) + memory.packet_bytes +
+           reduction_bytes(partial_count(n)) + memory.workspace_bytes;
+  return std::uint64_t(n) * sizeof(float2) * 2 + 2 * memory.packet_bytes +
+         reduction_bytes(partial_count(n)) + memory.workspace_bytes;
+}
+std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout workspace_layout,
+                                             const std::string& codec) {
+  validate_configuration(codec, n);
+  if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
+    throw std::invalid_argument("compqsim: unsupported codec workspace layout");
+  return native_memory(codec, workspace_layout == WorkspaceLayout::kAoS ? 2 * n : n).host_workspace_bytes;
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
+std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
 PlanarEncodeResult PlanarCodec::encode_raw(ConstComplexView input) {
   impl_->require_device();
   return impl_->raw(input, {}, false);
@@ -641,7 +642,7 @@ PlanarEncodeResult PlanarCodec::encode(ConstComplexView input, double bound) {
     zero.stats.validation_ms += elapsed_ms(started);
     return zero;
   }
-  if (!geometry_supported(p.n)) return p.raw(input, stats);
+  if (!geometry_supported(p.codec, p.n)) return p.raw(input, stats);
   compression::PlanarParams params;
   const float* original[2] = {input.real, input.imaginary};
   const void* chosen[2]{};
@@ -719,7 +720,7 @@ PlanarEncodeResult PlanarCodec::encode(ConstComplexView input, double bound) {
   checked(hipStreamSynchronize(p.stream), "finish planar packet");
   stats.prepare_ms += elapsed_ms(started);
   PlanarEncodeResult result;
-  result.meta.codec = compression::kCodecPFPLRaw;
+  result.meta.codec = p.codec;
   result.meta.layout = PayloadLayout::kPlanar;
   result.meta.amplitude_count = std::uint32_t(p.n);
   result.meta.payload_len = std::uint32_t(total);
@@ -752,7 +753,7 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       checked(hipMemsetAsync(output.imaginary, 0, p.n * sizeof(float), p.stream), "decode zero imaginary plane");
     } else checked(hipMemsetAsync(output.aos, 0, p.n * sizeof(float2), p.stream), "decode zero block");
   } else {
-    if (meta.codec != compression::kCodecPFPLRaw || meta.layout != p.layout)
+    if (meta.codec != p.codec || meta.layout != p.layout)
       throw std::invalid_argument("compqsim: packet layout differs from the selected profile");
     if (p.layout == PayloadLayout::kAoS) {
       const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);

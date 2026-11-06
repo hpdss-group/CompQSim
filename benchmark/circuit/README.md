@@ -1,14 +1,14 @@
 # 四个固定配置的电路基准
 
 compqsim_circuit_bench 只运行 triangle-aos、triangle-soa、rss-aos、rss-soa。
-四者共用 PFPLRaw；默认 triangle-aos。Raw/Zero 仅为内部精确存储、回退与参考基础。
-原来的 codec、mode、固定 ABS、裸 RMS、proposal、predictor、独立 H 参数入口均报退役错误。
+四者均可选 --codec pfpl_raw、pfpl_xor 或 pcodec；默认 triangle-aos 与 pfpl_raw。Raw/Zero 仅为内部精确存储、回退与参考基础。
+原来的其他算法、mode、固定 ABS、裸 RMS、proposal、predictor、独立 H 参数入口均报退役错误。
 
 ## 单实例
 
     mpirun -np 1 build/dtk-hip-release/compqsim_circuit_bench \
       --qasm circuit.qasm --meta circuit.meta \
-      --fidelity-profile rss-soa --abs-budget .001 \
+      --codec pfpl_raw --fidelity-profile rss-soa --abs-budget .001 \
       --verify ref-h --state-file reference.f64 --state-format binary-fp64 \
       --warmup 1 --repeats 2 --out results.jsonl
 
@@ -29,7 +29,7 @@ CLI 与公共 Options 的预算均在 [0,1)；零预算要求 H=1并进入既有
 通常为 min(n,16)、min(n,22)。显式值须满足 b<=g<=n，非法配置报错。
 --device、--device-budget-mb、--host-budget-mb、--window-budget-mb、
 --aggregate-blocks、--aggregate-bytes 保留原有资源与通信含义。
-该基准不提供 dense-raw、blocked-raw、blocked-hipsz 或可选压缩器模式。
+该基准不提供 dense-raw、blocked-raw、blocked-hipsz 等退役模式。
 历史 sweep 清单属于档案；不能给新 runner 传入退役参数。
 
 ## 计时与独立验收
@@ -50,7 +50,7 @@ binary-fp64 是无头小端实虚双精度数据；单 rank 可流式读取 <=32
 
 ## 结果口径
 
-JSONL 保留 profile、实际布局、原始预算、派生 H 目标、所有正式时间样本、
+JSONL 保留 profile、实际 codec、实际布局、原始预算、派生 H 目标、所有正式时间样本、
 实际 FP32 encode_round_error_bounds、候选接受轨迹、gain、完整包字节、阶段与末态 CR、独立 H/F。
 退役模式的 config 字段不再输出，也不新增同义参数字段。
 
@@ -64,3 +64,5 @@ GPU kernel duration 的和不等于端到端 wall；profiler 数据与正式计�
 
 详细策略与实现用途见 docs/fidelity-profiles.md。历史格式与旧实验用归档程序重放，
 不通过当前入口恢复旧算法分支。
+
+Pcodec 沿用原生16KiB标量流粒度；不足或非整倍数时精确回退，不通过padding、更改电路分组来适配。AoS是一条2N交错流，SoA为两条N标量平面；两种门工作集均原生执行。

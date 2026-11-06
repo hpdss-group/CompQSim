@@ -1,6 +1,6 @@
 // 块编码格式与元数据契约(HIP-free)。
 //
-// Four profiles use PFPLRaw with matching AoS/interleaved or SoA/planar storage.
+// Four profiles use Raw/XOR/Pcodec with matching AoS/interleaved or SoA/planar storage.
 // Raw and Zero are exact internal representations. Persistent block parameters
 // belong to the payload and are not user-selectable compression modes.
 //
@@ -25,6 +25,8 @@ namespace compression {
 
 inline constexpr const char* kCodecRaw = "raw";
 inline constexpr const char* kCodecPFPLRaw = "pfpl_raw";
+inline constexpr const char* kCodecPFPLXor = "pfpl_xor";
+inline constexpr const char* kCodecPcodec = "pcodec";
 inline constexpr const char* kCodecZero = "zero";
 
 // 当前编码格式版本(载荷布局随版本演进;解码按块自身 format_version)。

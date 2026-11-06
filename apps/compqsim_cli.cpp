@@ -7,6 +7,7 @@
 // 分布式执行(需 COMPQSIM_BUILD_HIP=ON + COMPQSIM_WITH_MPI=ON 构建,经
 // mpirun 启动;单进程直跑 = singleton np=1):
 //   --qasm <file> --simulate [选项]
+//     --codec <name>              pfpl_raw|pfpl_xor|pcodec，默认pfpl_raw
 //     --fidelity-profile <p>       triangle-aos|triangle-soa|rss-aos|rss-soa
 //     --abs-budget <budget>       H=1-budget，默认.001；0使用精确回退
 //     --block-qubits <b>           持久分块位宽(0 = 默认 min(n,16))
@@ -49,14 +50,15 @@ void print_help() {
       "  compqsim_cli --qasm <file> --check-circuit\n"
       "  compqsim_cli --qasm <file> --dump-circuit\n"
       "  compqsim_cli --qasm <file> --simulate [--fidelity-profile <p>]\n"
-      "                 [--abs-budget <e>] [--block-qubits <b>]\n"
+      "                 [--codec <name>] [--abs-budget <e>] [--block-qubits <b>]\n"
       "                 [--group-qubits <g>] [--window-host-budget-mb <m>]\n"
       "  compqsim_cli --help | --version | --check-config\n"
       "\n"
       "Profiles: triangle-aos, triangle-soa, rss-aos, rss-soa.\n"
       "Defaults: triangle-aos, ABS/H budget0.001; H=1-budget.\n"
+      "Codecs: pfpl_raw, pfpl_xor, pcodec (default pfpl_raw).\n"
       "Budget0 requests the existing exact-fallback boundary.\n"
-      "Retired codec/control/epsilon/RMS/proposal/predictor selectors fail.\n"
+      "Retired control/epsilon/RMS/proposal/predictor selectors fail.\n"
       "\n"
       "Simulation runs the distributed execution engine (one rank per\n"
       "device): launch under mpirun; a bare run is a singleton.\n"
@@ -145,10 +147,10 @@ std::size_t parse_size(const std::string& flag, const std::string& value) {
 
 compqsim::Options parse_simulate_options(int argc, char** argv) {
   compqsim::Options options;
-  bool profile_set = false, budget_set = false;
+  bool profile_set = false, budget_set = false, codec_set = false;
   for (int i = 0; i < argc; ++i) {
     const std::string flag = argv[i];
-    if (flag == "--codec" || flag == "--mode" || flag == "--error-control" ||
+    if (flag == "--mode" || flag == "--error-control" ||
         flag == "--hipsz-layout" || flag == "--abs-error-bound" || flag == "--eb" ||
         flag == "--epsilon" || flag == "--rms-tolerance" || flag == "--fidelity-target" ||
         flag == "--h-min" || flag == "--fidelity-proposal" || flag == "--fidelity-layout" ||
@@ -156,7 +158,13 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
       throw std::invalid_argument("retired compression option '" + flag + "'; use --fidelity-profile and --abs-budget");
     if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
     const std::string value = argv[++i];
-    if (flag == "--fidelity-profile") {
+    if (flag == "--codec") {
+      if (codec_set) throw std::invalid_argument("repeated --codec");
+      codec_set = true;
+      if (value != "pfpl_raw" && value != "pfpl_xor" && value != "pcodec")
+        throw std::invalid_argument("unknown --codec: " + value);
+      options.codec = value;
+    } else if (flag == "--fidelity-profile") {
       if (profile_set) throw std::invalid_argument("repeated --fidelity-profile");
       profile_set = true;
       if (value != "triangle-aos" && value != "triangle-soa" && value != "rss-aos" && value != "rss-soa")
@@ -220,8 +228,8 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
     const bool soa = options.fidelity_layout == compqsim::FidelityLayout::kPlanar;
     const char* profile = options.fidelity_strategy == compqsim::FidelityStrategy::kRss
         ? (soa ? "rss-soa" : "rss-aos") : (soa ? "triangle-soa" : "triangle-aos");
-    std::printf("[rank %d/%d] simulating %zu-qubit circuit (profile=%s budget=%.17g b=%zu g=%zu)\n",
-                rank, size, circuit.num_qubits, profile, options.fidelity_error_budget,
+    std::printf("[rank %d/%d] simulating %zu-qubit circuit (profile=%s codec=%s budget=%.17g b=%zu g=%zu)\n",
+                rank, size, circuit.num_qubits, profile, options.codec.c_str(), options.fidelity_error_budget,
                 options.block_qubits, options.group_qubits);
     std::fflush(stdout);
 

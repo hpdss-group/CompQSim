@@ -45,7 +45,7 @@ void Options::validate() const {
     throw_invalid("Options::block_qubits must be <= group_qubits (got block=" +
                   std::to_string(block_qubits) + ", group=" + std::to_string(group_qubits) + ")");
   }
-  if (codec != "raw" && codec != "pfpl_raw") {
+  if (codec != "raw" && codec != "pfpl_raw" && codec != "pfpl_xor" && codec != "pcodec") {
     throw_invalid("Options::codec must be pfpl_raw, or raw for internal exact storage");
   }
   if (!(fidelity_error_budget >= 0.0 && fidelity_error_budget < 1.0) ||

@@ -84,12 +84,16 @@ TEST_CASE("four-profile storage codecs retain wire ids and reject retired codecs
   CHECK(comm::codec_to_code("raw") == 0);
   CHECK(comm::codec_to_code("pfpl_raw") == 3);
   CHECK(comm::codec_to_code("zero") == 6);
+  CHECK(comm::codec_to_code("pfpl_xor") == 4);
+  CHECK(comm::codec_to_code("pcodec") == 5);
   CHECK(comm::codec_from_code(0) == "raw");
   CHECK(comm::codec_from_code(3) == "pfpl_raw");
   CHECK(comm::codec_from_code(6) == "zero");
-  for (const auto* retired : {"hipsz", "pfpl", "pfpl_xor", "pcodec"})
+  CHECK(comm::codec_from_code(4) == "pfpl_xor");
+  CHECK(comm::codec_from_code(5) == "pcodec");
+  for (const auto* retired : {"hipsz", "pfpl"})
     CHECK_THROWS_AS(comm::codec_to_code(retired), std::runtime_error);
-  for (const auto code : {1, 2, 4, 5, 255})
+  for (const auto code : {1, 2, 255})
     CHECK_THROWS_AS(comm::codec_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
 }
 
@@ -442,4 +446,70 @@ TEST_CASE("host ingress rejects retired experimental PFPL packet versions", "[wi
     CHECK_THROWS_AS(cf::validate_host_block_payload(meta, payload.data(), payload.size()),
                     std::invalid_argument);
   }
+}
+
+
+TEST_CASE("XOR and Pcodec native AoS envelopes retain backend identity and extents", "[wire][native]") {
+  auto xor_block = interleaved_block(41);
+  xor_block.meta.codec = cf::kCodecPFPLXor;
+  const auto xor_message = comm::encode_message(MessageType::kBlockSingle, {&xor_block});
+  const auto xor_decoded = comm::decode_message(xor_message.data(), xor_message.size());
+  REQUIRE(xor_decoded.size() == 1);
+  CHECK(xor_decoded.front().meta.codec == cf::kCodecPFPLXor);
+
+  cf::BlockMeta meta;
+  meta.codec = cf::kCodecPcodec;
+  meta.amplitude_count = 4096;
+  meta.payload_len = 120;
+  meta.params = cf::InterleavedParams{double(1e-6f)};
+  auto block = mem::make_block(42, meta, std::byte{0}, meta.payload_len);
+  auto* payload = mem::MemoryManager::instance().host_write(block.payload, meta.payload_len);
+  put_le(payload, 0x323350474f435042ULL, 8);
+  put_le(payload + 8, 32768, 8);
+  put_le(payload + 16, 131072, 8);
+  put_le(payload + 24, 1, 8);
+  put_le(payload + 32, 120, 8);
+  std::uint64_t bound_bits;
+  const double bound = double(1e-6f);
+  std::memcpy(&bound_bits, &bound, sizeof(bound_bits));
+  put_le(payload + 48, bound_bits, 8);
+  put_le(payload + 56, 512, 8);
+  put_le(payload + 64, 80, 8);
+  put_le(payload + 72, 32, 8);
+  const auto message = comm::encode_message(MessageType::kBlockSingle, {&block});
+  const auto decoded = comm::decode_message(message.data(), message.size());
+  REQUIRE(decoded.size() == 1);
+  CHECK(decoded.front().meta.codec == cf::kCodecPcodec);
+  constexpr std::size_t offset = 13 + 29;
+  for (const std::size_t position : {0u, 8u, 16u, 24u, 32u, 40u, 48u, 56u, 64u, 72u, 112u}) {
+    auto bad = message;
+    bad[offset + position] ^= std::byte{1};
+    CAPTURE(position);
+    CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  }
+  auto invalid = meta;
+  invalid.amplitude_count = 4097;
+  CHECK_THROWS_AS(cf::validate_block_meta(invalid), std::invalid_argument);
+}
+
+TEST_CASE("host ingress never treats a native version as high byte-count bits", "[wire][native]") {
+  // A structurally complete directory needs less than1MiB even though its
+  // advertised scalar extent exceedsUINT32. No4GiB allocation is involved.
+  const std::uint64_t raw_bytes = (std::uint64_t{1} << 32) + 16384;
+  const std::size_t chunks = (raw_bytes + 16383) / 16384;
+  std::vector<std::byte> payload(16 + 3 * chunks);
+  cf::BlockMeta meta;
+  meta.codec = cf::kCodecPFPLRaw;
+  meta.amplitude_count = static_cast<std::uint32_t>(raw_bytes / 8);
+  meta.payload_len = static_cast<std::uint32_t>(payload.size());
+  meta.params = cf::InterleavedParams{double(1e-6f)};
+  put_le(payload.data(), raw_bytes, 8);  // Nonzero native version word.
+  const float bound = 1e-6f;
+  std::uint32_t bits;
+  std::memcpy(&bits, &bound, sizeof(bits));
+  put_le(payload.data() + 8, bits, 4);
+  for (std::size_t i = 0; i < chunks; ++i) put_le(payload.data() + 16 + 2 * i, 1, 2);
+  REQUIRE_NOTHROW(cf::validate_block_meta(meta));
+  CHECK_THROWS_AS(cf::validate_host_block_payload(meta, payload.data(), payload.size()),
+                  std::invalid_argument);
 }

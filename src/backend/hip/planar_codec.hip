@@ -595,11 +595,12 @@ struct NativeBatchSlot {
   float* decoded_plane(std::size_t index) const {
     return static_cast<float*>(decoded.data) + index * (requirements.input_stride / sizeof(float));
   }
-  int append(const float* source) {
+  int append(const float* source, bool gather_now) {
     if (count >= capacity)
       throw std::logic_error("compqsim: native encode slot exceeds packet capacity");
     const auto index = count++;
     sources[index] = source;
+    if (gather_now) gather(index);
     return static_cast<int>(index);
   }
   void gather(std::size_t index) {
@@ -1005,18 +1006,19 @@ struct PlanarCodec::Impl {
       return scan_encode_batch<decltype(shape)::value>(inputs, eb, batch_slots[0]->inputs);
     });
     const auto per_slot = blocks_per_slot(batch_width);
+    // Queue all Pcodec inputs before either worker submits compression.
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       auto& block = prepared[i];
       auto& slot = *batch_slots[i / per_slot];
       const auto input = block.input;
       if (planar) {
         if (!block.scan.flags[0] && block.scan.flags[2])
-          block.packet_index[0] = slot.append(input.real);
+          block.packet_index[0] = slot.append(input.real, pcodec);
         if (!block.scan.flags[1] && block.scan.flags[3])
-          block.packet_index[1] = slot.append(input.imaginary);
+          block.packet_index[1] = slot.append(input.imaginary, pcodec);
       } else if (!block.scan.flags[0] && !block.scan.flags[1] && block.scan.value[7] == 0.0 &&
                  (block.scan.flags[2] || block.scan.flags[3])) {
-        block.packet_index[0] = slot.append(reinterpret_cast<const float*>(input.aos));
+        block.packet_index[0] = slot.append(reinterpret_cast<const float*>(input.aos), pcodec);
       }
     }
     // A single PFPL scalar stream is faster on its original path.
@@ -1035,7 +1037,9 @@ struct PlanarCodec::Impl {
     for (auto& slot : batch_slots) {
       if (!slot->count) continue;
       planes += slot->count;
-      for (std::size_t i = 0; i < slot->count; ++i) slot->gather(i);
+      if (!pcodec) {
+        for (std::size_t i = 0; i < slot->count; ++i) slot->gather(i);
+      }
       slot->codec.submit_compression(static_cast<const float*>(slot->inputs.data),
                                      slot->packets.data, slot->count, eb);
     }

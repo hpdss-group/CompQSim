@@ -107,6 +107,12 @@ struct RunStats {
   std::vector<StageStorageStats> stage_storage;
   std::uint64_t native_compress_calls = 0;
   std::uint64_t native_planes = 0;  // Includes all attempts; selected counts are in trials.
+  std::uint64_t native_batched_encode_streams = 0;  // Physical scalar packets submitted.
+  std::uint64_t native_batched_reload_streams = 0;
+  std::uint64_t native_batched_scan_blocks = 0;
+  std::uint64_t native_batched_quality_blocks = 0;
+  std::uint64_t native_batch_capacity_blocks = 0;
+  std::uint64_t native_max_submitted_batch_blocks = 0;
   std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
   std::uint64_t abs_rejections = 0;
   double codec_compress_ms = 0.0;

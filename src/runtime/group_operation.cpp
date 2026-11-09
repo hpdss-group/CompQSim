@@ -57,8 +57,16 @@ void GroupOperation::submit_inputs() {
   // 字节在提交时即拷入 pinned,输入租约此后可释放)。
   ids_.resize(inputs_.size());
   auto& manager = memory::MemoryManager::instance();
-  for (std::size_t r = 0; r < inputs_.size(); ++r) {
+  for (std::size_t r = 0; r < inputs_.size();) {
     const compression::CompressedBlock& block = *inputs_[r];
+    if (compression::is_lossy_codec(block.meta.codec)) {
+      const auto reloaded = context_->reload_group_native(r, inputs_.data() + r, inputs_.size() - r);
+      if (reloaded) {
+        const auto end = r + reloaded;
+        for (; r < end; ++r) ids_[r] = inputs_[r]->id;
+        continue;
+      }
+    }
     ids_[r] = block.id;
     if (block.payload.tier == MemoryTier::kDevice) {
       context_->upload_block_device(static_cast<std::uint64_t>(r), block.meta,
@@ -70,6 +78,7 @@ void GroupOperation::submit_inputs() {
                              block.meta.payload_len);
     }
     context_->decode_block(static_cast<std::uint64_t>(r), block.meta);
+    ++r;
   }
 }
 
@@ -89,6 +98,7 @@ bool GroupOperation::advance_pipeline() {
   // 首选时先试设备,无路径降级 Host)→ persist 提交 → 下一槽位。
   while (encode_cursor_ < ids_.size()) {
     if (!encode_in_flight_) {
+      context_->prepare_group_encode_batch(encode_cursor_, ids_.size() - encode_cursor_);
       const std::uint32_t b = it_->layout().block_qubits;
       pending_encode_ = context_->begin_encode(encode_cursor_, b);
       encode_in_flight_ = true;

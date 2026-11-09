@@ -1,6 +1,6 @@
 // ExecutionContext:设备执行上下文的 HIP-free 契约(实现在 src/backend/hip,
 // HIP=OFF 时由 compqsim 内 stub 提供)。单槽位阶段的执行资源所有者:
-// 设备置位、单 Stream、工作集缓冲、每块编码 IO 缓冲(按启用 Codec 需求;
+// 设备置位、生产流、工作集缓冲、编码 IO 与可选批量工作槽(按 Codec 需求;
 // Raw 恒等编解码零额外设备缓冲)、有界 pinned staging。持久块存储不在
 // 本类型 —— MemoryManager 管理编码载荷的本地存储。
 //
@@ -65,6 +65,9 @@ class ExecutionContext {
                                    const void* device_payload, std::uint64_t len) = 0;
   // 设备解码:槽位 rank 的载荷 → 工作集(Raw:no-op)。
   virtual void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) = 0;
+  // Consumes a native prefix while the group holds its payload leases.
+  virtual std::size_t reload_group_native(std::uint64_t,
+      const compression::CompressedBlock* const*, std::size_t) { return 0; }
   // 按原序提交整段门到工作集(先完成整段参数校验再提交任何 kernel)。
   virtual void apply_gates_ws(const PreparedGate* gates, std::size_t count,
                               std::uint32_t ws_qubits) = 0;
@@ -78,6 +81,8 @@ class ExecutionContext {
 
   // 产生编码完成状态；同一上下文至多保留一个未消费结果。
   virtual AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits) = 0;
+  // Prepare immutable post-gate slots for ordered encode/persist.
+  virtual void prepare_group_encode_batch(std::uint64_t, std::uint64_t) {}
   // 取回已完成的编码结果；返回true后可持久化并消费其token。
   virtual bool advance_encode(AsyncEncode& state, EncodedResult& out) = 0;
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;

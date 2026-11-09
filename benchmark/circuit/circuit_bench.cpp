@@ -1023,6 +1023,12 @@ std::string codec_work_json(const compqsim::RunStats& st) {
     f.u64("encode_rounds", st.encode_round_error_bounds.size());
     f.u64("native_compress_calls", st.native_compress_calls);
     f.u64("native_planes_attempted", st.native_planes);
+    f.u64("native_batched_encode_streams", st.native_batched_encode_streams);
+    f.u64("native_batched_reload_streams", st.native_batched_reload_streams);
+    f.u64("native_batched_scan_blocks", st.native_batched_scan_blocks);
+    f.u64("native_batched_quality_blocks", st.native_batched_quality_blocks);
+    f.u64("native_batch_capacity_blocks", st.native_batch_capacity_blocks);
+    f.u64("native_max_submitted_batch_blocks", st.native_max_submitted_batch_blocks);
     f.u64("attempted_groups", st.attempted_groups);
     f.u64("abs_rejections", st.abs_rejections);
     std::uint64_t rejected = 0, exact = 0, probes = 0;

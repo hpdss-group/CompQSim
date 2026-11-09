@@ -248,16 +248,24 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     RunStats merged = context->stats();
     merged.performance_collected = kProfiling;
     if (compression::is_lossy_codec(effective.codec)) {
-      std::uint64_t counts[4] = {merged.native_compress_calls, merged.native_planes,
-          merged.abs_rejections, merged.attempted_groups};
-      communication::allreduce_sum_u64_span(counts, 4);
+      std::uint64_t counts[] = {merged.native_compress_calls, merged.native_planes,
+          merged.abs_rejections, merged.attempted_groups, merged.native_batched_encode_streams,
+          merged.native_batched_reload_streams, merged.native_batched_scan_blocks,
+          merged.native_batched_quality_blocks};
+      communication::allreduce_sum_u64_span(counts, sizeof(counts) / sizeof(counts[0]));
       merged.native_compress_calls = counts[0]; merged.native_planes = counts[1];
       merged.abs_rejections = counts[2]; merged.attempted_groups = counts[3];
+      merged.native_batched_encode_streams = counts[4]; merged.native_batched_reload_streams = counts[5];
+      merged.native_batched_scan_blocks = counts[6]; merged.native_batched_quality_blocks = counts[7];
       double times[] = {merged.codec_compress_ms, merged.codec_validation_ms,
-                        merged.codec_decode_ms, merged.codec_prepare_ms};
-      communication::allreduce_max_f64_span(times, 4);
+                        merged.codec_decode_ms, merged.codec_prepare_ms,
+                        double(merged.native_batch_capacity_blocks),
+                        double(merged.native_max_submitted_batch_blocks)};
+      communication::allreduce_max_f64_span(times, sizeof(times) / sizeof(times[0]));
       merged.codec_compress_ms = times[0]; merged.codec_validation_ms = times[1];
       merged.codec_decode_ms = times[2]; merged.codec_prepare_ms = times[3];
+      merged.native_batch_capacity_blocks = std::uint64_t(times[4]);
+      merged.native_max_submitted_batch_blocks = std::uint64_t(times[5]);
     } else {
       // Raw executes every planned group exactly once. Compute the global
       // count without adding collectives to its unbudgeted execution path.

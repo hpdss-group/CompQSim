@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <hip/hip_runtime.h>
 #include <compqsim/result.hpp>
@@ -20,6 +21,8 @@ namespace compqsim::backend::hip {
 
 struct PlanarEncodeStats {
   unsigned native_compress_calls = 0;
+  bool prepared_scan = false;
+  bool prepared_quality = false;
   unsigned native_planes = 0;
   unsigned native_streams = 0;  // Retained interleaved streams; not component planes.
   unsigned raw_planes = 0;
@@ -46,24 +49,37 @@ struct PlanarEncodeResult {
 void pack_interleaved(ConstComplexView input, WorkspaceLayout layout, std::size_t count,
                       float2* output, hipStream_t stream);
 
+struct NativeDecodeItem {
+  const compression::BlockMeta* meta;
+  const void* device_payload;
+  ComplexView output;
+};
+
 class PlanarCodec {
  public:
   // A native codec context bound to a device, block size and selected profile layout.
   PlanarCodec(std::size_t amplitude_count, hipStream_t stream, WorkspaceLayout workspace_layout,
-              const std::string& codec = "pfpl_raw");
+              const std::string& codec = "pfpl_raw", std::size_t batch_width = 0);
   ~PlanarCodec();
   PlanarCodec(const PlanarCodec&) = delete;
   PlanarCodec& operator=(const PlanarCodec&) = delete;
 
   static std::uint64_t estimate_device_bytes(std::size_t amplitude_count, WorkspaceLayout workspace_layout,
-                                              const std::string& codec = "pfpl_raw");
+                                              const std::string& codec = "pfpl_raw", std::size_t batch_width = 0);
   static std::uint64_t estimate_host_bytes(std::size_t amplitude_count, WorkspaceLayout workspace_layout,
-                                          const std::string& codec = "pfpl_raw");
+                                          const std::string& codec = "pfpl_raw", std::size_t batch_width = 0);
   std::uint64_t workspace_bytes() const noexcept;
   std::uint64_t host_workspace_bytes() const noexcept;
   // Immutable input; unsafe quantization, ABS rejection or packet growth uses exact Raw.
   PlanarEncodeResult encode(ConstComplexView input, double bound);
   PlanarEncodeResult encode_raw(ConstComplexView input);
+  static constexpr std::size_t kScanBatchBlocks = 16;
+  static constexpr std::size_t kPfplBatchBlocks = 32;
+  static constexpr std::size_t kPcodecBatchBlocks = 64;
+  // Immutable views consumed in rank order; persist each borrowed result.
+  std::size_t prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound);
+  PlanarEncodeResult encode_prepared(std::size_t index);
+  std::size_t decode_native_batch(const std::vector<NativeDecodeItem>& items);
   // Queues a bounded exact AoS packing only; no quality/native work. The
   // caller must retain input and consume the borrowed output before reuse.
   const void* pack_raw(ConstComplexView input, std::size_t count);

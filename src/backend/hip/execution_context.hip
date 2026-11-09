@@ -243,14 +243,19 @@ class HipExecutionContext : public ExecutionContext {
                                          memory::create_device_allocator(options_.device_id));
       }
       const bool lossy = compression::is_lossy_codec(options_.codec);
+      const auto admission = device_admission();
+      if (lossy) batch_width_ = select_batch_width(admission);
+      stats_.native_batch_capacity_blocks = batch_width_;
       const std::uint64_t codec_estimate = lossy
-          ? backend::hip::PlanarCodec::estimate_device_bytes(block_amplitudes_, workspace_layout_, options_.codec) : 0;
-      const std::uint64_t io_estimate = lossy ? raw_block_bytes_ : 0;
+          ? backend::hip::PlanarCodec::estimate_device_bytes(
+              block_amplitudes_, workspace_layout_, options_.codec, batch_width_) : 0;
+      const std::uint64_t io_estimate = lossy ? raw_block_bytes_ * std::max<std::size_t>(1, batch_width_) : 0;
       const std::uint64_t device_estimate = checked_sum(checked_sum(ws_bytes_, io_estimate), codec_estimate);
       const std::uint64_t native_host_estimate = lossy
-          ? backend::hip::PlanarCodec::estimate_host_bytes(block_amplitudes_, workspace_layout_, options_.codec) : 0;
+          ? backend::hip::PlanarCodec::estimate_host_bytes(
+              block_amplitudes_, workspace_layout_, options_.codec, batch_width_) : 0;
       const std::uint64_t host_estimate = checked_sum(raw_block_bytes_ * 4, native_host_estimate);
-      require_device_capacity(device_estimate);
+      require_device_capacity(device_estimate, admission);
       require_host_capacity(host_estimate);
       // Reserve the complete footprint before creating any private buffers.
       manager.note_external_device_usage(options_.device_id, ledger_key_, device_estimate);
@@ -261,7 +266,7 @@ class HipExecutionContext : public ExecutionContext {
         hip_check(hipMalloc(&encoded_io_, io_estimate), "hipMalloc(encoded input)");
         encoded_capacity_ = io_estimate;
         planar_codec_ = std::make_unique<backend::hip::PlanarCodec>(
-            block_amplitudes_, stream_, workspace_layout_, options_.codec);
+            block_amplitudes_, stream_, workspace_layout_, options_.codec, batch_width_);
         planar_codec_name_ = options_.codec;
         verify_codec_allocation(codec_estimate, native_host_estimate);
       }
@@ -365,6 +370,54 @@ class HipExecutionContext : public ExecutionContext {
     report_ledger();
   }
 
+  std::size_t reload_group_native(std::uint64_t first_rank,
+      const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
+    if (batch_width_ < 2 || encoded_capacity_ < batch_width_ * raw_block_bytes_) return 0;
+    const auto layout = workspace_layout_ == WorkspaceLayout::kSoA
+        ? compression::PayloadLayout::kPlanar : compression::PayloadLayout::kAoS;
+    const auto limit = std::min(remaining, batch_width_);
+    std::size_t count = 0;
+    while (count < limit && blocks[count]->meta.codec == options_.codec &&
+           blocks[count]->meta.layout == layout) ++count;
+    if (count < 2) return 0;
+
+    [[maybe_unused]] const auto t0 = profile_now();
+    ensure_device_window();
+    ensure_codec(options_.codec);
+    auto& manager = memory::MemoryManager::instance();
+    native_reload_items_.clear();
+    native_reload_items_.reserve(count);
+    for (std::size_t offset = 0; offset < count; ++offset) {
+      const auto rank = first_rank + offset;
+      const auto& block = *blocks[offset];
+      const auto& meta = block.meta;
+      const auto length = meta.payload_len;
+      validate_upload(rank, meta, length);
+      const void* payload = nullptr;
+      if (block.payload.tier == MemoryTier::kDevice) {
+        payload = manager.device_read(block.payload);
+        if (!payload) throw std::invalid_argument("compqsim: null device block payload");
+      } else {
+        const auto* source = memory::block_payload_read(block);
+        if (!source) throw std::invalid_argument("compqsim: null block payload");
+        compression::validate_host_block_payload(meta, source, length);
+        auto* destination = static_cast<std::byte*>(encoded_io_) + offset * raw_block_bytes_;
+        staging_->upload_async(source, length, destination);
+        payload = destination;
+      }
+      native_reload_items_.push_back({&meta, payload, slot_view(rank)});
+      if constexpr (kProfiling) stats_.bytes_h2d += length;
+    }
+    if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
+    const auto started = std::chrono::steady_clock::now();
+    const auto streams = planar_codec_->decode_native_batch(native_reload_items_);
+    stats_.native_batched_reload_streams += streams;
+    record_batch_width(count, streams);
+    stats_.codec_decode_ms += milliseconds_since(started);
+    report_ledger();
+    return count;
+  }
+
   void apply_gates_ws(const PreparedGate* gates, std::size_t count,
                       std::uint32_t ws_qubits) override {
     if (ws_qubits > ws_qubits_) throw std::invalid_argument("compqsim: gate workspace exceeds capacity");
@@ -434,6 +487,31 @@ class HipExecutionContext : public ExecutionContext {
     return result;
   }
 
+  void prepare_group_encode_batch(std::uint64_t first_rank, std::uint64_t remaining) override {
+    if (!collect_quality_ || exact_trial_ || !(trial_bound_ > 0.0) || layout_b_ != 16) return;
+    if (encode_batch_next_ < encode_batch_inputs_.size()) {
+      if (first_rank != encode_batch_first_rank_ + encode_batch_next_)
+        throw std::logic_error("compqsim: batch ranks must be consumed in order");
+      return;
+    }
+    if (remaining < 2 || (!batch_width_ && options_.codec == compression::kCodecPcodec)) return;
+    [[maybe_unused]] const auto t0 = profile_now();
+    ensure_device_window();
+    ensure_codec(options_.codec);
+    const auto limit = batch_width_ ? batch_width_ : backend::hip::PlanarCodec::kScanBatchBlocks;
+    const auto count = std::min<std::uint64_t>(remaining, limit);
+    encode_batch_inputs_.clear();
+    encode_batch_inputs_.reserve(count);
+    for (std::uint64_t offset = 0; offset < count; ++offset)
+      encode_batch_inputs_.push_back(backend::hip::as_const(slot_view(first_rank + offset)));
+    const auto streams = planar_codec_->prepare_encode_batch(encode_batch_inputs_, trial_bound_);
+    stats_.native_batched_encode_streams += streams;
+    record_batch_width(count, streams);
+    encode_batch_first_rank_ = first_rank;
+    encode_batch_next_ = 0;
+    if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
+  }
+
   AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits) override {
     if (block_qubits != layout_b_)
       throw std::invalid_argument("compqsim: encode block geometry differs from the context");
@@ -456,8 +534,12 @@ class HipExecutionContext : public ExecutionContext {
       return state;
     }
     ensure_codec(options_.codec);
-    const auto encoded = exact_trial_ ? planar_codec_->encode_raw(input)
-                                      : planar_codec_->encode(input, trial_bound_);
+    const bool prepared = encode_batch_next_ < encode_batch_inputs_.size();
+    if (prepared && (exact_trial_ || rank != encode_batch_first_rank_ + encode_batch_next_))
+      throw std::logic_error("compqsim: prepared encode does not match the active trial");
+    const auto encoded = prepared ? planar_codec_->encode_prepared(encode_batch_next_)
+        : exact_trial_ ? planar_codec_->encode_raw(input) : planar_codec_->encode(input, trial_bound_);
+    if (prepared) ++encode_batch_next_;
     if (encoded.quality.moments.nonfinite != 0)
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
     compression::validate_block_meta(encoded.meta);
@@ -470,6 +552,8 @@ class HipExecutionContext : public ExecutionContext {
     if (ready_result_.length != 0 && planar_source_ == nullptr)
       throw std::runtime_error("compqsim: encoder returned a null nonempty payload");
     stats_.native_compress_calls += encoded.stats.native_compress_calls;
+    stats_.native_batched_scan_blocks += encoded.stats.prepared_scan;
+    stats_.native_batched_quality_blocks += encoded.stats.prepared_quality;
     stats_.native_planes += encoded.stats.native_planes + encoded.stats.native_streams;
     stats_.abs_rejections += encoded.stats.abs_rejected ? 1 : 0;
     stats_.codec_compress_ms += encoded.stats.compress_ms;
@@ -624,43 +708,77 @@ class HipExecutionContext : public ExecutionContext {
 
 
 
-  void require_device_capacity(std::uint64_t additional) const {
+  struct DeviceAdmission {
+    std::uint64_t occupied, budget, available;
+    bool fits(std::uint64_t required) const noexcept {
+      return occupied <= budget && required <= budget - occupied && required <= available;
+    }
+  };
+
+  DeviceAdmission device_admission() const {
     auto& manager = memory::MemoryManager::instance();
     const auto occupied = manager.device_occupied_bytes(options_.device_id);
     const auto budget = manager.device_budget_bytes(options_.device_id, options_.device_memory_budget_mb);
-    // Private buffers and native scratch are fully included in additional.
-    // Driver headroom belongs to the physical free-memory check below; charging
-    // it again to the user's allocation budget can reject a small query even
-    // after its larger execution context has been destroyed.
-    const auto required = additional;
+    // The physical reserve belongs to free memory, outside the user budget.
     std::size_t free = 0, total = 0;
     hip_check(hipMemGetInfo(&free, &total), "hipMemGetInfo(context admission)");
     const std::uint64_t reserve = std::max<std::uint64_t>(std::uint64_t{64} << 20, total / 20);
-    const std::uint64_t available = free > reserve ? free - reserve : 0;
-    if (occupied > budget || required > budget - occupied || required > available) {
+    return {occupied, budget, free > reserve ? free - reserve : 0};
+  }
+
+  void require_device_capacity(std::uint64_t required, const DeviceAdmission& capacity) const {
+    if (!capacity.fits(required))
       throw std::invalid_argument("compqsim: device memory budget exceeded before context allocation: occupied " +
-                                  std::to_string(occupied) + ", additional " + std::to_string(required) +
-                                  ", budget " + std::to_string(budget));
-    }
+                                  std::to_string(capacity.occupied) + ", additional " + std::to_string(required) +
+                                  ", budget " + std::to_string(capacity.budget));
+  }
+
+  void require_device_capacity(std::uint64_t required) const {
+    require_device_capacity(required, device_admission());
+  }
+
+  bool host_capacity_fits(std::uint64_t additional) const {
+    if (options_.host_memory_budget_mb == 0) return true;
+    auto& manager = memory::MemoryManager::instance();
+    const auto host = manager.global_accounting(MemoryTier::kHost);
+    const auto occupied = checked_sum(checked_sum(host.reserved_in_use, host.reserved_idle_retained),
+                                     checked_sum(manager.external_host_bytes(), manager.metadata_bytes()));
+    const auto budget = options_.host_memory_budget_mb << 20;
+    return occupied <= budget && additional <= budget - occupied;
   }
 
   void require_host_capacity(std::uint64_t additional) const {
-    if (options_.host_memory_budget_mb == 0) return;
-    auto& manager = memory::MemoryManager::instance();
-    const auto occupied_bytes = [&]() {
-      const auto host = manager.global_accounting(MemoryTier::kHost);
-      return checked_sum(checked_sum(host.reserved_in_use, host.reserved_idle_retained),
-                         checked_sum(manager.external_host_bytes(), manager.metadata_bytes()));
-    };
-    const std::uint64_t budget = options_.host_memory_budget_mb << 20;
-    std::uint64_t occupied = occupied_bytes();
-    if (occupied > budget || additional > budget - occupied) {
-      manager.reclaim_idle(false);
-      occupied = occupied_bytes();
-    }
-    if (occupied > budget || additional > budget - occupied) {
+    if (host_capacity_fits(additional)) return;
+    memory::MemoryManager::instance().reclaim_idle(false);
+    if (!host_capacity_fits(additional))
       throw std::invalid_argument("compqsim: host memory budget exceeded before context allocation");
+  }
+
+  void record_batch_width(std::size_t blocks, std::size_t streams) {
+    if (streams)
+      stats_.native_max_submitted_batch_blocks =
+          std::max<std::uint64_t>(stats_.native_max_submitted_batch_blocks, blocks);
+  }
+
+  std::size_t select_batch_width(const DeviceAdmission& admission) const {
+    using backend::hip::PlanarCodec;
+    if (layout_b_ != 16 || options_.fidelity_error_budget == 0.0) return 0;
+    const bool pcodec = options_.codec == compression::kCodecPcodec;
+    const auto limit = std::min<std::uint64_t>(ws_amplitudes_ / block_amplitudes_,
+        pcodec ? PlanarCodec::kPcodecBatchBlocks : PlanarCodec::kPfplBatchBlocks);
+    // PFPL workers use scalar for singletons. Allocating two one-block slots
+    // would therefore reserve workspaces without batching AoS packets.
+    const auto minimum = pcodec ? 2u : 4u;
+    for (std::size_t width = limit; width >= minimum; width = pcodec ? width - 1 : width / 2) {
+      const auto codec_bytes = PlanarCodec::estimate_device_bytes(
+          block_amplitudes_, workspace_layout_, options_.codec, width);
+      const auto host_bytes = PlanarCodec::estimate_host_bytes(
+          block_amplitudes_, workspace_layout_, options_.codec, width);
+      const auto device = checked_sum(checked_sum(ws_bytes_, raw_block_bytes_ * width), codec_bytes);
+      if (admission.fits(device) && host_capacity_fits(checked_sum(raw_block_bytes_ * 4, host_bytes)))
+        return width;
     }
+    return 0;
   }
 
   void verify_codec_allocation(std::uint64_t device_estimate, std::uint64_t host_estimate) const {
@@ -684,8 +802,11 @@ class HipExecutionContext : public ExecutionContext {
     planar_codec_.reset();
     planar_codec_name_.clear();
     report_ledger();
-    const auto estimate = backend::hip::PlanarCodec::estimate_device_bytes(block_amplitudes_, workspace_layout_, codec);
-    const auto host_estimate = backend::hip::PlanarCodec::estimate_host_bytes(block_amplitudes_, workspace_layout_, codec);
+    const auto width = codec == options_.codec ? batch_width_ : 0;
+    const auto estimate = backend::hip::PlanarCodec::estimate_device_bytes(
+        block_amplitudes_, workspace_layout_, codec, width);
+    const auto host_estimate = backend::hip::PlanarCodec::estimate_host_bytes(
+        block_amplitudes_, workspace_layout_, codec, width);
     const auto input_growth = encoded_capacity_ == 0 ? raw_block_bytes_ : 0;
     require_device_capacity(checked_sum(estimate, input_growth));
     require_host_capacity(host_estimate);
@@ -698,7 +819,8 @@ class HipExecutionContext : public ExecutionContext {
         hip_check(hipMalloc(&encoded_io_, input_growth), "allocate encoded input");
         encoded_capacity_ = input_growth;
       }
-      planar_codec_ = std::make_unique<backend::hip::PlanarCodec>(block_amplitudes_, stream_, workspace_layout_, codec);
+      planar_codec_ = std::make_unique<backend::hip::PlanarCodec>(
+          block_amplitudes_, stream_, workspace_layout_, codec, width);
       planar_codec_name_ = codec;
       verify_codec_allocation(estimate, host_estimate);
     } catch (...) {
@@ -856,6 +978,11 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t encoded_capacity_ = 0;
   std::unique_ptr<backend::hip::PlanarCodec> planar_codec_;
   std::string planar_codec_name_;
+  std::size_t batch_width_ = 0;
+  std::uint64_t encode_batch_first_rank_ = 0;
+  std::size_t encode_batch_next_ = 0;
+  std::vector<backend::hip::ConstComplexView> encode_batch_inputs_;
+  std::vector<backend::hip::NativeDecodeItem> native_reload_items_;
   const void* planar_source_ = nullptr;
   EncodedResult ready_result_;
   std::uint64_t result_token_ = 0;

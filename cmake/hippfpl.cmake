@@ -3,7 +3,7 @@
 include_guard(GLOBAL)
 
 set(COMPQSIM_HIPPFPL_SOURCE_DIR "" CACHE PATH
-    "Local hipPFPL source checkout at 2957a47ae002ab9749111b5e96467e9118acb9fc")
+    "Local hipPFPL source checkout at 69747ea2b44abcbef19ddd1b3e369e6d91655228")
 if(NOT COMPQSIM_HIPPFPL_SOURCE_DIR)
   message(FATAL_ERROR "compqsim: set COMPQSIM_HIPPFPL_SOURCE_DIR to the pinned hipPFPL checkout")
 endif()
@@ -18,8 +18,8 @@ execute_process(COMMAND ${_hippfpl_git} rev-parse HEAD
   RESULT_VARIABLE _hippfpl_result OUTPUT_VARIABLE _hippfpl_revision
   ERROR_VARIABLE _hippfpl_error OUTPUT_STRIP_TRAILING_WHITESPACE)
 if(NOT _hippfpl_result EQUAL 0 OR
-   NOT _hippfpl_revision STREQUAL "2957a47ae002ab9749111b5e96467e9118acb9fc")
-  message(FATAL_ERROR "compqsim: hipPFPL must be at pinned revision 2957a47ae002ab9749111b5e96467e9118acb9fc: ${_hippfpl_error}")
+   NOT _hippfpl_revision STREQUAL "69747ea2b44abcbef19ddd1b3e369e6d91655228")
+  message(FATAL_ERROR "compqsim: hipPFPL must be at pinned revision 69747ea2b44abcbef19ddd1b3e369e6d91655228: ${_hippfpl_error}")
 endif()
 # Documentation changes under docs/ are allowed. All native implementation and
 # public headers must still match the pinned source used by workspace accounting.

@@ -647,8 +647,8 @@ std::uint64_t binary_reference_extent(std::size_t n) {
 }
 
 // Sequential little-endian FP64 input, bounded to one amplitude batch. The
-// preflight hashes and validates in the same pass; later verification passes
-// retain finite/extent checks without loading or rehashing the complete state.
+// preflight and verification hash the same bytes they decode, without loading
+// the complete state or adding a separate hash pass.
 class BinaryReferenceReader {
  public:
   BinaryReferenceReader(const std::string& path, std::size_t n, bool hash = false)
@@ -872,19 +872,22 @@ VerifyResult verify_ref(compqsim::SimulationResult& result, std::size_t n,
       [&]() { return result.norm(); }, []() {}, fidelity_min, norm_tol, h_only, h_min);
 }
 
-VerifyResult verify_ref_binary(compqsim::SimulationResult& result, std::size_t n,
-                               const std::string& path, double fidelity_min,
-                               double norm_tol, bool h_only, double h_min) {
+template <class Result>
+VerifyResult verify_ref_binary(Result& result, std::size_t n,
+                               const std::string& path, const std::string& expected_sha,
+                               double fidelity_min, double norm_tol, bool h_only, double h_min) {
   const auto started = std::chrono::steady_clock::now();
   VerifyResult verification;
   try {
-    BinaryReferenceReader reader(path, n);
+    BinaryReferenceReader reader(path, n, true);
     verification = verify_ref_batches(n,
         [&](std::uint64_t, std::size_t count, std::vector<std::complex<double>>& out) {
           reader.read(count, out);
         }, [&](const auto& idx) { return result.amplitudes(idx); },
-        [&]() { return result.norm(); }, [&]() { reader.finish(); },
-        fidelity_min, norm_tol, h_only, h_min);
+        [&]() { return result.norm(); }, [&]() {
+          if (reader.finish() != expected_sha)
+            throw std::invalid_argument("SHA256 mismatch against preflight reference");
+        }, fidelity_min, norm_tol, h_only, h_min);
   } catch (const std::exception& error) {
     verification.mode = h_only ? "ref-h" : "ref";
     verification.ran = verification.evaluated = true;
@@ -1557,6 +1560,8 @@ int main(int argc, char** argv) {
   std::vector<std::byte> qasm_vec;
   std::vector<std::byte> ref_state_text;
   const bool uses_reference = args.verify == "ref" || args.verify == "ref-h";
+  // Stream/file failures are local only in a single-rank session. Multi-rank
+  // verification consumes the same reference bytes broadcast below.
   const bool stream_reference = uses_reference && args.state_format == "binary-fp64" &&
                                 session.size == 1;
 
@@ -1712,7 +1717,7 @@ int main(int argc, char** argv) {
       VerifyResult verification;
       if (uses_reference) {
         verification = stream_reference
-            ? verify_ref_binary(result, n, args.state_file, args.fidelity_min, args.norm_tol,
+            ? verify_ref_binary(result, n, args.state_file, reference_sha, args.fidelity_min, args.norm_tol,
                                 args.verify == "ref-h", args.fidelity_target())
             : verify_ref(result, n, reference, args.fidelity_min, args.norm_tol,
                          args.verify == "ref-h", args.fidelity_target());

@@ -200,6 +200,65 @@ TEST_CASE("streamed reference rejects nonfinite zero and truncated input",
   CHECK_THROWS_AS(reader.read(2, chunk), std::invalid_argument);
 }
 
+TEST_CASE("streamed verification binds H to the reference bytes actually consumed",
+          "[benchmark][reference][H][regression]") {
+  using namespace compqsim_bench;
+  const auto original = binary_reference({1, 0, 0, 0});
+  const auto replacement = binary_reference({0, 0, 1, 0});
+  TemporaryReference fixture(original);
+  const auto expected_sha = inspect_binary_reference(fixture.path.string(), 1);
+  struct Output {
+    std::vector<std::complex<double>> values{{1, 0}, {0, 0}};
+    std::filesystem::path restore_path;
+    std::vector<std::byte> restore_bytes;
+    std::vector<std::complex<double>> amplitudes(const std::vector<std::uint64_t>& indices) {
+      if (!restore_path.empty()) {
+        // Restore the file after the verifier consumed its changed bytes. A
+        // separate hash pass over the filename would miss this substitution.
+        std::ofstream file(restore_path, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(restore_bytes.data()), restore_bytes.size());
+        if (!file) throw std::runtime_error("cannot restore reference fixture");
+      }
+      std::vector<std::complex<double>> out;
+      for (auto index : indices) out.push_back(values.at(index));
+      return out;
+    }
+    double norm() { throw std::runtime_error("H must not query a normalized result"); }
+  } output;
+
+  bool changed = false;
+  SECTION("unchanged input passes") {}
+  SECTION("equal-length replacement cannot pass even when H would be one") {
+    changed = true;
+  }
+  SECTION("restoring the file after reading does not hide changed consumed bytes") {
+    changed = true;
+    output.restore_path = fixture.path;
+    output.restore_bytes = original;
+  }
+  if (changed) {
+    std::ofstream file(fixture.path, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(replacement.data()), replacement.size());
+    REQUIRE(file.good());
+    output.values = {{0, 0}, {1, 0}};
+  }
+  const auto result = verify_ref_binary(output, 1, fixture.path.string(), expected_sha,
+                                       -1, .001, true, .999);
+  CHECK(result.ran);
+  CHECK(result.evaluated);
+  if (changed) {
+    CHECK_FALSE(result.passed);
+    CHECK(result.fail_reason.find("SHA256 mismatch") != std::string::npos);
+    CHECK(verification_json(result).find("\"H\":null") != std::string::npos);
+  } else {
+    CHECK(result.passed);
+    CHECK(result.overlap_abs == 1.0);
+    CHECK(result.fail_reason.empty());
+  }
+  if (!output.restore_path.empty())
+    CHECK(inspect_binary_reference(fixture.path.string(), 1) == expected_sha);
+}
+
 TEST_CASE("streamed full H keeps the old long-double order and never normalizes",
           "[benchmark][reference][H]") {
   using namespace compqsim_bench;

@@ -36,6 +36,7 @@
 // 验证未过;1 罕见的非集合统一 runtime 错误;执行类失败经 MPI_Abort(42)
 // 由外层脚本按退出码与 stderr 分类。
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -445,8 +446,10 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   bool explicit_profile = false, explicit_budget = false, explicit_codec = false;
   auto finite_number = [](const std::string& value, double& number) {
     char* end = nullptr;
+    errno = 0;
     number = std::strtod(value.c_str(), &end);
-    return !value.empty() && end == value.c_str() + value.size() && std::isfinite(number);
+    return errno != ERANGE && !value.empty() &&
+           end == value.c_str() + value.size() && std::isfinite(number);
   };
   auto fail = [&](const std::string& message) { error = message; return false; };
   for (int i = 1; i < argc; ++i) {

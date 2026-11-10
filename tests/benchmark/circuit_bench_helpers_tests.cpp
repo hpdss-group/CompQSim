@@ -320,7 +320,13 @@ TEST_CASE("benchmark keeps the original ABS budget double and rejects ambiguous 
   CHECK(options.fidelity_error_budget == .001);
   // Reconstructing the budget from rounded H would change the seed.
   CHECK(options.fidelity_error_budget != 1.0 - options.fidelity_target());
-  for (const auto* budget : {"1", "-.001", "nan", "inf", ".001x", "1e-20"}) {
+  errno = ERANGE;  // A previous failed conversion must not reject explicit zero.
+  compqsim_bench::Args exact;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", "0"}, exact));
+  CHECK(exact.abs_budget == 0.0);
+  for (const auto* budget : {"1", "-.001", "nan", "inf", ".001x", "1e-20",
+                             "1e-400", "-1e-400"}) {
+    CAPTURE(budget);
     compqsim_bench::Args bad;
     CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", budget}, bad));
   }

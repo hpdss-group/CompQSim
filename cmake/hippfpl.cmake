@@ -33,6 +33,7 @@ endif()
 file(GLOB_RECURSE _hippfpl_inputs CONFIGURE_DEPENDS
   "${_hippfpl_root}/include/*.hpp" "${_hippfpl_root}/include/*.h"
   "${_hippfpl_root}/src/*.hip" "${_hippfpl_root}/src/*.h" "${_hippfpl_root}/src/*.hpp"
+  "${_hippfpl_root}/src/*.cuh"
   "${_hippfpl_root}/cmake/*.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   ${_hippfpl_inputs} "${_hippfpl_root}/CMakeLists.txt")

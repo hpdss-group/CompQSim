@@ -122,10 +122,23 @@ if [[ "$mode" == "cpu-only" ]]; then
   expect_status "zero budget parsed" 2 "$cli" --qasm "$bell" --simulate --abs-budget 0
   expect_in "zero budget reaches runtime guard" "requires HIP and MPI support" "$last_err"
 else
-  expect_status "default profile simulation" 0 "$cli" --qasm "$bell" --simulate
+  expect_status "default profile simulation" 0 env -u COMPQSIM_TIMING "$cli" --qasm "$bell" --simulate
   expect_in "default profile reported" "profile=triangle-aos" "$last_out"
-  expect_status "zero budget uses exact boundary" 0 "$cli" --qasm "$bell" --simulate --abs-budget 0
+  if [[ "$last_out" != *timing_segments_ms:* ]]; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL (default timing): diagnostic line must be absent"
+    fail=$((fail + 1))
+  fi
+  # Upstream semantics: presence enables timing, even when the value is "0".
+  expect_status "zero budget uses exact boundary" 0 env COMPQSIM_TIMING=0 "$cli" --qasm "$bell" --simulate --abs-budget 0
   expect_fp32_norm "zero budget norm"
+  if [[ "$(grep -Ec '^timing_segments_ms: simulate=[0-9]+\.[0-9]+ norm=[0-9]+\.[0-9]+$' <<<"$last_out")" -eq 1 ]]; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL (enabled timing): expected one finite nonnegative simulate/norm line"
+    fail=$((fail + 1))
+  fi
 fi
 
 echo "cli_tests: $pass passed, $fail failed"

@@ -17,6 +17,7 @@
 // 结果摘要(范数/统计)。
 // 退出码:0 成功;2 输入/语法/不支持功能/参数错误;1 意外内部失败。
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -233,7 +234,11 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
                 options.block_qubits, options.group_qubits);
     std::fflush(stdout);
 
+    // Diagnostic only: all ranks retain the same collective query obligations.
+    const bool timing_dump = std::getenv("COMPQSIM_TIMING") != nullptr;
+    const auto t_simulate0 = std::chrono::steady_clock::now();
     compqsim::SimulationResult result = compqsim::simulate(circuit, options);
+    const auto t_simulate1 = std::chrono::steady_clock::now();
 
     // 每 rank 一行摘要;集体查询(norm)全体配对调用,仅 root 打印;
     // 统计已归约缓存,root 单独读取不触发隐式集合。统计未采集(未开
@@ -241,6 +246,14 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
     // 冒充;误差轮次恒有效。
     const auto& stats = result.stats();
     const double norm_value = result.norm();  // 集体调用:所有 rank 配对
+    const auto t_norm1 = std::chrono::steady_clock::now();
+    if (timing_dump && rank == 0) {
+      const auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      std::printf("timing_segments_ms: simulate=%.1f norm=%.1f\n",
+                  ms(t_simulate0, t_simulate1), ms(t_simulate1, t_norm1));
+    }
     if (stats.performance_collected) {
       std::printf("[rank %d/%d] done: groups=%llu blocks=%llu fallbacks=%llu\n", rank, size,
                   static_cast<unsigned long long>(stats.groups),

@@ -44,6 +44,3 @@ add_subdirectory("${_hippfpl_root}" "${CMAKE_CURRENT_BINARY_DIR}/hippfpl" EXCLUD
 if(NOT TARGET hippfpl::fp32)
   message(FATAL_ERROR "compqsim: pinned hipPFPL must provide hippfpl::fp32")
 endif()
-add_library(compqsim_hippfpl INTERFACE)
-add_library(compqsim::hippfpl ALIAS compqsim_hippfpl)
-target_link_libraries(compqsim_hippfpl INTERFACE hippfpl::fp32)

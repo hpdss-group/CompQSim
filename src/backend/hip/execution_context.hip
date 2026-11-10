@@ -288,7 +288,6 @@ class HipExecutionContext : public ExecutionContext {
   HipExecutionContext& operator=(const HipExecutionContext&) = delete;
 
   std::uint64_t workspace_amplitudes() const override { return ws_amplitudes_; }
-  const void* workspace_handle() const override { return workspace_; }
 
   void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
                     const std::byte* payload, std::uint64_t len) override {

@@ -1,6 +1,7 @@
 // Real HIP materialization tests for a retained whole-state FP32 gain.
 // The artificial-state oracle distinguishes applying gain to actual amplitudes
 // from merely changing the controller ledger or final H evaluator.
+#include "support/quality_reference.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 

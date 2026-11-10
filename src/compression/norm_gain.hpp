@@ -23,15 +23,9 @@ struct NormGainQuality {
   double relative_l2_upper = 0.0;
 };
 
-// Evaluate this packet with the actual represented gain. This shares the frozen
-// arithmetic and guards with the original norm-restoring two-argument API;
-// choosing the gain is a separate proposal policy, never a measured state scan.
-inline NormGainQuality make_norm_gain_quality_for_gain(const StageQuality& raw,
-                                                        std::uint64_t amplitudes,
-                                                        float actual_gain) {
-  NormGainQuality out;
+inline bool invalid_gain_input(const StageQuality& raw, std::uint64_t amplitudes) {
   const auto& m = raw.moments;
-  if (!raw.valid || amplitudes == 0 || m.nonfinite != 0 ||
+  return !raw.valid || amplitudes == 0 || m.nonfinite != 0 ||
       !(m.n > 0.0) || !std::isfinite(m.n) ||
       !(m.o > 0.0) || !std::isfinite(m.o) ||
       !(m.e >= 0.0) || !std::isfinite(m.e) ||
@@ -40,7 +34,18 @@ inline NormGainQuality make_norm_gain_quality_for_gain(const StageQuality& raw,
       raw.residual > m.o * (1.0 + 64.0 * std::numeric_limits<double>::epsilon()) ||
       !(raw.alpha >= 0.0) || !(raw.alpha <= std::acos(0.0)) ||
       !std::isfinite(raw.log_norm) ||
-      !(raw.relative_l2 >= 0.0) || !std::isfinite(raw.relative_l2)) return out;
+      !(raw.relative_l2 >= 0.0) || !std::isfinite(raw.relative_l2);
+}
+
+// Evaluate this packet with the actual represented gain. This shares the frozen
+// arithmetic and guards with the original norm-restoring two-argument API;
+// choosing the gain is a separate proposal policy, never a measured state scan.
+inline NormGainQuality make_norm_gain_quality_for_gain(const StageQuality& raw,
+                                                        std::uint64_t amplitudes,
+                                                        float actual_gain) {
+  NormGainQuality out;
+  const auto& m = raw.moments;
+  if (invalid_gain_input(raw, amplitudes)) return out;
 
   const long double n = m.n, o = m.o;
   out.gain = actual_gain;
@@ -121,16 +126,7 @@ inline NormGainQuality make_norm_gain_quality(const StageQuality& raw,
                                                std::uint64_t amplitudes) {
   NormGainQuality out;
   const auto& m = raw.moments;
-  if (!raw.valid || amplitudes == 0 || m.nonfinite != 0 ||
-      !(m.n > 0.0) || !std::isfinite(m.n) ||
-      !(m.o > 0.0) || !std::isfinite(m.o) ||
-      !(m.e >= 0.0) || !std::isfinite(m.e) ||
-      !std::isfinite(m.d_re) || !std::isfinite(m.d_im) ||
-      !(raw.residual >= 0.0) || !std::isfinite(raw.residual) ||
-      raw.residual > m.o * (1.0 + 64.0 * std::numeric_limits<double>::epsilon()) ||
-      !(raw.alpha >= 0.0) || !(raw.alpha <= std::acos(0.0)) ||
-      !std::isfinite(raw.log_norm) ||
-      !(raw.relative_l2 >= 0.0) || !std::isfinite(raw.relative_l2)) return out;
+  if (invalid_gain_input(raw, amplitudes)) return out;
 
   const long double n = m.n, o = m.o;
   const long double requested = std::sqrt(n / o);

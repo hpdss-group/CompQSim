@@ -25,14 +25,12 @@ struct PlanarEncodeStats {
   bool prepared_quality = false;
   unsigned native_planes = 0;
   unsigned native_streams = 0;  // Retained interleaved streams; not component planes.
-  unsigned raw_planes = 0;
   unsigned zero_planes = 0;
   bool raw_fallback = false;
   bool abs_rejected = false;
   double compress_ms = 0.0;
   double validation_ms = 0.0;
   double prepare_ms = 0.0;
-  std::array<double, 2> effective_bounds{};
   std::array<double, 2> max_abs_error{};
 };
 

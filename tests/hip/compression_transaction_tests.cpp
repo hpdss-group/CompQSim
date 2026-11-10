@@ -1,5 +1,6 @@
 // Whole-stage transactions through the real window driver. Only the acceptance
 // summaries are injected; kernels, packets, persistence and queries stay real.
+#include "support/quality_reference.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
@@ -77,7 +78,6 @@ class RejectingQualityContext final : public ExecutionContext {
   std::uint64_t workspace_amplitudes() const override {
     return real_->workspace_amplitudes();
   }
-  const void* workspace_handle() const override { return real_->workspace_handle(); }
   void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
                     const std::byte* payload, std::uint64_t len) override {
     real_->upload_block(rank, meta, payload, len);

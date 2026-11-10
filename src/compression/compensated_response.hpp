@@ -16,6 +16,15 @@ struct CompensatedResponse {
   bool valid = false;
 };
 
+inline StageQuality compensated_quality(const NormGainQuality& gain) {
+  auto quality = gain.nominal;
+  quality.alpha = std::min(std::acos(0.0), quality.alpha + gain.alpha_roundoff);
+  quality.norm_interval = true;
+  quality.log_norm_lower = gain.log_norm_lower;
+  quality.log_norm_upper = gain.log_norm_upper;
+  return quality;
+}
+
 // Reuse the measured raw moments. The fixed multiplication allowance is kept
 // in acceptance, but must not be fitted as an ABS-dependent response.
 inline CompensatedResponse make_compensated_response(const StageQuality& raw,
@@ -23,12 +32,7 @@ inline CompensatedResponse make_compensated_response(const StageQuality& raw,
   CompensatedResponse out;
   out.gain = make_norm_gain_quality(raw, amplitudes);
   if (!out.gain.valid) return out;
-  out.quality = out.gain.nominal;
-  out.quality.alpha = std::min(std::acos(0.0),
-      out.quality.alpha + out.gain.alpha_roundoff);
-  out.quality.norm_interval = true;
-  out.quality.log_norm_lower = out.gain.log_norm_lower;
-  out.quality.log_norm_upper = out.gain.log_norm_upper;
+  out.quality = compensated_quality(out.gain);
   const double sine = std::sin(std::max(0.0,
       out.quality.alpha - out.gain.alpha_roundoff));
   out.energy = sine * sine;

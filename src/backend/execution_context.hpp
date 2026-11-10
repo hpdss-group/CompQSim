@@ -53,8 +53,6 @@ class ExecutionContext {
 
   // 工作集振幅数 = 2^max(b + |inner|)(至少容纳一个块,供初始化/查询)。
   virtual std::uint64_t workspace_amplitudes() const = 0;
-  // 工作集设备句柄(不透明非空,仅用于指针非空类校验)。
-  virtual const void* workspace_handle() const = 0;
 
   // 上传一个块的编码载荷到工作集槽位 rank(Raw:上传时完成工作态布局适配)。
   virtual void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,

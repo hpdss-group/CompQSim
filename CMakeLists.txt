@@ -34,7 +34,9 @@ option(COMPQSIM_ENABLE_PROFILING
 option(COMPQSIM_BUILD_BENCHMARKS
        "Build gate-kernel and blocked-sim benchmarks (standalone; not ctest entries)" OFF)
 # Removed experiment knobs must not silently select another algorithm.
-foreach(_compqsim_retired IN ITEMS COMPQSIM_WITH_HIPSZ COMPQSIM_HIPSZ_ROOT HIPSZ_ROOT)
+foreach(_compqsim_retired IN ITEMS
+    COMPQSIM_WITH_HIPSZ COMPQSIM_HIPSZ_ROOT HIPSZ_ROOT
+    COMPQSIM_WITH_HIPSZP HIPSZP_ROOT)
   if(DEFINED ${_compqsim_retired})
     message(FATAL_ERROR "${_compqsim_retired} was removed; use the four fixed profiles")
   endif()
@@ -173,7 +175,7 @@ if(COMPQSIM_BUILD_HIP)
     COMPQSIM_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>
     HIP_ENABLE_WARP_SYNC_BUILTINS)
   if(COMPQSIM_WITH_HIPPFPL)
-    target_link_libraries(compqsim_hip PUBLIC compqsim::hippfpl)
+    target_link_libraries(compqsim_hip PUBLIC hippfpl::fp32)
   endif()
 
   if(CMAKE_HIP_COMPILER_ID MATCHES "Clang")
@@ -289,6 +291,7 @@ if(COMPQSIM_WITH_TESTS)
     add_executable(compqsim_${name}_tests ${ARGN})
     target_link_libraries(compqsim_${name}_tests
       PRIVATE compqsim::compqsim Catch2::Catch2WithMain)
+    target_include_directories(compqsim_${name}_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     add_test(NAME ${name}_control COMMAND compqsim_${name}_tests)
     set_tests_properties(${name}_control PROPERTIES LABELS "fast;cpu;compression")
   endfunction()

@@ -224,7 +224,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     // host 预算按本 rank 分片量判定(不保证全体一致)→ 失败走 Abort。
     CompressedState state(execution_plan.layout, info.rank, R, run_id);
     initialize_state(state, effective, *context);
-    check_host_budget(state, effective, 0, 0);
+    check_host_budget(effective, 0, 0);
 
     // 有界窗口执行(唯一执行路径;R=1 时交换层走 self fast path)。
     // executor 分配经调度器注入(默认轮转;测试可显式传入其他确定性

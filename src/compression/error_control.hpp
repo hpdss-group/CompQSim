@@ -6,7 +6,6 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 namespace compqsim::compression {
 
@@ -42,14 +41,6 @@ struct StageQuality {
   double log_norm_upper = 0.0;
 };
 
-// CPU measurement helpers; FP32 inputs are promoted before multiplication.
-BlockQuality measure_block_quality(const std::complex<float>* input,
-                                   const std::complex<float>* output,
-                                   std::size_t count);
-BlockQuality measure_block_quality(const std::complex<double>* input,
-                                   const std::complex<double>* output,
-                                   std::size_t count);
-
 // After global reduction of moments, use cglobal=d/n and sum this correction.
 // The cross term preserves correctness when local projection rounding leaves
 // a nonzero <input,residual>; no subtraction of nearly equal squared norms.
@@ -57,7 +48,6 @@ double corrected_residual(const BlockQuality& block,
                           std::complex<double> global_projection);
 StageQuality finish_quality(const QualityMoments& global_moments,
                             double global_residual);
-StageQuality summarize_quality(const std::vector<BlockQuality>& blocks);
 
 struct TrialProposal {
   std::size_t stage = 0;  // zero based; only commit advances this index

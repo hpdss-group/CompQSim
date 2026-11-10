@@ -1185,10 +1185,8 @@ struct PlanarCodec::Impl {
       return result;
     }
     if (scan.flags[0] || scan.flags[1] || !geometry_supported(codec, native_values) ||
-        (!fused_preflight && !normalize_bound(bound, eb))) return raw(input, stats);
-    if (fused_preflight) {
-      if (scan.value[7] != 0.0) return raw(input, stats);
-    }
+        !fused_preflight) return raw(input, stats);
+    if (scan.value[7] != 0.0) return raw(input, stats);
     started = Clock::now();
     const auto length = compress_plane(0, eb, reinterpret_cast<const float*>(input.aos));
     stats.compress_ms += elapsed_ms(started);
@@ -1215,7 +1213,6 @@ struct PlanarCodec::Impl {
     result.device_payload = plane_packet(0);
     result.quality = measured;
     stats.native_streams = 1;
-    stats.effective_bounds = {double(eb), double(eb)};
     result.stats = stats;
     compression::validate_block_meta(result.meta);
     return result;
@@ -1229,8 +1226,6 @@ struct PlanarCodec::Impl {
     stats.native_planes = 0;
     stats.native_streams = 0;
     stats.zero_planes = 0;
-    stats.raw_planes = layout == PayloadLayout::kPlanar ? 2 : 0;
-    stats.effective_bounds = {};
     const auto started = Clock::now();
     result.quality = quality(input, true, nullptr);
     stats.validation_ms += elapsed_ms(started);
@@ -1363,8 +1358,8 @@ PlanarEncodeResult PlanarCodec::encode(ConstComplexView input, double bound) {
       checked(hipMemsetAsync(p.trial_plane(plane), 0, p.n * sizeof(float), p.stream),
               "clear exact zero plane");
     } else {
-      float eb = absolute_eb;
-      if (!scan.flags[plane] && (fused_preflight || normalize_bound(bound, eb))) {
+      const float eb = absolute_eb;
+      if (!scan.flags[plane] && fused_preflight) {
         auto started = Clock::now();
         const std::size_t length = p.compress_plane(plane, eb, original[plane]);
         stats.compress_ms += elapsed_ms(started);
@@ -1393,9 +1388,7 @@ PlanarEncodeResult PlanarCodec::encode(ConstComplexView input, double bound) {
       }
     }
     total += meta.payload_len;
-    stats.effective_bounds[plane] = meta.error_bound;
     stats.native_planes += meta.kind == PlaneKind::kNative;
-    stats.raw_planes += meta.kind == PlaneKind::kRaw;
     stats.zero_planes += meta.kind == PlaneKind::kZero;
   }
   auto started = Clock::now();

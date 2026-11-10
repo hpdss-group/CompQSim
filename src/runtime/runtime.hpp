@@ -29,7 +29,7 @@ void initialize_state(CompressedState& state, const Options& options,
 
 // Host 预算检查(持久载荷 + 元数据开销 + 当前 pending;0 预算 = 不检查)。
 // 分布式下由调用方(驱动/装配)在安全点协调使用。
-void check_host_budget(const CompressedState& state, const Options& options,
+void check_host_budget(const Options& options,
                        std::uint64_t pending_bytes, std::uint64_t block_count);
 
 // Stage 执行准备(每 Stage 一次,先于任何提交):对模板中全部可能 Gate

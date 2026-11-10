@@ -1,4 +1,5 @@
 // Native SoA codec acceptance, exact boundaries and immutable guarded planes.
+#include "support/quality_reference.hpp"
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>

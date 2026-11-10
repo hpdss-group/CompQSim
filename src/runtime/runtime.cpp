@@ -36,13 +36,12 @@ struct HostScratchLease {
 // 超限时先回收池空闲保留(空闲容量可回收)再复查。
 // host_memory_budget_mb == 0 时不检查。口径(阶段②定稿):本 rank 持久
 // 载荷与池保留总量;触发点不变(init + 每提交安全点),失败仍归执行类 Abort。
-void check_host_budget(const CompressedState& state, const Options& options,
+void check_host_budget(const Options& options,
                        std::uint64_t pending_bytes, std::uint64_t block_count) {
   if (options.host_memory_budget_mb == 0) {
     return;
   }
   auto& manager = memory::MemoryManager::instance();
-  (void)state;
   const std::uint64_t meta_overhead = manager.metadata_bytes() +
       block_count * (sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*));
   const auto total_required = [&] {
@@ -80,19 +79,19 @@ void initialize_state(CompressedState& state, const Options& options,
     // Initialization is exact and outside the stage budget. A zero marker avoids
     // materializing all empty blocks without introducing unbudgeted compression.
     if (id != 0 && options.codec != compression::kCodecRaw) {
-      check_host_budget(state, options, 0, 1);
+      check_host_budget(options, 0, 1);
       block.meta.codec = compression::kCodecZero;
       block.meta.params = compression::ZeroParams{};
     } else {
       block.meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
-      check_host_budget(state, options, layout.block_bytes(), 1);
+      check_host_budget(options, layout.block_bytes(), 1);
       HostScratchLease seed("seed:" + std::to_string(state.storage_set()), layout.block_bytes());
       std::vector<StateAmplitude> values(layout.block_amplitudes(), {0.0f, 0.0f});
       if (id == 0) values[0] = {1.0f, 0.0f};
       block.payload = manager.try_allocate_device(layout.block_bytes(), options.device_id,
                                                    options.device_memory_budget_mb);
       if (block.payload.null()) {
-        check_host_budget(state, options, layout.block_bytes(), 1);
+        check_host_budget(options, layout.block_bytes(), 1);
         block.payload = manager.allocate_payload(layout.block_bytes());
         std::memcpy(manager.host_write(block.payload, layout.block_bytes()), values.data(),
                     layout.block_bytes());

@@ -109,6 +109,8 @@ class ExecutionContext {
   // A whole-stage attempt uses one common ABS bound and collects quality before
   // any candidate replaces its source. Exact preserves every FP32 input bit.
   virtual void configure_trial(double bound, bool exact, std::size_t expected_blocks) = 0;
+  // A skipped canonical-Zero group still contributes one quality record per block.
+  virtual void append_zero_quality(std::size_t count) = 0;
   virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;
 
   virtual const RunStats& stats() const = 0;

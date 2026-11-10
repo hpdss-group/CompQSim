@@ -469,6 +469,15 @@ class HipExecutionContext : public ExecutionContext {
     report_ledger();
   }
 
+  void append_zero_quality(std::size_t count) override {
+    if (!collect_quality_ || exact_trial_ ||
+        count > expected_trial_blocks_ - trial_quality_.size()) {
+      throw std::logic_error("compqsim: skipped Zero quality is outside the active lossy trial");
+    }
+    // configure_trial reserved the complete stage; this cannot allocate.
+    trial_quality_.resize(trial_quality_.size() + count);
+  }
+
   std::vector<compression::BlockQuality> take_trial_quality() override {
     auto result = std::move(trial_quality_);
     trial_quality_ = {};

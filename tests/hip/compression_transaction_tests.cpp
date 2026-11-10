@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -67,13 +68,14 @@ class RejectingQualityContext final : public ExecutionContext {
     bool exact;
     std::size_t expected_blocks;
     std::size_t observed_blocks = 0;
+    std::size_t skipped_zero_blocks = 0;
     std::size_t injected_index = 0;
     bool injected = false;
     bool valid_summary = false;
   };
 
-  RejectingQualityContext(std::unique_ptr<ExecutionContext> real, bool last)
-      : real_(std::move(real)), last_(last) {}
+  RejectingQualityContext(std::unique_ptr<ExecutionContext> real, bool last, bool reject = true)
+      : real_(std::move(real)), last_(last), reject_(reject) {}
 
   std::uint64_t workspace_amplitudes() const override {
     return real_->workspace_amplitudes();
@@ -88,6 +90,10 @@ class RejectingQualityContext final : public ExecutionContext {
   }
   void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) override {
     real_->decode_block(rank, meta);
+  }
+  std::size_t reload_group_native(std::uint64_t rank,
+      const compression::CompressedBlock* const* blocks, std::size_t count) override {
+    return real_->reload_group_native(rank, blocks, count);
   }
   void apply_gates_ws(const PreparedGate* gates, std::size_t count,
                       std::uint32_t qubits) override {
@@ -104,6 +110,9 @@ class RejectingQualityContext final : public ExecutionContext {
   }
   AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t b) override {
     return real_->begin_encode(rank, b);
+  }
+  void prepare_group_encode_batch(std::uint64_t first, std::uint64_t count) override {
+    real_->prepare_group_encode_batch(first, count);
   }
   bool advance_encode(AsyncEncode& state, EncodedResult& out) override {
     return real_->advance_encode(state, out);
@@ -129,11 +138,24 @@ class RejectingQualityContext final : public ExecutionContext {
     real_->configure_trial(abs_bound, exact, expected_blocks);
     trials.push_back(Trial{exact, expected_blocks});
   }
+  void append_zero_quality(std::size_t count) override {
+    real_->append_zero_quality(count);
+    trials.back().skipped_zero_blocks += count;
+  }
   std::vector<compression::BlockQuality> take_trial_quality() override {
     auto blocks = real_->take_trial_quality();
     auto& trial = trials.back();
     trial.observed_blocks = blocks.size();
-    if (!trial.exact && !blocks.empty()) {
+    std::size_t exact_zero_summaries = 0;
+    for (const auto& block : blocks) {
+      const auto& m = block.moments;
+      if (m.n == 0.0 && m.o == 0.0 && m.d_re == 0.0 && m.d_im == 0.0 &&
+          m.e == 0.0 && m.nonfinite == 0 && block.projection == std::complex<double>{} &&
+          block.residual == 0.0 && block.residual_overlap == std::complex<double>{})
+        ++exact_zero_summaries;
+    }
+    CHECK(exact_zero_summaries >= trial.skipped_zero_blocks);
+    if (reject_ && !trial.exact && !blocks.empty()) {
       trial.injected_index = last_ ? blocks.size() - 1 : 0;
       // Exact moments of u=(1), v=(10): finite, internally consistent, and
       // deliberately outside H's norm budget even if this window was all zero.
@@ -153,6 +175,7 @@ class RejectingQualityContext final : public ExecutionContext {
  private:
   std::unique_ptr<ExecutionContext> real_;
   bool last_;
+  bool reject_;
 };
 
 comm::ExchangeConfig exchange_config(const Options& options, const StateLayout& layout) {
@@ -327,6 +350,89 @@ void require_replay_from_source(bool last) {
   }
   CHECK(manager.sets_empty());
 }
+// Every stage has one nonzero block and several all-Zero groups. Alternating
+// high targets moves that block between group slots, including a Zero first
+// slot with a nonzero second slot. The old sparse groups must become live.
+void require_sparse_zero_groups(Options options, bool reject = false) {
+  const auto session = execution_session_info();
+  options.block_qubits = 12;  // Both Pcodec planes have their supported 4096 values.
+  options.group_qubits = 13;
+  auto circuit = CircuitBuilder(16).x(0).s(0).x(12).x(13).cnot(0, 12)
+      .y(14).cnot(14, 13).x(15).cz(0, 15).x(12).build();
+  circuit.global_phase = .37;
+  const auto planned = plan(circuit, options);
+  REQUIRE(planned.stages.size() >= 2);
+  std::size_t regroupings = 0, migrations = 0;
+  for (std::size_t i = 1; i < planned.stages.size(); ++i) {
+    regroupings += planned.stages[i - 1].inner != planned.stages[i].inner;
+    const StageDistribution before(planned.layout, planned.stages[i - 1].inner,
+                                    session.size, ExecutorPolicy::kRoundRobin);
+    const StageDistribution after(planned.layout, planned.stages[i].inner,
+                                   session.size, ExecutorPolicy::kRoundRobin);
+    for (BlockId id = 0; id < planned.layout.num_blocks(); ++id)
+      migrations += before.holder(id) != after.holder(id);
+  }
+  REQUIRE(regroupings > 0);
+  if (session.size == 2) REQUIRE(migrations > 0);
+  auto& manager = memory::MemoryManager::instance();
+  REQUIRE(manager.sets_empty());
+  {
+    RejectingQualityContext context(create_execution_context(options, planned), false, reject);
+    CompressedState state(planned.layout, session.rank, session.size);
+    initialize_state(state, options, context);
+    comm::MpiBlockExchange exchange(exchange_config(options, planned.layout));
+    const WindowScheduler scheduler(session.size);
+    auto distribution = execute_distributed(planned, state, options, context, exchange, scheduler);
+    const auto& reported = context.stats().compression_trials;
+    REQUIRE(context.trials.size() == reported.size());
+    std::uint64_t skipped = 0;
+    std::size_t accepted = 0;
+    for (std::size_t i = 0; i < context.trials.size(); ++i) {
+      const auto& trial = context.trials[i];
+      CAPTURE(i, reported[i].stage, reported[i].attempt, trial.exact);
+      CHECK(trial.observed_blocks == trial.expected_blocks);
+      skipped += trial.skipped_zero_blocks;
+      if (trial.exact) CHECK(trial.skipped_zero_blocks == 0);
+      if (reject) {
+        CHECK(trial.injected == !trial.exact);
+        CHECK(reported[i].accepted == trial.exact);
+      }
+      if (reported[i].accepted) CHECK(reported[i].stage == accepted++);
+    }
+    CHECK(accepted == planned.stages.size());
+    const auto total_skipped = comm::allreduce_sum_u64(skipped);
+    const auto native_calls = comm::allreduce_sum_u64(context.stats().native_compress_calls);
+    if (options.fidelity_error_budget == 0.0) {
+      CHECK(total_skipped == 0);
+      CHECK(native_calls == 0);
+      CHECK(context.trials.size() == planned.stages.size());
+      for (const auto& trial : context.trials) CHECK(trial.exact);
+    } else {
+      CHECK(total_skipped > 0);  // Output checks alone would not prove skip was exercised.
+      CHECK(native_calls > 0);   // The 12-way matrix also enters each real native backend.
+      if (reject) CHECK(context.trials.size() == 7 * planned.stages.size());
+    }
+    auto result = make_simulation_result(std::move(state), std::move(distribution),
+        circuit.global_phase, context.stats(), options, comm::allocate_run_id());
+    const auto expected = test::reference_statevector(circuit);
+    std::vector<std::uint64_t> indices(expected.size());
+    std::iota(indices.begin(), indices.end(), std::uint64_t{0});
+    const auto actual = result.amplitudes(indices);
+    // Basis permutations and S/Y phases are exactly representable in FP32;
+    // compare the entire complex state without normalization or phase alignment.
+    test::require_fp32_amplitudes_close(actual, expected, test::kFp32Short);
+    std::complex<double> overlap{};
+    for (std::size_t i = 0; i < actual.size(); ++i)
+      overlap += std::conj(expected[i]) * actual[i];
+    CHECK(1.0 - std::abs(1.0 - std::norm(overlap)) >= .999);
+    const auto storage = result.storage_summary();
+    CHECK(storage.block_count == planned.layout.num_blocks());
+    if (options.fidelity_error_budget != 0.0 && !reject)
+      CHECK(storage.zero_blocks == planned.layout.num_blocks() - 1);
+  }
+  CHECK(manager.sets_empty());
+}
+
 }  // namespace
 
 TEST_CASE("whole-stage rejection replays early and late windows from the original state",
@@ -363,4 +469,66 @@ TEST_CASE("coordinated Host budget rejection preserves source bytes and storage 
   SECTION("one persistent candidate group cannot fit") {
     require_host_rejection_preserves_source(true);
   }
+}
+
+TEST_CASE("zero groups preserve complete quality and mixed regrouped states in all 12 modes",
+          "[integration][transaction][zero-skip]") {
+  for (const auto strategy : {FidelityStrategy::kTriangle, FidelityStrategy::kRss})
+    for (const auto layout : {FidelityLayout::kInterleaved, FidelityLayout::kPlanar})
+      for (const auto* codec : {"pfpl_raw", "pfpl_xor", "pcodec"}) {
+        CAPTURE(int(strategy), int(layout), codec);
+        auto options = transaction_options();
+        options.fidelity_strategy = strategy;
+        options.fidelity_layout = layout;
+        options.codec = codec;
+        require_sparse_zero_groups(options);
+      }
+}
+
+TEST_CASE("zero group skipping preserves rejected source replay and bypasses exact trials",
+          "[integration][transaction][zero-skip][replay]") {
+  for (const auto layout : {FidelityLayout::kInterleaved, FidelityLayout::kPlanar}) {
+    CAPTURE(int(layout));
+    auto options = transaction_options();
+    options.fidelity_layout = layout;
+    options.fidelity_strategy = FidelityStrategy::kRss;
+    options.codec = "pcodec";
+    require_sparse_zero_groups(options, true);
+    options.fidelity_error_budget = 0.0;
+    require_sparse_zero_groups(options);
+  }
+}
+
+TEST_CASE("skipped Zero quality obeys trial activation capacity and reset",
+          "[integration][transaction][zero-skip][boundary]") {
+  const auto options = transaction_options();
+  const auto planned = plan(CircuitBuilder(6).x(3).build(), options);
+  auto context = create_execution_context(options, planned);
+  CHECK_THROWS_AS(context->append_zero_quality(1), std::logic_error);
+  context->configure_trial(1e-4, false, 2);
+  context->append_zero_quality(1);
+  CHECK_THROWS_AS(context->append_zero_quality(2), std::logic_error);
+  context->append_zero_quality(1);  // Rejection did not consume remaining capacity.
+  const auto first = context->take_trial_quality();
+  REQUIRE(first.size() == 2);
+  for (const auto& block : first) {
+    CHECK(block.moments.n == 0.0);
+    CHECK(block.moments.o == 0.0);
+    CHECK(block.moments.e == 0.0);
+    CHECK(block.moments.d_re == 0.0);
+    CHECK(block.moments.d_im == 0.0);
+    CHECK(block.moments.nonfinite == 0);
+    CHECK(block.projection == std::complex<double>{});
+    CHECK(block.residual == 0.0);
+    CHECK(block.residual_overlap == std::complex<double>{});
+  }
+  CHECK_THROWS_AS(context->append_zero_quality(1), std::logic_error);
+  context->configure_trial(0.0, true, 1);
+  CHECK_THROWS_AS(context->append_zero_quality(1), std::logic_error);
+  CHECK(context->take_trial_quality().empty());
+  context->configure_trial(1e-4, false, 2);
+  context->append_zero_quality(2);
+  context->configure_trial(1e-4, false, 1);  // Reconfiguration drops the previous attempt.
+  context->append_zero_quality(1);
+  CHECK(context->take_trial_quality().size() == 1);
 }

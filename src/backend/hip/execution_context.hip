@@ -560,6 +560,9 @@ class HipExecutionContext : public ExecutionContext {
     stats_.codec_prepare_ms += encoded.stats.prepare_ms;
     append_quality(encoded.quality);
     if constexpr (kProfiling) {
+      // Count returned block results per trial, including later-rejected stages.
+      // Exact Zero blocks are excluded; native plane attempts have a separate counter.
+      if (compression::is_lossy_codec(encoded.meta.codec)) ++stats_.encode_calls_lossy;
       if (encoded.meta.codec == compression::kCodecRaw) ++stats_.encode_calls_raw;
       if (encoded.stats.raw_fallback) ++stats_.raw_fallbacks;
       host_submit_ms_ += submit_span_ms(t0);

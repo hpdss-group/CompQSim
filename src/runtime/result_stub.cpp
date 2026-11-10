@@ -6,8 +6,6 @@
 
 #include <stdexcept>
 
-#include "runtime/result_factory.hpp"
-
 namespace compqsim {
 
 struct SimulationResult::Impl {};
@@ -17,13 +15,6 @@ SimulationResult::SimulationResult(std::unique_ptr<Impl> impl) : impl_(std::move
 SimulationResult::~SimulationResult() = default;
 SimulationResult::SimulationResult(SimulationResult&&) noexcept = default;
 SimulationResult& SimulationResult::operator=(SimulationResult&&) noexcept = default;
-
-SimulationResult make_simulation_result(CompressedState&&, double, const RunStats&,
-                                        const Options&, std::uint64_t) {
-  throw std::runtime_error(
-      "compqsim: execution engine not built (requires COMPQSIM_BUILD_HIP=ON and "
-      "COMPQSIM_WITH_MPI=ON)");
-}
 
 std::size_t SimulationResult::num_qubits() const {
   throw std::runtime_error("compqsim: execution engine not built");
@@ -42,6 +33,9 @@ double SimulationResult::norm() {
   throw std::runtime_error("compqsim: execution engine not built");
 }
 double SimulationResult::z_expectation(const std::vector<std::uint32_t>&) {
+  throw std::runtime_error("compqsim: execution engine not built");
+}
+const RunStats& SimulationResult::stats() const {
   throw std::runtime_error("compqsim: execution engine not built");
 }
 StorageSummary SimulationResult::storage_summary() const {

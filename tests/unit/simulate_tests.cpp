@@ -37,8 +37,9 @@ TEST_CASE("simulate reports the missing execution engine", "[simulate]") {
   CHECK(message.find("execution engine not built") != std::string::npos);
 }
 
-TEST_CASE("final storage summary reports the missing execution engine", "[simulate]") {
+TEST_CASE("result metadata queries report the missing execution engine", "[simulate]") {
   const compqsim::SimulationResult result;
+  CHECK_THROWS_WITH(result.stats(), "compqsim: execution engine not built");
   CHECK_THROWS_WITH(result.storage_summary(), "compqsim: execution engine not built");
 }
 

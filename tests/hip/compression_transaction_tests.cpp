@@ -157,11 +157,13 @@ class RejectingQualityContext final : public ExecutionContext {
     CHECK(exact_zero_summaries >= trial.skipped_zero_blocks);
     if (reject_ && !trial.exact && !blocks.empty()) {
       trial.injected_index = last_ ? blocks.size() - 1 : 0;
-      // Exact moments of u=(1), v=(10): finite, internally consistent, and
-      // deliberately outside H's norm budget even if this window was all zero.
-      const std::complex<double> input{1.0, 0.0}, output{10.0, 0.0};
+      // Exact moments of u=(1,0), v=(10,10): finite and consistent, with
+      // both excessive norm and a nonzero angle that no scalar gain can repair.
+      // This also rejects when injection replaces the sole nonzero basis block.
+      const std::complex<double> input[] = {{1.0, 0.0}, {0.0, 0.0}};
+      const std::complex<double> output[] = {{10.0, 0.0}, {10.0, 0.0}};
       blocks[trial.injected_index] =
-          compression::measure_block_quality(&input, &output, 1);
+          compression::measure_block_quality(input, output, 2);
       trial.injected = true;
     }
     trial.valid_summary = compression::summarize_quality(blocks).valid;

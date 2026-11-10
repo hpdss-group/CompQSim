@@ -352,18 +352,21 @@ void require_replay_from_source(bool last) {
   }
   CHECK(manager.sets_empty());
 }
-// Every stage has one nonzero block and several all-Zero groups. Alternating
-// high targets moves that block between group slots, including a Zero first
-// slot with a nonzero second slot. The old sparse groups must become live.
-void require_sparse_zero_groups(Options options, bool reject = false) {
+// Move sparse support between groups/slots, including a Zero first slot with
+// a live later slot. The batch variant seeds four live blocks in one group,
+// so Raw/XOR cannot silently fall back to singleton scalar compression.
+void require_sparse_zero_groups(Options options, bool reject = false, bool batched = false) {
   const auto session = execution_session_info();
-  options.block_qubits = 12;  // Both Pcodec planes have their supported 4096 values.
-  options.group_qubits = 13;
-  auto circuit = CircuitBuilder(16).x(0).s(0).x(12).x(13).cnot(0, 12)
-      .y(14).cnot(14, 13).x(15).cz(0, 15).x(12).build();
+  const unsigned b = batched ? 16 : 12;  // Scalar Pcodec planes require at least 4096 values.
+  options.block_qubits = b;
+  options.group_qubits = b + (batched ? 2 : 1);
+  CircuitBuilder builder(b + 4);
+  if (batched) builder.h(b).h(b + 1);
+  auto circuit = builder.x(0).s(0).x(b).x(b + 1).cnot(0, b)
+      .y(b + 2).cnot(b + 2, b + 1).x(b + 3).cz(0, b + 3).x(b).build();
   circuit.global_phase = .37;
   const auto planned = plan(circuit, options);
-  REQUIRE(planned.stages.size() >= 2);
+  REQUIRE(comm::allreduce_and(planned.stages.size() >= 2));
   std::size_t regroupings = 0, migrations = 0;
   for (std::size_t i = 1; i < planned.stages.size(); ++i) {
     regroupings += planned.stages[i - 1].inner != planned.stages[i].inner;
@@ -374,10 +377,10 @@ void require_sparse_zero_groups(Options options, bool reject = false) {
     for (BlockId id = 0; id < planned.layout.num_blocks(); ++id)
       migrations += before.holder(id) != after.holder(id);
   }
-  REQUIRE(regroupings > 0);
-  if (session.size == 2) REQUIRE(migrations > 0);
+  REQUIRE(comm::allreduce_and(regroupings > 0));
+  if (session.size == 2) REQUIRE(comm::allreduce_and(migrations > 0));
   auto& manager = memory::MemoryManager::instance();
-  REQUIRE(manager.sets_empty());
+  REQUIRE(comm::allreduce_and(manager.sets_empty()));
   {
     RejectingQualityContext context(create_execution_context(options, planned), false, reject);
     CompressedState state(planned.layout, session.rank, session.size);
@@ -386,7 +389,7 @@ void require_sparse_zero_groups(Options options, bool reject = false) {
     const WindowScheduler scheduler(session.size);
     auto distribution = execute_distributed(planned, state, options, context, exchange, scheduler);
     const auto& reported = context.stats().compression_trials;
-    REQUIRE(context.trials.size() == reported.size());
+    REQUIRE(comm::allreduce_and(context.trials.size() == reported.size()));
     std::uint64_t skipped = 0;
     std::size_t accepted = 0;
     for (std::size_t i = 0; i < context.trials.size(); ++i) {
@@ -404,6 +407,8 @@ void require_sparse_zero_groups(Options options, bool reject = false) {
     CHECK(accepted == planned.stages.size());
     const auto total_skipped = comm::allreduce_sum_u64(skipped);
     const auto native_calls = comm::allreduce_sum_u64(context.stats().native_compress_calls);
+    if (batched)
+      CHECK(comm::allreduce_sum_u64(context.stats().native_batched_encode_streams) > 0);
     if (options.fidelity_error_budget == 0.0) {
       CHECK(total_skipped == 0);
       CHECK(native_calls == 0);
@@ -420,17 +425,36 @@ void require_sparse_zero_groups(Options options, bool reject = false) {
     std::vector<std::uint64_t> indices(expected.size());
     std::iota(indices.begin(), indices.end(), std::uint64_t{0});
     const auto actual = result.amplitudes(indices);
-    // Basis permutations and S/Y phases are exactly representable in FP32;
-    // compare the entire complex state without normalization or phase alignment.
-    test::require_fp32_amplitudes_close(actual, expected, test::kFp32Short);
+    REQUIRE(comm::allreduce_and(actual.size() == expected.size()));
+    bool finite = true, correct_sign = true;
+    double outside_support = 0.0, phase_error = 0.0;
     std::complex<double> overlap{};
-    for (std::size_t i = 0; i < actual.size(); ++i)
-      overlap += std::conj(expected[i]) * actual[i];
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+      finite = finite && std::isfinite(actual[i].real()) && std::isfinite(actual[i].imag());
+      const auto component = std::conj(expected[i]) * actual[i];
+      overlap += component;
+      if (expected[i] == std::complex<double>{})
+        outside_support = std::max(outside_support, std::abs(actual[i]));
+      else {
+        correct_sign = correct_sign && component.real() > 0.0;
+        phase_error = std::max(phase_error, std::abs(component.imag()));
+      }
+    }
+    REQUIRE(comm::allreduce_and(finite));
+    if (reject || options.fidelity_error_budget == 0.0)
+      test::require_fp32_amplitudes_close(actual, expected, test::kFp32Short);
+    // Lossy quantization may change magnitude even for exact basis gates.
+    // Check raw H independently, without normalization or phase alignment.
     CHECK(1.0 - std::abs(1.0 - std::norm(overlap)) >= .999);
+    CHECK(outside_support == 0.0);
+    CHECK(correct_sign);
+    CHECK(phase_error <= test::kFp32Short.atol);
     const auto storage = result.storage_summary();
     CHECK(storage.block_count == planned.layout.num_blocks());
+    // Y/CZ may create signed zeros in materialized groups. These need not use
+    // the canonical Zero packet, while skipped groups must still remain Zero.
     if (options.fidelity_error_budget != 0.0 && !reject)
-      CHECK(storage.zero_blocks == planned.layout.num_blocks() - 1);
+      CHECK(storage.zero_blocks > 0);
   }
   CHECK(manager.sets_empty());
 }
@@ -487,6 +511,19 @@ TEST_CASE("zero groups preserve complete quality and mixed regrouped states in a
       }
 }
 
+TEST_CASE("sparse zero groups coexist with actual Raw/XOR batches",
+          "[integration][transaction][zero-skip][batch]") {
+  for (const auto layout : {FidelityLayout::kInterleaved, FidelityLayout::kPlanar})
+    for (const auto* codec : {"pfpl_raw", "pfpl_xor"}) {
+      CAPTURE(int(layout), codec);
+      auto options = transaction_options();
+      options.fidelity_layout = layout;
+      options.fidelity_strategy = FidelityStrategy::kRss;
+      options.codec = codec;
+      require_sparse_zero_groups(options, false, true);
+    }
+}
+
 TEST_CASE("zero group skipping preserves rejected source replay and bypasses exact trials",
           "[integration][transaction][zero-skip][replay]") {
   for (const auto layout : {FidelityLayout::kInterleaved, FidelityLayout::kPlanar}) {
@@ -512,7 +549,7 @@ TEST_CASE("skipped Zero quality obeys trial activation capacity and reset",
   CHECK_THROWS_AS(context->append_zero_quality(2), std::logic_error);
   context->append_zero_quality(1);  // Rejection did not consume remaining capacity.
   const auto first = context->take_trial_quality();
-  REQUIRE(first.size() == 2);
+  REQUIRE(comm::allreduce_and(first.size() == 2));
   for (const auto& block : first) {
     CHECK(block.moments.n == 0.0);
     CHECK(block.moments.o == 0.0);

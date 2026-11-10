@@ -392,6 +392,18 @@ if(COMPQSIM_WITH_TESTS)
   # 更大规模属 dist 矩阵(np 4/8);超时/root 授权/退出码聚合见
   # tests/mpi/run_mpi.sh)。
   if(COMPQSIM_WITH_MPI)
+    if(NOT COMPQSIM_BUILD_HIP AND COMPQSIM_ENABLE_CONTRACT_CHECKS)
+      add_executable(compqsim_device_binding_contract_tests
+        tests/mpi/main.cpp tests/mpi/device_binding_contract_tests.cpp)
+      target_link_libraries(compqsim_device_binding_contract_tests
+        PRIVATE compqsim_dist Catch2::Catch2 compqsim_build_config)
+      add_test(NAME mpi_device_binding_contract_np3
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 3
+                $<TARGET_FILE:compqsim_device_binding_contract_tests>)
+      set_tests_properties(mpi_device_binding_contract_np3 PROPERTIES
+        LABELS "premerge;cpu;mpi" PROCESSORS 3 TIMEOUT 30
+        ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+    endif()
     add_executable(compqsim_mpi_tests
       tests/mpi/main.cpp
       tests/mpi/session_contract_tests.cpp

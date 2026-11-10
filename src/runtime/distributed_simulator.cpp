@@ -162,11 +162,17 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
           communication::local_allgather_u64(physical_hash);
       for (std::size_t i = 0; i < node_ids.size(); ++i) {
         if (node_ids[i] == physical_hash && static_cast<int>(i) != info.local_rank) {
-          throw UniformConfigError(
+          physical_error =
               "device uniqueness violated on this node: local ranks " + std::to_string(i) +
               " and " + std::to_string(info.local_rank) +
-              " bound the same physical device (one rank per device)");
+              " bound the same physical device (one rank per device)";
+          break;
         }
+      }
+      if (!communication::allreduce_and(physical_error.empty())) {
+        throw UniformConfigError(physical_error.empty()
+            ? "device uniqueness violated on a peer rank (one rank per device)"
+            : physical_error);
       }
     }
 

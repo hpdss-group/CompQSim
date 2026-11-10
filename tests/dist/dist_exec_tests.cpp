@@ -564,8 +564,7 @@ TEST_CASE("mqt 24q tier: analytic families exact, others invariant; dynamic reje
   // 不依赖本地 MQT 语料。
   // 判据分层:GHZ/W 态解析可解,在此精确断言振幅模(端点与 weight-1
   // 指数集合对位序约定不变,与生成器位序解耦);其余族无廉价解析解,
-  // 只查范数+轮次不变量 —— 范数不作独立正确性证据,非解析族的完整
-  // 数值校验由冻结基线腿(verify_baseline)承担。
+  // 只查范数+轮次不变量 —— 此项不提供非解析族的独立数值正确性证据。
   const char* env_dir = std::getenv("COMPQSIM_TESTS_DATA_DIR");
   const std::string data_dir =
       std::string(env_dir != nullptr ? env_dir : COMPQSIM_TESTS_DATA_DIR);

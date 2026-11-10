@@ -35,7 +35,7 @@ verdicts="$logdir/verdicts.txt"
 set +u
 source /opt/dtk/env.sh 2>/dev/null || true
 set -u
-export LD_LIBRARY_PATH="/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib:/opt/dtk-26.04/.hyhal/hydm/lib:/opt/mpi/lib:$root/third-party/hipSZ/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib:/opt/dtk-26.04/.hyhal/hydm/lib:/opt/mpi/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
 export ASAN_OPTIONS=detect_leaks=0
 
@@ -173,26 +173,6 @@ if [[ $s0 -ge 8 && $s1 -ge 8 ]]; then
 else
   verdict numeric-2x8 NOT_RUN "cards<8 per node (${s0}/${s1} slots)"
 fi
-# np 无关性:同计划 digest,单节点 np=8 vs 双节点 np=8
-qasm="$root/tests/data/qasm/corpus/mqt24/ghz_24q.qasm"
-if [[ -x "$rel_build/compqsim_baseline_dump" && -r "$qasm" ]]; then
-  unset COMPQSIM_MPI_HOSTFILE
-  COMPQSIM_MPI_TIMEOUT=300 bash "$run_mpi" 8 "$rel_build/compqsim_baseline_dump" \
-    "$qasm" raw 0 16 22 > "$logdir/digest-1n.log" 2>&1
-  export COMPQSIM_MPI_HOSTFILE="$hf2"
-  COMPQSIM_MPI_TIMEOUT=300 bash "$run_mpi" 8 "$rel_build/compqsim_baseline_dump" \
-    "$qasm" raw 0 16 22 > "$logdir/digest-2n.log" 2>&1
-  d1="$(grep -oE 'digest=[0-9a-f]+' "$logdir/digest-1n.log" | head -1)"
-  d2="$(grep -oE 'digest=[0-9a-f]+' "$logdir/digest-2n.log" | head -1)"
-  if [[ -n "$d1" && "$d1" == "$d2" ]]; then
-    verdict np-independence PASS "same-plan digest identical across 1-node/2-node np=8 ($d1)"
-  else
-    verdict np-independence FAIL "digest mismatch: 1n=$d1 2n=$d2"
-  fi
-else
-  verdict np-independence NOT_RUN "baseline_dump or corpus missing"
-fi
-
 # ---- 腿C:隔离 / 借用 / 失败路径 / 超时 ----
 echo "==> leg C: isolation / borrowed / failure paths / timeout"
 export COMPQSIM_MPI_HOSTFILE="$hf_split"

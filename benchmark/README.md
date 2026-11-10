@@ -20,8 +20,8 @@ ADR）。电路输入不入库，由顶层 `corpus/`（本地生成）或显式�
   → `corpus/mqtbench-performance/`（10 族 × 规模档，含 SHA-256 冻结
   manifest；与正确性金值档 `corpus/mqtbench/` 完全独立）。
 - 运行：compqsim_circuit_bench（单实例）与
-  benchmark/circuit/scripts/corpus_bench.py（四配置语料矩阵），
-  summarize.py 输出 CSV/Markdown，缺测留空。旧 sweep 和固定 ABS 作业清单已归档。
+  benchmark/circuit/scripts/corpus_bench.py（四配置语料矩阵及汇总）。
+  后者输出 summary.json、per-run.csv 和 per-circuit.csv，保留失败与缺测状态。旧 sweep 和固定 ABS 作业清单已归档。
 - 对照与计时协议、验证分层、JSONL schema、profiling 导出：见
   `circuit/README.md`。
 - 结论口径：任何一个性能数字可追溯到同一份冻结电路、明确精度状态、

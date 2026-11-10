@@ -7,7 +7,6 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import corpus_bench as bench
-import summarize as summary
 
 
 class CorpusProtocolTests(unittest.TestCase):
@@ -41,22 +40,6 @@ class CorpusProtocolTests(unittest.TestCase):
                                        {"id":"triangle-aos"},args,"/r","/o","/m")
         self.assertEqual(float(command[command.index("--abs-budget")+1]),budget)
         self.assertNotEqual(budget,1.0-(1.0-budget))
-
-    def test_summary_retains_failed_h_cr_below_one_and_new_statistics(self):
-        record={"status":"accuracy_failed","runner_record":{
-            "config":{"fidelity_profile":"rss-soa","abs_budget":.001,"fidelity_target":.999},
-            "timing":{"reps":[{"storage":{"raw_state_bytes":800,"serialized_state_bytes":1000,"payload_bytes":900},
-                                "verification":{"H":.998,"fidelity":.997,"norm":1.01}}]},
-            "stats":{"encode_calls_lossy":3,"codec_prepare_ms":.25}}}
-        row=summary.summarize_row(record)
-        self.assertEqual(row["compression_ratio"],.8)
-        self.assertEqual(row["H"],.998)
-        self.assertEqual(row["status"],"accuracy_failed")
-        self.assertEqual(row["encode_calls_lossy"],3)
-        self.assertEqual(row["codec_prepare_ms"],.25)
-        self.assertIsNone(row["wall_median_ms"])
-        with self.assertRaises(ValueError):
-            summary.summarize_row({"status":"success","runner_record":{}})
 
     @staticmethod
     def record(h=.9995, passed=True, raw=8*2**20, stored=100):

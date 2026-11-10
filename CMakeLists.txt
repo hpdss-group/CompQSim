@@ -385,13 +385,24 @@ if(COMPQSIM_WITH_TESTS)
   add_test(NAME cli_frontend_tests
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/cli_tests.sh
             $<TARGET_FILE:compqsim_cli> ${CMAKE_CURRENT_SOURCE_DIR}/tests/data ${_compqsim_cli_test_mode})
+  if(_compqsim_cli_test_mode)
     set_tests_properties(cli_frontend_tests PROPERTIES LABELS "fast;cpu;cli")
+  else()
+    set_tests_properties(cli_frontend_tests PROPERTIES
+      LABELS "premerge;hip;cli" RESOURCE_LOCK "compqsim_gpu")
+  endif()
 
   # MPI 进程测试(COMPQSIM_WITH_MPI=ON;一可执行一集体场景,经 wrapper 以
   # np∈{1,2,3} 注册 —— 1=self fast path,2=偶数,3=奇数/非 2 幂已覆盖,
   # 更大规模属 dist 矩阵(np 4/8);超时/root 授权/退出码聚合见
   # tests/mpi/run_mpi.sh)。
   if(COMPQSIM_WITH_MPI)
+    add_test(NAME cli_mpi_input_tests
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/mpi_input_tests.sh
+              $<TARGET_FILE:compqsim_cli> ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh)
+    set_tests_properties(cli_mpi_input_tests PROPERTIES
+      LABELS "premerge;cpu;mpi;cli" PROCESSORS 2 TIMEOUT 60
+      ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=12;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
     if(NOT COMPQSIM_BUILD_HIP AND COMPQSIM_ENABLE_CONTRACT_CHECKS)
       add_executable(compqsim_device_binding_contract_tests
         tests/mpi/main.cpp tests/mpi/device_binding_contract_tests.cpp)

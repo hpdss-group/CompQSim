@@ -194,23 +194,32 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
 // 读 QASM 文本(仅 rank0 读盘),字节广播(跨节点无共享路径假设)。
 std::string broadcast_qasm_text(const std::string& path) {
   std::vector<std::byte> bytes;
+  std::string input_error;
   const int rank = compqsim::execution_session_info().rank;
   if (rank == 0) {
     FILE* file = std::fopen(path.c_str(), "rb");
     if (file == nullptr) {
-      throw compqsim::QasmError(compqsim::QasmErrorKind::Io, path, 0, 0,
-                                "cannot open file");
+      input_error = "cannot open file";
+    } else {
+      char buf[4096];
+      std::size_t got = 0;
+      while ((got = std::fread(buf, 1, sizeof(buf), file)) > 0) {
+        const auto* raw = reinterpret_cast<const std::byte*>(buf);
+        bytes.insert(bytes.end(), raw, raw + got);
+      }
+      if (std::ferror(file)) input_error = "cannot read file";
+      else if (bytes.empty()) input_error = "empty file";
+      std::fclose(file);
     }
-    char buf[4096];
-    std::size_t got = 0;
-    while ((got = std::fread(buf, 1, sizeof(buf), file)) > 0) {
-      const auto* raw = reinterpret_cast<const std::byte*>(buf);
-      bytes.insert(bytes.end(), raw, raw + got);
-    }
-    std::fclose(file);
-    if (bytes.empty()) {
-      throw compqsim::QasmError(compqsim::QasmErrorKind::Io, path, 0, 0, "empty file");
-    }
+  }
+  // All ranks take the same error path before any rank broadcasts the QASM.
+  const auto* error_data = reinterpret_cast<const std::byte*>(input_error.data());
+  std::vector<std::byte> error_bytes(error_data, error_data + input_error.size());
+  compqsim::communication::broadcast_bytes(error_bytes, 0);
+  if (!error_bytes.empty()) {
+    throw compqsim::QasmError(
+        compqsim::QasmErrorKind::Io, path, 0, 0,
+        std::string(reinterpret_cast<const char*>(error_bytes.data()), error_bytes.size()));
   }
   compqsim::communication::broadcast_bytes(bytes, 0);
   return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());

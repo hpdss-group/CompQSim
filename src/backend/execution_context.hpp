@@ -90,12 +90,10 @@ class ExecutionContext {
 
   // 产生编码完成状态；同一上下文至多保留一个未消费结果。
   virtual AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits) = 0;
-  // Prepare immutable post-gate slots for ordered encode/persist.
-  virtual void prepare_group_encode_batch(std::uint64_t, std::uint64_t) {}
-  virtual void prepare_group_encode_batch(std::uint64_t first, std::uint64_t remaining,
-                                          void (*)(void*), void*) {
-    prepare_group_encode_batch(first, remaining);
-  }
+  // Prepare immutable post-gate slots for ordered encode/persist. An optional
+  // host callback runs synchronously after batch submission, before its wait.
+  virtual void prepare_group_encode_batch(std::uint64_t, std::uint64_t,
+                                          void (*)(void*) = nullptr, void* = nullptr) {}
   // 取回已完成的编码结果；返回true后可持久化并消费其token。
   virtual bool advance_encode(AsyncEncode& state, EncodedResult& out) = 0;
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;
@@ -118,7 +116,7 @@ class ExecutionContext {
   virtual bool poll_persists() = 0;
   // 从工作集起始处读取字节(查询侧单块解码用)。
   virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
-  // 等待全部已提交设备操作完成(载荷完成边界)。
+  // 等待生产流及其依赖完成(载荷完成边界);后继组独立门流可继续执行。
   virtual void synchronize() = 0;
 
   // A whole-stage attempt uses one common ABS bound and collects quality before

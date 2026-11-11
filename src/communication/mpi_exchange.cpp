@@ -1,10 +1,7 @@
 #include "communication/mpi_exchange.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -45,12 +42,10 @@ struct MpiBlockExchange::State {
   MPI_Comm comm = MPI_COMM_NULL;  // 会话专用通信域(构造时快照;NULL=未建立)
   bool op_open = false;           // 单槽:存在未完成操作
   bool poisoned = false;          // 曾有操作被放弃 → 拒绝后续 begin
-  std::uint64_t trace_sequence = 0;
 };
 
-// 单次交换的操作实现:持有发送缓冲与协商接收(以及契约构建的本地
-// 失败原因)。MPI 请求仅存在于 complete() 保护区内部(Irecv/Isend 与
-// Waitall 之间)—— 除此之外的一切状态恒无在途请求。
+// 单次交换持有发送/接收缓冲及 begin() 贴出的请求。提前取回接收块
+// 不结束发送或释放交换槽；全部请求完成后才能 complete() 并复用。
 struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   struct Incoming {
     int src = 0;
@@ -73,47 +68,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   std::vector<MPI_Status> statuses_;  // 仅契约构建填充
   bool posted_ = false;
   bool requests_done_ = false;
-  std::size_t receive_request_count = 0;
   bool receives_done_ = false;
   bool received_taken_ = false;
-
-  bool trace_ready = false;
-  std::uint64_t trace_sequence = 0;
-  std::uint64_t begin_ns = 0, posted_ns = 0, recv_ns = 0, all_ns = 0;
-
-  static std::uint64_t trace_now_ns() {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-  }
-
-  void observe_receives() {
-    if (!trace_ready || recv_ns || !posted_) return;
-    // Observe without consuming requests: Testall still owns their completion
-    // and the receive statuses used by the contract length checks.
-    for (std::size_t i = 0; i < receive_request_count; ++i) {
-      int ready = 0;
-      if (MPI_Request_get_status(requests[i], &ready, MPI_STATUS_IGNORE) != MPI_SUCCESS)
-        fail_job("MPI_Request_get_status failed while tracing receive readiness");
-      if (!ready) return;
-    }
-    recv_ns = receive_request_count == 0 ? posted_ns : trace_now_ns();
-  }
-
-  void trace_all_complete() {
-    if (!trace_ready || all_ns) return;
-    all_ns = trace_now_ns();
-    // These are first host observations, not exact transport completion times.
-    if (!recv_ns) recv_ns = receive_request_count == 0 ? posted_ns : all_ns;
-    const auto receives = receive_request_count;
-    const auto sends = requests.size() - receives;
-    std::fprintf(stderr,
-        "MPI_READY rank=%d exchange=%llu begin_ns=%llu posted_ns=%llu recv_ns=%llu all_ns=%llu nrecv=%zu nsend=%zu\n",
-        ex->rank, static_cast<unsigned long long>(trace_sequence),
-        static_cast<unsigned long long>(begin_ns), static_cast<unsigned long long>(posted_ns),
-        static_cast<unsigned long long>(recv_ns), static_cast<unsigned long long>(all_ns),
-        receives, sends);
-    std::fflush(stderr);
-  }
 
   std::string ledger_key = "exchange:" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
   ~Op() override {
@@ -184,7 +140,6 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         received.insert(received.end(), std::make_move_iterator(blocks.begin()),
                         std::make_move_iterator(blocks.end()));
       }
-      trace_all_complete();
       outbound_packets.clear();
       incoming.clear();
       report_ledger();
@@ -208,10 +163,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   // MPI 错误 → 作业级失败(可能仍有 pending 请求)。
   bool poll() override {
     if (!posted_ || requests_done_ || requests.empty()) {
-      trace_all_complete();
       return true;
     }
-    observe_receives();
     int flag = 0;
     const int rc =
         MPI_Testall(static_cast<int>(requests.size()), requests.data(), &flag,
@@ -223,7 +176,6 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
       return false;
     }
     requests_done_ = true;
-    trace_all_complete();
     return true;
   }
 
@@ -233,14 +185,13 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     if constexpr (kContractChecks) return false;
     if (ex->size == 1 || finished || !posted_ || received_taken_) return false;
     if (receives_done_) return true;
-    int ready = requests_done_ || receive_request_count == 0;
-    if (!ready && MPI_Testall(static_cast<int>(receive_request_count), requests.data(),
+    int ready = requests_done_ || incoming.empty();
+    // Receives occupy the request prefix; incoming stays intact until take_received().
+    if (!ready && MPI_Testall(static_cast<int>(incoming.size()), requests.data(),
                              &ready, MPI_STATUSES_IGNORE) != MPI_SUCCESS)
       fail_job("MPI_Testall failed while completing exchange receives");
     if (!ready) return false;
     receives_done_ = true;
-    if (trace_ready && !recv_ns)
-      recv_ns = receive_request_count == 0 ? posted_ns : trace_now_ns();
     return true;
   }
 
@@ -378,12 +329,6 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
 
   auto op = std::make_unique<Op>();
   op->ex = st_.get();
-  const char* trace = std::getenv("COMPQSIM_MPI_READY_TRACE");
-  op->trace_ready = trace && std::strcmp(trace, "1") == 0;
-  if (op->trace_ready) {
-    op->trace_sequence = ++st_->trace_sequence;
-    op->begin_ns = Op::trace_now_ns();
-  }
 
   // 打包(dst 越界守卫两构建都保留,单分支轻量守卫;契约构建的本地失败
   // —— 含打包抛错与超界遍历 —— 延迟到就绪确认协同失败,正式构建直接
@@ -526,7 +471,6 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
         in.buffer.resize(static_cast<std::size_t>(in.length));
       }
       op->requests.assign(n_in + n_out, MPI_REQUEST_NULL);
-      op->receive_request_count = n_in;
       if constexpr (kContractChecks) {
         op->statuses_.assign(op->requests.size(), MPI_Status{});
       }
@@ -553,10 +497,6 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
     }
   }
   if (!op->posted_) op->report_ledger();
-  if (op->trace_ready) {
-    op->posted_ns = Op::trace_now_ns();
-    if (!op->posted_ || op->incoming.empty()) op->recv_ns = op->posted_ns;
-  }
   return ExchangeOperation::make(std::move(op));
 }
 

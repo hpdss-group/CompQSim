@@ -20,11 +20,7 @@ ExchangeOperation::~ExchangeOperation() {
 }
 
 std::vector<compression::CompressedBlock> ExchangeOperation::complete() {
-  if (!impl_) {
-    throw std::invalid_argument(
-        "compqsim: exchange: complete() on a moved-from or absent operation");
-  }
-  return impl_->complete();
+  return active_impl()->complete();
 }
 
 bool ExchangeOperation::poll() { return active_impl()->poll(); }
@@ -38,7 +34,7 @@ std::vector<compression::CompressedBlock> ExchangeOperation::take_received() {
 ExchangeOperation::Impl* ExchangeOperation::active_impl() const {
   if (!impl_) {
     throw std::invalid_argument(
-        "compqsim: exchange: poll() on a moved-from or absent operation");
+        "compqsim: exchange: operation is moved-from or absent");
   }
   return impl_.get();
 }

@@ -4,7 +4,8 @@
 //
 // 交换生命周期(单槽:同一时刻至多一个未完成操作):
 //   begin(发送意图) → ExchangeOperation(移动所有权持有者)
-//   → complete() → 收到的块(按源端点升序、源内保持发送序)
+//   → [receives_ready() / take_received()] → complete()
+//   收到的块按源端点升序、源内保持发送序，至多解包一次。
 //
 // ExchangeOperation 失败语义状态机(多节点基线定稿):
 //   pending --complete() 成功--> done(资源释放,槽位可复用)
@@ -13,12 +14,12 @@
 //   pending --保护区任何失败(接收缓冲/请求数组分配、贴出请求后的任何
 //          异常、MPI 错误、Waitall 非成功返回)--> 经注入的作业级失败
 //          入口立即中止:不返回、绝不带在途请求进入栈展开、绝不先释放
-//          相关缓冲 —— 只有 MPI_Waitall 成功返回才认定请求全部完成
+//          相关缓冲 —— Waitall/Testall 确认全部完成后才可释放发送缓冲
 //   pending --Waitall 成功后的解包/长度校验失败--> failed-clean:请求
 //          已全部完成,抛协议错,交换器可复用
-//   pending --异常展开析构--> 本地清理(该状态下恒无在途请求:请求只
-//          存在于 complete() 保护区内部)+ 交换器毒化(后续 begin 拒绝)
-//          + 契约构建诊断;仅允许随后进入作业级失败路径 —— 正常控制流
+//   pending --异常展开析构--> 有在途请求时立即中止；否则本地清理
+//          + 交换器毒化(后续 begin 拒绝) + 契约构建诊断；
+//          仅允许随后进入作业级失败路径 —— 正常控制流
 //          不得丢弃 pending 操作,异常清理不代表协议已取消或可以继续
 //   moved-from --> 无资源,析构 no-op,complete() 抛 std::invalid_argument
 //
@@ -37,8 +38,7 @@
 //     核对,不在交换层重复。
 //   - 接收完成不等于持久状态已提交 —— 提交由 owner 侧显式进行。
 //   - 重复 complete() = std::invalid_argument(编程误用)。
-//   - 接口不承诺自动通信进展:begin 与 complete 之间无后台推进,命名
-//     不得暗示通信/计算重叠。
+//   - 接口不承诺后台通信进展；调用者通过 poll()/receives_ready() 推进。
 #pragma once
 
 #include <cstdint>
@@ -85,7 +85,9 @@ class ExchangeOperation {
 
   // Optional early receive consumption. Sends and the exchange slot remain
   // owned until complete(), which returns no blocks after take_received().
-  // Unsupported implementations (including checked MPI) report false.
+  // take_received() requires a prior true receives_ready(); repeated/late calls
+  // throw invalid_argument. Unsupported implementations (including checked MPI
+  // and singleton exchanges) report false and reject take_received().
   bool receives_ready();
   std::vector<compression::CompressedBlock> take_received();
 

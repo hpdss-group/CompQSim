@@ -279,7 +279,7 @@ void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t
 
 // ---- 组计算与本地发布(③:executor 即新持有者)----
 
-// 前瞻预取的在途交换(驱动内类型;交替推进用)。
+// Shared input lookup for the current and prepared successor group.
 using WindowInputs = std::map<BlockId, compression::CompressedBlock>;
 
 std::vector<const compression::CompressedBlock*> group_input_blocks(
@@ -356,7 +356,7 @@ std::vector<compression::CompressedBlock> compute_window_groups(
                       state.reconstruction_gain());
       }
       auto& op = prepared ? *prepared : *local;
-      if (prepared && op.gates_prelaunched() && std::getenv("COMPQSIM_RUNTIME_TRACE"))
+      if (prepared && op.gates_prelaunched())
         trace_group("S3_GATE", stage_index, g, me);
       op.start_gates();
       if (gate_before_admit) prepare_window();
@@ -781,8 +781,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const auto comp_before = stats.codec_compress_ms;
     const auto validation_before = stats.codec_validation_ms;
     std::uint64_t cursor = 0;
-    // ④有界前瞻:至多一个计算 Group(GroupOperation,推进式)与一个已
-    // 准入的下一窗口输入交换(预取)在途。三分支:可容纳 → 提交预取;
+    // ④有界前瞻:当前 Group 与一个已准入的下一窗口输入交换在途。
+    // 有第二工作集时可提前物化后组;发布仍按窗口顺序。可容纳 → 提交预取;
     // 暂不可容纳(当前窗口占用) → 完成当前窗口,下一循环重新准入;
     // 静止点单组仍不可容纳 → 协调拒绝(安全点:当前交换已完成、计算
     // 未开始、无在途请求)。所有 rank 按共同窗口序调用集体(打包 MIN
@@ -797,18 +797,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       bool receives_taken = false;
     } prefetch;
     const bool overlap_groups = controlled && !proposal.exact && context.stage_pipeline_enabled();
-    const auto* retry_setting = std::getenv("COMPQSIM_S3_MPI_READY_RETRY");
-    const bool retry_prefetch = R > 1 && retry_setting && std::strcmp(retry_setting, "1") == 0;
-    const auto* receive_setting = std::getenv("COMPQSIM_S3_RECEIVE_READY");
-    const bool receive_first = retry_prefetch && receive_setting &&
-                                std::strcmp(receive_setting, "1") == 0;
-    const bool trace_prefetch = R > 1 && std::getenv("COMPQSIM_RUNTIME_TRACE");
-    const auto* early_gate_setting = std::getenv("COMPQSIM_S3_GATE_BEFORE_ADMIT");
-    const bool early_gate = R > 1 && overlap_groups && early_gate_setting &&
-                            std::strcmp(early_gate_setting, "1") == 0;
-    const auto* mpi_trace_setting = std::getenv("COMPQSIM_MPI_READY_TRACE");
-    const bool trace_mpi_ready = trace_prefetch && mpi_trace_setting &&
-                                 std::strcmp(mpi_trace_setting, "1") == 0;
+    const bool early_gate = R > 1 && overlap_groups;
 
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
       const AdmitResult res =
@@ -887,7 +876,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       }
 
       const auto next_cursor = window.end_group();
-      std::int64_t posted_return_ns = 0;
       auto prepare_window = [&] {
         if (next_cursor >= group_count) return;
         std::uint64_t coexistence = 0, pending_payload = 0, pending_meta = 0;
@@ -922,10 +910,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           prefetch.active = true;
         }
         // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
-        if (trace_mpi_ready && prefetch.active) {
-          posted_return_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now().time_since_epoch()).count();
-        }
+
       };
 
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {
@@ -940,46 +925,20 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         while (g < next.end_group() && next.executor(g) != me) ++g;
         if (g == next.end_group()) return nullptr;
 
-        bool retried = false;
-        bool all_ready = prefetch.op.poll();
+        const bool all_ready = prefetch.op.poll();
         if (!all_ready) {
           bool ready_during_gates = false;
-          if (retry_prefetch) {
-            const auto current_bank = 1u - bank;
-            SpinBackoff backoff;
-            // The current gate event is already needed before compression.
-            // Advance only the outstanding requests during this interval.
-            while (context.overlap_gates_running(current_bank)) {
-              bool inputs_ready = false;
-              if (receive_first) {
-                inputs_ready = prefetch.op.receives_ready();
-              } else {
-                all_ready = prefetch.op.poll();
-                inputs_ready = all_ready;
-              }
-              if (inputs_ready) {
-                ready_during_gates = context.overlap_gates_running(current_bank);
-                break;
-              }
-              backoff.pause();
+          SpinBackoff backoff;
+          // Receive only while A's existing gate fence is pending. Outgoing
+          // buffers remain owned until the original window retirement point.
+          while (context.overlap_gates_running(1u - bank)) {
+            if (prefetch.op.receives_ready()) {
+              ready_during_gates = context.overlap_gates_running(1u - bank);
+              break;
             }
+            backoff.pause();
           }
-          if (!ready_during_gates) {
-            if (trace_mpi_ready && retry_prefetch) {
-              const auto cutoff_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::steady_clock::now().time_since_epoch()).count();
-              char line[192];
-              const int n = std::snprintf(line, sizeof line,
-                  "S3_GATE_CUTOFF stage=%zu group=%llu rank=%d posted_return_ns=%lld cutoff_ns=%lld\n",
-                  si, static_cast<unsigned long long>(g), me,
-                  static_cast<long long>(posted_return_ns), static_cast<long long>(cutoff_ns));
-              if (n > 0 && static_cast<std::size_t>(n) < sizeof line)
-                trace_line(line, static_cast<std::size_t>(n));
-            }
-            if (trace_prefetch) trace_group("S3_MPI_MISS", si, g, me);
-            return nullptr;
-          }
-          retried = true;
+          if (!ready_during_gates) return nullptr;
         }
 
         // Use the shared decoder before the current group starts native
@@ -992,11 +951,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         prefetch.ready_group.emplace(stage, prep, it, g, options, context, std::move(blocks),
                                     std::vector<bool>(static_cast<std::size_t>(bpg), true),
                                     state.reconstruction_gain(), bank);
-        if (trace_prefetch) {
-          const char* event = !all_ready ? "S3_MPI_RECEIVE_HIT" :
-                              retried ? "S3_MPI_RETRY_HIT" : "S3_MPI_FIRST_HIT";
-          trace_group(event, si, g, me);
-        }
+        if (!all_ready) trace_group("S3_RECEIVE", si, g, me);
         return &*prefetch.ready_group;
       };
       auto poll_next = [&] {
@@ -1030,20 +985,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     }
     if (controlled) {
       context.synchronize();
-      if (trace_prefetch) {
-        const auto end = std::chrono::steady_clock::now();
-        const auto end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            end.time_since_epoch()).count();
-        const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            end - attempt_start).count();
-        char line[160];
-        const int n = std::snprintf(line, sizeof line,
-            "S3_RANK_DRAIN stage=%zu attempt=%u rank=%d end_ns=%lld elapsed_ns=%lld\n",
-            si, proposal.attempt, me, static_cast<long long>(end_ns),
-            static_cast<long long>(elapsed_ns));
-        if (n > 0 && static_cast<std::size_t>(n) < sizeof line)
-          trace_line(line, static_cast<std::size_t>(n));
-      }
+
       auto quality_blocks = context.take_trial_quality();
       auto& manager = memory::MemoryManager::instance();
       const std::string quality_key = "trial-quality:" + std::to_string(candidate->storage_set());
@@ -1148,16 +1090,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           !proposal.exact && quality.valid)
         invalid_recovery.observe_valid(absolute_bound);
       const bool accepted = root_decision(locally_accepted, me);
-      if (overlap_groups && std::getenv("COMPQSIM_RUNTIME_TRACE")) {
-        char line[216];
-        const int n = std::snprintf(line, sizeof line,
-            "S3_TRIAL stage=%zu attempt=%u rank=%d feasible=%d source=%llu candidate=%llu\n",
-            si, proposal.attempt, me, int(accepted),
-            static_cast<unsigned long long>(state.storage_set()),
-            static_cast<unsigned long long>(candidate->storage_set()));
-        if (n > 0 && static_cast<std::size_t>(n) < sizeof line)
-          trace_line(line, static_cast<std::size_t>(n));
-      }
+
       CompressionTrialStats trial;
       trial.stage = si; trial.attempt = proposal.attempt;
       trial.feasible = accepted; trial.exact = proposal.exact;

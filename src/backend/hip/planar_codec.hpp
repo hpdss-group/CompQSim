@@ -75,6 +75,7 @@ class PlanarCodec {
   static constexpr std::size_t kPfplBatchBlocks = 32;
   static constexpr std::size_t kPcodecBatchBlocks = 64;
   // Immutable views consumed in rank order; persist each borrowed result.
+  // after_submit is a synchronous host callback, never retained or run on a worker.
   std::size_t prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound,
                                   void (*after_submit)(void*) = nullptr, void* user = nullptr);
   PlanarEncodeResult encode_prepared(std::size_t index);

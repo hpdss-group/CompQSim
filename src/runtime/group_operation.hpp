@@ -8,7 +8,7 @@
 //   守护结果就绪 → 编码或 Raw 决策;编码长度就绪 → 分配并持久化;
 //   持久载荷就绪(Host:最终拷贝落定;Device:边界 fence)→ 输出可发布。
 //
-// 交接约定:正常路径必须推进至 complete()(advance 返回 true)后取走
+// 交接约定:正常路径必须推进至 advance 返回 true 后取走
 // 输出;异常路径遵守作业中止协议。在途操作不支持无接管者的丢弃 ——
 // 析构时仍在途 = 编程误用(契约构建中止诊断)。
 #pragma once
@@ -27,8 +27,6 @@ namespace compqsim {
 
 class GroupOperation {
  public:
-  GroupOperation() = default;
-
   // 绑定输入并提交上传/解码(流序,不等待);inputs 按组内槽位序
   //(调用方保证与 it.block_id(group, rank) 对应)。
   GroupOperation(const Stage& stage, const StagePreparation& prep,
@@ -52,21 +50,18 @@ class GroupOperation {
   bool gates_prelaunched() const noexcept { return phase_ == Phase::kPipeline; }
   unsigned workspace_bank() const noexcept { return workspace_bank_; }
 
-  bool complete() const noexcept { return phase_ == Phase::kDone; }
-
-  // 输出取走(complete 后;租约随块转移给调用方)。
+  // 输出取走(advance 返回 true 后;租约随块转移给调用方)。
   std::vector<compression::CompressedBlock> take_outputs();
 
  private:
   enum class Phase : std::uint8_t {
     kInputs = 0,   // 上传/解码已提交
-    kGates,        // 门已提交
     kPipeline,     // 编码/持久化推进中
     kDone,         // 全部落定(fence 已含)
     kMoved,        // 被移动
   };
 
-  void submit_inputs();
+  void submit_inputs(const std::vector<const compression::CompressedBlock*>& inputs);
   void submit_gates();
   bool advance_pipeline(GroupOperation* successor);
 
@@ -78,7 +73,6 @@ class GroupOperation {
   float input_reconstruction_gain_ = 1.0f;
   const Options* options_ = nullptr;
   ExecutionContext* context_ = nullptr;
-  std::vector<const compression::CompressedBlock*> inputs_;
   std::vector<bool> device_outputs_;
   std::vector<BlockId> ids_;
   std::vector<compression::CompressedBlock> outputs_;  // 租约持有(已提交 persist)

@@ -1,6 +1,7 @@
-// ExecutionContext 的 HIP 实现:单槽位阶段的唯一资源所有者。
+// ExecutionContext 的 HIP 实现:工作集、流与编解码缓冲的唯一资源所有者。
 //
-// 资源:设备置位 + 单 Stream + 工作集缓冲(计划最大位宽一次分配)
+// 资源:设备置位 + 生产流 + 工作集缓冲(计划最大位宽一次分配)
+// + 预算允许时的第二工作集与独立门流。
 // + 有界双缓冲 pinned staging(H2D/D2H 各 2 槽,事件保护复用)。
 // Raw 载荷保持 AoS 字节序;SoA 工作态仅在上传/持久化边界转换。
 // 有损块经 PlanarCodec 分平面编码、真解码验收,按块元数据分派。
@@ -279,10 +280,8 @@ class HipExecutionContext : public ExecutionContext {
       // Reserve the complete footprint before creating any private buffers.
       manager.note_external_device_usage(options_.device_id, ledger_key_, resident_bytes);
       manager.note_external_host_usage(ledger_key_, host_estimate);
-      if (second_bank)
-        hip_check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "create pipeline producer");
-      else
-        hip_check(hipStreamCreate(&stream_), "hipStreamCreate");
+      hip_check(hipStreamCreateWithFlags(&stream_, second_bank ? hipStreamNonBlocking : hipStreamDefault),
+                "create producer stream");
       hip_check(hipMalloc(&workspace_, ws_bytes_), "hipMalloc(workspace)");
       if (lossy) {
         hip_check(hipMalloc(&encoded_io_, io_estimate), "hipMalloc(encoded input)");
@@ -303,7 +302,6 @@ class HipExecutionContext : public ExecutionContext {
                     "create group gate fence");
         }
       }
-      report_ledger();
       if constexpr (kProfiling) {
         hip_check(hipEventCreate(&device_start_), "hipEventCreate(device start)");
         hip_check(hipEventCreate(&device_end_), "hipEventCreate(device end)");

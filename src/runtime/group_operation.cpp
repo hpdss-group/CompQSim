@@ -35,37 +35,37 @@ GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
       input_reconstruction_gain_(input_reconstruction_gain),
       options_(&options),
       context_(&context),
-      inputs_(std::move(inputs)),
       device_outputs_(std::move(device_outputs)) {
   const std::uint32_t b = it.layout().block_qubits;
   block_bytes_ = it.layout().block_bytes();
   capacity_bound_ =
       std::max(compression::max_encoded_bytes(options.codec, b), block_bytes_);
   const std::uint64_t blocks_per_group = it.blocks_per_group();
-  if (inputs_.size() != blocks_per_group) {
-    throw_invalid("GroupOperation: inputs size " + std::to_string(inputs_.size()) +
+  if (inputs.size() != blocks_per_group) {
+    throw_invalid("GroupOperation: inputs size " + std::to_string(inputs.size()) +
                   " != blocks per group " + std::to_string(blocks_per_group));
   }
   if (!(input_reconstruction_gain_ > 0.0f) || !std::isfinite(input_reconstruction_gain_)) {
     throw_invalid("GroupOperation: input reconstruction gain must be finite and positive");
   }
   context_->select_group_workspace(workspace_bank_);
-  submit_inputs();
+  submit_inputs(inputs);
   phase_ = Phase::kInputs;
 }
 
-void GroupOperation::submit_inputs() {
+void GroupOperation::submit_inputs(
+    const std::vector<const compression::CompressedBlock*>& inputs) {
   // 上传/解码按流序提交(设备驻留输入走 D2D;Host 输入经 staging,源
   // 字节在提交时即拷入 pinned,输入租约此后可释放)。
-  ids_.resize(inputs_.size());
+  ids_.resize(inputs.size());
   auto& manager = memory::MemoryManager::instance();
-  for (std::size_t r = 0; r < inputs_.size();) {
-    const compression::CompressedBlock& block = *inputs_[r];
+  for (std::size_t r = 0; r < inputs.size();) {
+    const compression::CompressedBlock& block = *inputs[r];
     if (compression::is_lossy_codec(block.meta.codec)) {
-      const auto reloaded = context_->reload_group_native(r, inputs_.data() + r, inputs_.size() - r);
+      const auto reloaded = context_->reload_group_native(r, inputs.data() + r, inputs.size() - r);
       if (reloaded) {
         const auto end = r + reloaded;
-        for (; r < end; ++r) ids_[r] = inputs_[r]->id;
+        for (; r < end; ++r) ids_[r] = inputs[r]->id;
         continue;
       }
     }
@@ -233,7 +233,6 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       input_reconstruction_gain_(other.input_reconstruction_gain_),
       options_(other.options_),
       context_(other.context_),
-      inputs_(std::move(other.inputs_)),
       device_outputs_(std::move(other.device_outputs_)),
       ids_(std::move(other.ids_)),
       outputs_(std::move(other.outputs_)),
@@ -256,7 +255,6 @@ GroupOperation& GroupOperation::operator=(GroupOperation&& other) noexcept {
     input_reconstruction_gain_ = other.input_reconstruction_gain_;
     options_ = other.options_;
     context_ = other.context_;
-    inputs_ = std::move(other.inputs_);
     device_outputs_ = std::move(other.device_outputs_);
     ids_ = std::move(other.ids_);
     outputs_ = std::move(other.outputs_);

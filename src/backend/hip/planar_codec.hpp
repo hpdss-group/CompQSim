@@ -75,7 +75,8 @@ class PlanarCodec {
   static constexpr std::size_t kPfplBatchBlocks = 32;
   static constexpr std::size_t kPcodecBatchBlocks = 64;
   // Immutable views consumed in rank order; persist each borrowed result.
-  std::size_t prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound);
+  std::size_t prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound,
+                                  void (*after_submit)(void*) = nullptr, void* user = nullptr);
   PlanarEncodeResult encode_prepared(std::size_t index);
   std::size_t decode_native_batch(const std::vector<NativeDecodeItem>& items);
   // Queues a bounded exact AoS packing only; no quality/native work. The

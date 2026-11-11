@@ -26,11 +26,12 @@ GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
                                const Options& options, ExecutionContext& context,
                                std::vector<const compression::CompressedBlock*> inputs,
                                std::vector<bool> device_outputs,
-                               float input_reconstruction_gain)
+                               float input_reconstruction_gain, unsigned workspace_bank)
     : stage_(&stage),
       prep_(&prep),
       it_(&it),
       group_(group),
+      workspace_bank_(workspace_bank),
       input_reconstruction_gain_(input_reconstruction_gain),
       options_(&options),
       context_(&context),
@@ -48,6 +49,7 @@ GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
   if (!(input_reconstruction_gain_ > 0.0f) || !std::isfinite(input_reconstruction_gain_)) {
     throw_invalid("GroupOperation: input reconstruction gain must be finite and positive");
   }
+  context_->select_group_workspace(workspace_bank_);
   submit_inputs();
   phase_ = Phase::kInputs;
 }
@@ -92,13 +94,33 @@ void GroupOperation::submit_gates() {
   submit_gate_template(*stage_, *prep_, *it_, group_, *context_);
 }
 
-bool GroupOperation::advance_pipeline() {
+void GroupOperation::start_gates() {
+  if (phase_ != Phase::kInputs) return;
+  context_->select_group_workspace(workspace_bank_);
+  context_->begin_overlap_gates();
+  submit_gates();
+  context_->end_overlap_gates();
+  phase_ = Phase::kPipeline;
+}
+
+bool GroupOperation::advance_pipeline(GroupOperation* successor) {
   auto& manager = memory::MemoryManager::instance();
   // 编码流水线:同槽位至多一个在途编码;长度就绪 → 校验 → 分配(设备
   // 首选时先试设备,无路径降级 Host)→ persist 提交 → 下一槽位。
   while (encode_cursor_ < ids_.size()) {
     if (!encode_in_flight_) {
-      context_->prepare_group_encode_batch(encode_cursor_, ids_.size() - encode_cursor_);
+      const auto remaining = ids_.size() - encode_cursor_;
+      if (successor && !successor->gates_prelaunched()) {
+        struct Handoff { GroupOperation& current; GroupOperation& next; };
+        Handoff handoff{*this, *successor};
+        context_->prepare_group_encode_batch(encode_cursor_, remaining, [](void* opaque) {
+          auto& work = *static_cast<Handoff*>(opaque);
+          work.next.start_gates();
+          work.current.context_->select_group_workspace(work.current.workspace_bank_);
+        }, &handoff);
+      } else {
+        context_->prepare_group_encode_batch(encode_cursor_, remaining);
+      }
       const std::uint32_t b = it_->layout().block_qubits;
       pending_encode_ = context_->begin_encode(encode_cursor_, b);
       encode_in_flight_ = true;
@@ -157,18 +179,17 @@ bool GroupOperation::advance_pipeline() {
   return true;
 }
 
-bool GroupOperation::advance() {
+bool GroupOperation::advance(GroupOperation* successor) {
   if (phase_ == Phase::kDone) {
     return true;
   }
-  if (phase_ == Phase::kInputs) {
-    submit_gates();
-    phase_ = Phase::kPipeline;
-  }
+  start_gates();
   if (phase_ != Phase::kPipeline) {
     return false;  // kMoved:无工作
   }
-  if (advance_pipeline()) {
+  context_->select_group_workspace(workspace_bank_);
+  context_->wait_overlap_gates();
+  if (advance_pipeline(successor)) {
     phase_ = Phase::kDone;
     return true;
   }
@@ -203,6 +224,7 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       prep_(other.prep_),
       it_(other.it_),
       group_(other.group_),
+      workspace_bank_(other.workspace_bank_),
       input_reconstruction_gain_(other.input_reconstruction_gain_),
       options_(other.options_),
       context_(other.context_),
@@ -225,6 +247,7 @@ GroupOperation& GroupOperation::operator=(GroupOperation&& other) noexcept {
     prep_ = other.prep_;
     it_ = other.it_;
     group_ = other.group_;
+    workspace_bank_ = other.workspace_bank_;
     input_reconstruction_gain_ = other.input_reconstruction_gain_;
     options_ = other.options_;
     context_ = other.context_;

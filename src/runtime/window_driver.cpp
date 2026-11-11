@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -278,15 +279,37 @@ void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t
 // ---- 组计算与本地发布(③:executor 即新持有者)----
 
 // 前瞻预取的在途交换(驱动内类型;交替推进用)。
-// 组计算(executor 角色):输出即本 rank 的持久结果,首选设备驻留。
-// ④:经 GroupOperation 推进式执行,与预取交换交替推进(当前 Group 的
-// 设备工作期间推进下一窗口输入传输)。
+using WindowInputs = std::map<BlockId, compression::CompressedBlock>;
+
+std::vector<const compression::CompressedBlock*> group_input_blocks(
+    const BlockGroupIterator& it, std::uint64_t group, std::uint64_t bpg,
+    const WindowInputs& inputs, const CompressedState& state) {
+  std::vector<const compression::CompressedBlock*> blocks;
+  blocks.reserve(static_cast<std::size_t>(bpg));
+  for (std::uint64_t r = 0; r < bpg; ++r) {
+    const BlockId id = it.block_id(group, r);
+    const auto found = inputs.find(id);
+    blocks.push_back(found == inputs.end() ? &state.read_held(id) : &found->second);
+  }
+  return blocks;
+}
+
+bool all_zero_inputs(const std::vector<const compression::CompressedBlock*>& blocks) {
+  return std::all_of(blocks.begin(), blocks.end(), [](const auto* block) {
+    return block->meta.codec == compression::kCodecZero;
+  });
+}
+
+// A window owns at most one group on this rank. Persistence and publication
+// remain ordered even when the next admitted window supplies a second bank.
+template<class PrepareNext, class PollNext>
 std::vector<compression::CompressedBlock> compute_window_groups(
     const Stage& stage, std::size_t stage_index, const StagePreparation& prep,
     const BlockGroupIterator& it, const WindowSchedule& window, const Options& options,
-    ExecutionContext& context, const std::map<BlockId, compression::CompressedBlock>& inputs,
+    ExecutionContext& context, const WindowInputs& inputs,
     const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
-    bool allow_zero_skip, communication::ExchangeOperation* prefetch_op) {
+    bool allow_zero_skip, GroupOperation* prepared, PrepareNext&& prepare_next,
+    PollNext&& poll_next) {
   std::uint64_t my_outputs = 0;
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
     if (window.executor(g) == me) {
@@ -300,21 +323,9 @@ std::vector<compression::CompressedBlock> compute_window_groups(
     if (window.executor(g) != me) {
       continue;
     }
-    std::vector<const compression::CompressedBlock*> group_inputs(
-        static_cast<std::size_t>(bpg));
-    bool all_zero = allow_zero_skip;
-    for (std::uint64_t r = 0; r < bpg; ++r) {
-      const BlockId id = it.block_id(g, r);
-      const auto found = inputs.find(id);
-      const compression::CompressedBlock* src = nullptr;
-      if (found != inputs.end()) {
-        src = &found->second;  // 线格式到达的操作输入
-      } else {
-        src = &state.read_held(id);  // 自发输入:引用本地记录
-      }
-      group_inputs[static_cast<std::size_t>(r)] = src;
-      all_zero = all_zero && src->meta.codec == compression::kCodecZero;
-    }
+    auto group_inputs = prepared ? std::vector<const compression::CompressedBlock*>{}
+                                 : group_input_blocks(it, g, bpg, inputs, state);
+    const bool all_zero = !prepared && allow_zero_skip && all_zero_inputs(group_inputs);
     if (all_zero) {
       // Linear gates preserve an all-zero group. Keep the same Zero packets and
       // quality order as the lossy encoder; exact trials must retain Raw output.
@@ -332,26 +343,21 @@ std::vector<compression::CompressedBlock> compute_window_groups(
         block.meta = src->meta;
         outputs.push_back(std::move(block));
       }
-      if (prefetch_op != nullptr) {
-        prefetch_op->poll();
-        if constexpr (kProfiling) {
-          stats.async_overlap_polls++;
-        }
-      }
+      poll_next();
       trace_group("ZSKIP", stage_index, g, me);
     } else {
-      // executor 即新持有者:全部输出首选设备驻留。
-      std::vector<bool> device_outputs(static_cast<std::size_t>(bpg), true);
-      GroupOperation op(stage, prep, it, g, options, context, std::move(group_inputs),
-                        std::move(device_outputs), state.reconstruction_gain());
-      while (!op.advance()) {
-        if (prefetch_op != nullptr) {
-          prefetch_op->poll();  // 交替推进:计算推进间隙推进预取传输
-          if constexpr (kProfiling) {
-            stats.async_overlap_polls++;
-          }
-        }
+      std::optional<GroupOperation> local;
+      if (!prepared) {
+        local.emplace(stage, prep, it, g, options, context, std::move(group_inputs),
+                      std::vector<bool>(static_cast<std::size_t>(bpg), true),
+                      state.reconstruction_gain());
       }
+      auto& op = prepared ? *prepared : *local;
+      if (prepared && op.gates_prelaunched() && std::getenv("COMPQSIM_RUNTIME_TRACE"))
+        trace_group("S3_GATE", stage_index, g, me);
+      op.start_gates();
+      auto* successor = prepare_next(1u - op.workspace_bank());
+      while (!op.advance(successor)) poll_next();
       for (auto& block : op.take_outputs()) {
         outputs.push_back(std::move(block));  // 容量已预留,指针稳定
       }
@@ -779,7 +785,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       WindowSchedule window;               // 下一窗口(已缩)
       WindowFlow flow;                     // 其输入流(计数/撤销信息)
       communication::ExchangeOperation op; // 在途交换(可能为空对象)
+      std::optional<WindowInputs> ready_inputs;
+      std::optional<GroupOperation> ready_group;
     } prefetch;
+    const bool overlap_groups = controlled && !proposal.exact && context.stage_pipeline_enabled();
 
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
       const AdmitResult res =
@@ -795,22 +804,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       return scheduler.schedule(at_cursor, cand_size).prefix(res.w);
     };
 
-    while (cursor < group_count) {
-      // ---- 准入 + 输入交换(预取命中或现在提交)----
-      WindowSchedule window;
-      WindowFlow flow;
-      communication::ExchangeOperation input_op;
-      if (prefetch.active) {
-        window = prefetch.window;  // 上一轮已准入并提交的下一窗口
-        flow = std::move(prefetch.flow);
-        input_op = std::move(prefetch.op);
-        prefetch.active = false;
-      } else {
-        window = admit_or_throw(cursor);
-        flow = plan_input_flow(it, window, current, state, bpg, me);
-        input_op = exchange.begin(std::move(flow.outbound));
-      }
-      std::vector<compression::CompressedBlock> arrived = input_op.complete();
+    auto complete_inputs = [&](communication::ExchangeOperation& input,
+                               const WindowSchedule& window, const WindowFlow& flow) {
+      std::vector<compression::CompressedBlock> arrived = input.complete();
       if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
         throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
                        " blocks, expected " + std::to_string(flow.expected_arrivals) +
@@ -831,9 +827,37 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         }
         verify_expected_block_set(arrived, expected_arrival_ids, "input exchange");
       }
-      std::map<BlockId, compression::CompressedBlock> inputs;
+      WindowInputs inputs;
       for (auto& block : arrived) {
         inputs.emplace(block.id, std::move(block));
+      }
+      return inputs;
+    };
+
+    while (cursor < group_count) {
+      // ---- 准入 + 输入交换(预取命中或现在提交)----
+      WindowSchedule window;
+      WindowFlow flow;
+      communication::ExchangeOperation input_op;
+      if (prefetch.active) {
+        window = prefetch.window;  // 上一轮已准入并提交的下一窗口
+        flow = std::move(prefetch.flow);
+        input_op = std::move(prefetch.op);
+        prefetch.active = false;
+      } else {
+        window = admit_or_throw(cursor);
+        flow = plan_input_flow(it, window, current, state, bpg, me);
+        input_op = exchange.begin(std::move(flow.outbound));
+      }
+      WindowInputs inputs;
+      std::optional<GroupOperation> prepared;
+      if (prefetch.ready_inputs) {
+        inputs = std::move(*prefetch.ready_inputs);
+        prepared = std::move(prefetch.ready_group);
+        prefetch.ready_group.reset();
+        prefetch.ready_inputs.reset();
+      } else {
+        inputs = complete_inputs(input_op, window, flow);
       }
 
       // ---- ④:下一窗口三分支(先于计算 —— 集体与提交在计算推进间隙
@@ -874,10 +898,33 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
       }
 
-      // ---- 组计算(推进式;与预取交换交替推进)→ 本地发布 ----
+      auto prepare_next = [&](unsigned bank) -> GroupOperation* {
+        if (!overlap_groups || !prefetch.active || !prefetch.op.poll()) return nullptr;
+        // Only ready exchanges are completed early. The same window remains
+        // admitted and is published by the next iteration in the original order.
+        const auto& next = prefetch.window;
+        auto g = next.first_group();
+        while (g < next.end_group() && next.executor(g) != me) ++g;
+        if (g == next.end_group()) return nullptr;
+        prefetch.ready_inputs.emplace(complete_inputs(prefetch.op, next, prefetch.flow));
+        auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state);
+        if (all_zero_inputs(blocks)) return nullptr;
+        prefetch.ready_group.emplace(stage, prep, it, g, options, context, std::move(blocks),
+                                    std::vector<bool>(static_cast<std::size_t>(bpg), true),
+                                    state.reconstruction_gain(), bank);
+        return &*prefetch.ready_group;
+      };
+      auto poll_next = [&] {
+        if (prefetch.active && !prefetch.ready_inputs) {
+          prefetch.op.poll();
+          if constexpr (kProfiling) stats.async_overlap_polls++;
+        }
+      };
+
+      // The existing per-packet writeback and window publication are common.
       std::vector<compression::CompressedBlock> outputs = compute_window_groups(
           stage, si, prep, it, window, options, context, inputs, state, bpg, me, stats,
-          controlled && !proposal.exact, prefetch.active ? &prefetch.op : nullptr);
+          controlled && !proposal.exact, prepared ? &*prepared : nullptr, prepare_next, poll_next);
       publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound,
                       controlled ? nullptr : &local_attempt_storage_bytes);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
@@ -1001,6 +1048,16 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           !proposal.exact && quality.valid)
         invalid_recovery.observe_valid(absolute_bound);
       const bool accepted = root_decision(locally_accepted, me);
+      if (overlap_groups && std::getenv("COMPQSIM_RUNTIME_TRACE")) {
+        char line[216];
+        const int n = std::snprintf(line, sizeof line,
+            "S3_TRIAL stage=%zu attempt=%u rank=%d feasible=%d source=%llu candidate=%llu\n",
+            si, proposal.attempt, me, int(accepted),
+            static_cast<unsigned long long>(state.storage_set()),
+            static_cast<unsigned long long>(candidate->storage_set()));
+        if (n > 0 && static_cast<std::size_t>(n) < sizeof line)
+          trace_line(line, static_cast<std::size_t>(n));
+      }
       CompressionTrialStats trial;
       trial.stage = si; trial.attempt = proposal.attempt;
       trial.feasible = accepted; trial.exact = proposal.exact;

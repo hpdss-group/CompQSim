@@ -36,7 +36,7 @@ class GroupOperation {
                  const Options& options, ExecutionContext& context,
                  std::vector<const compression::CompressedBlock*> inputs,
                  std::vector<bool> device_outputs,
-                 float input_reconstruction_gain = 1.0f);
+                 float input_reconstruction_gain = 1.0f, unsigned workspace_bank = 0);
   ~GroupOperation();
   GroupOperation(GroupOperation&& other) noexcept;
   GroupOperation& operator=(GroupOperation&& other) noexcept;
@@ -46,7 +46,11 @@ class GroupOperation {
   // 推进:门提交(一次)→ 逐槽 编码推进/分配/persist 提交 → 轮询在途
   // persist → 全部落定并 fence 后返回 true(输出可发布)。不阻塞地
   // 返回 false 表示尚有未完成工作。
-  bool advance();
+  bool advance(GroupOperation* successor = nullptr);
+  // A prepared successor may enqueue gates without consuming codec state.
+  void start_gates();
+  bool gates_prelaunched() const noexcept { return phase_ == Phase::kPipeline; }
+  unsigned workspace_bank() const noexcept { return workspace_bank_; }
 
   bool complete() const noexcept { return phase_ == Phase::kDone; }
 
@@ -64,12 +68,13 @@ class GroupOperation {
 
   void submit_inputs();
   void submit_gates();
-  bool advance_pipeline();
+  bool advance_pipeline(GroupOperation* successor);
 
   const Stage* stage_ = nullptr;
   const StagePreparation* prep_ = nullptr;
   const BlockGroupIterator* it_ = nullptr;
   std::uint64_t group_ = 0;
+  unsigned workspace_bank_ = 0;
   float input_reconstruction_gain_ = 1.0f;
   const Options* options_ = nullptr;
   ExecutionContext* context_ = nullptr;

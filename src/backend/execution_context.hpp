@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <complex>
 #include <memory>
+#include <stdexcept>
 
 #include "backend/executor.hpp"
 #include "compqsim/options.hpp"
@@ -54,6 +55,15 @@ class ExecutionContext {
   // 工作集振幅数 = 2^max(b + |inner|)(至少容纳一个块,供初始化/查询)。
   virtual std::uint64_t workspace_amplitudes() const = 0;
 
+  // Optional two-bank stage scheduling; packet and quality paths stay shared.
+  virtual bool stage_pipeline_enabled() const noexcept { return false; }
+  virtual void select_group_workspace(unsigned bank) {
+    if (bank != 0) throw std::invalid_argument("compqsim: group workspace is unavailable");
+  }
+  virtual void begin_overlap_gates() {}
+  virtual void end_overlap_gates() {}
+  virtual void wait_overlap_gates() {}
+
   // 上传一个块的编码载荷到工作集槽位 rank(Raw:上传时完成工作态布局适配)。
   virtual void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
                             const std::byte* payload, std::uint64_t len) = 0;
@@ -81,6 +91,10 @@ class ExecutionContext {
   virtual AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits) = 0;
   // Prepare immutable post-gate slots for ordered encode/persist.
   virtual void prepare_group_encode_batch(std::uint64_t, std::uint64_t) {}
+  virtual void prepare_group_encode_batch(std::uint64_t first, std::uint64_t remaining,
+                                          void (*)(void*), void*) {
+    prepare_group_encode_batch(first, remaining);
+  }
   // 取回已完成的编码结果；返回true后可持久化并消费其token。
   virtual bool advance_encode(AsyncEncode& state, EncodedResult& out) = 0;
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;

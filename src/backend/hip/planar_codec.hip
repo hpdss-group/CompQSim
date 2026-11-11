@@ -976,7 +976,8 @@ struct PlanarCodec::Impl {
     }
   };
 
-  std::size_t prepare_batch(const std::vector<ConstComplexView>& inputs, double bound) {
+  std::size_t prepare_batch(const std::vector<ConstComplexView>& inputs, double bound,
+                            void (*after_submit)(void*), void* user) {
     const auto width = batch_width ? batch_width : PlanarCodec::kScanBatchBlocks;
     if (current_prepared || next_prepared != prepared_count || inputs.size() > width)
       throw std::logic_error("compqsim: invalid native encode window");
@@ -1044,6 +1045,7 @@ struct PlanarCodec::Impl {
                                      slot->packets.data, slot->count, eb);
     }
     double encode_ms = std::max(0.0, elapsed_ms(started) - scan_ms);
+    if (planes && after_submit) after_submit(user);
     double decode_ms = 0.0;
     for (auto& slot : batch_slots) {
       if (!slot->count) continue;
@@ -1260,12 +1262,13 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
-std::size_t PlanarCodec::prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound) {
+std::size_t PlanarCodec::prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound,
+                                            void (*after_submit)(void*), void* user) {
   impl_->require_device();
 #if COMPQSIM_HIPPFPL
-  return impl_->prepare_batch(inputs, bound);
+  return impl_->prepare_batch(inputs, bound, after_submit, user);
 #else
-  (void)inputs; (void)bound;
+  (void)inputs; (void)bound; (void)after_submit; (void)user;
   throw std::logic_error("compqsim: native compression support is disabled");
 #endif
 }

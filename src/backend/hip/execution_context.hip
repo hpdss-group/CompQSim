@@ -14,6 +14,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -210,6 +211,10 @@ class HipExecutionContext : public ExecutionContext {
   HipExecutionContext(const Options& options, const ExecutionPlan& plan)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();
+    const char* pipeline = std::getenv("COMPQSIM_S3_PIPELINE");
+    if (pipeline && std::strcmp(pipeline, "0") != 0 && std::strcmp(pipeline, "1") != 0)
+      throw std::invalid_argument("compqsim: COMPQSIM_S3_PIPELINE must be 0 or 1");
+    pipeline_enabled_ = pipeline && pipeline[0] == '1';
     layout_b_ = plan.layout.block_qubits;
     if (layout_b_ >= 29) {
       throw std::invalid_argument("compqsim: FP32 Raw block exceeds the u32 payload limit");
@@ -251,6 +256,17 @@ class HipExecutionContext : public ExecutionContext {
               block_amplitudes_, workspace_layout_, options_.codec, batch_width_) : 0;
       const std::uint64_t io_estimate = lossy ? raw_block_bytes_ * std::max<std::size_t>(1, batch_width_) : 0;
       const std::uint64_t device_estimate = checked_sum(checked_sum(ws_bytes_, io_estimate), codec_estimate);
+      // Select the original native width first. Both explicit A/B modes reserve
+      // the same extra bank; an unavailable bank never reduces native width.
+      const bool multigroup = std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
+        return layout_b_ + stage.inner.size() < plan.layout.num_qubits;
+      });
+      const bool second_bank = pipeline && multigroup && layout_b_ == 16 &&
+          workspace_layout_ == WorkspaceLayout::kSoA && options_.codec == compression::kCodecPcodec &&
+          batch_width_ == backend::hip::PlanarCodec::kPcodecBatchBlocks &&
+          ws_bytes_ <= std::numeric_limits<std::uint64_t>::max() - device_estimate &&
+          admission.fits(device_estimate + ws_bytes_);
+      const auto resident_bytes = device_estimate + (second_bank ? ws_bytes_ : 0);
       const std::uint64_t native_host_estimate = lossy
           ? backend::hip::PlanarCodec::estimate_host_bytes(
               block_amplitudes_, workspace_layout_, options_.codec, batch_width_) : 0;
@@ -258,9 +274,12 @@ class HipExecutionContext : public ExecutionContext {
       require_device_capacity(device_estimate, admission);
       require_host_capacity(host_estimate);
       // Reserve the complete footprint before creating any private buffers.
-      manager.note_external_device_usage(options_.device_id, ledger_key_, device_estimate);
+      manager.note_external_device_usage(options_.device_id, ledger_key_, resident_bytes);
       manager.note_external_host_usage(ledger_key_, host_estimate);
-      hip_check(hipStreamCreate(&stream_), "hipStreamCreate");
+      if (second_bank)
+        hip_check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking), "create pipeline producer");
+      else
+        hip_check(hipStreamCreate(&stream_), "hipStreamCreate");
       hip_check(hipMalloc(&workspace_, ws_bytes_), "hipMalloc(workspace)");
       if (lossy) {
         hip_check(hipMalloc(&encoded_io_, io_estimate), "hipMalloc(encoded input)");
@@ -271,6 +290,16 @@ class HipExecutionContext : public ExecutionContext {
         verify_codec_allocation(codec_estimate, native_host_estimate);
       }
       staging_ = std::make_unique<PinnedStaging>(raw_block_bytes_, stream_);
+      if (second_bank) {
+        hip_check(hipMalloc(&secondary_workspace_, ws_bytes_), "allocate second group workspace");
+        hip_check(hipStreamCreateWithFlags(&gate_stream_, hipStreamNonBlocking), "create group gate stream");
+        for (unsigned bank = 0; bank < 2; ++bank) {
+          hip_check(hipEventCreateWithFlags(&gate_inputs_ready_[bank], hipEventDisableTiming),
+                    "create group input fence");
+          hip_check(hipEventCreateWithFlags(&gate_done_[bank], hipEventDisableTiming),
+                    "create group gate fence");
+        }
+      }
       report_ledger();
       if constexpr (kProfiling) {
         hip_check(hipEventCreate(&device_start_), "hipEventCreate(device start)");
@@ -288,6 +317,44 @@ class HipExecutionContext : public ExecutionContext {
   HipExecutionContext& operator=(const HipExecutionContext&) = delete;
 
   std::uint64_t workspace_amplitudes() const override { return ws_amplitudes_; }
+
+  bool stage_pipeline_enabled() const noexcept override {
+    return pipeline_enabled_ && secondary_workspace_;
+  }
+
+  void select_group_workspace(unsigned bank) override {
+    if (bank > (secondary_workspace_ ? 1u : 0u))
+      throw std::invalid_argument("compqsim: group workspace is unavailable");
+    if (bank == workspace_bank_) return;
+    if (gate_submission_active_ || (result_token_ != 0 && !result_consumed_))
+      throw std::logic_error("compqsim: cannot switch an active group workspace");
+    workspace_bank_ = bank;
+  }
+
+  void begin_overlap_gates() override {
+    if (!gate_stream_) return;
+    if (gate_submission_active_ || gate_wait_pending_[workspace_bank_])
+      throw std::logic_error("compqsim: group gates already pending");
+    ensure_device_window();
+    hip_check(hipEventRecord(gate_inputs_ready_[workspace_bank_], stream_), "record group inputs");
+    hip_check(hipStreamWaitEvent(gate_stream_, gate_inputs_ready_[workspace_bank_], 0),
+              "wait for group inputs");
+    gate_submission_active_ = true;
+  }
+
+  void end_overlap_gates() override {
+    if (!gate_stream_) return;
+    if (!gate_submission_active_) throw std::logic_error("compqsim: no group gate submission");
+    hip_check(hipEventRecord(gate_done_[workspace_bank_], gate_stream_), "record group gates");
+    gate_wait_pending_[workspace_bank_] = true;
+    gate_submission_active_ = false;
+  }
+
+  void wait_overlap_gates() override {
+    if (!gate_stream_ || !gate_wait_pending_[workspace_bank_]) return;
+    hip_check(hipStreamWaitEvent(stream_, gate_done_[workspace_bank_], 0), "wait for group gates");
+    gate_wait_pending_[workspace_bank_] = false;
+  }
 
   void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
                     const std::byte* payload, std::uint64_t len) override {
@@ -423,7 +490,7 @@ class HipExecutionContext : public ExecutionContext {
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     backend::hip::apply_gates(workspace_view(), std::uint64_t{1} << ws_qubits,
-                              gates, count, stream_, workspace_layout_);
+                              gates, count, gate_submission_stream(), workspace_layout_);
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
   }
 
@@ -435,11 +502,11 @@ class HipExecutionContext : public ExecutionContext {
     if (workspace_layout_ == WorkspaceLayout::kSoA) {
       hipLaunchKernelGGL((scale_working_set_kernel<WorkspaceLayout::kSoA>),
                          dim3(static_cast<unsigned>(blocks)), dim3(kStagingThreads), 0,
-                         stream_, workspace_view(), ws_valid_amplitudes_, f);
+                         gate_submission_stream(), workspace_view(), ws_valid_amplitudes_, f);
     } else {
       hipLaunchKernelGGL((scale_working_set_kernel<WorkspaceLayout::kAoS>),
                          dim3(static_cast<unsigned>(blocks)), dim3(kStagingThreads), 0,
-                         stream_, workspace_view(), ws_valid_amplitudes_, f);
+                         gate_submission_stream(), workspace_view(), ws_valid_amplitudes_, f);
     }
     hip_check(hipGetLastError(), "scale kernel launch");
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
@@ -479,6 +546,8 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   std::vector<compression::BlockQuality> take_trial_quality() override {
+    if (gate_submission_active_ || gate_wait_pending_[0] || gate_wait_pending_[1])
+      throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
     auto result = std::move(trial_quality_);
     trial_quality_ = {};
     collect_quality_ = false;
@@ -496,14 +565,26 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   void prepare_group_encode_batch(std::uint64_t first_rank, std::uint64_t remaining) override {
+    prepare_group_encode_batch(first_rank, remaining, nullptr, nullptr);
+  }
+
+  void prepare_group_encode_batch(std::uint64_t first_rank, std::uint64_t remaining,
+                                  void (*after_submit)(void*), void* user) override {
+    const auto bank = workspace_bank_;
+    const auto check_bank = [&] {
+      if (workspace_bank_ != bank || gate_submission_active_)
+        throw std::logic_error("compqsim: gate callback did not restore the encoding workspace");
+    };
     if (!collect_quality_ || exact_trial_ || !(trial_bound_ > 0.0) || layout_b_ != 16) return;
     if (encode_batch_next_ < encode_batch_inputs_.size()) {
-      if (first_rank != encode_batch_first_rank_ + encode_batch_next_)
+      if (workspace_bank_ != encode_batch_bank_ || first_rank != encode_batch_first_rank_ + encode_batch_next_)
         throw std::logic_error("compqsim: batch ranks must be consumed in order");
       return;
     }
-    if (remaining < 2 || (!batch_width_ && options_.codec == compression::kCodecPcodec)) return;
+    if (remaining < 2 || (!batch_width_ && options_.codec == compression::kCodecPcodec))
+      return;
     [[maybe_unused]] const auto t0 = profile_now();
+    [[maybe_unused]] const auto prior_host_submit = host_submit_ms_;
     ensure_device_window();
     ensure_codec(options_.codec);
     const auto limit = batch_width_ ? batch_width_ : backend::hip::PlanarCodec::kScanBatchBlocks;
@@ -512,12 +593,16 @@ class HipExecutionContext : public ExecutionContext {
     encode_batch_inputs_.reserve(count);
     for (std::uint64_t offset = 0; offset < count; ++offset)
       encode_batch_inputs_.push_back(backend::hip::as_const(slot_view(first_rank + offset)));
-    const auto streams = planar_codec_->prepare_encode_batch(encode_batch_inputs_, trial_bound_);
+    const auto streams = planar_codec_->prepare_encode_batch(encode_batch_inputs_, trial_bound_,
+                                                             after_submit, user);
+    check_bank();
     stats_.native_batched_encode_streams += streams;
     record_batch_width(count, streams);
     encode_batch_first_rank_ = first_rank;
+    encode_batch_bank_ = bank;
     encode_batch_next_ = 0;
-    if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
+    if constexpr (kProfiling)
+      host_submit_ms_ += std::max(0.0, submit_span_ms(t0) - (host_submit_ms_ - prior_host_submit));
   }
 
   AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits) override {
@@ -543,7 +628,8 @@ class HipExecutionContext : public ExecutionContext {
     }
     ensure_codec(options_.codec);
     const bool prepared = encode_batch_next_ < encode_batch_inputs_.size();
-    if (prepared && (exact_trial_ || rank != encode_batch_first_rank_ + encode_batch_next_))
+    if (prepared && (exact_trial_ || workspace_bank_ != encode_batch_bank_ ||
+                     rank != encode_batch_first_rank_ + encode_batch_next_))
       throw std::logic_error("compqsim: prepared encode does not match the active trial");
     const auto encoded = prepared ? planar_codec_->encode_prepared(encode_batch_next_)
         : exact_trial_ ? planar_codec_->encode_raw(input) : planar_codec_->encode(input, trial_bound_);
@@ -898,7 +984,7 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   std::uint64_t device_bytes() const {
-    return (workspace_ ? ws_bytes_ : 0) + encoded_capacity_ +
+    return (workspace_ ? ws_bytes_ : 0) + (secondary_workspace_ ? ws_bytes_ : 0) + encoded_capacity_ +
            (planar_codec_ ? planar_codec_->workspace_bytes() : 0);
   }
 
@@ -920,10 +1006,15 @@ class HipExecutionContext : public ExecutionContext {
     }
   }
 
+  hipStream_t gate_submission_stream() const {
+    return gate_submission_active_ ? gate_stream_ : stream_;
+  }
+
   backend::hip::ComplexView workspace_view() const {
+    void* workspace = workspace_bank_ == 0 ? workspace_ : secondary_workspace_;
     if (workspace_layout_ == WorkspaceLayout::kAoS)
-      return {static_cast<float2*>(workspace_), nullptr, nullptr};
-    auto* real = static_cast<float*>(workspace_);
+      return {static_cast<float2*>(workspace), nullptr, nullptr};
+    auto* real = static_cast<float*>(workspace);
     // The plane stride is allocated capacity, never the stage's valid extent.
     return {nullptr, real, real + ws_amplitudes_};
   }
@@ -955,14 +1046,23 @@ class HipExecutionContext : public ExecutionContext {
   void release_resources() noexcept {
     if (device_selected_) static_cast<void>(hipSetDevice(options_.device_id));
     if (stream_) static_cast<void>(hipStreamSynchronize(stream_));
+    if (gate_stream_) static_cast<void>(hipStreamSynchronize(gate_stream_));
     staging_.reset();
     planar_codec_.reset();
     if (workspace_) static_cast<void>(hipFree(workspace_));
+    if (secondary_workspace_) static_cast<void>(hipFree(secondary_workspace_));
     if (encoded_io_) static_cast<void>(hipFree(encoded_io_));
     if (device_start_) static_cast<void>(hipEventDestroy(device_start_));
     if (device_end_) static_cast<void>(hipEventDestroy(device_end_));
+    for (unsigned bank = 0; bank < 2; ++bank) {
+      if (gate_inputs_ready_[bank]) static_cast<void>(hipEventDestroy(gate_inputs_ready_[bank]));
+      if (gate_done_[bank]) static_cast<void>(hipEventDestroy(gate_done_[bank]));
+    }
+    if (gate_stream_) static_cast<void>(hipStreamDestroy(gate_stream_));
     if (stream_) static_cast<void>(hipStreamDestroy(stream_));
     workspace_ = nullptr;
+    secondary_workspace_ = nullptr;
+    gate_stream_ = nullptr;
     encoded_io_ = nullptr;
     stream_ = nullptr;
     if (device_selected_) {
@@ -984,13 +1084,22 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t ws_bytes_ = 0;
   bool device_selected_ = false;
   hipStream_t stream_ = nullptr;
+  hipStream_t gate_stream_ = nullptr;
+  hipEvent_t gate_inputs_ready_[2]{};
+  hipEvent_t gate_done_[2]{};
+  bool gate_wait_pending_[2]{};
+  bool gate_submission_active_ = false;
+  bool pipeline_enabled_ = false;
+  unsigned workspace_bank_ = 0;
   void* workspace_ = nullptr;
+  void* secondary_workspace_ = nullptr;
   void* encoded_io_ = nullptr;
   std::uint64_t encoded_capacity_ = 0;
   std::unique_ptr<backend::hip::PlanarCodec> planar_codec_;
   std::string planar_codec_name_;
   std::size_t batch_width_ = 0;
   std::uint64_t encode_batch_first_rank_ = 0;
+  unsigned encode_batch_bank_ = 0;
   std::size_t encode_batch_next_ = 0;
   std::vector<backend::hip::ConstComplexView> encode_batch_inputs_;
   std::vector<backend::hip::NativeDecodeItem> native_reload_items_;

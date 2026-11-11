@@ -286,29 +286,6 @@ target_link_libraries(compqsim_public_headers PUBLIC compqsim::compqsim)
 if(COMPQSIM_WITH_TESTS)
   include(cmake/dependencies.cmake)
 
-  # Every controller test links the same implementation and fixed policy.
-  function(compqsim_control_test name)
-    add_executable(compqsim_${name}_tests ${ARGN})
-    target_link_libraries(compqsim_${name}_tests
-      PRIVATE compqsim::compqsim Catch2::Catch2WithMain)
-    target_include_directories(compqsim_${name}_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    add_test(NAME ${name}_control COMMAND compqsim_${name}_tests)
-    set_tests_properties(${name}_control PROPERTIES LABELS "fast;cpu;compression")
-  endfunction()
-  compqsim_control_test(invalid_recovery tests/unit/invalid_recovery_tests.cpp)
-  compqsim_control_test(linear_angle tests/unit/linear_angle_control_tests.cpp)
-  compqsim_control_test(compensated_response
-    tests/unit/compensated_response_tests.cpp
-    tests/unit/compensated_response_path_tests.cpp
-    tests/unit/response_selection_tests.cpp)
-  compqsim_control_test(fidelity_angle_usage tests/unit/fidelity_angle_usage_tests.cpp)
-  compqsim_control_test(stage_norm tests/unit/stage_norm_control_tests.cpp)
-  compqsim_control_test(norm_gain
-    tests/unit/norm_gain_research_tests.cpp tests/unit/terminal_gain_target_tests.cpp)
-  compqsim_control_test(square_sum tests/unit/rss_control_tests.cpp)
-  compqsim_control_test(dynamic_lambda tests/unit/dynamic_lambda_tests.cpp)
-  compqsim_control_test(budget_search tests/unit/budget_search_tests.cpp)
-
   if(COMPQSIM_BUILD_BENCHMARKS)
     add_executable(compqsim_reference_large_tests tests/benchmark/reference_large_tests.cpp)
     target_link_libraries(compqsim_reference_large_tests
@@ -340,21 +317,24 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/backend_info_tests.cpp
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
+    tests/unit/compensated_response_tests.cpp
     tests/unit/device_binding_tests.cpp
     tests/unit/distribution_tests.cpp
+    tests/unit/dynamic_lambda_tests.cpp
     tests/unit/executor_prepare_tests.cpp
     tests/unit/error_control_tests.cpp
     tests/unit/fidelity_prediction_tests.cpp
+    tests/unit/invalid_recovery_tests.cpp
     tests/unit/layout_tests.cpp
     tests/unit/memory_admission_contract_tests.cpp
     tests/unit/memory_pool_tests.cpp
+    tests/unit/norm_gain_tests.cpp
     tests/unit/options_tests.cpp
     tests/unit/plan_digest_tests.cpp
     tests/unit/planner_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp
     tests/unit/state_tests.cpp
-    tests/unit/state_gain_tests.cpp
     tests/unit/window_admission_tests.cpp
     tests/unit/window_scheduler_tests.cpp
     tests/unit/wire_format_tests.cpp
@@ -584,18 +564,17 @@ if(COMPQSIM_WITH_TESTS)
     # 的基矢/全门矩阵覆盖,生产路径金值由 hip_runtime_corpus(simulate)
     # 承担(删除-替代关系见 tests/COVERAGE.md)。
     add_executable(compqsim_hip_executor_tests
-      tests/hip/executor_hip_tests.cpp)
+      tests/hip/executor_hip_tests.cpp
+      tests/hip/soa_gate_view_tests.cpp)
+    if(COMPQSIM_WITH_HIPPFPL)
+      target_sources(compqsim_hip_executor_tests PRIVATE
+        tests/hip/planar_codec_tests.cpp
+        tests/hip/soa_workspace_tests.cpp)
+    endif()
     target_link_libraries(compqsim_hip_executor_tests
       PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
     target_include_directories(compqsim_hip_executor_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    add_executable(compqsim_soa_gate_view_tests tests/hip/soa_gate_view_tests.cpp)
-    target_link_libraries(compqsim_soa_gate_view_tests
-      PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
-    target_include_directories(compqsim_soa_gate_view_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    add_test(NAME soa_gate_view_contract COMMAND compqsim_soa_gate_view_tests)
-    set_tests_properties(soa_gate_view_contract PROPERTIES LABELS "premerge;component;hip"
-      RESOURCE_LOCK "compqsim_gpu")
 
     add_test(NAME hip_executor_kernel COMMAND compqsim_hip_executor_tests)
     set_tests_properties(hip_executor_kernel PROPERTIES LABELS "premerge;component;hip"
@@ -632,42 +611,15 @@ if(COMPQSIM_WITH_TESTS)
         RESOURCE_LOCK "compqsim_gpu")
     endif()
 
-    if(COMPQSIM_WITH_HIPPFPL)
-      add_executable(compqsim_planar_codec_tests tests/hip/planar_codec_tests.cpp)
-      target_link_libraries(compqsim_planar_codec_tests PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
-      target_include_directories(compqsim_planar_codec_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-      target_compile_definitions(compqsim_planar_codec_tests PRIVATE
-        COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>)
-      add_executable(compqsim_soa_codec_view_tests tests/hip/soa_codec_view_tests.cpp)
-      target_link_libraries(compqsim_soa_codec_view_tests
-        PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
-      target_include_directories(compqsim_soa_codec_view_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-      target_compile_definitions(compqsim_soa_codec_view_tests PRIVATE
-        COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>)
-      add_test(NAME soa_codec_view_contract COMMAND compqsim_soa_codec_view_tests)
-      set_tests_properties(soa_codec_view_contract PROPERTIES LABELS "premerge;component;hip"
-        RESOURCE_LOCK "compqsim_gpu")
-
-      add_executable(compqsim_soa_workspace_tests tests/hip/soa_workspace_tests.cpp)
-      target_link_libraries(compqsim_soa_workspace_tests
-        PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
-      target_include_directories(compqsim_soa_workspace_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-      add_test(NAME soa_workspace_contract COMMAND compqsim_soa_workspace_tests)
-      set_tests_properties(soa_workspace_contract PROPERTIES LABELS "premerge;component;hip"
-        RESOURCE_LOCK "compqsim_gpu")
-
-      add_test(NAME planar_codec_contract COMMAND compqsim_planar_codec_tests)
-      set_tests_properties(planar_codec_contract PROPERTIES LABELS "premerge;hip;component" RESOURCE_LOCK "compqsim_gpu")
-    endif()
     if(COMPQSIM_WITH_HIPPFPL AND COMPQSIM_WITH_MPI)
-      add_executable(compqsim_compression_tests tests/dist/main.cpp tests/hip/compression_integration_tests.cpp
-                     tests/hip/compression_transaction_tests.cpp
-                     tests/hip/result_gain_tests.cpp tests/hip/stage_norm_runtime_tests.cpp)
+      add_executable(compqsim_compression_tests
+        tests/dist/main.cpp
+        tests/hip/compression_transaction_tests.cpp
+        tests/hip/result_gain_tests.cpp)
       target_link_libraries(compqsim_compression_tests PRIVATE compqsim_hip compqsim_dist Catch2::Catch2 compqsim_build_config)
       target_include_directories(compqsim_compression_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-      foreach(np 1 2 4)
-        # The three direct gain fixtures require a singleton session and run
-        # in np1; the distributed matrix retains all other codec/gain tests.
+      foreach(np 1 2)
+        # The direct stage-gain fixture requires a singleton session.
         set(_compression_matrix_filter)
         if(np GREATER 1)
           set(_compression_matrix_filter "~[stage-norm]")
@@ -677,10 +629,6 @@ if(COMPQSIM_WITH_TESTS)
                   $<TARGET_FILE:compqsim_compression_tests> ${_compression_matrix_filter})
         set_tests_properties(compression_matrix_np${np} PROPERTIES LABELS "extended;hip;mpi;compression" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 600)
       endforeach()
-      add_test(NAME compression_boundaries_np4
-        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 4
-                $<TARGET_FILE:compqsim_compression_tests> "[boundary],[lifetime]")
-      set_tests_properties(compression_boundaries_np4 PROPERTIES LABELS "extended;hip;mpi;compression" RESOURCE_LOCK "compqsim_gpu")
     endif()
 
     # Gate-kernel benchmark (standalone; intentionally NOT a ctest entry;

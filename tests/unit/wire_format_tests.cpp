@@ -106,64 +106,6 @@ TEST_CASE("envelope sizes follow the four-profile storage layouts", "[wire]") {
   CHECK(comm::envelope_header_size(meta) == 47);
 }
 
-
-
-
-
-TEST_CASE("v2 messages preserve the four-profile payload representations", "[wire][fidelity-aos]") {
-  std::vector<cf::CompressedBlock> blocks;
-  blocks.push_back(raw_block(0, std::byte{0x32}, 64));
-  cf::CompressedBlock zero;
-  zero.id = 1; zero.meta.codec = "zero"; zero.meta.amplitude_count = 4096;
-  zero.meta.params = cf::ZeroParams{};
-  blocks.push_back(std::move(zero));
-  blocks.push_back(planar_block(2, 1e-6, 2048));
-  blocks.push_back(interleaved_block(3));
-  const auto bytes = comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
-  CHECK(bytes.size() == 13 + (21 + 64) + 21 + (47 + 2048) + (29 + 84));
-  const auto decoded = comm::decode_message(bytes.data(), bytes.size());
-  REQUIRE(decoded.size() == 4);
-  for (std::size_t i = 0; i < decoded.size(); ++i) {
-    CAPTURE(i);
-    CHECK(decoded[i].id == i);
-    CHECK(decoded[i].meta.codec == blocks[i].meta.codec);
-    CHECK(decoded[i].meta.layout == blocks[i].meta.layout);
-    CHECK(decoded[i].meta.payload_len == blocks[i].meta.payload_len);
-    if (decoded[i].meta.payload_len)
-      CHECK(std::memcmp(mem::block_payload_read(decoded[i]), mem::block_payload_read(blocks[i]),
-                        decoded[i].meta.payload_len) == 0);
-  }
-  REQUIRE(std::holds_alternative<cf::ZeroParams>(decoded[1].meta.params));
-  REQUIRE(std::holds_alternative<cf::PlanarParams>(decoded[2].meta.params));
-  REQUIRE(std::holds_alternative<cf::InterleavedParams>(decoded[3].meta.params));
-  CHECK(std::get<cf::InterleavedParams>(decoded[3].meta.params).error_bound == double(1e-6f));
-  const auto packed = comm::pack_blocks(ptrs_of(blocks), {2, 4096});
-  std::size_t block_count = 0, serialized_bytes = 0;
-  for (const auto& message : packed) {
-    block_count += comm::decode_message(message.data(), message.size()).size();
-    serialized_bytes += message.size() - 13;
-  }
-  CHECK(block_count == 4);
-  CHECK(serialized_bytes == bytes.size() - 13);
-}
-
-TEST_CASE("host ingress accepts original native packets and rejects retired versions",
-          "[wire][fidelity-aos]") {
-  auto block = interleaved_block(1);
-  const auto ordinary = comm::encode_message(MessageType::kBlockSingle, {&block});
-  constexpr std::size_t offset = 13 + 29;
-  CHECK(comm::decode_message(ordinary.data(), ordinary.size()).size() == 1);
-  // Original FP32 padding was not initialized by the encoder. It is not a grid.
-  auto padding = ordinary;
-  put_le(padding.data() + offset + 12, 0xdeadbeefU, 4);
-  CHECK(comm::decode_message(padding.data(), padding.size()).size() == 1);
-  for (const auto version : {0x31475150U, 0x32475150U, 1U}) {
-    auto retired = ordinary;
-    put_le(retired.data() + offset + 4, version, 4);
-    CHECK_THROWS_AS(comm::decode_message(retired.data(), retired.size()), std::invalid_argument);
-  }
-}
-
 TEST_CASE("interleaved PFPL metadata rejects incompatible bounds layouts and geometry",
           "[wire][fidelity-aos]") {
   auto block = interleaved_block(1);
@@ -187,34 +129,34 @@ TEST_CASE("interleaved PFPL metadata rejects incompatible bounds layouts and geo
   CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
 }
 
-TEST_CASE("host ingress validates 2N scalar PFPL headers and bounded chunk directories",
-          "[wire][fidelity-aos]") {
-  {
-    const char* codec = "pfpl_raw";
-    CAPTURE(codec);
-    auto block = interleaved_block(1);
-    const auto good = comm::encode_message(MessageType::kBlockSingle, {&block});
-    REQUIRE(comm::decode_message(good.data(), good.size()).size() == 1);
-    constexpr std::size_t offset = 13 + 29;
+TEST_CASE("native host ingress checks versions, extents and chunk directories", "[wire][native]") {
+  auto block = interleaved_block(1);
+  const auto good = comm::encode_message(MessageType::kBlockSingle, {&block});
+  constexpr std::size_t offset = 13 + 29;
+  REQUIRE(comm::decode_message(good.data(), good.size()).size() == 1);
+  auto padding = good;
+  put_le(padding.data() + offset + 12, 0xdeadbeefU, 4); // Legacy padding is not a grid.
+  CHECK(comm::decode_message(padding.data(), padding.size()).size() == 1);
+  for (const auto version : {0x31475150U, 0x32475150U, 0x31445450U, 0x32445450U, 1U}) {
     auto bad = good;
-    // A valid planar-sized native header must not pass as an AoS stream.
-    put_le(bad.data() + offset, 16384, 8);
+    put_le(bad.data() + offset + 4, version, 4);
     CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
-    const std::vector<std::size_t> positions{4, 8, 16, 18};
-    for (const auto position : positions) {
-      CAPTURE(position);
-      bad = good;
-      bad[offset + position] ^= std::byte{0x40};
-      CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
-    }
-    bad = good; bad.pop_back();
-    CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::runtime_error);
-    const auto* payload = mem::block_payload_read(block);
-    CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, payload, block.meta.payload_len - 1),
-                    std::invalid_argument);
-    CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, nullptr, block.meta.payload_len),
-                    std::invalid_argument);
   }
+  for (const std::size_t position : {1u, 8u, 16u, 18u}) {
+    auto bad = good;
+    bad[offset + position] ^= std::byte{0x40};
+    CAPTURE(position);
+    CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
+  }
+  auto planar_sized = good;
+  put_le(planar_sized.data() + offset, 16384, 8); // A plane extent is not a 2N AoS extent.
+  CHECK_THROWS_AS(comm::decode_message(planar_sized.data(), planar_sized.size()), std::invalid_argument);
+  auto truncated = good; truncated.pop_back();
+  CHECK_THROWS_AS(comm::decode_message(truncated.data(), truncated.size()), std::runtime_error);
+  CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, mem::block_payload_read(block),
+                                                 block.meta.payload_len - 1), std::invalid_argument);
+  CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, nullptr, block.meta.payload_len),
+                  std::invalid_argument);
 }
 
 TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]") {
@@ -238,12 +180,18 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   blocks.push_back(planar_block(7, 1e-6, 48));
   blocks.push_back(raw_block(0xFFFFFFFFFFFFFFFFULL, std::byte{0xB}, 16));
 
+  cf::CompressedBlock zero;
+  zero.id = 8; zero.meta.codec = cf::kCodecZero; zero.meta.amplitude_count = 4096;
+  zero.meta.params = cf::ZeroParams{};
+  blocks.push_back(std::move(zero));
+  blocks.push_back(interleaved_block(9));
+
   const std::vector<std::byte> bytes =
       comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
   REQUIRE(!bytes.empty());
   std::vector<cf::CompressedBlock> decoded = comm::decode_message(bytes.data(), bytes.size());
 
-  REQUIRE(decoded.size() == 3);
+  REQUIRE(decoded.size() == 5);
   CHECK(decoded[0].id == 0);
   CHECK(decoded[0].meta.codec == "raw");
   CHECK(decoded[0].meta.payload_len == 64);
@@ -260,6 +208,13 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   CHECK(mem::block_payload_read(decoded[2])[decoded[2].meta.payload_len - 1] ==
         std::byte{0xB});
 
+  CHECK(decoded[3].meta.codec == cf::kCodecZero);
+  CHECK(std::holds_alternative<cf::ZeroParams>(decoded[3].meta.params));
+  CHECK(decoded[4].meta.layout == cf::PayloadLayout::kAoS);
+  REQUIRE(std::holds_alternative<cf::InterleavedParams>(decoded[4].meta.params));
+  CHECK(std::get<cf::InterleavedParams>(decoded[4].meta.params).error_bound == double(1e-6f));
+  CHECK(std::memcmp(mem::block_payload_read(decoded[4]), mem::block_payload_read(blocks[4]), 84) == 0);
+  CHECK(bytes.size() == 13 + 21 + 64 + 47 + 48 + 21 + 16 + 21 + 29 + 84);
   // 空集合:不产生消息。
   CHECK(comm::encode_message(MessageType::kBlockBatch, {}).empty());
 }
@@ -418,36 +373,6 @@ TEST_CASE("wire rejects incompatible scalar layout and plane lengths in every bu
   CHECK_THROWS_AS(comm::encode_message(MessageType::kBlockBatch, {&planar}),
                   std::invalid_argument);
 }
-
-
-
-TEST_CASE("host ingress rejects retired experimental PFPL packet versions", "[wire][format]") {
-  cf::BlockMeta meta;
-  meta.codec = "pfpl_raw";
-  meta.amplitude_count = 4096;
-  meta.params = cf::InterleavedParams{double(1e-6f)};
-  meta.payload_len = 116;
-  std::vector<std::byte> payload(meta.payload_len);
-  const float bound = 1e-6f;
-  std::uint32_t bound_bits;
-  std::memcpy(&bound_bits, &bound, sizeof(bound_bits));
-  put_le(payload.data(), 32768, 4);
-  put_le(payload.data() + 8, bound_bits, 4);
-  std::uint64_t delta_bits;
-  const double delta = double(bound);
-  std::memcpy(&delta_bits, &delta, sizeof(delta_bits));
-  put_le(payload.data() + 16, delta_bits, 8);
-  put_le(payload.data() + 48, 32, 2);
-  put_le(payload.data() + 50, 32, 2);
-  // Both were complete, valid experimental envelopes in the archived decoder.
-  // Current source must refuse them rather than decoding with ordinary ABS.
-  for (const auto version : {0x31445450U, 0x32445450U}) {
-    put_le(payload.data() + 4, version, 4);
-    CHECK_THROWS_AS(cf::validate_host_block_payload(meta, payload.data(), payload.size()),
-                    std::invalid_argument);
-  }
-}
-
 
 TEST_CASE("XOR and Pcodec native AoS envelopes retain backend identity and extents", "[wire][native]") {
   auto xor_block = interleaved_block(41);

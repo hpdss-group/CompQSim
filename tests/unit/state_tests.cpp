@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -110,7 +111,13 @@ TEST_CASE("storage set survives state move and dies with it", "[state]") {
     CompressedState state(layout);
     set_id = state.storage_set();
     state.publish(mem::make_block(0, raw_meta(2, 16), std::byte{1}, 16));
+    state.set_reconstruction_gain(1.25f);
+    CHECK_THROWS_AS(state.set_reconstruction_gain(0.0f), std::invalid_argument);
+    CHECK_THROWS_AS(state.set_reconstruction_gain(std::numeric_limits<float>::quiet_NaN()),
+                    std::invalid_argument);
     CompressedState moved = std::move(state);
+    CHECK(moved.reconstruction_gain() == 1.25f);
+    CHECK(moved.state_metadata_bytes() == 4);
     CHECK(moved.storage_set() == set_id);
     CHECK(moved.held_count() == 1);
   }  // moved 析构 → 集合销毁

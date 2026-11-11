@@ -105,8 +105,10 @@ for budget in nan inf .001x -.001 1 1e-20; do
 done
 expect_status "reject negative block size" 2 "$cli" --qasm "$bell" --simulate --block-qubits -1
 
-for codec in pfpl_raw pfpl_xor pcodec; do
-for profile in triangle-aos triangle-soa rss-aos rss-soa; do
+# CLI smoke covers every selector; codec numerics belong to device integration tests.
+for choice in triangle-aos:pfpl_raw triangle-soa:pfpl_xor rss-aos:pcodec rss-soa:pfpl_raw; do
+  profile="${choice%:*}"
+  codec="${choice#*:}"
   if [[ "$mode" == "cpu-only" ]]; then
     expect_status "valid $profile parsed without runtime" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --codec "$codec" --abs-budget .001
     expect_in "valid $profile reaches runtime guard" "requires HIP and MPI support" "$last_err"
@@ -116,7 +118,6 @@ for profile in triangle-aos triangle-soa rss-aos rss-soa; do
     expect_in "$profile selected" "profile=$profile" "$last_out"
     expect_in "$profile compression statistics" "compression:" "$last_out"
   fi
-done
 done
 if [[ "$mode" == "cpu-only" ]]; then
   expect_status "zero budget parsed" 2 "$cli" --qasm "$bell" --simulate --abs-budget 0

@@ -2,16 +2,24 @@
 // normalization hidden inside an H evaluator. These tests use the public
 // result queries and the existing internal result factory.
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <utility>
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "compqsim/circuit_builder.hpp"
+#include "planner/planner.hpp"
+#include "runtime/group_operation.hpp"
+#include "runtime/runtime.hpp"
+#include "hip/support/group_harness.hpp"
+#include "support/reference_sim.hpp"
 #include "communication/mpi_session.hpp"
 #include "compqsim/execution_session.hpp"
 #include "compqsim/options.hpp"
@@ -46,17 +54,11 @@ std::vector<StateAmplitude> artificial_values(const StateLayout& layout, bool na
   return values;
 }
 
-SimulationResult retained_result(const StateLayout& layout,
-                                 const std::vector<StateAmplitude>& values,
-                                 float gain, double phase, bool native) {
+CompressedState mixed_state(const StateLayout& layout,
+                            const std::vector<StateAmplitude>& values, const Options& options) {
   const auto session = execution_session_info();
   CompressedState state(layout, session.rank, session.size);
-  Options options;
-  options.device_id = session.local_rank;
-  options.codec = native ? "pfpl_raw" : "raw";
-  if (native) {
-    options.fidelity_layout = FidelityLayout::kInterleaved;
-  }
+  const bool native = options.codec != "raw";
   REQUIRE_NOTHROW(options.validate());
   std::unique_ptr<ExecutionContext> encoder;
   for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
@@ -79,7 +81,8 @@ SimulationResult retained_result(const StateLayout& layout,
       // native reconstruction, while retaining a real PFPLraw packet.
       const auto encoded = encoder->encode_block(0, layout.block_qubits);
       REQUIRE(encoded.meta.codec == "pfpl_raw");
-      REQUIRE(encoded.meta.layout == compression::PayloadLayout::kAoS);
+      REQUIRE(encoded.meta.layout == (options.fidelity_layout == FidelityLayout::kInterleaved
+          ? compression::PayloadLayout::kAoS : compression::PayloadLayout::kPlanar));
       compression::CompressedBlock block;
       block.id = id;
       block.meta = encoded.meta;
@@ -92,10 +95,20 @@ SimulationResult retained_result(const StateLayout& layout,
       state.publish(memory::make_block(id, meta, source, meta.payload_len));
     }
   }
+  return state;
+}
+
+SimulationResult retained_result(const StateLayout& layout,
+                                 const std::vector<StateAmplitude>& values,
+                                 float gain, double phase, bool native) {
+  const auto session = execution_session_info();
+  Options options;
+  options.device_id = session.local_rank;
+  options.codec = native ? "pfpl_raw" : "raw";
+  auto state = mixed_state(layout, values, options);
   state.set_reconstruction_gain(gain);
-  auto distribution = StageDistribution::initial(layout, session.size);
-  return make_simulation_result(std::move(state), std::move(distribution), phase,
-                                RunStats{}, options, communication::allocate_run_id());
+  return make_simulation_result(std::move(state), StageDistribution::initial(layout, session.size),
+      phase, RunStats{}, options, communication::allocate_run_id());
 }
 
 void check_queries(SimulationResult& result, const std::vector<StateAmplitude>& source,
@@ -151,6 +164,47 @@ void check_storage(const SimulationResult& result, float gain, bool native) {
   CHECK(storage.serialized_state_bytes == storage.payload_bytes + 4 * 21 +
         8 * storage.interleaved_blocks + storage.state_metadata_bytes);
 }
+std::vector<StateAmplitude> raw_state_values(const CompressedState& state) {
+  const auto& layout = state.layout();
+  std::vector<StateAmplitude> values(std::size_t{1} << layout.num_qubits);
+  for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+    const auto& block = state.read_held(id);
+    REQUIRE(block.meta.codec == compression::kCodecRaw);
+    std::memcpy(values.data() + id * layout.block_amplitudes(),
+                state.host_materialize(id), layout.block_bytes());
+  }
+  return values;
+}
+
+CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout,
+                                   const Options& options, ExecutionContext& context,
+                                   const CompressedState& source) {
+  CompressedState destination(layout, 0, 1);
+  const StagePreparation prep = prepare_stage(stage, layout.block_qubits);
+  BlockGroupIterator it(layout, stage.inner);
+  context.set_valid_range(it.blocks_per_group() * layout.block_amplitudes());
+  context.configure_trial(0.0, true, layout.num_blocks());
+  for (std::uint64_t group = 0; group < it.group_count(); ++group) {
+    GroupOperation submitted(stage, prep, it, group, options, context,
+        test::group_inputs(source, it, group), {}, source.reconstruction_gain());
+    // The gain must survive moving a submitted operation before gate launch.
+    GroupOperation op(std::move(submitted));
+    while (!op.advance()) {}
+    for (auto& block : op.take_outputs()) destination.publish(std::move(block));
+  }
+  return destination;
+}
+
+void apply_oracle_stage(std::vector<C>& expected, const Circuit& circuit,
+                        const Stage& stage, float gain) {
+  for (auto& value : expected) {
+    // Independent double product, explicitly rounded once to FP32. The gates
+    // below are permutations/signs, so no gate-rounding tolerance is needed.
+    value = C(float(value.real() * double(gain)), float(value.imag() * double(gain)));
+  }
+  for (std::size_t i = stage.first_op; i < stage.last_op; ++i)
+    test::ref_detail::apply_reference_gate(expected, circuit.ops[i]);
+}
 }  // namespace
 
 TEST_CASE("retained FP32 gain changes all Raw and Zero result observables", "[result-gain][raw]") {
@@ -175,5 +229,41 @@ TEST_CASE("retained FP32 gain covers mixed native Raw and Zero blocks", "[result
     auto result = retained_result(layout, source, gain, -.21, true);
     check_storage(result, gain, true);
     check_queries(result, source, gain, -.21);
+  }
+}
+
+TEST_CASE("stage norm gain reaches every decoded codec before gates and survives replay",
+          "[hip][compression][stage-norm]") {
+  REQUIRE(execution_session_info().size == 1);
+  Options options;
+  options.device_id = 0;
+  options.codec = "pfpl_raw";
+  const auto layout_kind = GENERATE(FidelityLayout::kInterleaved, FidelityLayout::kPlanar);
+  options.fidelity_layout = layout_kind;
+  options.block_qubits = 11;
+  options.group_qubits = 12;
+  const auto circuit = CircuitBuilder(13).x(0).cnot(0, 11).cnot(1, 12).z(11).build();
+  const auto planned = plan(circuit, options);
+  REQUIRE(planned.stages.size() >= 2);
+  auto context = create_execution_context(options, planned);
+  const auto initial = artificial_values(planned.layout, true);
+  auto state = mixed_state(planned.layout, initial, options);
+  state.set_reconstruction_gain(1.234567f);
+  std::vector<C> expected(initial.begin(), initial.end());
+  for (std::size_t s = 0; s < planned.stages.size(); ++s) {
+    const auto gain = state.reconstruction_gain();
+    auto first = execute_test_stage(planned.stages[s], planned.layout, options, *context, state);
+    // Replay reads the same encoded source and reapplies gain exactly once;
+    // neither the first candidate nor the source may be scaled in place.
+    auto replay = execute_test_stage(planned.stages[s], planned.layout, options, *context, state);
+    CHECK(raw_state_values(first) == raw_state_values(replay));
+    CHECK(state.reconstruction_gain() == gain);
+    CHECK(first.reconstruction_gain() == 1.0f);
+    apply_oracle_stage(expected, circuit, planned.stages[s], gain);
+    const auto actual = raw_state_values(first);
+    REQUIRE(actual.size() == expected.size());
+    for (std::size_t i = 0; i < actual.size(); ++i) CHECK(C(actual[i]) == expected[i]);
+    state = std::move(first);
+    if (s + 1 < planned.stages.size()) state.set_reconstruction_gain(.8765432f);
   }
 }

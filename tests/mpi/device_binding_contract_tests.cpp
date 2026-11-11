@@ -51,32 +51,19 @@ TEST_CASE("device conflicts reject every rank before context creation",
   options.group_qubits = 2;
   const auto circuit = compqsim::CircuitBuilder(3).h(0).build();
 
-  // A,A,B: the third rank has no local conflict, but must receive the same
-  // configuration-error decision before any rank enters the next collective.
-  duplicate_devices = true;
-  bool rejected = false;
-  try {
-    (void)compqsim::simulate(circuit, options);
-  } catch (const compqsim::UniformConfigError& e) {
-    rejected = std::string(e.what()).find("device uniqueness violated") !=
-               std::string::npos;
+  // A,A,B must reject even the nonconflicting third rank; the same session
+  // with unique IDs must then reach the factory without creating a GPU context.
+  for (bool duplicate : {true, false}) {
+    duplicate_devices = duplicate;
+    const std::string expected = duplicate ? "device uniqueness violated" : kContextReached;
+    bool coordinated = false;
+    try {
+      (void)compqsim::simulate(circuit, options);
+    } catch (const compqsim::UniformConfigError& e) {
+      coordinated = std::string(e.what()).find(expected) != std::string::npos;
+    }
+    CHECK(compqsim::communication::allreduce_and(coordinated));
+    CHECK(context_requests == (duplicate ? 0 : 1));
+    compqsim::communication::session_barrier();
   }
-  CHECK(rejected);
-  CHECK(context_requests == 0);
-  CHECK(compqsim::communication::allreduce_and(rejected));
-  compqsim::communication::session_barrier();
-
-  // Reuse the session with unique IDs. Binding and planning must now reach
-  // the factory sentinel; no GPU context is created in this CPU-only test.
-  duplicate_devices = false;
-  bool passed_binding = false;
-  try {
-    (void)compqsim::simulate(circuit, options);
-  } catch (const compqsim::UniformConfigError& e) {
-    passed_binding = std::string(e.what()).find(kContextReached) != std::string::npos;
-  }
-  CHECK(passed_binding);
-  CHECK(context_requests == 1);
-  CHECK(compqsim::communication::allreduce_and(passed_binding));
-  compqsim::communication::session_barrier();
 }

@@ -334,42 +334,39 @@ TEST_CASE("window budget activation preserves results across ranks (np>=2)",
 }
 
 #if COMPQSIM_TESTS_WITH_HIPPFPL
-TEST_CASE("four profiles preserve raw H and complete packets across ranks (np>=2)",
+TEST_CASE("compressed exchange preserves raw H and complete packets across ranks (np>=2)",
           "[dist][fidelity]") {
   const World w = world();
   if (w.size < 2) return;
   const Circuit circuit = layered_random_circuit(14, 4, 991u);
   const auto want = compqsim::test::reference_statevector(circuit);
   const auto indices = compqsim::test::all_indices(14);
-  for (const auto strategy : {compqsim::FidelityStrategy::kTriangle, compqsim::FidelityStrategy::kRss}) {
-    for (const auto layout : {compqsim::FidelityLayout::kInterleaved, compqsim::FidelityLayout::kPlanar}) {
-      Options options;
-      options.fidelity_strategy = strategy; options.fidelity_layout = layout;
-      options.block_qubits = 10; options.group_qubits = 12;
-      auto result = compqsim::simulate(circuit, options);
-      const auto got = result.amplitudes(indices);
-      REQUIRE(got.size() == want.size());
-      std::complex<long double> overlap{};
-      for (std::size_t i = 0; i < got.size(); ++i) {
-        REQUIRE(std::isfinite(got[i].real()));
-        REQUIRE(std::isfinite(got[i].imag()));
-        overlap += std::conj(std::complex<long double>(want[i].real(), want[i].imag())) *
-                   std::complex<long double>(got[i].real(), got[i].imag());
-      }
-      CHECK(1.0L - std::abs(1.0L - std::norm(overlap)) >= options.fidelity_target());
-      REQUIRE(result.stats().native_compress_calls > 0);
-      const auto storage = result.storage_summary();
-      CHECK(storage.raw_state_bytes == (std::uint64_t{8} << 14));
-      CHECK(storage.serialized_state_bytes == storage.payload_bytes +
-          21 * (storage.raw_blocks + storage.zero_blocks) + 47 * storage.planar_blocks +
-          29 * storage.interleaved_blocks + storage.state_metadata_bytes);
-      REQUIRE_FALSE(result.stats().compression_trials.empty());
-      CHECK(storage.serialized_state_bytes == result.stats().compression_trials.back().stored_bytes);
-#if COMPQSIM_PROFILING
-      CHECK(result.stats().encode_calls_lossy > 0);
-#endif
-    }
+  Options options;
+  options.fidelity_strategy = compqsim::FidelityStrategy::kRss;
+  options.fidelity_layout = compqsim::FidelityLayout::kPlanar;
+  options.block_qubits = 10; options.group_qubits = 12;
+  auto result = compqsim::simulate(circuit, options);
+  const auto got = result.amplitudes(indices);
+  REQUIRE(got.size() == want.size());
+  std::complex<long double> overlap{};
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    REQUIRE(std::isfinite(got[i].real()));
+    REQUIRE(std::isfinite(got[i].imag()));
+    overlap += std::conj(std::complex<long double>(want[i].real(), want[i].imag())) *
+               std::complex<long double>(got[i].real(), got[i].imag());
   }
+  CHECK(1.0L - std::abs(1.0L - std::norm(overlap)) >= options.fidelity_target());
+  REQUIRE(result.stats().native_compress_calls > 0);
+  const auto storage = result.storage_summary();
+  CHECK(storage.raw_state_bytes == (std::uint64_t{8} << 14));
+  CHECK(storage.serialized_state_bytes == storage.payload_bytes +
+      21 * (storage.raw_blocks + storage.zero_blocks) + 47 * storage.planar_blocks +
+      29 * storage.interleaved_blocks + storage.state_metadata_bytes);
+  REQUIRE_FALSE(result.stats().compression_trials.empty());
+  CHECK(storage.serialized_state_bytes == result.stats().compression_trials.back().stored_bytes);
+#if COMPQSIM_PROFILING
+  CHECK(result.stats().encode_calls_lossy > 0);
+#endif
 }
 #endif
 

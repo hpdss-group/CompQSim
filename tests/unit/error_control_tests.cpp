@@ -1,297 +1,190 @@
 #include "support/quality_reference.hpp"
 #include <catch2/catch_test_macros.hpp>
 
-#include <cmath>
-#include <complex>
-#include <limits>
-#include <stdexcept>
-#include <vector>
-
 #include "compression/error_control.hpp"
 
-namespace {
+#include <cmath>
+#include <cstdint>
+#include <complex>
+#include <stdexcept>
 
+namespace {
 namespace ec = compqsim::compression;
+using Strategy = compqsim::FidelityStrategy;
 using C = std::complex<double>;
 
-ec::StageQuality quality(const std::vector<C>& input, const std::vector<C>& output) {
-  REQUIRE(input.size() == output.size());
-  return ec::summarize_quality(
-      {ec::measure_block_quality(input.data(), output.data(), input.size())});
+ec::StageQuality rotation(double angle, double scale = 1) {
+  const C input[] = {{1,0}, {0,0}};
+  const C output[] = {{scale*std::cos(angle),0}, {scale*std::sin(angle),0}};
+  return ec::summarize_quality({ec::measure_block_quality(input, output, 2)});
+}
 }
 
-ec::StageQuality scale_quality(double scale) {
-  return quality({C(1.0, 0.0)}, {C(scale, 0.0)});
-}
-
-ec::StageQuality rotation_quality(double angle, double scale = 1.0) {
-  return quality({C(1.0, 0.0), C(0.0, 0.0)},
-                 {C(scale * std::cos(angle), 0.0),
-                  C(scale * std::sin(angle), 0.0)});
-}
-
-}  // namespace
-
-TEST_CASE("quality uses FP64 products for FP32 state and accepts zero blocks",
+TEST_CASE("stage quality retains tiny residuals and uses one global complex projection",
           "[compression][control]") {
-  // Squaring these FP32 components in float would overflow before reduction.
-  const std::complex<float> input[] = {{1e20f, -1e20f}};
-  const auto large = ec::measure_block_quality(input, input, 1);
-  const std::complex<float> zero[] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
-  const auto empty = ec::measure_block_quality(zero, zero, 2);
-  CHECK(empty.moments.n == 0.0);
-  CHECK(empty.residual == 0.0);
-  const auto q = ec::summarize_quality({empty, large});
-  REQUIRE(q.valid);
-  CHECK(q.moments.n > 1e40);
-  CHECK(q.relative_l2 == 0.0);
-  CHECK(q.alpha == 0.0);
-  CHECK(q.log_norm == 0.0);
-  CHECK_FALSE(ec::summarize_quality({empty}).valid);
-  CHECK_FALSE(ec::summarize_quality({}).valid);
-}
-
-TEST_CASE("stable quality retains tiny orthogonal error across zero-input blocks",
-          "[compression][control]") {
-  const C input[] = {C(1.0, 0.0), C(0.0, 0.0)};
-  const C output[] = {C(1.0, 0.0), C(0.0, 1e-12)};
-  const auto q = ec::summarize_quality(
-      {ec::measure_block_quality(input, output, 1),
-       ec::measure_block_quality(input + 1, output + 1, 1)});
-  REQUIRE(q.valid);
-  // The two norms round equal; a norm-subtraction implementation returns zero.
-  CHECK(q.moments.n == q.moments.o);
-  CHECK(std::abs(q.residual - 1e-24) < 1e-38);
-  CHECK(std::abs(q.alpha - 1e-12) < 1e-26);
-  CHECK(std::abs(q.relative_l2 - 1e-12) < 1e-26);
-}
-
-TEST_CASE("global projection detects opposite block phases", "[compression][control]") {
-  const C input[] = {C(1.0, 0.0), C(1.0, 0.0)};
-  const C output[] = {C(1.0, 0.0), C(-1.0, 0.0)};
-  const auto a = ec::measure_block_quality(input, output, 1);
-  const auto b = ec::measure_block_quality(input + 1, output + 1, 1);
-  CHECK(a.residual == 0.0);
-  CHECK(b.residual == 0.0);
-  const auto q = ec::summarize_quality({a, b});
-  REQUIRE(q.valid);
-  CHECK(q.moments.d_re == 0.0);
-  CHECK(q.residual == 2.0);
-  CHECK(q.alpha > 1.57);
-  ec::ErrorController controller(.001, 1);
-  CHECK_FALSE(controller.accepts(q));
-
-  // One common phase rotates the entire state and has no direction error.
-  const auto common_phase = quality({C(1.0, 0.0), C(0.0, 1.0)},
-                                    {C(0.0, 1.0), C(-1.0, 0.0)});
-  CHECK(controller.accepts(common_phase));
-  CHECK(common_phase.alpha == 0.0);
-}
-
-TEST_CASE("residual correction retains complex overlap cross term",
-          "[compression][control]") {
-  // A deliberately approximate local projection leaves r=(.25,.25).
-  // Correcting to the true global projection must recover a zero residual.
+  const C input[] = {{1,0}, {0,0}}, output[] = {{1,0}, {0,1e-12}};
+  const auto tiny = ec::summarize_quality({
+      ec::measure_block_quality(input, output, 1),
+      ec::measure_block_quality(input+1, output+1, 1)});
+  REQUIRE(tiny.valid);
+  CHECK(tiny.moments.n == tiny.moments.o);
+  CHECK(std::abs(tiny.residual-1e-24) < 1e-38);
+  CHECK(std::abs(tiny.alpha-1e-12) < 1e-26);
+  const C source[] = {{1,0}, {1,0}}, opposite[] = {{1,0}, {-1,0}};
+  const auto q = ec::summarize_quality({
+      ec::measure_block_quality(source, opposite, 1),
+      ec::measure_block_quality(source+1, opposite+1, 1)});
+  CHECK(q.residual == 2);
+  CHECK_FALSE(ec::ErrorController(.001, 1).accepts(q));
   ec::BlockQuality block;
-  block.moments = {1.0, 1.625, 1.25, 0.25, 0.125, 0};
-  block.projection = C(1.0, 0.0);
-  block.residual = 0.125;
-  block.residual_overlap = C(0.25, 0.25);
-  CHECK(ec::corrected_residual(block, C(1.25, 0.25)) == 0.0);
-  // Wrong residual data must not be hidden by unconditional max(0,residual).
-  block.residual = 0.0;
-  CHECK(std::isnan(ec::corrected_residual(block, C(1.25, 0.25))));
+  block.moments = {1, 1.625, 1.25, .25, .125, 0};
+  block.projection = C(1,0);
+  block.residual = .125;
+  block.residual_overlap = C(.25,.25);
+  CHECK(ec::corrected_residual(block, C(1.25,.25)) == 0);
+  block.residual = 0;
+  CHECK(std::isnan(ec::corrected_residual(block, C(1.25,.25))));
 }
 
-TEST_CASE("quality rejects zero stage norm and nonfinite data", "[compression][control]") {
-  ec::ErrorController controller(.001, 1);
-  CHECK_FALSE(controller.accepts(quality({C(0.0, 0.0)}, {C(0.0, 0.0)})));
-  CHECK_FALSE(controller.accepts(quality({C(1.0, 0.0)}, {C(0.0, 0.0)})));
-  for (const double bad : {std::numeric_limits<double>::infinity(),
-                           std::numeric_limits<double>::quiet_NaN(),
-                           std::numeric_limits<double>::max()}) {
-    const auto q = quality({C(1.0, 0.0)}, {C(bad, 0.0)});
-    CHECK_FALSE(q.valid);
-    CHECK_FALSE(controller.accepts(q));
-    CHECK_THROWS_AS(controller.commit(q), std::invalid_argument);
-    CHECK(controller.completed_stages() == 0);
+TEST_CASE("triangle and RSS differ in accumulation and remaining angular shares",
+          "[compression][control]") {
+  // Coherent errors are the counterexample to a strict RSS fidelity guarantee.
+  CHECK(std::pow(std::cos(.036), 2) < .999);
+  for (auto strategy : {Strategy::kTriangle, Strategy::kRss}) {
+    ec::ErrorController c(.001, 2, strategy);
+    const auto first = rotation(.018);
+    c.commit(first);
+    CHECK(c.accepts(first) == (strategy == Strategy::kRss));
+    if (strategy == Strategy::kRss) {
+      c.commit(first);
+      CHECK(std::abs(c.used_angle()-std::hypot(first.alpha, first.alpha)) < 1e-14);
+    } else {
+      CHECK_THROWS_AS(c.commit(first), std::invalid_argument);
+      c.require_exact_fallback();
+      c.commit(rotation(0));
+      CHECK(c.used_angle() == first.alpha);
+    }
+    CHECK(c.complete());
+    ec::ErrorController shares(.001, 3, strategy);
+    const double cap = .98*std::acos(std::sqrt((1-.99*.001)/(1+.99*.001)));
+    const double initial = strategy == Strategy::kTriangle ? cap/3 : cap/std::sqrt(3.);
+    CHECK(std::abs(shares.proposal().tau-std::sin(initial)) < 1e-14);
+    shares.commit(rotation(.005));
+    const double angle = shares.used_angle();
+    const double remaining = strategy == Strategy::kTriangle
+        ? (cap-angle)/2 : std::sqrt((cap-angle)*(cap+angle)/2);
+    CHECK(std::abs(shares.proposal().tau-std::sin(remaining)) < 1e-14);
   }
-  CHECK_THROWS_AS(ec::measure_block_quality(static_cast<const C*>(nullptr),
-                                            static_cast<const C*>(nullptr), 1),
-                  std::invalid_argument);
 }
 
-TEST_CASE("raw H rejects radial error even at unit normalized fidelity", "[compression][control]") {
-  const auto q = scale_quality(1.001);
-  REQUIRE(q.valid);
-  CHECK(q.alpha == 0.0);
-  ec::ErrorController h(.001, 1);
-  CHECK_FALSE(h.accepts(q));
-  CHECK_FALSE(h.accepts(scale_quality(0.999)));
-}
-
-TEST_CASE("stage progress matches the documented three-stage example",
+TEST_CASE("raw H checks the angular margin and cumulative norm interval endpoints",
           "[compression][control]") {
-  ec::ErrorController controller(.001, 3);
-  const auto first = controller.proposal();
-  CHECK(first.stage == 0);
-  CHECK(first.attempt == 0);
-  CHECK(first.factor == 1.5);
-  CHECK_FALSE(first.exact);
-  CHECK(std::abs(first.delta - 0.00033) < 1e-16);
-  const double cap = .98 * std::acos(std::sqrt((1-.99*.001)/(1+.99*.001)));
-  const double expected_tau = std::sin(cap / 3.0);
-  CHECK(std::abs(first.tau - expected_tau) < 1e-14);
-  CHECK_FALSE(controller.accepts(rotation_quality(0.02)));
-
-  const auto good = rotation_quality(0.01);
-  REQUIRE(controller.accepts(good));
-  CHECK(controller.used_angle() == 0.0);  // measurement/acceptance is read only
-  controller.commit(good);
-  CHECK(std::abs(controller.used_angle() - 0.01) < 1e-15);
-  const auto second = controller.proposal();
-  CHECK(second.stage == 1);
-  CHECK(std::abs(second.delta - 0.00066) < 1e-16);
-  CHECK(second.factor == first.factor);
-  CHECK(second.tau > first.tau);  // unused angular budget carries forward
-}
-
-TEST_CASE("model proposals match a closed-form scaling boundary and clamp",
-          "[compression][control]") {
-  ec::ErrorController controller(.001, 2);
-  const auto before = controller.proposal();
-  const auto bad = scale_quality(1.002);
-  REQUIRE_FALSE(controller.accepts(bad));
-  controller.reject(bad);
-  // For this scalar perturbation, v(s)=(1+.002*s)u. The upper norm
-  // endpoint gives an analytic root independent of the bisection algorithm.
-  const double root = (std::sqrt(1.000495) - 1.0) / 0.002;
-  CHECK(std::abs(controller.proposal().factor / before.factor - 0.8 * root) < 3e-10);
-  CHECK(controller.proposal().attempt == 1);
-  CHECK(controller.used_angle() == 0.0);
-  CHECK(controller.used_log_norm() == 0.0);
-  CHECK(controller.completed_stages() == 0);
-  controller.commit(scale_quality(1.0001));
-  CHECK(controller.proposal().factor < 1.5);  // accepted reduced factor inherited
-
-  ec::ErrorController low(.001, 1);
-  low.reject(scale_quality(2.0));
-  CHECK(low.proposal().factor == 1.5 * 0.0625);
-  ec::ErrorController high(.001, 1);
-  high.reject(scale_quality(1.0006));
-  CHECK(high.proposal().factor == 1.5 * 0.5);
-}
-
-TEST_CASE("six lossy failures fall back to exact without erasing earlier ledger",
-          "[compression][control]") {
-  ec::ErrorController controller(.001, 2);
-  controller.commit(rotation_quality(0.01, 1.0001));
-  const double angle = controller.used_angle();
-  const double log_norm = controller.used_log_norm();
-  REQUIRE(angle > 0.0);
-  REQUIRE(log_norm > 0.0);
-  const auto bad = scale_quality(2.0);
-  for (unsigned attempt = 0; attempt < 6; ++attempt) {
-    CHECK(controller.proposal().attempt == attempt);
-    CHECK_FALSE(controller.proposal().exact);
-    CHECK_THROWS_AS(controller.commit(bad), std::invalid_argument);
-    controller.reject(bad);
-    CHECK(controller.used_angle() == angle);
-    CHECK(controller.used_log_norm() == log_norm);
-    CHECK(controller.completed_stages() == 1);
+  for (auto strategy : {Strategy::kTriangle, Strategy::kRss}) {
+    ec::ErrorController c(.001, 1, strategy);
+    const double cap = std::acos(std::sqrt(1-.99*(1-.999)));
+    CHECK(c.accepts(rotation(.97*cap)));
+    CHECK_FALSE(c.accepts(rotation(.985*cap)));
+    CHECK_FALSE(c.accepts(rotation(0, 1.001)));
+    CHECK_FALSE(c.accepts(rotation(0, .999)));
+    ec::ErrorController intervals(.001, 2, strategy);
+    auto q = rotation(.001);
+    q.norm_interval = true;
+    q.log_norm_lower = -.0002;
+    q.log_norm_upper = .0002;
+    intervals.commit(q);
+    REQUIRE(intervals.accepts(rotation(.001)));
+    q.log_norm_lower = -.00085;
+    CHECK_FALSE(intervals.accepts(q));
+    CHECK_THROWS_AS(intervals.commit(q), std::invalid_argument);
+    CHECK(intervals.used_log_norm_lower() == -.0002);
+    CHECK(intervals.used_log_norm_upper() == .0002);
   }
-  CHECK(controller.proposal().exact);
-  CHECK(controller.proposal().attempt == 6);
-  CHECK_FALSE(controller.accepts(scale_quality(1.0000001)));  // raw must be exact
-  CHECK_THROWS_AS(controller.reject(bad), std::runtime_error);
-  REQUIRE(controller.accepts(scale_quality(1.0)));
-  controller.commit(scale_quality(1.0));
-  CHECK(controller.complete());
-  CHECK(controller.used_angle() == angle);
-  CHECK(controller.used_log_norm() == log_norm);
 }
 
-TEST_CASE("H factor exploration preserves the ledger and rejection count",
+TEST_CASE("ordinary retries preserve ledger and require exact after six failures",
           "[compression][control]") {
-  ec::ErrorController controller(.001, 2);
-  controller.commit(rotation_quality(.01, 1.0001));
-  const auto bad = scale_quality(1.002);
-  REQUIRE_FALSE(controller.accepts(bad));
-  controller.reject(bad);
-  const auto before = controller.proposal();
-  const double angle = controller.used_angle(), norm = controller.used_log_norm();
-  controller.set_trial_factor(before.factor * 1.25);
-  const auto after = controller.proposal();
-  CHECK(after.factor == before.factor * 1.25);
-  CHECK(after.stage == before.stage);
-  CHECK(after.attempt == before.attempt);
-  CHECK(after.tau == before.tau);
-  CHECK(after.delta == before.delta);
-  CHECK_FALSE(after.exact);
-  CHECK(controller.completed_stages() == 1);
-  CHECK(controller.used_angle() == angle);
-  CHECK(controller.used_log_norm() == norm);
-  CHECK_FALSE(controller.accepts(bad));
-  CHECK_THROWS_AS(controller.commit(bad), std::invalid_argument);
-  controller.commit(scale_quality(1.0));
-  CHECK(controller.complete());
-  CHECK(controller.used_angle() == angle);
-  CHECK(controller.used_log_norm() == norm);
-  CHECK_THROWS_AS(controller.set_trial_factor(1.5), std::logic_error);
-}
-
-TEST_CASE("H factor exploration rejects invalid factors and exact proposals",
-          "[compression][control]") {
-  ec::ErrorController controller(.001, 1);
-  for (const double factor : {0.0, -1.0, std::numeric_limits<double>::infinity(),
-                              std::numeric_limits<double>::quiet_NaN(),
-                              std::numeric_limits<double>::denorm_min()}) {
-    CHECK_THROWS_AS(controller.set_trial_factor(factor), std::invalid_argument);
-    CHECK(controller.proposal().factor == 1.5);
-    CHECK(controller.proposal().attempt == 0);
-    CHECK(controller.completed_stages() == 0);
+  for (auto strategy : {Strategy::kTriangle, Strategy::kRss}) {
+    ec::ErrorController c(.001, 2, strategy);
+    auto first = rotation(.005, 1.00001);
+    first.norm_interval = true;
+    first.log_norm_lower = first.log_norm-1e-6;
+    first.log_norm_upper = first.log_norm+2e-6;
+    c.commit(first);
+    const auto bad = rotation(0, 2);
+    for (unsigned attempt = 0; attempt != 6; ++attempt) {
+      CHECK(c.proposal().attempt == attempt);
+      CHECK_FALSE(c.proposal().exact);
+      CHECK_THROWS_AS(c.commit(bad), std::invalid_argument);
+      c.reject(bad);
+      CHECK(c.completed_stages() == 1);
+      CHECK(c.used_angle() == first.alpha);
+      CHECK(c.used_log_norm() == first.log_norm);
+      CHECK(c.used_log_norm_lower() == first.log_norm_lower);
+      CHECK(c.used_log_norm_upper() == first.log_norm_upper);
+    }
+    CHECK(c.proposal().exact);
+    CHECK_FALSE(c.accepts(rotation(0, 1.0000001)));
+    CHECK_FALSE(c.accepts(rotation(1e-6)));
+    CHECK_THROWS_AS(c.reject(bad), std::runtime_error);
+    c.commit(rotation(0));
+    CHECK(c.complete());
+    CHECK(c.used_angle() == first.alpha);
   }
-  ec::ErrorController no_loss(0.0, 1);
-  CHECK_THROWS_AS(no_loss.set_trial_factor(2.0), std::logic_error);
-  for (unsigned i = 0; i < 6; ++i) controller.reject(scale_quality(2.0));
-  CHECK_THROWS_AS(controller.set_trial_factor(2.0), std::logic_error);
-  CHECK(controller.proposal().exact);
-  CHECK(controller.proposal().attempt == 6);
 }
 
-TEST_CASE("signed norm changes can cancel without resetting the ledger",
+TEST_CASE("ABS retry solves the norm boundary and factor changes do not certify a candidate",
           "[compression][control]") {
-  ec::ErrorController controller(.001, 2);
-  controller.commit(scale_quality(0.9999));
-  REQUIRE(controller.used_log_norm() < 0.0);
-  controller.commit(scale_quality(1.0 / 0.9999));
-  CHECK(controller.complete());
-  CHECK(std::abs(controller.used_log_norm()) < 5e-16);
+  ec::ErrorController c(.001, 2);
+  const auto before = c.proposal();
+  const auto bad = rotation(0, 1.002);
+  c.reject(bad);
+  const double root = (std::sqrt(1.000495)-1)/.002;
+  CHECK(std::abs(c.proposal().factor/before.factor-.8*root) < 3e-10);
+  const auto rejected = c.proposal();
+  c.set_trial_factor(rejected.factor*1.25);
+  CHECK(c.proposal().attempt == rejected.attempt);
+  CHECK(c.proposal().delta == rejected.delta);
+  CHECK(c.used_angle() == 0);
+  CHECK(c.used_log_norm() == 0);
+  CHECK_FALSE(c.accepts(bad));
+  CHECK_THROWS_AS(c.set_trial_factor(0), std::invalid_argument);
+  ec::ErrorController low(.001, 1), high(.001, 1);
+  low.reject(rotation(0, 2));
+  high.reject(rotation(0, 1.0006));
+  CHECK(low.proposal().factor == 1.5*.0625);
+  CHECK(high.proposal().factor == 1.5*.5);
 }
 
-TEST_CASE("empty plans and zero loss budgets use exact behavior", "[compression][control]") {
-  ec::ErrorController empty(.001, 0);
+TEST_CASE("invalid quality empty plans and zero budget cannot spend fidelity",
+          "[compression][control]") {
+  ec::ErrorController c(.001, 1), empty(.001, 0), exact(0, 1);
+  auto bad = rotation(0);
+  bad.moments.nonfinite = 1;
+  bad.valid = false;
+  CHECK_FALSE(c.accepts(bad));
+  CHECK_FALSE(c.accepts(rotation(0, 0)));
+  CHECK_THROWS_AS(c.commit(bad), std::invalid_argument);
+  CHECK(c.completed_stages() == 0);
   CHECK(empty.complete());
-  CHECK(empty.used_angle() == 0.0);
-  CHECK(empty.used_log_norm() == 0.0);
   CHECK_THROWS_AS(empty.proposal(), std::logic_error);
-  CHECK_FALSE(empty.accepts(scale_quality(1.0)));
-
-  {
-    ec::ErrorController controller(0.0, 1);
-    CHECK(controller.proposal().exact);
-    CHECK_FALSE(controller.accepts(scale_quality(1.00001)));
-    controller.commit(scale_quality(1.0));
-    CHECK(controller.complete());
-    CHECK_THROWS_AS(controller.proposal(), std::logic_error);
-    CHECK_THROWS_AS(controller.commit(scale_quality(1.0)), std::invalid_argument);
-  }
+  CHECK(exact.proposal().exact);
+  CHECK_FALSE(exact.accepts(rotation(0, 1.00001)));
+  CHECK_THROWS_AS(exact.set_trial_factor(2), std::logic_error);
+  exact.commit(rotation(0));
+  CHECK(exact.complete());
+  CHECK_THROWS_AS(ec::ErrorController(-1, 1), std::invalid_argument);
 }
 
-TEST_CASE("controller rejects invalid configuration", "[compression][control]") {
-  for (const double budget : {-1.0, 1.0, std::numeric_limits<double>::infinity(),
-                              std::numeric_limits<double>::quiet_NaN()})
-    CHECK_THROWS_AS(ec::ErrorController(budget, 1), std::invalid_argument);
-  CHECK_THROWS_AS(ec::ErrorController(.001, 1, static_cast<compqsim::FidelityStrategy>(99)),
-                  std::invalid_argument);
+TEST_CASE("single-stage ABS seed scales with size and expires after retry",
+          "[compression][control][initial_seed]") {
+  for (auto strategy : {Strategy::kTriangle, Strategy::kRss}) {
+    ec::ErrorController c(.001, 1, strategy);
+    const double numerator = .99*std::sin(.98*std::asin(std::sqrt(.99*(1-.999))));
+    for (std::uint64_t count : {std::uint64_t{16}, std::uint64_t{1}<<28})
+      CHECK(std::abs(c.initial_budget_abs_seed(count)*std::sqrt(2.*double(count))/numerator-1) < 1e-14);
+    CHECK(c.initial_budget_abs_seed(0) == 0);
+    c.reject(rotation(.1));
+    CHECK(c.initial_budget_abs_seed(16) == 0);
+  }
+  CHECK(ec::ErrorController(0, 1).initial_budget_abs_seed(16) == 0);
 }

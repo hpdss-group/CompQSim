@@ -175,8 +175,16 @@ std::vector<std::byte> encode_message(
     throw_wire("message block count " + std::to_string(blocks.size()) +
                " exceeds u16 count field");
   }
+  // Reserve the serialized length once: geometric growth (or a fixed per-block
+  // allowance for Zero packets) can exceed the sender's admission estimate.
+  std::uint64_t total = kMessageHeaderSize;
+  for (const auto* block : blocks)
+    total += envelope_header_size(block->meta) + std::uint64_t(block->meta.payload_len);
+  if (total > 0x7FFFFFFF) {
+    throw_wire("message size " + std::to_string(total) + " exceeds MPI count limit");
+  }
   std::vector<std::byte> out;
-  out.reserve(kMessageHeaderSize + blocks.size() * (kEnvelopePrefixSize + 64));
+  out.reserve(static_cast<std::size_t>(total));
   put_u32(out, kWireMagic);
   put_u16(out, kWireVersion);
   out.push_back(static_cast<std::byte>(type));
@@ -188,10 +196,6 @@ std::vector<std::byte> encode_message(
   }
   const std::uint32_t payload_len =
       static_cast<std::uint32_t>(out.size() - kMessageHeaderSize);
-  const std::uint64_t total = out.size();
-  if (total > 0x7FFFFFFF) {
-    throw_wire("message size " + std::to_string(total) + " exceeds MPI count limit");
-  }
   for (int i = 0; i < 4; ++i) {
     out[payload_len_pos + i] =
         static_cast<std::byte>((payload_len >> (8 * i)) & 0xFF);

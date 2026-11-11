@@ -15,7 +15,7 @@ using compqsim::Options;
 TEST_CASE("options defaults are valid", "[options]") {
   Options options;
   CHECK(options.device_id == -1);
-  CHECK(options.codec == "pfpl_raw");
+  CHECK(options.codec == "pcodec");
   CHECK(options.fidelity_strategy == compqsim::FidelityStrategy::kTriangle);
   CHECK(options.fidelity_layout == compqsim::FidelityLayout::kInterleaved);
   CHECK(options.fidelity_error_budget == .001);

@@ -3,15 +3,22 @@
 ## 当前版
 
 compqsim_circuit_bench 只运行 triangle-aos、triangle-soa、rss-aos、rss-soa。
-四者均可选 --codec pfpl_raw、pfpl_xor 或 pcodec；默认 triangle-aos 与 pfpl_raw。Raw/Zero 仅为内部精确存储、回退与参考基础。
-corpus_bench.py 当前只组织四 profile 的默认 pfpl_raw 队列，不是三后端十二组合的通用运行／汇总入口。
+四者均可选 --codec pfpl_raw、pfpl_xor 或 pcodec；默认 triangle-aos 与 pcodec。Raw/Zero 仅为内部精确存储、回退与参考基础。
+corpus_bench.py 当前只组织 20q 四类电路、四 profile 的固定 pcodec 队列，仅汇总末态，不是 28q 或三后端十二组合的通用入口。
+队列显式传入并核验 pcodec；续跑身份记录有效 COMPQSIM_S3_PIPELINE（未设置等价于1）。续跑时改变开关或沿用旧 Raw 身份会报错，须使用独立结果目录。汇总仍可读取纯旧 Raw 目录（缺少 codec 字段按旧协议识别），但拒绝 Raw/Pcodec 混表。
 原来的其他算法、mode、固定 ABS、裸 RMS、proposal、predictor、独立 H 参数入口均报退役错误。
 
 ## 单实例
 
-    mpirun -np 1 build/dtk-hip-release/compqsim_circuit_bench \
+    source /opt/dtk-26.04/env.sh
+    cmake --preset hip-release -DCOMPQSIM_BUILD_BENCHMARKS=ON \
+      -DCMAKE_HIP_COMPILER=/opt/dtk-26.04/llvm/bin/clang++ \
+      -DCMAKE_HIP_ARCHITECTURES=gfx936 -DCOMPQSIM_WITH_MPI=ON \
+      -DCOMPQSIM_HIPPFPL_SOURCE_DIR=/workspace/hipPFPL-dev-compqsim
+    cmake --build --preset hip-release --target compqsim_circuit_bench compqsim_reference_export -j8
+    mpirun -np 1 build/hip-release/compqsim_circuit_bench \
       --qasm circuit.qasm --meta circuit.meta \
-      --codec pfpl_raw --fidelity-profile rss-soa --abs-budget .001 \
+      --codec pcodec --fidelity-profile rss-soa --abs-budget .001 \
       --verify ref-h --state-file reference.f64 --state-format binary-fp64 \
       --warmup 1 --repeats 2 --out results.jsonl
 

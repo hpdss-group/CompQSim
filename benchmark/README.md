@@ -24,7 +24,7 @@ ADR）。电路输入不入库，由顶层 `corpus/`（本地生成）或显式�
   超时杀进程组、run_manifest 运行清单）+ `summarize.py`（CSV/Markdown
   汇总，缺失值留空）；作业清单在 `benchmark/circuit/configs/`
   （smoke / standard / capacity / profile 四档）。
-- 当前四配置语料和汇总由 benchmark/circuit/scripts/corpus_bench.py 驱动。
+- 当前 20q 四配置、固定 pcodec、仅末态的专用队列由 benchmark/circuit/scripts/corpus_bench.py 驱动。
 - 对照与计时协议、验证分层、JSONL schema、profiling 导出：见
   `circuit/README.md`。
 - 结论口径：任何一个性能数字可追溯到同一份冻结电路、明确精度状态、

@@ -627,7 +627,7 @@ if(COMPQSIM_WITH_TESTS)
         add_test(NAME compression_matrix_np${np}
           COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh ${np}
                   $<TARGET_FILE:compqsim_compression_tests> ${_compression_matrix_filter})
-        set_tests_properties(compression_matrix_np${np} PROPERTIES LABELS "extended;hip;mpi;compression" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 600)
+        set_tests_properties(compression_matrix_np${np} PROPERTIES LABELS "premerge;hip;mpi;compression" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 600)
       endforeach()
     endif()
 

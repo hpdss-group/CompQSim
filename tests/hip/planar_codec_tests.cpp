@@ -95,7 +95,7 @@ TEST_CASE("unsafe native candidates fall back exactly and bad headers are reject
   test::HipContext context;
   constexpr std::size_t n = 4096;
   CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
-  PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS);
+  PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS, "pfpl_raw");
   auto roundtrip = [&](const std::vector<C>& values, double bound, std::size_t calls) {
     source.upload(values, context.stream()); decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
     const auto encoded = codec.encode(source.input(), bound);

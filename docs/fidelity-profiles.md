@@ -1,6 +1,6 @@
 # Four fidelity profiles and three native codecs
 
-One implementation exposes exactly four controller/layout profiles. Each accepts --codec pfpl_raw, pfpl_xor, or pcodec; the default is pfpl_raw. This gives twelve explicit combinations without adding controller mechanisms.
+One implementation exposes exactly four controller/layout profiles. Each accepts --codec pfpl_raw, pfpl_xor, or pcodec; the default is pcodec. This gives twelve explicit combinations without adding controller mechanisms.
 
 | Profile | Angular ledger | Scalar layout | Final-stage behavior |
 | --- | --- | --- | --- |

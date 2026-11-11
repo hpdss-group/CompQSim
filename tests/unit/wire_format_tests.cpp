@@ -219,6 +219,36 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   CHECK(comm::encode_message(MessageType::kBlockBatch, {}).empty());
 }
 
+TEST_CASE("message capacity fits sender admission for Zero and mixed-length packets",
+          "[wire][budget]") {
+  std::vector<cf::CompressedBlock> blocks;
+  SECTION("eight Zero blocks do not reserve unused parameter bytes") {
+    for (std::uint64_t id = 0; id < 8; ++id) {
+      cf::CompressedBlock block;
+      block.id = id;
+      block.meta.codec = cf::kCodecZero;
+      block.meta.amplitude_count = 4096;
+      block.meta.params = cf::ZeroParams{};
+      blocks.push_back(std::move(block));
+    }
+  }
+  SECTION("a short native block does not double a nearly full Raw packet") {
+    blocks.push_back(raw_block(0, std::byte{1}, 32768));
+    blocks.push_back(raw_block(1, std::byte{2}, 32768));
+    blocks.push_back(interleaved_block(2));
+  }
+  std::uint64_t admission = 0, serialized = comm::kMessageHeaderSize;
+  for (const auto& block : blocks) {
+    admission += comm::kMessageHeaderSize + comm::kEnvelopePrefixSize
+               + cf::kPlanarParamsBytes + block.meta.payload_len;
+    serialized += comm::envelope_header_size(block.meta) + block.meta.payload_len;
+  }
+  const auto bytes = comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
+  CHECK(bytes.size() == serialized);
+  CHECK(bytes.capacity() <= admission);
+  CHECK(comm::decode_message(bytes.data(), bytes.size()).size() == blocks.size());
+}
+
 TEST_CASE("malformed messages are rejected", "[wire]") {
   std::vector<cf::CompressedBlock> blocks;
   blocks.push_back(raw_block(3, std::byte{1}, 32));

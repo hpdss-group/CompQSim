@@ -7,7 +7,7 @@ A compression-centric quantum circuit simulator（以压缩态为中心的量子
 ## 快速开始
 
 环境要求与依赖获取（DTK 26.04 / OpenMPI ≥ 5 / CMake ≥ 3.25 / 固定 hipPFPL）见[开发指南](docs/development.md)。
-当前版支持 triangle-aos、triangle-soa、rss-aos、rss-soa，压缩器可选 pfpl_raw、pfpl_xor、pcodec。默认 triangle-aos、pfpl_raw 和 0.001 的 H 预算。
+当前版支持 triangle-aos、triangle-soa、rss-aos、rss-soa，压缩器可选 pfpl_raw、pfpl_xor、pcodec。默认 triangle-aos、pcodec 和 0.001 的 H 预算。
 
 ```bash
 scripts/run_tests.sh fast     # 档位入口:fast/premerge/extended

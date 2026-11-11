@@ -159,6 +159,7 @@ TEST_CASE("four profile storage summaries preserve packet envelopes gain and zer
   for (const auto strategy : {compqsim::FidelityStrategy::kTriangle, compqsim::FidelityStrategy::kRss}) {
     for (const auto layout : {compqsim::FidelityLayout::kInterleaved, compqsim::FidelityLayout::kPlanar}) {
       Options options;
+      options.codec = "pfpl_raw";  // Freeze the packet/zero-plane fixture independently of the default.
       options.fidelity_strategy = strategy; options.fidelity_layout = layout;
       options.block_qubits = 12; options.group_qubits = 12;
       auto result = compqsim::simulate(circuit, options);

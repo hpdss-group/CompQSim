@@ -57,15 +57,15 @@ class PlanarCodec {
  public:
   // A native codec context bound to a device, block size and selected profile layout.
   PlanarCodec(std::size_t amplitude_count, hipStream_t stream, WorkspaceLayout workspace_layout,
-              const std::string& codec = "pfpl_raw", std::size_t batch_width = 0);
+              const std::string& codec = "pcodec", std::size_t batch_width = 0);
   ~PlanarCodec();
   PlanarCodec(const PlanarCodec&) = delete;
   PlanarCodec& operator=(const PlanarCodec&) = delete;
 
   static std::uint64_t estimate_device_bytes(std::size_t amplitude_count, WorkspaceLayout workspace_layout,
-                                              const std::string& codec = "pfpl_raw", std::size_t batch_width = 0);
+                                              const std::string& codec = "pcodec", std::size_t batch_width = 0);
   static std::uint64_t estimate_host_bytes(std::size_t amplitude_count, WorkspaceLayout workspace_layout,
-                                          const std::string& codec = "pfpl_raw", std::size_t batch_width = 0);
+                                          const std::string& codec = "pcodec", std::size_t batch_width = 0);
   std::uint64_t workspace_bytes() const noexcept;
   std::uint64_t host_workspace_bytes() const noexcept;
   // Immutable input; unsafe quantization, ABS rejection or packet growth uses exact Raw.

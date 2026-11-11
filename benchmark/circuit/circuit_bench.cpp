@@ -49,7 +49,6 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <memory>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -368,7 +367,7 @@ struct Args {
   compqsim::FidelityLayout fidelity_layout = compqsim::FidelityLayout::kInterleaved;
   compqsim::FidelityStrategy fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
   std::string fidelity_profile = "triangle-aos";
-  std::string codec = "pfpl_raw";
+  std::string codec = compqsim::Options{}.codec;
   double abs_budget = kDefaultAbsBudget;
   std::size_t block_qubits = 0;
   std::size_t group_qubits = 0;
@@ -415,7 +414,7 @@ void print_usage() {
       "Usage: compqsim_circuit_bench --qasm <file> [options]\n\n"
       "  --fidelity-profile <p> triangle-aos|triangle-soa|rss-aos|rss-soa\n"
       "                         default triangle-aos\n"
-      "  --codec <name>        pfpl_raw|pfpl_xor|pcodec (default pfpl_raw)\n"
+      "  --codec <name>        pfpl_raw|pfpl_xor|pcodec (default pcodec)\n"
       "  --abs-budget <e>       shared ABS/H budget, 0<=e<1; H=1-e (default .001)\n"
       "  --meta <file>          frozen circuit metadata\n"
       "  --block-qubits <b>     persistent block width (0 = production default)\n"
@@ -1746,7 +1745,6 @@ int main(int argc, char** argv) {
     std::vector<RunDiag> run_diags;
     compqsim::RunStats last_stats;
     bool have_stats = false;
-    std::unique_ptr<compqsim::SimulationResult> last_result;
     VerifyResult verify_result;
     QueryTimings query_timings;
     bool accuracy_ok = true;
@@ -1810,9 +1808,8 @@ int main(int argc, char** argv) {
         last_stats = native_stats;
         verify_result = verification;
         have_stats = true;
-        last_result = std::make_unique<compqsim::SimulationResult>(std::move(result));
       }
-      // 非最后一轮:此处析构 result(在下一轮计时区间之外)。
+      // 每轮 result 在循环尾析构，位于 simulate 计时区间之外。
       if (rank == 0) {
         std::fprintf(stderr, "[circuit_bench] run %u/%u%s wall=%.1fms%s\n", r + 1, total_runs,
                      r < args.warmup ? " (warmup)" : "", wall, collected ? "" : " [stats off]");
@@ -1914,8 +1911,6 @@ int main(int argc, char** argv) {
                    verify_result.fidelity >= 0.0 ? fmt_g(verify_result.fidelity).c_str() : "-");
     }
 
-    // 结果与旧载荷在会话关闭前析构(free 在计时区间之外)。
-    last_result.reset();
     compqsim::finalize_execution_session();
     return accuracy_ok ? 0 : 3;
   }

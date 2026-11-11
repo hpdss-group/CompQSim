@@ -8,7 +8,7 @@
 //   - block_qubits:持久分块位宽 b;0 ⇒ min(n, 16)。
 //   - group_qubits:工作集总位宽上限(= b + 额外高位数);0 ⇒ min(n, 22)。
 //     工作集字节 = 8 * 2^group_qubits。
-//   - codec:pfpl_raw / pfpl_xor / pcodec，默认 pfpl_raw；四种策略/布局
+//   - codec:pfpl_raw / pfpl_xor / pcodec，默认 pcodec；四种策略/布局
 //     共用同一控制流程。"raw" 只供内部精确存储、回退与参考计算使用。
 //   - fidelity_strategy / fidelity_layout:triangle 或 RSS，AoS 或 SoA，
 //     恰好四种组合；默认 triangle/AoS。
@@ -41,7 +41,7 @@ struct Options {
   int device_id = -1;
   std::size_t block_qubits = 0;
   std::size_t group_qubits = 0;
-  std::string codec = "pfpl_raw";
+  std::string codec = "pcodec";
   double fidelity_error_budget = .001;
   FidelityLayout fidelity_layout = FidelityLayout::kInterleaved;
   FidelityStrategy fidelity_strategy = FidelityStrategy::kTriangle;

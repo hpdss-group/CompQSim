@@ -2,10 +2,12 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import corpus_bench as bench
@@ -53,10 +55,42 @@ class CorpusProtocolTests(unittest.TestCase):
                               dict(case='a', family='BV', schema='compqsim.corpus-point/2',
                                    config_id='triangle-aos', status='runtime_error', samples=[]))
             bench.summarize(argparse.Namespace(results=directory), [job])
-            group = next(g for g in json.loads((Path(directory)/'summary.json').read_text())['groups']
-                         if g['config_id'] == 'triangle-aos')
+            summary = json.loads((Path(directory)/'summary.json').read_text())
+            self.assertEqual(summary['codec'], 'pfpl_raw')  # Legacy records remain readable.
+            group = next(g for g in summary['groups'] if g['config_id'] == 'triangle-aos')
             self.assertEqual(group['measured'], 0)
             self.assertEqual(group['all_measured'], {})
+            bench.atomic_json(Path(directory)/'records/a.rss-soa.json',
+                              dict(case='a', family='BV', schema='compqsim.corpus-point/2',
+                                   config_id='rss-soa', codec='pcodec', status='runtime_error', samples=[]))
+            with self.assertRaisesRegex(ValueError, 'mixed corpus codecs'):
+                bench.summarize(argparse.Namespace(results=directory), [job])
+
+    def test_resume_pins_codec_and_effective_pipeline(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ), \
+                patch.object(bench, 'git_identity', return_value={}):
+            fixture = Path(directory)/'identity'
+            fixture.write_bytes(b'fixed test identity')
+            args = argparse.Namespace(results=directory, selection=fixture, runner=fixture,
+                                      reference_exporter=fixture, warmup=1, repeats=2,
+                                      abs_budget=.001, mpirun='/mpirun', mpirun_arg=[])
+            os.environ.pop('COMPQSIM_S3_PIPELINE', None)
+            saved = bench.freeze_manifest(args, {'dataset_id': 'test'}, [])
+            self.assertEqual(saved['identity']['codec'], 'pcodec')
+            self.assertEqual(saved['identity']['s3_pipeline'], '1')
+            command = bench.benchmark_command({'case':'a', 'absolute_qasm':'/qasm'},
+                                               {'id':'rss-soa'}, args, '/ref', '/out', '/meta')
+            self.assertEqual(command[command.index('--codec') + 1], 'pcodec')
+            os.environ['COMPQSIM_S3_PIPELINE'] = '1'
+            self.assertEqual(bench.freeze_manifest(args, {}, []), saved)
+            os.environ['COMPQSIM_S3_PIPELINE'] = '0'
+            with self.assertRaisesRegex(ValueError, 'run identity differs'):
+                bench.freeze_manifest(args, {}, [])
+            os.environ['COMPQSIM_S3_PIPELINE'] = '1'
+            saved['identity']['codec'] = 'pfpl_raw'
+            bench.atomic_json(Path(directory)/'run_manifest.json', saved)
+            with self.assertRaisesRegex(ValueError, 'run identity differs'):
+                bench.freeze_manifest(args, {}, [])
 
 
 if __name__ == '__main__':

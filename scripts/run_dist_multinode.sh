@@ -3,6 +3,7 @@
 # 同一 NFS 导出,二进制同路径;非共享存储环境的部署属独立运维步骤,
 # 不在本仓库脚本内)。用法:
 #   scripts/run_dist_multinode.sh [hostfile] [release-build] [debug-build]
+# 缺省 build/hip-release 与 build/hip-debug；仍可显式传入旧版构建目录。
 # hostfile 条目形如 "10.18.133.80 slots=8"(IP + slots,不含端口);缺省
 # hostfile 与 SSH 端点均取自 scripts/cluster.env 唯一真实源(端口经
 # COMPQSIM_MPI_SSH_AGENT 传给 PRRTE)。
@@ -18,8 +19,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$root/scripts/env.sh" || { echo "run_dist_multinode: 无法 source scripts/env.sh(唯一真实源)" >&2; exit 2; }
 hostfile="${1:-${COMPQSIM_HOSTFILE:-}}"
 [[ -n "$hostfile" ]] || { echo "usage: run_dist_multinode.sh [hostfile] [release-build] [debug-build](缺省 hostfile 取 cluster.env 的 COMPQSIM_HOSTFILE)" >&2; exit 2; }
-rel_build="${2:-$root/build/dtk-hip-release}"
-debug_build="${3:-$root/build/dtk-hip-debug}"
+rel_build="${2:-$root/build/hip-release}"
+debug_build="${3:-$root/build/hip-debug}"
 ssh_agent="${COMPQSIM_MPI_SSH_AGENT:-ssh -p ${COMPQSIM_SSH_PORT:-} ${COMPQSIM_SSH_OPTS:-}}"
 # 端点缺失守卫(变量化,与 run_mpi.sh 同口径):未显式给 agent 且无端口
 # 即视为缺失 —— 组合出 "ssh -p  -o ..." 之类悬空参数的字符串不在此判定。

@@ -80,6 +80,7 @@ def classify(rc: int, stderr_text: str, runner_record: dict | None,
 
 ROOT = Path(__file__).resolve().parents[3]
 PROFILES = ("triangle-aos", "triangle-soa", "rss-aos", "rss-soa")
+CODEC = "pcodec"
 GOOD_STATUSES = {"success", "accuracy_failed"}
 
 
@@ -267,7 +268,7 @@ def benchmark_command(job, config, args, reference, output, meta):
         command.append("--allow-run-as-root")
     command.extend(args.mpirun_arg)
     command += [str(Path(args.runner).resolve()), "--qasm", job["absolute_qasm"],
-                "--meta", str(meta), "--fidelity-profile", config["id"],
+                "--meta", str(meta), "--fidelity-profile", config["id"], "--codec", CODEC,
                 "--abs-budget", repr(args.abs_budget), "--warmup", str(args.warmup),
                 "--repeats", str(args.repeats), "--verify", "ref-h",
                 "--state-format", "binary-fp64", "--state-file", str(reference),
@@ -285,7 +286,7 @@ def classify_outcome(rc, stderr, runner_record, timed_out):
 
 def validate_config(record, config, args, plan):
     actual = record["config"]
-    expected = {"fidelity_profile": config["id"], "abs_budget": args.abs_budget,
+    expected = {"codec": CODEC, "fidelity_profile": config["id"], "abs_budget": args.abs_budget,
                 "fidelity_target": 1.0 - args.abs_budget,
                 "fidelity_accumulation": "rss_empirical" if config["id"].startswith("rss-") else "triangle",
                 "fidelity_layout": "planar" if config["id"].endswith("-soa") else "interleaved",
@@ -360,14 +361,21 @@ def summarize(args, jobs):
     root = Path(args.results)
     by_case = {j["case"]: j for j in jobs}
     records, sample_rows, detail = [], [], []
+    codecs = set()
     for path in sorted((root / "records").glob("*.json")):
         rec = json.loads(path.read_text())
-        if rec.get("schema") != "compqsim.corpus-point/2" or rec.get("config_id") not in PROFILES:
-            raise ValueError("retired corpus result schema/profile requires its archived summarizer")
+        codec = rec.get("codec", "pfpl_raw")  # The original protocol fixed Raw implicitly.
+        if (rec.get("schema") != "compqsim.corpus-point/2" or rec.get("config_id") not in PROFILES
+                or codec not in ("pfpl_raw", CODEC)):
+            raise ValueError("different corpus schema/profile/codec requires its matching archived summarizer")
+        codecs.add(codec)
+        if len(codecs) != 1:
+            raise ValueError("mixed corpus codecs require separate result directories")
+        rec["codec"] = codec
         if rec["case"] not in by_case:
             raise ValueError("record outside selected corpus")
         records.append(rec)
-        row = {key: rec.get(key) for key in ("case", "family", "config_id",
+        row = {key: rec.get(key) for key in ("case", "family", "config_id", "codec",
                                             "status", "failure_reason", "qasm_sha256", "duration_s")}
         job = by_case[rec["case"]]
         row.update(view=job["view"], parameter_status=job["parameter_status"],
@@ -385,7 +393,7 @@ def summarize(args, jobs):
                        quality_passes=sum(x["quality_eligible"] for x in samples),
                        repeats=len(samples), quality_eligible=all(x["quality_eligible"] for x in samples))
             for sample in samples:
-                sample_rows.append({**{k: row[k] for k in ("case", "family", "config_id")},
+                sample_rows.append({**{k: row[k] for k in ("case", "family", "config_id", "codec")},
                                     **{k: v for k, v in sample.items() if k != "storage"}})
         else:
             row["quality_eligible"] = False
@@ -410,7 +418,7 @@ def summarize(args, jobs):
                        "eligible_only": aggregate(eligible, by_case)}
             summaries.append(summary)
     atomic_json(root / "summary.json", {"schema": "compqsim.corpus-summary/2",
-                "generated_utc": utc(), "expected_points": len(jobs)*len(PROFILES),
+                "generated_utc": utc(), "codec": next(iter(codecs), CODEC), "expected_points": len(jobs)*len(PROFILES),
                 "recorded_points": len(records), "statuses": dict(Counter(r["status"] for r in records)),
                 "groups": summaries})
     for name, rows in (("per-run.csv", sample_rows), ("per-circuit.csv", detail)):
@@ -425,11 +433,15 @@ def summarize(args, jobs):
 
 def freeze_manifest(args, selection, jobs):
     results = Path(args.results)
+    pipeline = os.environ.get("COMPQSIM_S3_PIPELINE", "1")
+    if pipeline not in ("0", "1"):
+        raise ValueError("COMPQSIM_S3_PIPELINE must be 0 or 1")
     identity = {"selection_sha256": sha256_file(args.selection),
                 "runner_sha256": sha256_file(args.runner),
                 "reference_exporter_sha256": sha256_file(args.reference_exporter),
                 "driver_sha256": sha256_file(__file__),
                 "native_planner_defaults": True, "final_state_only": True,
+                "codec": CODEC, "s3_pipeline": pipeline,
                 "warmup": args.warmup, "repeats": args.repeats, "abs_budget": args.abs_budget,
                 "mpirun": str(Path(args.mpirun).resolve()), "mpirun_args": args.mpirun_arg,
                 "env": {k: os.environ.get(k) for k in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
@@ -495,7 +507,7 @@ def run_matrix(args, selection, all_jobs, selected):
                 except (KeyError, TypeError, ValueError) as exc:
                     status, reason = "data_error", str(exc)
             record = {"schema": "compqsim.corpus-point/2", "case": job["case"], "family": job["family"],
-                      "config_id": config["id"], "abs_budget": args.abs_budget,
+                      "config_id": config["id"], "codec": CODEC, "abs_budget": args.abs_budget,
                       "qasm_sha256": job["qasm_sha256"], "reference_sha256": ref_meta["sha256"],
                       "status": status, "failure_reason": reason, "rc": rc, "duration_s": duration,
                       "command": command, "plan": plan, "samples": samples,
@@ -541,7 +553,7 @@ def main():
             parser.error("unknown or excluded --only-case")
     print(json.dumps({"action": args.action, "circuits": len(selected), "points": len(selected)*len(PROFILES),
                       "families": dict(Counter(j["family"] for j in selected)),
-                      "configurations": configurations(), "native_planner_defaults": True}), flush=True)
+                      "configurations": configurations(), "codec": CODEC, "native_planner_defaults": True}), flush=True)
     if args.dry_run:
         print(json.dumps({"cases": [j["case"] for j in selected]}))
         return

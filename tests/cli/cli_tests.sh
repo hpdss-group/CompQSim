@@ -53,7 +53,7 @@ bell="$data/qasm/bell.qasm"
 expect_status "help exits 0" 0 "$cli" --help
 expect_in "help mentions --qasm" "--qasm" "$last_out"
 expect_in "help documents four profiles" "triangle-aos, triangle-soa, rss-aos, rss-soa" "$last_out"
-expect_in "help documents codecs" "Codecs: pfpl_raw, pfpl_xor, pcodec" "$last_out"
+expect_in "help documents codecs and default" "Codecs: pfpl_raw, pfpl_xor, pcodec (default pcodec)" "$last_out"
 expect_in "help documents default budget" "Defaults: triangle-aos, ABS/H budget0.001" "$last_out"
 expect_status "no args prints help" 0 "$cli"
 expect_status "version exits 0" 0 "$cli" --version
@@ -125,6 +125,7 @@ if [[ "$mode" == "cpu-only" ]]; then
 else
   expect_status "default profile simulation" 0 env -u COMPQSIM_TIMING "$cli" --qasm "$bell" --simulate
   expect_in "default profile reported" "profile=triangle-aos" "$last_out"
+  expect_in "default codec reported" "codec=pcodec" "$last_out"
   if [[ "$last_out" != *timing_segments_ms:* ]]; then
     pass=$((pass + 1))
   else

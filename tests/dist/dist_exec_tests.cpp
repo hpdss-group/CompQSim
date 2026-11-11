@@ -342,6 +342,7 @@ TEST_CASE("compressed exchange preserves raw H and complete packets across ranks
   const auto want = compqsim::test::reference_statevector(circuit);
   const auto indices = compqsim::test::all_indices(14);
   Options options;
+  options.codec = "pfpl_raw";  // b10 must exercise native compression, not Pcodec fallback.
   options.fidelity_strategy = compqsim::FidelityStrategy::kRss;
   options.fidelity_layout = compqsim::FidelityLayout::kPlanar;
   options.block_qubits = 10; options.group_qubits = 12;

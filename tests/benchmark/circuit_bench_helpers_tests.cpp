@@ -191,7 +191,7 @@ TEST_CASE("benchmark entry preserves native defaults, profiles and codec identit
   REQUIRE(arguments({"bench", "--qasm", "c.qasm"}, defaults));
   const auto base = compqsim_bench::make_options(defaults);
   CHECK(defaults.fidelity_profile == "triangle-aos");
-  CHECK(base.codec == "pfpl_raw");
+  CHECK(base.codec == "pcodec");
   CHECK(defaults.block_qubits == 0);
   CHECK(defaults.group_qubits == 0);
   CHECK(defaults.aggregate_blocks == 8);

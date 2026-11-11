@@ -356,7 +356,7 @@ std::vector<compression::CompressedBlock> compute_window_groups(
                       state.reconstruction_gain());
       }
       auto& op = prepared ? *prepared : *local;
-      if (prepared && op.gates_prelaunched())
+      if (prepared && op.gates_prelaunched() && std::getenv("COMPQSIM_RUNTIME_TRACE"))
         trace_group("S3_GATE", stage_index, g, me);
       op.start_gates();
       if (gate_before_admit) prepare_window();
@@ -951,7 +951,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         prefetch.ready_group.emplace(stage, prep, it, g, options, context, std::move(blocks),
                                     std::vector<bool>(static_cast<std::size_t>(bpg), true),
                                     state.reconstruction_gain(), bank);
-        if (!all_ready) trace_group("S3_RECEIVE", si, g, me);
+        if (!all_ready && std::getenv("COMPQSIM_RUNTIME_TRACE"))
+          trace_group("S3_RECEIVE", si, g, me);
         return &*prefetch.ready_group;
       };
       auto poll_next = [&] {

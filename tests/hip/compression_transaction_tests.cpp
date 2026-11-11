@@ -373,8 +373,9 @@ void require_sparse_zero_groups(Options options, bool reject = false, bool batch
   const auto session = execution_session_info();
   const unsigned b = batched ? 16 : 12;  // Scalar Pcodec planes require at least 4096 values.
   options.block_qubits = b;
-  options.group_qubits = b + (batched ? 2 : 1);
-  unsigned n = b + 4;
+  // The admitted pipeline requires a full B64 native capacity: 2^(g-b)=64.
+  options.group_qubits = b + (pipeline ? 6 : batched ? 2 : 1);
+  unsigned n = pipeline ? options.group_qubits + 1 : b + 4;
   if (pipeline)
     while ((std::uint64_t{1} << (n - options.group_qubits)) < 2 * std::uint64_t(session.size)) ++n;
   CircuitBuilder builder(n);
@@ -449,10 +450,31 @@ void require_sparse_zero_groups(Options options, bool reject = false, bool batch
     }
     auto result = make_simulation_result(std::move(state), std::move(distribution),
         circuit.global_phase, context.stats(), options, comm::allocate_run_id());
-    const auto expected = test::reference_statevector(circuit);
+    auto reference = circuit;
+    if (pipeline) {
+      // q1..q(b-1) are untouched |0>. Compute the entire active subspace using
+      // the independent CPU interpreter without allocating a 2^n host state.
+      reference.num_qubits = n - b + 1;
+      for (auto& op : reference.ops)
+        for (auto& q : op.qubits) {
+          REQUIRE((q == 0 || q >= b));
+          if (q != 0) q -= b - 1;
+        }
+    }
+    const auto expected = test::reference_statevector(reference);
     std::vector<std::uint64_t> indices(expected.size());
     std::iota(indices.begin(), indices.end(), std::uint64_t{0});
+    if (pipeline)
+      for (auto& index : indices) index = ((index >> 1) << b) | (index & 1);
     const auto actual = result.amplitudes(indices);
+    if (pipeline) {
+      double support_norm2 = 0.0;
+      for (const auto amplitude : actual) support_norm2 += std::norm(amplitude);
+      const auto full_norm = result.norm();
+      // Both measure the actual state. Any amplitude in omitted basis states
+      // increases only the complete streamed norm.
+      CHECK(std::abs(full_norm * full_norm - support_norm2) < 1e-10);
+    }
     REQUIRE(comm::allreduce_and(actual.size() == expected.size()));
     bool finite = true, correct_sign = true;
     double outside_support = 0.0, phase_error = 0.0;

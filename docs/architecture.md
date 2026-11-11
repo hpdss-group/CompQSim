@@ -34,13 +34,15 @@ CompressedState(本地持有集合门面;块表唯一存在于 MemoryManager
    │    输入交换(旧持有者→executor;请求在 begin 内贴出,可与计算重叠)
    │    → GroupOperation(推进式编码:守护→压缩决策→长度→分配→persist;
    │      输出独立于临时编码缓冲,按实际长度驻留设备/Host)
-   │    → executor 本地发布(publish);旧持有者撤销(retract,发送完成后)
-   │    → 下一窗口预取(三分支:提交/暂缓/静止点协调拒绝 —— 安全点)
+   │    → 下一窗口预取;S3 启用时可用第二工作集重叠相邻组
+   │    → [压缩控制]整阶段质量归约,共同提交候选态或保留输入重试
    ▼
 SimulationResult(拥有本 rank 持有集合 + 最终分布描述;查询为文档化
   集体调用,振幅取回 root=当前持有者;[契约]digest 校验;运行统计归约
   缓存,stats() 恒纯本地)
 ```
+
+S3 的启用条件、输入生命周期和上游合并记录见 [S3 流水说明](integration/s3-develop-handoff.md)。
 
 ## 错误模型
 
@@ -65,7 +67,7 @@ simulate() 与查询的失败边界（两构建一致）：
 | `src/communication/` | 通信层（MPI 头唯一所在） | wire_format v2（FP32/布局标记）、BlockExchange 契约、MpiBlockExchange（描述协商→就绪确认→Irecv/Isend/Waitall；R=1 fast path）、LoopbackNetwork（测试回环）、mpi_session |
 | `src/runtime/` | 生命周期与执行组织 | distributed simulate 装配、分片初始化、prepare_stage/submit_gate_template、GroupOperation（推进式组执行）、window_driver（有界窗口 + 一窗口预取）、StageDistribution（紧凑分布描述）、plan_digest、device_binding、window_admission、分布式结果 |
 | `src/backend/` | 数值计算与设备能力 | prepare_gates、ExecutionContext 契约（链接期工厂）、设备计数/物理标识、backend_info |
-| `src/backend/hip/` | HIP 实现 | FP32 apply_gates（11 kernel）、ExecutionContext（预算/staging/计时）、scale_working_set、FP64 质量归约、PlanarCodec（唯一 PFPLRaw ABS 后端与内部 Raw/Zero） |
+| `src/backend/hip/` | HIP 实现 | FP32 apply_gates（11 kernel）、ExecutionContext（预算/staging/计时）、scale_working_set、FP64 质量归约、PlanarCodec（PFPL Raw、PFPL XOR、Pcodec 与内部 Raw/Zero） |
 
 ## 依赖方向
 
@@ -78,7 +80,7 @@ simulate() 与查询的失败边界（两构建一致）：
 ## 关键类型
 
 - `StageOp` = 一原始门一模板：orig_index + select_bits（≤2 Outer 位）+ effects[4]（Skip/Gate/Scale）；"≤2 select / 4 槽"是当前 17 门的内部表示限制，非永久契约。
-- `BlockMeta`（公共）和持久 `CodecParams`（`RawParams` / `ZeroParams` / `PlanarParams` / `InterleavedParams`）随块保存，包含 v2、FP32、布局及平面长度/误差界，解码仅凭块自身元数据；线格式经 codec u8 注册表显式序列化。当前只接受 raw=0、pfpl_raw=3、zero=6；历史算法与实验包由归档旧程序读取。
+- `BlockMeta`（公共）和持久 `CodecParams`（`RawParams` / `ZeroParams` / `PlanarParams` / `InterleavedParams`）随块保存，包含 v2、FP32、布局及平面长度/误差界，解码仅凭块自身元数据；线格式经 codec u8 注册表显式序列化。当前编码号为 raw=0、pfpl_raw=3、pfpl_xor=4、pcodec=5、zero=6；历史算法与实验包由归档旧程序读取。
 - `RunStats` 分两种采集口径：codec 原生调用/保留平面/ABS 拒绝、编解码与验收计时、逐轮 eb，以及四配置的 `compression_trials` 在所有构建中记录；试验记录区分候选接受/拒绝、序列化字节和压缩证书，拒绝尝试的工作量不被隐去。有损作业尾部对 codec 计数求和、计时取 rank 最大值，阶段事务另有质量归约和共同决策；这些不受 profiling 开关控制。
 - 扩展 profiling 才采集执行计数、传输字节、池占用/峰值和墙钟/Host/设备时间，并在 simulate 集合区另打包为 3 次归约。`performance_collected` 标记这部分的可用性，关闭时不能把零值当测量结果，也不能据此认定恒采集的 codec/事务统计无效。压缩器包含同步与嵌套计时，各局部耗时不可简单相加。
 - **预算口径**：`device_memory_budget_mb` = 会话内该设备总占用上界（工作集+scratch+持久池+预约+查询设备资源;0=占用+max(0,空闲−安全余量),增量判定;空闲保留只有与租出同一选槽规则兼容的槽才可满足需求——设备层受限 best-fit,可复用容量 ∈ [需求, 2×需求] 的空闲槽、超出转物理分配;不兼容空闲在准入时先回收）;自动预算的空闲读数按 1s 窗口缓存,窗口内以池自身物理净增校正,外部登记变化即失效重采样。设备物理申请的 OOM(容量类)走恢复:刷新实际状态→回收该设备空闲→重新准入→最多重试一次,仍失败降级 Host;普通错误原样上抛。`host_memory_budget_mb` = 本 rank Host 层占用(持久+池保留+staging+查询缓存,超限先回收空闲);`window_host_budget_mb` = 单窗口瞬态(发送/接收/输出暂存)。执行与查询经同一账本。

@@ -54,8 +54,7 @@ median/IQR/min/max。查询与独立参考态验证均在 simulate 计时之外�
 --verify none 只计时；正式速度结论必须有同二进制、同电路的独立 H 验收。
 --verify ref-h 使用完整参考态，保留原始范数与重叠，唯一判据是 H>=1-budget。
 --verify ref 同时报告归一 F、相位对齐 L2 与范数；analytic:ghz / analytic:w 使用解析参考。
-ref/analytic 的可选 --fidelity-min、--norm-tol 只影响离线诊断，不进入压缩控制器；
-ref-h 不使用这两个阈值。light 不测 H，已从本 runner 移除。
+ref/analytic 会检查 H 目标。--fidelity-min 和 --norm-tol 也可使独立验收失败（退出码 3），这两个阈值不进入压缩控制器。ref-h 仅检查 H 目标。
 
 binary-fp64 是无头小端实虚双精度数据；单 rank 可流式读取 <=32q，
 超过24q须使用该格式和单 rank。文本参考 <=24q。参考 SHA 与电路 SHA 保留在结果中。

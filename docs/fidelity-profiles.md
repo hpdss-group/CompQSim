@@ -50,11 +50,11 @@ No gate grouping, block partition, or execution-plan algorithm was changed.
 
 The active implementation also removes fixed ABS, bare RMS, PlaneRMS proposals, baseline prediction, direct hipSZ/PFPL alternatives, and their dedicated fields/tests. It removes subtractive dither and PTD1/PTD2 packets; dither participation counts; calibration/mixed RMS proposals; gate-count budget experiments; two-tolerance plane proposals; old low-response probes and recalibration; first-growth research caps; always-normalized proposal variants; arbitrary gentle/final-search combinations; and abandoned async-thread/fused-decode prototypes. The historical research runner directory is removed. Old research CMake cache options and removed CLI selectors fail explicitly.
 
-The typed native Codec<float/double> exposes only Raw/XOR/Pcodec. Its construction-free estimate supplies packet, device-workspace and pinned-host bytes; CompQSim does not mirror Pcodec allocation structs. CompQSim links FP32 only. Pcodec uses the original private stream, and unsupported partial-stream geometry uses the existing exact fallback.
+The typed native Codec<float/double> exposes only Raw/XOR/Pcodec. Its construction-free estimate supplies packet, device-workspace and pinned-host bytes; CompQSim does not mirror Pcodec allocation structs. CompQSim links FP32 only. Scalar Pcodec owns a private stream. The FP32 batch API borrows the caller's stream. Unsupported partial-stream geometry uses exact fallback.
 
 PTD and PQG1/PQG2 historical packets remain readable by archived old programs. Current decoders reject these versions. This integration explicitly rolls back the two native quantization/grid repairs and retains the original PFPL Raw arithmetic and normal 16-byte packet header. Actual decoded ABS checking and the existing exact fallback remain unchanged; no new tolerance or control mechanism is added. Historical four-profile results stay archived under their original dependency and do not establish results for this rollback.
 
-## Archive and restoration
+## Historical validation and archives
 
 The closeout archive is /workspace/recovery-20261031/four-profiles-closeout-20261105/archive. It contains the two Git bundles, exact four source tar files, working/index patches and untracked files, evidence path mapping, historical ignored results/configuration/binaries, and the plotting tool/inputs.
 
@@ -62,14 +62,14 @@ The original hipSZ ABS source is restored by 104 per-file SHA256 values under or
 
 The oracles directory outside this repository preserves each historical version plus only the accepted single-stage seed and shared ABS/H repairs. Their source patches, compiler cache, native dependency, and binaries are sealed independently of the refactored implementation.
 
-The user canceled the proposed four-profile 103-case rerun. Final acceptance uses a small representative A/B set, CPU tests, existing candidate ledgers, and single/two-rank GPU checks. Prepared full-run tooling is archive-only and has never been launched or queued.
+The four-profile closeout used a representative A/B set, CPU tests, archived candidate ledgers, and single/two-rank GPU checks. The proposed 103-case rerun was not executed at that checkpoint.
 
 ## Existing RSS H counterexample found during closeout
 
-Expanded canonical-profile coverage on 2026-11-05 found a 14-qubit, 141-gate, 16-stage complex workload with raw H=0.9988739956560143 in both RSS layouts. The frozen 6fcc binary and the refactored implementation produce identical H, FP32 tolerances, gains, complete bytes and candidate traces (AoS 8023 bytes; SoA 7971 bytes). This is an existing model limitation, not a refactoring regression. The hard H>=0.999 assertions and failure artifacts remain; the test suite is not fully green. No threshold or algorithm was changed to conceal it.
+Expanded canonical-profile coverage on 2026-11-05 found a 14-qubit, 141-gate, 16-stage complex workload with raw H=0.9988739956560143 in both RSS layouts. The frozen 6fcc binary and the refactored implementation produce identical H, FP32 tolerances, gains, complete bytes and candidate traces (AoS 8023 bytes; SoA 7971 bytes). This is an existing model limitation, not a refactoring regression. The hard H>=0.999 assertion failed in that closeout and the failure artifacts were archived.
 
-Evidence: /workspace/recovery-20261031/four-only-refactor-20261105/rss-complex-ab/attempt2/result.json. The user stopped further testing; no full n28 rerun or pending GPU queue remains.
+Evidence: /workspace/recovery-20261031/four-only-refactor-20261105/rss-complex-ab/attempt2/result.json. No full n28 rerun was part of that closeout.
 
-## Three-codec integration validation scope
+## Historical three-codec integration checkpoint
 
-The independent production tree is based on adapter78e0e25. The controller, window driver, planner and native AoS/SoA gate executor remain unchanged. CPU parser/format/budget tests and HIP compilation/linking establish interface and build evidence only. GPU roundtrip, host-allocation lifecycle and application H checks are prepared but NOT_RUN while GPU work is stopped. The stopped full103 queue is separate and is not resumed by this refactor.
+At the adapter78e0e25 checkpoint, the codec integration retained the existing controller, window driver, planner and native AoS/SoA gate executor. CPU parser, format and budget tests and HIP compilation/linking ran at that checkpoint. GPU round trips, host-allocation lifecycle and application H checks were pending at that checkpoint.

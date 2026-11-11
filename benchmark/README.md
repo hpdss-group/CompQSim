@@ -9,7 +9,7 @@
 | `gate_kernel/` | 门 kernel（单门：索引策略/线程配置/位置与规模扫描、bit0 病理消融） | P1 已交付 |
 | `circuit/` | **统一电路级端到端**（冻结 MQT 电路 + 结构化 JSONL + 预热/重复计时 + 分层数值验证；含 `configs/` 四档作业清单与 `scripts/` sweep/汇总驱动） | P0 已交付 |
 
-约定：基准目标仅 `COMPQSIM_BUILD_HIP=ON` 时构建、**不注册 ctest**；
+性能基准目标需要 HIP，电路端到端基准还需要 MPI。`compqsim_reference_export` 可在 CPU 构建中生成。基准程序不作为 CTest 测试注册。
 测量协议与选型规则见 `gate_kernel/README.md`（后续类别沿用同一协议：
 连续序列声明、计时区间外恢复/采样/自检、交替运行估噪声带、结论记
 ADR）。电路输入不入库，由顶层 `corpus/`（本地生成）或显式路径提供。

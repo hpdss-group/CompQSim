@@ -8,7 +8,7 @@
 | FP32 SoA 门与缓冲边界、原生包往返及错误 | hip_executor_kernel |
 | 双工作集拒绝重放、标量路径、内存准入、结果与阶段增益 | compression_matrix_np1 / np2 |
 | MPI 一致失败、消息所有权与格式、公共结果查询 | 现有 mpi / dist / runtime 测试 |
-| 独立参考态身份、原始 H、完整包与阶段压缩率 | 基准辅助测试 |
+| 独立参考态身份、原始 H、完整包与阶段压缩率 | `circuit_bench_helpers` / `reference_large` / `corpus_bench_helpers` |
 
 冻结基线资产与工具按原版保留，配套使用 develop@b9188d8 的构建。
 

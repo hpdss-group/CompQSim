@@ -81,13 +81,13 @@ simulate() 与查询的失败边界（两构建一致）：
 
 - `StageOp` = 一原始门一模板：orig_index + select_bits（≤2 Outer 位）+ effects[4]（Skip/Gate/Scale）；"≤2 select / 4 槽"是当前 17 门的内部表示限制，非永久契约。
 - `BlockMeta`（公共）和持久 `CodecParams`（`RawParams` / `ZeroParams` / `PlanarParams` / `InterleavedParams`）随块保存，包含 v2、FP32、布局及平面长度/误差界，解码仅凭块自身元数据；线格式经 codec u8 注册表显式序列化。当前编码号为 raw=0、pfpl_raw=3、pfpl_xor=4、pcodec=5、zero=6；历史算法与实验包由归档旧程序读取。
-- `RunStats` 分两种采集口径：codec 原生调用/保留平面/ABS 拒绝、编解码与验收计时、逐轮 eb，以及四配置的 `compression_trials` 在所有构建中记录；试验记录区分候选接受/拒绝、序列化字节和压缩证书，拒绝尝试的工作量不被隐去。有损作业尾部对 codec 计数求和、计时取 rank 最大值，阶段事务另有质量归约和共同决策；这些不受 profiling 开关控制。
-- 扩展 profiling 才采集执行计数、传输字节、池占用/峰值和墙钟/Host/设备时间，并在 simulate 集合区另打包为 3 次归约。`performance_collected` 标记这部分的可用性，关闭时不能把零值当测量结果，也不能据此认定恒采集的 codec/事务统计无效。压缩器包含同步与嵌套计时，各局部耗时不可简单相加。
+- `RunStats` 始终记录原生压缩调用、ABS 拒绝、编解码和验收耗时、逐轮容差及候选轨迹。有损作业的计数跨 rank 求和，耗时取最大值。
+- profiling 构建另记录执行计数、传输字节、内存峰值和扩展耗时，由 `performance_collected` 标记。嵌套计时不可直接相加。
 - **预算口径**：`device_memory_budget_mb` = 会话内该设备总占用上界（工作集+scratch+持久池+预约+查询设备资源;0=占用+max(0,空闲−安全余量),增量判定;空闲保留只有与租出同一选槽规则兼容的槽才可满足需求——设备层受限 best-fit,可复用容量 ∈ [需求, 2×需求] 的空闲槽、超出转物理分配;不兼容空闲在准入时先回收）;自动预算的空闲读数按 1s 窗口缓存,窗口内以池自身物理净增校正,外部登记变化即失效重采样。设备物理申请的 OOM(容量类)走恢复:刷新实际状态→回收该设备空闲→重新准入→最多重试一次,仍失败降级 Host;普通错误原样上抛。`host_memory_budget_mb` = 本 rank Host 层占用(持久+池保留+staging+查询缓存,超限先回收空闲);`window_host_budget_mb` = 单窗口瞬态(发送/接收/输出暂存)。执行与查询经同一账本。
 
 ## 数值验收分级
 
-1. **字节精确**：当前 FP32 Raw 搬运、零误差编解码和拆分/拼接，包括 signed zero；有损 codec 的字节稳定性按实际用例单独检查。旧 FP64/v1 冻结摘要不适用于新格式，本轮未运行旧 digest 验收。
+1. **字节精确**：当前 FP32 Raw 搬运、零误差编解码和拆分/拼接，包括 signed zero；有损 codec 的字节稳定性按实际用例单独检查。旧 FP64/v1 冻结摘要按对应格式复核。
 2. **FP32 门数值**：对独立 FP64 解释器/MQT 金值按预设 FP32 舍入容差检查振幅、范数与相位，覆盖门 kernel、不同 b/g 和真实分布式执行。
 3. **压缩误差**：四配置先真实解码验收逐分量 ABS，再按累加或 RSS 的既定 H 模型整阶段验收。最终 H 对独立 FP64 参考另测；RSS 不是任意电路的确定性保证，已有反例见配置说明，FP32 门舍入不包含在压缩证书中。
 
@@ -95,6 +95,6 @@ simulate() 与查询的失败边界（两构建一致）：
 
 ## 扩展点
 
-已落地（本轮四阶段）：显式编码结果与独立持久输出（EncodedResult/persist，临时编码缓冲单结果约束）；唯一块表与缓冲租约（MemoryManager 存储集合、generation 身份、Host/Device 分层驻留、受控降级）；原生 codec scratch 复用（cmpSize 事件读回）；无固定 Owner 路由（StageDistribution、发布/撤销不变量、executor 本地发布、持有者查询）；有界异步（GroupOperation 推进、交换 begin 内贴出 + poll、一窗口预取三分支、安全点协调拒绝）。
+已落地：显式编码结果与独立持久输出（EncodedResult/persist，临时编码缓冲单结果约束）；唯一块表与缓冲租约（MemoryManager 存储集合、generation 身份、Host/Device 分层驻留、受控降级）；原生 codec scratch 复用（cmpSize 事件读回）；无固定 Owner 路由（StageDistribution、发布/撤销不变量、executor 本地发布、持有者查询）；有界异步（GroupOperation 推进、交换 begin 内贴出 + poll、一窗口预取三分支、安全点协调拒绝）。
 
 仍预留的接缝（未实现）：门融合与 k 参数；块级自适应压缩；编码直写预留输出（按测量迭代）；局部性调度（executor 选择策略与组计算分离的接缝仍在 —— GPU 驻留与 executor 发布不等于调度优化已实现）；压缩通信聚合 / RDMA、GPU-aware MPI 与 RCCL；跨 Stage 保留稠密工作集 / 跳过重编码（改变编码轮次与误差行为，独立验收）；通用信用框架；传输分片重组与消息校验和；shots 采样。

@@ -1,75 +1,47 @@
-# Four fidelity profiles and three native codecs
+# 压缩配置
 
-One implementation exposes exactly four controller/layout profiles. Each accepts --codec pfpl_raw, pfpl_xor, or pcodec; the default is pcodec. This gives twelve explicit combinations without adding controller mechanisms.
+`--fidelity-profile` 选择控制策略和布局，`--codec` 选择 `pfpl_raw`、`pfpl_xor` 或 `pcodec`。四种配置均支持这三个压缩器，默认 `triangle-aos` 和 `pcodec`。
 
-| Profile | Angular ledger | Scalar layout | Final-stage behavior |
+| 配置 | 角度累计 | 门工作区与压缩布局 | 末段处理 |
 | --- | --- | --- | --- |
-| triangle-aos | Sum of measured angles | Interleaved real/imaginary | One bounded packet refinement, under the frozen admission conditions |
-| triangle-soa | Sum of measured angles | Two scalar planes | Same triangle policy |
-| rss-aos | Root sum of squared measured angles | Interleaved real/imaginary | Retarget an existing feasible gain toward modeled raw H |
-| rss-soa | Root sum of squared measured angles | Two scalar planes | Same RSS policy |
+| `triangle-aos` | 测得角度直接累加 | 实虚交错 | 满足条件时精炼末包，保留首次末段重试规则 |
+| `triangle-soa` | 同上 | 实虚双平面 | 同上 |
+| `rss-aos` | 测得角度的平方和开根 | 实虚交错 | 调整已有可行增益，沿用压缩载荷 |
+| `rss-soa` | 同上 | 实虚双平面 | 同上 |
 
-The policies retain their accepted angle allowances, two independent measured response models, dynamic lambda, norm gain and its FP32 rounding bounds, invalid-candidate recovery, stable residual evaluation, and exact fallback. The triangle strategy also preserves its first-terminal-retry rule. These choices belong to the strategy rather than independently combinable research switches.
+## 预算与验收
 
-## Parameters and execution
+`--abs-budget` 默认 `0.001`，目标为 `H = 1 - budget`。预算范围为 `[0,1)`，零预算走精确回退。CLI 拒绝使 H 舍入为 1 的非零预算。保真度配置保存策略、布局和原始预算，H 目标由预算派生。
 
-Select a profile with --fidelity-profile triangle-aos, triangle-soa, rss-aos, or rss-soa. The shared --abs-budget defaults to 0.001, sets H_target = 1 - budget, and converts the dimensionless budget into the physical initial ABS tolerance using circuit width. The codec selector accepts only these three native algorithms. Retired algorithms, mode, fixed-ABS, RMS, proposal, predictor and independent H selectors remain rejected; internal raw is not a public codec choice. The default is triangle-aos. A zero budget requests the existing H=1 exact-fallback boundary; a nonzero budget too small to represent H below1 is rejected by the CLI.
+多阶段的物理 ABS 初值为 `budget * exp2(-0.5 * n)`。单阶段首包按可用角度预算选初值。每次试算从已提交输入出发，真实解码候选包并测量质量，验收后才提交。拒绝时保留原输入重试。范数增益随状态保存，计入完整包字节，并在后续门运算前应用。
 
-The accepted first-packet repair is generic for single-stage fidelity/ABS runs. It uses the available angular budget to seed the first physical tolerance. Multi-stage runs retain their frozen initial proposal. It does not recognize particular bit counts or circuit names.
+参考态用于独立验收。累加策略基于角度三角不等式，浮点测量与门舍入尚无端到端误差证明。RSS 是经验模型，历史反例见下文。
 
-The candidate is always computed from the committed input. Native packets are decoded and measured before selection. Raw and compensated candidates pass the same controller before a selected candidate debits the ledger. Rejected candidates cannot change the input state or consume accepted budget. Norm gain is stored with its state, charged once in complete serialized bytes, and applied before later gates.
+## 编解码边界
 
-Independent reference states are used only for offline acceptance, never as input to the controller. The triangle inequality motivates the additive angle ledger. Floating-point measurement intervals and gate roundoff have not been certified end to end, so an empirical H pass is not labeled a strict numerical guarantee. RSS remains an empirical accumulation model.
+AoS 使用一条实虚交错流，SoA 使用两个标量平面。CompQSim 链接固定 hipPFPL 的 FP32 接口。Pcodec 每条标量流至少为 16 KiB，且须为 16 KiB 的整数倍，否则走精确回退。内部 Raw 和 Zero 用于精确存储与回退。
 
-Public Options retains only FidelityStrategy, FidelityLayout and fidelity_error_budget. Its fidelity_target() derives 1-budget without a second stored target. The original budget double is used directly by budget * exp2(-.5 * double(n)); it is never reconstructed from rounded H. Raw/Zero remain internal exact storage, fallback and reference machinery; they are not another selectable compression mode. Fixed ABS, bare RMS, PlaneRMS proposals, baseline prediction and other compressor algorithms are retired from the active implementation.
+标量 Pcodec 使用私有流，FP32 批接口借用调用方的 HIP 流。hipPFPL 提供包容量、设备工作区和锁页 Host 工作区的估算。压缩沿用原 PFPL 量化和网格，实际解码越过 ABS 界时精确回退。
 
-The scalar packet and gate workspace layout match: AoS profiles use one interleaved stream, SoA profiles use two planes. The old AoS-workspace-to-Planar adapter is removed. Canonical Raw/query packing remains required at external storage/query boundaries.
+固定 ABS、裸 RMS、混合提案、抖动、门数预算和分平面双容差等研究入口已退役，旧参数显式报错。历史 PTD、PQG1/PQG2 包由归档程序读取。
 
-## Production code inventory
+## 实现与测试入口
 
-| Area | Purpose and production callers | Verification |
-| --- | --- | --- |
-| fidelity_policy.hpp | Shares the angle expressions used by ErrorController and modeled terminal overlap | Bitwise frozen/new synthetic and real-ledger replay |
-| error_control.cpp/.hpp | Quality construction, ledger acceptance, proposal budget, bounded retry, exact fallback, initial single-stage seed | CPU control/budget tests; real-candidate replay; targeted GPU A/B |
-| dynamic_lambda.hpp | Independent raw/projective response slopes and measured feedback; proposes tolerance without deciding acceptance | Bitwise raw/projective replay; controller tests |
-| compensated_response.hpp | Constructs gain-aware quality and selects the next measured response | Response-path tests; GPU gain/retry cases |
-| norm_gain.hpp | Constructs representable gain, norm interval, and multiplication roundoff allowance | Numeric boundary tests; gain-carry tests |
-| invalid_recovery.hpp | Rejects invalid measurements and recovers a supported ABS anchor before exact fallback | Failure-recovery tests; inverse-QFT A/B |
-| compensated_sum.hpp | Triangle on-demand stable stage reduction when ordinary compensation is invalid | Stable-quality tests and frozen trajectory preservation |
-| terminal_gain_target.hpp | RSS final-stage gain retargeting without recompressing its payload | Terminal-gain unit tests; GPU RSS cases |
-| window_driver.cpp | Coordinates candidate measurement, accepted state commit and whole-stage replay | Single/two-rank integration tests; complete A/B traces |
-| backend/hip/planar_codec.* | AoS/SoA packet construction, Zero/Raw/native choice, decode and measured moments | Native numeric checks; packet tests; actual FP32 tolerance/bytes A/B |
-| backend/hip/execution_context.hip | Owns codec workspace, candidate summaries, and applies retained gain | GPU codec/gain/transaction tests |
-| block_format.*, native_packet.hpp and wire_format.* | One host/device byte validator, native codec identity and complete storage/transport byte contracts | CPU malformed-packet/wire tests; GPU round trips |
-| options, plan_digest, circuit_bench | Exactly four strategy/layout combinations, one original budget double, reproducible identity and H/bytes/timing evidence | CPU options/digest/benchmark helper tests |
-| cmake/hippfpl.cmake | Pins the three-codec FP32 SDK and links hippfpl::fp32 | Exact revision/dirty-source guards; HIP build |
+| 位置 | 职责 |
+| --- | --- |
+| `fidelity_policy.hpp`、`error_control.*` | 角度表达式、预算、候选验收、重试和首包初值 |
+| `dynamic_lambda.hpp`、`compensated_response.hpp` | 未补偿和补偿响应的容差提案 |
+| `norm_gain.hpp`、`compensated_sum.hpp`、`invalid_recovery.hpp` | 增益与舍入界、稳定质量归约、无效候选恢复 |
+| `terminal_gain_target.hpp` | RSS 末段增益调整 |
+| `window_driver.cpp` | 汇总阶段质量、提交候选、拒绝后重放 |
+| `planar_codec.*`、`execution_context.hip` | 布局、编解码、质量测量、工作区及增益应用 |
+| `block_format.*`、`native_packet.hpp`、`wire_format.*` | 包校验、编码身份和存储及传输字节 |
+| `options`、`plan_digest`、`circuit_bench`、`cmake/hippfpl.cmake` | 参数、执行身份、独立验收记录和依赖固定 |
 
-No gate grouping, block partition, or execution-plan algorithm was changed.
+相关测试见[覆盖说明](../tests/COVERAGE.md)，构建见[开发指南](development.md)。
 
-## Retired mechanisms
+## 历史验收
 
-The active implementation also removes fixed ABS, bare RMS, PlaneRMS proposals, baseline prediction, direct hipSZ/PFPL alternatives, and their dedicated fields/tests. It removes subtractive dither and PTD1/PTD2 packets; dither participation counts; calibration/mixed RMS proposals; gate-count budget experiments; two-tolerance plane proposals; old low-response probes and recalibration; first-growth research caps; always-normalized proposal variants; arbitrary gentle/final-search combinations; and abandoned async-thread/fused-decode prototypes. The historical research runner directory is removed. Old research CMake cache options and removed CLI selectors fail explicitly.
+四版源码、依赖、二进制、结果和绘图恢复记录归档于 `/workspace/recovery-20261031/four-profiles-closeout-20261105/archive`。各结果对应原构建和依赖。该次收口完成定向验收，103 例全量未重跑。
 
-The typed native Codec<float/double> exposes only Raw/XOR/Pcodec. Its construction-free estimate supplies packet, device-workspace and pinned-host bytes; CompQSim does not mirror Pcodec allocation structs. CompQSim links FP32 only. Scalar Pcodec owns a private stream. The FP32 batch API borrows the caller's stream. Unsupported partial-stream geometry uses exact fallback.
-
-PTD and PQG1/PQG2 historical packets remain readable by archived old programs. Current decoders reject these versions. This integration explicitly rolls back the two native quantization/grid repairs and retains the original PFPL Raw arithmetic and normal 16-byte packet header. Actual decoded ABS checking and the existing exact fallback remain unchanged; no new tolerance or control mechanism is added. Historical four-profile results stay archived under their original dependency and do not establish results for this rollback.
-
-## Historical validation and archives
-
-The closeout archive is /workspace/recovery-20261031/four-profiles-closeout-20261105/archive. It contains the two Git bundles, exact four source tar files, working/index patches and untracked files, evidence path mapping, historical ignored results/configuration/binaries, and the plotting tool/inputs.
-
-The original hipSZ ABS source is restored by 104 per-file SHA256 values under original-hipsz-abs-source. Its historical HEAD alone is not a source identity. The plot restoration regenerated all three SVGs and reproduced all three TSV tables exactly.
-
-The oracles directory outside this repository preserves each historical version plus only the accepted single-stage seed and shared ABS/H repairs. Their source patches, compiler cache, native dependency, and binaries are sealed independently of the refactored implementation.
-
-The four-profile closeout used a representative A/B set, CPU tests, archived candidate ledgers, and single/two-rank GPU checks. The proposed 103-case rerun was not executed at that checkpoint.
-
-## Existing RSS H counterexample found during closeout
-
-Expanded canonical-profile coverage on 2026-11-05 found a 14-qubit, 141-gate, 16-stage complex workload with raw H=0.9988739956560143 in both RSS layouts. The frozen 6fcc binary and the refactored implementation produce identical H, FP32 tolerances, gains, complete bytes and candidate traces (AoS 8023 bytes; SoA 7971 bytes). This is an existing model limitation, not a refactoring regression. The hard H>=0.999 assertion failed in that closeout and the failure artifacts were archived.
-
-Evidence: /workspace/recovery-20261031/four-only-refactor-20261105/rss-complex-ab/attempt2/result.json. No full n28 rerun was part of that closeout.
-
-## Historical three-codec integration checkpoint
-
-At the adapter78e0e25 checkpoint, the codec integration retained the existing controller, window driver, planner and native AoS/SoA gate executor. CPU parser, format and budget tests and HIP compilation/linking ran at that checkpoint. GPU round trips, host-allocation lifecycle and application H checks were pending at that checkpoint.
+2026-11-05 的 14 比特、141 门、16 阶段电路在两种 RSS 布局下测得原始 `H=0.9988739956560143`，低于 `0.999`。当次冻结版与重构版的 H、实际容差、增益、包字节（AoS 8023 B，SoA 7971 B）及候选轨迹一致，失败记录在 `/workspace/recovery-20261031/four-only-refactor-20261105/rss-complex-ab/attempt2/result.json`。

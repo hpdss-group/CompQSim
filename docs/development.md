@@ -20,7 +20,7 @@ git -C ../hipPFPL switch --detach 69747ea2b44abcbef19ddd1b3e369e6d91655228
 export COMPQSIM_HIPPFPL_SOURCE_DIR="$(cd ../hipPFPL && pwd)"
 ```
 
-CMake 通过 cmake/hippfpl.cmake 校验 hipPFPL 的 HEAD 与源码状态，通过 add_subdirectory(EXCLUDE_FROM_ALL) 在 CompQSim 构建树内连接 hippfpl::fp32，不写依赖目录。标量入口使用 hippfpl::Codec<float>，批入口使用 hippfpl::BatchCodecF32，均由 CodecKind 选择 Raw/XOR/Pcodec。批上下文借用 CompQSim 的工作流，输入就绪后提交，完成后按原顺序消费；工作槽须在消费和持久化完成后才能复用。SDK estimate 是包容量、设备工作区和锁页 Host 工作区的唯一来源；后者计入 Host 预算与 external ledger。
+CMake 检查固定提交及源码状态，在 CompQSim 构建目录内链接 hipPFPL 的 FP32 接口。
 
 ```bash
 source /opt/dtk-26.04/env.sh
@@ -40,11 +40,9 @@ CPU-only 构建可以验证控制器、格式、参数和公开头文件；它�
 
 ### 参数和格式
 
-四种策略/布局、三种原生压缩器与一个预算的完整契约见[配置说明](fidelity-profiles.md)，CLI 帮助列出实际支持的参数。旧选择器显式报错。Options 内部的 raw 用于精确基础设施与参考验证，不是公开第五种有损配置。
+参数和兼容边界见[压缩配置](fidelity-profiles.md)，完整选项见 CLI 帮助。
 
-FP32 状态的工作集大小为 8×2^group_qubits 字节。AoS 直接编码交错标量流；SoA 直接编码两个平面。实际解码输出按请求的可表示 FP32 ABS 界校验，候选由 H 控制器整阶段验收后提交。本轮明确回退原生量化边界和细网格两项修复，恢复原始 PFPL 量化与网格；若实际解码越过 ABS 界，仍按既有规则精确回退，不增加容差或补偿机制。存储字节包含块封套、有效载荷与一次全局 gain 元数据；scratch、allocator capacity、MPI framing 不计入压缩率。
-
-当前 wire v2 的编码号保持 raw=0、pfpl_raw=3、pfpl_xor=4、pcodec=5、zero=6；历史算法、dither 和 PQG1/PQG2 包由归档旧程序读取，Raw/XOR 解码只接受原生正常 16 字节头格式，FP32 头末四字节为 padding，不是量化网格。Pcodec 保留独立 64 字节头、目录和末尾 guard。Pcodec 要求每个原生标量流为16KiB整倍数；不满足时用既有精确回退，不 padding、不改变分组。累加/RSS、gain、重试及末段行为不得通过任意研究开关拼接。
+工作区布局和 wire v2 见[架构说明](architecture.md)，压缩率的字节口径见[基准说明](../benchmark/circuit/README.md)。
 
 ### 测试
 

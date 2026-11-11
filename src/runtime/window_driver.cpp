@@ -794,10 +794,14 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       communication::ExchangeOperation op; // 在途交换(可能为空对象)
       std::optional<WindowInputs> ready_inputs;
       std::optional<GroupOperation> ready_group;
+      bool receives_taken = false;
     } prefetch;
     const bool overlap_groups = controlled && !proposal.exact && context.stage_pipeline_enabled();
     const auto* retry_setting = std::getenv("COMPQSIM_S3_MPI_READY_RETRY");
     const bool retry_prefetch = R > 1 && retry_setting && std::strcmp(retry_setting, "1") == 0;
+    const auto* receive_setting = std::getenv("COMPQSIM_S3_RECEIVE_READY");
+    const bool receive_first = retry_prefetch && receive_setting &&
+                                std::strcmp(receive_setting, "1") == 0;
     const bool trace_prefetch = R > 1 && std::getenv("COMPQSIM_RUNTIME_TRACE");
     const auto* early_gate_setting = std::getenv("COMPQSIM_S3_GATE_BEFORE_ADMIT");
     const bool early_gate = R > 1 && overlap_groups && early_gate_setting &&
@@ -820,9 +824,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       return scheduler.schedule(at_cursor, cand_size).prefix(res.w);
     };
 
-    auto complete_inputs = [&](communication::ExchangeOperation& input,
-                               const WindowSchedule& window, const WindowFlow& flow) {
-      std::vector<compression::CompressedBlock> arrived = input.complete();
+    auto collect_inputs = [&](std::vector<compression::CompressedBlock> arrived,
+                              const WindowSchedule& window, const WindowFlow& flow) {
       if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
         throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
                        " blocks, expected " + std::to_string(flow.expected_arrivals) +
@@ -868,12 +871,19 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       WindowInputs inputs;
       std::optional<GroupOperation> prepared;
       if (prefetch.ready_inputs) {
+        if (prefetch.receives_taken) {
+          // Keep the original retirement point for outgoing message buffers.
+          // A new exchange can begin only after the previous sends are drained.
+          if (!input_op.complete().empty())
+            throw_protocol("input exchange: received blocks were consumed twice");
+          prefetch.receives_taken = false;
+        }
         inputs = std::move(*prefetch.ready_inputs);
         prepared = std::move(prefetch.ready_group);
         prefetch.ready_group.reset();
         prefetch.ready_inputs.reset();
       } else {
-        inputs = complete_inputs(input_op, window, flow);
+        inputs = collect_inputs(input_op.complete(), window, flow);
       }
 
       const auto next_cursor = window.end_group();
@@ -931,7 +941,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         if (g == next.end_group()) return nullptr;
 
         bool retried = false;
-        if (!prefetch.op.poll()) {
+        bool all_ready = prefetch.op.poll();
+        if (!all_ready) {
           bool ready_during_gates = false;
           if (retry_prefetch) {
             const auto current_bank = 1u - bank;
@@ -939,7 +950,14 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
             // The current gate event is already needed before compression.
             // Advance only the outstanding requests during this interval.
             while (context.overlap_gates_running(current_bank)) {
-              if (prefetch.op.poll()) {
+              bool inputs_ready = false;
+              if (receive_first) {
+                inputs_ready = prefetch.op.receives_ready();
+              } else {
+                all_ready = prefetch.op.poll();
+                inputs_ready = all_ready;
+              }
+              if (inputs_ready) {
                 ready_during_gates = context.overlap_gates_running(current_bank);
                 break;
               }
@@ -966,18 +984,23 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
         // Use the shared decoder before the current group starts native
         // compression. Publication stays in the original window order.
-        prefetch.ready_inputs.emplace(complete_inputs(prefetch.op, next, prefetch.flow));
+        prefetch.ready_inputs.emplace(collect_inputs(
+            all_ready ? prefetch.op.complete() : prefetch.op.take_received(), next, prefetch.flow));
+        prefetch.receives_taken = !all_ready;
         auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state);
         if (all_zero_inputs(blocks)) return nullptr;
         prefetch.ready_group.emplace(stage, prep, it, g, options, context, std::move(blocks),
                                     std::vector<bool>(static_cast<std::size_t>(bpg), true),
                                     state.reconstruction_gain(), bank);
-        if (trace_prefetch)
-          trace_group(retried ? "S3_MPI_RETRY_HIT" : "S3_MPI_FIRST_HIT", si, g, me);
+        if (trace_prefetch) {
+          const char* event = !all_ready ? "S3_MPI_RECEIVE_HIT" :
+                              retried ? "S3_MPI_RETRY_HIT" : "S3_MPI_FIRST_HIT";
+          trace_group(event, si, g, me);
+        }
         return &*prefetch.ready_group;
       };
       auto poll_next = [&] {
-        if (prefetch.active && !prefetch.ready_inputs) {
+        if (prefetch.active && (!prefetch.ready_inputs || prefetch.receives_taken)) {
           prefetch.op.poll();
           if constexpr (kProfiling) stats.async_overlap_polls++;
         }

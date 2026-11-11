@@ -73,6 +73,9 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   std::vector<MPI_Status> statuses_;  // 仅契约构建填充
   bool posted_ = false;
   bool requests_done_ = false;
+  std::size_t receive_request_count = 0;
+  bool receives_done_ = false;
+  bool received_taken_ = false;
 
   bool trace_ready = false;
   std::uint64_t trace_sequence = 0;
@@ -87,21 +90,21 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     if (!trace_ready || recv_ns || !posted_) return;
     // Observe without consuming requests: Testall still owns their completion
     // and the receive statuses used by the contract length checks.
-    for (std::size_t i = 0; i < incoming.size(); ++i) {
+    for (std::size_t i = 0; i < receive_request_count; ++i) {
       int ready = 0;
       if (MPI_Request_get_status(requests[i], &ready, MPI_STATUS_IGNORE) != MPI_SUCCESS)
         fail_job("MPI_Request_get_status failed while tracing receive readiness");
       if (!ready) return;
     }
-    recv_ns = incoming.empty() ? posted_ns : trace_now_ns();
+    recv_ns = receive_request_count == 0 ? posted_ns : trace_now_ns();
   }
 
   void trace_all_complete() {
     if (!trace_ready || all_ns) return;
     all_ns = trace_now_ns();
     // These are first host observations, not exact transport completion times.
-    if (!recv_ns) recv_ns = incoming.empty() ? posted_ns : all_ns;
-    const auto receives = posted_ ? incoming.size() : 0;
+    if (!recv_ns) recv_ns = receive_request_count == 0 ? posted_ns : all_ns;
+    const auto receives = receive_request_count;
     const auto sends = requests.size() - receives;
     std::fprintf(stderr,
         "MPI_READY rank=%d exchange=%llu begin_ns=%llu posted_ns=%llu recv_ns=%llu all_ns=%llu nrecv=%zu nsend=%zu\n",
@@ -224,30 +227,70 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     return true;
   }
 
+  bool receives_ready() override {
+    // Completing a receive subset would replace its final Testall statuses;
+    // checked builds keep the original collective/length-validation path.
+    if constexpr (kContractChecks) return false;
+    if (ex->size == 1 || finished || !posted_ || received_taken_) return false;
+    if (receives_done_) return true;
+    int ready = requests_done_ || receive_request_count == 0;
+    if (!ready && MPI_Testall(static_cast<int>(receive_request_count), requests.data(),
+                             &ready, MPI_STATUSES_IGNORE) != MPI_SUCCESS)
+      fail_job("MPI_Testall failed while completing exchange receives");
+    if (!ready) return false;
+    receives_done_ = true;
+    if (trace_ready && !recv_ns)
+      recv_ns = receive_request_count == 0 ? posted_ns : trace_now_ns();
+    return true;
+  }
+
+  std::vector<compression::CompressedBlock> take_received() override {
+    if (kContractChecks || ex->size == 1 || finished || received_taken_ || !receives_done_)
+      throw std::invalid_argument("compqsim: exchange receives are not available for early consumption");
+    try {
+      auto received = unpack_received();
+      received_taken_ = true;
+      incoming.clear();
+      report_ledger();
+      return received;
+    } catch (const std::exception& error) {
+      // Sends may still read owned packet buffers: never unwind their owner.
+      fail_job(error.what());
+    } catch (...) {
+      fail_job("unknown exception while unpacking early exchange receives");
+    }
+  }
+
+  std::vector<compression::CompressedBlock> unpack_received() {
+    std::vector<compression::CompressedBlock> received;
+    if constexpr (kContractChecks) {
+      // 防御:实际到达字节数必须与协商长度一致(不依赖 decode 侧的
+      // 间接症状)。
+      for (std::size_t i = 0; i < incoming.size(); ++i) {
+        int actual = 0;
+        if (MPI_Get_count(&statuses_[i], MPI_BYTE, &actual) != MPI_SUCCESS ||
+            static_cast<std::uint64_t>(actual) != incoming[i].length) {
+          throw_exchange("received " + std::to_string(actual) + " bytes from rank " +
+                         std::to_string(incoming[i].src) + ", negotiated " +
+                         std::to_string(incoming[i].length));
+        }
+      }
+    }
+    // 解包(按源端点升序、源内保持发送序 —— incoming 已按 (src, 序) 排列)。
+    for (Incoming& in : incoming) {
+      std::vector<compression::CompressedBlock> blocks =
+          decode_message(in.buffer.data(), in.buffer.size());
+      received.insert(received.end(), std::make_move_iterator(blocks.begin()),
+                      std::make_move_iterator(blocks.end()));
+    }
+    return received;
+  }
+
   // Wait/Test 全部完成后的解包(failed-clean:轮计数关闭、槽位释放)。
   std::vector<compression::CompressedBlock> finish_and_unpack() {
     std::vector<compression::CompressedBlock> received;
     try {
-      if constexpr (kContractChecks) {
-        // 防御:实际到达字节数必须与协商长度一致(不依赖 decode 侧的
-        // 间接症状)。
-        for (std::size_t i = 0; i < incoming.size(); ++i) {
-          int actual = 0;
-          if (MPI_Get_count(&statuses_[i], MPI_BYTE, &actual) != MPI_SUCCESS ||
-              static_cast<std::uint64_t>(actual) != incoming[i].length) {
-            throw_exchange("received " + std::to_string(actual) + " bytes from rank " +
-                           std::to_string(incoming[i].src) + ", negotiated " +
-                           std::to_string(incoming[i].length));
-          }
-        }
-      }
-      // 解包(按源端点升序、源内保持发送序 —— incoming 已按 (src, 序) 排列)。
-      for (Incoming& in : incoming) {
-        std::vector<compression::CompressedBlock> blocks =
-            decode_message(in.buffer.data(), in.buffer.size());
-        received.insert(received.end(), std::make_move_iterator(blocks.begin()),
-                        std::make_move_iterator(blocks.end()));
-      }
+      if (!received_taken_) received = unpack_received();
     } catch (...) {
       finish_clean();
       throw;
@@ -483,6 +526,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
         in.buffer.resize(static_cast<std::size_t>(in.length));
       }
       op->requests.assign(n_in + n_out, MPI_REQUEST_NULL);
+      op->receive_request_count = n_in;
       if constexpr (kContractChecks) {
         op->statuses_.assign(op->requests.size(), MPI_Status{});
       }

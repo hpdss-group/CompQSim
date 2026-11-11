@@ -29,6 +29,12 @@ std::vector<compression::CompressedBlock> ExchangeOperation::complete() {
 
 bool ExchangeOperation::poll() { return active_impl()->poll(); }
 
+bool ExchangeOperation::receives_ready() { return active_impl()->receives_ready(); }
+
+std::vector<compression::CompressedBlock> ExchangeOperation::take_received() {
+  return active_impl()->take_received();
+}
+
 ExchangeOperation::Impl* ExchangeOperation::active_impl() const {
   if (!impl_) {
     throw std::invalid_argument(

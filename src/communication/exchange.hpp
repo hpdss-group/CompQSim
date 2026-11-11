@@ -83,6 +83,12 @@ class ExchangeOperation {
   // 上调用 = 抛 std::invalid_argument。
   std::vector<compression::CompressedBlock> complete();
 
+  // Optional early receive consumption. Sends and the exchange slot remain
+  // owned until complete(), which returns no blocks after take_received().
+  // Unsupported implementations (including checked MPI) report false.
+  bool receives_ready();
+  std::vector<compression::CompressedBlock> take_received();
+
   // 非阻塞推进:在途请求全部完成 → 返回 true(此后 complete() 仅解包,
   // 不再等待);未完成返回 false。无在途(未贴出/已完成/回环)→ 恒 true。
   bool poll();
@@ -93,6 +99,10 @@ class ExchangeOperation {
     virtual std::vector<compression::CompressedBlock> complete() = 0;
     // ④:非阻塞推进(默认无在途 → true)。
     virtual bool poll() { return true; }
+    virtual bool receives_ready() { return false; }
+    virtual std::vector<compression::CompressedBlock> take_received() {
+      throw std::invalid_argument("compqsim: early exchange receive is unavailable");
+    }
     // pending 析构路径:贴出前的本地清理 + 毒化 + 诊断;贴出后的中止
     // 语义由具体实现处理(见状态机)。
     virtual void abandon() = 0;

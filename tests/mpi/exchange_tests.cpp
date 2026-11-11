@@ -4,13 +4,16 @@
 // 用例全体以“每个 rank 都执行同一集体调用序”书写 —— SPMD 集体语义。
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
+#include "communication/mpi_session.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
 
@@ -179,6 +182,73 @@ TEST_CASE("begin snapshots outbound blocks; caller storage is free after begin",
   CHECK(received[0].meta.payload_len == 64);
   REQUIRE(received[0].meta.payload_len == 64);
   CHECK(mem::block_payload_read(received[0])[0] == std::byte{0x11});
+}
+
+TEST_CASE("early receive consumption preserves send ownership and unpacks once",
+          "[mpi][exchange]") {
+  auto cfg = permissive_config();
+  cfg.packing.max_blocks_per_message = 1;
+  MpiBlockExchange ex(cfg);
+  BlockStore store;
+  std::vector<OutboundBlocks> outbound;
+  for (int dst = 0; dst < ex.size(); ++dst) {
+    OutboundBlocks out;
+    out.dst = dst;
+    for (unsigned i = 0; i < 2; ++i) {
+      store.push_back(make_block(ex.rank() * 1000 + dst * 10 + i,
+          std::byte{static_cast<std::uint8_t>(ex.rank() + i)}, 64));
+      out.blocks.push_back(&store.back());
+    }
+    outbound.push_back(std::move(out));
+  }
+  const auto host_before = mem::MemoryManager::instance().external_host_bytes();
+  auto op = ex.begin(std::move(outbound));
+  store.clear();  // Wire sends must own their snapshot independently of source blocks.
+  ExchangeOperation moved = std::move(op);
+  CHECK_THROWS_AS(op.receives_ready(), std::invalid_argument);
+  CHECK_THROWS_AS(op.take_received(), std::invalid_argument);
+  std::vector<cf::CompressedBlock> received;
+  const bool early = !COMPQSIM_CONTRACT_CHECKS && ex.size() > 1;
+  if (early) {
+    while (!moved.receives_ready()) std::this_thread::yield();
+    CHECK(moved.receives_ready());
+    received = moved.take_received();
+    CHECK_FALSE(moved.receives_ready());
+    CHECK_THROWS_AS(moved.take_received(), std::invalid_argument);
+    CHECK_THROWS_AS(ex.begin({}), std::runtime_error);
+    // Even if MPI has already completed a send, its owning operation and
+    // packed buffers must remain live until the caller explicitly completes it.
+    CHECK(mem::MemoryManager::instance().external_host_bytes() >=
+          host_before + 2 * std::uint64_t(ex.size()) * 64);
+    CHECK(moved.complete().empty());
+  } else {
+    CHECK_FALSE(moved.receives_ready());
+    CHECK_THROWS_AS(moved.take_received(), std::invalid_argument);
+    received = moved.complete();
+  }
+  CHECK_FALSE(moved.receives_ready());
+  CHECK_THROWS_AS(moved.take_received(), std::invalid_argument);
+  CHECK_THROWS_AS(moved.complete(), std::invalid_argument);
+  REQUIRE(comm::allreduce_and(received.size() == 2 * std::size_t(ex.size())));
+  for (int src = 0; src < ex.size(); ++src) {
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto& block = received[2 * src + i];
+      CHECK(block.id == std::uint64_t(src * 1000 + ex.rank() * 10 + i));
+      CHECK(block.meta.payload_len == 64);
+      if (block.meta.payload_len == 64)
+        CHECK(mem::block_payload_read(block)[0] ==
+              std::byte{static_cast<std::uint8_t>(src + i)});
+    }
+  }
+  // The old operation stays alive while the slot is reused. Empty receives
+  // are also consumable exactly once in the supported implementation.
+  auto next = ex.begin({});
+  if (early) {
+    CHECK(next.receives_ready());
+    CHECK(next.take_received().empty());
+    CHECK_THROWS_AS(next.take_received(), std::invalid_argument);
+  }
+  CHECK(next.complete().empty());
 }
 
 // 契约负例:接收预算与消息超界的检查(及就绪确认协同失败)

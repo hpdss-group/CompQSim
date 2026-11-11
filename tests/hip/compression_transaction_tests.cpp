@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "build_config.hpp"
 #include "communication/mpi_exchange.hpp"
 #include "communication/mpi_session.hpp"
 #include "communication/wire_format.hpp"
@@ -69,6 +70,7 @@ class RejectingQualityContext final : public ExecutionContext {
     std::size_t expected_blocks;
     std::size_t observed_blocks = 0;
     std::size_t skipped_zero_blocks = 0;
+    std::size_t secondary_selections = 0;
     std::size_t injected_index = 0;
     bool injected = false;
     bool valid_summary = false;
@@ -80,6 +82,16 @@ class RejectingQualityContext final : public ExecutionContext {
   std::uint64_t workspace_amplitudes() const override {
     return real_->workspace_amplitudes();
   }
+  bool stage_pipeline_enabled() const noexcept override { return real_->stage_pipeline_enabled(); }
+  void select_group_workspace(unsigned bank) override {
+    real_->select_group_workspace(bank);
+    if (bank == 1 && !trials.empty()) ++trials.back().secondary_selections;
+  }
+  void begin_overlap_gates() override { real_->begin_overlap_gates(); }
+  void end_overlap_gates() override { real_->end_overlap_gates(); }
+  bool overlap_gates_running(unsigned bank) override { return real_->overlap_gates_running(bank); }
+  void wait_overlap_gates() override { real_->wait_overlap_gates(); }
+
   void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
                     const std::byte* payload, std::uint64_t len) override {
     real_->upload_block(rank, meta, payload, len);
@@ -111,8 +123,9 @@ class RejectingQualityContext final : public ExecutionContext {
   AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t b) override {
     return real_->begin_encode(rank, b);
   }
-  void prepare_group_encode_batch(std::uint64_t first, std::uint64_t count) override {
-    real_->prepare_group_encode_batch(first, count);
+  void prepare_group_encode_batch(std::uint64_t first, std::uint64_t count,
+                                  void (*after_submit)(void*) = nullptr, void* user = nullptr) override {
+    real_->prepare_group_encode_batch(first, count, after_submit, user);
   }
   bool advance_encode(AsyncEncode& state, EncodedResult& out) override {
     return real_->advance_encode(state, out);
@@ -355,13 +368,21 @@ void require_replay_from_source(bool last) {
 // Move sparse support between groups/slots, including a Zero first slot with
 // a live later slot. The batch variant seeds four live blocks in one group,
 // so Raw/XOR cannot silently fall back to singleton scalar compression.
-void require_sparse_zero_groups(Options options, bool reject = false, bool batched = false) {
+void require_sparse_zero_groups(Options options, bool reject = false, bool batched = false,
+                                bool pipeline = false) {
   const auto session = execution_session_info();
   const unsigned b = batched ? 16 : 12;  // Scalar Pcodec planes require at least 4096 values.
   options.block_qubits = b;
   options.group_qubits = b + (batched ? 2 : 1);
-  CircuitBuilder builder(b + 4);
+  unsigned n = b + 4;
+  if (pipeline)
+    while ((std::uint64_t{1} << (n - options.group_qubits)) < 2 * std::uint64_t(session.size)) ++n;
+  CircuitBuilder builder(n);
   if (batched) builder.h(b).h(b + 1);
+  // Seed successive groups so early loading cannot be hidden by an all-Zero
+  // successor. Initial sparse stages still exercise Zero skips and regrouping.
+  if (pipeline)
+    for (unsigned q = b + 2; q < n; ++q) builder.h(q);
   auto circuit = builder.x(0).s(0).x(b).x(b + 1).cnot(0, b)
       .y(b + 2).cnot(b + 2, b + 1).x(b + 3).cz(0, b + 3).x(b).build();
   circuit.global_phase = .37;
@@ -383,6 +404,7 @@ void require_sparse_zero_groups(Options options, bool reject = false, bool batch
   REQUIRE(comm::allreduce_and(manager.sets_empty()));
   {
     RejectingQualityContext context(create_execution_context(options, planned), false, reject);
+    if (pipeline) REQUIRE(comm::allreduce_and(context.stage_pipeline_enabled()));
     CompressedState state(planned.layout, session.rank, session.size);
     initialize_state(state, options, context);
     comm::MpiBlockExchange exchange(exchange_config(options, planned.layout));
@@ -390,14 +412,18 @@ void require_sparse_zero_groups(Options options, bool reject = false, bool batch
     auto distribution = execute_distributed(planned, state, options, context, exchange, scheduler);
     const auto& reported = context.stats().compression_trials;
     REQUIRE(comm::allreduce_and(context.trials.size() == reported.size()));
-    std::uint64_t skipped = 0;
+    std::uint64_t skipped = 0, secondary_selections = 0;
     std::size_t accepted = 0;
     for (std::size_t i = 0; i < context.trials.size(); ++i) {
       const auto& trial = context.trials[i];
       CAPTURE(i, reported[i].stage, reported[i].attempt, trial.exact);
       CHECK(trial.observed_blocks == trial.expected_blocks);
       skipped += trial.skipped_zero_blocks;
-      if (trial.exact) CHECK(trial.skipped_zero_blocks == 0);
+      secondary_selections += trial.secondary_selections;
+      if (trial.exact) {
+        CHECK(trial.skipped_zero_blocks == 0);
+        CHECK(trial.secondary_selections == 0);
+      }
       if (reject) {
         CHECK(trial.injected == !trial.exact);
         CHECK(reported[i].accepted == trial.exact);
@@ -405,6 +431,8 @@ void require_sparse_zero_groups(Options options, bool reject = false, bool batch
       if (reported[i].accepted) CHECK(reported[i].stage == accepted++);
     }
     CHECK(accepted == planned.stages.size());
+    if (pipeline && !(kContractChecks && session.size > 1))
+      CHECK(comm::allreduce_sum_u64(secondary_selections) > 0);
     const auto total_skipped = comm::allreduce_sum_u64(skipped);
     const auto native_calls = comm::allreduce_sum_u64(context.stats().native_compress_calls);
     if (batched)
@@ -536,6 +564,15 @@ TEST_CASE("zero group skipping preserves rejected source replay and bypasses exa
     options.fidelity_error_budget = 0.0;
     require_sparse_zero_groups(options);
   }
+}
+
+TEST_CASE("two group workspaces preserve rejected source replay and exact fallback",
+          "[integration][transaction][pipeline][replay]") {
+  auto options = transaction_options();
+  options.fidelity_layout = FidelityLayout::kPlanar;
+  options.fidelity_strategy = FidelityStrategy::kRss;
+  options.codec = "pcodec";
+  require_sparse_zero_groups(options, true, true, true);
 }
 
 TEST_CASE("skipped Zero quality obeys trial activation capacity and reset",

@@ -113,11 +113,16 @@ bool GroupOperation::advance_pipeline(GroupOperation* successor) {
       if (successor && !successor->gates_prelaunched()) {
         struct Handoff { GroupOperation& current; GroupOperation& next; };
         Handoff handoff{*this, *successor};
-        context_->prepare_group_encode_batch(encode_cursor_, remaining, [](void* opaque) {
+        const auto start_successor = [](void* opaque) {
           auto& work = *static_cast<Handoff*>(opaque);
           work.next.start_gates();
           work.current.context_->select_group_workspace(work.current.workspace_bank_);
-        }, &handoff);
+        };
+        context_->prepare_group_encode_batch(encode_cursor_, remaining, start_successor, &handoff);
+        // Scalar, singleton and Raw/Zero batches may submit no native work.
+        // Start the independent gates before begin_encode borrows a result;
+        // the successor never touches the shared codec or current workspace.
+        if (!successor->gates_prelaunched()) start_successor(&handoff);
       } else {
         context_->prepare_group_encode_batch(encode_cursor_, remaining);
       }

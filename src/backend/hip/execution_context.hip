@@ -265,9 +265,8 @@ class HipExecutionContext : public ExecutionContext {
       const bool multigroup = std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
         return layout_b_ + stage.inner.size() < plan.layout.num_qubits;
       });
-      const bool second_bank = allow_pipeline && multigroup && layout_b_ == 16 &&
-          workspace_layout_ == WorkspaceLayout::kSoA && options_.codec == compression::kCodecPcodec &&
-          batch_width_ == backend::hip::PlanarCodec::kPcodecBatchBlocks &&
+      const bool second_bank = allow_pipeline && lossy && options_.fidelity_error_budget > 0.0 &&
+          multigroup &&
           ws_bytes_ <= std::numeric_limits<std::uint64_t>::max() - device_estimate &&
           admission.fits(device_estimate + ws_bytes_);
       const auto resident_bytes = device_estimate + (second_bank ? ws_bytes_ : 0);
@@ -767,7 +766,7 @@ class HipExecutionContext : public ExecutionContext {
         offset += length;
       }
     } else {
-      staging_->download_async(output, bytes, workspace_);
+      staging_->download_async(output, bytes, workspace_view().aos);
     }
     if constexpr (kProfiling) {
       stats_.bytes_d2h += bytes;

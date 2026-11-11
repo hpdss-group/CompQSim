@@ -303,14 +303,15 @@ bool all_zero_inputs(const std::vector<const compression::CompressedBlock*>& blo
 
 // A window owns at most one group on this rank. Persistence and publication
 // remain ordered even when the next admitted window supplies a second bank.
-template<class PrepareNext, class PollNext>
+template<class PrepareWindow, class PrepareNext, class PollNext>
 std::vector<compression::CompressedBlock> compute_window_groups(
     const Stage& stage, std::size_t stage_index, const StagePreparation& prep,
     const BlockGroupIterator& it, const WindowSchedule& window, const Options& options,
     ExecutionContext& context, const WindowInputs& inputs,
     const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
-    bool allow_zero_skip, GroupOperation* prepared, PrepareNext&& prepare_next,
-    PollNext&& poll_next) {
+    bool allow_zero_skip, GroupOperation* prepared, bool gate_before_admit,
+    PrepareWindow&& prepare_window, PrepareNext&& prepare_next, PollNext&& poll_next) {
+  if (!gate_before_admit) prepare_window();
   std::uint64_t my_outputs = 0;
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
     if (window.executor(g) == me) {
@@ -328,6 +329,7 @@ std::vector<compression::CompressedBlock> compute_window_groups(
                                  : group_input_blocks(it, g, bpg, inputs, state);
     const bool all_zero = !prepared && allow_zero_skip && all_zero_inputs(group_inputs);
     if (all_zero) {
+      if (gate_before_admit) prepare_window();
       // Linear gates preserve an all-zero group. Keep the same Zero packets and
       // quality order as the lossy encoder; exact trials must retain Raw output.
       for (const auto* src : group_inputs) {
@@ -357,6 +359,7 @@ std::vector<compression::CompressedBlock> compute_window_groups(
       if (prepared && op.gates_prelaunched() && std::getenv("COMPQSIM_RUNTIME_TRACE"))
         trace_group("S3_GATE", stage_index, g, me);
       op.start_gates();
+      if (gate_before_admit) prepare_window();
       auto* successor = prepare_next(1u - op.workspace_bank());
       while (!op.advance(successor)) poll_next();
       for (auto& block : op.take_outputs()) {
@@ -373,6 +376,9 @@ std::vector<compression::CompressedBlock> compute_window_groups(
       stats.groups++;
     }
   }
+  // Every rank participates in the same window collectives, including ranks
+  // with no local group in a shortened window.
+  if (gate_before_admit && my_outputs == 0) prepare_window();
   return outputs;
 }
 
@@ -793,6 +799,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const auto* retry_setting = std::getenv("COMPQSIM_S3_MPI_READY_RETRY");
     const bool retry_prefetch = R > 1 && retry_setting && std::strcmp(retry_setting, "1") == 0;
     const bool trace_prefetch = R > 1 && std::getenv("COMPQSIM_RUNTIME_TRACE");
+    const auto* early_gate_setting = std::getenv("COMPQSIM_S3_GATE_BEFORE_ADMIT");
+    const bool early_gate = R > 1 && overlap_groups && early_gate_setting &&
+                            std::strcmp(early_gate_setting, "1") == 0;
+    const auto* mpi_trace_setting = std::getenv("COMPQSIM_MPI_READY_TRACE");
+    const bool trace_mpi_ready = trace_prefetch && mpi_trace_setting &&
+                                 std::strcmp(mpi_trace_setting, "1") == 0;
 
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
       const AdmitResult res =
@@ -864,10 +876,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         inputs = complete_inputs(input_op, window, flow);
       }
 
-      // ---- ④:下一窗口三分支(先于计算 —— 集体与提交在计算推进间隙
-      // 发出,交换由此与当前计算重叠)。----
-      const std::uint64_t next_cursor = window.end_group();
-      if (next_cursor < group_count) {
+      const auto next_cursor = window.end_group();
+      std::int64_t posted_return_ns = 0;
+      auto prepare_window = [&] {
+        if (next_cursor >= group_count) return;
         std::uint64_t coexistence = 0, pending_payload = 0, pending_meta = 0;
         if (window_budget != 0 || kContractChecks) {
           const auto footprints = transient_footprints(
@@ -900,7 +912,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           prefetch.active = true;
         }
         // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
-      }
+        if (trace_mpi_ready && prefetch.active) {
+          posted_return_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+      };
 
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {
         if (!overlap_groups || !prefetch.active) return nullptr;
@@ -931,6 +947,17 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
             }
           }
           if (!ready_during_gates) {
+            if (trace_mpi_ready && retry_prefetch) {
+              const auto cutoff_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch()).count();
+              char line[192];
+              const int n = std::snprintf(line, sizeof line,
+                  "S3_GATE_CUTOFF stage=%zu group=%llu rank=%d posted_return_ns=%lld cutoff_ns=%lld\n",
+                  si, static_cast<unsigned long long>(g), me,
+                  static_cast<long long>(posted_return_ns), static_cast<long long>(cutoff_ns));
+              if (n > 0 && static_cast<std::size_t>(n) < sizeof line)
+                trace_line(line, static_cast<std::size_t>(n));
+            }
             if (trace_prefetch) trace_group("S3_MPI_MISS", si, g, me);
             return nullptr;
           }
@@ -959,7 +986,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       // The existing per-packet writeback and window publication are common.
       std::vector<compression::CompressedBlock> outputs = compute_window_groups(
           stage, si, prep, it, window, options, context, inputs, state, bpg, me, stats,
-          controlled && !proposal.exact, prepared ? &*prepared : nullptr, prepare_next, poll_next);
+          controlled && !proposal.exact, prepared ? &*prepared : nullptr,
+          early_gate && next_cursor < group_count, prepare_window, prepare_next, poll_next);
       publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound,
                       controlled ? nullptr : &local_attempt_storage_bytes);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。

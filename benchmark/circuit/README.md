@@ -10,11 +10,13 @@ corpus_bench.py 当前只组织 20q 四类电路、四 profile 的固定 pcodec 
 
 ## 单实例
 
+按[开发指南](../../docs/development.md#构建)检出固定的 hipPFPL 提交并设置 COMPQSIM_HIPPFPL_SOURCE_DIR，再从仓库根目录运行。
+
     source /opt/dtk-26.04/env.sh
     cmake --preset hip-release -DCOMPQSIM_BUILD_BENCHMARKS=ON \
       -DCMAKE_HIP_COMPILER=/opt/dtk-26.04/llvm/bin/clang++ \
       -DCMAKE_HIP_ARCHITECTURES=gfx936 -DCOMPQSIM_WITH_MPI=ON \
-      -DCOMPQSIM_HIPPFPL_SOURCE_DIR=/workspace/hipPFPL-dev-compqsim
+      -DCOMPQSIM_HIPPFPL_SOURCE_DIR="$COMPQSIM_HIPPFPL_SOURCE_DIR"
     cmake --build --preset hip-release --target compqsim_circuit_bench compqsim_reference_export -j8
     mpirun -np 1 build/hip-release/compqsim_circuit_bench \
       --qasm circuit.qasm --meta circuit.meta \

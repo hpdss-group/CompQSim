@@ -12,14 +12,22 @@ cmake --build --preset cpu-release -j8
 ctest --preset cpu-release --output-on-failure
 ```
 
-设备构建只使用 cmake/hippfpl.cmake 固定的 hipPFPL 提交，当前容器目录为 /workspace/hipPFPL-dev-compqsim。构建校验 HEAD 与源码状态，通过 add_subdirectory(EXCLUDE_FROM_ALL) 在 CompQSim 构建树内连接 hippfpl::fp32，不写依赖目录。标量入口使用 hippfpl::Codec<float>，批入口使用 hippfpl::BatchCodecF32，均由 CodecKind 选择 Raw/XOR/Pcodec。批上下文借用 CompQSim 的工作流，输入就绪后提交，完成后按原顺序消费；工作槽须在消费和持久化完成后才能复用。SDK estimate 是包容量、设备工作区和锁页 Host 工作区的唯一来源；后者计入 Host 预算与 external ledger。
+设备构建需要访问 hipPFPL 仓库。在 CompQSim 根目录获取固定提交：
+
+```bash
+git clone --branch develop https://github.com/moranzhiyuan/hipPFPL.git ../hipPFPL
+git -C ../hipPFPL switch --detach 69747ea2b44abcbef19ddd1b3e369e6d91655228
+export COMPQSIM_HIPPFPL_SOURCE_DIR="$(cd ../hipPFPL && pwd)"
+```
+
+CMake 通过 cmake/hippfpl.cmake 校验 hipPFPL 的 HEAD 与源码状态，通过 add_subdirectory(EXCLUDE_FROM_ALL) 在 CompQSim 构建树内连接 hippfpl::fp32，不写依赖目录。标量入口使用 hippfpl::Codec<float>，批入口使用 hippfpl::BatchCodecF32，均由 CodecKind 选择 Raw/XOR/Pcodec。批上下文借用 CompQSim 的工作流，输入就绪后提交，完成后按原顺序消费；工作槽须在消费和持久化完成后才能复用。SDK estimate 是包容量、设备工作区和锁页 Host 工作区的唯一来源；后者计入 Host 预算与 external ledger。
 
 ```bash
 source /opt/dtk-26.04/env.sh
 cmake --preset hip-release \
     -DCMAKE_HIP_COMPILER=/opt/dtk-26.04/llvm/bin/clang++ \
     -DCMAKE_HIP_ARCHITECTURES=gfx936 -DCOMPQSIM_WITH_MPI=ON \
-    -DCOMPQSIM_HIPPFPL_SOURCE_DIR=/workspace/hipPFPL-dev-compqsim \
+    -DCOMPQSIM_HIPPFPL_SOURCE_DIR="$COMPQSIM_HIPPFPL_SOURCE_DIR" \
     -DCOMPQSIM_CATCH2_SOURCE=/path/to/Catch2-v3.5.2
 cmake --build --preset hip-release -j8
 export LD_LIBRARY_PATH=/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib:/opt/dtk-26.04/.hyhal/hydm/lib:/opt/mpi/lib

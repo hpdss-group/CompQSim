@@ -1,19 +1,13 @@
 {
   "version": 6,
-  "cmakeMinimumRequired": {
-    "major": 3,
-    "minor": 25,
-    "patch": 0
-  },
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
   "configurePresets": [
     {
       "name": "base",
       "hidden": true,
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
-      "cacheVariables": {
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
-      }
+      "cacheVariables": { "CMAKE_EXPORT_COMPILE_COMMANDS": "ON" }
     },
     {
       "name": "hip-base",
@@ -39,9 +33,7 @@
       "name": "hip-release",
       "displayName": "HIP release (toolchain via CMakeUserPresets.json)",
       "inherits": "hip-base",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
-      }
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
     },
     {
       "name": "cpu-debug",
@@ -65,51 +57,15 @@
     }
   ],
   "buildPresets": [
-    {
-      "name": "hip-debug",
-      "configurePreset": "hip-debug"
-    },
-    {
-      "name": "hip-release",
-      "configurePreset": "hip-release"
-    },
-    {
-      "name": "cpu-debug",
-      "configurePreset": "cpu-debug"
-    },
-    {
-      "name": "cpu-release",
-      "configurePreset": "cpu-release"
-    }
+    { "name": "hip-debug", "configurePreset": "hip-debug" },
+    { "name": "hip-release", "configurePreset": "hip-release" },
+    { "name": "cpu-debug", "configurePreset": "cpu-debug" },
+    { "name": "cpu-release", "configurePreset": "cpu-release" }
   ],
   "testPresets": [
-    {
-      "name": "hip-debug",
-      "configurePreset": "hip-debug",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "hip-release",
-      "configurePreset": "hip-release",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "cpu-debug",
-      "configurePreset": "cpu-debug",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
-      "name": "cpu-release",
-      "configurePreset": "cpu-release",
-      "output": {
-        "outputOnFailure": true
-      }
-    }
+    { "name": "hip-debug", "configurePreset": "hip-debug", "output": { "outputOnFailure": true } },
+    { "name": "hip-release", "configurePreset": "hip-release", "output": { "outputOnFailure": true } },
+    { "name": "cpu-debug", "configurePreset": "cpu-debug", "output": { "outputOnFailure": true } },
+    { "name": "cpu-release", "configurePreset": "cpu-release", "output": { "outputOnFailure": true } }
   ]
 }

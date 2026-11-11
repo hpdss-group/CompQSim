@@ -1,0 +1,25 @@
+{
+  "name": "smoke",
+  "description": "快速回归:验证 runner/sweep/汇总链路与两类验证档可用;分钟级完成。",
+  "notes": "语料:utils/mqt_corpus/generate.sh performance --families ghz,qft,wstate --sizes 20,24",
+  "chains": false,
+  "defaults": {
+    "ranks": [1],
+    "modes": ["blocked-raw", "blocked-hipszp"],
+    "b": 20,
+    "g": 26,
+    "repeats": 3,
+    "warmup": 1,
+    "timeout_s": 900,
+    "verify": "auto",
+    "fidelity_min": 0.99,
+    "norm_tol": 0.001,
+    "epsilon": {"alpha": 0.001},
+    "queries": 0
+  },
+  "runs": [
+    {"family": "ghz", "sizes": [20, 24]},
+    {"family": "wstate", "sizes": [20]},
+    {"family": "qft", "sizes": [24]}
+  ]
+}

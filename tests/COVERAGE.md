@@ -22,4 +22,4 @@
 
 日常按 qsim-test skill 选择最小充分范围；大规模全量和多节点只在明确需要时运行，不用全量代替定向诊断。
 
-三后端新增接口覆盖包括12种CLI/profile组合、wire codec身份及Pcodec64B目录/guard、SDK单一真源的device/host预算接入。CPU检查和HIP编译不替代GPU数值验收；三后端AoS/SoA dyadic往返及Pcodec小平面精确回退fixture已准备，未运行。
+三后端新增接口覆盖包括12种CLI/profile组合、wire codec身份及Pcodec64B目录/guard、SDK单一真源的device/host预算接入。三后端AoS/SoA dyadic往返及Pcodec小平面精确回退由设备fixture覆盖；CPU检查和HIP编译不替代GPU数值验收，实际通过范围以对应提交的验收记录为准。

@@ -479,6 +479,7 @@ void apply_gates(ComplexView amps, std::size_t dim, const PreparedGate* gates, s
   check_apply_args(layout == WorkspaceLayout::kAoS ? static_cast<const void*>(amps.aos)
                                                 : static_cast<const void*>(amps.real),
                    dim, gates, count);
+  if (count == 0) return;
   if (layout == WorkspaceLayout::kSoA && (!amps.imaginary || amps.real == amps.imaginary))
     throw std::invalid_argument("compqsim: SoA gates require distinct real and imaginary planes");
   if (layout == WorkspaceLayout::kAoS)

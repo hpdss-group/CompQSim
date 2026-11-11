@@ -297,3 +297,14 @@ TEST_CASE("soa_gate_views_validate_before_any_gate_submission", "[hip][executor]
   const auto unchanged = buffers.compare();
   REQUIRE(std::memcmp(unchanged.data(), initial.data(), initial.size() * sizeof(float2)) == 0);
 }
+
+TEST_CASE("empty gate sequences ignore workspace pointers in either layout", "[executor][empty-gates]") {
+  for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+    CAPTURE(layout);
+    CHECK_NOTHROW(compqsim::backend::hip::apply_gates(
+        ComplexView{}, 0, nullptr, 0, nullptr, layout));
+  }
+  float unused = 0.0f;
+  CHECK_NOTHROW(compqsim::backend::hip::apply_gates(
+      {nullptr, &unused, &unused}, 3, nullptr, 0, nullptr, WorkspaceLayout::kSoA));
+}

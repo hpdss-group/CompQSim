@@ -2,6 +2,7 @@
 
 compqsim_circuit_bench 只运行 triangle-aos、triangle-soa、rss-aos、rss-soa。
 四者均可选 --codec pfpl_raw、pfpl_xor 或 pcodec；默认 triangle-aos 与 pfpl_raw。Raw/Zero 仅为内部精确存储、回退与参考基础。
+corpus_bench.py 当前只组织四 profile 的默认 pfpl_raw 队列，不是三后端十二组合的通用运行／汇总入口。
 原来的其他算法、mode、固定 ABS、裸 RMS、proposal、predictor、独立 H 参数入口均报退役错误。
 
 ## 单实例

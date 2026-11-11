@@ -98,9 +98,6 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
     std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
     const std::uint64_t bytes =
         static_cast<std::uint64_t>(block.meta.amplitude_count) * sizeof(StateAmplitude);
-    if (block.meta.payload_len != bytes) {
-      throw_invalid("raw block payload length mismatch");
-    }
     if (block.payload.tier == MemoryTier::kDevice) {
       // 设备驻留 Raw 块:经查询上下文取回(恒等上传直达工作集)。
       if (!query_context) {
@@ -115,10 +112,6 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
     }
     std::memcpy(amps.data(), memory::block_payload_read(block), bytes);
     return amps;
-  }
-  if (!compression::is_lossy_codec(block.meta.codec)) {
-    throw std::runtime_error("compqsim: unknown block codec \"" + block.meta.codec +
-                             "\" in query decode");
   }
   if (!query_context) {
     query_context = create_query_context(options, layout);
@@ -339,6 +332,10 @@ double SimulationResult::norm() {
     // 流式:只遍历本 rank 当前持有的块(每块全局恰被一个持有者归约 ——
     // 发布/撤销不变量保证;不经单块缓存)。
     impl_->state.for_each_held([&](BlockId, const compression::CompressedBlock& block) {
+      if (block.meta.codec == compression::kCodecZero) {
+        compression::validate_block_meta(block.meta);
+        return;
+      }
       for (const Amplitude amp : decode_state_block(block, impl_->state, impl_->options,
                                                    impl_->query_context)) {
         partial += std::norm(amp);
@@ -383,6 +380,10 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
     // 流式:只遍历本 rank 当前持有的块(每块全局恰一次)。块内低位变化、
     // 高位恒定:块基址贡献固定符号因子(mask & base 天然只剩高位)。
     impl_->state.for_each_held([&](BlockId id, const compression::CompressedBlock& blk) {
+      if (blk.meta.codec == compression::kCodecZero) {
+        compression::validate_block_meta(blk.meta);
+        return;
+      }
       const std::uint64_t base = id << b;
       const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
       const double block_sign = high_parity_odd ? -1.0 : 1.0;

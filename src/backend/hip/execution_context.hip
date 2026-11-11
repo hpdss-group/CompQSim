@@ -350,6 +350,14 @@ class HipExecutionContext : public ExecutionContext {
     gate_submission_active_ = false;
   }
 
+  bool overlap_gates_running(unsigned bank) override {
+    if (!gate_stream_ || !gate_wait_pending_[bank]) return false;
+    const auto status = hipEventQuery(gate_done_[bank]);
+    if (status == hipErrorNotReady) return true;
+    hip_check(status, "query group gate completion");
+    return false;
+  }
+
   void wait_overlap_gates() override {
     if (!gate_stream_ || !gate_wait_pending_[workspace_bank_]) return;
     hip_check(hipStreamWaitEvent(stream_, gate_done_[workspace_bank_], 0), "wait for group gates");

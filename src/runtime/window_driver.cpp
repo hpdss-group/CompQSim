@@ -41,6 +41,7 @@
 #include "runtime/runtime.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
+#include "spin_backoff.hpp"
 
 namespace compqsim {
 namespace {
@@ -789,6 +790,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       std::optional<GroupOperation> ready_group;
     } prefetch;
     const bool overlap_groups = controlled && !proposal.exact && context.stage_pipeline_enabled();
+    const auto* retry_setting = std::getenv("COMPQSIM_S3_MPI_READY_RETRY");
+    const bool retry_prefetch = R > 1 && retry_setting && std::strcmp(retry_setting, "1") == 0;
+    const bool trace_prefetch = R > 1 && std::getenv("COMPQSIM_RUNTIME_TRACE");
 
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
       const AdmitResult res =
@@ -899,19 +903,50 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       }
 
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {
-        if (!overlap_groups || !prefetch.active || !prefetch.op.poll()) return nullptr;
-        // Only ready exchanges are completed early. The same window remains
-        // admitted and is published by the next iteration in the original order.
+        if (!overlap_groups || !prefetch.active) return nullptr;
+        // Checked multi-rank complete() has a collective rendezvous. Leave it
+        // in the original common window sequence, even if the local requests are ready.
+        if constexpr (kContractChecks) {
+          if (R > 1) return nullptr;
+        }
         const auto& next = prefetch.window;
         auto g = next.first_group();
         while (g < next.end_group() && next.executor(g) != me) ++g;
         if (g == next.end_group()) return nullptr;
+
+        bool retried = false;
+        if (!prefetch.op.poll()) {
+          bool ready_during_gates = false;
+          if (retry_prefetch) {
+            const auto current_bank = 1u - bank;
+            SpinBackoff backoff;
+            // The current gate event is already needed before compression.
+            // Advance only the outstanding requests during this interval.
+            while (context.overlap_gates_running(current_bank)) {
+              if (prefetch.op.poll()) {
+                ready_during_gates = context.overlap_gates_running(current_bank);
+                break;
+              }
+              backoff.pause();
+            }
+          }
+          if (!ready_during_gates) {
+            if (trace_prefetch) trace_group("S3_MPI_MISS", si, g, me);
+            return nullptr;
+          }
+          retried = true;
+        }
+
+        // Use the shared decoder before the current group starts native
+        // compression. Publication stays in the original window order.
         prefetch.ready_inputs.emplace(complete_inputs(prefetch.op, next, prefetch.flow));
         auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state);
         if (all_zero_inputs(blocks)) return nullptr;
         prefetch.ready_group.emplace(stage, prep, it, g, options, context, std::move(blocks),
                                     std::vector<bool>(static_cast<std::size_t>(bpg), true),
                                     state.reconstruction_gain(), bank);
+        if (trace_prefetch)
+          trace_group(retried ? "S3_MPI_RETRY_HIT" : "S3_MPI_FIRST_HIT", si, g, me);
         return &*prefetch.ready_group;
       };
       auto poll_next = [&] {
@@ -944,6 +979,20 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     }
     if (controlled) {
       context.synchronize();
+      if (trace_prefetch) {
+        const auto end = std::chrono::steady_clock::now();
+        const auto end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            end.time_since_epoch()).count();
+        const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            end - attempt_start).count();
+        char line[160];
+        const int n = std::snprintf(line, sizeof line,
+            "S3_RANK_DRAIN stage=%zu attempt=%u rank=%d end_ns=%lld elapsed_ns=%lld\n",
+            si, proposal.attempt, me, static_cast<long long>(end_ns),
+            static_cast<long long>(elapsed_ns));
+        if (n > 0 && static_cast<std::size_t>(n) < sizeof line)
+          trace_line(line, static_cast<std::size_t>(n));
+      }
       auto quality_blocks = context.take_trial_quality();
       auto& manager = memory::MemoryManager::instance();
       const std::string quality_key = "trial-quality:" + std::to_string(candidate->storage_set());

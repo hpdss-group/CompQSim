@@ -9,6 +9,10 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <tuple>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -368,17 +372,32 @@ void require_replay_from_source(bool last) {
 // Move sparse support between groups/slots, including a Zero first slot with
 // a live later slot. The batch variant seeds four live blocks in one group,
 // so Raw/XOR cannot silently fall back to singleton scalar compression.
-void require_sparse_zero_groups(Options options, bool reject = false, bool batched = false,
-                                bool pipeline = false) {
+struct SparseReceipt {
+  RunStats stats;
+  StorageSummary storage;
+  std::vector<std::complex<double>> amplitudes;
+  double h = 0;
+  std::uint64_t banks = 0;
+};
+struct PipelineSetting {
+  bool had_prior = std::getenv("COMPQSIM_S3_PIPELINE") != nullptr;
+  std::string saved = had_prior ? std::getenv("COMPQSIM_S3_PIPELINE") : "";
+  explicit PipelineSetting(bool on) { ::setenv("COMPQSIM_S3_PIPELINE", on ? "1" : "0", 1); }
+  ~PipelineSetting() { if (had_prior) ::setenv("COMPQSIM_S3_PIPELINE", saved.c_str(), 1);
+                      else ::unsetenv("COMPQSIM_S3_PIPELINE"); }
+};
+SparseReceipt require_sparse_zero_groups(Options options, bool reject = false, bool batched = false,
+                                bool pipeline = false, unsigned test_b = 0, unsigned test_g = 0) {
   const auto session = execution_session_info();
-  const unsigned b = batched ? 16 : 12;  // Scalar Pcodec planes require at least 4096 values.
+  const unsigned b = test_b ? test_b : batched ? 16 : 12;  // Scalar Pcodec planes require at least 4096 values.
   options.block_qubits = b;
-  // The admitted pipeline requires a full B64 native capacity: 2^(g-b)=64.
-  options.group_qubits = b + (pipeline ? 6 : batched ? 2 : 1);
-  unsigned n = pipeline ? options.group_qubits + 1 : b + 4;
+  // Geometry, not a batching switch, selects the native capacity.
+  options.group_qubits = test_g ? test_g : b + (pipeline ? 6 : batched ? 2 : 1);
+  unsigned n = pipeline ? std::max<unsigned>(b + 4, options.group_qubits + 1) : b + 4;
   if (pipeline)
     while ((std::uint64_t{1} << (n - options.group_qubits)) < 2 * std::uint64_t(session.size)) ++n;
   CircuitBuilder builder(n);
+  if (test_b) builder.ry(.37, 0).rz(.29, 0);  // Both planes are live before compression.
   if (batched) builder.h(b).h(b + 1);
   // Seed successive groups so early loading cannot be hidden by an all-Zero
   // successor. Initial sparse stages still exercise Zero skips and regrouping.
@@ -403,9 +422,14 @@ void require_sparse_zero_groups(Options options, bool reject = false, bool batch
   if (session.size == 2) REQUIRE(comm::allreduce_and(migrations > 0));
   auto& manager = memory::MemoryManager::instance();
   REQUIRE(comm::allreduce_and(manager.sets_empty()));
+  SparseReceipt receipt;
   {
     RejectingQualityContext context(create_execution_context(options, planned), false, reject);
-    if (pipeline) REQUIRE(comm::allreduce_and(context.stage_pipeline_enabled()));
+    const bool enabled = context.stage_pipeline_enabled();
+    if (pipeline) {
+      const char* setting = std::getenv("COMPQSIM_S3_PIPELINE");
+      REQUIRE(comm::allreduce_and(enabled == (!setting || std::string(setting) != "0")));
+    }
     CompressedState state(planned.layout, session.rank, session.size);
     initialize_state(state, options, context);
     comm::MpiBlockExchange exchange(exchange_config(options, planned.layout));
@@ -432,8 +456,10 @@ void require_sparse_zero_groups(Options options, bool reject = false, bool batch
       if (reported[i].accepted) CHECK(reported[i].stage == accepted++);
     }
     CHECK(accepted == planned.stages.size());
-    if (pipeline && !(kContractChecks && session.size > 1))
-      CHECK(comm::allreduce_sum_u64(secondary_selections) > 0);
+    receipt.banks = comm::allreduce_sum_u64(secondary_selections);
+    if (pipeline && enabled && !(kContractChecks && session.size > 1) &&
+        (!test_b || session.size == 1))
+      CHECK(receipt.banks > 0);
     const auto total_skipped = comm::allreduce_sum_u64(skipped);
     const auto native_calls = comm::allreduce_sum_u64(context.stats().native_compress_calls);
     if (batched)
@@ -448,6 +474,7 @@ void require_sparse_zero_groups(Options options, bool reject = false, bool batch
       CHECK(native_calls > 0);   // The 12-way matrix also enters each real native backend.
       if (reject) CHECK(context.trials.size() == 7 * planned.stages.size());
     }
+    receipt.stats = context.stats();
     auto result = make_simulation_result(std::move(state), std::move(distribution),
         circuit.global_phase, context.stats(), options, comm::allocate_run_id());
     auto reference = circuit;
@@ -467,13 +494,19 @@ void require_sparse_zero_groups(Options options, bool reject = false, bool batch
     if (pipeline)
       for (auto& index : indices) index = ((index >> 1) << b) | (index & 1);
     const auto actual = result.amplitudes(indices);
+    receipt.amplitudes = actual;
     if (pipeline) {
       double support_norm2 = 0.0;
       for (const auto amplitude : actual) support_norm2 += std::norm(amplitude);
       const auto full_norm = result.norm();
       // Both measure the actual state. Any amplitude in omitted basis states
       // increases only the complete streamed norm.
-      CHECK(std::abs(full_norm * full_norm - support_norm2) < 1e-10);
+      // Query materialization may apply a non-unit gain in FP32, whereas norm()
+      // scales the reduced norm analytically. Account only for that rounding.
+      const double scaling_roundoff = test_b &&
+          receipt.stats.compression_trials.back().reconstruction_gain != 1.0f
+          ? 4 * std::numeric_limits<float>::epsilon() * full_norm * full_norm : 0.0;
+      CHECK(std::abs(full_norm * full_norm - support_norm2) < 1e-10 + scaling_roundoff);
     }
     REQUIRE(comm::allreduce_and(actual.size() == expected.size()));
     bool finite = true, correct_sign = true;
@@ -495,18 +528,23 @@ void require_sparse_zero_groups(Options options, bool reject = false, bool batch
       test::require_fp32_amplitudes_close(actual, expected, test::kFp32Short);
     // Lossy quantization may change magnitude even for exact basis gates.
     // Check raw H independently, without normalization or phase alignment.
-    CHECK(1.0 - std::abs(1.0 - std::norm(overlap)) >= .999);
+    receipt.h = 1.0 - std::abs(1.0 - std::norm(overlap));
+    CHECK(receipt.h >= .999);
     CHECK(outside_support == 0.0);
     CHECK(correct_sign);
-    CHECK(phase_error <= test::kFp32Short.atol);
+    // The original basis fixture has an exact relative phase. General RY/RZ
+    // input permits the independently checked lossy H error in either plane.
+    if (!test_b) CHECK(phase_error <= test::kFp32Short.atol);
     const auto storage = result.storage_summary();
+    receipt.storage = storage;
     CHECK(storage.block_count == planned.layout.num_blocks());
     // Y/CZ may create signed zeros in materialized groups. These need not use
     // the canonical Zero packet, while skipped groups must still remain Zero.
-    if (options.fidelity_error_budget != 0.0 && !reject)
+    if (!test_b && options.fidelity_error_budget != 0.0 && !reject)
       CHECK(storage.zero_blocks > 0);
   }
   CHECK(manager.sets_empty());
+  return receipt;
 }
 
 }  // namespace
@@ -595,6 +633,83 @@ TEST_CASE("two group workspaces preserve rejected source replay and exact fallba
   options.fidelity_strategy = FidelityStrategy::kRss;
   options.codec = "pcodec";
   require_sparse_zero_groups(options, true, true, true);
+}
+
+TEST_CASE("adaptive group pipelines preserve scalar and native width trajectories",
+          "[integration][transaction][adaptive-pipeline]") {
+  for (const auto [b, g] : {std::pair{16u, 22u}, {16u, 21u}, {16u, 20u},
+                           {16u, 18u}, {16u, 17u}, {12u, 13u}}) {
+    auto options = transaction_options();
+    options.fidelity_strategy = FidelityStrategy::kRss;
+    options.fidelity_layout = FidelityLayout::kPlanar;
+    options.codec = "pcodec";
+    SparseReceipt off, on;
+    { PipelineSetting setting(false); off = require_sparse_zero_groups(options, false, b == 16, true, b, g); }
+    { PipelineSetting setting(true); on = require_sparse_zero_groups(options, false, b == 16, true, b, g); }
+    CAPTURE(b, g, execution_session_info().size, on.banks);
+    const auto capacity = b == 16 ? std::uint64_t{1} << (g - b) : 0;
+    CHECK(off.stats.native_batch_capacity_blocks == capacity);
+    CHECK(on.stats.native_batch_capacity_blocks == capacity);
+    CHECK(off.banks == 0);
+    CHECK(off.h == on.h);
+    CHECK(off.amplitudes == on.amplitudes);  // Entire active support; no normalization.
+    CHECK(off.storage.serialized_state_bytes == on.storage.serialized_state_bytes);
+    CHECK(off.storage.reconstruction_gain == on.storage.reconstruction_gain);
+    CHECK(off.stats.encode_round_error_bounds == on.stats.encode_round_error_bounds);
+    REQUIRE(off.stats.stage_storage.size() == on.stats.stage_storage.size());
+    for (std::size_t i = 0; i < off.stats.stage_storage.size(); ++i)
+      CHECK(off.stats.stage_storage[i].stored_bytes == on.stats.stage_storage[i].stored_bytes);
+    REQUIRE(off.stats.compression_trials.size() == on.stats.compression_trials.size());
+    const auto key = [](const CompressionTrialStats& t) {
+      return std::tie(t.stage, t.attempt, t.accepted, t.feasible, t.search_probe, t.exact,
+          t.absolute_bound, t.compensated_retry, t.input_reconstruction_gain,
+          t.reconstruction_gain, t.angle, t.log_norm, t.raw_bytes, t.stored_bytes);
+    };
+    for (std::size_t i = 0; i < off.stats.compression_trials.size(); ++i)
+      CHECK(key(off.stats.compression_trials[i]) == key(on.stats.compression_trials[i]));
+    if (execution_session_info().rank == 0)
+      std::cout << "ADAPTIVE b=" << b << " g=" << g << " capacity=" << capacity
+                << " banks=" << on.banks << " H=" << on.h << '\n';
+  }
+  // AoS exercises its own output readback while the other bank is active.
+  auto options = transaction_options();
+  options.codec = "pcodec";
+  options.fidelity_strategy = FidelityStrategy::kRss;
+  options.fidelity_layout = FidelityLayout::kInterleaved;
+  PipelineSetting enabled(true);
+  require_sparse_zero_groups(options, false, true, true, 16, 18);
+}
+
+TEST_CASE("adaptive pipeline respects the original private memory admission",
+          "[integration][transaction][adaptive-pipeline][budget]") {
+  auto options = transaction_options();
+  options.block_qubits = 16; options.group_qubits = 22;
+  options.fidelity_layout = FidelityLayout::kPlanar;
+  options.codec = "pcodec";
+  const auto planned = plan(transaction_circuit(execution_session_info().size, 24, 22), options);
+  auto& manager = memory::MemoryManager::instance();
+  REQUIRE(manager.sets_empty());
+  manager.reclaim_idle(true);
+  std::uint64_t occupied = 0;
+  {
+    PipelineSetting disabled(false);
+    const auto context = create_execution_context(options, planned);
+    REQUIRE(context->stats().native_batch_capacity_blocks == 64);
+    occupied = manager.device_occupied_bytes(options.device_id);
+  }
+  constexpr std::uint64_t mib = 1u << 20;
+  options.device_memory_budget_mb = (occupied + mib - 1) / mib;
+  PipelineSetting enabled(true);
+  {
+    const auto context = create_execution_context(options, planned);
+    CHECK(context->stats().native_batch_capacity_blocks == 64);
+    CHECK_FALSE(context->stage_pipeline_enabled());  // B64 fits; another dense bank does not.
+  }
+  REQUIRE(options.device_memory_budget_mb > 16);
+  options.device_memory_budget_mb -= 16;
+  const auto context = create_execution_context(options, planned);
+  CHECK(context->stats().native_batch_capacity_blocks < 64);
+  CHECK(context->stats().native_batch_capacity_blocks > 0);
 }
 
 TEST_CASE("skipped Zero quality obeys trial activation capacity and reset",

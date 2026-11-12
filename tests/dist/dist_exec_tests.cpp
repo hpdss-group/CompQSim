@@ -27,6 +27,7 @@
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
 #include "communication/mpi_session.hpp"
+#include "communication/wire_format.hpp"
 #include "runtime/errors.hpp"
 #include "runtime/simulate_internal.hpp"
 #include "runtime/window_scheduler.hpp"
@@ -254,6 +255,33 @@ TEST_CASE("execution covers each planned group exactly once with exact results",
   CHECK(result.stats().groups == total_groups);
 #endif
   std::remove(trace_path.c_str());
+}
+
+TEST_CASE("raw stage storage is global without a storage reduction",
+          "[dist][raw][storage]") {
+  // Raw stages always rewrite the complete state with fixed-length blocks.
+  // The global stored-byte figure must therefore match the complete packet
+  // reported by storage_summary() without a separate reduction.
+  const Circuit circuit = layered_random_circuit(7, 3, 90210u);
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 2;
+  options.group_qubits = 4;
+
+  auto result = compqsim::simulate(circuit, options);
+  const auto storage = result.storage_summary();
+  const auto& stages = result.stats().stage_storage;
+  REQUIRE_FALSE(stages.empty());
+  CHECK(storage.raw_blocks == storage.block_count);
+  CHECK(storage.state_metadata_bytes == 0);
+  const std::uint64_t expected = storage.raw_state_bytes +
+      compqsim::communication::kEnvelopePrefixSize * storage.block_count;
+  CHECK(storage.serialized_state_bytes == expected);
+  for (const auto& stage : stages) {
+    CHECK(stage.raw_bytes == storage.raw_state_bytes);
+    CHECK(stage.stored_bytes == expected);
+  }
+  CHECK(stages.back().stored_bytes == storage.serialized_state_bytes);
 }
 
 TEST_CASE("collective queries agree with the reference", "[dist][query]") {

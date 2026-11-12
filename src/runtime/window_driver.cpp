@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "communication/mpi_session.hpp"
+#include "communication/wire_format.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "compression/compensated_response.hpp"
@@ -386,8 +387,7 @@ std::vector<compression::CompressedBlock> compute_window_groups(
 // 共存峰值仅契约/统计构建维护(正式构建不执行 pending 累计)。
 void publish_outputs(CompressedState& state, const Options& options,
                      std::vector<compression::CompressedBlock> outputs,
-                     std::uint64_t block_bytes, std::uint64_t capacity_bound,
-                     std::uint64_t* serialized_bytes = nullptr) {
+                     std::uint64_t block_bytes, std::uint64_t capacity_bound) {
   [[maybe_unused]] std::uint64_t pending_bytes = 0;
   for (auto& block : outputs) {
     if (block.meta.payload_len > capacity_bound) {
@@ -402,9 +402,6 @@ void publish_outputs(CompressedState& state, const Options& options,
     if constexpr (kContractChecks || kProfiling) {
       pending_bytes += block.meta.payload_len;
     }
-    if (serialized_bytes)
-      *serialized_bytes += communication::envelope_header_size(block.meta) +
-                           std::uint64_t(block.meta.payload_len);
     state.publish(std::move(block));  // 发布:替换或安装当前记录
   }
   if constexpr (kContractChecks || kProfiling) {
@@ -681,7 +678,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           ? 0
           : options.window_host_budget_mb << 20;
   RunStats& stats = context.stats();
-  const std::size_t stage_storage_begin = stats.stage_storage.size();
 
   // 当前分布:初始轮转;每 Stage 完成后演化为该 Stage 的 executor 分布。
   // Stage 内组不相交 ⇒ 窗口 N+1 的输入源仍是上一 Stage 的分布(未被本
@@ -751,7 +747,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     double rejected_tail_factor = 0.0;
     while (!accepted_stage) {
     const auto attempt_start = std::chrono::steady_clock::now();
-    std::uint64_t local_attempt_storage_bytes = 0;
     compression::TrialProposal proposal;
     double absolute_bound = 0.0;
     std::unique_ptr<CompressedState> candidate;
@@ -967,8 +962,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           stage, si, prep, it, window, options, context, inputs, state, bpg, me, stats,
           controlled && !proposal.exact, prepared ? &*prepared : nullptr,
           early_gate && next_cursor < group_count, prepare_window, prepare_next, poll_next);
-      publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound,
-                      controlled ? nullptr : &local_attempt_storage_bytes);
+      publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
       if (!controlled) {
         for (const BlockId id : flow.sent_ids) state.retract(id);
@@ -1361,10 +1355,14 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     } else {
       current = std::move(next_distribution);
       accepted_stage = true;
-      // Every output block was counted once while publishing host metadata.
-      // Charge global state metadata on one rank before the deferred sum.
-      accepted_storage_bytes = local_attempt_storage_bytes +
-          (me == 0 ? state.state_metadata_bytes() : 0);
+      // Raw stage outputs are the complete state: every block is Raw with the
+      // same fixed payload and envelope, so the global stored bytes follow
+      // directly from the layout. No per-stage or deferred collective is
+      // needed; metadata is a whole-state scalar counted exactly once.
+      accepted_storage_bytes =
+          plan.layout.num_blocks() *
+              (block_bytes + communication::kEnvelopePrefixSize) +
+          state.state_metadata_bytes();
     }
     }  // Whole-stage attempt, replayed from the unchanged source on rejection.
     stats.stage_storage.push_back(
@@ -1376,19 +1374,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // 无关,恒记录(D3 数值契约)。
     stats.encode_round_error_bounds.push_back(
         controlled ? accepted_max_bound : 0.0);
-  }
-
-  // H uses its global candidate counts. Raw needs only one
-  // host-only batched reduction at the end, with no new per-stage collective;
-  // a singleton already owns the complete count and needs no reduction.
-  if (!controlled && R > 1 && stats.stage_storage.size() > stage_storage_begin) {
-    std::vector<std::uint64_t> stored_bytes;
-    stored_bytes.reserve(stats.stage_storage.size() - stage_storage_begin);
-    for (std::size_t i = stage_storage_begin; i < stats.stage_storage.size(); ++i)
-      stored_bytes.push_back(stats.stage_storage[i].stored_bytes);
-    communication::allreduce_sum_u64_span(stored_bytes.data(), stored_bytes.size());
-    for (std::size_t i = 0; i < stored_bytes.size(); ++i)
-      stats.stage_storage[stage_storage_begin + i].stored_bytes = stored_bytes[i];
   }
 
   if constexpr (kProfiling) {

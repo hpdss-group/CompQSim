@@ -7,7 +7,7 @@
 | 目录 | 类别 | 状态 |
 |---|---|---|
 | `gate_kernel/` | 门 kernel（单门：索引策略/线程配置/位置与规模扫描、bit0 病理消融） | P1 已交付 |
-| `circuit/` | **统一电路级端到端**（冻结 MQT 电路 + 结构化 JSONL + 预热/重复计时 + 分层数值验证；含 `configs/` 四档作业清单与 `scripts/` sweep/汇总驱动） | P0 已交付 |
+| `circuit/` | **统一电路级端到端**（冻结 MQT 电路 + 结构化 JSONL + 预热/重复计时 + 分层数值验证；含当前 `corpus_bench` 与历史 `sweep`/汇总驱动及 `configs/`） | P0 已交付 |
 
 性能基准目标需要 HIP，电路端到端基准还需要 MPI。`compqsim_reference_export` 可在 CPU 构建中生成。基准程序不作为 CTest 测试注册。
 测量协议与选型规则见 `gate_kernel/README.md`（后续类别沿用同一协议：
@@ -19,12 +19,13 @@ ADR）。电路输入不入库，由顶层 `corpus/`（本地生成）或显式�
 - 语料生成（离线、一次性，钉版本入口）：`utils/mqt_corpus/generate.sh performance`
   → `corpus/mqtbench-performance/`（10 族 × 规模档，含 SHA-256 冻结
   manifest；与正确性金值档 `corpus/mqtbench/` 完全独立）。
-- 原版运行（配套 develop 基准程序）：`compqsim_circuit_bench`（单实例，直接可复现）+
-  `benchmark/circuit/scripts/sweep.py`（矩阵：失败分类、容量链边界、
-  超时杀进程组、run_manifest 运行清单）+ `summarize.py`（CSV/Markdown
-  汇总，缺失值留空）；作业清单在 `benchmark/circuit/configs/`
-  （smoke / standard / capacity / profile 四档）。
-- 当前 20q 四配置、固定 pcodec、仅末态的专用队列由 benchmark/circuit/scripts/corpus_bench.py 驱动。
+- 当前生产入口：单实例 `compqsim_circuit_bench`（固定 pcodec/fidelity profile，
+  直接命令可复现）与 `benchmark/circuit/scripts/corpus_bench.py`（当前 20q
+  四配置、仅末态队列）。
+- **历史入口（不适用于当前 runner）**：`sweep.py` / `summarize.py` 与
+  `configs/` 绑定 `develop@b9188d8` 的旧版基准程序，仍会传 `--mode` /
+  `--epsilon` 并读取旧字段；当前 runner 明确拒绝这些参数。不得与当前
+  构建混用，也不提供静默兼容；需要旧口径时使用对应版本构建。
 - 对照与计时协议、验证分层、JSONL schema、profiling 导出：见
   `circuit/README.md`。
 - 结论口径：任何一个性能数字可追溯到同一份冻结电路、明确精度状态、

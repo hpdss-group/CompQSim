@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """电路基准外层驱动:配置清单 → 逐作业执行 → 失败分类 → 结果/清单落盘。
 
+历史入口:本脚本与 ``configs/`` 绑定 ``develop@b9188d8`` 的旧版
+``compqsim_circuit_bench``;它会传 ``--mode``/``--epsilon`` 并读取旧字段,
+当前 runner 明确拒绝这些参数。不要与当前构建混用;当前生产入口见
+``corpus_bench.py`` 与 ``benchmark/circuit/README.md``。
+
 职责划分(需求 R2/R6):
   - 每个作业 = 一个 mpirun 子进程,只跑一个 实例×模式×精度×rank 配置;
     某 rank 执行失败触发 MPI_Abort 时子进程整体退出,失败记录由本脚本

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """汇总 sweep 结果(results.jsonl)为 CSV 与 Markdown(需求 R6/最终报告)。
 
+历史入口:只消费 ``develop@b9188d8`` 旧 runner/sweep 的字段;当前 runner
+的结果 schema 不同,勿与当前构建混用。当前入口见 ``corpus_bench.py``。
+
 - CSV:固定列,缺失值留空(不填 0),便于后续任何工具消费;
 - Markdown:
     * 状态计数总览;

@@ -41,6 +41,7 @@
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/stage_transaction.hpp"
+#include "runtime/tail_search.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "spin_backoff.hpp"
@@ -1266,8 +1267,20 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const bool room_for_probe = accepted && trial.raw_bytes == (1ULL << 31) &&
           trial.stored_bytes >= .005 * trial.raw_bytes && trial.stored_bytes <= (768ULL << 20) &&
           std::min(probe_lower, 2.0 - probe_upper) >= options.fidelity_target() + 2e-5;
-      const bool searching = !proposal.exact && probe_tail &&
-                             (transaction.has_best() || room_for_probe);
+      TailSearchInputs search_inputs;
+      search_inputs.proposal_exact = proposal.exact;
+      search_inputs.probe_tail = probe_tail;
+      search_inputs.accepted = accepted;
+      search_inputs.room_for_probe = room_for_probe;
+      search_inputs.has_best = transaction.has_best();
+      search_inputs.best_bytes = transaction.best_bytes();
+      search_inputs.raw_bytes = trial.raw_bytes;
+      search_inputs.search_probe = transaction.search_probe();
+      search_inputs.rejected_tail_factor = transaction.rejected_tail_factor();
+      search_inputs.base_factor = transaction.base_factor();
+      search_inputs.initial_abs_bound = initial_abs_bound;
+      const TailSearchDecision search = decide_tail_search(search_inputs);
+      const bool searching = search.searching;
       bool continue_search = false;
       if (searching) {
         // Feasibility and packet selection are separate. Never debit the ledger
@@ -1279,26 +1292,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         transaction.consider(accepted, candidate, quality, proposal.factor, times[3],
                              trial.stored_bytes, stats.compression_trials.size());
         stats.compression_trials.push_back(trial);
-        double next_factor = transaction.base_factor() * 1.18;
-        if (transaction.rejected_tail_factor() > 0.0 &&
-            next_factor >= transaction.rejected_tail_factor()) {
-          // Preserve the 1.18x proposal while it stays below a rejection.
-          // Otherwise stay within the measured bracket without testing its
-          // failed endpoint. No monotonicity assumption enters acceptance.
-          next_factor = transaction.rejected_tail_factor() > transaction.base_factor()
-              ? std::min(next_factor, transaction.base_factor() +
-                          .5 * (transaction.rejected_tail_factor() - transaction.base_factor()))
-              : transaction.base_factor();
-        }
-        const bool finite_absolute =
-            std::isfinite(initial_abs_bound * (next_factor / 1.5));
-        continue_search = root_decision(transaction.search_probe() < 1u &&
-            transaction.best_bytes() >= .005 * trial.raw_bytes &&
-            std::isfinite(next_factor) &&
-            next_factor > transaction.base_factor() && finite_absolute, me);
+        continue_search = root_decision(search.continue_search, me);
         if (continue_search) {
           transaction.advance_search_probe();
-          controller.set_trial_factor(next_factor);
+          controller.set_trial_factor(search.next_factor);
           stats.groups = logical_groups_before;
         } else {
           controller.set_trial_factor(transaction.best_factor());

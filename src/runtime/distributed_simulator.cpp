@@ -55,57 +55,60 @@ namespace {
 //   max  = 作业耗时/瞬态峰值(慢 rank 决定墙钟)。
 // 归约后 RunStats 不再保留"每 rank"视图;各 rank 峰值细分与同一时刻的
 // 全局峰值需要对齐采样,属诊断接口后续项,不得以 sum 冒充。
+// One mapping table per reduction kind. Adding a collected field requires one
+// table entry instead of a matching array slot and assignment in three places.
+constexpr std::uint64_t RunStats::* kSummedStats[] = {
+    &RunStats::groups,
+    &RunStats::blocks_materialized,
+    &RunStats::blocks_encoded,
+    &RunStats::encode_calls_raw,
+    &RunStats::encode_calls_lossy,
+    &RunStats::raw_fallbacks,
+    &RunStats::bytes_h2d,
+    &RunStats::bytes_d2h,
+    &RunStats::persistent_payload_bytes,
+    &RunStats::persistent_reserved_bytes,
+    &RunStats::pool_idle_retained_bytes,
+    &RunStats::device_resident_bytes,
+    &RunStats::device_spill_count,
+    &RunStats::async_overlap_polls,
+    &RunStats::oom_events,
+    &RunStats::oom_recovered,
+    &RunStats::oom_spilled,
+    &RunStats::device_reuse_hits,
+};
+
+constexpr std::uint64_t RunStats::* kMaxStats[] = {
+    &RunStats::stages,
+    &RunStats::host_peak_transient_bytes,
+    &RunStats::device_pool_peak_bytes,
+};
+
+constexpr double RunStats::* kMaxTimings[] = {
+    &RunStats::init_wall_ms,
+    &RunStats::execute_wall_ms,
+    &RunStats::host_submit_ms,
+    &RunStats::device_ms,
+};
+
 [[maybe_unused]] void reduce_global_stats(RunStats& stats) {
-  std::uint64_t sums[18] = {stats.groups,
-                            stats.blocks_materialized,
-                            stats.blocks_encoded,
-                            stats.encode_calls_raw,
-                            stats.encode_calls_lossy,
-                            stats.raw_fallbacks,
-                            stats.bytes_h2d,
-                            stats.bytes_d2h,
-                            stats.persistent_payload_bytes,
-                            stats.persistent_reserved_bytes,
-                            stats.pool_idle_retained_bytes,
-                            stats.device_resident_bytes,
-                            stats.device_spill_count,
-                            stats.async_overlap_polls,
-                            stats.oom_events,
-                            stats.oom_recovered,
-                            stats.oom_spilled,
-                            stats.device_reuse_hits};
-  communication::allreduce_sum_u64_span(sums, 18);
-  stats.groups = sums[0];
-  stats.blocks_materialized = sums[1];
-  stats.blocks_encoded = sums[2];
-  stats.encode_calls_raw = sums[3];
-  stats.encode_calls_lossy = sums[4];
-  stats.raw_fallbacks = sums[5];
-  stats.bytes_h2d = sums[6];
-  stats.bytes_d2h = sums[7];
-  stats.persistent_payload_bytes = sums[8];
-  stats.persistent_reserved_bytes = sums[9];
-  stats.pool_idle_retained_bytes = sums[10];
-  stats.device_resident_bytes = sums[11];
-  stats.device_spill_count = sums[12];
-  stats.async_overlap_polls = sums[13];
-  stats.oom_events = sums[14];
-  stats.oom_recovered = sums[15];
-  stats.oom_spilled = sums[16];
-  stats.device_reuse_hits = sums[17];
-  std::uint64_t max_u64[3] = {stats.stages, stats.host_peak_transient_bytes,
-                              stats.device_pool_peak_bytes};
-  communication::allreduce_max_u64_span(max_u64, 3);
-  stats.stages = max_u64[0];
-  stats.host_peak_transient_bytes = max_u64[1];
-  stats.device_pool_peak_bytes = max_u64[2];
-  double max_f64[4] = {stats.init_wall_ms, stats.execute_wall_ms,
-                       stats.host_submit_ms, stats.device_ms};
-  communication::allreduce_max_f64_span(max_f64, 4);
-  stats.init_wall_ms = max_f64[0];
-  stats.execute_wall_ms = max_f64[1];
-  stats.host_submit_ms = max_f64[2];
-  stats.device_ms = max_f64[3];
+  constexpr std::size_t kSumCount = sizeof(kSummedStats) / sizeof(kSummedStats[0]);
+  constexpr std::size_t kMaxCount = sizeof(kMaxStats) / sizeof(kMaxStats[0]);
+  constexpr std::size_t kTimingCount = sizeof(kMaxTimings) / sizeof(kMaxTimings[0]);
+  std::uint64_t sums[kSumCount];
+  for (std::size_t i = 0; i < kSumCount; ++i) sums[i] = stats.*(kSummedStats[i]);
+  communication::allreduce_sum_u64_span(sums, kSumCount);
+  for (std::size_t i = 0; i < kSumCount; ++i) stats.*(kSummedStats[i]) = sums[i];
+
+  std::uint64_t maxima[kMaxCount];
+  for (std::size_t i = 0; i < kMaxCount; ++i) maxima[i] = stats.*(kMaxStats[i]);
+  communication::allreduce_max_u64_span(maxima, kMaxCount);
+  for (std::size_t i = 0; i < kMaxCount; ++i) stats.*(kMaxStats[i]) = maxima[i];
+
+  double timings[kTimingCount];
+  for (std::size_t i = 0; i < kTimingCount; ++i) timings[i] = stats.*(kMaxTimings[i]);
+  communication::allreduce_max_f64_span(timings, kTimingCount);
+  for (std::size_t i = 0; i < kTimingCount; ++i) stats.*(kMaxTimings[i]) = timings[i];
 }
 
 }  // namespace

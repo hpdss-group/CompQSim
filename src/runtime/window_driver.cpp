@@ -1350,7 +1350,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.certificate_upper = std::exp(controller.used_log_norm_upper());
         stats.compression_trials.push_back(trial);
       }
-      verify_shared_controller(controller, me);
+      if constexpr (kContractChecks) {
+        // Pure cross-rank forensic check: it never updates the controller,
+        // acceptance or the next proposal, so its broadcasts stay out of the
+        // production path.
+        verify_shared_controller(controller, me);
+      }
       candidate.reset();
       if (!accepted || continue_search) manager.reclaim_idle(true);
     } else {

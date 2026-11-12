@@ -649,119 +649,50 @@ void verify_shared_controller(const compression::ErrorController& controller, in
     throw_protocol("compression controller ledger differs from root");
 }
 
-}  // namespace
+// Executes one attempt's windows: admission, input exchange, optional
+// prefetch, ordered publication, and source-retraction ordering. The stage
+// loop owns attempts/quality decisions; this class owns window lifetime.
+class WindowPipeline {
+ public:
+  WindowPipeline(const BlockGroupIterator& it, const Stage& stage,
+                 const StagePreparation& prep, const StageDistribution& current,
+                 CompressedState& source, CompressedState& destination,
+                 const Options& options, ExecutionContext& context,
+                 communication::BlockExchange& exchange, const WindowScheduler& scheduler,
+                 RunStats& stats, int me, int ranks, std::size_t si, std::uint64_t bpg,
+                 std::uint64_t group_count, std::uint64_t capacity_bound,
+                 std::uint64_t window_budget, std::uint64_t block_bytes, bool controlled,
+                 bool proposal_exact)
+      : it_(it), stage_(stage), prep_(prep), current_(current), source_(source),
+        destination_(destination), options_(options), context_(context), exchange_(exchange),
+        scheduler_(scheduler), stats_(stats), me_(me), ranks_(ranks), si_(si), bpg_(bpg),
+        group_count_(group_count), capacity_bound_(capacity_bound),
+        window_budget_(window_budget), block_bytes_(block_bytes), controlled_(controlled),
+        proposal_exact_(proposal_exact) {}
 
-StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState& state,
-                                      const Options& options, ExecutionContext& context,
-                                      communication::BlockExchange& exchange,
-                                      const WindowScheduler& scheduler) {
-  validate_plan_for_execute(plan, state.layout(), options);
+  void run() {
+    const auto& it = it_;
+    const auto& stage = stage_;
+    const auto& prep = prep_;
+    const auto& current = current_;
+    auto& state = source_;
+    auto& destination = destination_;
+    const auto& options = options_;
+    auto& context = context_;
+    auto& exchange = exchange_;
+    const auto& scheduler = scheduler_;
+    auto& stats = stats_;
+    const int me = me_;
+    const int R = ranks_;
+    const std::size_t si = si_;
+    const std::uint64_t bpg = bpg_;
+    const std::uint64_t group_count = group_count_;
+    const std::uint64_t capacity_bound = capacity_bound_;
+    const std::uint64_t window_budget = window_budget_;
+    const std::uint64_t block_bytes = block_bytes_;
+    const bool controlled = controlled_;
+    const bool proposal_exact = proposal_exact_;
 
-  [[maybe_unused]] const auto t0 = profile_now();
-  const std::uint32_t b = plan.layout.block_qubits;
-  const int R = state.shard_size();
-  const int me = state.shard_rank();
-  // scheduler 的 rank 域必须与状态分片一致(装配层保证;调度与分布描述
-  // 共用 executor 公式,此处核对域大小)。
-  if (scheduler.rank_count() != R) {
-    throw std::invalid_argument("compqsim: execute_distributed: scheduler rank count (" +
-                                std::to_string(scheduler.rank_count()) +
-                                ") != state shard size (" + std::to_string(R) + ")");
-  }
-  const std::uint64_t block_bytes = plan.layout.block_bytes();
-  const std::uint64_t capacity_bound =
-      std::max(compression::max_encoded_bytes(options.codec, b), block_bytes);
-  const std::uint64_t window_budget =
-      options.window_host_budget_mb == 0
-          ? 0
-          : options.window_host_budget_mb << 20;
-  RunStats& stats = context.stats();
-
-  // 当前分布:初始轮转;每 Stage 完成后演化为该 Stage 的 executor 分布。
-  // Stage 内组不相交 ⇒ 窗口 N+1 的输入源仍是上一 Stage 的分布(未被本
-  // Stage 更早窗口触碰),源推导因此静态可靠。
-  StageDistribution current = StageDistribution::initial(plan.layout, R);
-
-  const bool controlled = options.codec != compression::kCodecRaw;
-  const double initial_abs_bound =
-      options.fidelity_error_budget * std::exp2(-.5 * double(plan.layout.num_qubits));
-  compression::ErrorController controller(options.fidelity_error_budget,
-      plan.stages.size(), options.fidelity_strategy);
-  // Accepted generic repair: only a single-stage run seeds its first ABS
-  // proposal from the whole available angular budget.
-  if (controlled && plan.stages.size() == 1 && !controller.complete() &&
-      initial_abs_bound > 0.0) {
-    const double seed = controller.initial_budget_abs_seed(
-        plan.layout.num_blocks() * plan.layout.block_amplitudes());
-    const double factor = compression::supported_absolute_response_factor(
-        1.5 * (seed / initial_abs_bound), controller.proposal().tau,
-        initial_abs_bound);
-    if (factor > 0.0) controller.set_trial_factor(factor);
-  }
-
-  compression::DynamicLambda dynamic_state;
-  compression::DynamicLambda compensated_dynamic_state;
-  compensated_dynamic_state.projective_response = true;
-
-  compression::InvalidCandidateRecovery invalid_recovery;
-  bool next_response_compensated = false;
-
-
-  for (std::size_t si = 0; si < plan.stages.size(); ++si) {
-    invalid_recovery.begin_stage();
-    bool proposed_compensated = next_response_compensated;
-    bool force_compensated = false;
-    next_response_compensated = false;
-    if (state.reconstruction_gain() != 1.0f && !controlled) {
-      throw std::logic_error("compqsim: a terminal reconstruction gain cannot feed another stage");
-    }
-    const float input_reconstruction_gain = state.reconstruction_gain();
-    const Stage& stage = plan.stages[si];
-    const StagePreparation prep = prepare_stage(stage, b);
-    BlockGroupIterator it(plan.layout, stage.inner);
-    const std::uint64_t bpg = it.blocks_per_group();
-    const std::uint64_t group_count = it.group_count();
-    // 有效工作集范围 = 当前 Stage 的组规模(Gate/Scale/扫描按此作用)。
-    context.set_valid_range(bpg << b);
-
-    StageTransaction transaction;
-    // The frozen triangle strategy may refine its final n28 packet once.
-    // Keep the source, feasibility checks and accepted incumbent unchanged.
-    const bool probe_tail = options.fidelity_strategy == FidelityStrategy::kTriangle &&
-        controlled && si + 1 == plan.stages.size() &&
-        R == 1 &&
-        options.host_memory_budget_mb == 0 && options.device_memory_budget_mb == 0 &&
-        options.window_host_budget_mb == 0;
-    while (!transaction.accepted()) {
-    const auto attempt_start = std::chrono::steady_clock::now();
-    compression::TrialProposal proposal;
-    double absolute_bound = 0.0;
-    std::unique_ptr<CompressedState> candidate;
-    if (controlled) {
-      proposal = controller.proposal();
-      candidate = std::make_unique<CompressedState>(plan.layout, me, R,
-                                                    communication::allocate_run_id());
-      std::string trial_resource_error;
-      try {
-        const StageDistribution proposed_distribution(plan.layout, stage.inner, R, scheduler.policy());
-        if (!proposal.exact)
-          absolute_bound = initial_abs_bound * (proposal.factor / 1.5);
-        context.configure_trial(absolute_bound, proposal.exact,
-                                proposed_distribution.held_count(me));
-      } catch (const std::exception& error) {
-        trial_resource_error = error.what();
-      }
-      if (!communication::allreduce_and(trial_resource_error.empty())) {
-        throw UniformConfigError("stage quality reservation failed: " +
-            (trial_resource_error.empty() ? std::string("peer rank resource limit") : trial_resource_error));
-      }
-    }
-    CompressedState& destination = controlled ? *candidate : state;
-    const auto native_before = stats.native_compress_calls;
-    const auto native_planes_before = stats.native_planes;
-    const auto logical_groups_before = stats.groups;
-    const auto comp_before = stats.codec_compress_ms;
-    const auto validation_before = stats.codec_validation_ms;
     std::uint64_t cursor = 0;
     // ④有界前瞻:当前 Group 与一个已准入的下一窗口输入交换在途。
     // 有第二工作集时可提前物化后组;发布仍按窗口顺序。可容纳 → 提交预取;
@@ -778,7 +709,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       std::optional<GroupOperation> ready_group;
       bool receives_taken = false;
     } prefetch;
-    const bool overlap_groups = controlled && !proposal.exact && context.stage_pipeline_enabled();
+    const bool overlap_groups = controlled && !proposal_exact && context.stage_pipeline_enabled();
     const bool early_gate = R > 1 && overlap_groups;
 
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
@@ -947,7 +878,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       // The existing per-packet writeback and window publication are common.
       std::vector<compression::CompressedBlock> outputs = compute_window_groups(
           stage, si, prep, it, window, options, context, inputs, state, bpg, me, stats,
-          controlled && !proposal.exact, prepared ? &*prepared : nullptr,
+          controlled && !proposal_exact, prepared ? &*prepared : nullptr,
           early_gate && next_cursor < group_count, prepare_window, prepare_next, poll_next);
       publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
@@ -960,6 +891,150 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
       cursor = window.end_group();
     }
+  }
+
+ private:
+  const BlockGroupIterator& it_;
+  const Stage& stage_;
+  const StagePreparation& prep_;
+  const StageDistribution& current_;
+  CompressedState& source_;
+  CompressedState& destination_;
+  const Options& options_;
+  ExecutionContext& context_;
+  communication::BlockExchange& exchange_;
+  const WindowScheduler& scheduler_;
+  RunStats& stats_;
+  int me_ = 0;
+  int ranks_ = 0;
+  std::size_t si_ = 0;
+  std::uint64_t bpg_ = 0;
+  std::uint64_t group_count_ = 0;
+  std::uint64_t capacity_bound_ = 0;
+  std::uint64_t window_budget_ = 0;
+  std::uint64_t block_bytes_ = 0;
+  bool controlled_ = false;
+  bool proposal_exact_ = false;
+};
+
+}  // namespace
+
+StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState& state,
+                                      const Options& options, ExecutionContext& context,
+                                      communication::BlockExchange& exchange,
+                                      const WindowScheduler& scheduler) {
+  validate_plan_for_execute(plan, state.layout(), options);
+
+  [[maybe_unused]] const auto t0 = profile_now();
+  const std::uint32_t b = plan.layout.block_qubits;
+  const int R = state.shard_size();
+  const int me = state.shard_rank();
+  // scheduler 的 rank 域必须与状态分片一致(装配层保证;调度与分布描述
+  // 共用 executor 公式,此处核对域大小)。
+  if (scheduler.rank_count() != R) {
+    throw std::invalid_argument("compqsim: execute_distributed: scheduler rank count (" +
+                                std::to_string(scheduler.rank_count()) +
+                                ") != state shard size (" + std::to_string(R) + ")");
+  }
+  const std::uint64_t block_bytes = plan.layout.block_bytes();
+  const std::uint64_t capacity_bound =
+      std::max(compression::max_encoded_bytes(options.codec, b), block_bytes);
+  const std::uint64_t window_budget =
+      options.window_host_budget_mb == 0
+          ? 0
+          : options.window_host_budget_mb << 20;
+  RunStats& stats = context.stats();
+
+  // 当前分布:初始轮转;每 Stage 完成后演化为该 Stage 的 executor 分布。
+  // Stage 内组不相交 ⇒ 窗口 N+1 的输入源仍是上一 Stage 的分布(未被本
+  // Stage 更早窗口触碰),源推导因此静态可靠。
+  StageDistribution current = StageDistribution::initial(plan.layout, R);
+
+  const bool controlled = options.codec != compression::kCodecRaw;
+  const double initial_abs_bound =
+      options.fidelity_error_budget * std::exp2(-.5 * double(plan.layout.num_qubits));
+  compression::ErrorController controller(options.fidelity_error_budget,
+      plan.stages.size(), options.fidelity_strategy);
+  // Accepted generic repair: only a single-stage run seeds its first ABS
+  // proposal from the whole available angular budget.
+  if (controlled && plan.stages.size() == 1 && !controller.complete() &&
+      initial_abs_bound > 0.0) {
+    const double seed = controller.initial_budget_abs_seed(
+        plan.layout.num_blocks() * plan.layout.block_amplitudes());
+    const double factor = compression::supported_absolute_response_factor(
+        1.5 * (seed / initial_abs_bound), controller.proposal().tau,
+        initial_abs_bound);
+    if (factor > 0.0) controller.set_trial_factor(factor);
+  }
+
+  compression::DynamicLambda dynamic_state;
+  compression::DynamicLambda compensated_dynamic_state;
+  compensated_dynamic_state.projective_response = true;
+
+  compression::InvalidCandidateRecovery invalid_recovery;
+  bool next_response_compensated = false;
+
+
+  for (std::size_t si = 0; si < plan.stages.size(); ++si) {
+    invalid_recovery.begin_stage();
+    bool proposed_compensated = next_response_compensated;
+    bool force_compensated = false;
+    next_response_compensated = false;
+    if (state.reconstruction_gain() != 1.0f && !controlled) {
+      throw std::logic_error("compqsim: a terminal reconstruction gain cannot feed another stage");
+    }
+    const float input_reconstruction_gain = state.reconstruction_gain();
+    const Stage& stage = plan.stages[si];
+    const StagePreparation prep = prepare_stage(stage, b);
+    BlockGroupIterator it(plan.layout, stage.inner);
+    const std::uint64_t bpg = it.blocks_per_group();
+    const std::uint64_t group_count = it.group_count();
+    // 有效工作集范围 = 当前 Stage 的组规模(Gate/Scale/扫描按此作用)。
+    context.set_valid_range(bpg << b);
+
+    StageTransaction transaction;
+    // The frozen triangle strategy may refine its final n28 packet once.
+    // Keep the source, feasibility checks and accepted incumbent unchanged.
+    const bool probe_tail = options.fidelity_strategy == FidelityStrategy::kTriangle &&
+        controlled && si + 1 == plan.stages.size() &&
+        R == 1 &&
+        options.host_memory_budget_mb == 0 && options.device_memory_budget_mb == 0 &&
+        options.window_host_budget_mb == 0;
+    while (!transaction.accepted()) {
+    const auto attempt_start = std::chrono::steady_clock::now();
+    compression::TrialProposal proposal;
+    double absolute_bound = 0.0;
+    std::unique_ptr<CompressedState> candidate;
+    if (controlled) {
+      proposal = controller.proposal();
+      candidate = std::make_unique<CompressedState>(plan.layout, me, R,
+                                                    communication::allocate_run_id());
+      std::string trial_resource_error;
+      try {
+        const StageDistribution proposed_distribution(plan.layout, stage.inner, R, scheduler.policy());
+        if (!proposal.exact)
+          absolute_bound = initial_abs_bound * (proposal.factor / 1.5);
+        context.configure_trial(absolute_bound, proposal.exact,
+                                proposed_distribution.held_count(me));
+      } catch (const std::exception& error) {
+        trial_resource_error = error.what();
+      }
+      if (!communication::allreduce_and(trial_resource_error.empty())) {
+        throw UniformConfigError("stage quality reservation failed: " +
+            (trial_resource_error.empty() ? std::string("peer rank resource limit") : trial_resource_error));
+      }
+    }
+    CompressedState& destination = controlled ? *candidate : state;
+    const auto native_before = stats.native_compress_calls;
+    const auto native_planes_before = stats.native_planes;
+    const auto logical_groups_before = stats.groups;
+    const auto comp_before = stats.codec_compress_ms;
+    const auto validation_before = stats.codec_validation_ms;
+    WindowPipeline pipeline(it, stage, prep, current, state, destination, options, context,
+                            exchange, scheduler, stats, me, R, si, bpg, group_count,
+                            capacity_bound, window_budget, block_bytes, controlled,
+                            proposal.exact);
+    pipeline.run();
 
     StageDistribution next_distribution(plan.layout, stage.inner, R, scheduler.policy());
     if constexpr (kContractChecks) {

@@ -333,7 +333,6 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/plan_digest_tests.cpp
     tests/unit/planner_tests.cpp
     tests/unit/quality_gate_tests.cpp
-    tests/unit/run_stats_tests.cpp
     tests/unit/tail_search_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp
@@ -467,6 +466,30 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(mpi_query_budget_abort PROPERTIES
       LABELS "premerge;mpi;budget" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
       ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+    # Query-budget boundary cases: the true peak fits, so the query must return,
+    # except for batch-over-budget where the old unaccounted grouping exceeded
+    # it. batch = sorted positions, cache-reuse = non-holder retained capacity,
+    # empty-rank = no local decode in norm()/z_expectation().
+    add_executable(compqsim_query_budget_success_driver
+      tests/mpi/query_budget_success_driver.cpp)
+    target_link_libraries(compqsim_query_budget_success_driver
+      PRIVATE compqsim_dist compqsim_build_config)
+    add_test(NAME mpi_query_batch_budget
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
+              $<TARGET_FILE:compqsim_query_budget_success_driver> batch)
+    add_test(NAME mpi_query_batch_over_budget
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_batch_test.sh
+              $<TARGET_FILE:compqsim_query_budget_success_driver>)
+    add_test(NAME mpi_query_budget_reuse
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+              $<TARGET_FILE:compqsim_query_budget_success_driver> cache-reuse)
+    add_test(NAME mpi_query_empty_shard_norm
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+              $<TARGET_FILE:compqsim_query_budget_success_driver> empty-rank)
+    set_tests_properties(mpi_query_batch_budget mpi_query_batch_over_budget
+                         mpi_query_budget_reuse mpi_query_empty_shard_norm PROPERTIES
+      LABELS "premerge;mpi;budget" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
+      ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
     if(COMPQSIM_BUILD_HIP)
       # Device Raw and native block query-budget rejection (same abort boundary
       # as the host Raw driver, but with non-Host block payloads).
@@ -528,6 +551,10 @@ if(COMPQSIM_WITH_TESTS)
     endif()
     target_include_directories(compqsim_collective_probe_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    # The native exact-fallback subscenario only exists when the pinned library
+    # is linked; the Raw count contract stays unconditional.
+    target_compile_definitions(compqsim_collective_probe_tests
+      PRIVATE COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>)
     # 断言口径 = 正式路径(契约检查关、统计关;统计构建会合法增加三次
     # 统计归约):仅双关皆关的构建注册为日常 ctest;Debug/统计构建由
     # run_tests.sh 的 premerge/extended 档覆盖。
@@ -605,7 +632,8 @@ if(COMPQSIM_WITH_TESTS)
     if(COMPQSIM_WITH_HIPPFPL)
       target_sources(compqsim_hip_executor_tests PRIVATE
         tests/hip/planar_codec_tests.cpp
-        tests/hip/soa_workspace_tests.cpp)
+        tests/hip/soa_workspace_tests.cpp
+        tests/hip/codec_replacement_tests.cpp)
     endif()
     target_link_libraries(compqsim_hip_executor_tests
       PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)

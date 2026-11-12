@@ -26,15 +26,15 @@
 
 namespace compqsim::backend::hip {
 
-unsigned partial_count(std::size_t n) {
+inline unsigned partial_count(std::size_t n) {
   return unsigned(std::min<std::size_t>(kMaxPartials, (n + 2047) / 2048));
 }
 
-bool geometry_supported(const std::string& codec, std::size_t n) {
+inline bool geometry_supported(const std::string& codec, std::size_t n) {
   return n <= std::size_t(2147483647 - 262176) / sizeof(float) &&
       (codec != compression::kCodecPcodec || (n >= 4096 && n % 4096 == 0));
 }
-void validate_configuration(const std::string& codec, std::size_t n) {
+inline void validate_configuration(const std::string& codec, std::size_t n) {
   if (!compression::is_lossy_codec(codec))
     throw std::invalid_argument("compqsim: unknown native codec");
   if (!n || n > std::numeric_limits<std::uint32_t>::max() / sizeof(float2))
@@ -44,7 +44,7 @@ void validate_configuration(const std::string& codec, std::size_t n) {
 #endif
 }
 #if COMPQSIM_HIPPFPL
-hippfpl::CodecKind native_kind(const std::string& codec) {
+inline hippfpl::CodecKind native_kind(const std::string& codec) {
   if (codec == compression::kCodecPFPLRaw) return hippfpl::CodecKind::kRaw;
   if (codec == compression::kCodecPFPLXor) return hippfpl::CodecKind::kXor;
   if (codec == compression::kCodecPcodec) return hippfpl::CodecKind::kPcodec;
@@ -55,7 +55,7 @@ hippfpl::CodecKind native_kind(const std::string& codec) {
 struct NativeMemory {
   std::uint64_t packet_bytes = 0, workspace_bytes = 0, host_workspace_bytes = 0;
 };
-NativeMemory native_memory(const std::string& codec, std::size_t n) {
+inline NativeMemory native_memory(const std::string& codec, std::size_t n) {
   if (!geometry_supported(codec, n)) return {};
 #if COMPQSIM_HIPPFPL
   const auto memory = hippfpl::Codec<float>::estimate(native_kind(codec), n);
@@ -64,7 +64,7 @@ NativeMemory native_memory(const std::string& codec, std::size_t n) {
   return {};
 #endif
 }
-bool normalize_bound(double requested, float& bound) {
+inline bool normalize_bound(double requested, float& bound) {
   if (!(requested > 0.0) || !std::isfinite(requested) ||
       requested > double(std::numeric_limits<float>::max())) return false;
   float eb = static_cast<float>(requested);
@@ -75,7 +75,7 @@ bool normalize_bound(double requested, float& bound) {
   return true;
 }
 
-std::shared_ptr<std::mutex> native_device_mutex(int device) {
+inline std::shared_ptr<std::mutex> native_device_mutex(int device) {
   static std::mutex registry_mutex;
   static std::map<int, std::shared_ptr<std::mutex>> registry;
   std::lock_guard<std::mutex> guard(registry_mutex);
@@ -97,12 +97,12 @@ auto with_batch_width(std::size_t width, F&& run) {
   return run(std::integral_constant<std::size_t, PlanarCodec::kPcodecBatchBlocks>{});
 }
 
-std::size_t packets_per_slot(WorkspaceLayout layout, std::size_t width) {
+inline std::size_t packets_per_slot(WorkspaceLayout layout, std::size_t width) {
   return blocks_per_slot(width) * (layout == WorkspaceLayout::kSoA ? 2 : 1);
 }
 #endif
 
-NativeMemory batch_memory(const std::string& codec, std::size_t n,
+inline NativeMemory batch_memory(const std::string& codec, std::size_t n,
                           WorkspaceLayout layout, std::size_t width) {
   if (!width) return {};
 #if COMPQSIM_HIPPFPL

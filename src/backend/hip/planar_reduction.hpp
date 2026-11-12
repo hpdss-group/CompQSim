@@ -13,7 +13,7 @@ namespace compqsim::backend::hip {
 constexpr unsigned kThreads = 256;
 constexpr unsigned kMaxPartials = 512;
 using Clock = std::chrono::steady_clock;
-double elapsed_ms(Clock::time_point start) {
+inline double elapsed_ms(Clock::time_point start) {
   return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 

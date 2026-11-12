@@ -650,48 +650,18 @@ void verify_shared_controller(const compression::ErrorController& controller, in
 
 // Executes one attempt's windows: admission, input exchange, optional
 // prefetch, ordered publication, and source-retraction ordering. The stage
-// loop owns attempts/quality decisions; this class owns window lifetime.
-class WindowPipeline {
- public:
-  WindowPipeline(const BlockGroupIterator& it, const Stage& stage,
-                 const StagePreparation& prep, const StageDistribution& current,
-                 CompressedState& source, CompressedState& destination,
-                 const Options& options, ExecutionContext& context,
-                 communication::BlockExchange& exchange, const WindowScheduler& scheduler,
-                 RunStats& stats, int me, int ranks, std::size_t si, std::uint64_t bpg,
-                 std::uint64_t group_count, std::uint64_t capacity_bound,
-                 std::uint64_t window_budget, std::uint64_t block_bytes, bool controlled,
-                 bool proposal_exact)
-      : it_(it), stage_(stage), prep_(prep), current_(current), source_(source),
-        destination_(destination), options_(options), context_(context), exchange_(exchange),
-        scheduler_(scheduler), stats_(stats), me_(me), ranks_(ranks), si_(si), bpg_(bpg),
-        group_count_(group_count), capacity_bound_(capacity_bound),
-        window_budget_(window_budget), block_bytes_(block_bytes), controlled_(controlled),
-        proposal_exact_(proposal_exact) {}
-
-  void run() {
-    const auto& it = it_;
-    const auto& stage = stage_;
-    const auto& prep = prep_;
-    const auto& current = current_;
-    auto& state = source_;
-    auto& destination = destination_;
-    const auto& options = options_;
-    auto& context = context_;
-    auto& exchange = exchange_;
-    const auto& scheduler = scheduler_;
-    auto& stats = stats_;
-    const int me = me_;
-    const int R = ranks_;
-    const std::size_t si = si_;
-    const std::uint64_t bpg = bpg_;
-    const std::uint64_t group_count = group_count_;
-    const std::uint64_t capacity_bound = capacity_bound_;
-    const std::uint64_t window_budget = window_budget_;
-    const std::uint64_t block_bytes = block_bytes_;
-    const bool controlled = controlled_;
-    const bool proposal_exact = proposal_exact_;
-
+// loop owns attempts/quality decisions; this function owns window lifetime and
+// keeps all progress state local to the attempt.
+void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
+                         const StagePreparation& prep, const StageDistribution& current,
+                         CompressedState& state, CompressedState& destination,
+                         const Options& options, ExecutionContext& context,
+                         communication::BlockExchange& exchange, const WindowScheduler& scheduler,
+                         RunStats& stats, int me, int ranks, std::size_t si,
+                         std::uint64_t bpg, std::uint64_t group_count,
+                         std::uint64_t capacity_bound, std::uint64_t window_budget,
+                         std::uint64_t block_bytes, bool controlled, bool proposal_exact) {
+  const int R = ranks;
     std::uint64_t cursor = 0;
     // ④有界前瞻:当前 Group 与一个已准入的下一窗口输入交换在途。
     // 有第二工作集时可提前物化后组;发布仍按窗口顺序。可容纳 → 提交预取;
@@ -890,31 +860,7 @@ class WindowPipeline {
 
       cursor = window.end_group();
     }
-  }
-
- private:
-  const BlockGroupIterator& it_;
-  const Stage& stage_;
-  const StagePreparation& prep_;
-  const StageDistribution& current_;
-  CompressedState& source_;
-  CompressedState& destination_;
-  const Options& options_;
-  ExecutionContext& context_;
-  communication::BlockExchange& exchange_;
-  const WindowScheduler& scheduler_;
-  RunStats& stats_;
-  int me_ = 0;
-  int ranks_ = 0;
-  std::size_t si_ = 0;
-  std::uint64_t bpg_ = 0;
-  std::uint64_t group_count_ = 0;
-  std::uint64_t capacity_bound_ = 0;
-  std::uint64_t window_budget_ = 0;
-  std::uint64_t block_bytes_ = 0;
-  bool controlled_ = false;
-  bool proposal_exact_ = false;
-};
+}
 
 }  // namespace
 
@@ -1029,11 +975,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const auto logical_groups_before = stats.groups;
     const auto comp_before = stats.codec_compress_ms;
     const auto validation_before = stats.codec_validation_ms;
-    WindowPipeline pipeline(it, stage, prep, current, state, destination, options, context,
-                            exchange, scheduler, stats, me, R, si, bpg, group_count,
-                            capacity_bound, window_budget, block_bytes, controlled,
-                            proposal.exact);
-    pipeline.run();
+    run_window_pipeline(it, stage, prep, current, state, destination, options, context,
+                        exchange, scheduler, stats, me, R, si, bpg, group_count,
+                        capacity_bound, window_budget, block_bytes, controlled,
+                        proposal.exact);
 
     StageDistribution next_distribution(plan.layout, stage.inner, R, scheduler.policy());
     if constexpr (kContractChecks) {
@@ -1099,15 +1044,15 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           can_use_raw_after_invalid_compensation;
       const QualityGateDecision gate = decide_quality_gate(gate_inputs);
       locally_accepted = gate.locally_accepted;
-      corrected_accepted = gate.corrected_accepted;
-      invalid_compensation_raw_fallback = gate.invalid_compensation_raw_fallback;
-      norm_gain_active = gate.norm_gain_active;
-      if (gate.use_compensated_quality) {
+      invalid_compensation_raw_fallback =
+          gate.choice == QualityChoice::kRawAfterInvalid;
+      norm_gain_active = gate.choice == QualityChoice::kCompensated;
+      if (gate.choice == QualityChoice::kCompensated) {
         norm_gain = compensated.gain;
         quality = compensated.quality;
         rejection_quality = compensated.quality;
         candidate->set_reconstruction_gain(norm_gain.gain);
-      } else if (gate.invalidate_quality) {
+      } else if (gate.choice == QualityChoice::kInvalid) {
         quality.valid = rejection_quality.valid = false;
       }
       bool terminal_h_centered = false;
@@ -1272,20 +1217,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const bool room_for_probe = accepted && trial.raw_bytes == (1ULL << 31) &&
           trial.stored_bytes >= .005 * trial.raw_bytes && trial.stored_bytes <= (768ULL << 20) &&
           std::min(probe_lower, 2.0 - probe_upper) >= options.fidelity_target() + 2e-5;
-      TailSearchInputs search_inputs;
-      search_inputs.proposal_exact = proposal.exact;
-      search_inputs.probe_tail = probe_tail;
-      search_inputs.accepted = accepted;
-      search_inputs.room_for_probe = room_for_probe;
-      search_inputs.has_best = transaction.has_best();
-      search_inputs.best_bytes = transaction.best_bytes();
-      search_inputs.raw_bytes = trial.raw_bytes;
-      search_inputs.search_probe = transaction.search_probe();
-      search_inputs.rejected_tail_factor = transaction.rejected_tail_factor();
-      search_inputs.base_factor = transaction.base_factor();
-      search_inputs.initial_abs_bound = initial_abs_bound;
-      const TailSearchDecision search = decide_tail_search(search_inputs);
-      const bool searching = search.searching;
+      const bool searching = enters_tail_search(
+          proposal.exact, probe_tail, transaction.has_best(), room_for_probe);
       bool continue_search = false;
       if (searching) {
         // Feasibility and packet selection are separate. Never debit the ledger
@@ -1297,10 +1230,16 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         transaction.consider(accepted, candidate, quality, proposal.factor, times[3],
                              trial.stored_bytes, stats.compression_trials.size());
         stats.compression_trials.push_back(trial);
-        continue_search = root_decision(search.continue_search, me);
+        // The incumbent may have just been created by this attempt, so choose
+        // the next probe from the post-consider state.
+        const TailProbeDecision next = next_tail_probe(
+            transaction.search_probe(), transaction.best_bytes(), trial.raw_bytes,
+            transaction.rejected_tail_factor(), transaction.base_factor(),
+            initial_abs_bound);
+        continue_search = root_decision(next.continue_search, me);
         if (continue_search) {
           transaction.advance_search_probe();
-          controller.set_trial_factor(search.next_factor);
+          controller.set_trial_factor(next.next_factor);
           stats.groups = logical_groups_before;
         } else {
           controller.set_trial_factor(transaction.best_factor());
@@ -1322,7 +1261,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         predict_next_response(controller, raw_quality, compensated, proposal, initial_abs_bound, me,
             dynamic_state, compensated_dynamic_state, next_response_compensated, trial);
         communication::session_barrier();
-        transaction.commit_direct(times[3], trial.stored_bytes);
+        transaction.record_accepted(times[3], trial.stored_bytes);
         trial.accepted = true;
       } else {
         stats.groups = logical_groups_before;
@@ -1411,7 +1350,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       // same fixed payload and envelope, so the global stored bytes follow
       // directly from the layout. No per-stage or deferred collective is
       // needed; metadata is a whole-state scalar counted exactly once.
-      transaction.commit_direct(
+      transaction.record_accepted(
           0.0,
           plan.layout.num_blocks() * (block_bytes + communication::kEnvelopePrefixSize) +
               state.state_metadata_bytes());

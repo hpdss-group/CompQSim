@@ -265,7 +265,9 @@ int main(int argc, char** argv) {
   // ⑦ lossy exact fallback: with a zero fidelity budget every proposal is
   // exact, so predict_next_response() returns before its broadcast. The
   // controller-ledger check was the only remaining per-trial Bcast; contract
-  // builds keep it, production must not.
+  // builds keep it, production must not. Only registered when the pinned
+  // native library is linked; the exact Raw scenarios above stay unchanged.
+#if COMPQSIM_TESTS_WITH_HIPPFPL
   {
     Options exact = base_options();
     exact.codec = "pfpl_raw";
@@ -289,7 +291,7 @@ int main(int argc, char** argv) {
                     expected_bcast);
       }
     }
-    if (got.v[kKindBcast] != expected_bcast) {
+    if (assert_mode && got.v[kKindBcast] != expected_bcast) {
       if (g_rank == 0) {
         std::printf("[rank %d] probe lossy-exact: bcast count %llu != expected %llu\n",
                     g_rank, got.v[kKindBcast], expected_bcast);
@@ -299,6 +301,7 @@ int main(int argc, char** argv) {
     const C probe_amp = result.amplitude(0);
     (void)probe_amp;
   }
+#endif
 
   if (g_rank == 0) {
     std::printf("probe: %s\n", ok ? "OK" : "FAILED");

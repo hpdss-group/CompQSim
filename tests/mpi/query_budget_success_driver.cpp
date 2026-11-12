@@ -1,0 +1,212 @@
+// Query-budget boundary regression drivers. Each mode exercises an allocation
+// path whose peak must be modeled exactly: the pre-fix code both over-reserved
+// (aborting although the real peak fit) and under-counted (returning while the
+// real peak exceeded the budget).
+//
+//   batch            (np=1): sorted position vector + output vector fit 1 MiB
+//   batch-over-budget(np=1): the unaccounted grouping vector used to let this
+//                            query return beyond the budget; it must abort in
+//                            the amplitudes execution section
+//   cache-reuse      (np=2): non-holder broadcast reuses retained capacity
+//   empty-rank       (np=2): a rank with no local block does not reserve dense
+//                            scratch for norm()/z_expectation()
+//
+// Success modes return 0 only when every query returns the expected value.
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include <compqsim/execution_session.hpp>
+#include <compqsim/options.hpp>
+#include "communication/mpi_session.hpp"
+#include "compression/block_format.hpp"
+#include "memory/memory_manager.hpp"
+#include "runtime/result_factory.hpp"
+#include "runtime/runtime.hpp"
+
+using namespace compqsim;
+
+namespace {
+
+compression::BlockMeta raw_meta(const StateLayout& layout) {
+  compression::BlockMeta meta;
+  meta.codec = compression::kCodecRaw;
+  meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
+  meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
+  return meta;
+}
+
+void publish_raw(CompressedState& state, BlockId id, const StateLayout& layout,
+                 std::uint64_t first_amplitude) {
+  auto block = memory::make_block(id, raw_meta(layout), std::byte{0}, layout.block_bytes());
+  auto* values = reinterpret_cast<StateAmplitude*>(
+      memory::MemoryManager::instance().host_write(block.payload, layout.block_bytes()));
+  if (first_amplitude < layout.block_amplitudes()) {
+    values[first_amplitude] = StateAmplitude(1.0f, 0.0f);
+  }
+  state.publish(std::move(block));
+}
+
+int run_batch(const ExecutionSessionInfo& info) {
+  if (info.size != 1) return 2;
+  const StateLayout layout(11, 8);  // 8 Raw blocks of 256 amplitudes
+  Options options;
+  options.codec = compression::kCodecRaw;
+  options.host_memory_budget_mb = 1;
+  const std::uint64_t run_id = communication::allocate_run_id();
+  CompressedState state(layout, info.rank, info.size, run_id);
+  for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+    publish_raw(state, id, layout, id == 0 ? 0 : layout.block_amplitudes());
+  }
+  auto result = make_simulation_result(
+      std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
+      options, run_id);
+  check_host_budget(options, 0, 0);
+
+  // Cover every block with duplicates and a deterministic non-sorted order.
+  std::vector<std::uint64_t> indices(40000);
+  for (std::size_t i = 0; i < indices.size(); ++i) {
+    indices[i] = ((i % layout.num_blocks()) << layout.block_qubits) |
+                 ((i * 37) % layout.block_amplitudes());
+  }
+  const std::vector<std::complex<double>> values = result.amplitudes(indices);
+  if (values.size() != indices.size()) return 3;
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    const bool hits_origin = indices[i] == 0;
+    const double expected = hits_origin ? 1.0 : 0.0;
+    if (std::abs(values[i] - expected) > 1e-6) {
+      std::fprintf(stderr, "[rank %d] batch index %zu (%llu) = %g, expected %g\n",
+                   info.rank, i, static_cast<unsigned long long>(indices[i]),
+                   values[i].real(), expected);
+      return 4;
+    }
+  }
+  std::fprintf(stderr, "[rank %d] QUERY-BUDGET-SUCCESS mode=batch returned=%zu\n",
+               info.rank, values.size());
+  return 0;
+}
+
+int run_batch_over_budget(const ExecutionSessionInfo& info) {
+  if (info.size != 1) return 2;
+  const StateLayout layout(11, 8);
+  Options options;
+  options.codec = compression::kCodecRaw;
+  options.host_memory_budget_mb = 1;
+  const std::uint64_t run_id = communication::allocate_run_id();
+  CompressedState state(layout, info.rank, info.size, run_id);
+  for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+    publish_raw(state, id, layout, id == 0 ? 0 : layout.block_amplitudes());
+  }
+  auto result = make_simulation_result(
+      std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
+      options, run_id);
+  check_host_budget(options, 0, 0);
+
+  // 44,000 requests need 1,056,000 bytes for output + positions alone; the
+  // pre-fix lease admitted only the 704,000-byte output and silently grew the
+  // unaccounted position vector past the 1 MiB budget.
+  std::vector<std::uint64_t> indices(44000);
+  for (std::size_t i = 0; i < indices.size(); ++i) {
+    indices[i] = ((i % layout.num_blocks()) << layout.block_qubits) |
+                 ((i * 37) % layout.block_amplitudes());
+  }
+  static_cast<void>(result.amplitudes(indices));
+  std::fprintf(stderr, "[rank %d] BATCH-OVER-BUDGET query unexpectedly returned\n",
+               info.rank);
+  return 1;
+}
+
+int run_cache_reuse(const ExecutionSessionInfo& info) {
+  if (info.size != 2) return 2;
+  auto& manager = memory::MemoryManager::instance();
+  std::vector<std::byte> other_result;
+  if (info.rank == 0) {
+    other_result.resize(1536 << 10);
+    manager.note_external_host_usage("probe:other-result", other_result.capacity());
+  }
+  const StateLayout layout(18, 17);  // two 1 MiB blocks
+  Options options;
+  options.codec = compression::kCodecRaw;
+  options.host_memory_budget_mb = 4;
+  const std::uint64_t run_id = communication::allocate_run_id();
+  CompressedState state(layout, info.rank, info.size, run_id);
+  publish_raw(state, info.rank, layout,
+              info.rank == 0 ? 0 : layout.block_amplitudes());
+  auto result = make_simulation_result(
+      std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
+      options, run_id);
+  check_host_budget(options, 0, 0);
+
+  const Amplitude first = result.amplitude(0);
+  if (first != Amplitude(1.0, 0.0)) {
+    std::fprintf(stderr, "[rank %d] cache-reuse first=%g\n", info.rank, first.real());
+    return 3;
+  }
+  // Block 1 is held by rank 1; rank 0 only needs the retained broadcast
+  // capacity. The pre-fix path reserved a full new block on rank 0.
+  const Amplitude second = result.amplitude(layout.block_amplitudes());
+  if (std::abs(second.real()) > 1e-6 || std::abs(second.imag()) > 1e-6) {
+    std::fprintf(stderr, "[rank %d] cache-reuse second=%g,%g\n", info.rank,
+                 second.real(), second.imag());
+    return 4;
+  }
+  manager.note_external_host_usage("probe:other-result", 0);
+  std::fprintf(stderr, "[rank %d] QUERY-BUDGET-SUCCESS mode=cache-reuse\n", info.rank);
+  return 0;
+}
+
+int run_empty_rank(const ExecutionSessionInfo& info) {
+  if (info.size != 2) return 2;
+  const StateLayout layout(19, 19);  // one 4 MiB block on rank 0
+  Options options;
+  options.codec = compression::kCodecRaw;
+  // Different local budgets: rank 0 must decode the block, rank 1 has no block.
+  options.host_memory_budget_mb = info.rank == 0 ? 16 : 1;
+  const std::uint64_t run_id = communication::allocate_run_id();
+  CompressedState state(layout, info.rank, info.size, run_id);
+  if (info.rank == 0) publish_raw(state, 0, layout, 0);
+  auto result = make_simulation_result(
+      std::move(state), StageDistribution::initial(layout, info.size), 0.0, RunStats{},
+      options, run_id);
+  check_host_budget(options, 0, 0);
+
+  const double norm = result.norm();
+  if (std::abs(norm - 1.0) > 1e-5) {
+    std::fprintf(stderr, "[rank %d] empty-rank norm=%g\n", info.rank, norm);
+    return 3;
+  }
+  // Same lazy admission covers z_expectation: both ranks must traverse without
+  // reserving a dense block when the local shard is empty.
+  const double z = result.z_expectation({0});
+  if (std::abs(z - 1.0) > 1e-5) {
+    std::fprintf(stderr, "[rank %d] empty-rank z=%g\n", info.rank, z);
+    return 4;
+  }
+  std::fprintf(stderr, "[rank %d] QUERY-BUDGET-SUCCESS mode=empty-rank norm=%g z=%g\n",
+               info.rank, norm, z);
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  int& argc_ref = argc;
+  char**& argv_ref = argv;
+  const ExecutionSessionInfo info = initialize_execution_session(argc_ref, argv_ref);
+  const std::string mode = argc > 1 ? argv[1] : "";
+  int rc = 2;
+  if (mode == "batch") {
+    rc = run_batch(info);
+  } else if (mode == "batch-over-budget") {
+    rc = run_batch_over_budget(info);
+  } else if (mode == "cache-reuse") {
+    rc = run_cache_reuse(info);
+  } else if (mode == "empty-rank") {
+    rc = run_empty_rank(info);
+  } else {
+    std::fprintf(stderr, "usage: %s <batch|batch-over-budget|cache-reuse|empty-rank>\n", argv[0]);
+  }
+  finalize_execution_session();
+  return rc;
+}

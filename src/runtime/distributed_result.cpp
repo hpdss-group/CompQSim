@@ -15,7 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -227,22 +227,30 @@ struct SimulationResult::Impl {
     if (cached_block == id) {
       return cache;
     }
-    // Admit the replacement peak before allocating: the surviving old cache
-    // remains charged in external_host_bytes(), while the lease reserves the
-    // new decoded vector. Capacity is what the cache actually retains.
-    HostQueryLease reservation(reservation_key("cache"), block_host_bytes());
-    check_host_budget(options, 0, 0);
+    const std::uint64_t needed = block_host_bytes();
+    std::optional<HostQueryLease> reservation;
     if (state.is_held(id)) {
+      // The decoded vector coexists with the retained cache until the move
+      // assignment releases the old storage; the old capacity is already
+      // charged, so only the new vector is admitted.
+      reservation.emplace(reservation_key("cache"), needed);
+      check_host_budget(options, 0, 0);
       cache = decode_state_block(state.read_held(id), state, options, query_context);
     } else {
+      // A broadcast reuses retained capacity; admit only a real growth and
+      // reserve exactly so the resulting capacity is known.
       cache.clear();
+      if (cache.capacity() * sizeof(StateAmplitude) < needed) {
+        reservation.emplace(reservation_key("cache"), needed);
+        check_host_budget(options, 0, 0);
+        cache.reserve(needed / sizeof(StateAmplitude));
+      }
     }
     communication::broadcast_amplitudes(cache, holder_of(id));
     cached_block = id;
     // Host 查询缓存进同一账本(单块振幅缓存,按实际 capacity 计账)。
     memory::MemoryManager::instance().note_external_host_usage(
         cache_key(), cache.capacity() * sizeof(StateAmplitude));
-    reservation.release();
     return cache;
   }
 };
@@ -315,28 +323,40 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
   // 越界校验先于任何分配(守卫类,普通抛出);分组与输出向量的分配属执行段
-  // —— 单 rank 失败走 Abort,其余 rank 不再进入取块归约等待(升序遍历
-  // map 保证各 rank 集体调用序一致)。
+  // —— 单 rank 失败走 Abort,其余 rank 不再进入取块归约等待(位置索引按
+  // BlockId 升序排序,保证各 rank 集体调用序一致)。
   for (const std::uint64_t index : indices) {
     if (index >= dim) {
       throw_invalid("amplitudes: index " + std::to_string(index) + " out of range");
     }
   }
   try {
-    // The batch output vector is a query allocation too; admit it before the
-    // allocation and keep it charged while block queries run.
-    HostQueryLease out_lease(impl_->reservation_key("amplitudes"),
-                             indices.size() * sizeof(std::complex<double>));
+    // Query-owned heap is exactly one output vector plus one position index
+    // per request. Sorting those positions by block keeps the collective
+    // broadcast order ascending, without per-block vectors whose geometric
+    // growth and map nodes were previously unaccounted.
+    const std::uint64_t query_bytes =
+        indices.size() * (sizeof(std::complex<double>) + sizeof(std::size_t));
+    HostQueryLease out_lease(impl_->reservation_key("amplitudes"), query_bytes);
     check_host_budget(impl_->options, 0, 0);
-    std::map<BlockId, std::vector<std::uint64_t>> by_block;
-    for (std::size_t i = 0; i < indices.size(); ++i) {
-      by_block[block_of(indices[i], layout)].push_back(i);
-    }
+    std::vector<std::size_t> order(indices.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      return block_of(indices[a], layout) < block_of(indices[b], layout);
+    });
     std::vector<std::complex<double>> out(indices.size());
     const std::complex<double> phase = std::polar(1.0, impl_->global_phase);
-    for (const auto& [block_id, positions] : by_block) {
+    std::size_t at = 0;
+    while (at < order.size()) {
+      const BlockId block_id = block_of(indices[order[at]], layout);
+      std::size_t end = at + 1;
+      while (end < order.size() &&
+             block_of(indices[order[end]], layout) == block_id) {
+        ++end;
+      }
       const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_id);
-      for (const std::uint64_t pos : positions) {
+      for (; at < end; ++at) {
+        const std::size_t pos = order[at];
         out[pos] = promote(amps[local_of(indices[pos], layout)]) * phase;
       }
     }
@@ -380,15 +400,19 @@ double SimulationResult::norm() {
     verify_query_consistent("norm", impl_->run_id, args.state);
   }
   try {
-    HostQueryLease scratch(impl_->reservation_key("norm"), impl_->block_host_bytes());
-    check_host_budget(impl_->options, 0, 0);
-    double partial = 0.0;
     // 流式:只遍历本 rank 当前持有的块(每块全局恰被一个持有者归约 ——
-    // 发布/撤销不变量保证;不经单块缓存)。
+    // 发布/撤销不变量保证;不经单块缓存)。空分片和 Zero 快速路径不解码,
+    // 因此不预约稠密缓冲;首个确需解码的块才取得一个可复用租约。
+    std::optional<HostQueryLease> scratch;
+    double partial = 0.0;
     impl_->state.for_each_held([&](BlockId, const compression::CompressedBlock& block) {
       if (block.meta.codec == compression::kCodecZero) {
         compression::validate_block_meta(block.meta);
         return;
+      }
+      if (!scratch) {
+        scratch.emplace(impl_->reservation_key("norm"), impl_->block_host_bytes());
+        check_host_budget(impl_->options, 0, 0);
       }
       for (const Amplitude amp : decode_state_block(block, impl_->state, impl_->options,
                                                    impl_->query_context)) {
@@ -430,9 +454,7 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   const std::uint64_t low_mask = mask & ((std::uint64_t{1} << b) - 1);
 
   try {
-    HostQueryLease scratch(impl_->reservation_key("z_expectation"),
-                           impl_->block_host_bytes());
-    check_host_budget(impl_->options, 0, 0);
+    std::optional<HostQueryLease> scratch;
     double partial = 0.0;
     // 流式:只遍历本 rank 当前持有的块(每块全局恰一次)。块内低位变化、
     // 高位恒定:块基址贡献固定符号因子(mask & base 天然只剩高位)。
@@ -440,6 +462,10 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
       if (blk.meta.codec == compression::kCodecZero) {
         compression::validate_block_meta(blk.meta);
         return;
+      }
+      if (!scratch) {
+        scratch.emplace(impl_->reservation_key("z_expectation"), impl_->block_host_bytes());
+        check_host_budget(impl_->options, 0, 0);
       }
       const std::uint64_t base = id << b;
       const bool high_parity_odd = __builtin_parityll(mask & base) != 0;

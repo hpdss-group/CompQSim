@@ -25,10 +25,29 @@ struct DeviceBuffer {
     if (count) checked(hipMalloc(&data, std::size_t(count)), "allocate workspace");
     bytes = count;
   }
-  ~DeviceBuffer() { if (data) static_cast<void>(hipFree(data)); }
+  void reset() noexcept {
+    if (data) static_cast<void>(hipFree(data));
+    data = nullptr;
+    bytes = 0;
+  }
+  ~DeviceBuffer() { reset(); }
   DeviceBuffer() = default;
   DeviceBuffer(const DeviceBuffer&) = delete;
   DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+  DeviceBuffer(DeviceBuffer&& other) noexcept : data(other.data), bytes(other.bytes) {
+    other.data = nullptr;
+    other.bytes = 0;
+  }
+  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
+    if (this != &other) {
+      reset();
+      data = other.data;
+      bytes = other.bytes;
+      other.data = nullptr;
+      other.bytes = 0;
+    }
+    return *this;
+  }
 };
 
 }  // namespace compqsim::backend::hip

@@ -5,10 +5,10 @@
 | 当前契约 | 入口 |
 | --- | --- |
 | H 预算、两种控制策略、重试与精确回退、增益和无效候选恢复 | compqsim_tests |
-| FP32 SoA 门与缓冲边界、原生包往返及错误 | hip_executor_kernel |
+| FP32 SoA 门与缓冲边界、原生包往返及错误、codec 替换保留 encoded-input 所有权 | hip_executor_kernel |
 | 双工作集拒绝重放、标量路径、内存准入、结果与阶段增益 | compression_matrix_np1 / np2 |
 | MPI 一致失败、消息所有权与格式、公共结果查询 | 现有 mpi / dist / runtime 测试 |
-| Raw 阶段全局存储字节(无统计归约)、查询 Host 预算准入与租约释放 | dist_exec_np* / compression_matrix_np* / mpi_query_budget_abort / mpi_query_budget_device_raw / mpi_query_budget_native |
+| Raw 阶段全局存储字节(无统计归约)、查询 Host 预算准入与租约释放、真实峰值不误拒(批量/缓存复用/空分片) | dist_exec_np* / compression_matrix_np* / mpi_query_budget_abort / mpi_query_budget_device_raw / mpi_query_budget_native / mpi_query_batch_budget / mpi_query_budget_reuse / mpi_query_empty_shard_norm |
 | 独立参考态身份、原始 H、完整包与阶段压缩率 | `circuit_bench_helpers` / `reference_large` / `corpus_bench_helpers` |
 
 冻结基线资产与工具按原版保留，配套使用 develop@b9188d8 的构建。

@@ -137,9 +137,7 @@ class HipExecutionContext : public ExecutionContext {
                 "create producer stream");
       banks_ = std::make_unique<WorkspaceBanks>(stream_, ws_bytes_, second_bank);
       if (lossy) {
-        void* encoded_io = nullptr;
-        hip_check(hipMalloc(&encoded_io, io_estimate), "hipMalloc(encoded input)");
-        codecs_.set_encoded_io(encoded_io, io_estimate);
+        codecs_.ensure_encoded_io(io_estimate);
         codecs_.install(std::make_unique<backend::hip::PlanarCodec>(
                             block_amplitudes_, stream_, workspace_layout_, options_.codec,
                             batch_width_),
@@ -725,6 +723,10 @@ class HipExecutionContext : public ExecutionContext {
   void ensure_codec(const std::string& codec) {
     if (codecs_.has_codec() && codecs_.name() == codec) return;
     hip_check(hipStreamSynchronize(stream_), "drain before codec replacement");
+    // A codec replacement reuses the existing encoded-input buffer. Only a
+    // context that never owned one allocates it here; the buffer's ownership
+    // stays with CodecSession across the install below.
+    const auto input_bytes = codecs_.capacity() == 0 ? raw_block_bytes_ : 0;
     codecs_.clear_codec();
     report_ledger();
     const auto width = codec == options_.codec ? batch_width_ : 0;
@@ -732,28 +734,20 @@ class HipExecutionContext : public ExecutionContext {
         block_amplitudes_, workspace_layout_, codec, width);
     const auto host_estimate = backend::hip::PlanarCodec::estimate_host_bytes(
         block_amplitudes_, workspace_layout_, codec, width);
-    const auto input_growth = codecs_.capacity() == 0 ? raw_block_bytes_ : 0;
-    require_device_capacity(checked_sum(estimate, input_growth));
+    require_device_capacity(checked_sum(estimate, input_bytes));
     require_host_capacity(host_estimate);
     auto& manager = memory::MemoryManager::instance();
     manager.note_external_device_usage(options_.device_id, ledger_key_,
-        checked_sum(device_bytes(), checked_sum(estimate, input_growth)));
+        checked_sum(device_bytes(), checked_sum(estimate, input_bytes)));
     manager.note_external_host_usage(ledger_key_, checked_sum(host_bytes(), host_estimate));
-    void* encoded_io = nullptr;
     try {
-      if (input_growth) {
-        hip_check(hipMalloc(&encoded_io, input_growth), "allocate encoded input");
-      }
+      codecs_.ensure_encoded_io(raw_block_bytes_);
       auto codec_object = std::make_unique<backend::hip::PlanarCodec>(
           block_amplitudes_, stream_, workspace_layout_, codec, width);
       codecs_.install(std::move(codec_object), codec);
-      codecs_.set_encoded_io(encoded_io, input_growth);
-      encoded_io = nullptr;  // ownership transferred to the session
       verify_codec_allocation(estimate, host_estimate);
     } catch (...) {
-      codecs_.clear_codec();
-      codecs_.drop_encoded_io();
-      if (encoded_io) static_cast<void>(hipFree(encoded_io));
+      codecs_.release();
       report_ledger();
       throw;
     }

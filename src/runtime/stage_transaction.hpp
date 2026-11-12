@@ -63,8 +63,10 @@ class StageTransaction {
     accepted_storage_bytes_ = best_bytes_;
   }
 
-  // Commit the current attempt directly (ordinary acceptance or exact/Raw).
-  void commit_direct(double max_bound, std::uint64_t stored_bytes) noexcept {
+  // Record an attempt whose state was already committed by the caller
+  // (ordinary acceptance or exact/Raw). Unlike commit_best this does not move
+  // any retained candidate.
+  void record_accepted(double max_bound, std::uint64_t stored_bytes) noexcept {
     accepted_ = true;
     accepted_max_bound_ = max_bound;
     accepted_storage_bytes_ = stored_bytes;

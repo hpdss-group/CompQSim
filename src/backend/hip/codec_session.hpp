@@ -9,55 +9,44 @@
 
 #include <hip/hip_runtime.h>
 
-#include "backend/hip/hip_error.hpp"
 #include "backend/hip/planar_codec.hpp"
+#include "backend/hip/planar_device_buffer.hpp"
 
 namespace compqsim {
 
 class CodecSession {
  public:
   bool has_codec() const noexcept { return codec_ != nullptr; }
-  bool matches(const std::string& name) const { return codec_ && name_ == name; }
   backend::hip::PlanarCodec* codec() const noexcept { return codec_.get(); }
   const std::string& name() const noexcept { return name_; }
 
-  void* encoded_io() const noexcept { return encoded_io_; }
-  std::uint64_t capacity() const noexcept { return capacity_; }
+  // Owned encoded-input buffer; capacity is the allocated byte count.
+  void* encoded_io() const noexcept { return encoded_io_.data; }
+  std::uint64_t capacity() const noexcept { return encoded_io_.bytes; }
 
+  // Installs a new codec without touching the encoded-input buffer: a codec
+  // replacement reuses the existing upload area. A missing buffer is allocated
+  // once, on first use, and keeps its ownership until release().
   void install(std::unique_ptr<backend::hip::PlanarCodec> codec, std::string name) {
     codec_ = std::move(codec);
     name_ = std::move(name);
   }
-  void set_encoded_io(void* io, std::uint64_t capacity) noexcept {
-    encoded_io_ = io;
-    capacity_ = capacity;
+  void ensure_encoded_io(std::uint64_t bytes) {
+    if (encoded_io_.data == nullptr) encoded_io_.allocate(bytes);
   }
   void clear_codec() noexcept {
     codec_.reset();
     name_.clear();
   }
-  void drop_encoded_io() noexcept {
-    if (encoded_io_) static_cast<void>(hipFree(encoded_io_));
-    encoded_io_ = nullptr;
-    capacity_ = 0;
-  }
   void release() noexcept {
     clear_codec();
-    drop_encoded_io();
-  }
-
-  std::uint64_t device_bytes() const noexcept {
-    return capacity_ + (codec_ ? codec_->workspace_bytes() : 0);
-  }
-  std::uint64_t host_bytes() const noexcept {
-    return codec_ ? codec_->host_workspace_bytes() : 0;
+    encoded_io_.reset();
   }
 
  private:
   std::unique_ptr<backend::hip::PlanarCodec> codec_;
   std::string name_;
-  void* encoded_io_ = nullptr;
-  std::uint64_t capacity_ = 0;
+  backend::hip::DeviceBuffer encoded_io_;
 };
 
 }  // namespace compqsim

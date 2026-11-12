@@ -332,6 +332,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/options_tests.cpp
     tests/unit/plan_digest_tests.cpp
     tests/unit/planner_tests.cpp
+    tests/unit/quality_gate_tests.cpp
     tests/unit/run_stats_tests.cpp
     tests/unit/tail_search_tests.cpp
     tests/unit/qasm_tests.cpp

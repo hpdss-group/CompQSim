@@ -42,6 +42,7 @@
 #include "runtime/runtime.hpp"
 #include "runtime/stage_transaction.hpp"
 #include "runtime/tail_search.hpp"
+#include "runtime/quality_gate.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "spin_backoff.hpp"
@@ -1054,11 +1055,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       auto rejection_quality = raw_quality;
       compression::NormGainQuality norm_gain;
       compression::CompensatedResponse compensated;
-      bool norm_gain_active = false;
       const bool raw_accepted = controller.accepts(raw_quality);
       bool locally_accepted = raw_accepted;
       bool corrected_accepted = false;
       bool invalid_compensation_raw_fallback = false;
+      bool norm_gain_active = false;
       const bool response_proposal_compensated =
           !proposal.exact && (proposed_compensated || force_compensated);
       if (!proposal.exact) {
@@ -1079,31 +1080,35 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         std::vector<compression::BlockQuality>().swap(quality_blocks);
         manager.note_external_host_usage(quality_key, 0);
       }
-      if (!proposal.exact) {
-        if (compensated.valid) {
-          norm_gain = compensated.gain;
-          corrected_accepted = controller.accepts(compensated.quality);
-          if (response_proposal_compensated || (!raw_accepted && corrected_accepted)) {
-            norm_gain_active = true;
-            locally_accepted = corrected_accepted;
-            quality = compensated.quality;
-            rejection_quality = compensated.quality;
-            candidate->set_reconstruction_gain(norm_gain.gain);
-          }
-        } else if (response_proposal_compensated) {
-          // An invalid gain cannot turn a projective proposal into a raw one.
-          // Tighten and eventually take the existing exact fallback instead.
-          if (compression::can_use_raw_after_invalid_compensation(
-                  raw_quality, compensated, response_proposal_compensated)) {
-            // Explicitly select the independently measured raw response. Its
-            // own acceptance or overshoot model decides the next action.
-            invalid_compensation_raw_fallback = true;
-            locally_accepted = raw_accepted;
-          } else {
-            locally_accepted = false;
-            quality.valid = rejection_quality.valid = false;
-          }
-        }
+      if (!proposal.exact && compensated.valid)
+        corrected_accepted = controller.accepts(compensated.quality);
+      // An invalid gain cannot turn a projective proposal into a raw one.
+      // Compute the raw-fallback eligibility only on that branch, then let the
+      // pure gate select the quality ledger.
+      const bool can_use_raw_after_invalid_compensation =
+          !proposal.exact && !compensated.valid && response_proposal_compensated &&
+          compression::can_use_raw_after_invalid_compensation(
+              raw_quality, compensated, response_proposal_compensated);
+      QualityGateInputs gate_inputs;
+      gate_inputs.proposal_exact = proposal.exact;
+      gate_inputs.compensated_valid = compensated.valid;
+      gate_inputs.raw_accepted = raw_accepted;
+      gate_inputs.corrected_accepted = corrected_accepted;
+      gate_inputs.response_proposal_compensated = response_proposal_compensated;
+      gate_inputs.can_use_raw_after_invalid_compensation =
+          can_use_raw_after_invalid_compensation;
+      const QualityGateDecision gate = decide_quality_gate(gate_inputs);
+      locally_accepted = gate.locally_accepted;
+      corrected_accepted = gate.corrected_accepted;
+      invalid_compensation_raw_fallback = gate.invalid_compensation_raw_fallback;
+      norm_gain_active = gate.norm_gain_active;
+      if (gate.use_compensated_quality) {
+        norm_gain = compensated.gain;
+        quality = compensated.quality;
+        rejection_quality = compensated.quality;
+        candidate->set_reconstruction_gain(norm_gain.gain);
+      } else if (gate.invalidate_quality) {
+        quality.valid = rejection_quality.valid = false;
       }
       bool terminal_h_centered = false;
       float terminal_h_original_gain = norm_gain.gain;

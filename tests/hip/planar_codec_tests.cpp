@@ -90,13 +90,13 @@ TEST_CASE("three codecs preserve native packet identity and guarded working layo
     }
 }
 
-TEST_CASE("unsafe native candidates fall back exactly and bad headers are rejected",
+TEST_CASE("pinned native candidates are bit-exact or fall back exactly and bad headers are rejected",
           "[hip][codec][boundary]") {
   test::HipContext context;
   constexpr std::size_t n = 4096;
   CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
   PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS, "pfpl_raw");
-  auto roundtrip = [&](const std::vector<C>& values, double bound, std::size_t calls) {
+  auto roundtrip_raw = [&](const std::vector<C>& values, double bound, std::size_t calls) {
     source.upload(values, context.stream()); decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
     const auto encoded = codec.encode(source.input(), bound);
     REQUIRE(encoded.meta.codec == "raw");
@@ -104,19 +104,30 @@ TEST_CASE("unsafe native candidates fall back exactly and bad headers are reject
     codec.decode(encoded.meta, encoded.device_payload, decoded.view());
     check_bits(decoded.read(context.stream()), values);
   };
-  // Exact historical QFT values expose the upstream quantization gap. The
-  // adapter must reject the actual reconstruction, without changing the grid.
+  // Historical 24q QFT values used to expose an upstream quantization gap.
+  // The pinned hipPFPL quantizer represents these values bit-exactly, so the
+  // adapter must keep the verified native packet; forcing a Raw fallback here
+  // would hide a future library change instead of checking the actual
+  // reconstruction.
   constexpr std::uint32_t bits[] = {0x37d68d49u,0x380c48b0u,0xb82d4abbu,0xb80c48b0u,
       0xb7d68d49u,0x37250a38u,0x382d4abbu,0x383dcbc1u,0x39589d6au,0x39799f75u,0x39938122u};
   const auto value = [](std::uint32_t word) { float f; std::memcpy(&f, &word, sizeof(f)); return f; };
-  std::vector<C> values(n);
+  std::vector<C> qft(n);
   for (std::size_t i = 0; i < n; ++i)
-    values[i] = C(value(bits[2*i%11]), value(bits[(2*i+1)%11]));
-  roundtrip(values, double(value(0x3604082du)), 1);
-  values.assign(n, C(4194304.0f, -0.0f));
-  roundtrip(values, 1.0 / 1024, 0);  // First positive integer-conversion overflow.
+    qft[i] = C(value(bits[2*i%11]), value(bits[(2*i+1)%11]));
+  source.upload(qft, context.stream());
+  const auto qft_encoded = codec.encode(source.input(), double(value(0x3604082du)));
+  REQUIRE(qft_encoded.meta.codec == "pfpl_raw");
+  CHECK(qft_encoded.stats.native_compress_calls == 1);
+  CHECK_FALSE(qft_encoded.stats.abs_rejected);
+  decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+  codec.decode(qft_encoded.meta, qft_encoded.device_payload, decoded.view());
+  check_bits(decoded.read(context.stream()), qft);
+
+  std::vector<C> values(n, C(4194304.0f, -0.0f));
+  roundtrip_raw(values, 1.0 / 1024, 0);  // First positive integer-conversion overflow.
   values.back() = C(std::numeric_limits<float>::infinity(), -0.0f);
-  roundtrip(values, .001, 0);
+  roundtrip_raw(values, .001, 0);
   values.assign(n, C(.125f, 0));
   source.upload(values, context.stream());
   const auto encoded = codec.encode(source.input(), 1.0 / 1024);

@@ -3,6 +3,8 @@
 #include "backend/hip/planar_device_buffer.hpp"
 #include "backend/hip/planar_native_batch.hpp"
 #include "backend/hip/planar_native_scalar.hpp"
+#include "backend/hip/planar_reduction.hpp"
+#include "backend/hip/planar_quality.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -24,92 +26,6 @@ namespace {
 using compression::BlockQuality;
 using compression::PayloadLayout;
 using compression::PlaneKind;
-constexpr unsigned kThreads = 256;
-constexpr unsigned kMaxPartials = 512;
-using Clock = std::chrono::steady_clock;
-double elapsed_ms(Clock::time_point start) {
-  return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-}
-
-
-// The first five values and value[7] are sums; values[5:7] are maxima.
-// Flags are counts. Shared memory and host readback use this fixed POD only.
-struct Reduction {
-  double value[8];
-  unsigned long long flags[4];
-};
-static_assert(sizeof(Reduction) == 96);
-
-// Preserve moments while the second, numerically stable residual pass reuses
-// partials. Both reductions and the exact projection used on device return in
-// one readback. This adds only 112 bytes to the existing reduction workspace.
-struct QualityReduction {
-  Reduction sums;
-  Reduction tail;
-  double projection[2];
-};
-static_assert(sizeof(QualityReduction) == 208);
-constexpr std::uint64_t reduction_bytes(unsigned blocks) {
-  return std::uint64_t(blocks) * sizeof(Reduction) +
-      sizeof(QualityReduction);
-}
-
-__device__ void combine(Reduction& a, const Reduction& b) {
-  for (unsigned j = 0; j < 5; ++j) a.value[j] += b.value[j];
-  a.value[5] = fmax(a.value[5], b.value[5]);
-  a.value[6] = fmax(a.value[6], b.value[6]);
-  a.value[7] += b.value[7];
-  for (unsigned j = 0; j < 4; ++j) a.flags[j] += b.flags[j];
-  return;
-}
-
-__device__ void finish_partial(Reduction local, Reduction* shared, Reduction* out) {
-  shared[threadIdx.x] = local;
-  __syncthreads();
-  for (unsigned stride = kThreads / 2; stride; stride >>= 1) {
-    if (threadIdx.x < stride) combine(shared[threadIdx.x], shared[threadIdx.x + stride]);
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) out[blockIdx.x] = shared[0];
-  return;
-}
-
-__device__ void reduce_final_partials(const Reduction* partial, unsigned count,
-                                      Reduction* out, Reduction* shared) {
-  Reduction local{};
-  for (unsigned i = threadIdx.x; i < count; i += kThreads) combine(local, partial[i]);
-  finish_partial(local, shared, out);
-  return;
-}
-
-__global__ void reduce_final(const Reduction* partial, unsigned count, Reduction* out) {
-  __shared__ Reduction shared[kThreads];
-  reduce_final_partials(partial, count, out, shared);
-}
-
-__device__ void project_partials(const Reduction* partial, unsigned count,
-                                 QualityReduction* out, Reduction* shared) {
-  Reduction local{};
-  for (unsigned i = threadIdx.x; i < count; i += kThreads) combine(local, partial[i]);
-  finish_partial(local, shared, &out->sums);
-  if (threadIdx.x == 0) {
-    out->projection[0] = 0.0;
-    out->projection[1] = 0.0;
-    if (!shared[0].flags[0] && shared[0].value[0] > 0.0) {
-      // Match std::complex<double> / double: separate rounded component
-      // divisions, not multiplication by an approximate reciprocal.
-      out->projection[0] = __ddiv_rn(shared[0].value[2], shared[0].value[0]);
-      out->projection[1] = __ddiv_rn(shared[0].value[3], shared[0].value[0]);
-    }
-  }
-}
-
-__global__ void reduce_quality_moments(const Reduction* partial, unsigned count,
-                                      QualityReduction* out) {
-  __shared__ Reduction shared[kThreads];
-  project_partials(partial, count, out, shared);
-}
-
 __device__ bool invalid_quantization(float value, float inverse) {
   const float scaled = value * inverse;
   const float rounded = roundf(scaled);
@@ -151,103 +67,6 @@ __global__ void scan_components(ConstComplexView input, std::size_t n,
                                 Reduction* partial, float bound) {
   __shared__ Reduction shared[kThreads];
   scan_components_partial<CheckRange, PerPlaneRange, InputLayout>(input, n, partial, bound, shared);
-}
-
-
-
-template <WorkspaceLayout InputLayout>
-__device__ void moments_partial(ConstComplexView input, const float* real, const float* imaginary,
-                                std::size_t n, bool exact, bool interleaved,
-                                Reduction* partial, Reduction* shared) {
-  Reduction local{};
-  const std::size_t step = std::size_t(gridDim.x) * kThreads;
-  for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
-    const float2 u = load<InputLayout>(input, i);
-    const float2 v = exact ? u : interleaved ? reinterpret_cast<const float2*>(real)[i]
-                                           : make_float2(real[i], imaginary[i]);
-    if (!isfinite(u.x) || !isfinite(u.y) || !isfinite(v.x) || !isfinite(v.y)) {
-      ++local.flags[0];
-      continue;
-    }
-    const double ar = double(u.x), ai = double(u.y), br = double(v.x), bi = double(v.y);
-    const double nn = ar * ar + ai * ai;
-    local.value[0] += nn;
-    // Explicit exact expressions avoid contraction residue in a*b-b*a.
-    local.value[1] += exact ? nn : br * br + bi * bi;
-    local.value[2] += exact ? nn : ar * br + ai * bi;
-    local.value[3] += exact ? 0.0 : ar * bi - ai * br;
-    const double re = br - ar, im = bi - ai;
-    local.value[4] += re * re + im * im;
-    local.value[5] = fmax(local.value[5], fabs(re));
-    local.value[6] = fmax(local.value[6], fabs(im));
-  }
-  finish_partial(local, shared, partial);
-  return;
-}
-
-template <WorkspaceLayout InputLayout>
-__global__ void moments(ConstComplexView input, const float* real, const float* imaginary,
-                        std::size_t n,
-                        bool exact, bool interleaved, Reduction* partial) {
-  __shared__ Reduction shared[kThreads];
-  moments_partial<InputLayout>(input, real, imaginary, n, exact, interleaved, partial, shared);
-}
-
-__device__ Reduction plane_error_values(const float* input, const float* decoded, std::size_t n) {
-  Reduction local{};
-  const std::size_t step = std::size_t(gridDim.x) * kThreads;
-  for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
-    if (!isfinite(input[i]) || !isfinite(decoded[i])) {
-      ++local.flags[0];
-    } else {
-      local.value[5] = fmax(local.value[5], fabs(double(decoded[i]) - double(input[i])));
-    }
-  }
-  return local;
-}
-
-__global__ void plane_error(const float* input, const float* decoded, std::size_t n,
-                            Reduction* partial) {
-  __shared__ Reduction shared[kThreads];
-  finish_partial(plane_error_values(input, decoded, n), shared, partial);
-}
-
-template <WorkspaceLayout InputLayout>
-__device__ void residuals_partial(ConstComplexView input, const float* real, const float* imaginary,
-                                  std::size_t n, bool exact, bool interleaved,
-                                  Reduction* partial, const QualityReduction* quality,
-                                  Reduction* shared) {
-  Reduction local{};
-  if (quality->sums.flags[0]) {
-    if (threadIdx.x == 0) partial[blockIdx.x] = local;
-    return;
-  }
-  const double cr = quality->projection[0];
-  const double ci = quality->projection[1];
-  const std::size_t step = std::size_t(gridDim.x) * kThreads;
-  for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
-    const float2 u = load<InputLayout>(input, i);
-    const float2 v = exact ? u : interleaved ? reinterpret_cast<const float2*>(real)[i]
-                                           : make_float2(real[i], imaginary[i]);
-    if (!isfinite(u.x) || !isfinite(u.y) || !isfinite(v.x) || !isfinite(v.y)) continue;
-    const double ar = double(u.x), ai = double(u.y);
-    const double rr = exact ? 0.0 : double(v.x) - (cr * ar - ci * ai);
-    const double ri = exact ? 0.0 : double(v.y) - (cr * ai + ci * ar);
-    local.value[0] += rr * rr + ri * ri;
-    local.value[1] += ar * rr + ai * ri;
-    local.value[2] += ar * ri - ai * rr;
-  }
-  finish_partial(local, shared, partial);
-  return;
-}
-
-template <WorkspaceLayout InputLayout>
-__global__ void residuals(ConstComplexView input, const float* real, const float* imaginary,
-                          std::size_t n,
-                          bool exact, bool interleaved,
-                          Reduction* partial, const QualityReduction* quality) {
-  __shared__ Reduction shared[kThreads];
-  residuals_partial<InputLayout>(input, real, imaginary, n, exact, interleaved, partial, quality, shared);
 }
 
 

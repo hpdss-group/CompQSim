@@ -170,6 +170,51 @@ struct RunStats {
   // 在 simulate() 集合区归约;false = stages/groups 至 device_ms 的传统
   // 性能字段未采集。文件顶部的 codec/trial/stage_storage 字段及误差界恒记录。
   bool performance_collected = false;
+
+  // Stable summary for consumers that only need the run-level outcome. The
+  // remaining RunStats fields stay available for diagnostics and codec work;
+  // performance fields are only meaningful when performance_collected is true.
+  struct Summary {
+    std::uint64_t stages = 0;
+    std::uint64_t groups = 0;
+    std::uint64_t attempted_groups = 0;
+    std::uint64_t blocks_materialized = 0;
+    std::uint64_t blocks_encoded = 0;
+    std::uint64_t bytes_h2d = 0;
+    std::uint64_t bytes_d2h = 0;
+    std::uint64_t persistent_payload_bytes = 0;
+    std::uint64_t persistent_reserved_bytes = 0;
+    std::uint64_t device_resident_bytes = 0;
+    double init_wall_ms = 0.0;
+    double execute_wall_ms = 0.0;
+    double host_submit_ms = 0.0;
+    double device_ms = 0.0;
+    std::size_t compression_trials = 0;
+    std::size_t error_bounds = 0;
+    bool performance_collected = false;
+  };
+
+  Summary summary() const {
+    Summary out;
+    out.stages = stages;
+    out.groups = groups;
+    out.attempted_groups = attempted_groups;
+    out.blocks_materialized = blocks_materialized;
+    out.blocks_encoded = blocks_encoded;
+    out.bytes_h2d = bytes_h2d;
+    out.bytes_d2h = bytes_d2h;
+    out.persistent_payload_bytes = persistent_payload_bytes;
+    out.persistent_reserved_bytes = persistent_reserved_bytes;
+    out.device_resident_bytes = device_resident_bytes;
+    out.init_wall_ms = init_wall_ms;
+    out.execute_wall_ms = execute_wall_ms;
+    out.host_submit_ms = host_submit_ms;
+    out.device_ms = device_ms;
+    out.compression_trials = compression_trials.size();
+    out.error_bounds = encode_round_error_bounds.size();
+    out.performance_collected = performance_collected;
+    return out;
+  }
 };
 
 // Final encoded state, summed over all ranks. This is the serialized block

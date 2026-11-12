@@ -135,9 +135,6 @@ class MemoryManager {
   // 取回语义(线格式发送前/测试读取)。块已在 Host 时为 no-op;返回
   // 降级后的 Host 句柄是否有效。
   bool demote_block(std::uint64_t set_id, BlockId id);
-  // 设备压力下把已发布的 Device 驻留块逐个 D→H(发布序先入先降,
-  // v1 确定性序)。返回实际腾出的设备容量字节数。
-  std::uint64_t demote_device_blocks(std::uint64_t set_id, std::uint64_t leave_bytes);
 
   // ---- Host 访问(仅 Host 槽;Device 槽抛错——设备数据只经设备侧接口移动) ----
   const std::byte* host_read(const BufferHandle& handle, std::uint64_t len) const;
@@ -192,8 +189,6 @@ class MemoryManager {
     std::map<BlockId, compression::CompressedBlock> blocks;  // 唯一权威块表
     std::uint64_t payload_bytes = 0;
     std::uint64_t peak_transient_bytes = 0;
-    // Device 驻留块的发布顺序(降级的确定性序:先入先降)。
-    std::vector<BlockId> device_publish_order;
   };
 
   Slot& leased_slot(const BufferHandle& handle) const;  // 校验索引/generation/在租

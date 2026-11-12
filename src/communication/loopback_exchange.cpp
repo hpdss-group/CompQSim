@@ -35,13 +35,6 @@ struct LoopbackNetwork::Impl {
   std::vector<std::unique_ptr<BlockExchange>> exchanges;
   std::function<void()> abort_hook;  // 测试注入的作业级失败入口
   bool fail_after_post = false;      // 测试注入:"贴出"后失败
-
-  bool round_busy() const {
-    for (const auto& ep : endpoints) {
-      if (ep.submitted) return true;
-    }
-    return false;
-  }
 };
 
 // 回环操作实现:与 MpiBlockExchange::Op 同一状态机;锁步模型的"贴出"

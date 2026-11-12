@@ -110,7 +110,6 @@ std::uint64_t MemoryManager::metadata_bytes() const {
   // Include every live source/candidate/result set and ordered-map node links.
   std::uint64_t total = sets_.size() * (sizeof(Set) + sizeof(std::uint64_t) + 4 * sizeof(void*));
   for (const auto& entry : sets_) {
-    total += entry.second.device_publish_order.capacity() * sizeof(BlockId);
     total += entry.second.blocks.size() *
              (sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*));
   }
@@ -125,30 +124,14 @@ void MemoryManager::install_block(std::uint64_t set_id,
   }
   Set& set = set_it->second;
   const BlockId id = block.id;
-  const bool device_tier = block.payload.tier == MemoryTier::kDevice;
   auto [it, inserted] = set.blocks.try_emplace(id, std::move(block));
   if (inserted) {
     set.payload_bytes += it->second.meta.payload_len;
-    if (device_tier) {
-      set.device_publish_order.push_back(id);
-    }
   } else {
     // 替换:新载荷就绪并校验后才到达这里;旧块析构自动释放旧载荷租约。
-    const BufferHandle old_handle = it->second.payload;
-    const bool old_device = old_handle.tier == MemoryTier::kDevice;
     set.payload_bytes -= it->second.meta.payload_len;
     it->second = std::move(block);
     set.payload_bytes += it->second.meta.payload_len;
-    if (old_device && !device_tier) {
-      // 驻留层变化:从发布序移除(替换块自身析构释放旧租约)。
-      const auto order_it = std::find(set.device_publish_order.begin(),
-                                      set.device_publish_order.end(), id);
-      if (order_it != set.device_publish_order.end()) {
-        set.device_publish_order.erase(order_it);
-      }
-    } else if (!old_device && device_tier) {
-      set.device_publish_order.push_back(id);
-    }
   }
   if constexpr (kContractChecks || kProfiling) {
     set.peak_transient_bytes = std::max(set.peak_transient_bytes, set.payload_bytes);
@@ -181,11 +164,6 @@ void MemoryManager::remove_block(std::uint64_t set_id, BlockId id) {
     throw_invalid("remove_block: block " + std::to_string(id) + " not held");
   }
   set.payload_bytes -= it->second.meta.payload_len;
-  const auto order_it = std::find(set.device_publish_order.begin(),
-                                  set.device_publish_order.end(), id);
-  if (order_it != set.device_publish_order.end()) {
-    set.device_publish_order.erase(order_it);
-  }
   set.blocks.erase(it);  // 块析构经 RAII 释放载荷租约
 }
 
@@ -749,37 +727,7 @@ bool MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
   const BufferHandle old = block.payload;
   block.payload = host;
   release_payload(old);  // 设备槽进入空闲保留(延迟释放)
-  const auto order_it = std::find(set.device_publish_order.begin(),
-                                  set.device_publish_order.end(), id);
-  if (order_it != set.device_publish_order.end()) {
-    set.device_publish_order.erase(order_it);
-  }
   return true;
-}
-
-std::uint64_t MemoryManager::demote_device_blocks(std::uint64_t set_id,
-                                                  std::uint64_t leave_bytes) {
-  auto set_it = sets_.find(set_id);
-  if (set_it == sets_.end()) {
-    return 0;
-  }
-  Set& set = set_it->second;
-  std::uint64_t freed = 0;
-  // 发布序先入先降(确定性序;安全点调用,同步拷贝)。
-  for (std::size_t i = 0; i < set.device_publish_order.size() && freed < leave_bytes;) {
-    const BlockId id = set.device_publish_order[i];
-    const auto block_it = set.blocks.find(id);
-    if (block_it == set.blocks.end() ||
-        block_it->second.payload.tier != MemoryTier::kDevice) {
-      set.device_publish_order.erase(set.device_publish_order.begin() +
-                                     static_cast<std::ptrdiff_t>(i));
-      continue;
-    }
-    freed += block_it->second.payload.capacity;
-    demote_block(set_id, id);
-    ++i;
-  }
-  return freed;
 }
 
 void MemoryManager::note_external_device_usage(int device_id, const std::string& key,

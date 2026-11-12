@@ -30,6 +30,7 @@
 #include "memory/memory_manager.hpp"
 #include "runtime/distribution.hpp"
 #include "runtime/fnv1a.hpp"
+#include "runtime/runtime.hpp"
 #include "state/compressed_state.hpp"
 
 namespace compqsim {
@@ -65,6 +66,37 @@ void require_session(const char* where) {
 }
 
 using detail::Fnv1a;
+
+// Query allocations use the same Host budget as persistent storage. A lease
+// is installed before allocation so nested admissions (the lazily created
+// query context) and concurrent external accounting see the peak, and it is
+// released on scope exit even if decoding or the collective throws.
+class HostQueryLease {
+ public:
+  HostQueryLease(std::string key, std::uint64_t bytes)
+      : key_(std::move(key)), active_(bytes != 0) {
+    if (active_) {
+      memory::MemoryManager::instance().note_external_host_usage(key_, bytes);
+    }
+  }
+  HostQueryLease(const HostQueryLease&) = delete;
+  HostQueryLease& operator=(const HostQueryLease&) = delete;
+  HostQueryLease(HostQueryLease&& other) noexcept
+      : key_(std::move(other.key_)), active_(other.active_) {
+    other.active_ = false;
+  }
+  ~HostQueryLease() { release(); }
+
+  void release() {
+    if (!active_) return;
+    memory::MemoryManager::instance().note_external_host_usage(key_, 0);
+    active_ = false;
+  }
+
+ private:
+  std::string key_;
+  bool active_ = false;
+};
 
 // 校验各 rank 的查询一致(类型/run_id/参数);不一致 = 不可恢复错误。
 void verify_query_consistent(const char* tag, std::uint64_t run_id,
@@ -153,8 +185,7 @@ std::vector<StateAmplitude> decode_state_block(
 
 struct SimulationResult::Impl {
   ~Impl() {
-    memory::MemoryManager::instance().note_external_host_usage(
-        "querycache:" + std::to_string(run_id), 0);
+    memory::MemoryManager::instance().note_external_host_usage(cache_key(), 0);
   }
 
   CompressedState state;
@@ -168,6 +199,17 @@ struct SimulationResult::Impl {
   // 各 rank 顺序流式时调用序一致 —— 命中即全员命中(集体调用序保证)。
   BlockId cached_block = ~BlockId{0};
   std::vector<StateAmplitude> cache;
+  // 查询临时空间租约的唯一键后缀(同一结果上的多次查询互不覆盖)。
+  std::uint64_t reservation_seq = 0;
+
+  std::string cache_key() const { return "querycache:" + std::to_string(run_id); }
+  std::string reservation_key(const char* tag) {
+    return "queryreserve:" + std::to_string(run_id) + ":" + tag + ":" +
+           std::to_string(reservation_seq++);
+  }
+  std::uint64_t block_host_bytes() const {
+    return state.layout().block_amplitudes() * sizeof(StateAmplitude);
+  }
 
   // 当前持有者(最终分布;Bcast root 与本地解码判定)。
   int holder_of(BlockId id) const { return distribution.holder(id); }
@@ -185,6 +227,11 @@ struct SimulationResult::Impl {
     if (cached_block == id) {
       return cache;
     }
+    // Admit the replacement peak before allocating: the surviving old cache
+    // remains charged in external_host_bytes(), while the lease reserves the
+    // new decoded vector. Capacity is what the cache actually retains.
+    HostQueryLease reservation(reservation_key("cache"), block_host_bytes());
+    check_host_budget(options, 0, 0);
     if (state.is_held(id)) {
       cache = decode_state_block(state.read_held(id), state, options, query_context);
     } else {
@@ -192,10 +239,10 @@ struct SimulationResult::Impl {
     }
     communication::broadcast_amplitudes(cache, holder_of(id));
     cached_block = id;
-    // Host 查询缓存进同一账本(单块振幅缓存,上限 = 块振幅字节)。
+    // Host 查询缓存进同一账本(单块振幅缓存,按实际 capacity 计账)。
     memory::MemoryManager::instance().note_external_host_usage(
-        "querycache:" + std::to_string(run_id),
-        cache.size() * sizeof(StateAmplitude));
+        cache_key(), cache.capacity() * sizeof(StateAmplitude));
+    reservation.release();
     return cache;
   }
 };
@@ -276,6 +323,11 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
     }
   }
   try {
+    // The batch output vector is a query allocation too; admit it before the
+    // allocation and keep it charged while block queries run.
+    HostQueryLease out_lease(impl_->reservation_key("amplitudes"),
+                             indices.size() * sizeof(std::complex<double>));
+    check_host_budget(impl_->options, 0, 0);
     std::map<BlockId, std::vector<std::uint64_t>> by_block;
     for (std::size_t i = 0; i < indices.size(); ++i) {
       by_block[block_of(indices[i], layout)].push_back(i);
@@ -328,6 +380,8 @@ double SimulationResult::norm() {
     verify_query_consistent("norm", impl_->run_id, args.state);
   }
   try {
+    HostQueryLease scratch(impl_->reservation_key("norm"), impl_->block_host_bytes());
+    check_host_budget(impl_->options, 0, 0);
     double partial = 0.0;
     // 流式:只遍历本 rank 当前持有的块(每块全局恰被一个持有者归约 ——
     // 发布/撤销不变量保证;不经单块缓存)。
@@ -376,6 +430,9 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   const std::uint64_t low_mask = mask & ((std::uint64_t{1} << b) - 1);
 
   try {
+    HostQueryLease scratch(impl_->reservation_key("z_expectation"),
+                           impl_->block_host_bytes());
+    check_host_budget(impl_->options, 0, 0);
     double partial = 0.0;
     // 流式:只遍历本 rank 当前持有的块(每块全局恰一次)。块内低位变化、
     // 高位恒定:块基址贡献固定符号因子(mask & base 天然只剩高位)。

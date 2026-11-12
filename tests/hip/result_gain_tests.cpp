@@ -232,6 +232,48 @@ TEST_CASE("retained FP32 gain covers mixed native Raw and Zero blocks", "[result
   }
 }
 
+TEST_CASE("host query cache and decode scratch are admitted and released",
+          "[result][budget]") {
+  const auto session = execution_session_info();
+  const StateLayout layout(8, 4);
+  const auto source = artificial_values(layout, false);
+  Options options;
+  options.codec = "raw";
+  options.host_memory_budget_mb = 64;
+  auto state = mixed_state(layout, source, options);
+  auto result = make_simulation_result(
+      std::move(state), StageDistribution::initial(layout, session.size), 0.0,
+      RunStats{}, options, communication::allocate_run_id());
+
+  auto& manager = memory::MemoryManager::instance();
+  const std::uint64_t before = manager.external_host_bytes();
+  const std::uint64_t cache_bytes =
+      layout.block_amplitudes() * sizeof(StateAmplitude);
+
+  // A single-block query retains exactly one decoded block (capacity, not the
+  // requested index count) until the result is destroyed.
+  CHECK(result.amplitude(0) == C(source[0].real(), source[0].imag()));
+  CHECK(manager.external_host_bytes() == before + cache_bytes);
+
+  // Streamed norm/z decoding reserves one block temporarily and releases it
+  // before returning; the retained cache remains charged.
+  CHECK(std::isfinite(result.norm()));
+  CHECK(manager.external_host_bytes() == before + cache_bytes);
+  CHECK(std::isfinite(result.z_expectation({})));
+  CHECK(manager.external_host_bytes() == before + cache_bytes);
+
+  // Replacing the cached block does not double-count the old and new vector
+  // after the replacement completes.
+  CHECK(result.amplitude(layout.block_amplitudes()) == C(0.0, 0.0));
+  CHECK(manager.external_host_bytes() == before + cache_bytes);
+
+  // Batch output space is leased for the call and released with it.
+  const auto batch = result.amplitudes({0, layout.block_amplitudes(), 0});
+  REQUIRE(batch.size() == 3);
+  CHECK(batch[0] == C(source[0].real(), source[0].imag()));
+  CHECK(manager.external_host_bytes() == before + cache_bytes);
+}
+
 TEST_CASE("stage norm gain reaches every decoded codec before gates and survives replay",
           "[hip][compression][stage-norm]") {
   REQUIRE(execution_session_info().size == 1);

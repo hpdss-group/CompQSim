@@ -10,7 +10,7 @@
 
 #include "frontend/gate_catalog.hpp"
 #include "planner/gate_semantics.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 
 namespace compqsim {
 namespace {

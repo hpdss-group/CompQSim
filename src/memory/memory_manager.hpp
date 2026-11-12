@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -44,6 +45,30 @@ struct Accounting {
   std::uint64_t reserved_awaiting_reclaim = 0; // 待回收(设备 stream 有序延迟释放)
   std::uint64_t reserved_idle_retained = 0;    // 池空闲保留
   std::uint64_t reserved_pending = 0;          // 已预约未分配(准入)
+};
+
+// Host 资源只读快照:所有准入公式共用同一事实来源。occupied_bytes() 是
+// 准入口径(in-use + idle-retained + external + metadata),不含 payload_bytes
+// (已发布载荷的容量已计入 in-use/idle)与尚未发生的 pending。
+struct HostUsage {
+  std::uint64_t payload_bytes = 0;
+  std::uint64_t reserved_in_use = 0;
+  std::uint64_t reserved_idle_retained = 0;
+  std::uint64_t external_bytes = 0;
+  std::uint64_t metadata_bytes = 0;
+
+  std::uint64_t occupied_bytes() const noexcept {
+    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t total = 0;
+    const auto add = [&total](std::uint64_t value) {
+      total = value > max - total ? max : total + value;
+    };
+    add(reserved_in_use);
+    add(reserved_idle_retained);
+    add(external_bytes);
+    add(metadata_bytes);
+    return total;
+  }
 };
 
 // 设备层计量快照(进程累计计数;两次快照差值 = 区间增量)。
@@ -143,6 +168,8 @@ class MemoryManager {
   // ---- 核算 ----
   Accounting set_accounting(std::uint64_t set_id) const;   // 集合内已发布口径
   Accounting global_accounting(MemoryTier tier) const;     // 该层整账(含操作持有/空闲)
+  // Host 准入快照(in-use/idle/external/metadata 同一来源;只读)。
+  HostUsage host_usage() const;
 
   // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0——与
   // StorageStats.peak_transient_bytes 的既定门控一致)。

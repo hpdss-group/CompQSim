@@ -169,6 +169,13 @@ TEST_CASE("accounting identity counts each physical allocation once", "[memory]"
   CHECK(global.reserved_in_use >= 128 + 64 + 256);
   CHECK(global.reserved_awaiting_reclaim == 0);
   CHECK(global.reserved_pending == 0);
+  const mem::HostUsage usage = mgr.host_usage();
+  CHECK(usage.reserved_in_use == global.reserved_in_use);
+  CHECK(usage.reserved_idle_retained == global.reserved_idle_retained);
+  CHECK(usage.external_bytes == mgr.external_host_bytes());
+  CHECK(usage.metadata_bytes == mgr.metadata_bytes());
+  CHECK(usage.occupied_bytes() == usage.reserved_in_use + usage.reserved_idle_retained +
+                                      usage.external_bytes + usage.metadata_bytes);
 
   // 替换:旧载荷(128B 容量类)释放入空闲,新载荷(32→64B 容量类)另配
   // —— 在用/空闲各自精确核对,每份物理分配只计一次。

@@ -42,12 +42,11 @@ void check_host_budget(const Options& options,
     return;
   }
   auto& manager = memory::MemoryManager::instance();
-  const std::uint64_t meta_overhead = manager.metadata_bytes() +
+  const std::uint64_t meta_overhead =
       block_count * (sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*));
   const auto total_required = [&] {
-    const memory::Accounting host = manager.global_accounting(MemoryTier::kHost);
-    return host.reserved_in_use + host.reserved_idle_retained + manager.external_host_bytes() + pending_bytes +
-           meta_overhead;
+    const memory::HostUsage host = manager.host_usage();
+    return host.occupied_bytes() + pending_bytes + meta_overhead;
   };
   const std::uint64_t budget = options.host_memory_budget_mb << 20;
   if (total_required() <= budget) {
@@ -55,13 +54,14 @@ void check_host_budget(const Options& options,
   }
   // 超限:回收 Host 池空闲保留后复查(设备空闲与 Host 预算无关)。
   manager.reclaim_idle(false);
-  if (total_required() > budget) {
-    const memory::Accounting host = manager.global_accounting(MemoryTier::kHost);
+  if (const memory::HostUsage host = manager.host_usage(); total_required() > budget) {
     throw_invalid("host memory budget exceeded: required " +
                   std::to_string(total_required() >> 20) + " MiB (in-use " +
                   std::to_string(host.reserved_in_use >> 20) + " + idle " +
-                  std::to_string(host.reserved_idle_retained >> 20) + " + pending " +
-                  std::to_string(pending_bytes >> 20) + " + meta), budget " +
+                  std::to_string(host.reserved_idle_retained >> 20) + " + external " +
+                  std::to_string(host.external_bytes >> 20) + " + pending " +
+                  std::to_string(pending_bytes >> 20) + " + meta " +
+                  std::to_string((host.metadata_bytes + meta_overhead) >> 20) + "), budget " +
                   std::to_string(budget >> 20) + " MiB");
   }
 }

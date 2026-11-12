@@ -8,8 +8,6 @@
 #include <string>
 #include <utility>
 
-#include "memory/memory_manager.hpp"
-
 namespace compqsim {
 namespace compression {
 namespace {
@@ -40,13 +38,6 @@ CompressedBlock& CompressedBlock::operator=(CompressedBlock&& other) noexcept {
 }
 
 CompressedBlock::~CompressedBlock() { reset(); }
-
-void CompressedBlock::reset() noexcept {
-  if (!payload.null()) {
-    memory::MemoryManager::instance().release_payload(payload);
-  }
-  payload = kNullBuffer;
-}
 
 bool is_lossy_codec(const std::string& codec) noexcept {
   return codec == kCodecPFPLRaw || codec == kCodecPFPLXor || codec == kCodecPcodec;

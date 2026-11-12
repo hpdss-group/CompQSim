@@ -838,9 +838,7 @@ class HipExecutionContext : public ExecutionContext {
   bool host_capacity_fits(std::uint64_t additional) const {
     if (options_.host_memory_budget_mb == 0) return true;
     auto& manager = memory::MemoryManager::instance();
-    const auto host = manager.global_accounting(MemoryTier::kHost);
-    const auto occupied = checked_sum(checked_sum(host.reserved_in_use, host.reserved_idle_retained),
-                                     checked_sum(manager.external_host_bytes(), manager.metadata_bytes()));
+    const auto occupied = manager.host_usage().occupied_bytes();
     const auto budget = options_.host_memory_budget_mb << 20;
     return occupied <= budget && additional <= budget - occupied;
   }

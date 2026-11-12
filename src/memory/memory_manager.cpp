@@ -106,6 +106,17 @@ bool MemoryManager::has_set(std::uint64_t set_id) const {
 
 bool MemoryManager::sets_empty() const { return sets_.empty(); }
 
+HostUsage MemoryManager::host_usage() const {
+  const Accounting host = global_accounting(MemoryTier::kHost);
+  HostUsage usage;
+  usage.payload_bytes = host.payload_bytes;
+  usage.reserved_in_use = host.reserved_in_use;
+  usage.reserved_idle_retained = host.reserved_idle_retained;
+  usage.external_bytes = external_host_bytes();
+  usage.metadata_bytes = metadata_bytes();
+  return usage;
+}
+
 std::uint64_t MemoryManager::metadata_bytes() const {
   // Include every live source/candidate/result set and ordered-map node links.
   std::uint64_t total = sets_.size() * (sizeof(Set) + sizeof(std::uint64_t) + 4 * sizeof(void*));
@@ -793,4 +804,17 @@ const std::byte* block_payload_read(const compression::CompressedBlock& block) {
 }
 
 }  // namespace memory
+
+namespace compression {
+
+// The block payload lease is owned by storage, so format-only translation
+// units do not need to link MemoryManager just to destroy a block.
+void CompressedBlock::reset() noexcept {
+  if (!payload.null()) {
+    memory::MemoryManager::instance().release_payload(payload);
+  }
+  payload = kNullBuffer;
+}
+
+}  // namespace compression
 }  // namespace compqsim

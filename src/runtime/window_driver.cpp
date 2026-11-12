@@ -221,10 +221,7 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
   }
   std::uint64_t host_room = std::numeric_limits<std::uint64_t>::max();
   if (options.host_memory_budget_mb != 0) {
-    const memory::Accounting host = manager.global_accounting(MemoryTier::kHost);
-    const std::uint64_t used =
-        host.reserved_in_use + host.reserved_idle_retained + manager.external_host_bytes() +
-        manager.metadata_bytes();
+    const std::uint64_t used = manager.host_usage().occupied_bytes();
     const std::uint64_t budget = options.host_memory_budget_mb << 20;
     host_room = budget > used ? budget - used : 0;
   }

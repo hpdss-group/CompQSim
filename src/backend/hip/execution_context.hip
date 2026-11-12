@@ -36,18 +36,13 @@
 #include "profile_clock.hpp"
 #include "spin_backoff.hpp"
 #include "backend/hip/planar_codec.hpp"
+#include "backend/hip/hip_error.hpp"
+#include "backend/hip/pinned_staging.hpp"
 
 namespace compqsim {
 namespace {
 
 constexpr unsigned kStagingThreads = 256;
-
-void hip_check(hipError_t err, const char* what) {
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("compqsim: HIP ") + what +
-                             " failed: " + hipGetErrorString(err));
-  }
-}
 
 // 整工作集一致标量乘(组间相对相位;D4 条件模板使用)。
 template <WorkspaceLayout Layout>
@@ -62,150 +57,6 @@ __global__ void scale_working_set_kernel(backend::hip::ComplexView amps, std::ui
   }
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
 }
-
-class PinnedStaging {
- public:
-  PinnedStaging(std::uint64_t bytes, hipStream_t stream) : stream_(stream) {
-    try {
-      for (auto* slot : {&upload_[0], &upload_[1], &down_[0], &down_[1]}) {
-        slot->bytes = bytes;
-        hip_check(hipHostMalloc(&slot->ptr, bytes, hipHostMallocDefault),
-                  "hipHostMalloc(staging)");
-        hip_check(hipEventCreateWithFlags(&slot->done, hipEventDisableTiming),
-                  "hipEventCreate(staging)");
-      }
-    } catch (...) {
-      release_slots();
-      throw;
-    }
-  }
-  ~PinnedStaging() { release_slots(); }
-  PinnedStaging(const PinnedStaging&) = delete;
-  PinnedStaging& operator=(const PinnedStaging&) = delete;
-
- private:
-  void release_slots() noexcept {
-    for (auto* slot : {&upload_[0], &upload_[1], &down_[0], &down_[1]}) {
-      if (slot->done != nullptr) static_cast<void>(hipEventSynchronize(slot->done));
-      if (slot->ptr != nullptr) static_cast<void>(hipHostFree(slot->ptr));
-      if (slot->done != nullptr) static_cast<void>(hipEventDestroy(slot->done));
-      slot->ptr = nullptr;
-      slot->done = nullptr;
-    }
-  }
-
-  struct Slot {
-    void* ptr = nullptr;
-    hipEvent_t done = nullptr;
-    std::uint64_t bytes = 0;
-  };
-
- public:
-  std::uint64_t slot_bytes() const noexcept { return upload_[0].bytes; }
-
-  // host → pinned → 异步 H2D(上传专用槽)。复用前等待该槽事件:事件
-  // 完成即 pinned 源字节已被 DMA 取走,覆写安全。
-  void upload_async(const std::byte* host, std::uint64_t len, void* dev) {
-    Slot& slot = upload_[up_cursor_++ & 1];
-    hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging up)");
-    if (len > slot.bytes) {
-      throw std::invalid_argument("compqsim: staging payload exceeds staging capacity");
-    }
-    std::memcpy(slot.ptr, host, len);
-    hip_check(hipMemcpyAsync(dev, slot.ptr, len, hipMemcpyHostToDevice, stream_),
-              "hipMemcpyAsync(H2D)");
-    hip_check(hipEventRecord(slot.done, stream_), "hipEventRecord(staging H2D)");
-  }
-
-  void download_async(std::byte* host, std::uint64_t len, const void* dev) {
-    // 同步语义封装(查询/初始化等安全点路径):纯等待循环 → 有界退避。
-    DownloadPending pending = download_submit(host, len, dev);
-    SpinBackoff backoff;
-    while (poll_download(pending)) {
-      backoff.pause();
-    }
-  }
-
-  // 未完成的异步下载:票据身份 + 最终落点。host 须存活至 poll 报告完成
-  // 或该票据被强制排干(见 download_submit)。
-  struct DownloadPending {
-    void* slot = nullptr;      // 下载槽(不透明)
-    std::uint64_t ticket = 0;  // 提交票据:识别本提交(槽可能已被复用)
-    std::byte* host = nullptr;
-    std::uint64_t len = 0;
-  };
-
-  // ④:提交设备→pinned 的 D2H(不等待);最终 pinned→host 拷贝由
-  // poll_download 在事件完成后执行。下载槽在被消费(或强制排干)前
-  // 绝不复用 —— 设备事件完成只证明 DMA 结束,不证明数据已被拷出;
-  // 与上传槽彻底分离,消除 H2D/D2H 混用覆写。两下载槽均在途时,
-  // 同步排干最旧提交(有界:至多两个未消费下载)。
-  DownloadPending download_submit(std::byte* host, std::uint64_t len, const void* dev) {
-    if (len > down_[0].bytes) {
-      throw std::invalid_argument("compqsim: staging payload exceeds staging capacity");
-    }
-    // 选槽:未被在途下载占用的槽;全忙 → 排干最旧。
-    Slot* slot = nullptr;
-    if (down_ticket_slot_[0] == 0) {
-      slot = &down_[0];
-    } else if (down_ticket_slot_[1] == 0) {
-      slot = &down_[1];
-    } else {
-      // 两槽均在途:排干票据较小(最旧)者 —— 有界等待,至多两个未消费下载。
-      const int idx = down_ticket_slot_[0] < down_ticket_slot_[1] ? 0 : 1;
-      force_drain(&down_[idx]);
-      slot = &down_[idx];
-    }
-    hip_check(hipEventSynchronize(slot->done), "hipEventSynchronize(staging down)");
-    hip_check(hipMemcpyAsync(slot->ptr, dev, len, hipMemcpyDeviceToHost, stream_),
-              "hipMemcpyAsync(D2H)");
-    hip_check(hipEventRecord(slot->done, stream_), "hipEventRecord(staging D2H)");
-    const std::uint64_t ticket = ++ticket_;
-    down_ticket_slot_[slot == &down_[0] ? 0 : 1] = ticket;
-    down_host_[slot == &down_[0] ? 0 : 1] = host;
-    down_len_[slot == &down_[0] ? 0 : 1] = len;
-    return DownloadPending{slot, ticket, host, len};
-  }
-
-  // 推进单个提交:事件完成 → 执行最终 pinned→host 拷贝并返回 false;
-  // 未完成返回 true(不阻塞)。票据已被强制排干 → 直接返回 false。
-  bool poll_download(const DownloadPending& pending) {
-    const int idx = pending.slot == &down_[0] ? 0 : 1;
-    if (down_ticket_slot_[idx] != pending.ticket) {
-      return false;  // 已被强制排干(数据已落 host)
-    }
-    const hipError_t state = hipEventQuery(down_[idx].done);
-    if (state == hipErrorNotReady) {
-      return true;
-    }
-    hip_check(state, "hipEventQuery(staging D2H)");
-    deliver(idx);
-    return false;
-  }
-
- private:
-  // 把已完成的下载槽数据拷出到其落点并释放槽。
-  void deliver(int idx) {
-    std::memcpy(down_host_[idx], down_[idx].ptr, down_len_[idx]);
-    down_ticket_slot_[idx] = 0;  // 槽空闲,可复用
-  }
-
-  // 强制排干:等待事件并立即拷出(用于两槽全忙时的有界回收)。
-  void force_drain(Slot* slot) {
-    const int idx = slot == &down_[0] ? 0 : 1;
-    hip_check(hipEventSynchronize(slot->done), "hipEventSynchronize(staging drain)");
-    deliver(idx);
-  }
-
-  Slot upload_[2];   // H2D 专用(事件即可复用)
-  Slot down_[2];     // D2H 专用(消费后才可复用)
-  std::uint64_t up_cursor_ = 0;
-  std::uint64_t ticket_ = 0;                 // 提交票据单调递增
-  std::uint64_t down_ticket_slot_[2] = {0, 0};  // 0 = 槽空闲
-  std::byte* down_host_[2] = {nullptr, nullptr};
-  std::uint64_t down_len_[2] = {0, 0};
-  hipStream_t stream_ = nullptr;
-};
 
 class HipExecutionContext : public ExecutionContext {
  public:
@@ -697,7 +548,7 @@ class HipExecutionContext : public ExecutionContext {
     validate_persist(result, destination, capacity);
     if (result.length != 0) {
       [[maybe_unused]] const auto t0 = profile_now();
-      staging_->download_async(destination, result.length, result_source(result));
+      staging_->download_wait(destination, result.length, result_source(result));
       if constexpr (kProfiling) {
         stats_.bytes_d2h += result.length;
         host_submit_ms_ += submit_span_ms(t0);
@@ -760,11 +611,11 @@ class HipExecutionContext : public ExecutionContext {
             workspace_view(), offset / sizeof(float2)));
         backend::hip::pack_interleaved(input, workspace_layout_, amplitudes,
             static_cast<float2*>(encoded_io_), stream_);
-        staging_->download_async(output + offset, length, encoded_io_);
+        staging_->download_wait(output + offset, length, encoded_io_);
         offset += length;
       }
     } else {
-      staging_->download_async(output, bytes, workspace_view().aos);
+      staging_->download_wait(output, bytes, workspace_view().aos);
     }
     if constexpr (kProfiling) {
       stats_.bytes_d2h += bytes;

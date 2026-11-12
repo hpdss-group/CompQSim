@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "compression/error_control.hpp"
+#include "runtime/tail_search.hpp"
 #include "state/compressed_state.hpp"
 
 namespace compqsim {
@@ -34,21 +35,21 @@ class StageTransaction {
   std::size_t best_trial() const noexcept { return best_trial_; }
   const compression::StageQuality& best_quality() const noexcept { return best_quality_; }
 
-  // Consider the current accepted probe. Moves the candidate only when it
-  // becomes the new incumbent; otherwise the caller keeps it for the normal
-  // commit/reject path. Returns true when the incumbent changed.
-  bool consider(bool accepted, std::unique_ptr<CompressedState>& candidate,
-                const compression::StageQuality& quality, double factor,
-                double bound, std::uint64_t stored_bytes, std::size_t trial_index) {
-    if (!accepted || (best_ && stored_bytes >= best_bytes_)) return false;
-    if (!best_) base_factor_ = factor;
-    best_ = std::move(candidate);
-    best_quality_ = quality;
-    best_factor_ = factor;
-    best_bound_ = bound;
-    best_bytes_ = stored_bytes;
-    best_trial_ = trial_index;
-    return true;
+  // Step the tail search: offer the current attempt, then choose the next
+  // probe from the updated incumbent. The decision is returned by the same
+  // operation that updates the incumbent, so callers cannot select the next
+  // factor before the first accepted candidate is recorded.
+  TailProbeDecision consider_probe(bool accepted,
+                                   std::unique_ptr<CompressedState>& candidate,
+                                   const compression::StageQuality& quality,
+                                   double factor, double bound,
+                                   std::uint64_t stored_bytes,
+                                   std::size_t trial_index,
+                                   std::uint64_t raw_bytes,
+                                   double initial_abs_bound) {
+    consider(accepted, candidate, quality, factor, bound, stored_bytes, trial_index);
+    return next_tail_probe(search_probe_, best_bytes_, raw_bytes,
+                           rejected_tail_factor_, base_factor_, initial_abs_bound);
   }
 
   // Commit the retained best probe into the stage source. The controller must
@@ -73,6 +74,23 @@ class StageTransaction {
   }
 
  private:
+  // Consider the current accepted probe. Moves the candidate only when it
+  // becomes the new incumbent; otherwise the caller keeps it for the normal
+  // commit/reject path.
+  bool consider(bool accepted, std::unique_ptr<CompressedState>& candidate,
+                const compression::StageQuality& quality, double factor,
+                double bound, std::uint64_t stored_bytes, std::size_t trial_index) {
+    if (!accepted || (best_ && stored_bytes >= best_bytes_)) return false;
+    if (!best_) base_factor_ = factor;
+    best_ = std::move(candidate);
+    best_quality_ = quality;
+    best_factor_ = factor;
+    best_bound_ = bound;
+    best_bytes_ = stored_bytes;
+    best_trial_ = trial_index;
+    return true;
+  }
+
   bool accepted_ = false;
   double accepted_max_bound_ = 0.0;
   std::uint64_t accepted_storage_bytes_ = 0;

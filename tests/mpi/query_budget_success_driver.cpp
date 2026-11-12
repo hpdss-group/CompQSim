@@ -3,7 +3,7 @@
 // (aborting although the real peak fit) and under-counted (returning while the
 // real peak exceeded the budget).
 //
-//   batch            (np=1): sorted position vector + output vector fit 1 MiB
+//   batch            (np=1): interleaved, ordered and sparse grouping fit 1 MiB
 //   batch-over-budget(np=1): the unaccounted grouping vector used to let this
 //                            query return beyond the budget; it must abort in
 //                            the amplitudes execution section
@@ -81,6 +81,32 @@ int run_batch(const ExecutionSessionInfo& info) {
                    values[i].real(), expected);
       return 4;
     }
+  }
+  // Ordered request: one index per block in ascending block order, so the
+  // query skips the position array entirely.
+  std::vector<std::uint64_t> ordered;
+  for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+    ordered.push_back((id << layout.block_qubits) |
+                      ((id * 7) % layout.block_amplitudes()));
+  }
+  const auto ordered_values = result.amplitudes(ordered);
+  for (std::size_t i = 0; i < ordered_values.size(); ++i) {
+    const double expected = (i == 0 && (0 * 7) == 0) ? 1.0 : 0.0;
+    if (std::abs(ordered_values[i] - expected) > 1e-6) {
+      std::fprintf(stderr, "[rank %d] ordered index %zu = %g, expected %g\n",
+                   info.rank, i, ordered_values[i].real(), expected);
+      return 5;
+    }
+  }
+  // Descending blocks with fewer requests than blocks: too sparse for the
+  // per-block counter table, so this exercises the sorted-position fallback.
+  const std::vector<std::uint64_t> sparse = {
+      (layout.num_blocks() - 1) << layout.block_qubits, 0};
+  const auto sparse_values = result.amplitudes(sparse);
+  if (std::abs(sparse_values[0]) > 1e-6 || std::abs(sparse_values[1] - 1.0) > 1e-6) {
+    std::fprintf(stderr, "[rank %d] sparse = %g,%g expected 0,1\n", info.rank,
+                 sparse_values[0].real(), sparse_values[1].real());
+    return 6;
   }
   std::fprintf(stderr, "[rank %d] QUERY-BUDGET-SUCCESS mode=batch returned=%zu\n",
                info.rank, values.size());

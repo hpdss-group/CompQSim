@@ -323,41 +323,98 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
   const StateLayout& layout = impl_->state.layout();
   const std::uint64_t dim = std::uint64_t{1} << layout.num_qubits;
   // 越界校验先于任何分配(守卫类,普通抛出);分组与输出向量的分配属执行段
-  // —— 单 rank 失败走 Abort,其余 rank 不再进入取块归约等待(位置索引按
-  // BlockId 升序排序,保证各 rank 集体调用序一致)。
+  // —— 单 rank 失败走 Abort,其余 rank 不再进入取块归约等待(分组按 BlockId
+  // 升序推进,保证各 rank 集体调用序一致)。
   for (const std::uint64_t index : indices) {
     if (index >= dim) {
       throw_invalid("amplitudes: index " + std::to_string(index) + " out of range");
     }
   }
   try {
-    // Query-owned heap is exactly one output vector plus one position index
-    // per request. Sorting those positions by block keeps the collective
-    // broadcast order ascending, without per-block vectors whose geometric
-    // growth and map nodes were previously unaccounted.
+    // The indices are already range-checked, so the block id is a plain shift.
+    // Requests that already arrive in ascending block order need neither a
+    // position array nor a sort; unordered requests use a counting pass when
+    // one counter per block is no larger than the request, and only fall back
+    // to sorting the position index when the block table is sparse.
+    const std::uint32_t block_qubits = layout.block_qubits;
+    const auto block_at = [&indices, block_qubits](std::size_t i) -> BlockId {
+      return indices[i] >> block_qubits;
+    };
+    bool ordered = true;
+    for (std::size_t i = 1; i < indices.size(); ++i) {
+      if (block_at(i) < block_at(i - 1)) {
+        ordered = false;
+        break;
+      }
+    }
+    const std::uint64_t block_count = layout.num_blocks();
+    const bool counting = !ordered && block_count <= indices.size();
+    // Query-owned heap, exactly: output vector plus (for unordered requests)
+    // one position index; counting also owns one offset per block. The lease
+    // admits this peak before any allocation, and each branch allocates only
+    // these vectors.
     const std::uint64_t query_bytes =
-        indices.size() * (sizeof(std::complex<double>) + sizeof(std::size_t));
+        indices.size() * sizeof(std::complex<double>) +
+        (ordered ? 0
+                 : indices.size() * sizeof(std::size_t) +
+                       (counting ? block_count * sizeof(std::size_t) : 0));
     HostQueryLease out_lease(impl_->reservation_key("amplitudes"), query_bytes);
     check_host_budget(impl_->options, 0, 0);
-    std::vector<std::size_t> order(indices.size());
-    for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-      return block_of(indices[a], layout) < block_of(indices[b], layout);
-    });
     std::vector<std::complex<double>> out(indices.size());
     const std::complex<double> phase = std::polar(1.0, impl_->global_phase);
-    std::size_t at = 0;
-    while (at < order.size()) {
-      const BlockId block_id = block_of(indices[order[at]], layout);
-      std::size_t end = at + 1;
-      while (end < order.size() &&
-             block_of(indices[order[end]], layout) == block_id) {
-        ++end;
+    if (ordered) {
+      std::size_t at = 0;
+      while (at < indices.size()) {
+        const BlockId block_id = block_at(at);
+        std::size_t end = at + 1;
+        while (end < indices.size() && block_at(end) == block_id) ++end;
+        const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_id);
+        for (; at < end; ++at) {
+          out[at] = promote(amps[local_of(indices[at], layout)]) * phase;
+        }
       }
-      const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_id);
-      for (; at < end; ++at) {
-        const std::size_t pos = order[at];
-        out[pos] = promote(amps[local_of(indices[pos], layout)]) * phase;
+    } else if (counting) {
+      std::vector<std::size_t> offsets(block_count, 0);
+      for (std::size_t i = 0; i < indices.size(); ++i) ++offsets[block_at(i)];
+      std::size_t running = 0;
+      for (std::size_t block = 0; block < offsets.size(); ++block) {
+        const std::size_t frequency = offsets[block];
+        offsets[block] = running;
+        running += frequency;
+      }
+      std::vector<std::size_t> order(indices.size());
+      for (std::size_t i = 0; i < indices.size(); ++i) {
+        order[offsets[block_at(i)]++] = i;
+      }
+      // After placement offsets[b] is the end of block b; its start is the end
+      // of the previous block (zero for the first block).
+      for (std::size_t block = 0; block < offsets.size(); ++block) {
+        const std::size_t begin = block == 0 ? 0 : offsets[block - 1];
+        const std::size_t end = offsets[block];
+        if (begin == end) continue;
+        const std::vector<StateAmplitude>& amps =
+            impl_->block_amplitudes(static_cast<BlockId>(block));
+        for (std::size_t at = begin; at < end; ++at) {
+          const std::size_t pos = order[at];
+          out[pos] = promote(amps[local_of(indices[pos], layout)]) * phase;
+        }
+      }
+    } else {
+      std::vector<std::size_t> order(indices.size());
+      for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+      std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return block_at(a) < block_at(b);
+      });
+      std::size_t at = 0;
+      while (at < order.size()) {
+        const BlockId block_id = block_at(order[at]);
+        std::size_t end = at + 1;
+        while (end < order.size() && block_at(order[end]) == block_id) ++end;
+        const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_id);
+        for (; at < end; ++at) {
+          const std::size_t pos = order[at];
+          out[pos] = promote(amps[local_of(indices[pos], layout)]) * phase;
+        }
       }
     }
     return out;

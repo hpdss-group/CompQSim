@@ -1,7 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <limits>
+#include <memory>
 
+#include "runtime/stage_transaction.hpp"
 #include "runtime/tail_search.hpp"
 
 using compqsim::enters_tail_search;
@@ -16,18 +18,28 @@ TEST_CASE("tail search requires a lossy probe and an incumbent or room",
   CHECK(enters_tail_search(false, true, false, true));
 }
 
-TEST_CASE("first accepted candidate becomes the incumbent before the next probe",
+TEST_CASE("StageTransaction consider_probe decides after installing the incumbent",
           "[runtime][tail-search]") {
   constexpr std::uint64_t raw_bytes = 1ULL << 31;
-  // Entry with no incumbent but room for a probe.
-  REQUIRE(enters_tail_search(false, true, false, true));
-  // Selecting the next probe before consider() sees no incumbent and stops.
-  const auto before = next_tail_probe(0, 0, raw_bytes, 0.0, 0.0, 1e-3);
-  CHECK_FALSE(before.continue_search);
-  // After consider(), this same attempt is a feasible 32 MiB incumbent.
-  const auto after = next_tail_probe(0, 32ULL << 20, raw_bytes, 0.0, 1.0, 1e-3);
-  CHECK(after.continue_search);
-  CHECK(after.next_factor == 1.18);
+  compqsim::StageTransaction transaction;
+  // Entry with no incumbent but room for a probe is evaluated before the
+  // attempt, against the transaction's current (empty) state.
+  REQUIRE(enters_tail_search(false, true, transaction.has_best(), true));
+  // Before any accepted attempt there is no incumbent, so the pure decision
+  // cannot advance. The production step below cannot observe this order.
+  CHECK_FALSE(next_tail_probe(transaction.search_probe(), transaction.best_bytes(),
+                              raw_bytes, transaction.rejected_tail_factor(),
+                              transaction.base_factor(), 1e-3)
+                  .continue_search);
+  // One call both installs the 32 MiB incumbent and chooses the next probe.
+  auto candidate =
+      std::make_unique<compqsim::CompressedState>(compqsim::StateLayout(4, 4));
+  const auto next = transaction.consider_probe(
+      true, candidate, {}, 1.0, 1e-6, 32ULL << 20, 0, raw_bytes, 1e-3);
+  CHECK(transaction.has_best());
+  CHECK(transaction.best_bytes() == (32ULL << 20));
+  CHECK(next.continue_search);
+  CHECK(next.next_factor == 1.18);
 }
 
 TEST_CASE("tail search keeps one probe and stays below a measured rejection",

@@ -1227,15 +1227,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.cumulative_log_norm_upper = probe_log_upper;
         trial.certificate_lower = probe_lower;
         trial.certificate_upper = probe_upper;
-        transaction.consider(accepted, candidate, quality, proposal.factor, times[3],
-                             trial.stored_bytes, stats.compression_trials.size());
-        stats.compression_trials.push_back(trial);
-        // The incumbent may have just been created by this attempt, so choose
-        // the next probe from the post-consider state.
-        const TailProbeDecision next = next_tail_probe(
-            transaction.search_probe(), transaction.best_bytes(), trial.raw_bytes,
-            transaction.rejected_tail_factor(), transaction.base_factor(),
+        const TailProbeDecision next = transaction.consider_probe(
+            accepted, candidate, quality, proposal.factor, times[3],
+            trial.stored_bytes, stats.compression_trials.size(), trial.raw_bytes,
             initial_abs_bound);
+        stats.compression_trials.push_back(trial);
         continue_search = root_decision(next.continue_search, me);
         if (continue_search) {
           transaction.advance_search_probe();

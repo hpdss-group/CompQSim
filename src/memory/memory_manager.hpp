@@ -46,10 +46,9 @@ struct Accounting {
 };
 
 // Host 资源只读快照:所有准入公式共用同一事实来源。occupied_bytes() 是
-// 准入口径(in-use + idle-retained + external + metadata),不含 payload_bytes
-// (已发布载荷的容量已计入 in-use/idle)与尚未发生的 pending。
+// 准入口径(in-use + idle-retained + external + metadata);已发布载荷的
+// 容量已计入 in-use/idle,尚未发生的 pending 另行传入。
 struct HostUsage {
-  std::uint64_t payload_bytes = 0;
   std::uint64_t reserved_in_use = 0;
   std::uint64_t reserved_idle_retained = 0;
   std::uint64_t external_bytes = 0;
@@ -76,9 +75,6 @@ struct DeviceUsage {
 
   std::uint64_t room_bytes() const noexcept {
     return budget_bytes > occupied_bytes ? budget_bytes - occupied_bytes : 0;
-  }
-  bool fits(std::uint64_t additional) const noexcept {
-    return occupied_bytes <= budget_bytes && additional <= room_bytes();
   }
 };
 

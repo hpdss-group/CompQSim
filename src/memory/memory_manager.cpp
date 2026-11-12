@@ -109,7 +109,6 @@ bool MemoryManager::sets_empty() const { return sets_.empty(); }
 HostUsage MemoryManager::host_usage() const {
   const Accounting host = global_accounting(MemoryTier::kHost);
   HostUsage usage;
-  usage.payload_bytes = host.payload_bytes;
   usage.reserved_in_use = host.reserved_in_use;
   usage.reserved_idle_retained = host.reserved_idle_retained;
   usage.external_bytes = external_host_bytes();

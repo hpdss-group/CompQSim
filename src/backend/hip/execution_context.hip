@@ -34,7 +34,6 @@
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
-#include "spin_backoff.hpp"
 #include "backend/hip/planar_codec.hpp"
 #include "backend/hip/hip_error.hpp"
 #include "backend/hip/pinned_staging.hpp"
@@ -394,10 +393,70 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits) override {
-    AsyncEncode state = begin_encode(rank, block_qubits);
+    if (block_qubits != layout_b_)
+      throw std::invalid_argument("compqsim: encode block geometry differs from the context");
+    [[maybe_unused]] const auto t0 = profile_now();
+    ensure_device_window();
+    const std::uint64_t token = issue_result_token();
+    const auto input = backend::hip::as_const(slot_view(rank));
     EncodedResult result;
-    SpinBackoff backoff;
-    while (!advance_encode(state, result)) backoff.pause();
+    result.token = token;
+    result.ws_rank = rank;
+    if (!collect_quality_) {
+      if (workspace_layout_ == WorkspaceLayout::kSoA) {
+        ensure_codec(options_.codec);
+        planar_source_ = codecs_.codec()->pack_raw(input, block_amplitudes_);
+      }
+      result.meta.codec = compression::kCodecRaw;
+      result.meta.format_version = compression::kFormatVersion;
+      result.meta.scalar_type = compression::ScalarType::kFp32;
+      result.meta.layout = compression::PayloadLayout::kAoS;
+      result.meta.amplitude_count = static_cast<std::uint32_t>(block_amplitudes_);
+      result.meta.payload_len = static_cast<std::uint32_t>(raw_block_bytes_);
+      result.meta.params = compression::RawParams{};
+      result.length = raw_block_bytes_;
+      result.from_encoded_io = workspace_layout_ == WorkspaceLayout::kSoA;
+      if constexpr (kProfiling) {
+        ++stats_.encode_calls_raw;
+        host_submit_ms_ += submit_span_ms(t0);
+      }
+      return result;
+    }
+    ensure_codec(options_.codec);
+    const bool prepared = encode_batch_next_ < encode_batch_inputs_.size();
+    if (prepared && (exact_trial_ || banks_->current_bank() != encode_batch_bank_ ||
+                     rank != encode_batch_first_rank_ + encode_batch_next_))
+      throw std::logic_error("compqsim: prepared encode does not match the active trial");
+    const auto encoded = prepared ? codecs_.codec()->encode_prepared(encode_batch_next_)
+        : exact_trial_ ? codecs_.codec()->encode_raw(input) : codecs_.codec()->encode(input, trial_bound_);
+    if (prepared) ++encode_batch_next_;
+    if (encoded.quality.moments.nonfinite != 0)
+      throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
+    compression::validate_block_meta(encoded.meta);
+    result.meta = encoded.meta;
+    result.length = encoded.meta.payload_len;
+    result.from_encoded_io = true;
+    planar_source_ = encoded.device_payload;
+    if (result.length != 0 && planar_source_ == nullptr)
+      throw std::runtime_error("compqsim: encoder returned a null nonempty payload");
+    stats_.native_compress_calls += encoded.stats.native_compress_calls;
+    stats_.native_batched_scan_blocks += encoded.stats.prepared_scan;
+    stats_.native_batched_quality_blocks += encoded.stats.prepared_quality;
+    stats_.native_planes += encoded.stats.native_planes + encoded.stats.native_streams;
+    stats_.abs_rejections += encoded.stats.abs_rejected ? 1 : 0;
+    stats_.codec_compress_ms += encoded.stats.compress_ms;
+    stats_.codec_validation_ms += encoded.stats.validation_ms;
+    stats_.codec_prepare_ms += encoded.stats.prepare_ms;
+    append_quality(encoded.quality);
+    if constexpr (kProfiling) {
+      // Count returned block results per trial, including later-rejected stages.
+      // Exact Zero blocks are excluded; native plane attempts have a separate counter.
+      if (compression::is_lossy_codec(encoded.meta.codec)) ++stats_.encode_calls_lossy;
+      if (encoded.meta.codec == compression::kCodecRaw) ++stats_.encode_calls_raw;
+      if (encoded.stats.raw_fallback) ++stats_.raw_fallbacks;
+      host_submit_ms_ += submit_span_ms(t0);
+    }
+    report_ledger();
     return result;
   }
 
@@ -434,93 +493,6 @@ class HipExecutionContext : public ExecutionContext {
       host_submit_ms_ += std::max(0.0, submit_span_ms(t0) - (host_submit_ms_ - prior_host_submit));
   }
 
-  AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits) override {
-    if (block_qubits != layout_b_)
-      throw std::invalid_argument("compqsim: encode block geometry differs from the context");
-    [[maybe_unused]] const auto t0 = profile_now();
-    ensure_device_window();
-    AsyncEncode state;
-    state.ws_rank = rank;
-    state.token = issue_result_token();
-    const auto input = backend::hip::as_const(slot_view(rank));
-    if (!collect_quality_) {
-      if (workspace_layout_ == WorkspaceLayout::kSoA) {
-        ensure_codec(options_.codec);
-        planar_source_ = codecs_.codec()->pack_raw(input, block_amplitudes_);
-      }
-      state.phase = AsyncEncode::Phase::kRawReady;
-      if constexpr (kProfiling) {
-        ++stats_.encode_calls_raw;
-        host_submit_ms_ += submit_span_ms(t0);
-      }
-      return state;
-    }
-    ensure_codec(options_.codec);
-    const bool prepared = encode_batch_next_ < encode_batch_inputs_.size();
-    if (prepared && (exact_trial_ || banks_->current_bank() != encode_batch_bank_ ||
-                     rank != encode_batch_first_rank_ + encode_batch_next_))
-      throw std::logic_error("compqsim: prepared encode does not match the active trial");
-    const auto encoded = prepared ? codecs_.codec()->encode_prepared(encode_batch_next_)
-        : exact_trial_ ? codecs_.codec()->encode_raw(input) : codecs_.codec()->encode(input, trial_bound_);
-    if (prepared) ++encode_batch_next_;
-    if (encoded.quality.moments.nonfinite != 0)
-      throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
-    compression::validate_block_meta(encoded.meta);
-    ready_result_.meta = encoded.meta;
-    ready_result_.length = encoded.meta.payload_len;
-    ready_result_.token = state.token;
-    ready_result_.ws_rank = rank;
-    ready_result_.from_encoded_io = true;
-    planar_source_ = encoded.device_payload;
-    if (ready_result_.length != 0 && planar_source_ == nullptr)
-      throw std::runtime_error("compqsim: encoder returned a null nonempty payload");
-    stats_.native_compress_calls += encoded.stats.native_compress_calls;
-    stats_.native_batched_scan_blocks += encoded.stats.prepared_scan;
-    stats_.native_batched_quality_blocks += encoded.stats.prepared_quality;
-    stats_.native_planes += encoded.stats.native_planes + encoded.stats.native_streams;
-    stats_.abs_rejections += encoded.stats.abs_rejected ? 1 : 0;
-    stats_.codec_compress_ms += encoded.stats.compress_ms;
-    stats_.codec_validation_ms += encoded.stats.validation_ms;
-    stats_.codec_prepare_ms += encoded.stats.prepare_ms;
-    append_quality(encoded.quality);
-    if constexpr (kProfiling) {
-      // Count returned block results per trial, including later-rejected stages.
-      // Exact Zero blocks are excluded; native plane attempts have a separate counter.
-      if (compression::is_lossy_codec(encoded.meta.codec)) ++stats_.encode_calls_lossy;
-      if (encoded.meta.codec == compression::kCodecRaw) ++stats_.encode_calls_raw;
-      if (encoded.stats.raw_fallback) ++stats_.raw_fallbacks;
-      host_submit_ms_ += submit_span_ms(t0);
-    }
-    report_ledger();
-    state.phase = AsyncEncode::Phase::kReady;
-    return state;
-  }
-
-  bool advance_encode(AsyncEncode& state, EncodedResult& out) override {
-    if (state.token == 0 || state.token != result_token_ || result_consumed_) {
-      throw std::invalid_argument("compqsim: stale encode state");
-    }
-    if (state.phase == AsyncEncode::Phase::kReady) {
-      out = ready_result_;
-      return true;
-    }
-    if (state.phase == AsyncEncode::Phase::kRawReady) {
-      out.meta.codec = compression::kCodecRaw;
-      out.meta.format_version = compression::kFormatVersion;
-      out.meta.scalar_type = compression::ScalarType::kFp32;
-      out.meta.layout = compression::PayloadLayout::kAoS;
-      out.meta.amplitude_count = static_cast<std::uint32_t>(block_amplitudes_);
-      out.meta.payload_len = static_cast<std::uint32_t>(raw_block_bytes_);
-      out.meta.params = compression::RawParams{};
-      out.length = raw_block_bytes_;
-      out.ws_rank = state.ws_rank;
-      out.token = state.token;
-      out.from_encoded_io = workspace_layout_ == WorkspaceLayout::kSoA;
-      return true;
-    }
-    throw std::logic_error("compqsim: invalid encode phase");
-  }
-
   void persist(const EncodedResult& result, std::byte* destination, std::uint64_t capacity) override {
     validate_persist(result, destination, capacity);
     if (result.length != 0) {
@@ -551,8 +523,8 @@ class HipExecutionContext : public ExecutionContext {
     validate_persist(result, destination, capacity);
     if (result.length != 0) {
       [[maybe_unused]] const auto t0 = profile_now();
-      pending_downloads_.push_back(staging_->download_submit(destination, result.length,
-                                                            result_source(result)));
+      static_cast<void>(
+          staging_->download_submit(destination, result.length, result_source(result)));
       if constexpr (kProfiling) {
         stats_.bytes_d2h += result.length;
         host_submit_ms_ += submit_span_ms(t0);
@@ -563,14 +535,7 @@ class HipExecutionContext : public ExecutionContext {
     result_consumed_ = true;
   }
 
-  bool poll_persists() override {
-    std::size_t write = 0;
-    for (std::size_t i = 0; i < pending_downloads_.size(); ++i) {
-      if (staging_->poll_download(pending_downloads_[i])) pending_downloads_[write++] = pending_downloads_[i];
-    }
-    pending_downloads_.resize(write);
-    return !pending_downloads_.empty();
-  }
+  bool poll_persists() override { return staging_->poll_all_downloads(); }
 
   void read_workspace(std::byte* output, std::uint64_t bytes) override {
     if (bytes > ws_bytes_) throw std::invalid_argument("compqsim: workspace read exceeds capacity");
@@ -901,7 +866,6 @@ class HipExecutionContext : public ExecutionContext {
   std::vector<backend::hip::ConstComplexView> encode_batch_inputs_;
   std::vector<backend::hip::NativeDecodeItem> native_reload_items_;
   const void* planar_source_ = nullptr;
-  EncodedResult ready_result_;
   std::uint64_t result_token_ = 0;
   bool result_consumed_ = false;
   bool collect_quality_ = false;
@@ -909,7 +873,6 @@ class HipExecutionContext : public ExecutionContext {
   double trial_bound_ = 0.0;
   std::size_t expected_trial_blocks_ = 0;
   std::vector<compression::BlockQuality> trial_quality_;
-  std::vector<PinnedStaging::DownloadPending> pending_downloads_;
   std::unique_ptr<PinnedStaging> staging_;
   std::string ledger_key_;
   double host_submit_ms_ = 0.0;

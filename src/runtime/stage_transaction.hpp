@@ -77,10 +77,10 @@ class StageTransaction {
   // Consider the current accepted probe. Moves the candidate only when it
   // becomes the new incumbent; otherwise the caller keeps it for the normal
   // commit/reject path.
-  bool consider(bool accepted, std::unique_ptr<CompressedState>& candidate,
+  void consider(bool accepted, std::unique_ptr<CompressedState>& candidate,
                 const compression::StageQuality& quality, double factor,
                 double bound, std::uint64_t stored_bytes, std::size_t trial_index) {
-    if (!accepted || (best_ && stored_bytes >= best_bytes_)) return false;
+    if (!accepted || (best_ && stored_bytes >= best_bytes_)) return;
     if (!best_) base_factor_ = factor;
     best_ = std::move(candidate);
     best_quality_ = quality;
@@ -88,7 +88,6 @@ class StageTransaction {
     best_bound_ = bound;
     best_bytes_ = stored_bytes;
     best_trial_ = trial_index;
-    return true;
   }
 
   bool accepted_ = false;

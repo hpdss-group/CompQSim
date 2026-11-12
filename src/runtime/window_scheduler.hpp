@@ -1,9 +1,9 @@
 // WindowScheduler:窗口 executor 分配与窗口切分的纯策略模块。不调用
 // MPI、不分配设备资源;相同输入产生相同输出。
 //
-// 与 BlockPlacement 的边界:placement 回答"块的权威 owner 是谁"(持久),
-// 调度回答"这一轮哪个 rank 计算哪个组"(瞬态);两者可指向同一 rank,
-// 但语义不得合并 —— 固定回送仍按 owner 路由,executor 只决定计算位置。
+// 与 StageDistribution 的边界:分布回答"当前哪个 rank 持有哪些块",
+// 调度回答"这一轮哪个 rank 计算哪个组";两者可指向同一 rank,但语义
+// 不得合并 —— executor 只决定计算位置,不回送旧 owner。
 //
 // 三条契约:
 //   1. 同一窗口的 executor 分配是不可变快照(WindowSchedule 构造后不变);
@@ -41,8 +41,6 @@ class WindowSchedule {
   std::uint64_t first_group() const noexcept { return first_; }
   std::uint64_t group_count() const noexcept { return count_; }
   std::uint64_t end_group() const noexcept { return first_ + count_; }
-  int rank_count() const noexcept { return rank_count_; }
-
   // 绝对组号 → executor rank(对任意组号良定义;窗口内组由驱动保证)。
   int executor(std::uint64_t group) const noexcept {
     const std::uint64_t shifted =
@@ -79,8 +77,8 @@ class WindowScheduler {
     return WindowSchedule(cursor, w, rank_count_, policy_);
   }
 
-  ExecutorPolicy policy() const noexcept { return policy_; }
   int rank_count() const noexcept { return rank_count_; }
+  ExecutorPolicy policy() const noexcept { return policy_; }
 
  private:
   int rank_count_;

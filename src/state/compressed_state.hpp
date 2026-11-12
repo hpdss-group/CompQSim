@@ -8,7 +8,7 @@
 //   撤销(retract)= 原持有者在最后一次发送/读取完成后移除记录并释放
 //   载荷租约;
 //   Stage 完成不变量:本地集合 == 该 Stage 分布描述的期望块集合。
-// BlockPlacement 仅保留为初始轮转分布(初始化枚举;owner(b) = b mod R)。
+// BlockPlacement 仅保留为初始轮转分布(初始化枚举;rank 的第 k 块 = rank + k·R)。
 #pragma once
 
 #include <cstddef>
@@ -51,9 +51,6 @@ class CompressedState {
 
   int shard_rank() const noexcept { return shard_rank_; }
   int shard_size() const noexcept { return placement_.shard_size(); }
-
-  // 初始轮转分布(仅初始化枚举与 R 语义;不参与执行期路由)。
-  const BlockPlacement& placement() const noexcept { return placement_; }
 
   // 本状态的存储集合身份(0 = 空门面)。
   std::uint64_t storage_set() const noexcept { return set_; }

@@ -490,6 +490,20 @@ if(COMPQSIM_WITH_TESTS)
                          mpi_query_budget_reuse mpi_query_empty_shard_norm PROPERTIES
       LABELS "premerge;mpi;budget" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
       ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+    # Window persistent-admission boundary: the retired publish-order vector
+    # must not consume budget. Includes the driver TU to reach admit_window().
+    add_executable(compqsim_window_admission_probe
+      tests/mpi/window_admission_probe.cpp)
+    target_include_directories(compqsim_window_admission_probe
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(compqsim_window_admission_probe
+      PRIVATE compqsim_dist compqsim_build_config)
+    add_test(NAME mpi_window_admission_boundary
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
+              $<TARGET_FILE:compqsim_window_admission_probe>)
+    set_tests_properties(mpi_window_admission_boundary PROPERTIES
+      LABELS "premerge;mpi;admission" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
+      ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
     if(COMPQSIM_BUILD_HIP)
       # Device Raw and native block query-budget rejection (same abort boundary
       # as the host Raw driver, but with non-Host block payloads).

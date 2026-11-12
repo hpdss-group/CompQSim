@@ -32,7 +32,6 @@ class NativeScalarSession {
   }
 
   std::uint64_t workspace_bytes() const noexcept { return codec_.workspace_bytes(); }
-  std::size_t max_compressed_bytes() const noexcept { return codec_.max_compressed_bytes(); }
 
   std::size_t compress(const float* input, void* packet, std::size_t capacity, float bound) {
     std::lock_guard<std::mutex> lock(*device_mutex_);

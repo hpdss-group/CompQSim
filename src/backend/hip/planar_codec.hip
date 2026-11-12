@@ -872,7 +872,6 @@ struct PlanarCodec::Impl {
     stats.raw_fallback = fallback;
     stats.native_planes = 0;
     stats.native_streams = 0;
-    stats.zero_planes = 0;
     const auto started = Clock::now();
     result.quality = quality(input, true, nullptr);
     stats.validation_ms += elapsed_ms(started);
@@ -984,7 +983,6 @@ PlanarEncodeResult PlanarCodec::encode(ConstComplexView input, double bound) {
     zero.meta.amplitude_count = std::uint32_t(p.n);
     zero.meta.params = compression::ZeroParams{};
     zero.stats = stats;
-    zero.stats.zero_planes = 2;
     const auto started = Clock::now();
     zero.quality = p.quality(input, true, nullptr);
     zero.stats.validation_ms += elapsed_ms(started);
@@ -1037,7 +1035,6 @@ PlanarEncodeResult PlanarCodec::encode(ConstComplexView input, double bound) {
     }
     total += meta.payload_len;
     stats.native_planes += meta.kind == PlaneKind::kNative;
-    stats.zero_planes += meta.kind == PlaneKind::kZero;
   }
   auto started = Clock::now();
   BlockQuality quality = p.quality(input, false, &stats.max_abs_error);

@@ -105,37 +105,29 @@ void GroupOperation::start_gates() {
 
 bool GroupOperation::advance_pipeline(GroupOperation* successor) {
   auto& manager = memory::MemoryManager::instance();
-  // 编码流水线:同槽位至多一个在途编码;长度就绪 → 校验 → 分配(设备
-  // 首选时先试设备,无路径降级 Host)→ persist 提交 → 下一槽位。
+  // 编码流水线:逐槽编码、校验、分配(设备首选时先试设备,无路径降级
+  // Host)、persist 提交,再进入下一槽位。编码返回即完成;未落定的是
+  // 异步 persist,由下面的 poll 推进。
   while (encode_cursor_ < ids_.size()) {
-    if (!encode_in_flight_) {
-      const auto remaining = ids_.size() - encode_cursor_;
-      if (successor && !successor->gates_prelaunched()) {
-        struct Handoff { GroupOperation& current; GroupOperation& next; };
-        Handoff handoff{*this, *successor};
-        const auto start_successor = [](void* opaque) {
-          auto& work = *static_cast<Handoff*>(opaque);
-          work.next.start_gates();
-          work.current.context_->select_group_workspace(work.current.workspace_bank_);
-        };
-        context_->prepare_group_encode_batch(encode_cursor_, remaining, start_successor, &handoff);
-        // Scalar, singleton and Raw/Zero batches may submit no native work.
-        // Start the independent gates before begin_encode borrows a result;
-        // the successor never touches the shared codec or current workspace.
-        if (!successor->gates_prelaunched()) start_successor(&handoff);
-      } else {
-        context_->prepare_group_encode_batch(encode_cursor_, remaining);
-      }
-      const std::uint32_t b = it_->layout().block_qubits;
-      pending_encode_ = context_->begin_encode(encode_cursor_, b);
-      encode_in_flight_ = true;
-      continue;
+    const auto remaining = ids_.size() - encode_cursor_;
+    if (successor && !successor->gates_prelaunched()) {
+      struct Handoff { GroupOperation& current; GroupOperation& next; };
+      Handoff handoff{*this, *successor};
+      const auto start_successor = [](void* opaque) {
+        auto& work = *static_cast<Handoff*>(opaque);
+        work.next.start_gates();
+        work.current.context_->select_group_workspace(work.current.workspace_bank_);
+      };
+      context_->prepare_group_encode_batch(encode_cursor_, remaining, start_successor, &handoff);
+      // Scalar, singleton and Raw/Zero batches may submit no native work.
+      // Start the independent gates before encode_block borrows a result;
+      // the successor never touches the shared codec or current workspace.
+      if (!successor->gates_prelaunched()) start_successor(&handoff);
+    } else {
+      context_->prepare_group_encode_batch(encode_cursor_, remaining);
     }
-    EncodedResult encoded;
-    if (!context_->advance_encode(pending_encode_, encoded)) {
-      break;  // 守护/长度未就绪:留待下次推进(不阻塞)
-    }
-    encode_in_flight_ = false;
+    const std::uint32_t b = it_->layout().block_qubits;
+    EncodedResult encoded = context_->encode_block(encode_cursor_, b);
     if (encoded.meta.payload_len != encoded.length) {
       throw_invalid("encode: metadata length mismatch");
     }
@@ -175,7 +167,7 @@ bool GroupOperation::advance_pipeline(GroupOperation* successor) {
   }
   // 在途异步 persist 的完成推进(最终 Host 拷贝在此执行)。
   const bool persists_pending = context_->poll_persists();
-  if (encode_cursor_ < ids_.size() || persists_pending || encode_in_flight_) {
+  if (encode_cursor_ < ids_.size() || persists_pending) {
     return false;
   }
   // 全部输出落定:设备侧 persist/上传按流序,边界 fence 统一收口后输出
@@ -239,8 +231,6 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       capacity_bound_(other.capacity_bound_),
       block_bytes_(other.block_bytes_),
       encode_cursor_(other.encode_cursor_),
-      encode_in_flight_(other.encode_in_flight_),
-      pending_encode_(other.pending_encode_),
       phase_(other.phase_) {
   other.phase_ = Phase::kMoved;
 }
@@ -261,8 +251,6 @@ GroupOperation& GroupOperation::operator=(GroupOperation&& other) noexcept {
     capacity_bound_ = other.capacity_bound_;
     block_bytes_ = other.block_bytes_;
     encode_cursor_ = other.encode_cursor_;
-    encode_in_flight_ = other.encode_in_flight_;
-    pending_encode_ = other.pending_encode_;
     phase_ = other.phase_;
     other.phase_ = Phase::kMoved;
   }

@@ -91,7 +91,7 @@ int run_batch(const ExecutionSessionInfo& info) {
   }
   const auto ordered_values = result.amplitudes(ordered);
   for (std::size_t i = 0; i < ordered_values.size(); ++i) {
-    const double expected = (i == 0 && (0 * 7) == 0) ? 1.0 : 0.0;
+    const double expected = i == 0 ? 1.0 : 0.0;
     if (std::abs(ordered_values[i] - expected) > 1e-6) {
       std::fprintf(stderr, "[rank %d] ordered index %zu = %g, expected %g\n",
                    info.rank, i, ordered_values[i].real(), expected);

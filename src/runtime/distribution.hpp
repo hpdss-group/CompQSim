@@ -66,8 +66,6 @@ class StageDistribution {
   }
 
   const BlockGroupIterator& iterator() const noexcept { return *iter_; }
-  int rank_count() const noexcept { return rank_count_; }
-  ExecutorPolicy policy() const noexcept { return policy_; }
 
  private:
   std::unique_ptr<BlockGroupIterator> iter_;  // 唯一指针:迭代器不可默认构造

@@ -81,16 +81,8 @@ class HostQueryLease {
   }
   HostQueryLease(const HostQueryLease&) = delete;
   HostQueryLease& operator=(const HostQueryLease&) = delete;
-  HostQueryLease(HostQueryLease&& other) noexcept
-      : key_(std::move(other.key_)), active_(other.active_) {
-    other.active_ = false;
-  }
-  ~HostQueryLease() { release(); }
-
-  void release() {
-    if (!active_) return;
-    memory::MemoryManager::instance().note_external_host_usage(key_, 0);
-    active_ = false;
+  ~HostQueryLease() {
+    if (active_) memory::MemoryManager::instance().note_external_host_usage(key_, 0);
   }
 
  private:
@@ -199,13 +191,13 @@ struct SimulationResult::Impl {
   // 各 rank 顺序流式时调用序一致 —— 命中即全员命中(集体调用序保证)。
   BlockId cached_block = ~BlockId{0};
   std::vector<StateAmplitude> cache;
-  // 查询临时空间租约的唯一键后缀(同一结果上的多次查询互不覆盖)。
-  std::uint64_t reservation_seq = 0;
-
   std::string cache_key() const { return "querycache:" + std::to_string(run_id); }
+  // Queries are serial SPMD calls on one result: leases with the same tag never
+  // overlap, so result identity + tag is a sufficient external-accounting key.
+  // Concurrent or re-entrant queries would need an explicit concurrency
+  // contract before reusing this scheme.
   std::string reservation_key(const char* tag) {
-    return "queryreserve:" + std::to_string(run_id) + ":" + tag + ":" +
-           std::to_string(reservation_seq++);
+    return "queryreserve:" + std::to_string(run_id) + ":" + tag;
   }
   std::uint64_t block_host_bytes() const {
     return state.layout().block_amplitudes() * sizeof(StateAmplitude);

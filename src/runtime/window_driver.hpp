@@ -1,13 +1,13 @@
-// 有界组窗口执行驱动。替代旧单进程 execute 外层循环:
+// 有界组窗口执行驱动:
 // 每 Stage 按组序升序切窗口(每 executor 至多一组),窗口内
-//   集体准入(最长可容纳前缀,Allreduce MIN)
-//   → 输入交换(owner→executor,经 BlockExchange)
+//   集体准入(最长可容纳前缀,Allreduce MIN/AND)
+//   → 输入交换(当前 holder→executor,经 BlockExchange)
 //   → 各 executor 复用 execute_group(编码进 → 编码出)
-//   → 输出回送(executor→原 owner,固定回送)
-//   → owner 校验归属 + 三段校验 → replace_block 提交
-// 两次交换各以块数单计数核对收发集合(缺失/多余/重复均为计数不符,
+//   → executor 发布输出,成为下一分布的新 holder(无固定回送)
+//   → Stage 完成不变量核对
+// 输入交换以块数单计数核对收发集合(缺失/多余/重复均为计数不符,
 // 两构建一致);缺哪块由 executor 侧按 id 查找指出。
-// 窗口两次交换本身即同步点;Stage 屏障语义由交换边界承担(进入下一
+// 窗口输入交换本身即同步点;Stage 屏障语义由交换边界承担(进入下一
 // 窗口前本 rank 无未完成设备工作与通信请求)。
 //
 // 错误分类:
@@ -31,8 +31,8 @@ namespace compqsim {
 // shard_rank/shard_size 即 MPI rank/size(由 simulate 装配层保证)。
 // exchange 必须是与会话一致端点(MpiBlockExchange)。scheduler 提供
 // executor 分配(装配层构造,测试可注入非默认策略;SPMD 前提:各 rank
-// 一致)。窗口内四阶段(输入交换/组计算/输出回送/owner 提交)共用同一
-// 份 WindowSchedule 不可变快照。
+// 一致)。窗口内阶段(输入交换/组计算/发布)共用同一份 WindowSchedule
+// 不可变快照。
 StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState& state,
                          const Options& options, ExecutionContext& context,
                          communication::BlockExchange& exchange,

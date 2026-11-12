@@ -7,7 +7,6 @@
 
 namespace compqsim {
 
-using QubitIndex = std::uint32_t;
 using BlockId = std::uint64_t;
 // Public/reference precision is independent of production state precision.
 using Amplitude = std::complex<double>;

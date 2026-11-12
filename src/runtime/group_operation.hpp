@@ -1,12 +1,12 @@
 // GroupOperation:④有界异步的组执行操作对象(move-only)。
 //
 // 资源持有者:已绑定输入(操作输入租约,由调用方块表/到达块持有)、
-// 执行槽位引用与输出预约(按实际长度分配)、编码结果(带完成状态)、
-// 未完成的设备/传输操作(异步 persist 由上下文推进)。
+// 执行槽位引用与输出预约(按实际长度分配)、编码结果(返回即完成,
+// 载荷由 token 约束)、未完成的设备/传输操作(异步 persist 由上下文推进)。
 //
 // 编码推进状态(操作内部,无通用 Future):
-//   守护结果就绪 → 编码或 Raw 决策;编码长度就绪 → 分配并持久化;
-//   持久载荷就绪(Host:最终拷贝落定;Device:边界 fence)→ 输出可发布。
+//   逐槽编码返回即完成 → 分配并持久化;持久载荷就绪(Host:最终拷贝
+//   落定;Device:边界 fence)→ 输出可发布。
 //
 // 交接约定:正常路径必须推进至 advance 返回 true 后取走
 // 输出;异常路径遵守作业中止协议。在途操作不支持无接管者的丢弃 ——
@@ -78,10 +78,8 @@ class GroupOperation {
   std::vector<compression::CompressedBlock> outputs_;  // 租约持有(已提交 persist)
   std::uint64_t capacity_bound_ = 0;
   std::uint64_t block_bytes_ = 0;
-  // 编码流水线:当前推进槽位与在途状态(同槽位至多一个未消费结果)。
+  // 编码流水线:当前已完成编码/persist 提交的槽位。
   std::uint64_t encode_cursor_ = 0;
-  bool encode_in_flight_ = false;
-  AsyncEncode pending_encode_{};
   Phase phase_ = Phase::kMoved;
 };
 

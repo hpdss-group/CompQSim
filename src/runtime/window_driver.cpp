@@ -505,9 +505,6 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
           }
         }
       }
-      // A publish-order vector may grow with existing entries retained during
-      // reallocation. Account its full prospective capacity as Host-only scratch.
-      host_only += 2 * (state.held_count() + bpg * pw) * sizeof(BlockId);
       if (persistent_admissible(deltas, pw, options, host_only, pending_payload)) break;
       --pw;
     }
@@ -656,12 +653,23 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
                          const StagePreparation& prep, const StageDistribution& current,
                          CompressedState& state, CompressedState& destination,
                          const Options& options, ExecutionContext& context,
-                         communication::BlockExchange& exchange, const WindowScheduler& scheduler,
-                         RunStats& stats, int me, int ranks, std::size_t si,
-                         std::uint64_t bpg, std::uint64_t group_count,
-                         std::uint64_t capacity_bound, std::uint64_t window_budget,
-                         std::uint64_t block_bytes, bool controlled, bool proposal_exact) {
-  const int R = ranks;
+                         communication::BlockExchange& exchange,
+                         const WindowScheduler& scheduler, std::size_t si,
+                         bool proposal_exact) {
+  // Derive the attempt facts from the objects already passed: the stage loop
+  // must not be able to pair a stale copy with a different iterator/state.
+  const int me = state.shard_rank();
+  const int R = state.shard_size();
+  RunStats& stats = context.stats();
+  const std::uint64_t bpg = it.blocks_per_group();
+  const std::uint64_t group_count = it.group_count();
+  const std::uint64_t block_bytes = state.layout().block_bytes();
+  const bool controlled = options.codec != compression::kCodecRaw;
+  const std::uint64_t window_budget =
+      options.window_host_budget_mb == 0 ? 0 : options.window_host_budget_mb << 20;
+  const std::uint64_t capacity_bound = std::max(
+      compression::max_encoded_bytes(options.codec, state.layout().block_qubits),
+      block_bytes);
     std::uint64_t cursor = 0;
     // ④有界前瞻:当前 Group 与一个已准入的下一窗口输入交换在途。
     // 有第二工作集时可提前物化后组;发布仍按窗口顺序。可容纳 → 提交预取;
@@ -882,12 +890,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                 ") != state shard size (" + std::to_string(R) + ")");
   }
   const std::uint64_t block_bytes = plan.layout.block_bytes();
-  const std::uint64_t capacity_bound =
-      std::max(compression::max_encoded_bytes(options.codec, b), block_bytes);
-  const std::uint64_t window_budget =
-      options.window_host_budget_mb == 0
-          ? 0
-          : options.window_host_budget_mb << 20;
   RunStats& stats = context.stats();
 
   // 当前分布:初始轮转;每 Stage 完成后演化为该 Stage 的 executor 分布。
@@ -975,10 +977,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const auto logical_groups_before = stats.groups;
     const auto comp_before = stats.codec_compress_ms;
     const auto validation_before = stats.codec_validation_ms;
-    run_window_pipeline(it, stage, prep, current, state, destination, options, context,
-                        exchange, scheduler, stats, me, R, si, bpg, group_count,
-                        capacity_bound, window_budget, block_bytes, controlled,
-                        proposal.exact);
+    run_window_pipeline(it, stage, prep, current, state, destination, options,
+                        context, exchange, scheduler, si, proposal.exact);
 
     StageDistribution next_distribution(plan.layout, stage.inner, R, scheduler.policy());
     if constexpr (kContractChecks) {

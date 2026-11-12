@@ -59,13 +59,11 @@ class PinnedStaging {
     }
   }
 
-  // 未完成的异步下载:票据身份 + 最终落点。host 须存活至 poll 报告完成
-  // 或该票据被强制排干。
+  // 未完成的异步下载:槽位与票据身份。最终落点由 staging 自己的
+  // down_host_/down_len_ 保存,调用方只需凭该身份轮询。
   struct DownloadPending {
     void* slot = nullptr;
     std::uint64_t ticket = 0;
-    std::byte* host = nullptr;
-    std::uint64_t len = 0;
   };
 
   // 提交设备→pinned 的 D2H(不等待);最终 pinned→host 拷贝由 poll 完成。
@@ -92,7 +90,24 @@ class PinnedStaging {
     down_ticket_slot_[slot == &down_[0] ? 0 : 1] = ticket;
     down_host_[slot == &down_[0] ? 0 : 1] = host;
     down_len_[slot == &down_[0] ? 0 : 1] = len;
-    return DownloadPending{slot, ticket, host, len};
+    return DownloadPending{slot, ticket};
+  }
+
+  // 轮询全部活动下载:完成即做最终 pinned→host 拷贝并释放票据。
+  // 返回是否仍有未完成下载。活动槽最多两个,状态固定。
+  bool poll_all_downloads() {
+    bool active = false;
+    for (int idx = 0; idx < 2; ++idx) {
+      if (down_ticket_slot_[idx] == 0) continue;
+      const hipError_t state = hipEventQuery(down_[idx].done);
+      if (state == hipErrorNotReady) {
+        active = true;
+        continue;
+      }
+      hip_check(state, "hipEventQuery(staging D2H)");
+      deliver(idx);
+    }
+    return active;
   }
 
   // 推进单个提交:事件完成 → 最终 pinned→host 拷贝并返回 false;

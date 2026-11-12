@@ -40,14 +40,6 @@ struct EncodedResult {
   bool from_encoded_io = false;    // 载荷来源:codec-owned output; Raw AoS borrows its slot.
 };
 
-// 编码完成状态；载荷仍由单结果token约束，持久化可异步推进。
-struct AsyncEncode {
-  enum class Phase : std::uint8_t { kRawReady, kReady };
-  Phase phase = Phase::kRawReady;
-  std::uint64_t token = 0;      // 消费身份(转 EncodedResult 时携带)
-  std::uint64_t ws_rank = 0;    // 工作集槽位
-};
-
 class ExecutionContext {
  public:
   virtual ~ExecutionContext() = default;
@@ -85,17 +77,13 @@ class ExecutionContext {
   virtual void set_valid_range(std::uint64_t amplitudes) = 0;
   // 有效范围内的一致标量乘(组间相对相位用;D4 条件模板使用)。
   virtual void scale_working_set(std::complex<double> factor) = 0;
-  // 设备编码:阶段试验使用配置的ABS界并测量质量；其他内部调用精确导出Raw。
+  // 设备编码:阶段试验使用配置的ABS界并测量质量；其他内部调用精确导出
+  // Raw。返回即完成结果(载荷由单结果 token 约束,持久化仍可异步推进)。
   virtual EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits) = 0;
-
-  // 产生编码完成状态；同一上下文至多保留一个未消费结果。
-  virtual AsyncEncode begin_encode(std::uint64_t rank, std::uint32_t block_qubits) = 0;
   // Prepare immutable post-gate slots for ordered encode/persist. An optional
   // host callback runs synchronously after batch submission, before its wait.
   virtual void prepare_group_encode_batch(std::uint64_t, std::uint64_t,
                                           void (*)(void*) = nullptr, void* = nullptr) {}
-  // 取回已完成的编码结果；返回true后可持久化并消费其token。
-  virtual bool advance_encode(AsyncEncode& state, EncodedResult& out) = 0;
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;
   // ①同步语义 —— 返回即字节就绪)。同一结果至多 persist 一次(重复或
   // 陈旧结果抛 std::invalid_argument)。

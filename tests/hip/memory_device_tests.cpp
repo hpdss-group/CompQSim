@@ -196,6 +196,12 @@ TEST_CASE("device tier: external registration growth counts and invalidates free
 
   mgr.note_external_device_usage(0, "test:external-growth", 512 << 20);
   CHECK(mgr.device_occupied_bytes(0) - occupied_before == 512u << 20);
+  const mem::DeviceUsage usage = mgr.device_usage(0, 0);
+  CHECK(usage.occupied_bytes == mgr.device_occupied_bytes(0));
+  CHECK(usage.budget_bytes == mgr.device_budget_bytes(0, 0));
+  CHECK(usage.room_bytes() == (usage.budget_bytes > usage.occupied_bytes
+                                   ? usage.budget_bytes - usage.occupied_bytes
+                                   : 0));
   const std::int64_t budget_delta =
       static_cast<std::int64_t>(mgr.device_budget_bytes(0, 0)) -
       static_cast<std::int64_t>(budget_before);

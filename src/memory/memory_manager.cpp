@@ -563,6 +563,11 @@ DeviceMeters MemoryManager::device_meters(int device_id) const {
   return m;
 }
 
+DeviceUsage MemoryManager::device_usage(int device_id, std::uint64_t user_budget_mb) const {
+  return DeviceUsage{device_occupied_bytes(device_id),
+                     device_budget_bytes(device_id, user_budget_mb)};
+}
+
 std::uint64_t MemoryManager::device_occupied_bytes(int device_id) const {
   // O(1):增量计数 + 外部登记汇总(逐槽扫描在分配热路径上不可接受)。
   const auto it = device_counters_.find(device_id);

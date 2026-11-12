@@ -214,11 +214,8 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
   auto& manager = memory::MemoryManager::instance();
   std::uint64_t device_room = 0;
   if (manager.has_device_allocator(options.device_id)) {
-    const std::uint64_t budget =
-        manager.device_budget_bytes(options.device_id, options.device_memory_budget_mb);
-    device_room = budget > manager.device_occupied_bytes(options.device_id)
-                      ? budget - manager.device_occupied_bytes(options.device_id)
-                      : 0;
+    device_room =
+        manager.device_usage(options.device_id, options.device_memory_budget_mb).room_bytes();
   }
   std::uint64_t host_room = std::numeric_limits<std::uint64_t>::max();
   if (options.host_memory_budget_mb != 0) {

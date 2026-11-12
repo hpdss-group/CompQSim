@@ -42,9 +42,7 @@ namespace memory {
 struct Accounting {
   std::uint64_t payload_bytes = 0;             // 有效载荷(已发布记录)
   std::uint64_t reserved_in_use = 0;           // 在用物理分配(租约持有中)
-  std::uint64_t reserved_awaiting_reclaim = 0; // 待回收(设备 stream 有序延迟释放)
   std::uint64_t reserved_idle_retained = 0;    // 池空闲保留
-  std::uint64_t reserved_pending = 0;          // 已预约未分配(准入)
 };
 
 // Host 资源只读快照:所有准入公式共用同一事实来源。occupied_bytes() 是
@@ -68,6 +66,19 @@ struct HostUsage {
     add(external_bytes);
     add(metadata_bytes);
     return total;
+  }
+};
+
+// 设备层只读准入快照。room_bytes() 在占用超过预算时返回 0。
+struct DeviceUsage {
+  std::uint64_t occupied_bytes = 0;
+  std::uint64_t budget_bytes = 0;
+
+  std::uint64_t room_bytes() const noexcept {
+    return budget_bytes > occupied_bytes ? budget_bytes - occupied_bytes : 0;
+  }
+  bool fits(std::uint64_t additional) const noexcept {
+    return occupied_bytes <= budget_bytes && additional <= room_bytes();
   }
 };
 
@@ -133,6 +144,8 @@ class MemoryManager {
   // (可用空闲 = max(0, 缓存校正空闲 − 安全余量),安全余量 = max(64MiB,
   // 总量/20);缓存窗口内以池自身物理净增校正,外部登记变化即失效重采样)。
   std::uint64_t device_budget_bytes(int device_id, std::uint64_t user_budget_mb) const;
+  // 当前占用与预算的只读快照(无分配器时 budget=0)。
+  DeviceUsage device_usage(int device_id, std::uint64_t user_budget_mb) const;
   // 增量判定:本次需新增物理容量 = max(0, demand − 空闲保留**可满足**
   // 部分);可满足 = 存在与租出同一选槽规则兼容的空闲槽(设备层受限
   // best-fit:容量 ∈ [demand, 2×demand];短路存在性,不统计字节)。

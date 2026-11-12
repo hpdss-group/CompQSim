@@ -167,8 +167,6 @@ TEST_CASE("accounting identity counts each physical allocation once", "[memory]"
   const mem::Accounting global = mgr.global_accounting(MemoryTier::kHost);
   // 在用(含操作持有)+ 空闲保留 = 物理分配总量(每份恰一次)。
   CHECK(global.reserved_in_use >= 128 + 64 + 256);
-  CHECK(global.reserved_awaiting_reclaim == 0);
-  CHECK(global.reserved_pending == 0);
   const mem::HostUsage usage = mgr.host_usage();
   CHECK(usage.reserved_in_use == global.reserved_in_use);
   CHECK(usage.reserved_idle_retained == global.reserved_idle_retained);

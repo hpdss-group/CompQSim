@@ -40,6 +40,7 @@
 #include "runtime/errors.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/stage_transaction.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "spin_backoff.hpp"
@@ -723,9 +724,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // 有效工作集范围 = 当前 Stage 的组规模(Gate/Scale/扫描按此作用)。
     context.set_valid_range(bpg << b);
 
-    bool accepted_stage = false;
-    double accepted_max_bound = 0.0;
-    std::uint64_t accepted_storage_bytes = 0;
+    StageTransaction transaction;
     // The frozen triangle strategy may refine its final n28 packet once.
     // Keep the source, feasibility checks and accepted incumbent unchanged.
     const bool probe_tail = options.fidelity_strategy == FidelityStrategy::kTriangle &&
@@ -733,16 +732,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         R == 1 &&
         options.host_memory_budget_mb == 0 && options.device_memory_budget_mb == 0 &&
         options.window_host_budget_mb == 0;
-    std::unique_ptr<CompressedState> best;
-    compression::StageQuality best_quality;
-    double best_factor = 0.0, best_bound = 0.0, base_factor = 0.0;
-    std::uint64_t best_bytes = 0;
-    std::size_t best_trial = 0;
-    unsigned search_probe = 0;
-    // In ABS mode the factor is proportional to the physical epsilon.
-    // A previous real rejection bounds this optional local exploration only.
-    double rejected_tail_factor = 0.0;
-    while (!accepted_stage) {
+    while (!transaction.accepted()) {
     const auto attempt_start = std::chrono::steady_clock::now();
     compression::TrialProposal proposal;
     double absolute_bound = 0.0;
@@ -1086,7 +1076,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       CompressionTrialStats trial;
       trial.stage = si; trial.attempt = proposal.attempt;
       trial.feasible = accepted; trial.exact = proposal.exact;
-      trial.search_probe = search_probe;
+      trial.search_probe = transaction.search_probe();
       trial.tau = proposal.tau; trial.factor = proposal.factor;
       trial.absolute_bound = absolute_bound;
       trial.relative_l2 = quality.relative_l2;
@@ -1189,10 +1179,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           local_max_bound};
       communication::allreduce_max_f64_span(times, 4);
       trial.wall_ms = times[0]; trial.compression_ms = times[1]; trial.validation_ms = times[2];
-      if (probe_tail && search_probe == 0 && !accepted && !proposal.exact &&
+      if (probe_tail && transaction.search_probe() == 0 && !accepted && !proposal.exact &&
           proposal.factor > 0.0 && std::isfinite(proposal.factor) &&
-          (rejected_tail_factor == 0.0 || proposal.factor < rejected_tail_factor))
-        rejected_tail_factor = proposal.factor;
+          (transaction.rejected_tail_factor() == 0.0 ||
+           proposal.factor < transaction.rejected_tail_factor()))
+        transaction.set_rejected_tail_factor(proposal.factor);
       const double probe_angle = controller.budget_angle(controller.used_angle() + quality.alpha);
       const double probe_log_lower = controller.used_log_norm_lower() +
           (quality.norm_interval ? quality.log_norm_lower : quality.log_norm);
@@ -1203,7 +1194,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const bool room_for_probe = accepted && trial.raw_bytes == (1ULL << 31) &&
           trial.stored_bytes >= .005 * trial.raw_bytes && trial.stored_bytes <= (768ULL << 20) &&
           std::min(probe_lower, 2.0 - probe_upper) >= options.fidelity_target() + 2e-5;
-      const bool searching = !proposal.exact && probe_tail && (best || room_for_probe);
+      const bool searching = !proposal.exact && probe_tail &&
+                             (transaction.has_best() || room_for_probe);
       bool continue_search = false;
       if (searching) {
         // Feasibility and packet selection are separate. Never debit the ledger
@@ -1212,47 +1204,39 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.cumulative_log_norm_upper = probe_log_upper;
         trial.certificate_lower = probe_lower;
         trial.certificate_upper = probe_upper;
-        if (accepted && (!best || trial.stored_bytes < best_bytes)) {
-          if (!best) base_factor = proposal.factor;
-          best = std::move(candidate);
-          best_quality = quality;
-          best_factor = proposal.factor;
-          best_bound = times[3];
-          best_bytes = trial.stored_bytes;
-          best_trial = stats.compression_trials.size();
-        }
+        transaction.consider(accepted, candidate, quality, proposal.factor, times[3],
+                             trial.stored_bytes, stats.compression_trials.size());
         stats.compression_trials.push_back(trial);
-        double next_factor = base_factor * 1.18;
-        if (rejected_tail_factor > 0.0 && next_factor >= rejected_tail_factor) {
+        double next_factor = transaction.base_factor() * 1.18;
+        if (transaction.rejected_tail_factor() > 0.0 &&
+            next_factor >= transaction.rejected_tail_factor()) {
           // Preserve the 1.18x proposal while it stays below a rejection.
           // Otherwise stay within the measured bracket without testing its
           // failed endpoint. No monotonicity assumption enters acceptance.
-          next_factor = rejected_tail_factor > base_factor
-              ? std::min(next_factor, base_factor + .5 * (rejected_tail_factor - base_factor))
-              : base_factor;
+          next_factor = transaction.rejected_tail_factor() > transaction.base_factor()
+              ? std::min(next_factor, transaction.base_factor() +
+                          .5 * (transaction.rejected_tail_factor() - transaction.base_factor()))
+              : transaction.base_factor();
         }
         const bool finite_absolute =
             std::isfinite(initial_abs_bound * (next_factor / 1.5));
-        continue_search = root_decision(search_probe < 1u &&
-            best_bytes >= .005 * trial.raw_bytes && std::isfinite(next_factor) &&
-            next_factor > base_factor && finite_absolute, me);
+        continue_search = root_decision(transaction.search_probe() < 1u &&
+            transaction.best_bytes() >= .005 * trial.raw_bytes &&
+            std::isfinite(next_factor) &&
+            next_factor > transaction.base_factor() && finite_absolute, me);
         if (continue_search) {
-          ++search_probe;
+          transaction.advance_search_probe();
           controller.set_trial_factor(next_factor);
           stats.groups = logical_groups_before;
         } else {
-          controller.set_trial_factor(best_factor);
+          controller.set_trial_factor(transaction.best_factor());
           // Commit exactly one already-validated candidate, possibly an earlier
           // record. Preserve chronological probe records for auditability.
-          std::swap(state, *best);
+          transaction.commit_best(state);
           current = std::move(next_distribution);
-          controller.commit(best_quality);
+          controller.commit(transaction.best_quality());
           communication::session_barrier();
-          stats.compression_trials[best_trial].accepted = true;
-          accepted_stage = true;
-          accepted_max_bound = best_bound;
-          accepted_storage_bytes = best_bytes;
-          best.reset();
+          stats.compression_trials[transaction.best_trial()].accepted = true;
         }
       } else if (accepted) {
         // All native, persist and exchange work is drained. Old source survives
@@ -1264,9 +1248,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         predict_next_response(controller, raw_quality, compensated, proposal, initial_abs_bound, me,
             dynamic_state, compensated_dynamic_state, next_response_compensated, trial);
         communication::session_barrier();
-        accepted_stage = true;
-        accepted_max_bound = times[3];
-        accepted_storage_bytes = trial.stored_bytes;
+        transaction.commit_direct(times[3], trial.stored_bytes);
         trial.accepted = true;
       } else {
         stats.groups = logical_groups_before;
@@ -1351,26 +1333,26 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       if (!accepted || continue_search) manager.reclaim_idle(true);
     } else {
       current = std::move(next_distribution);
-      accepted_stage = true;
       // Raw stage outputs are the complete state: every block is Raw with the
       // same fixed payload and envelope, so the global stored bytes follow
       // directly from the layout. No per-stage or deferred collective is
       // needed; metadata is a whole-state scalar counted exactly once.
-      accepted_storage_bytes =
-          plan.layout.num_blocks() *
-              (block_bytes + communication::kEnvelopePrefixSize) +
-          state.state_metadata_bytes();
+      transaction.commit_direct(
+          0.0,
+          plan.layout.num_blocks() * (block_bytes + communication::kEnvelopePrefixSize) +
+              state.state_metadata_bytes());
     }
     }  // Whole-stage attempt, replayed from the unchanged source on rejection.
     stats.stage_storage.push_back(
-        {si, plan.layout.num_blocks() * block_bytes, accepted_storage_bytes});
+        {si, plan.layout.num_blocks() * block_bytes,
+         transaction.accepted_storage_bytes()});
     if constexpr (kProfiling) {
       stats.stages++;
     }
     // 每个 Stage 一轮完整重编码的约定误差界(Raw 轮为零);与统计开关
     // 无关,恒记录(D3 数值契约)。
     stats.encode_round_error_bounds.push_back(
-        controlled ? accepted_max_bound : 0.0);
+        controlled ? transaction.accepted_bound() : 0.0);
   }
 
   if constexpr (kProfiling) {

@@ -2,6 +2,7 @@
 #include "compression/native_packet.hpp"
 #include "backend/hip/planar_device_buffer.hpp"
 #include "backend/hip/planar_native_batch.hpp"
+#include "backend/hip/planar_native_scalar.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -554,7 +555,7 @@ struct PlanarCodec::Impl {
   double prepared_bound = 0.0;
   PreparedBlock* current_prepared = nullptr;
 #if COMPQSIM_HIPPFPL
-  std::unique_ptr<hippfpl::Codec<float>> native;
+  std::unique_ptr<NativeScalarSession> native;
   NativeProducerFence reload_ready;
   std::array<std::unique_ptr<NativeBatchSlot>, kWorkerSlots> batch_slots;
 #endif
@@ -582,10 +583,10 @@ struct PlanarCodec::Impl {
 #if COMPQSIM_HIPPFPL
     if (capacity) {
       std::lock_guard<std::mutex> lock(*device_mutex);
-      native = std::make_unique<hippfpl::Codec<float>>(native_kind(codec), native_values);
+      native = std::make_unique<NativeScalarSession>(
+          native_kind(codec), native_values, device_mutex, capacity,
+          codec == compression::kCodecPcodec);
       scratch = native->workspace_bytes();
-      if (native->max_compressed_bytes() != capacity)
-        throw std::runtime_error("compqsim: native packet capacity changed");
     }
 #endif
     total_bytes = trial[0].bytes + trial[1].bytes + concat.bytes + reduction.bytes +
@@ -1062,10 +1063,6 @@ struct PlanarCodec::Impl {
     checked(hipStreamSynchronize(stream), "order producer before native encode");
     std::size_t length = 0;
 #if COMPQSIM_HIPPFPL
-    std::lock_guard<std::mutex> lock(*device_mutex);
-    if (codec != compression::kCodecPcodec)
-      checked(hipMemsetAsync(static_cast<unsigned char*>(packets[p].data) + 12, 0, 4,
-                            nullptr), "clear native FP32 header padding");
     length = native->compress(input, packets[p].data, std::size_t(packets[p].bytes), eb);
 #endif
     if (!length || length > packets[p].bytes)
@@ -1088,7 +1085,6 @@ struct PlanarCodec::Impl {
                        static_cast<const unsigned char*>(packets[p].data), length, native_values, codec == compression::kCodecPcodec, eb, reduced());
     checked(hipGetLastError(), "native packet validation launch");
     if (read_result().flags[0]) throw std::invalid_argument("compqsim: invalid native plane header or extent");
-    std::lock_guard<std::mutex> lock(*device_mutex);
     native->decompress(packets[p].data, length, output);
 #endif
   }

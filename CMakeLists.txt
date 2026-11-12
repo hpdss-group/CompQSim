@@ -464,6 +464,28 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(mpi_query_budget_abort PROPERTIES
       LABELS "premerge;mpi;budget" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
       ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+    if(COMPQSIM_BUILD_HIP)
+      # Device Raw and native block query-budget rejection (same abort boundary
+      # as the host Raw driver, but with non-Host block payloads).
+      add_executable(compqsim_query_budget_gpu_driver
+        tests/mpi/query_budget_gpu_driver.cpp)
+      target_link_libraries(compqsim_query_budget_gpu_driver
+        PRIVATE compqsim_dist compqsim_hip compqsim_build_config)
+      add_test(NAME mpi_query_budget_device_raw
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_gpu_test.sh
+                $<TARGET_FILE:compqsim_query_budget_gpu_driver> device-raw)
+      set_tests_properties(mpi_query_budget_device_raw PROPERTIES
+        LABELS "premerge;mpi;budget;hip" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
+        ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+      if(COMPQSIM_WITH_HIPPFPL)
+        add_test(NAME mpi_query_budget_native
+          COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_gpu_test.sh
+                  $<TARGET_FILE:compqsim_query_budget_gpu_driver> native)
+        set_tests_properties(mpi_query_budget_native PROPERTIES
+          LABELS "premerge;mpi;budget;hip" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
+          ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+      endif()
+    endif()
     add_executable(compqsim_comm_isolation_tests tests/mpi/comm_isolation_tests.cpp)
     target_link_libraries(compqsim_comm_isolation_tests
       PRIVATE compqsim_dist compqsim_build_config)

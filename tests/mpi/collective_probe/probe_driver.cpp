@@ -17,6 +17,9 @@
 //   同块热查询: 缓存命中,0 次集体。
 //   norm(): 平方模求和 1 次 Allreduce。
 //   stats(): 纯本地读取,0 次集体。
+//   lossy exact fallback: 每 Stage 一次 root_decision(长度+数据 2 次 Bcast),
+//     无 predict/retry;契约构建的控制器账本核对会额外增加每 trial 2 次,
+//     正式构建不得出现。
 //   allocate_run_id 不发生通信,不进推导。
 // 每个计数场景同时校验数值结果;断言含预期为零的类型(Allgather 等)。
 #include <cmath>
@@ -257,6 +260,44 @@ int main(int argc, char** argv) {
     const unsigned long long want[5] = {0, 0, 0, 0, 0};
     ok = report("stats", snapshot(), want, assert_mode) && ok;
     ok = (rounds >= 1) && ok;
+  }
+
+  // ⑦ lossy exact fallback: with a zero fidelity budget every proposal is
+  // exact, so predict_next_response() returns before its broadcast. The
+  // controller-ledger check was the only remaining per-trial Bcast; contract
+  // builds keep it, production must not.
+  {
+    Options exact = base_options();
+    exact.codec = "pfpl_raw";
+    exact.fidelity_error_budget = 0.0;
+    exact.device_id = info.local_rank;
+    compqsim_probe_begin("lossy-exact");
+    compqsim::SimulationResult result = compqsim::simulate(circuit, exact);
+    compqsim_probe_end();
+    const Counts got = snapshot();
+    // One exact attempt per stage: root_decision publishes one byte (length +
+    // payload Bcast) per stage. The contract-only controller ledger check would
+    // add two more Bcasts per stage; predict/retry add none for an exact accept.
+    const auto exact_plan = compqsim::plan(circuit, exact);
+    const unsigned long long expected_bcast = 2 * exact_plan.stages.size();
+    if (g_rank == 0) {
+      std::printf("probe %-20s measured: allreduce=%llu alltoall=%llu alltoallv=%llu "
+                  "allgather=%llu bcast=%llu\n",
+                  "lossy-exact", got.v[0], got.v[1], got.v[2], got.v[3], got.v[4]);
+      if (assert_mode) {
+        std::printf("probe %-20s expected: bcast=%llu (2 per stage)\n", "lossy-exact",
+                    expected_bcast);
+      }
+    }
+    if (got.v[kKindBcast] != expected_bcast) {
+      if (g_rank == 0) {
+        std::printf("[rank %d] probe lossy-exact: bcast count %llu != expected %llu\n",
+                    g_rank, got.v[kKindBcast], expected_bcast);
+      }
+      ok = false;
+    }
+    const C probe_amp = result.amplitude(0);
+    (void)probe_amp;
   }
 
   if (g_rank == 0) {

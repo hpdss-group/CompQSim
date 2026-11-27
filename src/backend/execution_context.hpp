@@ -29,6 +29,8 @@
 
 namespace compqsim {
 
+namespace pauli_orbit { struct Mask; }
+
 // 显式编码结果:persist 系列的唯一输入。载荷来源(设备侧)保证存活至
 // persist 的最后一次读取完成;同一执行槽位至多一个未消费的临时编码
 // 结果(接口约束 —— persist 消费后来源方可复用)。
@@ -84,6 +86,10 @@ class ExecutionContext {
   // host callback runs synchronously after batch submission, before its wait.
   virtual void prepare_group_encode_batch(std::uint64_t, std::uint64_t,
                                           void (*)(void*) = nullptr, void* = nullptr) {}
+  virtual void prepare_group_encode_batch_for_ids(std::uint64_t first, std::uint64_t remaining,
+      const BlockId*, void (*after)(void*) = nullptr, void* user = nullptr) {
+    prepare_group_encode_batch(first,remaining,after,user);
+  }
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;
   // ①同步语义 —— 返回即字节就绪)。同一结果至多 persist 一次(重复或
   // 陈旧结果抛 std::invalid_argument)。
@@ -110,6 +116,28 @@ class ExecutionContext {
   // A whole-stage attempt uses one common ABS bound and collects quality before
   // any candidate replaces its source. Exact preserves every FP32 input bit.
   virtual void configure_trial(double bound, bool exact, std::size_t expected_blocks) = 0;
+  // Error is E/N before compensation. A zero target uses the ordinary ABS trial.
+  virtual void configure_pfpl_direct(double target_squared, double /*seed_abs*/) {
+    if (target_squared > 0.0)
+      throw std::logic_error("compqsim: backend does not support direct PFPL error control");
+  }
+  virtual void configure_pfpl_capture(std::size_t /*stage*/, unsigned /*attempt*/) {}
+  virtual bool native_pair_enabled() const noexcept { return false; }
+  virtual void configure_native_pair(double, double, double, std::size_t) {}
+  // Single-rank visit geometry for the current optional orbit trial.
+  // Unknown masks clear any trial-local partner state.
+  virtual void configure_orbit_group_order(const pauli_orbit::Mask&, std::uint64_t,
+                                           std::uint64_t, std::uint64_t) {}
+  virtual void observe_orbit_alias_group(std::uint64_t, const BlockId*, std::size_t) {}
+  virtual void finalize_orbit_alias_group(std::uint64_t, std::vector<compression::CompressedBlock>&) {}
+  virtual void apply_orbit_alias(std::uint64_t, const compression::OrbitAliasParams&) {
+    throw std::logic_error("compqsim: orbit aliases require the HIP backend");
+  }
+  virtual std::size_t orbit_alias_batch_width() const { return 1; }
+  virtual void apply_orbit_alias_batch(std::uint64_t first, const compression::OrbitAliasParams* aliases,
+                                       std::size_t count) {
+    for (std::size_t i=0;i<count;++i) apply_orbit_alias(first+i,aliases[i]);
+  }
   // A skipped canonical-Zero group still contributes one quality record per block.
   virtual void append_zero_quality(std::size_t count) = 0;
   virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;

@@ -40,6 +40,8 @@
 #include "runtime/simulate_internal.hpp"
 #include "runtime/window_driver.hpp"
 
+#include <cstdlib>
+
 namespace compqsim {
 namespace {
 
@@ -247,8 +249,16 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     communication::MpiBlockExchange exchange(exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);
+    std::vector<pauli_orbit::Mask> orbit_masks;
+    const auto* orbit_order = std::getenv("COMPQSIM_ORBIT_GROUP_ORDER");
+    if (orbit_order && orbit_order[0] == '1' && orbit_order[1] == '\0' &&
+        R == 1 && effective.codec != compression::kCodecRaw &&
+        execution_plan.layout.num_qubits <= 28) {
+      orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
+    }
     StageDistribution final_distribution = execute_distributed(
-        execution_plan, state, effective, *context, exchange, scheduler);
+        execution_plan, state, effective, *context, exchange, scheduler,
+        orbit_masks.empty() ? nullptr : &orbit_masks);
 
     // 统计:仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
     // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间

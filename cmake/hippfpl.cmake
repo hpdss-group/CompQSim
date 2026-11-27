@@ -12,6 +12,12 @@ if(NOT "HIP" IN_LIST _hippfpl_languages OR NOT TARGET compqsim_hip_runtime)
   message(FATAL_ERROR "compqsim: include hippfpl.cmake after enabling HIP and creating compqsim_hip_runtime")
 endif()
 file(REAL_PATH "${COMPQSIM_HIPPFPL_SOURCE_DIR}" _hippfpl_root)
+if(COMPQSIM_HIPPFPL_EXPERIMENT_OVERLAY)
+  file(STRINGS "${_hippfpl_root}/.compqsim-experiment-revision" _hippfpl_revision LIMIT_COUNT 1)
+  if(NOT _hippfpl_revision STREQUAL "69747ea2b44abcbef19ddd1b3e369e6d91655228")
+    message(FATAL_ERROR "compqsim: invalid base for private hipPFPL experiment")
+  endif()
+else()
 find_package(Git REQUIRED)
 set(_hippfpl_git "${GIT_EXECUTABLE}" -c "safe.directory=${_hippfpl_root}" -C "${_hippfpl_root}")
 execute_process(COMMAND ${_hippfpl_git} rev-parse HEAD
@@ -28,6 +34,7 @@ execute_process(COMMAND ${_hippfpl_git} status --porcelain --untracked-files=all
   ERROR_VARIABLE _hippfpl_error OUTPUT_STRIP_TRAILING_WHITESPACE)
 if(NOT _hippfpl_result EQUAL 0 OR NOT _hippfpl_changes STREQUAL "")
   message(FATAL_ERROR "compqsim: hipPFPL native source differs from the pinned checkout: ${_hippfpl_changes}${_hippfpl_error}")
+endif()
 endif()
 # Reconfigure on source/header edits so a subsequent build also rechecks the pin.
 file(GLOB_RECURSE _hippfpl_inputs CONFIGURE_DEPENDS

@@ -32,6 +32,7 @@
 #include "runtime/fnv1a.hpp"
 #include "runtime/runtime.hpp"
 #include "state/compressed_state.hpp"
+#include "state/orbit_alias_owner.hpp"
 
 namespace compqsim {
 namespace {
@@ -113,12 +114,13 @@ void verify_query_consistent(const char* tag, std::uint64_t run_id,
 // Runtime 的缓冲或流)。
 std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& block,
                                     const StateLayout& layout, const Options& options,
-                                    std::unique_ptr<ExecutionContext>& query_context) {
+                                    std::unique_ptr<ExecutionContext>& query_context,
+                                    const compression::OrbitAliasParams* alias = nullptr) {
   compression::validate_block_meta(block.meta);
   if (block.meta.codec == compression::kCodecZero) {
     return std::vector<StateAmplitude>(block.meta.amplitude_count, {0.0f, 0.0f});
   }
-  if (block.meta.codec == compression::kCodecRaw) {
+  if (block.meta.codec == compression::kCodecRaw && !alias) {
     std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
     const std::uint64_t bytes =
         static_cast<std::uint64_t>(block.meta.amplitude_count) * sizeof(StateAmplitude);
@@ -150,6 +152,7 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
                                 block.meta.payload_len);
   }
   query_context->decode_block(0, block.meta);
+  if (alias) query_context->apply_orbit_alias(0,*alias);
   std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
   query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()),
                                 static_cast<std::uint64_t>(block.meta.amplitude_count) * sizeof(StateAmplitude));
@@ -163,7 +166,9 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
 std::vector<StateAmplitude> decode_state_block(
     const compression::CompressedBlock& block, const CompressedState& state,
     const Options& options, std::unique_ptr<ExecutionContext>& query_context) {
-  auto amps = decode_block(block, state.layout(), options, query_context);
+  const auto* alias = std::get_if<compression::OrbitAliasParams>(&block.meta.params);
+  const auto& decoded = alias ? orbit_alias_owner(block,state) : block;
+  auto amps = decode_block(decoded, state.layout(), options, query_context, alias);
   const float gain = state.reconstruction_gain();
   if (gain != 1.0f) {
     for (StateAmplitude& amp : amps) {

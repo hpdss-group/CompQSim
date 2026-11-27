@@ -15,6 +15,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include "backend/hip/planar_bound.hpp"
 #include "backend/hip/planar_codec.hpp"
 #include "backend/hip/planar_reduction.hpp"
 #include "compression/block_format.hpp"
@@ -64,17 +65,6 @@ inline NativeMemory native_memory(const std::string& codec, std::size_t n) {
   return {};
 #endif
 }
-inline bool normalize_bound(double requested, float& bound) {
-  if (!(requested > 0.0) || !std::isfinite(requested) ||
-      requested > double(std::numeric_limits<float>::max())) return false;
-  float eb = static_cast<float>(requested);
-  if (double(eb) > requested) eb = std::nextafter(eb, 0.0f);
-  if (eb < std::numeric_limits<float>::min() || !std::isfinite(2.0f * eb) ||
-      !std::isfinite(0.5f / eb)) return false;
-  bound = eb;
-  return true;
-}
-
 inline std::shared_ptr<std::mutex> native_device_mutex(int device) {
   static std::mutex registry_mutex;
   static std::map<int, std::shared_ptr<std::mutex>> registry;

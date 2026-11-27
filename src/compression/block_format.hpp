@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <variant>
 
 #include "core/buffer_handle.hpp"
@@ -28,6 +29,16 @@ inline constexpr const char* kCodecPFPLRaw = "pfpl_raw";
 inline constexpr const char* kCodecPFPLXor = "pfpl_xor";
 inline constexpr const char* kCodecPcodec = "pcodec";
 inline constexpr const char* kCodecZero = "zero";
+inline constexpr const char* kCodecOrbitAlias = "orbit_alias";
+inline constexpr const char* kCodecLowRank = "block_lowrank";
+inline constexpr const char* kCodecPair = "pair_direction";
+inline constexpr const char* kCodecTemplate = "index_template";
+inline constexpr const char* kCodecReal = "real_projection";
+inline constexpr const char* kCodecRealScaled = "real_projection_scaled";
+
+inline bool is_real_projection_codec(std::string_view codec) {
+  return codec == kCodecReal || codec == kCodecRealScaled;
+}
 
 // 当前编码格式版本(载荷布局随版本演进;解码按块自身 format_version)。
 inline constexpr std::uint16_t kFormatVersion = 2;
@@ -42,7 +53,15 @@ struct InterleavedParams {
 };
 inline constexpr std::uint64_t kInterleavedParamsBytes = 8;
 
-using CodecParams = std::variant<RawParams, PlanarParams, ZeroParams, InterleavedParams>;
+struct OrbitAliasParams {
+  BlockId owner;
+  std::uint64_t parity;
+  std::uint32_t local_xor;
+  std::uint8_t phase;
+};
+inline constexpr std::size_t kOrbitAliasParamsBytes = 8+8+4+1;
+
+using CodecParams = std::variant<RawParams, PlanarParams, ZeroParams, InterleavedParams, OrbitAliasParams>;
 
 // 公共块描述:随块持久,解码仅凭块自身元数据,不依赖全局 Options。
 struct BlockMeta {

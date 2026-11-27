@@ -18,6 +18,7 @@
 #pragma once
 
 #include "backend/execution_context.hpp"
+#include "backend/pauli_orbit_plan.hpp"
 #include "communication/exchange.hpp"
 #include "compqsim/options.hpp"
 #include "planner/execution_plan.hpp"
@@ -36,6 +37,7 @@ namespace compqsim {
 StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState& state,
                          const Options& options, ExecutionContext& context,
                          communication::BlockExchange& exchange,
-                         const WindowScheduler& scheduler);
+                         const WindowScheduler& scheduler,
+                         const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr);
 
 }  // namespace compqsim

@@ -36,6 +36,7 @@ struct NativeBatchSlot {
   const hippfpl::BatchMemoryRequirements requirements;
   DeviceBuffer inputs, packets, decoded;
   std::array<std::size_t, PlanarCodec::kPcodecBatchBlocks> lengths{};
+  std::array<float, PlanarCodec::kPcodecBatchBlocks> packet_bounds{};
   std::array<const float*, PlanarCodec::kPcodecBatchBlocks> sources{};
   std::array<int, PlanarCodec::kPcodecBatchBlocks> decode_status{};
   const std::size_t capacity;

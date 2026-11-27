@@ -1,0 +1,539 @@
+#define HIPPFPL_LIBRARY_CODEC 2
+#include "../f32_abs_comp_gpu.hip"
+#include "backend.hpp"
+#include "batch_backend.hpp"
+
+namespace hippfpl::detail {
+void encode_xor(const float* input, int bytes, void* packet, int* stored,
+                  int* carry, int blocks, float bound) {
+  d_reset<<<1, 1>>>();
+  checked(hipGetLastError());
+  checked(hipMemset(carry, 0, ((bytes + CS - 1) / CS) * sizeof(int)));
+  d_encode<<<blocks, TPB>>>(reinterpret_cast<const byte*>(input), bytes,
+      static_cast<byte*>(packet), stored, carry, bound,
+      std::numeric_limits<float>::infinity());
+  checked(hipGetLastError());
+}
+}  // namespace hippfpl::detail
+
+namespace hippfpl::detail {
+namespace {
+
+static_assert(CS == batch_chunk_bytes);
+
+// Same inverse as d_iQABS_4, applied before the selected integer words are
+// transposed. The signed zigzag is written without an overflowing shift.
+inline __device__ float reconstruct_selected_word(int bin, float step) {
+  if (static_cast<unsigned>(bin) >= (1u << 23)) return __int_as_float(bin);
+  return ((bin >> 1) ^ -(bin & 1)) * step;
+}
+
+struct RicePair {
+  unsigned re, im;
+  bool valid;
+};
+
+struct RiceCoefficient { int re, im; };
+
+__device__ inline unsigned rice_partner_anchor(unsigned pair, unsigned bit) {
+  const auto low = (1u << bit) - 1;
+  return ((pair & ~low) << 1) | (pair & low);
+}
+
+__device__ inline bool rice_is_pair(RicePair a, RicePair b) {
+  return max(max(a.re, a.im), max(b.re, b.im)) < batch_escape;
+}
+
+__device__ inline RicePair rice_complex_word(const unsigned* labels, unsigned complex) {
+  return {labels[2 * complex], labels[2 * complex + 1], true};
+}
+
+__device__ inline unsigned rice_zigzag(int value) {
+  return (unsigned(value) << 1) ^ (value < 0 ? ~0u : 0u);
+}
+
+__device__ RicePair rice_pair_residual(RicePair a, RicePair b, RiceCoefficient model) {
+  if (!rice_is_pair(a, b)) return b;
+  const int ar = rice_signed(a.re), ai = rice_signed(a.im);
+  const int re = rice_signed(b.re) - rice_predict_round(model.re * ar - model.im * ai);
+  const int im = rice_signed(b.im) - rice_predict_round(model.re * ai + model.im * ar);
+  const auto rz = rice_zigzag(re), iz = rice_zigzag(im);
+  return {rz, iz, max(rz, iz) < batch_escape};
+}
+
+template <unsigned Width>
+__device__ long long rice_predict_sum(long long value) {
+  for (unsigned delta = Width / 2; delta; delta >>= 1)
+    value += __shfl_xor(value, delta, Width);
+  return value;
+}
+
+template <unsigned Width>
+__device__ RiceCoefficient rice_fit_pair(RicePair a, RicePair b, bool train, unsigned lane) {
+  long long norm = 0, re = 0, im = 0;
+  if (train && rice_is_pair(a, b)) {
+    const long long ar = rice_signed(a.re), ai = rice_signed(a.im);
+    const long long br = rice_signed(b.re), bi = rice_signed(b.im);
+    norm = ar * ar + ai * ai;
+    re = ar * br + ai * bi;
+    im = ar * bi - ai * br;
+  }
+  norm = rice_predict_sum<Width>(norm);
+  re = rice_predict_sum<Width>(re);
+  im = rice_predict_sum<Width>(im);
+  int cre = 0, cim = 0;
+  if (lane == 0 && norm > 0) {
+    const auto gain = 32.0 / double(norm);
+    cre = int(fmin(127., fmax(-127., rint(double(re) * gain))));
+    cim = int(fmin(127., fmax(-127., rint(double(im) * gain))));
+  }
+  return {__shfl(cre, 0, Width), __shfl(cim, 0, Width)};
+}
+
+// The block nomination reads only four groups of eight pairs per candidate
+// bit. Match the FP32 QABS expression before fitting; an escape is ineligible.
+__device__ unsigned rice_qabs_sample(float input, float inv_step, float step, float bound) {
+  const float scaled = input * inv_step;
+  // The model ignores escaped pairs. This check keeps cast-to-int in range.
+  if (!(fabsf(scaled) < float(1u << 22))) return batch_escape;
+  const int bin = int(roundf(scaled));
+  if (bin >= (1 << 22) || bin <= -(1 << 22) || fabsf(input - bin * step) > bound)
+    return batch_escape;
+  return rice_zigzag(bin);
+}
+
+template <class Bounds>
+__global__ void rice_nominate(const float* input, std::size_t stride, Bounds bounds, int* models) {
+  const unsigned lane = threadIdx.x & 31u;
+  const unsigned bit = threadIdx.x / 32;
+  const unsigned group = 16 + 64 * (lane / 8);
+  const unsigned pair = ((lane & 7u) * 13 + group) & 127u;
+  const auto anchor = rice_partner_anchor(pair, bit);
+  const auto partner = anchor | (1u << bit);
+  const auto* data = reinterpret_cast<const float*>(reinterpret_cast<const byte*>(input) +
+                     blockIdx.x * stride) + group * batch_rice_group;
+  const float bound = batch_packet_bound(bounds, blockIdx.x);
+  const float step = 2 * bound;
+  const float inverse = 0.5f / bound;
+  const RicePair a{rice_qabs_sample(data[2 * anchor], inverse, step, bound),
+                   rice_qabs_sample(data[2 * anchor + 1], inverse, step, bound), true};
+  const RicePair b{rice_qabs_sample(data[2 * partner], inverse, step, bound),
+                   rice_qabs_sample(data[2 * partner + 1], inverse, step, bound), true};
+  const auto model = rice_fit_pair<32>(a, b, !(lane & 1u), lane);
+  long long gain = 0;
+  if ((lane & 1u) && rice_is_pair(a, b)) {
+    const auto residual = rice_pair_residual(a, b, model);
+    gain = abs(rice_signed(b.re)) + abs(rice_signed(b.im)) -
+           abs(rice_signed(residual.re)) - abs(rice_signed(residual.im));
+  }
+  gain = rice_predict_sum<32>(gain);
+  __shared__ long long scores[8];
+  if (!lane) scores[bit] = gain;
+  __syncthreads();
+  if (!threadIdx.x) {
+    long long best = 0;
+    unsigned selected = batch_rice_no_prediction;
+    for (unsigned i = 0; i < 8; ++i) {
+      if (scores[i] > best) {
+        best = scores[i];
+        selected = i;
+      }
+    }
+    models[blockIdx.x] = selected;
+  }
+}
+
+__device__ bool rice_group_model(const unsigned* words, unsigned lane, unsigned bit, unsigned k,
+                                 RiceCoefficient& model) {
+  RicePair a{}, b{};
+  if (lane < 8) {
+    const auto anchor = rice_partner_anchor(7 + 17 * lane, bit);
+    a = rice_complex_word(words, anchor);
+    b = rice_complex_word(words, anchor | (1u << bit));
+  }
+  model = rice_fit_pair<64>(a, b, lane < 8, lane);
+  long long saved = 0;
+  if (lane < 8) {
+    const auto anchor = rice_partner_anchor(11 + 16 * lane, bit);
+    a = rice_complex_word(words, anchor);
+    b = rice_complex_word(words, anchor | (1u << bit));
+    const auto residual = rice_pair_residual(a, b, model);
+    if (rice_is_pair(a, b))
+      saved = int(b.re >> k) + int(b.im >> k) - int(residual.re >> k) - int(residual.im >> k);
+  }
+  return rice_predict_sum<64>(saved) * 16 > 24;
+}
+
+__device__ void rice_lane_words(const unsigned* words, unsigned lane, unsigned bit, RiceCoefficient model,
+                               unsigned (&values)[8], bool& valid) {
+  const unsigned first = 4 * lane;
+  valid = true;
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto index = first + i;
+    auto pair = rice_complex_word(words, index);
+    if (bit < batch_rice_no_prediction && (index & (1u << bit))) {
+      const auto anchor = rice_complex_word(words, index ^ (1u << bit));
+      pair = rice_pair_residual(anchor, pair, model);
+      valid &= pair.valid;
+    }
+    values[2 * i] = pair.re;
+    values[2 * i + 1] = pair.im;
+  }
+}
+
+struct RiceQuote { unsigned k, unary, bytes; };
+
+__device__ RiceQuote rice_quote_labels(const unsigned (&labels)[8], unsigned sum) {
+  const int center = sum ? 31 - __clz(sum) - 9 : 0;
+  RiceQuote best{0, 0, ~0u};
+  for (int delta = -1; delta <= 1; ++delta) {
+    const auto k = unsigned(max(0, min(22, center + delta)));
+    unsigned quotient = 0;
+    for (unsigned j = 0; j < 8; ++j) quotient += labels[j] >> k;
+    quotient = rice_wave_sum(quotient);
+    const auto unary = (batch_rice_group + quotient + 7) / 8;
+    const auto bytes = batch_rice_group * k / 8 + unary;
+    if (bytes <= best.bytes) best = {k, unary, bytes};
+  }
+  return best;
+}
+
+struct RicePlan {
+  unsigned k, escapes, unary, wire_offset, scratch_offset;
+  unsigned model_bit;
+  RiceCoefficient model;
+};
+
+// BIT emits one byte for each plane of eight QABS labels. Its byte is
+// nonzero exactly when the corresponding bit in the octet OR is set. Form
+// the stock primary RZE bitmap directly without materializing BIT output.
+__device__ int stock_chunk_quote(const unsigned* labels, byte* bitmap, unsigned* wave_totals) {
+  const unsigned lane = threadIdx.x;
+  const unsigned wave = lane / 64, sublane = lane % 64;
+  // BIT writes its four octet bytes in reversed order per 32-label tile.
+  const auto* octet = labels + 8 * (lane ^ 3u);
+  unsigned mask = 0;
+  for (unsigned i = 0; i < 8; ++i) mask |= octet[i];
+  unsigned active = mask;
+  for (unsigned delta = 32; delta; delta >>= 1) active |= __shfl_xor(active, delta, 64);
+  const int high = active ? 31 - __clz(active) : -1;
+  auto* primary = reinterpret_cast<unsigned long long*>(bitmap);
+  for (int bit = 31; bit >= 0; --bit) {
+    const auto flags = bit <= high ? __ballot((mask >> bit) & 1u) : 0ull;
+    if (sublane == 0) primary[(31 - bit) * (TPB / 64) + wave] = flags;
+  }
+  unsigned bytes = __popc(mask);
+  __syncthreads();
+  unsigned length = CS / 8;
+  for (int level = 0; level < 3; ++level) {
+    if (lane < length / 8) {
+      const auto* source = bitmap + 8 * lane;
+      auto old = lane ? source[-1] : 0;
+      unsigned flags = 0;
+      for (unsigned j = 0; j < 8; ++j) {
+        const auto next = source[j];
+        flags |= unsigned(next != old) << j;
+        old = next;
+      }
+      bitmap[length + lane] = flags;
+      bytes += __popc(flags);
+    }
+    __syncthreads();
+    bitmap += length;
+    length /= 8;
+  }
+  const auto subtotal = rice_wave_sum(bytes);
+  if ((lane & 63u) == 0) wave_totals[lane / 64] = subtotal;
+  __syncthreads();
+  if (lane == 0) {
+    unsigned total = 0;
+    for (int i = 0; i < TPB / 64; ++i) total += wave_totals[i];
+    wave_totals[0] = total ? min(unsigned(CS), total + 6) : 2;
+  }
+  __syncthreads();
+  return wave_totals[0];
+}
+
+template <bool Predict>
+__device__ unsigned rice_chunk_quote(const unsigned* words, RicePlan* plans, unsigned* total,
+                                     unsigned bit, bool* predicted) {
+  const unsigned group = threadIdx.x / 64;
+  const unsigned lane = threadIdx.x & 63u;
+  const auto* data = words + group * batch_rice_group + 8 * lane;
+  unsigned labels[8];
+  unsigned sum = 0, escapes = 0;
+  for (unsigned j = 0; j < 8; ++j) {
+    const auto word = data[j];
+    const bool escaped = word >= batch_escape;
+    labels[j] = escaped ? 0 : word;
+    sum += labels[j];
+    escapes += escaped;
+  }
+  sum = rice_wave_sum(sum);
+  escapes = rice_wave_sum(escapes);
+  // The integer mean brackets the exact optimum in three adjacent k.
+  auto best = rice_quote_labels(labels, sum);
+  unsigned picked = batch_rice_no_prediction;
+  RiceCoefficient model{};
+  if constexpr (Predict) {
+    const auto* group_words = words + group * batch_rice_group;
+    if (bit < batch_rice_no_prediction && rice_group_model(group_words, lane, bit, best.k, model)) {
+      unsigned residual[8], residual_sum = 0;
+      bool valid;
+      rice_lane_words(group_words, lane, bit, model, residual, valid);
+      if (!__ballot(!valid)) {
+        for (auto& word : residual) {
+          if (word >= batch_escape) word = 0;
+          residual_sum += word;
+        }
+        const auto quote = rice_quote_labels(residual, rice_wave_sum(residual_sum));
+        if (quote.bytes + 3 < best.bytes && rice_predict_range_safe(quote.k, quote.unary, model.re, model.im)) {
+          best = quote;
+          picked = bit;
+        }
+      }
+    }
+  }
+  if (lane == 0) plans[group] = {best.k, escapes, best.unary, 0, 0, picked, model};
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    unsigned pos = batch_rice_directory, scratch_pos = 0;
+    if constexpr (Predict) *predicted = false;
+    for (int g = 0; g < batch_rice_groups; ++g) {
+      auto& p = plans[g];
+      p.wire_offset = pos;
+      p.scratch_offset = scratch_pos;
+      if constexpr (Predict) {
+        if (p.model_bit < batch_rice_no_prediction) {
+          pos += 3;
+          *predicted = true;
+        }
+      }
+      pos += 1 + (p.escapes ? 2 + 6 * p.escapes : 0) + batch_rice_group * p.k / 8 + p.unary;
+      scratch_pos += batch_rice_group * p.k / 32 + (p.unary + 3) / 4;
+    }
+    *total = pos;
+  }
+  __syncthreads();
+  return *total;
+}
+
+template <bool Predict>
+__device__ void rice_emit(const unsigned* words, const RicePlan* plans, unsigned* scratch, byte* packet) {
+  const unsigned group = threadIdx.x / 64;
+  const unsigned lane = threadIdx.x & 63u;
+  const auto p = plans[group];
+  const auto* data = words + group * batch_rice_group + 8 * lane;
+  auto* packed = scratch + p.scratch_offset;
+  auto* unary = packed + batch_rice_group * p.k / 32;
+  const unsigned words_used = batch_rice_group * p.k / 32 + (p.unary + 3) / 4;
+  for (unsigned j = lane; j < words_used; j += 64) packed[j] = 0;
+  unsigned values[8];
+  bool predicted = false;
+  if constexpr (Predict) predicted = p.model_bit < batch_rice_no_prediction;
+  if (predicted) {
+    bool valid;
+    rice_lane_words(words + group * batch_rice_group, lane, p.model_bit, p.model, values, valid);
+  } else {
+    for (unsigned j = 0; j < 8; ++j) values[j] = data[j];
+  }
+  unsigned bits = 0, escapes = 0;
+  for (unsigned j = 0; j < 8; ++j) {
+    const bool escaped = values[j] >= batch_escape;
+    bits += 1 + (escaped ? 0 : (values[j] >> p.k));
+    escapes += escaped;
+  }
+  auto bit = rice_wave_prefix(bits, lane) - bits;
+  auto escape = rice_wave_prefix(escapes, lane) - escapes;
+  auto* group_wire = packet + p.wire_offset;
+  auto* metadata = group_wire + 1 + (predicted ? 3 : 0);
+  auto* remainder = metadata + (p.escapes ? 2 : 0);
+  auto* escapes_wire = remainder + batch_rice_group * p.k / 8 + p.unary;
+  if (lane == 0) {
+    rice_put16(packet + 2 * group, p.wire_offset);
+    group_wire[0] = p.k | (p.escapes ? 0x80u : 0) | (predicted ? batch_rice_predict : 0);
+    if (predicted) {
+      group_wire[1] = p.model_bit;
+      group_wire[2] = static_cast<unsigned char>(p.model.re);
+      group_wire[3] = static_cast<unsigned char>(p.model.im);
+    }
+    if (p.escapes) rice_put16(metadata, p.escapes);
+  }
+  __syncthreads();
+  for (unsigned j = 0; j < 8; ++j) {
+    const auto symbol = 8 * lane + j;
+    auto value = values[j];
+    if (value >= batch_escape) {
+      rice_put16(escapes_wire + 6 * escape, symbol);
+      rice_put32(escapes_wire + 6 * escape + 2, value);
+      ++escape;
+      value = 0;
+    }
+    bit += value >> p.k;
+    atomicOr(unary + bit / 32, 1u << (bit % 32));
+    ++bit;
+    if (p.k && value) {
+      value &= (1u << p.k) - 1;
+      const auto start = symbol * p.k;
+      atomicOr(packed + start / 32, value << (start % 32));
+      if (start % 32 + p.k > 32) atomicOr(packed + start / 32 + 1, value >> (32 - start % 32));
+    }
+  }
+  __syncthreads();
+  const auto* body = reinterpret_cast<const byte*>(packed);
+  for (unsigned j = lane; j < batch_rice_group * p.k / 8 + p.unary; j += 64) remainder[j] = body[j];
+}
+
+template <bool Xor, bool Preview, bool Rice, bool Predict, class Bounds>
+__global__ __launch_bounds__(TPB) void encode_chunks(
+    const float* input, unsigned char* scratch, unsigned char* packets, int bytes,
+    std::size_t input_stride, std::size_t packet_stride, Bounds bounds, float* preview, int* stock_chunks, const int* predictor_models) {
+  __shared__ long long work[3 * (CS / sizeof(long long))];
+  auto* in = reinterpret_cast<byte*>(work);
+  auto* out = in + CS;
+  auto* temp = out + CS;
+  const int chunk = blockIdx.x;
+  const std::size_t packet = blockIdx.y;
+  const int base = chunk * CS;
+  const int raw_size = min(CS, bytes - base);
+  const auto* source = reinterpret_cast<const byte*>(input) + packet * input_stride + base;
+  const auto* source_words = reinterpret_cast<const unsigned long long*>(source);
+  auto* words = reinterpret_cast<unsigned long long*>(out);
+  for (int i = threadIdx.x; i < raw_size / 8; i += TPB) words[i] = source_words[i];
+  const int tail = raw_size & 7;
+  if (int(threadIdx.x) < tail)
+    out[raw_size - tail + threadIdx.x] = source[raw_size - tail + threadIdx.x];
+  __syncthreads();
+
+  int stored = raw_size;
+  byte* swap = in; in = out; out = swap;
+  const auto bound = batch_packet_bound(bounds, packet);
+  d_QABS_4(stored, in, out, bound, INFINITY);
+  __syncthreads();
+  float* preview_chunk = nullptr;
+  if constexpr (Preview) {
+    preview_chunk = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(preview) +
+                                             packet * input_stride + base);
+    const auto* selected = reinterpret_cast<const int*>(out);
+    const float step = 2 * bound;
+    for (int i = threadIdx.x; i < raw_size / int(sizeof(float)); i += TPB)
+      preview_chunk[i] = reconstruct_selected_word(selected[i], step);
+    __syncthreads();
+  }
+  if constexpr (Xor) {
+    swap = in; in = out; out = swap;
+    d_XOR_4(stored, in, out, temp);
+    __syncthreads();
+  }
+  bool force_raw = false;
+  if constexpr (Rice) {
+    if (raw_size == CS) {
+      __shared__ unsigned wave_totals[TPB / 64];
+      const auto* labels = reinterpret_cast<const unsigned*>(out);
+      const auto stock = stock_chunk_quote(labels, temp, wave_totals);
+      force_raw = stock == CS;
+      // Raw chunks retain the original FP32 bits. The lower threshold is
+      // the smallest possible wire extent of eight 512-label Rice groups.
+      if (!force_raw && stock > batch_rice_min) {
+        __shared__ RicePlan plans[batch_rice_groups];
+        __shared__ unsigned rice_bytes;
+        __shared__ bool predicted;
+        const auto bit = Predict ? unsigned(predictor_models[packet]) : batch_rice_no_prediction;
+        const auto rice = rice_chunk_quote<Predict>(labels, plans, &rice_bytes, bit, &predicted);
+        if (rice < unsigned(stock)) {
+          // QABS labels occupy the first slab; the other two slabs can now
+          // hold Rice scratch. No BIT transform or RZE packing is necessary.
+          auto* destination = scratch + packet * input_stride + base;
+          rice_emit<Predict>(labels, plans, reinterpret_cast<unsigned*>(in), destination);
+          if (!threadIdx.x) {
+            stock_chunks[packet * gridDim.x + chunk] = stock | (Predict && predicted ? 0x8000 : 0);
+            reinterpret_cast<unsigned short*>(packets + packet * packet_stride + 16)[chunk] =
+                rice | batch_rice_bit;
+          }
+          return;
+        }
+      }
+    }
+  }
+  bool compressed = false;
+  if (!force_raw) {
+    swap = in; in = out; out = swap;
+    d_BIT_4(stored, in, out, temp);
+    __syncthreads();
+    swap = in; in = out; out = swap;
+    compressed = d_RZE_1(stored, in, out, temp) && stored < raw_size;
+    __syncthreads();
+  }
+
+  const auto* staged = compressed ? out : source;
+  if (!compressed) stored = raw_size;
+  auto* destination = scratch + packet * input_stride + base;
+  const auto* staged_words = reinterpret_cast<const unsigned long long*>(staged);
+  auto* destination_words = reinterpret_cast<unsigned long long*>(destination);
+  for (int i = threadIdx.x; i < stored / 8; i += TPB)
+    destination_words[i] = staged_words[i];
+  const int stored_tail = stored & 7;
+  if (int(threadIdx.x) < stored_tail)
+    destination[stored - stored_tail + threadIdx.x] = staged[stored - stored_tail + threadIdx.x];
+  if constexpr (Preview) {
+    // The raw directory entry makes normal decompression copy the input.
+    if (!compressed) {
+      auto* preview_words = reinterpret_cast<unsigned long long*>(preview_chunk);
+      for (int i = threadIdx.x; i < raw_size / 8; i += TPB) preview_words[i] = source_words[i];
+      if (int(threadIdx.x) < tail)
+        reinterpret_cast<unsigned char*>(preview_chunk)[raw_size - tail + threadIdx.x] =
+            source[raw_size - tail + threadIdx.x];
+    }
+  }
+  if (!threadIdx.x) {
+    if constexpr (Rice) stock_chunks[packet * gridDim.x + chunk] = stored;
+    reinterpret_cast<unsigned short*>(packets + packet * packet_stride + 16)[chunk] = stored;
+  }
+  return;
+}
+
+template <class Bounds>
+void launch_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
+                         unsigned char* packets, int bytes, int chunks,
+                         std::size_t input_stride, std::size_t packet_stride,
+                         unsigned count, const Bounds& bounds, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
+  const dim3 grid(chunks, count);
+  if (stock_chunks && predictor_models && bytes == int(batch_max_values * sizeof(float))) {
+    rice_nominate<Bounds><<<count, 256, 0, stream>>>(input, input_stride, bounds, predictor_models);
+    checked(hipGetLastError());
+    encode_chunks<false, true, true, true, Bounds><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, predictor_models);
+  } else if (stock_chunks)
+    encode_chunks<false, true, true, false, Bounds><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, nullptr);
+  else if (preview)
+    encode_chunks<false, true, false, false, Bounds><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, nullptr, nullptr);
+  else if (use_xor)
+    encode_chunks<true, false, false, false, Bounds><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr);
+  else
+    encode_chunks<false, false, false, false, Bounds><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr);
+  checked(hipGetLastError());
+}
+
+}  // namespace
+
+void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
+                         unsigned char* packets, int bytes, int chunks,
+                         std::size_t input_stride, std::size_t packet_stride,
+                         unsigned count, float eb, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
+  launch_batch_chunks(use_xor, input, scratch, packets, bytes, chunks,
+                      input_stride, packet_stride, count, eb, stream, preview, stock_chunks, predictor_models);
+}
+
+void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
+                         unsigned char* packets, int bytes, int chunks,
+                         std::size_t input_stride, std::size_t packet_stride,
+                         unsigned count, const BatchPacketBounds& bounds, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
+  launch_batch_chunks(use_xor, input, scratch, packets, bytes, chunks,
+                      input_stride, packet_stride, count, bounds, stream, preview, stock_chunks, predictor_models);
+}
+
+}  // namespace hippfpl::detail

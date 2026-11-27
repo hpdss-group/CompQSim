@@ -165,9 +165,11 @@ if(COMPQSIM_BUILD_HIP)
     src/backend/hip/executor.hip
     src/backend/hip/hip_backend.hip
     src/backend/hip/hip_smoke.hip
-    src/backend/hip/planar_codec.hip)
+    src/backend/hip/planar_codec.hip
+    src/backend/hip/native_pair_codec.hip)
 
   add_library(compqsim_hip ${COMPQSIM_HIP_SOURCES})
+  target_include_directories(compqsim_hip PRIVATE "${COMPQSIM_HIPPFPL_SOURCE_DIR}/src")
   target_link_libraries(compqsim_hip
     PUBLIC compqsim::compqsim compqsim_hip_runtime
     PRIVATE compqsim_build_config)

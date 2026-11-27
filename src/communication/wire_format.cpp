@@ -83,6 +83,8 @@ constexpr std::uint8_t kCodecRawCode = 0;
 
 void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
   compression::validate_block_meta(block.meta);
+  if (block.meta.codec == compression::kCodecOrbitAlias)
+    throw_wire("orbit aliases are local to a single-rank compressed state");
   put_u64(out, block.id);
   out.push_back(static_cast<std::byte>(codec_to_code(block.meta.codec)));
   put_u16(out, block.meta.format_version);
@@ -120,6 +122,12 @@ std::uint8_t codec_to_code(const std::string& codec) {
   if (codec == compression::kCodecPFPLXor) return 4;
   if (codec == compression::kCodecPcodec) return 5;
   if (codec == compression::kCodecZero) return 6;
+  if (codec == compression::kCodecLowRank) return 13;
+  if (codec == compression::kCodecPair) return 9;
+  if (codec == compression::kCodecTemplate) return 10;
+  if (codec == compression::kCodecOrbitAlias) return 12;
+  if (codec == compression::kCodecReal) return 11;
+  if (codec == compression::kCodecRealScaled) return 14;
   throw_wire("unknown codec \"" + codec + "\" has no registry code");
 }
 
@@ -131,13 +139,23 @@ std::string codec_from_code(std::uint8_t code) {
     case 4: return compression::kCodecPFPLXor;
     case 5: return compression::kCodecPcodec;
     case 6: return compression::kCodecZero;
+    case 13: return compression::kCodecLowRank;
+    case 9: return compression::kCodecPair;
+    case 10: return compression::kCodecTemplate;
+    case 12: return compression::kCodecOrbitAlias;
+    case 11: return compression::kCodecReal;
+    case 14: return compression::kCodecRealScaled;
     default:
       throw_wire("unknown codec code " + std::to_string(static_cast<int>(code)));
   }
 }
 
 std::size_t envelope_header_size(const compression::BlockMeta& meta) {
-  if (meta.codec == compression::kCodecRaw || meta.codec == compression::kCodecZero) {
+  if (meta.codec == compression::kCodecOrbitAlias)
+    return kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
+  if (meta.codec == compression::kCodecLowRank) return kEnvelopePrefixSize;
+  if (meta.codec == compression::kCodecRaw || meta.codec == compression::kCodecZero ||
+      meta.codec == compression::kCodecTemplate) {
     return kEnvelopePrefixSize;
   }
   if (meta.layout == compression::PayloadLayout::kPlanar && compression::is_lossy_codec(meta.codec)) {
@@ -226,6 +244,8 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     block.id = r.u64();
     const std::uint8_t codec_code = r.u8();
     block.meta.codec = codec_from_code(codec_code);
+    if (block.meta.codec == compression::kCodecOrbitAlias)
+      throw_wire("orbit alias is unsupported in message input");
     block.meta.format_version = r.u16();
     if (block.meta.format_version != compression::kFormatVersion) {
       throw_wire("unsupported block format version " +
@@ -235,7 +255,9 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     block.meta.payload_len = r.u32();
     block.meta.scalar_type = static_cast<compression::ScalarType>(r.u8());
     block.meta.layout = static_cast<compression::PayloadLayout>(r.u8());
-    if (block.meta.codec == compression::kCodecRaw) {
+    if (block.meta.codec == compression::kCodecLowRank) {
+      block.meta.params = compression::RawParams{};
+    } else if (block.meta.codec == compression::kCodecRaw || block.meta.codec == compression::kCodecTemplate) {
       block.meta.params = compression::RawParams{};
     } else if (block.meta.codec == compression::kCodecZero) {
       block.meta.params = compression::ZeroParams{};

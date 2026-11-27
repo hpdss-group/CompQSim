@@ -1,0 +1,19 @@
+#pragma once
+
+#include <cmath>
+#include <limits>
+
+namespace compqsim::backend::hip {
+
+inline bool normalize_bound(double requested, float& bound) {
+  if (!(requested > 0.0) || !std::isfinite(requested) ||
+      requested > double(std::numeric_limits<float>::max())) return false;
+  float eb = static_cast<float>(requested);
+  if (double(eb) > requested) eb = std::nextafter(eb, 0.0f);
+  if (eb < std::numeric_limits<float>::min() || !std::isfinite(2.0f * eb) ||
+      !std::isfinite(0.5f / eb)) return false;
+  bound = eb;
+  return true;
+}
+
+}

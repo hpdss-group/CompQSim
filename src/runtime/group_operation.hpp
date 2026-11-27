@@ -25,6 +25,8 @@
 
 namespace compqsim {
 
+class CompressedState;
+
 class GroupOperation {
  public:
   // 绑定输入并提交上传/解码(流序,不等待);inputs 按组内槽位序
@@ -34,7 +36,8 @@ class GroupOperation {
                  const Options& options, ExecutionContext& context,
                  std::vector<const compression::CompressedBlock*> inputs,
                  std::vector<bool> device_outputs,
-                 float input_reconstruction_gain = 1.0f, unsigned workspace_bank = 0);
+                 float input_reconstruction_gain = 1.0f, unsigned workspace_bank = 0,
+                 const CompressedState* source = nullptr);
   ~GroupOperation();
   GroupOperation(GroupOperation&& other) noexcept;
   GroupOperation& operator=(GroupOperation&& other) noexcept;
@@ -61,7 +64,8 @@ class GroupOperation {
     kMoved,        // 被移动
   };
 
-  void submit_inputs(const std::vector<const compression::CompressedBlock*>& inputs);
+  void submit_inputs(const std::vector<const compression::CompressedBlock*>& inputs,
+                     const CompressedState* source);
   void submit_gates();
   bool advance_pipeline(GroupOperation* successor);
 

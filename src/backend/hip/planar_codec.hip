@@ -1807,12 +1807,7 @@ struct RateEncodeOptions {
       // pitch, using the ordinary rate estimate as a heuristic only.
       return screen_live_quote({half, 0., safe});
     }
-    static const bool simple_grid = enabled("COMPQSIM_PFPL_BUDGET_SIMPLE_GRID");
-    static const bool nearest_only = enabled("COMPQSIM_PFPL_BUDGET_SIMPLE_NEAREST");
-    // Rate comparisons that are already sampling for a Real or template
-    // packet retain their existing screened budget quote in this experiment.
-    const bool single_probe = budget_only && !live_quote_screen_limit && (simple_grid || nearest_only);
-    read(seed, single_probe && nearest_only ? 0. : price);
+    read(seed, price);
     const auto near = estimate(false), shaped = estimate(true);
     if (budget_only && early_live_quote_mode && live_quote_screen_limit && !fit_power &&
         near.loss+2.L*near.radius>=target && shaped.loss+2.L*shaped.radius>=target) {
@@ -1839,24 +1834,8 @@ struct RateEncodeOptions {
           !normalize_bound(double(seed * std::sqrt(target / upper)), candidate)) candidate = seed;
       return screen_live_quote({candidate, 0., safe});
     };
-    const auto simple_nearest_plan = [&]() -> RateNomination {
-      ++budget_counters.simple_nearest;
-      const auto upper = near.loss + 2.L * near.radius;
-      float candidate = seed;
-      if (!std::isfinite(upper)) {
-        candidate = safe;
-      } else if (upper > target) {
-        if (!normalize_bound(double(seed * std::sqrt(target / upper)), candidate)) candidate = safe;
-        // An available worst-cell grid bounds direction without assuming
-        // the sampled error follows the local quadratic response.
-        candidate = std::max(candidate, safe);
-      }
-      budget_counters.simple_tightened += candidate > 0.f && candidate < seed;
-      return {candidate, 0., safe};
-    };
-    if (single_probe && nearest_only) return simple_nearest_plan();
     if (shaped.bytes >= near.bytes)
-      return single_probe ? simple_nearest_plan() : nearest_plan();
+      return nearest_plan();
     // Only spend another quote on benefits larger than the observed
     // within-block variation of the paired byte difference.
     long double delta_variance = 0.;
@@ -1871,15 +1850,7 @@ struct RateEncodeOptions {
       delta_variance += (4.L / 3.L) * std::max(0.L, squares - sum * sum / 4.L);
     }
     if (near.bytes - shaped.bytes <= 2.L * std::sqrt(delta_variance))
-      return single_probe ? simple_nearest_plan() : nearest_plan();
-    if (single_probe) {
-      // Keep a shape packet at the measured pitch only when the sampled
-      // byte advantage and angle allowance both have a margin. The actual
-      // packet still passes the same direction and norm certificates.
-      if (!(shaped.loss + 2.L * shaped.radius <= target)) return simple_nearest_plan();
-      ++budget_counters.simple_shaped;
-      return {seed, price, safe};
-    }
+      return nearest_plan();
     const auto fit = [&](Estimate prior, float anchor, float& result) {
       const auto predicted = prior.loss + 2.L * prior.radius;
       return predicted > 0. && normalize_bound(double(anchor * std::sqrt(target / predicted)), result);
@@ -2172,8 +2143,6 @@ struct RateEncodeOptions {
     std::size_t rejected = 0, consumed = 0, preserved = 0;
     double nomination_ms = 0.;
     std::size_t early_handoffs = 0, redundant_handoffs = 0;
-    std::size_t simple_nearest = 0, simple_shaped = 0, simple_tightened = 0;
-    std::size_t skipped_safe_retries = 0;
     std::size_t shifted_moments = 0;
 
     std::size_t shadow_retry=0,shadow_repair_checked=0,shadow_repair_changed=0,shadow_repair_accepted=0;
@@ -2398,14 +2367,6 @@ struct RateEncodeOptions {
     if (attempt(plan.half, plan.price, plan.price > 0. ? budget_counters.shaped : budget_counters.nearest))
       return planes;
     if (plan.safe > 0.f && (plan.price > 0. || plan.safe < plan.half)) {
-      static const bool exact_fallback = [] {
-        const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_SIMPLE_EXACT_FALLBACK");
-        return value && std::string_view(value) == "1";
-      }();
-      if (exact_fallback && !live_quote_screen_limit) {
-        ++budget_counters.skipped_safe_retries;
-        return exact();
-      }
       if (attempt(plan.safe, 0., budget_counters.safe)) return planes;
     }
     return certified_fallback();
@@ -2719,10 +2680,6 @@ void PlanarCodec::report_block_abs_trial() noexcept {
   if (impl_->budget_density_reused)
     std::fprintf(stderr,"PFPL_BUDGET_DENSITY_REUSE avoided_scans=%zu\n",impl_->budget_density_reused);
   impl_->budget_density_reused = 0;
-  if (budget.simple_nearest || budget.simple_shaped || budget.skipped_safe_retries)
-    std::fprintf(stderr, "PFPL_BUDGET_SIMPLE_GRID nearest=%zu shaped=%zu tightened=%zu skipped_safe=%zu\n",
-                 budget.simple_nearest, budget.simple_shaped, budget.simple_tightened,
-                 budget.skipped_safe_retries);
   if (impl_->fused_check_windows)
     std::fprintf(stderr, "PFPL_BUDGET_FUSED_CHECKS windows=%zu packets=%zu\n",
                  impl_->fused_check_windows, impl_->fused_check_packets);

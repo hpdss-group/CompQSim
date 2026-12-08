@@ -122,11 +122,11 @@ class Trial {
     namespace uw = compression::unified_window;
     uw::Moments total;
     if (credit) for (std::size_t i=first; i<quality.size(); ++i) total.add(quality[i].moments);
-    const auto guarded_group_ok=[&](const uw::Moments& final) {
-      return uw::guarded_proposal_accepts(final,direction,norm_slope,lo,hi,incoming_guarded_credit);
+    const auto guarded_group_ok=[&](const uw::Moments& final,uw::GuardedCreditUpdate& update) {
+      return uw::guarded_proposal_accepts(final,direction,norm_slope,lo,hi,incoming_guarded_credit,&update);
     };
-    const auto settle_guarded_group=[&](const uw::Moments& final) {
-      *credit=uw::guarded_add(incoming_guarded_credit,uw::guarded_proposal_credit(final,direction,norm_slope,hi));
+    const auto settle_guarded_group=[&](const uw::Moments& final,const uw::GuardedCreditUpdate& update) {
+      *credit=update.balance;
       total=final;
     };
     const auto install = [&](unsigned i, unsigned owner, bool zero, const compression::BlockQuality& selected) {
@@ -134,12 +134,13 @@ class Trial {
         uw::Moments final;
         for (unsigned j=0; j<outputs.size(); ++j)
           final.add(j==i ? selected.moments : quality[first+j].moments);
-        if (!guarded_group_ok(final)) {
+        uw::GuardedCreditUpdate update;
+        if (!guarded_group_ok(final,update)) {
           ++*rejected;
           return false;
         }
         if (!replace(outputs[i],owner,zero)) return false;
-        settle_guarded_group(final);
+        settle_guarded_group(final,update);
         return true;
       }
       auto next=total;
@@ -208,7 +209,8 @@ class Trial {
       const auto incoming=*credit-original_group_credit;
       const bool slots=uw::uses_earned_credit();
       const auto budget=direction*aggregate.n+(slots ? std::max(0.L,incoming) : 0.L);
-      if (guarded ? !guarded_group_ok(aggregate) :
+      uw::GuardedCreditUpdate update;
+      if (guarded ? !guarded_group_ok(aggregate,update) :
           (!uw::accepts(aggregate,direction,lo,hi,budget,norm_slope) || (slots && *credit+delta<0.))) {
         ++batch_alias_missed_;
         return false;
@@ -218,7 +220,7 @@ class Trial {
           throw std::logic_error("alias packet size disagreed with certified group quote");
         quality[first+entry.output]=proposed[entry.output];
       }
-      if (guarded) settle_guarded_group(aggregate);
+      if (guarded) settle_guarded_group(aggregate,update);
       else {
         *credit+=delta;
         total=aggregate;

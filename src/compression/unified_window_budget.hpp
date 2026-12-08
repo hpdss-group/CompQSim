@@ -147,11 +147,21 @@ inline long double guarded_proposal_credit(const Moments& m,long double directio
   return (m.error==0.L && allowance<=0.L) ? 0.L : down(allowance-moment_upper(m.error));
 }
 
+struct GuardedCreditUpdate {
+  long double earned=0.L;
+  long double balance=0.L;
+};
+
 inline bool guarded_proposal_accepts(const Moments& m,long double direction,long double slope,
-                                     long double lo,long double hi,long double incoming) {
-  if (!stage_gain_requested()) return guarded_accepts(m,direction,slope,lo,hi,incoming);
-  return std::isfinite(incoming) && incoming>=0.L &&
-      guarded_add(incoming,guarded_proposal_credit(m,direction,slope,hi))>=0.L;
+                                     long double lo,long double hi,long double incoming,
+                                     GuardedCreditUpdate* update=nullptr) {
+  if (!std::isfinite(incoming) || incoming<0.L ||
+      (!stage_gain_requested() && !guarded_norm(m,lo,hi))) return false;
+  const auto earned=guarded_proposal_credit(m,direction,slope,hi);
+  const auto balance=guarded_add(incoming,earned);
+  if (!(balance>=0.L)) return false;
+  if (update) *update={earned,balance};
+  return true;
 }
 
 // Taylor remainders for |x|<=1/2. exp tail after degree four is at

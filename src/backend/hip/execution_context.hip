@@ -2164,12 +2164,13 @@ class HipExecutionContext : public ExecutionContext {
         block_amplitudes_ * count / abs_rate_amplitudes_ : 0.L;
   }
 
-  bool unified_accepts(compression::unified_window::Moments moments, std::size_t count) const {
+  bool unified_accepts(compression::unified_window::Moments moments, std::size_t count,
+                       compression::unified_window::GuardedCreditUpdate* update=nullptr) const {
     namespace uw = compression::unified_window;
     const auto direction=unified_charge_direction();
     if (uw::guarded_requested())
       return uw::guarded_proposal_accepts(moments,direction,unified_affine_slope_,
-          pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],unified_available_credit());
+          pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],unified_available_credit(),update);
     return uw::accepts(moments, direction, pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2],
                        uw::allowance(direction, moments.n, unified_slot_energy(count), unified_available_credit()),
                        unified_affine_slope_);
@@ -2188,16 +2189,16 @@ class HipExecutionContext : public ExecutionContext {
     uw::Moments moments;
     for (std::size_t i=trial_quality_.size()-count; i<trial_quality_.size(); ++i)
       moments.add(trial_quality_[i].moments);
-    if (!unified_accepts(moments,count))
+    uw::GuardedCreditUpdate update;
+    if (!unified_accepts(moments,count,&update))
       throw std::logic_error("unified window writeback exceeded its allowance");
-    const auto direction=unified_charge_direction();
     if (uw::guarded_requested()) {
-      const auto earned=uw::guarded_proposal_credit(moments,direction,unified_affine_slope_,pfpl_zero_guard_offer_[2]);
-      unified_credit_=uw::guarded_add(unified_credit_,earned);
+      // Admission may use a smaller available credit to reserve for an orbit mate.
+      unified_credit_=uw::guarded_add(unified_credit_,update.earned);
       if (unified_orbit_owner_)
-        unified_orbit_owner_credit_=uw::guarded_add(unified_orbit_owner_credit_,earned);
+        unified_orbit_owner_credit_=uw::guarded_add(unified_orbit_owner_credit_,update.earned);
     } else {
-      const auto earned=uw::credit(direction,moments,unified_affine_slope_);
+      const auto earned=uw::credit(unified_charge_direction(),moments,unified_affine_slope_);
       unified_credit_+=earned;
       if (unified_orbit_owner_) unified_orbit_owner_credit_+=earned;
     }

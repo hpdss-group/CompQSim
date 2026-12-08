@@ -953,9 +953,8 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
 
 template <bool Stable = false>
 compression::StageQuality reduce_quality(const std::vector<compression::BlockQuality>& blocks, std::uint64_t expected_blocks) {
-  // Keep the frozen collective extent and moment order; the last two slots
-  // are zero after retiring dither participation statistics.
-  double sums[9]{};
+  // Five quality moments, followed by nonfinite and total block counts.
+  std::array<double, 7> sums{};
   compression::CompensatedSum local_moments[5];
   sums[6] = double(blocks.size());
   for (const auto& b : blocks) {
@@ -977,7 +976,7 @@ compression::StageQuality reduce_quality(const std::vector<compression::BlockQua
   if constexpr (Stable) {
     for (std::size_t i = 0; i < 5; ++i) sums[i] = local_moments[i].value();
   }
-  communication::allreduce_sum_f64_span(sums, 9);
+  communication::allreduce_sum_f64_span(sums.data(), sums.size());
   if (sums[6] != double(expected_blocks)) throw_protocol("incomplete stage quality summaries");
   const std::complex<double> projection = sums[0] > 0
       ? std::complex<double>(sums[2], sums[3]) / sums[0] : std::complex<double>{};

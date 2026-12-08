@@ -250,17 +250,17 @@ RealBudgetRoute choose_real_budget_route(const hippfpl::detail::RealRouteInput* 
   return RealBudgetRoute::kCompare;
 }
 
-enum class TemplateSubtypeMode { kMain, kConstantOff, kSparseOff, kPhaseOff, kLossyZeroOff, kTemplateUseOff };
+enum class TemplateSubtypeMode { kMain, kConstantOff, kSparseOff, kPhaseOff, kTemplateUseOff };
 
 TemplateSubtypeMode template_subtype_mode() {
   const auto* value=std::getenv("COMPQSIM_TEMPLATE_SUBTYPE_ABLATION");
   if (!value) return TemplateSubtypeMode::kMain;
   std::fprintf(stderr, "COMPQSIM_TEMPLATE_SUBTYPE_ABLATION mode=%s\n",value);
-  if (std::strcmp(value, "main")==0) return TemplateSubtypeMode::kMain;
+  if (std::strcmp(value, "main")==0 || std::strcmp(value, "lossy-zero-off")==0)
+    return TemplateSubtypeMode::kMain;
   if (std::strcmp(value, "constant-off")==0) return TemplateSubtypeMode::kConstantOff;
   if (std::strcmp(value, "sparse-off")==0) return TemplateSubtypeMode::kSparseOff;
   if (std::strcmp(value, "phase-off")==0) return TemplateSubtypeMode::kPhaseOff;
-  if (std::strcmp(value, "lossy-zero-off")==0) return TemplateSubtypeMode::kLossyZeroOff;
   if (std::strcmp(value, "template-use-off")==0) return TemplateSubtypeMode::kTemplateUseOff;
   throw std::invalid_argument("compqsim: invalid template subtype ablation");
 }
@@ -319,7 +319,7 @@ struct TemplateEngine {
   unsigned attempted = 0, kept = 0, quality_rejected = 0, rate_rejected = 0;
   const bool screen_enabled = enabled("COMPQSIM_TEMPLATE_SCREEN");
   const TemplateSubtypeMode subtype_mode = template_subtype_mode();
-  unsigned lossy_zero_kept = 0, lossy_zero_rejected = 0;
+  unsigned lossy_zero_rejected = 0;
   unsigned screen_windows = 0, screen_rejected = 0, stock_zero_quotes = 0;
   unsigned constant_blocks = 0, sparse_blocks = 0, phase_blocks = 0, zero_blocks = 0, phase_proposals = 0;
   std::uint64_t template_bytes = 0, quoted_stock_bytes = 0;
@@ -564,8 +564,8 @@ struct TemplateEngine {
     Initial total{};
     std::uint64_t structure = 0;
     for (unsigned i = 0; i < blocks; ++i) {
-      if (subtype_mode == TemplateSubtypeMode::kLossyZeroOff &&
-          h_decisions[i].size == 0 && h_simple[i].nonzero != 0) {
+      // A template window can emit a Zero packet only for an exact-zero input.
+      if (h_decisions[i].size == 0 && h_simple[i].nonzero != 0) {
         ++lossy_zero_rejected;
         ++quality_rejected;
         return false;
@@ -573,7 +573,6 @@ struct TemplateEngine {
       total = add(total,pattern_initial(h_used[i]));
       structure += pinned::kEnvelopeBytes + h_decisions[i].size;
     }
-    // Very small blocks may be represented by Zero only when the whole window still fits.
     if (!(total.n > 0.) || !accepts(total,offer)) { ++quality_rejected; return false; }
     std::uint64_t native=0;
     if (budget_quote) {
@@ -637,7 +636,6 @@ struct TemplateEngine {
         out.meta.codec = compression::kCodecZero;
         out.meta.params = compression::ZeroParams{};
         ++zero_blocks;
-        lossy_zero_kept += h_simple[i].nonzero != 0;
       }
       out.quality = quality(pattern_initial(h_used[i]));
       out.stats.prepared_quality = true;
@@ -699,9 +697,9 @@ struct TemplateEngine {
       "constant=%u sparse=%u phase=%u zero=%u phase_proposals=%u stored=%llu stock_quote=%llu validation_decodes=0\n",
       attempted,kept,quality_rejected,rate_rejected,constant_blocks,sparse_blocks,phase_blocks,zero_blocks,phase_proposals,
       static_cast<unsigned long long>(template_bytes),static_cast<unsigned long long>(quoted_stock_bytes));
-    std::fprintf(stderr,"TEMPLATE_SUBTYPE_ZERO lossy_zero_kept=%u lossy_zero_rejected=%u\n",
-                 lossy_zero_kept,lossy_zero_rejected);
-    lossy_zero_kept = lossy_zero_rejected = 0;
+    std::fprintf(stderr,"TEMPLATE_SUBTYPE_ZERO lossy_zero_kept=0 lossy_zero_rejected=%u\n",
+                 lossy_zero_rejected);
+    lossy_zero_rejected = 0;
     attempted = kept = quality_rejected = rate_rejected = 0;
     if (batched_phase_windows)
       std::fprintf(stderr,"PFPL_TEMPLATE_DEVICE_BATCH windows=%u missing=%u\n",

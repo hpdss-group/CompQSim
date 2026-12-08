@@ -526,8 +526,8 @@ class HipExecutionContext : public ExecutionContext {
 
   void observe_orbit_alias_group(std::uint64_t group, const BlockId* ids, std::size_t count) override {
     if (!orbit_alias_trial_.enabled()) return;
-    const auto required = backend::hip::orbit_alias::Trial::bytes_for(count);
-    if (required > orbit_alias_trial_.device_bytes()) require_device_capacity(required-orbit_alias_trial_.device_bytes());
+    const auto additional = orbit_alias_trial_.additional_device_bytes(group,count);
+    if (additional) require_device_capacity(additional);
     orbit_alias_trial_.observe(group,ids,unsigned(count),workspace_view().aos,stream_);
     static const bool reserve_orbit_debit=[] {
       const auto* value=std::getenv("COMPQSIM_UNIFIED_ORBIT_RESERVE");

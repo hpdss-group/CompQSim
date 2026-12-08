@@ -73,18 +73,23 @@ class Trial {
     batch_alias_kept_ = batch_alias_packets_ = batch_alias_missed_ = 0;
   }
 
-  static std::size_t bytes_for(std::size_t count) {
-    return count * (kBlockAmplitudes * sizeof(float2) + sizeof(BlockId) + sizeof(unsigned));
+  std::size_t additional_device_bytes(std::uint64_t group, std::size_t count) const {
+    if (!count || slot_xor_>=count || (group_xor_ && (group & pivot_))) return 0;
+    const auto metadata_slots=std::max<std::size_t>(capacity_,count)-capacity_;
+    const auto owner_slots=group_xor_ ? std::max<std::size_t>(owner_capacity_,count)-owner_capacity_ : 0;
+    return metadata_slots*kMetadataBytesPerBlock + owner_slots*kOwnerBytesPerBlock;
   }
 
-  std::size_t device_bytes() const { return bytes_for(capacity_); }
+  std::size_t device_bytes() const {
+    return capacity_*kMetadataBytesPerBlock + owner_capacity_*kOwnerBytesPerBlock;
+  }
 
   void observe(std::uint64_t group, const BlockId* ids, unsigned count,
                const float2* amplitudes, hipStream_t stream) {
     observed_group_ = kNoGroup;
     if (!enabled() || !count || slot_xor_>=count || !amplitudes) return;
     if (!group_xor_) {
-      ensure(count);
+      ensure_metadata(count);
       ids_.assign(ids,ids+count);
       for (unsigned i=0;i<count;++i)
         if (ids_[i^slot_xor_]!=(ids[i]^(mask_.flip>>16))) return;
@@ -96,7 +101,8 @@ class Trial {
     }
     if (!(group & pivot_)) {
       owner_ready_ = false;
-      ensure(count);
+      ensure_metadata(count);
+      ensure_owner_snapshot(count);
       owner_group_ = group;
       ids_.assign(ids, ids+count);
       hip_check(hipMemcpyAsync(owners_,amplitudes,std::size_t(count)*kBlockAmplitudes*sizeof(float2),
@@ -287,10 +293,13 @@ class Trial {
     owners_ = nullptr;
     device_ids_ = nullptr;
     equal_ = nullptr;
-    capacity_ = 0;
+    capacity_ = owner_capacity_ = 0;
   }
 
  private:
+  static constexpr std::size_t kMetadataBytesPerBlock = sizeof(BlockId) + sizeof(unsigned);
+  static constexpr std::size_t kOwnerBytesPerBlock = kBlockAmplitudes * sizeof(float2);
+
   void compare_live(const float2* owners, const float2* mates, unsigned count,
                     unsigned mate_pivot, hipStream_t stream) {
     hipLaunchKernelGGL(compare,dim3(count),dim3(kThreads),0,stream,owners,mates,
@@ -324,19 +333,30 @@ class Trial {
     return true;
   }
 
-  void ensure(unsigned count) {
+  void ensure_metadata(unsigned count) {
     if (count<=capacity_) return;
-    release();
-    hip_check(hipMalloc(reinterpret_cast<void**>(&owners_),std::size_t(count)*kBlockAmplitudes*sizeof(float2)),
-              "allocate one orbit group");
+    if (device_ids_) static_cast<void>(hipFree(device_ids_));
+    if (equal_) static_cast<void>(hipFree(equal_));
+    device_ids_=nullptr;
+    equal_=nullptr;
+    capacity_=0;
     hip_check(hipMalloc(reinterpret_cast<void**>(&device_ids_),count*sizeof(BlockId)),"allocate orbit owner IDs");
     hip_check(hipMalloc(reinterpret_cast<void**>(&equal_),count*sizeof(unsigned)),"allocate orbit comparison flags");
     capacity_ = count;
   }
 
+  void ensure_owner_snapshot(unsigned count) {
+    if (count<=owner_capacity_) return;
+    if (owners_) static_cast<void>(hipFree(owners_));
+    owners_=nullptr;
+    owner_capacity_=0;
+    hip_check(hipMalloc(reinterpret_cast<void**>(&owners_),count*kOwnerBytesPerBlock),"allocate one orbit group");
+    owner_capacity_=count;
+  }
+
   pauli_orbit::Mask mask_{};
   std::uint64_t group_xor_=0,pivot_=0,observed_group_=kNoGroup,owner_group_=kNoGroup;
-  unsigned slot_xor_=0,slot_pivot_=0,local_xor_=0,capacity_=0;
+  unsigned slot_xor_=0,slot_pivot_=0,local_xor_=0,capacity_=0,owner_capacity_=0;
   float2* owners_=nullptr;
   BlockId* device_ids_=nullptr;
   unsigned* equal_=nullptr;

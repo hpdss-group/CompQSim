@@ -11,7 +11,7 @@
 
 namespace compqsim::backend::hip {
 
-template <WorkspaceLayout InputLayout, QualityWave Way = QualityWave::kNone>
+template <WorkspaceLayout InputLayout>
 __device__ void moments_partial(ConstComplexView input, const float* real, const float* imaginary,
                                 std::size_t n, bool exact, bool interleaved,
                                 Reduction* partial, Reduction* shared) {
@@ -37,7 +37,7 @@ __device__ void moments_partial(ConstComplexView input, const float* real, const
     local.value[5] = fmax(local.value[5], fabs(re));
     local.value[6] = fmax(local.value[6], fabs(im));
   }
-  finish_partial<Way>(local, shared, partial);
+  finish_partial(local, shared, partial);
   return;
 }
 
@@ -68,7 +68,7 @@ __global__ void plane_error(const float* input, const float* decoded, std::size_
   finish_partial(plane_error_values(input, decoded, n), shared, partial);
 }
 
-template <WorkspaceLayout InputLayout, QualityWave Way = QualityWave::kNone>
+template <WorkspaceLayout InputLayout>
 __device__ void residuals_partial(ConstComplexView input, const float* real, const float* imaginary,
                                   std::size_t n, bool exact, bool interleaved,
                                   Reduction* partial, const QualityReduction* quality,
@@ -93,7 +93,7 @@ __device__ void residuals_partial(ConstComplexView input, const float* real, con
     local.value[1] += ar * rr + ai * ri;
     local.value[2] += ar * ri - ai * rr;
   }
-  finish_partial<Way>(local, shared, partial);
+  finish_partial(local, shared, partial);
   return;
 }
 

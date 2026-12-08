@@ -50,49 +50,7 @@ __device__ void combine(Reduction& a, const Reduction& b) {
 }
 
 
-enum class QualityWave { kNone, kMoments, kResidual };
-
-template <QualityWave Way>
-__device__ void finish_quality_wave(Reduction local, Reduction* shared, Reduction* out) {
-  static_assert(kThreads == 256);
-  shared[threadIdx.x] = local;
-  __syncthreads();
-  if (threadIdx.x < 128) combine(shared[threadIdx.x], shared[threadIdx.x + 128]);
-  __syncthreads();
-  if (threadIdx.x >= 64) return;
-  local = shared[threadIdx.x];
-  combine(local, shared[threadIdx.x + 64]);
-
-  // The old tree uses the same partners in the same order. After the two
-  // cross-wave levels, exactly one AMD 64-lane wave participates in the tree.
-  // Inactive record fields are zero for these two quality populations.
-  constexpr unsigned sums = Way == QualityWave::kMoments ? 5 : 3;
-  for (unsigned stride = 32; stride; stride >>= 1) {
-    #pragma unroll
-    for (unsigned component = 0; component < sums; ++component)
-      local.value[component] += __shfl_down(local.value[component], stride, 64);
-    if constexpr (Way == QualityWave::kMoments) {
-      local.value[5] = fmax(local.value[5], __shfl_down(local.value[5], stride, 64));
-      local.value[6] = fmax(local.value[6], __shfl_down(local.value[6], stride, 64));
-      local.flags[0] += __shfl_down(local.flags[0], stride, 64);
-    }
-  }
-  if (!threadIdx.x) {
-    shared[0] = local;
-    out[blockIdx.x] = local;
-  }
-}
-
-template <QualityWave Way = QualityWave::kNone>
 __device__ void finish_partial(Reduction local, Reduction* shared, Reduction* out) {
-#if defined(__HIP_PLATFORM_AMD__)
-  if constexpr (Way != QualityWave::kNone) {
-    if (warpSize == 64) {
-      finish_quality_wave<Way>(local, shared, out);
-      return;
-    }
-  }
-#endif
   shared[threadIdx.x] = local;
   __syncthreads();
   for (unsigned stride = kThreads / 2; stride; stride >>= 1) {
@@ -103,12 +61,11 @@ __device__ void finish_partial(Reduction local, Reduction* shared, Reduction* ou
   return;
 }
 
-template <QualityWave Way = QualityWave::kNone>
 __device__ void reduce_final_partials(const Reduction* partial, unsigned count,
                                       Reduction* out, Reduction* shared) {
   Reduction local{};
   for (unsigned i = threadIdx.x; i < count; i += kThreads) combine(local, partial[i]);
-  finish_partial<Way>(local, shared, out);
+  finish_partial(local, shared, out);
   return;
 }
 
@@ -117,12 +74,11 @@ __global__ void reduce_final(const Reduction* partial, unsigned count, Reduction
   reduce_final_partials(partial, count, out, shared);
 }
 
-template <QualityWave Way = QualityWave::kNone>
 __device__ void project_partials(const Reduction* partial, unsigned count,
                                  QualityReduction* out, Reduction* shared) {
   Reduction local{};
   for (unsigned i = threadIdx.x; i < count; i += kThreads) combine(local, partial[i]);
-  finish_partial<Way>(local, shared, &out->sums);
+  finish_partial(local, shared, &out->sums);
   if (threadIdx.x == 0) {
     out->projection[0] = 0.0;
     out->projection[1] = 0.0;

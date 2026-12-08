@@ -373,42 +373,40 @@ struct PcodecQualityViews {
   PcodecQualityView blocks[Width]{};
 };
 
-template <WorkspaceLayout Layout, std::size_t Width, QualityWave Way = QualityWave::kNone>
+template <WorkspaceLayout Layout, std::size_t Width>
 __global__ void moments_pcodec_batch(PcodecQualityViews<Width> views, std::size_t n, Reduction* partial) {
   __shared__ Reduction shared[kThreads];
   const auto view = views.blocks[blockIdx.y];
-  moments_partial<Layout, Way>(view.original, view.real, view.imaginary, n, false,
+  moments_partial<Layout>(view.original, view.real, view.imaginary, n, false,
                           Layout == WorkspaceLayout::kAoS,
                           partial + std::size_t(blockIdx.y) * gridDim.x, shared);
   return;
 }
 
-template <QualityWave Way = QualityWave::kNone>
 __global__ void project_pcodec_batch(const Reduction* partial, unsigned count,
                                      QualityReduction* quality) {
   __shared__ Reduction shared[kThreads];
-  project_partials<Way>(partial + std::size_t(blockIdx.y) * count, count,
+  project_partials(partial + std::size_t(blockIdx.y) * count, count,
                                  quality + blockIdx.y, shared);
   return;
 }
 
-template <WorkspaceLayout Layout, std::size_t Width, QualityWave Way = QualityWave::kNone>
+template <WorkspaceLayout Layout, std::size_t Width>
 __global__ void residuals_pcodec_batch(PcodecQualityViews<Width> views, std::size_t n,
                                        Reduction* partial, const QualityReduction* quality) {
   __shared__ Reduction shared[kThreads];
   const auto view = views.blocks[blockIdx.y];
-  residuals_partial<Layout, Way>(view.original, view.real, view.imaginary, n, false,
+  residuals_partial<Layout>(view.original, view.real, view.imaginary, n, false,
                             Layout == WorkspaceLayout::kAoS,
                             partial + std::size_t(blockIdx.y) * gridDim.x,
                             quality + blockIdx.y, shared);
   return;
 }
 
-template <QualityWave Way = QualityWave::kNone>
 __global__ void finish_quality_pcodec_batch(const Reduction* partial, unsigned count,
                                             QualityReduction* quality) {
   __shared__ Reduction shared[kThreads];
-  reduce_final_partials<Way>(partial + std::size_t(blockIdx.y) * count, count,
+  reduce_final_partials(partial + std::size_t(blockIdx.y) * count, count,
                         &quality[blockIdx.y].tail, shared);
   return;
 }
@@ -1218,35 +1216,17 @@ struct PlanarCodec::Impl {
     hipLaunchKernelGGL((validate_prepared_native<false, Width>), reductions, dim3(shadow_selection_enabled()?64:1),
                        0, lane, checks, native_values, false, headers);
     checked(hipGetLastError(), "worker native header launch");
-    static const bool wave = [] {
-      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_WAVE_QUALITY");
-      return value && std::string_view(value) == "1";
-    }();
-    if (wave) {
-      hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width, QualityWave::kMoments>),
-                         per_block, threads, 0, lane, views, n, partial);
-      checked(hipGetLastError(), "worker quality wave moments launch");
-      hipLaunchKernelGGL((project_pcodec_batch<QualityWave::kMoments>), reductions, threads,
-                         0, lane, partial, blocks, quality);
-      checked(hipGetLastError(), "worker quality wave projection launch");
-      hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width, QualityWave::kResidual>),
-                         per_block, threads, 0, lane, views, n, partial, quality);
-      checked(hipGetLastError(), "worker quality wave residual launch");
-      hipLaunchKernelGGL((finish_quality_pcodec_batch<QualityWave::kResidual>), reductions, threads,
-                         0, lane, partial, blocks, quality);
-    } else {
-      hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width>),
-                         per_block, threads, 0, lane, views, n, partial);
-      checked(hipGetLastError(), "worker quality moments launch");
-      hipLaunchKernelGGL((project_pcodec_batch<>), reductions, threads,
-                         0, lane, partial, blocks, quality);
-      checked(hipGetLastError(), "worker quality projection launch");
-      hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width>),
-                         per_block, threads, 0, lane, views, n, partial, quality);
-      checked(hipGetLastError(), "worker quality residual launch");
-      hipLaunchKernelGGL((finish_quality_pcodec_batch<>), reductions, threads,
-                         0, lane, partial, blocks, quality);
-    }
+    hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width>),
+                       per_block, threads, 0, lane, views, n, partial);
+    checked(hipGetLastError(), "worker quality moments launch");
+    hipLaunchKernelGGL(project_pcodec_batch, reductions, threads,
+                       0, lane, partial, blocks, quality);
+    checked(hipGetLastError(), "worker quality projection launch");
+    hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width>),
+                       per_block, threads, 0, lane, views, n, partial, quality);
+    checked(hipGetLastError(), "worker quality residual launch");
+    hipLaunchKernelGGL(finish_quality_pcodec_batch, reductions, threads,
+                       0, lane, partial, blocks, quality);
     checked(hipGetLastError(), "worker quality final launch");
     readback.host = static_cast<unsigned char*>(worker_quality_host.get()) + first * kWorkerQualityRecord;
     checked(hipMemcpyAsync(readback.host, quality, readback_bytes, hipMemcpyDeviceToHost, lane),
@@ -1286,7 +1266,6 @@ struct PlanarCodec::Impl {
 
 
   std::size_t batch_norm_repairs = 0, batch_norm_avoided = 0, fast_label_repairs = 0;
-  std::size_t wave_quality_windows = 0, wave_quality_packets = 0;
 
   static bool fused_checks_enabled() {
     static const bool enabled = [] {
@@ -1427,50 +1406,29 @@ struct PlanarCodec::Impl {
       checked(hipGetLastError(), "fused prepared native header launch");
     }
 
-    static const bool use_quality_wave = [] {
-      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_WAVE_QUALITY");
-      return value && std::string_view(value) == "1";
-    }();
-    const bool wave = native_headers && use_quality_wave;
-    wave_quality_windows += wave;
-    if (wave) wave_quality_packets += count;
     const dim3 per_block(blocks, count);
     const dim3 reductions(1, count);
     if (planar) {
       hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kSoA, Width>),
-                         per_block, dim3(kThreads), 0, stream, views, n, partial);
-    } else if (wave) {
-      hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width, QualityWave::kMoments>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial);
     } else {
       hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial);
     }
     checked(hipGetLastError(), "Pcodec batch quality moments launch");
-    if (wave)
-      hipLaunchKernelGGL((project_pcodec_batch<QualityWave::kMoments>), reductions, dim3(kThreads),
-                         0, stream, partial, blocks, quality);
-    else
-      hipLaunchKernelGGL((project_pcodec_batch<>), reductions, dim3(kThreads),
-                         0, stream, partial, blocks, quality);
+    hipLaunchKernelGGL(project_pcodec_batch, reductions, dim3(kThreads),
+                       0, stream, partial, blocks, quality);
     checked(hipGetLastError(), "Pcodec batch quality projection launch");
     if (planar) {
       hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kSoA, Width>),
-                         per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
-    } else if (wave) {
-      hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width, QualityWave::kResidual>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
     } else {
       hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
     }
     checked(hipGetLastError(), "Pcodec batch quality residuals launch");
-    if (wave)
-      hipLaunchKernelGGL((finish_quality_pcodec_batch<QualityWave::kResidual>), reductions, dim3(kThreads),
-                         0, stream, partial, blocks, quality);
-    else
-      hipLaunchKernelGGL((finish_quality_pcodec_batch<>), reductions, dim3(kThreads),
-                         0, stream, partial, blocks, quality);
+    hipLaunchKernelGGL(finish_quality_pcodec_batch, reductions, dim3(kThreads),
+                       0, stream, partial, blocks, quality);
     checked(hipGetLastError(), "Pcodec batch quality final launch");
     std::array<QualityReduction, Width> measured{};
     if (native_headers) {
@@ -2921,10 +2879,6 @@ void PlanarCodec::report_block_abs_trial() noexcept {
   if (impl_->fused_check_windows)
     std::fprintf(stderr, "PFPL_BUDGET_FUSED_CHECKS windows=%zu packets=%zu\n",
                  impl_->fused_check_windows, impl_->fused_check_packets);
-  if (impl_->wave_quality_windows)
-    std::fprintf(stderr, "PFPL_BUDGET_WAVE_QUALITY windows=%zu packets=%zu\n",
-                 impl_->wave_quality_windows, impl_->wave_quality_packets);
-  impl_->wave_quality_windows = impl_->wave_quality_packets = 0;
   if (impl_->batch_norm_repairs)
     std::fprintf(stderr,"PFPL_BATCH_NORM_REPAIR windows=%zu avoided_launches=%zu\n",
                  impl_->batch_norm_repairs,impl_->batch_norm_avoided);

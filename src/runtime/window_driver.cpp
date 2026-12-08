@@ -406,6 +406,8 @@ void configure_unified_affine(ExecutionContext& context,
 
 double unified_stage_ceiling(const compression::ErrorController& controller,
                             const PairOffer& offer) {
+  // Guarded stages use their affine offer for all window pricing and debits.
+  if (compression::unified_window::guarded_requested()) return offer.direction;
   static const bool enabled=[] {
     const auto* value=std::getenv("COMPQSIM_UNIFIED_STAGE_CEILING");
     return value && std::strcmp(value,"1")==0;

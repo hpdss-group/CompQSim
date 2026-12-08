@@ -288,10 +288,9 @@ __global__ void abs_free_sketch(EncodeScanViews<Width> views, std::size_t n,
 // The preview contains the exact FP32 decoder value for the selected label.
 // Integer labels are within 22 bits, so nearest inversion with an FP64
 // division recovers the original integer. Verify the inverse before use.
-template <bool Fast = false>
 static __device__ __forceinline__ void rescale_abs_free_integer_chunk(
     const std::uint64_t* literals, float* preview, unsigned char* packet,
-    float previous, float updated, unsigned* unsuitable, float inverse = 0.f) {
+    float previous, float updated, unsigned* unsuitable) {
   constexpr unsigned kChunkBytes = 16384;
   constexpr unsigned kChunkScalars = kChunkBytes / sizeof(float);
   const auto length = compression::native_packet_le(packet + 16 + 2 * blockIdx.x, 2) & 0x7fffu;
@@ -316,17 +315,6 @@ static __device__ __forceinline__ void rescale_abs_free_integer_chunk(
       preview[index]=hippfpl::detail::dgrid_value(word,2*updated,dg,index);
       continue;
     }
-    if constexpr (Fast) {
-      const float guess=nearbyintf(__fmul_rn(q,inverse));
-      // A verified forward product at |label| < 2^22 is within a quarter
-      // grid step of the exact product. It is thus on the same side of
-      // both half-step boundaries in the original double-precision inverse.
-      if (fabsf(guess)<float(1<<22) &&
-          __float_as_uint(__fmul_rn(guess,2.f*previous))==__float_as_uint(q)) {
-        preview[index]=__fmul_rn(guess,2.f*updated);
-        continue;
-      }
-    }
     const double label = nearbyint(double(q) / (2. * previous));
     if (!(label > -(1 << 22) && label < (1 << 22)) ||
         __float_as_uint(__fmul_rn(float(label), 2.f * previous)) != __float_as_uint(q)) {
@@ -348,11 +336,10 @@ struct NormRepairLaunch {
   Packet packets[PlanarCodec::kPfplBatchBlocks];
 };
 
-template <bool Fast>
 static __global__ void rescale_abs_free_integer_batch(
-    NormRepairLaunch batch, float previous, float updated, unsigned* unsuitable, float inverse) {
+    NormRepairLaunch batch, float previous, float updated, unsigned* unsuitable) {
   const auto& packet=batch.packets[blockIdx.y];
-  rescale_abs_free_integer_chunk<Fast>(packet.literals,packet.preview,packet.bytes,previous,updated,unsuitable,inverse);
+  rescale_abs_free_integer_chunk(packet.literals,packet.preview,packet.bytes,previous,updated,unsuitable);
 }
 
 __global__ void reduce_final_encode_batch(const Reduction* partial, unsigned count,
@@ -1265,7 +1252,7 @@ struct PlanarCodec::Impl {
   }
 
 
-  std::size_t batch_norm_repairs = 0, batch_norm_avoided = 0, fast_label_repairs = 0;
+  std::size_t batch_norm_repairs = 0, batch_norm_avoided = 0;
 
   static bool fused_checks_enabled() {
     static const bool enabled = [] {
@@ -2231,19 +2218,9 @@ struct RateEncodeOptions {
       block.bound = improved;
     }
     if (batch_count) {
-      static const bool fast_label=[] {
-        const auto* flag=std::getenv("COMPQSIM_PFPL_NORM_FAST_LABEL");
-        return flag && std::string_view(flag)=="1";
-      }();
       const auto grid=dim3(unsigned(n*sizeof(float2)/16384),batch_count);
-      if (fast_label) {
-        hipLaunchKernelGGL((rescale_abs_free_integer_batch<true>),grid,dim3(256),0,stream,
-                           batch,half,improved,flag,.5f/half);
-        ++fast_label_repairs;
-      } else {
-        hipLaunchKernelGGL((rescale_abs_free_integer_batch<false>),grid,dim3(256),0,stream,
-                           batch,half,improved,flag,0.f);
-      }
+      hipLaunchKernelGGL(rescale_abs_free_integer_batch,grid,dim3(256),0,stream,
+                         batch,half,improved,flag);
       ++batch_norm_repairs;
       batch_norm_avoided+=batch_count-1;
     }
@@ -2882,9 +2859,6 @@ void PlanarCodec::report_block_abs_trial() noexcept {
   if (impl_->batch_norm_repairs)
     std::fprintf(stderr,"PFPL_BATCH_NORM_REPAIR windows=%zu avoided_launches=%zu\n",
                  impl_->batch_norm_repairs,impl_->batch_norm_avoided);
-  if (impl_->fast_label_repairs)
-    std::fprintf(stderr,"PFPL_NORM_FAST_LABEL windows=%zu\n",impl_->fast_label_repairs);
-  impl_->fast_label_repairs=0;
   impl_->batch_norm_repairs=impl_->batch_norm_avoided=0;
   if (impl_->worker_quality_slots)
     std::fprintf(stderr, "PFPL_WORKER_QUALITY two_slot_windows=%zu slots=%zu packets=%zu\n",

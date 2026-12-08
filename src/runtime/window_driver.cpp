@@ -1621,8 +1621,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const bool response_proposal_compensated =
           compensation_allowed && !proposal.exact && (proposed_compensated || force_compensated);
       const bool stage_gain_keep_raw = stage_gain && legacy_certified_packet && raw_accepted;
-      // When keeping the unscaled packet, retain the legacy what-if telemetry.
-      if (compensation_allowed && !proposal.exact && (!stage_gain || stage_gain_keep_raw)) {
+      // The certified stage-gain path uses either the verified unscaled packet
+      // or its own common gain. Only the legacy gate needs this candidate.
+      if (compensation_allowed && !proposal.exact && !stage_gain) {
         const auto amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
         compensated = compression::make_compensated_response(raw_quality, amplitudes);
         // The ordinary global summaries and prior controller state are common to

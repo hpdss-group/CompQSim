@@ -1593,7 +1593,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const bool compensation_allowed = norm_ablation != PfplNormAblation::kOff;
       const bool response_proposal_compensated =
           compensation_allowed && !proposal.exact && (proposed_compensated || force_compensated);
-      if (compensation_allowed && !proposal.exact) {
+      const bool stage_gain_keep_raw = stage_gain && legacy_certified_packet && raw_accepted;
+      // When keeping the unscaled packet, retain the legacy what-if telemetry.
+      if (compensation_allowed && !proposal.exact && (!stage_gain || stage_gain_keep_raw)) {
         const auto amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
         compensated = compression::make_compensated_response(raw_quality, amplitudes);
         // The ordinary global summaries and prior controller state are common to
@@ -1611,35 +1613,32 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         std::vector<compression::BlockQuality>().swap(quality_blocks);
         manager.note_external_host_usage(quality_key, 0);
       }
-      const bool stage_gain_keep_raw=stage_gain && legacy_certified_packet && raw_accepted;
       if (stage_gain && !stage_gain_keep_raw) {
         compensated=stage_common_gain(raw_quality,plan.layout.num_blocks()*plan.layout.block_amplitudes(),
             compression::unified_window::stage_gain_target(certified_limits.hi));
       }
       if (!proposal.exact && compensated.valid)
         corrected_accepted = controller.accepts(compensated.quality);
-      // An invalid gain cannot turn a projective proposal into a raw one.
-      // Compute the raw-fallback eligibility only on that branch, then let the
-      // pure gate select the quality ledger.
-      const bool can_use_raw_after_invalid_compensation =
-          !proposal.exact && !compensated.valid && response_proposal_compensated &&
-          compression::can_use_raw_after_invalid_compensation(
-              raw_quality, compensated, response_proposal_compensated);
-      QualityGateInputs gate_inputs;
-      gate_inputs.proposal_exact = proposal.exact;
-      gate_inputs.compensated_valid = compensated.valid;
-      gate_inputs.raw_accepted = raw_accepted;
-      gate_inputs.corrected_accepted = corrected_accepted;
-      gate_inputs.response_proposal_compensated = response_proposal_compensated;
-      gate_inputs.can_use_raw_after_invalid_compensation =
-          can_use_raw_after_invalid_compensation;
-      auto gate = decide_quality_gate(gate_inputs);
-      if (norm_ablation == PfplNormAblation::kAlways && corrected_accepted)
-        gate = {true, QualityChoice::kCompensated};
+      QualityGateDecision gate;
       if (stage_gain) {
-        if (stage_gain_keep_raw) gate={true,QualityChoice::kRaw};
-        else if (corrected_accepted) gate={true,QualityChoice::kCompensated};
-        else gate={false,QualityChoice::kInvalid};
+        if (stage_gain_keep_raw) gate = {true, QualityChoice::kRaw};
+        else if (corrected_accepted) gate = {true, QualityChoice::kCompensated};
+        else gate = {false, QualityChoice::kInvalid};
+      } else {
+        // An invalid gain cannot turn a projective proposal into a raw one.
+        QualityGateInputs gate_inputs;
+        gate_inputs.proposal_exact = proposal.exact;
+        gate_inputs.compensated_valid = compensated.valid;
+        gate_inputs.raw_accepted = raw_accepted;
+        gate_inputs.corrected_accepted = corrected_accepted;
+        gate_inputs.response_proposal_compensated = response_proposal_compensated;
+        gate_inputs.can_use_raw_after_invalid_compensation =
+            !proposal.exact && !compensated.valid && response_proposal_compensated &&
+            compression::can_use_raw_after_invalid_compensation(
+                raw_quality, compensated, response_proposal_compensated);
+        gate = decide_quality_gate(gate_inputs);
+        if (norm_ablation == PfplNormAblation::kAlways && corrected_accepted)
+          gate = {true, QualityChoice::kCompensated};
       }
       locally_accepted = gate.locally_accepted;
       invalid_compensation_raw_fallback =

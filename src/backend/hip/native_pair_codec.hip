@@ -279,16 +279,19 @@ struct NativePairCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
   std::unique_ptr<ParallelRealReload> parallel_reload;
   Impl(std::size_t count,hipStream_t queue) : count(count), queue(queue),
-    reps(count*kReps), labels(count*pair::kBlockScalars), spinors(count*kTiles),
-    totals(count*kTiles), reduced(count), pilot(count*kPilotTiles*kBits), chunks(count*pair::kChunksPerBlock),
-    sizes(count), scratch(count*pair::kBlockBytes), nested(count*pair::kStride), packets(count*kStride),
-    reload(count), decode_items(count), bits(count), failures(1), periods(count),
+    reps(count*kReps), labels(count*pair::kBlockScalars),
+    spinors(direction_ablated ? 0 : count*kTiles), totals(direction_ablated ? 0 : count*kTiles),
+    reduced(count), pilot(count*kPilotTiles*kBits), chunks(count*pair::kChunksPerBlock),
+    sizes(count), scratch(count*pair::kBlockBytes), nested(count*pair::kStride),
+    packets(direction_ablated ? 0 : count*kStride),
+    reload(count), decode_items(count), bits(count), failures(1), periods(direction_ablated ? 0 : count),
     quotes(rate_guard || real_enabled || lowrank_front ? count*pinned::kChunksPerBlock : 0),
     real_dither_rice_masks((enabled("COMPQSIM_PROOF_REAL_DITHER_RICE") ||
              enabled("COMPQSIM_PROOF_REAL_DITHER_RECODE")) ? count : 0),
     real_rice_plans(enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE") ? count*pair::kChunksPerBlock : 0),
     host_totals(count), host_pilot(count*kPilotTiles*kBits), host_sizes(count), host_reload(count),
-    host_periods(count,kTiles), host_quotes(rate_guard || real_enabled || lowrank_front ? count*pinned::kChunksPerBlock : 0),
+    host_periods(direction_ablated ? 0 : count,kTiles),
+    host_quotes(rate_guard || real_enabled || lowrank_front ? count*pinned::kChunksPerBlock : 0),
     expected(count), results(count) {}
 
   template<class T> void get(T* host,const T* device,std::size_t n) const {
@@ -298,6 +301,7 @@ struct NativePairCodec::Impl {
 
   const std::size_t count;
   hipStream_t queue;
+  const bool direction_ablated=enabled("COMPQSIM_ABLATE_PAIR_DIRECTION");
   bool paced=enabled("COMPQSIM_PAIR_PACING");
   bool center=enabled("COMPQSIM_PAIR_CENTER");
   bool compact_descriptors=enabled("COMPQSIM_PAIR_PERIOD");
@@ -430,13 +434,15 @@ std::uint64_t NativePairCodec::device_bytes(std::size_t count) {
       ? sizeof(real_codec::RealJointRecords) : 0u;
   const auto real_rice_cache_bytes=enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE")
       ? count*pair::kChunksPerBlock*sizeof(pair::RealRicePlanCache) : 0u;
-  return joint_bytes + real_preview_bytes + real_rice_cache_bytes +
+  const auto direction_bytes=enabled("COMPQSIM_ABLATE_PAIR_DIRECTION") ? 0u :
+      count*(kTiles*(sizeof(SpinorCode)+sizeof(Initial))+kStride+sizeof(std::uint16_t));
+  return joint_bytes + real_preview_bytes + real_rice_cache_bytes + direction_bytes +
       real_codec::LocalGridWorkspace::device_bytes(grid_capacity) +
       (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::device_bytes(count) : 0u) +
-      count*(2*pair::kBlockBytes+kTiles*(sizeof(SpinorCode)+sizeof(Initial))+sizeof(Initial)+
+      count*(2*pair::kBlockBytes+sizeof(Initial)+
                  kPilotTiles*kBits*sizeof(double)+pair::kChunksPerBlock*sizeof(pair::Chunk)+sizeof(pair::Block)+
-                 pair::kBlockBytes+pair::kStride+kStride+sizeof(Reload)+sizeof(pair::DecodeItem)+sizeof(unsigned)+
-                 sizeof(std::uint16_t)+(enabled("COMPQSIM_PAIR_RATE") || enabled("COMPQSIM_REAL_WIRE") || enabled("COMPQSIM_LOWRANK_FRONT") ?
+                 pair::kBlockBytes+pair::kStride+sizeof(Reload)+sizeof(pair::DecodeItem)+sizeof(unsigned)+
+                 (enabled("COMPQSIM_PAIR_RATE") || enabled("COMPQSIM_REAL_WIRE") || enabled("COMPQSIM_LOWRANK_FRONT") ?
                   pinned::kChunksPerBlock*sizeof(native_pair_rate::Chunk) : 0u))+
       sizeof(unsigned);
 }
@@ -449,9 +455,11 @@ std::uint64_t NativePairCodec::host_bytes(std::size_t count) {
       sizeof(ParallelRealReload)+count*sizeof(Reload)+sizeof(unsigned) : 0u;
   const auto joint_bytes=real_preview_bytes && real_codec::real_joint_readback_enabled(count)
       ? sizeof(real_codec::RealJointRecords)+sizeof(real_codec::RealJointReadback) : 0u;
-  return joint_bytes + reload_bytes + real_preview_bytes + (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::host_bytes(count) : 0u) +
+  const auto direction_bytes=enabled("COMPQSIM_ABLATE_PAIR_DIRECTION") ? 0u : count*sizeof(std::uint16_t);
+  return joint_bytes + reload_bytes + real_preview_bytes + direction_bytes +
+      (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::host_bytes(count) : 0u) +
       sizeof(Impl)+count*(sizeof(Initial)+kPilotTiles*kBits*sizeof(double)+sizeof(pair::Block)+
-                            sizeof(Reload)+sizeof(PlanarEncodeResult)+sizeof(std::uint16_t)+sizeof(unsigned)+
+                            sizeof(Reload)+sizeof(PlanarEncodeResult)+sizeof(unsigned)+
                             (enabled("COMPQSIM_PAIR_RATE") || enabled("COMPQSIM_REAL_WIRE") || enabled("COMPQSIM_LOWRANK_FRONT") ? pinned::kChunksPerBlock*sizeof(native_pair_rate::Chunk) : 0u));
 }
 void NativePairCodec::quote_lowrank_stock(const std::vector<ConstComplexView>& views,
@@ -483,7 +491,7 @@ void NativePairCodec::quote_lowrank_stock(const std::vector<ConstComplexView>& v
 
 void NativePairCodec::configure(Offer offer, std::size_t stage) {
   if (stage==0 && std::getenv("COMPQSIM_ABLATE_PAIR_DIRECTION"))
-    std::fprintf(stderr,"COMPQSIM_PAIR_DIRECTION_ABLATION mode=%s\n",enabled("COMPQSIM_ABLATE_PAIR_DIRECTION") ? "off" : "on");
+    std::fprintf(stderr,"COMPQSIM_PAIR_DIRECTION_ABLATION mode=%s\n",impl_->direction_ablated ? "off" : "on");
   impl_->offer=offer;
   if (impl_->shadow_structure && impl_->shadow_stage!=stage) {
     impl_->shadow_stage=stage;
@@ -657,7 +665,7 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
     }
     return false;
   }
-  if (enabled("COMPQSIM_ABLATE_PAIR_DIRECTION")) {
+  if (p.direction_ablated) {
     if (p.real_enabled) {
       // Supply the source-only stats the unchanged Real path normally obtains
       // alongside the Pair projection. No Pair axis, fit or labels are made.

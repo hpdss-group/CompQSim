@@ -37,7 +37,6 @@ struct Stats {
   unsigned joint_attempts = 0, joint_no_interval = 0, joint_remeasured = 0;
   unsigned joint_pass = 0, joint_measure_rejected = 0, joint_v3_fallback = 0, joint_kept = 0;
   unsigned gain_measured = 0, gain_pass = 0, gain_kept = 0;
-  unsigned gain_audit_rejected = 0, gain_audit_ideal = 0, gain_audit_fp32 = 0, gain_audit_shorter = 0;
   unsigned local_tried = 0, local_pass = 0, local_kept = 0, local_raw_blocks = 0;
   unsigned grid_tried = 0, grid_nonwire = 0, grid_gain = 0, grid_feasible = 0, grid_kept = 0;
   unsigned grid_multi_tried = 0, grid_multi_blocks = 0, grid_multi_feasible = 0;
@@ -995,23 +994,6 @@ inline float propose_gain(Initial m, NativePairCodec::Offer offer) {
   return scaled_error <= offer.direction * (g*g*m.m.q) ? gain : 1.f;
 }
 
-// On a rejected candidate, measure whether the same labels would pass with the
-// E/Q-minimizing gain. This does not change the persisted packet selection.
-inline float audit_gain(Initial m, NativePairCodec::Offer offer) {
-  if (!(m.n > 0. && m.m.q > 0. && m.m.mr > 0. &&
-        offer.norm_lo > 0. && offer.norm_hi >= offer.norm_lo)) return 1.f;
-  const double ratio = m.m.q / m.n;
-  const double margin = std::min((offer.norm_hi - offer.norm_lo) / 4.,
-                                 4. * std::numeric_limits<float>::epsilon());
-  const double gain = std::clamp(m.n / m.m.mr,
-      std::sqrt((offer.norm_lo + margin) / ratio), std::sqrt((offer.norm_hi - margin) / ratio));
-  if (!std::isfinite(gain) || !(gain >= std::numeric_limits<float>::min()) ||
-      gain > std::numeric_limits<float>::max()) return 1.f;
-  const double shift = gain - 1.;
-  const double error = gain*gain*m.m.e + 2.*gain*shift*(m.m.mr - m.n) + shift*shift*m.n;
-  return error <= offer.direction * gain*gain*m.m.q ? float(gain) : 1.f;
-}
-
 // The existing Pair projection reads the entire input, even on shape rejection.
 // Its realness statistics are steering only. Accepted labels and chunk modes
 // below determine the quality of the actually persisted real packet.
@@ -1496,23 +1478,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   const auto& total = candidate.total;
   const auto stored_bytes = candidate.bytes;
   if (!feasible(total)) {
-    if (!prekey_real && p.real_gain_audit && observed.imag_energy == 0.) {
-      ++stats.gain_audit_rejected;
-      const float gain = audit_gain(total, p.offer);
-      if (gain != 1.f) {
-        ++stats.gain_audit_ideal;
-        auto trial = read_preview(false, false, gain);
-        if (feasible(trial.total)) {
-          ++stats.gain_audit_fp32;
-          for (unsigned i = 0; i < blocks; ++i)
-            if (p.host_sizes[i].stored) trial.bytes += wire::gain_bytes;
-          const auto stock = budget_stock ? comparable_stock() : (stock_bytes ? stock_bytes :
-              (stock_grid_valid ? quote_stock(p, source, blocks, stock_grid) : invalid_stock_quote));
-          if (stock != invalid_stock_quote && trial.bytes < std::min(stock, incumbent_bytes))
-            ++stats.gain_audit_shorter;
-        }
-      }
-    }
     const bool direction_bad = !(distortion(total) <= p.offer.direction);
     const bool norm_bad = !(total.m.q >= p.offer.norm_lo * total.n && total.m.q <= p.offer.norm_hi * total.n);
     if (direction_bad && !norm_bad) ++stats.direction_only;
@@ -1785,7 +1750,7 @@ inline void report(Stats& stats) {
       "joint_measure_rejected=%u joint_v3_fallback=%u joint_kept=%u "
       "stored=%llu saved=%llu ms=%.6f gain_measured=%u gain_pass=%u gain_kept=%u "
       "local_tried=%u local_pass=%u local_kept=%u local_raw_blocks=%u "
-      "gain_audit_rejected=%u gain_audit_ideal=%u gain_audit_fp32=%u gain_audit_shorter=%u "
+      "gain_audit_rejected=0 gain_audit_ideal=0 gain_audit_fp32=0 gain_audit_shorter=0 "
       "validation_decodes=0\n",
       stats.windows, stats.eligible, stats.exact_real, stats.kept, stats.replaced_pair,
       stats.quality_fallback, stats.rate_fallback, stats.direction_only, stats.norm_only,
@@ -1797,8 +1762,7 @@ inline void report(Stats& stats) {
       static_cast<unsigned long long>(stats.stored),
       static_cast<unsigned long long>(stats.saved), stats.ms,
       stats.gain_measured, stats.gain_pass, stats.gain_kept, stats.local_tried, stats.local_pass,
-      stats.local_kept, stats.local_raw_blocks, stats.gain_audit_rejected,
-      stats.gain_audit_ideal, stats.gain_audit_fp32, stats.gain_audit_shorter);
+      stats.local_kept, stats.local_raw_blocks);
   stats = {};
 }
 

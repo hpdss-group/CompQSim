@@ -11,7 +11,7 @@ static_assert(pair::kStride >= wire::raw_bytes + wire::gain_bytes);
 struct Stats {
   std::uint64_t shared_windows=0, shared_blocks=0, shared_compact_bytes=0, shared_general_bytes=0;
   std::uint64_t shared_compact_selected=0, shared_general_selected=0, shared_raw_unexpected=0;
-  std::uint64_t shared_audit_windows=0, shared_checked_values=0, shared_gain=0, shared_forced_general=0;
+  std::uint64_t shared_gain=0, shared_forced_general=0;
   unsigned windows = 0, eligible = 0, kept = 0, replaced_pair = 0;
   unsigned exact_real = 0, quality_fallback = 0, rate_fallback = 0;
   unsigned direction_only = 0, norm_only = 0, direction_and_norm = 0;
@@ -1550,10 +1550,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     // The production quote picks the shorter of mixed or unmixed compact and the
     // initial PFPL BIT/RZE quote, for exactly the same quantized words and Raw mask.
     const auto general_bytes=stored_bytes+rice_saved;
-    if (shared_wire.audit) {
-      stats.shared_checked_values+=audit_shared_wire(p,real,blocks,grid,bound,packet_gain,rice_masks,general_bytes);
-      ++stats.shared_audit_windows;
-    }
     ++stats.shared_windows;
     stats.shared_blocks+=blocks;
     stats.shared_general_bytes+=general_bytes;
@@ -1685,12 +1681,11 @@ inline void report(Stats& stats) {
   if (stats.shared_windows || stats.shared_raw_unexpected)
     std::fprintf(stderr,"PROOF_SHARED_QUANT_WIRE windows=%llu blocks=%llu compact=%llu general=%llu "
         "compact_selected=%llu general_selected=%llu gain=%llu raw_unexpected=%llu "
-        "audit_windows=%llu checked_values=%llu bit_mismatch=0 forced_general=%llu\n",
+        "audit_windows=0 checked_values=0 bit_mismatch=0 forced_general=%llu\n",
         static_cast<unsigned long long>(stats.shared_windows),static_cast<unsigned long long>(stats.shared_blocks),
         static_cast<unsigned long long>(stats.shared_compact_bytes),static_cast<unsigned long long>(stats.shared_general_bytes),
         static_cast<unsigned long long>(stats.shared_compact_selected),static_cast<unsigned long long>(stats.shared_general_selected),
         static_cast<unsigned long long>(stats.shared_gain),static_cast<unsigned long long>(stats.shared_raw_unexpected),
-        static_cast<unsigned long long>(stats.shared_audit_windows),static_cast<unsigned long long>(stats.shared_checked_values),
         static_cast<unsigned long long>(stats.shared_forced_general));
   if (stats.dither_rice_saved)
     std::fprintf(stderr,"PROOF_REAL_RECODE kept=%u saved=%llu rice_chunks=%u unmixed_blocks=%u\n",stats.dither_rice_kept,

@@ -378,7 +378,7 @@ struct NativePairCodec::Impl {
   unsigned direct_paces=0, direct_quotes=0;
   unsigned direct_quote_declines=0;
   unsigned paced_shape_rejected=0, offer_shape_rejected=0, shape_rescued=0;
-  unsigned pilot_reject_candidates=0, pilot_reject_skipped=0, pilot_reject_audited=0, pilot_reject_missed=0;
+  unsigned pilot_reject_skipped=0;
   unsigned axes[kBits]{};
   double work_ms=0.,fallback_ms=0.;
   std::uint64_t stored=0, directions=0;
@@ -617,7 +617,7 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
   };
   const auto blocks=unsigned(views.size()), tiles=blocks*kTiles, samples=blocks*kPilotTiles;
   const auto* source=views.front().aos;
-  if (p.templates && pair_window_reject_mode())
+  if (p.templates && pair_window_reject_enabled())
     p.templates->screened_n=p.templates->screened_imag=0.;
   if (p.templates && (!p.template_budget_quote || p.budget_stock_quote) &&
       p.templates->encode(source,blocks,p.offer,stock_bound,p.results,ids,
@@ -670,9 +670,7 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
     }
   }
 
-  const auto reject_mode=pair_window_reject_mode();
-  bool pilot_can_reject=false;
-  if (reject_mode && p.templates) {
+  if (pair_window_reject_enabled() && p.templates) {
     const double n=p.templates->screened_n;
     const double imag=p.templates->screened_imag;
     // The sampled tiles are disjoint for this bit. The sum of their small
@@ -687,20 +685,16 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
       const bool real_unavailable=!p.real_enabled || (p.real_preview &&
           imag*(1.-sum_slack)>p.offer.direction*p.offer.norm_hi*upper_n*(1.+2e-10));
       const double limit=std::sqrt(p.offer.direction)+angle_slack;
-      pilot_can_reject=real_unavailable && best_loss-sum_slack*upper_n>limit*limit*upper_n;
-      if (pilot_can_reject) {
-        ++p.pilot_reject_candidates;
-        if (reject_mode==2) {
-          // A rejected Real entry only reads source norm and imaginary
-          // energy. It never reaches its active-support grid estimator.
-          if (p.real_preview) {
-            p.real_source_n=n;
-            p.real_source_imag=imag;
-          }
-          ++p.pilot_reject_skipped;
-          ++p.offer_shape_rejected;
-          return reject(p.shape_fallback);
+      if (real_unavailable && best_loss-sum_slack*upper_n>limit*limit*upper_n) {
+        // A rejected Real entry only reads source norm and imaginary
+        // energy. It never reaches its active-support grid estimator.
+        if (p.real_preview) {
+          p.real_source_n=n;
+          p.real_source_imag=imag;
         }
+        ++p.pilot_reject_skipped;
+        ++p.offer_shape_rejected;
+        return reject(p.shape_fallback);
       }
     }
   }
@@ -766,13 +760,6 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
     rescued_shape=true;
     return floor<offer.direction;
   };
-  if (pilot_can_reject) {
-    ++p.pilot_reject_audited;
-    const bool pair_unavailable=!(projected.n>0. && projected.m.q>0. && orthogonal<p.offer.direction);
-    const bool real_unavailable=!p.real_enabled || !(projected.n>0.) || (projected.imag_energy >
-        p.offer.direction*p.offer.norm_hi*projected.n*(1.+2e-10));
-    if (!pair_unavailable || !real_unavailable) ++p.pilot_reject_missed;
-  }
   if (!(projected.n>0. && projected.m.q>0.)) {
     ++p.offer_shape_rejected;
     return reject(p.shape_fallback);
@@ -1171,10 +1158,10 @@ void NativePairCodec::report_trial() {
   p.knee_period_skipped=0;
   p.knee_octaves=0.;
   p.direct_paces=p.direct_quotes=p.direct_quote_declines=0;
-  if (p.pilot_reject_candidates)
-    std::fprintf(stderr,"PFPL_BUDGET_PAIR_REJECT candidates=%u skipped=%u audited=%u disagreed=%u\n",
-                 p.pilot_reject_candidates,p.pilot_reject_skipped,p.pilot_reject_audited,p.pilot_reject_missed);
-  p.pilot_reject_candidates=p.pilot_reject_skipped=p.pilot_reject_audited=p.pilot_reject_missed=0;
+  if (p.pilot_reject_skipped)
+    std::fprintf(stderr,"PFPL_BUDGET_PAIR_REJECT candidates=%u skipped=%u audited=0 disagreed=0\n",
+                 p.pilot_reject_skipped,p.pilot_reject_skipped);
+  p.pilot_reject_skipped=0;
   p.paced_shape_rejected=p.offer_shape_rejected=p.shape_rescued=0;
   p.shape_fallback=p.quality_fallback=p.wire_fallback=p.rate_fallback=0;
   p.limited=0;

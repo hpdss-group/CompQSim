@@ -136,14 +136,9 @@ Initial pattern_initial(pattern::Moments m) {
 }
 
 
-unsigned pair_window_reject_mode() {
-  static const unsigned mode=[] {
-    const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_PAIR_REJECT");
-    if (value && std::strcmp(value,"audit")==0) return 1u;
-    if (value && std::strcmp(value,"1")==0) return 2u;
-    return 0u;
-  }();
-  return mode;
+bool pair_window_reject_enabled() {
+  static const bool active=enabled("COMPQSIM_PFPL_BUDGET_PAIR_REJECT");
+  return active;
 }
 
 enum class RealBudgetRoute { kCompare, kReal, kStock };
@@ -274,7 +269,7 @@ struct TemplateEngine {
         decisions(count), quote(count*pinned::kChunksPerBlock), reload_items(count), packets(count*pattern_stride),
         faults(1), h_simple(count), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count), h_used(count),
         h_quote(count*pinned::kChunksPerBlock), h_reload(count),
-        h_screen_energy(pair_window_reject_mode() || real_budget_route_mode() ? count : 0u),
+        h_screen_energy(pair_window_reject_enabled() || real_budget_route_mode() ? count : 0u),
         route_quote(real_budget_route_mode() ? count*hippfpl::detail::real_route_records : 0u),
         h_route_quote(real_budget_route_mode() ? count*hippfpl::detail::real_route_records : 0u) {}
 
@@ -337,7 +332,7 @@ struct TemplateEngine {
     return sizeof(TemplateEngine) + count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) +
         sizeof(unsigned) + sizeof(pattern::Selection) + sizeof(pattern::Moments) +
         pinned::kChunksPerBlock*sizeof(native_pair_rate::Chunk) + sizeof(pattern::ReloadItem) +
-        (pair_window_reject_mode() || real_budget_route_mode() ? sizeof(pattern::ScreenEnergy) : 0u) +
+        (pair_window_reject_enabled() || real_budget_route_mode() ? sizeof(pattern::ScreenEnergy) : 0u) +
         (real_budget_route_mode() ? hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u));
   }
 

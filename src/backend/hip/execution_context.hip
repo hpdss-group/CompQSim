@@ -858,6 +858,8 @@ class HipExecutionContext : public ExecutionContext {
       ++lowrank_front_kept_;
     } else if (pair) {
       encoded=pair_codec_->at(prepared ? slot : 0);
+      // A low-rank front batch can replace any of the admitted structure blocks.
+      if (prepared && settle_window && !front) final_moments=admitted_structure_moments_;
     } else if (prepared) {
       if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
       // A compacted stock batch describes only the Generic part of a mixed window.
@@ -1297,10 +1299,16 @@ class HipExecutionContext : public ExecutionContext {
                                                          budget_quote && trial_bound_==0. && defer_real_pack()
                                                              ? &price_real_before_pack : nullptr);
     invalidate_structure_budget_stock();
+    admitted_structure_moments_.reset();
     if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
-        pair_batch_ && !unified_pair_allowed()) {
-      pair_batch_=false;
-      ++unified_structure_rejected_;
+        pair_batch_) {
+      const auto moments=unified_pair_moments();
+      if (unified_accepts(moments, count)) {
+        admitted_structure_moments_=moments;
+      } else {
+        pair_batch_=false;
+        ++unified_structure_rejected_;
+      }
     }
     if (compare_live_real_quote(streams)) {
       select_structure_budget_stock(streams);
@@ -2024,6 +2032,7 @@ class HipExecutionContext : public ExecutionContext {
   std::unique_ptr<backend::hip::NativePairCodec> pair_codec_;
   std::size_t pair_capacity_ = 0;
   bool pair_batch_ = false;
+  std::optional<compression::unified_window::Moments> admitted_structure_moments_;
   std::size_t batch_width_ = 0;
   std::size_t early_nomination_handoffs_ = 0;
   std::size_t bucket_reload_groups_ = 0, bucket_reload_saved_dispatches_ = 0;
@@ -2115,11 +2124,11 @@ class HipExecutionContext : public ExecutionContext {
                        unified_affine_slope_);
   }
 
-  bool unified_pair_allowed() const {
+  compression::unified_window::Moments unified_pair_moments() const {
     compression::unified_window::Moments moments;
     for (std::size_t i=0; i<encode_batch_inputs_.size(); ++i)
       moments.add(pair_codec_->at(i).quality.moments);
-    return unified_accepts(moments, encode_batch_inputs_.size());
+    return moments;
   }
 
   void unified_settle(std::size_t count,

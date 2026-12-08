@@ -203,8 +203,7 @@ bool GroupOperation::advance_pipeline(GroupOperation* successor) {
     ++encode_cursor_;
   }
   // 在途异步 persist 的完成推进(最终 Host 拷贝在此执行)。
-  const bool persists_pending = context_->poll_persists();
-  if (encode_cursor_ < ids_.size() || persists_pending) {
+  if (context_->poll_persists()) {
     return false;
   }
   // 全部输出落定:设备侧 persist/上传按流序,边界 fence 统一收口后输出

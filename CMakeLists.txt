@@ -215,6 +215,7 @@ if(COMPQSIM_WITH_MPI)
   target_link_libraries(compqsim_dist
     PUBLIC compqsim::compqsim compqsim_comm MPI::MPI_CXX
     PRIVATE compqsim_build_config)
+  target_compile_definitions(compqsim_dist PRIVATE COMPQSIM_HAS_HIP=$<BOOL:${COMPQSIM_BUILD_HIP}>)
   if(COMPQSIM_BUILD_HIP)
     target_link_libraries(compqsim_dist PUBLIC compqsim_hip)
   endif()

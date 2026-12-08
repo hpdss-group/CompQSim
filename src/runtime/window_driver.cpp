@@ -52,10 +52,9 @@
 #include "spin_backoff.hpp"
 
 
+#if COMPQSIM_HAS_HIP
 extern "C" void compqsim_final_proof_begin(std::size_t stage, unsigned attempt);
-extern "C" void compqsim_final_proof_clear_inputs();
-extern "C" void compqsim_final_proof_input(const void* pointer, std::uint64_t id);
-extern "C" void compqsim_final_proof_use_stock();
+#endif
 
 namespace compqsim {
 namespace {
@@ -1504,8 +1503,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           attempt_order ? attempt_order->slot_xor() : 0,
           attempt_order ? attempt_order->local_xor() : 0);
     }
+#if COMPQSIM_HAS_HIP
     const bool final_proof=controlled && R==1 && me==0 && std::getenv("COMPQSIM_SHADOW_DEBIT");
     if (final_proof) compqsim_final_proof_begin(si,proposal.attempt);
+#else
+    constexpr bool final_proof = false;
+#endif
 
     if (final_proof) {
       const auto highest_bit = [](std::uint64_t bits) {

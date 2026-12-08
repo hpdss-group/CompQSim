@@ -627,7 +627,7 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
     if (p.templates && p.templates->shared_route_ready) {
       p.real_source_n=p.templates->screened_n;
       p.real_source_imag=p.templates->screened_imag;
-      for (unsigned i=0; i<blocks; ++i) p.real_source_active+=p.templates->h_screen_energy[i].live;
+      p.real_source_active=p.templates->screened_active;
     }
     return false;
   }

@@ -316,6 +316,7 @@ struct TemplateEngine {
   } pending_real_route;
   unsigned route_screen_launches=0, route_preview_launches=0;
   double screened_n=0., screened_imag=0.;
+  unsigned screened_active=0;
   unsigned attempted = 0, kept = 0, quality_rejected = 0, rate_rejected = 0;
   const bool screen_enabled = enabled("COMPQSIM_TEMPLATE_SCREEN");
   const TemplateSubtypeMode subtype_mode = template_subtype_mode();
@@ -387,6 +388,7 @@ struct TemplateEngine {
               NativePairCodec::BudgetStockQuote budget_quote, void* quote_user) {
     ++attempted;
     screened_n=screened_imag=0.;
+    screened_active=0;
     real_route=RealBudgetRoute::kCompare;
     shared_route_ready=false;
     pending_real_route={};
@@ -422,12 +424,10 @@ struct TemplateEngine {
         }
       if (prekey && nominate && !maybe_viable && screened_imag==0. &&
           screened_n>0. && std::isfinite(screened_n)) {
-        // The rejection screen made no keyed proposal. Reuse its exact-real
-        // and support measurements and sample two fixed chunks per block.
+        // Nomination and the selected Real encoder use the same screened support.
+        for (unsigned i=0;i<blocks;++i) screened_active+=h_screen_energy[i].live;
         if (shared_rate_v2_enabled()) {
-          unsigned support=0;
-          for (unsigned i=0;i<blocks;++i) support+=h_screen_energy[i].live;
-          const auto pitch=shared_route_pitch(route_offer,blocks,screened_n,support,
+          const auto pitch=shared_route_pitch(route_offer,blocks,screened_n,screened_active,
                                               route_stock_affine_direction,route_stock_credit);
           // Reuse the template scratch after a certified structural rejection.
           static_assert(hippfpl::detail::real_route_records<=pinned::kChunksPerBlock);

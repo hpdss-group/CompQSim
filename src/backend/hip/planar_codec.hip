@@ -2504,7 +2504,7 @@ struct RateEncodeOptions {
     }
   };
 
-  std::array<long double, 3> budget_actual{};
+  compression::unified_window::Moments budget_actual;
   bool check_budget_output = false;
   struct LatePackStats {
     std::size_t attempts = 0, rejected_attempts = 0, emitted_windows = 0, emitted_slots = 0;
@@ -3322,7 +3322,9 @@ void PlanarCodec::discard_budget_packet() {
 #endif
 }
 
-PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index) {
+PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
+    std::optional<compression::unified_window::Moments>* final_moments) {
+  if (final_moments) final_moments->reset();
   auto& p = *impl_;
   if (p.current_prepared || index != p.next_prepared || index >= p.prepared_count)
     throw std::logic_error("compqsim: invalid prepared block order");
@@ -3382,23 +3384,21 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index) {
   }
 
   if (p.check_budget_output) {
-    const auto& moments = result.quality.moments;
     auto& actual = p.budget_actual;
-    actual[0] += moments.n;
-    actual[1] += moments.o;
-    actual[2] += moments.e;
+    actual.add(result.quality.moments);
     if (p.next_prepared == p.prepared_count) {
       constexpr long double roundoff = 2.e-10L;
-      if (!(actual[0] > 0. && actual[1] > 0.) ||
+      if (!(actual.n > 0. && actual.q > 0.) ||
           !(compression::unified_window::mode()==compression::unified_window::Mode::off
-              ? actual[2] <= p.abs_rate_window_direction * actual[1] * (1. + roundoff)
-              : p.unified_allows(actual[0],actual[1],actual[2])) ||
+              ? actual.error <= p.abs_rate_window_direction * actual.q * (1. + roundoff)
+              : p.unified_allows(actual.n,actual.q,actual.error)) ||
           (!compression::unified_window::stage_gain_requested() &&
-           !(actual[1] >= p.abs_free_offer[1] * actual[0] * (1. - roundoff) &&
-             actual[1] <= p.abs_free_offer[2] * actual[0] * (1. + roundoff))))
+           !(actual.q >= p.abs_free_offer[1] * actual.n * (1. - roundoff) &&
+             actual.q <= p.abs_free_offer[2] * actual.n * (1. + roundoff))))
         throw std::logic_error("compqsim: budget-only writeback disagrees with certified preview");
       ++p.budget_counters.consumed;
       p.check_budget_output = false;
+      if (final_moments) *final_moments = actual;
     }
   }
 

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,7 @@
 #include "backend/hip/complex_view.hpp"
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
+#include "compression/unified_window_budget.hpp"
 
 namespace compqsim::backend::hip {
 
@@ -85,7 +87,9 @@ class PlanarCodec {
   bool live_quote_early_candidate() const;
   bool live_quote_screen_skipped() const;
   void discard_budget_packet();
-  PlanarEncodeResult encode_prepared(std::size_t index);
+  // Outputs the final budget-window moments only on its validated last block.
+  PlanarEncodeResult encode_prepared(std::size_t index,
+      std::optional<compression::unified_window::Moments>* final_moments = nullptr);
   static bool pfpl_encode_preview_enabled();
   void configure_pfpl_direct(double target_squared, double seed_abs);
   void configure_unified_window_credit(long double credit, bool preserve_nomination, double direction, long double affine_direction, long double affine_slope);

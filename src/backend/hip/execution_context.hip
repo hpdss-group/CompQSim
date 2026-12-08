@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -855,6 +856,9 @@ class HipExecutionContext : public ExecutionContext {
         (prepared ? pair_batch_ : pair_codec_->encode_batch({input},trial_bound_));
     const auto* front = prepared ? lowrank_front_results_ : nullptr;
     const auto slot = encode_batch_next_;
+    const bool settle_window = compression::unified_window::mode()!=compression::unified_window::Mode::off &&
+        !exact_trial_ && (!prepared || slot + 1 == encode_batch_inputs_.size());
+    std::optional<compression::unified_window::Moments> final_moments;
     backend::hip::PlanarEncodeResult encoded;
     if (front && (*front)[slot]) {
       const auto& candidate=(*front)[slot];
@@ -864,7 +868,9 @@ class HipExecutionContext : public ExecutionContext {
       encoded=pair_codec_->at(prepared ? slot : 0);
     } else if (prepared) {
       if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
-      encoded=codecs_.codec()->encode_prepared(front ? lowrank_stock_slot_[slot] : slot);
+      // A compacted stock batch describes only the Generic part of a mixed window.
+      encoded=codecs_.codec()->encode_prepared(front ? lowrank_stock_slot_[slot] : slot,
+                                               settle_window && !front ? &final_moments : nullptr);
     } else {
       if (!exact_trial_ && budget_pfpl_stock()) {
         if (shadow_debit_enabled()) {
@@ -874,7 +880,7 @@ class HipExecutionContext : public ExecutionContext {
         codecs_.codec()->prepare_budget_encode_batch({input}, nullptr, nullptr,
             pair_codec_ && pair_codec_->prefer_safe_stock());
         if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
-        encoded=codecs_.codec()->encode_prepared(0);
+        encoded=codecs_.codec()->encode_prepared(0, settle_window ? &final_moments : nullptr);
       } else {
         encoded=exact_trial_ ? codecs_.codec()->encode_raw(input) : codecs_.codec()->encode(input,trial_bound_);
       }
@@ -909,9 +915,7 @@ class HipExecutionContext : public ExecutionContext {
     stats_.codec_validation_ms += encoded.stats.validation_ms;
     stats_.codec_prepare_ms += encoded.stats.prepare_ms;
     append_quality(encoded.quality);
-    if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
-        collect_quality_ && !exact_trial_ && (!prepared || encode_batch_next_==encode_batch_inputs_.size()))
-      unified_settle(prepared ? encode_batch_inputs_.size() : 1);
+    if (settle_window) unified_settle(prepared ? encode_batch_inputs_.size() : 1, final_moments);
     if constexpr (kProfiling) {
       // Count returned block results per trial, including later-rejected stages.
       // Exact Zero blocks are excluded; native plane attempts have a separate counter.
@@ -2185,12 +2189,17 @@ class HipExecutionContext : public ExecutionContext {
     return unified_accepts(moments, encode_batch_inputs_.size());
   }
 
-  void unified_settle(std::size_t count) {
+  void unified_settle(std::size_t count,
+      const std::optional<compression::unified_window::Moments>& final_moments) {
     namespace uw = compression::unified_window;
     if (count>trial_quality_.size()) throw std::logic_error("unified window statistics missing");
     uw::Moments moments;
-    for (std::size_t i=trial_quality_.size()-count; i<trial_quality_.size(); ++i)
-      moments.add(trial_quality_[i].moments);
+    if (final_moments) {
+      moments = *final_moments;
+    } else {
+      for (std::size_t i=trial_quality_.size()-count; i<trial_quality_.size(); ++i)
+        moments.add(trial_quality_[i].moments);
+    }
     uw::GuardedCreditUpdate update;
     if (!unified_accepts(moments,count,&update))
       throw std::logic_error("unified window writeback exceeded its allowance");

@@ -1637,8 +1637,9 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
 }
 
 template<class State>
-void decode(State& p, const NativeDecodeItem* items, unsigned count, hipStream_t queue,
-            Reload* descriptors, unsigned* pending_failures) {
+void decode(State& p, const NativeDecodeItem* items, unsigned count) {
+  const auto queue = p.queue;
+  auto* descriptors = p.host_reload.data();
   for (unsigned i = 0; i < count; ++i) {
     const auto& item = items[i];
     if (!compression::is_real_projection_codec(item.meta->codec) || !item.output.aos)
@@ -1669,9 +1670,8 @@ void decode(State& p, const NativeDecodeItem* items, unsigned count, hipStream_t
     pinned::check(hipGetLastError());
   }
   unsigned failures = 0;
-  pinned::check(hipMemcpyAsync(pending_failures ? pending_failures : &failures, p.failures.data,
+  pinned::check(hipMemcpyAsync(&failures, p.failures.data,
                               sizeof(unsigned), hipMemcpyDeviceToHost, queue));
-  if (pending_failures) return;
   pinned::check(hipStreamSynchronize(queue));
   if (failures) throw std::runtime_error("compqsim: real-only packet failed normal reload");
 }

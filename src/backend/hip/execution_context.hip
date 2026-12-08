@@ -444,49 +444,6 @@ class HipExecutionContext : public ExecutionContext {
         upload_block(rank, block.meta, memory::block_payload_read(block), length);
       decode_block(rank, block.meta);
     };
-    static const bool parallel_reload=[] {
-      const auto* flag=std::getenv("COMPQSIM_PFPL_PARALLEL_BUCKET_RELOAD");
-      return flag && std::strcmp(flag,"1")==0;
-    }();
-    auto real_count=sizes[real];
-    const bool can_overlap=parallel_reload && sizes[pfpl]>1 && real_count>1 &&
-        real_count<=capacity(real) && std::all_of(buckets[real].begin(),buckets[real].begin()+real_count,
-            [](const auto* block) { return block->payload.tier==MemoryTier::kDevice; });
-    if (can_overlap) {
-      ensure_device_window();
-      std::array<backend::hip::NativeDecodeItem,width> items;
-      for (std::size_t i=0;i<real_count;++i) {
-        const auto& block=*buckets[real][i];
-        const auto& meta=block.meta;
-        validate_upload(ranks[real][i],meta,meta.payload_len);
-        const auto* payload=manager.device_read(block.payload);
-        if (!payload) throw std::invalid_argument("compqsim: null device block payload");
-        items[i]={&meta,payload,slot_view(ranks[real][i])};
-        if constexpr (kProfiling) stats_.bytes_h2d+=meta.payload_len;
-      }
-      pair_codec_->start_parallel_real_reload(items.data(),real_count);
-      // PFPL uses independent worker buffers and disjoint destination slots.
-      try {
-        for (std::size_t off=0;off<sizes[pfpl];off+=capacity(pfpl)) {
-          const auto count=std::min(capacity(pfpl),sizes[pfpl]-off);
-          if (count==1) reload_scalar(*buckets[pfpl][off],ranks[pfpl][off]);
-          else reload_native_blocks(0,buckets[pfpl].data()+off,count,ranks[pfpl].data()+off);
-        }
-        const auto join_started=std::chrono::steady_clock::now();
-        pair_codec_->finish_parallel_real_reload();
-        const auto join=milliseconds_since(join_started);
-        stats_.codec_decode_ms+=join;
-        parallel_reload_join_ms_+=join;
-        stats_.native_batched_reload_streams+=real_count;
-        record_batch_width(real_count,real_count);
-      } catch (...) {
-        try { pair_codec_->finish_parallel_real_reload(); } catch (...) {}
-        throw;
-      }
-      sizes[pfpl]=sizes[real]=0;
-      ++parallel_reload_groups_;
-      parallel_reload_packets_+=real_count;
-    }
     for (auto kind : {pfpl, real, pair, pattern, lowrank}) {
       for (std::size_t off = 0; off < sizes[kind]; off += capacity(kind)) {
         const auto size = std::min(capacity(kind), sizes[kind] - off);
@@ -789,12 +746,6 @@ class HipExecutionContext : public ExecutionContext {
     if (early_nomination_handoffs_) {
       std::fprintf(stderr,"PFPL_OVERLAP_NOMINATION early_handoffs=%zu\n",early_nomination_handoffs_);
       early_nomination_handoffs_ = 0;
-    }
-    if (parallel_reload_groups_) {
-      std::fprintf(stderr,"PFPL_PARALLEL_BUCKET groups=%zu packets=%zu join_ms=%.6f\n",
-                   parallel_reload_groups_,parallel_reload_packets_,parallel_reload_join_ms_);
-      parallel_reload_groups_=parallel_reload_packets_=0;
-      parallel_reload_join_ms_=0.;
     }
     if (bucket_reload_groups_) {
       std::fprintf(stderr, "PFPL_BUCKET_RELOAD groups=%zu saved_dispatches=%zu\n",
@@ -2031,8 +1982,6 @@ class HipExecutionContext : public ExecutionContext {
   std::size_t batch_width_ = 0;
   std::size_t early_nomination_handoffs_ = 0;
   std::size_t bucket_reload_groups_ = 0, bucket_reload_saved_dispatches_ = 0;
-  std::size_t parallel_reload_groups_ = 0, parallel_reload_packets_ = 0;
-  double parallel_reload_join_ms_ = 0.;
   std::uint64_t encode_batch_first_rank_ = 0;
   unsigned encode_batch_bank_ = 0;
   std::size_t encode_batch_next_ = 0;

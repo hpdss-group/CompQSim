@@ -245,39 +245,8 @@ unsigned quoted_nested(const native_pair_rate::Chunk* chunks,unsigned count) {
 
 }  // namespace
 
-struct ParallelRealReload {
-  hipStream_t queue = nullptr;
-  hipEvent_t ready = nullptr;
-  Reload* descriptors = nullptr;
-  unsigned* failures = nullptr;
-  bool active = false;
-
-  explicit ParallelRealReload(std::size_t capacity) {
-    try {
-      pinned::check(hipStreamCreateWithFlags(&queue, hipStreamNonBlocking));
-      pinned::check(hipEventCreateWithFlags(&ready, hipEventDisableTiming));
-      void* metadata = nullptr;
-      pinned::check(hipHostMalloc(&metadata, capacity * sizeof(Reload) + sizeof(unsigned),
-                                  hipHostMallocDefault));
-      descriptors = static_cast<Reload*>(metadata);
-      failures = reinterpret_cast<unsigned*>(descriptors + capacity);
-    } catch (...) {
-      release();
-      throw;
-    }
-  }
-  ~ParallelRealReload() { release(); }
-  void release() noexcept {
-    if (queue) static_cast<void>(hipStreamSynchronize(queue));
-    if (descriptors) static_cast<void>(hipHostFree(descriptors));
-    if (ready) static_cast<void>(hipEventDestroy(ready));
-    if (queue) static_cast<void>(hipStreamDestroy(queue));
-  }
-};
-
 struct NativePairCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
-  std::unique_ptr<ParallelRealReload> parallel_reload;
   Impl(std::size_t count,hipStream_t queue) : count(count), queue(queue),
     reps(count*kReps), labels(count*pair::kBlockScalars),
     spinors(direction_ablated ? 0 : count*kTiles), totals(direction_ablated ? 0 : count*kTiles),
@@ -450,12 +419,10 @@ std::uint64_t NativePairCodec::host_bytes(std::size_t count) {
        enabled("COMPQSIM_REAL_PREVIEW_SPLIT")) && enabled("COMPQSIM_REAL_WIRE") &&
       (enabled("COMPQSIM_REAL_WIRE_DIRECT") || enabled("COMPQSIM_REAL_WIRE_PREVIEW"))
       ? sizeof(real_codec::RealPreviewReadback)+count*sizeof(real_codec::RealPreviewRecord) : 0u;
-  const auto reload_bytes=enabled("COMPQSIM_PFPL_PARALLEL_BUCKET_RELOAD") ?
-      sizeof(ParallelRealReload)+count*sizeof(Reload)+sizeof(unsigned) : 0u;
   const auto joint_bytes=real_preview_bytes && real_codec::real_joint_readback_enabled(count)
       ? sizeof(real_codec::RealJointRecords)+sizeof(real_codec::RealJointReadback) : 0u;
   const auto direction_bytes=enabled("COMPQSIM_ABLATE_PAIR_DIRECTION") ? 0u : count*sizeof(std::uint16_t);
-  return joint_bytes + reload_bytes + real_preview_bytes + direction_bytes +
+  return joint_bytes + real_preview_bytes + direction_bytes +
       (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::host_bytes(count) : 0u) +
       sizeof(Impl)+count*(sizeof(Initial)+kPilotTiles*kBits*sizeof(double)+sizeof(pair::Block)+
                             sizeof(Reload)+sizeof(PlanarEncodeResult)+sizeof(unsigned)+
@@ -1074,7 +1041,7 @@ void NativePairCodec::decode(const NativeDecodeItem* items,std::size_t count) {
   auto& p=*impl_;
   if (!count || count>p.count) throw std::invalid_argument("compqsim: invalid pair reload batch");
   if (compression::is_real_projection_codec(items[0].meta->codec)) {
-    real_codec::decode(p, items, unsigned(count), p.queue, p.host_reload.data(), nullptr);
+    real_codec::decode(p, items, unsigned(count));
     return;
   }
   if (items[0].meta->codec == compression::kCodecTemplate) {
@@ -1143,33 +1110,6 @@ bool NativePairCodec::real_comparison_deferred() const {
 
 bool NativePairCodec::prefer_safe_stock() const {
   return impl_->prefer_safe_stock;
-}
-
-void NativePairCodec::start_parallel_real_reload(const NativeDecodeItem* items, std::size_t count) {
-  auto& p=*impl_;
-  if (!count || count>p.count) throw std::invalid_argument("compqsim: invalid parallel Real reload batch");
-  if (!p.parallel_reload) p.parallel_reload=std::make_unique<ParallelRealReload>(p.count);
-  auto& async=*p.parallel_reload;
-  if (async.active) throw std::logic_error("compqsim: parallel Real reload already active");
-  pinned::check(hipEventRecord(async.ready,p.queue));
-  pinned::check(hipStreamWaitEvent(async.queue,async.ready,0));
-  async.active=true;
-  try {
-    real_codec::decode(p,items,unsigned(count),async.queue,async.descriptors,async.failures);
-  } catch (...) {
-    static_cast<void>(hipStreamSynchronize(async.queue));
-    async.active=false;
-    throw;
-  }
-}
-
-void NativePairCodec::finish_parallel_real_reload() {
-  auto& async=*impl_->parallel_reload;
-  if (!async.active) return;
-  const auto status=hipStreamSynchronize(async.queue);
-  async.active=false;
-  pinned::check(status);
-  if (*async.failures) throw std::runtime_error("compqsim: real-only packet failed normal reload");
 }
 
 void NativePairCodec::report_trial() {

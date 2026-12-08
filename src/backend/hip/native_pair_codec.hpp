@@ -25,8 +25,6 @@ class NativePairCodec {
                     LiveRealStockWins live_real_stock_wins=nullptr);
   const PlanarEncodeResult& at(std::size_t index) const;
   void decode(const NativeDecodeItem* items, std::size_t count);
-  void start_parallel_real_reload(const NativeDecodeItem* items, std::size_t count);
-  void finish_parallel_real_reload();
   void configure_budget_baseline(double energy, std::uint64_t amplitudes);
   std::uint64_t real_comparison_quote() const;
   bool real_comparison_was_raw() const;

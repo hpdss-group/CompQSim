@@ -99,16 +99,6 @@ ErrorController::ErrorController(double fidelity_error_budget,
     throw std::invalid_argument("compqsim: invalid compression error controller options");
   }
   angle_cap_ = std::acos(std::sqrt((1.0 - loss_) / (1.0 + loss_)));
-  // Store the cap in actual measured-angle units, just like used_angle_.
-  angle_cap_ *= angle_usage_ratio();
-}
-
-double ErrorController::angle_usage_ratio() const noexcept {
-  return kFidelityAngleUsageRatio;
-}
-
-double ErrorController::budget_angle(double actual_angle) const noexcept {
-  return actual_angle / angle_usage_ratio();
 }
 
 bool ErrorController::satisfies_lower_budget(double lower_log_overlap, double delta) const {
@@ -143,9 +133,8 @@ double ErrorController::initial_budget_abs_seed(std::uint64_t amplitudes) const 
 
   // The virgin ledger has unit norm and zero accumulated angle. Use the
   // tighter of the next-stage allowance and the share of the terminal one.
-  const double q = angle_usage_ratio();
-  const double prefix_cap = q * std::asin(std::sqrt(first.delta));
-  const double terminal_cap = q * std::asin(std::sqrt(loss_));
+  const double prefix_cap = std::asin(std::sqrt(first.delta));
+  const double terminal_cap = std::asin(std::sqrt(loss_));
   const double angle = std::min(prefix_cap,
       remaining_angle_share(strategy_, terminal_cap, 0.0, stage_count_));
   return kMargin * std::sin(angle) / std::sqrt(2.0 * double(amplitudes));
@@ -157,7 +146,7 @@ bool ErrorController::accepts_increment(double alpha, double log_norm) const {
 
 bool ErrorController::accepts_interval(double alpha, double lower, double upper) const {
   if (complete()) return false;
-  const double a = budget_angle(accumulated_angle(strategy_, used_angle_, alpha));
+  const double a = accumulated_angle(strategy_, used_angle_, alpha);
   const double lo = used_log_norm_lower_ + lower;
   const double hi = used_log_norm_upper_ + upper;
   const double delta = proposal().delta;
@@ -305,7 +294,7 @@ double ErrorController::predict_compensated_factor(const StageQuality& corrected
   const double pad = std::max(std::abs(corrected.log_norm_lower),
                               std::abs(corrected.log_norm_upper));
   const auto remaining = stage_count_ - completed_stages_;
-  const double log_cos = std::log(std::cos(budget_angle(used_angle_)));
+  const double log_cos = std::log(std::cos(used_angle_));
   const double slack = used_log_norm_lower_ + 2.0 * log_cos - std::log1p(-next.delta);
   const double upper_slack = std::log1p(next.delta) - used_log_norm_upper_;
   if (!(slack > 0.0) || !std::isfinite(slack) || !(upper_slack > 0.0) ||
@@ -318,7 +307,7 @@ double ErrorController::predict_compensated_factor(const StageQuality& corrected
   const auto physical_cap = [&](double log_cos_limit) {
     const double cosine = std::nextafter(
         std::clamp(std::exp(log_cos_limit), 0.0, 1.0), 1.0);
-    return angle_usage_ratio() * std::acos(cosine);
+    return std::acos(cosine);
   };
   const double allowed = std::min(
       remaining_angle_share(strategy_, physical_cap(local_log_cos), used_angle_, 1),
@@ -358,7 +347,7 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
   if (!(c > 0.0) || !std::isfinite(c) || !std::isfinite(b) ||
       !(r >= 0.0) || !std::isfinite(r)) return factor_;
 
-  const double log_cos = std::log(std::cos(budget_angle(used_angle_)));
+  const double log_cos = std::log(std::cos(used_angle_));
   const double lower_slack = used_log_norm_lower_ + 2.0 * log_cos - std::log1p(-next.delta);
   const double upper_slack = std::log1p(next.delta) - used_log_norm_upper_;
   const double angle_share = remaining_angle_share(
@@ -378,7 +367,7 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
     const double orthogonal_fraction = s * s * r / norm_ratio;
     if (!(orthogonal_fraction >= 0.0) || orthogonal_fraction > 1.0) return false;
     const double alpha = std::asin(std::sqrt(orthogonal_fraction));
-    const double next_angle = budget_angle(accumulated_angle(strategy_, used_angle_, alpha));
+    const double next_angle = accumulated_angle(strategy_, used_angle_, alpha);
     if (!(next_angle < kHalfPi)) return false;
     const double log_norm = std::log1p(norm_change);
     const double lower_cost = -log_norm +
@@ -391,7 +380,7 @@ double ErrorController::predict_next_factor(const StageQuality& quality,
     // credit against angular loss; negative drift must still be reserved. The
     // upper certificate separately budgets every predicted norm increment.
     // This is only a proposal forecast, never a replacement for real acceptance.
-    const double terminal_angle = budget_angle(forecast_angle(strategy_, used_angle_, alpha, remaining));
+    const double terminal_angle = forecast_angle(strategy_, used_angle_, alpha, remaining);
     const double norm_drift = double(remaining) * log_norm;
     if (!(terminal_angle < kHalfPi) || !std::isfinite(norm_drift)) return false;
     return satisfies_lower_budget(used_log_norm_lower_ + std::min(0.0, norm_drift) +

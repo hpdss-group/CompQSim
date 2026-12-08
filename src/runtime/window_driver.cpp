@@ -352,8 +352,6 @@ void configure_unified_affine(ExecutionContext& context,
     context.configure_unified_affine(0.L,0.L);
     return;
   }
-  if (controller.angle_usage_ratio()!=1.)
-    throw std::invalid_argument("affine window pilot requires unit angle usage ratio");
   namespace uw = compression::unified_window;
   if (uw::guarded_requested()) {
     const long double u=controller.used_angle(), lower=controller.used_log_norm_lower(),
@@ -447,7 +445,7 @@ PairOffer native_pair_offer(const Options& options, const compression::ErrorCont
   const double lower = control.used_log_norm_lower();
   const double upper = control.used_log_norm_upper();
   const double used = control.used_angle();
-  const double log_cos = std::log(std::cos(control.budget_angle(used)));
+  const double log_cos = std::log(std::cos(used));
   const auto remaining = stages-proposal.stage;
   const double current_room = lower+2.*log_cos-std::log1p(-proposal.delta);
   const double terminal_room = lower+2.*log_cos-std::log1p(-loss);
@@ -461,7 +459,7 @@ PairOffer native_pair_offer(const Options& options, const compression::ErrorCont
   const double negative = .125*std::min(current_room,terminal_room/remaining);
   const double positive = .90*upper_room;
   const auto physical_cap = [&](double log_limit) {
-    return control.angle_usage_ratio()*std::acos(std::clamp(std::exp(.5*log_limit),0.,1.));
+    return std::acos(std::clamp(std::exp(.5*log_limit),0.,1.));
   };
   const double current = physical_cap(std::log1p(-proposal.delta)-lower+negative);
   const double terminal = physical_cap(std::log1p(-loss)-lower+remaining*negative);
@@ -478,9 +476,8 @@ PairOffer native_pair_offer(const Options& options, const compression::ErrorCont
 std::array<double, 2> modeled_overlap_interval(
     const compression::ErrorController& controller,
     const compression::StageQuality& quality) {
-  const double accumulated = compression::accumulated_angle(
+  const double angle = compression::accumulated_angle(
       controller.strategy(), controller.used_angle(), quality.alpha);
-  const double angle = controller.budget_angle(accumulated);
   const double lower = quality.norm_interval ? quality.log_norm_lower : quality.log_norm;
   const double upper = quality.norm_interval ? quality.log_norm_upper : quality.log_norm;
   return {std::exp(controller.used_log_norm_lower() + lower) * std::pow(std::cos(angle), 2),
@@ -1785,7 +1782,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         // Before commit/reject: measure prediction surprise against the actual
         // room left by the previously accepted state at this stage's boundary.
         lower_slack = controller.used_log_norm_lower() +
-            2.0 * std::log(std::cos(controller.budget_angle(controller.used_angle()))) - std::log1p(-proposal.delta);
+            2.0 * std::log(std::cos(controller.used_angle())) - std::log1p(-proposal.delta);
         upper_slack = std::log1p(proposal.delta) - controller.used_log_norm_upper();
         compression::DynamicLambdaTrace trace;
         if (proposal.exact) {
@@ -1854,7 +1851,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           (transaction.rejected_tail_factor() == 0.0 ||
            proposal.factor < transaction.rejected_tail_factor()))
         transaction.set_rejected_tail_factor(proposal.factor);
-      const double probe_angle = controller.budget_angle(controller.used_angle() + quality.alpha);
+      const double probe_angle = controller.used_angle() + quality.alpha;
       const double probe_log_lower = controller.used_log_norm_lower() +
           (quality.norm_interval ? quality.log_norm_lower : quality.log_norm);
       const double probe_log_upper = controller.used_log_norm_upper() +
@@ -2015,7 +2012,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.cumulative_log_norm_lower = controller.used_log_norm_lower();
         trial.cumulative_log_norm_upper = controller.used_log_norm_upper();
         trial.certificate_lower = std::exp(controller.used_log_norm_lower()) *
-                                  std::pow(std::cos(controller.budget_angle(controller.used_angle())), 2);
+                                  std::pow(std::cos(controller.used_angle()), 2);
         trial.certificate_upper = std::exp(controller.used_log_norm_upper());
         stats.compression_trials.push_back(trial);
       }

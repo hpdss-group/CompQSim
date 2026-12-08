@@ -114,7 +114,7 @@ TEST_CASE("terminal target rechecks actual rounded gain against the raw H interv
   const auto actual = multiply(output, target.gain);
   const double actual_h = 1-std::abs(std::norm(std::complex<double>(actual[0]))-1);
   const double lower = std::exp(c.used_log_norm_lower())
-      * std::pow(std::cos(c.budget_angle(c.used_angle())), 2);
+      * std::pow(std::cos(c.used_angle()), 2);
   const double upper = std::exp(c.used_log_norm_upper());
   CHECK(actual_h >= std::min(lower, 2-upper)-1e-12);
   CHECK(actual_h >= .999);

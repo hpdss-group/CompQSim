@@ -110,10 +110,6 @@ class ErrorController {
   double used_log_norm() const noexcept { return used_log_norm_; }
   double used_log_norm_lower() const noexcept { return used_log_norm_lower_; }
   double used_log_norm_upper() const noexcept { return used_log_norm_upper_; }
-  // Policy angular allowance only: the ledger retains measured angles while
-  // acceptance and forecasts evaluate their once-scaled budget equivalent.
-  double angle_usage_ratio() const noexcept;
-  double budget_angle(double actual_angle) const noexcept;
 
  private:
   bool satisfies_lower_budget(double lower_log_overlap, double delta) const;

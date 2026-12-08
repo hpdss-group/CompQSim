@@ -8,9 +8,6 @@
 
 namespace compqsim::compression {
 
-// Fixed margins of the four accepted profiles. These scale model allowances
-// and retry proposals; the ledger always retains the actually measured angle.
-inline constexpr double kFidelityAngleUsageRatio = 1.0;
 inline constexpr double kCompensatedRetryRatio = .90;
 
 // Shared by the controller and runtime terminal-gain/response forecasts. RSS

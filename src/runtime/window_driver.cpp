@@ -729,31 +729,32 @@ bool all_zero_inputs(const std::vector<const compression::CompressedBlock*>& blo
   });
 }
 
+// The admitted window is a contiguous prefix of at most one rank cycle.
+// Both executor policies rotate by one rank at each subsequent group.
+std::optional<std::uint64_t> local_window_group(const WindowSchedule& window, int rank, int ranks) {
+  int offset = rank - window.executor(window.first_group());
+  if (offset < 0) offset += ranks;
+  const auto index = static_cast<std::uint64_t>(offset);
+  if (index >= window.group_count()) return std::nullopt;
+  return window.first_group() + index;
+}
+
 // A window owns at most one group on this rank. Persistence and publication
 // remain ordered even when the next admitted window supplies a second bank.
 template<class PrepareWindow, class PrepareNext, class PollNext>
-std::vector<compression::CompressedBlock> compute_window_groups(
+std::vector<compression::CompressedBlock> compute_window_group(
     const Stage& stage, std::size_t stage_index, const StagePreparation& prep,
-    const BlockGroupIterator& it, const WindowSchedule& window, const Options& options,
+    const BlockGroupIterator& it, std::optional<std::uint64_t> group, const Options& options,
     ExecutionContext& context, const WindowInputs& inputs,
     const CompressedState& state, std::uint64_t bpg, std::uint64_t capacity_bound,
     int me, RunStats& stats,
     bool allow_zero_skip, GroupOperation* prepared, bool gate_before_admit,
     PrepareWindow&& prepare_window, PrepareNext&& prepare_next, PollNext&& poll_next) {
   if (!gate_before_admit) prepare_window();
-  std::uint64_t my_outputs = 0;
-  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
-    if (window.executor(g) == me) {
-      my_outputs += bpg;
-    }
-  }
   std::vector<compression::CompressedBlock> outputs;
-  outputs.reserve(static_cast<std::size_t>(my_outputs));
-
-  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
-    if (window.executor(g) != me) {
-      continue;
-    }
+  if (group) {
+    outputs.reserve(static_cast<std::size_t>(bpg));
+    const auto g = *group;
     auto group_inputs = prepared ? std::vector<const compression::CompressedBlock*>{}
                                  : group_input_blocks(it, g, bpg, inputs, state);
     const bool all_zero = !prepared && allow_zero_skip && all_zero_inputs(group_inputs);
@@ -807,7 +808,7 @@ std::vector<compression::CompressedBlock> compute_window_groups(
   }
   // Every rank participates in the same window collectives, including ranks
   // with no local group in a shortened window.
-  if (gate_before_admit && my_outputs == 0) prepare_window();
+  if (gate_before_admit && !group) prepare_window();
   return outputs;
 }
 
@@ -1201,6 +1202,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage&
         inputs = collect_inputs(input_op.complete(), window, flow);
       }
 
+      const auto local_group = local_window_group(window, me, R);
       const auto next_cursor = cursor + window.group_count();
       auto prepare_window = [&] {
         if (next_cursor >= group_count) return;
@@ -1213,9 +1215,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage&
                                        std::uint64_t{0});
         }
         if (options.host_memory_budget_mb != 0 || kContractChecks) {
-          std::uint64_t pending_blocks = 0;
-          for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g)
-            if (window.executor(g) == me) pending_blocks += bpg;
+          const auto pending_blocks = local_group ? bpg : 0;
           pending_payload = pending_blocks *
               memory::MemoryManager::round_capacity(capacity_bound);
           pending_meta = pending_blocks *
@@ -1248,9 +1248,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage&
           if (R > 1) return nullptr;
         }
         const auto& next = prefetch.window;
-        auto g = next.first_group();
-        while (g < next.end_group() && next.executor(g) != me) ++g;
-        if (g == next.end_group()) return nullptr;
+        const auto group = local_window_group(next, me, R);
+        if (!group) return nullptr;
+        const auto g = *group;
 
         const bool all_ready = prefetch.op.poll();
         if (!all_ready) {
@@ -1291,8 +1291,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage&
       };
 
       // The existing per-packet writeback and window publication are common.
-      std::vector<compression::CompressedBlock> outputs = compute_window_groups(
-          stage, si, prep, it, window, options, context, inputs, state, bpg, capacity_bound,
+      std::vector<compression::CompressedBlock> outputs = compute_window_group(
+          stage, si, prep, it, local_group, options, context, inputs, state, bpg, capacity_bound,
           me, stats,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
           early_gate && next_cursor < group_count, prepare_window, prepare_next, poll_next);

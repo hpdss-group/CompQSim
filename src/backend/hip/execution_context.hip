@@ -1416,17 +1416,19 @@ class HipExecutionContext : public ExecutionContext {
 
   void synchronize() override {
     if constexpr (kProfiling) {
-      if (device_window_open_) {
+      if (device_window_open_)
         hip_check(hipEventRecord(device_end_, stream_), "hipEventRecord(device end)");
-        hip_check(hipEventSynchronize(device_end_), "hipEventSynchronize(device end)");
+    }
+    hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize");
+    if constexpr (kProfiling) {
+      if (device_window_open_) {
         float elapsed = 0.0f;
         hip_check(hipEventElapsedTime(&elapsed, device_start_, device_end_), "hipEventElapsedTime");
         stats_.device_ms += double(elapsed);
         device_window_open_ = false;
       }
+      stats_.host_submit_ms = host_submit_ms_;
     }
-    hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize");
-    if constexpr (kProfiling) stats_.host_submit_ms = host_submit_ms_;
   }
 
   const RunStats& stats() const override { return stats_; }

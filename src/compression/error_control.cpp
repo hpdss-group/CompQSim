@@ -108,6 +108,11 @@ bool ErrorController::satisfies_lower_budget(double lower_log_overlap, double de
   return lower_log_overlap >= std::log1p(-delta);
 }
 
+double ErrorController::stage_loss_limit() const noexcept {
+  return loss_ * (static_cast<double>(completed_stages_ + 1) /
+                  static_cast<double>(stage_count_));
+}
+
 TrialProposal ErrorController::proposal() const {
   if (complete()) {
     throw std::logic_error("compqsim: no compression stage remains");
@@ -116,8 +121,7 @@ TrialProposal ErrorController::proposal() const {
   out.stage = completed_stages_;
   out.attempt = attempt_;
   out.factor = factor_;
-  out.delta = loss_ * (static_cast<double>(completed_stages_ + 1) /
-                       static_cast<double>(stage_count_));
+  out.delta = stage_loss_limit();
   out.tau = std::sin(remaining_angle_share(strategy_, angle_cap_, used_angle_,
                                            stage_count_ - completed_stages_));
   out.exact = attempt_ >= kLossyAttempts ||
@@ -149,7 +153,7 @@ bool ErrorController::accepts_interval(double alpha, double lower, double upper)
   const double a = accumulated_angle(strategy_, used_angle_, alpha);
   const double lo = used_log_norm_lower_ + lower;
   const double hi = used_log_norm_upper_ + upper;
-  const double delta = proposal().delta;
+  const double delta = stage_loss_limit();
   return std::isfinite(a) && std::isfinite(lo) && std::isfinite(hi) &&
          lower <= upper && a >= 0.0 && a < kHalfPi &&
          satisfies_lower_budget(lo + 2.0 * std::log(std::cos(a)), delta) &&

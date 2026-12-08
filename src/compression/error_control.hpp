@@ -112,6 +112,7 @@ class ErrorController {
   double used_log_norm_upper() const noexcept { return used_log_norm_upper_; }
 
  private:
+  double stage_loss_limit() const noexcept;
   bool satisfies_lower_budget(double lower_log_overlap, double delta) const;
   bool accepts_increment(double alpha, double log_norm) const;
   bool accepts_interval(double alpha, double lower, double upper) const;

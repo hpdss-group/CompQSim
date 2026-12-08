@@ -743,10 +743,6 @@ class HipExecutionContext : public ExecutionContext {
       std::fprintf(stderr,"SHADOW_STAGE_END stage=%zu windows=%zu\n",lowrank_stage_,shadow_window_);
     if (auto* codec = codecs_.codec()) codec->report_block_abs_trial();
     if (pair_codec_) pair_codec_->report_trial();
-    if (early_nomination_handoffs_) {
-      std::fprintf(stderr,"PFPL_OVERLAP_NOMINATION early_handoffs=%zu\n",early_nomination_handoffs_);
-      early_nomination_handoffs_ = 0;
-    }
     if (bucket_reload_groups_) {
       std::fprintf(stderr, "PFPL_BUCKET_RELOAD groups=%zu saved_dispatches=%zu\n",
                    bucket_reload_groups_, bucket_reload_saved_dispatches_);
@@ -1219,19 +1215,6 @@ class HipExecutionContext : public ExecutionContext {
     lowrank_batch_ms_ = 0.;
     std::size_t streams = 0;
     live_stock_sizes_.clear();
-    static const bool overlap_nomination = [] {
-      const auto* flag = std::getenv("COMPQSIM_PFPL_OVERLAP_NOMINATION");
-      return flag && std::strcmp(flag, "1") == 0;
-    }();
-    if (after_submit && overlap_nomination && budget_pfpl_stock()) {
-      // Input descriptors already refer to this bank. The callback only
-      // queues gates on the admitted other bank and restores this selection.
-      after_submit(user);
-      if (banks_->current_bank() != bank || banks_->gate_submission_active())
-        throw std::logic_error("compqsim: nomination callback did not restore the encoding workspace");
-      after_submit = nullptr;
-      ++early_nomination_handoffs_;
-    }
     const auto budget_quote=budget_pfpl_stock() ? &quote_structure_budget_stock : nullptr;
     static const bool prekey_rate_quote=[] {
       const auto* option=std::getenv("COMPQSIM_PROOF_PREKEY_RATE_V2");
@@ -1980,7 +1963,6 @@ class HipExecutionContext : public ExecutionContext {
   bool pair_batch_ = false;
   std::optional<compression::unified_window::Moments> admitted_structure_moments_;
   std::size_t batch_width_ = 0;
-  std::size_t early_nomination_handoffs_ = 0;
   std::size_t bucket_reload_groups_ = 0, bucket_reload_saved_dispatches_ = 0;
   std::uint64_t encode_batch_first_rank_ = 0;
   unsigned encode_batch_bank_ = 0;

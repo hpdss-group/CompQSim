@@ -904,8 +904,9 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
     return AdmitResult{cand_size, true};
   }
   std::uint64_t w = cand_size;
+  std::vector<std::uint64_t> footprints;
   if (check_transient) {
-    const std::vector<std::uint64_t> footprints = transient_footprints(
+    footprints = transient_footprints(
         it, candidate, source, state, bpg, capacity_bound, me);
     w = longest_admissible_prefix(footprints, window_budget);
   }
@@ -943,12 +944,14 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   }
   // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
   // a component-wise reduction. Include current and next transient allocations.
-  const auto next_footprints = transient_footprints(
-      it, candidate.prefix(w), source, state, bpg, capacity_bound, me);
-  const auto next_bytes = std::accumulate(next_footprints.begin(), next_footprints.end(),
-                                         std::uint64_t{0});
-  const bool pf = window_budget == 0 ||
-      (coexistence_bytes <= window_budget && next_bytes <= window_budget - coexistence_bytes);
+  bool pf = true;
+  if (window_budget != 0) {
+    // Persistent admission may shorten w, but the same prefix retains its
+    // executors and per-group footprints.
+    const auto next_bytes = std::accumulate(footprints.begin(), footprints.begin() + w,
+                                           std::uint64_t{0});
+    pf = coexistence_bytes <= window_budget && next_bytes <= window_budget - coexistence_bytes;
+  }
   const auto decided_w = communication::allreduce_min_u64(w);
   const bool decided_pf = communication::allreduce_and(pf);
   if (me == 0) trace_admit(stage_index, cand_size, decided_w);

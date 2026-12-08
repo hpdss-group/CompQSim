@@ -32,13 +32,10 @@ class BatchCodecF32 final {
   // An optional PFPL Raw preview is written from the selected QABS words
   // and raw chunks. Use a disjoint device buffer with the decoded slot stride.
   void submit_compression(const float* input, void* packets, std::size_t count,
-                          float bound, float* encoded_preview, bool defer_payload = false);
+                          float bound, float* encoded_preview);
   // PFPL Raw/XOR only. The count FP32 bounds are copied during submit.
   void submit_compression(const float* input, void* packets, std::size_t count,
                           const float* packet_bounds, float* encoded_preview);
-  // Finish a deferred quote before emitting its payload on the consumer stream.
-  // A later submission may supersede an unmaterialized quote.
-  bool materialize_compression(void* packets, hipStream_t consumer_stream);
   void finish_compression(std::size_t* lengths, bool defer_invalid_extent = false);
   void submit_decompression(const void* packets, const std::size_t* lengths,
                             float* output, std::size_t count, double required_bound = 0.0);

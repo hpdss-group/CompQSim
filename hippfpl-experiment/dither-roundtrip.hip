@@ -29,7 +29,7 @@ std::uint32_t word(const unsigned char* p) {
   std::memcpy(&value, p, sizeof(value));
   return value;
 }
-void run(bool rice, bool predict, bool defer, hipStream_t stream) {
+void run(bool rice, bool predict, hipStream_t stream) {
   ::setenv("COMPQSIM_PFPL_RICE", rice ? "1" : "0", 1);
   ::setenv("COMPQSIM_PFPL_PREDICT", predict ? "1" : "0", 1);
   constexpr unsigned count = 4, n = 131072;
@@ -55,10 +55,9 @@ void run(bool rice, bool predict, bool defer, hipStream_t stream) {
   x[n+777]=17.f;
   check(hipMemcpy(in.p,x.data(),x.size()*sizeof(float),hipMemcpyHostToDevice));
   hippfpl::detail::set_dither_grid_scope(true);
-  codec.submit_compression(in.f(), packets.p, count, half, preview.f(), defer);
+  codec.submit_compression(in.f(), packets.p, count, half, preview.f());
   std::array<std::size_t,count> lengths{};
   codec.finish_compression(lengths.data());
-  if (defer) need(codec.materialize_compression(packets.p, stream),"deferred write failed");
   check(hipStreamSynchronize(stream));
   hippfpl::detail::set_dither_grid_scope(false);
   std::vector<unsigned char> wire(count*mem.packet_stride);
@@ -94,8 +93,8 @@ int main() try {
   ::setenv("COMPQSIM_DITHER_GRID","1",1);
   hipStream_t stream;
   check(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
-  run(false,false,false,stream);
-  run(true,true,true,stream);
+  run(false,false,stream);
+  run(true,true,stream);
   check(hipStreamDestroy(stream));
   std::cout << "DITHER_ROUNDTRIP_PASS\n";
   return 0;

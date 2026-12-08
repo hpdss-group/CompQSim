@@ -637,79 +637,6 @@ __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
 }
 
 
-// Temporarily store per-chunk Rice plans behind the actual packet directory.
-// The payload is copied here only after the emit kernel has read every plan.
-__device__ RicePlan* cached_rice_plans(byte* packet, unsigned chunks, unsigned chunk) {
-  const auto prefix = (16u + 2u * chunks + 7u) & ~7u;
-  return reinterpret_cast<RicePlan*>(packet + prefix) + chunk * batch_rice_groups;
-}
-
-
-__device__ void copy_deferred_wire(byte* destination, const byte* source, int bytes) {
-  if (!(reinterpret_cast<std::uintptr_t>(destination) & 7u)) {
-    auto* output_words = reinterpret_cast<unsigned long long*>(destination);
-    const auto* input_words = reinterpret_cast<const unsigned long long*>(source);
-    for (int i = threadIdx.x; i < bytes / 8; i += TPB) output_words[i] = input_words[i];
-    const int tail = bytes & 7;
-    if (int(threadIdx.x) < tail)
-      destination[bytes - tail + threadIdx.x] = source[bytes - tail + threadIdx.x];
-  } else {
-    for (int i = threadIdx.x; i < bytes; i += TPB) destination[i] = source[i];
-  }
-}
-
-__device__ RicePlan* direct_rice_plans(void* plans, unsigned chunks, std::size_t packet,
-                                       unsigned chunk) {
-  static_assert(sizeof(RicePlan) == batch_deferred_rice_plan_bytes);
-  return static_cast<RicePlan*>(plans) + (packet * chunks + chunk) * batch_rice_groups;
-}
-
-template <bool Predict, bool Direct = false>
-__global__ __launch_bounds__(TPB) void emit_cached_chunks(
-    unsigned char* scratch, unsigned char* packets, int bytes, int chunks,
-    std::size_t input_stride, std::size_t packet_stride, const int* sizes,
-    const int* offsets = nullptr, void* rice_plans = nullptr) {
-  const auto packet = std::size_t(blockIdx.y);
-  const auto encoded = sizes[packet];
-  const auto extent = encoded & batch_rice_size_mask;
-  if (!extent || (encoded & (1 << 26)) || extent + 8 >= bytes) return;
-  auto* packet_bytes = packets + packet * packet_stride;
-  const auto entry = reinterpret_cast<const unsigned short*>(packet_bytes + 16)[blockIdx.x];
-  const int length = entry & batch_extent_mask;
-  auto* saved = scratch + packet * input_stride + blockIdx.x * CS;
-  auto* destination = saved;
-  if constexpr (Direct) destination = packet_bytes + offsets[packet * chunks + blockIdx.x];
-  if (length == CS) {
-    if constexpr (Direct) copy_deferred_wire(destination, saved, CS);
-    return;
-  }
-
-  __shared__ long long work[3 * (CS / sizeof(long long))];
-  auto* labels = reinterpret_cast<byte*>(work);
-  auto* temporary = labels + CS;
-  auto* transformed = temporary + CS;
-  auto* selected = reinterpret_cast<unsigned long long*>(labels);
-  const auto* saved_words = reinterpret_cast<const unsigned long long*>(saved);
-  for (int i = threadIdx.x; i < CS / int(sizeof(long long)); i += TPB) selected[i] = saved_words[i];
-  __syncthreads();
-  if (entry & batch_rice_bit) {
-    const auto* plan = Direct ? direct_rice_plans(rice_plans, chunks, packet, blockIdx.x)
-                             : cached_rice_plans(packet_bytes, chunks, blockIdx.x);
-    rice_emit<Predict>(reinterpret_cast<const unsigned*>(labels), plan,
-                       reinterpret_cast<unsigned*>(temporary), destination);
-    return;
-  }
-
-  int stored = CS;
-  d_BIT_4(stored, labels, transformed, temporary);
-  __syncthreads();
-  const bool compressed = d_RZE_1(stored, transformed, labels, temporary);
-  __syncthreads();
-  if (!compressed || stored != length) __builtin_trap();
-  copy_deferred_wire(destination, labels, stored);
-}
-
-
 struct WindowRatePartial {
   double nearest, squares, correction, correction_squares, byte_spread;
   std::size_t bytes;
@@ -833,11 +760,10 @@ __global__ void choose_budget_correction(const RateChunkSample* samples, unsigne
   }
 }
 
-template <bool Xor, bool Preview, bool Rice, bool Predict, class Bounds,
-          bool Deferred = false>
+template <bool Xor, bool Preview, bool Rice, bool Predict, class Bounds>
 __global__ __launch_bounds__(TPB) void encode_chunks(
     const float* input, unsigned char* scratch, unsigned char* packets, int bytes,
-    std::size_t input_stride, std::size_t packet_stride, Bounds bounds, float* preview, int* stock_chunks, const int* predictor_models, double bit_plane_price, bool bit_plane_guard, std::uint64_t* literals, void* rice_plans = nullptr, bool shifted=false) {
+    std::size_t input_stride, std::size_t packet_stride, Bounds bounds, float* preview, int* stock_chunks, const int* predictor_models, double bit_plane_price, bool bit_plane_guard, std::uint64_t* literals, bool shifted) {
   __shared__ long long work[3 * (CS / sizeof(long long))];
   auto* in = reinterpret_cast<byte*>(work);
   auto* out = in + CS;
@@ -913,35 +839,6 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
     __syncthreads();
   }
 
-  if constexpr (Deferred) {
-    static_assert(!Xor && Preview && Rice);
-    const auto* labels = reinterpret_cast<const unsigned*>(out);
-    const auto bit = Predict ? unsigned(predictor_models[packet]) : batch_rice_no_prediction;
-    const auto* plans = retained_plans[retained_index];
-    const auto choice = retain_quote ? retained :
-        capture_quote<true, Predict>(labels, temp, retained_plans[retained_index], bit);
-    const bool rice = choice.rice < choice.stock;
-    const bool raw = choice.stock == CS;
-    auto* packet_bytes = packets + packet * packet_stride;
-    auto* destination = reinterpret_cast<unsigned long long*>(scratch + packet * input_stride + base);
-    const auto* selected = raw ? source_words : reinterpret_cast<const unsigned long long*>(out);
-    auto* preview_words = reinterpret_cast<unsigned long long*>(preview_chunk);
-    for (int i = threadIdx.x; i < CS / int(sizeof(long long)); i += TPB) {
-      destination[i] = selected[i];
-      if (raw) preview_words[i] = selected[i];
-    }
-    if (rice && threadIdx.x < batch_rice_groups) {
-      auto* destination_plans = rice_plans ? direct_rice_plans(rice_plans, gridDim.x, packet, chunk)
-          : cached_rice_plans(packet_bytes, gridDim.x, chunk);
-      destination_plans[threadIdx.x] = plans[threadIdx.x];
-    }
-    if (!threadIdx.x) {
-      stock_chunks[packet * gridDim.x + chunk] = choice.stock | (rice && choice.predicted ? 0x8000 : 0);
-      reinterpret_cast<unsigned short*>(packet_bytes + 16)[chunk] =
-          (rice ? choice.rice | batch_rice_bit : choice.stock);
-    }
-    return;
-  }
   if constexpr (Xor) {
     swap = in; in = out; out = swap;
     d_XOR_4(stored, in, out, temp);
@@ -1009,7 +906,7 @@ template <class Bounds>
 void launch_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, const Bounds& bounds, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models, bool deferred, void* rice_plans) {
+                         unsigned count, const Bounds& bounds, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
   const dim3 grid(chunks, count);
   const bool shifted=dither_grid_scope && preview && !use_xor;
   if(shifted){
@@ -1019,33 +916,23 @@ void launch_batch_chunks(bool use_xor, const float* input, unsigned char* scratc
     initialize_dither_headers<<<count,256,0,stream>>>(input,input_stride,packets,packet_stride,bytes,a,b);
     checked(hipGetLastError()); ++dither_calls.batches; dither_calls.packets+=count;
   }
-  if (deferred && predictor_models) {
-    rice_nominate<Bounds><<<count, 256, 0, stream>>>(input, input_stride, bounds, predictor_models, {},nullptr,shifted?packets:nullptr,packet_stride);
-    checked(hipGetLastError());
-    encode_chunks<false, true, true, true, Bounds, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks,
-        predictor_models, capture_bit_plane_price, capture_bit_plane_guard, rate_literals, rice_plans,shifted);
-  } else if (deferred) {
-    encode_chunks<false, true, true, false, Bounds, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks,
-        nullptr, capture_bit_plane_price, capture_bit_plane_guard, rate_literals, rice_plans,shifted);
-  } else if (stock_chunks && predictor_models && bytes == int(batch_max_values * sizeof(float))) {
+  if (stock_chunks && predictor_models && bytes == int(batch_max_values * sizeof(float))) {
     rice_nominate<Bounds><<<count, 256, 0, stream>>>(input, input_stride, bounds, predictor_models, {},nullptr,shifted?packets:nullptr,packet_stride);
     checked(hipGetLastError());
     encode_chunks<false, true, true, true, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, predictor_models, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,nullptr,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, predictor_models, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,shifted);
   } else if (stock_chunks)
     encode_chunks<false, true, true, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,nullptr,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,shifted);
   else if (preview)
     encode_chunks<false, true, false, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, nullptr, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,nullptr,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, nullptr, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,shifted);
   else if (use_xor)
     encode_chunks<true, false, false, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,nullptr,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,shifted);
   else
     encode_chunks<false, false, false, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,nullptr,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,shifted);
   checked(hipGetLastError());
 }
 
@@ -1194,46 +1081,18 @@ void submit_budget_grid(RateInputWindow inputs, unsigned count, float seed, doub
 void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, float eb, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models, bool deferred, void* rice_plans) {
+                         unsigned count, float eb, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
   launch_batch_chunks(use_xor, input, scratch, packets, bytes, chunks,
-                      input_stride, packet_stride, count, eb, stream, preview, stock_chunks, predictor_models, deferred, rice_plans);
+                      input_stride, packet_stride, count, eb, stream, preview, stock_chunks, predictor_models);
 }
 
 void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, const BatchPacketBounds& bounds, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models, bool deferred, void* rice_plans) {
+                         unsigned count, const BatchPacketBounds& bounds, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
   launch_batch_chunks(use_xor, input, scratch, packets, bytes, chunks,
-                      input_stride, packet_stride, count, bounds, stream, preview, stock_chunks, predictor_models, deferred, rice_plans);
+                      input_stride, packet_stride, count, bounds, stream, preview, stock_chunks, predictor_models);
 }
 
-
-void emit_deferred_chunks(unsigned char* scratch, unsigned char* packets, int bytes, int chunks,
-                          std::size_t input_stride, std::size_t packet_stride, unsigned count,
-                          const int* sizes, bool predict, hipStream_t stream) {
-  const dim3 grid(chunks, count);
-  if (predict)
-    emit_cached_chunks<true><<<grid, TPB, 0, stream>>>(
-        scratch, packets, bytes, chunks, input_stride, packet_stride, sizes);
-  else
-    emit_cached_chunks<false><<<grid, TPB, 0, stream>>>(
-        scratch, packets, bytes, chunks, input_stride, packet_stride, sizes);
-  checked(hipGetLastError());
-}
-
-
-void emit_deferred_direct_chunks(unsigned char* scratch, unsigned char* packets, int bytes, int chunks,
-                                std::size_t input_stride, std::size_t packet_stride, unsigned count,
-                                const int* sizes, const int* offsets, void* rice_plans, bool predict,
-                                hipStream_t stream) {
-  const dim3 grid(chunks, count);
-  if (predict)
-    emit_cached_chunks<true, true><<<grid, TPB, 0, stream>>>(
-        scratch, packets, bytes, chunks, input_stride, packet_stride, sizes, offsets, rice_plans);
-  else
-    emit_cached_chunks<false, true><<<grid, TPB, 0, stream>>>(
-        scratch, packets, bytes, chunks, input_stride, packet_stride, sizes, offsets, rice_plans);
-  checked(hipGetLastError());
-}
 
 }  // namespace hippfpl::detail

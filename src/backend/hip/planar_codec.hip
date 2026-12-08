@@ -1726,19 +1726,16 @@ struct RateEncodeOptions {
       if (block_bounds) {
         slot->codec.submit_compression(source, slot->packets.data, slot->count,
                                        slot->packet_bounds.data(), reconstruction);
-      } else if (preview) {
-        if (abs_free_candidate) {
-          std::uint64_t* literal_flags = nullptr;
-          if (!compression::unified_window::stage_gain_requested()) {
-            slot->prepare_rate_literals();
-            literal_flags = slot->literal_flags(0);
-          }
-          const RateEncodeOptions options(abs_rate_price, literal_flags);
-          slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction,
-                                         late_pack_enabled());
-        } else {
-          slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction);
+      } else if (preview && abs_free_candidate) {
+        std::uint64_t* literal_flags = nullptr;
+        if (!compression::unified_window::stage_gain_requested()) {
+          slot->prepare_rate_literals();
+          literal_flags = slot->literal_flags(0);
         }
+        const RateEncodeOptions options(abs_rate_price, literal_flags);
+        slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction);
+      } else if (preview) {
+        slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction);
       } else {
         slot->codec.submit_compression(source, slot->packets.data, slot->count, eb);
       }
@@ -2506,33 +2503,6 @@ struct RateEncodeOptions {
 
   compression::unified_window::Moments budget_actual;
   bool check_budget_output = false;
-  struct LatePackStats {
-    std::size_t attempts = 0, rejected_attempts = 0, emitted_windows = 0, emitted_slots = 0;
-    double quote_ms = 0., submit_ms = 0.;
-  } late_pack;
-
-  static bool late_pack_enabled() {
-    static const bool enabled = [] {
-      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_LATE_PACK");
-      return value && std::string_view(value) == "1";
-    }();
-    return enabled;
-  }
-
-  void materialize_late_pack() {
-    if (!late_pack_enabled()) return;
-    const auto started = Clock::now();
-    std::size_t emitted = 0;
-    // All worker quotes are finished. Persist follows on this consumer stream,
-    // and the existing next-window source fence orders reuse of slot scratch.
-    for (auto& slot : batch_slots)
-      if (slot->count && slot->codec.materialize_compression(slot->packets.data, stream)) ++emitted;
-    if (emitted) {
-      ++late_pack.emitted_windows;
-      late_pack.emitted_slots += emitted;
-      late_pack.submit_ms += elapsed_ms(started);
-    }
-  }
   std::size_t budget_density_reused = 0;
 
   std::size_t prepare_budget_batch(const std::vector<ConstComplexView>& inputs,
@@ -2607,18 +2577,12 @@ struct RateEncodeOptions {
       last_price=price;
       ++budget_counters.tries;
       if (shadow_selection_enabled() && ++shadow_attempts>1) ++budget_counters.shadow_retry;
-      const bool defer_payload = late_pack_enabled();
-      const auto quote_started = defer_payload ? Clock::now() : Clock::time_point{};
       abs_rate_price = price;
       planes = prepare_batch_impl(inputs, half, early_submit, submit_user, true,
                                   reuse_density ? density_scans.data() : nullptr, fused_checks_enabled());
       budget_density_reused += reuse_density;
       if (shadow_selection_enabled()) shadow_trace_proposal(half,price);
       abs_rate_price = 0.;
-      if (defer_payload && planes) {
-        ++late_pack.attempts;
-        late_pack.quote_ms += elapsed_ms(quote_started);
-      }
       std::size_t reason = 0;
       bool valid = certify_abs_free_window(reason);
       if (shadow_selection_enabled() && shadow_attempts==1) shadow_first_e=shadow_current_e;
@@ -2646,7 +2610,6 @@ struct RateEncodeOptions {
       }
       if (!valid) {
         ++budget_counters.rejected;
-        late_pack.rejected_attempts += defer_payload && planes;
         next_prepared = prepared_count;
         return false;
       }
@@ -2993,13 +2956,6 @@ void PlanarCodec::report_block_abs_trial() noexcept {
     std::fprintf(stderr, "PFPL_BUDGET_SIMPLE_GRID nearest=%zu shaped=%zu tightened=%zu skipped_safe=%zu\n",
                  budget.simple_nearest, budget.simple_shaped, budget.simple_tightened,
                  budget.skipped_safe_retries);
-  const auto& late = impl_->late_pack;
-  if (late.attempts)
-    std::fprintf(stderr,"PFPL_BUDGET_LATE_PACK attempts=%zu rejected_attempts=%zu emitted_windows=%zu "
-                        "emitted_slots=%zu quote_ms=%.6f emit_submit_ms=%.6f\n",
-                 late.attempts,late.rejected_attempts,late.emitted_windows,late.emitted_slots,
-                 late.quote_ms,late.submit_ms);
-  impl_->late_pack = {};
   if (impl_->fused_check_windows)
     std::fprintf(stderr, "PFPL_BUDGET_FUSED_CHECKS windows=%zu packets=%zu\n",
                  impl_->fused_check_windows, impl_->fused_check_packets);
@@ -3333,9 +3289,6 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
   if (p.current_prepared || index != p.next_prepared || index >= p.prepared_count)
     throw std::logic_error("compqsim: invalid prepared block order");
   auto& block = p.prepared[index];
-#if COMPQSIM_HIPPFPL
-  if (index == 0 && p.check_budget_output) p.materialize_late_pack();
-#endif
   ++p.next_prepared;
   p.current_prepared = &block;
   struct ResetPrepared {

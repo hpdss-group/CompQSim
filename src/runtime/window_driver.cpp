@@ -653,11 +653,7 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
 //   EXEC stage=<i> group=<g> rank=<r>      —— 本 rank 逻辑完成的组
 //   ZSKIP stage=<i> group=<g> rank=<r>     —— 全零组跳过设备执行
 //   ADMIT stage=<i> candidate=<c> admitted=<w> —— 窗口准入决策(仅 rank 0)
-void trace_line(const char* line, std::size_t n) {
-  const char* path = std::getenv("COMPQSIM_RUNTIME_TRACE");
-  if (path == nullptr || *path == '\0') {
-    return;
-  }
+void trace_line(const char* path, const char* line, std::size_t n) {
   const int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd < 0) {
     return;
@@ -667,22 +663,30 @@ void trace_line(const char* line, std::size_t n) {
 }
 
 void trace_group(const char* event, std::size_t stage_index, std::uint64_t group, int rank) {
+  const char* path = std::getenv("COMPQSIM_RUNTIME_TRACE");
+  if (path == nullptr || *path == '\0') {
+    return;
+  }
   char buf[96];
   const int n = std::snprintf(buf, sizeof buf, "%s stage=%zu group=%llu rank=%d\n",
                               event, stage_index, static_cast<unsigned long long>(group), rank);
   if (n > 0) {
-    trace_line(buf, static_cast<std::size_t>(n));
+    trace_line(path, buf, static_cast<std::size_t>(n));
   }
 }
 
 void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t admitted) {
+  const char* path = std::getenv("COMPQSIM_RUNTIME_TRACE");
+  if (path == nullptr || *path == '\0') {
+    return;
+  }
   char buf[112];
   const int n = std::snprintf(buf, sizeof buf,
                               "ADMIT stage=%zu candidate=%llu admitted=%llu\n", stage_index,
                               static_cast<unsigned long long>(candidate),
                               static_cast<unsigned long long>(admitted));
   if (n > 0) {
-    trace_line(buf, static_cast<std::size_t>(n));
+    trace_line(path, buf, static_cast<std::size_t>(n));
   }
 }
 

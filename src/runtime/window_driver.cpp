@@ -586,54 +586,59 @@ std::vector<std::uint64_t> transient_footprints(const BlockGroupIterator& it,
   return footprints;
 }
 
-// 每组执行后持久增量(executor 发布 / 旧持有者撤销,均按 capacity_bound
-// 上界估算;负值计入后续组的余量)。
-std::vector<std::int64_t> persistent_deltas(const BlockGroupIterator& it,
-                                            const WindowSchedule& window,
-                                            const StageDistribution& source,
-                                            const CompressedState& state,
-                                            std::uint64_t bpg,
-                                            std::uint64_t capacity_bound, int me,
-                                            bool transactional) {
-  capacity_bound = memory::MemoryManager::round_capacity(capacity_bound);
-  std::vector<std::int64_t> deltas;
-  deltas.reserve(static_cast<std::size_t>(window.group_count()));
+struct PersistentPrefixCost {
+  std::uint64_t payload;
+  std::uint64_t host_only;
+};
+
+// Snapshot the same per-group charges for every candidate prefix once.
+std::vector<PersistentPrefixCost> persistent_prefix_costs(
+    const BlockGroupIterator& it, const WindowSchedule& window, const StageDistribution& source,
+    const CompressedState& state, std::uint64_t bpg, std::uint64_t capacity_bound, int me,
+    bool transactional, std::uint64_t pending_payload, std::uint64_t pending_meta) {
+  const auto rounded_capacity = memory::MemoryManager::round_capacity(capacity_bound);
+  const std::uint64_t envelope = communication::kMessageHeaderSize +
+      communication::kEnvelopePrefixSize + compression::kPlanarParamsBytes;
+  std::vector<PersistentPrefixCost> prefixes;
+  prefixes.reserve(static_cast<std::size_t>(window.group_count()));
+  std::int64_t running = 0;
+  std::uint64_t host_only = pending_meta;
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
-    const int executor = window.executor(g);
+    const bool execute_here = window.executor(g) == me;
     std::int64_t delta = 0;
     for (std::uint64_t r = 0; r < bpg; ++r) {
       const BlockId id = it.block_id(g, r);
-      const bool mine_now = state.is_held(id);
-      if (executor == me) {
-        // 发布:新块按上界;替换按增量(旧容量可能更小)。
-        const std::int64_t held_cap =
-            mine_now && !transactional ? static_cast<std::int64_t>(state.read_held(id).payload.capacity)
-                                      : 0;
-        delta += static_cast<std::int64_t>(capacity_bound) - held_cap;
-      } else if (!transactional && source.holder(id) == me) {
-        // 撤销:发出的旧记录释放。
-        delta -= static_cast<std::int64_t>(state.read_held(id).payload.capacity);
+      const bool held_here = source.holder(id) == me;
+      if (execute_here) {
+        const bool replaces_block = !transactional && state.is_held(id);
+        const auto held_capacity = replaces_block ? state.read_held(id).payload.capacity : 0;
+        delta += static_cast<std::int64_t>(rounded_capacity) - static_cast<std::int64_t>(held_capacity);
+        if (!replaces_block)
+          host_only += sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*);
+        if (!held_here) {
+          // The incoming frame and decoded payload coexist until complete().
+          host_only += capacity_bound + envelope + rounded_capacity +
+                       sizeof(compression::CompressedBlock) + 4 * sizeof(void*);
+        }
+      } else if (held_here) {
+        const auto& block = state.read_held(id);
+        if (!transactional)
+          delta -= static_cast<std::int64_t>(block.payload.capacity);
+        if (block.payload.tier == MemoryTier::kDevice && block.meta.payload_len)
+          host_only += memory::MemoryManager::round_capacity(block.meta.payload_len);
+        host_only += block.meta.payload_len + envelope;
       }
     }
-    deltas.push_back(delta);
+    // Released capacity can be reused by later groups. Clamp at each group.
+    running = std::max(std::int64_t{0}, running + delta);
+    prefixes.push_back({static_cast<std::uint64_t>(running) + pending_payload, host_only});
   }
-  return deltas;
+  return prefixes;
 }
 
 // 持久集中可容纳性:after ≤ 设备余量 + Host 余量(设备先行、溢出 Host
 // 的可完成路径;Host 预算 0 = 不限)。上界在准入时点一次确定。
-bool persistent_admissible(const std::vector<std::int64_t>& deltas,
-                           std::uint64_t prefix_groups,
-                           const Options& options, std::uint64_t host_only,
-                           std::uint64_t pending_payload) {
-  std::int64_t running = 0;
-  for (std::size_t i = 0; i < prefix_groups; ++i) {
-    running += deltas[i];
-    if (running < 0) {
-      running = 0;  // 撤销释放的容量即时可用
-    }
-  }
-  const std::uint64_t after = static_cast<std::uint64_t>(running) + pending_payload;
+bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options) {
   auto& manager = memory::MemoryManager::instance();
   std::uint64_t device_room = 0;
   if (manager.has_device_allocator(options.device_id)) {
@@ -646,13 +651,13 @@ bool persistent_admissible(const std::vector<std::int64_t>& deltas,
     const std::uint64_t budget = options.host_memory_budget_mb << 20;
     host_room = budget > used ? budget - used : 0;
   }
-  if (host_only > host_room) return false;
-  host_room -= host_only;
+  if (cost.host_only > host_room) return false;
+  host_room -= cost.host_only;
   const std::uint64_t total_room =
       device_room > std::numeric_limits<std::uint64_t>::max() - host_room
           ? std::numeric_limits<std::uint64_t>::max()
           : device_room + host_room;
-  return after <= total_room;
+  return cost.payload <= total_room;
 }
 
 // ---- 运行时观察点(仅测试/诊断消费;不进公开 API) ----
@@ -906,36 +911,10 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
     w = longest_admissible_prefix(footprints, window_budget);
   }
   if (check_persistent) {
-    const std::vector<std::int64_t> deltas =
-        persistent_deltas(it, candidate, source, state, bpg, capacity_bound, me, transactional);
-    std::uint64_t pw = w;
-    while (pw > 0) {
-      std::uint64_t host_only = pending_meta;
-      const std::uint64_t envelope = communication::kMessageHeaderSize +
-          communication::kEnvelopePrefixSize + compression::kPlanarParamsBytes;
-      for (std::uint64_t g = candidate.first_group(); g < candidate.first_group() + pw; ++g) {
-        for (std::uint64_t r = 0; r < bpg; ++r) {
-          const auto id = it.block_id(g, r);
-          const int executor = candidate.executor(g);
-          if (executor == me && (transactional || !state.is_held(id)))
-            host_only += sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*);
-          if (source.holder(id) == me && executor != me) {
-            const auto& block = state.read_held(id);
-            if (block.payload.tier == MemoryTier::kDevice && block.meta.payload_len)
-              host_only += memory::MemoryManager::round_capacity(block.meta.payload_len);
-            host_only += block.meta.payload_len + envelope; // Outgoing frame.
-          } else if (source.holder(id) != me && executor == me) {
-            // Incoming frame and decoded payload coexist until complete().
-            host_only += capacity_bound + envelope +
-                         memory::MemoryManager::round_capacity(capacity_bound) +
-                         sizeof(compression::CompressedBlock) + 4 * sizeof(void*);
-          }
-        }
-      }
-      if (persistent_admissible(deltas, pw, options, host_only, pending_payload)) break;
-      --pw;
-    }
-    w = std::min(w, pw);
+    const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state, bpg,
+                                               capacity_bound, me, transactional,
+                                               pending_payload, pending_meta);
+    while (w > 0 && !persistent_admissible(costs[w - 1], options)) --w;
   }
   // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
   // a component-wise reduction. Include current and next transient allocations.

@@ -811,11 +811,26 @@ std::vector<compression::CompressedBlock> compute_window_groups(
   return outputs;
 }
 
+struct StagePacketTotals {
+  std::uint64_t bytes = 0;
+  double max_bound = 0.0;
+
+  void add(const compression::BlockMeta& meta) {
+    bytes += communication::envelope_header_size(meta) + meta.payload_len;
+    if (const auto* planes = std::get_if<compression::PlanarParams>(&meta.params))
+      for (const auto& plane : planes->planes)
+        max_bound = std::max(max_bound, plane.error_bound);
+    if (const auto* stream = std::get_if<compression::InterleavedParams>(&meta.params))
+      max_bound = std::max(max_bound, stream->error_bound);
+  }
+};
+
 // executor 发布:容量/raw 长度为保留的轻量本地守卫(单比较);新旧载荷
 // 共存峰值仅契约/统计构建维护(正式构建不执行 pending 累计)。
 void publish_outputs(CompressedState& state, const Options& options,
                      std::vector<compression::CompressedBlock> outputs,
-                     std::uint64_t block_bytes, std::uint64_t capacity_bound) {
+                     std::uint64_t block_bytes, std::uint64_t capacity_bound,
+                     StagePacketTotals* totals) {
   [[maybe_unused]] std::uint64_t pending_bytes = 0;
   for (auto& block : outputs) {
     if (block.meta.payload_len > capacity_bound) {
@@ -830,6 +845,7 @@ void publish_outputs(CompressedState& state, const Options& options,
     if constexpr (kContractChecks || kProfiling) {
       pending_bytes += block.meta.payload_len;
     }
+    if (totals) totals->add(block.meta);
     state.publish(std::move(block));  // 发布:替换或安装当前记录
   }
   if constexpr (kContractChecks || kProfiling) {
@@ -1056,7 +1072,7 @@ void verify_shared_controller(const compression::ErrorController& controller, in
 // prefetch, ordered publication, and source-retraction ordering. The stage
 // loop owns attempts/quality decisions; this function owns window lifetime and
 // keeps all progress state local to the attempt.
-void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
+StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
                          const StagePreparation& prep, const StageDistribution& current,
                          CompressedState& state, CompressedState& destination,
                          const Options& options, ExecutionContext& context,
@@ -1079,6 +1095,9 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
   const std::uint64_t capacity_bound = std::max(
       compression::max_encoded_bytes(options.codec, state.layout().block_qubits),
       block_bytes);
+  // A controlled attempt publishes each block once into a fresh candidate.
+  // Raw updates the source in place and counts its fixed wire size at commit.
+  StagePacketTotals packet_totals;
     // WindowSchedule receives native group IDs. The single-rank visit
     // ordinal advances independently of the mapped physical group number.
     std::optional<SourceRetirement> source_retirement;
@@ -1278,7 +1297,8 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
           early_gate && next_cursor < group_count, prepare_window, prepare_next, poll_next);
       if (group_order) context.finalize_orbit_alias_group(window.first_group(),outputs);
-      publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound);
+      publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound,
+                      controlled ? &packet_totals : nullptr);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
       if (source_retirement) {
         for (auto group = window.first_group(); group < window.end_group(); ++group)
@@ -1296,6 +1316,7 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
       cursor = next_cursor;
     }
   if (source_retirement) source_retirement->finish_stage(si);
+  return packet_totals;
 }
 
 }  // namespace
@@ -1519,8 +1540,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           static_cast<unsigned long long>(selector ? attempt_order->local_xor() : 0),
           static_cast<unsigned long long>(selector ? orbit_mask.parity : 0),selector ? orbit_mask.phase : 0u);
     }
-    run_window_pipeline(it, stage, prep, current, state, destination, options,
-                        context, exchange, scheduler, si, proposal.exact, attempt_order, retire_source);
+    const auto packet_totals = run_window_pipeline(
+        it, stage, prep, current, state, destination, options, context, exchange, scheduler,
+        si, proposal.exact, attempt_order, retire_source);
 
     if (!controlled)
       next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
@@ -1797,17 +1819,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.dynamic_upper_slack=trace.upper_slack;
       }
       trial.raw_bytes = plan.layout.num_blocks() * block_bytes;
-      std::uint64_t local_bytes = 0;
-      double local_max_bound = 0.0;
-      candidate->for_each_held([&](BlockId, const compression::CompressedBlock& block) {
-        local_bytes += communication::envelope_header_size(block.meta) + block.meta.payload_len;
-        if (const auto* planes = std::get_if<compression::PlanarParams>(&block.meta.params))
-          for (const auto& plane : planes->planes)
-            local_max_bound = std::max(local_max_bound, plane.error_bound);
-        if (const auto* stream = std::get_if<compression::InterleavedParams>(&block.meta.params))
-          local_max_bound = std::max(local_max_bound, stream->error_bound);
-      });
-      std::uint64_t counts[3] = {local_bytes, stats.native_compress_calls - native_before,
+      std::uint64_t counts[3] = {packet_totals.bytes, stats.native_compress_calls - native_before,
           stats.native_planes - native_planes_before};
       communication::allreduce_sum_u64_span(counts, 3);
       // The reconstruction gain belongs to the complete state, so count its
@@ -1819,7 +1831,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       double times[4] = {std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - attempt_start).count(),
           stats.codec_compress_ms - comp_before, stats.codec_validation_ms - validation_before,
-          local_max_bound};
+          packet_totals.max_bound};
       communication::allreduce_max_f64_span(times, 4);
       trial.wall_ms = times[0]; trial.compression_ms = times[1]; trial.validation_ms = times[2];
       if (probe_tail && transaction.search_probe() == 0 && !accepted && !proposal.exact &&

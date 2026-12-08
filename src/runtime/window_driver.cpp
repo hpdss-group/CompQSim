@@ -219,6 +219,7 @@ class SourceRetirement {
         if (owner.id == id || reads == std::numeric_limits<std::uint32_t>::max())
           throw std::logic_error("invalid orbit dependency in source retirement");
         ++reads;
+        ++expected_alias_reads_;
       }
     });
   }
@@ -228,23 +229,32 @@ class SourceRetirement {
     if (block.meta.codec == compression::kCodecOrbitAlias) {
       const auto owner = std::get<compression::OrbitAliasParams>(block.meta.params).owner;
       release_read(owner);
+      ++alias_reads_;
+    } else if (remaining_.at(id) > 1) {
+      ++alias_owners_deferred_;
     }
     release_read(id);
   }
 
-  void finish_window() {
+  void finish_window(bool prefetched) {
+    if (prefetched) ++prefetched_windows_;
     if (++windows_ == 1) first_window_blocks_ = retired_blocks_;
   }
 
   void finish_stage(std::size_t stage) {
-    if (state_.held_count() != 0 || retired_blocks_ != initial_blocks_)
+    if (state_.held_count() != 0 || retired_blocks_ != initial_blocks_ ||
+        alias_reads_ != expected_alias_reads_)
       throw std::logic_error("source retirement left unconsumed packets");
     std::fprintf(stderr, "UNIFIED_SOURCE_RETIRED stage=%zu windows=%llu blocks=%llu "
-                         "payload_bytes=%llu first_window_blocks=%llu old_blocks=0\n",
+                         "payload_bytes=%llu first_window_blocks=%llu old_blocks=0 "
+                         "alias_reads=%llu alias_owners_deferred=%llu prefetched_windows=%llu\n",
                  stage, static_cast<unsigned long long>(windows_),
                  static_cast<unsigned long long>(retired_blocks_),
                  static_cast<unsigned long long>(retired_payload_),
-                 static_cast<unsigned long long>(first_window_blocks_));
+                 static_cast<unsigned long long>(first_window_blocks_),
+                 static_cast<unsigned long long>(alias_reads_),
+                 static_cast<unsigned long long>(alias_owners_deferred_),
+                 static_cast<unsigned long long>(prefetched_windows_));
   }
 
  private:
@@ -262,6 +272,8 @@ class SourceRetirement {
   std::vector<std::uint32_t> remaining_;
   std::uint64_t initial_blocks_, retired_blocks_ = 0, retired_payload_ = 0;
   std::uint64_t windows_ = 0, first_window_blocks_ = 0;
+  std::uint64_t expected_alias_reads_ = 0, alias_reads_ = 0, alias_owners_deferred_ = 0;
+  std::uint64_t prefetched_windows_ = 0;
 };
 
 bool pfpl_direct_enabled(const Options& options) {
@@ -1290,7 +1302,7 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
         for (auto group = window.first_group(); group < window.end_group(); ++group)
           for (std::uint64_t slot = 0; slot < bpg; ++slot)
             source_retirement->consume(it.block_id(group, slot));
-        source_retirement->finish_window();
+        source_retirement->finish_window(prepared.has_value());
       } else if (!controlled) {
         for (const BlockId id : flow.sent_ids) state.retract(id);
       }
@@ -1341,7 +1353,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   const bool certified_retirement = certified_retirement_requested();
   const bool traditional_retirement = source_retirement_enabled();
   const bool stage_gain_enabled=compression::unified_window::stage_gain_requested();
-  const bool retire_source = !stage_gain_enabled && (certified_retirement || traditional_retirement);
+  const bool retire_source = certified_retirement || traditional_retirement;
   if (stage_gain_enabled && !certified_commit)
     throw std::invalid_argument("stage common gain requires the guarded certified RSS pilot");
   if (certified_retirement && (!certified_commit || traditional_retirement))
@@ -1880,8 +1892,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           stats.compression_trials[transaction.best_trial()].accepted = true;
         }
       } else if (accepted) {
-        // All native, persist and exchange work is drained. Old source survives
-        // the common commit fence and is destroyed only after every rank swaps.
+        // All native, persist and exchange work is drained. Any packets still
+        // held by the old state survive the swap and the common commit fence.
         std::swap(state, *candidate);
         current = std::move(next_distribution);
         controller.commit(quality);

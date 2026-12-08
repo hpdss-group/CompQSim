@@ -27,7 +27,6 @@ struct Stats {
   unsigned near_real_stock_quotes = 0, near_real_stock_won = 0;
   unsigned exact_real_stock_deferred = 0;
   unsigned live_prepack_priced = 0, live_pack_avoided = 0;
-  unsigned fused_previews = 0, fused_reused_source = 0;
   unsigned budget_stock_first_pass=0, budget_stock_refit_attempts=0, budget_stock_refit_pass=0;
   unsigned budget_stock_fast_quotes=0;
   unsigned budget_stock_refit_safe=0, budget_stock_refit_range=0;
@@ -125,21 +124,16 @@ static __global__ __launch_bounds__(TPB) void gather_real_dither(
 }
 
 
-template<bool Price, bool ReuseSource = false>
-static __device__ __forceinline__ void gather_labels_impl(
-    const float2* source, float* real, unsigned* labels, float bound,
-    native_pair_rate::Chunk* quote) {
+static __global__ __launch_bounds__(TPB) void gather_labels(
+    const float2* source, float* real, unsigned* labels, float bound) {
   __shared__ RealLabelScratch workspace;
   auto* original = workspace.words;
   auto* symbols = original + pair::kChunkScalars;
   const auto start = std::size_t(blockIdx.x) * pair::kChunkScalars;
-  unsigned live = 0;
   for (unsigned i = threadIdx.x; i < pair::kChunkScalars; i += TPB) {
     const float value = source[start + i].x;
-    const auto word = __float_as_uint(value);
-    original[i] = word;
+    original[i] = __float_as_uint(value);
     real[start + i] = value;
-    if constexpr (Price) live |= word & 0x7fffffffu;
   }
   __syncthreads();
   int extent = CS;
@@ -147,31 +141,6 @@ static __device__ __forceinline__ void gather_labels_impl(
            std::numeric_limits<float>::infinity());
   __syncthreads();
   for (unsigned i = threadIdx.x; i < pair::kChunkScalars; i += TPB) labels[start + i] = symbols[i];
-  if constexpr (Price) {
-    if (__syncthreads_or(live != 0u)) {
-      // The barrier after QABS releases the source words. The quote reads
-      // labels from the disjoint second half of the allocation.
-      if constexpr (ReuseSource) native_pair_rate::quote_label_bytes(symbols, quote, original);
-      else native_pair_rate::quote_label_bytes(symbols, quote);
-    } else if (!threadIdx.x) quote[blockIdx.x] = {2u, 0u};
-  }
-}
-
-static __global__ __launch_bounds__(TPB) void gather_labels(
-    const float2* source, float* real, unsigned* labels, float bound) {
-  gather_labels_impl<false>(source, real, labels, bound, nullptr);
-}
-
-static __global__ __launch_bounds__(TPB) void gather_labels_and_quote(
-    const float2* source, float* real, unsigned* labels, float bound,
-    native_pair_rate::Chunk* quote) {
-  gather_labels_impl<true>(source, real, labels, bound, quote);
-}
-
-static __global__ __launch_bounds__(TPB) void gather_labels_and_quote_reusing_source(
-    const float2* source, float* real, unsigned* labels, float bound,
-    native_pair_rate::Chunk* quote) {
-  gather_labels_impl<true, true>(source, real, labels, bound, quote);
 }
 
 // Translate the label quote to the same per-chunk and whole-block choices
@@ -1144,20 +1113,9 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   const auto preview_labels = [&] {
     ++stats.previews;
     const auto chunks = blocks * pair::kChunksPerBlock;
-    static const bool reuse_source = enabled("COMPQSIM_PFPL_BUDGET_FUSED_REAL_PREVIEW_V2");
-    static const bool fused = enabled("COMPQSIM_PFPL_BUDGET_FUSED_REAL_PREVIEW");
     if (shifted) {
       hipLaunchKernelGGL(gather_real_dither,dim3(chunks),dim3(TPB),0,p.queue,
                          source,real,p.labels.data,bound,p.quotes.data,grid,rice_masks!=nullptr,p.real_rice_plans.data);
-    } else if (reuse_source) {
-      ++stats.fused_previews;
-      ++stats.fused_reused_source;
-      hipLaunchKernelGGL(gather_labels_and_quote_reusing_source, dim3(chunks), dim3(TPB), 0, p.queue,
-                         source, real, p.labels.data, bound, p.quotes.data);
-    } else if (fused) {
-      ++stats.fused_previews;
-      hipLaunchKernelGGL(gather_labels_and_quote, dim3(chunks), dim3(TPB), 0, p.queue,
-                         source, real, p.labels.data, bound, p.quotes.data);
     } else {
       hipLaunchKernelGGL(gather_labels, dim3(chunks), dim3(TPB), 0, p.queue,
                          source, real, p.labels.data, bound);
@@ -1731,9 +1689,6 @@ inline void report(Stats& stats) {
                  stats.grid_feasible, stats.grid_kept, stats.grid_multi_tried, stats.grid_multi_blocks,
                  stats.grid_multi_feasible, stats.grid_multi_kept, stats.grid_multi_kept_blocks,
                  stats.grid_after_missing, stats.grid_after_quality, stats.grid_after_rate);
-  if (stats.fused_previews)
-    std::fprintf(stderr,"REAL_FUSED_PREVIEW previews=%u fused=%u reused_source=%u\n",
-                 stats.previews,stats.fused_previews,stats.fused_reused_source);
   if (stats.live_prepack_priced)
     std::fprintf(stderr,"REAL_PREPACK_BUDGET_QUOTE compared=%u packs_avoided=%u\n",
                  stats.live_prepack_priced,stats.live_pack_avoided);

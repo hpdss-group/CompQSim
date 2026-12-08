@@ -1292,7 +1292,8 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
         for (const BlockId id : flow.sent_ids) state.retract(id);
       }
       if constexpr (kProfiling) {
-        stats.host_peak_transient_bytes = state.storage_statistics().peak_transient_bytes;
+        stats.host_peak_transient_bytes =
+            memory::MemoryManager::instance().peak_transient(state.storage_set());
       }
 
       cursor = next_cursor;

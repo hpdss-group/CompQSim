@@ -120,17 +120,15 @@ class Trial {
     if (!enabled() || outputs.empty() || quality.size()<outputs.size()) return;
     const auto first = quality.size()-outputs.size();
     namespace uw = compression::unified_window;
+    const bool guarded=credit && uw::guarded_requested();
     uw::Moments total;
-    if (credit) for (std::size_t i=first; i<quality.size(); ++i) total.add(quality[i].moments);
+    if (credit && !guarded)
+      for (std::size_t i=first; i<quality.size(); ++i) total.add(quality[i].moments);
     const auto guarded_group_ok=[&](const uw::Moments& final,uw::GuardedCreditUpdate& update) {
       return uw::guarded_proposal_accepts(final,direction,norm_slope,lo,hi,incoming_guarded_credit,&update);
     };
-    const auto settle_guarded_group=[&](const uw::Moments& final,const uw::GuardedCreditUpdate& update) {
-      *credit=update.balance;
-      total=final;
-    };
     const auto install = [&](unsigned i, unsigned owner, bool zero, const compression::BlockQuality& selected) {
-      if (credit && uw::guarded_requested()) {
+      if (guarded) {
         uw::Moments final;
         for (unsigned j=0; j<outputs.size(); ++j)
           final.add(j==i ? selected.moments : quality[first+j].moments);
@@ -140,7 +138,7 @@ class Trial {
           return false;
         }
         if (!replace(outputs[i],owner,zero)) return false;
-        settle_guarded_group(final,update);
+        *credit=update.balance;
         return true;
       }
       auto next=total;
@@ -203,24 +201,30 @@ class Trial {
       if (replacements.empty()) return true;
       uw::Moments aggregate;
       for (const auto& block : proposed) aggregate.add(block.moments);
-      const bool guarded=uw::guarded_requested();
-      const auto original_group_credit=uw::credit(direction,total,norm_slope);
-      const auto delta=uw::credit(direction,aggregate,norm_slope)-original_group_credit;
-      const auto incoming=*credit-original_group_credit;
-      const bool slots=uw::uses_earned_credit();
-      const auto budget=direction*aggregate.n+(slots ? std::max(0.L,incoming) : 0.L);
+      long double delta=0.L;
       uw::GuardedCreditUpdate update;
-      if (guarded ? !guarded_group_ok(aggregate,update) :
-          (!uw::accepts(aggregate,direction,lo,hi,budget,norm_slope) || (slots && *credit+delta<0.))) {
-        ++batch_alias_missed_;
-        return false;
+      if (guarded) {
+        if (!guarded_group_ok(aggregate,update)) {
+          ++batch_alias_missed_;
+          return false;
+        }
+      } else {
+        const auto original_group_credit=uw::credit(direction,total,norm_slope);
+        delta=uw::credit(direction,aggregate,norm_slope)-original_group_credit;
+        const auto incoming=*credit-original_group_credit;
+        const bool slots=uw::uses_earned_credit();
+        const auto budget=direction*aggregate.n+(slots ? std::max(0.L,incoming) : 0.L);
+        if (!uw::accepts(aggregate,direction,lo,hi,budget,norm_slope) || (slots && *credit+delta<0.)) {
+          ++batch_alias_missed_;
+          return false;
+        }
       }
       for (const auto& entry : replacements) {
         if (!replace(outputs[entry.output],entry.owner,entry.zero))
           throw std::logic_error("alias packet size disagreed with certified group quote");
         quality[first+entry.output]=proposed[entry.output];
       }
-      if (guarded) settle_guarded_group(aggregate,update);
+      if (guarded) *credit=update.balance;
       else {
         *credit+=delta;
         total=aggregate;

@@ -5,7 +5,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -59,8 +58,6 @@ struct Input {
 struct FrontScreen {
   unsigned rank;
   bool real;
-  unsigned max_rank;
-  double pilot_direction;
 };
 
 struct FitQuote {
@@ -70,7 +67,6 @@ struct FitQuote {
 
 struct Model {
   Moments moments[kPrefixes];
-  double holdout[kPrefixes];
   unsigned rank;
   bool real, viable;
 };
@@ -139,7 +135,7 @@ void screen_front(const Input* inputs, BlockScratch* slots, FrontScreen* screens
   build_basis(input.view, input.seed, &slot.factors, false, true, direction, true);
   if (threadIdx.x == 0) {
     const auto& f = slot.factors;
-    screens[i] = {f.pilot_rank, f.real, f.rank, f.pilot_direction};
+    screens[i] = {f.pilot_rank, f.real};
     slot.viable = f.pilot_rank != 0;
   }
 }
@@ -147,11 +143,6 @@ void screen_front(const Input* inputs, BlockScratch* slots, FrontScreen* screens
 static __global__ void filter_front(const Input* inputs, BlockScratch* slots, unsigned count) {
   const auto i = threadIdx.x;
   if (i < count && !inputs[i].incumbent) slots[i].viable = false;
-}
-
-static __global__ void filter_audit(const Input* inputs, BlockScratch* slots, unsigned count) {
-  const auto i = threadIdx.x;
-  if (i < count) slots[i].viable = inputs[i].incumbent != 0 && slots[i].factors.rank != 0;
 }
 
 __device__ inline unsigned holdout_row(std::uint32_t seed,unsigned sample) {
@@ -280,17 +271,6 @@ static __global__ void reduce_models(const BlockScratch* slots, Model* models) {
       models[i].viable = true;
     }
   }
-}
-
-// Score the existing real/complex basis using disjoint, equally spaced rows.
-// The full reduction uses all rows, but this statistic reads only 16 of them.
-static __global__ void reduce_holdout(const Input* inputs, const BlockScratch* slots, Model* models) {
-  const unsigned i=blockIdx.y, prefix=blockIdx.x, lane=threadIdx.x;
-  if (!slots[i].viable) return;
-  const auto row=holdout_row(inputs[i].seed,lane);
-  const auto m=slots[i].rows[row][prefix];
-  const auto n=team_sum<kPilotRows>(m.n), error=team_sum<kPilotRows>(m.error);
-  if (lane==0) models[i].holdout[prefix]=n>0. && isfinite(n) && isfinite(error) ? error/n : -1.;
 }
 
 __device__ inline void add_exact(ExactQuality& sum, ExactQuality value) {
@@ -666,100 +646,6 @@ class Codec {
     hipLaunchKernelGGL(filter_front,dim3(1),dim3(kMaxEncodeCapacity),0,stream,
                        ptr<Input>(inputs_),ptr<BlockScratch>(slots_),unsigned(count));
     return evaluate_and_emit(prices.data(),count,offer,stream);
-  }
-
-  // Audit current inputs before production selection. Both screen outcomes
-  // get a fixed sample per batch, including when the production cap is spent.
-  template<class Quote>
-  void audit_front(const std::vector<ConstComplexView>& views,const BlockId* ids,
-                   std::size_t stage,Offer offer,hipStream_t stream,Quote&& quote) {
-    using namespace codec_detail;
-    const auto count=views.size();
-    if (!front_ || count>capacity_ || !ids) throw std::invalid_argument("compqsim: invalid low-rank audit inputs");
-    if (!count || !valid_offer(offer)) return;
-    std::array<FrontScreen,kMaxEncodeCapacity> screens{};
-    std::array<unsigned,kMaxEncodeCapacity> order{};
-    std::array<std::uint64_t,kMaxEncodeCapacity> hashes{};
-    std::array<unsigned char,kMaxEncodeCapacity> sampled{};
-    std::array<std::size_t,kMaxEncodeCapacity> prices{};
-    for (unsigned i=0;i<count;++i) {
-      host_inputs_[i]={views[i],0,0};
-      choices_[i]={};
-      order[i]=i;
-      auto h=std::uint64_t(ids[i])+(std::uint64_t(stage)+1)*0x9e3779b97f4a7c15ull;
-      h=(h^(h>>30))*0xbf58476d1ce4e5b9ull;
-      h=(h^(h>>27))*0x94d049bb133111ebull;
-      hashes[i]=h^(h>>31);
-    }
-    put(inputs_,host_inputs_.data(),count,stream);
-    hipLaunchKernelGGL(screen_front,dim3(unsigned(count)),dim3(kPilotRows*kPilotTeam),0,stream,
-                       ptr<Input>(inputs_),ptr<BlockScratch>(slots_),ptr<FrontScreen>(screens_),offer.direction);
-    hip_check(hipGetLastError(),"launch low-rank audit screen");
-    get(screens.data(),screens_,count,stream);
-    hip_check(hipStreamSynchronize(stream),"finish low-rank audit screen");
-
-    std::sort(order.begin(),order.begin()+count,[&](unsigned a,unsigned b) { return hashes[a]<hashes[b]; });
-    unsigned groups[2]{}, draws[2]{};
-    for (std::size_t j=0;j<count;++j) {
-      const auto i=order[j];
-      const auto group=unsigned(screens[i].rank!=0);
-      ++groups[group];
-      if (draws[group]<2) {
-        ++draws[group];
-        sampled[i]=1;
-        host_inputs_[i].incumbent=1;
-      }
-    }
-    quote(views,sampled.data(),prices.data());
-    put(inputs_,host_inputs_.data(),count,stream);
-    hipLaunchKernelGGL(filter_audit,dim3(1),dim3(kMaxEncodeCapacity),0,stream,
-                       ptr<Input>(inputs_),ptr<BlockScratch>(slots_),unsigned(count));
-    hipLaunchKernelGGL(evaluate_models,dim3(kSide,unsigned(count)),dim3(kSide),0,stream,
-                       ptr<Input>(inputs_),ptr<BlockScratch>(slots_));
-    hipLaunchKernelGGL(reduce_models,dim3(kPrefixes,unsigned(count)),dim3(kSide),0,stream,
-                       ptr<BlockScratch>(slots_),ptr<Model>(reduced_));
-    hipLaunchKernelGGL(reduce_holdout,dim3(kPrefixes,unsigned(count)),dim3(kPilotRows),0,stream,
-                       ptr<Input>(inputs_),ptr<BlockScratch>(slots_),ptr<Model>(reduced_));
-    hip_check(hipGetLastError(),"launch low-rank audit model");
-    get(models_.data(),reduced_,count,stream);
-    hip_check(hipStreamSynchronize(stream),"finish low-rank audit model");
-    bool have_choice=false;
-    for (std::size_t i=0;i<count;++i) {
-      choices_[i]=choose_model(models_[i],std::numeric_limits<std::size_t>::max(),offer);
-      have_choice|=choices_[i].rank!=0;
-    }
-    if (have_choice) {
-      put(selected_,choices_.data(),count,stream);
-      hipLaunchKernelGGL(evaluate_chosen,dim3(kSide,unsigned(count)),dim3(kSide),0,stream,
-                         ptr<Input>(inputs_),ptr<BlockScratch>(slots_),ptr<Choice>(selected_));
-      hipLaunchKernelGGL(reduce_chosen,dim3(unsigned(count)),dim3(kSide),0,stream,
-                         ptr<BlockScratch>(slots_),ptr<Choice>(selected_),ptr<ExactQuality>(final_));
-      hip_check(hipGetLastError(),"launch low-rank audit quality");
-      get(exact_.data(),final_,count,stream);
-      hip_check(hipStreamSynchronize(stream),"finish low-rank audit quality");
-    }
-    for (std::size_t i=0;i<count;++i) {
-      if (!sampled[i]) continue;
-      const auto& screen=screens[i];
-      const auto& model=models_[i];
-      const auto rank=screen.rank ? screen.rank : screen.max_rank;
-      const auto full_rank=choices_[i].rank;
-      const auto pass=full_rank && valid_exact(exact_[i],offer);
-      const auto payload=pass ? kFrame+wire::packet_bytes(kind_for(model.real),full_rank) : 0;
-      unsigned index=0;
-      while (index+1<kPrefixes && prefix_rank(index)<rank) ++index;
-      const auto m=model.viable ? model.moments[index] : Moments{};
-      const auto full_direction=m.q>0. && std::isfinite(m.error) ? m.error/m.q : -1.;
-      const auto holdout=model.viable ? model.holdout[index] : -1.;
-      const auto group=unsigned(screen.rank!=0);
-      const auto* reason=pass ? "pass" : !model.viable ? "no_basis" : full_rank ? "fp32_recheck" : "model";
-      std::fprintf(stderr,"LOWRANK_TAIL stage=%zu block=%llu group_size=%u draw_size=%u pilot_rank=%u "
-                   "rank=%u real=%u direction=%.17g pilot=%.17g holdout=%.17g full_direction=%.17g "
-                   "quality_pass=%u rate_pass=%u price=%zu payload=%zu full_rank=%u reason=%s\n",
-                   stage,static_cast<unsigned long long>(ids[i]),groups[group],draws[group],screen.rank,
-                   rank,unsigned(screen.real),offer.direction,screen.pilot_direction,holdout,full_direction,
-                   unsigned(pass),unsigned(pass && payload<prices[i]),prices[i],payload,full_rank,reason);
-    }
   }
 
   void decode(const backend::hip::NativeDecodeItem* items, std::size_t count, hipStream_t stream) {

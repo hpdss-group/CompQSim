@@ -1661,14 +1661,6 @@ class HipExecutionContext : public ExecutionContext {
     return enabled;
   }
 
-  static bool lowrank_tail_audit() {
-    static const auto enabled = [] {
-      const auto* value=std::getenv("COMPQSIM_LOWRANK_TAIL_AUDIT");
-      return value && std::strcmp(value,"1")==0;
-    }();
-    return enabled;
-  }
-
   static bool lowrank_holdout_score() {
     static const auto enabled = [] {
       const auto* value=std::getenv("COMPQSIM_LOWRANK_HOLDOUT_SCORE");
@@ -1741,10 +1733,6 @@ class HipExecutionContext : public ExecutionContext {
     const auto quote=[&](const auto& views,const unsigned char* eligible,std::size_t* prices) {
       pair_codec_->quote_lowrank_stock(views,eligible,trial_bound_,prices);
     };
-    if (lowrank_tail_audit()) {
-      ensure_lowrank();
-      lowrank_codec_->audit_front(encode_batch_inputs_,ids,lowrank_stage_,lowrank_offer_,stream_,quote);
-    }
     const auto cap=lowrank_fit_cap(limit,trial_quality_.size()+encode_batch_inputs_.size());
     if (lowrank_tried_>=cap) {
       lowrank_front_budget_skipped_+=unsigned(encode_batch_inputs_.size());

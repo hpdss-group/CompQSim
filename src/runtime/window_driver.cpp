@@ -786,7 +786,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
                       state.reconstruction_gain(), 0, &state);
       }
       auto& op = prepared ? *prepared : *local;
-      if (prepared && op.gates_prelaunched() && std::getenv("COMPQSIM_RUNTIME_TRACE"))
+      if (prepared && op.gates_prelaunched())
         trace_group("S3_GATE", stage_index, g, me);
       op.start_gates();
       if (gate_before_admit) prepare_window();
@@ -1279,7 +1279,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage&
                                     std::move(blocks),
                                     std::vector<bool>(static_cast<std::size_t>(bpg), true),
                                     state.reconstruction_gain(), bank, &state);
-        if (!all_ready && std::getenv("COMPQSIM_RUNTIME_TRACE"))
+        if (!all_ready)
           trace_group("S3_RECEIVE", si, g, me);
         return &*prefetch.ready_group;
       };

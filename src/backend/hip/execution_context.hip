@@ -160,8 +160,7 @@ class HipExecutionContext : public ExecutionContext {
       require_device_capacity(device_estimate, admission);
       require_host_capacity(host_estimate);
       // Reserve the complete footprint before creating any private buffers.
-      manager.note_external_device_usage(options_.device_id, ledger_key_, resident_bytes);
-      manager.note_external_host_usage(ledger_key_, host_estimate);
+      publish_ledger(resident_bytes, host_estimate);
       hip_check(hipStreamCreateWithFlags(&stream_, second_bank ? hipStreamNonBlocking : hipStreamDefault),
                 "create producer stream");
       banks_ = std::make_unique<WorkspaceBanks>(stream_, ws_bytes_, second_bank);
@@ -1519,10 +1518,8 @@ class HipExecutionContext : public ExecutionContext {
         block_amplitudes_, workspace_layout_, codec, width);
     require_device_capacity(checked_sum(estimate, input_bytes));
     require_host_capacity(host_estimate);
-    auto& manager = memory::MemoryManager::instance();
-    manager.note_external_device_usage(options_.device_id, ledger_key_,
-        checked_sum(device_bytes(), checked_sum(estimate, input_bytes)));
-    manager.note_external_host_usage(ledger_key_, checked_sum(host_bytes(), host_estimate));
+    publish_ledger(checked_sum(device_bytes(), checked_sum(estimate, input_bytes)),
+                   checked_sum(host_bytes(), host_estimate));
     try {
       codecs_.ensure_encoded_io(raw_block_bytes_);
       auto codec_object = std::make_unique<backend::hip::PlanarCodec>(
@@ -1854,10 +1851,20 @@ class HipExecutionContext : public ExecutionContext {
            (pair_codec_ ? backend::hip::NativePairCodec::host_bytes(pair_capacity_) : 0);
   }
 
-  void report_ledger() {
+  void publish_ledger(std::uint64_t device, std::uint64_t host) {
     auto& manager = memory::MemoryManager::instance();
-    manager.note_external_device_usage(options_.device_id, ledger_key_, device_bytes());
-    manager.note_external_host_usage(ledger_key_, host_bytes());
+    if (device != ledger_device_bytes_) {
+      manager.note_external_device_usage(options_.device_id, ledger_key_, device);
+      ledger_device_bytes_ = device;
+    }
+    if (host != ledger_host_bytes_) {
+      manager.note_external_host_usage(ledger_key_, host);
+      ledger_host_bytes_ = host;
+    }
+  }
+
+  void report_ledger() {
+    publish_ledger(device_bytes(), host_bytes());
   }
 
   void validate_slot(std::uint64_t rank) const {
@@ -1917,11 +1924,7 @@ class HipExecutionContext : public ExecutionContext {
     if (device_end_) static_cast<void>(hipEventDestroy(device_end_));
     if (stream_) static_cast<void>(hipStreamDestroy(stream_));
     stream_ = nullptr;
-    if (device_selected_) {
-      auto& manager = memory::MemoryManager::instance();
-      manager.note_external_device_usage(options_.device_id, ledger_key_, 0);
-      manager.note_external_host_usage(ledger_key_, 0);
-    }
+    if (device_selected_) publish_ledger(0, 0);
   }
 
   Options options_;
@@ -2092,6 +2095,7 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t abs_rate_amplitudes_ = 0;
   std::unique_ptr<PinnedStaging> staging_;
   std::string ledger_key_;
+  std::uint64_t ledger_device_bytes_ = 0, ledger_host_bytes_ = 0;
   double host_submit_ms_ = 0.0;
   bool device_window_open_ = false;
   hipEvent_t device_start_ = nullptr;

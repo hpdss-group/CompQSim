@@ -1458,6 +1458,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     double direct_target_squared = 0.0;
     const auto direct_anchor = pfpl_direct_anchor;
     CertifiedStageLimits certified_limits;
+    StageDistribution next_distribution;
     std::unique_ptr<CompressedState> candidate;
     if (controlled) {
       proposal = controller.proposal();
@@ -1467,7 +1468,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                                     communication::allocate_run_id());
       std::string trial_resource_error;
       try {
-        const StageDistribution proposed_distribution(plan.layout, stage.inner, R, scheduler.policy());
+        next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
         if (!budget_stage_control && !proposal.exact)
           absolute_bound = initial_abs_bound * (proposal.factor / 1.5);
         if (pfpl_direct) {
@@ -1495,7 +1496,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
               si,proposal.attempt,offer.direction,offer.norm_lo,offer.norm_hi);
         }
         context.configure_trial(absolute_bound, proposal.exact,
-                                proposed_distribution.held_count(me));
+                                next_distribution.held_count(me));
         if (certified_commit && !proposal.exact && !certified_limits.read(context))
           throw std::logic_error("guarded stage was not initialized before window publication");
       } catch (const std::exception& error) {
@@ -1549,7 +1550,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     run_window_pipeline(it, stage, prep, current, state, destination, options,
                         context, exchange, scheduler, si, proposal.exact, attempt_order, retire_source);
 
-    StageDistribution next_distribution(plan.layout, stage.inner, R, scheduler.policy());
+    if (!controlled)
+      next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
     if constexpr (kContractChecks) {
       verify_stage_distribution(it, next_distribution, destination, bpg, me);
     }

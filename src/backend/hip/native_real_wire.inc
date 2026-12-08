@@ -620,6 +620,13 @@ std::uint64_t quote_stock(State& p, const float2* source, unsigned blocks, float
 }
 
 
+__host__ __device__ constexpr unsigned stock_moment_stride(bool collect_refit, bool return_bytes) {
+  return (collect_refit ? 5u : 3u) + unsigned(return_bytes);
+}
+
+// The other Real preview only stores a lattice moment and a cross moment.
+constexpr unsigned kPilotValuesPerBlock = stock_moment_stride(true, true);
+
 // The stock rate quote has already checked every signed bin. Reconstruct its
 // effective scalar values after the quoted raw chunk and raw block decisions.
 // Only its moment sums are needed. Do not replace the Real candidate's moments.
@@ -629,8 +636,7 @@ static __global__ void measure_exact_real_stock(const float2* source,
   const unsigned lane=threadIdx.x;
   const unsigned block=blockIdx.x;
   const auto* chunks=quoted+std::size_t(block)*pinned::kChunksPerBlock;
-  constexpr unsigned price_values=ReturnBytes ? 1u : 0u;
-  const unsigned stride=(collect_refit ? 5u : 3u)+price_values;
+  const unsigned stride=stock_moment_stride(collect_refit, ReturnBytes);
   unsigned bytes=pinned::kNativeHeaderBytes, live=0;
   if constexpr (ReturnBytes) {
     __shared__ unsigned packet[2];
@@ -910,7 +916,7 @@ std::uint64_t budget_quote_exact_real(State& p,const float2* source,unsigned blo
                          source,p.quotes.data,trial,p.pilot.data,p.real_quote_refit);
     }
     pinned::check(hipGetLastError());
-    const unsigned stride=(p.real_quote_refit ? 5u : 3u)+(fast ? 1u : 0u);
+    const unsigned stride=stock_moment_stride(p.real_quote_refit, fast);
     p.get(p.host_pilot.data(),p.pilot.data,stride*blocks);
     p.wait();
     for (unsigned i=0;i<blocks;++i) {

@@ -1,4 +1,7 @@
 #include "runtime/window_driver.hpp"
+#include "runtime/native_gate_trace.hpp"
+#include "compression/unified_window_budget.hpp"
+#include "state/orbit_alias_owner.hpp"
 #include "runtime/native_orbit_schedule.hpp"
 
 #include <algorithm>
@@ -48,8 +51,219 @@
 #include "runtime/window_scheduler.hpp"
 #include "spin_backoff.hpp"
 
+
+extern "C" void compqsim_final_proof_begin(std::size_t stage, unsigned attempt);
+extern "C" void compqsim_final_proof_clear_inputs();
+extern "C" void compqsim_final_proof_input(const void* pointer, std::uint64_t id);
+extern "C" void compqsim_final_proof_use_stock();
+
 namespace compqsim {
 namespace {
+
+bool budget_stage_enabled(const Options& options, int ranks, unsigned block_qubits) {
+  const auto enabled = [](const char* key) {
+    const auto* value = std::getenv(key);
+    return value && std::strcmp(value, "1") == 0;
+  };
+  if (ranks != 1 || block_qubits != 16 ||
+      options.codec != compression::kCodecPFPLRaw ||
+      options.fidelity_strategy != FidelityStrategy::kRss ||
+      options.fidelity_layout != FidelityLayout::kInterleaved ||
+      !enabled("COMPQSIM_PFPL_BUDGET_ONLY") || !enabled("COMPQSIM_PFPL_BUDGET_STAGE_CONTROL"))
+    return false;
+  if (enabled("COMPQSIM_PFPL_DIRECT"))
+    throw std::invalid_argument("budget stage control cannot share the legacy PFPL direct anchor");
+  if (!enabled("COMPQSIM_PFPL_TEMPLATE_BUDGET_QUOTE") ||
+      !enabled("COMPQSIM_PFPL_BUDGET_NEAR_REAL"))
+    throw std::invalid_argument("budget stage control requires budget template quotes and near-real grids");
+  return true;
+}
+
+
+
+bool certified_commit_requested() {
+  const auto* value = std::getenv("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
+  return value && std::strcmp(value, "1") == 0;
+}
+
+bool certified_retirement_requested() {
+  const auto* value = std::getenv("COMPQSIM_UNIFIED_CERTIFIED_RETIRE");
+  return value && std::strcmp(value, "1") == 0;
+}
+
+struct CertifiedStageLimits {
+  long double direction=0.L, slope=0.L, lo=1.L, hi=1.L;
+
+  bool read(const ExecutionContext& context) {
+    return context.unified_guarded_stage_state(direction,slope,lo,hi);
+  }
+};
+
+// Use the final serialized candidate's existing moments. No codec rerun or
+// validation decode is needed. The old quality gate still audits the same
+// packet in this single-rank pilot and supplies the unchanged ledger values.
+bool certified_stage_packet(const CertifiedStageLimits& limits,
+                            const compression::TrialProposal& proposal,
+                            const compression::StageQuality& raw) {
+  namespace uw = compression::unified_window;
+  uw::Moments moments;
+  moments.add(raw.moments);
+  if (!raw.valid || !uw::guarded_valid(moments) || !(moments.n>0.L)) return false;
+  if (proposal.exact)
+    return moments.n==moments.q && moments.error==0.L && raw.alpha==0. && raw.log_norm==0.;
+  return uw::guarded_accepts(moments,limits.direction,limits.slope,limits.lo,limits.hi,0.L);
+}
+
+bool certified_stage_gain(const CertifiedStageLimits& limits,
+                          const compression::StageQuality& raw, std::uint64_t amplitudes,
+                          float applied_gain) {
+  namespace uw = compression::unified_window;
+  if (applied_gain==1.f) return true;
+  if (!(std::isfinite(applied_gain) && applied_gain>=std::numeric_limits<float>::min())) return false;
+  const long double g=applied_gain;
+  const auto qlo=uw::moment_lower(raw.moments.o), qhi=uw::moment_upper(raw.moments.o);
+  const auto nlo=uw::moment_lower(raw.moments.n), nhi=uw::moment_upper(raw.moments.n);
+  const auto ehi=uw::moment_upper(raw.moments.e);
+  const auto g2hi=uw::up(g*g);
+  if (!(qlo>0.L && nlo>0.L)) return false;
+  const long double fmax=std::numeric_limits<float>::max();
+  if (!(uw::up(g2hi*qhi)<uw::down(fmax*fmax*.25L))) return false;
+
+  // A deliberately loose bound on scaling roundoff and subnormal flushing.
+  // min(1,Q) <= sqrt(Q), and sqrt(2*amplitudes) <= 2*amplitudes.
+  const auto scaled_norm=uw::down(g*std::min(1.L,qlo));
+  if (!(scaled_norm>0.L)) return false;
+  const auto flush=uw::up(2.L*amplitudes*uw::up(g+1.L)*std::numeric_limits<float>::min());
+  const auto rho=uw::up(0x1p-24L+uw::up(flush/scaled_norm));
+  if (!(rho>0.L && rho<.25L)) return false;
+  const auto one_minus=uw::down(1.L-rho), one_plus=uw::up(1.L+rho);
+  const auto beta_sine=uw::up(rho/one_minus);
+  const auto pre_sine_squared=uw::up(ehi/qlo);
+  if (!(pre_sine_squared<.25L)) return false;
+  const auto rounding_sine_squared=uw::up(uw::up(2.L*beta_sine)+uw::up(beta_sine*beta_sine));
+  const auto sine_squared=uw::up(pre_sine_squared+rounding_sine_squared);
+  const auto scale_lo=uw::down(g*one_minus), scale_hi=uw::up(g*one_plus);
+  const auto ratio_lo=uw::down(uw::down(uw::down(scale_lo*scale_lo)*qlo)/nhi);
+  const auto ratio_hi=uw::up(uw::up(uw::up(scale_hi*scale_hi)*qhi)/nlo);
+  const auto angular=uw::down(limits.slope-sine_squared);
+  const auto target=uw::up(limits.slope-limits.direction);
+  // The per-window band is also a certified upper cap for the stage norm.
+  return angular>0.L && uw::down(ratio_lo*angular)>target && ratio_hi<=limits.hi;
+}
+
+
+compression::CompensatedResponse stage_common_gain(const compression::StageQuality& raw,
+                                                    std::uint64_t amplitudes,
+                                                    long double target) {
+  compression::CompensatedResponse result;
+  if (!raw.valid || !(raw.moments.n>0. && raw.moments.o>0.)) return result;
+  const auto request=std::sqrt(target*raw.moments.n/raw.moments.o);
+  if (!(request>=std::numeric_limits<float>::min() && request<=std::numeric_limits<float>::max()))
+    return result;
+  result.gain=compression::make_norm_gain_quality_for_gain(raw,amplitudes,static_cast<float>(request));
+  if (result.gain.valid) {
+    result.quality=compression::compensated_quality(result.gain);
+    result.energy=raw.residual/raw.moments.o;
+    result.valid=true;
+  }
+  return result;
+}
+
+bool certified_stage_common_gain(const CertifiedStageLimits& limits,
+                                const compression::StageQuality& raw,
+                                std::uint64_t amplitudes,float gain) {
+  namespace uw=compression::unified_window;
+  if (!std::isfinite(gain) || gain<std::numeric_limits<float>::min()) return false;
+  const long double g=gain;
+  const auto qlo=uw::moment_lower(raw.moments.o), qhi=uw::moment_upper(raw.moments.o);
+  const auto nlo=uw::moment_lower(raw.moments.n), nhi=uw::moment_upper(raw.moments.n);
+  if (!(nlo>0.L && qlo>0.L)) return false;
+  const long double fmax=std::numeric_limits<float>::max();
+  if (!(uw::up(uw::up(g*g)*qhi)<uw::down(fmax*fmax*.25L))) return false;
+  // Real FP32 products are evaluated only on reload or final result access.
+  // Bound their perturbation with the same flush guard as the original audit.
+  const auto scaled_norm=uw::down(g*std::min(1.L,qlo));
+  if (!(scaled_norm>0.L)) return false;
+  const auto flush=uw::up(2.L*amplitudes*uw::up(g+1.L)*std::numeric_limits<float>::min());
+  const auto rho=g==1.L ? 0.L : uw::up(0x1p-24L+uw::up(flush/scaled_norm));
+  if (!(rho>=0.L && rho<.25L)) return false;
+  const auto scale_lo=uw::down(g*uw::down(1.L-rho)), scale_hi=uw::up(g*uw::up(1.L+rho));
+  const auto ratio_lo=uw::down(uw::down(uw::down(scale_lo*scale_lo)*qlo)/nhi);
+  const auto ratio_hi=uw::up(uw::up(uw::up(scale_hi*scale_hi)*qhi)/nlo);
+  const auto beta=uw::up(rho/uw::down(1.L-rho));
+  const auto padded_sine_sq=uw::up(uw::up(uw::moment_upper(raw.moments.e)/nlo)+
+                                       uw::up(uw::up(2.L*beta)+uw::up(beta*beta)));
+  const auto angular=uw::down(limits.slope-padded_sine_sq);
+  return ratio_hi<=limits.hi && angular>0.L &&
+      uw::down(ratio_lo*angular)>uw::up(limits.slope-limits.direction);
+}
+
+bool source_retirement_enabled() {
+  const auto* value = std::getenv("COMPQSIM_UNIFIED_RETIRE_SOURCE");
+  return value && std::strcmp(value, "1") == 0;
+}
+
+// Each original packet has its direct use plus one use for every alias that
+// reloads it. An already prefetched group retains its counts until its window
+// finishes, including the device read fence in GroupOperation.
+class SourceRetirement {
+ public:
+  explicit SourceRetirement(CompressedState& state)
+      : state_(state), remaining_(state.layout().num_blocks(), 1),
+        initial_blocks_(state.held_count()) {
+    if (initial_blocks_ != remaining_.size())
+      throw std::logic_error("source retirement requires a complete single-rank input");
+    state_.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
+      if (block.meta.codec == compression::kCodecOrbitAlias) {
+        const auto& owner = orbit_alias_owner(block, state_);
+        auto& reads = remaining_.at(owner.id);
+        if (owner.id == id || reads == std::numeric_limits<std::uint32_t>::max())
+          throw std::logic_error("invalid orbit dependency in source retirement");
+        ++reads;
+      }
+    });
+  }
+
+  void consume(BlockId id) {
+    const auto& block = state_.read_held(id);
+    if (block.meta.codec == compression::kCodecOrbitAlias) {
+      const auto owner = std::get<compression::OrbitAliasParams>(block.meta.params).owner;
+      release_read(owner);
+    }
+    release_read(id);
+  }
+
+  void finish_window() {
+    if (++windows_ == 1) first_window_blocks_ = retired_blocks_;
+  }
+
+  void finish_stage(std::size_t stage) {
+    if (state_.held_count() != 0 || retired_blocks_ != initial_blocks_)
+      throw std::logic_error("source retirement left unconsumed packets");
+    std::fprintf(stderr, "UNIFIED_SOURCE_RETIRED stage=%zu windows=%llu blocks=%llu "
+                         "payload_bytes=%llu first_window_blocks=%llu old_blocks=0\n",
+                 stage, static_cast<unsigned long long>(windows_),
+                 static_cast<unsigned long long>(retired_blocks_),
+                 static_cast<unsigned long long>(retired_payload_),
+                 static_cast<unsigned long long>(first_window_blocks_));
+  }
+
+ private:
+  void release_read(BlockId id) {
+    auto& reads = remaining_.at(id);
+    if (reads == 0) throw std::logic_error("source packet read retired twice");
+    if (--reads == 0) {
+      retired_payload_ += state_.read_held(id).meta.payload_len;
+      state_.retract(id);
+      ++retired_blocks_;
+    }
+  }
+
+  CompressedState& state_;
+  std::vector<std::uint32_t> remaining_;
+  std::uint64_t initial_blocks_, retired_blocks_ = 0, retired_payload_ = 0;
+  std::uint64_t windows_ = 0, first_window_blocks_ = 0;
+};
 
 bool pfpl_direct_enabled(const Options& options) {
   const auto* value = std::getenv("COMPQSIM_PFPL_DIRECT");
@@ -114,9 +328,107 @@ struct PairOffer {
   double direction, norm_lo, norm_hi;
 };
 
+
+// For RSS angles in [0, pi/2], sin(sqrt(t))^2 is concave with f(0)=0.
+// Thus cos(hypot(used, alpha))^2 >= cos(used)^2 - sin(alpha)^2.
+// The sufficient stage debit is E <= W*Q - T*N. Its components add over
+// disjoint windows. This pilot keeps the existing floating stage audit.
+void configure_unified_affine(ExecutionContext& context,
+                              const compression::ErrorController& controller,
+                              const compression::TrialProposal& proposal,
+                              const PairOffer& offer) {
+  if (!compression::unified_window::affine_requested() || proposal.exact) {
+    context.configure_unified_affine(0.L,0.L);
+    return;
+  }
+  if (controller.angle_usage_ratio()!=1.)
+    throw std::invalid_argument("affine window pilot requires unit angle usage ratio");
+  namespace uw = compression::unified_window;
+  if (uw::guarded_requested()) {
+    const long double u=controller.used_angle(), lower=controller.used_log_norm_lower(),
+        upper=controller.used_log_norm_upper(), delta=proposal.delta;
+    if (!(u>=0.L && u<=.5L && std::abs(lower)<=.5L && std::abs(upper)<=.5L &&
+          delta>=0.L && delta<1.L))
+      throw std::logic_error("guarded affine stage lies outside the coefficient domain");
+    const auto u2=u*u;
+    // cos(u)^2 alternating expansion ending at its negative sixth-degree term.
+    auto w=uw::down(1.L-u2+u2*u2*(1.L/3.L-2.L*u2/45.L)-uw::coefficient_pad);
+    auto t=uw::up((1.L-delta)*(uw::exp_polynomial(-lower)+uw::exp_tail(lower))+
+                       uw::coefficient_pad);
+    const auto upper_ratio=uw::down((1.L+delta)*(uw::exp_polynomial(-upper)-uw::exp_tail(upper))-
+                                    uw::coefficient_pad);
+    if (controller.strategy()==FidelityStrategy::kTriangle && u>0.L && w>t) {
+      // For p=sin^2(alpha), cos^2(u+alpha) >= w-p-2*u*sqrt(p).
+      // Bound 2*sqrt(p) by lambda+p/lambda. Any lambda>0 is valid;
+      // choose it near the actual stage offer and retain an identity envelope.
+      const auto lambda=std::min(std::sqrt(static_cast<long double>(offer.direction)),
+                                 (w-t)/(2.L*u));
+      if (!(lambda>0.L)) throw std::logic_error("triangle affine stage has no angle allowance");
+      const auto scale=uw::up(1.L+uw::up(u/lambda));
+      w=uw::down(uw::down(w-uw::up(u*lambda))/scale);
+      t=uw::up(t/scale);
+    }
+    const auto direction=uw::down(w-t);
+    if (!(direction>=0.L && w>direction && offer.norm_lo>0. &&
+          offer.norm_lo<=1. && offer.norm_hi>=1. && offer.norm_hi<=upper_ratio))
+      throw std::logic_error("guarded affine stage has no certified identity/norm envelope");
+    context.configure_unified_affine(direction,w);
+    std::fprintf(stderr,"UNIFIED_GUARDED_OFFER stage=%zu direction=%.17Lg slope=%.17Lg target=%.17Lg\n",
+                 proposal.stage,direction,w,t);
+    return;
+  }
+  const long double cosine = std::cos(static_cast<long double>(controller.used_angle()));
+  const long double w = cosine*cosine;
+  const long double t = (1.L-proposal.delta)*std::exp(
+      -static_cast<long double>(controller.used_log_norm_lower()));
+  // Guard against cancellation at the strict quality gate. This engineering
+  // margin does not replace an outward-rounded certificate for retirement.
+  const long double delta = w-t-64.L*std::numeric_limits<double>::epsilon();
+  if (!(delta>=0.L && w>0.L && std::isfinite(w))) {
+    context.configure_unified_affine(0.L,0.L);
+    return;
+  }
+  context.configure_unified_affine(delta,w);
+  std::fprintf(stderr,"UNIFIED_AFFINE_OFFER stage=%zu direction=%.17Lg slope=%.17Lg target=%.17Lg\n",
+               proposal.stage,delta,w,t);
+}
+
+double unified_stage_ceiling(const compression::ErrorController& controller,
+                            const PairOffer& offer) {
+  static const bool enabled=[] {
+    const auto* value=std::getenv("COMPQSIM_UNIFIED_STAGE_CEILING");
+    return value && std::strcmp(value,"1")==0;
+  }();
+  if (!enabled || controller.proposal().exact || !(offer.direction>0.)) return offer.direction;
+
+  // The stage controller is monotone in angle and in each adverse norm endpoint.
+  compression::StageQuality quality;
+  quality.moments.n=quality.moments.o=quality.moments.d_re=1.;
+  quality.valid=true;
+  quality.norm_interval=true;
+  quality.log_norm_lower=std::nextafter(std::log(offer.norm_lo),-
+      std::numeric_limits<double>::infinity());
+  quality.log_norm_upper=std::nextafter(std::log(offer.norm_hi),
+      std::numeric_limits<double>::infinity());
+  const auto accepts=[&](double sin_squared) {
+    quality.residual=sin_squared;
+    quality.alpha=std::asin(std::sqrt(sin_squared));
+    return controller.accepts(quality);
+  };
+  if (!accepts(offer.direction)) return offer.direction;
+  double lower=offer.direction, upper=1.;
+  for (unsigned i=0;i<48;++i) {
+    const double midpoint=lower+(upper-lower)*.5;
+    if (accepts(midpoint)) lower=midpoint;
+    else upper=midpoint;
+  }
+  // Leave an interior buffer; the runtime retains its measured stage check.
+  return std::max(offer.direction,std::nextafter(lower*(1.-1.e-6),0.));
+}
+
 PairOffer native_pair_offer(const Options& options, const compression::ErrorController& control,
                               compression::TrialProposal proposal, std::size_t stages,
-                              double first_factor) {
+                              double first_factor, bool tighten_norm = false) {
   if (proposal.exact) return {0.,1.,1.};
   const double loss = .99*options.fidelity_error_budget;
   const double lower = control.used_log_norm_lower();
@@ -145,7 +457,8 @@ PairOffer native_pair_offer(const Options& options, const compression::ErrorCont
                compression::remaining_angle_share(control.strategy(),terminal,used,remaining)));
   const double retry = proposal.attempt ? std::min(1.,proposal.factor/first_factor) : 1.;
   const double sine = std::sin(.995*paced*retry);
-  return {sine*sine,std::exp(-negative),std::exp(positive)};
+  const double norm_retry = tighten_norm ? retry : 1.;
+  return {sine*sine,std::exp(-norm_retry*negative),std::exp(norm_retry*positive)};
 }
 }  // namespace
 
@@ -755,7 +1068,8 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
                          communication::BlockExchange& exchange,
                          const WindowScheduler& scheduler, std::size_t si,
                          bool proposal_exact,
-                         const pauli_orbit::GroupSchedule* group_order) {
+                         const pauli_orbit::GroupSchedule* group_order,
+                         bool retire_source) {
   // Derive the attempt facts from the objects already passed: the stage loop
   // must not be able to pair a stale copy with a different iterator/state.
   const int me = state.shard_rank();
@@ -772,6 +1086,8 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
       block_bytes);
     // WindowSchedule receives native group IDs. The single-rank visit
     // ordinal advances independently of the mapped physical group number.
+    std::optional<SourceRetirement> source_retirement;
+    if (retire_source) source_retirement.emplace(state);
     const auto group_at = [group_order](std::uint64_t visit) {
       return group_order ? group_order->group_at(visit) : visit;
     };
@@ -967,7 +1283,12 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
       if (group_order) context.finalize_orbit_alias_group(window.first_group(),outputs);
       publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
-      if (!controlled) {
+      if (source_retirement) {
+        for (auto group = window.first_group(); group < window.end_group(); ++group)
+          for (std::uint64_t slot = 0; slot < bpg; ++slot)
+            source_retirement->consume(it.block_id(group, slot));
+        source_retirement->finish_window();
+      } else if (!controlled) {
         for (const BlockId id : flow.sent_ids) state.retract(id);
       }
       if constexpr (kProfiling) {
@@ -976,6 +1297,7 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
 
       cursor = next_cursor;
     }
+  if (source_retirement) source_retirement->finish_stage(si);
 }
 
 }  // namespace
@@ -1007,10 +1329,54 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   StageDistribution current = StageDistribution::initial(plan.layout, R);
 
   const bool controlled = options.codec != compression::kCodecRaw;
-  const double initial_abs_bound =
+  const bool budget_stage_control = budget_stage_enabled(options, R, b);
+  if (budget_stage_control && !context.native_pair_enabled())
+    throw std::invalid_argument("budget stage control requires the PFPL device offer channel");
+  // A zero bound signals that the codecs must consume the dimensionless offer.
+  const bool certified_commit = certified_commit_requested();
+  const bool certified_retirement = certified_retirement_requested();
+  const bool traditional_retirement = source_retirement_enabled();
+  const bool stage_gain_enabled=compression::unified_window::stage_gain_requested();
+  const bool retire_source = !stage_gain_enabled && (certified_retirement || traditional_retirement);
+  if (stage_gain_enabled && !certified_commit)
+    throw std::invalid_argument("stage common gain requires the guarded certified RSS pilot");
+  if (certified_retirement && (!certified_commit || traditional_retirement))
+    throw std::invalid_argument("certified source retirement requires the certified commit arm");
+  if (certified_commit &&
+      (traditional_retirement || R!=1 || !budget_stage_control || !context.native_pair_enabled() ||
+       options.codec!=compression::kCodecPFPLRaw ||
+       options.fidelity_strategy!=FidelityStrategy::kRss ||
+       options.fidelity_layout!=FidelityLayout::kInterleaved || b!=16 ||
+       plan.layout.num_blocks()>4096 || !compression::unified_window::guarded_requested()))
+    throw std::invalid_argument("certified commit requires guarded single-rank PFPLRaw RSS-AOS with 16-qubit blocks");
+  if (compression::unified_window::guarded_requested() &&
+      (!compression::unified_window::affine_requested() || !budget_stage_control ||
+       plan.layout.num_qubits>28 ||
+       compression::unified_window::mode()!=compression::unified_window::Mode::legacy_credit))
+    throw std::invalid_argument("guarded windows require the affine legacy-credit stage configuration");
+  if (compression::unified_window::affine_requested() &&
+      ((retire_source && !certified_retirement) || !budget_stage_control ||
+       compression::unified_window::mode()!=compression::unified_window::Mode::legacy_credit))
+    throw std::invalid_argument("affine window pilot requires chart legacy-credit with source retention");
+  if (retire_source) {
+    const auto* budget = std::getenv("COMPQSIM_PFPL_BUDGET_ONLY");
+    if (R != 1 || !budget_stage_control || !context.native_pair_enabled() ||
+        options.codec != compression::kCodecPFPLRaw ||
+        options.fidelity_strategy != FidelityStrategy::kRss ||
+        options.fidelity_layout != FidelityLayout::kInterleaved ||
+        !budget || std::strcmp(budget, "1") != 0 ||
+        compression::unified_window::mode() == compression::unified_window::Mode::off)
+      throw std::invalid_argument("source retirement requires certified single-rank PFPLRaw RSS-AOS");
+  }
+  const double initial_abs_bound = budget_stage_control ? 0.0 :
       options.fidelity_error_budget * std::exp2(-.5 * double(plan.layout.num_qubits));
+  const auto* triangle_mode = std::getenv("COMPQSIM_COMPARE_TRIANGLE");
+  const bool sum_angles = triangle_mode && std::strcmp(triangle_mode,"1")==0;
+  if (me==0 && std::getenv("COMPQSIM_DITHER_GRID") && std::strcmp(std::getenv("COMPQSIM_DITHER_GRID"),"1")==0)
+    std::fprintf(stderr,"COMPQSIM_DITHER_GRID mode=shifted recovery=1\n");
   compression::ErrorController controller(options.fidelity_error_budget,
-      plan.stages.size(), options.fidelity_strategy);
+      plan.stages.size(), sum_angles ? FidelityStrategy::kTriangle : options.fidelity_strategy);
+  if (me==0) std::fprintf(stderr,"COMPQSIM_ACCOUNTING accumulation=%s\n",sum_angles?"triangle":"rss");
   // Accepted generic repair: only a single-stage run seeds its first ABS
   // proposal from the whole available angular budget.
   if (controlled && plan.stages.size() == 1 && !controller.complete() &&
@@ -1027,7 +1393,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   compression::DynamicLambda compensated_dynamic_state;
   compensated_dynamic_state.projective_response = true;
 
-  const bool pfpl_direct = pfpl_direct_enabled(options);
+  const bool pfpl_direct = !budget_stage_control && pfpl_direct_enabled(options);
   const bool pfpl_capture = pfpl_capture_enabled(options, R);
   PfplDirectAnchor pfpl_direct_anchor;
   compression::InvalidCandidateRecovery invalid_recovery;
@@ -1036,7 +1402,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
 
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
-    invalid_recovery.begin_stage();
+    if (!budget_stage_control) invalid_recovery.begin_stage();
     bool proposed_compensated = next_response_compensated;
     bool force_compensated = false;
     next_response_compensated = false;
@@ -1047,6 +1413,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const Stage& stage = plan.stages[si];
     const StagePreparation prep = prepare_stage(stage, b);
     BlockGroupIterator it(plan.layout, stage.inner);
+    if (R == 1 && me == 0 && std::getenv("COMPQSIM_PROOF_GATE_TRACE"))
+      proof_gate_trace::stage(si, stage, prep, it);
     const auto orbit_mask = orbit_masks ? orbit_masks->at(si) : pauli_orbit::Mask{};
     std::optional<pauli_orbit::GroupSchedule> group_order;
     if (R == 1 && controlled && orbit_mask.known && orbit_mask.flip) {
@@ -1072,15 +1440,18 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     double absolute_bound = 0.0;
     double direct_target_squared = 0.0;
     const auto direct_anchor = pfpl_direct_anchor;
+    CertifiedStageLimits certified_limits;
     std::unique_ptr<CompressedState> candidate;
     if (controlled) {
       proposal = controller.proposal();
+      if (certified_commit && proposal.attempt!=0)
+        throw_protocol("certified commit entered a stage retry");
       candidate = std::make_unique<CompressedState>(plan.layout, me, R,
                                                     communication::allocate_run_id());
       std::string trial_resource_error;
       try {
         const StageDistribution proposed_distribution(plan.layout, stage.inner, R, scheduler.policy());
-        if (!proposal.exact)
+        if (!budget_stage_control && !proposal.exact)
           absolute_bound = initial_abs_bound * (proposal.factor / 1.5);
         if (pfpl_direct) {
           direct_target_squared = direct_anchor.target_squared(proposal);
@@ -1089,14 +1460,27 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         if (pfpl_capture) context.configure_pfpl_capture(si, proposal.attempt);
         if (context.native_pair_enabled()) {
           if (proposal.attempt == 0) first_pair_factor = proposal.factor;
-          const auto offer = native_pair_offer(options,controller,proposal,plan.stages.size(),first_pair_factor);
+          const auto offer = native_pair_offer(options, controller, proposal,
+              plan.stages.size(), first_pair_factor, budget_stage_control);
+          if (budget_stage_control && me == 0) {
+            const double retry = proposal.exact ? 0. : std::min(1., proposal.factor / first_pair_factor);
+            std::fprintf(stderr,
+                "PFPL_BUDGET_STAGE stage=%zu attempt=%u exact=%d abs=%.17g retry_scale=%.17g\n",
+                si, proposal.attempt, int(proposal.exact), absolute_bound, retry);
+          }
           context.configure_native_pair(offer.direction,offer.norm_lo,offer.norm_hi,si);
+          context.configure_unified_stage_ceiling(unified_stage_ceiling(controller,offer));
+          configure_unified_affine(context,controller,proposal,offer);
+          context.configure_abs_rate_stage(R == 1 ? std::exp(controller.used_log_norm_lower()) : 0.,
+                                           plan.layout.num_blocks() * plan.layout.block_amplitudes());
           if (me == 0) std::fprintf(stderr,
               "PAIR_OFFER stage=%zu attempt=%u direction=%.17g norm_lo=%.17g norm_hi=%.17g\n",
               si,proposal.attempt,offer.direction,offer.norm_lo,offer.norm_hi);
         }
         context.configure_trial(absolute_bound, proposal.exact,
                                 proposed_distribution.held_count(me));
+        if (certified_commit && !proposal.exact && !certified_limits.read(context))
+          throw std::logic_error("guarded stage was not initialized before window publication");
       } catch (const std::exception& error) {
         trial_resource_error = error.what();
       }
@@ -1119,8 +1503,30 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           attempt_order ? attempt_order->slot_xor() : 0,
           attempt_order ? attempt_order->local_xor() : 0);
     }
+    const bool final_proof=controlled && R==1 && me==0 && std::getenv("COMPQSIM_SHADOW_DEBIT");
+    if (final_proof) compqsim_final_proof_begin(si,proposal.attempt);
+
+    if (final_proof) {
+      const auto highest_bit = [](std::uint64_t bits) {
+        std::uint64_t pivot = 0;
+        for (; bits; bits >>= 1) pivot = pivot ? pivot << 1 : 1;
+        return pivot;
+      };
+      std::uint64_t selector = 0;
+      if (attempt_order) {
+        const auto group_pivot = highest_bit(attempt_order->group_xor());
+        const auto slot_pivot = group_pivot ? 0 : highest_bit(attempt_order->slot_xor());
+        selector = it.block_id(group_pivot, slot_pivot) ^ it.block_id(0, 0);
+      }
+      std::fprintf(stderr,"PROOF_PREKEY_ALIAS stage=%zu trial=%u blocks=%zu selector=%llu "
+          "block_xor=%llu local_xor=%llu parity=%llu phase=%u\n",
+          si,proposal.attempt,std::size_t(plan.layout.num_blocks()),static_cast<unsigned long long>(selector),
+          static_cast<unsigned long long>(selector ? orbit_mask.flip >> b : 0),
+          static_cast<unsigned long long>(selector ? attempt_order->local_xor() : 0),
+          static_cast<unsigned long long>(selector ? orbit_mask.parity : 0),selector ? orbit_mask.phase : 0u);
+    }
     run_window_pipeline(it, stage, prep, current, state, destination, options,
-                        context, exchange, scheduler, si, proposal.exact, attempt_order);
+                        context, exchange, scheduler, si, proposal.exact, attempt_order, retire_source);
 
     StageDistribution next_distribution(plan.layout, stage.inner, R, scheduler.policy());
     if constexpr (kContractChecks) {
@@ -1131,10 +1537,46 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
       auto quality_blocks = context.take_trial_quality();
       if (attempt_order) attempt_order->restore_group_order(quality_blocks);
+      if (final_proof && !quality_blocks.empty()) {
+        std::size_t cursor=0;
+        for (std::uint64_t g=0;g<it.group_count();++g) {
+          for (std::uint64_t slot=0;slot<bpg;++slot) {
+            const auto id=it.block_id(g,slot);
+            const auto& packet=destination.read_held(id);
+            const auto& m=quality_blocks.at(cursor++).moments;
+            const auto* alias=std::get_if<compression::OrbitAliasParams>(&packet.meta.params);
+
+            if (alias) std::fprintf(stderr,"PROOF_ALIAS_META stage=%zu trial=%u block=%llu owner=%llu "
+                "local_xor=%llu parity=%llu phase=%u\n",si,proposal.attempt,
+                static_cast<unsigned long long>(id),static_cast<unsigned long long>(alias->owner),
+                static_cast<unsigned long long>(alias->local_xor),static_cast<unsigned long long>(alias->parity),
+                unsigned(alias->phase));
+            std::fprintf(stderr,"PROOF_FINAL stage=%zu trial=%u block=%llu kind=%s owner=%llu "
+                "n=%.17g q=%.17g e=%.17g bad=%llu bytes=%llu mr=%.17g mi=%.17g\n",si,proposal.attempt,
+                static_cast<unsigned long long>(id),packet.meta.codec.c_str(),
+                static_cast<unsigned long long>(alias ? alias->owner : id),m.n,m.o,m.e,
+                static_cast<unsigned long long>(m.nonfinite),
+                static_cast<unsigned long long>(packet.meta.payload_len),m.d_re,m.d_im);
+          }
+        }
+        if (cursor!=quality_blocks.size()) throw std::logic_error("compqsim: final proof quality order mismatch");
+      }
       auto& manager = memory::MemoryManager::instance();
       const std::string quality_key = "trial-quality:" + std::to_string(candidate->storage_set());
       manager.note_external_host_usage(quality_key, quality_blocks.capacity() * sizeof(compression::BlockQuality));
       const auto raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks());
+      if (me==0 && std::getenv("COMPQSIM_SHADOW_DEBIT"))
+        std::fprintf(stderr,"SHADOW_STAGE_N stage=%zu attempt=%u input_energy=%.17g\n",
+                     si,proposal.attempt,raw_quality.moments.n);
+      const bool stage_gain=stage_gain_enabled && !proposal.exact;
+      const bool limits_valid=certified_commit && (proposal.exact || certified_limits.read(context));
+      const bool legacy_certified_packet=limits_valid && certified_stage_packet(certified_limits,proposal,raw_quality);
+      const auto& moments=raw_quality.moments;
+      const bool certified_packet=limits_valid && (stage_gain
+          ? raw_quality.valid && moments.n>0. && compression::unified_window::guarded_proposal_accepts(
+              {moments.n,moments.o,moments.e},certified_limits.direction,certified_limits.slope,
+              certified_limits.lo,certified_limits.hi,0.L)
+          : legacy_certified_packet);
       if (options.fidelity_strategy == FidelityStrategy::kRss) {
         std::vector<compression::BlockQuality>().swap(quality_blocks);
         manager.note_external_host_usage(quality_key, 0);
@@ -1169,6 +1611,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         std::vector<compression::BlockQuality>().swap(quality_blocks);
         manager.note_external_host_usage(quality_key, 0);
       }
+      const bool stage_gain_keep_raw=stage_gain && legacy_certified_packet && raw_accepted;
+      if (stage_gain && !stage_gain_keep_raw) {
+        compensated=stage_common_gain(raw_quality,plan.layout.num_blocks()*plan.layout.block_amplitudes(),
+            compression::unified_window::stage_gain_target(certified_limits.hi));
+      }
       if (!proposal.exact && compensated.valid)
         corrected_accepted = controller.accepts(compensated.quality);
       // An invalid gain cannot turn a projective proposal into a raw one.
@@ -1189,6 +1636,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       auto gate = decide_quality_gate(gate_inputs);
       if (norm_ablation == PfplNormAblation::kAlways && corrected_accepted)
         gate = {true, QualityChoice::kCompensated};
+      if (stage_gain) {
+        if (stage_gain_keep_raw) gate={true,QualityChoice::kRaw};
+        else if (corrected_accepted) gate={true,QualityChoice::kCompensated};
+        else gate={false,QualityChoice::kInvalid};
+      }
       locally_accepted = gate.locally_accepted;
       invalid_compensation_raw_fallback =
           gate.choice == QualityChoice::kRawAfterInvalid;
@@ -1208,7 +1660,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       // a gain. No codec call, proposal, prefix, payload or future trajectory is
       // changed. This remains a raw-H proposal under the configured angular model.
       if (options.fidelity_strategy == FidelityStrategy::kRss &&
-          si + 1 == plan.stages.size() && !proposal.exact && locally_accepted &&
+          !stage_gain && si + 1 == plan.stages.size() && !proposal.exact && locally_accepted &&
           norm_gain_active && norm_gain.valid) {
         const auto before = modeled_overlap_interval(controller, quality);
         const auto target = compression::terminal_gain_target(norm_gain.gain, before[0], before[1]);
@@ -1234,13 +1686,40 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                                 compensated.valid)
           : compression::InvalidQualityReason::kNone;
       if (invalid_reason == compression::InvalidQualityReason::kInputNorm)
-        throw_protocol("invalid input norm cannot be repaired by an ABS retry");
+        throw_protocol(budget_stage_control ? "invalid input norm in budget stage" :
+            "invalid input norm cannot be repaired by an ABS retry");
       const bool invalid_retry_needed =
           invalid_reason != compression::InvalidQualityReason::kNone && !invalid_compensation_raw_fallback;
-      if (!invalid_retry_needed &&
-          !proposal.exact && quality.valid)
+      if (!budget_stage_control && !invalid_retry_needed && !proposal.exact && quality.valid)
         invalid_recovery.observe_valid(absolute_bound);
-      const bool accepted = root_decision(locally_accepted, me);
+      if (certified_commit) {
+        const auto gain = candidate->reconstruction_gain();
+        const auto slots=plan.layout.num_blocks()*plan.layout.block_amplitudes();
+        const bool certified_gain=certified_packet && (stage_gain && !stage_gain_keep_raw
+            ? certified_stage_common_gain(certified_limits,raw_quality,slots,gain)
+            : certified_stage_gain(certified_limits,raw_quality,slots,gain));
+        const bool audit=(stage_gain || raw_accepted) && locally_accepted && !invalid_retry_needed;
+        if (stage_gain) {
+          std::fprintf(stderr,"PROOF_STAGE_GAIN stage=%zu raw=%d gain=%.9g n=%.17g q=%.17g e=%.17g "
+              "cap=%.17Lg target=%.17Lg packet=%d gain_ok=%d audit=%d\n",si,int(stage_gain_keep_raw),
+              double(gain),moments.n,moments.o,moments.e,
+              compression::unified_window::stage_gain_residual_cap(
+                  certified_limits.direction,certified_limits.slope,certified_limits.hi),
+              compression::unified_window::stage_gain_target(certified_limits.hi),
+              int(certified_packet),int(certified_gain),int(audit));
+        }
+        std::fprintf(stderr,"UNIFIED_CERTIFIED_COMMIT stage=%zu exact=%d packet=%d gain=%d audit=%d retire=%d\n",
+            si,int(proposal.exact),int(certified_packet),int(certified_gain),int(audit),int(retire_source));
+        if (!certified_packet || !certified_gain || !audit)
+          throw_protocol("certified stage proof or final audit failed");
+      }
+      const bool accepted = certified_commit || root_decision(locally_accepted, me);
+      if (final_proof) std::fprintf(stderr,"PROOF_COMMIT stage=%zu trial=%u accepted=%d gain=%.17g exact=%d "
+          "blocks=%zu n=%.17g q=%.17g e=%.17g alpha=%.17g\n",si,proposal.attempt,int(accepted),
+          double(destination.reconstruction_gain()),int(proposal.exact),std::size_t(plan.layout.num_blocks()),
+          raw_quality.moments.n,raw_quality.moments.o,raw_quality.moments.e,quality.alpha);
+      if (retire_source && (!accepted || invalid_retry_needed))
+        throw_protocol("certified stage failed final quality audit after source retirement");
 
       CompressionTrialStats trial;
       trial.stage = si; trial.attempt = proposal.attempt;
@@ -1279,7 +1758,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.norm_gain_log_norm_upper = norm_gain.log_norm_upper;
         trial.norm_gain_relative_l2_upper = norm_gain.relative_l2_upper;
       }
-      if (me == 0) {
+      if (!budget_stage_control && me == 0) {
         double lower_slack = 0.0, upper_slack = 0.0;
         // Before commit/reject: measure prediction surprise against the actual
         // room left by the previously accepted state at this stage's boundary.
@@ -1399,76 +1878,94 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         std::swap(state, *candidate);
         current = std::move(next_distribution);
         controller.commit(quality);
-        invalid_recovery.accepted(absolute_bound, proposal.exact);
-        if (pfpl_direct) pfpl_direct_anchor.commit(proposal, raw_quality);
-        predict_next_response(controller, raw_quality, compensated, proposal, initial_abs_bound, me,
-            dynamic_state, compensated_dynamic_state, next_response_compensated, trial);
+        if (budget_stage_control) {
+          // The accepted moments advance the ledger. A retry scale belongs
+          // to this stage only and must not seed the next stage's proposal.
+          if (!controller.complete() && !controller.proposal().exact)
+            controller.set_trial_factor(1.5);
+        } else {
+          invalid_recovery.accepted(absolute_bound, proposal.exact);
+          if (pfpl_direct) pfpl_direct_anchor.commit(proposal, raw_quality);
+          predict_next_response(controller, raw_quality, compensated, proposal, initial_abs_bound, me,
+              dynamic_state, compensated_dynamic_state, next_response_compensated, trial);
+        }
         communication::session_barrier();
         transaction.record_accepted(times[3], trial.stored_bytes);
         trial.accepted = true;
       } else {
         stats.groups = logical_groups_before;
-        if (invalid_compensation_raw_fallback) {
-          proposed_compensated = false;
-          force_compensated = false;
-        }
-        bool compensated_retry = false;
-        const bool can_retry_compensated = !proposal.exact && compensated.valid &&
-            !corrected_accepted && (!raw_accepted || response_proposal_compensated);
-        if (can_retry_compensated && me == 0)
-          compensated_retry = controller.reject_compensated(
-              compensated.quality, compensated.gain.alpha_roundoff);
-        compensated_retry = root_decision(compensated_retry, me);
-        if (compensated_retry && me != 0 && !controller.reject_compensated(
-                compensated.quality, compensated.gain.alpha_roundoff))
-          throw_protocol("compensated rejection differs between ranks");
-        if (!compensated_retry) controller.reject(rejection_quality);
-        if (invalid_retry_needed) {
-          // reject() consumed exactly one lossy attempt; only its parameter
-          // fallback changes. No ledger update, extra replay, or state copy.
-          const auto recovered = invalid_recovery.recover(absolute_bound,
-              initial_abs_bound);
-          trial.invalid_recovery_applied = true;
-          trial.invalid_recovery_origin = recovered.origin;
-          trial.recovery_anchor_absolute_bound = recovered.anchor_absolute_bound;
-          trial.recovery_invalid_ceiling = recovered.invalid_ceiling;
-          if (!controller.proposal().exact) {
-            const double recovered_factor = compression::supported_absolute_response_factor(
-                1.5 * (recovered.absolute_bound / initial_abs_bound),
-                controller.proposal().tau, initial_abs_bound);
-            if (recovered_factor > 0.0) {
-              controller.set_trial_factor(recovered_factor);
-              trial.recovery_next_absolute_bound = recovered.absolute_bound;
-            } else {
-              controller.require_exact_fallback();
+        if (budget_stage_control) {
+          // An invalid reconstruction has no useful response to extrapolate.
+          // For a finite failed candidate, the controller shrinks only this
+          // stage's dimensionless direction and log-norm offer on retry.
+          if (invalid_retry_needed)
+            controller.require_exact_fallback();
+          else
+            controller.reject(rejection_quality);
+          trial.retry_factor = controller.proposal().factor;
+        } else {
+          if (invalid_compensation_raw_fallback) {
+            proposed_compensated = false;
+            force_compensated = false;
+          }
+          bool compensated_retry = false;
+          const bool can_retry_compensated = !proposal.exact && compensated.valid &&
+              !corrected_accepted && (!raw_accepted || response_proposal_compensated);
+          if (can_retry_compensated && me == 0)
+            compensated_retry = controller.reject_compensated(
+                compensated.quality, compensated.gain.alpha_roundoff);
+          compensated_retry = root_decision(compensated_retry, me);
+          if (compensated_retry && me != 0 && !controller.reject_compensated(
+                  compensated.quality, compensated.gain.alpha_roundoff))
+            throw_protocol("compensated rejection differs between ranks");
+          if (!compensated_retry) controller.reject(rejection_quality);
+          if (invalid_retry_needed) {
+            // reject() consumed exactly one lossy attempt; only its parameter
+            // fallback changes. No ledger update, extra replay, or state copy.
+            const auto recovered = invalid_recovery.recover(absolute_bound,
+                initial_abs_bound);
+            trial.invalid_recovery_applied = true;
+            trial.invalid_recovery_origin = recovered.origin;
+            trial.recovery_anchor_absolute_bound = recovered.anchor_absolute_bound;
+            trial.recovery_invalid_ceiling = recovered.invalid_ceiling;
+            if (!controller.proposal().exact) {
+              const double recovered_factor = compression::supported_absolute_response_factor(
+                  1.5 * (recovered.absolute_bound / initial_abs_bound),
+                  controller.proposal().tau, initial_abs_bound);
+              if (recovered_factor > 0.0) {
+                controller.set_trial_factor(recovered_factor);
+                trial.recovery_next_absolute_bound = recovered.absolute_bound;
+              } else {
+                controller.require_exact_fallback();
+              }
+            }
+            if (me == 0) {
+              // Recovery changes the ABS anchor, so discard the stale slopes.
+              dynamic_state.invalidate_response();
+              compensated_dynamic_state.invalidate_response();
             }
           }
-          if (me == 0) {
-            // Recovery changes the ABS anchor, so discard the stale slopes.
-            dynamic_state.invalidate_response();
-            compensated_dynamic_state.invalidate_response();
+          force_compensated = force_compensated || compensated_retry;
+          std::array<double, 2> retry{controller.proposal().factor,
+                                      force_compensated ? 1.0 : 0.0};
+          std::vector<std::byte> message(sizeof(retry));
+          if (me == 0) std::memcpy(message.data(), retry.data(), sizeof(retry));
+          communication::broadcast_bytes(message, 0);
+          if (message.size() != sizeof(retry)) throw_protocol("invalid compensated retry");
+          std::memcpy(retry.data(), message.data(), sizeof(retry));
+          force_compensated = retry[1] != 0.0;
+          if (!controller.proposal().exact) controller.set_trial_factor(retry[0]);
+          trial.compensated_retry = compensated_retry;
+          trial.retry_factor = retry[0];
+          if (me == 0 && !controller.proposal().exact &&
+              !invalid_retry_needed) {
+            // Re-anchor both physical response models at this real failed
+            // candidate; the controller has already chosen the smaller factor.
+            dynamic_state.propose(proposal.factor, retry[0],
+                raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm);
+            if (compensated.valid)
+              compensated_dynamic_state.propose(proposal.factor, retry[0], compensated.energy, 0.0);
           }
-        }
-        force_compensated = force_compensated || compensated_retry;
-        std::array<double, 2> retry{controller.proposal().factor,
-                                    force_compensated ? 1.0 : 0.0};
-        std::vector<std::byte> message(sizeof(retry));
-        if (me == 0) std::memcpy(message.data(), retry.data(), sizeof(retry));
-        communication::broadcast_bytes(message, 0);
-        if (message.size() != sizeof(retry)) throw_protocol("invalid compensated retry");
-        std::memcpy(retry.data(), message.data(), sizeof(retry));
-        force_compensated = retry[1] != 0.0;
-        if (!controller.proposal().exact) controller.set_trial_factor(retry[0]);
-        trial.compensated_retry = compensated_retry;
-        trial.retry_factor = retry[0];
-        if (me == 0 && !controller.proposal().exact &&
-            !invalid_retry_needed) {
-          // Re-anchor both physical response models at this real failed
-          // candidate; the controller has already chosen the smaller factor.
-          dynamic_state.propose(proposal.factor, retry[0],
-              raw_quality.moments.e / raw_quality.moments.n, raw_quality.log_norm);
-          if (compensated.valid)
-            compensated_dynamic_state.propose(proposal.factor, retry[0], compensated.energy, 0.0);
         }
       }
       if (pfpl_capture && si == 1 && proposal.attempt == 0 && me == 0) {

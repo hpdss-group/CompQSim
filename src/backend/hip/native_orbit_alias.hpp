@@ -1,8 +1,10 @@
+#include "compression/unified_window_budget.hpp"
 #pragma once
 
 #include <algorithm>
 #include <cstdio>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include "backend/hip/hip_error.hpp"
@@ -52,6 +54,10 @@ class Trial {
 
   bool enabled() const { return group_xor_ != 0 || slot_xor_ != 0; }
 
+  bool is_cross_group_owner(std::uint64_t group) const {
+    return group_xor_ && observed_group_==group && !(group & pivot_);
+  }
+
   void configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot, unsigned local) {
     mask_ = mask;
     group_xor_ = mask.known ? group : 0;
@@ -64,6 +70,7 @@ class Trial {
     observed_group_ = owner_group_ = kNoGroup;
     owner_ready_ = false;
     compared_ = exact_ = aliases_ = saved_ = 0;
+    batch_alias_kept_ = batch_alias_packets_ = batch_alias_missed_ = 0;
   }
 
   static std::size_t bytes_for(std::size_t count) {
@@ -106,18 +113,131 @@ class Trial {
   }
 
   void finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
-                    std::vector<compression::BlockQuality>& quality) {
+                    std::vector<compression::BlockQuality>& quality,
+                    long double* credit=nullptr, long double direction=0., long double lo=1., long double hi=1.,
+                    std::uint64_t* rejected=nullptr, long double norm_slope=0.L,
+                    long double incoming_guarded_credit=0.L) {
     if (!enabled() || outputs.empty() || quality.size()<outputs.size()) return;
     const auto first = quality.size()-outputs.size();
+    namespace uw = compression::unified_window;
+    uw::Moments total;
+    if (credit) for (std::size_t i=first; i<quality.size(); ++i) total.add(quality[i].moments);
+    const auto guarded_group_ok=[&](const uw::Moments& final) {
+      return uw::guarded_proposal_accepts(final,direction,norm_slope,lo,hi,incoming_guarded_credit);
+    };
+    const auto settle_guarded_group=[&](const uw::Moments& final) {
+      *credit=uw::guarded_add(incoming_guarded_credit,uw::guarded_proposal_credit(final,direction,norm_slope,hi));
+      total=final;
+    };
+    const auto install = [&](unsigned i, unsigned owner, bool zero, const compression::BlockQuality& selected) {
+      if (credit && uw::guarded_requested()) {
+        uw::Moments final;
+        for (unsigned j=0; j<outputs.size(); ++j)
+          final.add(j==i ? selected.moments : quality[first+j].moments);
+        if (!guarded_group_ok(final)) {
+          ++*rejected;
+          return false;
+        }
+        if (!replace(outputs[i],owner,zero)) return false;
+        settle_guarded_group(final);
+        return true;
+      }
+      auto next=total;
+      long double delta=0.;
+      if (credit) {
+        const auto& old=quality[first+i].moments;
+        const auto& m=selected.moments;
+        if (m.n==old.n && m.o==old.o && m.e==old.e && m.nonfinite==old.nonfinite)
+          return replace(outputs[i],owner,zero);
+        next.n-=old.n;
+        next.q-=old.o;
+        next.error-=old.e;
+        next.add(m);
+        delta=uw::credit(direction,next,norm_slope)-uw::credit(direction,total,norm_slope);
+        const auto incoming=*credit-uw::credit(direction,total,norm_slope);
+        const bool slots=uw::uses_earned_credit();
+        if (!uw::accepts(next,direction,lo,hi,direction*next.n+(slots ? std::max(0.L,incoming) : 0.L),norm_slope) ||
+            (slots && *credit+delta<0.)) {
+          ++*rejected;
+          return false;
+        }
+      }
+      if (!replace(outputs[i],owner,zero)) return false;
+      if (credit) {
+        *credit+=delta;
+        total=next;
+      }
+      return true;
+    };
+
+    const auto install_group = [&](bool within_group) {
+      const auto count=outputs.size();
+      if (!credit || host_equal_.size()!=count || ids_.size()!=count ||
+          (!within_group && (owner_zero_.size()!=count || owner_quality_.size()!=count))) return false;
+      struct Replacement {
+        unsigned output, owner;
+        bool zero;
+      };
+      std::vector<Replacement> replacements;
+      std::vector<compression::BlockQuality> proposed(quality.begin()+first,quality.end());
+      std::vector<bool> proposed_zero;
+      if (within_group) {
+        proposed_zero.reserve(count);
+        for (const auto& block : outputs) proposed_zero.push_back(block.meta.codec==compression::kCodecZero);
+      }
+      replacements.reserve(count);
+      for (unsigned i=0; i<count; ++i) {
+        if (!host_equal_[i]) continue;
+        const auto owner=i^slot_xor_;
+        if (owner>=count || (within_group && owner==i)) return false;
+        const bool zero=within_group ? proposed_zero[owner] : owner_zero_[owner];
+        const auto& block=outputs[i];
+        const auto previous=communication::envelope_header_size(block.meta)+block.meta.payload_len;
+        const auto cost=communication::kEnvelopePrefixSize+(zero ? 0 : compression::kOrbitAliasParamsBytes);
+        if (previous<=cost) continue;
+        proposed[i]=within_group ? proposed[owner] : owner_quality_[owner];
+        if (within_group) proposed_zero[i]=zero;
+        replacements.push_back({i,owner,zero});
+      }
+      if (replacements.empty()) return true;
+      uw::Moments aggregate;
+      for (const auto& block : proposed) aggregate.add(block.moments);
+      const bool guarded=uw::guarded_requested();
+      const auto original_group_credit=uw::credit(direction,total,norm_slope);
+      const auto delta=uw::credit(direction,aggregate,norm_slope)-original_group_credit;
+      const auto incoming=*credit-original_group_credit;
+      const bool slots=uw::uses_earned_credit();
+      const auto budget=direction*aggregate.n+(slots ? std::max(0.L,incoming) : 0.L);
+      if (guarded ? !guarded_group_ok(aggregate) :
+          (!uw::accepts(aggregate,direction,lo,hi,budget,norm_slope) || (slots && *credit+delta<0.))) {
+        ++batch_alias_missed_;
+        return false;
+      }
+      for (const auto& entry : replacements) {
+        if (!replace(outputs[entry.output],entry.owner,entry.zero))
+          throw std::logic_error("alias packet size disagreed with certified group quote");
+        quality[first+entry.output]=proposed[entry.output];
+      }
+      if (guarded) settle_guarded_group(aggregate);
+      else {
+        *credit+=delta;
+        total=aggregate;
+      }
+      ++batch_alias_kept_;
+      batch_alias_packets_+=replacements.size();
+      return true;
+    };
     if (observed_group_!=group) {
       owner_ready_ = false;
       return;
     }
     if (!group_xor_) {
+      if (credit && (host_equal_.size()!=outputs.size() || ids_.size()!=outputs.size())) return;
+      if (credit && install_group(true)) return;
       for (unsigned i=0; i<outputs.size(); ++i) {
         if (!host_equal_[i]) continue;
         const auto owner = i^slot_xor_;
-        if (replace(outputs[i],owner,outputs[owner].meta.codec==compression::kCodecZero))
+        if (install(i,owner,outputs[owner].meta.codec==compression::kCodecZero,quality[first+owner]))
           quality[first+i] = quality[first+owner];
       }
       return;
@@ -129,16 +249,26 @@ class Trial {
       owner_ready_ = true;
       return;
     }
-    if (!owner_ready_ || host_equal_.size()!=outputs.size() || owner_quality_.size()!=outputs.size()) return;
+    if (!owner_ready_ || host_equal_.size()!=outputs.size() || owner_quality_.size()!=outputs.size() ||
+        owner_zero_.size()!=outputs.size() || ids_.size()!=outputs.size()) return;
+    if (credit && install_group(false)) {
+      owner_ready_=false;
+      return;
+    }
     for (unsigned i=0; i<outputs.size(); ++i) {
       if (!host_equal_[i]) continue;
       const auto owner = i^slot_xor_;
-      if (replace(outputs[i],owner,owner_zero_[owner])) quality[first+i] = owner_quality_[owner];
+      if (install(i,owner,owner_zero_[owner],owner_quality_[owner])) quality[first+i] = owner_quality_[owner];
     }
     owner_ready_ = false;
   }
 
   void report() const {
+    if (batch_alias_kept_ || batch_alias_missed_)
+      std::fprintf(stderr,"UNIFIED_ALIAS_BATCH kept=%llu missed=%llu packets=%llu\n",
+          static_cast<unsigned long long>(batch_alias_kept_),
+          static_cast<unsigned long long>(batch_alias_missed_),
+          static_cast<unsigned long long>(batch_alias_packets_));
     if (compared_) std::fprintf(stderr,"ORBIT_ALIAS compared=%llu exact=%llu kept=%llu saved=%llu scratch=%zu\n",
         static_cast<unsigned long long>(compared_),static_cast<unsigned long long>(exact_),
         static_cast<unsigned long long>(aliases_),static_cast<unsigned long long>(saved_),device_bytes());
@@ -210,6 +340,7 @@ class Trial {
   std::vector<bool> owner_zero_;
   std::vector<compression::BlockQuality> owner_quality_;
   std::uint64_t compared_=0,exact_=0,aliases_=0,saved_=0;
+  std::uint64_t batch_alias_kept_=0,batch_alias_packets_=0,batch_alias_missed_=0;
 };
 
 }  // namespace compqsim::backend::hip::orbit_alias

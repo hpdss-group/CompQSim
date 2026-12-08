@@ -312,7 +312,7 @@ void install_local_grid(State& p, const LocalGridBatch& repair) {
     auto* packet = workspace.packet.data + std::size_t(j) * pair::kStride;
     if (local.gain != 1.f) {
       hipLaunchKernelGGL(append_gain, dim3(1), dim3(1), 0, p.queue,
-                         workspace.size.data + j, packet, local.gain);
+                         workspace.size.data + j, packet, local.gain, false);
       length += wire::gain_bytes;
     }
     pinned::check(hipMemcpyAsync(p.nested.data + std::size_t(local.slot) * pair::kStride,

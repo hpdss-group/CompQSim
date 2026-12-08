@@ -105,9 +105,8 @@ inline void generate_labels(const float* x, std::size_t count, float bound, std:
   check(hipGetLastError());
 }
 
-__global__ __launch_bounds__(TPB) void pack_chunks(
-    const float* x, const std::uint32_t* symbols, byte* scratch, Chunk* chunks) {
-  __shared__ unsigned long long work[3 * (CS / sizeof(unsigned long long))];
+__device__ __forceinline__ void pack_chunk_body(const float* x,const std::uint32_t* symbols,
+    byte* scratch,Chunk* chunks,unsigned long long* work) {
   auto* in = reinterpret_cast<byte*>(work);
   auto* out = in + CS;
   auto* temp = out + CS;
@@ -129,6 +128,12 @@ __global__ __launch_bounds__(TPB) void pack_chunks(
   for (unsigned i = threadIdx.x; i < unsigned(bytes); i += TPB)
     scratch[std::size_t{blockIdx.x} * CS + i] = data[i];
   if (!threadIdx.x) chunks[blockIdx.x] = {unsigned(bytes), unsigned(has_nonzero), 0u};
+}
+
+__global__ __launch_bounds__(TPB) void pack_chunks(
+    const float* x,const std::uint32_t* symbols,byte* scratch,Chunk* chunks) {
+  __shared__ unsigned long long work[3*(CS/sizeof(unsigned long long))];
+  pack_chunk_body(x,symbols,scratch,chunks,work);
 }
 
 __global__ void make_headers(Chunk* chunks, Block* blocks, byte* packets, float bound) {

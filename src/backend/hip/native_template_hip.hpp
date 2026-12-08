@@ -100,10 +100,34 @@ __device__ inline void reduce(T* lanes, T local) {
   }
 }
 
-static __global__ void fit(const float2* input, const Recipe* recipes, const unsigned* needed, PhaseCandidate* output) {
+
+__device__ inline bool simple_accepts(Moments m, double direction,
+                                     double norm_lo, double norm_hi) {
+  if (!(m.n > 0.) || !isfinite(m.n) || !isfinite(m.q) || !isfinite(m.mr) ||
+      !isfinite(m.mi) || !isfinite(m.e)) return false;
+  const double q = m.e == 0. && m.q > 0. ? m.n : m.q;
+  return q > 0. && m.e / q <= direction && q >= norm_lo * m.n && q <= norm_hi * m.n;
+}
+
+template<bool Conditional = false>
+static __global__ void fit(const float2* input, const Recipe* recipes, const unsigned* needed,
+                           PhaseCandidate* output, const BlockProposals* proposals = nullptr,
+                           double direction = 0., double norm_lo = 0., double norm_hi = 0.) {
   const unsigned block = blockIdx.x, lane = threadIdx.x;
-  if (!needed[block]) return;
-  const auto& recipe=recipes[block];
+  const auto& recipe = recipes[block];
+  if constexpr (Conditional) {
+    __shared__ bool compute;
+    if (!lane) {
+      const auto& row = proposals[block];
+      compute = recipe.count && row.valid && row.nonzero &&
+                !simple_accepts(row.constant.moments, direction, norm_lo, norm_hi);
+      for (unsigned k = 1; compute && k <= row.sparse.count; ++k)
+        compute = !simple_accepts(sparse_prefix(row.sparse, k), direction, norm_lo, norm_hi);
+      if (!compute) output[block].shape.count = 0;
+    }
+    __syncthreads();
+    if (!compute) return;
+  } else if (!needed[block]) return;
   __shared__ Tables tables;
   __shared__ Gram rows[kThreads];
   __shared__ Moments moments[kThreads];

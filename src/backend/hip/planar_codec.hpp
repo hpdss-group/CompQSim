@@ -75,11 +75,21 @@ class PlanarCodec {
   static constexpr std::size_t kPcodecBatchBlocks = 64;
   // Immutable views consumed in rank order; persist each borrowed result.
   // after_submit is a synchronous host callback, never retained or run on a worker.
+  std::size_t prepare_budget_encode_batch(const std::vector<ConstComplexView>&,
+                                          void (*after_submit)(void*), void* user, bool prefer_safe=false);
   std::size_t prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound,
                                   void (*after_submit)(void*) = nullptr, void* user = nullptr);
+  std::size_t inspect_budget_packet_bytes(const std::vector<ConstComplexView>&,
+                                          std::vector<std::size_t>& sizes);
+  void configure_live_quote_screen(std::size_t real_bytes, bool allow_early=false);
+  bool live_quote_early_candidate() const;
+  bool live_quote_screen_skipped() const;
+  void discard_budget_packet();
   PlanarEncodeResult encode_prepared(std::size_t index);
   static bool pfpl_encode_preview_enabled();
   void configure_pfpl_direct(double target_squared, double seed_abs);
+  void configure_unified_window_credit(long double credit, bool preserve_nomination, double direction, long double affine_direction, long double affine_slope);
+  void configure_abs_rate_stage(double energy, std::uint64_t amplitudes);
   void configure_pfpl_zero_guard(double direction, double norm_lo, double norm_hi);
   void report_block_abs_trial() noexcept;
   std::size_t decode_native_batch(const std::vector<NativeDecodeItem>& items);

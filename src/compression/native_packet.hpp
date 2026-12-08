@@ -42,11 +42,14 @@ COMPQSIM_PACKET_HD inline bool native_packet_valid(const unsigned char* packet, 
     return end == stored - 8 && native_packet_le(packet + stored - 8, 8) == 0;
   }
   const std::size_t chunks = (raw_bytes + 16383) / 16384;
-  if (stored < 16 + 2 * chunks || native_packet_le(packet, 4) != raw_bytes ||
-      native_packet_le(packet + 4, 4) != 0 ||
+  if(stored<16) return false;
+  const auto raw_word=native_packet_le(packet,4);
+  const bool shifted=bool(raw_word>>31);
+  if (stored < 16 + 2 * chunks || (shifted?(raw_word&0x0fffffffu):raw_word) != raw_bytes ||
+      (!shifted && native_packet_le(packet + 4, 4) != 0) ||
       native_packet_le(packet + 8, 4) != expected_bound_bits) return false;
   // Legacy padding is uninterpreted unless a chunk declares the Rice layout.
-  const bool rice_packet = native_packet_le(packet + 12, 4) == 0x45434952u;
+  const bool rice_packet = shifted?bool(native_packet_le(packet+12,4)>>31):native_packet_le(packet + 12, 4) == 0x45434952u;
   bool has_rice_chunk = false;
   std::size_t total = 16 + 2 * chunks;
   for (std::size_t i = 0; i < chunks; ++i) {

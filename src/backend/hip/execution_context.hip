@@ -1,3 +1,4 @@
+#include "compression/unified_window_budget.hpp"
 // ExecutionContext 的 HIP 实现:工作集、流与编解码缓冲的唯一资源所有者。
 //
 // 资源:设备置位 + 生产流 + 工作集缓冲(计划最大位宽一次分配)
@@ -40,6 +41,14 @@
 #include "profile_clock.hpp"
 #include "backend/hip/planar_codec.hpp"
 #include "backend/hip/native_orbit_alias.hpp"
+
+extern "C" double compqsim_shadow_prepared_budget_e_upper();
+
+extern "C" void compqsim_final_proof_begin(std::size_t stage, unsigned attempt);
+extern "C" void compqsim_final_proof_clear_inputs();
+extern "C" void compqsim_final_proof_input(const void* pointer, std::uint64_t id);
+extern "C" void compqsim_final_proof_use_stock();
+
 #include "backend/hip/planar_device_buffer.hpp"
 #include "backend/hip/native_lowrank_codec.hpp"
 #include "communication/wire_format.hpp"
@@ -319,7 +328,15 @@ class HipExecutionContext : public ExecutionContext {
     while (count < limit && blocks[count]->meta.codec == packet_codec &&
            blocks[count]->meta.layout == layout) ++count;
     if (count < 2) return 0;
+    return reload_native_blocks(first_rank, blocks, count, nullptr);
+  }
 
+  std::size_t reload_native_blocks(std::uint64_t first_rank,
+      const compression::CompressedBlock* const* blocks, std::size_t count, const std::uint64_t* ranks) {
+    const bool lowrank = blocks[0]->meta.codec == compression::kCodecLowRank;
+    const bool pair = pair_codec_ && (blocks[0]->meta.codec == compression::kCodecPair ||
+        blocks[0]->meta.codec == compression::kCodecTemplate ||
+        compression::is_real_projection_codec(blocks[0]->meta.codec));
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     ensure_codec(options_.codec);
@@ -327,7 +344,7 @@ class HipExecutionContext : public ExecutionContext {
     native_reload_items_.clear();
     native_reload_items_.reserve(count);
     for (std::size_t offset = 0; offset < count; ++offset) {
-      const auto rank = first_rank + offset;
+      const auto rank = ranks ? ranks[offset] : first_rank + offset;
       const auto& block = *blocks[offset];
       const auto& meta = block.meta;
       const auto length = meta.payload_len;
@@ -366,6 +383,122 @@ class HipExecutionContext : public ExecutionContext {
     return count;
   }
 
+
+  std::size_t reload_group_native_bucketed(std::uint64_t first_rank,
+      const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
+    static const bool enabled = [] {
+      const auto* flag = std::getenv("COMPQSIM_PFPL_BUCKET_RELOAD");
+      return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (!enabled || !pair_codec_ || options_.codec != compression::kCodecPFPLRaw || layout_b_ != 16 ||
+        workspace_layout_ != WorkspaceLayout::kAoS || batch_width_ < 2 ||
+        codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
+
+    constexpr std::size_t width = 2 * backend::hip::PlanarCodec::kPfplBatchBlocks;
+    enum Kind : unsigned { scalar, pfpl, real, pair, pattern, lowrank, kinds };
+    const auto classify = [&](const compression::BlockMeta& meta) -> Kind {
+      if (meta.codec == compression::kCodecPFPLRaw) return pfpl;
+      if (compression::is_real_projection_codec(meta.codec)) return real;
+      if (meta.codec == compression::kCodecPair) return pair;
+      if (meta.codec == compression::kCodecTemplate) return pattern;
+      if (meta.codec == compression::kCodecLowRank && lowrank_front_enabled()) return lowrank;
+      return scalar;
+    };
+    const auto capacity = [&](Kind kind) { return kind == pfpl ? batch_width_ : pair_capacity_; };
+    std::array<std::array<const compression::CompressedBlock*, width>, kinds> buckets;
+    std::array<std::array<std::uint64_t, width>, kinds> ranks;
+    std::array<std::size_t, kinds> sizes{};
+    std::size_t count = 0, contiguous_dispatches = 0, run = 0;
+    Kind previous = scalar;
+    for (; count < std::min(width, remaining); ++count) {
+      const auto* block = blocks[count];
+      const auto& meta = block->meta;
+      // Aliases are resolved by GroupOperation against the source state.
+      if (meta.codec == compression::kCodecOrbitAlias) break;
+      const auto kind = classify(meta);
+      if (kind != scalar && meta.layout != compression::PayloadLayout::kAoS) return 0;
+      if (kind != scalar && (kind != previous ||
+          (count && meta.codec != blocks[count - 1]->meta.codec) || run == capacity(kind))) {
+        ++contiguous_dispatches;
+        run = 0;
+      }
+      previous = kind;
+      ++run;
+      const auto index = sizes[kind]++;
+      buckets[kind][index] = block;
+      ranks[kind][index] = first_rank + count;
+    }
+
+    std::size_t bucket_dispatches = 0;
+    for (auto kind : {pfpl, real, pair, pattern, lowrank})
+      bucket_dispatches += (sizes[kind] + capacity(kind) - 1) / capacity(kind);
+    if (bucket_dispatches >= contiguous_dispatches) return 0;
+
+    auto& manager = memory::MemoryManager::instance();
+    const auto reload_scalar = [&](const compression::CompressedBlock& block, std::uint64_t rank) {
+      const auto length = block.meta.payload_len;
+      if (block.payload.tier == MemoryTier::kDevice)
+        upload_block_device(rank, block.meta, manager.device_read(block.payload), length);
+      else
+        upload_block(rank, block.meta, memory::block_payload_read(block), length);
+      decode_block(rank, block.meta);
+    };
+    static const bool parallel_reload=[] {
+      const auto* flag=std::getenv("COMPQSIM_PFPL_PARALLEL_BUCKET_RELOAD");
+      return flag && std::strcmp(flag,"1")==0;
+    }();
+    auto real_count=sizes[real];
+    const bool can_overlap=parallel_reload && sizes[pfpl]>1 && real_count>1 &&
+        real_count<=capacity(real) && std::all_of(buckets[real].begin(),buckets[real].begin()+real_count,
+            [](const auto* block) { return block->payload.tier==MemoryTier::kDevice; });
+    if (can_overlap) {
+      ensure_device_window();
+      std::array<backend::hip::NativeDecodeItem,width> items;
+      for (std::size_t i=0;i<real_count;++i) {
+        const auto& block=*buckets[real][i];
+        const auto& meta=block.meta;
+        validate_upload(ranks[real][i],meta,meta.payload_len);
+        const auto* payload=manager.device_read(block.payload);
+        if (!payload) throw std::invalid_argument("compqsim: null device block payload");
+        items[i]={&meta,payload,slot_view(ranks[real][i])};
+        if constexpr (kProfiling) stats_.bytes_h2d+=meta.payload_len;
+      }
+      pair_codec_->start_parallel_real_reload(items.data(),real_count);
+      // PFPL uses independent worker buffers and disjoint destination slots.
+      try {
+        for (std::size_t off=0;off<sizes[pfpl];off+=capacity(pfpl)) {
+          const auto count=std::min(capacity(pfpl),sizes[pfpl]-off);
+          if (count==1) reload_scalar(*buckets[pfpl][off],ranks[pfpl][off]);
+          else reload_native_blocks(0,buckets[pfpl].data()+off,count,ranks[pfpl].data()+off);
+        }
+        const auto join_started=std::chrono::steady_clock::now();
+        pair_codec_->finish_parallel_real_reload();
+        const auto join=milliseconds_since(join_started);
+        stats_.codec_decode_ms+=join;
+        parallel_reload_join_ms_+=join;
+        stats_.native_batched_reload_streams+=real_count;
+        record_batch_width(real_count,real_count);
+      } catch (...) {
+        try { pair_codec_->finish_parallel_real_reload(); } catch (...) {}
+        throw;
+      }
+      sizes[pfpl]=sizes[real]=0;
+      ++parallel_reload_groups_;
+      parallel_reload_packets_+=real_count;
+    }
+    for (auto kind : {pfpl, real, pair, pattern, lowrank}) {
+      for (std::size_t off = 0; off < sizes[kind]; off += capacity(kind)) {
+        const auto size = std::min(capacity(kind), sizes[kind] - off);
+        if (size == 1) reload_scalar(*buckets[kind][off], ranks[kind][off]);
+        else reload_native_blocks(0, buckets[kind].data() + off, size, ranks[kind].data() + off);
+      }
+    }
+    for (std::size_t i = 0; i < sizes[scalar]; ++i) reload_scalar(*buckets[scalar][i], ranks[scalar][i]);
+    ++bucket_reload_groups_;
+    bucket_reload_saved_dispatches_ += contiguous_dispatches - bucket_dispatches;
+    return count;
+  }
+
   void apply_gates_ws(const PreparedGate* gates, std::size_t count,
                       std::uint32_t ws_qubits) override {
     if (ws_qubits > ws_qubits_) throw std::invalid_argument("compqsim: gate workspace exceeds capacity");
@@ -396,10 +529,18 @@ class HipExecutionContext : public ExecutionContext {
 
   bool native_pair_enabled() const noexcept override { return bool(pair_codec_); }
 
+  void configure_abs_rate_stage(double energy, std::uint64_t amplitudes) override {
+    abs_rate_energy_ = energy;
+    abs_rate_amplitudes_ = amplitudes;
+    if (pair_codec_) pair_codec_->configure_budget_route_stage(energy,amplitudes);
+    if (pair_codec_) pair_codec_->configure_budget_baseline(energy, amplitudes);
+  }
+
   void configure_native_pair(double direction, double lo, double hi, std::size_t stage) override {
     pair_codec_->configure({direction,lo,hi},stage);
     lowrank_first_trial_ = stage!=lowrank_stage_;
     lowrank_stage_ = stage;
+    shadow_window_=0;
     lowrank_pair_pricing_ = {};
     lowrank_pair_joint_audit_ = {};
     lowrank_offer_ = {direction,lo,hi,true};
@@ -412,6 +553,10 @@ class HipExecutionContext : public ExecutionContext {
     lowrank_front_ms_ = lowrank_batch_ms_ = 0.;
     lowrank_front_results_ = nullptr;
     pfpl_zero_guard_offer_ = {direction, lo, hi};
+    unified_credit_ = 0.;
+    unified_orbit_owner_=false;
+    unified_orbit_owner_credit_=0.L;
+    unified_orbit_owners_=unified_orbit_debit_owners_=0;
   }
 
   void configure_orbit_group_order(const pauli_orbit::Mask& mask, std::uint64_t group_xor,
@@ -427,11 +572,44 @@ class HipExecutionContext : public ExecutionContext {
     const auto required = backend::hip::orbit_alias::Trial::bytes_for(count);
     if (required > orbit_alias_trial_.device_bytes()) require_device_capacity(required-orbit_alias_trial_.device_bytes());
     orbit_alias_trial_.observe(group,ids,unsigned(count),workspace_view().aos,stream_);
+    static const bool reserve_orbit_debit=[] {
+      const auto* value=std::getenv("COMPQSIM_UNIFIED_ORBIT_RESERVE");
+      return value && std::strcmp(value,"1")==0;
+    }();
+    unified_orbit_owner_=reserve_orbit_debit && unified_affine_slope_>0.L &&
+        compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit &&
+        orbit_alias_trial_.is_cross_group_owner(group);
+    unified_orbit_owner_credit_=0.L;
+    unified_guarded_group_credit_=unified_credit_;
     report_ledger();
   }
 
   void finalize_orbit_alias_group(std::uint64_t group, std::vector<compression::CompressedBlock>& blocks) override {
-    orbit_alias_trial_.finish_group(group,blocks,trial_quality_);
+    if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
+        collect_quality_ && !exact_trial_) {
+      const auto direction=unified_charge_direction();
+      orbit_alias_trial_.finish_group(group,blocks,trial_quality_, &unified_credit_,direction,
+          pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],&unified_alias_rejected_,
+          unified_affine_slope_,unified_guarded_group_credit_);
+    } else orbit_alias_trial_.finish_group(group,blocks,trial_quality_);
+    if (shadow_debit_enabled() && collect_quality_ && !exact_trial_) {
+      for (const auto& block : blocks) {
+        if (const auto* alias=std::get_if<compression::OrbitAliasParams>(&block.meta.params))
+          std::fprintf(stderr,"SHADOW_ALIAS stage=%zu block=%llu owner=%llu bytes=%llu\n",
+              lowrank_stage_,static_cast<unsigned long long>(block.id),
+              static_cast<unsigned long long>(alias->owner),
+              static_cast<unsigned long long>(communication::envelope_header_size(block.meta)+block.meta.payload_len));
+      }
+    }
+    if (unified_orbit_owner_ && orbit_alias_trial_.is_cross_group_owner(group)) {
+      ++unified_orbit_owners_;
+      if (unified_orbit_owner_credit_<0.L) ++unified_orbit_debit_owners_;
+    }
+    // The group schedule visits the mate immediately after its representative.
+    // The mate's provisional credit is removed by the existing alias settlement.
+    // On mismatch its independently certified packet remains in the ledger.
+    unified_orbit_owner_=false;
+    unified_orbit_owner_credit_=0.L;
   }
 
   void apply_orbit_alias(std::uint64_t rank, const compression::OrbitAliasParams& alias) override {
@@ -558,6 +736,18 @@ class HipExecutionContext : public ExecutionContext {
                    lowrank_front_stats_.holdout_expected,lowrank_front_stats_.bytes_expected);
     }
     orbit_alias_trial_.report();
+    if (unified_orbit_owners_)
+      std::fprintf(stderr,"UNIFIED_ORBIT_RESERVE owners=%llu debit=%llu\n",
+          static_cast<unsigned long long>(unified_orbit_owners_),
+          static_cast<unsigned long long>(unified_orbit_debit_owners_));
+    if (unified_batches_)
+      std::fprintf(stderr,"UNIFIED_WINDOW_BUDGET batches=%llu structure_rejected=%llu "
+          "post_skipped=%llu alias_rejected=%llu credit=%.17Lg\n",
+          static_cast<unsigned long long>(unified_batches_),
+          static_cast<unsigned long long>(unified_structure_rejected_),
+          static_cast<unsigned long long>(unified_post_skipped_),
+          static_cast<unsigned long long>(unified_alias_rejected_),unified_credit_);
+    unified_batches_=unified_structure_rejected_=unified_post_skipped_=unified_alias_rejected_=0;
     if (lowrank_pair_joint_audit_.rejected) {
       const auto& a=lowrank_pair_joint_audit_;
       std::fprintf(stderr,"LOWRANK_PAIR_JOINT_AUDIT stage=%zu windows=%u rejected=%u solo_after=%u "
@@ -571,8 +761,53 @@ class HipExecutionContext : public ExecutionContext {
                           "joint_rejected=%u saved=%llu\n",lowrank_stage_,p.windows,p.eligible,p.fitted,p.kept,
                    p.joint_rejected,static_cast<unsigned long long>(p.saved));
     }
+    const auto& q=live_real_quote_;
+    if (q.windows)
+      std::fprintf(stderr,"REAL_LIVE_QUOTE windows=%zu raw_reference=%zu real_wins=%zu stock_wins=%zu "
+                          "selected_stock=%zu reference_bytes=%llu stock_bytes=%llu real_bytes=%llu "
+                          "false_win_bytes=%llu raw_reference_stock=%llu raw_reference_budget=%llu ms=%.6f\n",
+          q.windows,q.raw_reference,q.real_wins,q.stock_wins,q.selected_stock,
+          static_cast<unsigned long long>(q.reference_bytes),static_cast<unsigned long long>(q.stock_bytes),
+          static_cast<unsigned long long>(q.real_bytes),static_cast<unsigned long long>(q.false_win_bytes),
+          static_cast<unsigned long long>(q.raw_reference_stock),
+          static_cast<unsigned long long>(q.raw_reference_budget),q.ms);
+    if (q.screened)
+      std::fprintf(stderr,"REAL_LIVE_SCREEN skipped=%zu full_quotes=%zu\n",q.screened,q.windows);
+    const auto& stock=structure_stock_stats_;
+    if (stock.calls)
+      std::fprintf(stderr,"PFPL_STRUCTURE_STOCK calls=%zu prepared=%zu screened=%zu reused=%zu "
+                         "committed=%zu discarded=%zu policy_invalidated=%zu ms=%.6f\n",
+                   stock.calls,stock.prepared,stock.screened,stock.reused,stock.committed,stock.discarded,
+                   stock.policy_invalidated,stock.ms);
+    if (stock.early_candidates)
+      std::fprintf(stderr,"PFPL_FAST_LIVE_GATE candidates=%zu screened=%zu audit_misses=%zu audit_missed_bytes=%llu\n",
+                   stock.early_candidates,stock.early_screened,stock.early_missed,
+                   static_cast<unsigned long long>(stock.early_missed_bytes));
+    structure_stock_stats_={};
+    if (q.route_audited)
+      std::fprintf(stderr,"PFPL_REAL_ROUTE_AUDIT compared=%zu disagreed=%zu missed_bytes=%llu unknown=%zu\n",
+                   q.route_audited,q.route_disagreed,static_cast<unsigned long long>(q.route_missed_bytes),
+                   q.route_unknown_bytes);
+    live_real_quote_={};
+    if (shadow_debit_enabled())
+      std::fprintf(stderr,"SHADOW_STAGE_END stage=%zu windows=%zu\n",lowrank_stage_,shadow_window_);
     if (auto* codec = codecs_.codec()) codec->report_block_abs_trial();
     if (pair_codec_) pair_codec_->report_trial();
+    if (early_nomination_handoffs_) {
+      std::fprintf(stderr,"PFPL_OVERLAP_NOMINATION early_handoffs=%zu\n",early_nomination_handoffs_);
+      early_nomination_handoffs_ = 0;
+    }
+    if (parallel_reload_groups_) {
+      std::fprintf(stderr,"PFPL_PARALLEL_BUCKET groups=%zu packets=%zu join_ms=%.6f\n",
+                   parallel_reload_groups_,parallel_reload_packets_,parallel_reload_join_ms_);
+      parallel_reload_groups_=parallel_reload_packets_=0;
+      parallel_reload_join_ms_=0.;
+    }
+    if (bucket_reload_groups_) {
+      std::fprintf(stderr, "PFPL_BUCKET_RELOAD groups=%zu saved_dispatches=%zu\n",
+                   bucket_reload_groups_, bucket_reload_saved_dispatches_);
+      bucket_reload_groups_ = bucket_reload_saved_dispatches_ = 0;
+    }
     auto result = std::move(trial_quality_);
     trial_quality_ = {};
     collect_quality_ = false;
@@ -628,15 +863,36 @@ class HipExecutionContext : public ExecutionContext {
     } else if (pair) {
       encoded=pair_codec_->at(prepared ? slot : 0);
     } else if (prepared) {
+      if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
       encoded=codecs_.codec()->encode_prepared(front ? lowrank_stock_slot_[slot] : slot);
     } else {
-      encoded=exact_trial_ ? codecs_.codec()->encode_raw(input) : codecs_.codec()->encode(input,trial_bound_);
+      if (!exact_trial_ && budget_pfpl_stock()) {
+        if (shadow_debit_enabled()) {
+          compqsim_final_proof_clear_inputs();
+          compqsim_final_proof_input(input.aos,lowrank_block_);
+        }
+        codecs_.codec()->prepare_budget_encode_batch({input}, nullptr, nullptr,
+            pair_codec_ && pair_codec_->prefer_safe_stock());
+        if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
+        encoded=codecs_.codec()->encode_prepared(0);
+      } else {
+        encoded=exact_trial_ ? codecs_.codec()->encode_raw(input) : codecs_.codec()->encode(input,trial_bound_);
+      }
     }
+    if (prepared && !live_stock_sizes_.empty() &&
+        communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=live_stock_sizes_[slot])
+      throw std::logic_error("compqsim: live PFPL byte quote disagrees with committed packet");
     if (prepared && slot==0) encoded.stats.compress_ms+=lowrank_batch_ms_;
     if (prepared) ++encode_batch_next_;
     if (encoded.quality.moments.nonfinite != 0)
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
-    if (!front && (!lowrank_front_enabled() || pair)) try_lowrank(input,encoded);
+    if (!front && (!lowrank_front_enabled() || pair)) {
+      if (compression::unified_window::mode()==compression::unified_window::Mode::off)
+        try_lowrank(input,encoded);
+      else if (!exact_trial_) ++unified_post_skipped_;
+    }
+    if (shadow_debit_enabled())
+      shadow_report_final(encoded,prepared,slot);
     compression::validate_block_meta(encoded.meta);
     result.meta = encoded.meta;
     result.length = encoded.meta.payload_len;
@@ -653,6 +909,9 @@ class HipExecutionContext : public ExecutionContext {
     stats_.codec_validation_ms += encoded.stats.validation_ms;
     stats_.codec_prepare_ms += encoded.stats.prepare_ms;
     append_quality(encoded.quality);
+    if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
+        collect_quality_ && !exact_trial_ && (!prepared || encode_batch_next_==encode_batch_inputs_.size()))
+      unified_settle(prepared ? encode_batch_inputs_.size() : 1);
     if constexpr (kProfiling) {
       // Count returned block results per trial, including later-rejected stages.
       // Exact Zero blocks are excluded; native plane attempts have a separate counter.
@@ -665,6 +924,296 @@ class HipExecutionContext : public ExecutionContext {
     return result;
   }
 
+  bool budget_pfpl_stock() const {
+    static const bool enabled = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_ONLY");
+      return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled && layout_b_ == 16 && workspace_layout_ == WorkspaceLayout::kAoS &&
+           options_.codec == compression::kCodecPFPLRaw;
+  }
+
+
+  static bool shadow_debit_enabled() {
+    static const auto* flag=std::getenv("COMPQSIM_SHADOW_DEBIT");
+    return flag && std::strcmp(flag,"1")==0;
+  }
+
+  void shadow_report_final(const backend::hip::PlanarEncodeResult& encoded,
+                           bool prepared,std::size_t slot) const {
+    const auto& tag=encoded.meta.codec;
+    const bool structure=tag==compression::kCodecPair || tag==compression::kCodecTemplate ||
+                         compression::is_real_projection_codec(tag) || tag==compression::kCodecLowRank;
+    if (!structure && (!prepared || !shadow_quote_bytes_ || slot!=0)) return;
+    const auto& m=encoded.quality.moments;
+    const bool id_valid=prepared && slot<shadow_ids_.size();
+    compression::BlockMeta raw;
+    raw.amplitude_count=static_cast<std::uint32_t>(block_amplitudes_);
+    raw.payload_len=static_cast<std::uint32_t>(raw_block_bytes_);
+    const auto raw_bytes=communication::envelope_header_size(raw)+raw.payload_len;
+    std::fprintf(stderr,"SHADOW_FINAL stage=%zu window=%zu window_blocks=%zu slot=%zu id_valid=%d block=%llu "
+        "kind=%s n=%.17g mr=%.17g e=%.17g bytes=%llu stock_bytes=%llu stock_e=%.17g raw_bytes=%llu\n",
+        lowrank_stage_,shadow_window_,prepared ? encode_batch_inputs_.size() : 1,slot,int(id_valid),
+        static_cast<unsigned long long>(id_valid ? shadow_ids_[slot] : 0),tag.c_str(),m.n,m.d_re,m.e,
+        static_cast<unsigned long long>(communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len),
+        static_cast<unsigned long long>(prepared ? shadow_quote_bytes_ : 0),
+        prepared ? shadow_quote_e_ : -1.,static_cast<unsigned long long>(raw_bytes));
+  }
+
+  void shadow_note_quote(std::uint64_t bytes) {
+    if (!shadow_debit_enabled()) return;
+    shadow_quote_bytes_=bytes;
+    shadow_quote_e_=compqsim_shadow_prepared_budget_e_upper();
+  }
+
+  std::vector<BlockId> shadow_ids_;
+  std::size_t shadow_window_=0;
+  std::uint64_t shadow_quote_bytes_=0;
+  double shadow_quote_e_=-1.;
+
+  struct LiveRealQuote {
+    std::size_t windows=0, raw_reference=0, real_wins=0, stock_wins=0, selected_stock=0;
+    std::size_t screened=0;
+    std::size_t route_audited=0, route_disagreed=0, route_unknown_bytes=0;
+    std::uint64_t route_missed_bytes=0;
+    std::uint64_t reference_bytes=0, stock_bytes=0, real_bytes=0;
+    std::uint64_t false_win_bytes=0, raw_reference_stock=0, raw_reference_budget=0;
+    double ms=0.;
+  } live_real_quote_;
+  std::vector<std::size_t> live_stock_sizes_;
+
+
+  struct StructureStockPacket {
+    std::uint64_t bytes=0;
+    std::size_t streams=0;
+    bool prefer_safe=false;
+    std::vector<std::size_t> sizes;
+  } structure_stock_packet_;
+  struct StructureStockStats {
+    std::size_t calls=0, prepared=0, screened=0, reused=0, committed=0, discarded=0;
+    std::size_t policy_invalidated=0;
+    std::size_t early_candidates=0, early_screened=0, early_missed=0;
+    std::uint64_t early_missed_bytes=0;
+    double ms=0.;
+  } structure_stock_stats_;
+
+  static std::uint64_t quote_structure_budget_stock(void* user,std::uint64_t candidate_bytes) {
+    return static_cast<HipExecutionContext*>(user)->prepare_structure_budget_stock(candidate_bytes);
+  }
+
+  std::uint64_t prepare_structure_budget_stock(std::uint64_t candidate_bytes,
+                                               bool use_live_screen=false) {
+    auto& packet=structure_stock_packet_;
+    auto& stats=structure_stock_stats_;
+    ++stats.calls;
+    invalidate_structure_budget_stock();
+    if (packet.bytes) {
+      ++stats.reused;
+      return packet.bytes;
+    }
+    static const bool enable_screen=[] {
+      const auto* value=std::getenv("COMPQSIM_PFPL_TEMPLATE_BUDGET_SCREEN");
+      return value && std::strcmp(value,"1")==0;
+    }();
+    const bool screen=candidate_bytes && (use_live_screen ? live_real_quote_mode()==4 : enable_screen);
+    const auto started=std::chrono::steady_clock::now();
+    auto* codec=codecs_.codec();
+    const bool prefer_safe=pair_codec_->prefer_safe_stock();
+    if (screen) codec->configure_live_quote_screen(candidate_bytes,use_live_screen);
+    const auto planes=codec->prepare_budget_encode_batch(encode_batch_inputs_,nullptr,nullptr,prefer_safe);
+    const bool early_candidate=screen && codec->live_quote_early_candidate();
+    if (screen) {
+      const bool skip=codec->live_quote_screen_skipped();
+      codec->configure_live_quote_screen(0);
+      stats.early_candidates+=early_candidate;
+      if (skip) {
+        stats.early_screened+=early_candidate;
+        ++stats.screened;
+        stats.ms+=milliseconds_since(started);
+        return 0;
+      }
+    }
+    packet.bytes=codec->inspect_budget_packet_bytes(encode_batch_inputs_,packet.sizes);
+    shadow_note_quote(packet.bytes);
+    if (early_candidate && packet.bytes<candidate_bytes) {
+      ++stats.early_missed;
+      stats.early_missed_bytes+=candidate_bytes-packet.bytes;
+    }
+    packet.streams=planes;
+    packet.prefer_safe=prefer_safe;
+    ++stats.prepared;
+    stats.ms+=milliseconds_since(started);
+    return packet.bytes;
+  }
+
+  void discard_structure_budget_stock() {
+    if (!structure_stock_packet_.bytes) return;
+    codecs_.codec()->discard_budget_packet();
+    structure_stock_packet_={};
+    ++structure_stock_stats_.discarded;
+  }
+
+  void invalidate_structure_budget_stock() {
+    if (structure_stock_packet_.bytes &&
+        structure_stock_packet_.prefer_safe!=pair_codec_->prefer_safe_stock()) {
+      discard_structure_budget_stock();
+      ++structure_stock_stats_.policy_invalidated;
+    }
+  }
+
+  void select_structure_budget_stock(std::size_t& streams) {
+    if (!structure_stock_packet_.bytes) return;
+    streams=structure_stock_packet_.streams;
+    live_stock_sizes_.swap(structure_stock_packet_.sizes);
+    structure_stock_packet_={};
+    ++structure_stock_stats_.committed;
+  }
+
+  static int live_real_quote_mode() {
+    static const auto mode=[] {
+      const auto* value=std::getenv("COMPQSIM_PFPL_REAL_LIVE_QUOTE");
+      if (value && std::strcmp(value,"audit")==0) return 1;
+      if (value && std::strcmp(value,"select")==0) return 2;
+      if (value && std::strcmp(value,"raw")==0) return 3;
+      if (value && std::strcmp(value,"screen")==0) return 4;
+      return 0;
+    }();
+    return mode;
+  }
+
+  static bool defer_real_quote() {
+    static const bool enabled=[] {
+      const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_DEFER_REAL_QUOTE");
+      return value && std::strcmp(value,"1")==0;
+    }();
+    const auto mode=live_real_quote_mode();
+    return enabled && (mode==2 || mode==4);
+  }
+
+  static bool defer_real_pack() {
+    static const bool enabled=[] {
+      const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_DEFER_REAL_PACK");
+      return value && std::strcmp(value,"1")==0;
+    }();
+    return enabled && defer_real_quote();
+  }
+
+  static bool price_real_before_pack(void* user,std::uint64_t bytes) {
+    return static_cast<HipExecutionContext*>(user)->live_stock_wins_before_real_pack(bytes);
+  }
+
+  bool live_stock_wins_before_real_pack(std::uint64_t real) {
+    const auto started=std::chrono::steady_clock::now();
+    const auto stock=prepare_structure_budget_stock(real,true);
+    auto& q=live_real_quote_;
+    q.ms+=milliseconds_since(started);
+    const int route=pair_codec_->live_budget_real_route();
+    if (route) {
+      ++q.route_audited;
+      const bool prefers_real=!stock || real<=stock;
+      if ((route>0)!=prefers_real) {
+        ++q.route_disagreed;
+        if (stock) q.route_missed_bytes+=prefers_real ? stock-real : real-stock;
+        else ++q.route_unknown_bytes;
+      }
+    }
+    if (!stock) {
+      ++q.screened;
+      return false;
+    }
+    ++q.windows;
+    q.stock_bytes+=stock;
+    q.real_bytes+=real;
+    q.real_wins+=real<=stock;
+    if (stock>=real) return false;
+    ++q.stock_wins;
+    ++q.selected_stock;
+    q.false_win_bytes+=real-stock;
+    return true;
+  }
+
+  bool compare_live_real_quote(std::size_t& streams) {
+    const auto mode=live_real_quote_mode();
+    if (!mode || !budget_pfpl_stock() || !pair_batch_ || !pair_codec_) return false;
+    const auto prior=pair_codec_->real_comparison_quote();
+    if (!prior && !pair_codec_->real_comparison_deferred()) return false;
+    if (mode==3 && !pair_codec_->real_comparison_was_raw()) return false;
+    const auto started=std::chrono::steady_clock::now();
+    auto* codec=codecs_.codec();
+    std::uint64_t real=0;
+    for (std::size_t i=0;i<encode_batch_inputs_.size();++i) {
+      const auto& meta=pair_codec_->at(i).meta;
+      real+=communication::envelope_header_size(meta)+meta.payload_len;
+    }
+    auto& q=live_real_quote_;
+    const bool reuse=structure_stock_packet_.bytes!=0;
+    std::size_t planes=0;
+    std::uint64_t stock=0;
+    if (reuse) {
+      ++structure_stock_stats_.reused;
+      planes=structure_stock_packet_.streams;
+      stock=structure_stock_packet_.bytes;
+      live_stock_sizes_=structure_stock_packet_.sizes;
+    } else {
+      if (mode==4) codec->configure_live_quote_screen(real);
+      planes=codec->prepare_budget_encode_batch(encode_batch_inputs_,nullptr,nullptr,
+                                                pair_codec_->prefer_safe_stock());
+      if (mode==4) {
+        const bool skip=codec->live_quote_screen_skipped();
+        codec->configure_live_quote_screen(0);
+        if (skip) {
+          ++q.screened;
+          q.ms+=milliseconds_since(started);
+          return false;
+        }
+      }
+      stock=codec->inspect_budget_packet_bytes(encode_batch_inputs_,live_stock_sizes_);
+      shadow_note_quote(stock);
+    }
+    ++q.windows;
+    q.reference_bytes+=prior;
+    q.stock_bytes+=stock;
+    q.real_bytes+=real;
+    if (pair_codec_->real_comparison_was_raw()) {
+      ++q.raw_reference;
+      q.raw_reference_stock+=stock;
+      q.raw_reference_budget+=prior;
+    }
+    q.real_wins+=real<=stock;
+    q.stock_wins+=stock<real;
+    if (stock<real) q.false_win_bytes+=real-stock;
+    q.ms+=milliseconds_since(started);
+    if (mode>=2 && stock<real) {
+      ++q.selected_stock;
+      streams=planes;
+      pair_batch_=false;
+      return true;
+    }
+    if (mode==1) {
+      // Verify the quote against normal finalization on every audit block.
+      // The candidate payload is scratch and never persisted in audit mode.
+      for (std::size_t i=0;i<live_stock_sizes_.size();++i) {
+        const auto candidate=codec->encode_prepared(i);
+        const auto bytes=communication::envelope_header_size(candidate.meta)+candidate.meta.payload_len;
+        if (bytes!=live_stock_sizes_[i])
+          throw std::logic_error("compqsim: live PFPL audit quote disagrees with finalized packet");
+      }
+      if (reuse) {
+        structure_stock_packet_={};
+        ++structure_stock_stats_.discarded;
+      }
+    } else if (!reuse) codec->discard_budget_packet();
+    live_stock_sizes_.clear();
+    return false;
+  }
+
+  std::size_t prepare_pfpl_stock(const std::vector<backend::hip::ConstComplexView>& inputs,
+                                 void (*after_submit)(void*), void* user) {
+    if (budget_pfpl_stock()) return codecs_.codec()->prepare_budget_encode_batch(inputs, after_submit, user,
+        pair_codec_ && pair_codec_->prefer_safe_stock());
+    return codecs_.codec()->prepare_encode_batch(inputs, trial_bound_, after_submit, user);
+  }
+
   void prepare_group_encode_batch(std::uint64_t first_rank, std::uint64_t remaining,
                                   void (*after_submit)(void*) = nullptr, void* user = nullptr) override {
     prepare_group_encode_batch_for_ids(first_rank,remaining,nullptr,after_submit,user);
@@ -674,7 +1223,8 @@ class HipExecutionContext : public ExecutionContext {
       const BlockId* ids, void (*after_submit)(void*), void* user) override {
     lowrank_block_ = ids && remaining ? *ids : ~BlockId{0};
     const auto bank = banks_->current_bank();
-    if (!collect_quality_ || exact_trial_ || !(trial_bound_ > 0.0) || layout_b_ != 16) return;
+    if (!collect_quality_ || exact_trial_ || layout_b_ != 16 ||
+        (!budget_pfpl_stock() && !(trial_bound_ > 0.0))) return;
     if (encode_batch_next_ < encode_batch_inputs_.size()) {
       if (banks_->current_bank() != encode_batch_bank_ || first_rank != encode_batch_first_rank_ + encode_batch_next_)
         throw std::logic_error("compqsim: batch ranks must be consumed in order");
@@ -694,31 +1244,90 @@ class HipExecutionContext : public ExecutionContext {
     const auto count = std::min<std::uint64_t>(remaining, limit);
     encode_batch_inputs_.clear();
     encode_batch_inputs_.reserve(count);
+    if (shadow_debit_enabled()) {
+      ++shadow_window_;
+      shadow_ids_.clear();
+      if (ids) shadow_ids_.assign(ids,ids+count);
+      shadow_quote_bytes_=0;
+      shadow_quote_e_=-1.;
+    }
     for (std::uint64_t offset = 0; offset < count; ++offset)
       encode_batch_inputs_.push_back(backend::hip::as_const(slot_view(first_rank + offset)));
+    if (shadow_debit_enabled()) {
+      compqsim_final_proof_clear_inputs();
+      if (ids) {
+        for (std::size_t offset=0;offset<count;++offset)
+          compqsim_final_proof_input(encode_batch_inputs_[offset].aos,ids[offset]);
+      }
+    }
     if (pfpl_capture_active_ && count == backend::hip::PlanarCodec::kPfplBatchBlocks)
       capture_pfpl_window(first_rank);
     if (pfpl_preview) codecs_.codec()->configure_pfpl_direct(pfpl_direct_target_, pfpl_direct_seed_);
+    if (pfpl_preview) {
+      codecs_.codec()->configure_abs_rate_stage(abs_rate_energy_, abs_rate_amplitudes_);
+      codecs_.codec()->configure_unified_window_credit(unified_available_credit(),orbit_alias_trial_.enabled(),unified_direction(),
+                                                       unified_affine_direction_,unified_affine_slope_);
+    }
     if (pfpl_preview)
       codecs_.codec()->configure_pfpl_zero_guard(
           pfpl_zero_guard_offer_[0], pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2]);
     lowrank_front_results_ = nullptr;
     lowrank_batch_ms_ = 0.;
     std::size_t streams = 0;
-    pair_batch_=pair_codec_ && pair_codec_->encode_batch(encode_batch_inputs_,trial_bound_,ids);
-    if (pair_batch_) {
+    live_stock_sizes_.clear();
+    static const bool overlap_nomination = [] {
+      const auto* flag = std::getenv("COMPQSIM_PFPL_OVERLAP_NOMINATION");
+      return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (after_submit && overlap_nomination && budget_pfpl_stock()) {
+      // Input descriptors already refer to this bank. The callback only
+      // queues gates on the admitted other bank and restores this selection.
+      after_submit(user);
+      if (banks_->current_bank() != bank || banks_->gate_submission_active())
+        throw std::logic_error("compqsim: nomination callback did not restore the encoding workspace");
+      after_submit = nullptr;
+      ++early_nomination_handoffs_;
+    }
+    const auto budget_quote=budget_pfpl_stock() ? &quote_structure_budget_stock : nullptr;
+    static const bool prekey_rate_quote=[] {
+      const auto* option=std::getenv("COMPQSIM_PROOF_PREKEY_RATE_V2");
+      return option && std::strcmp(option,"1")==0;
+    }();
+    if (prekey_rate_quote && budget_quote && pair_codec_)
+      pair_codec_->configure_budget_route_window(unified_charge_direction(),unified_available_credit());
+    pair_batch_=pair_codec_ && pair_codec_->encode_batch(encode_batch_inputs_,trial_bound_,ids,
+                                                         budget_quote,this,
+                                                         budget_quote && defer_real_quote(),
+                                                         budget_quote && trial_bound_==0. && defer_real_pack()
+                                                             ? &price_real_before_pack : nullptr);
+    invalidate_structure_budget_stock();
+    if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
+        pair_batch_ && !unified_pair_allowed()) {
+      pair_batch_=false;
+      ++unified_structure_rejected_;
+    }
+    if (compare_live_real_quote(streams)) {
+      select_structure_budget_stock(streams);
+      // The actual generic packets are already prepared. Keep their
+      // geometry/order intact and consume them through the normal path.
+      if (after_submit) after_submit(user);
+    } else if (pair_batch_) {
+      discard_structure_budget_stock();
       price_lowrank_after_pair();
       if (after_submit) after_submit(user);
       streams=count;
+    } else if (structure_stock_packet_.bytes) {
+      select_structure_budget_stock(streams);
+      if (after_submit) after_submit(user);
     } else {
       auto remaining_stock = lowrank_front_stock(pfpl_preview,ids);
       if (!lowrank_front_results_) {
-        streams=codecs_.codec()->prepare_encode_batch(encode_batch_inputs_,trial_bound_,after_submit,user);
+        streams=prepare_pfpl_stock(encode_batch_inputs_,after_submit,user);
       } else if (remaining_stock.empty()) {
         if (after_submit) after_submit(user);
         streams=count;
       } else {
-        streams=codecs_.codec()->prepare_encode_batch(remaining_stock,trial_bound_,after_submit,user);
+        streams=prepare_pfpl_stock(remaining_stock,after_submit,user);
         streams+=count-remaining_stock.size();
       }
     }
@@ -1126,7 +1735,7 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   std::vector<backend::hip::ConstComplexView> lowrank_front_stock(bool pfpl_preview,const BlockId* ids) {
-    if (!lowrank_front_enabled() || !pfpl_preview || !ids || !pair_codec_ ||
+    if (budget_pfpl_stock() || !lowrank_front_enabled() || !pfpl_preview || !ids || !pair_codec_ ||
         !lowrank_first_trial_ || !lowrank_offer_.available || !(lowrank_offer_.direction>0.) ||
         !lowrank_uniform_stock()) return {};
     static const auto limit=lowrank_limit();
@@ -1185,8 +1794,12 @@ class HipExecutionContext : public ExecutionContext {
     const auto started=std::chrono::steady_clock::now();
 
     const auto accepted=[&](long double n,long double q,long double error) {
-      return n>0. && q>0. && error>=0. && error<=lowrank_offer_.direction*q &&
+      const bool legacy=n>0. && q>0. && error>=0. && error<=lowrank_offer_.direction*q &&
           lowrank_offer_.norm_lo*n<=q && q<=lowrank_offer_.norm_hi*n;
+      const auto mode=compression::unified_window::mode();
+      if (mode==compression::unified_window::Mode::off) return legacy;
+      if (mode==compression::unified_window::Mode::legacy_credit && !legacy) return false;
+      return unified_accepts({n,q,error},count);
     };
     std::vector<backend::hip::ConstComplexView> views;
     views.reserve(count);
@@ -1473,6 +2086,10 @@ class HipExecutionContext : public ExecutionContext {
   std::size_t pair_capacity_ = 0;
   bool pair_batch_ = false;
   std::size_t batch_width_ = 0;
+  std::size_t early_nomination_handoffs_ = 0;
+  std::size_t bucket_reload_groups_ = 0, bucket_reload_saved_dispatches_ = 0;
+  std::size_t parallel_reload_groups_ = 0, parallel_reload_packets_ = 0;
+  double parallel_reload_join_ms_ = 0.;
   std::uint64_t encode_batch_first_rank_ = 0;
   unsigned encode_batch_bank_ = 0;
   std::size_t encode_batch_next_ = 0;
@@ -1492,6 +2109,103 @@ class HipExecutionContext : public ExecutionContext {
   std::vector<std::size_t> pfpl_capture_windows_;
   std::size_t expected_trial_blocks_ = 0;
   std::vector<compression::BlockQuality> trial_quality_;
+
+  long double unified_credit_=0.;
+  double unified_direction_=0.;
+  long double unified_affine_direction_=0.L, unified_affine_slope_=0.L;
+  long double unified_orbit_owner_credit_=0.L;
+  long double unified_guarded_group_credit_=0.L;
+  bool unified_orbit_owner_=false;
+  std::uint64_t unified_orbit_owners_=0, unified_orbit_debit_owners_=0;
+
+  long double unified_available_credit() const {
+    if (!unified_orbit_owner_) return unified_credit_;
+    // C is settled stage credit and S is the current representative's credit.
+    // The next packet must leave C+c >= 0 and C+S+2*c >= 0, where c is its credit.
+    // This funds the whole representative a second time before the mate is seen.
+    namespace uw = compression::unified_window;
+    if (uw::guarded_requested()) {
+      const auto pair=uw::guarded_add(unified_credit_,unified_orbit_owner_credit_);
+      return std::min(unified_credit_,pair==0.L ? 0.L : uw::down(pair*.5L));
+    }
+    return std::min(unified_credit_, (unified_credit_+unified_orbit_owner_credit_)*.5L);
+  }
+
+  bool unified_guarded_stage_state(long double& direction,long double& slope,
+                                   long double& lo,long double& hi) const override {
+    direction=unified_affine_direction_;
+    slope=unified_affine_slope_;
+    lo=pfpl_zero_guard_offer_[1];
+    hi=pfpl_zero_guard_offer_[2];
+    return compression::unified_window::guarded_requested() &&
+        std::isfinite(unified_credit_) && unified_credit_>=0.L && slope>direction && direction>=0.L;
+  }
+
+  void configure_unified_affine(long double direction, long double slope) override {
+    unified_affine_direction_=direction;
+    unified_affine_slope_=slope;
+  }
+
+  long double unified_charge_direction() const {
+    return unified_affine_slope_>0.L ? unified_affine_direction_ : unified_direction();
+  }
+
+  double unified_direction() const {
+    return std::max(pfpl_zero_guard_offer_[0],unified_direction_);
+  }
+  void configure_unified_stage_ceiling(double direction) override {
+    unified_direction_=direction;
+  }
+  std::uint64_t unified_batches_=0, unified_structure_rejected_=0, unified_post_skipped_=0;
+  std::uint64_t unified_alias_rejected_=0;
+
+  long double unified_slot_energy(std::size_t count) const {
+    return abs_rate_amplitudes_ ? static_cast<long double>(abs_rate_energy_) *
+        block_amplitudes_ * count / abs_rate_amplitudes_ : 0.L;
+  }
+
+  bool unified_accepts(compression::unified_window::Moments moments, std::size_t count) const {
+    namespace uw = compression::unified_window;
+    const auto direction=unified_charge_direction();
+    if (uw::guarded_requested())
+      return uw::guarded_proposal_accepts(moments,direction,unified_affine_slope_,
+          pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],unified_available_credit());
+    return uw::accepts(moments, direction, pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2],
+                       uw::allowance(direction, moments.n, unified_slot_energy(count), unified_available_credit()),
+                       unified_affine_slope_);
+  }
+
+  bool unified_pair_allowed() const {
+    compression::unified_window::Moments moments;
+    for (std::size_t i=0; i<encode_batch_inputs_.size(); ++i)
+      moments.add(pair_codec_->at(i).quality.moments);
+    return unified_accepts(moments, encode_batch_inputs_.size());
+  }
+
+  void unified_settle(std::size_t count) {
+    namespace uw = compression::unified_window;
+    if (count>trial_quality_.size()) throw std::logic_error("unified window statistics missing");
+    uw::Moments moments;
+    for (std::size_t i=trial_quality_.size()-count; i<trial_quality_.size(); ++i)
+      moments.add(trial_quality_[i].moments);
+    if (!unified_accepts(moments,count))
+      throw std::logic_error("unified window writeback exceeded its allowance");
+    const auto direction=unified_charge_direction();
+    if (uw::guarded_requested()) {
+      const auto earned=uw::guarded_proposal_credit(moments,direction,unified_affine_slope_,pfpl_zero_guard_offer_[2]);
+      unified_credit_=uw::guarded_add(unified_credit_,earned);
+      if (unified_orbit_owner_)
+        unified_orbit_owner_credit_=uw::guarded_add(unified_orbit_owner_credit_,earned);
+    } else {
+      const auto earned=uw::credit(direction,moments,unified_affine_slope_);
+      unified_credit_+=earned;
+      if (unified_orbit_owner_) unified_orbit_owner_credit_+=earned;
+    }
+    ++unified_batches_;
+  }
+
+  double abs_rate_energy_ = 0.;
+  std::uint64_t abs_rate_amplitudes_ = 0;
   std::unique_ptr<PinnedStaging> staging_;
   std::string ledger_key_;
   double host_submit_ms_ = 0.0;

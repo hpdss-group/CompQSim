@@ -1,15 +1,18 @@
 #pragma once
 
 #include "backend/hip/native_template_sparse.hpp"
+#include <hippfpl/rate_probe.hpp>
 
 namespace compq_template {
+using ScreenEnergy = hippfpl::detail::RealRouteInput;
+
 namespace screen_detail {
 
 constexpr unsigned kThreads = 256;
 
 struct Moments {
-  double energy, real, imag, peak;
-  unsigned nonzero_bits;
+  double energy, real, imag, peak, imag_energy;
+  unsigned nonzero_bits, live;
 };
 
 // Bound the estimates in both this screen and the existing proposal path.
@@ -44,8 +47,9 @@ inline __device__ bool may_pass(Moments m, double direction, double norm_lo, dou
   return !(lower_residual > allowed_residual);
 }
 
+template<bool ExportEnergy>
 static __global__ void screen(const float2* input, double direction, double norm_lo,
-                              double norm_hi, unsigned* maybe_viable) {
+                              double norm_hi, unsigned* maybe_viable, ScreenEnergy* totals) {
   const unsigned thread = threadIdx.x;
   const auto* source = input + std::size_t(blockIdx.x) * kBlockComplex;
   Moments local{};
@@ -54,6 +58,10 @@ static __global__ void screen(const float2* input, double direction, double norm
     const double re = value.x, im = value.y;
     const double energy = re * re + im * im;
     local.energy += energy;
+    if constexpr (ExportEnergy) {
+      local.imag_energy+=im*im;
+      local.live+=unsigned(value.x!=0.f)+unsigned(value.y!=0.f);
+    }
     local.real += re;
     local.imag += im;
     local.peak = fmax(local.peak, energy);
@@ -62,6 +70,10 @@ static __global__ void screen(const float2* input, double direction, double norm
 
   for (unsigned step = warpSize / 2; step; step /= 2) {
     local.energy += __shfl_down(local.energy, step, warpSize);
+    if constexpr (ExportEnergy) {
+      local.imag_energy+=__shfl_down(local.imag_energy,step,warpSize);
+      local.live+=__shfl_down(local.live,step,warpSize);
+    }
     local.real += __shfl_down(local.real, step, warpSize);
     local.imag += __shfl_down(local.imag, step, warpSize);
     local.peak = fmax(local.peak, __shfl_down(local.peak, step, warpSize));
@@ -75,12 +87,18 @@ static __global__ void screen(const float2* input, double direction, double norm
     for (unsigned wave = 1; wave < kThreads / warpSize; ++wave) {
       const auto next = waves[wave];
       total.energy += next.energy;
+      if constexpr (ExportEnergy) {
+        total.imag_energy+=next.imag_energy;
+        total.live+=next.live;
+      }
       total.real += next.real;
       total.imag += next.imag;
       total.peak = fmax(total.peak, next.peak);
       total.nonzero_bits |= next.nonzero_bits;
     }
-    if (may_pass(total, direction, norm_lo, norm_hi)) atomicOr(maybe_viable, 1u);
+    const bool viable = may_pass(total, direction, norm_lo, norm_hi);
+    if constexpr (ExportEnergy) totals[blockIdx.x] = {total.energy,total.imag_energy,total.live,unsigned(viable)};
+    else if (viable) atomicOr(maybe_viable, 1u);
   }
 }
 
@@ -91,10 +109,15 @@ static __global__ void screen(const float2* input, double direction, double norm
 // this to skip an unhinted window only, since phase proposals use other fits.
 inline void launch_rejection_screen(const float2* input, unsigned blocks, double direction,
                                      double norm_lo, double norm_hi, unsigned* maybe_viable,
-                                     hipStream_t stream) {
+                                     hipStream_t stream, ScreenEnergy* totals=nullptr) {
   if (!blocks) return;
-  hipLaunchKernelGGL(screen_detail::screen, dim3(blocks), dim3(screen_detail::kThreads), 0, stream,
-                     input, direction, norm_lo, norm_hi, maybe_viable);
+  if (totals) {
+    hipLaunchKernelGGL((screen_detail::screen<true>), dim3(blocks), dim3(screen_detail::kThreads), 0, stream,
+                       input, direction, norm_lo, norm_hi, maybe_viable, totals);
+  } else {
+    hipLaunchKernelGGL((screen_detail::screen<false>), dim3(blocks), dim3(screen_detail::kThreads), 0, stream,
+                       input, direction, norm_lo, norm_hi, maybe_viable, totals);
+  }
 }
 
 }  // namespace compq_template

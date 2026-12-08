@@ -95,7 +95,8 @@ void GroupOperation::submit_inputs(
       continue;
     }
     if (compression::is_lossy_codec(block.meta.codec)) {
-      const auto reloaded = context_->reload_group_native(r, inputs.data() + r, inputs.size() - r);
+      auto reloaded = context_->reload_group_native_bucketed(r, inputs.data() + r, inputs.size() - r);
+      if (!reloaded) reloaded = context_->reload_group_native(r, inputs.data() + r, inputs.size() - r);
       if (reloaded) {
         const auto end = r + reloaded;
         for (; r < end; ++r) ids_[r] = inputs[r]->id;

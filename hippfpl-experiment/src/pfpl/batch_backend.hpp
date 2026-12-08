@@ -185,12 +185,21 @@ inline __device__ float batch_packet_bound(const BatchPacketBounds& bounds, std:
 void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, float eb, hipStream_t stream, float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr);
+                         unsigned count, float eb, hipStream_t stream, float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr, bool deferred = false, void* rice_plans = nullptr);
 void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, const BatchPacketBounds& bounds, hipStream_t stream,
-                         float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr);
+                         float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr, bool deferred = false, void* rice_plans = nullptr);
+inline constexpr unsigned batch_deferred_rice_plan_bytes = 32;
+
+void emit_deferred_direct_chunks(unsigned char* scratch, unsigned char* packets, int bytes, int chunks,
+                                std::size_t input_stride, std::size_t packet_stride, unsigned count,
+                                const int* sizes, const int* offsets, void* rice_plans, bool predict,
+                                hipStream_t stream);
+void emit_deferred_chunks(unsigned char* scratch, unsigned char* packets, int bytes, int chunks,
+                          std::size_t input_stride, std::size_t packet_stride, unsigned count,
+                          const int* sizes, bool predict, hipStream_t stream);
 void decode_batch_chunks(bool use_xor, const unsigned char* packets, float* output,
                          const int* offsets, const int* statuses, int bytes,
                          int chunks, std::size_t input_stride, std::size_t packet_stride,

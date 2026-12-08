@@ -2,6 +2,7 @@
 #include "../f32_abs_decomp_gpu.hip"
 #include "backend.hpp"
 #include "batch_backend.hpp"
+#include <hippfpl/dither_grid.hpp>
 
 namespace hippfpl::detail {
 void decode_xor(const void* packet, float* output, int* decoded, int blocks) {
@@ -19,7 +20,7 @@ namespace {
 static_assert(CS == batch_chunk_bytes);
 
 static __device__ inline void expand_rice_eight(RiceGroup group, const unsigned short* positions,
-                                                unsigned lane, float step, float* destination) {
+                                                unsigned lane, float step, float* destination,DGrid dg,unsigned coord) {
   const unsigned first = 8 * lane;
   int previous = first ? int(positions[first - 1]) : -1;
   const auto* remainder = group.remainder + lane * group.k;
@@ -34,7 +35,7 @@ static __device__ inline void expand_rice_eight(RiceGroup group, const unsigned 
     const unsigned rest = group.k ? (rice_u32(remainder + bit / 8) >> (bit % 8)) & mask : 0;
     const unsigned value = (quotient << group.k) | rest;
     const int bin = int(value >> 1) ^ -int(value & 1u);
-    restored[j] = bin * step;
+    restored[j] = dgrid_value(value,step,dg,coord+first+j);
     previous = position;
   }
 
@@ -59,7 +60,7 @@ static __device__ inline void expand_rice_eight(RiceGroup group, const unsigned 
 
 static __device__ inline void expand_predict_rice_eight(RiceGroup group,
                                                         const unsigned short* positions,
-                                                        unsigned lane, float step, float* destination) {
+                                                        unsigned lane, float step, float* destination,DGrid dg,unsigned coord) {
   const unsigned first = 8 * lane;
   int previous = first ? int(positions[first - 1]) : -1;
   const auto* remainder = group.remainder + lane * group.k;
@@ -106,16 +107,16 @@ static __device__ inline void expand_predict_rice_eight(RiceGroup group,
       offset_re = rice_predict_round(group.pair_re * ar - group.pair_im * ai);
       offset_im = rice_predict_round(group.pair_re * ai + group.pair_im * ar);
     }
-    restored[2 * j] = word_re < batch_escape ? (rice_signed(word_re) + offset_re) * step
+    restored[2 * j] = word_re < batch_escape ? dgrid_value(dgrid_zz(rice_signed(word_re) + offset_re),step,dg,coord+first+2 * j)
                                               : __uint_as_float(word_re);
-    restored[2 * j + 1] = word_im < batch_escape ? (rice_signed(word_im) + offset_im) * step
+    restored[2 * j + 1] = word_im < batch_escape ? dgrid_value(dgrid_zz(rice_signed(word_im) + offset_im),step,dg,coord+first+2 * j + 1)
                                                   : __uint_as_float(word_im);
   }
   __builtin_memcpy(destination + first, restored, sizeof(restored));
 }
 
 static __device__ inline void decode_rice_chunk(const byte* packet, unsigned extent, float step,
-                                                float* output, unsigned short* positions) {
+                                                float* output, unsigned short* positions,DGrid dg,unsigned base) {
   const unsigned group_index = threadIdx.x / 64;
   const unsigned lane = threadIdx.x & 63u;
   RiceGroup group{};
@@ -141,8 +142,8 @@ static __device__ inline void decode_rice_chunk(const byte* packet, unsigned ext
   }
   __syncthreads();
   auto* destination = output + group_index * batch_rice_group;
-  if (group.pair_bit == batch_rice_no_prediction) expand_rice_eight(group, positions, lane, step, destination);
-  else expand_predict_rice_eight(group, positions, lane, step, destination);
+  if (group.pair_bit == batch_rice_no_prediction) expand_rice_eight(group, positions, lane, step, destination,dg,base+group_index*batch_rice_group);
+  else expand_predict_rice_eight(group, positions, lane, step, destination,dg,base+group_index*batch_rice_group);
 }
 
 template <bool Xor>
@@ -159,13 +160,14 @@ __global__ __launch_bounds__(TPB) void decode_chunks(
   const auto* sizes = reinterpret_cast<const unsigned short*>(native + 16);
   const auto* source = native + offsets[packet * chunks + chunk];
   const float eb = reinterpret_cast<const float*>(native)[2];
+  const auto dg=dgrid_read(native);
   const auto entry = sizes[chunk];
   int stored = entry & batch_extent_mask;
   if constexpr (!Xor) {
     if (entry & batch_rice_bit) {
       auto* destination = reinterpret_cast<byte*>(output) + packet * input_stride + base;
       decode_rice_chunk(source, stored, 2 * eb, reinterpret_cast<float*>(destination),
-                        reinterpret_cast<unsigned short*>(work));
+                        reinterpret_cast<unsigned short*>(work),dg,base/sizeof(float));
       return;
     }
   }
@@ -189,7 +191,10 @@ __global__ __launch_bounds__(TPB) void decode_chunks(
       __syncthreads();
     }
     swap = in; in = out; out = swap;
-    d_iQABS_4(stored, in, out, eb);
+    if(dg.on){
+      for(unsigned j=threadIdx.x;j<raw_size/sizeof(float);j+=blockDim.x)
+        reinterpret_cast<float*>(out)[j]=dgrid_value(reinterpret_cast<const unsigned*>(in)[j],2*eb,dg,base/sizeof(float)+j);
+    } else d_iQABS_4(stored, in, out, eb);
     __syncthreads();
   }
 

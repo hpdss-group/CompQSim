@@ -1,5 +1,7 @@
+#include "compression/unified_window_budget.hpp"
 #include "backend/hip/planar_codec.hpp"
 #include "compression/native_packet.hpp"
+#include "communication/wire_format.hpp"
 #include "backend/hip/planar_device_buffer.hpp"
 #include "backend/hip/planar_native_batch.hpp"
 #include "backend/hip/planar_native_scalar.hpp"
@@ -22,10 +24,62 @@
 
 #if COMPQSIM_HIPPFPL
 #include <hippfpl/batch_codec.hpp>
+#include <hippfpl/rate_probe.hpp>
+#include <hippfpl/dither_grid.hpp>
+#include <cstring>
 #include <hippfpl/codec.hpp>
 #endif
 
 namespace compqsim::backend::hip {
+
+namespace {
+struct FinalProofInput { const void* pointer; std::uint64_t id; };
+thread_local std::array<FinalProofInput, PlanarCodec::kPcodecBatchBlocks> final_proof_inputs{};
+thread_local std::size_t final_proof_count=0, final_proof_stage=0;
+thread_local unsigned final_proof_attempt=0;
+thread_local bool final_proof_use_stock=false;
+std::uint64_t final_proof_id(const void* address) {
+  for (std::size_t i=0;i<final_proof_count;++i)
+    if (final_proof_inputs[i].pointer==address) return final_proof_inputs[i].id;
+  return ~std::uint64_t{0};
+}
+}
+extern "C" void compqsim_final_proof_begin(std::size_t stage,unsigned attempt) {
+  final_proof_stage=stage;
+  final_proof_attempt=attempt;
+  final_proof_count=0;
+  final_proof_use_stock=false;
+}
+extern "C" void compqsim_final_proof_clear_inputs() { final_proof_count=0; }
+extern "C" void compqsim_final_proof_epoch(std::size_t* stage,unsigned* trial) {
+  *stage=final_proof_stage;
+  *trial=final_proof_attempt;
+}
+extern "C" void compqsim_final_proof_input(const void* pointer,std::uint64_t id) {
+  if (final_proof_count<final_proof_inputs.size()) final_proof_inputs[final_proof_count++]={pointer,id};
+}
+extern "C" void compqsim_final_proof_use_stock() { final_proof_use_stock=true; }
+
+
+namespace {
+bool shadow_selection_enabled() {
+  static const bool enabled=[] {
+    const auto* setting=std::getenv("COMPQSIM_SHADOW_DEBIT");
+    return setting && std::string_view(setting)=="1";
+  }();
+  return enabled;
+}
+constexpr double shadow_unknown=std::numeric_limits<double>::quiet_NaN();
+thread_local double shadow_prepared_e=shadow_unknown;
+double shadow_upper(long double value) {
+  if (value==0.L) return 0.;
+  // Enclose the existing positive moment reduction, as in guarded_credit.
+  return std::nextafter(static_cast<double>(value/(1.L-0x1p-35L)),
+                        std::numeric_limits<double>::infinity());
+}
+}
+extern "C" double compqsim_shadow_prepared_budget_e_upper() { return shadow_prepared_e; }
+
 namespace {
 using compression::BlockQuality;
 using compression::PayloadLayout;
@@ -140,7 +194,7 @@ __global__ void validate_native_packet(const unsigned char* packet, std::size_t 
   Reduction out{};
   out.flags[0] = !valid_native_packet(packet, stored, n, pcodec, eb);
   if (!out.flags[0] && !pcodec)
-    out.flags[1] = compression::native_packet_le(packet + 12, 4) == 0x45434952u;
+    out.flags[1] = (compression::native_packet_le(packet,4)>>31) || compression::native_packet_le(packet + 12, 4) == 0x45434952u;
   *result = out;
 }
 
@@ -198,6 +252,109 @@ __global__ void scan_encode_batch_kernel(EncodeScanViews<Width> views, std::size
   return;
 }
 
+
+template<std::size_t Width>
+__global__ void abs_free_sketch(EncodeScanViews<Width> views, std::size_t n,
+                                float half_pitch, Reduction* output) {
+  __shared__ Reduction partial[kThreads];
+  const auto block = unsigned(blockIdx.x);
+  const auto lane = unsigned(threadIdx.x);
+  const auto begin = std::size_t(lane) * n / kThreads;
+  const auto end = std::size_t(lane + 1) * n / kThreads;
+  auto hash = 0x9e3779b9u * (1u + lane + 17u * block);
+  hash ^= hash >> 16;
+  hash *= 0x7feb352du;
+  hash ^= hash >> 15;
+  const auto value = views.inputs[block].aos[begin + hash % (end - begin)];
+  Reduction local{};
+  const float values[] = {value.x, value.y};
+  for (const float x : values) {
+    if (!isfinite(x)) {
+      ++local.flags[0];
+      continue;
+    }
+    local.value[0] += double(x) * x;
+    local.value[1] += x != 0.f;
+    if (!(half_pitch > 0.f)) continue;
+    const auto label = roundf(__fmul_rn(x, .5f / half_pitch));
+    const auto q = __fmul_rn(label, 2.f * half_pitch);
+    if (fabsf(label) >= (1u << 22) || !isfinite(q) || fabsf(x - q) > half_pitch) continue;
+    const auto e = double(x) - q;
+    local.value[2] += e * e;
+  }
+  finish_partial(local, partial, output);
+}
+
+// The preview contains the exact FP32 decoder value for the selected label.
+// Integer labels are within 22 bits, so nearest inversion with an FP64
+// division recovers the original integer. Verify the inverse before use.
+template <bool Fast = false>
+static __device__ __forceinline__ void rescale_abs_free_integer_chunk(
+    const std::uint64_t* literals, float* preview, unsigned char* packet,
+    float previous, float updated, unsigned* unsuitable, float inverse = 0.f) {
+  constexpr unsigned kChunkBytes = 16384;
+  constexpr unsigned kChunkScalars = kChunkBytes / sizeof(float);
+  const auto length = compression::native_packet_le(packet + 16 + 2 * blockIdx.x, 2) & 0x7fffu;
+  if (!blockIdx.x && !threadIdx.x) {
+    const auto bits = __float_as_uint(updated);
+    for (unsigned i = 0; i < 4; ++i) packet[8 + i] = static_cast<unsigned char>(bits >> (8 * i));
+  }
+  if (length == kChunkBytes) return;
+  for (unsigned lane = threadIdx.x; lane < kChunkScalars; lane += blockDim.x) {
+    const auto index = blockIdx.x * kChunkScalars + lane;
+    if ((literals[index / 64] >> (index % 64)) & 1u) continue;
+    const auto q = preview[index];
+    const auto dg=hippfpl::detail::dgrid_read(packet);
+    if(dg.on){
+      if (hippfpl::detail::dgrid_zero_slot(dg,index) || (dg.mixed && q==0.f)) continue;
+      const double u=hippfpl::detail::dgrid_offset(dg,index);
+      const int k=int(nearbyint(double(q)/(2.*previous)+u));
+      const auto word=hippfpl::detail::dgrid_zz(k)+unsigned(dg.mixed);
+      if(word>=(1u<<23) || __float_as_uint(hippfpl::detail::dgrid_value(word,2*previous,dg,index))!=__float_as_uint(q)){
+        atomicOr(unsuitable,1u);continue;
+      }
+      preview[index]=hippfpl::detail::dgrid_value(word,2*updated,dg,index);
+      continue;
+    }
+    if constexpr (Fast) {
+      const float guess=nearbyintf(__fmul_rn(q,inverse));
+      // A verified forward product at |label| < 2^22 is within a quarter
+      // grid step of the exact product. It is thus on the same side of
+      // both half-step boundaries in the original double-precision inverse.
+      if (fabsf(guess)<float(1<<22) &&
+          __float_as_uint(__fmul_rn(guess,2.f*previous))==__float_as_uint(q)) {
+        preview[index]=__fmul_rn(guess,2.f*updated);
+        continue;
+      }
+    }
+    const double label = nearbyint(double(q) / (2. * previous));
+    if (!(label > -(1 << 22) && label < (1 << 22)) ||
+        __float_as_uint(__fmul_rn(float(label), 2.f * previous)) != __float_as_uint(q)) {
+      atomicOr(unsuitable, 1u);
+      continue;
+    }
+    preview[index] = __fmul_rn(float(label), 2.f * updated);
+  }
+}
+
+static __global__ void rescale_abs_free_integer_packet(
+    const std::uint64_t* literals, float* preview, unsigned char* packet,
+    float previous, float updated, unsigned* unsuitable) {
+  rescale_abs_free_integer_chunk(literals,preview,packet,previous,updated,unsuitable);
+}
+
+struct NormRepairLaunch {
+  struct Packet { const std::uint64_t* literals; float* preview; unsigned char* bytes; };
+  Packet packets[PlanarCodec::kPfplBatchBlocks];
+};
+
+template <bool Fast>
+static __global__ void rescale_abs_free_integer_batch(
+    NormRepairLaunch batch, float previous, float updated, unsigned* unsuitable, float inverse) {
+  const auto& packet=batch.packets[blockIdx.y];
+  rescale_abs_free_integer_chunk<Fast>(packet.literals,packet.preview,packet.bytes,previous,updated,unsuitable,inverse);
+}
+
 __global__ void reduce_final_encode_batch(const Reduction* partial, unsigned count,
                                          Reduction* out) {
   __shared__ Reduction shared[kThreads];
@@ -216,40 +373,42 @@ struct PcodecQualityViews {
   PcodecQualityView blocks[Width]{};
 };
 
-template <WorkspaceLayout Layout, std::size_t Width>
+template <WorkspaceLayout Layout, std::size_t Width, QualityWave Way = QualityWave::kNone>
 __global__ void moments_pcodec_batch(PcodecQualityViews<Width> views, std::size_t n, Reduction* partial) {
   __shared__ Reduction shared[kThreads];
   const auto view = views.blocks[blockIdx.y];
-  moments_partial<Layout>(view.original, view.real, view.imaginary, n, false,
+  moments_partial<Layout, Way>(view.original, view.real, view.imaginary, n, false,
                           Layout == WorkspaceLayout::kAoS,
                           partial + std::size_t(blockIdx.y) * gridDim.x, shared);
   return;
 }
 
+template <QualityWave Way = QualityWave::kNone>
 __global__ void project_pcodec_batch(const Reduction* partial, unsigned count,
                                      QualityReduction* quality) {
   __shared__ Reduction shared[kThreads];
-  project_partials(partial + std::size_t(blockIdx.y) * count, count,
+  project_partials<Way>(partial + std::size_t(blockIdx.y) * count, count,
                                  quality + blockIdx.y, shared);
   return;
 }
 
-template <WorkspaceLayout Layout, std::size_t Width>
+template <WorkspaceLayout Layout, std::size_t Width, QualityWave Way = QualityWave::kNone>
 __global__ void residuals_pcodec_batch(PcodecQualityViews<Width> views, std::size_t n,
                                        Reduction* partial, const QualityReduction* quality) {
   __shared__ Reduction shared[kThreads];
   const auto view = views.blocks[blockIdx.y];
-  residuals_partial<Layout>(view.original, view.real, view.imaginary, n, false,
+  residuals_partial<Layout, Way>(view.original, view.real, view.imaginary, n, false,
                             Layout == WorkspaceLayout::kAoS,
                             partial + std::size_t(blockIdx.y) * gridDim.x,
                             quality + blockIdx.y, shared);
   return;
 }
 
+template <QualityWave Way = QualityWave::kNone>
 __global__ void finish_quality_pcodec_batch(const Reduction* partial, unsigned count,
                                             QualityReduction* quality) {
   __shared__ Reduction shared[kThreads];
-  reduce_final_partials(partial + std::size_t(blockIdx.y) * count, count,
+  reduce_final_partials<Way>(partial + std::size_t(blockIdx.y) * count, count,
                         &quality[blockIdx.y].tail, shared);
   return;
 }
@@ -266,6 +425,13 @@ struct NativePreparedInputs {
   NativePreparedInput planes[2 * Width]{};
 };
 
+__device__ double shadow_exact_fp32(unsigned b) {
+  const auto exponent=(b>>23)&255u, fraction=b&0x7fffffu;
+  if (exponent==255) return INFINITY;
+  const double m=double(exponent ? (0x800000u|fraction) : fraction);
+  const double value=ldexp(m,exponent ? int(exponent)-150 : -149);
+  return (b>>31) ? -value : value;
+}
 template<bool CheckPlaneError, std::size_t Width>
 __global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std::size_t values,
                                         bool pcodec, Reduction* out) {
@@ -277,9 +443,58 @@ __global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std
       local.flags[1] = !valid_native_packet(input.packet, input.bytes, values, pcodec, input.bound);
     finish_partial(local, shared, out + std::size_t(blockIdx.y) * gridDim.x);
   } else {
+
+    // One wave per packet only in the probe build with the observer enabled.
+    // The existing quality readback carries flags[2:4] and value[6:8].
+    __shared__ int shadow_valid;
+    if (!threadIdx.x)
+      shadow_valid=valid_native_packet(input.packet,input.bytes,values,pcodec,input.bound);
+    __syncthreads();
     Reduction result{};
-    result.flags[1] = !valid_native_packet(input.packet, input.bytes, values, pcodec, input.bound);
-    out[blockIdx.y] = result;
+    result.flags[1]=!shadow_valid;
+    if (blockDim.x==64 && shadow_valid && !pcodec && values==131072 && input.original &&
+        (compression::native_packet_le(input.packet,4)&0x80000000u)) {
+      constexpr unsigned chunk_values=4096, chunks=32;
+      const auto grid=hippfpl::detail::dgrid_read(input.packet);
+      const float half=__uint_as_float(unsigned(compression::native_packet_le(input.packet+8,4)));
+      const float step=2.f*half;
+      unsigned raw=0;
+      double total=0.;
+      for (unsigned c=0;c<chunks;++c) {
+        if (compression::native_packet_le(input.packet+16+2*c,2)!=16384u) continue;
+        ++raw;
+        for (unsigned j=c*chunk_values+threadIdx.x;j<(c+1)*chunk_values;j+=64) {
+          const float x=input.original[j];
+          const auto word=hippfpl::detail::dgrid_word(x,step,grid,j);
+          const float q=hippfpl::detail::dgrid_value(word,step,grid,j);
+          const auto bits_x=__float_as_uint(x), bits_q=__float_as_uint(q);
+          if (bits_x==bits_q) continue;
+          // Convert from bits to preserve the real value of binary32 subnormals
+          // even on devices configured to flush binary32 arithmetic to zero.
+          const double xr=shadow_exact_fp32(bits_x), qr=shadow_exact_fp32(bits_q);
+          if (!isfinite(xr) || !isfinite(qr)) { total=INFINITY; continue; }
+          const double diff=xr-qr;
+          total+=diff*diff;
+        }
+      }
+      __shared__ double terms[64];
+      terms[threadIdx.x]=total;
+      __syncthreads();
+      for (unsigned offset=32;offset;offset/=2) {
+        if (threadIdx.x<offset) terms[threadIdx.x]+=terms[threadIdx.x+offset];
+        __syncthreads();
+      }
+      if (!threadIdx.x) {
+        // Positive sums with <=2048 scalar terms per lane plus six tree
+        // levels; the host applies the wider 2^-35 relative enclosure.
+        result.flags[2]=1;
+        result.flags[3]=raw;
+        result.value[6]=half;
+        result.value[7]=terms[0];
+      }
+    }
+    if (!threadIdx.x) out[blockIdx.y]=result;
+
   }
   return;
 }
@@ -301,8 +516,9 @@ __global__ void gather_native_reload(NativeReloadBatch<Width> batch, unsigned ch
                                     unsigned* invalid) {
   const unsigned plane = blockIdx.x;
   const auto input = batch.planes[plane];
-  if (!blockIdx.y && !threadIdx.x)
+  if (invalid && !blockIdx.y && !threadIdx.x)
     invalid[plane] = !valid_native_packet(input.packet, input.bytes, values, pcodec, input.bound);
+  if (!packets) return;
   auto* packet = packets + plane * stride;
   for (std::size_t i = std::size_t(blockIdx.y) * blockDim.x + threadIdx.x;
        i < input.bytes; i += std::size_t(gridDim.y) * blockDim.x)
@@ -327,6 +543,9 @@ struct PreparedPlaneCheck {
   bool invalid_header = false;
   bool nonfinite = false;
   double max_abs_error = 0.0;
+  bool shadow_observed = false;
+  unsigned shadow_chunks = 0;
+  double shadow_half = 0., shadow_raw2 = 0.;
 };
 
 struct PreparedBlock {
@@ -340,7 +559,7 @@ struct PreparedBlock {
   bool quality_consumed = false;
   double bound = 0.;
   double direct_residual_limit = -1.;
-  bool direct_force_raw = false;
+  bool direct_force_raw = false, abs_free = false;
   double scan_ms = 0.0, encode_ms = 0.0, decode_ms = 0.0, quality_ms = 0.0;
 };
 
@@ -361,6 +580,10 @@ struct PlanarCodec::Impl {
   std::shared_ptr<std::mutex> device_mutex;
   std::array<PreparedBlock, PlanarCodec::kPcodecBatchBlocks> prepared;
   std::size_t prepared_count = 0, next_prepared = 0;
+  struct ReloadMeasurements {
+    std::size_t batches=0, workers=0, blocks=0, fast_batches=0, fast_workers=0;
+    double guard_ms=0., finish_ms=0., scatter_ms=0.;
+  } reload_measurements;
   PreparedBlock* current_prepared = nullptr;
 #if COMPQSIM_HIPPFPL
   std::unique_ptr<NativeScalarSession> native;
@@ -375,6 +598,47 @@ struct PlanarCodec::Impl {
   std::size_t validation_previews = 0, validation_physical = 0, preview_raw_fallbacks = 0;
   double direct_target = 0., direct_seed = 0.;
   bool zero_guard_enabled = false;
+  std::array<double, 3> abs_free_offer{};
+  double abs_rate_price = 0.;
+  double abs_rate_stage_energy = 0., abs_rate_window_direction = 0.;
+  long double unified_window_credit = 0., unified_window_budget = 0.;
+  bool unified_preserve_nomination = false;
+  double unified_stage_direction=0.;
+  long double unified_affine_direction=0.L, unified_affine_slope=0.L;
+
+  bool unified_allows(long double n, long double q, long double error) const {
+    namespace uw = compression::unified_window;
+    if (uw::guarded_requested())
+      return uw::guarded_proposal_accepts({n,q,error},unified_affine_direction,unified_affine_slope,
+          abs_free_offer[1],abs_free_offer[2],unified_window_credit);
+    if (unified_affine_slope>0.L)
+      return error-unified_affine_slope*(q-n) <=
+          unified_affine_direction*n+std::max(0.L,unified_window_credit);
+    return error-unified_direction()*(q-n) <= unified_window_budget;
+  }
+
+  double unified_direction() const {
+    return std::max(abs_free_offer[0],unified_stage_direction);
+  }
+  float unified_legacy_safe = 0.f;
+  std::uint64_t abs_rate_stage_amplitudes = 0;
+  std::size_t abs_rate_power_refits = 0, abs_rate_power_kept = 0;
+  std::size_t abs_rate_finer = 0, abs_rate_coarser = 0;
+  double abs_rate_share_min = std::numeric_limits<double>::infinity(), abs_rate_share_max = 0.;
+
+  std::size_t abs_rate_probes = 0, abs_rate_nominated = 0;
+  std::size_t abs_rate_batched_refits = 0;
+  std::size_t device_grid_windows = 0, device_grid_paired = 0, device_grid_corrected = 0;
+  std::unique_ptr<void, decltype(&hipHostFree)> pinned_rate_rows{nullptr, hipHostFree};
+  std::size_t pinned_rate_downloads = 0;
+  std::size_t abs_rate_legacy_compared = 0, abs_rate_legacy_skipped = 0;
+  struct {
+    std::size_t windows = 0, tried = 0, kept = 0;
+    std::array<std::size_t, 5> rejected{};
+    std::size_t gain_tried = 0, gain_kept = 0, gain_ineligible = 0;
+    double min_pitch = std::numeric_limits<double>::infinity(), max_pitch = 0., ms = 0.;
+    double max_direction_fraction = 0., min_norm = 1., max_norm = 1.;
+  } abs_free_stats;
   double zero_guard_target = 0.;
   struct {
     std::size_t windows = 0, collapse = 0, recovered = 0, certified = 0, locally_exact = 0;
@@ -442,6 +706,12 @@ struct PlanarCodec::Impl {
     }
 #endif
 #if COMPQSIM_HIPPFPL
+    if (const auto bytes = worker_quality_host_bytes(n, workspace_layout, codec, width)) {
+      void* host = nullptr;
+      checked(hipHostMalloc(&host, bytes, hipHostMallocDefault), "allocate native worker quality readback");
+      worker_quality_host.reset(host);
+      host_bytes += bytes;
+    }
     if (needs_rice_readback(n, workspace_layout, codec, batch_width)) {
       rice_readback = std::make_unique<hippfpl::BatchCodecF32>(hippfpl::CodecKind::kRaw, native_values, 1, stream);
       const auto memory = rice_readback->memory_requirements();
@@ -615,7 +885,7 @@ struct PlanarCodec::Impl {
   template<std::size_t Width>
   double scan_encode_batch(const std::vector<ConstComplexView>& inputs, float eb,
                            DeviceBuffer& scratch, bool measure_density = false,
-                           bool measure_direct = false, bool measure_zero_peak = false) {
+                           bool measure_direct = false, bool measure_zero_peak = false, bool set_block_bounds = true) {
     if (inputs.size() > Width)
       throw std::logic_error("compqsim: encode scan exceeds descriptor capacity");
     const auto start = Clock::now();
@@ -662,7 +932,7 @@ struct PlanarCodec::Impl {
       prepared[i].scan = scans[i];
       prepared[i].has_scan = true;
     }
-    if (measure_density) apply_block_abs(inputs.size(), eb);
+    if (measure_density && set_block_bounds) apply_block_abs(inputs.size(), eb);
     const double elapsed = elapsed_ms(start);
     for (std::size_t i = 0; i < inputs.size(); ++i)
       prepared[i].scan_ms = elapsed / inputs.size();
@@ -871,11 +1141,171 @@ struct PlanarCodec::Impl {
     return scan_ms;
   }
 
+
   template<std::size_t Width>
-  void check_prepared_native(double bound, std::size_t streams, bool mixed_bounds) {
+  struct PreparedHeaderBatch {
     NativePreparedInputs<Width> inputs;
     std::array<PreparedPlaneCheck*, 2 * Width> checks{};
-    std::size_t count = 0, submitted = 0;
+    std::size_t count = 0;
+  };
+
+  std::size_t fused_check_windows = 0, fused_check_packets = 0;
+
+  static constexpr std::size_t kWorkerQualityRecord = sizeof(QualityReduction) + sizeof(Reduction);
+  std::unique_ptr<void, decltype(&hipHostFree)> worker_quality_host{nullptr, hipHostFree};
+  std::size_t worker_quality_windows = 0, worker_quality_slots = 0, worker_quality_packets = 0;
+
+  static std::size_t worker_quality_host_bytes(std::size_t n, WorkspaceLayout layout,
+                                               const std::string& codec, std::size_t width) {
+    static const bool enabled = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_WORKER_QUALITY");
+      return value && std::string_view(value) == "1";
+    }();
+    if (!enabled || n != (1u << 16) || !width || layout != WorkspaceLayout::kAoS ||
+        codec != compression::kCodecPFPLRaw || !PlanarCodec::pfpl_encode_preview_enabled()) return 0;
+    return kWorkerSlots * blocks_per_slot(width) * kWorkerQualityRecord;
+  }
+
+  struct WorkerQualityReadback {
+    unsigned char* host = nullptr;
+    std::size_t count = 0;
+    std::array<PreparedBlock*, PlanarCodec::kPfplBatchBlocks> rows{};
+  };
+
+  void submit_worker_quality(std::size_t worker, double bound, WorkerQualityReadback& readback) {
+    constexpr auto Width = PlanarCodec::kPfplBatchBlocks;
+    const auto width = blocks_per_slot(batch_width);
+    const auto first = worker * width;
+    const auto end = std::min(prepared_count, first + width);
+    auto& slot = *batch_slots[worker];
+    auto& count = readback.count;
+    PcodecQualityViews<Width> views;
+    NativePreparedInputs<Width> checks;
+    std::size_t submitted = 0;
+    for (std::size_t i = first; i < end; ++i) {
+      auto& block = prepared[i];
+      const auto index = block.packet_index[0];
+      if (index < 0) continue;
+      ++submitted;
+      if (std::size_t(index) >= slot.count || block.packet_index[1] >= 0)
+        throw std::logic_error("compqsim: invalid prepared AoS worker index");
+      if (slot.decode_status[index]) {
+        block.plane_checks[0].invalid_header = true;
+        continue;
+      }
+      const auto length = slot.lengths[index];
+      if (!length || length > slot.requirements.packet_stride)
+        throw std::logic_error("compqsim: invalid prepared native validation extent");
+      auto* preview = slot.decoded_plane(index);
+      checks.planes[count] = {slot.packet(index), reinterpret_cast<const float*>(block.input.aos),
+                              preview, length, bound};
+      views.blocks[count] = {block.input, preview, block.input.imaginary};
+      readback.rows[count++] = &block;
+    }
+    if (submitted != slot.count)
+      throw std::logic_error("compqsim: prepared native worker count changed");
+    if (!count) return;
+
+    // Compression of this worker's packets has finished, so it no longer
+    // needs its gathered inputs. The other worker owns a different slot.
+    const auto partial_count = count * blocks;
+    const auto readback_bytes = count * kWorkerQualityRecord;
+    if (partial_count * sizeof(Reduction) + readback_bytes > slot.inputs.bytes)
+      throw std::logic_error("compqsim: native worker quality scratch exceeds batch allocation");
+    static_assert(alignof(QualityReduction) >= alignof(Reduction));
+    auto* partial = static_cast<Reduction*>(slot.inputs.data);
+    auto* quality = reinterpret_cast<QualityReduction*>(partial + partial_count);
+    auto* headers = reinterpret_cast<Reduction*>(quality + count);
+    const auto lane = slot.worker.handle;
+    const dim3 per_block(blocks, count), reductions(1, count), threads(kThreads);
+    hipLaunchKernelGGL((validate_prepared_native<false, Width>), reductions, dim3(shadow_selection_enabled()?64:1),
+                       0, lane, checks, native_values, false, headers);
+    checked(hipGetLastError(), "worker native header launch");
+    static const bool wave = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_WAVE_QUALITY");
+      return value && std::string_view(value) == "1";
+    }();
+    if (wave) {
+      hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width, QualityWave::kMoments>),
+                         per_block, threads, 0, lane, views, n, partial);
+      checked(hipGetLastError(), "worker quality wave moments launch");
+      hipLaunchKernelGGL((project_pcodec_batch<QualityWave::kMoments>), reductions, threads,
+                         0, lane, partial, blocks, quality);
+      checked(hipGetLastError(), "worker quality wave projection launch");
+      hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width, QualityWave::kResidual>),
+                         per_block, threads, 0, lane, views, n, partial, quality);
+      checked(hipGetLastError(), "worker quality wave residual launch");
+      hipLaunchKernelGGL((finish_quality_pcodec_batch<QualityWave::kResidual>), reductions, threads,
+                         0, lane, partial, blocks, quality);
+    } else {
+      hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width>),
+                         per_block, threads, 0, lane, views, n, partial);
+      checked(hipGetLastError(), "worker quality moments launch");
+      hipLaunchKernelGGL((project_pcodec_batch<>), reductions, threads,
+                         0, lane, partial, blocks, quality);
+      checked(hipGetLastError(), "worker quality projection launch");
+      hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width>),
+                         per_block, threads, 0, lane, views, n, partial, quality);
+      checked(hipGetLastError(), "worker quality residual launch");
+      hipLaunchKernelGGL((finish_quality_pcodec_batch<>), reductions, threads,
+                         0, lane, partial, blocks, quality);
+    }
+    checked(hipGetLastError(), "worker quality final launch");
+    readback.host = static_cast<unsigned char*>(worker_quality_host.get()) + first * kWorkerQualityRecord;
+    checked(hipMemcpyAsync(readback.host, quality, readback_bytes, hipMemcpyDeviceToHost, lane),
+            "read worker preview quality and headers");
+  }
+
+  void finish_worker_quality(const std::array<WorkerQualityReadback, kWorkerSlots>& jobs) {
+    const auto started = Clock::now();
+    std::size_t packets = 0, workers = 0;
+    for (std::size_t worker = 0; worker < jobs.size(); ++worker) {
+      if (!jobs[worker].count) continue;
+      checked(hipStreamSynchronize(batch_slots[worker]->worker.handle), "finish worker preview quality");
+      packets += jobs[worker].count;
+      ++workers;
+    }
+    if (!packets) return;
+    const auto share_ms = elapsed_ms(started) / packets;
+    for (const auto& job : jobs) {
+      for (std::size_t i = 0; i < job.count; ++i) {
+        auto& block = *job.rows[i];
+        Reduction header;
+        std::memcpy(&header, job.host + job.count * sizeof(QualityReduction) + i * sizeof(header),
+                    sizeof(header));
+        block.plane_checks[0] = {bool(header.flags[1]), bool(header.flags[0]), header.value[5], bool(header.flags[2]), unsigned(header.flags[3]), header.value[6], shadow_upper(header.value[7])};
+        if (block.plane_checks[0].invalid_header) continue;
+        std::memcpy(&block.quality, job.host + i * sizeof(QualityReduction), sizeof(block.quality));
+        block.quality_ready = true;
+        block.quality_ms = share_ms;
+      }
+    }
+    worker_quality_windows += workers == kWorkerSlots;
+    worker_quality_slots += workers;
+    worker_quality_packets += packets;
+    ++fused_check_windows;
+    fused_check_packets += packets;
+  }
+
+
+  std::size_t batch_norm_repairs = 0, batch_norm_avoided = 0, fast_label_repairs = 0;
+  std::size_t wave_quality_windows = 0, wave_quality_packets = 0;
+
+  static bool fused_checks_enabled() {
+    static const bool enabled = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_FUSED_CHECKS");
+      return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+  }
+
+  template<std::size_t Width>
+  void collect_prepared_native_checks(double bound, std::size_t streams, bool mixed_bounds,
+                                      PreparedHeaderBatch<Width>& batch) {
+    auto& inputs = batch.inputs;
+    auto& checks = batch.checks;
+    auto& count = batch.count;
+    std::size_t submitted = 0;
     const bool planar = layout == PayloadLayout::kPlanar;
     for (std::size_t i = 0; i < prepared_count; ++i) {
       auto& block = prepared[i];
@@ -906,7 +1336,17 @@ struct PlanarCodec::Impl {
     }
     if (submitted != streams)
       throw std::logic_error("compqsim: prepared native validation stream count changed");
+  }
+
+  template<std::size_t Width>
+  void check_prepared_native(double bound, std::size_t streams, bool mixed_bounds) {
+    PreparedHeaderBatch<Width> batch;
+    collect_prepared_native_checks(bound, streams, mixed_bounds, batch);
+    const auto& inputs = batch.inputs;
+    const auto& checks = batch.checks;
+    const auto count = batch.count;
     if (!count) return;
+    const bool planar = layout == PayloadLayout::kPlanar;
 
     // The native slots have finished both real decodes. Their input staging
     // is now free and disjoint from the packets and decoded scalar outputs.
@@ -923,7 +1363,7 @@ struct PlanarCodec::Impl {
       hipLaunchKernelGGL(reduce_final_encode_batch, dim3(1, count), dim3(kThreads),
                          0, stream, partials, blocks, reduced);
     } else {
-      hipLaunchKernelGGL((validate_prepared_native<false, Width>), dim3(1, count), dim3(1),
+      hipLaunchKernelGGL((validate_prepared_native<false, Width>), dim3(1, count), dim3(shadow_selection_enabled()?64:1),
                          0, stream, inputs, native_values, codec == "pcodec", reduced);
     }
     checked(hipGetLastError(), "prepared native validation final launch");
@@ -932,11 +1372,12 @@ struct PlanarCodec::Impl {
                            hipMemcpyDeviceToHost, stream), "read prepared native checks");
     checked(hipStreamSynchronize(stream), "finish prepared native checks");
     for (std::size_t i = 0; i < count; ++i)
-      *checks[i] = {bool(measured[i].flags[1]), bool(measured[i].flags[0]), measured[i].value[5]};
+      *checks[i] = {bool(measured[i].flags[1]), bool(measured[i].flags[0]), measured[i].value[5], bool(measured[i].flags[2]), unsigned(measured[i].flags[3]), measured[i].value[6], shadow_upper(measured[i].value[7])};
   }
 
   template<std::size_t Width>
-  void measure_prepared_quality(double bound) {
+  void measure_prepared_quality(double bound,
+                                const PreparedHeaderBatch<Width>* native_headers = nullptr) {
     const auto started = Clock::now();
     const bool planar = layout == PayloadLayout::kPlanar;
     PcodecQualityViews<Width> views;
@@ -968,47 +1409,98 @@ struct PlanarCodec::Impl {
       views.blocks[count] = {block.input, reconstructed[0], reconstructed[1]};
       measured_blocks[count++] = &block;
     }
+    if (native_headers && (planar || native_headers->count != count))
+      throw std::logic_error("compqsim: fused native header and AoS quality candidates differ");
     if (!count) return;
 
     // The prepared packet and true decoded data are separate allocations. The
     // drained input staging can hold all independent per-block partials/results.
     auto& scratch = batch_slots[0]->inputs;
     const auto partial_count = count * blocks;
-    if (partial_count * sizeof(Reduction) + count * sizeof(QualityReduction) > scratch.bytes)
+    const auto header_bytes = native_headers ? count * sizeof(Reduction) : 0;
+    if (partial_count * sizeof(Reduction) + count * sizeof(QualityReduction) + header_bytes > scratch.bytes)
       throw std::logic_error("compqsim: Pcodec quality scratch exceeds batch allocation");
     auto* partial = static_cast<Reduction*>(scratch.data);
     auto* quality = reinterpret_cast<QualityReduction*>(partial + partial_count);
+    if (native_headers) {
+      static_assert(alignof(QualityReduction) >= alignof(Reduction));
+      auto* headers = reinterpret_cast<Reduction*>(quality + count);
+      hipLaunchKernelGGL((validate_prepared_native<false, Width>), dim3(1, count), dim3(shadow_selection_enabled()?64:1),
+                         0, stream, native_headers->inputs, native_values, false, headers);
+      checked(hipGetLastError(), "fused prepared native header launch");
+    }
+
+    static const bool use_quality_wave = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_WAVE_QUALITY");
+      return value && std::string_view(value) == "1";
+    }();
+    const bool wave = native_headers && use_quality_wave;
+    wave_quality_windows += wave;
+    if (wave) wave_quality_packets += count;
     const dim3 per_block(blocks, count);
     const dim3 reductions(1, count);
     if (planar) {
       hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kSoA, Width>),
+                         per_block, dim3(kThreads), 0, stream, views, n, partial);
+    } else if (wave) {
+      hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width, QualityWave::kMoments>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial);
     } else {
       hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial);
     }
     checked(hipGetLastError(), "Pcodec batch quality moments launch");
-    hipLaunchKernelGGL(project_pcodec_batch, reductions, dim3(kThreads),
-                       0, stream, partial, blocks, quality);
+    if (wave)
+      hipLaunchKernelGGL((project_pcodec_batch<QualityWave::kMoments>), reductions, dim3(kThreads),
+                         0, stream, partial, blocks, quality);
+    else
+      hipLaunchKernelGGL((project_pcodec_batch<>), reductions, dim3(kThreads),
+                         0, stream, partial, blocks, quality);
     checked(hipGetLastError(), "Pcodec batch quality projection launch");
     if (planar) {
       hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kSoA, Width>),
+                         per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
+    } else if (wave) {
+      hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width, QualityWave::kResidual>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
     } else {
       hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
     }
     checked(hipGetLastError(), "Pcodec batch quality residuals launch");
-    hipLaunchKernelGGL(finish_quality_pcodec_batch, reductions, dim3(kThreads),
-                       0, stream, partial, blocks, quality);
+    if (wave)
+      hipLaunchKernelGGL((finish_quality_pcodec_batch<QualityWave::kResidual>), reductions, dim3(kThreads),
+                         0, stream, partial, blocks, quality);
+    else
+      hipLaunchKernelGGL((finish_quality_pcodec_batch<>), reductions, dim3(kThreads),
+                         0, stream, partial, blocks, quality);
     checked(hipGetLastError(), "Pcodec batch quality final launch");
     std::array<QualityReduction, Width> measured{};
-    checked(hipMemcpyAsync(measured.data(), quality, count * sizeof(QualityReduction),
-                           hipMemcpyDeviceToHost, stream), "read Pcodec batch quality");
-    checked(hipStreamSynchronize(stream), "finish Pcodec batch quality");
+    if (native_headers) {
+      const auto quality_bytes = count * sizeof(QualityReduction);
+      std::array<unsigned char, Width * (sizeof(QualityReduction) + sizeof(Reduction))> combined;
+      checked(hipMemcpyAsync(combined.data(), quality, quality_bytes + header_bytes,
+                             hipMemcpyDeviceToHost, stream), "read budget preview quality and headers");
+      checked(hipStreamSynchronize(stream), "finish budget preview quality and headers");
+      std::memcpy(measured.data(), combined.data(), quality_bytes);
+      for (std::size_t i = 0; i < count; ++i) {
+        Reduction header;
+        std::memcpy(&header, combined.data() + quality_bytes + i * sizeof(header), sizeof(header));
+        *native_headers->checks[i] = {bool(header.flags[1]), bool(header.flags[0]), header.value[5], bool(header.flags[2]), unsigned(header.flags[3]), header.value[6], shadow_upper(header.value[7])};
+      }
+      ++fused_check_windows;
+      fused_check_packets += count;
+    } else {
+      checked(hipMemcpyAsync(measured.data(), quality, count * sizeof(QualityReduction),
+                             hipMemcpyDeviceToHost, stream), "read Pcodec batch quality");
+      checked(hipStreamSynchronize(stream), "finish Pcodec batch quality");
+    }
     const auto share_ms = elapsed_ms(started) / count;
     for (std::size_t i = 0; i < count; ++i) {
       auto& block = *measured_blocks[i];
+      // Device-invalid headers are excluded from the original quality path.
+      // Their separate sums here are never consumed by the window certificate.
+      if (native_headers && block.plane_checks[0].invalid_header) continue;
       block.quality = measured[i];
       block.quality_ready = true;
       block.quality_ms = share_ms;
@@ -1072,6 +1564,23 @@ struct PlanarCodec::Impl {
     return cap > 0. ? static_cast<double>(std::max(0.L, error) / cap) : 0.;
   }
 
+
+struct RateEncodeOptions {
+  RateEncodeOptions(double price, std::uint64_t* flags) {
+    hippfpl::detail::set_capture_bit_plane_price(price);
+    hippfpl::detail::set_capture_bit_plane_guard(price > 0.);
+    static const bool enable=[] { const char* p=std::getenv("COMPQSIM_DITHER_GRID");return p && std::string_view(p)=="1"; }();
+    hippfpl::detail::set_dither_grid_scope(enable);
+    hippfpl::detail::set_rate_literals(flags);
+  }
+  ~RateEncodeOptions() {
+    hippfpl::detail::set_dither_grid_scope(false);
+    hippfpl::detail::set_rate_literals(nullptr);
+    hippfpl::detail::set_capture_bit_plane_guard(false);
+    hippfpl::detail::set_capture_bit_plane_price(0.);
+  }
+};
+
   struct DrainBatchOnError {
     Impl& impl;
     bool complete = false;
@@ -1083,8 +1592,50 @@ struct PlanarCodec::Impl {
     }
   };
 
-  std::size_t prepare_batch(const std::vector<ConstComplexView>& inputs, double bound,
-                            void (*after_submit)(void*), void* user) {
+
+  struct DirectInputStats {
+    std::size_t inspected_slots = 0, contiguous_slots = 0, direct_slots = 0, direct_packets = 0;
+    std::uint64_t avoided_bytes = 0;
+  } direct_input_stats;
+
+  const float* prepare_pfpl_raw_input(NativeBatchSlot& slot, bool preview_aos) {
+    static const unsigned direct_mode = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_DIRECT_INPUT");
+      if (!value) return 0u;
+      const auto mode = std::string_view(value);
+      return mode == "1" ? 1u : mode == "audit" ? 2u : 0u;
+    }();
+    if (direct_mode && preview_aos && n == (1u << 16) && codec == compression::kCodecPFPLRaw &&
+        layout == PayloadLayout::kAoS && workspace_layout == WorkspaceLayout::kAoS &&
+        slot.count && slot.requirements.input_stride == n * sizeof(float2)) {
+      ++direct_input_stats.inspected_slots;
+      const auto first = reinterpret_cast<std::uintptr_t>(slot.sources[0]);
+      bool contiguous = first && !(first & 7u);
+      for (std::size_t i = 1; i < slot.count && contiguous; ++i) {
+        const auto address = reinterpret_cast<std::uintptr_t>(slot.sources[i]);
+        contiguous = address >= first && address - first == i * slot.requirements.input_stride;
+      }
+      if (contiguous) {
+        ++direct_input_stats.contiguous_slots;
+        if (direct_mode == 1) {
+          ++direct_input_stats.direct_slots;
+          direct_input_stats.direct_packets += slot.count;
+          direct_input_stats.avoided_bytes += std::uint64_t(slot.count) * slot.requirements.input_stride;
+          // Native PFPL reads the input into per-chunk LDS and writes only
+          // its own scratch, packet and preview. The current bank stays
+          // live through finish_compression, which precedes slot reuse.
+          return slot.sources[0];
+        }
+      }
+    }
+    for (std::size_t i = 0; i < slot.count; ++i) slot.gather(i);
+    return static_cast<const float*>(slot.inputs.data);
+  }
+
+  std::size_t prepare_batch_impl(const std::vector<ConstComplexView>& inputs, double bound,
+                                 void (*after_submit)(void*), void* user, bool abs_free_candidate,
+                                 const Reduction* density_scans = nullptr,
+                                 bool fuse_checks = false) {
     const auto width = batch_width ? batch_width : PlanarCodec::kScanBatchBlocks;
     if (current_prepared || next_prepared != prepared_count || inputs.size() > width)
       throw std::logic_error("compqsim: invalid native encode window");
@@ -1094,12 +1645,17 @@ struct PlanarCodec::Impl {
       prepared[i] = {};
       prepared[i].input = inputs[i];
       prepared[i].bound = bound;
+      prepared[i].abs_free = abs_free_candidate;
+      if (density_scans) {
+        prepared[i].scan = density_scans[i];
+        prepared[i].has_scan = true;
+      }
     }
     float eb = 0.0f;
     const bool preview = uses_pfpl_preview();
-    const bool block_bounds = block_abs_mode() != BlockAbsMode::uniform && codec == compression::kCodecPFPLRaw &&
+    const bool block_bounds = !abs_free_candidate && block_abs_mode() != BlockAbsMode::uniform && codec == compression::kCodecPFPLRaw &&
                               layout == PayloadLayout::kAoS;
-    const bool direct_bound = direct_target > 0. && preview;
+    const bool direct_bound = !abs_free_candidate && direct_target > 0. && preview;
     if (direct_bound && block_bounds)
       throw std::logic_error("compqsim: PFPL direct and block ABS modes are separate experiments");
     if ((!preview && inputs.size() < 2) || inputs.empty() || !normalize_bound(bound, eb)) return 0;
@@ -1120,6 +1676,10 @@ struct PlanarCodec::Impl {
     bool certify_zero_guard = false;
     const auto scan_ms = with_batch_width(inputs.size(), [&](auto shape) {
       if (direct_bound) return scan_direct_batch<decltype(shape)::value>(inputs, eb, batch_slots[0]->inputs);
+      if (density_scans) return 0.;
+      if (abs_free_candidate)
+        return scan_encode_batch<decltype(shape)::value>(inputs, eb, batch_slots[0]->inputs,
+                                                         true, false, false, false);
       if (zero_guard_enabled && preview && !block_bounds)
         return scan_zero_guard_batch<decltype(shape)::value>(
             inputs, eb, batch_slots[0]->inputs, certify_zero_guard);
@@ -1160,16 +1720,21 @@ struct PlanarCodec::Impl {
     for (auto& slot : batch_slots) {
       if (!slot->count) continue;
       planes += slot->count;
-      if (!pcodec) {
-        for (std::size_t i = 0; i < slot->count; ++i) slot->gather(i);
-      }
-      const auto* source = static_cast<const float*>(slot->inputs.data);
+      const auto* source = pcodec ? static_cast<const float*>(slot->inputs.data) :
+          prepare_pfpl_raw_input(*slot, abs_free_candidate && preview && !block_bounds);
       auto* reconstruction = static_cast<float*>(slot->decoded.data);
       if (block_bounds) {
         slot->codec.submit_compression(source, slot->packets.data, slot->count,
                                        slot->packet_bounds.data(), reconstruction);
       } else if (preview) {
-        slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction);
+        if (abs_free_candidate) {
+          slot->prepare_rate_literals();
+          const RateEncodeOptions options(abs_rate_price, slot->literal_flags(0));
+          slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction,
+                                         late_pack_enabled());
+        } else {
+          slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction);
+        }
       } else {
         slot->codec.submit_compression(source, slot->packets.data, slot->count, eb);
       }
@@ -1177,7 +1742,11 @@ struct PlanarCodec::Impl {
     double encode_ms = std::max(0.0, elapsed_ms(started) - scan_ms);
     if (planes && after_submit) after_submit(user);
     double decode_ms = 0.0;
-    for (auto& slot : batch_slots) {
+    const bool worker_quality = fuse_checks && worker_quality_host && preview && !planar &&
+        !pcodec && !block_bounds && abs_free_candidate && batch_slots[0]->count && batch_slots[1]->count;
+    std::array<WorkerQualityReadback, kWorkerSlots> worker_jobs{};
+    for (std::size_t worker = 0; worker < batch_slots.size(); ++worker) {
+      auto& slot = batch_slots[worker];
       if (!slot->count) continue;
       const auto finish = Clock::now();
       slot->codec.finish_compression(slot->lengths.data(), !pcodec);
@@ -1185,6 +1754,7 @@ struct PlanarCodec::Impl {
       const auto submit = Clock::now();
       if (preview) {
         for (std::size_t i = 0; i < slot->count; ++i) slot->decode_status[i] = slot->lengths[i] == 0;
+        if (worker_quality) submit_worker_quality(worker, double(eb), worker_jobs[worker]);
       } else {
         slot->codec.submit_decompression(slot->packets.data, slot->lengths.data(),
             static_cast<float*>(slot->decoded.data), slot->count, pcodec ? 0.0 : double(eb));
@@ -1199,12 +1769,21 @@ struct PlanarCodec::Impl {
       decode_ms += elapsed_ms(finish);
     }
     if (planes) {
-      with_batch_width(prepared_count, [&](auto shape) {
+      if (worker_quality) finish_worker_quality(worker_jobs);
+      else with_batch_width(prepared_count, [&](auto shape) {
         constexpr auto Width = decltype(shape)::value;
         const auto validate = Clock::now();
-        check_prepared_native<Width>(double(eb), planes, block_bounds);
-        decode_ms += elapsed_ms(validate);
-        if (pcodec || direct_bound || certify_zero_guard) measure_prepared_quality<Width>(double(eb));
+        if (fuse_checks && preview && !planar && !pcodec && !block_bounds && n == (1u << 16)) {
+          PreparedHeaderBatch<Width> headers;
+          collect_prepared_native_checks(double(eb), planes, false, headers);
+          decode_ms += elapsed_ms(validate);
+          measure_prepared_quality<Width>(double(eb), &headers);
+        } else {
+          check_prepared_native<Width>(double(eb), planes, block_bounds);
+          decode_ms += elapsed_ms(validate);
+          if (pcodec || direct_bound || certify_zero_guard || abs_free_candidate)
+            measure_prepared_quality<Width>(double(eb));
+        }
       });
       if (direct_bound) certify_pfpl_preview(eb, direct_target, direct.raw_guard, true);
       for (std::size_t i = 0; i < prepared_count; ++i) {
@@ -1224,6 +1803,943 @@ struct PlanarCodec::Impl {
     }
     drain.complete = true;
     return planes;
+  }
+
+
+
+  std::size_t live_quote_screen_limit=0;
+  bool prefer_live_quote_safe=false, live_quote_screen_skipped=false;
+  unsigned early_live_quote_mode=0;
+  bool early_live_quote_candidate=false;
+  struct RateNomination {
+    float half=0.f;
+    double price=0.;
+    float safe=0.f;
+    bool screened=false;
+  };
+
+  template<std::size_t Width>
+  RateNomination nominate_rate_pitch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch,
+                                     double legacy_bound, bool budget_only = false) {
+    using hippfpl::detail::RateChunkSample;
+    hippfpl::detail::RateInputWindow views{};
+    if (inputs.size() > views.capacity) return {};
+    for (std::size_t i = 0; i < inputs.size(); ++i)
+      views.blocks[i] = reinterpret_cast<const float*>(inputs[i].aos);
+    // The scan at unit pitch is only for current-window energy and support.
+    // Actual integer-range guards use the eventual selected pitch.
+    scan_encode_batch<Width>(inputs, 1.f, scratch, true, false, false, false);
+    long double energy = 0., support = 0.;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      const auto& s = prepared[i].scan;
+      if (s.flags[0] || s.flags[1]) return {};
+      energy += s.value[0];
+      support += s.value[1];
+    }
+    if (!(energy > 0. && support > 0.)) return {};
+    static const auto mass_mode = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_ABS_RATE_MASS");
+      if (value && std::string_view(value) == "active") return 1;
+      if (value && std::string_view(value) == "slots") return 2;
+      return 0;
+    }();
+    static const bool fit_power = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_ABS_RATE_POWER");
+      return value && std::string_view(value) == "1";
+    }();
+    long double mass = energy;
+    if (mass_mode && abs_rate_stage_amplitudes && abs_rate_stage_energy > 0.) {
+      const long double count = mass_mode == 1 ? support : 2.L * n * inputs.size();
+      mass = abs_rate_stage_energy * count / (2.L * abs_rate_stage_amplitudes);
+    }
+    if (budget_only && compression::unified_window::mode()!=compression::unified_window::Mode::off) {
+      const long double slot_energy = abs_rate_stage_amplitudes ?
+          static_cast<long double>(abs_rate_stage_energy)*n*inputs.size()/abs_rate_stage_amplitudes : 0.L;
+      const auto charge_direction=unified_affine_slope>0.L
+          ? unified_affine_direction : unified_direction();
+      unified_window_budget = compression::unified_window::allowance(charge_direction, energy,
+                                                                     slot_energy, unified_window_credit);
+      if (!unified_preserve_nomination &&
+          compression::unified_window::mode()!=compression::unified_window::Mode::legacy_credit)
+        mass = compression::unified_window::allowance(abs_free_offer[0], energy, slot_energy,
+            unified_direction()==abs_free_offer[0] ? unified_window_credit : 0.L)/abs_free_offer[0];
+    }
+    const double target = std::min(std::nextafter(1., 0.),
+        double(abs_free_offer[0] * mass / energy));
+    abs_rate_window_direction = target;
+    abs_rate_share_min = std::min(abs_rate_share_min, target / abs_free_offer[0]);
+    abs_rate_share_max = std::max(abs_rate_share_max, target / abs_free_offer[0]);
+    const auto density = target * energy / support;
+    if (budget_only && compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit) {
+      const auto slope=unified_affine_slope>0.L ? unified_affine_slope : unified_direction();
+      const auto ceiling = (unified_window_budget+slope*
+          (abs_free_offer[1]-1.)*energy)/support;
+      normalize_bound(double(std::sqrt(std::max(0.L,
+          std::min(density * abs_free_offer[1], ceiling)))), unified_legacy_safe);
+    }
+    const auto price = double(16.L * std::log(2.L) * density);
+    float seed = 0.f;
+    if (!normalize_bound(double(std::sqrt(3.L * density)), seed) || !std::isfinite(price)) return {};
+
+    constexpr auto offset = hippfpl::detail::RateInputWindow::capacity * sizeof(int);
+    const auto records = 4 * inputs.size();
+    if (scratch.bytes < offset + records * sizeof(RateChunkSample))
+      throw std::logic_error("compqsim: insufficient native rate probe scratch");
+    auto* topology = static_cast<int*>(scratch.data);
+    auto* results = reinterpret_cast<RateChunkSample*>(static_cast<char*>(scratch.data) + offset);
+    std::array<RateChunkSample, 4 * Width> measured{};
+    const auto count = static_cast<unsigned>(inputs.size());
+    static const bool pin_rate_rows = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_PINNED_PROBE");
+      return value && std::string_view(value) == "1";
+    }();
+    if (budget_only && pin_rate_rows && !pinned_rate_rows) {
+      void* memory = nullptr;
+      checked(hipHostMalloc(&memory, 8 * views.capacity * sizeof(RateChunkSample), hipHostMallocDefault),
+              "allocate pinned native rate probe rows");
+      pinned_rate_rows.reset(memory);
+    }
+    const auto download_rate_rows = [&](RateChunkSample* destination, std::size_t count,
+                                        const char* read_label, const char* wait_label) {
+      const auto bytes = count * sizeof(RateChunkSample);
+      auto* pinned = budget_only && pin_rate_rows ? pinned_rate_rows.get() : nullptr;
+      checked(hipMemcpyAsync(pinned ? pinned : destination, results, bytes,
+                             hipMemcpyDeviceToHost, stream), read_label);
+      checked(hipStreamSynchronize(stream), wait_label);
+      if (pinned) {
+        std::copy_n(static_cast<const RateChunkSample*>(pinned), count, destination);
+        ++pinned_rate_downloads;
+      }
+    };
+    float last_rate_half=0.f;
+    double last_rate_price=0.;
+    const auto read = [&](float half, double local_price) {
+      last_rate_half=half;
+      last_rate_price=local_price;
+      hippfpl::detail::submit_rate_probe(views, count, half, local_price, topology, results, stream);
+      download_rate_rows(measured.data(), records, "read rate probe sums",
+                         "finish native window rate probe");
+      ++abs_rate_probes;
+    };
+    struct Estimate { long double loss, radius; std::size_t bytes; };
+    const auto estimate_rows = [&](bool shaped, const RateChunkSample* rows) -> Estimate {
+      long double sum = 0., variance = 0., correction = 0., correction_variance = 0.;
+      std::size_t bytes = 0;
+      for (std::size_t i = 0; i < inputs.size(); ++i) {
+        long double block = 0., squares = 0., delta = 0., delta_squares = 0.;
+        for (unsigned j = 0; j < 4; ++j) {
+          const auto& row = rows[4 * i + j];
+          const auto error = shaped ? row.selected_error : row.near_error;
+          const long double extra = error - row.uncompressed_grid_error;
+          delta += extra;
+          delta_squares += extra * extra;
+          for (long double scattered : row.dispersed_grid_errors) {
+            block += scattered;
+            squares += scattered * scattered;
+          }
+          bytes += shaped ? row.selected_bytes : row.near_bytes;
+        }
+        sum += block;
+        correction += delta;
+        variance += (16.L / 15.L) * std::max(0.L, squares - block * block / 16.L);
+        correction_variance += (4.L / 3.L) * std::max(0.L, delta_squares - delta * delta / 4.L);
+      }
+      // 16 groups out of 256 for nearest residual, four full chunks out of
+      // 32 for correction. No hypothesis about error enters acceptance.
+      return {(16.L * sum + 8.L * correction) / energy,
+              std::sqrt(256.L * variance + 64.L * correction_variance) / energy, bytes};
+    };
+
+    const auto estimate = [&](bool shaped) { return estimate_rows(shaped, measured.data()); };
+    const auto lower_live_quote_bytes = [&](bool shaped_labels) {
+      long double estimated=0., variance=0.;
+      for (std::size_t i=0; i<inputs.size(); ++i) {
+        long double sum=0., squares=0.;
+        for (unsigned j=0; j<4; ++j) {
+          const auto& row=measured[4*i+j];
+          const long double bytes=shaped_labels ? row.selected_bytes : row.near_bytes;
+          sum+=bytes;
+          squares+=bytes*bytes;
+        }
+        // Four stratified chunks sample 32 chunks. Keep the raw cap and
+        // count only the common outer envelope in the estimated lower side.
+        estimated+=std::min(8.L*sum,static_cast<long double>(n*sizeof(float2)));
+        variance+=(4.L/3.L)*std::max(0.L,squares-sum*sum/4.L);
+      }
+      return estimated+communication::kEnvelopePrefixSize*inputs.size()
+          -16.L*std::sqrt(variance);
+    };
+    const auto screen_live_quote = [&](RateNomination plan) {
+      if (!budget_only || !live_quote_screen_limit || !(plan.half>0.f)) return plan;
+      const bool safe=prefer_live_quote_safe && plan.safe>0.f && plan.safe<plan.half;
+      const auto half=safe ? plan.safe : plan.half;
+      const auto price=safe ? 0. : plan.price;
+      if (half!=last_rate_half || price!=last_rate_price) read(half,price);
+      plan.screened=lower_live_quote_bytes(price>0.)>live_quote_screen_limit;
+      return plan;
+    };
+
+    const auto enabled = [](const char* key) {
+      const auto* value = std::getenv(key);
+      return value && std::string_view(value) == "1";
+    };
+    static const bool shifted_grid_nomination =
+        enabled("COMPQSIM_DITHER_GRID") && enabled("COMPQSIM_DITHER_MOMENT_NOMINATION");
+    if (budget_only && shifted_grid_nomination) {
+      const auto mode = compression::unified_window::mode();
+      const bool legacy_offer = mode == compression::unified_window::Mode::off ||
+                                mode == compression::unified_window::Mode::legacy_credit;
+      const long double q_lower = abs_free_offer[1];
+      const long double legacy_cap = target * energy * q_lower;
+      const long double error_cap = mode == compression::unified_window::Mode::off
+          ? legacy_cap : std::min(legacy_cap, unified_window_budget);
+      const auto safe_cap = legacy_offer ? legacy_cap : std::max(0.L,
+          unified_window_budget + static_cast<long double>(unified_direction()) *
+              (q_lower-1.L) * energy);
+      // Ideal continuous dither. For half-step h, sum(e_i^2) has mean
+      // K*h^2/3 and variance 4*K*h^4/45. The nomination includes the
+      // one-sided 5% second-moment allowance. The packet still has to pass
+      // both actual quality checks, including the FP32 reconstruction.
+      const long double second_moment = support/3.L + std::sqrt(19.L*4.L*support/45.L);
+      float half = 0.f, safe = 0.f;
+      normalize_bound(double(std::sqrt(safe_cap/support)), safe);
+      if (!(error_cap > 0.L) ||
+          !normalize_bound(double(std::sqrt(error_cap/second_moment)), half)) return {};
+      ++budget_counters.shifted_moments;
+      // A structure challenger can still be screened at the nominated
+      // pitch, using the ordinary rate estimate as a heuristic only.
+      return screen_live_quote({half, 0., safe});
+    }
+    static const bool simple_grid = enabled("COMPQSIM_PFPL_BUDGET_SIMPLE_GRID");
+    static const bool nearest_only = enabled("COMPQSIM_PFPL_BUDGET_SIMPLE_NEAREST");
+    // Rate comparisons that are already sampling for a Real or template
+    // packet retain their existing screened budget quote in this experiment.
+    const bool single_probe = budget_only && !live_quote_screen_limit && (simple_grid || nearest_only);
+    static const bool device_grid = enabled("COMPQSIM_PFPL_BUDGET_DEVICE_GRID");
+    if (device_grid && budget_only && !fit_power && !single_probe && !live_quote_screen_limit &&
+        scratch.bytes >= hippfpl::detail::budget_grid_scratch_bytes(count)) {
+      float safe = 0.f;
+      normalize_bound(double(std::sqrt((compression::unified_window::mode()==compression::unified_window::Mode::off ||
+              compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit)
+                  ? density * abs_free_offer[1] :
+              std::max(0.L, (unified_window_budget+static_cast<long double>(unified_direction())*
+                  (abs_free_offer[1]-1.)*energy)/support))), safe);
+      hippfpl::detail::BudgetGridDecision decision{};
+      hippfpl::detail::submit_budget_grid(views, count, seed, price, double(energy), target,
+                                          scratch.data, &decision, stream);
+      checked(hipStreamSynchronize(stream), "finish device budget pitch decisions");
+      abs_rate_probes += decision.probes;
+      ++device_grid_windows;
+      device_grid_paired += decision.paired;
+      device_grid_corrected += decision.corrected;
+      return {decision.half, decision.price, safe};
+    }
+    read(seed, single_probe && nearest_only ? 0. : price);
+    const auto near = estimate(false), shaped = estimate(true);
+    if (budget_only && early_live_quote_mode && live_quote_screen_limit && !fit_power &&
+        near.loss+2.L*near.radius>=target && shaped.loss+2.L*shaped.radius>=target) {
+      // Both models propose the same grid or a finer grid. Use a byte
+      // margin of one full bit of coding variation per active scalar.
+      // Rate is a forecast here. The Real preview has already passed quality.
+      const long double headroom=support/8.L;
+      const long double lowest=std::min(lower_live_quote_bytes(false),lower_live_quote_bytes(true));
+      early_live_quote_candidate=lowest>live_quote_screen_limit+headroom;
+      if (early_live_quote_candidate && early_live_quote_mode==1) return {seed,price,0.f,true};
+    }
+    float safe = 0.f;
+    if (budget_only)
+      normalize_bound(double(std::sqrt((compression::unified_window::mode()==compression::unified_window::Mode::off ||
+              compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit)
+                  ? density * abs_free_offer[1] :
+              std::max(0.L, (unified_window_budget+static_cast<long double>(unified_direction())*
+                  (abs_free_offer[1]-1.)*energy)/support))), safe);
+    const auto nearest_plan = [&]() -> RateNomination {
+      if (!budget_only) return {};
+      float candidate = 0.f;
+      const auto upper = near.loss + 2.L * near.radius;
+      if (!(upper > 0.) ||
+          !normalize_bound(double(seed * std::sqrt(target / upper)), candidate)) candidate = seed;
+      return screen_live_quote({candidate, 0., safe});
+    };
+    const auto simple_nearest_plan = [&]() -> RateNomination {
+      ++budget_counters.simple_nearest;
+      const auto upper = near.loss + 2.L * near.radius;
+      float candidate = seed;
+      if (!std::isfinite(upper)) {
+        candidate = safe;
+      } else if (upper > target) {
+        if (!normalize_bound(double(seed * std::sqrt(target / upper)), candidate)) candidate = safe;
+        // An available worst-cell grid bounds direction without assuming
+        // the sampled error follows the local quadratic response.
+        candidate = std::max(candidate, safe);
+      }
+      budget_counters.simple_tightened += candidate > 0.f && candidate < seed;
+      return {candidate, 0., safe};
+    };
+    if (single_probe && nearest_only) return simple_nearest_plan();
+    if (shaped.bytes >= near.bytes)
+      return single_probe ? simple_nearest_plan() : nearest_plan();
+    // Only spend another quote on benefits larger than the observed
+    // within-block variation of the paired byte difference.
+    long double delta_variance = 0.;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      long double sum = 0., squares = 0.;
+      for (unsigned j = 0; j < 4; ++j) {
+        const auto& row = measured[4 * i + j];
+        const long double delta = row.near_bytes - row.selected_bytes;
+        sum += delta;
+        squares += delta * delta;
+      }
+      delta_variance += (4.L / 3.L) * std::max(0.L, squares - sum * sum / 4.L);
+    }
+    if (near.bytes - shaped.bytes <= 2.L * std::sqrt(delta_variance))
+      return single_probe ? simple_nearest_plan() : nearest_plan();
+    if (single_probe) {
+      // Keep a shape packet at the measured pitch only when the sampled
+      // byte advantage and angle allowance both have a margin. The actual
+      // packet still passes the same direction and norm certificates.
+      if (!(shaped.loss + 2.L * shaped.radius <= target)) return simple_nearest_plan();
+      ++budget_counters.simple_shaped;
+      return {seed, price, safe};
+    }
+    const auto fit = [&](Estimate prior, float anchor, float& result) {
+      const auto predicted = prior.loss + 2.L * prior.radius;
+      return predicted > 0. && normalize_bound(double(anchor * std::sqrt(target / predicted)), result);
+    };
+    float near_half = 0.f, shaped_half = 0.f;
+    if (!fit(near, seed, near_half) || !fit(shaped, seed, shaped_half)) return nearest_plan();
+
+    static const bool batch_refits = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_FAST_SCAN");
+      return value && std::string_view(value) == "1";
+    }();
+    Estimate near_refit{}, selected{};
+    if (budget_only && batch_refits && scratch.bytes >= offset + 2 * records * sizeof(RateChunkSample)) {
+      // The candidates are independent once their half steps are known. The
+      // stream orders both topology writes before their respective probes.
+      hippfpl::detail::submit_rate_probe(views, count, near_half, 0., topology, results, stream);
+      hippfpl::detail::submit_rate_probe(views, count, shaped_half, price, topology, results + records, stream);
+      std::array<RateChunkSample, 8 * Width> refits{};
+      download_rate_rows(refits.data(), 2 * records, "read paired rate probe sums",
+                         "finish paired native window rate probes");
+      near_refit = estimate_rows(false, refits.data());
+      std::copy_n(refits.data() + records, records, measured.data());
+      selected = estimate(true);
+      last_rate_half = shaped_half;
+      last_rate_price = price;
+      abs_rate_probes += 2;
+      ++abs_rate_batched_refits;
+    } else {
+      read(near_half, 0.);
+      near_refit = estimate(false);
+      read(shaped_half, price);
+      selected = estimate(true);
+    }
+    if (selected.bytes >= near_refit.bytes) return nearest_plan();
+    const auto final_upper = selected.loss + 2.L * selected.radius;
+    const auto seed_upper = shaped.loss + 2.L * shaped.radius;
+    double power = .5;
+    bool use_power = false;
+    if (fit_power && shaped_half != seed && final_upper > 0. && seed_upper > 0. &&
+        std::abs(selected.loss - shaped.loss) > 2.L * std::hypot(selected.radius, shaped.radius)) {
+      const auto width = std::log(static_cast<long double>(shaped_half) / seed);
+      const auto response = std::log(final_upper / seed_upper);
+      const auto beta = response / width;
+      if (std::isfinite(beta) && beta > 0.) {
+        const auto offset = std::log(target / final_upper) / beta;
+        if (std::abs(offset) <= std::abs(width)) {
+          power = 1. / beta;
+          use_power = true;
+        }
+      }
+    }
+    if (use_power && selected.loss + selected.radius <= target && final_upper < target) {
+      float proposed = 0.f;
+      if (normalize_bound(double(shaped_half * std::pow(target / final_upper, power)), proposed) &&
+          proposed > shaped_half) {
+        ++abs_rate_power_refits;
+        const auto prior_samples = measured;
+        read(proposed, price);
+        const auto adjusted = estimate(true);
+        if (adjusted.loss + adjusted.radius <= target && adjusted.bytes < selected.bytes) {
+          shaped_half = proposed;
+          ++abs_rate_power_kept;
+        } else measured = prior_samples;
+      }
+    } else if (selected.loss + selected.radius > target) {
+      float corrected = 0.f;
+      if (use_power) {
+        ++abs_rate_power_refits;
+        if (!normalize_bound(double(shaped_half * std::pow(target / final_upper, power)), corrected)) return {};
+      } else if (!fit(selected, shaped_half, corrected)) return {};
+      if (corrected >= shaped_half) return nearest_plan();
+      // Keep rate selection causal and measurable at the actual proposed grid.
+      read(corrected, price);
+      const auto adjusted = estimate(true);
+      if (adjusted.bytes >= near_refit.bytes) return nearest_plan();
+      if (use_power && adjusted.loss + adjusted.radius <= target) ++abs_rate_power_kept;
+      shaped_half = corrected;
+    }
+    static const bool compare_legacy = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_ABS_RATE_LEGACY_QUOTE");
+      return value && std::string_view(value) == "1";
+    }();
+    float legacy_half = 0.f;
+    if (!budget_only && compare_legacy && normalize_bound(legacy_bound, legacy_half)) {
+      std::array<unsigned, 4 * Width> nominated{};
+      for (std::size_t i = 0; i < records; ++i) nominated[i] = measured[i].selected_bytes;
+      read(legacy_half, 0.);
+      long double improvement = 0., variation = 0.;
+      for (std::size_t i = 0; i < inputs.size(); ++i) {
+        long double sum = 0., squares = 0.;
+        for (unsigned j = 0; j < 4; ++j) {
+          const auto index = 4 * i + j;
+          const long double saved = static_cast<long double>(measured[index].near_bytes) - nominated[index];
+          sum += saved;
+          squares += saved * saved;
+        }
+        improvement += sum;
+        variation += (4.L / 3.L) * std::max(0.L, squares - sum * sum / 4.L);
+      }
+      ++abs_rate_legacy_compared;
+      if (improvement <= 2.L * std::sqrt(variation)) {
+        ++abs_rate_legacy_skipped;
+        return {};
+      }
+    }
+    return screen_live_quote({shaped_half, price, safe});
+  }
+
+  template<std::size_t Width>
+  float nominate_common_pitch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
+    EncodeScanViews<Width> views{};
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      if (!inputs[i].aos) return 0.f;
+      views.inputs[i] = inputs[i];
+    }
+    std::array<Reduction, Width> sketch{};
+    const auto read = [&](float half_pitch) {
+      hipLaunchKernelGGL((abs_free_sketch<Width>), dim3(unsigned(inputs.size())), dim3(kThreads),
+                         0, stream, views, n, half_pitch, static_cast<Reduction*>(scratch.data));
+      checked(hipGetLastError(), "launch absolute-free pitch sketch");
+      checked(hipMemcpyAsync(sketch.data(), scratch.data, inputs.size() * sizeof(Reduction),
+                             hipMemcpyDeviceToHost, stream), "read absolute-free pitch sketch");
+      checked(hipStreamSynchronize(stream), "finish absolute-free pitch sketch");
+    };
+    read(0.f);
+    long double energy = 0., active = 0.;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      if (sketch[i].flags[0]) return 0.f;
+      energy += sketch[i].value[0];
+      active += sketch[i].value[1];
+    }
+    if (!(energy > 0. && active > 0.)) return 0.f;
+    const double guess = std::sqrt(3.L * abs_free_offer[0] * energy / active);
+    float anchor = 0.f;
+    if (!normalize_bound(guess, anchor)) return 0.f;
+    read(anchor);
+    long double error = 0.;
+    for (std::size_t i = 0; i < inputs.size(); ++i) error += sketch[i].value[2];
+    const long double expected = active * anchor * anchor / 3.L;
+    const long double coefficient = error / expected;
+    long double variance = 0.;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      const auto departure = sketch[i].value[2] / expected
+          - coefficient * sketch[i].value[1] / active;
+      variance += departure * departure;
+    }
+    const auto size = static_cast<long double>(inputs.size());
+    const auto upper = coefficient + 1.64L * std::sqrt(variance * size / std::max(1.L, size - 1.L));
+    float proposal = anchor;
+    if (upper > 0.) {
+      const auto modeled = double(guess / std::sqrt(upper));
+      if (!normalize_bound(modeled, proposal)) return 0.f;
+    }
+    return proposal;
+  }
+
+
+  float repair_abs_free_norm(float half) {
+    if (n != (1u << 16)) return 0.f;
+    long double total_n = 0., fixed_q = 0., packed_q = 0.;
+    for (std::size_t i = 0; i < prepared_count; ++i) {
+      const auto& block = prepared[i];
+      const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
+      const auto index = block.packet_index[0];
+      const auto input = block.scan.value[0];
+      total_n += input;
+      if (index < 0 || slot.lengths[index] + compression::kInterleavedParamsBytes >= n * sizeof(float2)) {
+        fixed_q += input;
+        continue;
+      }
+      if (!block.quality_ready || block.plane_checks[0].invalid_header) return 0.f;
+      const auto m = unpack_quality(block.quality, nullptr).moments;
+      if (m.nonfinite) return 0.f;
+      packed_q += m.o;
+    }
+    // Nominate a scale towards Q/N=1 using the whole native packet as
+    // an approximation. Its literal subset stays fixed on device. Exact
+    // FP32 joint acceptance handles any resulting nomination error.
+    if (!(packed_q > 0. && total_n > fixed_q)) return 0.f;
+    const auto g = std::sqrt((total_n-fixed_q) / packed_q);
+    float improved = 0.f;
+    if (!normalize_bound(double(half * g), improved) || improved == half) return 0.f;
+    if (shadow_selection_enabled()) shadow_measure_repair(half,improved,packed_q);
+
+    auto* flag = static_cast<unsigned*>(batch_slots[0]->inputs.data);
+    checked(hipMemsetAsync(flag, 0, sizeof(unsigned), stream), "clear fixed-label repair validation");
+    static const bool batch_repair=[] {
+      const auto* flag=std::getenv("COMPQSIM_PFPL_BATCH_NORM_REPAIR");
+      return flag && std::string_view(flag)=="1";
+    }();
+    const bool use_batch=batch_repair && prepared_count<=PlanarCodec::kPfplBatchBlocks;
+    NormRepairLaunch batch{};
+    unsigned batch_count=0;
+    for (std::size_t i = 0; i < prepared_count; ++i) {
+      auto& block = prepared[i];
+      const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
+      const auto index = block.packet_index[0];
+      if (index < 0 || slot.lengths[index] + compression::kInterleavedParamsBytes >= n * sizeof(float2)) continue;
+      if (use_batch) {
+        batch.packets[batch_count++]={slot.literal_flags(index),slot.decoded_plane(index),slot.packet(index)};
+      } else {
+        hipLaunchKernelGGL(rescale_abs_free_integer_packet, dim3(unsigned(n * sizeof(float2) / 16384)), dim3(256),
+                          0, stream, slot.literal_flags(index),
+                          slot.decoded_plane(index), slot.packet(index), half, improved, flag);
+      }
+      block.bound = improved;
+    }
+    if (batch_count) {
+      static const bool fast_label=[] {
+        const auto* flag=std::getenv("COMPQSIM_PFPL_NORM_FAST_LABEL");
+        return flag && std::string_view(flag)=="1";
+      }();
+      const auto grid=dim3(unsigned(n*sizeof(float2)/16384),batch_count);
+      if (fast_label) {
+        hipLaunchKernelGGL((rescale_abs_free_integer_batch<true>),grid,dim3(256),0,stream,
+                           batch,half,improved,flag,.5f/half);
+        ++fast_label_repairs;
+      } else {
+        hipLaunchKernelGGL((rescale_abs_free_integer_batch<false>),grid,dim3(256),0,stream,
+                           batch,half,improved,flag,0.f);
+      }
+      ++batch_norm_repairs;
+      batch_norm_avoided+=batch_count-1;
+    }
+    checked(hipGetLastError(), "launch fixed-label norm repair");
+    unsigned unsuitable = 0;
+    checked(hipMemcpyAsync(&unsuitable, flag, sizeof(unsigned), hipMemcpyDeviceToHost, stream),
+            "read fixed-label norm repair validation");
+    checked(hipStreamSynchronize(stream), "finish fixed-label norm repair validation");
+    if (unsuitable) return 0.f;
+    with_batch_width(prepared_count, [&](auto shape) {
+      measure_prepared_quality<decltype(shape)::value>(double(improved));
+    });
+    return improved;
+  }
+
+  bool certify_abs_free_window(std::size_t& reason) {
+    shadow_current_e=shadow_unknown;
+    shadow_quality_n=shadow_quality_q=shadow_quality_e=std::numeric_limits<long double>::quiet_NaN();
+    long double n_total = 0., q_total = 0., error = 0.;
+    bool coded = false;
+    for (std::size_t i = 0; i < prepared_count; ++i) {
+      auto& block = prepared[i];
+      const auto input_energy = block.scan.value[0];
+      if (!std::isfinite(input_energy) || block.scan.flags[0] || block.scan.flags[1]) {
+        reason = 2;
+        return false;
+      }
+      const auto index = block.packet_index[0];
+      const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
+      n_total += input_energy;
+      if (index < 0 || slot.lengths[index] + compression::kInterleavedParamsBytes >= n * sizeof(float2)) {
+        q_total += input_energy;
+        continue;
+      }
+      if (!block.quality_ready || block.plane_checks[0].invalid_header) {
+        reason = 2;
+        return false;
+      }
+      const auto measured = unpack_quality(block.quality, nullptr).moments;
+      if (measured.nonfinite || !(measured.e >= 0. && measured.o >= 0.)) {
+        reason = 2;
+        return false;
+      }
+      coded = true;
+      q_total += measured.o;
+      error += measured.e;
+    }
+    if (shadow_selection_enabled()) {
+      shadow_current_e=shadow_upper(error);
+      shadow_quality_n=n_total;
+      shadow_quality_q=q_total;
+      shadow_quality_e=error;
+    }
+    if (!coded || !(n_total > 0. && q_total > 0.)) {
+      reason = 2;
+      return false;
+    }
+    abs_free_stats.max_direction_fraction = std::max(abs_free_stats.max_direction_fraction,
+        double(error / (abs_rate_window_direction * q_total)));
+    const auto norm = double(q_total / n_total);
+    abs_free_stats.min_norm = std::min(abs_free_stats.min_norm, norm);
+    abs_free_stats.max_norm = std::max(abs_free_stats.max_norm, norm);
+    const auto unified_mode=compression::unified_window::mode();
+    const bool legacy_direction_ok=error <= abs_rate_window_direction * q_total;
+    const bool unified_direction_ok=unified_allows(n_total,q_total,error);
+    const bool stage_common_gain=compression::unified_window::stage_gain_requested();
+    const bool direction_ok=stage_common_gain ? unified_direction_ok : unified_mode==compression::unified_window::Mode::off
+        ? legacy_direction_ok : unified_direction_ok &&
+          (unified_mode!=compression::unified_window::Mode::legacy_credit || legacy_direction_ok);
+    const bool norm_ok = stage_common_gain ||
+        (q_total >= abs_free_offer[1] * n_total && q_total <= abs_free_offer[2] * n_total);
+    reason = (!direction_ok ? 1u : 0u) + (!norm_ok ? 3u : 0u);
+    return direction_ok && norm_ok;
+  }
+
+
+  struct BudgetCounters {
+    std::size_t windows = 0, shaped = 0, nearest = 0, safe = 0, exact = 0, tries = 0;
+    std::size_t rejected = 0, consumed = 0, preserved = 0;
+    double nomination_ms = 0.;
+    std::size_t early_handoffs = 0, redundant_handoffs = 0;
+    std::size_t simple_nearest = 0, simple_shaped = 0, simple_tightened = 0;
+    std::size_t skipped_safe_retries = 0;
+    std::size_t shifted_moments = 0;
+
+    std::size_t shadow_retry=0,shadow_repair_checked=0,shadow_repair_changed=0,shadow_repair_accepted=0;
+    std::size_t shadow_exact_after_draw=0,shadow_selected=0,shadow_observed=0,shadow_chunks=0;
+    long double shadow_stage_raw2=0.L;
+  } budget_counters;
+
+  unsigned shadow_attempts=0,shadow_repair_checked=0,shadow_repair_changed=0;
+  double shadow_first_e=shadow_unknown,shadow_current_e=shadow_unknown;
+  std::size_t shadow_ordinal=0,shadow_native=0,shadow_observed=0,shadow_raw=0;
+  std::size_t shadow_raw_blocks=0,shadow_zeros=0;
+  long double shadow_window_raw2=0.L;
+
+  std::array<PreparedPlaneCheck, PlanarCodec::kPcodecBatchBlocks> shadow_before_repair{};
+  double shadow_old_half=shadow_unknown,shadow_new_half=shadow_unknown;
+  double shadow_repair_q=shadow_unknown,shadow_repair_norm=shadow_unknown;
+
+  void shadow_trace_proposal(float half,double price) {
+    for (std::size_t i=0;i<prepared_count;++i) {
+      const auto& block=prepared[i];
+      const auto& slot=*batch_slots[i / blocks_per_slot(batch_width)];
+      const int packet=block.packet_index[0];
+      const auto& check=block.plane_checks[0];
+      const bool prepared_packet=packet>=0;
+      const bool measured=prepared_packet && block.quality_ready && !check.invalid_header;
+      const bool native=measured && slot.lengths[packet]+compression::kInterleavedParamsBytes<n*sizeof(float2);
+      const auto m=measured ? unpack_quality(block.quality,nullptr).moments : compression::QualityMoments{};
+      std::fprintf(stderr,"PROOF_DRAW stage=%zu trial=%u block=%llu ordinal=%zu try=%u slots=%zu "
+          "half=%.17g slot_half=%.17g price=%.17g worker=%zu packet_index=%d observed=%d measured=%d native=%d "
+          "n=%.17g q=%.17g e=%.17g bad=%llu raw_chunks=%u raw_diff_upper=%.17g\n",
+          final_proof_stage,final_proof_attempt,static_cast<unsigned long long>(final_proof_id(block.input.aos)),
+          shadow_ordinal,shadow_attempts,std::size_t(2*n),double(half),double(block.bound),price,
+          i/blocks_per_slot(batch_width),packet,
+          int(check.shadow_observed),int(measured),int(native),block.scan.value[0],m.o,m.e,
+          static_cast<unsigned long long>(m.nonfinite),check.shadow_chunks,check.shadow_raw2);
+    }
+  }
+
+  bool shadow_first_repair_accepted=false;
+  void shadow_measure_repair(float old_half, float new_half, long double packed_q) {
+    shadow_old_half=old_half;
+    shadow_new_half=new_half;
+    shadow_repair_q=shadow_upper(packed_q);
+    shadow_repair_norm=shadow_unknown;
+    if (shadow_attempts==1) {
+      for (std::size_t i=0;i<prepared_count;++i)
+        shadow_before_repair[i]=prepared[i].plane_checks[0];
+    }
+    if (!std::isnormal(old_half) || !std::isnormal(new_half) ||
+        old_half<=0.f || new_half<=0.f || !std::isfinite(2.f*old_half) ||
+        !std::isfinite(2.f*new_half) || !std::isfinite(shadow_repair_q) || shadow_repair_q<0.)
+      return;
+    // Same integer and dither offset on each changed coordinate; literals and
+    // original raw chunks stay fixed. Bound FP32 rounding and underflow in both
+    // reconstructions. Sum positive terms outward, including numeric Q readback.
+    const auto up=[](long double v) {
+      return std::nextafter(v,std::numeric_limits<long double>::infinity());
+    };
+    constexpr long double r=0x1p-23L,eps=0x1p-126L;
+    const long double h=old_half,hp=new_half;
+    const long double ratio=up(hp/h),drift=up(std::abs(hp-h)/h);
+    const long double allowance=up(eps*up(std::sqrt(2.L*n*prepared_count)));
+    const long double xnorm=up(up(up(std::sqrt((long double)shadow_repair_q))+allowance)/(1.L-r));
+    const long double coefficient=up(drift+up(r*up(1.L+ratio)));
+    shadow_repair_norm=shadow_upper(up(up(coefficient*xnorm)+up(2.L*allowance)));
+  }
+  long double shadow_quality_n=0.L,shadow_quality_q=0.L,shadow_quality_e=0.L;
+  void shadow_prepared(bool exact) {
+    if (!shadow_selection_enabled()) return;
+    shadow_prepared_e=exact ? 0. : shadow_current_e;
+    std::fprintf(stderr,"SHADOW_PREPARED ordinal=%zu attempts=%u repair_checked=%u repair_changed=%u "
+        "first_e_upper=%.17g final_e_upper=%.17g exact=%d\n",shadow_ordinal,shadow_attempts,
+        shadow_repair_checked,shadow_repair_changed,shadow_first_e,shadow_prepared_e,int(exact));
+  }
+
+
+  struct BudgetHandoff {
+    void (*callback)(void*);
+    void* user;
+    BudgetCounters& counters;
+
+    static void after_first_submit(void* opaque) {
+      auto& handoff = *static_cast<BudgetHandoff*>(opaque);
+      const auto callback = handoff.callback;
+      if (!callback) {
+        ++handoff.counters.redundant_handoffs;
+        return;
+      }
+      handoff.callback = nullptr;
+      ++handoff.counters.early_handoffs;
+      callback(handoff.user);
+    }
+  };
+
+  std::array<long double, 3> budget_actual{};
+  bool check_budget_output = false;
+  struct LatePackStats {
+    std::size_t attempts = 0, rejected_attempts = 0, emitted_windows = 0, emitted_slots = 0;
+    double quote_ms = 0., submit_ms = 0.;
+  } late_pack;
+
+  static bool late_pack_enabled() {
+    static const bool enabled = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_LATE_PACK");
+      return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+  }
+
+  void materialize_late_pack() {
+    if (!late_pack_enabled()) return;
+    const auto started = Clock::now();
+    std::size_t emitted = 0;
+    // All worker quotes are finished. Persist follows on this consumer stream,
+    // and the existing next-window source fence orders reuse of slot scratch.
+    for (auto& slot : batch_slots)
+      if (slot->count && slot->codec.materialize_compression(slot->packets.data, stream)) ++emitted;
+    if (emitted) {
+      ++late_pack.emitted_windows;
+      late_pack.emitted_slots += emitted;
+      late_pack.submit_ms += elapsed_ms(started);
+    }
+  }
+  std::size_t budget_density_reused = 0;
+
+  std::size_t prepare_budget_batch(const std::vector<ConstComplexView>& inputs,
+                                   void (*after_submit)(void*), void* user, bool prefer_safe) {
+    if (inputs.empty()) return 0;
+    if (current_prepared || next_prepared != prepared_count)
+      throw std::logic_error("compqsim: unfinished budget-only window");
+    ++budget_counters.windows;
+    if (shadow_selection_enabled()) {
+      shadow_ordinal=budget_counters.windows;
+      shadow_attempts=shadow_repair_checked=shadow_repair_changed=0;
+      shadow_first_repair_accepted=false;
+      shadow_native=shadow_observed=shadow_raw=shadow_raw_blocks=shadow_zeros=0;
+      shadow_window_raw2=0.L;
+      shadow_prepared_e=shadow_first_e=shadow_current_e=shadow_unknown;
+    }
+    check_budget_output = false;
+    budget_actual = {};
+    static const bool fast_pipeline = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_FAST_PIPELINE");
+      return value && std::string_view(value) == "1";
+    }();
+    // The callback runs synchronously at submit, restores this bank and
+    // launches only independent gates in the other bank. It does not consume
+    // the current packet, which may still be rejected by the certificate.
+    BudgetHandoff handoff{after_submit, user, budget_counters};
+    const auto early_submit = fast_pipeline && after_submit ? &BudgetHandoff::after_first_submit : nullptr;
+    void* submit_user = early_submit ? static_cast<void*>(&handoff) : user;
+    const auto exact = [&] {
+      ++budget_counters.exact;
+      if (shadow_selection_enabled() && shadow_attempts) ++budget_counters.shadow_exact_after_draw;
+      shadow_prepared(true);
+      next_prepared = prepared_count;
+      // The existing prepared path preserves canonical Zero and Raw at a
+      // disabled grid. It does not submit compression with a zero step.
+      return prepare_batch_impl(inputs, 0., early_submit ? early_submit : after_submit,
+                                submit_user, true);
+    };
+    if (!batch_width || inputs.size() > batch_width || !uses_pfpl_preview() ||
+        n != (1u << 16) || layout != PayloadLayout::kAoS ||
+        !(abs_free_offer[0] > 0. && abs_free_offer[0] < 1. &&
+          abs_free_offer[1] > 0. && abs_free_offer[1] <= 1. &&
+          abs_free_offer[2] >= 1. && std::isfinite(abs_free_offer[2])))
+      return exact();
+    prefer_live_quote_safe=prefer_safe;
+    unified_legacy_safe=0.f;
+    const auto started = Clock::now();
+    const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
+      return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_slots[0]->inputs, 0., true);
+    });
+    budget_counters.nomination_ms += elapsed_ms(started);
+    if (plan.screened) {
+      live_quote_screen_skipped=true;
+      return 0;
+    }
+    if (!(plan.half > 0.f)) return exact();
+    static const bool reuse_density = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_REUSE_DENSITY");
+      return value && std::string_view(value) == "1";
+    }();
+    std::array<Reduction, PlanarCodec::kPcodecBatchBlocks> density_scans;
+    if (reuse_density) {
+      // Both paths use the same AoS density scan. It computes no
+      // pitch-dependent range result and does not set per-block bounds.
+      for (std::size_t i = 0; i < inputs.size(); ++i) density_scans[i] = prepared[i].scan;
+    }
+    std::size_t planes = 0;
+    float last_half=0.f;
+    double last_price=0.;
+    const auto attempt = [&](float half, double price, std::size_t& counter) -> bool {
+      last_half=half;
+      last_price=price;
+      ++budget_counters.tries;
+      if (shadow_selection_enabled() && ++shadow_attempts>1) ++budget_counters.shadow_retry;
+      const bool defer_payload = late_pack_enabled();
+      const auto quote_started = defer_payload ? Clock::now() : Clock::time_point{};
+      abs_rate_price = price;
+      planes = prepare_batch_impl(inputs, half, early_submit, submit_user, true,
+                                  reuse_density ? density_scans.data() : nullptr, fused_checks_enabled());
+      budget_density_reused += reuse_density;
+      if (shadow_selection_enabled()) shadow_trace_proposal(half,price);
+      abs_rate_price = 0.;
+      if (defer_payload && planes) {
+        ++late_pack.attempts;
+        late_pack.quote_ms += elapsed_ms(quote_started);
+      }
+      std::size_t reason = 0;
+      bool valid = certify_abs_free_window(reason);
+      if (shadow_selection_enabled() && shadow_attempts==1) shadow_first_e=shadow_current_e;
+      if (!valid && reason >= 3) {
+        if (shadow_selection_enabled()) { ++shadow_repair_checked; ++budget_counters.shadow_repair_checked; }
+        const auto prior_n=shadow_quality_n,prior_q=shadow_quality_q,prior_e=shadow_quality_e;
+        if (repair_abs_free_norm(half)) {
+          if (shadow_selection_enabled()) { ++shadow_repair_changed; ++budget_counters.shadow_repair_changed; }
+          valid=certify_abs_free_window(reason);
+          if (shadow_selection_enabled() && valid) ++budget_counters.shadow_repair_accepted;
+          if (shadow_selection_enabled()) {
+            if (shadow_attempts==1 && valid) shadow_first_repair_accepted=true;
+            std::fprintf(stderr,"SHADOW_REPAIR_MOMENTS ordinal=%zu attempt=%u accepted=%d "
+                "n=%.17g q0=%.17g e0=%.17g q1=%.17g e1=%.17g same_n=%d\n",
+                shadow_ordinal,shadow_attempts,int(valid),double(prior_n),double(prior_q),
+                double(prior_e),double(shadow_quality_q),double(shadow_quality_e),
+                int(prior_n==shadow_quality_n));
+            const long double delta=shadow_repair_norm;
+            std::fprintf(stderr,"SHADOW_REPAIR_DETAIL ordinal=%zu attempt=%u accepted=%d old_half=%.17g "
+                "new_half=%.17g packed_q_upper=%.17g slots=%zu delta_l2_upper=%.17g delta2_upper=%.17g\n",
+                shadow_ordinal,shadow_attempts,int(valid),shadow_old_half,shadow_new_half,
+                shadow_repair_q,std::size_t(2*n*prepared_count),shadow_repair_norm,shadow_upper(delta*delta));
+          }
+        }
+      }
+      if (!valid) {
+        ++budget_counters.rejected;
+        late_pack.rejected_attempts += defer_payload && planes;
+        next_prepared = prepared_count;
+        return false;
+      }
+      ++counter;
+      check_budget_output = true;
+      shadow_prepared(false);
+      if (planes && after_submit && !early_submit) after_submit(user);
+      return true;
+    };
+    const auto certified_fallback = [&] {
+      if (unified_legacy_safe > 0.f && (unified_legacy_safe < last_half || last_price > 0.) &&
+          attempt(unified_legacy_safe, 0., budget_counters.safe)) return planes;
+      return exact();
+    };
+    if (prefer_safe && plan.safe > 0.f && plan.safe < plan.half) {
+      if (attempt(plan.safe, 0., budget_counters.preserved)) return planes;
+      return certified_fallback();
+    }
+    if (attempt(plan.half, plan.price, plan.price > 0. ? budget_counters.shaped : budget_counters.nearest))
+      return planes;
+    if (plan.safe > 0.f && (plan.price > 0. || plan.safe < plan.half)) {
+      static const bool exact_fallback = [] {
+        const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_SIMPLE_EXACT_FALLBACK");
+        return value && std::string_view(value) == "1";
+      }();
+      if (exact_fallback && !live_quote_screen_limit) {
+        ++budget_counters.skipped_safe_retries;
+        return exact();
+      }
+      if (attempt(plan.safe, 0., budget_counters.safe)) return planes;
+    }
+    return certified_fallback();
+  }
+
+  std::size_t prepare_batch(const std::vector<ConstComplexView>& inputs, double bound,
+                            void (*after_submit)(void*), void* user) {
+    static const bool enabled = [] {
+      const auto* value = std::getenv("COMPQSIM_PFPL_ABS_FREE_GRID");
+      return value && std::string_view(value) == "1";
+    }();
+    const bool offer_ok = abs_free_offer[0] > 0. && abs_free_offer[0] < 1. &&
+        abs_free_offer[1] > 0. && abs_free_offer[1] <= 1. &&
+        abs_free_offer[2] >= 1. && std::isfinite(abs_free_offer[2]);
+    if (enabled && offer_ok && n >= kThreads && !inputs.empty() && batch_width &&
+        inputs.size() <= batch_width && !current_prepared && next_prepared == prepared_count &&
+        n == (1u << 16) && layout == PayloadLayout::kAoS && uses_pfpl_preview() &&
+        block_abs_mode() == BlockAbsMode::uniform && direct_target == 0.) {
+      ++abs_free_stats.windows;
+      const auto start = Clock::now();
+      const auto nomination = with_batch_width(inputs.size(), [&](auto shape) {
+        return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_slots[0]->inputs, bound);
+      });
+      const auto half = nomination.half;
+      if (half > 0.f) {
+        ++abs_rate_nominated;
+        abs_rate_price = nomination.price;
+        ++abs_free_stats.tried;
+        const auto planes = prepare_batch_impl(inputs, half, nullptr, user, true);
+        abs_rate_price = 0.;
+        std::size_t reason = 0;
+        bool valid = certify_abs_free_window(reason);
+        float effective = half;
+        static const bool gain_enabled = [] {
+          const auto* value = std::getenv("COMPQSIM_PFPL_ABS_FREE_GRID_GAIN");
+          return value && std::string_view(value) == "1";
+        }();
+        if (!valid && gain_enabled && reason >= 3) {
+          ++abs_free_stats.gain_tried;
+          const auto repaired = repair_abs_free_norm(half);
+          if (repaired) {
+            effective = repaired;
+            valid = certify_abs_free_window(reason);
+            abs_free_stats.gain_kept += valid;
+          } else {
+            ++abs_free_stats.gain_ineligible;
+          }
+        }
+        if (valid) {
+          ++abs_free_stats.kept;
+          float stock_half = 0.f;
+          if (normalize_bound(bound, stock_half)) {
+            abs_rate_finer += half < stock_half;
+            abs_rate_coarser += half > stock_half;
+          }
+          abs_free_stats.min_pitch = std::min(abs_free_stats.min_pitch, 2. * effective);
+          abs_free_stats.max_pitch = std::max(abs_free_stats.max_pitch, 2. * effective);
+          abs_free_stats.ms += elapsed_ms(start);
+          if (planes && after_submit) after_submit(user);
+          return planes;
+        }
+        ++abs_free_stats.rejected[reason];
+        // All streams finished in the tentative prepare. Nothing was published.
+        next_prepared = prepared_count;
+      }
+      abs_free_stats.ms += elapsed_ms(start);
+    }
+    return prepare_batch_impl(inputs, bound, after_submit, user, false);
   }
 
   const NativeBatchSlot& prepared_slot() const {
@@ -1375,8 +2891,9 @@ struct PlanarCodec::Impl {
     if (!preview) decompress_plane(0, length, double(eb), trial_plane(0));
     const auto measured = quality(input, false, &stats.max_abs_error, preview);
     stats.validation_ms += elapsed_ms(started);
-    if (measured.moments.nonfinite || stats.max_abs_error[0] > double(eb) ||
-        stats.max_abs_error[1] > double(eb)) {
+    const bool abs_free = current_prepared && current_prepared->abs_free;
+    if (measured.moments.nonfinite || (!abs_free &&
+        (stats.max_abs_error[0] > double(eb) || stats.max_abs_error[1] > double(eb)))) {
       stats.abs_rejected = true;
       return raw(input, stats);
     }
@@ -1436,6 +2953,120 @@ bool PlanarCodec::pfpl_encode_preview_enabled() {
 
 void PlanarCodec::report_block_abs_trial() noexcept {
 #if COMPQSIM_HIPPFPL
+  auto& reload=impl_->reload_measurements;
+  if (reload.batches) {
+    std::fprintf(stderr,"PFPL_BUDGET_FAST_RELOAD batches=%zu workers=%zu blocks=%zu fast_batches=%zu "
+                        "fast_workers=%zu guard_wait_ms=%.6f finish_wait_ms=%.6f scatter_wait_ms=%.6f\n",
+                 reload.batches,reload.workers,reload.blocks,reload.fast_batches,reload.fast_workers,
+                 reload.guard_ms,reload.finish_ms,reload.scatter_ms);
+    reload={};
+  }
+  const auto& a = impl_->abs_free_stats;
+  const auto& budget = impl_->budget_counters;
+  if (budget.windows)
+    std::fprintf(stderr, "PFPL_BUDGET_ONLY windows=%zu shaped=%zu nearest=%zu safe=%zu exact=%zu "
+                         "tries=%zu rejected=%zu consumed=%zu nomination_ms=%.6f\n",
+        budget.windows, budget.shaped, budget.nearest, budget.safe, budget.exact,
+        budget.tries, budget.rejected, budget.consumed, budget.nomination_ms);
+  if (shadow_selection_enabled() && budget.windows) {
+    std::fprintf(stderr,"SHADOW_SELECTION attempts=%zu retry_attempts=%zu rejected=%zu repair_checked=%zu "
+        "repair_changed=%zu repair_accepted=%zu exact_after_draw=%zu selected_native=%zu observed_native=%zu "
+        "uncovered_native=%zu raw_chunks=%zu raw_scalars=%zu raw_delta2_upper=%.17g\n",budget.tries,
+        budget.shadow_retry,budget.rejected,budget.shadow_repair_checked,budget.shadow_repair_changed,
+        budget.shadow_repair_accepted,budget.shadow_exact_after_draw,budget.shadow_selected,budget.shadow_observed,
+        budget.shadow_selected-budget.shadow_observed,budget.shadow_chunks,budget.shadow_chunks*4096,
+        shadow_upper(budget.shadow_stage_raw2));
+  }
+  if (budget.preserved)
+    std::fprintf(stderr, "PFPL_BUDGET_PAIR_PRESERVE windows=%zu\n", budget.preserved);
+  if (budget.early_handoffs)
+    std::fprintf(stderr, "PFPL_BUDGET_PIPELINE early_handoffs=%zu redundant_handoffs=%zu\n",
+                 budget.early_handoffs, budget.redundant_handoffs);
+  if (impl_->budget_density_reused)
+    std::fprintf(stderr,"PFPL_BUDGET_DENSITY_REUSE avoided_scans=%zu\n",impl_->budget_density_reused);
+  impl_->budget_density_reused = 0;
+  if (budget.simple_nearest || budget.simple_shaped || budget.skipped_safe_retries)
+    std::fprintf(stderr, "PFPL_BUDGET_SIMPLE_GRID nearest=%zu shaped=%zu tightened=%zu skipped_safe=%zu\n",
+                 budget.simple_nearest, budget.simple_shaped, budget.simple_tightened,
+                 budget.skipped_safe_retries);
+  const auto& late = impl_->late_pack;
+  if (late.attempts)
+    std::fprintf(stderr,"PFPL_BUDGET_LATE_PACK attempts=%zu rejected_attempts=%zu emitted_windows=%zu "
+                        "emitted_slots=%zu quote_ms=%.6f emit_submit_ms=%.6f\n",
+                 late.attempts,late.rejected_attempts,late.emitted_windows,late.emitted_slots,
+                 late.quote_ms,late.submit_ms);
+  impl_->late_pack = {};
+  if (impl_->fused_check_windows)
+    std::fprintf(stderr, "PFPL_BUDGET_FUSED_CHECKS windows=%zu packets=%zu\n",
+                 impl_->fused_check_windows, impl_->fused_check_packets);
+  if (impl_->wave_quality_windows)
+    std::fprintf(stderr, "PFPL_BUDGET_WAVE_QUALITY windows=%zu packets=%zu\n",
+                 impl_->wave_quality_windows, impl_->wave_quality_packets);
+  impl_->wave_quality_windows = impl_->wave_quality_packets = 0;
+  if (impl_->batch_norm_repairs)
+    std::fprintf(stderr,"PFPL_BATCH_NORM_REPAIR windows=%zu avoided_launches=%zu\n",
+                 impl_->batch_norm_repairs,impl_->batch_norm_avoided);
+  if (impl_->fast_label_repairs)
+    std::fprintf(stderr,"PFPL_NORM_FAST_LABEL windows=%zu\n",impl_->fast_label_repairs);
+  impl_->fast_label_repairs=0;
+  impl_->batch_norm_repairs=impl_->batch_norm_avoided=0;
+  if (impl_->worker_quality_slots)
+    std::fprintf(stderr, "PFPL_WORKER_QUALITY two_slot_windows=%zu slots=%zu packets=%zu\n",
+                 impl_->worker_quality_windows, impl_->worker_quality_slots, impl_->worker_quality_packets);
+  impl_->worker_quality_windows = impl_->worker_quality_slots = impl_->worker_quality_packets = 0;
+  impl_->fused_check_windows = impl_->fused_check_packets = 0;
+  const auto& direct_input = impl_->direct_input_stats;
+  if (direct_input.inspected_slots)
+    std::fprintf(stderr,"PFPL_DIRECT_INPUT inspected_slots=%zu contiguous_slots=%zu direct_slots=%zu "
+                        "direct_packets=%zu avoided_d2d_bytes=%llu\n",
+                 direct_input.inspected_slots, direct_input.contiguous_slots, direct_input.direct_slots,
+                 direct_input.direct_packets, static_cast<unsigned long long>(direct_input.avoided_bytes));
+  impl_->direct_input_stats = {};
+  if (budget.shifted_moments)
+    std::fprintf(stderr,"COMPQSIM_DITHER_NOMINATION windows=%zu\n",budget.shifted_moments);
+  impl_->budget_counters = {};
+
+  if (a.windows)
+    std::fprintf(stderr, "PFPL_ABS_FREE_GRID windows=%zu tried=%zu kept=%zu rejected_direction=%zu "
+                 "rejected_shape=%zu rejected_norm=%zu rejected_both=%zu min_pitch=%.17g max_pitch=%.17g "
+                 "max_trial_direction_fraction=%.17g min_trial_norm=%.17g max_trial_norm=%.17g "
+                 "gain_tried=%zu gain_kept=%zu gain_ineligible=%zu ms=%.6f\n",
+                 a.windows, a.tried, a.kept, a.rejected[1], a.rejected[2], a.rejected[3], a.rejected[4],
+                 a.kept ? a.min_pitch : 0., a.max_pitch,
+                 a.max_direction_fraction, a.min_norm, a.max_norm, a.gain_tried, a.gain_kept, a.gain_ineligible, a.ms);
+  if (a.windows)
+    std::fprintf(stderr, "PFPL_ABS_RATE windows=%zu probes=%zu nominated=%zu legacy_compared=%zu legacy_skipped=%zu\n",
+                 a.windows, impl_->abs_rate_probes, impl_->abs_rate_nominated,
+                 impl_->abs_rate_legacy_compared, impl_->abs_rate_legacy_skipped);
+  if (impl_->abs_rate_batched_refits)
+    std::fprintf(stderr,"PFPL_BUDGET_FAST_SCAN paired_refits=%zu saved_host_waits=%zu\n",
+                 impl_->abs_rate_batched_refits,impl_->abs_rate_batched_refits);
+  if (impl_->pinned_rate_downloads)
+    std::fprintf(stderr,"PFPL_BUDGET_PINNED_PROBE downloads=%zu\n",impl_->pinned_rate_downloads);
+  impl_->pinned_rate_downloads = 0;
+  if (impl_->device_grid_windows)
+    std::fprintf(stderr, "PFPL_BUDGET_DEVICE_GRID windows=%zu paired=%zu corrected=%zu saved_host_waits=%zu\n",
+                 impl_->device_grid_windows, impl_->device_grid_paired, impl_->device_grid_corrected,
+                 impl_->device_grid_paired + impl_->device_grid_corrected);
+  impl_->device_grid_windows = impl_->device_grid_paired = impl_->device_grid_corrected = 0;
+  impl_->abs_rate_batched_refits = 0;
+  impl_->abs_rate_probes = impl_->abs_rate_nominated = 0;
+  impl_->abs_rate_legacy_compared = impl_->abs_rate_legacy_skipped = 0;
+  if (a.windows)
+    std::fprintf(stderr, "PFPL_ABS_STAGE_RATE finer=%zu coarser=%zu power_refits=%zu power_kept=%zu "
+                         "min_relative_offer=%.17g max_relative_offer=%.17g\n",
+        impl_->abs_rate_finer, impl_->abs_rate_coarser,
+        impl_->abs_rate_power_refits, impl_->abs_rate_power_kept,
+        std::isfinite(impl_->abs_rate_share_min) ? impl_->abs_rate_share_min : 0.,
+        impl_->abs_rate_share_max);
+  impl_->abs_rate_finer = impl_->abs_rate_coarser = 0;
+  impl_->abs_rate_power_refits = impl_->abs_rate_power_kept = 0;
+  impl_->abs_rate_share_min = std::numeric_limits<double>::infinity();
+  impl_->abs_rate_share_max = 0.;
+  impl_->abs_free_stats = {};
+#endif
+
+#if COMPQSIM_HIPPFPL
   auto& guard = impl_->zero_guard;
   if (guard.windows) {
     std::fprintf(stderr, "PFPL_ZERO_GUARD windows=%zu collapse=%zu recovered=%zu certified=%zu "
@@ -1470,12 +3101,39 @@ void PlanarCodec::report_block_abs_trial() noexcept {
 #endif
 }
 
+void PlanarCodec::configure_unified_window_credit(long double credit, bool preserve_nomination, double direction, long double affine_direction, long double affine_slope) {
+#if COMPQSIM_HIPPFPL
+  impl_->unified_window_credit = credit;
+  impl_->unified_preserve_nomination = preserve_nomination;
+  impl_->unified_stage_direction = direction;
+  impl_->unified_affine_direction = affine_direction;
+  impl_->unified_affine_slope = affine_slope;
+#else
+  (void)credit;
+  (void)preserve_nomination;
+  (void)direction;
+  (void)affine_direction;
+  (void)affine_slope;
+#endif
+}
+
+void PlanarCodec::configure_abs_rate_stage(double energy, std::uint64_t amplitudes) {
+#if COMPQSIM_HIPPFPL
+  impl_->abs_rate_stage_energy = energy;
+  impl_->abs_rate_stage_amplitudes = amplitudes;
+#else
+  (void)energy;
+  (void)amplitudes;
+#endif
+}
+
 void PlanarCodec::configure_pfpl_zero_guard(double direction, double norm_lo, double norm_hi) {
 #if COMPQSIM_HIPPFPL
   static const bool enabled = [] {
     const auto* value = std::getenv("COMPQSIM_PFPL_ZERO_GUARD");
     return value && std::string_view(value) == "1";
   }();
+  impl_->abs_free_offer = {direction, norm_lo, norm_hi};
   impl_->zero_guard_enabled = enabled && impl_->uses_pfpl_preview();
   if (!impl_->zero_guard_enabled) return;
   impl_->zero_guard_target = 0.;
@@ -1535,6 +3193,7 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
   auto batch = batch_memory(codec, n, workspace_layout, batch_width).host_workspace_bytes;
 #if COMPQSIM_HIPPFPL
+  batch += Impl::worker_quality_host_bytes(n, workspace_layout, codec, batch_width);
   if (needs_rice_readback(n, workspace_layout, codec, batch_width))
     batch += hippfpl::BatchCodecF32::estimate(hippfpl::CodecKind::kRaw, 2 * n, 1).host_workspace_bytes;
 #endif
@@ -1542,6 +3201,17 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
+std::size_t PlanarCodec::prepare_budget_encode_batch(
+    const std::vector<ConstComplexView>& inputs, void (*after_submit)(void*), void* user, bool prefer_safe) {
+  impl_->require_device();
+#if COMPQSIM_HIPPFPL
+  return impl_->prepare_budget_batch(inputs, after_submit, user, prefer_safe);
+#else
+  (void)inputs; (void)after_submit; (void)user; (void)prefer_safe;
+  throw std::logic_error("compqsim: native compression support is disabled");
+#endif
+}
+
 std::size_t PlanarCodec::prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound,
                                             void (*after_submit)(void*), void* user) {
   impl_->require_device();
@@ -1553,11 +3223,109 @@ std::size_t PlanarCodec::prepare_encode_batch(const std::vector<ConstComplexView
 #endif
 }
 
+
+std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComplexView>& inputs,
+                                                     std::vector<std::size_t>& sizes) {
+#if COMPQSIM_HIPPFPL
+  auto& p=*impl_;
+  if (inputs.empty() || inputs.size()!=p.prepared_count || p.current_prepared || p.next_prepared ||
+      p.layout!=PayloadLayout::kAoS || !p.uses_pfpl_preview() || !p.batch_width)
+    throw std::logic_error("compqsim: invalid prepared PFPL byte quote");
+  if (!p.prepared[0].has_scan) {
+    // The exact terminal path exits before its scan. Obtain actual Zero
+    // flags without generating a new packet or interpreting empty flags.
+    with_batch_width(inputs.size(), [&](auto shape) {
+      p.scan_encode_batch<decltype(shape)::value>(inputs,1.f,p.batch_slots[0]->inputs,
+                                                  true,false,false,false);
+    });
+  }
+  sizes.resize(inputs.size());
+  std::size_t sum=0;
+  using communication::kEnvelopePrefixSize;
+  const auto raw=p.n*sizeof(float2);
+  for (std::size_t i=0; i<inputs.size(); ++i) {
+    const auto& block=p.prepared[i];
+    if (!block.has_scan) throw std::logic_error("compqsim: missing PFPL byte quote scan");
+    std::size_t payload=0;
+    if (block.scan.flags[2] || block.scan.flags[3]) {
+      payload=raw;
+      float eb=0.f;
+      const int index=block.packet_index[0];
+      if (index>=0 && !block.scan.flags[0] && !block.scan.flags[1] && !block.scan.value[7] &&
+          !block.direct_force_raw && !block.plane_checks[0].invalid_header &&
+          normalize_bound(block.bound,eb) && geometry_supported(p.codec,p.native_values)) {
+        const auto& slot=*p.batch_slots[i/blocks_per_slot(p.batch_width)];
+        const auto length=slot.lengths[index]+compression::kInterleavedParamsBytes;
+        if (length<raw) {
+          if (!block.quality_ready || !block.abs_free)
+            throw std::logic_error("compqsim: PFPL byte quote requires certified preview");
+          if (!p.unpack_quality(block.quality,nullptr).moments.nonfinite) payload=length;
+        }
+      }
+    }
+    sizes[i]=payload+kEnvelopePrefixSize;
+    sum+=sizes[i];
+  }
+  return sum;
+#else
+  (void)inputs; (void)sizes;
+  throw std::logic_error("compqsim: native compression support is disabled");
+#endif
+}
+
+void PlanarCodec::configure_live_quote_screen(std::size_t real_bytes, bool allow_early) {
+#if COMPQSIM_HIPPFPL
+  static const auto early_mode=[] {
+    const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_FAST_LIVE_GATE");
+    if (value && std::string_view(value)=="1") return 1u;
+    if (value && std::string_view(value)=="audit") return 2u;
+    return 0u;
+  }();
+  impl_->live_quote_screen_limit=real_bytes;
+  impl_->live_quote_screen_skipped=false;
+  impl_->early_live_quote_mode=real_bytes && allow_early ? early_mode : 0u;
+  impl_->early_live_quote_candidate=false;
+#else
+  (void)real_bytes;
+  (void)allow_early;
+#endif
+}
+
+bool PlanarCodec::live_quote_early_candidate() const {
+#if COMPQSIM_HIPPFPL
+  return impl_->early_live_quote_candidate;
+#else
+  return false;
+#endif
+}
+
+bool PlanarCodec::live_quote_screen_skipped() const {
+#if COMPQSIM_HIPPFPL
+  return impl_->live_quote_screen_skipped;
+#else
+  return false;
+#endif
+}
+
+void PlanarCodec::discard_budget_packet() {
+#if COMPQSIM_HIPPFPL
+  auto& p=*impl_;
+  if (p.current_prepared || p.next_prepared)
+    throw std::logic_error("compqsim: cannot discard a partially consumed PFPL quote");
+  p.next_prepared=p.prepared_count;
+  p.check_budget_output=false;
+  p.budget_actual={};
+#endif
+}
+
 PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index) {
   auto& p = *impl_;
   if (p.current_prepared || index != p.next_prepared || index >= p.prepared_count)
     throw std::logic_error("compqsim: invalid prepared block order");
   auto& block = p.prepared[index];
+#if COMPQSIM_HIPPFPL
+  if (index == 0 && p.check_budget_output) p.materialize_late_pack();
+#endif
   ++p.next_prepared;
   p.current_prepared = &block;
   struct ResetPrepared {
@@ -1566,6 +3334,70 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index) {
   } reset{p.current_prepared};
   auto result = encode(block.input, block.bound);
 #if COMPQSIM_HIPPFPL
+
+
+  if (shadow_selection_enabled() && final_proof_use_stock) {
+    final_proof_use_stock=false;
+    const auto& y=result.quality.moments;
+    std::fprintf(stderr,"PROOF_STOCK stage=%zu trial=%u block=%llu ordinal=%zu try=%u repaired=%d "
+        "half=%.17g kind=%s n=%.17g q=%.17g e=%.17g\n",final_proof_stage,final_proof_attempt,
+        static_cast<unsigned long long>(final_proof_id(block.input.aos)),p.shadow_ordinal,p.shadow_attempts,
+        int(p.shadow_attempts==1 && p.shadow_first_repair_accepted),double(block.bound),
+        result.meta.codec.c_str(),y.n,y.o,y.e);
+  }
+  if (shadow_selection_enabled() && p.shadow_ordinal) {
+    if (result.meta.codec==compression::kCodecPFPLRaw) {
+      ++p.shadow_native;
+      const bool repaired=p.shadow_attempts==1 && p.shadow_first_repair_accepted;
+      const auto& check=repaired ? p.shadow_before_repair[index] : block.plane_checks[0];
+      const double original_half=repaired ? p.shadow_old_half : double(block.bound);
+      const auto* params=std::get_if<compression::InterleavedParams>(&result.meta.params);
+      if (p.shadow_attempts==1 && params && check.shadow_observed && check.shadow_half==original_half) {
+        ++p.shadow_observed;
+        p.shadow_raw+=check.shadow_chunks;
+        if (check.shadow_raw2!=0.)
+          p.shadow_window_raw2=std::nextafter(p.shadow_window_raw2+check.shadow_raw2,
+                                               std::numeric_limits<long double>::infinity());
+      }
+    } else if (result.meta.codec==compression::kCodecZero) ++p.shadow_zeros;
+    else if (result.meta.codec==compression::kCodecRaw) ++p.shadow_raw_blocks;
+    if (p.next_prepared==p.prepared_count) {
+      auto& c=p.budget_counters;
+      c.shadow_selected+=p.shadow_native;
+      c.shadow_observed+=p.shadow_observed;
+      c.shadow_chunks+=p.shadow_raw;
+      if (p.shadow_window_raw2!=0.L)
+        c.shadow_stage_raw2=std::nextafter(c.shadow_stage_raw2+p.shadow_window_raw2,
+                                           std::numeric_limits<long double>::infinity());
+      std::fprintf(stderr,"SHADOW_SELECTED ordinal=%zu blocks=%zu selected_native=%zu observed_native=%zu "
+          "uncovered_native=%zu raw_chunks=%zu raw_scalars=%zu raw_delta2_upper=%.17g "
+          "raw_blocks=%zu zero_blocks=%zu\n",p.shadow_ordinal,p.prepared_count,p.shadow_native,
+          p.shadow_observed,p.shadow_native-p.shadow_observed,p.shadow_raw,p.shadow_raw*4096,
+          shadow_upper(p.shadow_window_raw2),p.shadow_raw_blocks,p.shadow_zeros);
+    }
+  }
+
+  if (p.check_budget_output) {
+    const auto& moments = result.quality.moments;
+    auto& actual = p.budget_actual;
+    actual[0] += moments.n;
+    actual[1] += moments.o;
+    actual[2] += moments.e;
+    if (p.next_prepared == p.prepared_count) {
+      constexpr long double roundoff = 2.e-10L;
+      if (!(actual[0] > 0. && actual[1] > 0.) ||
+          !(compression::unified_window::mode()==compression::unified_window::Mode::off
+              ? actual[2] <= p.abs_rate_window_direction * actual[1] * (1. + roundoff)
+              : p.unified_allows(actual[0],actual[1],actual[2])) ||
+          (!compression::unified_window::stage_gain_requested() &&
+           !(actual[1] >= p.abs_free_offer[1] * actual[0] * (1. - roundoff) &&
+             actual[1] <= p.abs_free_offer[2] * actual[0] * (1. + roundoff))))
+        throw std::logic_error("compqsim: budget-only writeback disagrees with certified preview");
+      ++p.budget_counters.consumed;
+      p.check_budget_output = false;
+    }
+  }
+
   if (block.direct_residual_limit >= 0.) {
     const auto& moments = result.quality.moments;
     auto& actual = p.direct_actual;
@@ -1807,6 +3639,21 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
     std::array<NativeReloadBatch<Width>, kWorkerSlots> batches{};
     std::array<std::size_t, kWorkerSlots> counts{};
     std::array<std::array<unsigned, Width>, kWorkerSlots> invalid{};
+
+    static const bool fast_reload=[] {
+      const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_FAST_RELOAD");
+      return value && std::string_view(value)=="1";
+    }();
+    static const bool profile_reload=[] {
+      const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_RELOAD_PROFILE");
+      return value && std::string_view(value)=="1";
+    }();
+    const bool b16_aos=p.codec==compression::kCodecPFPLRaw && p.n==(1u<<16) &&
+                       p.layout==PayloadLayout::kAoS && p.workspace_layout==WorkspaceLayout::kAoS;
+    const bool fast=b16_aos && fast_reload;
+    const bool profile=b16_aos && profile_reload;
+    std::array<std::array<float, Width>, kWorkerSlots> required_bounds{};
+
     Impl::DrainBatchOnError drain{p};
     const bool pfpl = p.codec != compression::kCodecPcodec;
     for (std::size_t i = 0; i < items.size(); ++i) {
@@ -1833,6 +3680,7 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
         const auto index = count++;
         batches[slot_index].planes[index] = {packet, output, length, bound};
         slot.lengths[index] = length;
+        if (fast) required_bounds[slot_index][index]=effective;
       };
       const auto* packet = static_cast<const unsigned char*>(item.device_payload);
       if (meta.layout == PayloadLayout::kAoS) {
@@ -1863,10 +3711,11 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
 
     // Enqueue the dependency on both workers without waiting on the host.
     checked(hipEventRecord(p.reload_ready.event, p.stream), "record native reload producer");
-    std::size_t streams = 0;
+    std::size_t streams = 0, active_workers = 0;
     for (std::size_t i = 0; i < kWorkerSlots; ++i) {
       if (!counts[i] || (pfpl && counts[i] == 1)) continue;
       streams += counts[i];
+      ++active_workers;
       auto& slot = *p.batch_slots[i];
       // The inactive encoder input staging doubles as the per-packet guard
       // output. The outer checks run before the native parser sees the packet.
@@ -1876,25 +3725,73 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
       hipLaunchKernelGGL((gather_native_reload<Width>), dim3(counts[i], 4), dim3(kThreads),
                          0, slot.worker.handle, batches[i],
                          static_cast<unsigned char*>(slot.packets.data),
-                         slot.requirements.packet_stride, p.native_values, !pfpl, guard);
+                         slot.requirements.packet_stride, p.native_values, !pfpl, fast ? nullptr : guard);
       checked(hipGetLastError(), "native reload gather/guard launch");
-      checked(hipMemcpyAsync(invalid[i].data(), guard, counts[i] * sizeof(unsigned),
-                             hipMemcpyDeviceToHost, slot.worker.handle),
-              "read native reload guards");
+      if (fast) {
+        slot.codec.submit_decompression_with_bounds(slot.packets.data, slot.lengths.data(),
+            static_cast<float*>(slot.decoded.data), counts[i], required_bounds[i].data());
+      } else {
+        checked(hipMemcpyAsync(invalid[i].data(), guard, counts[i] * sizeof(unsigned),
+                               hipMemcpyDeviceToHost, slot.worker.handle), "read native reload guards");
+      }
     }
-    for (std::size_t i = 0; i < kWorkerSlots; ++i) {
-      if (!counts[i] || (pfpl && counts[i] == 1)) continue;
-      auto& slot = *p.batch_slots[i];
-      checked(hipStreamSynchronize(slot.worker.handle), "finish native reload guard");
-      for (std::size_t packet = 0; packet < counts[i]; ++packet)
+
+    const auto submit_guards=[&](std::size_t i) {
+      auto& slot=*p.batch_slots[i];
+      auto* guard=static_cast<unsigned*>(slot.inputs.data);
+      hipLaunchKernelGGL((gather_native_reload<Width>), dim3(counts[i]), dim3(kThreads),
+                         0, slot.worker.handle, batches[i], nullptr, std::size_t(0),
+                         p.native_values, false, guard);
+      checked(hipGetLastError(), "native reload failure guard launch");
+      checked(hipMemcpyAsync(invalid[i].data(), guard, counts[i]*sizeof(unsigned),
+                             hipMemcpyDeviceToHost, slot.worker.handle), "read native reload failure guards");
+    };
+    const auto finish_guards=[&](std::size_t i) {
+      const auto started=profile ? Clock::now() : Clock::time_point{};
+      checked(hipStreamSynchronize(p.batch_slots[i]->worker.handle), "finish native reload guard");
+      if (profile) p.reload_measurements.guard_ms+=elapsed_ms(started);
+      for (std::size_t packet=0; packet<counts[i]; ++packet)
         if (invalid[i][packet])
           throw std::invalid_argument("compqsim: invalid native plane header or extent");
-      slot.codec.submit_decompression(slot.packets.data, slot.lengths.data(),
-          static_cast<float*>(slot.decoded.data), counts[i]);
+    };
+    if (!fast)
+      for (std::size_t i=0; i<kWorkerSlots; ++i) {
+        if (!counts[i] || (pfpl && counts[i]==1)) continue;
+        auto& slot=*p.batch_slots[i];
+        finish_guards(i);
+        slot.codec.submit_decompression(slot.packets.data, slot.lengths.data(),
+            static_cast<float*>(slot.decoded.data), counts[i]);
+      }
+
+    // The bounded native parser checks these same PFPL header fields and
+    // exact FP32 bounds before the device decoder may write its scratch.
+    // Keep the legacy error distinction by replaying only the outer guard
+    // on a failure, before any output is scattered to the workspace.
+    std::array<std::array<int, Width>, kWorkerSlots> decode_statuses{};
+    bool decode_failed=false;
+    const auto decode_wait=profile ? Clock::now() : Clock::time_point{};
+    for (std::size_t i=0; i<kWorkerSlots; ++i) {
+      if (!counts[i] || (pfpl && counts[i]==1)) continue;
+      auto& codec=p.batch_slots[i]->codec;
+      if (!fast) {
+        codec.finish_decompression();
+        continue;
+      }
+      codec.finish_decompression(decode_statuses[i].data());
+      for (std::size_t packet=0; packet<counts[i]; ++packet)
+        decode_failed |= decode_statuses[i][packet]!=0;
     }
-    for (std::size_t i = 0; i < kWorkerSlots; ++i)
-      if (counts[i] && !(pfpl && counts[i] == 1))
-        p.batch_slots[i]->codec.finish_decompression();
+    if (profile) p.reload_measurements.finish_ms+=elapsed_ms(decode_wait);
+    if (decode_failed) {
+      for (std::size_t i=0; i<kWorkerSlots; ++i)
+        if (counts[i]>1) submit_guards(i);
+      for (std::size_t i=0; i<kWorkerSlots; ++i)
+        if (counts[i]>1) finish_guards(i);
+      for (std::size_t i=0; i<kWorkerSlots; ++i)
+        for (std::size_t packet=0; packet<counts[i]; ++packet)
+          if (decode_statuses[i][packet])
+            throw std::runtime_error("Invalid PFPL batch packet at slot " + std::to_string(packet));
+    }
     // Do not publish data from either native slot until all statuses pass.
     for (std::size_t i = 0; i < kWorkerSlots; ++i) {
       if (!counts[i]) continue;
@@ -1910,7 +3807,17 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
                          0, p.stream, batches[i], decoded, p.native_values);
       checked(hipGetLastError(), "native reload scatter launch");
     }
+    const auto scatter_wait=profile ? Clock::now() : Clock::time_point{};
     checked(hipStreamSynchronize(p.stream), "finish native reload scatter");
+    if (profile) p.reload_measurements.scatter_ms+=elapsed_ms(scatter_wait);
+    if ((fast || profile) && streams) {
+      auto& metrics=p.reload_measurements;
+      ++metrics.batches;
+      metrics.workers+=active_workers;
+      metrics.blocks+=streams;
+      metrics.fast_batches+=fast;
+      metrics.fast_workers+=fast ? active_workers : 0;
+    }
     drain.complete = true;
     return streams;
   };

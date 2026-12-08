@@ -6,6 +6,7 @@
 #include "backend/hip/native_pair_rate.hpp"
 #include "backend/hip/native_template_hip.hpp"
 #include "compression/native_real_wire.hpp"
+#include "communication/wire_format.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -15,7 +16,10 @@
 #include <cstring>
 #include <limits>
 #include <fstream>
+#include <cerrno>
+#include <sys/random.h>
 #include <stdexcept>
+#include <string>
 
 namespace compqsim::backend::hip {
 namespace {
@@ -71,7 +75,7 @@ __device__ void reconstruct(Spinor v, float2 a, float2& x, float2& y) {
 
 __global__ void measure_selected(const float2* x, const SpinorCode* codes, unsigned bit,
     const float2* reps, const unsigned* labels, float bound, const pair::Chunk* sizes,
-    const pair::Block* blocks, Initial* output, bool measure_imag) {
+    const pair::Block* blocks, Initial* output, bool measure_imag, bool measure_output_imag) {
   const auto tile=blockIdx.x;
   const unsigned p=tile*kPairs+threadIdx.x;
   const auto i=expand(p,bit);
@@ -95,6 +99,10 @@ __global__ void measure_selected(const float2* x, const SpinorCode* codes, unsig
   Initial result{};
   observe(result,x[i],q,measure_imag);
   observe(result,x[i|(1u<<bit)],r,measure_imag);
+  if (measure_output_imag) {
+    // The input imaginary energy has already been cached for this window.
+    result.imag_energy=double(q.y)*q.y+double(r.y)*r.y;
+  }
   moments[threadIdx.x]=result;
   __syncthreads();
   for (unsigned stride=kPairs/2;stride;stride/=2u) {
@@ -103,6 +111,22 @@ __global__ void measure_selected(const float2* x, const SpinorCode* codes, unsig
   }
   if (!threadIdx.x) output[tile]=moments[0];
   return;
+}
+
+
+__global__ void pair_ablation_source_moments(const float2* source, Initial* blocks) {
+  __shared__ Initial sums[256];
+  const unsigned lane=threadIdx.x;
+  const auto* x=source+std::size_t(blockIdx.x)*kIn;
+  Initial data{};
+  for (unsigned i=lane;i<kIn;i+=256u) observe(data,x[i],x[i],true);
+  sums[lane]=data;
+  __syncthreads();
+  for (unsigned stride=128u;stride;stride/=2u) {
+    if (lane<stride) sums[lane]=add(sums[lane],sums[lane+stride]);
+    __syncthreads();
+  }
+  if (lane==0) blocks[blockIdx.x]=sums[0];
 }
 
 __global__ void scale_representatives(float2* coefficients,unsigned count,float gain) {
@@ -149,7 +173,7 @@ __global__ void pack_outer(const SpinorCode* spinors,const byte* inner,const pai
   return;
 }
 
-struct Reload { const byte* packet; unsigned length; float bound; float2* output; bool real_gain = false; };
+using Reload=pair::RealDecodeItem;
 
 __global__ void inspect_reload(const Reload* items, unsigned count, float* reps,
     pair::DecodeItem* decoded, unsigned* bits, unsigned* failures) {
@@ -221,14 +245,48 @@ unsigned quoted_nested(const native_pair_rate::Chunk* chunks,unsigned count) {
 
 }  // namespace
 
+struct ParallelRealReload {
+  hipStream_t queue = nullptr;
+  hipEvent_t ready = nullptr;
+  Reload* descriptors = nullptr;
+  unsigned* failures = nullptr;
+  bool active = false;
+
+  explicit ParallelRealReload(std::size_t capacity) {
+    try {
+      pinned::check(hipStreamCreateWithFlags(&queue, hipStreamNonBlocking));
+      pinned::check(hipEventCreateWithFlags(&ready, hipEventDisableTiming));
+      void* metadata = nullptr;
+      pinned::check(hipHostMalloc(&metadata, capacity * sizeof(Reload) + sizeof(unsigned),
+                                  hipHostMallocDefault));
+      descriptors = static_cast<Reload*>(metadata);
+      failures = reinterpret_cast<unsigned*>(descriptors + capacity);
+    } catch (...) {
+      release();
+      throw;
+    }
+  }
+  ~ParallelRealReload() { release(); }
+  void release() noexcept {
+    if (queue) static_cast<void>(hipStreamSynchronize(queue));
+    if (descriptors) static_cast<void>(hipHostFree(descriptors));
+    if (ready) static_cast<void>(hipEventDestroy(ready));
+    if (queue) static_cast<void>(hipStreamDestroy(queue));
+  }
+};
+
 struct NativePairCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
+  std::unique_ptr<ParallelRealReload> parallel_reload;
   Impl(std::size_t count,hipStream_t queue) : count(count), queue(queue),
     reps(count*kReps), labels(count*pair::kBlockScalars), spinors(count*kTiles),
     totals(count*kTiles), reduced(count), pilot(count*kPilotTiles*kBits), chunks(count*pair::kChunksPerBlock),
     sizes(count), scratch(count*pair::kBlockBytes), nested(count*pair::kStride), packets(count*kStride),
     reload(count), decode_items(count), bits(count), failures(1), periods(count),
     quotes(rate_guard || real_enabled || lowrank_front ? count*pinned::kChunksPerBlock : 0),
+    real_dither_rice_masks((enabled("COMPQSIM_PROOF_REAL_DITHER_RICE") ||
+             enabled("COMPQSIM_PROOF_REAL_DITHER_RECODE")) ? count : 0),
+    real_rice_plans(enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE") ? count*pair::kChunksPerBlock : 0),
     host_totals(count), host_pilot(count*kPilotTiles*kBits), host_sizes(count), host_reload(count),
     host_periods(count,kTiles), host_quotes(rate_guard || real_enabled || lowrank_front ? count*pinned::kChunksPerBlock : 0),
     expected(count), results(count) {}
@@ -247,6 +305,8 @@ struct NativePairCodec::Impl {
   const bool lowrank_front=enabled("COMPQSIM_LOWRANK_FRONT");
   const bool real_enabled=enabled("COMPQSIM_REAL_WIRE");
   const bool real_direct=real_enabled && enabled("COMPQSIM_REAL_WIRE_DIRECT");
+  const bool real_budget_quote=real_direct && enabled("COMPQSIM_PFPL_REAL_BUDGET_QUOTE");
+  const bool real_quote_refit=real_budget_quote && enabled("COMPQSIM_PFPL_REAL_QUOTE_REFIT");
   const bool real_joint=real_direct && enabled("COMPQSIM_REAL_WIRE_JOINT");
   const bool real_gain=real_direct && enabled("COMPQSIM_REAL_WIRE_GAIN");
   const bool real_grid_after_single = enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI_AFTER_SINGLE");
@@ -258,9 +318,33 @@ struct NativePairCodec::Impl {
   const bool real_gain_audit=real_gain && enabled("COMPQSIM_REAL_GAIN_AUDIT");
   const bool real_local_raw=real_direct && enabled("COMPQSIM_REAL_WIRE_LOCAL_RAW");
   const bool real_preview=real_enabled && (real_direct || enabled("COMPQSIM_REAL_WIRE_PREVIEW"));
+  std::unique_ptr<real_codec::RealPreviewReadback> real_preview_readback =
+      real_preview && (enabled("COMPQSIM_REAL_PREVIEW_READBACK") ||
+       enabled("COMPQSIM_REAL_PREVIEW_SPLIT"))
+      ? std::make_unique<real_codec::RealPreviewReadback>(count) : nullptr;
   std::uint64_t real_stock_quote = 0;
   std::uint64_t real_source_active = 0;
   double real_source_n = 0., real_source_imag = 0.;
+  const bool real_priority=enabled("COMPQSIM_PFPL_PAIR_REAL_PRIORITY");
+  std::uint64_t live_real_reference=0;
+  bool live_real_reference_raw=false;
+  bool defer_real_stock=false, live_real_stock_deferred=false;
+  LiveRealStockWins live_real_stock_wins=nullptr;
+  bool live_stock_selected_before_pack=false;
+  RealBudgetRoute live_real_route=RealBudgetRoute::kCompare;
+  bool route_at_real_preview=false;
+  bool shared_route_scope=false, shared_prekey_real=false;
+  unsigned shared_real=0, shared_generic=0, shared_unpriced=0;
+  unsigned shared_no_plan=0, shared_real_fallback=0, shared_real_encoded=0;
+  unsigned route_real=0, route_stock=0, routed_real=0, routed_stock=0;
+  bool pair_output_realness_checked=false;
+  double pair_output_imag_fraction=0., max_pair_output_imag_fraction=0.;
+  unsigned real_priority_checked=0, real_priority_leaky=0, real_priority_replaced=0;
+  std::int64_t real_priority_added_bytes=0;
+
+  bool check_pair_output_realness() const {
+    return real_priority && real_preview && real_source_n>0. && real_source_imag==0.;
+  }
   real_codec::Stats real_stats;
   Offer offer{0.,1.,1.};
   pinned::Device<float2> reps;
@@ -276,6 +360,8 @@ struct NativePairCodec::Impl {
   pinned::Device<unsigned> bits,failures;
   pinned::Device<std::uint16_t> periods;
   pinned::Device<native_pair_rate::Chunk> quotes;
+  pinned::Device<unsigned> real_dither_rice_masks;
+  pinned::Device<pair::RealRicePlanCache> real_rice_plans;
   std::vector<Initial> host_totals;
   std::vector<double> host_pilot;
   std::vector<pair::Block> host_sizes;
@@ -284,9 +370,39 @@ struct NativePairCodec::Impl {
   std::vector<native_pair_rate::Chunk> host_quotes;
   std::vector<unsigned> expected;
   std::vector<PlanarEncodeResult> results;
+  const bool shadow_structure=enabled("COMPQSIM_SHADOW_DEBIT");
+  std::size_t shadow_stage=std::numeric_limits<std::size_t>::max(), shadow_window=0;
+  std::vector<Initial> shadow_projection;
+  std::vector<std::uint64_t> shadow_pair_stock;
+  unsigned shadow_bit=0;
   unsigned tried=0, kept=0, projected=0, norm_fits=0, quant_probes=0, centered=0;
   unsigned shape_fallback=0, quality_fallback=0, wire_fallback=0, rate_fallback=0, limited=0;
   unsigned periodic=0;
+  const bool rescue_shape=enabled("COMPQSIM_PFPL_PAIR_SHAPE_RESCUE");
+  const bool preserve_shape=enabled("COMPQSIM_PFPL_PAIR_SHAPE_PRESERVE");
+  const bool preserve_periodic=enabled("COMPQSIM_PFPL_PAIR_SHAPE_PRESERVE_PERIODIC");
+  bool prefer_safe_stock=false;
+  const bool template_budget_quote=enabled("COMPQSIM_PFPL_TEMPLATE_BUDGET_QUOTE");
+  BudgetStockQuote budget_stock_quote=nullptr;
+  void* budget_stock_quote_user=nullptr;
+  const bool budget_pace=enabled("COMPQSIM_PFPL_PAIR_BUDGET_PACE");
+  const bool rate_knee=enabled("COMPQSIM_PFPL_PAIR_RATE_KNEE");
+  const bool descriptor_pace=enabled("COMPQSIM_PFPL_PAIR_DESCRIPTOR_PACE");
+  unsigned descriptor_limited=0;
+  double descriptor_fraction_sum=0.;
+  const bool rate_knee_period=enabled("COMPQSIM_PFPL_PAIR_RATE_KNEE_PERIOD");
+  unsigned knee_tested=0, knee_kept=0, knee_rate_reject=0, knee_quality_reject=0, knee_packed_reject=0;
+  unsigned knee_range_reject=0;
+  unsigned knee_period_skipped=0;
+  double knee_octaves=0.;
+  const bool budget_quote=enabled("COMPQSIM_PFPL_PAIR_BUDGET_QUOTE");
+  const bool budget_quote_safe=enabled("COMPQSIM_PFPL_PAIR_BUDGET_QUOTE_SAFE");
+  double stage_energy=0.;
+  std::uint64_t stage_amplitudes=0;
+  unsigned direct_paces=0, direct_quotes=0;
+  unsigned direct_quote_declines=0;
+  unsigned paced_shape_rejected=0, offer_shape_rejected=0, shape_rescued=0;
+  unsigned pilot_reject_candidates=0, pilot_reject_skipped=0, pilot_reject_audited=0, pilot_reject_missed=0;
   unsigned axes[kBits]{};
   double work_ms=0.,fallback_ms=0.;
   std::uint64_t stored=0, directions=0;
@@ -300,11 +416,22 @@ NativePairCodec::NativePairCodec(std::size_t capacity,hipStream_t stream)
 NativePairCodec::~NativePairCodec()=default;
 
 std::uint64_t NativePairCodec::device_bytes(std::size_t count) {
+  const auto real_preview_bytes = (enabled("COMPQSIM_REAL_PREVIEW_READBACK") ||
+       enabled("COMPQSIM_REAL_PREVIEW_SPLIT")) && enabled("COMPQSIM_REAL_WIRE") &&
+      (enabled("COMPQSIM_REAL_WIRE_DIRECT") || enabled("COMPQSIM_REAL_WIRE_PREVIEW"))
+      ? count*(sizeof(real_codec::RealPreviewRecord)+
+          (enabled("COMPQSIM_REAL_PREVIEW_SPLIT") ?
+           real_codec::preview_split_parts*sizeof(real_codec::RealPreviewPartial) : 0u)) : 0u;
   const bool multi = enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI") ||
       enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI_AFTER_SINGLE");
   const auto grid_capacity = multi ? real_codec::max_local_grid_blocks :
       unsigned(enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID"));
-  return real_codec::LocalGridWorkspace::device_bytes(grid_capacity) +
+  const auto joint_bytes=real_preview_bytes && real_codec::real_joint_readback_enabled(count)
+      ? sizeof(real_codec::RealJointRecords) : 0u;
+  const auto real_rice_cache_bytes=enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE")
+      ? count*pair::kChunksPerBlock*sizeof(pair::RealRicePlanCache) : 0u;
+  return joint_bytes + real_preview_bytes + real_rice_cache_bytes +
+      real_codec::LocalGridWorkspace::device_bytes(grid_capacity) +
       (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::device_bytes(count) : 0u) +
       count*(2*pair::kBlockBytes+kTiles*(sizeof(SpinorCode)+sizeof(Initial))+sizeof(Initial)+
                  kPilotTiles*kBits*sizeof(double)+pair::kChunksPerBlock*sizeof(pair::Chunk)+sizeof(pair::Block)+
@@ -314,7 +441,15 @@ std::uint64_t NativePairCodec::device_bytes(std::size_t count) {
       sizeof(unsigned);
 }
 std::uint64_t NativePairCodec::host_bytes(std::size_t count) {
-  return (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::host_bytes(count) : 0u) +
+  const auto real_preview_bytes = (enabled("COMPQSIM_REAL_PREVIEW_READBACK") ||
+       enabled("COMPQSIM_REAL_PREVIEW_SPLIT")) && enabled("COMPQSIM_REAL_WIRE") &&
+      (enabled("COMPQSIM_REAL_WIRE_DIRECT") || enabled("COMPQSIM_REAL_WIRE_PREVIEW"))
+      ? sizeof(real_codec::RealPreviewReadback)+count*sizeof(real_codec::RealPreviewRecord) : 0u;
+  const auto reload_bytes=enabled("COMPQSIM_PFPL_PARALLEL_BUCKET_RELOAD") ?
+      sizeof(ParallelRealReload)+count*sizeof(Reload)+sizeof(unsigned) : 0u;
+  const auto joint_bytes=real_preview_bytes && real_codec::real_joint_readback_enabled(count)
+      ? sizeof(real_codec::RealJointRecords)+sizeof(real_codec::RealJointReadback) : 0u;
+  return joint_bytes + reload_bytes + real_preview_bytes + (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::host_bytes(count) : 0u) +
       sizeof(Impl)+count*(sizeof(Initial)+kPilotTiles*kBits*sizeof(double)+sizeof(pair::Block)+
                             sizeof(Reload)+sizeof(PlanarEncodeResult)+sizeof(std::uint16_t)+sizeof(unsigned)+
                             (enabled("COMPQSIM_PAIR_RATE") || enabled("COMPQSIM_REAL_WIRE") || enabled("COMPQSIM_LOWRANK_FRONT") ? pinned::kChunksPerBlock*sizeof(native_pair_rate::Chunk) : 0u));
@@ -347,23 +482,139 @@ void NativePairCodec::quote_lowrank_stock(const std::vector<ConstComplexView>& v
 }
 
 void NativePairCodec::configure(Offer offer, std::size_t stage) {
+  if (stage==0 && std::getenv("COMPQSIM_ABLATE_PAIR_DIRECTION"))
+    std::fprintf(stderr,"COMPQSIM_PAIR_DIRECTION_ABLATION mode=%s\n",enabled("COMPQSIM_ABLATE_PAIR_DIRECTION") ? "off" : "on");
   impl_->offer=offer;
+  if (impl_->shadow_structure && impl_->shadow_stage!=stage) {
+    impl_->shadow_stage=stage;
+    impl_->shadow_window=0;
+  }
   if (impl_->templates) impl_->templates->stage=stage;
 }
 
-bool NativePairCodec::encode_batch(const std::vector<ConstComplexView>& views,double stock_bound,const BlockId* ids) {
+bool NativePairCodec::encode_batch(const std::vector<ConstComplexView>& views,double stock_bound,
+                                   const BlockId* ids,BudgetStockQuote stock_quote,void* stock_quote_user,
+                                   bool defer_real_stock,LiveRealStockWins live_real_stock_wins) {
   auto& p = *impl_;
+  std::size_t shadow_call=0;
+  if (p.shadow_structure) {
+    shadow_call=p.shadow_window++;
+    p.shadow_projection.clear();
+    p.shadow_pair_stock.clear();
+  }
+  const auto report_structure=[&](bool returned) {
+    if (p.shadow_structure && returned) {
+      for (std::size_t i=0;i<views.size();++i) {
+        const auto& out=p.results[i];
+        const auto& m=out.quality.moments;
+        const auto& meta=out.meta;
+        const bool is_pair=meta.codec==compression::kCodecPair;
+        const bool have_projection=is_pair && i<p.shadow_projection.size();
+        const bool have_quote=i<p.shadow_pair_stock.size();
+        const auto proj=have_projection ? p.shadow_projection[i] : Initial{};
+        const auto bytes=communication::envelope_header_size(meta)+meta.payload_len;
+        std::fprintf(stderr,
+            "SHADOW_STRUCTURE stage=%zu window=%zu id_valid=%u block=%llu slot=%zu kind=%s"
+            " n=%.17g q=%.17g mr=%.17g mi=%.17g e=%.17g bytes=%llu"
+            " projection_valid=%u axis=%u proj_n=%.17g proj_q=%.17g proj_mr=%.17g"
+            " proj_mi=%.17g proj_e=%.17g quote_valid=%u stock_quote=%llu\n",
+            p.shadow_stage,shadow_call,unsigned(ids!=nullptr),
+            static_cast<unsigned long long>(ids ? ids[i] : 0),i,meta.codec.c_str(),
+            m.n,m.o,m.d_re,m.d_im,m.e,static_cast<unsigned long long>(bytes),
+            unsigned(have_projection),have_projection ? p.shadow_bit : 0u,proj.n,
+            proj.m.q,proj.m.mr,proj.m.mi,proj.m.e,unsigned(have_quote),
+            static_cast<unsigned long long>(have_quote ? p.shadow_pair_stock[i] : 0u));
+      }
+    }
+    return returned;
+  };
+  p.budget_stock_quote=stock_quote;
+  p.budget_stock_quote_user=stock_quote_user;
+  p.defer_real_stock=defer_real_stock && stock_quote;
+  p.live_real_stock_wins=p.defer_real_stock ? live_real_stock_wins : nullptr;
+  p.live_stock_selected_before_pack=false;
+  p.live_real_route=RealBudgetRoute::kCompare;
+  p.route_at_real_preview=false;
+  p.shared_prekey_real=false;
+  p.shared_route_scope=shared_prekey_route_enabled() && stock_quote && stock_bound==0. &&
+      p.real_enabled && p.real_direct && p.real_budget_quote;
+  struct ResetBudgetStockQuote {
+    Impl& impl;
+    ~ResetBudgetStockQuote() {
+      impl.budget_stock_quote=nullptr;
+      impl.budget_stock_quote_user=nullptr;
+      impl.defer_real_stock=false;
+      impl.live_real_stock_wins=nullptr;
+    }
+  } reset_stock_quote{p};
+  p.prefer_safe_stock=false;
+  p.pair_output_realness_checked=false;
+  p.live_real_reference=0;
+  p.live_real_reference_raw=false;
+  p.live_real_stock_deferred=false;
+  p.pair_output_imag_fraction=0.;
   if (p.real_preview) {
     p.real_stock_quote = 0;
     p.real_source_n = p.real_source_imag = 0.;
     p.real_source_active = 0;
   }
   const bool incumbent = encode_direction_batch(views, stock_bound, ids);
-  if (!p.real_enabled || !(p.offer.direction > 0.)) return incumbent;
+  if (!p.real_enabled || !(p.offer.direction > 0.)) return report_structure(incumbent);
   if (incumbent && std::any_of(p.results.begin(), p.results.begin() + views.size(), [](const auto& block) {
         return block.meta.codec == compression::kCodecTemplate;
-      })) return true;
-  return real_codec::encode(p, views.front().aos, unsigned(views.size()), stock_bound, incumbent) || incumbent;
+      })) return report_structure(true);
+  if (p.shared_route_scope && !incumbent) {
+    if (!p.templates || !p.templates->shared_route_ready ||
+        p.templates->real_route!=RealBudgetRoute::kReal) {
+      ++p.shared_generic;
+      p.shared_unpriced+=!p.templates || !p.templates->shared_route_ready;
+      return false;
+    }
+    p.shared_prekey_real=true;
+    ++p.shared_real;
+  }
+  if (!p.shared_route_scope && !incumbent && p.defer_real_stock && p.real_direct &&
+      p.real_budget_quote && p.templates && p.real_source_n>0. && p.real_source_imag==0.) {
+    p.route_at_real_preview=real_budget_route_v3_mode()!=0;
+    p.live_real_route=p.templates->real_route;
+    p.route_real+=p.live_real_route==RealBudgetRoute::kReal;
+    p.route_stock+=p.live_real_route==RealBudgetRoute::kStock;
+    if (real_budget_route_mode()==2 && p.live_real_route==RealBudgetRoute::kStock) {
+      ++p.routed_stock;
+      return false;  // Native stock still runs the unchanged exact certificate.
+    }
+  }
+  const bool checked=incumbent && p.pair_output_realness_checked;
+  const bool prefer_real=checked && p.pair_output_imag_fraction>0.;
+  const auto packet_bytes=[&] {
+    std::uint64_t bytes=0;
+    for (unsigned i=0;i<views.size();++i) {
+      const auto& meta=p.results[i].meta;
+      bytes+=pinned::kEnvelopeBytes+meta.payload_len+
+          (std::holds_alternative<compression::InterleavedParams>(meta.params) ? pinned::kParameterBytes : 0u);
+    }
+    return bytes;
+  };
+  const auto pair_bytes=prefer_real ? packet_bytes() : 0u;
+  const bool accepted_real=real_codec::encode(p, views.front().aos, unsigned(views.size()), stock_bound,
+                                              incumbent,prefer_real,ids);
+  if (p.shared_prekey_real) {
+    p.shared_real_encoded+=accepted_real;
+    p.shared_real_fallback+=!accepted_real;
+  }
+  // A certified stock win replaces both the Real candidate and its Pair
+  // incumbent, just as the post-pack live comparison would.
+  if (p.live_stock_selected_before_pack) return false;
+  p.real_priority_checked+=checked;
+  p.real_priority_leaky+=prefer_real;
+  if (prefer_real) {
+    p.max_pair_output_imag_fraction=std::max(p.max_pair_output_imag_fraction,p.pair_output_imag_fraction);
+    if (accepted_real) {
+      ++p.real_priority_replaced;
+      p.real_priority_added_bytes+=std::int64_t(packet_bytes())-std::int64_t(pair_bytes);
+    }
+  }
+  return report_structure(accepted_real || incumbent);
 }
 
 bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>& views,double stock_bound,const BlockId* ids) {
@@ -386,12 +637,42 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
   };
   const auto blocks=unsigned(views.size()), tiles=blocks*kTiles, samples=blocks*kPilotTiles;
   const auto* source=views.front().aos;
-  if (p.templates && p.templates->encode(source,blocks,p.offer,stock_bound,p.results,ids)) {
+  if (p.templates && pair_window_reject_mode())
+    p.templates->screened_n=p.templates->screened_imag=0.;
+  if (p.templates && (!p.template_budget_quote || p.budget_stock_quote) &&
+      p.templates->encode(source,blocks,p.offer,stock_bound,p.results,ids,
+                          p.template_budget_quote ? p.budget_stock_quote : nullptr,
+                          p.budget_stock_quote_user)) {
     ++p.kept;
     p.results[0].stats.compress_ms = time();
     p.work_ms += p.results[0].stats.compress_ms;
     for (unsigned i=0;i<blocks;++i) p.stored += p.results[i].meta.payload_len;
     return true;
+  }
+  if (p.shared_route_scope) {
+    if (p.templates && p.templates->shared_route_ready) {
+      p.real_source_n=p.templates->screened_n;
+      p.real_source_imag=p.templates->screened_imag;
+      for (unsigned i=0; i<blocks; ++i) p.real_source_active+=p.templates->h_screen_energy[i].live;
+    }
+    return false;
+  }
+  if (enabled("COMPQSIM_ABLATE_PAIR_DIRECTION")) {
+    if (p.real_enabled) {
+      // Supply the source-only stats the unchanged Real path normally obtains
+      // alongside the Pair projection. No Pair axis, fit or labels are made.
+      hipLaunchKernelGGL(pair_ablation_source_moments,dim3(blocks),dim3(256),0,p.queue,
+                         source,p.reduced.data);
+      pinned::check(hipGetLastError());
+      p.get(p.host_totals.data(),p.reduced.data,blocks);
+      p.wait();
+      Initial source_moments{};
+      for (unsigned i=0;i<blocks;++i) source_moments=add(source_moments,p.host_totals[i]);
+      p.real_source_n=source_moments.n;
+      p.real_source_imag=source_moments.imag_energy;
+      p.real_source_active=source_moments.active;
+    }
+    return false;
   }
   hipLaunchKernelGGL((pair_model<false>),dim3(samples,kBits),dim3(kPairs),0,p.queue,
                      source,0u,p.pilot.data,nullptr,nullptr);
@@ -408,6 +689,41 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
       bit=i;
     }
   }
+
+  const auto reject_mode=pair_window_reject_mode();
+  bool pilot_can_reject=false;
+  if (reject_mode && p.templates) {
+    const double n=p.templates->screened_n;
+    const double imag=p.templates->screened_imag;
+    // The sampled tiles are disjoint for this bit. The sum of their small
+    // Gram eigenvalues bounds the residual of any exact rank-one fit from
+    // below. Protect FP64 reductions and the FP32 projection/writeback
+    // separately, in energy and angle units respectively.
+    constexpr double sum_slack=0x1p-35;
+    constexpr double angle_slack=0x1p-14;
+    if (n>=0x1p-128 && n<=0x1p128 && std::isfinite(imag) &&
+        std::isfinite(best_loss) && std::isfinite(p.offer.norm_hi)) {
+      const double upper_n=n*(1.+sum_slack);
+      const bool real_unavailable=!p.real_enabled || (p.real_preview &&
+          imag*(1.-sum_slack)>p.offer.direction*p.offer.norm_hi*upper_n*(1.+2e-10));
+      const double limit=std::sqrt(p.offer.direction)+angle_slack;
+      pilot_can_reject=real_unavailable && best_loss-sum_slack*upper_n>limit*limit*upper_n;
+      if (pilot_can_reject) {
+        ++p.pilot_reject_candidates;
+        if (reject_mode==2) {
+          // A rejected Real entry only reads source norm and imaginary
+          // energy. It never reaches its active-support grid estimator.
+          if (p.real_preview) {
+            p.real_source_n=n;
+            p.real_source_imag=imag;
+          }
+          ++p.pilot_reject_skipped;
+          ++p.offer_shape_rejected;
+          return reject(p.shape_fallback);
+        }
+      }
+    }
+  }
   hipLaunchKernelGGL((pair_model<true>),dim3(tiles),dim3(kPairs),0,p.queue,
                      source,bit,nullptr,p.spinors.data,p.reps.data);
   pinned::check(hipGetLastError());
@@ -415,7 +731,8 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
     hipLaunchKernelGGL(measure_selected,dim3(tiles),dim3(kPairs),0,p.queue,source,p.spinors.data,bit,p.reps.data,
                        bound>0.f ? p.labels.data : nullptr,bound,packed ? p.chunks.data : nullptr,
                        packed ? p.sizes.data : nullptr,p.totals.data,
-                       p.real_enabled && (!p.real_preview || p.real_source_n == 0.));
+                       p.real_enabled && (!p.real_preview || p.real_source_n == 0.),
+                       packed && p.check_pair_output_realness());
     hipLaunchKernelGGL(reduce_block_moments,dim3(blocks),dim3(128),0,p.queue,p.totals.data,p.reduced.data);
     pinned::check(hipGetLastError());
     p.get(p.host_totals.data(),p.reduced.data,blocks);
@@ -424,14 +741,23 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
     for (unsigned i=0;i<blocks;++i) sum=add(sum,p.host_totals[i]);
     return sum;
   };
+  if (p.descriptor_pace && p.compact_descriptors) {
+    compq_pair::launch_spinor_periods(p.spinors.data,blocks,p.periods.data,p.queue);
+    p.get(p.host_periods.data(),p.periods.data,blocks);
+  }
   auto projected=measure(0.f,false);
+  if (p.shadow_structure) {
+    p.shadow_bit=bit;
+    p.shadow_projection.assign(p.host_totals.begin(),p.host_totals.begin()+blocks);
+  }
   if (p.real_preview) {
     p.real_source_n = projected.n;
     p.real_source_imag = projected.imag_energy;
     p.real_source_active = projected.active;
   }
   auto offer=p.offer;
-  if (p.paced && projected.n>0.) {
+  if (p.budget_pace) ++p.direct_paces;
+  if (p.paced && !p.budget_pace && !p.descriptor_pace && projected.n>0.) {
     // A first-run rate scale from the live support and configured resolution.
     // The cell model sets a proposal, while exact expanded moments still
     // enforce the chosen direction and norm limits before commit.
@@ -445,8 +771,33 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
   const double re=projected.m.mr-projected.m.q;
   const double orthogonal=std::max(0.,(projected.m.e-(re*re+projected.m.mi*projected.m.mi)/
                                                   projected.m.q)/projected.n);
-  if (!(projected.n>0. && projected.m.q>0. && orthogonal<offer.direction))
+  bool rescued_shape=false;
+  const auto admit_floor=[&](double floor) {
+    if (!(floor<p.offer.direction)) {
+      ++p.offer_shape_rejected;
+      return false;
+    }
+    if (floor<offer.direction) return true;
+    ++p.paced_shape_rejected;
+    if (!p.rescue_shape) return false;
+    // Retain the cell-scale limit on incremental quantization after paying
+    // for projection. All output checks use this bounded offer.
+    offer.direction=std::min(p.offer.direction,floor+offer.direction);
+    rescued_shape=true;
+    return floor<offer.direction;
+  };
+  if (pilot_can_reject) {
+    ++p.pilot_reject_audited;
+    const bool pair_unavailable=!(projected.n>0. && projected.m.q>0. && orthogonal<p.offer.direction);
+    const bool real_unavailable=!p.real_enabled || !(projected.n>0.) || (projected.imag_energy >
+        p.offer.direction*p.offer.norm_hi*projected.n*(1.+2e-10));
+    if (!pair_unavailable || !real_unavailable) ++p.pilot_reject_missed;
+  }
+  if (!(projected.n>0. && projected.m.q>0.)) {
+    ++p.offer_shape_rejected;
     return reject(p.shape_fallback);
+  }
+  if (!admit_floor(orthogonal)) return reject(p.shape_fallback);
   ++p.projected;
   if (ratio<offer.norm_lo || ratio>offer.norm_hi) {
     const float gain=float(std::sqrt((.5*(1.+std::clamp(ratio,offer.norm_lo,offer.norm_hi)))/ratio));
@@ -456,8 +807,31 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
     projected=measure(0.f,false);
     ++p.norm_fits;
   }
-  const double remaining=offer.direction*projected.m.q-projected.m.e;
-  if (!(remaining>0.)) return reject(p.shape_fallback);
+  double remaining=offer.direction*projected.m.q-projected.m.e;
+  if (!(remaining>0.)) {
+    if (!(projected.m.q>0.) || !admit_floor(projected.m.e/projected.m.q))
+      return reject(p.shape_fallback);
+    remaining=offer.direction*projected.m.q-projected.m.e;
+    if (!(remaining>0.)) return reject(p.shape_fallback);
+  }
+  if (p.descriptor_pace && p.compact_descriptors) {
+    // The projection already passed the full offer. A short exact
+    // descriptor leaves room to protect its coefficient geometry.
+    double weighted_period=0.;
+    for (unsigned i=0;i<blocks;++i) {
+      const auto period=std::clamp(unsigned(p.host_periods[i]),1u,kTiles);
+      weighted_period+=p.host_totals[i].n*(double(period)/kTiles);
+    }
+    const double fraction=std::clamp(weighted_period/projected.n,1./kTiles,1.);
+    if (fraction<1.) {
+      const double cap=(projected.m.e + remaining*fraction)/projected.m.q;
+      offer.direction=std::min(offer.direction,cap);
+      remaining=offer.direction*projected.m.q-projected.m.e;
+      ++p.descriptor_limited;
+      p.descriptor_fraction_sum+=fraction;
+      if (!(remaining>0.)) return reject(p.shape_fallback);
+    }
+  }
   const std::size_t scalars=std::size_t(blocks)*pair::kBlockScalars;
   const auto* compact=reinterpret_cast<const float*>(p.reps.data);
   const auto preview=[&](float bound) {
@@ -495,13 +869,27 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
   // The native BIT/RZE stream is produced once. Its raw-chunk decisions are
   // applied directly to the known labels before collecting the final moments.
   pinned::generate_labels(compact,scalars,best,p.labels.data,p.queue);
-  if (p.compact_descriptors) {
+  if (p.compact_descriptors && !p.descriptor_pace) {
     compq_pair::launch_spinor_periods(p.spinors.data,blocks,p.periods.data,p.queue);
     p.get(p.host_periods.data(),p.periods.data,blocks);
   }
+  float coarse_bound=0.f;
+  std::vector<unsigned> coarse_sizes;
   if (p.rate_guard) {
     float normalized_bound=0.f;
-    if (!normalize_bound(stock_bound,normalized_bound)) return reject(p.rate_fallback);
+    double quote_half=stock_bound;
+    if (p.budget_quote) {
+      if (!(projected.n>0.) || !projected.active) return reject(p.rate_fallback);
+      // Quote the nearest PFPL seed at this window's slot-weighted share.
+      // The real fallback can use a different realized pitch or Rice plan.
+      const double mass=p.stage_energy>0. && p.stage_amplitudes
+          ? p.stage_energy*(double(blocks)*kIn/p.stage_amplitudes) : projected.n;
+      // Expected rounding and worst-cell envelopes are different quotes.
+      const double cell_factor=p.budget_quote_safe ? p.offer.norm_lo : 3.;
+      quote_half=std::sqrt(cell_factor*p.offer.direction*mass/projected.active);
+      ++p.direct_quotes;
+    }
+    if (!normalize_bound(quote_half,normalized_bound)) return reject(p.rate_fallback);
     const auto quote=[&](const float* data,const unsigned* labels,float step,unsigned chunks_per_block) {
       const unsigned chunks=blocks*chunks_per_block;
       hipLaunchKernelGGL(native_pair_rate::quote_chunks,dim3(chunks),dim3(TPB),0,p.queue,
@@ -523,28 +911,117 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
     quote(reinterpret_cast<const float*>(source),nullptr,normalized_bound,pinned::kChunksPerBlock);
     if (std::any_of(p.host_quotes.begin(),p.host_quotes.begin()+blocks*pinned::kChunksPerBlock,
                     [](auto chunk) { return chunk.live>1u; })) {
-      if (p.real_preview) p.real_stock_quote = real_codec::invalid_stock_quote;
+      if (p.real_preview && !p.budget_quote) p.real_stock_quote = real_codec::invalid_stock_quote;
       return reject(p.rate_fallback);
     }
+    if (p.shadow_structure) p.shadow_pair_stock.resize(blocks);
     for (unsigned i=0;i<blocks;++i) {
       const auto quoted=quoted_nested(p.host_quotes.data()+i*pinned::kChunksPerBlock,pinned::kChunksPerBlock);
-      stock+=frame+quoted+(quoted && quoted!=pinned::kBlockBytes ? params : 0u);
+      const auto wire_quote=frame+quoted+(quoted && quoted!=pinned::kBlockBytes ? params : 0u);
+      if (p.shadow_structure) p.shadow_pair_stock[i]=wire_quote;
+      stock+=wire_quote;
     }
-    if (p.real_preview) p.real_stock_quote = stock;
-    if (candidate>=stock) return reject(p.rate_fallback);
+    if (p.real_preview && !p.budget_quote) p.real_stock_quote = stock;
+    if (candidate>=stock) {
+      if (p.budget_quote) ++p.direct_quote_declines;
+      // This projection and its quantized representative satisfy the
+      // quality preview. Only the wire-rate comparison rejected it.
+      const bool repeated=p.preserve_periodic && p.compact_descriptors &&
+          std::all_of(p.host_periods.begin(),p.host_periods.begin()+blocks,
+                      [](uint16_t period) { return period < kTiles; });
+      p.prefer_safe_stock=p.preserve_shape && (!p.preserve_periodic || repeated);
+      return reject(p.rate_fallback);
+    }
+
+    if (p.rate_knee) {
+      // An extra label plane costs at most one byte per eight representatives
+      // plus the three RZE bitmap levels. Use that scale to nominate one grid.
+      const double bytes_per_octave=double(scalars)/8. +
+          (64.+8.+1.)*blocks*pair::kChunksPerBlock;
+      double octaves=double(stock-candidate)/bytes_per_octave;
+      if (p.rate_knee_period) {
+        // Descriptor words already omitted by exact repetition are evidence
+        // for preserving a reusable relationship between blocks.
+        std::uint64_t omitted=0;
+        if (p.compact_descriptors) {
+          for (unsigned i=0;i<blocks;++i)
+            omitted+=kTiles-std::min(unsigned(p.host_periods[i]),kTiles);
+        }
+        if (!omitted) ++p.knee_period_skipped;
+        octaves*=double(omitted)/(double(blocks)*kTiles);
+      }
+      float finer=0.f;
+      // Floating-point labels eventually escape to literals. Keep the trial
+      // above the corresponding approximate mantissa pitch to avoid extremes.
+      const double max_octaves=double(std::numeric_limits<float>::digits);
+      if (normalize_bound(double(best)*std::exp2(-std::min(octaves,max_octaves)),finer) && finer<best) {
+        ++p.knee_tested;
+        // Source-mode quotes check the bin range before invoking QABS.
+        // A rejected quote leaves the original device labels available.
+        quote(compact,nullptr,finer,pair::kChunksPerBlock);
+        const auto end=p.host_quotes.begin()+blocks*pair::kChunksPerBlock;
+        if (std::any_of(p.host_quotes.begin(),end,[](const auto& chunk) { return chunk.live>1u; })) {
+          ++p.knee_range_reject;
+        } else {
+          std::uint64_t finer_bytes=0;
+          bool wire_ok=true;
+          std::vector<unsigned> finer_sizes(blocks);
+          for (unsigned i=0;i<blocks;++i) {
+            const auto size=quoted_nested(p.host_quotes.data()+i*pair::kChunksPerBlock,pair::kChunksPerBlock);
+            finer_sizes[i]=size;
+            wire_ok &= size!=pair::kBlockBytes;
+            finer_bytes+=frame+(size ? params+compression::pair_representative_offset(p.host_periods[i])+size : 0u);
+          }
+          if (wire_ok && finer_bytes<stock) {
+            pinned::generate_labels(compact,scalars,finer,p.labels.data,p.queue);
+            const auto finer_quality=measure(finer,false);
+            if (accepts(finer_quality,offer)) {
+              coarse_bound=best;
+              coarse_sizes.assign(p.expected.begin(),p.expected.begin()+blocks);
+              std::copy(finer_sizes.begin(),finer_sizes.end(),p.expected.begin());
+              best=finer;
+            } else {
+              ++p.knee_quality_reject;
+              pinned::generate_labels(compact,scalars,best,p.labels.data,p.queue);
+            }
+          } else ++p.knee_rate_reject;
+        }
+      }
+    }
   }
-  pair::pack_labels(compact,p.labels.data,blocks,best,p.scratch.data,p.chunks.data,p.sizes.data,p.nested.data,p.queue);
-  const auto selected=measure(best,true);
-  p.get(p.host_sizes.data(),p.sizes.data,blocks);
-  p.wait();
-  if (p.rate_guard)
+  const auto pack_and_measure=[&] {
+    pair::pack_labels(compact,p.labels.data,blocks,best,p.scratch.data,p.chunks.data,p.sizes.data,p.nested.data,p.queue);
+    const auto selected=measure(best,true);
+    if (p.check_pair_output_realness()) {
+      p.pair_output_realness_checked=true;
+      p.pair_output_imag_fraction=selected.imag_energy/selected.n;
+    }
+    p.get(p.host_sizes.data(),p.sizes.data,blocks);
+    p.wait();
+    if (p.rate_guard)
+      for (unsigned i=0;i<blocks;++i)
+        if (p.expected[i]!=p.host_sizes[i].stored)
+          throw std::runtime_error("compqsim: pair byte quote disagrees with BIT/RZE packet");
+    if (!accepts(selected,offer)) return false;
     for (unsigned i=0;i<blocks;++i)
-      if (p.expected[i]!=p.host_sizes[i].stored)
-        throw std::runtime_error("compqsim: pair byte quote disagrees with BIT/RZE packet");
-  if (!accepts(selected,offer)) return reject(p.wire_fallback);
-  for (unsigned i=0;i<blocks;++i)
-    if (p.host_sizes[i].kind!=pair::native_block && !(p.host_sizes[i].kind==pair::zero_block && p.host_totals[i].n==0.))
-      return reject(p.wire_fallback);
+      if (p.host_sizes[i].kind!=pair::native_block && !(p.host_sizes[i].kind==pair::zero_block && p.host_totals[i].n==0.))
+        return false;
+    return true;
+  };
+  bool packed=pack_and_measure();
+  if (!packed && coarse_bound>0.f) {
+    ++p.knee_packed_reject;
+    best=coarse_bound;
+    coarse_bound=0.f;
+    std::copy(coarse_sizes.begin(),coarse_sizes.end(),p.expected.begin());
+    pinned::generate_labels(compact,scalars,best,p.labels.data,p.queue);
+    packed=pack_and_measure();
+  }
+  if (!packed) return reject(p.wire_fallback);
+  if (coarse_bound>0.f) {
+    ++p.knee_kept;
+    p.knee_octaves+=std::log2(double(coarse_bound)/best);
+  }
   hipLaunchKernelGGL(pack_outer,dim3(blocks),dim3(256),0,p.queue,
                      p.spinors.data,p.nested.data,p.sizes.data,p.compact_descriptors ? p.periods.data : nullptr,
                      bit,p.packets.data);
@@ -552,6 +1029,7 @@ bool NativePairCodec::encode_direction_batch(const std::vector<ConstComplexView>
   p.wait();
   const auto elapsed=time();
   ++p.kept;
+  if (rescued_shape) ++p.shape_rescued;
   ++p.axes[bit];
   p.work_ms+=elapsed;
   for (unsigned i=0;i<blocks;++i) {
@@ -589,7 +1067,7 @@ void NativePairCodec::decode(const NativeDecodeItem* items,std::size_t count) {
   auto& p=*impl_;
   if (!count || count>p.count) throw std::invalid_argument("compqsim: invalid pair reload batch");
   if (compression::is_real_projection_codec(items[0].meta->codec)) {
-    real_codec::decode(p, items, unsigned(count));
+    real_codec::decode(p, items, unsigned(count), p.queue, p.host_reload.data(), nullptr);
     return;
   }
   if (items[0].meta->codec == compression::kCodecTemplate) {
@@ -618,10 +1096,99 @@ void NativePairCodec::decode(const NativeDecodeItem* items,std::size_t count) {
   if (failures) throw std::runtime_error("compqsim: pair packet failed normal reload");
 }
 
+void NativePairCodec::configure_budget_baseline(double energy, std::uint64_t amplitudes) {
+  impl_->stage_energy=energy;
+  impl_->stage_amplitudes=amplitudes;
+}
+
+std::uint64_t NativePairCodec::real_comparison_quote() const {
+  return impl_->live_real_reference;
+}
+
+bool NativePairCodec::real_comparison_was_raw() const {
+  return impl_->live_real_reference_raw;
+}
+
+void NativePairCodec::configure_budget_route_window(long double direction, long double credit) {
+  if (auto* templates=impl_->templates.get()) {
+    templates->route_stock_affine_direction=direction;
+    templates->route_stock_credit=credit;
+  }
+}
+
+void NativePairCodec::configure_budget_route_stage(double energy,std::uint64_t amplitudes) {
+  if (auto* templates=impl_->templates.get()) {
+    templates->route_stage_energy=energy;
+    templates->route_stage_amplitudes=amplitudes;
+  }
+}
+
+int NativePairCodec::live_budget_real_route() const {
+  if (real_budget_route_mode()!=1) return 0;
+  if (impl_->live_real_route==RealBudgetRoute::kReal) return 1;
+  if (impl_->live_real_route==RealBudgetRoute::kStock) return -1;
+  return 0;
+}
+
+bool NativePairCodec::real_comparison_deferred() const {
+  return impl_->live_real_stock_deferred;
+}
+
+bool NativePairCodec::prefer_safe_stock() const {
+  return impl_->prefer_safe_stock;
+}
+
+void NativePairCodec::start_parallel_real_reload(const NativeDecodeItem* items, std::size_t count) {
+  auto& p=*impl_;
+  if (!count || count>p.count) throw std::invalid_argument("compqsim: invalid parallel Real reload batch");
+  if (!p.parallel_reload) p.parallel_reload=std::make_unique<ParallelRealReload>(p.count);
+  auto& async=*p.parallel_reload;
+  if (async.active) throw std::logic_error("compqsim: parallel Real reload already active");
+  pinned::check(hipEventRecord(async.ready,p.queue));
+  pinned::check(hipStreamWaitEvent(async.queue,async.ready,0));
+  async.active=true;
+  try {
+    real_codec::decode(p,items,unsigned(count),async.queue,async.descriptors,async.failures);
+  } catch (...) {
+    static_cast<void>(hipStreamSynchronize(async.queue));
+    async.active=false;
+    throw;
+  }
+}
+
+void NativePairCodec::finish_parallel_real_reload() {
+  auto& async=*impl_->parallel_reload;
+  if (!async.active) return;
+  const auto status=hipStreamSynchronize(async.queue);
+  async.active=false;
+  pinned::check(status);
+  if (*async.failures) throw std::runtime_error("compqsim: real-only packet failed normal reload");
+}
+
 void NativePairCodec::report_trial() {
   auto& p=*impl_;
   if (p.templates) p.templates->report();
+  if (p.route_real || p.route_stock)
+    std::fprintf(stderr,"PFPL_REAL_ROUTE real=%u stock=%u real_only=%u stock_only=%u\n",
+                 p.route_real,p.route_stock,p.routed_real,p.routed_stock);
+  p.route_real=p.route_stock=p.routed_real=p.routed_stock=0;
+  if (p.shared_real || p.shared_generic)
+    std::fprintf(stderr,"SHARED_PREKEY_ROUTE real=%u generic=%u unpriced=%u no_plan=%u "
+                        "real_fallback=%u real_encoded=%u\n",
+                 p.shared_real,p.shared_generic,p.shared_unpriced,p.shared_no_plan,
+                 p.shared_real_fallback,p.shared_real_encoded);
+  p.shared_real=p.shared_generic=p.shared_unpriced=0;
+  p.shared_no_plan=p.shared_real_fallback=p.shared_real_encoded=0;
   real_codec::report(p.real_stats);
+  if (p.real_priority_checked)
+    std::fprintf(stderr,"PAIR_REAL_PRIORITY checked=%u leaky=%u replaced=%u retained_leaky=%u "
+                        "added_bytes=%lld max_imag_fraction=%.12g\n",
+                 p.real_priority_checked,p.real_priority_leaky,p.real_priority_replaced,
+                 p.real_priority_leaky-p.real_priority_replaced,
+                 static_cast<long long>(p.real_priority_added_bytes),p.max_pair_output_imag_fraction);
+  p.real_priority_checked=p.real_priority_leaky=p.real_priority_replaced=0;
+  p.real_priority_added_bytes=0;
+  p.max_pair_output_imag_fraction=0.;
   if (!p.tried) return;
   std::fprintf(stderr,"PAIR_ENCODE windows=%u kept=%u projected=%u norm=%u centered=%u probes=%u shape_fallback=%u "
       "quality_fallback=%u wire_fallback=%u rate_fallback=%u model_limited=%u periodic=%u direction_bytes=%llu payload=%llu "
@@ -632,6 +1199,30 @@ void NativePairCodec::report_trial() {
   for (unsigned i=0;i<kBits;++i) std::fprintf(stderr,"%s%u",i?",":"",p.axes[i]);
   std::fputc('\n',stderr);
   p.tried=p.kept=p.projected=p.norm_fits=p.quant_probes=p.centered=0;
+  std::fprintf(stderr,"PAIR_SHAPE_BUDGET paced_reject=%u offer_reject=%u rescued=%u\n",
+               p.paced_shape_rejected,p.offer_shape_rejected,p.shape_rescued);
+  if (p.direct_paces || p.direct_quotes)
+    std::fprintf(stderr,"PAIR_DIRECT_BUDGET paces=%u quotes=%u rate_declines=%u\n",
+                 p.direct_paces,p.direct_quotes,p.direct_quote_declines);
+  if (p.knee_tested || p.knee_period_skipped)
+    std::fprintf(stderr,"PAIR_RATE_KNEE tested=%u kept=%u rate_reject=%u quality_reject=%u packed_reject=%u octaves=%.6f range_reject=%u period_skipped=%u\n",
+                 p.knee_tested,p.knee_kept,p.knee_rate_reject,p.knee_quality_reject,p.knee_packed_reject,p.knee_octaves,
+                 p.knee_range_reject,p.knee_period_skipped);
+  p.knee_tested=p.knee_kept=p.knee_rate_reject=p.knee_quality_reject=p.knee_packed_reject=0;
+  p.knee_range_reject=0;
+  if (p.descriptor_limited)
+    std::fprintf(stderr,"PAIR_DESCRIPTOR_PACE limited=%u mean_fraction=%.9f\n",
+                 p.descriptor_limited,p.descriptor_fraction_sum/p.descriptor_limited);
+  p.descriptor_limited=0;
+  p.descriptor_fraction_sum=0.;
+  p.knee_period_skipped=0;
+  p.knee_octaves=0.;
+  p.direct_paces=p.direct_quotes=p.direct_quote_declines=0;
+  if (p.pilot_reject_candidates)
+    std::fprintf(stderr,"PFPL_BUDGET_PAIR_REJECT candidates=%u skipped=%u audited=%u disagreed=%u\n",
+                 p.pilot_reject_candidates,p.pilot_reject_skipped,p.pilot_reject_audited,p.pilot_reject_missed);
+  p.pilot_reject_candidates=p.pilot_reject_skipped=p.pilot_reject_audited=p.pilot_reject_missed=0;
+  p.paced_shape_rejected=p.offer_shape_rejected=p.shape_rescued=0;
   p.shape_fallback=p.quality_fallback=p.wire_fallback=p.rate_fallback=0;
   p.limited=0;
   std::fill(std::begin(p.axes),std::end(p.axes),0u);

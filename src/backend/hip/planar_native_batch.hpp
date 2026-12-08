@@ -34,7 +34,7 @@ struct NativeBatchSlot {
   NativeWorkerStream worker;
   hippfpl::BatchCodecF32 codec;
   const hippfpl::BatchMemoryRequirements requirements;
-  DeviceBuffer inputs, packets, decoded;
+  DeviceBuffer inputs, packets, decoded, rate_literals;
   std::array<std::size_t, PlanarCodec::kPcodecBatchBlocks> lengths{};
   std::array<float, PlanarCodec::kPcodecBatchBlocks> packet_bounds{};
   std::array<const float*, PlanarCodec::kPcodecBatchBlocks> sources{};
@@ -53,13 +53,20 @@ struct NativeBatchSlot {
   }
   ~NativeBatchSlot() { static_cast<void>(hipStreamSynchronize(worker.handle)); }
   std::uint64_t device_bytes() const noexcept {
-    return inputs.bytes + packets.bytes + decoded.bytes + requirements.workspace_bytes;
+    return inputs.bytes + packets.bytes + decoded.bytes + rate_literals.bytes + requirements.workspace_bytes;
   }
   unsigned char* packet(std::size_t index) const {
     return static_cast<unsigned char*>(packets.data) + index * requirements.packet_stride;
   }
   float* decoded_plane(std::size_t index) const {
     return static_cast<float*>(decoded.data) + index * (requirements.input_stride / sizeof(float));
+  }
+  void prepare_rate_literals() {
+    if (!rate_literals.data) rate_literals.allocate(capacity * requirements.input_stride / 32);
+  }
+  std::uint64_t* literal_flags(std::size_t index) const {
+    return reinterpret_cast<std::uint64_t*>(static_cast<unsigned char*>(rate_literals.data) +
+                                           index * requirements.input_stride / 32);
   }
   int append(const float* source, bool gather_now) {
     if (count >= capacity)

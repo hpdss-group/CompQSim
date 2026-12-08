@@ -68,6 +68,9 @@ class ExecutionContext {
                                    const void* device_payload, std::uint64_t len) = 0;
   // 设备解码:槽位 rank 的载荷 → 工作集(Raw:no-op)。
   virtual void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) = 0;
+  // Reloads an independent prefix into its original workspace slots.
+  virtual std::size_t reload_group_native_bucketed(std::uint64_t,
+      const compression::CompressedBlock* const*, std::size_t) { return 0; }
   // Consumes a native prefix while the group holds its payload leases.
   virtual std::size_t reload_group_native(std::uint64_t,
       const compression::CompressedBlock* const*, std::size_t) { return 0; }
@@ -123,6 +126,12 @@ class ExecutionContext {
   }
   virtual void configure_pfpl_capture(std::size_t /*stage*/, unsigned /*attempt*/) {}
   virtual bool native_pair_enabled() const noexcept { return false; }
+  virtual void configure_abs_rate_stage(double, std::uint64_t) {}
+  virtual void configure_unified_stage_ceiling(double) {}
+  virtual void configure_unified_affine(long double, long double) {}
+  virtual bool unified_guarded_stage_state(long double&,long double&,long double&,long double&) const {
+    return false;
+  }
   virtual void configure_native_pair(double, double, double, std::size_t) {}
   // Single-rank visit geometry for the current optional orbit trial.
   // Unknown masks clear any trial-local partner state.

@@ -20,10 +20,15 @@ inline bool valid_payload(const unsigned char* payload, std::size_t length, std:
       bound_bits < 0x00800000u || bound_bits > 0x7effffffu)
     return false;
   if (length == raw_bytes) return true;
-  if (length + 8u >= raw_bytes || native_packet_le(payload + 8, 8) != bound_bits ||
+  const auto marker=native_packet_le(payload,4);
+  const bool dither=(marker & 0x80000000u)!=0;
+  if (dither ? ((marker|0x40000000u)!=(raw_bytes|0xc0000000u) ||
+      native_packet_le(payload+4,4)>=2147483647u || (native_packet_le(payload+12,4)&0x7fffffffu)>=2147483647u ||
+      native_packet_le(payload+8,4)!=bound_bits) : native_packet_le(payload + 8, 8)!=bound_bits) return false;
+  if (length + 8u >= raw_bytes ||
       !native_packet_valid(payload, length, raw_bytes, false, bound_bits)) return false;
   for (unsigned chunk = 0; chunk < raw_bytes / 16384u; ++chunk)
-    if (native_packet_le(payload + 16u + 2u * chunk, 2) < 2u) return false;
+    if ((native_packet_le(payload + 16u + 2u * chunk, 2)&0x7fffu) < 2u) return false;
   return true;
 }
 

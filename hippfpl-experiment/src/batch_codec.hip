@@ -1,4 +1,6 @@
 #include "hippfpl/batch_codec.hpp"
+#include <hippfpl/rate_probe.hpp>
+#include <hippfpl/dither_grid.hpp>
 #include "pcodec/detail/batch_backend.hpp"
 #include "pfpl/backend.hpp"
 #include "pfpl/batch_backend.hpp"
@@ -26,6 +28,21 @@ enum class Pending { idle, compression, decompression };
 std::size_t align8(std::size_t bytes) { return (bytes + 7) & ~std::size_t(7); }
 std::size_t chunks_for(std::size_t bytes) { return (bytes + batch_chunk_bytes - 1) / batch_chunk_bytes; }
 std::size_t pfpl_capacity(std::size_t bytes) { return 16 + 2 * chunks_for(bytes) + bytes; }
+
+std::size_t direct_quote_plan_bytes(CodecKind kind, std::size_t values, std::size_t packets) {
+  static const bool enabled = [] {
+    const auto on = [](const char* key) {
+      const auto* value = std::getenv(key);
+      return value && value[0] == '1' && value[1] == '\0';
+    };
+    return on("COMPQSIM_PFPL_BUDGET_LATE_PACK") && on("COMPQSIM_PFPL_BUDGET_LATE_PACK_DIRECT") &&
+           on("COMPQSIM_PFPL_RICE");
+  }();
+  if (!enabled || kind != CodecKind::kRaw || values != 2 * 65536) return 0;
+  return packets * chunks_for(values * sizeof(float)) * detail::batch_rice_groups *
+         detail::batch_deferred_rice_plan_bytes;
+}
+
 
 void check_encode_bound(float bound) {
   if (!(bound >= std::numeric_limits<float>::min() && bound <= std::numeric_limits<float>::max() / 2))
@@ -67,12 +84,14 @@ struct PinnedBuffer {
 
 template <bool CheckExtent, class Bounds>
 __global__ void prepare_packet(unsigned char* packets, std::size_t stride, int bytes,
-                               int chunks, Bounds bounds, int* offsets, int* sizes, bool rice_enabled) {
+                               int chunks, Bounds bounds, int* offsets, int* sizes, bool rice_enabled, bool shifted) {
   const std::size_t packet = blockIdx.x;
   auto* native = packets + packet * stride;
   auto* header = reinterpret_cast<unsigned long long*>(native);
-  header[0] = bytes;
-  header[1] = __float_as_uint(batch_packet_bound(bounds, packet));
+  if (!shifted) {
+    header[0]=bytes;
+    header[1]=__float_as_uint(batch_packet_bound(bounds,packet));
+  } else reinterpret_cast<unsigned*>(native)[2]=__float_as_uint(batch_packet_bound(bounds,packet));
   const auto* directory = reinterpret_cast<const unsigned short*>(native + 16);
   int position = 16 + 2 * chunks;
   int stock_position = position, rice_chunks = 0;
@@ -95,7 +114,7 @@ __global__ void prepare_packet(unsigned char* packets, std::size_t stride, int b
     offsets[packet * chunks + chunk] = position;
     position += extent;
   }
-  if (rice_chunks) header[1] |= static_cast<unsigned long long>(detail::batch_rice_tag) << 32;
+  if (rice_chunks) header[1] |= static_cast<unsigned long long>(shifted?0x80000000u:detail::batch_rice_tag) << 32;
   // CompQSim's AOS preview can decline an otherwise valid nested packet when
   // the stock packet plus its eight parameter bytes would be whole-block Raw.
   const bool preserve_raw = rice_chunks && stock_position + 8 >= bytes && position + 8 < bytes;
@@ -106,10 +125,12 @@ __global__ void prepare_packet(unsigned char* packets, std::size_t stride, int b
 template <bool CheckExtent>
 __global__ void compact_packet(const unsigned char* scratch, unsigned char* packets,
                                std::size_t input_stride, std::size_t packet_stride,
-                               const int* offsets, int chunks, const int* sizes) {
+                               const int* offsets, int chunks, const int* sizes, int deferred_raw_bytes = 0) {
   const std::size_t packet = blockIdx.y;
   if constexpr (CheckExtent) {
-    if (!sizes[packet]) return;
+    const auto encoded = sizes[packet];
+    if (!encoded || (deferred_raw_bytes && ((encoded & (1 << 26)) ||
+        (encoded & detail::batch_rice_size_mask) + 8 >= deferred_raw_bytes))) return;
   }
   const int chunk = blockIdx.x;
   auto* native = packets + packet * packet_stride;
@@ -153,9 +174,10 @@ __global__ void check_packet(const unsigned char* packets, std::size_t stride, i
   __shared__ bool layout_ok, has_rice;
   if (threadIdx.x == 0) {
     statuses[packet] = 1;
-    const bool tagged = unsigned(header[1] >> 32) == detail::batch_rice_tag;
+    const bool shifted=(unsigned(header[0])>>31)!=0;
+    const bool tagged=shifted?bool(header[1]>>63):unsigned(header[1]>>32)==detail::batch_rice_tag;
     bool valid = stored >= frame && stored <= frame + bytes &&
-                 header[0] == static_cast<unsigned long long>(bytes) &&
+                 (shifted ? (unsigned(header[0])&detail::dgrid_bytes_mask)==unsigned(bytes) && allow_rice : header[0]==static_cast<unsigned long long>(bytes)) &&
                  eb >= FLT_MIN && eb <= FLT_MAX / 2 &&
                  (required_bound == 0.0 || double(eb) == required_bound) && (!tagged || allow_rice);
     int position = frame;
@@ -207,7 +229,8 @@ BatchMemoryRequirements BatchCodecF32::estimate(CodecKind kind, std::size_t valu
       const auto bytes = values * sizeof(float);
       const auto stride = align8(bytes);
       return {stride, align8(pfpl_capacity(bytes)),
-              max_packets * (stride + (chunks_for(bytes) + 2) * sizeof(int)),
+              max_packets * (stride + (chunks_for(bytes) + 2) * sizeof(int)) +
+                  direct_quote_plan_bytes(kind, values, max_packets),
               max_packets * sizeof(int)};
     }
     case CodecKind::kPcodec: {
@@ -235,12 +258,13 @@ struct BatchCodecF32::Impl {
   const int bytes, chunks;
   const hipStream_t stream;
   const pcodec::detail::BatchBackend* pcodec;
-  DeviceBuffer scratch, offsets, sizes, statuses;
+  DeviceBuffer scratch, offsets, sizes, statuses, deferred_rice_plans;
   PinnedBuffer host_sizes, host_statuses;
   int device = 0;
   void* model_workspace = nullptr;
   std::size_t active = 0;
   Pending pending = Pending::idle;
+  void* deferred_packet_buffer = nullptr;
 
   Impl(CodecKind kind, std::size_t values, std::size_t count, hipStream_t borrowed,
        BatchMemoryRequirements requirements)
@@ -258,10 +282,11 @@ struct BatchCodecF32::Impl {
         offsets(pcodec ? 0 : count * chunks * sizeof(int)),
         sizes(count * (pcodec ? sizeof(unsigned long long) : sizeof(int))),
         statuses(pcodec ? 0 : count * sizeof(int)),
+        deferred_rice_plans(direct_quote_plan_bytes(kind, values, count)),
         host_sizes(sizes.bytes), host_statuses(pcodec ? count * sizeof(int) : 0) {
     checked(hipGetDevice(&device));
     if (pcodec) model_workspace = pcodec->create(count * memory.input_stride);
-    const auto workspace = scratch.bytes + offsets.bytes + sizes.bytes + statuses.bytes +
+    const auto workspace = scratch.bytes + offsets.bytes + sizes.bytes + statuses.bytes + deferred_rice_plans.bytes +
         (pcodec ? pcodec->workspace(model_workspace) : 0);
     if (workspace != memory.workspace_bytes ||
         host_sizes.bytes + host_statuses.bytes != memory.host_workspace_bytes) {
@@ -305,7 +330,9 @@ struct BatchCodecF32::Impl {
 
   template <class Bounds>
   void launch_pfpl_compression(const float* input, void* packets, std::size_t count, const Bounds& bounds,
-                               float* preview) {
+                               float* preview, bool defer_payload = false) {
+    const bool deferred = defer_payload && preview && rice_enabled;
+    deferred_packet_buffer = deferred ? packets : nullptr;
     active = count;
     pending = Pending::compression;
     const auto stride = memory.packet_stride;
@@ -316,18 +343,20 @@ struct BatchCodecF32::Impl {
     detail::encode_batch_chunks(use_xor, input, scratch_bytes, data, bytes, chunks,
                                 memory.input_stride, stride, count, bounds, stream, preview,
                                 preview && rice_enabled ? encoded_offsets : nullptr,
-                                preview && predict_enabled ? encoded_sizes : nullptr);
+                                preview && predict_enabled ? encoded_sizes : nullptr, deferred,
+                                deferred ? deferred_rice_plans.data : nullptr);
     if (preview) {
       prepare_packet<true, Bounds><<<count, 1, 0, stream>>>(
           data, stride, bytes, chunks, bounds, encoded_offsets, encoded_sizes,
-          preview && rice_enabled);
+          preview && rice_enabled,preview && !use_xor && detail::in_dither_grid_scope());
       checked(hipGetLastError());
-      compact_packet<true><<<dim3(chunks, count), kCopyThreads, 0, stream>>>(
-          scratch_bytes, data, memory.input_stride, stride, encoded_offsets, chunks, encoded_sizes);
+      if (!deferred)
+        compact_packet<true><<<dim3(chunks, count), kCopyThreads, 0, stream>>>(
+            scratch_bytes, data, memory.input_stride, stride, encoded_offsets, chunks, encoded_sizes);
     } else {
       prepare_packet<false, Bounds><<<count, 1, 0, stream>>>(
           data, stride, bytes, chunks, bounds, encoded_offsets, encoded_sizes,
-          preview && rice_enabled);
+          preview && rice_enabled,preview && !use_xor && detail::in_dither_grid_scope());
       checked(hipGetLastError());
       compact_packet<false><<<dim3(chunks, count), kCopyThreads, 0, stream>>>(
           scratch_bytes, data, memory.input_stride, stride, encoded_offsets, chunks, nullptr);
@@ -354,6 +383,7 @@ struct BatchCodecF32::Impl {
     }
     active = count;
     pending = Pending::decompression;
+    deferred_packet_buffer = nullptr;
     auto* encoded_offsets = offsets.as<int>();
     auto* decoded_statuses = statuses.as<int>();
     const auto* data = static_cast<const unsigned char*>(packets);
@@ -392,7 +422,7 @@ void BatchCodecF32::submit_compression(const float* input, void* packets, std::s
 }
 
 void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
-                                      float bound, float* encoded_preview) {
+                                      float bound, float* encoded_preview, bool defer_payload) {
   auto& p = *impl_;
   p.require_submit(input, packets, packets, count);
   p.require_preview(input, packets, encoded_preview);
@@ -404,7 +434,7 @@ void BatchCodecF32::submit_compression(const float* input, void* packets, std::s
                      p.host_sizes.as<unsigned long long>(), stream());
     return;
   }
-  p.launch_pfpl_compression(input, packets, count, bound, encoded_preview);
+  p.launch_pfpl_compression(input, packets, count, bound, encoded_preview, defer_payload);
 }
 
 void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
@@ -414,6 +444,31 @@ void BatchCodecF32::submit_compression(const float* input, void* packets, std::s
   if (p.pcodec) throw std::invalid_argument("Only PFPL supports distinct packet bounds");
   p.require_preview(input, packets, encoded_preview);
   p.launch_pfpl_compression(input, packets, count, packet_bounds_copy(packet_bounds, count), encoded_preview);
+}
+
+bool BatchCodecF32::materialize_compression(void* packets, hipStream_t consumer_stream) {
+  auto& p = *impl_;
+  if (!p.deferred_packet_buffer) return false;
+  p.require_device();
+  if (!consumer_stream || p.pending != Pending::idle || packets != p.deferred_packet_buffer)
+    throw std::logic_error("Deferred PFPL payload requires a finished matching quote");
+  auto* data = static_cast<unsigned char*>(packets);
+  auto* scratch = p.scratch.as<unsigned char>();
+  const auto* sizes = p.sizes.as<int>();
+  const auto stride = p.memory.packet_stride;
+  if (p.deferred_rice_plans.data) {
+    detail::emit_deferred_direct_chunks(scratch, data, p.bytes, p.chunks, p.memory.input_stride,
+        stride, p.active, sizes, p.offsets.as<int>(), p.deferred_rice_plans.data,
+        p.predict_enabled, consumer_stream);
+  } else {
+    detail::emit_deferred_chunks(scratch, data, p.bytes, p.chunks, p.memory.input_stride,
+                                 stride, p.active, sizes, p.predict_enabled, consumer_stream);
+    compact_packet<true><<<dim3(p.chunks, p.active), kCopyThreads, 0, consumer_stream>>>(
+        scratch, data, p.memory.input_stride, stride, p.offsets.as<int>(), p.chunks, sizes, p.bytes);
+    checked(hipGetLastError());
+  }
+  p.deferred_packet_buffer = nullptr;
+  return true;
 }
 
 void BatchCodecF32::finish_compression(std::size_t* lengths, bool defer_invalid_extent) {

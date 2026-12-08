@@ -197,11 +197,6 @@ bool certified_stage_common_gain(const CertifiedStageLimits& limits,
       uw::down(ratio_lo*angular)>uw::up(limits.slope-limits.direction);
 }
 
-bool source_retirement_enabled() {
-  const auto* value = std::getenv("COMPQSIM_UNIFIED_RETIRE_SOURCE");
-  return value && std::strcmp(value, "1") == 0;
-}
-
 // Each original packet has its direct use plus one use for every alias that
 // reloads it. An already prefetched group retains its counts until its window
 // finishes, including the device read fence in GroupOperation.
@@ -1357,17 +1352,18 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   if (budget_stage_control && !context.native_pair_enabled())
     throw std::invalid_argument("budget stage control requires the PFPL device offer channel");
   // A zero bound signals that the codecs must consume the dimensionless offer.
+  const auto* old_retirement = std::getenv("COMPQSIM_UNIFIED_RETIRE_SOURCE");
+  if (old_retirement && std::strcmp(old_retirement, "1") == 0)
+    throw std::invalid_argument("COMPQSIM_UNIFIED_RETIRE_SOURCE is retired; use certified source retirement");
   const bool certified_commit = certified_commit_requested();
-  const bool certified_retirement = certified_retirement_requested();
-  const bool traditional_retirement = source_retirement_enabled();
+  const bool retire_source = certified_retirement_requested();
   const bool stage_gain_enabled=compression::unified_window::stage_gain_requested();
-  const bool retire_source = certified_retirement || traditional_retirement;
   if (stage_gain_enabled && !certified_commit)
     throw std::invalid_argument("stage common gain requires the guarded certified RSS pilot");
-  if (certified_retirement && (!certified_commit || traditional_retirement))
+  if (retire_source && !certified_commit)
     throw std::invalid_argument("certified source retirement requires the certified commit arm");
   if (certified_commit &&
-      (traditional_retirement || R!=1 || !budget_stage_control || !context.native_pair_enabled() ||
+      (R!=1 || !budget_stage_control || !context.native_pair_enabled() ||
        options.codec!=compression::kCodecPFPLRaw ||
        options.fidelity_strategy!=FidelityStrategy::kRss ||
        options.fidelity_layout!=FidelityLayout::kInterleaved || b!=16 ||
@@ -1379,19 +1375,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
        compression::unified_window::mode()!=compression::unified_window::Mode::legacy_credit))
     throw std::invalid_argument("guarded windows require the affine legacy-credit stage configuration");
   if (compression::unified_window::affine_requested() &&
-      ((retire_source && !certified_retirement) || !budget_stage_control ||
+      (!budget_stage_control ||
        compression::unified_window::mode()!=compression::unified_window::Mode::legacy_credit))
-    throw std::invalid_argument("affine window pilot requires chart legacy-credit with source retention");
-  if (retire_source) {
-    const auto* budget = std::getenv("COMPQSIM_PFPL_BUDGET_ONLY");
-    if (R != 1 || !budget_stage_control || !context.native_pair_enabled() ||
-        options.codec != compression::kCodecPFPLRaw ||
-        options.fidelity_strategy != FidelityStrategy::kRss ||
-        options.fidelity_layout != FidelityLayout::kInterleaved ||
-        !budget || std::strcmp(budget, "1") != 0 ||
-        compression::unified_window::mode() == compression::unified_window::Mode::off)
-      throw std::invalid_argument("source retirement requires certified single-rank PFPLRaw RSS-AOS");
-  }
+    throw std::invalid_argument("affine windows require budget stage control and legacy-credit mode");
   const double initial_abs_bound = budget_stage_control ? 0.0 :
       options.fidelity_error_budget * std::exp2(-.5 * double(plan.layout.num_qubits));
   const auto* triangle_mode = std::getenv("COMPQSIM_COMPARE_TRIANGLE");

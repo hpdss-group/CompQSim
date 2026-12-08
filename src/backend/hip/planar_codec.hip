@@ -1728,8 +1728,12 @@ struct RateEncodeOptions {
                                        slot->packet_bounds.data(), reconstruction);
       } else if (preview) {
         if (abs_free_candidate) {
-          slot->prepare_rate_literals();
-          const RateEncodeOptions options(abs_rate_price, slot->literal_flags(0));
+          std::uint64_t* literal_flags = nullptr;
+          if (!compression::unified_window::stage_gain_requested()) {
+            slot->prepare_rate_literals();
+            literal_flags = slot->literal_flags(0);
+          }
+          const RateEncodeOptions options(abs_rate_price, literal_flags);
           slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction,
                                          late_pack_enabled());
         } else {

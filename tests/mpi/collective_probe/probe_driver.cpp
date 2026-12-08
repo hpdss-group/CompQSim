@@ -10,7 +10,7 @@
 // 期望表口径 = 正式路径(契约检查/统计均关闭):
 //   simulate(budget==0): 每窗口 1 次交换 × (Alltoall + Alltoallv) 描述
 //     协商,无任何 Allreduce/Allgather/Bcast;窗口数 W = Σ_stages ceil(组数/R)
-//     (budget==0 直接采用候选窗口,候选 = min(剩余组数, R))。
+//     (budget==0 直接采用候选窗口,候选 = min(剩余组数, R))。单 rank 无需空交换描述。
 //   simulate(budget 充足): 每窗口额外 MIN(宽度) + AND(预取) 两次 Allreduce。
 //   冷单块 amplitude: owner 解码 + 振幅 Bcast(长度+数据)= 2 次 Bcast,
 //     位精确不经算术。
@@ -180,6 +180,7 @@ int main(int argc, char** argv) {
   Options options1m = base_options();
   options1m.window_host_budget_mb = 1;  // 充足预算:整候选窗口可容纳(本电路足印 << 1MiB)
   const std::uint64_t W = derive_windows(circuit, options0, info.size);
+  const auto descriptor_rounds = info.size == 1 ? 0ULL : W;
   if (g_rank == 0) {
     std::printf("probe scenario: n=8 b=2 g=4 raw, ranks=%d, windows(W)=%llu, mode=%s\n",
                 info.size, static_cast<unsigned long long>(W),
@@ -200,7 +201,7 @@ int main(int argc, char** argv) {
   {
     // ③:回送交换已删除 —— 每窗口仅输入交换(owner→executor 旧持有者
     // →executor)1 轮描述协商;budget==0 且正式构建无准入 MIN。
-    const unsigned long long want[5] = {0, W, W, 0, 0};
+    const unsigned long long want[5] = {0, descriptor_rounds, descriptor_rounds, 0, 0};
     ok = report("simulate-budget0", snapshot(), want, assert_mode) && ok;
   }
 
@@ -214,7 +215,7 @@ int main(int argc, char** argv) {
     }();
     // Width and prefetch are distinct component-wise reductions; packing them
     // into lexicographic MIN cannot implement both decisions correctly.
-    const unsigned long long want[5] = {2 * W, W, W, 0, 0};
+    const unsigned long long want[5] = {2 * W, descriptor_rounds, descriptor_rounds, 0, 0};
     ok = report("simulate-budget1m", snapshot(), want, assert_mode) && ok;
     // 数值自检(区间外):缩窗不变性。
     const C a = r1.amplitude(3);

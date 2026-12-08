@@ -330,6 +330,11 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   auto op = std::make_unique<Op>();
   op->ex = st_.get();
 
+  // Empty singleton rounds still own the slot until complete() or abandon().
+  if (st_->size == 1 && outbound.empty()) {
+    return ExchangeOperation::make(std::move(op));
+  }
+
   // 打包(dst 越界守卫两构建都保留,单分支轻量守卫;契约构建的本地失败
   // —— 含打包抛错与超界遍历 —— 延迟到就绪确认协同失败,正式构建直接
   // 抛出链,由执行区统一 Abort)。

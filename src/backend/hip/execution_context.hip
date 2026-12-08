@@ -1212,11 +1212,6 @@ class HipExecutionContext : public ExecutionContext {
     return codecs_.codec()->prepare_encode_batch(inputs, trial_bound_, after_submit, user);
   }
 
-  void prepare_group_encode_batch(std::uint64_t first_rank, std::uint64_t remaining,
-                                  void (*after_submit)(void*) = nullptr, void* user = nullptr) override {
-    prepare_group_encode_batch_for_ids(first_rank,remaining,nullptr,after_submit,user);
-  }
-
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,
       const BlockId* ids, void (*after_submit)(void*), void* user) override {
     lowrank_block_ = ids && remaining ? *ids : ~BlockId{0};

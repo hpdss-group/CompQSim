@@ -87,12 +87,8 @@ class ExecutionContext {
   virtual EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits) = 0;
   // Prepare immutable post-gate slots for ordered encode/persist. An optional
   // host callback runs synchronously after batch submission, before its wait.
-  virtual void prepare_group_encode_batch(std::uint64_t, std::uint64_t,
-                                          void (*)(void*) = nullptr, void* = nullptr) {}
-  virtual void prepare_group_encode_batch_for_ids(std::uint64_t first, std::uint64_t remaining,
-      const BlockId*, void (*after)(void*) = nullptr, void* user = nullptr) {
-    prepare_group_encode_batch(first,remaining,after,user);
-  }
+  virtual void prepare_group_encode_batch_for_ids(std::uint64_t, std::uint64_t,
+      const BlockId*, void (*)(void*) = nullptr, void* = nullptr) {}
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;
   // ①同步语义 —— 返回即字节就绪)。同一结果至多 persist 一次(重复或
   // 陈旧结果抛 std::invalid_argument)。

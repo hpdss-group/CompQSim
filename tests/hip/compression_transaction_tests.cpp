@@ -75,9 +75,9 @@ class RejectingContext final : public ExecutionContext {
   void set_valid_range(std::uint64_t n) override { real_->set_valid_range(n); }
   void scale_working_set(std::complex<double> f) override { real_->scale_working_set(f); }
   EncodedResult encode_block(std::uint64_t rank, std::uint32_t b) override { return real_->encode_block(rank, b); }
-  void prepare_group_encode_batch(std::uint64_t first, std::uint64_t count,
-      void (*callback)(void*) = nullptr, void* user = nullptr) override {
-    real_->prepare_group_encode_batch(first, count, callback, user);
+  void prepare_group_encode_batch_for_ids(std::uint64_t first, std::uint64_t count,
+      const BlockId* ids, void (*callback)(void*), void* user) override {
+    real_->prepare_group_encode_batch_for_ids(first, count, ids, callback, user);
   }
   void persist(const EncodedResult& r, std::byte* p, std::uint64_t n) override { real_->persist(r, p, n); }
   void persist_to_device(const EncodedResult& r, void* p, std::uint64_t n) override { real_->persist_to_device(r, p, n); }

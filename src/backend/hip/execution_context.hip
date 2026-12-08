@@ -543,7 +543,6 @@ class HipExecutionContext : public ExecutionContext {
     lowrank_stage_ = stage;
     shadow_window_=0;
     lowrank_pair_pricing_ = {};
-    lowrank_pair_joint_audit_ = {};
     lowrank_offer_ = {direction,lo,hi,true};
     lowrank_tried_ = lowrank_kept_ = lowrank_real_ = 0;
     lowrank_before_ = lowrank_after_ = 0;
@@ -749,13 +748,6 @@ class HipExecutionContext : public ExecutionContext {
           static_cast<unsigned long long>(unified_post_skipped_),
           static_cast<unsigned long long>(unified_alias_rejected_),unified_credit_);
     unified_batches_=unified_structure_rejected_=unified_post_skipped_=unified_alias_rejected_=0;
-    if (lowrank_pair_joint_audit_.rejected) {
-      const auto& a=lowrank_pair_joint_audit_;
-      std::fprintf(stderr,"LOWRANK_PAIR_JOINT_AUDIT stage=%zu windows=%u rejected=%u solo_after=%u "
-                          "complementary_pairs=%u coverable=%u windows_with_pair=%u best_pair_saved=%llu\n",
-                   lowrank_stage_,a.windows,a.rejected,a.solo_after,a.complementary_pairs,a.coverable,
-                   a.windows_with_pair,static_cast<unsigned long long>(a.best_pair_saved));
-    }
     if (lowrank_pair_pricing_.windows) {
       const auto& p=lowrank_pair_pricing_;
       std::fprintf(stderr,"LOWRANK_PAIR_PRICED stage=%zu windows=%u eligible=%u fitted=%u kept=%u "
@@ -1841,16 +1833,6 @@ class HipExecutionContext : public ExecutionContext {
     const auto fitted=lowrank_front_stats_.fit-prior;
     lowrank_tried_+=fitted;
     pricing.fitted+=fitted;
-    static const bool audit_joint=[] {
-      const auto* value=std::getenv("COMPQSIM_LOWRANK_PRICE_PAIR_JOINT_AUDIT");
-      return value && std::strcmp(value,"1")==0;
-    }();
-    constexpr std::size_t max_audit_blocks=64;
-    struct SwapDelta {
-      long double n, q, error;
-      std::uint64_t saved;
-    };
-    std::vector<SwapDelta> rejected;
     for (std::size_t i=0;i<candidates.size();++i) {
       const auto& candidate=candidates[i];
       if (!candidate) continue;
@@ -1863,12 +1845,6 @@ class HipExecutionContext : public ExecutionContext {
       // A locally valid replacement may still exhaust slack used by other incumbents.
       if (!accepted(n_next,q_next,error_next)) {
         ++pricing.joint_rejected;
-        if (audit_joint && candidates.size()<=max_audit_blocks) {
-          const auto saved=prices[i]-communication::kEnvelopePrefixSize-candidate.payload_bytes;
-          rejected.push_back({static_cast<long double>(after.n)-before.n,
-                              static_cast<long double>(after.o)-before.o,
-                              static_cast<long double>(after.e)-before.e,saved});
-        }
         continue;
       }
       n=n_next;
@@ -1877,33 +1853,6 @@ class HipExecutionContext : public ExecutionContext {
       lowrank_priced_pair_results_[slot]=candidate;
       ++pricing.kept;
       pricing.saved+=prices[i]-communication::kEnvelopePrefixSize-candidate.payload_bytes;
-    }
-    if (!rejected.empty()) {
-      auto& audit=lowrank_pair_joint_audit_;
-      ++audit.windows;
-      audit.rejected+=unsigned(rejected.size());
-      std::array<bool,max_audit_blocks> solo{}, covered{};
-      for (std::size_t i=0;i<rejected.size();++i) {
-        const auto& a=rejected[i];
-        solo[i]=accepted(n+a.n,q+a.q,error+a.error);
-        audit.solo_after+=solo[i];
-      }
-      std::uint64_t best=0;
-      for (std::size_t i=0;i<rejected.size();++i) {
-        if (solo[i]) continue;
-        const auto& a=rejected[i];
-        for (std::size_t j=i+1;j<rejected.size();++j) {
-          if (solo[j]) continue;
-          const auto& b=rejected[j];
-          if (!accepted(n+a.n+b.n,q+a.q+b.q,error+a.error+b.error)) continue;
-          ++audit.complementary_pairs;
-          covered[i]=covered[j]=true;
-          best=std::max(best,a.saved+b.saved);
-        }
-      }
-      audit.coverable+=unsigned(std::count(covered.begin(),covered.end(),true));
-      audit.windows_with_pair+=best>0;
-      audit.best_pair_saved+=best;
     }
     lowrank_batch_ms_=milliseconds_since(started);
     lowrank_front_ms_+=lowrank_batch_ms_;
@@ -2067,10 +2016,6 @@ class HipExecutionContext : public ExecutionContext {
     unsigned windows=0, eligible=0, fitted=0, kept=0, joint_rejected=0;
     std::uint64_t saved=0;
   } lowrank_pair_pricing_;
-  struct {
-    unsigned windows=0, rejected=0, solo_after=0, complementary_pairs=0, coverable=0, windows_with_pair=0;
-    std::uint64_t best_pair_saved=0;
-  } lowrank_pair_joint_audit_;
   std::vector<b16_lowrank::Candidate> lowrank_priced_pair_results_;
   CodecSession codecs_;
   backend::hip::orbit_alias::Trial orbit_alias_trial_;

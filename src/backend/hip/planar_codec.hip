@@ -604,13 +604,13 @@ struct PlanarCodec::Impl {
   long double unified_window_credit = 0., unified_window_budget = 0.;
   bool unified_preserve_nomination = false;
   double unified_stage_direction=0.;
-  long double unified_affine_direction=0.L, unified_affine_slope=0.L;
+  long double unified_affine_direction=0.L, unified_affine_slope=0.L, unified_stage_gain_cap=-1.L;
 
   bool unified_allows(long double n, long double q, long double error) const {
     namespace uw = compression::unified_window;
     if (uw::guarded_requested())
       return uw::guarded_proposal_accepts({n,q,error},unified_affine_direction,unified_affine_slope,
-          abs_free_offer[1],abs_free_offer[2],unified_window_credit);
+          abs_free_offer[1],abs_free_offer[2],unified_window_credit,unified_stage_gain_cap);
     if (unified_affine_slope>0.L)
       return error-unified_affine_slope*(q-n) <=
           unified_affine_direction*n+std::max(0.L,unified_window_credit);
@@ -3105,19 +3105,23 @@ void PlanarCodec::report_block_abs_trial() noexcept {
 #endif
 }
 
-void PlanarCodec::configure_unified_window_credit(long double credit, bool preserve_nomination, double direction, long double affine_direction, long double affine_slope) {
+void PlanarCodec::configure_unified_window_credit(long double credit, bool preserve_nomination, double direction,
+                                                   long double affine_direction, long double affine_slope,
+                                                   long double stage_gain_cap) {
 #if COMPQSIM_HIPPFPL
   impl_->unified_window_credit = credit;
   impl_->unified_preserve_nomination = preserve_nomination;
   impl_->unified_stage_direction = direction;
   impl_->unified_affine_direction = affine_direction;
   impl_->unified_affine_slope = affine_slope;
+  impl_->unified_stage_gain_cap = stage_gain_cap;
 #else
   (void)credit;
   (void)preserve_nomination;
   (void)direction;
   (void)affine_direction;
   (void)affine_slope;
+  (void)stage_gain_cap;
 #endif
 }
 

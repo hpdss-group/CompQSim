@@ -116,7 +116,7 @@ class Trial {
                     std::vector<compression::BlockQuality>& quality,
                     long double* credit=nullptr, long double direction=0., long double lo=1., long double hi=1.,
                     std::uint64_t* rejected=nullptr, long double norm_slope=0.L,
-                    long double incoming_guarded_credit=0.L) {
+                    long double incoming_guarded_credit=0.L, long double stage_gain_cap=-1.L) {
     if (!enabled() || outputs.empty() || quality.size()<outputs.size()) return;
     const auto first = quality.size()-outputs.size();
     namespace uw = compression::unified_window;
@@ -125,7 +125,7 @@ class Trial {
     if (credit && !guarded)
       for (std::size_t i=first; i<quality.size(); ++i) total.add(quality[i].moments);
     const auto guarded_group_ok=[&](const uw::Moments& final,uw::GuardedCreditUpdate& update) {
-      return uw::guarded_proposal_accepts(final,direction,norm_slope,lo,hi,incoming_guarded_credit,&update);
+      return uw::guarded_proposal_accepts(final,direction,norm_slope,lo,hi,incoming_guarded_credit,stage_gain_cap,&update);
     };
     const auto install = [&](unsigned i, unsigned owner, bool zero, const compression::BlockQuality& selected) {
       if (guarded) {

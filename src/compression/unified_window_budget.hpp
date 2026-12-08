@@ -136,14 +136,20 @@ inline long double stage_gain_residual_cap(long double direction,long double slo
   return std::max(0.L,down(down(slope-up(target/lower))-stage_gain_sine_pad));
 }
 
+inline long double guarded_stage_gain_cap(long double direction,long double slope,long double hi) {
+  if (!(direction>=0.L && slope>direction && std::isfinite(slope) &&
+        hi>=1.L && std::isfinite(hi)))
+    return -std::numeric_limits<long double>::infinity();
+  return stage_gain_residual_cap(direction,slope,hi);
+}
+
 inline long double guarded_proposal_credit(const Moments& m,long double direction,
-                                           long double slope,long double hi) {
+                                           long double slope,long double stage_gain_cap) {
   if (!stage_gain_requested()) return guarded_credit(m,direction,slope);
-  if (!guarded_valid(m) || !(direction>=0.L && slope>direction && std::isfinite(slope)
-                           && hi>=1.L && std::isfinite(hi)))
+  if (!guarded_valid(m) || !(stage_gain_cap>=0.L))
     return -std::numeric_limits<long double>::infinity();
   if (m.error==0.L && !m.n) return 0.L;
-  const auto allowance=down(stage_gain_residual_cap(direction,slope,hi)*moment_lower(m.n));
+  const auto allowance=down(stage_gain_cap*moment_lower(m.n));
   return (m.error==0.L && allowance<=0.L) ? 0.L : down(allowance-moment_upper(m.error));
 }
 
@@ -154,14 +160,20 @@ struct GuardedCreditUpdate {
 
 inline bool guarded_proposal_accepts(const Moments& m,long double direction,long double slope,
                                      long double lo,long double hi,long double incoming,
-                                     GuardedCreditUpdate* update=nullptr) {
+                                     long double stage_gain_cap,GuardedCreditUpdate* update=nullptr) {
   if (!std::isfinite(incoming) || incoming<0.L ||
       (!stage_gain_requested() && !guarded_norm(m,lo,hi))) return false;
-  const auto earned=guarded_proposal_credit(m,direction,slope,hi);
+  const auto earned=guarded_proposal_credit(m,direction,slope,stage_gain_cap);
   const auto balance=guarded_add(incoming,earned);
   if (!(balance>=0.L)) return false;
   if (update) *update={earned,balance};
   return true;
+}
+
+inline bool guarded_proposal_accepts(const Moments& m,long double direction,long double slope,
+                                     long double lo,long double hi,long double incoming) {
+  const auto cap=stage_gain_requested() ? guarded_stage_gain_cap(direction,slope,hi) : 0.L;
+  return guarded_proposal_accepts(m,direction,slope,lo,hi,incoming,cap);
 }
 
 // Taylor remainders for |x|<=1/2. exp tail after degree four is at

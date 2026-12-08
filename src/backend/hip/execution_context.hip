@@ -590,7 +590,7 @@ class HipExecutionContext : public ExecutionContext {
       const auto direction=unified_charge_direction();
       orbit_alias_trial_.finish_group(group,blocks,trial_quality_, &unified_credit_,direction,
           pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],&unified_alias_rejected_,
-          unified_affine_slope_,unified_guarded_group_credit_);
+          unified_affine_slope_,unified_guarded_group_credit_,unified_stage_gain_cap_);
     } else orbit_alias_trial_.finish_group(group,blocks,trial_quality_);
     if (shadow_debit_enabled() && collect_quality_ && !exact_trial_) {
       for (const auto& block : blocks) {
@@ -1264,7 +1264,7 @@ class HipExecutionContext : public ExecutionContext {
     if (pfpl_preview) {
       codecs_.codec()->configure_abs_rate_stage(abs_rate_energy_, abs_rate_amplitudes_);
       codecs_.codec()->configure_unified_window_credit(unified_available_credit(),orbit_alias_trial_.enabled(),unified_direction(),
-                                                       unified_affine_direction_,unified_affine_slope_);
+                                                       unified_affine_direction_,unified_affine_slope_,unified_stage_gain_cap_);
     }
     if (pfpl_preview)
       codecs_.codec()->configure_pfpl_zero_guard(
@@ -2061,6 +2061,7 @@ class HipExecutionContext : public ExecutionContext {
   long double unified_credit_=0.;
   double unified_direction_=0.;
   long double unified_affine_direction_=0.L, unified_affine_slope_=0.L;
+  long double unified_stage_gain_cap_=-1.L;
   long double unified_orbit_owner_credit_=0.L;
   long double unified_guarded_group_credit_=0.L;
   bool unified_orbit_owner_=false;
@@ -2092,6 +2093,9 @@ class HipExecutionContext : public ExecutionContext {
   void configure_unified_affine(long double direction, long double slope) override {
     unified_affine_direction_=direction;
     unified_affine_slope_=slope;
+    namespace uw = compression::unified_window;
+    unified_stage_gain_cap_=uw::guarded_requested() && uw::stage_gain_requested()
+        ? uw::guarded_stage_gain_cap(direction,slope,pfpl_zero_guard_offer_[2]) : -1.L;
   }
 
   long double unified_charge_direction() const {
@@ -2118,7 +2122,7 @@ class HipExecutionContext : public ExecutionContext {
     const auto direction=unified_charge_direction();
     if (uw::guarded_requested())
       return uw::guarded_proposal_accepts(moments,direction,unified_affine_slope_,
-          pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],unified_available_credit(),update);
+          pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],unified_available_credit(),unified_stage_gain_cap_,update);
     return uw::accepts(moments, direction, pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2],
                        uw::allowance(direction, moments.n, unified_slot_energy(count), unified_available_credit()),
                        unified_affine_slope_);

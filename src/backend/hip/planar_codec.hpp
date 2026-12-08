@@ -92,7 +92,9 @@ class PlanarCodec {
       std::optional<compression::unified_window::Moments>* final_moments = nullptr);
   static bool pfpl_encode_preview_enabled();
   void configure_pfpl_direct(double target_squared, double seed_abs);
-  void configure_unified_window_credit(long double credit, bool preserve_nomination, double direction, long double affine_direction, long double affine_slope);
+  void configure_unified_window_credit(long double credit, bool preserve_nomination, double direction,
+                                       long double affine_direction, long double affine_slope,
+                                       long double stage_gain_cap);
   void configure_abs_rate_stage(double energy, std::uint64_t amplitudes);
   void configure_pfpl_zero_guard(double direction, double norm_lo, double norm_hi);
   void report_block_abs_trial() noexcept;

@@ -688,12 +688,6 @@ struct PlanarCodec::Impl {
     }
 #endif
 #if COMPQSIM_HIPPFPL
-    if (const auto bytes = worker_quality_host_bytes(n, workspace_layout, codec, width)) {
-      void* host = nullptr;
-      checked(hipHostMalloc(&host, bytes, hipHostMallocDefault), "allocate native worker quality readback");
-      worker_quality_host.reset(host);
-      host_bytes += bytes;
-    }
     if (needs_rice_readback(n, workspace_layout, codec, batch_width)) {
       rice_readback = std::make_unique<hippfpl::BatchCodecF32>(hippfpl::CodecKind::kRaw, native_values, 1, stream);
       const auto memory = rice_readback->memory_requirements();
@@ -1133,125 +1127,6 @@ struct PlanarCodec::Impl {
 
   std::size_t fused_check_windows = 0, fused_check_packets = 0;
 
-  static constexpr std::size_t kWorkerQualityRecord = sizeof(QualityReduction) + sizeof(Reduction);
-  std::unique_ptr<void, decltype(&hipHostFree)> worker_quality_host{nullptr, hipHostFree};
-  std::size_t worker_quality_windows = 0, worker_quality_slots = 0, worker_quality_packets = 0;
-
-  static std::size_t worker_quality_host_bytes(std::size_t n, WorkspaceLayout layout,
-                                               const std::string& codec, std::size_t width) {
-    static const bool enabled = [] {
-      const auto* value = std::getenv("COMPQSIM_PFPL_WORKER_QUALITY");
-      return value && std::string_view(value) == "1";
-    }();
-    if (!enabled || n != (1u << 16) || !width || layout != WorkspaceLayout::kAoS ||
-        codec != compression::kCodecPFPLRaw || !PlanarCodec::pfpl_encode_preview_enabled()) return 0;
-    return kWorkerSlots * blocks_per_slot(width) * kWorkerQualityRecord;
-  }
-
-  struct WorkerQualityReadback {
-    unsigned char* host = nullptr;
-    std::size_t count = 0;
-    std::array<PreparedBlock*, PlanarCodec::kPfplBatchBlocks> rows{};
-  };
-
-  void submit_worker_quality(std::size_t worker, double bound, WorkerQualityReadback& readback) {
-    constexpr auto Width = PlanarCodec::kPfplBatchBlocks;
-    const auto width = blocks_per_slot(batch_width);
-    const auto first = worker * width;
-    const auto end = std::min(prepared_count, first + width);
-    auto& slot = *batch_slots[worker];
-    auto& count = readback.count;
-    PcodecQualityViews<Width> views;
-    NativePreparedInputs<Width> checks;
-    std::size_t submitted = 0;
-    for (std::size_t i = first; i < end; ++i) {
-      auto& block = prepared[i];
-      const auto index = block.packet_index[0];
-      if (index < 0) continue;
-      ++submitted;
-      if (std::size_t(index) >= slot.count || block.packet_index[1] >= 0)
-        throw std::logic_error("compqsim: invalid prepared AoS worker index");
-      if (slot.decode_status[index]) {
-        block.plane_checks[0].invalid_header = true;
-        continue;
-      }
-      const auto length = slot.lengths[index];
-      if (!length || length > slot.requirements.packet_stride)
-        throw std::logic_error("compqsim: invalid prepared native validation extent");
-      auto* preview = slot.decoded_plane(index);
-      checks.planes[count] = {slot.packet(index), reinterpret_cast<const float*>(block.input.aos),
-                              preview, length, bound};
-      views.blocks[count] = {block.input, preview, block.input.imaginary};
-      readback.rows[count++] = &block;
-    }
-    if (submitted != slot.count)
-      throw std::logic_error("compqsim: prepared native worker count changed");
-    if (!count) return;
-
-    // Compression of this worker's packets has finished, so it no longer
-    // needs its gathered inputs. The other worker owns a different slot.
-    const auto partial_count = count * blocks;
-    const auto readback_bytes = count * kWorkerQualityRecord;
-    if (partial_count * sizeof(Reduction) + readback_bytes > slot.inputs.bytes)
-      throw std::logic_error("compqsim: native worker quality scratch exceeds batch allocation");
-    static_assert(alignof(QualityReduction) >= alignof(Reduction));
-    auto* partial = static_cast<Reduction*>(slot.inputs.data);
-    auto* quality = reinterpret_cast<QualityReduction*>(partial + partial_count);
-    auto* headers = reinterpret_cast<Reduction*>(quality + count);
-    const auto lane = slot.worker.handle;
-    const dim3 per_block(blocks, count), reductions(1, count), threads(kThreads);
-    hipLaunchKernelGGL((validate_prepared_native<false, Width>), reductions, dim3(shadow_selection_enabled()?64:1),
-                       0, lane, checks, native_values, false, headers);
-    checked(hipGetLastError(), "worker native header launch");
-    hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width>),
-                       per_block, threads, 0, lane, views, n, partial);
-    checked(hipGetLastError(), "worker quality moments launch");
-    hipLaunchKernelGGL(project_pcodec_batch, reductions, threads,
-                       0, lane, partial, blocks, quality);
-    checked(hipGetLastError(), "worker quality projection launch");
-    hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width>),
-                       per_block, threads, 0, lane, views, n, partial, quality);
-    checked(hipGetLastError(), "worker quality residual launch");
-    hipLaunchKernelGGL(finish_quality_pcodec_batch, reductions, threads,
-                       0, lane, partial, blocks, quality);
-    checked(hipGetLastError(), "worker quality final launch");
-    readback.host = static_cast<unsigned char*>(worker_quality_host.get()) + first * kWorkerQualityRecord;
-    checked(hipMemcpyAsync(readback.host, quality, readback_bytes, hipMemcpyDeviceToHost, lane),
-            "read worker preview quality and headers");
-  }
-
-  void finish_worker_quality(const std::array<WorkerQualityReadback, kWorkerSlots>& jobs) {
-    const auto started = Clock::now();
-    std::size_t packets = 0, workers = 0;
-    for (std::size_t worker = 0; worker < jobs.size(); ++worker) {
-      if (!jobs[worker].count) continue;
-      checked(hipStreamSynchronize(batch_slots[worker]->worker.handle), "finish worker preview quality");
-      packets += jobs[worker].count;
-      ++workers;
-    }
-    if (!packets) return;
-    const auto share_ms = elapsed_ms(started) / packets;
-    for (const auto& job : jobs) {
-      for (std::size_t i = 0; i < job.count; ++i) {
-        auto& block = *job.rows[i];
-        Reduction header;
-        std::memcpy(&header, job.host + job.count * sizeof(QualityReduction) + i * sizeof(header),
-                    sizeof(header));
-        block.plane_checks[0] = {bool(header.flags[1]), bool(header.flags[0]), header.value[5], bool(header.flags[2]), unsigned(header.flags[3]), header.value[6], shadow_upper(header.value[7])};
-        if (block.plane_checks[0].invalid_header) continue;
-        std::memcpy(&block.quality, job.host + i * sizeof(QualityReduction), sizeof(block.quality));
-        block.quality_ready = true;
-        block.quality_ms = share_ms;
-      }
-    }
-    worker_quality_windows += workers == kWorkerSlots;
-    worker_quality_slots += workers;
-    worker_quality_packets += packets;
-    ++fused_check_windows;
-    fused_check_packets += packets;
-  }
-
-
   std::size_t batch_norm_repairs = 0, batch_norm_avoided = 0;
 
   static bool fused_checks_enabled() {
@@ -1685,9 +1560,6 @@ struct RateEncodeOptions {
     double encode_ms = std::max(0.0, elapsed_ms(started) - scan_ms);
     if (planes && after_submit) after_submit(user);
     double decode_ms = 0.0;
-    const bool worker_quality = fuse_checks && worker_quality_host && preview && !planar &&
-        !pcodec && !block_bounds && abs_free_candidate && batch_slots[0]->count && batch_slots[1]->count;
-    std::array<WorkerQualityReadback, kWorkerSlots> worker_jobs{};
     for (std::size_t worker = 0; worker < batch_slots.size(); ++worker) {
       auto& slot = batch_slots[worker];
       if (!slot->count) continue;
@@ -1697,7 +1569,6 @@ struct RateEncodeOptions {
       const auto submit = Clock::now();
       if (preview) {
         for (std::size_t i = 0; i < slot->count; ++i) slot->decode_status[i] = slot->lengths[i] == 0;
-        if (worker_quality) submit_worker_quality(worker, double(eb), worker_jobs[worker]);
       } else {
         slot->codec.submit_decompression(slot->packets.data, slot->lengths.data(),
             static_cast<float*>(slot->decoded.data), slot->count, pcodec ? 0.0 : double(eb));
@@ -1712,8 +1583,7 @@ struct RateEncodeOptions {
       decode_ms += elapsed_ms(finish);
     }
     if (planes) {
-      if (worker_quality) finish_worker_quality(worker_jobs);
-      else with_batch_width(prepared_count, [&](auto shape) {
+      with_batch_width(prepared_count, [&](auto shape) {
         constexpr auto Width = decltype(shape)::value;
         const auto validate = Clock::now();
         if (fuse_checks && preview && !planar && !pcodec && !block_bounds && n == (1u << 16)) {
@@ -2860,10 +2730,6 @@ void PlanarCodec::report_block_abs_trial() noexcept {
     std::fprintf(stderr,"PFPL_BATCH_NORM_REPAIR windows=%zu avoided_launches=%zu\n",
                  impl_->batch_norm_repairs,impl_->batch_norm_avoided);
   impl_->batch_norm_repairs=impl_->batch_norm_avoided=0;
-  if (impl_->worker_quality_slots)
-    std::fprintf(stderr, "PFPL_WORKER_QUALITY two_slot_windows=%zu slots=%zu packets=%zu\n",
-                 impl_->worker_quality_windows, impl_->worker_quality_slots, impl_->worker_quality_packets);
-  impl_->worker_quality_windows = impl_->worker_quality_slots = impl_->worker_quality_packets = 0;
   impl_->fused_check_windows = impl_->fused_check_packets = 0;
   const auto& direct_input = impl_->direct_input_stats;
   if (direct_input.inspected_slots)
@@ -3039,7 +2905,6 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
   auto batch = batch_memory(codec, n, workspace_layout, batch_width).host_workspace_bytes;
 #if COMPQSIM_HIPPFPL
-  batch += Impl::worker_quality_host_bytes(n, workspace_layout, codec, batch_width);
   if (needs_rice_readback(n, workspace_layout, codec, batch_width))
     batch += hippfpl::BatchCodecF32::estimate(hippfpl::CodecKind::kRaw, 2 * n, 1).host_workspace_bytes;
 #endif

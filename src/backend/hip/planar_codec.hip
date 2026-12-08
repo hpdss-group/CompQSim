@@ -628,8 +628,6 @@ struct PlanarCodec::Impl {
 
   std::size_t abs_rate_probes = 0, abs_rate_nominated = 0;
   std::size_t abs_rate_batched_refits = 0;
-  std::unique_ptr<void, decltype(&hipHostFree)> pinned_rate_rows{nullptr, hipHostFree};
-  std::size_t pinned_rate_downloads = 0;
   std::size_t abs_rate_legacy_compared = 0, abs_rate_legacy_skipped = 0;
   struct {
     std::size_t windows = 0, tried = 0, kept = 0;
@@ -1889,27 +1887,11 @@ struct RateEncodeOptions {
     auto* results = reinterpret_cast<RateChunkSample*>(static_cast<char*>(scratch.data) + offset);
     std::array<RateChunkSample, 4 * Width> measured{};
     const auto count = static_cast<unsigned>(inputs.size());
-    static const bool pin_rate_rows = [] {
-      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_PINNED_PROBE");
-      return value && std::string_view(value) == "1";
-    }();
-    if (budget_only && pin_rate_rows && !pinned_rate_rows) {
-      void* memory = nullptr;
-      checked(hipHostMalloc(&memory, 8 * views.capacity * sizeof(RateChunkSample), hipHostMallocDefault),
-              "allocate pinned native rate probe rows");
-      pinned_rate_rows.reset(memory);
-    }
     const auto download_rate_rows = [&](RateChunkSample* destination, std::size_t count,
                                         const char* read_label, const char* wait_label) {
-      const auto bytes = count * sizeof(RateChunkSample);
-      auto* pinned = budget_only && pin_rate_rows ? pinned_rate_rows.get() : nullptr;
-      checked(hipMemcpyAsync(pinned ? pinned : destination, results, bytes,
+      checked(hipMemcpyAsync(destination, results, count * sizeof(RateChunkSample),
                              hipMemcpyDeviceToHost, stream), read_label);
       checked(hipStreamSynchronize(stream), wait_label);
-      if (pinned) {
-        std::copy_n(static_cast<const RateChunkSample*>(pinned), count, destination);
-        ++pinned_rate_downloads;
-      }
     };
     float last_rate_half=0.f;
     double last_rate_price=0.;
@@ -2981,9 +2963,6 @@ void PlanarCodec::report_block_abs_trial() noexcept {
   if (impl_->abs_rate_batched_refits)
     std::fprintf(stderr,"PFPL_BUDGET_FAST_SCAN paired_refits=%zu saved_host_waits=%zu\n",
                  impl_->abs_rate_batched_refits,impl_->abs_rate_batched_refits);
-  if (impl_->pinned_rate_downloads)
-    std::fprintf(stderr,"PFPL_BUDGET_PINNED_PROBE downloads=%zu\n",impl_->pinned_rate_downloads);
-  impl_->pinned_rate_downloads = 0;
   impl_->abs_rate_batched_refits = 0;
   impl_->abs_rate_probes = impl_->abs_rate_nominated = 0;
   impl_->abs_rate_legacy_compared = impl_->abs_rate_legacy_skipped = 0;

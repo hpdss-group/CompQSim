@@ -31,9 +31,11 @@ class GroupOperation {
  public:
   // 绑定输入并提交上传/解码(流序,不等待);inputs 按组内槽位序
   //(调用方保证与 it.block_id(group, rank) 对应)。
+  // Use the pipeline's validated payload bound, including Raw fallback.
   GroupOperation(const Stage& stage, const StagePreparation& prep,
                  const BlockGroupIterator& it, std::uint64_t group,
                  const Options& options, ExecutionContext& context,
+                 std::uint64_t capacity_bound,
                  std::vector<const compression::CompressedBlock*> inputs,
                  std::vector<bool> device_outputs,
                  float input_reconstruction_gain = 1.0f, unsigned workspace_bank = 0,

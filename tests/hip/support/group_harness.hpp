@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "compression/block_format.hpp"
 #include "compqsim/options.hpp"
 #include "core/layout.hpp"
 #include "planner/execution_plan.hpp"
@@ -36,7 +37,9 @@ inline std::vector<compqsim::compression::CompressedBlock> run_group_to_completi
     const compqsim::BlockGroupIterator& it, std::uint64_t g,
     const compqsim::Options& options, compqsim::ExecutionContext& context,
     const compqsim::CompressedState& state) {
-  compqsim::GroupOperation op(stage, prep, it, g, options, context,
+  const auto capacity_bound =
+      compression::max_encoded_bytes(options.codec, it.layout().block_qubits);
+  compqsim::GroupOperation op(stage, prep, it, g, options, context, capacity_bound,
                               group_inputs(state, it, g), {});
   while (!op.advance()) {
   }

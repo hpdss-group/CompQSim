@@ -25,6 +25,7 @@ namespace {
 GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
                                const BlockGroupIterator& it, std::uint64_t group,
                                const Options& options, ExecutionContext& context,
+                               std::uint64_t capacity_bound,
                                std::vector<const compression::CompressedBlock*> inputs,
                                std::vector<bool> device_outputs,
                                float input_reconstruction_gain, unsigned workspace_bank, const CompressedState* source)
@@ -36,11 +37,12 @@ GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
       input_reconstruction_gain_(input_reconstruction_gain),
       options_(&options),
       context_(&context),
-      device_outputs_(std::move(device_outputs)) {
-  const std::uint32_t b = it.layout().block_qubits;
-  block_bytes_ = it.layout().block_bytes();
-  capacity_bound_ =
-      std::max(compression::max_encoded_bytes(options.codec, b), block_bytes_);
+      device_outputs_(std::move(device_outputs)),
+      capacity_bound_(capacity_bound),
+      block_bytes_(it.layout().block_bytes()) {
+  if (capacity_bound_ < block_bytes_) {
+    throw_invalid("GroupOperation: capacity bound cannot hold a Raw block");
+  }
   const std::uint64_t blocks_per_group = it.blocks_per_group();
   if (inputs.size() != blocks_per_group) {
     throw_invalid("GroupOperation: inputs size " + std::to_string(inputs.size()) +

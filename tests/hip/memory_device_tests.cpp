@@ -349,7 +349,9 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   const compqsim::StagePreparation prep =
       compqsim::prepare_stage(stage, p.layout.block_qubits);
   compqsim::BlockGroupIterator it(p.layout, stage.inner);
-  compqsim::GroupOperation op(stage, prep, it, 0, options, *context,
+  const auto capacity_bound =
+      compqsim::compression::max_encoded_bytes(options.codec, p.layout.block_qubits);
+  compqsim::GroupOperation op(stage, prep, it, 0, options, *context, capacity_bound,
                               compqsim::test::group_inputs(state, it, 0), {});
   REQUIRE_THROWS_AS(op.take_outputs(), std::invalid_argument);
   // 正常推进到完成后取走(析构路径随之合法)。

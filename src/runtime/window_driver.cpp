@@ -736,7 +736,8 @@ std::vector<compression::CompressedBlock> compute_window_groups(
     const Stage& stage, std::size_t stage_index, const StagePreparation& prep,
     const BlockGroupIterator& it, const WindowSchedule& window, const Options& options,
     ExecutionContext& context, const WindowInputs& inputs,
-    const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
+    const CompressedState& state, std::uint64_t bpg, std::uint64_t capacity_bound,
+    int me, RunStats& stats,
     bool allow_zero_skip, GroupOperation* prepared, bool gate_before_admit,
     PrepareWindow&& prepare_window, PrepareNext&& prepare_next, PollNext&& poll_next) {
   if (!gate_before_admit) prepare_window();
@@ -779,7 +780,7 @@ std::vector<compression::CompressedBlock> compute_window_groups(
     } else {
       std::optional<GroupOperation> local;
       if (!prepared) {
-        local.emplace(stage, prep, it, g, options, context, std::move(group_inputs),
+        local.emplace(stage, prep, it, g, options, context, capacity_bound, std::move(group_inputs),
                       std::vector<bool>(static_cast<std::size_t>(bpg), true),
                       state.reconstruction_gain(), 0, &state);
       }
@@ -1278,7 +1279,8 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
         prefetch.receives_taken = !all_ready;
         auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state);
         if (all_zero_inputs(blocks)) return nullptr;
-        prefetch.ready_group.emplace(stage, prep, it, g, options, context, std::move(blocks),
+        prefetch.ready_group.emplace(stage, prep, it, g, options, context, capacity_bound,
+                                    std::move(blocks),
                                     std::vector<bool>(static_cast<std::size_t>(bpg), true),
                                     state.reconstruction_gain(), bank, &state);
         if (!all_ready && std::getenv("COMPQSIM_RUNTIME_TRACE"))
@@ -1294,7 +1296,8 @@ void run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
 
       // The existing per-packet writeback and window publication are common.
       std::vector<compression::CompressedBlock> outputs = compute_window_groups(
-          stage, si, prep, it, window, options, context, inputs, state, bpg, me, stats,
+          stage, si, prep, it, window, options, context, inputs, state, bpg, capacity_bound,
+          me, stats,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
           early_gate && next_cursor < group_count, prepare_window, prepare_next, poll_next);
       if (group_order) context.finalize_orbit_alias_group(window.first_group(),outputs);

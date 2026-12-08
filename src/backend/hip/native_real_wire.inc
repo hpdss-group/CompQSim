@@ -1681,7 +1681,7 @@ inline void report(Stats& stats) {
   if (stats.shared_windows || stats.shared_raw_unexpected)
     std::fprintf(stderr,"PROOF_SHARED_QUANT_WIRE windows=%llu blocks=%llu compact=%llu general=%llu "
         "compact_selected=%llu general_selected=%llu gain=%llu raw_unexpected=%llu "
-        "audit_windows=0 checked_values=0 bit_mismatch=0 forced_general=%llu\n",
+        "forced_general=%llu\n",
         static_cast<unsigned long long>(stats.shared_windows),static_cast<unsigned long long>(stats.shared_blocks),
         static_cast<unsigned long long>(stats.shared_compact_bytes),static_cast<unsigned long long>(stats.shared_general_bytes),
         static_cast<unsigned long long>(stats.shared_compact_selected),static_cast<unsigned long long>(stats.shared_general_selected),
@@ -1745,7 +1745,6 @@ inline void report(Stats& stats) {
       "joint_measure_rejected=%u joint_v3_fallback=%u joint_kept=%u "
       "stored=%llu saved=%llu ms=%.6f gain_measured=%u gain_pass=%u gain_kept=%u "
       "local_tried=%u local_pass=%u local_kept=%u local_raw_blocks=%u "
-      "gain_audit_rejected=0 gain_audit_ideal=0 gain_audit_fp32=0 gain_audit_shorter=0 "
       "validation_decodes=0\n",
       stats.windows, stats.eligible, stats.exact_real, stats.kept, stats.replaced_pair,
       stats.quality_fallback, stats.rate_fallback, stats.direction_only, stats.norm_only,

@@ -524,6 +524,10 @@ struct WindowFlow {
 WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& window,
                            const StageDistribution& source, CompressedState& state,
                            std::uint64_t bpg, int me) {
+  if constexpr (!kContractChecks) {
+    // Both the source distribution and the scheduler assign every block to rank zero.
+    if (state.shard_size() == 1) return {};
+  }
   WindowFlow flow;
   std::map<int, communication::OutboundBlocks> by_dst;
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {

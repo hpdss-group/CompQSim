@@ -628,7 +628,6 @@ struct PlanarCodec::Impl {
 
   std::size_t abs_rate_probes = 0, abs_rate_nominated = 0;
   std::size_t abs_rate_batched_refits = 0;
-  std::size_t device_grid_windows = 0, device_grid_paired = 0, device_grid_corrected = 0;
   std::unique_ptr<void, decltype(&hipHostFree)> pinned_rate_rows{nullptr, hipHostFree};
   std::size_t pinned_rate_downloads = 0;
   std::size_t abs_rate_legacy_compared = 0, abs_rate_legacy_skipped = 0;
@@ -2016,25 +2015,6 @@ struct RateEncodeOptions {
     // Rate comparisons that are already sampling for a Real or template
     // packet retain their existing screened budget quote in this experiment.
     const bool single_probe = budget_only && !live_quote_screen_limit && (simple_grid || nearest_only);
-    static const bool device_grid = enabled("COMPQSIM_PFPL_BUDGET_DEVICE_GRID");
-    if (device_grid && budget_only && !fit_power && !single_probe && !live_quote_screen_limit &&
-        scratch.bytes >= hippfpl::detail::budget_grid_scratch_bytes(count)) {
-      float safe = 0.f;
-      normalize_bound(double(std::sqrt((compression::unified_window::mode()==compression::unified_window::Mode::off ||
-              compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit)
-                  ? density * abs_free_offer[1] :
-              std::max(0.L, (unified_window_budget+static_cast<long double>(unified_direction())*
-                  (abs_free_offer[1]-1.)*energy)/support))), safe);
-      hippfpl::detail::BudgetGridDecision decision{};
-      hippfpl::detail::submit_budget_grid(views, count, seed, price, double(energy), target,
-                                          scratch.data, &decision, stream);
-      checked(hipStreamSynchronize(stream), "finish device budget pitch decisions");
-      abs_rate_probes += decision.probes;
-      ++device_grid_windows;
-      device_grid_paired += decision.paired;
-      device_grid_corrected += decision.corrected;
-      return {decision.half, decision.price, safe};
-    }
     read(seed, single_probe && nearest_only ? 0. : price);
     const auto near = estimate(false), shaped = estimate(true);
     if (budget_only && early_live_quote_mode && live_quote_screen_limit && !fit_power &&
@@ -3004,11 +2984,6 @@ void PlanarCodec::report_block_abs_trial() noexcept {
   if (impl_->pinned_rate_downloads)
     std::fprintf(stderr,"PFPL_BUDGET_PINNED_PROBE downloads=%zu\n",impl_->pinned_rate_downloads);
   impl_->pinned_rate_downloads = 0;
-  if (impl_->device_grid_windows)
-    std::fprintf(stderr, "PFPL_BUDGET_DEVICE_GRID windows=%zu paired=%zu corrected=%zu saved_host_waits=%zu\n",
-                 impl_->device_grid_windows, impl_->device_grid_paired, impl_->device_grid_corrected,
-                 impl_->device_grid_paired + impl_->device_grid_corrected);
-  impl_->device_grid_windows = impl_->device_grid_paired = impl_->device_grid_corrected = 0;
   impl_->abs_rate_batched_refits = 0;
   impl_->abs_rate_probes = impl_->abs_rate_nominated = 0;
   impl_->abs_rate_legacy_compared = impl_->abs_rate_legacy_skipped = 0;

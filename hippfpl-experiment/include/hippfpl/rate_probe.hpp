@@ -39,17 +39,6 @@ void submit_real_route(const float* values, unsigned blocks, RealRouteOffer offe
 void submit_rate_probe(RateInputWindow inputs, unsigned count, float half, double error_per_byte,
                        int* topology, RateChunkSample* samples, hipStream_t stream);
 
-struct BudgetGridDecision {
-  float half;
-  double price;
-  unsigned probes, paired, corrected;
-};
-
-std::size_t budget_grid_scratch_bytes(unsigned count);
-void submit_budget_grid(RateInputWindow inputs, unsigned count, float seed, double price,
-                        double energy, double target, void* scratch,
-                        BudgetGridDecision* host, hipStream_t stream);
-
 void set_rate_literals(std::uint64_t* flags);
 void set_capture_bit_plane_price(double error_per_byte);
 void set_capture_bit_plane_guard(bool enabled);

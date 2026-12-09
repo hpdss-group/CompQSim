@@ -24,7 +24,6 @@ struct Stats {
   unsigned budget_stock_range = 0, budget_stock_unfeasible = 0, budget_stock_won = 0;
   unsigned exact_real_stock_deferred = 0;
   unsigned live_prepack_priced = 0, live_pack_avoided = 0;
-  unsigned budget_stock_fast_quotes=0;
   unsigned direct_windows = 0, direct_no_budget = 0, direct_range = 0;
   unsigned direct_first_pass = 0, direct_grid_refined = 0, direct_norm_refined = 0;
   unsigned direct_corrected_pass = 0, direct_kept = 0;
@@ -481,48 +480,33 @@ std::uint64_t quote_stock(State& p, const float2* source, unsigned blocks, float
 }
 
 
-__host__ __device__ constexpr unsigned stock_moment_stride(bool return_bytes) {
-  return 3u + unsigned(return_bytes);
-}
-
-// The other Real preview only stores a lattice moment and a cross moment.
-constexpr unsigned kPilotValuesPerBlock = stock_moment_stride(true);
+// The budget quote stores three moments and a byte count per block.
+constexpr unsigned kPilotValuesPerBlock = 4u;
 
 // The stock rate quote has already checked every signed bin. Reconstruct its
 // effective scalar values after the quoted raw chunk and raw block decisions.
 // Only its moment sums are needed. Do not replace the Real candidate's moments.
-template<bool ReturnBytes>
 static __global__ void measure_exact_real_stock(const float2* source,
     const native_bit_rate::Chunk* quoted, float half, double* output) {
   const unsigned lane=threadIdx.x;
   const unsigned block=blockIdx.x;
   const auto* chunks=quoted+std::size_t(block)*pinned::kChunksPerBlock;
-  const unsigned stride=stock_moment_stride(ReturnBytes);
-  unsigned bytes=pinned::kNativeHeaderBytes, live=0;
-  if constexpr (ReturnBytes) {
-    __shared__ unsigned packet[2];
-    if (!lane) {
-      for (unsigned j=0;j<pinned::kChunksPerBlock;++j) {
-        bytes+=chunks[j].bytes;
-        live|=chunks[j].live;
-      }
-      packet[0]=bytes;
-      packet[1]=live;
-    }
-    __syncthreads();
-    bytes=packet[0];
-    live=packet[1];
-    // A signed-bin failure used to be reported in the chunk readback.
-    // Preserve it without running the reconstruction on that block.
-    if (live>1u) {
-      if (!lane) output[stride*block+stride-1u]=-1.;
-      return;
-    }
-  } else {
+  constexpr unsigned stride=kPilotValuesPerBlock;
+  __shared__ unsigned packet[2];
+  if (!lane) {
+    unsigned bytes=pinned::kNativeHeaderBytes, live=0;
     for (unsigned j=0;j<pinned::kChunksPerBlock;++j) {
       bytes+=chunks[j].bytes;
       live|=chunks[j].live;
     }
+    packet[0]=bytes;
+    packet[1]=live;
+  }
+  __syncthreads();
+  const unsigned bytes=packet[0], live=packet[1];
+  if (live>1u) {
+    if (!lane) output[stride*block+stride-1u]=-1.;
+    return;
   }
   const bool raw=bytes+pinned::kParameterBytes>=pinned::kBlockBytes;
   const float inverse=.5f/half, pitch=2.f*half;
@@ -559,10 +543,8 @@ static __global__ void measure_exact_real_stock(const float2* source,
     __syncthreads();
   }
   if (!lane) {
-    if constexpr (ReturnBytes) {
-      const auto payload=!live ? 0u : raw ? pinned::kBlockBytes : bytes+pinned::kParameterBytes;
-      output[stride*block+stride-1u]=double(pinned::kEnvelopeBytes+payload);
-    }
+    const auto payload=!live ? 0u : raw ? pinned::kBlockBytes : bytes+pinned::kParameterBytes;
+    output[stride*block+stride-1u]=double(pinned::kEnvelopeBytes+payload);
     output[stride*block]=sums[0][0];
     output[stride*block+1u]=sums[1][0];
     output[stride*block+2u]=sums[2][0];
@@ -738,48 +720,32 @@ template<class State>
 std::uint64_t budget_quote_exact_real(State& p,const float2* source,unsigned blocks,float half) {
   auto& stats=p.real_stats;
   ++stats.budget_stock_quotes;
+  ++stats.stock_quotes;
   p.live_real_reference_raw=false;
   const auto raw=std::uint64_t(blocks)*(pinned::kEnvelopeBytes+pinned::kBlockBytes);
-  static const bool fast=enabled("COMPQSIM_PFPL_BUDGET_FAST_REAL_QUOTE");
-  const auto sample=[&](float trial) {
-    RealPreview result{};
-    // Fitting has consumed its pilot sums. The candidate's reconstructed
-    // per-block moments remain intact for the real wire pack.
-    if (fast) {
-      ++stats.stock_quotes;
-      ++stats.budget_stock_fast_quotes;
-      const auto chunks=blocks*pinned::kChunksPerBlock;
-      hipLaunchKernelGGL(native_bit_rate::quote_chunks,dim3(chunks),dim3(TPB),0,p.queue,
-                         reinterpret_cast<const float*>(source),nullptr,trial,p.quotes.data);
-      pinned::check(hipGetLastError());
-      hipLaunchKernelGGL((measure_exact_real_stock<true>),dim3(blocks),dim3(threads),0,p.queue,
-                         source,p.quotes.data,trial,p.pilot.data);
-    } else {
-      result.bytes=quote_stock(p,source,blocks,trial);
-      if (result.bytes==invalid_stock_quote) return result;
-      hipLaunchKernelGGL((measure_exact_real_stock<false>),dim3(blocks),dim3(threads),0,p.queue,
-                         source,p.quotes.data,trial,p.pilot.data);
+  // Fitting has consumed its pilot sums. The Real packet moments stay intact.
+  const auto chunks=blocks*pinned::kChunksPerBlock;
+  hipLaunchKernelGGL(native_bit_rate::quote_chunks,dim3(chunks),dim3(TPB),0,p.queue,
+                     reinterpret_cast<const float*>(source),nullptr,half,p.quotes.data);
+  pinned::check(hipGetLastError());
+  hipLaunchKernelGGL(measure_exact_real_stock,dim3(blocks),dim3(threads),0,p.queue,
+                     source,p.quotes.data,half,p.pilot.data);
+  pinned::check(hipGetLastError());
+  constexpr unsigned stride=kPilotValuesPerBlock;
+  p.get(p.host_pilot.data(),p.pilot.data,stride*blocks);
+  p.wait();
+  RealPreview first{};
+  for (unsigned i=0;i<blocks;++i) {
+    const auto price=p.host_pilot[stride*i+stride-1u];
+    if (!(price>0.)) {
+      first.bytes=invalid_stock_quote;
+      break;
     }
-    pinned::check(hipGetLastError());
-    const unsigned stride=stock_moment_stride(fast);
-    p.get(p.host_pilot.data(),p.pilot.data,stride*blocks);
-    p.wait();
-    for (unsigned i=0;i<blocks;++i) {
-      if (fast) {
-        const auto price=p.host_pilot[stride*i+stride-1u];
-        if (!(price>0.)) {
-          result.bytes=invalid_stock_quote;
-          return result;
-        }
-        result.bytes+=std::uint64_t(price);
-      }
-      result.total.n+=p.host_pilot[stride*i];
-      result.total.m.q+=p.host_pilot[stride*i+1u];
-      result.total.m.e+=p.host_pilot[stride*i+2u];
-    }
-    return result;
-  };
-  const auto first=sample(half);
+    first.bytes+=std::uint64_t(price);
+    first.total.n+=p.host_pilot[stride*i];
+    first.total.m.q+=p.host_pilot[stride*i+1u];
+    first.total.m.e+=p.host_pilot[stride*i+2u];
+  }
   if (first.bytes!=invalid_stock_quote && accepts(first.total,p.offer)) {
     ++stats.budget_stock_feasible;
     return first.bytes;
@@ -1383,12 +1349,12 @@ inline void report(Stats& stats) {
   if (stats.preview_readbacks)
     std::fprintf(stderr,"REAL_PREVIEW_READBACK combined=%u fused_layout=%u\n",
                  stats.preview_readbacks,stats.preview_layouts_in_measure);
-  if (stats.budget_stock_fast_quotes)
-    std::fprintf(stderr,"REAL_FAST_BUDGET_QUOTE exact_real_quotes=%u\n",stats.budget_stock_fast_quotes);
-  if (stats.budget_stock_quotes)
+  if (stats.budget_stock_quotes) {
+    std::fprintf(stderr,"REAL_FAST_BUDGET_QUOTE exact_real_quotes=%u\n",stats.budget_stock_quotes);
     std::fprintf(stderr,"REAL_BUDGET_STOCK quotes=%u feasible=%u raw_range=%u raw_quality=%u kept=%u\n",
         stats.budget_stock_quotes,stats.budget_stock_feasible,stats.budget_stock_range,
         stats.budget_stock_unfeasible,stats.budget_stock_won);
+  }
   if (stats.grid_tried)
     std::fprintf(stderr, "REAL_GRID_REPAIR windows=%u tried=%u nonwire=%u gain=%u feasible=%u kept=%u "
                  "multi_tried=%u multi_blocks=%u multi_feasible=%u multi_kept=%u multi_kept_blocks=%u "

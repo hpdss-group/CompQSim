@@ -510,10 +510,9 @@ struct TemplateEngine {
     std::uint64_t native=0;
     if (budget_quote) {
       ++budget_prices;
-      static const bool skip_short_quote=enabled("COMPQSIM_RSS_SHORT_TEMPLATE_SKIP_QUOTE") &&
-          !enabled("COMPQSIM_COMPARE_TRIANGLE");
+      static const bool triangle_ledger=enabled("COMPQSIM_COMPARE_TRIANGLE");
       bool shorter_than_stock=false;
-      if (skip_short_quote && bound==0. && shared_prekey_route_enabled()) {
+      if (!triangle_ledger && bound==0. && shared_prekey_route_enabled()) {
         // Generic stores Zero only for a zero input block. A nonzero b16
         // AoS block needs at least the PFPL header, parameters and a byte
         // for each chunk. Exact Raw needs more.

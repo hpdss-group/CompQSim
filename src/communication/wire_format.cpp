@@ -122,7 +122,6 @@ std::uint8_t codec_to_code(const std::string& codec) {
   if (codec == compression::kCodecPFPLXor) return 4;
   if (codec == compression::kCodecPcodec) return 5;
   if (codec == compression::kCodecZero) return 6;
-  if (codec == compression::kCodecLowRank) return 13;
   if (codec == compression::kCodecPair) return 9;
   if (codec == compression::kCodecTemplate) return 10;
   if (codec == compression::kCodecOrbitAlias) return 12;
@@ -139,7 +138,6 @@ std::string codec_from_code(std::uint8_t code) {
     case 4: return compression::kCodecPFPLXor;
     case 5: return compression::kCodecPcodec;
     case 6: return compression::kCodecZero;
-    case 13: return compression::kCodecLowRank;
     case 9: return compression::kCodecPair;
     case 10: return compression::kCodecTemplate;
     case 12: return compression::kCodecOrbitAlias;
@@ -153,7 +151,6 @@ std::string codec_from_code(std::uint8_t code) {
 std::size_t envelope_header_size(const compression::BlockMeta& meta) {
   if (meta.codec == compression::kCodecOrbitAlias)
     return kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
-  if (meta.codec == compression::kCodecLowRank) return kEnvelopePrefixSize;
   if (meta.codec == compression::kCodecRaw || meta.codec == compression::kCodecZero ||
       meta.codec == compression::kCodecTemplate) {
     return kEnvelopePrefixSize;
@@ -255,9 +252,7 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     block.meta.payload_len = r.u32();
     block.meta.scalar_type = static_cast<compression::ScalarType>(r.u8());
     block.meta.layout = static_cast<compression::PayloadLayout>(r.u8());
-    if (block.meta.codec == compression::kCodecLowRank) {
-      block.meta.params = compression::RawParams{};
-    } else if (block.meta.codec == compression::kCodecRaw || block.meta.codec == compression::kCodecTemplate) {
+    if (block.meta.codec == compression::kCodecRaw || block.meta.codec == compression::kCodecTemplate) {
       block.meta.params = compression::RawParams{};
     } else if (block.meta.codec == compression::kCodecZero) {
       block.meta.params = compression::ZeroParams{};

@@ -1,6 +1,5 @@
 #include "compression/block_format.hpp"
 #include "compression/native_packet.hpp"
-#include "compression/native_lowrank_wire.hpp"
 #include "compression/native_template_wire.hpp"
 #include "compression/native_real_wire.hpp"
 
@@ -43,7 +42,6 @@ CompressedBlock& CompressedBlock::operator=(CompressedBlock&& other) noexcept {
 CompressedBlock::~CompressedBlock() { reset(); }
 
 bool is_lossy_codec(const std::string& codec) noexcept {
-  if (codec == kCodecLowRank) return true;
   if (codec == kCodecPair || codec == kCodecTemplate || is_real_projection_codec(codec)) return true;
   return codec == kCodecPFPLRaw || codec == kCodecPFPLXor || codec == kCodecPcodec;
 }
@@ -101,13 +99,6 @@ void validate_block_meta(const BlockMeta& meta) {
         meta.payload_len < kPairMinPacketBytes ||
         std::uint64_t(meta.payload_len) + kInterleavedParamsBytes >= raw)
       throw_invalid("invalid b16 AoS pair metadata");
-    return;
-  }
-  if (meta.codec == kCodecLowRank) {
-    if (meta.amplitude_count != lowrank_wire::kAmplitudes || meta.layout != PayloadLayout::kAoS ||
-        !std::holds_alternative<RawParams>(meta.params) ||
-        !lowrank_wire::valid_packet_length(meta.payload_len))
-      throw_invalid("invalid b16 low-rank block metadata");
     return;
   }
   if (is_lossy_codec(meta.codec) && meta.layout == PayloadLayout::kAoS) {
@@ -181,12 +172,6 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
     std::memcpy(&bits, &bound, sizeof(bits));
     if (!pair_packet_valid(reinterpret_cast<const unsigned char*>(payload), length, bits))
       throw_invalid("invalid pair header or embedded PFPLRaw packet");
-    return;
-  }
-  if (meta.codec == kCodecLowRank) {
-    if (!lowrank_wire::valid_packet(reinterpret_cast<const unsigned char*>(payload), length,
-                                    meta.amplitude_count))
-      throw_invalid("invalid low-rank block header, factors or extent");
     return;
   }
   if (!is_lossy_codec(meta.codec) || meta.layout != PayloadLayout::kAoS) return;

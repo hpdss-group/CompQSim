@@ -51,7 +51,6 @@ extern "C" void compqsim_final_proof_input(const void* pointer, std::uint64_t id
 extern "C" void compqsim_final_proof_use_stock();
 
 #include "backend/hip/planar_device_buffer.hpp"
-#include "backend/hip/native_lowrank_codec.hpp"
 #include "communication/wire_format.hpp"
 #include "backend/hip/native_pair_codec.hpp"
 #include "backend/hip/hip_error.hpp"
@@ -298,10 +297,7 @@ class HipExecutionContext : public ExecutionContext {
     }
     ensure_payload_codec(meta);
     const auto start = std::chrono::steady_clock::now();
-    if (meta.codec == compression::kCodecLowRank) {
-      const backend::hip::NativeDecodeItem item{&meta,codecs_.encoded_io(),output};
-      decode_lowrank(&item,1);
-    } else if (meta.codec == compression::kCodecPair || meta.codec == compression::kCodecTemplate ||
+    if (meta.codec == compression::kCodecPair || meta.codec == compression::kCodecTemplate ||
         compression::is_real_projection_codec(meta.codec)) {
       const backend::hip::NativeDecodeItem item{&meta,codecs_.encoded_io(),output};
       pair_codec_->decode(&item,1);
@@ -320,11 +316,10 @@ class HipExecutionContext : public ExecutionContext {
     const auto limit = std::min(remaining, batch_width_);
     if (!limit) return 0;
     std::size_t count = 0;
-    const bool lowrank = blocks[0]->meta.codec == compression::kCodecLowRank;
     const bool pair = pair_codec_ && remaining && (blocks[0]->meta.codec == compression::kCodecPair ||
         blocks[0]->meta.codec == compression::kCodecTemplate ||
         compression::is_real_projection_codec(blocks[0]->meta.codec));
-    const auto& packet_codec = (pair || lowrank) ? blocks[0]->meta.codec : options_.codec;
+    const auto& packet_codec = pair ? blocks[0]->meta.codec : options_.codec;
     while (count < limit && blocks[count]->meta.codec == packet_codec &&
            blocks[count]->meta.layout == layout) ++count;
     if (count < 2) return 0;
@@ -333,7 +328,6 @@ class HipExecutionContext : public ExecutionContext {
 
   std::size_t reload_native_blocks(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t count, const std::uint64_t* ranks) {
-    const bool lowrank = blocks[0]->meta.codec == compression::kCodecLowRank;
     const bool pair = pair_codec_ && (blocks[0]->meta.codec == compression::kCodecPair ||
         blocks[0]->meta.codec == compression::kCodecTemplate ||
         compression::is_real_projection_codec(blocks[0]->meta.codec));
@@ -367,10 +361,7 @@ class HipExecutionContext : public ExecutionContext {
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
     const auto started = std::chrono::steady_clock::now();
     std::size_t streams = 0;
-    if (lowrank) {
-      decode_lowrank(native_reload_items_.data(),native_reload_items_.size());
-      streams=native_reload_items_.size();
-    } else if (pair) {
+    if (pair) {
       pair_codec_->decode(native_reload_items_.data(),native_reload_items_.size());
       streams = native_reload_items_.size();
     } else {
@@ -395,13 +386,12 @@ class HipExecutionContext : public ExecutionContext {
         codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
 
     constexpr std::size_t width = 2 * backend::hip::PlanarCodec::kPfplBatchBlocks;
-    enum Kind : unsigned { scalar, pfpl, real, pair, pattern, lowrank, kinds };
+    enum Kind : unsigned { scalar, pfpl, real, pair, pattern, kinds };
     const auto classify = [&](const compression::BlockMeta& meta) -> Kind {
       if (meta.codec == compression::kCodecPFPLRaw) return pfpl;
       if (compression::is_real_projection_codec(meta.codec)) return real;
       if (meta.codec == compression::kCodecPair) return pair;
       if (meta.codec == compression::kCodecTemplate) return pattern;
-      if (meta.codec == compression::kCodecLowRank && lowrank_front_enabled()) return lowrank;
       return scalar;
     };
     const auto capacity = [&](Kind kind) { return kind == pfpl ? batch_width_ : pair_capacity_; };
@@ -430,7 +420,7 @@ class HipExecutionContext : public ExecutionContext {
     }
 
     std::size_t bucket_dispatches = 0;
-    for (auto kind : {pfpl, real, pair, pattern, lowrank})
+    for (auto kind : {pfpl, real, pair, pattern})
       bucket_dispatches += (sizes[kind] + capacity(kind) - 1) / capacity(kind);
     if (bucket_dispatches >= contiguous_dispatches) return 0;
 
@@ -443,7 +433,7 @@ class HipExecutionContext : public ExecutionContext {
         upload_block(rank, block.meta, memory::block_payload_read(block), length);
       decode_block(rank, block.meta);
     };
-    for (auto kind : {pfpl, real, pair, pattern, lowrank}) {
+    for (auto kind : {pfpl, real, pair, pattern}) {
       for (std::size_t off = 0; off < sizes[kind]; off += capacity(kind)) {
         const auto size = std::min(capacity(kind), sizes[kind] - off);
         if (size == 1) reload_scalar(*buckets[kind][off], ranks[kind][off]);
@@ -495,19 +485,8 @@ class HipExecutionContext : public ExecutionContext {
 
   void configure_native_pair(double direction, double lo, double hi, std::size_t stage) override {
     pair_codec_->configure({direction,lo,hi},stage);
-    lowrank_first_trial_ = stage!=lowrank_stage_;
-    lowrank_stage_ = stage;
+    shadow_stage_ = stage;
     shadow_window_=0;
-    lowrank_pair_pricing_ = {};
-    lowrank_offer_ = {direction,lo,hi,true};
-    lowrank_tried_ = lowrank_kept_ = lowrank_real_ = 0;
-    lowrank_before_ = lowrank_after_ = 0;
-    lowrank_ms_ = 0.;
-    lowrank_post_ = lowrank_front_kept_ = 0;
-    lowrank_front_budget_skipped_ = lowrank_post_deferred_ = 0;
-    lowrank_front_stats_ = {};
-    lowrank_front_ms_ = lowrank_batch_ms_ = 0.;
-    lowrank_front_results_ = nullptr;
     pfpl_zero_guard_offer_ = {direction, lo, hi};
     unified_credit_ = 0.;
     unified_orbit_owner_=false;
@@ -552,7 +531,7 @@ class HipExecutionContext : public ExecutionContext {
       for (const auto& block : blocks) {
         if (const auto* alias=std::get_if<compression::OrbitAliasParams>(&block.meta.params))
           std::fprintf(stderr,"SHADOW_ALIAS stage=%zu block=%llu owner=%llu bytes=%llu\n",
-              lowrank_stage_,static_cast<unsigned long long>(block.id),
+              shadow_stage_,static_cast<unsigned long long>(block.id),
               static_cast<unsigned long long>(alias->owner),
               static_cast<unsigned long long>(communication::envelope_header_size(block.meta)+block.meta.payload_len));
       }
@@ -670,27 +649,6 @@ class HipExecutionContext : public ExecutionContext {
   std::vector<compression::BlockQuality> take_trial_quality() override {
     if (banks_ && (banks_->gate_submission_active() || banks_->any_gate_pending()))
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
-    if (lowrank_tried_ || lowrank_front_stats_.seen || lowrank_front_budget_skipped_) {
-      std::fprintf(stderr,"LOWRANK_ENCODE stage=%zu tried=%u kept=%u real=%u before=%llu after=%llu "
-                         "ms=%.6f post_tried=%u front_seen=%u front_screened=%u front_quoted=%u "
-                         "front_price_miss=%u front_fit=%u front_kept=%u stock_avoided=%u front_ms=%.6f "
-                         "front_price_eligible=%u front_deferred=%u front_ranked_batches=%u front_swaps=%u "
-                         "front_selected_savings=%llu front_visit_savings=%llu front_budget_skipped=%u post_deferred=%u "
-                         "holdout_scored=%u holdout_invalid=%u holdout_swaps=%u holdout_rejected=%u holdout_ms=%.6f "
-                         "holdout_expected=%.6f bytes_expected=%.6f "
-                         "validation_decodes=0\n",lowrank_stage_,lowrank_tried_,lowrank_kept_,lowrank_real_,
-                   static_cast<unsigned long long>(lowrank_before_),static_cast<unsigned long long>(lowrank_after_),
-                   lowrank_ms_,lowrank_post_,lowrank_front_stats_.seen,lowrank_front_stats_.screened,
-                   lowrank_front_stats_.quoted,lowrank_front_stats_.price_miss,lowrank_front_stats_.fit,
-                   lowrank_front_kept_,lowrank_front_kept_,lowrank_front_ms_,lowrank_front_stats_.price_eligible,
-                   lowrank_front_stats_.deferred,lowrank_front_stats_.ranked_batches,lowrank_front_stats_.swaps,
-                   static_cast<unsigned long long>(lowrank_front_stats_.selected_savings),
-                   static_cast<unsigned long long>(lowrank_front_stats_.visit_savings),
-                   lowrank_front_budget_skipped_,lowrank_post_deferred_,lowrank_front_stats_.holdout_scored,
-                   lowrank_front_stats_.holdout_invalid,lowrank_front_stats_.holdout_swaps,
-                   lowrank_front_stats_.holdout_rejected,lowrank_front_stats_.holdout_ms,
-                   lowrank_front_stats_.holdout_expected,lowrank_front_stats_.bytes_expected);
-    }
     orbit_alias_trial_.report();
     if (unified_orbit_owners_)
       std::fprintf(stderr,"UNIFIED_ORBIT_RESERVE owners=%llu debit=%llu\n",
@@ -698,18 +656,11 @@ class HipExecutionContext : public ExecutionContext {
           static_cast<unsigned long long>(unified_orbit_debit_owners_));
     if (unified_batches_)
       std::fprintf(stderr,"UNIFIED_WINDOW_BUDGET batches=%llu structure_rejected=%llu "
-          "post_skipped=%llu alias_rejected=%llu credit=%.17Lg\n",
+          "alias_rejected=%llu credit=%.17Lg\n",
           static_cast<unsigned long long>(unified_batches_),
           static_cast<unsigned long long>(unified_structure_rejected_),
-          static_cast<unsigned long long>(unified_post_skipped_),
           static_cast<unsigned long long>(unified_alias_rejected_),unified_credit_);
-    unified_batches_=unified_structure_rejected_=unified_post_skipped_=unified_alias_rejected_=0;
-    if (lowrank_pair_pricing_.windows) {
-      const auto& p=lowrank_pair_pricing_;
-      std::fprintf(stderr,"LOWRANK_PAIR_PRICED stage=%zu windows=%u eligible=%u fitted=%u kept=%u "
-                          "joint_rejected=%u saved=%llu\n",lowrank_stage_,p.windows,p.eligible,p.fitted,p.kept,
-                   p.joint_rejected,static_cast<unsigned long long>(p.saved));
-    }
+    unified_batches_=unified_structure_rejected_=unified_alias_rejected_=0;
     const auto& q=live_real_quote_;
     if (q.windows)
       std::fprintf(stderr,"REAL_LIVE_QUOTE windows=%zu raw_reference=%zu real_wins=%zu stock_wins=%zu "
@@ -739,7 +690,7 @@ class HipExecutionContext : public ExecutionContext {
                    q.route_unknown_bytes);
     live_real_quote_={};
     if (shadow_debit_enabled())
-      std::fprintf(stderr,"SHADOW_STAGE_END stage=%zu windows=%zu\n",lowrank_stage_,shadow_window_);
+      std::fprintf(stderr,"SHADOW_STAGE_END stage=%zu windows=%zu\n",shadow_stage_,shadow_window_);
     if (auto* codec = codecs_.codec()) codec->report_block_abs_trial();
     if (pair_codec_) pair_codec_->report_trial();
     if (bucket_reload_groups_) {
@@ -792,30 +743,22 @@ class HipExecutionContext : public ExecutionContext {
       throw std::logic_error("compqsim: prepared encode does not match the active trial");
     const bool pair = pair_codec_ && !exact_trial_ &&
         (prepared ? pair_batch_ : pair_codec_->encode_batch({input},trial_bound_));
-    const auto* front = prepared ? lowrank_front_results_ : nullptr;
     const auto slot = encode_batch_next_;
     const bool settle_window = compression::unified_window::mode()!=compression::unified_window::Mode::off &&
         !exact_trial_ && (!prepared || slot + 1 == encode_batch_inputs_.size());
     std::optional<compression::unified_window::Moments> final_moments;
     backend::hip::PlanarEncodeResult encoded;
-    if (front && (*front)[slot]) {
-      const auto& candidate=(*front)[slot];
-      install_lowrank(encoded,candidate,candidate.incumbent_bytes);
-      ++lowrank_front_kept_;
-    } else if (pair) {
+    if (pair) {
       encoded=pair_codec_->at(prepared ? slot : 0);
-      // A low-rank front batch can replace any of the admitted structure blocks.
-      if (prepared && settle_window && !front) final_moments=admitted_structure_moments_;
+      if (prepared && settle_window) final_moments=admitted_structure_moments_;
     } else if (prepared) {
       if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
-      // A compacted stock batch describes only the Generic part of a mixed window.
-      encoded=codecs_.codec()->encode_prepared(front ? lowrank_stock_slot_[slot] : slot,
-                                               settle_window && !front ? &final_moments : nullptr);
+      encoded=codecs_.codec()->encode_prepared(slot, settle_window ? &final_moments : nullptr);
     } else {
       if (!exact_trial_ && budget_pfpl_stock()) {
         if (shadow_debit_enabled()) {
           compqsim_final_proof_clear_inputs();
-          compqsim_final_proof_input(input.aos,lowrank_block_);
+          compqsim_final_proof_input(input.aos,shadow_block_);
         }
         codecs_.codec()->prepare_budget_encode_batch({input}, nullptr, nullptr,
             pair_codec_ && pair_codec_->prefer_safe_stock());
@@ -828,15 +771,9 @@ class HipExecutionContext : public ExecutionContext {
     if (prepared && !live_stock_sizes_.empty() &&
         communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=live_stock_sizes_[slot])
       throw std::logic_error("compqsim: live PFPL byte quote disagrees with committed packet");
-    if (prepared && slot==0) encoded.stats.compress_ms+=lowrank_batch_ms_;
     if (prepared) ++encode_batch_next_;
     if (encoded.quality.moments.nonfinite != 0)
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
-    if (!front && (!lowrank_front_enabled() || pair)) {
-      if (compression::unified_window::mode()==compression::unified_window::Mode::off)
-        try_lowrank(input,encoded);
-      else if (!exact_trial_) ++unified_post_skipped_;
-    }
     if (shadow_debit_enabled())
       shadow_report_final(encoded,prepared,slot);
     compression::validate_block_meta(encoded.meta);
@@ -887,7 +824,7 @@ class HipExecutionContext : public ExecutionContext {
                            bool prepared,std::size_t slot) const {
     const auto& tag=encoded.meta.codec;
     const bool structure=tag==compression::kCodecPair || tag==compression::kCodecTemplate ||
-                         compression::is_real_projection_codec(tag) || tag==compression::kCodecLowRank;
+                         compression::is_real_projection_codec(tag);
     if (!structure && (!prepared || !shadow_quote_bytes_ || slot!=0)) return;
     const auto& m=encoded.quality.moments;
     const bool id_valid=prepared && slot<shadow_ids_.size();
@@ -897,7 +834,7 @@ class HipExecutionContext : public ExecutionContext {
     const auto raw_bytes=communication::envelope_header_size(raw)+raw.payload_len;
     std::fprintf(stderr,"SHADOW_FINAL stage=%zu window=%zu window_blocks=%zu slot=%zu id_valid=%d block=%llu "
         "kind=%s n=%.17g mr=%.17g e=%.17g bytes=%llu stock_bytes=%llu stock_e=%.17g raw_bytes=%llu\n",
-        lowrank_stage_,shadow_window_,prepared ? encode_batch_inputs_.size() : 1,slot,int(id_valid),
+        shadow_stage_,shadow_window_,prepared ? encode_batch_inputs_.size() : 1,slot,int(id_valid),
         static_cast<unsigned long long>(id_valid ? shadow_ids_[slot] : 0),tag.c_str(),m.n,m.d_re,m.e,
         static_cast<unsigned long long>(communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len),
         static_cast<unsigned long long>(prepared ? shadow_quote_bytes_ : 0),
@@ -911,6 +848,8 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   std::vector<BlockId> shadow_ids_;
+  std::size_t shadow_stage_ = ~std::size_t{0};
+  BlockId shadow_block_ = ~BlockId{0};
   std::size_t shadow_window_=0;
   std::uint64_t shadow_quote_bytes_=0;
   double shadow_quote_e_=-1.;
@@ -1160,7 +1099,7 @@ class HipExecutionContext : public ExecutionContext {
 
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,
       const BlockId* ids, void (*after_submit)(void*), void* user) override {
-    lowrank_block_ = ids && remaining ? *ids : ~BlockId{0};
+    shadow_block_ = ids && remaining ? *ids : ~BlockId{0};
     const auto bank = banks_->current_bank();
     if (!collect_quality_ || exact_trial_ || layout_b_ != 16 ||
         (!budget_pfpl_stock() && !(trial_bound_ > 0.0))) return;
@@ -1210,8 +1149,6 @@ class HipExecutionContext : public ExecutionContext {
     if (pfpl_preview)
       codecs_.codec()->configure_pfpl_zero_guard(
           pfpl_zero_guard_offer_[0], pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2]);
-    lowrank_front_results_ = nullptr;
-    lowrank_batch_ms_ = 0.;
     std::size_t streams = 0;
     live_stock_sizes_.clear();
     const auto budget_quote=budget_pfpl_stock() ? &quote_structure_budget_stock : nullptr;
@@ -1245,23 +1182,13 @@ class HipExecutionContext : public ExecutionContext {
       if (after_submit) after_submit(user);
     } else if (pair_batch_) {
       discard_structure_budget_stock();
-      price_lowrank_after_pair();
       if (after_submit) after_submit(user);
       streams=count;
     } else if (structure_stock_packet_.bytes) {
       select_structure_budget_stock(streams);
       if (after_submit) after_submit(user);
     } else {
-      auto remaining_stock = lowrank_front_stock(pfpl_preview,ids);
-      if (!lowrank_front_results_) {
-        streams=prepare_pfpl_stock(encode_batch_inputs_,after_submit,user);
-      } else if (remaining_stock.empty()) {
-        if (after_submit) after_submit(user);
-        streams=count;
-      } else {
-        streams=prepare_pfpl_stock(remaining_stock,after_submit,user);
-        streams+=count-remaining_stock.size();
-      }
+      streams=prepare_pfpl_stock(encode_batch_inputs_,after_submit,user);
     }
     if (banks_->current_bank() != bank || banks_->gate_submission_active())
       throw std::logic_error("compqsim: gate callback did not restore the encoding workspace");
@@ -1495,10 +1422,6 @@ class HipExecutionContext : public ExecutionContext {
       if (!pair_codec_) throw std::invalid_argument("compqsim: pair reload needs the pair runtime");
       return;
     }
-    if (meta.codec == compression::kCodecLowRank) {
-      ensure_codec(compression::kCodecPFPLRaw);
-      return;
-    }
     ensure_codec(meta.codec);
   }
 
@@ -1576,258 +1499,6 @@ class HipExecutionContext : public ExecutionContext {
     return ++result_token_;
   }
 
-  static unsigned lowrank_limit() {
-    const auto* text=std::getenv("COMPQSIM_LOWRANK_BLOCKS");
-    if (!text) return 0;
-    unsigned value=0;
-    const auto* end=text+std::strlen(text);
-    const auto result=std::from_chars(text,end,value);
-    if (result.ec!=std::errc{} || result.ptr!=end || value>4096)
-      throw std::invalid_argument("compqsim: invalid low-rank pilot sample limit");
-    return value;
-  }
-
-  static bool lowrank_front_enabled() {
-    static const bool enabled = [] {
-      const auto* value=std::getenv("COMPQSIM_LOWRANK_FRONT");
-      return value && std::strcmp(value,"1")==0;
-    }();
-    return enabled;
-  }
-
-  static bool lowrank_holdout_score() {
-    static const auto enabled = [] {
-      const auto* value=std::getenv("COMPQSIM_LOWRANK_HOLDOUT_SCORE");
-      return value && std::strcmp(value,"1")==0;
-    }();
-    return enabled;
-  }
-
-  static double lowrank_holdout_gate() {
-    static const double threshold = [] {
-      const auto* value=std::getenv("COMPQSIM_LOWRANK_HOLDOUT_GATE");
-      if (!value || !*value) return 0.;
-      char* end=nullptr;
-      const auto threshold=std::strtod(value,&end);
-      return end!=value && !*end && std::isfinite(threshold) && threshold>0. ? threshold : 0.;
-    }();
-    return threshold;
-  }
-
-  static b16_lowrank::FitOrder lowrank_fit_order() {
-    static const auto order = [] {
-      const auto* value=std::getenv("COMPQSIM_LOWRANK_PRIORITY");
-      if (value && std::strcmp(value,"batch")==0) return b16_lowrank::FitOrder::batch;
-      if (value && std::strcmp(value,"stage")==0) return b16_lowrank::FitOrder::stage;
-      return b16_lowrank::FitOrder::visit;
-    }();
-    return order;
-  }
-
-  unsigned lowrank_fit_cap(unsigned limit,std::size_t progress) const {
-    if (lowrank_fit_order()!=b16_lowrank::FitOrder::stage || !expected_trial_blocks_) return limit;
-    // Front and post fits share this credit. A fit can only consume a slot once
-    // its visit is covered, leaving later windows a chance without holding raw blocks.
-    const auto visited=std::min(progress,expected_trial_blocks_);
-    const auto scaled=std::uint64_t(visited)*limit;
-    return unsigned(scaled/expected_trial_blocks_+(scaled%expected_trial_blocks_!=0));
-  }
-
-  static bool lowrank_uniform_stock() {
-    for (const auto* key : {"COMPQSIM_PFPL_DIRECT","COMPQSIM_PFPL_BLOCK_ABS","COMPQSIM_PFPL_ZERO_GUARD"}) {
-      const auto* value=std::getenv(key);
-      if (value && *value && std::strcmp(value,"0")!=0) return false;
-    }
-    return true;
-  }
-
-  void ensure_lowrank() {
-    if (lowrank_codec_) return;
-    const bool front=lowrank_front_enabled() && pair_capacity_!=0;
-    const auto gate=front ? lowrank_holdout_gate() : 0.;
-    const bool holdout=front && lowrank_holdout_score();
-    const auto capacity=front ? pair_capacity_ : 1;
-    require_device_capacity(b16_lowrank::Codec::device_bytes(capacity,front,holdout || gate>0.));
-    require_host_capacity(b16_lowrank::Codec::host_bytes(capacity));
-    lowrank_codec_=std::make_unique<b16_lowrank::Codec>(capacity,front,holdout,gate);
-    report_ledger();
-  }
-
-  void decode_lowrank(const backend::hip::NativeDecodeItem* items,std::size_t count) {
-    ensure_lowrank();
-    lowrank_codec_->decode(items,count,stream_);
-  }
-
-  std::vector<backend::hip::ConstComplexView> lowrank_front_stock(bool pfpl_preview,const BlockId* ids) {
-    if (budget_pfpl_stock() || !lowrank_front_enabled() || !pfpl_preview || !ids || !pair_codec_ ||
-        !lowrank_first_trial_ || !lowrank_offer_.available || !(lowrank_offer_.direction>0.) ||
-        !lowrank_uniform_stock()) return {};
-    static const auto limit=lowrank_limit();
-    if (!limit) return {};
-    const auto quote=[&](const auto& views,const unsigned char* eligible,std::size_t* prices) {
-      pair_codec_->quote_lowrank_stock(views,eligible,trial_bound_,prices);
-    };
-    const auto cap=lowrank_fit_cap(limit,trial_quality_.size()+encode_batch_inputs_.size());
-    if (lowrank_tried_>=cap) {
-      lowrank_front_budget_skipped_+=unsigned(encode_batch_inputs_.size());
-      return {};
-    }
-    const auto started=std::chrono::steady_clock::now();
-    ensure_lowrank();
-    const auto prior=lowrank_front_stats_.fit;
-    const auto& candidates=lowrank_codec_->prepare_front(
-        encode_batch_inputs_,cap-lowrank_tried_,lowrank_fit_order(),lowrank_offer_,stream_,quote,lowrank_front_stats_);
-    lowrank_tried_+=lowrank_front_stats_.fit-prior;
-    lowrank_batch_ms_=milliseconds_since(started);
-    lowrank_front_ms_+=lowrank_batch_ms_;
-    lowrank_ms_+=lowrank_batch_ms_;
-    if (std::none_of(candidates.begin(),candidates.end(),[](const auto& c) { return bool(c); })) return {};
-    std::vector<backend::hip::ConstComplexView> stock;
-    stock.reserve(encode_batch_inputs_.size());
-    for (std::size_t i=0;i<candidates.size();++i) {
-      if (candidates[i]) continue;
-      lowrank_stock_slot_[i]=stock.size();
-      stock.push_back(encode_batch_inputs_[i]);
-    }
-    lowrank_front_results_=&candidates;
-    return stock;
-  }
-
-  void price_lowrank_after_pair() {
-    static const bool enabled=[] {
-      const auto* value=std::getenv("COMPQSIM_LOWRANK_PRICE_PAIR");
-      return value && std::strcmp(value,"1")==0;
-    }();
-    if (!enabled || !lowrank_front_enabled() || !lowrank_first_trial_ ||
-        !lowrank_offer_.available || !(lowrank_offer_.direction > 0.)) return;
-    static const auto limit=lowrank_limit();
-    if (!limit) return;
-
-    const auto count=encode_batch_inputs_.size();
-    lowrank_priced_pair_results_.assign(count,{});
-    // The front result replaces stride-based post fitting for this window.
-    lowrank_front_results_=&lowrank_priced_pair_results_;
-    auto& pricing=lowrank_pair_pricing_;
-    ++pricing.windows;
-    const auto cap=lowrank_fit_cap(limit,trial_quality_.size()+count);
-    if (lowrank_tried_>=cap) return;
-    const auto started=std::chrono::steady_clock::now();
-
-    const auto accepted=[&](long double n,long double q,long double error) {
-      const bool legacy=n>0. && q>0. && error>=0. && error<=lowrank_offer_.direction*q &&
-          lowrank_offer_.norm_lo*n<=q && q<=lowrank_offer_.norm_hi*n;
-      const auto mode=compression::unified_window::mode();
-      if (mode==compression::unified_window::Mode::off) return legacy;
-      if (mode==compression::unified_window::Mode::legacy_credit && !legacy) return false;
-      return unified_accepts({n,q,error},count);
-    };
-    std::vector<backend::hip::ConstComplexView> views;
-    views.reserve(count);
-    std::vector<std::size_t> slots, prices;
-    slots.reserve(count);
-    prices.reserve(count);
-    long double n=0., q=0., error=0.;
-    constexpr auto minimum_packet=communication::kEnvelopePrefixSize+compression::lowrank_wire::kMinPacketBytes;
-    for (std::size_t i=0;i<count;++i) {
-      const auto& incumbent=pair_codec_->at(i);
-      const auto& quality=incumbent.quality.moments;
-      n+=quality.n;
-      q+=quality.o;
-      error+=quality.e;
-      if (!compression::is_real_projection_codec(incumbent.meta.codec) &&
-          incumbent.meta.codec!=compression::kCodecPair) continue;
-      const auto bytes=communication::envelope_header_size(incumbent.meta)+incumbent.meta.payload_len;
-      if (bytes<=minimum_packet) continue;
-      views.push_back(encode_batch_inputs_[i]);
-      slots.push_back(i);
-      prices.push_back(bytes);
-    }
-    pricing.eligible+=unsigned(views.size());
-    if (views.empty() || !accepted(n,q,error)) return;
-
-    ensure_lowrank();
-    const auto quote=[&](const auto&,const unsigned char* eligible,std::size_t* output) {
-      for (std::size_t i=0;i<prices.size();++i) if (eligible[i]) output[i]=prices[i];
-    };
-    const auto prior=lowrank_front_stats_.fit;
-    const auto& candidates=lowrank_codec_->prepare_front(
-        views,cap-lowrank_tried_,lowrank_fit_order(),lowrank_offer_,stream_,quote,lowrank_front_stats_);
-    const auto fitted=lowrank_front_stats_.fit-prior;
-    lowrank_tried_+=fitted;
-    pricing.fitted+=fitted;
-    for (std::size_t i=0;i<candidates.size();++i) {
-      const auto& candidate=candidates[i];
-      if (!candidate) continue;
-      const auto slot=slots[i];
-      const auto& before=pair_codec_->at(slot).quality.moments;
-      const auto& after=candidate.quality.moments;
-      const auto n_next=n-before.n+after.n;
-      const auto q_next=q-before.o+after.o;
-      const auto error_next=error-before.e+after.e;
-      // A locally valid replacement may still exhaust slack used by other incumbents.
-      if (!accepted(n_next,q_next,error_next)) {
-        ++pricing.joint_rejected;
-        continue;
-      }
-      n=n_next;
-      q=q_next;
-      error=error_next;
-      lowrank_priced_pair_results_[slot]=candidate;
-      ++pricing.kept;
-      pricing.saved+=prices[i]-communication::kEnvelopePrefixSize-candidate.payload_bytes;
-    }
-    lowrank_batch_ms_=milliseconds_since(started);
-    lowrank_front_ms_+=lowrank_batch_ms_;
-    lowrank_ms_+=lowrank_batch_ms_;
-  }
-
-  void try_lowrank(backend::hip::ConstComplexView input,backend::hip::PlanarEncodeResult& encoded) {
-    static const auto limit=lowrank_limit();
-    if (!limit || exact_trial_ || !lowrank_first_trial_ || layout_b_!=16 || !input.aos ||
-        !lowrank_offer_.available || !(lowrank_offer_.direction>0.) || !(encoded.quality.moments.n>0.) ||
-        encoded.meta.codec==compression::kCodecTemplate || lowrank_block_>=expected_trial_blocks_ ||
-        lowrank_tried_>=limit) return;
-    const auto stride=std::max<std::size_t>(1,expected_trial_blocks_/limit);
-    if (lowrank_tried_ && lowrank_block_%stride!=lowrank_stage_%stride) return;
-    const auto price=communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len;
-    constexpr auto smallest=communication::kEnvelopePrefixSize+compression::lowrank_wire::kMinPacketBytes;
-    if (price<=smallest) return;
-    if (lowrank_front_enabled() && lowrank_tried_>=lowrank_fit_cap(limit,trial_quality_.size()+1)) {
-      ++lowrank_post_deferred_;
-      return;
-    }
-    ensure_lowrank();
-    ++lowrank_tried_;
-    ++lowrank_post_;
-    const auto started=std::chrono::steady_clock::now();
-    const auto& candidate=lowrank_codec_->prepare(input,price,lowrank_offer_,stream_);
-    const auto time=milliseconds_since(started);
-    lowrank_ms_+=time;
-    encoded.stats.compress_ms+=time;
-    if (!candidate) return;
-    install_lowrank(encoded,candidate,price);
-  }
-
-  void install_lowrank(backend::hip::PlanarEncodeResult& encoded,const b16_lowrank::Candidate& candidate,
-                       std::size_t price) {
-    const auto stored=communication::kEnvelopePrefixSize+candidate.payload_bytes;
-    if (stored>=price) throw std::logic_error("compqsim: low-rank quote failed its byte contract");
-    encoded.meta.codec=compression::kCodecLowRank;
-    encoded.meta.layout=compression::PayloadLayout::kAoS;
-    encoded.meta.amplitude_count=std::uint32_t(block_amplitudes_);
-    encoded.meta.params=compression::RawParams{};
-    encoded.meta.payload_len=std::uint32_t(candidate.payload_bytes);
-    encoded.device_payload=candidate.device_payload;
-    encoded.quality=candidate.quality;
-    encoded.stats.prepared_quality=true;
-    ++encoded.stats.native_compress_calls;
-    ++encoded.stats.native_streams;
-    ++lowrank_kept_;
-    lowrank_real_+=candidate.real;
-    lowrank_before_+=price;
-    lowrank_after_+=stored;
-  }
-
   void append_quality(const compression::BlockQuality& quality) {
     if (trial_quality_.size() >= expected_trial_blocks_) {
       throw std::logic_error("compqsim: trial quality protocol exceeded the expected stage block count");
@@ -1837,7 +1508,6 @@ class HipExecutionContext : public ExecutionContext {
 
   std::uint64_t device_bytes() const {
     return (banks_ ? banks_->allocated_bytes() : 0) + codecs_.capacity() +
-           (lowrank_codec_ ? lowrank_codec_->device_bytes() : 0) +
            orbit_alias_trial_.device_bytes() + orbit_reload_items_.bytes +
            (codecs_.has_codec() ? codecs_.codec()->workspace_bytes() : 0) +
            (pair_codec_ ? backend::hip::NativePairCodec::device_bytes(pair_capacity_) : 0);
@@ -1846,7 +1516,6 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t host_bytes() const {
     return (staging_ ? 4 * staging_->slot_bytes() : 0) +
            (codecs_.has_codec() ? codecs_.codec()->host_workspace_bytes() : 0) +
-           (lowrank_codec_ ? lowrank_codec_->host_bytes() : 0) +
            std::uint64_t(trial_quality_.capacity()) * sizeof(compression::BlockQuality) +
            (pair_codec_ ? backend::hip::NativePairCodec::host_bytes(pair_capacity_) : 0);
   }
@@ -1916,7 +1585,6 @@ class HipExecutionContext : public ExecutionContext {
     staging_.reset();
     orbit_alias_trial_.release();
     orbit_reload_items_.reset();
-    lowrank_codec_.reset();
     pair_codec_.reset();
     codecs_.release();
     banks_.reset();
@@ -1940,27 +1608,9 @@ class HipExecutionContext : public ExecutionContext {
   bool device_selected_ = false;
   hipStream_t stream_ = nullptr;
   std::unique_ptr<WorkspaceBanks> banks_;
-  struct {
-    unsigned windows=0, eligible=0, fitted=0, kept=0, joint_rejected=0;
-    std::uint64_t saved=0;
-  } lowrank_pair_pricing_;
-  std::vector<b16_lowrank::Candidate> lowrank_priced_pair_results_;
   CodecSession codecs_;
   backend::hip::orbit_alias::Trial orbit_alias_trial_;
   backend::hip::DeviceBuffer orbit_reload_items_;
-  std::unique_ptr<b16_lowrank::Codec> lowrank_codec_;
-  std::size_t lowrank_stage_ = ~std::size_t{0};
-  BlockId lowrank_block_ = ~BlockId{0};
-  b16_lowrank::Offer lowrank_offer_{};
-  bool lowrank_first_trial_ = false;
-  unsigned lowrank_tried_ = 0, lowrank_kept_ = 0, lowrank_real_ = 0;
-  unsigned lowrank_post_ = 0, lowrank_front_kept_ = 0;
-  unsigned lowrank_front_budget_skipped_ = 0, lowrank_post_deferred_ = 0;
-  std::uint64_t lowrank_before_ = 0, lowrank_after_ = 0;
-  double lowrank_ms_ = 0., lowrank_front_ms_ = 0., lowrank_batch_ms_ = 0.;
-  b16_lowrank::FrontWork lowrank_front_stats_{};
-  const std::vector<b16_lowrank::Candidate>* lowrank_front_results_ = nullptr;
-  std::array<std::size_t,backend::hip::PlanarCodec::kPfplBatchBlocks> lowrank_stock_slot_{};
   std::unique_ptr<backend::hip::NativePairCodec> pair_codec_;
   std::size_t pair_capacity_ = 0;
   bool pair_batch_ = false;
@@ -2037,7 +1687,7 @@ class HipExecutionContext : public ExecutionContext {
   void configure_unified_stage_ceiling(double direction) override {
     unified_direction_=direction;
   }
-  std::uint64_t unified_batches_=0, unified_structure_rejected_=0, unified_post_skipped_=0;
+  std::uint64_t unified_batches_=0, unified_structure_rejected_=0;
   std::uint64_t unified_alias_rejected_=0;
 
   long double unified_slot_energy(std::size_t count) const {

@@ -350,41 +350,6 @@ void configure_unified_affine(ExecutionContext& context,
                proposal.stage,delta,w,t);
 }
 
-double unified_stage_ceiling(const compression::ErrorController& controller,
-                            const StructureOffer& offer) {
-  // Guarded stages use their affine offer for all window pricing and debits.
-  if (compression::unified_window::guarded_requested()) return offer.direction;
-  static const bool enabled=[] {
-    const auto* value=std::getenv("COMPQSIM_UNIFIED_STAGE_CEILING");
-    return value && std::strcmp(value,"1")==0;
-  }();
-  if (!enabled || controller.proposal().exact || !(offer.direction>0.)) return offer.direction;
-
-  // The stage controller is monotone in angle and in each adverse norm endpoint.
-  compression::StageQuality quality;
-  quality.moments.n=quality.moments.o=quality.moments.d_re=1.;
-  quality.valid=true;
-  quality.norm_interval=true;
-  quality.log_norm_lower=std::nextafter(std::log(offer.norm_lo),-
-      std::numeric_limits<double>::infinity());
-  quality.log_norm_upper=std::nextafter(std::log(offer.norm_hi),
-      std::numeric_limits<double>::infinity());
-  const auto accepts=[&](double sin_squared) {
-    quality.residual=sin_squared;
-    quality.alpha=std::asin(std::sqrt(sin_squared));
-    return controller.accepts(quality);
-  };
-  if (!accepts(offer.direction)) return offer.direction;
-  double lower=offer.direction, upper=1.;
-  for (unsigned i=0;i<48;++i) {
-    const double midpoint=lower+(upper-lower)*.5;
-    if (accepts(midpoint)) lower=midpoint;
-    else upper=midpoint;
-  }
-  // Leave an interior buffer; the runtime retains its measured stage check.
-  return std::max(offer.direction,std::nextafter(lower*(1.-1.e-6),0.));
-}
-
 StructureOffer native_structure_offer(const Options& options, const compression::ErrorController& control,
                               compression::TrialProposal proposal, std::size_t stages,
                               double first_factor, bool tighten_norm = false) {
@@ -1418,7 +1383,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                 si, proposal.attempt, int(proposal.exact), absolute_bound, retry);
           }
           context.configure_native_structure(offer.direction,offer.norm_lo,offer.norm_hi,si);
-          context.configure_unified_stage_ceiling(unified_stage_ceiling(controller,offer));
           configure_unified_affine(context,controller,proposal,offer);
           context.configure_abs_rate_stage(R == 1 ? std::exp(controller.used_log_norm_lower()) : 0.,
                                            plan.layout.num_blocks() * plan.layout.block_amplitudes());

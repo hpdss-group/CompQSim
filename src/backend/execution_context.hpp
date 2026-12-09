@@ -117,7 +117,6 @@ class ExecutionContext {
   virtual void configure_trial(double bound, bool exact, std::size_t expected_blocks) = 0;
   virtual bool native_structure_enabled() const noexcept { return false; }
   virtual void configure_abs_rate_stage(double, std::uint64_t) {}
-  virtual void configure_unified_stage_ceiling(double) {}
   virtual void configure_unified_affine(long double, long double) {}
   virtual bool unified_guarded_stage_state(long double&,long double&,long double&,long double&) const {
     return false;

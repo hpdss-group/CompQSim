@@ -1090,7 +1090,7 @@ class HipExecutionContext : public ExecutionContext {
     }
     if (pfpl_preview) {
       codecs_.codec()->configure_abs_rate_stage(abs_rate_energy_, abs_rate_amplitudes_);
-      codecs_.codec()->configure_unified_window_credit(unified_available_credit(),orbit_alias_trial_.enabled(),unified_direction(),
+      codecs_.codec()->configure_unified_window_credit(unified_available_credit(), orbit_alias_trial_.enabled(),
                                                        unified_affine_direction_,unified_affine_slope_,unified_stage_gain_cap_);
     }
     if (pfpl_preview)
@@ -1554,7 +1554,6 @@ class HipExecutionContext : public ExecutionContext {
   std::vector<compression::BlockQuality> trial_quality_;
 
   long double unified_credit_=0.;
-  double unified_direction_=0.;
   long double unified_affine_direction_=0.L, unified_affine_slope_=0.L;
   long double unified_stage_gain_cap_=-1.L;
   long double unified_orbit_owner_credit_=0.L;
@@ -1594,14 +1593,7 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   long double unified_charge_direction() const {
-    return unified_affine_slope_>0.L ? unified_affine_direction_ : unified_direction();
-  }
-
-  double unified_direction() const {
-    return std::max(pfpl_zero_guard_offer_[0],unified_direction_);
-  }
-  void configure_unified_stage_ceiling(double direction) override {
-    unified_direction_=direction;
+    return unified_affine_slope_>0.L ? unified_affine_direction_ : pfpl_zero_guard_offer_[0];
   }
   std::uint64_t unified_batches_=0, unified_structure_rejected_=0;
   std::uint64_t unified_alias_rejected_=0;

@@ -515,7 +515,6 @@ struct PlanarCodec::Impl {
   double abs_rate_stage_energy = 0., abs_rate_window_direction = 0.;
   long double unified_window_credit = 0., unified_window_budget = 0.;
   bool unified_preserve_nomination = false;
-  double unified_stage_direction=0.;
   long double unified_affine_direction=0.L, unified_affine_slope=0.L, unified_stage_gain_cap=-1.L;
 
   bool unified_allows(long double n, long double q, long double error) const {
@@ -526,11 +525,7 @@ struct PlanarCodec::Impl {
     if (unified_affine_slope>0.L)
       return error-unified_affine_slope*(q-n) <=
           unified_affine_direction*n+std::max(0.L,unified_window_credit);
-    return error-unified_direction()*(q-n) <= unified_window_budget;
-  }
-
-  double unified_direction() const {
-    return std::max(abs_free_offer[0],unified_stage_direction);
+    return error-abs_free_offer[0]*(q-n) <= unified_window_budget;
   }
   float unified_legacy_safe = 0.f;
   std::uint64_t abs_rate_stage_amplitudes = 0;
@@ -1343,20 +1338,20 @@ struct RateEncodeOptions {
       const long double slot_energy = abs_rate_stage_amplitudes ?
           static_cast<long double>(abs_rate_stage_energy)*n*inputs.size()/abs_rate_stage_amplitudes : 0.L;
       const auto charge_direction=unified_affine_slope>0.L
-          ? unified_affine_direction : unified_direction();
+          ? unified_affine_direction : abs_free_offer[0];
       unified_window_budget = compression::unified_window::allowance(charge_direction, energy,
                                                                      slot_energy, unified_window_credit);
       if (!unified_preserve_nomination &&
           compression::unified_window::mode()!=compression::unified_window::Mode::legacy_credit)
         mass = compression::unified_window::allowance(abs_free_offer[0], energy, slot_energy,
-            unified_direction()==abs_free_offer[0] ? unified_window_credit : 0.L)/abs_free_offer[0];
+                                                      unified_window_credit)/abs_free_offer[0];
     }
     const double target = std::min(std::nextafter(1., 0.),
         double(abs_free_offer[0] * mass / energy));
     abs_rate_window_direction = target;
     const auto density = target * energy / support;
     if (compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit) {
-      const auto slope=unified_affine_slope>0.L ? unified_affine_slope : unified_direction();
+      const auto slope=unified_affine_slope>0.L ? unified_affine_slope : abs_free_offer[0];
       const auto ceiling = (unified_window_budget+slope*
           (abs_free_offer[1]-1.)*energy)/support;
       normalize_bound(double(std::sqrt(std::max(0.L,
@@ -1449,7 +1444,7 @@ struct RateEncodeOptions {
       const long double error_cap = mode == compression::unified_window::Mode::off
           ? legacy_cap : std::min(legacy_cap, unified_window_budget);
       const auto safe_cap = legacy_offer ? legacy_cap : std::max(0.L,
-          unified_window_budget + static_cast<long double>(unified_direction()) *
+          unified_window_budget + static_cast<long double>(abs_free_offer[0]) *
               (q_lower-1.L) * energy);
       // Ideal continuous dither. For half-step h, sum(e_i^2) has mean
       // K*h^2/3 and variance 4*K*h^4/45. The nomination includes the
@@ -1480,7 +1475,7 @@ struct RateEncodeOptions {
     const auto cap = mode==compression::unified_window::Mode::off ||
                      mode==compression::unified_window::Mode::legacy_credit
         ? density * abs_free_offer[1]
-        : std::max(0.L, (unified_window_budget+static_cast<long double>(unified_direction())*
+        : std::max(0.L, (unified_window_budget+static_cast<long double>(abs_free_offer[0])*
             (abs_free_offer[1]-1.)*energy)/support);
     normalize_bound(double(std::sqrt(cap)), safe);
     if (!(upper > 0.) ||
@@ -2111,20 +2106,18 @@ void PlanarCodec::report_native_trial() noexcept {
 #endif
 }
 
-void PlanarCodec::configure_unified_window_credit(long double credit, bool preserve_nomination, double direction,
+void PlanarCodec::configure_unified_window_credit(long double credit, bool preserve_nomination,
                                                    long double affine_direction, long double affine_slope,
                                                    long double stage_gain_cap) {
 #if COMPQSIM_HIPPFPL
   impl_->unified_window_credit = credit;
   impl_->unified_preserve_nomination = preserve_nomination;
-  impl_->unified_stage_direction = direction;
   impl_->unified_affine_direction = affine_direction;
   impl_->unified_affine_slope = affine_slope;
   impl_->unified_stage_gain_cap = stage_gain_cap;
 #else
   (void)credit;
   (void)preserve_nomination;
-  (void)direction;
   (void)affine_direction;
   (void)affine_slope;
   (void)stage_gain_cap;

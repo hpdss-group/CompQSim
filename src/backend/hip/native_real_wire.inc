@@ -20,7 +20,6 @@ struct Stats {
   unsigned dither_direction=0,dither_range=0,dither_rate_lost=0,dither_raw=0,dither_quality=0;
   unsigned previews = 0, packs = 0, stock_quotes = 0, stock_cached = 0;
   unsigned preview_readbacks = 0, preview_layouts_in_measure = 0, split_previews = 0;
-  unsigned device_joint_probes=0, device_joint_nominated=0, device_joint_reused=0, device_joint_missed=0;
   unsigned budget_stock_quotes = 0, budget_stock_feasible = 0;
   unsigned budget_stock_range = 0, budget_stock_unfeasible = 0, budget_stock_won = 0;
   unsigned exact_real_stock_deferred = 0;
@@ -282,39 +281,13 @@ __device__ RealPreviewPartial add_preview_partial(RealPreviewPartial a,RealPrevi
   return {add(a.moments,b.moments),a.lattice+b.lattice,a.cross+b.cross};
 }
 
-constexpr unsigned real_joint_capacity=32;
-
-struct RealJointRecords {
-  RealPreviewRecord initial[real_joint_capacity], corrected[real_joint_capacity];
-  float revised;
-};
-
-struct RealJointReadback {
-  pinned::Device<RealJointRecords> device{1};
-  void* host=nullptr;
-
-  RealJointReadback() {
-    pinned::check(hipHostMalloc(&host,sizeof(RealJointRecords),hipHostMallocDefault));
-  }
-  ~RealJointReadback() { if (host) (void)hipHostFree(host); }
-  RealJointReadback(const RealJointReadback&)=delete;
-  RealJointReadback& operator=(const RealJointReadback&)=delete;
-};
-
-bool real_joint_readback_enabled(std::size_t count) {
-  return count<=real_joint_capacity && enabled("COMPQSIM_REAL_PREVIEW_SPLIT") &&
-      enabled("COMPQSIM_REAL_PREVIEW_DEVICE_JOINT");
-}
-
 struct RealPreviewReadback {
   pinned::Device<RealPreviewRecord> device;
   pinned::Device<RealPreviewPartial> split;
-  std::unique_ptr<RealJointReadback> joint;
   void* host=nullptr;
 
   explicit RealPreviewReadback(std::size_t count) : device(count),
-      split(enabled("COMPQSIM_REAL_PREVIEW_SPLIT") ? count*preview_split_parts : 0u),
-      joint(real_joint_readback_enabled(count) ? std::make_unique<RealJointReadback>() : nullptr) {
+      split(enabled("COMPQSIM_REAL_PREVIEW_SPLIT") ? count*preview_split_parts : 0u) {
     pinned::check(hipHostMalloc(&host,count*sizeof(RealPreviewRecord),hipHostMallocDefault));
   }
   ~RealPreviewReadback() { if (host) (void)hipHostFree(host); }
@@ -399,14 +372,10 @@ static __global__ void measure(const float2* source, const float* real, const un
   }
 }
 
-template<bool CollectCross,bool Scale=false,bool Planned=false>
+template<bool CollectCross,bool Scale=false>
 static __global__ __launch_bounds__(preview_split_lanes) void split_real_measure(
     const float* real,const unsigned* labels,const real_pfpl::Chunk* chunks,const real_pfpl::Block* sizes,
-    float bound,float gain,bool collect_lattice,RealPreviewPartial* output,const float* planned=nullptr) {
-  if constexpr (Planned) {
-    bound=*planned;
-    if (!(bound>0.f)) return;
-  }
+    float bound,float gain,bool collect_lattice,RealPreviewPartial* output) {
   const unsigned lane=threadIdx.x, part=blockIdx.x, block=blockIdx.y;
   const unsigned first_lane=preview_split_parts*lane+part;
   const auto first=std::size_t(block)*kIn;
@@ -442,11 +411,8 @@ static __global__ __launch_bounds__(preview_split_lanes) void split_real_measure
   if (!lane) output[block*preview_split_parts+part]=partial[0];
 }
 
-template<bool Planned=false>
 static __global__ void finish_split_real_measure(const RealPreviewPartial* partial,
-    const real_pfpl::Block* sizes,RealPreviewRecord* output,unsigned blocks,const float* planned=nullptr) {
-  if constexpr (Planned)
-    if (!(*planned>0.f)) return;
+    const real_pfpl::Block* sizes,RealPreviewRecord* output,unsigned blocks) {
   const unsigned block=blockIdx.x*blockDim.x+threadIdx.x;
   if (block>=blocks) return;
   const auto* row=partial+block*preview_split_parts;
@@ -454,67 +420,6 @@ static __global__ void finish_split_real_measure(const RealPreviewPartial* parti
   const auto odd=add_preview_partial(row[1],row[3]);
   const auto total=add_preview_partial(even,odd);
   output[block]={total.moments,sizes[block],total.lattice,total.cross};
-}
-
-// Device approximation of joint_bound. Host consumes these moments only
-// when its original long-double solver selects the identical FP32 pitch.
-__device__ double joint_norm_shift(double target,double q,double l) {
-  const auto rel=(target-q)/l;
-  return rel<=-1. ? -1. : rel/(sqrt(1.+rel)+1.);
-}
-
-__device__ float nominate_joint_on_device(Initial total,double l,double cross,
-    NativeStructureCodec::Offer offer,float bound) {
-  const auto n=total.n, q=total.m.q, e=total.m.e, d=offer.direction;
-  if (!(n>0. && q>=l && l>0. && e>=0. && d>0. && d<1. && offer.norm_lo>0. && offer.norm_hi>=offer.norm_lo) ||
-      !isfinite(n) || !isfinite(q) || !isfinite(e) || !isfinite(cross) || !isfinite(offer.norm_hi)) return 0.f;
-  const double a=(1.-d)*l, b=cross-d*l, c=e-d*q;
-  const auto delta=fma(-a,c,b*b);
-  if (delta<0. || !isfinite(delta)) return 0.f;
-  const auto root=-b-copysign(sqrt(delta),b);
-  const auto first=root/a, second=root!=0. ? c/root : first;
-  const auto dir_lo=fmin(first,second), dir_hi=fmax(first,second);
-  const auto norm_lo=n*offer.norm_lo, norm_hi=n*offer.norm_hi;
-  if (!(norm_hi>q-l)) return 0.f;
-  auto lo=fmax(dir_lo,joint_norm_shift(norm_lo,q,l));
-  auto hi=fmin(dir_hi,joint_norm_shift(norm_hi,q,l));
-  if (!(hi>=lo && hi> -1.)) return 0.f;
-  const auto margin=fmin((norm_hi-norm_lo)/4.,n*(2.*std::numeric_limits<float>::epsilon()));
-  const auto inside_lo=fmax(lo,joint_norm_shift(norm_lo+margin,q,l));
-  const auto inside_hi=fmin(hi,joint_norm_shift(norm_hi-margin,q,l));
-  if (inside_lo<=inside_hi) {
-    lo=inside_lo;
-    hi=inside_hi;
-  }
-  const auto step_lo=bound*(1.+lo), step_hi=bound*(1.+hi);
-  const auto target=joint_norm_shift(fmin(fmax(n,norm_lo),norm_hi),q,l);
-  const auto selected=bound*(1.+fmin(fmax(target,lo),hi));
-  if (!(selected>0.) || !isfinite(selected) || selected>std::numeric_limits<float>::max()) return 0.f;
-  float revised=static_cast<float>(selected);
-  if (double(revised)>selected) revised=nextafterf(revised,0.f);
-  if (revised<std::numeric_limits<float>::min() || !isfinite(2.f*revised) || !isfinite(.5f/revised)) return 0.f;
-  if (revised<step_lo) revised=nextafterf(revised,std::numeric_limits<float>::infinity());
-  return revised!=bound && revised>=step_lo && revised<=step_hi && isfinite(2.f*revised) ? revised : 0.f;
-}
-
-static __global__ void plan_real_joint(RealJointRecords* out,unsigned blocks,NativeStructureCodec::Offer offer,
-                                       float bound,std::uint64_t stock_bytes) {
-  Initial total{};
-  double lattice=0., cross=0.;
-  std::uint64_t actual_bytes=0;
-  for (unsigned i=0;i<blocks;++i) {
-    const auto& row=out->initial[i];
-    total=add(total,row.moments);
-    lattice+=row.lattice;
-    cross+=row.cross;
-    actual_bytes+=pinned::kEnvelopeBytes+row.size.stored+
-        (row.size.kind!=real_pfpl::zero_block ? pinned::kParameterBytes : 0u);
-  }
-  const auto q=total.m.q;
-  const bool feasible=isfinite(total.m.mr) && isfinite(total.m.mi) && q>0. && total.m.e/q<=offer.direction &&
-      q>=offer.norm_lo*total.n && q<=offer.norm_hi*total.n;
-  out->revised=!feasible && (!stock_bytes || actual_bytes<stock_bytes)
-      ? nominate_joint_on_device(total,lattice,cross,offer,bound) : 0.f;
 }
 
 static __global__ void prepare_reload(const Reload* items, unsigned count, float* real,
@@ -1099,8 +1004,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     pack();
   }
   float measured_bound = bound, measured_gain = 1.f;
-  RealJointRecords joint_candidate;
-  joint_candidate.revised=0.f;
   const auto adopt_real_rows = [&](const unsigned char* host,bool collect_lattice,bool collect_cross) {
     RealPreview value{};
     for (unsigned i=0;i<blocks;++i) {
@@ -1152,8 +1055,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     }
     if (readback) {
       const bool split=readback->split.data!=nullptr;
-      const bool joint_run=split && collect_cross && readback->joint;
-      auto* initial=joint_run ? readback->joint->device.data->initial : readback->device.data;
       if (split) {
         if (layout_pending)
           hipLaunchKernelGGL(preview_layout,dim3(blocks),dim3(1),0,p.queue,
@@ -1169,8 +1070,8 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
           hipLaunchKernelGGL((split_real_measure<false>),work,dim3(preview_split_lanes),0,p.queue,
                              real,p.labels.data,p.chunks.data,p.sizes.data,bound,1.f,collect_lattice,readback->split.data);
         }
-        hipLaunchKernelGGL((finish_split_real_measure<false>),dim3((blocks+63u)/64u),dim3(64),0,p.queue,
-                           readback->split.data,p.sizes.data,initial,blocks);
+        hipLaunchKernelGGL(finish_split_real_measure,dim3((blocks+63u)/64u),dim3(64),0,p.queue,
+                           readback->split.data,p.sizes.data,readback->device.data,blocks);
       } else {
         const RealPreviewMeasurement result{readback->device.data,layout_pending ? p.quotes.data : nullptr,
                                             p.chunks.data,p.sizes.data,p.bits.data,collect_lattice};
@@ -1185,30 +1086,10 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
                              source,real,p.labels.data,p.chunks.data,p.sizes.data,bound,nullptr,nullptr,1.f,result);
         }
       }
-      if (joint_run) {
-        auto* device=readback->joint->device.data;
-        hipLaunchKernelGGL(plan_real_joint,dim3(1),dim3(1),0,p.queue,
-                           device,blocks,p.offer,bound,stock_bytes);
-        const dim3 work(preview_split_parts,blocks);
-        hipLaunchKernelGGL((split_real_measure<false,false,true>),work,dim3(preview_split_lanes),0,p.queue,
-                           real,p.labels.data,p.chunks.data,p.sizes.data,bound,1.f,false,
-                           readback->split.data,&device->revised);
-        hipLaunchKernelGGL((finish_split_real_measure<true>),dim3((blocks+63u)/64u),dim3(64),0,p.queue,
-                           readback->split.data,p.sizes.data,device->corrected,blocks,&device->revised);
-      }
       pinned::check(hipGetLastError());
       auto* host=static_cast<unsigned char*>(readback->host);
-      if (joint_run) {
-        p.get(static_cast<unsigned char*>(readback->joint->host),
-              reinterpret_cast<const unsigned char*>(readback->joint->device.data),sizeof(RealJointRecords));
-      } else p.get(host,reinterpret_cast<const unsigned char*>(initial),blocks*sizeof(RealPreviewRecord));
+      p.get(host,reinterpret_cast<const unsigned char*>(readback->device.data),blocks*sizeof(RealPreviewRecord));
       p.wait();
-      if (joint_run) {
-        std::memcpy(&joint_candidate,readback->joint->host,sizeof(joint_candidate));
-        ++stats.device_joint_probes;
-        stats.device_joint_nominated+=joint_candidate.revised>0.f;
-        host=reinterpret_cast<unsigned char*>(joint_candidate.initial);
-      }
       ++stats.preview_readbacks;
       stats.preview_layouts_in_measure+=layout_pending && !split;
       stats.split_previews+=split;
@@ -1286,16 +1167,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
         const auto original_bound = bound;
         bound = revised;
         ++stats.joint_remeasured;
-        RealPreview measured;
-        if (joint_candidate.revised==revised) {
-          measured_bound=bound;
-          measured_gain=1.f;
-          measured=adopt_real_rows(reinterpret_cast<const unsigned char*>(joint_candidate.corrected),false,false);
-          ++stats.device_joint_reused;
-        } else {
-          if (readback && readback->joint) ++stats.device_joint_missed;
-          measured=read_preview(false);
-        }
+        const auto measured = read_preview(false);
         if (feasible(measured.total)) {
           candidate = measured;
           joint_corrected = true;
@@ -1615,9 +1487,6 @@ inline void report(Stats& stats) {
         "range=%u rate_lost=%u raw=%u quality=%u\n",stats.dither_tried,stats.dither_kept,
         stats.dither_norm_low,stats.dither_norm_high,stats.dither_direction,stats.dither_range,
         stats.dither_rate_lost,stats.dither_raw,stats.dither_quality);
-  if (stats.device_joint_probes)
-    std::fprintf(stderr,"REAL_DEVICE_JOINT probes=%u nominated=%u reused=%u missed=%u\n",
-                 stats.device_joint_probes,stats.device_joint_nominated,stats.device_joint_reused,stats.device_joint_missed);
   if (stats.split_previews)
     std::fprintf(stderr,"REAL_PREVIEW_SPLIT measurements=%u parts=%u\n",
                  stats.split_previews,preview_split_parts);

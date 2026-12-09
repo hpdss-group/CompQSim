@@ -207,11 +207,9 @@ std::uint64_t NativeStructureCodec::device_bytes(std::size_t count) {
       enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI_AFTER_SINGLE");
   const auto grid_capacity = multi ? real_codec::max_local_grid_blocks :
       unsigned(enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID"));
-  const auto joint_bytes=real_preview_bytes && real_codec::real_joint_readback_enabled(count)
-      ? sizeof(real_codec::RealJointRecords) : 0u;
   const auto real_rice_cache_bytes=enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE")
       ? count*real_pfpl::kChunksPerBlock*sizeof(real_pfpl::RealRicePlanCache) : 0u;
-  return joint_bytes + real_preview_bytes + real_rice_cache_bytes +
+  return real_preview_bytes + real_rice_cache_bytes +
       real_codec::LocalGridWorkspace::device_bytes(grid_capacity) +
       (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::device_bytes(count) : 0u) +
       count*(2*real_pfpl::kBlockBytes+sizeof(Initial)+
@@ -226,9 +224,7 @@ std::uint64_t NativeStructureCodec::host_bytes(std::size_t count) {
        enabled("COMPQSIM_REAL_PREVIEW_SPLIT")) && enabled("COMPQSIM_REAL_WIRE") &&
       (enabled("COMPQSIM_REAL_WIRE_DIRECT") || enabled("COMPQSIM_REAL_WIRE_PREVIEW"))
       ? sizeof(real_codec::RealPreviewReadback)+count*sizeof(real_codec::RealPreviewRecord) : 0u;
-  const auto joint_bytes=real_preview_bytes && real_codec::real_joint_readback_enabled(count)
-      ? sizeof(real_codec::RealJointRecords)+sizeof(real_codec::RealJointReadback) : 0u;
-  return joint_bytes + real_preview_bytes +
+  return real_preview_bytes +
       (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::host_bytes(count) : 0u) +
       sizeof(Impl)+count*(sizeof(Initial)+real_codec::kPilotValuesPerBlock*sizeof(double)+sizeof(real_pfpl::Block)+
                             sizeof(Reload)+sizeof(PlanarEncodeResult)+sizeof(unsigned)+

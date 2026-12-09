@@ -71,8 +71,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "window-admission held=%llu room=64 admitted=%llu\n",
                  static_cast<unsigned long long>(state.held_count()),
-                 static_cast<unsigned long long>(admitted.w));
-    if (admitted.w == 0) {
+                 static_cast<unsigned long long>(admitted.window.group_count()));
+    if (admitted.window.group_count() == 0) {
       std::fprintf(stderr, "window-admission: rejected a window that fits\n");
       return 1;
     }

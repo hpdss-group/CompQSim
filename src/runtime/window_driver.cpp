@@ -800,7 +800,7 @@ void verify_stage_distribution(const BlockGroupIterator& it,
 // ---- Window admission: independent width and prefetch reductions ----
 
 struct AdmitResult {
-  std::uint64_t w = 0;        // 共同执行的窗口组数
+  WindowSchedule window;      // 集体准入后的共同窗口
   bool prefetch_ok = false;   // 下一窗口输入交换可随当前计算共存
 };
 
@@ -823,7 +823,7 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   if (!check_transient && !check_persistent) {
     // 正式构建 + 无预算:计划确定性保证候选一致;预取恒可(分支恒一)。
     // 零集体(诊断通信不进正式路径)。
-    return AdmitResult{cand_size, true};
+    return AdmitResult{candidate, true};
   }
   std::uint64_t w = cand_size;
   std::vector<std::uint64_t> footprints;
@@ -851,7 +851,7 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   const auto decided_w = communication::allreduce_min_u64(w);
   const bool decided_pf = communication::allreduce_and(pf);
   if (me == 0) trace_admit(stage_index, cand_size, decided_w);
-  return AdmitResult{decided_w, decided_pf};
+  return AdmitResult{candidate.prefix(decided_w), decided_pf};
 }
 
 template <bool Stable = false>
@@ -1035,14 +1035,12 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage&
       const AdmitResult res =
           admit_window(it, group, scheduler, current, state, options, bpg,
                        capacity_bound, window_budget, me, 0, si, controlled);
-      if (res.w == 0) {
+      if (res.window.group_count() == 0) {
         throw UniformConfigError(
             "window admission: a single group is inadmissible (transient/persistent "
             "demand exceeds every completable path)");
       }
-      const std::uint64_t cand_size =
-          scheduler.candidate_count(group_count - group);
-      return scheduler.schedule(group, cand_size).prefix(res.w);
+      return res.window;
     };
 
     auto collect_inputs = [&](std::vector<compression::CompressedBlock> arrived,
@@ -1130,12 +1128,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage&
             admit_window(it, next_group, scheduler, current, state, options, bpg,
                          capacity_bound, window_budget, me, coexistence, si, controlled,
                          pending_payload, pending_meta);
-        if (next_res.w != 0 && next_res.prefetch_ok) {
+        if (next_res.window.group_count() != 0 && next_res.prefetch_ok) {
           // 分支一(可容纳):提交下一窗口输入交换(与当前计算共存)。
-          const std::uint64_t cand_next =
-              scheduler.candidate_count(group_count - next_group);
-          prefetch.window =
-              scheduler.schedule(next_group, cand_next).prefix(next_res.w);
+          prefetch.window = next_res.window;
           prefetch.flow =
               plan_input_flow(it, prefetch.window, current, state, bpg, me);
           prefetch.op = exchange.begin(std::move(prefetch.flow.outbound));

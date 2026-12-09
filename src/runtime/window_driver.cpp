@@ -109,41 +109,49 @@ bool certified_stage_packet(const CertifiedStageLimits& limits,
   return uw::guarded_accepts(moments,limits.direction,limits.slope,limits.lo,limits.hi,0.L);
 }
 
-bool certified_stage_gain(const CertifiedStageLimits& limits,
-                          const compression::StageQuality& raw, std::uint64_t amplitudes,
-                          float applied_gain) {
-  namespace uw = compression::unified_window;
-  if (applied_gain==1.f) return true;
-  if (!(std::isfinite(applied_gain) && applied_gain>=std::numeric_limits<float>::min())) return false;
-  const long double g=applied_gain;
+struct GainRoundingBounds {
+  long double qlo, nlo, ratio_lo, ratio_hi, rounding_sine_squared;
+};
+
+std::optional<GainRoundingBounds> gain_rounding_bounds(const compression::StageQuality& raw,
+                                                       std::uint64_t amplitudes,float gain) {
+  namespace uw=compression::unified_window;
+  if (!std::isfinite(gain) || gain<std::numeric_limits<float>::min()) return std::nullopt;
+  const long double g=gain;
   const auto qlo=uw::moment_lower(raw.moments.o), qhi=uw::moment_upper(raw.moments.o);
   const auto nlo=uw::moment_lower(raw.moments.n), nhi=uw::moment_upper(raw.moments.n);
-  const auto ehi=uw::moment_upper(raw.moments.e);
-  const auto g2hi=uw::up(g*g);
-  if (!(qlo>0.L && nlo>0.L)) return false;
+  if (!(qlo>0.L && nlo>0.L)) return std::nullopt;
   const long double fmax=std::numeric_limits<float>::max();
-  if (!(uw::up(g2hi*qhi)<uw::down(fmax*fmax*.25L))) return false;
-
-  // A deliberately loose bound on scaling roundoff and subnormal flushing.
+  if (!(uw::up(uw::up(g*g)*qhi)<uw::down(fmax*fmax*.25L))) return std::nullopt;
+  // Bound real FP32 scaling after reload or final access, including flush.
   // min(1,Q) <= sqrt(Q), and sqrt(2*amplitudes) <= 2*amplitudes.
   const auto scaled_norm=uw::down(g*std::min(1.L,qlo));
-  if (!(scaled_norm>0.L)) return false;
+  if (!(scaled_norm>0.L)) return std::nullopt;
   const auto flush=uw::up(2.L*amplitudes*uw::up(g+1.L)*std::numeric_limits<float>::min());
-  const auto rho=uw::up(0x1p-24L+uw::up(flush/scaled_norm));
-  if (!(rho>0.L && rho<.25L)) return false;
+  const auto rho=g==1.L ? 0.L : uw::up(0x1p-24L+uw::up(flush/scaled_norm));
+  if (!(rho>=0.L && rho<.25L)) return std::nullopt;
   const auto one_minus=uw::down(1.L-rho), one_plus=uw::up(1.L+rho);
-  const auto beta_sine=uw::up(rho/one_minus);
-  const auto pre_sine_squared=uw::up(ehi/qlo);
-  if (!(pre_sine_squared<.25L)) return false;
-  const auto rounding_sine_squared=uw::up(uw::up(2.L*beta_sine)+uw::up(beta_sine*beta_sine));
-  const auto sine_squared=uw::up(pre_sine_squared+rounding_sine_squared);
+  const auto beta=uw::up(rho/one_minus);
+  const auto rounding_sine_squared=uw::up(uw::up(2.L*beta)+uw::up(beta*beta));
   const auto scale_lo=uw::down(g*one_minus), scale_hi=uw::up(g*one_plus);
   const auto ratio_lo=uw::down(uw::down(uw::down(scale_lo*scale_lo)*qlo)/nhi);
   const auto ratio_hi=uw::up(uw::up(uw::up(scale_hi*scale_hi)*qhi)/nlo);
+  return GainRoundingBounds{qlo,nlo,ratio_lo,ratio_hi,rounding_sine_squared};
+}
+
+bool certified_stage_gain(const CertifiedStageLimits& limits,
+                          const compression::StageQuality& raw, std::uint64_t amplitudes,
+                          float applied_gain) {
+  namespace uw=compression::unified_window;
+  if (applied_gain==1.f) return true;
+  const auto bounds=gain_rounding_bounds(raw,amplitudes,applied_gain);
+  if (!bounds) return false;
+  const auto pre_sine_squared=uw::up(uw::moment_upper(raw.moments.e)/bounds->qlo);
+  if (!(pre_sine_squared<.25L)) return false;
+  const auto sine_squared=uw::up(pre_sine_squared+bounds->rounding_sine_squared);
   const auto angular=uw::down(limits.slope-sine_squared);
   const auto target=uw::up(limits.slope-limits.direction);
-  // The per-window band is also a certified upper cap for the stage norm.
-  return angular>0.L && uw::down(ratio_lo*angular)>target && ratio_hi<=limits.hi;
+  return angular>0.L && uw::down(bounds->ratio_lo*angular)>target && bounds->ratio_hi<=limits.hi;
 }
 
 
@@ -164,32 +172,16 @@ compression::CompensatedResponse stage_common_gain(const compression::StageQuali
 }
 
 bool certified_stage_common_gain(const CertifiedStageLimits& limits,
-                                const compression::StageQuality& raw,
-                                std::uint64_t amplitudes,float gain) {
+                                 const compression::StageQuality& raw,
+                                 std::uint64_t amplitudes,float gain) {
   namespace uw=compression::unified_window;
-  if (!std::isfinite(gain) || gain<std::numeric_limits<float>::min()) return false;
-  const long double g=gain;
-  const auto qlo=uw::moment_lower(raw.moments.o), qhi=uw::moment_upper(raw.moments.o);
-  const auto nlo=uw::moment_lower(raw.moments.n), nhi=uw::moment_upper(raw.moments.n);
-  if (!(nlo>0.L && qlo>0.L)) return false;
-  const long double fmax=std::numeric_limits<float>::max();
-  if (!(uw::up(uw::up(g*g)*qhi)<uw::down(fmax*fmax*.25L))) return false;
-  // Real FP32 products are evaluated only on reload or final result access.
-  // Bound their perturbation with the same flush guard as the original audit.
-  const auto scaled_norm=uw::down(g*std::min(1.L,qlo));
-  if (!(scaled_norm>0.L)) return false;
-  const auto flush=uw::up(2.L*amplitudes*uw::up(g+1.L)*std::numeric_limits<float>::min());
-  const auto rho=g==1.L ? 0.L : uw::up(0x1p-24L+uw::up(flush/scaled_norm));
-  if (!(rho>=0.L && rho<.25L)) return false;
-  const auto scale_lo=uw::down(g*uw::down(1.L-rho)), scale_hi=uw::up(g*uw::up(1.L+rho));
-  const auto ratio_lo=uw::down(uw::down(uw::down(scale_lo*scale_lo)*qlo)/nhi);
-  const auto ratio_hi=uw::up(uw::up(uw::up(scale_hi*scale_hi)*qhi)/nlo);
-  const auto beta=uw::up(rho/uw::down(1.L-rho));
-  const auto padded_sine_sq=uw::up(uw::up(uw::moment_upper(raw.moments.e)/nlo)+
-                                       uw::up(uw::up(2.L*beta)+uw::up(beta*beta)));
+  const auto bounds=gain_rounding_bounds(raw,amplitudes,gain);
+  if (!bounds) return false;
+  const auto padded_sine_sq=uw::up(uw::up(uw::moment_upper(raw.moments.e)/bounds->nlo)+
+                                    bounds->rounding_sine_squared);
   const auto angular=uw::down(limits.slope-padded_sine_sq);
-  return ratio_hi<=limits.hi && angular>0.L &&
-      uw::down(ratio_lo*angular)>uw::up(limits.slope-limits.direction);
+  return bounds->ratio_hi<=limits.hi && angular>0.L &&
+      uw::down(bounds->ratio_lo*angular)>uw::up(limits.slope-limits.direction);
 }
 
 // Each original packet has its direct use plus one use for every alias that

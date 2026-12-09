@@ -521,9 +521,6 @@ struct PlanarCodec::Impl {
     if (uw::guarded_requested())
       return uw::guarded_proposal_accepts({n,q,error},unified_affine_direction,unified_affine_slope,
           abs_free_offer[1],abs_free_offer[2],unified_window_credit,unified_stage_gain_cap);
-    if (unified_affine_slope>0.L)
-      return error-unified_affine_slope*(q-n) <=
-          unified_affine_direction*n+std::max(0.L,unified_window_credit);
     return error-abs_free_offer[0]*(q-n) <= unified_window_budget;
   }
   float unified_legacy_safe = 0.f;

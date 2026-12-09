@@ -288,53 +288,36 @@ void configure_unified_affine(ExecutionContext& context,
     return;
   }
   namespace uw = compression::unified_window;
-  if (uw::guarded_requested()) {
-    const long double u=controller.used_angle(), lower=controller.used_log_norm_lower(),
-        upper=controller.used_log_norm_upper(), delta=proposal.delta;
-    if (!(u>=0.L && u<=.5L && std::abs(lower)<=.5L && std::abs(upper)<=.5L &&
-          delta>=0.L && delta<1.L))
-      throw std::logic_error("guarded affine stage lies outside the coefficient domain");
-    const auto u2=u*u;
-    // cos(u)^2 alternating expansion ending at its negative sixth-degree term.
-    auto w=uw::down(1.L-u2+u2*u2*(1.L/3.L-2.L*u2/45.L)-uw::coefficient_pad);
-    auto t=uw::up((1.L-delta)*(uw::exp_polynomial(-lower)+uw::exp_tail(lower))+
-                       uw::coefficient_pad);
-    const auto upper_ratio=uw::down((1.L+delta)*(uw::exp_polynomial(-upper)-uw::exp_tail(upper))-
-                                    uw::coefficient_pad);
-    if (controller.strategy()==FidelityStrategy::kTriangle && u>0.L && w>t) {
-      // For p=sin^2(alpha), cos^2(u+alpha) >= w-p-2*u*sqrt(p).
-      // Bound 2*sqrt(p) by lambda+p/lambda. Any lambda>0 is valid;
-      // choose it near the actual stage offer and retain an identity envelope.
-      const auto lambda=std::min(std::sqrt(static_cast<long double>(offer.direction)),
-                                 (w-t)/(2.L*u));
-      if (!(lambda>0.L)) throw std::logic_error("triangle affine stage has no angle allowance");
-      const auto scale=uw::up(1.L+uw::up(u/lambda));
-      w=uw::down(uw::down(w-uw::up(u*lambda))/scale);
-      t=uw::up(t/scale);
-    }
-    const auto direction=uw::down(w-t);
-    if (!(direction>=0.L && w>direction && offer.norm_lo>0. &&
-          offer.norm_lo<=1. && offer.norm_hi>=1. && offer.norm_hi<=upper_ratio))
-      throw std::logic_error("guarded affine stage has no certified identity/norm envelope");
-    context.configure_unified_affine(direction,w);
-    std::fprintf(stderr,"UNIFIED_GUARDED_OFFER stage=%zu direction=%.17Lg slope=%.17Lg target=%.17Lg\n",
-                 proposal.stage,direction,w,t);
-    return;
+  const long double u=controller.used_angle(), lower=controller.used_log_norm_lower(),
+      upper=controller.used_log_norm_upper(), delta=proposal.delta;
+  if (!(u>=0.L && u<=.5L && std::abs(lower)<=.5L && std::abs(upper)<=.5L &&
+        delta>=0.L && delta<1.L))
+    throw std::logic_error("guarded affine stage lies outside the coefficient domain");
+  const auto u2=u*u;
+  // cos(u)^2 alternating expansion ending at its negative sixth-degree term.
+  auto w=uw::down(1.L-u2+u2*u2*(1.L/3.L-2.L*u2/45.L)-uw::coefficient_pad);
+  auto t=uw::up((1.L-delta)*(uw::exp_polynomial(-lower)+uw::exp_tail(lower))+
+                     uw::coefficient_pad);
+  const auto upper_ratio=uw::down((1.L+delta)*(uw::exp_polynomial(-upper)-uw::exp_tail(upper))-
+                                  uw::coefficient_pad);
+  if (controller.strategy()==FidelityStrategy::kTriangle && u>0.L && w>t) {
+    // For p=sin^2(alpha), cos^2(u+alpha) >= w-p-2*u*sqrt(p).
+    // Bound 2*sqrt(p) by lambda+p/lambda. Any lambda>0 is valid;
+    // choose it near the actual stage offer and retain an identity envelope.
+    const auto lambda=std::min(std::sqrt(static_cast<long double>(offer.direction)),
+                               (w-t)/(2.L*u));
+    if (!(lambda>0.L)) throw std::logic_error("triangle affine stage has no angle allowance");
+    const auto scale=uw::up(1.L+uw::up(u/lambda));
+    w=uw::down(uw::down(w-uw::up(u*lambda))/scale);
+    t=uw::up(t/scale);
   }
-  const long double cosine = std::cos(static_cast<long double>(controller.used_angle()));
-  const long double w = cosine*cosine;
-  const long double t = (1.L-proposal.delta)*std::exp(
-      -static_cast<long double>(controller.used_log_norm_lower()));
-  // Guard against cancellation at the strict quality gate. This engineering
-  // margin does not replace an outward-rounded certificate for retirement.
-  const long double delta = w-t-64.L*std::numeric_limits<double>::epsilon();
-  if (!(delta>=0.L && w>0.L && std::isfinite(w))) {
-    context.configure_unified_affine(0.L,0.L);
-    return;
-  }
-  context.configure_unified_affine(delta,w);
-  std::fprintf(stderr,"UNIFIED_AFFINE_OFFER stage=%zu direction=%.17Lg slope=%.17Lg target=%.17Lg\n",
-               proposal.stage,delta,w,t);
+  const auto direction=uw::down(w-t);
+  if (!(direction>=0.L && w>direction && offer.norm_lo>0. &&
+        offer.norm_lo<=1. && offer.norm_hi>=1. && offer.norm_hi<=upper_ratio))
+    throw std::logic_error("guarded affine stage has no certified identity/norm envelope");
+  context.configure_unified_affine(direction,w);
+  std::fprintf(stderr,"UNIFIED_GUARDED_OFFER stage=%zu direction=%.17Lg slope=%.17Lg target=%.17Lg\n",
+               proposal.stage,direction,w,t);
 }
 
 StructureOffer native_structure_offer(const Options& options, const compression::ErrorController& control,
@@ -1269,9 +1252,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
        compression::unified_window::mode()!=compression::unified_window::Mode::legacy_credit))
     throw std::invalid_argument("guarded windows require the affine legacy-credit stage configuration");
   if (compression::unified_window::affine_requested() &&
-      (!budget_stage_control ||
-       compression::unified_window::mode()!=compression::unified_window::Mode::legacy_credit))
-    throw std::invalid_argument("affine windows require budget stage control and legacy-credit mode");
+      !compression::unified_window::guarded_requested())
+    throw std::invalid_argument("unguarded affine windows are retired; enable guarded window certification");
   const double initial_abs_bound = budget_stage_control ? 0.0 :
       options.fidelity_error_budget * std::exp2(-.5 * double(plan.layout.num_qubits));
   const auto* triangle_mode = std::getenv("COMPQSIM_COMPARE_TRIANGLE");

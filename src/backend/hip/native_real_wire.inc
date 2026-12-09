@@ -18,7 +18,7 @@ struct Stats {
   unsigned dither_rice_kept=0,dither_rice_chunks=0,dither_unmixed_blocks=0;
   unsigned dither_tried=0,dither_kept=0,dither_norm_low=0,dither_norm_high=0;
   unsigned dither_direction=0,dither_range=0,dither_rate_lost=0,dither_raw=0,dither_quality=0;
-  unsigned previews = 0, packs = 0, stock_quotes = 0, stock_cached = 0;
+  unsigned previews = 0, packs = 0, stock_quotes = 0;
   unsigned preview_readbacks = 0, preview_layouts_in_measure = 0, split_previews = 0;
   unsigned budget_stock_quotes = 0, budget_stock_feasible = 0;
   unsigned budget_stock_range = 0, budget_stock_unfeasible = 0, budget_stock_won = 0;
@@ -915,11 +915,10 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     if (!normalize_bound(std::max(model_grid, grid_floor), bound) || !label_range(observed.n, bound))
       return reject(stats.direct_range);
   } else if (!stock_grid_valid) return reject(stats.rate_fallback);
-  std::uint64_t stock_bytes = preview && !budget_stock ? p.real_stock_quote : 0u;
-  if (stock_bytes) ++stats.stock_cached;
+  std::uint64_t stock_bytes = 0;
   // When the input energy proves the int32 label range, defer the stock quote
   // until the Real candidate is feasible.
-  if (!direct && !stock_bytes && (!preview || !label_range(observed.n, stock_grid)))
+  if (!direct && (!preview || !label_range(observed.n, stock_grid)))
     stock_bytes = quote_stock(p, source, blocks, stock_grid);
   if (!direct && stock_bytes == invalid_stock_quote) return reject(stats.rate_fallback);
 
@@ -1521,7 +1520,7 @@ inline void report(Stats& stats) {
     std::fprintf(stderr,"REAL_DEFERRED_BUDGET_QUOTE accepted=%u\n",stats.exact_real_stock_deferred);
   std::fprintf(stderr, "REAL_ENCODE windows=%u eligible=%u exact_real=%u kept=%u "
       "quality_fallback=%u rate_fallback=%u direction_only=%u norm_only=%u direction_and_norm=%u "
-      "previews=%u packs=%u stock_quotes=%u stock_cached=%u "
+      "previews=%u packs=%u stock_quotes=%u stock_cached=0 "
       "direct_windows=%u direct_no_budget=%u direct_range=%u direct_first_pass=%u "
       "direct_grid_refined=%u direct_norm_refined=%u direct_corrected_pass=%u direct_kept=%u "
       "joint_attempts=%u joint_no_interval=%u joint_remeasured=%u joint_pass=%u "
@@ -1531,7 +1530,7 @@ inline void report(Stats& stats) {
       "validation_decodes=0\n",
       stats.windows, stats.eligible, stats.eligible, stats.kept,
       stats.quality_fallback, stats.rate_fallback, stats.direction_only, stats.norm_only,
-      stats.direction_and_norm, stats.previews, stats.packs, stats.stock_quotes, stats.stock_cached,
+      stats.direction_and_norm, stats.previews, stats.packs, stats.stock_quotes,
       stats.direct_windows, stats.direct_no_budget, stats.direct_range, stats.direct_first_pass,
       stats.direct_grid_refined, stats.direct_norm_refined, stats.direct_corrected_pass, stats.direct_kept,
       stats.joint_attempts, stats.joint_no_interval, stats.joint_remeasured, stats.joint_pass,

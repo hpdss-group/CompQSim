@@ -145,7 +145,6 @@ struct NativeStructureCodec::Impl {
       real_preview && (enabled("COMPQSIM_REAL_PREVIEW_READBACK") ||
        enabled("COMPQSIM_REAL_PREVIEW_SPLIT"))
       ? std::make_unique<real_codec::RealPreviewReadback>(count) : nullptr;
-  std::uint64_t real_stock_quote = 0;
   std::uint64_t real_source_active = 0;
   double real_source_n = 0.;
   bool real_source_has_imaginary = false;
@@ -284,7 +283,6 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
   p.live_real_reference=0;
   p.live_real_reference_raw=false;
   p.live_real_stock_deferred=false;
-  p.real_stock_quote=0;
   p.real_source_n=0.;
   p.real_source_has_imaginary=false;
   p.real_source_active=0;

@@ -70,8 +70,6 @@ bool budget_stage_enabled(const Options& options, int ranks, unsigned block_qubi
       options.fidelity_layout != FidelityLayout::kInterleaved ||
       !enabled("COMPQSIM_PFPL_BUDGET_ONLY") || !enabled("COMPQSIM_PFPL_BUDGET_STAGE_CONTROL"))
     return false;
-  if (enabled("COMPQSIM_PFPL_DIRECT"))
-    throw std::invalid_argument("budget stage control cannot share the legacy PFPL direct anchor");
   if (!enabled("COMPQSIM_PFPL_TEMPLATE_BUDGET_QUOTE"))
     throw std::invalid_argument("budget stage control requires budget template quotes");
   return true;
@@ -270,16 +268,6 @@ class SourceRetirement {
   std::uint64_t prefetched_windows_ = 0;
 };
 
-bool pfpl_direct_enabled(const Options& options) {
-  const auto* value = std::getenv("COMPQSIM_PFPL_DIRECT");
-  if (!value || std::strcmp(value, "1") != 0) return false;
-  if (options.codec != compression::kCodecPFPLRaw ||
-      options.fidelity_strategy != FidelityStrategy::kRss ||
-      options.fidelity_layout != FidelityLayout::kInterleaved)
-    throw std::invalid_argument("direct PFPL error control requires PFPLRaw RSS-AOS");
-  return true;
-}
-
 bool pfpl_capture_enabled(const Options& options, int ranks) {
   const auto* file = std::getenv("COMPQSIM_PFPL_CAPTURE_FILE");
   if (!file || !*file) return false;
@@ -288,31 +276,6 @@ bool pfpl_capture_enabled(const Options& options, int ranks) {
     throw std::invalid_argument("PFPL stage-2 capture requires single-rank PFPLRaw AoS");
   return true;
 }
-
-struct PfplDirectAnchor {
-  double relative_l2 = 0.0;
-  double factor = 0.0;
-
-  double target_squared(const compression::TrialProposal& proposal) const {
-    if (proposal.exact || !(relative_l2 > 0.0) || !(factor > 0.0)) return 0.0;
-    const long double scaled = static_cast<long double>(relative_l2) * proposal.factor / factor;
-    const long double squared = scaled * scaled;
-    if (!std::isfinite(squared) || squared > std::numeric_limits<double>::max()) return 0.0;
-    return static_cast<double>(squared);
-  }
-
-  void commit(const compression::TrialProposal& proposal,
-              const compression::StageQuality& raw_quality) {
-    if (!proposal.exact && raw_quality.valid && raw_quality.relative_l2 > 0.0 &&
-        std::isfinite(raw_quality.relative_l2) && proposal.factor > 0.0 &&
-        std::isfinite(proposal.factor)) {
-      relative_l2 = raw_quality.relative_l2;
-      factor = proposal.factor;
-    } else {
-      *this = {};
-    }
-  }
-};
 
 enum class PfplNormAblation { kStock, kAlways, kOff };
 
@@ -1398,9 +1361,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   compression::DynamicLambda compensated_dynamic_state;
   compensated_dynamic_state.projective_response = true;
 
-  const bool pfpl_direct = !budget_stage_control && pfpl_direct_enabled(options);
   const bool pfpl_capture = pfpl_capture_enabled(options, R);
-  PfplDirectAnchor pfpl_direct_anchor;
   compression::InvalidCandidateRecovery invalid_recovery;
   const auto norm_ablation = pfpl_norm_ablation(options.codec);
   bool next_response_compensated = false;
@@ -1442,8 +1403,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const auto attempt_start = std::chrono::steady_clock::now();
     compression::TrialProposal proposal;
     double absolute_bound = 0.0;
-    double direct_target_squared = 0.0;
-    const auto direct_anchor = pfpl_direct_anchor;
     CertifiedStageLimits certified_limits;
     StageDistribution next_distribution;
     std::unique_ptr<CompressedState> candidate;
@@ -1458,10 +1417,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
         if (!budget_stage_control && !proposal.exact)
           absolute_bound = initial_abs_bound * (proposal.factor / 1.5);
-        if (pfpl_direct) {
-          direct_target_squared = direct_anchor.target_squared(proposal);
-          context.configure_pfpl_direct(direct_target_squared, absolute_bound);
-        }
         if (pfpl_capture) context.configure_pfpl_capture(si, proposal.attempt);
         if (context.native_structure_enabled()) {
           if (proposal.attempt == 0) first_pair_factor = proposal.factor;
@@ -1890,7 +1845,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
             controller.set_trial_factor(1.5);
         } else {
           invalid_recovery.accepted(absolute_bound, proposal.exact);
-          if (pfpl_direct) pfpl_direct_anchor.commit(proposal, raw_quality);
           predict_next_response(controller, raw_quality, compensated, proposal, initial_abs_bound, me,
               dynamic_state, compensated_dynamic_state, next_response_compensated, trial);
         }
@@ -1979,20 +1933,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                      "overlap_re=%.17g overlap_im=%.17g residual=%.17g angle=%.17g "
                      "signed_log_norm=%.17g\n", moments.n, moments.o, moments.d_re, moments.d_im,
                      moments.e, raw_quality.alpha, raw_quality.log_norm);
-      }
-      if (pfpl_direct && me == 0) {
-        const auto* mode = proposal.exact ? "exact" : direct_target_squared > 0.0 ? "target" :
-            direct_anchor.factor > 0.0 ? "seed-unrepresentable" : "seed-anchor";
-        const double measured_squared = raw_quality.valid
-            ? raw_quality.moments.e / raw_quality.moments.n : 0.0;
-        std::fprintf(stderr,
-            "PFPL_DIRECT_STAGE stage=%zu attempt=%u mode=%s target_squared=%.17g "
-            "measured_squared=%.17g raw_relative_l2=%.17g raw_valid=%d "
-            "seed_abs=%.17g factor=%.17g anchor_factor=%.17g anchor_relative_l2=%.17g "
-            "accepted=%d exact=%d\n",
-            si, proposal.attempt, mode, direct_target_squared, measured_squared,
-            raw_quality.relative_l2, int(raw_quality.valid), absolute_bound, proposal.factor,
-            direct_anchor.factor, direct_anchor.relative_l2, int(trial.accepted), int(proposal.exact));
       }
       if (!searching) {
         trial.cumulative_log_norm_lower = controller.used_log_norm_lower();

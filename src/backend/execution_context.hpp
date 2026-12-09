@@ -115,11 +115,6 @@ class ExecutionContext {
   // A whole-stage attempt uses one common ABS bound and collects quality before
   // any candidate replaces its source. Exact preserves every FP32 input bit.
   virtual void configure_trial(double bound, bool exact, std::size_t expected_blocks) = 0;
-  // Error is E/N before compensation. A zero target uses the ordinary ABS trial.
-  virtual void configure_pfpl_direct(double target_squared, double /*seed_abs*/) {
-    if (target_squared > 0.0)
-      throw std::logic_error("compqsim: backend does not support direct PFPL error control");
-  }
   virtual void configure_pfpl_capture(std::size_t /*stage*/, unsigned /*attempt*/) {}
   virtual bool native_structure_enabled() const noexcept { return false; }
   virtual void configure_abs_rate_stage(double, std::uint64_t) {}

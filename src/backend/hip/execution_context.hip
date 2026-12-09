@@ -604,11 +604,6 @@ class HipExecutionContext : public ExecutionContext {
     report_ledger();
   }
 
-  void configure_pfpl_direct(double target_squared, double seed_abs) override {
-    pfpl_direct_target_ = target_squared;
-    pfpl_direct_seed_ = seed_abs;
-  }
-
   void configure_pfpl_capture(std::size_t stage, unsigned attempt) override {
     pfpl_capture_active_ = stage == 1 && attempt == 0;
     pfpl_capture_next_window_ = 0;
@@ -1124,7 +1119,6 @@ class HipExecutionContext : public ExecutionContext {
     }
     if (pfpl_capture_active_ && count == backend::hip::PlanarCodec::kPfplBatchBlocks)
       capture_pfpl_window(first_rank);
-    if (pfpl_preview) codecs_.codec()->configure_pfpl_direct(pfpl_direct_target_, pfpl_direct_seed_);
     if (pfpl_preview) {
       codecs_.codec()->configure_abs_rate_stage(abs_rate_energy_, abs_rate_amplitudes_);
       codecs_.codec()->configure_unified_window_credit(unified_available_credit(),orbit_alias_trial_.enabled(),unified_direction(),
@@ -1312,9 +1306,9 @@ class HipExecutionContext : public ExecutionContext {
     if (std::fclose(output.release()) != 0)
       throw std::runtime_error("compqsim: failed to close PFPL capture " + name);
     std::fprintf(stderr, "PFPL_CAPTURE stage=1 attempt=0 window=%zu first_slot=%llu blocks=%zu "
-                 "bytes=%zu nominal_abs=%.17g target_squared=%.17g file=%s\n",
+                 "bytes=%zu nominal_abs=%.17g target_squared=0 file=%s\n",
                  index, static_cast<unsigned long long>(first_rank), blocks, std::size_t(bytes),
-                 trial_bound_, pfpl_direct_target_, name.c_str());
+                 trial_bound_, name.c_str());
   }
 
   struct DeviceAdmission {
@@ -1611,7 +1605,6 @@ class HipExecutionContext : public ExecutionContext {
   bool collect_quality_ = false;
   bool exact_trial_ = false;
   double trial_bound_ = 0.0;
-  double pfpl_direct_target_ = 0., pfpl_direct_seed_ = 0.;
   std::array<double, 3> pfpl_zero_guard_offer_{};
   bool pfpl_capture_active_ = false;
   std::size_t pfpl_capture_next_window_ = 0;

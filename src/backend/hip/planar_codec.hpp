@@ -91,7 +91,6 @@ class PlanarCodec {
   PlanarEncodeResult encode_prepared(std::size_t index,
       std::optional<compression::unified_window::Moments>* final_moments = nullptr);
   static bool pfpl_encode_preview_enabled();
-  void configure_pfpl_direct(double target_squared, double seed_abs);
   void configure_unified_window_credit(long double credit, bool preserve_nomination, double direction,
                                        long double affine_direction, long double affine_slope,
                                        long double stage_gain_cap);

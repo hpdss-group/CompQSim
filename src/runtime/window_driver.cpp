@@ -268,18 +268,6 @@ class SourceRetirement {
   std::uint64_t prefetched_windows_ = 0;
 };
 
-enum class PfplNormAblation { kStock, kAlways, kOff };
-
-PfplNormAblation pfpl_norm_ablation(const std::string& codec) {
-  const auto* value = std::getenv("COMPQSIM_PFPL_NORM_ABLATION");
-  if (!value || !*value) return PfplNormAblation::kStock;
-  if (codec != compression::kCodecPFPLRaw)
-    throw std::invalid_argument("PFPL norm ablation requires the PFPLRaw codec");
-  if (std::strcmp(value, "always") == 0) return PfplNormAblation::kAlways;
-  if (std::strcmp(value, "off") == 0) return PfplNormAblation::kOff;
-  throw std::invalid_argument("COMPQSIM_PFPL_NORM_ABLATION must be 'always' or 'off'");
-}
-
 namespace {
 // Constrain every window with the same projection and the same radial band.
 // A window offers actual encoded moments to the unmodified stage ledger.
@@ -1318,7 +1306,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   compensated_dynamic_state.projective_response = true;
 
   compression::InvalidCandidateRecovery invalid_recovery;
-  const auto norm_ablation = pfpl_norm_ablation(options.codec);
   bool next_response_compensated = false;
 
 
@@ -1511,13 +1498,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       bool corrected_accepted = false;
       bool invalid_compensation_raw_fallback = false;
       bool norm_gain_active = false;
-      const bool compensation_allowed = norm_ablation != PfplNormAblation::kOff;
       const bool response_proposal_compensated =
-          compensation_allowed && !proposal.exact && (proposed_compensated || force_compensated);
+          !proposal.exact && (proposed_compensated || force_compensated);
       const bool stage_gain_keep_raw = stage_gain && legacy_certified_packet && raw_accepted;
       // The certified stage-gain path uses either the verified unscaled packet
       // or its own common gain. Only the legacy gate needs this candidate.
-      if (compensation_allowed && !proposal.exact && !stage_gain) {
+      if (!proposal.exact && !stage_gain) {
         const auto amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
         compensated = compression::make_compensated_response(raw_quality, amplitudes);
         // The ordinary global summaries and prior controller state are common to
@@ -1561,8 +1547,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
             compression::can_use_raw_after_invalid_compensation(
                 raw_quality, compensated, response_proposal_compensated);
         gate = decide_quality_gate(gate_inputs);
-        if (norm_ablation == PfplNormAblation::kAlways && corrected_accepted)
-          gate = {true, QualityChoice::kCompensated};
       }
       locally_accepted = gate.locally_accepted;
       invalid_compensation_raw_fallback =

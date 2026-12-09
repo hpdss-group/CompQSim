@@ -24,7 +24,7 @@ struct ConstantProposal {
 };
 
 struct SparseProposal {
-  Moments moments;
+  double input_energy;
   unsigned count;
   Anchor anchors[kMaxSparse];
   double prefix_energy[kMaxSparse];
@@ -40,9 +40,9 @@ struct BlockProposals {
 
 __host__ __device__ inline Moments sparse_prefix(const SparseProposal& candidate, unsigned keep) {
   keep = keep < candidate.count ? keep : candidate.count;
-  if (!keep) return {candidate.moments.n, 0., 0., 0., candidate.moments.n};
+  if (!keep) return {candidate.input_energy, 0., 0., 0., candidate.input_energy};
   const auto energy = candidate.prefix_energy[keep - 1];
-  return {candidate.moments.n, energy, energy, 0., candidate.prefix_residual[keep - 1]};
+  return {candidate.input_energy, energy, energy, 0., candidate.prefix_residual[keep - 1]};
 }
 
 namespace detail {
@@ -199,7 +199,7 @@ static __global__ void propose(const float2* input, BlockProposals* output) {
     sparse.prefix_residual[i - 1] = tail;
     tail += top[0][i - 1].energy;
   }
-  sparse.moments = {full.energy, kept, kept, 0., residuals[0].sparse};
+  sparse.input_energy = full.energy;
 }
 
 }  // namespace detail

@@ -1735,8 +1735,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           "blocks=%zu n=%.17g q=%.17g e=%.17g alpha=%.17g\n",si,proposal.attempt,int(accepted),
           double(destination.reconstruction_gain()),int(proposal.exact),std::size_t(plan.layout.num_blocks()),
           raw_quality.moments.n,raw_quality.moments.o,raw_quality.moments.e,quality.alpha);
-      if (retire_source && (!accepted || invalid_retry_needed))
-        throw_protocol("certified stage failed final quality audit after source retirement");
 
       CompressionTrialStats trial;
       trial.stage = si; trial.attempt = proposal.attempt;

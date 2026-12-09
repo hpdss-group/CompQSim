@@ -113,8 +113,7 @@ struct NativeStructureCodec::Impl {
     sizes(count), scratch(count*real_pfpl::kBlockBytes), nested(count*real_pfpl::kStride),
     reload(count), decode_items(count), bits(count), failures(1),
     quotes(real_enabled ? count*pinned::kChunksPerBlock : 0),
-    real_dither_rice_masks((enabled("COMPQSIM_PROOF_REAL_DITHER_RICE") ||
-             enabled("COMPQSIM_PROOF_REAL_DITHER_RECODE")) ? count : 0),
+    real_dither_rice_masks(enabled("COMPQSIM_PROOF_REAL_DITHER_RECODE") ? count : 0),
     real_rice_plans(enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE") ? count*real_pfpl::kChunksPerBlock : 0),
     host_totals(count), host_pilot(count*real_codec::kPilotValuesPerBlock), host_sizes(count), host_reload(count),
     host_quotes(real_enabled ? count*pinned::kChunksPerBlock : 0),

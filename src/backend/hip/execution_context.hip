@@ -1022,7 +1022,6 @@ class HipExecutionContext : public ExecutionContext {
       ++structure_stock_stats_.reused;
       planes=structure_stock_packet_.streams;
       stock=structure_stock_packet_.bytes;
-      live_stock_sizes_=structure_stock_packet_.sizes;
     } else {
       if (mode==4) codec->configure_live_quote_screen(real);
       planes=codec->prepare_budget_encode_batch(encode_batch_inputs_,nullptr,nullptr);
@@ -1060,10 +1059,11 @@ class HipExecutionContext : public ExecutionContext {
     if (mode==1) {
       // Verify the quote against normal finalization on every audit block.
       // The candidate payload is scratch and never persisted in audit mode.
-      for (std::size_t i=0;i<live_stock_sizes_.size();++i) {
+      const auto& quoted_sizes=reuse ? structure_stock_packet_.sizes : live_stock_sizes_;
+      for (std::size_t i=0;i<quoted_sizes.size();++i) {
         const auto candidate=codec->encode_prepared(i);
         const auto bytes=communication::envelope_header_size(candidate.meta)+candidate.meta.payload_len;
-        if (bytes!=live_stock_sizes_[i])
+        if (bytes!=quoted_sizes[i])
           throw std::logic_error("compqsim: live PFPL audit quote disagrees with finalized packet");
       }
       if (reuse) {

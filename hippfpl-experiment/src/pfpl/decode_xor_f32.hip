@@ -19,13 +19,14 @@ namespace {
 
 static_assert(CS == batch_chunk_bytes);
 
-static __device__ inline void expand_rice_eight(RiceGroup group, const unsigned short* positions,
-                                                unsigned lane, float step, float* destination,DGrid dg,unsigned coord) {
+template<class StoreLabel, class StoreLiteral>
+static __device__ __forceinline__ void unpack_rice_eight(RiceGroup group, const unsigned short* positions,
+                                                         unsigned lane, StoreLabel store_label,
+                                                         StoreLiteral store_literal) {
   const unsigned first = 8 * lane;
   int previous = first ? int(positions[first - 1]) : -1;
   const auto* remainder = group.remainder + lane * group.k;
   const unsigned mask = (1u << group.k) - 1;
-  float restored[8];
   for (unsigned j = 0; j < 8; ++j) {
     const int position = positions[first + j];
     const auto quotient = unsigned(position - previous - 1);
@@ -33,14 +34,12 @@ static __device__ inline void expand_rice_eight(RiceGroup group, const unsigned 
     // The validated unary field follows the remainder field. An unaligned
     // four-byte load at the last label can read at most three bytes from it.
     const unsigned rest = group.k ? (rice_u32(remainder + bit / 8) >> (bit % 8)) & mask : 0;
-    const unsigned value = (quotient << group.k) | rest;
-    const int bin = int(value >> 1) ^ -int(value & 1u);
-    restored[j] = dgrid_value(value,step,dg,coord+first+j);
+    store_label(j, (quotient << group.k) | rest);
     previous = position;
   }
 
-  // The prevalidated table is sorted and unique. Merge escapes into this
-  // lane's eight outputs so no second write or inter-lane barrier is needed.
+  // The prevalidated table is sorted and unique. Each lane installs only
+  // the escaped words in its own span before writing or predicting.
   if (group.escape_count) {
     unsigned left = 0, right = group.escape_count;
     while (left < right) {
@@ -52,9 +51,18 @@ static __device__ inline void expand_rice_eight(RiceGroup group, const unsigned 
       const auto* escape = group.escapes + 6 * left;
       const auto symbol = rice_u16(escape);
       if (symbol >= first + 8) break;
-      restored[symbol - first] = __uint_as_float(rice_u32(escape + 2));
+      store_literal(symbol - first, rice_u32(escape + 2));
     }
   }
+}
+
+static __device__ inline void expand_rice_eight(RiceGroup group, const unsigned short* positions,
+                                                 unsigned lane, float step, float* destination,DGrid dg,unsigned coord) {
+  const unsigned first = 8 * lane;
+  float restored[8];
+  unpack_rice_eight(group, positions, lane,
+      [&](unsigned j, unsigned word) { restored[j] = dgrid_value(word, step, dg, coord + first + j); },
+      [&](unsigned j, unsigned word) { restored[j] = __uint_as_float(word); });
   __builtin_memcpy(destination + first, restored, sizeof(restored));
 }
 
@@ -62,34 +70,9 @@ static __device__ inline void expand_predict_rice_eight(RiceGroup group,
                                                         const unsigned short* positions,
                                                         unsigned lane, float step, float* destination,DGrid dg,unsigned coord) {
   const unsigned first = 8 * lane;
-  int previous = first ? int(positions[first - 1]) : -1;
-  const auto* remainder = group.remainder + lane * group.k;
-  const unsigned mask = (1u << group.k) - 1;
   unsigned words[8];
-  for (unsigned j = 0; j < 8; ++j) {
-    const int position = positions[first + j];
-    const auto quotient = unsigned(position - previous - 1);
-    const auto bit = j * group.k;
-    const unsigned rest = group.k ? (rice_u32(remainder + bit / 8) >> (bit % 8)) & mask : 0;
-    words[j] = (quotient << group.k) | rest;
-    previous = position;
-  }
-
-  // Merge escaped floats first so the partner can see them before predicting.
-  if (group.escape_count) {
-    unsigned left = 0, right = group.escape_count;
-    while (left < right) {
-      const auto middle = (left + right) / 2;
-      if (rice_u16(group.escapes + 6 * middle) < first) left = middle + 1;
-      else right = middle;
-    }
-    for (; left < group.escape_count; ++left) {
-      const auto* escape = group.escapes + 6 * left;
-      const auto symbol = rice_u16(escape);
-      if (symbol >= first + 8) break;
-      words[symbol - first] = rice_u32(escape + 2);
-    }
-  }
+  const auto store_word = [&](unsigned j, unsigned word) { words[j] = word; };
+  unpack_rice_eight(group, positions, lane, store_word, store_word);
 
   const unsigned stride = 1u << group.pair_bit;
   float restored[8];

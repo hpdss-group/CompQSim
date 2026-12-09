@@ -1106,15 +1106,18 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   }
   LocalGridBatch repaired{};
   bool local_grid_selected = false;
-  if (!feasible(candidate.total) && p.real_local_grid && (!prekey_real || triangle_ledger)) {
+  if (!feasible(candidate.total) && p.real_grid_capacity && (!prekey_real || triangle_ledger)) {
     if (measured_bound != bound || measured_gain != 1.f) candidate = read_preview(false);
     const auto worthwhile = [&](std::uint64_t bytes) {
       if (prekey_real) return true;
       const auto competitor=comparable_stock();
       return competitor!=invalid_stock_quote && bytes<competitor;
     };
-    if (!feasible(candidate.total))
+    if (!feasible(candidate.total)) {
+      if (!p.real_local_grid)
+        p.real_local_grid=std::make_unique<LocalGridWorkspace>(p.real_grid_capacity);
       local_grid_selected = try_local_grid(p, source, real, blocks, bound, candidate, repaired, worthwhile);
+    }
   }
   const auto& total = candidate.total;
   const auto stored_bytes = candidate.bytes;

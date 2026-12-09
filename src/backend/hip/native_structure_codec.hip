@@ -133,10 +133,13 @@ struct NativeStructureCodec::Impl {
   const bool real_gain=real_direct && enabled("COMPQSIM_REAL_WIRE_GAIN");
   const bool real_grid_after_single = enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI_AFTER_SINGLE");
   const bool real_grid_multi = real_grid_after_single || enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI");
+  const unsigned real_grid_capacity = !real_direct ? 0u : real_grid_multi
+      ? real_codec::max_local_grid_blocks : unsigned(enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID"));
+  const bool defer_real_local_grid=shared_prekey_route_enabled() &&
+      enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT") && !enabled("COMPQSIM_COMPARE_TRIANGLE");
   std::unique_ptr<real_codec::LocalGridWorkspace> real_local_grid =
-      real_direct && (real_grid_multi || enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID"))
-      ? std::make_unique<real_codec::LocalGridWorkspace>(
-            real_grid_multi ? real_codec::max_local_grid_blocks : 1u) : nullptr;
+      real_grid_capacity && !defer_real_local_grid
+      ? std::make_unique<real_codec::LocalGridWorkspace>(real_grid_capacity) : nullptr;
   const bool real_preview=real_enabled && (real_direct || enabled("COMPQSIM_REAL_WIRE_PREVIEW"));
   std::unique_ptr<real_codec::RealPreviewReadback> real_preview_readback =
       real_preview && enabled("COMPQSIM_REAL_PREVIEW_READBACK")

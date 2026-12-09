@@ -67,16 +67,16 @@ struct PinnedBuffer {
   template<class T> T* as() const { return static_cast<T*>(data); }
 };
 
-template <bool CheckExtent, class Bounds>
+template <bool CheckExtent>
 __global__ void prepare_packet(unsigned char* packets, std::size_t stride, int bytes,
-                               int chunks, Bounds bounds, int* offsets, int* sizes, bool rice_enabled, bool shifted) {
+                               int chunks, float bound, int* offsets, int* sizes, bool rice_enabled, bool shifted) {
   const std::size_t packet = blockIdx.x;
   auto* native = packets + packet * stride;
   auto* header = reinterpret_cast<unsigned long long*>(native);
   if (!shifted) {
     header[0]=bytes;
-    header[1]=__float_as_uint(batch_packet_bound(bounds,packet));
-  } else reinterpret_cast<unsigned*>(native)[2]=__float_as_uint(batch_packet_bound(bounds,packet));
+    header[1]=__float_as_uint(bound);
+  } else reinterpret_cast<unsigned*>(native)[2]=__float_as_uint(bound);
   const auto* directory = reinterpret_cast<const unsigned short*>(native + 16);
   int position = 16 + 2 * chunks;
   int stock_position = position, rice_chunks = 0;
@@ -308,8 +308,7 @@ struct BatchCodecF32::Impl {
       throw std::invalid_argument("Encode preview requires full aligned disjoint PFPL Raw slots");
   }
 
-  template <class Bounds>
-  void launch_pfpl_compression(const float* input, void* packets, std::size_t count, const Bounds& bounds,
+  void launch_pfpl_compression(const float* input, void* packets, std::size_t count, float bound,
                                float* preview) {
     active = count;
     pending = Pending::compression;
@@ -319,20 +318,19 @@ struct BatchCodecF32::Impl {
     auto* encoded_offsets = offsets.as<int>();
     auto* encoded_sizes = sizes.as<int>();
     detail::encode_batch_chunks(use_xor, input, scratch_bytes, data, bytes, chunks,
-                                memory.input_stride, stride, count, bounds, stream, preview,
+                                memory.input_stride, stride, count, bound, stream, preview,
                                 preview && rice_enabled ? encoded_offsets : nullptr,
                                 preview && predict_enabled ? encoded_sizes : nullptr);
     if (preview) {
-      prepare_packet<true, Bounds><<<count, 1, 0, stream>>>(
-          data, stride, bytes, chunks, bounds, encoded_offsets, encoded_sizes,
-          preview && rice_enabled,preview && !use_xor && detail::in_dither_grid_scope());
+      prepare_packet<true><<<count, 1, 0, stream>>>(
+          data, stride, bytes, chunks, bound, encoded_offsets, encoded_sizes,
+          rice_enabled, !use_xor && detail::in_dither_grid_scope());
       checked(hipGetLastError());
       compact_packet<true><<<dim3(chunks, count), kCopyThreads, 0, stream>>>(
           scratch_bytes, data, memory.input_stride, stride, encoded_offsets, chunks, encoded_sizes);
     } else {
-      prepare_packet<false, Bounds><<<count, 1, 0, stream>>>(
-          data, stride, bytes, chunks, bounds, encoded_offsets, encoded_sizes,
-          preview && rice_enabled,preview && !use_xor && detail::in_dither_grid_scope());
+      prepare_packet<false><<<count, 1, 0, stream>>>(
+          data, stride, bytes, chunks, bound, encoded_offsets, encoded_sizes, false, false);
       checked(hipGetLastError());
       compact_packet<false><<<dim3(chunks, count), kCopyThreads, 0, stream>>>(
           scratch_bytes, data, memory.input_stride, stride, encoded_offsets, chunks, nullptr);
@@ -410,15 +408,6 @@ void BatchCodecF32::submit_compression(const float* input, void* packets, std::s
     return;
   }
   p.launch_pfpl_compression(input, packets, count, bound, encoded_preview);
-}
-
-void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
-                                      const float* packet_bounds, float* encoded_preview) {
-  auto& p = *impl_;
-  p.require_submit(input, packets, packets, count);
-  if (p.pcodec) throw std::invalid_argument("Only PFPL supports distinct packet bounds");
-  p.require_preview(input, packets, encoded_preview);
-  p.launch_pfpl_compression(input, packets, count, packet_bounds_copy(packet_bounds, count), encoded_preview);
 }
 
 void BatchCodecF32::finish_compression(std::size_t* lengths, bool defer_invalid_extent) {

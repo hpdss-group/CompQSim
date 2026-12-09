@@ -180,8 +180,7 @@ __device__ unsigned rice_qabs_sample(float input, float inv_step, float step, fl
   return rice_zigzag(bin);
 }
 
-template <class Bounds>
-__global__ void rice_nominate(const float* input, std::size_t stride, Bounds bounds,
+__global__ void rice_nominate(const float* input, std::size_t stride, float bound,
                               int* models, RateInputWindow direct,
                               const unsigned char* shifted_packets = nullptr,
                               std::size_t shifted_stride = 0) {
@@ -194,7 +193,6 @@ __global__ void rice_nominate(const float* input, std::size_t stride, Bounds bou
   const auto* values = direct.blocks[blockIdx.x] ? direct.blocks[blockIdx.x] :
       reinterpret_cast<const float*>(reinterpret_cast<const byte*>(input) + blockIdx.x * stride);
   const auto* data = values + group * batch_rice_group;
-  const float bound = batch_packet_bound(bounds, blockIdx.x);
   const float step = 2 * bound;
   const float inverse = 0.5f / bound;
   const auto dg=shifted_packets?dgrid_read(shifted_packets+blockIdx.x*shifted_stride):DGrid{};
@@ -552,10 +550,10 @@ __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
   if (!threadIdx.x) samples[4u * block + sample] = record;
 }
 
-template <bool Xor, bool Preview, bool Rice, bool Predict, class Bounds>
+template <bool Xor, bool Preview, bool Rice, bool Predict>
 __global__ __launch_bounds__(TPB) void encode_chunks(
     const float* input, unsigned char* scratch, unsigned char* packets, int bytes,
-    std::size_t input_stride, std::size_t packet_stride, Bounds bounds, float* preview, int* stock_chunks, const int* predictor_models, std::uint64_t* literals, bool shifted) {
+    std::size_t input_stride, std::size_t packet_stride, float bound, float* preview, int* stock_chunks, const int* predictor_models, std::uint64_t* literals, bool shifted) {
   __shared__ long long work[3 * (CS / sizeof(long long))];
   auto* in = reinterpret_cast<byte*>(work);
   auto* out = in + CS;
@@ -575,7 +573,6 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
 
   int stored = raw_size;
   byte* swap = in; in = out; out = swap;
-  const auto bound = batch_packet_bound(bounds, packet);
   const auto dg=shifted?dgrid_read(packets+packet*packet_stride):DGrid{};
   if(dg.on){
     for(unsigned j=threadIdx.x; j<raw_size/sizeof(float); j+=blockDim.x)
@@ -665,11 +662,12 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   return;
 }
 
-template <class Bounds>
-void launch_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
+}  // namespace
+
+void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, const Bounds& bounds, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
+                         unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
   const dim3 grid(chunks, count);
   const bool shifted=dither_grid_scope && preview && !use_xor;
   if(shifted){
@@ -680,27 +678,24 @@ void launch_batch_chunks(bool use_xor, const float* input, unsigned char* scratc
     checked(hipGetLastError()); ++dither_calls.batches; dither_calls.packets+=count;
   }
   if (stock_chunks && predictor_models && bytes == int(batch_max_values * sizeof(float))) {
-    rice_nominate<Bounds><<<count, 256, 0, stream>>>(input, input_stride, bounds, predictor_models, {},shifted?packets:nullptr,packet_stride);
+    rice_nominate<<<count, 256, 0, stream>>>(input, input_stride, bound, predictor_models, {},shifted?packets:nullptr,packet_stride);
     checked(hipGetLastError());
-    encode_chunks<false, true, true, true, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, predictor_models, rate_literals,shifted);
+    encode_chunks<false, true, true, true><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, predictor_models, rate_literals,shifted);
   } else if (stock_chunks)
-    encode_chunks<false, true, true, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, nullptr, rate_literals,shifted);
+    encode_chunks<false, true, true, false><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, nullptr, rate_literals,shifted);
   else if (preview)
-    encode_chunks<false, true, false, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, nullptr, nullptr, rate_literals,shifted);
+    encode_chunks<false, true, false, false><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, nullptr, nullptr, rate_literals,shifted);
   else if (use_xor)
-    encode_chunks<true, false, false, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr, rate_literals,shifted);
+    encode_chunks<true, false, false, false><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, rate_literals,shifted);
   else
-    encode_chunks<false, false, false, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr, rate_literals,shifted);
+    encode_chunks<false, false, false, false><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, rate_literals,shifted);
   checked(hipGetLastError());
 }
-
-}  // namespace
-
 
 __device__ float real_route_normalize(double requested) {
   if (!(requested>0.) || !isfinite(requested) || requested>FLT_MAX) return 0.f;
@@ -812,22 +807,5 @@ void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
   rate_probe_kernel<<<dim3(4, count), TPB, 0, stream>>>(inputs, half, topology, samples);
   checked(hipGetLastError());
 }
-
-void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
-                         unsigned char* packets, int bytes, int chunks,
-                         std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, float eb, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
-  launch_batch_chunks(use_xor, input, scratch, packets, bytes, chunks,
-                      input_stride, packet_stride, count, eb, stream, preview, stock_chunks, predictor_models);
-}
-
-void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
-                         unsigned char* packets, int bytes, int chunks,
-                         std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, const BatchPacketBounds& bounds, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
-  launch_batch_chunks(use_xor, input, scratch, packets, bytes, chunks,
-                      input_stride, packet_stride, count, bounds, stream, preview, stock_chunks, predictor_models);
-}
-
 
 }  // namespace hippfpl::detail

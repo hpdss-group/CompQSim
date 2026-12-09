@@ -93,12 +93,21 @@ Encoded encode(bool rice, const Buffer& source, const Buffer& packets, const Buf
   check(hipMemset(packets.data, 0xa5, packets.bytes));
   if (with_preview) check(hipMemset(preview.data, 0x3c, preview.bytes));
   auto* witness = with_preview ? preview.floats() : nullptr;
-  if (mixed_bounds)
-    codec.submit_compression(source.floats(), packets.data, kPackets, bounds.data(), witness);
-  else
-    codec.submit_compression(source.floats(), packets.data, kPackets, bounds[0], witness);
   Encoded encoded;
-  codec.finish_compression(encoded.lengths.data());
+  if (mixed_bounds) {
+    const auto memory = codec.memory_requirements();
+    const auto scalar_stride = memory.input_stride / sizeof(float);
+    auto* packet_slots = static_cast<unsigned char*>(packets.data);
+    for (std::size_t i = 0; i < kPackets; ++i) {
+      const auto offset = i * scalar_stride;
+      codec.submit_compression(source.floats() + offset, packet_slots + i * memory.packet_stride,
+                               1, bounds[i], witness ? witness + offset : nullptr);
+      codec.finish_compression(&encoded.lengths[i]);
+    }
+  } else {
+    codec.submit_compression(source.floats(), packets.data, kPackets, bounds[0], witness);
+    codec.finish_compression(encoded.lengths.data());
+  }
   encoded.packets = load(packets);
   if (with_preview) encoded.preview = load(preview);
   return encoded;

@@ -75,11 +75,16 @@ int main() try {
                          uniform_with_preview.data() + i * memory.packet_stride, lengths[i]),
             "Uniform preview changed actual packet bytes");
 
-  codec.submit_compression(input.floats(), packets.data, count, bounds.data(), preview.floats());
-  codec.finish_compression(lengths.data());
+  auto* packet_slots = static_cast<unsigned char*>(packets.data);
+  const auto scalar_stride = memory.input_stride / sizeof(float);
+  for (std::size_t i = 0; i < count; ++i) {
+    codec.submit_compression(input.floats() + i * scalar_stride, packet_slots + i * memory.packet_stride,
+                             1, bounds[i], preview.floats() + i * scalar_stride);
+    codec.finish_compression(&lengths[i]);
+  }
   const auto mixed = load(packets);
   require(lengths[0] == control[0] && !std::memcmp(mixed.data(), uniform.data(), lengths[0]),
-          "Mixed and uniform encoders disagree at the same ABS and same input");
+          "Singleton and batch encoders disagree at the same ABS and same input");
   bool compressed_chunk = false, raw_chunk = false;
   for (std::size_t i = 0; i < count; ++i) {
     const auto* packet = mixed.data() + i * memory.packet_stride;
@@ -101,9 +106,14 @@ int main() try {
   codec.finish_decompression();
   require(load(preview) == load(decoded), "Encoder preview differs bitwise from normal reload");
 
+  std::array<int, count> status{};
+  codec.submit_decompression_with_bounds(packets.data, lengths.data(), decoded.floats(), count, bounds.data());
+  codec.finish_decompression(status.data());
+  require(!status[0] && !status[1] && load(preview) == load(decoded),
+          "Correct mixed bounds must decode both packets exactly as previewed");
+
   auto bad = bounds;
   bad[1] = bounds[0];
-  std::array<int, count> status{};
   codec.submit_decompression_with_bounds(packets.data, lengths.data(), decoded.floats(), count, bad.data());
   codec.finish_decompression(status.data());
   require(!status[0] && status[1], "Expected ABS mismatch must affect only the corresponding packet");

@@ -186,11 +186,6 @@ void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratc
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, float eb, hipStream_t stream, float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr);
-void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
-                         unsigned char* packets, int bytes, int chunks,
-                         std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, const BatchPacketBounds& bounds, hipStream_t stream,
-                         float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr);
 void decode_batch_chunks(bool use_xor, const unsigned char* packets, float* output,
                          const int* offsets, const int* statuses, int bytes,
                          int chunks, std::size_t input_stride, std::size_t packet_stride,

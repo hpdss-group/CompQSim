@@ -33,9 +33,6 @@ class BatchCodecF32 final {
   // and raw chunks. Use a disjoint device buffer with the decoded slot stride.
   void submit_compression(const float* input, void* packets, std::size_t count,
                           float bound, float* encoded_preview);
-  // PFPL Raw/XOR only. The count FP32 bounds are copied during submit.
-  void submit_compression(const float* input, void* packets, std::size_t count,
-                          const float* packet_bounds, float* encoded_preview);
   void finish_compression(std::size_t* lengths, bool defer_invalid_extent = false);
   void submit_decompression(const void* packets, const std::size_t* lengths,
                             float* output, std::size_t count, double required_bound = 0.0);

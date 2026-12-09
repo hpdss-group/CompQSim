@@ -659,12 +659,12 @@ std::vector<compression::CompressedBlock> compute_window_group(
   if (!gate_before_admit) prepare_window();
   std::vector<compression::CompressedBlock> outputs;
   if (group) {
-    outputs.reserve(static_cast<std::size_t>(bpg));
     const auto g = *group;
     auto group_inputs = prepared ? std::vector<const compression::CompressedBlock*>{}
                                  : group_input_blocks(it, g, bpg, inputs, state);
     const bool all_zero = !prepared && allow_zero_skip && all_zero_inputs(group_inputs);
     if (all_zero) {
+      outputs.reserve(group_inputs.size());
       if (gate_before_admit) prepare_window();
       // Linear gates preserve an all-zero group. Keep the same Zero packets and
       // quality order as the lossy encoder; exact trials must retain Raw output.
@@ -697,9 +697,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
       if (gate_before_admit) prepare_window();
       auto* successor = prepare_next(1u - op.workspace_bank());
       while (!op.advance(successor)) poll_next();
-      for (auto& block : op.take_outputs()) {
-        outputs.push_back(std::move(block));  // 容量已预留,指针稳定
-      }
+      outputs = op.take_outputs();
       if constexpr (kProfiling) {
         stats.blocks_materialized += bpg;
         stats.blocks_encoded += bpg;

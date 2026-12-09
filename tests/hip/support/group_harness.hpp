@@ -40,7 +40,7 @@ inline std::vector<compqsim::compression::CompressedBlock> run_group_to_completi
   const auto capacity_bound =
       compression::max_encoded_bytes(options.codec, it.layout().block_qubits);
   compqsim::GroupOperation op(stage, prep, it, g, options, context, capacity_bound,
-                              group_inputs(state, it, g), {});
+                              group_inputs(state, it, g), false);
   while (!op.advance()) {
   }
   return op.take_outputs();

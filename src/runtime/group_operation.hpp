@@ -37,7 +37,7 @@ class GroupOperation {
                  const Options& options, ExecutionContext& context,
                  std::uint64_t capacity_bound,
                  std::vector<const compression::CompressedBlock*> inputs,
-                 std::vector<bool> device_outputs,
+                 bool prefer_device_output,
                  float input_reconstruction_gain = 1.0f, unsigned workspace_bank = 0,
                  const CompressedState* source = nullptr);
   ~GroupOperation();
@@ -79,7 +79,7 @@ class GroupOperation {
   float input_reconstruction_gain_ = 1.0f;
   const Options* options_ = nullptr;
   ExecutionContext* context_ = nullptr;
-  std::vector<bool> device_outputs_;
+  bool prefer_device_output_;
   std::vector<BlockId> ids_;
   std::vector<compression::CompressedBlock> outputs_;  // 租约持有(已提交 persist)
   std::uint64_t capacity_bound_ = 0;

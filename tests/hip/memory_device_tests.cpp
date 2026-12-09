@@ -352,7 +352,7 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   const auto capacity_bound =
       compqsim::compression::max_encoded_bytes(options.codec, p.layout.block_qubits);
   compqsim::GroupOperation op(stage, prep, it, 0, options, *context, capacity_bound,
-                              compqsim::test::group_inputs(state, it, 0), {});
+                              compqsim::test::group_inputs(state, it, 0), false);
   REQUIRE_THROWS_AS(op.take_outputs(), std::invalid_argument);
   // 正常推进到完成后取走(析构路径随之合法)。
   while (!op.advance()) {

@@ -27,7 +27,7 @@ GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
                                const Options& options, ExecutionContext& context,
                                std::uint64_t capacity_bound,
                                std::vector<const compression::CompressedBlock*> inputs,
-                               std::vector<bool> device_outputs,
+                               bool prefer_device_output,
                                float input_reconstruction_gain, unsigned workspace_bank, const CompressedState* source)
     : stage_(&stage),
       prep_(&prep),
@@ -37,7 +37,7 @@ GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
       input_reconstruction_gain_(input_reconstruction_gain),
       options_(&options),
       context_(&context),
-      device_outputs_(std::move(device_outputs)),
+      prefer_device_output_(prefer_device_output),
       capacity_bound_(capacity_bound),
       block_bytes_(it.layout().block_bytes()) {
   if (capacity_bound_ < block_bytes_) {
@@ -178,15 +178,13 @@ bool GroupOperation::advance_pipeline(GroupOperation* successor) {
     compression::CompressedBlock block;
     block.id = ids_[static_cast<std::size_t>(encode_cursor_)];
     block.meta = encoded.meta;
-    const bool prefer_device =
-        !device_outputs_.empty() && device_outputs_[static_cast<std::size_t>(encode_cursor_)];
     if (encoded.length == 0) {
       context_->persist(encoded, nullptr, 0);
       outputs_.push_back(std::move(block));
       ++encode_cursor_;
       continue;
     }
-    if (prefer_device) {
+    if (prefer_device_output_) {
       block.payload = manager.try_allocate_device(encoded.length, options_->device_id,
                                                   options_->device_memory_budget_mb);
     }
@@ -262,7 +260,7 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       input_reconstruction_gain_(other.input_reconstruction_gain_),
       options_(other.options_),
       context_(other.context_),
-      device_outputs_(std::move(other.device_outputs_)),
+      prefer_device_output_(other.prefer_device_output_),
       ids_(std::move(other.ids_)),
       outputs_(std::move(other.outputs_)),
       capacity_bound_(other.capacity_bound_),
@@ -282,7 +280,7 @@ GroupOperation& GroupOperation::operator=(GroupOperation&& other) noexcept {
     input_reconstruction_gain_ = other.input_reconstruction_gain_;
     options_ = other.options_;
     context_ = other.context_;
-    device_outputs_ = std::move(other.device_outputs_);
+    prefer_device_output_ = other.prefer_device_output_;
     ids_ = std::move(other.ids_);
     outputs_ = std::move(other.outputs_);
     capacity_bound_ = other.capacity_bound_;

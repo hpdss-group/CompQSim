@@ -187,7 +187,7 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
   const auto capacity_bound = compression::max_encoded_bytes(options.codec, layout.block_qubits);
   for (std::uint64_t group = 0; group < it.group_count(); ++group) {
     GroupOperation submitted(stage, prep, it, group, options, context, capacity_bound,
-        test::group_inputs(source, it, group), {}, source.reconstruction_gain());
+        test::group_inputs(source, it, group), false, source.reconstruction_gain());
     // The gain must survive moving a submitted operation before gate launch.
     GroupOperation op(std::move(submitted));
     while (!op.advance()) {}

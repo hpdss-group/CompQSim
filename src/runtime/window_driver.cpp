@@ -781,8 +781,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
     } else {
       std::optional<GroupOperation> local;
       if (!prepared) {
-        local.emplace(stage, prep, it, g, options, context, capacity_bound, std::move(group_inputs),
-                      std::vector<bool>(static_cast<std::size_t>(bpg), true),
+        local.emplace(stage, prep, it, g, options, context, capacity_bound, std::move(group_inputs), true,
                       state.reconstruction_gain(), 0, &state);
       }
       auto& op = prepared ? *prepared : *local;
@@ -1276,8 +1275,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage&
         auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state);
         if (all_zero_inputs(blocks)) return nullptr;
         prefetch.ready_group.emplace(stage, prep, it, g, options, context, capacity_bound,
-                                    std::move(blocks),
-                                    std::vector<bool>(static_cast<std::size_t>(bpg), true),
+                                    std::move(blocks), true,
                                     state.reconstruction_gain(), bank, &state);
         if (!all_ready)
           trace_group("S3_RECEIVE", si, g, me);

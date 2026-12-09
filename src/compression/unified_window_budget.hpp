@@ -175,12 +175,6 @@ inline bool guarded_proposal_accepts(const Moments& m,long double direction,long
   return true;
 }
 
-inline bool guarded_proposal_accepts(const Moments& m,long double direction,long double slope,
-                                     long double lo,long double hi,long double incoming) {
-  const auto cap=stage_gain_requested() ? guarded_stage_gain_cap(direction,slope,hi) : 0.L;
-  return guarded_proposal_accepts(m,direction,slope,lo,hi,incoming,cap);
-}
-
 // Taylor remainders for |x|<=1/2. exp tail after degree four is at
 // most exp(1/2)*|x|^5/120 < |x|^5/60.
 inline long double exp_polynomial(long double x) {

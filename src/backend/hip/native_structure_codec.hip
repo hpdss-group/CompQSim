@@ -155,7 +155,7 @@ struct NativeStructureCodec::Impl {
   bool shared_prekey_real=false;
   unsigned shared_real=0, shared_generic=0, shared_unpriced=0;
   unsigned shared_no_plan=0, shared_real_fallback=0, shared_real_encoded=0;
-  unsigned route_real=0, route_stock=0, routed_real=0, routed_stock=0;
+  unsigned route_real=0, routed_real=0;
   real_codec::Stats real_stats;
   Offer offer{0.,1.,1.};
   pinned::Device<float2> reps;
@@ -330,11 +330,6 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
       p.route_at_real_preview=real_budget_route_v3_mode()!=0;
       p.live_real_route=p.templates->real_route;
       p.route_real+=p.live_real_route==RealBudgetRoute::kReal;
-      p.route_stock+=p.live_real_route==RealBudgetRoute::kStock;
-      if (real_budget_route_mode()==2 && p.live_real_route==RealBudgetRoute::kStock) {
-        ++p.routed_stock;
-        return false;
-      }
     }
   }
   const bool accepted_real=real_codec::encode(p,source,blocks,stock_bound,ids);
@@ -389,7 +384,6 @@ void NativeStructureCodec::configure_budget_route_stage(double energy,std::uint6
 int NativeStructureCodec::live_budget_real_route() const {
   if (real_budget_route_mode()!=1) return 0;
   if (impl_->live_real_route==RealBudgetRoute::kReal) return 1;
-  if (impl_->live_real_route==RealBudgetRoute::kStock) return -1;
   return 0;
 }
 
@@ -400,10 +394,10 @@ bool NativeStructureCodec::real_comparison_deferred() const {
 void NativeStructureCodec::report_trial() {
   auto& p=*impl_;
   if (p.templates) p.templates->report();
-  if (p.route_real || p.route_stock)
-    std::fprintf(stderr,"PFPL_REAL_ROUTE real=%u stock=%u real_only=%u stock_only=%u\n",
-                 p.route_real,p.route_stock,p.routed_real,p.routed_stock);
-  p.route_real=p.route_stock=p.routed_real=p.routed_stock=0;
+  if (p.route_real)
+    std::fprintf(stderr,"PFPL_REAL_ROUTE real=%u stock=0 real_only=%u stock_only=0\n",
+                 p.route_real,p.routed_real);
+  p.route_real=p.routed_real=0;
   if (p.shared_real || p.shared_generic)
     std::fprintf(stderr,"SHARED_PREKEY_ROUTE real=%u generic=%u unpriced=%u no_plan=%u "
                         "real_fallback=%u real_encoded=%u\n",

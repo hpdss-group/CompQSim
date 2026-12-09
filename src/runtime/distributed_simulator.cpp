@@ -40,7 +40,6 @@
 #include "runtime/runtime.hpp"
 #include "runtime/simulate_internal.hpp"
 #include "runtime/window_driver.hpp"
-#include "runtime/native_gate_trace.hpp"
 
 #include <cstdlib>
 
@@ -259,8 +258,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         execution_plan.layout.num_qubits <= 28) {
       orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
     }
-    if (R == 1 && info.rank == 0 && std::getenv("COMPQSIM_PROOF_GATE_TRACE"))
-      proof_gate_trace::source(circuit);
     StageDistribution final_distribution = execute_distributed(
         execution_plan, state, effective, *context, exchange, scheduler,
         orbit_masks.empty() ? nullptr : &orbit_masks);

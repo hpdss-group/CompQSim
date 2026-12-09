@@ -1,5 +1,4 @@
 #include "runtime/window_driver.hpp"
-#include "runtime/native_gate_trace.hpp"
 #include "compression/unified_window_budget.hpp"
 #include "state/orbit_alias_owner.hpp"
 #include "runtime/native_orbit_schedule.hpp"
@@ -1321,8 +1320,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const Stage& stage = plan.stages[si];
     const StagePreparation prep = prepare_stage(stage, b);
     BlockGroupIterator it(plan.layout, stage.inner);
-    if (R == 1 && me == 0 && std::getenv("COMPQSIM_PROOF_GATE_TRACE"))
-      proof_gate_trace::stage(si, stage, prep, it);
     const auto orbit_mask = orbit_masks ? orbit_masks->at(si) : pauli_orbit::Mask{};
     std::optional<pauli_orbit::GroupSchedule> group_order;
     if (R == 1 && controlled && orbit_mask.known && orbit_mask.flip) {

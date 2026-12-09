@@ -138,16 +138,6 @@ Initial pattern_initial(pattern::Moments m) {
 
 enum class RealBudgetRoute { kCompare, kReal, kStock };
 
-unsigned real_budget_route_v2_mode() {
-  static const unsigned mode=[] {
-    const auto* setting=std::getenv("COMPQSIM_PFPL_BUDGET_ROUTE_REAL_V2");
-    if (setting && std::strcmp(setting,"audit")==0) return 1u;
-    if (setting && std::strcmp(setting,"1")==0) return 2u;
-    return 0u;
-  }();
-  return mode;
-}
-
 unsigned real_budget_route_mass_mode() {
   static const unsigned mode=[] {
     const auto* setting=std::getenv("COMPQSIM_PFPL_ABS_RATE_MASS");
@@ -173,9 +163,7 @@ bool shared_prekey_route_enabled() {
 }
 
 unsigned real_budget_route_mode() {
-  if (shared_prekey_route_enabled()) return 2u;
-  if (const auto v3=real_budget_route_v3_mode()) return v3;
-  return real_budget_route_v2_mode();
+  return shared_prekey_route_enabled() ? 2u : real_budget_route_v3_mode();
 }
 
 struct RealBudgetRouteGrids {
@@ -387,17 +375,10 @@ struct TemplateEngine {
       const bool defer_route=!prekey && real_budget_route_v3_mode()!=0;
       const hippfpl::detail::RealRouteOffer route_offer{offer.direction,offer.norm_lo,offer.norm_hi,
           route_stage_energy,route_stage_amplitudes,real_budget_route_mass_mode()};
-      if (nominate && !defer_route && !prekey) {
-        launch_real_route(source,blocks,route_offer,totals);
-        ++route_screen_launches;
-      }
       unsigned maybe_viable = 0;
       if (totals) get(h_screen_energy.data(),totals,blocks);
       else get(&maybe_viable,faults.data,1);
       wait();
-      if (nominate && !defer_route && !prekey)
-        real_route=choose_real_budget_route(h_screen_energy.data(),h_route_quote.data(),blocks,
-                                            real_route_grids);
       if (totals)
         for (unsigned i=0; i<blocks; ++i) {
           screened_n+=h_screen_energy[i].norm;

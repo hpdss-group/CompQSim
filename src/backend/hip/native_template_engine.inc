@@ -148,22 +148,17 @@ unsigned real_budget_route_mass_mode() {
   return mode;
 }
 
-unsigned real_budget_route_v3_mode() {
-  static const unsigned mode=[] {
-    const auto* setting=std::getenv("COMPQSIM_PFPL_BUDGET_ROUTE_REAL_V3");
-    if (setting && std::strcmp(setting,"audit")==0) return 1u;
-    if (setting && std::strcmp(setting,"1")==0) return 2u;
-    return 0u;
-  }();
-  return mode;
+bool real_budget_route_v3_enabled() {
+  static const bool enabled_v3=enabled("COMPQSIM_PFPL_BUDGET_ROUTE_REAL_V3");
+  return enabled_v3;
 }
 
 bool shared_prekey_route_enabled() {
   return enabled("COMPQSIM_PROOF_SHARED_QUANT");
 }
 
-unsigned real_budget_route_mode() {
-  return shared_prekey_route_enabled() ? 2u : real_budget_route_v3_mode();
+bool real_budget_route_enabled() {
+  return shared_prekey_route_enabled() || real_budget_route_v3_enabled();
 }
 
 struct RealBudgetRouteGrids {
@@ -244,9 +239,9 @@ struct TemplateEngine {
         decisions(count), quote(count*pinned::kChunksPerBlock), reload_items(count), packets(count*pattern_stride),
         faults(1), h_simple(count), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count), h_used(count),
         h_quote(count*pinned::kChunksPerBlock), h_reload(count),
-        h_screen_energy(real_budget_route_mode() ? count : 0u),
-        route_quote(real_budget_route_mode() ? count*hippfpl::detail::real_route_records : 0u),
-        h_route_quote(real_budget_route_mode() ? count*hippfpl::detail::real_route_records : 0u) {}
+        h_screen_energy(real_budget_route_enabled() ? count : 0u),
+        route_quote(real_budget_route_enabled() ? count*hippfpl::detail::real_route_records : 0u),
+        h_route_quote(real_budget_route_enabled() ? count*hippfpl::detail::real_route_records : 0u) {}
 
   hipStream_t queue;
   std::vector<pattern::Recipe> hints;
@@ -299,7 +294,7 @@ struct TemplateEngine {
   static std::uint64_t device_bytes(std::size_t count) {
     return count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) + sizeof(unsigned) +
         sizeof(pattern::Selection) + pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) +
-        sizeof(pattern::ReloadItem) + pattern_stride + (real_budget_route_mode() ?
+        sizeof(pattern::ReloadItem) + pattern_stride + (real_budget_route_enabled() ?
         hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u)) + sizeof(unsigned);
   }
 
@@ -307,8 +302,8 @@ struct TemplateEngine {
     return sizeof(TemplateEngine) + count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) +
         sizeof(unsigned) + sizeof(pattern::Selection) + sizeof(pattern::Moments) +
         pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) + sizeof(pattern::ReloadItem) +
-        (real_budget_route_mode() ? sizeof(pattern::ScreenEnergy) : 0u) +
-        (real_budget_route_mode() ? hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u));
+        (real_budget_route_enabled() ? sizeof(pattern::ScreenEnergy) : 0u) +
+        (real_budget_route_enabled() ? hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u));
   }
 
   template<class T>
@@ -373,7 +368,7 @@ struct TemplateEngine {
       pinned::check(hipGetLastError());
       const bool nominate=totals && route_quote.data && budget_quote && bound==0.;
       const bool prekey=shared_prekey_route_enabled();
-      const bool defer_route=!prekey && real_budget_route_v3_mode()!=0;
+      const bool defer_route=!prekey && real_budget_route_v3_enabled();
       const hippfpl::detail::RealRouteOffer route_offer{offer.direction,offer.norm_lo,offer.norm_hi,
           route_stage_energy,route_stage_amplitudes,real_budget_route_mass_mode()};
       unsigned maybe_viable = 0;
@@ -616,7 +611,7 @@ struct TemplateEngine {
 
   void report() {
     if (!attempted) return;
-    if (real_budget_route_mode() && screen_windows)
+    if (real_budget_route_enabled() && screen_windows)
       std::fprintf(stderr,"PFPL_REAL_ROUTE_LAUNCH screen=%u real_preview=%u\n",
                    route_screen_launches,route_preview_launches);
     route_screen_launches=route_preview_launches=0;

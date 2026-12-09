@@ -652,10 +652,6 @@ class HipExecutionContext : public ExecutionContext {
       std::fprintf(stderr,"PFPL_FAST_LIVE_GATE candidates=%zu screened=%zu\n",
                    stock.early_screened,stock.early_screened);
     structure_stock_stats_={};
-    if (q.route_audited)
-      std::fprintf(stderr,"PFPL_REAL_ROUTE_AUDIT compared=%zu disagreed=%zu missed_bytes=%llu unknown=%zu\n",
-                   q.route_audited,q.route_disagreed,static_cast<unsigned long long>(q.route_missed_bytes),
-                   q.route_unknown_bytes);
     live_real_quote_={};
     if (shadow_debit_enabled())
       std::fprintf(stderr,"SHADOW_STAGE_END stage=%zu windows=%zu\n",shadow_stage_,shadow_window_);
@@ -824,8 +820,6 @@ class HipExecutionContext : public ExecutionContext {
   struct LiveRealQuote {
     std::size_t windows=0, raw_reference=0, real_wins=0, stock_wins=0, selected_stock=0;
     std::size_t screened=0;
-    std::size_t route_audited=0, route_disagreed=0, route_unknown_bytes=0;
-    std::uint64_t route_missed_bytes=0;
     std::uint64_t reference_bytes=0, stock_bytes=0, real_bytes=0;
     std::uint64_t false_win_bytes=0, raw_reference_stock=0, raw_reference_budget=0;
     double ms=0.;
@@ -936,16 +930,6 @@ class HipExecutionContext : public ExecutionContext {
     const auto stock=prepare_structure_budget_stock(real,true);
     auto& q=live_real_quote_;
     q.ms+=milliseconds_since(started);
-    const int route=structure_codec_->live_budget_real_route();
-    if (route) {
-      ++q.route_audited;
-      const bool prefers_real=!stock || real<=stock;
-      if ((route>0)!=prefers_real) {
-        ++q.route_disagreed;
-        if (stock) q.route_missed_bytes+=prefers_real ? stock-real : real-stock;
-        else ++q.route_unknown_bytes;
-      }
-    }
     if (!stock) {
       ++q.screened;
       return false;

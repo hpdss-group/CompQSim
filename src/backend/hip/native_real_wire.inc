@@ -1145,7 +1145,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       priced_before_pack=true;
       ++stats.live_prepack_priced;
       const auto quote_started=std::chrono::steady_clock::now();
-      const bool real_only=real_budget_route_mode()==2 && p.live_real_route==RealBudgetRoute::kReal;
+      const bool real_only=real_budget_route_enabled() && p.live_real_route==RealBudgetRoute::kReal;
       p.routed_real+=real_only;
       const bool stock_won=!real_only && p.live_real_stock_wins(p.budget_stock_quote_user,preview_bytes);
       live_prepack_ms=std::chrono::duration<double,std::milli>(

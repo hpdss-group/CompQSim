@@ -29,7 +29,6 @@ class NativeStructureCodec {
   bool real_comparison_was_raw() const;
   void configure_budget_route_stage(double energy,std::uint64_t amplitudes);
   void configure_budget_route_window(long double direction, long double credit);
-  int live_budget_real_route() const;
   bool real_comparison_deferred() const;
   void report_trial();
 

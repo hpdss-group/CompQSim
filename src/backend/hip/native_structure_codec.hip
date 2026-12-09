@@ -323,7 +323,7 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
     p.real_source_active=source_moments.active;
     if (p.defer_real_stock && p.real_direct && p.real_budget_quote && p.templates &&
         p.real_source_n>0. && !p.real_source_has_imaginary) {
-      p.route_at_real_preview=real_budget_route_v3_mode()!=0;
+      p.route_at_real_preview=real_budget_route_v3_enabled();
       p.live_real_route=p.templates->real_route;
       p.route_real+=p.live_real_route==RealBudgetRoute::kReal;
     }
@@ -375,12 +375,6 @@ void NativeStructureCodec::configure_budget_route_stage(double energy,std::uint6
     templates->route_stage_energy=energy;
     templates->route_stage_amplitudes=amplitudes;
   }
-}
-
-int NativeStructureCodec::live_budget_real_route() const {
-  if (real_budget_route_mode()!=1) return 0;
-  if (impl_->live_real_route==RealBudgetRoute::kReal) return 1;
-  return 0;
 }
 
 bool NativeStructureCodec::real_comparison_deferred() const {

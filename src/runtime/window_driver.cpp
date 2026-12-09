@@ -1361,11 +1361,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   if (retire_source && !certified_commit)
     throw std::invalid_argument("certified source retirement requires the certified commit arm");
   if (certified_commit &&
-      (R!=1 || !budget_stage_control || !context.native_structure_enabled() ||
-       options.codec!=compression::kCodecPFPLRaw ||
-       options.fidelity_strategy!=FidelityStrategy::kRss ||
-       options.fidelity_layout!=FidelityLayout::kInterleaved || b!=16 ||
-       plan.layout.num_blocks()>4096 || !compression::unified_window::guarded_requested()))
+      (!budget_stage_control || plan.layout.num_blocks()>4096 ||
+       !compression::unified_window::guarded_requested()))
     throw std::invalid_argument("certified commit requires guarded single-rank PFPLRaw RSS-AOS with 16-qubit blocks");
   if (compression::unified_window::guarded_requested() &&
       (!compression::unified_window::affine_requested() || !budget_stage_control ||

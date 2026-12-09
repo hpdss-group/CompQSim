@@ -1099,18 +1099,16 @@ struct RateEncodeOptions {
 
 
   struct DirectInputStats {
-    std::size_t inspected_slots = 0, contiguous_slots = 0, direct_slots = 0, direct_packets = 0;
+    std::size_t inspected_slots = 0, direct_slots = 0, direct_packets = 0;
     std::uint64_t avoided_bytes = 0;
   } direct_input_stats;
 
   const float* prepare_pfpl_raw_input(NativeBatchSlot& slot, bool preview_aos) {
-    static const unsigned direct_mode = [] {
+    static const bool direct_input_enabled = [] {
       const auto* value = std::getenv("COMPQSIM_PFPL_DIRECT_INPUT");
-      if (!value) return 0u;
-      const auto mode = std::string_view(value);
-      return mode == "1" ? 1u : mode == "audit" ? 2u : 0u;
+      return value && std::string_view(value) == "1";
     }();
-    if (direct_mode && preview_aos && n == (1u << 16) && codec == compression::kCodecPFPLRaw &&
+    if (direct_input_enabled && preview_aos && n == (1u << 16) && codec == compression::kCodecPFPLRaw &&
         layout == PayloadLayout::kAoS && workspace_layout == WorkspaceLayout::kAoS &&
         slot.count && slot.requirements.input_stride == n * sizeof(float2)) {
       ++direct_input_stats.inspected_slots;
@@ -1121,16 +1119,13 @@ struct RateEncodeOptions {
         contiguous = address >= first && address - first == i * slot.requirements.input_stride;
       }
       if (contiguous) {
-        ++direct_input_stats.contiguous_slots;
-        if (direct_mode == 1) {
-          ++direct_input_stats.direct_slots;
-          direct_input_stats.direct_packets += slot.count;
-          direct_input_stats.avoided_bytes += std::uint64_t(slot.count) * slot.requirements.input_stride;
-          // Native PFPL reads the input into per-chunk LDS and writes only
-          // its own scratch, packet and preview. The current bank stays
-          // live through finish_compression, which precedes slot reuse.
-          return slot.sources[0];
-        }
+        ++direct_input_stats.direct_slots;
+        direct_input_stats.direct_packets += slot.count;
+        direct_input_stats.avoided_bytes += std::uint64_t(slot.count) * slot.requirements.input_stride;
+        // Native PFPL reads the input into per-chunk LDS and writes only
+        // its own scratch, packet and preview. The current bank stays
+        // live through finish_compression, which precedes slot reuse.
+        return slot.sources[0];
       }
     }
     for (std::size_t i = 0; i < slot.count; ++i) slot.gather(i);
@@ -1296,7 +1291,7 @@ struct RateEncodeOptions {
 
   std::size_t live_quote_screen_limit=0;
   bool live_quote_screen_skipped=false;
-  unsigned early_live_quote_mode=0;
+  bool early_live_quote_enabled=false;
   bool early_live_quote_candidate=false;
   struct RateNomination {
     float half=0.f;
@@ -1451,12 +1446,12 @@ struct RateEncodeOptions {
     read(seed, true);
     const auto near = estimate();
     const auto upper = near.loss + 2.L * near.radius;
-    if (early_live_quote_mode && live_quote_screen_limit && upper>=target) {
+    if (early_live_quote_enabled && upper>=target) {
       // The proposed nearest grid is as fine as the seed or finer. Leave
       // one bit per active scalar of headroom in the heuristic byte screen.
       const long double headroom=support/8.L;
       early_live_quote_candidate=lower_live_quote_bytes()>live_quote_screen_limit+headroom;
-      if (early_live_quote_candidate && early_live_quote_mode==1) return {seed,0.f,true};
+      if (early_live_quote_candidate) return {seed,0.f,true};
     }
     float safe = 0.f, candidate = 0.f;
     const auto cap = density * abs_free_offer[1];
@@ -2085,7 +2080,7 @@ void PlanarCodec::report_native_trial() noexcept {
   if (direct_input.inspected_slots)
     std::fprintf(stderr,"PFPL_DIRECT_INPUT inspected_slots=%zu contiguous_slots=%zu direct_slots=%zu "
                         "direct_packets=%zu avoided_d2d_bytes=%llu\n",
-                 direct_input.inspected_slots, direct_input.contiguous_slots, direct_input.direct_slots,
+                 direct_input.inspected_slots, direct_input.direct_slots, direct_input.direct_slots,
                  direct_input.direct_packets, static_cast<unsigned long long>(direct_input.avoided_bytes));
   impl_->direct_input_stats = {};
   if (budget.shifted_moments)
@@ -2264,15 +2259,13 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
 
 void PlanarCodec::configure_live_quote_screen(std::size_t real_bytes, bool allow_early) {
 #if COMPQSIM_HIPPFPL
-  static const auto early_mode=[] {
+  static const bool early_enabled=[] {
     const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_FAST_LIVE_GATE");
-    if (value && std::string_view(value)=="1") return 1u;
-    if (value && std::string_view(value)=="audit") return 2u;
-    return 0u;
+    return value && std::string_view(value)=="1";
   }();
   impl_->live_quote_screen_limit=real_bytes;
   impl_->live_quote_screen_skipped=false;
-  impl_->early_live_quote_mode=real_bytes && allow_early ? early_mode : 0u;
+  impl_->early_live_quote_enabled=real_bytes && allow_early && early_enabled;
   impl_->early_live_quote_candidate=false;
 #else
   (void)real_bytes;

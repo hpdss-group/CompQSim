@@ -648,10 +648,9 @@ class HipExecutionContext : public ExecutionContext {
                          "committed=%zu discarded=%zu ms=%.6f\n",
                    stock.calls,stock.prepared,stock.screened,stock.reused,stock.committed,stock.discarded,
                    stock.ms);
-    if (stock.early_candidates)
-      std::fprintf(stderr,"PFPL_FAST_LIVE_GATE candidates=%zu screened=%zu audit_misses=%zu audit_missed_bytes=%llu\n",
-                   stock.early_candidates,stock.early_screened,stock.early_missed,
-                   static_cast<unsigned long long>(stock.early_missed_bytes));
+    if (stock.early_screened)
+      std::fprintf(stderr,"PFPL_FAST_LIVE_GATE candidates=%zu screened=%zu\n",
+                   stock.early_screened,stock.early_screened);
     structure_stock_stats_={};
     if (q.route_audited)
       std::fprintf(stderr,"PFPL_REAL_ROUTE_AUDIT compared=%zu disagreed=%zu missed_bytes=%llu unknown=%zu\n",
@@ -841,8 +840,7 @@ class HipExecutionContext : public ExecutionContext {
   } structure_stock_packet_;
   struct StructureStockStats {
     std::size_t calls=0, prepared=0, screened=0, reused=0, committed=0, discarded=0;
-    std::size_t early_candidates=0, early_screened=0, early_missed=0;
-    std::uint64_t early_missed_bytes=0;
+    std::size_t early_screened=0;
     double ms=0.;
   } structure_stock_stats_;
 
@@ -868,13 +866,12 @@ class HipExecutionContext : public ExecutionContext {
     auto* codec=codecs_.codec();
     if (screen) codec->configure_live_quote_screen(candidate_bytes,use_live_screen);
     const auto planes=codec->prepare_budget_encode_batch(encode_batch_inputs_,nullptr,nullptr);
-    const bool early_candidate=screen && codec->live_quote_early_candidate();
     if (screen) {
       const bool skip=codec->live_quote_screen_skipped();
+      const bool early_screened=skip && codec->live_quote_early_candidate();
       codec->configure_live_quote_screen(0);
-      stats.early_candidates+=early_candidate;
       if (skip) {
-        stats.early_screened+=early_candidate;
+        stats.early_screened+=early_screened;
         ++stats.screened;
         stats.ms+=milliseconds_since(started);
         return 0;
@@ -882,10 +879,6 @@ class HipExecutionContext : public ExecutionContext {
     }
     packet.bytes=codec->inspect_budget_packet_bytes(encode_batch_inputs_,packet.sizes);
     shadow_note_quote(packet.bytes);
-    if (early_candidate && packet.bytes<candidate_bytes) {
-      ++stats.early_missed;
-      stats.early_missed_bytes+=candidate_bytes-packet.bytes;
-    }
     packet.streams=planes;
     ++stats.prepared;
     stats.ms+=milliseconds_since(started);

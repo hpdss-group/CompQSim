@@ -719,7 +719,7 @@ void submit_real_route(const float* values, unsigned blocks, RealRouteOffer offe
 
 void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
                        int* topology, RateChunkSample* samples, hipStream_t stream) {
-  rice_nominate<float><<<count, 256, 0, stream>>>(nullptr, 0, half, topology, inputs);
+  rice_nominate<<<count, 256, 0, stream>>>(nullptr, 0, half, topology, inputs);
   checked(hipGetLastError());
   rate_probe_kernel<<<dim3(4, count), TPB, 0, stream>>>(inputs, half, topology, samples);
   checked(hipGetLastError());

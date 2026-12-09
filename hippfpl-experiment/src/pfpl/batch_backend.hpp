@@ -277,13 +277,6 @@ inline __device__ void rice_emit_chunk(const unsigned* words, const Plan* plans,
   for (unsigned j = lane; j < batch_rice_group * p.k / 8 + p.unary; j += 64) remainder[j] = body[j];
 }
 
-
-struct RateChoice {
-  unsigned stock = 0, rice = CS;
-  bool predicted = false;
-  __device__ unsigned bytes() const { return min(stock, rice); }
-};
-
 template <class Bound>
 inline __device__ Bound batch_packet_bound(Bound uniform, std::size_t) { return uniform; }
 

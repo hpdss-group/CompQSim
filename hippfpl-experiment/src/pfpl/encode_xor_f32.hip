@@ -388,6 +388,12 @@ __device__ void rice_emit(const unsigned* words, const RicePlan* plans, unsigned
 }
 
 
+struct RateChoice {
+  unsigned stock = 0, rice = CS;
+  bool predicted = false;
+  __device__ unsigned bytes() const { return min(stock, rice); }
+};
+
 template <bool Rice, bool Predict>
 __device__ RateChoice capture_quote(const unsigned* words, byte* scratch, RicePlan* plans,
                                      unsigned bit) {

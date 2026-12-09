@@ -315,7 +315,6 @@ struct TemplateEngine {
   unsigned screen_windows = 0, screen_rejected = 0, stock_zero_quotes = 0;
   unsigned constant_blocks = 0, sparse_blocks = 0, phase_blocks = 0, zero_blocks = 0, phase_proposals = 0;
   std::uint64_t template_bytes = 0, quoted_stock_bytes = 0;
-  unsigned batched_phase_windows = 0, batched_phase_missing = 0;
 
   static std::uint64_t device_bytes(std::size_t count) {
     return count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) + sizeof(unsigned) +
@@ -453,23 +452,9 @@ struct TemplateEngine {
     }
     const auto recipe = stage < hints.size() ? hints[stage] : pattern::Recipe{};
     const bool phase_enabled = subtype_mode != TemplateSubtypeMode::kPhaseOff;
-    const bool batch_phase = phase_enabled && enabled("COMPQSIM_PFPL_TEMPLATE_DEVICE_BATCH")
-        && has_phase_hint();
-    if (batch_phase) {
-      for (unsigned i = 0; i < blocks; ++i)
-        h_recipes[i] = ids && stage < logical.size() ? specialize(logical[stage],ids[i]) : recipe;
-      put(recipes.data,h_recipes.data(),blocks);
-    }
     pattern::launch_sparse_constant(source,blocks,simple.data,queue);
-    if (batch_phase) {
-      hipLaunchKernelGGL((pattern::device::fit<true>),dim3(blocks),dim3(pattern::device::kThreads),0,queue,
-                         source,recipes.data,nullptr,phase.data,simple.data,
-                         offer.direction,offer.norm_lo,offer.norm_hi);
-      ++batched_phase_windows;
-    }
     pinned::check(hipGetLastError());
     get(h_simple.data(),simple.data,blocks);
-    if (batch_phase) get(h_phase.data(),phase.data,blocks);
     wait();
     const auto local_ok = [offer](pattern::Moments m) {
       return m.n > 0. && std::isfinite(m.n) && std::isfinite(m.q) && std::isfinite(m.mr) &&
@@ -510,7 +495,7 @@ struct TemplateEngine {
         break;
       }
       if (selection.size || !phase_enabled) continue;
-      if (!batch_phase) h_recipes[i] = ids && stage < logical.size() ? specialize(logical[stage],ids[i]) : recipe;
+      h_recipes[i] = ids && stage < logical.size() ? specialize(logical[stage],ids[i]) : recipe;
       if (h_recipes[i].count) {
         h_needed[i] = 1;
         fit_more = true;
@@ -518,32 +503,15 @@ struct TemplateEngine {
       }
     }
     if (fit_more) {
-      // The host remains authoritative at the local quality boundary.
-      // A device/host predicate difference can only cause a retry of that fit.
-      if (batch_phase) {
-        fit_more = false;
-        for (unsigned i = 0; i < blocks; ++i) {
-          if (!h_needed[i] || h_phase[i].shape.count) continue;
-          fit_more = true;
-          ++batched_phase_missing;
-        }
-      }
-      if (fit_more) {
-        if (batch_phase) {
-          for (unsigned i = 0; i < blocks; ++i)
-            if (h_phase[i].shape.count) h_needed[i] = 0;
-        }
-        put(needed.data,h_needed.data(),blocks);
-        if (!batch_phase) put(recipes.data,h_recipes.data(),blocks);
-        hipLaunchKernelGGL((pattern::device::fit<false>),dim3(blocks),dim3(pattern::device::kThreads),0,queue,
-                           source,recipes.data,needed.data,phase.data,nullptr,0.,0.,0.);
-        pinned::check(hipGetLastError());
-        get(h_phase.data(),phase.data,blocks);
-        wait();
-      }
+      put(needed.data,h_needed.data(),blocks);
+      put(recipes.data,h_recipes.data(),blocks);
+      hipLaunchKernelGGL(pattern::device::fit,dim3(blocks),dim3(pattern::device::kThreads),0,queue,
+                         source,recipes.data,needed.data,phase.data);
+      pinned::check(hipGetLastError());
+      get(h_phase.data(),phase.data,blocks);
+      wait();
       for (unsigned i = 0; i < blocks; ++i) {
-        if (batch_phase ? (h_decisions[i].size || !h_recipes[i].count ||
-                           !h_simple[i].nonzero) : !h_needed[i]) continue;
+        if (!h_needed[i]) continue;
         const auto& candidate = h_phase[i];
         if (!local_ok(candidate.quality)) continue;
         auto& selection = h_decisions[i];
@@ -693,10 +661,6 @@ struct TemplateEngine {
                  lossy_zero_rejected);
     lossy_zero_rejected = 0;
     attempted = kept = quality_rejected = rate_rejected = 0;
-    if (batched_phase_windows)
-      std::fprintf(stderr,"PFPL_TEMPLATE_DEVICE_BATCH windows=%u missing=%u\n",
-                   batched_phase_windows,batched_phase_missing);
-    batched_phase_windows = batched_phase_missing = 0;
     constant_blocks = sparse_blocks = phase_blocks = zero_blocks = phase_proposals = 0;
     template_bytes = quoted_stock_bytes = 0;
   }

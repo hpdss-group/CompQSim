@@ -324,6 +324,7 @@ struct TemplateEngine {
   void wait() { pinned::check(hipStreamSynchronize(queue)); }
 
   std::size_t budget_prices=0, budget_screened=0, budget_stock_wins=0, budget_kept=0;
+  std::size_t short_quotes_skipped=0;
 
   void launch_real_route(const float2* source, unsigned blocks,
                          hippfpl::detail::RealRouteOffer offer,
@@ -509,7 +510,23 @@ struct TemplateEngine {
     std::uint64_t native=0;
     if (budget_quote) {
       ++budget_prices;
-      native=budget_quote(quote_user,structure);
+      static const bool skip_short_quote=enabled("COMPQSIM_RSS_SHORT_TEMPLATE_SKIP_QUOTE") &&
+          !enabled("COMPQSIM_COMPARE_TRIANGLE");
+      bool shorter_than_stock=false;
+      if (skip_short_quote && bound==0. && shared_prekey_route_enabled()) {
+        // Generic stores Zero only for a zero input block. A nonzero b16
+        // AoS block needs at least the PFPL header, parameters and a byte
+        // for each chunk. Exact Raw needs more.
+        constexpr auto minimum_nonzero_payload =
+            pinned::kNativeHeaderBytes + pinned::kParameterBytes + pinned::kChunksPerBlock;
+        const auto nonzero=std::count_if(h_simple.begin(),h_simple.begin()+blocks,
+            [](const auto& row) { return row.nonzero!=0; });
+        const auto minimum_stock=std::uint64_t(blocks)*pinned::kEnvelopeBytes+
+            std::uint64_t(nonzero)*minimum_nonzero_payload;
+        shorter_than_stock=structure<minimum_stock;
+      }
+      if (shorter_than_stock) ++short_quotes_skipped;
+      else native=budget_quote(quote_user,structure);
       if (!native) ++budget_screened;
       if (native && structure>=native) {
         ++budget_stock_wins;
@@ -622,6 +639,9 @@ struct TemplateEngine {
       std::fprintf(stderr,"TEMPLATE_BUDGET_STOCK candidates=%zu screened=%zu stock_wins=%zu kept=%zu\n",
                    budget_prices,budget_screened,budget_stock_wins,budget_kept);
     budget_prices=budget_screened=budget_stock_wins=budget_kept=0;
+    if (short_quotes_skipped)
+      std::fprintf(stderr,"TEMPLATE_SHORT_QUOTE skipped=%zu\n",short_quotes_skipped);
+    short_quotes_skipped=0;
     if (stock_zero_quotes)
       std::fprintf(stderr,"TEMPLATE_STOCK_QUOTE invalid_zero=%u\n",stock_zero_quotes);
     stock_zero_quotes = 0;

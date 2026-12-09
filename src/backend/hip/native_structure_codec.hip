@@ -130,7 +130,6 @@ struct NativeStructureCodec::Impl {
   const bool real_enabled=enabled("COMPQSIM_REAL_WIRE");
   const bool real_direct=real_enabled && enabled("COMPQSIM_REAL_WIRE_DIRECT");
   const bool real_budget_quote=real_direct && enabled("COMPQSIM_PFPL_REAL_BUDGET_QUOTE");
-  const bool real_quote_refit=real_budget_quote && enabled("COMPQSIM_PFPL_REAL_QUOTE_REFIT");
   const bool real_joint=real_direct && enabled("COMPQSIM_REAL_WIRE_JOINT");
   const bool real_gain=real_direct && enabled("COMPQSIM_REAL_WIRE_GAIN");
   const bool real_grid_after_single = enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI_AFTER_SINGLE");

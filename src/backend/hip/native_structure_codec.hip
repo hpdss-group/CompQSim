@@ -139,8 +139,7 @@ struct NativeStructureCodec::Impl {
             real_grid_multi ? real_codec::max_local_grid_blocks : 1u) : nullptr;
   const bool real_preview=real_enabled && (real_direct || enabled("COMPQSIM_REAL_WIRE_PREVIEW"));
   std::unique_ptr<real_codec::RealPreviewReadback> real_preview_readback =
-      real_preview && (enabled("COMPQSIM_REAL_PREVIEW_READBACK") ||
-       enabled("COMPQSIM_REAL_PREVIEW_SPLIT"))
+      real_preview && enabled("COMPQSIM_REAL_PREVIEW_READBACK")
       ? std::make_unique<real_codec::RealPreviewReadback>(count) : nullptr;
   std::uint64_t real_source_active = 0;
   double real_source_n = 0.;
@@ -193,12 +192,10 @@ NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stre
 NativeStructureCodec::~NativeStructureCodec()=default;
 
 std::uint64_t NativeStructureCodec::device_bytes(std::size_t count) {
-  const auto real_preview_bytes = (enabled("COMPQSIM_REAL_PREVIEW_READBACK") ||
-       enabled("COMPQSIM_REAL_PREVIEW_SPLIT")) && enabled("COMPQSIM_REAL_WIRE") &&
+  const auto real_preview_bytes = enabled("COMPQSIM_REAL_PREVIEW_READBACK") && enabled("COMPQSIM_REAL_WIRE") &&
       (enabled("COMPQSIM_REAL_WIRE_DIRECT") || enabled("COMPQSIM_REAL_WIRE_PREVIEW"))
       ? count*(sizeof(real_codec::RealPreviewRecord)+
-          (enabled("COMPQSIM_REAL_PREVIEW_SPLIT") ?
-           real_codec::preview_split_parts*sizeof(real_codec::RealPreviewPartial) : 0u)) : 0u;
+          real_codec::preview_split_parts*sizeof(real_codec::RealPreviewPartial)) : 0u;
   const bool multi = enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI") ||
       enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI_AFTER_SINGLE");
   const auto grid_capacity = multi ? real_codec::max_local_grid_blocks :
@@ -216,8 +213,7 @@ std::uint64_t NativeStructureCodec::device_bytes(std::size_t count) {
       sizeof(unsigned);
 }
 std::uint64_t NativeStructureCodec::host_bytes(std::size_t count) {
-  const auto real_preview_bytes = (enabled("COMPQSIM_REAL_PREVIEW_READBACK") ||
-       enabled("COMPQSIM_REAL_PREVIEW_SPLIT")) && enabled("COMPQSIM_REAL_WIRE") &&
+  const auto real_preview_bytes = enabled("COMPQSIM_REAL_PREVIEW_READBACK") && enabled("COMPQSIM_REAL_WIRE") &&
       (enabled("COMPQSIM_REAL_WIRE_DIRECT") || enabled("COMPQSIM_REAL_WIRE_PREVIEW"))
       ? sizeof(real_codec::RealPreviewReadback)+count*sizeof(real_codec::RealPreviewRecord) : 0u;
   return real_preview_bytes +

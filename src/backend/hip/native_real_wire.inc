@@ -19,7 +19,7 @@ struct Stats {
   unsigned dither_tried=0,dither_kept=0,dither_norm_low=0,dither_norm_high=0;
   unsigned dither_direction=0,dither_range=0,dither_rate_lost=0,dither_raw=0,dither_quality=0;
   unsigned previews = 0, packs = 0, stock_quotes = 0;
-  unsigned preview_readbacks = 0, preview_layouts_in_measure = 0, split_previews = 0;
+  unsigned preview_readbacks = 0;
   unsigned budget_stock_quotes = 0, budget_stock_feasible = 0;
   unsigned budget_stock_range = 0, budget_stock_unfeasible = 0, budget_stock_won = 0;
   unsigned exact_real_stock_deferred = 0;
@@ -283,7 +283,7 @@ struct RealPreviewReadback {
   void* host=nullptr;
 
   explicit RealPreviewReadback(std::size_t count) : device(count),
-      split(enabled("COMPQSIM_REAL_PREVIEW_SPLIT") ? count*preview_split_parts : 0u) {
+      split(count*preview_split_parts) {
     pinned::check(hipHostMalloc(&host,count*sizeof(RealPreviewRecord),hipHostMallocDefault));
   }
   ~RealPreviewReadback() { if (host) (void)hipHostFree(host); }
@@ -291,29 +291,13 @@ struct RealPreviewReadback {
   RealPreviewReadback& operator=(const RealPreviewReadback&)=delete;
 };
 
-struct RealPreviewMeasurement {
-  RealPreviewRecord* output=nullptr;
-  const native_bit_rate::Chunk* quotes=nullptr;
-  real_pfpl::Chunk* chunks=nullptr;
-  real_pfpl::Block* sizes=nullptr;
-  unsigned* raw_chunks=nullptr;
-  bool collect_lattice=false;
-};
-
-template<bool CollectCross, bool Scale = false, bool Combined = false>
+template<bool CollectCross, bool Scale = false>
 static __global__ void measure(const float2* source, const float* real, const unsigned* labels,
                                const real_pfpl::Chunk* chunks, const real_pfpl::Block* sizes,
-                               float bound, Initial* output, double* lattice_energy, float gain,
-                               RealPreviewMeasurement result = {}) {
+                               float bound, Initial* output, double* lattice_energy, float gain) {
   const unsigned lane = threadIdx.x;
-  if constexpr (Combined) {
-    if (result.quotes) {
-      if (!lane) make_preview_layout(blockIdx.x,result.quotes,result.chunks,result.sizes,result.raw_chunks);
-      __syncthreads();
-    }
-  }
   const auto first = std::size_t(blockIdx.x) * kIn;
-  const bool measure_lattice = (Combined ? result.collect_lattice : lattice_energy!=nullptr) &&
+  const bool measure_lattice = lattice_energy!=nullptr &&
       sizes[blockIdx.x].kind == real_pfpl::native_block;
   double lattice = 0.;
   double cross = 0.;
@@ -322,9 +306,7 @@ static __global__ void measure(const float2* source, const float* real, const un
     const auto at = first + i;
     auto q = real_pfpl::accepted_scalar(real, labels, chunks, sizes, at, bound);
     if constexpr (Scale) q *= gain;
-    // Combined previews run only after the exact-real input check. The
-    // gathered real workspace already holds the original scalar values.
-    const auto x = Combined ? make_float2(real[at],0.f) : source[at];
+    const auto x = source[at];
     observe(local, x, make_float2(q, 0.f));
     if (measure_lattice && chunks[at / real_pfpl::kChunkScalars].length != CS && labels[at] < pinned::kEscape) {
       lattice += double(q) * q;
@@ -351,14 +333,6 @@ static __global__ void measure(const float2* source, const float* real, const un
     __syncthreads();
   }
   if (!lane) {
-    if constexpr (Combined) {
-      double result_cross=0.;
-      if constexpr (CollectCross) {
-        if (measure_lattice) result_cross=crosses[0];
-      }
-      result.output[blockIdx.x]={sums[0],sizes[blockIdx.x],measure_lattice ? lattices[0] : 0.,result_cross};
-      return;
-    }
     output[blockIdx.x] = sums[0];
     if (lattice_energy) {
       lattice_energy[blockIdx.x] = measure_lattice ? lattices[0] : 0.;
@@ -953,45 +927,27 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       return value;
     }
     if (readback) {
-      const bool split=readback->split.data!=nullptr;
-      if (split) {
-        if (layout_pending)
-          hipLaunchKernelGGL(preview_layout,dim3(blocks),dim3(1),0,p.queue,
-                             p.quotes.data,p.chunks.data,p.sizes.data,p.bits.data);
-        const dim3 work(preview_split_parts,blocks);
-        if (collect_cross) {
-          hipLaunchKernelGGL((split_real_measure<true>),work,dim3(preview_split_lanes),0,p.queue,
-                             real,p.labels.data,p.chunks.data,p.sizes.data,bound,1.f,true,readback->split.data);
-        } else if (gain!=1.f) {
-          hipLaunchKernelGGL((split_real_measure<false,true>),work,dim3(preview_split_lanes),0,p.queue,
-                             real,p.labels.data,p.chunks.data,p.sizes.data,bound,gain,false,readback->split.data);
-        } else {
-          hipLaunchKernelGGL((split_real_measure<false>),work,dim3(preview_split_lanes),0,p.queue,
-                             real,p.labels.data,p.chunks.data,p.sizes.data,bound,1.f,collect_lattice,readback->split.data);
-        }
-        hipLaunchKernelGGL(finish_split_real_measure,dim3((blocks+63u)/64u),dim3(64),0,p.queue,
-                           readback->split.data,p.sizes.data,readback->device.data,blocks);
+      if (layout_pending)
+        hipLaunchKernelGGL(preview_layout,dim3(blocks),dim3(1),0,p.queue,
+                           p.quotes.data,p.chunks.data,p.sizes.data,p.bits.data);
+      const dim3 work(preview_split_parts,blocks);
+      if (collect_cross) {
+        hipLaunchKernelGGL((split_real_measure<true>),work,dim3(preview_split_lanes),0,p.queue,
+                           real,p.labels.data,p.chunks.data,p.sizes.data,bound,1.f,true,readback->split.data);
+      } else if (gain!=1.f) {
+        hipLaunchKernelGGL((split_real_measure<false,true>),work,dim3(preview_split_lanes),0,p.queue,
+                           real,p.labels.data,p.chunks.data,p.sizes.data,bound,gain,false,readback->split.data);
       } else {
-        const RealPreviewMeasurement result{readback->device.data,layout_pending ? p.quotes.data : nullptr,
-                                            p.chunks.data,p.sizes.data,p.bits.data,collect_lattice};
-        if (collect_cross) {
-          hipLaunchKernelGGL((measure<true,false,true>),dim3(blocks),dim3(threads),0,p.queue,
-                             source,real,p.labels.data,p.chunks.data,p.sizes.data,bound,nullptr,nullptr,1.f,result);
-        } else if (gain!=1.f) {
-          hipLaunchKernelGGL((measure<false,true,true>),dim3(blocks),dim3(threads),0,p.queue,
-                             source,real,p.labels.data,p.chunks.data,p.sizes.data,bound,nullptr,nullptr,gain,result);
-        } else {
-          hipLaunchKernelGGL((measure<false,false,true>),dim3(blocks),dim3(threads),0,p.queue,
-                             source,real,p.labels.data,p.chunks.data,p.sizes.data,bound,nullptr,nullptr,1.f,result);
-        }
+        hipLaunchKernelGGL((split_real_measure<false>),work,dim3(preview_split_lanes),0,p.queue,
+                           real,p.labels.data,p.chunks.data,p.sizes.data,bound,1.f,collect_lattice,readback->split.data);
       }
+      hipLaunchKernelGGL(finish_split_real_measure,dim3((blocks+63u)/64u),dim3(64),0,p.queue,
+                         readback->split.data,p.sizes.data,readback->device.data,blocks);
       pinned::check(hipGetLastError());
       auto* host=static_cast<unsigned char*>(readback->host);
       p.get(host,reinterpret_cast<const unsigned char*>(readback->device.data),blocks*sizeof(RealPreviewRecord));
       p.wait();
       ++stats.preview_readbacks;
-      stats.preview_layouts_in_measure+=layout_pending && !split;
-      stats.split_previews+=split;
       layout_pending=false;
 
       return adopt_real_rows(host,collect_lattice,collect_cross);
@@ -1343,12 +1299,12 @@ inline void report(Stats& stats) {
         "range=%u rate_lost=%u raw=%u quality=%u\n",stats.dither_tried,stats.dither_kept,
         stats.dither_norm_low,stats.dither_norm_high,stats.dither_direction,stats.dither_range,
         stats.dither_rate_lost,stats.dither_raw,stats.dither_quality);
-  if (stats.split_previews)
+  if (stats.preview_readbacks) {
     std::fprintf(stderr,"REAL_PREVIEW_SPLIT measurements=%u parts=%u\n",
-                 stats.split_previews,preview_split_parts);
-  if (stats.preview_readbacks)
-    std::fprintf(stderr,"REAL_PREVIEW_READBACK combined=%u fused_layout=%u\n",
-                 stats.preview_readbacks,stats.preview_layouts_in_measure);
+                 stats.preview_readbacks,preview_split_parts);
+    std::fprintf(stderr,"REAL_PREVIEW_READBACK combined=%u fused_layout=0\n",
+                 stats.preview_readbacks);
+  }
   if (stats.budget_stock_quotes) {
     std::fprintf(stderr,"REAL_FAST_BUDGET_QUOTE exact_real_quotes=%u\n",stats.budget_stock_quotes);
     std::fprintf(stderr,"REAL_BUDGET_STOCK quotes=%u feasible=%u raw_range=%u raw_quality=%u kept=%u\n",

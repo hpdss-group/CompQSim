@@ -162,7 +162,6 @@ compression::CompensatedResponse stage_common_gain(const compression::StageQuali
   result.gain=compression::make_norm_gain_quality_for_gain(raw,amplitudes,static_cast<float>(request));
   if (result.gain.valid) {
     result.quality=compression::compensated_quality(result.gain);
-    result.energy=raw.residual/raw.moments.o;
     result.valid=true;
   }
   return result;

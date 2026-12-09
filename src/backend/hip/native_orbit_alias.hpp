@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -71,6 +72,7 @@ class Trial {
     owner_ready_ = false;
     compared_ = exact_ = aliases_ = saved_ = 0;
     batch_alias_kept_ = batch_alias_packets_ = batch_alias_missed_ = 0;
+    partial_rescue_checked_ = partial_rescue_skipped_ = 0;
   }
 
   std::size_t additional_device_bytes(std::uint64_t group, std::size_t count) const {
@@ -127,6 +129,15 @@ class Trial {
     const auto first = quality.size()-outputs.size();
     namespace uw = compression::unified_window;
     const bool guarded=credit && uw::guarded_requested();
+    static const bool skip_rss_partial_rescue=[] {
+      const auto enabled=[](const char* name) {
+        const auto* value=std::getenv(name);
+        return value && value[0]=='1' && value[1]=='\0';
+      };
+      return enabled("COMPQSIM_RSS_ALIAS_SKIP_PARTIAL_RESCUE") &&
+             enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT") &&
+             !enabled("COMPQSIM_COMPARE_TRIANGLE");
+    }();
     uw::Moments total;
     if (credit && !guarded)
       for (std::size_t i=first; i<quality.size(); ++i) total.add(quality[i].moments);
@@ -235,13 +246,22 @@ class Trial {
       batch_alias_packets_+=replacements.size();
       return true;
     };
+    const auto finish_with_group = [&](bool within_group) {
+      if (!credit) return false;
+      const bool installed=install_group(within_group);
+      if (!guarded || !skip_rss_partial_rescue) return installed;
+      ++partial_rescue_checked_;
+      // A rejected group has not changed packets, moments or the credit balance.
+      partial_rescue_skipped_+=!installed;
+      return true;
+    };
     if (observed_group_!=group) {
       owner_ready_ = false;
       return;
     }
     if (!group_xor_) {
       if (credit && (host_equal_.size()!=outputs.size() || ids_.size()!=outputs.size())) return;
-      if (credit && install_group(true)) return;
+      if (finish_with_group(true)) return;
       for (unsigned i=0; i<outputs.size(); ++i) {
         if (!host_equal_[i]) continue;
         const auto owner = i^slot_xor_;
@@ -259,7 +279,7 @@ class Trial {
     }
     if (!owner_ready_ || host_equal_.size()!=outputs.size() || owner_quality_.size()!=outputs.size() ||
         owner_zero_.size()!=outputs.size() || ids_.size()!=outputs.size()) return;
-    if (credit && install_group(false)) {
+    if (finish_with_group(false)) {
       owner_ready_=false;
       return;
     }
@@ -272,6 +292,10 @@ class Trial {
   }
 
   void report() const {
+    if (partial_rescue_checked_)
+      std::fprintf(stderr,"UNIFIED_ALIAS_PARTIAL_RESCUE checked=%llu skipped=%llu\n",
+          static_cast<unsigned long long>(partial_rescue_checked_),
+          static_cast<unsigned long long>(partial_rescue_skipped_));
     if (batch_alias_kept_ || batch_alias_missed_)
       std::fprintf(stderr,"UNIFIED_ALIAS_BATCH kept=%llu missed=%llu packets=%llu\n",
           static_cast<unsigned long long>(batch_alias_kept_),
@@ -363,6 +387,7 @@ class Trial {
   std::vector<compression::BlockQuality> owner_quality_;
   std::uint64_t compared_=0,exact_=0,aliases_=0,saved_=0;
   std::uint64_t batch_alias_kept_=0,batch_alias_packets_=0,batch_alias_missed_=0;
+  std::uint64_t partial_rescue_checked_=0,partial_rescue_skipped_=0;
 };
 
 }  // namespace compqsim::backend::hip::orbit_alias

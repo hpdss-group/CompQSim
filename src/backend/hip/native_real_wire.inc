@@ -1089,7 +1089,8 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   }
   LocalGridBatch repaired{};
   bool local_grid_selected = false;
-  if (!feasible(candidate.total) && p.real_local_grid) {
+  static const bool triangle_ledger=enabled("COMPQSIM_COMPARE_TRIANGLE");
+  if (!feasible(candidate.total) && p.real_local_grid && (!prekey_real || triangle_ledger)) {
     if (measured_bound != bound || measured_gain != 1.f) candidate = read_preview(false);
     const auto worthwhile = [&](std::uint64_t bytes) {
       if (prekey_real) return true;

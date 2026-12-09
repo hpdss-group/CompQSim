@@ -90,6 +90,9 @@ class HipExecutionContext : public ExecutionContext {
       if (std::getenv(retired))
         throw std::invalid_argument(std::string("compqsim: retired experiment option: ") + retired);
     }
+    const auto* live_quote = std::getenv("COMPQSIM_PFPL_REAL_LIVE_QUOTE");
+    if (live_quote && (std::strcmp(live_quote, "audit") == 0 || std::strcmp(live_quote, "raw") == 0))
+      throw std::invalid_argument("compqsim: PFPL Real live quote audit and raw modes are retired");
     layout_b_ = plan.layout.block_qubits;
     if (layout_b_ >= 29) {
       throw std::invalid_argument("compqsim: FP32 Raw block exceeds the u32 payload limit");
@@ -907,9 +910,7 @@ class HipExecutionContext : public ExecutionContext {
   static int live_real_quote_mode() {
     static const auto mode=[] {
       const auto* value=std::getenv("COMPQSIM_PFPL_REAL_LIVE_QUOTE");
-      if (value && std::strcmp(value,"audit")==0) return 1;
       if (value && std::strcmp(value,"select")==0) return 2;
-      if (value && std::strcmp(value,"raw")==0) return 3;
       if (value && std::strcmp(value,"screen")==0) return 4;
       return 0;
     }();
@@ -922,7 +923,7 @@ class HipExecutionContext : public ExecutionContext {
       return value && std::strcmp(value,"1")==0;
     }();
     const auto mode=live_real_quote_mode();
-    return enabled && (mode==2 || mode==4);
+    return enabled && mode!=0;
   }
 
   static bool defer_real_pack() {
@@ -972,7 +973,6 @@ class HipExecutionContext : public ExecutionContext {
     if (!mode || !budget_pfpl_stock() || !structure_batch_ || !structure_codec_) return false;
     const auto prior=structure_codec_->real_comparison_quote();
     if (!prior && !structure_codec_->real_comparison_deferred()) return false;
-    if (mode==3 && !structure_codec_->real_comparison_was_raw()) return false;
     const auto started=std::chrono::steady_clock::now();
     auto* codec=codecs_.codec();
     std::uint64_t real=0;
@@ -1016,27 +1016,13 @@ class HipExecutionContext : public ExecutionContext {
     q.stock_wins+=stock<real;
     if (stock<real) q.false_win_bytes+=real-stock;
     q.ms+=milliseconds_since(started);
-    if (mode>=2 && stock<real) {
+    if (stock<real) {
       ++q.selected_stock;
       streams=planes;
       structure_batch_=false;
       return true;
     }
-    if (mode==1) {
-      // Verify the quote against normal finalization on every audit block.
-      // The candidate payload is scratch and never persisted in audit mode.
-      const auto& quoted_sizes=reuse ? structure_stock_packet_.sizes : live_stock_sizes_;
-      for (std::size_t i=0;i<quoted_sizes.size();++i) {
-        const auto candidate=codec->encode_prepared(i);
-        const auto bytes=communication::envelope_header_size(candidate.meta)+candidate.meta.payload_len;
-        if (bytes!=quoted_sizes[i])
-          throw std::logic_error("compqsim: live PFPL audit quote disagrees with finalized packet");
-      }
-      if (reuse) {
-        structure_stock_packet_={};
-        ++structure_stock_stats_.discarded;
-      }
-    } else if (!reuse) codec->discard_budget_packet();
+    if (!reuse) codec->discard_budget_packet();
     live_stock_sizes_.clear();
     return false;
   }

@@ -752,9 +752,7 @@ __global__ __launch_bounds__(TPB) void real_route_probe(const float* values, uns
     }
     half=0.f;
     if (energy>0. && isfinite(energy) && imaginary==0. && active && !template_viable && input[block].live) {
-      const double seed=offer.causal_grids
-          ? real_route_causal_half(offer,blocks,energy,active,record%3u!=0u)
-          : sqrt(3.*offer.direction*energy/active);
+      const double seed=real_route_causal_half(offer,blocks,energy,active,record%3u!=0u);
       if (seed>=FLT_MIN && seed<=FLT_MAX/2.f && sqrt(energy)*(.5f/float(seed))<0x1p31*(1.-0x1p-20))
         half=float(seed);
     }

@@ -29,7 +29,6 @@ struct RealRouteOffer {
   double direction, norm_lo, norm_hi, stage_energy;
   std::uint64_t stage_amplitudes;
   unsigned mass_mode;
-  bool causal_grids;
 };
 inline constexpr unsigned real_route_samples = 2;
 inline constexpr unsigned real_route_records = 3 * real_route_samples;

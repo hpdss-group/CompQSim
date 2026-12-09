@@ -175,14 +175,7 @@ bool shared_prekey_route_enabled() {
 unsigned real_budget_route_mode() {
   if (shared_prekey_route_enabled()) return 2u;
   if (const auto v3=real_budget_route_v3_mode()) return v3;
-  if (const auto v2=real_budget_route_v2_mode()) return v2;
-  static const auto mode=[] {
-    const auto* setting=std::getenv("COMPQSIM_PFPL_BUDGET_ROUTE_REAL");
-    if (setting && std::strcmp(setting,"audit")==0) return 1u;
-    if (setting && std::strcmp(setting,"1")==0) return 2u;
-    return 0u;
-  }();
-  return mode;
+  return real_budget_route_v2_mode();
 }
 
 struct RealBudgetRouteGrids {
@@ -200,7 +193,7 @@ struct RealBudgetRouteGrids {
 
 RealBudgetRoute choose_real_budget_route(const hippfpl::detail::RealRouteInput* input,
     const hippfpl::detail::RealRouteChunk* quotes,unsigned blocks,
-    RealBudgetRouteGrids* grids, bool prekey = false) {
+    RealBudgetRouteGrids& grids, bool prekey = false) {
   const auto undecided=prekey ? RealBudgetRoute::kStock : RealBudgetRoute::kCompare;
   constexpr auto samples=hippfpl::detail::real_route_samples;
   constexpr auto records=hippfpl::detail::real_route_records;
@@ -229,14 +222,13 @@ RealBudgetRoute choose_real_budget_route(const hippfpl::detail::RealRouteInput* 
   // plus four standard errors for two paired draws. This is a rate forecast;
   // the selected candidate still has to pass the original exact certificate.
   const double margin=active/8.+4.*scale*std::sqrt(variation);
-  if (grids && first) grids->add(first[1].half,first[0].half);
+  if (first) grids.add(first[1].half,first[0].half);
   if (prekey) {
     // Prefer Real for an eligible exact-real input when the existing
     // two-chunk forecast does not distinguish it from the generic grid.
     return active && -estimate<=margin ? RealBudgetRoute::kReal : RealBudgetRoute::kStock;
   }
   if (active && estimate>margin) return RealBudgetRoute::kReal;
-  if (!grids && active && -estimate>margin) return RealBudgetRoute::kStock;
   return RealBudgetRoute::kCompare;
 }
 
@@ -365,7 +357,7 @@ struct TemplateEngine {
   }
 
   RealBudgetRoute read_preview_real_route(unsigned blocks) {
-    return choose_real_budget_route(h_screen_energy.data(),h_route_quote.data(),blocks,&real_route_grids);
+    return choose_real_budget_route(h_screen_energy.data(),h_route_quote.data(),blocks,real_route_grids);
   }
 
   bool has_phase_hint() const {
@@ -393,9 +385,8 @@ struct TemplateEngine {
       const bool nominate=totals && route_quote.data && budget_quote && bound==0.;
       const bool prekey=shared_prekey_route_enabled();
       const bool defer_route=!prekey && real_budget_route_v3_mode()!=0;
-      const bool causal_grids=prekey || defer_route || real_budget_route_v2_mode()!=0;
       const hippfpl::detail::RealRouteOffer route_offer{offer.direction,offer.norm_lo,offer.norm_hi,
-          route_stage_energy,route_stage_amplitudes,real_budget_route_mass_mode(),causal_grids};
+          route_stage_energy,route_stage_amplitudes,real_budget_route_mass_mode()};
       if (nominate && !defer_route && !prekey) {
         launch_real_route(source,blocks,route_offer,totals);
         ++route_screen_launches;
@@ -406,7 +397,7 @@ struct TemplateEngine {
       wait();
       if (nominate && !defer_route && !prekey)
         real_route=choose_real_budget_route(h_screen_energy.data(),h_route_quote.data(),blocks,
-                                            causal_grids ? &real_route_grids : nullptr);
+                                            real_route_grids);
       if (totals)
         for (unsigned i=0; i<blocks; ++i) {
           screened_n+=h_screen_energy[i].norm;
@@ -433,7 +424,7 @@ struct TemplateEngine {
           launch_real_route(source,blocks,route_offer,totals);
           wait();
           real_route=choose_real_budget_route(h_screen_energy.data(),h_route_quote.data(),blocks,
-                                              &real_route_grids,true);
+                                              real_route_grids,true);
         }
         ++route_screen_launches;
         shared_route_ready=true;

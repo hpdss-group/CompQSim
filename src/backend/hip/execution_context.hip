@@ -1107,18 +1107,15 @@ class HipExecutionContext : public ExecutionContext {
         ++unified_structure_rejected_;
       }
     }
-    if (compare_live_real_quote(streams)) {
+    const bool selected_live_stock=compare_live_real_quote(streams);
+    if (selected_live_stock || (!structure_batch_ && structure_stock_packet_.bytes)) {
+      // Consume the prepared generic packet through the normal ordered path.
       select_structure_budget_stock(streams);
-      // The actual generic packets are already prepared. Keep their
-      // geometry/order intact and consume them through the normal path.
       if (after_submit) after_submit(user);
     } else if (structure_batch_) {
       discard_structure_budget_stock();
       if (after_submit) after_submit(user);
       streams=count;
-    } else if (structure_stock_packet_.bytes) {
-      select_structure_budget_stock(streams);
-      if (after_submit) after_submit(user);
     } else {
       streams=prepare_pfpl_stock(encode_batch_inputs_,after_submit,user);
     }

@@ -18,7 +18,6 @@ struct Stats {
   unsigned dither_rice_kept=0,dither_rice_chunks=0,dither_unmixed_blocks=0;
   unsigned dither_tried=0,dither_kept=0,dither_norm_low=0,dither_norm_high=0;
   unsigned dither_direction=0,dither_range=0,dither_rate_lost=0,dither_raw=0,dither_quality=0;
-  unsigned dither_rescue_skipped=0;
   unsigned previews = 0, packs = 0, stock_quotes = 0;
   unsigned preview_readbacks = 0;
   unsigned budget_stock_quotes = 0, budget_stock_feasible = 0;
@@ -774,7 +773,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   float stock_grid = 0.f;
   const bool prekey_real=p.shared_prekey_real;
   static const bool triangle_ledger=enabled("COMPQSIM_COMPARE_TRIANGLE");
-  static const bool skip_dither_rescue=enabled("COMPQSIM_RSS_REAL_SKIP_DITHER_RESCUE");
   const bool budget_stock=!prekey_real && p.real_budget_quote;
   const bool stock_grid_valid = !budget_stock && normalize_bound(stock_bound, stock_grid);
   float bound = stock_grid;
@@ -1010,12 +1008,9 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     stats.shared_raw_unexpected+=unexpected_shared_raw;
     if (!feasible(total) || unexpected_shared_raw) {
       ++stats.dither_quality;
-      if (prekey_real && !triangle_ledger && skip_dither_rescue) {
-        // The shifted preview has drained the Real stream. Generic can
-        // encode the original window after this rejection.
-        ++stats.dither_rescue_skipped;
-        return reject_quality(total);
-      }
+      // The shifted preview has drained the Real stream. Generic can
+      // encode the original window after this rejection.
+      if (prekey_real && !triangle_ledger) return reject_quality(total);
       shifted=false;
       bound=deterministic_bound;
       preview_labels();
@@ -1312,8 +1307,6 @@ inline void report(Stats& stats) {
         "range=%u rate_lost=%u raw=%u quality=%u\n",stats.dither_tried,stats.dither_kept,
         stats.dither_norm_low,stats.dither_norm_high,stats.dither_direction,stats.dither_range,
         stats.dither_rate_lost,stats.dither_raw,stats.dither_quality);
-  if (stats.dither_rescue_skipped)
-    std::fprintf(stderr,"REAL_DITHER_RESCUE skipped=%u\n",stats.dither_rescue_skipped);
   if (stats.preview_readbacks) {
     std::fprintf(stderr,"REAL_PREVIEW_SPLIT measurements=%u parts=%u\n",
                  stats.preview_readbacks,preview_split_parts);

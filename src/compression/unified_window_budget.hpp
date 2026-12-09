@@ -33,10 +33,6 @@ inline bool affine_requested() {
   return setting && std::strcmp(setting,"1")==0;
 }
 
-inline bool uses_earned_credit() {
-  return mode()==Mode::legacy_credit;
-}
-
 struct Moments {
   long double n=0., q=0., error=0.;
   bool valid=true;

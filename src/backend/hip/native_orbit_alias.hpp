@@ -171,9 +171,8 @@ class Trial {
         next.add(m);
         delta=uw::credit(direction,next,norm_slope)-uw::credit(direction,total,norm_slope);
         const auto incoming=*credit-uw::credit(direction,total,norm_slope);
-        const bool use_credit=uw::uses_earned_credit();
-        if (!uw::accepts(next,direction,lo,hi,direction*next.n+(use_credit ? std::max(0.L,incoming) : 0.L),norm_slope) ||
-            (use_credit && *credit+delta<0.)) {
+        if (!uw::accepts(next,direction,lo,hi,direction*next.n+std::max(0.L,incoming),norm_slope) ||
+            *credit+delta<0.) {
           ++*rejected;
           return false;
         }
@@ -225,9 +224,8 @@ class Trial {
         const auto original_group_credit=uw::credit(direction,total,norm_slope);
         delta=uw::credit(direction,aggregate,norm_slope)-original_group_credit;
         const auto incoming=*credit-original_group_credit;
-        const bool use_credit=uw::uses_earned_credit();
-        const auto budget=direction*aggregate.n+(use_credit ? std::max(0.L,incoming) : 0.L);
-        if (!uw::accepts(aggregate,direction,lo,hi,budget,norm_slope) || (use_credit && *credit+delta<0.)) {
+        const auto budget=direction*aggregate.n+std::max(0.L,incoming);
+        if (!uw::accepts(aggregate,direction,lo,hi,budget,norm_slope) || *credit+delta<0.) {
           ++batch_alias_missed_;
           return false;
         }

@@ -1256,8 +1256,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     throw std::invalid_argument("unguarded affine windows are retired; enable guarded window certification");
   const double initial_abs_bound = budget_stage_control ? 0.0 :
       options.fidelity_error_budget * std::exp2(-.5 * double(plan.layout.num_qubits));
-  const auto* triangle_mode = std::getenv("COMPQSIM_COMPARE_TRIANGLE");
-  const bool sum_angles = triangle_mode && std::strcmp(triangle_mode,"1")==0;
+  const bool sum_angles = compression::triangle_comparison_requested();
   if (me==0 && std::getenv("COMPQSIM_DITHER_GRID") && std::strcmp(std::getenv("COMPQSIM_DITHER_GRID"),"1")==0)
     std::fprintf(stderr,"COMPQSIM_DITHER_GRID mode=shifted recovery=1\n");
   compression::ErrorController controller(options.fidelity_error_budget,

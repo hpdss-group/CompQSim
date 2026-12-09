@@ -505,7 +505,7 @@ struct TemplateEngine {
     std::uint64_t native=0;
     if (budget_quote) {
       ++budget_prices;
-      static const bool triangle_ledger=enabled("COMPQSIM_COMPARE_TRIANGLE");
+      static const bool triangle_ledger=compression::triangle_comparison_requested();
       bool shorter_than_stock=false;
       if (!triangle_ledger && bound==0. && shared_prekey_route_enabled()) {
         // Generic stores Zero only for a zero input block. A nonzero b16

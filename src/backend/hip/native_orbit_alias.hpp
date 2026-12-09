@@ -13,6 +13,7 @@
 #include "backend/pauli_orbit_plan.hpp"
 #include "communication/wire_format.hpp"
 #include "compression/error_control.hpp"
+#include "compression/fidelity_policy.hpp"
 
 namespace compqsim::backend::hip::orbit_alias {
 
@@ -129,12 +130,9 @@ class Trial {
     namespace uw = compression::unified_window;
     const bool guarded=credit && uw::guarded_requested();
     static const bool certified_rss=[] {
-      const auto enabled=[](const char* name) {
-        const auto* value=std::getenv(name);
-        return value && value[0]=='1' && value[1]=='\0';
-      };
-      return enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT") &&
-             !enabled("COMPQSIM_COMPARE_TRIANGLE");
+      const auto* mode=std::getenv("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
+      return mode && mode[0]=='1' && mode[1]=='\0' &&
+             !compression::triangle_comparison_requested();
     }();
     uw::Moments total;
     if (credit && !guarded)

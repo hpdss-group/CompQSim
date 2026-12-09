@@ -772,7 +772,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
 
   float stock_grid = 0.f;
   const bool prekey_real=p.shared_prekey_real;
-  static const bool triangle_ledger=enabled("COMPQSIM_COMPARE_TRIANGLE");
+  static const bool triangle_ledger=compression::triangle_comparison_requested();
   const bool budget_stock=!prekey_real && p.real_budget_quote;
   const bool stock_grid_valid = !budget_stock && normalize_bound(stock_bound, stock_grid);
   float bound = stock_grid;

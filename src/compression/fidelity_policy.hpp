@@ -5,10 +5,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 
 namespace compqsim::compression {
 
 inline constexpr double kCompensatedRetryRatio = .90;
+
+inline bool triangle_comparison_requested() {
+  const auto* mode = std::getenv("COMPQSIM_COMPARE_TRIANGLE");
+  return mode && mode[0]=='1' && mode[1]=='\0';
+}
 
 // Shared by the controller and runtime terminal-gain/response forecasts. RSS
 // is an empirical correlation model, not a deterministic fidelity certificate.

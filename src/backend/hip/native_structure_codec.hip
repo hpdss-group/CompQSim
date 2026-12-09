@@ -3,6 +3,7 @@
 #include "backend/hip/native_real_pfpl.hpp"
 #include "backend/hip/native_bit_rate.hpp"
 #include "backend/hip/native_template_hip.hpp"
+#include "compression/fidelity_policy.hpp"
 #include "compression/native_real_wire.hpp"
 #include "communication/wire_format.hpp"
 
@@ -136,7 +137,7 @@ struct NativeStructureCodec::Impl {
   const unsigned real_grid_capacity = !real_direct ? 0u : real_grid_multi
       ? real_codec::max_local_grid_blocks : unsigned(enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID"));
   const bool defer_real_local_grid=shared_prekey_route_enabled() &&
-      enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT") && !enabled("COMPQSIM_COMPARE_TRIANGLE");
+      enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT") && !compression::triangle_comparison_requested();
   std::unique_ptr<real_codec::LocalGridWorkspace> real_local_grid =
       real_grid_capacity && !defer_real_local_grid
       ? std::make_unique<real_codec::LocalGridWorkspace>(real_grid_capacity) : nullptr;

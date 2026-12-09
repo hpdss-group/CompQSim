@@ -584,7 +584,6 @@ struct PlanarCodec::Impl {
   double direct_target = 0., direct_seed = 0.;
   bool zero_guard_enabled = false;
   std::array<double, 3> abs_free_offer{};
-  double abs_rate_price = 0.;
   double abs_rate_stage_energy = 0., abs_rate_window_direction = 0.;
   long double unified_window_credit = 0., unified_window_budget = 0.;
   bool unified_preserve_nomination = false;
@@ -607,20 +606,6 @@ struct PlanarCodec::Impl {
   }
   float unified_legacy_safe = 0.f;
   std::uint64_t abs_rate_stage_amplitudes = 0;
-  std::size_t abs_rate_power_refits = 0, abs_rate_power_kept = 0;
-  std::size_t abs_rate_finer = 0, abs_rate_coarser = 0;
-  double abs_rate_share_min = std::numeric_limits<double>::infinity(), abs_rate_share_max = 0.;
-
-  std::size_t abs_rate_probes = 0, abs_rate_nominated = 0;
-  std::size_t abs_rate_batched_refits = 0;
-  std::size_t abs_rate_legacy_compared = 0, abs_rate_legacy_skipped = 0;
-  struct {
-    std::size_t windows = 0, tried = 0, kept = 0;
-    std::array<std::size_t, 5> rejected{};
-    std::size_t gain_tried = 0, gain_kept = 0, gain_ineligible = 0;
-    double min_pitch = std::numeric_limits<double>::infinity(), max_pitch = 0., ms = 0.;
-    double max_direction_fraction = 0., min_norm = 1., max_norm = 1.;
-  } abs_free_stats;
   double zero_guard_target = 0.;
   struct {
     std::size_t windows = 0, collapse = 0, recovered = 0, certified = 0, locally_exact = 0;
@@ -1383,9 +1368,7 @@ struct PlanarCodec::Impl {
 
 
 struct RateEncodeOptions {
-  RateEncodeOptions(double price, std::uint64_t* flags) {
-    hippfpl::detail::set_capture_bit_plane_price(price);
-    hippfpl::detail::set_capture_bit_plane_guard(price > 0.);
+  explicit RateEncodeOptions(std::uint64_t* flags) {
     static const bool enable=[] { const char* p=std::getenv("COMPQSIM_DITHER_GRID");return p && std::string_view(p)=="1"; }();
     hippfpl::detail::set_dither_grid_scope(enable);
     hippfpl::detail::set_rate_literals(flags);
@@ -1393,8 +1376,6 @@ struct RateEncodeOptions {
   ~RateEncodeOptions() {
     hippfpl::detail::set_dither_grid_scope(false);
     hippfpl::detail::set_rate_literals(nullptr);
-    hippfpl::detail::set_capture_bit_plane_guard(false);
-    hippfpl::detail::set_capture_bit_plane_price(0.);
   }
 };
 
@@ -1549,7 +1530,7 @@ struct RateEncodeOptions {
           slot->prepare_rate_literals();
           literal_flags = slot->literal_flags(0);
         }
-        const RateEncodeOptions options(abs_rate_price, literal_flags);
+        const RateEncodeOptions options(literal_flags);
         slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction);
       } else if (preview) {
         slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction);
@@ -1626,14 +1607,12 @@ struct RateEncodeOptions {
   bool early_live_quote_candidate=false;
   struct RateNomination {
     float half=0.f;
-    double price=0.;
     float safe=0.f;
     bool screened=false;
   };
 
   template<std::size_t Width>
-  RateNomination nominate_rate_pitch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch,
-                                     double legacy_bound, bool budget_only = false) {
+  RateNomination nominate_rate_pitch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
     using hippfpl::detail::RateChunkSample;
     hippfpl::detail::RateInputWindow views{};
     if (inputs.size() > views.capacity) return {};
@@ -1656,16 +1635,12 @@ struct RateEncodeOptions {
       if (value && std::string_view(value) == "slots") return 2;
       return 0;
     }();
-    static const bool fit_power = [] {
-      const auto* value = std::getenv("COMPQSIM_PFPL_ABS_RATE_POWER");
-      return value && std::string_view(value) == "1";
-    }();
     long double mass = energy;
     if (mass_mode && abs_rate_stage_amplitudes && abs_rate_stage_energy > 0.) {
       const long double count = mass_mode == 1 ? support : 2.L * n * inputs.size();
       mass = abs_rate_stage_energy * count / (2.L * abs_rate_stage_amplitudes);
     }
-    if (budget_only && compression::unified_window::mode()!=compression::unified_window::Mode::off) {
+    if (compression::unified_window::mode()!=compression::unified_window::Mode::off) {
       const long double slot_energy = abs_rate_stage_amplitudes ?
           static_cast<long double>(abs_rate_stage_energy)*n*inputs.size()/abs_rate_stage_amplitudes : 0.L;
       const auto charge_direction=unified_affine_slope>0.L
@@ -1680,19 +1655,16 @@ struct RateEncodeOptions {
     const double target = std::min(std::nextafter(1., 0.),
         double(abs_free_offer[0] * mass / energy));
     abs_rate_window_direction = target;
-    abs_rate_share_min = std::min(abs_rate_share_min, target / abs_free_offer[0]);
-    abs_rate_share_max = std::max(abs_rate_share_max, target / abs_free_offer[0]);
     const auto density = target * energy / support;
-    if (budget_only && compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit) {
+    if (compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit) {
       const auto slope=unified_affine_slope>0.L ? unified_affine_slope : unified_direction();
       const auto ceiling = (unified_window_budget+slope*
           (abs_free_offer[1]-1.)*energy)/support;
       normalize_bound(double(std::sqrt(std::max(0.L,
           std::min(density * abs_free_offer[1], ceiling)))), unified_legacy_safe);
     }
-    const auto price = double(16.L * std::log(2.L) * density);
     float seed = 0.f;
-    if (!normalize_bound(double(std::sqrt(3.L * density)), seed) || !std::isfinite(price)) return {};
+    if (!normalize_bound(double(std::sqrt(3.L * density)), seed)) return {};
 
     constexpr auto offset = hippfpl::detail::RateInputWindow::capacity * sizeof(int);
     const auto records = 4 * inputs.size();
@@ -1702,39 +1674,30 @@ struct RateEncodeOptions {
     auto* results = reinterpret_cast<RateChunkSample*>(static_cast<char*>(scratch.data) + offset);
     std::array<RateChunkSample, 4 * Width> measured{};
     const auto count = static_cast<unsigned>(inputs.size());
-    const auto download_rate_rows = [&](RateChunkSample* destination, std::size_t count,
-                                        const char* read_label, const char* wait_label) {
-      checked(hipMemcpyAsync(destination, results, count * sizeof(RateChunkSample),
-                             hipMemcpyDeviceToHost, stream), read_label);
-      checked(hipStreamSynchronize(stream), wait_label);
-    };
     float last_rate_half=0.f;
-    double last_rate_price=0.;
-    const auto read = [&](float half, double local_price) {
+    const auto read = [&](float half) {
       last_rate_half=half;
-      last_rate_price=local_price;
-      hippfpl::detail::submit_rate_probe(views, count, half, local_price, topology, results, stream);
-      download_rate_rows(measured.data(), records, "read rate probe sums",
-                         "finish native window rate probe");
-      ++abs_rate_probes;
+      hippfpl::detail::submit_rate_probe(views, count, half, topology, results, stream);
+      checked(hipMemcpyAsync(measured.data(), results, records * sizeof(RateChunkSample),
+                             hipMemcpyDeviceToHost, stream), "read rate probe sums");
+      checked(hipStreamSynchronize(stream), "finish native window rate probe");
     };
-    struct Estimate { long double loss, radius; std::size_t bytes; };
-    const auto estimate_rows = [&](bool shaped, const RateChunkSample* rows) -> Estimate {
+    struct Estimate { long double loss, radius; };
+    const auto estimate = [&]() -> Estimate {
       long double sum = 0., variance = 0., correction = 0., correction_variance = 0.;
-      std::size_t bytes = 0;
       for (std::size_t i = 0; i < inputs.size(); ++i) {
         long double block = 0., squares = 0., delta = 0., delta_squares = 0.;
         for (unsigned j = 0; j < 4; ++j) {
-          const auto& row = rows[4 * i + j];
-          const auto error = shaped ? row.selected_error : row.near_error;
-          const long double extra = error - row.uncompressed_grid_error;
+          const auto& row = measured[4 * i + j];
+          // Raw chunks reconstruct the inputs exactly, so remove their
+          // hypothetical nearest-grid residual from the estimate.
+          const long double extra = row.near_error - row.uncompressed_grid_error;
           delta += extra;
           delta_squares += extra * extra;
           for (long double scattered : row.dispersed_grid_errors) {
             block += scattered;
             squares += scattered * scattered;
           }
-          bytes += shaped ? row.selected_bytes : row.near_bytes;
         }
         sum += block;
         correction += delta;
@@ -1742,19 +1705,18 @@ struct RateEncodeOptions {
         correction_variance += (4.L / 3.L) * std::max(0.L, delta_squares - delta * delta / 4.L);
       }
       // 16 groups out of 256 for nearest residual, four full chunks out of
-      // 32 for correction. No hypothesis about error enters acceptance.
+      // 32 for the Raw correction. No hypothesis about error enters acceptance.
       return {(16.L * sum + 8.L * correction) / energy,
-              std::sqrt(256.L * variance + 64.L * correction_variance) / energy, bytes};
+              std::sqrt(256.L * variance + 64.L * correction_variance) / energy};
     };
 
-    const auto estimate = [&](bool shaped) { return estimate_rows(shaped, measured.data()); };
-    const auto lower_live_quote_bytes = [&](bool shaped_labels) {
+    const auto lower_live_quote_bytes = [&] {
       long double estimated=0., variance=0.;
       for (std::size_t i=0; i<inputs.size(); ++i) {
         long double sum=0., squares=0.;
         for (unsigned j=0; j<4; ++j) {
           const auto& row=measured[4*i+j];
-          const long double bytes=shaped_labels ? row.selected_bytes : row.near_bytes;
+          const long double bytes=row.near_bytes;
           sum+=bytes;
           squares+=bytes*bytes;
         }
@@ -1767,12 +1729,11 @@ struct RateEncodeOptions {
           -16.L*std::sqrt(variance);
     };
     const auto screen_live_quote = [&](RateNomination plan) {
-      if (!budget_only || !live_quote_screen_limit || !(plan.half>0.f)) return plan;
+      if (!live_quote_screen_limit || !(plan.half>0.f)) return plan;
       const bool safe=prefer_live_quote_safe && plan.safe>0.f && plan.safe<plan.half;
       const auto half=safe ? plan.safe : plan.half;
-      const auto price=safe ? 0. : plan.price;
-      if (half!=last_rate_half || price!=last_rate_price) read(half,price);
-      plan.screened=lower_live_quote_bytes(price>0.)>live_quote_screen_limit;
+      if (half!=last_rate_half) read(half);
+      plan.screened=lower_live_quote_bytes()>live_quote_screen_limit;
       return plan;
     };
 
@@ -1782,7 +1743,7 @@ struct RateEncodeOptions {
     };
     static const bool shifted_grid_nomination =
         enabled("COMPQSIM_DITHER_GRID") && enabled("COMPQSIM_DITHER_MOMENT_NOMINATION");
-    if (budget_only && shifted_grid_nomination) {
+    if (shifted_grid_nomination) {
       const auto mode = compression::unified_window::mode();
       const bool legacy_offer = mode == compression::unified_window::Mode::off ||
                                 mode == compression::unified_window::Mode::legacy_credit;
@@ -1805,158 +1766,29 @@ struct RateEncodeOptions {
       ++budget_counters.shifted_moments;
       // A structure challenger can still be screened at the nominated
       // pitch, using the ordinary rate estimate as a heuristic only.
-      return screen_live_quote({half, 0., safe});
+      return screen_live_quote({half, safe});
     }
-    read(seed, price);
-    const auto near = estimate(false), shaped = estimate(true);
-    if (budget_only && early_live_quote_mode && live_quote_screen_limit && !fit_power &&
-        near.loss+2.L*near.radius>=target && shaped.loss+2.L*shaped.radius>=target) {
-      // Both models propose the same grid or a finer grid. Use a byte
-      // margin of one full bit of coding variation per active scalar.
-      // Rate is a forecast here. The Real preview has already passed quality.
+    read(seed);
+    const auto near = estimate();
+    const auto upper = near.loss + 2.L * near.radius;
+    if (early_live_quote_mode && live_quote_screen_limit && upper>=target) {
+      // The proposed nearest grid is as fine as the seed or finer. Leave
+      // one bit per active scalar of headroom in the heuristic byte screen.
       const long double headroom=support/8.L;
-      const long double lowest=std::min(lower_live_quote_bytes(false),lower_live_quote_bytes(true));
-      early_live_quote_candidate=lowest>live_quote_screen_limit+headroom;
-      if (early_live_quote_candidate && early_live_quote_mode==1) return {seed,price,0.f,true};
+      early_live_quote_candidate=lower_live_quote_bytes()>live_quote_screen_limit+headroom;
+      if (early_live_quote_candidate && early_live_quote_mode==1) return {seed,0.f,true};
     }
-    float safe = 0.f;
-    if (budget_only)
-      normalize_bound(double(std::sqrt((compression::unified_window::mode()==compression::unified_window::Mode::off ||
-              compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit)
-                  ? density * abs_free_offer[1] :
-              std::max(0.L, (unified_window_budget+static_cast<long double>(unified_direction())*
-                  (abs_free_offer[1]-1.)*energy)/support))), safe);
-    const auto nearest_plan = [&]() -> RateNomination {
-      if (!budget_only) return {};
-      float candidate = 0.f;
-      const auto upper = near.loss + 2.L * near.radius;
-      if (!(upper > 0.) ||
-          !normalize_bound(double(seed * std::sqrt(target / upper)), candidate)) candidate = seed;
-      return screen_live_quote({candidate, 0., safe});
-    };
-    if (shaped.bytes >= near.bytes)
-      return nearest_plan();
-    // Only spend another quote on benefits larger than the observed
-    // within-block variation of the paired byte difference.
-    long double delta_variance = 0.;
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
-      long double sum = 0., squares = 0.;
-      for (unsigned j = 0; j < 4; ++j) {
-        const auto& row = measured[4 * i + j];
-        const long double delta = row.near_bytes - row.selected_bytes;
-        sum += delta;
-        squares += delta * delta;
-      }
-      delta_variance += (4.L / 3.L) * std::max(0.L, squares - sum * sum / 4.L);
-    }
-    if (near.bytes - shaped.bytes <= 2.L * std::sqrt(delta_variance))
-      return nearest_plan();
-    const auto fit = [&](Estimate prior, float anchor, float& result) {
-      const auto predicted = prior.loss + 2.L * prior.radius;
-      return predicted > 0. && normalize_bound(double(anchor * std::sqrt(target / predicted)), result);
-    };
-    float near_half = 0.f, shaped_half = 0.f;
-    if (!fit(near, seed, near_half) || !fit(shaped, seed, shaped_half)) return nearest_plan();
-
-    static const bool batch_refits = [] {
-      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_FAST_SCAN");
-      return value && std::string_view(value) == "1";
-    }();
-    Estimate near_refit{}, selected{};
-    if (budget_only && batch_refits && scratch.bytes >= offset + 2 * records * sizeof(RateChunkSample)) {
-      // The candidates are independent once their half steps are known. The
-      // stream orders both topology writes before their respective probes.
-      hippfpl::detail::submit_rate_probe(views, count, near_half, 0., topology, results, stream);
-      hippfpl::detail::submit_rate_probe(views, count, shaped_half, price, topology, results + records, stream);
-      std::array<RateChunkSample, 8 * Width> refits{};
-      download_rate_rows(refits.data(), 2 * records, "read paired rate probe sums",
-                         "finish paired native window rate probes");
-      near_refit = estimate_rows(false, refits.data());
-      std::copy_n(refits.data() + records, records, measured.data());
-      selected = estimate(true);
-      last_rate_half = shaped_half;
-      last_rate_price = price;
-      abs_rate_probes += 2;
-      ++abs_rate_batched_refits;
-    } else {
-      read(near_half, 0.);
-      near_refit = estimate(false);
-      read(shaped_half, price);
-      selected = estimate(true);
-    }
-    if (selected.bytes >= near_refit.bytes) return nearest_plan();
-    const auto final_upper = selected.loss + 2.L * selected.radius;
-    const auto seed_upper = shaped.loss + 2.L * shaped.radius;
-    double power = .5;
-    bool use_power = false;
-    if (fit_power && shaped_half != seed && final_upper > 0. && seed_upper > 0. &&
-        std::abs(selected.loss - shaped.loss) > 2.L * std::hypot(selected.radius, shaped.radius)) {
-      const auto width = std::log(static_cast<long double>(shaped_half) / seed);
-      const auto response = std::log(final_upper / seed_upper);
-      const auto beta = response / width;
-      if (std::isfinite(beta) && beta > 0.) {
-        const auto offset = std::log(target / final_upper) / beta;
-        if (std::abs(offset) <= std::abs(width)) {
-          power = 1. / beta;
-          use_power = true;
-        }
-      }
-    }
-    if (use_power && selected.loss + selected.radius <= target && final_upper < target) {
-      float proposed = 0.f;
-      if (normalize_bound(double(shaped_half * std::pow(target / final_upper, power)), proposed) &&
-          proposed > shaped_half) {
-        ++abs_rate_power_refits;
-        const auto prior_samples = measured;
-        read(proposed, price);
-        const auto adjusted = estimate(true);
-        if (adjusted.loss + adjusted.radius <= target && adjusted.bytes < selected.bytes) {
-          shaped_half = proposed;
-          ++abs_rate_power_kept;
-        } else measured = prior_samples;
-      }
-    } else if (selected.loss + selected.radius > target) {
-      float corrected = 0.f;
-      if (use_power) {
-        ++abs_rate_power_refits;
-        if (!normalize_bound(double(shaped_half * std::pow(target / final_upper, power)), corrected)) return {};
-      } else if (!fit(selected, shaped_half, corrected)) return {};
-      if (corrected >= shaped_half) return nearest_plan();
-      // Keep rate selection causal and measurable at the actual proposed grid.
-      read(corrected, price);
-      const auto adjusted = estimate(true);
-      if (adjusted.bytes >= near_refit.bytes) return nearest_plan();
-      if (use_power && adjusted.loss + adjusted.radius <= target) ++abs_rate_power_kept;
-      shaped_half = corrected;
-    }
-    static const bool compare_legacy = [] {
-      const auto* value = std::getenv("COMPQSIM_PFPL_ABS_RATE_LEGACY_QUOTE");
-      return value && std::string_view(value) == "1";
-    }();
-    float legacy_half = 0.f;
-    if (!budget_only && compare_legacy && normalize_bound(legacy_bound, legacy_half)) {
-      std::array<unsigned, 4 * Width> nominated{};
-      for (std::size_t i = 0; i < records; ++i) nominated[i] = measured[i].selected_bytes;
-      read(legacy_half, 0.);
-      long double improvement = 0., variation = 0.;
-      for (std::size_t i = 0; i < inputs.size(); ++i) {
-        long double sum = 0., squares = 0.;
-        for (unsigned j = 0; j < 4; ++j) {
-          const auto index = 4 * i + j;
-          const long double saved = static_cast<long double>(measured[index].near_bytes) - nominated[index];
-          sum += saved;
-          squares += saved * saved;
-        }
-        improvement += sum;
-        variation += (4.L / 3.L) * std::max(0.L, squares - sum * sum / 4.L);
-      }
-      ++abs_rate_legacy_compared;
-      if (improvement <= 2.L * std::sqrt(variation)) {
-        ++abs_rate_legacy_skipped;
-        return {};
-      }
-    }
-    return screen_live_quote({shaped_half, price, safe});
+    float safe = 0.f, candidate = 0.f;
+    const auto mode = compression::unified_window::mode();
+    const auto cap = mode==compression::unified_window::Mode::off ||
+                     mode==compression::unified_window::Mode::legacy_credit
+        ? density * abs_free_offer[1]
+        : std::max(0.L, (unified_window_budget+static_cast<long double>(unified_direction())*
+            (abs_free_offer[1]-1.)*energy)/support);
+    normalize_bound(double(std::sqrt(cap)), safe);
+    if (!(upper > 0.) ||
+        !normalize_bound(double(seed * std::sqrt(target / upper)), candidate)) candidate = seed;
+    return screen_live_quote({candidate, safe});
   }
 
   template<std::size_t Width>
@@ -2119,11 +1951,6 @@ struct RateEncodeOptions {
       reason = 2;
       return false;
     }
-    abs_free_stats.max_direction_fraction = std::max(abs_free_stats.max_direction_fraction,
-        double(error / (abs_rate_window_direction * q_total)));
-    const auto norm = double(q_total / n_total);
-    abs_free_stats.min_norm = std::min(abs_free_stats.min_norm, norm);
-    abs_free_stats.max_norm = std::max(abs_free_stats.max_norm, norm);
     const auto unified_mode=compression::unified_window::mode();
     const bool legacy_direction_ok=error <= abs_rate_window_direction * q_total;
     const bool unified_direction_ok=unified_allows(n_total,q_total,error);
@@ -2139,7 +1966,7 @@ struct RateEncodeOptions {
 
 
   struct BudgetCounters {
-    std::size_t windows = 0, shaped = 0, nearest = 0, safe = 0, exact = 0, tries = 0;
+    std::size_t windows = 0, nearest = 0, safe = 0, exact = 0, tries = 0;
     std::size_t rejected = 0, consumed = 0, preserved = 0;
     double nomination_ms = 0.;
     std::size_t early_handoffs = 0, redundant_handoffs = 0;
@@ -2160,7 +1987,7 @@ struct RateEncodeOptions {
   double shadow_old_half=shadow_unknown,shadow_new_half=shadow_unknown;
   double shadow_repair_q=shadow_unknown,shadow_repair_norm=shadow_unknown;
 
-  void shadow_trace_proposal(float half,double price) {
+  void shadow_trace_proposal(float half) {
     for (std::size_t i=0;i<prepared_count;++i) {
       const auto& block=prepared[i];
       const auto& slot=*batch_slots[i / blocks_per_slot(batch_width)];
@@ -2171,10 +1998,10 @@ struct RateEncodeOptions {
       const bool native=measured && slot.lengths[packet]+compression::kInterleavedParamsBytes<n*sizeof(float2);
       const auto m=measured ? unpack_quality(block.quality,nullptr).moments : compression::QualityMoments{};
       std::fprintf(stderr,"PROOF_DRAW stage=%zu trial=%u block=%llu ordinal=%zu try=%u slots=%zu "
-          "half=%.17g slot_half=%.17g price=%.17g worker=%zu packet_index=%d observed=%d measured=%d native=%d "
+          "half=%.17g slot_half=%.17g price=0 worker=%zu packet_index=%d observed=%d measured=%d native=%d "
           "n=%.17g q=%.17g e=%.17g bad=%llu raw_chunks=%u raw_diff_upper=%.17g\n",
           final_proof_stage,final_proof_attempt,static_cast<unsigned long long>(final_proof_id(block.input.aos)),
-          shadow_ordinal,shadow_attempts,std::size_t(2*n),double(half),double(block.bound),price,
+          shadow_ordinal,shadow_attempts,std::size_t(2*n),double(half),double(block.bound),
           i/blocks_per_slot(batch_width),packet,
           int(check.shadow_observed),int(measured),int(native),block.scan.value[0],m.o,m.e,
           static_cast<unsigned long long>(m.nonfinite),check.shadow_chunks,check.shadow_raw2);
@@ -2287,7 +2114,7 @@ struct RateEncodeOptions {
     unified_legacy_safe=0.f;
     const auto started = Clock::now();
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
-      return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_slots[0]->inputs, 0., true);
+      return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_slots[0]->inputs);
     });
     budget_counters.nomination_ms += elapsed_ms(started);
     if (plan.screened) {
@@ -2307,18 +2134,14 @@ struct RateEncodeOptions {
     }
     std::size_t planes = 0;
     float last_half=0.f;
-    double last_price=0.;
-    const auto attempt = [&](float half, double price, std::size_t& counter) -> bool {
+    const auto attempt = [&](float half, std::size_t& counter) -> bool {
       last_half=half;
-      last_price=price;
       ++budget_counters.tries;
       if (shadow_selection_enabled() && ++shadow_attempts>1) ++budget_counters.shadow_retry;
-      abs_rate_price = price;
       planes = prepare_batch_impl(inputs, half, early_submit, submit_user, true,
                                   reuse_density ? density_scans.data() : nullptr, fused_checks_enabled());
       budget_density_reused += reuse_density;
-      if (shadow_selection_enabled()) shadow_trace_proposal(half,price);
-      abs_rate_price = 0.;
+      if (shadow_selection_enabled()) shadow_trace_proposal(half);
       std::size_t reason = 0;
       bool valid = certify_abs_free_window(reason);
       if (shadow_selection_enabled() && shadow_attempts==1) shadow_first_e=shadow_current_e;
@@ -2356,85 +2179,20 @@ struct RateEncodeOptions {
       return true;
     };
     const auto certified_fallback = [&] {
-      if (unified_legacy_safe > 0.f && (unified_legacy_safe < last_half || last_price > 0.) &&
-          attempt(unified_legacy_safe, 0., budget_counters.safe)) return planes;
+      if (unified_legacy_safe > 0.f && unified_legacy_safe < last_half &&
+          attempt(unified_legacy_safe, budget_counters.safe)) return planes;
       return exact();
     };
     if (prefer_safe && plan.safe > 0.f && plan.safe < plan.half) {
-      if (attempt(plan.safe, 0., budget_counters.preserved)) return planes;
+      if (attempt(plan.safe, budget_counters.preserved)) return planes;
       return certified_fallback();
     }
-    if (attempt(plan.half, plan.price, plan.price > 0. ? budget_counters.shaped : budget_counters.nearest))
+    if (attempt(plan.half, budget_counters.nearest))
       return planes;
-    if (plan.safe > 0.f && (plan.price > 0. || plan.safe < plan.half)) {
-      if (attempt(plan.safe, 0., budget_counters.safe)) return planes;
+    if (plan.safe > 0.f && plan.safe < plan.half) {
+      if (attempt(plan.safe, budget_counters.safe)) return planes;
     }
     return certified_fallback();
-  }
-
-  std::size_t prepare_batch(const std::vector<ConstComplexView>& inputs, double bound,
-                            void (*after_submit)(void*), void* user) {
-    static const bool enabled = [] {
-      const auto* value = std::getenv("COMPQSIM_PFPL_ABS_FREE_GRID");
-      return value && std::string_view(value) == "1";
-    }();
-    const bool offer_ok = abs_free_offer[0] > 0. && abs_free_offer[0] < 1. &&
-        abs_free_offer[1] > 0. && abs_free_offer[1] <= 1. &&
-        abs_free_offer[2] >= 1. && std::isfinite(abs_free_offer[2]);
-    if (enabled && offer_ok && n >= kThreads && !inputs.empty() && batch_width &&
-        inputs.size() <= batch_width && !current_prepared && next_prepared == prepared_count &&
-        n == (1u << 16) && layout == PayloadLayout::kAoS && uses_pfpl_preview() &&
-        block_abs_mode() == BlockAbsMode::uniform && direct_target == 0.) {
-      ++abs_free_stats.windows;
-      const auto start = Clock::now();
-      const auto nomination = with_batch_width(inputs.size(), [&](auto shape) {
-        return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_slots[0]->inputs, bound);
-      });
-      const auto half = nomination.half;
-      if (half > 0.f) {
-        ++abs_rate_nominated;
-        abs_rate_price = nomination.price;
-        ++abs_free_stats.tried;
-        const auto planes = prepare_batch_impl(inputs, half, nullptr, user, true);
-        abs_rate_price = 0.;
-        std::size_t reason = 0;
-        bool valid = certify_abs_free_window(reason);
-        float effective = half;
-        static const bool gain_enabled = [] {
-          const auto* value = std::getenv("COMPQSIM_PFPL_ABS_FREE_GRID_GAIN");
-          return value && std::string_view(value) == "1";
-        }();
-        if (!valid && gain_enabled && reason >= 3) {
-          ++abs_free_stats.gain_tried;
-          const auto repaired = repair_abs_free_norm(half);
-          if (repaired) {
-            effective = repaired;
-            valid = certify_abs_free_window(reason);
-            abs_free_stats.gain_kept += valid;
-          } else {
-            ++abs_free_stats.gain_ineligible;
-          }
-        }
-        if (valid) {
-          ++abs_free_stats.kept;
-          float stock_half = 0.f;
-          if (normalize_bound(bound, stock_half)) {
-            abs_rate_finer += half < stock_half;
-            abs_rate_coarser += half > stock_half;
-          }
-          abs_free_stats.min_pitch = std::min(abs_free_stats.min_pitch, 2. * effective);
-          abs_free_stats.max_pitch = std::max(abs_free_stats.max_pitch, 2. * effective);
-          abs_free_stats.ms += elapsed_ms(start);
-          if (planes && after_submit) after_submit(user);
-          return planes;
-        }
-        ++abs_free_stats.rejected[reason];
-        // All streams finished in the tentative prepare. Nothing was published.
-        next_prepared = prepared_count;
-      }
-      abs_free_stats.ms += elapsed_ms(start);
-    }
-    return prepare_batch_impl(inputs, bound, after_submit, user, false);
   }
 
   const NativeBatchSlot& prepared_slot() const {
@@ -2656,12 +2414,11 @@ void PlanarCodec::report_block_abs_trial() noexcept {
                  reload.guard_ms,reload.finish_ms,reload.scatter_ms);
     reload={};
   }
-  const auto& a = impl_->abs_free_stats;
   const auto& budget = impl_->budget_counters;
   if (budget.windows)
-    std::fprintf(stderr, "PFPL_BUDGET_ONLY windows=%zu shaped=%zu nearest=%zu safe=%zu exact=%zu "
+    std::fprintf(stderr, "PFPL_BUDGET_ONLY windows=%zu nearest=%zu safe=%zu exact=%zu "
                          "tries=%zu rejected=%zu consumed=%zu nomination_ms=%.6f\n",
-        budget.windows, budget.shaped, budget.nearest, budget.safe, budget.exact,
+        budget.windows, budget.nearest, budget.safe, budget.exact,
         budget.tries, budget.rejected, budget.consumed, budget.nomination_ms);
   if (shadow_selection_enabled() && budget.windows) {
     std::fprintf(stderr,"SHADOW_SELECTION attempts=%zu retry_attempts=%zu rejected=%zu repair_checked=%zu "
@@ -2699,36 +2456,6 @@ void PlanarCodec::report_block_abs_trial() noexcept {
     std::fprintf(stderr,"COMPQSIM_DITHER_NOMINATION windows=%zu\n",budget.shifted_moments);
   impl_->budget_counters = {};
 
-  if (a.windows)
-    std::fprintf(stderr, "PFPL_ABS_FREE_GRID windows=%zu tried=%zu kept=%zu rejected_direction=%zu "
-                 "rejected_shape=%zu rejected_norm=%zu rejected_both=%zu min_pitch=%.17g max_pitch=%.17g "
-                 "max_trial_direction_fraction=%.17g min_trial_norm=%.17g max_trial_norm=%.17g "
-                 "gain_tried=%zu gain_kept=%zu gain_ineligible=%zu ms=%.6f\n",
-                 a.windows, a.tried, a.kept, a.rejected[1], a.rejected[2], a.rejected[3], a.rejected[4],
-                 a.kept ? a.min_pitch : 0., a.max_pitch,
-                 a.max_direction_fraction, a.min_norm, a.max_norm, a.gain_tried, a.gain_kept, a.gain_ineligible, a.ms);
-  if (a.windows)
-    std::fprintf(stderr, "PFPL_ABS_RATE windows=%zu probes=%zu nominated=%zu legacy_compared=%zu legacy_skipped=%zu\n",
-                 a.windows, impl_->abs_rate_probes, impl_->abs_rate_nominated,
-                 impl_->abs_rate_legacy_compared, impl_->abs_rate_legacy_skipped);
-  if (impl_->abs_rate_batched_refits)
-    std::fprintf(stderr,"PFPL_BUDGET_FAST_SCAN paired_refits=%zu saved_host_waits=%zu\n",
-                 impl_->abs_rate_batched_refits,impl_->abs_rate_batched_refits);
-  impl_->abs_rate_batched_refits = 0;
-  impl_->abs_rate_probes = impl_->abs_rate_nominated = 0;
-  impl_->abs_rate_legacy_compared = impl_->abs_rate_legacy_skipped = 0;
-  if (a.windows)
-    std::fprintf(stderr, "PFPL_ABS_STAGE_RATE finer=%zu coarser=%zu power_refits=%zu power_kept=%zu "
-                         "min_relative_offer=%.17g max_relative_offer=%.17g\n",
-        impl_->abs_rate_finer, impl_->abs_rate_coarser,
-        impl_->abs_rate_power_refits, impl_->abs_rate_power_kept,
-        std::isfinite(impl_->abs_rate_share_min) ? impl_->abs_rate_share_min : 0.,
-        impl_->abs_rate_share_max);
-  impl_->abs_rate_finer = impl_->abs_rate_coarser = 0;
-  impl_->abs_rate_power_refits = impl_->abs_rate_power_kept = 0;
-  impl_->abs_rate_share_min = std::numeric_limits<double>::infinity();
-  impl_->abs_rate_share_max = 0.;
-  impl_->abs_free_stats = {};
 #endif
 
 #if COMPQSIM_HIPPFPL
@@ -2884,7 +2611,7 @@ std::size_t PlanarCodec::prepare_encode_batch(const std::vector<ConstComplexView
                                             void (*after_submit)(void*), void* user) {
   impl_->require_device();
 #if COMPQSIM_HIPPFPL
-  return impl_->prepare_batch(inputs, bound, after_submit, user);
+  return impl_->prepare_batch_impl(inputs, bound, after_submit, user, false);
 #else
   (void)inputs; (void)bound; (void)after_submit; (void)user;
   throw std::logic_error("compqsim: native compression support is disabled");

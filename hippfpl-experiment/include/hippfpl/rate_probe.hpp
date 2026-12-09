@@ -14,9 +14,9 @@ struct RateInputWindow {
 };
 
 struct RateChunkSample {
-  double near_error, selected_error, uncompressed_grid_error;
+  double near_error, uncompressed_grid_error;
   double dispersed_grid_errors[4];
-  unsigned near_bytes, selected_bytes;
+  unsigned near_bytes;
 };
 
 // Count is the number of live 16q AoS blocks. Four results per block are
@@ -36,11 +36,9 @@ inline constexpr unsigned real_route_records = 3 * real_route_samples;
 void submit_real_route(const float* values, unsigned blocks, RealRouteOffer offer,
                        const RealRouteInput*, RealRouteChunk*, hipStream_t stream);
 
-void submit_rate_probe(RateInputWindow inputs, unsigned count, float half, double error_per_byte,
+void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
                        int* topology, RateChunkSample* samples, hipStream_t stream);
 
 void set_rate_literals(std::uint64_t* flags);
-void set_capture_bit_plane_price(double error_per_byte);
-void set_capture_bit_plane_guard(bool enabled);
 
 }  // namespace hippfpl::detail

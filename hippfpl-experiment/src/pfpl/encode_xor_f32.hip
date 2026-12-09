@@ -92,51 +92,8 @@ __global__ void initialize_dither_headers(const float* input, std::size_t input_
     dst[3]=dgrid_mod(static_cast<unsigned long long>(a)*(p*count)+b);
   }
 }
-static thread_local double capture_bit_plane_price = 0.;
-static thread_local bool capture_bit_plane_guard = false;
 static thread_local std::uint64_t* rate_literals = nullptr;
 void set_rate_literals(std::uint64_t* flags) { rate_literals = flags; }
-void set_capture_bit_plane_price(double price) { capture_bit_plane_price = price; }
-void set_capture_bit_plane_guard(bool enabled) { capture_bit_plane_guard = enabled; }
-
-__device__ double shape_bit_planes(unsigned* words, const float* source, int count,
-                                   float step, double price, DGrid dg={}, unsigned first=0) {
-  double spent = 0.;
-  for (int group = threadIdx.x; group < count / 8; group += blockDim.x) {
-    auto* selected = words + 8 * group;
-    unsigned mask = 0;
-    for (int i = 0; i < 8; ++i) mask |= selected[i];
-    if (!mask || mask >= batch_escape) continue;
-    const unsigned cap = (1u << (31 - __clz(mask))) - 1u;
-    double error = 0., actual = 0.;
-    unsigned proposed[8];
-    for (int i = 0; i < 8; ++i) {
-      const auto word = selected[i];
-      if (dgrid_zero_slot(dg,first+8*group+i) || (dg.on && dg.mixed && word==0)) {
-        proposed[i]=0;
-        continue;
-      }
-      const unsigned shift=unsigned(dg.on && dg.mixed);
-      const int old=rice_signed(word-shift);
-      const unsigned limit=cap>shift ? cap-shift : 0;
-      const unsigned magnitude=min(unsigned(abs(old)), (limit+unsigned(old<0))/2);
-      const int changed=old<0 ? -int(magnitude) : int(magnitude);
-      proposed[i]=cap<shift ? 0u : ((unsigned(changed)<<1)^(changed<0 ? ~0u : 0u))+shift;
-      const unsigned index=first+8*group+i;
-      const double nearest=dgrid_value(word,step,dg,index);
-      const double rebuilt=dgrid_value(proposed[i],step,dg,index);
-      const double delta=rebuilt-nearest;
-      const double amount=delta*(2.*(nearest-source[8*group+i])+delta);
-      error+=fmax(0.,amount);
-      actual+=amount;
-    }
-    if (error <= price) {
-      for (int i = 0; i < 8; ++i) selected[i] = proposed[i];
-      spent += actual;
-    }
-  }
-  return spent;
-}
 
 namespace {
 
@@ -529,7 +486,6 @@ __device__ RateChoice capture_quote(const unsigned* words, byte* scratch, RicePl
       choice.predicted = Predict && predicted;
     }
   }
-  // Consumers may use the same quote buffers for the other candidate.
   __syncthreads();
   return choice;
 }
@@ -544,12 +500,8 @@ __device__ double capture_sum(double value, double* partial) {
   return result;
 }
 
-__device__ bool useful_shape(RateChoice base, RateChoice shaped, double spent, double price) {
-  return shaped.bytes() < base.bytes() && spent <= price * (base.bytes() - shaped.bytes());
-}
-
 __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
-                                   float half, double error_per_byte,
+                                   float half,
                                    const int* topology, RateChunkSample* samples) {
   __shared__ long long work[3 * (CS / sizeof(long long))];
   __shared__ double partial[TPB / 64];
@@ -575,24 +527,12 @@ __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
   const auto near = capture_quote<true, true>(words, scratch, plans, bit);
   double error = 0.;
   for (int i = threadIdx.x; i < scalars; i += TPB) {
-    loaded[i] = words[i];
     const double delta = double(source[i]) - reconstruct_selected_word(words[i], 2.f * half);
     error += delta * delta;
   }
   error = capture_sum(error, partial);
   const double near_error = near.stock == CS ? 0. : error;
-  auto chosen = near;
-  double additional = 0.;
-  if (near.stock < CS && error_per_byte > 0.) {
-    const double spent = shape_bit_planes(loaded, source, scalars, 2.f * half, error_per_byte);
-    const double total = capture_sum(spent, partial);
-    const auto shaped = capture_quote<true, true>(loaded, scratch, plans, bit);
-    if (useful_shape(near, shaped, total, error_per_byte)) {
-      chosen = shaped;
-      additional = total;
-    }
-  }
-  RateChunkSample record{near_error, near_error + additional, error, {}, near.bytes(), chosen.bytes()};
+  RateChunkSample record{near_error, error, {}, near.bytes()};
   for (unsigned j = 0; j < 4; ++j) {
     const auto stratum = 4u * sample + j;
     auto mixed = 0x9e3779b9u * (1u + 17u * block + stratum + (11u ^ 0xD3u));
@@ -615,7 +555,7 @@ __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
 template <bool Xor, bool Preview, bool Rice, bool Predict, class Bounds>
 __global__ __launch_bounds__(TPB) void encode_chunks(
     const float* input, unsigned char* scratch, unsigned char* packets, int bytes,
-    std::size_t input_stride, std::size_t packet_stride, Bounds bounds, float* preview, int* stock_chunks, const int* predictor_models, double bit_plane_price, bool bit_plane_guard, std::uint64_t* literals, bool shifted) {
+    std::size_t input_stride, std::size_t packet_stride, Bounds bounds, float* preview, int* stock_chunks, const int* predictor_models, std::uint64_t* literals, bool shifted) {
   __shared__ long long work[3 * (CS / sizeof(long long))];
   auto* in = reinterpret_cast<byte*>(work);
   auto* out = in + CS;
@@ -643,35 +583,6 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   }else d_QABS_4(stored, in, out, bound, INFINITY);
   __syncthreads();
 
-  __shared__ RicePlan retained_plans[2][batch_rice_groups];
-  __shared__ double rate_partial[TPB / 64];
-  RateChoice retained;
-  unsigned retained_index = 0;
-  const bool retain_quote = bit_plane_price > 0. && raw_size == CS && bit_plane_guard;
-  if (retain_quote) {
-    const auto* base_words = reinterpret_cast<const unsigned*>(out);
-    auto* alternate = reinterpret_cast<unsigned*>(in);
-    const auto bit = Predict ? unsigned(predictor_models[packet]) : batch_rice_no_prediction;
-    retained = capture_quote<Rice, Predict>(base_words, temp, retained_plans[0], bit);
-    if (retained.stock < CS) {
-      for (int i = threadIdx.x; i < CS / int(sizeof(float)); i += TPB) alternate[i] = base_words[i];
-      __syncthreads();
-      const auto local = shape_bit_planes(alternate, reinterpret_cast<const float*>(source),
-                                         CS / int(sizeof(float)), 2 * bound, bit_plane_price,dg,base/sizeof(float));
-      const auto extra = capture_sum(local, rate_partial);
-      const auto shaped = capture_quote<Rice, Predict>(alternate, temp, retained_plans[1], bit);
-      if (useful_shape(retained, shaped, extra, bit_plane_price)) {
-        retained = shaped;
-        retained_index = 1;
-        swap = in; in = out; out = swap;
-      }
-    }
-    __syncthreads();
-  } else if (bit_plane_price > 0. && raw_size == CS) {
-    shape_bit_planes(reinterpret_cast<unsigned*>(out), reinterpret_cast<const float*>(source),
-                     raw_size / int(sizeof(float)), 2 * bound, bit_plane_price,dg,base/sizeof(float));
-    __syncthreads();
-  }
   float* preview_chunk = nullptr;
   if constexpr (Preview) {
     preview_chunk = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(preview) +
@@ -702,8 +613,8 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
     if (raw_size == CS) {
       const auto* labels = reinterpret_cast<const unsigned*>(out);
       const auto bit = Predict ? unsigned(predictor_models[packet]) : batch_rice_no_prediction;
-      auto* plans = retained_plans[retained_index];
-      const auto choice = retain_quote ? retained : capture_quote<true, Predict>(labels, temp, plans, bit);
+      __shared__ RicePlan plans[batch_rice_groups];
+      const auto choice = capture_quote<true, Predict>(labels, temp, plans, bit);
       force_raw = choice.stock == CS;
       if (!force_raw && choice.rice < choice.stock) {
         auto* destination = scratch + packet * input_stride + base;
@@ -772,19 +683,19 @@ void launch_batch_chunks(bool use_xor, const float* input, unsigned char* scratc
     rice_nominate<Bounds><<<count, 256, 0, stream>>>(input, input_stride, bounds, predictor_models, {},shifted?packets:nullptr,packet_stride);
     checked(hipGetLastError());
     encode_chunks<false, true, true, true, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, predictor_models, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, predictor_models, rate_literals,shifted);
   } else if (stock_chunks)
     encode_chunks<false, true, true, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, stock_chunks, nullptr, rate_literals,shifted);
   else if (preview)
     encode_chunks<false, true, false, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, nullptr, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, preview, nullptr, nullptr, rate_literals,shifted);
   else if (use_xor)
     encode_chunks<true, false, false, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr, rate_literals,shifted);
   else
     encode_chunks<false, false, false, false, Bounds><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr, !use_xor && preview ? capture_bit_plane_price : 0., capture_bit_plane_guard, rate_literals,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bounds, nullptr, nullptr, nullptr, rate_literals,shifted);
   checked(hipGetLastError());
 }
 
@@ -896,11 +807,11 @@ void submit_real_route(const float* values, unsigned blocks, RealRouteOffer offe
   checked(hipGetLastError());
 }
 
-void submit_rate_probe(RateInputWindow inputs, unsigned count, float half, double error_per_byte,
+void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
                        int* topology, RateChunkSample* samples, hipStream_t stream) {
   rice_nominate<float><<<count, 256, 0, stream>>>(nullptr, 0, half, topology, inputs);
   checked(hipGetLastError());
-  rate_probe_kernel<<<dim3(4, count), TPB, 0, stream>>>(inputs, half, error_per_byte, topology, samples);
+  rate_probe_kernel<<<dim3(4, count), TPB, 0, stream>>>(inputs, half, topology, samples);
   checked(hipGetLastError());
 }
 

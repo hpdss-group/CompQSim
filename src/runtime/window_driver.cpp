@@ -72,9 +72,8 @@ bool budget_stage_enabled(const Options& options, int ranks, unsigned block_qubi
     return false;
   if (enabled("COMPQSIM_PFPL_DIRECT"))
     throw std::invalid_argument("budget stage control cannot share the legacy PFPL direct anchor");
-  if (!enabled("COMPQSIM_PFPL_TEMPLATE_BUDGET_QUOTE") ||
-      !enabled("COMPQSIM_PFPL_BUDGET_NEAR_REAL"))
-    throw std::invalid_argument("budget stage control requires budget template quotes and near-real grids");
+  if (!enabled("COMPQSIM_PFPL_TEMPLATE_BUDGET_QUOTE"))
+    throw std::invalid_argument("budget stage control requires budget template quotes");
   return true;
 }
 

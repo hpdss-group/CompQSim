@@ -33,17 +33,16 @@ constexpr unsigned kIn = compression::real_wire::amplitudes;
 using Reload = real_pfpl::RealDecodeItem;
 
 struct Moment { double q, mr, mi, e; };
-struct Initial { double n; Moment m; std::uint64_t active; double imag_energy; };
+struct Initial { double n; Moment m; std::uint64_t active; unsigned imaginary_bits; };
 
 __host__ __device__ Initial add(Initial a, Initial b) {
-  return {a.n+b.n,{a.m.q+b.m.q,a.m.mr+b.m.mr,a.m.mi+b.m.mi,a.m.e+b.m.e},a.active+b.active,a.imag_energy+b.imag_energy};
+  return {a.n+b.n,{a.m.q+b.m.q,a.m.mr+b.m.mr,a.m.mi+b.m.mi,a.m.e+b.m.e},a.active+b.active,a.imaginary_bits|b.imaginary_bits};
 }
 
-__device__ void observe(Initial& data, float2 x, float2 q, bool measure_imag = false) {
+__device__ void observe(Initial& data, float2 x, float2 q) {
   const double xr=x.x, xi=x.y, qr=q.x, qi=q.y;
   const double dr=xr-qr, di=xi-qi;
   data.n+=xr*xr+xi*xi;
-  if (measure_imag) data.imag_energy+=xi*xi;
   data.m.q+=qr*qr+qi*qi;
   data.m.mr+=xr*qr+xi*qi;
   data.m.mi+=xr*qi-xi*qr;
@@ -57,7 +56,11 @@ __global__ void measure_real_source(const float2* source, Initial* blocks) {
   const unsigned lane=threadIdx.x;
   const auto* x=source+std::size_t(blockIdx.x)*kIn;
   Initial data{};
-  for (unsigned i=lane;i<kIn;i+=256u) observe(data,x[i],x[i],true);
+  for (unsigned i=lane;i<kIn;i+=256u) {
+    const auto value=x[i];
+    observe(data,value,value);
+    data.imaginary_bits|=__float_as_uint(value.y)&0x7fffffffu;
+  }
   sums[lane]=data;
   __syncthreads();
   for (unsigned stride=128u;stride;stride/=2u) {
@@ -144,7 +147,8 @@ struct NativeStructureCodec::Impl {
       ? std::make_unique<real_codec::RealPreviewReadback>(count) : nullptr;
   std::uint64_t real_stock_quote = 0;
   std::uint64_t real_source_active = 0;
-  double real_source_n = 0., real_source_imag = 0.;
+  double real_source_n = 0.;
+  bool real_source_has_imaginary = false;
   std::uint64_t live_real_reference=0;
   bool live_real_reference_raw=false;
   bool defer_real_stock=false, live_real_stock_deferred=false;
@@ -284,11 +288,10 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
   p.live_real_reference=0;
   p.live_real_reference_raw=false;
   p.live_real_stock_deferred=false;
-  if (p.real_preview) {
-    p.real_stock_quote=0;
-    p.real_source_n=p.real_source_imag=0.;
-    p.real_source_active=0;
-  }
+  p.real_stock_quote=0;
+  p.real_source_n=0.;
+  p.real_source_has_imaginary=false;
+  p.real_source_active=0;
   if (!(p.offer.direction>0.)) return false;
   if (views.empty() || views.size()>p.count || !views.front().aos)
     throw std::invalid_argument("compqsim: invalid structure codec views");
@@ -317,7 +320,7 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
       return false;
     }
     p.real_source_n=p.templates->screened_n;
-    p.real_source_imag=p.templates->screened_imag;
+    p.real_source_has_imaginary=p.templates->screened_has_imaginary;
     p.real_source_active=p.templates->screened_active;
     p.shared_prekey_real=true;
     ++p.shared_real;
@@ -329,10 +332,10 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
     Initial source_moments{};
     for (unsigned i=0;i<blocks;++i) source_moments=add(source_moments,p.host_totals[i]);
     p.real_source_n=source_moments.n;
-    p.real_source_imag=source_moments.imag_energy;
+    p.real_source_has_imaginary=source_moments.imaginary_bits!=0u;
     p.real_source_active=source_moments.active;
     if (p.defer_real_stock && p.real_direct && p.real_budget_quote && p.templates &&
-        p.real_source_n>0. && p.real_source_imag==0.) {
+        p.real_source_n>0. && !p.real_source_has_imaginary) {
       p.route_at_real_preview=real_budget_route_v3_mode()!=0;
       p.live_real_route=p.templates->real_route;
       p.route_real+=p.live_real_route==RealBudgetRoute::kReal;

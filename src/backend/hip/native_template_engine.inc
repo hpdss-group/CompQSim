@@ -131,8 +131,8 @@ Initial pattern_initial(pattern::Moments m) {
   // cannot introduce a spurious projection correction.
   if (m.e == 0. && m.n > 0. && m.q > 0. && std::isfinite(m.n) && std::isfinite(m.q) &&
       std::isfinite(m.mr) && std::isfinite(m.mi))
-    return {m.n, {m.n,m.n,0.,0.}, 0, 0.};
-  return {m.n, {m.q,m.mr,m.mi,m.e}, 0, 0.};
+    return {m.n, {m.n,m.n,0.,0.}, 0, 0u};
+  return {m.n, {m.q,m.mr,m.mi,m.e}, 0, 0u};
 }
 
 
@@ -305,7 +305,8 @@ struct TemplateEngine {
     hippfpl::detail::RealRouteOffer offer{};
   } pending_real_route;
   unsigned route_screen_launches=0, route_preview_launches=0;
-  double screened_n=0., screened_imag=0.;
+  double screened_n=0.;
+  bool screened_has_imaginary=false;
   unsigned screened_active=0;
   unsigned attempted = 0, kept = 0, quality_rejected = 0, rate_rejected = 0;
   const bool screen_enabled = enabled("COMPQSIM_TEMPLATE_SCREEN");
@@ -377,7 +378,8 @@ struct TemplateEngine {
               std::vector<PlanarEncodeResult>& results, const BlockId* ids,
               NativeStructureCodec::BudgetStockQuote budget_quote, void* quote_user) {
     ++attempted;
-    screened_n=screened_imag=0.;
+    screened_n=0.;
+    screened_has_imaginary=false;
     screened_active=0;
     real_route=RealBudgetRoute::kCompare;
     shared_route_ready=false;
@@ -409,10 +411,10 @@ struct TemplateEngine {
       if (totals)
         for (unsigned i=0; i<blocks; ++i) {
           screened_n+=h_screen_energy[i].norm;
-          screened_imag+=h_screen_energy[i].imag;
+          screened_has_imaginary|=h_screen_energy[i].imag!=0.;
           maybe_viable|=h_screen_energy[i].viable;
         }
-      if (prekey && nominate && !maybe_viable && screened_imag==0. &&
+      if (prekey && nominate && !maybe_viable && !screened_has_imaginary &&
           screened_n>0. && std::isfinite(screened_n)) {
         // Nomination and the selected Real encoder use the same screened support.
         for (unsigned i=0;i<blocks;++i) screened_active+=h_screen_energy[i].live;
@@ -437,7 +439,7 @@ struct TemplateEngine {
         ++route_screen_launches;
         shared_route_ready=true;
       }
-      if (nominate && defer_route && !maybe_viable && screened_imag==0. && screened_n>0.)
+      if (nominate && defer_route && !maybe_viable && !screened_has_imaginary && screened_n>0.)
         pending_real_route={source,blocks,route_offer};
       if (!maybe_viable) {
         ++screen_rejected;

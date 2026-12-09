@@ -1,5 +1,4 @@
-// Included inside the native Pair codec's private namespace. The representative
-// workspace holds exactly one FP32 real for every original complex amplitude.
+// The Real workspace holds one FP32 value for every original complex amplitude.
 namespace real_codec {
 namespace wire = compression::real_wire;
 
@@ -13,7 +12,7 @@ struct Stats {
   std::uint64_t shared_compact_selected=0, shared_general_selected=0, shared_raw_unexpected=0;
   std::uint64_t shared_gain=0, shared_forced_general=0;
   unsigned windows = 0, eligible = 0, kept = 0;
-  unsigned exact_real = 0, quality_fallback = 0, rate_fallback = 0;
+  unsigned quality_fallback = 0, rate_fallback = 0;
   unsigned direction_only = 0, norm_only = 0, direction_and_norm = 0;
   std::uint64_t dither_rice_saved=0;
   unsigned dither_rice_kept=0,dither_rice_chunks=0,dither_unmixed_blocks=0;
@@ -24,7 +23,6 @@ struct Stats {
   unsigned device_joint_probes=0, device_joint_nominated=0, device_joint_reused=0, device_joint_missed=0;
   unsigned budget_stock_quotes = 0, budget_stock_feasible = 0;
   unsigned budget_stock_range = 0, budget_stock_unfeasible = 0, budget_stock_won = 0;
-  unsigned near_real_stock_quotes = 0, near_real_stock_won = 0;
   unsigned exact_real_stock_deferred = 0;
   unsigned live_prepack_priced = 0, live_pack_avoided = 0;
   unsigned budget_stock_first_pass=0, budget_stock_refit_attempts=0, budget_stock_refit_pass=0;
@@ -749,7 +747,7 @@ struct UniformRealProofReceipt {
     if (!enabled("COMPQSIM_PROOF_REAL_RECEIPTS")) return;
     if (enabled("COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY"))
       throw std::logic_error("compqsim: Real proof receipts require fresh random keys");
-    if (!physical || !blocks || !input.active || input.imag_energy!=0. || input.active>std::uint64_t(blocks)*kIn)
+    if (!physical || !blocks || !input.active || input.imaginary_bits!=0u || input.active>std::uint64_t(blocks)*kIn)
       throw std::logic_error("compqsim: keyed Real proof window has invalid physical inputs");
     compqsim_final_proof_epoch(&stage,&trial);
     static thread_local std::uint64_t serial=0;
@@ -969,9 +967,6 @@ inline float propose_gain(Initial m, NativeStructureCodec::Offer offer) {
   return scaled_error <= offer.direction * (g*g*m.m.q) ? gain : 1.f;
 }
 
-// The existing Pair projection reads the entire input, even on shape rejection.
-// Its realness statistics are steering only. Accepted labels and chunk modes
-// below determine the quality of the actually persisted real packet.
 #include "backend/hip/native_real_local_grid_repair.inc"
 
 #include "common_real_wire.inc"
@@ -985,19 +980,9 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   const bool preview = p.real_preview;
   const bool direct = p.real_direct;
   const bool joint = p.real_joint;
-  Initial observed{};
-  if (preview) {
-    observed.n = p.real_source_n;
-    observed.imag_energy = p.real_source_imag;
-    observed.active = p.real_source_active;
-  } else {
-    for (unsigned i = 0; i < blocks; ++i) observed = add(observed, p.host_totals[i]);
-  }
-  if (!(observed.n > 0.) || !std::isfinite(observed.n) || !std::isfinite(observed.imag_energy) ||
-      observed.imag_energy > p.offer.direction * p.offer.norm_hi * observed.n * (1. + 2e-10))
-    return false;
+  const Initial observed{p.real_source_n,{},p.real_source_active,unsigned(p.real_source_has_imaginary)};
+  if (observed.imaginary_bits || !(observed.n > 0.) || !std::isfinite(observed.n)) return false;
   ++stats.eligible;
-  stats.exact_real += observed.imag_energy == 0.;
   const auto start = std::chrono::steady_clock::now();
   double live_prepack_ms=0.;
   const auto elapsed = [&] {
@@ -1008,20 +993,15 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
 
   float stock_grid = 0.f;
   const bool prekey_real=p.shared_prekey_real;
-  const bool budget_stock=!prekey_real && p.real_budget_quote && observed.imag_energy==0.;
-  const bool near_real_stock = !prekey_real && direct && observed.imag_energy>0. &&
-      p.budget_stock_quote &&
-      enabled("COMPQSIM_PFPL_BUDGET_NEAR_REAL");
-  const bool stock_grid_valid = !budget_stock && !near_real_stock &&
-      normalize_bound(stock_bound, stock_grid);
+  const bool budget_stock=!prekey_real && p.real_budget_quote;
+  const bool stock_grid_valid = !budget_stock && normalize_bound(stock_bound, stock_grid);
   float bound = stock_grid;
   double target_norm = 0., real_budget = 0., grid_floor = 0.;
   if (direct) {
     ++stats.direct_windows;
     target_norm = std::clamp(1., p.offer.norm_lo, p.offer.norm_hi) * observed.n;
-    const double real_norm = std::max(0., observed.n - observed.imag_energy);
-    const double radial = std::sqrt(target_norm) - std::sqrt(real_norm);
-    real_budget = p.offer.direction * target_norm - observed.imag_energy - radial * radial;
+    const double radial = std::sqrt(target_norm) - std::sqrt(observed.n);
+    real_budget = p.offer.direction * target_norm - radial * radial;
     if (!(real_budget > 0.) || !observed.active) return reject(stats.direct_no_budget);
     // QABS spacing is 2*bound. A uniform cell has mean squared error bound^2/3.
     // Nonzero real support is at most observed.active. This model only proposes a grid.
@@ -1030,24 +1010,17 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     if (!normalize_bound(std::max(model_grid, grid_floor), bound) || !label_range(observed.n, bound))
       return reject(stats.direct_range);
   } else if (!stock_grid_valid) return reject(stats.rate_fallback);
-  std::uint64_t stock_bytes = preview && !budget_stock && !near_real_stock ? p.real_stock_quote : 0u;
+  std::uint64_t stock_bytes = preview && !budget_stock ? p.real_stock_quote : 0u;
   if (stock_bytes) ++stats.stock_cached;
-  // The energy gives a conservative upper bound on every scalar before
-  // quantization. When it proves the int32 label range, defer an uncached
-  // stock quote until the real candidate is feasible and beats Pair.
+  // When the input energy proves the int32 label range, defer the stock quote
+  // until the Real candidate is feasible.
   if (!direct && !stock_bytes && (!preview || !label_range(observed.n, stock_grid)))
     stock_bytes = quote_stock(p, source, blocks, stock_grid);
   if (!direct && stock_bytes == invalid_stock_quote) return reject(stats.rate_fallback);
 
   float quoted_bound=0.f;
   const auto comparable_stock=[&] {
-    if (near_real_stock) {
-      if (!stock_bytes) {
-        ++stats.near_real_stock_quotes;
-        stock_bytes=p.budget_stock_quote(p.budget_stock_quote_user, 0);
-        if (!stock_bytes) stock_bytes=invalid_stock_quote;
-      }
-    } else if (budget_stock) {
+    if (budget_stock) {
       if (!(bound>=FLT_MIN)) return invalid_stock_quote;
       if (bound!=quoted_bound) {
         stock_bytes=budget_quote_exact_real(p,source,blocks,bound);
@@ -1072,7 +1045,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   float dither_gain=1.f;
   bool shifted=false;
   hippfpl::detail::DGrid grid{};
-  if (dither_enabled && direct && preview && observed.imag_energy==0. && scalars<2147483647u) {
+  if (dither_enabled && direct && preview && scalars<2147483647u) {
     float proposed=0.f;
     if (p.real_preview_readback && real_dither_plan(observed.n,observed.active,p.offer,bound,proposed,dither_gain)) {
       ++stats.dither_tried;
@@ -1097,7 +1070,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       pinned::check(hipGetLastError());
     }
   };
-  auto* readback=preview && observed.imag_energy==0. ? p.real_preview_readback.get() : nullptr;
+  auto* readback=preview ? p.real_preview_readback.get() : nullptr;
   bool layout_pending=false;
   const auto preview_labels = [&] {
     ++stats.previews;
@@ -1243,7 +1216,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
 
       return adopt_real_rows(host,collect_lattice,collect_cross);
     }
-    // Reuse Pair's idle pilot buffers for the two scalar arrays.
+    // Reuse the stock-quote scratch for the two scalar arrays.
     if (collect_cross) {
       hipLaunchKernelGGL(measure<true>, dim3(blocks), dim3(threads), 0, p.queue,
                          source, real, p.labels.data, p.chunks.data, p.sizes.data, bound, p.reduced.data,
@@ -1343,7 +1316,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     if (!joint_corrected && direction_bad) {
       // Use the measured error to tighten the pitch once. The next measured preview
       // still decides feasibility because rounding error need not vary monotonically.
-      const double real_error = candidate.total.m.e - observed.imag_energy;
+      const double real_error = candidate.total.m.e;
       if (real_error > real_budget && std::isfinite(real_error)) {
         const double proposal = double(bound) * std::sqrt(real_budget / real_error);
         float revised = 0.f;
@@ -1375,7 +1348,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   float packet_gain = shifted ? dither_gain : 1.f;
   std::vector<unsigned> raw_blocks;
   unsigned raw_count = 0;
-  if (!feasible(candidate.total) && observed.imag_energy == 0. && p.real_gain) {
+  if (!feasible(candidate.total) && p.real_gain) {
     const float gain = propose_gain(candidate.total, p.offer);
     if (gain != 1.f) {
       ++stats.gain_measured;
@@ -1391,7 +1364,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   }
   LocalGridBatch repaired{};
   bool local_grid_selected = false;
-  if (!feasible(candidate.total) && observed.imag_energy == 0. && p.real_local_grid) {
+  if (!feasible(candidate.total) && p.real_local_grid) {
     if (measured_bound != bound || measured_gain != 1.f) candidate = read_preview(false);
     const auto worthwhile = [&](std::uint64_t bytes) {
       if (prekey_real) return true;
@@ -1401,7 +1374,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     if (!feasible(candidate.total))
       local_grid_selected = try_local_grid(p, source, real, blocks, bound, candidate, repaired, worthwhile);
   }
-  if (!feasible(candidate.total) && observed.imag_energy == 0. && p.real_local_raw &&
+  if (!feasible(candidate.total) && p.real_local_raw &&
       blocks > 1 && p.offer.norm_lo <= 1. && p.offer.norm_hi >= 1.) {
     ++stats.local_tried;
     if (measured_bound != bound || measured_gain != 1.f) candidate = read_preview(false);
@@ -1571,7 +1544,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     stats.dither_rice_saved+=rice_saved;
   }
   stats.budget_stock_won+=budget_stock && !deferred_stock;
-  stats.near_real_stock_won+=near_real_stock;
   if (deferred_stock) {
     p.live_real_stock_deferred=!priced_before_pack;
     ++stats.exact_real_stock_deferred;
@@ -1678,9 +1650,6 @@ inline void report(Stats& stats) {
                  stats.live_prepack_priced,stats.live_pack_avoided);
   if (stats.exact_real_stock_deferred)
     std::fprintf(stderr,"REAL_DEFERRED_BUDGET_QUOTE accepted=%u\n",stats.exact_real_stock_deferred);
-  if (stats.near_real_stock_quotes)
-    std::fprintf(stderr,"REAL_NEAR_BUDGET_STOCK quotes=%u kept=%u\n",
-                 stats.near_real_stock_quotes,stats.near_real_stock_won);
   std::fprintf(stderr, "REAL_ENCODE windows=%u eligible=%u exact_real=%u kept=%u "
       "quality_fallback=%u rate_fallback=%u direction_only=%u norm_only=%u direction_and_norm=%u "
       "previews=%u packs=%u stock_quotes=%u stock_cached=%u "
@@ -1691,7 +1660,7 @@ inline void report(Stats& stats) {
       "stored=%llu saved=%llu ms=%.6f gain_measured=%u gain_pass=%u gain_kept=%u "
       "local_tried=%u local_pass=%u local_kept=%u local_raw_blocks=%u "
       "validation_decodes=0\n",
-      stats.windows, stats.eligible, stats.exact_real, stats.kept,
+      stats.windows, stats.eligible, stats.eligible, stats.kept,
       stats.quality_fallback, stats.rate_fallback, stats.direction_only, stats.norm_only,
       stats.direction_and_norm, stats.previews, stats.packs, stats.stock_quotes, stats.stock_cached,
       stats.direct_windows, stats.direct_no_budget, stats.direct_range, stats.direct_first_pass,

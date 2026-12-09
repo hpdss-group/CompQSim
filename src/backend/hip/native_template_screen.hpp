@@ -11,8 +11,8 @@ namespace screen_detail {
 constexpr unsigned kThreads = 256;
 
 struct Moments {
-  double energy, real, imag, peak, imag_energy;
-  unsigned nonzero_bits, live;
+  double energy, real, imag, peak;
+  unsigned nonzero_bits, live, imaginary_bits;
 };
 
 // Bound the estimates in both this screen and the existing proposal path.
@@ -57,21 +57,22 @@ static __global__ void screen(const float2* input, double direction, double norm
     const auto value = source[i];
     const double re = value.x, im = value.y;
     const double energy = re * re + im * im;
+    const auto imaginary_bits = __float_as_uint(value.y) & 0x7fffffffu;
     local.energy += energy;
     if constexpr (ExportEnergy) {
-      local.imag_energy+=im*im;
+      local.imaginary_bits|=imaginary_bits;
       local.live+=unsigned(value.x!=0.f)+unsigned(value.y!=0.f);
     }
     local.real += re;
     local.imag += im;
     local.peak = fmax(local.peak, energy);
-    local.nonzero_bits |= (__float_as_uint(value.x) | __float_as_uint(value.y)) & 0x7fffffffu;
+    local.nonzero_bits |= (__float_as_uint(value.x) & 0x7fffffffu) | imaginary_bits;
   }
 
   for (unsigned step = warpSize / 2; step; step /= 2) {
     local.energy += __shfl_down(local.energy, step, warpSize);
     if constexpr (ExportEnergy) {
-      local.imag_energy+=__shfl_down(local.imag_energy,step,warpSize);
+      local.imaginary_bits|=__shfl_down(local.imaginary_bits,step,warpSize);
       local.live+=__shfl_down(local.live,step,warpSize);
     }
     local.real += __shfl_down(local.real, step, warpSize);
@@ -88,7 +89,7 @@ static __global__ void screen(const float2* input, double direction, double norm
       const auto next = waves[wave];
       total.energy += next.energy;
       if constexpr (ExportEnergy) {
-        total.imag_energy+=next.imag_energy;
+        total.imaginary_bits|=next.imaginary_bits;
         total.live+=next.live;
       }
       total.real += next.real;
@@ -97,7 +98,9 @@ static __global__ void screen(const float2* input, double direction, double norm
       total.nonzero_bits |= next.nonzero_bits;
     }
     const bool viable = may_pass(total, direction, norm_lo, norm_hi);
-    if constexpr (ExportEnergy) totals[blockIdx.x] = {total.energy,total.imag_energy,total.live,unsigned(viable)};
+    // Route probes inspect the imaginary field only for zero/nonzero.
+    if constexpr (ExportEnergy)
+      totals[blockIdx.x] = {total.energy,double(total.imaginary_bits!=0u),total.live,unsigned(viable)};
     else if (viable) atomicOr(maybe_viable, 1u);
   }
 }

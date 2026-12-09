@@ -501,8 +501,7 @@ struct PlanarCodec::Impl {
   std::array<PreparedBlock, PlanarCodec::kPcodecBatchBlocks> prepared;
   std::size_t prepared_count = 0, next_prepared = 0;
   struct ReloadMeasurements {
-    std::size_t batches=0, workers=0, blocks=0, fast_batches=0, fast_workers=0;
-    double guard_ms=0., finish_ms=0., scatter_ms=0.;
+    std::size_t batches=0, workers=0, blocks=0;
   } reload_measurements;
   PreparedBlock* current_prepared = nullptr;
 #if COMPQSIM_HIPPFPL
@@ -2053,9 +2052,8 @@ void PlanarCodec::report_native_trial() noexcept {
   auto& reload=impl_->reload_measurements;
   if (reload.batches) {
     std::fprintf(stderr,"PFPL_BUDGET_FAST_RELOAD batches=%zu workers=%zu blocks=%zu fast_batches=%zu "
-                        "fast_workers=%zu guard_wait_ms=%.6f finish_wait_ms=%.6f scatter_wait_ms=%.6f\n",
-                 reload.batches,reload.workers,reload.blocks,reload.fast_batches,reload.fast_workers,
-                 reload.guard_ms,reload.finish_ms,reload.scatter_ms);
+                        "fast_workers=%zu\n",
+                 reload.batches,reload.workers,reload.blocks,reload.batches,reload.workers);
     reload={};
   }
   const auto& budget = impl_->budget_counters;
@@ -2619,14 +2617,9 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
       const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_FAST_RELOAD");
       return value && std::string_view(value)=="1";
     }();
-    static const bool profile_reload=[] {
-      const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_RELOAD_PROFILE");
-      return value && std::string_view(value)=="1";
-    }();
     const bool b16_aos=p.codec==compression::kCodecPFPLRaw && p.n==(1u<<16) &&
                        p.layout==PayloadLayout::kAoS && p.workspace_layout==WorkspaceLayout::kAoS;
     const bool fast=b16_aos && fast_reload;
-    const bool profile=b16_aos && profile_reload;
     std::array<std::array<float, Width>, kWorkerSlots> required_bounds{};
 
     Impl::DrainBatchOnError drain{p};
@@ -2722,9 +2715,7 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
                              hipMemcpyDeviceToHost, slot.worker.handle), "read native reload failure guards");
     };
     const auto finish_guards=[&](std::size_t i) {
-      const auto started=profile ? Clock::now() : Clock::time_point{};
       checked(hipStreamSynchronize(p.batch_slots[i]->worker.handle), "finish native reload guard");
-      if (profile) p.reload_measurements.guard_ms+=elapsed_ms(started);
       for (std::size_t packet=0; packet<counts[i]; ++packet)
         if (invalid[i][packet])
           throw std::invalid_argument("compqsim: invalid native plane header or extent");
@@ -2744,7 +2735,6 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
     // on a failure, before any output is scattered to the workspace.
     std::array<std::array<int, Width>, kWorkerSlots> decode_statuses{};
     bool decode_failed=false;
-    const auto decode_wait=profile ? Clock::now() : Clock::time_point{};
     for (std::size_t i=0; i<kWorkerSlots; ++i) {
       if (!counts[i] || (pfpl && counts[i]==1)) continue;
       auto& codec=p.batch_slots[i]->codec;
@@ -2756,7 +2746,6 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
       for (std::size_t packet=0; packet<counts[i]; ++packet)
         decode_failed |= decode_statuses[i][packet]!=0;
     }
-    if (profile) p.reload_measurements.finish_ms+=elapsed_ms(decode_wait);
     if (decode_failed) {
       for (std::size_t i=0; i<kWorkerSlots; ++i)
         if (counts[i]>1) submit_guards(i);
@@ -2782,16 +2771,12 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
                          0, p.stream, batches[i], decoded, p.native_values);
       checked(hipGetLastError(), "native reload scatter launch");
     }
-    const auto scatter_wait=profile ? Clock::now() : Clock::time_point{};
     checked(hipStreamSynchronize(p.stream), "finish native reload scatter");
-    if (profile) p.reload_measurements.scatter_ms+=elapsed_ms(scatter_wait);
-    if ((fast || profile) && streams) {
+    if (fast && streams) {
       auto& metrics=p.reload_measurements;
       ++metrics.batches;
       metrics.workers+=active_workers;
       metrics.blocks+=streams;
-      metrics.fast_batches+=fast;
-      metrics.fast_workers+=fast ? active_workers : 0;
     }
     drain.complete = true;
     return streams;

@@ -141,13 +141,11 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
     return;
   }
   if (is_real_projection_codec(meta.codec)) {
-    if (!payload) throw_invalid("missing real projection payload");
     const auto bound = float(std::get<InterleavedParams>(meta.params).error_bound);
     std::uint32_t bits;
     std::memcpy(&bits, &bound, sizeof(bits));
     const auto* data = reinterpret_cast<const unsigned char*>(payload);
     if (meta.codec == kCodecRealScaled) {
-      if (length < real_wire::gain_bytes) throw_invalid("missing real projection gain");
       length -= real_wire::gain_bytes;
       if (!real_wire::valid_gain_bits(std::uint32_t(native_packet_le(data + length, real_wire::gain_bytes))))
         throw_invalid("invalid real projection gain");

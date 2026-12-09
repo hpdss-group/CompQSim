@@ -221,14 +221,15 @@ class SourceRetirement {
 
   void consume(BlockId id) {
     const auto& block = state_.read_held(id);
+    const auto payload_len = block.meta.payload_len;
     if (block.meta.codec == compression::kCodecOrbitAlias) {
       const auto owner = std::get<compression::OrbitAliasParams>(block.meta.params).owner;
-      release_read(owner);
+      release_read(owner, std::nullopt);
       ++alias_reads_;
     } else if (remaining_.at(id) > 1) {
       ++alias_owners_deferred_;
     }
-    release_read(id);
+    release_read(id, payload_len);
   }
 
   void finish_window(bool prefetched) {
@@ -253,11 +254,11 @@ class SourceRetirement {
   }
 
  private:
-  void release_read(BlockId id) {
+  void release_read(BlockId id, std::optional<std::uint32_t> payload_len) {
     auto& reads = remaining_.at(id);
     if (reads == 0) throw std::logic_error("source packet read retired twice");
     if (--reads == 0) {
-      retired_payload_ += state_.read_held(id).meta.payload_len;
+      retired_payload_ += payload_len ? *payload_len : state_.read_held(id).meta.payload_len;
       state_.retract(id);
       ++retired_blocks_;
     }

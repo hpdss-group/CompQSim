@@ -572,12 +572,13 @@ std::vector<std::uint64_t> transient_footprints(const BlockGroupIterator& it,
     const int executor = window.executor(g);
     for (std::uint64_t r = 0; r < bpg; ++r) {
       const BlockId id = it.block_id(g, r);
-      if (source.holder(id) == me) {
+      const bool held_here = source.holder(id) == me;
+      if (held_here) {
         bytes += state.read_held(id).meta.payload_len + envelope;  // 发送(实际)
       }
       if (executor == me) {
         bytes += capacity_bound + envelope;  // 接收(上界)或输出暂存
-        if (source.holder(id) != me) {
+        if (!held_here) {
           bytes += capacity_bound + envelope;  // 远端输入的接收
         }
       }

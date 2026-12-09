@@ -330,7 +330,7 @@ PfplNormAblation pfpl_norm_ablation(const std::string& codec) {
 namespace {
 // Constrain every window with the same projection and the same radial band.
 // A window offers actual encoded moments to the unmodified stage ledger.
-struct PairOffer {
+struct StructureOffer {
   double direction, norm_lo, norm_hi;
 };
 
@@ -342,7 +342,7 @@ struct PairOffer {
 void configure_unified_affine(ExecutionContext& context,
                               const compression::ErrorController& controller,
                               const compression::TrialProposal& proposal,
-                              const PairOffer& offer) {
+                              const StructureOffer& offer) {
   if (!compression::unified_window::affine_requested() || proposal.exact) {
     context.configure_unified_affine(0.L,0.L);
     return;
@@ -398,7 +398,7 @@ void configure_unified_affine(ExecutionContext& context,
 }
 
 double unified_stage_ceiling(const compression::ErrorController& controller,
-                            const PairOffer& offer) {
+                            const StructureOffer& offer) {
   // Guarded stages use their affine offer for all window pricing and debits.
   if (compression::unified_window::guarded_requested()) return offer.direction;
   static const bool enabled=[] {
@@ -432,7 +432,7 @@ double unified_stage_ceiling(const compression::ErrorController& controller,
   return std::max(offer.direction,std::nextafter(lower*(1.-1.e-6),0.));
 }
 
-PairOffer native_pair_offer(const Options& options, const compression::ErrorController& control,
+StructureOffer native_structure_offer(const Options& options, const compression::ErrorController& control,
                               compression::TrialProposal proposal, std::size_t stages,
                               double first_factor, bool tighten_norm = false) {
   if (proposal.exact) return {0.,1.,1.};
@@ -1349,7 +1349,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
   const bool controlled = options.codec != compression::kCodecRaw;
   const bool budget_stage_control = budget_stage_enabled(options, R, b);
-  if (budget_stage_control && !context.native_pair_enabled())
+  if (budget_stage_control && !context.native_structure_enabled())
     throw std::invalid_argument("budget stage control requires the PFPL device offer channel");
   // A zero bound signals that the codecs must consume the dimensionless offer.
   const auto* old_retirement = std::getenv("COMPQSIM_UNIFIED_RETIRE_SOURCE");
@@ -1363,7 +1363,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   if (retire_source && !certified_commit)
     throw std::invalid_argument("certified source retirement requires the certified commit arm");
   if (certified_commit &&
-      (R!=1 || !budget_stage_control || !context.native_pair_enabled() ||
+      (R!=1 || !budget_stage_control || !context.native_structure_enabled() ||
        options.codec!=compression::kCodecPFPLRaw ||
        options.fidelity_strategy!=FidelityStrategy::kRss ||
        options.fidelity_layout!=FidelityLayout::kInterleaved || b!=16 ||
@@ -1469,9 +1469,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           context.configure_pfpl_direct(direct_target_squared, absolute_bound);
         }
         if (pfpl_capture) context.configure_pfpl_capture(si, proposal.attempt);
-        if (context.native_pair_enabled()) {
+        if (context.native_structure_enabled()) {
           if (proposal.attempt == 0) first_pair_factor = proposal.factor;
-          const auto offer = native_pair_offer(options, controller, proposal,
+          const auto offer = native_structure_offer(options, controller, proposal,
               plan.stages.size(), first_pair_factor, budget_stage_control);
           if (budget_stage_control && me == 0) {
             const double retry = proposal.exact ? 0. : std::min(1., proposal.factor / first_pair_factor);
@@ -1479,7 +1479,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                 "PFPL_BUDGET_STAGE stage=%zu attempt=%u exact=%d abs=%.17g retry_scale=%.17g\n",
                 si, proposal.attempt, int(proposal.exact), absolute_bound, retry);
           }
-          context.configure_native_pair(offer.direction,offer.norm_lo,offer.norm_hi,si);
+          context.configure_native_structure(offer.direction,offer.norm_lo,offer.norm_hi,si);
           context.configure_unified_stage_ceiling(unified_stage_ceiling(controller,offer));
           configure_unified_affine(context,controller,proposal,offer);
           context.configure_abs_rate_stage(R == 1 ? std::exp(controller.used_log_norm_lower()) : 0.,

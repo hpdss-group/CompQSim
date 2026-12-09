@@ -2,7 +2,7 @@
 
 // Count normal BIT/RZE bytes from the QABS labels, without emitting a packet.
 // The four bitmap sizes and order match qaoa_rze_delta.hpp.
-namespace native_pair_rate {
+namespace native_bit_rate {
 struct Chunk { unsigned bytes, live; };
 
 template<unsigned Width>
@@ -107,4 +107,4 @@ __global__ __launch_bounds__(TPB) void quote_chunks(const float* source, const u
   quote_label_bytes(symbols, out);
   return;
 }
-}  // namespace native_pair_rate
+}  // namespace native_bit_rate

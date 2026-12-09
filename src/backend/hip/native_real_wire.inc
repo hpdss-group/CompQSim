@@ -5,14 +5,14 @@ namespace wire = compression::real_wire;
 
 constexpr unsigned threads = 256;
 constexpr std::uint64_t invalid_stock_quote = std::numeric_limits<std::uint64_t>::max();
-static_assert(kIn == wire::amplitudes && wire::raw_bytes == pair::kBlockBytes);
-static_assert(pair::kStride >= wire::raw_bytes + wire::gain_bytes);
+static_assert(kIn == wire::amplitudes && wire::raw_bytes == real_pfpl::kBlockBytes);
+static_assert(real_pfpl::kStride >= wire::raw_bytes + wire::gain_bytes);
 
 struct Stats {
   std::uint64_t shared_windows=0, shared_blocks=0, shared_compact_bytes=0, shared_general_bytes=0;
   std::uint64_t shared_compact_selected=0, shared_general_selected=0, shared_raw_unexpected=0;
   std::uint64_t shared_gain=0, shared_forced_general=0;
-  unsigned windows = 0, eligible = 0, kept = 0, replaced_pair = 0;
+  unsigned windows = 0, eligible = 0, kept = 0;
   unsigned exact_real = 0, quality_fallback = 0, rate_fallback = 0;
   unsigned direction_only = 0, norm_only = 0, direction_and_norm = 0;
   std::uint64_t dither_rice_saved=0;
@@ -53,9 +53,9 @@ static __global__ void gather(const float2* source, float* real, std::size_t cou
 // Match generate_labels exactly while reading the AoS input only once.
 // Produce the existing Real workspace and quote from the same shared labels.
 struct alignas(unsigned long long) RealLabelScratch {
-  unsigned words[2 * pair::kChunkScalars];
+  unsigned words[2 * real_pfpl::kChunkScalars];
 };
-static_assert(native_pair_rate::kQuoteScratchWords <= pair::kChunkScalars);
+static_assert(native_bit_rate::kQuoteScratchWords <= real_pfpl::kChunkScalars);
 
 __device__ inline unsigned dense_real_dither_word(unsigned word) {
   return word<0x800000u ? word-1u : word;
@@ -65,13 +65,13 @@ constexpr unsigned dense_real_dither_mask=0x80000000u;
 
 static __global__ __launch_bounds__(TPB) void gather_real_dither(
     const float2* source,float* real,unsigned* labels,float bound,
-    native_pair_rate::Chunk* quote,hippfpl::detail::DGrid grid,bool try_rice,pair::RealRicePlanCache* cache) {
+    native_bit_rate::Chunk* quote,hippfpl::detail::DGrid grid,bool try_rice,real_pfpl::RealRicePlanCache* cache) {
   __shared__ RealLabelScratch workspace;
   auto* original=workspace.words;
-  auto* symbols=original+pair::kChunkScalars;
-  const auto first=std::size_t(blockIdx.x)*pair::kChunkScalars;
+  auto* symbols=original+real_pfpl::kChunkScalars;
+  const auto first=std::size_t(blockIdx.x)*real_pfpl::kChunkScalars;
   unsigned live=0, has_zero=0;
-  for (unsigned i=threadIdx.x;i<pair::kChunkScalars;i+=TPB) {
+  for (unsigned i=threadIdx.x;i<real_pfpl::kChunkScalars;i+=TPB) {
     const float x=source[first+i].x;
     real[first+i]=x;
     const auto word=hippfpl::detail::dgrid_word(x,2.f*bound,grid,unsigned(first+i));
@@ -84,7 +84,7 @@ static __global__ __launch_bounds__(TPB) void gather_real_dither(
     if (!threadIdx.x) quote[blockIdx.x]={2u,0u};
     return;
   }
-  native_pair_rate::quote_label_bytes(symbols,quote,original);
+  native_bit_rate::quote_label_bytes(symbols,quote,original);
   if (!try_rice) return;
   const bool dense=!__syncthreads_or(has_zero!=0u);
   auto& row=quote[blockIdx.x];
@@ -94,26 +94,26 @@ static __global__ __launch_bounds__(TPB) void gather_real_dither(
     return;
   }
 
-  __shared__ pair::RicePlan plans[pair::batch_rice_groups];
+  __shared__ real_pfpl::RicePlan plans[real_pfpl::batch_rice_groups];
   __shared__ unsigned extent;
-  const unsigned mixed_rice=stock>pair::batch_rice_min ? pair::rice_chunk_quote(symbols,plans,&extent) : stock;
+  const unsigned mixed_rice=stock>real_pfpl::batch_rice_min ? real_pfpl::rice_chunk_quote(symbols,plans,&extent) : stock;
   const unsigned mixed=min(stock,mixed_rice);
-  if (cache && mixed_rice<stock) pair::save_real_rice_plan(cache[blockIdx.x].mixed,plans,mixed_rice);
+  if (cache && mixed_rice<stock) real_pfpl::save_real_rice_plan(cache[blockIdx.x].mixed,plans,mixed_rice);
   unsigned unmixed=0;
   bool unmixed_rice=false;
   if (dense) {
-    for (unsigned i=threadIdx.x;i<pair::kChunkScalars;i+=TPB)
+    for (unsigned i=threadIdx.x;i<real_pfpl::kChunkScalars;i+=TPB)
       symbols[i]=dense_real_dither_word(labels[first+i]);
     __syncthreads();
-    native_pair_rate::quote_label_bytes(symbols,quote,original);
+    native_bit_rate::quote_label_bytes(symbols,quote,original);
     __syncthreads();
     const auto unmixed_stock=row.bytes;
-    const auto alternate_rice=unmixed_stock>pair::batch_rice_min
-        ? pair::rice_chunk_quote(symbols,plans,&extent) : unmixed_stock;
+    const auto alternate_rice=unmixed_stock>real_pfpl::batch_rice_min
+        ? real_pfpl::rice_chunk_quote(symbols,plans,&extent) : unmixed_stock;
     unmixed_rice=alternate_rice<unmixed_stock;
     unmixed=min(unmixed_stock,alternate_rice);
     if (unmixed>=CS) { unmixed=0; unmixed_rice=false; }
-    if (cache && unmixed_rice) pair::save_real_rice_plan(cache[blockIdx.x].unmixed,plans,alternate_rice);
+    if (cache && unmixed_rice) real_pfpl::save_real_rice_plan(cache[blockIdx.x].unmixed,plans,alternate_rice);
   }
   if (!threadIdx.x) {
     // A Raw chunk stays Raw, while a coded chunk must remain coded.
@@ -128,9 +128,9 @@ static __global__ __launch_bounds__(TPB) void gather_labels(
     const float2* source, float* real, unsigned* labels, float bound) {
   __shared__ RealLabelScratch workspace;
   auto* original = workspace.words;
-  auto* symbols = original + pair::kChunkScalars;
-  const auto start = std::size_t(blockIdx.x) * pair::kChunkScalars;
-  for (unsigned i = threadIdx.x; i < pair::kChunkScalars; i += TPB) {
+  auto* symbols = original + real_pfpl::kChunkScalars;
+  const auto start = std::size_t(blockIdx.x) * real_pfpl::kChunkScalars;
+  for (unsigned i = threadIdx.x; i < real_pfpl::kChunkScalars; i += TPB) {
     const float value = source[start + i].x;
     original[i] = __float_as_uint(value);
     real[start + i] = value;
@@ -140,16 +140,16 @@ static __global__ __launch_bounds__(TPB) void gather_labels(
   d_QABS_4(extent, reinterpret_cast<byte*>(original), reinterpret_cast<byte*>(symbols), bound,
            std::numeric_limits<float>::infinity());
   __syncthreads();
-  for (unsigned i = threadIdx.x; i < pair::kChunkScalars; i += TPB) labels[start + i] = symbols[i];
+  for (unsigned i = threadIdx.x; i < real_pfpl::kChunkScalars; i += TPB) labels[start + i] = symbols[i];
 }
 
 // Translate the label quote to the same per-chunk and whole-block choices
-// made by native_pair_pfpl::make_headers. Only the winning candidate is packed.
+// made by native_real_pfpl::make_headers. Only the winning candidate is packed.
 static __device__ __forceinline__ void make_preview_layout(unsigned block,
-    const native_pair_rate::Chunk* quote, pair::Chunk* chunks, pair::Block* sizes, unsigned* raw_chunks) {
-  const auto base = block * pair::kChunksPerBlock;
-  unsigned end = pair::kNativeHeaderBytes, nonzero = 0, raw_mask = 0;
-  for (unsigned i = 0; i < pair::kChunksPerBlock; ++i) {
+    const native_bit_rate::Chunk* quote, real_pfpl::Chunk* chunks, real_pfpl::Block* sizes, unsigned* raw_chunks) {
+  const auto base = block * real_pfpl::kChunksPerBlock;
+  unsigned end = real_pfpl::kNativeHeaderBytes, nonzero = 0, raw_mask = 0;
+  for (unsigned i = 0; i < real_pfpl::kChunksPerBlock; ++i) {
     const auto row = quote[base + i];
     chunks[base + i] = {row.bytes, row.live, end};
     end += row.bytes;
@@ -157,48 +157,48 @@ static __device__ __forceinline__ void make_preview_layout(unsigned block,
     raw_mask |= unsigned(row.bytes == CS) << i;
   }
   raw_chunks[block] = raw_mask;
-  if (!nonzero) sizes[block] = {0u, pair::zero_block};
-  else if (end + pinned::kParameterBytes >= pair::kBlockBytes)
-    sizes[block] = {pair::kBlockBytes, pair::raw_block};
-  else sizes[block] = {end, pair::native_block};
+  if (!nonzero) sizes[block] = {0u, real_pfpl::zero_block};
+  else if (end + pinned::kParameterBytes >= real_pfpl::kBlockBytes)
+    sizes[block] = {real_pfpl::kBlockBytes, real_pfpl::raw_block};
+  else sizes[block] = {end, real_pfpl::native_block};
 }
 
-static __global__ void preview_layout(const native_pair_rate::Chunk* quote, pair::Chunk* chunks,
-                                     pair::Block* sizes, unsigned* raw_chunks) {
+static __global__ void preview_layout(const native_bit_rate::Chunk* quote, real_pfpl::Chunk* chunks,
+                                     real_pfpl::Block* sizes, unsigned* raw_chunks) {
   make_preview_layout(blockIdx.x,quote,chunks,sizes,raw_chunks);
 }
 
-static __global__ void check_chunk_modes(const pair::Chunk* chunks, const pair::Block* sizes,
+static __global__ void check_chunk_modes(const real_pfpl::Chunk* chunks, const real_pfpl::Block* sizes,
                                         const unsigned* raw_chunks, unsigned* faults) {
-  if (sizes[blockIdx.x].kind != pair::native_block) return;
-  const auto base = blockIdx.x * pair::kChunksPerBlock;
+  if (sizes[blockIdx.x].kind != real_pfpl::native_block) return;
+  const auto base = blockIdx.x * real_pfpl::kChunksPerBlock;
   unsigned raw_mask = 0;
-  for (unsigned i = 0; i < pair::kChunksPerBlock; ++i)
+  for (unsigned i = 0; i < real_pfpl::kChunksPerBlock; ++i)
     raw_mask |= unsigned(chunks[base + i].length == CS) << i;
   if (raw_mask != raw_chunks[blockIdx.x]) atomicOr(faults, 1u);
 }
 
 struct RealPreviewRecord {
   Initial moments;
-  pair::Block size;
+  real_pfpl::Block size;
   double lattice, cross;
   unsigned rice_chunks=0;
 };
 
 
 static __global__ void measure_real_dither(
-    const float* real,unsigned* labels,native_pair_rate::Chunk* quote,
-    pair::Chunk* chunks,pair::Block* sizes,unsigned* bits,float bound,float gain,
+    const float* real,unsigned* labels,native_bit_rate::Chunk* quote,
+    real_pfpl::Chunk* chunks,real_pfpl::Block* sizes,unsigned* bits,float bound,float gain,
     hippfpl::detail::DGrid grid,RealPreviewRecord* output,unsigned* rice_masks) {
   const unsigned lane=threadIdx.x, block=blockIdx.x;
   unsigned saved=0,rice_chunks=0;
   if (!lane) {
     if (rice_masks) {
-      auto* rows=quote+block*pair::kChunksPerBlock;
-      unsigned stock_extent=pair::kNativeHeaderBytes;
+      auto* rows=quote+block*real_pfpl::kChunksPerBlock;
+      unsigned stock_extent=real_pfpl::kNativeHeaderBytes;
       unsigned mixed_extent=stock_extent,unmixed_extent=stock_extent;
       bool dense=true;
-      for (unsigned i=0;i<pair::kChunksPerBlock;++i) {
+      for (unsigned i=0;i<real_pfpl::kChunksPerBlock;++i) {
         const auto row=rows[i];
         const unsigned stock=(row.live>>1u)&0x7fffu;
         const unsigned unmixed=(row.live>>16u)&0x7fffu;
@@ -207,10 +207,10 @@ static __global__ void measure_real_dither(
         unmixed_extent+=unmixed;
         dense&=unmixed!=0u;
       }
-      const bool native=stock_extent+pinned::kParameterBytes<pair::kBlockBytes;
+      const bool native=stock_extent+pinned::kParameterBytes<real_pfpl::kBlockBytes;
       const bool unmixed=native && dense && unmixed_extent<mixed_extent;
       unsigned mask=0;
-      for (unsigned i=0;i<pair::kChunksPerBlock;++i) {
+      for (unsigned i=0;i<real_pfpl::kChunksPerBlock;++i) {
         const auto row=rows[i];
         const unsigned stock=(row.live>>1u)&0x7fffu;
         if (unmixed) {
@@ -237,11 +237,11 @@ static __global__ void measure_real_dither(
   for (unsigned i=lane;i<kIn;i+=threads) {
     const auto at=first+i;
     const float x=real[at];
-    const bool coded=kind==pair::native_block && chunks[at/pair::kChunkScalars].length!=CS;
+    const bool coded=kind==real_pfpl::native_block && chunks[at/real_pfpl::kChunkScalars].length!=CS;
     const auto word=labels[at];
     if (unmixed && coded) labels[at]=dense_real_dither_word(word);
     const float q=coded ? __fmul_rn(hippfpl::detail::dgrid_value(word,2.f*bound,grid,unsigned(at)),gain)
-                         : (kind==pair::zero_block ? 0.f : x);
+                         : (kind==real_pfpl::zero_block ? 0.f : x);
     observe(local,make_float2(x,0.f),make_float2(q,0.f));
   }
   __shared__ Initial sums[threads];
@@ -254,12 +254,12 @@ static __global__ void measure_real_dither(
   if (!lane) output[block]={sums[0],sizes[block],double(bits[block]),double(saved),rice_chunks|(unmixed ? dense_real_dither_mask : 0u)};
 }
 
-static __global__ void mark_real_dither(const pair::Block* sizes,byte* packets,const unsigned* rice_masks,
+static __global__ void mark_real_dither(const real_pfpl::Block* sizes,byte* packets,const unsigned* rice_masks,
                                         hippfpl::detail::DGrid grid) {
   const auto block=blockIdx.x;
-  if (sizes[block].kind!=pair::native_block) return;
-  auto* header=reinterpret_cast<unsigned*>(packets+std::size_t(block)*pair::kStride);
-  header[0]=pair::kBlockBytes | hippfpl::detail::dgrid_on | hippfpl::detail::dgrid_mixed;
+  if (sizes[block].kind!=real_pfpl::native_block) return;
+  auto* header=reinterpret_cast<unsigned*>(packets+std::size_t(block)*real_pfpl::kStride);
+  header[0]=real_pfpl::kBlockBytes | hippfpl::detail::dgrid_on | hippfpl::detail::dgrid_mixed;
   header[1]=grid.a;
   header[3]=hippfpl::detail::dgrid_mod(static_cast<unsigned long long>(grid.a)*block*kIn+grid.b);
   const auto mask=rice_masks ? rice_masks[block] : 0u;
@@ -267,8 +267,8 @@ static __global__ void mark_real_dither(const pair::Block* sizes,byte* packets,c
   if (!(mask&0xffffu)) return;
   header[3]|=0x80000000u;
   auto* directory=reinterpret_cast<unsigned short*>(header+4u);
-  for (unsigned i=0;i<pair::kChunksPerBlock;++i)
-    if ((mask>>i)&1u) directory[i]|=pair::batch_rice_bit;
+  for (unsigned i=0;i<real_pfpl::kChunksPerBlock;++i)
+    if ((mask>>i)&1u) directory[i]|=real_pfpl::batch_rice_bit;
 }
 
 constexpr unsigned preview_split_parts=4;
@@ -326,16 +326,16 @@ struct RealPreviewReadback {
 
 struct RealPreviewMeasurement {
   RealPreviewRecord* output=nullptr;
-  const native_pair_rate::Chunk* quotes=nullptr;
-  pair::Chunk* chunks=nullptr;
-  pair::Block* sizes=nullptr;
+  const native_bit_rate::Chunk* quotes=nullptr;
+  real_pfpl::Chunk* chunks=nullptr;
+  real_pfpl::Block* sizes=nullptr;
   unsigned* raw_chunks=nullptr;
   bool collect_lattice=false;
 };
 
 template<bool CollectCross, bool Scale = false, bool Combined = false>
 static __global__ void measure(const float2* source, const float* real, const unsigned* labels,
-                               const pair::Chunk* chunks, const pair::Block* sizes,
+                               const real_pfpl::Chunk* chunks, const real_pfpl::Block* sizes,
                                float bound, Initial* output, double* lattice_energy, float gain,
                                RealPreviewMeasurement result = {}) {
   const unsigned lane = threadIdx.x;
@@ -347,19 +347,19 @@ static __global__ void measure(const float2* source, const float* real, const un
   }
   const auto first = std::size_t(blockIdx.x) * kIn;
   const bool measure_lattice = (Combined ? result.collect_lattice : lattice_energy!=nullptr) &&
-      sizes[blockIdx.x].kind == pair::native_block;
+      sizes[blockIdx.x].kind == real_pfpl::native_block;
   double lattice = 0.;
   double cross = 0.;
   Initial local{};
   for (unsigned i = lane; i < kIn; i += threads) {
     const auto at = first + i;
-    auto q = pair::accepted_scalar(real, labels, chunks, sizes, at, bound);
+    auto q = real_pfpl::accepted_scalar(real, labels, chunks, sizes, at, bound);
     if constexpr (Scale) q *= gain;
     // Combined previews run only after the exact-real input check. The
     // gathered real workspace already holds the original scalar values.
     const auto x = Combined ? make_float2(real[at],0.f) : source[at];
     observe(local, x, make_float2(q, 0.f));
-    if (measure_lattice && chunks[at / pair::kChunkScalars].length != CS && labels[at] < pinned::kEscape) {
+    if (measure_lattice && chunks[at / real_pfpl::kChunkScalars].length != CS && labels[at] < pinned::kEscape) {
       lattice += double(q) * q;
       if constexpr (CollectCross) cross += (double(q) - x.x) * q;
     }
@@ -403,7 +403,7 @@ static __global__ void measure(const float2* source, const float* real, const un
 
 template<bool CollectCross,bool Scale=false,bool Planned=false>
 static __global__ __launch_bounds__(preview_split_lanes) void split_real_measure(
-    const float* real,const unsigned* labels,const pair::Chunk* chunks,const pair::Block* sizes,
+    const float* real,const unsigned* labels,const real_pfpl::Chunk* chunks,const real_pfpl::Block* sizes,
     float bound,float gain,bool collect_lattice,RealPreviewPartial* output,const float* planned=nullptr) {
   if constexpr (Planned) {
     bound=*planned;
@@ -412,18 +412,18 @@ static __global__ __launch_bounds__(preview_split_lanes) void split_real_measure
   const unsigned lane=threadIdx.x, part=blockIdx.x, block=blockIdx.y;
   const unsigned first_lane=preview_split_parts*lane+part;
   const auto first=std::size_t(block)*kIn;
-  const auto* layout=chunks+std::size_t(block)*pair::kChunksPerBlock;
+  const auto* layout=chunks+std::size_t(block)*real_pfpl::kChunksPerBlock;
   const auto kind=sizes[block].kind;
   RealPreviewPartial local{};
-  const bool measure_lattice=collect_lattice && kind==pair::native_block;
-  for (unsigned chunk=0;chunk<pair::kChunksPerBlock;++chunk) {
-    const bool coded=kind==pair::native_block && layout[chunk].length!=CS;
-    const auto chunk_first=first+chunk*pair::kChunkScalars;
-    for (unsigned i=first_lane;i<pair::kChunkScalars;i+=threads) {
+  const bool measure_lattice=collect_lattice && kind==real_pfpl::native_block;
+  for (unsigned chunk=0;chunk<real_pfpl::kChunksPerBlock;++chunk) {
+    const bool coded=kind==real_pfpl::native_block && layout[chunk].length!=CS;
+    const auto chunk_first=first+chunk*real_pfpl::kChunkScalars;
+    for (unsigned i=first_lane;i<real_pfpl::kChunkScalars;i+=threads) {
       const auto at=chunk_first+i;
       const auto x=real[at];
       const unsigned label=coded ? labels[at] : 0u;
-      auto q=coded ? pinned::decode_label(label,bound) : kind==pair::zero_block ? 0.f : x;
+      auto q=coded ? pinned::decode_label(label,bound) : kind==real_pfpl::zero_block ? 0.f : x;
       if constexpr (Scale) q*=gain;
       observe(local.moments,make_float2(x,0.f),make_float2(q,0.f));
       if (measure_lattice && coded && label<pinned::kEscape) {
@@ -446,7 +446,7 @@ static __global__ __launch_bounds__(preview_split_lanes) void split_real_measure
 
 template<bool Planned=false>
 static __global__ void finish_split_real_measure(const RealPreviewPartial* partial,
-    const pair::Block* sizes,RealPreviewRecord* output,unsigned blocks,const float* planned=nullptr) {
+    const real_pfpl::Block* sizes,RealPreviewRecord* output,unsigned blocks,const float* planned=nullptr) {
   if constexpr (Planned)
     if (!(*planned>0.f)) return;
   const unsigned block=blockIdx.x*blockDim.x+threadIdx.x;
@@ -466,7 +466,7 @@ __device__ double joint_norm_shift(double target,double q,double l) {
 }
 
 __device__ float nominate_joint_on_device(Initial total,double l,double cross,
-    NativePairCodec::Offer offer,float bound) {
+    NativeStructureCodec::Offer offer,float bound) {
   const auto n=total.n, q=total.m.q, e=total.m.e, d=offer.direction;
   if (!(n>0. && q>=l && l>0. && e>=0. && d>0. && d<1. && offer.norm_lo>0. && offer.norm_hi>=offer.norm_lo) ||
       !isfinite(n) || !isfinite(q) || !isfinite(e) || !isfinite(cross) || !isfinite(offer.norm_hi)) return 0.f;
@@ -499,8 +499,8 @@ __device__ float nominate_joint_on_device(Initial total,double l,double cross,
   return revised!=bound && revised>=step_lo && revised<=step_hi && isfinite(2.f*revised) ? revised : 0.f;
 }
 
-static __global__ void plan_real_joint(RealJointRecords* out,unsigned blocks,NativePairCodec::Offer offer,
-                                       float bound,std::uint64_t incumbent_bytes,std::uint64_t stock_bytes) {
+static __global__ void plan_real_joint(RealJointRecords* out,unsigned blocks,NativeStructureCodec::Offer offer,
+                                       float bound,std::uint64_t stock_bytes) {
   Initial total{};
   double lattice=0., cross=0.;
   std::uint64_t actual_bytes=0;
@@ -510,21 +510,21 @@ static __global__ void plan_real_joint(RealJointRecords* out,unsigned blocks,Nat
     lattice+=row.lattice;
     cross+=row.cross;
     actual_bytes+=pinned::kEnvelopeBytes+row.size.stored+
-        (row.size.kind!=pair::zero_block ? pinned::kParameterBytes : 0u);
+        (row.size.kind!=real_pfpl::zero_block ? pinned::kParameterBytes : 0u);
   }
   const auto q=total.m.q;
   const bool feasible=isfinite(total.m.mr) && isfinite(total.m.mi) && q>0. && total.m.e/q<=offer.direction &&
       q>=offer.norm_lo*total.n && q<=offer.norm_hi*total.n;
-  out->revised=!feasible && actual_bytes<incumbent_bytes && (!stock_bytes || actual_bytes<stock_bytes)
+  out->revised=!feasible && (!stock_bytes || actual_bytes<stock_bytes)
       ? nominate_joint_on_device(total,lattice,cross,offer,bound) : 0.f;
 }
 
 static __global__ void prepare_reload(const Reload* items, unsigned count, float* real,
-                                     pair::DecodeItem* decoded) {
+                                     real_pfpl::DecodeItem* decoded) {
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
   const auto item = items[i];
-  const auto kind = item.length == wire::raw_bytes ? pair::raw_block : pair::native_block;
+  const auto kind = item.length == wire::raw_bytes ? real_pfpl::raw_block : real_pfpl::native_block;
   decoded[i] = {item.packet, real + std::size_t(i) * kIn, {item.length, kind}, item.bound};
 }
 
@@ -534,15 +534,15 @@ static __global__ void scatter(const Reload* items, const float* real, unsigned*
   const auto item = items[block];
   const auto* source = real + std::size_t(block) * kIn;
   if (item.real_gain) {
-    const auto bits = unsigned(pair::read_word(item.packet + item.length, wire::gain_bytes));
+    const auto bits = unsigned(real_pfpl::read_word(item.packet + item.length, wire::gain_bytes));
     if (bits < 0x00800000u || bits >= 0x7f800000u) {
       if (!threadIdx.x) atomicOr(failures, 1u);
       return;
     }
     const float gain = __uint_as_float(bits);
-    const bool shifted=item.length!=wire::raw_bytes && (pair::read_word(item.packet,4)&0x80000000u);
+    const bool shifted=item.length!=wire::raw_bytes && (real_pfpl::read_word(item.packet,4)&0x80000000u);
     for (unsigned i = threadIdx.x; i < kIn; i += threads) {
-      const bool raw_chunk=shifted && pair::read_word(item.packet+16u+2u*(i/pair::kChunkScalars),2)==CS;
+      const bool raw_chunk=shifted && real_pfpl::read_word(item.packet+16u+2u*(i/real_pfpl::kChunkScalars),2)==CS;
       item.output[i] = make_float2(raw_chunk ? source[i] : __fmul_rn(source[i],gain),0.f);
     }
   } else {
@@ -550,11 +550,11 @@ static __global__ void scatter(const Reload* items, const float* real, unsigned*
   }
 }
 
-static __global__ void append_gain(const pair::Block* sizes, byte* packets, float gain, bool shifted) {
+static __global__ void append_gain(const real_pfpl::Block* sizes, byte* packets, float gain, bool shifted) {
   const auto block = blockIdx.x;
   const auto size = sizes[block].stored;
-  if (!size || (shifted && sizes[block].kind!=pair::native_block)) return;
-  auto* target = packets + std::size_t(block) * pair::kStride + size;
+  if (!size || (shifted && sizes[block].kind!=real_pfpl::native_block)) return;
+  auto* target = packets + std::size_t(block) * real_pfpl::kStride + size;
   const auto bits = __float_as_uint(gain);
   for (unsigned i = 0; i < wire::gain_bytes; ++i) target[i] = byte(bits >> (8u * i));
 }
@@ -563,7 +563,7 @@ static __global__ void write_raw_real(const unsigned* selected, const float* rea
   const auto block = blockIdx.x;
   if (!selected[block]) return;
   const auto* source = real + std::size_t(block) * kIn;
-  auto* target = reinterpret_cast<float*>(packets + std::size_t(block) * pair::kStride);
+  auto* target = reinterpret_cast<float*>(packets + std::size_t(block) * real_pfpl::kStride);
   for (unsigned i = threadIdx.x; i < kIn; i += threads) target[i] = source[i];
 }
 
@@ -571,7 +571,7 @@ template<class State>
 std::uint64_t quote_stock(State& p, const float2* source, unsigned blocks, float bound) {
   ++p.real_stats.stock_quotes;
   const auto chunks = blocks * pinned::kChunksPerBlock;
-  hipLaunchKernelGGL(native_pair_rate::quote_chunks, dim3(chunks), dim3(TPB), 0, p.queue,
+  hipLaunchKernelGGL(native_bit_rate::quote_chunks, dim3(chunks), dim3(TPB), 0, p.queue,
                      reinterpret_cast<const float*>(source), nullptr, bound, p.quotes.data);
   pinned::check(hipGetLastError());
   p.get(p.host_quotes.data(), p.quotes.data, chunks);
@@ -601,7 +601,7 @@ constexpr unsigned kPilotValuesPerBlock = stock_moment_stride(true, true);
 // Only its moment sums are needed. Do not replace the Real candidate's moments.
 template<bool ReturnBytes>
 static __global__ void measure_exact_real_stock(const float2* source,
-    const native_pair_rate::Chunk* quoted, float half, double* output, bool collect_refit) {
+    const native_bit_rate::Chunk* quoted, float half, double* output, bool collect_refit) {
   const unsigned lane=threadIdx.x;
   const unsigned block=blockIdx.x;
   const auto* chunks=quoted+std::size_t(block)*pinned::kChunksPerBlock;
@@ -708,7 +708,7 @@ struct RealPreview { Initial total; double lattice, lattice_cross; std::uint64_t
 // Choose a single pitch from the expected E/Q offer and restrict the
 // theoretical cell noise to the existing abstract Real grid. The actual
 // reconstructed packet still has to pass both quality checks.
-inline bool real_dither_plan(double n,double count,NativePairCodec::Offer offer,
+inline bool real_dither_plan(double n,double count,NativeStructureCodec::Offer offer,
                              float old_bound,float& bound,float& gain) {
   if (!(n>0. && count>0. && offer.direction>0. && offer.direction<1. &&
         offer.norm_lo>0. && offer.norm_hi>offer.norm_lo)) return false;
@@ -769,8 +769,8 @@ struct UniformRealProofReceipt {
   void preview(unsigned i,const RealPreviewRecord& row) const {
     if (!ordinal) return;
     const auto& m=row.moments;
-    const auto wire_kind=row.size.kind==pair::native_block ? "coded" :
-        row.size.kind==pair::raw_block ? "raw" : "zero";
+    const auto wire_kind=row.size.kind==real_pfpl::native_block ? "coded" :
+        row.size.kind==real_pfpl::raw_block ? "raw" : "zero";
     std::fprintf(stderr,"PROOF_REAL_PREVIEW stage=%zu trial=%u real=%llu block=%llu first=%llu "
         "kind=%s raw_mask=%u n=%.17g q=%.17g e=%.17g mr=%.17g mi=%.17g\n",
         stage,trial,static_cast<unsigned long long>(ordinal),static_cast<unsigned long long>(ids[i]),
@@ -812,7 +812,7 @@ inline unsigned real_dither_key() {
 // real error's overlap with the movable part. The modeled E(t)-D Q(t)
 // is a convex quadratic. Intersect its roots with the norm corridor and
 // favor preserving the input norm within that joint interval.
-inline bool joint_bound(const RealPreview& preview, NativePairCodec::Offer offer, float bound, float& revised) {
+inline bool joint_bound(const RealPreview& preview, NativeStructureCodec::Offer offer, float bound, float& revised) {
   const long double n = preview.total.n, q = preview.total.m.q, e = preview.total.m.e;
   const long double l = preview.lattice, cross = preview.lattice_cross, d = offer.direction;
   if (!(n > 0.L && q >= l && l > 0.L && e >= 0.L && d > 0.L && d < 1.L &&
@@ -873,7 +873,7 @@ std::uint64_t budget_quote_exact_real(State& p,const float2* source,unsigned blo
       ++stats.stock_quotes;
       ++stats.budget_stock_fast_quotes;
       const auto chunks=blocks*pinned::kChunksPerBlock;
-      hipLaunchKernelGGL(native_pair_rate::quote_chunks,dim3(chunks),dim3(TPB),0,p.queue,
+      hipLaunchKernelGGL(native_bit_rate::quote_chunks,dim3(chunks),dim3(TPB),0,p.queue,
                          reinterpret_cast<const float*>(source),nullptr,trial,p.quotes.data);
       pinned::check(hipGetLastError());
       hipLaunchKernelGGL((measure_exact_real_stock<true>),dim3(blocks),dim3(threads),0,p.queue,
@@ -955,7 +955,7 @@ std::uint64_t budget_quote_exact_real(State& p,const float2* source,unsigned blo
 
 // Propose the closest adjustment into the interior of the norm corridor, and
 // test the additive certificate before scheduling a device measurement.
-inline float propose_gain(Initial m, NativePairCodec::Offer offer) {
+inline float propose_gain(Initial m, NativeStructureCodec::Offer offer) {
   if (!(m.n > 0. && m.m.q > 0. && offer.norm_lo > 0. && offer.norm_hi >= offer.norm_lo)) return 1.f;
   const double ratio = m.m.q / m.n;
   if (!std::isfinite(ratio) || (ratio >= offer.norm_lo && ratio <= offer.norm_hi)) return 1.f;
@@ -978,7 +978,7 @@ inline float propose_gain(Initial m, NativePairCodec::Offer offer) {
 
 template<class State>
 bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
-            bool incumbent, bool prefer_real,const BlockId* ids) {
+            const BlockId* ids) {
   UniformRealProofReceipt real_proof;
   auto& stats = p.real_stats;
   ++stats.windows;
@@ -1060,17 +1060,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     return stock_bytes;
   };
 
-  std::uint64_t incumbent_bytes = invalid_stock_quote;
-  // A qualifying exact-real packet preserves the source subspace.
-  // It can displace a leaky Pair, but must still beat the stock quote.
-  if (incumbent && !prefer_real) {
-    incumbent_bytes = 0;
-    for (unsigned i = 0; i < blocks; ++i) {
-      const auto& meta = p.results[i].meta;
-      incumbent_bytes += pinned::kEnvelopeBytes + meta.payload_len +
-          (std::holds_alternative<compression::InterleavedParams>(meta.params) ? pinned::kParameterBytes : 0);
-    }
-  }
 
   auto* real = reinterpret_cast<float*>(p.reps.data);
   const auto scalars = std::size_t(blocks) * kIn;
@@ -1101,7 +1090,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   }
   const auto pack = [&] {
     ++stats.packs;
-    pair::pack_labels(real, p.labels.data, blocks, bound, p.scratch.data, p.chunks.data,
+    real_pfpl::pack_labels(real, p.labels.data, blocks, bound, p.scratch.data, p.chunks.data,
                       p.sizes.data, p.nested.data, p.queue,shifted ? rice_masks : nullptr,p.real_rice_plans.data);
     if (shifted) {
       hipLaunchKernelGGL(mark_real_dither,dim3(blocks),dim3(1),0,p.queue,p.sizes.data,p.nested.data,rice_masks,grid);
@@ -1112,14 +1101,14 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   bool layout_pending=false;
   const auto preview_labels = [&] {
     ++stats.previews;
-    const auto chunks = blocks * pair::kChunksPerBlock;
+    const auto chunks = blocks * real_pfpl::kChunksPerBlock;
     if (shifted) {
       hipLaunchKernelGGL(gather_real_dither,dim3(chunks),dim3(TPB),0,p.queue,
                          source,real,p.labels.data,bound,p.quotes.data,grid,rice_masks!=nullptr,p.real_rice_plans.data);
     } else {
       hipLaunchKernelGGL(gather_labels, dim3(chunks), dim3(TPB), 0, p.queue,
                          source, real, p.labels.data, bound);
-      hipLaunchKernelGGL(native_pair_rate::quote_chunks, dim3(chunks), dim3(TPB), 0, p.queue,
+      hipLaunchKernelGGL(native_bit_rate::quote_chunks, dim3(chunks), dim3(TPB), 0, p.queue,
                          real, p.labels.data, bound, p.quotes.data);
     }
     if (readback) layout_pending=true;
@@ -1150,7 +1139,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       if (collect_lattice) value.lattice+=row.lattice;
       if (collect_cross) value.lattice_cross+=row.cross;
       value.bytes+=pinned::kEnvelopeBytes+row.size.stored+
-          (row.size.kind!=pair::zero_block ? pinned::kParameterBytes : 0u);
+          (row.size.kind!=real_pfpl::zero_block ? pinned::kParameterBytes : 0u);
     }
     return value;
   };
@@ -1179,9 +1168,9 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
         p.host_sizes[i]=row.size;
         real_proof.preview(i,row);
         value.total=add(value.total,row.moments);
-        value.bytes+=pinned::kEnvelopeBytes+row.size.stored+(row.size.kind!=pair::zero_block ?
-            pinned::kParameterBytes+unsigned(row.size.kind==pair::native_block && dither_gain!=1.f)*wire::gain_bytes : 0u);
-        value.lattice+=row.lattice!=0. || row.size.kind==pair::raw_block;
+        value.bytes+=pinned::kEnvelopeBytes+row.size.stored+(row.size.kind!=real_pfpl::zero_block ?
+            pinned::kParameterBytes+unsigned(row.size.kind==real_pfpl::native_block && dither_gain!=1.f)*wire::gain_bytes : 0u);
+        value.lattice+=row.lattice!=0. || row.size.kind==real_pfpl::raw_block;
         rice_saved+=std::uint64_t(row.cross);
         rice_chunks+=row.rice_chunks&0xffffu;
         unmixed_blocks+=unsigned((row.rice_chunks&dense_real_dither_mask)!=0u);
@@ -1226,7 +1215,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       if (joint_run) {
         auto* device=readback->joint->device.data;
         hipLaunchKernelGGL(plan_real_joint,dim3(1),dim3(1),0,p.queue,
-                           device,blocks,p.offer,bound,incumbent_bytes,stock_bytes);
+                           device,blocks,p.offer,bound,stock_bytes);
         const dim3 work(preview_split_parts,blocks);
         hipLaunchKernelGGL((split_real_measure<false,false,true>),work,dim3(preview_split_lanes),0,p.queue,
                            real,p.labels.data,p.chunks.data,p.sizes.data,bound,1.f,false,
@@ -1281,7 +1270,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       if (collect_cross) value.lattice_cross += p.host_pilot[blocks + i];
       const auto& size = p.host_sizes[i];
       value.bytes += pinned::kEnvelopeBytes + size.stored +
-          (size.kind != pair::zero_block ? pinned::kParameterBytes : 0);
+          (size.kind != real_pfpl::zero_block ? pinned::kParameterBytes : 0);
     }
     return value;
   };
@@ -1317,7 +1306,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   if (direct && feasible(candidate.total)) {
     ++stats.direct_first_pass;
   } else if (direct) {
-    if (joint && candidate.bytes < incumbent_bytes && (!stock_bytes || candidate.bytes < stock_bytes)) {
+    if (joint && (!stock_bytes || candidate.bytes < stock_bytes)) {
       ++stats.joint_attempts;
       float revised = 0.f;
       if (joint_bound(candidate, p.offer, bound, revised)) {
@@ -1406,7 +1395,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     if (measured_bound != bound || measured_gain != 1.f) candidate = read_preview(false);
     const auto worthwhile = [&](std::uint64_t bytes) {
       if (prekey_real) return true;
-      if (bytes>=incumbent_bytes) return false;
       const auto competitor=comparable_stock();
       return competitor!=invalid_stock_quote && bytes<competitor;
     };
@@ -1449,7 +1437,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     if (direction_bad && norm_bad) ++stats.direction_and_norm;
     return reject(stats.quality_fallback);
   }
-  if (!prekey_real && stored_bytes >= incumbent_bytes) { stats.dither_rate_lost+=shifted; return reject(stats.rate_fallback); }
   // The same-grid estimate is no longer needed when the caller will
   // compare the resulting Real packet with the live budget packet.
   // Preserve any comparison already used during a local Real repair.
@@ -1458,8 +1445,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       ? std::uint64_t(blocks)*(pinned::kEnvelopeBytes+pinned::kBlockBytes)
       : comparable_stock();
   if (stock==invalid_stock_quote) { stats.dither_rate_lost+=shifted; return reject(stats.rate_fallback); }
-  const auto baseline_bytes = std::min(stock, incumbent_bytes);
-  if (!prekey_real && stored_bytes >= baseline_bytes) { stats.dither_rate_lost+=shifted; return reject(stats.rate_fallback); }
+  if (!prekey_real && stored_bytes >= stock) { stats.dither_rate_lost+=shifted; return reject(stats.rate_fallback); }
 
   bool priced_before_pack=false;
   // The preview gives a per-block byte count using the exact Real format.
@@ -1468,9 +1454,9 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     std::uint64_t preview_bytes=0;
     for (unsigned i=0;i<blocks;++i) {
       const auto& size=p.host_sizes[i];
-      const bool nonzero=size.kind!=pair::zero_block;
+      const bool nonzero=size.kind!=real_pfpl::zero_block;
       preview_bytes+=pinned::kEnvelopeBytes+size.stored+
-          (nonzero ? pinned::kParameterBytes+(packet_gain!=1.f && (!shifted || size.kind==pair::native_block)
+          (nonzero ? pinned::kParameterBytes+(packet_gain!=1.f && (!shifted || size.kind==real_pfpl::native_block)
             ? wire::gain_bytes : 0u) : 0u);
     }
     if (preview_bytes==stored_bytes) {
@@ -1541,12 +1527,11 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   }
   if (local_grid_selected) install_local_grid(p, repaired);
   const auto duration = elapsed();
-  const auto prior_ms = incumbent ? p.results[0].stats.compress_ms : 0.;
   std::uint64_t actual_bytes=0;
   for (unsigned i = 0; i < blocks; ++i) {
     auto size = p.host_sizes[i];
     if (raw_count && raw_blocks[i]) {
-      size = {wire::raw_bytes, pair::raw_block};
+      size = {wire::raw_bytes, real_pfpl::raw_block};
       auto& local = p.host_totals[i];
       local.m = {local.n, local.n, 0., 0.};
     }
@@ -1554,16 +1539,16 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     out = {};
     out.meta.layout = compression::PayloadLayout::kAoS;
     out.meta.amplitude_count = kIn;
-    if (size.kind == pair::zero_block) {
+    if (size.kind == real_pfpl::zero_block) {
       out.meta.codec = compression::kCodecZero;
       out.meta.params = compression::ZeroParams{};
     } else {
       const auto* local = local_grid_selected ? repaired.find(i) : nullptr;
-      const bool scaled = (local ? local->gain : packet_gain) != 1.f && (!shifted || size.kind==pair::native_block);
+      const bool scaled = (local ? local->gain : packet_gain) != 1.f && (!shifted || size.kind==real_pfpl::native_block);
       out.meta.codec = scaled ? compression::kCodecRealScaled : compression::kCodecReal;
       out.meta.payload_len = size.stored + (scaled ? wire::gain_bytes : 0u);
       out.meta.params = compression::InterleavedParams{double(local ? local->bound : bound)};
-      out.device_payload = p.nested.data + std::size_t(i) * pair::kStride;
+      out.device_payload = p.nested.data + std::size_t(i) * real_pfpl::kStride;
       out.stats.native_compress_calls = 1;
       out.stats.native_streams = 1;
     }
@@ -1571,7 +1556,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       actual_bytes+=communication::envelope_header_size(out.meta)+out.meta.payload_len;
     out.quality = quality(p.host_totals[i]);
     out.stats.prepared_quality = true;
-    out.stats.compress_ms = i ? 0. : prior_ms + duration;
+    out.stats.compress_ms = i ? 0. : duration;
   }
   if (priced_before_pack && actual_bytes!=stored_bytes)
     throw std::logic_error("compqsim: prepack Real preview disagrees with committed bytes");
@@ -1593,9 +1578,8 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   } else if (budget_stock) p.live_real_reference=stock;
   stats.direct_kept += direct;
   stats.joint_kept += joint_corrected;
-  stats.replaced_pair += incumbent;
   stats.stored += stored_bytes;
-  if (!prekey_real && !deferred_stock) stats.saved += baseline_bytes - stored_bytes;
+  if (!prekey_real && !deferred_stock) stats.saved += stock - stored_bytes;
   stats.ms += duration;
   return true;
 }
@@ -1623,13 +1607,13 @@ void decode(State& p, const NativeDecodeItem* items, unsigned count) {
     if (active) std::fprintf(stderr,"PROOF_REAL_FUSED_RELOAD active=1\n");
     return active;
   }();
-  if (fuse_reload) pair::decode_real_aos(p.reload.data,count,p.failures.data,queue);
+  if (fuse_reload) real_pfpl::decode_real_aos(p.reload.data,count,p.failures.data,queue);
   else {
     auto* real=reinterpret_cast<float*>(p.reps.data);
     hipLaunchKernelGGL(prepare_reload,dim3((count+threads-1)/threads),dim3(threads),0,queue,
                        p.reload.data,count,real,p.decode_items.data);
     pinned::check(hipGetLastError());
-    pair::decode(p.decode_items.data,count,p.failures.data,queue);
+    real_pfpl::decode(p.decode_items.data,count,p.failures.data,queue);
     hipLaunchKernelGGL(scatter,dim3(count),dim3(threads),0,queue,p.reload.data,real,p.failures.data);
     pinned::check(hipGetLastError());
   }
@@ -1697,7 +1681,7 @@ inline void report(Stats& stats) {
   if (stats.near_real_stock_quotes)
     std::fprintf(stderr,"REAL_NEAR_BUDGET_STOCK quotes=%u kept=%u\n",
                  stats.near_real_stock_quotes,stats.near_real_stock_won);
-  std::fprintf(stderr, "REAL_ENCODE windows=%u eligible=%u exact_real=%u kept=%u replaced_pair=%u "
+  std::fprintf(stderr, "REAL_ENCODE windows=%u eligible=%u exact_real=%u kept=%u "
       "quality_fallback=%u rate_fallback=%u direction_only=%u norm_only=%u direction_and_norm=%u "
       "previews=%u packs=%u stock_quotes=%u stock_cached=%u "
       "direct_windows=%u direct_no_budget=%u direct_range=%u direct_first_pass=%u "
@@ -1707,7 +1691,7 @@ inline void report(Stats& stats) {
       "stored=%llu saved=%llu ms=%.6f gain_measured=%u gain_pass=%u gain_kept=%u "
       "local_tried=%u local_pass=%u local_kept=%u local_raw_blocks=%u "
       "validation_decodes=0\n",
-      stats.windows, stats.eligible, stats.exact_real, stats.kept, stats.replaced_pair,
+      stats.windows, stats.eligible, stats.exact_real, stats.kept,
       stats.quality_fallback, stats.rate_fallback, stats.direction_only, stats.norm_only,
       stats.direction_and_norm, stats.previews, stats.packs, stats.stock_quotes, stats.stock_cached,
       stats.direct_windows, stats.direct_no_budget, stats.direct_range, stats.direct_first_pass,

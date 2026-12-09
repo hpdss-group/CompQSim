@@ -78,7 +78,7 @@ class PlanarCodec {
   // Immutable views consumed in rank order; persist each borrowed result.
   // after_submit is a synchronous host callback, never retained or run on a worker.
   std::size_t prepare_budget_encode_batch(const std::vector<ConstComplexView>&,
-                                          void (*after_submit)(void*), void* user, bool prefer_safe=false);
+                                          void (*after_submit)(void*), void* user);
   std::size_t prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound,
                                   void (*after_submit)(void*) = nullptr, void* user = nullptr);
   std::size_t inspect_budget_packet_bytes(const std::vector<ConstComplexView>&,

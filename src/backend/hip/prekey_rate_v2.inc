@@ -3,7 +3,7 @@
 namespace real_codec {
 inline double minimum_grid(double source_norm);
 inline bool label_range(double source_norm,float bound);
-inline bool real_dither_plan(double n,double count,NativePairCodec::Offer offer,
+inline bool real_dither_plan(double n,double count,NativeStructureCodec::Offer offer,
                              float old_bound,float& bound,float& gain);
 }
 
@@ -46,19 +46,19 @@ SharedRoutePitch shared_route_pitch(hippfpl::detail::RealRouteOffer offer,unsign
   return plan;
 }
 
-__device__ unsigned shared_label_rate(const unsigned* labels,native_pair_rate::Chunk* bit_rows,
-                                      unsigned* bit_scratch,pair::RicePlan* rice,unsigned* rice_extent) {
-  native_pair_rate::quote_label_bytes(labels,bit_rows,bit_scratch);
+__device__ unsigned shared_label_rate(const unsigned* labels,native_bit_rate::Chunk* bit_rows,
+                                      unsigned* bit_scratch,real_pfpl::RicePlan* rice,unsigned* rice_extent) {
+  native_bit_rate::quote_label_bytes(labels,bit_rows,bit_scratch);
   __syncthreads();
   const auto bits=bit_rows[blockIdx.x].bytes;
-  return bits>pair::batch_rice_min && bits<CS ? min(bits,pair::rice_chunk_quote(labels,rice,rice_extent)) : bits;
+  return bits>real_pfpl::batch_rice_min && bits<CS ? min(bits,real_pfpl::rice_chunk_quote(labels,rice,rice_extent)) : bits;
 }
 
 __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source,unsigned blocks,
-    SharedRoutePitch pitch,const pattern::ScreenEnergy* input,native_pair_rate::Chunk* bit_rows,
+    SharedRoutePitch pitch,const pattern::ScreenEnergy* input,native_bit_rate::Chunk* bit_rows,
     hippfpl::detail::RealRouteChunk* output) {
   using namespace hippfpl::detail;
-  constexpr unsigned count=pair::kChunkScalars;
+  constexpr unsigned count=real_pfpl::kChunkScalars;
   const auto ix=blockIdx.x,block=ix/real_route_records,record=ix%real_route_records;
   const auto sample=record/3u,kind=record%3u;
   const bool stock=kind!=0u;
@@ -76,8 +76,8 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
   DGrid probe{sample ? 1306047253u : 815729377u,
               sample ? 413185561u : 795842697u,true,!stock || !dense,
               stock && dense ? dgrid_odd_zero : 0u};
-  __shared__ unsigned words[count],bit_scratch[native_pair_rate::kQuoteScratchWords];
-  __shared__ pair::RicePlan rice[pair::batch_rice_groups];
+  __shared__ unsigned words[count],bit_scratch[native_bit_rate::kQuoteScratchWords];
+  __shared__ real_pfpl::RicePlan rice[real_pfpl::batch_rice_groups];
   __shared__ unsigned rice_extent;
   for (unsigned i=threadIdx.x;i<count;i+=TPB) {
     const auto coord=stock ? 2u*first+(kind-1u)*count+i : first+i;
@@ -106,12 +106,12 @@ RealBudgetRoute choose_shared_rate_v2(const pattern::ScreenEnergy* input,
     const hippfpl::detail::RealRouteChunk* quotes,unsigned blocks,SharedRateV2Stats& stats) {
   constexpr auto records=hippfpl::detail::real_route_records;
   constexpr auto samples=hippfpl::detail::real_route_samples;
-  constexpr auto scale=pair::kChunksPerBlock/samples;
+  constexpr auto scale=real_pfpl::kChunksPerBlock/samples;
   std::uint64_t real=0,stock=0;
   ++stats.windows;
   for (unsigned i=0;i<blocks;++i) {
     if (!input[i].live) continue;
-    unsigned real_bytes=pair::kNativeHeaderBytes+sizeof(float);
+    unsigned real_bytes=real_pfpl::kNativeHeaderBytes+sizeof(float);
     unsigned stock_bytes=pinned::kNativeHeaderBytes;
     for (unsigned j=0;j<samples;++j) {
       const auto* row=quotes+i*records+3u*j;
@@ -122,7 +122,7 @@ RealBudgetRoute choose_shared_rate_v2(const pattern::ScreenEnergy* input,
       real_bytes+=scale*row[0].bytes;
       stock_bytes+=scale*(row[1].bytes+row[2].bytes);
     }
-    real+=std::min(real_bytes,pair::kBlockBytes);
+    real+=std::min(real_bytes,real_pfpl::kBlockBytes);
     stock+=std::min(stock_bytes,pinned::kBlockBytes);
   }
   stats.real_bytes+=real;

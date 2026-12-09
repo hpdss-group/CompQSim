@@ -65,52 +65,5 @@ COMPQSIM_PACKET_HD inline bool native_packet_valid(const unsigned char* packet, 
   }
   return total == stored && (!has_rice_chunk || rice_packet);
 }
-inline constexpr std::uint64_t kPairMagic = 0x3152494150435143ULL;
-inline constexpr unsigned kPairVersion = 1;
-inline constexpr unsigned kPairPeriodicVersion = 2;
-inline constexpr unsigned kPairOriginalComplex = 65536;
-inline constexpr unsigned kPairSpinors = 512;
-inline constexpr unsigned kPairMaxStoredPeriod = kPairSpinors / 2;
-inline constexpr std::size_t kPairHeaderBytes = 24;
-inline constexpr std::size_t kPairRepresentativeOffset = kPairHeaderBytes + 4 * kPairSpinors;
-inline constexpr std::size_t kPairOriginalBytes = 8 * kPairOriginalComplex;
-inline constexpr std::size_t kPairRepresentativeBytes = kPairOriginalBytes / 2;
-// Native PFPL has a 16-byte header, then one uint16 length and at least
-// one payload byte per 16 KiB raw chunk.
-inline constexpr std::size_t kPairMinPacketBytes = kPairHeaderBytes + 4 +
-    16 + 3 * (kPairRepresentativeBytes / 16384);
-
-COMPQSIM_PACKET_HD inline std::size_t pair_representative_offset(unsigned period) {
-  return kPairHeaderBytes + 4 * period;
-}
-
-// The v1 reserved word must remain zero. V2 stores only the first exact
-// power-of-two period. 512 descriptors remain a v1 packet.
-COMPQSIM_PACKET_HD inline unsigned pair_descriptor_period(const unsigned char* packet, std::size_t stored) {
-  if (!packet || stored < kPairHeaderBytes) return 0;
-  const auto version = native_packet_le(packet + 14, 2);
-  const auto period = native_packet_le(packet + 20, 4);
-  if (version == kPairVersion) return period == 0 ? kPairSpinors : 0;
-  if (version != kPairPeriodicVersion || !period || period > kPairMaxStoredPeriod ||
-      (period & (period - 1)) != 0) return 0;
-  return static_cast<unsigned>(period);
-}
-
-COMPQSIM_PACKET_HD inline bool pair_packet_valid(const unsigned char* packet, std::size_t stored,
-                                                 std::uint32_t expected_representative_bound_bits) {
-  if (!packet || stored < kPairMinPacketBytes || stored >= kPairOriginalBytes ||
-      expected_representative_bound_bits == 0 || expected_representative_bound_bits >= 0x7f800000u ||
-      native_packet_le(packet, 8) != kPairMagic ||
-      native_packet_le(packet + 8, 4) != kPairOriginalComplex ||
-      native_packet_le(packet + 12, 2) >= 16)
-    return false;
-  const auto period = pair_descriptor_period(packet, stored);
-  const auto offset = pair_representative_offset(period);
-  const auto representative_size = native_packet_le(packet + 16, 4);
-  return period && stored >= offset && representative_size == stored - offset &&
-      native_packet_valid(packet + offset, representative_size,
-                          kPairRepresentativeBytes, false, expected_representative_bound_bits);
-}
-
 }  // namespace compqsim::compression
 #undef COMPQSIM_PACKET_HD

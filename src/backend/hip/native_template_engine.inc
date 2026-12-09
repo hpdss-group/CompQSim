@@ -136,11 +136,6 @@ Initial pattern_initial(pattern::Moments m) {
 }
 
 
-bool pair_window_reject_enabled() {
-  static const bool active=enabled("COMPQSIM_PFPL_BUDGET_PAIR_REJECT");
-  return active;
-}
-
 enum class RealBudgetRoute { kCompare, kReal, kStock };
 
 unsigned real_budget_route_v2_mode() {
@@ -174,7 +169,7 @@ unsigned real_budget_route_v3_mode() {
 }
 
 bool shared_prekey_route_enabled() {
-  return enabled("COMPQSIM_PROOF_SHARED_QUANT") && enabled("COMPQSIM_ABLATE_PAIR_DIRECTION");
+  return enabled("COMPQSIM_PROOF_SHARED_QUANT");
 }
 
 unsigned real_budget_route_mode() {
@@ -209,7 +204,7 @@ RealBudgetRoute choose_real_budget_route(const hippfpl::detail::RealRouteInput* 
   const auto undecided=prekey ? RealBudgetRoute::kStock : RealBudgetRoute::kCompare;
   constexpr auto samples=hippfpl::detail::real_route_samples;
   constexpr auto records=hippfpl::detail::real_route_records;
-  constexpr auto scale=pair::kChunksPerBlock/samples;
+  constexpr auto scale=real_pfpl::kChunksPerBlock/samples;
   double estimate=0., variation=0.;
   const hippfpl::detail::RealRouteChunk* first=nullptr;
   unsigned active=0;
@@ -227,7 +222,7 @@ RealBudgetRoute choose_real_budget_route(const hippfpl::detail::RealRouteInput* 
     }
     const auto delta=diff[1]-diff[0];
     variation+=delta*delta;
-    estimate+=pinned::kNativeHeaderBytes-pair::kNativeHeaderBytes;
+    estimate+=pinned::kNativeHeaderBytes-real_pfpl::kNativeHeaderBytes;
     active+=input[i].live;
   }
   // Reserve one stored bit per active scalar for grid and format change,
@@ -269,7 +264,7 @@ struct TemplateEngine {
         decisions(count), quote(count*pinned::kChunksPerBlock), reload_items(count), packets(count*pattern_stride),
         faults(1), h_simple(count), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count), h_used(count),
         h_quote(count*pinned::kChunksPerBlock), h_reload(count),
-        h_screen_energy(pair_window_reject_enabled() || real_budget_route_mode() ? count : 0u),
+        h_screen_energy(real_budget_route_mode() ? count : 0u),
         route_quote(real_budget_route_mode() ? count*hippfpl::detail::real_route_records : 0u),
         h_route_quote(real_budget_route_mode() ? count*hippfpl::detail::real_route_records : 0u) {}
 
@@ -282,7 +277,7 @@ struct TemplateEngine {
   pinned::Device<pattern::Recipe> recipes;
   pinned::Device<unsigned> needed;
   pinned::Device<pattern::Selection> decisions;
-  pinned::Device<native_pair_rate::Chunk> quote;
+  pinned::Device<native_bit_rate::Chunk> quote;
   pinned::Device<pattern::ReloadItem> reload_items;
   pinned::Device<byte> packets;
   pinned::Device<unsigned> faults;
@@ -292,7 +287,7 @@ struct TemplateEngine {
   std::vector<unsigned> h_needed;
   std::vector<pattern::Selection> h_decisions;
   std::vector<pattern::Moments> h_used;
-  std::vector<native_pair_rate::Chunk> h_quote;
+  std::vector<native_bit_rate::Chunk> h_quote;
   std::vector<pattern::ReloadItem> h_reload;
   std::vector<pattern::ScreenEnergy> h_screen_energy;
   pinned::Device<hippfpl::detail::RealRouteChunk> route_quote;
@@ -323,7 +318,7 @@ struct TemplateEngine {
 
   static std::uint64_t device_bytes(std::size_t count) {
     return count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) + sizeof(unsigned) +
-        sizeof(pattern::Selection) + pinned::kChunksPerBlock*sizeof(native_pair_rate::Chunk) +
+        sizeof(pattern::Selection) + pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) +
         sizeof(pattern::ReloadItem) + pattern_stride + (real_budget_route_mode() ?
         hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u)) + sizeof(unsigned);
   }
@@ -331,8 +326,8 @@ struct TemplateEngine {
   static std::uint64_t host_bytes(std::size_t count) {
     return sizeof(TemplateEngine) + count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) +
         sizeof(unsigned) + sizeof(pattern::Selection) + sizeof(pattern::Moments) +
-        pinned::kChunksPerBlock*sizeof(native_pair_rate::Chunk) + sizeof(pattern::ReloadItem) +
-        (pair_window_reject_enabled() || real_budget_route_mode() ? sizeof(pattern::ScreenEnergy) : 0u) +
+        pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) + sizeof(pattern::ReloadItem) +
+        (real_budget_route_mode() ? sizeof(pattern::ScreenEnergy) : 0u) +
         (real_budget_route_mode() ? hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u));
   }
 
@@ -361,7 +356,7 @@ struct TemplateEngine {
   bool launch_preview_real_route(const float2* source,unsigned blocks) {
     if (pending_real_route.source!=source || pending_real_route.blocks!=blocks) return false;
     // Only rejected templates can leave a pending route. Their input
-    // scan still occupies simple and neither Pair nor Real writes it.
+    // scan still occupies simple and the Real encoder does not write it.
     const auto* totals=reinterpret_cast<const pattern::ScreenEnergy*>(simple.data);
     launch_real_route(source,blocks,pending_real_route.offer,totals);
     pending_real_route={};
@@ -378,9 +373,9 @@ struct TemplateEngine {
            (stage < logical.size() && !logical[stage].terms.empty());
   }
 
-  bool encode(const float2* source, unsigned blocks, NativePairCodec::Offer offer, double bound,
+  bool encode(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer, double bound,
               std::vector<PlanarEncodeResult>& results, const BlockId* ids,
-              NativePairCodec::BudgetStockQuote budget_quote, void* quote_user) {
+              NativeStructureCodec::BudgetStockQuote budget_quote, void* quote_user) {
     ++attempted;
     screened_n=screened_imag=0.;
     screened_active=0;
@@ -583,7 +578,7 @@ struct TemplateEngine {
       float native_bound = 0.f;
       if (!normalize_bound(bound,native_bound)) { ++rate_rejected; return false; }
       const auto chunks = blocks * pinned::kChunksPerBlock;
-      hipLaunchKernelGGL(native_pair_rate::quote_chunks,dim3(chunks),dim3(TPB),0,queue,
+      hipLaunchKernelGGL(native_bit_rate::quote_chunks,dim3(chunks),dim3(TPB),0,queue,
                          reinterpret_cast<const float*>(source),nullptr,native_bound,quote.data);
       pinned::check(hipGetLastError());
       get(h_quote.data(),quote.data,chunks);

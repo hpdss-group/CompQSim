@@ -30,7 +30,6 @@ inline constexpr const char* kCodecPFPLXor = "pfpl_xor";
 inline constexpr const char* kCodecPcodec = "pcodec";
 inline constexpr const char* kCodecZero = "zero";
 inline constexpr const char* kCodecOrbitAlias = "orbit_alias";
-inline constexpr const char* kCodecPair = "pair_direction";
 inline constexpr const char* kCodecTemplate = "index_template";
 inline constexpr const char* kCodecReal = "real_projection";
 inline constexpr const char* kCodecRealScaled = "real_projection_scaled";

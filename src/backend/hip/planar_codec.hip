@@ -1602,7 +1602,7 @@ struct RateEncodeOptions {
 
 
   std::size_t live_quote_screen_limit=0;
-  bool prefer_live_quote_safe=false, live_quote_screen_skipped=false;
+  bool live_quote_screen_skipped=false;
   unsigned early_live_quote_mode=0;
   bool early_live_quote_candidate=false;
   struct RateNomination {
@@ -1730,9 +1730,7 @@ struct RateEncodeOptions {
     };
     const auto screen_live_quote = [&](RateNomination plan) {
       if (!live_quote_screen_limit || !(plan.half>0.f)) return plan;
-      const bool safe=prefer_live_quote_safe && plan.safe>0.f && plan.safe<plan.half;
-      const auto half=safe ? plan.safe : plan.half;
-      if (half!=last_rate_half) read(half);
+      if (plan.half!=last_rate_half) read(plan.half);
       plan.screened=lower_live_quote_bytes()>live_quote_screen_limit;
       return plan;
     };
@@ -1967,7 +1965,7 @@ struct RateEncodeOptions {
 
   struct BudgetCounters {
     std::size_t windows = 0, nearest = 0, safe = 0, exact = 0, tries = 0;
-    std::size_t rejected = 0, consumed = 0, preserved = 0;
+    std::size_t rejected = 0, consumed = 0;
     double nomination_ms = 0.;
     std::size_t early_handoffs = 0, redundant_handoffs = 0;
     std::size_t shifted_moments = 0;
@@ -2069,7 +2067,7 @@ struct RateEncodeOptions {
   std::size_t budget_density_reused = 0;
 
   std::size_t prepare_budget_batch(const std::vector<ConstComplexView>& inputs,
-                                   void (*after_submit)(void*), void* user, bool prefer_safe) {
+                                   void (*after_submit)(void*), void* user) {
     if (inputs.empty()) return 0;
     if (current_prepared || next_prepared != prepared_count)
       throw std::logic_error("compqsim: unfinished budget-only window");
@@ -2110,7 +2108,6 @@ struct RateEncodeOptions {
           abs_free_offer[1] > 0. && abs_free_offer[1] <= 1. &&
           abs_free_offer[2] >= 1. && std::isfinite(abs_free_offer[2])))
       return exact();
-    prefer_live_quote_safe=prefer_safe;
     unified_legacy_safe=0.f;
     const auto started = Clock::now();
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
@@ -2183,10 +2180,6 @@ struct RateEncodeOptions {
           attempt(unified_legacy_safe, budget_counters.safe)) return planes;
       return exact();
     };
-    if (prefer_safe && plan.safe > 0.f && plan.safe < plan.half) {
-      if (attempt(plan.safe, budget_counters.preserved)) return planes;
-      return certified_fallback();
-    }
     if (attempt(plan.half, budget_counters.nearest))
       return planes;
     if (plan.safe > 0.f && plan.safe < plan.half) {
@@ -2429,8 +2422,6 @@ void PlanarCodec::report_block_abs_trial() noexcept {
         budget.shadow_selected-budget.shadow_observed,budget.shadow_chunks,budget.shadow_chunks*4096,
         shadow_upper(budget.shadow_stage_raw2));
   }
-  if (budget.preserved)
-    std::fprintf(stderr, "PFPL_BUDGET_PAIR_PRESERVE windows=%zu\n", budget.preserved);
   if (budget.early_handoffs)
     std::fprintf(stderr, "PFPL_BUDGET_PIPELINE early_handoffs=%zu redundant_handoffs=%zu\n",
                  budget.early_handoffs, budget.redundant_handoffs);
@@ -2597,12 +2588,12 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
 std::size_t PlanarCodec::prepare_budget_encode_batch(
-    const std::vector<ConstComplexView>& inputs, void (*after_submit)(void*), void* user, bool prefer_safe) {
+    const std::vector<ConstComplexView>& inputs, void (*after_submit)(void*), void* user) {
   impl_->require_device();
 #if COMPQSIM_HIPPFPL
-  return impl_->prepare_budget_batch(inputs, after_submit, user, prefer_safe);
+  return impl_->prepare_budget_batch(inputs, after_submit, user);
 #else
-  (void)inputs; (void)after_submit; (void)user; (void)prefer_safe;
+  (void)inputs; (void)after_submit; (void)user;
   throw std::logic_error("compqsim: native compression support is disabled");
 #endif
 }

@@ -121,14 +121,14 @@ class ExecutionContext {
       throw std::logic_error("compqsim: backend does not support direct PFPL error control");
   }
   virtual void configure_pfpl_capture(std::size_t /*stage*/, unsigned /*attempt*/) {}
-  virtual bool native_pair_enabled() const noexcept { return false; }
+  virtual bool native_structure_enabled() const noexcept { return false; }
   virtual void configure_abs_rate_stage(double, std::uint64_t) {}
   virtual void configure_unified_stage_ceiling(double) {}
   virtual void configure_unified_affine(long double, long double) {}
   virtual bool unified_guarded_stage_state(long double&,long double&,long double&,long double&) const {
     return false;
   }
-  virtual void configure_native_pair(double, double, double, std::size_t) {}
+  virtual void configure_native_structure(double, double, double, std::size_t) {}
   // Single-rank visit geometry for the current optional orbit trial.
   // Unknown masks clear any trial-local partner state.
   virtual void configure_orbit_group_order(const pauli_orbit::Mask&, std::uint64_t,

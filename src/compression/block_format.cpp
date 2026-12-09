@@ -42,7 +42,7 @@ CompressedBlock& CompressedBlock::operator=(CompressedBlock&& other) noexcept {
 CompressedBlock::~CompressedBlock() { reset(); }
 
 bool is_lossy_codec(const std::string& codec) noexcept {
-  if (codec == kCodecPair || codec == kCodecTemplate || is_real_projection_codec(codec)) return true;
+  if (codec == kCodecTemplate || is_real_projection_codec(codec)) return true;
   return codec == kCodecPFPLRaw || codec == kCodecPFPLXor || codec == kCodecPcodec;
 }
 
@@ -72,7 +72,7 @@ void validate_block_meta(const BlockMeta& meta) {
     return;
   }
   if (meta.codec == kCodecTemplate) {
-    if (raw != kPairOriginalBytes || meta.layout != PayloadLayout::kAoS ||
+    if (meta.amplitude_count != template_wire::kMaxAmplitudes || meta.layout != PayloadLayout::kAoS ||
         !std::holds_alternative<RawParams>(meta.params) ||
         meta.payload_len < template_wire::kConstantPacketBytes ||
         meta.payload_len > template_wire::phase_packet_bytes(2))
@@ -89,16 +89,6 @@ void validate_block_meta(const BlockMeta& meta) {
         meta.payload_len < real_wire::minimum_bytes + gain_bytes ||
         meta.payload_len > real_wire::raw_bytes + gain_bytes)
       throw_invalid("invalid b16 real-only block metadata");
-    return;
-  }
-  if (meta.codec == kCodecPair) {
-    const auto* params = std::get_if<InterleavedParams>(&meta.params);
-    if (raw != kPairOriginalBytes || meta.layout != PayloadLayout::kAoS ||
-        !params || !(params->error_bound > 0.) || !std::isfinite(params->error_bound) ||
-        double(float(params->error_bound)) != params->error_bound ||
-        meta.payload_len < kPairMinPacketBytes ||
-        std::uint64_t(meta.payload_len) + kInterleavedParamsBytes >= raw)
-      throw_invalid("invalid b16 AoS pair metadata");
     return;
   }
   if (is_lossy_codec(meta.codec) && meta.layout == PayloadLayout::kAoS) {
@@ -164,14 +154,6 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
     }
     if (!real_wire::valid_payload(data, length, bits))
       throw_invalid("invalid real-only packet extent or header");
-    return;
-  }
-  if (meta.codec == kCodecPair) {
-    const auto bound = float(std::get<InterleavedParams>(meta.params).error_bound);
-    std::uint32_t bits;
-    std::memcpy(&bits, &bound, sizeof(bits));
-    if (!pair_packet_valid(reinterpret_cast<const unsigned char*>(payload), length, bits))
-      throw_invalid("invalid pair header or embedded PFPLRaw packet");
     return;
   }
   if (!is_lossy_codec(meta.codec) || meta.layout != PayloadLayout::kAoS) return;

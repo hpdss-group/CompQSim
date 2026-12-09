@@ -122,7 +122,6 @@ std::uint8_t codec_to_code(const std::string& codec) {
   if (codec == compression::kCodecPFPLXor) return 4;
   if (codec == compression::kCodecPcodec) return 5;
   if (codec == compression::kCodecZero) return 6;
-  if (codec == compression::kCodecPair) return 9;
   if (codec == compression::kCodecTemplate) return 10;
   if (codec == compression::kCodecOrbitAlias) return 12;
   if (codec == compression::kCodecReal) return 11;
@@ -138,7 +137,6 @@ std::string codec_from_code(std::uint8_t code) {
     case 4: return compression::kCodecPFPLXor;
     case 5: return compression::kCodecPcodec;
     case 6: return compression::kCodecZero;
-    case 9: return compression::kCodecPair;
     case 10: return compression::kCodecTemplate;
     case 12: return compression::kCodecOrbitAlias;
     case 11: return compression::kCodecReal;

@@ -3,7 +3,7 @@ struct LocalGridChoice {
   unsigned slot = 0;
   float bound = 0.f;
   float gain = 1.f;
-  pair::Block shape{};
+  real_pfpl::Block shape{};
   Initial moments{};
 };
 
@@ -23,25 +23,25 @@ struct LocalGridBatch {
 class LocalGridWorkspace {
  public:
   explicit LocalGridWorkspace(unsigned capacity)
-      : capacity(capacity), labels(capacity * kIn), chunks(capacity * pair::kChunksPerBlock),
-        size(capacity), scratch(capacity * pair::kBlockBytes), packet(capacity * pair::kStride),
+      : capacity(capacity), labels(capacity * kIn), chunks(capacity * real_pfpl::kChunksPerBlock),
+        size(capacity), scratch(capacity * real_pfpl::kBlockBytes), packet(capacity * real_pfpl::kStride),
         measured(capacity) {}
 
   static std::uint64_t device_bytes(unsigned capacity) {
-    return capacity * (kIn * sizeof(unsigned) + pair::kChunksPerBlock * sizeof(pair::Chunk) +
-        sizeof(pair::Block) + pair::kBlockBytes + pair::kStride + sizeof(Initial));
+    return capacity * (kIn * sizeof(unsigned) + real_pfpl::kChunksPerBlock * sizeof(real_pfpl::Chunk) +
+        sizeof(real_pfpl::Block) + real_pfpl::kBlockBytes + real_pfpl::kStride + sizeof(Initial));
   }
 
   const unsigned capacity;
   pinned::Device<unsigned> labels;
-  pinned::Device<pair::Chunk> chunks;
-  pinned::Device<pair::Block> size;
+  pinned::Device<real_pfpl::Chunk> chunks;
+  pinned::Device<real_pfpl::Block> size;
   pinned::Device<byte> scratch, packet;
   pinned::Device<Initial> measured;
 };
 
 inline LocalGridChoice nominate_local_grid(const std::vector<Initial>& existing, unsigned blocks,
-                                           Initial total, NativePairCodec::Offer offer, float bound) {
+                                           Initial total, NativeStructureCodec::Offer offer, float bound) {
   LocalGridChoice selected{};
   double best_added_bits = std::numeric_limits<double>::infinity();
   for (unsigned i = 0; i < blocks; ++i) {
@@ -78,7 +78,7 @@ inline double modeled_grid_bytes(const Initial& old, float before, float after) 
 }
 
 inline LocalGridBatch nominate_multi_grid(const std::vector<Initial>& existing, unsigned blocks,
-                                         Initial total, NativePairCodec::Offer offer, float bound,
+                                         Initial total, NativeStructureCodec::Offer offer, float bound,
                                          const LocalGridChoice& single) {
   LocalGridBatch best{};
   double best_cost = std::numeric_limits<double>::infinity();
@@ -156,7 +156,7 @@ inline Initial with_local_grid(const std::vector<Initial>& existing, unsigned bl
   return total;
 }
 
-inline float local_grid_gain(Initial local, Initial total, NativePairCodec::Offer offer) {
+inline float local_grid_gain(Initial local, Initial total, NativeStructureCodec::Offer offer) {
   if (!(local.m.q > 0. && local.m.mr > 0. && offer.direction < 1.)) return 1.f;
   const double other = std::max(0., total.m.q - local.m.q);
   const double lo = std::max(0., offer.norm_lo * total.n - other);
@@ -185,19 +185,19 @@ bool measure_local_grid(State& p, const float2* source, float* real, unsigned bl
     const auto& local = repair.choices[j];
     const auto offset = std::size_t(local.slot) * kIn;
     auto* labels = workspace.labels.data + std::size_t(j) * kIn;
-    hipLaunchKernelGGL(gather_labels, dim3(pair::kChunksPerBlock), dim3(TPB), 0, p.queue,
+    hipLaunchKernelGGL(gather_labels, dim3(real_pfpl::kChunksPerBlock), dim3(TPB), 0, p.queue,
                        source + offset, real + offset, labels, local.bound);
-    pair::pack_labels(real + offset, labels, 1, local.bound,
-                      workspace.scratch.data + std::size_t(j) * pair::kBlockBytes,
-                      workspace.chunks.data + std::size_t(j) * pair::kChunksPerBlock,
-                      workspace.size.data + j, workspace.packet.data + std::size_t(j) * pair::kStride, p.queue);
+    real_pfpl::pack_labels(real + offset, labels, 1, local.bound,
+                      workspace.scratch.data + std::size_t(j) * real_pfpl::kBlockBytes,
+                      workspace.chunks.data + std::size_t(j) * real_pfpl::kChunksPerBlock,
+                      workspace.size.data + j, workspace.packet.data + std::size_t(j) * real_pfpl::kStride, p.queue);
   }
   const auto read = [&](float gain) {
     for (unsigned j = 0; j < repair.count; ++j) {
       const auto& local = repair.choices[j];
       const auto offset = std::size_t(local.slot) * kIn;
       auto* labels = workspace.labels.data + std::size_t(j) * kIn;
-      auto* chunks = workspace.chunks.data + std::size_t(j) * pair::kChunksPerBlock;
+      auto* chunks = workspace.chunks.data + std::size_t(j) * real_pfpl::kChunksPerBlock;
       if (gain == 1.f) {
         hipLaunchKernelGGL(measure<false>, dim3(1), dim3(threads), 0, p.queue,
                            source + offset, real + offset, labels, chunks, workspace.size.data + j,
@@ -209,7 +209,7 @@ bool measure_local_grid(State& p, const float2* source, float* real, unsigned bl
       }
     }
     pinned::check(hipGetLastError());
-    pair::Block shapes[max_local_grid_blocks]{};
+    real_pfpl::Block shapes[max_local_grid_blocks]{};
     Initial moments[max_local_grid_blocks]{};
     if (gain == 1.f) p.get(shapes, workspace.size.data, repair.count);
     p.get(moments, workspace.measured.data, repair.count);
@@ -225,7 +225,7 @@ bool measure_local_grid(State& p, const float2* source, float* real, unsigned bl
   };
   const auto measured = read(1.f);
   for (unsigned j = 0; j < repair.count; ++j) {
-    if (repair.choices[j].shape.kind != pair::native_block) {
+    if (repair.choices[j].shape.kind != real_pfpl::native_block) {
       ++p.real_stats.grid_nonwire;
       return false;
     }
@@ -246,7 +246,7 @@ bool measure_local_grid(State& p, const float2* source, float* real, unsigned bl
     auto& local = repair.choices[j];
     local.gain = gain;
     const auto old = p.host_sizes[local.slot];
-    const auto old_bytes = old.stored + (old.kind == pair::zero_block ? 0u : pinned::kParameterBytes);
+    const auto old_bytes = old.stored + (old.kind == real_pfpl::zero_block ? 0u : pinned::kParameterBytes);
     const auto new_bytes = local.shape.stored + pinned::kParameterBytes +
         (gain != 1.f ? wire::gain_bytes : 0u);
     candidate.bytes = candidate.bytes - old_bytes + new_bytes;
@@ -309,13 +309,13 @@ void install_local_grid(State& p, const LocalGridBatch& repair) {
   for (unsigned j = 0; j < repair.count; ++j) {
     const auto& local = repair.choices[j];
     auto length = local.shape.stored;
-    auto* packet = workspace.packet.data + std::size_t(j) * pair::kStride;
+    auto* packet = workspace.packet.data + std::size_t(j) * real_pfpl::kStride;
     if (local.gain != 1.f) {
       hipLaunchKernelGGL(append_gain, dim3(1), dim3(1), 0, p.queue,
                          workspace.size.data + j, packet, local.gain, false);
       length += wire::gain_bytes;
     }
-    pinned::check(hipMemcpyAsync(p.nested.data + std::size_t(local.slot) * pair::kStride,
+    pinned::check(hipMemcpyAsync(p.nested.data + std::size_t(local.slot) * real_pfpl::kStride,
                                 packet, length, hipMemcpyDeviceToDevice, p.queue));
     p.host_sizes[local.slot] = local.shape;
     p.host_totals[local.slot] = local.moments;

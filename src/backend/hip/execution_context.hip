@@ -52,7 +52,7 @@ extern "C" void compqsim_final_proof_use_stock();
 
 #include "backend/hip/planar_device_buffer.hpp"
 #include "communication/wire_format.hpp"
-#include "backend/hip/native_pair_codec.hpp"
+#include "backend/hip/native_structure_codec.hpp"
 #include "backend/hip/hip_error.hpp"
 #include "backend/hip/pinned_staging.hpp"
 #include "backend/hip/workspace_banks.hpp"
@@ -126,22 +126,26 @@ class HipExecutionContext : public ExecutionContext {
       const bool lossy = compression::is_lossy_codec(options_.codec);
       const auto admission = device_admission();
       if (lossy) batch_width_ = select_batch_width(admission);
-      const auto* pair = std::getenv("COMPQSIM_PAIR_DIRECTION");
-      if (pair && std::strcmp(pair,"1") == 0) {
+      const auto enabled = [](const char* key) {
+        const auto* value = std::getenv(key);
+        return value && std::strcmp(value, "1") == 0;
+      };
+      if (enabled("COMPQSIM_REAL_WIRE") || enabled("COMPQSIM_INDEX_TEMPLATE") ||
+          enabled("COMPQSIM_PFPL_BUDGET_STAGE_CONTROL") || budget_pfpl_stock()) {
         if (options_.codec != compression::kCodecPFPLRaw || workspace_layout_ != WorkspaceLayout::kAoS ||
             layout_b_ != 16 || options_.fidelity_strategy != FidelityStrategy::kRss)
-          throw std::invalid_argument("compqsim: pair requires PFPLRaw RSS-AOS b16");
-        pair_capacity_ = std::min<std::size_t>(32,std::max<std::size_t>(1,batch_width_));
+          throw std::invalid_argument("compqsim: native structures require PFPLRaw RSS-AOS b16");
+        structure_capacity_ = std::min<std::size_t>(32,std::max<std::size_t>(1,batch_width_));
       }
-      const auto pair_bytes = backend::hip::NativePairCodec::device_bytes(pair_capacity_);
-      const auto pair_host = backend::hip::NativePairCodec::host_bytes(pair_capacity_);
+      const auto structure_bytes = backend::hip::NativeStructureCodec::device_bytes(structure_capacity_);
+      const auto structure_host = backend::hip::NativeStructureCodec::host_bytes(structure_capacity_);
       stats_.native_batch_capacity_blocks = batch_width_;
       const std::uint64_t codec_estimate = lossy
           ? backend::hip::PlanarCodec::estimate_device_bytes(
               block_amplitudes_, workspace_layout_, options_.codec, batch_width_) : 0;
       const std::uint64_t io_estimate = lossy ? raw_block_bytes_ * std::max<std::size_t>(1, batch_width_) : 0;
       const std::uint64_t device_estimate = checked_sum(checked_sum(ws_bytes_, io_estimate),
-          checked_sum(codec_estimate,pair_capacity_ ? pair_bytes : 0));
+          checked_sum(codec_estimate,structure_capacity_ ? structure_bytes : 0));
       // Preserve native batch width; allocate a second bank only if it fits.
       const bool multigroup = std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
         return layout_b_ + stage.inner.size() < plan.layout.num_qubits;
@@ -155,7 +159,7 @@ class HipExecutionContext : public ExecutionContext {
           ? backend::hip::PlanarCodec::estimate_host_bytes(
               block_amplitudes_, workspace_layout_, options_.codec, batch_width_) : 0;
       const std::uint64_t host_estimate = checked_sum(raw_block_bytes_ * 4,
-          checked_sum(native_host_estimate,pair_capacity_ ? pair_host : 0));
+          checked_sum(native_host_estimate,structure_capacity_ ? structure_host : 0));
       require_device_capacity(device_estimate, admission);
       require_host_capacity(host_estimate);
       // Reserve the complete footprint before creating any private buffers.
@@ -171,8 +175,8 @@ class HipExecutionContext : public ExecutionContext {
                         options_.codec);
         verify_codec_allocation(codec_estimate, native_host_estimate);
       }
-      if (pair_capacity_)
-        pair_codec_ = std::make_unique<backend::hip::NativePairCodec>(pair_capacity_,stream_);
+      if (structure_capacity_)
+        structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(structure_capacity_,stream_);
       staging_ = std::make_unique<PinnedStaging>(raw_block_bytes_, stream_);
       if constexpr (kProfiling) {
         hip_check(hipEventCreate(&device_start_), "hipEventCreate(device start)");
@@ -297,10 +301,10 @@ class HipExecutionContext : public ExecutionContext {
     }
     ensure_payload_codec(meta);
     const auto start = std::chrono::steady_clock::now();
-    if (meta.codec == compression::kCodecPair || meta.codec == compression::kCodecTemplate ||
+    if (meta.codec == compression::kCodecTemplate ||
         compression::is_real_projection_codec(meta.codec)) {
       const backend::hip::NativeDecodeItem item{&meta,codecs_.encoded_io(),output};
-      pair_codec_->decode(&item,1);
+      structure_codec_->decode(&item,1);
     } else {
       codecs_.codec()->decode(meta, codecs_.encoded_io(), output);
     }
@@ -316,10 +320,9 @@ class HipExecutionContext : public ExecutionContext {
     const auto limit = std::min(remaining, batch_width_);
     if (!limit) return 0;
     std::size_t count = 0;
-    const bool pair = pair_codec_ && remaining && (blocks[0]->meta.codec == compression::kCodecPair ||
-        blocks[0]->meta.codec == compression::kCodecTemplate ||
+    const bool structure = structure_codec_ && remaining && (blocks[0]->meta.codec == compression::kCodecTemplate ||
         compression::is_real_projection_codec(blocks[0]->meta.codec));
-    const auto& packet_codec = pair ? blocks[0]->meta.codec : options_.codec;
+    const auto& packet_codec = structure ? blocks[0]->meta.codec : options_.codec;
     while (count < limit && blocks[count]->meta.codec == packet_codec &&
            blocks[count]->meta.layout == layout) ++count;
     if (count < 2) return 0;
@@ -328,8 +331,7 @@ class HipExecutionContext : public ExecutionContext {
 
   std::size_t reload_native_blocks(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t count, const std::uint64_t* ranks) {
-    const bool pair = pair_codec_ && (blocks[0]->meta.codec == compression::kCodecPair ||
-        blocks[0]->meta.codec == compression::kCodecTemplate ||
+    const bool structure = structure_codec_ && (blocks[0]->meta.codec == compression::kCodecTemplate ||
         compression::is_real_projection_codec(blocks[0]->meta.codec));
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
@@ -361,8 +363,8 @@ class HipExecutionContext : public ExecutionContext {
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
     const auto started = std::chrono::steady_clock::now();
     std::size_t streams = 0;
-    if (pair) {
-      pair_codec_->decode(native_reload_items_.data(),native_reload_items_.size());
+    if (structure) {
+      structure_codec_->decode(native_reload_items_.data(),native_reload_items_.size());
       streams = native_reload_items_.size();
     } else {
       streams = codecs_.codec()->decode_native_batch(native_reload_items_);
@@ -381,20 +383,19 @@ class HipExecutionContext : public ExecutionContext {
       const auto* flag = std::getenv("COMPQSIM_PFPL_BUCKET_RELOAD");
       return flag && std::strcmp(flag, "1") == 0;
     }();
-    if (!enabled || !pair_codec_ || options_.codec != compression::kCodecPFPLRaw || layout_b_ != 16 ||
+    if (!enabled || !structure_codec_ || options_.codec != compression::kCodecPFPLRaw || layout_b_ != 16 ||
         workspace_layout_ != WorkspaceLayout::kAoS || batch_width_ < 2 ||
         codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
 
     constexpr std::size_t width = 2 * backend::hip::PlanarCodec::kPfplBatchBlocks;
-    enum Kind : unsigned { scalar, pfpl, real, pair, pattern, kinds };
+    enum Kind : unsigned { scalar, pfpl, real, pattern, kinds };
     const auto classify = [&](const compression::BlockMeta& meta) -> Kind {
       if (meta.codec == compression::kCodecPFPLRaw) return pfpl;
       if (compression::is_real_projection_codec(meta.codec)) return real;
-      if (meta.codec == compression::kCodecPair) return pair;
       if (meta.codec == compression::kCodecTemplate) return pattern;
       return scalar;
     };
-    const auto capacity = [&](Kind kind) { return kind == pfpl ? batch_width_ : pair_capacity_; };
+    const auto capacity = [&](Kind kind) { return kind == pfpl ? batch_width_ : structure_capacity_; };
     std::array<std::array<const compression::CompressedBlock*, width>, kinds> buckets;
     std::array<std::array<std::uint64_t, width>, kinds> ranks;
     std::array<std::size_t, kinds> sizes{};
@@ -420,7 +421,7 @@ class HipExecutionContext : public ExecutionContext {
     }
 
     std::size_t bucket_dispatches = 0;
-    for (auto kind : {pfpl, real, pair, pattern})
+    for (auto kind : {pfpl, real, pattern})
       bucket_dispatches += (sizes[kind] + capacity(kind) - 1) / capacity(kind);
     if (bucket_dispatches >= contiguous_dispatches) return 0;
 
@@ -433,7 +434,7 @@ class HipExecutionContext : public ExecutionContext {
         upload_block(rank, block.meta, memory::block_payload_read(block), length);
       decode_block(rank, block.meta);
     };
-    for (auto kind : {pfpl, real, pair, pattern}) {
+    for (auto kind : {pfpl, real, pattern}) {
       for (std::size_t off = 0; off < sizes[kind]; off += capacity(kind)) {
         const auto size = std::min(capacity(kind), sizes[kind] - off);
         if (size == 1) reload_scalar(*buckets[kind][off], ranks[kind][off]);
@@ -474,17 +475,16 @@ class HipExecutionContext : public ExecutionContext {
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
   }
 
-  bool native_pair_enabled() const noexcept override { return bool(pair_codec_); }
+  bool native_structure_enabled() const noexcept override { return bool(structure_codec_); }
 
   void configure_abs_rate_stage(double energy, std::uint64_t amplitudes) override {
     abs_rate_energy_ = energy;
     abs_rate_amplitudes_ = amplitudes;
-    if (pair_codec_) pair_codec_->configure_budget_route_stage(energy,amplitudes);
-    if (pair_codec_) pair_codec_->configure_budget_baseline(energy, amplitudes);
+    if (structure_codec_) structure_codec_->configure_budget_route_stage(energy,amplitudes);
   }
 
-  void configure_native_pair(double direction, double lo, double hi, std::size_t stage) override {
-    pair_codec_->configure({direction,lo,hi},stage);
+  void configure_native_structure(double direction, double lo, double hi, std::size_t stage) override {
+    structure_codec_->configure({direction,lo,hi},stage);
     shadow_stage_ = stage;
     shadow_window_=0;
     pfpl_zero_guard_offer_ = {direction, lo, hi};
@@ -676,9 +676,9 @@ class HipExecutionContext : public ExecutionContext {
     const auto& stock=structure_stock_stats_;
     if (stock.calls)
       std::fprintf(stderr,"PFPL_STRUCTURE_STOCK calls=%zu prepared=%zu screened=%zu reused=%zu "
-                         "committed=%zu discarded=%zu policy_invalidated=%zu ms=%.6f\n",
+                         "committed=%zu discarded=%zu ms=%.6f\n",
                    stock.calls,stock.prepared,stock.screened,stock.reused,stock.committed,stock.discarded,
-                   stock.policy_invalidated,stock.ms);
+                   stock.ms);
     if (stock.early_candidates)
       std::fprintf(stderr,"PFPL_FAST_LIVE_GATE candidates=%zu screened=%zu audit_misses=%zu audit_missed_bytes=%llu\n",
                    stock.early_candidates,stock.early_screened,stock.early_missed,
@@ -692,7 +692,7 @@ class HipExecutionContext : public ExecutionContext {
     if (shadow_debit_enabled())
       std::fprintf(stderr,"SHADOW_STAGE_END stage=%zu windows=%zu\n",shadow_stage_,shadow_window_);
     if (auto* codec = codecs_.codec()) codec->report_block_abs_trial();
-    if (pair_codec_) pair_codec_->report_trial();
+    if (structure_codec_) structure_codec_->report_trial();
     if (bucket_reload_groups_) {
       std::fprintf(stderr, "PFPL_BUCKET_RELOAD groups=%zu saved_dispatches=%zu\n",
                    bucket_reload_groups_, bucket_reload_saved_dispatches_);
@@ -741,15 +741,15 @@ class HipExecutionContext : public ExecutionContext {
     if (prepared && (exact_trial_ || banks_->current_bank() != encode_batch_bank_ ||
                      rank != encode_batch_first_rank_ + encode_batch_next_))
       throw std::logic_error("compqsim: prepared encode does not match the active trial");
-    const bool pair = pair_codec_ && !exact_trial_ &&
-        (prepared ? pair_batch_ : pair_codec_->encode_batch({input},trial_bound_));
+    const bool structure = structure_codec_ && !exact_trial_ &&
+        (prepared ? structure_batch_ : structure_codec_->encode_batch({input},trial_bound_));
     const auto slot = encode_batch_next_;
     const bool settle_window = compression::unified_window::mode()!=compression::unified_window::Mode::off &&
         !exact_trial_ && (!prepared || slot + 1 == encode_batch_inputs_.size());
     std::optional<compression::unified_window::Moments> final_moments;
     backend::hip::PlanarEncodeResult encoded;
-    if (pair) {
-      encoded=pair_codec_->at(prepared ? slot : 0);
+    if (structure) {
+      encoded=structure_codec_->at(prepared ? slot : 0);
       if (prepared && settle_window) final_moments=admitted_structure_moments_;
     } else if (prepared) {
       if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
@@ -760,8 +760,7 @@ class HipExecutionContext : public ExecutionContext {
           compqsim_final_proof_clear_inputs();
           compqsim_final_proof_input(input.aos,shadow_block_);
         }
-        codecs_.codec()->prepare_budget_encode_batch({input}, nullptr, nullptr,
-            pair_codec_ && pair_codec_->prefer_safe_stock());
+        codecs_.codec()->prepare_budget_encode_batch({input}, nullptr, nullptr);
         if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
         encoded=codecs_.codec()->encode_prepared(0, settle_window ? &final_moments : nullptr);
       } else {
@@ -823,7 +822,7 @@ class HipExecutionContext : public ExecutionContext {
   void shadow_report_final(const backend::hip::PlanarEncodeResult& encoded,
                            bool prepared,std::size_t slot) const {
     const auto& tag=encoded.meta.codec;
-    const bool structure=tag==compression::kCodecPair || tag==compression::kCodecTemplate ||
+    const bool structure=tag==compression::kCodecTemplate ||
                          compression::is_real_projection_codec(tag);
     if (!structure && (!prepared || !shadow_quote_bytes_ || slot!=0)) return;
     const auto& m=encoded.quality.moments;
@@ -869,12 +868,10 @@ class HipExecutionContext : public ExecutionContext {
   struct StructureStockPacket {
     std::uint64_t bytes=0;
     std::size_t streams=0;
-    bool prefer_safe=false;
     std::vector<std::size_t> sizes;
   } structure_stock_packet_;
   struct StructureStockStats {
     std::size_t calls=0, prepared=0, screened=0, reused=0, committed=0, discarded=0;
-    std::size_t policy_invalidated=0;
     std::size_t early_candidates=0, early_screened=0, early_missed=0;
     std::uint64_t early_missed_bytes=0;
     double ms=0.;
@@ -889,7 +886,6 @@ class HipExecutionContext : public ExecutionContext {
     auto& packet=structure_stock_packet_;
     auto& stats=structure_stock_stats_;
     ++stats.calls;
-    invalidate_structure_budget_stock();
     if (packet.bytes) {
       ++stats.reused;
       return packet.bytes;
@@ -901,9 +897,8 @@ class HipExecutionContext : public ExecutionContext {
     const bool screen=candidate_bytes && (use_live_screen ? live_real_quote_mode()==4 : enable_screen);
     const auto started=std::chrono::steady_clock::now();
     auto* codec=codecs_.codec();
-    const bool prefer_safe=pair_codec_->prefer_safe_stock();
     if (screen) codec->configure_live_quote_screen(candidate_bytes,use_live_screen);
-    const auto planes=codec->prepare_budget_encode_batch(encode_batch_inputs_,nullptr,nullptr,prefer_safe);
+    const auto planes=codec->prepare_budget_encode_batch(encode_batch_inputs_,nullptr,nullptr);
     const bool early_candidate=screen && codec->live_quote_early_candidate();
     if (screen) {
       const bool skip=codec->live_quote_screen_skipped();
@@ -923,7 +918,6 @@ class HipExecutionContext : public ExecutionContext {
       stats.early_missed_bytes+=candidate_bytes-packet.bytes;
     }
     packet.streams=planes;
-    packet.prefer_safe=prefer_safe;
     ++stats.prepared;
     stats.ms+=milliseconds_since(started);
     return packet.bytes;
@@ -934,14 +928,6 @@ class HipExecutionContext : public ExecutionContext {
     codecs_.codec()->discard_budget_packet();
     structure_stock_packet_={};
     ++structure_stock_stats_.discarded;
-  }
-
-  void invalidate_structure_budget_stock() {
-    if (structure_stock_packet_.bytes &&
-        structure_stock_packet_.prefer_safe!=pair_codec_->prefer_safe_stock()) {
-      discard_structure_budget_stock();
-      ++structure_stock_stats_.policy_invalidated;
-    }
   }
 
   void select_structure_budget_stock(std::size_t& streams) {
@@ -990,7 +976,7 @@ class HipExecutionContext : public ExecutionContext {
     const auto stock=prepare_structure_budget_stock(real,true);
     auto& q=live_real_quote_;
     q.ms+=milliseconds_since(started);
-    const int route=pair_codec_->live_budget_real_route();
+    const int route=structure_codec_->live_budget_real_route();
     if (route) {
       ++q.route_audited;
       const bool prefers_real=!stock || real<=stock;
@@ -1017,15 +1003,15 @@ class HipExecutionContext : public ExecutionContext {
 
   bool compare_live_real_quote(std::size_t& streams) {
     const auto mode=live_real_quote_mode();
-    if (!mode || !budget_pfpl_stock() || !pair_batch_ || !pair_codec_) return false;
-    const auto prior=pair_codec_->real_comparison_quote();
-    if (!prior && !pair_codec_->real_comparison_deferred()) return false;
-    if (mode==3 && !pair_codec_->real_comparison_was_raw()) return false;
+    if (!mode || !budget_pfpl_stock() || !structure_batch_ || !structure_codec_) return false;
+    const auto prior=structure_codec_->real_comparison_quote();
+    if (!prior && !structure_codec_->real_comparison_deferred()) return false;
+    if (mode==3 && !structure_codec_->real_comparison_was_raw()) return false;
     const auto started=std::chrono::steady_clock::now();
     auto* codec=codecs_.codec();
     std::uint64_t real=0;
     for (std::size_t i=0;i<encode_batch_inputs_.size();++i) {
-      const auto& meta=pair_codec_->at(i).meta;
+      const auto& meta=structure_codec_->at(i).meta;
       real+=communication::envelope_header_size(meta)+meta.payload_len;
     }
     auto& q=live_real_quote_;
@@ -1039,8 +1025,7 @@ class HipExecutionContext : public ExecutionContext {
       live_stock_sizes_=structure_stock_packet_.sizes;
     } else {
       if (mode==4) codec->configure_live_quote_screen(real);
-      planes=codec->prepare_budget_encode_batch(encode_batch_inputs_,nullptr,nullptr,
-                                                pair_codec_->prefer_safe_stock());
+      planes=codec->prepare_budget_encode_batch(encode_batch_inputs_,nullptr,nullptr);
       if (mode==4) {
         const bool skip=codec->live_quote_screen_skipped();
         codec->configure_live_quote_screen(0);
@@ -1057,7 +1042,7 @@ class HipExecutionContext : public ExecutionContext {
     q.reference_bytes+=prior;
     q.stock_bytes+=stock;
     q.real_bytes+=real;
-    if (pair_codec_->real_comparison_was_raw()) {
+    if (structure_codec_->real_comparison_was_raw()) {
       ++q.raw_reference;
       q.raw_reference_stock+=stock;
       q.raw_reference_budget+=prior;
@@ -1069,7 +1054,7 @@ class HipExecutionContext : public ExecutionContext {
     if (mode>=2 && stock<real) {
       ++q.selected_stock;
       streams=planes;
-      pair_batch_=false;
+      structure_batch_=false;
       return true;
     }
     if (mode==1) {
@@ -1092,8 +1077,7 @@ class HipExecutionContext : public ExecutionContext {
 
   std::size_t prepare_pfpl_stock(const std::vector<backend::hip::ConstComplexView>& inputs,
                                  void (*after_submit)(void*), void* user) {
-    if (budget_pfpl_stock()) return codecs_.codec()->prepare_budget_encode_batch(inputs, after_submit, user,
-        pair_codec_ && pair_codec_->prefer_safe_stock());
+    if (budget_pfpl_stock()) return codecs_.codec()->prepare_budget_encode_batch(inputs, after_submit, user);
     return codecs_.codec()->prepare_encode_batch(inputs, trial_bound_, after_submit, user);
   }
 
@@ -1111,13 +1095,13 @@ class HipExecutionContext : public ExecutionContext {
     const bool pfpl_preview = workspace_layout_ == WorkspaceLayout::kAoS &&
         options_.codec == compression::kCodecPFPLRaw &&
         backend::hip::PlanarCodec::pfpl_encode_preview_enabled();
-    if (!remaining || (remaining < 2 && !pfpl_preview && !pair_codec_) ||
+    if (!remaining || (remaining < 2 && !pfpl_preview && !structure_codec_) ||
         (!batch_width_ && options_.codec == compression::kCodecPcodec)) return;
     [[maybe_unused]] const auto t0 = profile_now();
     [[maybe_unused]] const auto prior_host_submit = host_submit_ms_;
     ensure_device_window();
     ensure_codec(options_.codec);
-    const auto limit = pair_codec_ ? pair_capacity_
+    const auto limit = structure_codec_ ? structure_capacity_
         : batch_width_ ? batch_width_ : backend::hip::PlanarCodec::kScanBatchBlocks;
     const auto count = std::min<std::uint64_t>(remaining, limit);
     encode_batch_inputs_.clear();
@@ -1156,22 +1140,21 @@ class HipExecutionContext : public ExecutionContext {
       const auto* option=std::getenv("COMPQSIM_PROOF_PREKEY_RATE_V2");
       return option && std::strcmp(option,"1")==0;
     }();
-    if (prekey_rate_quote && budget_quote && pair_codec_)
-      pair_codec_->configure_budget_route_window(unified_charge_direction(),unified_available_credit());
-    pair_batch_=pair_codec_ && pair_codec_->encode_batch(encode_batch_inputs_,trial_bound_,ids,
+    if (prekey_rate_quote && budget_quote && structure_codec_)
+      structure_codec_->configure_budget_route_window(unified_charge_direction(),unified_available_credit());
+    structure_batch_=structure_codec_ && structure_codec_->encode_batch(encode_batch_inputs_,trial_bound_,ids,
                                                          budget_quote,this,
                                                          budget_quote && defer_real_quote(),
                                                          budget_quote && trial_bound_==0. && defer_real_pack()
                                                              ? &price_real_before_pack : nullptr);
-    invalidate_structure_budget_stock();
     admitted_structure_moments_.reset();
     if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
-        pair_batch_) {
+        structure_batch_) {
       const auto moments=unified_pair_moments();
       if (unified_accepts(moments, count)) {
         admitted_structure_moments_=moments;
       } else {
-        pair_batch_=false;
+        structure_batch_=false;
         ++unified_structure_rejected_;
       }
     }
@@ -1180,7 +1163,7 @@ class HipExecutionContext : public ExecutionContext {
       // The actual generic packets are already prepared. Keep their
       // geometry/order intact and consume them through the normal path.
       if (after_submit) after_submit(user);
-    } else if (pair_batch_) {
+    } else if (structure_batch_) {
       discard_structure_budget_stock();
       if (after_submit) after_submit(user);
       streams=count;
@@ -1417,9 +1400,9 @@ class HipExecutionContext : public ExecutionContext {
         ? compression::PayloadLayout::kPlanar : compression::PayloadLayout::kAoS;
     if (!compression::is_lossy_codec(meta.codec) || meta.layout != layout)
       throw std::invalid_argument("compqsim: packet layout differs from the selected profile");
-    if (meta.codec == compression::kCodecPair || meta.codec == compression::kCodecTemplate ||
+    if (meta.codec == compression::kCodecTemplate ||
         compression::is_real_projection_codec(meta.codec)) {
-      if (!pair_codec_) throw std::invalid_argument("compqsim: pair reload needs the pair runtime");
+      if (!structure_codec_) throw std::invalid_argument("compqsim: native structure reload needs its runtime");
       return;
     }
     ensure_codec(meta.codec);
@@ -1510,14 +1493,14 @@ class HipExecutionContext : public ExecutionContext {
     return (banks_ ? banks_->allocated_bytes() : 0) + codecs_.capacity() +
            orbit_alias_trial_.device_bytes() + orbit_reload_items_.bytes +
            (codecs_.has_codec() ? codecs_.codec()->workspace_bytes() : 0) +
-           (pair_codec_ ? backend::hip::NativePairCodec::device_bytes(pair_capacity_) : 0);
+           (structure_codec_ ? backend::hip::NativeStructureCodec::device_bytes(structure_capacity_) : 0);
   }
 
   std::uint64_t host_bytes() const {
     return (staging_ ? 4 * staging_->slot_bytes() : 0) +
            (codecs_.has_codec() ? codecs_.codec()->host_workspace_bytes() : 0) +
            std::uint64_t(trial_quality_.capacity()) * sizeof(compression::BlockQuality) +
-           (pair_codec_ ? backend::hip::NativePairCodec::host_bytes(pair_capacity_) : 0);
+           (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(structure_capacity_) : 0);
   }
 
   void publish_ledger(std::uint64_t device, std::uint64_t host) {
@@ -1585,7 +1568,7 @@ class HipExecutionContext : public ExecutionContext {
     staging_.reset();
     orbit_alias_trial_.release();
     orbit_reload_items_.reset();
-    pair_codec_.reset();
+    structure_codec_.reset();
     codecs_.release();
     banks_.reset();
     if (device_start_) static_cast<void>(hipEventDestroy(device_start_));
@@ -1611,9 +1594,9 @@ class HipExecutionContext : public ExecutionContext {
   CodecSession codecs_;
   backend::hip::orbit_alias::Trial orbit_alias_trial_;
   backend::hip::DeviceBuffer orbit_reload_items_;
-  std::unique_ptr<backend::hip::NativePairCodec> pair_codec_;
-  std::size_t pair_capacity_ = 0;
-  bool pair_batch_ = false;
+  std::unique_ptr<backend::hip::NativeStructureCodec> structure_codec_;
+  std::size_t structure_capacity_ = 0;
+  bool structure_batch_ = false;
   std::optional<compression::unified_window::Moments> admitted_structure_moments_;
   std::size_t batch_width_ = 0;
   std::size_t bucket_reload_groups_ = 0, bucket_reload_saved_dispatches_ = 0;
@@ -1710,7 +1693,7 @@ class HipExecutionContext : public ExecutionContext {
   compression::unified_window::Moments unified_pair_moments() const {
     compression::unified_window::Moments moments;
     for (std::size_t i=0; i<encode_batch_inputs_.size(); ++i)
-      moments.add(pair_codec_->at(i).quality.moments);
+      moments.add(structure_codec_->at(i).quality.moments);
     return moments;
   }
 

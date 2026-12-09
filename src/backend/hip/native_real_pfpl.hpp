@@ -3,10 +3,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include "pfpl_relax_native.hpp"
-#include <cstdio>
 #include <hippfpl/dither_grid.hpp>
 
-namespace native_pair_pfpl {
+namespace native_real_pfpl {
 namespace pinned = pfpl_relax_native;
 
 using pinned::Block;
@@ -476,7 +475,7 @@ inline void pack_labels(const float* input, const std::uint32_t* symbols, unsign
   pinned::validate_bound(bound);
   if (!input || !symbols || !blocks || blocks > UINT_MAX / kChunksPerBlock ||
       !scratch || !chunks || !results || !packets)
-    throw std::invalid_argument("paired PFPL needs complete b15 representative blocks and scratch");
+    throw std::invalid_argument("Real PFPL needs complete blocks and scratch");
   const auto count = blocks * kChunksPerBlock;
   if (rice_masks && plans)
     hipLaunchKernelGGL(pack_cached_real_rice_chunks,dim3(count),dim3(TPB),0,stream,
@@ -485,15 +484,15 @@ inline void pack_labels(const float* input, const std::uint32_t* symbols, unsign
     hipLaunchKernelGGL(pack_rice_chunks,dim3(count),dim3(TPB),0,stream,input,symbols,scratch,chunks,rice_masks);
   else
     hipLaunchKernelGGL(pinned::pack_chunks,dim3(count),dim3(TPB),0,stream,input,symbols,scratch,chunks);
-  hipLaunchKernelGGL(native_pair_pfpl::make_headers, dim3(blocks), dim3(1), 0, stream,
+  hipLaunchKernelGGL(native_real_pfpl::make_headers, dim3(blocks), dim3(1), 0, stream,
                      chunks, results, packets, bound);
-  hipLaunchKernelGGL(native_pair_pfpl::compact, dim3(count), dim3(256), 0, stream,
+  hipLaunchKernelGGL(native_real_pfpl::compact, dim3(count), dim3(256), 0, stream,
                      input, scratch, chunks, results, packets);
   pinned::check(hipGetLastError());
 }
 
 // Use the effective coefficient of each scalar when computing encode-time
-// moments on the original pair. A raw piece retains the exact representative.
+// moments on the input. A raw piece retains the exact real component.
 __device__ inline float accepted_scalar(const float* original, const std::uint32_t* symbols,
                                         const Chunk* chunks, const Block* blocks,
                                         std::size_t scalar, float bound) {
@@ -658,7 +657,7 @@ inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned*
   if (!count) return;
   if (!items || !failures || count>UINT_MAX/kChunksPerBlock)
     throw std::invalid_argument("Real PFPL needs device decode items and a failure counter");
-  hipLaunchKernelGGL((native_pair_pfpl::decode_chunks<true>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
+  hipLaunchKernelGGL((native_real_pfpl::decode_chunks<true>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
                      nullptr,failures,fast_real_reload_enabled(),items,fast_real_math_enabled());
   pinned::check(hipGetLastError());
 }
@@ -666,10 +665,10 @@ inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned*
 inline void decode(const DecodeItem* items,unsigned count,unsigned* failures,hipStream_t stream) {
   if (!count) return;
   if (!items || !failures || count>UINT_MAX/kChunksPerBlock)
-    throw std::invalid_argument("paired PFPL needs device decode items and a failure counter");
-  hipLaunchKernelGGL((native_pair_pfpl::decode_chunks<false>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
+    throw std::invalid_argument("Real PFPL needs device decode items and a failure counter");
+  hipLaunchKernelGGL((native_real_pfpl::decode_chunks<false>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
                      items,failures,fast_real_reload_enabled(),nullptr,fast_real_math_enabled());
   pinned::check(hipGetLastError());
 }
 
-}  // namespace native_pair_pfpl
+}  // namespace native_real_pfpl

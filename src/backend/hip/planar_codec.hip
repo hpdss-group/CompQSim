@@ -253,38 +253,6 @@ __global__ void scan_encode_batch_kernel(EncodeScanViews<Width> views, std::size
 }
 
 
-template<std::size_t Width>
-__global__ void abs_free_sketch(EncodeScanViews<Width> views, std::size_t n,
-                                float half_pitch, Reduction* output) {
-  __shared__ Reduction partial[kThreads];
-  const auto block = unsigned(blockIdx.x);
-  const auto lane = unsigned(threadIdx.x);
-  const auto begin = std::size_t(lane) * n / kThreads;
-  const auto end = std::size_t(lane + 1) * n / kThreads;
-  auto hash = 0x9e3779b9u * (1u + lane + 17u * block);
-  hash ^= hash >> 16;
-  hash *= 0x7feb352du;
-  hash ^= hash >> 15;
-  const auto value = views.inputs[block].aos[begin + hash % (end - begin)];
-  Reduction local{};
-  const float values[] = {value.x, value.y};
-  for (const float x : values) {
-    if (!isfinite(x)) {
-      ++local.flags[0];
-      continue;
-    }
-    local.value[0] += double(x) * x;
-    local.value[1] += x != 0.f;
-    if (!(half_pitch > 0.f)) continue;
-    const auto label = roundf(__fmul_rn(x, .5f / half_pitch));
-    const auto q = __fmul_rn(label, 2.f * half_pitch);
-    if (fabsf(label) >= (1u << 22) || !isfinite(q) || fabsf(x - q) > half_pitch) continue;
-    const auto e = double(x) - q;
-    local.value[2] += e * e;
-  }
-  finish_partial(local, partial, output);
-}
-
 // The preview contains the exact FP32 decoder value for the selected label.
 // Integer labels are within 22 bits, so nearest inversion with an FP64
 // division recovers the original integer. Verify the inverse before use.
@@ -1788,55 +1756,6 @@ struct RateEncodeOptions {
         !normalize_bound(double(seed * std::sqrt(target / upper)), candidate)) candidate = seed;
     return screen_live_quote({candidate, safe});
   }
-
-  template<std::size_t Width>
-  float nominate_common_pitch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
-    EncodeScanViews<Width> views{};
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
-      if (!inputs[i].aos) return 0.f;
-      views.inputs[i] = inputs[i];
-    }
-    std::array<Reduction, Width> sketch{};
-    const auto read = [&](float half_pitch) {
-      hipLaunchKernelGGL((abs_free_sketch<Width>), dim3(unsigned(inputs.size())), dim3(kThreads),
-                         0, stream, views, n, half_pitch, static_cast<Reduction*>(scratch.data));
-      checked(hipGetLastError(), "launch absolute-free pitch sketch");
-      checked(hipMemcpyAsync(sketch.data(), scratch.data, inputs.size() * sizeof(Reduction),
-                             hipMemcpyDeviceToHost, stream), "read absolute-free pitch sketch");
-      checked(hipStreamSynchronize(stream), "finish absolute-free pitch sketch");
-    };
-    read(0.f);
-    long double energy = 0., active = 0.;
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
-      if (sketch[i].flags[0]) return 0.f;
-      energy += sketch[i].value[0];
-      active += sketch[i].value[1];
-    }
-    if (!(energy > 0. && active > 0.)) return 0.f;
-    const double guess = std::sqrt(3.L * abs_free_offer[0] * energy / active);
-    float anchor = 0.f;
-    if (!normalize_bound(guess, anchor)) return 0.f;
-    read(anchor);
-    long double error = 0.;
-    for (std::size_t i = 0; i < inputs.size(); ++i) error += sketch[i].value[2];
-    const long double expected = active * anchor * anchor / 3.L;
-    const long double coefficient = error / expected;
-    long double variance = 0.;
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
-      const auto departure = sketch[i].value[2] / expected
-          - coefficient * sketch[i].value[1] / active;
-      variance += departure * departure;
-    }
-    const auto size = static_cast<long double>(inputs.size());
-    const auto upper = coefficient + 1.64L * std::sqrt(variance * size / std::max(1.L, size - 1.L));
-    float proposal = anchor;
-    if (upper > 0.) {
-      const auto modeled = double(guess / std::sqrt(upper));
-      if (!normalize_bound(modeled, proposal)) return 0.f;
-    }
-    return proposal;
-  }
-
 
   float repair_abs_free_norm(float half) {
     if (n != (1u << 16)) return 0.f;

@@ -29,6 +29,7 @@
 #include "communication/wire_format.hpp"
 #include "compqsim/circuit_validation.hpp"
 #include "compqsim/execution_session.hpp"
+#include "compression/unified_window_budget.hpp"
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
 #include "runtime/distribution.hpp"
@@ -133,6 +134,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   }
   options.validate();
   validate_circuit(circuit);
+  compression::unified_window::validate_mode();
   const ExecutionSessionInfo info = execution_session_info();
   const int R = info.size;
 

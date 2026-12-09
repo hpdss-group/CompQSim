@@ -1090,7 +1090,7 @@ class HipExecutionContext : public ExecutionContext {
     }
     if (pfpl_preview) {
       codecs_.codec()->configure_abs_rate_stage(abs_rate_energy_, abs_rate_amplitudes_);
-      codecs_.codec()->configure_unified_window_credit(unified_available_credit(), orbit_alias_trial_.enabled(),
+      codecs_.codec()->configure_unified_window_credit(unified_available_credit(),
                                                        unified_affine_direction_,unified_affine_slope_,unified_stage_gain_cap_);
     }
     if (pfpl_preview)
@@ -1114,7 +1114,7 @@ class HipExecutionContext : public ExecutionContext {
     if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
         structure_batch_) {
       const auto moments=unified_pair_moments();
-      if (unified_accepts(moments, count)) {
+      if (unified_accepts(moments)) {
         admitted_structure_moments_=moments;
       } else {
         structure_batch_=false;
@@ -1598,12 +1598,7 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t unified_batches_=0, unified_structure_rejected_=0;
   std::uint64_t unified_alias_rejected_=0;
 
-  long double unified_slot_energy(std::size_t count) const {
-    return abs_rate_amplitudes_ ? static_cast<long double>(abs_rate_energy_) *
-        block_amplitudes_ * count / abs_rate_amplitudes_ : 0.L;
-  }
-
-  bool unified_accepts(compression::unified_window::Moments moments, std::size_t count,
+  bool unified_accepts(compression::unified_window::Moments moments,
                        compression::unified_window::GuardedCreditUpdate* update=nullptr) const {
     namespace uw = compression::unified_window;
     const auto direction=unified_charge_direction();
@@ -1611,7 +1606,7 @@ class HipExecutionContext : public ExecutionContext {
       return uw::guarded_proposal_accepts(moments,direction,unified_affine_slope_,
           pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],unified_available_credit(),unified_stage_gain_cap_,update);
     return uw::accepts(moments, direction, pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2],
-                       uw::allowance(direction, moments.n, unified_slot_energy(count), unified_available_credit()),
+                       uw::allowance(direction, moments.n, unified_available_credit()),
                        unified_affine_slope_);
   }
 
@@ -1634,7 +1629,7 @@ class HipExecutionContext : public ExecutionContext {
         moments.add(trial_quality_[i].moments);
     }
     uw::GuardedCreditUpdate update;
-    if (!unified_accepts(moments,count,&update))
+    if (!unified_accepts(moments,&update))
       throw std::logic_error("unified window writeback exceeded its allowance");
     if (uw::guarded_requested()) {
       // Admission may use a smaller available credit to reserve for an orbit mate.

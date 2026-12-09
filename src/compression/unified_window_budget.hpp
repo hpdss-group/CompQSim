@@ -5,18 +5,23 @@
 #include <cstdlib>
 #include <limits>
 #include <cstring>
+#include <stdexcept>
 
 #include "compression/error_control.hpp"
 
 namespace compqsim::compression::unified_window {
 
-enum class Mode { off, energy, slots, legacy_credit };
+enum class Mode { off, legacy_credit };
+
+inline void validate_mode() {
+  const char* setting=std::getenv("COMPQSIM_UNIFIED_WINDOW_BUDGET");
+  if (setting && (std::strcmp(setting,"energy")==0 || std::strcmp(setting,"slots")==0))
+    throw std::invalid_argument("compqsim: COMPQSIM_UNIFIED_WINDOW_BUDGET energy and slots modes are retired");
+}
 
 inline Mode mode() {
   static const auto selected = [] {
     const char* setting = std::getenv("COMPQSIM_UNIFIED_WINDOW_BUDGET");
-    if (setting && std::strcmp(setting, "energy") == 0) return Mode::energy;
-    if (setting && std::strcmp(setting, "slots") == 0) return Mode::slots;
     if (setting && std::strcmp(setting, "legacy-credit") == 0) return Mode::legacy_credit;
     return Mode::off;
   }();
@@ -29,7 +34,7 @@ inline bool affine_requested() {
 }
 
 inline bool uses_earned_credit() {
-  return mode()==Mode::slots || mode()==Mode::legacy_credit;
+  return mode()==Mode::legacy_credit;
 }
 
 struct Moments {
@@ -192,17 +197,10 @@ inline long double credit(long double direction, const Moments& m,
   return direction*m.q-m.error;
 }
 
-inline long double allowance(long double direction, long double n, long double slot_energy,
-                             long double available_credit) {
+inline long double allowance(long double direction, long double n, long double available_credit) {
   const long double energy = direction*n;
   if (mode()==Mode::legacy_credit) return energy+std::max(0.L, available_credit);
-  if (mode()!=Mode::slots || !(slot_energy>0.)) return energy;
-  static const bool floor_to_energy = [] {
-    const char* setting=std::getenv("COMPQSIM_UNIFIED_SLOT_FLOOR");
-    return setting && std::strcmp(setting,"1")==0;
-  }();
-  const auto funded=std::min(direction*slot_energy, energy+std::max(0.L, available_credit));
-  return floor_to_energy ? std::max(energy,funded) : funded;
+  return energy;
 }
 
 inline bool accepts(const Moments& m, long double direction, long double lo, long double hi,

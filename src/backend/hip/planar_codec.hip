@@ -1920,6 +1920,25 @@ struct RateEncodeOptions {
     native->decompress(packets[p].data, length, output);
 #endif
   }
+  template<class DecodeNative>
+  void decode_planar(const compression::PlanarParams& params, const unsigned char* packet,
+                     ComplexView output, DecodeNative decode_native) {
+    float* destination[] = {output.real, output.imaginary};
+    std::size_t offset = 0;
+    for (unsigned plane = 0; plane < 2; ++plane) {
+      const auto& desc = params.planes[plane];
+      if (desc.kind == PlaneKind::kZero) {
+        checked(hipMemsetAsync(destination[plane], 0, n * sizeof(float), stream), "decode zero plane");
+      } else if (desc.kind == PlaneKind::kRaw) {
+        checked(hipMemcpyAsync(destination[plane], packet + offset, desc.payload_len,
+                               hipMemcpyDeviceToDevice, stream), "decode Raw plane");
+      } else {
+        decode_native(packet + offset, desc.payload_len, desc.error_bound, destination[plane], plane);
+      }
+      offset += desc.payload_len;
+    }
+  }
+
   PlanarEncodeResult encode_interleaved(ConstComplexView input, double bound) {
     PlanarEncodeStats stats;
     auto started = Clock::now();
@@ -2545,26 +2564,16 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
     } else {
       const auto* params = std::get_if<compression::PlanarParams>(&meta.params);
       if (!params) throw std::invalid_argument("compqsim: missing planar codec parameters");
-      float* destination[2] = {output.real, output.imaginary};
-      std::size_t offset = 0;
-      for (unsigned plane = 0; plane < 2; ++plane) {
-        const auto& desc = params->planes[plane];
-        if (desc.kind == PlaneKind::kZero) {
-          checked(hipMemsetAsync(destination[plane], 0, p.n * sizeof(float), p.stream), "decode zero plane");
-        } else if (desc.kind == PlaneKind::kRaw) {
-          checked(hipMemcpyAsync(destination[plane], static_cast<const unsigned char*>(packet) + offset,
-                                 desc.payload_len, hipMemcpyDeviceToDevice, p.stream), "decode Raw plane");
-        } else {
-          float effective = 0.0f;
-          if (desc.payload_len > p.packets[plane].bytes || !normalize_bound(desc.error_bound, effective) ||
-              double(effective) != desc.error_bound)
-            throw std::invalid_argument("compqsim: native payload exceeds decode capacity");
-          checked(hipMemcpyAsync(p.packets[plane].data, static_cast<const unsigned char*>(packet) + offset,
-                                 desc.payload_len, hipMemcpyDeviceToDevice, p.stream), "align native decode packet");
-          p.decompress_plane(plane, desc.payload_len, desc.error_bound, destination[plane]);
-        }
-        offset += desc.payload_len;
-      }
+      p.decode_planar(*params, static_cast<const unsigned char*>(packet), output,
+          [&](const unsigned char* source, std::size_t length, double bound, float* destination, unsigned plane) {
+            float effective = 0.0f;
+            if (length > p.packets[plane].bytes || !normalize_bound(bound, effective) ||
+                double(effective) != bound)
+              throw std::invalid_argument("compqsim: native payload exceeds decode capacity");
+            checked(hipMemcpyAsync(p.packets[plane].data, source, length, hipMemcpyDeviceToDevice,
+                                   p.stream), "align native decode packet");
+            p.decompress_plane(plane, length, bound, destination);
+          });
     }
   }
   checked(hipStreamSynchronize(p.stream), "finish decode");
@@ -2632,21 +2641,7 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
       } else {
         const auto* params = std::get_if<compression::PlanarParams>(&meta.params);
         if (!params) throw std::invalid_argument("compqsim: missing native planar parameters");
-        float* output[] = {item.output.real, item.output.imaginary};
-        std::size_t offset = 0;
-        for (unsigned plane = 0; plane < 2; ++plane) {
-          const auto& desc = params->planes[plane];
-          if (desc.kind == PlaneKind::kZero) {
-            checked(hipMemsetAsync(output[plane], 0, p.n * sizeof(float), p.stream),
-                    "decode zero plane");
-          } else if (desc.kind == PlaneKind::kRaw) {
-            checked(hipMemcpyAsync(output[plane], packet + offset, desc.payload_len,
-                                   hipMemcpyDeviceToDevice, p.stream), "decode Raw plane");
-          } else {
-            add_native(packet + offset, desc.payload_len, desc.error_bound, output[plane], plane);
-          }
-          offset += desc.payload_len;
-        }
+        p.decode_planar(*params, packet, item.output, add_native);
       }
     }
 

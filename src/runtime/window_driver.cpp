@@ -1430,7 +1430,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       group_order.emplace(it, orbit_mask.flip);
     }
     const std::uint64_t bpg = it.blocks_per_group();
-    const std::uint64_t group_count = it.group_count();
     // 有效工作集范围 = 当前 Stage 的组规模(Gate/Scale/扫描按此作用)。
     context.set_valid_range(bpg << b);
 

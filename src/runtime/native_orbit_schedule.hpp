@@ -47,20 +47,6 @@ class GroupSchedule {
     return (visit & 1) ? representative ^ group_xor_ : representative;
   }
 
-  std::uint64_t partner_group(std::uint64_t group) const {
-    if (group >= group_count_) {
-      throw std::out_of_range("compqsim: orbit group is outside the stage");
-    }
-    return group ^ group_xor_;
-  }
-
-  std::uint64_t partner_slot(std::uint64_t slot) const {
-    if (slot >= slot_count_) {
-      throw std::out_of_range("compqsim: orbit slot is outside the stage group");
-    }
-    return slot ^ slot_xor_;
-  }
-
   // Quality records arrive in visit order. Restore the native group/slot
   // reduction order in place so a schedule-only experiment preserves rounding.
   template<class Record>

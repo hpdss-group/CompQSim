@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "pfpl_relax_native.hpp"
+#include "pfpl/batch_backend.hpp"
 #include <hippfpl/dither_grid.hpp>
 
 namespace native_real_pfpl {
@@ -77,120 +78,27 @@ __global__ void compact(const float* original, const byte* scratch, const Chunk*
   for (unsigned i = threadIdx.x; i < length; i += blockDim.x) dest[i] = source[offset + i];
 }
 
-// The Rice packet variant retains the existing QABS words and chunk geometry.
-inline constexpr unsigned batch_rice_bit = 0x8000u;
-inline constexpr unsigned batch_extent_mask = 0x7fffu;
-inline constexpr unsigned batch_rice_tag = 0x45434952u;
-inline constexpr int batch_rice_group = 512;
-inline constexpr int batch_rice_groups = CS / (4 * batch_rice_group);
-inline constexpr int batch_rice_directory = 2 * batch_rice_groups;
-inline constexpr int batch_rice_min = batch_rice_directory + batch_rice_groups * (1 + batch_rice_group / 8);
-inline constexpr unsigned batch_escape = 1u << 23;
-inline constexpr int batch_rice_size_bits = 20;
-inline constexpr int batch_rice_size_mask = (1 << batch_rice_size_bits) - 1;
-
-inline __host__ __device__ unsigned rice_u16(const unsigned char* p) {
-  return unsigned(p[0]) | (unsigned(p[1]) << 8);
-}
-inline __host__ __device__ unsigned rice_u32(const unsigned char* p) {
-  return rice_u16(p) | (rice_u16(p + 2) << 16);
-}
-inline __host__ __device__ void rice_put16(unsigned char* p, unsigned value) {
-  p[0] = value;
-  p[1] = value >> 8;
-}
-inline __host__ __device__ void rice_put32(unsigned char* p, unsigned value) {
-  rice_put16(p, value);
-  rice_put16(p + 2, value >> 16);
-}
-
-struct RiceGroup {
-  const unsigned char* remainder;
-  const unsigned char* unary;
-  const unsigned char* escapes;
-  unsigned k, unary_bytes, escape_count;
-};
-
-// Parse only after the outer extent check. Bounds are checked before loads.
-inline __host__ __device__ bool rice_group(const unsigned char* chunk, unsigned bytes,
-                                           unsigned group, RiceGroup& result) {
-  const auto start = rice_u16(chunk + 2 * group);
-  const auto end = group + 1 == batch_rice_groups ? bytes : rice_u16(chunk + 2 * (group + 1));
-  if (start < batch_rice_directory || (!group && start != batch_rice_directory) ||
-      end <= start || end > bytes) return false;
-  const auto tag = chunk[start];
-  const unsigned k = tag & 31u;
-  if (k > 22 || (tag & 0x60u)) return false;
-  unsigned offset = start + 1;
-  unsigned escapes = 0;
-  if (tag & 0x80u) {
-    if (end - offset < 2) return false;
-    escapes = rice_u16(chunk + offset);
-    if (!escapes || escapes > batch_rice_group) return false;
-    offset += 2;
-  }
-  const auto rest = unsigned(batch_rice_group) * k / 8;
-  const auto escape_bytes = 6u * escapes;
-  if (rest + escape_bytes + batch_rice_group / 8 > end - offset) return false;
-  const auto unary_bytes = end - offset - rest - escape_bytes;
-  if (unary_bytes > 5u * batch_rice_group / 8) return false;
-  result = {chunk + offset, chunk + offset + rest, chunk + end - escape_bytes, k, unary_bytes, escapes};
-  return true;
-}
-
-inline __host__ __device__ unsigned rice_remainder(RiceGroup group, unsigned symbol) {
-  if (group.k == 0) return 0;
-  const unsigned bit = symbol * group.k;
-  const unsigned start = bit / 8;
-  const unsigned shift = bit % 8;
-  unsigned value = 0;
-  for (unsigned i = 0; 8 * i < shift + group.k; ++i)
-    value |= unsigned(group.remainder[start + i]) << (8 * i);
-  return (value >> shift) & ((1u << group.k) - 1u);
-}
-
-inline __device__ bool rice_group_valid(RiceGroup group) {
-  unsigned count = 0;
-  int previous = -1;
-  // With at least one escape, its placeholder must be a canonical zero word.
-  unsigned escaped = 0;
-  auto lane = escaped < group.escape_count ? rice_u16(group.escapes) : batch_rice_group;
-  if (escaped < group.escape_count && lane >= batch_rice_group) return false;
-  for (unsigned i = 0; i < group.unary_bytes; ++i) {
-    unsigned bits = group.unary[i];
-    while (bits) {
-      const int position = 8 * i + __ffs(bits) - 1;
-      const auto quotient = unsigned(position - previous - 1);
-      if (count >= batch_rice_group || quotient >= (batch_escape >> group.k)) return false;
-      if (count == lane) {
-        if (quotient || rice_remainder(group, count) ||
-            rice_u32(group.escapes + 6 * escaped + 2) < batch_escape) return false;
-        const auto last = lane;
-        ++escaped;
-        lane = escaped < group.escape_count ? rice_u16(group.escapes + 6 * escaped) : batch_rice_group;
-        if (escaped < group.escape_count && (lane <= last || lane >= batch_rice_group)) return false;
-      }
-      ++count;
-      previous = position;
-      bits &= bits - 1;
-    }
-  }
-  return count == batch_rice_group && escaped == group.escape_count &&
-         unsigned(previous) / 8 + 1 == group.unary_bytes;
-}
-
-inline __device__ unsigned rice_wave_sum(unsigned value) {
-  for (int delta = 32; delta; delta >>= 1) value += __shfl_xor(value, delta, 64);
-  return value;
-}
-
-inline __device__ unsigned rice_wave_prefix(unsigned value, unsigned lane) {
-  for (int delta = 1; delta < 64; delta <<= 1) {
-    const auto prior = __shfl_up(value, delta, 64);
-    if (lane >= unsigned(delta)) value += prior;
-  }
-  return value;
-}
+// Real packets use the plain Rice layout and reject predictor metadata.
+using hippfpl::detail::batch_escape;
+using hippfpl::detail::batch_extent_mask;
+using hippfpl::detail::batch_rice_bit;
+using hippfpl::detail::batch_rice_group;
+using hippfpl::detail::batch_rice_groups;
+using hippfpl::detail::batch_rice_directory;
+using hippfpl::detail::batch_rice_min;
+using hippfpl::detail::batch_rice_tag;
+using hippfpl::detail::RiceGroup;
+using hippfpl::detail::rice_emit_chunk;
+using hippfpl::detail::rice_group;
+using hippfpl::detail::rice_group_valid;
+using hippfpl::detail::rice_layout;
+using hippfpl::detail::rice_quote_labels;
+using hippfpl::detail::rice_remainder;
+using hippfpl::detail::rice_u16;
+using hippfpl::detail::rice_u32;
+using hippfpl::detail::rice_wave_prefix;
+using hippfpl::detail::rice_wave_sum;
+static_assert(CS == hippfpl::detail::batch_chunk_bytes);
 
 struct RicePlan {
   unsigned k, escapes, unary, wire_offset, scratch_offset;
@@ -211,92 +119,18 @@ __device__ unsigned rice_chunk_quote(const unsigned* words, RicePlan* plans, uns
   }
   sum = rice_wave_sum(sum);
   escapes = rice_wave_sum(escapes);
-  // 512 labels. Use the integer high bit of the sum to bound the exact
-  // minimizer to three adjacent widths. (The sum fits unsigned, 512*(2^23-1).)
-  const int center = sum ? 31 - __clz(sum) - 9 : 0;
-  unsigned best = ~0u, best_k = 0, best_unary = 0;
-  for (int delta = -1; delta <= 1; ++delta) {
-    const auto k = unsigned(max(0, min(22, center + delta)));
-    unsigned quotient = 0;
-    for (unsigned j = 0; j < 8; ++j) quotient += labels[j] >> k;
-    quotient = rice_wave_sum(quotient);
-    const auto unary = (batch_rice_group + quotient + 7) / 8;
-    const auto packed = batch_rice_group * k / 8 + unary;
-    if (packed <= best) {
-      best = packed;
-      best_k = k;
-      best_unary = unary;
-    }
-  }
-  if (lane == 0) plans[group] = {best_k, escapes, best_unary, 0, 0};
+  const auto best = rice_quote_labels(labels, sum);
+  if (lane == 0) plans[group] = {best.k, escapes, best.unary, 0, 0};
   __syncthreads();
   if (threadIdx.x == 0) {
     unsigned pos = batch_rice_directory, scratch_pos = 0;
-    for (int g = 0; g < batch_rice_groups; ++g) {
-      auto& p = plans[g];
-      p.wire_offset = pos;
-      p.scratch_offset = scratch_pos;
-      pos += 1 + (p.escapes ? 2 + 6 * p.escapes : 0) + batch_rice_group * p.k / 8 + p.unary;
-      scratch_pos += batch_rice_group * p.k / 32 + (p.unary + 3) / 4;
-    }
+    for (int g = 0; g < batch_rice_groups; ++g)
+      rice_layout(plans[g], pos, scratch_pos);
     *total = pos;
   }
   __syncthreads();
   return *total;
 }
-
-__device__ void rice_emit(const unsigned* words, const RicePlan* plans, unsigned* scratch, byte* packet) {
-  const unsigned group = threadIdx.x / 64;
-  const unsigned lane = threadIdx.x & 63u;
-  const auto p = plans[group];
-  const auto* data = words + group * batch_rice_group + 8 * lane;
-  auto* packed = scratch + p.scratch_offset;
-  auto* unary = packed + batch_rice_group * p.k / 32;
-  const unsigned words_used = batch_rice_group * p.k / 32 + (p.unary + 3) / 4;
-  for (unsigned j = lane; j < words_used; j += 64) packed[j] = 0;
-  unsigned values[8];
-  unsigned bits = 0, escapes = 0;
-  for (unsigned j = 0; j < 8; ++j) {
-    values[j] = data[j];
-    const bool escaped = values[j] >= batch_escape;
-    bits += 1 + (escaped ? 0 : (values[j] >> p.k));
-    escapes += escaped;
-  }
-  auto bit = rice_wave_prefix(bits, lane) - bits;
-  auto escape = rice_wave_prefix(escapes, lane) - escapes;
-  auto* group_wire = packet + p.wire_offset;
-  auto* remainder = group_wire + 1 + (p.escapes ? 2 : 0);
-  auto* escapes_wire = remainder + batch_rice_group * p.k / 8 + p.unary;
-  if (lane == 0) {
-    rice_put16(packet + 2 * group, p.wire_offset);
-    group_wire[0] = p.k | (p.escapes ? 0x80u : 0);
-    if (p.escapes) rice_put16(group_wire + 1, p.escapes);
-  }
-  __syncthreads();
-  for (unsigned j = 0; j < 8; ++j) {
-    const auto symbol = 8 * lane + j;
-    auto value = values[j];
-    if (value >= batch_escape) {
-      rice_put16(escapes_wire + 6 * escape, symbol);
-      rice_put32(escapes_wire + 6 * escape + 2, value);
-      ++escape;
-      value = 0;
-    }
-    bit += value >> p.k;
-    atomicOr(unary + bit / 32, 1u << (bit % 32));
-    ++bit;
-    if (p.k && value) {
-      value &= (1u << p.k) - 1;
-      const auto start = symbol * p.k;
-      atomicOr(packed + start / 32, value << (start % 32));
-      if (start % 32 + p.k > 32) atomicOr(packed + start / 32 + 1, value >> (32 - start % 32));
-    }
-  }
-  __syncthreads();
-  const auto* body = reinterpret_cast<const byte*>(packed);
-  for (unsigned j = lane; j < batch_rice_group * p.k / 8 + p.unary; j += 64) remainder[j] = body[j];
-}
-
 
 // A different label transport must preserve the original Raw decisions.
 __global__ __launch_bounds__(TPB) void pack_rice_chunks(
@@ -315,7 +149,7 @@ __global__ __launch_bounds__(TPB) void pack_rice_chunks(
     words[i]=labels[std::size_t(blockIdx.x)*kChunkScalars+i];
   __syncthreads();
   const auto bytes=rice_chunk_quote(words,plans,&extent);
-  rice_emit(words,plans,words+kChunkScalars,scratch+std::size_t(blockIdx.x)*CS);
+  rice_emit_chunk<false>(words,plans,words+kChunkScalars,scratch+std::size_t(blockIdx.x)*CS);
   if (!threadIdx.x) chunks[blockIdx.x]={bytes,1u,0u};
 }
 
@@ -360,7 +194,7 @@ __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
     unsigned* failures,bool fast_reload,float2* aos,float gain,bool scaled,bool fast_math) {
   const unsigned group_index=threadIdx.x/64u,lane=threadIdx.x%64u;
   RiceGroup group{};
-  bool invalid=!rice_group(packet,size,group_index,group);
+  bool invalid=!rice_group<false>(packet,size,group_index,group);
   // For exactly 512 delimiters the number of zero bits bounds every gap,
   // independently of remainder words. Keep the full parser for escape groups
   // and wide groups whose quotients need individual range checks.
@@ -463,7 +297,7 @@ __global__ __launch_bounds__(TPB) void pack_cached_real_rice_chunks(
   for (unsigned i=threadIdx.x;i<kChunkScalars;i+=TPB)
     words[i]=labels[std::size_t(blockIdx.x)*kChunkScalars+i];
   __syncthreads();
-  rice_emit(words,groups,words+kChunkScalars,scratch+std::size_t(blockIdx.x)*CS);
+  rice_emit_chunk<false>(words,groups,words+kChunkScalars,scratch+std::size_t(blockIdx.x)*CS);
   if (!threadIdx.x) chunks[blockIdx.x]={plan.bytes,1u,0u};
 }
 

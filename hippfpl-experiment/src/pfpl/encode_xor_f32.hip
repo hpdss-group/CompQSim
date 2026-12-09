@@ -261,23 +261,6 @@ __device__ void rice_lane_words(const unsigned* words, unsigned lane, unsigned b
   }
 }
 
-struct RiceQuote { unsigned k, unary, bytes; };
-
-__device__ RiceQuote rice_quote_labels(const unsigned (&labels)[8], unsigned sum) {
-  const int center = sum ? 31 - __clz(sum) - 9 : 0;
-  RiceQuote best{0, 0, ~0u};
-  for (int delta = -1; delta <= 1; ++delta) {
-    const auto k = unsigned(max(0, min(22, center + delta)));
-    unsigned quotient = 0;
-    for (unsigned j = 0; j < 8; ++j) quotient += labels[j] >> k;
-    quotient = rice_wave_sum(quotient);
-    const auto unary = (batch_rice_group + quotient + 7) / 8;
-    const auto bytes = batch_rice_group * k / 8 + unary;
-    if (bytes <= best.bytes) best = {k, unary, bytes};
-  }
-  return best;
-}
-
 struct RicePlan {
   unsigned k, escapes, unary, wire_offset, scratch_offset;
   unsigned model_bit;
@@ -381,16 +364,13 @@ __device__ unsigned rice_chunk_quote(const unsigned* words, RicePlan* plans, uns
     if constexpr (Predict) *predicted = false;
     for (int g = 0; g < batch_rice_groups; ++g) {
       auto& p = plans[g];
-      p.wire_offset = pos;
-      p.scratch_offset = scratch_pos;
+      rice_layout(p, pos, scratch_pos);
       if constexpr (Predict) {
         if (p.model_bit < batch_rice_no_prediction) {
           pos += 3;
           *predicted = true;
         }
       }
-      pos += 1 + (p.escapes ? 2 + 6 * p.escapes : 0) + batch_rice_group * p.k / 8 + p.unary;
-      scratch_pos += batch_rice_group * p.k / 32 + (p.unary + 3) / 4;
     }
     *total = pos;
   }
@@ -400,76 +380,13 @@ __device__ unsigned rice_chunk_quote(const unsigned* words, RicePlan* plans, uns
 
 template <bool Predict>
 __device__ void rice_emit(const unsigned* words, const RicePlan* plans, unsigned* scratch, byte* packet) {
-  const unsigned group = threadIdx.x / 64;
-  const unsigned lane = threadIdx.x & 63u;
-  const auto p = plans[group];
-  const auto* data = words + group * batch_rice_group + 8 * lane;
-  auto* packed = scratch + p.scratch_offset;
-  auto* unary = packed + batch_rice_group * p.k / 32;
-  const unsigned words_used = batch_rice_group * p.k / 32 + (p.unary + 3) / 4;
-  for (unsigned j = lane; j < words_used; j += 64) packed[j] = 0;
-  unsigned values[8];
-  bool predicted = false;
-  if constexpr (Predict) predicted = p.model_bit < batch_rice_no_prediction;
-  if (predicted) {
-    bool valid;
-    rice_lane_words(words + group * batch_rice_group, lane, p.model_bit, p.model, values, valid);
-  } else {
-    for (unsigned j = 0; j < 8; ++j) values[j] = data[j];
-  }
-  unsigned bits = 0, escapes = 0;
-  for (unsigned j = 0; j < 8; ++j) {
-    const bool escaped = values[j] >= batch_escape;
-    bits += 1 + (escaped ? 0 : (values[j] >> p.k));
-    escapes += escaped;
-  }
-  auto bit = rice_wave_prefix(bits, lane) - bits;
-  auto escape = rice_wave_prefix(escapes, lane) - escapes;
-  auto* group_wire = packet + p.wire_offset;
-  auto* metadata = group_wire + 1 + (predicted ? 3 : 0);
-  auto* remainder = metadata + (p.escapes ? 2 : 0);
-  auto* escapes_wire = remainder + batch_rice_group * p.k / 8 + p.unary;
-  if (lane == 0) {
-    rice_put16(packet + 2 * group, p.wire_offset);
-    group_wire[0] = p.k | (p.escapes ? 0x80u : 0) | (predicted ? batch_rice_predict : 0);
-    if (predicted) {
-      group_wire[1] = p.model_bit;
-      group_wire[2] = static_cast<unsigned char>(p.model.re);
-      group_wire[3] = static_cast<unsigned char>(p.model.im);
-    }
-    if (p.escapes) rice_put16(metadata, p.escapes);
-  }
-  __syncthreads();
-  for (unsigned j = 0; j < 8; ++j) {
-    const auto symbol = 8 * lane + j;
-    auto value = values[j];
-    if (value >= batch_escape) {
-      rice_put16(escapes_wire + 6 * escape, symbol);
-      rice_put32(escapes_wire + 6 * escape + 2, value);
-      ++escape;
-      value = 0;
-    }
-    bit += value >> p.k;
-    atomicOr(unary + bit / 32, 1u << (bit % 32));
-    ++bit;
-    if (p.k && value) {
-      value &= (1u << p.k) - 1;
-      const auto start = symbol * p.k;
-      atomicOr(packed + start / 32, value << (start % 32));
-      if (start % 32 + p.k > 32) atomicOr(packed + start / 32 + 1, value >> (32 - start % 32));
-    }
-  }
-  __syncthreads();
-  const auto* body = reinterpret_cast<const byte*>(packed);
-  for (unsigned j = lane; j < batch_rice_group * p.k / 8 + p.unary; j += 64) remainder[j] = body[j];
+  rice_emit_chunk<Predict>(words, plans, scratch, packet,
+      [](const unsigned* group_words, unsigned lane, const RicePlan& plan, unsigned (&values)[8]) {
+        bool valid;
+        rice_lane_words(group_words, lane, plan.model_bit, plan.model, values, valid);
+      });
 }
 
-
-struct RateChoice {
-  unsigned stock = 0, rice = CS;
-  bool predicted = false;
-  __device__ unsigned bytes() const { return min(stock, rice); }
-};
 
 template <bool Rice, bool Predict>
 __device__ RateChoice capture_quote(const unsigned* words, byte* scratch, RicePlan* plans,

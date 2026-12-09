@@ -12,7 +12,6 @@
 // 保留余量 = max(64 MiB, 总显存 5%);超限抛 std::invalid_argument 并列明细。
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -604,34 +603,6 @@ class HipExecutionContext : public ExecutionContext {
     report_ledger();
   }
 
-  void configure_pfpl_capture(std::size_t stage, unsigned attempt) override {
-    pfpl_capture_active_ = stage == 1 && attempt == 0;
-    pfpl_capture_next_window_ = 0;
-    if (!pfpl_capture_active_) return;
-    const auto* file = std::getenv("COMPQSIM_PFPL_CAPTURE_FILE");
-    if (!file || file[0] != '/' || std::strpbrk(file, "\r\n"))
-      throw std::invalid_argument("compqsim: PFPL capture requires an absolute private file prefix");
-    pfpl_capture_prefix_ = file;
-    const auto* windows = std::getenv("COMPQSIM_PFPL_CAPTURE_WINDOW");
-    std::string_view setting = windows && *windows ? windows : "0";
-    pfpl_capture_windows_.clear();
-    while (true) {
-      const auto comma = setting.find(',');
-      const auto item = setting.substr(0, comma);
-      std::size_t index = 0;
-      const auto end = item.data() + item.size();
-      const auto parsed = std::from_chars(item.data(), end, index);
-      if (parsed.ec != std::errc{} || parsed.ptr != end)
-        throw std::invalid_argument("compqsim: invalid PFPL capture window index list");
-      pfpl_capture_windows_.push_back(index);
-      if (comma == std::string_view::npos) break;
-      setting.remove_prefix(comma + 1);
-    }
-    std::sort(pfpl_capture_windows_.begin(), pfpl_capture_windows_.end());
-    if (std::adjacent_find(pfpl_capture_windows_.begin(), pfpl_capture_windows_.end()) != pfpl_capture_windows_.end())
-      throw std::invalid_argument("compqsim: duplicate PFPL capture window index");
-  }
-
   void append_zero_quality(std::size_t count) override {
     if (!collect_quality_ || exact_trial_ ||
         count > expected_trial_blocks_ - trial_quality_.size()) {
@@ -1117,8 +1088,6 @@ class HipExecutionContext : public ExecutionContext {
           compqsim_final_proof_input(encode_batch_inputs_[offset].aos,ids[offset]);
       }
     }
-    if (pfpl_capture_active_ && count == backend::hip::PlanarCodec::kPfplBatchBlocks)
-      capture_pfpl_window(first_rank);
     if (pfpl_preview) {
       codecs_.codec()->configure_abs_rate_stage(abs_rate_energy_, abs_rate_amplitudes_);
       codecs_.codec()->configure_unified_window_credit(unified_available_credit(),orbit_alias_trial_.enabled(),unified_direction(),
@@ -1285,31 +1254,6 @@ class HipExecutionContext : public ExecutionContext {
 
 
 
-
-  void capture_pfpl_window(std::uint64_t first_rank) {
-    const auto index = pfpl_capture_next_window_++;
-    if (!std::binary_search(pfpl_capture_windows_.begin(), pfpl_capture_windows_.end(), index)) return;
-    const auto blocks = encode_batch_inputs_.size();
-    const auto bytes = blocks * raw_block_bytes_;
-    require_host_capacity(bytes);
-    std::vector<float2> input(blocks * block_amplitudes_);
-    for (std::size_t i = 0; i < blocks; ++i) {
-      hip_check(hipMemcpyAsync(input.data() + i * block_amplitudes_, encode_batch_inputs_[i].aos,
-                               raw_block_bytes_, hipMemcpyDeviceToHost, stream_),
-                "read explicit PFPL stage-2 capture");
-    }
-    hip_check(hipStreamSynchronize(stream_), "finish explicit PFPL stage-2 capture");
-    const auto name = pfpl_capture_prefix_ + "." + std::to_string(index) + ".f32";
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> output(std::fopen(name.c_str(), "wbx"), std::fclose);
-    if (!output || std::fwrite(input.data(), sizeof(float2), input.size(), output.get()) != input.size())
-      throw std::runtime_error("compqsim: failed to write PFPL capture " + name);
-    if (std::fclose(output.release()) != 0)
-      throw std::runtime_error("compqsim: failed to close PFPL capture " + name);
-    std::fprintf(stderr, "PFPL_CAPTURE stage=1 attempt=0 window=%zu first_slot=%llu blocks=%zu "
-                 "bytes=%zu nominal_abs=%.17g target_squared=0 file=%s\n",
-                 index, static_cast<unsigned long long>(first_rank), blocks, std::size_t(bytes),
-                 trial_bound_, name.c_str());
-  }
 
   struct DeviceAdmission {
     std::uint64_t occupied, budget, available;
@@ -1606,10 +1550,6 @@ class HipExecutionContext : public ExecutionContext {
   bool exact_trial_ = false;
   double trial_bound_ = 0.0;
   std::array<double, 3> pfpl_zero_guard_offer_{};
-  bool pfpl_capture_active_ = false;
-  std::size_t pfpl_capture_next_window_ = 0;
-  std::string pfpl_capture_prefix_;
-  std::vector<std::size_t> pfpl_capture_windows_;
   std::size_t expected_trial_blocks_ = 0;
   std::vector<compression::BlockQuality> trial_quality_;
 

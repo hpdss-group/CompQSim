@@ -268,15 +268,6 @@ class SourceRetirement {
   std::uint64_t prefetched_windows_ = 0;
 };
 
-bool pfpl_capture_enabled(const Options& options, int ranks) {
-  const auto* file = std::getenv("COMPQSIM_PFPL_CAPTURE_FILE");
-  if (!file || !*file) return false;
-  if (ranks != 1 || options.codec != compression::kCodecPFPLRaw ||
-      options.fidelity_layout != FidelityLayout::kInterleaved)
-    throw std::invalid_argument("PFPL stage-2 capture requires single-rank PFPLRaw AoS");
-  return true;
-}
-
 enum class PfplNormAblation { kStock, kAlways, kOff };
 
 PfplNormAblation pfpl_norm_ablation(const std::string& codec) {
@@ -1361,7 +1352,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   compression::DynamicLambda compensated_dynamic_state;
   compensated_dynamic_state.projective_response = true;
 
-  const bool pfpl_capture = pfpl_capture_enabled(options, R);
   compression::InvalidCandidateRecovery invalid_recovery;
   const auto norm_ablation = pfpl_norm_ablation(options.codec);
   bool next_response_compensated = false;
@@ -1417,7 +1407,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
         if (!budget_stage_control && !proposal.exact)
           absolute_bound = initial_abs_bound * (proposal.factor / 1.5);
-        if (pfpl_capture) context.configure_pfpl_capture(si, proposal.attempt);
         if (context.native_structure_enabled()) {
           if (proposal.attempt == 0) first_pair_factor = proposal.factor;
           const auto offer = native_structure_offer(options, controller, proposal,
@@ -1926,13 +1915,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
               compensated_dynamic_state.propose(proposal.factor, retry[0], compensated.energy, 0.0);
           }
         }
-      }
-      if (pfpl_capture && si == 1 && proposal.attempt == 0 && me == 0) {
-        const auto& moments = raw_quality.moments;
-        std::fprintf(stderr, "PFPL_CAPTURE_MOMENTS input_energy=%.17g output_energy=%.17g "
-                     "overlap_re=%.17g overlap_im=%.17g residual=%.17g angle=%.17g "
-                     "signed_log_norm=%.17g\n", moments.n, moments.o, moments.d_re, moments.d_im,
-                     moments.e, raw_quality.alpha, raw_quality.log_norm);
       }
       if (!searching) {
         trial.cumulative_log_norm_lower = controller.used_log_norm_lower();

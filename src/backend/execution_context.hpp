@@ -115,7 +115,6 @@ class ExecutionContext {
   // A whole-stage attempt uses one common ABS bound and collects quality before
   // any candidate replaces its source. Exact preserves every FP32 input bit.
   virtual void configure_trial(double bound, bool exact, std::size_t expected_blocks) = 0;
-  virtual void configure_pfpl_capture(std::size_t /*stage*/, unsigned /*attempt*/) {}
   virtual bool native_structure_enabled() const noexcept { return false; }
   virtual void configure_abs_rate_stage(double, std::uint64_t) {}
   virtual void configure_unified_stage_ceiling(double) {}

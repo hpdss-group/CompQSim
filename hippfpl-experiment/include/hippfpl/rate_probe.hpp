@@ -36,7 +36,8 @@ void submit_real_route(const float* values, unsigned blocks, RealRouteOffer offe
                        const RealRouteInput*, RealRouteChunk*, hipStream_t stream);
 
 void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
-                       int* topology, RateChunkSample* samples, hipStream_t stream);
+                       bool measure_residuals, int* topology, RateChunkSample* samples,
+                       hipStream_t stream);
 
 void set_rate_literals(std::uint64_t* flags);
 

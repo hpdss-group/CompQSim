@@ -422,7 +422,7 @@ __device__ double capture_sum(double value, double* partial) {
 }
 
 __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
-                                   float half,
+                                   float half, bool measure_residuals,
                                    const int* topology, RateChunkSample* samples) {
   __shared__ long long work[3 * (CS / sizeof(long long))];
   __shared__ double partial[TPB / 64];
@@ -446,29 +446,32 @@ __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
   __syncthreads();
   const auto bit = unsigned(topology[block]);
   const auto near = capture_quote<true, true>(words, scratch, plans, bit);
-  double error = 0.;
-  for (int i = threadIdx.x; i < scalars; i += TPB) {
-    const double delta = double(source[i]) - reconstruct_selected_word(words[i], 2.f * half);
-    error += delta * delta;
-  }
-  error = capture_sum(error, partial);
-  const double near_error = near.stock == CS ? 0. : error;
-  RateChunkSample record{near_error, error, {}, near.bytes()};
-  for (unsigned j = 0; j < 4; ++j) {
-    const auto stratum = 4u * sample + j;
-    auto mixed = 0x9e3779b9u * (1u + 17u * block + stratum + (11u ^ 0xD3u));
-    mixed ^= mixed >> 16;
-    const auto group = stratum * 16u + mixed % 16u;
-    const auto* dispersed = inputs.blocks[block] + group * batch_rice_group;
-    double res = 0.;
-    for (int i = threadIdx.x; i < batch_rice_group; i += TPB) {
-      const float x = dispersed[i];
-      const auto label = rice_qabs_sample(x, .5f / half, 2.f * half, half);
-      if (label >= batch_escape) continue;
-      const double difference = double(x) - reconstruct_selected_word(label, 2.f * half);
-      res += difference * difference;
+  RateChunkSample record{0., 0., {}, near.bytes()};
+  if (measure_residuals) {
+    double error = 0.;
+    for (int i = threadIdx.x; i < scalars; i += TPB) {
+      const double delta = double(source[i]) - reconstruct_selected_word(words[i], 2.f * half);
+      error += delta * delta;
     }
-    record.dispersed_grid_errors[j] = capture_sum(res, partial);
+    error = capture_sum(error, partial);
+    record.near_error = near.stock == CS ? 0. : error;
+    record.uncompressed_grid_error = error;
+    for (unsigned j = 0; j < 4; ++j) {
+      const auto stratum = 4u * sample + j;
+      auto mixed = 0x9e3779b9u * (1u + 17u * block + stratum + (11u ^ 0xD3u));
+      mixed ^= mixed >> 16;
+      const auto group = stratum * 16u + mixed % 16u;
+      const auto* dispersed = inputs.blocks[block] + group * batch_rice_group;
+      double res = 0.;
+      for (int i = threadIdx.x; i < batch_rice_group; i += TPB) {
+        const float x = dispersed[i];
+        const auto label = rice_qabs_sample(x, .5f / half, 2.f * half, half);
+        if (label >= batch_escape) continue;
+        const double difference = double(x) - reconstruct_selected_word(label, 2.f * half);
+        res += difference * difference;
+      }
+      record.dispersed_grid_errors[j] = capture_sum(res, partial);
+    }
   }
   if (!threadIdx.x) samples[4u * block + sample] = record;
 }
@@ -724,10 +727,11 @@ void submit_real_route(const float* values, unsigned blocks, RealRouteOffer offe
 }
 
 void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
-                       int* topology, RateChunkSample* samples, hipStream_t stream) {
+                       bool measure_residuals, int* topology, RateChunkSample* samples,
+                       hipStream_t stream) {
   rice_nominate<<<count, 256, 0, stream>>>(nullptr, 0, half, topology, inputs);
   checked(hipGetLastError());
-  rate_probe_kernel<<<dim3(4, count), TPB, 0, stream>>>(inputs, half, topology, samples);
+  rate_probe_kernel<<<dim3(4, count), TPB, 0, stream>>>(inputs, half, measure_residuals, topology, samples);
   checked(hipGetLastError());
 }
 

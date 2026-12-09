@@ -1362,9 +1362,9 @@ struct RateEncodeOptions {
     std::array<RateChunkSample, 4 * Width> measured{};
     const auto count = static_cast<unsigned>(inputs.size());
     float last_rate_half=0.f;
-    const auto read = [&](float half) {
+    const auto read = [&](float half, bool measure_residuals) {
       last_rate_half=half;
-      hippfpl::detail::submit_rate_probe(views, count, half, topology, results, stream);
+      hippfpl::detail::submit_rate_probe(views, count, half, measure_residuals, topology, results, stream);
       checked(hipMemcpyAsync(measured.data(), results, records * sizeof(RateChunkSample),
                              hipMemcpyDeviceToHost, stream), "read rate probe sums");
       checked(hipStreamSynchronize(stream), "finish native window rate probe");
@@ -1415,9 +1415,9 @@ struct RateEncodeOptions {
       return estimated+communication::kEnvelopePrefixSize*inputs.size()
           -16.L*std::sqrt(variance);
     };
-    const auto screen_live_quote = [&](RateNomination plan) {
+    const auto screen_live_quote = [&](RateNomination plan, bool measure_residuals) {
       if (!live_quote_screen_limit || !(plan.half>0.f)) return plan;
-      if (plan.half!=last_rate_half) read(plan.half);
+      if (plan.half!=last_rate_half) read(plan.half, measure_residuals);
       plan.screened=lower_live_quote_bytes()>live_quote_screen_limit;
       return plan;
     };
@@ -1446,9 +1446,9 @@ struct RateEncodeOptions {
       ++budget_counters.shifted_moments;
       // A structure challenger can still be screened at the nominated
       // pitch, using the ordinary rate estimate as a heuristic only.
-      return screen_live_quote({half, safe});
+      return screen_live_quote({half, safe}, false);
     }
-    read(seed);
+    read(seed, true);
     const auto near = estimate();
     const auto upper = near.loss + 2.L * near.radius;
     if (early_live_quote_mode && live_quote_screen_limit && upper>=target) {
@@ -1463,7 +1463,7 @@ struct RateEncodeOptions {
     normalize_bound(double(std::sqrt(cap)), safe);
     if (!(upper > 0.) ||
         !normalize_bound(double(seed * std::sqrt(target / upper)), candidate)) candidate = seed;
-    return screen_live_quote({candidate, safe});
+    return screen_live_quote({candidate, safe}, true);
   }
 
   float repair_abs_free_norm(float half) {

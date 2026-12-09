@@ -185,23 +185,19 @@ class Trial {
       };
       std::vector<Replacement> replacements;
       std::vector<compression::BlockQuality> proposed(quality.begin()+first,quality.end());
-      std::vector<bool> proposed_zero;
-      if (within_group) {
-        proposed_zero.reserve(count);
-        for (const auto& block : outputs) proposed_zero.push_back(block.meta.codec==compression::kCodecZero);
-      }
       replacements.reserve(count);
       for (unsigned i=0; i<count; ++i) {
         if (!host_equal_[i]) continue;
         const auto owner=i^slot_xor_;
         if (owner>=count || (within_group && owner==i)) return false;
-        const bool zero=within_group ? proposed_zero[owner] : owner_zero_[owner];
+        // The comparison marks only mates, so the owner keeps its original codec.
+        const bool zero=within_group ? outputs[owner].meta.codec==compression::kCodecZero
+                                     : owner_zero_[owner];
         const auto& block=outputs[i];
         const auto previous=communication::envelope_header_size(block.meta)+block.meta.payload_len;
         const auto cost=communication::kEnvelopePrefixSize+(zero ? 0 : compression::kOrbitAliasParamsBytes);
         if (previous<=cost) continue;
         proposed[i]=within_group ? proposed[owner] : owner_quality_[owner];
-        if (within_group) proposed_zero[i]=zero;
         replacements.push_back({i,owner,zero});
       }
       if (replacements.empty()) return true;

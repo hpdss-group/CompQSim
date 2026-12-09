@@ -31,7 +31,6 @@ struct Stats {
   unsigned joint_attempts = 0, joint_no_interval = 0, joint_remeasured = 0;
   unsigned joint_pass = 0, joint_measure_rejected = 0, joint_v3_fallback = 0, joint_kept = 0;
   unsigned gain_measured = 0, gain_pass = 0, gain_kept = 0;
-  unsigned local_tried = 0, local_pass = 0, local_kept = 0, local_raw_blocks = 0;
   unsigned grid_tried = 0, grid_nonwire = 0, grid_gain = 0, grid_feasible = 0, grid_kept = 0;
   unsigned grid_multi_tried = 0, grid_multi_blocks = 0, grid_multi_feasible = 0;
   unsigned grid_multi_kept = 0, grid_multi_kept_blocks = 0;
@@ -458,14 +457,6 @@ static __global__ void append_gain(const real_pfpl::Block* sizes, byte* packets,
   auto* target = packets + std::size_t(block) * real_pfpl::kStride + size;
   const auto bits = __float_as_uint(gain);
   for (unsigned i = 0; i < wire::gain_bytes; ++i) target[i] = byte(bits >> (8u * i));
-}
-
-static __global__ void write_raw_real(const unsigned* selected, const float* real, byte* packets) {
-  const auto block = blockIdx.x;
-  if (!selected[block]) return;
-  const auto* source = real + std::size_t(block) * kIn;
-  auto* target = reinterpret_cast<float*>(packets + std::size_t(block) * real_pfpl::kStride);
-  for (unsigned i = threadIdx.x; i < kIn; i += threads) target[i] = source[i];
 }
 
 template<class State>
@@ -1160,8 +1151,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     }
   }
   float packet_gain = shifted ? dither_gain : 1.f;
-  std::vector<unsigned> raw_blocks;
-  unsigned raw_count = 0;
   if (!feasible(candidate.total) && p.real_gain) {
     const float gain = propose_gain(candidate.total, p.offer);
     if (gain != 1.f) {
@@ -1188,32 +1177,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     if (!feasible(candidate.total))
       local_grid_selected = try_local_grid(p, source, real, blocks, bound, candidate, repaired, worthwhile);
   }
-  if (!feasible(candidate.total) && p.real_local_raw &&
-      blocks > 1 && p.offer.norm_lo <= 1. && p.offer.norm_hi >= 1.) {
-    ++stats.local_tried;
-    if (measured_bound != bound || measured_gain != 1.f) candidate = read_preview(false);
-    auto localized = candidate;
-    localized.total = {};
-    raw_blocks.resize(blocks);
-    for (unsigned i = 0; i < blocks; ++i) {
-      auto part = p.host_totals[i];
-      if (part.n > 0. && !feasible(part)) {
-        raw_blocks[i] = 1;
-        ++raw_count;
-        const auto size = p.host_sizes[i].stored;
-        localized.bytes += wire::raw_bytes - size + (size == 0 ? pinned::kParameterBytes : 0u);
-        part.m = {part.n, part.n, 0., 0.};
-      }
-      localized.total = add(localized.total, part);
-    }
-    if (raw_count && raw_count < blocks && feasible(localized.total)) {
-      ++stats.local_pass;
-      candidate = localized;
-    } else {
-      raw_blocks.clear();
-      raw_count = 0;
-    }
-  }
   const auto& total = candidate.total;
   const auto stored_bytes = candidate.bytes;
   if (!feasible(total)) {
@@ -1237,7 +1200,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   bool priced_before_pack=false;
   // The preview gives a per-block byte count using the exact Real format.
   // Mixed local repairs keep the existing post-pack comparison.
-  if (deferred_stock && p.live_real_stock_wins && preview && !raw_count && !local_grid_selected) {
+  if (deferred_stock && p.live_real_stock_wins && preview && !local_grid_selected) {
     std::uint64_t preview_bytes=0;
     for (unsigned i=0;i<blocks;++i) {
       const auto& size=p.host_sizes[i];
@@ -1302,26 +1265,11 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     pinned::check(hipGetLastError());
     ++stats.gain_kept;
   }
-  if (raw_count) {
-    pinned::check(hipMemcpyAsync(p.bits.data, raw_blocks.data(), blocks * sizeof(unsigned),
-                                 hipMemcpyHostToDevice, p.queue));
-    hipLaunchKernelGGL(write_raw_real, dim3(blocks), dim3(threads), 0, p.queue,
-                       p.bits.data, real, p.nested.data);
-    pinned::check(hipGetLastError());
-    p.wait();
-    ++stats.local_kept;
-    stats.local_raw_blocks += raw_count;
-  }
   if (local_grid_selected) install_local_grid(p, repaired);
   const auto duration = elapsed();
   std::uint64_t actual_bytes=0;
   for (unsigned i = 0; i < blocks; ++i) {
-    auto size = p.host_sizes[i];
-    if (raw_count && raw_blocks[i]) {
-      size = {wire::raw_bytes, real_pfpl::raw_block};
-      auto& local = p.host_totals[i];
-      local.m = {local.n, local.n, 0., 0.};
-    }
+    const auto size = p.host_sizes[i];
     auto& out = p.results[i];
     out = {};
     out.meta.layout = compression::PayloadLayout::kAoS;
@@ -1462,7 +1410,7 @@ inline void report(Stats& stats) {
       "joint_attempts=%u joint_no_interval=%u joint_remeasured=%u joint_pass=%u "
       "joint_measure_rejected=%u joint_v3_fallback=%u joint_kept=%u "
       "stored=%llu saved=%llu ms=%.6f gain_measured=%u gain_pass=%u gain_kept=%u "
-      "local_tried=%u local_pass=%u local_kept=%u local_raw_blocks=%u "
+      "local_tried=0 local_pass=0 local_kept=0 local_raw_blocks=0 "
       "validation_decodes=0\n",
       stats.windows, stats.eligible, stats.eligible, stats.kept,
       stats.quality_fallback, stats.rate_fallback, stats.direction_only, stats.norm_only,
@@ -1473,8 +1421,7 @@ inline void report(Stats& stats) {
       stats.joint_measure_rejected, stats.joint_v3_fallback, stats.joint_kept,
       static_cast<unsigned long long>(stats.stored),
       static_cast<unsigned long long>(stats.saved), stats.ms,
-      stats.gain_measured, stats.gain_pass, stats.gain_kept, stats.local_tried, stats.local_pass,
-      stats.local_kept, stats.local_raw_blocks);
+      stats.gain_measured, stats.gain_pass, stats.gain_kept);
   stats = {};
 }
 

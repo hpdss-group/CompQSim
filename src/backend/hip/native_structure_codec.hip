@@ -138,7 +138,6 @@ struct NativeStructureCodec::Impl {
       real_direct && (real_grid_multi || enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID"))
       ? std::make_unique<real_codec::LocalGridWorkspace>(
             real_grid_multi ? real_codec::max_local_grid_blocks : 1u) : nullptr;
-  const bool real_local_raw=real_direct && enabled("COMPQSIM_REAL_WIRE_LOCAL_RAW");
   const bool real_preview=real_enabled && (real_direct || enabled("COMPQSIM_REAL_WIRE_PREVIEW"));
   std::unique_ptr<real_codec::RealPreviewReadback> real_preview_readback =
       real_preview && (enabled("COMPQSIM_REAL_PREVIEW_READBACK") ||

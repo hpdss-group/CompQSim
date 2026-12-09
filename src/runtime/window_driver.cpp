@@ -1589,10 +1589,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const bool limits_valid=certified_commit && (proposal.exact || certified_limits.read(context));
       const bool legacy_certified_packet=limits_valid && certified_stage_packet(certified_limits,proposal,raw_quality);
       const auto& moments=raw_quality.moments;
+      const auto stage_gain_cap=stage_gain ? compression::unified_window::guarded_stage_gain_cap(
+          certified_limits.direction,certified_limits.slope,certified_limits.hi) : 0.L;
       const bool certified_packet=limits_valid && (stage_gain
           ? raw_quality.valid && moments.n>0. && compression::unified_window::guarded_proposal_accepts(
               {moments.n,moments.o,moments.e},certified_limits.direction,certified_limits.slope,
-              certified_limits.lo,certified_limits.hi,0.L)
+              certified_limits.lo,certified_limits.hi,0.L,stage_gain_cap)
           : legacy_certified_packet);
       if (options.fidelity_strategy == FidelityStrategy::kRss) {
         std::vector<compression::BlockQuality>().swap(quality_blocks);
@@ -1631,9 +1633,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         std::vector<compression::BlockQuality>().swap(quality_blocks);
         manager.note_external_host_usage(quality_key, 0);
       }
+      const auto common_gain_target=stage_gain
+          ? compression::unified_window::stage_gain_target(certified_limits.hi) : 0.L;
       if (stage_gain && !stage_gain_keep_raw) {
         compensated=stage_common_gain(raw_quality,plan.layout.num_blocks()*plan.layout.block_amplitudes(),
-            compression::unified_window::stage_gain_target(certified_limits.hi));
+            common_gain_target);
       }
       if (!proposal.exact && compensated.valid)
         corrected_accepted = controller.accepts(compensated.quality);
@@ -1717,12 +1721,14 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
             : certified_stage_gain(certified_limits,raw_quality,slots,gain));
         const bool audit=(stage_gain || raw_accepted) && locally_accepted && !invalid_retry_needed;
         if (stage_gain) {
+          // Keep the existing diagnostic even when the cap guard rejects the limits.
+          const auto reported_cap=stage_gain_cap>=0.L ? stage_gain_cap :
+              compression::unified_window::stage_gain_residual_cap(
+                  certified_limits.direction,certified_limits.slope,certified_limits.hi);
           std::fprintf(stderr,"PROOF_STAGE_GAIN stage=%zu raw=%d gain=%.9g n=%.17g q=%.17g e=%.17g "
               "cap=%.17Lg target=%.17Lg packet=%d gain_ok=%d audit=%d\n",si,int(stage_gain_keep_raw),
               double(gain),moments.n,moments.o,moments.e,
-              compression::unified_window::stage_gain_residual_cap(
-                  certified_limits.direction,certified_limits.slope,certified_limits.hi),
-              compression::unified_window::stage_gain_target(certified_limits.hi),
+              reported_cap,common_gain_target,
               int(certified_packet),int(certified_gain),int(audit));
         }
         std::fprintf(stderr,"UNIFIED_CERTIFIED_COMMIT stage=%zu exact=%d packet=%d gain=%d audit=%d retire=%d\n",

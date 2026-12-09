@@ -97,7 +97,7 @@ class PlanarCodec {
                                        long double stage_gain_cap);
   void configure_abs_rate_stage(double energy, std::uint64_t amplitudes);
   void configure_pfpl_zero_guard(double direction, double norm_lo, double norm_hi);
-  void report_block_abs_trial() noexcept;
+  void report_native_trial() noexcept;
   std::size_t decode_native_batch(const std::vector<NativeDecodeItem>& items);
   // Queues a bounded exact AoS packing only; no quality/native work. The
   // caller must retain input and consume the borrowed output before reuse.

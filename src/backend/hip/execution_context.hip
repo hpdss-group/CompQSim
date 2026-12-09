@@ -691,7 +691,7 @@ class HipExecutionContext : public ExecutionContext {
     live_real_quote_={};
     if (shadow_debit_enabled())
       std::fprintf(stderr,"SHADOW_STAGE_END stage=%zu windows=%zu\n",shadow_stage_,shadow_window_);
-    if (auto* codec = codecs_.codec()) codec->report_block_abs_trial();
+    if (auto* codec = codecs_.codec()) codec->report_native_trial();
     if (structure_codec_) structure_codec_->report_trial();
     if (bucket_reload_groups_) {
       std::fprintf(stderr, "PFPL_BUCKET_RELOAD groups=%zu saved_dispatches=%zu\n",

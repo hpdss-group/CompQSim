@@ -114,8 +114,6 @@ __device__ void scan_components_partial(ConstComplexView input, std::size_t n,
         const double value = values[p];
         local.value[0] += value * value;
         local.value[1] += (bits & 0x7fffffffu) != 0u;
-        local.value[5] = fmax(local.value[5], value);
-        local.value[6] = fmax(local.value[6], -value);
       }
       // value[7] is an otherwise unused additive slot. The integer count is
       // exactly representable for every supported native input extent.
@@ -199,8 +197,6 @@ __global__ void validate_native_packet(const unsigned char* packet, std::size_t 
 }
 
 #if COMPQSIM_HIPPFPL
-enum class BlockAbsMode { uniform, energy, energy_stable };
-
 bool needs_rice_readback(std::size_t n, WorkspaceLayout layout, const std::string& codec,
                          std::size_t batch_width) {
   return !batch_width && n == (1u << 16) && layout == WorkspaceLayout::kAoS &&
@@ -213,26 +209,6 @@ bool pfpl_direct_enabled() {
     return value && std::string_view(value) == "1";
   }();
   return enabled;
-}
-
-BlockAbsMode block_abs_mode() {
-  static const auto mode = [] {
-    const auto* value = std::getenv("COMPQSIM_PFPL_BLOCK_ABS");
-    const std::string_view setting = value ? value : "";
-    if (setting == "energy") return BlockAbsMode::energy;
-    if (setting == "energy-stable") return BlockAbsMode::energy_stable;
-    return BlockAbsMode::uniform;
-  }();
-  return mode;
-}
-
-bool valid_quantization_extrema(const Reduction& scan, float bound) {
-  const float inverse = 0.5f / bound;
-  const float highest = std::round(static_cast<float>(scan.value[5]) * inverse);
-  const float lowest = std::round(-static_cast<float>(scan.value[6]) * inverse);
-  // The existing PFPL preflight admits INT_MIN and excludes INT_MAX + 1.
-  return std::isfinite(highest) && std::isfinite(lowest) &&
-         highest < 2147483648.0f && lowest >= -2147483648.0f;
 }
 
 template<std::size_t Width>
@@ -543,11 +519,6 @@ struct PlanarCodec::Impl {
   std::unique_ptr<hippfpl::BatchCodecF32> rice_readback;
   NativeProducerFence reload_ready;
   std::array<std::unique_ptr<NativeBatchSlot>, kWorkerSlots> batch_slots;
-  struct {
-    std::size_t windows = 0, mixed_windows = 0, active = 0, zeros = 0, tighter = 0, looser = 0;
-    std::size_t nominal_identity_windows = 0;
-    double min_scale = std::numeric_limits<double>::infinity(), max_scale = 0., max_envelope = 0.;
-  } block_abs;
   std::size_t validation_previews = 0, validation_physical = 0, preview_raw_fallbacks = 0;
   double direct_target = 0., direct_seed = 0.;
   bool zero_guard_enabled = false;
@@ -750,71 +721,10 @@ struct PlanarCodec::Impl {
   }
 
 #if COMPQSIM_HIPPFPL
-  void apply_block_abs(std::size_t count, float nominal) {
-    long double window_energy = 0., support = 0.;
-    for (std::size_t i = 0; i < count; ++i) {
-      const auto& scan = prepared[i].scan;
-      window_energy += scan.value[0];
-      support += scan.value[1];
-    }
-    ++block_abs.windows;
-    const bool comparable = window_energy > 0. && std::isfinite(window_energy) && support > 0.;
-    const long double mean_density = comparable ? window_energy / support : 0.;
-    const float predecessor = std::nextafter(nominal, 0.f);
-    bool nominal_identity = block_abs_mode() == BlockAbsMode::energy_stable;
-    bool any_predecessor = false;
-    for (std::size_t i = 0; i < count; ++i) {
-      auto& block = prepared[i];
-      const long double active = block.scan.value[1];
-      float effective = nominal;
-      if (comparable && active > 0.) {
-        // Assign each block its share of the window's nominal squared ABS
-        // envelope by energy, then divide by its active scalar count.
-        const long double density = block.scan.value[0] / active;
-        const long double requested = nominal * std::sqrt(density / mean_density);
-        double downward = static_cast<double>(requested);
-        if (downward > requested) downward = std::nextafter(downward, 0.);
-        if (!normalize_bound(downward, effective)) effective = 0.;
-      }
-      block.bound = effective;
-      nominal_identity &= effective == nominal || effective == predecessor;
-      any_predecessor |= effective == predecessor;
-    }
-    // When all mapped bounds fit in the same nominal one-ULP interval,
-    // retain the original uniform quantizer and exact squared ABS envelope.
-    block_abs.nominal_identity_windows += nominal_identity && any_predecessor;
-    long double used = 0.;
-    bool any_changed = false;
-    for (std::size_t i = 0; i < count; ++i) {
-      auto& block = prepared[i];
-      const auto effective = nominal_identity ? nominal : static_cast<float>(block.bound);
-      const auto active = block.scan.value[1];
-      block.bound = effective;
-      block.scan.value[7] = !effective || !valid_quantization_extrema(block.scan, effective);
-      if (active == 0.) {
-        ++block_abs.zeros;
-        continue;
-      }
-      ++block_abs.active;
-      const double scale = double(effective) / nominal;
-      block_abs.min_scale = std::min(block_abs.min_scale, scale);
-      block_abs.max_scale = std::max(block_abs.max_scale, scale);
-      block_abs.tighter += effective < nominal;
-      block_abs.looser += effective > nominal;
-      any_changed |= effective != nominal;
-      used += static_cast<long double>(active) * effective * effective;
-    }
-    block_abs.mixed_windows += any_changed;
-    if (support > 0.) {
-      const double envelope = used / (support * nominal * nominal);
-      block_abs.max_envelope = std::max(block_abs.max_envelope, envelope);
-    }
-  }
-
   template<std::size_t Width>
   double scan_encode_batch(const std::vector<ConstComplexView>& inputs, float eb,
                            DeviceBuffer& scratch, bool measure_density = false,
-                           bool measure_direct = false, bool measure_zero_peak = false, bool set_block_bounds = true) {
+                           bool measure_direct = false, bool measure_zero_peak = false) {
     if (inputs.size() > Width)
       throw std::logic_error("compqsim: encode scan exceeds descriptor capacity");
     const auto start = Clock::now();
@@ -861,7 +771,6 @@ struct PlanarCodec::Impl {
       prepared[i].scan = scans[i];
       prepared[i].has_scan = true;
     }
-    if (measure_density && set_block_bounds) apply_block_abs(inputs.size(), eb);
     const double elapsed = elapsed_ms(start);
     for (std::size_t i = 0; i < inputs.size(); ++i)
       prepared[i].scan_ms = elapsed / inputs.size();
@@ -1091,7 +1000,7 @@ struct PlanarCodec::Impl {
   }
 
   template<std::size_t Width>
-  void collect_prepared_native_checks(double bound, std::size_t streams, bool mixed_bounds,
+  void collect_prepared_native_checks(double bound, std::size_t streams,
                                       PreparedHeaderBatch<Width>& batch) {
     auto& inputs = batch.inputs;
     auto& checks = batch.checks;
@@ -1119,9 +1028,8 @@ struct PlanarCodec::Impl {
         const auto bytes = slot.lengths[index];
         if (count >= checks.size() || !bytes || bytes > slot.requirements.packet_stride)
           throw std::logic_error("compqsim: invalid prepared native validation extent");
-        const double packet_bound = mixed_bounds ? slot.packet_bounds[index] : bound;
         inputs.planes[count] = {slot.packet(index), original[plane],
-                                slot.decoded_plane(index), bytes, packet_bound};
+                                 slot.decoded_plane(index), bytes, bound};
         checks[count++] = &block.plane_checks[plane];
       }
     }
@@ -1130,9 +1038,9 @@ struct PlanarCodec::Impl {
   }
 
   template<std::size_t Width>
-  void check_prepared_native(double bound, std::size_t streams, bool mixed_bounds) {
+  void check_prepared_native(double bound, std::size_t streams) {
     PreparedHeaderBatch<Width> batch;
-    collect_prepared_native_checks(bound, streams, mixed_bounds, batch);
+    collect_prepared_native_checks(bound, streams, batch);
     const auto& inputs = batch.inputs;
     const auto& checks = batch.checks;
     const auto count = batch.count;
@@ -1419,11 +1327,7 @@ struct RateEncodeOptions {
     }
     float eb = 0.0f;
     const bool preview = uses_pfpl_preview();
-    const bool block_bounds = !abs_free_candidate && block_abs_mode() != BlockAbsMode::uniform && codec == compression::kCodecPFPLRaw &&
-                              layout == PayloadLayout::kAoS;
     const bool direct_bound = !abs_free_candidate && direct_target > 0. && preview;
-    if (direct_bound && block_bounds)
-      throw std::logic_error("compqsim: PFPL direct and block ABS modes are separate experiments");
     if ((!preview && inputs.size() < 2) || inputs.empty() || !normalize_bound(bound, eb)) return 0;
     const bool pcodec = codec == compression::kCodecPcodec;
     const bool planar = layout == PayloadLayout::kPlanar;
@@ -1431,7 +1335,7 @@ struct RateEncodeOptions {
       if (!pcodec && n == (1u << 16)) {
         auto& scratch = planar ? concat : trial[0];
         if (direct_bound) scan_direct_batch<PlanarCodec::kScanBatchBlocks>(inputs, eb, scratch);
-        else scan_encode_batch<PlanarCodec::kScanBatchBlocks>(inputs, eb, scratch, block_bounds);
+        else scan_encode_batch<PlanarCodec::kScanBatchBlocks>(inputs, eb, scratch);
       }
       return 0;
     }
@@ -1444,13 +1348,11 @@ struct RateEncodeOptions {
       if (direct_bound) return scan_direct_batch<decltype(shape)::value>(inputs, eb, batch_slots[0]->inputs);
       if (density_scans) return 0.;
       if (abs_free_candidate)
-        return scan_encode_batch<decltype(shape)::value>(inputs, eb, batch_slots[0]->inputs,
-                                                         true, false, false, false);
-      if (zero_guard_enabled && preview && !block_bounds)
+        return scan_encode_batch<decltype(shape)::value>(inputs, eb, batch_slots[0]->inputs, true);
+      if (zero_guard_enabled && preview)
         return scan_zero_guard_batch<decltype(shape)::value>(
             inputs, eb, batch_slots[0]->inputs, certify_zero_guard);
-      return scan_encode_batch<decltype(shape)::value>(inputs, eb, batch_slots[0]->inputs,
-                                                        block_bounds);
+      return scan_encode_batch<decltype(shape)::value>(inputs, eb, batch_slots[0]->inputs);
     });
     const auto per_slot = blocks_per_slot(batch_width);
     // Queue all Pcodec inputs before either worker submits compression.
@@ -1467,7 +1369,6 @@ struct RateEncodeOptions {
                  !block.scan.flags[1] && block.scan.value[7] == 0.0 &&
                  (block.scan.flags[2] || block.scan.flags[3])) {
         block.packet_index[0] = slot.append(reinterpret_cast<const float*>(input.aos), pcodec);
-        if (block_bounds) slot.packet_bounds[block.packet_index[0]] = static_cast<float>(block.bound);
       }
     }
     // A single PFPL scalar stream is faster on its original path.
@@ -1487,12 +1388,9 @@ struct RateEncodeOptions {
       if (!slot->count) continue;
       planes += slot->count;
       const auto* source = pcodec ? static_cast<const float*>(slot->inputs.data) :
-          prepare_pfpl_raw_input(*slot, abs_free_candidate && preview && !block_bounds);
+          prepare_pfpl_raw_input(*slot, abs_free_candidate && preview);
       auto* reconstruction = static_cast<float*>(slot->decoded.data);
-      if (block_bounds) {
-        slot->codec.submit_compression(source, slot->packets.data, slot->count,
-                                       slot->packet_bounds.data(), reconstruction);
-      } else if (preview && abs_free_candidate) {
+      if (preview && abs_free_candidate) {
         std::uint64_t* literal_flags = nullptr;
         if (!compression::unified_window::stage_gain_requested()) {
           slot->prepare_rate_literals();
@@ -1535,13 +1433,13 @@ struct RateEncodeOptions {
       with_batch_width(prepared_count, [&](auto shape) {
         constexpr auto Width = decltype(shape)::value;
         const auto validate = Clock::now();
-        if (fuse_checks && preview && !planar && !pcodec && !block_bounds && n == (1u << 16)) {
+        if (fuse_checks && preview && !planar && !pcodec && n == (1u << 16)) {
           PreparedHeaderBatch<Width> headers;
-          collect_prepared_native_checks(double(eb), planes, false, headers);
+          collect_prepared_native_checks(double(eb), planes, headers);
           decode_ms += elapsed_ms(validate);
           measure_prepared_quality<Width>(double(eb), &headers);
         } else {
-          check_prepared_native<Width>(double(eb), planes, block_bounds);
+          check_prepared_native<Width>(double(eb), planes);
           decode_ms += elapsed_ms(validate);
           if (pcodec || direct_bound || certify_zero_guard || abs_free_candidate)
             measure_prepared_quality<Width>(double(eb));
@@ -1588,7 +1486,7 @@ struct RateEncodeOptions {
       views.blocks[i] = reinterpret_cast<const float*>(inputs[i].aos);
     // The scan at unit pitch is only for current-window energy and support.
     // Actual integer-range guards use the eventual selected pitch.
-    scan_encode_batch<Width>(inputs, 1.f, scratch, true, false, false, false);
+    scan_encode_batch<Width>(inputs, 1.f, scratch, true);
     long double energy = 0., support = 0.;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       const auto& s = prepared[i].scan;
@@ -2310,13 +2208,13 @@ bool PlanarCodec::pfpl_encode_preview_enabled() {
     const auto* value = std::getenv("COMPQSIM_PFPL_ENCODE_SKIP");
     return value && std::string_view(value) == "1";
   }();
-  return enabled || block_abs_mode() != BlockAbsMode::uniform || pfpl_direct_enabled();
+  return enabled || pfpl_direct_enabled();
 #else
   return false;
 #endif
 }
 
-void PlanarCodec::report_block_abs_trial() noexcept {
+void PlanarCodec::report_native_trial() noexcept {
 #if COMPQSIM_HIPPFPL
   auto& reload=impl_->reload_measurements;
   if (reload.batches) {
@@ -2377,16 +2275,6 @@ void PlanarCodec::report_block_abs_trial() noexcept {
                  guard.windows, guard.collapse, guard.recovered, guard.certified, guard.locally_exact,
                  guard.peak_grid, guard.rms_grid, guard.exact_blocks, guard.max_actual_fraction);
     guard = {};
-  }
-  auto& used = impl_->block_abs;
-  if (used.windows) {
-    std::fprintf(stderr, "PFPL_BLOCK_ABS windows=%zu mixed=%zu active=%zu zeros=%zu tighter=%zu "
-                 "looser=%zu min_scale=%.17g max_scale=%.17g max_envelope=%.17g nominal_identity_windows=%zu\n",
-                 used.windows,
-                 used.mixed_windows, used.active, used.zeros, used.tighter, used.looser,
-                 used.active ? used.min_scale : 0., used.max_scale, used.max_envelope,
-                 used.nominal_identity_windows);
-    used = {};
   }
   auto& direct = impl_->direct;
   if (direct.windows) {
@@ -2540,8 +2428,7 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
     // The exact terminal path exits before its scan. Obtain actual Zero
     // flags without generating a new packet or interpreting empty flags.
     with_batch_width(inputs.size(), [&](auto shape) {
-      p.scan_encode_batch<decltype(shape)::value>(inputs,1.f,p.batch_slots[0]->inputs,
-                                                  true,false,false,false);
+      p.scan_encode_batch<decltype(shape)::value>(inputs,1.f,p.batch_slots[0]->inputs,true);
     });
   }
   sizes.resize(inputs.size());

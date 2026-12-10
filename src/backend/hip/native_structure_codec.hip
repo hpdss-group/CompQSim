@@ -174,7 +174,6 @@ struct NativeStructureCodec::Impl {
   const bool real_enabled=enabled("COMPQSIM_REAL_WIRE");
   const bool real_direct=real_enabled && enabled("COMPQSIM_REAL_WIRE_DIRECT");
   const bool real_budget_quote=real_direct && enabled("COMPQSIM_PFPL_REAL_BUDGET_QUOTE");
-  const bool real_joint=real_direct && enabled("COMPQSIM_REAL_WIRE_JOINT");
   const bool real_preview=real_enabled && (real_direct || enabled("COMPQSIM_REAL_WIRE_PREVIEW"));
   std::unique_ptr<real_codec::RealPreviewReadback> real_preview_readback =
       real_preview && enabled("COMPQSIM_REAL_PREVIEW_READBACK")

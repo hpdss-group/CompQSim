@@ -1,9 +1,5 @@
 // Data-only rate estimates. These scratch labels and offsets never enter a
 // packet, its quality certificate, or either production key stream.
-bool shared_rate_v2_enabled() {
-  return shared_prekey_route_enabled() && enabled("COMPQSIM_PROOF_PREKEY_RATE_V2");
-}
-
 struct SharedRoutePitch {
   float real=0.f,stock=0.f;
 };

@@ -3,7 +3,6 @@
 #include "backend.hpp"
 #include "batch_backend.hpp"
 #include <hippfpl/rate_probe.hpp>
-#include <cfloat>
 #include <hippfpl/dither_grid.hpp>
 #include <cerrno>
 #include <cstdint>
@@ -564,109 +563,6 @@ void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratc
   else
     encode_chunks<false, false, false, false><<<grid, TPB, 0, stream>>>(
         input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted);
-  checked(hipGetLastError());
-}
-
-__device__ float real_route_normalize(double requested) {
-  if (!(requested>0.) || !isfinite(requested) || requested>FLT_MAX) return 0.f;
-  float half=float(requested);
-  if (double(half)>requested) half=nextafterf(half,0.f);
-  return half>=FLT_MIN && isfinite(half*2.f) && isfinite(.5f/half) ? half : 0.f;
-}
-
-__device__ float real_route_causal_half(RealRouteOffer offer, unsigned blocks,
-                                       double energy, unsigned active, bool generic) {
-  // V2 is scoped to exact real input. Its target norm is inside the same
-  // corridor that will be used by the native Real reconstruction.
-  const double target=energy*fmin(fmax(1.,offer.norm_lo),offer.norm_hi);
-  const double radial=sqrt(target)-sqrt(energy);
-  const double budget=offer.direction*target-radial*radial;
-  if (!(budget>0.)) return 0.f;
-  const double minimum=fmax(double(FLT_MIN),sqrt(energy)/(2.*0x1p31*(1.-0x1p-18)));
-  const float real=real_route_normalize(fmax(minimum,sqrt(3.*budget/active)));
-  if (!generic || !(real>0.f)) return real;
-
-  double mass=energy;
-  if (offer.mass_mode && offer.stage_amplitudes && offer.stage_energy>0.) {
-    constexpr double complex_per_block=16.*(CS/sizeof(float));
-    const double count=offer.mass_mode==1 ? double(active) : 2.*complex_per_block*blocks;
-    mass=offer.stage_energy*count/(2.*double(offer.stage_amplitudes));
-  }
-  const double stock_direction=fmin(nextafter(1.,0.),offer.direction*mass/energy);
-  const float stock=real_route_normalize(sqrt(3.*stock_direction*energy/active));
-  // Comparing with a finer stock grid systematically favors Real. Give
-  // the stock forecast the wider of both initial grids before screening.
-  return stock>0.f ? fmaxf(real,stock) : 0.f;
-}
-
-// Two disjoint, block-dependent samples. Each Real chunk covers precisely
-// the same amplitudes as the corresponding two interleaved stock chunks.
-__global__ __launch_bounds__(TPB) void real_route_probe(const float* values, unsigned blocks,
-    RealRouteOffer offer, const RealRouteInput* input, RealRouteChunk* output) {
-  __shared__ float half;
-  const unsigned lane=threadIdx.x, block=blockIdx.y, record=blockIdx.x;
-  auto& result=output[block*real_route_records+record];
-  if (!lane) {
-    double energy=0., imaginary=0.;
-    unsigned active=0, template_viable=0;
-    for (unsigned i=0;i<blocks;++i) {
-      energy+=input[i].norm;
-      imaginary+=input[i].imag;
-      active+=input[i].live;
-      template_viable|=input[i].viable;
-    }
-    half=0.f;
-    if (energy>0. && isfinite(energy) && imaginary==0. && active && !template_viable && input[block].live) {
-      const double seed=real_route_causal_half(offer,blocks,energy,active,record%3u!=0u);
-      if (seed>=FLT_MIN && seed<=FLT_MAX/2.f && sqrt(energy)*(.5f/float(seed))<0x1p31*(1.-0x1p-20))
-        half=float(seed);
-    }
-  }
-  __syncthreads();
-  if (half==0.f) {
-    if (!lane) result={0u,0u,0.f};
-    return;
-  }
-
-  constexpr unsigned count=CS/sizeof(float), complex_count=16u*count;
-  const unsigned sample=record/3u, kind=record%3u;
-  const unsigned chunk=(5u*block+3u)%8u+8u*sample;
-  const auto* data=values+2u*std::size_t(block)*complex_count;
-  __shared__ unsigned long long work[2 * (CS / sizeof(unsigned long long))];
-  auto* source=reinterpret_cast<float*>(work);
-  auto* labels=reinterpret_cast<unsigned*>(source+count);
-  unsigned live=0;
-  for (unsigned i=lane;i<count;i+=TPB) {
-    const auto x=kind ? data[(2u*chunk+kind-1u)*count+i] : data[2u*(chunk*count+i)];
-    source[i]=x;
-    live|=__float_as_uint(x)&0x7fffffffu;
-  }
-  if (!__syncthreads_or(live!=0u)) {
-    if (!lane) result={2u,1u,half};
-    return;
-  }
-  int extent=CS;
-  d_QABS_4(extent,reinterpret_cast<byte*>(source),reinterpret_cast<byte*>(labels),half,INFINITY);
-  __syncthreads();
-  // The BIT transition bitmap fits in the original-value half of LDS.
-  auto* scratch=reinterpret_cast<byte*>(source);
-  if (kind) {
-    // Native stock can also choose Rice. This probe keeps all labels on the
-    // same seed and uses the ordinary nonpredictive Rice quote.
-    __shared__ RicePlan plans[batch_rice_groups];
-    const auto rate=capture_quote<true,false>(labels,scratch,plans,batch_rice_no_prediction);
-    if (!lane) result={rate.bytes(),1u,half};
-  } else {
-    __shared__ unsigned waves[TPB/64];
-    const auto rate=stock_chunk_quote(labels,scratch,waves);
-    if (!lane) result={unsigned(rate),1u,half};
-  }
-}
-
-void submit_real_route(const float* values, unsigned blocks, RealRouteOffer offer,
-                       const RealRouteInput* input, RealRouteChunk* output, hipStream_t stream) {
-  real_route_probe<<<dim3(real_route_records,blocks),TPB,0,stream>>>(
-      values,blocks,offer,input,output);
   checked(hipGetLastError());
 }
 

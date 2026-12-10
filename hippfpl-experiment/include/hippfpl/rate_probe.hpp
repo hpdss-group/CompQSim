@@ -24,8 +24,6 @@ struct RealRouteOffer {
 };
 inline constexpr unsigned real_route_samples = 2;
 inline constexpr unsigned real_route_records = 3 * real_route_samples;
-void submit_real_route(const float* values, unsigned blocks, RealRouteOffer offer,
-                       const RealRouteInput*, RealRouteChunk*, hipStream_t stream);
 
 // Four byte-count estimates are written per live 16q AoS block.
 void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,

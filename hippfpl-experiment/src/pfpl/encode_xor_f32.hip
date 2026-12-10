@@ -92,9 +92,6 @@ __global__ void initialize_dither_headers(const float* input, std::size_t input_
     dst[3]=dgrid_mod(static_cast<unsigned long long>(a)*(p*count)+b);
   }
 }
-static thread_local std::uint64_t* rate_literals = nullptr;
-void set_rate_literals(std::uint64_t* flags) { rate_literals = flags; }
-
 namespace {
 
 static_assert(CS == batch_chunk_bytes);
@@ -479,7 +476,8 @@ __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
 template <bool Xor, bool Preview, bool Rice, bool Predict>
 __global__ __launch_bounds__(TPB) void encode_chunks(
     const float* input, unsigned char* scratch, unsigned char* packets, int bytes,
-    std::size_t input_stride, std::size_t packet_stride, float bound, float* preview, int* stock_chunks, const int* predictor_models, std::uint64_t* literals, bool shifted) {
+    std::size_t input_stride, std::size_t packet_stride, float bound, float* preview,
+    int* stock_chunks, const int* predictor_models, bool shifted) {
   __shared__ long long work[3 * (CS / sizeof(long long))];
   auto* in = reinterpret_cast<byte*>(work);
   auto* out = in + CS;
@@ -512,16 +510,8 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
                                              packet * input_stride + base);
     const auto* selected = reinterpret_cast<const int*>(out);
     const float step = 2 * bound;
-    for (int i = threadIdx.x; i < raw_size / int(sizeof(float)); i += TPB) {
+    for (int i = threadIdx.x; i < raw_size / int(sizeof(float)); i += TPB)
       preview_chunk[i] = dgrid_value(selected[i], step, dg,base/sizeof(float)+i);
-      if (literals && raw_size == CS) {
-        const std::uint64_t mask = __ballot(static_cast<unsigned>(selected[i]) >= batch_escape);
-        if (!(threadIdx.x & 63u)) {
-          const auto word = (packet * input_stride + base) / (sizeof(float) * 64) + i / 64;
-          literals[word] = mask;
-        }
-      }
-    }
     __syncthreads();
   }
 
@@ -607,19 +597,19 @@ void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratc
     rice_nominate<<<count, 256, 0, stream>>>(input, input_stride, bound, predictor_models, {},shifted?packets:nullptr,packet_stride);
     checked(hipGetLastError());
     encode_chunks<false, true, true, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, predictor_models, rate_literals,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, predictor_models, shifted);
   } else if (stock_chunks)
     encode_chunks<false, true, true, false><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, nullptr, rate_literals,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, nullptr, shifted);
   else if (preview)
     encode_chunks<false, true, false, false><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, nullptr, nullptr, rate_literals,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, nullptr, nullptr, shifted);
   else if (use_xor)
     encode_chunks<true, false, false, false><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, rate_literals,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted);
   else
     encode_chunks<false, false, false, false><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, rate_literals,shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted);
   checked(hipGetLastError());
 }
 

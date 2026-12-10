@@ -39,6 +39,4 @@ void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
                        bool measure_residuals, int* topology, RateChunkSample* samples,
                        hipStream_t stream);
 
-void set_rate_literals(std::uint64_t* flags);
-
 }  // namespace hippfpl::detail

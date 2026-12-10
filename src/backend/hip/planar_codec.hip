@@ -221,63 +221,6 @@ __global__ void scan_encode_batch_kernel(EncodeScanViews<Width> views, std::size
 }
 
 
-// The preview contains the exact FP32 decoder value for the selected label.
-// Integer labels are within 22 bits, so nearest inversion with an FP64
-// division recovers the original integer. Verify the inverse before use.
-static __device__ __forceinline__ void rescale_abs_free_integer_chunk(
-    const std::uint64_t* literals, float* preview, unsigned char* packet,
-    float previous, float updated, unsigned* unsuitable) {
-  constexpr unsigned kChunkBytes = 16384;
-  constexpr unsigned kChunkScalars = kChunkBytes / sizeof(float);
-  const auto length = compression::native_packet_le(packet + 16 + 2 * blockIdx.x, 2) & 0x7fffu;
-  if (!blockIdx.x && !threadIdx.x) {
-    const auto bits = __float_as_uint(updated);
-    for (unsigned i = 0; i < 4; ++i) packet[8 + i] = static_cast<unsigned char>(bits >> (8 * i));
-  }
-  if (length == kChunkBytes) return;
-  for (unsigned lane = threadIdx.x; lane < kChunkScalars; lane += blockDim.x) {
-    const auto index = blockIdx.x * kChunkScalars + lane;
-    if ((literals[index / 64] >> (index % 64)) & 1u) continue;
-    const auto q = preview[index];
-    const auto dg=hippfpl::detail::dgrid_read(packet);
-    if(dg.on){
-      if (hippfpl::detail::dgrid_zero_slot(dg,index) || (dg.mixed && q==0.f)) continue;
-      const double u=hippfpl::detail::dgrid_offset(dg,index);
-      const int k=int(nearbyint(double(q)/(2.*previous)+u));
-      const auto word=hippfpl::detail::dgrid_zz(k)+unsigned(dg.mixed);
-      if(word>=(1u<<23) || __float_as_uint(hippfpl::detail::dgrid_value(word,2*previous,dg,index))!=__float_as_uint(q)){
-        atomicOr(unsuitable,1u);continue;
-      }
-      preview[index]=hippfpl::detail::dgrid_value(word,2*updated,dg,index);
-      continue;
-    }
-    const double label = nearbyint(double(q) / (2. * previous));
-    if (!(label > -(1 << 22) && label < (1 << 22)) ||
-        __float_as_uint(__fmul_rn(float(label), 2.f * previous)) != __float_as_uint(q)) {
-      atomicOr(unsuitable, 1u);
-      continue;
-    }
-    preview[index] = __fmul_rn(float(label), 2.f * updated);
-  }
-}
-
-static __global__ void rescale_abs_free_integer_packet(
-    const std::uint64_t* literals, float* preview, unsigned char* packet,
-    float previous, float updated, unsigned* unsuitable) {
-  rescale_abs_free_integer_chunk(literals,preview,packet,previous,updated,unsuitable);
-}
-
-struct NormRepairLaunch {
-  struct Packet { const std::uint64_t* literals; float* preview; unsigned char* bytes; };
-  Packet packets[PlanarCodec::kPfplBatchBlocks];
-};
-
-static __global__ void rescale_abs_free_integer_batch(
-    NormRepairLaunch batch, float previous, float updated, unsigned* unsuitable) {
-  const auto& packet=batch.packets[blockIdx.y];
-  rescale_abs_free_integer_chunk(packet.literals,packet.preview,packet.bytes,previous,updated,unsuitable);
-}
-
 __global__ void reduce_final_encode_batch(const Reduction* partial, unsigned count,
                                          Reduction* out) {
   __shared__ Reduction shared[kThreads];
@@ -826,8 +769,6 @@ struct PlanarCodec::Impl {
 
   std::size_t fused_check_windows = 0, fused_check_packets = 0;
 
-  std::size_t batch_norm_repairs = 0, batch_norm_avoided = 0;
-
   static bool fused_checks_enabled() {
     static const bool enabled = [] {
       const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_FUSED_CHECKS");
@@ -1072,14 +1013,12 @@ struct PlanarCodec::Impl {
 
 
 struct RateEncodeOptions {
-  explicit RateEncodeOptions(std::uint64_t* flags) {
+  RateEncodeOptions() {
     static const bool enable=[] { const char* p=std::getenv("COMPQSIM_DITHER_GRID");return p && std::string_view(p)=="1"; }();
     hippfpl::detail::set_dither_grid_scope(enable);
-    hippfpl::detail::set_rate_literals(flags);
   }
   ~RateEncodeOptions() {
     hippfpl::detail::set_dither_grid_scope(false);
-    hippfpl::detail::set_rate_literals(nullptr);
   }
 };
 
@@ -1211,12 +1150,7 @@ struct RateEncodeOptions {
           prepare_pfpl_raw_input(*slot, abs_free_candidate && preview);
       auto* reconstruction = static_cast<float*>(slot->decoded.data);
       if (preview && abs_free_candidate) {
-        std::uint64_t* literal_flags = nullptr;
-        if (!compression::unified_window::stage_gain_requested()) {
-          slot->prepare_rate_literals();
-          literal_flags = slot->literal_flags(0);
-        }
-        const RateEncodeOptions options(literal_flags);
+        const RateEncodeOptions options;
         slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction);
       } else if (preview) {
         slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction);
@@ -1458,87 +1392,14 @@ struct RateEncodeOptions {
     return screen_live_quote({candidate, safe}, true);
   }
 
-  float repair_abs_free_norm(float half) {
-    if (n != (1u << 16)) return 0.f;
-    long double total_n = 0., fixed_q = 0., packed_q = 0.;
-    for (std::size_t i = 0; i < prepared_count; ++i) {
-      const auto& block = prepared[i];
-      const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
-      const auto index = block.packet_index[0];
-      const auto input = block.scan.value[0];
-      total_n += input;
-      if (index < 0 || slot.lengths[index] + compression::kInterleavedParamsBytes >= n * sizeof(float2)) {
-        fixed_q += input;
-        continue;
-      }
-      if (!block.quality_ready || block.plane_checks[0].invalid_header) return 0.f;
-      const auto m = unpack_quality(block.quality, nullptr).moments;
-      if (m.nonfinite) return 0.f;
-      packed_q += m.o;
-    }
-    // Nominate a scale towards Q/N=1 using the whole native packet as
-    // an approximation. Its literal subset stays fixed on device. Exact
-    // FP32 joint acceptance handles any resulting nomination error.
-    if (!(packed_q > 0. && total_n > fixed_q)) return 0.f;
-    const auto g = std::sqrt((total_n-fixed_q) / packed_q);
-    float improved = 0.f;
-    if (!normalize_bound(double(half * g), improved) || improved == half) return 0.f;
-    if (shadow_selection_enabled()) shadow_measure_repair(half,improved,packed_q);
-
-    auto* flag = static_cast<unsigned*>(batch_slots[0]->inputs.data);
-    checked(hipMemsetAsync(flag, 0, sizeof(unsigned), stream), "clear fixed-label repair validation");
-    static const bool batch_repair=[] {
-      const auto* flag=std::getenv("COMPQSIM_PFPL_BATCH_NORM_REPAIR");
-      return flag && std::string_view(flag)=="1";
-    }();
-    const bool use_batch=batch_repair && prepared_count<=PlanarCodec::kPfplBatchBlocks;
-    NormRepairLaunch batch{};
-    unsigned batch_count=0;
-    for (std::size_t i = 0; i < prepared_count; ++i) {
-      auto& block = prepared[i];
-      const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
-      const auto index = block.packet_index[0];
-      if (index < 0 || slot.lengths[index] + compression::kInterleavedParamsBytes >= n * sizeof(float2)) continue;
-      if (use_batch) {
-        batch.packets[batch_count++]={slot.literal_flags(index),slot.decoded_plane(index),slot.packet(index)};
-      } else {
-        hipLaunchKernelGGL(rescale_abs_free_integer_packet, dim3(unsigned(n * sizeof(float2) / 16384)), dim3(256),
-                          0, stream, slot.literal_flags(index),
-                          slot.decoded_plane(index), slot.packet(index), half, improved, flag);
-      }
-      block.bound = improved;
-    }
-    if (batch_count) {
-      const auto grid=dim3(unsigned(n*sizeof(float2)/16384),batch_count);
-      hipLaunchKernelGGL(rescale_abs_free_integer_batch,grid,dim3(256),0,stream,
-                         batch,half,improved,flag);
-      ++batch_norm_repairs;
-      batch_norm_avoided+=batch_count-1;
-    }
-    checked(hipGetLastError(), "launch fixed-label norm repair");
-    unsigned unsuitable = 0;
-    checked(hipMemcpyAsync(&unsuitable, flag, sizeof(unsigned), hipMemcpyDeviceToHost, stream),
-            "read fixed-label norm repair validation");
-    checked(hipStreamSynchronize(stream), "finish fixed-label norm repair validation");
-    if (unsuitable) return 0.f;
-    with_batch_width(prepared_count, [&](auto shape) {
-      measure_prepared_quality<decltype(shape)::value>(double(improved));
-    });
-    return improved;
-  }
-
-  bool certify_abs_free_window(std::size_t& reason) {
+  bool certify_abs_free_window() {
     shadow_current_e=shadow_unknown;
-    shadow_quality_n=shadow_quality_q=shadow_quality_e=std::numeric_limits<long double>::quiet_NaN();
     long double n_total = 0., q_total = 0., error = 0.;
     bool coded = false;
     for (std::size_t i = 0; i < prepared_count; ++i) {
       auto& block = prepared[i];
       const auto input_energy = block.scan.value[0];
-      if (!std::isfinite(input_energy) || block.scan.flags[0] || block.scan.flags[1]) {
-        reason = 2;
-        return false;
-      }
+      if (!std::isfinite(input_energy) || block.scan.flags[0] || block.scan.flags[1]) return false;
       const auto index = block.packet_index[0];
       const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
       n_total += input_energy;
@@ -1546,29 +1407,15 @@ struct RateEncodeOptions {
         q_total += input_energy;
         continue;
       }
-      if (!block.quality_ready || block.plane_checks[0].invalid_header) {
-        reason = 2;
-        return false;
-      }
+      if (!block.quality_ready || block.plane_checks[0].invalid_header) return false;
       const auto measured = unpack_quality(block.quality, nullptr).moments;
-      if (measured.nonfinite || !(measured.e >= 0. && measured.o >= 0.)) {
-        reason = 2;
-        return false;
-      }
+      if (measured.nonfinite || !(measured.e >= 0. && measured.o >= 0.)) return false;
       coded = true;
       q_total += measured.o;
       error += measured.e;
     }
-    if (shadow_selection_enabled()) {
-      shadow_current_e=shadow_upper(error);
-      shadow_quality_n=n_total;
-      shadow_quality_q=q_total;
-      shadow_quality_e=error;
-    }
-    if (!coded || !(n_total > 0. && q_total > 0.)) {
-      reason = 2;
-      return false;
-    }
+    if (shadow_selection_enabled()) shadow_current_e=shadow_upper(error);
+    if (!coded || !(n_total > 0. && q_total > 0.)) return false;
     const auto unified_mode=compression::unified_window::mode();
     const bool legacy_direction_ok=error <= abs_rate_window_direction * q_total;
     const bool unified_direction_ok=unified_allows(n_total,q_total,error);
@@ -1577,7 +1424,6 @@ struct RateEncodeOptions {
         ? legacy_direction_ok : unified_direction_ok && legacy_direction_ok;
     const bool norm_ok = stage_common_gain ||
         (q_total >= abs_free_offer[1] * n_total && q_total <= abs_free_offer[2] * n_total);
-    reason = (!direction_ok ? 1u : 0u) + (!norm_ok ? 3u : 0u);
     return direction_ok && norm_ok;
   }
 
@@ -1589,20 +1435,16 @@ struct RateEncodeOptions {
     std::size_t early_handoffs = 0, redundant_handoffs = 0;
     std::size_t shifted_moments = 0;
 
-    std::size_t shadow_retry=0,shadow_repair_checked=0,shadow_repair_changed=0,shadow_repair_accepted=0;
+    std::size_t shadow_retry=0;
     std::size_t shadow_exact_after_draw=0,shadow_selected=0,shadow_observed=0,shadow_chunks=0;
     long double shadow_stage_raw2=0.L;
   } budget_counters;
 
-  unsigned shadow_attempts=0,shadow_repair_checked=0,shadow_repair_changed=0;
+  unsigned shadow_attempts=0;
   double shadow_first_e=shadow_unknown,shadow_current_e=shadow_unknown;
   std::size_t shadow_ordinal=0,shadow_native=0,shadow_observed=0,shadow_raw=0;
   std::size_t shadow_raw_blocks=0,shadow_zeros=0;
   long double shadow_window_raw2=0.L;
-
-  std::array<PreparedPlaneCheck, PlanarCodec::kPcodecBatchBlocks> shadow_before_repair{};
-  double shadow_old_half=shadow_unknown,shadow_new_half=shadow_unknown;
-  double shadow_repair_q=shadow_unknown,shadow_repair_norm=shadow_unknown;
 
   void shadow_trace_proposal(float half) {
     for (std::size_t i=0;i<prepared_count;++i) {
@@ -1625,41 +1467,12 @@ struct RateEncodeOptions {
     }
   }
 
-  bool shadow_first_repair_accepted=false;
-  void shadow_measure_repair(float old_half, float new_half, long double packed_q) {
-    shadow_old_half=old_half;
-    shadow_new_half=new_half;
-    shadow_repair_q=shadow_upper(packed_q);
-    shadow_repair_norm=shadow_unknown;
-    if (shadow_attempts==1) {
-      for (std::size_t i=0;i<prepared_count;++i)
-        shadow_before_repair[i]=prepared[i].plane_checks[0];
-    }
-    if (!std::isnormal(old_half) || !std::isnormal(new_half) ||
-        old_half<=0.f || new_half<=0.f || !std::isfinite(2.f*old_half) ||
-        !std::isfinite(2.f*new_half) || !std::isfinite(shadow_repair_q) || shadow_repair_q<0.)
-      return;
-    // Same integer and dither offset on each changed coordinate; literals and
-    // original raw chunks stay fixed. Bound FP32 rounding and underflow in both
-    // reconstructions. Sum positive terms outward, including numeric Q readback.
-    const auto up=[](long double v) {
-      return std::nextafter(v,std::numeric_limits<long double>::infinity());
-    };
-    constexpr long double r=0x1p-23L,eps=0x1p-126L;
-    const long double h=old_half,hp=new_half;
-    const long double ratio=up(hp/h),drift=up(std::abs(hp-h)/h);
-    const long double allowance=up(eps*up(std::sqrt(2.L*n*prepared_count)));
-    const long double xnorm=up(up(up(std::sqrt((long double)shadow_repair_q))+allowance)/(1.L-r));
-    const long double coefficient=up(drift+up(r*up(1.L+ratio)));
-    shadow_repair_norm=shadow_upper(up(up(coefficient*xnorm)+up(2.L*allowance)));
-  }
-  long double shadow_quality_n=0.L,shadow_quality_q=0.L,shadow_quality_e=0.L;
   void shadow_prepared(bool exact) {
     if (!shadow_selection_enabled()) return;
     shadow_prepared_e=exact ? 0. : shadow_current_e;
-    std::fprintf(stderr,"SHADOW_PREPARED ordinal=%zu attempts=%u repair_checked=%u repair_changed=%u "
+    std::fprintf(stderr,"SHADOW_PREPARED ordinal=%zu attempts=%u repair_checked=0 repair_changed=0 "
         "first_e_upper=%.17g final_e_upper=%.17g exact=%d\n",shadow_ordinal,shadow_attempts,
-        shadow_repair_checked,shadow_repair_changed,shadow_first_e,shadow_prepared_e,int(exact));
+        shadow_first_e,shadow_prepared_e,int(exact));
   }
 
 
@@ -1693,8 +1506,7 @@ struct RateEncodeOptions {
     ++budget_counters.windows;
     if (shadow_selection_enabled()) {
       shadow_ordinal=budget_counters.windows;
-      shadow_attempts=shadow_repair_checked=shadow_repair_changed=0;
-      shadow_first_repair_accepted=false;
+      shadow_attempts=0;
       shadow_native=shadow_observed=shadow_raw=shadow_raw_blocks=shadow_zeros=0;
       shadow_window_raw2=0.L;
       shadow_prepared_e=shadow_first_e=shadow_current_e=shadow_unknown;
@@ -1758,31 +1570,8 @@ struct RateEncodeOptions {
                                   reuse_density ? density_scans.data() : nullptr, fused_checks_enabled());
       budget_density_reused += reuse_density;
       if (shadow_selection_enabled()) shadow_trace_proposal(half);
-      std::size_t reason = 0;
-      bool valid = certify_abs_free_window(reason);
+      const bool valid = certify_abs_free_window();
       if (shadow_selection_enabled() && shadow_attempts==1) shadow_first_e=shadow_current_e;
-      if (!valid && reason >= 3) {
-        if (shadow_selection_enabled()) { ++shadow_repair_checked; ++budget_counters.shadow_repair_checked; }
-        const auto prior_n=shadow_quality_n,prior_q=shadow_quality_q,prior_e=shadow_quality_e;
-        if (repair_abs_free_norm(half)) {
-          if (shadow_selection_enabled()) { ++shadow_repair_changed; ++budget_counters.shadow_repair_changed; }
-          valid=certify_abs_free_window(reason);
-          if (shadow_selection_enabled() && valid) ++budget_counters.shadow_repair_accepted;
-          if (shadow_selection_enabled()) {
-            if (shadow_attempts==1 && valid) shadow_first_repair_accepted=true;
-            std::fprintf(stderr,"SHADOW_REPAIR_MOMENTS ordinal=%zu attempt=%u accepted=%d "
-                "n=%.17g q0=%.17g e0=%.17g q1=%.17g e1=%.17g same_n=%d\n",
-                shadow_ordinal,shadow_attempts,int(valid),double(prior_n),double(prior_q),
-                double(prior_e),double(shadow_quality_q),double(shadow_quality_e),
-                int(prior_n==shadow_quality_n));
-            const long double delta=shadow_repair_norm;
-            std::fprintf(stderr,"SHADOW_REPAIR_DETAIL ordinal=%zu attempt=%u accepted=%d old_half=%.17g "
-                "new_half=%.17g packed_q_upper=%.17g slots=%zu delta_l2_upper=%.17g delta2_upper=%.17g\n",
-                shadow_ordinal,shadow_attempts,int(valid),shadow_old_half,shadow_new_half,
-                shadow_repair_q,std::size_t(2*n*prepared_count),shadow_repair_norm,shadow_upper(delta*delta));
-          }
-        }
-      }
       if (!valid) {
         ++budget_counters.rejected;
         next_prepared = prepared_count;
@@ -2051,11 +1840,10 @@ void PlanarCodec::report_native_trial() noexcept {
         budget.windows, budget.nearest, budget.safe, budget.exact,
         budget.tries, budget.rejected, budget.consumed, budget.nomination_ms);
   if (shadow_selection_enabled() && budget.windows) {
-    std::fprintf(stderr,"SHADOW_SELECTION attempts=%zu retry_attempts=%zu rejected=%zu repair_checked=%zu "
-        "repair_changed=%zu repair_accepted=%zu exact_after_draw=%zu selected_native=%zu observed_native=%zu "
+    std::fprintf(stderr,"SHADOW_SELECTION attempts=%zu retry_attempts=%zu rejected=%zu repair_checked=0 "
+        "repair_changed=0 repair_accepted=0 exact_after_draw=%zu selected_native=%zu observed_native=%zu "
         "uncovered_native=%zu raw_chunks=%zu raw_scalars=%zu raw_delta2_upper=%.17g\n",budget.tries,
-        budget.shadow_retry,budget.rejected,budget.shadow_repair_checked,budget.shadow_repair_changed,
-        budget.shadow_repair_accepted,budget.shadow_exact_after_draw,budget.shadow_selected,budget.shadow_observed,
+        budget.shadow_retry,budget.rejected,budget.shadow_exact_after_draw,budget.shadow_selected,budget.shadow_observed,
         budget.shadow_selected-budget.shadow_observed,budget.shadow_chunks,budget.shadow_chunks*4096,
         shadow_upper(budget.shadow_stage_raw2));
   }
@@ -2068,10 +1856,6 @@ void PlanarCodec::report_native_trial() noexcept {
   if (impl_->fused_check_windows)
     std::fprintf(stderr, "PFPL_BUDGET_FUSED_CHECKS windows=%zu packets=%zu\n",
                  impl_->fused_check_windows, impl_->fused_check_packets);
-  if (impl_->batch_norm_repairs)
-    std::fprintf(stderr,"PFPL_BATCH_NORM_REPAIR windows=%zu avoided_launches=%zu\n",
-                 impl_->batch_norm_repairs,impl_->batch_norm_avoided);
-  impl_->batch_norm_repairs=impl_->batch_norm_avoided=0;
   impl_->fused_check_windows = impl_->fused_check_packets = 0;
   const auto& direct_input = impl_->direct_input_stats;
   if (direct_input.inspected_slots)
@@ -2317,20 +2101,18 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
   if (shadow_selection_enabled() && final_proof_use_stock) {
     final_proof_use_stock=false;
     const auto& y=result.quality.moments;
-    std::fprintf(stderr,"PROOF_STOCK stage=%zu trial=%u block=%llu ordinal=%zu try=%u repaired=%d "
+    std::fprintf(stderr,"PROOF_STOCK stage=%zu trial=%u block=%llu ordinal=%zu try=%u repaired=0 "
         "half=%.17g kind=%s n=%.17g q=%.17g e=%.17g\n",final_proof_stage,final_proof_attempt,
         static_cast<unsigned long long>(final_proof_id(block.input.aos)),p.shadow_ordinal,p.shadow_attempts,
-        int(p.shadow_attempts==1 && p.shadow_first_repair_accepted),double(block.bound),
+        double(block.bound),
         result.meta.codec.c_str(),y.n,y.o,y.e);
   }
   if (shadow_selection_enabled() && p.shadow_ordinal) {
     if (result.meta.codec==compression::kCodecPFPLRaw) {
       ++p.shadow_native;
-      const bool repaired=p.shadow_attempts==1 && p.shadow_first_repair_accepted;
-      const auto& check=repaired ? p.shadow_before_repair[index] : block.plane_checks[0];
-      const double original_half=repaired ? p.shadow_old_half : double(block.bound);
+      const auto& check=block.plane_checks[0];
       const auto* params=std::get_if<compression::InterleavedParams>(&result.meta.params);
-      if (p.shadow_attempts==1 && params && check.shadow_observed && check.shadow_half==original_half) {
+      if (p.shadow_attempts==1 && params && check.shadow_observed && check.shadow_half==double(block.bound)) {
         ++p.shadow_observed;
         p.shadow_raw+=check.shadow_chunks;
         if (check.shadow_raw2!=0.)

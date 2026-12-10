@@ -1231,7 +1231,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   const bool retire_source = certified_retirement_requested();
   const bool stage_gain_enabled=compression::unified_window::stage_gain_requested();
   if (stage_gain_enabled && !certified_commit)
-    throw std::invalid_argument("stage common gain requires the guarded certified RSS pilot");
+    throw std::invalid_argument("stage common gain requires guarded certified compression");
   if (retire_source && !certified_commit)
     throw std::invalid_argument("certified source retirement requires the certified commit arm");
   if (certified_commit &&

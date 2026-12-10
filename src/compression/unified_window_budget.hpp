@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "compression/error_control.hpp"
+#include "compression/fidelity_policy.hpp"
 
 namespace compqsim::compression::unified_window {
 
@@ -117,7 +118,9 @@ inline bool guarded_accepts(const Moments& m,long double direction,long double s
 inline bool stage_gain_requested() {
   static const bool enabled=[] {
     const auto* setting=std::getenv("COMPQSIM_PROOF_STAGE_GAIN");
-    return setting && std::strcmp(setting,"1")==0;
+    if (setting && std::strcmp(setting,"1")==0) return true;
+    const auto* certified=std::getenv("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
+    return certified && std::strcmp(certified,"1")==0 && triangle_comparison_requested();
   }();
   return enabled;
 }

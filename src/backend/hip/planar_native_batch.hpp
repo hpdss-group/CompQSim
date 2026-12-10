@@ -75,5 +75,24 @@ struct NativeBatchSlot {
   }
 };
 
+struct NativeBatchDrain {
+  template<std::size_t Workers>
+  NativeBatchDrain(hipStream_t stream,
+                   const std::array<std::unique_ptr<NativeBatchSlot>, Workers>& slots)
+      : stream(stream), slots(slots.data()), workers(Workers) {}
+
+  ~NativeBatchDrain() {
+    if (complete) return;
+    static_cast<void>(hipStreamSynchronize(stream));
+    for (std::size_t worker = 0; worker < workers; ++worker)
+      static_cast<void>(hipStreamSynchronize(slots[worker]->worker.handle));
+  }
+
+  hipStream_t stream;
+  const std::unique_ptr<NativeBatchSlot>* slots;
+  std::size_t workers;
+  bool complete = false;
+};
+
 }  // namespace compqsim::backend::hip
 #endif

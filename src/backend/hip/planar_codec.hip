@@ -4,6 +4,7 @@
 #include "communication/wire_format.hpp"
 #include "backend/hip/planar_device_buffer.hpp"
 #include "backend/hip/planar_native_batch.hpp"
+#include "backend/hip/planar_native_reload.hpp"
 #include "backend/hip/planar_native_scalar.hpp"
 #include "backend/hip/planar_reduction.hpp"
 #include "backend/hip/planar_quality.hpp"
@@ -177,14 +178,6 @@ __global__ void unpack_planes(const float2* input, std::size_t n, ComplexView ou
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step)
     store<WorkspaceLayout::kSoA>(output, i, input[i]);
   return;
-}
-
-// The same bounded byte validator serves host ingress and device decode.
-__device__ bool valid_native_packet(const unsigned char* packet, std::size_t stored,
-                                    std::size_t n, bool pcodec, double eb) {
-  const auto bound_bits = pcodec ? static_cast<unsigned long long>(__double_as_longlong(eb))
-                                : static_cast<unsigned long long>(__float_as_uint(float(eb)));
-  return compression::native_packet_valid(packet, stored, n * sizeof(float), pcodec, bound_bits);
 }
 
 __global__ void validate_native_packet(const unsigned char* packet, std::size_t stored,
@@ -363,44 +356,6 @@ __global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std
   return;
 }
 
-struct NativeReloadPlane {
-  const unsigned char* packet;
-  float* output;
-  std::size_t bytes;
-  double bound;
-};
-template<std::size_t Width>
-struct NativeReloadBatch {
-  NativeReloadPlane planes[Width]{};
-};
-
-template<std::size_t Width>
-__global__ void gather_native_reload(NativeReloadBatch<Width> batch, unsigned char* packets,
-                                    std::size_t stride, std::size_t values, bool pcodec,
-                                    unsigned* invalid) {
-  const unsigned plane = blockIdx.x;
-  const auto input = batch.planes[plane];
-  if (invalid && !blockIdx.y && !threadIdx.x)
-    invalid[plane] = !valid_native_packet(input.packet, input.bytes, values, pcodec, input.bound);
-  if (!packets) return;
-  auto* packet = packets + plane * stride;
-  for (std::size_t i = std::size_t(blockIdx.y) * blockDim.x + threadIdx.x;
-       i < input.bytes; i += std::size_t(gridDim.y) * blockDim.x)
-    packet[i] = input.packet[i];
-  return;
-}
-
-template<std::size_t Width>
-__global__ void scatter_native_reload(NativeReloadBatch<Width> batch, const float* decoded,
-                                     std::size_t values) {
-  const unsigned plane = blockIdx.x;
-  auto* output = batch.planes[plane].output;
-  const auto* input = decoded + plane * values;
-  for (std::size_t i = std::size_t(blockIdx.y) * blockDim.x + threadIdx.x;
-       i < values; i += std::size_t(gridDim.y) * blockDim.x)
-    output[i] = input[i];
-  return;
-}
 #endif
 
 struct PreparedPlaneCheck {
@@ -1022,18 +977,6 @@ struct RateEncodeOptions {
   }
 };
 
-  struct DrainBatchOnError {
-    Impl& impl;
-    bool complete = false;
-    ~DrainBatchOnError() {
-      if (complete) return;
-      static_cast<void>(hipStreamSynchronize(impl.stream));
-      for (const auto& slot : impl.batch_slots)
-        static_cast<void>(hipStreamSynchronize(slot->worker.handle));
-    }
-  };
-
-
   struct DirectInputStats {
     std::size_t inspected_slots = 0, direct_slots = 0, direct_packets = 0;
     std::uint64_t avoided_bytes = 0;
@@ -1100,7 +1043,7 @@ struct RateEncodeOptions {
       return 0;
     }
 
-    DrainBatchOnError drain{*this};
+    NativeBatchDrain drain{stream, batch_slots};
     for (auto& slot : batch_slots) slot->count = 0;
     const auto started = Clock::now();
     bool certify_zero_guard = false;
@@ -1637,7 +1580,7 @@ struct RateEncodeOptions {
       auto& slot = *batch_slots[0];
       if (length > slot.requirements.packet_stride)
         throw std::invalid_argument("compqsim: Rice packet exceeds native reload stride");
-      DrainBatchOnError drain{*this};
+      NativeBatchDrain drain{stream, batch_slots};
       checked(hipMemcpyAsync(slot.packets.data, packets[p].data, length, hipMemcpyDeviceToDevice,
                              slot.worker.handle), "gather singleton Rice packet");
       slot.lengths[0] = length;
@@ -2300,7 +2243,6 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
       throw std::logic_error("compqsim: native reload overlaps prepared encoding");
     std::array<NativeReloadBatch<Width>, kWorkerSlots> batches{};
     std::array<std::size_t, kWorkerSlots> counts{};
-    std::array<std::array<unsigned, Width>, kWorkerSlots> invalid{};
 
     static const bool fast_reload=[] {
       const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_FAST_RELOAD");
@@ -2309,10 +2251,7 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
     const bool b16_aos=p.codec==compression::kCodecPFPLRaw && p.n==(1u<<16) &&
                        p.layout==PayloadLayout::kAoS && p.workspace_layout==WorkspaceLayout::kAoS;
     const bool fast=b16_aos && fast_reload;
-    std::array<std::array<float, Width>, kWorkerSlots> required_bounds{};
-
-    Impl::DrainBatchOnError drain{p};
-    const bool pfpl = p.codec != compression::kCodecPcodec;
+    NativeBatchDrain drain{p.stream, p.batch_slots};
     for (std::size_t i = 0; i < items.size(); ++i) {
       const auto& item = items[i];
       const auto& meta = *item.meta;
@@ -2336,8 +2275,6 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
           throw std::logic_error("compqsim: native reload slot exceeds descriptor capacity");
         const auto index = count++;
         batches[slot_index].planes[index] = {packet, output, length, bound};
-        slot.lengths[index] = length;
-        if (fast) required_bounds[slot_index][index]=effective;
       };
       const auto* packet = static_cast<const unsigned char*>(item.device_payload);
       if (meta.layout == PayloadLayout::kAoS) {
@@ -2352,109 +2289,23 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
       }
     }
 
-    // Enqueue the dependency on both workers without waiting on the host.
-    checked(hipEventRecord(p.reload_ready.event, p.stream), "record native reload producer");
-    std::size_t streams = 0, active_workers = 0;
-    for (std::size_t i = 0; i < kWorkerSlots; ++i) {
-      if (!counts[i] || (pfpl && counts[i] == 1)) continue;
-      streams += counts[i];
-      ++active_workers;
-      auto& slot = *p.batch_slots[i];
-      // The inactive encoder input staging doubles as the per-packet guard
-      // output. The outer checks run before the native parser sees the packet.
-      auto* guard = static_cast<unsigned*>(slot.inputs.data);
-      checked(hipStreamWaitEvent(slot.worker.handle, p.reload_ready.event, 0),
-              "order native reload gather after producer");
-      hipLaunchKernelGGL((gather_native_reload<Width>), dim3(counts[i], 4), dim3(kThreads),
-                         0, slot.worker.handle, batches[i],
-                         static_cast<unsigned char*>(slot.packets.data),
-                         slot.requirements.packet_stride, p.native_values, !pfpl, fast ? nullptr : guard);
-      checked(hipGetLastError(), "native reload gather/guard launch");
-      if (fast) {
-        slot.codec.submit_decompression_with_bounds(slot.packets.data, slot.lengths.data(),
-            static_cast<float*>(slot.decoded.data), counts[i], required_bounds[i].data());
-      } else {
-        checked(hipMemcpyAsync(invalid[i].data(), guard, counts[i] * sizeof(unsigned),
-                               hipMemcpyDeviceToHost, slot.worker.handle), "read native reload guards");
-      }
-    }
-
-    const auto submit_guards=[&](std::size_t i) {
-      auto& slot=*p.batch_slots[i];
-      auto* guard=static_cast<unsigned*>(slot.inputs.data);
-      hipLaunchKernelGGL((gather_native_reload<Width>), dim3(counts[i]), dim3(kThreads),
-                         0, slot.worker.handle, batches[i], nullptr, std::size_t(0),
-                         p.native_values, false, guard);
-      checked(hipGetLastError(), "native reload failure guard launch");
-      checked(hipMemcpyAsync(invalid[i].data(), guard, counts[i]*sizeof(unsigned),
-                             hipMemcpyDeviceToHost, slot.worker.handle), "read native reload failure guards");
-    };
-    const auto finish_guards=[&](std::size_t i) {
-      checked(hipStreamSynchronize(p.batch_slots[i]->worker.handle), "finish native reload guard");
-      for (std::size_t packet=0; packet<counts[i]; ++packet)
-        if (invalid[i][packet])
-          throw std::invalid_argument("compqsim: invalid native plane header or extent");
-    };
-    if (!fast)
-      for (std::size_t i=0; i<kWorkerSlots; ++i) {
-        if (!counts[i] || (pfpl && counts[i]==1)) continue;
-        auto& slot=*p.batch_slots[i];
-        finish_guards(i);
-        slot.codec.submit_decompression(slot.packets.data, slot.lengths.data(),
-            static_cast<float*>(slot.decoded.data), counts[i]);
-      }
-
-    // The bounded native parser checks these same PFPL header fields and
-    // exact FP32 bounds before the device decoder may write its scratch.
-    // Keep the legacy error distinction by replaying only the outer guard
-    // on a failure, before any output is scattered to the workspace.
-    std::array<std::array<int, Width>, kWorkerSlots> decode_statuses{};
-    bool decode_failed=false;
-    for (std::size_t i=0; i<kWorkerSlots; ++i) {
-      if (!counts[i] || (pfpl && counts[i]==1)) continue;
-      auto& codec=p.batch_slots[i]->codec;
-      if (!fast) {
-        codec.finish_decompression();
-        continue;
-      }
-      codec.finish_decompression(decode_statuses[i].data());
-      for (std::size_t packet=0; packet<counts[i]; ++packet)
-        decode_failed |= decode_statuses[i][packet]!=0;
-    }
-    if (decode_failed) {
-      for (std::size_t i=0; i<kWorkerSlots; ++i)
-        if (counts[i]>1) submit_guards(i);
-      for (std::size_t i=0; i<kWorkerSlots; ++i)
-        if (counts[i]>1) finish_guards(i);
-      for (std::size_t i=0; i<kWorkerSlots; ++i)
-        for (std::size_t packet=0; packet<counts[i]; ++packet)
-          if (decode_statuses[i][packet])
-            throw std::runtime_error("Invalid PFPL batch packet at slot " + std::to_string(packet));
-    }
-    // Do not publish data from either native slot until all statuses pass.
-    for (std::size_t i = 0; i < kWorkerSlots; ++i) {
-      if (!counts[i]) continue;
-      if (pfpl && counts[i] == 1) {
-        const auto& plane = batches[i].planes[0];
-        checked(hipMemcpyAsync(p.packets[0].data, plane.packet, plane.bytes,
-                               hipMemcpyDeviceToDevice, p.stream), "align singleton native reload");
-        p.decompress_plane(0, plane.bytes, plane.bound, plane.output);
-        continue;
-      }
-      auto* decoded = static_cast<const float*>(p.batch_slots[i]->decoded.data);
-      hipLaunchKernelGGL((scatter_native_reload<Width>), dim3(counts[i], 4), dim3(kThreads),
-                         0, p.stream, batches[i], decoded, p.native_values);
-      checked(hipGetLastError(), "native reload scatter launch");
-    }
-    checked(hipStreamSynchronize(p.stream), "finish native reload scatter");
-    if (fast && streams) {
-      auto& metrics=p.reload_measurements;
-      ++metrics.batches;
-      metrics.workers+=active_workers;
-      metrics.blocks+=streams;
-    }
+    // Layout expansion can enqueue Raw or Zero plane copies. Hand their
+    // outstanding stream work to the reload operator with the native planes.
     drain.complete = true;
-    return streams;
+    const auto result = reload_native_batches(batches, counts, p.batch_slots, p.stream,
+        p.reload_ready.event, p.native_values, p.codec != compression::kCodecPcodec, fast,
+        [&](const NativeReloadPlane& plane) {
+          checked(hipMemcpyAsync(p.packets[0].data, plane.packet, plane.bytes,
+                                 hipMemcpyDeviceToDevice, p.stream), "align singleton native reload");
+          p.decompress_plane(0, plane.bytes, plane.bound, plane.output);
+        });
+    if (fast && result.streams) {
+      auto& metrics = p.reload_measurements;
+      ++metrics.batches;
+      metrics.workers += result.workers;
+      metrics.blocks += result.streams;
+    }
+    return result.streams;
   };
   if (items.size() >= 2 && width) return with_batch_width(width, decode_batch);
 #endif

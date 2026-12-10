@@ -109,16 +109,11 @@ class HipExecutionContext : public ExecutionContext {
       const bool lossy = compression::is_lossy_codec(options_.codec);
       const auto admission = device_admission();
       if (lossy) batch_width_ = select_batch_width(admission);
-      const auto enabled = [](const char* key) {
-        const auto* value = std::getenv(key);
-        return value && std::strcmp(value, "1") == 0;
-      };
-      if (enabled("COMPQSIM_REAL_WIRE") || enabled("COMPQSIM_INDEX_TEMPLATE") ||
-          enabled("COMPQSIM_PFPL_BUDGET_STAGE_CONTROL") || budget_native_stock()) {
-        if (options_.codec != compression::kCodecNative || workspace_layout_ != WorkspaceLayout::kAoS ||
-            layout_b_ != 16 || options_.fidelity_strategy != FidelityStrategy::kRss)
-          throw std::invalid_argument("compqsim: native structures require native RSS AoS b16");
-        structure_capacity_ = std::min<std::size_t>(32,std::max<std::size_t>(1,batch_width_));
+      const auto* certified = std::getenv("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
+      if (lossy && options_.fidelity_error_budget > 0.0 && certified &&
+          std::strcmp(certified, "1") == 0 && workspace_layout_ == WorkspaceLayout::kAoS &&
+          layout_b_ == 16) {
+        structure_capacity_ = std::min<std::size_t>(32, std::max<std::size_t>(1, batch_width_));
       }
       const auto structure_bytes = backend::hip::NativeStructureCodec::device_bytes(structure_capacity_);
       const auto structure_host = backend::hip::NativeStructureCodec::host_bytes(structure_capacity_);
@@ -450,9 +445,9 @@ class HipExecutionContext : public ExecutionContext {
 
   bool native_structure_enabled() const noexcept override { return bool(structure_codec_); }
 
-  void configure_abs_rate_stage(double energy, std::uint64_t amplitudes) override {
-    abs_rate_energy_ = energy;
-    abs_rate_amplitudes_ = amplitudes;
+  void configure_budget_stage_energy(double energy, std::uint64_t amplitudes) override {
+    budget_stage_energy_ = energy;
+    budget_stage_amplitudes_ = amplitudes;
     if (structure_codec_) structure_codec_->configure_budget_route_stage(energy,amplitudes);
   }
 
@@ -460,7 +455,7 @@ class HipExecutionContext : public ExecutionContext {
     structure_codec_->configure({direction,lo,hi},stage);
     shadow_stage_ = stage;
     shadow_window_=0;
-    native_zero_guard_offer_ = {direction, lo, hi};
+    window_quality_offer_ = {direction, lo, hi};
     unified_credit_ = 0.;
     unified_orbit_owner_=false;
     unified_orbit_owner_credit_=0.L;
@@ -497,7 +492,7 @@ class HipExecutionContext : public ExecutionContext {
         collect_quality_ && !exact_trial_) {
       const auto direction=unified_charge_direction();
       orbit_alias_trial_.finish_group(group,blocks,trial_quality_, &unified_credit_,direction,
-          native_zero_guard_offer_[1],native_zero_guard_offer_[2],
+          window_quality_offer_[1],window_quality_offer_[2],
           unified_affine_slope_,unified_guarded_group_credit_,unified_stage_gain_cap_);
     } else orbit_alias_trial_.finish_group(group,blocks,trial_quality_);
     if (shadow_debit_enabled() && collect_quality_ && !exact_trial_) {
@@ -553,11 +548,10 @@ class HipExecutionContext : public ExecutionContext {
     report_ledger();
   }
 
-  void configure_trial(double bound, bool exact,
-                       std::size_t expected_blocks) override {
-    if (!(bound >= 0.0) || !std::isfinite(bound)) {
-      throw std::invalid_argument("compqsim: invalid trial bound");
-    }
+  void configure_trial(bool exact, std::size_t expected_blocks) override {
+    namespace uw = compression::unified_window;
+    if (!exact && (!structure_codec_ || !uw::guarded_requested() || uw::mode() == uw::Mode::off))
+      throw std::logic_error("compqsim: lossy compression requires a guarded stage");
     collect_quality_ = false;
     expected_trial_blocks_ = 0;
     trial_quality_.clear();
@@ -570,7 +564,6 @@ class HipExecutionContext : public ExecutionContext {
       require_host_capacity(std::uint64_t(expected_blocks) * sizeof(compression::BlockQuality));
       trial_quality_.reserve(expected_blocks);
     }
-    trial_bound_ = bound;
     exact_trial_ = exact;
     expected_trial_blocks_ = expected_blocks;
     collect_quality_ = true;
@@ -659,31 +652,26 @@ class HipExecutionContext : public ExecutionContext {
     if (prepared && (exact_trial_ || banks_->current_bank() != window.bank ||
                      rank != window.first_rank + window.next))
       throw std::logic_error("compqsim: prepared encode does not match the active trial");
-    const bool structure = structure_codec_ && !exact_trial_ &&
-        (prepared ? window.use_structure : structure_codec_->encode_batch({input},trial_bound_));
     const auto slot = window.next;
-    const bool settle_window = compression::unified_window::mode()!=compression::unified_window::Mode::off &&
-        !exact_trial_ && (!prepared || slot + 1 == window.inputs.size());
+    const bool settle_window = !exact_trial_ && (!prepared || slot + 1 == window.inputs.size());
     std::optional<compression::unified_window::Moments> final_moments;
     backend::hip::PlanarEncodeResult encoded;
-    if (structure) {
-      encoded=structure_codec_->at(prepared ? slot : 0);
-      if (prepared && settle_window) final_moments=window.structure_moments;
+    if (prepared && window.use_structure) {
+      encoded=structure_codec_->at(slot);
+      if (settle_window) final_moments=window.structure_moments;
     } else if (prepared) {
       if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
       encoded=codecs_.codec()->encode_prepared(slot, settle_window ? &final_moments : nullptr);
+    } else if (exact_trial_) {
+      encoded=codecs_.codec()->encode_raw(input);
     } else {
-      if (!exact_trial_ && budget_native_stock()) {
-        if (shadow_debit_enabled()) {
-          compqsim_final_proof_clear_inputs();
-          compqsim_final_proof_input(input.aos,shadow_block_);
-        }
-        codecs_.codec()->prepare_budget_encode_batch({input}, planar_window_budget(), nullptr, nullptr);
-        if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
-        encoded=codecs_.codec()->encode_prepared(0, settle_window ? &final_moments : nullptr);
-      } else {
-        encoded=exact_trial_ ? codecs_.codec()->encode_raw(input) : codecs_.codec()->encode(input,trial_bound_);
+      if (shadow_debit_enabled()) {
+        compqsim_final_proof_clear_inputs();
+        compqsim_final_proof_input(input.aos,shadow_block_);
       }
+      codecs_.codec()->prepare_budget_encode_batch({input}, planar_window_budget(), nullptr, nullptr);
+      if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
+      encoded=codecs_.codec()->encode_prepared(0, &final_moments);
     }
     if (prepared && !window.quote.sizes.empty() &&
         communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=window.quote.sizes[slot])
@@ -722,19 +710,9 @@ class HipExecutionContext : public ExecutionContext {
     return result;
   }
 
-  bool budget_native_stock() const {
-    static const bool enabled = [] {
-      const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_ONLY");
-      return value && value[0] == '1' && value[1] == '\0';
-    }();
-    return enabled && layout_b_ == 16 && workspace_layout_ == WorkspaceLayout::kAoS &&
-           options_.codec == compression::kCodecNative;
-  }
-
-
   backend::hip::PlanarWindowBudget planar_window_budget() const {
-    return {native_zero_guard_offer_[0], native_zero_guard_offer_[1], native_zero_guard_offer_[2],
-            abs_rate_energy_, abs_rate_amplitudes_, unified_available_credit(),
+    return {window_quality_offer_[0], window_quality_offer_[1], window_quality_offer_[2],
+            budget_stage_energy_, budget_stage_amplitudes_, unified_available_credit(),
             unified_affine_direction_, unified_affine_slope_, unified_stage_gain_cap_};
   }
 
@@ -840,17 +818,16 @@ class HipExecutionContext : public ExecutionContext {
   std::size_t prepare_window_codec(const BlockId* ids, void (*after_submit)(void*), void* user) {
     auto& window=encode_window_;
     window.quote={};
-    const auto budget_quote=budget_native_stock() ? &quote_structure_budget_stock : nullptr;
-    if (budget_quote) window.budget=planar_window_budget();
-    if (budget_quote && structure_codec_) {
+    window.budget=planar_window_budget();
+    window.use_structure=false;
+    if (batch_width_) {
       structure_codec_->configure_real_residual(window.budget.stage_gain_cap,window.budget.credit);
       structure_codec_->configure_budget_route_window(unified_charge_direction());
+      window.use_structure=structure_codec_->encode_batch(
+          window.inputs,ids,&quote_structure_budget_stock,this);
     }
-    window.use_structure=structure_codec_ && structure_codec_->encode_batch(
-        window.inputs,trial_bound_,ids,budget_quote,this);
     window.structure_moments.reset();
-    if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
-        window.use_structure) {
+    if (window.use_structure) {
       compression::unified_window::Moments moments;
       for (std::size_t i=0; i<window.inputs.size(); ++i)
         moments.add(structure_codec_->at(i).quality.moments);
@@ -877,34 +854,25 @@ class HipExecutionContext : public ExecutionContext {
       if (after_submit) after_submit(user);
       return window.inputs.size();
     }
-    if (budget_quote)
-      return codecs_.codec()->prepare_budget_encode_batch(window.inputs,window.budget,after_submit,user);
-    return codecs_.codec()->prepare_encode_batch(window.inputs,trial_bound_,after_submit,user);
+    return codecs_.codec()->prepare_budget_encode_batch(window.inputs,window.budget,after_submit,user);
   }
 
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,
       const BlockId* ids, void (*after_submit)(void*), void* user) override {
     shadow_block_ = ids && remaining ? *ids : ~BlockId{0};
     const auto bank = banks_->current_bank();
-    if (!collect_quality_ || exact_trial_ || layout_b_ != 16 ||
-        (!budget_native_stock() && !(trial_bound_ > 0.0))) return;
+    if (!collect_quality_ || exact_trial_ || !remaining) return;
     auto& window = encode_window_;
     if (window.pending()) {
       if (banks_->current_bank() != window.bank || first_rank != window.first_rank + window.next)
         throw std::logic_error("compqsim: batch ranks must be consumed in order");
       return;
     }
-    const bool native_preview = workspace_layout_ == WorkspaceLayout::kAoS &&
-        options_.codec == compression::kCodecNative &&
-        backend::hip::PlanarCodec::native_encode_preview_enabled();
-    if (!remaining || (remaining < 2 && !native_preview && !structure_codec_)) return;
     [[maybe_unused]] const auto t0 = profile_now();
     [[maybe_unused]] const auto prior_host_submit = host_submit_ms_;
     ensure_device_window();
     ensure_codec(options_.codec);
-    const auto limit = structure_codec_ ? structure_capacity_
-        : batch_width_ ? batch_width_ : backend::hip::PlanarCodec::kScanBatchBlocks;
-    const auto count = std::min<std::uint64_t>(remaining, limit);
+    const auto count = std::min<std::uint64_t>(remaining, structure_capacity_);
     window.inputs.clear();
     window.inputs.reserve(count);
     if (shadow_debit_enabled()) {
@@ -923,9 +891,6 @@ class HipExecutionContext : public ExecutionContext {
           compqsim_final_proof_input(window.inputs[offset].aos,ids[offset]);
       }
     }
-    if (native_preview)
-      codecs_.codec()->configure_native_zero_guard(
-          native_zero_guard_offer_[0], native_zero_guard_offer_[1], native_zero_guard_offer_[2]);
     const auto streams=prepare_window_codec(ids,after_submit,user);
     if (banks_->current_bank() != bank || banks_->gate_submission_active())
       throw std::logic_error("compqsim: gate callback did not restore the encoding workspace");
@@ -1330,8 +1295,7 @@ class HipExecutionContext : public ExecutionContext {
   bool result_consumed_ = false;
   bool collect_quality_ = false;
   bool exact_trial_ = false;
-  double trial_bound_ = 0.0;
-  std::array<double, 3> native_zero_guard_offer_{};
+  std::array<double, 3> window_quality_offer_{};
   std::size_t expected_trial_blocks_ = 0;
   std::vector<compression::BlockQuality> trial_quality_;
 
@@ -1357,8 +1321,8 @@ class HipExecutionContext : public ExecutionContext {
                                    long double& lo,long double& hi) const override {
     direction=unified_affine_direction_;
     slope=unified_affine_slope_;
-    lo=native_zero_guard_offer_[1];
-    hi=native_zero_guard_offer_[2];
+    lo=window_quality_offer_[1];
+    hi=window_quality_offer_[2];
     return compression::unified_window::guarded_requested() &&
         std::isfinite(unified_credit_) && unified_credit_>=0.L && slope>direction && direction>=0.L;
   }
@@ -1368,11 +1332,11 @@ class HipExecutionContext : public ExecutionContext {
     unified_affine_slope_=slope;
     namespace uw = compression::unified_window;
     unified_stage_gain_cap_=uw::guarded_requested() && uw::stage_gain_requested()
-        ? uw::guarded_stage_gain_cap(direction,slope,native_zero_guard_offer_[2]) : -1.L;
+        ? uw::guarded_stage_gain_cap(direction,slope,window_quality_offer_[2]) : -1.L;
   }
 
   long double unified_charge_direction() const {
-    return unified_affine_slope_>0.L ? unified_affine_direction_ : native_zero_guard_offer_[0];
+    return unified_affine_slope_>0.L ? unified_affine_direction_ : window_quality_offer_[0];
   }
   std::uint64_t unified_batches_=0, unified_structure_rejected_=0;
 
@@ -1380,12 +1344,8 @@ class HipExecutionContext : public ExecutionContext {
                        compression::unified_window::GuardedCreditUpdate* update=nullptr) const {
     namespace uw = compression::unified_window;
     const auto direction=unified_charge_direction();
-    if (uw::guarded_requested())
-      return uw::guarded_proposal_accepts(moments,direction,unified_affine_slope_,
-          native_zero_guard_offer_[1],native_zero_guard_offer_[2],unified_available_credit(),unified_stage_gain_cap_,update);
-    return uw::accepts(moments, direction, native_zero_guard_offer_[1], native_zero_guard_offer_[2],
-                       uw::allowance(direction, moments.n, unified_available_credit()),
-                       unified_affine_slope_);
+    return uw::guarded_proposal_accepts(moments,direction,unified_affine_slope_,
+        window_quality_offer_[1],window_quality_offer_[2],unified_available_credit(),unified_stage_gain_cap_,update);
   }
 
   void unified_settle(std::size_t count,
@@ -1402,20 +1362,15 @@ class HipExecutionContext : public ExecutionContext {
     uw::GuardedCreditUpdate update;
     if (!unified_accepts(moments,&update))
       throw std::logic_error("unified window writeback exceeded its allowance");
-    if (uw::guarded_requested()) {
-      // Admission may use a smaller available credit to reserve for an orbit mate.
-      unified_credit_=uw::guarded_add(unified_credit_,update.earned);
-      if (unified_orbit_owner_)
-        unified_orbit_owner_credit_=uw::guarded_add(unified_orbit_owner_credit_,update.earned);
-    } else {
-      const auto earned=uw::credit(unified_charge_direction(),moments,unified_affine_slope_);
-      unified_credit_+=earned;
-    }
+    // Admission may use a smaller available credit to reserve for an orbit mate.
+    unified_credit_=uw::guarded_add(unified_credit_,update.earned);
+    if (unified_orbit_owner_)
+      unified_orbit_owner_credit_=uw::guarded_add(unified_orbit_owner_credit_,update.earned);
     ++unified_batches_;
   }
 
-  double abs_rate_energy_ = 0.;
-  std::uint64_t abs_rate_amplitudes_ = 0;
+  double budget_stage_energy_ = 0.;
+  std::uint64_t budget_stage_amplitudes_ = 0;
   std::unique_ptr<PinnedStaging> staging_;
   std::string ledger_key_;
   std::uint64_t ledger_device_bytes_ = 0, ledger_host_bytes_ = 0;

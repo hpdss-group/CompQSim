@@ -4,7 +4,7 @@
 //(执行类失败在 simulate 内走 MPI_Abort,本进程无法就地落盘,由外层按
 // 退出码与 stderr 分类补记)。
 //
-// 压缩入口仅为四种固定 fidelity profile；预算统一为 --abs-budget。
+// 压缩入口仅为四种固定 fidelity profile；预算统一为 --fidelity-budget。
 //
 // 计时协议(R4):
 //   - session 初始化、QASM 读取/广播、解析各自单独计时,不混入 simulate;
@@ -67,7 +67,6 @@
 #include "compqsim/result.hpp"
 #include "compqsim/simulator.hpp"
 #include "compqsim/version.hpp"
-#include "compression/invalid_recovery.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
 
@@ -359,7 +358,7 @@ const std::string* meta_get(const std::vector<std::pair<std::string, std::string
 
 // ---------------------------------------------------------------------------
 // 命令行。
-constexpr double kDefaultAbsBudget = 1e-3;
+constexpr double kDefaultFidelityBudget = 1e-3;
 
 struct Args {
   std::string qasm;
@@ -368,7 +367,7 @@ struct Args {
   compqsim::FidelityStrategy fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
   std::string fidelity_profile = "triangle-aos";
   std::string codec = compqsim::Options{}.codec;
-  double abs_budget = kDefaultAbsBudget;
+  double fidelity_budget = kDefaultFidelityBudget;
   std::size_t block_qubits = 0;
   std::size_t group_qubits = 0;
   int device_id = -1;
@@ -388,13 +387,13 @@ struct Args {
   std::string label;
   std::string out;
 
-  double fidelity_target() const noexcept { return 1.0 - abs_budget; }
+  double fidelity_target() const noexcept { return 1.0 - fidelity_budget; }
 };
 
 compqsim::Options make_options(const Args& args) {
   compqsim::Options options;
   options.codec = args.codec;
-  options.fidelity_error_budget = args.abs_budget;
+  options.fidelity_error_budget = args.fidelity_budget;
   options.fidelity_strategy = args.fidelity_strategy;
   options.fidelity_layout = args.fidelity_layout;
   options.block_qubits = args.block_qubits;
@@ -415,7 +414,7 @@ void print_usage() {
       "  --fidelity-profile <p> triangle-aos|triangle-soa|rss-aos|rss-soa\n"
       "                         default triangle-aos; direct-budget path uses AoS\n"
       "  --codec native         CompQSim native compression (default)\n"
-      "  --abs-budget <e>       fidelity budget, 0<=e<1; H=1-e (default .001)\n"
+      "  --fidelity-budget <e>       fidelity budget, 0<=e<1; H=1-e (default .001)\n"
       "  --meta <file>          frozen circuit metadata\n"
       "  --block-qubits <b>     persistent block width (0 = production default)\n"
       "  --group-qubits <g>     working-set width cap (0 = production default)\n"
@@ -461,7 +460,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
         flag == "--fidelity-search" || flag.rfind("--pfpl-dither", 0) == 0 ||
         flag.rfind("--fidelity-rms-", 0) == 0 || flag == "--fidelity-gate-budget" ||
         flag == "--fidelity-plane-tolerances")
-      return fail("retired compression option '" + flag + "'; use --fidelity-profile and --abs-budget");
+      return fail("retired compression option '" + flag + "'; use --fidelity-profile and --fidelity-budget");
     if (i + 1 >= argc) return fail("missing value for " + flag);
     const std::string value = argv[++i];
     if (flag == "--qasm") args.qasm = value;
@@ -479,9 +478,9 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
           value != "rss-aos" && value != "rss-soa")
         return fail("unknown --fidelity-profile '" + value + "'");
       args.fidelity_profile = value;
-    } else if (flag == "--abs-budget") {
-      if (explicit_budget || !finite_number(value, args.abs_budget))
-        return fail("invalid or repeated --abs-budget");
+    } else if (flag == "--fidelity-budget") {
+      if (explicit_budget || !finite_number(value, args.fidelity_budget))
+        return fail("invalid or repeated --fidelity-budget");
       explicit_budget = true;
     } else if (flag == "--block-qubits")
       args.block_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
@@ -510,9 +509,9 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
     else return fail("unknown option '" + flag + "'");
   }
   if (args.qasm.empty()) return fail("--qasm is required");
-  if (!(args.abs_budget >= 0.0 && args.abs_budget < 1.0) ||
-      (args.abs_budget > 0.0 && !(args.fidelity_target() < 1.0)))
-    return fail("--abs-budget must be in [0,1); a positive budget must give representable H below 1");
+  if (!(args.fidelity_budget >= 0.0 && args.fidelity_budget < 1.0) ||
+      (args.fidelity_budget > 0.0 && !(args.fidelity_target() < 1.0)))
+    return fail("--fidelity-budget must be in [0,1); a positive budget must give representable H below 1");
   args.fidelity_strategy = args.fidelity_profile.rfind("rss-", 0) == 0
       ? compqsim::FidelityStrategy::kRss : compqsim::FidelityStrategy::kTriangle;
   args.fidelity_layout = args.fidelity_profile.substr(args.fidelity_profile.size() - 3) == "aos"
@@ -1036,14 +1035,11 @@ std::string codec_work_json(const compqsim::RunStats& st) {
     f.u64("native_max_submitted_batch_blocks", st.native_max_submitted_batch_blocks);
     f.u64("attempted_groups", st.attempted_groups);
     f.u64("abs_rejections", st.abs_rejections);
-    std::uint64_t rejected = 0, exact = 0, probes = 0;
+    std::uint64_t exact = 0;
     for (const auto& trial : st.compression_trials) {
-      rejected += !trial.feasible;
-      probes += trial.search_probe != 0;
       exact += trial.accepted && trial.exact;
     }
-    f.u64("rejected_trials", rejected);
-    f.u64("search_probes", probes);
+    f.u64("rejected_trials", 0);
     f.u64("accepted_exact_trials", exact);
     f.num("compress_ms", st.codec_compress_ms);
     f.num("validation_ms", st.codec_validation_ms);
@@ -1095,63 +1091,12 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.u64("attempt", trial.attempt);
       t.boolean("accepted", trial.accepted);
       t.boolean("feasible", trial.feasible);
-      t.u64("search_probe", trial.search_probe);
       t.boolean("exact", trial.exact);
       t.num("tau", trial.tau);
-      t.num("factor", trial.factor);
-      t.num("absolute_bound", trial.absolute_bound);
-      t.str("invalid_quality_reason", compqsim::compression::invalid_quality_reason_name(
-          static_cast<compqsim::compression::InvalidQualityReason>(trial.invalid_quality_reason)));
-      t.boolean("invalid_recovery_applied", trial.invalid_recovery_applied);
-      t.boolean("invalid_compensation_raw_fallback", trial.invalid_compensation_raw_fallback);
-      t.u64("invalid_recovery_origin", trial.invalid_recovery_origin);
-      t.num("recovery_anchor_absolute_bound", trial.recovery_anchor_absolute_bound);
-      t.num("recovery_invalid_ceiling", trial.recovery_invalid_ceiling);
-      t.num("recovery_next_absolute_bound", trial.recovery_next_absolute_bound);
-      t.num("raw_next_lambda", trial.raw_next_lambda);
-      t.num("compensated_next_lambda", trial.compensated_next_lambda);
-      t.boolean("proposal_compensated", trial.proposal_compensated);
-      t.boolean("forced_compensated", trial.forced_compensated);
-      t.boolean("compensated_retry", trial.compensated_retry);
-      t.boolean("next_proposal_compensated", trial.next_proposal_compensated);
-      t.boolean("dynamic_response_compensated", trial.dynamic_response_compensated);
-      t.num("retry_factor", trial.retry_factor);
-      t.num("raw_next_factor", trial.raw_next_factor);
-      t.num("compensated_next_factor", trial.compensated_next_factor);
-      t.boolean("compensated_quality_valid", trial.compensated_quality_valid);
-      if (trial.compensated_quality_valid) {
-        t.num("compensated_angle", trial.compensated_angle);
-        t.num("compensated_angle_roundoff", trial.compensated_angle_roundoff);
-        t.num("compensated_log_norm_lower", trial.compensated_log_norm_lower);
-        t.num("compensated_log_norm_upper", trial.compensated_log_norm_upper);
-        t.num("compensated_gain", trial.compensated_gain);
-      }
-      t.boolean("dynamic_model_valid", trial.dynamic_model_valid);
-      t.boolean("dynamic_budget_feedback_active", trial.dynamic_budget_feedback_active);
-      t.u64("dynamic_update_reason", trial.dynamic_update_reason);
-      t.num("dynamic_a", trial.dynamic_a);
-      t.num("dynamic_p", trial.dynamic_p);
-      t.num("dynamic_lambda_proposal", trial.dynamic_lambda_proposal);
-      t.num("dynamic_lambda_before", trial.dynamic_lambda_before);
-      t.num("dynamic_lambda_after", trial.dynamic_lambda_after);
-      t.num("dynamic_predicted_energy", trial.dynamic_predicted_energy);
-      t.num("dynamic_predicted_log_norm", trial.dynamic_predicted_log_norm);
-      t.num("dynamic_observed_energy", trial.dynamic_observed_energy);
-      t.num("dynamic_mismatch", trial.dynamic_mismatch);
-      t.num("dynamic_energy_log_error", trial.dynamic_energy_log_error);
-      t.num("dynamic_norm_budget_error", trial.dynamic_norm_budget_error);
-      t.num("dynamic_lower_slack", trial.dynamic_lower_slack);
-      t.num("dynamic_upper_slack", trial.dynamic_upper_slack);
       t.num("relative_l2", trial.relative_l2);
       t.num("angle", trial.angle);
       t.num("log_norm", trial.log_norm);
       t.boolean("norm_gain_active", trial.norm_gain_active);
-      if (trial.terminal_h_centered) {
-        t.boolean("terminal_h_centered", true);
-        t.num("terminal_h_original_gain", trial.terminal_h_original_gain);
-        t.num("terminal_h_model_min_before", trial.terminal_h_model_min_before);
-        t.num("terminal_h_model_min_after", trial.terminal_h_model_min_after);
-      }
       t.num("input_reconstruction_gain", trial.input_reconstruction_gain);
       t.num("cumulative_log_norm_lower", trial.cumulative_log_norm_lower);
       t.num("cumulative_log_norm_upper", trial.cumulative_log_norm_upper);
@@ -1261,7 +1206,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
   add("config", json_section([&](JsonFields& f) {
     f.str("fidelity_profile", ctx.args.fidelity_profile);
     f.str("codec", ctx.args.codec);
-    f.num("abs_budget", ctx.args.abs_budget);
+    f.num("fidelity_budget", ctx.args.fidelity_budget);
     f.num("fidelity_target", ctx.args.fidelity_target());
     f.str("fidelity_accumulation", ctx.args.fidelity_strategy == compqsim::FidelityStrategy::kRss
         ? "rss_empirical" : "triangle");
@@ -1737,7 +1682,7 @@ int main(int argc, char** argv) {
                    "[circuit_bench] profile=%s n=%zu ops=%zu b=%zu g=%zu "
                    "budget=%s warmup=%u repeats=%u verify=%s\n",
                    args.fidelity_profile.c_str(), n, circuit.ops.size(), effective_b, effective_g,
-                   fmt_g(args.abs_budget).c_str(), args.warmup, args.repeats, args.verify.c_str());
+                   fmt_g(args.fidelity_budget).c_str(), args.warmup, args.repeats, args.verify.c_str());
     }
 
     // ---- 计时循环:新鲜初态;barrier 对齐;每轮墙钟取全局 max。----

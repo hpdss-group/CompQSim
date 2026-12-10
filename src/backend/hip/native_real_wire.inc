@@ -3,7 +3,6 @@ namespace real_codec {
 namespace wire = compression::real_wire;
 
 constexpr unsigned threads = 256;
-constexpr std::uint64_t invalid_stock_quote = std::numeric_limits<std::uint64_t>::max();
 static_assert(kIn == wire::amplitudes && wire::raw_bytes == real::kBlockBytes);
 static_assert(real::kStride >= wire::raw_bytes + wire::gain_bytes);
 
@@ -12,29 +11,18 @@ struct Stats {
   std::uint64_t shared_compact_selected=0, shared_general_selected=0, shared_raw_unexpected=0;
   std::uint64_t shared_forced_general=0;
   unsigned windows = 0, eligible = 0, kept = 0;
-  unsigned quality_fallback = 0, rate_fallback = 0;
-  unsigned direction_only = 0, norm_only = 0, direction_and_norm = 0;
+  unsigned quality_fallback = 0;
   std::uint64_t dither_rice_saved=0;
   unsigned dither_rice_kept=0,dither_rice_chunks=0,dither_unmixed_blocks=0;
-  unsigned dither_tried=0,dither_kept=0,dither_norm_low=0,dither_norm_high=0;
-  unsigned dither_direction=0,dither_range=0,dither_rate_lost=0,dither_raw=0,dither_quality=0;
-  unsigned previews = 0, packs = 0, stock_quotes = 0;
+  unsigned dither_tried=0,dither_kept=0,dither_direction=0,dither_range=0,dither_raw=0,dither_quality=0;
+  unsigned previews = 0, packs = 0;
   unsigned preview_readbacks = 0;
-  unsigned budget_stock_quotes = 0, budget_stock_feasible = 0;
-  unsigned budget_stock_range = 0, budget_stock_unfeasible = 0, budget_stock_won = 0;
-  unsigned direct_windows = 0, direct_no_budget = 0, direct_range = 0;
-  unsigned direct_first_pass = 0, direct_norm_refined = 0;
-  unsigned direct_corrected_pass = 0, direct_kept = 0;
-  std::uint64_t stored = 0, saved = 0;
+  unsigned direct_no_budget = 0, direct_range = 0;
+  std::uint64_t stored = 0;
   double ms = 0.;
 };
 
-static __global__ void gather(const float2* source, float* real, std::size_t count) {
-  const auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < count) real[i] = source[i].x;
-}
-
-// Match generate_labels exactly while reading the AoS input only once.
+// Generate the same QABS labels while reading the AoS input only once.
 // Produce the existing Real workspace and quote from the same shared labels.
 struct alignas(unsigned long long) RealLabelScratch {
   unsigned words[2 * real::kChunkScalars];
@@ -165,7 +153,6 @@ static __global__ void check_chunk_modes(const real::Chunk* chunks, const real::
 struct RealPreviewRecord {
   Initial moments;
   real::Block size;
-  double lattice = 0.;
   unsigned raw_mask=0, rice_saved=0;
   unsigned rice_chunks=0;
 };
@@ -236,7 +223,7 @@ static __global__ void measure_real_dither(
     if (lane<stride) sums[lane]=add(sums[lane],sums[lane+stride]);
     __syncthreads();
   }
-  if (!lane) output[block]={sums[0],sizes[block],0.,bits[block],saved,
+  if (!lane) output[block]={sums[0],sizes[block],bits[block],saved,
                             rice_chunks|(unmixed ? dense_real_dither_mask : 0u)};
 }
 
@@ -261,18 +248,9 @@ constexpr unsigned preview_split_parts=4;
 constexpr unsigned preview_split_lanes=threads/preview_split_parts;
 static_assert(threads==256 && preview_split_lanes==64);
 
-struct RealPreviewPartial {
-  Initial moments;
-  double lattice;
-};
-
-__device__ RealPreviewPartial add_preview_partial(RealPreviewPartial a,RealPreviewPartial b) {
-  return {add(a.moments,b.moments),a.lattice+b.lattice};
-}
-
 struct RealPreviewReadback {
   pinned::Device<RealPreviewRecord> device;
-  pinned::Device<RealPreviewPartial> split;
+  pinned::Device<Initial> split;
   void* host=nullptr;
 
   explicit RealPreviewReadback(std::size_t count) : device(count),
@@ -284,52 +262,15 @@ struct RealPreviewReadback {
   RealPreviewReadback& operator=(const RealPreviewReadback&)=delete;
 };
 
-static __global__ void measure(const float2* source, const float* real, const unsigned* labels,
-                               const real::Chunk* chunks, const real::Block* sizes,
-                               float bound, Initial* output, double* lattice_energy) {
-  const unsigned lane = threadIdx.x;
-  const auto first = std::size_t(blockIdx.x) * kIn;
-  const bool measure_lattice = lattice_energy!=nullptr &&
-      sizes[blockIdx.x].kind == real::native_block;
-  double lattice = 0.;
-  Initial local{};
-  for (unsigned i = lane; i < kIn; i += threads) {
-    const auto at = first + i;
-    const auto q = real::accepted_scalar(real, labels, chunks, sizes, at, bound);
-    const auto x = source[at];
-    observe(local, x, make_float2(q, 0.f));
-    if (measure_lattice && chunks[at / real::kChunkScalars].length != CS && labels[at] < pinned::kEscape) {
-      lattice += double(q) * q;
-    }
-  }
-  __shared__ Initial sums[threads];
-  __shared__ double lattices[threads];
-  sums[lane] = local;
-  if (measure_lattice) lattices[lane] = lattice;
-  __syncthreads();
-  for (unsigned stride = threads / 2; stride; stride /= 2) {
-    if (lane < stride) {
-      sums[lane] = add(sums[lane], sums[lane + stride]);
-      if (measure_lattice) lattices[lane] += lattices[lane + stride];
-    }
-    __syncthreads();
-  }
-  if (!lane) {
-    output[blockIdx.x] = sums[0];
-    if (lattice_energy) lattice_energy[blockIdx.x] = measure_lattice ? lattices[0] : 0.;
-  }
-}
-
 static __global__ __launch_bounds__(preview_split_lanes) void split_real_measure(
     const float* real,const unsigned* labels,const real::Chunk* chunks,const real::Block* sizes,
-    float bound,bool collect_lattice,RealPreviewPartial* output) {
+    float bound,Initial* output) {
   const unsigned lane=threadIdx.x, part=blockIdx.x, block=blockIdx.y;
   const unsigned first_lane=preview_split_parts*lane+part;
   const auto first=std::size_t(block)*kIn;
   const auto* layout=chunks+std::size_t(block)*real::kChunksPerBlock;
   const auto kind=sizes[block].kind;
-  RealPreviewPartial local{};
-  const bool measure_lattice=collect_lattice && kind==real::native_block;
+  Initial local{};
   for (unsigned chunk=0;chunk<real::kChunksPerBlock;++chunk) {
     const bool coded=kind==real::native_block && layout[chunk].length!=CS;
     const auto chunk_first=first+chunk*real::kChunkScalars;
@@ -338,31 +279,29 @@ static __global__ __launch_bounds__(preview_split_lanes) void split_real_measure
       const auto x=real[at];
       const unsigned label=coded ? labels[at] : 0u;
       const auto q=coded ? pinned::decode_label(label,bound) : kind==real::zero_block ? 0.f : x;
-      observe(local.moments,make_float2(x,0.f),make_float2(q,0.f));
-      if (measure_lattice && coded && label<pinned::kEscape) local.lattice+=double(q)*q;
+      observe(local,make_float2(x,0.f),make_float2(q,0.f));
     }
   }
   // The old 256-lane reduction combines strides 128,64,...,1. Interleaving
   // original lanes by part keeps all strides >=4 local and unchanged.
-  __shared__ RealPreviewPartial partial[preview_split_lanes];
+  __shared__ Initial partial[preview_split_lanes];
   partial[lane]=local;
   __syncthreads();
   for (unsigned stride=preview_split_lanes/2;stride;stride/=2u) {
-    if (lane<stride) partial[lane]=add_preview_partial(partial[lane],partial[lane+stride]);
+    if (lane<stride) partial[lane]=add(partial[lane],partial[lane+stride]);
     __syncthreads();
   }
   if (!lane) output[block*preview_split_parts+part]=partial[0];
 }
 
-static __global__ void finish_split_real_measure(const RealPreviewPartial* partial,
+static __global__ void finish_split_real_measure(const Initial* partial,
     const real::Block* sizes,RealPreviewRecord* output,unsigned blocks) {
   const unsigned block=blockIdx.x*blockDim.x+threadIdx.x;
   if (block>=blocks) return;
   const auto* row=partial+block*preview_split_parts;
-  const auto even=add_preview_partial(row[0],row[2]);
-  const auto odd=add_preview_partial(row[1],row[3]);
-  const auto total=add_preview_partial(even,odd);
-  output[block]={total.moments,sizes[block],total.lattice};
+  const auto even=add(row[0],row[2]);
+  const auto odd=add(row[1],row[3]);
+  output[block]={add(even,odd),sizes[block]};
 }
 
 static __global__ void prepare_reload(const Reload* items, unsigned count, float* real,
@@ -395,106 +334,6 @@ static __global__ void scatter(const Reload* items, const float* real, unsigned*
     for (unsigned i = threadIdx.x; i < kIn; i += threads) item.output[i] = make_float2(source[i], 0.f);
   }
 }
-
-template<class State>
-std::uint64_t quote_stock(State& p, const float2* source, unsigned blocks, float bound) {
-  ++p.real_stats.stock_quotes;
-  const auto chunks = blocks * pinned::kChunksPerBlock;
-  hipLaunchKernelGGL(native_bit_rate::quote_chunks, dim3(chunks), dim3(TPB), 0, p.queue,
-                     reinterpret_cast<const float*>(source), nullptr, bound, p.quotes.data);
-  pinned::check(hipGetLastError());
-  p.get(p.host_quotes.data(), p.quotes.data, chunks);
-  p.wait();
-  std::uint64_t bytes = 0;
-  for (unsigned i = 0; i < blocks; ++i) {
-    const auto* begin = p.host_quotes.data() + i * pinned::kChunksPerBlock;
-    const auto* end = begin + pinned::kChunksPerBlock;
-    if (std::any_of(begin, end, [](auto chunk) { return chunk.live > 1; })) return invalid_stock_quote;
-    const auto stock = quoted_nested(begin, pinned::kChunksPerBlock);
-    bytes += pinned::kEnvelopeBytes + stock +
-        (stock && stock != pinned::kBlockBytes ? pinned::kParameterBytes : 0);
-  }
-  return bytes;
-}
-
-
-// The budget quote stores three moments and a byte count per block.
-constexpr unsigned kPilotValuesPerBlock = 4u;
-
-// The stock rate quote has already checked every signed bin. Reconstruct its
-// effective scalar values after the quoted raw chunk and raw block decisions.
-// Only its moment sums are needed. Do not replace the Real candidate's moments.
-static __global__ void measure_exact_real_stock(const float2* source,
-    const native_bit_rate::Chunk* quoted, float half, double* output) {
-  const unsigned lane=threadIdx.x;
-  const unsigned block=blockIdx.x;
-  const auto* chunks=quoted+std::size_t(block)*pinned::kChunksPerBlock;
-  constexpr unsigned stride=kPilotValuesPerBlock;
-  __shared__ unsigned packet[2];
-  if (!lane) {
-    unsigned bytes=pinned::kNativeHeaderBytes, live=0;
-    for (unsigned j=0;j<pinned::kChunksPerBlock;++j) {
-      bytes+=chunks[j].bytes;
-      live|=chunks[j].live;
-    }
-    packet[0]=bytes;
-    packet[1]=live;
-  }
-  __syncthreads();
-  const unsigned bytes=packet[0], live=packet[1];
-  if (live>1u) {
-    if (!lane) output[stride*block+stride-1u]=-1.;
-    return;
-  }
-  const bool raw=bytes+pinned::kParameterBytes>=pinned::kBlockBytes;
-  const float inverse=.5f/half, pitch=2.f*half;
-  double n=0., q=0., e=0.;
-  for (unsigned i=lane;i<kIn;i+=threads) {
-    const auto x=source[std::size_t(block)*kIn+i].x;
-    float y=0.f;
-    if (live) {
-      if (raw || chunks[2u*i/pinned::kChunkScalars].bytes==CS) y=x;
-      else {
-        const int bin=int(roundf(__fmul_rn(x,inverse)));
-        const float nearest=__fmul_rn(float(bin),pitch);
-        constexpr int maxbin=1<<22;
-        const bool movable=bin>-maxbin && bin<maxbin && fabsf(__fsub_rn(x,nearest))<=half;
-        y=movable ? nearest : pinned::decode_label(__float_as_uint(x),half);
-      }
-    }
-    const double residual=double(x)-y;
-    n+=double(x)*x;
-    q+=double(y)*y;
-    e+=residual*residual;
-  }
-  __shared__ double sums[3][threads];
-  sums[0][lane]=n;
-  sums[1][lane]=q;
-  sums[2][lane]=e;
-  __syncthreads();
-  for (unsigned stride=threads/2;stride;stride/=2u) {
-    if (lane<stride) {
-      sums[0][lane]+=sums[0][lane+stride];
-      sums[1][lane]+=sums[1][lane+stride];
-      sums[2][lane]+=sums[2][lane+stride];
-    }
-    __syncthreads();
-  }
-  if (!lane) {
-    const auto payload=!live ? 0u : raw ? pinned::kBlockBytes : bytes+pinned::kParameterBytes;
-    output[stride*block+stride-1u]=double(pinned::kEnvelopeBytes+payload);
-    output[stride*block]=sums[0][0];
-    output[stride*block+1u]=sums[1][0];
-    output[stride*block+2u]=sums[2][0];
-  }
-}
-
-struct RealPreview {
-  Initial total;
-  double lattice = 0.;
-  std::uint64_t bytes = 0;
-  bool has_raw = false;
-};
 
 extern "C" void compqsim_final_proof_epoch(std::size_t*,unsigned*);
 
@@ -568,56 +407,14 @@ inline unsigned real_dither_key() {
 }
 
 
-template<class State>
-std::uint64_t budget_quote_exact_real(State& p,const float2* source,unsigned blocks,float half) {
-  auto& stats=p.real_stats;
-  ++stats.budget_stock_quotes;
-  ++stats.stock_quotes;
-  const auto raw=std::uint64_t(blocks)*(pinned::kEnvelopeBytes+pinned::kBlockBytes);
-  // Fitting has consumed its pilot sums. The Real packet moments stay intact.
-  const auto chunks=blocks*pinned::kChunksPerBlock;
-  hipLaunchKernelGGL(native_bit_rate::quote_chunks,dim3(chunks),dim3(TPB),0,p.queue,
-                     reinterpret_cast<const float*>(source),nullptr,half,p.quotes.data);
-  pinned::check(hipGetLastError());
-  hipLaunchKernelGGL(measure_exact_real_stock,dim3(blocks),dim3(threads),0,p.queue,
-                     source,p.quotes.data,half,p.pilot.data);
-  pinned::check(hipGetLastError());
-  constexpr unsigned stride=kPilotValuesPerBlock;
-  p.get(p.host_pilot.data(),p.pilot.data,stride*blocks);
-  p.wait();
-  RealPreview first{};
-  for (unsigned i=0;i<blocks;++i) {
-    const auto price=p.host_pilot[stride*i+stride-1u];
-    if (!(price>0.)) {
-      first.bytes=invalid_stock_quote;
-      break;
-    }
-    first.bytes+=std::uint64_t(price);
-    first.total.n+=p.host_pilot[stride*i];
-    first.total.m.q+=p.host_pilot[stride*i+1u];
-    first.total.m.e+=p.host_pilot[stride*i+2u];
-  }
-  if (first.bytes!=invalid_stock_quote && accepts(first.total,p.offer)) {
-    ++stats.budget_stock_feasible;
-    return first.bytes;
-  }
-  if (first.bytes==invalid_stock_quote) ++stats.budget_stock_range;
-  else ++stats.budget_stock_unfeasible;
-  return raw;
-}
-
 #include "common_real_wire.inc"
 
 template<class State>
-bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
-            const BlockId* ids) {
+bool encode(State& p, const float2* source, unsigned blocks, const BlockId* ids,
+            const Initial& observed) {
   UniformRealProofReceipt real_proof;
   auto& stats = p.real_stats;
   ++stats.windows;
-  const bool preview = p.real_preview;
-  const bool direct = p.real_direct;
-  const bool common_gain=p.offer.residual_cap>=0.L;
-  const Initial observed{p.real_source_n,{},p.real_source_active,unsigned(p.real_source_has_imaginary)};
   if (observed.imaginary_bits || !(observed.n > 0.) || !std::isfinite(observed.n)) return false;
   ++stats.eligible;
   const auto start = std::chrono::steady_clock::now();
@@ -626,27 +423,12 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   };
   const auto reject = [&](unsigned& counter) { ++counter; stats.ms += elapsed(); return false; };
 
-  float stock_grid = 0.f;
-  const bool prekey_real=p.shared_prekey_real;
-  const bool deterministic_prekey=prekey_real && deterministic_prekey_route_enabled();
-  const bool budget_stock=!prekey_real && p.real_budget_quote;
-  const bool stock_grid_valid = !budget_stock && normalize_bound(stock_bound, stock_grid);
-  float bound = stock_grid;
-  double target_norm = 0.;
-  if (direct) {
-    ++stats.direct_windows;
-    target_norm = std::clamp(1., p.offer.norm_lo, p.offer.norm_hi) * observed.n;
-    const double real_budget = real_nominal_allowance(p.offer,observed.n);
-    if (!(real_budget > 0.) || !observed.active) return reject(stats.direct_no_budget);
-    if (!real_nearest_pitch(observed.n,observed.active,real_budget,bound))
-      return reject(stats.direct_range);
-  } else if (!stock_grid_valid) return reject(stats.rate_fallback);
-  std::uint64_t stock_bytes = 0;
-  // When the input energy proves the int32 label range, defer the stock quote
-  // until the Real candidate is feasible.
-  if (!direct && (!preview || !label_range(observed.n, stock_grid)))
-    stock_bytes = quote_stock(p, source, blocks, stock_grid);
-  if (!direct && stock_bytes == invalid_stock_quote) return reject(stats.rate_fallback);
+  const bool deterministic_prekey=deterministic_prekey_route_enabled();
+  float bound=0.f;
+  const double real_budget=real_nominal_allowance(p.offer,observed.n);
+  if (!(real_budget>0.) || !observed.active) return reject(stats.direct_no_budget);
+  if (!real_nearest_pitch(observed.n,observed.active,real_budget,bound))
+    return reject(stats.direct_range);
 
   auto* real = reinterpret_cast<float*>(p.reps.data);
   const auto scalars = std::size_t(blocks) * kIn;
@@ -655,12 +437,11 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   auto* const rice_masks=shared_wire.force_general ? nullptr : p.real_dither_rice_masks.data;
   std::uint64_t rice_saved=0;
   unsigned rice_chunks=0,unmixed_blocks=0;
-  const float deterministic_bound=bound;
   bool shifted=false;
   compqsim::backend::hip::native_codec::detail::DGrid grid{};
-  if (!deterministic_prekey && dither_enabled && direct && preview && scalars<2147483647u) {
+  if (!deterministic_prekey && dither_enabled && scalars<2147483647u) {
     float proposed=0.f;
-    if (p.real_preview_readback && real_dither_pitch(observed.n,observed.active,p.offer,proposed)) {
+    if (real_dither_pitch(observed.n,observed.active,p.offer,proposed)) {
       ++stats.dither_tried;
       shifted=true;
       bound=proposed;
@@ -668,219 +449,97 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       grid={real_dither_key(),real_dither_key(),true,true};
     } else ++stats.dither_range;
   }
-  if (prekey_real && !deterministic_prekey && !shifted) {
+  if (!deterministic_prekey && !shifted) {
     // Admission may fail before entropy is read. Let the unchanged Generic
     // path nominate its own grid and apply its normal local quality fallback.
     ++p.shared_no_plan;
     return false;
   }
-  const auto pack = [&] {
-    ++stats.packs;
-    real::pack_labels(real, p.labels.data, blocks, bound, p.scratch.data, p.chunks.data,
-                      p.sizes.data, p.nested.data, p.queue,shifted ? rice_masks : nullptr,p.real_rice_plans.data);
-    if (shifted) {
-      hipLaunchKernelGGL(mark_real_dither,dim3(blocks),dim3(1),0,p.queue,p.sizes.data,p.nested.data,rice_masks,grid);
-      pinned::check(hipGetLastError());
-    }
-  };
-  auto* readback=preview ? p.real_preview_readback.get() : nullptr;
-  bool layout_pending=false;
-  const auto preview_labels = [&] {
-    ++stats.previews;
-    const auto chunks = blocks * real::kChunksPerBlock;
-    if (shifted) {
-      hipLaunchKernelGGL(gather_real_dither,dim3(chunks),dim3(TPB),0,p.queue,
-                         source,real,p.labels.data,bound,p.quotes.data,grid,rice_masks!=nullptr,p.real_rice_plans.data);
-    } else {
-      hipLaunchKernelGGL(gather_labels, dim3(chunks), dim3(TPB), 0, p.queue,
-                         source, real, p.labels.data, bound);
-      hipLaunchKernelGGL(native_bit_rate::quote_chunks, dim3(chunks), dim3(TPB), 0, p.queue,
-                         real, p.labels.data, bound, p.quotes.data);
-    }
-    if (readback) layout_pending=true;
-    else hipLaunchKernelGGL(preview_layout, dim3(blocks), dim3(1), 0, p.queue,
-                            p.quotes.data, p.chunks.data, p.sizes.data, p.bits.data);
-    pinned::check(hipGetLastError());
-  };
-  if (preview) {
-    preview_labels();
-  } else {
-    hipLaunchKernelGGL(gather, dim3((scalars + threads - 1) / threads), dim3(threads), 0, p.queue,
-                       source, real, scalars);
-    pinned::check(hipGetLastError());
-    pinned::generate_labels(real, scalars, bound, p.labels.data, p.queue);
-    pack();
-  }
-  const auto adopt_real_rows = [&](const unsigned char* host,bool collect_lattice) {
-    RealPreview value{};
-    for (unsigned i=0;i<blocks;++i) {
-      RealPreviewRecord row;
-      std::memcpy(&row,host+i*sizeof(row),sizeof(row));
-      p.host_totals[i]=row.moments;
-      p.host_sizes[i]=row.size;
-      value.total=add(value.total,row.moments);
-      if (collect_lattice) value.lattice+=row.lattice;
-      value.bytes+=pinned::kEnvelopeBytes+row.size.stored+
-          (row.size.kind!=real::zero_block ? pinned::kParameterBytes : 0u);
-    }
-    return value;
-  };
-
-  const auto read_preview = [&](bool collect_lattice) {
-    if (shifted) {
-      hipLaunchKernelGGL(measure_real_dither,dim3(blocks),dim3(threads),0,p.queue,
-                         real,p.labels.data,p.quotes.data,p.chunks.data,p.sizes.data,p.bits.data,
-                         bound,grid,readback->device.data,rice_masks);
-      pinned::check(hipGetLastError());
-      auto* host=static_cast<unsigned char*>(readback->host);
-      p.get(host,reinterpret_cast<const unsigned char*>(readback->device.data),blocks*sizeof(RealPreviewRecord));
-      p.wait();
-      layout_pending=false;
-      RealPreview value{};
-      rice_saved=0;
-      rice_chunks=0;
-      unmixed_blocks=0;
-      for (unsigned i=0;i<blocks;++i) {
-        RealPreviewRecord row;
-        std::memcpy(&row,host+i*sizeof(row),sizeof(row));
-        p.host_totals[i]=row.moments;
-        p.host_sizes[i]=row.size;
-        real_proof.preview(i,row);
-        value.total=add(value.total,row.moments);
-        value.bytes+=pinned::kEnvelopeBytes+row.size.stored+(row.size.kind!=real::zero_block ?
-            pinned::kParameterBytes : 0u);
-        value.has_raw |= row.raw_mask!=0u || row.size.kind==real::raw_block;
-        rice_saved+=row.rice_saved;
-        rice_chunks+=row.rice_chunks&0xffffu;
-        unmixed_blocks+=unsigned((row.rice_chunks&dense_real_dither_mask)!=0u);
-      }
-      return value;
-    }
-    if (readback) {
-      if (layout_pending)
-        hipLaunchKernelGGL(preview_layout,dim3(blocks),dim3(1),0,p.queue,
-                           p.quotes.data,p.chunks.data,p.sizes.data,p.bits.data);
-      const dim3 work(preview_split_parts,blocks);
-      hipLaunchKernelGGL(split_real_measure,work,dim3(preview_split_lanes),0,p.queue,
-                         real,p.labels.data,p.chunks.data,p.sizes.data,bound,collect_lattice,readback->split.data);
-      hipLaunchKernelGGL(finish_split_real_measure,dim3((blocks+63u)/64u),dim3(64),0,p.queue,
-                         readback->split.data,p.sizes.data,readback->device.data,blocks);
-      pinned::check(hipGetLastError());
-      auto* host=static_cast<unsigned char*>(readback->host);
-      p.get(host,reinterpret_cast<const unsigned char*>(readback->device.data),blocks*sizeof(RealPreviewRecord));
-      p.wait();
-      ++stats.preview_readbacks;
-      layout_pending=false;
-
-      return adopt_real_rows(host,collect_lattice);
-    }
-    // Reuse the stock-quote scratch for the lattice energy.
-    hipLaunchKernelGGL(measure, dim3(blocks), dim3(threads), 0, p.queue,
-                       source, real, p.labels.data, p.chunks.data, p.sizes.data, bound, p.reduced.data,
-                       collect_lattice ? p.pilot.data : nullptr);
-    pinned::check(hipGetLastError());
-    p.get(p.host_totals.data(), p.reduced.data, blocks);
-    p.get(p.host_sizes.data(), p.sizes.data, blocks);
-    if (collect_lattice) p.get(p.host_pilot.data(), p.pilot.data, blocks);
-    p.wait();
-
-    RealPreview value{};
-    for (unsigned i = 0; i < blocks; ++i) {
-      value.total = add(value.total, p.host_totals[i]);
-      if (collect_lattice) value.lattice += p.host_pilot[i];
-      const auto& size = p.host_sizes[i];
-      value.bytes += pinned::kEnvelopeBytes + size.stored +
-          (size.kind != real::zero_block ? pinned::kParameterBytes : 0);
-    }
-    return value;
-  };
-  const auto feasible = [&](const Initial& total) {
-    return real_accepts(total,p.offer);
-  };
-  const auto reject_quality = [&](const Initial& total) {
-    const bool direction_bad = common_gain || !(distortion(total) <= p.offer.direction);
-    const bool norm_bad = !common_gain && !(total.m.q >= p.offer.norm_lo * total.n && total.m.q <= p.offer.norm_hi * total.n);
-    if (direction_bad && !norm_bad) ++stats.direction_only;
-    if (!direction_bad && norm_bad) ++stats.norm_only;
-    if (direction_bad && norm_bad) ++stats.direction_and_norm;
-    return reject(stats.quality_fallback);
-  };
-  auto candidate = read_preview(direct && !common_gain);
+  auto& readback=*p.real_preview_readback;
+  ++stats.previews;
+  const auto chunks=blocks*real::kChunksPerBlock;
   if (shifted) {
-    const auto& total=candidate.total;
-    const bool accepted=feasible(total);
-    stats.dither_raw+=candidate.has_raw;
-    stats.dither_norm_low+=!common_gain && total.m.q<p.offer.norm_lo*total.n;
-    stats.dither_norm_high+=!common_gain && total.m.q>p.offer.norm_hi*total.n;
-    stats.dither_direction+=common_gain ? !accepted : !(distortion(total)<=p.offer.direction);
-    const bool unexpected_shared_raw=shared_wire.active && candidate.has_raw;
+    hipLaunchKernelGGL(gather_real_dither,dim3(chunks),dim3(TPB),0,p.queue,
+                       source,real,p.labels.data,bound,p.quotes.data,grid,rice_masks!=nullptr,p.real_rice_plans.data);
+  } else {
+    hipLaunchKernelGGL(gather_labels,dim3(chunks),dim3(TPB),0,p.queue,
+                       source,real,p.labels.data,bound);
+    hipLaunchKernelGGL(native_bit_rate::quote_chunks,dim3(chunks),dim3(TPB),0,p.queue,
+                       real,p.labels.data,bound,p.quotes.data);
+  }
+  pinned::check(hipGetLastError());
+
+  if (shifted) {
+    hipLaunchKernelGGL(measure_real_dither,dim3(blocks),dim3(threads),0,p.queue,
+                       real,p.labels.data,p.quotes.data,p.chunks.data,p.sizes.data,p.bits.data,
+                       bound,grid,readback.device.data,rice_masks);
+  } else {
+    hipLaunchKernelGGL(preview_layout,dim3(blocks),dim3(1),0,p.queue,
+                       p.quotes.data,p.chunks.data,p.sizes.data,p.bits.data);
+    const dim3 work(preview_split_parts,blocks);
+    hipLaunchKernelGGL(split_real_measure,work,dim3(preview_split_lanes),0,p.queue,
+                       real,p.labels.data,p.chunks.data,p.sizes.data,bound,readback.split.data);
+    hipLaunchKernelGGL(finish_split_real_measure,dim3((blocks+63u)/64u),dim3(64),0,p.queue,
+                       readback.split.data,p.sizes.data,readback.device.data,blocks);
+    ++stats.preview_readbacks;
+  }
+  pinned::check(hipGetLastError());
+  auto* host=static_cast<unsigned char*>(readback.host);
+  p.get(host,reinterpret_cast<const unsigned char*>(readback.device.data),blocks*sizeof(RealPreviewRecord));
+  p.wait();
+
+  Initial total{};
+  std::uint64_t stored_bytes=0;
+  bool has_raw=false;
+  for (unsigned i=0;i<blocks;++i) {
+    RealPreviewRecord row;
+    std::memcpy(&row,host+i*sizeof(row),sizeof(row));
+    p.host_totals[i]=row.moments;
+    p.host_sizes[i]=row.size;
+    total=add(total,row.moments);
+    stored_bytes+=pinned::kEnvelopeBytes+row.size.stored+
+        (row.size.kind!=real::zero_block ? pinned::kParameterBytes : 0u);
+    if (shifted) {
+      real_proof.preview(i,row);
+      has_raw|=row.raw_mask!=0u || row.size.kind==real::raw_block;
+      rice_saved+=row.rice_saved;
+      rice_chunks+=row.rice_chunks&0xffffu;
+      unmixed_blocks+=unsigned((row.rice_chunks&dense_real_dither_mask)!=0u);
+    }
+  }
+  const bool feasible=real_accepts(total,p.offer);
+  if (shifted) {
+    stats.dither_raw+=has_raw;
+    stats.dither_direction+=!feasible;
+    const bool unexpected_shared_raw=shared_wire.active && has_raw;
     stats.shared_raw_unexpected+=unexpected_shared_raw;
-    if (!accepted || unexpected_shared_raw) {
+    if (!feasible || unexpected_shared_raw) {
       ++stats.dither_quality;
-      // The shifted preview has drained the Real stream. Generic can
-      // encode the original window after this rejection.
-      if (prekey_real) return reject_quality(total);
-      shifted=false;
-      bound=deterministic_bound;
-      preview_labels();
-      candidate=read_preview(direct && !common_gain);
+      return reject(stats.quality_fallback);
     }
-  }
+  } else if (!feasible) return reject(stats.quality_fallback);
 
-  if (direct && feasible(candidate.total)) {
-    ++stats.direct_first_pass;
-  } else if (direct) {
-    const bool direction_bad = common_gain || !(distortion(candidate.total) <= p.offer.direction);
-    const bool norm_bad = !common_gain && !(candidate.total.m.q >= p.offer.norm_lo * candidate.total.n &&
-                            candidate.total.m.q <= p.offer.norm_hi * candidate.total.n);
-    if (!direction_bad && norm_bad && candidate.lattice > 0.) {
-      // Raw chunks and escaped FP32 labels are fixed. Only integer labels respond
-      // to a pitch adjustment. Re-measure their actual FP32 products before packing.
-      const double fixed_norm = std::max(0., candidate.total.m.q - candidate.lattice);
-      if (target_norm > fixed_norm) {
-        const double proposal = double(bound) * std::sqrt((target_norm - fixed_norm) / candidate.lattice);
-        float revised = 0.f;
-        if (normalize_bound(proposal, revised) && revised != bound) {
-          ++stats.direct_norm_refined;
-          bound = revised;
-          candidate = read_preview(false);
-          if (feasible(candidate.total)) ++stats.direct_corrected_pass;
-        }
-      }
-    }
-  }
-  const auto& total = candidate.total;
-  const auto stored_bytes = candidate.bytes;
-  if (!feasible(total)) return reject_quality(total);
-  if (!prekey_real) {
-    // Legacy stock mode compares against its fixed grid. Certified Real
-    // windows already selected their route before this preview.
-    if (budget_stock) stock_bytes=bound>=FLT_MIN ? budget_quote_exact_real(p,source,blocks,bound)
-                                                : invalid_stock_quote;
-    else if (!stock_grid_valid) stock_bytes=invalid_stock_quote;
-    else if (!stock_bytes) stock_bytes=quote_stock(p,source,blocks,stock_grid);
-    if (stock_bytes==invalid_stock_quote || stored_bytes>=stock_bytes) {
-      stats.dither_rate_lost+=shifted;
-      return reject(stats.rate_fallback);
-    }
-  }
-
-  if (preview) {
-    for (unsigned i = 0; i < blocks; ++i) p.expected[i] = p.host_sizes[i].stored;
-    pack();
-    pinned::check(hipMemsetAsync(p.failures.data, 0, sizeof(unsigned), p.queue));
-    hipLaunchKernelGGL(check_chunk_modes, dim3(blocks), dim3(1), 0, p.queue,
-                       p.chunks.data, p.sizes.data, p.bits.data, p.failures.data);
+  for (unsigned i=0;i<blocks;++i) p.expected[i]=p.host_sizes[i].stored;
+  ++stats.packs;
+  real::pack_labels(real,p.labels.data,blocks,bound,p.scratch.data,p.chunks.data,
+                    p.sizes.data,p.nested.data,p.queue,shifted ? rice_masks : nullptr,p.real_rice_plans.data);
+  if (shifted) {
+    hipLaunchKernelGGL(mark_real_dither,dim3(blocks),dim3(1),0,p.queue,
+                       p.sizes.data,p.nested.data,rice_masks,grid);
     pinned::check(hipGetLastError());
-    unsigned faults = 0;
-    p.get(&faults, p.failures.data, 1);
-    p.get(p.host_sizes.data(), p.sizes.data, blocks);
-    p.wait();
-    if (faults) throw std::runtime_error("compqsim: real label preview disagrees with raw chunk modes");
-    for (unsigned i = 0; i < blocks; ++i)
-      if (p.expected[i] != p.host_sizes[i].stored)
-        throw std::runtime_error("compqsim: real byte quote disagrees with BIT/RZE packet");
   }
+  pinned::check(hipMemsetAsync(p.failures.data,0,sizeof(unsigned),p.queue));
+  hipLaunchKernelGGL(check_chunk_modes,dim3(blocks),dim3(1),0,p.queue,
+                     p.chunks.data,p.sizes.data,p.bits.data,p.failures.data);
+  pinned::check(hipGetLastError());
+  unsigned faults=0;
+  p.get(&faults,p.failures.data,1);
+  p.get(p.host_sizes.data(),p.sizes.data,blocks);
+  p.wait();
+  if (faults) throw std::runtime_error("compqsim: real label preview disagrees with raw chunk modes");
+  for (unsigned i=0;i<blocks;++i)
+    if (p.expected[i]!=p.host_sizes[i].stored)
+      throw std::runtime_error("compqsim: real byte quote disagrees with BIT/RZE packet");
 
   if (shared_wire.active && shifted) {
     // The production quote picks the shorter of mixed or unmixed compact and the
@@ -926,10 +585,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     stats.dither_unmixed_blocks+=unmixed_blocks;
     stats.dither_rice_saved+=rice_saved;
   }
-  stats.budget_stock_won+=budget_stock;
-  stats.direct_kept += direct;
   stats.stored += stored_bytes;
-  if (!prekey_real) stats.saved += stock_bytes - stored_bytes;
   stats.ms += duration;
   return true;
 }
@@ -989,37 +645,20 @@ inline void report(Stats& stats) {
     std::fprintf(stderr,"PROOF_REAL_RECODE kept=%u saved=%llu rice_chunks=%u unmixed_blocks=%u\n",stats.dither_rice_kept,
         static_cast<unsigned long long>(stats.dither_rice_saved),stats.dither_rice_chunks,stats.dither_unmixed_blocks);
   if (stats.dither_tried || stats.dither_range)
-    std::fprintf(stderr,"PROOF_REAL_DITHER tried=%u kept=%u norm_low=%u norm_high=%u direction=%u "
-        "range=%u rate_lost=%u raw=%u quality=%u\n",stats.dither_tried,stats.dither_kept,
-        stats.dither_norm_low,stats.dither_norm_high,stats.dither_direction,stats.dither_range,
-        stats.dither_rate_lost,stats.dither_raw,stats.dither_quality);
+    std::fprintf(stderr,"PROOF_REAL_DITHER tried=%u kept=%u direction=%u range=%u raw=%u quality=%u\n",
+        stats.dither_tried,stats.dither_kept,stats.dither_direction,stats.dither_range,stats.dither_raw,stats.dither_quality);
   if (stats.preview_readbacks) {
     std::fprintf(stderr,"REAL_PREVIEW_SPLIT measurements=%u parts=%u\n",
                  stats.preview_readbacks,preview_split_parts);
     std::fprintf(stderr,"REAL_PREVIEW_READBACK combined=%u fused_layout=0\n",
                  stats.preview_readbacks);
   }
-  if (stats.budget_stock_quotes) {
-    std::fprintf(stderr,"REAL_FAST_BUDGET_QUOTE exact_real_quotes=%u\n",stats.budget_stock_quotes);
-    std::fprintf(stderr,"REAL_BUDGET_STOCK quotes=%u feasible=%u raw_range=%u raw_quality=%u kept=%u\n",
-        stats.budget_stock_quotes,stats.budget_stock_feasible,stats.budget_stock_range,
-        stats.budget_stock_unfeasible,stats.budget_stock_won);
-  }
   std::fprintf(stderr, "REAL_ENCODE windows=%u eligible=%u exact_real=%u kept=%u "
-      "quality_fallback=%u rate_fallback=%u direction_only=%u norm_only=%u direction_and_norm=%u "
-      "previews=%u packs=%u stock_quotes=%u stock_cached=0 "
-      "direct_windows=%u direct_no_budget=%u direct_range=%u direct_first_pass=%u "
-      "direct_grid_refined=0 direct_norm_refined=%u direct_corrected_pass=%u direct_kept=%u "
-      "stored=%llu saved=%llu ms=%.6f gain_measured=0 gain_pass=0 gain_kept=0 "
-      "local_tried=0 local_pass=0 local_kept=0 local_raw_blocks=0 "
-      "validation_decodes=0\n",
-      stats.windows, stats.eligible, stats.eligible, stats.kept,
-      stats.quality_fallback, stats.rate_fallback, stats.direction_only, stats.norm_only,
-      stats.direction_and_norm, stats.previews, stats.packs, stats.stock_quotes,
-      stats.direct_windows, stats.direct_no_budget, stats.direct_range, stats.direct_first_pass,
-      stats.direct_norm_refined, stats.direct_corrected_pass, stats.direct_kept,
-      static_cast<unsigned long long>(stats.stored),
-      static_cast<unsigned long long>(stats.saved), stats.ms);
+      "quality_fallback=%u previews=%u packs=%u direct_no_budget=%u direct_range=%u "
+      "stored=%llu ms=%.6f validation_decodes=0\n",
+      stats.windows,stats.eligible,stats.eligible,stats.kept,stats.quality_fallback,
+      stats.previews,stats.packs,stats.direct_no_budget,stats.direct_range,
+      static_cast<unsigned long long>(stats.stored),stats.ms);
   stats = {};
 }
 

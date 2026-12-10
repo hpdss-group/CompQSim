@@ -7,16 +7,17 @@
 //
 // mode:
 //   device-raw  one Device-tier Raw block
-//   native      one native block encoded through the query context
+//   native      native and Raw Host blocks admitted before a native query
 #include <cstdio>
 #include <cstring>
-#include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <compqsim/execution_session.hpp>
 #include <compqsim/options.hpp>
-#include "backend/execution_context.hpp"
+#include "backend/hip/planar_codec.hpp"
+#include "backend/hip/planar_device_buffer.hpp"
 #include "communication/mpi_session.hpp"
 #include "compression/block_format.hpp"
 #include "memory/device_allocator.hpp"
@@ -37,31 +38,29 @@ compression::BlockMeta raw_meta(const StateLayout& layout) {
 
 compression::CompressedBlock encode_native_block(const Options& options,
                                                  const StateLayout& layout) {
-  Options encoder_options = options;
-  encoder_options.host_memory_budget_mb = 0;
   std::vector<StateAmplitude> source(layout.block_amplitudes());
   for (std::size_t i = 0; i < source.size(); ++i) {
     source[i] = {float(int(i % 9) - 4) / 64.0f, float(int(i % 7) - 3) / 128.0f};
   }
-  auto encoder = create_query_context(encoder_options, layout);
-  const auto meta = raw_meta(layout);
-  encoder->configure_trial(1.0 / 1024, false, 1);
-  encoder->upload_block(0, meta, reinterpret_cast<const std::byte*>(source.data()),
-                        meta.payload_len);
-  const EncodedResult encoded = encoder->encode_block(0, layout.block_qubits);
-  if (encoded.meta.codec != compression::kCodecNative) {
-    std::fprintf(stderr, "QUERY-BUDGET-GPU-DRIVER native encode fell back to %s\n",
-                 encoded.meta.codec.c_str());
-    return {};
-  }
+  namespace hip = backend::hip;
+  hip::checked(hipSetDevice(options.device_id), "select fixture device");
+  hip::DeviceBuffer device;
+  device.allocate(layout.block_bytes());
+  hip::checked(hipMemcpy(device.data, source.data(), layout.block_bytes(), hipMemcpyHostToDevice),
+               "upload native fixture");
+  hip::PlanarCodec encoder(layout.block_amplitudes(), nullptr, WorkspaceLayout::kAoS);
+  const auto encoded = encoder.encode({static_cast<const float2*>(device.data), nullptr, nullptr},
+                                      1.0 / 1024);
+  if (encoded.meta.codec != compression::kCodecNative)
+    throw std::runtime_error("query-budget native fixture was encoded as " + encoded.meta.codec);
   compression::CompressedBlock block;
   block.id = 0;
   block.meta = encoded.meta;
-  block.payload = memory::MemoryManager::instance().allocate_payload(encoded.length);
-  encoder->persist(encoded,
-                   memory::MemoryManager::instance().host_write(block.payload, encoded.length),
-                   encoded.length);
-  encoder->synchronize();
+  auto& manager = memory::MemoryManager::instance();
+  block.payload = manager.allocate_payload(encoded.meta.payload_len);
+  hip::checked(hipMemcpy(manager.host_write(block.payload, encoded.meta.payload_len),
+                         encoded.device_payload, encoded.meta.payload_len, hipMemcpyDeviceToHost),
+               "read native fixture packet");
   return block;
 }
 
@@ -88,10 +87,10 @@ int main(int argc, char** argv) {
 
   Options options;
   options.device_id = 0;
-  options.block_qubits = 19;
+  options.block_qubits = mode == "native" ? 16 : 19;
   options.host_memory_budget_mb = 3;
 
-  const StateLayout layout(19, 19);
+  const StateLayout layout(19, options.block_qubits);
   const std::uint64_t run_id = communication::allocate_run_id();
   CompressedState state(layout, info.rank, info.size, run_id);
 
@@ -113,9 +112,24 @@ int main(int argc, char** argv) {
     options.codec = "native";
     options.validate();
     state.publish(encode_native_block(options, layout));
+    // Five Raw blocks leave 512 KiB in the 3 MiB budget before accounting
+    // for the native packet. Decoding that native block then needs 512 KiB.
+    const auto meta = raw_meta(layout);
+    const std::vector<StateAmplitude> raw(layout.block_amplitudes(), {1.f, 0.f});
+    for (BlockId id = 1; id <= 5; ++id)
+      state.publish(memory::make_block(id, meta, raw.data(), meta.payload_len));
+    for (BlockId id = 6; id < layout.num_blocks(); ++id) {
+      compression::CompressedBlock zero;
+      zero.id = id;
+      zero.meta = meta;
+      zero.meta.codec = compression::kCodecZero;
+      zero.meta.payload_len = 0;
+      zero.meta.params = compression::ZeroParams{};
+      state.publish(std::move(zero));
+    }
   }
 
-  // The persistent state fits; the query block cache (2 MiB) does not.
+  // The persistent state fits and the decoded block cache exceeds the quota.
   check_host_budget(options, 0, 0);
   SimulationResult result = make_simulation_result(
       std::move(state), StageDistribution::initial(layout, info.size), 0.0,

@@ -225,27 +225,27 @@ TEST_CASE("benchmark entry preserves native defaults, profiles and codec identit
   }
 }
 
-TEST_CASE("benchmark keeps the original ABS budget double and rejects ambiguous input", "[benchmark][profiles]") {
+TEST_CASE("benchmark keeps the fidelity budget double and rejects ambiguous input", "[benchmark][profiles]") {
   compqsim_bench::Args args;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", ".001"}, args));
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-budget", ".001"}, args));
   const auto options = compqsim_bench::make_options(args);
   CHECK(options.fidelity_error_budget == .001);
   // Reconstructing the budget from rounded H would change the seed.
   CHECK(options.fidelity_error_budget != 1.0 - options.fidelity_target());
   errno = ERANGE;  // A previous failed conversion must not reject explicit zero.
   compqsim_bench::Args exact;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", "0"}, exact));
-  CHECK(exact.abs_budget == 0.0);
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-budget", "0"}, exact));
+  CHECK(exact.fidelity_budget == 0.0);
   for (const auto* budget : {"1", "-.001", "nan", "inf", ".001x", "1e-20",
                              "1e-400", "-1e-400"}) {
     CAPTURE(budget);
     compqsim_bench::Args bad;
-    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", budget}, bad));
+    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-budget", budget}, bad));
   }
   for (const auto& extra : std::vector<std::vector<std::string>>{
            {"--fidelity-profile", "unknown"},
            {"--fidelity-profile", "triangle-aos", "--fidelity-profile", "rss-soa"},
-           {"--abs-budget", ".001", "--abs-budget", ".002"}}) {
+           {"--fidelity-budget", ".001", "--fidelity-budget", ".002"}}) {
     std::vector<std::string> argv{"bench", "--qasm", "c.qasm"};
     argv.insert(argv.end(), extra.begin(), extra.end());
     compqsim_bench::Args bad;

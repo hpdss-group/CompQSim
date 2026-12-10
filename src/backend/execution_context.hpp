@@ -82,7 +82,7 @@ class ExecutionContext {
   virtual void set_valid_range(std::uint64_t amplitudes) = 0;
   // 有效范围内的一致标量乘(组间相对相位用;D4 条件模板使用)。
   virtual void scale_working_set(std::complex<double> factor) = 0;
-  // 设备编码:阶段试验使用配置的ABS界并测量质量；其他内部调用精确导出
+  // 设备编码:认证阶段使用窗口额度并测量质量；其他内部调用精确导出
   // Raw。返回即完成结果(载荷由单结果 token 约束,持久化仍可异步推进)。
   virtual EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits) = 0;
   // Prepare immutable post-gate slots for ordered encode/persist. An optional
@@ -112,11 +112,11 @@ class ExecutionContext {
   // 等待生产流及其依赖完成(载荷完成边界);后继组独立门流可继续执行。
   virtual void synchronize() = 0;
 
-  // A whole-stage attempt uses one common ABS bound and collects quality before
-  // any candidate replaces its source. Exact preserves every FP32 input bit.
-  virtual void configure_trial(double bound, bool exact, std::size_t expected_blocks) = 0;
+  // Begin a certified or exact stage and reserve its quality records.
+  // Exact processing preserves each input FP32 value.
+  virtual void configure_trial(bool exact, std::size_t expected_blocks) = 0;
   virtual bool native_structure_enabled() const noexcept { return false; }
-  virtual void configure_abs_rate_stage(double, std::uint64_t) {}
+  virtual void configure_budget_stage_energy(double, std::uint64_t) {}
   virtual void configure_unified_affine(long double, long double) {}
   virtual bool unified_guarded_stage_state(long double&,long double&,long double&,long double&) const {
     return false;

@@ -85,8 +85,6 @@ class PlanarCodec {
   std::size_t prepare_budget_encode_batch(const std::vector<ConstComplexView>&,
                                           const PlanarWindowBudget& budget,
                                           void (*after_submit)(void*), void* user);
-  std::size_t prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound,
-                                  void (*after_submit)(void*) = nullptr, void* user = nullptr);
   std::size_t inspect_budget_packet_bytes(const std::vector<ConstComplexView>&,
                                           std::vector<std::size_t>& sizes);
   void configure_live_quote_screen(std::size_t real_bytes);
@@ -95,8 +93,6 @@ class PlanarCodec {
   // Outputs the final budget-window moments only on its validated last block.
   PlanarEncodeResult encode_prepared(std::size_t index,
       std::optional<compression::unified_window::Moments>* final_moments = nullptr);
-  static bool native_encode_preview_enabled();
-  void configure_native_zero_guard(double direction, double norm_lo, double norm_hi);
   void report_native_trial() noexcept;
   std::size_t decode_native_batch(const std::vector<NativeDecodeItem>& items);
   // Queues a bounded exact AoS packing only; no quality/native work. The

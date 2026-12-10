@@ -271,7 +271,7 @@ def benchmark_command(job, config, args, reference, output, meta):
     command.extend(args.mpirun_arg)
     command += [str(Path(args.runner).resolve()), "--qasm", job["absolute_qasm"],
                 "--meta", str(meta), "--fidelity-profile", config["id"], "--codec", CODEC,
-                "--abs-budget", repr(args.abs_budget), "--warmup", str(args.warmup),
+                "--fidelity-budget", repr(args.fidelity_budget), "--warmup", str(args.warmup),
                 "--repeats", str(args.repeats), "--verify", "ref-h",
                 "--state-format", "binary-fp64", "--state-file", str(reference),
                 "--label", f"{job['case']}.{config['id']}", "--out", str(output)]
@@ -288,8 +288,8 @@ def classify_outcome(rc, stderr, runner_record, timed_out):
 
 def validate_config(record, config, args, plan):
     actual = record["config"]
-    expected = {"codec": CODEC, "fidelity_profile": config["id"], "abs_budget": args.abs_budget,
-                "fidelity_target": 1.0 - args.abs_budget,
+    expected = {"codec": CODEC, "fidelity_profile": config["id"], "fidelity_budget": args.fidelity_budget,
+                "fidelity_target": 1.0 - args.fidelity_budget,
                 "fidelity_accumulation": "rss_empirical" if config["id"].startswith("rss-") else "triangle",
                 "fidelity_layout": "planar" if config["id"].endswith("-soa") else "interleaved",
                 "workspace_layout": "soa" if config["id"].endswith("-soa") else "aos",
@@ -448,7 +448,7 @@ def freeze_manifest(args, selection, jobs):
                 "driver_sha256": sha256_file(__file__),
                 "native_planner_defaults": True, "final_state_only": True,
                 "codec": CODEC, "s3_pipeline": pipeline,
-                "warmup": args.warmup, "repeats": args.repeats, "abs_budget": args.abs_budget,
+                "warmup": args.warmup, "repeats": args.repeats, "fidelity_budget": args.fidelity_budget,
                 "mpirun": str(Path(args.mpirun).resolve()), "mpirun_args": args.mpirun_arg,
                 "env": {k: os.environ.get(k) for k in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
                         "OMP_NUM_THREADS", "LD_LIBRARY_PATH", "HSA_FORCE_FINE_GRAIN_PCIE")}}
@@ -507,13 +507,13 @@ def run_matrix(args, selection, all_jobs, selected):
                         raise ValueError("runner input hash mismatch")
                     if runner_record["source"]["reference_sha256"] != ref_meta["sha256"]:
                         raise ValueError("runner reference hash mismatch")
-                    samples = extract_samples(runner_record, args.repeats, job["qubits"], 1.0 - args.abs_budget,
+                    samples = extract_samples(runner_record, args.repeats, job["qubits"], 1.0 - args.fidelity_budget,
                                               expected_stages=plan["stages"])
                     status = "success" if all(s["quality_eligible"] for s in samples) else "accuracy_failed"
                 except (KeyError, TypeError, ValueError) as exc:
                     status, reason = "data_error", str(exc)
             record = {"schema": "compqsim.corpus-point/2", "case": job["case"], "family": job["family"],
-                      "config_id": config["id"], "codec": CODEC, "abs_budget": args.abs_budget,
+                      "config_id": config["id"], "codec": CODEC, "fidelity_budget": args.fidelity_budget,
                       "qasm_sha256": job["qasm_sha256"], "reference_sha256": ref_meta["sha256"],
                       "status": status, "failure_reason": reason, "rc": rc, "duration_s": duration,
                       "command": command, "plan": plan, "samples": samples,
@@ -542,15 +542,15 @@ def main():
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--abs-budget", type=float, default=.001)
+    parser.add_argument("--fidelity-budget", type=float, default=.001)
     parser.add_argument("--mpirun", default="/opt/mpi/bin/mpirun")
     parser.add_argument("--mpirun-arg", action="append", default=[])
     args = parser.parse_args()
     if args.reference_workers < 1 or args.reference_workers > 8 or args.repeats < 1 or args.warmup < 0:
         parser.error("workers must be 1..8, repeats positive and warmup nonnegative")
-    if (not math.isfinite(args.abs_budget) or not 0 <= args.abs_budget < 1 or
-            (args.abs_budget > 0 and 1.0 - args.abs_budget == 1.0)):
-        parser.error("--abs-budget must be zero or a finite value in (0,1) with representable H<1")
+    if (not math.isfinite(args.fidelity_budget) or not 0 <= args.fidelity_budget < 1 or
+            (args.fidelity_budget > 0 and 1.0 - args.fidelity_budget == 1.0)):
+        parser.error("--fidelity-budget must be zero or a finite value in (0,1) with representable H<1")
     selection, jobs = selection_jobs(args.selection)
     selected = pilot_jobs(jobs) if args.pilot else jobs
     if args.only_case:

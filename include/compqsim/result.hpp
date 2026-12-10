@@ -25,48 +25,15 @@ struct CompressionTrialStats {
   std::size_t stage = 0;
   unsigned attempt = 0;
   bool accepted = false;
-  bool feasible = false;  // Passed the unchanged controller; may not be selected.
-  unsigned search_probe = 0;  // 0 = ordinary attempt; positive = fixed triangle terminal probe.
+  bool feasible = false;  // Passed the stage certificate.
   bool exact = false;
-  bool dynamic_model_valid = false;
-  bool dynamic_budget_feedback_active = false;
-  unsigned dynamic_update_reason = 0;
-  double dynamic_a = 0, dynamic_p = 0, dynamic_lambda_proposal = 0;
-  double dynamic_lambda_before = 0, dynamic_lambda_after = 0;
-  double dynamic_predicted_energy = 0, dynamic_predicted_log_norm = 0;
-  double dynamic_observed_energy = 0, dynamic_mismatch = 0;
-  double dynamic_energy_log_error = 0, dynamic_norm_budget_error = 0;
-  double dynamic_lower_slack = 0, dynamic_upper_slack = 0;
-  bool invalid_recovery_applied = false;
-  bool invalid_compensation_raw_fallback = false;
-  unsigned invalid_quality_reason = 0, invalid_recovery_origin = 0;
-  double recovery_anchor_absolute_bound = 0.0, recovery_invalid_ceiling = 0.0;
-  double recovery_next_absolute_bound = 0.0;
-  double raw_next_lambda = 0.0, compensated_next_lambda = 0.0;
-  bool proposal_compensated = false, forced_compensated = false;
-  bool compensated_retry = false, next_proposal_compensated = false;
-  bool dynamic_response_compensated = false;
-  double retry_factor = 0.0, raw_next_factor = 0.0, compensated_next_factor = 0.0;
-  bool compensated_quality_valid = false;
-  double compensated_angle = 0.0, compensated_angle_roundoff = 0.0;
-  double compensated_log_norm_lower = 0.0, compensated_log_norm_upper = 0.0;
-  float compensated_gain = 1.0f;
   double tau = 0.0;
-  double factor = 0.0;
-  double absolute_bound = 0.0;  // Uniform ABS proposal, zero for exact.
   double relative_l2 = 0.0;
   double angle = 0.0;
   double log_norm = 0.0;
   // Norm reconstruction: unscaled fields are measured; corrected
   // angle/log_norm and the rounding interval are analytical, not a second scan.
   bool norm_gain_active = false;
-  // Final-stage proposal using only this candidate's existing empirical model.
-  // This changes the actual rounded gain before the ordinary acceptance check;
-  // it does not improve normalized F or certify RSS against a reference.
-  bool terminal_h_centered = false;
-  float terminal_h_original_gain = 1.0f;
-  double terminal_h_model_min_before = 0.0;
-  double terminal_h_model_min_after = 0.0;
   float input_reconstruction_gain = 1.0f;
   double cumulative_log_norm_lower = 0.0, cumulative_log_norm_upper = 0.0;
   float reconstruction_gain = 1.0f;
@@ -81,7 +48,7 @@ struct CompressionTrialStats {
   std::uint64_t stored_bytes = 0;  // Serialized block headers and selected payloads.
   std::uint64_t native_compress_calls = 0;
   std::uint64_t native_planes = 0;  // Native streams retained in this candidate.
-  double wall_ms = 0.0;  // Includes replay, exchange, validation and decision.
+  double wall_ms = 0.0;  // Includes exchange, validation and commit.
   double compression_ms = 0.0;
   double validation_ms = 0.0;
 };

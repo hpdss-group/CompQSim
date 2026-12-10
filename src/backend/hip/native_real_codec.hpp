@@ -1,5 +1,6 @@
 #pragma once
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include "backend/hip/native_codec/bit_packets.hpp"
@@ -328,17 +329,6 @@ inline void pack_labels(const float* input, const std::uint32_t* symbols, unsign
   hipLaunchKernelGGL(native_real_codec::compact, dim3(count), dim3(256), 0, stream,
                      input, scratch, chunks, results, packets);
   pinned::check(hipGetLastError());
-}
-
-// Use the effective coefficient of each scalar when computing encode-time
-// moments on the input. A raw piece retains the exact real component.
-__device__ inline float accepted_scalar(const float* original, const std::uint32_t* symbols,
-                                        const Chunk* chunks, const Block* blocks,
-                                        std::size_t scalar, float bound) {
-  const auto kind = blocks[scalar / kBlockScalars].kind;
-  if (kind == zero_block) return 0.f;
-  if (kind == raw_block || chunks[scalar / kChunkScalars].length == CS) return original[scalar];
-  return pinned::decode_label(symbols[scalar], bound);
 }
 
 __device__ inline unsigned long long read_word(const byte* p, unsigned width) {

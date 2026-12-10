@@ -194,7 +194,7 @@ struct TemplateEngine {
         recipes(count), needed(count),
         decisions(count), quote(count*pinned::kChunksPerBlock), reload_items(count), packets(count*pattern_stride),
         faults(1), h_simple(count), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count), h_used(count),
-        h_quote(count*pinned::kChunksPerBlock), h_reload(count),
+        h_reload(count),
         h_screen_energy(shared_prekey_route_enabled() ? count : 0u),
         route_quote(shared_prekey_route_enabled() ? count*compqsim::backend::hip::native_codec::detail::real_route_records : 0u),
         h_route_quote(shared_prekey_route_enabled() ? count*compqsim::backend::hip::native_codec::detail::real_route_records : 0u) {}
@@ -218,7 +218,6 @@ struct TemplateEngine {
   std::vector<unsigned> h_needed;
   std::vector<pattern::Selection> h_decisions;
   std::vector<pattern::Moments> h_used;
-  std::vector<native_bit_rate::Chunk> h_quote;
   std::vector<pattern::ReloadItem> h_reload;
   std::vector<pattern::ScreenEnergy> h_screen_energy;
   pinned::Device<compqsim::backend::hip::native_codec::detail::RealRouteChunk> route_quote;
@@ -238,7 +237,7 @@ struct TemplateEngine {
   const bool screen_enabled = enabled("COMPQSIM_TEMPLATE_SCREEN");
   const TemplateSubtypeMode subtype_mode = template_subtype_mode();
   unsigned lossy_zero_rejected = 0;
-  unsigned screen_windows = 0, screen_rejected = 0, stock_zero_quotes = 0;
+  unsigned screen_windows = 0, screen_rejected = 0;
   unsigned constant_blocks = 0, sparse_blocks = 0, phase_blocks = 0, zero_blocks = 0, phase_proposals = 0;
   std::uint64_t template_bytes = 0, quoted_stock_bytes = 0;
 
@@ -252,7 +251,7 @@ struct TemplateEngine {
   static std::uint64_t host_bytes(std::size_t count) {
     return sizeof(TemplateEngine) + count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) +
         sizeof(unsigned) + sizeof(pattern::Selection) + sizeof(pattern::Moments) +
-        pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) + sizeof(pattern::ReloadItem) +
+        sizeof(pattern::ReloadItem) +
         (shared_prekey_route_enabled() ? sizeof(pattern::ScreenEnergy) : 0u) +
         (shared_prekey_route_enabled() ? compqsim::backend::hip::native_codec::detail::real_route_records*sizeof(compqsim::backend::hip::native_codec::detail::RealRouteChunk) : 0u));
   }
@@ -276,7 +275,7 @@ struct TemplateEngine {
            (stage < logical.size() && !logical[stage].terms.empty());
   }
 
-  bool encode(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer, double bound,
+  bool encode(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
               std::vector<PlanarEncodeResult>& results, const BlockId* ids,
               NativeStructureCodec::BudgetStockQuote budget_quote, void* quote_user) {
     ++attempted;
@@ -293,8 +292,7 @@ struct TemplateEngine {
       pattern::launch_rejection_screen(source,blocks,offer.direction,offer.norm_lo,offer.norm_hi,faults.data,queue,totals);
       pinned::check(hipGetLastError());
       const bool shifted=!deterministic_prekey_route_enabled();
-      const bool nominate=totals && route_quote.data && budget_quote && bound==0. &&
-          (shifted || offer.residual_cap>=0.L);
+      const bool nominate=totals && route_quote.data && offer.residual_cap>=0.L;
       const compqsim::backend::hip::native_codec::detail::RealRouteOffer route_offer{offer.direction,offer.norm_lo,offer.norm_hi,
           route_stage_energy,route_stage_amplitudes,real_budget_route_mass_mode()};
       unsigned maybe_viable = 0;
@@ -426,39 +424,13 @@ struct TemplateEngine {
       structure += pinned::kEnvelopeBytes + h_decisions[i].size;
     }
     if (!(total.n > 0.) || !accepts(total,offer)) { ++quality_rejected; return false; }
-    std::uint64_t native=0;
-    if (budget_quote) {
-      ++budget_prices;
-      native=budget_quote(quote_user,structure);
-      if (!native) ++budget_screened;
-      if (native && structure>=native) {
-        ++budget_stock_wins;
-        ++rate_rejected;
-        return false;
-      }
-    } else {
-      float native_bound = 0.f;
-      if (!normalize_bound(bound,native_bound)) { ++rate_rejected; return false; }
-      const auto chunks = blocks * pinned::kChunksPerBlock;
-      hipLaunchKernelGGL(native_bit_rate::quote_chunks,dim3(chunks),dim3(TPB),0,queue,
-                         reinterpret_cast<const float*>(source),nullptr,native_bound,quote.data);
-      pinned::check(hipGetLastError());
-      get(h_quote.data(),quote.data,chunks);
-      wait();
-      for (unsigned i = 0; i < blocks; ++i) {
-        const auto* first = h_quote.data() + i * pinned::kChunksPerBlock;
-        const auto* end = first + pinned::kChunksPerBlock;
-        if (std::any_of(first,end,[](auto row) { return row.live > 1u; })) { ++rate_rejected; return false; }
-        const auto nested = quoted_nested(first,pinned::kChunksPerBlock);
-        native += pinned::kEnvelopeBytes + nested + (nested && nested != pinned::kBlockBytes ? pinned::kParameterBytes : 0);
-      }
-      // An all-zero stock label stream for a nonzero window cannot satisfy
-      // the offer's positive norm floor. It is not a feasible rate competitor.
-      // quote_chunks reports two bytes exactly for a chunk with no live labels.
-      const bool stock_invalid_zero = enabled("COMPQSIM_PFPL_ZERO_GUARD") && offer.norm_lo > 0. &&
-          std::all_of(h_quote.begin(),h_quote.begin()+chunks,[](auto row) { return row.bytes == 2u; });
-      if (stock_invalid_zero) ++stock_zero_quotes;
-      if (structure >= native && !stock_invalid_zero) { ++rate_rejected; return false; }
+    ++budget_prices;
+    const auto native=budget_quote(quote_user,structure);
+    if (!native) ++budget_screened;
+    if (native && structure>=native) {
+      ++budget_stock_wins;
+      ++rate_rejected;
+      return false;
     }
     const auto start = std::chrono::steady_clock::now();
     put(decisions.data,h_decisions.data(),blocks);
@@ -495,7 +467,7 @@ struct TemplateEngine {
     results[0].stats.compress_ms =
         std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     ++kept;
-    if (budget_quote) ++budget_kept;
+    ++budget_kept;
     template_bytes += structure;
     quoted_stock_bytes += native;
     return true;
@@ -542,9 +514,6 @@ struct TemplateEngine {
       std::fprintf(stderr,"TEMPLATE_BUDGET_STOCK candidates=%zu screened=%zu stock_wins=%zu kept=%zu\n",
                    budget_prices,budget_screened,budget_stock_wins,budget_kept);
     budget_prices=budget_screened=budget_stock_wins=budget_kept=0;
-    if (stock_zero_quotes)
-      std::fprintf(stderr,"TEMPLATE_STOCK_QUOTE invalid_zero=%u\n",stock_zero_quotes);
-    stock_zero_quotes = 0;
     std::fprintf(stderr,"TEMPLATE_ENCODE windows=%u kept=%u quality_fallback=%u rate_fallback=%u "
       "constant=%u sparse=%u phase=%u zero=%u phase_proposals=%u stored=%llu stock_quote=%llu validation_decodes=0\n",
       attempted,kept,quality_rejected,rate_rejected,constant_blocks,sparse_blocks,phase_blocks,zero_blocks,phase_proposals,

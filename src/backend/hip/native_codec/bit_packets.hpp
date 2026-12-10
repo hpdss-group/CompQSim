@@ -3,10 +3,8 @@
 #include <hip/hip_runtime.h>
 
 #include <cfloat>
-#include <climits>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
 
 #include "raw_primitives.hpp"
@@ -16,7 +14,6 @@ using detail::byte;
 using detail::CS;
 using detail::TPB;
 using detail::d_BIT_4;
-using detail::d_QABS_4;
 using detail::d_RZE_1;
 
 constexpr unsigned kChunkScalars = CS / sizeof(float);
@@ -63,31 +60,6 @@ __device__ inline float decode_label(std::uint32_t label, float bound) {
   if (label >= kEscape) return __uint_as_float(label);
   const int value = int(label >> 1) ^ -int(label & 1u);
   return value * (2.f * bound);
-}
-
-__global__ __launch_bounds__(TPB) void generate_chunks(
-    const float* x, float bound, std::uint32_t* symbols) {
-  __shared__ unsigned long long staging[2 * (CS / sizeof(unsigned long long))];
-  auto* source = reinterpret_cast<float*>(staging);
-  auto* result = reinterpret_cast<std::uint32_t*>(source + kChunkScalars);
-  const auto offset = std::size_t{blockIdx.x} * kChunkScalars;
-  for (unsigned lane = threadIdx.x; lane < kChunkScalars; lane += TPB) source[lane] = x[offset + lane];
-  __syncthreads();
-  int bytes = CS;
-  d_QABS_4(bytes, reinterpret_cast<byte*>(source), reinterpret_cast<byte*>(result), bound,
-           std::numeric_limits<float>::infinity());
-  __syncthreads();
-  for (unsigned lane = threadIdx.x; lane < kChunkScalars; lane += TPB)
-    symbols[offset + lane] = result[lane];
-}
-
-inline void generate_labels(const float* x, std::size_t count, float bound, std::uint32_t* symbols,
-                            hipStream_t stream = nullptr) {
-  validate_bound(bound);
-  if (!x || !symbols || !count || count % kChunkScalars || count / kChunkScalars > UINT_MAX)
-    throw std::invalid_argument("native quantization requires complete 16 KiB source chunks");
-  hipLaunchKernelGGL(generate_chunks, dim3(count / kChunkScalars), dim3(TPB), 0, stream, x, bound, symbols);
-  check(hipGetLastError());
 }
 
 __device__ __forceinline__ void pack_chunk_body(const float* x,const std::uint32_t* symbols,

@@ -57,25 +57,6 @@ __device__ void observe(Initial& data, float2 x, float2 q) {
   return;
 }
 
-__global__ void measure_real_source(const float2* source, Initial* blocks) {
-  __shared__ Initial sums[256];
-  const unsigned lane=threadIdx.x;
-  const auto* x=source+std::size_t(blockIdx.x)*kIn;
-  Initial data{};
-  for (unsigned i=lane;i<kIn;i+=256u) {
-    const auto value=x[i];
-    observe(data,value,value);
-    data.imaginary_bits|=__float_as_uint(value.y)&0x7fffffffu;
-  }
-  sums[lane]=data;
-  __syncthreads();
-  for (unsigned stride=128u;stride;stride/=2u) {
-    if (lane<stride) sums[lane]=add(sums[lane],sums[lane+stride]);
-    __syncthreads();
-  }
-  if (lane==0) blocks[blockIdx.x]=sums[0];
-}
-
 compression::BlockQuality quality(Initial input) {
   compression::BlockQuality out;
   auto& m=out.moments;
@@ -105,7 +86,7 @@ double real_nominal_allowance(NativeStructureCodec::Offer offer,double n) {
   const double target=n*std::clamp(1.,offer.norm_lo,offer.norm_hi);
   const double radial=std::sqrt(target)-std::sqrt(n);
   const double nominal=offer.direction*target-radial*radial;
-  return offer.residual_cap>=0.L ? std::min(nominal,real_residual_allowance(offer,n)) : nominal;
+  return std::min(nominal,real_residual_allowance(offer,n));
 }
 
 inline bool label_range(double source_norm, float bound) {
@@ -123,8 +104,7 @@ bool real_nearest_pitch(double n,std::uint64_t active,double budget,float& half)
 
 bool real_dither_pitch(double n,long double active,NativeStructureCodec::Offer offer,float& half) {
   if (!(n>0. && active>0.)) return false;
-  const double budget=offer.residual_cap>=0.L ? real_nominal_allowance(offer,n)
-      : std::min(offer.direction*offer.norm_lo,offer.norm_hi-1.)*n;
+  const double budget=real_nominal_allowance(offer,n);
   const auto second_moment=active/3.L+std::sqrt(19.L*4.L*active/45.L);
   return budget>0. && normalize_bound(double(std::sqrt(budget/second_moment)),half) &&
       std::sqrt(n)/(2.*double(half))<double((1u<<22)-2u);
@@ -132,21 +112,10 @@ bool real_dither_pitch(double n,long double active,NativeStructureCodec::Offer o
 
 bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
   if (!std::isfinite(m.m.mr) || !std::isfinite(m.m.mi)) return false;
-  if (offer.residual_cap<0.L) return accepts(m,offer);
   // Use the same outward-rounded residual and incoming credit as the stage.
   return m.n>0. && m.m.q>0. && compression::unified_window::guarded_proposal_accepts(
       {m.n,m.m.q,m.m.e},0.L,0.L,offer.norm_lo,offer.norm_hi,offer.credit,offer.residual_cap);
 }
-}
-
-unsigned quoted_nested(const native_bit_rate::Chunk* chunks,unsigned count) {
-  unsigned length=16u+2u*count, live=0u;
-  for (unsigned i=0;i<count;++i) {
-    length+=chunks[i].bytes;
-    live|=chunks[i].live;
-  }
-  if (!live) return 0u;
-  return length+pinned::kParameterBytes < count*CS ? length : count*CS;
 }
 
 #include "backend/hip/native_template_engine.inc"
@@ -158,14 +127,13 @@ struct NativeStructureCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
   Impl(std::size_t count,hipStream_t queue) : count(count), queue(queue),
     reps(count*kIn/2u), labels(count*real::kBlockScalars),
-    reduced(count), pilot(count*real_codec::kPilotValuesPerBlock), chunks(count*real::kChunksPerBlock),
+    chunks(count*real::kChunksPerBlock),
     sizes(count), scratch(count*real::kBlockBytes), nested(count*real::kStride),
     reload(count), decode_items(count), bits(count), failures(1),
     quotes(real_enabled ? count*pinned::kChunksPerBlock : 0),
     real_dither_rice_masks(enabled("COMPQSIM_PROOF_REAL_DITHER_RECODE") ? count : 0),
     real_rice_plans(enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE") ? count*real::kChunksPerBlock : 0),
-    host_totals(count), host_pilot(count*real_codec::kPilotValuesPerBlock), host_sizes(count), host_reload(count),
-    host_quotes(real_enabled ? count*pinned::kChunksPerBlock : 0),
+    host_totals(count), host_sizes(count), host_reload(count),
     expected(count), results(count) {}
 
   template<class T> void get(T* host,const T* device,std::size_t n) const {
@@ -176,24 +144,14 @@ struct NativeStructureCodec::Impl {
   const std::size_t count;
   hipStream_t queue;
   const bool real_enabled=enabled("COMPQSIM_REAL_WIRE");
-  const bool real_direct=real_enabled && enabled("COMPQSIM_REAL_WIRE_DIRECT");
-  const bool real_budget_quote=real_direct && enabled("COMPQSIM_PFPL_REAL_BUDGET_QUOTE");
-  const bool real_preview=real_enabled && (real_direct || enabled("COMPQSIM_REAL_WIRE_PREVIEW"));
   std::unique_ptr<real_codec::RealPreviewReadback> real_preview_readback =
-      real_preview && enabled("COMPQSIM_REAL_PREVIEW_READBACK")
-      ? std::make_unique<real_codec::RealPreviewReadback>(count) : nullptr;
-  std::uint64_t real_source_active = 0;
-  double real_source_n = 0.;
-  bool real_source_has_imaginary = false;
-  bool shared_prekey_real=false;
+      real_enabled ? std::make_unique<real_codec::RealPreviewReadback>(count) : nullptr;
   unsigned shared_real=0, shared_generic=0, shared_unpriced=0;
   unsigned shared_no_plan=0, shared_real_fallback=0, shared_real_encoded=0;
   real_codec::Stats real_stats;
   Offer offer{0.,1.,1.};
   pinned::Device<float2> reps;
   pinned::Device<unsigned> labels;
-  pinned::Device<Initial> reduced;
-  pinned::Device<double> pilot;
   pinned::Device<real::Chunk> chunks;
   pinned::Device<real::Block> sizes;
   pinned::Device<byte> scratch,nested;
@@ -204,15 +162,12 @@ struct NativeStructureCodec::Impl {
   pinned::Device<unsigned> real_dither_rice_masks;
   pinned::Device<real::RealRicePlanCache> real_rice_plans;
   std::vector<Initial> host_totals;
-  std::vector<double> host_pilot;
   std::vector<real::Block> host_sizes;
   std::vector<Reload> host_reload;
-  std::vector<native_bit_rate::Chunk> host_quotes;
   std::vector<unsigned> expected;
   std::vector<PlanarEncodeResult> results;
   const bool shadow_structure=enabled("COMPQSIM_SHADOW_DEBIT");
   std::size_t shadow_stage=std::numeric_limits<std::size_t>::max(), shadow_window=0;
-  const bool template_budget_quote=enabled("COMPQSIM_PFPL_TEMPLATE_BUDGET_QUOTE");
 };
 
 NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stream)
@@ -223,30 +178,26 @@ NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stre
 NativeStructureCodec::~NativeStructureCodec()=default;
 
 std::uint64_t NativeStructureCodec::device_bytes(std::size_t count) {
-  const auto real_preview_bytes = enabled("COMPQSIM_REAL_PREVIEW_READBACK") && enabled("COMPQSIM_REAL_WIRE") &&
-      (enabled("COMPQSIM_REAL_WIRE_DIRECT") || enabled("COMPQSIM_REAL_WIRE_PREVIEW"))
+  const auto real_preview_bytes = enabled("COMPQSIM_REAL_WIRE")
       ? count*(sizeof(real_codec::RealPreviewRecord)+
-          real_codec::preview_split_parts*sizeof(real_codec::RealPreviewPartial)) : 0u;
+          real_codec::preview_split_parts*sizeof(Initial)) : 0u;
   const auto real_rice_cache_bytes=enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE")
       ? count*real::kChunksPerBlock*sizeof(real::RealRicePlanCache) : 0u;
   return real_preview_bytes + real_rice_cache_bytes +
       (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::device_bytes(count) : 0u) +
-      count*(2*real::kBlockBytes+sizeof(Initial)+
-                 real_codec::kPilotValuesPerBlock*sizeof(double)+real::kChunksPerBlock*sizeof(real::Chunk)+sizeof(real::Block)+
+      count*(2*real::kBlockBytes+real::kChunksPerBlock*sizeof(real::Chunk)+sizeof(real::Block)+
                  real::kBlockBytes+real::kStride+sizeof(Reload)+sizeof(real::DecodeItem)+sizeof(unsigned)+
                  (enabled("COMPQSIM_REAL_WIRE") ?
                   pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) : 0u))+
       sizeof(unsigned);
 }
 std::uint64_t NativeStructureCodec::host_bytes(std::size_t count) {
-  const auto real_preview_bytes = enabled("COMPQSIM_REAL_PREVIEW_READBACK") && enabled("COMPQSIM_REAL_WIRE") &&
-      (enabled("COMPQSIM_REAL_WIRE_DIRECT") || enabled("COMPQSIM_REAL_WIRE_PREVIEW"))
+  const bool real_enabled=enabled("COMPQSIM_REAL_WIRE");
+  const auto real_preview_bytes = real_enabled
       ? sizeof(real_codec::RealPreviewReadback)+count*sizeof(real_codec::RealPreviewRecord) : 0u;
   return real_preview_bytes +
       (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::host_bytes(count) : 0u) +
-      sizeof(Impl)+count*(sizeof(Initial)+real_codec::kPilotValuesPerBlock*sizeof(double)+sizeof(real::Block)+
-                            sizeof(Reload)+sizeof(PlanarEncodeResult)+sizeof(unsigned)+
-                            (enabled("COMPQSIM_REAL_WIRE") ? pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) : 0u));
+      sizeof(Impl)+count*(sizeof(Initial)+sizeof(real::Block)+sizeof(Reload)+sizeof(PlanarEncodeResult)+sizeof(unsigned));
 }
 void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
   auto& p=*impl_;
@@ -258,8 +209,8 @@ void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
   if (p.templates) p.templates->stage=stage;
 }
 
-bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& views,double stock_bound,
-                                   const BlockId* ids,BudgetStockQuote stock_quote,void* stock_quote_user) {
+bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& views,const BlockId* ids,
+                                        BudgetStockQuote stock_quote,void* stock_quote_user) {
   auto& p=*impl_;
   const auto shadow_call=p.shadow_structure ? p.shadow_window++ : 0;
   const auto report_structure=[&](bool returned) {
@@ -281,11 +232,7 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
     }
     return returned;
   };
-  p.shared_prekey_real=false;
-  p.real_source_n=0.;
-  p.real_source_has_imaginary=false;
-  p.real_source_active=0;
-  if (!(p.offer.direction>0.)) return false;
+  if (!stock_quote || !(p.offer.direction>0.)) return false;
   if (views.empty() || views.size()>p.count || !views.front().aos)
     throw std::invalid_argument("compqsim: invalid structure codec views");
   for (std::size_t i=0;i<views.size();++i)
@@ -294,44 +241,23 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
   const auto blocks=unsigned(views.size());
   const auto* source=views.front().aos;
   const auto start=std::chrono::steady_clock::now();
-  if (p.templates && (!p.template_budget_quote || stock_quote) &&
-      p.templates->encode(source,blocks,p.offer,stock_bound,p.results,ids,
-                          p.template_budget_quote ? stock_quote : nullptr,stock_quote_user)) {
+  if (p.templates && p.templates->encode(source,blocks,p.offer,p.results,ids,stock_quote,stock_quote_user)) {
     p.results[0].stats.compress_ms=
         std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     return report_structure(true);
   }
-  if (!p.real_enabled) return false;
-  const bool shared_route_scope=shared_prekey_route_enabled() && stock_quote && stock_bound==0. &&
-      p.real_direct && p.real_budget_quote && (!deterministic_prekey_route_enabled() || p.offer.residual_cap>=0.L);
-  if (shared_route_scope) {
-    if (!p.templates || !p.templates->shared_route_ready ||
-        p.templates->real_route!=RealBudgetRoute::kReal) {
-      ++p.shared_generic;
-      p.shared_unpriced+=!p.templates || !p.templates->shared_route_ready;
-      return false;
-    }
-    p.real_source_n=p.templates->screened_n;
-    p.real_source_has_imaginary=p.templates->screened_has_imaginary;
-    p.real_source_active=p.templates->screened_active;
-    p.shared_prekey_real=true;
-    ++p.shared_real;
-  } else {
-    hipLaunchKernelGGL(measure_real_source,dim3(blocks),dim3(256),0,p.queue,source,p.reduced.data);
-    pinned::check(hipGetLastError());
-    p.get(p.host_totals.data(),p.reduced.data,blocks);
-    p.wait();
-    Initial source_moments{};
-    for (unsigned i=0;i<blocks;++i) source_moments=add(source_moments,p.host_totals[i]);
-    p.real_source_n=source_moments.n;
-    p.real_source_has_imaginary=source_moments.imaginary_bits!=0u;
-    p.real_source_active=source_moments.active;
+  if (!p.real_enabled || !shared_prekey_route_enabled() || p.offer.residual_cap<0.L) return false;
+  if (!p.templates || !p.templates->shared_route_ready || p.templates->real_route!=RealBudgetRoute::kReal) {
+    ++p.shared_generic;
+    p.shared_unpriced+=!p.templates || !p.templates->shared_route_ready;
+    return false;
   }
-  const bool accepted_real=real_codec::encode(p,source,blocks,stock_bound,ids);
-  if (p.shared_prekey_real) {
-    p.shared_real_encoded+=accepted_real;
-    p.shared_real_fallback+=!accepted_real;
-  }
+  const Initial observed{p.templates->screened_n,{},p.templates->screened_active,
+                         unsigned(p.templates->screened_has_imaginary)};
+  ++p.shared_real;
+  const bool accepted_real=real_codec::encode(p,source,blocks,ids,observed);
+  p.shared_real_encoded+=accepted_real;
+  p.shared_real_fallback+=!accepted_real;
   return report_structure(accepted_real);
 }
 

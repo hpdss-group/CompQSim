@@ -332,14 +332,10 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/backend_info_tests.cpp
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
-    tests/unit/compensated_response_tests.cpp
     tests/unit/device_binding_tests.cpp
     tests/unit/distribution_tests.cpp
-    tests/unit/dynamic_lambda_tests.cpp
     tests/unit/executor_prepare_tests.cpp
     tests/unit/error_control_tests.cpp
-    tests/unit/fidelity_prediction_tests.cpp
-    tests/unit/invalid_recovery_tests.cpp
     tests/unit/layout_tests.cpp
     tests/unit/memory_admission_contract_tests.cpp
     tests/unit/memory_pool_tests.cpp
@@ -347,8 +343,6 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/options_tests.cpp
     tests/unit/plan_digest_tests.cpp
     tests/unit/planner_tests.cpp
-    tests/unit/quality_gate_tests.cpp
-    tests/unit/tail_search_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp
     tests/unit/state_tests.cpp
@@ -701,7 +695,6 @@ if(COMPQSIM_WITH_TESTS)
     if(COMPQSIM_WITH_MPI)
       add_executable(compqsim_compression_tests
         tests/dist/main.cpp
-        tests/hip/compression_transaction_tests.cpp
         tests/hip/result_gain_tests.cpp)
       target_link_libraries(compqsim_compression_tests PRIVATE compqsim_hip compqsim_dist Catch2::Catch2 compqsim_build_config)
       target_include_directories(compqsim_compression_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

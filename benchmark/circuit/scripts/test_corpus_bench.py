@@ -74,7 +74,7 @@ class CorpusProtocolTests(unittest.TestCase):
             fixture.write_bytes(b'fixed test identity')
             args = argparse.Namespace(results=directory, selection=fixture, runner=fixture,
                                       reference_exporter=fixture, warmup=1, repeats=2,
-                                      abs_budget=.001, mpirun='/mpirun', mpirun_arg=[])
+                                      fidelity_budget=.001, mpirun='/mpirun', mpirun_arg=[])
             os.environ.pop('COMPQSIM_S3_PIPELINE', None)
             saved = bench.freeze_manifest(args, {'dataset_id': 'test'}, [])
             self.assertEqual(saved['identity']['codec'], 'native')

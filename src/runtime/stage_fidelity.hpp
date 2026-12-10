@@ -14,10 +14,8 @@
 #include "compression/compensated_response.hpp"
 #include "compression/error_control.hpp"
 #include "compression/fidelity_policy.hpp"
-#include "compression/invalid_recovery.hpp"
 #include "compression/norm_gain.hpp"
 #include "compression/unified_window_budget.hpp"
-#include "runtime/quality_gate.hpp"
 
 namespace compqsim::stage_fidelity {
 
@@ -30,7 +28,6 @@ struct StructureOffer {
 
 struct AffineOffer {
   long double direction=0.L, slope=0.L, target=0.L;
-  bool active=false;
 };
 
 // For RSS angles in [0, pi/2], sin(sqrt(t))^2 is concave with f(0)=0.
@@ -39,8 +36,7 @@ struct AffineOffer {
 // disjoint windows. This pilot keeps the existing floating stage audit.
 inline AffineOffer make_affine_offer(const compression::ErrorController& controller,
                                     const compression::TrialProposal& proposal,
-                                    const StructureOffer& offer, bool enabled) {
-  if (!enabled || proposal.exact) return {};
+                                    const StructureOffer& offer) {
   namespace uw = compression::unified_window;
   const long double u=controller.used_angle(), lower=controller.used_log_norm_lower(),
       upper=controller.used_log_norm_upper(), delta=proposal.delta;
@@ -69,12 +65,11 @@ inline AffineOffer make_affine_offer(const compression::ErrorController& control
   if (!(direction>=0.L && w>direction && offer.norm_lo>0. &&
         offer.norm_lo<=1. && offer.norm_hi>=1. && offer.norm_hi<=upper_ratio))
     throw std::logic_error("guarded affine stage has no certified identity/norm envelope");
-  return {direction,w,t,true};
+  return {direction,w,t};
 }
 
 inline StructureOffer make_window_offer(double fidelity_error_budget, const compression::ErrorController& control,
-                              compression::TrialProposal proposal, std::size_t stages,
-                              double first_factor, bool tighten_norm = false) {
+                              const compression::TrialProposal& proposal, std::size_t stages) {
   if (proposal.exact) return {0.,1.,1.};
   const double loss = .99*fidelity_error_budget;
   const double lower = control.used_log_norm_lower();
@@ -101,21 +96,8 @@ inline StructureOffer make_window_offer(double fidelity_error_budget, const comp
   const double paced = std::min(std::asin(std::clamp(proposal.tau,0.,1.)),
       std::min(compression::remaining_angle_share(control.strategy(),current,used,1),
                compression::remaining_angle_share(control.strategy(),terminal,used,remaining)));
-  const double retry = proposal.attempt ? std::min(1.,proposal.factor/first_factor) : 1.;
-  const double sine = std::sin(.995*paced*retry);
-  const double norm_retry = tighten_norm ? retry : 1.;
-  return {sine*sine,std::exp(-norm_retry*negative),std::exp(norm_retry*positive)};
-}
-
-inline std::array<double, 2> modeled_overlap_interval(
-    const compression::ErrorController& controller,
-    const compression::StageQuality& quality) {
-  const double angle = compression::accumulated_angle(
-      controller.strategy(), controller.used_angle(), quality.alpha);
-  const double lower = quality.norm_interval ? quality.log_norm_lower : quality.log_norm;
-  const double upper = quality.norm_interval ? quality.log_norm_upper : quality.log_norm;
-  return {std::exp(controller.used_log_norm_lower() + lower) * std::pow(std::cos(angle), 2),
-          std::exp(controller.used_log_norm_upper() + upper)};
+  const double sine = std::sin(.995*paced);
+  return {sine*sine,std::exp(-negative),std::exp(positive)};
 }
 
 struct CertifiedStageLimits {
@@ -232,37 +214,6 @@ inline StagePacketCertificate certify_stage_candidate(const CertifiedStageLimits
           {m.n,m.o,m.e},limits.direction,limits.slope,limits.lo,limits.hi,0.L,cap)
       : raw_packet);
   return {raw_packet,packet,cap};
-}
-
-struct StageQualitySelection {
-  QualityGateDecision gate;
-  bool corrected_accepted;
-};
-
-inline StageQualitySelection select_stage_quality(const compression::ErrorController& controller,
-                                                 const compression::TrialProposal& proposal,
-                                                 const compression::StageQuality& raw,
-                                                 const compression::CompensatedResponse& compensated,
-                                                 bool raw_accepted, bool response_proposal_compensated,
-                                                 bool use_common_gain, bool keep_raw) {
-  const bool corrected_accepted=!proposal.exact && compensated.valid &&
-      controller.accepts(compensated.quality);
-  if (use_common_gain) {
-    if (keep_raw) return {{true,QualityChoice::kRaw},corrected_accepted};
-    if (corrected_accepted) return {{true,QualityChoice::kCompensated},true};
-    return {{false,QualityChoice::kInvalid},false};
-  }
-
-  QualityGateInputs inputs;
-  inputs.proposal_exact=proposal.exact;
-  inputs.compensated_valid=compensated.valid;
-  inputs.raw_accepted=raw_accepted;
-  inputs.corrected_accepted=corrected_accepted;
-  inputs.response_proposal_compensated=response_proposal_compensated;
-  inputs.can_use_raw_after_invalid_compensation=
-      !proposal.exact && !compensated.valid && response_proposal_compensated &&
-      compression::can_use_raw_after_invalid_compensation(raw,compensated,response_proposal_compensated);
-  return {decide_quality_gate(inputs),corrected_accepted};
 }
 
 }  // namespace compqsim::stage_fidelity

@@ -21,9 +21,8 @@ class NativeStructureCodec {
   // A zero byte count means a forecast screened the stock comparison.
   // A zero candidate size asks for a complete same-window quote.
   using BudgetStockQuote = std::uint64_t (*)(void*, std::uint64_t);
-  bool encode_batch(const std::vector<ConstComplexView>& views, double stock_bound,
-                    const BlockId* ids=nullptr, BudgetStockQuote stock_quote=nullptr,
-                    void* stock_quote_user=nullptr);
+  bool encode_batch(const std::vector<ConstComplexView>& views, const BlockId* ids,
+                    BudgetStockQuote stock_quote, void* stock_quote_user);
   const PlanarEncodeResult& at(std::size_t index) const;
   void decode(const NativeDecodeItem* items, std::size_t count);
   void configure_budget_route_stage(double energy,std::uint64_t amplitudes);

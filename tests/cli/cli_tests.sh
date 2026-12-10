@@ -99,26 +99,26 @@ expect_status "duplicate codec" 2 "$cli" --qasm "$bell" --simulate --codec nativ
 expect_status "unknown profile" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile unknown
 expect_status "missing profile value" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile
 expect_status "duplicate profile" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile triangle-aos --fidelity-profile rss-soa
-expect_status "duplicate budget" 2 "$cli" --qasm "$bell" --simulate --abs-budget .001 --abs-budget .002
+expect_status "duplicate budget" 2 "$cli" --qasm "$bell" --simulate --fidelity-budget .001 --fidelity-budget .002
 for budget in nan inf .001x -.001 1 1e-20; do
-  expect_status "invalid budget $budget" 2 "$cli" --qasm "$bell" --simulate --abs-budget "$budget"
+  expect_status "invalid budget $budget" 2 "$cli" --qasm "$bell" --simulate --fidelity-budget "$budget"
 done
 expect_status "reject negative block size" 2 "$cli" --qasm "$bell" --simulate --block-qubits -1
 
 # CLI smoke covers every selector; codec numerics belong to device integration tests.
 for profile in triangle-aos triangle-soa rss-aos rss-soa; do
   if [[ "$mode" == "cpu-only" ]]; then
-    expect_status "valid $profile parsed without runtime" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --codec native --abs-budget .001
+    expect_status "valid $profile parsed without runtime" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --codec native --fidelity-budget .001
     expect_in "valid $profile reaches runtime guard" "requires HIP and MPI support" "$last_err"
   else
-    expect_status "simulate $profile exits0" 0 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --codec native --abs-budget .001
+    expect_status "simulate $profile exits0" 0 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --codec native --fidelity-budget .001
     expect_fp32_norm "$profile prints norm"
     expect_in "$profile selected" "profile=$profile codec=native" "$last_out"
     expect_in "$profile compression statistics" "compression:" "$last_out"
   fi
 done
 if [[ "$mode" == "cpu-only" ]]; then
-  expect_status "zero budget parsed" 2 "$cli" --qasm "$bell" --simulate --abs-budget 0
+  expect_status "zero budget parsed" 2 "$cli" --qasm "$bell" --simulate --fidelity-budget 0
   expect_in "zero budget reaches runtime guard" "requires HIP and MPI support" "$last_err"
 else
   expect_status "default profile simulation" 0 env -u COMPQSIM_TIMING "$cli" --qasm "$bell" --simulate
@@ -131,7 +131,7 @@ else
     fail=$((fail + 1))
   fi
   # Upstream semantics: presence enables timing, even when the value is "0".
-  expect_status "zero budget uses exact boundary" 0 env COMPQSIM_TIMING=0 "$cli" --qasm "$bell" --simulate --abs-budget 0
+  expect_status "zero budget uses exact boundary" 0 env COMPQSIM_TIMING=0 "$cli" --qasm "$bell" --simulate --fidelity-budget 0
   expect_fp32_norm "zero budget norm"
   if [[ "$(grep -Ec '^timing_segments_ms: simulate=[0-9]+\.[0-9]+ norm=[0-9]+\.[0-9]+$' <<<"$last_out")" -eq 1 ]]; then
     pass=$((pass + 1))

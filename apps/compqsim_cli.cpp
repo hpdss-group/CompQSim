@@ -9,7 +9,7 @@
 //   --qasm <file> --simulate [选项]
 //     --codec native             CompQSim 原生压缩，默认
 //     --fidelity-profile <p>       triangle-aos|triangle-soa|rss-aos|rss-soa
-//     --abs-budget <budget>       H=1-budget，默认.001；0使用精确回退
+//     --fidelity-budget <budget>       H=1-budget，默认.001；0使用精确回退
 //     --block-qubits <b>           持久分块位宽(0 = 默认 min(n,16))
 //     --group-qubits <g>           工作集位宽上限(0 = 默认 min(n,22))
 //     --window-host-budget-mb <m>  有界组窗口 Host 缓冲预算(0 = 不限)
@@ -51,7 +51,7 @@ void print_help() {
       "  compqsim_cli --qasm <file> --check-circuit\n"
       "  compqsim_cli --qasm <file> --dump-circuit\n"
       "  compqsim_cli --qasm <file> --simulate [--fidelity-profile <p>]\n"
-      "                 [--codec native] [--abs-budget <e>] [--block-qubits <b>]\n"
+      "                 [--codec native] [--fidelity-budget <e>] [--block-qubits <b>]\n"
       "                 [--group-qubits <g>] [--window-host-budget-mb <m>]\n"
       "  compqsim_cli --help | --version | --check-config\n"
       "\n"
@@ -157,7 +157,7 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
         flag == "--epsilon" || flag == "--rms-tolerance" || flag == "--fidelity-target" ||
         flag == "--h-min" || flag == "--fidelity-proposal" || flag == "--fidelity-layout" ||
         flag == "--fidelity-predictor" || flag == "--fidelity-abs-bound")
-      throw std::invalid_argument("retired compression option '" + flag + "'; use --fidelity-profile and --abs-budget");
+      throw std::invalid_argument("retired compression option '" + flag + "'; use --fidelity-profile and --fidelity-budget");
     if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
     const std::string value = argv[++i];
     if (flag == "--codec") {
@@ -175,8 +175,8 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
           ? compqsim::FidelityStrategy::kRss : compqsim::FidelityStrategy::kTriangle;
       options.fidelity_layout = value.substr(value.size() - 3) == "soa"
           ? compqsim::FidelityLayout::kPlanar : compqsim::FidelityLayout::kInterleaved;
-    } else if (flag == "--abs-budget") {
-      if (budget_set) throw std::invalid_argument("repeated --abs-budget");
+    } else if (flag == "--fidelity-budget") {
+      if (budget_set) throw std::invalid_argument("repeated --fidelity-budget");
       budget_set = true;
       options.fidelity_error_budget = parse_number(flag, value);
     } else if (flag == "--block-qubits") options.block_qubits = parse_size(flag, value);
@@ -186,7 +186,7 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
   }
   options.validate();
   if (options.fidelity_error_budget > 0.0 && !(options.fidelity_target() < 1.0))
-    throw std::invalid_argument("positive --abs-budget must give representable H below1");
+    throw std::invalid_argument("positive --fidelity-budget must give representable H below1");
   return options;
 }
 

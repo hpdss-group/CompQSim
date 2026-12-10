@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "backend/hip/planar_codec.hpp"
+#include "backend/hip/planar_device_buffer.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "planner/planner.hpp"
 #include "runtime/group_operation.hpp"
@@ -60,7 +62,6 @@ CompressedState mixed_state(const StateLayout& layout,
   CompressedState state(layout, session.rank, session.size);
   const bool native = options.codec != "raw";
   REQUIRE_NOTHROW(options.validate());
-  std::unique_ptr<ExecutionContext> encoder;
   for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
     const BlockId id = state.initial_block_id(k);
     const auto meta = raw_meta(layout);
@@ -74,22 +75,42 @@ CompressedState mixed_state(const StateLayout& layout,
       zero.meta.params = compression::ZeroParams{};
       state.publish(std::move(zero));
     } else if (native && id == 2) {
-      encoder = create_query_context(options, layout);
-      encoder->configure_trial(1.0 / 1024, false, 1);
-      encoder->upload_block(0, meta, reinterpret_cast<const std::byte*>(source), meta.payload_len);
-      // Power-of-two ABS and dyadic source give an independently known exact
-      // native reconstruction, while retaining a real PFPLraw packet.
-      const auto encoded = encoder->encode_block(0, layout.block_qubits);
-      REQUIRE(encoded.meta.codec == "native");
-      REQUIRE(encoded.meta.layout == (options.fidelity_layout == FidelityLayout::kInterleaved
+      namespace hip = backend::hip;
+      hip::checked(hipSetDevice(options.device_id), "select fixture device");
+      const auto working_layout = workspace_layout_for_options(options);
+      const auto count = layout.block_amplitudes();
+      hip::DeviceBuffer device;
+      device.allocate(layout.block_bytes());
+      hip::ConstComplexView input{};
+      if (working_layout == WorkspaceLayout::kSoA) {
+        std::vector<float> planes(count * 2);
+        for (std::size_t i = 0; i < count; ++i) {
+          planes[i] = source[i].real();
+          planes[count + i] = source[i].imag();
+        }
+        hip::checked(hipMemcpy(device.data, planes.data(), layout.block_bytes(), hipMemcpyHostToDevice),
+                     "upload fixture planes");
+        auto* real = static_cast<const float*>(device.data);
+        input = {nullptr, real, real + count};
+      } else {
+        hip::checked(hipMemcpy(device.data, source, layout.block_bytes(), hipMemcpyHostToDevice),
+                     "upload fixture block");
+        input = {static_cast<const float2*>(device.data), nullptr, nullptr};
+      }
+      // A dyadic grid and input give an independently known exact reconstruction.
+      hip::PlanarCodec encoder(count, nullptr, working_layout);
+      const auto encoded = encoder.encode(input, 1.0 / 1024);
+      REQUIRE(encoded.meta.codec == compression::kCodecNative);
+      REQUIRE(encoded.meta.layout == (working_layout == WorkspaceLayout::kAoS
           ? compression::PayloadLayout::kAoS : compression::PayloadLayout::kPlanar));
       compression::CompressedBlock block;
       block.id = id;
       block.meta = encoded.meta;
-      block.payload = memory::MemoryManager::instance().allocate_payload(encoded.length);
-      encoder->persist(encoded,
-          memory::MemoryManager::instance().host_write(block.payload, encoded.length), encoded.length);
-      encoder->synchronize();
+      auto& manager = memory::MemoryManager::instance();
+      block.payload = manager.allocate_payload(encoded.meta.payload_len);
+      hip::checked(hipMemcpy(manager.host_write(block.payload, encoded.meta.payload_len),
+                             encoded.device_payload, encoded.meta.payload_len, hipMemcpyDeviceToHost),
+                   "read fixture packet");
       state.publish(std::move(block));
     } else {
       state.publish(memory::make_block(id, meta, source, meta.payload_len));
@@ -183,7 +204,7 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
   const PreparedGateGroup prep(stage, layout.block_qubits);
   BlockGroupIterator it(layout, stage.inner);
   context.set_valid_range(it.blocks_per_group() * layout.block_amplitudes());
-  context.configure_trial(0.0, true, layout.num_blocks());
+  context.configure_trial(true, layout.num_blocks());
   const auto capacity_bound = compression::max_encoded_bytes(options.codec, layout.block_qubits);
   for (std::uint64_t group = 0; group < it.group_count(); ++group) {
     GroupOperation submitted(prep, it, group, options, context, capacity_bound,

@@ -51,13 +51,9 @@ StageQuality finish_quality(const QualityMoments& global_moments,
 
 struct TrialProposal {
   std::size_t stage = 0;  // zero based; only commit advances this index
-  unsigned attempt = 0;  // attempts 0..5 are lossy; attempt 6 is exact
   double tau = 0.0;
-  double factor = 0.0;
   double delta = 0.0;
   bool exact = true;
-
-
 };
 
 class ErrorController {
@@ -67,39 +63,9 @@ class ErrorController {
                   FidelityStrategy strategy = FidelityStrategy::kTriangle);
 
   TrialProposal proposal() const;
-  // Uniform initial ABS proposal from the configured error budget. The runtime
-  // uses it for single-stage circuits; zero retains the ordinary proposal.
-  double initial_budget_abs_seed(std::uint64_t amplitudes) const;
   bool accepts(const StageQuality& candidate) const;
-  // A rejected candidate only changes the next proposal, never the ledger.
-  // Exact failure is terminal. A new proposal still requires a real round trip.
-  void reject(const StageQuality& candidate);
-  // Explicit compensated response; the caller must apply the newly measured
-  // gain on every retry selected by this model. corrected.alpha includes the
-  // fixed angle_roundoff, and corrected must carry its gain norm interval.
-  // False means unavailable and leaves factor, attempt and ledger unchanged.
-  // True only changes the next proposal; it never accepts an unmeasured state.
-  bool reject_compensated(const StageQuality& corrected,
-                          double angle_roundoff = 0.0);
-  // Changes only a live lossy H proposal. The new factor is not an acceptance
-  // decision; candidates still require a real round trip and the same ledger.
-  void set_trial_factor(double factor);
-  // Candidate recovery: no representable smaller ABS remains. No ledger debit.
-  void require_exact_fallback();
-  // Calibrated ABS forecast after commit(): reserve the remaining-stage
-  // terminal budget using the last measured response and cumulative ledger.
-  // An unavailable forecast retains the current factor; no unmeasured
-  // candidate is certified or committed.
-  double predict_next_factor(const StageQuality& accepted_quality,
-                             const TrialProposal& accepted_proposal) const;
-  // ABS-only forecast for a candidate that will actually retain its gain.
-  // Does not change the raw response forecast or its selection.
-  // Zero explicitly denotes an unavailable forecast, including zero response.
-  double predict_compensated_factor(const StageQuality& corrected,
-                                   const TrialProposal& accepted_proposal,
-                                   double angle_roundoff = 0.0) const;
   // Rechecks acceptance; the caller publishes the accepted transaction before
-  // advancing this ledger. Failed/retried attempts are never committed here.
+  // advancing this ledger. Rejected candidates leave the ledger intact.
   void commit(const StageQuality& candidate);
 
   FidelityStrategy strategy() const noexcept { return strategy_; }
@@ -107,28 +73,22 @@ class ErrorController {
   bool complete() const noexcept { return completed_stages_ == stage_count_; }
   std::size_t completed_stages() const noexcept { return completed_stages_; }
   double used_angle() const noexcept { return used_angle_; }
-  double used_log_norm() const noexcept { return used_log_norm_; }
   double used_log_norm_lower() const noexcept { return used_log_norm_lower_; }
   double used_log_norm_upper() const noexcept { return used_log_norm_upper_; }
 
  private:
   double stage_loss_limit() const noexcept;
   bool satisfies_lower_budget(double lower_log_overlap, double delta) const;
-  bool accepts_increment(double alpha, double log_norm) const;
   bool accepts_interval(double alpha, double lower, double upper) const;
-  double model_scale(const StageQuality& candidate) const;
 
   FidelityStrategy strategy_;
   double loss_;
   double angle_cap_;
   std::size_t stage_count_;
   std::size_t completed_stages_ = 0;
-  unsigned attempt_ = 0;
   double used_angle_ = 0.0;
-  double used_log_norm_ = 0.0;
   double used_log_norm_lower_ = 0.0;
   double used_log_norm_upper_ = 0.0;
-  double factor_ = 1.5;
 };
 
 }  // namespace compqsim::compression

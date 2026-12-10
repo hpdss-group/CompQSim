@@ -1491,6 +1491,12 @@ struct RateEncodeOptions {
         throw std::runtime_error("compqsim: invalid native batch packet length");
       return length;
     }
+    if (reinterpret_cast<std::uintptr_t>(input) % 8 != 0) {
+      auto* aligned = trial_plane(p);
+      checked(hipMemcpyAsync(aligned, input, native_values * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream), "align native plane input");
+      input = aligned;
+    }
     std::size_t length = 0;
     scalar->submit_compression(input, packets[p].data, 1, eb);
     scalar->finish_compression(&length);
@@ -1515,8 +1521,12 @@ struct RateEncodeOptions {
     checked(hipGetLastError(), "native packet validation launch");
     if (read_result().flags[0])
       throw std::invalid_argument("compqsim: invalid native plane header or extent");
-    scalar->submit_decompression(packets[p].data, &length, output, 1, eb);
+    auto* aligned = reinterpret_cast<std::uintptr_t>(output) % 8 == 0 ? output : trial_plane(p);
+    scalar->submit_decompression(packets[p].data, &length, aligned, 1, eb);
     scalar->finish_decompression();
+    if (aligned != output)
+      checked(hipMemcpyAsync(output, aligned, native_values * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream), "copy aligned native plane output");
   }
   template<class DecodeNative>
   void decode_planar(const compression::PlanarParams& params, const unsigned char* packet,

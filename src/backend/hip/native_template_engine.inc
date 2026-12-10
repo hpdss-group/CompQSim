@@ -2,44 +2,6 @@ namespace pattern = compq_template;
 namespace pattern_wire = compq_template::wire;
 constexpr auto pattern_stride = unsigned(pattern_wire::phase_packet_bytes(2));
 
-std::vector<pattern::Recipe> read_pattern_hints() {
-  const char* path = std::getenv("COMPQSIM_TEMPLATE_HINTS");
-  if (!path || enabled("COMPQSIM_TEMPLATE_EXTENDED")) return {};
-  std::ifstream file(path);
-  if (!file) throw std::runtime_error("compqsim: unable to open template hints");
-  std::vector<pattern::Recipe> recipes;
-  unsigned stage, cut, qubits, count;
-  while (file >> stage >> cut >> qubits >> count) {
-    if (stage != recipes.size() + 1 || qubits != 28 || count > 2 || !cut)
-      throw std::invalid_argument("compqsim: invalid template hint row");
-    pattern::Recipe recipe{};
-    recipe.count = count;
-    for (unsigned j = 0; j < count; ++j) {
-      auto& term = recipe.terms[j];
-      unsigned mask, value;
-      if (!(file >> mask >> value) || (value & ~mask) || (mask >> qubits))
-        throw std::invalid_argument("compqsim: invalid template hint support");
-      term.support_mask = mask & 65535u;
-      term.support_value = value & 65535u;
-      for (unsigned bit = 0; bit < qubits; ++bit) {
-        double turn;
-        if (!(file >> turn) || !std::isfinite(turn) || std::abs(turn) > .5)
-          throw std::invalid_argument("compqsim: invalid template hint turn");
-        if (bit < 16 && turn != 0.) {
-          constexpr double tau = 6.283185307179586476925286766559;
-          term.rot_mask |= 1u << bit;
-          term.factors[bit] = {float(std::cos(tau * turn)), float(std::sin(tau * turn))};
-        }
-      }
-    }
-    recipes.push_back(recipe);
-  }
-  if (!file.eof() || recipes.empty())
-    throw std::invalid_argument("compqsim: incomplete template hint file");
-  return recipes;
-}
-
-
 struct LogicalPhase {
   unsigned mask;
   double turn;
@@ -56,7 +18,7 @@ struct LogicalRecipe {
 
 std::vector<LogicalRecipe> read_logical_hints() {
   const char* path = std::getenv("COMPQSIM_TEMPLATE_HINTS");
-  if (!path || !enabled("COMPQSIM_TEMPLATE_EXTENDED")) return {};
+  if (!path) return {};
   std::ifstream file(path);
   if (!file) throw std::runtime_error("compqsim: unable to open logical template hints");
   std::vector<LogicalRecipe> recipes;
@@ -190,7 +152,7 @@ TemplateSubtypeMode template_subtype_mode() {
 
 struct TemplateEngine {
   TemplateEngine(std::size_t count, hipStream_t stream)
-      : queue(stream), hints(read_pattern_hints()), logical(read_logical_hints()), simple(count), phase(count),
+      : queue(stream), logical(read_logical_hints()), simple(count), phase(count),
         recipes(count), needed(count),
         decisions(count), quote(count*pinned::kChunksPerBlock), reload_items(count), packets(count*pattern_stride),
         faults(1), h_simple(count), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count), h_used(count),
@@ -200,7 +162,6 @@ struct TemplateEngine {
         h_route_quote(shared_prekey_route_enabled() ? count*compqsim::backend::hip::native_codec::detail::real_route_records : 0u) {}
 
   hipStream_t queue;
-  std::vector<pattern::Recipe> hints;
   std::vector<LogicalRecipe> logical;
   std::size_t stage = 0;
   pinned::Device<pattern::BlockProposals> simple;
@@ -271,8 +232,7 @@ struct TemplateEngine {
   std::size_t budget_prices=0, budget_screened=0, budget_stock_wins=0, budget_kept=0;
 
   bool has_phase_hint() const {
-    return (stage < hints.size() && hints[stage].count) ||
-           (stage < logical.size() && !logical[stage].terms.empty());
+    return stage < logical.size() && !logical[stage].terms.empty();
   }
 
   bool encode(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
@@ -340,7 +300,6 @@ struct TemplateEngine {
       ++quality_rejected;
       return false;
     }
-    const auto recipe = stage < hints.size() ? hints[stage] : pattern::Recipe{};
     const bool phase_enabled = subtype_mode != TemplateSubtypeMode::kPhaseOff;
     pattern::launch_sparse_constant(source,blocks,simple.data,queue);
     pinned::check(hipGetLastError());
@@ -385,7 +344,7 @@ struct TemplateEngine {
         break;
       }
       if (selection.size || !phase_enabled) continue;
-      h_recipes[i] = ids && stage < logical.size() ? specialize(logical[stage],ids[i]) : recipe;
+      h_recipes[i] = ids && stage < logical.size() ? specialize(logical[stage],ids[i]) : pattern::Recipe{};
       if (h_recipes[i].count) {
         h_needed[i] = 1;
         fit_more = true;

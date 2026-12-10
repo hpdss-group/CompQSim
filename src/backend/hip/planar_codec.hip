@@ -1653,13 +1653,14 @@ struct RateEncodeOptions {
     const auto length = compress_plane(0, eb, reinterpret_cast<const float*>(input.aos));
     stats.compress_ms += elapsed_ms(started);
     ++stats.native_compress_calls;
+    std::array<double, 2> max_abs_error{};
     started = Clock::now();
     if (!preview) decompress_plane(0, length, double(eb), trial_plane(0));
-    const auto measured = quality(input, false, &stats.max_abs_error, preview);
+    const auto measured = quality(input, false, &max_abs_error, preview);
     stats.validation_ms += elapsed_ms(started);
     const bool abs_free = current_prepared && current_prepared->abs_free;
     if (measured.moments.nonfinite || (!abs_free &&
-        (stats.max_abs_error[0] > double(eb) || stats.max_abs_error[1] > double(eb)))) {
+        (max_abs_error[0] > double(eb) || max_abs_error[1] > double(eb)))) {
       stats.abs_rejected = true;
       return raw(input, stats);
     }
@@ -1721,9 +1722,8 @@ void PlanarCodec::report_native_trial() noexcept {
 #if COMPQSIM_HIPPFPL
   auto& reload=impl_->reload_measurements;
   if (reload.batches) {
-    std::fprintf(stderr,"PFPL_BUDGET_FAST_RELOAD batches=%zu workers=%zu blocks=%zu fast_batches=%zu "
-                        "fast_workers=%zu\n",
-                 reload.batches,reload.workers,reload.blocks,reload.batches,reload.workers);
+    std::fprintf(stderr,"PFPL_BUDGET_FAST_RELOAD batches=%zu workers=%zu blocks=%zu\n",
+                 reload.batches,reload.workers,reload.blocks);
     reload={};
   }
   const auto& budget = impl_->budget_counters;
@@ -1752,9 +1752,9 @@ void PlanarCodec::report_native_trial() noexcept {
   impl_->fused_check_windows = impl_->fused_check_packets = 0;
   const auto& direct_input = impl_->direct_input_stats;
   if (direct_input.inspected_slots)
-    std::fprintf(stderr,"PFPL_DIRECT_INPUT inspected_slots=%zu contiguous_slots=%zu direct_slots=%zu "
+    std::fprintf(stderr,"PFPL_DIRECT_INPUT inspected_slots=%zu direct_slots=%zu "
                         "direct_packets=%zu avoided_d2d_bytes=%llu\n",
-                 direct_input.inspected_slots, direct_input.direct_slots, direct_input.direct_slots,
+                 direct_input.inspected_slots, direct_input.direct_slots,
                  direct_input.direct_packets, static_cast<unsigned long long>(direct_input.avoided_bytes));
   impl_->direct_input_stats = {};
   if (budget.shifted_moments)
@@ -2121,7 +2121,6 @@ PlanarEncodeResult PlanarCodec::encode(ConstComplexView input, double bound) {
         p.decompress_plane(plane, length, double(eb), p.trial_plane(plane));
         const auto errors = p.measure_plane_error(plane, original[plane]);
         stats.validation_ms += elapsed_ms(started);
-        stats.max_abs_error[plane] = errors.max_abs_error;
         if (errors.nonfinite || errors.max_abs_error > double(eb)) {
           stats.abs_rejected = true;
           return p.raw(input, stats);
@@ -2142,12 +2141,13 @@ PlanarEncodeResult PlanarCodec::encode(ConstComplexView input, double bound) {
     total += meta.payload_len;
     stats.native_planes += meta.kind == PlaneKind::kNative;
   }
+  std::array<double, 2> max_abs_error{};
   auto started = Clock::now();
-  BlockQuality quality = p.quality(input, false, &stats.max_abs_error);
+  BlockQuality quality = p.quality(input, false, &max_abs_error);
   stats.validation_ms += elapsed_ms(started);
   for (unsigned plane = 0; plane < 2; ++plane) {
     if (quality.moments.nonfinite ||
-        stats.max_abs_error[plane] > params.planes[plane].error_bound) {
+        max_abs_error[plane] > params.planes[plane].error_bound) {
       stats.abs_rejected = true;
       return p.raw(input, stats);
     }

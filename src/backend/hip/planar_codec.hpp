@@ -32,7 +32,6 @@ struct PlanarEncodeStats {
   double compress_ms = 0.0;
   double validation_ms = 0.0;
   double prepare_ms = 0.0;
-  std::array<double, 2> max_abs_error{};
 };
 
 struct PlanarEncodeResult {

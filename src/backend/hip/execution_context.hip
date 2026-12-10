@@ -1353,11 +1353,8 @@ class HipExecutionContext : public ExecutionContext {
     // The next packet must leave C+c >= 0 and C+S+2*c >= 0, where c is its credit.
     // This funds the whole representative a second time before the mate is seen.
     namespace uw = compression::unified_window;
-    if (uw::guarded_requested()) {
-      const auto pair=uw::guarded_add(unified_credit_,unified_orbit_owner_credit_);
-      return std::min(unified_credit_,pair==0.L ? 0.L : uw::down(pair*.5L));
-    }
-    return std::min(unified_credit_, (unified_credit_+unified_orbit_owner_credit_)*.5L);
+    const auto pair=uw::guarded_add(unified_credit_,unified_orbit_owner_credit_);
+    return std::min(unified_credit_,pair==0.L ? 0.L : uw::down(pair*.5L));
   }
 
   bool unified_guarded_stage_state(long double& direction,long double& slope,
@@ -1417,7 +1414,6 @@ class HipExecutionContext : public ExecutionContext {
     } else {
       const auto earned=uw::credit(unified_charge_direction(),moments,unified_affine_slope_);
       unified_credit_+=earned;
-      if (unified_orbit_owner_) unified_orbit_owner_credit_+=earned;
     }
     ++unified_batches_;
   }

@@ -41,8 +41,8 @@ class WindowBudgetLedger {
     incoming_group_balance_ = balance_;
   }
 
-  void finish_group(bool is_cross_group_owner) {
-    if (reserve_for_orbit_mate_ && is_cross_group_owner) {
+  void finish_group() {
+    if (reserve_for_orbit_mate_) {
       ++orbit_owners_;
       if (owner_credit_ < 0.L) ++orbit_debit_owners_;
     }
@@ -66,9 +66,12 @@ class WindowBudgetLedger {
   bool settle(unified_window::Moments moments) {
     unified_window::GuardedCreditUpdate update;
     if (!accepts(moments, &update)) return false;
-    balance_ = unified_window::guarded_add(balance_, update.earned);
-    if (reserve_for_orbit_mate_)
+    if (reserve_for_orbit_mate_) {
+      balance_ = unified_window::guarded_add(balance_, update.earned);
       owner_credit_ = unified_window::guarded_add(owner_credit_, update.earned);
+    } else {
+      balance_ = update.balance;
+    }
     ++windows_;
     return true;
   }

@@ -480,7 +480,7 @@ class HipExecutionContext : public ExecutionContext {
               static_cast<unsigned long long>(communication::envelope_header_size(block.meta)+block.meta.payload_len));
       }
     }
-    budget_ledger_.finish_group(orbit_alias_trial_.is_cross_group_owner(group));
+    budget_ledger_.finish_group();
   }
 
   void apply_orbit_alias(std::uint64_t rank, const compression::OrbitAliasParams& alias) override {
@@ -682,7 +682,6 @@ class HipExecutionContext : public ExecutionContext {
     append_quality(encoded.quality);
     if (settle_window) unified_settle(prepared ? window.inputs.size() : 1, final_moments);
     if constexpr (kProfiling) {
-      // Count returned block results per trial, including later-rejected stages.
       // Exact Zero blocks are excluded; native plane attempts have a separate counter.
       if (compression::is_lossy_codec(encoded.meta.codec)) ++stats_.encode_calls_lossy;
       if (encoded.meta.codec == compression::kCodecRaw) ++stats_.encode_calls_raw;

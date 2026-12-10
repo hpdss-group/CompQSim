@@ -190,7 +190,6 @@ struct TemplateEngine {
   std::uint64_t route_stage_amplitudes=0;
   long double route_stock_affine_direction=0.L;
   SharedRateV2Stats shared_rate_v2_stats;
-  unsigned route_screen_launches=0;
   double screened_n=0.;
   bool screened_has_imaginary=false;
   unsigned screened_active=0;
@@ -287,7 +286,6 @@ struct TemplateEngine {
         wait();
         if (pitch.real>0.f && pitch.stock>0.f) real_route_grids.add(pitch.stock,pitch.real);
         real_route=choose_shared_rate_v2(h_screen_energy.data(),h_route_quote.data(),blocks,shared_rate_v2_stats);
-        ++route_screen_launches;
         shared_route_ready=true;
       }
       if (!maybe_viable) {
@@ -452,8 +450,7 @@ struct TemplateEngine {
   void report() {
     if (!attempted) return;
     if (shared_prekey_route_enabled() && screen_windows)
-      std::fprintf(stderr,"PFPL_REAL_ROUTE_LAUNCH screen=%u real_preview=0\n",route_screen_launches);
-    route_screen_launches=0;
+      std::fprintf(stderr,"PFPL_REAL_ROUTE_LAUNCH screen=%u real_preview=0\n",shared_rate_v2_stats.windows);
     if (shared_rate_v2_stats.windows) {
       const auto& rate=shared_rate_v2_stats;
       std::fprintf(stderr,"%s windows=%u real=%u stock=%u invalid=%u real_bytes=%llu stock_bytes=%llu\n",

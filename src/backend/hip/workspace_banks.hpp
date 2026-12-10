@@ -69,14 +69,6 @@ class WorkspaceBanks {
     submission_active_ = false;
   }
 
-  bool gates_running(unsigned bank) const {
-    if (!gate_stream_ || !pending_[bank]) return false;
-    const auto status = hipEventQuery(done_[bank]);
-    if (status == hipErrorNotReady) return true;
-    hip_check(status, "query group gate completion");
-    return false;
-  }
-
   void wait_gates(hipStream_t consumer) {
     if (!gate_stream_ || !pending_[bank_]) return;
     hip_check(hipStreamWaitEvent(consumer, done_[bank_], 0), "wait for group gates");

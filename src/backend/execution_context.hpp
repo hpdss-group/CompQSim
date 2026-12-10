@@ -67,7 +67,6 @@ class ExecutionContext {
   }
   virtual void begin_overlap_gates() {}
   virtual void end_overlap_gates() {}
-  virtual bool overlap_gates_running(unsigned) { return false; }
   virtual void wait_overlap_gates() {}
 
   // 上传一个块的编码载荷到工作集槽位 rank(Raw:上传时完成工作态布局适配)。

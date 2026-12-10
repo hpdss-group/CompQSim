@@ -40,7 +40,6 @@
 #include "compression/stage_fidelity.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
-#include "spin_backoff.hpp"
 
 
 #if COMPQSIM_HAS_HIP
@@ -406,16 +405,15 @@ std::optional<std::uint64_t> local_window_group(const WindowSchedule& window, in
 
 // A window owns at most one group on this rank. Persistence and publication
 // remain ordered even when the next admitted window supplies a second bank.
-template<class PrepareWindow, class PrepareNext, class PollNext>
+template<class PrepareNext, class PollNext>
 std::vector<compression::CompressedBlock> compute_window_group(
     std::size_t stage_index, const PreparedGateGroup& prep,
     const BlockGroupIterator& it, std::optional<std::uint64_t> group, const Options& options,
     ExecutionContext& context, const WindowInputs& inputs,
     const CompressedState& state, std::uint64_t bpg, std::uint64_t capacity_bound,
     int me, RunStats& stats,
-    bool allow_zero_skip, GroupOperation* prepared, bool gate_before_admit,
-    PrepareWindow&& prepare_window, PrepareNext&& prepare_next, PollNext&& poll_next) {
-  if (!gate_before_admit) prepare_window();
+    bool allow_zero_skip, GroupOperation* prepared,
+    PrepareNext&& prepare_next, PollNext&& poll_next) {
   std::vector<compression::CompressedBlock> outputs;
   if (group) {
     const auto g = *group;
@@ -424,7 +422,6 @@ std::vector<compression::CompressedBlock> compute_window_group(
     const bool all_zero = !prepared && allow_zero_skip && all_zero_inputs(group_inputs);
     if (all_zero) {
       outputs.reserve(group_inputs.size());
-      if (gate_before_admit) prepare_window();
       // Linear gates preserve an all-zero group. Keep the same Zero packets and
       // quality order as the lossy encoder; exact trials must retain Raw output.
       for (const auto* src : group_inputs) {
@@ -453,7 +450,6 @@ std::vector<compression::CompressedBlock> compute_window_group(
       if (prepared && op.gates_prelaunched())
         trace_group("S3_GATE", stage_index, g, me);
       op.start_gates();
-      if (gate_before_admit) prepare_window();
       auto* successor = prepare_next(1u - op.workspace_bank());
       while (!op.advance(successor)) poll_next();
       outputs = op.take_outputs();
@@ -468,9 +464,6 @@ std::vector<compression::CompressedBlock> compute_window_group(
       stats.groups++;
     }
   }
-  // Every rank participates in the same window collectives, including ranks
-  // with no local group in a shortened window.
-  if (gate_before_admit && !group) prepare_window();
   return outputs;
 }
 
@@ -686,10 +679,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       communication::ExchangeOperation op; // 在途交换(可能为空对象)
       std::optional<WindowInputs> ready_inputs;
       std::optional<GroupOperation> ready_group;
-      bool receives_taken = false;
     } prefetch;
-    const bool overlap_groups = controlled && !proposal_exact && context.stage_pipeline_enabled();
-    const bool early_gate = R > 1 && overlap_groups;
+    const bool overlap_groups = R == 1 && controlled && !proposal_exact &&
+        context.stage_pipeline_enabled();
 
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
       const auto group = group_at(at_cursor);
@@ -751,13 +743,6 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       WindowInputs inputs;
       std::optional<GroupOperation> prepared;
       if (prefetch.ready_inputs) {
-        if (prefetch.receives_taken) {
-          // Keep the original retirement point for outgoing message buffers.
-          // A new exchange can begin only after the previous sends are drained.
-          if (!input_op.complete().empty())
-            throw_protocol("input exchange: received blocks were consumed twice");
-          prefetch.receives_taken = false;
-        }
         inputs = std::move(*prefetch.ready_inputs);
         if (prefetch.ready_group) prepared.emplace(std::move(*prefetch.ready_group));
         prefetch.ready_group.reset();
@@ -803,59 +788,38 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
 
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {
         if (!overlap_groups || !prefetch.active) return nullptr;
-        // Checked multi-rank complete() has a collective rendezvous. Leave it
-        // in the original common window sequence, even if the local requests are ready.
-        if constexpr (kContractChecks) {
-          if (R > 1) return nullptr;
-        }
         const auto& next = prefetch.window;
         const auto group = local_window_group(next, me, R);
         if (!group) return nullptr;
         const auto g = *group;
 
-        const bool all_ready = prefetch.op.poll();
-        if (!all_ready) {
-          bool ready_during_gates = false;
-          SpinBackoff backoff;
-          // Receive only while A's existing gate fence is pending. Outgoing
-          // buffers remain owned until the original window retirement point.
-          while (context.overlap_gates_running(1u - bank)) {
-            if (prefetch.op.receives_ready()) {
-              ready_during_gates = context.overlap_gates_running(1u - bank);
-              break;
-            }
-            backoff.pause();
-          }
-          if (!ready_during_gates) return nullptr;
-        }
+        if (!prefetch.op.poll()) return nullptr;
 
         // Use the shared decoder before the current group starts native
         // compression. Publication stays in the original window order.
-        prefetch.ready_inputs.emplace(collect_inputs(
-            all_ready ? prefetch.op.complete() : prefetch.op.take_received(), next, prefetch.flow));
-        prefetch.receives_taken = !all_ready;
+        prefetch.ready_inputs.emplace(collect_inputs(prefetch.op.complete(), next, prefetch.flow));
         auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state);
         if (all_zero_inputs(blocks)) return nullptr;
         prefetch.ready_group.emplace(prep, it, g, options, context, capacity_bound,
                                     std::move(blocks), true,
                                     state.reconstruction_gain(), bank, &state);
-        if (!all_ready)
-          trace_group("S3_RECEIVE", si, g, me);
         return &*prefetch.ready_group;
       };
       auto poll_next = [&] {
-        if (prefetch.active && (!prefetch.ready_inputs || prefetch.receives_taken)) {
+        if (prefetch.active && !prefetch.ready_inputs) {
           prefetch.op.poll();
           if constexpr (kProfiling) stats.async_overlap_polls++;
         }
       };
 
-      // The existing per-packet writeback and window publication are common.
+      // Every rank participates in admission before computation, including
+      // ranks without a local group in a shortened window.
+      prepare_window();
       std::vector<compression::CompressedBlock> outputs = compute_window_group(
           si, prep, it, local_group, options, context, inputs, state, bpg, capacity_bound,
           me, stats,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
-          early_gate && next_cursor < group_count, prepare_window, prepare_next, poll_next);
+          prepare_next, poll_next);
       if (group_order) context.finalize_orbit_alias_group(window.first_group(),outputs);
       publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound,
                       controlled ? &packet_totals : nullptr);

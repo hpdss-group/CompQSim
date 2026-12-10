@@ -195,10 +195,6 @@ class HipExecutionContext : public ExecutionContext {
     if (banks_) banks_->end_gates();
   }
 
-  bool overlap_gates_running(unsigned bank) override {
-    return banks_ && banks_->gates_running(bank);
-  }
-
   void wait_overlap_gates() override {
     if (banks_) banks_->wait_gates(stream_);
   }

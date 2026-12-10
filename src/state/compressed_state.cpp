@@ -139,9 +139,7 @@ const std::byte* CompressedState::host_materialize(BlockId id) const {
   if (!block.meta.payload_len && block.meta.codec == compression::kCodecZero) return nullptr;
   auto& manager = memory::MemoryManager::instance();
   if (block.payload.tier == MemoryTier::kDevice) {
-    manager.demote_block(set_, id);
-    return manager.host_read(manager.find_block(set_, id)->payload,
-                             block.meta.payload_len);
+    manager.demote_block(set_, id);  // Updates this record in place.
   }
   return manager.host_read(block.payload, block.meta.payload_len);
 }

@@ -654,20 +654,21 @@ class HipExecutionContext : public ExecutionContext {
       return result;
     }
     ensure_codec(options_.codec);
-    const bool prepared = encode_batch_next_ < encode_batch_inputs_.size();
-    if (prepared && (exact_trial_ || banks_->current_bank() != encode_batch_bank_ ||
-                     rank != encode_batch_first_rank_ + encode_batch_next_))
+    auto& window = encode_window_;
+    const bool prepared = window.pending();
+    if (prepared && (exact_trial_ || banks_->current_bank() != window.bank ||
+                     rank != window.first_rank + window.next))
       throw std::logic_error("compqsim: prepared encode does not match the active trial");
     const bool structure = structure_codec_ && !exact_trial_ &&
-        (prepared ? structure_batch_ : structure_codec_->encode_batch({input},trial_bound_));
-    const auto slot = encode_batch_next_;
+        (prepared ? window.use_structure : structure_codec_->encode_batch({input},trial_bound_));
+    const auto slot = window.next;
     const bool settle_window = compression::unified_window::mode()!=compression::unified_window::Mode::off &&
-        !exact_trial_ && (!prepared || slot + 1 == encode_batch_inputs_.size());
+        !exact_trial_ && (!prepared || slot + 1 == window.inputs.size());
     std::optional<compression::unified_window::Moments> final_moments;
     backend::hip::PlanarEncodeResult encoded;
     if (structure) {
       encoded=structure_codec_->at(prepared ? slot : 0);
-      if (prepared && settle_window) final_moments=admitted_structure_moments_;
+      if (prepared && settle_window) final_moments=window.structure_moments;
     } else if (prepared) {
       if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
       encoded=codecs_.codec()->encode_prepared(slot, settle_window ? &final_moments : nullptr);
@@ -684,10 +685,10 @@ class HipExecutionContext : public ExecutionContext {
         encoded=exact_trial_ ? codecs_.codec()->encode_raw(input) : codecs_.codec()->encode(input,trial_bound_);
       }
     }
-    if (prepared && !quoted_stock_sizes_.empty() &&
-        communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=quoted_stock_sizes_[slot])
+    if (prepared && !window.quote.sizes.empty() &&
+        communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=window.quote.sizes[slot])
       throw std::logic_error("compqsim: PFPL byte quote disagrees with committed packet");
-    if (prepared) ++encode_batch_next_;
+    if (prepared) ++window.next;
     if (encoded.quality.moments.nonfinite != 0)
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
     if (shadow_debit_enabled())
@@ -708,7 +709,7 @@ class HipExecutionContext : public ExecutionContext {
     stats_.codec_validation_ms += encoded.stats.validation_ms;
     stats_.codec_prepare_ms += encoded.stats.prepare_ms;
     append_quality(encoded.quality);
-    if (settle_window) unified_settle(prepared ? encode_batch_inputs_.size() : 1, final_moments);
+    if (settle_window) unified_settle(prepared ? window.inputs.size() : 1, final_moments);
     if constexpr (kProfiling) {
       // Count returned block results per trial, including later-rejected stages.
       // Exact Zero blocks are excluded; native plane attempts have a separate counter.
@@ -750,7 +751,7 @@ class HipExecutionContext : public ExecutionContext {
     const auto raw_bytes=communication::envelope_header_size(raw)+raw.payload_len;
     std::fprintf(stderr,"SHADOW_FINAL stage=%zu window=%zu window_blocks=%zu slot=%zu id_valid=%d block=%llu "
         "kind=%s n=%.17g mr=%.17g e=%.17g bytes=%llu stock_bytes=%llu stock_e=%.17g raw_bytes=%llu\n",
-        shadow_stage_,shadow_window_,prepared ? encode_batch_inputs_.size() : 1,slot,int(id_valid),
+        shadow_stage_,shadow_window_,prepared ? encode_window_.inputs.size() : 1,slot,int(id_valid),
         static_cast<unsigned long long>(id_valid ? shadow_ids_[slot] : 0),tag.c_str(),m.n,m.d_re,m.e,
         static_cast<unsigned long long>(communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len),
         static_cast<unsigned long long>(prepared ? shadow_quote_bytes_ : 0),
@@ -770,14 +771,24 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t shadow_quote_bytes_=0;
   double shadow_quote_e_=-1.;
 
-  std::vector<std::size_t> quoted_stock_sizes_;
+  // A window owns the ordered views and metadata for one prepared packet set.
+  // The selected codec keeps the device buffers until the slots are consumed.
+  struct EncodeWindow {
+    struct StockQuote {
+      std::uint64_t bytes=0;
+      std::size_t streams=0;
+      std::vector<std::size_t> sizes;
+    } quote;
+    std::vector<backend::hip::ConstComplexView> inputs;
+    std::optional<compression::unified_window::Moments> structure_moments;
+    std::uint64_t first_rank=0;
+    unsigned bank=0;
+    std::size_t next=0;
+    bool use_structure=false;
 
+    bool pending() const { return next<inputs.size(); }
+  } encode_window_;
 
-  struct StructureStockPacket {
-    std::uint64_t bytes=0;
-    std::size_t streams=0;
-    std::vector<std::size_t> sizes;
-  } structure_stock_packet_;
   struct StructureStockStats {
     std::size_t calls=0, prepared=0, screened=0, committed=0, discarded=0;
     double ms=0.;
@@ -788,7 +799,7 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   std::uint64_t prepare_structure_budget_stock(std::uint64_t candidate_bytes) {
-    auto& packet=structure_stock_packet_;
+    auto& packet=encode_window_.quote;
     auto& stats=structure_stock_stats_;
     ++stats.calls;
     static const bool enable_screen=[] {
@@ -799,7 +810,7 @@ class HipExecutionContext : public ExecutionContext {
     const auto started=std::chrono::steady_clock::now();
     auto* codec=codecs_.codec();
     if (screen) codec->configure_live_quote_screen(candidate_bytes);
-    const auto planes=codec->prepare_budget_encode_batch(encode_batch_inputs_,nullptr,nullptr);
+    const auto planes=codec->prepare_budget_encode_batch(encode_window_.inputs,nullptr,nullptr);
     if (screen) {
       const bool skip=codec->live_quote_screen_skipped();
       codec->configure_live_quote_screen(0);
@@ -809,7 +820,7 @@ class HipExecutionContext : public ExecutionContext {
         return 0;
       }
     }
-    packet.bytes=codec->inspect_budget_packet_bytes(encode_batch_inputs_,packet.sizes);
+    packet.bytes=codec->inspect_budget_packet_bytes(encode_window_.inputs,packet.sizes);
     shadow_note_quote(packet.bytes);
     packet.streams=planes;
     ++stats.prepared;
@@ -817,25 +828,49 @@ class HipExecutionContext : public ExecutionContext {
     return packet.bytes;
   }
 
-  void discard_structure_budget_stock() {
-    if (!structure_stock_packet_.bytes) return;
-    codecs_.codec()->discard_budget_packet();
-    structure_stock_packet_={};
-    ++structure_stock_stats_.discarded;
-  }
+  std::size_t prepare_window_codec(const BlockId* ids, void (*after_submit)(void*), void* user) {
+    auto& window=encode_window_;
+    window.quote={};
+    const auto budget_quote=budget_pfpl_stock() ? &quote_structure_budget_stock : nullptr;
+    if (budget_quote && structure_codec_) {
+      const auto credit=unified_available_credit();
+      structure_codec_->configure_real_residual(unified_stage_gain_cap_,credit);
+      structure_codec_->configure_budget_route_window(unified_charge_direction());
+    }
+    window.use_structure=structure_codec_ && structure_codec_->encode_batch(
+        window.inputs,trial_bound_,ids,budget_quote,this);
+    window.structure_moments.reset();
+    if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
+        window.use_structure) {
+      compression::unified_window::Moments moments;
+      for (std::size_t i=0; i<window.inputs.size(); ++i)
+        moments.add(structure_codec_->at(i).quality.moments);
+      if (unified_accepts(moments)) {
+        window.structure_moments=moments;
+      } else {
+        window.use_structure=false;
+        ++unified_structure_rejected_;
+      }
+    }
 
-  std::size_t select_structure_budget_stock() {
-    const auto streams=structure_stock_packet_.streams;
-    quoted_stock_sizes_.swap(structure_stock_packet_.sizes);
-    structure_stock_packet_={};
-    ++structure_stock_stats_.committed;
-    return streams;
-  }
-
-  std::size_t prepare_pfpl_stock(const std::vector<backend::hip::ConstComplexView>& inputs,
-                                 void (*after_submit)(void*), void* user) {
-    if (budget_pfpl_stock()) return codecs_.codec()->prepare_budget_encode_batch(inputs, after_submit, user);
-    return codecs_.codec()->prepare_encode_batch(inputs, trial_bound_, after_submit, user);
+    if (!window.use_structure && window.quote.bytes) {
+      // Retain the prepared Generic packet and its per-slot byte quote.
+      ++structure_stock_stats_.committed;
+      if (after_submit) after_submit(user);
+      return window.quote.streams;
+    }
+    if (window.use_structure) {
+      if (window.quote.bytes) {
+        codecs_.codec()->discard_budget_packet();
+        window.quote={};
+        ++structure_stock_stats_.discarded;
+      }
+      if (after_submit) after_submit(user);
+      return window.inputs.size();
+    }
+    if (budget_quote)
+      return codecs_.codec()->prepare_budget_encode_batch(window.inputs,after_submit,user);
+    return codecs_.codec()->prepare_encode_batch(window.inputs,trial_bound_,after_submit,user);
   }
 
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,
@@ -844,8 +879,9 @@ class HipExecutionContext : public ExecutionContext {
     const auto bank = banks_->current_bank();
     if (!collect_quality_ || exact_trial_ || layout_b_ != 16 ||
         (!budget_pfpl_stock() && !(trial_bound_ > 0.0))) return;
-    if (encode_batch_next_ < encode_batch_inputs_.size()) {
-      if (banks_->current_bank() != encode_batch_bank_ || first_rank != encode_batch_first_rank_ + encode_batch_next_)
+    auto& window = encode_window_;
+    if (window.pending()) {
+      if (banks_->current_bank() != window.bank || first_rank != window.first_rank + window.next)
         throw std::logic_error("compqsim: batch ranks must be consumed in order");
       return;
     }
@@ -861,8 +897,8 @@ class HipExecutionContext : public ExecutionContext {
     const auto limit = structure_codec_ ? structure_capacity_
         : batch_width_ ? batch_width_ : backend::hip::PlanarCodec::kScanBatchBlocks;
     const auto count = std::min<std::uint64_t>(remaining, limit);
-    encode_batch_inputs_.clear();
-    encode_batch_inputs_.reserve(count);
+    window.inputs.clear();
+    window.inputs.reserve(count);
     if (shadow_debit_enabled()) {
       ++shadow_window_;
       shadow_ids_.clear();
@@ -871,12 +907,12 @@ class HipExecutionContext : public ExecutionContext {
       shadow_quote_e_=-1.;
     }
     for (std::uint64_t offset = 0; offset < count; ++offset)
-      encode_batch_inputs_.push_back(backend::hip::as_const(slot_view(first_rank + offset)));
+      window.inputs.push_back(backend::hip::as_const(slot_view(first_rank + offset)));
     if (shadow_debit_enabled()) {
       compqsim_final_proof_clear_inputs();
       if (ids) {
         for (std::size_t offset=0;offset<count;++offset)
-          compqsim_final_proof_input(encode_batch_inputs_[offset].aos,ids[offset]);
+          compqsim_final_proof_input(window.inputs[offset].aos,ids[offset]);
       }
     }
     if (pfpl_preview) {
@@ -887,45 +923,14 @@ class HipExecutionContext : public ExecutionContext {
     if (pfpl_preview)
       codecs_.codec()->configure_pfpl_zero_guard(
           pfpl_zero_guard_offer_[0], pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2]);
-    std::size_t streams = 0;
-    quoted_stock_sizes_.clear();
-    const auto budget_quote=budget_pfpl_stock() ? &quote_structure_budget_stock : nullptr;
-    if (budget_quote && structure_codec_) {
-      const auto credit=unified_available_credit();
-      structure_codec_->configure_real_residual(unified_stage_gain_cap_,credit);
-      structure_codec_->configure_budget_route_window(unified_charge_direction());
-    }
-    structure_batch_=structure_codec_ && structure_codec_->encode_batch(
-        encode_batch_inputs_,trial_bound_,ids,budget_quote,this);
-    admitted_structure_moments_.reset();
-    if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
-        structure_batch_) {
-      const auto moments=unified_pair_moments();
-      if (unified_accepts(moments)) {
-        admitted_structure_moments_=moments;
-      } else {
-        structure_batch_=false;
-        ++unified_structure_rejected_;
-      }
-    }
-    if (!structure_batch_ && structure_stock_packet_.bytes) {
-      // A template quote has already prepared the generic packet.
-      streams=select_structure_budget_stock();
-      if (after_submit) after_submit(user);
-    } else if (structure_batch_) {
-      discard_structure_budget_stock();
-      if (after_submit) after_submit(user);
-      streams=count;
-    } else {
-      streams=prepare_pfpl_stock(encode_batch_inputs_,after_submit,user);
-    }
+    const auto streams=prepare_window_codec(ids,after_submit,user);
     if (banks_->current_bank() != bank || banks_->gate_submission_active())
       throw std::logic_error("compqsim: gate callback did not restore the encoding workspace");
     stats_.native_batched_encode_streams += streams;
     record_batch_width(count, streams);
-    encode_batch_first_rank_ = first_rank;
-    encode_batch_bank_ = bank;
-    encode_batch_next_ = 0;
+    window.first_rank = first_rank;
+    window.bank = bank;
+    window.next = 0;
     if constexpr (kProfiling)
       host_submit_ms_ += std::max(0.0, submit_span_ms(t0) - (host_submit_ms_ - prior_host_submit));
   }
@@ -1317,14 +1322,8 @@ class HipExecutionContext : public ExecutionContext {
   backend::hip::DeviceBuffer orbit_reload_items_;
   std::unique_ptr<backend::hip::NativeStructureCodec> structure_codec_;
   std::size_t structure_capacity_ = 0;
-  bool structure_batch_ = false;
-  std::optional<compression::unified_window::Moments> admitted_structure_moments_;
   std::size_t batch_width_ = 0;
   std::size_t bucket_reload_groups_ = 0, bucket_reload_saved_dispatches_ = 0;
-  std::uint64_t encode_batch_first_rank_ = 0;
-  unsigned encode_batch_bank_ = 0;
-  std::size_t encode_batch_next_ = 0;
-  std::vector<backend::hip::ConstComplexView> encode_batch_inputs_;
   std::vector<backend::hip::NativeDecodeItem> native_reload_items_;
   const void* planar_source_ = nullptr;
   std::uint64_t result_token_ = 0;
@@ -1390,13 +1389,6 @@ class HipExecutionContext : public ExecutionContext {
     return uw::accepts(moments, direction, pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2],
                        uw::allowance(direction, moments.n, unified_available_credit()),
                        unified_affine_slope_);
-  }
-
-  compression::unified_window::Moments unified_pair_moments() const {
-    compression::unified_window::Moments moments;
-    for (std::size_t i=0; i<encode_batch_inputs_.size(); ++i)
-      moments.add(structure_codec_->at(i).quality.moments);
-    return moments;
   }
 
   void unified_settle(std::size_t count,

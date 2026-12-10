@@ -107,10 +107,9 @@ bool MemoryManager::has_set(std::uint64_t set_id) const {
 bool MemoryManager::sets_empty() const { return sets_.empty(); }
 
 HostUsage MemoryManager::host_usage() const {
-  const Accounting host = global_accounting(MemoryTier::kHost);
   HostUsage usage;
-  usage.reserved_in_use = host.reserved_in_use;
-  usage.reserved_idle_retained = host.reserved_idle_retained;
+  usage.reserved_in_use = host_counters_.in_use;
+  usage.reserved_idle_retained = host_counters_.idle;
   usage.external_bytes = external_host_bytes();
   usage.metadata_bytes = metadata_bytes();
   return usage;
@@ -747,23 +746,19 @@ bool MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
 
 void MemoryManager::note_external_device_usage(int device_id, const std::string& key,
                                                std::uint64_t bytes) {
+  // Resource teardown also clears this entry, so its lookup must not allocate.
+  const auto it = external_device_.find(ExternalDeviceKeyLess::KeyView{device_id, key});
   if (bytes == 0) {
-    for (auto it = external_device_.begin(); it != external_device_.end(); ++it) {
-      if (it->first.first == device_id && it->first.second == key) {
-        external_device_.erase(it);
-        device_free_cache_.erase(device_id);
-        break;
-      }
-    }
-    return;
-  }
-  const auto it = external_device_.find({device_id, key});
-  if (it != external_device_.end() && it->second == bytes) {
-    return;  // 登记值未变:不扰动 free 缓存
+    if (it == external_device_.end()) return;
+    external_device_.erase(it);
+  } else if (it == external_device_.end()) {
+    external_device_.emplace(std::make_pair(device_id, key), bytes);
+  } else {
+    if (it->second == bytes) return;
+    it->second = bytes;
   }
   // 外部资源变化不经本池,无法用 pool_delta 表达 —— 失效该设备采样,
   // 下一次预算判读强制重采样真实 free。
-  external_device_[{device_id, key}] = bytes;
   device_free_cache_.erase(device_id);
 }
 

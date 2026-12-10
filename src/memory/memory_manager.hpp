@@ -28,6 +28,8 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "compression/block_format.hpp"
@@ -269,7 +271,14 @@ class MemoryManager {
   std::multimap<std::uint64_t, Slot*> device_free_; // capacity → 空闲 Device 槽
   std::map<int, std::unique_ptr<DeviceAllocator>> device_allocators_;
   // 外部资源登记(查询上下文/查询缓存;非池槽)。
-  std::map<std::pair<int, std::string>, std::uint64_t> external_device_;
+  struct ExternalDeviceKeyLess {
+    using is_transparent = void;
+    using KeyView = std::pair<int, std::string_view>;
+
+    bool operator()(KeyView lhs, KeyView rhs) const noexcept { return lhs < rhs; }
+  };
+
+  std::map<std::pair<int, std::string>, std::uint64_t, ExternalDeviceKeyLess> external_device_;
   std::map<std::string, std::uint64_t> external_host_;
   std::uint64_t device_spills_ = 0;
   std::uint64_t device_spilled_bytes_ = 0;  // 降级请求容量累计

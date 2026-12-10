@@ -253,7 +253,7 @@ struct TemplateEngine {
       pinned::check(hipGetLastError());
       const bool shifted=!deterministic_prekey_route_enabled();
       const bool nominate=totals && route_quote.data && offer.residual_cap>=0.L;
-      const compqsim::backend::hip::native_codec::detail::RealRouteOffer route_offer{offer.direction,offer.norm_lo,offer.norm_hi,
+      const compqsim::backend::hip::native_codec::detail::RealRouteOffer route_offer{offer.direction,offer.norm_lo,
           route_stage_energy,route_stage_amplitudes,real_budget_route_mass_mode()};
       unsigned maybe_viable = 0;
       if (totals) get(h_screen_energy.data(),totals,blocks);

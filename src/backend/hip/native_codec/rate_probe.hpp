@@ -16,9 +16,9 @@ struct RateInputWindow {
 // Per-block input summaries from the existing template screen. The route
 // sampler and screen share these records on the same device stream.
 struct RealRouteInput { double norm, imag; unsigned live, viable; };
-struct RealRouteChunk { unsigned bytes, valid; float half; };
+struct RealRouteChunk { unsigned bytes, valid; };
 struct RealRouteOffer {
-  double direction, norm_lo, norm_hi, stage_energy;
+  double direction, norm_lo, stage_energy;
   std::uint64_t stage_amplitudes;
   unsigned mass_mode;
 };

@@ -62,7 +62,7 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
   const bool stock=kind!=0u;
   const float half=stock ? pitch.stock : pitch.real;
   if (!input[block].live || !(half>0.f)) {
-    if (!threadIdx.x) output[ix]={2u,unsigned(half>0.f),half};
+    if (!threadIdx.x) output[ix]={2u,unsigned(half>0.f)};
     return;
   }
 
@@ -100,7 +100,7 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
     __syncthreads();
     bytes=min(bytes,shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent,true));
   }
-  if (!threadIdx.x) output[ix]={bytes,1u,half};
+  if (!threadIdx.x) output[ix]={bytes,1u};
 }
 
 struct SharedRateV2Stats {

@@ -149,8 +149,7 @@ class HipExecutionContext : public ExecutionContext {
         codecs_.ensure_encoded_io(io_estimate);
         codecs_.install(std::make_unique<backend::hip::PlanarCodec>(
                             block_amplitudes_, stream_, workspace_layout_, options_.codec,
-                            batch_width_),
-                        options_.codec);
+                            batch_width_));
         verify_codec_allocation(codec_estimate, native_host_estimate);
       }
       if (structure_capacity_)
@@ -313,7 +312,7 @@ class HipExecutionContext : public ExecutionContext {
         compression::is_real_projection_codec(blocks[0]->meta.codec));
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
-    ensure_codec(options_.codec);
+    ensure_native_codec();
     auto& manager = memory::MemoryManager::instance();
     native_reload_items_.clear();
     native_reload_items_.reserve(count);
@@ -626,7 +625,7 @@ class HipExecutionContext : public ExecutionContext {
     result.ws_rank = rank;
     if (!collect_quality_) {
       if (workspace_layout_ == WorkspaceLayout::kSoA) {
-        ensure_codec(options_.codec);
+        ensure_native_codec();
         planar_source_ = codecs_.codec()->pack_raw(input, block_amplitudes_);
       }
       result.meta.codec = compression::kCodecRaw;
@@ -644,7 +643,7 @@ class HipExecutionContext : public ExecutionContext {
       }
       return result;
     }
-    ensure_codec(options_.codec);
+    ensure_native_codec();
     auto& window = encode_window_;
     const bool prepared = window.pending();
     if (prepared && (exact_trial_ || banks_->current_bank() != window.bank ||
@@ -869,7 +868,7 @@ class HipExecutionContext : public ExecutionContext {
     [[maybe_unused]] const auto t0 = profile_now();
     [[maybe_unused]] const auto prior_host_submit = host_submit_ms_;
     ensure_device_window();
-    ensure_codec(options_.codec);
+    ensure_native_codec();
     const auto count = std::min<std::uint64_t>(remaining, structure_capacity_);
     window.inputs.clear();
     window.inputs.reserve(count);
@@ -1094,23 +1093,17 @@ class HipExecutionContext : public ExecutionContext {
       if (!structure_codec_) throw std::invalid_argument("compqsim: native structure reload needs its runtime");
       return;
     }
-    ensure_codec(meta.codec);
+    ensure_native_codec();
   }
 
-  void ensure_codec(const std::string& codec) {
-    if (codecs_.has_codec() && codecs_.name() == codec) return;
-    hip_check(hipStreamSynchronize(stream_), "drain before codec replacement");
-    // A codec replacement reuses the existing encoded-input buffer. Only a
-    // context that never owned one allocates it here; the buffer's ownership
-    // stays with CodecSession across the install below.
+  void ensure_native_codec() {
+    if (codecs_.has_codec()) return;
+    hip_check(hipStreamSynchronize(stream_), "drain before native codec initialization");
     const auto input_bytes = codecs_.capacity() == 0 ? raw_block_bytes_ : 0;
-    codecs_.clear_codec();
-    report_ledger();
-    const auto width = codec == options_.codec ? batch_width_ : 0;
     const auto estimate = backend::hip::PlanarCodec::estimate_device_bytes(
-        block_amplitudes_, workspace_layout_, codec, width);
+        block_amplitudes_, workspace_layout_, compression::kCodecNative, batch_width_);
     const auto host_estimate = backend::hip::PlanarCodec::estimate_host_bytes(
-        block_amplitudes_, workspace_layout_, codec, width);
+        block_amplitudes_, workspace_layout_, compression::kCodecNative, batch_width_);
     require_device_capacity(checked_sum(estimate, input_bytes));
     require_host_capacity(host_estimate);
     publish_ledger(checked_sum(device_bytes(), checked_sum(estimate, input_bytes)),
@@ -1118,8 +1111,8 @@ class HipExecutionContext : public ExecutionContext {
     try {
       codecs_.ensure_encoded_io(raw_block_bytes_);
       auto codec_object = std::make_unique<backend::hip::PlanarCodec>(
-          block_amplitudes_, stream_, workspace_layout_, codec, width);
-      codecs_.install(std::move(codec_object), codec);
+          block_amplitudes_, stream_, workspace_layout_, compression::kCodecNative, batch_width_);
+      codecs_.install(std::move(codec_object));
       verify_codec_allocation(estimate, host_estimate);
     } catch (...) {
       codecs_.release();
@@ -1128,13 +1121,6 @@ class HipExecutionContext : public ExecutionContext {
     }
     report_ledger();
   }
-
-
-
-
-
-
-
 
   void validate_meta(const compression::BlockMeta& meta) const {
     compression::validate_block_meta(meta);

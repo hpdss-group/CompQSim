@@ -5,7 +5,6 @@
 #include "backend/hip/planar_device_buffer.hpp"
 #include "backend/hip/planar_native_batch.hpp"
 #include "backend/hip/planar_native_reload.hpp"
-#include "backend/hip/planar_native_scalar.hpp"
 #include "backend/hip/planar_reduction.hpp"
 #include "backend/hip/planar_quality.hpp"
 #include "backend/hip/planar_selection.hpp"
@@ -15,27 +14,22 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
-#include <map>
-#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
-#if COMPQSIM_HIPPFPL
-#include <hippfpl/batch_codec.hpp>
-#include <hippfpl/rate_probe.hpp>
-#include <hippfpl/dither_grid.hpp>
-#include <cstring>
-#include <hippfpl/codec.hpp>
-#endif
+#include "backend/hip/native_codec/batch_codec.hpp"
+#include "backend/hip/native_codec/dither_grid.hpp"
+#include "backend/hip/native_codec/rate_probe.hpp"
 
 namespace compqsim::backend::hip {
 
 namespace {
 struct FinalProofInput { const void* pointer; std::uint64_t id; };
-thread_local std::array<FinalProofInput, PlanarCodec::kPcodecBatchBlocks> final_proof_inputs{};
+thread_local std::array<FinalProofInput, PlanarCodec::kNativeBatchBlocks> final_proof_inputs{};
 thread_local std::size_t final_proof_count=0, final_proof_stage=0;
 thread_local unsigned final_proof_attempt=0;
 thread_local bool final_proof_use_stock=false;
@@ -121,7 +115,7 @@ __device__ void scan_components_partial(ConstComplexView input, std::size_t n,
       if constexpr (CheckRange) {
         bool invalid;
         if constexpr (MeasureResidual) {
-          // HIPPFPL Raw d_QABS_4 uses FP32 nearest (ties away), and stores
+          // Native QABS uses FP32 nearest (ties away), and stores
           // the scalar exactly when its bin or resulting error cannot fit.
           const float rounded = roundf(__fmul_rn(values[p], inverse));
           invalid = !isfinite(rounded) || rounded < -2147483648.0f || rounded >= 2147483648.0f;
@@ -181,19 +175,10 @@ __global__ void unpack_planes(const float2* input, std::size_t n, ComplexView ou
 }
 
 __global__ void validate_native_packet(const unsigned char* packet, std::size_t stored,
-                                       std::size_t n, bool pcodec, double eb, Reduction* result) {
+                                       std::size_t n, double eb, Reduction* result) {
   Reduction out{};
-  out.flags[0] = !valid_native_packet(packet, stored, n, pcodec, eb);
-  if (!out.flags[0] && !pcodec)
-    out.flags[1] = (compression::native_packet_le(packet,4)>>31) || compression::native_packet_le(packet + 12, 4) == 0x45434952u;
+  out.flags[0] = !valid_native_packet(packet, stored, n, eb);
   *result = out;
-}
-
-#if COMPQSIM_HIPPFPL
-bool needs_rice_readback(std::size_t n, WorkspaceLayout layout, const std::string& codec,
-                         std::size_t batch_width) {
-  return !batch_width && n == (1u << 16) && layout == WorkspaceLayout::kAoS &&
-         codec == compression::kCodecPFPLRaw;
 }
 
 template<std::size_t Width>
@@ -222,18 +207,18 @@ __global__ void reduce_final_encode_batch(const Reduction* partial, unsigned cou
   return;
 }
 
-struct PcodecQualityView {
+struct NativeQualityView {
   ConstComplexView original;
   const float* real;
   const float* imaginary;
 };
 template<std::size_t Width>
-struct PcodecQualityViews {
-  PcodecQualityView blocks[Width]{};
+struct NativeQualityViews {
+  NativeQualityView blocks[Width]{};
 };
 
 template <WorkspaceLayout Layout, std::size_t Width>
-__global__ void moments_pcodec_batch(PcodecQualityViews<Width> views, std::size_t n, Reduction* partial) {
+__global__ void moments_native_batch(NativeQualityViews<Width> views, std::size_t n, Reduction* partial) {
   __shared__ Reduction shared[kThreads];
   const auto view = views.blocks[blockIdx.y];
   moments_partial<Layout>(view.original, view.real, view.imaginary, n, false,
@@ -242,7 +227,7 @@ __global__ void moments_pcodec_batch(PcodecQualityViews<Width> views, std::size_
   return;
 }
 
-__global__ void project_pcodec_batch(const Reduction* partial, unsigned count,
+__global__ void project_native_batch(const Reduction* partial, unsigned count,
                                      QualityReduction* quality) {
   __shared__ Reduction shared[kThreads];
   project_partials(partial + std::size_t(blockIdx.y) * count, count,
@@ -251,7 +236,7 @@ __global__ void project_pcodec_batch(const Reduction* partial, unsigned count,
 }
 
 template <WorkspaceLayout Layout, std::size_t Width>
-__global__ void residuals_pcodec_batch(PcodecQualityViews<Width> views, std::size_t n,
+__global__ void residuals_native_batch(NativeQualityViews<Width> views, std::size_t n,
                                        Reduction* partial, const QualityReduction* quality) {
   __shared__ Reduction shared[kThreads];
   const auto view = views.blocks[blockIdx.y];
@@ -262,7 +247,7 @@ __global__ void residuals_pcodec_batch(PcodecQualityViews<Width> views, std::siz
   return;
 }
 
-__global__ void finish_quality_pcodec_batch(const Reduction* partial, unsigned count,
+__global__ void finish_quality_native_batch(const Reduction* partial, unsigned count,
                                             QualityReduction* quality) {
   __shared__ Reduction shared[kThreads];
   reduce_final_partials(partial + std::size_t(blockIdx.y) * count, count,
@@ -291,13 +276,13 @@ __device__ double shadow_exact_fp32(unsigned b) {
 }
 template<bool CheckPlaneError, std::size_t Width>
 __global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std::size_t values,
-                                        bool pcodec, Reduction* out) {
+                                        Reduction* out) {
   const auto input = inputs.planes[blockIdx.y];
   if constexpr (CheckPlaneError) {
     __shared__ Reduction shared[kThreads];
     auto local = plane_error_values(input.original, input.decoded, values);
     if (blockIdx.x == 0 && threadIdx.x == 0)
-      local.flags[1] = !valid_native_packet(input.packet, input.bytes, values, pcodec, input.bound);
+      local.flags[1] = !valid_native_packet(input.packet, input.bytes, values, input.bound);
     finish_partial(local, shared, out + std::size_t(blockIdx.y) * gridDim.x);
   } else {
 
@@ -305,14 +290,14 @@ __global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std
     // The existing quality readback carries flags[2:4] and value[6:8].
     __shared__ int shadow_valid;
     if (!threadIdx.x)
-      shadow_valid=valid_native_packet(input.packet,input.bytes,values,pcodec,input.bound);
+      shadow_valid=valid_native_packet(input.packet,input.bytes,values,input.bound);
     __syncthreads();
     Reduction result{};
     result.flags[1]=!shadow_valid;
-    if (blockDim.x==64 && shadow_valid && !pcodec && values==131072 && input.original &&
+    if (blockDim.x==64 && shadow_valid && values==131072 && input.original &&
         (compression::native_packet_le(input.packet,4)&0x80000000u)) {
       constexpr unsigned chunk_values=4096, chunks=32;
-      const auto grid=hippfpl::detail::dgrid_read(input.packet);
+      const auto grid=native_codec::detail::dgrid_read(input.packet);
       const float half=__uint_as_float(unsigned(compression::native_packet_le(input.packet+8,4)));
       const float step=2.f*half;
       unsigned raw=0;
@@ -322,8 +307,8 @@ __global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std
         ++raw;
         for (unsigned j=c*chunk_values+threadIdx.x;j<(c+1)*chunk_values;j+=64) {
           const float x=input.original[j];
-          const auto word=hippfpl::detail::dgrid_word(x,step,grid,j);
-          const float q=hippfpl::detail::dgrid_value(word,step,grid,j);
+          const auto word=native_codec::detail::dgrid_word(x,step,grid,j);
+          const float q=native_codec::detail::dgrid_value(word,step,grid,j);
           const auto bits_x=__float_as_uint(x), bits_q=__float_as_uint(q);
           if (bits_x==bits_q) continue;
           // Convert from bits to preserve the real value of binary32 subnormals
@@ -356,7 +341,6 @@ __global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std
   return;
 }
 
-#endif
 
 struct PreparedPlaneCheck {
   bool invalid_header = false;
@@ -395,16 +379,13 @@ struct PlanarCodec::Impl {
   unsigned blocks;
   std::uint64_t total_bytes = 0, host_bytes = 0;
   DeviceBuffer trial[2], packets[2], concat, reduction;
-  std::shared_ptr<std::mutex> device_mutex;
-  std::array<PreparedBlock, PlanarCodec::kPcodecBatchBlocks> prepared;
+  std::array<PreparedBlock, PlanarCodec::kNativeBatchBlocks> prepared;
   std::size_t prepared_count = 0, next_prepared = 0;
   struct ReloadMeasurements {
     std::size_t batches=0, workers=0, blocks=0;
   } reload_measurements;
   PreparedBlock* current_prepared = nullptr;
-#if COMPQSIM_HIPPFPL
-  std::unique_ptr<NativeScalarSession> native;
-  std::unique_ptr<hippfpl::BatchCodecF32> rice_readback;
+  std::unique_ptr<native_codec::BatchCodecF32> scalar;
   NativeProducerFence reload_ready;
   std::array<std::unique_ptr<NativeBatchSlot>, kWorkerSlots> batch_slots;
   std::size_t validation_previews = 0, validation_physical = 0, preview_raw_fallbacks = 0;
@@ -428,11 +409,10 @@ struct PlanarCodec::Impl {
     double max_actual_fraction = 0.;
   } zero_guard;
 
-  bool uses_pfpl_preview() const {
-    return codec == compression::kCodecPFPLRaw && layout == PayloadLayout::kAoS &&
-           PlanarCodec::pfpl_encode_preview_enabled();
+  bool uses_native_preview() const {
+    return codec == compression::kCodecNative && layout == PayloadLayout::kAoS &&
+           PlanarCodec::native_encode_preview_enabled();
   }
-#endif
   Impl(const std::string& name, std::size_t count, hipStream_t producing_stream,
        WorkspaceLayout working_layout, std::size_t width)
       : codec(name), n(count), layout(working_layout == WorkspaceLayout::kSoA ? PayloadLayout::kPlanar : PayloadLayout::kAoS),
@@ -440,7 +420,6 @@ struct PlanarCodec::Impl {
         batch_width(width), stream(producing_stream), blocks(partial_count(count)) {
     const auto expected = PlanarCodec::estimate_device_bytes(n, workspace_layout, codec, width);
     checked(hipGetDevice(&device), "get device");
-    device_mutex = native_device_mutex(device);
     if (workspace_layout == WorkspaceLayout::kSoA) {
       for (auto& plane : trial) plane.allocate(std::uint64_t(n) * sizeof(float));
       concat.allocate(std::uint64_t(n) * sizeof(float2));
@@ -448,52 +427,31 @@ struct PlanarCodec::Impl {
       trial[0].allocate(std::uint64_t(n) * sizeof(float2));
     }
     reduction.allocate(reduction_bytes(blocks));
-    const auto requirements = native_memory(codec, native_values);
+    const auto requirements = native_memory(native_values);
     const auto capacity = requirements.packet_bytes;
     host_bytes = requirements.host_workspace_bytes;
     packets[0].allocate(capacity);
     if (workspace_layout == WorkspaceLayout::kSoA) packets[1].allocate(capacity);
-    std::uint64_t scratch = 0;
-#if COMPQSIM_HIPPFPL
-    if (capacity) {
-      std::lock_guard<std::mutex> lock(*device_mutex);
-      native = std::make_unique<NativeScalarSession>(
-          native_kind(codec), native_values, device_mutex, capacity,
-          codec == compression::kCodecPcodec);
-      scratch = native->workspace_bytes();
-    }
-#endif
+    if (capacity)
+      scalar = std::make_unique<native_codec::BatchCodecF32>(native_values, 1, stream);
     total_bytes = trial[0].bytes + trial[1].bytes + concat.bytes + reduction.bytes +
-                  packets[0].bytes + packets[1].bytes + scratch;
-#if COMPQSIM_HIPPFPL
+                  packets[0].bytes + packets[1].bytes +
+                  (scalar ? scalar->memory_requirements().workspace_bytes : 0);
     if (batch_width) {
       checked(hipEventCreateWithFlags(&reload_ready.event, hipEventDisableTiming),
               "allocate native batch producer fence");
       for (auto& slot : batch_slots) {
-        slot = std::make_unique<NativeBatchSlot>(native_kind(codec), native_values,
+        slot = std::make_unique<NativeBatchSlot>(native_values,
                                                 packets_per_slot(workspace_layout, batch_width));
         total_bytes += slot->device_bytes();
         host_bytes += slot->requirements.host_workspace_bytes;
       }
     }
-#endif
-#if COMPQSIM_HIPPFPL
-    if (needs_rice_readback(n, workspace_layout, codec, batch_width)) {
-      rice_readback = std::make_unique<hippfpl::BatchCodecF32>(hippfpl::CodecKind::kRaw, native_values, 1, stream);
-      const auto memory = rice_readback->memory_requirements();
-      total_bytes += memory.workspace_bytes;
-      host_bytes += memory.host_workspace_bytes;
-    }
-#endif
     if (total_bytes != expected) throw std::runtime_error("compqsim: native workspace estimate mismatch");
   }
   ~Impl() {
     // Context owners keep the construction device selected through destruction.
     static_cast<void>(hipStreamSynchronize(stream));
-    std::lock_guard<std::mutex> lock(*device_mutex);
-#if COMPQSIM_HIPPFPL
-    native.reset();
-#endif
   }
 
   void require_device() const {
@@ -586,7 +544,6 @@ struct PlanarCodec::Impl {
     return concat.data;
   }
 
-#if COMPQSIM_HIPPFPL
   template<std::size_t Width>
   double scan_encode_batch(const std::vector<ConstComplexView>& inputs, float eb,
                            DeviceBuffer& scratch, bool measure_density = false,
@@ -752,7 +709,7 @@ struct PlanarCodec::Impl {
         ++submitted;
         // A rejected real plane can skip its imaginary candidate. Keep a
         // packet-local failure until that plane is consumed in scalar order.
-        if (codec != compression::kCodecPcodec && slot.decode_status[index]) {
+        if (slot.decode_status[index]) {
           block.plane_checks[plane].invalid_header = true;
           continue;
         }
@@ -788,13 +745,13 @@ struct PlanarCodec::Impl {
     auto* reduced = partials + partial_count;
     if (planar) {
       hipLaunchKernelGGL((validate_prepared_native<true, Width>), dim3(blocks, count), dim3(kThreads),
-                         0, stream, inputs, native_values, codec == "pcodec", partials);
+                         0, stream, inputs, native_values, partials);
       checked(hipGetLastError(), "prepared native plane validation launch");
       hipLaunchKernelGGL(reduce_final_encode_batch, dim3(1, count), dim3(kThreads),
                          0, stream, partials, blocks, reduced);
     } else {
       hipLaunchKernelGGL((validate_prepared_native<false, Width>), dim3(1, count), dim3(shadow_selection_enabled()?64:1),
-                         0, stream, inputs, native_values, codec == "pcodec", reduced);
+                         0, stream, inputs, native_values, reduced);
     }
     checked(hipGetLastError(), "prepared native validation final launch");
     std::array<Reduction, 2 * Width> measured{};
@@ -810,7 +767,7 @@ struct PlanarCodec::Impl {
                                 const PreparedHeaderBatch<Width>* native_headers = nullptr) {
     const auto started = Clock::now();
     const bool planar = layout == PayloadLayout::kPlanar;
-    PcodecQualityViews<Width> views;
+    NativeQualityViews<Width> views;
     std::array<PreparedBlock*, Width> measured_blocks{};
     std::size_t count = 0;
     for (std::size_t i = 0; i < prepared_count; ++i) {
@@ -849,41 +806,41 @@ struct PlanarCodec::Impl {
     const auto partial_count = count * blocks;
     const auto header_bytes = native_headers ? count * sizeof(Reduction) : 0;
     if (partial_count * sizeof(Reduction) + count * sizeof(QualityReduction) + header_bytes > scratch.bytes)
-      throw std::logic_error("compqsim: Pcodec quality scratch exceeds batch allocation");
+      throw std::logic_error("compqsim: native quality scratch exceeds batch allocation");
     auto* partial = static_cast<Reduction*>(scratch.data);
     auto* quality = reinterpret_cast<QualityReduction*>(partial + partial_count);
     if (native_headers) {
       static_assert(alignof(QualityReduction) >= alignof(Reduction));
       auto* headers = reinterpret_cast<Reduction*>(quality + count);
       hipLaunchKernelGGL((validate_prepared_native<false, Width>), dim3(1, count), dim3(shadow_selection_enabled()?64:1),
-                         0, stream, native_headers->inputs, native_values, false, headers);
+                         0, stream, native_headers->inputs, native_values, headers);
       checked(hipGetLastError(), "fused prepared native header launch");
     }
 
     const dim3 per_block(blocks, count);
     const dim3 reductions(1, count);
     if (planar) {
-      hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kSoA, Width>),
+      hipLaunchKernelGGL((moments_native_batch<WorkspaceLayout::kSoA, Width>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial);
     } else {
-      hipLaunchKernelGGL((moments_pcodec_batch<WorkspaceLayout::kAoS, Width>),
+      hipLaunchKernelGGL((moments_native_batch<WorkspaceLayout::kAoS, Width>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial);
     }
-    checked(hipGetLastError(), "Pcodec batch quality moments launch");
-    hipLaunchKernelGGL(project_pcodec_batch, reductions, dim3(kThreads),
+    checked(hipGetLastError(), "native batch quality moments launch");
+    hipLaunchKernelGGL(project_native_batch, reductions, dim3(kThreads),
                        0, stream, partial, blocks, quality);
-    checked(hipGetLastError(), "Pcodec batch quality projection launch");
+    checked(hipGetLastError(), "native batch quality projection launch");
     if (planar) {
-      hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kSoA, Width>),
+      hipLaunchKernelGGL((residuals_native_batch<WorkspaceLayout::kSoA, Width>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
     } else {
-      hipLaunchKernelGGL((residuals_pcodec_batch<WorkspaceLayout::kAoS, Width>),
+      hipLaunchKernelGGL((residuals_native_batch<WorkspaceLayout::kAoS, Width>),
                          per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
     }
-    checked(hipGetLastError(), "Pcodec batch quality residuals launch");
-    hipLaunchKernelGGL(finish_quality_pcodec_batch, reductions, dim3(kThreads),
+    checked(hipGetLastError(), "native batch quality residuals launch");
+    hipLaunchKernelGGL(finish_quality_native_batch, reductions, dim3(kThreads),
                        0, stream, partial, blocks, quality);
-    checked(hipGetLastError(), "Pcodec batch quality final launch");
+    checked(hipGetLastError(), "native batch quality final launch");
     std::array<QualityReduction, Width> measured{};
     if (native_headers) {
       const auto quality_bytes = count * sizeof(QualityReduction);
@@ -901,8 +858,8 @@ struct PlanarCodec::Impl {
       fused_check_packets += count;
     } else {
       checked(hipMemcpyAsync(measured.data(), quality, count * sizeof(QualityReduction),
-                             hipMemcpyDeviceToHost, stream), "read Pcodec batch quality");
-      checked(hipStreamSynchronize(stream), "finish Pcodec batch quality");
+                             hipMemcpyDeviceToHost, stream), "read native batch quality");
+      checked(hipStreamSynchronize(stream), "finish native batch quality");
     }
     const auto share_ms = elapsed_ms(started) / count;
     for (std::size_t i = 0; i < count; ++i) {
@@ -919,7 +876,7 @@ struct PlanarCodec::Impl {
   double certify_zero_guard_preview(float bound) {
     long double input_energy = 0., error = 0.;
     struct Candidate { double error = 0.; std::size_t penalty = 0; };
-    std::array<Candidate, PlanarCodec::kPcodecBatchBlocks> candidates{};
+    std::array<Candidate, PlanarCodec::kNativeBatchBlocks> candidates{};
     const auto raw_bytes = n * sizeof(float2);
     for (std::size_t i = 0; i < prepared_count; ++i) {
       auto& block = prepared[i];
@@ -968,10 +925,10 @@ struct PlanarCodec::Impl {
 struct RateEncodeOptions {
   RateEncodeOptions() {
     static const bool enable=[] { const char* p=std::getenv("COMPQSIM_DITHER_GRID");return p && std::string_view(p)=="1"; }();
-    hippfpl::detail::set_dither_grid_scope(enable);
+    native_codec::detail::set_dither_grid_scope(enable);
   }
   ~RateEncodeOptions() {
-    hippfpl::detail::set_dither_grid_scope(false);
+    native_codec::detail::set_dither_grid_scope(false);
   }
 };
 
@@ -985,7 +942,7 @@ struct RateEncodeOptions {
       const auto* value = std::getenv("COMPQSIM_PFPL_DIRECT_INPUT");
       return value && std::string_view(value) == "1";
     }();
-    if (direct_input_enabled && preview_aos && n == (1u << 16) && codec == compression::kCodecPFPLRaw &&
+    if (direct_input_enabled && preview_aos && n == (1u << 16) && codec == compression::kCodecNative &&
         layout == PayloadLayout::kAoS && workspace_layout == WorkspaceLayout::kAoS &&
         slot.count && slot.requirements.input_stride == n * sizeof(float2)) {
       ++direct_input_stats.inspected_slots;
@@ -1029,12 +986,11 @@ struct RateEncodeOptions {
       }
     }
     float eb = 0.0f;
-    const bool preview = uses_pfpl_preview();
+    const bool preview = uses_native_preview();
     if ((!preview && inputs.size() < 2) || inputs.empty() || !normalize_bound(bound, eb)) return 0;
-    const bool pcodec = codec == compression::kCodecPcodec;
     const bool planar = layout == PayloadLayout::kPlanar;
     if (!batch_width) {
-      if (!pcodec && n == (1u << 16)) {
+      if (n == (1u << 16)) {
         auto& scratch = planar ? concat : trial[0];
         scan_encode_batch<PlanarCodec::kScanBatchBlocks>(inputs, eb, scratch);
       }
@@ -1055,24 +1011,23 @@ struct RateEncodeOptions {
       return scan_encode_batch<decltype(shape)::value>(inputs, eb, batch_slots[0]->inputs);
     });
     const auto per_slot = blocks_per_slot(batch_width);
-    // Queue all Pcodec inputs before either worker submits compression.
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       auto& block = prepared[i];
       auto& slot = *batch_slots[i / per_slot];
       const auto input = block.input;
       if (planar) {
         if (!block.scan.flags[0] && block.scan.flags[2])
-          block.packet_index[0] = slot.append(input.real, pcodec);
+          block.packet_index[0] = slot.append(input.real);
         if (!block.scan.flags[1] && block.scan.flags[3])
-          block.packet_index[1] = slot.append(input.imaginary, pcodec);
+          block.packet_index[1] = slot.append(input.imaginary);
       } else if (!block.force_raw && !block.scan.flags[0] &&
                  !block.scan.flags[1] && block.scan.value[7] == 0.0 &&
                  (block.scan.flags[2] || block.scan.flags[3])) {
-        block.packet_index[0] = slot.append(reinterpret_cast<const float*>(input.aos), pcodec);
+        block.packet_index[0] = slot.append(reinterpret_cast<const float*>(input.aos));
       }
     }
-    // A single PFPL scalar stream is faster on its original path.
-    if (!pcodec && !preview) {
+    // A single native scalar stream is faster on its original path.
+    if (!preview) {
       for (std::size_t i = 0; i < batch_slots.size(); ++i) {
         auto& slot = *batch_slots[i];
         if (slot.count != 1) continue;
@@ -1087,8 +1042,7 @@ struct RateEncodeOptions {
     for (auto& slot : batch_slots) {
       if (!slot->count) continue;
       planes += slot->count;
-      const auto* source = pcodec ? static_cast<const float*>(slot->inputs.data) :
-          prepare_pfpl_raw_input(*slot, abs_free_candidate && preview);
+      const auto* source = prepare_pfpl_raw_input(*slot, abs_free_candidate && preview);
       auto* reconstruction = static_cast<float*>(slot->decoded.data);
       if (preview && abs_free_candidate) {
         const RateEncodeOptions options;
@@ -1106,29 +1060,29 @@ struct RateEncodeOptions {
       auto& slot = batch_slots[worker];
       if (!slot->count) continue;
       const auto finish = Clock::now();
-      slot->codec.finish_compression(slot->lengths.data(), !pcodec);
+      slot->codec.finish_compression(slot->lengths.data(), true);
       encode_ms += elapsed_ms(finish);
       const auto submit = Clock::now();
       if (preview) {
         for (std::size_t i = 0; i < slot->count; ++i) slot->decode_status[i] = slot->lengths[i] == 0;
       } else {
         slot->codec.submit_decompression(slot->packets.data, slot->lengths.data(),
-            static_cast<float*>(slot->decoded.data), slot->count, pcodec ? 0.0 : double(eb));
-        if (codec == compression::kCodecPFPLRaw && !planar) validation_physical += slot->count;
+            static_cast<float*>(slot->decoded.data), slot->count, double(eb));
+        if (codec == compression::kCodecNative && !planar) validation_physical += slot->count;
       }
       decode_ms += elapsed_ms(submit);
     }
     for (auto& slot : batch_slots) {
       if (!slot->count || preview) continue;
       const auto finish = Clock::now();
-      slot->codec.finish_decompression(pcodec ? nullptr : slot->decode_status.data());
+      slot->codec.finish_decompression(slot->decode_status.data());
       decode_ms += elapsed_ms(finish);
     }
     if (planes) {
       with_batch_width(prepared_count, [&](auto shape) {
         constexpr auto Width = decltype(shape)::value;
         const auto validate = Clock::now();
-        if (fuse_checks && preview && !planar && !pcodec && n == (1u << 16)) {
+        if (fuse_checks && preview && !planar && n == (1u << 16)) {
           PreparedHeaderBatch<Width> headers;
           collect_prepared_native_checks(double(eb), planes, headers);
           decode_ms += elapsed_ms(validate);
@@ -1136,7 +1090,7 @@ struct RateEncodeOptions {
         } else {
           check_prepared_native<Width>(double(eb), planes);
           decode_ms += elapsed_ms(validate);
-          if (pcodec || certify_zero_guard || abs_free_candidate)
+          if (certify_zero_guard || abs_free_candidate)
             measure_prepared_quality<Width>(double(eb));
         }
       });
@@ -1171,7 +1125,7 @@ struct RateEncodeOptions {
 
   template<std::size_t Width>
   RateNomination nominate_rate_pitch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
-    using hippfpl::detail::RateInputWindow;
+    using native_codec::detail::RateInputWindow;
     if (inputs.size() > RateInputWindow::capacity) return {};
     // The scan at unit pitch is only for current-window energy and support.
     // Actual integer-range guards use the eventual selected pitch.
@@ -1226,7 +1180,7 @@ struct RateEncodeOptions {
       auto* topology = static_cast<int*>(scratch.data);
       auto* sampled_bytes = reinterpret_cast<unsigned*>(static_cast<char*>(scratch.data) + offset);
       std::array<unsigned, 4 * Width> measured{};
-      hippfpl::detail::submit_rate_probe(views, static_cast<unsigned>(inputs.size()),
+      native_codec::detail::submit_rate_probe(views, static_cast<unsigned>(inputs.size()),
                                          plan.half, topology, sampled_bytes, stream);
       checked(hipMemcpyAsync(measured.data(), sampled_bytes, records * sizeof(unsigned),
                              hipMemcpyDeviceToHost, stream), "read rate probe bytes");
@@ -1426,7 +1380,7 @@ struct RateEncodeOptions {
       return prepare_batch_impl(inputs, 0., early_submit ? early_submit : after_submit,
                                 submit_user, true);
     };
-    if (!batch_width || inputs.size() > batch_width || !uses_pfpl_preview() ||
+    if (!batch_width || inputs.size() > batch_width || !uses_native_preview() ||
         n != (1u << 16) || layout != PayloadLayout::kAoS ||
         !(window_budget.direction > 0. && window_budget.direction < 1. &&
           window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
@@ -1447,7 +1401,7 @@ struct RateEncodeOptions {
       const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_REUSE_DENSITY");
       return value && std::string_view(value) == "1";
     }();
-    std::array<Reduction, PlanarCodec::kPcodecBatchBlocks> density_scans;
+    std::array<Reduction, PlanarCodec::kNativeBatchBlocks> density_scans;
     if (reuse_density) {
       // Both paths use the same AoS density scan. It computes no
       // pitch-dependent range result and does not set per-block bounds.
@@ -1492,7 +1446,6 @@ struct RateEncodeOptions {
   const NativeBatchSlot& prepared_slot() const {
     return *batch_slots[(next_prepared - 1) / blocks_per_slot(batch_width)];
   }
-#endif
 
   Reduction scan_input(ConstComplexView input, float eb, bool check_range) {
     if (current_prepared && current_prepared->has_scan) return current_prepared->scan;
@@ -1513,10 +1466,8 @@ struct RateEncodeOptions {
   }
 
   const void* plane_packet(unsigned plane) const {
-#if COMPQSIM_HIPPFPL
     if (current_prepared && current_prepared->packet_index[plane] >= 0)
       return prepared_slot().packet(current_prepared->packet_index[plane]);
-#endif
     return packets[plane].data;
   }
 
@@ -1534,26 +1485,21 @@ struct RateEncodeOptions {
   }
 
   std::size_t compress_plane(unsigned p, float eb, const float* input) {
-#if COMPQSIM_HIPPFPL
     if (current_prepared && current_prepared->packet_index[p] >= 0) {
       const auto length = prepared_slot().lengths[current_prepared->packet_index[p]];
       if (!length || length > packets[p].bytes)
         throw std::runtime_error("compqsim: invalid native batch packet length");
       return length;
     }
-#endif
-    checked(hipStreamSynchronize(stream), "order producer before native encode");
     std::size_t length = 0;
-#if COMPQSIM_HIPPFPL
-    length = native->compress(input, packets[p].data, std::size_t(packets[p].bytes), eb);
-#endif
+    scalar->submit_compression(input, packets[p].data, 1, eb);
+    scalar->finish_compression(&length);
     if (!length || length > packets[p].bytes)
       throw std::runtime_error("compqsim: native compression returned invalid length");
     return length;
   }
   void decompress_plane(unsigned p, std::size_t length, double eb, float* output) {
     if (!length || length > packets[p].bytes) throw std::invalid_argument("compqsim: native plane exceeds decode workspace");
-#if COMPQSIM_HIPPFPL
     if (const auto* cached = prepared_plane_check(p)) {
       if (cached->invalid_header)
         throw std::invalid_argument("compqsim: invalid native plane header or extent");
@@ -1564,35 +1510,13 @@ struct RateEncodeOptions {
       return;
     }
     hipLaunchKernelGGL(validate_native_packet, dim3(1), dim3(1), 0, stream,
-                       static_cast<const unsigned char*>(packets[p].data), length, native_values, codec == compression::kCodecPcodec, eb, reduced());
+                       static_cast<const unsigned char*>(packets[p].data), length,
+                       native_values, eb, reduced());
     checked(hipGetLastError(), "native packet validation launch");
-    const auto guard = read_result();
-    if (guard.flags[0]) throw std::invalid_argument("compqsim: invalid native plane header or extent");
-    if (guard.flags[1]) {
-      // The legacy scalar decoder only accepts the old wire. Use the batch
-      // parser for persisted Rice packets even when this run encodes stock.
-      if (rice_readback) {
-        rice_readback->submit_decompression(packets[p].data, &length, output, 1, eb);
-        rice_readback->finish_decompression();
-        return;
-      }
-      if (!batch_width) throw std::invalid_argument("compqsim: Rice reload requires native batch workspace");
-      auto& slot = *batch_slots[0];
-      if (length > slot.requirements.packet_stride)
-        throw std::invalid_argument("compqsim: Rice packet exceeds native reload stride");
-      NativeBatchDrain drain{stream, batch_slots};
-      checked(hipMemcpyAsync(slot.packets.data, packets[p].data, length, hipMemcpyDeviceToDevice,
-                             slot.worker.handle), "gather singleton Rice packet");
-      slot.lengths[0] = length;
-      slot.codec.submit_decompression(slot.packets.data, slot.lengths.data(), slot.decoded_plane(0), 1);
-      slot.codec.finish_decompression();
-      checked(hipMemcpyAsync(output, slot.decoded_plane(0), slot.requirements.input_stride,
-                             hipMemcpyDeviceToDevice, stream), "scatter singleton Rice packet");
-      drain.complete = true;
-      return;
-    }
-    native->decompress(packets[p].data, length, output);
-#endif
+    if (read_result().flags[0])
+      throw std::invalid_argument("compqsim: invalid native plane header or extent");
+    scalar->submit_decompression(packets[p].data, &length, output, 1, eb);
+    scalar->finish_decompression();
   }
   template<class DecodeNative>
   void decode_planar(const compression::PlanarParams& params, const unsigned char* packet,
@@ -1631,24 +1555,22 @@ struct RateEncodeOptions {
       result.stats = stats;
       return result;
     }
-    if (scan.flags[0] || scan.flags[1] || !geometry_supported(codec, native_values) ||
+    if (scan.flags[0] || scan.flags[1] || !geometry_supported(native_values) ||
         !fused_preflight) return raw(input, stats);
     if (scan.value[7] != 0.0) return raw(input, stats);
     const float* preview = nullptr;
-#if COMPQSIM_HIPPFPL
     if (current_prepared && current_prepared->force_raw) return raw(input, stats);
     const auto* prepared_check = prepared_plane_check(0);
-    if (uses_pfpl_preview()) {
+    if (uses_native_preview()) {
       if (!prepared_check || prepared_check->invalid_header) {
         ++preview_raw_fallbacks;
         return raw(input, stats);
       }
       ++validation_previews;
       preview = prepared_slot().decoded_plane(current_prepared->packet_index[0]);
-    } else if (codec == compression::kCodecPFPLRaw && !prepared_check) {
+    } else if (codec == compression::kCodecNative && !prepared_check) {
       ++validation_physical;
     }
-#endif
     started = Clock::now();
     const auto length = compress_plane(0, eb, reinterpret_cast<const float*>(input.aos));
     stats.compress_ms += elapsed_ms(started);
@@ -1698,28 +1620,21 @@ PlanarCodec::PlanarCodec(std::size_t n, hipStream_t stream, WorkspaceLayout work
                          const std::string& codec, std::size_t batch_width)
     : impl_(std::make_unique<Impl>(codec, n, stream, workspace_layout, batch_width)) {}
 PlanarCodec::~PlanarCodec() {
-#if COMPQSIM_HIPPFPL
-  if (impl_->uses_pfpl_preview() || impl_->validation_physical) {
+  if (impl_->uses_native_preview() || impl_->validation_physical) {
     std::fprintf(stderr, "PFPL_ENCODE_QUALITY previews=%zu physical=%zu preview_raw_fallbacks=%zu\n",
                  impl_->validation_previews, impl_->validation_physical, impl_->preview_raw_fallbacks);
   }
-#endif
 }
 
-bool PlanarCodec::pfpl_encode_preview_enabled() {
-#if COMPQSIM_HIPPFPL
+bool PlanarCodec::native_encode_preview_enabled() {
   static const bool enabled = [] {
     const auto* value = std::getenv("COMPQSIM_PFPL_ENCODE_SKIP");
     return value && std::string_view(value) == "1";
   }();
   return enabled;
-#else
-  return false;
-#endif
 }
 
 void PlanarCodec::report_native_trial() noexcept {
-#if COMPQSIM_HIPPFPL
   auto& reload=impl_->reload_measurements;
   if (reload.batches) {
     std::fprintf(stderr,"PFPL_BUDGET_FAST_RELOAD batches=%zu workers=%zu blocks=%zu\n",
@@ -1761,9 +1676,7 @@ void PlanarCodec::report_native_trial() noexcept {
     std::fprintf(stderr,"COMPQSIM_DITHER_NOMINATION windows=%zu\n",budget.shifted_moments);
   impl_->budget_counters = {};
 
-#endif
 
-#if COMPQSIM_HIPPFPL
   auto& guard = impl_->zero_guard;
   if (guard.windows) {
     std::fprintf(stderr, "PFPL_ZERO_GUARD windows=%zu collapse=%zu recovered=%zu certified=%zu "
@@ -1773,16 +1686,14 @@ void PlanarCodec::report_native_trial() noexcept {
                  guard.peak_grid, guard.rms_grid, guard.exact_blocks, guard.max_actual_fraction);
     guard = {};
   }
-#endif
 }
 
-void PlanarCodec::configure_pfpl_zero_guard(double direction, double norm_lo, double norm_hi) {
-#if COMPQSIM_HIPPFPL
+void PlanarCodec::configure_native_zero_guard(double direction, double norm_lo, double norm_hi) {
   static const bool enabled = [] {
     const auto* value = std::getenv("COMPQSIM_PFPL_ZERO_GUARD");
     return value && std::string_view(value) == "1";
   }();
-  impl_->zero_guard_enabled = enabled && impl_->uses_pfpl_preview();
+  impl_->zero_guard_enabled = enabled && impl_->uses_native_preview();
   if (!impl_->zero_guard_enabled) return;
   impl_->zero_guard_target = 0.;
   if (!std::isfinite(direction) || !std::isfinite(norm_lo) || !std::isfinite(norm_hi) ||
@@ -1795,11 +1706,6 @@ void PlanarCodec::configure_pfpl_zero_guard(double direction, double norm_lo, do
                              (norm_hi - 1.) / (1. + std::sqrt(norm_hi)),
                              root / (1. + root)});
   impl_->zero_guard_target = rho * rho;
-#else
-  (void)direction;
-  (void)norm_lo;
-  (void)norm_hi;
-#endif
 }
 
 std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout workspace_layout,
@@ -1807,12 +1713,8 @@ std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout 
   validate_configuration(codec, n);
   if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
-  const auto memory = native_memory(codec, workspace_layout == WorkspaceLayout::kAoS ? 2 * n : n);
-  auto batch = batch_memory(codec, n, workspace_layout, batch_width).workspace_bytes;
-#if COMPQSIM_HIPPFPL
-  if (needs_rice_readback(n, workspace_layout, codec, batch_width))
-    batch += hippfpl::BatchCodecF32::estimate(hippfpl::CodecKind::kRaw, 2 * n, 1).workspace_bytes;
-#endif
+  const auto memory = native_memory(workspace_layout == WorkspaceLayout::kAoS ? 2 * n : n);
+  const auto batch = batch_memory(n, workspace_layout, batch_width).workspace_bytes;
   if (workspace_layout == WorkspaceLayout::kAoS)
     return std::uint64_t(n) * sizeof(float2) + memory.packet_bytes +
            reduction_bytes(partial_count(n)) + memory.workspace_bytes + batch;
@@ -1824,12 +1726,8 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
   validate_configuration(codec, n);
   if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
-  auto batch = batch_memory(codec, n, workspace_layout, batch_width).host_workspace_bytes;
-#if COMPQSIM_HIPPFPL
-  if (needs_rice_readback(n, workspace_layout, codec, batch_width))
-    batch += hippfpl::BatchCodecF32::estimate(hippfpl::CodecKind::kRaw, 2 * n, 1).host_workspace_bytes;
-#endif
-  return native_memory(codec, workspace_layout == WorkspaceLayout::kAoS ? 2 * n : n).host_workspace_bytes + batch;
+  return native_memory(workspace_layout == WorkspaceLayout::kAoS ? 2 * n : n).host_workspace_bytes +
+         batch_memory(n, workspace_layout, batch_width).host_workspace_bytes;
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
@@ -1837,33 +1735,22 @@ std::size_t PlanarCodec::prepare_budget_encode_batch(
     const std::vector<ConstComplexView>& inputs, const PlanarWindowBudget& budget,
     void (*after_submit)(void*), void* user) {
   impl_->require_device();
-#if COMPQSIM_HIPPFPL
   return impl_->prepare_budget_batch(inputs, budget, after_submit, user);
-#else
-  (void)inputs; (void)budget; (void)after_submit; (void)user;
-  throw std::logic_error("compqsim: native compression support is disabled");
-#endif
 }
 
 std::size_t PlanarCodec::prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound,
                                             void (*after_submit)(void*), void* user) {
   impl_->require_device();
-#if COMPQSIM_HIPPFPL
   return impl_->prepare_batch_impl(inputs, bound, after_submit, user, false);
-#else
-  (void)inputs; (void)bound; (void)after_submit; (void)user;
-  throw std::logic_error("compqsim: native compression support is disabled");
-#endif
 }
 
 
 std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComplexView>& inputs,
                                                      std::vector<std::size_t>& sizes) {
-#if COMPQSIM_HIPPFPL
   auto& p=*impl_;
   if (inputs.empty() || inputs.size()!=p.prepared_count || p.current_prepared || p.next_prepared ||
-      p.layout!=PayloadLayout::kAoS || !p.uses_pfpl_preview() || !p.batch_width)
-    throw std::logic_error("compqsim: invalid prepared PFPL byte quote");
+      p.layout!=PayloadLayout::kAoS || !p.uses_native_preview() || !p.batch_width)
+    throw std::logic_error("compqsim: invalid prepared native byte quote");
   if (!p.prepared[0].has_scan) {
     // The exact terminal path exits before its scan. Obtain actual Zero
     // flags without generating a new packet or interpreting empty flags.
@@ -1877,7 +1764,7 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
   const auto raw=p.n*sizeof(float2);
   for (std::size_t i=0; i<inputs.size(); ++i) {
     const auto& block=p.prepared[i];
-    if (!block.has_scan) throw std::logic_error("compqsim: missing PFPL byte quote scan");
+    if (!block.has_scan) throw std::logic_error("compqsim: missing native byte quote scan");
     std::size_t payload=0;
     if (block.scan.flags[2] || block.scan.flags[3]) {
       payload=raw;
@@ -1885,12 +1772,12 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
       const int index=block.packet_index[0];
       if (index>=0 && !block.scan.flags[0] && !block.scan.flags[1] && !block.scan.value[7] &&
           !block.force_raw && !block.plane_checks[0].invalid_header &&
-          normalize_bound(block.bound,eb) && geometry_supported(p.codec,p.native_values)) {
+          normalize_bound(block.bound,eb) && geometry_supported(p.native_values)) {
         const auto& slot=*p.batch_slots[i/blocks_per_slot(p.batch_width)];
         const auto length=slot.lengths[index]+compression::kInterleavedParamsBytes;
         if (length<raw) {
           if (!block.quality_ready || !block.abs_free)
-            throw std::logic_error("compqsim: PFPL byte quote requires certified preview");
+            throw std::logic_error("compqsim: native byte quote requires certified preview");
           if (!p.unpack_quality(block.quality,nullptr).moments.nonfinite) payload=length;
         }
       }
@@ -1899,38 +1786,24 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
     sum+=sizes[i];
   }
   return sum;
-#else
-  (void)inputs; (void)sizes;
-  throw std::logic_error("compqsim: native compression support is disabled");
-#endif
 }
 
 void PlanarCodec::configure_live_quote_screen(std::size_t real_bytes) {
-#if COMPQSIM_HIPPFPL
   impl_->live_quote_screen_limit=real_bytes;
   impl_->live_quote_screen_skipped=false;
-#else
-  (void)real_bytes;
-#endif
 }
 
 bool PlanarCodec::live_quote_screen_skipped() const {
-#if COMPQSIM_HIPPFPL
   return impl_->live_quote_screen_skipped;
-#else
-  return false;
-#endif
 }
 
 void PlanarCodec::discard_budget_packet() {
-#if COMPQSIM_HIPPFPL
   auto& p=*impl_;
   if (p.current_prepared || p.next_prepared)
     throw std::logic_error("compqsim: cannot discard a partially consumed PFPL quote");
   p.next_prepared=p.prepared_count;
   p.check_budget_output=false;
   p.budget_actual={};
-#endif
 }
 
 PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
@@ -1947,7 +1820,6 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
     ~ResetPrepared() { pointer = nullptr; }
   } reset{p.current_prepared};
   auto result = encode(block.input, block.bound);
-#if COMPQSIM_HIPPFPL
 
 
   if (shadow_selection_enabled() && final_proof_use_stock) {
@@ -1960,7 +1832,7 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
         result.meta.codec.c_str(),y.n,y.o,y.e);
   }
   if (shadow_selection_enabled() && p.shadow_ordinal) {
-    if (result.meta.codec==compression::kCodecPFPLRaw) {
+    if (result.meta.codec==compression::kCodecNative) {
       ++p.shadow_native;
       const auto& check=block.plane_checks[0];
       const auto* params=std::get_if<compression::InterleavedParams>(&result.meta.params);
@@ -2008,7 +1880,6 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
     }
   }
 
-#endif
   result.stats.prepared_scan = block.has_scan;
   result.stats.prepared_quality = block.quality_consumed;
   result.stats.compress_ms += block.encode_ms;
@@ -2068,7 +1939,7 @@ PlanarEncodeResult PlanarCodec::encode(ConstComplexView input, double bound) {
     zero.stats.validation_ms += elapsed_ms(started);
     return zero;
   }
-  if (!geometry_supported(p.codec, p.n)) return p.raw(input, stats);
+  if (!geometry_supported(p.n)) return p.raw(input, stats);
   compression::PlanarParams params;
   const float* original[2] = {input.real, input.imaginary};
   const void* chosen[2]{};
@@ -2210,7 +2081,6 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
     throw std::invalid_argument("compqsim: native reload batch exceeds block capacity");
   for (const auto& item : items)
     if (!item.meta) throw std::invalid_argument("compqsim: missing native reload metadata");
-#if COMPQSIM_HIPPFPL
   const auto decode_batch = [&](auto shape) {
     constexpr auto Width = decltype(shape)::value;
     if (p.current_prepared || p.next_prepared < p.prepared_count)
@@ -2222,7 +2092,7 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
       const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_FAST_RELOAD");
       return value && std::string_view(value)=="1";
     }();
-    const bool b16_aos=p.codec==compression::kCodecPFPLRaw && p.n==(1u<<16) &&
+    const bool b16_aos=p.codec==compression::kCodecNative && p.n==(1u<<16) &&
                        p.layout==PayloadLayout::kAoS && p.workspace_layout==WorkspaceLayout::kAoS;
     const bool fast=b16_aos && fast_reload;
     NativeBatchDrain drain{p.stream, p.batch_slots};
@@ -2267,7 +2137,7 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
     // outstanding stream work to the reload operator with the native planes.
     drain.complete = true;
     const auto result = reload_native_batches(batches, counts, p.batch_slots, p.stream,
-        p.reload_ready.event, p.native_values, p.codec != compression::kCodecPcodec, fast,
+        p.reload_ready.event, p.native_values, fast,
         [&](const NativeReloadPlane& plane) {
           checked(hipMemcpyAsync(p.packets[0].data, plane.packet, plane.bytes,
                                  hipMemcpyDeviceToDevice, p.stream), "align singleton native reload");
@@ -2282,7 +2152,6 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
     return result.streams;
   };
   if (items.size() >= 2 && width) return with_batch_width(width, decode_batch);
-#endif
   for (const auto& item : items) decode(*item.meta, item.device_payload, item.output);
   return 0;
 }

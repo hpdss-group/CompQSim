@@ -12,22 +12,13 @@ cmake --build --preset cpu-release -j8
 ctest --preset cpu-release --output-on-failure
 ```
 
-设备构建需要访问 hipPFPL 仓库。在 CompQSim 根目录获取固定提交：
-
-```bash
-git clone --branch develop https://github.com/moranzhiyuan/hipPFPL.git ../hipPFPL
-git -C ../hipPFPL switch --detach 69747ea2b44abcbef19ddd1b3e369e6d91655228
-export COMPQSIM_HIPPFPL_SOURCE_DIR="$(cd ../hipPFPL && pwd)"
-```
-
-CMake 检查固定提交及源码状态，在 CompQSim 构建目录内链接 hipPFPL 的 FP32 接口。
+设备构建从 `src/backend/hip/native_codec/` 编译 CompQSim 原生压缩器。原生压缩器复用的第三方算法及其许可证见该目录的 [THIRD_PARTY](../src/backend/hip/native_codec/THIRD_PARTY.md)。
 
 ```bash
 source /opt/dtk-26.04/env.sh
 cmake --preset hip-release \
     -DCMAKE_HIP_COMPILER=/opt/dtk-26.04/llvm/bin/clang++ \
     -DCMAKE_HIP_ARCHITECTURES=gfx936 -DCOMPQSIM_WITH_MPI=ON \
-    -DCOMPQSIM_HIPPFPL_SOURCE_DIR="$COMPQSIM_HIPPFPL_SOURCE_DIR" \
     -DCOMPQSIM_CATCH2_SOURCE=/path/to/Catch2-v3.5.2
 cmake --build --preset hip-release -j8
 export LD_LIBRARY_PATH=/opt/dtk-26.04/hip/lib:/opt/dtk-26.04/lib:/opt/dtk-26.04/.hyhal/hydm/lib:/opt/mpi/lib
@@ -36,7 +27,7 @@ ctest --preset hip-release -R '^(hip_executor_kernel|compression_matrix_np[12])$
 
 hip-debug 与 hip-release 采用同一设备配置；Debug 的宿主代码启用 ASan/UBSan，设备 TU 保持调试编译。固定原生 TU 仍用 -O3 -ffp-contract=off。COMPQSIM_ENABLE_CONTRACT_CHECKS 默认随 Debug，COMPQSIM_ENABLE_PROFILING 默认关闭。时间字段必须连同 performance_collected 解释。
 
-CPU-only 构建可以验证控制器、格式、参数和公开头文件；它不提供模拟器的 CPU 执行替代，实际 simulate 需要 HIP+MPI。HIP 预设默认启用唯一的 hipPFPL 依赖；COMPQSIM_WITH_HIPPFPL=OFF 仅供内部精确路径测试，不增加一个可选压缩版本。
+CPU-only 构建可以验证控制器、格式、参数和公开头文件；它不提供模拟器的 CPU 执行替代，实际 `simulate` 需要 HIP 和 MPI。HIP 预设随执行引擎一起构建原生压缩器。
 
 ### 参数和格式
 

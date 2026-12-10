@@ -191,34 +191,33 @@ TEST_CASE("benchmark entry preserves native defaults, profiles and codec identit
   REQUIRE(arguments({"bench", "--qasm", "c.qasm"}, defaults));
   const auto base = compqsim_bench::make_options(defaults);
   CHECK(defaults.fidelity_profile == "triangle-aos");
-  CHECK(base.codec == "pcodec");
+  CHECK(base.codec == "native");
   CHECK(defaults.block_qubits == 0);
   CHECK(defaults.group_qubits == 0);
   CHECK(defaults.aggregate_blocks == 8);
   CHECK(defaults.aggregate_bytes == (std::uint64_t{4} << 20));
-  for (const auto& [profile, codec] : std::vector<std::pair<const char*, const char*>>{
-           {"triangle-aos", "pfpl_raw"}, {"triangle-soa", "pfpl_xor"},
-           {"rss-aos", "pcodec"}, {"rss-soa", "pfpl_raw"}}) {
-    CAPTURE(profile, codec);
+  for (const auto* profile : {"triangle-aos", "triangle-soa", "rss-aos", "rss-soa"}) {
+    CAPTURE(profile);
     compqsim_bench::Args args;
     REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-profile", profile,
-                       "--codec", codec}, args));
+                       "--codec", "native"}, args));
     const auto options = compqsim_bench::make_options(args);
     const std::string name = profile;
     const bool soa = name.substr(name.size() - 3) == "soa";
-    CHECK(options.codec == codec);
+    CHECK(options.codec == "native");
     CHECK(options.fidelity_strategy == (name.rfind("rss-", 0) == 0 ? FidelityStrategy::kRss : FidelityStrategy::kTriangle));
     CHECK(options.fidelity_layout == (soa ? FidelityLayout::kPlanar : FidelityLayout::kInterleaved));
     CHECK_NOTHROW(options.validate());
     const ExecutionSessionInfo session{};
     const std::vector<std::pair<std::string, std::string>> meta;
     const auto record = compqsim_bench::build_record({args, session, meta}, "prepared", "");
-    CHECK(record.find("\"codec\":\"" + std::string(codec) + "\"") != std::string::npos);
+    CHECK(record.find("\"codec\":\"native\"") != std::string::npos);
     CHECK(record.find(soa ? "\"workspace_layout\":\"soa\"" : "\"workspace_layout\":\"aos\"") != std::string::npos);
   }
   for (const auto& extra : std::vector<std::vector<std::string>>{
-           {"--codec", "raw"}, {"--codec", "unknown"}, {"--codec"},
-           {"--codec", "pfpl_raw", "--codec", "pcodec"}, {"--state-format", "float32"}}) {
+           {"--codec", "raw"}, {"--codec", "pfpl_raw"}, {"--codec", "pfpl_xor"},
+           {"--codec", "pcodec"}, {"--codec", "unknown"}, {"--codec"},
+           {"--codec", "native", "--codec", "native"}, {"--state-format", "float32"}}) {
     std::vector<std::string> argv{"bench", "--qasm", "c.qasm"};
     argv.insert(argv.end(), extra.begin(), extra.end());
     compqsim_bench::Args bad;

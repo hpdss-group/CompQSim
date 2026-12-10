@@ -65,7 +65,7 @@ bool budget_stage_enabled(const Options& options, int ranks, unsigned block_qubi
     return value && std::strcmp(value, "1") == 0;
   };
   if (ranks != 1 || block_qubits != 16 ||
-      options.codec != compression::kCodecPFPLRaw ||
+      options.codec != compression::kCodecNative ||
       options.fidelity_strategy != FidelityStrategy::kRss ||
       options.fidelity_layout != FidelityLayout::kInterleaved ||
       !enabled("COMPQSIM_PFPL_BUDGET_ONLY") || !enabled("COMPQSIM_PFPL_BUDGET_STAGE_CONTROL"))
@@ -1029,7 +1029,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   const bool controlled = options.codec != compression::kCodecRaw;
   const bool budget_stage_control = budget_stage_enabled(options, R, b);
   if (budget_stage_control && !context.native_structure_enabled())
-    throw std::invalid_argument("budget stage control requires the PFPL device offer channel");
+    throw std::invalid_argument("budget stage control requires the native device offer channel");
   // A zero bound signals that the codecs must consume the dimensionless offer.
   const auto* old_retirement = std::getenv("COMPQSIM_UNIFIED_RETIRE_SOURCE");
   if (old_retirement && std::strcmp(old_retirement, "1") == 0)
@@ -1044,7 +1044,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   if (certified_commit &&
       (!budget_stage_control || plan.layout.num_blocks()>4096 ||
        !compression::unified_window::guarded_requested()))
-    throw std::invalid_argument("certified commit requires guarded single-rank PFPLRaw RSS-AOS with 16-qubit blocks");
+    throw std::invalid_argument("certified commit requires guarded single-rank native RSS AoS with 16-qubit blocks");
   if (compression::unified_window::guarded_requested() &&
       (!compression::unified_window::affine_requested() || !budget_stage_control ||
        plan.layout.num_qubits>28 ||

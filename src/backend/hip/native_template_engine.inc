@@ -196,8 +196,8 @@ struct TemplateEngine {
         faults(1), h_simple(count), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count), h_used(count),
         h_quote(count*pinned::kChunksPerBlock), h_reload(count),
         h_screen_energy(shared_prekey_route_enabled() ? count : 0u),
-        route_quote(shared_prekey_route_enabled() ? count*hippfpl::detail::real_route_records : 0u),
-        h_route_quote(shared_prekey_route_enabled() ? count*hippfpl::detail::real_route_records : 0u) {}
+        route_quote(shared_prekey_route_enabled() ? count*compqsim::backend::hip::native_codec::detail::real_route_records : 0u),
+        h_route_quote(shared_prekey_route_enabled() ? count*compqsim::backend::hip::native_codec::detail::real_route_records : 0u) {}
 
   hipStream_t queue;
   std::vector<pattern::Recipe> hints;
@@ -221,8 +221,8 @@ struct TemplateEngine {
   std::vector<native_bit_rate::Chunk> h_quote;
   std::vector<pattern::ReloadItem> h_reload;
   std::vector<pattern::ScreenEnergy> h_screen_energy;
-  pinned::Device<hippfpl::detail::RealRouteChunk> route_quote;
-  std::vector<hippfpl::detail::RealRouteChunk> h_route_quote;
+  pinned::Device<compqsim::backend::hip::native_codec::detail::RealRouteChunk> route_quote;
+  std::vector<compqsim::backend::hip::native_codec::detail::RealRouteChunk> h_route_quote;
   RealBudgetRoute real_route=RealBudgetRoute::kStock;
   bool shared_route_ready=false;
   RealBudgetRouteGrids real_route_grids;
@@ -246,7 +246,7 @@ struct TemplateEngine {
     return count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) + sizeof(unsigned) +
         sizeof(pattern::Selection) + pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) +
         sizeof(pattern::ReloadItem) + pattern_stride + (shared_prekey_route_enabled() ?
-        hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u)) + sizeof(unsigned);
+        compqsim::backend::hip::native_codec::detail::real_route_records*sizeof(compqsim::backend::hip::native_codec::detail::RealRouteChunk) : 0u)) + sizeof(unsigned);
   }
 
   static std::uint64_t host_bytes(std::size_t count) {
@@ -254,7 +254,7 @@ struct TemplateEngine {
         sizeof(unsigned) + sizeof(pattern::Selection) + sizeof(pattern::Moments) +
         pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) + sizeof(pattern::ReloadItem) +
         (shared_prekey_route_enabled() ? sizeof(pattern::ScreenEnergy) : 0u) +
-        (shared_prekey_route_enabled() ? hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u));
+        (shared_prekey_route_enabled() ? compqsim::backend::hip::native_codec::detail::real_route_records*sizeof(compqsim::backend::hip::native_codec::detail::RealRouteChunk) : 0u));
   }
 
   template<class T>
@@ -295,7 +295,7 @@ struct TemplateEngine {
       const bool shifted=!deterministic_prekey_route_enabled();
       const bool nominate=totals && route_quote.data && budget_quote && bound==0. &&
           (shifted || offer.residual_cap>=0.L);
-      const hippfpl::detail::RealRouteOffer route_offer{offer.direction,offer.norm_lo,offer.norm_hi,
+      const compqsim::backend::hip::native_codec::detail::RealRouteOffer route_offer{offer.direction,offer.norm_lo,offer.norm_hi,
           route_stage_energy,route_stage_amplitudes,real_budget_route_mass_mode()};
       unsigned maybe_viable = 0;
       if (totals) get(h_screen_energy.data(),totals,blocks);
@@ -314,8 +314,8 @@ struct TemplateEngine {
         const auto pitch=shared_route_pitch(route_offer,blocks,screened_n,screened_active,
                                             route_stock_affine_direction,offer,shifted);
         // Reuse the template scratch after a certified structural rejection.
-        static_assert(hippfpl::detail::real_route_records<=pinned::kChunksPerBlock);
-        const dim3 samples(blocks*hippfpl::detail::real_route_records);
+        static_assert(compqsim::backend::hip::native_codec::detail::real_route_records<=pinned::kChunksPerBlock);
+        const dim3 samples(blocks*compqsim::backend::hip::native_codec::detail::real_route_records);
         if (shifted) {
           hipLaunchKernelGGL((shared_rate_v2_probe<true>),samples,dim3(TPB),0,queue,
                              source,pitch,totals,quote.data,route_quote.data,true);
@@ -325,7 +325,7 @@ struct TemplateEngine {
                              source,pitch,totals,quote.data,route_quote.data,stock_rice);
         }
         pinned::check(hipGetLastError());
-        get(h_route_quote.data(),route_quote.data,blocks*hippfpl::detail::real_route_records);
+        get(h_route_quote.data(),route_quote.data,blocks*compqsim::backend::hip::native_codec::detail::real_route_records);
         wait();
         if (pitch.real>0.f && pitch.stock>0.f) real_route_grids.add(pitch.stock,pitch.real);
         real_route=choose_shared_rate_v2(h_screen_energy.data(),h_route_quote.data(),blocks,shared_rate_v2_stats);

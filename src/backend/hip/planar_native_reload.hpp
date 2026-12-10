@@ -10,13 +10,10 @@ namespace compqsim::backend::hip {
 
 // The same bounded byte validator serves host ingress and device decode.
 __device__ inline bool valid_native_packet(const unsigned char* packet, std::size_t stored,
-                                           std::size_t n, bool pcodec, double eb) {
-  const auto bound_bits = pcodec ? static_cast<unsigned long long>(__double_as_longlong(eb))
-                                : static_cast<unsigned long long>(__float_as_uint(float(eb)));
-  return compression::native_packet_valid(packet, stored, n * sizeof(float), pcodec, bound_bits);
+                                           std::size_t n, double eb) {
+  return compression::native_packet_valid(packet, stored, n * sizeof(float),
+                                          __float_as_uint(float(eb)));
 }
-
-#if COMPQSIM_HIPPFPL
 
 struct NativeReloadPlane {
   const unsigned char* packet;
@@ -32,12 +29,12 @@ struct NativeReloadBatch {
 
 template<std::size_t Width>
 __global__ void gather_native_reload(NativeReloadBatch<Width> batch, unsigned char* packets,
-                                    std::size_t stride, std::size_t values, bool pcodec,
+                                    std::size_t stride, std::size_t values,
                                     unsigned* invalid) {
   const unsigned plane = blockIdx.x;
   const auto input = batch.planes[plane];
   if (invalid && !blockIdx.y && !threadIdx.x)
-    invalid[plane] = !valid_native_packet(input.packet, input.bytes, values, pcodec, input.bound);
+    invalid[plane] = !valid_native_packet(input.packet, input.bytes, values, input.bound);
   if (!packets) return;
   auto* packet = packets + plane * stride;
   for (std::size_t i = std::size_t(blockIdx.y) * blockDim.x + threadIdx.x;
@@ -69,14 +66,14 @@ NativeReloadResult reload_native_batches(
     const std::array<NativeReloadBatch<Width>, kWorkerSlots>& batches,
     const std::array<std::size_t, kWorkerSlots>& counts,
     const std::array<std::unique_ptr<NativeBatchSlot>, kWorkerSlots>& slots,
-    hipStream_t stream, hipEvent_t ready, std::size_t native_values, bool pfpl, bool fast,
+    hipStream_t stream, hipEvent_t ready, std::size_t native_values, bool fast,
     DecodeSingleton decode_singleton) {
   std::array<std::array<unsigned, Width>, kWorkerSlots> invalid{};
   std::array<std::array<float, Width>, kWorkerSlots> required_bounds{};
   std::array<std::array<int, Width>, kWorkerSlots> decode_statuses{};
   NativeBatchDrain drain{stream, slots};
   const auto batched = [&](std::size_t i) {
-    return counts[i] && (!pfpl || counts[i] > 1);
+    return counts[i] > 1;
   };
 
   // Enqueue the dependency on both workers without waiting on the host.
@@ -97,7 +94,7 @@ NativeReloadResult reload_native_batches(
     checked(hipStreamWaitEvent(slot.worker.handle, ready, 0), "order native reload gather after producer");
     hipLaunchKernelGGL((gather_native_reload<Width>), dim3(counts[i], 4), dim3(kThreads),
                        0, slot.worker.handle, batches[i], static_cast<unsigned char*>(slot.packets.data),
-                       slot.requirements.packet_stride, native_values, !pfpl, fast ? nullptr : guard);
+                       slot.requirements.packet_stride, native_values, fast ? nullptr : guard);
     checked(hipGetLastError(), "native reload gather/guard launch");
     if (fast) {
       slot.codec.submit_decompression_with_bounds(slot.packets.data, slot.lengths.data(),
@@ -143,7 +140,7 @@ NativeReloadResult reload_native_batches(
       auto& slot = *slots[i];
       auto* guard = static_cast<unsigned*>(slot.inputs.data);
       hipLaunchKernelGGL((gather_native_reload<Width>), dim3(counts[i]), dim3(kThreads),
-                         0, slot.worker.handle, batches[i], nullptr, std::size_t(0), native_values, false, guard);
+                         0, slot.worker.handle, batches[i], nullptr, std::size_t(0), native_values, guard);
       checked(hipGetLastError(), "native reload failure guard launch");
       checked(hipMemcpyAsync(invalid[i].data(), guard, counts[i] * sizeof(unsigned),
                              hipMemcpyDeviceToHost, slot.worker.handle), "read native reload failure guards");
@@ -171,6 +168,5 @@ NativeReloadResult reload_native_batches(
   drain.complete = true;
   return result;
 }
-#endif
 
 }  // namespace compqsim::backend::hip

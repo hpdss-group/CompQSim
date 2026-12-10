@@ -52,7 +52,7 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
   }
   SECTION("four-profile compression semantics") {
     Options fidelity = options;
-    fidelity.codec = "pfpl_raw";
+    fidelity.codec = "native";
     const auto h = fingerprint_of(circuit, fidelity);
     CHECK(h != base);
     Options tighter = fidelity;

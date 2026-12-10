@@ -25,9 +25,7 @@ namespace compqsim {
 namespace compression {
 
 inline constexpr const char* kCodecRaw = "raw";
-inline constexpr const char* kCodecPFPLRaw = "pfpl_raw";
-inline constexpr const char* kCodecPFPLXor = "pfpl_xor";
-inline constexpr const char* kCodecPcodec = "pcodec";
+inline constexpr const char* kCodecNative = "native";
 inline constexpr const char* kCodecZero = "zero";
 inline constexpr const char* kCodecOrbitAlias = "orbit_alias";
 inline constexpr const char* kCodecTemplate = "index_template";
@@ -44,7 +42,7 @@ inline constexpr std::uint16_t kFormatVersion = 2;
 // Codec 私有参数(按 codec 解释;Raw 无参数)。
 struct RawParams {};
 
-// PFPL-family AoS packets also encode one stream of 2N FP32 scalars. The
+// Native AoS packets also encode one stream of 2N FP32 scalars. The
 // codec identity is already in BlockMeta; only its effective ABS bound is extra.
 struct InterleavedParams {
   double error_bound = 0.0;

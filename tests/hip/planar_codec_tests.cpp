@@ -65,37 +65,36 @@ void check_bits(const std::vector<C>& a, const std::vector<C>& b) {
 }
 }  // namespace
 
-TEST_CASE("three codecs preserve native packet identity and guarded working layouts",
+TEST_CASE("native round trips preserve packet identity and guarded working layouts",
           "[hip][codec][native]") {
   test::HipContext context;
   constexpr std::size_t n = 4096;
   std::vector<C> values(n);
   for (std::size_t i = 0; i < n; ++i)
     values[i] = C(float(int(i % 9) - 4) / 64, float(int(i % 7) - 3) / 128);
-  for (const std::string codec_name : {"pfpl_raw", "pfpl_xor", "pcodec"})
-    for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
-      CAPTURE(codec_name, int(layout));
-      CodecBuffer source(n, layout), decoded(n, layout);
-      source.upload(values, context.stream()); decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
-      PlanarCodec codec(n, context.stream(), layout, codec_name);
-      const auto encoded = codec.encode(source.input(), 1.0 / 1024);
-      REQUIRE(encoded.meta.codec == codec_name);
-      CHECK(encoded.meta.layout == (layout == WorkspaceLayout::kAoS
-          ? compression::PayloadLayout::kAoS : compression::PayloadLayout::kPlanar));
-      codec.decode(encoded.meta, encoded.device_payload, decoded.view());
-      check_bits(decoded.read(context.stream()), values);
-      check_bits(source.read(context.stream()), values);
-      CHECK(encoded.quality.moments.e == 0);
-      CHECK(encoded.quality.residual == 0);
-    }
+  for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+    CAPTURE(int(layout));
+    CodecBuffer source(n, layout), decoded(n, layout);
+    source.upload(values, context.stream()); decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    PlanarCodec codec(n, context.stream(), layout, compression::kCodecNative);
+    const auto encoded = codec.encode(source.input(), 1.0 / 1024);
+    REQUIRE(encoded.meta.codec == compression::kCodecNative);
+    CHECK(encoded.meta.layout == (layout == WorkspaceLayout::kAoS
+        ? compression::PayloadLayout::kAoS : compression::PayloadLayout::kPlanar));
+    codec.decode(encoded.meta, encoded.device_payload, decoded.view());
+    check_bits(decoded.read(context.stream()), values);
+    check_bits(source.read(context.stream()), values);
+    CHECK(encoded.quality.moments.e == 0);
+    CHECK(encoded.quality.residual == 0);
+  }
 }
 
-TEST_CASE("pinned native candidates are bit-exact or fall back exactly and bad headers are rejected",
+TEST_CASE("native candidates are bit-exact or fall back exactly and bad headers are rejected",
           "[hip][codec][boundary]") {
   test::HipContext context;
   constexpr std::size_t n = 4096;
   CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
-  PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS, "pfpl_raw");
+  PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS, "native");
   auto roundtrip_raw = [&](const std::vector<C>& values, double bound, std::size_t calls) {
     source.upload(values, context.stream()); decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
     const auto encoded = codec.encode(source.input(), bound);
@@ -117,7 +116,7 @@ TEST_CASE("pinned native candidates are bit-exact or fall back exactly and bad h
     qft[i] = C(value(bits[2*i%11]), value(bits[(2*i+1)%11]));
   source.upload(qft, context.stream());
   const auto qft_encoded = codec.encode(source.input(), double(value(0x3604082du)));
-  REQUIRE(qft_encoded.meta.codec == "pfpl_raw");
+  REQUIRE(qft_encoded.meta.codec == "native");
   CHECK(qft_encoded.stats.native_compress_calls == 1);
   CHECK_FALSE(qft_encoded.stats.abs_rejected);
   decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
@@ -131,7 +130,7 @@ TEST_CASE("pinned native candidates are bit-exact or fall back exactly and bad h
   values.assign(n, C(.125f, 0));
   source.upload(values, context.stream());
   const auto encoded = codec.encode(source.input(), 1.0 / 1024);
-  REQUIRE(encoded.meta.codec == "pfpl_raw");
+  REQUIRE(encoded.meta.codec == "native");
   DeviceTestBuffer<std::byte> corrupt(encoded.meta.payload_len);
   REQUIRE(hipMemcpyAsync(corrupt.pointer, encoded.device_payload, encoded.meta.payload_len,
                          hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);

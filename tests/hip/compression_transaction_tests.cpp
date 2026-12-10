@@ -115,7 +115,7 @@ class RejectingContext final : public ExecutionContext {
 Options pipeline_options() {
   Options o;
   o.device_id = resolve_device_id(-1, available_device_count(), execution_session_info().local_rank);
-  o.codec = "pcodec"; o.fidelity_layout = FidelityLayout::kPlanar;
+  o.codec = "native"; o.fidelity_layout = FidelityLayout::kPlanar;
   o.fidelity_strategy = FidelityStrategy::kRss;
   return o;
 }

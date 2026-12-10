@@ -9,16 +9,15 @@
 #include <limits>
 #include <stdexcept>
 
-// Use the same pinned quantizer and BIT/RZE as the native PFPLRaw backend.
-#pragma push_macro("NDEBUG")
-#pragma push_macro("WS")
-#define HIPPFPL_LIBRARY_CODEC 1
-#include "f32_abs_comp_gpu.hip"
-#undef HIPPFPL_LIBRARY_CODEC
-#pragma pop_macro("WS")
-#pragma pop_macro("NDEBUG")
+#include "raw_primitives.hpp"
 
-namespace pfpl_relax_native {
+namespace compqsim::backend::hip::native_codec::bit_packets {
+using detail::byte;
+using detail::CS;
+using detail::TPB;
+using detail::d_BIT_4;
+using detail::d_QABS_4;
+using detail::d_RZE_1;
 
 constexpr unsigned kChunkScalars = CS / sizeof(float);
 constexpr unsigned kBlockScalars = 2u << 16u;
@@ -57,7 +56,7 @@ template <class T> struct Device {
 
 inline void validate_bound(float bound) {
   if (!(bound >= FLT_MIN && bound <= FLT_MAX / 2.f))
-    throw std::invalid_argument("PFPLRaw requires a positive, normal ABS pitch parameter");
+    throw std::invalid_argument("native quantization requires a positive normal half-step");
 }
 
 __device__ inline float decode_label(std::uint32_t label, float bound) {
@@ -86,7 +85,7 @@ inline void generate_labels(const float* x, std::size_t count, float bound, std:
                             hipStream_t stream = nullptr) {
   validate_bound(bound);
   if (!x || !symbols || !count || count % kChunkScalars || count / kChunkScalars > UINT_MAX)
-    throw std::invalid_argument("PFPLRaw quantization requires complete 16 KiB source chunks");
+    throw std::invalid_argument("native quantization requires complete 16 KiB source chunks");
   hipLaunchKernelGGL(generate_chunks, dim3(count / kChunkScalars), dim3(TPB), 0, stream, x, bound, symbols);
   check(hipGetLastError());
 }
@@ -122,4 +121,4 @@ __global__ __launch_bounds__(TPB) void pack_chunks(
   pack_chunk_body(x,symbols,scratch,chunks,work);
 }
 
-}  // namespace pfpl_relax_native
+}  // namespace compqsim::backend::hip::native_codec::bit_packets

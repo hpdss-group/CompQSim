@@ -14,7 +14,7 @@ inline bool valid_gain_bits(std::uint32_t bits) {
 }
 
 // Length raw_bytes identifies contiguous raw FP32 reals. A shorter packet is
-// a normal PFPLRaw stream of the same real scalars with its own chunk lengths.
+// a native stream of the same real scalars with its own chunk lengths.
 inline bool valid_payload(const unsigned char* payload, std::size_t length, std::uint32_t bound_bits) {
   if (!payload || length < minimum_bytes || length > raw_bytes ||
       bound_bits < 0x00800000u || bound_bits > 0x7effffffu)
@@ -26,7 +26,7 @@ inline bool valid_payload(const unsigned char* payload, std::size_t length, std:
       native_packet_le(payload+4,4)>=2147483647u || (native_packet_le(payload+12,4)&0x7fffffffu)>=2147483647u ||
       native_packet_le(payload+8,4)!=bound_bits) : native_packet_le(payload + 8, 8)!=bound_bits) return false;
   if (length + 8u >= raw_bytes ||
-      !native_packet_valid(payload, length, raw_bytes, false, bound_bits)) return false;
+      !native_packet_valid(payload, length, raw_bytes, bound_bits)) return false;
   for (unsigned chunk = 0; chunk < raw_bytes / 16384u; ++chunk)
     if ((native_packet_le(payload + 16u + 2u * chunk, 2)&0x7fffu) < 2u) return false;
   return true;

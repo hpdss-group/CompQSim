@@ -1,30 +1,16 @@
-#define HIPPFPL_LIBRARY_CODEC 2
-#include "../f32_abs_comp_gpu.hip"
-#include "backend.hpp"
 #include "batch_backend.hpp"
-#include <hippfpl/rate_probe.hpp>
-#include <hippfpl/dither_grid.hpp>
+#include "dither_grid.hpp"
+#include "rate_probe.hpp"
+#include "raw_primitives.hpp"
+
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <system_error>
 #include <sys/random.h>
-#include <cstdio>
 
-namespace hippfpl::detail {
-void encode_xor(const float* input, int bytes, void* packet, int* stored,
-                  int* carry, int blocks, float bound) {
-  d_reset<<<1, 1>>>();
-  checked(hipGetLastError());
-  checked(hipMemset(carry, 0, ((bytes + CS - 1) / CS) * sizeof(int)));
-  d_encode<<<blocks, TPB>>>(reinterpret_cast<const byte*>(input), bytes,
-      static_cast<byte*>(packet), stored, carry, bound,
-      std::numeric_limits<float>::infinity());
-  checked(hipGetLastError());
-}
-}  // namespace hippfpl::detail
-
-namespace hippfpl::detail {
+namespace compqsim::backend::hip::native_codec::detail {
 
 
 static thread_local bool dither_grid_scope = false;
@@ -426,7 +412,7 @@ __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
   if (!threadIdx.x) sampled_bytes[4u * block + sample] = near.bytes();
 }
 
-template <bool Xor, bool Preview, bool Rice, bool Predict>
+template <bool Preview, bool Rice, bool Predict>
 __global__ __launch_bounds__(TPB) void encode_chunks(
     const float* input, unsigned char* scratch, unsigned char* packets, int bytes,
     std::size_t input_stride, std::size_t packet_stride, float bound, float* preview,
@@ -468,11 +454,6 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
     __syncthreads();
   }
 
-  if constexpr (Xor) {
-    swap = in; in = out; out = swap;
-    d_XOR_4(stored, in, out, temp);
-    __syncthreads();
-  }
   bool force_raw = false;
   if constexpr (Rice) {
 
@@ -533,12 +514,12 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
 
 }  // namespace
 
-void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
+void encode_batch_chunks(const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
   const dim3 grid(chunks, count);
-  const bool shifted=dither_grid_scope && preview && !use_xor;
+  const bool shifted=dither_grid_scope && preview;
   if(shifted){
     std::uint32_t keys[2];
     draw_dither_keys(keys);
@@ -549,19 +530,16 @@ void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratc
   if (stock_chunks && predictor_models && bytes == int(batch_max_values * sizeof(float))) {
     rice_nominate<<<count, 256, 0, stream>>>(input, input_stride, bound, predictor_models, {},shifted?packets:nullptr,packet_stride);
     checked(hipGetLastError());
-    encode_chunks<false, true, true, true><<<grid, TPB, 0, stream>>>(
+    encode_chunks<true, true, true><<<grid, TPB, 0, stream>>>(
         input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, predictor_models, shifted);
   } else if (stock_chunks)
-    encode_chunks<false, true, true, false><<<grid, TPB, 0, stream>>>(
+    encode_chunks<true, true, false><<<grid, TPB, 0, stream>>>(
         input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, nullptr, shifted);
   else if (preview)
-    encode_chunks<false, true, false, false><<<grid, TPB, 0, stream>>>(
+    encode_chunks<true, false, false><<<grid, TPB, 0, stream>>>(
         input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, nullptr, nullptr, shifted);
-  else if (use_xor)
-    encode_chunks<true, false, false, false><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted);
   else
-    encode_chunks<false, false, false, false><<<grid, TPB, 0, stream>>>(
+    encode_chunks<false, false, false><<<grid, TPB, 0, stream>>>(
         input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted);
   checked(hipGetLastError());
 }
@@ -574,4 +552,4 @@ void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
   checked(hipGetLastError());
 }
 
-}  // namespace hippfpl::detail
+}  // namespace compqsim::backend::hip::native_codec::detail

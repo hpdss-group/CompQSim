@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # 依赖方向守卫：HIP 头文件只允许出现在 src/backend/hip、tests/hip 与 benchmark/
 # （基准程序为 HIP 编译单元，属于被守卫边界的一部分）；
-# hipPFPL 头文件（hippfpl/）只允许出现在 src/backend/hip 与 tests/hip；
 # MPI 头文件（mpi.h 等）只允许出现在 src/communication 与 tests/mpi
 # （公开头与 core 数据模型保持 MPI-free）。
 # 扫描范围含 utils/。
@@ -21,10 +20,10 @@ fi
 
 native_violations=$(grep -rlE '#include[[:space:]]*[<"]hippfpl/' \
   "$root/src" "$root/include" "$root/apps" "$root/examples" "$root/tests" "$root/benchmark" "$root/utils" 2>/dev/null \
-  | grep -v -E "^$root/src/backend/hip/|^$root/tests/hip/" || true)
+  || true)
 
 if [[ -n "$native_violations" ]]; then
-  echo "check_deps: FAIL - hipPFPL includes outside src/backend/hip and tests/hip:" >&2
+  echo "check_deps: FAIL - external hipPFPL includes:" >&2
   echo "$native_violations" >&2
   exit 1
 fi
@@ -38,4 +37,4 @@ if [[ -n "$mpi_violations" ]]; then
   echo "$mpi_violations" >&2
   exit 1
 fi
-echo "check_deps: OK (no HIP/hipPFPL/MPI includes outside the guarded directories)"
+echo "check_deps: OK (HIP/MPI boundaries and standalone compression)"

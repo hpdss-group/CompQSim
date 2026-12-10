@@ -7,7 +7,7 @@
 //
 // mode:
 //   device-raw  one Device-tier Raw block
-//   native      one pfpl_raw block encoded through the query context
+//   native      one native block encoded through the query context
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -49,7 +49,7 @@ compression::CompressedBlock encode_native_block(const Options& options,
   encoder->upload_block(0, meta, reinterpret_cast<const std::byte*>(source.data()),
                         meta.payload_len);
   const EncodedResult encoded = encoder->encode_block(0, layout.block_qubits);
-  if (encoded.meta.codec != compression::kCodecPFPLRaw) {
+  if (encoded.meta.codec != compression::kCodecNative) {
     std::fprintf(stderr, "QUERY-BUDGET-GPU-DRIVER native encode fell back to %s\n",
                  encoded.meta.codec.c_str());
     return {};
@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
         layout.block_bytes());
     state.publish(std::move(block));
   } else {
-    options.codec = "pfpl_raw";
+    options.codec = "native";
     options.validate();
     state.publish(encode_native_block(options, layout));
   }

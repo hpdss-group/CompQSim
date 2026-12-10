@@ -118,9 +118,7 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
 
 std::uint8_t codec_to_code(const std::string& codec) {
   if (codec == compression::kCodecRaw) return kCodecRawCode;
-  if (codec == compression::kCodecPFPLRaw) return 3;
-  if (codec == compression::kCodecPFPLXor) return 4;
-  if (codec == compression::kCodecPcodec) return 5;
+  if (codec == compression::kCodecNative) return 3;
   if (codec == compression::kCodecZero) return 6;
   if (codec == compression::kCodecTemplate) return 10;
   if (codec == compression::kCodecOrbitAlias) return 12;
@@ -133,9 +131,8 @@ std::string codec_from_code(std::uint8_t code) {
   switch (code) {
     case kCodecRawCode:
       return compression::kCodecRaw;
-    case 3: return compression::kCodecPFPLRaw;
-    case 4: return compression::kCodecPFPLXor;
-    case 5: return compression::kCodecPcodec;
+    case 3: return compression::kCodecNative;
+    // Tags 4 and 5 were used by retired formats.
     case 6: return compression::kCodecZero;
     case 10: return compression::kCodecTemplate;
     case 12: return compression::kCodecOrbitAlias;

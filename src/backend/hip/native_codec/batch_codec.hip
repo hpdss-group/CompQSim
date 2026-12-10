@@ -1,33 +1,28 @@
-#include "hippfpl/batch_codec.hpp"
-#include <hippfpl/rate_probe.hpp>
-#include <hippfpl/dither_grid.hpp>
-#include "pcodec/detail/batch_backend.hpp"
-#include "pfpl/backend.hpp"
-#include "pfpl/batch_backend.hpp"
+#include "batch_codec.hpp"
+#include "batch_backend.hpp"
+#include "dither_grid.hpp"
+#include "rate_probe.hpp"
 
 #include <hip/hip_runtime.h>
 #include <cfloat>
-#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <limits>
 #include <string>
 
-namespace hippfpl {
+namespace compqsim::backend::hip::native_codec {
 namespace {
 using detail::batch_chunk_bytes;
 using detail::batch_packet_bound;
 using detail::checked;
 constexpr unsigned kCopyThreads = 256;
-constexpr std::size_t kPcodecMinPacket = 88;
 
 enum class Pending { idle, compression, decompression };
 
 std::size_t align8(std::size_t bytes) { return (bytes + 7) & ~std::size_t(7); }
 std::size_t chunks_for(std::size_t bytes) { return (bytes + batch_chunk_bytes - 1) / batch_chunk_bytes; }
-std::size_t pfpl_capacity(std::size_t bytes) { return 16 + 2 * chunks_for(bytes) + bytes; }
+std::size_t native_capacity(std::size_t bytes) { return 16 + 2 * chunks_for(bytes) + bytes; }
 
 void check_encode_bound(float bound) {
   if (!(bound >= std::numeric_limits<float>::min() && bound <= std::numeric_limits<float>::max() / 2))
@@ -35,18 +30,13 @@ void check_encode_bound(float bound) {
 }
 
 detail::BatchPacketBounds packet_bounds_copy(const float* bounds, std::size_t count) {
-  if (!bounds) throw std::invalid_argument("Missing PFPL packet bounds");
+  if (!bounds) throw std::invalid_argument("Missing native packet bounds");
   detail::BatchPacketBounds result{};
   for (std::size_t i = 0; i < count; ++i) {
     check_encode_bound(bounds[i]);
     result.values[i] = bounds[i];
   }
   return result;
-}
-
-const pcodec::detail::BatchBackend& pcodec_backend(std::size_t values) {
-  return values == 65536 ? pcodec::detail::batch_f32_half_backend()
-                         : pcodec::detail::batch_f32_full_backend();
 }
 
 struct DeviceBuffer {
@@ -145,7 +135,7 @@ __device__ bool rice_group_valid_fast(detail::RiceGroup group) {
 template <class Bounds>
 __global__ void check_packet(const unsigned char* packets, std::size_t stride, int bytes,
                              int chunks, const int* sizes, int* offsets, int* statuses,
-                             Bounds required_bounds, bool allow_rice) {
+                             Bounds required_bounds) {
   const std::size_t packet = blockIdx.x;
   const int stored = sizes[packet];
   const int frame = 16 + 2 * chunks;
@@ -160,9 +150,9 @@ __global__ void check_packet(const unsigned char* packets, std::size_t stride, i
     const bool shifted=(unsigned(header[0])>>31)!=0;
     const bool tagged=shifted?bool(header[1]>>63):unsigned(header[1]>>32)==detail::batch_rice_tag;
     bool valid = stored >= frame && stored <= frame + bytes &&
-                 (shifted ? (unsigned(header[0])&detail::dgrid_bytes_mask)==unsigned(bytes) && allow_rice : header[0]==static_cast<unsigned long long>(bytes)) &&
+                 (shifted ? (unsigned(header[0])&detail::dgrid_bytes_mask)==unsigned(bytes) : header[0]==static_cast<unsigned long long>(bytes)) &&
                  eb >= FLT_MIN && eb <= FLT_MAX / 2 &&
-                 (required_bound == 0.0 || double(eb) == required_bound) && (!tagged || allow_rice);
+                 (required_bound == 0.0 || double(eb) == required_bound);
     int position = frame;
     bool rice = false;
     for (int chunk = 0; valid && chunk < chunks; ++chunk) {
@@ -201,83 +191,52 @@ __global__ void check_packet(const unsigned char* packets, std::size_t stride, i
 
 }  // namespace
 
-BatchMemoryRequirements BatchCodecF32::estimate(CodecKind kind, std::size_t values,
-                                                std::size_t max_packets) {
-  switch (kind) {
-    case CodecKind::kRaw:
-    case CodecKind::kXor: {
-      if (!values || values > detail::batch_max_values ||
-          !max_packets || max_packets > detail::batch_max_packets)
-        throw std::invalid_argument("Unsupported PFPL FP32 Raw/XOR batch geometry");
-      const auto bytes = values * sizeof(float);
-      const auto stride = align8(bytes);
-      return {stride, align8(pfpl_capacity(bytes)),
-              max_packets * (stride + (chunks_for(bytes) + 2) * sizeof(int)),
-              max_packets * sizeof(int)};
-    }
-    case CodecKind::kPcodec: {
-      if ((values != 65536 && values != 131072) || !max_packets ||
-          max_packets > std::size_t(INT_MAX - 262176) / (values * sizeof(float)))
-        throw std::invalid_argument("Pcodec batch requires 65536 or 131072 FP32 words per packet");
-      const auto stride = values * sizeof(float);
-      const auto lengths = max_packets * sizeof(unsigned long long);
-      return {stride, values * 16 + 65536,
-              pcodec_backend(values).estimate_workspace(max_packets * stride) + lengths,
-              lengths + max_packets * sizeof(int)};
-    }
-    default:
-      throw std::invalid_argument("Unknown batch codec kind");
-  }
+std::size_t BatchCodecF32::packet_capacity(std::size_t values) {
+  if (!values || values > detail::batch_max_values)
+    throw std::invalid_argument("Unsupported native FP32 packet geometry");
+  return native_capacity(values * sizeof(float));
+}
+
+BatchMemoryRequirements BatchCodecF32::estimate(std::size_t values, std::size_t max_packets) {
+  if (!max_packets || max_packets > detail::batch_max_packets)
+    throw std::invalid_argument("Unsupported native FP32 batch count");
+  const auto capacity = packet_capacity(values);
+  const auto bytes = values * sizeof(float);
+  const auto stride = align8(bytes);
+  return {stride, align8(capacity),
+          max_packets * (stride + (chunks_for(bytes) + 2) * sizeof(int)),
+          max_packets * sizeof(int)};
 }
 
 struct BatchCodecF32::Impl {
   const BatchMemoryRequirements memory;
   const std::size_t maximum;
-  const bool use_xor;
   const bool rice_enabled;
   const bool predict_enabled;
   std::uint64_t rice_chunks = 0, rice_packets = 0, predict_packets = 0;
   const int bytes, chunks;
   const hipStream_t stream;
-  const pcodec::detail::BatchBackend* pcodec;
   DeviceBuffer scratch, offsets, sizes, statuses;
-  PinnedBuffer host_sizes, host_statuses;
+  PinnedBuffer host_sizes;
   int device = 0;
-  void* model_workspace = nullptr;
   std::size_t active = 0;
   Pending pending = Pending::idle;
 
-  Impl(CodecKind kind, std::size_t values, std::size_t count, hipStream_t borrowed,
-       BatchMemoryRequirements requirements)
-      : memory(requirements), maximum(count), use_xor(kind == CodecKind::kXor),
-        rice_enabled(kind == CodecKind::kRaw && [] {
-          const auto* value = std::getenv("COMPQSIM_PFPL_RICE");
-          return value && value[0] == '1' && value[1] == '\0';
-        }()), predict_enabled(rice_enabled && [] {
-          const auto* value = std::getenv("COMPQSIM_PFPL_PREDICT");
-          return value && value[0] == '1' && value[1] == '\0';
-        }()),
+  Impl(std::size_t values, std::size_t count, hipStream_t borrowed,
+       BatchMemoryRequirements requirements, EncodeOptions options)
+      : memory(requirements), maximum(count), rice_enabled(options.rice),
+        predict_enabled(options.rice && options.predict),
         bytes(values * sizeof(float)), chunks(chunks_for(bytes)), stream(borrowed),
-        pcodec(kind == CodecKind::kPcodec ? &pcodec_backend(values) : nullptr),
-        scratch(pcodec ? 0 : count * memory.input_stride),
-        offsets(pcodec ? 0 : count * chunks * sizeof(int)),
-        sizes(count * (pcodec ? sizeof(unsigned long long) : sizeof(int))),
-        statuses(pcodec ? 0 : count * sizeof(int)),
-        host_sizes(sizes.bytes), host_statuses(pcodec ? count * sizeof(int) : 0) {
+        scratch(count * memory.input_stride), offsets(count * chunks * sizeof(int)),
+        sizes(count * sizeof(int)), statuses(count * sizeof(int)), host_sizes(sizes.bytes) {
     checked(hipGetDevice(&device));
-    if (pcodec) model_workspace = pcodec->create(count * memory.input_stride);
-    const auto workspace = scratch.bytes + offsets.bytes + sizes.bytes + statuses.bytes +
-        (pcodec ? pcodec->workspace(model_workspace) : 0);
-    if (workspace != memory.workspace_bytes ||
-        host_sizes.bytes + host_statuses.bytes != memory.host_workspace_bytes) {
-      if (pcodec) pcodec->destroy(model_workspace);
+    const auto workspace = scratch.bytes + offsets.bytes + sizes.bytes + statuses.bytes;
+    if (workspace != memory.workspace_bytes || host_sizes.bytes != memory.host_workspace_bytes)
       throw std::runtime_error("Native batch workspace estimate mismatch");
-    }
   }
 
   ~Impl() {
     static_cast<void>(hipStreamSynchronize(stream));
-    if (pcodec) pcodec->destroy(model_workspace);
     if (rice_enabled && rice_packets)
       std::fprintf(stderr, "PFPL_RICE chunks=%llu packets=%llu\n",
                    static_cast<unsigned long long>(rice_chunks), static_cast<unsigned long long>(rice_packets));
@@ -291,24 +250,22 @@ struct BatchCodecF32::Impl {
     if (current != device) throw std::logic_error("Select the batch construction device before use");
   }
 
-  void require_submit(const void* input, const void* output, const void* packets,
-                      std::size_t count) const {
+  void require_submit(const void* input, const void* output, std::size_t count) const {
     require_device();
     if (pending != Pending::idle) throw std::logic_error("A codec batch is already pending");
-    const auto aligned = pcodec ? reinterpret_cast<std::uintptr_t>(packets)
-        : reinterpret_cast<std::uintptr_t>(input) | reinterpret_cast<std::uintptr_t>(output);
+    const auto aligned = reinterpret_cast<std::uintptr_t>(input) | reinterpret_cast<std::uintptr_t>(output);
     if (!input || !output || input == output || !count || count > maximum || (aligned & 7))
       throw std::invalid_argument("Batch requires aligned slots, disjoint buffers and a valid count");
   }
 
   void require_preview(const float* input, const void* packets, const float* preview) const {
-    if (preview && (pcodec || use_xor || bytes != 2 * 65536 * int(sizeof(float)) ||
+    if (preview && (bytes != 2 * 65536 * int(sizeof(float)) ||
                     preview == input || static_cast<const void*>(preview) == packets ||
                     (reinterpret_cast<std::uintptr_t>(preview) & 7)))
-      throw std::invalid_argument("Encode preview requires full aligned disjoint PFPL Raw slots");
+      throw std::invalid_argument("Encode preview requires full aligned disjoint native slots");
   }
 
-  void launch_pfpl_compression(const float* input, void* packets, std::size_t count, float bound,
+  void launch_compression(const float* input, void* packets, std::size_t count, float bound,
                                float* preview) {
     active = count;
     pending = Pending::compression;
@@ -317,14 +274,14 @@ struct BatchCodecF32::Impl {
     auto* scratch_bytes = scratch.as<unsigned char>();
     auto* encoded_offsets = offsets.as<int>();
     auto* encoded_sizes = sizes.as<int>();
-    detail::encode_batch_chunks(use_xor, input, scratch_bytes, data, bytes, chunks,
+    detail::encode_batch_chunks(input, scratch_bytes, data, bytes, chunks,
                                 memory.input_stride, stride, count, bound, stream, preview,
                                 preview && rice_enabled ? encoded_offsets : nullptr,
                                 preview && predict_enabled ? encoded_sizes : nullptr);
     if (preview) {
       prepare_packet<true><<<count, 1, 0, stream>>>(
           data, stride, bytes, chunks, bound, encoded_offsets, encoded_sizes,
-          rice_enabled, !use_xor && detail::in_dither_grid_scope());
+          rice_enabled, detail::in_dither_grid_scope());
       checked(hipGetLastError());
       compact_packet<true><<<dim3(chunks, count), kCopyThreads, 0, stream>>>(
           scratch_bytes, data, memory.input_stride, stride, encoded_offsets, chunks, encoded_sizes);
@@ -341,15 +298,15 @@ struct BatchCodecF32::Impl {
   }
 
   template <class Bounds>
-  void launch_pfpl_decompression(const void* packets, const std::size_t* lengths,
+  void launch_decompression(const void* packets, const std::size_t* lengths,
                                  float* output, std::size_t count, const Bounds& bounds,
                                  bool defer_invalid_lengths) {
     auto* encoded_sizes = sizes.as<int>();
     auto* host = host_sizes.as<int>();
-    const auto capacity = pfpl_capacity(bytes);
+    const auto capacity = native_capacity(bytes);
     for (std::size_t i = 0; i < count; ++i) {
       if (lengths[i] < static_cast<std::size_t>(16 + 2 * chunks) || lengths[i] > capacity) {
-        if (!defer_invalid_lengths) throw std::invalid_argument("Invalid PFPL batch input packet length");
+        if (!defer_invalid_lengths) throw std::invalid_argument("Invalid native batch input packet length");
         host[i] = 0;
       } else {
         host[i] = lengths[i];
@@ -363,9 +320,9 @@ struct BatchCodecF32::Impl {
     const auto stride = memory.packet_stride;
     checked(hipMemcpyAsync(encoded_sizes, host, count * sizeof(int), hipMemcpyHostToDevice, stream));
     check_packet<Bounds><<<count, detail::batch_max_packets * detail::batch_rice_groups, 0, stream>>>(data, stride, bytes, chunks, encoded_sizes,
-                                                 encoded_offsets, decoded_statuses, bounds, !use_xor);
+                                                 encoded_offsets, decoded_statuses, bounds);
     checked(hipGetLastError());
-    detail::decode_batch_chunks(use_xor, data, output, encoded_offsets, decoded_statuses, bytes,
+    detail::decode_batch_chunks(data, output, encoded_offsets, decoded_statuses, bytes,
                                 chunks, memory.input_stride, stride, count, stream);
     checked(hipMemcpyAsync(host, decoded_statuses, count * sizeof(int), hipMemcpyDeviceToHost, stream));
   }
@@ -378,12 +335,10 @@ struct BatchCodecF32::Impl {
   }
 };
 
-BatchCodecF32::BatchCodecF32(CodecKind kind, std::size_t values, std::size_t max_packets,
-                             hipStream_t borrowed) {
-  if (!borrowed) throw std::invalid_argument("Batch requires a non-null caller-owned HIP stream");
-  impl_ = std::make_unique<Impl>(kind, values, max_packets, borrowed,
-                                 estimate(kind, values, max_packets));
-}
+BatchCodecF32::BatchCodecF32(std::size_t values, std::size_t max_packets, hipStream_t borrowed,
+                             EncodeOptions options)
+    : impl_(std::make_unique<Impl>(values, max_packets, borrowed,
+                                  estimate(values, max_packets), options)) {}
 BatchCodecF32::~BatchCodecF32() = default;
 
 BatchMemoryRequirements BatchCodecF32::memory_requirements() const noexcept { return impl_->memory; }
@@ -397,34 +352,17 @@ void BatchCodecF32::submit_compression(const float* input, void* packets, std::s
 void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
                                       float bound, float* encoded_preview) {
   auto& p = *impl_;
-  p.require_submit(input, packets, packets, count);
+  p.require_submit(input, packets, count);
   p.require_preview(input, packets, encoded_preview);
   check_encode_bound(bound);
-  if (p.pcodec) {
-    p.active = count;
-    p.pending = Pending::compression;
-    p.pcodec->encode(p.model_workspace, input, packets, p.memory.packet_stride, count, double(bound),
-                     p.host_sizes.as<unsigned long long>(), stream());
-    return;
-  }
-  p.launch_pfpl_compression(input, packets, count, bound, encoded_preview);
+  p.launch_compression(input, packets, count, bound, encoded_preview);
 }
 
 void BatchCodecF32::finish_compression(std::size_t* lengths, bool defer_invalid_extent) {
   auto& p = *impl_;
-  if (!lengths || (p.pcodec && defer_invalid_extent))
-    throw std::invalid_argument("Batch output lengths are required and only PFPL can defer invalid extents");
+  if (!lengths) throw std::invalid_argument("Batch output lengths are required");
   p.wait(Pending::compression);
-  if (p.pcodec) {
-    const auto* sizes = p.host_sizes.as<unsigned long long>();
-    for (std::size_t i = 0; i < p.active; ++i) {
-      if (!sizes[i] || sizes[i] > p.memory.packet_stride)
-        throw std::runtime_error("Invalid Pcodec batch packet size");
-      lengths[i] = sizes[i];
-    }
-    return;
-  }
-  const auto capacity = pfpl_capacity(p.bytes);
+  const auto capacity = native_capacity(p.bytes);
   for (std::size_t i = 0; i < p.active; ++i) {
     const auto encoded = p.host_sizes.as<int>()[i];
     const auto chunks = (encoded >> detail::batch_rice_size_bits) & 63;
@@ -438,7 +376,7 @@ void BatchCodecF32::finish_compression(std::size_t* lengths, bool defer_invalid_
     p.rice_packets += chunks != 0;
     p.predict_packets += (encoded & (1 << 27)) != 0;
     if (length < 16 + 2 * p.chunks || static_cast<std::size_t>(length) > capacity) {
-      if (!defer_invalid_extent) throw std::runtime_error("Invalid PFPL batch output packet length");
+      if (!defer_invalid_extent) throw std::runtime_error("Invalid native batch output packet length");
       lengths[i] = 0;
     } else {
       lengths[i] = length;
@@ -449,55 +387,32 @@ void BatchCodecF32::finish_compression(std::size_t* lengths, bool defer_invalid_
 void BatchCodecF32::submit_decompression(const void* packets, const std::size_t* lengths,
                                          float* output, std::size_t count, double required_bound) {
   auto& p = *impl_;
-  p.require_submit(packets, output, packets, count);
-  if (!lengths || (p.pcodec && required_bound != 0.0))
-    throw std::invalid_argument("Batch input lengths are required and only PFPL can check a required bound");
-  const auto stride = p.memory.packet_stride;
-  if (p.pcodec) {
-    auto* sizes = p.host_sizes.as<unsigned long long>();
-    for (std::size_t i = 0; i < count; ++i) {
-      if (lengths[i] < kPcodecMinPacket || lengths[i] > stride)
-        throw std::invalid_argument("Invalid Pcodec batch input packet size");
-      sizes[i] = lengths[i];
-    }
-    p.active = count;
-    p.pending = Pending::decompression;
-    checked(hipMemcpyAsync(p.sizes.data, sizes, count * sizeof(*sizes),
-                           hipMemcpyHostToDevice, stream()));
-    p.pcodec->decode(p.model_workspace, packets, stride, p.sizes.as<unsigned long long>(),
-                     output, count, p.host_statuses.as<int>(), stream());
-    return;
-  }
+  p.require_submit(packets, output, count);
+  if (!lengths) throw std::invalid_argument("Batch input lengths are required");
 
-  p.launch_pfpl_decompression(packets, lengths, output, count, required_bound, required_bound != 0.0);
+  p.launch_decompression(packets, lengths, output, count, required_bound, required_bound != 0.0);
 }
 
 void BatchCodecF32::submit_decompression_with_bounds(const void* packets, const std::size_t* lengths,
                                                     float* output, std::size_t count,
                                                     const float* packet_required_bounds) {
   auto& p = *impl_;
-  p.require_submit(packets, output, packets, count);
-  if (!lengths || p.pcodec)
-    throw std::invalid_argument("Batch input lengths are required and only PFPL checks packet bounds");
-  p.launch_pfpl_decompression(packets, lengths, output, count,
+  p.require_submit(packets, output, count);
+  if (!lengths) throw std::invalid_argument("Batch input lengths are required");
+  p.launch_decompression(packets, lengths, output, count,
                               packet_bounds_copy(packet_required_bounds, count), true);
 }
 
 void BatchCodecF32::finish_decompression(int* statuses) {
   auto& p = *impl_;
-  if (p.pcodec && statuses)
-    throw std::invalid_argument("Only PFPL can defer batch packet status");
   p.wait(Pending::decompression);
-  const auto* errors = (p.pcodec ? p.host_statuses : p.host_sizes).as<int>();
+  const auto* errors = p.host_sizes.as<int>();
   for (std::size_t i = 0; i < p.active; ++i) {
     if (statuses) {
       statuses[i] = errors[i];
     } else if (errors[i]) {
-      if (p.pcodec)
-        throw std::runtime_error("Pcodec batch packet " + std::to_string(i) +
-                                 " failed decode with status " + std::to_string(errors[i]));
-      throw std::runtime_error("Invalid PFPL batch packet at slot " + std::to_string(i));
+      throw std::runtime_error("Invalid native batch packet at slot " + std::to_string(i));
     }
   }
 }
-}  // namespace hippfpl
+}  // namespace compqsim::backend::hip::native_codec

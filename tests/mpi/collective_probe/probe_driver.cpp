@@ -268,10 +268,10 @@ int main(int argc, char** argv) {
   // controller-ledger check was the only remaining per-trial Bcast; contract
   // builds keep it, production must not. Only registered when the pinned
   // native library is linked; the exact Raw scenarios above stay unchanged.
-#if COMPQSIM_TESTS_WITH_HIPPFPL
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
   {
     Options exact = base_options();
-    exact.codec = "pfpl_raw";
+    exact.codec = "native";
     exact.fidelity_error_budget = 0.0;
     exact.device_id = info.local_rank;
     compqsim_probe_begin("lossy-exact");

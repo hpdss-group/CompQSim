@@ -64,23 +64,22 @@ class PlanarCodec {
  public:
   // A native codec context bound to a device, block size and selected profile layout.
   PlanarCodec(std::size_t amplitude_count, hipStream_t stream, WorkspaceLayout workspace_layout,
-              const std::string& codec = "pcodec", std::size_t batch_width = 0);
+              const std::string& codec = compression::kCodecNative, std::size_t batch_width = 0);
   ~PlanarCodec();
   PlanarCodec(const PlanarCodec&) = delete;
   PlanarCodec& operator=(const PlanarCodec&) = delete;
 
   static std::uint64_t estimate_device_bytes(std::size_t amplitude_count, WorkspaceLayout workspace_layout,
-                                              const std::string& codec = "pcodec", std::size_t batch_width = 0);
+                                              const std::string& codec = compression::kCodecNative, std::size_t batch_width = 0);
   static std::uint64_t estimate_host_bytes(std::size_t amplitude_count, WorkspaceLayout workspace_layout,
-                                          const std::string& codec = "pcodec", std::size_t batch_width = 0);
+                                          const std::string& codec = compression::kCodecNative, std::size_t batch_width = 0);
   std::uint64_t workspace_bytes() const noexcept;
   std::uint64_t host_workspace_bytes() const noexcept;
   // Immutable input; unsafe quantization, ABS rejection or packet growth uses exact Raw.
   PlanarEncodeResult encode(ConstComplexView input, double bound);
   PlanarEncodeResult encode_raw(ConstComplexView input);
   static constexpr std::size_t kScanBatchBlocks = 16;
-  static constexpr std::size_t kPfplBatchBlocks = 32;
-  static constexpr std::size_t kPcodecBatchBlocks = 64;
+  static constexpr std::size_t kNativeBatchBlocks = 32;
   // Immutable views consumed in rank order; persist each borrowed result.
   // after_submit is a synchronous host callback, never retained or run on a worker.
   std::size_t prepare_budget_encode_batch(const std::vector<ConstComplexView>&,
@@ -96,8 +95,8 @@ class PlanarCodec {
   // Outputs the final budget-window moments only on its validated last block.
   PlanarEncodeResult encode_prepared(std::size_t index,
       std::optional<compression::unified_window::Moments>* final_moments = nullptr);
-  static bool pfpl_encode_preview_enabled();
-  void configure_pfpl_zero_guard(double direction, double norm_lo, double norm_hi);
+  static bool native_encode_preview_enabled();
+  void configure_native_zero_guard(double direction, double norm_lo, double norm_hi);
   void report_native_trial() noexcept;
   std::size_t decode_native_batch(const std::vector<NativeDecodeItem>& items);
   // Queues a bounded exact AoS packing only; no quality/native work. The

@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <hip/hip_runtime_api.h>
 
-namespace hippfpl::detail {
+namespace compqsim::backend::hip::native_codec::detail {
 
 void set_dither_grid_scope(bool);
 bool in_dither_grid_scope();
@@ -29,4 +29,4 @@ inline constexpr unsigned real_route_records = 3 * real_route_samples;
 void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
                        int* topology, unsigned* sampled_bytes, hipStream_t stream);
 
-}  // namespace hippfpl::detail
+}  // namespace compqsim::backend::hip::native_codec::detail

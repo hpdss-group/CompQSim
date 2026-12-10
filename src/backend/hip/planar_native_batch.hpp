@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <array>
 #include <memory>
 #include <stdexcept>
@@ -12,8 +13,7 @@
 #include "backend/hip/planar_codec.hpp"
 #include "backend/hip/planar_device_buffer.hpp"
 
-#if COMPQSIM_HIPPFPL
-#include <hippfpl/batch_codec.hpp>
+#include "backend/hip/native_codec/batch_codec.hpp"
 
 namespace compqsim::backend::hip {
 
@@ -32,23 +32,30 @@ struct NativeProducerFence {
 
 struct NativeBatchSlot {
   NativeWorkerStream worker;
-  hippfpl::BatchCodecF32 codec;
-  const hippfpl::BatchMemoryRequirements requirements;
+  native_codec::BatchCodecF32 codec;
+  const native_codec::BatchMemoryRequirements requirements;
   DeviceBuffer inputs, packets, decoded;
-  std::array<std::size_t, PlanarCodec::kPcodecBatchBlocks> lengths{};
-  std::array<const float*, PlanarCodec::kPcodecBatchBlocks> sources{};
-  std::array<int, PlanarCodec::kPcodecBatchBlocks> decode_status{};
+  std::array<std::size_t, PlanarCodec::kNativeBatchBlocks> lengths{};
+  std::array<const float*, PlanarCodec::kNativeBatchBlocks> sources{};
+  std::array<int, PlanarCodec::kNativeBatchBlocks> decode_status{};
   const std::size_t capacity;
   std::size_t count = 0;
 
-  NativeBatchSlot(hippfpl::CodecKind kind, std::size_t values, std::size_t max_packets)
-      : codec(kind, values, max_packets, worker.handle), requirements(codec.memory_requirements()),
+  NativeBatchSlot(std::size_t values, std::size_t max_packets)
+      : codec(values, max_packets, worker.handle, encode_options()), requirements(codec.memory_requirements()),
         capacity(max_packets) {
     if (requirements.input_stride != values * sizeof(float) || capacity > lengths.size())
       throw std::logic_error("compqsim: invalid native batch slot geometry");
     inputs.allocate(capacity * requirements.input_stride);
     packets.allocate(capacity * requirements.packet_stride);
     decoded.allocate(capacity * requirements.input_stride);
+  }
+  static native_codec::EncodeOptions encode_options() {
+    const auto enabled = [](const char* flag) {
+      const auto* value = std::getenv(flag);
+      return value && value[0] == '1' && value[1] == '\0';
+    };
+    return {enabled("COMPQSIM_PFPL_RICE"), enabled("COMPQSIM_PFPL_PREDICT")};
   }
   ~NativeBatchSlot() { static_cast<void>(hipStreamSynchronize(worker.handle)); }
   std::uint64_t device_bytes() const noexcept {
@@ -60,12 +67,11 @@ struct NativeBatchSlot {
   float* decoded_plane(std::size_t index) const {
     return static_cast<float*>(decoded.data) + index * (requirements.input_stride / sizeof(float));
   }
-  int append(const float* source, bool gather_now) {
+  int append(const float* source) {
     if (count >= capacity)
       throw std::logic_error("compqsim: native encode slot exceeds packet capacity");
     const auto index = count++;
     sources[index] = source;
-    if (gather_now) gather(index);
     return static_cast<int>(index);
   }
   void gather(std::size_t index) {
@@ -95,4 +101,3 @@ struct NativeBatchDrain {
 };
 
 }  // namespace compqsim::backend::hip
-#endif

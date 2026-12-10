@@ -19,7 +19,7 @@ ADR）。电路输入不入库，由顶层 `corpus/`（本地生成）或显式�
 - 语料生成（离线、一次性，钉版本入口）：`utils/mqt_corpus/generate.sh performance`
   → `corpus/mqtbench-performance/`（10 族 × 规模档，含 SHA-256 冻结
   manifest；与正确性金值档 `corpus/mqtbench/` 完全独立）。
-- 当前生产入口：单实例 `compqsim_circuit_bench`（固定 pcodec/fidelity profile，
+- 当前生产入口：单实例 `compqsim_circuit_bench`（固定 native/fidelity profile，
   直接命令可复现）与 `benchmark/circuit/scripts/corpus_bench.py`（当前 20q
   四配置、仅末态队列）。
 - **历史入口（不适用于当前 runner）**：`sweep.py` / `summarize.py` 与

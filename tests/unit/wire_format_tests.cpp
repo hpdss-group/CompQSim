@@ -29,7 +29,7 @@ cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t le
 
 cf::CompressedBlock planar_block(std::uint64_t id, double eb, std::uint32_t len) {
   cf::BlockMeta meta;
-  meta.codec = cf::kCodecPFPLRaw;
+  meta.codec = cf::kCodecNative;
   meta.amplitude_count = 4096;
   meta.payload_len = len;
   cf::PlanarParams params;
@@ -51,7 +51,7 @@ void put_le(std::byte* data, std::uint64_t value, unsigned width) {
 // Structurally valid PFPLRaw envelope; bitstream decoding is tested on HIP.
 cf::CompressedBlock interleaved_block(std::uint64_t id) {
   cf::BlockMeta meta;
-  meta.codec = cf::kCodecPFPLRaw;
+  meta.codec = cf::kCodecNative;
   meta.amplitude_count = 4096;
   const double eb = double(0.000001f);
   meta.params = cf::InterleavedParams{eb};
@@ -82,15 +82,13 @@ std::vector<const cf::CompressedBlock*> ptrs_of(const std::vector<cf::Compressed
 
 TEST_CASE("four-profile storage codecs retain wire ids and reject retired codecs", "[wire]") {
   CHECK(comm::codec_to_code("raw") == 0);
-  CHECK(comm::codec_to_code("pfpl_raw") == 3);
+  CHECK(comm::codec_to_code("native") == 3);
   CHECK(comm::codec_to_code("zero") == 6);
-  CHECK(comm::codec_to_code("pfpl_xor") == 4);
-  CHECK(comm::codec_to_code("pcodec") == 5);
   CHECK(comm::codec_from_code(0) == "raw");
-  CHECK(comm::codec_from_code(3) == "pfpl_raw");
+  CHECK(comm::codec_from_code(3) == "native");
   CHECK(comm::codec_from_code(6) == "zero");
-  CHECK(comm::codec_from_code(4) == "pfpl_xor");
-  CHECK(comm::codec_from_code(5) == "pcodec");
+  CHECK_THROWS(comm::codec_from_code(4));
+  CHECK_THROWS(comm::codec_from_code(5));
   for (const auto* retired : {"hipsz", "pfpl"})
     CHECK_THROWS_AS(comm::codec_to_code(retired), std::runtime_error);
   for (const auto code : {1, 2, 255})
@@ -100,7 +98,7 @@ TEST_CASE("four-profile storage codecs retain wire ids and reject retired codecs
 TEST_CASE("envelope sizes follow the four-profile storage layouts", "[wire]") {
   cf::BlockMeta meta;
   CHECK(comm::envelope_header_size(meta) == 21);
-  meta.codec = cf::kCodecPFPLRaw;
+  meta.codec = cf::kCodecNative;
   CHECK(comm::envelope_header_size(meta) == 29);
   meta.layout = cf::PayloadLayout::kPlanar;
   CHECK(comm::envelope_header_size(meta) == 47);
@@ -164,11 +162,11 @@ TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]
   CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 21 + 128);
   // hipSZ 编码上界经 codec 模块 API 取得(公式钉板由 state_tests 权威
   // 承载);wire 层只手推自身公式:封套 13+47 与 raw 回退 max。
-  CHECK(comm::single_block_upper_bound("pfpl_raw", 1) ==
-        13 + 47 + cf::max_encoded_bytes("pfpl_raw", 1));
+  CHECK(comm::single_block_upper_bound("native", 1) ==
+        13 + 47 + cf::max_encoded_bytes("native", 1));
   // b=16 时持久上界为 Raw 的 512 KiB；另加最大平面参数封套。
-  CHECK(comm::single_block_upper_bound("pfpl_raw", 16) ==
-        13 + 47 + cf::max_encoded_bytes("pfpl_raw", 16));
+  CHECK(comm::single_block_upper_bound("native", 16) ==
+        13 + 47 + cf::max_encoded_bytes("native", 16));
   // 消息上界 = max(B, 单块包上界)。
   CHECK(comm::message_upper_bound(100, "raw", 4) == 162);
   CHECK(comm::message_upper_bound(4096, "raw", 4) == 4096);
@@ -198,7 +196,7 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   CHECK(mem::block_payload_read(decoded[0])[0] == std::byte{0xA});
 
   CHECK(decoded[1].id == 7);
-  CHECK(decoded[1].meta.codec == "pfpl_raw");
+  CHECK(decoded[1].meta.codec == "native");
   const auto* hp = std::get_if<cf::PlanarParams>(&decoded[1].meta.params);
   REQUIRE(hp != nullptr);
   CHECK(hp->planes[0].error_bound == static_cast<double>(1e-6f));
@@ -404,49 +402,6 @@ TEST_CASE("wire rejects incompatible scalar layout and plane lengths in every bu
                   std::invalid_argument);
 }
 
-TEST_CASE("XOR and Pcodec native AoS envelopes retain backend identity and extents", "[wire][native]") {
-  auto xor_block = interleaved_block(41);
-  xor_block.meta.codec = cf::kCodecPFPLXor;
-  const auto xor_message = comm::encode_message(MessageType::kBlockSingle, {&xor_block});
-  const auto xor_decoded = comm::decode_message(xor_message.data(), xor_message.size());
-  REQUIRE(xor_decoded.size() == 1);
-  CHECK(xor_decoded.front().meta.codec == cf::kCodecPFPLXor);
-
-  cf::BlockMeta meta;
-  meta.codec = cf::kCodecPcodec;
-  meta.amplitude_count = 4096;
-  meta.payload_len = 120;
-  meta.params = cf::InterleavedParams{double(1e-6f)};
-  auto block = mem::make_block(42, meta, std::byte{0}, meta.payload_len);
-  auto* payload = mem::MemoryManager::instance().host_write(block.payload, meta.payload_len);
-  put_le(payload, 0x323350474f435042ULL, 8);
-  put_le(payload + 8, 32768, 8);
-  put_le(payload + 16, 131072, 8);
-  put_le(payload + 24, 1, 8);
-  put_le(payload + 32, 120, 8);
-  std::uint64_t bound_bits;
-  const double bound = double(1e-6f);
-  std::memcpy(&bound_bits, &bound, sizeof(bound_bits));
-  put_le(payload + 48, bound_bits, 8);
-  put_le(payload + 56, 512, 8);
-  put_le(payload + 64, 80, 8);
-  put_le(payload + 72, 32, 8);
-  const auto message = comm::encode_message(MessageType::kBlockSingle, {&block});
-  const auto decoded = comm::decode_message(message.data(), message.size());
-  REQUIRE(decoded.size() == 1);
-  CHECK(decoded.front().meta.codec == cf::kCodecPcodec);
-  constexpr std::size_t offset = 13 + 29;
-  for (const std::size_t position : {0u, 8u, 16u, 24u, 32u, 40u, 48u, 56u, 64u, 72u, 112u}) {
-    auto bad = message;
-    bad[offset + position] ^= std::byte{1};
-    CAPTURE(position);
-    CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
-  }
-  auto invalid = meta;
-  invalid.amplitude_count = 4097;
-  CHECK_THROWS_AS(cf::validate_block_meta(invalid), std::invalid_argument);
-}
-
 TEST_CASE("host ingress never treats a native version as high byte-count bits", "[wire][native]") {
   // A structurally complete directory needs less than1MiB even though its
   // advertised scalar extent exceedsUINT32. No4GiB allocation is involved.
@@ -454,7 +409,7 @@ TEST_CASE("host ingress never treats a native version as high byte-count bits", 
   const std::size_t chunks = (raw_bytes + 16383) / 16384;
   std::vector<std::byte> payload(16 + 3 * chunks);
   cf::BlockMeta meta;
-  meta.codec = cf::kCodecPFPLRaw;
+  meta.codec = cf::kCodecNative;
   meta.amplitude_count = static_cast<std::uint32_t>(raw_bytes / 8);
   meta.payload_len = static_cast<std::uint32_t>(payload.size());
   meta.params = cf::InterleavedParams{double(1e-6f)};

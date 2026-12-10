@@ -7,7 +7,7 @@
 // 分布式执行(需 COMPQSIM_BUILD_HIP=ON + COMPQSIM_WITH_MPI=ON 构建,经
 // mpirun 启动;单进程直跑 = singleton np=1):
 //   --qasm <file> --simulate [选项]
-//     --codec <name>              pfpl_raw|pfpl_xor|pcodec，默认pcodec
+//     --codec native             CompQSim 原生压缩，默认
 //     --fidelity-profile <p>       triangle-aos|triangle-soa|rss-aos|rss-soa
 //     --abs-budget <budget>       H=1-budget，默认.001；0使用精确回退
 //     --block-qubits <b>           持久分块位宽(0 = 默认 min(n,16))
@@ -51,14 +51,15 @@ void print_help() {
       "  compqsim_cli --qasm <file> --check-circuit\n"
       "  compqsim_cli --qasm <file> --dump-circuit\n"
       "  compqsim_cli --qasm <file> --simulate [--fidelity-profile <p>]\n"
-      "                 [--codec <name>] [--abs-budget <e>] [--block-qubits <b>]\n"
+      "                 [--codec native] [--abs-budget <e>] [--block-qubits <b>]\n"
       "                 [--group-qubits <g>] [--window-host-budget-mb <m>]\n"
       "  compqsim_cli --help | --version | --check-config\n"
       "\n"
       "Profiles: triangle-aos, triangle-soa, rss-aos, rss-soa.\n"
-      "Defaults: triangle-aos, ABS/H budget0.001; H=1-budget.\n"
-      "Codecs: pfpl_raw, pfpl_xor, pcodec (default pcodec).\n"
-      "Budget0 requests the existing exact-fallback boundary.\n"
+      "Defaults: triangle-aos, fidelity budget 0.001; H=1-budget.\n"
+      "Codec: native (default).\n"
+      "SoA profiles use the planar working layout. The direct-budget path uses AoS.\n"
+      "A budget of 0 requests exact storage.\n"
       "Retired control/epsilon/RMS/proposal/predictor selectors fail.\n"
       "\n"
       "Simulation runs the distributed execution engine (one rank per\n"
@@ -162,7 +163,7 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
     if (flag == "--codec") {
       if (codec_set) throw std::invalid_argument("repeated --codec");
       codec_set = true;
-      if (value != "pfpl_raw" && value != "pfpl_xor" && value != "pcodec")
+      if (value != "native")
         throw std::invalid_argument("unknown --codec: " + value);
       options.codec = value;
     } else if (flag == "--fidelity-profile") {

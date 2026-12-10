@@ -79,8 +79,10 @@ def classify(rc: int, stderr_text: str, runner_record: dict | None,
     return "runtime_error", reason or f"mpirun exit {rc}"
 
 ROOT = Path(__file__).resolve().parents[3]
-PROFILES = ("triangle-aos", "triangle-soa", "rss-aos", "rss-soa")
-CODEC = "pcodec"
+PROFILES = ("triangle-aos", "rss-aos")
+CODEC = "native"
+ARCHIVED_PROFILES = ("triangle-aos", "triangle-soa", "rss-aos", "rss-soa")
+ARCHIVED_CODECS = ("pfpl_raw", "pcodec")
 GOOD_STATUSES = {"success", "accuracy_failed"}
 
 
@@ -365,8 +367,9 @@ def summarize(args, jobs):
     for path in sorted((root / "records").glob("*.json")):
         rec = json.loads(path.read_text())
         codec = rec.get("codec", "pfpl_raw")  # The original protocol fixed Raw implicitly.
-        if (rec.get("schema") != "compqsim.corpus-point/2" or rec.get("config_id") not in PROFILES
-                or codec not in ("pfpl_raw", CODEC)):
+        profiles = PROFILES if codec == CODEC else ARCHIVED_PROFILES
+        if (rec.get("schema") != "compqsim.corpus-point/2" or rec.get("config_id") not in profiles
+                or (codec != CODEC and codec not in ARCHIVED_CODECS)):
             raise ValueError("different corpus schema/profile/codec requires its matching archived summarizer")
         codecs.add(codec)
         if len(codecs) != 1:
@@ -402,15 +405,18 @@ def summarize(args, jobs):
     groups = defaultdict(list)
     for job in jobs:
         groups[(job["family"], job["view"], job["parameter_status"])].append(job)
+    summary_codec = next(iter(codecs), CODEC)
+    profiles = PROFILES if summary_codec == CODEC else ARCHIVED_PROFILES
+    expected = len(jobs)*len(profiles)
     summaries = []
     for key, members in sorted(groups.items()):
         cases = {j["case"] for j in members}
-        for config in configurations():
-            rows = [lookup[(c, config["id"])] for c in cases if (c, config["id"]) in lookup]
+        for profile in profiles:
+            rows = [lookup[(c, profile)] for c in cases if (c, profile) in lookup]
             measured = [r for r in rows if "storage_fraction_mean" in r]
             eligible = [r for r in measured if r["quality_eligible"]]
             summary = {"family": key[0], "view": key[1], "parameter_status": key[2],
-                       "config_id": config["id"], "expected": len(members),
+                       "config_id": profile, "expected": len(members),
                        "recorded": len(rows), "measured": len(measured), "quality_eligible": len(eligible),
                        "missing": len(members)-len(rows),
                        "statuses": dict(Counter(r["status"] for r in rows)),
@@ -418,7 +424,7 @@ def summarize(args, jobs):
                        "eligible_only": aggregate(eligible, by_case)}
             summaries.append(summary)
     atomic_json(root / "summary.json", {"schema": "compqsim.corpus-summary/2",
-                "generated_utc": utc(), "codec": next(iter(codecs), CODEC), "expected_points": len(jobs)*len(PROFILES),
+                "generated_utc": utc(), "codec": summary_codec, "expected_points": expected,
                 "recorded_points": len(records), "statuses": dict(Counter(r["status"] for r in records)),
                 "groups": summaries})
     for name, rows in (("per-run.csv", sample_rows), ("per-circuit.csv", detail)):
@@ -427,7 +433,7 @@ def summarize(args, jobs):
             writer = csv.DictWriter(stream, columns)
             writer.writeheader()
             writer.writerows(rows)
-    print(json.dumps({"recorded": len(records), "expected": len(jobs)*len(PROFILES),
+    print(json.dumps({"recorded": len(records), "expected": expected,
                       "statuses": dict(Counter(r["status"] for r in records))}), flush=True)
 
 

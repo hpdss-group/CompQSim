@@ -57,6 +57,7 @@ class CorpusProtocolTests(unittest.TestCase):
             bench.summarize(argparse.Namespace(results=directory), [job])
             summary = json.loads((Path(directory)/'summary.json').read_text())
             self.assertEqual(summary['codec'], 'pfpl_raw')  # Legacy records remain readable.
+            self.assertEqual(summary['expected_points'], 4)
             group = next(g for g in summary['groups'] if g['config_id'] == 'triangle-aos')
             self.assertEqual(group['measured'], 0)
             self.assertEqual(group['all_measured'], {})
@@ -76,11 +77,13 @@ class CorpusProtocolTests(unittest.TestCase):
                                       abs_budget=.001, mpirun='/mpirun', mpirun_arg=[])
             os.environ.pop('COMPQSIM_S3_PIPELINE', None)
             saved = bench.freeze_manifest(args, {'dataset_id': 'test'}, [])
-            self.assertEqual(saved['identity']['codec'], 'pcodec')
+            self.assertEqual(saved['identity']['codec'], 'native')
             self.assertEqual(saved['identity']['s3_pipeline'], '1')
             command = bench.benchmark_command({'case':'a', 'absolute_qasm':'/qasm'},
-                                               {'id':'rss-soa'}, args, '/ref', '/out', '/meta')
-            self.assertEqual(command[command.index('--codec') + 1], 'pcodec')
+                                               {'id':'rss-aos'}, args, '/ref', '/out', '/meta')
+            self.assertEqual(command[command.index('--codec') + 1], 'native')
+            self.assertEqual(command[command.index('--fidelity-profile') + 1], 'rss-aos')
+            self.assertEqual(bench.configurations(), [{'id': 'triangle-aos'}, {'id': 'rss-aos'}])
             os.environ['COMPQSIM_S3_PIPELINE'] = '1'
             self.assertEqual(bench.freeze_manifest(args, {}, []), saved)
             os.environ['COMPQSIM_S3_PIPELINE'] = '0'

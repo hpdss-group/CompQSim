@@ -53,8 +53,8 @@ bell="$data/qasm/bell.qasm"
 expect_status "help exits 0" 0 "$cli" --help
 expect_in "help mentions --qasm" "--qasm" "$last_out"
 expect_in "help documents four profiles" "triangle-aos, triangle-soa, rss-aos, rss-soa" "$last_out"
-expect_in "help documents codecs and default" "Codecs: pfpl_raw, pfpl_xor, pcodec (default pcodec)" "$last_out"
-expect_in "help documents default budget" "Defaults: triangle-aos, ABS/H budget0.001" "$last_out"
+expect_in "help documents native codec" "Codec: native (default)" "$last_out"
+expect_in "help documents default budget" "Defaults: triangle-aos, fidelity budget 0.001" "$last_out"
 expect_status "no args prints help" 0 "$cli"
 expect_status "version exits 0" 0 "$cli" --version
 expect_status "help rejects extra args" 2 "$cli" --help extra
@@ -90,12 +90,12 @@ for flag in --mode --hipsz-layout --error-control --abs-error-bound --eb --epsil
   expect_status "retired $flag exits2" 2 "$cli" --qasm "$bell" --simulate "$flag" old
   expect_in "retired $flag diagnostic" "retired compression option" "$last_err"
 done
-for codec in raw zero pfpl hipsz unknown; do
+for codec in raw zero pfpl pfpl_raw pfpl_xor pcodec hipsz unknown; do
   expect_status "unsupported codec $codec" 2 "$cli" --qasm "$bell" --simulate --codec "$codec"
   expect_in "unsupported codec diagnostic" "unknown --codec" "$last_err"
 done
 expect_status "missing codec value" 2 "$cli" --qasm "$bell" --simulate --codec
-expect_status "duplicate codec" 2 "$cli" --qasm "$bell" --simulate --codec pfpl_raw --codec pfpl_xor
+expect_status "duplicate codec" 2 "$cli" --qasm "$bell" --simulate --codec native --codec native
 expect_status "unknown profile" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile unknown
 expect_status "missing profile value" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile
 expect_status "duplicate profile" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile triangle-aos --fidelity-profile rss-soa
@@ -106,16 +106,14 @@ done
 expect_status "reject negative block size" 2 "$cli" --qasm "$bell" --simulate --block-qubits -1
 
 # CLI smoke covers every selector; codec numerics belong to device integration tests.
-for choice in triangle-aos:pfpl_raw triangle-soa:pfpl_xor rss-aos:pcodec rss-soa:pfpl_raw; do
-  profile="${choice%:*}"
-  codec="${choice#*:}"
+for profile in triangle-aos triangle-soa rss-aos rss-soa; do
   if [[ "$mode" == "cpu-only" ]]; then
-    expect_status "valid $profile parsed without runtime" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --codec "$codec" --abs-budget .001
+    expect_status "valid $profile parsed without runtime" 2 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --codec native --abs-budget .001
     expect_in "valid $profile reaches runtime guard" "requires HIP and MPI support" "$last_err"
   else
-    expect_status "simulate $profile exits0" 0 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --codec "$codec" --abs-budget .001
+    expect_status "simulate $profile exits0" 0 "$cli" --qasm "$bell" --simulate --fidelity-profile "$profile" --codec native --abs-budget .001
     expect_fp32_norm "$profile prints norm"
-    expect_in "$profile selected" "profile=$profile" "$last_out"
+    expect_in "$profile selected" "profile=$profile codec=native" "$last_out"
     expect_in "$profile compression statistics" "compression:" "$last_out"
   fi
 done
@@ -125,7 +123,7 @@ if [[ "$mode" == "cpu-only" ]]; then
 else
   expect_status "default profile simulation" 0 env -u COMPQSIM_TIMING "$cli" --qasm "$bell" --simulate
   expect_in "default profile reported" "profile=triangle-aos" "$last_out"
-  expect_in "default codec reported" "codec=pcodec" "$last_out"
+  expect_in "default codec reported" "codec=native" "$last_out"
   if [[ "$last_out" != *timing_segments_ms:* ]]; then
     pass=$((pass + 1))
   else

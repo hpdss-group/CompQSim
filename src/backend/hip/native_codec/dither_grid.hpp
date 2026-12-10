@@ -1,7 +1,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cmath>
-namespace hippfpl::detail {
+namespace compqsim::backend::hip::native_codec::detail {
 // The component modes reserve no label in the active plane.
 inline constexpr unsigned dgrid_on = 0x80000000u;
 inline constexpr unsigned dgrid_mixed = 0x40000000u;

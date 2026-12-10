@@ -361,7 +361,7 @@ TEST_CASE("window budget activation preserves results across ranks (np>=2)",
       compqsim::test::fp32_tolerance(circuit.ops.size()));
 }
 
-#if COMPQSIM_TESTS_WITH_HIPPFPL
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
 TEST_CASE("compressed exchange preserves raw H and complete packets across ranks (np>=2)",
           "[dist][fidelity]") {
   const World w = world();
@@ -370,7 +370,7 @@ TEST_CASE("compressed exchange preserves raw H and complete packets across ranks
   const auto want = compqsim::test::reference_statevector(circuit);
   const auto indices = compqsim::test::all_indices(14);
   Options options;
-  options.codec = "pfpl_raw";  // b10 must exercise native compression, not Pcodec fallback.
+  options.codec = "native";  // Keep the smaller-block native compression regression.
   options.fidelity_strategy = compqsim::FidelityStrategy::kRss;
   options.fidelity_layout = compqsim::FidelityLayout::kPlanar;
   options.block_qubits = 10; options.group_qubits = 12;

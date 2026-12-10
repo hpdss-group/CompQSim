@@ -5,7 +5,7 @@
 // + 预算允许时的第二工作集与独立门流。
 // + 有界双缓冲 pinned staging(H2D/D2H 各 2 槽,事件保护复用)。
 // Raw 载荷保持 AoS 字节序;SoA 工作态仅在上传/持久化边界转换。
-// 有损块经 PlanarCodec 分平面编码、真解码验收,按块元数据分派。
+// 有损包按块元数据分派，通用压缩使用编码时的重建预览与质量统计。
 //
 // 设备预算 = 工作集 + 编码 IO 设备缓冲 + Codec 设备临时;
 // 私有分配先计入全局占用准入;同时核对实际空闲与保留余量。
@@ -114,10 +114,10 @@ class HipExecutionContext : public ExecutionContext {
         return value && std::strcmp(value, "1") == 0;
       };
       if (enabled("COMPQSIM_REAL_WIRE") || enabled("COMPQSIM_INDEX_TEMPLATE") ||
-          enabled("COMPQSIM_PFPL_BUDGET_STAGE_CONTROL") || budget_pfpl_stock()) {
-        if (options_.codec != compression::kCodecPFPLRaw || workspace_layout_ != WorkspaceLayout::kAoS ||
+          enabled("COMPQSIM_PFPL_BUDGET_STAGE_CONTROL") || budget_native_stock()) {
+        if (options_.codec != compression::kCodecNative || workspace_layout_ != WorkspaceLayout::kAoS ||
             layout_b_ != 16 || options_.fidelity_strategy != FidelityStrategy::kRss)
-          throw std::invalid_argument("compqsim: native structures require PFPLRaw RSS-AOS b16");
+          throw std::invalid_argument("compqsim: native structures require native RSS AoS b16");
         structure_capacity_ = std::min<std::size_t>(32,std::max<std::size_t>(1,batch_width_));
       }
       const auto structure_bytes = backend::hip::NativeStructureCodec::device_bytes(structure_capacity_);
@@ -366,14 +366,14 @@ class HipExecutionContext : public ExecutionContext {
       const auto* flag = std::getenv("COMPQSIM_PFPL_BUCKET_RELOAD");
       return flag && std::strcmp(flag, "1") == 0;
     }();
-    if (!enabled || !structure_codec_ || options_.codec != compression::kCodecPFPLRaw || layout_b_ != 16 ||
+    if (!enabled || !structure_codec_ || options_.codec != compression::kCodecNative || layout_b_ != 16 ||
         workspace_layout_ != WorkspaceLayout::kAoS || batch_width_ < 2 ||
         codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
 
-    constexpr std::size_t width = 2 * backend::hip::PlanarCodec::kPfplBatchBlocks;
+    constexpr std::size_t width = 2 * backend::hip::PlanarCodec::kNativeBatchBlocks;
     enum Kind : unsigned { scalar, pfpl, real, pattern, kinds };
     const auto classify = [&](const compression::BlockMeta& meta) -> Kind {
-      if (meta.codec == compression::kCodecPFPLRaw) return pfpl;
+      if (meta.codec == compression::kCodecNative) return pfpl;
       if (compression::is_real_projection_codec(meta.codec)) return real;
       if (meta.codec == compression::kCodecTemplate) return pattern;
       return scalar;
@@ -460,7 +460,7 @@ class HipExecutionContext : public ExecutionContext {
     structure_codec_->configure({direction,lo,hi},stage);
     shadow_stage_ = stage;
     shadow_window_=0;
-    pfpl_zero_guard_offer_ = {direction, lo, hi};
+    native_zero_guard_offer_ = {direction, lo, hi};
     unified_credit_ = 0.;
     unified_orbit_owner_=false;
     unified_orbit_owner_credit_=0.L;
@@ -471,7 +471,7 @@ class HipExecutionContext : public ExecutionContext {
                                   std::uint64_t slot_xor, std::uint64_t local_xor) override {
     const auto* enable = std::getenv("COMPQSIM_ORBIT_ALIAS");
     const bool active = enable && enable[0]=='1' && enable[1]=='\0' && layout_b_==16 &&
-                       workspace_layout_==WorkspaceLayout::kAoS && options_.codec==compression::kCodecPFPLRaw;
+                       workspace_layout_==WorkspaceLayout::kAoS && options_.codec==compression::kCodecNative;
     orbit_alias_trial_.configure(mask,active ? group_xor : 0,active ? unsigned(slot_xor) : 0,unsigned(local_xor));
   }
 
@@ -497,7 +497,7 @@ class HipExecutionContext : public ExecutionContext {
         collect_quality_ && !exact_trial_) {
       const auto direction=unified_charge_direction();
       orbit_alias_trial_.finish_group(group,blocks,trial_quality_, &unified_credit_,direction,
-          pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],
+          native_zero_guard_offer_[1],native_zero_guard_offer_[2],
           unified_affine_slope_,unified_guarded_group_credit_,unified_stage_gain_cap_);
     } else orbit_alias_trial_.finish_group(group,blocks,trial_quality_);
     if (shadow_debit_enabled() && collect_quality_ && !exact_trial_) {
@@ -673,7 +673,7 @@ class HipExecutionContext : public ExecutionContext {
       if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
       encoded=codecs_.codec()->encode_prepared(slot, settle_window ? &final_moments : nullptr);
     } else {
-      if (!exact_trial_ && budget_pfpl_stock()) {
+      if (!exact_trial_ && budget_native_stock()) {
         if (shadow_debit_enabled()) {
           compqsim_final_proof_clear_inputs();
           compqsim_final_proof_input(input.aos,shadow_block_);
@@ -687,7 +687,7 @@ class HipExecutionContext : public ExecutionContext {
     }
     if (prepared && !window.quote.sizes.empty() &&
         communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=window.quote.sizes[slot])
-      throw std::logic_error("compqsim: PFPL byte quote disagrees with committed packet");
+      throw std::logic_error("compqsim: native byte quote disagrees with committed packet");
     if (prepared) ++window.next;
     if (encoded.quality.moments.nonfinite != 0)
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
@@ -722,18 +722,18 @@ class HipExecutionContext : public ExecutionContext {
     return result;
   }
 
-  bool budget_pfpl_stock() const {
+  bool budget_native_stock() const {
     static const bool enabled = [] {
       const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_ONLY");
       return value && value[0] == '1' && value[1] == '\0';
     }();
     return enabled && layout_b_ == 16 && workspace_layout_ == WorkspaceLayout::kAoS &&
-           options_.codec == compression::kCodecPFPLRaw;
+           options_.codec == compression::kCodecNative;
   }
 
 
   backend::hip::PlanarWindowBudget planar_window_budget() const {
-    return {pfpl_zero_guard_offer_[0], pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2],
+    return {native_zero_guard_offer_[0], native_zero_guard_offer_[1], native_zero_guard_offer_[2],
             abs_rate_energy_, abs_rate_amplitudes_, unified_available_credit(),
             unified_affine_direction_, unified_affine_slope_, unified_stage_gain_cap_};
   }
@@ -840,7 +840,7 @@ class HipExecutionContext : public ExecutionContext {
   std::size_t prepare_window_codec(const BlockId* ids, void (*after_submit)(void*), void* user) {
     auto& window=encode_window_;
     window.quote={};
-    const auto budget_quote=budget_pfpl_stock() ? &quote_structure_budget_stock : nullptr;
+    const auto budget_quote=budget_native_stock() ? &quote_structure_budget_stock : nullptr;
     if (budget_quote) window.budget=planar_window_budget();
     if (budget_quote && structure_codec_) {
       structure_codec_->configure_real_residual(window.budget.stage_gain_cap,window.budget.credit);
@@ -887,18 +887,17 @@ class HipExecutionContext : public ExecutionContext {
     shadow_block_ = ids && remaining ? *ids : ~BlockId{0};
     const auto bank = banks_->current_bank();
     if (!collect_quality_ || exact_trial_ || layout_b_ != 16 ||
-        (!budget_pfpl_stock() && !(trial_bound_ > 0.0))) return;
+        (!budget_native_stock() && !(trial_bound_ > 0.0))) return;
     auto& window = encode_window_;
     if (window.pending()) {
       if (banks_->current_bank() != window.bank || first_rank != window.first_rank + window.next)
         throw std::logic_error("compqsim: batch ranks must be consumed in order");
       return;
     }
-    const bool pfpl_preview = workspace_layout_ == WorkspaceLayout::kAoS &&
-        options_.codec == compression::kCodecPFPLRaw &&
-        backend::hip::PlanarCodec::pfpl_encode_preview_enabled();
-    if (!remaining || (remaining < 2 && !pfpl_preview && !structure_codec_) ||
-        (!batch_width_ && options_.codec == compression::kCodecPcodec)) return;
+    const bool native_preview = workspace_layout_ == WorkspaceLayout::kAoS &&
+        options_.codec == compression::kCodecNative &&
+        backend::hip::PlanarCodec::native_encode_preview_enabled();
+    if (!remaining || (remaining < 2 && !native_preview && !structure_codec_)) return;
     [[maybe_unused]] const auto t0 = profile_now();
     [[maybe_unused]] const auto prior_host_submit = host_submit_ms_;
     ensure_device_window();
@@ -924,9 +923,9 @@ class HipExecutionContext : public ExecutionContext {
           compqsim_final_proof_input(window.inputs[offset].aos,ids[offset]);
       }
     }
-    if (pfpl_preview)
-      codecs_.codec()->configure_pfpl_zero_guard(
-          pfpl_zero_guard_offer_[0], pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2]);
+    if (native_preview)
+      codecs_.codec()->configure_native_zero_guard(
+          native_zero_guard_offer_[0], native_zero_guard_offer_[1], native_zero_guard_offer_[2]);
     const auto streams=prepare_window_codec(ids,after_submit,user);
     if (banks_->current_bank() != bank || banks_->gate_submission_active())
       throw std::logic_error("compqsim: gate callback did not restore the encoding workspace");
@@ -1100,13 +1099,10 @@ class HipExecutionContext : public ExecutionContext {
   std::size_t select_batch_width(const DeviceAdmission& admission) const {
     using backend::hip::PlanarCodec;
     if (layout_b_ != 16 || options_.fidelity_error_budget == 0.0) return 0;
-    const bool pcodec = options_.codec == compression::kCodecPcodec;
     const auto limit = std::min<std::uint64_t>(ws_amplitudes_ / block_amplitudes_,
-        pcodec ? PlanarCodec::kPcodecBatchBlocks : PlanarCodec::kPfplBatchBlocks);
-    // PFPL workers use scalar for singletons. Allocating two one-block slots
-    // would therefore reserve workspaces without batching AoS packets.
-    const auto minimum = pcodec ? 2u : 4u;
-    for (std::size_t width = limit; width >= minimum; width = pcodec ? width - 1 : width / 2) {
+                                              PlanarCodec::kNativeBatchBlocks);
+    // Two one-block slots would reserve workspaces without batching.
+    for (std::size_t width = limit; width >= 4; width /= 2) {
       const auto codec_bytes = PlanarCodec::estimate_device_bytes(
           block_amplitudes_, workspace_layout_, options_.codec, width);
       const auto host_bytes = PlanarCodec::estimate_host_bytes(
@@ -1335,7 +1331,7 @@ class HipExecutionContext : public ExecutionContext {
   bool collect_quality_ = false;
   bool exact_trial_ = false;
   double trial_bound_ = 0.0;
-  std::array<double, 3> pfpl_zero_guard_offer_{};
+  std::array<double, 3> native_zero_guard_offer_{};
   std::size_t expected_trial_blocks_ = 0;
   std::vector<compression::BlockQuality> trial_quality_;
 
@@ -1361,8 +1357,8 @@ class HipExecutionContext : public ExecutionContext {
                                    long double& lo,long double& hi) const override {
     direction=unified_affine_direction_;
     slope=unified_affine_slope_;
-    lo=pfpl_zero_guard_offer_[1];
-    hi=pfpl_zero_guard_offer_[2];
+    lo=native_zero_guard_offer_[1];
+    hi=native_zero_guard_offer_[2];
     return compression::unified_window::guarded_requested() &&
         std::isfinite(unified_credit_) && unified_credit_>=0.L && slope>direction && direction>=0.L;
   }
@@ -1372,11 +1368,11 @@ class HipExecutionContext : public ExecutionContext {
     unified_affine_slope_=slope;
     namespace uw = compression::unified_window;
     unified_stage_gain_cap_=uw::guarded_requested() && uw::stage_gain_requested()
-        ? uw::guarded_stage_gain_cap(direction,slope,pfpl_zero_guard_offer_[2]) : -1.L;
+        ? uw::guarded_stage_gain_cap(direction,slope,native_zero_guard_offer_[2]) : -1.L;
   }
 
   long double unified_charge_direction() const {
-    return unified_affine_slope_>0.L ? unified_affine_direction_ : pfpl_zero_guard_offer_[0];
+    return unified_affine_slope_>0.L ? unified_affine_direction_ : native_zero_guard_offer_[0];
   }
   std::uint64_t unified_batches_=0, unified_structure_rejected_=0;
 
@@ -1386,8 +1382,8 @@ class HipExecutionContext : public ExecutionContext {
     const auto direction=unified_charge_direction();
     if (uw::guarded_requested())
       return uw::guarded_proposal_accepts(moments,direction,unified_affine_slope_,
-          pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],unified_available_credit(),unified_stage_gain_cap_,update);
-    return uw::accepts(moments, direction, pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2],
+          native_zero_guard_offer_[1],native_zero_guard_offer_[2],unified_available_credit(),unified_stage_gain_cap_,update);
+    return uw::accepts(moments, direction, native_zero_guard_offer_[1], native_zero_guard_offer_[2],
                        uw::allowance(direction, moments.n, unified_available_credit()),
                        unified_affine_slope_);
   }

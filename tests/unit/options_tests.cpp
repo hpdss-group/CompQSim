@@ -15,7 +15,7 @@ using compqsim::Options;
 TEST_CASE("options defaults are valid", "[options]") {
   Options options;
   CHECK(options.device_id == -1);
-  CHECK(options.codec == "pcodec");
+  CHECK(options.codec == "native");
   CHECK(options.fidelity_strategy == compqsim::FidelityStrategy::kTriangle);
   CHECK(options.fidelity_layout == compqsim::FidelityLayout::kInterleaved);
   CHECK(options.fidelity_error_budget == .001);
@@ -80,7 +80,7 @@ TEST_CASE("options validates block and group widths", "[options]") {
 }
 
 TEST_CASE("options rejects retired codecs and keeps internal Raw", "[options]") {
-  for (const auto* codec : {"hipsz", "pfpl", "cuda"}) {
+  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec", "cuda", "zero"}) {
     Options options;
     options.codec = codec;
     CHECK_THROWS_AS(options.validate(), std::invalid_argument);
@@ -104,13 +104,10 @@ TEST_CASE("options validates memory budgets", "[options]") {
 TEST_CASE("options has exactly four strategy and layout combinations", "[options][fidelity]") {
   for (const auto strategy : {compqsim::FidelityStrategy::kTriangle, compqsim::FidelityStrategy::kRss}) {
     for (const auto layout : {compqsim::FidelityLayout::kInterleaved, compqsim::FidelityLayout::kPlanar}) {
-      for (const auto* codec : {"pfpl_raw", "pfpl_xor", "pcodec"}) {
-        Options options;
-        options.codec = codec;
-        options.fidelity_strategy = strategy;
-        options.fidelity_layout = layout;
-        CHECK_NOTHROW(options.validate());
-      }
+      Options options;
+      options.fidelity_strategy = strategy;
+      options.fidelity_layout = layout;
+      CHECK_NOTHROW(options.validate());
     }
   }
   Options strategy;

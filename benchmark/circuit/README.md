@@ -2,23 +2,22 @@
 
 ## 当前版
 
-`compqsim_circuit_bench` 默认使用 `triangle-aos` 和 `pcodec`。可选策略、布局和压缩器见[压缩配置](../../docs/fidelity-profiles.md)。`--abs-budget` 默认 `0.001`，独立 H 验收使用 `H >= 1 - budget`。
+`compqsim_circuit_bench` 默认使用 `triangle-aos` 和 CompQSim 原生压缩器（`native`）。可选策略和布局见[压缩配置](../../docs/fidelity-profiles.md)。`--abs-budget` 默认 `0.001`，独立 H 验收使用 `H >= 1 - budget`。
 
-`corpus_bench.py` 运行 20q 四类电路、四种配置的 Pcodec 队列，只汇总末态。续跑会核对压缩器和 `COMPQSIM_S3_PIPELINE`（未设置按 `1`）。变更设置须使用新结果目录。旧 Raw 结果可单独汇总。
+`corpus_bench.py` 在 20q 四类电路上运行原生 `triangle-aos` 和 `rss-aos`，只汇总末态。续跑会核对压缩器和 `COMPQSIM_S3_PIPELINE`（未设置按 `1`）。变更设置须使用新结果目录。历史 PFPLRaw 和 Pcodec 结果可各自汇总，保留原来的四种配置。
 
 ## 单实例
 
-按[开发指南](../../docs/development.md#构建)检出固定的 hipPFPL，并设置 `COMPQSIM_HIPPFPL_SOURCE_DIR`。从仓库根目录运行。
+按[开发指南](../../docs/development.md#构建)加载 DTK 和 MPI 环境。从仓库根目录运行。
 
     source /opt/dtk-26.04/env.sh
     cmake --preset hip-release -DCOMPQSIM_BUILD_BENCHMARKS=ON \
       -DCMAKE_HIP_COMPILER=/opt/dtk-26.04/llvm/bin/clang++ \
-      -DCMAKE_HIP_ARCHITECTURES=gfx936 -DCOMPQSIM_WITH_MPI=ON \
-      -DCOMPQSIM_HIPPFPL_SOURCE_DIR="$COMPQSIM_HIPPFPL_SOURCE_DIR"
+      -DCMAKE_HIP_ARCHITECTURES=gfx936 -DCOMPQSIM_WITH_MPI=ON
     cmake --build --preset hip-release --target compqsim_circuit_bench compqsim_reference_export -j8
     mpirun -np 1 build/hip-release/compqsim_circuit_bench \
       --qasm circuit.qasm --meta circuit.meta \
-      --codec pcodec --fidelity-profile rss-soa --abs-budget .001 \
+      --codec native --fidelity-profile rss-aos --abs-budget .001 \
       --verify ref-h --state-file reference.f64 --state-format binary-fp64 \
       --warmup 1 --repeats 2 --out results.jsonl
 

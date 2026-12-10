@@ -23,7 +23,7 @@ using namespace compqsim;
 Options soa_options() {
   Options options;
   options.device_id = 0;
-  options.codec = compression::kCodecPFPLRaw;
+  options.codec = compression::kCodecNative;
   options.block_qubits = 8;
   options.group_qubits = 10;
   options.fidelity_layout = FidelityLayout::kPlanar;

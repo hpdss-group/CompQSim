@@ -80,7 +80,7 @@ CompressedState mixed_state(const StateLayout& layout,
       // Power-of-two ABS and dyadic source give an independently known exact
       // native reconstruction, while retaining a real PFPLraw packet.
       const auto encoded = encoder->encode_block(0, layout.block_qubits);
-      REQUIRE(encoded.meta.codec == "pfpl_raw");
+      REQUIRE(encoded.meta.codec == "native");
       REQUIRE(encoded.meta.layout == (options.fidelity_layout == FidelityLayout::kInterleaved
           ? compression::PayloadLayout::kAoS : compression::PayloadLayout::kPlanar));
       compression::CompressedBlock block;
@@ -104,7 +104,7 @@ SimulationResult retained_result(const StateLayout& layout,
   const auto session = execution_session_info();
   Options options;
   options.device_id = session.local_rank;
-  options.codec = native ? "pfpl_raw" : "raw";
+  options.codec = native ? "native" : "raw";
   auto state = mixed_state(layout, values, options);
   state.set_reconstruction_gain(gain);
   return make_simulation_result(std::move(state), StageDistribution::initial(layout, session.size),
@@ -280,7 +280,7 @@ TEST_CASE("stage norm gain reaches every decoded codec before gates and survives
   REQUIRE(execution_session_info().size == 1);
   Options options;
   options.device_id = 0;
-  options.codec = "pfpl_raw";
+  options.codec = "native";
   const auto layout_kind = GENERATE(FidelityLayout::kInterleaved, FidelityLayout::kPlanar);
   options.fidelity_layout = layout_kind;
   options.block_qubits = 11;

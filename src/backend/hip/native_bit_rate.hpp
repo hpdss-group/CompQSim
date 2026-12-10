@@ -2,7 +2,13 @@
 
 // Count normal BIT/RZE bytes from the QABS labels, without emitting a packet.
 // The four bitmap sizes and order match qaoa_rze_delta.hpp.
-namespace native_bit_rate {
+#include "backend/hip/native_codec/raw_primitives.hpp"
+
+namespace compqsim::backend::hip::native_bit_rate {
+using native_codec::detail::byte;
+using native_codec::detail::CS;
+using native_codec::detail::TPB;
+using native_codec::detail::d_QABS_4;
 struct Chunk { unsigned bytes, live; };
 
 template<unsigned Width>

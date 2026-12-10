@@ -43,7 +43,7 @@ CompressedBlock::~CompressedBlock() { reset(); }
 
 bool is_lossy_codec(const std::string& codec) noexcept {
   if (codec == kCodecTemplate || is_real_projection_codec(codec)) return true;
-  return codec == kCodecPFPLRaw || codec == kCodecPFPLXor || codec == kCodecPcodec;
+  return codec == kCodecNative;
 }
 
 void validate_block_meta(const BlockMeta& meta) {
@@ -93,15 +93,12 @@ void validate_block_meta(const BlockMeta& meta) {
   }
   if (is_lossy_codec(meta.codec) && meta.layout == PayloadLayout::kAoS) {
     const auto* p = std::get_if<InterleavedParams>(&meta.params);
-    const bool pcodec = meta.codec == kCodecPcodec;
-    const auto header_bytes = pcodec ? 64 + 16 * ((raw + 524287) / 524288) + 8
-                                    : 16 + 2 * ((raw + 16383) / 16384);
+    const auto header_bytes = 16 + 2 * ((raw + 16383) / 16384);
     if (!p || !(p->error_bound > 0.0) || !std::isfinite(p->error_bound) ||
         double(float(p->error_bound)) != p->error_bound ||
         meta.payload_len < header_bytes ||
-        std::uint64_t(meta.payload_len) + kInterleavedParamsBytes >= raw ||
-        (pcodec && raw % 16384))
-      throw_invalid("invalid interleaved PFPL block metadata");
+        std::uint64_t(meta.payload_len) + kInterleavedParamsBytes >= raw)
+      throw_invalid("invalid native interleaved block metadata");
     return;
   }
   const auto* p = std::get_if<PlanarParams>(&meta.params);
@@ -118,7 +115,7 @@ void validate_block_meta(const BlockMeta& meta) {
           throw_invalid("invalid Raw plane");
         break;
       case PlaneKind::kNative:
-        if ((meta.codec == kCodecPcodec && (raw / 2) % 16384) || !plane.payload_len || !(plane.error_bound > 0) || !std::isfinite(plane.error_bound) ||
+        if (!plane.payload_len || !(plane.error_bound > 0) || !std::isfinite(plane.error_bound) ||
             double(float(plane.error_bound)) != plane.error_bound)
           throw_invalid("invalid native plane");
         break;
@@ -155,18 +152,11 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
     return;
   }
   if (!is_lossy_codec(meta.codec) || meta.layout != PayloadLayout::kAoS) return;
-  const auto eb = std::get<InterleavedParams>(meta.params).error_bound;
-  const bool pcodec = meta.codec == kCodecPcodec;
-  std::uint64_t bound_bits = 0;
-  if (pcodec) std::memcpy(&bound_bits, &eb, sizeof(eb));
-  else {
-    const float bound = float(eb);
-    std::uint32_t fp32_bits;
-    std::memcpy(&fp32_bits, &bound, sizeof(bound));
-    bound_bits = fp32_bits;
-  }
+  const float bound = float(std::get<InterleavedParams>(meta.params).error_bound);
+  std::uint32_t bound_bits;
+  std::memcpy(&bound_bits, &bound, sizeof(bound));
   if (!native_packet_valid(reinterpret_cast<const unsigned char*>(payload), length,
-                           std::size_t(meta.amplitude_count) * 2 * sizeof(float), pcodec, bound_bits))
+                           std::size_t(meta.amplitude_count) * 2 * sizeof(float), bound_bits))
     throw_invalid("invalid native interleaved header or extent");
 }
 

@@ -1,6 +1,6 @@
 #include "backend/hip/native_structure_codec.hpp"
 #include "backend/hip/planar_bound.hpp"
-#include "backend/hip/native_real_pfpl.hpp"
+#include "backend/hip/native_real_codec.hpp"
 #include "backend/hip/native_bit_rate.hpp"
 #include "backend/hip/native_template_hip.hpp"
 #include "compression/fidelity_policy.hpp"
@@ -23,8 +23,12 @@
 
 namespace compqsim::backend::hip {
 namespace {
-namespace real_pfpl = native_real_pfpl;
-namespace pinned = pfpl_relax_native;
+namespace real = native_real_codec;
+namespace pinned = native_codec::bit_packets;
+using native_codec::detail::byte;
+using native_codec::detail::CS;
+using native_codec::detail::TPB;
+using native_codec::detail::d_QABS_4;
 
 bool enabled(const char* key) {
   const auto* value=std::getenv(key);
@@ -32,7 +36,7 @@ bool enabled(const char* key) {
 }
 
 constexpr unsigned kIn = compression::real_wire::amplitudes;
-using Reload = real_pfpl::RealDecodeItem;
+using Reload = real::RealDecodeItem;
 
 struct Moment { double q, mr, mi, e; };
 struct Initial { double n; Moment m; std::uint64_t active; unsigned imaginary_bits; };
@@ -86,7 +90,7 @@ compression::BlockQuality quality(Initial input) {
 }
 
 // The common coefficient one gives an additive bound for projected windows.
-// Stock PFPL windows still participate in the outer measured stage gate.
+// General codec windows still participate in the outer measured stage gate.
 double distortion(Initial m) { return m.m.q>0. ? m.m.e/m.m.q : INFINITY; }
 bool accepts(Initial m,NativeStructureCodec::Offer offer) {
   return distortion(m)<=offer.direction && m.m.q>=offer.norm_lo*m.n && m.m.q<=offer.norm_hi*m.n;
@@ -153,13 +157,13 @@ unsigned quoted_nested(const native_bit_rate::Chunk* chunks,unsigned count) {
 struct NativeStructureCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
   Impl(std::size_t count,hipStream_t queue) : count(count), queue(queue),
-    reps(count*kIn/2u), labels(count*real_pfpl::kBlockScalars),
-    reduced(count), pilot(count*real_codec::kPilotValuesPerBlock), chunks(count*real_pfpl::kChunksPerBlock),
-    sizes(count), scratch(count*real_pfpl::kBlockBytes), nested(count*real_pfpl::kStride),
+    reps(count*kIn/2u), labels(count*real::kBlockScalars),
+    reduced(count), pilot(count*real_codec::kPilotValuesPerBlock), chunks(count*real::kChunksPerBlock),
+    sizes(count), scratch(count*real::kBlockBytes), nested(count*real::kStride),
     reload(count), decode_items(count), bits(count), failures(1),
     quotes(real_enabled ? count*pinned::kChunksPerBlock : 0),
     real_dither_rice_masks(enabled("COMPQSIM_PROOF_REAL_DITHER_RECODE") ? count : 0),
-    real_rice_plans(enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE") ? count*real_pfpl::kChunksPerBlock : 0),
+    real_rice_plans(enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE") ? count*real::kChunksPerBlock : 0),
     host_totals(count), host_pilot(count*real_codec::kPilotValuesPerBlock), host_sizes(count), host_reload(count),
     host_quotes(real_enabled ? count*pinned::kChunksPerBlock : 0),
     expected(count), results(count) {}
@@ -190,18 +194,18 @@ struct NativeStructureCodec::Impl {
   pinned::Device<unsigned> labels;
   pinned::Device<Initial> reduced;
   pinned::Device<double> pilot;
-  pinned::Device<real_pfpl::Chunk> chunks;
-  pinned::Device<real_pfpl::Block> sizes;
+  pinned::Device<real::Chunk> chunks;
+  pinned::Device<real::Block> sizes;
   pinned::Device<byte> scratch,nested;
   pinned::Device<Reload> reload;
-  pinned::Device<real_pfpl::DecodeItem> decode_items;
+  pinned::Device<real::DecodeItem> decode_items;
   pinned::Device<unsigned> bits,failures;
   pinned::Device<native_bit_rate::Chunk> quotes;
   pinned::Device<unsigned> real_dither_rice_masks;
-  pinned::Device<real_pfpl::RealRicePlanCache> real_rice_plans;
+  pinned::Device<real::RealRicePlanCache> real_rice_plans;
   std::vector<Initial> host_totals;
   std::vector<double> host_pilot;
-  std::vector<real_pfpl::Block> host_sizes;
+  std::vector<real::Block> host_sizes;
   std::vector<Reload> host_reload;
   std::vector<native_bit_rate::Chunk> host_quotes;
   std::vector<unsigned> expected;
@@ -224,12 +228,12 @@ std::uint64_t NativeStructureCodec::device_bytes(std::size_t count) {
       ? count*(sizeof(real_codec::RealPreviewRecord)+
           real_codec::preview_split_parts*sizeof(real_codec::RealPreviewPartial)) : 0u;
   const auto real_rice_cache_bytes=enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE")
-      ? count*real_pfpl::kChunksPerBlock*sizeof(real_pfpl::RealRicePlanCache) : 0u;
+      ? count*real::kChunksPerBlock*sizeof(real::RealRicePlanCache) : 0u;
   return real_preview_bytes + real_rice_cache_bytes +
       (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::device_bytes(count) : 0u) +
-      count*(2*real_pfpl::kBlockBytes+sizeof(Initial)+
-                 real_codec::kPilotValuesPerBlock*sizeof(double)+real_pfpl::kChunksPerBlock*sizeof(real_pfpl::Chunk)+sizeof(real_pfpl::Block)+
-                 real_pfpl::kBlockBytes+real_pfpl::kStride+sizeof(Reload)+sizeof(real_pfpl::DecodeItem)+sizeof(unsigned)+
+      count*(2*real::kBlockBytes+sizeof(Initial)+
+                 real_codec::kPilotValuesPerBlock*sizeof(double)+real::kChunksPerBlock*sizeof(real::Chunk)+sizeof(real::Block)+
+                 real::kBlockBytes+real::kStride+sizeof(Reload)+sizeof(real::DecodeItem)+sizeof(unsigned)+
                  (enabled("COMPQSIM_REAL_WIRE") ?
                   pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) : 0u))+
       sizeof(unsigned);
@@ -240,7 +244,7 @@ std::uint64_t NativeStructureCodec::host_bytes(std::size_t count) {
       ? sizeof(real_codec::RealPreviewReadback)+count*sizeof(real_codec::RealPreviewRecord) : 0u;
   return real_preview_bytes +
       (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::host_bytes(count) : 0u) +
-      sizeof(Impl)+count*(sizeof(Initial)+real_codec::kPilotValuesPerBlock*sizeof(double)+sizeof(real_pfpl::Block)+
+      sizeof(Impl)+count*(sizeof(Initial)+real_codec::kPilotValuesPerBlock*sizeof(double)+sizeof(real::Block)+
                             sizeof(Reload)+sizeof(PlanarEncodeResult)+sizeof(unsigned)+
                             (enabled("COMPQSIM_REAL_WIRE") ? pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) : 0u));
 }

@@ -410,12 +410,12 @@ compqsim::Options make_options(const Args& args) {
 
 void print_usage() {
   std::fprintf(stderr,
-      "compqsim_circuit_bench - four-profile native-codec circuit benchmark\n\n"
+      "compqsim_circuit_bench - native-codec circuit benchmark\n\n"
       "Usage: compqsim_circuit_bench --qasm <file> [options]\n\n"
       "  --fidelity-profile <p> triangle-aos|triangle-soa|rss-aos|rss-soa\n"
-      "                         default triangle-aos\n"
-      "  --codec <name>        pfpl_raw|pfpl_xor|pcodec (default pcodec)\n"
-      "  --abs-budget <e>       shared ABS/H budget, 0<=e<1; H=1-e (default .001)\n"
+      "                         default triangle-aos; direct-budget path uses AoS\n"
+      "  --codec native         CompQSim native compression (default)\n"
+      "  --abs-budget <e>       fidelity budget, 0<=e<1; H=1-e (default .001)\n"
       "  --meta <file>          frozen circuit metadata\n"
       "  --block-qubits <b>     persistent block width (0 = production default)\n"
       "  --group-qubits <g>     working-set width cap (0 = production default)\n"
@@ -469,7 +469,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
     else if (flag == "--codec") {
       if (explicit_codec) return fail("repeated --codec");
       explicit_codec = true;
-      if (value != "pfpl_raw" && value != "pfpl_xor" && value != "pcodec")
+      if (value != "native")
         return fail("unknown --codec '" + value + "'");
       args.codec = value;
     } else if (flag == "--fidelity-profile") {

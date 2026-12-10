@@ -2,12 +2,17 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include "pfpl_relax_native.hpp"
-#include "pfpl/batch_backend.hpp"
-#include <hippfpl/dither_grid.hpp>
+#include "backend/hip/native_codec/bit_packets.hpp"
+#include "backend/hip/native_codec/batch_backend.hpp"
+#include "backend/hip/native_codec/dither_grid.hpp"
 
-namespace native_real_pfpl {
-namespace pinned = pfpl_relax_native;
+namespace compqsim::backend::hip::native_real_codec {
+namespace pinned = native_codec::bit_packets;
+using native_codec::detail::byte;
+using native_codec::detail::CS;
+using native_codec::detail::TPB;
+using native_codec::detail::d_iBIT_4;
+using native_codec::detail::d_iRZE_1;
 
 using pinned::Block;
 using pinned::Chunk;
@@ -79,26 +84,26 @@ __global__ void compact(const float* original, const byte* scratch, const Chunk*
 }
 
 // Real packets use the plain Rice layout and reject predictor metadata.
-using hippfpl::detail::batch_escape;
-using hippfpl::detail::batch_extent_mask;
-using hippfpl::detail::batch_rice_bit;
-using hippfpl::detail::batch_rice_group;
-using hippfpl::detail::batch_rice_groups;
-using hippfpl::detail::batch_rice_directory;
-using hippfpl::detail::batch_rice_min;
-using hippfpl::detail::batch_rice_tag;
-using hippfpl::detail::RiceGroup;
-using hippfpl::detail::rice_emit_chunk;
-using hippfpl::detail::rice_group;
-using hippfpl::detail::rice_group_valid;
-using hippfpl::detail::rice_layout;
-using hippfpl::detail::rice_quote_labels;
-using hippfpl::detail::rice_remainder;
-using hippfpl::detail::rice_u16;
-using hippfpl::detail::rice_u32;
-using hippfpl::detail::rice_wave_prefix;
-using hippfpl::detail::rice_wave_sum;
-static_assert(CS == hippfpl::detail::batch_chunk_bytes);
+using native_codec::detail::batch_escape;
+using native_codec::detail::batch_extent_mask;
+using native_codec::detail::batch_rice_bit;
+using native_codec::detail::batch_rice_group;
+using native_codec::detail::batch_rice_groups;
+using native_codec::detail::batch_rice_directory;
+using native_codec::detail::batch_rice_min;
+using native_codec::detail::batch_rice_tag;
+using native_codec::detail::RiceGroup;
+using native_codec::detail::rice_emit_chunk;
+using native_codec::detail::rice_group;
+using native_codec::detail::rice_group_valid;
+using native_codec::detail::rice_layout;
+using native_codec::detail::rice_quote_labels;
+using native_codec::detail::rice_remainder;
+using native_codec::detail::rice_u16;
+using native_codec::detail::rice_u32;
+using native_codec::detail::rice_wave_prefix;
+using native_codec::detail::rice_wave_sum;
+static_assert(CS == native_codec::detail::batch_chunk_bytes);
 
 struct RicePlan {
   unsigned k, escapes, unary, wire_offset, scratch_offset;
@@ -169,7 +174,7 @@ __device__ __forceinline__ void store_real_decode(float* output,float2* aos,unsi
 // (r+.5)/p = base*(1+2^-31+2^-62+...), base=(r+.5)*2^-31.
 // The dropped terms are far smaller than the rational's minimum distance to
 // any binary64 midpoint. Keep the subtraction of .5 after the rounded FMA.
-__device__ inline double fast_real_dither_offset(hippfpl::detail::DGrid grid,unsigned local) {
+__device__ inline double fast_real_dither_offset(native_codec::detail::DGrid grid,unsigned local) {
   constexpr unsigned p=0x7fffffffu;
   const auto word=static_cast<unsigned long long>(grid.a)*local+grid.b;
   const unsigned sum=unsigned((word&p)+(word>>31));
@@ -180,7 +185,7 @@ __device__ inline double fast_real_dither_offset(hippfpl::detail::DGrid grid,uns
 }
 
 __device__ inline float fast_real_dither_value(unsigned word,float step,
-                                               hippfpl::detail::DGrid grid,unsigned local) {
+                                               native_codec::detail::DGrid grid,unsigned local) {
   if (word>=0x800000u) return __uint_as_float(word);
   if (grid.mixed && !word) return 0.f;
   const unsigned z=word-unsigned(grid.mixed);
@@ -190,7 +195,7 @@ __device__ inline float fast_real_dither_value(unsigned word,float step,
 
 template<bool DirectReal>
 __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
-    hippfpl::detail::DGrid grid,unsigned first,float* output,unsigned short* positions,
+    native_codec::detail::DGrid grid,unsigned first,float* output,unsigned short* positions,
     unsigned* failures,bool fast_reload,float2* aos,float gain,bool scaled,bool fast_math) {
   const unsigned group_index=threadIdx.x/64u,lane=threadIdx.x%64u;
   RiceGroup group{};
@@ -256,7 +261,7 @@ __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
   for (unsigned i=0;i<8u;++i) {
     const unsigned item=group_index*batch_rice_group+group_first+i;
     const float q=fast_math ? fast_real_dither_value(labels[i],step,grid,first+item)
-                            : hippfpl::detail::dgrid_value(labels[i],step,grid,first+item);
+                            : native_codec::detail::dgrid_value(labels[i],step,grid,first+item);
     store_real_decode<DirectReal>(output,aos,item,q,gain,scaled);
   }
 }
@@ -309,7 +314,7 @@ inline void pack_labels(const float* input, const std::uint32_t* symbols, unsign
   pinned::validate_bound(bound);
   if (!input || !symbols || !blocks || blocks > UINT_MAX / kChunksPerBlock ||
       !scratch || !chunks || !results || !packets)
-    throw std::invalid_argument("Real PFPL needs complete blocks and scratch");
+    throw std::invalid_argument("Real codec needs complete blocks and scratch");
   const auto count = blocks * kChunksPerBlock;
   if (rice_masks && plans)
     hipLaunchKernelGGL(pack_cached_real_rice_chunks,dim3(count),dim3(TPB),0,stream,
@@ -318,9 +323,9 @@ inline void pack_labels(const float* input, const std::uint32_t* symbols, unsign
     hipLaunchKernelGGL(pack_rice_chunks,dim3(count),dim3(TPB),0,stream,input,symbols,scratch,chunks,rice_masks);
   else
     hipLaunchKernelGGL(pinned::pack_chunks,dim3(count),dim3(TPB),0,stream,input,symbols,scratch,chunks);
-  hipLaunchKernelGGL(native_real_pfpl::make_headers, dim3(blocks), dim3(1), 0, stream,
+  hipLaunchKernelGGL(native_real_codec::make_headers, dim3(blocks), dim3(1), 0, stream,
                      chunks, results, packets, bound);
-  hipLaunchKernelGGL(native_real_pfpl::compact, dim3(count), dim3(256), 0, stream,
+  hipLaunchKernelGGL(native_real_codec::compact, dim3(count), dim3(256), 0, stream,
                      input, scratch, chunks, results, packets);
   pinned::check(hipGetLastError());
 }
@@ -364,7 +369,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
   const auto* packet = item.payload;
   const auto block = item.block;
   unsigned start = 0, size = 0;
-  hippfpl::detail::DGrid grid{};
+  native_codec::detail::DGrid grid{};
   bool tagged=false,rice=false,has_rice=false;
   bool valid = DirectReal ? aos!=nullptr : item.output!=nullptr;
   if (block.kind == native_block) {
@@ -372,10 +377,10 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
         item.bound >= FLT_MIN && item.bound <= FLT_MAX / 2.f;
     if (valid) {
       const auto marker=read_word(packet,4);
-      grid=hippfpl::detail::dgrid_read(packet);
+      grid=native_codec::detail::dgrid_read(packet);
       if (grid.on) {
-        valid=(marker|hippfpl::detail::dgrid_mixed)==
-            (kBlockBytes | hippfpl::detail::dgrid_on | hippfpl::detail::dgrid_mixed) &&
+        valid=(marker|native_codec::detail::dgrid_mixed)==
+            (kBlockBytes | native_codec::detail::dgrid_on | native_codec::detail::dgrid_mixed) &&
             grid.a<2147483647u && grid.b<2147483647u &&
             read_word(packet+8u,4)==__float_as_uint(item.bound);
         tagged=(read_word(packet+12u,4)>>31u)!=0u;
@@ -456,7 +461,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
     float q=0.f;
     if (coded) q=grid.on
         ? (fast_math ? fast_real_dither_value(symbols[i],2.f*item.bound,grid,local*kChunkScalars+i)
-                     : hippfpl::detail::dgrid_value(symbols[i],2.f*item.bound,grid,local*kChunkScalars+i))
+                     : native_codec::detail::dgrid_value(symbols[i],2.f*item.bound,grid,local*kChunkScalars+i))
         : pinned::decode_label(symbols[i],item.bound);
     else if (size) q=__uint_as_float(
         static_cast<unsigned>(read_word(packet+start+sizeof(float)*i,sizeof(float))));
@@ -490,8 +495,8 @@ inline bool fast_real_math_enabled() {
 inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned* failures,hipStream_t stream) {
   if (!count) return;
   if (!items || !failures || count>UINT_MAX/kChunksPerBlock)
-    throw std::invalid_argument("Real PFPL needs device decode items and a failure counter");
-  hipLaunchKernelGGL((native_real_pfpl::decode_chunks<true>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
+    throw std::invalid_argument("Real codec needs device decode items and a failure counter");
+  hipLaunchKernelGGL((native_real_codec::decode_chunks<true>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
                      nullptr,failures,fast_real_reload_enabled(),items,fast_real_math_enabled());
   pinned::check(hipGetLastError());
 }
@@ -499,10 +504,10 @@ inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned*
 inline void decode(const DecodeItem* items,unsigned count,unsigned* failures,hipStream_t stream) {
   if (!count) return;
   if (!items || !failures || count>UINT_MAX/kChunksPerBlock)
-    throw std::invalid_argument("Real PFPL needs device decode items and a failure counter");
-  hipLaunchKernelGGL((native_real_pfpl::decode_chunks<false>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
+    throw std::invalid_argument("Real codec needs device decode items and a failure counter");
+  hipLaunchKernelGGL((native_real_codec::decode_chunks<false>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
                      items,failures,fast_real_reload_enabled(),nullptr,fast_real_math_enabled());
   pinned::check(hipGetLastError());
 }
 
-}  // namespace native_real_pfpl
+}  // namespace compqsim::backend::hip::native_real_codec

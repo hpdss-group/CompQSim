@@ -1,8 +1,12 @@
 #pragma once
-#include <hip/hip_runtime_api.h>
+#include <hip/hip_runtime.h>
 #include <cstddef>
+#include <stdexcept>
 
-namespace hippfpl::detail {
+namespace compqsim::backend::hip::native_codec::detail {
+inline void checked(hipError_t status) {
+  if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
+}
 
 inline constexpr int batch_chunk_bytes = 16384;
 inline constexpr std::size_t batch_max_values = 131072;
@@ -284,13 +288,13 @@ inline __device__ float batch_packet_bound(const BatchPacketBounds& bounds, std:
   return bounds.values[packet];
 }
 
-void encode_batch_chunks(bool use_xor, const float* input, unsigned char* scratch,
+void encode_batch_chunks(const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, float eb, hipStream_t stream, float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr);
-void decode_batch_chunks(bool use_xor, const unsigned char* packets, float* output,
+void decode_batch_chunks(const unsigned char* packets, float* output,
                          const int* offsets, const int* statuses, int bytes,
                          int chunks, std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, hipStream_t stream);
 
-}  // namespace hippfpl::detail
+}  // namespace compqsim::backend::hip::native_codec::detail

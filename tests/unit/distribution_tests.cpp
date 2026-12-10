@@ -77,9 +77,17 @@ TEST_CASE("stage distribution: holder = executor(group), window-independent",
   const StageDistribution shifted(layout, inner, R, ExecutorPolicy::kRoundRobinShifted);
   const WindowScheduler scheduler(R, ExecutorPolicy::kRoundRobinShifted);
   const WindowSchedule window = scheduler.schedule(0, it.group_count());
+  std::vector<std::uint64_t> shifted_blocks(R);
   for (std::uint64_t g = 0; g < it.group_count(); ++g) {
-    CHECK(shifted.holder(it.block_id(g, 0)) == window.executor(g));
+    const int rank = window.executor(g);
+    CHECK(shifted.holder(it.block_id(g, 0)) == rank);
+    shifted_blocks[rank] += it.blocks_per_group();
   }
+  for (int rank = 0; rank < R; ++rank) {
+    CHECK(shifted.held_count(rank) == shifted_blocks[rank]);
+  }
+  CHECK(shifted.held_count(-1) == 0);
+  CHECK(shifted.held_count(R) == 0);
   // held_count = 持有组数 × bpg(覆盖与分布一致:全局每块恰一持有者)。
   std::uint64_t total = 0;
   for (int r = 0; r < R; ++r) {

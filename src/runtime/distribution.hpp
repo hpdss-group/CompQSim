@@ -54,15 +54,13 @@ class StageDistribution {
 
   // rank 应持有的块数(空分片合法):持有组数 × 每组块数。
   std::uint64_t held_count(int rank) const {
-    std::uint64_t groups = 0;
-    for (std::uint64_t g = 0; g < iterator().group_count(); ++g) {
-      const std::uint64_t shifted =
-          policy_ == ExecutorPolicy::kRoundRobin ? g : g + 1;
-      if (static_cast<int>(shifted % static_cast<std::uint64_t>(rank_count_)) == rank) {
-        ++groups;
-      }
-    }
-    return groups * iterator().blocks_per_group();
+    if (rank < 0 || rank >= rank_count_) return 0;
+    const auto ranks = static_cast<std::uint64_t>(rank_count_);
+    const auto groups = iterator().group_count();
+    const auto shift = policy_ == ExecutorPolicy::kRoundRobin ? 0u : 1u;
+    const auto residue = (static_cast<std::uint64_t>(rank) + ranks - shift) % ranks;
+    const auto owned_groups = groups / ranks + (residue < groups % ranks);
+    return owned_groups * iterator().blocks_per_group();
   }
 
   const BlockGroupIterator& iterator() const noexcept { return *iter_; }

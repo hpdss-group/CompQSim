@@ -723,9 +723,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   if (direct) {
     ++stats.direct_windows;
     target_norm = std::clamp(1., p.offer.norm_lo, p.offer.norm_hi) * observed.n;
-    const double radial = std::sqrt(target_norm) - std::sqrt(observed.n);
-    real_budget = common_gain ? real_residual_allowance(p.offer,observed.n)
-        : p.offer.direction * target_norm - radial * radial;
+    real_budget = real_nominal_allowance(p.offer,observed.n);
     if (!(real_budget > 0.) || !observed.active) return reject(stats.direct_no_budget);
     // QABS spacing is 2*bound. A uniform cell has mean squared error bound^2/3.
     // Nonzero real support is at most observed.active. This model only proposes a grid.

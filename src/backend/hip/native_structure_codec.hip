@@ -97,9 +97,16 @@ double real_residual_allowance(NativeStructureCodec::Offer offer,double n) {
   return double(compression::unified_window::allowance(offer.residual_cap,n,offer.credit));
 }
 
+double real_nominal_allowance(NativeStructureCodec::Offer offer,double n) {
+  const double target=n*std::clamp(1.,offer.norm_lo,offer.norm_hi);
+  const double radial=std::sqrt(target)-std::sqrt(n);
+  const double nominal=offer.direction*target-radial*radial;
+  return offer.residual_cap>=0.L ? std::min(nominal,real_residual_allowance(offer,n)) : nominal;
+}
+
 bool real_dither_pitch(double n,long double active,NativeStructureCodec::Offer offer,float& half) {
   if (!(n>0. && active>0.)) return false;
-  const double budget=offer.residual_cap>=0.L ? real_residual_allowance(offer,n)
+  const double budget=offer.residual_cap>=0.L ? real_nominal_allowance(offer,n)
       : std::min(offer.direction*offer.norm_lo,offer.norm_hi-1.)*n;
   const auto second_moment=active/3.L+std::sqrt(19.L*4.L*active/45.L);
   return budget>0. && normalize_bound(double(std::sqrt(budget/second_moment)),half) &&

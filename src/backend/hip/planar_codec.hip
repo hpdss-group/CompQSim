@@ -409,20 +409,18 @@ struct PlanarCodec::Impl {
   std::array<std::unique_ptr<NativeBatchSlot>, kWorkerSlots> batch_slots;
   std::size_t validation_previews = 0, validation_physical = 0, preview_raw_fallbacks = 0;
   bool zero_guard_enabled = false;
-  std::array<double, 3> abs_free_offer{};
-  double abs_rate_stage_energy = 0., abs_rate_window_direction = 0.;
-  long double unified_window_credit = 0., unified_window_budget = 0.;
-  long double unified_affine_direction=0.L, unified_affine_slope=0.L, unified_stage_gain_cap=-1.L;
+  PlanarWindowBudget window_budget;
+  double abs_rate_window_direction = 0.;
+  long double unified_window_budget = 0.;
 
   bool unified_allows(long double n, long double q, long double error) const {
     namespace uw = compression::unified_window;
     if (uw::guarded_requested())
-      return uw::guarded_proposal_accepts({n,q,error},unified_affine_direction,unified_affine_slope,
-          abs_free_offer[1],abs_free_offer[2],unified_window_credit,unified_stage_gain_cap);
-    return error-abs_free_offer[0]*(q-n) <= unified_window_budget;
+      return uw::guarded_proposal_accepts({n,q,error},window_budget.affine_direction,window_budget.affine_slope,
+          window_budget.norm_lo,window_budget.norm_hi,window_budget.credit,window_budget.stage_gain_cap);
+    return error-window_budget.direction*(q-n) <= unified_window_budget;
   }
   float unified_legacy_safe = 0.f;
-  std::uint64_t abs_rate_stage_amplitudes = 0;
   double zero_guard_target = 0.;
   struct {
     std::size_t windows = 0, collapse = 0, recovered = 0, certified = 0, locally_exact = 0;
@@ -1193,26 +1191,25 @@ struct RateEncodeOptions {
       return 0;
     }();
     long double mass = energy;
-    if (mass_mode && abs_rate_stage_amplitudes && abs_rate_stage_energy > 0.) {
+    if (mass_mode && window_budget.stage_amplitudes && window_budget.stage_energy > 0.) {
       const long double count = mass_mode == 1 ? support : 2.L * n * inputs.size();
-      mass = abs_rate_stage_energy * count / (2.L * abs_rate_stage_amplitudes);
+      mass = window_budget.stage_energy * count / (2.L * window_budget.stage_amplitudes);
     }
     if (compression::unified_window::mode()!=compression::unified_window::Mode::off) {
-      const auto charge_direction=unified_affine_slope>0.L
-          ? unified_affine_direction : abs_free_offer[0];
-      unified_window_budget = compression::unified_window::allowance(charge_direction, energy,
-                                                                     unified_window_credit);
+      const auto charge_direction=window_budget.affine_slope>0.L
+          ? window_budget.affine_direction : window_budget.direction;
+      unified_window_budget = compression::unified_window::allowance(charge_direction, energy, window_budget.credit);
     }
     const double target = std::min(std::nextafter(1., 0.),
-        double(abs_free_offer[0] * mass / energy));
+        double(window_budget.direction * mass / energy));
     abs_rate_window_direction = target;
     const auto density = target * energy / support;
     if (compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit) {
-      const auto slope=unified_affine_slope>0.L ? unified_affine_slope : abs_free_offer[0];
+      const auto slope=window_budget.affine_slope>0.L ? window_budget.affine_slope : window_budget.direction;
       const auto ceiling = (unified_window_budget+slope*
-          (abs_free_offer[1]-1.)*energy)/support;
+          (window_budget.norm_lo-1.)*energy)/support;
       normalize_bound(double(std::sqrt(std::max(0.L,
-          std::min(density * abs_free_offer[1], ceiling)))), unified_legacy_safe);
+          std::min(density * window_budget.norm_lo, ceiling)))), unified_legacy_safe);
     }
     float seed = 0.f;
     if (!normalize_bound(double(std::sqrt(3.L * density)), seed)) return {};
@@ -1262,7 +1259,7 @@ struct RateEncodeOptions {
         enabled("COMPQSIM_DITHER_GRID") && enabled("COMPQSIM_DITHER_MOMENT_NOMINATION");
     if (shifted_grid_nomination) {
       const auto mode = compression::unified_window::mode();
-      const long double q_lower = abs_free_offer[1];
+      const long double q_lower = window_budget.norm_lo;
       const long double legacy_cap = target * energy * q_lower;
       const long double error_cap = mode == compression::unified_window::Mode::off
           ? legacy_cap : std::min(legacy_cap, unified_window_budget);
@@ -1281,7 +1278,7 @@ struct RateEncodeOptions {
       return screen_live_quote({half, safe});
     }
     float safe = 0.f;
-    normalize_bound(double(std::sqrt(density * abs_free_offer[1])), safe);
+    normalize_bound(double(std::sqrt(density * window_budget.norm_lo)), safe);
     return screen_live_quote({seed, safe});
   }
 
@@ -1316,7 +1313,7 @@ struct RateEncodeOptions {
     const bool direction_ok=stage_common_gain ? unified_direction_ok : unified_mode==compression::unified_window::Mode::off
         ? legacy_direction_ok : unified_direction_ok && legacy_direction_ok;
     const bool norm_ok = stage_common_gain ||
-        (q_total >= abs_free_offer[1] * n_total && q_total <= abs_free_offer[2] * n_total);
+        (q_total >= window_budget.norm_lo * n_total && q_total <= window_budget.norm_hi * n_total);
     return direction_ok && norm_ok;
   }
 
@@ -1392,10 +1389,13 @@ struct RateEncodeOptions {
   std::size_t budget_density_reused = 0;
 
   std::size_t prepare_budget_batch(const std::vector<ConstComplexView>& inputs,
+                                   const PlanarWindowBudget& budget,
                                    void (*after_submit)(void*), void* user) {
     if (inputs.empty()) return 0;
     if (current_prepared || next_prepared != prepared_count)
       throw std::logic_error("compqsim: unfinished budget-only window");
+    // Keep the same offer through nomination, retries and final writeback.
+    window_budget = budget;
     ++budget_counters.windows;
     if (shadow_selection_enabled()) {
       shadow_ordinal=budget_counters.windows;
@@ -1428,9 +1428,9 @@ struct RateEncodeOptions {
     };
     if (!batch_width || inputs.size() > batch_width || !uses_pfpl_preview() ||
         n != (1u << 16) || layout != PayloadLayout::kAoS ||
-        !(abs_free_offer[0] > 0. && abs_free_offer[0] < 1. &&
-          abs_free_offer[1] > 0. && abs_free_offer[1] <= 1. &&
-          abs_free_offer[2] >= 1. && std::isfinite(abs_free_offer[2])))
+        !(window_budget.direction > 0. && window_budget.direction < 1. &&
+          window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
+          window_budget.norm_hi >= 1. && std::isfinite(window_budget.norm_hi)))
       return exact();
     unified_legacy_safe=0.f;
     const auto started = Clock::now();
@@ -1776,39 +1776,12 @@ void PlanarCodec::report_native_trial() noexcept {
 #endif
 }
 
-void PlanarCodec::configure_unified_window_credit(long double credit,
-                                                   long double affine_direction, long double affine_slope,
-                                                   long double stage_gain_cap) {
-#if COMPQSIM_HIPPFPL
-  impl_->unified_window_credit = credit;
-  impl_->unified_affine_direction = affine_direction;
-  impl_->unified_affine_slope = affine_slope;
-  impl_->unified_stage_gain_cap = stage_gain_cap;
-#else
-  (void)credit;
-  (void)affine_direction;
-  (void)affine_slope;
-  (void)stage_gain_cap;
-#endif
-}
-
-void PlanarCodec::configure_abs_rate_stage(double energy, std::uint64_t amplitudes) {
-#if COMPQSIM_HIPPFPL
-  impl_->abs_rate_stage_energy = energy;
-  impl_->abs_rate_stage_amplitudes = amplitudes;
-#else
-  (void)energy;
-  (void)amplitudes;
-#endif
-}
-
 void PlanarCodec::configure_pfpl_zero_guard(double direction, double norm_lo, double norm_hi) {
 #if COMPQSIM_HIPPFPL
   static const bool enabled = [] {
     const auto* value = std::getenv("COMPQSIM_PFPL_ZERO_GUARD");
     return value && std::string_view(value) == "1";
   }();
-  impl_->abs_free_offer = {direction, norm_lo, norm_hi};
   impl_->zero_guard_enabled = enabled && impl_->uses_pfpl_preview();
   if (!impl_->zero_guard_enabled) return;
   impl_->zero_guard_target = 0.;
@@ -1861,12 +1834,13 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
 std::size_t PlanarCodec::prepare_budget_encode_batch(
-    const std::vector<ConstComplexView>& inputs, void (*after_submit)(void*), void* user) {
+    const std::vector<ConstComplexView>& inputs, const PlanarWindowBudget& budget,
+    void (*after_submit)(void*), void* user) {
   impl_->require_device();
 #if COMPQSIM_HIPPFPL
-  return impl_->prepare_budget_batch(inputs, after_submit, user);
+  return impl_->prepare_budget_batch(inputs, budget, after_submit, user);
 #else
-  (void)inputs; (void)after_submit; (void)user;
+  (void)inputs; (void)budget; (void)after_submit; (void)user;
   throw std::logic_error("compqsim: native compression support is disabled");
 #endif
 }
@@ -2025,8 +1999,8 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
               ? actual.error <= p.abs_rate_window_direction * actual.q * (1. + roundoff)
               : p.unified_allows(actual.n,actual.q,actual.error)) ||
           (!compression::unified_window::stage_gain_requested() &&
-           !(actual.q >= p.abs_free_offer[1] * actual.n * (1. - roundoff) &&
-             actual.q <= p.abs_free_offer[2] * actual.n * (1. + roundoff))))
+           !(actual.q >= p.window_budget.norm_lo * actual.n * (1. - roundoff) &&
+             actual.q <= p.window_budget.norm_hi * actual.n * (1. + roundoff))))
         throw std::logic_error("compqsim: budget-only writeback disagrees with certified preview");
       ++p.budget_counters.consumed;
       p.check_budget_output = false;

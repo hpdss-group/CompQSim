@@ -43,6 +43,13 @@ struct PlanarEncodeResult {
   PlanarEncodeStats stats;
 };
 
+struct PlanarWindowBudget {
+  double direction = 0., norm_lo = 1., norm_hi = 1.;
+  double stage_energy = 0.;
+  std::uint64_t stage_amplitudes = 0;
+  long double credit = 0.L, affine_direction = 0.L, affine_slope = 0.L, stage_gain_cap = -1.L;
+};
+
 // Queue a bounded AoS readback packing to caller-owned scratch on stream.
 void pack_interleaved(ConstComplexView input, WorkspaceLayout layout, std::size_t count,
                       float2* output, hipStream_t stream);
@@ -77,6 +84,7 @@ class PlanarCodec {
   // Immutable views consumed in rank order; persist each borrowed result.
   // after_submit is a synchronous host callback, never retained or run on a worker.
   std::size_t prepare_budget_encode_batch(const std::vector<ConstComplexView>&,
+                                          const PlanarWindowBudget& budget,
                                           void (*after_submit)(void*), void* user);
   std::size_t prepare_encode_batch(const std::vector<ConstComplexView>& inputs, double bound,
                                   void (*after_submit)(void*) = nullptr, void* user = nullptr);
@@ -89,10 +97,6 @@ class PlanarCodec {
   PlanarEncodeResult encode_prepared(std::size_t index,
       std::optional<compression::unified_window::Moments>* final_moments = nullptr);
   static bool pfpl_encode_preview_enabled();
-  void configure_unified_window_credit(long double credit,
-                                       long double affine_direction, long double affine_slope,
-                                       long double stage_gain_cap);
-  void configure_abs_rate_stage(double energy, std::uint64_t amplitudes);
   void configure_pfpl_zero_guard(double direction, double norm_lo, double norm_hi);
   void report_native_trial() noexcept;
   std::size_t decode_native_batch(const std::vector<NativeDecodeItem>& items);

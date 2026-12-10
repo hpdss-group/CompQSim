@@ -678,7 +678,7 @@ class HipExecutionContext : public ExecutionContext {
           compqsim_final_proof_clear_inputs();
           compqsim_final_proof_input(input.aos,shadow_block_);
         }
-        codecs_.codec()->prepare_budget_encode_batch({input}, nullptr, nullptr);
+        codecs_.codec()->prepare_budget_encode_batch({input}, planar_window_budget(), nullptr, nullptr);
         if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
         encoded=codecs_.codec()->encode_prepared(0, settle_window ? &final_moments : nullptr);
       } else {
@@ -732,6 +732,13 @@ class HipExecutionContext : public ExecutionContext {
   }
 
 
+  backend::hip::PlanarWindowBudget planar_window_budget() const {
+    return {pfpl_zero_guard_offer_[0], pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2],
+            abs_rate_energy_, abs_rate_amplitudes_, unified_available_credit(),
+            unified_affine_direction_, unified_affine_slope_, unified_stage_gain_cap_};
+  }
+
+
   static bool shadow_debit_enabled() {
     static const auto* flag=std::getenv("COMPQSIM_SHADOW_DEBIT");
     return flag && std::strcmp(flag,"1")==0;
@@ -780,6 +787,7 @@ class HipExecutionContext : public ExecutionContext {
       std::vector<std::size_t> sizes;
     } quote;
     std::vector<backend::hip::ConstComplexView> inputs;
+    backend::hip::PlanarWindowBudget budget;
     std::optional<compression::unified_window::Moments> structure_moments;
     std::uint64_t first_rank=0;
     unsigned bank=0;
@@ -810,7 +818,8 @@ class HipExecutionContext : public ExecutionContext {
     const auto started=std::chrono::steady_clock::now();
     auto* codec=codecs_.codec();
     if (screen) codec->configure_live_quote_screen(candidate_bytes);
-    const auto planes=codec->prepare_budget_encode_batch(encode_window_.inputs,nullptr,nullptr);
+    const auto planes=codec->prepare_budget_encode_batch(
+        encode_window_.inputs,encode_window_.budget,nullptr,nullptr);
     if (screen) {
       const bool skip=codec->live_quote_screen_skipped();
       codec->configure_live_quote_screen(0);
@@ -832,9 +841,9 @@ class HipExecutionContext : public ExecutionContext {
     auto& window=encode_window_;
     window.quote={};
     const auto budget_quote=budget_pfpl_stock() ? &quote_structure_budget_stock : nullptr;
+    if (budget_quote) window.budget=planar_window_budget();
     if (budget_quote && structure_codec_) {
-      const auto credit=unified_available_credit();
-      structure_codec_->configure_real_residual(unified_stage_gain_cap_,credit);
+      structure_codec_->configure_real_residual(window.budget.stage_gain_cap,window.budget.credit);
       structure_codec_->configure_budget_route_window(unified_charge_direction());
     }
     window.use_structure=structure_codec_ && structure_codec_->encode_batch(
@@ -869,7 +878,7 @@ class HipExecutionContext : public ExecutionContext {
       return window.inputs.size();
     }
     if (budget_quote)
-      return codecs_.codec()->prepare_budget_encode_batch(window.inputs,after_submit,user);
+      return codecs_.codec()->prepare_budget_encode_batch(window.inputs,window.budget,after_submit,user);
     return codecs_.codec()->prepare_encode_batch(window.inputs,trial_bound_,after_submit,user);
   }
 
@@ -914,11 +923,6 @@ class HipExecutionContext : public ExecutionContext {
         for (std::size_t offset=0;offset<count;++offset)
           compqsim_final_proof_input(window.inputs[offset].aos,ids[offset]);
       }
-    }
-    if (pfpl_preview) {
-      codecs_.codec()->configure_abs_rate_stage(abs_rate_energy_, abs_rate_amplitudes_);
-      codecs_.codec()->configure_unified_window_credit(unified_available_credit(),
-                                                       unified_affine_direction_,unified_affine_slope_,unified_stage_gain_cap_);
     }
     if (pfpl_preview)
       codecs_.codec()->configure_pfpl_zero_guard(

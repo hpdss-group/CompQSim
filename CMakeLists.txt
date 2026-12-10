@@ -102,6 +102,7 @@ set(COMPQSIM_CORE_SOURCES
   src/runtime/device_binding.cpp
   src/runtime/group_operation.cpp
   src/runtime/plan_digest.cpp
+  src/runtime/reload_group.cpp
   src/runtime/runtime.cpp
   src/runtime/window_admission.cpp
   src/state/compressed_state.cpp)

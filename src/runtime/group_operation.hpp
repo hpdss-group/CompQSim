@@ -65,8 +65,6 @@ class GroupOperation {
     kMoved,        // 被移动
   };
 
-  void submit_inputs(const std::vector<const compression::CompressedBlock*>& inputs,
-                     const CompressedState* source);
   void submit_gates();
   bool advance_pipeline(GroupOperation* successor);
 

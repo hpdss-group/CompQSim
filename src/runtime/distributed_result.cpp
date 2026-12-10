@@ -31,6 +31,7 @@
 #include "runtime/distribution.hpp"
 #include "runtime/fnv1a.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/reload_group.hpp"
 #include "state/compressed_state.hpp"
 #include "state/orbit_alias_owner.hpp"
 
@@ -142,16 +143,7 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
   if (!query_context) {
     query_context = create_query_context(options, layout);
   }
-  if (block.payload.tier == MemoryTier::kDevice) {
-    query_context->upload_block_device(
-        0, block.meta,
-        memory::MemoryManager::instance().device_read(block.payload),
-        block.meta.payload_len);
-  } else {
-    query_context->upload_block(0, block.meta, memory::block_payload_read(block),
-                                block.meta.payload_len);
-  }
-  query_context->decode_block(0, block.meta);
+  submit_block_reload(*query_context, 0, block);
   if (alias) query_context->apply_orbit_alias(0,*alias);
   std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
   query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()),

@@ -10,8 +10,7 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
-#include "runtime/runtime.hpp"
-#include "state/orbit_alias_owner.hpp"
+#include "runtime/reload_group.hpp"
 
 namespace compqsim {
 namespace {
@@ -51,72 +50,8 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
     throw_invalid("GroupOperation: input reconstruction gain must be finite and positive");
   }
   context_->select_group_workspace(workspace_bank_);
-  submit_inputs(inputs, source);
+  submit_group_reload(context, inputs, source, ids_);
   phase_ = Phase::kInputs;
-}
-
-void GroupOperation::submit_inputs(
-    const std::vector<const compression::CompressedBlock*>& inputs, const CompressedState* source) {
-  // 上传/解码按流序提交(设备驻留输入走 D2D;Host 输入经 staging,源
-  // 字节在提交时即拷入 pinned,输入租约此后可释放)。
-  ids_.resize(inputs.size());
-  auto& manager = memory::MemoryManager::instance();
-  for (std::size_t r = 0; r < inputs.size();) {
-    const compression::CompressedBlock& block = *inputs[r];
-    if (block.meta.codec == compression::kCodecOrbitAlias) {
-      if (!source) throw_invalid("orbit alias has no local source state");
-      const auto& owner = orbit_alias_owner(block, *source);
-      const auto batch = std::min(inputs.size()-r,context_->orbit_alias_batch_width());
-      if (batch>1 && compression::is_lossy_codec(owner.meta.codec)) {
-        std::vector<const compression::CompressedBlock*> owners{&owner};
-        std::vector<compression::OrbitAliasParams> aliases{std::get<compression::OrbitAliasParams>(block.meta.params)};
-        for (std::size_t i=1;i<batch && inputs[r+i]->meta.codec==compression::kCodecOrbitAlias;++i) {
-          const auto& next = orbit_alias_owner(*inputs[r+i],*source);
-          if (next.meta.codec!=owner.meta.codec || next.meta.layout!=owner.meta.layout) break;
-          owners.push_back(&next);
-          aliases.push_back(std::get<compression::OrbitAliasParams>(inputs[r+i]->meta.params));
-        }
-        const auto loaded = context_->reload_group_native(r,owners.data(),owners.size());
-        if (loaded) {
-          context_->apply_orbit_alias_batch(r,aliases.data(),loaded);
-          for (std::size_t i=0;i<loaded;++i) ids_[r+i]=inputs[r+i]->id;
-          r += loaded;
-          continue;
-        }
-      }
-      ids_[r] = block.id;
-      if (owner.payload.tier == MemoryTier::kDevice) {
-        context_->upload_block_device(r, owner.meta, manager.device_read(owner.payload), owner.meta.payload_len);
-      } else {
-        context_->upload_block(r, owner.meta, memory::block_payload_read(owner), owner.meta.payload_len);
-      }
-      context_->decode_block(r, owner.meta);
-      context_->apply_orbit_alias(r, std::get<compression::OrbitAliasParams>(block.meta.params));
-      ++r;
-      continue;
-    }
-    if (compression::is_lossy_codec(block.meta.codec)) {
-      auto reloaded = context_->reload_group_native_bucketed(r, inputs.data() + r, inputs.size() - r);
-      if (!reloaded) reloaded = context_->reload_group_native(r, inputs.data() + r, inputs.size() - r);
-      if (reloaded) {
-        const auto end = r + reloaded;
-        for (; r < end; ++r) ids_[r] = inputs[r]->id;
-        continue;
-      }
-    }
-    ids_[r] = block.id;
-    if (block.payload.tier == MemoryTier::kDevice) {
-      context_->upload_block_device(static_cast<std::uint64_t>(r), block.meta,
-                                    manager.device_read(block.payload),
-                                    block.meta.payload_len);
-    } else {
-      context_->upload_block(static_cast<std::uint64_t>(r), block.meta,
-                             memory::block_payload_read(block),
-                             block.meta.payload_len);
-    }
-    context_->decode_block(static_cast<std::uint64_t>(r), block.meta);
-    ++r;
-  }
 }
 
 void GroupOperation::submit_gates() {

@@ -222,9 +222,7 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
         const auto bytes=communication::envelope_header_size(meta)+meta.payload_len;
         std::fprintf(stderr,
             "SHADOW_STRUCTURE stage=%zu window=%zu id_valid=%u block=%llu slot=%zu kind=%s"
-            " n=%.17g q=%.17g mr=%.17g mi=%.17g e=%.17g bytes=%llu"
-            " projection_valid=0 axis=0 proj_n=0 proj_q=0 proj_mr=0 proj_mi=0 proj_e=0"
-            " quote_valid=0 stock_quote=0\n",
+            " n=%.17g q=%.17g mr=%.17g mi=%.17g e=%.17g bytes=%llu\n",
             p.shadow_stage,shadow_call,unsigned(ids!=nullptr),
             static_cast<unsigned long long>(ids ? ids[i] : 0),i,meta.codec.c_str(),
             m.n,m.o,m.d_re,m.d_im,m.e,static_cast<unsigned long long>(bytes));

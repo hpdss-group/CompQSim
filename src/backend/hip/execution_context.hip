@@ -526,7 +526,7 @@ class HipExecutionContext : public ExecutionContext {
         collect_quality_ && !exact_trial_) {
       const auto direction=unified_charge_direction();
       orbit_alias_trial_.finish_group(group,blocks,trial_quality_, &unified_credit_,direction,
-          pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],&unified_alias_rejected_,
+          pfpl_zero_guard_offer_[1],pfpl_zero_guard_offer_[2],
           unified_affine_slope_,unified_guarded_group_credit_,unified_stage_gain_cap_);
     } else orbit_alias_trial_.finish_group(group,blocks,trial_quality_);
     if (shadow_debit_enabled() && collect_quality_ && !exact_trial_) {
@@ -624,12 +624,10 @@ class HipExecutionContext : public ExecutionContext {
           static_cast<unsigned long long>(unified_orbit_owners_),
           static_cast<unsigned long long>(unified_orbit_debit_owners_));
     if (unified_batches_)
-      std::fprintf(stderr,"UNIFIED_WINDOW_BUDGET batches=%llu structure_rejected=%llu "
-          "alias_rejected=%llu credit=%.17Lg\n",
+      std::fprintf(stderr,"UNIFIED_WINDOW_BUDGET batches=%llu structure_rejected=%llu credit=%.17Lg\n",
           static_cast<unsigned long long>(unified_batches_),
-          static_cast<unsigned long long>(unified_structure_rejected_),
-          static_cast<unsigned long long>(unified_alias_rejected_),unified_credit_);
-    unified_batches_=unified_structure_rejected_=unified_alias_rejected_=0;
+          static_cast<unsigned long long>(unified_structure_rejected_),unified_credit_);
+    unified_batches_=unified_structure_rejected_=0;
     const auto& q=live_real_quote_;
     if (q.windows)
       std::fprintf(stderr,"REAL_LIVE_QUOTE windows=%zu raw_reference=%zu real_wins=%zu stock_wins=%zu "
@@ -1554,7 +1552,6 @@ class HipExecutionContext : public ExecutionContext {
     return unified_affine_slope_>0.L ? unified_affine_direction_ : pfpl_zero_guard_offer_[0];
   }
   std::uint64_t unified_batches_=0, unified_structure_rejected_=0;
-  std::uint64_t unified_alias_rejected_=0;
 
   bool unified_accepts(compression::unified_window::Moments moments,
                        compression::unified_window::GuardedCreditUpdate* update=nullptr) const {

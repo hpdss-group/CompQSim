@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstddef>
+#include <complex>
 
 #include <hip/hip_runtime.h>
 
@@ -25,5 +26,8 @@ void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates,
 // the SoA planes must cover dim elements and be disjoint.
 void apply_gates(ComplexView amps, std::size_t dim, const PreparedGate* gates,
                  std::size_t count, hipStream_t stream, WorkspaceLayout layout);
+
+void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> factor,
+                 hipStream_t stream, WorkspaceLayout layout);
 
 }  // namespace compqsim::backend::hip

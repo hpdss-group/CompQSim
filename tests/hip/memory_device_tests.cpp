@@ -346,12 +346,11 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   compqsim::CompressedState state(p.layout, 0, 1);
   compqsim::initialize_state(state, options, *context);
   const compqsim::Stage& stage = p.stages.front();
-  const compqsim::StagePreparation prep =
-      compqsim::prepare_stage(stage, p.layout.block_qubits);
+  const compqsim::PreparedGateGroup prep(stage, p.layout.block_qubits);
   compqsim::BlockGroupIterator it(p.layout, stage.inner);
   const auto capacity_bound =
       compqsim::compression::max_encoded_bytes(options.codec, p.layout.block_qubits);
-  compqsim::GroupOperation op(stage, prep, it, 0, options, *context, capacity_bound,
+  compqsim::GroupOperation op(prep, it, 0, options, *context, capacity_bound,
                               compqsim::test::group_inputs(state, it, 0), false);
   REQUIRE_THROWS_AS(op.take_outputs(), std::invalid_argument);
   // 正常推进到完成后取走(析构路径随之合法)。
@@ -372,13 +371,12 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   compqsim::CompressedState state(p.layout, 0, 1);
   compqsim::initialize_state(state, options, *context);
   const compqsim::Stage& stage = p.stages.front();
-  const compqsim::StagePreparation prep =
-      compqsim::prepare_stage(stage, p.layout.block_qubits);
+  const compqsim::PreparedGateGroup prep(stage, p.layout.block_qubits);
   compqsim::BlockGroupIterator it(p.layout, stage.inner);
   REQUIRE(it.group_count() >= 2);
 
   const std::vector<compqsim::compression::CompressedBlock> out0 =
-      compqsim::test::run_group_to_completion(stage, prep, it, 0, options,
+      compqsim::test::run_group_to_completion(prep, it, 0, options,
                                               *context, state);
   std::vector<std::vector<std::byte>> snapshot;
   for (const auto& block : out0) {
@@ -391,7 +389,7 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
     snapshot.emplace_back(data, data + block.meta.payload_len);
   }
   static_cast<void>(
-      compqsim::test::run_group_to_completion(stage, prep, it, 1, options,
+      compqsim::test::run_group_to_completion(prep, it, 1, options,
                                               *context, state));
   for (std::size_t i = 0; i < out0.size(); ++i) {
     if (out0[i].meta.payload_len == 0) {

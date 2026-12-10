@@ -60,22 +60,6 @@ extern "C" void compqsim_final_proof_use_stock();
 namespace compqsim {
 namespace {
 
-constexpr unsigned kStagingThreads = 256;
-
-// 整工作集一致标量乘(组间相对相位;D4 条件模板使用)。
-template <WorkspaceLayout Layout>
-__global__ void scale_working_set_kernel(backend::hip::ComplexView amps, std::uint64_t dim, float2 f) {
-  const std::uint64_t stride =
-      static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint32_t>(blockDim.x);
-  for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < dim; i += stride) {
-    const float2 v = backend::hip::load<Layout>(amps, i);
-    backend::hip::store<Layout>(amps, i,
-        make_float2(v.x * f.x - v.y * f.y, v.x * f.y + v.y * f.x));
-  }
-  return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
-}
-
 class HipExecutionContext : public ExecutionContext {
  public:
   HipExecutionContext(const Options& options, const ExecutionPlan& plan)
@@ -459,18 +443,8 @@ class HipExecutionContext : public ExecutionContext {
   void scale_working_set(std::complex<double> factor) override {
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
-    const float2 f = make_float2(static_cast<float>(factor.real()), static_cast<float>(factor.imag()));
-    const std::uint64_t blocks = std::max<std::uint64_t>(1, ws_valid_amplitudes_ / (2 * kStagingThreads));
-    if (workspace_layout_ == WorkspaceLayout::kSoA) {
-      hipLaunchKernelGGL((scale_working_set_kernel<WorkspaceLayout::kSoA>),
-                         dim3(static_cast<unsigned>(blocks)), dim3(kStagingThreads), 0,
-                         gate_submission_stream(), workspace_view(), ws_valid_amplitudes_, f);
-    } else {
-      hipLaunchKernelGGL((scale_working_set_kernel<WorkspaceLayout::kAoS>),
-                         dim3(static_cast<unsigned>(blocks)), dim3(kStagingThreads), 0,
-                         gate_submission_stream(), workspace_view(), ws_valid_amplitudes_, f);
-    }
-    hip_check(hipGetLastError(), "scale kernel launch");
+    backend::hip::scale_state(workspace_view(), ws_valid_amplitudes_, factor,
+                              gate_submission_stream(), workspace_layout_);
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
   }
 

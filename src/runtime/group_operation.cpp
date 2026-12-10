@@ -22,15 +22,14 @@ namespace {
 
 }  // namespace
 
-GroupOperation::GroupOperation(const Stage& stage, const StagePreparation& prep,
+GroupOperation::GroupOperation(const PreparedGateGroup& gates,
                                const BlockGroupIterator& it, std::uint64_t group,
                                const Options& options, ExecutionContext& context,
                                std::uint64_t capacity_bound,
                                std::vector<const compression::CompressedBlock*> inputs,
                                bool prefer_device_output,
                                float input_reconstruction_gain, unsigned workspace_bank, const CompressedState* source)
-    : stage_(&stage),
-      prep_(&prep),
+    : gates_(&gates),
       it_(&it),
       group_(group),
       workspace_bank_(workspace_bank),
@@ -127,7 +126,11 @@ void GroupOperation::submit_gates() {
   if (input_reconstruction_gain_ != 1.0f) {
     context_->scale_working_set({double(input_reconstruction_gain_), 0.0});
   }
-  submit_gate_template(*stage_, *prep_, *it_, group_, *context_);
+  gates_->submit(*it_, group_,
+      [this](const PreparedGate* gates, std::size_t count, std::uint32_t qubits) {
+        context_->apply_gates_ws(gates, count, qubits);
+      },
+      [this](std::complex<double> factor) { context_->scale_working_set(factor); });
 }
 
 void GroupOperation::start_gates() {
@@ -252,8 +255,7 @@ GroupOperation::~GroupOperation() {
 }
 
 GroupOperation::GroupOperation(GroupOperation&& other) noexcept
-    : stage_(other.stage_),
-      prep_(other.prep_),
+    : gates_(other.gates_),
       it_(other.it_),
       group_(other.group_),
       workspace_bank_(other.workspace_bank_),
@@ -272,8 +274,7 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
 
 GroupOperation& GroupOperation::operator=(GroupOperation&& other) noexcept {
   if (this != &other) {
-    stage_ = other.stage_;
-    prep_ = other.prep_;
+    gates_ = other.gates_;
     it_ = other.it_;
     group_ = other.group_;
     workspace_bank_ = other.workspace_bank_;

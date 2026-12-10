@@ -85,6 +85,7 @@ configure_file(
 # =ON 时真实现唯一存在于 compqsim_dist —— 编译期互斥。
 set(COMPQSIM_CORE_SOURCES
   src/backend/backend_info.cpp
+  src/backend/gate_group.cpp
   src/backend/prepare_gates.cpp
   src/compression/block_format.cpp
   src/compression/error_control.cpp
@@ -252,6 +253,11 @@ if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
   add_executable(compqsim_circuit_bench benchmark/circuit/circuit_bench.cpp)
   target_link_libraries(compqsim_circuit_bench
     PRIVATE compqsim_hip compqsim_dist compqsim_build_config)
+endif()
+
+if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP)
+  add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
+  target_link_libraries(compqsim_gate_bench PRIVATE compqsim_hip compqsim_build_config)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -710,14 +716,6 @@ if(COMPQSIM_WITH_TESTS)
                   $<TARGET_FILE:compqsim_compression_tests> ${_compression_matrix_filter})
         set_tests_properties(compression_matrix_np${np} PROPERTIES LABELS "premerge;hip;mpi;compression" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 600)
       endforeach()
-    endif()
-
-    # Gate-kernel benchmark (standalone; intentionally NOT a ctest entry;
-    # 默认 OFF,correctness 检查不被迫编译 benchmark —— 按需显式开启)。
-    if(COMPQSIM_BUILD_BENCHMARKS)
-    add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
-    target_link_libraries(compqsim_gate_bench
-      PRIVATE compqsim_hip compqsim_build_config)
     endif()
 
     # 旧 compqsim_blocked_bench 已删除(2026-10-15):四组对照/查询档由顶层

@@ -180,13 +180,13 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
                                    const Options& options, ExecutionContext& context,
                                    const CompressedState& source) {
   CompressedState destination(layout, 0, 1);
-  const StagePreparation prep = prepare_stage(stage, layout.block_qubits);
+  const PreparedGateGroup prep(stage, layout.block_qubits);
   BlockGroupIterator it(layout, stage.inner);
   context.set_valid_range(it.blocks_per_group() * layout.block_amplitudes());
   context.configure_trial(0.0, true, layout.num_blocks());
   const auto capacity_bound = compression::max_encoded_bytes(options.codec, layout.block_qubits);
   for (std::uint64_t group = 0; group < it.group_count(); ++group) {
-    GroupOperation submitted(stage, prep, it, group, options, context, capacity_bound,
+    GroupOperation submitted(prep, it, group, options, context, capacity_bound,
         test::group_inputs(source, it, group), false, source.reconstruction_gain());
     // The gain must survive moving a submitted operation before gate launch.
     GroupOperation op(std::move(submitted));

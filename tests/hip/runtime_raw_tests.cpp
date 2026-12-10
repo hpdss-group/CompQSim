@@ -221,10 +221,9 @@ TEST_CASE("published outputs survive subsequent group encodes", "[runtime][raw]"
   const compqsim::Stage& stage = p.stages.front();
   compqsim::BlockGroupIterator it(p.layout, stage.inner);
   REQUIRE(it.group_count() >= 2);
-  const compqsim::StagePreparation prep =
-      compqsim::prepare_stage(stage, p.layout.block_qubits);
+  const compqsim::PreparedGateGroup prep(stage, p.layout.block_qubits);
   const auto run_group = [&](std::uint64_t g) {
-    return compqsim::test::run_group_to_completion(stage, prep, it, g, options,
+    return compqsim::test::run_group_to_completion(prep, it, g, options,
                                                    *context, state);
   };
 

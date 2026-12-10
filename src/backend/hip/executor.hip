@@ -19,6 +19,7 @@
 // Host 端 switch(GateType) 分派，设备端无 17 门 switch。
 #include "backend/hip/executor.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -40,6 +41,20 @@ __device__ __forceinline__ float2 dadd(float2 a, float2 b) {
 
 __device__ __forceinline__ float2 dmul(float2 a, float2 b) {
   return make_float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+template<WorkspaceLayout Layout>
+__global__ void scale_state_kernel(ComplexView amps, std::uint64_t dim, float2 factor) {
+  const std::uint64_t stride =
+      static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint32_t>(blockDim.x);
+  for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < dim; i += stride) {
+    const float2 value = load<Layout>(amps, i);
+    store<Layout>(amps, i,
+        make_float2(value.x * factor.x - value.y * factor.y,
+                    value.x * factor.y + value.y * factor.x));
+  }
+  return;
 }
 
 // ---- 每门 Op 计算函数（成对门原地更新两个振幅） ----
@@ -471,6 +486,18 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
 }
 
 }  // namespace
+
+void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> factor,
+                 hipStream_t stream, WorkspaceLayout layout) {
+  const auto f = make_float2(static_cast<float>(factor.real()), static_cast<float>(factor.imag()));
+  const auto blocks = dim3(static_cast<unsigned>(std::max<std::uint64_t>(1, dim / (2 * kBlockThreads))));
+  if (layout == WorkspaceLayout::kSoA)
+    scale_state_kernel<WorkspaceLayout::kSoA><<<blocks, dim3(kBlockThreads), 0, stream>>>(amps, dim, f);
+  else
+    scale_state_kernel<WorkspaceLayout::kAoS><<<blocks, dim3(kBlockThreads), 0, stream>>>(amps, dim, f);
+  check_launch(hipGetLastError(), "scale kernel launch");
+  return;
+}
 
 void apply_gates(ComplexView amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
                  hipStream_t stream, WorkspaceLayout layout) {

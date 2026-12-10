@@ -624,7 +624,7 @@ std::optional<std::uint64_t> local_window_group(const WindowSchedule& window, in
 // remain ordered even when the next admitted window supplies a second bank.
 template<class PrepareWindow, class PrepareNext, class PollNext>
 std::vector<compression::CompressedBlock> compute_window_group(
-    const Stage& stage, std::size_t stage_index, const StagePreparation& prep,
+    std::size_t stage_index, const PreparedGateGroup& prep,
     const BlockGroupIterator& it, std::optional<std::uint64_t> group, const Options& options,
     ExecutionContext& context, const WindowInputs& inputs,
     const CompressedState& state, std::uint64_t bpg, std::uint64_t capacity_bound,
@@ -662,7 +662,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
     } else {
       std::optional<GroupOperation> local;
       if (!prepared) {
-        local.emplace(stage, prep, it, g, options, context, capacity_bound, std::move(group_inputs), true,
+        local.emplace(prep, it, g, options, context, capacity_bound, std::move(group_inputs), true,
                       state.reconstruction_gain(), 0, &state);
       }
       auto& op = prepared ? *prepared : *local;
@@ -951,8 +951,8 @@ void verify_shared_controller(const compression::ErrorController& controller, in
 // prefetch, ordered publication, and source-retraction ordering. The stage
 // loop owns attempts/quality decisions; this function owns window lifetime and
 // keeps all progress state local to the attempt.
-StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage& stage,
-                         const StagePreparation& prep, const StageDistribution& current,
+StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const PreparedGateGroup& prep,
+                         const StageDistribution& current,
                          CompressedState& state, CompressedState& destination,
                          const Options& options, ExecutionContext& context,
                          communication::BlockExchange& exchange,
@@ -1148,7 +1148,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage&
         prefetch.receives_taken = !all_ready;
         auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state);
         if (all_zero_inputs(blocks)) return nullptr;
-        prefetch.ready_group.emplace(stage, prep, it, g, options, context, capacity_bound,
+        prefetch.ready_group.emplace(prep, it, g, options, context, capacity_bound,
                                     std::move(blocks), true,
                                     state.reconstruction_gain(), bank, &state);
         if (!all_ready)
@@ -1164,7 +1164,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Stage&
 
       // The existing per-packet writeback and window publication are common.
       std::vector<compression::CompressedBlock> outputs = compute_window_group(
-          stage, si, prep, it, local_group, options, context, inputs, state, bpg, capacity_bound,
+          si, prep, it, local_group, options, context, inputs, state, bpg, capacity_bound,
           me, stats,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
           early_gate && next_cursor < group_count, prepare_window, prepare_next, poll_next);
@@ -1284,7 +1284,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     }
     const float input_reconstruction_gain = state.reconstruction_gain();
     const Stage& stage = plan.stages[si];
-    const StagePreparation prep = prepare_stage(stage, b);
+    const PreparedGateGroup prep(stage, b);
     BlockGroupIterator it(plan.layout, stage.inner);
     const auto orbit_mask = orbit_masks ? orbit_masks->at(si) : pauli_orbit::Mask{};
     std::optional<pauli_orbit::GroupSchedule> group_order;
@@ -1393,7 +1393,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           static_cast<unsigned long long>(selector ? orbit_mask.parity : 0),selector ? orbit_mask.phase : 0u);
     }
     const auto packet_totals = run_window_pipeline(
-        it, stage, prep, current, state, destination, options, context, exchange, scheduler,
+        it, prep, current, state, destination, options, context, exchange, scheduler,
         si, proposal.exact, attempt_order, retire_source);
 
     if (!controlled)

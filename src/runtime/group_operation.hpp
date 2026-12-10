@@ -18,10 +18,9 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "backend/gate_group.hpp"
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
-#include "planner/execution_plan.hpp"
-#include "runtime/runtime.hpp"
 
 namespace compqsim {
 
@@ -32,7 +31,7 @@ class GroupOperation {
   // 绑定输入并提交上传/解码(流序,不等待);inputs 按组内槽位序
   //(调用方保证与 it.block_id(group, rank) 对应)。
   // Use the pipeline's validated payload bound, including Raw fallback.
-  GroupOperation(const Stage& stage, const StagePreparation& prep,
+  GroupOperation(const PreparedGateGroup& gates,
                  const BlockGroupIterator& it, std::uint64_t group,
                  const Options& options, ExecutionContext& context,
                  std::uint64_t capacity_bound,
@@ -71,8 +70,7 @@ class GroupOperation {
   void submit_gates();
   bool advance_pipeline(GroupOperation* successor);
 
-  const Stage* stage_ = nullptr;
-  const StagePreparation* prep_ = nullptr;
+  const PreparedGateGroup* gates_ = nullptr;
   const BlockGroupIterator* it_ = nullptr;
   std::uint64_t group_ = 0;
   unsigned workspace_bank_ = 0;

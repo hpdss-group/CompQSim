@@ -33,13 +33,13 @@ inline std::vector<const compqsim::compression::CompressedBlock*> group_inputs(
 
 // 构造组 g 的 GroupOperation 并轮询推进至完成,返回其输出块。
 inline std::vector<compqsim::compression::CompressedBlock> run_group_to_completion(
-    const compqsim::Stage& stage, const compqsim::StagePreparation& prep,
+    const compqsim::PreparedGateGroup& prep,
     const compqsim::BlockGroupIterator& it, std::uint64_t g,
     const compqsim::Options& options, compqsim::ExecutionContext& context,
     const compqsim::CompressedState& state) {
   const auto capacity_bound =
       compression::max_encoded_bytes(options.codec, it.layout().block_qubits);
-  compqsim::GroupOperation op(stage, prep, it, g, options, context, capacity_bound,
+  compqsim::GroupOperation op(prep, it, g, options, context, capacity_bound,
                               group_inputs(state, it, g), false);
   while (!op.advance()) {
   }

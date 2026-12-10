@@ -1222,8 +1222,6 @@ struct RateEncodeOptions {
 
   std::size_t live_quote_screen_limit=0;
   bool live_quote_screen_skipped=false;
-  bool early_live_quote_enabled=false;
-  bool early_live_quote_candidate=false;
   struct RateNomination {
     float half=0.f;
     float safe=0.f;
@@ -1232,11 +1230,8 @@ struct RateEncodeOptions {
 
   template<std::size_t Width>
   RateNomination nominate_rate_pitch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
-    using hippfpl::detail::RateChunkSample;
-    hippfpl::detail::RateInputWindow views{};
-    if (inputs.size() > views.capacity) return {};
-    for (std::size_t i = 0; i < inputs.size(); ++i)
-      views.blocks[i] = reinterpret_cast<const float*>(inputs[i].aos);
+    using hippfpl::detail::RateInputWindow;
+    if (inputs.size() > RateInputWindow::capacity) return {};
     // The scan at unit pitch is only for current-window energy and support.
     // Actual integer-range guards use the eventual selected pitch.
     scan_encode_batch<Width>(inputs, 1.f, scratch, true);
@@ -1279,57 +1274,29 @@ struct RateEncodeOptions {
     float seed = 0.f;
     if (!normalize_bound(double(std::sqrt(3.L * density)), seed)) return {};
 
-    constexpr auto offset = hippfpl::detail::RateInputWindow::capacity * sizeof(int);
-    const auto records = 4 * inputs.size();
-    if (scratch.bytes < offset + records * sizeof(RateChunkSample))
-      throw std::logic_error("compqsim: insufficient native rate probe scratch");
-    auto* topology = static_cast<int*>(scratch.data);
-    auto* results = reinterpret_cast<RateChunkSample*>(static_cast<char*>(scratch.data) + offset);
-    std::array<RateChunkSample, 4 * Width> measured{};
-    const auto count = static_cast<unsigned>(inputs.size());
-    float last_rate_half=0.f;
-    const auto read = [&](float half, bool measure_residuals) {
-      last_rate_half=half;
-      hippfpl::detail::submit_rate_probe(views, count, half, measure_residuals, topology, results, stream);
-      checked(hipMemcpyAsync(measured.data(), results, records * sizeof(RateChunkSample),
-                             hipMemcpyDeviceToHost, stream), "read rate probe sums");
+    const auto screen_live_quote = [&](RateNomination plan) {
+      if (!live_quote_screen_limit || !(plan.half>0.f)) return plan;
+      RateInputWindow views{};
+      for (std::size_t i = 0; i < inputs.size(); ++i)
+        views.blocks[i] = reinterpret_cast<const float*>(inputs[i].aos);
+      constexpr auto offset = RateInputWindow::capacity * sizeof(int);
+      const auto records = 4 * inputs.size();
+      if (scratch.bytes < offset + records * sizeof(unsigned))
+        throw std::logic_error("compqsim: insufficient native rate probe scratch");
+      auto* topology = static_cast<int*>(scratch.data);
+      auto* sampled_bytes = reinterpret_cast<unsigned*>(static_cast<char*>(scratch.data) + offset);
+      std::array<unsigned, 4 * Width> measured{};
+      hippfpl::detail::submit_rate_probe(views, static_cast<unsigned>(inputs.size()),
+                                         plan.half, topology, sampled_bytes, stream);
+      checked(hipMemcpyAsync(measured.data(), sampled_bytes, records * sizeof(unsigned),
+                             hipMemcpyDeviceToHost, stream), "read rate probe bytes");
       checked(hipStreamSynchronize(stream), "finish native window rate probe");
-    };
-    struct Estimate { long double loss, radius; };
-    const auto estimate = [&]() -> Estimate {
-      long double sum = 0., variance = 0., correction = 0., correction_variance = 0.;
-      for (std::size_t i = 0; i < inputs.size(); ++i) {
-        long double block = 0., squares = 0., delta = 0., delta_squares = 0.;
-        for (unsigned j = 0; j < 4; ++j) {
-          const auto& row = measured[4 * i + j];
-          // Raw chunks reconstruct the inputs exactly, so remove their
-          // hypothetical nearest-grid residual from the estimate.
-          const long double extra = row.near_error - row.uncompressed_grid_error;
-          delta += extra;
-          delta_squares += extra * extra;
-          for (long double scattered : row.dispersed_grid_errors) {
-            block += scattered;
-            squares += scattered * scattered;
-          }
-        }
-        sum += block;
-        correction += delta;
-        variance += (16.L / 15.L) * std::max(0.L, squares - block * block / 16.L);
-        correction_variance += (4.L / 3.L) * std::max(0.L, delta_squares - delta * delta / 4.L);
-      }
-      // 16 groups out of 256 for nearest residual, four full chunks out of
-      // 32 for the Raw correction. No hypothesis about error enters acceptance.
-      return {(16.L * sum + 8.L * correction) / energy,
-              std::sqrt(256.L * variance + 64.L * correction_variance) / energy};
-    };
 
-    const auto lower_live_quote_bytes = [&] {
       long double estimated=0., variance=0.;
       for (std::size_t i=0; i<inputs.size(); ++i) {
         long double sum=0., squares=0.;
         for (unsigned j=0; j<4; ++j) {
-          const auto& row=measured[4*i+j];
-          const long double bytes=row.near_bytes;
+          const long double bytes=measured[4*i+j];
           sum+=bytes;
           squares+=bytes*bytes;
         }
@@ -1338,13 +1305,9 @@ struct RateEncodeOptions {
         estimated+=std::min(8.L*sum,static_cast<long double>(n*sizeof(float2)));
         variance+=(4.L/3.L)*std::max(0.L,squares-sum*sum/4.L);
       }
-      return estimated+communication::kEnvelopePrefixSize*inputs.size()
+      const auto lower=estimated+communication::kEnvelopePrefixSize*inputs.size()
           -16.L*std::sqrt(variance);
-    };
-    const auto screen_live_quote = [&](RateNomination plan, bool measure_residuals) {
-      if (!live_quote_screen_limit || !(plan.half>0.f)) return plan;
-      if (plan.half!=last_rate_half) read(plan.half, measure_residuals);
-      plan.screened=lower_live_quote_bytes()>live_quote_screen_limit;
+      plan.screened=lower>live_quote_screen_limit;
       return plan;
     };
 
@@ -1372,24 +1335,11 @@ struct RateEncodeOptions {
       ++budget_counters.shifted_moments;
       // A structure challenger can still be screened at the nominated
       // pitch, using the ordinary rate estimate as a heuristic only.
-      return screen_live_quote({half, safe}, false);
+      return screen_live_quote({half, safe});
     }
-    read(seed, true);
-    const auto near = estimate();
-    const auto upper = near.loss + 2.L * near.radius;
-    if (early_live_quote_enabled && upper>=target) {
-      // The proposed nearest grid is as fine as the seed or finer. Leave
-      // one bit per active scalar of headroom in the heuristic byte screen.
-      const long double headroom=support/8.L;
-      early_live_quote_candidate=lower_live_quote_bytes()>live_quote_screen_limit+headroom;
-      if (early_live_quote_candidate) return {seed,0.f,true};
-    }
-    float safe = 0.f, candidate = 0.f;
-    const auto cap = density * abs_free_offer[1];
-    normalize_bound(double(std::sqrt(cap)), safe);
-    if (!(upper > 0.) ||
-        !normalize_bound(double(seed * std::sqrt(target / upper)), candidate)) candidate = seed;
-    return screen_live_quote({candidate, safe}, true);
+    float safe = 0.f;
+    normalize_bound(double(std::sqrt(density * abs_free_offer[1])), safe);
+    return screen_live_quote({seed, safe});
   }
 
   bool certify_abs_free_window() {
@@ -2038,27 +1988,12 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
 #endif
 }
 
-void PlanarCodec::configure_live_quote_screen(std::size_t real_bytes, bool allow_early) {
+void PlanarCodec::configure_live_quote_screen(std::size_t real_bytes) {
 #if COMPQSIM_HIPPFPL
-  static const bool early_enabled=[] {
-    const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_FAST_LIVE_GATE");
-    return value && std::string_view(value)=="1";
-  }();
   impl_->live_quote_screen_limit=real_bytes;
   impl_->live_quote_screen_skipped=false;
-  impl_->early_live_quote_enabled=real_bytes && allow_early && early_enabled;
-  impl_->early_live_quote_candidate=false;
 #else
   (void)real_bytes;
-  (void)allow_early;
-#endif
-}
-
-bool PlanarCodec::live_quote_early_candidate() const {
-#if COMPQSIM_HIPPFPL
-  return impl_->early_live_quote_candidate;
-#else
-  return false;
 #endif
 }
 

@@ -83,8 +83,7 @@ class PlanarCodec {
                                   void (*after_submit)(void*) = nullptr, void* user = nullptr);
   std::size_t inspect_budget_packet_bytes(const std::vector<ConstComplexView>&,
                                           std::vector<std::size_t>& sizes);
-  void configure_live_quote_screen(std::size_t real_bytes, bool allow_early=false);
-  bool live_quote_early_candidate() const;
+  void configure_live_quote_screen(std::size_t real_bytes);
   bool live_quote_screen_skipped() const;
   void discard_budget_packet();
   // Outputs the final budget-window moments only on its validated last block.

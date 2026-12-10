@@ -13,14 +13,6 @@ struct RateInputWindow {
   const float* blocks[capacity]{};
 };
 
-struct RateChunkSample {
-  double near_error, uncompressed_grid_error;
-  double dispersed_grid_errors[4];
-  unsigned near_bytes;
-};
-
-// Count is the number of live 16q AoS blocks. Four results per block are
-// written to device scratch, immediately after the temporary topology array.
 // Per-block input summaries from the existing template screen. The route
 // sampler and screen share these records on the same device stream.
 struct RealRouteInput { double norm, imag; unsigned live, viable; };
@@ -35,8 +27,8 @@ inline constexpr unsigned real_route_records = 3 * real_route_samples;
 void submit_real_route(const float* values, unsigned blocks, RealRouteOffer offer,
                        const RealRouteInput*, RealRouteChunk*, hipStream_t stream);
 
+// Four byte-count estimates are written per live 16q AoS block.
 void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
-                       bool measure_residuals, int* topology, RateChunkSample* samples,
-                       hipStream_t stream);
+                       int* topology, unsigned* sampled_bytes, hipStream_t stream);
 
 }  // namespace hippfpl::detail

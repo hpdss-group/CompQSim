@@ -184,26 +184,10 @@ inline long double exp_tail(long double x) {
   return a*a*a*a*a/60.L;
 }
 
-inline long double credit(long double direction, const Moments& m,
-                          long double norm_slope=0.L) {
-  if (norm_slope>0.L) return direction*m.n+norm_slope*(m.q-m.n)-m.error;
-  return direction*m.q-m.error;
-}
-
 inline long double allowance(long double direction, long double n, long double available_credit) {
   const long double energy = direction*n;
   if (mode()==Mode::legacy_credit) return energy+std::max(0.L, available_credit);
   return energy;
-}
-
-inline bool accepts(const Moments& m, long double direction, long double lo, long double hi,
-                    long double budget, long double norm_slope=0.L) {
-  if (!m.valid || !std::isfinite(m.n) || !std::isfinite(m.q) || !std::isfinite(m.error) ||
-      !std::isfinite(budget) || m.n<0. || m.q<0. || m.error<0.) return false;
-  if (m.error==0. && m.n==m.q) return true;
-  if (!(m.n>0. && m.q>0. && lo*m.n<=m.q && m.q<=hi*m.n)) return false;
-  const auto slope=norm_slope>0.L ? norm_slope : direction;
-  return m.error-slope*(m.q-m.n)<=budget;
 }
 
 }  // namespace compqsim::compression::unified_window

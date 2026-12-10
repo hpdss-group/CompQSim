@@ -488,14 +488,12 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   void finalize_orbit_alias_group(std::uint64_t group, std::vector<compression::CompressedBlock>& blocks) override {
-    if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
-        collect_quality_ && !exact_trial_) {
-      const auto direction=unified_charge_direction();
-      orbit_alias_trial_.finish_group(group,blocks,trial_quality_, &unified_credit_,direction,
-          window_quality_offer_[1],window_quality_offer_[2],
-          unified_affine_slope_,unified_guarded_group_credit_,unified_stage_gain_cap_);
-    } else orbit_alias_trial_.finish_group(group,blocks,trial_quality_);
-    if (shadow_debit_enabled() && collect_quality_ && !exact_trial_) {
+    if (!collect_quality_ || exact_trial_)
+      throw std::logic_error("compqsim: alias publication requires a certified compression stage");
+    orbit_alias_trial_.finish_group(group,blocks,trial_quality_,unified_credit_,unified_charge_direction(),
+        window_quality_offer_[1],window_quality_offer_[2],
+        unified_affine_slope_,unified_guarded_group_credit_,unified_stage_gain_cap_);
+    if (shadow_debit_enabled()) {
       for (const auto& block : blocks) {
         if (const auto* alias=std::get_if<compression::OrbitAliasParams>(&block.meta.params))
           std::fprintf(stderr,"SHADOW_ALIAS stage=%zu block=%llu owner=%llu bytes=%llu\n",

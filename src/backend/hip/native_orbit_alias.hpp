@@ -120,13 +120,12 @@ class Trial {
 
   void finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
                     std::vector<compression::BlockQuality>& quality,
-                    long double* credit=nullptr, long double direction=0., long double lo=1., long double hi=1.,
-                    long double norm_slope=0.L,
-                    long double incoming_guarded_credit=0.L, long double stage_gain_cap=-1.L) {
+                    long double& credit, long double direction, long double lo, long double hi,
+                    long double norm_slope,
+                    long double incoming_guarded_credit, long double stage_gain_cap) {
     if (!enabled() || outputs.empty() || quality.size()<outputs.size()) return;
     const auto first = quality.size()-outputs.size();
     namespace uw = compression::unified_window;
-    const bool guarded=credit && uw::guarded_requested();
     // Check all replacements before changing admitted packets or credit.
     const auto install_group = [&](bool within_group) {
       const auto count=outputs.size();
@@ -156,33 +155,18 @@ class Trial {
       if (replacements.empty()) return;
       uw::Moments aggregate;
       for (const auto& block : proposed) aggregate.add(block.moments);
-      long double delta=0.L;
       uw::GuardedCreditUpdate update;
-      if (guarded) {
-        if (!uw::guarded_proposal_accepts(aggregate,direction,norm_slope,lo,hi,
-                                         incoming_guarded_credit,stage_gain_cap,&update)) {
-          ++batch_alias_missed_;
-          return;
-        }
-      } else {
-        uw::Moments total;
-        for (std::size_t i=first; i<quality.size(); ++i) total.add(quality[i].moments);
-        const auto original_group_credit=uw::credit(direction,total,norm_slope);
-        delta=uw::credit(direction,aggregate,norm_slope)-original_group_credit;
-        const auto incoming=*credit-original_group_credit;
-        const auto budget=direction*aggregate.n+std::max(0.L,incoming);
-        if (!uw::accepts(aggregate,direction,lo,hi,budget,norm_slope) || *credit+delta<0.) {
-          ++batch_alias_missed_;
-          return;
-        }
+      if (!uw::guarded_proposal_accepts(aggregate,direction,norm_slope,lo,hi,
+                                       incoming_guarded_credit,stage_gain_cap,&update)) {
+        ++batch_alias_missed_;
+        return;
       }
       for (const auto& entry : replacements) {
         if (!replace(outputs[entry.output],entry.owner,entry.zero))
           throw std::logic_error("alias packet size disagreed with certified group quote");
         quality[first+entry.output]=proposed[entry.output];
       }
-      if (guarded) *credit=update.balance;
-      else *credit+=delta;
+      credit=update.balance;
       ++batch_alias_kept_;
       batch_alias_packets_+=replacements.size();
     };
@@ -191,16 +175,7 @@ class Trial {
       return;
     }
     if (!group_xor_) {
-      if (credit) {
-        install_group(true);
-        return;
-      }
-      for (unsigned i=0; i<outputs.size(); ++i) {
-        if (!host_equal_[i]) continue;
-        const auto owner = i^slot_xor_;
-        if (replace(outputs[i],owner,outputs[owner].meta.codec==compression::kCodecZero))
-          quality[first+i] = quality[first+owner];
-      }
+      install_group(true);
       return;
     }
     if (!(group & pivot_)) {
@@ -212,15 +187,7 @@ class Trial {
     }
     if (!owner_ready_ || host_equal_.size()!=outputs.size() || owner_quality_.size()!=outputs.size() ||
         owner_zero_.size()!=outputs.size() || ids_.size()!=outputs.size()) return;
-    if (credit) {
-      install_group(false);
-    } else {
-      for (unsigned i=0; i<outputs.size(); ++i) {
-        if (!host_equal_[i]) continue;
-        const auto owner = i^slot_xor_;
-        if (replace(outputs[i],owner,owner_zero_[owner])) quality[first+i] = owner_quality_[owner];
-      }
-    }
+    install_group(false);
     owner_ready_ = false;
   }
 

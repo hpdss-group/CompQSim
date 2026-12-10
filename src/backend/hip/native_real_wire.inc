@@ -22,8 +22,6 @@ struct Stats {
   unsigned preview_readbacks = 0;
   unsigned budget_stock_quotes = 0, budget_stock_feasible = 0;
   unsigned budget_stock_range = 0, budget_stock_unfeasible = 0, budget_stock_won = 0;
-  unsigned exact_real_stock_deferred = 0;
-  unsigned live_prepack_priced = 0, live_pack_avoided = 0;
   unsigned direct_windows = 0, direct_no_budget = 0, direct_range = 0;
   unsigned direct_first_pass = 0, direct_norm_refined = 0;
   unsigned direct_corrected_pass = 0, direct_kept = 0;
@@ -509,16 +507,6 @@ static __global__ void measure_exact_real_stock(const float2* source,
   }
 }
 
-inline bool label_range(double source_norm, float bound) {
-  return std::sqrt(source_norm) * double(.5f / bound) < 0x1p31 * (1. - 0x1p-20);
-}
-
-inline double minimum_grid(double source_norm) {
-  // Guard the rounded reciprocal and the signed integer conversion in QABS.
-  return std::max(double(std::numeric_limits<float>::min()),
-                  std::sqrt(source_norm) / (2. * 0x1p31 * (1. - 0x1p-18)));
-}
-
 struct RealPreview { Initial total; double lattice, lattice_cross; std::uint64_t bytes; };
 
 extern "C" void compqsim_final_proof_epoch(std::size_t*,unsigned*);
@@ -649,7 +637,6 @@ std::uint64_t budget_quote_exact_real(State& p,const float2* source,unsigned blo
   auto& stats=p.real_stats;
   ++stats.budget_stock_quotes;
   ++stats.stock_quotes;
-  p.live_real_reference_raw=false;
   const auto raw=std::uint64_t(blocks)*(pinned::kEnvelopeBytes+pinned::kBlockBytes);
   // Fitting has consumed its pilot sums. The Real packet moments stay intact.
   const auto chunks=blocks*pinned::kChunksPerBlock;
@@ -680,7 +667,6 @@ std::uint64_t budget_quote_exact_real(State& p,const float2* source,unsigned blo
   }
   if (first.bytes==invalid_stock_quote) ++stats.budget_stock_range;
   else ++stats.budget_stock_unfeasible;
-  p.live_real_reference_raw=true;
   return raw;
 }
 
@@ -700,16 +686,14 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   if (observed.imaginary_bits || !(observed.n > 0.) || !std::isfinite(observed.n)) return false;
   ++stats.eligible;
   const auto start = std::chrono::steady_clock::now();
-  double live_prepack_ms=0.;
   const auto elapsed = [&] {
-    return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now() - start).count()
-        - live_prepack_ms;
+    return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now() - start).count();
   };
   const auto reject = [&](unsigned& counter) { ++counter; stats.ms += elapsed(); return false; };
 
   float stock_grid = 0.f;
   const bool prekey_real=p.shared_prekey_real;
-  static const bool triangle_ledger=compression::triangle_comparison_requested();
+  const bool deterministic_prekey=prekey_real && deterministic_prekey_route_enabled();
   const bool budget_stock=!prekey_real && p.real_budget_quote;
   const bool stock_grid_valid = !budget_stock && normalize_bound(stock_bound, stock_grid);
   float bound = stock_grid;
@@ -719,11 +703,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     target_norm = std::clamp(1., p.offer.norm_lo, p.offer.norm_hi) * observed.n;
     const double real_budget = real_nominal_allowance(p.offer,observed.n);
     if (!(real_budget > 0.) || !observed.active) return reject(stats.direct_no_budget);
-    // QABS spacing is 2*bound. A uniform cell has mean squared error bound^2/3.
-    // Nonzero real support is at most observed.active. This model only proposes a grid.
-    const auto grid_floor = minimum_grid(observed.n);
-    const double model_grid = std::sqrt(3. * real_budget / double(observed.active));
-    if (!normalize_bound(std::max(model_grid, grid_floor), bound) || !label_range(observed.n, bound))
+    if (!real_nearest_pitch(observed.n,observed.active,real_budget,bound))
       return reject(stats.direct_range);
   } else if (!stock_grid_valid) return reject(stats.rate_fallback);
   std::uint64_t stock_bytes = 0;
@@ -732,22 +712,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   if (!direct && (!preview || !label_range(observed.n, stock_grid)))
     stock_bytes = quote_stock(p, source, blocks, stock_grid);
   if (!direct && stock_bytes == invalid_stock_quote) return reject(stats.rate_fallback);
-
-  float quoted_bound=0.f;
-  const auto comparable_stock=[&] {
-    if (budget_stock) {
-      if (!(bound>=FLT_MIN)) return invalid_stock_quote;
-      if (bound!=quoted_bound) {
-        stock_bytes=budget_quote_exact_real(p,source,blocks,bound);
-        quoted_bound=bound;
-      }
-    } else {
-      if (!stock_grid_valid) return invalid_stock_quote;
-      if (!stock_bytes) stock_bytes=quote_stock(p,source,blocks,stock_grid);
-    }
-    return stock_bytes;
-  };
-
 
   auto* real = reinterpret_cast<float*>(p.reps.data);
   const auto scalars = std::size_t(blocks) * kIn;
@@ -759,7 +723,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   const float deterministic_bound=bound;
   bool shifted=false;
   hippfpl::detail::DGrid grid{};
-  if (dither_enabled && direct && preview && scalars<2147483647u) {
+  if (!deterministic_prekey && dither_enabled && direct && preview && scalars<2147483647u) {
     float proposed=0.f;
     if (p.real_preview_readback && real_dither_pitch(observed.n,observed.active,p.offer,proposed)) {
       ++stats.dither_tried;
@@ -769,7 +733,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       grid={real_dither_key(),real_dither_key(),true,true};
     } else ++stats.dither_range;
   }
-  if (prekey_real && !shifted) {
+  if (prekey_real && !deterministic_prekey && !shifted) {
     // Admission may fail before entropy is read. Let the unchanged Generic
     // path nominate its own grid and apply its normal local quality fallback.
     ++p.shared_no_plan;
@@ -919,8 +883,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     if (direction_bad && norm_bad) ++stats.direction_and_norm;
     return reject(stats.quality_fallback);
   };
-  const bool route_queued=preview && p.route_at_real_preview && p.templates &&
-      p.templates->launch_preview_real_route(source,blocks);
   auto candidate = read_preview(direct && !common_gain,joint);
   if (shifted) {
     const auto& total=candidate.total;
@@ -935,7 +897,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       ++stats.dither_quality;
       // The shifted preview has drained the Real stream. Generic can
       // encode the original window after this rejection.
-      if (prekey_real && !triangle_ledger) return reject_quality(total);
+      if (prekey_real) return reject_quality(total);
       shifted=false;
       bound=deterministic_bound;
       preview_labels();
@@ -943,11 +905,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     }
   }
 
-  // The existing first Real preview wait also completes the route samples.
-  if (route_queued) {
-    p.live_real_route=p.templates->read_preview_real_route(blocks);
-    p.route_real+=p.live_real_route==RealBudgetRoute::kReal;
-  }
   bool joint_corrected = false;
   if (direct && feasible(candidate.total)) {
     ++stats.direct_first_pass;
@@ -996,42 +953,16 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   const auto& total = candidate.total;
   const auto stored_bytes = candidate.bytes;
   if (!feasible(total)) return reject_quality(total);
-  // The same-grid estimate is no longer needed when the caller will
-  // compare the resulting Real packet with the live budget packet.
-  const bool deferred_stock=budget_stock && p.defer_real_stock && !stock_bytes;
-  const auto stock=prekey_real ? 0u : deferred_stock
-      ? std::uint64_t(blocks)*(pinned::kEnvelopeBytes+pinned::kBlockBytes)
-      : comparable_stock();
-  if (stock==invalid_stock_quote) { stats.dither_rate_lost+=shifted; return reject(stats.rate_fallback); }
-  if (!prekey_real && stored_bytes >= stock) { stats.dither_rate_lost+=shifted; return reject(stats.rate_fallback); }
-
-  bool priced_before_pack=false;
-  // The preview gives a per-block byte count using the exact Real format.
-  if (deferred_stock && p.live_real_stock_wins && preview) {
-    std::uint64_t preview_bytes=0;
-    for (unsigned i=0;i<blocks;++i) {
-      const auto& size=p.host_sizes[i];
-      const bool nonzero=size.kind!=real_pfpl::zero_block;
-      preview_bytes+=pinned::kEnvelopeBytes+size.stored+
-          (nonzero ? pinned::kParameterBytes : 0u);
-    }
-    if (preview_bytes==stored_bytes) {
-      priced_before_pack=true;
-      ++stats.live_prepack_priced;
-      const auto quote_started=std::chrono::steady_clock::now();
-      const bool real_only=real_budget_route_enabled() && p.live_real_route==RealBudgetRoute::kReal;
-      p.routed_real+=real_only;
-      const bool stock_won=!real_only && p.live_real_stock_wins(p.budget_stock_quote_user,preview_bytes);
-      live_prepack_ms=std::chrono::duration<double,std::milli>(
-          std::chrono::steady_clock::now()-quote_started).count();
-      if (stock_won) {
-        stats.dither_rate_lost+=shifted;
-        p.live_stock_selected_before_pack=true;
-        ++stats.exact_real_stock_deferred;
-        ++stats.live_pack_avoided;
-        stats.ms+=elapsed();
-        return false;
-      }
+  if (!prekey_real) {
+    // Legacy stock mode compares against its fixed grid. Certified Real
+    // windows already selected their route before this preview.
+    if (budget_stock) stock_bytes=bound>=FLT_MIN ? budget_quote_exact_real(p,source,blocks,bound)
+                                                : invalid_stock_quote;
+    else if (!stock_grid_valid) stock_bytes=invalid_stock_quote;
+    else if (!stock_bytes) stock_bytes=quote_stock(p,source,blocks,stock_grid);
+    if (stock_bytes==invalid_stock_quote || stored_bytes>=stock_bytes) {
+      stats.dither_rate_lost+=shifted;
+      return reject(stats.rate_fallback);
     }
   }
 
@@ -1065,7 +996,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     stats.shared_forced_general+=shared_wire.force_general;
   }
   const auto duration = elapsed();
-  std::uint64_t actual_bytes=0;
   for (unsigned i = 0; i < blocks; ++i) {
     const auto size = p.host_sizes[i];
     auto& out = p.results[i];
@@ -1083,14 +1013,10 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       out.stats.native_compress_calls = 1;
       out.stats.native_streams = 1;
     }
-    if (priced_before_pack)
-      actual_bytes+=communication::envelope_header_size(out.meta)+out.meta.payload_len;
     out.quality = quality(p.host_totals[i]);
     out.stats.prepared_quality = true;
     out.stats.compress_ms = i ? 0. : duration;
   }
-  if (priced_before_pack && actual_bytes!=stored_bytes)
-    throw std::logic_error("compqsim: prepack Real preview disagrees with committed bytes");
   ++stats.kept;
   stats.dither_kept+=shifted;
   real_proof.published_candidate=true;
@@ -1101,15 +1027,11 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     stats.dither_unmixed_blocks+=unmixed_blocks;
     stats.dither_rice_saved+=rice_saved;
   }
-  stats.budget_stock_won+=budget_stock && !deferred_stock;
-  if (deferred_stock) {
-    p.live_real_stock_deferred=!priced_before_pack;
-    ++stats.exact_real_stock_deferred;
-  } else if (budget_stock) p.live_real_reference=stock;
+  stats.budget_stock_won+=budget_stock;
   stats.direct_kept += direct;
   stats.joint_kept += joint_corrected;
   stats.stored += stored_bytes;
-  if (!prekey_real && !deferred_stock) stats.saved += stock - stored_bytes;
+  if (!prekey_real) stats.saved += stock_bytes - stored_bytes;
   stats.ms += duration;
   return true;
 }
@@ -1185,11 +1107,6 @@ inline void report(Stats& stats) {
         stats.budget_stock_quotes,stats.budget_stock_feasible,stats.budget_stock_range,
         stats.budget_stock_unfeasible,stats.budget_stock_won);
   }
-  if (stats.live_prepack_priced)
-    std::fprintf(stderr,"REAL_PREPACK_BUDGET_QUOTE compared=%u packs_avoided=%u\n",
-                 stats.live_prepack_priced,stats.live_pack_avoided);
-  if (stats.exact_real_stock_deferred)
-    std::fprintf(stderr,"REAL_DEFERRED_BUDGET_QUOTE accepted=%u\n",stats.exact_real_stock_deferred);
   std::fprintf(stderr, "REAL_ENCODE windows=%u eligible=%u exact_real=%u kept=%u "
       "quality_fallback=%u rate_fallback=%u direction_only=%u norm_only=%u direction_and_norm=%u "
       "previews=%u packs=%u stock_quotes=%u stock_cached=0 "

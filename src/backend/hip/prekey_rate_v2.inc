@@ -10,10 +10,15 @@ struct SharedRoutePitch {
 
 SharedRoutePitch shared_route_pitch(hippfpl::detail::RealRouteOffer offer,unsigned blocks,
                                    double norm,unsigned active,long double affine,
-                                   NativeStructureCodec::Offer real_offer) {
+                                   NativeStructureCodec::Offer real_offer,bool shifted) {
   if (!active || !std::isfinite(norm) || !(norm>0.)) return {};
   SharedRoutePitch plan;
-  if (!real_codec::real_dither_pitch(norm,active,real_offer,plan.real)) plan.real=0.f;
+  if (shifted) {
+    if (!real_codec::real_dither_pitch(norm,active,real_offer,plan.real)) plan.real=0.f;
+  } else if (!real_codec::real_nearest_pitch(norm,active,real_codec::real_nominal_allowance(real_offer,norm),
+                                            plan.real)) {
+    plan.real=0.f;
+  }
 
   const long double slots=static_cast<long double>(blocks)*kIn;
   const long double slot_energy=offer.stage_amplitudes
@@ -23,6 +28,15 @@ SharedRoutePitch shared_route_pitch(hippfpl::detail::RealRouteOffer offer,unsign
     mass=offer.mass_mode==1 ? static_cast<long double>(offer.stage_energy)*active/(2.L*offer.stage_amplitudes)
                            : slot_energy;
   const double target=std::min(std::nextafter(1.,0.),double(offer.direction*mass/norm));
+  if (!shifted) {
+    // Quote the same initial deterministic pitch as the actual Generic
+    // encoder. That encoder retains its own safe-grid and exact fallbacks.
+    const auto density=static_cast<long double>(target)*norm/active;
+    float stock=0.f;
+    if (normalize_bound(double(std::sqrt(3.L*density)),stock) && real_codec::label_range(norm,stock))
+      plan.stock=stock;
+    return plan;
+  }
   const auto stock_cap=std::min(static_cast<long double>(target)*norm*offer.norm_lo,
       (affine>0.L ? affine : static_cast<long double>(offer.direction))*norm+std::max(0.L,real_offer.credit));
   const auto support=static_cast<long double>(active);
@@ -32,16 +46,19 @@ SharedRoutePitch shared_route_pitch(hippfpl::detail::RealRouteOffer offer,unsign
 }
 
 __device__ unsigned shared_label_rate(const unsigned* labels,native_bit_rate::Chunk* bit_rows,
-                                      unsigned* bit_scratch,real_pfpl::RicePlan* rice,unsigned* rice_extent) {
+                                      unsigned* bit_scratch,real_pfpl::RicePlan* rice,unsigned* rice_extent,
+                                      bool use_rice) {
   native_bit_rate::quote_label_bytes(labels,bit_rows,bit_scratch);
   __syncthreads();
   const auto bits=bit_rows[blockIdx.x].bytes;
-  return bits>real_pfpl::batch_rice_min && bits<CS ? min(bits,real_pfpl::rice_chunk_quote(labels,rice,rice_extent)) : bits;
+  return use_rice && bits>real_pfpl::batch_rice_min && bits<CS
+      ? min(bits,real_pfpl::rice_chunk_quote(labels,rice,rice_extent)) : bits;
 }
 
-__global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source,unsigned blocks,
+template<bool Shifted>
+__global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source,
     SharedRoutePitch pitch,const pattern::ScreenEnergy* input,native_bit_rate::Chunk* bit_rows,
-    hippfpl::detail::RealRouteChunk* output) {
+    hippfpl::detail::RealRouteChunk* output,bool stock_rice) {
   using namespace hippfpl::detail;
   constexpr unsigned count=real_pfpl::kChunkScalars;
   const auto ix=blockIdx.x,block=ix/real_route_records,record=ix%real_route_records;
@@ -53,31 +70,39 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
     return;
   }
 
-  // Two disjoint fixed positions per block. Deterministic shifts spread the
-  // label thresholds in a probe without observing either production key.
+  // Two disjoint fixed positions per block. Fixed probe keys in the shifted
+  // arm spread the thresholds without observing either production key.
   const unsigned chunk=(5u*block+3u)%8u+8u*sample;
   const unsigned first=block*kIn+chunk*count;
   const bool dense=input[block].live==kIn;
   DGrid probe{sample ? 1306047253u : 815729377u,
               sample ? 413185561u : 795842697u,true,!stock || !dense,
               stock && dense ? dgrid_odd_zero : 0u};
-  __shared__ unsigned words[count],bit_scratch[native_bit_rate::kQuoteScratchWords];
+  __shared__ unsigned words[Shifted ? count : 2u*count],bit_scratch[native_bit_rate::kQuoteScratchWords];
   __shared__ real_pfpl::RicePlan rice[real_pfpl::batch_rice_groups];
   __shared__ unsigned rice_extent;
   for (unsigned i=threadIdx.x;i<count;i+=TPB) {
     const auto coord=stock ? 2u*first+(kind-1u)*count+i : first+i;
     const auto x=stock && (coord&1u) ? 0.f : source[stock ? coord/2u : coord].x;
-    words[i]=dgrid_word(x,2.f*half,probe,coord);
+    if constexpr (Shifted) words[i]=dgrid_word(x,2.f*half,probe,coord);
+    else words[count+i]=__float_as_uint(x);
   }
   __syncthreads();
-  auto bytes=shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent);
+  if constexpr (!Shifted) {
+    int extent=CS;
+    d_QABS_4(extent,reinterpret_cast<byte*>(words+count),reinterpret_cast<byte*>(words),
+             half,std::numeric_limits<float>::infinity());
+    __syncthreads();
+  }
+  // The deterministic Real carrier uses BIT/RZE. Generic also permits Rice.
+  auto bytes=shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent,Shifted || (stock && stock_rice));
   // The Real carrier permits unmixed only for a block with no original zeros.
-  if (!stock && dense) {
+  if (Shifted && !stock && dense) {
     __syncthreads();
     for (unsigned i=threadIdx.x;i<count;i+=TPB)
       if (words[i] && words[i]<0x800000u) --words[i];
     __syncthreads();
-    bytes=min(bytes,shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent));
+    bytes=min(bytes,shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent,true));
   }
   if (!threadIdx.x) output[ix]={bytes,1u,half};
 }

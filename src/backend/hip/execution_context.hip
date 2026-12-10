@@ -90,9 +90,6 @@ class HipExecutionContext : public ExecutionContext {
       if (std::getenv(retired))
         throw std::invalid_argument(std::string("compqsim: retired experiment option: ") + retired);
     }
-    const auto* live_quote = std::getenv("COMPQSIM_PFPL_REAL_LIVE_QUOTE");
-    if (live_quote && (std::strcmp(live_quote, "audit") == 0 || std::strcmp(live_quote, "raw") == 0))
-      throw std::invalid_argument("compqsim: PFPL Real live quote audit and raw modes are retired");
     layout_b_ = plan.layout.block_qubits;
     if (layout_b_ >= 29) {
       throw std::invalid_argument("compqsim: FP32 Raw block exceeds the u32 payload limit");
@@ -628,26 +625,13 @@ class HipExecutionContext : public ExecutionContext {
           static_cast<unsigned long long>(unified_batches_),
           static_cast<unsigned long long>(unified_structure_rejected_),unified_credit_);
     unified_batches_=unified_structure_rejected_=0;
-    const auto& q=live_real_quote_;
-    if (q.windows)
-      std::fprintf(stderr,"REAL_LIVE_QUOTE windows=%zu raw_reference=%zu real_wins=%zu stock_wins=%zu "
-                          "selected_stock=%zu reference_bytes=%llu stock_bytes=%llu real_bytes=%llu "
-                          "false_win_bytes=%llu raw_reference_stock=%llu raw_reference_budget=%llu ms=%.6f\n",
-          q.windows,q.raw_reference,q.real_wins,q.stock_wins,q.selected_stock,
-          static_cast<unsigned long long>(q.reference_bytes),static_cast<unsigned long long>(q.stock_bytes),
-          static_cast<unsigned long long>(q.real_bytes),static_cast<unsigned long long>(q.false_win_bytes),
-          static_cast<unsigned long long>(q.raw_reference_stock),
-          static_cast<unsigned long long>(q.raw_reference_budget),q.ms);
-    if (q.screened)
-      std::fprintf(stderr,"REAL_LIVE_SCREEN skipped=%zu full_quotes=%zu\n",q.screened,q.windows);
     const auto& stock=structure_stock_stats_;
     if (stock.calls)
-      std::fprintf(stderr,"PFPL_STRUCTURE_STOCK calls=%zu prepared=%zu screened=%zu reused=%zu "
+      std::fprintf(stderr,"PFPL_STRUCTURE_STOCK calls=%zu prepared=%zu screened=%zu reused=0 "
                          "committed=%zu discarded=%zu ms=%.6f\n",
-                   stock.calls,stock.prepared,stock.screened,stock.reused,stock.committed,stock.discarded,
+                   stock.calls,stock.prepared,stock.screened,stock.committed,stock.discarded,
                    stock.ms);
     structure_stock_stats_={};
-    live_real_quote_={};
     if (shadow_debit_enabled())
       std::fprintf(stderr,"SHADOW_STAGE_END stage=%zu windows=%zu\n",shadow_stage_,shadow_window_);
     if (auto* codec = codecs_.codec()) codec->report_native_trial();
@@ -726,9 +710,9 @@ class HipExecutionContext : public ExecutionContext {
         encoded=exact_trial_ ? codecs_.codec()->encode_raw(input) : codecs_.codec()->encode(input,trial_bound_);
       }
     }
-    if (prepared && !live_stock_sizes_.empty() &&
-        communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=live_stock_sizes_[slot])
-      throw std::logic_error("compqsim: live PFPL byte quote disagrees with committed packet");
+    if (prepared && !quoted_stock_sizes_.empty() &&
+        communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=quoted_stock_sizes_[slot])
+      throw std::logic_error("compqsim: PFPL byte quote disagrees with committed packet");
     if (prepared) ++encode_batch_next_;
     if (encoded.quality.moments.nonfinite != 0)
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
@@ -812,14 +796,7 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t shadow_quote_bytes_=0;
   double shadow_quote_e_=-1.;
 
-  struct LiveRealQuote {
-    std::size_t windows=0, raw_reference=0, real_wins=0, stock_wins=0, selected_stock=0;
-    std::size_t screened=0;
-    std::uint64_t reference_bytes=0, stock_bytes=0, real_bytes=0;
-    std::uint64_t false_win_bytes=0, raw_reference_stock=0, raw_reference_budget=0;
-    double ms=0.;
-  } live_real_quote_;
-  std::vector<std::size_t> live_stock_sizes_;
+  std::vector<std::size_t> quoted_stock_sizes_;
 
 
   struct StructureStockPacket {
@@ -828,7 +805,7 @@ class HipExecutionContext : public ExecutionContext {
     std::vector<std::size_t> sizes;
   } structure_stock_packet_;
   struct StructureStockStats {
-    std::size_t calls=0, prepared=0, screened=0, reused=0, committed=0, discarded=0;
+    std::size_t calls=0, prepared=0, screened=0, committed=0, discarded=0;
     double ms=0.;
   } structure_stock_stats_;
 
@@ -836,20 +813,15 @@ class HipExecutionContext : public ExecutionContext {
     return static_cast<HipExecutionContext*>(user)->prepare_structure_budget_stock(candidate_bytes);
   }
 
-  std::uint64_t prepare_structure_budget_stock(std::uint64_t candidate_bytes,
-                                               bool use_live_screen=false) {
+  std::uint64_t prepare_structure_budget_stock(std::uint64_t candidate_bytes) {
     auto& packet=structure_stock_packet_;
     auto& stats=structure_stock_stats_;
     ++stats.calls;
-    if (packet.bytes) {
-      ++stats.reused;
-      return packet.bytes;
-    }
     static const bool enable_screen=[] {
       const auto* value=std::getenv("COMPQSIM_PFPL_TEMPLATE_BUDGET_SCREEN");
       return value && std::strcmp(value,"1")==0;
     }();
-    const bool screen=candidate_bytes && (use_live_screen ? live_real_quote_mode()==4 : enable_screen);
+    const bool screen=candidate_bytes && enable_screen;
     const auto started=std::chrono::steady_clock::now();
     auto* codec=codecs_.codec();
     if (screen) codec->configure_live_quote_screen(candidate_bytes);
@@ -878,122 +850,12 @@ class HipExecutionContext : public ExecutionContext {
     ++structure_stock_stats_.discarded;
   }
 
-  void select_structure_budget_stock(std::size_t& streams) {
-    if (!structure_stock_packet_.bytes) return;
-    streams=structure_stock_packet_.streams;
-    live_stock_sizes_.swap(structure_stock_packet_.sizes);
+  std::size_t select_structure_budget_stock() {
+    const auto streams=structure_stock_packet_.streams;
+    quoted_stock_sizes_.swap(structure_stock_packet_.sizes);
     structure_stock_packet_={};
     ++structure_stock_stats_.committed;
-  }
-
-  static int live_real_quote_mode() {
-    static const auto mode=[] {
-      const auto* value=std::getenv("COMPQSIM_PFPL_REAL_LIVE_QUOTE");
-      if (value && std::strcmp(value,"select")==0) return 2;
-      if (value && std::strcmp(value,"screen")==0) return 4;
-      return 0;
-    }();
-    return mode;
-  }
-
-  static bool defer_real_quote() {
-    static const bool enabled=[] {
-      const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_DEFER_REAL_QUOTE");
-      return value && std::strcmp(value,"1")==0;
-    }();
-    const auto mode=live_real_quote_mode();
-    return enabled && mode!=0;
-  }
-
-  static bool defer_real_pack() {
-    static const bool enabled=[] {
-      const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_DEFER_REAL_PACK");
-      return value && std::strcmp(value,"1")==0;
-    }();
-    return enabled && defer_real_quote();
-  }
-
-  static bool price_real_before_pack(void* user,std::uint64_t bytes) {
-    return static_cast<HipExecutionContext*>(user)->live_stock_wins_before_real_pack(bytes);
-  }
-
-  bool live_stock_wins_before_real_pack(std::uint64_t real) {
-    const auto started=std::chrono::steady_clock::now();
-    const auto stock=prepare_structure_budget_stock(real,true);
-    auto& q=live_real_quote_;
-    q.ms+=milliseconds_since(started);
-    if (!stock) {
-      ++q.screened;
-      return false;
-    }
-    ++q.windows;
-    q.stock_bytes+=stock;
-    q.real_bytes+=real;
-    q.real_wins+=real<=stock;
-    if (stock>=real) return false;
-    ++q.stock_wins;
-    ++q.selected_stock;
-    q.false_win_bytes+=real-stock;
-    return true;
-  }
-
-  bool compare_live_real_quote(std::size_t& streams) {
-    const auto mode=live_real_quote_mode();
-    if (!mode || !budget_pfpl_stock() || !structure_batch_ || !structure_codec_) return false;
-    const auto prior=structure_codec_->real_comparison_quote();
-    if (!prior && !structure_codec_->real_comparison_deferred()) return false;
-    const auto started=std::chrono::steady_clock::now();
-    auto* codec=codecs_.codec();
-    std::uint64_t real=0;
-    for (std::size_t i=0;i<encode_batch_inputs_.size();++i) {
-      const auto& meta=structure_codec_->at(i).meta;
-      real+=communication::envelope_header_size(meta)+meta.payload_len;
-    }
-    auto& q=live_real_quote_;
-    const bool reuse=structure_stock_packet_.bytes!=0;
-    std::size_t planes=0;
-    std::uint64_t stock=0;
-    if (reuse) {
-      ++structure_stock_stats_.reused;
-      planes=structure_stock_packet_.streams;
-      stock=structure_stock_packet_.bytes;
-    } else {
-      if (mode==4) codec->configure_live_quote_screen(real);
-      planes=codec->prepare_budget_encode_batch(encode_batch_inputs_,nullptr,nullptr);
-      if (mode==4) {
-        const bool skip=codec->live_quote_screen_skipped();
-        codec->configure_live_quote_screen(0);
-        if (skip) {
-          ++q.screened;
-          q.ms+=milliseconds_since(started);
-          return false;
-        }
-      }
-      stock=codec->inspect_budget_packet_bytes(encode_batch_inputs_,live_stock_sizes_);
-      shadow_note_quote(stock);
-    }
-    ++q.windows;
-    q.reference_bytes+=prior;
-    q.stock_bytes+=stock;
-    q.real_bytes+=real;
-    if (structure_codec_->real_comparison_was_raw()) {
-      ++q.raw_reference;
-      q.raw_reference_stock+=stock;
-      q.raw_reference_budget+=prior;
-    }
-    q.real_wins+=real<=stock;
-    q.stock_wins+=stock<real;
-    if (stock<real) q.false_win_bytes+=real-stock;
-    q.ms+=milliseconds_since(started);
-    if (stock<real) {
-      ++q.selected_stock;
-      streams=planes;
-      structure_batch_=false;
-      return true;
-    }
-    if (!reuse) codec->discard_budget_packet();
-    live_stock_sizes_.clear();
-    return false;
+    return streams;
   }
 
   std::size_t prepare_pfpl_stock(const std::vector<backend::hip::ConstComplexView>& inputs,
@@ -1052,23 +914,15 @@ class HipExecutionContext : public ExecutionContext {
       codecs_.codec()->configure_pfpl_zero_guard(
           pfpl_zero_guard_offer_[0], pfpl_zero_guard_offer_[1], pfpl_zero_guard_offer_[2]);
     std::size_t streams = 0;
-    live_stock_sizes_.clear();
+    quoted_stock_sizes_.clear();
     const auto budget_quote=budget_pfpl_stock() ? &quote_structure_budget_stock : nullptr;
-    static const bool prekey_rate_quote=[] {
-      const auto* option=std::getenv("COMPQSIM_PROOF_PREKEY_RATE_V2");
-      return option && std::strcmp(option,"1")==0;
-    }();
     if (budget_quote && structure_codec_) {
       const auto credit=unified_available_credit();
       structure_codec_->configure_real_residual(unified_stage_gain_cap_,credit);
-      if (prekey_rate_quote)
-        structure_codec_->configure_budget_route_window(unified_charge_direction());
+      structure_codec_->configure_budget_route_window(unified_charge_direction());
     }
-    structure_batch_=structure_codec_ && structure_codec_->encode_batch(encode_batch_inputs_,trial_bound_,ids,
-                                                         budget_quote,this,
-                                                         budget_quote && defer_real_quote(),
-                                                         budget_quote && trial_bound_==0. && defer_real_pack()
-                                                             ? &price_real_before_pack : nullptr);
+    structure_batch_=structure_codec_ && structure_codec_->encode_batch(
+        encode_batch_inputs_,trial_bound_,ids,budget_quote,this);
     admitted_structure_moments_.reset();
     if (compression::unified_window::mode()!=compression::unified_window::Mode::off &&
         structure_batch_) {
@@ -1080,10 +934,9 @@ class HipExecutionContext : public ExecutionContext {
         ++unified_structure_rejected_;
       }
     }
-    const bool selected_live_stock=compare_live_real_quote(streams);
-    if (selected_live_stock || (!structure_batch_ && structure_stock_packet_.bytes)) {
-      // Consume the prepared generic packet through the normal ordered path.
-      select_structure_budget_stock(streams);
+    if (!structure_batch_ && structure_stock_packet_.bytes) {
+      // A template quote has already prepared the generic packet.
+      streams=select_structure_budget_stock();
       if (after_submit) after_submit(user);
     } else if (structure_batch_) {
       discard_structure_budget_stock();

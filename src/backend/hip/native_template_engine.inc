@@ -136,7 +136,7 @@ Initial pattern_initial(pattern::Moments m) {
 }
 
 
-enum class RealBudgetRoute { kCompare, kReal, kStock };
+enum class RealBudgetRoute { kReal, kStock };
 
 unsigned real_budget_route_mass_mode() {
   static const unsigned mode=[] {
@@ -148,17 +148,14 @@ unsigned real_budget_route_mass_mode() {
   return mode;
 }
 
-bool real_budget_route_v3_enabled() {
-  static const bool enabled_v3=enabled("COMPQSIM_PFPL_BUDGET_ROUTE_REAL_V3");
-  return enabled_v3;
+bool deterministic_prekey_route_enabled() {
+  static const bool active=compression::triangle_comparison_requested() &&
+      enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
+  return active;
 }
 
 bool shared_prekey_route_enabled() {
-  return enabled("COMPQSIM_PROOF_SHARED_QUANT");
-}
-
-bool real_budget_route_enabled() {
-  return shared_prekey_route_enabled() || real_budget_route_v3_enabled();
+  return deterministic_prekey_route_enabled() || enabled("COMPQSIM_PROOF_SHARED_QUANT");
 }
 
 struct RealBudgetRouteGrids {
@@ -176,8 +173,7 @@ struct RealBudgetRouteGrids {
 
 RealBudgetRoute choose_real_budget_route(const hippfpl::detail::RealRouteInput* input,
     const hippfpl::detail::RealRouteChunk* quotes,unsigned blocks,
-    RealBudgetRouteGrids& grids, bool prekey = false) {
-  const auto undecided=prekey ? RealBudgetRoute::kStock : RealBudgetRoute::kCompare;
+    RealBudgetRouteGrids& grids) {
   constexpr auto samples=hippfpl::detail::real_route_samples;
   constexpr auto records=hippfpl::detail::real_route_records;
   constexpr auto scale=real_pfpl::kChunksPerBlock/samples;
@@ -185,13 +181,13 @@ RealBudgetRoute choose_real_budget_route(const hippfpl::detail::RealRouteInput* 
   const hippfpl::detail::RealRouteChunk* first=nullptr;
   unsigned active=0;
   for (unsigned i=0;i<blocks;++i) {
-    if (input[i].imag!=0. || input[i].viable) return undecided;
+    if (input[i].imag!=0. || input[i].viable) return RealBudgetRoute::kStock;
     if (!input[i].live) continue;
     double diff[samples]{};
     for (unsigned j=0;j<samples;++j) {
       const auto* row=quotes+i*records+3u*j;
       if (!row[0].valid || !row[1].valid || !row[2].valid || row[0].bytes==CS)
-        return undecided;
+        return RealBudgetRoute::kStock;
       if (!first) first=row;
       diff[j]=double(row[1].bytes+row[2].bytes)-row[0].bytes;
       estimate+=scale*diff[j];
@@ -206,13 +202,8 @@ RealBudgetRoute choose_real_budget_route(const hippfpl::detail::RealRouteInput* 
   // the selected candidate still has to pass the original exact certificate.
   const double margin=active/8.+4.*scale*std::sqrt(variation);
   if (first) grids.add(first[1].half,first[0].half);
-  if (prekey) {
-    // Prefer Real for an eligible exact-real input when the existing
-    // two-chunk forecast does not distinguish it from the generic grid.
-    return active && -estimate<=margin ? RealBudgetRoute::kReal : RealBudgetRoute::kStock;
-  }
-  if (active && estimate>margin) return RealBudgetRoute::kReal;
-  return RealBudgetRoute::kCompare;
+  // Prefer Real when the older two-chunk forecast does not distinguish it.
+  return active && -estimate<=margin ? RealBudgetRoute::kReal : RealBudgetRoute::kStock;
 }
 
 enum class TemplateSubtypeMode { kMain, kConstantOff, kSparseOff, kPhaseOff, kTemplateUseOff };
@@ -239,9 +230,9 @@ struct TemplateEngine {
         decisions(count), quote(count*pinned::kChunksPerBlock), reload_items(count), packets(count*pattern_stride),
         faults(1), h_simple(count), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count), h_used(count),
         h_quote(count*pinned::kChunksPerBlock), h_reload(count),
-        h_screen_energy(real_budget_route_enabled() ? count : 0u),
-        route_quote(real_budget_route_enabled() ? count*hippfpl::detail::real_route_records : 0u),
-        h_route_quote(real_budget_route_enabled() ? count*hippfpl::detail::real_route_records : 0u) {}
+        h_screen_energy(shared_prekey_route_enabled() ? count : 0u),
+        route_quote(shared_prekey_route_enabled() ? count*hippfpl::detail::real_route_records : 0u),
+        h_route_quote(shared_prekey_route_enabled() ? count*hippfpl::detail::real_route_records : 0u) {}
 
   hipStream_t queue;
   std::vector<pattern::Recipe> hints;
@@ -267,19 +258,14 @@ struct TemplateEngine {
   std::vector<pattern::ScreenEnergy> h_screen_energy;
   pinned::Device<hippfpl::detail::RealRouteChunk> route_quote;
   std::vector<hippfpl::detail::RealRouteChunk> h_route_quote;
-  RealBudgetRoute real_route=RealBudgetRoute::kCompare;
+  RealBudgetRoute real_route=RealBudgetRoute::kStock;
   bool shared_route_ready=false;
   RealBudgetRouteGrids real_route_grids;
   double route_stage_energy=0.;
   std::uint64_t route_stage_amplitudes=0;
   long double route_stock_affine_direction=0.L;
   SharedRateV2Stats shared_rate_v2_stats;
-  struct PendingRealRoute {
-    const float2* source=nullptr;
-    unsigned blocks=0;
-    hippfpl::detail::RealRouteOffer offer{};
-  } pending_real_route;
-  unsigned route_screen_launches=0, route_preview_launches=0;
+  unsigned route_screen_launches=0;
   double screened_n=0.;
   bool screened_has_imaginary=false;
   unsigned screened_active=0;
@@ -294,7 +280,7 @@ struct TemplateEngine {
   static std::uint64_t device_bytes(std::size_t count) {
     return count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) + sizeof(unsigned) +
         sizeof(pattern::Selection) + pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) +
-        sizeof(pattern::ReloadItem) + pattern_stride + (real_budget_route_enabled() ?
+        sizeof(pattern::ReloadItem) + pattern_stride + (shared_prekey_route_enabled() ?
         hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u)) + sizeof(unsigned);
   }
 
@@ -302,8 +288,8 @@ struct TemplateEngine {
     return sizeof(TemplateEngine) + count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) +
         sizeof(unsigned) + sizeof(pattern::Selection) + sizeof(pattern::Moments) +
         pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) + sizeof(pattern::ReloadItem) +
-        (real_budget_route_enabled() ? sizeof(pattern::ScreenEnergy) : 0u) +
-        (real_budget_route_enabled() ? hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u));
+        (shared_prekey_route_enabled() ? sizeof(pattern::ScreenEnergy) : 0u) +
+        (shared_prekey_route_enabled() ? hippfpl::detail::real_route_records*sizeof(hippfpl::detail::RealRouteChunk) : 0u));
   }
 
   template<class T>
@@ -328,21 +314,6 @@ struct TemplateEngine {
     get(h_route_quote.data(),route_quote.data,blocks*hippfpl::detail::real_route_records);
   }
 
-  bool launch_preview_real_route(const float2* source,unsigned blocks) {
-    if (pending_real_route.source!=source || pending_real_route.blocks!=blocks) return false;
-    // Only rejected templates can leave a pending route. Their input
-    // scan still occupies simple and the Real encoder does not write it.
-    const auto* totals=reinterpret_cast<const pattern::ScreenEnergy*>(simple.data);
-    launch_real_route(source,blocks,pending_real_route.offer,totals);
-    pending_real_route={};
-    ++route_preview_launches;
-    return true;
-  }
-
-  RealBudgetRoute read_preview_real_route(unsigned blocks) {
-    return choose_real_budget_route(h_screen_energy.data(),h_route_quote.data(),blocks,real_route_grids);
-  }
-
   bool has_phase_hint() const {
     return (stage < hints.size() && hints[stage].count) ||
            (stage < logical.size() && !logical[stage].terms.empty());
@@ -355,9 +326,8 @@ struct TemplateEngine {
     screened_n=0.;
     screened_has_imaginary=false;
     screened_active=0;
-    real_route=RealBudgetRoute::kCompare;
+    real_route=RealBudgetRoute::kStock;
     shared_route_ready=false;
-    pending_real_route={};
     if (screen_enabled && !has_phase_hint()) {
       ++screen_windows;
       static_assert(sizeof(pattern::ScreenEnergy)<=sizeof(pattern::BlockProposals));
@@ -365,9 +335,9 @@ struct TemplateEngine {
       if (!totals) pinned::check(hipMemsetAsync(faults.data,0,sizeof(unsigned),queue));
       pattern::launch_rejection_screen(source,blocks,offer.direction,offer.norm_lo,offer.norm_hi,faults.data,queue,totals);
       pinned::check(hipGetLastError());
-      const bool nominate=totals && route_quote.data && budget_quote && bound==0.;
-      const bool prekey=shared_prekey_route_enabled();
-      const bool defer_route=!prekey && real_budget_route_v3_enabled();
+      const bool shifted=!deterministic_prekey_route_enabled();
+      const bool nominate=totals && route_quote.data && budget_quote && bound==0. &&
+          (shifted || offer.residual_cap>=0.L);
       const hippfpl::detail::RealRouteOffer route_offer{offer.direction,offer.norm_lo,offer.norm_hi,
           route_stage_energy,route_stage_amplitudes,real_budget_route_mass_mode()};
       unsigned maybe_viable = 0;
@@ -380,17 +350,24 @@ struct TemplateEngine {
           screened_has_imaginary|=h_screen_energy[i].imag!=0.;
           maybe_viable|=h_screen_energy[i].viable;
         }
-      if (prekey && nominate && !maybe_viable && !screened_has_imaginary &&
+      if (nominate && !maybe_viable && !screened_has_imaginary &&
           screened_n>0. && std::isfinite(screened_n)) {
         // Nomination and the selected Real encoder use the same screened support.
         for (unsigned i=0;i<blocks;++i) screened_active+=h_screen_energy[i].live;
-        if (shared_rate_v2_enabled()) {
+        if (!shifted || shared_rate_v2_enabled()) {
           const auto pitch=shared_route_pitch(route_offer,blocks,screened_n,screened_active,
-                                              route_stock_affine_direction,offer);
+                                              route_stock_affine_direction,offer,shifted);
           // Reuse the template scratch after a certified structural rejection.
           static_assert(hippfpl::detail::real_route_records<=pinned::kChunksPerBlock);
-          hipLaunchKernelGGL(shared_rate_v2_probe,dim3(blocks*hippfpl::detail::real_route_records),dim3(TPB),0,queue,
-                             source,blocks,pitch,totals,quote.data,route_quote.data);
+          const dim3 samples(blocks*hippfpl::detail::real_route_records);
+          if (shifted) {
+            hipLaunchKernelGGL((shared_rate_v2_probe<true>),samples,dim3(TPB),0,queue,
+                               source,pitch,totals,quote.data,route_quote.data,true);
+          } else {
+            static const bool stock_rice=enabled("COMPQSIM_PFPL_RICE");
+            hipLaunchKernelGGL((shared_rate_v2_probe<false>),samples,dim3(TPB),0,queue,
+                               source,pitch,totals,quote.data,route_quote.data,stock_rice);
+          }
           pinned::check(hipGetLastError());
           get(h_route_quote.data(),route_quote.data,blocks*hippfpl::detail::real_route_records);
           wait();
@@ -399,14 +376,11 @@ struct TemplateEngine {
         } else {
           launch_real_route(source,blocks,route_offer,totals);
           wait();
-          real_route=choose_real_budget_route(h_screen_energy.data(),h_route_quote.data(),blocks,
-                                              real_route_grids,true);
+          real_route=choose_real_budget_route(h_screen_energy.data(),h_route_quote.data(),blocks,real_route_grids);
         }
         ++route_screen_launches;
         shared_route_ready=true;
       }
-      if (nominate && defer_route && !maybe_viable && !screened_has_imaginary && screened_n>0.)
-        pending_real_route={source,blocks,route_offer};
       if (!maybe_viable) {
         ++screen_rejected;
         ++quality_rejected;
@@ -595,13 +569,13 @@ struct TemplateEngine {
 
   void report() {
     if (!attempted) return;
-    if (real_budget_route_enabled() && screen_windows)
-      std::fprintf(stderr,"PFPL_REAL_ROUTE_LAUNCH screen=%u real_preview=%u\n",
-                   route_screen_launches,route_preview_launches);
-    route_screen_launches=route_preview_launches=0;
+    if (shared_prekey_route_enabled() && screen_windows)
+      std::fprintf(stderr,"PFPL_REAL_ROUTE_LAUNCH screen=%u real_preview=0\n",route_screen_launches);
+    route_screen_launches=0;
     if (shared_rate_v2_stats.windows) {
       const auto& rate=shared_rate_v2_stats;
-      std::fprintf(stderr,"PROOF_SHARED_QUANT_RATE windows=%u real=%u stock=%u invalid=%u real_bytes=%llu stock_bytes=%llu\n",
+      std::fprintf(stderr,"%s windows=%u real=%u stock=%u invalid=%u real_bytes=%llu stock_bytes=%llu\n",
+                   deterministic_prekey_route_enabled() ? "REAL_PREKEY_RATE" : "PROOF_SHARED_QUANT_RATE",
                    rate.windows,rate.real,rate.stock,rate.invalid,
                    static_cast<unsigned long long>(rate.real_bytes),static_cast<unsigned long long>(rate.stock_bytes));
       shared_rate_v2_stats={};

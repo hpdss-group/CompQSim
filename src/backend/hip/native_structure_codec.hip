@@ -104,6 +104,19 @@ double real_nominal_allowance(NativeStructureCodec::Offer offer,double n) {
   return offer.residual_cap>=0.L ? std::min(nominal,real_residual_allowance(offer,n)) : nominal;
 }
 
+inline bool label_range(double source_norm, float bound) {
+  return std::sqrt(source_norm) * double(.5f / bound) < 0x1p31 * (1. - 0x1p-20);
+}
+
+bool real_nearest_pitch(double n,std::uint64_t active,double budget,float& half) {
+  if (!(budget>0.) || !active) return false;
+  // Guard the rounded reciprocal and the signed integer conversion in QABS.
+  const double grid_floor=std::max(double(std::numeric_limits<float>::min()),
+                                 std::sqrt(n)/(2.*0x1p31*(1.-0x1p-18)));
+  return normalize_bound(std::max(std::sqrt(3.*budget/double(active)),grid_floor),half) &&
+      label_range(n,half);
+}
+
 bool real_dither_pitch(double n,long double active,NativeStructureCodec::Offer offer,float& half) {
   if (!(n>0. && active>0.)) return false;
   const double budget=offer.residual_cap>=0.L ? real_nominal_allowance(offer,n)
@@ -169,17 +182,9 @@ struct NativeStructureCodec::Impl {
   std::uint64_t real_source_active = 0;
   double real_source_n = 0.;
   bool real_source_has_imaginary = false;
-  std::uint64_t live_real_reference=0;
-  bool live_real_reference_raw=false;
-  bool defer_real_stock=false, live_real_stock_deferred=false;
-  LiveRealStockWins live_real_stock_wins=nullptr;
-  bool live_stock_selected_before_pack=false;
-  RealBudgetRoute live_real_route=RealBudgetRoute::kCompare;
-  bool route_at_real_preview=false;
   bool shared_prekey_real=false;
   unsigned shared_real=0, shared_generic=0, shared_unpriced=0;
   unsigned shared_no_plan=0, shared_real_fallback=0, shared_real_encoded=0;
-  unsigned route_real=0, routed_real=0;
   real_codec::Stats real_stats;
   Offer offer{0.,1.,1.};
   pinned::Device<float2> reps;
@@ -205,8 +210,6 @@ struct NativeStructureCodec::Impl {
   const bool shadow_structure=enabled("COMPQSIM_SHADOW_DEBIT");
   std::size_t shadow_stage=std::numeric_limits<std::size_t>::max(), shadow_window=0;
   const bool template_budget_quote=enabled("COMPQSIM_PFPL_TEMPLATE_BUDGET_QUOTE");
-  BudgetStockQuote budget_stock_quote=nullptr;
-  void* budget_stock_quote_user=nullptr;
 };
 
 NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stream)
@@ -253,8 +256,7 @@ void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
 }
 
 bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& views,double stock_bound,
-                                   const BlockId* ids,BudgetStockQuote stock_quote,void* stock_quote_user,
-                                   bool defer_real_stock,LiveRealStockWins live_real_stock_wins) {
+                                   const BlockId* ids,BudgetStockQuote stock_quote,void* stock_quote_user) {
   auto& p=*impl_;
   const auto shadow_call=p.shadow_structure ? p.shadow_window++ : 0;
   const auto report_structure=[&](bool returned) {
@@ -276,26 +278,7 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
     }
     return returned;
   };
-  p.budget_stock_quote=stock_quote;
-  p.budget_stock_quote_user=stock_quote_user;
-  p.defer_real_stock=defer_real_stock && stock_quote;
-  p.live_real_stock_wins=p.defer_real_stock ? live_real_stock_wins : nullptr;
-  p.live_stock_selected_before_pack=false;
-  p.live_real_route=RealBudgetRoute::kCompare;
-  p.route_at_real_preview=false;
   p.shared_prekey_real=false;
-  struct ResetBudgetStockQuote {
-    Impl& impl;
-    ~ResetBudgetStockQuote() {
-      impl.budget_stock_quote=nullptr;
-      impl.budget_stock_quote_user=nullptr;
-      impl.defer_real_stock=false;
-      impl.live_real_stock_wins=nullptr;
-    }
-  } reset_stock_quote{p};
-  p.live_real_reference=0;
-  p.live_real_reference_raw=false;
-  p.live_real_stock_deferred=false;
   p.real_source_n=0.;
   p.real_source_has_imaginary=false;
   p.real_source_active=0;
@@ -308,17 +291,16 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
   const auto blocks=unsigned(views.size());
   const auto* source=views.front().aos;
   const auto start=std::chrono::steady_clock::now();
-  if (p.templates && (!p.template_budget_quote || p.budget_stock_quote) &&
+  if (p.templates && (!p.template_budget_quote || stock_quote) &&
       p.templates->encode(source,blocks,p.offer,stock_bound,p.results,ids,
-                          p.template_budget_quote ? p.budget_stock_quote : nullptr,
-                          p.budget_stock_quote_user)) {
+                          p.template_budget_quote ? stock_quote : nullptr,stock_quote_user)) {
     p.results[0].stats.compress_ms=
         std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     return report_structure(true);
   }
   if (!p.real_enabled) return false;
   const bool shared_route_scope=shared_prekey_route_enabled() && stock_quote && stock_bound==0. &&
-      p.real_direct && p.real_budget_quote;
+      p.real_direct && p.real_budget_quote && (!deterministic_prekey_route_enabled() || p.offer.residual_cap>=0.L);
   if (shared_route_scope) {
     if (!p.templates || !p.templates->shared_route_ready ||
         p.templates->real_route!=RealBudgetRoute::kReal) {
@@ -341,19 +323,13 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
     p.real_source_n=source_moments.n;
     p.real_source_has_imaginary=source_moments.imaginary_bits!=0u;
     p.real_source_active=source_moments.active;
-    if (p.defer_real_stock && p.real_direct && p.real_budget_quote && p.templates &&
-        p.real_source_n>0. && !p.real_source_has_imaginary) {
-      p.route_at_real_preview=real_budget_route_v3_enabled();
-      p.live_real_route=p.templates->real_route;
-      p.route_real+=p.live_real_route==RealBudgetRoute::kReal;
-    }
   }
   const bool accepted_real=real_codec::encode(p,source,blocks,stock_bound,ids);
   if (p.shared_prekey_real) {
     p.shared_real_encoded+=accepted_real;
     p.shared_real_fallback+=!accepted_real;
   }
-  return report_structure(accepted_real && !p.live_stock_selected_before_pack);
+  return report_structure(accepted_real);
 }
 
 const PlanarEncodeResult& NativeStructureCodec::at(std::size_t index) const {
@@ -375,14 +351,6 @@ void NativeStructureCodec::decode(const NativeDecodeItem* items,std::size_t coun
   throw std::invalid_argument("compqsim: unsupported structure codec reload");
 }
 
-std::uint64_t NativeStructureCodec::real_comparison_quote() const {
-  return impl_->live_real_reference;
-}
-
-bool NativeStructureCodec::real_comparison_was_raw() const {
-  return impl_->live_real_reference_raw;
-}
-
 void NativeStructureCodec::configure_budget_route_window(long double direction) {
   if (auto* templates=impl_->templates.get()) {
     templates->route_stock_affine_direction=direction;
@@ -401,20 +369,13 @@ void NativeStructureCodec::configure_budget_route_stage(double energy,std::uint6
   }
 }
 
-bool NativeStructureCodec::real_comparison_deferred() const {
-  return impl_->live_real_stock_deferred;
-}
-
 void NativeStructureCodec::report_trial() {
   auto& p=*impl_;
   if (p.templates) p.templates->report();
-  if (p.route_real)
-    std::fprintf(stderr,"PFPL_REAL_ROUTE real=%u stock=0 real_only=%u stock_only=0\n",
-                 p.route_real,p.routed_real);
-  p.route_real=p.routed_real=0;
   if (p.shared_real || p.shared_generic)
-    std::fprintf(stderr,"SHARED_PREKEY_ROUTE real=%u generic=%u unpriced=%u no_plan=%u "
+    std::fprintf(stderr,"%s real=%u generic=%u unpriced=%u no_plan=%u "
                         "real_fallback=%u real_encoded=%u\n",
+                 deterministic_prekey_route_enabled() ? "REAL_PREKEY_ROUTE" : "SHARED_PREKEY_ROUTE",
                  p.shared_real,p.shared_generic,p.shared_unpriced,p.shared_no_plan,
                  p.shared_real_fallback,p.shared_real_encoded);
   p.shared_real=p.shared_generic=p.shared_unpriced=0;

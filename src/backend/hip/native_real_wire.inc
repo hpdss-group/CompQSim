@@ -25,14 +25,10 @@ struct Stats {
   unsigned exact_real_stock_deferred = 0;
   unsigned live_prepack_priced = 0, live_pack_avoided = 0;
   unsigned direct_windows = 0, direct_no_budget = 0, direct_range = 0;
-  unsigned direct_first_pass = 0, direct_grid_refined = 0, direct_norm_refined = 0;
+  unsigned direct_first_pass = 0, direct_norm_refined = 0;
   unsigned direct_corrected_pass = 0, direct_kept = 0;
   unsigned joint_attempts = 0, joint_no_interval = 0, joint_remeasured = 0;
   unsigned joint_pass = 0, joint_measure_rejected = 0, joint_v3_fallback = 0, joint_kept = 0;
-  unsigned grid_tried = 0, grid_nonwire = 0, grid_feasible = 0, grid_kept = 0;
-  unsigned grid_multi_tried = 0, grid_multi_blocks = 0, grid_multi_feasible = 0;
-  unsigned grid_multi_kept = 0, grid_multi_kept_blocks = 0;
-  unsigned grid_after_missing = 0, grid_after_quality = 0, grid_after_rate = 0;
   std::uint64_t stored = 0, saved = 0;
   double ms = 0.;
 };
@@ -688,8 +684,6 @@ std::uint64_t budget_quote_exact_real(State& p,const float2* source,unsigned blo
   return raw;
 }
 
-#include "backend/hip/native_real_local_grid_repair.inc"
-
 #include "common_real_wire.inc"
 
 template<class State>
@@ -719,15 +713,15 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   const bool budget_stock=!prekey_real && p.real_budget_quote;
   const bool stock_grid_valid = !budget_stock && normalize_bound(stock_bound, stock_grid);
   float bound = stock_grid;
-  double target_norm = 0., real_budget = 0., grid_floor = 0.;
+  double target_norm = 0.;
   if (direct) {
     ++stats.direct_windows;
     target_norm = std::clamp(1., p.offer.norm_lo, p.offer.norm_hi) * observed.n;
-    real_budget = real_nominal_allowance(p.offer,observed.n);
+    const double real_budget = real_nominal_allowance(p.offer,observed.n);
     if (!(real_budget > 0.) || !observed.active) return reject(stats.direct_no_budget);
     // QABS spacing is 2*bound. A uniform cell has mean squared error bound^2/3.
     // Nonzero real support is at most observed.active. This model only proposes a grid.
-    grid_floor = minimum_grid(observed.n);
+    const auto grid_floor = minimum_grid(observed.n);
     const double model_grid = std::sqrt(3. * real_budget / double(observed.active));
     if (!normalize_bound(std::max(model_grid, grid_floor), bound) || !label_range(observed.n, bound))
       return reject(stats.direct_range);
@@ -818,7 +812,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     pinned::generate_labels(real, scalars, bound, p.labels.data, p.queue);
     pack();
   }
-  float measured_bound = bound;
   const auto adopt_real_rows = [&](const unsigned char* host,bool collect_lattice,bool collect_cross) {
     RealPreview value{};
     for (unsigned i=0;i<blocks;++i) {
@@ -836,7 +829,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   };
 
   const auto read_preview = [&](bool collect_lattice, bool collect_cross = false) {
-    measured_bound = bound;
     if (shifted) {
       hipLaunchKernelGGL(measure_real_dither,dim3(blocks),dim3(threads),0,p.queue,
                          real,p.labels.data,p.quotes.data,p.chunks.data,p.sizes.data,p.bits.data,
@@ -985,23 +977,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     const bool direction_bad = common_gain || !(distortion(candidate.total) <= p.offer.direction);
     const bool norm_bad = !common_gain && !(candidate.total.m.q >= p.offer.norm_lo * candidate.total.n &&
                             candidate.total.m.q <= p.offer.norm_hi * candidate.total.n);
-    if (!joint_corrected && direction_bad) {
-      // Use the measured error to tighten the pitch once. The next measured preview
-      // still decides feasibility because rounding error need not vary monotonically.
-      const double real_error = candidate.total.m.e;
-      if (real_error > real_budget && std::isfinite(real_error)) {
-        const double proposal = double(bound) * std::sqrt(real_budget / real_error);
-        float revised = 0.f;
-        if (proposal >= grid_floor && normalize_bound(proposal, revised) && revised < bound &&
-            label_range(observed.n, revised)) {
-          ++stats.direct_grid_refined;
-          bound = revised;
-          preview_labels();
-          candidate = read_preview(false);
-          if (feasible(candidate.total)) ++stats.direct_corrected_pass;
-        }
-      }
-    } else if (!joint_corrected && norm_bad && candidate.lattice > 0.) {
+    if (!joint_corrected && !direction_bad && norm_bad && candidate.lattice > 0.) {
       // Raw chunks and escaped FP32 labels are fixed. Only integer labels respond
       // to a pitch adjustment. Re-measure their actual FP32 products before packing.
       const double fixed_norm = std::max(0., candidate.total.m.q - candidate.lattice);
@@ -1017,27 +993,11 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       }
     }
   }
-  LocalGridBatch repaired{};
-  bool local_grid_selected = false;
-  if (!feasible(candidate.total) && p.real_grid_capacity && (!prekey_real || triangle_ledger)) {
-    if (measured_bound != bound) candidate = read_preview(false);
-    const auto worthwhile = [&](std::uint64_t bytes) {
-      if (prekey_real) return true;
-      const auto competitor=comparable_stock();
-      return competitor!=invalid_stock_quote && bytes<competitor;
-    };
-    if (!feasible(candidate.total)) {
-      if (!p.real_local_grid)
-        p.real_local_grid=std::make_unique<LocalGridWorkspace>(p.real_grid_capacity);
-      local_grid_selected = try_local_grid(p, source, real, blocks, bound, candidate, repaired, worthwhile);
-    }
-  }
   const auto& total = candidate.total;
   const auto stored_bytes = candidate.bytes;
   if (!feasible(total)) return reject_quality(total);
   // The same-grid estimate is no longer needed when the caller will
   // compare the resulting Real packet with the live budget packet.
-  // Preserve any comparison already used during a local Real repair.
   const bool deferred_stock=budget_stock && p.defer_real_stock && !stock_bytes;
   const auto stock=prekey_real ? 0u : deferred_stock
       ? std::uint64_t(blocks)*(pinned::kEnvelopeBytes+pinned::kBlockBytes)
@@ -1047,8 +1007,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
 
   bool priced_before_pack=false;
   // The preview gives a per-block byte count using the exact Real format.
-  // Mixed local repairs keep the existing post-pack comparison.
-  if (deferred_stock && p.live_real_stock_wins && preview && !local_grid_selected) {
+  if (deferred_stock && p.live_real_stock_wins && preview) {
     std::uint64_t preview_bytes=0;
     for (unsigned i=0;i<blocks;++i) {
       const auto& size=p.host_sizes[i];
@@ -1105,7 +1064,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     stats.shared_general_selected+=rice_saved==0;
     stats.shared_forced_general+=shared_wire.force_general;
   }
-  if (local_grid_selected) install_local_grid(p, repaired);
   const auto duration = elapsed();
   std::uint64_t actual_bytes=0;
   for (unsigned i = 0; i < blocks; ++i) {
@@ -1118,10 +1076,9 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       out.meta.codec = compression::kCodecZero;
       out.meta.params = compression::ZeroParams{};
     } else {
-      const auto* local = local_grid_selected ? repaired.find(i) : nullptr;
       out.meta.codec = compression::kCodecReal;
       out.meta.payload_len = size.stored;
-      out.meta.params = compression::InterleavedParams{double(local ? local->bound : bound)};
+      out.meta.params = compression::InterleavedParams{double(bound)};
       out.device_payload = p.nested.data + std::size_t(i) * real_pfpl::kStride;
       out.stats.native_compress_calls = 1;
       out.stats.native_streams = 1;
@@ -1228,14 +1185,6 @@ inline void report(Stats& stats) {
         stats.budget_stock_quotes,stats.budget_stock_feasible,stats.budget_stock_range,
         stats.budget_stock_unfeasible,stats.budget_stock_won);
   }
-  if (stats.grid_tried)
-    std::fprintf(stderr, "REAL_GRID_REPAIR windows=%u tried=%u nonwire=%u gain=0 feasible=%u kept=%u "
-                 "multi_tried=%u multi_blocks=%u multi_feasible=%u multi_kept=%u multi_kept_blocks=%u "
-                 "after_missing=%u after_quality=%u after_rate=%u\n",
-                 stats.windows, stats.grid_tried, stats.grid_nonwire,
-                 stats.grid_feasible, stats.grid_kept, stats.grid_multi_tried, stats.grid_multi_blocks,
-                 stats.grid_multi_feasible, stats.grid_multi_kept, stats.grid_multi_kept_blocks,
-                 stats.grid_after_missing, stats.grid_after_quality, stats.grid_after_rate);
   if (stats.live_prepack_priced)
     std::fprintf(stderr,"REAL_PREPACK_BUDGET_QUOTE compared=%u packs_avoided=%u\n",
                  stats.live_prepack_priced,stats.live_pack_avoided);
@@ -1245,7 +1194,7 @@ inline void report(Stats& stats) {
       "quality_fallback=%u rate_fallback=%u direction_only=%u norm_only=%u direction_and_norm=%u "
       "previews=%u packs=%u stock_quotes=%u stock_cached=0 "
       "direct_windows=%u direct_no_budget=%u direct_range=%u direct_first_pass=%u "
-      "direct_grid_refined=%u direct_norm_refined=%u direct_corrected_pass=%u direct_kept=%u "
+      "direct_grid_refined=0 direct_norm_refined=%u direct_corrected_pass=%u direct_kept=%u "
       "joint_attempts=%u joint_no_interval=%u joint_remeasured=%u joint_pass=%u "
       "joint_measure_rejected=%u joint_v3_fallback=%u joint_kept=%u "
       "stored=%llu saved=%llu ms=%.6f gain_measured=0 gain_pass=0 gain_kept=0 "
@@ -1255,7 +1204,7 @@ inline void report(Stats& stats) {
       stats.quality_fallback, stats.rate_fallback, stats.direction_only, stats.norm_only,
       stats.direction_and_norm, stats.previews, stats.packs, stats.stock_quotes,
       stats.direct_windows, stats.direct_no_budget, stats.direct_range, stats.direct_first_pass,
-      stats.direct_grid_refined, stats.direct_norm_refined, stats.direct_corrected_pass, stats.direct_kept,
+      stats.direct_norm_refined, stats.direct_corrected_pass, stats.direct_kept,
       stats.joint_attempts, stats.joint_no_interval, stats.joint_remeasured, stats.joint_pass,
       stats.joint_measure_rejected, stats.joint_v3_fallback, stats.joint_kept,
       static_cast<unsigned long long>(stats.stored),

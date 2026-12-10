@@ -162,15 +162,6 @@ struct NativeStructureCodec::Impl {
   const bool real_direct=real_enabled && enabled("COMPQSIM_REAL_WIRE_DIRECT");
   const bool real_budget_quote=real_direct && enabled("COMPQSIM_PFPL_REAL_BUDGET_QUOTE");
   const bool real_joint=real_direct && enabled("COMPQSIM_REAL_WIRE_JOINT");
-  const bool real_grid_after_single = enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI_AFTER_SINGLE");
-  const bool real_grid_multi = real_grid_after_single || enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI");
-  const unsigned real_grid_capacity = !real_direct ? 0u : real_grid_multi
-      ? real_codec::max_local_grid_blocks : unsigned(enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID"));
-  const bool defer_real_local_grid=shared_prekey_route_enabled() &&
-      enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT") && !compression::triangle_comparison_requested();
-  std::unique_ptr<real_codec::LocalGridWorkspace> real_local_grid =
-      real_grid_capacity && !defer_real_local_grid
-      ? std::make_unique<real_codec::LocalGridWorkspace>(real_grid_capacity) : nullptr;
   const bool real_preview=real_enabled && (real_direct || enabled("COMPQSIM_REAL_WIRE_PREVIEW"));
   std::unique_ptr<real_codec::RealPreviewReadback> real_preview_readback =
       real_preview && enabled("COMPQSIM_REAL_PREVIEW_READBACK")
@@ -230,14 +221,9 @@ std::uint64_t NativeStructureCodec::device_bytes(std::size_t count) {
       (enabled("COMPQSIM_REAL_WIRE_DIRECT") || enabled("COMPQSIM_REAL_WIRE_PREVIEW"))
       ? count*(sizeof(real_codec::RealPreviewRecord)+
           real_codec::preview_split_parts*sizeof(real_codec::RealPreviewPartial)) : 0u;
-  const bool multi = enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI") ||
-      enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI_AFTER_SINGLE");
-  const auto grid_capacity = multi ? real_codec::max_local_grid_blocks :
-      unsigned(enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID"));
   const auto real_rice_cache_bytes=enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE")
       ? count*real_pfpl::kChunksPerBlock*sizeof(real_pfpl::RealRicePlanCache) : 0u;
   return real_preview_bytes + real_rice_cache_bytes +
-      real_codec::LocalGridWorkspace::device_bytes(grid_capacity) +
       (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::device_bytes(count) : 0u) +
       count*(2*real_pfpl::kBlockBytes+sizeof(Initial)+
                  real_codec::kPilotValuesPerBlock*sizeof(double)+real_pfpl::kChunksPerBlock*sizeof(real_pfpl::Chunk)+sizeof(real_pfpl::Block)+

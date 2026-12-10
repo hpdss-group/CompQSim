@@ -102,7 +102,7 @@ bool certified_stage_packet(const CertifiedStageLimits& limits,
 }
 
 struct GainRoundingBounds {
-  long double qlo, nlo, ratio_lo, ratio_hi, rounding_sine_squared;
+  long double nlo, ratio_lo, ratio_hi, rounding_sine_squared;
 };
 
 std::optional<GainRoundingBounds> gain_rounding_bounds(const compression::StageQuality& raw,
@@ -128,22 +128,7 @@ std::optional<GainRoundingBounds> gain_rounding_bounds(const compression::StageQ
   const auto scale_lo=uw::down(g*one_minus), scale_hi=uw::up(g*one_plus);
   const auto ratio_lo=uw::down(uw::down(uw::down(scale_lo*scale_lo)*qlo)/nhi);
   const auto ratio_hi=uw::up(uw::up(uw::up(scale_hi*scale_hi)*qhi)/nlo);
-  return GainRoundingBounds{qlo,nlo,ratio_lo,ratio_hi,rounding_sine_squared};
-}
-
-bool certified_stage_gain(const CertifiedStageLimits& limits,
-                          const compression::StageQuality& raw, std::uint64_t amplitudes,
-                          float applied_gain) {
-  namespace uw=compression::unified_window;
-  if (applied_gain==1.f) return true;
-  const auto bounds=gain_rounding_bounds(raw,amplitudes,applied_gain);
-  if (!bounds) return false;
-  const auto pre_sine_squared=uw::up(uw::moment_upper(raw.moments.e)/bounds->qlo);
-  if (!(pre_sine_squared<.25L)) return false;
-  const auto sine_squared=uw::up(pre_sine_squared+bounds->rounding_sine_squared);
-  const auto angular=uw::down(limits.slope-sine_squared);
-  const auto target=uw::up(limits.slope-limits.direction);
-  return angular>0.L && uw::down(bounds->ratio_lo*angular)>target && bounds->ratio_hi<=limits.hi;
+  return GainRoundingBounds{nlo,ratio_lo,ratio_hi,rounding_sine_squared};
 }
 
 compression::NormGainQuality stage_common_gain(const compression::StageQuality& raw,
@@ -176,7 +161,7 @@ StageAssessment assess_stage(const CertifiedStageLimits& limits,
                              const compression::TrialProposal& proposal,
                              const compression::StageQuality& raw,
                              std::uint64_t slots, bool limits_valid,
-                             bool stage_gain_enabled, float current_gain) {
+                             bool stage_gain_enabled) {
   namespace uw = compression::unified_window;
   StageAssessment result;
   result.stage_gain = stage_gain_enabled && !proposal.exact;
@@ -189,12 +174,10 @@ StageAssessment assess_stage(const CertifiedStageLimits& limits,
           {m.n, m.o, m.e}, limits.direction, limits.slope, limits.lo, limits.hi, 0.L, cap)
       : raw_packet);
 
-  const bool raw_accepted = controller.accepts(raw);
-  result.keep_raw = raw_packet && raw_accepted;
+  result.keep_raw = raw_packet && controller.accepts(raw);
   result.gain_target = result.stage_gain ? uw::stage_gain_target(limits.hi) : 0.L;
 
   result.quality = raw;
-  result.gain = current_gain;
   if (result.stage_gain && !result.keep_raw) {
     result.gain_quality = stage_common_gain(raw, slots, result.gain_target);
     if (result.gain_quality.valid) {
@@ -207,9 +190,8 @@ StageAssessment assess_stage(const CertifiedStageLimits& limits,
     }
   }
 
-  result.certified_gain = result.packet && (result.stage_gain && !result.keep_raw
-      ? certified_stage_common_gain(limits, raw, slots, result.gain)
-      : certified_stage_gain(limits, raw, slots, result.gain));
+  result.certified_gain = result.packet && (!result.stage_gain || result.keep_raw ||
+      certified_stage_common_gain(limits, raw, slots, result.gain));
   result.audit = result.keep_raw || result.use_gain;
   if (result.stage_gain) {
     result.gain_residual_cap = cap >= 0.L ? cap :

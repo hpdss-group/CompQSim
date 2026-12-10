@@ -57,7 +57,7 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
 void GroupOperation::submit_gates() {
   // All block decodes are ordered on the same stream. Apply the one whole-state
   // FP32 gain once to this group's valid range, including Raw/Zero inputs,
-  // before any gate. A rejected stage rebuilds from the unchanged source.
+  // before any gate.
   if (input_reconstruction_gain_ != 1.0f) {
     context_->scale_working_set({double(input_reconstruction_gain_), 0.0});
   }

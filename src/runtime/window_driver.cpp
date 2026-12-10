@@ -1067,7 +1067,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const auto assessment = stage_fidelity::assess_stage(
           limits.value_or(stage_fidelity::CertifiedStageLimits{}), controller, proposal, raw_quality,
           plan.layout.num_blocks() * plan.layout.block_amplitudes(), proposal.exact || limits.has_value(),
-          stage_gain_enabled, candidate->reconstruction_gain());
+          stage_gain_enabled);
       const auto& quality = assessment.quality;
       const auto gain = assessment.gain;
       if (assessment.use_gain) candidate->set_reconstruction_gain(gain);

@@ -5,6 +5,7 @@
 #include "backend/hip/native_template_hip.hpp"
 #include "compression/fidelity_policy.hpp"
 #include "compression/native_real_wire.hpp"
+#include "compression/unified_window_budget.hpp"
 #include "communication/wire_format.hpp"
 
 #include <algorithm>
@@ -91,6 +92,29 @@ bool accepts(Initial m,NativeStructureCodec::Offer offer) {
   return distortion(m)<=offer.direction && m.m.q>=offer.norm_lo*m.n && m.m.q<=offer.norm_hi*m.n;
 }
 
+namespace real_codec {
+double real_residual_allowance(NativeStructureCodec::Offer offer,double n) {
+  return double(compression::unified_window::allowance(offer.residual_cap,n,offer.credit));
+}
+
+bool real_dither_pitch(double n,long double active,NativeStructureCodec::Offer offer,float& half) {
+  if (!(n>0. && active>0.)) return false;
+  const double budget=offer.residual_cap>=0.L ? real_residual_allowance(offer,n)
+      : std::min(offer.direction*offer.norm_lo,offer.norm_hi-1.)*n;
+  const auto second_moment=active/3.L+std::sqrt(19.L*4.L*active/45.L);
+  return budget>0. && normalize_bound(double(std::sqrt(budget/second_moment)),half) &&
+      std::sqrt(n)/(2.*double(half))<double((1u<<22)-2u);
+}
+
+bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
+  if (!std::isfinite(m.m.mr) || !std::isfinite(m.m.mi)) return false;
+  if (offer.residual_cap<0.L) return accepts(m,offer);
+  // Use the same outward-rounded residual and incoming credit as the stage.
+  return m.n>0. && m.m.q>0. && compression::unified_window::guarded_proposal_accepts(
+      {m.n,m.m.q,m.m.e},0.L,0.L,offer.norm_lo,offer.norm_hi,offer.credit,offer.residual_cap);
+}
+}
+
 unsigned quoted_nested(const native_bit_rate::Chunk* chunks,unsigned count) {
   unsigned length=16u+2u*count, live=0u;
   for (unsigned i=0;i<count;++i) {
@@ -131,7 +155,6 @@ struct NativeStructureCodec::Impl {
   const bool real_direct=real_enabled && enabled("COMPQSIM_REAL_WIRE_DIRECT");
   const bool real_budget_quote=real_direct && enabled("COMPQSIM_PFPL_REAL_BUDGET_QUOTE");
   const bool real_joint=real_direct && enabled("COMPQSIM_REAL_WIRE_JOINT");
-  const bool real_gain=real_direct && enabled("COMPQSIM_REAL_WIRE_GAIN");
   const bool real_grid_after_single = enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI_AFTER_SINGLE");
   const bool real_grid_multi = real_grid_after_single || enabled("COMPQSIM_REAL_WIRE_LOCAL_GRID_MULTI");
   const unsigned real_grid_capacity = !real_direct ? 0u : real_grid_multi
@@ -367,11 +390,15 @@ bool NativeStructureCodec::real_comparison_was_raw() const {
   return impl_->live_real_reference_raw;
 }
 
-void NativeStructureCodec::configure_budget_route_window(long double direction, long double credit) {
+void NativeStructureCodec::configure_budget_route_window(long double direction) {
   if (auto* templates=impl_->templates.get()) {
     templates->route_stock_affine_direction=direction;
-    templates->route_stock_credit=credit;
   }
+}
+
+void NativeStructureCodec::configure_real_residual(long double cap, long double credit) {
+  impl_->offer.residual_cap=cap;
+  impl_->offer.credit=credit;
 }
 
 void NativeStructureCodec::configure_budget_route_stage(double energy,std::uint64_t amplitudes) {

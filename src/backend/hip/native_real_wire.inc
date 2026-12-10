@@ -10,7 +10,7 @@ static_assert(real_pfpl::kStride >= wire::raw_bytes + wire::gain_bytes);
 struct Stats {
   std::uint64_t shared_windows=0, shared_blocks=0, shared_compact_bytes=0, shared_general_bytes=0;
   std::uint64_t shared_compact_selected=0, shared_general_selected=0, shared_raw_unexpected=0;
-  std::uint64_t shared_gain=0, shared_forced_general=0;
+  std::uint64_t shared_forced_general=0;
   unsigned windows = 0, eligible = 0, kept = 0;
   unsigned quality_fallback = 0, rate_fallback = 0;
   unsigned direction_only = 0, norm_only = 0, direction_and_norm = 0;
@@ -29,8 +29,7 @@ struct Stats {
   unsigned direct_corrected_pass = 0, direct_kept = 0;
   unsigned joint_attempts = 0, joint_no_interval = 0, joint_remeasured = 0;
   unsigned joint_pass = 0, joint_measure_rejected = 0, joint_v3_fallback = 0, joint_kept = 0;
-  unsigned gain_measured = 0, gain_pass = 0, gain_kept = 0;
-  unsigned grid_tried = 0, grid_nonwire = 0, grid_gain = 0, grid_feasible = 0, grid_kept = 0;
+  unsigned grid_tried = 0, grid_nonwire = 0, grid_feasible = 0, grid_kept = 0;
   unsigned grid_multi_tried = 0, grid_multi_blocks = 0, grid_multi_feasible = 0;
   unsigned grid_multi_kept = 0, grid_multi_kept_blocks = 0;
   unsigned grid_after_missing = 0, grid_after_quality = 0, grid_after_rate = 0;
@@ -181,7 +180,7 @@ struct RealPreviewRecord {
 
 static __global__ void measure_real_dither(
     const float* real,unsigned* labels,native_bit_rate::Chunk* quote,
-    real_pfpl::Chunk* chunks,real_pfpl::Block* sizes,unsigned* bits,float bound,float gain,
+    real_pfpl::Chunk* chunks,real_pfpl::Block* sizes,unsigned* bits,float bound,
     hippfpl::detail::DGrid grid,RealPreviewRecord* output,unsigned* rice_masks) {
   const unsigned lane=threadIdx.x, block=blockIdx.x;
   unsigned saved=0,rice_chunks=0;
@@ -233,7 +232,7 @@ static __global__ void measure_real_dither(
     const bool coded=kind==real_pfpl::native_block && chunks[at/real_pfpl::kChunkScalars].length!=CS;
     const auto word=labels[at];
     if (unmixed && coded) labels[at]=dense_real_dither_word(word);
-    const float q=coded ? __fmul_rn(hippfpl::detail::dgrid_value(word,2.f*bound,grid,unsigned(at)),gain)
+    const float q=coded ? hippfpl::detail::dgrid_value(word,2.f*bound,grid,unsigned(at))
                          : (kind==real_pfpl::zero_block ? 0.f : x);
     observe(local,make_float2(x,0.f),make_float2(q,0.f));
   }
@@ -291,10 +290,10 @@ struct RealPreviewReadback {
   RealPreviewReadback& operator=(const RealPreviewReadback&)=delete;
 };
 
-template<bool CollectCross, bool Scale = false>
+template<bool CollectCross>
 static __global__ void measure(const float2* source, const float* real, const unsigned* labels,
                                const real_pfpl::Chunk* chunks, const real_pfpl::Block* sizes,
-                               float bound, Initial* output, double* lattice_energy, float gain) {
+                               float bound, Initial* output, double* lattice_energy) {
   const unsigned lane = threadIdx.x;
   const auto first = std::size_t(blockIdx.x) * kIn;
   const bool measure_lattice = lattice_energy!=nullptr &&
@@ -304,8 +303,7 @@ static __global__ void measure(const float2* source, const float* real, const un
   Initial local{};
   for (unsigned i = lane; i < kIn; i += threads) {
     const auto at = first + i;
-    auto q = real_pfpl::accepted_scalar(real, labels, chunks, sizes, at, bound);
-    if constexpr (Scale) q *= gain;
+    const auto q = real_pfpl::accepted_scalar(real, labels, chunks, sizes, at, bound);
     const auto x = source[at];
     observe(local, x, make_float2(q, 0.f));
     if (measure_lattice && chunks[at / real_pfpl::kChunkScalars].length != CS && labels[at] < pinned::kEscape) {
@@ -342,10 +340,10 @@ static __global__ void measure(const float2* source, const float* real, const un
   }
 }
 
-template<bool CollectCross,bool Scale=false>
+template<bool CollectCross>
 static __global__ __launch_bounds__(preview_split_lanes) void split_real_measure(
     const float* real,const unsigned* labels,const real_pfpl::Chunk* chunks,const real_pfpl::Block* sizes,
-    float bound,float gain,bool collect_lattice,RealPreviewPartial* output) {
+    float bound,bool collect_lattice,RealPreviewPartial* output) {
   const unsigned lane=threadIdx.x, part=blockIdx.x, block=blockIdx.y;
   const unsigned first_lane=preview_split_parts*lane+part;
   const auto first=std::size_t(block)*kIn;
@@ -360,8 +358,7 @@ static __global__ __launch_bounds__(preview_split_lanes) void split_real_measure
       const auto at=chunk_first+i;
       const auto x=real[at];
       const unsigned label=coded ? labels[at] : 0u;
-      auto q=coded ? pinned::decode_label(label,bound) : kind==real_pfpl::zero_block ? 0.f : x;
-      if constexpr (Scale) q*=gain;
+      const auto q=coded ? pinned::decode_label(label,bound) : kind==real_pfpl::zero_block ? 0.f : x;
       observe(local.moments,make_float2(x,0.f),make_float2(q,0.f));
       if (measure_lattice && coded && label<pinned::kEscape) {
         local.lattice+=double(q)*q;
@@ -421,15 +418,6 @@ static __global__ void scatter(const Reload* items, const float* real, unsigned*
   } else {
     for (unsigned i = threadIdx.x; i < kIn; i += threads) item.output[i] = make_float2(source[i], 0.f);
   }
-}
-
-static __global__ void append_gain(const real_pfpl::Block* sizes, byte* packets, float gain, bool shifted) {
-  const auto block = blockIdx.x;
-  const auto size = sizes[block].stored;
-  if (!size || (shifted && sizes[block].kind!=real_pfpl::native_block)) return;
-  auto* target = packets + std::size_t(block) * real_pfpl::kStride + size;
-  const auto bits = __float_as_uint(gain);
-  for (unsigned i = 0; i < wire::gain_bytes; ++i) target[i] = byte(bits >> (8u * i));
 }
 
 template<class State>
@@ -537,36 +525,6 @@ inline double minimum_grid(double source_norm) {
 
 struct RealPreview { Initial total; double lattice, lattice_cross; std::uint64_t bytes; };
 
-// Choose a single pitch from the expected E/Q offer and restrict the
-// theoretical cell noise to the existing abstract Real grid. The actual
-// reconstructed packet still has to pass both quality checks.
-inline bool real_dither_plan(double n,double count,NativeStructureCodec::Offer offer,
-                             float old_bound,float& bound,float& gain) {
-  if (!(n>0. && count>0. && offer.direction>0. && offer.direction<1. &&
-        offer.norm_lo>0. && offer.norm_hi>offer.norm_lo)) return false;
-  const double rho=(offer.norm_lo+offer.norm_hi)/2.;
-  constexpr double fp_pad=0x1p-23;
-  constexpr double tail=4.358898943540674;
-  const double minimum_gain=(1.+(1.-offer.direction)*rho+fp_pad)/2.;
-  double t=std::min(count*double(old_bound)*old_bound/(3.*n),rho/(minimum_gain*minimum_gain)-1.);
-  if (!(t>0.) || !std::isfinite(t)) return false;
-  const double gain_lo=std::sqrt(rho/(1.+t)), gain_hi=std::sqrt(rho);
-  const double a=std::max(std::abs((1.-offer.direction)*gain_lo-1.),
-                          std::abs((1.-offer.direction)*gain_hi-1.));
-  const double sd=std::sqrt((4.*rho*a*a*t+
-      .8*rho*rho*(1.-offer.direction)*(1.-offer.direction)*t*t)/count);
-  const double guarded_gain=minimum_gain+tail*sd/2.;
-  t=std::min(t,rho/(guarded_gain*guarded_gain)-1.);
-  if (!(t>0.) || !normalize_bound(std::sqrt(3.*n*t/count),bound)) return false;
-  // The peak is at most sqrt(N). Keep the entire offer inside the dither
-  // native label range, including FP rounding at the range boundary.
-  if (!(std::sqrt(n)/(2.*double(bound))<double((1u<<22)-2u))) return false;
-  const double actual_t=count*double(bound)*bound/(3.*n);
-  gain=float(std::sqrt(rho/(1.+actual_t)));
-  return gain>=FLT_MIN && std::isfinite(gain);
-}
-
-
 extern "C" void compqsim_final_proof_epoch(std::size_t*,unsigned*);
 
 struct UniformRealProofReceipt {
@@ -577,7 +535,7 @@ struct UniformRealProofReceipt {
   bool published_candidate=false;
   bool shifted_candidate=false;
 
-  void before_key(const BlockId* physical,unsigned blocks,const Initial& input,float half,float gain) {
+  void before_key(const BlockId* physical,unsigned blocks,const Initial& input,float half) {
     if (!enabled("COMPQSIM_PROOF_REAL_RECEIPTS")) return;
     if (enabled("COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY"))
       throw std::logic_error("compqsim: Real proof receipts require fresh random keys");
@@ -593,9 +551,9 @@ struct UniformRealProofReceipt {
       slots+=std::to_string(static_cast<unsigned long long>(ids[i]));
     }
     std::fprintf(stderr,"PROOF_REAL_ADMIT stage=%zu trial=%u real=%llu blocks=%u block_slots=%u "
-        "active=%llu n=%.17g half=%.17g gain=%.17g ids=%s key_source=getrandom\n",
+        "active=%llu n=%.17g half=%.17g gain=1 ids=%s key_source=getrandom\n",
         stage,trial,static_cast<unsigned long long>(ordinal),blocks,kIn,
-        static_cast<unsigned long long>(input.active),input.n,double(half),double(gain),slots.c_str());
+        static_cast<unsigned long long>(input.active),input.n,double(half),slots.c_str());
   }
 
   void preview(unsigned i,const RealPreviewRecord& row) const {
@@ -730,22 +688,6 @@ std::uint64_t budget_quote_exact_real(State& p,const float2* source,unsigned blo
   return raw;
 }
 
-// Propose the closest adjustment into the interior of the norm corridor, and
-// test the additive certificate before scheduling a device measurement.
-inline float propose_gain(Initial m, NativeStructureCodec::Offer offer) {
-  if (!(m.n > 0. && m.m.q > 0. && offer.norm_lo > 0. && offer.norm_hi >= offer.norm_lo)) return 1.f;
-  const double ratio = m.m.q / m.n;
-  if (!std::isfinite(ratio) || (ratio >= offer.norm_lo && ratio <= offer.norm_hi)) return 1.f;
-  const double margin = std::min((offer.norm_hi - offer.norm_lo) / 4.,
-                                 4. * std::numeric_limits<float>::epsilon());
-  const auto target = std::clamp(ratio, offer.norm_lo + margin, offer.norm_hi - margin);
-  const float gain = float(std::sqrt(target / ratio));
-  if (gain == 1.f || !(gain >= std::numeric_limits<float>::min()) || !std::isfinite(gain)) return 1.f;
-  const double g = gain, shift = g - 1.;
-  const double scaled_error = g*g*m.m.e + 2.*g*shift*(m.m.mr - m.n) + shift*shift*m.n;
-  return scaled_error <= offer.direction * (g*g*m.m.q) ? gain : 1.f;
-}
-
 #include "backend/hip/native_real_local_grid_repair.inc"
 
 #include "common_real_wire.inc"
@@ -758,7 +700,8 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   ++stats.windows;
   const bool preview = p.real_preview;
   const bool direct = p.real_direct;
-  const bool joint = p.real_joint;
+  const bool common_gain=p.offer.residual_cap>=0.L;
+  const bool joint=p.real_joint && !common_gain;
   const Initial observed{p.real_source_n,{},p.real_source_active,unsigned(p.real_source_has_imaginary)};
   if (observed.imaginary_bits || !(observed.n > 0.) || !std::isfinite(observed.n)) return false;
   ++stats.eligible;
@@ -781,7 +724,8 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     ++stats.direct_windows;
     target_norm = std::clamp(1., p.offer.norm_lo, p.offer.norm_hi) * observed.n;
     const double radial = std::sqrt(target_norm) - std::sqrt(observed.n);
-    real_budget = p.offer.direction * target_norm - radial * radial;
+    real_budget = common_gain ? real_residual_allowance(p.offer,observed.n)
+        : p.offer.direction * target_norm - radial * radial;
     if (!(real_budget > 0.) || !observed.active) return reject(stats.direct_no_budget);
     // QABS spacing is 2*bound. A uniform cell has mean squared error bound^2/3.
     // Nonzero real support is at most observed.active. This model only proposes a grid.
@@ -821,16 +765,15 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   std::uint64_t rice_saved=0;
   unsigned rice_chunks=0,unmixed_blocks=0;
   const float deterministic_bound=bound;
-  float dither_gain=1.f;
   bool shifted=false;
   hippfpl::detail::DGrid grid{};
   if (dither_enabled && direct && preview && scalars<2147483647u) {
     float proposed=0.f;
-    if (p.real_preview_readback && real_dither_plan(observed.n,observed.active,p.offer,bound,proposed,dither_gain)) {
+    if (p.real_preview_readback && real_dither_pitch(observed.n,observed.active,p.offer,proposed)) {
       ++stats.dither_tried;
       shifted=true;
       bound=proposed;
-      real_proof.before_key(ids,blocks,observed,bound,dither_gain);
+      real_proof.before_key(ids,blocks,observed,bound);
       grid={real_dither_key(),real_dither_key(),true,true};
     } else ++stats.dither_range;
   }
@@ -877,7 +820,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     pinned::generate_labels(real, scalars, bound, p.labels.data, p.queue);
     pack();
   }
-  float measured_bound = bound, measured_gain = 1.f;
+  float measured_bound = bound;
   const auto adopt_real_rows = [&](const unsigned char* host,bool collect_lattice,bool collect_cross) {
     RealPreview value{};
     for (unsigned i=0;i<blocks;++i) {
@@ -894,19 +837,17 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     return value;
   };
 
-  const auto read_preview = [&](bool collect_lattice, bool collect_cross = false, float gain = 1.f) {
+  const auto read_preview = [&](bool collect_lattice, bool collect_cross = false) {
     measured_bound = bound;
-    measured_gain = gain;
     if (shifted) {
       hipLaunchKernelGGL(measure_real_dither,dim3(blocks),dim3(threads),0,p.queue,
                          real,p.labels.data,p.quotes.data,p.chunks.data,p.sizes.data,p.bits.data,
-                         bound,dither_gain,grid,readback->device.data,rice_masks);
+                         bound,grid,readback->device.data,rice_masks);
       pinned::check(hipGetLastError());
       auto* host=static_cast<unsigned char*>(readback->host);
       p.get(host,reinterpret_cast<const unsigned char*>(readback->device.data),blocks*sizeof(RealPreviewRecord));
       p.wait();
       layout_pending=false;
-      measured_gain=dither_gain;
       RealPreview value{};
       rice_saved=0;
       rice_chunks=0;
@@ -919,7 +860,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
         real_proof.preview(i,row);
         value.total=add(value.total,row.moments);
         value.bytes+=pinned::kEnvelopeBytes+row.size.stored+(row.size.kind!=real_pfpl::zero_block ?
-            pinned::kParameterBytes+unsigned(row.size.kind==real_pfpl::native_block && dither_gain!=1.f)*wire::gain_bytes : 0u);
+            pinned::kParameterBytes : 0u);
         value.lattice+=row.lattice!=0. || row.size.kind==real_pfpl::raw_block;
         rice_saved+=std::uint64_t(row.cross);
         rice_chunks+=row.rice_chunks&0xffffu;
@@ -934,13 +875,10 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       const dim3 work(preview_split_parts,blocks);
       if (collect_cross) {
         hipLaunchKernelGGL((split_real_measure<true>),work,dim3(preview_split_lanes),0,p.queue,
-                           real,p.labels.data,p.chunks.data,p.sizes.data,bound,1.f,true,readback->split.data);
-      } else if (gain!=1.f) {
-        hipLaunchKernelGGL((split_real_measure<false,true>),work,dim3(preview_split_lanes),0,p.queue,
-                           real,p.labels.data,p.chunks.data,p.sizes.data,bound,gain,false,readback->split.data);
+                           real,p.labels.data,p.chunks.data,p.sizes.data,bound,true,readback->split.data);
       } else {
         hipLaunchKernelGGL((split_real_measure<false>),work,dim3(preview_split_lanes),0,p.queue,
-                           real,p.labels.data,p.chunks.data,p.sizes.data,bound,1.f,collect_lattice,readback->split.data);
+                           real,p.labels.data,p.chunks.data,p.sizes.data,bound,collect_lattice,readback->split.data);
       }
       hipLaunchKernelGGL(finish_split_real_measure,dim3((blocks+63u)/64u),dim3(64),0,p.queue,
                          readback->split.data,p.sizes.data,readback->device.data,blocks);
@@ -957,15 +895,11 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     if (collect_cross) {
       hipLaunchKernelGGL(measure<true>, dim3(blocks), dim3(threads), 0, p.queue,
                          source, real, p.labels.data, p.chunks.data, p.sizes.data, bound, p.reduced.data,
-                         p.pilot.data, 1.f);
-    } else if (gain != 1.f) {
-      hipLaunchKernelGGL((measure<false, true>), dim3(blocks), dim3(threads), 0, p.queue,
-                         source, real, p.labels.data, p.chunks.data, p.sizes.data, bound, p.reduced.data,
-                         nullptr, gain);
+                         p.pilot.data);
     } else {
       hipLaunchKernelGGL(measure<false>, dim3(blocks), dim3(threads), 0, p.queue,
                          source, real, p.labels.data, p.chunks.data, p.sizes.data, bound, p.reduced.data,
-                         collect_lattice ? p.pilot.data : nullptr, 1.f);
+                         collect_lattice ? p.pilot.data : nullptr);
     }
     pinned::check(hipGetLastError());
     p.get(p.host_totals.data(), p.reduced.data, blocks);
@@ -985,11 +919,11 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     return value;
   };
   const auto feasible = [&](const Initial& total) {
-    return std::isfinite(total.m.mr) && std::isfinite(total.m.mi) && accepts(total, p.offer);
+    return real_accepts(total,p.offer);
   };
   const auto reject_quality = [&](const Initial& total) {
-    const bool direction_bad = !(distortion(total) <= p.offer.direction);
-    const bool norm_bad = !(total.m.q >= p.offer.norm_lo * total.n && total.m.q <= p.offer.norm_hi * total.n);
+    const bool direction_bad = common_gain || !(distortion(total) <= p.offer.direction);
+    const bool norm_bad = !common_gain && !(total.m.q >= p.offer.norm_lo * total.n && total.m.q <= p.offer.norm_hi * total.n);
     if (direction_bad && !norm_bad) ++stats.direction_only;
     if (!direction_bad && norm_bad) ++stats.norm_only;
     if (direction_bad && norm_bad) ++stats.direction_and_norm;
@@ -997,16 +931,17 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
   };
   const bool route_queued=preview && p.route_at_real_preview && p.templates &&
       p.templates->launch_preview_real_route(source,blocks);
-  auto candidate = read_preview(direct,joint);
+  auto candidate = read_preview(direct && !common_gain,joint);
   if (shifted) {
     const auto& total=candidate.total;
+    const bool accepted=feasible(total);
     stats.dither_raw+=candidate.lattice!=0.;
-    stats.dither_norm_low+=total.m.q<p.offer.norm_lo*total.n;
-    stats.dither_norm_high+=total.m.q>p.offer.norm_hi*total.n;
-    stats.dither_direction+=!(distortion(total)<=p.offer.direction);
+    stats.dither_norm_low+=!common_gain && total.m.q<p.offer.norm_lo*total.n;
+    stats.dither_norm_high+=!common_gain && total.m.q>p.offer.norm_hi*total.n;
+    stats.dither_direction+=common_gain ? !accepted : !(distortion(total)<=p.offer.direction);
     const bool unexpected_shared_raw=shared_wire.active && candidate.lattice!=0.;
     stats.shared_raw_unexpected+=unexpected_shared_raw;
-    if (!feasible(total) || unexpected_shared_raw) {
+    if (!accepted || unexpected_shared_raw) {
       ++stats.dither_quality;
       // The shifted preview has drained the Real stream. Generic can
       // encode the original window after this rejection.
@@ -1014,7 +949,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       shifted=false;
       bound=deterministic_bound;
       preview_labels();
-      candidate=read_preview(direct,joint);
+      candidate=read_preview(direct && !common_gain,joint);
     }
   }
 
@@ -1049,8 +984,8 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       }
       if (!joint_corrected) ++stats.joint_v3_fallback;
     }
-    const bool direction_bad = !(distortion(candidate.total) <= p.offer.direction);
-    const bool norm_bad = !(candidate.total.m.q >= p.offer.norm_lo * candidate.total.n &&
+    const bool direction_bad = common_gain || !(distortion(candidate.total) <= p.offer.direction);
+    const bool norm_bad = !common_gain && !(candidate.total.m.q >= p.offer.norm_lo * candidate.total.n &&
                             candidate.total.m.q <= p.offer.norm_hi * candidate.total.n);
     if (!joint_corrected && direction_bad) {
       // Use the measured error to tighten the pitch once. The next measured preview
@@ -1084,25 +1019,10 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       }
     }
   }
-  float packet_gain = shifted ? dither_gain : 1.f;
-  if (!feasible(candidate.total) && p.real_gain) {
-    const float gain = propose_gain(candidate.total, p.offer);
-    if (gain != 1.f) {
-      ++stats.gain_measured;
-      auto scaled = read_preview(false, false, gain);
-      if (feasible(scaled.total)) {
-        ++stats.gain_pass;
-        for (unsigned i = 0; i < blocks; ++i)
-          if (p.host_sizes[i].stored) scaled.bytes += wire::gain_bytes;
-        candidate = scaled;
-        packet_gain = gain;
-      }
-    }
-  }
   LocalGridBatch repaired{};
   bool local_grid_selected = false;
   if (!feasible(candidate.total) && p.real_grid_capacity && (!prekey_real || triangle_ledger)) {
-    if (measured_bound != bound || measured_gain != 1.f) candidate = read_preview(false);
+    if (measured_bound != bound) candidate = read_preview(false);
     const auto worthwhile = [&](std::uint64_t bytes) {
       if (prekey_real) return true;
       const auto competitor=comparable_stock();
@@ -1136,8 +1056,7 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       const auto& size=p.host_sizes[i];
       const bool nonzero=size.kind!=real_pfpl::zero_block;
       preview_bytes+=pinned::kEnvelopeBytes+size.stored+
-          (nonzero ? pinned::kParameterBytes+(packet_gain!=1.f && (!shifted || size.kind==real_pfpl::native_block)
-            ? wire::gain_bytes : 0u) : 0u);
+          (nonzero ? pinned::kParameterBytes : 0u);
     }
     if (preview_bytes==stored_bytes) {
       priced_before_pack=true;
@@ -1187,13 +1106,6 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
     stats.shared_compact_selected+=rice_saved!=0;
     stats.shared_general_selected+=rice_saved==0;
     stats.shared_forced_general+=shared_wire.force_general;
-    stats.shared_gain+=packet_gain!=1.f;
-  }
-  if (packet_gain != 1.f) {
-    hipLaunchKernelGGL(append_gain, dim3(blocks), dim3(1), 0, p.queue,
-                       p.sizes.data, p.nested.data, packet_gain, shifted);
-    pinned::check(hipGetLastError());
-    ++stats.gain_kept;
   }
   if (local_grid_selected) install_local_grid(p, repaired);
   const auto duration = elapsed();
@@ -1209,9 +1121,8 @@ bool encode(State& p, const float2* source, unsigned blocks, double stock_bound,
       out.meta.params = compression::ZeroParams{};
     } else {
       const auto* local = local_grid_selected ? repaired.find(i) : nullptr;
-      const bool scaled = (local ? local->gain : packet_gain) != 1.f && (!shifted || size.kind==real_pfpl::native_block);
-      out.meta.codec = scaled ? compression::kCodecRealScaled : compression::kCodecReal;
-      out.meta.payload_len = size.stored + (scaled ? wire::gain_bytes : 0u);
+      out.meta.codec = compression::kCodecReal;
+      out.meta.payload_len = size.stored;
       out.meta.params = compression::InterleavedParams{double(local ? local->bound : bound)};
       out.device_payload = p.nested.data + std::size_t(i) * real_pfpl::kStride;
       out.stats.native_compress_calls = 1;
@@ -1292,12 +1203,12 @@ inline void report(Stats& stats) {
   if (!stats.windows) return;
   if (stats.shared_windows || stats.shared_raw_unexpected)
     std::fprintf(stderr,"PROOF_SHARED_QUANT_WIRE windows=%llu blocks=%llu compact=%llu general=%llu "
-        "compact_selected=%llu general_selected=%llu gain=%llu raw_unexpected=%llu "
+        "compact_selected=%llu general_selected=%llu gain=0 raw_unexpected=%llu "
         "forced_general=%llu\n",
         static_cast<unsigned long long>(stats.shared_windows),static_cast<unsigned long long>(stats.shared_blocks),
         static_cast<unsigned long long>(stats.shared_compact_bytes),static_cast<unsigned long long>(stats.shared_general_bytes),
         static_cast<unsigned long long>(stats.shared_compact_selected),static_cast<unsigned long long>(stats.shared_general_selected),
-        static_cast<unsigned long long>(stats.shared_gain),static_cast<unsigned long long>(stats.shared_raw_unexpected),
+        static_cast<unsigned long long>(stats.shared_raw_unexpected),
         static_cast<unsigned long long>(stats.shared_forced_general));
   if (stats.dither_rice_saved)
     std::fprintf(stderr,"PROOF_REAL_RECODE kept=%u saved=%llu rice_chunks=%u unmixed_blocks=%u\n",stats.dither_rice_kept,
@@ -1320,10 +1231,10 @@ inline void report(Stats& stats) {
         stats.budget_stock_unfeasible,stats.budget_stock_won);
   }
   if (stats.grid_tried)
-    std::fprintf(stderr, "REAL_GRID_REPAIR windows=%u tried=%u nonwire=%u gain=%u feasible=%u kept=%u "
+    std::fprintf(stderr, "REAL_GRID_REPAIR windows=%u tried=%u nonwire=%u gain=0 feasible=%u kept=%u "
                  "multi_tried=%u multi_blocks=%u multi_feasible=%u multi_kept=%u multi_kept_blocks=%u "
                  "after_missing=%u after_quality=%u after_rate=%u\n",
-                 stats.windows, stats.grid_tried, stats.grid_nonwire, stats.grid_gain,
+                 stats.windows, stats.grid_tried, stats.grid_nonwire,
                  stats.grid_feasible, stats.grid_kept, stats.grid_multi_tried, stats.grid_multi_blocks,
                  stats.grid_multi_feasible, stats.grid_multi_kept, stats.grid_multi_kept_blocks,
                  stats.grid_after_missing, stats.grid_after_quality, stats.grid_after_rate);
@@ -1339,7 +1250,7 @@ inline void report(Stats& stats) {
       "direct_grid_refined=%u direct_norm_refined=%u direct_corrected_pass=%u direct_kept=%u "
       "joint_attempts=%u joint_no_interval=%u joint_remeasured=%u joint_pass=%u "
       "joint_measure_rejected=%u joint_v3_fallback=%u joint_kept=%u "
-      "stored=%llu saved=%llu ms=%.6f gain_measured=%u gain_pass=%u gain_kept=%u "
+      "stored=%llu saved=%llu ms=%.6f gain_measured=0 gain_pass=0 gain_kept=0 "
       "local_tried=0 local_pass=0 local_kept=0 local_raw_blocks=0 "
       "validation_decodes=0\n",
       stats.windows, stats.eligible, stats.eligible, stats.kept,
@@ -1350,8 +1261,7 @@ inline void report(Stats& stats) {
       stats.joint_attempts, stats.joint_no_interval, stats.joint_remeasured, stats.joint_pass,
       stats.joint_measure_rejected, stats.joint_v3_fallback, stats.joint_kept,
       static_cast<unsigned long long>(stats.stored),
-      static_cast<unsigned long long>(stats.saved), stats.ms,
-      stats.gain_measured, stats.gain_pass, stats.gain_kept);
+      static_cast<unsigned long long>(stats.saved), stats.ms);
   stats = {};
 }
 

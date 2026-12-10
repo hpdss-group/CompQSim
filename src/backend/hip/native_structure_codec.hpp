@@ -6,7 +6,10 @@ namespace compqsim::backend::hip {
 
 class NativeStructureCodec {
  public:
-  struct Offer { double direction, norm_lo, norm_hi; };
+  struct Offer {
+    double direction, norm_lo, norm_hi;
+    long double residual_cap=-1.L, credit=0.L;
+  };
 
   NativeStructureCodec(std::size_t capacity, hipStream_t stream);
   ~NativeStructureCodec();
@@ -28,7 +31,8 @@ class NativeStructureCodec {
   std::uint64_t real_comparison_quote() const;
   bool real_comparison_was_raw() const;
   void configure_budget_route_stage(double energy,std::uint64_t amplitudes);
-  void configure_budget_route_window(long double direction, long double credit);
+  void configure_budget_route_window(long double direction);
+  void configure_real_residual(long double cap, long double credit);
   bool real_comparison_deferred() const;
   void report_trial();
 

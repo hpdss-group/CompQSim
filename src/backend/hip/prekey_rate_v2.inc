@@ -1,12 +1,5 @@
 // Data-only rate estimates. These scratch labels and offsets never enter a
 // packet, its quality certificate, or either production key stream.
-namespace real_codec {
-inline double minimum_grid(double source_norm);
-inline bool label_range(double source_norm,float bound);
-inline bool real_dither_plan(double n,double count,NativeStructureCodec::Offer offer,
-                             float old_bound,float& bound,float& gain);
-}
-
 bool shared_rate_v2_enabled() {
   return shared_prekey_route_enabled() && enabled("COMPQSIM_PROOF_PREKEY_RATE_V2");
 }
@@ -16,19 +9,11 @@ struct SharedRoutePitch {
 };
 
 SharedRoutePitch shared_route_pitch(hippfpl::detail::RealRouteOffer offer,unsigned blocks,
-                                   double norm,unsigned active,long double affine,long double credit) {
+                                   double norm,unsigned active,long double affine,
+                                   NativeStructureCodec::Offer real_offer) {
   if (!active || !std::isfinite(norm) || !(norm>0.)) return {};
-  const double real_target=norm*std::clamp(1.,offer.norm_lo,offer.norm_hi);
-  const double radial=std::sqrt(real_target)-std::sqrt(norm);
-  const double real_cap=offer.direction*real_target-radial*radial;
-  if (!(real_cap>0.)) return {};
-  float old=0.f,gain=1.f;
   SharedRoutePitch plan;
-  if (normalize_bound(std::max(real_codec::minimum_grid(norm),std::sqrt(3.*real_cap/active)),old) &&
-      real_codec::label_range(norm,old)) {
-    real_codec::real_dither_plan(norm,active,{offer.direction,offer.norm_lo,offer.norm_hi},old,
-                                 plan.real,gain);
-  }
+  if (!real_codec::real_dither_pitch(norm,active,real_offer,plan.real)) plan.real=0.f;
 
   const long double slots=static_cast<long double>(blocks)*kIn;
   const long double slot_energy=offer.stage_amplitudes
@@ -39,7 +24,7 @@ SharedRoutePitch shared_route_pitch(hippfpl::detail::RealRouteOffer offer,unsign
                            : slot_energy;
   const double target=std::min(std::nextafter(1.,0.),double(offer.direction*mass/norm));
   const auto stock_cap=std::min(static_cast<long double>(target)*norm*offer.norm_lo,
-      (affine>0.L ? affine : static_cast<long double>(offer.direction))*norm+std::max(0.L,credit));
+      (affine>0.L ? affine : static_cast<long double>(offer.direction))*norm+std::max(0.L,real_offer.credit));
   const auto support=static_cast<long double>(active);
   const auto moment=support/3.L+std::sqrt(19.L*4.L*support/45.L);
   if (stock_cap>0.L) normalize_bound(double(std::sqrt(stock_cap/moment)),plan.stock);
@@ -111,7 +96,7 @@ RealBudgetRoute choose_shared_rate_v2(const pattern::ScreenEnergy* input,
   ++stats.windows;
   for (unsigned i=0;i<blocks;++i) {
     if (!input[i].live) continue;
-    unsigned real_bytes=real_pfpl::kNativeHeaderBytes+sizeof(float);
+    unsigned real_bytes=real_pfpl::kNativeHeaderBytes;
     unsigned stock_bytes=pinned::kNativeHeaderBytes;
     for (unsigned j=0;j<samples;++j) {
       const auto* row=quotes+i*records+3u*j;

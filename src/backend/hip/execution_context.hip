@@ -1066,8 +1066,12 @@ class HipExecutionContext : public ExecutionContext {
       const auto* option=std::getenv("COMPQSIM_PROOF_PREKEY_RATE_V2");
       return option && std::strcmp(option,"1")==0;
     }();
-    if (prekey_rate_quote && budget_quote && structure_codec_)
-      structure_codec_->configure_budget_route_window(unified_charge_direction(),unified_available_credit());
+    if (budget_quote && structure_codec_) {
+      const auto credit=unified_available_credit();
+      structure_codec_->configure_real_residual(unified_stage_gain_cap_,credit);
+      if (prekey_rate_quote)
+        structure_codec_->configure_budget_route_window(unified_charge_direction());
+    }
     structure_batch_=structure_codec_ && structure_codec_->encode_batch(encode_batch_inputs_,trial_bound_,ids,
                                                          budget_quote,this,
                                                          budget_quote && defer_real_quote(),

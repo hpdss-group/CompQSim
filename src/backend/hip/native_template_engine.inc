@@ -272,7 +272,7 @@ struct TemplateEngine {
   RealBudgetRouteGrids real_route_grids;
   double route_stage_energy=0.;
   std::uint64_t route_stage_amplitudes=0;
-  long double route_stock_affine_direction=0.L, route_stock_credit=0.L;
+  long double route_stock_affine_direction=0.L;
   SharedRateV2Stats shared_rate_v2_stats;
   struct PendingRealRoute {
     const float2* source=nullptr;
@@ -387,7 +387,7 @@ struct TemplateEngine {
         for (unsigned i=0;i<blocks;++i) screened_active+=h_screen_energy[i].live;
         if (shared_rate_v2_enabled()) {
           const auto pitch=shared_route_pitch(route_offer,blocks,screened_n,screened_active,
-                                              route_stock_affine_direction,route_stock_credit);
+                                              route_stock_affine_direction,offer);
           // Reuse the template scratch after a certified structural rejection.
           static_assert(hippfpl::detail::real_route_records<=pinned::kChunksPerBlock);
           hipLaunchKernelGGL(shared_rate_v2_probe,dim3(blocks*hippfpl::detail::real_route_records),dim3(TPB),0,queue,

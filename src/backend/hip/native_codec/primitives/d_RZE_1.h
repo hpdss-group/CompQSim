@@ -42,11 +42,11 @@ Sponsor: This code is based upon work supported by the U.S. Department of Energy
 
 static __device__ inline bool d_RZE_1(int& csize, byte in [CS], byte out [CS], byte temp [CS])
 {
-  return d_RZE<byte>(csize, in, out, temp);
+  return d_RZE(csize, in, out, temp);
 }
 
 
 static __device__ inline void d_iRZE_1(int& csize, byte in [CS], byte out [CS], byte temp [CS])
 {
-  d_iRZE<byte>(csize, in, out, temp);
+  d_iRZE(csize, in, out, temp);
 }

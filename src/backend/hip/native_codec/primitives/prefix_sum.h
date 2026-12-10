@@ -59,10 +59,6 @@ static __device__ inline T block_prefix_sum(T val, void* buffer)  // returns inc
   if (lane >= 8) val += tmp;
   tmp = pfpl_shfl_up(val, 16);
   if (lane >= 16) val += tmp;
-#if defined(WS) && (WS == 64)
-  tmp = pfpl_shfl_up(val, 32);
-  if (lane >= 32) val += tmp;
-#endif
 
   if (lane == WS - 1) carry[warp] = val;
   __syncthreads();  // carry written
@@ -84,12 +80,6 @@ static __device__ inline T block_prefix_sum(T val, void* buffer)  // returns inc
             if constexpr (warps > 16) {
               tmp = pfpl_shfl_up(sum, 16);
               if (lane >= 16) sum += tmp;
-              #if defined(WS) && (WS == 64)
-              if constexpr (warps > 32) {
-                tmp = pfpl_shfl_up(sum, 32);
-                if (lane >= 32) sum += tmp;
-              }
-              #endif
             }
           }
         }

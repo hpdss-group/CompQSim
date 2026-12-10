@@ -24,19 +24,9 @@ static __device__ inline unsigned int pfpl_ballot_sync(unsigned int mask, int pr
       __ballot_sync(pfpl_warp32_mask(mask), predicate) >> pfpl_warp32_offset());
 }
 
-static __device__ inline int pfpl_all_sync(unsigned int mask, int predicate)
-{
-  return __all_sync(pfpl_warp32_mask(mask), predicate);
-}
-
 static __device__ inline int pfpl_any_sync(unsigned int mask, int predicate)
 {
   return __any_sync(pfpl_warp32_mask(mask), predicate);
-}
-
-static __device__ inline void pfpl_syncwarp(unsigned int mask = 0xffffffffu)
-{
-  __syncwarp(pfpl_warp32_mask(mask));
 }
 
 template <typename T>

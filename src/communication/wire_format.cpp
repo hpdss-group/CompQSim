@@ -123,7 +123,6 @@ std::uint8_t codec_to_code(const std::string& codec) {
   if (codec == compression::kCodecTemplate) return 10;
   if (codec == compression::kCodecOrbitAlias) return 12;
   if (codec == compression::kCodecReal) return 11;
-  if (codec == compression::kCodecRealScaled) return 14;
   throw_wire("unknown codec \"" + codec + "\" has no registry code");
 }
 
@@ -132,12 +131,11 @@ std::string codec_from_code(std::uint8_t code) {
     case kCodecRawCode:
       return compression::kCodecRaw;
     case 3: return compression::kCodecNative;
-    // Tags 4 and 5 were used by retired formats.
+    // Tags 4, 5, and 14 were used by retired formats.
     case 6: return compression::kCodecZero;
     case 10: return compression::kCodecTemplate;
     case 12: return compression::kCodecOrbitAlias;
     case 11: return compression::kCodecReal;
-    case 14: return compression::kCodecRealScaled;
     default:
       throw_wire("unknown codec code " + std::to_string(static_cast<int>(code)));
   }

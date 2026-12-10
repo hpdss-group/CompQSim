@@ -4,7 +4,6 @@ namespace wire = compression::real_wire;
 
 constexpr unsigned threads = 256;
 static_assert(kIn == wire::amplitudes && wire::raw_bytes == real::kBlockBytes);
-static_assert(real::kStride >= wire::raw_bytes + wire::gain_bytes);
 
 struct Stats {
   std::uint64_t shared_windows=0, shared_blocks=0, shared_compact_bytes=0, shared_general_bytes=0;
@@ -318,21 +317,8 @@ static __global__ void scatter(const Reload* items, const float* real, unsigned*
   const auto block = blockIdx.x;
   const auto item = items[block];
   const auto* source = real + std::size_t(block) * kIn;
-  if (item.real_gain) {
-    const auto bits = unsigned(real::read_word(item.packet + item.length, wire::gain_bytes));
-    if (bits < 0x00800000u || bits >= 0x7f800000u) {
-      if (!threadIdx.x) atomicOr(failures, 1u);
-      return;
-    }
-    const float gain = __uint_as_float(bits);
-    const bool shifted=item.length!=wire::raw_bytes && (real::read_word(item.packet,4)&0x80000000u);
-    for (unsigned i = threadIdx.x; i < kIn; i += threads) {
-      const bool raw_chunk=shifted && real::read_word(item.packet+16u+2u*(i/real::kChunkScalars),2)==CS;
-      item.output[i] = make_float2(raw_chunk ? source[i] : __fmul_rn(source[i],gain),0.f);
-    }
-  } else {
-    for (unsigned i = threadIdx.x; i < kIn; i += threads) item.output[i] = make_float2(source[i], 0.f);
-  }
+  for (unsigned i = threadIdx.x; i < kIn; i += threads)
+    item.output[i] = make_float2(source[i], 0.f);
 }
 
 extern "C" void compqsim_final_proof_epoch(std::size_t*,unsigned*);
@@ -598,12 +584,10 @@ void decode(State& p, const NativeDecodeItem* items, unsigned count) {
     const auto& item = items[i];
     if (!compression::is_real_projection_codec(item.meta->codec) || !item.output.aos)
       throw std::invalid_argument("compqsim: invalid real-only reload batch");
-    const bool scaled = item.meta->codec == compression::kCodecRealScaled;
-    const unsigned gain_bytes = scaled ? wire::gain_bytes : 0u;
-    if (item.meta->payload_len < wire::minimum_bytes + gain_bytes)
+    if (item.meta->payload_len < wire::minimum_bytes)
       throw std::invalid_argument("compqsim: truncated real-only reload packet");
-    descriptors[i] = {static_cast<const byte*>(item.device_payload), item.meta->payload_len - gain_bytes,
-        float(std::get<compression::InterleavedParams>(item.meta->params).error_bound), item.output.aos, scaled};
+    descriptors[i] = {static_cast<const byte*>(item.device_payload), item.meta->payload_len,
+        float(std::get<compression::InterleavedParams>(item.meta->params).error_bound), item.output.aos};
   }
   pinned::check(hipMemcpyAsync(p.reload.data, descriptors, count * sizeof(Reload),
                               hipMemcpyHostToDevice, queue));

@@ -91,7 +91,7 @@ TEST_CASE("four-profile storage codecs retain wire ids and reject retired codecs
   CHECK_THROWS(comm::codec_from_code(5));
   for (const auto* retired : {"hipsz", "pfpl"})
     CHECK_THROWS_AS(comm::codec_to_code(retired), std::runtime_error);
-  for (const auto code : {1, 2, 255})
+  for (const auto code : {1, 2, 14, 255})
     CHECK_THROWS_AS(comm::codec_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
 }
 

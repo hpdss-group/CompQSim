@@ -7,11 +7,6 @@ namespace compqsim::compression::real_wire {
 inline constexpr unsigned amplitudes = 1u << 16;
 inline constexpr unsigned raw_bytes = amplitudes * sizeof(float);
 inline constexpr unsigned minimum_bytes = 16u + 4u * (raw_bytes / 16384u);
-inline constexpr unsigned gain_bytes = 4;
-
-inline bool valid_gain_bits(std::uint32_t bits) {
-  return bits >= 0x00800000u && bits < 0x7f800000u;
-}
 
 // Length raw_bytes identifies contiguous raw FP32 reals. A shorter packet is
 // a native stream of the same real scalars with its own chunk lengths.

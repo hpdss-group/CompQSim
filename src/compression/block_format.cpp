@@ -81,13 +81,12 @@ void validate_block_meta(const BlockMeta& meta) {
   }
   if (is_real_projection_codec(meta.codec)) {
     const auto* params = std::get_if<InterleavedParams>(&meta.params);
-    const auto gain_bytes = meta.codec == kCodecRealScaled ? real_wire::gain_bytes : 0u;
     if (meta.amplitude_count != real_wire::amplitudes || meta.layout != PayloadLayout::kAoS ||
         !params || !(params->error_bound >= std::numeric_limits<float>::min()) ||
         params->error_bound > std::numeric_limits<float>::max() / 2. ||
         double(float(params->error_bound)) != params->error_bound ||
-        meta.payload_len < real_wire::minimum_bytes + gain_bytes ||
-        meta.payload_len > real_wire::raw_bytes + gain_bytes)
+        meta.payload_len < real_wire::minimum_bytes ||
+        meta.payload_len > real_wire::raw_bytes)
       throw_invalid("invalid b16 real-only block metadata");
     return;
   }
@@ -142,11 +141,6 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
     std::uint32_t bits;
     std::memcpy(&bits, &bound, sizeof(bits));
     const auto* data = reinterpret_cast<const unsigned char*>(payload);
-    if (meta.codec == kCodecRealScaled) {
-      length -= real_wire::gain_bytes;
-      if (!real_wire::valid_gain_bits(std::uint32_t(native_packet_le(data + length, real_wire::gain_bytes))))
-        throw_invalid("invalid real projection gain");
-    }
     if (!real_wire::valid_payload(data, length, bits))
       throw_invalid("invalid real-only packet extent or header");
     return;

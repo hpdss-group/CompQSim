@@ -30,10 +30,9 @@ inline constexpr const char* kCodecZero = "zero";
 inline constexpr const char* kCodecOrbitAlias = "orbit_alias";
 inline constexpr const char* kCodecTemplate = "index_template";
 inline constexpr const char* kCodecReal = "real_projection";
-inline constexpr const char* kCodecRealScaled = "real_projection_scaled";
 
 inline bool is_real_projection_codec(std::string_view codec) {
-  return codec == kCodecReal || codec == kCodecRealScaled;
+  return codec == kCodecReal;
 }
 
 // 当前编码格式版本(载荷布局随版本演进;解码按块自身 format_version)。

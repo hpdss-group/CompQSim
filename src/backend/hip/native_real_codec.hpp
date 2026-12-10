@@ -42,7 +42,6 @@ struct RealDecodeItem {
   unsigned length;
   float bound;
   float2* output;
-  bool real_gain=false;
 };
 
 __global__ void make_headers(Chunk* chunks, Block* blocks, byte* packets, float bound) {
@@ -164,8 +163,8 @@ __global__ __launch_bounds__(TPB) void pack_rice_chunks(
 // literal-zero sentinel, escaping, and FP32 addition and multiplication.
 template<bool DirectReal>
 __device__ __forceinline__ void store_real_decode(float* output,float2* aos,unsigned item,
-                                                 float q,float gain,bool scaled) {
-  if constexpr (DirectReal) aos[item]=make_float2(scaled ? __fmul_rn(q,gain) : q,0.f);
+                                                 float q) {
+  if constexpr (DirectReal) aos[item]=make_float2(q,0.f);
   else output[item]=q;
 }
 
@@ -197,7 +196,7 @@ __device__ inline float fast_real_dither_value(unsigned word,float step,
 template<bool DirectReal>
 __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
     native_codec::detail::DGrid grid,unsigned first,float* output,unsigned short* positions,
-    unsigned* failures,bool fast_reload,float2* aos,float gain,bool scaled,bool fast_math) {
+    unsigned* failures,bool fast_reload,float2* aos,bool fast_math) {
   const unsigned group_index=threadIdx.x/64u,lane=threadIdx.x%64u;
   RiceGroup group{};
   bool invalid=!rice_group<false>(packet,size,group_index,group);
@@ -263,7 +262,7 @@ __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
     const unsigned item=group_index*batch_rice_group+group_first+i;
     const float q=fast_math ? fast_real_dither_value(labels[i],step,grid,first+item)
                             : native_codec::detail::dgrid_value(labels[i],step,grid,first+item);
-    store_real_decode<DirectReal>(output,aos,item,q,gain,scaled);
+    store_real_decode<DirectReal>(output,aos,item,q);
   }
 }
 
@@ -348,13 +347,11 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
   const auto parent=blockIdx.x/kChunksPerBlock;
   DecodeItem item{};
   float2* aos=nullptr;
-  bool scaled=false;
   if constexpr (DirectReal) {
     const auto real=real_items[parent];
     const auto kind=real.length==kBlockBytes ? raw_block : native_block;
     item={real.packet,nullptr,{real.length,kind},real.bound};
     aos=real.output;
-    scaled=real.real_gain;
   } else item=items[parent];
   const auto* packet = item.payload;
   const auto block = item.block;
@@ -406,25 +403,12 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
     return;
   }
 
-  float gain=1.f;
   float* destination=nullptr;
-  if constexpr (DirectReal) {
-    aos+=local*kChunkScalars;
-    if (scaled) {
-      const auto gain_bits=unsigned(read_word(packet+block.stored,4u));
-      if (gain_bits<0x00800000u || gain_bits>=0x7f800000u) {
-        if (!threadIdx.x) atomicOr(failures,1u);
-        return;
-      }
-      gain=__uint_as_float(gain_bits);
-      // The raw chunks of a mixed dither stream already carry their exact
-      // coefficients. Plain Real and full Raw retain the old gain behavior.
-      scaled=!grid.on || size!=CS;
-    }
-  } else destination=item.output+local*kChunkScalars;
+  if constexpr (DirectReal) aos+=local*kChunkScalars;
+  else destination=item.output+local*kChunkScalars;
   if (rice) {
     decode_rice_dither<DirectReal>(packet+start,size,2.f*item.bound,grid,local*kChunkScalars,
-        destination,reinterpret_cast<unsigned short*>(work),failures,fast_reload,aos,gain,scaled,fast_math);
+        destination,reinterpret_cast<unsigned short*>(work),failures,fast_reload,aos,fast_math);
     return;
   }
   const bool coded = size && size < CS;
@@ -455,7 +439,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
         : pinned::decode_label(symbols[i],item.bound);
     else if (size) q=__uint_as_float(
         static_cast<unsigned>(read_word(packet+start+sizeof(float)*i,sizeof(float))));
-    store_real_decode<DirectReal>(destination,aos,i,q,gain,scaled);
+    store_real_decode<DirectReal>(destination,aos,i,q);
   }
 }
 

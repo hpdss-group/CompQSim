@@ -7,12 +7,6 @@
 
 namespace compqsim::compression {
 
-struct CompensatedResponse {
-  NormGainQuality gain;
-  StageQuality quality;
-  bool valid = false;
-};
-
 inline StageQuality compensated_quality(const NormGainQuality& gain) {
   auto quality = gain.nominal;
   quality.alpha = std::min(std::acos(0.0), quality.alpha + gain.alpha_roundoff);

@@ -28,9 +28,7 @@
 #include "communication/wire_format.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
-#include "compression/compensated_response.hpp"
 #include "compression/fidelity_policy.hpp"
-#include "compression/norm_gain.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/plan_validation.hpp"
@@ -39,7 +37,7 @@
 #include "runtime/errors.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
-#include "runtime/stage_fidelity.hpp"
+#include "compression/stage_fidelity.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "spin_backoff.hpp"
@@ -68,10 +66,6 @@ bool certified_commit_requested() {
 bool certified_retirement_requested() {
   const auto* value = std::getenv("COMPQSIM_UNIFIED_CERTIFIED_RETIRE");
   return value && std::strcmp(value, "1") == 0;
-}
-
-bool read_certified_limits(const ExecutionContext& context, stage_fidelity::CertifiedStageLimits& limits) {
-  return context.unified_guarded_stage_state(limits.direction,limits.slope,limits.lo,limits.hi);
 }
 
 // Each original packet has its direct use plus one use for every alias that
@@ -765,7 +759,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
           prefetch.receives_taken = false;
         }
         inputs = std::move(*prefetch.ready_inputs);
-        prepared = std::move(prefetch.ready_group);
+        if (prefetch.ready_group) prepared.emplace(std::move(*prefetch.ready_group));
         prefetch.ready_group.reset();
         prefetch.ready_inputs.reset();
       } else {
@@ -950,7 +944,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
     const auto stage_start = std::chrono::steady_clock::now();
     const auto proposal = controlled ? controller.proposal() : compression::TrialProposal{};
-    stage_fidelity::CertifiedStageLimits certified_limits;
     auto next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
     std::unique_ptr<CompressedState> candidate;
     if (controlled) {
@@ -958,25 +951,24 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                                     communication::allocate_run_id());
       std::string reservation_error;
       try {
+        CompressionStageConfig stage_config{si, next_distribution.held_count(me), proposal.exact,
+                                             {0., 1., 1.}, {}, 0., 0};
         if (!proposal.exact) {
-          const auto offer = stage_fidelity::make_window_offer(
+          stage_config.offer = stage_fidelity::make_window_offer(
               options.fidelity_error_budget, controller, proposal, plan.stages.size());
-          context.configure_native_structure(offer.direction, offer.norm_lo, offer.norm_hi, si);
-          const auto affine = stage_fidelity::make_affine_offer(controller, proposal, offer);
-          context.configure_unified_affine(affine.direction, affine.slope);
+          stage_config.affine = stage_fidelity::make_affine_offer(controller, proposal, stage_config.offer);
+          stage_config.energy_lower_bound = std::exp(controller.used_log_norm_lower());
+          stage_config.amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
+          const auto& affine = stage_config.affine;
+          const auto& offer = stage_config.offer;
           std::fprintf(stderr,"UNIFIED_GUARDED_OFFER stage=%zu direction=%.17Lg slope=%.17Lg target=%.17Lg\n",
                        proposal.stage,affine.direction,affine.slope,affine.target);
-          context.configure_budget_stage_energy(std::exp(controller.used_log_norm_lower()),
-                                                plan.layout.num_blocks() * plan.layout.block_amplitudes());
           if (me == 0) std::fprintf(stderr,
               "PAIR_OFFER stage=%zu attempt=0 direction=%.17g norm_lo=%.17g norm_hi=%.17g\n",
               si,offer.direction,offer.norm_lo,offer.norm_hi);
-        } else if (context.native_structure_enabled()) {
-          context.configure_native_structure(0., 1., 1., si);
-          context.configure_unified_affine(0.L, 0.L);
         }
-        context.configure_trial(proposal.exact, next_distribution.held_count(me));
-        if (!proposal.exact && !read_certified_limits(context,certified_limits))
+        context.begin_compression_stage(stage_config);
+        if (!proposal.exact && !context.certified_stage_limits())
           throw std::logic_error("guarded stage was not initialized before window publication");
       } catch (const std::exception& error) {
         reservation_error = error.what();
@@ -1071,42 +1063,26 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       std::vector<compression::BlockQuality>().swap(quality_blocks);
       manager.note_external_host_usage(quality_key, 0);
 
-      const auto certificate = stage_fidelity::certify_stage_candidate(
-          certified_limits, proposal, raw_quality,
-          proposal.exact || read_certified_limits(context, certified_limits),
-          stage_gain_enabled && !proposal.exact);
-      const bool stage_gain = stage_gain_enabled && !proposal.exact;
-      const bool raw_accepted = controller.accepts(raw_quality);
-      const bool keep_raw = certificate.raw_packet && raw_accepted;
-      const auto slots = plan.layout.num_blocks() * plan.layout.block_amplitudes();
-      const auto gain_target = stage_gain ?
-          compression::unified_window::stage_gain_target(certified_limits.hi) : 0.L;
-      const auto compensated = stage_gain && !keep_raw ?
-          stage_fidelity::stage_common_gain(raw_quality, slots, gain_target) :
-          compression::CompensatedResponse{};
-      const bool use_gain = compensated.valid && controller.accepts(compensated.quality);
-      const auto& quality = use_gain ? compensated.quality : raw_quality;
-      if (use_gain) candidate->set_reconstruction_gain(compensated.gain.gain);
-      const auto gain = candidate->reconstruction_gain();
-      const bool certified_gain = certificate.packet && (stage_gain && !keep_raw
-          ? stage_fidelity::certified_stage_common_gain(certified_limits,raw_quality,slots,gain)
-          : stage_fidelity::certified_stage_gain(certified_limits,raw_quality,slots,gain));
-      const bool audit = keep_raw || use_gain;
-      if (stage_gain) {
+      const auto limits = context.certified_stage_limits();
+      const auto assessment = stage_fidelity::assess_stage(
+          limits.value_or(stage_fidelity::CertifiedStageLimits{}), controller, proposal, raw_quality,
+          plan.layout.num_blocks() * plan.layout.block_amplitudes(), proposal.exact || limits.has_value(),
+          stage_gain_enabled, candidate->reconstruction_gain());
+      const auto& quality = assessment.quality;
+      const auto gain = assessment.gain;
+      if (assessment.use_gain) candidate->set_reconstruction_gain(gain);
+      if (assessment.stage_gain) {
         const auto& moments = raw_quality.moments;
-        const auto reported_cap = certificate.gain_residual_cap >= 0.L ?
-            certificate.gain_residual_cap : compression::unified_window::stage_gain_residual_cap(
-                certified_limits.direction, certified_limits.slope, certified_limits.hi);
         std::fprintf(stderr,"PROOF_STAGE_GAIN stage=%zu raw=%d gain=%.9g n=%.17g q=%.17g e=%.17g "
-            "cap=%.17Lg target=%.17Lg packet=%d gain_ok=%d audit=%d\n",si,int(keep_raw),
-            double(gain),moments.n,moments.o,moments.e,reported_cap,gain_target,
-            int(certificate.packet),int(certified_gain),int(audit));
+            "cap=%.17Lg target=%.17Lg packet=%d gain_ok=%d audit=%d\n",si,int(assessment.keep_raw),
+            double(gain),moments.n,moments.o,moments.e,assessment.gain_residual_cap,assessment.gain_target,
+            int(assessment.packet),int(assessment.certified_gain),int(assessment.audit));
       }
       if (certified_commit)
         std::fprintf(stderr,"UNIFIED_CERTIFIED_COMMIT stage=%zu exact=%d packet=%d gain=%d audit=%d retire=%d\n",
-            si,int(proposal.exact),int(certificate.packet),int(certified_gain),int(audit),
+            si,int(proposal.exact),int(assessment.packet),int(assessment.certified_gain),int(assessment.audit),
             int(retire_source));
-      if (!certificate.packet || !certified_gain || !audit)
+      if (!assessment.accepted())
         throw_protocol("certified stage proof or final audit failed");
 
       if (final_proof) std::fprintf(stderr,"PROOF_COMMIT stage=%zu trial=0 accepted=1 gain=%.17g exact=%d "
@@ -1127,12 +1103,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       trial.unscaled_relative_l2 = raw_quality.relative_l2;
       trial.input_reconstruction_gain = input_reconstruction_gain;
       trial.reconstruction_gain = gain;
-      trial.norm_gain_active = use_gain;
-      if (use_gain) {
-        trial.norm_gain_alpha_roundoff = compensated.gain.alpha_roundoff;
-        trial.norm_gain_log_norm_lower = compensated.gain.log_norm_lower;
-        trial.norm_gain_log_norm_upper = compensated.gain.log_norm_upper;
-        trial.norm_gain_relative_l2_upper = compensated.gain.relative_l2_upper;
+      trial.norm_gain_active = assessment.use_gain;
+      if (assessment.use_gain) {
+        trial.norm_gain_alpha_roundoff = assessment.gain_quality.alpha_roundoff;
+        trial.norm_gain_log_norm_lower = assessment.gain_quality.log_norm_lower;
+        trial.norm_gain_log_norm_upper = assessment.gain_quality.log_norm_upper;
+        trial.norm_gain_relative_l2_upper = assessment.gain_quality.relative_l2_upper;
       }
       trial.raw_bytes = plan.layout.num_blocks() * block_bytes;
       std::uint64_t counts[3] = {packet_totals.bytes, stats.native_compress_calls - native_before,

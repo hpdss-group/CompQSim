@@ -18,13 +18,14 @@
 #include <cstdint>
 #include <complex>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 
 #include "backend/executor.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
 #include "compression/block_format.hpp"
-#include "compression/error_control.hpp"
+#include "compression/stage_fidelity.hpp"
 #include "planner/execution_plan.hpp"
 
 namespace compqsim {
@@ -40,6 +41,16 @@ struct EncodedResult {
   std::uint64_t token = 0;         // 消费身份(上下文校验;防陈旧结果 persist)
   std::uint64_t ws_rank = 0;       // 载荷来源:工作集槽位(Raw/回退)
   bool from_encoded_io = false;    // 载荷来源:codec-owned output; Raw AoS borrows its slot.
+};
+
+struct CompressionStageConfig {
+  std::size_t stage = 0;
+  std::size_t expected_blocks = 0;
+  bool exact = true;
+  stage_fidelity::StructureOffer offer{0., 1., 1.};
+  stage_fidelity::AffineOffer affine;
+  double energy_lower_bound = 0.;
+  std::uint64_t amplitudes = 0;
 };
 
 class ExecutionContext {
@@ -112,16 +123,12 @@ class ExecutionContext {
   // 等待生产流及其依赖完成(载荷完成边界);后继组独立门流可继续执行。
   virtual void synchronize() = 0;
 
-  // Begin a certified or exact stage and reserve its quality records.
-  // Exact processing preserves each input FP32 value.
-  virtual void configure_trial(bool exact, std::size_t expected_blocks) = 0;
+  // Reserve stage quality records and install the window offer together.
+  virtual void begin_compression_stage(const CompressionStageConfig& stage) = 0;
   virtual bool native_structure_enabled() const noexcept { return false; }
-  virtual void configure_budget_stage_energy(double, std::uint64_t) {}
-  virtual void configure_unified_affine(long double, long double) {}
-  virtual bool unified_guarded_stage_state(long double&,long double&,long double&,long double&) const {
-    return false;
+  virtual std::optional<stage_fidelity::CertifiedStageLimits> certified_stage_limits() const {
+    return std::nullopt;
   }
-  virtual void configure_native_structure(double, double, double, std::size_t) {}
   // Single-rank visit geometry for the current optional orbit trial.
   // Unknown masks clear any trial-local partner state.
   virtual void configure_orbit_group_order(const pauli_orbit::Mask&, std::uint64_t,

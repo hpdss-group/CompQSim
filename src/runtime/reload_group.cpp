@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "backend/execution_context.hpp"
 #include "memory/memory_manager.hpp"
 #include "state/orbit_alias_owner.hpp"
 
@@ -19,10 +20,11 @@ void submit_block_reload(ExecutionContext& context, std::uint64_t slot,
   context.decode_block(slot, block.meta);
 }
 
-void submit_group_reload(ExecutionContext& context,
-                         const std::vector<const compression::CompressedBlock*>& inputs,
-                         const CompressedState* source, std::vector<BlockId>& ids) {
-  ids.resize(inputs.size());
+std::vector<BlockId> submit_group_reload(
+    ExecutionContext& context,
+    const std::vector<const compression::CompressedBlock*>& inputs,
+    const CompressedState* source) {
+  std::vector<BlockId> ids(inputs.size());
   for (std::size_t r = 0; r < inputs.size();) {
     const auto& block = *inputs[r];
     std::size_t loaded = 0;
@@ -60,6 +62,7 @@ void submit_group_reload(ExecutionContext& context,
     const auto end = r + loaded;
     for (; r < end; ++r) ids[r] = inputs[r]->id;
   }
+  return ids;
 }
 
 }  // namespace compqsim

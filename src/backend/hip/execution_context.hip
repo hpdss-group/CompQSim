@@ -1,4 +1,4 @@
-#include "compression/unified_window_budget.hpp"
+#include "compression/window_budget_ledger.hpp"
 // ExecutionContext 的 HIP 实现:工作集、流与编解码缓冲的唯一资源所有者。
 //
 // 资源:设备置位 + 生产流 + 工作集缓冲(计划最大位宽一次分配)
@@ -444,23 +444,6 @@ class HipExecutionContext : public ExecutionContext {
 
   bool native_structure_enabled() const noexcept override { return bool(structure_codec_); }
 
-  void configure_budget_stage_energy(double energy, std::uint64_t amplitudes) override {
-    budget_stage_energy_ = energy;
-    budget_stage_amplitudes_ = amplitudes;
-    if (structure_codec_) structure_codec_->configure_budget_route_stage(energy,amplitudes);
-  }
-
-  void configure_native_structure(double direction, double lo, double hi, std::size_t stage) override {
-    structure_codec_->configure({direction,lo,hi},stage);
-    shadow_stage_ = stage;
-    shadow_window_=0;
-    window_quality_offer_ = {direction, lo, hi};
-    unified_credit_ = 0.;
-    unified_orbit_owner_=false;
-    unified_orbit_owner_credit_=0.L;
-    unified_orbit_owners_=unified_orbit_debit_owners_=0;
-  }
-
   void configure_orbit_group_order(const pauli_orbit::Mask& mask, std::uint64_t group_xor,
                                   std::uint64_t slot_xor, std::uint64_t local_xor) override {
     const auto* enable = std::getenv("COMPQSIM_ORBIT_ALIAS");
@@ -478,20 +461,16 @@ class HipExecutionContext : public ExecutionContext {
       const auto* value=std::getenv("COMPQSIM_UNIFIED_ORBIT_RESERVE");
       return value && std::strcmp(value,"1")==0;
     }();
-    unified_orbit_owner_=reserve_orbit_debit && unified_affine_slope_>0.L &&
-        compression::unified_window::mode()==compression::unified_window::Mode::legacy_credit &&
-        orbit_alias_trial_.is_cross_group_owner(group);
-    unified_orbit_owner_credit_=0.L;
-    unified_guarded_group_credit_=unified_credit_;
+    budget_ledger_.begin_group(reserve_orbit_debit && orbit_alias_trial_.is_cross_group_owner(group));
     report_ledger();
   }
 
   void finalize_orbit_alias_group(std::uint64_t group, std::vector<compression::CompressedBlock>& blocks) override {
     if (!collect_quality_ || exact_trial_)
       throw std::logic_error("compqsim: alias publication requires a certified compression stage");
-    orbit_alias_trial_.finish_group(group,blocks,trial_quality_,unified_credit_,unified_charge_direction(),
-        window_quality_offer_[1],window_quality_offer_[2],
-        unified_affine_slope_,unified_guarded_group_credit_,unified_stage_gain_cap_);
+    const auto& limits = budget_ledger_.limits();
+    orbit_alias_trial_.finish_group(group, blocks, trial_quality_, budget_ledger_.balance(), limits.direction,
+        limits.lo, limits.hi, limits.slope, budget_ledger_.incoming_group_balance(), budget_ledger_.gain_cap());
     if (shadow_debit_enabled()) {
       for (const auto& block : blocks) {
         if (const auto* alias=std::get_if<compression::OrbitAliasParams>(&block.meta.params))
@@ -501,15 +480,7 @@ class HipExecutionContext : public ExecutionContext {
               static_cast<unsigned long long>(communication::envelope_header_size(block.meta)+block.meta.payload_len));
       }
     }
-    if (unified_orbit_owner_ && orbit_alias_trial_.is_cross_group_owner(group)) {
-      ++unified_orbit_owners_;
-      if (unified_orbit_owner_credit_<0.L) ++unified_orbit_debit_owners_;
-    }
-    // The group schedule visits the mate immediately after its representative.
-    // The mate's provisional credit is removed by the existing alias settlement.
-    // On mismatch its independently certified packet remains in the ledger.
-    unified_orbit_owner_=false;
-    unified_orbit_owner_credit_=0.L;
+    budget_ledger_.finish_group(orbit_alias_trial_.is_cross_group_owner(group));
   }
 
   void apply_orbit_alias(std::uint64_t rank, const compression::OrbitAliasParams& alias) override {
@@ -545,10 +516,25 @@ class HipExecutionContext : public ExecutionContext {
     report_ledger();
   }
 
-  void configure_trial(bool exact, std::size_t expected_blocks) override {
+  void begin_compression_stage(const CompressionStageConfig& stage) override {
+    const auto exact = stage.exact;
+    const auto expected_blocks = stage.expected_blocks;
     namespace uw = compression::unified_window;
     if (!exact && (!structure_codec_ || !uw::guarded_requested() || uw::mode() == uw::Mode::off))
       throw std::logic_error("compqsim: lossy compression requires a guarded stage");
+    budget_ledger_.begin_stage({stage.affine.direction, stage.affine.slope,
+                               stage.offer.norm_lo, stage.offer.norm_hi},
+                              !exact && uw::stage_gain_requested());
+    window_direction_ = stage.offer.direction;
+    budget_stage_energy_ = stage.energy_lower_bound;
+    budget_stage_amplitudes_ = stage.amplitudes;
+    shadow_stage_ = stage.stage;
+    shadow_window_ = 0;
+    if (structure_codec_) {
+      structure_codec_->configure({stage.offer.direction, stage.offer.norm_lo, stage.offer.norm_hi},
+                                  stage.stage);
+      if (!exact) structure_codec_->configure_budget_route_stage(stage.energy_lower_bound, stage.amplitudes);
+    }
     collect_quality_ = false;
     expected_trial_blocks_ = 0;
     trial_quality_.clear();
@@ -572,7 +558,7 @@ class HipExecutionContext : public ExecutionContext {
         count > expected_trial_blocks_ - trial_quality_.size()) {
       throw std::logic_error("compqsim: skipped Zero quality is outside the active lossy trial");
     }
-    // configure_trial reserved the complete stage; this cannot allocate.
+    // The stage reservation covers zero blocks as well.
     trial_quality_.resize(trial_quality_.size() + count);
   }
 
@@ -580,15 +566,15 @@ class HipExecutionContext : public ExecutionContext {
     if (banks_ && (banks_->gate_submission_active() || banks_->any_gate_pending()))
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
     orbit_alias_trial_.report();
-    if (unified_orbit_owners_)
+    if (budget_ledger_.orbit_owners())
       std::fprintf(stderr,"UNIFIED_ORBIT_RESERVE owners=%llu debit=%llu\n",
-          static_cast<unsigned long long>(unified_orbit_owners_),
-          static_cast<unsigned long long>(unified_orbit_debit_owners_));
-    if (unified_batches_)
+          static_cast<unsigned long long>(budget_ledger_.orbit_owners()),
+          static_cast<unsigned long long>(budget_ledger_.orbit_debit_owners()));
+    if (budget_ledger_.windows())
       std::fprintf(stderr,"UNIFIED_WINDOW_BUDGET batches=%llu structure_rejected=%llu credit=%.17Lg\n",
-          static_cast<unsigned long long>(unified_batches_),
-          static_cast<unsigned long long>(unified_structure_rejected_),unified_credit_);
-    unified_batches_=unified_structure_rejected_=0;
+          static_cast<unsigned long long>(budget_ledger_.windows()),
+          static_cast<unsigned long long>(unified_structure_rejected_),budget_ledger_.balance());
+    unified_structure_rejected_=0;
     const auto& stock=structure_stock_stats_;
     if (stock.calls)
       std::fprintf(stderr,"PFPL_STRUCTURE_STOCK calls=%zu prepared=%zu screened=%zu reused=0 "
@@ -708,9 +694,10 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   backend::hip::PlanarWindowBudget planar_window_budget() const {
-    return {window_quality_offer_[0], window_quality_offer_[1], window_quality_offer_[2],
-            budget_stage_energy_, budget_stage_amplitudes_, unified_available_credit(),
-            unified_affine_direction_, unified_affine_slope_, unified_stage_gain_cap_};
+    const auto& limits = budget_ledger_.limits();
+    return {window_direction_, double(limits.lo), double(limits.hi),
+            budget_stage_energy_, budget_stage_amplitudes_, budget_ledger_.available_credit(),
+            limits.direction, limits.slope, budget_ledger_.gain_cap()};
   }
 
 
@@ -819,7 +806,7 @@ class HipExecutionContext : public ExecutionContext {
     window.use_structure=false;
     if (batch_width_) {
       structure_codec_->configure_real_residual(window.budget.stage_gain_cap,window.budget.credit);
-      structure_codec_->configure_budget_route_window(unified_charge_direction());
+      structure_codec_->configure_budget_route_window(budget_ledger_.limits().direction);
       window.use_structure=structure_codec_->encode_batch(
           window.inputs,ids,&quote_structure_budget_stock,this);
     }
@@ -828,7 +815,7 @@ class HipExecutionContext : public ExecutionContext {
       compression::unified_window::Moments moments;
       for (std::size_t i=0; i<window.inputs.size(); ++i)
         moments.add(structure_codec_->at(i).quality.moments);
-      if (unified_accepts(moments)) {
+      if (budget_ledger_.accepts(moments)) {
         window.structure_moments=moments;
       } else {
         window.use_structure=false;
@@ -1279,57 +1266,14 @@ class HipExecutionContext : public ExecutionContext {
   bool result_consumed_ = false;
   bool collect_quality_ = false;
   bool exact_trial_ = false;
-  std::array<double, 3> window_quality_offer_{};
   std::size_t expected_trial_blocks_ = 0;
   std::vector<compression::BlockQuality> trial_quality_;
+  double window_direction_ = 0.;
+  compression::WindowBudgetLedger budget_ledger_;
+  std::uint64_t unified_structure_rejected_ = 0;
 
-  long double unified_credit_=0.;
-  long double unified_affine_direction_=0.L, unified_affine_slope_=0.L;
-  long double unified_stage_gain_cap_=-1.L;
-  long double unified_orbit_owner_credit_=0.L;
-  long double unified_guarded_group_credit_=0.L;
-  bool unified_orbit_owner_=false;
-  std::uint64_t unified_orbit_owners_=0, unified_orbit_debit_owners_=0;
-
-  long double unified_available_credit() const {
-    if (!unified_orbit_owner_) return unified_credit_;
-    // C is settled stage credit and S is the current representative's credit.
-    // The next packet must leave C+c >= 0 and C+S+2*c >= 0, where c is its credit.
-    // This funds the whole representative a second time before the mate is seen.
-    namespace uw = compression::unified_window;
-    const auto pair=uw::guarded_add(unified_credit_,unified_orbit_owner_credit_);
-    return std::min(unified_credit_,pair==0.L ? 0.L : uw::down(pair*.5L));
-  }
-
-  bool unified_guarded_stage_state(long double& direction,long double& slope,
-                                   long double& lo,long double& hi) const override {
-    direction=unified_affine_direction_;
-    slope=unified_affine_slope_;
-    lo=window_quality_offer_[1];
-    hi=window_quality_offer_[2];
-    return compression::unified_window::guarded_requested() &&
-        std::isfinite(unified_credit_) && unified_credit_>=0.L && slope>direction && direction>=0.L;
-  }
-
-  void configure_unified_affine(long double direction, long double slope) override {
-    unified_affine_direction_=direction;
-    unified_affine_slope_=slope;
-    namespace uw = compression::unified_window;
-    unified_stage_gain_cap_=uw::guarded_requested() && uw::stage_gain_requested()
-        ? uw::guarded_stage_gain_cap(direction,slope,window_quality_offer_[2]) : -1.L;
-  }
-
-  long double unified_charge_direction() const {
-    return unified_affine_slope_>0.L ? unified_affine_direction_ : window_quality_offer_[0];
-  }
-  std::uint64_t unified_batches_=0, unified_structure_rejected_=0;
-
-  bool unified_accepts(compression::unified_window::Moments moments,
-                       compression::unified_window::GuardedCreditUpdate* update=nullptr) const {
-    namespace uw = compression::unified_window;
-    const auto direction=unified_charge_direction();
-    return uw::guarded_proposal_accepts(moments,direction,unified_affine_slope_,
-        window_quality_offer_[1],window_quality_offer_[2],unified_available_credit(),unified_stage_gain_cap_,update);
+  std::optional<stage_fidelity::CertifiedStageLimits> certified_stage_limits() const override {
+    return budget_ledger_.certify_balance();
   }
 
   void unified_settle(std::size_t count,
@@ -1343,14 +1287,8 @@ class HipExecutionContext : public ExecutionContext {
       for (std::size_t i=trial_quality_.size()-count; i<trial_quality_.size(); ++i)
         moments.add(trial_quality_[i].moments);
     }
-    uw::GuardedCreditUpdate update;
-    if (!unified_accepts(moments,&update))
+    if (!budget_ledger_.settle(moments))
       throw std::logic_error("unified window writeback exceeded its allowance");
-    // Admission may use a smaller available credit to reserve for an orbit mate.
-    unified_credit_=uw::guarded_add(unified_credit_,update.earned);
-    if (unified_orbit_owner_)
-      unified_orbit_owner_credit_=uw::guarded_add(unified_orbit_owner_credit_,update.earned);
-    ++unified_batches_;
   }
 
   double budget_stage_energy_ = 0.;

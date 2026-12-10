@@ -50,7 +50,7 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
     throw_invalid("GroupOperation: input reconstruction gain must be finite and positive");
   }
   context_->select_group_workspace(workspace_bank_);
-  submit_group_reload(context, inputs, source, ids_);
+  ids_ = submit_group_reload(context, inputs, source);
   phase_ = Phase::kInputs;
 }
 
@@ -203,29 +203,6 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       capacity_bound_(other.capacity_bound_),
       block_bytes_(other.block_bytes_),
       encode_cursor_(other.encode_cursor_),
-      phase_(other.phase_) {
-  other.phase_ = Phase::kMoved;
-}
-
-GroupOperation& GroupOperation::operator=(GroupOperation&& other) noexcept {
-  if (this != &other) {
-    gates_ = other.gates_;
-    it_ = other.it_;
-    group_ = other.group_;
-    workspace_bank_ = other.workspace_bank_;
-    input_reconstruction_gain_ = other.input_reconstruction_gain_;
-    options_ = other.options_;
-    context_ = other.context_;
-    prefer_device_output_ = other.prefer_device_output_;
-    ids_ = std::move(other.ids_);
-    outputs_ = std::move(other.outputs_);
-    capacity_bound_ = other.capacity_bound_;
-    block_bytes_ = other.block_bytes_;
-    encode_cursor_ = other.encode_cursor_;
-    phase_ = other.phase_;
-    other.phase_ = Phase::kMoved;
-  }
-  return *this;
-}
+      phase_(std::exchange(other.phase_, Phase::kMoved)) {}
 
 }  // namespace compqsim

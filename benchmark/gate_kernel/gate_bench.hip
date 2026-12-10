@@ -37,6 +37,7 @@
 #include "backend/gate_group.hpp"
 #include "backend/hip/executor.hpp"
 #include "core/types.hpp"
+#include "planner/execution_plan.hpp"
 
 namespace {
 

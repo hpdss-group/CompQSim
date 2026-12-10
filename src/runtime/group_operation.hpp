@@ -41,7 +41,7 @@ class GroupOperation {
                  const CompressedState* source = nullptr);
   ~GroupOperation();
   GroupOperation(GroupOperation&& other) noexcept;
-  GroupOperation& operator=(GroupOperation&& other) noexcept;
+  GroupOperation& operator=(GroupOperation&&) = delete;
   GroupOperation(const GroupOperation&) = delete;
   GroupOperation& operator=(const GroupOperation&) = delete;
 

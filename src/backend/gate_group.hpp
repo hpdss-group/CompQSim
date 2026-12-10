@@ -1,15 +1,19 @@
 #pragma once
 
+#include <complex>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
 #include "backend/executor.hpp"
-#include "planner/execution_plan.hpp"
+#include "core/layout.hpp"
 
 namespace compqsim {
 
-// Compile one immutable stage and submit it for any group on a caller-owned
-// workspace and stream. The stage must outlive the prepared gate group.
+struct Stage;
+
+// Prepare a stage once. Submission only resolves group selectors and emits
+// prepared gate batches and workspace scales to the caller's sequence.
 class PreparedGateGroup {
  public:
   PreparedGateGroup(const Stage& stage, std::uint32_t block_qubits);
@@ -24,30 +28,39 @@ class PreparedGateGroup {
         batch.clear();
       }
     };
-    for (std::size_t i = 0; i < stage_.ops.size(); ++i) {
-      const auto& op = stage_.ops[i];
+    for (const auto& op : operations_) {
       unsigned slot = 0;
-      if (op.select_bits[0] != kNoSelectBit)
+      if (op.select_bits[0] != kNoQubit)
         slot |= groups.outer_value(group, op.select_bits[0]);
-      if (op.select_bits[1] != kNoSelectBit)
+      if (op.select_bits[1] != kNoQubit)
         slot |= groups.outer_value(group, op.select_bits[1]) << 1;
       const auto& effect = op.effects[slot];
-      if (effect.kind == OpEffect::Kind::Gate) {
-        const int index = gate_index_[i * 4 + slot];
-        if (index >= 0) batch.push_back(gates_[static_cast<std::size_t>(index)]);
-      } else if (effect.kind == OpEffect::Kind::Scale) {
+      if (effect.kind == Effect::Kind::Gate) {
+        batch.push_back(gates_[effect.index]);
+      } else if (effect.kind == Effect::Kind::Scale) {
         flush();
-        scale(effect.scale);
+        scale(scales_[effect.index]);
       }
     }
     flush();
   }
 
  private:
-  const Stage& stage_;
+  struct Effect {
+    enum class Kind : std::uint8_t { Skip, Gate, Scale };
+    Kind kind = Kind::Skip;
+    std::size_t index = 0;
+  };
+
+  struct Operation {
+    std::uint32_t select_bits[2] = {kNoQubit, kNoQubit};
+    Effect effects[4];
+  };
+
   std::uint32_t ws_qubits_;
-  std::vector<int> gate_index_;
+  std::vector<Operation> operations_;
   std::vector<PreparedGate> gates_;
+  std::vector<std::complex<double>> scales_;
 };
 
 }  // namespace compqsim

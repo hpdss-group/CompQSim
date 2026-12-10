@@ -204,7 +204,9 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
   const PreparedGateGroup prep(stage, layout.block_qubits);
   BlockGroupIterator it(layout, stage.inner);
   context.set_valid_range(it.blocks_per_group() * layout.block_amplitudes());
-  context.configure_trial(true, layout.num_blocks());
+  compqsim::CompressionStageConfig exact_stage;
+  exact_stage.expected_blocks = layout.num_blocks();
+  context.begin_compression_stage(exact_stage);
   const auto capacity_bound = compression::max_encoded_bytes(options.codec, layout.block_qubits);
   for (std::uint64_t group = 0; group < it.group_count(); ++group) {
     GroupOperation submitted(prep, it, group, options, context, capacity_bound,

@@ -1,274 +1,50 @@
-#include "compression/unified_window_budget.hpp"
 #pragma once
 
-#include <algorithm>
-#include <cstdio>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
-#include <stdexcept>
 #include <vector>
 
-#include "backend/hip/hip_error.hpp"
 #include "backend/hip/native_orbit_reload.hpp"
 #include "backend/pauli_orbit_plan.hpp"
-#include "communication/wire_format.hpp"
+#include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
 
 namespace compqsim::backend::hip::orbit_alias {
 
-constexpr unsigned kBlockAmplitudes = 1u << 16;
-constexpr unsigned kThreads = 256;
-constexpr auto kNoGroup = std::numeric_limits<std::uint64_t>::max();
-
-__device__ inline bool same_scalar(float a, float b) {
-  const auto wa=__float_as_uint(a), wb=__float_as_uint(b);
-  return (wa==wb && (wa&0x7fffffffu)<0x7f800000u) || ((wa|wb)&0x7fffffffu)==0;
-}
-
-static __global__ void compare(const float2* owners, const float2* mates, const BlockId* owner_ids,
-                               unsigned slot_xor, unsigned local_xor, std::uint64_t parity,
-                               unsigned phase, unsigned mate_pivot, unsigned* equal) {
-  if (mate_pivot && !(blockIdx.x & mate_pivot)) {
-    if (!threadIdx.x) equal[blockIdx.x] = 0;
-    return;
-  }
-  const auto owner = blockIdx.x ^ slot_xor;
-  const auto first = std::size_t(owner) * kBlockAmplitudes;
-  const auto second = std::size_t(blockIdx.x) * kBlockAmplitudes;
-  const auto base = owner_ids[owner] << 16;
-  unsigned mismatch = 0;
-  for (unsigned i = threadIdx.x; i < kBlockAmplitudes; i += blockDim.x) {
-    const auto a = orbit_reload::detail::rotate(owners[first+i], base|i, parity, phase);
-    const auto b = mates[second+(i^local_xor)];
-    mismatch |= !same_scalar(a.x,b.x) || !same_scalar(a.y,b.y);
-  }
-  const auto different = __syncthreads_or(mismatch != 0);
-  if (!threadIdx.x) equal[blockIdx.x] = !different;
-}
-
+// Holds a comparison workspace across consecutive groups of one stage.
 class Trial {
  public:
   Trial() = default;
   Trial(const Trial&) = delete;
   Trial& operator=(const Trial&) = delete;
-  ~Trial() { release(); }
+  ~Trial();
 
-  bool enabled() const { return group_xor_ != 0 || slot_xor_ != 0; }
-
-  bool is_cross_group_owner(std::uint64_t group) const {
-    return group_xor_ && observed_group_==group && !(group & pivot_);
-  }
-
-  void configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot, unsigned local) {
-    mask_ = mask;
-    group_xor_ = mask.known ? group : 0;
-    slot_xor_ = slot;
-    local_xor_ = local;
-    pivot_ = 0;
-    for (auto bits=group_xor_; bits; bits>>=1) pivot_ = pivot_ ? pivot_<<1 : 1;
-    slot_pivot_ = 0;
-    for (auto bits=slot_xor_; bits; bits>>=1) slot_pivot_ = slot_pivot_ ? slot_pivot_<<1 : 1;
-    observed_group_ = owner_group_ = kNoGroup;
-    owner_ready_ = false;
-    compared_ = exact_ = aliases_ = saved_ = 0;
-    batch_alias_kept_ = batch_alias_packets_ = batch_alias_missed_ = 0;
-  }
-
-  std::size_t additional_device_bytes(std::uint64_t group, std::size_t count) const {
-    if (!count || slot_xor_>=count || (group_xor_ && (group & pivot_))) return 0;
-    const auto metadata_slots=std::max<std::size_t>(capacity_,count)-capacity_;
-    const auto owner_slots=group_xor_ ? std::max<std::size_t>(owner_capacity_,count)-owner_capacity_ : 0;
-    return metadata_slots*kMetadataBytesPerBlock + owner_slots*kOwnerBytesPerBlock;
-  }
-
-  std::size_t device_bytes() const {
-    return capacity_*kMetadataBytesPerBlock + owner_capacity_*kOwnerBytesPerBlock;
-  }
+  bool enabled() const;
+  bool is_cross_group_owner(std::uint64_t group) const;
+  void configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot, unsigned local);
+  std::size_t additional_device_bytes(std::uint64_t group, std::size_t count) const;
+  std::size_t device_bytes() const;
 
   void observe(std::uint64_t group, const BlockId* ids, unsigned count,
-               const float2* amplitudes, hipStream_t stream) {
-    observed_group_ = kNoGroup;
-    if (!enabled() || !count || slot_xor_>=count || !amplitudes) return;
-    if (!group_xor_) {
-      ensure_metadata(count);
-      ids_.assign(ids,ids+count);
-      for (unsigned i=0;i<count;++i)
-        if (ids_[i^slot_xor_]!=(ids[i]^(mask_.flip>>16))) return;
-      hip_check(hipMemcpyAsync(device_ids_,ids_.data(),count*sizeof(BlockId),hipMemcpyHostToDevice,stream),
-                "copy orbit group IDs");
-      compare_live(amplitudes,amplitudes,count,slot_pivot_,stream);
-      observed_group_ = group;
-      return;
-    }
-    if (!(group & pivot_)) {
-      owner_ready_ = false;
-      ensure_metadata(count);
-      ensure_owner_snapshot(count);
-      owner_group_ = group;
-      ids_.assign(ids, ids+count);
-      hip_check(hipMemcpyAsync(owners_,amplitudes,std::size_t(count)*kBlockAmplitudes*sizeof(float2),
-                               hipMemcpyDeviceToDevice,stream), "stage one orbit owner group");
-      hip_check(hipMemcpyAsync(device_ids_,ids_.data(),count*sizeof(BlockId),hipMemcpyHostToDevice,stream),
-                "copy orbit owner IDs");
-    } else {
-      if (!owner_ready_ || owner_group_!=(group^group_xor_) || ids_.size()!=count) return;
-      for (unsigned i=0; i<count; ++i)
-        if (ids_[i^slot_xor_]!=(ids[i]^(mask_.flip>>16))) return;
-      compare_live(owners_,amplitudes,count,0,stream);
-    }
-    observed_group_ = group;
-  }
-
+               const float2* amplitudes, hipStream_t stream);
   void finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
                     std::vector<compression::BlockQuality>& quality,
                     long double& credit, long double direction, long double lo, long double hi,
                     long double norm_slope,
-                    long double incoming_guarded_credit, long double stage_gain_cap) {
-    if (!enabled() || outputs.empty() || quality.size()<outputs.size()) return;
-    const auto first = quality.size()-outputs.size();
-    namespace uw = compression::unified_window;
-    // Check all replacements before changing admitted packets or credit.
-    const auto install_group = [&](bool within_group) {
-      const auto count=outputs.size();
-      if (host_equal_.size()!=count || ids_.size()!=count ||
-          (!within_group && (owner_zero_.size()!=count || owner_quality_.size()!=count))) return;
-      struct Replacement {
-        unsigned output, owner;
-        bool zero;
-      };
-      std::vector<Replacement> replacements;
-      std::vector<compression::BlockQuality> proposed(quality.begin()+first,quality.end());
-      replacements.reserve(count);
-      for (unsigned i=0; i<count; ++i) {
-        if (!host_equal_[i]) continue;
-        const auto owner=i^slot_xor_;
-        if (owner>=count || (within_group && owner==i)) return;
-        // The comparison marks only mates, so the owner keeps its original codec.
-        const bool zero=within_group ? outputs[owner].meta.codec==compression::kCodecZero
-                                     : owner_zero_[owner];
-        const auto& block=outputs[i];
-        const auto previous=communication::envelope_header_size(block.meta)+block.meta.payload_len;
-        const auto cost=communication::kEnvelopePrefixSize+(zero ? 0 : compression::kOrbitAliasParamsBytes);
-        if (previous<=cost) continue;
-        proposed[i]=within_group ? proposed[owner] : owner_quality_[owner];
-        replacements.push_back({i,owner,zero});
-      }
-      if (replacements.empty()) return;
-      uw::Moments aggregate;
-      for (const auto& block : proposed) aggregate.add(block.moments);
-      uw::GuardedCreditUpdate update;
-      if (!uw::guarded_proposal_accepts(aggregate,direction,norm_slope,lo,hi,
-                                       incoming_guarded_credit,stage_gain_cap,&update)) {
-        ++batch_alias_missed_;
-        return;
-      }
-      for (const auto& entry : replacements) {
-        if (!replace(outputs[entry.output],entry.owner,entry.zero))
-          throw std::logic_error("alias packet size disagreed with certified group quote");
-        quality[first+entry.output]=proposed[entry.output];
-      }
-      credit=update.balance;
-      ++batch_alias_kept_;
-      batch_alias_packets_+=replacements.size();
-    };
-    if (observed_group_!=group) {
-      owner_ready_ = false;
-      return;
-    }
-    if (!group_xor_) {
-      install_group(true);
-      return;
-    }
-    if (!(group & pivot_)) {
-      owner_quality_.assign(quality.begin()+first,quality.end());
-      owner_zero_.clear();
-      for (const auto& block : outputs) owner_zero_.push_back(block.meta.codec==compression::kCodecZero);
-      owner_ready_ = true;
-      return;
-    }
-    if (!owner_ready_ || host_equal_.size()!=outputs.size() || owner_quality_.size()!=outputs.size() ||
-        owner_zero_.size()!=outputs.size() || ids_.size()!=outputs.size()) return;
-    install_group(false);
-    owner_ready_ = false;
-  }
+                    long double incoming_guarded_credit, long double stage_gain_cap);
 
-  void report() const {
-    if (batch_alias_kept_ || batch_alias_missed_)
-      std::fprintf(stderr,"UNIFIED_ALIAS_BATCH kept=%llu missed=%llu packets=%llu\n",
-          static_cast<unsigned long long>(batch_alias_kept_),
-          static_cast<unsigned long long>(batch_alias_missed_),
-          static_cast<unsigned long long>(batch_alias_packets_));
-    if (compared_) std::fprintf(stderr,"ORBIT_ALIAS compared=%llu exact=%llu kept=%llu saved=%llu scratch=%zu\n",
-        static_cast<unsigned long long>(compared_),static_cast<unsigned long long>(exact_),
-        static_cast<unsigned long long>(aliases_),static_cast<unsigned long long>(saved_),device_bytes());
-  }
-
-  void release() noexcept {
-    if (owners_) static_cast<void>(hipFree(owners_));
-    if (device_ids_) static_cast<void>(hipFree(device_ids_));
-    if (equal_) static_cast<void>(hipFree(equal_));
-    owners_ = nullptr;
-    device_ids_ = nullptr;
-    equal_ = nullptr;
-    capacity_ = owner_capacity_ = 0;
-  }
+  void report() const;
+  void release() noexcept;
 
  private:
-  static constexpr std::size_t kMetadataBytesPerBlock = sizeof(BlockId) + sizeof(unsigned);
-  static constexpr std::size_t kOwnerBytesPerBlock = kBlockAmplitudes * sizeof(float2);
+  static constexpr auto kNoGroup = std::numeric_limits<std::uint64_t>::max();
 
   void compare_live(const float2* owners, const float2* mates, unsigned count,
-                    unsigned mate_pivot, hipStream_t stream) {
-    hipLaunchKernelGGL(compare,dim3(count),dim3(kThreads),0,stream,owners,mates,
-                       device_ids_,slot_xor_,local_xor_,mask_.parity,mask_.phase,mate_pivot,equal_);
-    hip_check(hipGetLastError(),"compare live orbit partners");
-    host_equal_.resize(count);
-    hip_check(hipMemcpyAsync(host_equal_.data(),equal_,count*sizeof(unsigned),hipMemcpyDeviceToHost,stream),
-              "read orbit comparison flags");
-    hip_check(hipStreamSynchronize(stream),"wait for orbit comparison flags");
-    compared_ += mate_pivot ? count / 2 : count;
-    exact_ += std::count(host_equal_.begin(),host_equal_.end(),1u);
-  }
-
-  bool replace(compression::CompressedBlock& block, unsigned owner, bool zero) {
-    const auto previous = communication::envelope_header_size(block.meta)+block.meta.payload_len;
-    const auto alias_size = communication::kEnvelopePrefixSize+(zero ? 0 : compression::kOrbitAliasParamsBytes);
-    if (previous<=alias_size) return false;
-    block.reset();
-    block.meta.payload_len = 0;
-    if (zero) {
-      block.meta.codec = compression::kCodecZero;
-      block.meta.params = compression::ZeroParams{};
-    } else {
-      block.meta.codec = compression::kCodecOrbitAlias;
-      block.meta.params = compression::OrbitAliasParams{ids_[owner],mask_.parity,local_xor_,
-                                                        static_cast<std::uint8_t>(mask_.phase)};
-    }
-    compression::validate_block_meta(block.meta);
-    ++aliases_;
-    saved_ += previous-alias_size;
-    return true;
-  }
-
-  void ensure_metadata(unsigned count) {
-    if (count<=capacity_) return;
-    if (device_ids_) static_cast<void>(hipFree(device_ids_));
-    if (equal_) static_cast<void>(hipFree(equal_));
-    device_ids_=nullptr;
-    equal_=nullptr;
-    capacity_=0;
-    hip_check(hipMalloc(reinterpret_cast<void**>(&device_ids_),count*sizeof(BlockId)),"allocate orbit owner IDs");
-    hip_check(hipMalloc(reinterpret_cast<void**>(&equal_),count*sizeof(unsigned)),"allocate orbit comparison flags");
-    capacity_ = count;
-  }
-
-  void ensure_owner_snapshot(unsigned count) {
-    if (count<=owner_capacity_) return;
-    if (owners_) static_cast<void>(hipFree(owners_));
-    owners_=nullptr;
-    owner_capacity_=0;
-    hip_check(hipMalloc(reinterpret_cast<void**>(&owners_),count*kOwnerBytesPerBlock),"allocate one orbit group");
-    owner_capacity_=count;
-  }
+                    unsigned mate_pivot, hipStream_t stream);
+  bool replace(compression::CompressedBlock& block, unsigned owner, bool zero);
+  void ensure_metadata(unsigned count);
+  void ensure_owner_snapshot(unsigned count);
 
   pauli_orbit::Mask mask_{};
   std::uint64_t group_xor_=0,pivot_=0,observed_group_=kNoGroup,owner_group_=kNoGroup;

@@ -1,42 +1,24 @@
-// Stage budget and quality decisions use measured or certified inputs from
-// the driver. The driver owns reductions, storage and the commit fence.
-#pragma once
+#include "compression/stage_fidelity.hpp"
+
+#include "compression/compensated_response.hpp"
+#include "compression/fidelity_policy.hpp"
+#include "compression/unified_window_budget.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
-#include <cstddef>
-#include <cstdint>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 
-#include "compression/compensated_response.hpp"
-#include "compression/error_control.hpp"
-#include "compression/fidelity_policy.hpp"
-#include "compression/norm_gain.hpp"
-#include "compression/unified_window_budget.hpp"
-
 namespace compqsim::stage_fidelity {
-
-// Constrain every window with the same projection and the same radial band.
-// A window offers actual encoded moments to the unmodified stage ledger.
-struct StructureOffer {
-  double direction, norm_lo, norm_hi;
-};
-
-
-struct AffineOffer {
-  long double direction=0.L, slope=0.L, target=0.L;
-};
 
 // For RSS angles in [0, pi/2], sin(sqrt(t))^2 is concave with f(0)=0.
 // Thus cos(hypot(used, alpha))^2 >= cos(used)^2 - sin(alpha)^2.
 // The sufficient stage debit is E <= W*Q - T*N. Its components add over
-// disjoint windows. This pilot keeps the existing floating stage audit.
-inline AffineOffer make_affine_offer(const compression::ErrorController& controller,
-                                    const compression::TrialProposal& proposal,
-                                    const StructureOffer& offer) {
+// disjoint windows.
+AffineOffer make_affine_offer(const compression::ErrorController& controller,
+                              const compression::TrialProposal& proposal,
+                              const StructureOffer& offer) {
   namespace uw = compression::unified_window;
   const long double u=controller.used_angle(), lower=controller.used_log_norm_lower(),
       upper=controller.used_log_norm_upper(), delta=proposal.delta;
@@ -68,8 +50,10 @@ inline AffineOffer make_affine_offer(const compression::ErrorController& control
   return {direction,w,t};
 }
 
-inline StructureOffer make_window_offer(double fidelity_error_budget, const compression::ErrorController& control,
-                              const compression::TrialProposal& proposal, std::size_t stages) {
+StructureOffer make_window_offer(double fidelity_error_budget,
+                                 const compression::ErrorController& control,
+                                 const compression::TrialProposal& proposal,
+                                 std::size_t stages) {
   if (proposal.exact) return {0.,1.,1.};
   const double loss = .99*fidelity_error_budget;
   const double lower = control.used_log_norm_lower();
@@ -100,14 +84,12 @@ inline StructureOffer make_window_offer(double fidelity_error_budget, const comp
   return {sine*sine,std::exp(-negative),std::exp(positive)};
 }
 
-struct CertifiedStageLimits {
-  long double direction=0.L, slope=0.L, lo=1.L, hi=1.L;
-};
+namespace {
 
 // Use the final serialized candidate's existing moments. No codec rerun or
-// validation decode is needed. The old quality gate still audits the same
-// packet in this single-rank pilot and supplies the unchanged ledger values.
-inline bool certified_stage_packet(const CertifiedStageLimits& limits,
+// validation decode is needed. The controller audits the same packet
+// and supplies the measured values for the stage ledger.
+bool certified_stage_packet(const CertifiedStageLimits& limits,
                             const compression::TrialProposal& proposal,
                             const compression::StageQuality& raw) {
   namespace uw = compression::unified_window;
@@ -123,8 +105,8 @@ struct GainRoundingBounds {
   long double qlo, nlo, ratio_lo, ratio_hi, rounding_sine_squared;
 };
 
-inline std::optional<GainRoundingBounds> gain_rounding_bounds(const compression::StageQuality& raw,
-                                                       std::uint64_t amplitudes,float gain) {
+std::optional<GainRoundingBounds> gain_rounding_bounds(const compression::StageQuality& raw,
+                                                       std::uint64_t amplitudes, float gain) {
   namespace uw=compression::unified_window;
   if (!std::isfinite(gain) || gain<std::numeric_limits<float>::min()) return std::nullopt;
   const long double g=gain;
@@ -149,7 +131,7 @@ inline std::optional<GainRoundingBounds> gain_rounding_bounds(const compression:
   return GainRoundingBounds{qlo,nlo,ratio_lo,ratio_hi,rounding_sine_squared};
 }
 
-inline bool certified_stage_gain(const CertifiedStageLimits& limits,
+bool certified_stage_gain(const CertifiedStageLimits& limits,
                           const compression::StageQuality& raw, std::uint64_t amplitudes,
                           float applied_gain) {
   namespace uw=compression::unified_window;
@@ -164,26 +146,19 @@ inline bool certified_stage_gain(const CertifiedStageLimits& limits,
   return angular>0.L && uw::down(bounds->ratio_lo*angular)>target && bounds->ratio_hi<=limits.hi;
 }
 
-
-inline compression::CompensatedResponse stage_common_gain(const compression::StageQuality& raw,
-                                                    std::uint64_t amplitudes,
-                                                    long double target) {
-  compression::CompensatedResponse result;
-  if (!raw.valid || !(raw.moments.n>0. && raw.moments.o>0.)) return result;
+compression::NormGainQuality stage_common_gain(const compression::StageQuality& raw,
+                                               std::uint64_t amplitudes,
+                                               long double target) {
+  if (!raw.valid || !(raw.moments.n>0. && raw.moments.o>0.)) return {};
   const auto request=std::sqrt(target*raw.moments.n/raw.moments.o);
   if (!(request>=std::numeric_limits<float>::min() && request<=std::numeric_limits<float>::max()))
-    return result;
-  result.gain=compression::make_norm_gain_quality_for_gain(raw,amplitudes,static_cast<float>(request));
-  if (result.gain.valid) {
-    result.quality=compression::compensated_quality(result.gain);
-    result.valid=true;
-  }
-  return result;
+    return {};
+  return compression::make_norm_gain_quality_for_gain(raw,amplitudes,static_cast<float>(request));
 }
 
-inline bool certified_stage_common_gain(const CertifiedStageLimits& limits,
+bool certified_stage_common_gain(const CertifiedStageLimits& limits,
                                  const compression::StageQuality& raw,
-                                 std::uint64_t amplitudes,float gain) {
+                                 std::uint64_t amplitudes, float gain) {
   namespace uw=compression::unified_window;
   const auto bounds=gain_rounding_bounds(raw,amplitudes,gain);
   if (!bounds) return false;
@@ -194,26 +169,53 @@ inline bool certified_stage_common_gain(const CertifiedStageLimits& limits,
       uw::down(bounds->ratio_lo*angular)>uw::up(limits.slope-limits.direction);
 }
 
+}  // namespace
 
-struct StagePacketCertificate {
-  bool raw_packet;
-  bool packet;
-  long double gain_residual_cap;
-};
-
-inline StagePacketCertificate certify_stage_candidate(const CertifiedStageLimits& limits,
-                                                       const compression::TrialProposal& proposal,
-                                                       const compression::StageQuality& raw,
-                                                       bool limits_valid, bool use_common_gain) {
-  namespace uw=compression::unified_window;
-  const bool raw_packet=limits_valid && certified_stage_packet(limits,proposal,raw);
-  const auto& m=raw.moments;
-  const auto cap=use_common_gain ? uw::guarded_stage_gain_cap(limits.direction,limits.slope,limits.hi) : 0.L;
-  const bool packet=limits_valid && (use_common_gain
-      ? raw.valid && m.n>0. && uw::guarded_proposal_accepts(
-          {m.n,m.o,m.e},limits.direction,limits.slope,limits.lo,limits.hi,0.L,cap)
+StageAssessment assess_stage(const CertifiedStageLimits& limits,
+                             const compression::ErrorController& controller,
+                             const compression::TrialProposal& proposal,
+                             const compression::StageQuality& raw,
+                             std::uint64_t slots, bool limits_valid,
+                             bool stage_gain_enabled, float current_gain) {
+  namespace uw = compression::unified_window;
+  StageAssessment result;
+  result.stage_gain = stage_gain_enabled && !proposal.exact;
+  const bool raw_packet = limits_valid && certified_stage_packet(limits, proposal, raw);
+  const auto& m = raw.moments;
+  const auto cap = result.stage_gain ?
+      uw::guarded_stage_gain_cap(limits.direction, limits.slope, limits.hi) : 0.L;
+  result.packet = limits_valid && (result.stage_gain
+      ? raw.valid && m.n > 0. && uw::guarded_proposal_accepts(
+          {m.n, m.o, m.e}, limits.direction, limits.slope, limits.lo, limits.hi, 0.L, cap)
       : raw_packet);
-  return {raw_packet,packet,cap};
+
+  const bool raw_accepted = controller.accepts(raw);
+  result.keep_raw = raw_packet && raw_accepted;
+  result.gain_target = result.stage_gain ? uw::stage_gain_target(limits.hi) : 0.L;
+
+  result.quality = raw;
+  result.gain = current_gain;
+  if (result.stage_gain && !result.keep_raw) {
+    result.gain_quality = stage_common_gain(raw, slots, result.gain_target);
+    if (result.gain_quality.valid) {
+      const auto corrected = compression::compensated_quality(result.gain_quality);
+      result.use_gain = controller.accepts(corrected);
+      if (result.use_gain) {
+        result.quality = corrected;
+        result.gain = result.gain_quality.gain;
+      }
+    }
+  }
+
+  result.certified_gain = result.packet && (result.stage_gain && !result.keep_raw
+      ? certified_stage_common_gain(limits, raw, slots, result.gain)
+      : certified_stage_gain(limits, raw, slots, result.gain));
+  result.audit = result.keep_raw || result.use_gain;
+  if (result.stage_gain) {
+    result.gain_residual_cap = cap >= 0.L ? cap :
+        uw::stage_gain_residual_cap(limits.direction, limits.slope, limits.hi);
+  }
+  return result;
 }
 
 }  // namespace compqsim::stage_fidelity

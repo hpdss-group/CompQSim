@@ -85,10 +85,7 @@ configure_file(
 # =ON 时真实现唯一存在于 compqsim_dist —— 编译期互斥。
 set(COMPQSIM_CORE_SOURCES
   src/backend/backend_info.cpp
-  src/backend/gate_group.cpp
-  src/backend/prepare_gates.cpp
   src/compression/block_format.cpp
-  src/compression/error_control.cpp
   src/core/layout.cpp
   src/core/options.cpp
   src/frontend/circuit_builder.cpp
@@ -100,9 +97,7 @@ set(COMPQSIM_CORE_SOURCES
   src/planner/plan_validation.cpp
   src/planner/planner.cpp
   src/runtime/device_binding.cpp
-  src/runtime/group_operation.cpp
   src/runtime/plan_digest.cpp
-  src/runtime/reload_group.cpp
   src/runtime/runtime.cpp
   src/runtime/window_admission.cpp
   src/state/compressed_state.cpp)
@@ -127,6 +122,38 @@ target_include_directories(compqsim
 target_compile_definitions(compqsim PRIVATE COMPQSIM_HAS_HIP=$<BOOL:${COMPQSIM_BUILD_HIP}>)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(compqsim PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Host operators share the core data model and have no HIP or MPI dependency.
+add_library(compqsim_gate_ops STATIC
+  src/backend/gate_group.cpp
+  src/backend/prepare_gates.cpp)
+add_library(compqsim::gate_ops ALIAS compqsim_gate_ops)
+target_link_libraries(compqsim_gate_ops PUBLIC compqsim::compqsim)
+
+add_library(compqsim_fidelity_ops STATIC
+  src/compression/error_control.cpp
+  src/compression/stage_fidelity.cpp)
+add_library(compqsim::fidelity_ops ALIAS compqsim_fidelity_ops)
+target_include_directories(compqsim_fidelity_ops PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_compile_features(compqsim_fidelity_ops PUBLIC cxx_std_17)
+
+add_library(compqsim_group_ops STATIC
+  src/runtime/group_operation.cpp
+  src/runtime/reload_group.cpp)
+add_library(compqsim::group_ops ALIAS compqsim_group_ops)
+target_link_libraries(compqsim_group_ops
+  PUBLIC compqsim::gate_ops
+  PRIVATE compqsim_build_config)
+
+set_target_properties(compqsim_gate_ops compqsim_fidelity_ops compqsim_group_ops
+  PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  foreach(operator_target IN ITEMS compqsim_gate_ops compqsim_fidelity_ops compqsim_group_ops)
+    target_compile_options(${operator_target} PRIVATE -Wall -Wextra -Wpedantic)
+  endforeach()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -171,25 +198,37 @@ if(COMPQSIM_BUILD_HIP)
     "SHELL:-Xarch_host -march=native" "SHELL:-Xarch_host -mno-fma")
   set_target_properties(compqsim_native_codec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-  set(COMPQSIM_HIP_SOURCES
+  add_library(compqsim_hip_gate_ops STATIC src/backend/hip/executor.hip)
+  add_library(compqsim::hip_gate_ops ALIAS compqsim_hip_gate_ops)
+  target_link_libraries(compqsim_hip_gate_ops PUBLIC compqsim::gate_ops compqsim_hip_runtime)
+
+  add_library(compqsim_hip_codec_ops STATIC
+    src/backend/hip/planar_codec.hip
+    src/backend/hip/native_structure_codec.hip
+    src/backend/hip/native_orbit_alias.hip)
+  add_library(compqsim::hip_codec_ops ALIAS compqsim_hip_codec_ops)
+  target_link_libraries(compqsim_hip_codec_ops
+    PUBLIC compqsim::compqsim compqsim::fidelity_ops compqsim_hip_runtime
+    PRIVATE compqsim::native_codec compqsim_comm compqsim_build_config)
+
+  add_library(compqsim_hip
     src/backend/hip/context_devices.hip
     src/backend/hip/device_allocator.hip
     src/backend/hip/execution_context.hip
-    src/backend/hip/executor.hip
     src/backend/hip/hip_backend.hip
-    src/backend/hip/hip_smoke.hip
-    src/backend/hip/planar_codec.hip
-    src/backend/hip/native_structure_codec.hip)
-
-  add_library(compqsim_hip ${COMPQSIM_HIP_SOURCES})
+    src/backend/hip/hip_smoke.hip)
   target_link_libraries(compqsim_hip
     PUBLIC compqsim::compqsim compqsim_hip_runtime
-    PRIVATE compqsim::native_codec compqsim_build_config)
-  target_compile_definitions(compqsim_hip PRIVATE HIP_ENABLE_WARP_SYNC_BUILTINS)
+    PRIVATE compqsim::hip_gate_ops compqsim::hip_codec_ops compqsim_build_config)
 
-  if(CMAKE_HIP_COMPILER_ID MATCHES "Clang")
-    target_compile_options(compqsim_hip PRIVATE -Wall -Wextra -Wpedantic)
-  endif()
+  set_target_properties(compqsim_hip_gate_ops compqsim_hip_codec_ops
+    PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  foreach(hip_target IN ITEMS compqsim_hip compqsim_hip_gate_ops compqsim_hip_codec_ops)
+    target_compile_definitions(${hip_target} PRIVATE HIP_ENABLE_WARP_SYNC_BUILTINS)
+    if(CMAKE_HIP_COMPILER_ID MATCHES "Clang")
+      target_compile_options(${hip_target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+  endforeach()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -221,7 +260,7 @@ if(COMPQSIM_WITH_MPI)
     src/runtime/window_driver.cpp)
   target_link_libraries(compqsim_dist
     PUBLIC compqsim::compqsim compqsim_comm MPI::MPI_CXX
-    PRIVATE compqsim_build_config)
+    PRIVATE compqsim::group_ops compqsim::fidelity_ops compqsim_build_config)
   target_compile_definitions(compqsim_dist PRIVATE COMPQSIM_HAS_HIP=$<BOOL:${COMPQSIM_BUILD_HIP}>)
   if(COMPQSIM_BUILD_HIP)
     target_link_libraries(compqsim_dist PUBLIC compqsim_hip)
@@ -263,7 +302,7 @@ endif()
 
 if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP)
   add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
-  target_link_libraries(compqsim_gate_bench PRIVATE compqsim_hip compqsim_build_config)
+  target_link_libraries(compqsim_gate_bench PRIVATE compqsim::hip_gate_ops compqsim_build_config)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -352,7 +391,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/loopback_e2e_tests.cpp)
   target_link_libraries(compqsim_tests
     PRIVATE compqsim::compqsim compqsim_comm Catch2::Catch2WithMain
-            compqsim_build_config)
+            compqsim::gate_ops compqsim::fidelity_ops compqsim_build_config)
   if(COMPQSIM_BUILD_HIP)
     # 执行工厂强符号:HIP 构建下单元测试同样链接 compqsim_hip。
     target_link_libraries(compqsim_tests PRIVATE compqsim_hip)
@@ -519,7 +558,7 @@ if(COMPQSIM_WITH_TESTS)
       add_executable(compqsim_query_budget_gpu_driver
         tests/mpi/query_budget_gpu_driver.cpp)
       target_link_libraries(compqsim_query_budget_gpu_driver
-        PRIVATE compqsim_dist compqsim_hip compqsim_build_config)
+        PRIVATE compqsim_dist compqsim_hip compqsim::hip_codec_ops compqsim_build_config)
       add_test(NAME mpi_query_budget_device_raw
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_gpu_test.sh
                 $<TARGET_FILE:compqsim_query_budget_gpu_driver> device-raw)
@@ -641,25 +680,24 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME hip_smoke COMMAND compqsim_hip_smoke_test)
     set_tests_properties(hip_smoke PROPERTIES LABELS "premerge;component;hip" RESOURCE_LOCK "compqsim_gpu")
 
-    # Dense executor numerical tests (Catch2; plain add_test, no build-time
-    # discovery — running the binary needs the device and DTK runtime libs).
-    # dense executor 的完整语料重跑已删除:kernel 数学由 executor_hip_tests
-    # 的基矢/全门矩阵覆盖,生产路径金值由 hip_runtime_corpus(simulate)
-    # 承担(删除-替代关系见 tests/COVERAGE.md)。
+    # Link the numerical tests directly to each device operator archive.
     add_executable(compqsim_hip_executor_tests
       tests/hip/executor_hip_tests.cpp
       tests/hip/soa_gate_view_tests.cpp)
-    target_sources(compqsim_hip_executor_tests PRIVATE
-      tests/hip/planar_codec_tests.cpp
-      tests/hip/soa_workspace_tests.cpp)
-    target_link_libraries(compqsim_hip_executor_tests
-      PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
-    target_include_directories(compqsim_hip_executor_tests
-      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-
+    target_link_libraries(compqsim_hip_executor_tests PRIVATE compqsim::hip_gate_ops)
+    add_executable(compqsim_hip_codec_tests tests/hip/planar_codec_tests.cpp)
+    target_link_libraries(compqsim_hip_codec_tests PRIVATE compqsim::hip_codec_ops)
+    add_executable(compqsim_hip_workspace_tests tests/hip/soa_workspace_tests.cpp)
+    target_link_libraries(compqsim_hip_workspace_tests PRIVATE compqsim_hip)
+    foreach(test_target IN ITEMS compqsim_hip_executor_tests compqsim_hip_codec_tests compqsim_hip_workspace_tests)
+      target_link_libraries(${test_target} PRIVATE Catch2::Catch2WithMain compqsim_build_config)
+      target_include_directories(${test_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    endforeach()
     add_test(NAME hip_executor_kernel COMMAND compqsim_hip_executor_tests)
-    set_tests_properties(hip_executor_kernel PROPERTIES LABELS "premerge;component;hip"
-      RESOURCE_LOCK "compqsim_gpu")
+    add_test(NAME hip_codec_operators COMMAND compqsim_hip_codec_tests)
+    add_test(NAME hip_workspace COMMAND compqsim_hip_workspace_tests)
+    set_tests_properties(hip_executor_kernel hip_codec_operators hip_workspace
+      PROPERTIES LABELS "premerge;component;hip" RESOURCE_LOCK "compqsim_gpu")
 
     # Blocked-runtime tests: manual plans + public simulate() + MQT gold values
     # through the production blocked path。simulate() 为 SPMD 集体
@@ -675,7 +713,8 @@ if(COMPQSIM_WITH_TESTS)
 
       add_executable(compqsim_hip_runtime_tests ${COMPQSIM_RUNTIME_TEST_SOURCES})
       target_link_libraries(compqsim_hip_runtime_tests
-        PRIVATE compqsim_hip compqsim_dist Catch2::Catch2 compqsim_build_config)
+        PRIVATE compqsim_hip compqsim_dist compqsim::group_ops compqsim::hip_gate_ops
+                Catch2::Catch2 compqsim_build_config)
       target_include_directories(compqsim_hip_runtime_tests
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       target_compile_definitions(compqsim_hip_runtime_tests
@@ -696,7 +735,9 @@ if(COMPQSIM_WITH_TESTS)
       add_executable(compqsim_compression_tests
         tests/dist/main.cpp
         tests/hip/result_gain_tests.cpp)
-      target_link_libraries(compqsim_compression_tests PRIVATE compqsim_hip compqsim_dist Catch2::Catch2 compqsim_build_config)
+      target_link_libraries(compqsim_compression_tests
+        PRIVATE compqsim_hip compqsim_dist compqsim::group_ops compqsim::hip_codec_ops
+                Catch2::Catch2 compqsim_build_config)
       target_include_directories(compqsim_compression_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       foreach(np 1 2)
         # The direct stage-gain fixture requires a singleton session.

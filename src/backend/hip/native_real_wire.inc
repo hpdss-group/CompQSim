@@ -8,7 +8,6 @@ static_assert(kIn == wire::amplitudes && wire::raw_bytes == real::kBlockBytes);
 struct Stats {
   std::uint64_t shared_windows=0, shared_blocks=0, shared_compact_bytes=0, shared_general_bytes=0;
   std::uint64_t shared_compact_selected=0, shared_general_selected=0, shared_raw_unexpected=0;
-  std::uint64_t shared_forced_general=0;
   unsigned windows = 0, eligible = 0, kept = 0;
   unsigned quality_fallback = 0;
   std::uint64_t dither_rice_saved=0;
@@ -393,8 +392,6 @@ inline unsigned real_dither_key() {
 }
 
 
-#include "common_real_wire.inc"
-
 template<class State>
 bool encode(State& p, const float2* source, unsigned blocks, const BlockId* ids,
             const Initial& observed) {
@@ -419,8 +416,8 @@ bool encode(State& p, const float2* source, unsigned blocks, const BlockId* ids,
   auto* real = reinterpret_cast<float*>(p.reps.data);
   const auto scalars = std::size_t(blocks) * kIn;
   static const bool dither_enabled=enabled("COMPQSIM_PROOF_REAL_DITHER");
-  const auto shared_wire=shared_wire_config();
-  auto* const rice_masks=shared_wire.force_general ? nullptr : p.real_dither_rice_masks.data;
+  static const bool shared_quant=enabled("COMPQSIM_PROOF_SHARED_QUANT");
+  auto* const rice_masks=p.real_dither_rice_masks.data;
   std::uint64_t rice_saved=0;
   unsigned rice_chunks=0,unmixed_blocks=0;
   bool shifted=false;
@@ -497,7 +494,7 @@ bool encode(State& p, const float2* source, unsigned blocks, const BlockId* ids,
   if (shifted) {
     stats.dither_raw+=has_raw;
     stats.dither_direction+=!feasible;
-    const bool unexpected_shared_raw=shared_wire.active && has_raw;
+    const bool unexpected_shared_raw=shared_quant && has_raw;
     stats.shared_raw_unexpected+=unexpected_shared_raw;
     if (!feasible || unexpected_shared_raw) {
       ++stats.dither_quality;
@@ -527,17 +524,16 @@ bool encode(State& p, const float2* source, unsigned blocks, const BlockId* ids,
     if (p.expected[i]!=p.host_sizes[i].stored)
       throw std::runtime_error("compqsim: real byte quote disagrees with BIT/RZE packet");
 
-  if (shared_wire.active && shifted) {
+  if (shared_quant && shifted) {
     // The production quote picks the shorter of mixed or unmixed compact and the
     // initial PFPL BIT/RZE quote, for exactly the same quantized words and Raw mask.
     const auto general_bytes=stored_bytes+rice_saved;
     ++stats.shared_windows;
     stats.shared_blocks+=blocks;
     stats.shared_general_bytes+=general_bytes;
-    stats.shared_compact_bytes+=shared_wire.force_general ? 0u : stored_bytes;
+    stats.shared_compact_bytes+=stored_bytes;
     stats.shared_compact_selected+=rice_saved!=0;
     stats.shared_general_selected+=rice_saved==0;
-    stats.shared_forced_general+=shared_wire.force_general;
   }
   const auto duration = elapsed();
   for (unsigned i = 0; i < blocks; ++i) {
@@ -618,13 +614,11 @@ inline void report(Stats& stats) {
   if (!stats.windows) return;
   if (stats.shared_windows || stats.shared_raw_unexpected)
     std::fprintf(stderr,"PROOF_SHARED_QUANT_WIRE windows=%llu blocks=%llu compact=%llu general=%llu "
-        "compact_selected=%llu general_selected=%llu gain=0 raw_unexpected=%llu "
-        "forced_general=%llu\n",
+        "compact_selected=%llu general_selected=%llu raw_unexpected=%llu\n",
         static_cast<unsigned long long>(stats.shared_windows),static_cast<unsigned long long>(stats.shared_blocks),
         static_cast<unsigned long long>(stats.shared_compact_bytes),static_cast<unsigned long long>(stats.shared_general_bytes),
         static_cast<unsigned long long>(stats.shared_compact_selected),static_cast<unsigned long long>(stats.shared_general_selected),
-        static_cast<unsigned long long>(stats.shared_raw_unexpected),
-        static_cast<unsigned long long>(stats.shared_forced_general));
+        static_cast<unsigned long long>(stats.shared_raw_unexpected));
   if (stats.dither_rice_saved)
     std::fprintf(stderr,"PROOF_REAL_RECODE kept=%u saved=%llu rice_chunks=%u unmixed_blocks=%u\n",stats.dither_rice_kept,
         static_cast<unsigned long long>(stats.dither_rice_saved),stats.dither_rice_chunks,stats.dither_unmixed_blocks);

@@ -10,6 +10,8 @@ inline void checked(hipError_t status) {
 
 inline constexpr int batch_chunk_bytes = 16384;
 inline constexpr std::size_t batch_max_values = 131072;
+inline constexpr unsigned batch_preview_values = 2u * 65536u;
+static_assert(batch_preview_values <= batch_max_values);
 inline constexpr std::size_t batch_max_packets = 32;
 
 struct BatchPacketBounds {

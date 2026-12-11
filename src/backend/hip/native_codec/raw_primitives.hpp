@@ -27,7 +27,7 @@ inline constexpr int TPB = 512;
 #include "primitives/hip_warp32.h"
 #include "primitives/prefix_sum.h"
 #include "primitives/d_BIT_4.h"
-#include "primitives/d_RZE_1.h"
+#include "primitives/d_RZE.h"
 #pragma pop_macro("__trap")
 #pragma pop_macro("assert")
 #pragma pop_macro("WS")

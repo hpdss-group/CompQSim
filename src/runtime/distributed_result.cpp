@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "backend/reload_block.hpp"
 #include "build_config.hpp"
 #include "communication/mpi_session.hpp"
 #include "communication/wire_format.hpp"
@@ -31,7 +32,6 @@
 #include "runtime/distribution.hpp"
 #include "runtime/fnv1a.hpp"
 #include "runtime/runtime.hpp"
-#include "runtime/reload_group.hpp"
 #include "state/compressed_state.hpp"
 #include "state/orbit_alias_owner.hpp"
 

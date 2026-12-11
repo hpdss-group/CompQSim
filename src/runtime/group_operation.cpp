@@ -118,22 +118,20 @@ bool GroupOperation::advance_pipeline(GroupOperation* successor) {
     block.meta = encoded.meta;
     if (encoded.length == 0) {
       context_->persist(encoded, nullptr, 0);
-      outputs_.push_back(std::move(block));
-      ++encode_cursor_;
-      continue;
-    }
-    if (prefer_device_output_) {
-      block.payload = manager.try_allocate_device(encoded.length, options_->device_id,
-                                                  options_->device_memory_budget_mb);
-    }
-    if (block.payload.null()) {
-      block.payload = manager.allocate_payload(encoded.length);
-      context_->persist_async(encoded,
-                              manager.host_write(block.payload, encoded.length),
-                              encoded.length);
     } else {
-      context_->persist_to_device(
-          encoded, manager.device_write(block.payload, encoded.length), encoded.length);
+      if (prefer_device_output_) {
+        block.payload = manager.try_allocate_device(encoded.length, options_->device_id,
+                                                    options_->device_memory_budget_mb);
+      }
+      if (block.payload.null()) {
+        block.payload = manager.allocate_payload(encoded.length);
+        context_->persist_async(encoded,
+                                manager.host_write(block.payload, encoded.length),
+                                encoded.length);
+      } else {
+        context_->persist_to_device(
+            encoded, manager.device_write(block.payload, encoded.length), encoded.length);
+      }
     }
     outputs_.push_back(std::move(block));
     ++encode_cursor_;

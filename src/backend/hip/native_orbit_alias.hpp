@@ -55,6 +55,7 @@ class Trial {
   bool owner_ready_=false;
   std::vector<BlockId> ids_;
   std::vector<unsigned> host_equal_;
+  std::vector<unsigned> host_tile_equal_;
   std::vector<bool> owner_zero_;
   std::vector<compression::BlockQuality> owner_quality_;
   std::uint64_t compared_=0,exact_=0,aliases_=0,saved_=0;

@@ -141,7 +141,10 @@ namespace {
 
 constexpr unsigned kBlockAmplitudes = 1u << 16;
 constexpr unsigned kThreads = 256;
-constexpr std::size_t kMetadataBytesPerBlock = sizeof(BlockId) + sizeof(unsigned);
+constexpr unsigned kSmallBatch = 16;
+constexpr unsigned kSmallBatchTiles = 32;
+constexpr unsigned kLargeBatchTiles = 16;
+constexpr std::size_t kMetadataBytesPerBlock = sizeof(BlockId) + kSmallBatchTiles * sizeof(unsigned);
 constexpr std::size_t kOwnerBytesPerBlock = kBlockAmplitudes * sizeof(float2);
 
 __device__ inline bool same_scalar(float a, float b) {
@@ -149,25 +152,32 @@ __device__ inline bool same_scalar(float a, float b) {
   return (wa==wb && (wa&0x7fffffffu)<0x7f800000u) || ((wa|wb)&0x7fffffffu)==0;
 }
 
+template<unsigned Tiles>
 static __global__ void compare(const float2* owners, const float2* mates, const BlockId* owner_ids,
                                unsigned slot_xor, unsigned local_xor, std::uint64_t parity,
                                unsigned phase, unsigned mate_pivot, unsigned* equal) {
-  if (mate_pivot && !(blockIdx.x & mate_pivot)) {
-    if (!threadIdx.x) equal[blockIdx.x] = 0;
+  static_assert(kBlockAmplitudes % (Tiles * kThreads) == 0);
+  constexpr unsigned tile_amplitudes = kBlockAmplitudes / Tiles;
+  const unsigned slot = blockIdx.y;
+  const unsigned tile = blockIdx.x;
+  const auto flag = std::size_t(slot) * Tiles + tile;
+  if (mate_pivot && !(slot & mate_pivot)) {
+    if (!threadIdx.x) equal[flag] = 0;
     return;
   }
-  const auto owner = blockIdx.x ^ slot_xor;
+  const auto owner = slot ^ slot_xor;
   const auto first = std::size_t(owner) * kBlockAmplitudes;
-  const auto second = std::size_t(blockIdx.x) * kBlockAmplitudes;
+  const auto second = std::size_t(slot) * kBlockAmplitudes;
   const auto base = owner_ids[owner] << 16;
+  const auto start = tile * tile_amplitudes;
   unsigned mismatch = 0;
-  for (unsigned i = threadIdx.x; i < kBlockAmplitudes; i += blockDim.x) {
+  for (unsigned i = start + threadIdx.x; i < start + tile_amplitudes; i += kThreads) {
     const auto a = orbit_reload::detail::rotate(owners[first+i], base|i, parity, phase);
     const auto b = mates[second+(i^local_xor)];
     mismatch |= !same_scalar(a.x,b.x) || !same_scalar(a.y,b.y);
   }
   const auto different = __syncthreads_or(mismatch != 0);
-  if (!threadIdx.x) equal[blockIdx.x] = !different;
+  if (!threadIdx.x) equal[flag] = !different;
 }
 
 }  // namespace
@@ -336,15 +346,29 @@ void Trial::release() noexcept {
 
 void Trial::compare_live(const float2* owners, const float2* mates, unsigned count,
                   unsigned mate_pivot, hipStream_t stream) {
-  hipLaunchKernelGGL(compare,dim3(count),dim3(kThreads),0,stream,owners,mates,
-                     device_ids_,slot_xor_,local_xor_,mask_.parity,mask_.phase,mate_pivot,equal_);
+  // Narrow batches need more tiles per slot to fill the device.
+  const unsigned tiles = count <= kSmallBatch ? kSmallBatchTiles : kLargeBatchTiles;
+  const dim3 grid(tiles, count), threads(kThreads);
+  if (tiles == kSmallBatchTiles) {
+    hipLaunchKernelGGL((compare<kSmallBatchTiles>),grid,threads,0,stream,owners,mates,
+                       device_ids_,slot_xor_,local_xor_,mask_.parity,mask_.phase,mate_pivot,equal_);
+  } else {
+    hipLaunchKernelGGL((compare<kLargeBatchTiles>),grid,threads,0,stream,owners,mates,
+                       device_ids_,slot_xor_,local_xor_,mask_.parity,mask_.phase,mate_pivot,equal_);
+  }
   hip_check(hipGetLastError(),"compare live orbit partners");
   host_equal_.resize(count);
-  hip_check(hipMemcpyAsync(host_equal_.data(),equal_,count*sizeof(unsigned),hipMemcpyDeviceToHost,stream),
+  host_tile_equal_.resize(std::size_t(count) * tiles);
+  hip_check(hipMemcpyAsync(host_tile_equal_.data(),equal_,host_tile_equal_.size()*sizeof(unsigned),hipMemcpyDeviceToHost,stream),
             "read orbit comparison flags");
   hip_check(hipStreamSynchronize(stream),"wait for orbit comparison flags");
   compared_ += mate_pivot ? count / 2 : count;
-  exact_ += std::count(host_equal_.begin(),host_equal_.end(),1u);
+  for (unsigned slot = 0; slot < count; ++slot) {
+    const auto* flags = host_tile_equal_.data() + std::size_t(slot) * tiles;
+    const unsigned slot_equal = std::all_of(flags, flags + tiles, [](unsigned flag) { return flag != 0; });
+    host_equal_[slot] = slot_equal;
+    exact_ += slot_equal;
+  }
 }
 
 bool Trial::replace(compression::CompressedBlock& block, unsigned owner, bool zero) {
@@ -375,7 +399,8 @@ void Trial::ensure_metadata(unsigned count) {
   equal_=nullptr;
   capacity_=0;
   hip_check(hipMalloc(reinterpret_cast<void**>(&device_ids_),count*sizeof(BlockId)),"allocate orbit owner IDs");
-  hip_check(hipMalloc(reinterpret_cast<void**>(&equal_),count*sizeof(unsigned)),"allocate orbit comparison flags");
+  hip_check(hipMalloc(reinterpret_cast<void**>(&equal_),std::size_t(count)*kSmallBatchTiles*sizeof(unsigned)),
+            "allocate orbit comparison flags");
   capacity_ = count;
 }
 

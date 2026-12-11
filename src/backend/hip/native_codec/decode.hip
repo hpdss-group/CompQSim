@@ -242,7 +242,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(
     d_iRZE_1(stored, in, out, temp);
     __syncthreads();
     swap = in; in = out; out = swap;
-    d_iBIT_4(stored, in, out, temp);
+    d_iBIT_4(stored, in, out);
     __syncthreads();
     swap = in; in = out; out = swap;
     if(dg.on){

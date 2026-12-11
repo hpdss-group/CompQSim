@@ -37,10 +37,10 @@ Sponsor: This code is based upon work supported by the U.S. Department of Energy
 */
 
 
-static __device__ inline bool d_BIT_4(int& csize, byte in [CS], byte out [CS], byte temp [CS])
+static __device__ inline void d_BIT_4(int csize, const byte in [CS], byte out [CS])
 {
   const int SWS = 32;  // sub-warp size
-  int* const in_w = (int*)in;
+  const auto* in_w = reinterpret_cast<const int*>(in);
   int* const out_w = (int*)out;
   const int tid = threadIdx.x;
   const int sublane = tid % SWS;
@@ -88,14 +88,13 @@ static __device__ inline bool d_BIT_4(int& csize, byte in [CS], byte out [CS], b
 
   // copy leftover bytes
   if (tid < extra) out[csize - extra + tid] = in[csize - extra + tid];
-  return true;
 }
 
 
-static __device__ inline void d_iBIT_4(int& csize, byte in [CS], byte out [CS], byte temp [CS])
+static __device__ inline void d_iBIT_4(int csize, const byte in [CS], byte out [CS])
 {
   const int SWS = 32;  // sub-warp size
-  int* const in_w = (int*)in;
+  const auto* in_w = reinterpret_cast<const int*>(in);
   int* const out_w = (int*)out;
   const int tid = threadIdx.x;
   const int sublane = tid % SWS;

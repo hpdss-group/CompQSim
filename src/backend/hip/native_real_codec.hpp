@@ -44,27 +44,38 @@ struct RealDecodeItem {
   float2* output;
 };
 
-__global__ void make_headers(Chunk* chunks, Block* blocks, byte* packets, float bound) {
+struct PackRecord {
+  Block block;
+  unsigned mode_mismatch;
+};
+
+__global__ void make_headers(Chunk* chunks, Block* blocks, byte* packets, float bound,
+                             const unsigned* preview_raw_masks, PackRecord* packed) {
   auto* own = chunks + std::size_t(blockIdx.x) * kChunksPerBlock;
   auto* packet = packets + std::size_t(blockIdx.x) * kStride;
-  unsigned end = kNativeHeaderBytes, nonzero = 0;
+  unsigned end = kNativeHeaderBytes, nonzero = 0, raw_mask = 0;
   for (unsigned i = 0; i < kChunksPerBlock; ++i) {
     own[i].offset = end;
     end += own[i].length;
     nonzero |= own[i].nonzero;
+    raw_mask |= unsigned(own[i].length == CS) << i;
   }
+  Block block;
   if (!nonzero) {
-    blocks[blockIdx.x] = {0u, zero_block};
+    block = {0u, zero_block};
   } else if (end + pinned::kParameterBytes >= kBlockBytes) {
-    blocks[blockIdx.x] = {kBlockBytes, raw_block};
+    block = {kBlockBytes, raw_block};
   } else {
-    blocks[blockIdx.x] = {end, native_block};
+    block = {end, native_block};
     auto* header = reinterpret_cast<unsigned long long*>(packet);
     header[0] = kBlockBytes;
     header[1] = __float_as_uint(bound);
     auto* directory = reinterpret_cast<unsigned short*>(packet + 16u);
     for (unsigned i = 0; i < kChunksPerBlock; ++i) directory[i] = own[i].length;
   }
+  blocks[blockIdx.x] = block;
+  packed[blockIdx.x] = {block, unsigned(block.kind == native_block &&
+                                       raw_mask != preview_raw_masks[blockIdx.x])};
 }
 
 __global__ void compact(const float* original, const byte* scratch, const Chunk* chunks,
@@ -310,10 +321,11 @@ __global__ __launch_bounds__(TPB) void pack_cached_real_rice_chunks(
 // packet slot per parent block, 16 Chunk records and one Block summary.
 inline void pack_labels(const float* input, const std::uint32_t* symbols, unsigned blocks,
                         float bound, byte* scratch, Chunk* chunks, Block* results, byte* packets,
-                        hipStream_t stream,const unsigned* rice_masks=nullptr,const RealRicePlanCache* plans=nullptr) {
+                        const unsigned* preview_raw_masks, PackRecord* packed, hipStream_t stream,
+                        const unsigned* rice_masks, const RealRicePlanCache* plans) {
   pinned::validate_bound(bound);
   if (!input || !symbols || !blocks || blocks > UINT_MAX / kChunksPerBlock ||
-      !scratch || !chunks || !results || !packets)
+      !scratch || !chunks || !results || !packets || !preview_raw_masks || !packed)
     throw std::invalid_argument("Real codec needs complete blocks and scratch");
   const auto count = blocks * kChunksPerBlock;
   if (rice_masks && plans)
@@ -324,7 +336,7 @@ inline void pack_labels(const float* input, const std::uint32_t* symbols, unsign
   else
     hipLaunchKernelGGL(pinned::pack_chunks,dim3(count),dim3(TPB),0,stream,input,symbols,scratch,chunks);
   hipLaunchKernelGGL(native_real_codec::make_headers, dim3(blocks), dim3(1), 0, stream,
-                     chunks, results, packets, bound);
+                     chunks, results, packets, bound, preview_raw_masks, packed);
   hipLaunchKernelGGL(native_real_codec::compact, dim3(count), dim3(256), 0, stream,
                      input, scratch, chunks, results, packets);
   pinned::check(hipGetLastError());
@@ -423,7 +435,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
     int extent = size;
     d_iRZE_1(extent, in, out, temp);
     __syncthreads();
-    if (extent == CS) d_iBIT_4(extent, out, in, temp);
+    if (extent == CS) d_iBIT_4(extent, out, in);
     __syncthreads();
     if (extent != CS) {
       if (!threadIdx.x) atomicAdd(failures, 1u);

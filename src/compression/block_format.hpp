@@ -1,6 +1,6 @@
 // 块编码格式与元数据契约(HIP-free)。
 //
-// Four profiles use Raw/XOR/Pcodec with matching AoS/interleaved or SoA/planar storage.
+// Native packets record their AoS/interleaved or SoA/planar layout.
 // Raw and Zero are exact internal representations. Persistent block parameters
 // belong to the payload and are not user-selectable compression modes.
 //

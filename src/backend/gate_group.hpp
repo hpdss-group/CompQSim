@@ -18,6 +18,7 @@ class PreparedGateGroup {
  public:
   PreparedGateGroup(const Stage& stage, std::uint32_t block_qubits);
 
+  // groups must describe the layout of the stage passed to the constructor.
   template<class ApplyGates, class Scale>
   void submit(const BlockGroupIterator& groups, std::uint64_t group,
               ApplyGates&& apply_gates, Scale&& scale) const {

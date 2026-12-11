@@ -25,6 +25,7 @@ namespace compqsim::backend::hip {
 namespace {
 namespace real = native_real_codec;
 namespace pinned = native_codec::bit_packets;
+namespace pattern = compq_template;
 using native_codec::detail::byte;
 using native_codec::detail::CS;
 using native_codec::detail::TPB;
@@ -118,6 +119,7 @@ bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
 }
 }
 
+#include "backend/hip/prekey_rate_v2.inc"
 #include "backend/hip/native_template_engine.inc"
 #include "backend/hip/native_real_wire.inc"
 
@@ -125,48 +127,18 @@ bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
 
 struct NativeStructureCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
-  Impl(std::size_t count,hipStream_t queue) : count(count), queue(queue),
-    reps(count*kIn/2u), labels(count*real::kBlockScalars),
-    chunks(count*real::kChunksPerBlock),
-    sizes(count), scratch(count*real::kBlockBytes), nested(count*real::kStride),
-    reload(count), decode_items(count), bits(count), failures(1),
-    quotes(real_enabled ? count*pinned::kChunksPerBlock : 0),
-    real_dither_rice_masks(enabled("COMPQSIM_PROOF_REAL_DITHER_RECODE") ? count : 0),
-    real_rice_plans(enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE") ? count*real::kChunksPerBlock : 0),
-    host_totals(count), host_sizes(count), host_reload(count),
-    expected(count), results(count) {}
-
-  template<class T> void get(T* host,const T* device,std::size_t n) const {
-    pinned::check(hipMemcpyAsync(host,device,n*sizeof(T),hipMemcpyDeviceToHost,queue));
-  }
-  void wait() const { pinned::check(hipStreamSynchronize(queue)); }
+  Impl(std::size_t count,hipStream_t queue)
+      : count(count), real_workspace(count,queue,enabled("COMPQSIM_REAL_WIRE")),
+        prekey_route(count,queue,enabled("COMPQSIM_INDEX_TEMPLATE"),bool(real_workspace.encoder)),
+        results(count) {}
 
   const std::size_t count;
-  hipStream_t queue;
-  const bool real_enabled=enabled("COMPQSIM_REAL_WIRE");
-  std::unique_ptr<real_codec::RealPreviewReadback> real_preview_readback =
-      real_enabled ? std::make_unique<real_codec::RealPreviewReadback>(count) : nullptr;
+  real_codec::Workspace real_workspace;
+  RealPrekeyRoute prekey_route;
   unsigned shared_real=0, shared_generic=0, shared_unpriced=0;
-  unsigned shared_no_plan=0, shared_real_fallback=0, shared_real_encoded=0;
-  real_codec::Stats real_stats;
+  unsigned shared_real_fallback=0, shared_real_encoded=0;
   Offer offer{0.,1.,1.};
-  pinned::Device<float2> reps;
-  pinned::Device<unsigned> labels;
-  pinned::Device<real::Chunk> chunks;
-  pinned::Device<real::Block> sizes;
-  pinned::Device<byte> scratch,nested;
-  pinned::Device<Reload> reload;
-  pinned::Device<real::DecodeItem> decode_items;
-  pinned::Device<unsigned> bits,failures;
-  pinned::Device<native_bit_rate::Chunk> quotes;
-  pinned::Device<unsigned> real_dither_rice_masks;
-  pinned::Device<real::RealRicePlanCache> real_rice_plans;
-  std::vector<Initial> host_totals;
-  std::vector<real::Block> host_sizes;
-  std::vector<Reload> host_reload;
-  std::vector<unsigned> expected;
   std::vector<PlanarEncodeResult> results;
-  const bool shadow_structure=enabled("COMPQSIM_SHADOW_DEBIT");
   std::size_t shadow_stage=std::numeric_limits<std::size_t>::max(), shadow_window=0;
 };
 
@@ -178,31 +150,24 @@ NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stre
 NativeStructureCodec::~NativeStructureCodec()=default;
 
 std::uint64_t NativeStructureCodec::device_bytes(std::size_t count) {
-  const auto real_preview_bytes = enabled("COMPQSIM_REAL_WIRE")
-      ? count*(sizeof(real_codec::RealPreviewRecord)+
-          real_codec::preview_split_parts*sizeof(Initial)) : 0u;
-  const auto real_rice_cache_bytes=enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE")
-      ? count*real::kChunksPerBlock*sizeof(real::RealRicePlanCache) : 0u;
-  return real_preview_bytes + real_rice_cache_bytes +
-      (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::device_bytes(count) : 0u) +
-      count*(2*real::kBlockBytes+real::kChunksPerBlock*sizeof(real::Chunk)+sizeof(real::Block)+
-                 real::kBlockBytes+real::kStride+sizeof(Reload)+sizeof(real::DecodeItem)+sizeof(unsigned)+
-                 (enabled("COMPQSIM_REAL_WIRE") ?
-                  pinned::kChunksPerBlock*sizeof(native_bit_rate::Chunk) : 0u))+
-      sizeof(unsigned);
+  const bool templates=enabled("COMPQSIM_INDEX_TEMPLATE");
+  const bool real_enabled=enabled("COMPQSIM_REAL_WIRE");
+  return real_codec::Workspace::device_bytes(count,real_enabled) +
+      RealPrekeyRoute::device_bytes(count,templates,real_enabled) +
+      (templates ? TemplateEngine::device_bytes(count) : 0u);
 }
 std::uint64_t NativeStructureCodec::host_bytes(std::size_t count) {
+  const bool templates=enabled("COMPQSIM_INDEX_TEMPLATE");
   const bool real_enabled=enabled("COMPQSIM_REAL_WIRE");
-  const auto real_preview_bytes = real_enabled
-      ? sizeof(real_codec::RealPreviewReadback)+count*sizeof(real_codec::RealPreviewRecord) : 0u;
-  return real_preview_bytes +
-      (enabled("COMPQSIM_INDEX_TEMPLATE") ? TemplateEngine::host_bytes(count) : 0u) +
-      sizeof(Impl)+count*(sizeof(Initial)+sizeof(real::Block)+sizeof(Reload)+sizeof(PlanarEncodeResult)+sizeof(unsigned));
+  return real_codec::Workspace::host_bytes(count,real_enabled) +
+      RealPrekeyRoute::host_bytes(count,templates,real_enabled) +
+      (templates ? TemplateEngine::host_bytes(count) : 0u) +
+      sizeof(Impl)+count*sizeof(PlanarEncodeResult);
 }
 void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
   auto& p=*impl_;
   p.offer=offer;
-  if (p.shadow_structure && p.shadow_stage!=stage) {
+  if (compression::shadow_debit_enabled() && p.shadow_stage!=stage) {
     p.shadow_stage=stage;
     p.shadow_window=0;
   }
@@ -212,9 +177,10 @@ void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
 bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& views,const BlockId* ids,
                                         BudgetStockQuote stock_quote,void* stock_quote_user) {
   auto& p=*impl_;
-  const auto shadow_call=p.shadow_structure ? p.shadow_window++ : 0;
+  const bool shadow=compression::shadow_debit_enabled();
+  const auto shadow_call=shadow ? p.shadow_window++ : 0;
   const auto report_structure=[&](bool returned) {
-    if (p.shadow_structure && returned) {
+    if (shadow && returned) {
       for (std::size_t i=0;i<views.size();++i) {
         const auto& out=p.results[i];
         const auto& m=out.quality.moments;
@@ -239,21 +205,44 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
   const auto blocks=unsigned(views.size());
   const auto* source=views.front().aos;
   const auto start=std::chrono::steady_clock::now();
-  if (p.templates && p.templates->encode(source,blocks,p.offer,p.results,ids,stock_quote,stock_quote_user)) {
+  auto screen=TemplateScreen::kSkipped;
+  RealPrekeyRoute::Screen screened;
+  auto route=RealBudgetRoute::kStock;
+  bool priced=false;
+  auto* const real_encoder=p.real_workspace.encoder.get();
+  const bool can_quote=real_encoder && p.prekey_route.can_quote() && p.offer.residual_cap>=0.L;
+  const bool screen_templates=p.templates && p.templates->screen_enabled && !p.templates->has_phase_hint();
+  if (screen_templates || (!p.templates && can_quote)) {
+    static_assert(sizeof(pattern::ScreenEnergy)<=sizeof(pattern::BlockProposals));
+    static_assert(alignof(pattern::ScreenEnergy)<=alignof(pattern::BlockProposals));
+    auto* totals=p.templates ? (p.prekey_route.can_quote()
+        ? reinterpret_cast<pattern::ScreenEnergy*>(p.templates->simple.data) : nullptr)
+        : p.prekey_route.standalone_screen();
+    screened=p.prekey_route.screen(source,blocks,p.offer,p.templates ? p.templates->faults.data : nullptr,totals);
+    if (p.templates)
+      screen=screened.maybe_viable ? TemplateScreen::kViable : TemplateScreen::kRejected;
+    // Keep the original template-first ordering, even for the use-off
+    // ablation. Standalone Real has no template proposal to rule out.
+    if (can_quote && (!p.templates || screen==TemplateScreen::kRejected) &&
+        !screened.input.imaginary_bits && screened.input.n>0. && std::isfinite(screened.input.n)) {
+      route=p.prekey_route.quote(source,blocks,p.offer,screened.input,totals,real_encoder->quotes.data);
+      priced=true;
+    }
+  }
+  if (p.templates && p.templates->encode(source,blocks,p.offer,p.results,ids,stock_quote,stock_quote_user,screen)) {
     p.results[0].stats.compress_ms=
         std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     return report_structure(true);
   }
-  if (!p.real_enabled || !shared_prekey_route_enabled() || p.offer.residual_cap<0.L) return false;
-  if (!p.templates || !p.templates->shared_route_ready || p.templates->real_route!=RealBudgetRoute::kReal) {
+  if (!real_encoder || !shared_prekey_route_enabled() || p.offer.residual_cap<0.L) return false;
+  if (route!=RealBudgetRoute::kReal) {
     ++p.shared_generic;
-    p.shared_unpriced+=!p.templates || !p.templates->shared_route_ready;
+    p.shared_unpriced+=!priced;
     return false;
   }
-  const Initial observed{p.templates->screened_n,{},p.templates->screened_active,
-                         unsigned(p.templates->screened_has_imaginary)};
   ++p.shared_real;
-  const bool accepted_real=real_codec::encode(p,source,blocks,ids,observed);
+  const bool accepted_real=real_codec::encode(p.real_workspace,source,blocks,ids,screened.input,
+                                              p.offer,p.results);
   p.shared_real_encoded+=accepted_real;
   p.shared_real_fallback+=!accepted_real;
   return report_structure(accepted_real);
@@ -267,7 +256,7 @@ void NativeStructureCodec::decode(const NativeDecodeItem* items,std::size_t coun
   auto& p=*impl_;
   if (!count || count>p.count) throw std::invalid_argument("compqsim: invalid structure codec reload batch");
   if (compression::is_real_projection_codec(items[0].meta->codec)) {
-    real_codec::decode(p, items, unsigned(count));
+    real_codec::decode(p.real_workspace, items, unsigned(count));
     return;
   }
   if (items[0].meta->codec == compression::kCodecTemplate) {
@@ -279,9 +268,7 @@ void NativeStructureCodec::decode(const NativeDecodeItem* items,std::size_t coun
 }
 
 void NativeStructureCodec::configure_budget_route_window(long double direction) {
-  if (auto* templates=impl_->templates.get()) {
-    templates->route_stock_affine_direction=direction;
-  }
+  impl_->prekey_route.stock_affine_direction=direction;
 }
 
 void NativeStructureCodec::configure_real_residual(long double cap, long double credit) {
@@ -290,24 +277,28 @@ void NativeStructureCodec::configure_real_residual(long double cap, long double 
 }
 
 void NativeStructureCodec::configure_budget_route_stage(double energy,std::uint64_t amplitudes) {
-  if (auto* templates=impl_->templates.get()) {
-    templates->route_stage_energy=energy;
-    templates->route_stage_amplitudes=amplitudes;
-  }
+  impl_->prekey_route.stage_energy=energy;
+  impl_->prekey_route.stage_amplitudes=amplitudes;
 }
 
 void NativeStructureCodec::report_trial() {
   auto& p=*impl_;
+  p.prekey_route.report(p.templates && p.templates->screen_windows);
   if (p.templates) p.templates->report();
-  if (p.shared_real || p.shared_generic)
+  if (p.shared_real || p.shared_generic) {
+    const auto* encoder=p.real_workspace.encoder.get();
     std::fprintf(stderr,"%s real=%u generic=%u unpriced=%u no_plan=%u "
                         "real_fallback=%u real_encoded=%u\n",
                  deterministic_prekey_route_enabled() ? "REAL_PREKEY_ROUTE" : "SHARED_PREKEY_ROUTE",
-                 p.shared_real,p.shared_generic,p.shared_unpriced,p.shared_no_plan,
+                 p.shared_real,p.shared_generic,p.shared_unpriced,encoder ? encoder->no_plan : 0u,
                  p.shared_real_fallback,p.shared_real_encoded);
+  }
   p.shared_real=p.shared_generic=p.shared_unpriced=0;
-  p.shared_no_plan=p.shared_real_fallback=p.shared_real_encoded=0;
-  real_codec::report(p.real_stats);
+  p.shared_real_fallback=p.shared_real_encoded=0;
+  if (auto* encoder=p.real_workspace.encoder.get()) {
+    encoder->no_plan=0;
+    real_codec::report(encoder->stats);
+  }
 }
 
 }  // namespace compqsim::backend::hip

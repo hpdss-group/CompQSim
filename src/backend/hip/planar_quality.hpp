@@ -11,16 +11,14 @@
 
 namespace compqsim::backend::hip {
 
-template <WorkspaceLayout InputLayout>
-__device__ void moments_partial(ConstComplexView input, const float* real, const float* imaginary,
-                                std::size_t n, bool exact, bool interleaved,
+template <WorkspaceLayout InputLayout, bool Exact>
+__device__ void moments_partial(ConstComplexView input, const float2* reconstructed, std::size_t n,
                                 Reduction* partial, Reduction* shared) {
   Reduction local{};
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
     const float2 u = load<InputLayout>(input, i);
-    const float2 v = exact ? u : interleaved ? reinterpret_cast<const float2*>(real)[i]
-                                           : make_float2(real[i], imaginary[i]);
+    const float2 v = Exact ? u : reconstructed[i];
     if (!isfinite(u.x) || !isfinite(u.y) || !isfinite(v.x) || !isfinite(v.y)) {
       ++local.flags[0];
       continue;
@@ -29,48 +27,24 @@ __device__ void moments_partial(ConstComplexView input, const float* real, const
     const double nn = ar * ar + ai * ai;
     local.value[0] += nn;
     // Explicit exact expressions avoid contraction residue in a*b-b*a.
-    local.value[1] += exact ? nn : br * br + bi * bi;
-    local.value[2] += exact ? nn : ar * br + ai * bi;
-    local.value[3] += exact ? 0.0 : ar * bi - ai * br;
+    local.value[1] += Exact ? nn : br * br + bi * bi;
+    local.value[2] += Exact ? nn : ar * br + ai * bi;
+    local.value[3] += Exact ? 0.0 : ar * bi - ai * br;
     const double re = br - ar, im = bi - ai;
     local.value[4] += re * re + im * im;
-    local.value[5] = fmax(local.value[5], fabs(re));
-    local.value[6] = fmax(local.value[6], fabs(im));
   }
   finish_partial(local, shared, partial);
   return;
 }
 
 template <WorkspaceLayout InputLayout>
-__global__ void moments(ConstComplexView input, const float* real, const float* imaginary,
-                        std::size_t n,
-                        bool exact, bool interleaved, Reduction* partial) {
+__global__ void exact_moments(ConstComplexView input, std::size_t n, Reduction* partial) {
   __shared__ Reduction shared[kThreads];
-  moments_partial<InputLayout>(input, real, imaginary, n, exact, interleaved, partial, shared);
-}
-
-__device__ Reduction plane_error_values(const float* input, const float* decoded, std::size_t n) {
-  Reduction local{};
-  const std::size_t step = std::size_t(gridDim.x) * kThreads;
-  for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
-    if (!isfinite(input[i]) || !isfinite(decoded[i])) {
-      ++local.flags[0];
-    } else {
-      local.value[5] = fmax(local.value[5], fabs(double(decoded[i]) - double(input[i])));
-    }
-  }
-  return local;
-}
-
-__global__ void plane_error(const float* input, const float* decoded, std::size_t n,
-                            Reduction* partial) {
-  __shared__ Reduction shared[kThreads];
-  finish_partial(plane_error_values(input, decoded, n), shared, partial);
+  moments_partial<InputLayout, true>(input, nullptr, n, partial, shared);
 }
 
 template <WorkspaceLayout InputLayout>
-__device__ void residuals_partial(ConstComplexView input, const float* real, const float* imaginary,
-                                  std::size_t n, bool exact, bool interleaved,
+__device__ void residuals_partial(ConstComplexView input, const float2* reconstructed, std::size_t n,
                                   Reduction* partial, const QualityReduction* quality,
                                   Reduction* shared) {
   Reduction local{};
@@ -83,12 +57,11 @@ __device__ void residuals_partial(ConstComplexView input, const float* real, con
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
     const float2 u = load<InputLayout>(input, i);
-    const float2 v = exact ? u : interleaved ? reinterpret_cast<const float2*>(real)[i]
-                                           : make_float2(real[i], imaginary[i]);
+    const float2 v = reconstructed[i];
     if (!isfinite(u.x) || !isfinite(u.y) || !isfinite(v.x) || !isfinite(v.y)) continue;
     const double ar = double(u.x), ai = double(u.y);
-    const double rr = exact ? 0.0 : double(v.x) - (cr * ar - ci * ai);
-    const double ri = exact ? 0.0 : double(v.y) - (cr * ai + ci * ar);
+    const double rr = double(v.x) - (cr * ar - ci * ai);
+    const double ri = double(v.y) - (cr * ai + ci * ar);
     local.value[0] += rr * rr + ri * ri;
     local.value[1] += ar * rr + ai * ri;
     local.value[2] += ar * ri - ai * rr;
@@ -96,16 +69,5 @@ __device__ void residuals_partial(ConstComplexView input, const float* real, con
   finish_partial(local, shared, partial);
   return;
 }
-
-template <WorkspaceLayout InputLayout>
-__global__ void residuals(ConstComplexView input, const float* real, const float* imaginary,
-                          std::size_t n,
-                          bool exact, bool interleaved,
-                          Reduction* partial, const QualityReduction* quality) {
-  __shared__ Reduction shared[kThreads];
-  residuals_partial<InputLayout>(input, real, imaginary, n, exact, interleaved, partial, quality, shared);
-}
-
-
 
 }  // namespace compqsim::backend::hip

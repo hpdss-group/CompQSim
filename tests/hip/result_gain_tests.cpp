@@ -14,13 +14,13 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
-#include "backend/hip/planar_codec.hpp"
 #include "backend/hip/planar_device_buffer.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "planner/planner.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
 #include "hip/support/group_harness.hpp"
+#include "hip/support/native_packet_fixture.hpp"
 #include "support/reference_sim.hpp"
 #include "communication/mpi_session.hpp"
 #include "compqsim/execution_session.hpp"
@@ -77,40 +77,18 @@ CompressedState mixed_state(const StateLayout& layout,
     } else if (native && id == 2) {
       namespace hip = backend::hip;
       hip::checked(hipSetDevice(options.device_id), "select fixture device");
-      const auto working_layout = workspace_layout_for_options(options);
-      const auto count = layout.block_amplitudes();
-      hip::DeviceBuffer device;
-      device.allocate(layout.block_bytes());
-      hip::ConstComplexView input{};
-      if (working_layout == WorkspaceLayout::kSoA) {
-        std::vector<float> planes(count * 2);
-        for (std::size_t i = 0; i < count; ++i) {
-          planes[i] = source[i].real();
-          planes[count + i] = source[i].imag();
-        }
-        hip::checked(hipMemcpy(device.data, planes.data(), layout.block_bytes(), hipMemcpyHostToDevice),
-                     "upload fixture planes");
-        auto* real = static_cast<const float*>(device.data);
-        input = {nullptr, real, real + count};
-      } else {
-        hip::checked(hipMemcpy(device.data, source, layout.block_bytes(), hipMemcpyHostToDevice),
-                     "upload fixture block");
-        input = {static_cast<const float2*>(device.data), nullptr, nullptr};
-      }
-      // A dyadic grid and input give an independently known exact reconstruction.
-      hip::PlanarCodec encoder(count, nullptr, working_layout);
-      const auto encoded = encoder.encode(input, 1.0 / 1024);
-      REQUIRE(encoded.meta.codec == compression::kCodecNative);
-      REQUIRE(encoded.meta.layout == (working_layout == WorkspaceLayout::kAoS
-          ? compression::PayloadLayout::kAoS : compression::PayloadLayout::kPlanar));
+      // Keep an independent, exactly reconstructible packet for both legacy
+      // working layouts and for the small blocks used by the stage tests.
+      const auto fixture = test::make_native_packet_fixture(
+          source, layout.block_amplitudes(), workspace_layout_for_options(options),
+          nullptr, 1.0f / 1024);
       compression::CompressedBlock block;
       block.id = id;
-      block.meta = encoded.meta;
+      block.meta = fixture.meta;
       auto& manager = memory::MemoryManager::instance();
-      block.payload = manager.allocate_payload(encoded.meta.payload_len);
-      hip::checked(hipMemcpy(manager.host_write(block.payload, encoded.meta.payload_len),
-                             encoded.device_payload, encoded.meta.payload_len, hipMemcpyDeviceToHost),
-                   "read fixture packet");
+      block.payload = manager.allocate_payload(fixture.payload.size());
+      std::memcpy(manager.host_write(block.payload, fixture.payload.size()),
+                  fixture.payload.data(), fixture.payload.size());
       state.publish(std::move(block));
     } else {
       state.publish(memory::make_block(id, meta, source, meta.payload_len));

@@ -37,7 +37,6 @@ struct NativeBatchSlot {
   DeviceBuffer inputs, packets, decoded;
   std::array<std::size_t, PlanarCodec::kNativeBatchBlocks> lengths{};
   std::array<const float*, PlanarCodec::kNativeBatchBlocks> sources{};
-  std::array<int, PlanarCodec::kNativeBatchBlocks> decode_status{};
   const std::size_t capacity;
   std::size_t count = 0;
 

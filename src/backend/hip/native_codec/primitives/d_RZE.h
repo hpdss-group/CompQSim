@@ -45,7 +45,7 @@ Sponsor: This code is based upon work supported by the U.S. Department of Energy
 #include "d_repetition_elimination.h"
 
 
-static __device__ inline bool d_RZE(int& csize, byte in [CS], byte out [CS], byte temp [CS])
+static __device__ inline bool d_RZE_1(int& csize, byte in [CS], byte out [CS], byte temp [CS])
 {
   const int tid = threadIdx.x;
   const int size = csize;
@@ -75,21 +75,21 @@ static __device__ inline bool d_RZE(int& csize, byte in [CS], byte out [CS], byt
     int base = 0;
     int range = 2048;
     int cnt = avail - wpos;
-    if (!d_REencode<2048>(&bitmap[base], range, &out[wpos], cnt, &bitmap[base + range], temp_w)) return false;
+    if (!d_REencode2048(&bitmap[base], &out[wpos], cnt, &bitmap[base + range], temp_w)) return false;
     wpos += cnt;
     __syncthreads();
 
     base = 2048;
     range = 256;
     cnt = avail - wpos;
-    if (!d_REencode<256>(&bitmap[base], range, &out[wpos], cnt, &bitmap[base + range], temp_w)) return false;
+    if (!d_REencode1wordperthread(&bitmap[base], range, &out[wpos], cnt, &bitmap[base + range], temp_w)) return false;
     wpos += cnt;
     __syncthreads();
 
     base = (2048 + 256);
     range = 32;
     cnt = avail - wpos;
-    if (!d_REencode<32>(&bitmap[base], range, &out[wpos], cnt, &bitmap[base + range], temp_w)) return false;
+    if (!d_REencode1wordperthread(&bitmap[base], range, &out[wpos], cnt, &bitmap[base + range], temp_w)) return false;
     wpos += cnt;
 
     base = 2048 + 256 + 32;
@@ -114,7 +114,7 @@ static __device__ inline bool d_RZE(int& csize, byte in [CS], byte out [CS], byt
 }
 
 
-static __device__ inline void d_iRZE(int& csize, byte in [CS], byte out [CS], byte temp [CS])
+static __device__ inline void d_iRZE_1(int& csize, byte in [CS], byte out [CS], byte temp [CS])
 {
   const int tid = threadIdx.x;
   int rpos = csize;
@@ -143,23 +143,17 @@ static __device__ inline void d_iRZE(int& csize, byte in [CS], byte out [CS], by
     rpos -= __syncthreads_count((tid < range * 8) && ((in[rpos + tid / 8] >> (tid % 8)) & 1));
     base = 2048 + 256;
     range = 32;
-    d_REdecode<32>(range, &in[rpos], &bitmap[base + range], &bitmap[base], temp_w);
+    d_REdecode1wordperthread(range, &in[rpos], &bitmap[base + range], &bitmap[base], temp_w);
     __syncthreads();
 
     rpos -= __syncthreads_count((tid < range * 8) && ((bitmap[base + tid / 8] >> (tid % 8)) & 1));
     base = 2048;
     range = 256;
-    d_REdecode<256>(range, &in[rpos], &bitmap[base + range], &bitmap[base], temp_w);
+    d_REdecode1wordperthread(range, &in[rpos], &bitmap[base + range], &bitmap[base], temp_w);
     __syncthreads();
 
-    int sum = 0;
-    for (int i = 0; i < TPB * 4; i += TPB) {
-      sum += __syncthreads_count((tid + i < range * 8) && ((bitmap[base + (tid + i) / 8] >> (tid % 8)) & 1));
-    }
-    rpos -= sum;
-    base = 0;
-    range = 2048;
-    d_REdecode<2048>(range, &in[rpos], &bitmap[base + range], &bitmap[base], temp_w);
+    // The expansion scan already computes the 256-byte bitmap's population.
+    d_REdecode4wordsperthread_from_end(2048, in + rpos, bitmap + base, bitmap, temp_w);
     __syncthreads();
 
     // copy non-zero values based on bitmap

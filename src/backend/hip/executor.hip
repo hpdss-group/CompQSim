@@ -6,7 +6,7 @@
 //
 // 索引策略沿用 M3 FP64 基线（下列性能数字仅属历史 FP64 证据，
 // 不能作为本次 FP32 的性能结论；实测证据见 benchmark/）：
-//   - 全部门采用"顺序合并访存 + 条件判断"骨架：grid-stride 连续遍历，命中的
+//   - 默认采用"顺序合并访存 + 条件判断"骨架：grid-stride 连续遍历，命中的
 //     线程执行计算——在 BW1000 上稳定快于按有效索引稀疏枚举（8–18%），代价
 //     是部分线程空转；
 //   - 相位族目标位 q0==0 时改用 select 变体（连续满写，按位选择因子）：
@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include <hip/hip_runtime.h>
 
@@ -156,6 +157,60 @@ __global__ void pair_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t m
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type，显式 return 消除
 }
 
+
+template <WorkspaceLayout Layout, typename Op>
+__global__ void pair_adjacent_kernel(ComplexView amps, std::uint32_t count, Op op) {
+  const std::uint32_t stride = gridDim.x * blockDim.x;
+  for (std::uint32_t k = blockIdx.x * blockDim.x + threadIdx.x; k < count; k += stride) {
+    const std::uint32_t i = 2 * k;
+    if constexpr (Layout == WorkspaceLayout::kAoS) {
+      auto* p = __builtin_assume_aligned(amps.aos + i, alignof(float4));
+      float4 packed;
+      __builtin_memcpy(&packed, p, sizeof(packed));
+      auto a = make_float2(packed.x, packed.y);
+      auto b = make_float2(packed.z, packed.w);
+      op(a, b);
+      packed = make_float4(a.x, a.y, b.x, b.y);
+      __builtin_memcpy(p, &packed, sizeof(packed));
+    } else {
+      auto* rp = __builtin_assume_aligned(amps.real + i, alignof(float2));
+      auto* ip = __builtin_assume_aligned(amps.imaginary + i, alignof(float2));
+      float2 re, im;
+      __builtin_memcpy(&re, rp, sizeof(re));
+      __builtin_memcpy(&im, ip, sizeof(im));
+      auto a = make_float2(re.x, im.x);
+      auto b = make_float2(re.y, im.y);
+      op(a, b);
+      re = make_float2(a.x, b.x);
+      im = make_float2(a.y, b.y);
+      __builtin_memcpy(rp, &re, sizeof(re));
+      __builtin_memcpy(ip, &im, sizeof(im));
+    }
+  }
+  return;
+}
+
+
+template <WorkspaceLayout Layout, typename Op>
+__global__ void pair_compact_kernel(ComplexView amps, std::uint32_t count, std::uint32_t mask, Op op) {
+  const std::uint32_t stride = gridDim.x * blockDim.x;
+  const std::uint32_t below = mask - 1;
+  for (std::uint32_t k = blockIdx.x * blockDim.x + threadIdx.x; k < count; k += stride) {
+    const std::uint32_t i = (k & below) | ((k & ~below) << 1);
+    const std::uint32_t j = i | mask;
+    if constexpr (Layout == WorkspaceLayout::kAoS) {
+      op(amps.aos[i], amps.aos[j]);
+    } else {
+      auto a = load<Layout>(amps, i);
+      auto b = load<Layout>(amps, j);
+      op(a, b);
+      store<Layout>(amps, i, a);
+      store<Layout>(amps, j, b);
+    }
+  }
+  return;
+}
+
 // 相位族（Z/S/SDG/T/TDG/P）稀疏条件版：目标位=1 时乘因子。
 template <WorkspaceLayout Layout>
 __global__ void phase_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t mask,
@@ -173,8 +228,21 @@ __global__ void phase_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t 
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
-// 相位族 select 版（目标位 q0==0 专用）：连续无条件写回，按位选择因子；
-// 未命中振幅逐位不变（乘 (1,0) 的恒等映射按位精确）。
+
+template <WorkspaceLayout Layout, typename Index>
+__global__ void phase_compact_kernel(ComplexView amps, Index count, Index mask, float2 factor) {
+  const Index stride = static_cast<Index>(gridDim.x) * blockDim.x;
+  const Index below = mask - 1;
+  for (Index k = static_cast<Index>(blockIdx.x) * blockDim.x + threadIdx.x;
+       k < count; k += stride) {
+    const Index i = (k & below) | ((k & ~below) << 1) | mask;
+    store<Layout>(amps, i, dmul(factor, load<Layout>(amps, i)));
+  }
+  return;
+}
+
+// 相位族 select 版（目标位 q0==0 专用）：连续写回，按位选择复乘因子。
+// 未命中的槽位也执行原来的 (1,0) 复乘。
 template <WorkspaceLayout Layout>
 __global__ void phase_select_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t mask,
                                     float2 factor) {
@@ -208,6 +276,26 @@ __global__ void cx_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t c_m
       store<Layout>(amps, i, load<Layout>(amps, i | t_mask));
       store<Layout>(amps, i | t_mask, t);
     }
+  }
+  return;  // DTK clang 对 void kernel 误报 -Wreturn-type
+}
+
+// 高位 CX 只枚举控制位为 1、目标位为 0 的振幅。
+template <WorkspaceLayout Layout>
+__global__ void cx_compact_kernel(ComplexView amps, std::uint64_t pair_count,
+                                  std::uint64_t c_mask, std::uint64_t t_mask,
+                                  std::uint64_t lower_bits, std::uint64_t middle_bits) {
+  const std::uint64_t total = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+  const std::uint64_t tid = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::uint64_t upper_bits = ~(lower_bits | middle_bits);
+  for (std::uint64_t k = tid; k < pair_count; k += total) {
+    // 在两个作用位插入空位，保留 wave64 内连续的低六位。
+    const std::uint64_t i = (k & lower_bits) | ((k & middle_bits) << 1) |
+                            ((k & upper_bits) << 2) | c_mask;
+    const std::uint64_t j = i | t_mask;
+    const float2 t = load<Layout>(amps, i);
+    store<Layout>(amps, i, load<Layout>(amps, j));
+    store<Layout>(amps, j, t);
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
@@ -354,6 +442,27 @@ void check_launch(hipError_t err, const char* what) {
 template <WorkspaceLayout Layout, typename Op>
 void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op, const char* what,
                  hipStream_t stream) {
+  constexpr bool independent_fma = !std::is_same_v<Op, RZOp> && !std::is_same_v<Op, U3Op>;
+  const auto aligned = [](const void* p, std::size_t alignment) {
+    return reinterpret_cast<std::uintptr_t>(p) % alignment == 0;
+  };
+  const bool vector_aligned = Layout == WorkspaceLayout::kAoS
+      ? aligned(amps.aos, alignof(float4))
+      : aligned(amps.real, alignof(float2)) && aligned(amps.imaginary, alignof(float2));
+  if (independent_fma && g.q0 == 0 && vector_aligned &&
+      dim >= (std::uint64_t{1} << 18) && dim <= (std::uint64_t{1} << 32)) {
+    pair_adjacent_kernel<Layout, Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
+        amps, static_cast<std::uint32_t>(dim / 2), op);
+    check_launch(hipGetLastError(), what);
+    return;
+  }
+  if (dim <= (std::uint64_t{1} << 16) &&
+      (Layout == WorkspaceLayout::kAoS || g.q0 >= 2)) {
+    pair_compact_kernel<Layout, Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
+        amps, static_cast<std::uint32_t>(dim / 2), static_cast<std::uint32_t>(g.mask0), op);
+    check_launch(hipGetLastError(), what);
+    return;
+  }
   pair_kernel<Layout, Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
                                                                              op);
   check_launch(hipGetLastError(), what);
@@ -369,9 +478,20 @@ void launch_phase(ComplexView amps, std::size_t dim, const PreparedGate& g, hipS
         amps, dim, g.mask0, factor);
     check_launch(hipGetLastError(), "phase-select kernel launch");
   } else {
-    phase_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
-        amps, dim, g.mask0, factor);
-    check_launch(hipGetLastError(), "phase kernel launch");
+    const bool small = dim <= (std::uint64_t{1} << 16);
+    const auto wide_bit = (dim <= (std::uint64_t{1} << 20) ? 3u : 4u) +
+                          (Layout == WorkspaceLayout::kSoA);
+    const bool wide = dim >= (std::uint64_t{1} << 20) && g.q0 >= wide_bit;
+    if (dim <= (std::uint64_t{1} << 32) && (small || wide)) {
+      const auto blocks = full_blocks(small ? dim : dim / 2);
+      phase_compact_kernel<Layout, std::uint32_t><<<dim3(blocks), dim3(kBlockThreads), 0, stream>>>(
+          amps, static_cast<std::uint32_t>(dim / 2), static_cast<std::uint32_t>(g.mask0), factor);
+      check_launch(hipGetLastError(), "phase compact kernel launch");
+    } else {
+      phase_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
+          amps, dim, g.mask0, factor);
+      check_launch(hipGetLastError(), "phase kernel launch");
+    }
   }
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
 }
@@ -387,6 +507,12 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
       // 控制位=0：奇 16B 槽病理（~3.2×），LDS 交换恢复满速档（实验 C2）。
       cx_lx_kernel<Layout><<<dim3(lx_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask1);
       check_launch(hipGetLastError(), "CX-lx kernel launch");
+    } else if (g.q0 >= 6 && g.q1 >= 6 && dim >= (std::size_t{1} << 20)) {
+      const std::uint64_t lower_bits = std::min(g.mask0, g.mask1) - 1;
+      const std::uint64_t middle_bits = ((std::max(g.mask0, g.mask1) >> 1) - 1) ^ lower_bits;
+      cx_compact_kernel<Layout><<<dim3(full_blocks(dim / 2)), dim3(kBlockThreads), 0, stream>>>(
+          amps, dim / 4, g.mask0, g.mask1, lower_bits, middle_bits);
+      check_launch(hipGetLastError(), "CX compact kernel launch");
     } else {
       cx_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
                                                                           g.mask1);
@@ -421,9 +547,6 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
 template <WorkspaceLayout Layout>
 void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
                       hipStream_t stream) {
-  if (count == 0) {
-    return;
-  }
   for (std::size_t i = 0; i < count; ++i) {
     const PreparedGate& g = gates[i];
     switch (g.type) {

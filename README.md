@@ -6,16 +6,22 @@ A compression-centric quantum circuit simulator（以压缩态为中心的量子
 
 ## 快速开始
 
-环境要求与依赖获取（DTK 26.04 / OpenMPI ≥ 5 / CMake ≥ 3.25 / 固定 hipPFPL）见[开发指南](docs/development.md)。
-当前版支持 triangle-aos、triangle-soa、rss-aos、rss-soa，压缩器可选 pfpl_raw、pfpl_xor、pcodec。默认 triangle-aos、pcodec 和 0.001 的 H 预算。
+构建与依赖见[开发指南](docs/development.md)。当前编解码器为 `native`，默认配置为 `triangle-aos`，误差预算为 `0.001`，对应目标 `H = 0.999`。
 
 ```bash
-scripts/run_tests.sh fast     # 档位入口:fast/premerge/extended
+scripts/run_tests.sh fast
 
-# 模拟一个电路（一卡一 rank；单进程直跑 = singleton）
+# 单卡、28 比特、16 比特块、有损压缩
+source benchmark/circuit/configs/stage-gain-native.env
+build/hip-release/compqsim_cli --qasm circuit_28q.qasm --simulate \
+    --fidelity-profile rss-aos --fidelity-budget 0.001 --block-qubits 16
+
+# 双卡、每卡一 rank、精确存储
 mpirun --allow-run-as-root -np 2 build/hip-release/compqsim_cli \
-    --qasm circuit.qasm --simulate --fidelity-profile rss-aos --abs-budget 0.001
+    --qasm circuit_28q.qasm --simulate --fidelity-budget 0
 ```
+
+原生有损压缩的启用范围见[压缩配置](docs/fidelity-profiles.md)。
 
 C++ API 示例见 `examples/cpp/`；CLI 全部选项见 `compqsim_cli --help`。
 

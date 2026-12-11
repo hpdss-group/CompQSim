@@ -41,188 +41,136 @@ Sponsor: This code is based upon work supported by the U.S. Department of Energy
 #define repetition_elimination_device
 
 
-//special case for byte and short data
-
-template <typename T, bool check = false>
-static __device__ inline bool d_REencode1wordperthread(const T* const in, const int insize, T* const dataout, int& datasize, T* const bmout, int* const temp_w)  // all sizes in number of words
+// The smaller RZE levels carry one byte symbol per active thread.
+static __device__ inline bool d_REencode1wordperthread(const byte* in, int insize, byte* dataout,
+                                                       int& datasize, byte* bmout, int* temp_w)
 {
-  byte* const bmout_b = (byte*)bmout;
+  static_assert(WS == 32);
+  constexpr int warps = TPB / WS;
   const int tid = threadIdx.x;
   const int warp = tid / WS;
   const int lane = tid % WS;
-
-  // count non-repeating values and output bitmaps
-  const bool active = (tid < insize);
-  const T prev = !active ? 0 : ((tid == 0) ? 0 : in[tid - 1]);
-  const T val = active ? in[tid] : 0;
-  const bool havenonrepval = (active && (val != prev));
-  const int bm = pfpl_ballot_sync(~0, havenonrepval);
-  const int cnt = __popc(bm);
-  const int subwarps = TPB / 32;
-  const int sublane = lane;
-  const int subwarp = warp;
-  if (active && (lane % 8 == 0)) bmout_b[tid / 8] = bm >> lane;
-  if constexpr (sizeof(T) > 1) {
-    if (warp == 0) {
-      const int base = (insize + 7) / 8;
-      const int top = (insize + (sizeof(T) * 8 - 1)) / 8;
-      if (base + tid < top) bmout_b[base + tid] = 0;
-    }
-  }
-  if (sublane == 0) temp_w[subwarp] = cnt;
+  const bool active = tid < insize;
+  const byte prev = active && tid != 0 ? in[tid - 1] : 0;
+  const byte value = active ? in[tid] : 0;
+  const bool changed = active && value != prev;
+  const unsigned bitmap = pfpl_ballot_sync(~0u, changed);
+  const int count = __popc(bitmap);
+  if (active && lane % 8 == 0) bmout[tid / 8] = bitmap >> lane;
+  if (lane == 0) temp_w[warp] = count;
   __syncthreads();
 
-  // compute prefix sum
   int sum = 0;
   if (warp == 0) {
-    if (lane < subwarps) sum = temp_w[lane];
-    for (int i = 1; i < subwarps; i *= 2) {
-      const int tmp = pfpl_shfl_up_sync(~0, sum, i);
-      if (lane >= i) sum += tmp;
+    if (lane < warps) sum = temp_w[lane];
+    for (int stride = 1; stride < warps; stride *= 2) {
+      const int prior = pfpl_shfl_up_sync(~0u, sum, stride);
+      if (lane >= stride) sum += prior;
     }
     temp_w[lane] = sum;
   }
-  if constexpr (check) {
-    if (__syncthreads_or(sum > datasize)) return false;
-  } else {
-    __syncthreads();
-  }
+  if (__syncthreads_or(sum > datasize)) return false;
 
-  // output non-repeating values
-  if (havenonrepval) {
-    const int loc = temp_w[subwarp] - cnt + __popc(bm & ((1 << sublane) - 1));
-    dataout[loc] = val;
+  if (changed) {
+    const unsigned lower_lanes = (1u << lane) - 1;
+    const int position = temp_w[warp] - count + __popc(bitmap & lower_lanes);
+    dataout[position] = value;
   }
-
-  datasize = temp_w[subwarps - 1];
+  datasize = temp_w[warps - 1];
   return true;
 }
 
-template <typename T, bool check = false>
-static __device__ inline bool d_REencode4wordsperthread(const T* const in, const int insize, T* const dataout, int& datasize, T* const bmout, int* const temp_w)  // all sizes in number of words
+static __device__ inline bool d_REencode2048(const byte* in, byte* dataout,
+                                            int& datasize, byte* bmout, int* temp_w)
 {
-  byte* const bmout_b = (byte*)bmout;
+  static_assert(TPB * 4 == 2048 && WS == 32);
   const int tid = threadIdx.x;
   const int warp = tid / WS;
   const int lane = tid % WS;
+  constexpr int warps = TPB / WS;
 
-  // count non-repeating values and output bitmaps
-  const int tid1 = tid * 4;
-  const int tid2 = tid1 + 1;
-  const int tid3 = tid2 + 1;
-  const int tid4 = tid3 + 1;
-  const bool active1 = (tid1 < insize);
-  const bool active2 = (tid2 < insize);
-  const bool active3 = (tid3 < insize);
-  const bool active4 = (tid4 < insize);
-  const T prev = !active1 ? 0 : ((tid1 == 0) ? 0 : in[tid1 - 1]);
-  const T val1 = active1 ? in[tid1] : 0;
-  const T val2 = active2 ? in[tid2] : 0;
-  const T val3 = active3 ? in[tid3] : 0;
-  const T val4 = active4 ? in[tid4] : 0;
-  const bool havenonrepval1 = (active1 && (val1 != prev));
-  const bool havenonrepval2 = (active2 && (val2 != val1));
-  const bool havenonrepval3 = (active3 && (val3 != val2));
-  const bool havenonrepval4 = (active4 && (val4 != val3));
-  const int bm1 = pfpl_ballot_sync(~0, havenonrepval1);
-  const int bm2 = pfpl_ballot_sync(~0, havenonrepval2);
-  const int bm3 = pfpl_ballot_sync(~0, havenonrepval3);
-  const int bm4 = pfpl_ballot_sync(~0, havenonrepval4);
+  const int offset = tid * 4;
+  const byte prev = offset == 0 ? 0 : in[offset - 1];
+  const byte val1 = in[offset];
+  const byte val2 = in[offset + 1];
+  const byte val3 = in[offset + 2];
+  const byte val4 = in[offset + 3];
+  const bool changed1 = val1 != prev;
+  const bool changed2 = val2 != val1;
+  const bool changed3 = val3 != val2;
+  const bool changed4 = val4 != val3;
+  const auto bm1 = pfpl_ballot_sync(~0u, changed1);
+  const auto bm2 = pfpl_ballot_sync(~0u, changed2);
+  const auto bm3 = pfpl_ballot_sync(~0u, changed3);
+  const auto bm4 = pfpl_ballot_sync(~0u, changed4);
   const int cnt = __popc(bm1) + __popc(bm2) + __popc(bm3) + __popc(bm4);
-  const int comb = havenonrepval1 + havenonrepval2 * 2 + havenonrepval3 * 4 + havenonrepval4 * 8;
-  const int sublane = lane;
-  const int tmp1 = pfpl_shfl_sync(~0, comb, lane / 4) >> (lane % 4);
-  const int bmA = pfpl_ballot_sync(~0, tmp1 & 1);
-  const int tmp2 = pfpl_shfl_sync(~0, comb, 8 + lane / 4) >> (lane % 4);
-  const int bmB = pfpl_ballot_sync(~0, tmp2 & 1);
-  const int tmp3 = pfpl_shfl_sync(~0, comb, 16 + lane / 4) >> (lane % 4);
-  const int bmC = pfpl_ballot_sync(~0, tmp3 & 1);
-  const int tmp4 = pfpl_shfl_sync(~0, comb, 24 + lane / 4) >> (lane % 4);
-  const int bmD = pfpl_ballot_sync(~0, tmp4 & 1);
-  const int subwarps = TPB / 32;
-  const int subwarp = warp;
-  if (pfpl_any_sync(~0, active1) && (lane % 8 == 0)) bmout_b[warp * 16 + lane / 8] = bmA >> lane;
-  if (pfpl_any_sync(~0, active2) && (lane % 8 == 0)) bmout_b[warp * 16 + lane / 8 + 4] = bmB >> lane;
-  if (pfpl_any_sync(~0, active3) && (lane % 8 == 0)) bmout_b[warp * 16 + lane / 8 + 8] = bmC >> lane;
-  if (pfpl_any_sync(~0, active4) && (lane % 8 == 0)) bmout_b[warp * 16 + lane / 8 + 12] = bmD >> lane;
-  if constexpr (sizeof(T) > 1) {
-    if (warp == 0) {
-      const int base = (insize + 7) / 8;
-      const int top = (insize + (sizeof(T) * 8 - 1)) / 8;
-      if (base + tid < top) bmout_b[base + tid] = 0;
-    }
-  }
-  if (sublane == 0) temp_w[subwarp] = cnt;
+
+  // Adjacent lanes own the low and high nibbles of one bitmap byte.
+  const unsigned nibble = unsigned(changed1) | (unsigned(changed2) << 1) |
+                          (unsigned(changed3) << 2) | (unsigned(changed4) << 3);
+  const unsigned neighbor = pfpl_shfl_xor_sync(~0u, nibble, 1);
+  if ((lane & 1) == 0) bmout[tid / 2] = byte(nibble | (neighbor << 4));
+  if (lane == 0) temp_w[warp] = cnt;
   __syncthreads();
 
-  // compute prefix sum
   int sum = 0;
   if (warp == 0) {
-    if (lane < subwarps) sum = temp_w[lane];
-    for (int i = 1; i < subwarps; i *= 2) {
-      const int tmp = pfpl_shfl_up_sync(~0, sum, i);
+    if (lane < warps) sum = temp_w[lane];
+    for (int i = 1; i < warps; i *= 2) {
+      const int tmp = pfpl_shfl_up_sync(~0u, sum, i);
       if (lane >= i) sum += tmp;
     }
     temp_w[lane] = sum;
   }
-  if constexpr (check) {
-    if (__syncthreads_or(sum > datasize)) return false;
-  } else {
-    __syncthreads();
-  }
+  if (__syncthreads_or(sum > datasize)) return false;
 
-  // output non-repeating values
-  int loc = temp_w[subwarp] - cnt + __popc(bm1 & ((1 << sublane) - 1)) + __popc(bm2 & ((1 << sublane) - 1)) + __popc(bm3 & ((1 << sublane) - 1)) + __popc(bm4 & ((1 << sublane) - 1));
-  if (havenonrepval1) dataout[loc++] = val1;
-  if (havenonrepval2) dataout[loc++] = val2;
-  if (havenonrepval3) dataout[loc++] = val3;
-  if (havenonrepval4) dataout[loc] = val4;
+  const unsigned lower_lanes = (1u << lane) - 1;
+  int loc = temp_w[warp] - cnt + __popc(bm1 & lower_lanes) + __popc(bm2 & lower_lanes) +
+            __popc(bm3 & lower_lanes) + __popc(bm4 & lower_lanes);
+  if (changed1) dataout[loc++] = val1;
+  if (changed2) dataout[loc++] = val2;
+  if (changed3) dataout[loc++] = val3;
+  if (changed4) dataout[loc] = val4;
 
-  datasize = temp_w[subwarps - 1];
+  datasize = temp_w[warps - 1];
   return true;
 }
 
-template <typename T>
-static __device__ inline void d_REdecode1wordperthread(const int decsize, const T* const datain, const T* const bmin, T* const out, int* const temp_w)  // all sizes in number of words
+static __device__ inline void d_REdecode1wordperthread(int decsize, const byte* datain,
+                                                       const byte* bmin, byte* out, int* temp_w)
 {
-  const byte* const bmin_b = (byte*)bmin;
+  static_assert(WS == 32);
+  constexpr int warps = TPB / WS;
   const int tid = threadIdx.x;
-  const int subWS = 32;
-  const int subwarps = TPB / subWS;
-  const int subwarp = tid / subWS;
-  const int sublane = tid % subWS;
   const int warp = tid / WS;
   const int lane = tid % WS;
-
-  // read bitmap and count non-repeating values
-  const bool active = (tid < decsize);
-  const bool havenonrepval = (active && ((bmin_b[tid / 8] >> (tid % 8)) & 1));
-  const int bm = pfpl_ballot_sync(~0, havenonrepval);
-  const int cnt = __popc(bm);
-  if (sublane == 0) temp_w[subwarp] = cnt;
+  const bool active = tid < decsize;
+  const bool changed = active && ((bmin[tid / 8] >> (tid % 8)) & 1);
+  const unsigned bitmap = pfpl_ballot_sync(~0u, changed);
+  const int count = __popc(bitmap);
+  if (lane == 0) temp_w[warp] = count;
   __syncthreads();
 
-  // compute prefix sum
   int sum = 0;
   if (warp == 0) {
-    if (lane < subwarps) sum = temp_w[lane];
-    for (int i = 1; i < subwarps; i *= 2) {
-      const int tmp = pfpl_shfl_up_sync(~0, sum, i);
-      if (lane >= i) sum += tmp;
+    if (lane < warps) sum = temp_w[lane];
+    for (int stride = 1; stride < warps; stride *= 2) {
+      const int prior = pfpl_shfl_up_sync(~0u, sum, stride);
+      if (lane >= stride) sum += prior;
     }
     temp_w[lane] = sum;
   }
   __syncthreads();
 
-  // output values
   if (active) {
-    const int loc = temp_w[subwarp] - cnt + __popc(bm & ((1 << sublane) - 1)) - (havenonrepval ^ 1);
-    out[tid] = (loc < 0) ? 0 : datain[loc];
+    const unsigned lower_lanes = (1u << lane) - 1;
+    const int position = temp_w[warp] - count + __popc(bitmap & lower_lanes) - !changed;
+    out[tid] = position < 0 ? 0 : datain[position];
   }
 }
 
 template <typename T>
-static __device__ inline void d_REdecode4wordsperthread(const int decsize, const T* const datain, const T* const bmin, T* const out, int* const temp_w)  // all sizes in number of words
+static __device__ inline void d_REdecode4wordsperthread_from_end(const int decsize, const T* const data_end, const T* const bmin, T* const out, int* const temp_w)
 {
   const byte* const bmin_b = (byte*)bmin;
   const int tid = threadIdx.x;
@@ -267,8 +215,11 @@ static __device__ inline void d_REdecode4wordsperthread(const int decsize, const
   }
   __syncthreads();
 
-  // output values
-  const int common = temp_w[subwarp] - cnt + __popc(bm1 & ((1 << sublane) - 1)) + __popc(bm2 & ((1 << sublane) - 1)) + __popc(bm3 & ((1 << sublane) - 1)) + __popc(bm4 & ((1 << sublane) - 1));
+  // The last inclusive prefix is the length of the packed literals.
+  const T* const datain = data_end - temp_w[subwarps - 1];
+  const unsigned lower_lanes = (1u << sublane) - 1;
+  const int common = temp_w[subwarp] - cnt + __popc(bm1 & lower_lanes) + __popc(bm2 & lower_lanes) +
+                     __popc(bm3 & lower_lanes) + __popc(bm4 & lower_lanes);
   const int loc1 = common - (havenonrepval1 ^ 1);
   const int loc2 = common + havenonrepval1 - (havenonrepval2 ^ 1);
   const int loc3 = common + havenonrepval1 + havenonrepval2 - (havenonrepval3 ^ 1);
@@ -277,29 +228,6 @@ static __device__ inline void d_REdecode4wordsperthread(const int decsize, const
   if (active2) out[tid2] = (loc2 < 0) ? 0 : datain[loc2];
   if (active3) out[tid3] = (loc3 < 0) ? 0 : datain[loc3];
   if (active4) out[tid4] = (loc4 < 0) ? 0 : datain[loc4];
-}
-
-// The three RZE bitmap levels use four or one byte symbols per thread.
-template <int MaxBytes>
-static __device__ inline bool d_REencode(const byte* in, int insize, byte* dataout,
-                                        int& datasize, byte* bmout, int* temp_w)
-{
-  static_assert(MaxBytes == 2048 || MaxBytes == 256 || MaxBytes == 32);
-  if constexpr (MaxBytes == 2048)
-    return d_REencode4wordsperthread<byte, true>(in, insize, dataout, datasize, bmout, temp_w);
-  else
-    return d_REencode1wordperthread<byte, true>(in, insize, dataout, datasize, bmout, temp_w);
-}
-
-template <int MaxBytes>
-static __device__ inline void d_REdecode(int decsize, const byte* datain, const byte* bmin,
-                                        byte* out, int* temp_w)
-{
-  static_assert(MaxBytes == 2048 || MaxBytes == 256 || MaxBytes == 32);
-  if constexpr (MaxBytes == 2048)
-    d_REdecode4wordsperthread<byte>(decsize, datain, bmin, out, temp_w);
-  else
-    d_REdecode1wordperthread<byte>(decsize, datain, bmin, out, temp_w);
 }
 
 #endif

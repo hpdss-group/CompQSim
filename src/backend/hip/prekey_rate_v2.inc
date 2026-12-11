@@ -1,10 +1,40 @@
 // Data-only rate estimates. These scratch labels and offsets never enter a
 // packet, its quality certificate, or either production key stream.
+enum class RealBudgetRoute { kReal, kStock };
+
+bool deterministic_prekey_route_enabled() {
+  static const bool active=compression::triangle_comparison_requested() &&
+      enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
+  return active;
+}
+
+bool shared_prekey_route_enabled() {
+  return deterministic_prekey_route_enabled() || enabled("COMPQSIM_PROOF_SHARED_QUANT");
+}
+
+struct RealBudgetRouteGrids {
+  unsigned windows=0, wider=0;
+  double ratio_min=std::numeric_limits<double>::infinity(), ratio_max=0.;
+
+  void add(double stock, double real) {
+    const double ratio=stock/real;
+    ++windows;
+    wider+=stock>real;
+    ratio_min=std::min(ratio_min,ratio);
+    ratio_max=std::max(ratio_max,ratio);
+  }
+};
+
 struct SharedRoutePitch {
   float real=0.f,stock=0.f;
 };
 
-SharedRoutePitch shared_route_pitch(compqsim::backend::hip::native_codec::detail::RealRouteOffer offer,unsigned blocks,
+struct RealRouteOffer {
+  double direction, norm_lo, stage_energy;
+  std::uint64_t stage_amplitudes;
+};
+
+SharedRoutePitch shared_route_pitch(RealRouteOffer offer,unsigned blocks,
                                    double norm,unsigned active,long double affine,
                                    NativeStructureCodec::Offer real_offer,bool shifted) {
   if (!active || !std::isfinite(norm) || !(norm>0.)) return {};
@@ -20,9 +50,10 @@ SharedRoutePitch shared_route_pitch(compqsim::backend::hip::native_codec::detail
   const long double slot_energy=offer.stage_amplitudes
       ? static_cast<long double>(offer.stage_energy)*slots/offer.stage_amplitudes : 0.L;
   long double mass=norm;
-  if (offer.mass_mode && offer.stage_amplitudes && offer.stage_energy>0.)
-    mass=offer.mass_mode==1 ? static_cast<long double>(offer.stage_energy)*active/(2.L*offer.stage_amplitudes)
-                           : slot_energy;
+  const auto mode=rate_mass_mode();
+  if (mode!=RateMassMode::kEnergy && offer.stage_amplitudes && offer.stage_energy>0.)
+    mass=mode==RateMassMode::kActive ? static_cast<long double>(offer.stage_energy)*active/(2.L*offer.stage_amplitudes)
+                                    : slot_energy;
   const double target=std::min(std::nextafter(1.,0.),double(offer.direction*mass/norm));
   if (!shifted) {
     // Quote the same initial deterministic pitch as the actual Generic
@@ -142,3 +173,118 @@ RealBudgetRoute choose_shared_rate_v2(const pattern::ScreenEnergy* input,
   ++stats.stock;
   return RealBudgetRoute::kStock;
 }
+
+// The structure dispatcher shares one ordered screening pass between route
+// selection and the template codec. Standalone Real owns only the small
+// energy summaries; template-enabled calls reuse the template scratch.
+struct RealPrekeyRoute {
+  using Chunk = native_codec::detail::RealRouteChunk;
+  static constexpr auto records = native_codec::detail::real_route_records;
+
+  static std::size_t capacity(std::size_t count, bool templates, bool real_enabled) {
+    return real_enabled && shared_prekey_route_enabled() &&
+        (!templates || enabled("COMPQSIM_TEMPLATE_SCREEN")) ? count : 0;
+  }
+
+  RealPrekeyRoute(std::size_t count, hipStream_t queue, bool templates, bool real_enabled)
+      : queue(queue), host_energy(capacity(count, templates, real_enabled)),
+        standalone_energy(templates ? 0 : host_energy.size()),
+        quotes(host_energy.size()*records), host_quotes(host_energy.size()*records) {}
+
+  static std::uint64_t device_bytes(std::size_t count, bool templates, bool real_enabled) {
+    return capacity(count, templates, real_enabled) *
+        (records*sizeof(Chunk)+(templates ? 0 : sizeof(pattern::ScreenEnergy)));
+  }
+
+  static std::uint64_t host_bytes(std::size_t count, bool templates, bool real_enabled) {
+    return capacity(count, templates, real_enabled) *
+        (sizeof(pattern::ScreenEnergy)+records*sizeof(Chunk));
+  }
+
+  bool can_quote() const { return !host_energy.empty(); }
+  pattern::ScreenEnergy* standalone_screen() const { return standalone_energy.data; }
+
+  struct Screen {
+    Initial input{};
+    bool maybe_viable = false;
+  };
+
+  Screen screen(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
+                unsigned* flag, pattern::ScreenEnergy* energy) {
+    if (!energy) pinned::check(hipMemsetAsync(flag,0,sizeof(unsigned),queue));
+    pattern::launch_rejection_screen(source,blocks,offer.direction,offer.norm_lo,offer.norm_hi,flag,queue,energy);
+    pinned::check(hipGetLastError());
+    unsigned viable = 0;
+    if (energy) copy(host_energy.data(),energy,blocks);
+    else copy(&viable,flag,1);
+    pinned::check(hipStreamSynchronize(queue));
+    Screen result;
+    if (energy) {
+      for (unsigned i=0; i<blocks; ++i) {
+        const auto& row=host_energy[i];
+        result.input.n+=row.norm;
+        result.input.imaginary_bits|=unsigned(row.imag!=0.);
+        result.input.active+=row.live;
+        viable|=row.viable;
+      }
+    }
+    result.maybe_viable=viable!=0;
+    return result;
+  }
+
+  RealBudgetRoute quote(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
+                        Initial input, const pattern::ScreenEnergy* energy, native_bit_rate::Chunk* scratch) {
+    const bool shifted=!deterministic_prekey_route_enabled();
+    const RealRouteOffer route_offer{offer.direction,offer.norm_lo,stage_energy,stage_amplitudes};
+    const auto pitch=shared_route_pitch(route_offer,blocks,input.n,unsigned(input.active),stock_affine_direction,
+                                        offer,shifted);
+    static_assert(records<=pinned::kChunksPerBlock);
+    const dim3 samples(blocks*records);
+    if (shifted) {
+      hipLaunchKernelGGL((shared_rate_v2_probe<true>),samples,dim3(TPB),0,queue,
+                         source,pitch,energy,scratch,quotes.data,true);
+    } else {
+      static const bool stock_rice=enabled("COMPQSIM_PFPL_RICE");
+      hipLaunchKernelGGL((shared_rate_v2_probe<false>),samples,dim3(TPB),0,queue,
+                         source,pitch,energy,scratch,quotes.data,stock_rice);
+    }
+    pinned::check(hipGetLastError());
+    copy(host_quotes.data(),quotes.data,blocks*records);
+    pinned::check(hipStreamSynchronize(queue));
+    if (pitch.real>0.f && pitch.stock>0.f) grids.add(pitch.stock,pitch.real);
+    return choose_shared_rate_v2(host_energy.data(),host_quotes.data(),blocks,stats);
+  }
+
+  void report(bool templates_screened) {
+    if (stats.windows || (templates_screened && can_quote()))
+      std::fprintf(stderr,"PFPL_REAL_ROUTE_LAUNCH screen=%u real_preview=0\n",stats.windows);
+    if (stats.windows) {
+      std::fprintf(stderr,"%s windows=%u real=%u stock=%u invalid=%u real_bytes=%llu stock_bytes=%llu\n",
+                   deterministic_prekey_route_enabled() ? "REAL_PREKEY_RATE" : "PROOF_SHARED_QUANT_RATE",
+                   stats.windows,stats.real,stats.stock,stats.invalid,
+                   static_cast<unsigned long long>(stats.real_bytes),static_cast<unsigned long long>(stats.stock_bytes));
+      stats={};
+    }
+    if (grids.windows)
+      std::fprintf(stderr,"PFPL_REAL_ROUTE_GRIDS windows=%u wider_stock=%u quote_ratio_min=%.9g quote_ratio_max=%.9g\n",
+                   grids.windows,grids.wider,grids.ratio_min,grids.ratio_max);
+    grids={};
+  }
+
+  double stage_energy=0.;
+  std::uint64_t stage_amplitudes=0;
+  long double stock_affine_direction=0.L;
+
+ private:
+  template<class T> void copy(T* host, const T* device, std::size_t count) const {
+    pinned::check(hipMemcpyAsync(host,device,count*sizeof(T),hipMemcpyDeviceToHost,queue));
+  }
+
+  hipStream_t queue;
+  std::vector<pattern::ScreenEnergy> host_energy;
+  pinned::Device<pattern::ScreenEnergy> standalone_energy;
+  pinned::Device<Chunk> quotes;
+  std::vector<Chunk> host_quotes;
+  RealBudgetRouteGrids grids;
+  SharedRateV2Stats stats;
+};

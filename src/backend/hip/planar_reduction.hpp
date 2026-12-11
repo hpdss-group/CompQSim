@@ -4,6 +4,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 
 #include <hip/hip_runtime.h>
@@ -18,23 +19,25 @@ inline double elapsed_ms(Clock::time_point start) {
 }
 
 
-// The first five values and value[7] are sums; values[5:7] are maxima.
-// Flags are counts. Shared memory and host readback use this fixed POD only.
+// The first five values and value[7] can carry sums. Packet checks use
+// value[6] for the observed grid half-step and read it back without combining it.
+// Shared memory and host readback use this fixed POD.
 struct Reduction {
   double value[8];
   unsigned long long flags[4];
 };
 static_assert(sizeof(Reduction) == 96);
 
-// Preserve moments while the second, numerically stable residual pass reuses
-// partials. Both reductions and the exact projection used on device return in
-// one readback. This adds only 112 bytes to the existing reduction workspace.
+// Preserve moments and the projection while the lossy residual pass reuses
+// partials. Exact blocks only need the initialized prefix.
 struct QualityReduction {
   Reduction sums;
-  Reduction tail;
   double projection[2];
+  Reduction tail;
 };
 static_assert(sizeof(QualityReduction) == 208);
+constexpr std::size_t kExactQualityBytes = offsetof(QualityReduction, tail);
+static_assert(kExactQualityBytes == sizeof(Reduction) + 2 * sizeof(double));
 constexpr std::uint64_t reduction_bytes(unsigned blocks) {
   return std::uint64_t(blocks) * sizeof(Reduction) +
       sizeof(QualityReduction);
@@ -42,8 +45,6 @@ constexpr std::uint64_t reduction_bytes(unsigned blocks) {
 
 __device__ void combine(Reduction& a, const Reduction& b) {
   for (unsigned j = 0; j < 5; ++j) a.value[j] += b.value[j];
-  a.value[5] = fmax(a.value[5], b.value[5]);
-  a.value[6] = fmax(a.value[6], b.value[6]);
   a.value[7] += b.value[7];
   for (unsigned j = 0; j < 4; ++j) a.flags[j] += b.flags[j];
   return;

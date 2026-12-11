@@ -76,7 +76,7 @@ __device__ __forceinline__ void pack_chunk_body(const float* x,const std::uint32
   }
   const bool has_nonzero = __syncthreads_or(nonzero != 0);
   int bytes = CS;
-  d_BIT_4(bytes, in, out, temp);
+  d_BIT_4(bytes, in, out);
   __syncthreads();
   const bool packed = d_RZE_1(bytes, out, in, temp) && bytes < CS;
   __syncthreads();

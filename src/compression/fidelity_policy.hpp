@@ -14,6 +14,14 @@ inline bool triangle_comparison_requested() {
   return mode && mode[0]=='1' && mode[1]=='\0';
 }
 
+inline bool shadow_debit_enabled() {
+  static const bool enabled = [] {
+    const auto* flag = std::getenv("COMPQSIM_SHADOW_DEBIT");
+    return flag && flag[0] == '1' && flag[1] == '\0';
+  }();
+  return enabled;
+}
+
 // The RSS recurrence uses the cross-stage error-direction model.
 inline double accumulated_angle(FidelityStrategy strategy, double used, double increment) {
   return strategy == FidelityStrategy::kRss ? std::hypot(used, increment) : used + increment;

@@ -3,22 +3,10 @@
 #include <algorithm>
 #include <stdexcept>
 
-#include "backend/execution_context.hpp"
-#include "memory/memory_manager.hpp"
+#include "backend/reload_block.hpp"
 #include "state/orbit_alias_owner.hpp"
 
 namespace compqsim {
-
-void submit_block_reload(ExecutionContext& context, std::uint64_t slot,
-                         const compression::CompressedBlock& block) {
-  if (block.payload.tier == MemoryTier::kDevice) {
-    context.upload_block_device(slot, block.meta,
-        memory::MemoryManager::instance().device_read(block.payload), block.meta.payload_len);
-  } else {
-    context.upload_block(slot, block.meta, memory::block_payload_read(block), block.meta.payload_len);
-  }
-  context.decode_block(slot, block.meta);
-}
 
 std::vector<BlockId> submit_group_reload(
     ExecutionContext& context,

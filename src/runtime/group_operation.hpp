@@ -48,6 +48,7 @@ class GroupOperation {
   // 推进:门提交(一次)→ 逐槽 编码推进/分配/persist 提交 → 轮询在途
   // persist → 全部落定并 fence 后返回 true(输出可发布)。不阻塞地
   // 返回 false 表示尚有未完成工作。
+  // successor 如有，须使用同一执行上下文的另一工作区，且已绑定输入。
   bool advance(GroupOperation* successor = nullptr);
   // A prepared successor may enqueue gates without consuming codec state.
   void start_gates();

@@ -48,9 +48,18 @@ compression::CompressedBlock encode_native_block(const Options& options,
   device.allocate(layout.block_bytes());
   hip::checked(hipMemcpy(device.data, source.data(), layout.block_bytes(), hipMemcpyHostToDevice),
                "upload native fixture");
-  hip::PlanarCodec encoder(layout.block_amplitudes(), nullptr, WorkspaceLayout::kAoS);
-  const auto encoded = encoder.encode({static_cast<const float2*>(device.data), nullptr, nullptr},
-                                      1.0 / 1024);
+  hip::PlanarCodec encoder(layout.block_amplitudes(), nullptr, WorkspaceLayout::kAoS,
+                           compression::kCodecNative, 2);
+  const hip::ConstComplexView input{static_cast<const float2*>(device.data), nullptr, nullptr};
+  hip::PlanarWindowBudget budget;
+  budget.direction = 0.001;
+  budget.norm_lo = 0.9;
+  budget.norm_hi = 1.1;
+  budget.affine_direction = 0.001L;
+  budget.affine_slope = 0.002L;
+  budget.stage_gain_cap = 0.001L;
+  encoder.prepare_budget_encode_batch({input}, budget, nullptr, nullptr);
+  const auto encoded = encoder.encode_prepared(0);
   if (encoded.meta.codec != compression::kCodecNative)
     throw std::runtime_error("query-budget native fixture was encoded as " + encoded.meta.codec);
   compression::CompressedBlock block;

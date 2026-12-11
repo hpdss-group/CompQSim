@@ -1,9 +1,8 @@
 // FP32 complex working views <-> component packets or an interleaved stream.
-// encode/decode complete on return, including the measured round trip.
+// Preparation and decode complete on return, including packet validation.
 // Explicit packing helpers only enqueue work on the supplied stream.
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -12,36 +11,11 @@
 #include <vector>
 
 #include <hip/hip_runtime.h>
-#include <compqsim/result.hpp>
 
-#include "backend/hip/complex_view.hpp"
-#include "compression/block_format.hpp"
-#include "compression/error_control.hpp"
+#include "backend/hip/native_codec_types.hpp"
 #include "compression/unified_window_budget.hpp"
 
 namespace compqsim::backend::hip {
-
-struct PlanarEncodeStats {
-  unsigned native_compress_calls = 0;
-  bool prepared_scan = false;
-  bool prepared_quality = false;
-  unsigned native_planes = 0;
-  unsigned native_streams = 0;  // Retained interleaved streams; not component planes.
-  bool raw_fallback = false;
-  bool abs_rejected = false;
-  double compress_ms = 0.0;
-  double validation_ms = 0.0;
-  double prepare_ms = 0.0;
-};
-
-struct PlanarEncodeResult {
-  compression::BlockMeta meta;
-  // Borrowed until the next encode/decode or destruction. Raw fallback points
-  // at AoS input or codec-owned packed SoA scratch; zero is null.
-  const void* device_payload = nullptr;
-  compression::BlockQuality quality;
-  PlanarEncodeStats stats;
-};
 
 struct PlanarWindowBudget {
   double direction = 0., norm_lo = 1., norm_hi = 1.;
@@ -53,12 +27,6 @@ struct PlanarWindowBudget {
 // Queue a bounded AoS readback packing to caller-owned scratch on stream.
 void pack_interleaved(ConstComplexView input, WorkspaceLayout layout, std::size_t count,
                       float2* output, hipStream_t stream);
-
-struct NativeDecodeItem {
-  const compression::BlockMeta* meta;
-  const void* device_payload;
-  ComplexView output;
-};
 
 class PlanarCodec {
  public:
@@ -75,8 +43,7 @@ class PlanarCodec {
                                           const std::string& codec = compression::kCodecNative, std::size_t batch_width = 0);
   std::uint64_t workspace_bytes() const noexcept;
   std::uint64_t host_workspace_bytes() const noexcept;
-  // Immutable input; unsafe quantization, ABS rejection or packet growth uses exact Raw.
-  PlanarEncodeResult encode(ConstComplexView input, double bound);
+  // Exact bypass for callers that already selected Raw.
   PlanarEncodeResult encode_raw(ConstComplexView input);
   static constexpr std::size_t kScanBatchBlocks = 16;
   static constexpr std::size_t kNativeBatchBlocks = 32;

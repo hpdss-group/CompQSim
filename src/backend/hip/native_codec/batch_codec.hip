@@ -259,7 +259,7 @@ struct BatchCodecF32::Impl {
   }
 
   void require_preview(const float* input, const void* packets, const float* preview) const {
-    if (preview && (bytes != 2 * 65536 * int(sizeof(float)) ||
+    if (preview && (bytes != int(detail::batch_preview_values * sizeof(float)) ||
                     preview == input || static_cast<const void*>(preview) == packets ||
                     (reinterpret_cast<std::uintptr_t>(preview) & 7)))
       throw std::invalid_argument("Encode preview requires full aligned disjoint native slots");

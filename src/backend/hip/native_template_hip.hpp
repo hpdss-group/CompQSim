@@ -167,7 +167,9 @@ static __global__ void pack(const Selection* selections, unsigned count, unsigne
   if (stored != row.size) atomicAdd(faults, 1u);
 }
 
+template<unsigned kReloadTiles>
 static __global__ void reload(const ReloadItem* items, unsigned* faults) {
+  static_assert(kBlockComplex % kReloadTiles == 0);
   const auto& item = items[blockIdx.x];
   __shared__ wire::PacketView packet;
   __shared__ unsigned ok;
@@ -177,7 +179,9 @@ static __global__ void reload(const ReloadItem* items, unsigned* faults) {
   __shared__ wire::SparseEntry sparse[kMaxSparse];
   if (!threadIdx.x) {
     ok = wire::parse_packet(item.packet, item.size, kBlockComplex, packet);
-    if (!ok) atomicAdd(faults, 1u);
+    if (!ok) {
+      if (blockIdx.y == 0) atomicAdd(faults, 1u);
+    }
     else if (packet.kind == wire::Kind::Constant) constant = wire::read_constant(packet);
     else if (packet.kind == wire::Kind::Phase) {
       recipe.count = packet.count;
@@ -188,15 +192,24 @@ static __global__ void reload(const ReloadItem* items, unsigned* faults) {
   }
   __syncthreads();
   if (!ok) return;
+  constexpr unsigned span = kBlockComplex / kReloadTiles;
+  const unsigned begin = blockIdx.y * span;
+  if (packet.kind == wire::Kind::Sparse) {
+    for (unsigned i = begin + threadIdx.x; i < begin + span; i += blockDim.x)
+      item.output[i] = make_float2(0.f, 0.f);
+    __syncthreads();
+    if (threadIdx.x < packet.count) {
+      const auto entry = sparse[threadIdx.x];
+      if (entry.index >= begin && entry.index < begin + span)
+        item.output[entry.index] = make_float2(entry.value.real, entry.value.imag);
+    }
+    return;
+  }
   if (packet.kind == wire::Kind::Phase) generate_tables(recipe, tables);
-  for (unsigned i = threadIdx.x; i < kBlockComplex; i += blockDim.x) {
+  for (unsigned i = begin + threadIdx.x; i < begin + span; i += blockDim.x) {
     float2 q = make_float2(0.f, 0.f);
     if (packet.kind == wire::Kind::Phase) q = evaluate(recipe, tables, i);
-    else if (packet.kind == wire::Kind::Constant) q = make_float2(constant.real, constant.imag);
-    else {
-      for (unsigned j = 0; j < packet.count; ++j)
-        if (sparse[j].index == i) q = make_float2(sparse[j].value.real, sparse[j].value.imag);
-    }
+    else q = make_float2(constant.real, constant.imag);
     item.output[i] = q;
   }
 }

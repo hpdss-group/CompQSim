@@ -17,11 +17,6 @@ struct RateInputWindow {
 // sampler and screen share these records on the same device stream.
 struct RealRouteInput { double norm, imag; unsigned live, viable; };
 struct RealRouteChunk { unsigned bytes, valid; };
-struct RealRouteOffer {
-  double direction, norm_lo, stage_energy;
-  std::uint64_t stage_amplitudes;
-  unsigned mass_mode;
-};
 inline constexpr unsigned real_route_samples = 2;
 inline constexpr unsigned real_route_records = 3 * real_route_samples;
 

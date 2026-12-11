@@ -51,35 +51,58 @@ struct DitherInvocationCount {
   ~DitherInvocationCount(){if(batches) std::fprintf(stderr,"COMPQSIM_DITHER_PACK batches=%llu packets=%llu key_source=getrandom\n",batches,packets);}
 };
 static thread_local DitherInvocationCount dither_calls;
-__global__ void initialize_dither_headers(const float* input, std::size_t input_stride,
-     unsigned char* packets, std::size_t stride, unsigned bytes, unsigned a, unsigned b) {
-  const unsigned p=blockIdx.x, count=bytes/sizeof(float);
-  const auto* in=reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(input)+p*input_stride);
-  bool zero_even=false, zero_odd=false, active_even=false, active_odd=false;
-  for (unsigned pair=2*threadIdx.x; pair+1<count; pair+=2*blockDim.x) {
-    const bool even=(in[pair]==0.f), odd=(in[pair+1]==0.f);
-    zero_even|=even;
-    zero_odd|=odd;
-    active_even|=!even;
-    active_odd|=!odd;
-  }
-  const bool any_zero_even=__syncthreads_or(zero_even);
-  const bool any_zero_odd=__syncthreads_or(zero_odd);
-  const bool any_active_even=__syncthreads_or(active_even);
-  const bool any_active_odd=__syncthreads_or(active_odd);
-  const unsigned zero_mode=!any_zero_even && !any_active_odd ? dgrid_odd_zero :
-      !any_zero_odd && !any_active_even ? dgrid_even_zero :
-      any_zero_even || any_zero_odd ? dgrid_mixed : 0u;
-  if (!threadIdx.x) {
-    auto* dst=reinterpret_cast<unsigned*>(packets+p*stride);
-    dst[0]=dgrid_on | zero_mode | bytes;
-    dst[1]=a;
-    dst[3]=dgrid_mod(static_cast<unsigned long long>(a)*(p*count)+b);
-  }
-}
+
 namespace {
 
-static_assert(CS == batch_chunk_bytes);
+constexpr unsigned kDitherScanTiles = 16;
+constexpr unsigned kDitherScanThreads = 256;
+constexpr unsigned kDitherHeaderThreads = 64;
+constexpr unsigned kDitherPacketBytes = batch_preview_values * sizeof(float);
+static_assert(batch_preview_values % (2 * kDitherScanTiles) == 0);
+static_assert(kDitherPacketBytes % CS == 0 && kDitherPacketBytes >= kDitherScanTiles * sizeof(unsigned));
+static_assert(batch_max_packets <= kDitherHeaderThreads);
+
+__global__ void scan_dither_tiles(const float* input, std::size_t input_stride,
+                                   unsigned char* scratch) {
+  constexpr unsigned pairs_per_tile = batch_preview_values / (2 * kDitherScanTiles);
+  const unsigned packet = blockIdx.x, tile = blockIdx.y;
+  const unsigned first = pairs_per_tile * tile;
+  const auto* slot = reinterpret_cast<const unsigned char*>(input) + packet * input_stride;
+  const auto* aligned = static_cast<const float*>(__builtin_assume_aligned(slot, alignof(float2)));
+  unsigned flags = 0;
+  for (unsigned pair = first + threadIdx.x; pair < first + pairs_per_tile; pair += blockDim.x) {
+    float2 value;
+    __builtin_memcpy(&value, aligned + 2 * pair, sizeof(value));
+    flags |= (value.x == 0.f ? 1u : 4u) | (value.y == 0.f ? 2u : 8u);
+  }
+  __shared__ unsigned waves[kDitherScanThreads / 32];
+  for (unsigned distance = warpSize / 2; distance; distance >>= 1)
+    flags |= __shfl_xor(flags, distance);
+  if (threadIdx.x % warpSize == 0) waves[threadIdx.x / warpSize] = flags;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    for (unsigned wave = 1; wave < blockDim.x / warpSize; ++wave) flags |= waves[wave];
+    reinterpret_cast<unsigned*>(scratch + packet * input_stride)[tile] = flags;
+  }
+}
+
+__global__ void finish_dither_headers(const unsigned char* scratch, std::size_t input_stride,
+    unsigned char* packets, std::size_t stride, unsigned count, unsigned a, unsigned b) {
+  const unsigned packet = threadIdx.x;
+  if (packet >= count) return;
+  const auto* partial = reinterpret_cast<const unsigned*>(scratch + packet * input_stride);
+  unsigned flags = partial[0];
+  for (unsigned tile = 1; tile < kDitherScanTiles; ++tile) flags |= partial[tile];
+  const bool any_zero_even = flags & 1u, any_zero_odd = flags & 2u;
+  const bool any_active_even = flags & 4u, any_active_odd = flags & 8u;
+  const unsigned zero_mode = !any_zero_even && !any_active_odd ? dgrid_odd_zero :
+      !any_zero_odd && !any_active_even ? dgrid_even_zero :
+      any_zero_even || any_zero_odd ? dgrid_mixed : 0u;
+  auto* dst = reinterpret_cast<unsigned*>(packets + packet * stride);
+  dst[0] = dgrid_on | zero_mode | kDitherPacketBytes;
+  dst[1] = a;
+  dst[3] = dgrid_mod(static_cast<unsigned long long>(a) * (packet * batch_preview_values) + b);
+}
 
 struct RicePair {
   unsigned re, im;
@@ -427,20 +450,28 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   const int raw_size = min(CS, bytes - base);
   const auto* source = reinterpret_cast<const byte*>(input) + packet * input_stride + base;
   const auto* source_words = reinterpret_cast<const unsigned long long*>(source);
-  auto* words = reinterpret_cast<unsigned long long*>(out);
-  for (int i = threadIdx.x; i < raw_size / 8; i += TPB) words[i] = source_words[i];
-  const int tail = raw_size & 7;
-  if (int(threadIdx.x) < tail)
-    out[raw_size - tail + threadIdx.x] = source[raw_size - tail + threadIdx.x];
-  __syncthreads();
-
   int stored = raw_size;
   byte* swap = in; in = out; out = swap;
-  const auto dg=shifted?dgrid_read(packets+packet*packet_stride):DGrid{};
-  if(dg.on){
-    for(unsigned j=threadIdx.x; j<raw_size/sizeof(float); j+=blockDim.x)
-      reinterpret_cast<unsigned*>(out)[j]=dgrid_word(reinterpret_cast<const float*>(in)[j],2*bound,dg,base/sizeof(float)+j);
-  }else d_QABS_4(stored, in, out, bound, INFINITY);
+  const auto dg = Preview && shifted ? dgrid_read(packets + packet * packet_stride) : DGrid{};
+  const int tail = raw_size & 7;
+  if (dg.on) {
+    auto* labels = reinterpret_cast<unsigned*>(out);
+    const auto quantize = [&](unsigned j, float x) {
+      labels[j] = dgrid_word(x, 2 * bound, dg, base / sizeof(float) + j);
+    };
+    for (int i = threadIdx.x; i < raw_size / 8; i += TPB) {
+      const auto pair = source_words[i];
+      quantize(2u * i, __uint_as_float(unsigned(pair)));
+      quantize(2u * i + 1u, __uint_as_float(unsigned(pair >> 32)));
+    }
+  } else {
+    auto* words = reinterpret_cast<unsigned long long*>(in);
+    for (int i = threadIdx.x; i < raw_size / 8; i += TPB) words[i] = source_words[i];
+    if (int(threadIdx.x) < tail)
+      in[raw_size - tail + threadIdx.x] = source[raw_size - tail + threadIdx.x];
+    __syncthreads();
+    d_QABS_4(stored, in, out, bound, INFINITY);
+  }
   __syncthreads();
 
   float* preview_chunk = nullptr;
@@ -478,7 +509,7 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   bool compressed = false;
   if (!force_raw) {
     swap = in; in = out; out = swap;
-    d_BIT_4(stored, in, out, temp);
+    d_BIT_4(stored, in, out);
     __syncthreads();
     swap = in; in = out; out = swap;
     compressed = d_RZE_1(stored, in, out, temp) && stored < raw_size;
@@ -524,8 +555,14 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
     std::uint32_t keys[2];
     draw_dither_keys(keys);
     const unsigned a = keys[0], b = keys[1];
-    initialize_dither_headers<<<count,256,0,stream>>>(input,input_stride,packets,packet_stride,bytes,a,b);
-    checked(hipGetLastError()); ++dither_calls.batches; dither_calls.packets+=count;
+    // Preview slots hold complete chunks. Their scratch prefixes are idle until encode_chunks.
+    scan_dither_tiles<<<dim3(count, kDitherScanTiles), kDitherScanThreads, 0, stream>>>(input, input_stride, scratch);
+    checked(hipGetLastError());
+    finish_dither_headers<<<1, kDitherHeaderThreads, 0, stream>>>(scratch, input_stride, packets, packet_stride,
+                                                                  count, a, b);
+    checked(hipGetLastError());
+    ++dither_calls.batches;
+    dither_calls.packets += count;
   }
   if (stock_chunks && predictor_models && bytes == int(batch_max_values * sizeof(float))) {
     rice_nominate<<<count, 256, 0, stream>>>(input, input_stride, bound, predictor_models, {},shifted?packets:nullptr,packet_stride);

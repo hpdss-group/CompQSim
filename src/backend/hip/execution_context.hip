@@ -33,9 +33,11 @@
 #include "backend/execution_context.hpp"
 #include "backend/hip/executor.hpp"
 #include "backend/hip/complex_view.hpp"
+#include "backend/reload_block.hpp"
 #include "backend/workspace_layout.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
+#include "compression/fidelity_policy.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
@@ -59,6 +61,8 @@ extern "C" void compqsim_final_proof_use_stock();
 
 namespace compqsim {
 namespace {
+
+using compression::shadow_debit_enabled;
 
 class HipExecutionContext : public ExecutionContext {
  public:
@@ -398,23 +402,15 @@ class HipExecutionContext : public ExecutionContext {
       bucket_dispatches += (sizes[kind] + capacity(kind) - 1) / capacity(kind);
     if (bucket_dispatches >= contiguous_dispatches) return 0;
 
-    auto& manager = memory::MemoryManager::instance();
-    const auto reload_scalar = [&](const compression::CompressedBlock& block, std::uint64_t rank) {
-      const auto length = block.meta.payload_len;
-      if (block.payload.tier == MemoryTier::kDevice)
-        upload_block_device(rank, block.meta, manager.device_read(block.payload), length);
-      else
-        upload_block(rank, block.meta, memory::block_payload_read(block), length);
-      decode_block(rank, block.meta);
-    };
     for (auto kind : {pfpl, real, pattern}) {
       for (std::size_t off = 0; off < sizes[kind]; off += capacity(kind)) {
         const auto size = std::min(capacity(kind), sizes[kind] - off);
-        if (size == 1) reload_scalar(*buckets[kind][off], ranks[kind][off]);
+        if (size == 1) submit_block_reload(*this, ranks[kind][off], *buckets[kind][off]);
         else reload_native_blocks(0, buckets[kind].data() + off, size, ranks[kind].data() + off);
       }
     }
-    for (std::size_t i = 0; i < sizes[scalar]; ++i) reload_scalar(*buckets[scalar][i], ranks[scalar][i]);
+    for (std::size_t i = 0; i < sizes[scalar]; ++i)
+      submit_block_reload(*this, ranks[scalar][i], *buckets[scalar][i]);
     ++bucket_reload_groups_;
     bucket_reload_saved_dispatches_ += contiguous_dispatches - bucket_dispatches;
     return count;
@@ -670,7 +666,7 @@ class HipExecutionContext : public ExecutionContext {
     stats_.native_compress_calls += encoded.stats.native_compress_calls;
     stats_.native_batched_scan_blocks += encoded.stats.prepared_scan;
     stats_.native_batched_quality_blocks += encoded.stats.prepared_quality;
-    stats_.native_planes += encoded.stats.native_planes + encoded.stats.native_streams;
+    stats_.native_planes += encoded.stats.native_streams;
     stats_.abs_rejections += encoded.stats.abs_rejected ? 1 : 0;
     stats_.codec_compress_ms += encoded.stats.compress_ms;
     stats_.codec_validation_ms += encoded.stats.validation_ms;
@@ -695,11 +691,6 @@ class HipExecutionContext : public ExecutionContext {
             limits.direction, limits.slope, budget_ledger_.gain_cap()};
   }
 
-
-  static bool shadow_debit_enabled() {
-    static const auto* flag=std::getenv("COMPQSIM_SHADOW_DEBIT");
-    return flag && std::strcmp(flag,"1")==0;
-  }
 
   void shadow_report_final(const backend::hip::PlanarEncodeResult& encoded,
                            bool prepared,std::size_t slot) const {

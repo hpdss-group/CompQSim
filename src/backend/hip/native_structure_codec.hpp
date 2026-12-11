@@ -1,6 +1,14 @@
 #pragma once
 
-#include "backend/hip/planar_codec.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include <hip/hip_runtime.h>
+
+#include "backend/hip/native_codec_types.hpp"
+#include "core/layout.hpp"
 
 namespace compqsim::backend::hip {
 

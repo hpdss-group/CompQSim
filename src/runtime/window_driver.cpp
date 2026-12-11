@@ -473,9 +473,6 @@ struct StagePacketTotals {
 
   void add(const compression::BlockMeta& meta) {
     bytes += communication::envelope_header_size(meta) + meta.payload_len;
-    if (const auto* planes = std::get_if<compression::PlanarParams>(&meta.params))
-      for (const auto& plane : planes->planes)
-        max_bound = std::max(max_bound, plane.error_bound);
     if (const auto* stream = std::get_if<compression::InterleavedParams>(&meta.params))
       max_bound = std::max(max_bound, stream->error_bound);
   }
@@ -956,7 +953,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           attempt_order ? attempt_order->local_xor() : 0);
     }
 #if COMPQSIM_HAS_HIP
-    const bool final_proof=controlled && R==1 && me==0 && std::getenv("COMPQSIM_SHADOW_DEBIT");
+    const bool final_proof=controlled && R==1 && me==0 && compression::shadow_debit_enabled();
     if (final_proof) compqsim_final_proof_begin(si,0u);
 #else
     constexpr bool final_proof = false;
@@ -1021,7 +1018,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const std::string quality_key = "trial-quality:" + std::to_string(candidate->storage_set());
       manager.note_external_host_usage(quality_key, quality_blocks.capacity() * sizeof(compression::BlockQuality));
       const auto raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks());
-      if (me==0 && std::getenv("COMPQSIM_SHADOW_DEBIT"))
+      if (me==0 && compression::shadow_debit_enabled())
         std::fprintf(stderr,"SHADOW_STAGE_N stage=%zu attempt=%u input_energy=%.17g\n",
                      si,0u,raw_quality.moments.n);
       std::vector<compression::BlockQuality>().swap(quality_blocks);

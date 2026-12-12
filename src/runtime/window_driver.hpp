@@ -17,6 +17,8 @@
 //     simulate 装配层转 MPI_Abort。
 #pragma once
 
+#include <complex>
+
 #include "backend/execution_context.hpp"
 #include "backend/pauli_orbit_plan.hpp"
 #include "communication/exchange.hpp"
@@ -38,6 +40,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                          const Options& options, ExecutionContext& context,
                          communication::BlockExchange& exchange,
                          const WindowScheduler& scheduler,
-                         const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr);
+                         const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr,
+                         std::complex<double>* common_phase = nullptr);
 
 }  // namespace compqsim

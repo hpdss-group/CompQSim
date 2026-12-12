@@ -14,6 +14,7 @@
 // 协议错误)→ 本 rank 诊断 + MPI_Abort(42),不做集体协调恢复。
 #include "compqsim/simulator.hpp"
 
+#include <complex>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
@@ -258,9 +259,10 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         execution_plan.layout.num_qubits <= 28) {
       orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
     }
+    std::complex<double> common_phase{1., 0.};
     StageDistribution final_distribution = execute_distributed(
         execution_plan, state, effective, *context, exchange, scheduler,
-        orbit_masks.empty() ? nullptr : &orbit_masks);
+        orbit_masks.empty() ? nullptr : &orbit_masks, &common_phase);
 
     // 统计:仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
     // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间
@@ -299,8 +301,11 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     }
 
     // 结果身份已在前置守卫后分配(run_id,见上);存储集合随 state 创建。
+    const double output_phase = common_phase == std::complex<double>(1., 0.)
+                                    ? circuit.global_phase
+                                    : std::arg(std::polar(1., circuit.global_phase) * common_phase);
     return make_simulation_result(std::move(state), std::move(final_distribution),
-                                  circuit.global_phase, merged, effective, run_id);
+                                  output_phase, merged, effective, run_id);
   } catch (const UniformConfigError&) {
     throw;  // 已协调、全体一致的配置失败:普通异常路径(CLI rc=2 不变)
   } catch (const std::exception& e) {

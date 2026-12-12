@@ -846,7 +846,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       const Options& options, ExecutionContext& context,
                                       communication::BlockExchange& exchange,
                                       const WindowScheduler& scheduler,
-                                      const std::vector<pauli_orbit::Mask>* orbit_masks) {
+                                      const std::vector<pauli_orbit::Mask>* orbit_masks,
+                                      std::complex<double>* common_phase) {
   validate_plan_for_execute(plan, state.layout(), options);
 
   [[maybe_unused]] const auto t0 = profile_now();
@@ -892,7 +893,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const float input_reconstruction_gain = state.reconstruction_gain();
     const Stage& stage = plan.stages[si];
-    const PreparedGateGroup prep(stage, b);
+    const PreparedGateGroup prep(stage, b, common_phase);
     BlockGroupIterator it(plan.layout, stage.inner);
     const auto orbit_mask = orbit_masks ? orbit_masks->at(si) : pauli_orbit::Mask{};
     std::optional<pauli_orbit::GroupSchedule> group_order;

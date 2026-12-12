@@ -98,6 +98,28 @@ TEST_CASE("public simulate applies global phase exactly once", "[simulate][publi
   CHECK(std::abs(result.probability(0) - 0.5) <= compqsim::test::kFp32Short.atol);
 }
 
+TEST_CASE("local RZ preserves absolute phase across multiple outer groups", "[simulate][public]") {
+  // q4 is local. H on q5 and q6 forces more than one stage at this group size.
+  // RZ(2*pi) contributes -1 even though P(2*pi) is the identity.
+  auto circuit = CircuitBuilder(7).h(4).h(6).rz(0.8, 4).h(5).rz(2 * std::acos(-1.), 4)
+                     .rz(-0.6, 6).u3(0., 0.5, -0.2, 4).rx(0., 4).p(0., 6).h(5).build();
+  circuit.global_phase = 0.17;
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 5;
+  options.group_qubits = 6;
+  auto result = compqsim::simulate(circuit, options);
+
+  const std::vector<std::uint64_t> indices{0, 16, 64, 80};
+  std::vector<C> expected;
+  for (const auto i : indices) {
+    const double angle = 0.17 + ((i & 16) ? 0.4 + 0.3 : -0.4) + ((i & 64) ? -0.3 : 0.3);
+    expected.push_back(-std::polar(0.5, angle));
+    CHECK(std::abs(result.amplitude(i) - expected.back()) <= compqsim::test::kFp32Short.atol);
+  }
+  compqsim::test::require_fp32_amplitudes_close(result.amplitudes(indices), expected);
+}
+
 TEST_CASE("public simulate z expectation on a product state", "[simulate][public]") {
   const Circuit circuit = CircuitBuilder(3).x(0).x(2).build();
   Options options;

@@ -16,7 +16,10 @@ struct Stage;
 // prepared gate batches and workspace scales to the caller's sequence.
 class PreparedGateGroup {
  public:
-  PreparedGateGroup(const Stage& stage, std::uint32_t block_qubits);
+  // A caller that can restore a phase at readout may supply its running factor.
+  // Without it, preparation preserves the full complex operator in the workspace.
+  PreparedGateGroup(const Stage& stage, std::uint32_t block_qubits,
+                    std::complex<double>* common_phase = nullptr);
 
   // groups must describe the layout of the stage passed to the constructor.
   template<class ApplyGates, class Scale>

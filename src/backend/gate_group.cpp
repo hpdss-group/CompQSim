@@ -1,5 +1,6 @@
 #include "backend/gate_group.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 #include "planner/execution_plan.hpp"
@@ -34,37 +35,34 @@ void simplify_gate(GateOp& gate, std::complex<double>* phase) {
 PreparedGateGroup::PreparedGateGroup(const Stage& stage, std::uint32_t block_qubits,
                                      std::complex<double>* common_phase)
     : ws_qubits_(block_qubits + static_cast<std::uint32_t>(stage.inner.size())) {
-  std::vector<GateOp> local_ops;
-  std::size_t next_gate = 0;
+  const GatePreparer prepare(ws_qubits_);
   std::complex<double> stage_phase{1., 0.};
-  operations_.reserve(stage.ops.size());
+  const auto local = [](const StageOp& op) {
+    return op.select_bits[0] == kNoSelectBit && op.select_bits[1] == kNoSelectBit;
+  };
+  const bool direct = std::all_of(stage.ops.begin(), stage.ops.end(), local);
+  gates_.reserve(stage.ops.size());
+  if (!direct) operations_.reserve(stage.ops.size());
   for (const auto& op : stage.ops) {
-    auto& prepared = operations_.emplace_back();
-    for (unsigned bit = 0; bit < 2; ++bit) {
-      if (op.select_bits[bit] != kNoSelectBit) prepared.select_bits[bit] = op.select_bits[bit];
-    }
-    // Conditional effects must keep their relative phase between groups.
-    const bool unconditional = op.select_bits[0] == kNoSelectBit && op.select_bits[1] == kNoSelectBit;
-    bool active = false;
-    for (unsigned slot = 0; slot < 4; ++slot) {
+    const bool unconditional = local(op);
+    const auto start = gates_.size();
+    Operation prepared{{op.select_bits[0], op.select_bits[1]}};
+    for (unsigned slot = 0; slot < (unconditional ? 1u : 4u); ++slot) {
       const auto& effect = op.effects[slot];
+      const auto index = gates_.size();
       if (effect.kind == OpEffect::Kind::Gate) {
-        auto& gate = local_ops.emplace_back(effect.gate);
-        simplify_gate(gate, common_phase && unconditional && slot == 0 ? &stage_phase : nullptr);
-        if (gate.type != GateType::I) {
-          active = true;
-          prepared.effects[slot] = {Effect::Kind::Gate, next_gate++};
-        }
+        auto gate = effect.gate;
+        // Conditional effects must keep their relative phase between groups.
+        simplify_gate(gate, common_phase && unconditional ? &stage_phase : nullptr);
+        prepare.append(gates_, gate);
       } else if (effect.kind == OpEffect::Kind::Scale &&
                  effect.scale != std::complex<double>(1., 0.)) {
-        active = true;
-        prepared.effects[slot] = {Effect::Kind::Scale, scales_.size()};
-        scales_.push_back(effect.scale);
+        gates_.push_back(prepare_scale(effect.scale.real(), effect.scale.imag()));
       }
+      if (index != gates_.size()) prepared.indices[slot] = index;
     }
-    if (!active) operations_.pop_back();
+    if (!direct && start != gates_.size()) operations_.push_back(prepared);
   }
-  gates_ = prepare_gates(local_ops, ws_qubits_);
   if (common_phase) *common_phase *= stage_phase;
 }
 

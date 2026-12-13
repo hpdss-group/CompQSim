@@ -1,6 +1,8 @@
 // FP32 gate dispatch for AoS and split real/imaginary workspaces.
 // Each prepared gate runs in order on the caller's stream.
 #include "backend/hip/executor.hpp"
+#include "backend/hip/cross_program.hpp"
+#include "backend/hip/reflected_program.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -84,6 +86,14 @@ struct RXOp {
 // RY：a' = c·a − s·b，b' = s·a + c·b（无虚数因子）。
 struct RYOp {
   float c, s;
+  __device__ __forceinline__ void apply_rn(float2& low, float2& high) const {
+    const auto a = make_float2(__fmaf_rn(c, low.x, -__fmul_rn(s, high.x)),
+                               __fmaf_rn(c, low.y, -__fmul_rn(s, high.y)));
+    const auto b = make_float2(__fmaf_rn(s, low.x, __fmul_rn(c, high.x)),
+                               __fmaf_rn(s, low.y, __fmul_rn(c, high.y)));
+    low = a;
+    high = b;
+  }
   __device__ __forceinline__ void operator()(float2& a, float2& b) const {
     const float2 ra = a;
     const float2 rb = b;
@@ -123,6 +133,19 @@ struct RZOp {
 
 // ---- 遍历骨架：grid-stride 连续遍历 + 条件判断（命中线程计算） ----
 
+template <WorkspaceLayout Layout, typename Op, typename Index>
+__device__ __forceinline__ void apply_pair(ComplexView amps, Index i, Index j, const Op& op) {
+  if constexpr (Layout == WorkspaceLayout::kAoS) {
+    op(amps.aos[i], amps.aos[j]);
+  } else {
+    auto a = load<Layout>(amps, i);
+    auto b = load<Layout>(amps, j);
+    op(a, b);
+    store<Layout>(amps, i, a);
+    store<Layout>(amps, j, b);
+  }
+}
+
 template <WorkspaceLayout Layout, typename Op>
 __global__ void pair_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t mask, Op op) {
   const std::uint64_t total =
@@ -132,15 +155,7 @@ __global__ void pair_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t m
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & mask) == 0) {  // 每对 (i, i|mask) 只在目标位=0 的线程处理一次
-      if constexpr (Layout == WorkspaceLayout::kAoS) {
-        op(amps.aos[i], amps.aos[i | mask]);
-      } else {
-        float2 a = load<Layout>(amps, i);
-        float2 b = load<Layout>(amps, i | mask);
-        op(a, b);
-        store<Layout>(amps, i, a);
-        store<Layout>(amps, i | mask, b);
-      }
+      apply_pair<Layout>(amps, i, i | mask, op);
     }
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type，显式 return 消除
@@ -177,34 +192,48 @@ __device__ __forceinline__ void stream_store(void* addr, T v) {
   __builtin_memcpy(addr, &v, sizeof(v));
 }
 
+template <bool Streaming, WorkspaceLayout Layout, typename Index>
+__device__ __forceinline__ float2 read_amp(ComplexView amps, Index i) {
+  if constexpr (Streaming && Layout == WorkspaceLayout::kAoS) {
+    float2 value;
+    stream_load<true>(value, amps.aos + i);
+    return value;
+  }
+  return load<Layout>(amps, i);
+}
+
+template <bool Streaming, WorkspaceLayout Layout, typename Index>
+__device__ __forceinline__ void write_amp(ComplexView amps, Index i, float2 value) {
+  if constexpr (Streaming && Layout == WorkspaceLayout::kAoS) stream_store<true>(amps.aos + i, value);
+  else store<Layout>(amps, i, value);
+}
+
 template <bool Streaming, WorkspaceLayout Layout, typename Op>
-__global__ void pair_adjacent_kernel(ComplexView amps, std::uint32_t count, Op op) {
-  const std::uint32_t stride = gridDim.x * blockDim.x;
-  for (std::uint32_t k = blockIdx.x * blockDim.x + threadIdx.x; k < count; k += stride) {
-    const std::uint32_t i = 2 * k;
-    if constexpr (Layout == WorkspaceLayout::kAoS) {
-      auto* p = __builtin_assume_aligned(amps.aos + i, alignof(float4));
-      float4 packed;
-      stream_load<Streaming>(packed, p);
-      auto a = make_float2(packed.x, packed.y);
-      auto b = make_float2(packed.z, packed.w);
-      op(a, b);
-      packed = make_float4(a.x, a.y, b.x, b.y);
-      stream_store<Streaming>(p, packed);
-    } else {
-      auto* rp = __builtin_assume_aligned(amps.real + i, alignof(float2));
-      auto* ip = __builtin_assume_aligned(amps.imaginary + i, alignof(float2));
-      float2 re, im;
-      __builtin_memcpy(&re, rp, sizeof(re));
-      __builtin_memcpy(&im, ip, sizeof(im));
-      auto a = make_float2(re.x, im.x);
-      auto b = make_float2(re.y, im.y);
-      op(a, b);
-      re = make_float2(a.x, b.x);
-      im = make_float2(a.y, b.y);
-      __builtin_memcpy(rp, &re, sizeof(re));
-      __builtin_memcpy(ip, &im, sizeof(im));
-    }
+__global__ void pair_adjacent_kernel(ComplexView amps, Op op) {
+  // Both launches use full_blocks(dim) with exactly one thread per pair.
+  const std::uint32_t i = 2u * (blockIdx.x * blockDim.x + threadIdx.x);
+  if constexpr (Layout == WorkspaceLayout::kAoS) {
+    auto* p = __builtin_assume_aligned(amps.aos + i, alignof(float4));
+    float4 packed;
+    stream_load<Streaming>(packed, p);
+    auto a = make_float2(packed.x, packed.y);
+    auto b = make_float2(packed.z, packed.w);
+    op(a, b);
+    packed = make_float4(a.x, a.y, b.x, b.y);
+    stream_store<Streaming>(p, packed);
+  } else {
+    auto* rp = __builtin_assume_aligned(amps.real + i, alignof(float2));
+    auto* ip = __builtin_assume_aligned(amps.imaginary + i, alignof(float2));
+    float2 re, im;
+    __builtin_memcpy(&re, rp, sizeof(re));
+    __builtin_memcpy(&im, ip, sizeof(im));
+    auto a = make_float2(re.x, im.x);
+    auto b = make_float2(re.y, im.y);
+    op(a, b);
+    re = make_float2(a.x, b.x);
+    im = make_float2(a.y, b.y);
+    __builtin_memcpy(rp, &re, sizeof(re));
+    __builtin_memcpy(ip, &im, sizeof(im));
   }
   return;
 }
@@ -325,14 +354,8 @@ __global__ void pair_compact_kernel(ComplexView amps, std::uint32_t count, std::
       else op(a, b);
       stream_store<Streaming>(amps.aos + i, a);
       stream_store<Streaming>(amps.aos + j, b);
-    } else if constexpr (Layout == WorkspaceLayout::kAoS) {
-      op(amps.aos[i], amps.aos[j]);
     } else {
-      auto a = load<Layout>(amps, i);
-      auto b = load<Layout>(amps, j);
-      op(a, b);
-      store<Layout>(amps, i, a);
-      store<Layout>(amps, j, b);
+      apply_pair<Layout>(amps, i, j, op);
     }
     if constexpr (ExactGrid) return;
   }
@@ -389,14 +412,7 @@ __global__ void pair_buffer_cta_kernel(float2* amps, std::uint32_t records,
   auto low = amps[low_start + lane];
   auto high = amps[high_start + lane];
 #endif
-  if constexpr (std::is_same_v<Op, RYOp>) {
-    const auto a = make_float2(__fmaf_rn(op.c, low.x, -__fmul_rn(op.s, high.x)),
-                               __fmaf_rn(op.c, low.y, -__fmul_rn(op.s, high.y)));
-    const auto b = make_float2(__fmaf_rn(op.s, low.x, __fmul_rn(op.c, high.x)),
-                               __fmaf_rn(op.s, low.y, __fmul_rn(op.c, high.y)));
-    low = a;
-    high = b;
-  } else if constexpr (std::is_same_v<Op, RXOp>) {
+  if constexpr (std::is_same_v<Op, RYOp> || std::is_same_v<Op, RXOp>) {
     op.apply_rn(low, high);
   } else {
     op(low, high);
@@ -462,27 +478,24 @@ bool vector_aos_eligible(ComplexView amps, std::size_t dim) {
          reinterpret_cast<std::uintptr_t>(amps.aos) % alignof(float4) == 0;
 }
 
-__global__ void rz_linear_kernel(ComplexView amps, std::uint32_t dim, std::uint32_t mask,
-                                 float2 lo, float2 hi) {
-  const auto stride = gridDim.x * blockDim.x;
-  for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < dim; i += stride) {
-    const auto factor = (i & mask) != 0 ? hi : lo;
-    const auto value = load<WorkspaceLayout::kSoA>(amps, i);
-    store<WorkspaceLayout::kSoA>(amps, i, diagonal_fma(factor, value));
-  }
+__global__ void rz_linear_kernel(ComplexView amps, float2 lo, float2 hi) {
+  // Highest-bit SoA launch: the two halves are exactly one grid apart.
+  const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+  const auto j = i + gridDim.x * blockDim.x;
+  constexpr auto layout = WorkspaceLayout::kSoA;
+  store<layout>(amps, i, diagonal_fma(lo, load<layout>(amps, i)));
+  store<layout>(amps, j, diagonal_fma(hi, load<layout>(amps, j)));
   return;
 }
 
 template <bool Streaming, WorkspaceLayout Layout>
 __device__ __forceinline__ void apply_phase(ComplexView amps, std::uint64_t i, float2 factor) {
-  if constexpr (Streaming && Layout == WorkspaceLayout::kAoS) {
-    float2 value;
-    stream_load<true>(value, amps.aos + i);
-    // Keep the original complex multiply's rounding order with non-temporal loads.
-    stream_store<true>(amps.aos + i, diagonal_fma(factor, value));
-  } else {
-    store<Layout>(amps, i, dmul(factor, load<Layout>(amps, i)));
-  }
+  const auto value = read_amp<Streaming, Layout>(amps, i);
+  // Preserve the original rounding order for each load policy.
+  if constexpr (Streaming && Layout == WorkspaceLayout::kAoS)
+    write_amp<Streaming, Layout>(amps, i, diagonal_fma(factor, value));
+  else
+    write_amp<Streaming, Layout>(amps, i, dmul(factor, value));
 }
 
 // 相位族（Z/S/SDG/T/TDG/P）稀疏条件版：目标位=1 时乘因子。
@@ -517,15 +530,14 @@ __global__ void phase_compact_kernel(ComplexView amps, std::uint32_t count,
 // 相位族 select 版（目标位 q0==0 专用）：连续写回，按位选择复乘因子。
 // 未命中的槽位也执行原来的 (1,0) 复乘。
 template <WorkspaceLayout Layout>
-__global__ void phase_select_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t mask,
-                                    float2 factor) {
+__global__ void phase_select_kernel(ComplexView amps, std::uint64_t dim, float2 factor) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
       static_cast<std::uint64_t>(blockIdx.x) * static_cast<std::uint64_t>(blockDim.x) +
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
-    const bool hit = (i & mask) != 0;
+    const bool hit = (i & 1u) != 0;
     const auto f = hit ? factor : make_float2(1.0f, 0.0f);
     store<Layout>(amps, i, dmul(f, load<Layout>(amps, i)));
   }
@@ -556,6 +568,17 @@ __device__ __forceinline__ void exchange_pair(float2* left, float2* right) {
   stream_load<Streaming>(b, right);
   stream_store<Streaming>(left, b);
   stream_store<Streaming>(right, a);
+}
+
+template <bool Streaming, WorkspaceLayout Layout, typename Index, typename OtherIndex>
+__device__ __forceinline__ void exchange_at(ComplexView amps, Index i, OtherIndex j) {
+  if constexpr (Layout == WorkspaceLayout::kAoS) {
+    exchange_pair<Streaming>(amps.aos + i, amps.aos + j);
+  } else {
+    const auto a = load<Layout>(amps, i);
+    store<Layout>(amps, i, load<Layout>(amps, j));
+    store<Layout>(amps, j, a);
+  }
 }
 
 // Neighboring lanes keep their amplitude index on each side of a long
@@ -667,13 +690,7 @@ __global__ void cx_compact_kernel(ComplexView amps, std::uint64_t pair_count,
     const std::uint64_t i = (k & lower_bits) | ((k & middle_bits) << 1) |
                             ((k & upper_bits) << 2) | c_mask;
     const std::uint64_t j = i | t_mask;
-    if constexpr (Layout == WorkspaceLayout::kAoS) {
-      exchange_pair<Streaming>(amps.aos + i, amps.aos + j);
-    } else {
-      const float2 t = load<Layout>(amps, i);
-      store<Layout>(amps, i, load<Layout>(amps, j));
-      store<Layout>(amps, j, t);
-    }
+    exchange_at<Streaming, Layout>(amps, i, j);
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
@@ -689,23 +706,11 @@ __global__ void affected_two_bit_kernel(ComplexView amps, std::uint32_t first_ma
   if constexpr (Exchange) {
     const auto i = expanded | first_mask;
     const auto j = expanded | second_mask;
-    if constexpr (Layout == WorkspaceLayout::kAoS) {
-      exchange_pair<Streaming>(amps.aos + i, amps.aos + j);
-    } else {
-      const auto value = load<Layout>(amps, i);
-      store<Layout>(amps, i, load<Layout>(amps, j));
-      store<Layout>(amps, j, value);
-    }
+    exchange_at<Streaming, Layout>(amps, i, j);
   } else {
     const auto i = expanded | first_mask | second_mask;
-    if constexpr (Streaming && Layout == WorkspaceLayout::kAoS) {
-      float2 value;
-      stream_load<true>(value, amps.aos + i);
-      stream_store<true>(amps.aos + i, make_float2(-value.x, -value.y));
-    } else {
-      const auto value = load<Layout>(amps, i);
-      store<Layout>(amps, i, make_float2(-value.x, -value.y));
-    }
+    const auto value = read_amp<Streaming, Layout>(amps, i);
+    write_amp<Streaming, Layout>(amps, i, make_float2(-value.x, -value.y));
   }
   return;
 }
@@ -872,7 +877,7 @@ void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op
   if constexpr (Layout == WorkspaceLayout::kAoS && std::is_same_v<Op, U3Op>) {
     if (g.q0 == 0 && vector_aos_eligible(amps, dim)) {
       pair_adjacent_kernel<Streaming, Layout, U3RoundedOp><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
-          amps, static_cast<std::uint32_t>(dim / 2), U3RoundedOp{op});
+          amps, U3RoundedOp{op});
       check_launch(hipGetLastError(), what);
       return;
     }
@@ -880,7 +885,7 @@ void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op
   if (independent_fma && g.q0 == 0 && vector_aligned &&
       dim >= (std::uint64_t{1} << 18) && dim <= (std::uint64_t{1} << 32)) {
     pair_adjacent_kernel<Streaming, Layout, Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
-        amps, static_cast<std::uint32_t>(dim / 2), op);
+        amps, op);
     check_launch(hipGetLastError(), what);
     return;
   }
@@ -931,7 +936,7 @@ void launch_phase(ComplexView amps, std::size_t dim, const PreparedGate& g, hipS
       }
     }
     phase_select_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
-        amps, dim, g.mask0, factor);
+        amps, dim, factor);
     check_launch(hipGetLastError(), "phase-select kernel launch");
   } else {
     const bool small = dim <= (std::uint64_t{1} << 16);
@@ -1135,22 +1140,730 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
 }
 
+// Use a 64-bit grid stride for large inputs. Keep each 1-D launch below 2^32
+// work items even when a caller materializes a 32-bit or larger workspace.
+constexpr unsigned fusion_blocks(std::uint64_t workers) {
+  const auto count = std::min(workers, std::uint64_t{1} << 31);
+  return static_cast<unsigned>((count + kBlockThreads - 1) / kBlockThreads);
+}
+static_assert(fusion_blocks(std::uint64_t{1} << 34) * std::uint64_t{kBlockThreads} ==
+              (std::uint64_t{1} << 31));
+
+template <bool Streaming, WorkspaceLayout Layout>
+__global__ void permutation_run_kernel(ComplexView amps, std::uint64_t dim, PermutationProgram p) {
+  const bool two = p.target[1] != 0;
+  const auto count = dim >> (two ? 2 : 1);
+  const auto stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+  for (auto k = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       k < count; k += stride) {
+    // Exactly one representative per coset has both pivot bits clear.
+    const auto low = p.pivot[0] - 1;
+    auto i = (k & low) | ((k & ~low) << 1);
+    if (two) {
+      const auto high = p.pivot[1] - 1;
+      i = (i & high) | ((i & ~high) << 1);
+    }
+    const auto x = i | PermutationProgram::one;
+    auto flip = __builtin_parityll(x & p.control[0]) ? p.target[0] : 0;
+    if (two && __builtin_parityll(x & p.control[1])) flip ^= p.target[1];
+    if (!flip) continue;
+    exchange_at<Streaming, Layout>(amps, i, i ^ flip);
+    if (two) {
+      const auto j = i ^ (flip == p.target[0] ? p.target[1] : p.target[0]);
+      exchange_at<Streaming, Layout>(amps, j, j ^ flip);
+    }
+  }
+  return;
+}
+
+template <bool Left>
+__device__ __forceinline__ std::uint32_t ladder_partner(std::uint32_t x, const LadderPass& p) {
+#pragma unroll
+  for (int l = 0; l < 5; ++l) {
+    const auto d = 1u << l;
+    x ^= (Left ? x << d : x >> d) & p.mask[l];
+  }
+  return x ^ p.flip;
+}
+
+template <bool Streaming, WorkspaceLayout Layout, bool Left>
+__global__ void cx_ladder_kernel(ComplexView amps, std::uint64_t dim, LadderPass pass) {
+  const auto stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+  for (auto i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < dim; i += stride) {
+    const auto j = ladder_partner<Left>(static_cast<std::uint32_t>(i), pass);
+    if (i < j) exchange_at<Streaming, Layout>(amps, i, j);
+  }
+  return;
+}
+
+__device__ __forceinline__ std::uint32_t reflected_index(std::uint32_t x, ReflectedPass p) {
+  const auto reversed = __brev(x);
+  const auto reflected = p.shift < 0 ? reversed << -p.shift : reversed >> p.shift;
+  return (x & p.self) ^ (reflected & p.other) ^ p.flip;
+}
+
+// Close the six lane bits under reflection: 0,1,2 and their mirrors.
+// Both groups then load contiguous spans of eight complex amplitudes.
+// The wave permutes values in registers, with one owner per outer pair.
+template <bool Streaming, WorkspaceLayout Layout, bool Wave>
+__global__ void reflected_kernel(ComplexView amps, std::uint64_t dim, ReflectedPass p) {
+  static_assert(kBlockThreads % 64 == 0);
+  if (!Wave || warpSize != 64) {
+    const auto stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+    for (auto i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < dim; i += stride) {
+      const auto x = static_cast<std::uint32_t>(i);
+      const auto j = reflected_index(x, p);
+      if (i < j) exchange_at<Streaming, Layout>(amps, i, j);
+    }
+    return;
+  }
+  const unsigned hi = 29 - p.shift;
+  const auto mask = 7u | (7u << hi);
+  const unsigned lane = threadIdx.x & 63;
+  const auto address = (lane & 7u) | ((lane >> 3) << hi);
+  const auto partner = reflected_index(address, p);
+  const int source = (partner & 7u) | (((partner >> hi) & 7u) << 3);
+  const auto gap = (1u << (hi - 3)) - 1;
+  const auto stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+  for (auto i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < dim; i += stride) {
+    const auto w = static_cast<std::uint32_t>(i >> 6);
+    const auto a = ((w & gap) << 3) | ((w & ~gap) << 6);
+    const auto b = reflected_index(a, p) & ~mask;
+    if (a > b) continue;
+    const auto u = load<Layout>(amps, a | address);
+    const auto v = a == b ? u : load<Layout>(amps, b | address);
+    const float2 x{__shfl(v.x, source, 64), __shfl(v.y, source, 64)};
+    const float2 y{__shfl(u.x, source, 64), __shfl(u.y, source, 64)};
+    store<Layout>(amps, a | address, x);
+    if (a != b) store<Layout>(amps, b | address, y);
+  }
+  return;
+}
+
+template <bool Streaming, WorkspaceLayout Layout>
+std::size_t launch_permutation(ComplexView amps, std::size_t dim, const PreparedGate* gates,
+                               std::size_t count, hipStream_t stream) {
+  if (dim <= (std::uint64_t{1} << 32)) {
+    LadderPass passes[2];
+    if (const auto n = prepare_cx_ladder(gates, count, passes)) {
+      const auto blocks = fusion_blocks(dim);
+      for (const auto& pass : passes) {
+        if (gates[0].q1 > gates[0].q0)
+          cx_ladder_kernel<Streaming, Layout, true><<<blocks, kBlockThreads, 0, stream>>>(amps, dim, pass);
+        else
+          cx_ladder_kernel<Streaming, Layout, false><<<blocks, kBlockThreads, 0, stream>>>(amps, dim, pass);
+        check_launch(hipGetLastError(), "CX ladder launch");
+      }
+      return n;
+    }
+    ReflectedPass pairs[2];
+    if (const auto layers = prepare_reflected(gates, count, pairs)) {
+      for (unsigned i = 0; i < layers; ++i) {
+        const auto sum = 31 - pairs[i].shift;
+        if (sum >= 5 && (std::uint64_t{1} << sum) < dim && (pairs[i].other & (7u << (sum - 2)))) {
+          reflected_kernel<Streaming, Layout, true><<<fusion_blocks(dim), kBlockThreads, 0, stream>>>(
+              amps, dim, pairs[i]);
+        } else {
+          reflected_kernel<Streaming, Layout, false><<<fusion_blocks(dim), kBlockThreads, 0, stream>>>(
+              amps, dim, pairs[i]);
+        }
+        check_launch(hipGetLastError(), "reflected permutation launch");
+      }
+      return count;
+    }
+  }
+  PermutationProgram program{};
+  const auto length = permutation_prefix(gates, count, program);
+  if (!length) return 0;
+  if (!program.identity()) {
+    const auto blocks = fusion_blocks(dim >> (program.target[1] ? 2 : 1));
+    permutation_run_kernel<Streaming, Layout><<<dim3(blocks), dim3(kBlockThreads), 0, stream>>>(
+        amps, dim, program);
+    check_launch(hipGetLastError(), "permutation run launch");
+  }
+  return length;
+}
+
+// A sparse term skips one parity class. Fold polarity into a spare
+// index bit so the inner loop reads just one active factor per term.
+struct SparsePhases {
+  struct Term { std::uint32_t mask; float re, im; };
+  // A two-sided phase becomes two mutually exclusive terms. Reserve a
+  // short tail so a few such phases do not force the whole run off the
+  // packed path. Each amplitude still sees its factors in source order.
+  static constexpr unsigned capacity = PhaseProgram::capacity + 4;
+  Term terms[capacity];
+  unsigned size;
+};
+
+template <class Program>
+SparsePhases pack_sparse_phases(const Program& program) {
+  SparsePhases terms{};
+  for (unsigned t = 0; t < program.size; ++t) {
+    const auto& term = program.terms[t];
+    const auto mask = static_cast<std::uint32_t>(term.mask);
+    if (!(program.skip_lo & (1u << t)))
+      terms.terms[terms.size++] = {mask | 0x80000000u, term.lo.x, term.lo.y};
+    if (!(program.skip_hi & (1u << t)))
+      terms.terms[terms.size++] = {mask, term.hi.x, term.hi.y};
+  }
+  return terms;
+}
+
+template <bool Streaming, WorkspaceLayout Layout, unsigned Width, bool Packed>
+__global__ void sparse_phase_kernel(ComplexView amps, SparsePhases terms,
+                                    std::uint32_t high, std::uint32_t low) {
+  // Power-of-two dimension, at least Width * kBlockThreads. One visit per thread.
+  auto k = static_cast<std::uint32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if constexpr (Width == 4) k += k & -low;
+  k += k & -high;
+  float2 values[Width];
+  if constexpr (Packed) {
+    #pragma unroll
+    for (unsigned t = 0; t < Width / 2; ++t) {
+      auto* p = __builtin_assume_aligned(amps.aos + (k | (t ? high : 0)), alignof(float4));
+      float4 v;
+      stream_load<Streaming>(v, p);
+      values[2 * t] = make_float2(v.x, v.y);
+      values[2 * t + 1] = make_float2(v.z, v.w);
+    }
+  } else {
+    #pragma unroll
+    for (unsigned t = 0; t < Width; ++t) {
+      const auto index = k | (t & 1 ? high : 0) | (t & 2 ? low : 0);
+      values[t] = read_amp<Streaming, Layout>(amps, index);
+    }
+  }
+  const auto x = k | 0x80000000u;
+  for (unsigned j = 0; j < terms.size; ++j) {
+    const auto& term = terms.terms[j];
+    if (__builtin_parity(x & term.mask)) {
+      const auto f = make_float2(term.re, term.im);
+      #pragma unroll
+      for (auto& v : values) v = diagonal_fma(f, v);
+    }
+  }
+  if constexpr (Packed) {
+    #pragma unroll
+    for (unsigned t = 0; t < Width / 2; ++t) {
+      auto* p = __builtin_assume_aligned(amps.aos + (k | (t ? high : 0)), alignof(float4));
+      const auto a = values[2 * t], b = values[2 * t + 1];
+      stream_store<Streaming>(p, make_float4(a.x, a.y, b.x, b.y));
+    }
+  } else {
+    #pragma unroll
+    for (unsigned t = 0; t < Width; ++t) {
+      const auto index = k | (t & 1 ? high : 0) | (t & 2 ? low : 0);
+      write_amp<Streaming, Layout>(amps, index, values[t]);
+    }
+  }
+  return;
+}
+
+// Evaluate the original phase factors in order while the amplitude is in registers.
+template <bool Streaming, WorkspaceLayout Layout, unsigned Width>
+__global__ void phase_run_kernel(ComplexView amps, std::uint64_t dim, const PhaseProgram program,
+                                 std::uint64_t first, std::uint64_t second) {
+  const auto stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+  for (auto i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < dim / Width; i += stride) {
+    // Insert zero bits at the selected positions, from the lower bit up.
+    auto k = i;
+    if constexpr (Width == 4) k += k & -second;
+    if constexpr (Width >= 2) k += k & -first;
+    float2 values[Width];
+    #pragma unroll
+    for (unsigned t = 0; t < Width; ++t) {
+      const auto j = k | (t & 1 ? first : 0) | (t & 2 ? second : 0);
+      values[t] = read_amp<Streaming, Layout>(amps, j);
+    }
+    for (unsigned j = 0; j < program.size; ++j) {
+      const auto& term = program.terms[j];
+      const bool high = (__popcll(k & term.mask) & 1) != 0;
+      const auto skip = high ? program.skip_hi : program.skip_lo;
+      if (!((skip >> j) & 1)) {
+        const auto f = high ? term.hi : term.lo;
+        #pragma unroll
+        for (auto& v : values) v = diagonal_fma(f, v);
+      }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < Width; ++t) {
+      const auto j = k | (t & 1 ? first : 0) | (t & 2 ? second : 0);
+      write_amp<Streaming, Layout>(amps, j, values[t]);
+    }
+  }
+  return;
+}
+
+template <bool Streaming, WorkspaceLayout Layout>
+void launch_phase_program(ComplexView amps, std::size_t dim, const PhaseProgram& program,
+                          hipStream_t stream) {
+  // Keep low wavefront bits contiguous. Short programs favor less index arithmetic.
+  // All slots differing only in unused bits have the very same phase program.
+  std::uint64_t free_bits = dim - 1;
+  for (unsigned t = 0; t < program.size; ++t) free_bits &= ~program.terms[t].mask;
+  std::uint64_t unused = free_bits & ~std::uint64_t{63};
+  const auto active = ~0u >> (32 - program.size);
+  // The extra predicate work is bounded by a quarter of the original
+  // term count. The phase masks and their inverses share bit 31.
+  const auto dense = unsigned(__builtin_popcount(active & ~(program.skip_lo | program.skip_hi)));
+  if (program.size >= 3 && dim >= 4 * kBlockThreads && dim <= (std::uint64_t{1} << 31) &&
+      program.size + dense <= SparsePhases::capacity && 4 * dense <= program.size) {
+    const bool packed = Layout == WorkspaceLayout::kAoS && (free_bits & 1) &&
+                        reinterpret_cast<std::uintptr_t>(amps.aos) % alignof(float4) == 0;
+    if (packed || unused) {
+      const auto terms = pack_sparse_phases(program);
+      auto available = static_cast<std::uint32_t>(unused) | (packed ? 1u : 0u);
+      const auto high = 1u << (31 - __builtin_clz(available));
+      available ^= high;
+      if (available && program.size >= 6) {
+        const auto low = packed ? 1u : 1u << (31 - __builtin_clz(available));
+        const auto blocks = fusion_blocks(dim / 4);
+        if (packed)
+          sparse_phase_kernel<Streaming, Layout, 4, true><<<blocks, kBlockThreads, 0, stream>>>(
+              amps, terms, high, low);
+        else
+          sparse_phase_kernel<Streaming, Layout, 4, false><<<blocks, kBlockThreads, 0, stream>>>(
+              amps, terms, high, low);
+      } else {
+        const auto blocks = fusion_blocks(dim / 2);
+        if (packed)
+          sparse_phase_kernel<Streaming, Layout, 2, true><<<blocks, kBlockThreads, 0, stream>>>(
+              amps, terms, 1u, 0u);
+        else
+          sparse_phase_kernel<Streaming, Layout, 2, false><<<blocks, kBlockThreads, 0, stream>>>(
+              amps, terms, high, 0u);
+      }
+      check_launch(hipGetLastError(), "sparse phase run launch");
+      return;
+    }
+  }
+  const auto first = unused ? std::uint64_t{1} << (63 - __builtin_clzll(unused)) : 0;
+  unused ^= first;
+  const auto threads = dim3(kBlockThreads);
+  if (unused && program.size >= 6) {
+    const auto second = std::uint64_t{1} << (63 - __builtin_clzll(unused));
+    phase_run_kernel<Streaming, Layout, 4><<<dim3(fusion_blocks(dim / 4)), threads, 0, stream>>>(
+        amps, dim, program, first, second);
+  } else if (first && program.size >= 3) {
+    phase_run_kernel<Streaming, Layout, 2><<<dim3(fusion_blocks(dim / 2)), threads, 0, stream>>>(
+        amps, dim, program, first, 0);
+  } else {
+    phase_run_kernel<Streaming, Layout, 1><<<dim3(fusion_blocks(dim / 2)), threads, 0, stream>>>(
+        amps, dim, program, 0, 0);
+  }
+  check_launch(hipGetLastError(), "phase run launch");
+  return;
+}
+
+__device__ __forceinline__ void apply_rotation(const MixProgram::Axis& op, float2& a, float2& b) {
+  switch (op.type) {
+    case GateType::H: HOp{op.a.x}(a, b); break;
+    case GateType::RX: RXOp{op.a.x, op.a.y}.apply_rn(a, b); break;
+    case GateType::RY: RYOp{op.a.x, op.a.y}.apply_rn(a, b); break;
+    case GateType::U3: U3RoundedOp{U3Op{op.a, op.b, op.c, op.d}}(a, b); break;
+    default: break;
+  }
+}
+
+template <unsigned W>
+__device__ __forceinline__ void apply_phases(const PhaseMix& p, unsigned first, unsigned last,
+                                              std::uint64_t base, std::uint64_t partner, float2* tile) {
+  for (unsigned j = first; j < last; ++j) {
+    const auto& term = p.terms[j];
+    const bool x = __builtin_parityll(base & term.mask);
+    const bool a = (p.rotation.mask & term.mask) != 0;
+    const bool b = (partner & term.mask) != 0;
+    #pragma unroll
+    for (unsigned k = 0; k < (1u << W); ++k) {
+      const bool high = x ^ ((k & 1) && a) ^ ((k & 2) && b);
+      if (!(((high ? p.skip_hi : p.skip_lo) >> j) & 1))
+        tile[k] = diagonal_fma(high ? term.hi : term.lo, tile[k]);
+    }
+  }
+}
+
+// Axis and tile indices are compile-time constants to keep amplitudes in registers.
+template <unsigned Axis, unsigned W, typename Program>
+__device__ __forceinline__ void apply_mix_axis(const Program& program, float2* tile) {
+  const auto& op = program.axis[Axis];
+  constexpr unsigned bit = 1u << Axis;
+  #pragma unroll
+  for (unsigned j = 0; j < (1u << W); ++j) {
+    if (j & bit) continue;
+    auto& a = tile[j];
+    auto& b = tile[j | bit];
+    apply_rotation(op, a, b);
+    if constexpr (std::is_same_v<Program, ExtendedMix>) {
+      if (op.repeated) {
+        const auto v = op.b;
+        if (op.type == GateType::RX) RXOp{v.x, v.y}.apply_rn(a, b);
+        else if (op.type == GateType::RY) RYOp{v.x, v.y}.apply_rn(a, b);
+        else {
+          const auto x = a, y = b;
+          a = make_float2(__fadd_rn(x.x, y.x) * v.x, __fadd_rn(x.y, y.y) * v.x);
+          b = make_float2(__fadd_rn(x.x, -y.x) * v.x, __fadd_rn(x.y, -y.y) * v.x);
+        }
+      }
+    }
+    if (op.phase == MixProgram::Phase::Both) a = diagonal_fma(op.lo, a);
+    if (op.phase != MixProgram::Phase::None) b = diagonal_fma(op.hi, b);
+  }
+  if constexpr (Axis + 1 < W) apply_mix_axis<Axis + 1, W>(program, tile);
+}
+
+// At each axis the tile already contains all previous updates. The low
+// address of each pair therefore supplies the current control assignments.
+template <unsigned Axis, unsigned W>
+__device__ __forceinline__ void apply_axial(const AxialMix& p, const std::uint64_t* address,
+                                            float2* tile) {
+  constexpr unsigned bit = 1u << Axis;
+  #pragma unroll
+  for (unsigned j = 0; j < (1u << W); ++j) {
+    if (j & bit) continue;
+    auto& a = tile[j];
+    auto& b = tile[j | bit];
+    apply_rotation(p.axis[Axis], a, b);
+    const bool swap = __builtin_parityll((address[j] | PermutationProgram::one) & p.control[Axis]);
+    const auto lo = a, hi = b;
+    a = swap ? hi : lo;
+    b = swap ? lo : hi;
+  }
+  if constexpr (Axis + 1 < W) apply_axial<Axis + 1, W>(p, address, tile);
+}
+
+template <unsigned Axis, unsigned W>
+__device__ __forceinline__ void apply_counted(const CountedMix& p, const std::uint64_t* address,
+                                              float2* tile) {
+  constexpr unsigned bit = 1u << Axis;
+  const auto& c = p.phases[Axis];
+  #pragma unroll
+  for (unsigned j = 0; j < (1u << W); ++j) {
+    if (j & bit) continue;
+    auto& a = tile[j];
+    auto& b = tile[j | bit];
+    apply_rotation(p.axis[Axis], a, b);
+    // A low-side hit is a high-side miss. Count equal factors, but do
+    // not combine them: retain the original rounding after every multiply.
+    const auto x = static_cast<std::uint32_t>(address[j]);
+    const auto lo = c.low + __builtin_popcount((x ^ c.flip) & c.controls);
+    for (unsigned k = 0; k < lo; ++k) a = diagonal_fma(c.factor, a);
+    for (unsigned k = lo; k < c.size; ++k) b = diagonal_fma(c.factor, b);
+  }
+  if constexpr (Axis + 1 < W) apply_counted<Axis + 1, W>(p, address, tile);
+}
+
+template <unsigned W>
+__device__ __forceinline__ void permute_tile(const PermMix& p, std::uint64_t base, float2* tile) {
+  const auto x = base | PermutationProgram::one;
+  const bool a = __builtin_parityll(x & p.control[0]);
+  #pragma unroll
+  for (unsigned j = 0; j < (1u << W); j += 2) {
+    const auto lo = tile[j], hi = tile[j + 1];
+    tile[j] = a ? hi : lo;
+    tile[j + 1] = a ? lo : hi;
+  }
+  if constexpr (W == 2) {
+    const bool b = __builtin_parityll(x & p.control[1]);
+    #pragma unroll
+    for (unsigned j = 0; j < 2; ++j) {
+      const auto lo = tile[j], hi = tile[j + 2];
+      tile[j] = b ? hi : lo;
+      tile[j + 2] = b ? lo : hi;
+    }
+  }
+}
+
+template <unsigned W>
+__device__ __forceinline__ void apply_tile(const PermMix& p, std::uint64_t base, float2* tile) {
+  if (p.first) permute_tile<W>(p, base, tile);
+  #pragma unroll
+  for (unsigned j = 0; j < (1u << W); j += 2) apply_rotation(p.rotation, tile[j], tile[j + 1]);
+  if (!p.first) permute_tile<W>(p, base, tile);
+}
+
+template <unsigned W>
+__device__ __forceinline__ void apply_tile(const PhaseMix& p, std::uint64_t base, float2* tile) {
+  static_assert(W == 1);
+  apply_phases<1>(p, 0, p.before, base, 0, tile);
+  apply_rotation(p.rotation, tile[0], tile[1]);
+  apply_phases<1>(p, p.before, p.size, base, 0, tile);
+}
+
+// Spare high bits can be processed together. Share the selector and the
+// phase coefficient between two independent pairs without changing order.
+struct SharedPhaseMix {
+  SparsePhases phases;
+  MixProgram::Axis rotation;
+  std::uint64_t partner;
+  unsigned before;
+};
+
+__device__ __forceinline__ void shared_phases(const SharedPhaseMix& p, unsigned begin, unsigned end,
+                                               std::uint32_t x, float2* t) {
+  for (auto j = begin; j < end; ++j) {
+    const auto& term = p.phases.terms[j];
+    const bool high = __builtin_parity(x & term.mask);
+    const auto f = make_float2(term.re, term.im);
+    if (high) {
+      t[0] = diagonal_fma(f, t[0]);
+      t[2] = diagonal_fma(f, t[2]);
+    }
+    if (high != ((std::uint32_t(p.rotation.mask) & term.mask) != 0)) {
+      t[1] = diagonal_fma(f, t[1]);
+      t[3] = diagonal_fma(f, t[3]);
+    }
+  }
+}
+
+template <unsigned W>
+__device__ __forceinline__ void apply_tile(const SharedPhaseMix& p, std::uint64_t base, float2* t) {
+  static_assert(W == 2);
+  const auto x = std::uint32_t(base) | 0x80000000u;
+  shared_phases(p, 0, p.before, x, t);
+  apply_rotation(p.rotation, t[0], t[1]);
+  apply_rotation(p.rotation, t[2], t[3]);
+  shared_phases(p, p.before, p.phases.size, x, t);
+}
+
+// Each bit selects one of the four tile entries at zero external parity.
+// Odd parity flips all four decisions, including any inverted predicates.
+struct MaskedDuo {
+  struct Term { std::uint32_t mask, lanes; float2 factor; };
+  Term terms[Duo::capacity];
+  MixProgram::Axis first, second;
+  unsigned before, split, size;
+};
+
+__device__ __forceinline__ void masked_phases(const MaskedDuo& p, unsigned begin, unsigned end,
+                                               std::uint32_t base, float2* t) {
+  for (auto j = begin; j < end; ++j) {
+    const auto& term = p.terms[j];
+    const auto lanes = term.lanes ^ (0u - unsigned(__builtin_parity(base & term.mask)));
+    #pragma unroll
+    for (unsigned k = 0; k < 4; ++k)
+      if (lanes & (1u << k)) t[k] = diagonal_fma(term.factor, t[k]);
+  }
+}
+
+template <unsigned W>
+__device__ __forceinline__ void apply_tile(const MaskedDuo& p, std::uint64_t base, float2* t) {
+  static_assert(W == 2);
+  masked_phases(p, 0, p.before, base, t);
+  apply_rotation(p.first, t[0], t[1]);
+  apply_rotation(p.first, t[2], t[3]);
+  masked_phases(p, p.before, p.split, base, t);
+  apply_rotation(p.second, t[0], t[2]);
+  apply_rotation(p.second, t[1], t[3]);
+  masked_phases(p, p.split, p.size, base, t);
+}
+
+template <unsigned W>
+__device__ __forceinline__ void apply_tile(const Duo& p, std::uint64_t base, float2* tile) {
+  static_assert(W == 2);
+  const auto& q = p.left;
+  apply_phases<2>(q, 0, q.before, base, p.right.mask, tile);
+  apply_rotation(q.rotation, tile[0], tile[1]);
+  apply_rotation(q.rotation, tile[2], tile[3]);
+  apply_phases<2>(q, q.before, p.split, base, p.right.mask, tile);
+  apply_rotation(p.right, tile[0], tile[2]);
+  apply_rotation(p.right, tile[1], tile[3]);
+  apply_phases<2>(q, p.split, q.size, base, p.right.mask, tile);
+}
+
+template <unsigned W, typename Program>
+__device__ __forceinline__ void apply_tile(const Program& p, std::uint64_t, float2* tile) {
+  apply_mix_axis<0, W>(p, tile);
+}
+
+template <bool Streaming, WorkspaceLayout Layout, unsigned W, typename Program>
+__global__ void mix_run_kernel(ComplexView amps, std::uint64_t dim, Program program,
+                               std::uint64_t targets) {
+  const auto stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+  for (auto i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < (dim >> W); i += stride) {
+    auto base = i;
+    auto bits = targets;
+    #pragma unroll
+    for (unsigned j = 0; j < W; ++j) {
+      const auto bit = bits & -bits;  // Insert a zero at the next lowest target.
+      base += base & -bit;
+      bits &= bits - 1;
+    }
+    constexpr unsigned size = 1u << W;
+    float2 tile[size];
+    std::uint64_t address[size];
+    #pragma unroll
+    for (unsigned j = 0; j < size; ++j) {
+      auto k = base;
+      #pragma unroll
+      for (unsigned axis = 0; axis < W; ++axis)
+        if (j & (1u << axis)) {
+          if constexpr (std::is_base_of_v<MixProgram, Program>) k |= program.axis[axis].mask;
+          else if constexpr (std::is_same_v<Program, PermMix> || std::is_same_v<Program, SharedPhaseMix>)
+            k |= axis ? program.partner : program.rotation.mask;
+          else if constexpr (std::is_same_v<Program, MaskedDuo>) k |= axis ? program.second.mask : program.first.mask;
+          else if constexpr (std::is_same_v<Program, Duo>) k |= axis ? program.right.mask : program.left.rotation.mask;
+          else k |= program.rotation.mask;
+        }
+      address[j] = k;
+      tile[j] = read_amp<Streaming, Layout>(amps, k);
+    }
+    if constexpr (std::is_same_v<Program, ExtendedMix>) {
+      // The control may itself be a later rotation axis. Use each input pair's index.
+      if (program.pre_control) {
+        #pragma unroll
+        for (unsigned j = 0; j < size; j += 2)
+          if ((address[j] | PermutationProgram::one) & program.pre_control)
+            XOp{}(tile[j], tile[j + 1]);
+      }
+    }
+    if constexpr (std::is_same_v<Program, AxialMix>) apply_axial<0, W>(program, address, tile);
+    else if constexpr (std::is_same_v<Program, CountedMix>) apply_counted<0, W>(program, address, tile);
+    else apply_tile<W>(program, base, tile);
+    if constexpr (std::is_same_v<Program, MappedMix>) {
+      const auto x = base | PermutationProgram::one;
+      #pragma unroll
+      for (unsigned k = 0; k < W; ++k)
+        if (__builtin_parityll(x & program.parity[k])) base ^= program.axis[k].mask;
+      #pragma unroll
+      for (unsigned j = 0; j < size; ++j) {
+        address[j] = base;
+        #pragma unroll
+        for (unsigned k = 0; k < W; ++k)
+          if (j & (1u << k)) address[j] ^= program.column[k];
+      }
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < size; ++j) {
+      write_amp<Streaming, Layout>(amps, address[j], tile[j]);
+    }
+  }
+  return;
+}
+
+template <bool Streaming, WorkspaceLayout Layout, typename Program>
+void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_t stream) {
+  const dim3 threads(kBlockThreads);
+  if constexpr (std::is_same_v<Program, CountedMix>) {
+    constexpr auto width = CountedMix::axes;
+    mix_run_kernel<Streaming, Layout, width><<<fusion_blocks(dim >> width), threads, 0, stream>>>(
+        amps, dim, p, p.targets);
+  } else if constexpr (std::is_base_of_v<MixProgram, Program>) {
+    static_assert(MixProgram::max_width == 4);
+    const dim3 grid(fusion_blocks(dim >> p.width));
+    switch (p.width) {
+      case 1:
+        if constexpr (!std::is_same_v<Program, AxialMix>)
+          mix_run_kernel<Streaming, Layout, 1><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets);
+        break;
+      case 2: mix_run_kernel<Streaming, Layout, 2><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
+      case 3: mix_run_kernel<Streaming, Layout, 3><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
+      case 4: mix_run_kernel<Streaming, Layout, 4><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
+    }
+  } else if constexpr (std::is_same_v<Program, Duo>) {
+    const auto& a = p.left;
+    const auto valid = (1u << a.size) - 1;
+    if (dim <= (std::uint64_t{1} << 32) && ((a.skip_lo | a.skip_hi) & valid) == valid) {
+      MaskedDuo q{};
+      q.first = a.rotation;
+      q.second = p.right;
+      q.before = a.before;
+      q.split = p.split;
+      q.size = a.size;
+      for (unsigned j = 0; j < a.size; ++j) {
+        const auto& term = a.terms[j];
+        const bool inv = (a.skip_hi >> j) & 1u;
+        const auto lanes = (inv ? 0b1111u : 0u) ^ (term.mask & q.first.mask ? 0b1010u : 0u) ^
+                           (term.mask & q.second.mask ? 0b1100u : 0u);
+        q.terms[j] = {std::uint32_t(term.mask), lanes, inv ? term.lo : term.hi};
+      }
+      mix_run_kernel<Streaming, Layout, 2><<<fusion_blocks(dim / 4), threads, 0, stream>>>(
+          amps, dim, q, q.first.mask | q.second.mask);
+    } else {
+      mix_run_kernel<Streaming, Layout, 2><<<fusion_blocks(dim / 4), threads, 0, stream>>>(
+          amps, dim, p, a.rotation.mask | p.right.mask);
+    }
+  } else {
+    if constexpr (std::is_same_v<Program, PhaseMix>) {
+      if (p.partner) {
+        SharedPhaseMix program{};
+        program.partner = p.partner;
+        program.rotation = p.rotation;
+        program.before = p.before;
+        program.phases = pack_sparse_phases(p);
+        mix_run_kernel<Streaming, Layout, 2><<<fusion_blocks(dim / 4), threads, 0, stream>>>(
+            amps, dim, program, p.rotation.mask | p.partner);
+        check_launch(hipGetLastError(), "shared phase mix launch");
+        return;
+      }
+    }
+    if constexpr (std::is_same_v<Program, PermMix>) {
+      if (p.partner) {
+        mix_run_kernel<Streaming, Layout, 2><<<fusion_blocks(dim / 4), threads, 0, stream>>>(
+            amps, dim, p, p.rotation.mask | p.partner);
+        check_launch(hipGetLastError(), "two-axis permutation mix launch");
+        return;
+      }
+    }
+    mix_run_kernel<Streaming, Layout, 1><<<fusion_blocks(dim / 2), threads, 0, stream>>>(
+        amps, dim, p, p.rotation.mask);
+  }
+  check_launch(hipGetLastError(), "mix run launch");
+  return;
+}
+
 template <bool Streaming, WorkspaceLayout Layout>
 void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
                       hipStream_t stream) {
+  constexpr unsigned low_mask = Layout == WorkspaceLayout::kAoS ? 7 : 15;
+  const auto emit = [&](const auto& plan, std::size_t) {
+    launch_tile<Streaming, Layout>(amps, dim, plan, stream);
+  };
+  std::size_t next_rotation = 0;
   for (std::size_t i = 0; i < count; ++i) {
     const PreparedGate& g = gates[i];
+    if (count - i >= 2 && (phase_rotation(g.type) || xor_gate(g.type))) {
+      // Skip pure permutation runs. Bound rescans of non-closing prefixes.
+      next_rotation = std::max(i, next_rotation);
+      while (next_rotation < count && xor_gate(gates[next_rotation].type)) ++next_rotation;
+      const auto pure = next_rotation - i;
+      if (next_rotation < count && pure < PhaseProgram::lookahead && phase_rotation(gates[next_rotation].type)) {
+        PhaseProgram program{};
+        const auto length = prepare_phase_prefix(gates + i, count - i, program);
+        if (length) {
+          const auto extra = select_mix(gates + i + length, count - i - length, &program, emit, low_mask, dim);
+          if (!extra) launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
+          i += length + extra - 1;
+          continue;
+        }
+      }
+      // Leave a whole X/CX run preceding a rotation available to the phase matcher.
+      if (pure >= min_permutation && pure <= PhaseProgram::lookahead &&
+          (pure > 2 || next_rotation == count || !mix_rotation(gates[next_rotation].type)) &&
+          (next_rotation == count || !phase_rotation(gates[next_rotation].type))) {
+        if (const auto n = launch_permutation<Streaming, Layout>(amps, dim, gates + i, pure, stream)) {
+          i += n - 1;
+          continue;
+        }
+      }
+    }
+    if (count - i >= 2 && (mix_rotation(g.type) ||
+                           (xor_gate(g.type) && mix_rotation(gates[i + 1].type)))) {
+      if (const auto n = select_mix(gates + i, count - i, nullptr, emit, low_mask, dim)) {
+        i += n - 1;
+        continue;
+      }
+    }
     switch (g.type) {
       case GateType::U3:
         launch_pair<Streaming, Layout>(amps, dim, g,
-                    U3Op{make_float2(compqsim::coeff_matrix_re(g, 0, 0),
-                                      compqsim::coeff_matrix_im(g, 0, 0)),
-                         make_float2(compqsim::coeff_matrix_re(g, 0, 1),
-                                      compqsim::coeff_matrix_im(g, 0, 1)),
-                         make_float2(compqsim::coeff_matrix_re(g, 1, 0),
-                                      compqsim::coeff_matrix_im(g, 1, 0)),
-                         make_float2(compqsim::coeff_matrix_re(g, 1, 1),
-                                      compqsim::coeff_matrix_im(g, 1, 1))},
+                    U3Op{matrix_entry(g, 0, 0), matrix_entry(g, 0, 1),
+                         matrix_entry(g, 1, 0), matrix_entry(g, 1, 1)},
                     "U3 kernel launch", stream);
         break;
       case GateType::H:
@@ -1173,8 +1886,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         launch_pair<Streaming, Layout>(amps, dim, g, YOp{}, "Y kernel launch", stream);
         break;
       case GateType::RZ: {
-        const auto lo = make_float2(compqsim::coeff_phase_lo_re(g), compqsim::coeff_phase_lo_im(g));
-        const auto hi = make_float2(compqsim::coeff_phase_hi_re(g), compqsim::coeff_phase_hi_im(g));
+        const auto lo = phase_low(g), hi = phase_high(g);
         if constexpr (Layout == WorkspaceLayout::kAoS) {
           if (vector_aos_eligible(amps, dim)) {
             const auto blocks = dim3(full_blocks(dim));
@@ -1193,7 +1905,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
           // The highest bit produces long contiguous ranges with the same phase.
           if (g.mask0 == dim / 2 && dim >= (std::uint64_t{1} << 22) && dim < (std::uint64_t{1} << 32)) {
             rz_linear_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
-                amps, static_cast<std::uint32_t>(dim), static_cast<std::uint32_t>(g.mask0), lo, hi);
+                amps, lo, hi);
             check_launch(hipGetLastError(), "RZ linear kernel launch");
             break;
           }
@@ -1215,7 +1927,9 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         launch_two_bit<Streaming, Layout>(amps, dim, g, stream);
         break;
       case GateType::I:
-        break;  // check_apply_args 已拒绝含 I 的序列，此处不可达
+        // A workspace scale outside a closed phase run.
+        scale_state(amps, dim, {coeff_phase_re(g), coeff_phase_im(g)}, stream, Layout);
+        break;
     }
   }
 }

@@ -61,12 +61,15 @@ void fill_coefficients(PreparedGate& g, const double (&params)[3]) {
       g.coeff[0] = static_cast<float>(std::cos(params[0] / 2.0));  // half_c
       g.coeff[1] = static_cast<float>(std::sin(params[0] / 2.0));  // half_s
       return;
-    case GateType::RZ:
-      g.coeff[0] = static_cast<float>(std::polar(1.0, -params[0] / 2.0).real());  // lo re
-      g.coeff[1] = static_cast<float>(std::polar(1.0, -params[0] / 2.0).imag());  // lo im
-      g.coeff[2] = static_cast<float>(std::polar(1.0, params[0] / 2.0).real());   // hi re
-      g.coeff[3] = static_cast<float>(std::polar(1.0, params[0] / 2.0).imag());   // hi im
+    case GateType::RZ: {
+      const C lo = std::polar(1.0, -params[0] / 2.0);
+      const C hi = std::polar(1.0, params[0] / 2.0);
+      g.coeff[0] = static_cast<float>(lo.real());
+      g.coeff[1] = static_cast<float>(lo.imag());
+      g.coeff[2] = static_cast<float>(hi.real());
+      g.coeff[3] = static_cast<float>(hi.imag());
       return;
+    }
     case GateType::Z:
       g.coeff[0] = static_cast<float>(-1.0);
       return;
@@ -77,17 +80,15 @@ void fill_coefficients(PreparedGate& g, const double (&params)[3]) {
       g.coeff[1] = static_cast<float>(-1.0);
       return;
     case GateType::T:
-      g.coeff[0] = static_cast<float>(std::polar(1.0, kPi / 4).real());
-      g.coeff[1] = static_cast<float>(std::polar(1.0, kPi / 4).imag());
-      return;
     case GateType::TDG:
-      g.coeff[0] = static_cast<float>(std::polar(1.0, -kPi / 4).real());
-      g.coeff[1] = static_cast<float>(std::polar(1.0, -kPi / 4).imag());
+    case GateType::P: {
+      const double angle = g.type == GateType::P ? params[0] :
+                           g.type == GateType::T ? kPi / 4 : -kPi / 4;
+      const C factor = std::polar(1.0, angle);
+      g.coeff[0] = static_cast<float>(factor.real());
+      g.coeff[1] = static_cast<float>(factor.imag());
       return;
-    case GateType::P:
-      g.coeff[0] = static_cast<float>(std::polar(1.0, params[0]).real());
-      g.coeff[1] = static_cast<float>(std::polar(1.0, params[0]).imag());
-      return;
+    }
   }
   throw std::invalid_argument("compqsim: unknown gate type (enum value " +
                               std::to_string(static_cast<unsigned>(g.type)) + ")");
@@ -157,10 +158,7 @@ void check_apply_args(const void* amps, std::size_t dim, const PreparedGate* gat
   }
   for (std::size_t i = 0; i < count; ++i) {
     const PreparedGate& g = gates[i];
-    if (!frontend::gate_type_is_valid(g.type)) {
-      throw std::invalid_argument("compqsim: unknown gate type (enum value " +
-                                  std::to_string(static_cast<unsigned>(g.type)) + ")");
-    }
+    const unsigned arity = frontend::gate_spec(g.type).arity;
     if (g.workspace_scale) {
       if (g.type != GateType::I || g.mask0 || g.mask1)
         throw std::invalid_argument("compqsim: workspace scale cannot have gate operands");
@@ -169,7 +167,6 @@ void check_apply_args(const void* amps, std::size_t dim, const PreparedGate* gat
     if (g.type == GateType::I) {
       throw std::invalid_argument("compqsim: prepared gates must not contain I (prepare_gates elides it)");
     }
-    const unsigned arity = frontend::gate_spec(g.type).arity;
     check_operand(g.q0, g.mask0, dim, "first");
     if (arity == 2) {
       check_operand(g.q1, g.mask1, dim, "second");

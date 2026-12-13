@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -19,32 +20,7 @@ struct GateSpec {
   unsigned num_params;   // 有效参数个数（params[0..num_params-1]）
 };
 
-// GateType 是否为已知枚举值（防手写 static_cast 越界值）。
-inline bool gate_type_is_valid(GateType type) {
-  switch (type) {
-    case GateType::X:
-    case GateType::Y:
-    case GateType::Z:
-    case GateType::H:
-    case GateType::S:
-    case GateType::T:
-    case GateType::RX:
-    case GateType::RY:
-    case GateType::RZ:
-    case GateType::CX:
-    case GateType::CZ:
-    case GateType::SWAP:
-    case GateType::I:
-    case GateType::SDG:
-    case GateType::TDG:
-    case GateType::P:
-    case GateType::U3:
-      return true;
-  }
-  return false;
-}
-
-// 返回 GateType 的签名；type 不在已知枚举值内时抛 std::invalid_argument。
+// GateType values are consecutive, starting at X = 0.
 inline const GateSpec& gate_spec(GateType type) {
   static constexpr GateSpec kSpecs[] = {
       {"X", 1, 0},   {"Y", 1, 0},    {"Z", 1, 0},   {"H", 1, 0},
@@ -54,7 +30,8 @@ inline const GateSpec& gate_spec(GateType type) {
       {"U3", 1, 3},
   };
   const auto index = static_cast<unsigned>(type);
-  if (!gate_type_is_valid(type)) {
+  static_assert(std::size(kSpecs) == static_cast<unsigned>(GateType::U3) + 1);
+  if (index >= std::size(kSpecs)) {
     throw std::invalid_argument("compqsim: unknown gate type (enum value " +
                                 std::to_string(index) + ")");
   }
@@ -65,10 +42,6 @@ inline const GateSpec& gate_spec(GateType type) {
 // 双位门操作数不同。Builder/parser 追加每个门时调用（配合共享追加函数，
 // 避免整条电路重复扫描）；电路级元数据检查由 validate_circuit 在最终边界完成。
 inline void check_gate_op(const GateOp& op, std::size_t num_qubits) {
-  if (!gate_type_is_valid(op.type)) {
-    throw std::invalid_argument("compqsim: unknown gate type (enum value " +
-                                std::to_string(static_cast<unsigned>(op.type)) + ")");
-  }
   const GateSpec& spec = gate_spec(op.type);
   if (op.qubits.size() != spec.arity) {
     throw std::invalid_argument(std::string("compqsim: gate ") + spec.name +

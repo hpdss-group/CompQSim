@@ -220,5 +220,11 @@ TEST_CASE("check_apply_args rejects forged prepared gates", "[executor][apply]")
   CHECK_THROWS_AS(check_apply_args(amps, 8, &bad, 1), std::invalid_argument);
   // 单比特门未用字段（q1/mask1 == 0）合法。
   CHECK_NOTHROW(check_apply_args(amps, 8, h.data(), h.size()));
+  bad = h[0];
+  bad.type = static_cast<GateType>(255);
+  CHECK_THROWS_AS(check_apply_args(amps, 8, &bad, 1), std::invalid_argument);
+  bad = h[0];
+  bad.workspace_scale = true;
+  CHECK_THROWS_AS(check_apply_args(amps, 8, &bad, 1), std::invalid_argument);
   CHECK_NOTHROW(check_apply_args(amps, 8, cx.data(), cx.size()));
 }

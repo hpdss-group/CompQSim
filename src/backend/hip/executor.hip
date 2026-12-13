@@ -192,6 +192,22 @@ __device__ __forceinline__ void stream_store(void* addr, T v) {
   __builtin_memcpy(addr, &v, sizeof(v));
 }
 
+template <bool Streaming, WorkspaceLayout Layout, typename Index>
+__device__ __forceinline__ float2 read_amp(ComplexView amps, Index i) {
+  if constexpr (Streaming && Layout == WorkspaceLayout::kAoS) {
+    float2 value;
+    stream_load<true>(value, amps.aos + i);
+    return value;
+  }
+  return load<Layout>(amps, i);
+}
+
+template <bool Streaming, WorkspaceLayout Layout, typename Index>
+__device__ __forceinline__ void write_amp(ComplexView amps, Index i, float2 value) {
+  if constexpr (Streaming && Layout == WorkspaceLayout::kAoS) stream_store<true>(amps.aos + i, value);
+  else store<Layout>(amps, i, value);
+}
+
 template <bool Streaming, WorkspaceLayout Layout, typename Op>
 __global__ void pair_adjacent_kernel(ComplexView amps, Op op) {
   // Both launches use full_blocks(dim) with exactly one thread per pair.
@@ -474,14 +490,12 @@ __global__ void rz_linear_kernel(ComplexView amps, float2 lo, float2 hi) {
 
 template <bool Streaming, WorkspaceLayout Layout>
 __device__ __forceinline__ void apply_phase(ComplexView amps, std::uint64_t i, float2 factor) {
-  if constexpr (Streaming && Layout == WorkspaceLayout::kAoS) {
-    float2 value;
-    stream_load<true>(value, amps.aos + i);
-    // Keep the original complex multiply's rounding order with non-temporal loads.
-    stream_store<true>(amps.aos + i, diagonal_fma(factor, value));
-  } else {
-    store<Layout>(amps, i, dmul(factor, load<Layout>(amps, i)));
-  }
+  const auto value = read_amp<Streaming, Layout>(amps, i);
+  // Preserve the original rounding order for each load policy.
+  if constexpr (Streaming && Layout == WorkspaceLayout::kAoS)
+    write_amp<Streaming, Layout>(amps, i, diagonal_fma(factor, value));
+  else
+    write_amp<Streaming, Layout>(amps, i, dmul(factor, value));
 }
 
 // 相位族（Z/S/SDG/T/TDG/P）稀疏条件版：目标位=1 时乘因子。
@@ -695,14 +709,8 @@ __global__ void affected_two_bit_kernel(ComplexView amps, std::uint32_t first_ma
     exchange_at<Streaming, Layout>(amps, i, j);
   } else {
     const auto i = expanded | first_mask | second_mask;
-    if constexpr (Streaming && Layout == WorkspaceLayout::kAoS) {
-      float2 value;
-      stream_load<true>(value, amps.aos + i);
-      stream_store<true>(amps.aos + i, make_float2(-value.x, -value.y));
-    } else {
-      const auto value = load<Layout>(amps, i);
-      store<Layout>(amps, i, make_float2(-value.x, -value.y));
-    }
+    const auto value = read_amp<Streaming, Layout>(amps, i);
+    write_amp<Streaming, Layout>(amps, i, make_float2(-value.x, -value.y));
   }
   return;
 }
@@ -1326,8 +1334,7 @@ __global__ void sparse_phase_kernel(ComplexView amps, SparsePhases terms,
     #pragma unroll
     for (unsigned t = 0; t < Width; ++t) {
       const auto index = k | (t & 1 ? high : 0) | (t & 2 ? low : 0);
-      if constexpr (Streaming) stream_load<true>(values[t], amps.aos + index);
-      else values[t] = load<Layout>(amps, index);
+      values[t] = read_amp<Streaming, Layout>(amps, index);
     }
   }
   const auto x = k | 0x80000000u;
@@ -1350,8 +1357,7 @@ __global__ void sparse_phase_kernel(ComplexView amps, SparsePhases terms,
     #pragma unroll
     for (unsigned t = 0; t < Width; ++t) {
       const auto index = k | (t & 1 ? high : 0) | (t & 2 ? low : 0);
-      if constexpr (Streaming) stream_store<true>(amps.aos + index, values[t]);
-      else store<Layout>(amps, index, values[t]);
+      write_amp<Streaming, Layout>(amps, index, values[t]);
     }
   }
   return;
@@ -1372,8 +1378,7 @@ __global__ void phase_run_kernel(ComplexView amps, std::uint64_t dim, const Phas
     #pragma unroll
     for (unsigned t = 0; t < Width; ++t) {
       const auto j = k | (t & 1 ? first : 0) | (t & 2 ? second : 0);
-      if constexpr (Streaming) stream_load<true>(values[t], amps.aos + j);
-      else values[t] = load<Layout>(amps, j);
+      values[t] = read_amp<Streaming, Layout>(amps, j);
     }
     for (unsigned j = 0; j < program.size; ++j) {
       const auto& term = program.terms[j];
@@ -1388,8 +1393,7 @@ __global__ void phase_run_kernel(ComplexView amps, std::uint64_t dim, const Phas
     #pragma unroll
     for (unsigned t = 0; t < Width; ++t) {
       const auto j = k | (t & 1 ? first : 0) | (t & 2 ? second : 0);
-      if constexpr (Streaming) stream_store<true>(amps.aos + j, values[t]);
-      else store<Layout>(amps, j, values[t]);
+      write_amp<Streaming, Layout>(amps, j, values[t]);
     }
   }
   return;
@@ -1707,8 +1711,7 @@ __global__ void mix_run_kernel(ComplexView amps, std::uint64_t dim, Program prog
           else k |= program.rotation.mask;
         }
       address[j] = k;
-      if constexpr (Streaming) stream_load<true>(tile[j], amps.aos + k);
-      else tile[j] = load<Layout>(amps, k);
+      tile[j] = read_amp<Streaming, Layout>(amps, k);
     }
     if constexpr (std::is_same_v<Program, ExtendedMix>) {
       // The control may itself be a later rotation axis. Use each input pair's index.
@@ -1737,8 +1740,7 @@ __global__ void mix_run_kernel(ComplexView amps, std::uint64_t dim, Program prog
     }
     #pragma unroll
     for (unsigned j = 0; j < size; ++j) {
-      if constexpr (Streaming) stream_store<true>(amps.aos + address[j], tile[j]);
-      else store<Layout>(amps, address[j], tile[j]);
+      write_amp<Streaming, Layout>(amps, address[j], tile[j]);
     }
   }
   return;

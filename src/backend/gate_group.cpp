@@ -66,6 +66,16 @@ PreparedGateGroup::PreparedGateGroup(const Stage& stage, std::uint32_t block_qub
   }
   gates_ = prepare_gates(local_ops, ws_qubits_);
   if (common_phase) *common_phase *= stage_phase;
+  // A fully local batch has no group-dependent choices or scale callbacks.
+  // Keep the ordered gate array itself as the only representation.
+  if (gates_.size() == operations_.size()) {
+    for (std::size_t i = 0; i < operations_.size(); ++i) {
+      const auto& op = operations_[i];
+      if (op.select_bits[0] != kNoQubit || op.select_bits[1] != kNoQubit ||
+          op.effects[0].kind != Effect::Kind::Gate || op.effects[0].index != i) return;
+    }
+    operations_.clear();
+  }
 }
 
 }  // namespace compqsim

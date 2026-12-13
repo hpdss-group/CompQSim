@@ -64,8 +64,7 @@ void GroupOperation::submit_gates() {
   gates_->submit(*it_, group_,
       [this](const PreparedGate* gates, std::size_t count, std::uint32_t qubits) {
         context_->apply_gates_ws(gates, count, qubits);
-      },
-      [this](std::complex<double> factor) { context_->scale_working_set(factor); });
+      });
 }
 
 void GroupOperation::start_gates() {

@@ -3,6 +3,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "backend/executor.hpp"
@@ -21,11 +22,18 @@ class PreparedGateGroup {
   PreparedGateGroup(const Stage& stage, std::uint32_t block_qubits,
                     std::complex<double>* common_phase = nullptr);
 
+  // Emit scalar identities in order with local gates, after resolving the
+  // outer bits. A separate scale callback requests the split reference path.
   // groups must describe the layout of the stage passed to the constructor.
-  template<class ApplyGates, class Scale>
+  template<class ApplyGates, class Scale = std::nullptr_t>
   void submit(const BlockGroupIterator& groups, std::uint64_t group,
-              ApplyGates&& apply_gates, Scale&& scale) const {
+              ApplyGates&& apply_gates, Scale&& scale = nullptr) const {
+    if (operations_.empty()) {
+      if (!gates_.empty()) apply_gates(gates_.data(), gates_.size(), ws_qubits_);
+      return;
+    }
     std::vector<PreparedGate> batch;
+    batch.reserve(operations_.size());
     const auto flush = [&] {
       if (!batch.empty()) {
         apply_gates(batch.data(), batch.size(), ws_qubits_);
@@ -42,8 +50,13 @@ class PreparedGateGroup {
       if (effect.kind == Effect::Kind::Gate) {
         batch.push_back(gates_[effect.index]);
       } else if (effect.kind == Effect::Kind::Scale) {
-        flush();
-        scale(scales_[effect.index]);
+        const auto f = scales_[effect.index];
+        if constexpr (std::is_same_v<Scale, std::nullptr_t>) {
+          batch.push_back(prepare_scale(f.real(), f.imag()));
+        } else {
+          flush();
+          scale(f);
+        }
       }
     }
     flush();

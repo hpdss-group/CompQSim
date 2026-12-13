@@ -161,6 +161,11 @@ void check_apply_args(const void* amps, std::size_t dim, const PreparedGate* gat
       throw std::invalid_argument("compqsim: unknown gate type (enum value " +
                                   std::to_string(static_cast<unsigned>(g.type)) + ")");
     }
+    if (g.workspace_scale) {
+      if (g.type != GateType::I || g.mask0 || g.mask1)
+        throw std::invalid_argument("compqsim: workspace scale cannot have gate operands");
+      continue;
+    }
     if (g.type == GateType::I) {
       throw std::invalid_argument("compqsim: prepared gates must not contain I (prepare_gates elides it)");
     }

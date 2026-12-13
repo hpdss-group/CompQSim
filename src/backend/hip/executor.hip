@@ -133,6 +133,19 @@ struct RZOp {
 
 // ---- 遍历骨架：grid-stride 连续遍历 + 条件判断（命中线程计算） ----
 
+template <WorkspaceLayout Layout, typename Op, typename Index>
+__device__ __forceinline__ void apply_pair(ComplexView amps, Index i, Index j, const Op& op) {
+  if constexpr (Layout == WorkspaceLayout::kAoS) {
+    op(amps.aos[i], amps.aos[j]);
+  } else {
+    auto a = load<Layout>(amps, i);
+    auto b = load<Layout>(amps, j);
+    op(a, b);
+    store<Layout>(amps, i, a);
+    store<Layout>(amps, j, b);
+  }
+}
+
 template <WorkspaceLayout Layout, typename Op>
 __global__ void pair_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t mask, Op op) {
   const std::uint64_t total =
@@ -142,15 +155,7 @@ __global__ void pair_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t m
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
     if ((i & mask) == 0) {  // 每对 (i, i|mask) 只在目标位=0 的线程处理一次
-      if constexpr (Layout == WorkspaceLayout::kAoS) {
-        op(amps.aos[i], amps.aos[i | mask]);
-      } else {
-        float2 a = load<Layout>(amps, i);
-        float2 b = load<Layout>(amps, i | mask);
-        op(a, b);
-        store<Layout>(amps, i, a);
-        store<Layout>(amps, i | mask, b);
-      }
+      apply_pair<Layout>(amps, i, i | mask, op);
     }
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type，显式 return 消除
@@ -188,33 +193,31 @@ __device__ __forceinline__ void stream_store(void* addr, T v) {
 }
 
 template <bool Streaming, WorkspaceLayout Layout, typename Op>
-__global__ void pair_adjacent_kernel(ComplexView amps, std::uint32_t count, Op op) {
-  const std::uint32_t stride = gridDim.x * blockDim.x;
-  for (std::uint32_t k = blockIdx.x * blockDim.x + threadIdx.x; k < count; k += stride) {
-    const std::uint32_t i = 2 * k;
-    if constexpr (Layout == WorkspaceLayout::kAoS) {
-      auto* p = __builtin_assume_aligned(amps.aos + i, alignof(float4));
-      float4 packed;
-      stream_load<Streaming>(packed, p);
-      auto a = make_float2(packed.x, packed.y);
-      auto b = make_float2(packed.z, packed.w);
-      op(a, b);
-      packed = make_float4(a.x, a.y, b.x, b.y);
-      stream_store<Streaming>(p, packed);
-    } else {
-      auto* rp = __builtin_assume_aligned(amps.real + i, alignof(float2));
-      auto* ip = __builtin_assume_aligned(amps.imaginary + i, alignof(float2));
-      float2 re, im;
-      __builtin_memcpy(&re, rp, sizeof(re));
-      __builtin_memcpy(&im, ip, sizeof(im));
-      auto a = make_float2(re.x, im.x);
-      auto b = make_float2(re.y, im.y);
-      op(a, b);
-      re = make_float2(a.x, b.x);
-      im = make_float2(a.y, b.y);
-      __builtin_memcpy(rp, &re, sizeof(re));
-      __builtin_memcpy(ip, &im, sizeof(im));
-    }
+__global__ void pair_adjacent_kernel(ComplexView amps, Op op) {
+  // Both launches use full_blocks(dim) with exactly one thread per pair.
+  const std::uint32_t i = 2u * (blockIdx.x * blockDim.x + threadIdx.x);
+  if constexpr (Layout == WorkspaceLayout::kAoS) {
+    auto* p = __builtin_assume_aligned(amps.aos + i, alignof(float4));
+    float4 packed;
+    stream_load<Streaming>(packed, p);
+    auto a = make_float2(packed.x, packed.y);
+    auto b = make_float2(packed.z, packed.w);
+    op(a, b);
+    packed = make_float4(a.x, a.y, b.x, b.y);
+    stream_store<Streaming>(p, packed);
+  } else {
+    auto* rp = __builtin_assume_aligned(amps.real + i, alignof(float2));
+    auto* ip = __builtin_assume_aligned(amps.imaginary + i, alignof(float2));
+    float2 re, im;
+    __builtin_memcpy(&re, rp, sizeof(re));
+    __builtin_memcpy(&im, ip, sizeof(im));
+    auto a = make_float2(re.x, im.x);
+    auto b = make_float2(re.y, im.y);
+    op(a, b);
+    re = make_float2(a.x, b.x);
+    im = make_float2(a.y, b.y);
+    __builtin_memcpy(rp, &re, sizeof(re));
+    __builtin_memcpy(ip, &im, sizeof(im));
   }
   return;
 }
@@ -335,14 +338,8 @@ __global__ void pair_compact_kernel(ComplexView amps, std::uint32_t count, std::
       else op(a, b);
       stream_store<Streaming>(amps.aos + i, a);
       stream_store<Streaming>(amps.aos + j, b);
-    } else if constexpr (Layout == WorkspaceLayout::kAoS) {
-      op(amps.aos[i], amps.aos[j]);
     } else {
-      auto a = load<Layout>(amps, i);
-      auto b = load<Layout>(amps, j);
-      op(a, b);
-      store<Layout>(amps, i, a);
-      store<Layout>(amps, j, b);
+      apply_pair<Layout>(amps, i, j, op);
     }
     if constexpr (ExactGrid) return;
   }
@@ -465,14 +462,13 @@ bool vector_aos_eligible(ComplexView amps, std::size_t dim) {
          reinterpret_cast<std::uintptr_t>(amps.aos) % alignof(float4) == 0;
 }
 
-__global__ void rz_linear_kernel(ComplexView amps, std::uint32_t dim, std::uint32_t mask,
-                                 float2 lo, float2 hi) {
-  const auto stride = gridDim.x * blockDim.x;
-  for (auto i = blockIdx.x * blockDim.x + threadIdx.x; i < dim; i += stride) {
-    const auto factor = (i & mask) != 0 ? hi : lo;
-    const auto value = load<WorkspaceLayout::kSoA>(amps, i);
-    store<WorkspaceLayout::kSoA>(amps, i, diagonal_fma(factor, value));
-  }
+__global__ void rz_linear_kernel(ComplexView amps, float2 lo, float2 hi) {
+  // Highest-bit SoA launch: the two halves are exactly one grid apart.
+  const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+  const auto j = i + gridDim.x * blockDim.x;
+  constexpr auto layout = WorkspaceLayout::kSoA;
+  store<layout>(amps, i, diagonal_fma(lo, load<layout>(amps, i)));
+  store<layout>(amps, j, diagonal_fma(hi, load<layout>(amps, j)));
   return;
 }
 
@@ -520,15 +516,14 @@ __global__ void phase_compact_kernel(ComplexView amps, std::uint32_t count,
 // 相位族 select 版（目标位 q0==0 专用）：连续写回，按位选择复乘因子。
 // 未命中的槽位也执行原来的 (1,0) 复乘。
 template <WorkspaceLayout Layout>
-__global__ void phase_select_kernel(ComplexView amps, std::uint64_t dim, std::uint64_t mask,
-                                    float2 factor) {
+__global__ void phase_select_kernel(ComplexView amps, std::uint64_t dim, float2 factor) {
   const std::uint64_t total =
       static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
   const std::uint64_t tid =
       static_cast<std::uint64_t>(blockIdx.x) * static_cast<std::uint64_t>(blockDim.x) +
       static_cast<std::uint64_t>(threadIdx.x);
   for (std::uint64_t i = tid; i < dim; i += total) {
-    const bool hit = (i & mask) != 0;
+    const bool hit = (i & 1u) != 0;
     const auto f = hit ? factor : make_float2(1.0f, 0.0f);
     store<Layout>(amps, i, dmul(f, load<Layout>(amps, i)));
   }
@@ -559,6 +554,17 @@ __device__ __forceinline__ void exchange_pair(float2* left, float2* right) {
   stream_load<Streaming>(b, right);
   stream_store<Streaming>(left, b);
   stream_store<Streaming>(right, a);
+}
+
+template <bool Streaming, WorkspaceLayout Layout, typename Index, typename OtherIndex>
+__device__ __forceinline__ void exchange_at(ComplexView amps, Index i, OtherIndex j) {
+  if constexpr (Layout == WorkspaceLayout::kAoS) {
+    exchange_pair<Streaming>(amps.aos + i, amps.aos + j);
+  } else {
+    const auto a = load<Layout>(amps, i);
+    store<Layout>(amps, i, load<Layout>(amps, j));
+    store<Layout>(amps, j, a);
+  }
 }
 
 // Neighboring lanes keep their amplitude index on each side of a long
@@ -670,13 +676,7 @@ __global__ void cx_compact_kernel(ComplexView amps, std::uint64_t pair_count,
     const std::uint64_t i = (k & lower_bits) | ((k & middle_bits) << 1) |
                             ((k & upper_bits) << 2) | c_mask;
     const std::uint64_t j = i | t_mask;
-    if constexpr (Layout == WorkspaceLayout::kAoS) {
-      exchange_pair<Streaming>(amps.aos + i, amps.aos + j);
-    } else {
-      const float2 t = load<Layout>(amps, i);
-      store<Layout>(amps, i, load<Layout>(amps, j));
-      store<Layout>(amps, j, t);
-    }
+    exchange_at<Streaming, Layout>(amps, i, j);
   }
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
@@ -692,13 +692,7 @@ __global__ void affected_two_bit_kernel(ComplexView amps, std::uint32_t first_ma
   if constexpr (Exchange) {
     const auto i = expanded | first_mask;
     const auto j = expanded | second_mask;
-    if constexpr (Layout == WorkspaceLayout::kAoS) {
-      exchange_pair<Streaming>(amps.aos + i, amps.aos + j);
-    } else {
-      const auto value = load<Layout>(amps, i);
-      store<Layout>(amps, i, load<Layout>(amps, j));
-      store<Layout>(amps, j, value);
-    }
+    exchange_at<Streaming, Layout>(amps, i, j);
   } else {
     const auto i = expanded | first_mask | second_mask;
     if constexpr (Streaming && Layout == WorkspaceLayout::kAoS) {
@@ -875,7 +869,7 @@ void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op
   if constexpr (Layout == WorkspaceLayout::kAoS && std::is_same_v<Op, U3Op>) {
     if (g.q0 == 0 && vector_aos_eligible(amps, dim)) {
       pair_adjacent_kernel<Streaming, Layout, U3RoundedOp><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
-          amps, static_cast<std::uint32_t>(dim / 2), U3RoundedOp{op});
+          amps, U3RoundedOp{op});
       check_launch(hipGetLastError(), what);
       return;
     }
@@ -883,7 +877,7 @@ void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op
   if (independent_fma && g.q0 == 0 && vector_aligned &&
       dim >= (std::uint64_t{1} << 18) && dim <= (std::uint64_t{1} << 32)) {
     pair_adjacent_kernel<Streaming, Layout, Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
-        amps, static_cast<std::uint32_t>(dim / 2), op);
+        amps, op);
     check_launch(hipGetLastError(), what);
     return;
   }
@@ -934,7 +928,7 @@ void launch_phase(ComplexView amps, std::size_t dim, const PreparedGate& g, hipS
       }
     }
     phase_select_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
-        amps, dim, g.mask0, factor);
+        amps, dim, factor);
     check_launch(hipGetLastError(), "phase-select kernel launch");
   } else {
     const bool small = dim <= (std::uint64_t{1} << 16);
@@ -1148,18 +1142,6 @@ static_assert(fusion_blocks(std::uint64_t{1} << 34) * std::uint64_t{kBlockThread
               (std::uint64_t{1} << 31));
 
 template <bool Streaming, WorkspaceLayout Layout>
-__device__ __forceinline__ void permutation_exchange(ComplexView amps, std::uint64_t i,
-                                                     std::uint64_t j) {
-  if constexpr (Layout == WorkspaceLayout::kAoS) {
-    exchange_pair<Streaming>(amps.aos + i, amps.aos + j);
-  } else {
-    const auto a = load<Layout>(amps, i);
-    store<Layout>(amps, i, load<Layout>(amps, j));
-    store<Layout>(amps, j, a);
-  }
-}
-
-template <bool Streaming, WorkspaceLayout Layout>
 __global__ void permutation_run_kernel(ComplexView amps, std::uint64_t dim, PermutationProgram p) {
   const bool two = p.target[1] != 0;
   const auto count = dim >> (two ? 2 : 1);
@@ -1177,10 +1159,10 @@ __global__ void permutation_run_kernel(ComplexView amps, std::uint64_t dim, Perm
     auto flip = __builtin_parityll(x & p.control[0]) ? p.target[0] : 0;
     if (two && __builtin_parityll(x & p.control[1])) flip ^= p.target[1];
     if (!flip) continue;
-    permutation_exchange<Streaming, Layout>(amps, i, i ^ flip);
+    exchange_at<Streaming, Layout>(amps, i, i ^ flip);
     if (two) {
       const auto j = i ^ (flip == p.target[0] ? p.target[1] : p.target[0]);
-      permutation_exchange<Streaming, Layout>(amps, j, j ^ flip);
+      exchange_at<Streaming, Layout>(amps, j, j ^ flip);
     }
   }
   return;
@@ -1202,7 +1184,7 @@ __global__ void cx_ladder_kernel(ComplexView amps, std::uint64_t dim, LadderPass
   for (auto i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < dim; i += stride) {
     const auto j = ladder_partner<Left>(static_cast<std::uint32_t>(i), pass);
-    if (i < j) permutation_exchange<Streaming, Layout>(amps, i, j);
+    if (i < j) exchange_at<Streaming, Layout>(amps, i, j);
   }
   return;
 }
@@ -1225,7 +1207,7 @@ __global__ void reflected_kernel(ComplexView amps, std::uint64_t dim, ReflectedP
          i < dim; i += stride) {
       const auto x = static_cast<std::uint32_t>(i);
       const auto j = reflected_index(x, p);
-      if (i < j) permutation_exchange<Streaming, Layout>(amps, i, j);
+      if (i < j) exchange_at<Streaming, Layout>(amps, i, j);
     }
     return;
   }
@@ -1773,7 +1755,10 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
     static_assert(MixProgram::max_width == 4);
     const dim3 grid(fusion_blocks(dim >> p.width));
     switch (p.width) {
-      case 1: mix_run_kernel<Streaming, Layout, 1><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
+      case 1:
+        if constexpr (!std::is_same_v<Program, AxialMix>)
+          mix_run_kernel<Streaming, Layout, 1><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets);
+        break;
       case 2: mix_run_kernel<Streaming, Layout, 2><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
       case 3: mix_run_kernel<Streaming, Layout, 3><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
       case 4: mix_run_kernel<Streaming, Layout, 4><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
@@ -1918,7 +1903,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
           // The highest bit produces long contiguous ranges with the same phase.
           if (g.mask0 == dim / 2 && dim >= (std::uint64_t{1} << 22) && dim < (std::uint64_t{1} << 32)) {
             rz_linear_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
-                amps, static_cast<std::uint32_t>(dim), static_cast<std::uint32_t>(g.mask0), lo, hi);
+                amps, lo, hi);
             check_launch(hipGetLastError(), "RZ linear kernel launch");
             break;
           }

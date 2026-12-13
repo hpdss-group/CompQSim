@@ -118,7 +118,7 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
   if constexpr (!Shifted) {
     int extent=CS;
     d_QABS_4(extent,reinterpret_cast<byte*>(words+count),reinterpret_cast<byte*>(words),
-             half,std::numeric_limits<float>::infinity());
+             half);
     __syncthreads();
   }
   // The deterministic Real carrier uses BIT/RZE. Generic also permits Rice.

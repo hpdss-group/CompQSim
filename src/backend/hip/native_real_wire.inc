@@ -107,8 +107,7 @@ static __global__ __launch_bounds__(TPB) void gather_labels(
   }
   __syncthreads();
   int extent = CS;
-  d_QABS_4(extent, reinterpret_cast<byte*>(original), reinterpret_cast<byte*>(symbols), bound,
-           std::numeric_limits<float>::infinity());
+  d_QABS_4(extent, reinterpret_cast<byte*>(original), reinterpret_cast<byte*>(symbols), bound);
   __syncthreads();
   for (unsigned i = threadIdx.x; i < real::kChunkScalars; i += TPB) labels[start + i] = symbols[i];
 }

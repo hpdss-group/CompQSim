@@ -75,21 +75,19 @@ __global__ void reduce_final(const Reduction* partial, unsigned count, Reduction
   reduce_final_partials(partial, count, out, shared);
 }
 
+// Match complex<double> / double with separately rounded divisions.
+__device__ inline void set_projection(QualityReduction& result, const Reduction& sums) {
+  const bool valid = !sums.flags[0] && sums.value[0] > 0.0;
+  result.projection[0] = valid ? __ddiv_rn(sums.value[2], sums.value[0]) : 0.0;
+  result.projection[1] = valid ? __ddiv_rn(sums.value[3], sums.value[0]) : 0.0;
+}
+
 __device__ void project_partials(const Reduction* partial, unsigned count,
                                  QualityReduction* out, Reduction* shared) {
   Reduction local{};
   for (unsigned i = threadIdx.x; i < count; i += kThreads) combine(local, partial[i]);
   finish_partial(local, shared, &out->sums);
-  if (threadIdx.x == 0) {
-    out->projection[0] = 0.0;
-    out->projection[1] = 0.0;
-    if (!shared[0].flags[0] && shared[0].value[0] > 0.0) {
-      // Match std::complex<double> / double: separate rounded component
-      // divisions, not multiplication by an approximate reciprocal.
-      out->projection[0] = __ddiv_rn(shared[0].value[2], shared[0].value[0]);
-      out->projection[1] = __ddiv_rn(shared[0].value[3], shared[0].value[0]);
-    }
-  }
+  if (threadIdx.x == 0) set_projection(*out, shared[0]);
 }
 
 __global__ void reduce_quality_moments(const Reduction* partial, unsigned count,

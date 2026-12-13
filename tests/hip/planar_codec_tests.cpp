@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "backend/hip/native_codec/batch_codec.hpp"
 #include "backend/hip/planar_codec.hpp"
 #include "hip/support/device_test_buffer.hpp"
 #include "hip/support/hip_context.hpp"
@@ -67,6 +68,161 @@ void check_bits(const std::vector<C>& a, const std::vector<C>& b) {
   CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(C)) == 0);
 }
 }  // namespace
+
+TEST_CASE("native BIT/RZE chunks keep their wire representation with or without a tail",
+          "[hip][codec][native]") {
+  test::HipContext context;
+  const auto stream = context.stream();
+  constexpr float bound = 1.f / 256;
+  constexpr std::size_t chunk = 4096;
+  // Keep the first two slabs identical with raw and compressed tails.
+  // The odd length also exercises the partial vector of the inverse BIT.
+  std::vector<float> input(2 * chunk);
+  for (std::size_t i = chunk; i < input.size(); ++i)
+    if (i % 17) input[i] = float(int(i % 251) - 125) * (2 * bound);
+  std::vector<unsigned char> prefix;
+  for (const auto tail : {0u, 2u, 515u}) {
+    input.resize(2 * chunk + tail, 0.5f);
+    backend::hip::native_codec::BatchCodecF32 codec(input.size(), 1, stream);
+    DeviceTestBuffer<float> src(input.size()), dst(input.size());
+    DeviceTestBuffer<unsigned char> packet(codec.memory_requirements().packet_stride);
+    src.upload(input, stream);
+    std::size_t length = 0;
+    codec.submit_compression(src.pointer, packet.pointer, 1, bound);
+    codec.finish_compression(&length);
+    REQUIRE(length < input.size() * sizeof(float));
+    codec.submit_decompression(packet.pointer, &length, dst.pointer, 1, bound);
+    codec.finish_decompression();
+    const auto result = dst.read(stream);
+    CHECK(std::memcmp(input.data(), result.data(), input.size() * sizeof(float)) == 0);
+
+    const auto bytes = packet.read(stream);
+    const std::size_t start = 16 + (tail ? 3 : 2) * sizeof(std::uint16_t);
+    std::uint16_t sizes[2];
+    std::memcpy(sizes, bytes.data() + 16, sizeof(sizes));
+    REQUIRE(sizes[0] == 2);
+    REQUIRE(start + sizes[0] + sizes[1] <= length);
+    const auto first = bytes.begin() + start;
+    const std::vector<unsigned char> data(first, first + sizes[0] + sizes[1]);
+    if (tail == 515) CHECK(length - start - data.size() < tail * sizeof(float));
+    if (!tail) prefix = data;
+    else CHECK(data == prefix);
+
+    // A malformed frame must fail even when the batch has a tail.
+    auto corrupt = bytes;
+    corrupt[start] ^= 1;
+    packet.upload(corrupt, stream);
+    int status = 0;
+    codec.submit_decompression(packet.pointer, &length, dst.pointer, 1, bound);
+    CHECK_THROWS_AS(codec.finish_decompression(&status), std::runtime_error);
+
+    // Keep the directory sum valid but shorten the first frame to one byte.
+    corrupt = bytes;
+    corrupt[16] = 1;
+    corrupt.erase(corrupt.begin() + start);
+    corrupt.push_back(0);
+    packet.upload(corrupt, stream);
+    const auto shortened = length - 1;
+    codec.submit_decompression(packet.pointer, &shortened, dst.pointer, 1, bound);
+    CHECK_THROWS_AS(codec.finish_decompression(&status), std::runtime_error);
+    packet.upload(bytes, stream);
+    codec.submit_decompression(packet.pointer, &length, dst.pointer, 1, bound);
+    codec.finish_decompression(&status);
+    CHECK(status == 0);
+  }
+}
+
+TEST_CASE("batch preflight isolates malformed directory and Rice groups before writing",
+          "[hip][codec][native]") {
+  test::HipContext context;
+  constexpr std::size_t n = 4096, count = 3;
+  constexpr float bound = 0.125f;
+  backend::hip::native_codec::BatchCodecF32 codec(n, count, context.stream());
+  const auto stride = codec.memory_requirements().packet_stride;
+  // One chunk, eight groups. Each group has k=0 and 512 unary delimiters.
+  constexpr std::uint16_t extent = 16 + 8 * 65;
+  constexpr std::size_t bytes = 18 + extent;
+  std::vector<unsigned char> data(count * stride);
+  for (std::size_t i = 0; i < count; ++i) {
+    auto* packet = data.data() + i * stride;
+    const std::uint64_t raw = n * sizeof(float);
+    const std::uint32_t rice = 0x45434952;
+    const std::uint16_t entry = 0x8000u | extent;
+    std::memcpy(packet, &raw, 8);
+    std::memcpy(packet + 8, &bound, 4);
+    std::memcpy(packet + 12, &rice, 4);
+    std::memcpy(packet + 16, &entry, 2);
+    for (std::uint16_t g = 0; g < 8; ++g) {
+      const std::uint16_t offset = 16 + 65 * g;
+      std::memcpy(packet + 18 + 2 * g, &offset, 2);
+      std::memset(packet + 18 + offset + 1, 0xff, 64);
+    }
+  }
+  data[stride + 16] ^= 1;           // Sum of extents disagrees with the supplied length.
+  data[2 * stride + bytes - 1] ^= 1; // Last group has only 511 delimiters.
+  DeviceTestBuffer<unsigned char> encoded(data.size());
+  DeviceTestBuffer<float> output(count * n);
+  encoded.upload(data, context.stream());
+  std::vector<float> expected(count * n, -7.f);
+  output.upload(expected, context.stream());
+  const std::size_t lengths[] = {bytes, bytes, bytes};
+  int status[count]{};
+  codec.submit_decompression(encoded.pointer, lengths, output.pointer, count, bound);
+  codec.finish_decompression(status);
+  CHECK(status[0] == 0);
+  CHECK(status[1] != 0);
+  CHECK(status[2] != 0);
+  std::fill_n(expected.begin(), n, 0.f);
+  CHECK(output.read(context.stream()) == expected);
+}
+
+TEST_CASE("native reload rejects a bad second worker packet and reuses both workers",
+          "[hip][codec][native]") {
+  test::HipContext context;
+  const auto stream = context.stream();
+  constexpr std::size_t n = 1u << 16, count = 4, stride = n * sizeof(C) + 8;
+  constexpr auto layout = WorkspaceLayout::kAoS;
+  PlanarCodec codec(n, stream, layout, compression::kCodecNative, count);
+  DeviceTestBuffer<std::byte> packets(count * stride);
+  DeviceTestBuffer<C> output(count * (n + 1) + 1);
+  std::vector<std::byte> bytes(packets.count);
+  const std::vector<C> sentinel(output.count, C(-7.f, 19.f));
+  auto expected = sentinel;
+  std::vector<compression::BlockMeta> meta(count);
+  std::vector<backend::hip::NativeDecodeItem> items;
+  for (std::size_t i = 0; i < count; ++i) {
+    // Odd packet addresses and one complex guard between outputs exercise both scatter alignments.
+    const auto src = i * stride + 1, dst = i * (n + 1) + 1;
+    for (std::size_t j = 0; j < n; ++j)
+      expected[dst + j] = C(float(int(j % 9) - 4) / 64, float(i + 1) / 128);
+    const auto fixture = test::make_native_packet_fixture(expected.data() + dst, n, layout, stream, 1.f / 1024);
+    meta[i] = fixture.meta;
+    std::copy(fixture.payload.begin(), fixture.payload.end(), bytes.begin() + src);
+    items.push_back({&meta[i], packets.pointer + src, {reinterpret_cast<float2*>(output.pointer + dst)}});
+  }
+  output.upload(sentinel, stream);
+  auto& last_header = bytes[(count - 1) * stride + 1];
+  last_header ^= std::byte{1};
+  packets.upload(bytes, stream);
+  CHECK_THROWS_AS(codec.decode_native_batch(items), std::invalid_argument);
+  check_bits(output.read(stream), sentinel);
+  last_header ^= std::byte{1};
+
+  // An inner error on worker zero must not strand worker one either.
+  std::uint16_t extent;
+  std::memcpy(&extent, bytes.data() + 1 + 16, sizeof(extent));
+  REQUIRE(extent < 16384);
+  auto& footer = bytes[1 + 16 + 2 * (n * sizeof(C) / 16384) + extent - 1];
+  footer ^= std::byte{1};
+  packets.upload(bytes, stream);
+  CHECK_THROWS_AS(codec.decode_native_batch(items), std::runtime_error);
+  check_bits(output.read(stream), sentinel);
+
+  footer ^= std::byte{1};
+  packets.upload(bytes, stream);
+  REQUIRE(codec.decode_native_batch(items) == count);
+  check_bits(output.read(stream), expected);
+}
 
 TEST_CASE("budget preview commits a native packet and independently reloads its certified moments",
           "[hip][codec][native]") {

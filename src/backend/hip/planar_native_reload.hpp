@@ -1,6 +1,8 @@
 #pragma once
 
+#include <exception>
 #include <string>
+#include <cstdint>
 
 #include "backend/hip/planar_native_batch.hpp"
 #include "backend/hip/planar_selection.hpp"
@@ -37,9 +39,16 @@ __global__ void gather_native_reload(NativeReloadBatch<Width> batch, unsigned ch
     invalid[plane] = !valid_native_packet(input.packet, input.bytes, values, input.bound);
   if (!packets) return;
   auto* packet = packets + plane * stride;
-  for (std::size_t i = std::size_t(blockIdx.y) * blockDim.x + threadIdx.x;
-       i < input.bytes; i += std::size_t(gridDim.y) * blockDim.x)
-    packet[i] = input.packet[i];
+  // Packet payloads may be unaligned. Only read complete vectors,
+  // then let the first stripe copy the final partial vector.
+  const auto tid = std::size_t(blockIdx.y) * blockDim.x + threadIdx.x;
+  const auto step = std::size_t(gridDim.y) * blockDim.x;
+  for (auto i = tid; i < input.bytes / 8; i += step)
+    __builtin_memcpy(packet + 8 * i, input.packet + 8 * i, 8);
+  if (tid < input.bytes % 8) {
+    const auto tail = input.bytes - 1 - tid;
+    packet[tail] = input.packet[tail];
+  }
 }
 
 template<std::size_t Width>
@@ -48,9 +57,19 @@ __global__ void scatter_native_reload(NativeReloadBatch<Width> batch, const floa
   const unsigned plane = blockIdx.x;
   auto* output = batch.planes[plane].output;
   const auto* input = decoded + plane * values;
-  for (std::size_t i = std::size_t(blockIdx.y) * blockDim.x + threadIdx.x;
-       i < values; i += std::size_t(gridDim.y) * blockDim.x)
-    output[i] = input[i];
+  const auto tid = std::size_t(blockIdx.y) * blockDim.x + threadIdx.x;
+  const auto step = std::size_t(gridDim.y) * blockDim.x;
+  // Native planes contain 65536 or 131072 floats. Output alignment can vary.
+  const auto both = reinterpret_cast<std::uintptr_t>(input) |
+                    reinterpret_cast<std::uintptr_t>(output);
+  if (!(both & 15u)) {
+    auto* dst = static_cast<float*>(__builtin_assume_aligned(output, 16));
+    const auto* src = static_cast<const float*>(__builtin_assume_aligned(input, 16));
+    for (auto i = tid; i < values / 4; i += step)
+      __builtin_memcpy(dst + 4 * i, src + 4 * i, 16);
+  } else {
+    for (auto i = tid; i < values; i += step) output[i] = input[i];
+  }
 }
 
 struct NativeReloadResult {
@@ -60,7 +79,7 @@ struct NativeReloadResult {
 // The caller validates descriptors and lends both slots and the producer fence
 // exclusively through completion.
 // The operator orders worker reads after the producer, checks native decode,
-// then publishes output. PFPL singleton slots use the existing scalar route.
+// then publishes output. Singleton slots use the existing scalar route.
 template<std::size_t Width, class DecodeSingleton>
 NativeReloadResult reload_native_batches(
     const std::array<NativeReloadBatch<Width>, kWorkerSlots>& batches,
@@ -71,6 +90,9 @@ NativeReloadResult reload_native_batches(
   std::array<std::array<unsigned, Width>, kWorkerSlots> invalid{};
   std::array<std::array<float, Width>, kWorkerSlots> required_bounds{};
   std::array<std::array<int, Width>, kWorkerSlots> decode_statuses{};
+  // Spread each 16 KiB chunk across a workgroup for large planes.
+  constexpr unsigned values_per_chunk = 16384 / sizeof(float);
+  const auto stripes = unsigned((native_values + values_per_chunk - 1) / values_per_chunk);
   NativeBatchDrain drain{stream, slots};
   const auto batched = [&](std::size_t i) {
     return counts[i] > 1;
@@ -92,7 +114,7 @@ NativeReloadResult reload_native_batches(
     // The inactive encoder input staging doubles as per-packet guard output.
     auto* guard = static_cast<unsigned*>(slot.inputs.data);
     checked(hipStreamWaitEvent(slot.worker.handle, ready, 0), "order native reload gather after producer");
-    hipLaunchKernelGGL((gather_native_reload<Width>), dim3(counts[i], 4), dim3(kThreads),
+    hipLaunchKernelGGL((gather_native_reload<Width>), dim3(counts[i], stripes), dim3(kThreads),
                        0, slot.worker.handle, batches[i], static_cast<unsigned char*>(slot.packets.data),
                        slot.requirements.packet_stride, native_values, fast ? nullptr : guard);
     checked(hipGetLastError(), "native reload gather/guard launch");
@@ -111,29 +133,36 @@ NativeReloadResult reload_native_batches(
       if (invalid[i][packet])
         throw std::invalid_argument("compqsim: invalid native plane header or extent");
   };
-  if (!fast)
+  if (!fast) {
+    // A bad later header must not leave an earlier decoder pending.
+    for (std::size_t i = 0; i < kWorkerSlots; ++i)
+      if (batched(i)) finish_guards(i);
     for (std::size_t i = 0; i < kWorkerSlots; ++i) {
       if (!batched(i)) continue;
       auto& slot = *slots[i];
-      finish_guards(i);
       slot.codec.submit_decompression(slot.packets.data, slot.lengths.data(),
           static_cast<float*>(slot.decoded.data), counts[i]);
     }
+  }
 
-  // Replay the outer guard only on a fast parser failure, so bad headers
-  // retain their legacy exception type and no native output is published.
+  // A late RZE error can throw after a worker has finished. Join all the
+  // other batches before propagating the first error or publishing output.
+  std::exception_ptr error;
   bool decode_failed = false;
   for (std::size_t i = 0; i < kWorkerSlots; ++i) {
     if (!batched(i)) continue;
-    auto& codec = slots[i]->codec;
-    if (!fast) {
-      codec.finish_decompression();
-      continue;
+    try {
+      slots[i]->codec.finish_decompression(fast ? decode_statuses[i].data() : nullptr);
+    } catch (...) {
+      if (!error) error = std::current_exception();
     }
-    codec.finish_decompression(decode_statuses[i].data());
-    for (std::size_t packet = 0; packet < counts[i]; ++packet)
-      decode_failed |= decode_statuses[i][packet] != 0;
+    if (fast)
+      for (std::size_t packet = 0; packet < counts[i]; ++packet)
+        decode_failed |= decode_statuses[i][packet] != 0;
   }
+  if (error) std::rethrow_exception(error);
+  // Replay the outer guard only on a fast parser failure so malformed
+  // headers retain the same exception type on both paths.
   if (decode_failed) {
     for (std::size_t i = 0; i < kWorkerSlots; ++i) {
       if (!batched(i)) continue;
@@ -150,7 +179,7 @@ NativeReloadResult reload_native_batches(
     for (std::size_t i = 0; i < kWorkerSlots; ++i)
       for (std::size_t packet = 0; packet < counts[i]; ++packet)
         if (decode_statuses[i][packet])
-          throw std::runtime_error("Invalid PFPL batch packet at slot " + std::to_string(packet));
+          throw std::runtime_error("Invalid native batch packet at slot " + std::to_string(packet));
   }
 
   for (std::size_t i = 0; i < kWorkerSlots; ++i) {
@@ -160,7 +189,7 @@ NativeReloadResult reload_native_batches(
       continue;
     }
     const auto* decoded = static_cast<const float*>(slots[i]->decoded.data);
-    hipLaunchKernelGGL((scatter_native_reload<Width>), dim3(counts[i], 4), dim3(kThreads),
+    hipLaunchKernelGGL((scatter_native_reload<Width>), dim3(counts[i], stripes), dim3(kThreads),
                        0, stream, batches[i], decoded, native_values);
     checked(hipGetLastError(), "native reload scatter launch");
   }

@@ -70,62 +70,24 @@ URL: The latest version of this code is available at https://github.com/burtsche
 Sponsor: This code is based upon work supported by the U.S. Department of Energy, Office of Science, Office of Advanced Scientific Research (ASCR), under contract DE-SC0022223.
 */
 
-static __device__ inline void d_QABS_4(int& csize, byte in [CS], byte out [CS], const float errorbound, const float threshold)
-{
-  using ftype = float;
-  using itype = int;
-  const int size = csize / sizeof(ftype);
-  const int tid = threadIdx.x;
-
-  const int mantissabits = 23;
-  const itype maxbin = 1 << (mantissabits - 1);  // leave 1 bit for sign
-
-  const ftype eb2 = 2 * errorbound;
-  const ftype inv_eb2 = 0.5f / errorbound;
-
-  const ftype* const data_f = (ftype*)in;
-  itype* const data_i = (itype*)out;
-
-  for (int i = tid; i < size; i += TPB) {
-    const ftype orig_f = data_f[i];
-    const ftype scaled = orig_f * inv_eb2;
-    const itype bin = (itype)roundf(scaled);
-    const ftype recon = bin * eb2;
-
-    itype val;
-    if ((bin >= maxbin) || (bin <= -maxbin) || (fabsf(orig_f) >= threshold) || (fabsf(orig_f - recon) > errorbound) || (orig_f != orig_f)) {  // last check is to handle NaNs
-      val = *((itype*)&orig_f);
-    } else {
-      val = (bin << 1) ^ (bin >> 31);  // TCMS encoding, 'sign' and 'exponent' fields are zero
-    }
-    data_i[i] = val;
-  }
+// Used by both staged quantization and direct bit-plane transposition.
+// Check the range in floating point before converting infinities or large values.
+static __device__ inline unsigned qabs_label(float x, float inv, float step,
+                                             float bound) {
+  const float rounded = roundf(x * inv);
+  if (!(fabsf(rounded) < float(1u << 22)) ||
+      fabsf(x - rounded * step) > bound)
+    return __float_as_uint(x);
+  const int k = int(rounded);
+  return (unsigned(k) << 1) ^ (k < 0 ? ~0u : 0u);
 }
 
-static __device__ inline void d_iQABS_4(int& csize, byte in [CS], byte out [CS], const float errorbound)
+static __device__ inline void d_QABS_4(int csize, const byte in [CS], byte out [CS], const float errorbound)
 {
-  using ftype = float;
-  using itype = int;
-  const int size = csize / sizeof(ftype);
-  const int tid = threadIdx.x;
-
-  const int mantissabits = 23;
-  const ftype eb2 = 2 * errorbound;
-
-  const itype* const data_i = (itype*)in;
-  ftype* const data_f = (ftype*)out;
-
-  for (int i = tid; i < size; i += TPB) {
-    itype bin = data_i[i];
-    ftype val;
-    if ((0 <= bin) && (bin < (1 << mantissabits))) {  // is encoded value
-      bin = (bin >> 1) ^ (((bin << 31) >> 31));  // TCMS decoding
-      val = bin * eb2;
-    } else {
-      val = *((ftype*)&bin);
-    }
-    data_f[i] = val;
-  }
+  const auto* input = reinterpret_cast<const float*>(in);
+  auto* words = reinterpret_cast<unsigned*>(out);
+  for (int i = threadIdx.x; i < int(csize / sizeof(float)); i += TPB)
+    words[i] = qabs_label(input[i], .5f / errorbound, 2 * errorbound, errorbound);
 }
 
 }  // namespace compqsim::backend::hip::native_codec::detail

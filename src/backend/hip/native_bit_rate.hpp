@@ -107,7 +107,7 @@ __global__ __launch_bounds__(TPB) void quote_chunks(const float* source, const u
   if (!labels) {
     int extent=CS;
     d_QABS_4(extent,reinterpret_cast<byte*>(packed),reinterpret_cast<byte*>(packed+count),
-             bound,std::numeric_limits<float>::infinity());
+             bound);
   }
   __syncthreads();
   quote_label_bytes(symbols, out);

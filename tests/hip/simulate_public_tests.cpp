@@ -5,11 +5,14 @@
 // 批量振幅按块合并、查询统计与生命周期(结果在模拟后独立存活)。
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -171,43 +174,64 @@ TEST_CASE("final storage summary includes Raw block headers without changing res
 }
 
 #if COMPQSIM_TESTS_WITH_NATIVE_CODEC
-TEST_CASE("four profile storage summaries preserve packet envelopes gain and zero blocks",
+TEST_CASE("native storage summary reflects certified compression and exact fallback",
           "[simulate][public][storage-summary]") {
-  CircuitBuilder builder(13);
-  for (unsigned q = 0; q < 12; ++q) builder.h(q);
+  // Only a 16-bit interleaved block can enter the certified single-rank path.
+  // Keep the expected route independent of the returned storage summary.
+  const auto enabled = [](const char* name) {
+    const auto* value = std::getenv(name);
+    return value && std::string_view(value) == "1";
+  };
+  const bool certified = enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
+  // A batch needs at least four slots. Exercise four active blocks and four zeros.
+  constexpr std::size_t half = 1u << 18;
+  CircuitBuilder builder(19);
+  for (unsigned q = 0; q < 18; ++q) builder.h(q);
   const Circuit circuit = builder.build();
-  std::vector<std::uint64_t> indices(8192);
+  std::vector<std::uint64_t> indices(2 * half);
   for (std::size_t i = 0; i < indices.size(); ++i) indices[i] = i;
   for (const auto strategy : {compqsim::FidelityStrategy::kTriangle, compqsim::FidelityStrategy::kRss}) {
     for (const auto layout : {compqsim::FidelityLayout::kInterleaved, compqsim::FidelityLayout::kPlanar}) {
       Options options;
-      options.codec = "native";  // Freeze the packet/zero-plane fixture independently of the default.
-      options.fidelity_strategy = strategy; options.fidelity_layout = layout;
-      options.block_qubits = 12; options.group_qubits = 12;
+      options.codec = "native";
+      options.fidelity_strategy = strategy;
+      options.fidelity_layout = layout;
+      options.block_qubits = 16;
+      options.group_qubits = 19;
       auto result = compqsim::simulate(circuit, options);
       const auto values = result.amplitudes(indices);
+      REQUIRE(values.size() == indices.size());
       const auto summary = result.storage_summary();
-      CHECK(summary.raw_state_bytes == 8192 * 8);
-      CHECK(summary.block_count == 2);
-      CHECK(summary.raw_blocks == 0);
-      CHECK(summary.zero_blocks == 1);
-      CHECK(summary.planar_blocks == (layout == compqsim::FidelityLayout::kPlanar ? 1 : 0));
-      CHECK(summary.interleaved_blocks == (layout == compqsim::FidelityLayout::kInterleaved ? 1 : 0));
-      if (layout == compqsim::FidelityLayout::kPlanar) {
-        CHECK(summary.native_planes == 1);
-        CHECK(summary.raw_planes == 0);
-        CHECK(summary.zero_planes == 1);
+      CHECK(summary.raw_state_bytes == indices.size() * 8);
+      CHECK(summary.block_count == 8);
+      CHECK(summary.planar_blocks == 0);
+      CHECK(summary.native_planes + summary.raw_planes + summary.zero_planes == 0);
+      const auto framed = summary.payload_bytes + 8 * 21 + summary.state_metadata_bytes;
+      if (certified && layout == compqsim::FidelityLayout::kInterleaved) {
+        CHECK(summary.raw_blocks == 0);
+        CHECK(summary.zero_blocks == 4);
+        CHECK(summary.interleaved_blocks == 4);
+        CHECK(summary.serialized_state_bytes < summary.raw_state_bytes);
+        if (enabled("COMPQSIM_INDEX_TEMPLATE")) {
+          // Constant templates have no parameter bytes. Exact symmetry can replace
+          // two of them with owner references (owner, parity, local XOR, phase).
+          const auto aliases = enabled("COMPQSIM_ORBIT_ALIAS") ? 2 : 0;
+          CHECK(summary.serialized_state_bytes == framed + aliases * (8 + 8 + 4 + 1));
+        }
+      } else {
+        CHECK(summary.raw_blocks == 8);
+        CHECK(summary.zero_blocks + summary.interleaved_blocks == 0);
+        CHECK(summary.payload_bytes == summary.raw_state_bytes);
+        CHECK(summary.reconstruction_gain == 1.f);
+        CHECK(summary.serialized_state_bytes == framed);
       }
-      CHECK(summary.serialized_state_bytes == summary.payload_bytes + 21 * summary.zero_blocks +
-          47 * summary.planar_blocks + 29 * summary.interleaved_blocks + summary.state_metadata_bytes);
       CHECK(summary.state_metadata_bytes == (summary.reconstruction_gain == 1.0f ? 0 : sizeof(float)));
-      CHECK(summary.serialized_state_bytes < summary.raw_state_bytes);
-      // Independent analytic FP64 reference: lower half amplitude1/64, upper0.
+      // Independent analytic reference: lower half amplitude 1/512, upper half zero.
       std::complex<long double> overlap{};
-      for (std::size_t i = 0; i < 4096; ++i)
-        overlap += std::complex<long double>(values[i].real(), values[i].imag()) / 64.0L;
+      for (std::size_t i = 0; i < half; ++i)
+        overlap += std::complex<long double>(values[i].real(), values[i].imag()) / 512.0L;
       CHECK(1.0L - std::abs(1.0L - std::norm(overlap)) >= options.fidelity_target());
-      for (std::size_t i = 4096; i < values.size(); ++i) CHECK(values[i] == C(0, 0));
+      CHECK(std::all_of(values.begin() + half, values.end(), [](C x) { return x == C{}; }));
       CHECK(result.amplitudes(indices) == values);
       CHECK(result.storage_summary().serialized_state_bytes == summary.serialized_state_bytes);
     }

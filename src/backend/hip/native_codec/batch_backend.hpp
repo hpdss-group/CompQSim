@@ -1,6 +1,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
 namespace compqsim::backend::hip::native_codec::detail {
@@ -59,7 +60,8 @@ inline __host__ __device__ int rice_signed(unsigned zigzag) {
 // floor((value + 16) / 32), including negative half-step input.
 inline __host__ __device__ int rice_predict_round(int value) {
   const int biased = value + 16;
-  return biased >= 0 ? biased / 32 : -((31 - biased) / 32);
+  static_assert((-1 >> 5) == -1, "signed arithmetic shift required");
+  return biased >> 5;
 }
 
 inline __host__ __device__ bool rice_predict_range_safe(unsigned k, unsigned unary_bytes,
@@ -173,9 +175,39 @@ inline __device__ bool rice_group_valid(RiceGroup group) {
          unsigned(previous) / 8 + 1 == group.unary_bytes;
 }
 
+// The same row reduction handles signed predictor dots and unsigned lengths.
+template<class Integer>
+inline __device__ Integer rice_row_sum(Integer value) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) && (__AMDGCN_WAVEFRONT_SIZE == 64) && \
+    __has_builtin(__builtin_amdgcn_mov_dpp)
+  // Pairwise swaps and half-row/full-row mirrors merge 2, 4, 8 and 16 lanes.
+  value += __builtin_amdgcn_mov_dpp(value, 0xb1, 15, 15, false);
+  value += __builtin_amdgcn_mov_dpp(value, 0x4e, 15, 15, false);
+  value += __builtin_amdgcn_mov_dpp(value, 0x141, 15, 15, false);
+  value += __builtin_amdgcn_mov_dpp(value, 0x140, 15, 15, false);
+#else
+  for (int d = 8; d; d >>= 1) value += __shfl_xor(value, d, 16);
+#endif
+  return value;
+}
+
 inline __device__ unsigned rice_wave_sum(unsigned value) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) && (__AMDGCN_WAVEFRONT_SIZE == 64) && \
+    __has_builtin(__builtin_amdgcn_readlane)
+#if __has_builtin(__builtin_amdgcn_mov_dpp) && __has_builtin(__builtin_amdgcn_ds_swizzle)
+  value = rice_row_sum(value);
+  value += __builtin_amdgcn_ds_swizzle(value, 31 | (16 << 10));
+#else
+  for (int delta = 16; delta; delta >>= 1) value += __shfl_xor(value, delta, 64);
+#endif
+  // All members of a physical wave consume this same sum. Broadcast
+  // the two half-wave subtotals as scalars for the width and price logic.
+  return unsigned(__builtin_amdgcn_readlane(value, 0)) +
+         unsigned(__builtin_amdgcn_readlane(value, 32));
+#else
   for (int delta = 32; delta; delta >>= 1) value += __shfl_xor(value, delta, 64);
   return value;
+#endif
 }
 
 inline __device__ unsigned rice_wave_prefix(unsigned value, unsigned lane) {
@@ -190,58 +222,80 @@ struct RiceQuote { unsigned k, unary, bytes; };
 
 inline __device__ RiceQuote rice_quote_labels(const unsigned (&labels)[8], unsigned sum) {
   const int center = sum ? 31 - __clz(sum) - 9 : 0;
-  RiceQuote best{0, 0, ~0u};
-  for (int delta = -1; delta <= 1; ++delta) {
-    const auto k = unsigned(max(0, min(22, center + delta)));
-    unsigned quotient = 0;
-    for (unsigned j = 0; j < 8; ++j) quotient += labels[j] >> k;
-    quotient = rice_wave_sum(quotient);
-    const auto unary = (batch_rice_group + quotient + 7) / 8;
-    const auto bytes = batch_rice_group * k / 8 + unary;
-    if (bytes <= best.bytes) best = {k, unary, bytes};
+  // S is the sum of 512 non-escape labels, each below 2^23. For the
+  // three trial shifts, sum(label >> k) <= S >> k is strictly below
+  // 2048, 1024, 1024 respectively, including both clamped endpoints.
+  // A single wave reduction of 11 + 10 + 10 bits cannot carry across
+  // fields. Keep the original preference for larger k on equal size.
+  static_assert(batch_rice_group == 512 && batch_escape == (1u << 23));
+  const unsigned low = max(0, center - 1);
+  const unsigned mid = max(0, center);
+  const unsigned high = max(0, min(22, center + 1));
+  unsigned a = 0, b = 0, c = 0;
+  for (const unsigned x : labels) {
+    a += x >> low;
+    b += x >> mid;
+    c += x >> high;
   }
+  const auto sums = rice_wave_sum(a | (b << 11) | (c << 21));
+  const auto quote = [](unsigned k, unsigned quotient) {
+    const auto unary = (batch_rice_group + quotient + 7) / 8;
+    return RiceQuote{k, unary, batch_rice_group * k / 8 + unary};
+  };
+  auto best = quote(low, sums & 2047u);
+  const auto second = quote(mid, (sums >> 11) & 1023u);
+  const auto third = quote(high, sums >> 21);
+  if (second.bytes <= best.bytes) best = second;
+  if (third.bytes <= best.bytes) best = third;
   return best;
+}
+
+inline __device__ unsigned rice_header_bytes(unsigned escapes) {
+  return 1 + (escapes ? 2 + 6 * escapes : 0);
 }
 
 template<class Plan>
 inline __device__ void rice_layout(Plan& plan, unsigned& wire, unsigned& scratch) {
   plan.wire_offset = wire;
   plan.scratch_offset = scratch;
-  wire += 1 + (plan.escapes ? 2 + 6 * plan.escapes : 0) +
+  wire += rice_header_bytes(plan.escapes) +
           batch_rice_group * plan.k / 8 + plan.unary;
   scratch += batch_rice_group * plan.k / 32 + (plan.unary + 3) / 4;
 }
 
-struct DirectRiceWords {};
-
-template<bool Predict, class Plan, class ReadPredicted = DirectRiceWords>
+template<bool Predict, class Plan>
 inline __device__ void rice_emit_chunk(const unsigned* words, const Plan* plans, unsigned* scratch,
-                                       unsigned char* packet, ReadPredicted read_predicted = {}) {
+                                       unsigned char* packet, const unsigned* selected = nullptr) {
   const unsigned group = threadIdx.x / 64;
   const unsigned lane = threadIdx.x & 63u;
   const auto p = plans[group];
   const auto* data = words + group * batch_rice_group + 8 * lane;
   auto* packed = scratch + p.scratch_offset;
   auto* unary = packed + batch_rice_group * p.k / 32;
+  const bool packed_remainders = p.k <= 15 && !p.escapes;
+  const unsigned start_word = packed_remainders ? batch_rice_group * p.k / 32 : 0;
   const unsigned words_used = batch_rice_group * p.k / 32 + (p.unary + 3) / 4;
-  for (unsigned j = lane; j < words_used; j += 64) packed[j] = 0;
+  for (unsigned j = start_word + lane; j < words_used; j += 64) packed[j] = 0;
   unsigned values[8];
   bool predicted = false;
   if constexpr (Predict) predicted = p.model_bit < batch_rice_no_prediction;
-  if constexpr (Predict) {
-    if (predicted) read_predicted(words + group * batch_rice_group, lane, p, values);
-  }
-  if (!predicted) {
-    for (unsigned j = 0; j < 8; ++j) values[j] = data[j];
-  }
+  // General encoding supplies the labels already chosen during quoting.
+  // The real-only encoder reads its direct labels from the input slab.
+  const auto* src = selected ? selected : data;
+  for (unsigned j = 0; j < 8; ++j) values[j] = src[j];
   unsigned bits = 0, escapes = 0;
-  for (unsigned j = 0; j < 8; ++j) {
-    const bool escaped = values[j] >= batch_escape;
-    bits += 1 + (escaped ? 0 : (values[j] >> p.k));
-    escapes += escaped;
+  if (!p.escapes) {
+    bits = 8;
+    for (unsigned j = 0; j < 8; ++j) bits += values[j] >> p.k;
+  } else {
+    for (unsigned j = 0; j < 8; ++j) {
+      const bool escaped = values[j] >= batch_escape;
+      bits += 1 + (escaped ? 0 : (values[j] >> p.k));
+      escapes += escaped;
+    }
   }
   auto bit = rice_wave_prefix(bits, lane) - bits;
-  auto escape = rice_wave_prefix(escapes, lane) - escapes;
+  auto escape = p.escapes ? rice_wave_prefix(escapes, lane) - escapes : 0;
   auto* group_wire = packet + p.wire_offset;
   auto* metadata = group_wire + 1 + (predicted ? 3 : 0);
   auto* remainder = metadata + (p.escapes ? 2 : 0);
@@ -259,7 +313,62 @@ inline __device__ void rice_emit_chunk(const unsigned* words, const Plan* plans,
     if (p.escapes) rice_put16(metadata, p.escapes);
   }
   __syncthreads();
-  for (unsigned j = 0; j < 8; ++j) {
+  if (packed_remainders) {
+    // A lane owns exactly k bytes of remainders. Only the two boundary
+    // unary words can overlap with a neighbour for short unary strings.
+    unsigned mask = (1u << p.k) - 1;
+    if (p.k <= 8) {
+      unsigned lo = 0, hi = 0;
+      for (int j = 3; j >= 0; --j) {
+        lo = (lo << p.k) | (values[j] & mask);
+        hi = (hi << p.k) | (values[4+j] & mask);
+      }
+      const auto rem = (static_cast<unsigned long long>(hi) << (4 * p.k)) | lo;
+      auto* out = reinterpret_cast<unsigned char*>(packed) + lane * p.k;
+      for (unsigned j = 0; j < p.k; ++j) out[j] = rem >> (8 * j);
+    } else {
+      // 9..15 bits, no escapes. Eight symbols are exactly k bytes.
+      // The owner of a word is the lane whose interval contains its end.
+      // Pass the preceding 0..3 bytes in registers, never read-modify-write.
+      const unsigned k = p.k, s = 4 * k;
+      unsigned pair[4];
+#pragma unroll
+      for (unsigned j = 0; j < 4; ++j)
+        pair[j] = (values[2*j] & mask) | ((values[2*j+1] & mask) << k);
+      using U64 = unsigned long long;
+      const U64 a = U64(pair[0]) | (U64(pair[1]) << (2*k));
+      const U64 b = U64(pair[2]) | (U64(pair[3]) << (2*k));
+      const unsigned first = lane * k;
+      const unsigned off = first & 3u;
+      const unsigned shift = 8 * off;
+      const unsigned tail = unsigned(b >> (s - 8 * ((first+k) & 3u)));
+      const auto prev = __shfl_up(tail, 1, 64);
+      const U64 lo = a | (b << s), hi = b >> (64-s);
+      const U64 left = (lo << shift) | (off ? prev : 0u);
+      const U64 right = (hi << shift) | (off ? lo >> (64-shift) : 0ull);
+      auto* dst = packed + (first >> 2);
+      dst[0] = unsigned(left);
+      dst[1] = unsigned(left >> 32);
+      if (off + k >= 12) dst[2] = unsigned(right);
+      if (off + k >= 16) dst[3] = unsigned(right >> 32);
+    }
+    if (bits <= 32) {
+      unsigned word = 0, pos = 0;
+      for (unsigned j = 0; j < 8; ++j) {
+        pos += values[j] >> p.k;
+        word |= 1u << pos++;
+      }
+      const unsigned shift = bit & 31;
+      atomicOr(unary + (bit >> 5), word << shift);
+      if (shift + bits > 32) atomicOr(unary + (bit >> 5) + 1, word >> (32 - shift));
+    } else {
+      for (unsigned j = 0; j < 8; ++j) {
+        bit += values[j] >> p.k;
+        atomicOr(unary + bit / 32, 1u << (bit % 32));
+        ++bit;
+      }
+    }
+  } else for (unsigned j = 0; j < 8; ++j) {
     const auto symbol = 8 * lane + j;
     auto value = values[j];
     if (value >= batch_escape) {
@@ -280,7 +389,21 @@ inline __device__ void rice_emit_chunk(const unsigned* words, const Plan* plans,
   }
   __syncthreads();
   const auto* body = reinterpret_cast<const unsigned char*>(packed);
-  for (unsigned j = lane; j < batch_rice_group * p.k / 8 + p.unary; j += 64) remainder[j] = body[j];
+  const unsigned bytes = batch_rice_group * p.k / 8 + p.unary;
+  // The variable-length header may leave the body unaligned. Copy
+  // the edges bytewise and assemble the interior as aligned words.
+  const unsigned lead = -unsigned(reinterpret_cast<std::uintptr_t>(remainder)) & 3u;
+  if (lane < lead) remainder[lane] = body[lane];
+  const unsigned n = (bytes - lead) / 4;
+  const unsigned offset = 8 * lead;
+  auto* dest = reinterpret_cast<unsigned*>(remainder + lead);
+  for (unsigned j = lane; j < n; j += 64) {
+    const auto first = packed[j];
+    const auto next = lead ? packed[j + 1] : 0u;
+    dest[j] = unsigned(((static_cast<unsigned long long>(next) << 32) | first) >> offset);
+  }
+  const unsigned rest = 4 * n + lead + lane;
+  if (rest < bytes) remainder[rest] = body[rest];
 }
 
 template <class Bound>
@@ -295,8 +418,8 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
                          std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, float eb, hipStream_t stream, float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr);
 void decode_batch_chunks(const unsigned char* packets, float* output,
-                         const int* offsets, const int* statuses, int bytes,
-                         int chunks, std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, hipStream_t stream);
+                         const int* offsets, int* statuses, int* reported,
+                         const RiceGroup* descriptors, int bytes, int chunks, std::size_t input_stride,
+                         std::size_t packet_stride, unsigned count, hipStream_t stream);
 
 }  // namespace compqsim::backend::hip::native_codec::detail

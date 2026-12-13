@@ -48,7 +48,7 @@ void put_le(std::byte* data, std::uint64_t value, unsigned width) {
     data[i] = std::byte((value >> (8 * i)) & 0xff);
 }
 
-// Structurally valid PFPLRaw envelope; bitstream decoding is tested on HIP.
+// Structurally valid interleaved native envelope; bitstream decoding is tested on HIP.
 cf::CompressedBlock interleaved_block(std::uint64_t id) {
   cf::BlockMeta meta;
   meta.codec = cf::kCodecNative;
@@ -80,31 +80,31 @@ std::vector<const cf::CompressedBlock*> ptrs_of(const std::vector<cf::Compressed
 
 }  // namespace
 
-TEST_CASE("four-profile storage codecs retain wire ids and reject retired codecs", "[wire]") {
-  CHECK(comm::codec_to_code("raw") == 0);
-  CHECK(comm::codec_to_code("native") == 3);
-  CHECK(comm::codec_to_code("zero") == 6);
-  CHECK(comm::codec_from_code(0) == "raw");
-  CHECK(comm::codec_from_code(3) == "native");
-  CHECK(comm::codec_from_code(6) == "zero");
-  CHECK_THROWS(comm::codec_from_code(4));
-  CHECK_THROWS(comm::codec_from_code(5));
-  for (const auto* retired : {"hipsz", "pfpl"})
-    CHECK_THROWS_AS(comm::codec_to_code(retired), std::runtime_error);
-  for (const auto code : {1, 2, 14, 255})
-    CHECK_THROWS_AS(comm::codec_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
-}
-
-TEST_CASE("envelope sizes follow the four-profile storage layouts", "[wire]") {
+TEST_CASE("active packet formats preserve their wire ids and envelope sizes", "[wire]") {
+  constexpr struct { const char* codec; std::uint8_t id; std::size_t bytes; } formats[] = {
+      {"raw", 0, 21}, {"native", 3, 29}, {"zero", 6, 21}, {"index_template", 10, 21},
+      {"real_projection", 11, 29}, {"orbit_alias", 12, 42}};
   cf::BlockMeta meta;
-  CHECK(comm::envelope_header_size(meta) == 21);
+  for (const auto& format : formats) {
+    CAPTURE(format.codec);
+    meta.codec = format.codec;
+    CHECK(comm::codec_to_code(meta.codec) == format.id);
+    CHECK(comm::codec_from_code(format.id) == meta.codec);
+    CHECK(comm::envelope_header_size(meta) == format.bytes);
+  }
   meta.codec = cf::kCodecNative;
-  CHECK(comm::envelope_header_size(meta) == 29);
   meta.layout = cf::PayloadLayout::kPlanar;
   CHECK(comm::envelope_header_size(meta) == 47);
 }
 
-TEST_CASE("interleaved PFPL metadata rejects incompatible bounds layouts and geometry",
+TEST_CASE("wire registry rejects retired codecs and unknown tags", "[wire]") {
+  for (const auto* retired : {"hipsz", "pfpl"})
+    CHECK_THROWS_AS(comm::codec_to_code(retired), std::runtime_error);
+  for (const auto code : {1, 2, 4, 5, 14, 255})
+    CHECK_THROWS_AS(comm::codec_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
+}
+
+TEST_CASE("interleaved native metadata rejects incompatible bounds layouts and geometry",
           "[wire][fidelity-aos]") {
   auto block = interleaved_block(1);
   const auto good = block.meta;

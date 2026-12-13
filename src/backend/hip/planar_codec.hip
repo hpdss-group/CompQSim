@@ -76,35 +76,19 @@ namespace {
 using compression::BlockQuality;
 using compression::PayloadLayout;
 using compression::PlaneKind;
-template<WorkspaceLayout InputLayout, bool MeasureDensity = false>
-__device__ void scan_components_partial(ConstComplexView input, std::size_t n,
-                                        Reduction* partial, Reduction* shared) {
-  Reduction local{};
-  const std::size_t step = std::size_t(gridDim.x) * kThreads;
-  for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
-    const float2 v = load<InputLayout>(input, i);
-    const float values[2] = {v.x, v.y};
-    for (unsigned p = 0; p < 2; ++p) {
-      const unsigned bits = __float_as_uint(values[p]);
-      local.flags[p + 2] += bits != 0u;
-      if constexpr (MeasureDensity) {
-        const double value = values[p];
-        local.value[0] += value * value;
-        local.value[1] += (bits & 0x7fffffffu) != 0u;
-      }
-      if (!isfinite(values[p])) {
-        ++local.flags[p];
-      }
-    }
-  }
-  finish_partial(local, shared, partial);
-  return;
-}
-
 template<WorkspaceLayout InputLayout>
 __global__ void scan_components(ConstComplexView input, std::size_t n, Reduction* partial) {
   __shared__ Reduction shared[kThreads];
-  scan_components_partial<InputLayout>(input, n, partial, shared);
+  Reduction local{};
+  const std::size_t step = std::size_t(gridDim.x) * kThreads;
+  for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
+    const auto v = load<InputLayout>(input, i);
+    local.flags[0] += !isfinite(v.x);
+    local.flags[1] += !isfinite(v.y);
+    local.flags[2] += __float_as_uint(v.x) != 0;
+    local.flags[3] += __float_as_uint(v.y) != 0;
+  }
+  finish_partial(local, shared, partial);
 }
 
 __global__ void pack_planes(ConstComplexView input, std::size_t n, float2* output) {
@@ -133,24 +117,92 @@ struct EncodeScanViews {
   ConstComplexView inputs[Width];
 };
 
+// Eight items per lane at the normal 2048-amplitude tile size. The
+// original lane, block and real-before-imaginary FP64 order is preserved.
 template<std::size_t Width>
-__global__ void scan_encode_batch_kernel(EncodeScanViews<Width> views, std::size_t n,
-                                       Reduction* partial) {
-  __shared__ Reduction shared[kThreads];
-  // gridDim.x and blockIdx.x preserve the existing per-input lane traversal.
-  scan_components_partial<WorkspaceLayout::kAoS, true>(
-      views.inputs[blockIdx.y], n,
-      partial + std::size_t(blockIdx.y) * gridDim.x, shared);
-  return;
+__global__ void scan_encode_batch_kernel(EncodeScanViews<Width> views,
+                                        Reduction* partial) {
+  static_assert(kThreads == 256);
+  const unsigned tid = threadIdx.x;
+  const unsigned stride = gridDim.x * kThreads;
+  const unsigned first = blockIdx.x * kThreads + tid;
+  const auto input = views.inputs[blockIdx.y];
+  double energy = 0.;
+  unsigned invalid = 0, nonzero = 0, support = 0;
+  // Packet flags preserve the sign of zero; density ignores it.
+  // Each packed 16-bit count is at most 2048 per tile, before unpacking.
+  #pragma unroll 4
+  for (unsigned r = 0; r < 8; ++r) {
+    const auto v = load<WorkspaceLayout::kAoS>(input, first + r * stride);
+    const unsigned x = __float_as_uint(v.x), y = __float_as_uint(v.y);
+    nonzero += unsigned(x != 0) | (unsigned(y != 0) << 16);
+    invalid += unsigned(!isfinite(v.x)) | (unsigned(!isfinite(v.y)) << 16);
+    support += unsigned((x & 0x7fffffffu) != 0) + unsigned((y & 0x7fffffffu) != 0);
+    const double re = v.x, im = v.y;
+    energy += re * re;
+    energy += im * im;
+  }
+  __shared__ double sum[kThreads];
+  __shared__ unsigned flags[3][kThreads];
+  #pragma unroll
+  for (unsigned d = 128; d >= kQualityWidth; d >>= 1) {
+    if (tid >= d && tid < 2 * d) {
+      sum[tid] = energy;
+      flags[0][tid] = invalid;
+      flags[1][tid] = nonzero;
+      flags[2][tid] = support;
+    }
+    __syncthreads();
+    if (tid < d) {
+      energy += sum[tid + d];
+      invalid += flags[0][tid + d];
+      nonzero += flags[1][tid + d];
+      support += flags[2][tid + d];
+    }
+  }
+  if (tid < kQualityWidth) {
+    #pragma unroll
+    for (int d = kQualityWidth / 2; d; d >>= 1) {
+      energy += __shfl_down(energy, d, kQualityWidth);
+      invalid += __shfl_down(invalid, d, kQualityWidth);
+      nonzero += __shfl_down(nonzero, d, kQualityWidth);
+      support += __shfl_down(support, d, kQualityWidth);
+    }
+    if (!tid) {
+      Reduction result{};
+      result.value[0] = energy;
+      result.value[1] = support;
+      result.flags[0] = invalid & 65535u;
+      result.flags[1] = invalid >> 16;
+      result.flags[2] = nonzero & 65535u;
+      result.flags[3] = nonzero >> 16;
+      partial[blockIdx.y * gridDim.x + blockIdx.x] = result;
+    }
+  }
 }
 
+// batch_memory requires 65536 amplitudes: one 32-lane subgroup covers
+// all 32 partials. Earlier levels of the scalar tree would add only zeros.
+template<unsigned Fields, unsigned Counts>
+__device__ inline Reduction native_batch_sum(const Reduction* partial) {
+  const auto& x = partial[blockIdx.y * 32 + threadIdx.x];
+  Reduction sum{};
+  for (unsigned j = 0; j < Fields; ++j) {
+    double v = 0.0 + x.value[j];
+    for (int d = 16; d; d >>= 1) v += __shfl_xor(v, d, 32);
+    sum.value[j] = v;
+  }
+  for (unsigned j = 0; j < Counts; ++j) {
+    unsigned v = unsigned(x.flags[j]);
+    for (int d = 16; d; d >>= 1) v += __shfl_xor(v, d, 32);
+    sum.flags[j] = v;
+  }
+  return sum;
+}
 
-__global__ void reduce_final_encode_batch(const Reduction* partial, unsigned count,
-                                         Reduction* out) {
-  __shared__ Reduction shared[kThreads];
-  reduce_final_partials(partial + std::size_t(blockIdx.y) * count, count,
-                        out + blockIdx.y, shared);
-  return;
+__global__ void reduce_final_encode_batch(const Reduction* partial, Reduction* out) {
+  const auto sum = native_batch_sum<2, 4>(partial);
+  if (!threadIdx.x) out[blockIdx.y] = sum;
 }
 
 struct NativeQualityView {
@@ -164,37 +216,30 @@ struct NativeQualityViews {
 
 template <std::size_t Width>
 __global__ void moments_native_batch(NativeQualityViews<Width> views, std::size_t n, Reduction* partial) {
-  __shared__ Reduction shared[kThreads];
   const auto view = views.blocks[blockIdx.y];
   moments_partial<WorkspaceLayout::kAoS, false>(
-      view.original, view.reconstructed, n, partial + std::size_t(blockIdx.y) * gridDim.x, shared);
+      view.original, view.reconstructed, n, partial + std::size_t(blockIdx.y) * gridDim.x);
   return;
 }
 
-__global__ void project_native_batch(const Reduction* partial, unsigned count,
-                                     QualityReduction* quality) {
-  __shared__ Reduction shared[kThreads];
-  project_partials(partial + std::size_t(blockIdx.y) * count, count,
-                                 quality + blockIdx.y, shared);
-  return;
+template<bool Project>
+__global__ void finish_quality_native_batch(const Reduction* partial, QualityReduction* quality) {
+  const auto local = native_batch_sum<Project ? 5 : 3, Project ? 1 : 0>(partial);
+  if (threadIdx.x) return;
+  auto& result = quality[blockIdx.y];
+  if constexpr (Project) {
+    result.sums = local;
+    set_projection(result, local);
+  } else result.tail = local;
 }
 
 template <std::size_t Width>
 __global__ void residuals_native_batch(NativeQualityViews<Width> views, std::size_t n,
                                        Reduction* partial, const QualityReduction* quality) {
-  __shared__ Reduction shared[kThreads];
   const auto view = views.blocks[blockIdx.y];
   residuals_partial<WorkspaceLayout::kAoS>(
       view.original, view.reconstructed, n, partial + std::size_t(blockIdx.y) * gridDim.x,
-      quality + blockIdx.y, shared);
-  return;
-}
-
-__global__ void finish_quality_native_batch(const Reduction* partial, unsigned count,
-                                            QualityReduction* quality) {
-  __shared__ Reduction shared[kThreads];
-  reduce_final_partials(partial + std::size_t(blockIdx.y) * count, count,
-                        &quality[blockIdx.y].tail, shared);
+      quality + blockIdx.y);
   return;
 }
 
@@ -464,11 +509,13 @@ struct PlanarCodec::Impl {
     auto* reduced = partial + partials;
     const auto count = static_cast<unsigned>(inputs.size());
     const dim3 scan_grid(blocks, count);
+    if (n != 65536 || blocks != 32)
+      throw std::logic_error("compqsim: unexpected native scan geometry");
     hipLaunchKernelGGL((scan_encode_batch_kernel<Width>), scan_grid, dim3(kThreads),
-                       0, stream, views, n, partial);
+                       0, stream, views, partial);
     checked(hipGetLastError(), "batch encode scan launch");
-    hipLaunchKernelGGL(reduce_final_encode_batch, dim3(1, count), dim3(kThreads), 0,
-                       stream, partial, blocks, reduced);
+    hipLaunchKernelGGL(reduce_final_encode_batch, dim3(1, count), dim3(32), 0,
+                       stream, partial, reduced);
     checked(hipGetLastError(), "batch encode scan reduction launch");
     std::array<Reduction, Width> scans{};
     checked(hipMemcpyAsync(scans.data(), reduced, inputs.size() * sizeof(Reduction),
@@ -597,14 +644,14 @@ struct PlanarCodec::Impl {
     hipLaunchKernelGGL((moments_native_batch<Width>),
                        per_block, dim3(kThreads), 0, stream, views, n, partial);
     checked(hipGetLastError(), "native batch quality moments launch");
-    hipLaunchKernelGGL(project_native_batch, reductions, dim3(kThreads),
-                       0, stream, partial, blocks, quality);
+    hipLaunchKernelGGL((finish_quality_native_batch<true>), reductions, dim3(32),
+                       0, stream, partial, quality);
     checked(hipGetLastError(), "native batch quality projection launch");
     hipLaunchKernelGGL((residuals_native_batch<Width>),
                        per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
     checked(hipGetLastError(), "native batch quality residuals launch");
-    hipLaunchKernelGGL(finish_quality_native_batch, reductions, dim3(kThreads),
-                       0, stream, partial, blocks, quality);
+    hipLaunchKernelGGL((finish_quality_native_batch<false>), reductions, dim3(32),
+                       0, stream, partial, quality);
     checked(hipGetLastError(), "native batch quality final launch");
     std::array<QualityReduction, Width> measured{};
     if (native_headers) {

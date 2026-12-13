@@ -8,7 +8,7 @@
 //     与 kernel 不共享索引逻辑。
 //
 // 执行契约（CPU/HIP 共用）：
-//   - PreparedGate 仅由 prepare_gates 和 prepare_scale 生成，调用方不得修改；
+//   - PreparedGate 仅由 GatePreparer 和 prepare_scale 生成，调用方不得修改；
 //   - check_apply_args 在提交任何 kernel 之前完成整段校验：非法参数不得
 //     导致前段门已执行；提交或运行失败后状态可能部分更新，不提供回滚；
 //   - count == 0 时直接返回，不做 dim/指针校验；
@@ -73,6 +73,15 @@ inline PreparedGate prepare_scale(double real, double imag) {
 // Host 预计算：每个 op 先经 frontend::check_gate_op（枚举/arity/参数/位号/
 // 双位互异的唯一规则来源），再预计算掩码与系数；I 门剔除。
 // num_local_qubits >= 64 抛 std::invalid_argument（掩码移位安全前提）。
+class GatePreparer {
+ public:
+  explicit GatePreparer(std::uint32_t width);
+  void append(std::vector<PreparedGate>& out, const GateOp& op) const;
+
+ private:
+  std::uint32_t width_;
+};
+
 std::vector<PreparedGate> prepare_gates(const std::vector<GateOp>& gates,
                                         std::uint32_t num_local_qubits);
 

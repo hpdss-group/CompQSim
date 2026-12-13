@@ -919,9 +919,6 @@ int main(int argc, char** argv) {
               [&](const PreparedGate* ops, std::size_t count, std::uint32_t qubits) {
                 compqsim::backend::hip::apply_gates(view, std::uint64_t{1} << qubits,
                                                     ops, count, stream, layout);
-              },
-              [&](std::complex<double> factor) {
-                compqsim::backend::hip::scale_state(view, dev_dim, factor, stream, layout);
               });
         };
         upload_initial();

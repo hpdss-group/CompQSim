@@ -111,30 +111,33 @@ void check_operand(std::uint32_t q, std::uint64_t mask, std::size_t dim, const c
 
 }  // namespace
 
-std::vector<PreparedGate> prepare_gates(const std::vector<GateOp>& gates,
-                                        std::uint32_t num_local_qubits) {
+GatePreparer::GatePreparer(std::uint32_t num_local_qubits) : width_(num_local_qubits) {
   if (num_local_qubits >= 64) {
     throw std::invalid_argument("compqsim: prepare_gates requires num_local_qubits < 64 (got " +
                                 std::to_string(num_local_qubits) + ")");
   }
+}
+
+void GatePreparer::append(std::vector<PreparedGate>& out, const GateOp& op) const {
+  frontend::check_gate_op(op, width_);
+  if (op.type == GateType::I) return;
+  auto& gate = out.emplace_back();
+  gate.type = op.type;
+  gate.q0 = op.qubits[0];
+  gate.mask0 = std::uint64_t{1} << gate.q0;
+  if (op.qubits.size() == 2) {
+    gate.q1 = op.qubits[1];
+    gate.mask1 = std::uint64_t{1} << gate.q1;
+  }
+  fill_coefficients(gate, op.params);
+}
+
+std::vector<PreparedGate> prepare_gates(const std::vector<GateOp>& gates,
+                                        std::uint32_t num_local_qubits) {
+  const GatePreparer prepare(num_local_qubits);
   std::vector<PreparedGate> prepared;
   prepared.reserve(gates.size());
-  for (const GateOp& op : gates) {
-    frontend::check_gate_op(op, num_local_qubits);
-    if (op.type == GateType::I) {
-      continue;  // 恒等门在预处理阶段剔除，不进入执行序列
-    }
-    PreparedGate gate;
-    gate.type = op.type;
-    gate.q0 = op.qubits[0];
-    gate.mask0 = std::uint64_t{1} << gate.q0;
-    if (op.qubits.size() == 2) {
-      gate.q1 = op.qubits[1];
-      gate.mask1 = std::uint64_t{1} << gate.q1;
-    }
-    fill_coefficients(gate, op.params);
-    prepared.push_back(gate);
-  }
+  for (const auto& op : gates) prepare.append(prepared, op);
   return prepared;
 }
 

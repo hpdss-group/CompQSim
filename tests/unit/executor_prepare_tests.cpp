@@ -12,7 +12,8 @@
 #include <utility>
 #include <vector>
 
-#include "backend/executor.hpp"
+#include "backend/gate_group.hpp"
+#include "planner/execution_plan.hpp"
 
 namespace {
 
@@ -218,13 +219,38 @@ TEST_CASE("check_apply_args rejects forged prepared gates", "[executor][apply]")
   bad.q1 = 3;
   bad.mask1 = std::uint64_t{1} << 3;
   CHECK_THROWS_AS(check_apply_args(amps, 8, &bad, 1), std::invalid_argument);
-  // 单比特门未用字段（q1/mask1 == 0）合法。
-  CHECK_NOTHROW(check_apply_args(amps, 8, h.data(), h.size()));
   bad = h[0];
   bad.type = static_cast<GateType>(255);
   CHECK_THROWS_AS(check_apply_args(amps, 8, &bad, 1), std::invalid_argument);
   bad = h[0];
   bad.workspace_scale = true;
   CHECK_THROWS_AS(check_apply_args(amps, 8, &bad, 1), std::invalid_argument);
+  CHECK_NOTHROW(check_apply_args(amps, 8, h.data(), h.size()));
   CHECK_NOTHROW(check_apply_args(amps, 8, cx.data(), cx.size()));
+}
+
+TEST_CASE("outer selectors keep scales and gates in one ordered batch", "[executor][prepare]") {
+  using Kind = compqsim::OpEffect::Kind;
+  compqsim::Stage stage;
+  stage.ops.resize(3);
+  stage.ops[0].effects[0] = {Kind::Gate, op(GateType::I, {0})};
+  stage.ops[1].select_bits[0] = 3;
+  stage.ops[1].effects[1] = {Kind::Scale, {}, {0., -1.}};
+  stage.ops[2].select_bits[0] = 3;
+  stage.ops[2].select_bits[1] = 4;
+  stage.ops[2].effects[3] = {Kind::Gate, op(GateType::CX, {2, 0})};
+  const compqsim::BlockGroupIterator groups({5, 3}, {});
+  const compqsim::PreparedGateGroup prepared(stage, 3);
+  for (unsigned group = 0; group < 4; ++group) {
+    unsigned calls = 0;
+    prepared.submit(groups, group, [&](const PreparedGate* gates, std::size_t n, unsigned width) {
+      ++calls;
+      CHECK(width == 3);
+      REQUIRE(n == (group == 3 ? 2u : 1u));
+      CHECK(gates[0].workspace_scale);
+      CHECK(compqsim::coeff_phase_im(gates[0]) == -1.f);
+      if (n == 2) CHECK(gates[1].type == GateType::CX);
+    });
+    CHECK(calls == (group & 1u));
+  }
 }

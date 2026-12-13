@@ -18,25 +18,35 @@ struct PermutationProgram {
   bool identity() const { return !target[0]; }
 };
 
+inline bool xor_gate(GateType type) {
+  return type == GateType::CX || type == GateType::X;
+}
+
+// A wire contains its input XOR the parity of delta[q]. Bit 63 is the
+// constant one. Both permutation and phase matching need the same affine map.
+struct AffineMap {
+  std::uint64_t delta[64]{}, changed = 0;
+
+  void append(const PreparedGate& g) {
+    const bool cx = g.type == GateType::CX;
+    const auto mask = cx ? g.mask1 : g.mask0;
+    auto& row = delta[cx ? g.q1 : g.q0];
+    row ^= cx ? (delta[g.q0] ^ g.mask0) : PermutationProgram::one;
+    if (row) changed |= mask;
+    else changed &= ~mask;
+  }
+};
+
 // Factor a consecutive X/CX run over GF(2).
 inline bool prepare_permutation(const PreparedGate* gates, std::size_t n,
                                 PermutationProgram& program) {
-  std::uint64_t delta[64]{}, touched = 0;
-  for (std::size_t i = 0; i < n; ++i) {
-    const auto& g = gates[i];
-    if (g.type == GateType::X) {
-      delta[g.q0] ^= PermutationProgram::one;
-      touched |= g.mask0;
-    } else {
-      delta[g.q1] ^= delta[g.q0] ^ g.mask0;
-      touched |= g.mask1;
-    }
-  }
+  AffineMap map;
+  for (std::size_t i = 0; i < n; ++i) map.append(gates[i]);
 
   // Eliminate rows over GF(2), keeping the output bits using each basis row.
   PermutationProgram p{};
-  for (; touched; touched &= touched - 1) {
-    auto row = delta[__builtin_ctzll(touched)];
+  for (auto touched = map.changed; touched; touched &= touched - 1) {
+    auto row = map.delta[__builtin_ctzll(touched)];
     for (unsigned k = 0; row && k < 2; ++k) {
       if (!p.control[k]) p.control[k] = row;
       if (row & (p.control[k] & -p.control[k])) {

@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <hip/hip_runtime.h>
 
-#include "backend/executor.hpp"
+#include "backend/hip/permutation_program.hpp"
 
 namespace compqsim::backend::hip {
 
@@ -39,46 +39,47 @@ inline bool phase_rotation(GateType type) {
   }
 }
 
-// Inputs have passed check_apply_args. For wire q, its current value equals
-// x[q] XOR parity(delta[q] & x) XOR flip[q]. Only closed prefixes are diagonal.
+inline float2 phase_low(const PreparedGate& g) {
+  return g.type == GateType::RZ ? make_float2(coeff_phase_lo_re(g), coeff_phase_lo_im(g))
+                                : make_float2(1.0f, 0.0f);
+}
+
+inline float2 phase_high(const PreparedGate& g) {
+  return g.type == GateType::RZ ? make_float2(coeff_phase_hi_re(g), coeff_phase_hi_im(g))
+                                : make_float2(coeff_phase_re(g), coeff_phase_im(g));
+}
+
+// Inputs have passed check_apply_args. Only closed prefixes are diagonal.
 inline std::size_t prepare_phase_prefix(const PreparedGate* gates, std::size_t count,
                                         PhaseProgram& program) {
-  std::uint64_t delta[64]{};
-  std::uint64_t changed = 0, flip = 0;
+  count = std::min(count, PhaseProgram::lookahead);
+  AffineMap map;
   unsigned used = 0;
   std::size_t end = 0;
   program.size = 0;
   program.skip_lo = program.skip_hi = 0;
   for (std::size_t i = 0; i < count; ++i) {
     const auto& g = gates[i];
-    if (g.type == GateType::CX) {
-      delta[g.q1] ^= delta[g.q0] ^ g.mask0;
-      if (delta[g.q1]) changed |= g.mask1;
-      else changed &= ~g.mask1;
-      if (flip & g.mask0) flip ^= g.mask1;
-    } else if (g.type == GateType::X) {
-      flip ^= g.mask0;
+    if (xor_gate(g.type)) {
+      map.append(g);
     } else if (used < PhaseProgram::capacity && g.workspace_scale) {
       // Parity of the empty set is zero. Other masks are nonzero rows
       // of an invertible X/CX map. The high branch is never taken.
       program.skip_hi |= std::uint32_t{1} << used;
       program.terms[used++] = {0, make_float2(coeff_phase_re(g), coeff_phase_im(g)), {}};
     } else if (used < PhaseProgram::capacity && phase_rotation(g.type)) {
-      const bool rz = g.type == GateType::RZ;
-      const float2 lo = rz ? make_float2(coeff_phase_lo_re(g), coeff_phase_lo_im(g))
-                            : make_float2(1.0f, 0.0f);
-      const float2 hi = rz ? make_float2(coeff_phase_hi_re(g), coeff_phase_hi_im(g))
-                            : make_float2(coeff_phase_re(g), coeff_phase_im(g));
-      const bool inverted = (flip & g.mask0) != 0;
-      if (!rz && g.q0 != 0)
+      const auto row = map.delta[g.q0] ^ g.mask0;
+      const bool inverted = (row & PermutationProgram::one) != 0;
+      const auto lo = phase_low(g), hi = phase_high(g);
+      if (g.type != GateType::RZ && g.q0 != 0)
         (inverted ? program.skip_hi : program.skip_lo) |= std::uint32_t{1} << used;
-      program.terms[used++] = {delta[g.q0] ^ g.mask0, inverted ? hi : lo, inverted ? lo : hi};
+      program.terms[used++] = {row & ~PermutationProgram::one, inverted ? hi : lo, inverted ? lo : hi};
     } else {
       break;
     }
     // A scale touches every value, so even a pair with one scale saves a pass.
     // Require a strict reduction in nominal traffic before replacing the run.
-    if (!(changed | flip) && used &&
+    if (!map.changed && used &&
         (i >= 2 || (i == 1 && (g.workspace_scale || gates[0].workspace_scale)))) {
       end = i + 1;
       program.size = used;

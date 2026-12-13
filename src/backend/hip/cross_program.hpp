@@ -52,13 +52,12 @@ struct Duo {
 inline std::size_t extend_phase_mix(const PreparedGate* gates, std::size_t count, Duo& p) {
   if (count < 4 || p.split >= Duo::capacity || !mix_rotation(gates->type) ||
       gates->mask0 == p.left.rotation.mask) return 0;
-  MixProgram next{};
-  if (prepare_mix_prefix(gates, count, next)) return 0;
+  // A closed phase suffix excludes a second rotation or an isolated phase.
   PhaseProgram suffix{};
-  const auto k = prepare_phase_prefix(gates + 1, std::min(count - 1, PhaseProgram::lookahead), suffix);
+  const auto k = prepare_phase_prefix(gates + 1, count - 1, suffix);
   if (!k || p.split + suffix.size > Duo::capacity) return 0;
   p.left.append(suffix);
-  p.right = next.axis[0];
+  set_rotation(p.right, *gates);
   return 1 + k;
 }
 
@@ -68,10 +67,6 @@ struct PermMix {
   std::uint64_t control[2];
   bool first;
 };
-
-inline bool xor_gate(GateType type) {
-  return type == GateType::CX || type == GateType::X;
-}
 
 // For a closed set of written wires, an affine suffix changes only where
 // each result is stored. The tile still owns exactly its input addresses.
@@ -195,22 +190,29 @@ inline bool starts_phase_tile(const PreparedGate* gates) {
   return false;
 }
 
+// Consume one rotation and its counted suffix, or stop before this axis.
+inline std::size_t counted_axis(const PreparedGate* gates, std::size_t count,
+                                CountedMix::PhaseCount& phase) {
+  PhaseProgram suffix{};
+  const auto n = prepare_phase_prefix(gates + 1, count - 1, suffix);
+  if (n) {
+    if (!make_phase_count(suffix, gates->mask0, phase)) return 0;
+  } else if (count > 1 && !mix_rotation(gates[1].type)) {
+    return 0;
+  }
+  return 1 + n;
+}
+
 inline std::size_t prepare_counted(const PreparedGate* gates, std::size_t count, CountedMix& p) {
   std::size_t used = 0;
   while (p.width < CountedMix::axes && used < count) {
     const auto& g = gates[used];
     if (!mix_rotation(g.type) || (g.mask0 & p.targets)) break;
-    PhaseProgram suffix{};
-    const auto limit = std::min(count - used - 1, PhaseProgram::lookahead);
-    const auto n = prepare_phase_prefix(gates + used + 1, limit, suffix);
-    if (n) {
-      if (!make_phase_count(suffix, g.mask0, p.phases[p.width])) break;
-    } else if (limit && !mix_rotation(gates[used + 1].type)) {
-      break;
-    }
+    const auto n = counted_axis(gates + used, count - used, p.phases[p.width]);
+    if (!n) break;
     set_rotation(p.axis[p.width++], g);
     p.targets |= g.mask0;
-    used += 1 + n;
+    used += n;
   }
   return p.width == CountedMix::axes && used > p.width ? used : 0;
 }
@@ -231,12 +233,9 @@ inline unsigned phase_cut(const PreparedGate* gates, std::size_t count, const Co
   while (n < depth && used < count && mix_rotation(gates[used].type)) {
     const auto axis = gates[used].mask0;
     if (seen & axis) break;
-    ++used;
-    const auto left = count - used;
-    PhaseProgram suffix{};
     CountedMix::PhaseCount pc{};
-    const auto k = prepare_phase_prefix(gates + used, std::min(left, PhaseProgram::lookahead), suffix);
-    if (k ? !make_phase_count(suffix, axis, pc) : (left && !mix_rotation(gates[used].type))) break;
+    const auto k = counted_axis(gates + used, count - used, pc);
+    if (!k) break;
     bit[n] = axis;
     terms[n++] = pc.size;
     seen |= axis;
@@ -312,7 +311,7 @@ inline std::size_t select_mix(const PreparedGate* gates, std::size_t count,
       }
       if (w == 1) {
         PhaseProgram suffix{};
-        const auto len = prepare_phase_prefix(gates + 1, std::min(count - 1, PhaseProgram::lookahead), suffix);
+        const auto len = prepare_phase_prefix(gates + 1, count - 1, suffix);
         if (suffix.size <= PhaseMix::capacity) count = len + 1;
         else {
           emit(counted, n);
@@ -338,24 +337,20 @@ inline std::size_t select_mix(const PreparedGate* gates, std::size_t count,
       mix.pre_control = cx ? gates->mask0 : PermutationProgram::one;
     }
     const auto used = choose_tile(gates + start, count - start, length, mix, low_mask, dim);
-    bool extended = first;
-    for (unsigned i = 0; i < mix.width; ++i) extended |= mix.axis[i].repeated;
+    const bool extended = first || mix.has_repeat();
     if (!extended && mix.width >= 2 && count - used >= 4 && mix_rotation(gates[used].type)) {
       MappedMix right{};
       const auto span = prepare_mix_prefix(gates + used, count - used, right);
       const auto tail = used + span;
       if (right.width >= 2 && !(right.targets & mix.targets) &&
-          tail + 1 < count && xor_gate(gates[tail].type) && xor_gate(gates[tail + 1].type)) {
-        bool repeated = false;
-        for (unsigned i = 0; i < right.width; ++i) repeated |= right.axis[i].repeated;
-        if (!repeated) {
-          MappedMix left{};
-          static_cast<MixProgram&>(left) = mix;
-          if (const auto k = map_output(gates + tail, count - tail, left, &right)) {
-            emit(left, used);
-            emit(right, span + k);
-            return tail + k;
-          }
+          tail + 1 < count && xor_gate(gates[tail].type) && xor_gate(gates[tail + 1].type) &&
+          !right.has_repeat()) {
+        MappedMix left{};
+        static_cast<MixProgram&>(left) = mix;
+        if (const auto k = map_output(gates + tail, count - tail, left, &right)) {
+          emit(left, used);
+          emit(right, span + k);
+          return tail + k;
         }
       }
     }
@@ -388,7 +383,7 @@ inline std::size_t select_mix(const PreparedGate* gates, std::size_t count,
     std::size_t used = 1;
     if (left >= 3 && diagonal && n < PhaseProgram::lookahead && p.size < PhaseMix::capacity) {
       PhaseProgram suffix{};
-      const auto k = prepare_phase_prefix(tail, std::min(left, PhaseProgram::lookahead), suffix);
+      const auto k = prepare_phase_prefix(tail, left, suffix);
       if (k && p.size + suffix.size <= PhaseMix::capacity) {
         p.append(suffix);
         used += k;

@@ -25,8 +25,8 @@ inline std::size_t prepare_axial(const PreparedGate* gates, std::size_t count,
     std::uint64_t control = 0;
     for (; i < count; ++i) {
       const auto& g = gates[i];
+      if (!xor_gate(g.type)) break;
       const bool cx = g.type == GateType::CX;
-      if (!cx && g.type != GateType::X) break;
       const auto dst = cx ? g.mask1 : g.mask0;
       const auto src = cx ? g.mask0 : PermutationProgram::one;
       if (dst == rotation.mask0) {
@@ -41,8 +41,7 @@ inline std::size_t prepare_axial(const PreparedGate* gates, std::size_t count,
       }
     }
     if (i == used + 1 || (other & inputs) || p.width + 1 + !!other > AxialMix::capacity ||
-        (i < count && (gates[i].type == GateType::CX || gates[i].type == GateType::X ||
-                       phase_rotation(gates[i].type)))) break;
+        (i < count && (xor_gate(gates[i].type) || phase_rotation(gates[i].type)))) break;
     p.control[p.width] = control;
     set_rotation(p.axis[p.width++], rotation);
     p.targets = targets;

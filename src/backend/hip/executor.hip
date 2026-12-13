@@ -1840,15 +1840,14 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
   std::size_t next_rotation = 0;
   for (std::size_t i = 0; i < count; ++i) {
     const PreparedGate& g = gates[i];
-    if (count - i >= 2 && (phase_rotation(g.type) || g.type == GateType::CX || g.type == GateType::X)) {
+    if (count - i >= 2 && (phase_rotation(g.type) || xor_gate(g.type))) {
       // Skip pure permutation runs. Bound rescans of non-closing prefixes.
       next_rotation = std::max(i, next_rotation);
-      while (next_rotation < count && (gates[next_rotation].type == GateType::CX ||
-                                       gates[next_rotation].type == GateType::X)) ++next_rotation;
-      const auto limit = std::min(count - i, PhaseProgram::lookahead);
-      if (next_rotation - i < limit && phase_rotation(gates[next_rotation].type)) {
+      while (next_rotation < count && xor_gate(gates[next_rotation].type)) ++next_rotation;
+      const auto pure = next_rotation - i;
+      if (next_rotation < count && pure < PhaseProgram::lookahead && phase_rotation(gates[next_rotation].type)) {
         PhaseProgram program{};
-        const auto length = prepare_phase_prefix(gates + i, limit, program);
+        const auto length = prepare_phase_prefix(gates + i, count - i, program);
         if (length) {
           const auto extra = select_mix(gates + i + length, count - i - length, &program, emit, low_mask, dim);
           if (!extra) launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
@@ -1857,7 +1856,6 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         }
       }
       // Leave a whole X/CX run preceding a rotation available to the phase matcher.
-      const auto pure = next_rotation - i;
       if (pure >= min_permutation && pure <= PhaseProgram::lookahead &&
           (pure > 2 || next_rotation == count || !mix_rotation(gates[next_rotation].type)) &&
           (next_rotation == count || !phase_rotation(gates[next_rotation].type))) {
@@ -1877,14 +1875,8 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
     switch (g.type) {
       case GateType::U3:
         launch_pair<Streaming, Layout>(amps, dim, g,
-                    U3Op{make_float2(compqsim::coeff_matrix_re(g, 0, 0),
-                                      compqsim::coeff_matrix_im(g, 0, 0)),
-                         make_float2(compqsim::coeff_matrix_re(g, 0, 1),
-                                      compqsim::coeff_matrix_im(g, 0, 1)),
-                         make_float2(compqsim::coeff_matrix_re(g, 1, 0),
-                                      compqsim::coeff_matrix_im(g, 1, 0)),
-                         make_float2(compqsim::coeff_matrix_re(g, 1, 1),
-                                      compqsim::coeff_matrix_im(g, 1, 1))},
+                    U3Op{matrix_entry(g, 0, 0), matrix_entry(g, 0, 1),
+                         matrix_entry(g, 1, 0), matrix_entry(g, 1, 1)},
                     "U3 kernel launch", stream);
         break;
       case GateType::H:
@@ -1907,8 +1899,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         launch_pair<Streaming, Layout>(amps, dim, g, YOp{}, "Y kernel launch", stream);
         break;
       case GateType::RZ: {
-        const auto lo = make_float2(compqsim::coeff_phase_lo_re(g), compqsim::coeff_phase_lo_im(g));
-        const auto hi = make_float2(compqsim::coeff_phase_hi_re(g), compqsim::coeff_phase_hi_im(g));
+        const auto lo = phase_low(g), hi = phase_high(g);
         if constexpr (Layout == WorkspaceLayout::kAoS) {
           if (vector_aos_eligible(amps, dim)) {
             const auto blocks = dim3(full_blocks(dim));

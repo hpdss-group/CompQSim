@@ -1,8 +1,8 @@
 // FP32 gate dispatch for AoS and split real/imaginary workspaces.
 // Each prepared gate runs in order on the caller's stream.
-#include "backend/hip/executor.hpp"
-#include "backend/hip/cross_program.hpp"
-#include "backend/hip/reflected_program.hpp"
+#include "backend/hip/gate/executor.hpp"
+#include "backend/hip/gate/cross_program.hpp"
+#include "backend/hip/gate/reflected_program.hpp"
 
 #include <algorithm>
 #include <cstddef>

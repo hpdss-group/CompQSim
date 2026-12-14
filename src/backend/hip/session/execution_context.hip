@@ -31,7 +31,7 @@
 #include <hip/hip_runtime.h>
 
 #include "backend/execution_context.hpp"
-#include "backend/hip/executor.hpp"
+#include "backend/hip/gate/executor.hpp"
 #include "backend/hip/complex_view.hpp"
 #include "backend/reload_block.hpp"
 #include "backend/workspace_layout.hpp"
@@ -41,8 +41,8 @@
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
-#include "backend/hip/planar_codec.hpp"
-#include "backend/hip/native_orbit_alias.hpp"
+#include "backend/hip/codec/planar_codec.hpp"
+#include "backend/hip/codec/native_orbit_alias.hpp"
 
 extern "C" double compqsim_shadow_prepared_budget_e_upper();
 
@@ -51,13 +51,13 @@ extern "C" void compqsim_final_proof_clear_inputs();
 extern "C" void compqsim_final_proof_input(const void* pointer, std::uint64_t id);
 extern "C" void compqsim_final_proof_use_stock();
 
-#include "backend/hip/planar_device_buffer.hpp"
+#include "backend/hip/codec/planar_device_buffer.hpp"
 #include "communication/wire_format.hpp"
-#include "backend/hip/native_structure_codec.hpp"
+#include "backend/hip/codec/native_structure_codec.hpp"
 #include "backend/hip/hip_error.hpp"
-#include "backend/hip/pinned_staging.hpp"
-#include "backend/hip/workspace_banks.hpp"
-#include "backend/hip/codec_session.hpp"
+#include "backend/hip/session/pinned_staging.hpp"
+#include "backend/hip/session/workspace_banks.hpp"
+#include "backend/hip/codec/codec_session.hpp"
 
 namespace compqsim {
 namespace {

@@ -31,7 +31,7 @@
 | --- | --- |
 | `fidelity_policy.hpp`、`error_control.*` | 角度、范数和跨阶段预算 |
 | `stage_fidelity.hpp`、`window_driver.cpp` | 窗口约束、阶段质量汇总、验收与提交 |
-| `planar_codec.*`、`native_codec/`、`execution_context.hip` | 编解码、结构选择、质量测量和增益应用 |
+| `codec/`（含 `engine/`）、`session/execution_context.hip` | 编解码、结构选择、质量测量和增益应用 |
 | `block_format.*`、`native_packet.hpp`、`wire_format.*` | 包校验、编码身份和存储及传输字节 |
 | `options`、`plan_digest`、`circuit_bench` | 参数、执行身份和独立验收记录 |
 

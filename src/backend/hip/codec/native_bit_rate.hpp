@@ -2,7 +2,7 @@
 
 // Count normal BIT/RZE bytes from the QABS labels, without emitting a packet.
 // The four bitmap sizes and order match qaoa_rze_delta.hpp.
-#include "backend/hip/native_codec/raw_primitives.hpp"
+#include "backend/hip/codec/engine/raw_primitives.hpp"
 
 namespace compqsim::backend::hip::native_bit_rate {
 using native_codec::detail::byte;

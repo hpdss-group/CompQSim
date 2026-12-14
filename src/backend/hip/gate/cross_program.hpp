@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <cstring>
 
-#include "backend/hip/axial_program.hpp"
-#include "backend/hip/tile_cost.hpp"
-#include "backend/hip/permutation_program.hpp"
+#include "backend/hip/gate/axial_program.hpp"
+#include "backend/hip/gate/tile_cost.hpp"
+#include "backend/hip/gate/permutation_program.hpp"
 
 namespace compqsim::backend::hip {
 

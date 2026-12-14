@@ -14,4 +14,4 @@
 
 **把当前 `dev_ztx` 整体合回 `develop`，会用双工作集和阶段统一提交替换上游逐块提交的 S3。** 针对 `b9188d8` 的试合并无 Git 冲突，因为冲突已在 `dev_ztx` 中处理。1、2、4 rank 的定向流水测试在 `c626331` 通过，最终发布提交未重跑 GPU 测试。
 
-实现见[窗口调度](../../src/runtime/window_driver.cpp)、[组执行](../../src/runtime/group_operation.cpp)和 [HIP 工作集](../../src/backend/hip/execution_context.hip)。
+实现见[窗口调度](../../src/runtime/window_driver.cpp)、[组执行](../../src/runtime/group_operation.cpp)和 [HIP 工作集](../../src/backend/hip/session/execution_context.hip)。

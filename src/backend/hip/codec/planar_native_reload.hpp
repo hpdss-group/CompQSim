@@ -4,8 +4,8 @@
 #include <string>
 #include <cstdint>
 
-#include "backend/hip/planar_native_batch.hpp"
-#include "backend/hip/planar_selection.hpp"
+#include "backend/hip/codec/planar_native_batch.hpp"
+#include "backend/hip/codec/planar_selection.hpp"
 #include "compression/native_packet.hpp"
 
 namespace compqsim::backend::hip {

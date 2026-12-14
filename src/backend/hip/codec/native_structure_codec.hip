@@ -1,8 +1,8 @@
-#include "backend/hip/native_structure_codec.hpp"
-#include "backend/hip/planar_bound.hpp"
-#include "backend/hip/native_real_codec.hpp"
-#include "backend/hip/native_bit_rate.hpp"
-#include "backend/hip/native_template_hip.hpp"
+#include "backend/hip/codec/native_structure_codec.hpp"
+#include "backend/hip/codec/planar_bound.hpp"
+#include "backend/hip/codec/native_real_codec.hpp"
+#include "backend/hip/codec/native_bit_rate.hpp"
+#include "backend/hip/codec/native_template_hip.hpp"
 #include "compression/fidelity_policy.hpp"
 #include "compression/native_real_wire.hpp"
 #include "compression/unified_window_budget.hpp"
@@ -119,9 +119,9 @@ bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
 }
 }
 
-#include "backend/hip/prekey_rate_v2.inc"
-#include "backend/hip/native_template_engine.inc"
-#include "backend/hip/native_real_wire.inc"
+#include "backend/hip/codec/prekey_rate_v2.inc"
+#include "backend/hip/codec/native_template_engine.inc"
+#include "backend/hip/codec/native_real_wire.inc"
 
 }  // namespace
 

@@ -7,7 +7,7 @@
 
 #include <hip/hip_runtime.h>
 
-#include "backend/hip/native_codec_types.hpp"
+#include "backend/hip/codec/native_codec_types.hpp"
 #include "core/layout.hpp"
 
 namespace compqsim::backend::hip {

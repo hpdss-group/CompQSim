@@ -35,7 +35,7 @@
 
 #include "backend/executor.hpp"
 #include "backend/gate_group.hpp"
-#include "backend/hip/executor.hpp"
+#include "backend/hip/gate/executor.hpp"
 #include "core/types.hpp"
 #include "planner/execution_plan.hpp"
 

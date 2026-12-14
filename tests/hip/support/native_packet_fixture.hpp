@@ -6,8 +6,8 @@
 #include <stdexcept>
 #include <vector>
 
-#include "backend/hip/native_codec/batch_codec.hpp"
-#include "backend/hip/planar_device_buffer.hpp"
+#include "backend/hip/codec/engine/batch_codec.hpp"
+#include "backend/hip/codec/planar_device_buffer.hpp"
 #include "backend/workspace_layout.hpp"
 #include "compression/block_format.hpp"
 

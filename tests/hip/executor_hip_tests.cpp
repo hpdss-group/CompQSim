@@ -28,7 +28,7 @@
 #include <hip/hip_runtime.h>
 
 #include "backend/executor.hpp"
-#include "backend/hip/executor.hpp"
+#include "backend/hip/gate/executor.hpp"
 #include "hip/support/device_amplitude_buffer.hpp"
 #include "hip/support/hip_context.hpp"
 #include "support/amplitude_checks.hpp"

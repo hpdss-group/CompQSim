@@ -9,8 +9,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "backend/hip/native_codec/batch_codec.hpp"
-#include "backend/hip/planar_codec.hpp"
+#include "backend/hip/codec/engine/batch_codec.hpp"
+#include "backend/hip/codec/planar_codec.hpp"
 #include "hip/support/device_test_buffer.hpp"
 #include "hip/support/hip_context.hpp"
 #include "hip/support/native_packet_fixture.hpp"

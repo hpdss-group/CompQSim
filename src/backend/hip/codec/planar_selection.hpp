@@ -12,12 +12,12 @@
 
 #include <hip/hip_runtime.h>
 
-#include "backend/hip/planar_bound.hpp"
-#include "backend/hip/planar_codec.hpp"
-#include "backend/hip/planar_reduction.hpp"
+#include "backend/hip/codec/planar_bound.hpp"
+#include "backend/hip/codec/planar_codec.hpp"
+#include "backend/hip/codec/planar_reduction.hpp"
 #include "compression/block_format.hpp"
 
-#include "backend/hip/native_codec/batch_codec.hpp"
+#include "backend/hip/codec/engine/batch_codec.hpp"
 
 namespace compqsim::backend::hip {
 

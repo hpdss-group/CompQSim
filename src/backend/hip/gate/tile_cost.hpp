@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-#include "backend/hip/mix_program.hpp"
+#include "backend/hip/gate/mix_program.hpp"
 
 namespace compqsim::backend::hip {
 

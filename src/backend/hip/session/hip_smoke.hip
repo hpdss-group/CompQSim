@@ -1,7 +1,7 @@
 // 最小 HIP 编译/链接/设备运行验证：kernel 写入 → 回读校验。
 // 失败码：1 无设备；2 设备选择失败；3 显存分配失败；4 kernel 启动失败；
 //         5 回读拷贝失败；6 数据校验不匹配。
-#include "backend/hip/hip_smoke.hpp"
+#include "backend/hip/session/hip_smoke.hpp"
 
 #include <cstddef>
 #include <hip/hip_runtime.h>

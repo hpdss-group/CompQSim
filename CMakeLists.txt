@@ -184,9 +184,9 @@ if(COMPQSIM_BUILD_HIP)
   endif()
 
   add_library(compqsim_native_codec STATIC
-    src/backend/hip/native_codec/batch_codec.hip
-    src/backend/hip/native_codec/encode.hip
-    src/backend/hip/native_codec/decode.hip)
+    src/backend/hip/codec/engine/batch_codec.hip
+    src/backend/hip/codec/engine/encode.hip
+    src/backend/hip/codec/engine/decode.hip)
   add_library(compqsim::native_codec ALIAS compqsim_native_codec)
   target_include_directories(compqsim_native_codec
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
@@ -198,25 +198,25 @@ if(COMPQSIM_BUILD_HIP)
     "SHELL:-Xarch_host -march=native" "SHELL:-Xarch_host -mno-fma")
   set_target_properties(compqsim_native_codec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-  add_library(compqsim_hip_gate_ops STATIC src/backend/hip/executor.hip)
+  add_library(compqsim_hip_gate_ops STATIC src/backend/hip/gate/executor.hip)
   add_library(compqsim::hip_gate_ops ALIAS compqsim_hip_gate_ops)
   target_link_libraries(compqsim_hip_gate_ops PUBLIC compqsim::gate_ops compqsim_hip_runtime)
 
   add_library(compqsim_hip_codec_ops STATIC
-    src/backend/hip/planar_codec.hip
-    src/backend/hip/native_structure_codec.hip
-    src/backend/hip/native_orbit_alias.hip)
+    src/backend/hip/codec/planar_codec.hip
+    src/backend/hip/codec/native_structure_codec.hip
+    src/backend/hip/codec/native_orbit_alias.hip)
   add_library(compqsim::hip_codec_ops ALIAS compqsim_hip_codec_ops)
   target_link_libraries(compqsim_hip_codec_ops
     PUBLIC compqsim::compqsim compqsim::fidelity_ops compqsim_hip_runtime
     PRIVATE compqsim::native_codec compqsim_comm compqsim_build_config)
 
   add_library(compqsim_hip
-    src/backend/hip/context_devices.hip
-    src/backend/hip/device_allocator.hip
-    src/backend/hip/execution_context.hip
-    src/backend/hip/hip_backend.hip
-    src/backend/hip/hip_smoke.hip)
+    src/backend/hip/session/context_devices.hip
+    src/backend/hip/session/device_allocator.hip
+    src/backend/hip/session/execution_context.hip
+    src/backend/hip/session/hip_backend.hip
+    src/backend/hip/session/hip_smoke.hip)
   target_link_libraries(compqsim_hip
     PUBLIC compqsim::compqsim compqsim_hip_runtime
     PRIVATE compqsim::hip_gate_ops compqsim::hip_codec_ops compqsim_build_config)

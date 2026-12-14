@@ -6,11 +6,11 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-#include "backend/hip/executor.hpp"
-#include "backend/hip/cross_program.hpp"
-#include "backend/hip/permutation_program.hpp"
-#include "backend/hip/reflected_program.hpp"
-#include "backend/hip/phase_program.hpp"
+#include "backend/hip/gate/executor.hpp"
+#include "backend/hip/gate/cross_program.hpp"
+#include "backend/hip/gate/permutation_program.hpp"
+#include "backend/hip/gate/reflected_program.hpp"
+#include "backend/hip/gate/phase_program.hpp"
 #include "hip/support/device_test_buffer.hpp"
 #include "hip/support/hip_context.hpp"
 #include "support/amplitude_checks.hpp"

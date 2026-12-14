@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <hip/hip_runtime.h>
 
-#include "backend/hip/permutation_program.hpp"
+#include "backend/hip/gate/permutation_program.hpp"
 
 namespace compqsim::backend::hip {
 

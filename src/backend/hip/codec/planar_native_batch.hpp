@@ -10,10 +10,10 @@
 #include <memory>
 #include <stdexcept>
 
-#include "backend/hip/planar_codec.hpp"
-#include "backend/hip/planar_device_buffer.hpp"
+#include "backend/hip/codec/planar_codec.hpp"
+#include "backend/hip/codec/planar_device_buffer.hpp"
 
-#include "backend/hip/native_codec/batch_codec.hpp"
+#include "backend/hip/codec/engine/batch_codec.hpp"
 
 namespace compqsim::backend::hip {
 

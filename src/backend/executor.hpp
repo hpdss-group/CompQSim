@@ -3,7 +3,7 @@
 // 分工：
 //   - CPU 只承担 Host 职责：门参数预计算（prepare_gates / PreparedGate）、
 //     kernel 提交调度与内存管理；不提供生产级 CPU 态模拟路径。
-//   - HIP 执行入口在 src/backend/hip/executor.hpp（HIP 类型不离开该目录）。
+//   - HIP 执行入口在 src/backend/hip/gate/executor.hpp（HIP 类型不离开该目录）。
 //   - 数值正确性由 tests/support/reference_sim.hpp 独立解释器与 MQT 金值保证，
 //     与 kernel 不共享索引逻辑。
 //

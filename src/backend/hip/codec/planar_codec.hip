@@ -1,15 +1,15 @@
 #include "compression/fidelity_policy.hpp"
 #include "compression/unified_window_budget.hpp"
-#include "backend/hip/planar_codec.hpp"
+#include "backend/hip/codec/planar_codec.hpp"
 #include "compression/native_packet.hpp"
 #include "communication/wire_format.hpp"
-#include "backend/hip/planar_bound.hpp"
-#include "backend/hip/planar_device_buffer.hpp"
-#include "backend/hip/planar_native_batch.hpp"
-#include "backend/hip/planar_native_reload.hpp"
-#include "backend/hip/planar_reduction.hpp"
-#include "backend/hip/planar_quality.hpp"
-#include "backend/hip/planar_selection.hpp"
+#include "backend/hip/codec/planar_bound.hpp"
+#include "backend/hip/codec/planar_device_buffer.hpp"
+#include "backend/hip/codec/planar_native_batch.hpp"
+#include "backend/hip/codec/planar_native_reload.hpp"
+#include "backend/hip/codec/planar_reduction.hpp"
+#include "backend/hip/codec/planar_quality.hpp"
+#include "backend/hip/codec/planar_selection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,9 +24,9 @@
 #include <type_traits>
 #include <utility>
 
-#include "backend/hip/native_codec/batch_codec.hpp"
-#include "backend/hip/native_codec/dither_grid.hpp"
-#include "backend/hip/native_codec/rate_probe.hpp"
+#include "backend/hip/codec/engine/batch_codec.hpp"
+#include "backend/hip/codec/engine/dither_grid.hpp"
+#include "backend/hip/codec/engine/rate_probe.hpp"
 
 namespace compqsim::backend::hip {
 

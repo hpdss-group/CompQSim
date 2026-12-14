@@ -67,7 +67,7 @@ simulate() 与查询的失败边界（两构建一致）：
 | `src/communication/` | 通信层（MPI 头唯一所在） | wire_format v2（FP32/布局标记）、BlockExchange 契约、MpiBlockExchange（描述协商→就绪确认→Irecv/Isend/Waitall；R=1 fast path）、LoopbackNetwork（测试回环）、mpi_session |
 | `src/runtime/` | 生命周期与执行组织 | distributed simulate 装配、分片初始化、prepare_stage/submit_gate_template、GroupOperation（推进式组执行）、window_driver（有界窗口 + 一窗口预取）、StageDistribution（紧凑分布描述）、plan_digest、device_binding、window_admission、分布式结果 |
 | `src/backend/` | 数值计算与设备能力 | prepare_gates、ExecutionContext 契约（链接期工厂）、设备计数/物理标识、backend_info |
-| `src/backend/hip/` | HIP 实现 | FP32 apply_gates（11 kernel）、ExecutionContext（预算/staging/计时）、scale_working_set、FP64 质量归约、编解码（独立 HIP 量化与打包、内部 Raw/Zero） |
+| `src/backend/hip/` | HIP 实现 | `gate/` FP32 apply_gates（11 kernel）；`codec/` 编解码（独立 HIP 量化与打包、内部 Raw/Zero；`engine/` 原生压缩器）；`session/` ExecutionContext（预算/staging/计时）、scale_working_set、FP64 质量归约 |
 
 ## 依赖方向
 

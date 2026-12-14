@@ -6,8 +6,8 @@
 
 #include <hip/hip_runtime.h>
 
-#include "backend/hip/planar_codec.hpp"
-#include "backend/hip/planar_reduction.hpp"
+#include "backend/hip/codec/planar_codec.hpp"
+#include "backend/hip/codec/planar_reduction.hpp"
 
 namespace compqsim::backend::hip {
 

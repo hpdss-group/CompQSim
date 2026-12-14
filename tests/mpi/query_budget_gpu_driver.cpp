@@ -16,8 +16,8 @@
 
 #include <compqsim/execution_session.hpp>
 #include <compqsim/options.hpp>
-#include "backend/hip/planar_codec.hpp"
-#include "backend/hip/planar_device_buffer.hpp"
+#include "backend/hip/codec/planar_codec.hpp"
+#include "backend/hip/codec/planar_device_buffer.hpp"
 #include "communication/mpi_session.hpp"
 #include "compression/block_format.hpp"
 #include "memory/device_allocator.hpp"

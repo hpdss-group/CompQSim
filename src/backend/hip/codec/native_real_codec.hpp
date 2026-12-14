@@ -3,9 +3,9 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
-#include "backend/hip/native_codec/bit_packets.hpp"
-#include "backend/hip/native_codec/batch_backend.hpp"
-#include "backend/hip/native_codec/dither_grid.hpp"
+#include "backend/hip/codec/engine/bit_packets.hpp"
+#include "backend/hip/codec/engine/batch_backend.hpp"
+#include "backend/hip/codec/engine/dither_grid.hpp"
 
 namespace compqsim::backend::hip::native_real_codec {
 namespace pinned = native_codec::bit_packets;

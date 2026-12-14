@@ -1,6 +1,6 @@
 #pragma once
 
-#include "backend/hip/phase_program.hpp"
+#include "backend/hip/gate/phase_program.hpp"
 
 namespace compqsim::backend::hip {
 

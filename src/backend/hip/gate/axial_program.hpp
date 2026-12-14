@@ -1,7 +1,7 @@
 #pragma once
 
-#include "backend/hip/mix_program.hpp"
-#include "backend/hip/permutation_program.hpp"
+#include "backend/hip/gate/mix_program.hpp"
+#include "backend/hip/gate/permutation_program.hpp"
 
 namespace compqsim::backend::hip {
 

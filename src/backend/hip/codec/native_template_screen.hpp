@@ -1,7 +1,7 @@
 #pragma once
 
-#include "backend/hip/native_template_sparse.hpp"
-#include "backend/hip/native_codec/rate_probe.hpp"
+#include "backend/hip/codec/native_template_sparse.hpp"
+#include "backend/hip/codec/engine/rate_probe.hpp"
 
 namespace compq_template {
 using ScreenEnergy = compqsim::backend::hip::native_codec::detail::RealRouteInput;

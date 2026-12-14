@@ -12,7 +12,7 @@
 
 #include <hip/hip_runtime.h>
 
-#include "backend/hip/native_codec_types.hpp"
+#include "backend/hip/codec/native_codec_types.hpp"
 #include "compression/unified_window_budget.hpp"
 
 namespace compqsim::backend::hip {

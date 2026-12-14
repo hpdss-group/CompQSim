@@ -1,7 +1,7 @@
 #pragma once
 
-#include "backend/hip/native_template_sparse.hpp"
-#include "backend/hip/native_template_screen.hpp"
+#include "backend/hip/codec/native_template_sparse.hpp"
+#include "backend/hip/codec/native_template_screen.hpp"
 #include "compression/native_template_wire.hpp"
 
 namespace compq_template {

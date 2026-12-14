@@ -5,7 +5,7 @@
 #include <limits>
 #include <vector>
 
-#include "backend/hip/native_orbit_reload.hpp"
+#include "backend/hip/codec/native_orbit_reload.hpp"
 #include "backend/pauli_orbit_plan.hpp"
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"

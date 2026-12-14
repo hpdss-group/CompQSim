@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
-#include "backend/hip/planar_device_buffer.hpp"
+#include "backend/hip/codec/planar_device_buffer.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "planner/planner.hpp"
 #include "runtime/group_operation.hpp"

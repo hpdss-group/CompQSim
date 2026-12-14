@@ -11,7 +11,7 @@
 | Raw 阶段全局存储字节(无统计归约)、查询 Host 预算准入与租约释放、真实峰值不误拒(批量/有序/稀疏分组/缓存复用/空分片) | dist_exec_np* / compression_matrix_np* / mpi_query_budget_abort / mpi_query_budget_device_raw / mpi_query_budget_native / mpi_query_batch_budget / mpi_query_budget_reuse / mpi_query_empty_shard_norm / mpi_window_admission_boundary |
 | 独立参考态身份、原始 H、完整包与阶段压缩率 | `circuit_bench_helpers` / `reference_large` / `corpus_bench_helpers` |
 
-冻结基线资产与工具按原版保留，配套使用 develop@b9188d8 的构建。
+下方归档记录对应 develop@b9188d8 的原版测试覆盖，仅供历史追溯。
 
 <details>
 <summary>develop@b9188d8 的原版测试覆盖记录</summary>

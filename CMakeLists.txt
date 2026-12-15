@@ -85,6 +85,7 @@ configure_file(
 # =ON 时真实现唯一存在于 compqsim_dist —— 编译期互斥。
 set(COMPQSIM_CORE_SOURCES
   src/backend/backend_info.cpp
+  src/compression/alias_selection.cpp
   src/compression/block_format.cpp
   src/compression/compression_env.cpp
   src/core/layout.cpp
@@ -370,6 +371,7 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(deps_guard PROPERTIES LABELS "fast;cpu;guard")
 
   add_executable(compqsim_tests
+    tests/unit/alias_selection_tests.cpp
     tests/unit/backend_info_tests.cpp
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
@@ -378,6 +380,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/distribution_tests.cpp
     tests/unit/executor_prepare_tests.cpp
     tests/unit/error_control_tests.cpp
+    tests/unit/group_operation_tests.cpp
     tests/unit/layout_tests.cpp
     tests/unit/memory_admission_contract_tests.cpp
     tests/unit/memory_pool_tests.cpp
@@ -396,7 +399,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/loopback_e2e_tests.cpp)
   target_link_libraries(compqsim_tests
     PRIVATE compqsim::compqsim compqsim_comm Catch2::Catch2WithMain
-            compqsim::gate_ops compqsim::fidelity_ops compqsim_build_config)
+            compqsim::gate_ops compqsim::fidelity_ops compqsim::group_ops compqsim_build_config)
   if(COMPQSIM_BUILD_HIP)
     # 执行工厂强符号:HIP 构建下单元测试同样链接 compqsim_hip。
     target_link_libraries(compqsim_tests PRIVATE compqsim_hip)
@@ -690,7 +693,8 @@ if(COMPQSIM_WITH_TESTS)
       tests/hip/executor_hip_tests.cpp
       tests/hip/soa_gate_view_tests.cpp)
     target_link_libraries(compqsim_hip_executor_tests PRIVATE compqsim::hip_gate_ops)
-    add_executable(compqsim_hip_codec_tests tests/hip/planar_codec_tests.cpp)
+    add_executable(compqsim_hip_codec_tests tests/hip/planar_codec_tests.cpp
+      tests/hip/structure_candidate_tests.cpp)
     target_link_libraries(compqsim_hip_codec_tests PRIVATE compqsim::hip_codec_ops)
     add_executable(compqsim_hip_workspace_tests tests/hip/soa_workspace_tests.cpp)
     target_link_libraries(compqsim_hip_workspace_tests PRIVATE compqsim_hip)
@@ -739,6 +743,7 @@ if(COMPQSIM_WITH_TESTS)
     if(COMPQSIM_WITH_MPI)
       add_executable(compqsim_compression_tests
         tests/dist/main.cpp
+        tests/hip/group_quality_tests.cpp
         tests/hip/result_gain_tests.cpp)
       target_link_libraries(compqsim_compression_tests
         PRIVATE compqsim_hip compqsim_dist compqsim::group_ops compqsim::hip_codec_ops

@@ -11,8 +11,26 @@
 namespace compqsim::compression {
 
 // Stage-local accounting shared by all admitted window representations.
+// 组预算以值快照(GroupCredit)结算:普通编码逐批在快照内 settle,
+// Alias 以组初始余额重认证,整组结束时由 end_group 一次 commit。
+// 账本本体只在 commit 时更新,组内中途状态不可从外部改写。
 class WindowBudgetLedger {
  public:
+  struct GroupCredit {
+    long double balance = 0.L;
+    long double owner_credit = 0.L;
+    long double incoming = 0.L;
+    bool reserve_for_orbit_mate = false;
+    std::uint64_t windows_delta = 0;
+
+    long double available() const {
+      if (!reserve_for_orbit_mate) return balance;
+      // The representative must also fund the mate's potential debit.
+      const auto pair = unified_window::guarded_add(balance, owner_credit);
+      return std::min(balance, pair == 0.L ? 0.L : unified_window::down(pair * .5L));
+    }
+  };
+
   void begin_stage(stage_fidelity::CertifiedStageLimits limits, bool use_common_gain,
                    const compression::NumericBound& bound) {
     *this = {};
@@ -33,59 +51,47 @@ class WindowBudgetLedger {
   const stage_fidelity::CertifiedStageLimits& limits() const noexcept { return limits_; }
   const compression::NumericBound& bound() const noexcept { return bound_; }
   long double gain_cap() const noexcept { return gain_cap_; }
-  long double& balance() noexcept { return balance_; }
-  long double incoming_group_balance() const noexcept { return incoming_group_balance_; }
+  long double balance() const noexcept { return balance_; }
   std::uint64_t windows() const noexcept { return windows_; }
   std::uint64_t orbit_owners() const noexcept { return orbit_owners_; }
   std::uint64_t orbit_debit_owners() const noexcept { return orbit_debit_owners_; }
 
-  void begin_group(bool reserve_for_orbit_mate) {
-    reserve_for_orbit_mate_ = reserve_for_orbit_mate;
-    owner_credit_ = 0.L;
-    incoming_group_balance_ = balance_;
+  GroupCredit begin_group(bool reserve_for_orbit_mate) const {
+    return GroupCredit{balance_, 0.L, balance_, reserve_for_orbit_mate, 0};
   }
 
-  void finish_group() {
-    if (reserve_for_orbit_mate_) {
-      ++orbit_owners_;
-      if (owner_credit_ < 0.L) ++orbit_debit_owners_;
-    }
-    reserve_for_orbit_mate_ = false;
-    owner_credit_ = 0.L;
-  }
-
-  long double available_credit() const {
-    if (!reserve_for_orbit_mate_) return balance_;
-    // The representative must also fund the mate's potential debit.
-    const auto pair = unified_window::guarded_add(balance_, owner_credit_);
-    return std::min(balance_, pair == 0.L ? 0.L : unified_window::down(pair * .5L));
-  }
-
-  bool accepts(unified_window::Moments moments,
+  bool accepts(const GroupCredit& credit, unified_window::Moments moments,
                unified_window::GuardedCreditUpdate* update = nullptr) const {
     return unified_window::guarded_proposal_accepts(moments, limits_.direction, limits_.slope,
-        limits_.lo, limits_.hi, available_credit(), gain_cap_, update, bound_);
+        limits_.lo, limits_.hi, credit.available(), gain_cap_, update, bound_);
   }
 
-  bool settle(unified_window::Moments moments) {
+  bool settle(GroupCredit& credit, unified_window::Moments moments) {
     unified_window::GuardedCreditUpdate update;
-    if (!accepts(moments, &update)) return false;
-    if (reserve_for_orbit_mate_) {
-      balance_ = unified_window::guarded_add(balance_, update.earned);
-      owner_credit_ = unified_window::guarded_add(owner_credit_, update.earned);
+    if (!accepts(credit, moments, &update)) return false;
+    if (credit.reserve_for_orbit_mate) {
+      credit.balance = unified_window::guarded_add(credit.balance, update.earned);
+      credit.owner_credit = unified_window::guarded_add(credit.owner_credit, update.earned);
     } else {
-      balance_ = update.balance;
+      credit.balance = update.balance;
     }
-    ++windows_;
+    ++credit.windows_delta;
     return true;
+  }
+
+  void commit(const GroupCredit& credit) {
+    balance_ = credit.balance;
+    windows_ += credit.windows_delta;
+    if (credit.reserve_for_orbit_mate) {
+      ++orbit_owners_;
+      if (credit.owner_credit < 0.L) ++orbit_debit_owners_;
+    }
   }
 
  private:
   stage_fidelity::CertifiedStageLimits limits_;
   compression::NumericBound bound_;
   long double balance_ = 0.L, gain_cap_ = -1.L;
-  long double owner_credit_ = 0.L, incoming_group_balance_ = 0.L;
-  bool reserve_for_orbit_mate_ = false;
   std::uint64_t windows_ = 0, orbit_owners_ = 0, orbit_debit_owners_ = 0;
 };
 

@@ -36,12 +36,14 @@
 #include "backend/reload_block.hpp"
 #include "backend/workspace_layout.hpp"
 #include "build_config.hpp"
+#include "compression/alias_selection.hpp"
 #include "compression/block_format.hpp"
 #include "compression/compression_env.hpp"
 #include "compression/fidelity_policy.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
+#include "runtime/window_scheduler.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/codec/native_orbit_alias.hpp"
 
@@ -523,17 +525,12 @@ class HipExecutionContext : public ExecutionContext {
   }
   void configure_cross_card_alias(bool active) override { cross_card_alias_ = active; }
   void observe_orbit_alias_group(std::uint64_t group, const BlockId* ids, std::size_t count) override {
-    if (cross_card_alias_) {
-      budget_ledger_.begin_group(false);
-      report_ledger();
-      return;
-    }
-    if (!orbit_alias_trial_.enabled()) return;
+    // 纯检测:预算快照不在此处创建(未启用 alias 的有损组也须建账,
+    // 统一在随后的 begin_group 内按 lossy 与否创建)。
+    if (cross_card_alias_ || !orbit_alias_trial_.enabled()) return;
     const auto additional = orbit_alias_trial_.additional_device_bytes(group,count);
     if (additional) require_device_capacity(additional);
     orbit_alias_trial_.observe(group,ids,unsigned(count),workspace_view().aos,stream_);
-    constexpr bool reserve_orbit_debit = true;
-    budget_ledger_.begin_group(reserve_orbit_debit && orbit_alias_trial_.is_cross_group_owner(group));
     report_ledger();
   }
 
@@ -541,9 +538,12 @@ class HipExecutionContext : public ExecutionContext {
     if (!collect_quality_ || exact_trial_)
       throw std::logic_error("compqsim: alias publication requires a certified compression stage");
     const auto& limits = budget_ledger_.limits();
-    orbit_alias_trial_.finish_group(group, blocks, trial_quality_, budget_ledger_.balance(), limits.direction,
-        limits.lo, limits.hi, limits.slope, budget_ledger_.incoming_group_balance(), budget_ledger_.gain_cap(),
-        limits.bound);
+    if (group_bound_) require_finalize_slice(group, blocks.size());
+    // 全零组无预算快照:传空 credit,Trial 的观测未命中路径直接返回、不触碰它;
+    // 观测命中(实际编码组)时 credit 必非空(由同一 begin_group 建账保证,缺失抛错)。
+    orbit_alias_trial_.finish_group(group, blocks,
+        group_bound_ ? trial_quality_.data() + bound_slice_begin_ : nullptr,
+        group_credit_ ? &*group_credit_ : nullptr, limits, budget_ledger_.gain_cap());
     if (shadow_debit_enabled()) {
       for (const auto& block : blocks) {
         if (const auto* alias=std::get_if<compression::OrbitAliasParams>(&block.meta.params))
@@ -553,59 +553,73 @@ class HipExecutionContext : public ExecutionContext {
               static_cast<unsigned long long>(communication::envelope_header_size(block.meta)+block.meta.payload_len));
       }
     }
-    budget_ledger_.finish_group();
   }
 
   std::size_t finalize_cross_card_alias_group(
-      std::uint64_t, std::vector<compression::CompressedBlock>& outputs,
-      const std::vector<CrossCardAliasProposal>& proposals, std::uint64_t parity,
-      std::uint64_t local_xor, std::uint32_t phase) override {
+      std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
+      const std::vector<compression::AliasProposal>& proposals) override {
     if (!collect_quality_ || exact_trial_)
       throw std::logic_error("compqsim: cross-card alias requires a certified compression stage");
-    if (outputs.empty() || trial_quality_.size() < outputs.size())
+    if (outputs.empty())
       throw std::logic_error("compqsim: cross-card alias group quality is missing");
-    const auto first = trial_quality_.size() - outputs.size();
-    if (proposals.empty()) {
-      budget_ledger_.finish_group();
-      return 0;
+    require_finalize_slice(group, outputs.size());
+    const auto first = bound_slice_begin_;
+    // 提案由 driver 生成端直接产出(含 params 与 saved_bytes);整组认证后
+    // 返回应用数,预算拒绝返回 0,非法提案在修改前抛错。
+    const auto result = compression::apply_alias_proposals(
+        outputs, trial_quality_.data() + first, proposals, budget_ledger_.limits(),
+        budget_ledger_.gain_cap(), active_group_credit());
+    return result.applied;
+  }
+
+  void begin_group(std::uint64_t group) override {
+    if (!collect_quality_) return;
+    if (group_bound_)
+      throw std::logic_error("compqsim: group quality binding already active");
+    if (stage_rank_count_ < 1 || stage_blocks_per_group_ == 0)
+      throw std::logic_error("compqsim: group quality geometry missing");
+    bound_slice_begin_ =
+        local_ordinal(group, stage_rank_count_) * stage_blocks_per_group_;
+    if (bound_slice_begin_ + stage_blocks_per_group_ > held_trial_blocks_)
+      throw std::logic_error("compqsim: group quality slice outside held blocks");
+    bound_group_ = group;
+    group_bound_ = true;
+    if (!exact_trial_) {
+      const bool reserve = !cross_card_alias_ && orbit_alias_trial_.enabled() &&
+                           orbit_alias_trial_.is_cross_group_owner(group);
+      group_credit_ = budget_ledger_.begin_group(reserve);
     }
-    auto proposed = std::vector<compression::BlockQuality>(
-        trial_quality_.begin() + first, trial_quality_.end());
-    for (const auto& proposal : proposals) {
-      if (proposal.slot >= outputs.size() ||
-          outputs[proposal.slot].meta.codec == compression::kCodecOrbitAlias ||
-          proposal.owner == outputs[proposal.slot].id ||
-          proposal.quality.moments.nonfinite != 0) {
-        budget_ledger_.finish_group();
-        return 0;
-      }
-      proposed[proposal.slot] = proposal.quality;
+  }
+
+  // 两个 finalize 共用的切片契约:组号匹配、输出数恰为本组槽数、切片已写全。
+  void require_finalize_slice(std::uint64_t group, std::size_t outputs_count) const {
+    if (!group_bound_ || bound_group_ != group ||
+        outputs_count != stage_blocks_per_group_)
+      throw std::logic_error("compqsim: alias finalize slice mismatch");
+    require_bound_slice_written();
+  }
+
+  // Alias finalize 前置:组切片须已写全,不得读到本组未写/跨组污染的记录。
+  void require_bound_slice_written() const {
+    if (!group_bound_)
+      throw std::logic_error("compqsim: alias finalize without bound group quality");
+    for (std::uint64_t i = bound_slice_begin_;
+         i < bound_slice_begin_ + stage_blocks_per_group_; ++i)
+      if (!quality_written_[static_cast<std::size_t>(i)])
+        throw std::logic_error("compqsim: alias finalize before group quality complete");
+  }
+
+  void end_group() override {
+    if (!group_bound_) return;
+    for (std::uint64_t i = bound_slice_begin_;
+         i < bound_slice_begin_ + stage_blocks_per_group_; ++i)
+      if (!quality_written_[static_cast<std::size_t>(i)])
+        throw std::logic_error("compqsim: group quality not fully written");
+    if (group_credit_) {
+      budget_ledger_.commit(*group_credit_);
+      group_credit_.reset();
     }
-    const auto& limits = budget_ledger_.limits();
-    compression::unified_window::Moments aggregate;
-    for (const auto& block : proposed) aggregate.add(block.moments);
-    compression::unified_window::GuardedCreditUpdate update;
-    if (!compression::unified_window::guarded_proposal_accepts(
-            aggregate, limits.direction, limits.slope, limits.lo, limits.hi,
-            budget_ledger_.incoming_group_balance(), budget_ledger_.gain_cap(), &update,
-            limits.bound)) {
-      budget_ledger_.finish_group();
-      return 0;
-    }
-    for (const auto& proposal : proposals) {
-      auto& block = outputs[proposal.slot];
-      block.reset();
-      block.meta.payload_len = 0;
-      block.meta.codec = compression::kCodecOrbitAlias;
-      block.meta.params = compression::OrbitAliasParams{
-          proposal.owner, parity, static_cast<std::uint32_t>(local_xor),
-          static_cast<std::uint8_t>(phase)};
-      compression::validate_block_meta(block.meta);
-      trial_quality_[first + proposal.slot] = proposal.quality;
-    }
-    budget_ledger_.balance() = update.balance;
-    budget_ledger_.finish_group();
-    return proposals.size();
+    group_bound_ = false;
   }
 
   void apply_orbit_alias(std::uint64_t rank, const compression::OrbitAliasParams& alias) override {
@@ -643,7 +657,6 @@ class HipExecutionContext : public ExecutionContext {
 
   void begin_compression_stage(const CompressionStageConfig& stage) override {
     const auto exact = stage.exact;
-    const auto expected_blocks = stage.expected_blocks;
     namespace uw = compression::unified_window;
     if (!exact && (!uw::guarded_requested() || uw::mode() == uw::Mode::off))
       throw std::logic_error("compqsim: lossy compression requires a guarded stage");
@@ -669,30 +682,45 @@ class HipExecutionContext : public ExecutionContext {
       if (!exact) structure_codec_->configure_budget_route_stage(stage.energy_lower_bound, stage.amplitudes);
     }
     collect_quality_ = false;
-    expected_trial_blocks_ = 0;
-    trial_quality_.clear();
-    if (expected_blocks > trial_quality_.max_size()) {
+    held_trial_blocks_ = stage.held_blocks;
+    stage_blocks_per_group_ = stage.blocks_per_group;
+    stage_rank_count_ = stage.rank_count;
+    group_bound_ = false;
+    group_credit_.reset();
+    if (held_trial_blocks_ > trial_quality_.max_size()) {
       throw std::length_error("compqsim: trial quality stage size exceeds the vector limit");
     }
-    if (trial_quality_.capacity() < expected_blocks) {
-      // Admit the entire stage before its first window. The old capacity stays
-      // in the ledger while reserve temporarily owns both allocations.
-      require_host_capacity(std::uint64_t(expected_blocks) * sizeof(compression::BlockQuality));
-      trial_quality_.reserve(expected_blocks);
+    {
+      // 按数组分别计费:容量足够计零(保留容量已计入已占用,原地复用);
+      // 需要扩容计完整新缓冲——assign 扩容期新旧缓冲同时存活,峰值 =
+      // 已占用的旧缓冲 + 新缓冲,不得按缺口低估。
+      const auto charge = [](std::size_t capacity, std::size_t held, std::size_t elem) {
+        return capacity < held ? std::uint64_t(held) * elem : std::uint64_t{0};
+      };
+      const std::uint64_t additional =
+          charge(trial_quality_.capacity(), held_trial_blocks_,
+                 sizeof(compression::BlockQuality)) +
+          charge(quality_written_.capacity(), held_trial_blocks_, sizeof(std::uint8_t));
+      if (additional) require_host_capacity(additional);
     }
+    // 直索引预分配:每槽对应本 rank 的物理块序,写入标记另行计数防漏写掩盖。
+    trial_quality_.assign(held_trial_blocks_, compression::BlockQuality{});
+    quality_written_.assign(held_trial_blocks_, std::uint8_t{0});
     exact_trial_ = exact;
-    expected_trial_blocks_ = expected_blocks;
     collect_quality_ = true;
     report_ledger();
   }
 
-  void append_zero_quality(std::size_t count) override {
-    if (!collect_quality_ || exact_trial_ ||
-        count > expected_trial_blocks_ - trial_quality_.size()) {
+  void write_zero_quality(std::uint64_t group, std::size_t count) override {
+    if (!collect_quality_ || exact_trial_ || stage_rank_count_ < 1 ||
+        count > stage_blocks_per_group_) {
       throw std::logic_error("compqsim: skipped Zero quality is outside the active lossy trial");
     }
-    // The stage reservation covers zero blocks as well.
-    trial_quality_.resize(trial_quality_.size() + count);
+    // 全零组不创建活跃绑定:按组号直接定位切片写入。
+    const std::uint64_t begin =
+        local_ordinal(group, stage_rank_count_) * stage_blocks_per_group_;
+    for (std::size_t i = 0; i < count; ++i)
+      write_quality_at(static_cast<std::size_t>(begin + i), compression::BlockQuality{});
   }
 
   std::vector<compression::BlockQuality> take_trial_quality() override {
@@ -724,10 +752,17 @@ class HipExecutionContext : public ExecutionContext {
                    bucket_reload_groups_, bucket_reload_saved_dispatches_);
       bucket_reload_groups_ = bucket_reload_saved_dispatches_ = 0;
     }
+    if (group_bound_)
+      throw std::logic_error("compqsim: trial quality taken with an active group");
+    std::size_t written = 0;
+    for (const auto flag : quality_written_) written += flag;
+    if (written != held_trial_blocks_)
+      throw std::logic_error("compqsim: trial quality incomplete");
     auto result = std::move(trial_quality_);
     trial_quality_ = {};
+    quality_written_ = {};
     collect_quality_ = false;
-    expected_trial_blocks_ = 0;
+    held_trial_blocks_ = 0;
     report_ledger();
     return result;
   }
@@ -735,6 +770,13 @@ class HipExecutionContext : public ExecutionContext {
   EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits) override {
     if (block_qubits != layout_b_)
       throw std::invalid_argument("compqsim: encode block geometry differs from the context");
+    if (collect_quality_) {
+      // 提交编码前先验组内槽位范围:越界槽位不得借阶段总界限串入相邻组。
+      if (!group_bound_)
+        throw std::logic_error("compqsim: encode without bound group quality");
+      if (rank >= stage_blocks_per_group_)
+        throw std::logic_error("compqsim: encode slot outside bound group");
+    }
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     const std::uint64_t token = issue_result_token();
@@ -811,8 +853,10 @@ class HipExecutionContext : public ExecutionContext {
     stats_.codec_compress_ms += encoded.stats.compress_ms;
     stats_.codec_validation_ms += encoded.stats.validation_ms;
     stats_.codec_prepare_ms += encoded.stats.prepare_ms;
-    append_quality(encoded.quality);
-    if (settle_window) unified_settle(prepared ? window.inputs.size() : 1, final_moments);
+    write_quality_at(static_cast<std::size_t>(bound_slice_begin_ + rank), encoded.quality);
+    if (settle_window)
+      unified_settle(prepared ? window.first_rank : rank,
+                     prepared ? window.inputs.size() : 1, final_moments);
     if constexpr (kProfiling) {
       // Exact Zero blocks are excluded; native plane attempts have a separate counter.
       if (compression::is_lossy_codec(encoded.meta.codec)) ++stats_.encode_calls_lossy;
@@ -827,7 +871,7 @@ class HipExecutionContext : public ExecutionContext {
   backend::hip::PlanarWindowBudget planar_window_budget() const {
     const auto& limits = budget_ledger_.limits();
     return {window_direction_, double(limits.lo), double(limits.hi),
-            budget_stage_energy_, budget_stage_amplitudes_, budget_ledger_.available_credit(),
+            budget_stage_energy_, budget_stage_amplitudes_, active_group_credit().available(),
             limits.direction, limits.slope, budget_ledger_.gain_cap(), limits.bound};
   }
 
@@ -890,10 +934,6 @@ class HipExecutionContext : public ExecutionContext {
     double ms=0.;
   } structure_stock_stats_;
 
-  static std::uint64_t quote_structure_budget_stock(void* user,std::uint64_t candidate_bytes) {
-    return static_cast<HipExecutionContext*>(user)->prepare_structure_budget_stock(candidate_bytes);
-  }
-
   std::uint64_t prepare_structure_budget_stock(std::uint64_t candidate_bytes) {
     auto& packet=encode_window_.quote;
     auto& stats=structure_stock_stats_;
@@ -930,17 +970,23 @@ class HipExecutionContext : public ExecutionContext {
     window.budget=planar_window_budget();
     window.use_structure=false;
     if (batch_width_ && structure_codec_) {
-      structure_codec_->configure_real_residual(window.budget.stage_gain_cap,window.budget.credit);
-      structure_codec_->configure_budget_route_window(budget_ledger_.limits().direction);
-      window.use_structure=structure_codec_->encode_batch(
-          window.inputs,ids,&quote_structure_budget_stock,this);
+      auto& structure=*structure_codec_;
+      structure.configure_real_residual(window.budget.stage_gain_cap,window.budget.credit);
+      structure.configure_budget_route_window(budget_ledger_.limits().direction);
+      // 两步编排:generate(筛选+模板候选)→ 本层 generic 报价 →
+      // finish(比价/real/统计在 codec 内)。结构结果的账本复核与
+      // generic 包的丢弃/复用仍在下方统一处置。
+      const auto candidate=structure.generate_candidate(window.inputs,ids);
+      const std::uint64_t quoted=
+          candidate ? prepare_structure_budget_stock(candidate->structure_bytes) : 0;
+      window.use_structure=structure.finish_candidate(quoted);
     }
     window.structure_moments.reset();
     if (window.use_structure) {
       compression::unified_window::Moments moments;
       for (std::size_t i=0; i<window.inputs.size(); ++i)
         moments.add(structure_codec_->at(i).quality.moments);
-      if (budget_ledger_.accepts(moments)) {
+      if (budget_ledger_.accepts(active_group_credit(), moments)) {
         window.structure_moments=moments;
       } else {
         window.use_structure=false;
@@ -983,6 +1029,8 @@ class HipExecutionContext : public ExecutionContext {
     ensure_native_codec();
     const auto count = std::min<std::uint64_t>(remaining,
         std::max(structure_capacity_, batch_width_));
+    if (first_rank + count > stage_blocks_per_group_)
+      throw std::logic_error("compqsim: encode batch outside bound group");
     window.inputs.clear();
     window.inputs.reserve(count);
     if (shadow_debit_enabled()) {
@@ -1317,11 +1365,13 @@ class HipExecutionContext : public ExecutionContext {
     return ++result_token_;
   }
 
-  void append_quality(const compression::BlockQuality& quality) {
-    if (trial_quality_.size() >= expected_trial_blocks_) {
-      throw std::logic_error("compqsim: trial quality protocol exceeded the expected stage block count");
-    }
-    trial_quality_.push_back(quality);
+  void write_quality_at(std::size_t offset, const compression::BlockQuality& quality) {
+    if (offset >= held_trial_blocks_)
+      throw std::logic_error("compqsim: trial quality offset outside held blocks");
+    if (quality_written_[offset])
+      throw std::logic_error("compqsim: trial quality written twice");
+    quality_written_[offset] = std::uint8_t{1};
+    trial_quality_[offset] = quality;
   }
 
   std::uint64_t device_bytes() const {
@@ -1335,6 +1385,7 @@ class HipExecutionContext : public ExecutionContext {
     return (staging_ ? 4 * staging_->slot_bytes() : 0) +
            (codecs_.has_codec() ? codecs_.codec()->host_workspace_bytes() : 0) +
            std::uint64_t(trial_quality_.capacity()) * sizeof(compression::BlockQuality) +
+           std::uint64_t(quality_written_.capacity()) * sizeof(std::uint8_t) +
            (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(structure_capacity_) : 0);
   }
 
@@ -1461,28 +1512,48 @@ class HipExecutionContext : public ExecutionContext {
   bool result_consumed_ = false;
   bool collect_quality_ = false;
   bool exact_trial_ = false;
-  std::size_t expected_trial_blocks_ = 0;
+  std::size_t held_trial_blocks_ = 0;
+  std::uint64_t stage_blocks_per_group_ = 0;
+  int stage_rank_count_ = 1;
   std::vector<compression::BlockQuality> trial_quality_;
+  std::vector<std::uint8_t> quality_written_;
+  bool group_bound_ = false;
+  std::uint64_t bound_group_ = 0;
+  std::uint64_t bound_slice_begin_ = 0;
   double window_direction_ = 0.;
   compression::WindowBudgetLedger budget_ledger_;
+  std::optional<compression::WindowBudgetLedger::GroupCredit> group_credit_;
+
+  const compression::WindowBudgetLedger::GroupCredit& active_group_credit() const {
+    if (!group_credit_)
+      throw std::logic_error("compqsim: lossy group budget not begun");
+    return *group_credit_;
+  }
+  compression::WindowBudgetLedger::GroupCredit& active_group_credit() {
+    return const_cast<compression::WindowBudgetLedger::GroupCredit&>(
+        static_cast<const HipExecutionContext&>(*this).active_group_credit());
+  }
   std::uint64_t unified_structure_rejected_ = 0;
 
   std::optional<stage_fidelity::CertifiedStageLimits> certified_stage_limits() const override {
     return budget_ledger_.certify_balance();
   }
 
-  void unified_settle(std::size_t count,
+  void unified_settle(std::uint64_t first_slot, std::size_t count,
       const std::optional<compression::unified_window::Moments>& final_moments) {
     namespace uw = compression::unified_window;
-    if (count>trial_quality_.size()) throw std::logic_error("unified window statistics missing");
     uw::Moments moments;
     if (final_moments) {
       moments = *final_moments;
     } else {
-      for (std::size_t i=trial_quality_.size()-count; i<trial_quality_.size(); ++i)
-        moments.add(trial_quality_[i].moments);
+      if (!group_bound_) throw std::logic_error("unified window statistics missing");
+      const auto begin = bound_slice_begin_ + first_slot;
+      if (begin + count > held_trial_blocks_)
+        throw std::logic_error("unified window statistics missing");
+      for (std::uint64_t i = begin; i < begin + count; ++i)
+        moments.add(trial_quality_[static_cast<std::size_t>(i)].moments);
     }
-    if (!budget_ledger_.settle(moments))
+    if (!budget_ledger_.settle(active_group_credit(), moments))
       throw std::logic_error("unified window writeback exceeded its allowance");
   }
 

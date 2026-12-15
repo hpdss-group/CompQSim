@@ -161,6 +161,9 @@ class MemoryManager {
   // 设备指针访问(仅 Device 槽;Host 槽抛错)。
   const void* device_read(const BufferHandle& handle) const;
   void* device_write(const BufferHandle& handle, std::uint64_t len);
+  // 设备载荷只读拷贝到宿主缓冲(不改变驻留层级;供阶段边界测试采集等
+  // 只读观察使用)。仅 Device 槽;len 超容量抛错。
+  void copy_device_to_host(const BufferHandle& handle, void* dst, std::uint64_t len) const;
   // 设备层降级 Host 的次数(池统计;try_allocate_device 无路径时递增)。
   std::uint64_t device_spill_count() const noexcept { return device_spills_; }
   // 设备层计量快照(诊断/基准差分;口径见 DeviceMeters)。

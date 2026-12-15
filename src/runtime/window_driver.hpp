@@ -18,6 +18,7 @@
 #pragma once
 
 #include <complex>
+#include <cstddef>
 
 #include "backend/execution_context.hpp"
 #include "backend/pauli_orbit_plan.hpp"
@@ -36,11 +37,18 @@ namespace compqsim {
 // executor 分配(装配层构造,测试可注入非默认策略;SPMD 前提:各 rank
 // 一致)。窗口内阶段(输入交换/组计算/发布)共用同一份 WindowSchedule
 // 不可变快照。
+// 阶段边界采集回调(仅测试):每阶段认证提交后、下一阶段开始前以当前
+// state 回调一次。默认空 = 生产路径不触发。
+using StageCaptureFn = void (*)(void* user, std::size_t stage,
+                                const CompressedState& state);
+
 StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState& state,
                          const Options& options, ExecutionContext& context,
                          communication::BlockExchange& exchange,
                          const WindowScheduler& scheduler,
                          const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr,
-                         std::complex<double>* common_phase = nullptr);
+                         std::complex<double>* common_phase = nullptr,
+                         StageCaptureFn stage_capture = nullptr,
+                         void* stage_capture_user = nullptr);
 
 }  // namespace compqsim

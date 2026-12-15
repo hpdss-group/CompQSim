@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <compqsim/circuit.hpp>
@@ -31,8 +32,10 @@
 #include "communication/mpi_session.hpp"
 #include "communication/wire_format.hpp"
 #include "runtime/errors.hpp"
+#include "memory/memory_manager.hpp"
 #include "runtime/simulate_internal.hpp"
 #include "runtime/window_scheduler.hpp"
+#include "state/compressed_state.hpp"
 #include "support/amplitude_checks.hpp"
 #include "support/index_helpers.hpp"
 #include "support/reference_sim.hpp"
@@ -867,4 +870,219 @@ TEST_CASE("mqt 24q tier: analytic families exact, others invariant; dynamic reje
     rejected = std::string(e.what()).find("11:1") != std::string::npos;
   }
   CHECK(rejected);
+}
+
+namespace {
+
+// ---- golden 采集(仅 COMPQSIM_GOLDEN_CAPTURE 置位时运行;基线在重构
+// Step 2 前冻结,之后每步以本用例复采逐字节比对)。
+// 基线事实(冻结时实测):real_projection 的 dither 实现逐次运行非确定
+// (payload 长度/摘要与 trial 统计在 1e-5 量级浮动,其余 codec 逐字节可重复),
+// 故其 plen/digest 与 trial 数值在比对脚本中掩码,codec 种类/参数/计数仍比对。 ----
+struct Sha256 {
+  static std::uint32_t rotr(std::uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+  static std::string hex(const std::byte* data, std::size_t len) {
+    static const std::uint32_t k[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+    std::uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                          0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    std::vector<std::byte> msg;
+    if (len) msg.assign(data, data + len);
+    const std::uint64_t bits = static_cast<std::uint64_t>(len) * 8;
+    msg.push_back(std::byte{0x80});
+    while (msg.size() % 64 != 56) msg.push_back(std::byte{0});
+    for (int i = 7; i >= 0; --i) msg.push_back(static_cast<std::byte>((bits >> (i * 8)) & 0xff));
+    for (std::size_t off = 0; off < msg.size(); off += 64) {
+      std::uint32_t w[64] = {};
+      for (int i = 0; i < 16; ++i) {
+        std::uint32_t v = 0;
+        for (int j = 0; j < 4; ++j)
+          v = (v << 8) | static_cast<std::uint32_t>(std::to_integer<unsigned char>(msg[off + i * 4 + j]));
+        w[i] = v;
+      }
+      for (int i = 16; i < 64; ++i) {
+        const std::uint32_t s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >> 3);
+        const std::uint32_t s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+      }
+      std::uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+      for (int i = 0; i < 64; ++i) {
+        const std::uint32_t S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+        const std::uint32_t ch = (e & f) ^ (~e & g);
+        const std::uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+        const std::uint32_t S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+        const std::uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+        const std::uint32_t t2 = S0 + mj;
+        hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+      }
+      h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    std::string out;
+    char buf[9];
+    for (std::uint32_t v : h) {
+      std::snprintf(buf, sizeof(buf), "%08x", v);
+      out += buf;
+    }
+    return out;
+  }
+};
+
+struct GoldenCapture {
+  const char* scenario = "";
+  int rank = 0;
+  std::vector<std::byte> scratch;
+};
+
+std::string golden_params(const compqsim::compression::BlockMeta& meta) {
+  char buf[160];
+  return std::visit(
+      [&](const auto& p) {
+        using P = std::decay_t<decltype(p)>;
+        if constexpr (std::is_same_v<P, compqsim::compression::RawParams>) {
+          return std::string{"raw"};
+        } else if constexpr (std::is_same_v<P, compqsim::compression::ZeroParams>) {
+          return std::string{"zero"};
+        } else if constexpr (std::is_same_v<P, compqsim::compression::InterleavedParams>) {
+          std::snprintf(buf, sizeof(buf), "err=%.17g", p.error_bound);
+          return std::string{buf};
+        } else {
+          std::snprintf(buf, sizeof(buf), "own=%llu,par=%llu,xor=%u,ph=%u",
+                        static_cast<unsigned long long>(p.owner),
+                        static_cast<unsigned long long>(p.parity),
+                        static_cast<unsigned>(p.local_xor),
+                        static_cast<unsigned>(p.phase));
+          return std::string{buf};
+        }
+      },
+      meta.params);
+}
+
+void golden_capture_block(void* user, std::size_t stage,
+                          const compqsim::CompressedState& state) {
+  auto* capture = static_cast<GoldenCapture*>(user);
+  std::printf("GOLDEN1 scenario=%s rank=%d stage=%zu gain=%.17g\n", capture->scenario,
+              capture->rank, stage, static_cast<double>(state.reconstruction_gain()));
+  const auto& layout = state.layout();
+  auto& manager = compqsim::memory::MemoryManager::instance();
+  for (std::uint64_t id = 0; id < layout.num_blocks(); ++id) {
+    if (!state.is_held(id)) continue;
+    const auto& block = state.read_held(id);
+    const auto& meta = block.meta;
+    std::string digest;
+    if (meta.payload_len == 0) {
+      digest = Sha256::hex(nullptr, 0);
+    } else if (block.payload.tier == compqsim::MemoryTier::kDevice) {
+      // 拷入临时缓冲后哈希,不迁移驻留层级(不走 host_materialize)。
+      capture->scratch.resize(meta.payload_len);
+      manager.copy_device_to_host(block.payload, capture->scratch.data(), meta.payload_len);
+      digest = Sha256::hex(capture->scratch.data(), meta.payload_len);
+    } else {
+      digest = Sha256::hex(compqsim::memory::block_payload_read(block), meta.payload_len);
+    }
+    std::printf("GOLDEN1 scenario=%s rank=%d stage=%zu block=%llu codec=%s fv=%u scalar=%d "
+                "amps=%u plen=%u params=%s digest=%s\n",
+                capture->scenario, capture->rank, stage,
+                static_cast<unsigned long long>(id), meta.codec.c_str(),
+                static_cast<unsigned>(meta.format_version),
+                static_cast<int>(meta.scalar_type), meta.amplitude_count, meta.payload_len,
+                golden_params(meta).c_str(), digest.c_str());
+  }
+  std::fflush(stdout);
+}
+
+}  // namespace
+
+TEST_CASE("golden packet capture per stage (env-gated)", "[dist][golden]") {
+  if (!std::getenv("COMPQSIM_GOLDEN_CAPTURE")) return;
+  // SHA-256 自检(abc 的已知摘要),hash 实现错误时采集结论无效。
+  REQUIRE(Sha256::hex(reinterpret_cast<const std::byte*>("abc"), 3).substr(0, 8) == "ba7816bf");
+  const World w = world();
+  const std::string dir = std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/";
+  struct Scenario {
+    const char* name;
+    Circuit circuit;
+    Options options;
+    const char* expect;  // alias / template / real / native 触发种类
+  };
+  std::vector<Scenario> scenarios;
+  {
+    Options o;
+    o.codec = "native";
+    o.block_qubits = 16;
+    o.group_qubits = 17;
+    scenarios.push_back({"alias", compqsim::load_qasm2(dir + "h.qasm"), o, "alias"});
+  }
+  {
+    Options o;
+    o.codec = "native";
+    o.block_qubits = 16;
+    o.group_qubits = 18;
+    o.template_hints_path = dir + "phase.hints";
+    scenarios.push_back({"phase", compqsim::load_qasm2(dir + "phase.qasm"), o, "template"});
+  }
+  {
+    Options o;
+    o.codec = "native";
+    o.block_qubits = 16;
+    o.group_qubits = 20;
+    scenarios.push_back({"real", compqsim::load_qasm2(dir + "real.qasm"), o, "real"});
+  }
+  {
+    Options o;
+    o.codec = "native";
+    o.block_qubits = 10;
+    o.group_qubits = 12;
+    scenarios.push_back({"generic", layered_random_circuit(13, 3, 777), o, "native"});
+  }
+  for (const auto& scenario : scenarios) {
+    for (auto strategy : {compqsim::FidelityStrategy::kTriangle,
+                          compqsim::FidelityStrategy::kRss}) {
+      Options options = scenario.options;
+      options.fidelity_error_budget = 0.001;
+      options.fidelity_strategy = strategy;
+      const std::string name = std::string(scenario.name) +
+                               (strategy == compqsim::FidelityStrategy::kTriangle ? "-tri"
+                                                                                   : "-rss");
+      GoldenCapture capture;
+      capture.scenario = name.c_str();
+      capture.rank = w.rank;
+      auto result = compqsim::detail::simulate_spmd(
+          scenario.circuit, options, compqsim::ExecutorPolicy::kRoundRobin,
+          &golden_capture_block, &capture);
+      const auto& stats = result.stats();
+      std::printf("GOLDENSTATS scenario=%s rank=%d aliases=%llu cross=%llu native_calls=%llu\n",
+                  name.c_str(), w.rank,
+                  static_cast<unsigned long long>(stats.aliases_committed),
+                  static_cast<unsigned long long>(stats.aliases_cross_rank_committed),
+                  static_cast<unsigned long long>(stats.native_compress_calls));
+      for (const auto& trial : stats.compression_trials) {
+        std::printf("GOLDENTRIAL scenario=%s rank=%d stage=%zu l2=%.17g angle=%.17g "
+                    "lognorm=%.17g exact=%d stored=%llu\n",
+                    name.c_str(), w.rank, trial.stage, trial.relative_l2, trial.angle,
+                    trial.log_norm, static_cast<int>(trial.exact),
+                    static_cast<unsigned long long>(trial.stored_bytes));
+      }
+      std::fflush(stdout);
+      // 触发断言:目标路径必须真实发生,防止退化到精确路径后假通过。
+      const auto storage = result.storage_summary();
+      const std::string expect = scenario.expect;
+      if (expect == "alias") {
+        if (w.size < 8) CHECK(storage.alias_blocks > 0);
+      } else if (expect == "template") {
+        CHECK(storage.template_blocks > 0);
+      } else if (expect == "real") {
+        CHECK(storage.real_blocks > 0);
+      } else {
+        CHECK(stats.native_compress_calls > 0);
+      }
+      CHECK(std::abs(result.norm() - 1.0) <= 0.01);
+    }
+  }
 }

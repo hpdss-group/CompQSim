@@ -10,6 +10,7 @@
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
 #include "compression/numeric_bound.hpp"
+#include "compression/window_budget_ledger.hpp"
 
 namespace compqsim::backend::hip::orbit_alias {
 
@@ -30,11 +31,10 @@ class Trial {
   void observe(std::uint64_t group, const BlockId* ids, unsigned count,
                const float2* amplitudes, hipStream_t stream);
   void finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
-                    std::vector<compression::BlockQuality>& quality,
-                    long double& credit, long double direction, long double lo, long double hi,
-                    long double norm_slope,
-                    long double incoming_guarded_credit, long double stage_gain_cap,
-                    const compression::NumericBound& bound);
+                    compression::BlockQuality* quality_slice,
+                    compression::WindowBudgetLedger::GroupCredit* credit,
+                    const stage_fidelity::CertifiedStageLimits& limits,
+                    long double stage_gain_cap);
 
   void report() const;
   void release() noexcept;
@@ -44,7 +44,6 @@ class Trial {
 
   void compare_live(const float2* owners, const float2* mates, unsigned count,
                     unsigned mate_pivot, hipStream_t stream);
-  bool replace(compression::CompressedBlock& block, unsigned owner, bool zero);
   void ensure_metadata(unsigned count);
   void ensure_owner_snapshot(unsigned count);
 

@@ -64,9 +64,7 @@ class StageDistribution {
   // 当前持有者:executor(locate(b).group);绝对组号函数,与窗口无关。
   int holder(BlockId id) const {
     const std::uint64_t group = iterator().locate(id).group;
-    const std::uint64_t shifted =
-        policy_ == ExecutorPolicy::kRoundRobin ? group : group + 1;
-    return static_cast<int>(shifted % static_cast<std::uint64_t>(rank_count_));
+    return executor_rank(group, rank_count_, policy_);
   }
 
   // rank 应持有的块数(空分片合法):持有组数 × 每组块数。

@@ -128,7 +128,8 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
 namespace detail {
 
 SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
-                               ExecutorPolicy executor_policy) {
+                               ExecutorPolicy executor_policy,
+                               StageCaptureFn stage_capture, void* stage_capture_user) {
   // 守卫与一致配置校验(可信相同输入下确定性)在执行区之外,普通抛出。
   if (!execution_session_active()) {
     throw_invalid(
@@ -317,7 +318,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     std::complex<double> common_phase{1., 0.};
     StageDistribution final_distribution = execute_distributed(
         execution_plan, state, effective, *context, exchange, scheduler,
-        orbit_masks.empty() ? nullptr : &orbit_masks, &common_phase);
+        orbit_masks.empty() ? nullptr : &orbit_masks, &common_phase, stage_capture,
+        stage_capture_user);
 
     // 统计:仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
     // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间

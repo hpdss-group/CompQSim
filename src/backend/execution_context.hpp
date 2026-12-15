@@ -24,6 +24,7 @@
 #include "backend/executor.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
+#include "compression/alias_selection.hpp"
 #include "compression/block_format.hpp"
 #include "compression/compression_env.hpp"
 #include "compression/error_control.hpp"
@@ -48,19 +49,18 @@ struct EncodedResult {
 
 struct CompressionStageConfig {
   std::size_t stage = 0;
+  // 全 rank 上界(ceil(groups/R)*B):仅用于 numeric bound 与准入上界语义。
   std::size_t expected_blocks = 0;
+  // 本 rank 实际持有块数与组几何:质量数组按此尺寸直接索引预分配。
+  std::size_t held_blocks = 0;
+  std::uint64_t blocks_per_group = 0;
+  int rank_count = 1;
   bool exact = true;
   stage_fidelity::StructureOffer offer{0., 1., 1.};
   stage_fidelity::AffineOffer affine;
   double energy_lower_bound = 0.;
   std::uint64_t amplitudes = 0;
   compression::NumericBound numeric_bound;
-};
-
-struct CrossCardAliasProposal {
-  std::size_t slot = 0;
-  compression::BlockQuality quality;
-  BlockId owner = 0;
 };
 
 class ExecutionContext {
@@ -170,8 +170,7 @@ class ExecutionContext {
   // replacing selected slots with measured cross-card alias candidates.
   virtual std::size_t finalize_cross_card_alias_group(
       std::uint64_t, std::vector<compression::CompressedBlock>&,
-      const std::vector<CrossCardAliasProposal>&, std::uint64_t, std::uint64_t,
-      std::uint32_t) {
+      const std::vector<compression::AliasProposal>&) {
     return 0;
   }
   virtual void apply_orbit_alias(std::uint64_t, const compression::OrbitAliasParams&) {
@@ -182,8 +181,13 @@ class ExecutionContext {
                                        std::size_t count) {
     for (std::size_t i=0;i<count;++i) apply_orbit_alias(first+i,aliases[i]);
   }
+  // 组质量绑定(与 begin/end 成对):实际编码组在编码前 begin_group,
+  // alias 决策后、发布前 end_group(校验写全并清绑定)。默认空实现供
+  // 非采集路径;全零跳过组不创建活跃组,直接 write_zero_quality 按组号写。
+  virtual void begin_group(std::uint64_t /*group*/) {}
+  virtual void end_group() {}
   // A skipped canonical-Zero group still contributes one quality record per block.
-  virtual void append_zero_quality(std::size_t count) = 0;
+  virtual void write_zero_quality(std::uint64_t group, std::size_t count) = 0;
   virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;
 
   virtual const RunStats& stats() const = 0;

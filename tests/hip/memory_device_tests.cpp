@@ -357,6 +357,7 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   // 正常推进到完成后取走(析构路径随之合法)。
   while (!op.advance()) {
   }
+  context->end_group();
   CHECK(op.take_outputs().size() == it.blocks_per_group());
 }
 

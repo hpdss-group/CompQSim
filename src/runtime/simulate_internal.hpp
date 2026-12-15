@@ -4,6 +4,7 @@
 #pragma once
 
 #include "compqsim/simulator.hpp"
+#include "runtime/window_driver.hpp"
 #include "runtime/window_scheduler.hpp"
 
 namespace compqsim {
@@ -11,7 +12,9 @@ namespace detail {
 
 // 公共 simulate(circuit, options) = simulate_spmd(..., kRoundRobin) 的委托。
 SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
-                               ExecutorPolicy policy);
+                               ExecutorPolicy policy,
+                               StageCaptureFn stage_capture = nullptr,
+                               void* stage_capture_user = nullptr);
 
 }  // namespace detail
 }  // namespace compqsim

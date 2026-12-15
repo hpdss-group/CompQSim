@@ -52,7 +52,9 @@ class GroupOperation {
   bool advance(GroupOperation* successor = nullptr);
   // A prepared successor may enqueue gates without consuming codec state.
   void start_gates();
-  bool gates_prelaunched() const noexcept { return phase_ == Phase::kPipeline; }
+  bool gates_prelaunched() const noexcept {
+    return phase_ == Phase::kGatesSubmitted || phase_ == Phase::kPersisting;
+  }
   unsigned workspace_bank() const noexcept { return workspace_bank_; }
 
   // 输出取走(advance 返回 true 后;租约随块转移给调用方)。
@@ -60,14 +62,14 @@ class GroupOperation {
 
  private:
   enum class Phase : std::uint8_t {
-    kInputs = 0,   // 上传/解码已提交
-    kPipeline,     // 编码/持久化推进中
-    kDone,         // 全部落定(fence 已含)
-    kMoved,        // 被移动
+    kInputs = 0,       // 上传/解码已提交
+    kGatesSubmitted,   // 门已提交,待审计收尾与编码(同一次 advance 内瞬态)
+    kPersisting,       // 编码已提交,待异步写回落定
+    kDone,             // 全部落定(fence 已含)
+    kMoved,            // 被移动
   };
 
   void submit_gates();
-  bool advance_pipeline(GroupOperation* successor);
 
   const PreparedGateGroup* gates_ = nullptr;
   const BlockGroupIterator* it_ = nullptr;
@@ -81,8 +83,6 @@ class GroupOperation {
   std::vector<compression::CompressedBlock> outputs_;  // 租约持有(已提交 persist)
   std::uint64_t capacity_bound_ = 0;
   std::uint64_t block_bytes_ = 0;
-  // 编码流水线:当前已完成编码/persist 提交的槽位。
-  std::uint64_t encode_cursor_ = 0;
   Phase phase_ = Phase::kMoved;
 };
 

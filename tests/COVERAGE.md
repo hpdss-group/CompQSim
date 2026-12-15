@@ -270,4 +270,15 @@ hipsz_contract 六处样板归一）。同轮入口事实修复：run_dist_check
 幽灵引用 ×5、语料生成器路径、development.md 标签词汇对齐、
 untrack Testing/、删除 baseline/ 占位与空占位 skill。
 
+架构收敛轮新增（88fe71e 后）：tests/unit/distribution_tests.cpp 增质量
+直索引等价扫掠（单卡 XOR 独立逆置换 oracle、多卡物理序、生产
+executor_rank/local_ordinal 对照）；tests/unit/group_operation_tests.cpp
+异步写回故障注入（Bank 配对，修复前红）；tests/unit/alias_selection_tests.cpp
+整组认证原子性、非法零修改、reserve 重认证与跨组余额双向区分；
+tests/hip/group_quality_tests.cpp 组绑定契约（exact 漏写、空 rank、零写
+重复/偏移、关 alias 两组配对、缺快照拒绝）；tests/dist golden 采集用例
+（env 门控，阶段提交后逐包 SHA-256，real_projection 因基线 dither
+非确定性掩码 plen/digest）。脚手架：group_harness 与 result_gain 的手工
+GroupOperation 驱动补 end_group 配对。
+
 </details>

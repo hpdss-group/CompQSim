@@ -184,6 +184,9 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
   context.set_valid_range(it.blocks_per_group() * layout.block_amplitudes());
   compqsim::CompressionStageConfig exact_stage;
   exact_stage.expected_blocks = layout.num_blocks();
+  exact_stage.held_blocks = layout.num_blocks();
+  exact_stage.blocks_per_group = it.blocks_per_group();
+  exact_stage.rank_count = 1;
   context.begin_compression_stage(exact_stage);
   const auto capacity_bound = compression::max_encoded_bytes(options.codec, layout.block_qubits);
   for (std::uint64_t group = 0; group < it.group_count(); ++group) {
@@ -192,6 +195,7 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
     // The gain must survive moving a submitted operation before gate launch.
     GroupOperation op(std::move(submitted));
     while (!op.advance()) {}
+    context.end_group();
     for (auto& block : op.take_outputs()) destination.publish(std::move(block));
   }
   return destination;

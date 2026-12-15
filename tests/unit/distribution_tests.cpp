@@ -10,6 +10,7 @@
 
 #include "core/layout.hpp"
 #include "runtime/distribution.hpp"
+#include "runtime/native_orbit_schedule.hpp"
 #include "runtime/window_scheduler.hpp"
 
 using compqsim::BlockGroupIterator;
@@ -94,4 +95,130 @@ TEST_CASE("stage distribution: holder = executor(group), window-independent",
     total += dist.held_count(r);
   }
   CHECK(total == layout.num_blocks());
+}
+
+namespace {
+
+// 质量直写下标与访问序恢复的等价性枚举(源自独立 CPU 对照实验:
+// 远程 /tmp/compqsim-index.YRLmsU/check.cpp,38,078 组配置已重跑一致)。
+// oracle 为独立枚举维护的期望数组;直写下标 (g/R)*B+k 为被测公式。
+// local_ordinal=g/R 对 RoundRobin 与 Shifted 均成立:同 executor 等价于
+// 同 (g mod R)(shift 只置换余数),先行同类组数恰为 floor(g/R)。
+struct OrderSweepStats {
+  std::uint64_t cases = 0, visits = 0, empty_shards = 0, xor_cases = 0;
+};
+
+OrderSweepStats run_order_sweep(bool single_rank) {
+  OrderSweepStats stats;
+  using U = std::uint64_t;
+  for (unsigned h = 0; h <= 8; ++h) {
+    const StateLayout layout(10 + h, 10);
+    for (U mask = 0; mask < (1u << h); ++mask) {
+      std::vector<unsigned> inner;
+      for (unsigned k = 0; k < h; ++k)
+        if (mask >> k & 1) inner.push_back(k + 10);
+      const BlockGroupIterator it(layout, inner);
+      const U groups = it.group_count(), bpg = it.blocks_per_group();
+      for (int R : {1, 2, 3, 4, 5, 8, 16}) {
+        if (single_rank != (R == 1)) continue;
+        for (auto policy : {ExecutorPolicy::kRoundRobin, ExecutorPolicy::kRoundRobinShifted}) {
+          const StageDistribution dist(layout, inner, R, policy);
+          const WindowScheduler sched(R, policy);
+          for (U x = 0; x < (single_rank ? groups : 1); ++x) {
+            for (int cut = 0; cut < (single_rank ? 1 : 3); ++cut) {
+              const compqsim::pauli_orbit::GroupSchedule map(
+                  it, (it.block_id(x, bpg - 1) << 10) | 7);
+              std::vector<std::vector<U>> expected(R), direct(R);
+              for (int r = 0; r < R; ++r) {
+                direct[r].assign(static_cast<std::size_t>(dist.held_count(r)), ~U(0));
+                stats.empty_shards += direct[r].empty();
+              }
+              for (U v = 0; v < groups;) {
+                const U w = sched.candidate_count(groups - v);
+                const auto window = sched.schedule(map.group_at(v), w)
+                                        .prefix(cut == 0 ? w : cut == 1 ? 1 : 1 + (v + mask) % w);
+                for (U g = window.first_group(); g < window.end_group(); ++g) {
+                  const int r = window.executor(g);
+                  for (U k = 0; k < bpg; ++k) {
+                    const auto id = it.block_id(g, k);
+                    REQUIRE(dist.holder(id) == r);
+                    auto& dest = direct[static_cast<std::size_t>(r)].at(
+                        static_cast<std::size_t>((g / static_cast<U>(R)) * bpg + k));
+                    REQUIRE(dest == ~U(0));  // 直写下标在 rank 内无重复
+                    dest = id;
+                    expected[static_cast<std::size_t>(r)].push_back(id);
+                    ++stats.visits;
+                  }
+                }
+                v += window.group_count();
+              }
+              if (single_rank) {
+                // 独立逆置换 oracle(不依赖生产恢复实现):访问序第 v 组
+                // 在物理序中的下标为 group_at(v)。
+                std::vector<U> restored(expected[0].size());
+                for (U v = 0; v < groups; ++v) {
+                  const U g = map.group_at(v);
+                  for (U k = 0; k < bpg; ++k)
+                    restored[g * bpg + k] = expected[0][v * bpg + k];
+                }
+                expected[0] = std::move(restored);
+              }
+              for (int r = 0; r < R; ++r) {
+                REQUIRE(expected[static_cast<std::size_t>(r)].size() ==
+                        direct[static_cast<std::size_t>(r)].size());
+                for (U idx = 0; idx < direct[static_cast<std::size_t>(r)].size(); ++idx) {
+                  CHECK(expected[static_cast<std::size_t>(r)][idx] ==
+                        direct[static_cast<std::size_t>(r)][idx]);
+                }
+              }
+              ++stats.cases;
+              stats.xor_cases += x != 0;
+            }
+          }
+        }
+      }
+    }
+  }
+  return stats;
+}
+
+}  // namespace
+
+TEST_CASE("quality direct index: single-rank XOR visit order restores to physical",
+          "[distribution]") {
+  // 判据仅单卡成立:restore_group_order 只在 R=1 时存在非平凡置换。
+  const auto stats = run_order_sweep(true);
+  CHECK(stats.cases > 0);
+  CHECK(stats.xor_cases > 0);
+  CHECK(stats.visits > 0);
+}
+
+TEST_CASE("production executor_rank/local_ordinal match independent oracle",
+          "[distribution]") {
+  // Step 2 起切片下标由生产纯函数计算:此处以独立计数(逐组枚举先行同
+  // executor 组数)为 oracle,直接调用生产函数逐项对照。
+  for (int R : {1, 2, 3, 4, 5, 8}) {
+    for (auto policy : {ExecutorPolicy::kRoundRobin, ExecutorPolicy::kRoundRobinShifted}) {
+      const WindowScheduler scheduler(R, policy);
+      const WindowSchedule window = scheduler.schedule(0, 64);
+      for (std::uint64_t g = 0; g < 64; ++g) {
+        const int rank = compqsim::executor_rank(g, R, policy);
+        CHECK(rank == window.executor(g));
+        std::uint64_t prior = 0;
+        for (std::uint64_t h = 0; h < g; ++h)
+          if (compqsim::executor_rank(h, R, policy) == rank) ++prior;
+        CHECK(compqsim::local_ordinal(g, R) == prior);
+      }
+    }
+  }
+}
+
+TEST_CASE("quality direct index: multi-rank visit restriction equals physical order",
+          "[distribution]") {
+  // 多卡判据:访问序限制到各 rank 后与物理直写一致(恢复函数在此为恒等,
+  // 不得把 identity 当作置换证据);含空分片与非连续 inner、缩窗前缀。
+  const auto stats = run_order_sweep(false);
+  CHECK(stats.cases > 0);
+  CHECK(stats.empty_shards > 0);
+  CHECK(stats.visits > 0);
 }

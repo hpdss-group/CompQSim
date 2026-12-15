@@ -27,6 +27,20 @@ enum class ExecutorPolicy : std::uint8_t {
   kRoundRobinShifted,
 };
 
+// 绝对组号 → executor rank 的唯一公式实现。StageDistribution::holder 与
+// WindowSchedule::executor 均转发至此,保持两类各自语义(持有 vs 计算位置)。
+inline int executor_rank(std::uint64_t group, int rank_count,
+                         ExecutorPolicy policy) noexcept {
+  const std::uint64_t shifted = policy == ExecutorPolicy::kRoundRobin ? group : group + 1;
+  return static_cast<int>(shifted % static_cast<std::uint64_t>(rank_count));
+}
+
+// 本 rank 已执行先行组数(组内偏移基数)。前置条件:executor_rank(group)==本 rank。
+// 同 executor ⇔ 同 (group mod R)(shifted 只置换余数类),先行同类组数恰 floor(group/R)。
+inline std::uint64_t local_ordinal(std::uint64_t group, int rank_count) noexcept {
+  return group / static_cast<std::uint64_t>(rank_count);
+}
+
 class WindowSchedule {
  public:
   WindowSchedule() = default;
@@ -43,9 +57,7 @@ class WindowSchedule {
   std::uint64_t end_group() const noexcept { return first_ + count_; }
   // 绝对组号 → executor rank(对任意组号良定义;窗口内组由驱动保证)。
   int executor(std::uint64_t group) const noexcept {
-    const std::uint64_t shifted =
-        policy_ == ExecutorPolicy::kRoundRobin ? group : group + 1;
-    return static_cast<int>(shifted % static_cast<std::uint64_t>(rank_count_));
+    return executor_rank(group, rank_count_, policy_);
   }
 
   // 契约 2:取本快照的前 count 组作为缩窗(executor 分配保持不变)。

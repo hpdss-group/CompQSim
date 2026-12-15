@@ -714,6 +714,21 @@ void* MemoryManager::device_write(const BufferHandle& handle, std::uint64_t len)
   return slot.device;
 }
 
+void MemoryManager::copy_device_to_host(const BufferHandle& handle, void* dst,
+                                        std::uint64_t len) const {
+  const Slot& slot = leased_slot(handle);
+  if (slot.tier != MemoryTier::kDevice) {
+    throw_invalid("device copy source is not a device buffer");
+  }
+  if (len > slot.capacity) {
+    throw_invalid("copy length " + std::to_string(len) + " exceeds capacity " +
+                  std::to_string(slot.capacity));
+  }
+  DeviceAllocator* allocator = device_allocator(slot.device_id);
+  if (!allocator) throw_invalid("no device allocator for copy source");
+  allocator->copy_d2h(slot.device, dst, len);
+}
+
 bool MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
   auto set_it = sets_.find(set_id);
   if (set_it == sets_.end()) {

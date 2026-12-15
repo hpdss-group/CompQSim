@@ -129,20 +129,21 @@ struct TemplateEngine {
     return stage < logical.size() && !logical[stage].terms.empty();
   }
 
-  bool encode(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
-              std::vector<PlanarEncodeResult>& results, const BlockId* ids,
-              NativeStructureCodec::BudgetStockQuote budget_quote, void* quote_user,
-              TemplateScreen screen) {
+  // 只选不打包:返回结构字节(无结果时 nullopt)。报价与比价由上层在
+  // 本函数与 pack() 之间完成,引擎不再回调上层。
+  std::optional<std::uint64_t> propose(const float2* source, unsigned blocks,
+                                       NativeStructureCodec::Offer offer, const BlockId* ids,
+                                       TemplateScreen screen) {
     ++attempted;
     if (screen != TemplateScreen::kSkipped) ++screen_windows;
     if (screen == TemplateScreen::kRejected) {
       ++screen_rejected;
       ++quality_rejected;
-      return false;
+      return std::nullopt;
     }
     if (subtype_mode == TemplateSubtypeMode::kTemplateUseOff) {
       ++quality_rejected;
-      return false;
+      return std::nullopt;
     }
     const bool phase_enabled = subtype_mode != TemplateSubtypeMode::kPhaseOff;
     pattern::launch_sparse_constant(source,blocks,simple.data,queue);
@@ -156,7 +157,7 @@ struct TemplateEngine {
     bool fit_more = false;
     for (unsigned i = 0; i < blocks; ++i) {
       const auto& proposals = h_simple[i];
-      if (!proposals.valid) { ++quality_rejected; return false; }
+      if (!proposals.valid) { ++quality_rejected; return std::nullopt; }
       auto& selection = h_decisions[i];
       selection = {};
       auto& selected = h_used[i];
@@ -221,20 +222,17 @@ struct TemplateEngine {
       if (h_decisions[i].size == 0 && h_simple[i].nonzero != 0) {
         ++lossy_zero_rejected;
         ++quality_rejected;
-        return false;
+        return std::nullopt;
       }
       total = add(total,pattern_initial(h_used[i]));
       structure += pinned::kEnvelopeBytes + h_decisions[i].size;
     }
-    if (!(total.n > 0.) || !accepts(total,offer)) { ++quality_rejected; return false; }
-    ++budget_prices;
-    const auto native=budget_quote(quote_user,structure);
-    if (!native) ++budget_screened;
-    if (native && structure>=native) {
-      ++budget_stock_wins;
-      ++rate_rejected;
-      return false;
-    }
+    if (!(total.n > 0.) || !accepts(total,offer)) { ++quality_rejected; return std::nullopt; }
+    return structure;
+  }
+
+  void pack(unsigned blocks, std::vector<PlanarEncodeResult>& results,
+            std::uint64_t structure, std::uint64_t quoted) {
     const auto start = std::chrono::steady_clock::now();
     put(decisions.data,h_decisions.data(),blocks);
     pinned::check(hipMemsetAsync(faults.data,0,sizeof(unsigned),queue));
@@ -272,8 +270,7 @@ struct TemplateEngine {
     ++kept;
     ++budget_kept;
     template_bytes += structure;
-    quoted_stock_bytes += native;
-    return true;
+    quoted_stock_bytes += quoted;
   }
 
   void decode(const NativeDecodeItem* items, std::size_t count) {

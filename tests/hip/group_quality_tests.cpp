@@ -1,0 +1,334 @@
+// 组质量直索引契约测试:绑定配对、写入标记、空分片、零跳过偏移。
+// 覆盖"预分配零值掩盖漏写"与"重复写"两类错误实现。
+#include <catch2/catch_test_macros.hpp>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <unistd.h>
+
+#include "backend/execution_context.hpp"
+#include "compqsim/circuit_builder.hpp"
+#include "compqsim/options.hpp"
+#include "compression/error_control.hpp"
+#include "compression/numeric_bound.hpp"
+#include "compression/stage_fidelity.hpp"
+#include "hip/support/group_harness.hpp"
+#include "memory/memory_manager.hpp"
+#include "planner/planner.hpp"
+
+namespace {
+
+struct ContextAndPlan {
+  std::unique_ptr<compqsim::ExecutionContext> context;
+  compqsim::ExecutionPlan plan;
+  compqsim::Options options;
+};
+
+ContextAndPlan make_context_and_plan(std::uint64_t host_budget_mb = 0) {
+  compqsim::Options options;
+  options.device_id = 0;
+  options.host_memory_budget_mb = host_budget_mb;
+  options.codec = "native";
+  options.block_qubits = 3;
+  options.group_qubits = 4;
+  const auto circuit = compqsim::CircuitBuilder(5).h(0).cnot(0, 4).build();
+  auto planned = compqsim::plan(circuit, options, 1);
+  return {compqsim::create_execution_context(options, planned), std::move(planned), options};
+}
+
+std::unique_ptr<compqsim::ExecutionContext> make_context(
+    std::uint64_t host_budget_mb = 0) {
+  return make_context_and_plan(host_budget_mb).context;
+}
+
+compqsim::CompressionStageConfig exact_config(std::size_t held, std::uint64_t bpg, int ranks) {
+  compqsim::CompressionStageConfig config;
+  config.exact = true;
+  config.held_blocks = held;
+  config.blocks_per_group = bpg;
+  config.rank_count = ranks;
+  config.expected_blocks = held;
+  return config;
+}
+
+compqsim::CompressionStageConfig lossy_config(std::uint64_t block_qubits, std::size_t held,
+                                              std::uint64_t bpg, int ranks,
+                                              std::uint64_t amplitudes) {
+  compqsim::CompressionStageConfig config;
+  compqsim::compression::ErrorController controller(0.001, 1,
+                                                    compqsim::FidelityStrategy::kTriangle);
+  const auto proposal = controller.proposal();
+  REQUIRE(!proposal.exact);
+  config.exact = false;
+  config.held_blocks = held;
+  config.blocks_per_group = bpg;
+  config.rank_count = ranks;
+  config.expected_blocks = held;
+  config.numeric_bound = compqsim::compression::numeric_bound(
+      static_cast<std::uint32_t>(block_qubits), held, ranks);
+  config.offer = compqsim::stage_fidelity::make_window_offer(0.001, controller, proposal, 1);
+  config.affine = compqsim::stage_fidelity::make_affine_offer(controller, proposal, config.offer,
+                                                              config.numeric_bound);
+  config.energy_lower_bound = std::exp(controller.used_log_norm_lower());
+  config.amplitudes = amplitudes;
+  return config;
+}
+
+}  // namespace
+
+TEST_CASE("exact stage: end_group catches an unwritten slice slot", "[group-quality]") {
+  auto context = make_context();
+  context->begin_compression_stage(exact_config(4, 2, 1));
+  context->begin_group(0);
+  // 两槽均未写:直接结束必须抛错(漏写不能被预分配零值掩盖)。
+  CHECK_THROWS_AS(context->end_group(), std::logic_error);
+}
+
+TEST_CASE("empty held rank: stage begins and takes empty quality", "[group-quality]") {
+  auto context = make_context();
+  context->begin_compression_stage(exact_config(0, 2, 2));
+  const auto quality = context->take_trial_quality();
+  CHECK(quality.empty());
+}
+
+TEST_CASE("lossy zero-skip: duplicate writes throw and offsets are group-local",
+          "[group-quality]") {
+  auto context = make_context();
+  context->begin_compression_stage(lossy_config(3, 4, 2, 1, 32));
+  context->write_zero_quality(1, 2);  // 组 1 的两槽(物理下标 2,3)
+  // 同一组同一槽重复写被标记拒绝。
+  CHECK_THROWS_AS(context->write_zero_quality(1, 1), std::logic_error);
+  // 组 0 两槽仍未写:绑定后结束必须检出缺口(证明零写落在组 1 切片而非组 0)。
+  context->begin_group(0);
+  CHECK_THROWS_AS(context->end_group(), std::logic_error);
+}
+
+TEST_CASE("lossy groups without alias: begin/end pairing across consecutive groups",
+          "[group-quality]") {
+  // 未配置 orbit 掩码(alias 关闭)时每组仍须建账并配对结束:
+  // 第二组 begin 不得被第一组的悬挂绑定或快照卡住。
+  auto context = make_context();
+  context->begin_compression_stage(lossy_config(3, 4, 2, 1, 32));
+  context->begin_group(0);
+  context->write_zero_quality(0, 2);
+  context->end_group();
+  context->begin_group(1);
+  // 第二组直接编码路径须读到活跃快照(无快照回退已删除),此处以零写完成组。
+  context->write_zero_quality(1, 2);
+  context->end_group();
+  const auto quality = context->take_trial_quality();
+  REQUIRE(quality.size() == 4);
+  for (const auto& block : quality) CHECK(block.moments.n == 0.0);
+}
+
+TEST_CASE("lossy encode without begin_group throws instead of reading stage balance",
+          "[group-quality]") {
+  auto context = make_context();
+  context->begin_compression_stage(lossy_config(3, 4, 2, 1, 32));
+  // planar_window_budget 在编码准备时读组快照:缺快照为契约错误,不得静默回退。
+  CHECK_THROWS_AS(context->encode_block(0, 3), std::logic_error);
+}
+
+TEST_CASE("encode slot outside the bound group fails immediately, next group still writes",
+          "[group-quality]") {
+  auto context = make_context();
+  context->begin_compression_stage(lossy_config(3, 4, 2, 1, 32));
+  context->begin_group(0);
+  // 槽 2 在组 0(bpg=2)之外:提交编码前即拒,不得串入组 1 槽 0。
+  CHECK_THROWS_AS(context->encode_block(2, 3), std::logic_error);
+  context->write_zero_quality(0, 2);
+  context->end_group();
+  // 合法的下一组仍可写入并完整收尾。
+  context->begin_group(1);
+  context->write_zero_quality(1, 2);
+  context->end_group();
+  CHECK(context->take_trial_quality().size() == 4);
+}
+
+TEST_CASE("lossy actual encodes across two groups without alias", "[group-quality]") {
+  // 走真实编码与逐批结算:两组经 GroupOperation 实际编码(非零写代笔),
+  // 每组 end_group 提交后下一组 begin 须读到已提交余额且不卡绑定。
+  auto made = make_context_and_plan();
+  auto& context = *made.context;
+  const auto& layout = made.plan.layout;
+  const auto& stage = made.plan.stages.front();
+  std::vector<compqsim::StateAmplitude> values(std::size_t{1} << layout.num_qubits);
+  for (std::size_t i = 0; i < values.size(); ++i)
+    values[i] = {0.1f * float(int(i % 3) - 1), 0.05f * float(i % 2)};
+  compqsim::CompressedState state(layout, 0, 1);
+  compqsim::compression::BlockMeta meta;
+  meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
+  meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
+  for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
+    const auto id = state.initial_block_id(k);
+    state.publish(compqsim::memory::make_block(
+        id, meta, values.data() + id * layout.block_amplitudes(), meta.payload_len));
+  }
+  const compqsim::BlockGroupIterator it(layout, stage.inner);
+  const compqsim::PreparedGateGroup prep(stage, layout.block_qubits);
+  context.begin_compression_stage(
+      lossy_config(layout.block_qubits, layout.num_blocks(), it.blocks_per_group(), 1,
+                   layout.num_blocks() * layout.block_amplitudes()));
+  for (std::uint64_t g = 0; g < it.group_count(); ++g) {
+    auto outputs = compqsim::test::run_group_to_completion(prep, it, g, made.options, context,
+                                                           state);
+    REQUIRE(outputs.size() == it.blocks_per_group());
+    for (const auto& block : outputs)
+      CHECK(block.meta.codec != compqsim::compression::kCodecRaw);
+  }
+  CHECK(context.take_trial_quality().size() == layout.num_blocks());
+}
+
+TEST_CASE("second same-size stage reuses retained written-marker capacity at critical budget",
+          "[group-quality]") {
+  constexpr std::uint64_t kBudgetMb = 64;
+  constexpr std::size_t kHeld = 128;
+  auto context = make_context(kBudgetMb);
+  const auto config = lossy_config(3, kHeld, 2, 1, 32);
+  context->begin_compression_stage(config);
+  for (std::uint64_t g = 0; g < kHeld / 2; ++g) context->write_zero_quality(g, 2);
+  REQUIRE(context->take_trial_quality().size() == kHeld);
+  // take 后:质量向量已移出(容量 0),标记向量保留容量 128 且计入已占用。
+  // 用外部填充把剩余额度精确压到只够质量数组:按缺口计费须通过,
+  // 按两数组全尺寸计费(多收 128 B)必被拒。
+  auto& manager = compqsim::memory::MemoryManager::instance();
+  const std::uint64_t budget = kBudgetMb << 20;
+  const std::uint64_t occupied = manager.host_usage().occupied_bytes();
+  const std::uint64_t quality_bytes =
+      std::uint64_t(kHeld) * sizeof(compqsim::compression::BlockQuality);
+  REQUIRE(occupied + quality_bytes <= budget);
+  const std::string filler_key = "group-quality-budget-inflator";
+  manager.note_external_host_usage(filler_key, budget - occupied - quality_bytes);
+  REQUIRE_NOTHROW(context->begin_compression_stage(config));
+  manager.note_external_host_usage(filler_key, 0);
+  for (std::uint64_t g = 0; g < kHeld / 2; ++g) context->write_zero_quality(g, 2);
+  CHECK(context->take_trial_quality().size() == kHeld);
+}
+
+TEST_CASE("growing stage charges the full new buffer at critical budget", "[group-quality]") {
+  // 标记数组 128→256 扩容:assign 峰值期新旧缓冲同时存活,须按完整新缓冲
+  // (256B)计费而非缺口(128B)。剩余额度只够缺口口径时必须被拒,够全额时通过。
+  constexpr std::uint64_t kBudgetMb = 64;
+  auto context = make_context(kBudgetMb);
+  auto& manager = compqsim::memory::MemoryManager::instance();
+  const std::uint64_t budget = kBudgetMb << 20;
+  const std::string filler_key = "group-quality-growth-inflator";
+  context->begin_compression_stage(lossy_config(3, 128, 2, 1, 32));
+  for (std::uint64_t g = 0; g < 64; ++g) context->write_zero_quality(g, 2);
+  REQUIRE(context->take_trial_quality().size() == 128);
+  const std::uint64_t quality_full =
+      std::uint64_t(256) * sizeof(compqsim::compression::BlockQuality);
+  {
+    manager.reclaim_idle(false);  // 先排空空闲池,避免准入重试回收掩盖临界量
+    const std::uint64_t occupied = manager.host_usage().occupied_bytes();
+    const std::uint64_t delta_total = quality_full + 128;  // 旧缺口口径(低估)
+    REQUIRE(occupied + delta_total <= budget);
+    manager.note_external_host_usage(filler_key, budget - occupied - delta_total);
+    CHECK_THROWS_AS(context->begin_compression_stage(lossy_config(3, 256, 2, 1, 32)),
+                    std::invalid_argument);
+  }
+  {
+    manager.note_external_host_usage(filler_key, 0);
+    manager.reclaim_idle(false);
+    const std::uint64_t occupied = manager.host_usage().occupied_bytes();
+    const std::uint64_t full_total = quality_full + 256;  // 新全额口径
+    REQUIRE(occupied + full_total <= budget);
+    manager.note_external_host_usage(filler_key, budget - occupied - full_total);
+    REQUIRE_NOTHROW(context->begin_compression_stage(lossy_config(3, 256, 2, 1, 32)));
+  }
+  manager.note_external_host_usage(filler_key, 0);
+  for (std::uint64_t g = 0; g < 128; ++g) context->write_zero_quality(g, 2);
+  CHECK(context->take_trial_quality().size() == 256);
+}
+
+TEST_CASE("ledger rejects template candidate and reuses the prepared generic packet",
+          "[group-quality]") {
+  // 复现输入(远程 quote_probe):b=16、预算 1e-8、8 个稀疏主项 + 1 个微小尾项。
+  // 模板初筛通过(尾项被名义检查丢弃)但账本只允许零误差 → 模板被拒,
+  // 已报价 generic 包被复用(恰准备一次),最终为零误差 Raw 包。
+  constexpr std::size_t n = 65536;
+  compqsim::Options options;
+  options.device_id = 0;
+  options.codec = "native";
+  options.block_qubits = 16;
+  options.group_qubits = 16;
+  options.fidelity_error_budget = 1e-8;
+  const auto planned =
+      compqsim::plan(compqsim::CircuitBuilder(16).h(0).build(), options, 1);
+  auto context = compqsim::create_execution_context(options, planned);
+  compqsim::compression::ErrorController controller(1e-8, 1,
+                                                    compqsim::FidelityStrategy::kTriangle);
+  const auto trial = controller.proposal();
+  compqsim::CompressionStageConfig config;
+  config.stage = 0;
+  config.exact = false;
+  config.held_blocks = 1;
+  config.blocks_per_group = 1;
+  config.rank_count = 1;
+  config.expected_blocks = 1;
+  config.numeric_bound = compqsim::compression::numeric_bound(16, 1, 1);
+  config.offer =
+      compqsim::stage_fidelity::make_window_offer(1e-8, controller, trial, 1);
+  config.affine = compqsim::stage_fidelity::make_affine_offer(controller, trial, config.offer,
+                                                              config.numeric_bound);
+  config.amplitudes = n;
+  config.energy_lower_bound = 1.0;
+
+  std::vector<compqsim::StateAmplitude> values(n);
+  std::mt19937 rng(7);
+  for (int i = 0; i < 8; ++i) {
+    const auto at = rng() % n;
+    values[at] = {float(int(rng() % 129) - 64) / 64.f, float(int(rng() % 129) - 64) / 64.f};
+  }
+  double energy = 0;
+  for (const auto& v : values) energy += std::norm(v);
+  for (auto& v : values) v *= float(1.0 / std::sqrt(energy));
+  values[n - 1] = {float(std::sqrt((1.0 - config.offer.norm_lo) * 0.5)), 0.f};
+
+  compqsim::compression::BlockMeta meta;
+  meta.amplitude_count = n;
+  meta.payload_len = n * sizeof(compqsim::StateAmplitude);
+  std::vector<std::byte> payload(meta.payload_len);
+  context->begin_compression_stage(config);
+  context->upload_block(0, meta, reinterpret_cast<const std::byte*>(values.data()),
+                        meta.payload_len);
+  context->decode_block(0, meta);
+  context->begin_group(0);
+  const compqsim::BlockId ids[1] = {0};
+  int calls = 0;
+  context->prepare_group_encode_batch_for_ids(
+      0, 1, ids, [](void* state) { ++*static_cast<int*>(state); }, &calls);
+  const auto encoded = context->encode_block(0, 16);
+  context->persist(encoded, encoded.length ? payload.data() : nullptr, payload.size());
+  context->end_group();
+  // 计数只在 take 时打印:重定向 fd 2 捕获后逐项断言。
+  std::string log;
+  {
+    const int saved = ::dup(2);
+    FILE* tmp = std::tmpfile();
+    REQUIRE(saved >= 0);
+    REQUIRE(tmp != nullptr);
+    ::dup2(::fileno(tmp), 2);
+    const auto quality = context->take_trial_quality();
+    std::fflush(stderr);
+    ::dup2(saved, 2);
+    ::close(saved);
+    REQUIRE(quality.size() == 1);
+    CHECK(quality[0].moments.e == 0.0);
+    std::rewind(tmp);
+    char buf[4096];
+    std::size_t got = 0;
+    while ((got = std::fread(buf, 1, sizeof(buf), tmp)) > 0) log.append(buf, got);
+    std::fclose(tmp);
+  }
+  CHECK(encoded.meta.codec == compqsim::compression::kCodecRaw);
+  CHECK(calls == 1);  // after_submit 恰好一次
+  CHECK(log.find("prepared=1") != std::string::npos);
+  CHECK(log.find("committed=1") != std::string::npos);
+  CHECK(log.find("discarded=0") != std::string::npos);
+  CHECK(log.find("structure_rejected=1") != std::string::npos);
+}

@@ -155,6 +155,18 @@ struct NativeStructureCodec::Impl {
   std::vector<PlanarEncodeResult> results;
   std::vector<compression::TemplateHintRecipe> template_hints;
   std::size_t shadow_stage=std::numeric_limits<std::size_t>::max(), shadow_window=0;
+  // 编排子步骤间状态(screen 写入,propose/pack/real 尾部消费)。
+  const float2* encode_source_=nullptr;
+  const BlockId* encode_ids_=nullptr;
+  unsigned encode_blocks_=0;
+  RealPrekeyRoute::Screen screened;
+  RealBudgetRoute route=RealBudgetRoute::kStock;
+  TemplateScreen screen=TemplateScreen::kSkipped;
+  bool priced=false;
+  bool candidate_active_=false;
+  std::uint64_t candidate_bytes_=0;
+  std::size_t shadow_call=0;
+  std::chrono::steady_clock::time_point encode_start{};
 };
 
 NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stream,
@@ -190,29 +202,50 @@ void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
   if (p.templates) p.templates->stage=stage;
 }
 
-bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& views,const BlockId* ids,
-                                        BudgetStockQuote stock_quote,void* stock_quote_user) {
+std::optional<NativeStructureCodec::TemplateCandidate> NativeStructureCodec::generate_candidate(
+    const std::vector<ConstComplexView>& views, const BlockId* ids) {
+  auto& p=*impl_;
+  screen(views, ids);
+  p.candidate_active_=false;
+  p.candidate_bytes_=0;
+  const auto bytes=propose_templates(ids);
+  if (!bytes) return std::nullopt;
+  p.candidate_active_=true;
+  p.candidate_bytes_=*bytes;
+  return TemplateCandidate{*bytes};
+}
+
+bool NativeStructureCodec::finish_candidate(std::uint64_t quoted) {
+  auto& p=*impl_;
+  if (p.candidate_active_) {
+    note_template_budget_price();
+    if (!quoted) note_template_budget_screened();
+    if (quoted && p.candidate_bytes_>=quoted) {
+      note_template_budget_stock_win();
+      const bool ok=encode_real_tail();
+      if (ok) report_shadow(p.encode_ids_, p.encode_blocks_);
+      return ok;
+    }
+    pack_templates(p.candidate_bytes_, quoted);
+    report_shadow(p.encode_ids_, p.encode_blocks_);
+    return true;
+  }
+  const bool ok=encode_real_tail();
+  if (ok) report_shadow(p.encode_ids_, p.encode_blocks_);
+  return ok;
+}
+
+void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views, const BlockId* ids) {
   auto& p=*impl_;
   const bool shadow=compression::shadow_debit_enabled();
-  const auto shadow_call=shadow ? p.shadow_window++ : 0;
-  const auto report_structure=[&](bool returned) {
-    if (shadow && returned) {
-      for (std::size_t i=0;i<views.size();++i) {
-        const auto& out=p.results[i];
-        const auto& m=out.quality.moments;
-        const auto& meta=out.meta;
-        const auto bytes=communication::envelope_header_size(meta)+meta.payload_len;
-        std::fprintf(stderr,
-            "SHADOW_STRUCTURE stage=%zu window=%zu id_valid=%u block=%llu slot=%zu kind=%s"
-            " n=%.17g q=%.17g mr=%.17g mi=%.17g e=%.17g bytes=%llu\n",
-            p.shadow_stage,shadow_call,unsigned(ids!=nullptr),
-            static_cast<unsigned long long>(ids ? ids[i] : 0),i,meta.codec.c_str(),
-            m.n,m.o,m.d_re,m.d_im,m.e,static_cast<unsigned long long>(bytes));
-      }
-    }
-    return returned;
-  };
-  if (!stock_quote || !(p.offer.direction>0.)) return false;
+  p.shadow_call=shadow ? p.shadow_window++ : 0;
+  p.encode_source_=nullptr;
+  p.encode_ids_=ids;
+  p.screened={};
+  p.route=RealBudgetRoute::kStock;
+  p.priced=false;
+  p.screen=TemplateScreen::kSkipped;
+  if (!(p.offer.direction>0.)) return;
   if (views.empty() || views.size()>p.count || !views.front().aos)
     throw std::invalid_argument("compqsim: invalid structure codec views");
   for (std::size_t i=0;i<views.size();++i)
@@ -220,11 +253,9 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
       throw std::invalid_argument("compqsim: structure codec views must be contiguous b16");
   const auto blocks=unsigned(views.size());
   const auto* source=views.front().aos;
-  const auto start=std::chrono::steady_clock::now();
-  auto screen=TemplateScreen::kSkipped;
-  RealPrekeyRoute::Screen screened;
-  auto route=RealBudgetRoute::kStock;
-  bool priced=false;
+  p.encode_source_=source;
+  p.encode_blocks_=blocks;
+  p.encode_start=std::chrono::steady_clock::now();
   auto* const real_encoder=p.real_workspace.encoder.get();
   const bool can_quote=real_encoder && p.prekey_route.can_quote() && p.offer.residual_cap>=0.L;
   const bool screen_templates=p.templates && p.templates->screen_enabled && !p.templates->has_phase_hint();
@@ -234,34 +265,80 @@ bool NativeStructureCodec::encode_batch(const std::vector<ConstComplexView>& vie
     auto* totals=p.templates ? (p.prekey_route.can_quote()
         ? reinterpret_cast<pattern::ScreenEnergy*>(p.templates->simple.data) : nullptr)
         : p.prekey_route.standalone_screen();
-    screened=p.prekey_route.screen(source,blocks,p.offer,p.templates ? p.templates->faults.data : nullptr,totals);
+    p.screened=p.prekey_route.screen(source,blocks,p.offer,p.templates ? p.templates->faults.data : nullptr,totals);
     if (p.templates)
-      screen=screened.maybe_viable ? TemplateScreen::kViable : TemplateScreen::kRejected;
+      p.screen=p.screened.maybe_viable ? TemplateScreen::kViable : TemplateScreen::kRejected;
     // Keep the original template-first ordering, even for the use-off
     // ablation. Standalone Real has no template proposal to rule out.
-    if (can_quote && (!p.templates || screen==TemplateScreen::kRejected) &&
-        !screened.input.imaginary_bits && screened.input.n>0. && std::isfinite(screened.input.n)) {
-      route=p.prekey_route.quote(source,blocks,p.offer,screened.input,totals,real_encoder->quotes.data);
-      priced=true;
+    if (can_quote && (!p.templates || p.screen==TemplateScreen::kRejected) &&
+        !p.screened.input.imaginary_bits && p.screened.input.n>0. && std::isfinite(p.screened.input.n)) {
+      p.route=p.prekey_route.quote(source,blocks,p.offer,p.screened.input,totals,real_encoder->quotes.data);
+      p.priced=true;
     }
   }
-  if (p.templates && p.templates->encode(source,blocks,p.offer,p.results,ids,stock_quote,stock_quote_user,screen)) {
-    p.results[0].stats.compress_ms=
-        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-    return report_structure(true);
-  }
+}
+
+std::optional<std::uint64_t> NativeStructureCodec::propose_templates(const BlockId* ids) {
+  auto& p=*impl_;
+  if (!p.templates || !p.encode_source_) return std::nullopt;
+  return p.templates->propose(p.encode_source_, p.encode_blocks_, p.offer, ids, p.screen);
+}
+
+void NativeStructureCodec::pack_templates(std::uint64_t structure_bytes, std::uint64_t quoted_bytes) {
+  auto& p=*impl_;
+  p.templates->pack(p.encode_blocks_, p.results, structure_bytes, quoted_bytes);
+  p.results[0].stats.compress_ms=
+      std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-p.encode_start).count();
+}
+
+bool NativeStructureCodec::encode_real_tail() {
+  auto& p=*impl_;
+  if (!p.encode_source_) return false;
+  auto* const real_encoder=p.real_workspace.encoder.get();
   if (!real_encoder || !shared_prekey_route_enabled() || p.offer.residual_cap<0.L) return false;
-  if (route!=RealBudgetRoute::kReal) {
+  if (p.route!=RealBudgetRoute::kReal) {
     ++p.shared_generic;
-    p.shared_unpriced+=!priced;
+    p.shared_unpriced+=!p.priced;
     return false;
   }
   ++p.shared_real;
-  const bool accepted_real=real_codec::encode(p.real_workspace,source,blocks,ids,screened.input,
-                                              p.offer,p.results);
+  const bool accepted_real=real_codec::encode(p.real_workspace,p.encode_source_,p.encode_blocks_,
+                                              p.encode_ids_,p.screened.input,p.offer,p.results);
   p.shared_real_encoded+=accepted_real;
   p.shared_real_fallback+=!accepted_real;
-  return report_structure(accepted_real);
+  return accepted_real;
+}
+
+void NativeStructureCodec::report_shadow(const BlockId* ids, std::size_t count) {
+  auto& p=*impl_;
+  if (!compression::shadow_debit_enabled()) return;
+  for (std::size_t i=0;i<count;++i) {
+    const auto& out=p.results[i];
+    const auto& m=out.quality.moments;
+    const auto& meta=out.meta;
+    const auto bytes=communication::envelope_header_size(meta)+meta.payload_len;
+    std::fprintf(stderr,
+        "SHADOW_STRUCTURE stage=%zu window=%zu id_valid=%u block=%llu slot=%zu kind=%s"
+        " n=%.17g q=%.17g mr=%.17g mi=%.17g e=%.17g bytes=%llu\n",
+        p.shadow_stage,p.shadow_call,unsigned(ids!=nullptr),
+        static_cast<unsigned long long>(ids ? ids[i] : 0),i,meta.codec.c_str(),
+        m.n,m.o,m.d_re,m.d_im,m.e,static_cast<unsigned long long>(bytes));
+  }
+}
+
+void NativeStructureCodec::note_template_budget_price() {
+  if (impl_->templates) ++impl_->templates->budget_prices;
+}
+
+void NativeStructureCodec::note_template_budget_screened() {
+  if (impl_->templates) ++impl_->templates->budget_screened;
+}
+
+void NativeStructureCodec::note_template_budget_stock_win() {
+  if (impl_->templates) {
+    ++impl_->templates->budget_stock_wins;
+    ++impl_->templates->rate_rejected;
+  }
 }
 
 const PlanarEncodeResult& NativeStructureCodec::at(std::size_t index) const {

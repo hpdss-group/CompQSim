@@ -47,35 +47,6 @@ class GroupSchedule {
     return (visit & 1) ? representative ^ group_xor_ : representative;
   }
 
-  // Quality records arrive in visit order. Restore the native group/slot
-  // reduction order in place so a schedule-only experiment preserves rounding.
-  template<class Record>
-  void restore_group_order(std::vector<Record>& records) const {
-    if (!group_pivot_) {
-      return;
-    }
-    if (records.size() != group_count_ * slot_count_) {
-      throw std::logic_error("compqsim: orbit quality record count does not match the stage layout");
-    }
-    std::vector<bool> visited(group_count_);
-    for (std::uint64_t first = 0; first < group_count_; ++first) {
-      if (visited[first]) {
-        continue;
-      }
-      auto pivot = records.begin() + first * slot_count_;
-      auto source = first;
-      for (;;) {
-        visited[source] = true;
-        const auto target = group_at(source);
-        if (target == first) {
-          break;
-        }
-        std::swap_ranges(pivot, pivot + slot_count_, records.begin() + target * slot_count_);
-        source = target;
-      }
-    }
-  }
-
  private:
   std::uint64_t group_count_ = 0;
   std::uint64_t slot_count_ = 0;

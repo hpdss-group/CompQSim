@@ -58,6 +58,10 @@ bool supports_certified_compression(const Options& options) {
   return options.codec == compression::kCodecNative;
 }
 
+// 每 stage 的执行语义(由 codec 与当期 proposal 一次确定):
+// Raw 原地更新;NativeExact 走候选+认证但不做有损编码;NativeLossy 另含预算支出。
+enum class StageMode { kRaw, kNativeExact, kNativeLossy };
+
 [[noreturn]] void throw_protocol(const std::string& what) {
   throw std::runtime_error("compqsim: protocol: " + what);
 }
@@ -441,7 +445,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
           throw std::invalid_argument("compqsim: zero group block geometry or payload is invalid");
         }
       }
-      context.append_zero_quality(group_inputs.size());
+      context.write_zero_quality(g, group_inputs.size());
       for (const auto* src : group_inputs) {
         compression::CompressedBlock block;
         block.id = src->id;
@@ -661,9 +665,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
                          const Options& options, ExecutionContext& context,
                          communication::BlockExchange& exchange,
                          const WindowScheduler& scheduler, std::size_t si,
-                         bool proposal_exact,
+                         StageMode mode,
                          const pauli_orbit::GroupSchedule* group_order,
-                         bool retire_source,
                          const CrossCardAliasPlan* cross_card,
                          const std::vector<std::pair<BlockId, BlockId>>* alias_table) {
   // Derive the attempt facts from the objects already passed: the stage loop
@@ -674,7 +677,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
   const std::uint64_t bpg = it.blocks_per_group();
   const std::uint64_t group_count = it.group_count();
   const std::uint64_t block_bytes = state.layout().block_bytes();
-  const bool controlled = options.codec != compression::kCodecRaw;
+  const bool controlled = mode != StageMode::kRaw;
+  const bool proposal_exact = mode == StageMode::kNativeExact;
   const std::uint64_t window_budget =
       options.window_host_budget_mb == 0 ? 0 : options.window_host_budget_mb << 20;
   const std::uint64_t capacity_bound = std::max(
@@ -686,7 +690,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
     // WindowSchedule receives native group IDs. The single-rank visit
     // ordinal advances independently of the mapped physical group number.
     std::optional<SourceRetirement> source_retirement;
-    if (retire_source) source_retirement.emplace(state, current, me, alias_table);
+    if (controlled) source_retirement.emplace(state, current, me, alias_table);
     const auto group_at = [group_order](std::uint64_t visit) {
       return group_order ? group_order->group_at(visit) : visit;
     };
@@ -884,7 +888,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         // Candidates run in ascending slot order, so a slot-0 candidate is
         // measured before slot 0 is reused as the owner scratch slot.
         const auto group = *local_group;
-        std::vector<CrossCardAliasProposal> proposals;
+        std::vector<compression::AliasProposal> proposals;
         const auto owner_group = group ^ cross_card->group_xor;
         if (owner_group < window.first_group()) {
           if (outputs.size() != bpg)
@@ -894,6 +898,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
             std::size_t slot;
             BlockId owner_id;
             const compression::CompressedBlock* owner;
+            std::uint64_t saved_bytes;
           };
           std::vector<Candidate> candidates;
           for (std::uint64_t slot = 0; slot < bpg; ++slot) {
@@ -924,7 +929,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
             }
             if (owner->meta.codec == compression::kCodecOrbitAlias) continue;
             if (owner->meta.amplitude_count != amps) continue;
-            candidates.push_back({static_cast<std::size_t>(slot), owner_id, owner});
+            candidates.push_back({static_cast<std::size_t>(slot), owner_id, owner,
+                                  previous - alias_size});
           }
           if (!candidates.empty()) {
             std::vector<StateAmplitude> input(amps), owner_amps(amps), reconstructed(amps);
@@ -957,17 +963,25 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
               }
               auto quality = alias_block_quality(input.data(), reconstructed.data(), amps);
               if (quality.moments.nonfinite != 0) continue;
-              proposals.push_back({candidate.slot, quality, candidate.owner_id});
+              compression::AliasProposal proposal;
+              proposal.slot = static_cast<std::uint32_t>(candidate.slot);
+              proposal.quality = quality;
+              proposal.replacement = compression::OrbitAliasParams{
+                  candidate.owner_id, cross_card->mask.parity,
+                  static_cast<std::uint32_t>(cross_card->local_xor),
+                  static_cast<std::uint8_t>(cross_card->mask.phase)};
+              proposal.saved_bytes = candidate.saved_bytes;
+              proposals.push_back(std::move(proposal));
             }
           }
         }
-        const auto accepted = context.finalize_cross_card_alias_group(
-            group, outputs, proposals, cross_card->mask.parity,
-            cross_card->local_xor, cross_card->mask.phase);
+        const auto accepted =
+            context.finalize_cross_card_alias_group(group, outputs, proposals);
         if (accepted > 0) {
           stats.aliases_committed += accepted;
           for (const auto& proposal : proposals)
-            if (cross_card->distribution->holder(proposal.owner) != me)
+            if (cross_card->distribution->holder(
+                    std::get<compression::OrbitAliasParams>(proposal.replacement).owner) != me)
               ++stats.aliases_cross_rank_committed;
         }
       }
@@ -982,6 +996,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         context.finalize_orbit_alias_group(*local_group, outputs);
         stats.aliases_committed += count_aliases() - before;
       }
+      context.end_group();
       publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound,
                       controlled ? &packet_totals : nullptr);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
@@ -1011,7 +1026,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       communication::BlockExchange& exchange,
                                       const WindowScheduler& scheduler,
                                       const std::vector<pauli_orbit::Mask>* orbit_masks,
-                                      std::complex<double>* common_phase) {
+                                      std::complex<double>* common_phase, StageCaptureFn stage_capture,
+                                       void* stage_capture_user) {
   validate_plan_for_execute(plan, state.layout(), options);
   {
     const auto matrix = compression::validate_native_matrix(
@@ -1038,22 +1054,21 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   // Stage 更早窗口触碰),源推导因此静态可靠。
   StageDistribution current = StageDistribution::initial(plan.layout, R);
 
-  const bool controlled = options.codec != compression::kCodecRaw;
-  const bool certified_commit = supports_certified_compression(options);
-  if (certified_commit &&
+  // codec 合约由 Options::validate 保证仅 native/raw,故 native 与"受控"恒等;
+  // 循环内每 stage 的确切语义由 StageMode 表达,不再层层派生布尔。
+  const bool native_codec = supports_certified_compression(options);
+  if (native_codec &&
       (!compression::unified_window::guarded_requested() ||
        !compression::unified_window::affine_requested() ||
        compression::unified_window::mode() != compression::unified_window::Mode::legacy_credit))
     throw std::invalid_argument("native compression requires the guarded window budget configuration");
-  const bool retire_source = certified_commit;
-  const bool stage_gain_enabled = certified_commit && compression::unified_window::stage_gain_requested();
   const auto strategy = options.fidelity_strategy;
-  if (me == 0 && certified_commit)
+  if (me == 0 && native_codec)
     std::fprintf(stderr,"COMPQSIM_DITHER_GRID mode=shifted recovery=1\n");
   if (me == 0)
     std::fprintf(stderr,"COMPQSIM_ACCOUNTING accumulation=%s\n",
                  strategy == FidelityStrategy::kTriangle ? "triangle" : "rss");
-  compression::ErrorController controller(certified_commit ? options.fidelity_error_budget : 0.,
+  compression::ErrorController controller(native_codec ? options.fidelity_error_budget : 0.,
                                           plan.stages.size(), strategy);
 
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
@@ -1062,9 +1077,13 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const PreparedGateGroup prep(stage, b, common_phase);
     BlockGroupIterator it(plan.layout, stage.inner);
     const auto orbit_mask = orbit_masks ? orbit_masks->at(si) : pauli_orbit::Mask{};
+    const auto proposal = native_codec ? controller.proposal() : compression::TrialProposal{};
+    const StageMode mode = !native_codec ? StageMode::kRaw
+                                         : (proposal.exact ? StageMode::kNativeExact
+                                                           : StageMode::kNativeLossy);
     std::optional<pauli_orbit::GroupSchedule> group_order;
     CrossCardAliasPlan cross_card;
-    if (controlled && orbit_mask.known && orbit_mask.flip) {
+    if (mode != StageMode::kRaw && orbit_mask.known && orbit_mask.flip) {
       const bool last_stage = si + 1 == plan.stages.size();
       pauli_orbit::GroupSchedule candidate(it, orbit_mask.flip);
       const std::uint32_t block_bits = it.layout().block_qubits;
@@ -1086,11 +1105,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     context.set_valid_range(bpg << b);
 
     const auto stage_start = std::chrono::steady_clock::now();
-    const auto proposal = controlled ? controller.proposal() : compression::TrialProposal{};
     auto next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
     cross_card.distribution = &next_distribution;
     std::vector<std::pair<BlockId, BlockId>> alias_table_refs;
-    if (controlled && R > 1) {
+    if (mode != StageMode::kRaw && R > 1) {
       const auto alias_table = build_alias_table(state);
       // The executor of the alias block's group this stage is the rank that
       // will reload it; fetch each remote owner only to that rank.
@@ -1113,7 +1131,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     }
     compression::NumericBound stage_bound;
     std::unique_ptr<CompressedState> candidate;
-    if (controlled) {
+    if (mode != StageMode::kRaw) {
       candidate = std::make_unique<CompressedState>(plan.layout, me, R,
                                                     communication::allocate_run_id());
       std::string reservation_error;
@@ -1127,6 +1145,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         CompressionStageConfig stage_config;
         stage_config.stage = si;
         stage_config.expected_blocks = stage_bmax;
+        stage_config.held_blocks = next_distribution.held_count(me);
+        stage_config.blocks_per_group = bpg;
+        stage_config.rank_count = R;
         stage_config.exact = proposal.exact;
         stage_config.numeric_bound = compression::numeric_bound(b, stage_bmax, R);
         stage_bound = stage_config.numeric_bound;
@@ -1156,12 +1177,13 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
             (reservation_error.empty() ? std::string("peer rank resource limit") : reservation_error));
       }
     }
-    CompressedState& destination = controlled ? *candidate : state;
+    CompressedState& destination = mode != StageMode::kRaw ? *candidate : state;
     const auto native_before = stats.native_compress_calls;
     const auto native_planes_before = stats.native_planes;
     const auto comp_before = stats.codec_compress_ms;
     const auto validation_before = stats.codec_validation_ms;
-    const auto* attempt_order = group_order && !proposal.exact ? &*group_order : nullptr;
+    const auto* attempt_order =
+        group_order && mode == StageMode::kNativeLossy ? &*group_order : nullptr;
     if (orbit_masks) {
       context.configure_orbit_group_order(
           attempt_order ? orbit_mask : pauli_orbit::Mask{},
@@ -1170,7 +1192,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           attempt_order ? attempt_order->local_xor() : 0);
     }
 #if COMPQSIM_HAS_HIP
-    const bool final_proof=controlled && R==1 && me==0 && compression::shadow_debit_enabled();
+    const bool final_proof=mode != StageMode::kRaw && R==1 && me==0 && compression::shadow_debit_enabled();
     if (final_proof) compqsim_final_proof_begin(si,0u);
 #else
     constexpr bool final_proof = false;
@@ -1195,21 +1217,20 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           static_cast<unsigned long long>(selector ? attempt_order->local_xor() : 0),
           static_cast<unsigned long long>(selector ? orbit_mask.parity : 0),selector ? orbit_mask.phase : 0u);
     }
-    context.configure_cross_card_alias(cross_card.active && !proposal.exact);
+    context.configure_cross_card_alias(cross_card.active && mode == StageMode::kNativeLossy);
     const auto packet_totals = run_window_pipeline(
         it, prep, current, state, destination, options, context, exchange, scheduler,
-        si, !controlled || proposal.exact, attempt_order, retire_source,
-        cross_card.active && !proposal.exact ? &cross_card : nullptr,
-        controlled && R > 1 ? &alias_table_refs : nullptr);
+        si, mode, attempt_order,
+        cross_card.active && mode == StageMode::kNativeLossy ? &cross_card : nullptr,
+        mode != StageMode::kRaw && R > 1 ? &alias_table_refs : nullptr);
 
     if constexpr (kContractChecks) {
       verify_stage_distribution(it, next_distribution, destination, bpg, me);
     }
-    if (controlled) {
+    if (mode != StageMode::kRaw) {
       context.synchronize();
 
       auto quality_blocks = context.take_trial_quality();
-      if (attempt_order) attempt_order->restore_group_order(quality_blocks);
       if (final_proof && !quality_blocks.empty()) {
         std::size_t cursor=0;
         for (std::uint64_t g=0;g<it.group_count();++g) {
@@ -1248,7 +1269,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const auto assessment = stage_fidelity::assess_stage(
           limits.value_or(stage_fidelity::CertifiedStageLimits{}), controller, proposal, raw_quality,
           plan.layout.num_blocks() * plan.layout.block_amplitudes(), proposal.exact || limits.has_value(),
-          stage_gain_enabled);
+          mode != StageMode::kRaw && compression::unified_window::stage_gain_requested());
       double audit_gate_log_ratio = 0.0;
       if (compression::norm_audit_enabled()) {
         double energies[2] = {0.0, 0.0};
@@ -1267,10 +1288,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
             double(gain),moments.n,moments.o,moments.e,assessment.gain_residual_cap,assessment.gain_target,
             int(assessment.packet),int(assessment.certified_gain),int(assessment.audit));
       }
-      if (certified_commit)
+      if (mode != StageMode::kRaw)
         std::fprintf(stderr,"UNIFIED_CERTIFIED_COMMIT stage=%zu exact=%d packet=%d gain=%d audit=%d retire=%d\n",
             si,int(proposal.exact),int(assessment.packet),int(assessment.certified_gain),int(assessment.audit),
-            int(retire_source));
+            int(mode != StageMode::kRaw));
       if (!assessment.accepted())
         throw_protocol("certified stage proof or final audit failed");
 
@@ -1337,6 +1358,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
               state.state_metadata_bytes()});
       stats.encode_round_error_bounds.push_back(0.0);
     }
+    if (stage_capture) stage_capture(stage_capture_user, si, state);
     current = std::move(next_distribution);
     if constexpr (kProfiling) stats.stages++;
   }

@@ -6,6 +6,7 @@
 
 #include "backend/hip/hip_error.hpp"
 #include "communication/wire_format.hpp"
+#include "compression/alias_selection.hpp"
 #include "compression/unified_window_budget.hpp"
 
 namespace compqsim::backend::hip::orbit_reload {
@@ -251,77 +252,75 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
 }
 
 void Trial::finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
-                  std::vector<compression::BlockQuality>& quality,
-                  long double& credit, long double direction, long double lo, long double hi,
-                  long double norm_slope,
-                  long double incoming_guarded_credit, long double stage_gain_cap,
-                  const compression::NumericBound& bound) {
-  if (!enabled() || outputs.empty() || quality.size()<outputs.size()) return;
-  const auto first = quality.size()-outputs.size();
-  namespace uw = compression::unified_window;
-  // Check all replacements before changing admitted packets or credit.
-  const auto install_group = [&](bool within_group) {
-    const auto count=outputs.size();
-    if (host_equal_.size()!=count || ids_.size()!=count ||
-        (!within_group && (owner_zero_.size()!=count || owner_quality_.size()!=count))) return;
-    struct Replacement {
-      unsigned output, owner;
-      bool zero;
-    };
-    std::vector<Replacement> replacements;
-    std::vector<compression::BlockQuality> proposed(quality.begin()+first,quality.end());
-    replacements.reserve(count);
-    for (unsigned i=0; i<count; ++i) {
-      if (!host_equal_[i]) continue;
-      const auto owner=i^slot_xor_;
-      if (owner>=count || (within_group && owner==i)) return;
-      // The comparison marks only mates, so the owner keeps its original codec.
-      const bool zero=within_group ? outputs[owner].meta.codec==compression::kCodecZero
-                                   : owner_zero_[owner];
-      const auto& block=outputs[i];
-      const auto previous=communication::envelope_header_size(block.meta)+block.meta.payload_len;
-      const auto cost=communication::kEnvelopePrefixSize+(zero ? 0 : compression::kOrbitAliasParamsBytes);
-      if (previous<=cost) continue;
-      proposed[i]=within_group ? proposed[owner] : owner_quality_[owner];
-      replacements.push_back({i,owner,zero});
-    }
-    if (replacements.empty()) return;
-    uw::Moments aggregate;
-    for (const auto& block : proposed) aggregate.add(block.moments);
-    uw::GuardedCreditUpdate update;
-    if (!uw::guarded_proposal_accepts(aggregate,direction,norm_slope,lo,hi,
-                                     incoming_guarded_credit,stage_gain_cap,&update,bound)) {
-      ++batch_alias_missed_;
-      return;
-    }
-    for (const auto& entry : replacements) {
-      if (!replace(outputs[entry.output],entry.owner,entry.zero))
-        throw std::logic_error("alias packet size disagreed with certified group quote");
-      quality[first+entry.output]=proposed[entry.output];
-    }
-    credit=update.balance;
-    ++batch_alias_kept_;
-    batch_alias_packets_+=replacements.size();
-  };
+                  compression::BlockQuality* quality_slice,
+                  compression::WindowBudgetLedger::GroupCredit* credit,
+                  const stage_fidelity::CertifiedStageLimits& limits,
+                  long double stage_gain_cap) {
+  if (!enabled() || outputs.empty()) return;
+  // 全零跳过组未经 observe:观测未命中即失效 owner 状态,不触碰质量切片。
   if (observed_group_!=group) {
     owner_ready_ = false;
     return;
   }
-  if (!group_xor_) {
-    install_group(true);
-    return;
-  }
-  if (!(group & pivot_)) {
-    owner_quality_.assign(quality.begin()+first,quality.end());
+  if (!quality_slice)
+    throw std::logic_error("compqsim: alias finalize without bound group quality");
+  if (!credit)
+    throw std::logic_error("compqsim: alias finalize without group budget");
+  const auto count = outputs.size();
+  // 跨组 owner 先行组:快照质量供 mate 组延后生成提案,此刻不替换。
+  if (group_xor_ && !(group & pivot_)) {
+    owner_quality_.assign(quality_slice, quality_slice+count);
     owner_zero_.clear();
     for (const auto& block : outputs) owner_zero_.push_back(block.meta.codec==compression::kCodecZero);
     owner_ready_ = true;
     return;
   }
-  if (!owner_ready_ || host_equal_.size()!=outputs.size() || owner_quality_.size()!=outputs.size() ||
-      owner_zero_.size()!=outputs.size() || ids_.size()!=outputs.size()) return;
-  install_group(false);
-  owner_ready_ = false;
+  const bool within_group = !group_xor_;
+  if (host_equal_.size()!=count || ids_.size()!=count ||
+      (!within_group && (!owner_ready_ || owner_zero_.size()!=count ||
+                         owner_quality_.size()!=count))) {
+    owner_ready_ = false;
+    return;
+  }
+  // 提案生成(收益只在此判断):精确比较已证者复用 owner 质量,零 owner
+  // 生成 Zero 替换,其余生成 OrbitAlias 参数;无收益候选直接跳过。
+  std::vector<compression::AliasProposal> proposals;
+  proposals.reserve(count);
+  for (unsigned i=0; i<count; ++i) {
+    if (!host_equal_[i]) continue;
+    const auto owner=i^slot_xor_;
+    if (owner>=count || (within_group && owner==i)) continue;
+    // The comparison marks only mates, so the owner keeps its original codec.
+    const bool zero=within_group ? outputs[owner].meta.codec==compression::kCodecZero
+                                 : owner_zero_[owner];
+    const auto& block=outputs[i];
+    const auto previous=communication::envelope_header_size(block.meta)+block.meta.payload_len;
+    const auto cost=communication::kEnvelopePrefixSize+(zero ? 0 : compression::kOrbitAliasParamsBytes);
+    if (previous<=cost) continue;
+    compression::AliasProposal proposal;
+    proposal.slot = i;
+    proposal.quality = within_group ? quality_slice[owner] : owner_quality_[owner];
+    proposal.saved_bytes = previous - cost;
+    if (zero) {
+      proposal.replacement = compression::ZeroParams{};
+    } else {
+      proposal.replacement = compression::OrbitAliasParams{ids_[owner],mask_.parity,local_xor_,
+                                                          static_cast<std::uint8_t>(mask_.phase)};
+    }
+    proposals.push_back(std::move(proposal));
+  }
+  if (!within_group) owner_ready_ = false;
+  if (proposals.empty()) return;
+  const auto result = compression::apply_alias_proposals(outputs, quality_slice, proposals,
+                                                         limits, stage_gain_cap, *credit);
+  if (result.accepted) {
+    ++batch_alias_kept_;
+    batch_alias_packets_ += result.applied;
+    aliases_ += result.applied;
+    saved_ += result.saved_bytes;
+  } else if (result.missed) {
+    ++batch_alias_missed_;
+  }
 }
 
 void Trial::report() const {
@@ -370,26 +369,6 @@ void Trial::compare_live(const float2* owners, const float2* mates, unsigned cou
     host_equal_[slot] = slot_equal;
     exact_ += slot_equal;
   }
-}
-
-bool Trial::replace(compression::CompressedBlock& block, unsigned owner, bool zero) {
-  const auto previous = communication::envelope_header_size(block.meta)+block.meta.payload_len;
-  const auto alias_size = communication::kEnvelopePrefixSize+(zero ? 0 : compression::kOrbitAliasParamsBytes);
-  if (previous<=alias_size) return false;
-  block.reset();
-  block.meta.payload_len = 0;
-  if (zero) {
-    block.meta.codec = compression::kCodecZero;
-    block.meta.params = compression::ZeroParams{};
-  } else {
-    block.meta.codec = compression::kCodecOrbitAlias;
-    block.meta.params = compression::OrbitAliasParams{ids_[owner],mask_.parity,local_xor_,
-                                                      static_cast<std::uint8_t>(mask_.phase)};
-  }
-  compression::validate_block_meta(block.meta);
-  ++aliases_;
-  saved_ += previous-alias_size;
-  return true;
 }
 
 void Trial::ensure_metadata(unsigned count) {

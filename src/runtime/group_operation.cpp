@@ -74,67 +74,86 @@ void GroupOperation::start_gates() {
   context_->begin_overlap_gates();
   submit_gates();
   context_->end_overlap_gates();
-  phase_ = Phase::kPipeline;
+  phase_ = Phase::kGatesSubmitted;
 }
 
-bool GroupOperation::advance_pipeline(GroupOperation* successor) {
-  auto& manager = memory::MemoryManager::instance();
-  // 编码流水线:逐槽编码、校验、分配(设备首选时先试设备,无路径降级
-  // Host)、persist 提交,再进入下一槽位。编码返回即完成;未落定的是
-  // 异步 persist,由下面的 poll 推进。
-  while (encode_cursor_ < ids_.size()) {
-    const auto remaining = ids_.size() - encode_cursor_;
-    if (successor && !successor->gates_prelaunched()) {
-      struct Handoff { GroupOperation& current; GroupOperation& next; };
-      Handoff handoff{*this, *successor};
-      const auto start_successor = [](void* opaque) {
-        auto& work = *static_cast<Handoff*>(opaque);
-        work.next.start_gates();
-        work.current.context_->select_group_workspace(work.current.workspace_bank_);
-      };
-      context_->prepare_group_encode_batch_for_ids(encode_cursor_,remaining,ids_.data()+encode_cursor_,
-                                                   start_successor,&handoff);
-      // Scalar, singleton and Raw/Zero batches may submit no native work.
-      // Start the independent gates before encode_block borrows a result;
-      // the successor never touches the shared codec or current workspace.
-      if (!successor->gates_prelaunched()) start_successor(&handoff);
-    } else {
-      context_->prepare_group_encode_batch_for_ids(encode_cursor_,remaining,ids_.data()+encode_cursor_);
-    }
-    const std::uint32_t b = it_->layout().block_qubits;
-    EncodedResult encoded = context_->encode_block(encode_cursor_, b);
-    if (encoded.meta.payload_len != encoded.length) {
-      throw_invalid("encode: metadata length mismatch");
-    }
-    if (encoded.length > capacity_bound_) {
-      throw_invalid("encode: payload length " + std::to_string(encoded.length) +
-                    " exceeds capacity bound " + std::to_string(capacity_bound_));
-    }
-    if (encoded.meta.codec == compression::kCodecRaw && encoded.length != block_bytes_) {
-      throw_invalid("encode: raw payload length must equal block bytes");
-    }
-    compression::CompressedBlock block;
-    block.id = ids_[static_cast<std::size_t>(encode_cursor_)];
-    block.meta = encoded.meta;
-    if (encoded.length == 0) {
-      context_->persist(encoded, nullptr, 0);
-    } else {
-      if (prefer_device_output_) {
-        block.payload = manager.try_allocate_device(encoded.length, options_->device_id,
-                                                    options_->device_memory_budget_mb);
-      }
-      if (block.payload.null()) {
-        block.payload = manager.allocate_payload(encoded.length);
-        context_->persist_async(encoded,
-                                manager.host_write(block.payload, encoded.length),
-                                encoded.length);
+bool GroupOperation::advance(GroupOperation* successor) {
+  if (phase_ == Phase::kDone) {
+    return true;
+  }
+  if (phase_ == Phase::kMoved) {
+    return false;  // 无工作
+  }
+  start_gates();
+  if (phase_ == Phase::kGatesSubmitted) {
+    // 门审计与别名观测只在此转入相位执行一次;此后的重复轮询只推进
+    // 异步写回,不得再等待/审计(后继组可能已在本_bank 之外开始门计算)。
+    context_->select_group_workspace(workspace_bank_);
+    context_->wait_overlap_gates();
+    context_->audit_end_gate_group();
+    context_->observe_orbit_alias_group(group_, ids_.data(), ids_.size());
+    context_->begin_group(group_);
+    // 编码流水线:逐槽编码、校验、分配(设备首选时先试设备,无路径降级
+    // Host)、persist 提交,再进入下一槽位。编码返回即完成;未落定的是
+    // 异步 persist,由下面的 poll 推进。循环无中途退出点,游标取局部变量;
+    // encode 全部提交后进入 kPersisting,移动只需转移相位与现有资源。
+    auto& manager = memory::MemoryManager::instance();
+    std::uint64_t cursor = 0;
+    while (cursor < ids_.size()) {
+      const auto remaining = ids_.size() - cursor;
+      if (successor && !successor->gates_prelaunched()) {
+        struct Handoff { GroupOperation& current; GroupOperation& next; };
+        Handoff handoff{*this, *successor};
+        const auto start_successor = [](void* opaque) {
+          auto& work = *static_cast<Handoff*>(opaque);
+          work.next.start_gates();
+          work.current.context_->select_group_workspace(work.current.workspace_bank_);
+        };
+        context_->prepare_group_encode_batch_for_ids(cursor, remaining, ids_.data() + cursor,
+                                                     start_successor, &handoff);
+        // Scalar, singleton and Raw/Zero batches may submit no native work.
+        // Start the independent gates before encode_block borrows a result;
+        // the successor never touches the shared codec or current workspace.
+        if (!successor->gates_prelaunched()) start_successor(&handoff);
       } else {
-        context_->persist_to_device(
-            encoded, manager.device_write(block.payload, encoded.length), encoded.length);
+        context_->prepare_group_encode_batch_for_ids(cursor, remaining, ids_.data() + cursor);
       }
+      const std::uint32_t b = it_->layout().block_qubits;
+      EncodedResult encoded = context_->encode_block(cursor, b);
+      if (encoded.meta.payload_len != encoded.length) {
+        throw_invalid("encode: metadata length mismatch");
+      }
+      if (encoded.length > capacity_bound_) {
+        throw_invalid("encode: payload length " + std::to_string(encoded.length) +
+                      " exceeds capacity bound " + std::to_string(capacity_bound_));
+      }
+      if (encoded.meta.codec == compression::kCodecRaw && encoded.length != block_bytes_) {
+        throw_invalid("encode: raw payload length must equal block bytes");
+      }
+      compression::CompressedBlock block;
+      block.id = ids_[static_cast<std::size_t>(cursor)];
+      block.meta = encoded.meta;
+      if (encoded.length == 0) {
+        context_->persist(encoded, nullptr, 0);
+      } else {
+        if (prefer_device_output_) {
+          block.payload = manager.try_allocate_device(encoded.length, options_->device_id,
+                                                      options_->device_memory_budget_mb);
+        }
+        if (block.payload.null()) {
+          block.payload = manager.allocate_payload(encoded.length);
+          context_->persist_async(encoded,
+                                  manager.host_write(block.payload, encoded.length),
+                                  encoded.length);
+        } else {
+          context_->persist_to_device(
+              encoded, manager.device_write(block.payload, encoded.length), encoded.length);
+        }
+      }
+      outputs_.push_back(std::move(block));
+      ++cursor;
     }
-    outputs_.push_back(std::move(block));
-    ++encode_cursor_;
+    phase_ = Phase::kPersisting;
   }
   // 在途异步 persist 的完成推进(最终 Host 拷贝在此执行)。
   if (context_->poll_persists()) {
@@ -143,26 +162,8 @@ bool GroupOperation::advance_pipeline(GroupOperation* successor) {
   // 全部输出落定:设备侧 persist/上传按流序,边界 fence 统一收口后输出
   // 可发布(载荷完成)。
   context_->synchronize();
+  phase_ = Phase::kDone;
   return true;
-}
-
-bool GroupOperation::advance(GroupOperation* successor) {
-  if (phase_ == Phase::kDone) {
-    return true;
-  }
-  start_gates();
-  if (phase_ != Phase::kPipeline) {
-    return false;  // kMoved:无工作
-  }
-  context_->select_group_workspace(workspace_bank_);
-  context_->wait_overlap_gates();
-  context_->audit_end_gate_group();
-  if (encode_cursor_ == 0) context_->observe_orbit_alias_group(group_,ids_.data(),ids_.size());
-  if (advance_pipeline(successor)) {
-    phase_ = Phase::kDone;
-    return true;
-  }
-  return false;
 }
 
 std::vector<compression::CompressedBlock> GroupOperation::take_outputs() {
@@ -201,7 +202,6 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       outputs_(std::move(other.outputs_)),
       capacity_bound_(other.capacity_bound_),
       block_bytes_(other.block_bytes_),
-      encode_cursor_(other.encode_cursor_),
       phase_(std::exchange(other.phase_, Phase::kMoved)) {}
 
 }  // namespace compqsim

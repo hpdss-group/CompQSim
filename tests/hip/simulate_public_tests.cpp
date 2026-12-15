@@ -299,3 +299,74 @@ TEST_CASE("native b>16 multichunk GHZ matches the analytic state",
   }
 }
 #endif
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("tiny budgets fall back to exact stages; retained streams follow final packets",
+          "[simulate][public][tiny-budget][streams]") {
+  CircuitBuilder builder(19);
+  for (unsigned q = 0; q < 19; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  const auto make_options = [](double budget, std::size_t b) {
+    Options options;
+    options.codec = "native";
+    options.fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+    options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+    options.fidelity_error_budget = budget;
+    options.block_qubits = b;
+    options.group_qubits = 19;
+    return options;
+  };
+
+  // 1e-14 is below the certifiable padding floor at b=16: every stage must
+  // run exact (fallback flag set, zero encode error, zero native calls)
+  // instead of failing the reservation. A wrong implementation that throws
+  // here, or that quotes a fabricated envelope, fails these checks.
+  {
+    auto result = compqsim::simulate(circuit, make_options(1e-14, 16));
+    const auto& trials = result.stats().compression_trials;
+    REQUIRE_FALSE(trials.empty());
+    for (const auto& trial : trials) {
+      CHECK(trial.exact);
+      CHECK(trial.exact_fallback);
+      CHECK(trial.tau == 0.0);
+      CHECK(trial.relative_l2 == 0.0);
+      CHECK(trial.native_compress_calls == 0);
+      CHECK(trial.native_encode_streams == 0);
+      CHECK(trial.native_planes == 0);
+    }
+    CHECK(std::abs(result.norm() - 1.0) <= 1e-6);
+  }
+
+  // Normal budget on the same non-trivial input must really take the lossy
+  // path: 8 blocks encoded, 4 replaced by orbit aliases at publication, so
+  // retained streams (4) differ from encode-point streams (8). Counting at
+  // the encode point would report 8 retained and fail.
+  {
+    auto result = compqsim::simulate(circuit, make_options(1e-3, 16));
+    const auto& trials = result.stats().compression_trials;
+    REQUIRE_FALSE(trials.empty());
+    const auto& trial = trials.back();
+    REQUIRE_FALSE(trial.exact);
+    CHECK_FALSE(trial.exact_fallback);
+    CHECK(trial.native_compress_calls > 0);
+    CHECK(trial.native_encode_streams == 8);
+    CHECK(trial.native_planes == 4);
+    const auto storage = result.storage_summary();
+    CHECK(storage.alias_blocks == 4);
+    CHECK(storage.template_blocks + storage.generic_blocks + storage.real_blocks == 4);
+  }
+
+  // b=17 generic packets are two native streams each: 4 blocks must report
+  // 8 retained streams, not 4. Counting blocks instead of streams fails.
+  {
+    auto result = compqsim::simulate(circuit, make_options(1e-3, 17));
+    const auto storage = result.storage_summary();
+    REQUIRE(storage.block_count == 4);
+    REQUIRE(storage.generic_blocks == 4);
+    const auto& trial = result.stats().compression_trials.back();
+    CHECK(trial.native_compress_calls == 4);
+    CHECK(trial.native_encode_streams == 8);
+    CHECK(trial.native_planes == 8);
+  }
+}
+#endif

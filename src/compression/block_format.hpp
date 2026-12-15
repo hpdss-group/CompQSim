@@ -93,6 +93,10 @@ struct CompressedBlock {
 };
 
 bool is_lossy_codec(const std::string& codec) noexcept;
+// Native streams retained in a published packet, derived from its final
+// metadata alone: generic native blocks count one stream per 2^16-amplitude
+// chunk, template/real packets count one, raw/zero/orbit-alias count zero.
+std::uint32_t retained_native_streams(const BlockMeta& meta) noexcept;
 // These checks are required in Release as well as Debug before any device decode.
 void validate_block_meta(const BlockMeta& meta);
 

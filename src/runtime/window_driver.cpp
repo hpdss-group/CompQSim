@@ -484,10 +484,13 @@ std::vector<compression::CompressedBlock> compute_window_group(
 
 struct StagePacketTotals {
   std::uint64_t bytes = 0;
+  std::uint64_t retained_streams = 0;
   double max_bound = 0.0;
 
   void add(const compression::BlockMeta& meta) {
     bytes += communication::envelope_header_size(meta) + meta.payload_len;
+    // Publication-point stream count from the final (post-alias) metadata.
+    retained_streams += compression::retained_native_streams(meta);
     if (const auto* stream = std::get_if<compression::InterleavedParams>(&meta.params))
       max_bound = std::max(max_bound, stream->error_bound);
   }
@@ -1077,7 +1080,38 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const PreparedGateGroup prep(stage, b, common_phase);
     BlockGroupIterator it(plan.layout, stage.inner);
     const auto orbit_mask = orbit_masks ? orbit_masks->at(si) : pauli_orbit::Mask{};
-    const auto proposal = native_codec ? controller.proposal() : compression::TrialProposal{};
+    auto proposal = native_codec ? controller.proposal() : compression::TrialProposal{};
+    // Probe the certified stage quote before mode selection. When the
+    // envelope cannot be constructed at this budget, run the exact stage
+    // instead: delta (the cumulative loss limit) is retained and only tau is
+    // zeroed. This is a pure function of the plan, options and the globally
+    // reduced controller state, so every rank decides identically without a
+    // new collective. Domain violations are deferred into the reservation
+    // error path below, preserving the coordinated failure.
+    bool exact_fallback = false;
+    std::optional<stage_fidelity::StageOffers> stage_offers;
+    std::string offers_error;
+    if (native_codec && !proposal.exact) {
+      try {
+        const auto probe_bmax = stage_block_bound(plan.layout, stage.inner, R);
+        const auto probe_bound = compression::numeric_bound(b, probe_bmax, R);
+        stage_offers = stage_fidelity::make_stage_offers(
+            options.fidelity_error_budget, controller, proposal, plan.stages.size(),
+            probe_bound);
+        if (!stage_offers) {
+          exact_fallback = true;
+          proposal.exact = true;
+          proposal.tau = 0.0;
+          if (me == 0)
+            std::fprintf(stderr,
+                         "STAGE_EXACT_FALLBACK stage=%zu budget=%.17g delta=%.17g: "
+                         "certified envelope not constructible\n",
+                         si, options.fidelity_error_budget, proposal.delta);
+        }
+      } catch (const std::exception& error) {
+        offers_error = error.what();
+      }
+    }
     const StageMode mode = !native_codec ? StageMode::kRaw
                                          : (proposal.exact ? StageMode::kNativeExact
                                                            : StageMode::kNativeLossy);
@@ -1151,11 +1185,13 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         stage_config.exact = proposal.exact;
         stage_config.numeric_bound = compression::numeric_bound(b, stage_bmax, R);
         stage_bound = stage_config.numeric_bound;
+        if (!offers_error.empty())
+          throw std::logic_error(offers_error);
         if (!proposal.exact) {
-          stage_config.offer = stage_fidelity::make_window_offer(
-              options.fidelity_error_budget, controller, proposal, plan.stages.size());
-          stage_config.affine = stage_fidelity::make_affine_offer(
-              controller, proposal, stage_config.offer, stage_config.numeric_bound);
+          if (!stage_offers)
+            throw std::logic_error("guarded stage quote was not probed before reservation");
+          stage_config.offer = stage_offers->window;
+          stage_config.affine = stage_offers->affine;
           stage_config.energy_lower_bound = std::exp(controller.used_log_norm_lower());
           stage_config.amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
           const auto& affine = stage_config.affine;
@@ -1304,6 +1340,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       trial.accepted = true;
       trial.feasible = true;
       trial.exact = proposal.exact;
+      trial.exact_fallback = exact_fallback;
       trial.tau = proposal.tau;
       trial.relative_l2 = quality.relative_l2;
       trial.angle = quality.alpha;
@@ -1321,13 +1358,14 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         trial.norm_gain_relative_l2_upper = assessment.gain_quality.relative_l2_upper;
       }
       trial.raw_bytes = plan.layout.num_blocks() * block_bytes;
-      std::uint64_t counts[3] = {packet_totals.bytes, stats.native_compress_calls - native_before,
-          stats.native_planes - native_planes_before};
-      communication::allreduce_sum_u64_span(counts, 3);
+      std::uint64_t counts[4] = {packet_totals.bytes, stats.native_compress_calls - native_before,
+          stats.native_planes - native_planes_before, packet_totals.retained_streams};
+      communication::allreduce_sum_u64_span(counts, 4);
       trial.state_metadata_bytes = candidate->state_metadata_bytes();
       trial.stored_bytes = counts[0] + trial.state_metadata_bytes;
       trial.native_compress_calls = counts[1];
-      trial.native_planes = counts[2];
+      trial.native_encode_streams = counts[2];
+      trial.native_planes = counts[3];
       if (compression::norm_audit_enabled()) {
         trial.gate_log_norm_ratio = audit_gate_log_ratio;
         trial.codec_log_norm_ratio = trial.log_norm;

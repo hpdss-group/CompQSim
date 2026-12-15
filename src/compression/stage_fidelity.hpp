@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace compqsim::stage_fidelity {
 
@@ -19,14 +20,20 @@ struct AffineOffer {
   long double direction=0.L, slope=0.L, target=0.L;
 };
 
-StructureOffer make_window_offer(double fidelity_error_budget,
-                                 const compression::ErrorController& controller,
-                                 const compression::TrialProposal& proposal,
-                                 std::size_t stages);
-AffineOffer make_affine_offer(const compression::ErrorController& controller,
-                              const compression::TrialProposal& proposal,
-                              const StructureOffer& offer,
-                              const compression::NumericBound& bound);
+struct StageOffers {
+  StructureOffer window;
+  AffineOffer affine;
+};
+
+// The single stage-quote entry shared by production and tests. Returns
+// nullopt when the certified envelope cannot be constructed at this budget
+// (the caller then runs the exact stage; the proposal's cumulative delta is
+// unchanged). Coefficient-domain violations are internal errors and throw.
+std::optional<StageOffers> make_stage_offers(double fidelity_error_budget,
+                                             const compression::ErrorController& controller,
+                                             const compression::TrialProposal& proposal,
+                                             std::size_t stages,
+                                             const compression::NumericBound& bound);
 
 struct CertifiedStageLimits {
   long double direction=0.L, slope=0.L, lo=1.L, hi=1.L;

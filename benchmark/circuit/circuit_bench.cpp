@@ -67,6 +67,8 @@
 #include "compqsim/result.hpp"
 #include "compqsim/simulator.hpp"
 #include "compqsim/version.hpp"
+#include "compression/compression_env.hpp"
+#include "core/errors.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
 
@@ -315,6 +317,39 @@ std::string json_section(Fill&& fill) {
   return s;
 }
 
+// Effective compression configuration from the single C++ table. The MPI
+// startup digest and the experiment identity are both derived from it; the
+// benchmark driver only transports this JSON (probe before any session, and
+// the same object embedded in every record's config section).
+std::string compression_config_json(
+    const compqsim::compression::CompressionEnvironmentDescription& description) {
+  std::string entries = "[";
+  for (std::size_t i = 0; i < description.entries.size(); ++i) {
+    const auto& entry = description.entries[i];
+    if (i) entries += ",";
+    entries += json_section([&](JsonFields& f) {
+      f.str("name", entry.name);
+      f.str("value", entry.value);
+      f.boolean("retired", entry.retired);
+      f.boolean("in_digest", entry.in_digest);
+      f.boolean("in_identity", entry.in_identity);
+    });
+  }
+  entries += "]";
+  return json_section([&](JsonFields& f) {
+    f.boolean("ok", description.ok);
+    f.str("error", description.error);
+    f.str("retired_present", description.retired_present);
+    f.u64("digest", description.digest);
+    f.u64("identity_digest", description.identity_digest);
+    f.raw("entries", entries);
+  });
+}
+
+std::string compression_config_json() {
+  return compression_config_json(compqsim::compression::describe_compression_environment());
+}
+
 // meta 文件:"key: value" 文本行(与 utils/generate_*_corpus.py 约定一致)。
 std::vector<std::pair<std::string, std::string>> parse_meta_text(std::string_view text) {
   std::vector<std::pair<std::string, std::string>> entries;
@@ -410,7 +445,8 @@ compqsim::Options make_options(const Args& args) {
 void print_usage() {
   std::fprintf(stderr,
       "compqsim_circuit_bench - native-codec circuit benchmark\n\n"
-      "Usage: compqsim_circuit_bench --qasm <file> [options]\n\n"
+      "Usage: compqsim_circuit_bench --qasm <file> [options]\n"
+      "       compqsim_circuit_bench --print-compression-config (standalone probe)\n\n"
       "  --fidelity-profile <p> triangle-aos|triangle-soa|rss-aos|rss-soa\n"
       "                         default triangle-aos; direct-budget path uses AoS\n"
       "  --codec native         CompQSim native compression (default)\n"
@@ -1093,6 +1129,7 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.boolean("accepted", trial.accepted);
       t.boolean("feasible", trial.feasible);
       t.boolean("exact", trial.exact);
+      t.boolean("exact_fallback", trial.exact_fallback);
       t.num("tau", trial.tau);
       t.num("relative_l2", trial.relative_l2);
       t.num("angle", trial.angle);
@@ -1116,6 +1153,7 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.u64("stored_bytes", trial.stored_bytes);
       t.u64("native_compress_calls", trial.native_compress_calls);
       t.u64("native_planes", trial.native_planes);
+      t.u64("native_encode_streams", trial.native_encode_streams);
       t.num("gate_log_norm_ratio", trial.gate_log_norm_ratio);
       t.num("codec_log_norm_ratio", trial.codec_log_norm_ratio);
       t.num("wall_ms", trial.wall_ms);
@@ -1221,6 +1259,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.u64("group_qubits", ctx.effective_g);
     f.u64("requested_block_qubits", ctx.args.block_qubits);
     f.u64("requested_group_qubits", ctx.args.group_qubits);
+    f.raw("compression_config", compression_config_json());
     f.i64("device_id", static_cast<std::int64_t>(ctx.args.device_id));
     f.u64("device_memory_budget_mb", ctx.args.device_budget_mb);
     f.u64("host_memory_budget_mb", ctx.args.host_budget_mb);
@@ -1483,6 +1522,21 @@ bool read_file_bytes(const std::string& path, std::vector<std::byte>& bytes,
 
 int main(int argc, char** argv) {
   using namespace compqsim_bench;
+  // Independent probe command: handled before any --qasm-requiring argument
+  // validation, session initialization or backend linking, so the driver can
+  // freeze the effective compression configuration without starting MPI/HIP.
+  for (int i = 1; i < argc; ++i) {
+    if (std::string_view(argv[i]) == "--print-compression-config") {
+      const auto description =
+          compqsim::compression::describe_compression_environment();
+      if (!description.ok) {
+        std::fprintf(stderr, "circuit_bench: %s\n", description.error.c_str());
+        return 2;
+      }
+      std::puts(compression_config_json(description).c_str());
+      return 0;
+    }
+  }
   Args args;
   std::string parse_error;
   if (!parse_args(argc, argv, args, parse_error)) {
@@ -1703,7 +1757,15 @@ int main(int argc, char** argv) {
       const compqsim::memory::DeviceMeters m0 =
           compqsim::memory::MemoryManager::instance().device_meters(-1);
       const auto t0 = std::chrono::steady_clock::now();
-      compqsim::SimulationResult result = compqsim::simulate(circuit, options);
+      compqsim::SimulationResult result;
+      try {
+        result = compqsim::simulate(circuit, options);
+      } catch (const compqsim::UniformConfigError& error) {
+        // Coordinated startup/config failures (e.g. context memory demand
+        // above the configured budget) reach every rank identically and can
+        // use the uniform failure exit instead of terminating the process.
+        return fail_uniform("config_error", std::string("simulate: ") + error.what());
+      }
       const double local_wall = steady_ms_since(t0);
       const double wall = compqsim::communication::allreduce_max_f64(local_wall);
       const compqsim::memory::DeviceMeters m1 =

@@ -20,6 +20,34 @@ struct StartupCheck {
 // of their normalized state.
 StartupCheck validate_compression_environment();
 
+// One effective-compression-configuration table shared by the MPI startup
+// digest and the experiment identity. `in_digest` entries must agree across
+// ranks; `in_identity` entries are pinned in a benchmark run manifest and its
+// per-run records. The two sets intentionally differ: e.g. deterministic key
+// replay changes compression results (identity) but need not agree across
+// ranks, while a per-rank trace path is neither. Retired entries are listed
+// for diagnostics; their presence is a startup failure.
+struct CompressionEnvEntry {
+  std::string name;
+  std::string value;
+  bool retired = false;
+  bool in_digest = false;
+  bool in_identity = false;
+};
+
+struct CompressionEnvironmentDescription {
+  bool ok = true;
+  std::string error;
+  std::string retired_present;
+  std::uint64_t digest = 0;
+  std::uint64_t identity_digest = 0;
+  std::vector<CompressionEnvEntry> entries;
+};
+
+// Builds the table above from the current environment. When a retired switch
+// is set, ok=false and digests stay zero (same contract as the startup check).
+CompressionEnvironmentDescription describe_compression_environment();
+
 struct TemplateHintPhase {
   std::uint64_t mask = 0;
   double turn = 0.0;

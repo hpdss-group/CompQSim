@@ -56,57 +56,93 @@ bool boolean_value(const char* value) {
   return value && (std::strcmp(value, "0") == 0 || std::strcmp(value, "1") == 0);
 }
 
+// Entries that may legitimately differ per rank and therefore stay out of the
+// MPI startup digest: log/trace routing, plus diagnostics that never change
+// results. Deterministic key replay is rank-local yet changes compression
+// results, so it stays out of the digest but inside the experiment identity;
+// the per-rank trace path is excluded from both.
+bool digest_local_only(const char* name) {
+  const std::string_view key(name);
+  return key == "COMPQSIM_RUNTIME_TRACE" || key == "COMPQSIM_SHADOW_DEBIT" ||
+         key == "COMPQSIM_PROOF_REAL_RECEIPTS" ||
+         key == "COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY";
+}
+
+bool identity_excluded(const char* name) {
+  return std::string_view(name) == "COMPQSIM_RUNTIME_TRACE";
+}
+
 }  // namespace
 
-StartupCheck validate_compression_environment() {
-  StartupCheck result;
+CompressionEnvironmentDescription describe_compression_environment() {
+  CompressionEnvironmentDescription result;
+  const auto entry = [](const char* name, bool retired) {
+    CompressionEnvEntry out;
+    out.name = name;
+    if (const char* value = std::getenv(name)) out.value = value;
+    out.retired = retired;
+    out.in_digest = !retired && !digest_local_only(name);
+    out.in_identity = !retired && !identity_excluded(name);
+    return out;
+  };
+  for (const char* name : kRetired) result.entries.push_back(entry(name, true));
+  for (const char* name : kFlags) result.entries.push_back(entry(name, false));
+  for (const char* name : kStringFlags) result.entries.push_back(entry(name, false));
+
   for (const char* name : kRetired) {
     if (std::getenv(name)) {
       result.ok = false;
+      result.retired_present = name;
       result.error = std::string("retired compression switch is set: ") + name;
       return result;
     }
   }
-  for (const char* name : kFlags) {
-    const char* value = std::getenv(name);
-    if (value && !boolean_value(value)) {
+  for (const auto& item : result.entries) {
+    if (item.retired) continue;
+    const char* value = std::getenv(item.name.c_str());
+    bool is_flag = false;
+    for (const char* flag : kFlags)
+      if (item.name == flag) is_flag = true;
+    if (is_flag && value && !boolean_value(value)) {
       result.ok = false;
-      result.error = std::string(name) + " must be 0 or 1";
+      result.error = item.name + " must be 0 or 1";
       return result;
     }
-  }
-  for (const char* name : kStringFlags) {
-    const char* value = std::getenv(name);
     if (!value) continue;
-    if (std::strcmp(name, "COMPQSIM_TEMPLATE_SUBTYPE_ABLATION") == 0) {
+    if (item.name == "COMPQSIM_TEMPLATE_SUBTYPE_ABLATION") {
       const std::string_view mode(value);
       if (mode != "main" && mode != "lossy-zero-off" && mode != "constant-off" &&
           mode != "sparse-off" && mode != "phase-off" && mode != "template-use-off") {
         result.ok = false;
-        result.error = std::string(name) + " has an unknown value: " + value;
+        result.error = item.name + " has an unknown value: " + value;
         return result;
       }
     }
   }
+  // Startup digest canonical form: retired names with empty values first, then
+  // every in-digest entry in table order. Unchanged from the original
+  // validate_compression_environment() so cross-rank digests stay comparable.
   std::string canonical;
-  for (const char* name : kRetired) canonical += std::string(name) + "=\n";
-  // Diagnostics that only route logs or local trace files may legitimately
-  // differ per rank; functional and performance switches must agree.
-  const auto local_only = [](const char* name) {
-    const std::string_view key(name);
-    return key == "COMPQSIM_RUNTIME_TRACE" || key == "COMPQSIM_SHADOW_DEBIT" ||
-           key == "COMPQSIM_PROOF_REAL_RECEIPTS" ||
-           key == "COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY";
-  };
-  for (const char* name : kFlags) {
-    if (local_only(name)) continue;
-    canonical += std::string(name) + "=" + (std::getenv(name) ? std::getenv(name) : "") + "\n";
-  }
-  for (const char* name : kStringFlags) {
-    if (local_only(name)) continue;
-    canonical += std::string(name) + "=" + (std::getenv(name) ? std::getenv(name) : "") + "\n";
+  std::string identity_canonical;
+  for (const auto& item : result.entries) {
+    if (item.retired) canonical += item.name + "=\n";
+    else if (item.in_digest) canonical += item.name + "=" + item.value + "\n";
+    if (item.in_identity) identity_canonical += item.name + "=" + item.value + "\n";
   }
   result.digest = fnv_bytes(canonical);
+  result.identity_digest = fnv_bytes(identity_canonical);
+  return result;
+}
+
+StartupCheck validate_compression_environment() {
+  StartupCheck result;
+  const CompressionEnvironmentDescription description = describe_compression_environment();
+  if (!description.ok) {
+    result.ok = false;
+    result.error = description.error;
+    return result;
+  }
+  result.digest = description.digest;
   return result;
 }
 

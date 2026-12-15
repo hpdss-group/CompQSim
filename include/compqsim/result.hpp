@@ -27,6 +27,10 @@ struct CompressionTrialStats {
   bool accepted = false;
   bool feasible = false;  // Passed the stage certificate.
   bool exact = false;
+  // Exact because the certified envelope did not construct at this budget
+  // (proposal delta retained, tau zeroed), not because the controller's own
+  // allowance was zero.
+  bool exact_fallback = false;
   double tau = 0.0;
   double relative_l2 = 0.0;
   double angle = 0.0;
@@ -47,7 +51,10 @@ struct CompressionTrialStats {
   std::uint64_t raw_bytes = 0;
   std::uint64_t stored_bytes = 0;  // Serialized block headers and selected payloads.
   std::uint64_t native_compress_calls = 0;
-  std::uint64_t native_planes = 0;  // Native streams retained in this candidate.
+  std::uint64_t native_planes = 0;  // Native streams retained after alias replacement.
+  // Streams produced at encoding points in this stage, before alias
+  // replacement. This counter does not enumerate every encoder-internal retry.
+  std::uint64_t native_encode_streams = 0;
   // Diagnostic decomposition measured only when COMPQSIM_NORM_AUDIT=1.
   double gate_log_norm_ratio = 0.0;
   double codec_log_norm_ratio = 0.0;

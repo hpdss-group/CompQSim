@@ -48,6 +48,12 @@ bool is_lossy_codec(const std::string& codec) noexcept {
   return codec == kCodecNative;
 }
 
+std::uint32_t retained_native_streams(const BlockMeta& meta) noexcept {
+  if (meta.codec == kCodecNative) return native_chunk_count(meta.amplitude_count);
+  if (meta.codec == kCodecTemplate || is_real_projection_codec(meta.codec)) return 1;
+  return 0;
+}
+
 namespace {
 
 bool is_power_of_two(std::uint32_t value) {

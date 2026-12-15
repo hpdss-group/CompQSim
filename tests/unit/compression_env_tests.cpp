@@ -65,6 +65,59 @@ TEST_CASE("compression environment digest is stable and ignores per-rank trace p
   }
 }
 
+TEST_CASE("experiment identity and MPI digest are separate projections of one table",
+          "[env][config]") {
+  using namespace compqsim::compression;
+  const auto baseline = describe_compression_environment();
+  REQUIRE(baseline.ok);
+  // The description digest must equal the startup-check digest exactly.
+  CHECK(baseline.digest ==
+        validate_compression_environment().digest);
+  const auto find = [](const CompressionEnvironmentDescription& d, const char* name) {
+    for (const auto& entry : d.entries)
+      if (entry.name == name) return &entry;
+    return static_cast<const CompressionEnvEntry*>(nullptr);
+  };
+  {
+    // Deterministic key replay changes random keys and compression results
+    // but is rank-local: identity must change, digest must not.
+    ScopedEnv replay("COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY", "1");
+    const auto changed = describe_compression_environment();
+    REQUIRE(changed.ok);
+    CHECK(changed.digest == baseline.digest);
+    CHECK(changed.identity_digest != baseline.identity_digest);
+    const auto* entry = find(changed, "COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY");
+    REQUIRE(entry != nullptr);
+    CHECK_FALSE(entry->in_digest);
+    CHECK(entry->in_identity);
+  }
+  {
+    ScopedEnv ablation("COMPQSIM_TEMPLATE_SUBTYPE_ABLATION", "phase-off");
+    const auto changed = describe_compression_environment();
+    REQUIRE(changed.ok);
+    CHECK(changed.digest != baseline.digest);
+    CHECK(changed.identity_digest != baseline.identity_digest);
+  }
+  {
+    // The per-rank trace path is neither digest nor identity.
+    ScopedEnv trace("COMPQSIM_RUNTIME_TRACE", "/tmp/trace.rank3");
+    const auto changed = describe_compression_environment();
+    REQUIRE(changed.ok);
+    CHECK(changed.digest == baseline.digest);
+    CHECK(changed.identity_digest == baseline.identity_digest);
+    const auto* entry = find(changed, "COMPQSIM_RUNTIME_TRACE");
+    REQUIRE(entry != nullptr);
+    CHECK_FALSE(entry->in_digest);
+    CHECK_FALSE(entry->in_identity);
+  }
+  {
+    ScopedEnv retired("COMPQSIM_COMPARE_TRIANGLE", "1");
+    const auto changed = describe_compression_environment();
+    CHECK_FALSE(changed.ok);
+    CHECK(changed.retired_present == "COMPQSIM_COMPARE_TRIANGLE");
+  }
+}
+
 TEST_CASE("template hints geometry is checked against the plan", "[env][hints]") {
   const std::string path =
       std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/phase.hints";

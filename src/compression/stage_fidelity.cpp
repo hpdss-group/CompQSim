@@ -11,15 +11,17 @@
 #include <stdexcept>
 
 namespace compqsim::stage_fidelity {
+namespace {
 
 // For RSS angles in [0, pi/2], sin(sqrt(t))^2 is concave with f(0)=0.
 // Thus cos(hypot(used, alpha))^2 >= cos(used)^2 - sin(alpha)^2.
 // The sufficient stage debit is E <= W*Q - T*N. Its components add over
-// disjoint windows.
-AffineOffer make_affine_offer(const compression::ErrorController& controller,
-                              const compression::TrialProposal& proposal,
-                              const StructureOffer& offer,
-                              const compression::NumericBound& bound) {
+// disjoint windows. Nullopt means the certified envelope does not fit at
+// this budget; coefficient-domain violations still throw.
+std::optional<AffineOffer> make_affine_offer(const compression::ErrorController& controller,
+                                             const compression::TrialProposal& proposal,
+                                             const StructureOffer& offer,
+                                             const compression::NumericBound& bound) {
   namespace uw = compression::unified_window;
   const long double u=controller.used_angle(), lower=controller.used_log_norm_lower(),
       upper=controller.used_log_norm_upper(), delta=proposal.delta;
@@ -40,7 +42,7 @@ AffineOffer make_affine_offer(const compression::ErrorController& controller,
     // choose it near the actual stage offer and retain an identity envelope.
     const auto lambda=std::min(std::sqrt(static_cast<long double>(offer.direction)),
                                (w-t)/(2.L*u));
-    if (!(lambda>0.L)) throw std::logic_error("triangle affine stage has no angle allowance");
+    if (!(lambda>0.L)) return std::nullopt;
     const auto scale=uw::up(1.L+uw::up(u/lambda));
     w=uw::down(uw::down(w-uw::up(u*lambda))/scale);
     t=uw::up(t/scale);
@@ -48,8 +50,8 @@ AffineOffer make_affine_offer(const compression::ErrorController& controller,
   const auto direction=uw::down(w-t);
   if (!(direction>=0.L && w>direction && offer.norm_lo>0. &&
         offer.norm_lo<=1. && offer.norm_hi>=1. && offer.norm_hi<=upper_ratio))
-    throw std::logic_error("guarded affine stage has no certified identity/norm envelope");
-  return {direction,w,t};
+    return std::nullopt;
+  return AffineOffer{direction,w,t};
 }
 
 StructureOffer make_window_offer(double fidelity_error_budget,
@@ -84,6 +86,22 @@ StructureOffer make_window_offer(double fidelity_error_budget,
                compression::remaining_angle_share(control.strategy(),terminal,used,remaining)));
   const double sine = std::sin(.995*paced);
   return {sine*sine,std::exp(-negative),std::exp(positive)};
+}
+
+}  // namespace
+
+std::optional<StageOffers> make_stage_offers(double fidelity_error_budget,
+                                             const compression::ErrorController& controller,
+                                             const compression::TrialProposal& proposal,
+                                             std::size_t stages,
+                                             const compression::NumericBound& bound) {
+  if (proposal.exact) return StageOffers{{0., 1., 1.}, AffineOffer{}};
+  const StructureOffer window =
+      make_window_offer(fidelity_error_budget, controller, proposal, stages);
+  const std::optional<AffineOffer> affine =
+      make_affine_offer(controller, proposal, window, bound);
+  if (!affine) return std::nullopt;
+  return StageOffers{window, *affine};
 }
 
 namespace {

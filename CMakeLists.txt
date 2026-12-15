@@ -392,6 +392,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp
     tests/unit/source_retirement_tests.cpp
+    tests/unit/stage_fidelity_tests.cpp
     tests/unit/state_tests.cpp
     tests/unit/window_admission_tests.cpp
     tests/unit/window_scheduler_tests.cpp

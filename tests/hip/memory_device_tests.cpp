@@ -408,6 +408,17 @@ TEST_CASE("device budget admission is monotonic on the 20/30/40 MiB ladder",
   auto& mgr = mem::MemoryManager::instance();
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
   const compqsim::Circuit circuit = mixed_circuit(20);
+  // Below the minimum context demand the startup admission must reject
+  // uniformly (UniformConfigError), which circuit_bench turns into a single
+  // config_error record with exit code 2 instead of a process abort.
+  {
+    compqsim::Options options;
+    options.codec = "native";
+    options.block_qubits = 16;
+    options.group_qubits = 18;
+    options.device_memory_budget_mb = 1;
+    CHECK_THROWS_AS(compqsim::simulate(circuit, options), compqsim::UniformConfigError);
+  }
   const std::size_t budgets[] = {20, 30, 40};
   bool success[3] = {false, false, false};
   for (std::size_t i = 0; i < 3; ++i) {

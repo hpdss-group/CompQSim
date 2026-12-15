@@ -1,5 +1,6 @@
 // 设备绑定支撑 API 的 HIP 实现:可见设备数与稳定物理标识。
 #include "backend/execution_context.hpp"
+#include "core/errors.hpp"
 
 #include <cstdio>
 #include <stdexcept>
@@ -9,10 +10,6 @@
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 }  // namespace
 

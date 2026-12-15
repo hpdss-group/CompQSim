@@ -361,7 +361,10 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
     }
   }
   std::vector<int> recv_counts(static_cast<std::size_t>(R), 0);
-  MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, st_->comm);
+  if (MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT,
+                   st_->comm) != MPI_SUCCESS) {
+    op->fail_job("MPI_Alltoall failed during description negotiation");
+  }
   // 位移 = 各源/目标的起始位置(先写 [r] 再累计;写 [r+1] 会整体错位,
   // raw 块尺寸均一时重叠写入同值而侥幸掩盖,有损变长载荷即暴露)。
   std::vector<int> recv_displacements(static_cast<std::size_t>(R), 0);
@@ -377,9 +380,11 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
     send_displacements[static_cast<std::size_t>(r)] = total_out;
     total_out += send_counts[static_cast<std::size_t>(r)];
   }
-  MPI_Alltoallv(send_lengths.data(), send_counts.data(), send_displacements.data(),
-                MPI_INT, recv_lengths.data(), recv_counts.data(),
-                recv_displacements.data(), MPI_INT, st_->comm);
+  if (MPI_Alltoallv(send_lengths.data(), send_counts.data(), send_displacements.data(),
+                    MPI_INT, recv_lengths.data(), recv_counts.data(),
+                    recv_displacements.data(), MPI_INT, st_->comm) != MPI_SUCCESS) {
+    op->fail_job("MPI_Alltoallv failed during description negotiation");
+  }
 
   if constexpr (kContractChecks) {
     // 契约构建:声明长度超界遍历与接收预算检查(本地判定,延迟到就绪
@@ -440,17 +445,21 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       op->report_ledger();  // All potentially allocating bookkeeping precedes MPI posts.
       for (std::size_t i = 0; i < n_in; ++i) {
         Op::Incoming& in = op->incoming[i];
-        MPI_Irecv(in.buffer.data(), static_cast<int>(in.length), MPI_BYTE, in.src,
-                  kWireTag, st_->comm, &op->requests[i]);
+        if (MPI_Irecv(in.buffer.data(), static_cast<int>(in.length), MPI_BYTE, in.src,
+                      kWireTag, st_->comm, &op->requests[i]) != MPI_SUCCESS) {
+          throw_exchange("MPI_Irecv failed while posting exchange requests");
+        }
       }
       for (std::size_t i = 0; i < n_out; ++i) {
         auto& [dst, packet] = op->outbound_packets[i];
         if (packet.size() > 0x7FFFFFFFull) {
           throw_exchange("outgoing packet exceeds MPI count limit");
         }
-        MPI_Isend(const_cast<std::byte*>(packet.data()),
-                  static_cast<int>(packet.size()), MPI_BYTE, dst, kWireTag, st_->comm,
-                  &op->requests[n_in + i]);
+        if (MPI_Isend(const_cast<std::byte*>(packet.data()),
+                      static_cast<int>(packet.size()), MPI_BYTE, dst, kWireTag, st_->comm,
+                      &op->requests[n_in + i]) != MPI_SUCCESS) {
+          throw_exchange("MPI_Isend failed while posting exchange requests");
+        }
       }
       op->posted_ = true;
     } catch (const std::exception& e) {

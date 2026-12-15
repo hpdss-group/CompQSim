@@ -44,18 +44,11 @@
 #include "compression/compression_env.hpp"
 #include "compression/native_matrix.hpp"
 #include "memory/memory_manager.hpp"
-#include "backend/execution_context.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_driver.hpp"
 
-#include <cstdlib>
-
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 // 打包归约:同类型同操作的字段一次 Allreduce。字段布局
 // 只在本函数定义(写入与读回成对相邻);RunStats 增删字段时只改这里。
@@ -99,6 +92,32 @@ constexpr double RunStats::* kMaxTimings[] = {
     &RunStats::execute_wall_ms,
     &RunStats::host_submit_ms,
     &RunStats::device_ms,
+};
+
+// Lossy-codec always-collected counters (summed) and codec timings (max).
+// Field order in the packed spans is defined by these tables only.
+constexpr std::uint64_t RunStats::* kLossySummedStats[] = {
+    &RunStats::native_compress_calls,
+    &RunStats::native_planes,
+    &RunStats::abs_rejections,
+    &RunStats::attempted_groups,
+    &RunStats::native_batched_encode_streams,
+    &RunStats::native_batched_reload_streams,
+    &RunStats::native_batched_scan_blocks,
+    &RunStats::native_batched_quality_blocks,
+    &RunStats::aliases_committed,
+    &RunStats::aliases_cross_rank_committed,
+};
+constexpr std::uint64_t GatePlanHits::* kGatePlanHitFields[] = {
+    &GatePlanHits::phase,   &GatePlanHits::permutation, &GatePlanHits::counted,
+    &GatePlanHits::axial,   &GatePlanHits::plain,       &GatePlanHits::mapped,
+    &GatePlanHits::duo,     &GatePlanHits::perm_mix,    &GatePlanHits::single,
+};
+constexpr double RunStats::* kLossyMaxTimings[] = {
+    &RunStats::codec_compress_ms,
+    &RunStats::codec_validation_ms,
+    &RunStats::codec_decode_ms,
+    &RunStats::codec_prepare_ms,
 };
 
 [[maybe_unused]] void reduce_global_stats(RunStats& stats) {
@@ -154,9 +173,10 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   try {
     options.validate();
     validate_circuit(circuit);
-    const compression::StartupCheck env = compression::validate_compression_environment();
+    const compression::CompressionEnvironmentDescription env =
+        compression::describe_compression_environment();
     if (!env.ok) throw UniformConfigError(env.error);
-    runtime_switches = compression::snapshot_runtime_switches();
+    runtime_switches = compression::runtime_switches(env);
     execution_plan = plan(circuit, options, R);
     const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
         options, circuit.num_qubits, execution_plan.config.block_qubits,
@@ -306,7 +326,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     std::string context_error;
     try {
       context = create_execution_context(effective, execution_plan, parsed_hints.recipes,
-                                     &runtime_switches);
+                                     runtime_switches);
     } catch (const std::exception& e) {
       context_error = e.what();
     }
@@ -344,9 +364,9 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     }
     std::complex<double> common_phase{1., 0.};
     StageDistribution final_distribution = execute_distributed(
-        execution_plan, state, effective, *context, exchange, scheduler,
+        execution_plan, state, effective, *context, exchange, scheduler, runtime_switches,
         orbit_masks.empty() ? nullptr : &orbit_masks, &common_phase, stage_capture,
-        stage_capture_user, &runtime_switches);
+        stage_capture_user);
 
     // 统计:仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
     // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间
@@ -355,37 +375,25 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     RunStats merged = context->stats();
     merged.performance_collected = kProfiling;
     if (compression::is_lossy_codec(effective.codec)) {
-      std::uint64_t counts[] = {merged.native_compress_calls, merged.native_planes,
-          merged.abs_rejections, merged.attempted_groups, merged.native_batched_encode_streams,
-          merged.native_batched_reload_streams, merged.native_batched_scan_blocks,
-          merged.native_batched_quality_blocks, merged.aliases_committed,
-          merged.aliases_cross_rank_committed,
-          merged.gate_plan_hits.phase, merged.gate_plan_hits.permutation,
-          merged.gate_plan_hits.counted, merged.gate_plan_hits.axial,
-          merged.gate_plan_hits.plain, merged.gate_plan_hits.mapped,
-          merged.gate_plan_hits.duo, merged.gate_plan_hits.perm_mix,
-          merged.gate_plan_hits.single};
-      communication::allreduce_sum_u64_span(counts, sizeof(counts) / sizeof(counts[0]));
-      merged.native_compress_calls = counts[0]; merged.native_planes = counts[1];
-      merged.abs_rejections = counts[2]; merged.attempted_groups = counts[3];
-      merged.native_batched_encode_streams = counts[4]; merged.native_batched_reload_streams = counts[5];
-      merged.native_batched_scan_blocks = counts[6]; merged.native_batched_quality_blocks = counts[7];
-      merged.aliases_committed = counts[8];
-      merged.aliases_cross_rank_committed = counts[9];
-      merged.gate_plan_hits.phase = counts[10]; merged.gate_plan_hits.permutation = counts[11];
-      merged.gate_plan_hits.counted = counts[12]; merged.gate_plan_hits.axial = counts[13];
-      merged.gate_plan_hits.plain = counts[14]; merged.gate_plan_hits.mapped = counts[15];
-      merged.gate_plan_hits.duo = counts[16]; merged.gate_plan_hits.perm_mix = counts[17];
-      merged.gate_plan_hits.single = counts[18];
-      double times[] = {merged.codec_compress_ms, merged.codec_validation_ms,
-                        merged.codec_decode_ms, merged.codec_prepare_ms,
-                        double(merged.native_batch_capacity_blocks),
-                        double(merged.native_max_submitted_batch_blocks)};
-      communication::allreduce_max_f64_span(times, sizeof(times) / sizeof(times[0]));
-      merged.codec_compress_ms = times[0]; merged.codec_validation_ms = times[1];
-      merged.codec_decode_ms = times[2]; merged.codec_prepare_ms = times[3];
-      merged.native_batch_capacity_blocks = std::uint64_t(times[4]);
-      merged.native_max_submitted_batch_blocks = std::uint64_t(times[5]);
+      constexpr std::size_t kDirect = sizeof(kLossySummedStats) / sizeof(kLossySummedStats[0]);
+      constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
+      std::uint64_t counts[kDirect + kHits];
+      for (std::size_t i = 0; i < kDirect; ++i) counts[i] = merged.*(kLossySummedStats[i]);
+      for (std::size_t i = 0; i < kHits; ++i)
+        counts[kDirect + i] = merged.gate_plan_hits.*(kGatePlanHitFields[i]);
+      communication::allreduce_sum_u64_span(counts, kDirect + kHits);
+      for (std::size_t i = 0; i < kDirect; ++i) merged.*(kLossySummedStats[i]) = counts[i];
+      for (std::size_t i = 0; i < kHits; ++i)
+        merged.gate_plan_hits.*(kGatePlanHitFields[i]) = counts[kDirect + i];
+      constexpr std::size_t kTimes = sizeof(kLossyMaxTimings) / sizeof(kLossyMaxTimings[0]);
+      double times[kTimes + 2];
+      for (std::size_t i = 0; i < kTimes; ++i) times[i] = merged.*(kLossyMaxTimings[i]);
+      times[kTimes] = double(merged.native_batch_capacity_blocks);
+      times[kTimes + 1] = double(merged.native_max_submitted_batch_blocks);
+      communication::allreduce_max_f64_span(times, kTimes + 2);
+      for (std::size_t i = 0; i < kTimes; ++i) merged.*(kLossyMaxTimings[i]) = times[i];
+      merged.native_batch_capacity_blocks = std::uint64_t(times[kTimes]);
+      merged.native_max_submitted_batch_blocks = std::uint64_t(times[kTimes + 1]);
     } else {
       // Raw executes every planned group exactly once. Gate-plan dispatch
       // counters are collected in every build and summed here like the
@@ -394,17 +402,13 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       merged.attempted_groups = 0;
       for (const auto& stage : execution_plan.stages)
         merged.attempted_groups += BlockGroupIterator(execution_plan.layout, stage.inner).group_count();
-      std::uint64_t hits[] = {merged.gate_plan_hits.phase, merged.gate_plan_hits.permutation,
-          merged.gate_plan_hits.counted, merged.gate_plan_hits.axial,
-          merged.gate_plan_hits.plain, merged.gate_plan_hits.mapped,
-          merged.gate_plan_hits.duo, merged.gate_plan_hits.perm_mix,
-          merged.gate_plan_hits.single};
-      communication::allreduce_sum_u64_span(hits, sizeof(hits) / sizeof(hits[0]));
-      merged.gate_plan_hits.phase = hits[0]; merged.gate_plan_hits.permutation = hits[1];
-      merged.gate_plan_hits.counted = hits[2]; merged.gate_plan_hits.axial = hits[3];
-      merged.gate_plan_hits.plain = hits[4]; merged.gate_plan_hits.mapped = hits[5];
-      merged.gate_plan_hits.duo = hits[6]; merged.gate_plan_hits.perm_mix = hits[7];
-      merged.gate_plan_hits.single = hits[8];
+      constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
+      std::uint64_t hits[kHits];
+      for (std::size_t i = 0; i < kHits; ++i)
+        hits[i] = merged.gate_plan_hits.*(kGatePlanHitFields[i]);
+      communication::allreduce_sum_u64_span(hits, kHits);
+      for (std::size_t i = 0; i < kHits; ++i)
+        merged.gate_plan_hits.*(kGatePlanHitFields[i]) = hits[i];
     }
     if constexpr (kProfiling) {
       reduce_global_stats(merged);

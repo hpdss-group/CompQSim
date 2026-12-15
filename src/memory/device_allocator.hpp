@@ -33,7 +33,6 @@ class DeviceAllocator {
   virtual std::uint64_t total_bytes() const = 0;
   // 安全点同步拷贝(②:窗口边界后使用;④随异步化演进)。
   virtual void copy_d2h(const void* device, void* host, std::uint64_t bytes) = 0;
-  virtual void copy_d2d(void* dst, const void* src, std::uint64_t bytes) = 0;
   virtual void copy_h2d(const void* host, void* device, std::uint64_t bytes) = 0;
 };
 

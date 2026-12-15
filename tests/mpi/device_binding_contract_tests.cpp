@@ -30,7 +30,7 @@ std::string device_physical_id(int device_id) {
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options&, const ExecutionPlan&,
     const std::vector<compression::TemplateHintRecipe>&,
-    const compression::RuntimeSwitches*) {
+    const compression::RuntimeSwitches&) {
   ++context_requests;
   throw std::runtime_error(kContextReached);
 }

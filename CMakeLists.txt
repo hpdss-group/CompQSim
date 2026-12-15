@@ -522,6 +522,14 @@ if(COMPQSIM_WITH_TESTS)
       tests/mpi/exchange_abort_driver.cpp)
     # 查询 Host 预算拒绝:独立的失败路径驱动 + 反相验收脚本(必须 Abort,
     # 不能成功返回)。缓存分配前拒绝,不引入新的跨 rank 协调通信。
+    compqsim_add_dist_driver(compqsim_mpi_rc_driver
+      tests/mpi/mpi_rc_abort_driver.cpp)
+    add_test(NAME mpi_rc_abort
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/mpi_rc_test.sh
+              $<TARGET_FILE:compqsim_mpi_rc_driver>)
+    set_tests_properties(mpi_rc_abort PROPERTIES
+      LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
+      ENVIRONMENT "${_compqsim_mpi_test_env20}")
     compqsim_add_dist_driver(compqsim_query_budget_driver
       tests/mpi/query_budget_driver.cpp)
     add_test(NAME mpi_query_budget_abort

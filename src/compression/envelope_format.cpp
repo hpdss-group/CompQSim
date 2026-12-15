@@ -5,7 +5,16 @@
 namespace compqsim::compression {
 namespace {
 
-constexpr std::uint8_t kCodecRawCode = 0;
+// codec 注册表唯一定义:字符串 ↔ 线格式码一处双向。Tags 4、5、14 曾用于
+// 已退役格式,不得复用。
+struct CodecEntry {
+  const char* name;
+  std::uint8_t code;
+};
+constexpr CodecEntry kCodecRegistry[] = {
+    {kCodecRaw, 0},       {kCodecNative, 3},     {kCodecZero, 6},
+    {kCodecTemplate, 10}, {kCodecReal, 11},      {kCodecOrbitAlias, 12},
+};
 
 [[noreturn]] void throw_registry(const std::string& what) {
   throw std::runtime_error("compqsim: wire: " + what);
@@ -14,28 +23,17 @@ constexpr std::uint8_t kCodecRawCode = 0;
 }  // namespace
 
 std::uint8_t codec_to_code(const std::string& codec) {
-  if (codec == kCodecRaw) return kCodecRawCode;
-  if (codec == kCodecNative) return 3;
-  if (codec == kCodecZero) return 6;
-  if (codec == kCodecTemplate) return 10;
-  if (codec == kCodecOrbitAlias) return 12;
-  if (codec == kCodecReal) return 11;
+  for (const CodecEntry& entry : kCodecRegistry) {
+    if (codec == entry.name) return entry.code;
+  }
   throw_registry("unknown codec \"" + codec + "\" has no registry code");
 }
 
 std::string codec_from_code(std::uint8_t code) {
-  switch (code) {
-    case kCodecRawCode:
-      return kCodecRaw;
-    case 3: return kCodecNative;
-    // Tags 4, 5, and 14 were used by retired formats.
-    case 6: return kCodecZero;
-    case 10: return kCodecTemplate;
-    case 12: return kCodecOrbitAlias;
-    case 11: return kCodecReal;
-    default:
-      throw_registry("unknown codec code " + std::to_string(static_cast<int>(code)));
+  for (const CodecEntry& entry : kCodecRegistry) {
+    if (code == entry.code) return entry.name;
   }
+  throw_registry("unknown codec code " + std::to_string(static_cast<int>(code)));
 }
 
 std::size_t envelope_header_size(const BlockMeta& meta) {

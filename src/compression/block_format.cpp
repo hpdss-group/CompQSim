@@ -1,4 +1,5 @@
 #include "compression/block_format.hpp"
+#include "core/errors.hpp"
 #include "compression/native_packet.hpp"
 #include "compression/native_template_wire.hpp"
 #include "compression/native_real_wire.hpp"
@@ -15,10 +16,6 @@
 namespace compqsim {
 namespace compression {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 
 }  // namespace
@@ -44,13 +41,13 @@ CompressedBlock& CompressedBlock::operator=(CompressedBlock&& other) noexcept {
 CompressedBlock::~CompressedBlock() { reset(); }
 
 bool is_lossy_codec(const std::string& codec) noexcept {
-  if (codec == kCodecTemplate || is_real_projection_codec(codec)) return true;
+  if (is_structure_codec(codec)) return true;
   return codec == kCodecNative;
 }
 
 std::uint32_t retained_native_streams(const BlockMeta& meta) noexcept {
   if (meta.codec == kCodecNative) return native_chunk_count(meta.amplitude_count);
-  if (meta.codec == kCodecTemplate || is_real_projection_codec(meta.codec)) return 1;
+  if (is_structure_codec(meta.codec)) return 1;
   return 0;
 }
 

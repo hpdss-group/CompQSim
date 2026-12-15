@@ -40,6 +40,11 @@
 namespace compqsim {
 namespace memory {
 
+// 已发布块的元数据开销估价(块对象 + 键 + std::map 节点开销上界):
+// 准入与核算的四处口径必须同式,集中定义于此。
+inline constexpr std::uint64_t kBlockMetaOverheadBytes =
+    sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*);
+
 // 四口径核算。
 struct Accounting {
   std::uint64_t payload_bytes = 0;             // 有效载荷(已发布记录)

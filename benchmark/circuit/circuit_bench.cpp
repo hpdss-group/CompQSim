@@ -27,6 +27,9 @@ int main(int argc, char** argv) {
     return 2;
   }
   force_backend_link();
+  // env 配置在进程启动点一次捕获;全部记录嵌入同一份,不再记录时重读。
+  const std::string compression_config =
+      compression_config_json(compqsim::compression::describe_compression_environment());
 
   // ---- 会话初始化(单独计时,不计入 simulate)----
   int& argc_ref = argc;
@@ -55,6 +58,7 @@ int main(int argc, char** argv) {
       RecordCtx ctx{args, session, meta,       qasm_sha, qasm_bytes, nullptr, nullptr,
                     session_init_ms, 0.0,       0.0,      nullptr,   nullptr,  nullptr,
                     0,               0};
+      ctx.compression_config = compression_config;
       const std::string json = build_record(ctx, status, detail);
       std::puts(json.c_str());
       std::fflush(stdout);
@@ -379,6 +383,7 @@ int main(int argc, char** argv) {
                     effective_g,
                     reference_sha,
                     reference_parse_ms};
+      ctx.compression_config = compression_config;
       const std::string json = build_record(ctx, status, verify_result.fail_reason);
       std::puts(json.c_str());
       std::fflush(stdout);

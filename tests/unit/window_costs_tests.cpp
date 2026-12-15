@@ -16,6 +16,8 @@
 #include "memory/memory_manager.hpp"
 #include "runtime/distribution.hpp"
 #include "runtime/window_costs.hpp"
+#include "runtime/window_driver.hpp"
+#include "state/orbit_alias_table.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
 
@@ -173,6 +175,82 @@ TEST_CASE("stage owner fetch check accounts quality reservations already made",
   CHECK_FALSE(stage_owner_fetch_admissible(room_after_quality + 1, options));
   manager.note_external_host_usage("window-costs-test:stage-owner", 0);
   CHECK(stage_owner_fetch_admissible(room_after_quality + quality, options));
+}
+
+TEST_CASE("local admission is the pure prefix computation behind admit_window",
+          "[window-costs][admission]") {
+  const StateLayout layout(6, 2);
+  const StageDistribution dist = StageDistribution::initial(layout, 2);
+  const BlockGroupIterator it(layout, {2});
+  const WindowScheduler scheduler(2);
+  const WindowSchedule candidate = scheduler.schedule(0, 2);
+  CompressedState source = make_state(layout, 0, 2, 5, {0, 1, 2, 3});
+  Options options;
+  const std::uint64_t bpg = it.blocks_per_group();
+
+  const auto admitted = local_admission(it, candidate, dist, source, nullptr, options, bpg,
+                                        100, std::uint64_t{1} << 30, 0, 0, false, 0, 0,
+                                        nullptr, true);
+  CHECK(admitted.width == candidate.group_count());
+  CHECK(admitted.prefetch_ok);
+
+  const auto starved = local_admission(it, candidate, dist, source, nullptr, options, bpg,
+                                       100, 1, 0, 0, false, 0, 0, nullptr, true);
+  CHECK(starved.width == 0);
+
+  const auto coexist = local_admission(it, candidate, dist, source, nullptr, options, bpg,
+                                       100, std::uint64_t{1} << 30, 0,
+                                       (std::uint64_t{1} << 30) + 1, false, 0, 0, nullptr,
+                                       true);
+  CHECK_FALSE(coexist.prefetch_ok);
+}
+
+TEST_CASE("stage owner pricing classifies local refs and charges remote fetches",
+          "[window-costs][alias]") {
+  const StateLayout layout(6, 2);
+  const StageDistribution current = StageDistribution::initial(layout, 2);
+  const WindowScheduler scheduler(2);
+  const StageDistribution next(layout, {2}, 2, scheduler.policy());
+  CompressedState source = make_state(layout, 0, 2, 5, all_ids(layout));
+
+  // 找一条远程记录(alias 的现任 executor=0,owner 现持有者=1)与一条本地记录。
+  std::vector<orbit_alias_table::Record> records;
+  for (BlockId alias = 0; alias < layout.num_blocks() && records.size() < 2; ++alias) {
+    for (BlockId owner = 0; owner < layout.num_blocks(); ++owner) {
+      const int executor = next.holder(alias);
+      const int holder = current.holder(owner);
+      const bool remote = records.empty() && executor == 0 && holder == 1;
+      const bool local = records.size() == 1 && executor == 0 && holder == 0;
+      if (remote || local) {
+        orbit_alias_table::Record record;
+        record.alias = alias;
+        record.owner = owner;
+        records.push_back(record);
+        break;
+      }
+    }
+  }
+  REQUIRE(records.size() == 2);
+
+  Options options;
+  options.host_memory_budget_mb = 1;
+  const auto pricing = price_stage_owners(records, current, next, source, options, layout, 2, 0);
+  REQUIRE(pricing.local_refs.size() == 1);
+  CHECK(pricing.local_refs[0] ==
+        std::make_pair(records[1].alias, records[1].owner));
+  REQUIRE(pricing.requests.size() == 1);
+  CHECK(pricing.requests[0] == std::make_pair(records[0].owner, 0));
+  const std::uint64_t cap = std::max(
+      compression::max_encoded_bytes(options.codec, 2), layout.block_bytes());
+  CHECK(pricing.increment ==
+        cross_card_transfer_charge(cap, communication::kAliasEnvelopeBytes, true, false));
+  CHECK(pricing.error.empty());
+
+  // 无 Host 预算时不计价(增量恒 0),分类不变。
+  const auto unpriced = price_stage_owners(records, current, next, source, Options{}, layout,
+                                          2, 0);
+  CHECK(unpriced.increment == 0);
+  CHECK(unpriced.requests.size() == 1);
 }
 
 #endif  // COMPQSIM_TESTS_HAS_MPI

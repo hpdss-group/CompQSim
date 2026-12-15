@@ -14,7 +14,7 @@ namespace compqsim::pauli_orbit {
 class GroupSchedule {
  public:
   GroupSchedule(const BlockGroupIterator& groups, std::uint64_t amplitude_flip)
-      : group_count_(groups.group_count()), slot_count_(groups.blocks_per_group()) {
+      : group_count_(groups.group_count()) {
     const auto& layout = groups.layout();
     if (amplitude_flip >= (std::uint64_t{1} << layout.num_qubits)) {
       throw std::invalid_argument("compqsim: orbit flip is outside the stage layout");
@@ -49,7 +49,6 @@ class GroupSchedule {
 
  private:
   std::uint64_t group_count_ = 0;
-  std::uint64_t slot_count_ = 0;
   std::uint64_t group_xor_ = 0;
   std::uint64_t slot_xor_ = 0;
   std::uint64_t local_xor_ = 0;

@@ -119,8 +119,7 @@ std::uint64_t MemoryManager::metadata_bytes() const {
   // Include every live source/candidate/result set and ordered-map node links.
   std::uint64_t total = sets_.size() * (sizeof(Set) + sizeof(std::uint64_t) + 4 * sizeof(void*));
   for (const auto& entry : sets_) {
-    total += entry.second.blocks.size() *
-             (sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*));
+    total += entry.second.blocks.size() * kBlockMetaOverheadBytes;
   }
   return total;
 }

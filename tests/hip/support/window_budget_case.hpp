@@ -33,7 +33,7 @@ inline Circuit window_budget_circuit() {
 // 不限窗(a)与预算启用(b)两次运行的已发布载荷必须逐字节一致
 //(Run 为 BlockedRun/DistRun,均暴露 .state)。
 template <typename Run>
-void require_budget_equivalence(const Run& a, const Run& b) {
+void require_budget_equivalence(Run& a, Run& b) {
   REQUIRE(a.state.layout().num_blocks() == 16);
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
     const auto& ma = a.state.read_held(id).meta;

@@ -69,11 +69,6 @@ class HipDeviceAllocator final : public DeviceAllocator {
     hip_check(hipMemcpy(host, device, bytes, hipMemcpyDeviceToHost), "hipMemcpy(D2H)");
   }
 
-  void copy_d2d(void* dst, const void* src, std::uint64_t bytes) override {
-    hip_check(hipSetDevice(device_id_), "hipSetDevice(d2d)");
-    hip_check(hipMemcpy(dst, src, bytes, hipMemcpyDeviceToDevice), "hipMemcpy(D2D)");
-  }
-
   void copy_h2d(const void* host, void* device, std::uint64_t bytes) override {
     hip_check(hipSetDevice(device_id_), "hipSetDevice(h2d)");
     hip_check(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice), "hipMemcpy(H2D)");

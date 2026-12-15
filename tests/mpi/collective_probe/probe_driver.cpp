@@ -65,10 +65,7 @@ using C = std::complex<double>;
 namespace {
 
 constexpr int kKindAllreduce = 0;
-constexpr int kKindAlltoall = 1;
 constexpr int kKindAlltoallv = 2;
-constexpr int kKindAllgather = 3;
-constexpr int kKindBcast = 4;
 const char* const kKindNames[5] = {"allreduce", "alltoall", "alltoallv", "allgather",
                                    "bcast"};
 

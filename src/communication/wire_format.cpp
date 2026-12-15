@@ -239,16 +239,19 @@ std::vector<std::vector<std::byte>> pack_blocks(
     const std::vector<const compression::CompressedBlock*>& blocks, const PackingConfig& cfg) {
   std::vector<std::vector<std::byte>> packets;
   std::vector<const compression::CompressedBlock*> batch;
+  // 当前批字节数(含消息头)运行累计:避免每块重扫整批(K 放大时退化)。
+  std::uint64_t batch_bytes = kMessageHeaderSize;
   const auto flush = [&]() {
     if (!batch.empty()) {
       packets.push_back(encode_message(MessageType::kBlockBatch, batch));
       batch.clear();
+      batch_bytes = kMessageHeaderSize;
     }
   };
   for (const compression::CompressedBlock* block : blocks) {
-    const std::uint64_t incremental =
-        compression::envelope_header_size(block->meta) + block->meta.payload_len + kMessageHeaderSize;
-    if (incremental > cfg.max_message_bytes) {
+    const std::uint64_t block_bytes =
+        compression::envelope_header_size(block->meta) + block->meta.payload_len;
+    if (block_bytes + kMessageHeaderSize > cfg.max_message_bytes) {
       // 单块超阈值:独立成包,允许超 B(kBlockSingle)。
       flush();
       packets.push_back(encode_message(
@@ -256,21 +259,13 @@ std::vector<std::vector<std::byte>> pack_blocks(
           std::vector<const compression::CompressedBlock*>{block}));
       continue;
     }
-    const std::uint64_t current = batch.empty() ? 0 : [&] {
-      // 当前批已含消息头与全部信封;精确累计避免重复计算头开销。
-      std::uint64_t bytes = kMessageHeaderSize;
-      for (const compression::CompressedBlock* b : batch) {
-        bytes += envelope_header_size(b->meta) + b->meta.payload_len;
-      }
-      return bytes;
-    }();
     if (!batch.empty() &&
         (batch.size() >= cfg.max_blocks_per_message ||
-         current + compression::envelope_header_size(block->meta) + block->meta.payload_len >
-             cfg.max_message_bytes)) {
+         batch_bytes + block_bytes > cfg.max_message_bytes)) {
       flush();
     }
     batch.push_back(block);
+    batch_bytes += block_bytes;
   }
   flush();
   return packets;

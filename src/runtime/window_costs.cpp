@@ -73,8 +73,7 @@ std::vector<std::uint64_t> transient_footprints(
     const StageDistribution& source, const CompressedState& state,
     const CompressedState* destination, std::uint64_t bpg, std::uint64_t capacity_bound,
     int me, const CrossCardAliasPlan* cross_card, bool owners_published) {
-  const std::uint64_t envelope = communication::kMessageHeaderSize +
-                                 compression::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
+  const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
   std::vector<std::uint64_t> footprints;
   footprints.reserve(static_cast<std::size_t>(window.group_count()));
   const std::uint64_t shard_size =
@@ -141,8 +140,7 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     std::uint64_t pending_payload, std::uint64_t pending_meta,
     const CrossCardAliasPlan* cross_card, bool owners_published) {
   const auto rounded_capacity = memory::MemoryManager::round_capacity(capacity_bound);
-  const std::uint64_t envelope = communication::kMessageHeaderSize +
-      compression::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
+  const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
   std::vector<PersistentPrefixCost> prefixes;
   prefixes.reserve(static_cast<std::size_t>(window.group_count()));
   std::int64_t running = 0;
@@ -162,7 +160,7 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
         const auto held_capacity = replaces_block ? state.read_held(id).payload.capacity : 0;
         delta += static_cast<std::int64_t>(rounded_capacity) - static_cast<std::int64_t>(held_capacity);
         if (!replaces_block)
-          host_only += sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*);
+          host_only += memory::kBlockMetaOverheadBytes;
         if (!held_here) {
           // The incoming frame and decoded payload coexist until complete().
           host_only += capacity_bound + envelope + rounded_capacity +

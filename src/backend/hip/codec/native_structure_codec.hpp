@@ -24,7 +24,8 @@ class NativeStructureCodec {
   };
 
   NativeStructureCodec(std::size_t capacity, hipStream_t stream,
-                       std::vector<compression::TemplateHintRecipe> template_hints = {});
+                       std::vector<compression::TemplateHintRecipe> template_hints,
+                       bool dither_key_replay);
   ~NativeStructureCodec();
   NativeStructureCodec(const NativeStructureCodec&) = delete;
   NativeStructureCodec& operator=(const NativeStructureCodec&) = delete;

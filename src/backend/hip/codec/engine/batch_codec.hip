@@ -407,7 +407,6 @@ BatchCodecF32::BatchCodecF32(std::size_t values, std::size_t max_packets, hipStr
 BatchCodecF32::~BatchCodecF32() = default;
 
 BatchMemoryRequirements BatchCodecF32::memory_requirements() const noexcept { return impl_->memory; }
-hipStream_t BatchCodecF32::stream() const noexcept { return impl_->stream; }
 
 void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
                                       float bound) {

@@ -592,16 +592,17 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       bool active = false;                 // 下一窗口已准入且交换已提交
       WindowSchedule window;               // 下一窗口(已缩)
       WindowFlow flow;                     // 其输入流(计数/撤销信息)
-      communication::ExchangeOperation op; // 在途交换(可能为空对象)
+      std::optional<communication::ExchangeOperation> op; // 在途交换(空 = 无)
       std::optional<WindowInputs> ready_inputs;
       std::optional<GroupOperation> ready_group;
 
       bool adopt_inflight(WindowSchedule& out_window, WindowFlow& out_flow,
-                          communication::ExchangeOperation& out_op) {
+                          std::optional<communication::ExchangeOperation>& out_op) {
         if (!active) return false;
         out_window = window;
         out_flow = std::move(flow);
-        out_op = std::move(op);
+        out_op.emplace(std::move(*op));
+        op.reset();
         active = false;
         return true;
       }
@@ -665,20 +666,20 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       // ---- 准入 + 输入交换(预取命中或现在提交)----
       WindowSchedule window;
       WindowFlow flow;
-      communication::ExchangeOperation input_op;
+      std::optional<communication::ExchangeOperation> input_op;
       if (prefetch.adopt_inflight(window, flow, input_op)) {
         // 上一轮已准入并提交的下一窗口:沿原完成点收尾。
       } else {
         window = admit_or_throw(cursor);
         flow = plan_input_flow(it, window, current, state, bpg, me);
-        input_op = exchange.begin(std::move(flow.outbound));
+        input_op.emplace(exchange.begin(std::move(flow.outbound)));
       }
       WindowInputs inputs;
       std::optional<GroupOperation> prepared;
       if (prefetch.take_ready(inputs, prepared)) {
         // 已物化输入(ready_group 可空,如全零组)直接取走。
       } else {
-        inputs = collect_inputs(input_op.complete(), window, flow);
+        inputs = collect_inputs(input_op->complete(), window, flow);
       }
 
       const auto local_group = local_window_group(window, me, R);
@@ -711,8 +712,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
           const auto pending_blocks = local_group ? bpg : 0;
           pending_payload = pending_blocks *
               memory::MemoryManager::round_capacity(capacity_bound);
-          pending_meta = pending_blocks *
-              (sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*));
+          pending_meta = pending_blocks * memory::kBlockMetaOverheadBytes;
         }
         const AdmitResult next_res =
             admit_window(it, next_group, scheduler, current, state, options, bpg,
@@ -740,7 +740,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
           prefetch.window = next_res.window;
           prefetch.flow =
               plan_input_flow(it, prefetch.window, current, state, bpg, me);
-          prefetch.op = exchange.begin(std::move(prefetch.flow.outbound));
+          prefetch.op.emplace(exchange.begin(std::move(prefetch.flow.outbound)));
           prefetch.active = true;
         }
         // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
@@ -754,11 +754,11 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         if (!group) return nullptr;
         const auto g = *group;
 
-        if (!prefetch.op.poll()) return nullptr;
+        if (!prefetch.op->poll()) return nullptr;
 
         // Use the shared decoder before the current group starts native
         // compression. Publication stays in the original window order.
-        prefetch.ready_inputs.emplace(collect_inputs(prefetch.op.complete(), next, prefetch.flow));
+        prefetch.ready_inputs.emplace(collect_inputs(prefetch.op->complete(), next, prefetch.flow));
         auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state);
         if (all_zero_inputs(blocks)) return nullptr;
         prefetch.ready_group.emplace(prep, it, g, options, context, capacity_bound,
@@ -768,7 +768,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       };
       auto poll_next = [&] {
         if (prefetch.active && !prefetch.ready_inputs) {
-          prefetch.op.poll();
+          prefetch.op->poll();
           if constexpr (kProfiling) stats.async_overlap_polls++;
         }
       };
@@ -839,31 +839,18 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
 
 }  // namespace
 
-// Width and prefetch feasibility are reduced independently. Coexistence includes
-// the current window and the prospective next window's retained allocations.
-AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
-                         const WindowScheduler& scheduler,
-                         const StageDistribution& source, CompressedState& state,
-                         const Options& options, std::uint64_t bpg,
-                         std::uint64_t capacity_bound, std::uint64_t window_budget,
-                         int me, std::uint64_t coexistence_bytes,
-                         std::size_t stage_index, bool transactional,
-                         std::uint64_t pending_payload, std::uint64_t pending_meta,
-                         const char* trace_path, const CrossCardAliasPlan* cross_card,
-                         const CompressedState* destination, bool owners_published) {
-  const std::uint64_t cand_size =
-      scheduler.candidate_count(it.group_count() - cursor);
-  const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
+LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,
+                               const StageDistribution& source, CompressedState& state,
+                               const CompressedState* destination, const Options& options,
+                               std::uint64_t bpg, std::uint64_t capacity_bound,
+                               std::uint64_t window_budget, int me,
+                               std::uint64_t coexistence_bytes, bool transactional,
+                               std::uint64_t pending_payload, std::uint64_t pending_meta,
+                               const CrossCardAliasPlan* cross_card, bool owners_published) {
   const bool check_transient = window_budget != 0 || kContractChecks;
   const bool check_persistent =
       options.host_memory_budget_mb != 0 || kContractChecks;
-  if (!admission_participates(options.window_host_budget_mb,
-                                options.host_memory_budget_mb, kContractChecks)) {
-    // 正式构建 + 无预算:计划确定性保证候选一致;预取恒可(分支恒一)。
-    // 零集体(诊断通信不进正式路径)。
-    return AdmitResult{candidate, true};
-  }
-  std::uint64_t w = cand_size;
+  std::uint64_t w = candidate.group_count();
   std::vector<std::uint64_t> footprints;
   if (check_transient) {
     footprints = transient_footprints(it, candidate, source, state, destination, bpg,
@@ -884,11 +871,85 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
     // Persistent admission may shorten w, but the same prefix retains its
     // executors and per-group footprints.
     const auto next_bytes = std::accumulate(footprints.begin(), footprints.begin() + w,
-                                           std::uint64_t{0});
+                                            std::uint64_t{0});
     pf = coexistence_bytes <= window_budget && next_bytes <= window_budget - coexistence_bytes;
   }
-  const auto decided_w = communication::allreduce_min_u64(w);
-  const bool decided_pf = communication::allreduce_and(pf);
+  return {w, pf};
+}
+
+StageOwnerPricing price_stage_owners(
+    const std::vector<orbit_alias_table::Record>& alias_table,
+    const StageDistribution& current, const StageDistribution& next, const CompressedState& state,
+    const Options& options, const StateLayout& layout, std::uint32_t b, int me) {
+  StageOwnerPricing pricing;
+  for (const auto& entry : alias_table) {
+    const int executor = next.holder(entry.alias);
+    if (current.holder(entry.owner) == executor) {
+      // Locally served read: the executor reloads the owner from the
+      // owner holder's source state, so retirement must gate on it.
+      pricing.local_refs.emplace_back(entry.alias, entry.owner);
+    } else {
+      // Remote read: discharged by the targeted transfer below.
+      pricing.requests.emplace_back(entry.owner, executor);
+    }
+  }
+  if (options.host_memory_budget_mb != 0 && !pricing.requests.empty()) {
+    const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
+    const std::uint64_t cap =
+        std::max(compression::max_encoded_bytes(options.codec, b),
+                 layout.block_bytes());
+    std::uint64_t increment = 0;
+    std::set<std::pair<BlockId, int>> seen;
+    for (const auto& [owner, requester] : pricing.requests) {
+      if (!seen.insert({owner, requester}).second) continue;
+      const int holder = current.holder(owner);
+      if (requester == me && holder != me) {
+        increment += cross_card_transfer_charge(cap, envelope, true, false);
+      } else if (holder == me && requester != me && state.is_held(owner)) {
+        const auto& owner_block = state.read_held(owner);
+        increment += cross_card_transfer_charge(
+            owner_block.meta.payload_len, envelope, false,
+            owner_block.payload.tier == MemoryTier::kDevice);
+      }
+    }
+    pricing.increment = increment;
+    const std::uint64_t budget = options.host_memory_budget_mb << 20;
+    const std::uint64_t occupied =
+        memory::MemoryManager::instance().host_usage().occupied_bytes();
+    const std::uint64_t room = budget > occupied ? budget - occupied : 0;
+    if (increment > room)
+      pricing.error = "cross-card alias owner fetch exceeds the host budget";
+  }
+  return pricing;
+}
+
+// Width and prefetch feasibility are reduced independently. Coexistence includes
+// the current window and the prospective next window's retained allocations.
+AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
+                         const WindowScheduler& scheduler,
+                         const StageDistribution& source, CompressedState& state,
+                         const Options& options, std::uint64_t bpg,
+                         std::uint64_t capacity_bound, std::uint64_t window_budget,
+                         int me, std::uint64_t coexistence_bytes,
+                         std::size_t stage_index, bool transactional,
+                         std::uint64_t pending_payload, std::uint64_t pending_meta,
+                         const char* trace_path, const CrossCardAliasPlan* cross_card,
+                         const CompressedState* destination, bool owners_published) {
+  const std::uint64_t cand_size =
+      scheduler.candidate_count(it.group_count() - cursor);
+  const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
+  if (!admission_participates(options.window_host_budget_mb,
+                                options.host_memory_budget_mb, kContractChecks)) {
+    // 正式构建 + 无预算:计划确定性保证候选一致;预取恒可(分支恒一)。
+    // 零集体(诊断通信不进正式路径)。
+    return AdmitResult{candidate, true};
+  }
+  const LocalAdmission local =
+      local_admission(it, candidate, source, state, destination, options, bpg,
+                      capacity_bound, window_budget, me, coexistence_bytes, transactional,
+                      pending_payload, pending_meta, cross_card, owners_published);
+  const auto decided_w = communication::allreduce_min_u64(local.width);
+  const bool decided_pf = communication::allreduce_and(local.prefetch_ok);
   if (me == 0) trace_admit(stage_index, cand_size, decided_w, trace_path);
   return AdmitResult{candidate.prefix(decided_w), decided_pf};
 }
@@ -897,19 +958,14 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       const Options& options, ExecutionContext& context,
                                       communication::BlockExchange& exchange,
                                       const WindowScheduler& scheduler,
+                                      const compression::RuntimeSwitches& switches,
                                       const std::vector<pauli_orbit::Mask>* orbit_masks,
                                       std::complex<double>* common_phase, StageCaptureFn stage_capture,
-                                       void* stage_capture_user,
-                                       const compression::RuntimeSwitches* runtime_switches) {
+                                       void* stage_capture_user) {
   validate_plan_for_execute(plan, state.layout(), options);
-  // 运行时开关每 simulate 解析一次:trace 路径在整个执行期间固定,各事件
-  // 不再逐次 getenv(进程外修改 env 不影响在途 simulate)。直调测试路径
-  // 在入口快照一次,生产路径由 simulate 传入启动时快照。
-  compression::RuntimeSwitches local_switches;
-  const compression::RuntimeSwitches& switches =
-      runtime_switches != nullptr ? *runtime_switches
-                                  : (local_switches = compression::snapshot_runtime_switches(),
-                                     local_switches);
+  // 运行时开关由 simulate 启动时从单一 env 捕获派生并透传:trace 路径在
+  // 整个执行期间固定,各事件不再逐次 getenv(进程外修改 env 不影响在途
+  // simulate),直调路径同样必须显式传入。
   const char* trace_path = switches.trace_path ? switches.trace_path->c_str() : nullptr;
   const bool norm_audit = switches.norm_audit;
   // Native capability matrix is validated once at simulate startup
@@ -1021,46 +1077,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       // the still-held previous owners until replacement) is charged
       // against the host room first and folded into the existing collective
       // reservation instead of adding a new collective.
-      for (const auto& entry : alias_table) {
-        const int executor = next_distribution.holder(entry.alias);
-        if (current.holder(entry.owner) == executor) {
-          // Locally served read: the executor reloads the owner from the
-          // owner holder's source state, so retirement must gate on it.
-          alias_table_refs.emplace_back(entry.alias, entry.owner);
-        } else {
-          // Remote read: discharged by the targeted transfer below.
-          stage_owner_requests.emplace_back(entry.owner, executor);
-        }
-      }
-      if (options.host_memory_budget_mb != 0 && !stage_owner_requests.empty()) {
-        const std::uint64_t envelope = communication::kMessageHeaderSize +
-                                       compression::kEnvelopePrefixSize +
-                                       compression::kOrbitAliasParamsBytes;
-        const std::uint64_t cap =
-            std::max(compression::max_encoded_bytes(options.codec, b), plan.layout.block_bytes());
-        std::uint64_t increment = 0;
-        std::set<std::pair<BlockId, int>> seen;
-        for (const auto& [owner, requester] : stage_owner_requests) {
-          if (!seen.insert({owner, requester}).second) continue;
-          const int holder = current.holder(owner);
-          if (requester == me && holder != me) {
-            increment += cross_card_transfer_charge(cap, envelope, true, false);
-          } else if (holder == me && requester != me && state.is_held(owner)) {
-            const auto& owner_block = state.read_held(owner);
-            increment += cross_card_transfer_charge(
-                owner_block.meta.payload_len, envelope, false,
-                owner_block.payload.tier == MemoryTier::kDevice);
-          }
-        }
-        stage_owner_increment = increment;
-        const std::uint64_t budget = options.host_memory_budget_mb << 20;
-        const std::uint64_t occupied =
-            memory::MemoryManager::instance().host_usage().occupied_bytes();
-        const std::uint64_t room = budget > occupied ? budget - occupied : 0;
-        if (increment > room)
-          stage_owner_error =
-              "cross-card alias owner fetch exceeds the host budget";
-      }
+      StageOwnerPricing pricing = price_stage_owners(
+          alias_table, current, next_distribution, state, options, plan.layout, b, me);
+      alias_table_refs = std::move(pricing.local_refs);
+      stage_owner_requests = std::move(pricing.requests);
+      stage_owner_increment = pricing.increment;
+      stage_owner_error = std::move(pricing.error);
     }
     compression::NumericBound stage_bound;
     std::unique_ptr<CompressedState> candidate;

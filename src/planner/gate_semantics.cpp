@@ -1,6 +1,7 @@
 #include "planner/gate_semantics.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
@@ -19,8 +20,6 @@ void check_op(const GateOp& op) {
                                 " qubit(s), got " + std::to_string(op.qubits.size()));
   }
 }
-
-bool is_diagonal(GateType type) { return frontend::gate_spec(type).diagonal; }
 
 }  // namespace
 
@@ -66,6 +65,41 @@ std::vector<std::uint32_t> touched_qubits(const GateOp& op) {
   std::sort(out.begin(), out.end());
   out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;
+}
+
+std::complex<double> diagonal_factor_lo(const GateOp& op) {
+  check_op(op);
+  if (op.qubits.size() != 1 || !frontend::gate_spec(op.type).diagonal) {
+    throw std::invalid_argument(
+        "compqsim: diagonal_factor_lo: not a single-qubit diagonal gate");
+  }
+  // RZ 两分支都非 1(bit=0 为 e^{-iθ/2});其余对角门 bit=0 为 1。
+  return op.type == GateType::RZ ? std::polar(1.0, -op.params[0] / 2.0)
+                                 : std::complex<double>{1.0, 0.0};
+}
+
+std::complex<double> diagonal_factor_hi(const GateOp& op) {
+  check_op(op);
+  constexpr double kPi = 3.14159265358979323846;
+  switch (op.type) {
+    case GateType::Z:
+      return {-1.0, 0.0};
+    case GateType::S:
+      return {0.0, 1.0};
+    case GateType::SDG:
+      return {0.0, -1.0};
+    case GateType::T:
+      return std::polar(1.0, kPi / 4.0);
+    case GateType::TDG:
+      return std::polar(1.0, -kPi / 4.0);
+    case GateType::P:
+      return std::polar(1.0, op.params[0]);
+    case GateType::RZ:
+      return std::polar(1.0, op.params[0] / 2.0);
+    default:
+      throw std::invalid_argument(
+          "compqsim: diagonal_factor_hi: not a single-qubit diagonal gate");
+  }
 }
 
 std::vector<std::uint32_t> union_sorted(const std::vector<std::uint32_t>& a,

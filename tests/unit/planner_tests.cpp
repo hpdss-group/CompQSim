@@ -567,3 +567,64 @@ TEST_CASE("validate_plan_against_circuit rejects broken plans", "[planner][valid
     CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad), std::invalid_argument);
   }
 }
+
+TEST_CASE("validate_plan_against_circuit checks per-branch effect semantics",
+          "[planner][validate]") {
+  using Kind = compqsim::OpEffect::Kind;
+  Options opts;
+  opts.block_qubits = 2;
+  opts.group_qubits = 3;
+
+  // CZ 双外位:仅 slot3 的 Scale(-1) 有语义;相位翻转或槽位错位都须拒绝。
+  {
+    const Circuit circuit = CircuitBuilder(4).cz(2, 3).build();
+    const ExecutionPlan good = plan(circuit, opts, 1);
+    REQUIRE(good.stages.size() == 1);
+    REQUIRE(good.stages[0].ops[0].effects[3].kind == Kind::Scale);
+    CHECK_NOTHROW(validate_plan_against_circuit(circuit, good));
+    {
+      ExecutionPlan bad = good;
+      bad.stages[0].ops[0].effects[3].scale = {1.0, 0.0};  // |11> 相位 -1 被改成 +1
+      CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
+                      std::invalid_argument);
+    }
+    {
+      ExecutionPlan bad = good;
+      bad.stages[0].ops[0].effects[0] = bad.stages[0].ops[0].effects[3];
+      bad.stages[0].ops[0].effects[3].kind = Kind::Skip;
+      CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
+                      std::invalid_argument);
+    }
+  }
+  // CX 控制位在 Outer:Gate(X) 只在 slot1 出现;与 slot0 交换须拒绝。
+  {
+    const Circuit circuit = CircuitBuilder(4).cnot(3, 0).build();
+    const ExecutionPlan good = plan(circuit, opts, 1);
+    REQUIRE(good.stages[0].ops[0].effects[1].kind == Kind::Gate);
+    CHECK_NOTHROW(validate_plan_against_circuit(circuit, good));
+    ExecutionPlan bad = good;
+    std::swap(bad.stages[0].ops[0].effects[0], bad.stages[0].ops[0].effects[1]);
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
+                    std::invalid_argument);
+  }
+  // 单比特对角门在 Outer:S 的 hi 相位为 i;改成 1 须拒绝;RZ 的 lo 相位同理。
+  {
+    const Circuit circuit = CircuitBuilder(4).s(3).build();
+    const ExecutionPlan good = plan(circuit, opts, 1);
+    REQUIRE(good.stages[0].ops[0].effects[1].kind == Kind::Scale);
+    CHECK_NOTHROW(validate_plan_against_circuit(circuit, good));
+    ExecutionPlan bad = good;
+    bad.stages[0].ops[0].effects[1].scale = {1.0, 0.0};
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
+                    std::invalid_argument);
+  }
+  {
+    const Circuit circuit = CircuitBuilder(4).rz(0.7, 3).build();
+    const ExecutionPlan good = plan(circuit, opts, 1);
+    CHECK_NOTHROW(validate_plan_against_circuit(circuit, good));
+    ExecutionPlan bad = good;
+    bad.stages[0].ops[0].effects[0].scale = {1.0, 0.0};  // lo 应为 e^{-i*0.35}
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
+                    std::invalid_argument);
+  }
+}

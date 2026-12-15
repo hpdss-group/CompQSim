@@ -91,7 +91,6 @@ class FakeAllocator final : public mem::DeviceAllocator {
   void copy_d2h(const void*, void*, std::uint64_t) override {
     if (fail_d2h) throw std::runtime_error("fake: injected d2h failure");
   }
-  void copy_d2d(void*, const void*, std::uint64_t) override {}
   void copy_h2d(const void*, void*, std::uint64_t) override {}
 
   std::uint64_t live_bytes() const {

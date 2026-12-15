@@ -1,4 +1,5 @@
 #include "planner/plan_validation.hpp"
+#include "core/errors.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,10 +13,6 @@
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 // 两校验入口共享的结构不变量,单一实现:阶段区间非空有序、ops 非空、
 // inner 升序合法、ops orig_index 严格递增、select 位升序、barrier_ids
@@ -253,7 +250,9 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
         }
       }
 
-      // Gate 效果的位号逆映射 == 触位去掉 select;类型/参数一致;CX 角色保持。
+      // 逐槽期望语义(生成端 make_template 的规则在校验端独立重算:slot =
+      // select 位取值的分支索引,每槽的 kind/门型/参数/相位必须与原门在该
+      // 分支的真实作用一致;Gate 效果另做位号逆映射与 CX 角色核对)。
       const std::vector<std::uint32_t> touched = touched_qubits(src);
       std::vector<std::uint32_t> expected;
       for (const std::uint32_t q : touched) {
@@ -261,16 +260,57 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
           expected.push_back(q);
         }
       }
+      struct ExpectedEffect {
+        OpEffect::Kind kind = OpEffect::Kind::Skip;
+        GateType gate_type = GateType::I;
+        std::complex<double> scale{1.0, 0.0};
+      };
+      ExpectedEffect want[4];
+      if (select.empty()) {
+        want[0] = {OpEffect::Kind::Gate, src.type, {1.0, 0.0}};
+      } else if (src.type == GateType::CX) {
+        if (select.size() != 1 || select[0] != src.qubits[0]) {
+          throw_invalid("conditional CX template select must be the outer control "
+                        "bit at op " +
+                        std::to_string(tmpl.orig_index));
+        }
+        want[1] = {OpEffect::Kind::Gate, GateType::X, {1.0, 0.0}};
+      } else if (src.type == GateType::CZ) {
+        if (select.size() == 1) {
+          want[1] = {OpEffect::Kind::Gate, GateType::Z, {1.0, 0.0}};
+        } else if (select.size() == 2) {
+          want[3] = {OpEffect::Kind::Scale, GateType::I, {-1.0, 0.0}};
+        } else {
+          throw_invalid("conditional CZ template select size out of range at op " +
+                        std::to_string(tmpl.orig_index));
+        }
+      } else if (src.qubits.size() == 1 &&
+                 frontend::gate_spec(src.type).diagonal) {
+        if (select.size() != 1 || select[0] != src.qubits[0]) {
+          throw_invalid("conditional diagonal template select must be the outer "
+                        "qubit at op " +
+                        std::to_string(tmpl.orig_index));
+        }
+        want[0] = {OpEffect::Kind::Scale, GateType::I, diagonal_factor_lo(src)};
+        want[1] = {OpEffect::Kind::Scale, GateType::I, diagonal_factor_hi(src)};
+      } else {
+        throw_invalid("gate at op " + std::to_string(tmpl.orig_index) +
+                      " has select bits but no conditional lowering");
+      }
       const std::uint32_t ws_width = b + static_cast<std::uint32_t>(st.inner.size());
       for (int slot = 0; slot < 4; ++slot) {
         const OpEffect& effect = tmpl.effects[slot];
+        if (effect.kind != want[slot].kind) {
+          throw_invalid("effect kind mismatch at slot " + std::to_string(slot) +
+                        " of op " + std::to_string(tmpl.orig_index));
+        }
         if (effect.kind == OpEffect::Kind::Gate) {
+          if (effect.gate.type != want[slot].gate_type) {
+            throw_invalid("gate effect type mismatch at op " +
+                          std::to_string(tmpl.orig_index));
+          }
           if (select.empty()) {
-            // 无条件模板:类型与参数必须与原始门一致。
-            if (effect.gate.type != src.type) {
-              throw_invalid("gate effect type mismatch at op " +
-                            std::to_string(tmpl.orig_index));
-            }
+            // 无条件模板:参数必须与原始门一致。
             for (int p = 0; p < 3; ++p) {
               if (effect.gate.params[p] != src.params[p]) {
                 throw_invalid("gate effect parameter mismatch at op " +
@@ -278,15 +318,7 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
               }
             }
           } else {
-            // 条件模板的 Gate 效果是降级门:CX 控制外位 → X;
-            // CZ 一外一内 → Z。降级门不携带参数。
-            const bool lowered_ok =
-                (src.type == GateType::CX && effect.gate.type == GateType::X) ||
-                (src.type == GateType::CZ && effect.gate.type == GateType::Z);
-            if (!lowered_ok) {
-              throw_invalid("conditional gate effect must be the lowered X/Z form at op " +
-                            std::to_string(tmpl.orig_index));
-            }
+            // 条件模板的降级门不携带参数。
             for (int p = 0; p < 3; ++p) {
               if (effect.gate.params[p] != 0.0) {
                 throw_invalid("lowered gate effect must keep parameters at 0 at op " +
@@ -316,13 +348,16 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
             }
           }
         } else if (effect.kind == OpEffect::Kind::Scale) {
-          // 整组一致标量相位要求触位全部进入 select(仅对角门可能满足)。
-          if (!expected.empty()) {
-            throw_invalid("scale effect requires all touched qubits to be select bits "
-                          "(op " +
-                          std::to_string(tmpl.orig_index) + ")");
-          }
+          // Scale 只在触位全部进入 select 的分支出现(期望模式已保证);
+          // 相位值必须与原门该分支的因子一致(FP64 同公式重算,容差仅吸收
+          // 字面构造(如 {0,1} vs polar(π/2))的舍入差)。
           require_finite_scale(effect);
+          const std::complex<double> diff = effect.scale - want[slot].scale;
+          if (std::abs(diff.real()) > 1e-12 || std::abs(diff.imag()) > 1e-12) {
+            throw_invalid("scale effect phase mismatch at slot " +
+                          std::to_string(slot) + " of op " +
+                          std::to_string(tmpl.orig_index));
+          }
         }
       }
     }

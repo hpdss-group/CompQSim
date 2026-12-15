@@ -37,6 +37,11 @@ inline bool is_real_projection_codec(std::string_view codec) {
   return codec == kCodecReal;
 }
 
+// 结构 codec(NativeStructureCodec 路径):模板与实数投影两类包。
+inline bool is_structure_codec(std::string_view codec) {
+  return codec == kCodecTemplate || is_real_projection_codec(codec);
+}
+
 // 当前编码格式版本(载荷布局随版本演进;解码按块自身 format_version)。
 inline constexpr std::uint16_t kFormatVersion = 3;
 

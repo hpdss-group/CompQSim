@@ -8,6 +8,7 @@
 //   global_phase 恰乘一次(概率与 Z 期望不受相位影响,不走乘相位路径)。
 // 查询与结果生命周期不得跨 finalize_execution_session(debug 断言)。
 #include "compqsim/options.hpp"
+#include "core/errors.hpp"
 #include "compqsim/result.hpp"
 
 #include <algorithm>
@@ -39,10 +40,6 @@
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 void require_session(const char* where) {
   if (!execution_session_active()) {

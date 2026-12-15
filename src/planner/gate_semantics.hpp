@@ -11,6 +11,7 @@
 // 输入 op 先经 frontend::check_gate_op(arity/位号规则唯一来源)。
 #pragma once
 
+#include <complex>
 #include <cstdint>
 #include <vector>
 
@@ -30,5 +31,11 @@ std::vector<std::uint32_t> touched_qubits(const GateOp& op);
 // 两个升序去重位集合的并(升序去重);计划生成与生成期验证共用。
 std::vector<std::uint32_t> union_sorted(const std::vector<std::uint32_t>& a,
                                         const std::vector<std::uint32_t>& b);
+
+// 单比特对角门在条件位取 0/1 分支时的乘性相位因子(FP64 定义唯一来源,
+// 计划生成与生成期验证共用;backend 系数打包仍在 FP32 边界独立转换)。
+// lo:RZ 为 e^{-iθ/2},其余对角门为 1;hi:Z/S/SDG/T/TDG/P/RZ 各自的 bit=1 相位。
+std::complex<double> diagonal_factor_lo(const GateOp& op);
+std::complex<double> diagonal_factor_hi(const GateOp& op);
 
 }  // namespace compqsim

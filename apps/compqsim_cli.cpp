@@ -29,6 +29,7 @@
 
 #include "backend/backend_info.hpp"
 #include "compqsim/circuit.hpp"
+#include "core/cli_values.hpp"
 #include "compqsim/circuit_validation.hpp"
 #include "compqsim/execution_session.hpp"
 #include "compqsim/options.hpp"
@@ -126,25 +127,19 @@ int run_qasm(const std::string& path, const std::string& action) {
 
 
 double parse_number(const std::string& flag, const std::string& value) {
-  char* end = nullptr;
-  errno = 0;
-  const double parsed = std::strtod(value.c_str(), &end);
-  if (value.empty() || end != value.c_str() + value.size() || errno == ERANGE ||
-      !std::isfinite(parsed)) {
+  double parsed = 0.0;
+  if (!compqsim::cli_parse::try_parse_finite_number(value, parsed)) {
     throw std::invalid_argument("invalid finite number for " + flag + ": " + value);
   }
   return parsed;
 }
 
 std::size_t parse_size(const std::string& flag, const std::string& value) {
-  char* end = nullptr;
-  errno = 0;
-  const auto parsed = std::strtoull(value.c_str(), &end, 10);
-  if (value.empty() || value[0] == '-' || end != value.c_str() + value.size() ||
-      errno == ERANGE || parsed > std::numeric_limits<std::size_t>::max()) {
+  std::size_t parsed = 0;
+  if (!compqsim::cli_parse::try_parse_unsigned_as(value, parsed)) {
     throw std::invalid_argument("invalid unsigned integer for " + flag + ": " + value);
   }
-  return static_cast<std::size_t>(parsed);
+  return parsed;
 }
 
 compqsim::Options parse_simulate_options(int argc, char** argv) {
@@ -169,12 +164,9 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
     } else if (flag == "--fidelity-profile") {
       if (profile_set) throw std::invalid_argument("repeated --fidelity-profile");
       profile_set = true;
-      if (value != "triangle-aos" && value != "triangle-soa" && value != "rss-aos" && value != "rss-soa")
+      if (!compqsim::cli_parse::fidelity_profile_from_name(
+              value, options.fidelity_strategy, options.fidelity_layout))
         throw std::invalid_argument("unknown --fidelity-profile: " + value);
-      options.fidelity_strategy = value.rfind("rss-", 0) == 0
-          ? compqsim::FidelityStrategy::kRss : compqsim::FidelityStrategy::kTriangle;
-      options.fidelity_layout = value.substr(value.size() - 3) == "soa"
-          ? compqsim::FidelityLayout::kPlanar : compqsim::FidelityLayout::kInterleaved;
     } else if (flag == "--fidelity-budget") {
       if (budget_set) throw std::invalid_argument("repeated --fidelity-budget");
       budget_set = true;
@@ -187,7 +179,7 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
   }
   options.validate();
   if (options.fidelity_error_budget > 0.0 && !(options.fidelity_target() < 1.0))
-    throw std::invalid_argument("positive --fidelity-budget must give representable H below1");
+    throw std::invalid_argument("positive --fidelity-budget must give representable H below 1");
   return options;
 }
 
@@ -237,9 +229,8 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
         compqsim::parse_qasm2(std::string_view(text), path);
     compqsim::validate_circuit(circuit);
 
-    const bool soa = options.fidelity_layout == compqsim::FidelityLayout::kPlanar;
-    const char* profile = options.fidelity_strategy == compqsim::FidelityStrategy::kRss
-        ? (soa ? "rss-soa" : "rss-aos") : (soa ? "triangle-soa" : "triangle-aos");
+    const char* profile = compqsim::cli_parse::fidelity_profile_name(
+        options.fidelity_strategy, options.fidelity_layout);
     std::printf("[rank %d/%d] simulating %zu-qubit circuit (profile=%s codec=%s budget=%.17g b=%zu g=%zu)\n",
                 rank, size, circuit.num_qubits, profile, options.codec.c_str(), options.fidelity_error_budget,
                 options.block_qubits, options.group_qubits);

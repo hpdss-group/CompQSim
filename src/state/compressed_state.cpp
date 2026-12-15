@@ -1,4 +1,5 @@
 #include "state/compressed_state.hpp"
+#include "core/errors.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -10,10 +11,6 @@
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 }  // namespace
 
@@ -134,7 +131,7 @@ BlockId CompressedState::initial_block_id(std::uint64_t k) const {
   return placement_.owned_id(shard_rank_, k);
 }
 
-const std::byte* CompressedState::host_materialize(BlockId id) const {
+const std::byte* CompressedState::host_materialize(BlockId id) {
   const compression::CompressedBlock& block = read_held(id);
   if (!block.meta.payload_len && block.meta.codec == compression::kCodecZero) return nullptr;
   auto& manager = memory::MemoryManager::instance();

@@ -70,6 +70,7 @@
 #include "compqsim/simulator.hpp"
 #include "compqsim/version.hpp"
 #include "compression/compression_env.hpp"
+#include "core/cli_values.hpp"
 #include "core/errors.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
@@ -82,7 +83,8 @@ void force_backend_link() {
   if (kForceLinkNever) {
     compqsim::Options options;
     compqsim::ExecutionPlan plan;
-    static_cast<void>(compqsim::create_execution_context(options, plan));
+    static_cast<void>(compqsim::create_execution_context(
+        options, plan, {}, compqsim::compression::RuntimeSwitches{}));
   }
 }
 }  // namespace
@@ -348,10 +350,6 @@ std::string compression_config_json(
   });
 }
 
-std::string compression_config_json() {
-  return compression_config_json(compqsim::compression::describe_compression_environment());
-}
-
 // meta 文件:"key: value" 文本行(与 utils/generate_*_corpus.py 约定一致)。
 std::vector<std::pair<std::string, std::string>> parse_meta_text(std::string_view text) {
   std::vector<std::pair<std::string, std::string>> entries;
@@ -395,6 +393,7 @@ const std::string* meta_get(const std::vector<std::pair<std::string, std::string
 
 // ---------------------------------------------------------------------------
 // 命令行。
+// 必须与 compqsim::Options{}.fidelity_error_budget 默认值一致(helpers 测试断言)。
 constexpr double kDefaultFidelityBudget = 1e-3;
 
 struct Args {
@@ -480,14 +479,22 @@ void print_usage() {
 
 bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   bool explicit_profile = false, explicit_budget = false, explicit_codec = false;
-  auto finite_number = [](const std::string& value, double& number) {
-    char* end = nullptr;
-    errno = 0;
-    number = std::strtod(value.c_str(), &end);
-    return errno != ERANGE && !value.empty() &&
-           end == value.c_str() + value.size() && std::isfinite(number);
-  };
   auto fail = [&](const std::string& message) { error = message; return false; };
+  // 严格数值解析(与 CLI 共用 core/cli_values):完整消费 + 范围;浮点另查
+  // 有限性。未检 strtoull/strtod 会把 "abc" 静默变 0、"-1" 变巨值,都是
+  // 基准静默误配置,故所有数值选项统一走这里,失败报选项名。
+  auto unsigned_value = [&](const std::string& flag, const std::string& value,
+                            auto& field) -> bool {
+    if (compqsim::cli_parse::try_parse_unsigned_as(value, field)) return true;
+    error = "invalid unsigned value for " + flag + ": '" + value + "'";
+    return false;
+  };
+  auto finite_value = [&](const std::string& flag, const std::string& value,
+                          double& field) -> bool {
+    if (compqsim::cli_parse::try_parse_finite_number(value, field)) return true;
+    error = "invalid finite number for " + flag + ": '" + value + "'";
+    return false;
+  };
   for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
     if (flag == "--mode" || flag == "--hipsz-layout" ||
@@ -517,31 +524,44 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
         return fail("unknown --fidelity-profile '" + value + "'");
       args.fidelity_profile = value;
     } else if (flag == "--fidelity-budget") {
-      if (explicit_budget || !finite_number(value, args.fidelity_budget))
-        return fail("invalid or repeated --fidelity-budget");
+      if (explicit_budget) return fail("repeated --fidelity-budget");
       explicit_budget = true;
-    } else if (flag == "--block-qubits")
-      args.block_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    else if (flag == "--group-qubits")
-      args.group_qubits = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    else if (flag == "--device") args.device_id = static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
-    else if (flag == "--device-budget-mb")
-      args.device_budget_mb = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    else if (flag == "--host-budget-mb")
-      args.host_budget_mb = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    else if (flag == "--window-budget-mb")
-      args.window_budget_mb = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    else if (flag == "--aggregate-blocks")
-      args.aggregate_blocks = static_cast<std::size_t>(std::strtoull(value.c_str(), nullptr, 10));
-    else if (flag == "--aggregate-bytes") args.aggregate_bytes = std::strtoull(value.c_str(), nullptr, 10);
-    else if (flag == "--warmup") args.warmup = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
-    else if (flag == "--repeats") args.repeats = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
-    else if (flag == "--queries") args.queries = static_cast<unsigned>(std::strtoul(value.c_str(), nullptr, 10));
-    else if (flag == "--verify") args.verify = value;
+      if (!finite_value(flag, value, args.fidelity_budget)) return false;
+    } else if (flag == "--block-qubits") {
+      if (!unsigned_value(flag, value, args.block_qubits)) return false;
+    } else if (flag == "--group-qubits") {
+      if (!unsigned_value(flag, value, args.group_qubits)) return false;
+    } else if (flag == "--device") {
+      long long device = 0;
+      if (!compqsim::cli_parse::try_parse_signed(value, device) ||
+          device < std::numeric_limits<int>::min() ||
+          device > std::numeric_limits<int>::max())
+        return fail("invalid device id for --device: '" + value + "'");
+      args.device_id = static_cast<int>(device);
+    } else if (flag == "--device-budget-mb") {
+      if (!unsigned_value(flag, value, args.device_budget_mb)) return false;
+    } else if (flag == "--host-budget-mb") {
+      if (!unsigned_value(flag, value, args.host_budget_mb)) return false;
+    } else if (flag == "--window-budget-mb") {
+      if (!unsigned_value(flag, value, args.window_budget_mb)) return false;
+    } else if (flag == "--aggregate-blocks") {
+      if (!unsigned_value(flag, value, args.aggregate_blocks)) return false;
+    } else if (flag == "--aggregate-bytes") {
+      if (!unsigned_value(flag, value, args.aggregate_bytes)) return false;
+    } else if (flag == "--warmup") {
+      if (!unsigned_value(flag, value, args.warmup)) return false;
+    } else if (flag == "--repeats") {
+      if (!unsigned_value(flag, value, args.repeats)) return false;
+    } else if (flag == "--queries") {
+      if (!unsigned_value(flag, value, args.queries)) return false;
+    } else if (flag == "--verify") args.verify = value;
     else if (flag == "--state-file") args.state_file = value;
     else if (flag == "--state-format") args.state_format = value;
-    else if (flag == "--fidelity-min") args.fidelity_min = std::strtod(value.c_str(), nullptr);
-    else if (flag == "--norm-tol") args.norm_tol = std::strtod(value.c_str(), nullptr);
+    else if (flag == "--fidelity-min") {
+      if (!finite_value(flag, value, args.fidelity_min)) return false;
+    } else if (flag == "--norm-tol") {
+      if (!finite_value(flag, value, args.norm_tol)) return false;
+    }
     else if (flag == "--label") args.label = value;
     else if (flag == "--out") args.out = value;
     else return fail("unknown option '" + flag + "'");
@@ -550,10 +570,13 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   if (!(args.fidelity_budget >= 0.0 && args.fidelity_budget < 1.0) ||
       (args.fidelity_budget > 0.0 && !(args.fidelity_target() < 1.0)))
     return fail("--fidelity-budget must be in [0,1); a positive budget must give representable H below 1");
-  args.fidelity_strategy = args.fidelity_profile.rfind("rss-", 0) == 0
-      ? compqsim::FidelityStrategy::kRss : compqsim::FidelityStrategy::kTriangle;
-  args.fidelity_layout = args.fidelity_profile.substr(args.fidelity_profile.size() - 3) == "aos"
-      ? compqsim::FidelityLayout::kInterleaved : compqsim::FidelityLayout::kPlanar;
+  if (!(args.fidelity_min >= 0.0 && args.fidelity_min <= 1.0))
+    return fail("--fidelity-min must be in [0,1]");
+  if (!(args.norm_tol >= 0.0))
+    return fail("--norm-tol must be >= 0");
+  if (!compqsim::cli_parse::fidelity_profile_from_name(
+          args.fidelity_profile, args.fidelity_strategy, args.fidelity_layout))
+    return fail("unknown --fidelity-profile '" + args.fidelity_profile + "'");
   try { make_options(args).validate(); }
   catch (const std::invalid_argument& e) { return fail(e.what()); }
   if (args.verify != "none" && args.verify != "ref" && args.verify != "ref-h" &&
@@ -1075,10 +1098,15 @@ std::string codec_work_json(const compqsim::RunStats& st) {
     f.u64("attempted_groups", st.attempted_groups);
     f.u64("abs_rejections", st.abs_rejections);
     std::uint64_t exact = 0;
+    std::uint64_t exact_fallback = 0;
     for (const auto& trial : st.compression_trials) {
       exact += trial.accepted && trial.exact;
+      exact_fallback += trial.exact_fallback;
     }
-    f.u64("rejected_trials", 0);
+    // 成功运行的 trials 只含已接受阶段(拒绝走协议失败中止,无从记录);
+    // 故不伪造 rejected_trials:候选包级拒绝计 abs_rejections(上方),
+    // 证书不可构造转精确在此按真实事件(exact_fallback 标记)计数。
+    f.u64("exact_fallback_trials", exact_fallback);
     f.u64("accepted_exact_trials", exact);
     f.num("compress_ms", st.codec_compress_ms);
     f.num("validation_ms", st.codec_validation_ms);
@@ -1185,68 +1213,13 @@ struct RecordCtx {
   std::size_t effective_g = 0;
   std::string reference_sha;
   double reference_parse_ms = 0.0;
+  // 进程启动时从单一 env 捕获生成的 compression_config JSON(main 填入);
+  // 记录生成不再重读 env,避免长跑中 env 变化使记录与启动摘要不一致。
+  std::string compression_config;
 };
 
-std::string build_record(const RecordCtx& ctx, const std::string& status,
-                         const std::string& fail_detail) {
-  // 分节(key + JSON 对象),最终拼为单个 JSON 对象。
-  std::vector<std::pair<std::string, std::string>> sections;
-  auto add = [&sections](const char* key, std::string object_json) {
-    sections.emplace_back(key, std::move(object_json));
-  };
-  add("run", json_section([&](JsonFields& f) {
-    f.str("schema", "compqsim.circuit_bench.run/2");
-    f.str("runner_version", COMPQSIM_VERSION);
-    f.str("label", ctx.args.label);
-    f.str("status", status);
-    if (!fail_detail.empty()) {
-      f.str("fail_detail", fail_detail);
-    }
-    f.str("timestamp_utc", utc_timestamp());
-  }));
-  add("session", json_section([&](JsonFields& f) {
-    f.u64("ranks", static_cast<std::uint64_t>(ctx.session.size));
-    f.u64("nodes", static_cast<std::uint64_t>(ctx.session.node_count));
-    f.u64("rank", static_cast<std::uint64_t>(ctx.session.rank));
-    f.u64("local_rank", static_cast<std::uint64_t>(ctx.session.local_rank));
-    f.u64("local_size", static_cast<std::uint64_t>(ctx.session.local_size));
-  }));
-  add("source", json_section([&](JsonFields& f) {
-    f.str("qasm_path", ctx.args.qasm);
-    f.str("qasm_sha256", ctx.qasm_sha);
-    f.u64("qasm_bytes", ctx.qasm_bytes);
-    f.str("meta_path", ctx.args.meta);
-    f.str("reference_path", ctx.args.state_file);
-    f.str("reference_format", ctx.args.state_format);
-    f.str("reference_sha256", ctx.reference_sha);
-    f.str("reference_access", (ctx.args.verify == "ref" || ctx.args.verify == "ref-h")
-        ? (ctx.args.state_format == "binary-fp64" && ctx.session.size == 1
-            ? "streamed-binary-fp64" : "in-memory") : "none");
-    std::string meta_json = "{";
-    {
-      JsonFields m(meta_json);
-      for (const auto& kv : ctx.meta) {
-        m.raw(kv.first, json_quoted(kv.second));
-      }
-    }
-    meta_json += "}";
-    f.raw("meta", meta_json);
-  }));
-  add("circuit", json_section([&](JsonFields& f) {
-    if (ctx.circuit != nullptr) {
-      f.u64("num_qubits", ctx.circuit->num_qubits);
-      f.u64("num_ops", ctx.circuit->ops.size());
-      f.u64("num_barriers", ctx.circuit->barriers.size());
-      f.u64("num_clbits", ctx.circuit->num_clbits);
-      f.num("global_phase", ctx.circuit->global_phase);
-    } else {
-      f.null("num_qubits");
-      f.null("num_ops");
-      f.null("num_barriers");
-      f.null("num_clbits");
-    }
-  }));
-  add("config", json_section([&](JsonFields& f) {
+std::string build_config_section(const RecordCtx& ctx) {
+  return json_section([&](JsonFields& f) {
     f.str("fidelity_profile", ctx.args.fidelity_profile);
     f.str("codec", ctx.args.codec);
     f.num("fidelity_budget", ctx.args.fidelity_budget);
@@ -1261,7 +1234,7 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
     f.u64("group_qubits", ctx.effective_g);
     f.u64("requested_block_qubits", ctx.args.block_qubits);
     f.u64("requested_group_qubits", ctx.args.group_qubits);
-    f.raw("compression_config", compression_config_json());
+    f.raw("compression_config", ctx.compression_config);
     f.i64("device_id", static_cast<std::int64_t>(ctx.args.device_id));
     f.u64("device_memory_budget_mb", ctx.args.device_budget_mb);
     f.u64("host_memory_budget_mb", ctx.args.host_budget_mb);
@@ -1279,8 +1252,11 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
       f.num("fidelity_min", ctx.args.fidelity_min);
       f.num("norm_tol", ctx.args.norm_tol);
     }
-  }));
-  add("timing", json_section([&](JsonFields& f) {
+  });
+}
+
+std::string build_timing_section(const RecordCtx& ctx) {
+  return json_section([&](JsonFields& f) {
     f.num("session_init_ms", ctx.session_init_ms);
     f.num("parse_ms", ctx.parse_ms);
     f.num("broadcast_ms", ctx.broadcast_ms);
@@ -1336,24 +1312,12 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
       f.null("wall_median_ms");
       f.null("wall_iqr_ms");
     }
-  }));
-  if (ctx.queries != nullptr && ctx.queries->ran) {
-    add("queries", json_section([&](JsonFields& f) {
-      f.u64("k", ctx.queries->k);
-      f.num("cold_ms", ctx.queries->cold_ms);
-      f.num("warm_ms", ctx.queries->warm_ms);
-      f.num("batch_ms", ctx.queries->batch_ms);
-    }));
-  }
-  if (ctx.verify != nullptr) add("verification", verification_json(*ctx.verify));
-  if (ctx.reps != nullptr && !ctx.reps->empty())
-    add("storage", storage_json(ctx.reps->back().storage));
+  });
+}
 
-  {
-    // Legacy performance fields require profiling and are null otherwise.
-    // Codec/trial work and encode-round bounds are collected in every build.
-    const compqsim::RunStats* st = ctx.last_stats;
-    add("stats", json_section([&](JsonFields& f) {
+std::string build_stats_section(const RecordCtx& ctx) {
+  const compqsim::RunStats* st = ctx.last_stats;
+  return json_section([&](JsonFields& f) {
       if (st != nullptr) {
         const bool collected = st->performance_collected;
         f.boolean("performance_collected", collected);
@@ -1427,11 +1391,11 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
       } else {
         f.null("performance_collected");
       }
-    }));
-  }
-  {
-    // 派生指标:仅当分子分母均为有效采集时给出,否则 null(缺失不填 0)。
-    add("metrics", json_section([&](JsonFields& f) {
+    });
+}
+
+std::string build_metrics_section(const RecordCtx& ctx) {
+  return json_section([&](JsonFields& f) {
       if (ctx.circuit != nullptr) {
         const std::uint64_t raw_bytes = (std::uint64_t{1} << ctx.circuit->num_qubits) * 8;
         f.u64("raw_state_bytes", raw_bytes);
@@ -1468,9 +1432,85 @@ std::string build_record(const RecordCtx& ctx, const std::string& status,
       } else {
         f.null("raw_state_bytes");
       }
+    });
+}
+
+std::string build_record(const RecordCtx& ctx, const std::string& status,
+                         const std::string& fail_detail) {
+  // 分节(key + JSON 对象),最终拼为单个 JSON 对象。
+  std::vector<std::pair<std::string, std::string>> sections;
+  auto add = [&sections](const char* key, std::string object_json) {
+    sections.emplace_back(key, std::move(object_json));
+  };
+  add("run", json_section([&](JsonFields& f) {
+    f.str("schema", "compqsim.circuit_bench.run/2");
+    f.str("runner_version", COMPQSIM_VERSION);
+    f.str("label", ctx.args.label);
+    f.str("status", status);
+    if (!fail_detail.empty()) {
+      f.str("fail_detail", fail_detail);
+    }
+    f.str("timestamp_utc", utc_timestamp());
+  }));
+  add("session", json_section([&](JsonFields& f) {
+    f.u64("ranks", static_cast<std::uint64_t>(ctx.session.size));
+    f.u64("nodes", static_cast<std::uint64_t>(ctx.session.node_count));
+    f.u64("rank", static_cast<std::uint64_t>(ctx.session.rank));
+    f.u64("local_rank", static_cast<std::uint64_t>(ctx.session.local_rank));
+    f.u64("local_size", static_cast<std::uint64_t>(ctx.session.local_size));
+  }));
+  add("source", json_section([&](JsonFields& f) {
+    f.str("qasm_path", ctx.args.qasm);
+    f.str("qasm_sha256", ctx.qasm_sha);
+    f.u64("qasm_bytes", ctx.qasm_bytes);
+    f.str("meta_path", ctx.args.meta);
+    f.str("reference_path", ctx.args.state_file);
+    f.str("reference_format", ctx.args.state_format);
+    f.str("reference_sha256", ctx.reference_sha);
+    f.str("reference_access", (ctx.args.verify == "ref" || ctx.args.verify == "ref-h")
+        ? (ctx.args.state_format == "binary-fp64" && ctx.session.size == 1
+            ? "streamed-binary-fp64" : "in-memory") : "none");
+    std::string meta_json = "{";
+    {
+      JsonFields m(meta_json);
+      for (const auto& kv : ctx.meta) {
+        m.raw(kv.first, json_quoted(kv.second));
+      }
+    }
+    meta_json += "}";
+    f.raw("meta", meta_json);
+  }));
+  add("circuit", json_section([&](JsonFields& f) {
+    if (ctx.circuit != nullptr) {
+      f.u64("num_qubits", ctx.circuit->num_qubits);
+      f.u64("num_ops", ctx.circuit->ops.size());
+      f.u64("num_barriers", ctx.circuit->barriers.size());
+      f.u64("num_clbits", ctx.circuit->num_clbits);
+      f.num("global_phase", ctx.circuit->global_phase);
+    } else {
+      f.null("num_qubits");
+      f.null("num_ops");
+      f.null("num_barriers");
+      f.null("num_clbits");
+    }
+  }));
+  add("config", build_config_section(ctx));
+  add("timing", build_timing_section(ctx));
+  if (ctx.queries != nullptr && ctx.queries->ran) {
+    add("queries", json_section([&](JsonFields& f) {
+      f.u64("k", ctx.queries->k);
+      f.num("cold_ms", ctx.queries->cold_ms);
+      f.num("warm_ms", ctx.queries->warm_ms);
+      f.num("batch_ms", ctx.queries->batch_ms);
     }));
   }
-  std::string json = "{";
+  if (ctx.verify != nullptr) add("verification", verification_json(*ctx.verify));
+  if (ctx.reps != nullptr && !ctx.reps->empty())
+    add("storage", storage_json(ctx.reps->back().storage));
+
+  add("stats", build_stats_section(ctx));
+  add("metrics", build_metrics_section(ctx));
+std::string json = "{";
   for (std::size_t i = 0; i < sections.size(); ++i) {
     if (i > 0) {
       json += ",";

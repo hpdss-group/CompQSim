@@ -19,6 +19,7 @@
 
 #include <complex>
 #include <cstddef>
+#include <string>
 
 #include "backend/execution_context.hpp"
 #include "backend/pauli_orbit_plan.hpp"
@@ -26,6 +27,7 @@
 #include "compqsim/options.hpp"
 #include "planner/execution_plan.hpp"
 #include "runtime/distribution.hpp"
+#include "state/orbit_alias_table.hpp"
 #include "runtime/window_costs.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
@@ -47,11 +49,44 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                          const Options& options, ExecutionContext& context,
                          communication::BlockExchange& exchange,
                          const WindowScheduler& scheduler,
+                         const compression::RuntimeSwitches& switches,
                          const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr,
                          std::complex<double>* common_phase = nullptr,
                          StageCaptureFn stage_capture = nullptr,
-                         void* stage_capture_user = nullptr,
-                         const compression::RuntimeSwitches* runtime_switches = nullptr);
+                         void* stage_capture_user = nullptr);
+
+// 纯本地准入计算(无集体、无 trace):瞬态最长可容纳前缀 → 持久前缀
+// 截断 → 预取共存判定。集体决定(MIN/AND)留在 admit_window;本函数可
+// 脱离 MPI 单测。
+struct LocalAdmission {
+  std::uint64_t width = 0;
+  bool prefetch_ok = true;
+};
+
+LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,
+                               const StageDistribution& source, CompressedState& state,
+                               const CompressedState* destination, const Options& options,
+                               std::uint64_t bpg, std::uint64_t capacity_bound,
+                               std::uint64_t window_budget, int me,
+                               std::uint64_t coexistence_bytes, bool transactional,
+                               std::uint64_t pending_payload, std::uint64_t pending_meta,
+                               const CrossCardAliasPlan* cross_card, bool owners_published);
+
+// 阶段起始跨卡 owner 计价(纯本地计算):别名表分类为本地引用(执行者
+// 本地读 owner 源态)与远程请求(定向取回),并核算远程取回的新租约+帧
+// 共存增量与 Host 预算 room 的判定。取包本身与预订集体仍由驱动在原
+// 时点执行,本函数不发起交换。
+struct StageOwnerPricing {
+  std::vector<std::pair<BlockId, BlockId>> local_refs;
+  std::vector<std::pair<BlockId, int>> requests;
+  std::uint64_t increment = 0;
+  std::string error;
+};
+
+StageOwnerPricing price_stage_owners(
+    const std::vector<orbit_alias_table::Record>& alias_table,
+    const StageDistribution& current, const StageDistribution& next, const CompressedState& state,
+    const Options& options, const StateLayout& layout, std::uint32_t b, int me);
 
 // Window admission result: the collectively admitted common window plus
 // whether the next window's input exchange may coexist with current compute.

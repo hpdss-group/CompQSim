@@ -31,8 +31,6 @@ class BatchCodecF32 final {
   BatchCodecF32& operator=(const BatchCodecF32&) = delete;
 
   BatchMemoryRequirements memory_requirements() const noexcept;
-  hipStream_t stream() const noexcept;
-
   void submit_compression(const float* input, void* packets, std::size_t count, float bound);
   // The optional device preview is disjoint and uses the decoded slot stride.
   void submit_compression(const float* input, void* packets, std::size_t count,

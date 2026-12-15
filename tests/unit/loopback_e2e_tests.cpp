@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "communication/exchange.hpp"
@@ -24,6 +26,13 @@ using comm::LoopbackNetwork;
 using comm::OutboundBlocks;
 
 namespace {
+
+// ExchangeOperation 只能移动构造接管:移动赋值会绕过 abandon() 直接销毁
+// 旧 Impl(pending 语义状态机被跳过),故编译期禁止。
+static_assert(!std::is_move_assignable_v<comm::ExchangeOperation>,
+              "ExchangeOperation must not be move-assignable");
+static_assert(std::is_move_constructible_v<comm::ExchangeOperation>,
+              "ExchangeOperation must stay move-constructible");
 
 cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
   cf::BlockMeta meta;
@@ -220,12 +229,13 @@ TEST_CASE("loopback injected post-transfer failure takes the job-failure entry",
   });
   net.set_fail_after_post(true);
 
-  auto op0 = net.endpoint(0).begin({});
+  std::optional<comm::ExchangeOperation> op0;
+  op0.emplace(net.endpoint(0).begin({}));
   auto op1 = net.endpoint(1).begin({});
-  REQUIRE_THROWS_AS(op0.complete(), JobAbortMarker);
+  REQUIRE_THROWS_AS(op0->complete(), JobAbortMarker);
   CHECK(hook_called);
   // op0 未完成也未进入可清理失败态;异常路径析构(毒化)是唯一后继。
-  op0 = comm::ExchangeOperation{};  // 丢弃 = 异常展开语义
+  op0.reset();  // 析构 = 异常展开语义(移动赋值已被编译期禁止)
   CHECK_THROWS_AS(net.endpoint(0).begin({}), std::runtime_error);
   // 对端 op1 已"贴出"等待消费:其 complete 仍可推进(锁步投递已完成)。
   CHECK(op1.complete().empty());

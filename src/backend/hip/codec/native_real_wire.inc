@@ -235,13 +235,12 @@ struct RealPreviewReadback {
 };
 
 struct EncodeWorkspace {
-  explicit EncodeWorkspace(std::size_t count)
+  EncodeWorkspace(std::size_t count, bool dither_key_replay)
       : labels(count*real::kBlockScalars), chunks(count*real::kChunksPerBlock),
         sizes(count), scratch(count*real::kBlockBytes), nested(count*real::kStride), bits(count),
         quotes(count*pinned::kChunksPerBlock), rice_masks(rice_mask_count(count)),
-        rice_plans(rice_plan_count(count)), preview(count), host_totals(count), host_sizes(count) {
-    replay_enabled = enabled("COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY");
-  }
+        rice_plans(rice_plan_count(count)), preview(count), host_totals(count), host_sizes(count),
+        replay_enabled(dither_key_replay) {}
 
   static std::uint64_t device_bytes(std::size_t count) {
     return count*(real::kBlockScalars*sizeof(unsigned) +
@@ -282,9 +281,9 @@ struct EncodeWorkspace {
 };
 
 struct Workspace {
-  Workspace(std::size_t count,hipStream_t stream,bool encode_enabled)
+  Workspace(std::size_t count,hipStream_t stream,bool encode_enabled,bool dither_key_replay)
       : queue(stream), reps(count*kIn/2u), reload(count), failures(1),
-        host_reload(count), encoder(encode_enabled ? std::make_unique<EncodeWorkspace>(count) : nullptr) {}
+        host_reload(count), encoder(encode_enabled ? std::make_unique<EncodeWorkspace>(count, dither_key_replay) : nullptr) {}
 
   static std::uint64_t device_bytes(std::size_t count,bool encode_enabled) {
     return count*(kIn/2u*sizeof(float2)+sizeof(Reload))+sizeof(unsigned) +

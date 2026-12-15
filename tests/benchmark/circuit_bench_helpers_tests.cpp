@@ -208,7 +208,9 @@ TEST_CASE("benchmark entry preserves native defaults, profiles and codec identit
     CHECK_NOTHROW(options.validate());
     const ExecutionSessionInfo session{};
     const std::vector<std::pair<std::string, std::string>> meta;
-    const auto record = compqsim_bench::build_record({args, session, meta}, "prepared", "");
+    compqsim_bench::RecordCtx record_ctx{args, session, meta};
+    record_ctx.compression_config = "{}";
+    const auto record = compqsim_bench::build_record(record_ctx, "prepared", "");
     CHECK(record.find("\"codec\":\"native\"") != std::string::npos);
     CHECK(record.find(soa ? "\"workspace_layout\":\"soa\"" : "\"workspace_layout\":\"aos\"") != std::string::npos);
   }
@@ -249,6 +251,52 @@ TEST_CASE("benchmark keeps the fidelity budget double and rejects ambiguous inpu
     compqsim_bench::Args bad;
     CHECK_FALSE(arguments(argv, bad));
   }
+}
+
+TEST_CASE("benchmark numeric options reject malformed values instead of becoming zero",
+          "[benchmark][options]") {
+  // 旧实现对多数数值选项用未检 strtoull/strtod:"abc" 静默变 0、
+  // "--device -1" 之外的负数变巨值、"nan" 直接通过(float 比较恒假还会
+  // 跳过范数超限判定)。严格解析须以选项名报错拒绝。
+  for (const auto& extra : std::vector<std::vector<std::string>>{
+           {"--device", "abc"},
+           {"--device", "1.5"},
+           {"--device-budget-mb", "abc"},
+           {"--host-budget-mb", "-1"},
+           {"--window-budget-mb", "12x"},
+           {"--block-qubits", "-1"},
+           {"--group-qubits", "3.0"},
+           {"--aggregate-blocks", ""},
+           {"--aggregate-bytes", "99999999999999999999999"},
+           {"--warmup", "abc"},
+           {"--repeats", "-2"},
+           {"--queries", "1e3"},
+           {"--fidelity-min", "abc"},
+           {"--fidelity-min", "nan"},
+           {"--fidelity-min", "1.5"},
+           {"--fidelity-min", "-0.1"},
+           {"--norm-tol", "nan"},
+           {"--norm-tol", "inf"},
+           {"--norm-tol", "-1e-3"}}) {
+    CAPTURE(extra[0], extra[1]);
+    std::vector<std::string> words{"bench", "--qasm", "c.qasm"};
+    words.insert(words.end(), extra.begin(), extra.end());
+    std::vector<char*> argv;
+    for (auto& word : words) argv.push_back(word.data());
+    compqsim_bench::Args bad;
+    std::string error;
+    CHECK_FALSE(compqsim_bench::parse_args(static_cast<int>(argv.size()), argv.data(), bad,
+                                           error));
+    CHECK(error.find(extra[0]) != std::string::npos);
+  }
+  // 合法边界值仍接受(解析收紧不得误伤合法输入)。
+  compqsim_bench::Args good_args;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--device", "-1",
+                     "--block-qubits", "16", "--warmup", "0", "--repeats", "1",
+                     "--fidelity-min", "0.99", "--norm-tol", "0"},
+                    good_args));
+  CHECK(good_args.device_id == -1);
+  CHECK(good_args.block_qubits == 16);
 }
 
 TEST_CASE("retired compression entry points fail explicitly", "[benchmark][options]") {

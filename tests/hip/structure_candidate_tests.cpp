@@ -56,7 +56,7 @@ TEST_CASE("structure candidate quote branches: generic reuse and template discar
       const std::vector<compqsim::backend::hip::ConstComplexView> views{
           compqsim::backend::hip::ConstComplexView{source.pointer, nullptr, nullptr}};
       const compqsim::BlockId ids[] = {0};
-      NativeStructureCodec structure(4, stream, {});
+      NativeStructureCodec structure(4, stream, {}, false);
       NativeStructureCodec::Offer offer;
       offer.direction = 0.5;
       offer.norm_lo = 0.5;
@@ -151,7 +151,7 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
   const std::vector<compqsim::backend::hip::ConstComplexView> views{
       compqsim::backend::hip::ConstComplexView{source.pointer, nullptr, nullptr}};
   const compqsim::BlockId ids[] = {0};
-  NativeStructureCodec structure(4, stream, {recipe});
+  NativeStructureCodec structure(4, stream, {recipe}, false);
   NativeStructureCodec::Offer offer;
   offer.direction = 0.001;  // 常数/稀疏近似残差远超此额度,只剩精确 phase 候选
   offer.norm_lo = 0.5;

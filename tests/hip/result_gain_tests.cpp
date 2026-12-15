@@ -163,7 +163,7 @@ void check_storage(const SimulationResult& result, float gain, bool native) {
   CHECK(storage.serialized_state_bytes == storage.payload_bytes + 4 * 20 +
         8 * storage.generic_blocks + storage.state_metadata_bytes);
 }
-std::vector<StateAmplitude> raw_state_values(const CompressedState& state) {
+std::vector<StateAmplitude> raw_state_values(CompressedState& state) {
   const auto& layout = state.layout();
   std::vector<StateAmplitude> values(std::size_t{1} << layout.num_qubits);
   for (BlockId id = 0; id < layout.num_blocks(); ++id) {
@@ -293,7 +293,7 @@ TEST_CASE("stage norm gain reaches every decoded codec before gates and survives
   const auto circuit = CircuitBuilder(13).x(0).cnot(0, 11).cnot(1, 12).z(11).build();
   const auto planned = plan(circuit, options, 1);
   REQUIRE(planned.stages.size() >= 2);
-  auto context = create_execution_context(options, planned);
+  auto context = create_execution_context(options, planned, {}, compression::RuntimeSwitches{});
   const auto initial = artificial_values(planned.layout, true);
   auto state = mixed_state(planned.layout, initial, options);
   state.set_reconstruction_gain(1.234567f);

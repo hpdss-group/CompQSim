@@ -186,13 +186,11 @@ class HipExecutionContext : public ExecutionContext {
  public:
   HipExecutionContext(const Options& options, const ExecutionPlan& plan,
                       const std::vector<compression::TemplateHintRecipe>& template_hints,
-                      const compression::RuntimeSwitches* runtime_switches = nullptr)
+                      const compression::RuntimeSwitches& runtime_switches)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();
-    for (const char* retired : compression::kRetiredEnvVars) {
-      if (std::getenv(retired))
-        throw std::invalid_argument(std::string("compqsim: retired experiment option: ") + retired);
-    }
+    // 退役开关的唯一校验点是 simulate 启动时的 describe(单一 env 捕获);
+    // 本构造不再重读 env。
     for (auto& counter : gate_plan_hits_) counter.store(0, std::memory_order_relaxed);
     const auto geometry = context_geometry(plan);
     layout_b_ = geometry.block_qubits;
@@ -220,9 +218,7 @@ class HipExecutionContext : public ExecutionContext {
       }
       // 审计缓冲按估算口径在构造期分配(与 profile 的 diagnostic 字节同源
       // 纯读);执行开关由单次模拟配置在 begin_compression_stage 透传覆盖。
-      norm_audit_ = runtime_switches != nullptr
-                        ? runtime_switches->norm_audit
-                        : compression::snapshot_runtime_switches().norm_audit;
+      norm_audit_ = runtime_switches.norm_audit;
       if (norm_audit_) audit_result_.allocate(sizeof(double));
       const bool lossy = compression::is_lossy_codec(options_.codec);
       const auto admission = device_admission();
@@ -255,7 +251,7 @@ class HipExecutionContext : public ExecutionContext {
       }
       if (structure_capacity_)
         structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
-            structure_capacity_, stream_, template_hints);
+            structure_capacity_, stream_, template_hints, runtime_switches.dither_key_replay);
       staging_ = std::make_unique<PinnedStaging>(raw_block_bytes_, stream_);
       if (profile.device_bytes(second_bank) != device_bytes() ||
           profile.host_bytes() != host_bytes())
@@ -312,16 +308,9 @@ class HipExecutionContext : public ExecutionContext {
     compression::validate_host_block_payload(meta, payload, len);
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
-    void* destination = workspace_layout_ == WorkspaceLayout::kSoA ? codecs_.encoded_io() : slot_ptr(rank);
-    if (meta.codec != compression::kCodecRaw) {
-      ensure_payload_codec(meta);
-      destination = codecs_.encoded_io();
-    }
-    staging_->upload_async(payload, len, destination);
-    if (workspace_layout_ == WorkspaceLayout::kSoA && meta.codec == compression::kCodecRaw) {
-      // Device Raw queries intentionally upload then read without decode_block.
-      codecs_.codec()->decode(meta, codecs_.encoded_io(), slot_view(rank));
-    }
+    staging_->upload_async(payload, len, upload_destination(rank, meta));
+    // Device Raw queries intentionally upload then read without decode_block.
+    decode_soa_raw_upload(rank, meta);
     if constexpr (kProfiling) {
       stats_.bytes_h2d += len;
       host_submit_ms_ += ms_since(t0);
@@ -337,16 +326,10 @@ class HipExecutionContext : public ExecutionContext {
     if (payload == nullptr) throw std::invalid_argument("compqsim: null device block payload");
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
-    void* destination = workspace_layout_ == WorkspaceLayout::kSoA ? codecs_.encoded_io() : slot_ptr(rank);
-    if (meta.codec != compression::kCodecRaw) {
-      ensure_payload_codec(meta);
-      destination = codecs_.encoded_io();
-    }
-    hip_check(hipMemcpyAsync(destination, payload, len, hipMemcpyDeviceToDevice, stream_),
+    hip_check(hipMemcpyAsync(upload_destination(rank, meta), payload, len,
+                             hipMemcpyDeviceToDevice, stream_),
               "hipMemcpyAsync(D2D upload)");
-    if (workspace_layout_ == WorkspaceLayout::kSoA && meta.codec == compression::kCodecRaw) {
-      codecs_.codec()->decode(meta, codecs_.encoded_io(), slot_view(rank));
-    }
+    decode_soa_raw_upload(rank, meta);
     if constexpr (kProfiling) {
       stats_.bytes_h2d += len;
       host_submit_ms_ += ms_since(t0);
@@ -379,8 +362,7 @@ class HipExecutionContext : public ExecutionContext {
     }
     ensure_payload_codec(meta);
     const auto start = std::chrono::steady_clock::now();
-    if (meta.codec == compression::kCodecTemplate ||
-        compression::is_real_projection_codec(meta.codec)) {
+    if (compression::is_structure_codec(meta.codec)) {
       const backend::hip::NativeDecodeItem item{&meta,codecs_.encoded_io(),output};
       structure_codec_->decode(&item,1);
     } else {
@@ -396,8 +378,8 @@ class HipExecutionContext : public ExecutionContext {
     const auto limit = std::min(remaining, batch_width_);
     if (!limit) return 0;
     std::size_t count = 0;
-    const bool structure = structure_codec_ && remaining && (blocks[0]->meta.codec == compression::kCodecTemplate ||
-        compression::is_real_projection_codec(blocks[0]->meta.codec));
+    const bool structure = structure_codec_ && remaining &&
+        compression::is_structure_codec(blocks[0]->meta.codec);
     const auto& packet_codec = structure ? blocks[0]->meta.codec : options_.codec;
     while (count < limit && blocks[count]->meta.codec == packet_codec) ++count;
     if (count < 2) return 0;
@@ -406,8 +388,8 @@ class HipExecutionContext : public ExecutionContext {
 
   std::size_t reload_native_blocks(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t count, const std::uint64_t* ranks) {
-    const bool structure = structure_codec_ && (blocks[0]->meta.codec == compression::kCodecTemplate ||
-        compression::is_real_projection_codec(blocks[0]->meta.codec));
+    const bool structure = structure_codec_ &&
+        compression::is_structure_codec(blocks[0]->meta.codec);
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     ensure_native_codec();
@@ -1027,22 +1009,7 @@ class HipExecutionContext : public ExecutionContext {
     if (bytes == 0) return;
     if (output == nullptr)
       throw std::invalid_argument("compqsim: null workspace range read output");
-    if (workspace_layout_ == WorkspaceLayout::kSoA) {
-      std::uint64_t offset = 0;
-      while (offset < bytes) {
-        const auto length = std::min(raw_block_bytes_, bytes - offset);
-        const auto amplitudes = (length + sizeof(float2) - 1) / sizeof(float2);
-        const auto input = backend::hip::as_const(backend::hip::offset_view(
-            workspace_view(), first_amplitude + offset / sizeof(float2)));
-        backend::hip::pack_interleaved(input, workspace_layout_, amplitudes,
-            static_cast<float2*>(codecs_.encoded_io()), stream_);
-        staging_->download_wait(output + offset, length, codecs_.encoded_io());
-        offset += length;
-      }
-    } else {
-      const auto input = backend::hip::offset_view(workspace_view(), first_amplitude);
-      staging_->download_wait(output, bytes, input.aos);
-    }
+    read_workspace_transfer(first_amplitude, output, bytes);
   }
 
   void read_workspace(std::byte* output, std::uint64_t bytes) override {
@@ -1050,23 +1017,7 @@ class HipExecutionContext : public ExecutionContext {
     if (bytes == 0) return;
     if (output == nullptr) throw std::invalid_argument("compqsim: null workspace read output");
     [[maybe_unused]] const auto t0 = profile_now();
-    if (workspace_layout_ == WorkspaceLayout::kSoA) {
-      // Preserve the external AoS byte prefix, including a partial final
-      // amplitude, without allocating an AoS mirror of the whole workspace.
-      std::uint64_t offset = 0;
-      while (offset < bytes) {
-        const auto length = std::min(raw_block_bytes_, bytes - offset);
-        const auto amplitudes = (length + sizeof(float2) - 1) / sizeof(float2);
-        const auto input = backend::hip::as_const(backend::hip::offset_view(
-            workspace_view(), offset / sizeof(float2)));
-        backend::hip::pack_interleaved(input, workspace_layout_, amplitudes,
-            static_cast<float2*>(codecs_.encoded_io()), stream_);
-        staging_->download_wait(output + offset, length, codecs_.encoded_io());
-        offset += length;
-      }
-    } else {
-      staging_->download_wait(output, bytes, workspace_view().aos);
-    }
+    read_workspace_transfer(0, output, bytes);
     if constexpr (kProfiling) {
       stats_.bytes_d2h += bytes;
       host_submit_ms_ += ms_since(t0);
@@ -1215,8 +1166,7 @@ class HipExecutionContext : public ExecutionContext {
   void ensure_payload_codec(const compression::BlockMeta& meta) {
     if (!compression::is_lossy_codec(meta.codec))
       throw std::invalid_argument("compqsim: packet layout differs from the selected profile");
-    if (meta.codec == compression::kCodecTemplate ||
-        compression::is_real_projection_codec(meta.codec)) {
+    if (compression::is_structure_codec(meta.codec)) {
       if (!structure_codec_) throw std::invalid_argument("compqsim: native structure reload needs its runtime");
       return;
     }
@@ -1253,6 +1203,44 @@ class HipExecutionContext : public ExecutionContext {
     compression::validate_block_meta(meta);
     if (meta.amplitude_count != block_amplitudes_ || meta.payload_len > raw_block_bytes_) {
       throw std::invalid_argument("compqsim: block metadata differs from context geometry");
+    }
+  }
+
+  // upload_block/upload_block_device 共用的落点选择与 SoA-Raw 收尾解码。
+  void* upload_destination(std::uint64_t rank, const compression::BlockMeta& meta) {
+    if (meta.codec != compression::kCodecRaw) {
+      ensure_payload_codec(meta);
+      return codecs_.encoded_io();
+    }
+    return workspace_layout_ == WorkspaceLayout::kSoA ? codecs_.encoded_io() : slot_ptr(rank);
+  }
+
+  void decode_soa_raw_upload(std::uint64_t rank, const compression::BlockMeta& meta) {
+    if (workspace_layout_ == WorkspaceLayout::kSoA && meta.codec == compression::kCodecRaw) {
+      codecs_.codec()->decode(meta, codecs_.encoded_io(), slot_view(rank));
+    }
+  }
+
+  // read_workspace/read_workspace_range 共用的传输核(校验与统计在各自入口)。
+  void read_workspace_transfer(std::uint64_t first_amplitude, std::byte* output,
+                               std::uint64_t bytes) {
+    if (workspace_layout_ == WorkspaceLayout::kSoA) {
+      // Preserve the external AoS byte prefix, including a partial final
+      // amplitude, without allocating an AoS mirror of the whole workspace.
+      std::uint64_t offset = 0;
+      while (offset < bytes) {
+        const auto length = std::min(raw_block_bytes_, bytes - offset);
+        const auto amplitudes = (length + sizeof(float2) - 1) / sizeof(float2);
+        const auto input = backend::hip::as_const(backend::hip::offset_view(
+            workspace_view(), first_amplitude + offset / sizeof(float2)));
+        backend::hip::pack_interleaved(input, workspace_layout_, amplitudes,
+            static_cast<float2*>(codecs_.encoded_io()), stream_);
+        staging_->download_wait(output + offset, length, codecs_.encoded_io());
+        offset += length;
+      }
+    } else {
+      const auto input = backend::hip::offset_view(workspace_view(), first_amplitude);
+      staging_->download_wait(output, bytes, input.aos);
     }
   }
 
@@ -1525,7 +1513,7 @@ ContextMemoryEstimate estimate_context_memory(const Options& options,
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
     const std::vector<compression::TemplateHintRecipe>& template_hints,
-    const compression::RuntimeSwitches* runtime_switches) {
+    const compression::RuntimeSwitches& runtime_switches) {
   return std::make_unique<HipExecutionContext>(options, plan, template_hints,
                                                runtime_switches);
 }
@@ -1535,7 +1523,8 @@ std::unique_ptr<QueryContext> create_query_context(const Options& options,
   ExecutionPlan plan;
   plan.layout = layout;
   return std::make_unique<HipExecutionContext>(
-      options, plan, std::vector<compression::TemplateHintRecipe>{});
+      options, plan, std::vector<compression::TemplateHintRecipe>{},
+      compression::RuntimeSwitches{});
 }
 
 }  // namespace compqsim

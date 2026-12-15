@@ -5,7 +5,7 @@
 namespace compqsim::compression {
 namespace {
 
-[[noreturn]] void throw_invalid(const char* what) {
+[[noreturn]] void throw_logic_error(const char* what) {
   throw std::logic_error(std::string{"compqsim: "} + what);
 }
 
@@ -17,18 +17,18 @@ AliasApplyResult apply_alias_proposals(
   AliasApplyResult result;
   if (proposals.empty()) return result;
   ledger.verify_active("alias apply");
-  if (!quality_slice) throw_invalid("alias apply without a quality slice");
+  if (!quality_slice) throw_logic_error("alias apply without a quality slice");
 
   // 1) 描述符预检:先验槽位界限与严格升序(两条生成路径均按槽位升序产出,
   // 重复/乱序在单遍扫描拒绝),再访问输出。
   std::uint32_t last_slot = 0;
   bool have_last = false;
   for (const auto& proposal : proposals) {
-    if (proposal.slot >= outputs.size()) throw_invalid("alias proposal slot out of range");
+    if (proposal.slot >= outputs.size()) throw_logic_error("alias proposal slot out of range");
     if (have_last && proposal.slot <= last_slot)
-      throw_invalid("alias proposals not strictly ascending by slot");
+      throw_logic_error("alias proposals not strictly ascending by slot");
     if (proposal.quality.moments.nonfinite != 0)
-      throw_invalid("alias proposal quality is nonfinite");
+      throw_logic_error("alias proposal quality is nonfinite");
     last_slot = proposal.slot;
     have_last = true;
   }
@@ -39,11 +39,11 @@ AliasApplyResult apply_alias_proposals(
   for (const auto& proposal : proposals) {
     const auto& block = outputs[proposal.slot];
     if (block.meta.codec == kCodecOrbitAlias)
-      throw_invalid("alias proposal targets an alias block");
+      throw_logic_error("alias proposal targets an alias block");
     BlockMeta final_meta = block.meta;
     final_meta.payload_len = 0;
     if (const auto* alias = std::get_if<OrbitAliasParams>(&proposal.replacement)) {
-      if (alias->owner == block.id) throw_invalid("alias proposal owner is the block itself");
+      if (alias->owner == block.id) throw_logic_error("alias proposal owner is the block itself");
       final_meta.codec = kCodecOrbitAlias;
       final_meta.params = *alias;
     } else {

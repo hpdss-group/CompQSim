@@ -15,10 +15,6 @@
 namespace compqsim {
 namespace {
 
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
-
 std::vector<std::uint32_t> high_bits(const std::vector<std::uint32_t>& touched,
                                      std::uint32_t block_qubits) {
   std::vector<std::uint32_t> out;
@@ -51,29 +47,6 @@ OpEffect scale_effect(std::complex<double> factor) {
   effect.kind = OpEffect::Kind::Scale;
   effect.scale = factor;
   return effect;
-}
-
-// 单比特对角门在 bit=1 分支的乘性因子(bit=0 为 1;RZ 两分支都非 1)。
-std::complex<double> diagonal_factor_hi(const GateOp& op) {
-  constexpr double kPi = 3.14159265358979323846;
-  switch (op.type) {
-    case GateType::Z:
-      return {-1.0, 0.0};
-    case GateType::S:
-      return {0.0, 1.0};
-    case GateType::SDG:
-      return {0.0, -1.0};
-    case GateType::T:
-      return std::polar(1.0, kPi / 4.0);
-    case GateType::TDG:
-      return std::polar(1.0, -kPi / 4.0);
-    case GateType::P:
-      return std::polar(1.0, op.params[0]);
-    case GateType::RZ:
-      return std::polar(1.0, op.params[0] / 2.0);
-    default:
-      throw_invalid("diagonal_factor_hi: not a single-qubit diagonal gate");
-  }
 }
 
 // 操作模板(按最终 Inner 局部化;select = condition 位中未被
@@ -151,13 +124,8 @@ StageOp make_template(const GateOp& op, std::size_t orig_index,
   if (op.qubits.size() != 1 || select.size() != 1 || select[0] != op.qubits[0]) {
     throw_invalid("internal: diagonal select must be the single outer qubit");
   }
-  if (op.type == GateType::RZ) {
-    tmpl.effects[0] = scale_effect(std::polar(1.0, -op.params[0] / 2.0));
-    tmpl.effects[1] = scale_effect(diagonal_factor_hi(op));
-  } else {
-    tmpl.effects[0] = scale_effect({1.0, 0.0});
-    tmpl.effects[1] = scale_effect(diagonal_factor_hi(op));
-  }
+  tmpl.effects[0] = scale_effect(diagonal_factor_lo(op));
+  tmpl.effects[1] = scale_effect(diagonal_factor_hi(op));
   return tmpl;
 }
 

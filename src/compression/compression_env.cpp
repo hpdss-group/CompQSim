@@ -55,43 +55,54 @@ bool identity_excluded(const char* name) {
 }  // namespace
 
 CompressionEnvironmentDescription describe_compression_environment() {
-  CompressionEnvironmentDescription result;
-  const auto entry = [](const char* name, bool retired) {
-    CompressionEnvEntry out;
-    out.name = name;
-    if (const char* value = std::getenv(name)) out.value = value;
-    out.retired = retired;
-    out.in_digest = !retired && !digest_local_only(name);
-    out.in_identity = !retired && !identity_excluded(name);
-    return out;
+  // 单次捕获:每个变量只 getenv 一次,条目/退役检查/布尔校验/摘要/身份
+  // 共用这一份读数(env 中途变更不会拼出混合快照)。
+  struct Captured {
+    const char* name;
+    bool retired;
+    bool present;
+    std::string value;
   };
-  for (const char* name : kRetiredEnvVars) result.entries.push_back(entry(name, true));
-  for (const char* name : kFlags) result.entries.push_back(entry(name, false));
-  for (const char* name : kStringFlags) result.entries.push_back(entry(name, false));
+  std::vector<Captured> captured;
+  const auto capture = [&captured](const char* name, bool retired) {
+    const char* value = std::getenv(name);
+    captured.push_back({name, retired, value != nullptr, value != nullptr ? value : ""});
+  };
+  for (const char* name : kRetiredEnvVars) capture(name, true);
+  for (const char* name : kFlags) capture(name, false);
+  for (const char* name : kStringFlags) capture(name, false);
 
-  for (const char* name : kRetiredEnvVars) {
-    if (std::getenv(name)) {
+  CompressionEnvironmentDescription result;
+  for (const Captured& item : captured) {
+    CompressionEnvEntry entry;
+    entry.name = item.name;
+    entry.value = item.value;
+    entry.retired = item.retired;
+    entry.in_digest = !item.retired && !digest_local_only(item.name);
+    entry.in_identity = !item.retired && !identity_excluded(item.name);
+    result.entries.push_back(std::move(entry));
+  }
+  for (const Captured& item : captured) {
+    if (item.retired && item.present) {
       result.ok = false;
-      result.retired_present = name;
-      result.error = std::string("retired compression switch is set: ") + name;
+      result.retired_present = item.name;
+      result.error = std::string("retired compression switch is set: ") + item.name;
       return result;
     }
   }
-  for (const auto& item : result.entries) {
+  for (const Captured& item : captured) {
     if (item.retired) continue;
-    const char* value = std::getenv(item.name.c_str());
     bool is_flag = false;
     for (const char* flag : kFlags)
       if (item.name == flag) is_flag = true;
-    if (is_flag && value && !boolean_value(value)) {
+    if (is_flag && item.present && !boolean_value(item.value.c_str())) {
       result.ok = false;
-      result.error = item.name + " must be 0 or 1";
+      result.error = std::string(item.name) + " must be 0 or 1";
       return result;
     }
   }
   // Startup digest canonical form: retired names with empty values first, then
-  // every in-digest entry in table order. Unchanged from the original
-  // validate_compression_environment() so cross-rank digests stay comparable.
+  // every in-digest entry in table order (cross-rank comparable).
   std::string canonical;
   std::string identity_canonical;
   for (const auto& item : result.entries) {
@@ -101,18 +112,6 @@ CompressionEnvironmentDescription describe_compression_environment() {
   }
   result.digest = fnv_bytes(canonical);
   result.identity_digest = fnv_bytes(identity_canonical);
-  return result;
-}
-
-StartupCheck validate_compression_environment() {
-  StartupCheck result;
-  const CompressionEnvironmentDescription description = describe_compression_environment();
-  if (!description.ok) {
-    result.ok = false;
-    result.error = description.error;
-    return result;
-  }
-  result.digest = description.digest;
   return result;
 }
 
@@ -233,17 +232,17 @@ TemplateHintsParse parse_template_hints(const std::string& path,
   return result;
 }
 
-bool norm_audit_enabled() {
-  const auto* value = std::getenv("COMPQSIM_NORM_AUDIT");
-  return value && std::strcmp(value, "1") == 0;
-}
-
-RuntimeSwitches snapshot_runtime_switches() {
+RuntimeSwitches runtime_switches(const CompressionEnvironmentDescription& description) {
   RuntimeSwitches switches;
-  switches.norm_audit = norm_audit_enabled();
-  if (const char* trace = std::getenv("COMPQSIM_RUNTIME_TRACE");
-      trace != nullptr && *trace != '\0')
-    switches.trace_path = trace;
+  for (const CompressionEnvEntry& entry : description.entries) {
+    if (entry.name == "COMPQSIM_NORM_AUDIT") {
+      switches.norm_audit = entry.value == "1";
+    } else if (entry.name == "COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY") {
+      switches.dither_key_replay = entry.value == "1";
+    } else if (entry.name == "COMPQSIM_RUNTIME_TRACE" && !entry.value.empty()) {
+      switches.trace_path = entry.value;
+    }
+  }
   return switches;
 }
 

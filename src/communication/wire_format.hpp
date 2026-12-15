@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "compression/block_format.hpp"
+#include "compression/envelope_format.hpp"
 
 namespace compqsim {
 namespace communication {
@@ -30,6 +31,12 @@ constexpr std::uint16_t kWireVersion = 3;
 // 消息头:固定 13 字节(magic u32, version u16, type u8, count u16, payload_len u32)。
 constexpr std::size_t kMessageHeaderSize = 13;
 // 块信封前缀尺寸与 codec 注册表见 compression/envelope_format.hpp。
+
+// 跨卡别名 owner 包的整帧尺寸(消息头 + 信封前缀 + 别名参数):准入计价
+// 的接收方/发送方口径共用此式。
+inline constexpr std::size_t kAliasEnvelopeBytes =
+    kMessageHeaderSize + compression::kEnvelopePrefixSize +
+    compression::kOrbitAliasParamsBytes;
 
 // 单块包上界 = 消息头 + 信封 + max(Raw 字节, 请求 codec 编码上界)
 // (回退载荷是 raw 字节,可超过 原生编码上界 —— 与 runtime 容量校验同式)。

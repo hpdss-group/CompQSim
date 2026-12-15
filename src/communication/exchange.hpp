@@ -72,7 +72,10 @@ class ExchangeOperation {
  public:
   ExchangeOperation() = default;
   ExchangeOperation(ExchangeOperation&&) noexcept = default;
-  ExchangeOperation& operator=(ExchangeOperation&&) noexcept = default;
+  // 移动赋值禁用:默认赋值会直接销毁旧 Impl 而不走 abandon()(pending
+  // 语义状态机被绕过:在途请求不毒化、轮计数不关闭)。接管操作只能经
+  // 移动构造(归零源对象),放弃只能经析构(异常展开路径)。
+  ExchangeOperation& operator=(ExchangeOperation&&) noexcept = delete;
   ExchangeOperation(const ExchangeOperation&) = delete;
   ExchangeOperation& operator=(const ExchangeOperation&) = delete;
   ~ExchangeOperation();  // pending 析构 = 异常展开路径(状态机);余为 no-op

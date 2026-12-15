@@ -55,7 +55,7 @@ namespace comm = compqsim::communication;
 namespace {
 
 // 把 Raw 编码状态按布局拼回全态向量(解码与写回同一布局规则的读取侧)。
-std::vector<C> state_to_vector(const compqsim::CompressedState& state) {
+std::vector<C> state_to_vector(compqsim::CompressedState& state) {
   const StateLayout& layout = state.layout();
   std::vector<C> out(std::size_t{1} << layout.num_qubits, C(0.0, 0.0));
   std::vector<StateAmplitude> decoded(layout.block_amplitudes());
@@ -82,7 +82,7 @@ struct BlockedRun {
 // 驱动级组合(与 simulate 生产路径同一 execute_distributed;R=1 分片)。
 BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
   const ExecutionPlan p = plan(circuit, options, 1);
-  auto context = compqsim::create_execution_context(options, p);
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   initialize_state(state, options, *context);
 
@@ -90,7 +90,8 @@ BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
   cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
                                                 p.layout.block_qubits);
   comm::MpiBlockExchange exchange(cfg);
-  { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler); }
+  { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler,
+                                  compqsim::compression::RuntimeSwitches{}); }
   return BlockedRun{std::move(state), std::move(context)};
 }
 
@@ -106,7 +107,7 @@ TEST_CASE("completed raw stages count every payload and envelope without initial
   const Options options = make_options(1, 2);
   const auto planned = plan(circuit, options, 1);
   REQUIRE(planned.stages.size() >= 2);
-  const auto run = run_blocked(circuit, options);
+  auto run = run_blocked(circuit, options);
   const auto& stages = run.context->stats().stage_storage;
   REQUIRE(stages.size() == planned.stages.size());
   const std::uint64_t raw_bytes = (std::uint64_t{1} << 3) * sizeof(StateAmplitude);
@@ -131,7 +132,7 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
                               .build();
   const Options options = make_options(2, 4);
 
-  const BlockedRun run = run_blocked(circuit, options);
+  BlockedRun run = run_blocked(circuit, options);
   const std::vector<C> got = state_to_vector(run.state);
   compqsim::test::require_fp32_amplitudes_close(got, run_reference(circuit));
   compqsim::test::require_fp32_amplitudes_close(got, compqsim::test::dense_hip(circuit));
@@ -171,7 +172,7 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
   // mixing 高位 {1} 与 {2} 不能同段(b=1,g=2 ⇒ |inner|≤1)→ 必然分段
   //(写回→再物化);t(1) 为对角门不参与分段。不钉确切段数(分裂形状)。
   REQUIRE(p.stages.size() >= 2);
-  auto context = compqsim::create_execution_context(options, p);
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   initialize_state(state, options, *context);
 
@@ -189,7 +190,8 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
   cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
                                                 p.layout.block_qubits);
   comm::MpiBlockExchange exchange(cfg);
-  { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler); }
+  { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler,
+                                  compqsim::compression::RuntimeSwitches{}); }
   compqsim::test::require_fp32_amplitudes_close(state_to_vector(state), run_reference(circuit));
 }
 
@@ -197,8 +199,8 @@ TEST_CASE("blocked raw execution is deterministic", "[runtime][raw]") {
   const Circuit circuit = CircuitBuilder(4).h(0).cnot(0, 2).t(3).swap(1, 2).build();
   const Options options = make_options(2, 3);
 
-  const BlockedRun a = run_blocked(circuit, options);
-  const BlockedRun b = run_blocked(circuit, options);
+  BlockedRun a = run_blocked(circuit, options);
+  BlockedRun b = run_blocked(circuit, options);
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
     CHECK(std::memcmp(a.state.host_materialize(id),
                       b.state.host_materialize(id),
@@ -213,7 +215,7 @@ TEST_CASE("published outputs survive subsequent group encodes", "[runtime][raw]"
   const Circuit circuit = CircuitBuilder(4).h(0).cnot(0, 2).t(1).swap(1, 3).build();
   const Options options = make_options(2, 3);
   const ExecutionPlan p = plan(circuit, options, 1);
-  auto context = compqsim::create_execution_context(options, p);
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   initialize_state(state, options, *context);
 
@@ -251,8 +253,8 @@ TEST_CASE("window admission path leaves outputs byte-identical", "[runtime][raw]
   Options budgeted = unbudgeted;
   budgeted.window_host_budget_mb = 64;  // 足额:不缩窗,仅启用准入路径
 
-  const BlockedRun a = run_blocked(circuit, unbudgeted);
-  const BlockedRun b = run_blocked(circuit, budgeted);
+  BlockedRun a = run_blocked(circuit, unbudgeted);
+  BlockedRun b = run_blocked(circuit, budgeted);
   REQUIRE(a.state.layout().num_blocks() == b.state.layout().num_blocks());
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
     REQUIRE(a.state.read_held(id).meta.payload_len ==
@@ -280,8 +282,8 @@ TEST_CASE("window budget activation leaves published outputs byte-identical",
   Options narrow = wide;
   narrow.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
 
-  const BlockedRun a = run_blocked(circuit, wide);
-  const BlockedRun b = run_blocked(circuit, narrow);
+  BlockedRun a = run_blocked(circuit, wide);
+  BlockedRun b = run_blocked(circuit, narrow);
   compqsim::test::require_budget_equivalence(a, b);
   const auto& rounds_a = a.context->stats().encode_round_error_bounds;
   const auto& rounds_b = b.context->stats().encode_round_error_bounds;
@@ -305,7 +307,7 @@ TEST_CASE("different block/group splits agree within tolerance", "[runtime][raw]
   const std::vector<std::pair<std::size_t, std::size_t>> configs = {
       {1, 3}, {2, 4}, {3, 5}, {6, 6}};
   for (const auto& [b, g] : configs) {
-    const BlockedRun run = run_blocked(circuit, make_options(b, g));
+    BlockedRun run = run_blocked(circuit, make_options(b, g));
     compqsim::test::require_fp32_amplitudes_close(state_to_vector(run.state), want);
   }
 }
@@ -322,12 +324,12 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
   const Options options = make_options(1, 2);
 
   // 基准:完整计划执行。
-  const BlockedRun baseline_run = run_blocked(circuit, options);
-  const auto& baseline = baseline_run.state;
+  BlockedRun baseline_run = run_blocked(circuit, options);
+  auto& baseline = baseline_run.state;
 
   // 另一状态:先执行,再用“结构非法的计划”(第二段效果位号越界)执行
   // ——执行前验证在任何交换/提交之前抛出,状态保持已提交内容。
-  const BlockedRun run = run_blocked(circuit, options);
+  BlockedRun run = run_blocked(circuit, options);
   auto& state = const_cast<compqsim::CompressedState&>(run.state);
   ExecutionPlan full = plan(circuit, options, 1);
   ExecutionPlan sabotaged;
@@ -341,12 +343,12 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
   cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
                                                 full.layout.block_qubits);
   comm::MpiBlockExchange exchange(cfg);
-  auto context = compqsim::create_execution_context(options, full);
+  auto context = compqsim::create_execution_context(options, full, {}, compqsim::compression::RuntimeSwitches{});
   REQUIRE_THROWS_AS(
       [&] {
         const compqsim::WindowScheduler scheduler(state.shard_size());
         compqsim::execute_distributed(sabotaged, state, options, *context, exchange,
-                                      scheduler);
+                                      scheduler, compqsim::compression::RuntimeSwitches{});
       }(),
       std::invalid_argument);
   for (compqsim::BlockId id = 0; id < state.layout().num_blocks(); ++id) {
@@ -368,7 +370,7 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
   options.device_memory_budget_mb = 8;
 
   const ExecutionPlan p = plan(circuit, options, 1);
-  auto context = compqsim::create_execution_context(options, p);
+  auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
   const auto spills_before = compqsim::memory::MemoryManager::instance().device_spill_count();
   REQUIRE_THROWS_AS(initialize_state(state, options, *context), std::invalid_argument);

@@ -1,4 +1,5 @@
 #include "compqsim/options.hpp"
+#include "core/errors.hpp"
 
 #include <cmath>
 #include <limits>
@@ -9,10 +10,6 @@
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 // MiB → 字节的换算不得溢出 size_t。
 constexpr std::size_t kMaxBudgetMb = std::numeric_limits<std::size_t>::max() >> 20;

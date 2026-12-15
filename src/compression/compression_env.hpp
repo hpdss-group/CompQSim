@@ -10,12 +10,6 @@
 
 namespace compqsim::compression {
 
-struct StartupCheck {
-  bool ok = true;
-  std::string error;
-  std::uint64_t digest = 0;
-};
-
 // Single registry of retired experiment switches (formerly-default paths are
 // now compiled in; setting any of these is a startup error, not a silent
 // no-op). Shared by compression_env validation and the HIP execution
@@ -45,11 +39,6 @@ inline constexpr const char* kRetiredEnvVars[] = {
     "COMPQSIM_S3_MPI_READY_RETRY", "COMPQSIM_S3_GATE_BEFORE_ADMIT",
     "COMPQSIM_S3_RECEIVE_READY", "COMPQSIM_MPI_READY_TRACE"};
 
-// Rejects retired production switches (now compiled in), validates the values
-// of the remaining performance/diagnostic variables and returns a stable digest
-// of their normalized state.
-StartupCheck validate_compression_environment();
-
 // One effective-compression-configuration table shared by the MPI startup
 // digest and the experiment identity. `in_digest` entries must agree across
 // ranks; `in_identity` entries are pinned in a benchmark run manifest and its
@@ -74,8 +63,10 @@ struct CompressionEnvironmentDescription {
   std::vector<CompressionEnvEntry> entries;
 };
 
-// Builds the table above from the current environment. When a retired switch
-// is set, ok=false and digests stay zero (same contract as the startup check).
+// Builds the table above from the current environment, capturing every
+// variable exactly once: digest, identity and the runtime switches derived
+// below all come from this single read. When a retired switch is set,
+// ok=false and digests stay zero.
 CompressionEnvironmentDescription describe_compression_environment();
 
 struct TemplateHintPhase {
@@ -114,19 +105,19 @@ TemplateHintsParse parse_template_hints(const std::string& path,
 
 std::uint64_t combine_startup_digest(std::uint64_t a, std::uint64_t b);
 
-// Diagnostic stage norm audit; default off and included in the startup
-// digest. Pure environment read (describe stays read-only); the driver
-// resolves it once per simulate and threads it through the stage config.
-bool norm_audit_enabled();
-
-// Per-simulate snapshot of the runtime switches the execution path needs.
-// trace_path is rank-local (excluded from the startup digest by design);
-// norm_audit is digest-covered. The owning string keeps the trace path
-// alive for the whole run; later environment changes do not affect it.
+// Per-simulate runtime switches the execution path needs, derived from the
+// one captured CompressionEnvironmentDescription (see describe_ above):
+// the startup digest, the experiment identity and this snapshot therefore
+// always describe the same environment read. trace_path is rank-local
+// (excluded from the startup digest by design); norm_audit is
+// digest-covered; dither_key_replay changes compression results
+// (identity-covered, digest-local). The owning string keeps the trace
+// path alive for the whole run; later environment changes do not affect it.
 struct RuntimeSwitches {
   bool norm_audit = false;
+  bool dither_key_replay = false;
   std::optional<std::string> trace_path;
 };
-RuntimeSwitches snapshot_runtime_switches();
+RuntimeSwitches runtime_switches(const CompressionEnvironmentDescription& description);
 
 }  // namespace compqsim::compression

@@ -1,4 +1,5 @@
 #include "runtime/group_operation.hpp"
+#include "core/errors.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -14,10 +15,6 @@
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 }  // namespace
 

@@ -86,8 +86,9 @@ class CompressedState {
   std::uint64_t initial_block_count() const noexcept;
   BlockId initial_block_id(std::uint64_t k) const;
 
-  // 宿主侧取回(Device 驻留块先降级 D→H;逻辑内容不变)。
-  const std::byte* host_materialize(BlockId id) const;
+  // 宿主侧取回(Device 驻留块先降级 D→H;逻辑内容不变,驻留层级可变,
+  // 故非 const)。
+  const std::byte* host_materialize(BlockId id);
 
   // 记录当前组待提交新载荷字节数(峰值统计;仅契约/统计构建)。
   void note_transient(std::uint64_t pending_bytes);

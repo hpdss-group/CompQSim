@@ -47,7 +47,7 @@ ContextAndPlan make_context_and_plan(std::uint64_t host_budget_mb = 0) {
   options.group_qubits = 4;
   const auto circuit = compqsim::CircuitBuilder(5).h(0).cnot(0, 4).build();
   auto planned = compqsim::plan(circuit, options, 1);
-  return {compqsim::create_execution_context(options, planned), std::move(planned), options};
+  return {compqsim::create_execution_context(options, planned, {}, compqsim::compression::RuntimeSwitches{}), std::move(planned), options};
 }
 
 std::unique_ptr<compqsim::ExecutionContext> make_context(
@@ -272,7 +272,7 @@ TEST_CASE("ledger rejects template candidate and reuses the prepared generic pac
   options.fidelity_error_budget = 1e-8;
   const auto planned =
       compqsim::plan(compqsim::CircuitBuilder(16).h(0).build(), options, 1);
-  auto context = compqsim::create_execution_context(options, planned);
+  auto context = compqsim::create_execution_context(options, planned, {}, compqsim::compression::RuntimeSwitches{});
   compqsim::compression::ErrorController controller(1e-8, 1,
                                                     compqsim::FidelityStrategy::kTriangle);
   const auto trial = controller.proposal();

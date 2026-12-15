@@ -375,6 +375,12 @@ TEST_CASE("admission participation mismatch rejects every rank at startup (np>=2
   // before any exchange; the test timeout turns a hang into a failure.
   const World w = world();
   if (w.size < 2) return;
+#if COMPQSIM_CONTRACT_CHECKS
+  // 契约构建恒参与准入集体(admission_participates 在 contract=true 时恒真),
+  // 两 rank 的参与位与摘要必然一致,负例前提不成立——该拒绝只在正式构建
+  // (参与位随预算分化)有意义,与 HEAD 的参与位设计一致。
+  return;
+#endif
   const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   const auto expect_digest_mismatch = [&](const Options& local) {
     bool threw = false;

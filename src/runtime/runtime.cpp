@@ -1,4 +1,5 @@
 #include "runtime/runtime.hpp"
+#include "core/errors.hpp"
 
 #include <cstring>
 #include <stdexcept>
@@ -14,10 +15,6 @@
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 struct HostScratchLease {
   std::string key;
@@ -39,8 +36,7 @@ void check_host_budget(const Options& options,
     return;
   }
   auto& manager = memory::MemoryManager::instance();
-  const std::uint64_t meta_overhead =
-      block_count * (sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*));
+  const std::uint64_t meta_overhead = block_count * memory::kBlockMetaOverheadBytes;
   const auto total_required = [&] {
     const memory::HostUsage host = manager.host_usage();
     return host.occupied_bytes() + pending_bytes + meta_overhead;

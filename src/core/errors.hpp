@@ -22,4 +22,11 @@ class UniformConfigError : public std::invalid_argument {
       : std::invalid_argument("compqsim: " + what) {}
 };
 
+// 守卫失败的统一抛出点(前缀 "compqsim: " 单一定义;memory 模块的
+// "compqsim: memory: " 前缀与 alias 提案的 logic_error 是刻意不同的
+// 契约,各自保留本地 helper)。
+[[noreturn]] inline void throw_invalid(const std::string& what) {
+  throw std::invalid_argument("compqsim: " + what);
+}
+
 }  // namespace compqsim

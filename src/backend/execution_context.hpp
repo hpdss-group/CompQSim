@@ -23,6 +23,7 @@
 #include <stdexcept>
 
 #include "backend/executor.hpp"
+#include "backend/query_context.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
 #include "compression/alias_selection.hpp"
@@ -75,23 +76,6 @@ struct CompressionCounters {
   std::uint64_t stock_prepared = 0;
   std::uint64_t stock_committed = 0;
   std::uint64_t stock_discarded = 0;
-};
-
-// 查询侧窄接口:结果层只依赖单块上传/解码/读回/同步与 Alias 旋转,
-// 不依赖编码、门执行或组质量等执行面。ExecutionContext 实现之;
-// 结果(HttpResult)持有本接口的自有指针(延迟创建,寿命越过 simulate)。
-struct QueryContext {
-  virtual ~QueryContext() = default;
-  virtual void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
-                            const std::byte* payload, std::uint64_t len) = 0;
-  virtual void upload_block_device(std::uint64_t rank, const compression::BlockMeta& meta,
-                                   const void* device_payload, std::uint64_t len) = 0;
-  virtual void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) = 0;
-  virtual void apply_orbit_alias(std::uint64_t, const compression::OrbitAliasParams&) {
-    throw std::logic_error("compqsim: orbit aliases require the HIP backend");
-  }
-  virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
-  virtual void synchronize() = 0;
 };
 
 class ExecutionContext : public QueryContext {
@@ -220,8 +204,8 @@ class ExecutionContext : public QueryContext {
 // (来源 = min(device_memory_budget_mb, 当前空闲 − 保留余量),超限列明细)。
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
-    const std::vector<compression::TemplateHintRecipe>& template_hints = {},
-    const compression::RuntimeSwitches* runtime_switches = nullptr);
+    const std::vector<compression::TemplateHintRecipe>& template_hints,
+    const compression::RuntimeSwitches& runtime_switches);
 
 // 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
 // Runtime 的资源)。链接期选择语义同上。

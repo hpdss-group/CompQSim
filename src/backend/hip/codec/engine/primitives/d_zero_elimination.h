@@ -75,7 +75,6 @@ static __device__ inline bool d_ZEencodebyteshort(const T* const in, const int i
     if (tid * bytesperthread - (csize - bytesperthread) > 0) {
       bmp &= ~(-1 << ((csize % bytesperthread + sizeof(type) - 1) / sizeof(type)));
     }
-    //if constexpr (sizeof(type) == 1) ((int*)bmout)[tid] = bmp;
     if constexpr (sizeof(type) == 1) {
       bmout[tid * 4] = bmp;
       bmout[tid * 4 + 1] = bmp >> 8;

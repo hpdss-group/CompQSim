@@ -32,11 +32,9 @@ using native_codec::detail::d_QABS_4;
 
 // Production algorithm selection is compiled in (Real wire, templates and
 // the dither routes are unconditional). The only remaining environment
-// switch in this codec is deterministic dither key replay (golden baseline).
-bool enabled(const char* key) {
-  const auto* value=std::getenv(key);
-  return value && std::strcmp(value,"1")==0;
-}
+// switch in this codec is deterministic dither key replay (golden
+// baseline); it arrives via the RuntimeSwitches snapshot threaded through
+// the HipExecutionContext constructor, never by re-reading the environment.
 
 constexpr unsigned kIn = compression::real_wire::amplitudes;
 using Reload = real::RealDecodeItem;
@@ -130,8 +128,9 @@ bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
 struct NativeStructureCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
   Impl(std::size_t count,hipStream_t queue,
-       std::vector<compression::TemplateHintRecipe> template_hints)
-      : count(count), real_workspace(count,queue,true),
+       std::vector<compression::TemplateHintRecipe> template_hints,
+       bool dither_key_replay)
+      : count(count), real_workspace(count,queue,true,dither_key_replay),
         prekey_route(count,queue,true,bool(real_workspace.encoder)),
         results(count), template_hints(std::move(template_hints)) {}
 
@@ -156,8 +155,10 @@ struct NativeStructureCodec::Impl {
 };
 
 NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stream,
-                                           std::vector<compression::TemplateHintRecipe> template_hints)
-    : impl_(std::make_unique<Impl>(capacity,stream,std::move(template_hints))) {
+                                           std::vector<compression::TemplateHintRecipe> template_hints,
+                                           bool dither_key_replay)
+    : impl_(std::make_unique<Impl>(capacity,stream,std::move(template_hints),
+                                   dither_key_replay)) {
   impl_->templates=std::make_unique<TemplateEngine>(capacity,stream,std::move(impl_->template_hints));
 }
 NativeStructureCodec::~NativeStructureCodec()=default;

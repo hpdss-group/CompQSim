@@ -186,22 +186,21 @@ TEST_CASE("native capability matrix enforces the final geometry domain",
           "[planner][bound][matrix]") {
   Options options;
   options.codec = "native";
-  PlanConfig config;
-  config.block_qubits = 16;
-  CHECK(compression::validate_native_matrix(options, 32, config, 65536).ok);
-  config.block_qubits = 10;  // 2^(32-10) blocks > 65536
-  CHECK_FALSE(compression::validate_native_matrix(options, 32, config, 1u << 22).ok);
-  config.block_qubits = 28;  // block width above the native domain
-  CHECK_FALSE(compression::validate_native_matrix(options, 32, config, 16).ok);
-  config.block_qubits = 16;
+  std::uint32_t block_qubits = 16;
+  CHECK(compression::validate_native_matrix(options, 32, block_qubits, 65536).ok);
+  block_qubits = 10;  // 2^(32-10) blocks > 65536
+  CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 1u << 22).ok);
+  block_qubits = 28;  // block width above the native domain
+  CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 16).ok);
+  block_qubits = 16;
   options.fidelity_error_budget = 0.0;
-  CHECK_FALSE(compression::validate_native_matrix(options, 20, config, 16).ok);
+  CHECK_FALSE(compression::validate_native_matrix(options, 20, block_qubits, 16).ok);
   options.fidelity_error_budget = 0.001;
-  CHECK_FALSE(compression::validate_native_matrix(options, 33, config, 16).ok);
-  config.block_qubits = 20;  // 2^(33-20) still accepted by geometry, n is not
-  CHECK_FALSE(compression::validate_native_matrix(options, 33, config, 8192).ok);
+  CHECK_FALSE(compression::validate_native_matrix(options, 33, block_qubits, 16).ok);
+  block_qubits = 20;  // 2^(33-20) still accepted by geometry, n is not
+  CHECK_FALSE(compression::validate_native_matrix(options, 33, block_qubits, 8192).ok);
   Options raw = options;
   raw.codec = "raw";
-  config.block_qubits = 28;
-  CHECK(compression::validate_native_matrix(raw, 32, config, 16).ok);
+  block_qubits = 28;
+  CHECK(compression::validate_native_matrix(raw, 32, block_qubits, 16).ok);
 }

@@ -113,7 +113,9 @@ TemplateHintsParse parse_template_hints(const std::string& path,
 
 std::uint64_t combine_startup_digest(std::uint64_t a, std::uint64_t b);
 
-// Diagnostic stage norm audit; default off and included in the startup digest.
+// Diagnostic stage norm audit; default off and included in the startup
+// digest. Pure environment read (describe stays read-only); the driver
+// resolves it once per simulate and threads it through the stage config.
 bool norm_audit_enabled();
 
 }  // namespace compqsim::compression

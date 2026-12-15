@@ -218,10 +218,6 @@ StageAssessment assess_stage(const CertifiedStageLimits& limits,
   result.certified_gain = result.packet && (!result.stage_gain || result.keep_raw ||
       certified_stage_common_gain(limits, raw, slots, result.gain));
   result.audit = result.keep_raw || result.use_gain;
-  if (result.stage_gain) {
-    result.gain_residual_cap = cap >= 0.L ? cap :
-        uw::stage_gain_residual_cap(limits.direction, limits.slope, limits.hi);
-  }
   return result;
 }
 

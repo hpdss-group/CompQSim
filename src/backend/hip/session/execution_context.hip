@@ -17,6 +17,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,12 +43,12 @@
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
-#include "runtime/window_scheduler.hpp"
+#include "core/schedule_math.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/codec/native_orbit_alias.hpp"
 
 #include "backend/hip/codec/planar_device_buffer.hpp"
-#include "communication/wire_format.hpp"
+#include "compression/envelope_format.hpp"
 #include "backend/hip/codec/native_structure_codec.hpp"
 #include "backend/hip/hip_error.hpp"
 #include "backend/hip/session/pinned_staging.hpp"
@@ -77,24 +78,67 @@ struct ContextMemoryProfile {
   }
 };
 
+// 计划几何的唯一计算点(构造器与内存估算共用):块宽校验、工作集位宽
+// 与振幅数。同一输入快照必得同一几何与同一拒绝(异常消息不变)。
+struct ContextGeometry {
+  std::uint32_t block_qubits = 0;
+  std::uint64_t block_amplitudes = 0;
+  std::uint32_t ws_qubits = 0;
+  std::uint64_t ws_amplitudes = 0;
+};
+
+inline ContextGeometry context_geometry(const ExecutionPlan& plan) {
+  ContextGeometry geometry;
+  geometry.block_qubits = plan.layout.block_qubits;
+  if (geometry.block_qubits >= 29)
+    throw std::invalid_argument("compqsim: FP32 Raw block exceeds the u32 payload limit");
+  geometry.block_amplitudes = std::uint64_t{1} << geometry.block_qubits;
+  geometry.ws_qubits = geometry.block_qubits;
+  for (const Stage& stage : plan.stages)
+    geometry.ws_qubits = std::max(
+        geometry.ws_qubits,
+        geometry.block_qubits + static_cast<std::uint32_t>(stage.inner.size()));
+  if (geometry.ws_qubits >= 61)
+    throw std::invalid_argument("compqsim: workspace byte size overflows");
+  geometry.ws_amplitudes = std::uint64_t{1} << geometry.ws_qubits;
+  return geometry;
+}
+
+// 批宽选择的唯一搜索:几何上限与回退规则单点定义;可行性谓词由调用方
+// 注入(构造器:准入物理量+Host 容量;公开估算:预算房间),两处口径不变。
+inline std::size_t select_batch_width_for(
+    bool lossy, double fidelity_budget, std::uint64_t block_amplitudes,
+    std::uint64_t ws_amplitudes, const std::function<bool(std::size_t)>& fits) {
+  using backend::hip::PlanarCodec;
+  if (!lossy || fidelity_budget == 0.0) return 0;
+  // Multichunk blocks use the dedicated directory path without batch slots.
+  if (block_amplitudes > (std::uint64_t{1} << 16)) return 0;
+  const auto limit = std::min<std::uint64_t>(ws_amplitudes / block_amplitudes,
+                                             PlanarCodec::kNativeBatchBlocks);
+  for (std::size_t width = limit; width >= 4; width /= 2)
+    if (fits(width)) return width;
+  return 2;  // 小工作集仍需至少两槽(后续分配点会干净拒绝)
+}
+
+// 第二工作集决策的唯一实现:溢出保护与谓词注入同点定义。
+inline bool decide_second_bank(bool lossy, double fidelity_budget, bool multigroup,
+                               std::uint64_t ws_bytes, std::uint64_t base_device,
+                               const std::function<bool(std::uint64_t)>& fits_total) {
+  return lossy && fidelity_budget > 0.0 && multigroup &&
+         ws_bytes <= std::numeric_limits<std::uint64_t>::max() - base_device &&
+         fits_total(base_device + ws_bytes);
+}
+
 inline ContextMemoryProfile estimate_context_memory(const Options& options,
                                                     const ExecutionPlan& plan,
                                                     std::size_t batch_width) {
   ContextMemoryProfile profile;
   const auto workspace_layout = workspace_layout_for_options(options);
-  const std::uint32_t layout_b = plan.layout.block_qubits;
-  if (layout_b >= 29)
-    throw std::invalid_argument("compqsim: FP32 Raw block exceeds the u32 payload limit");
-  const std::uint64_t block_amplitudes = std::uint64_t{1} << layout_b;
+  const auto geometry = context_geometry(plan);
+  const std::uint32_t layout_b = geometry.block_qubits;
+  const std::uint64_t block_amplitudes = geometry.block_amplitudes;
   const std::uint64_t raw_block_bytes = block_amplitudes * sizeof(float2);
-  std::uint32_t ws_qubits = layout_b;
-  for (const Stage& stage : plan.stages)
-    ws_qubits = std::max(ws_qubits,
-                         layout_b + static_cast<std::uint32_t>(stage.inner.size()));
-  if (ws_qubits >= 61)
-    throw std::invalid_argument("compqsim: workspace byte size overflows");
-  const std::uint64_t ws_amplitudes = std::uint64_t{1} << ws_qubits;
-  profile.workspace_bytes = ws_amplitudes * sizeof(float2);
+  profile.workspace_bytes = geometry.ws_amplitudes * sizeof(float2);
   const bool lossy = compression::is_lossy_codec(options.codec);
   if (lossy) {
     profile.io_bytes = raw_block_bytes * std::max<std::size_t>(1, batch_width);
@@ -148,20 +192,12 @@ class HipExecutionContext : public ExecutionContext {
       if (std::getenv(retired))
         throw std::invalid_argument(std::string("compqsim: retired experiment option: ") + retired);
     }
-    layout_b_ = plan.layout.block_qubits;
-    if (layout_b_ >= 29) {
-      throw std::invalid_argument("compqsim: FP32 Raw block exceeds the u32 payload limit");
-    }
-    block_amplitudes_ = std::uint64_t{1} << layout_b_;
+    const auto geometry = context_geometry(plan);
+    layout_b_ = geometry.block_qubits;
+    block_amplitudes_ = geometry.block_amplitudes;
     raw_block_bytes_ = block_amplitudes_ * sizeof(float2);
-    ws_qubits_ = layout_b_;
-    for (const Stage& stage : plan.stages) {
-      ws_qubits_ = std::max(ws_qubits_, layout_b_ + static_cast<std::uint32_t>(stage.inner.size()));
-    }
-    if (ws_qubits_ >= 61) {
-      throw std::invalid_argument("compqsim: workspace byte size overflows");
-    }
-    ws_amplitudes_ = std::uint64_t{1} << ws_qubits_;
+    ws_qubits_ = geometry.ws_qubits;
+    ws_amplitudes_ = geometry.ws_amplitudes;
     ws_valid_amplitudes_ = ws_amplitudes_;
     ws_bytes_ = ws_amplitudes_ * sizeof(float2);
     ledger_key_ = "exec:" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
@@ -180,6 +216,8 @@ class HipExecutionContext : public ExecutionContext {
         manager.attach_device_allocator(options_.device_id,
                                          memory::create_device_allocator(options_.device_id));
       }
+      // 审计缓冲按估算口径在构造期分配(与 profile 的 diagnostic 字节同源
+      // 纯读);执行开关由单次模拟配置在 begin_compression_stage 透传覆盖。
       norm_audit_ = compression::norm_audit_enabled();
       if (norm_audit_) audit_result_.allocate(sizeof(double));
       const bool lossy = compression::is_lossy_codec(options_.codec);
@@ -193,10 +231,9 @@ class HipExecutionContext : public ExecutionContext {
         return layout_b_ + stage.inner.size() < plan.layout.num_qubits;
       });
       const auto base_device = profile.device_bytes(false);
-      const bool second_bank = lossy && options_.fidelity_error_budget > 0.0 &&
-          multigroup &&
-          ws_bytes_ <= std::numeric_limits<std::uint64_t>::max() - base_device &&
-          admission.fits(base_device + ws_bytes_);
+      const bool second_bank = decide_second_bank(
+          lossy, options_.fidelity_error_budget, multigroup, ws_bytes_, base_device,
+          [&](std::uint64_t total) { return admission.fits(total); });
       const auto resident_bytes = profile.device_bytes(second_bank);
       require_device_capacity(resident_bytes, admission);
       require_host_capacity(profile.host_bytes());
@@ -463,8 +500,6 @@ class HipExecutionContext : public ExecutionContext {
     }
     for (std::size_t i = 0; i < sizes[scalar]; ++i)
       submit_block_reload(*this, ranks[scalar][i], *buckets[scalar][i]);
-    ++bucket_reload_groups_;
-    bucket_reload_saved_dispatches_ += contiguous_dispatches - bucket_dispatches;
     return count;
   }
 
@@ -524,11 +559,11 @@ class HipExecutionContext : public ExecutionContext {
       throw std::logic_error("compqsim: alias publication requires a certified compression stage");
     const auto& limits = budget_ledger_.limits();
     if (group_bound_) require_finalize_slice(group, blocks.size());
-    // 全零组无预算快照:传空 credit,Trial 的观测未命中路径直接返回、不触碰它;
-    // 观测命中(实际编码组)时 credit 必非空(由同一 begin_group 建账保证,缺失抛错)。
+    // 全零组无账本活动组:观测未命中路径直接返回、不触碰账本;
+    // 观测命中(实际编码组)时活动组必存在(由同一 begin_group 建账保证,缺失抛错)。
     orbit_alias_trial_.finish_group(group, blocks,
         group_bound_ ? trial_quality_.data() + bound_slice_begin_ : nullptr,
-        group_credit_ ? &*group_credit_ : nullptr, limits, budget_ledger_.gain_cap());
+        limits, budget_ledger_.gain_cap(), budget_ledger_);
   }
 
   std::size_t finalize_cross_card_alias_group(
@@ -544,7 +579,7 @@ class HipExecutionContext : public ExecutionContext {
     // 返回应用数,预算拒绝返回 0,非法提案在修改前抛错。
     const auto result = compression::apply_alias_proposals(
         outputs, trial_quality_.data() + first, proposals, budget_ledger_.limits(),
-        budget_ledger_.gain_cap(), active_group_credit());
+        budget_ledger_.gain_cap(), budget_ledger_);
     return result.applied;
   }
 
@@ -563,7 +598,7 @@ class HipExecutionContext : public ExecutionContext {
     if (!exact_trial_) {
       const bool reserve = !cross_card_alias_ && orbit_alias_trial_.enabled() &&
                            orbit_alias_trial_.is_cross_group_owner(group);
-      group_credit_ = budget_ledger_.begin_group(reserve);
+      budget_ledger_.begin_group(reserve);
     }
   }
 
@@ -591,9 +626,8 @@ class HipExecutionContext : public ExecutionContext {
          i < bound_slice_begin_ + stage_blocks_per_group_; ++i)
       if (!quality_written_[static_cast<std::size_t>(i)])
         throw std::logic_error("compqsim: group quality not fully written");
-    if (group_credit_) {
-      budget_ledger_.commit(*group_credit_);
-      group_credit_.reset();
+    if (budget_ledger_.has_active()) {
+      budget_ledger_.commit();
     }
     group_bound_ = false;
   }
@@ -640,6 +674,9 @@ class HipExecutionContext : public ExecutionContext {
     limits.hi = stage.offer.norm_hi;
     limits.bound = stage.numeric_bound;
     budget_ledger_.begin_stage(limits, !exact, stage.numeric_bound);
+    norm_audit_ = stage.norm_audit;
+    if (norm_audit_ && audit_result_.data == nullptr)
+      audit_result_.allocate(sizeof(double));
     audit_stage_gate_before_energy_ = 0.0;
     audit_stage_gate_after_energy_ = 0.0;
     audit_gate_pending_ = false;
@@ -656,7 +693,6 @@ class HipExecutionContext : public ExecutionContext {
     stage_blocks_per_group_ = stage.blocks_per_group;
     stage_rank_count_ = stage.rank_count;
     group_bound_ = false;
-    group_credit_.reset();
     if (held_trial_blocks_ > trial_quality_.max_size()) {
       throw std::length_error("compqsim: trial quality stage size exceeds the vector limit");
     }
@@ -698,9 +734,8 @@ class HipExecutionContext : public ExecutionContext {
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
     unified_structure_rejected_=0;
     structure_stock_stats_={};
-    if (auto* codec = codecs_.codec()) codec->report_native_trial();
+    if (auto* codec = codecs_.codec()) codec->reset_budget_counters();
     if (structure_codec_) structure_codec_->report_trial();
-    bucket_reload_groups_ = bucket_reload_saved_dispatches_ = 0;
     if (group_bound_)
       throw std::logic_error("compqsim: trial quality taken with an active group");
     std::size_t written = 0;
@@ -774,7 +809,7 @@ class HipExecutionContext : public ExecutionContext {
       encoded=codecs_.codec()->encode_prepared(0, &final_moments);
     }
     if (prepared && !window.quote.sizes.empty() &&
-        communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=window.quote.sizes[slot])
+        compression::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=window.quote.sizes[slot])
       throw std::logic_error("compqsim: native byte quote disagrees with committed packet");
     if (prepared) ++window.next;
     if (encoded.quality.moments.nonfinite != 0)
@@ -812,7 +847,7 @@ class HipExecutionContext : public ExecutionContext {
   backend::hip::PlanarWindowBudget planar_window_budget() const {
     const auto& limits = budget_ledger_.limits();
     return {window_direction_, double(limits.lo), double(limits.hi),
-            budget_stage_energy_, budget_stage_amplitudes_, active_group_credit().available(),
+            budget_stage_energy_, budget_stage_amplitudes_, budget_ledger_.available(),
             limits.direction, limits.slope, budget_ledger_.gain_cap(), limits.bound};
   }
 
@@ -892,7 +927,7 @@ class HipExecutionContext : public ExecutionContext {
       compression::unified_window::Moments moments;
       for (std::size_t i=0; i<window.inputs.size(); ++i)
         moments.add(structure_codec_->at(i).quality.moments);
-      if (budget_ledger_.accepts(active_group_credit(), moments)) {
+      if (budget_ledger_.accepts(moments)) {
         window.structure_moments=moments;
       } else {
         window.use_structure=false;
@@ -1075,7 +1110,6 @@ class HipExecutionContext : public ExecutionContext {
     }
   }
 
-  bool norm_audit_enabled() const noexcept override { return norm_audit_; }
   void audit_begin_gate_group() override {
     if (!norm_audit_ || audit_gate_pending_) return;
     audit_gate_before_ = audit_energy(ws_valid_amplitudes_, gate_submission_stream());
@@ -1108,6 +1142,8 @@ class HipExecutionContext : public ExecutionContext {
     return a + b;
   }
 
+  // 常驻统计时钟(codec_*_ms 恒记录字段):恒调 steady_clock,不经
+  // profile_clock(其关时归零会改变正式构建 RunStats)。见 profile_clock.hpp。
   static double milliseconds_since(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   }
@@ -1168,21 +1204,13 @@ class HipExecutionContext : public ExecutionContext {
 
   std::size_t select_batch_width(const ExecutionPlan& plan,
                                  const DeviceAdmission& admission) const {
-    using backend::hip::PlanarCodec;
-    if (options_.fidelity_error_budget == 0.0) return 0;
-    // Multichunk blocks use the dedicated directory path without batch slots.
-    if (block_amplitudes_ > (std::uint64_t{1} << 16)) return 0;
-    const auto limit = std::min<std::uint64_t>(ws_amplitudes_ / block_amplitudes_,
-                                              PlanarCodec::kNativeBatchBlocks);
-    const auto fits = [&](std::size_t width) {
-      const auto profile = estimate_context_memory(options_, plan, width);
-      return admission.fits(profile.device_bytes(false)) &&
-          host_capacity_fits(profile.host_bytes());
-    };
-    for (std::size_t width = limit; width >= 4; width /= 2)
-      if (fits(width)) return width;
-    // Small workspaces still need at least two slots for the native codec.
-    return 2;
+    return select_batch_width_for(
+        compression::is_lossy_codec(options_.codec), options_.fidelity_error_budget,
+        block_amplitudes_, ws_amplitudes_, [&](std::size_t width) {
+          const auto profile = estimate_context_memory(options_, plan, width);
+          return admission.fits(profile.device_bytes(false)) &&
+                 host_capacity_fits(profile.host_bytes());
+        });
   }
 
   void verify_codec_allocation(std::uint64_t device_estimate, std::uint64_t host_estimate) const {
@@ -1404,7 +1432,6 @@ class HipExecutionContext : public ExecutionContext {
   std::vector<compression::CompressedBlock> remote_alias_owners_;
   std::size_t structure_capacity_ = 0;
   std::size_t batch_width_ = 0;
-  std::size_t bucket_reload_groups_ = 0, bucket_reload_saved_dispatches_ = 0;
   std::vector<backend::hip::NativeDecodeItem> native_reload_items_;
   const void* planar_source_ = nullptr;
   std::uint64_t result_token_ = 0;
@@ -1421,17 +1448,6 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t bound_slice_begin_ = 0;
   double window_direction_ = 0.;
   compression::WindowBudgetLedger budget_ledger_;
-  std::optional<compression::WindowBudgetLedger::GroupCredit> group_credit_;
-
-  const compression::WindowBudgetLedger::GroupCredit& active_group_credit() const {
-    if (!group_credit_)
-      throw std::logic_error("compqsim: lossy group budget not begun");
-    return *group_credit_;
-  }
-  compression::WindowBudgetLedger::GroupCredit& active_group_credit() {
-    return const_cast<compression::WindowBudgetLedger::GroupCredit&>(
-        static_cast<const HipExecutionContext&>(*this).active_group_credit());
-  }
   std::uint64_t unified_structure_rejected_ = 0;
 
   std::optional<stage_fidelity::CertifiedStageLimits> certified_stage_limits() const override {
@@ -1452,7 +1468,7 @@ class HipExecutionContext : public ExecutionContext {
       for (std::uint64_t i = begin; i < begin + count; ++i)
         moments.add(trial_quality_[static_cast<std::size_t>(i)].moments);
     }
-    if (!budget_ledger_.settle(active_group_credit(), moments))
+    if (!budget_ledger_.settle(moments))
       throw std::logic_error("unified window writeback exceeded its allowance");
   }
 
@@ -1476,27 +1492,16 @@ class HipExecutionContext : public ExecutionContext {
 }  // namespace
 
 ContextMemoryEstimate estimate_context_memory(const Options& options,
-                                              const ExecutionPlan& plan) {
-  using backend::hip::PlanarCodec;
+                                              const ExecutionPlan& plan,
+                                              const ContextMemorySnapshot& snapshot) {
   ContextMemoryEstimate result;
-  const std::uint32_t b = plan.layout.block_qubits;
-  if (b >= 29)
-    throw std::invalid_argument("compqsim: FP32 Raw block exceeds the u32 payload limit");
-  const std::uint64_t block_amplitudes = std::uint64_t{1} << b;
+  const auto geometry = context_geometry(plan);
+  const std::uint32_t b = geometry.block_qubits;
+  const std::uint64_t block_amplitudes = geometry.block_amplitudes;
   const bool lossy = compression::is_lossy_codec(options.codec);
-  const auto occupied_device = memory::MemoryManager::instance().device_occupied_bytes(
-      options.device_id >= 0 ? options.device_id : 0);
-  const std::uint64_t device_budget = options.device_memory_budget_mb
-      ? (std::uint64_t(options.device_memory_budget_mb) << 20)
-      : std::numeric_limits<std::uint64_t>::max();
-  const std::uint64_t device_room =
-      device_budget > occupied_device ? device_budget - occupied_device : 0;
-  const std::uint64_t host_budget = options.host_memory_budget_mb
-      ? (std::uint64_t(options.host_memory_budget_mb) << 20)
-      : std::numeric_limits<std::uint64_t>::max();
-  const std::uint64_t host_used =
-      memory::MemoryManager::instance().host_usage().occupied_bytes();
-  const std::uint64_t host_room = host_budget > host_used ? host_budget - host_used : 0;
+  // 房间全部来自调用方显式快照;未绑定设备时为总预算合法性上界(见头注释)。
+  const std::uint64_t device_room = snapshot.device_room_bytes;
+  const std::uint64_t host_room = snapshot.host_room_bytes;
 
   const auto base_profile = estimate_context_memory(options, plan, 0);
   const std::uint64_t ws_amplitudes = base_profile.workspace_bytes / sizeof(float2);
@@ -1509,24 +1514,13 @@ ContextMemoryEstimate estimate_context_memory(const Options& options,
     return profile.device_bytes(false) <= device_room &&
            profile.host_bytes() <= host_room;
   };
-  std::size_t width = 0;
-  if (lossy && options.fidelity_error_budget > 0.0 &&
-      block_amplitudes <= (std::uint64_t{1} << 16)) {
-    const auto limit = std::min<std::uint64_t>(
-        ws_amplitudes / block_amplitudes, PlanarCodec::kNativeBatchBlocks);
-    for (std::size_t candidate = limit; candidate >= 4; candidate /= 2) {
-      if (fits(candidate)) {
-        width = candidate;
-        break;
-      }
-    }
-    if (!width) width = 2;  // context will reject cleanly if even this fails
-  }
+  const std::size_t width = select_batch_width_for(
+      lossy, options.fidelity_error_budget, block_amplitudes, ws_amplitudes, fits);
   const auto profile = estimate_context_memory(options, plan, width);
-  const bool second_bank = lossy && options.fidelity_error_budget > 0.0 && multigroup &&
-      profile.workspace_bytes <=
-          std::numeric_limits<std::uint64_t>::max() - profile.device_bytes(false) &&
-      profile.device_bytes(false) + profile.workspace_bytes <= device_room;
+  const bool second_bank = decide_second_bank(
+      lossy, options.fidelity_error_budget, multigroup, profile.workspace_bytes,
+      profile.device_bytes(false),
+      [&](std::uint64_t total) { return total <= device_room; });
   result.device_bytes = profile.device_bytes(second_bank);
   result.host_bytes = profile.host_bytes();
   result.batch_width = width;

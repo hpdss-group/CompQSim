@@ -68,8 +68,6 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   std::vector<MPI_Status> statuses_;  // 仅契约构建填充
   bool posted_ = false;
   bool requests_done_ = false;
-  bool receives_done_ = false;
-  bool received_taken_ = false;
 
   std::string ledger_key = "exchange:" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
   ~Op() override {
@@ -179,39 +177,6 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     return true;
   }
 
-  bool receives_ready() override {
-    // Completing a receive subset would replace its final Testall statuses;
-    // checked builds keep the original collective/length-validation path.
-    if constexpr (kContractChecks) return false;
-    if (ex->size == 1 || finished || !posted_ || received_taken_) return false;
-    if (receives_done_) return true;
-    int ready = requests_done_ || incoming.empty();
-    // Receives occupy the request prefix; incoming stays intact until take_received().
-    if (!ready && MPI_Testall(static_cast<int>(incoming.size()), requests.data(),
-                             &ready, MPI_STATUSES_IGNORE) != MPI_SUCCESS)
-      fail_job("MPI_Testall failed while completing exchange receives");
-    if (!ready) return false;
-    receives_done_ = true;
-    return true;
-  }
-
-  std::vector<compression::CompressedBlock> take_received() override {
-    if (kContractChecks || ex->size == 1 || finished || received_taken_ || !receives_done_)
-      throw std::invalid_argument("compqsim: exchange receives are not available for early consumption");
-    try {
-      auto received = unpack_received();
-      received_taken_ = true;
-      incoming.clear();
-      report_ledger();
-      return received;
-    } catch (const std::exception& error) {
-      // Sends may still read owned packet buffers: never unwind their owner.
-      fail_job(error.what());
-    } catch (...) {
-      fail_job("unknown exception while unpacking early exchange receives");
-    }
-  }
-
   std::vector<compression::CompressedBlock> unpack_received() {
     std::vector<compression::CompressedBlock> received;
     if constexpr (kContractChecks) {
@@ -241,7 +206,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   std::vector<compression::CompressedBlock> finish_and_unpack() {
     std::vector<compression::CompressedBlock> received;
     try {
-      if (!received_taken_) received = unpack_received();
+      received = unpack_received();
     } catch (...) {
       finish_clean();
       throw;
@@ -420,7 +385,6 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
     // 契约构建:声明长度超界遍历与接收预算检查(本地判定,延迟到就绪
     // 确认协同失败)。
     if (!pack_error) {
-      std::uint64_t incoming_bytes = 0;
       for (int src = 0; src < R; ++src) {
         for (int i = 0; i < recv_counts[static_cast<std::size_t>(src)]; ++i) {
           const std::uint64_t len = static_cast<std::uint64_t>(
@@ -433,13 +397,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
                           " exceeds message bound " + std::to_string(st_->cfg.message_bound);
             }
           }
-          incoming_bytes += len;
         }
-      }
-      if (op->error.empty() && st_->cfg.receive_budget != 0 &&
-          incoming_bytes > st_->cfg.receive_budget) {
-        op->error = "incoming bytes " + std::to_string(incoming_bytes) +
-                    " exceed receive budget " + std::to_string(st_->cfg.receive_budget);
       }
     }
   }

@@ -4,7 +4,6 @@
 //
 // 交换生命周期(单槽:同一时刻至多一个未完成操作):
 //   begin(发送意图) → ExchangeOperation(移动所有权持有者)
-//   → [receives_ready() / take_received()] → complete()
 //   收到的块按源端点升序、源内保持发送序，至多解包一次。
 //
 // ExchangeOperation 失败语义状态机(多节点基线定稿):
@@ -38,7 +37,7 @@
 //     核对,不在交换层重复。
 //   - 接收完成不等于持久状态已提交 —— 提交由 owner 侧显式进行。
 //   - 重复 complete() = std::invalid_argument(编程误用)。
-//   - 接口不承诺后台通信进展；调用者通过 poll()/receives_ready() 推进。
+//   - 接口不承诺后台通信进展；调用者通过 poll() 推进。
 #pragma once
 
 #include <cstdint>
@@ -66,7 +65,6 @@ struct OutboundBlocks {
 struct ExchangeConfig {
   PackingConfig packing;              // K/B(默认 8 / 4 MiB)
   std::uint64_t message_bound = 0;    // 包长上限(消息上界,双覆盖公式)
-  std::uint64_t receive_budget = 0;   // 单次交换接收总字节预算(0 = 不限)
 };
 
 // 一次交换的生命周期持有者(move-only;具体实现经 make() 构造)。
@@ -83,14 +81,6 @@ class ExchangeOperation {
   // 上调用 = 抛 std::invalid_argument。
   std::vector<compression::CompressedBlock> complete();
 
-  // Optional early receive consumption. Sends and the exchange slot remain
-  // owned until complete(), which returns no blocks after take_received().
-  // take_received() requires a prior true receives_ready(); repeated/late calls
-  // throw invalid_argument. Unsupported implementations (including checked MPI
-  // and singleton exchanges) report false and reject take_received().
-  bool receives_ready();
-  std::vector<compression::CompressedBlock> take_received();
-
   // 非阻塞推进:在途请求全部完成 → 返回 true(此后 complete() 仅解包,
   // 不再等待);未完成返回 false。无在途(未贴出/已完成/回环)→ 恒 true。
   bool poll();
@@ -101,10 +91,6 @@ class ExchangeOperation {
     virtual std::vector<compression::CompressedBlock> complete() = 0;
     // ④:非阻塞推进(默认无在途 → true)。
     virtual bool poll() { return true; }
-    virtual bool receives_ready() { return false; }
-    virtual std::vector<compression::CompressedBlock> take_received() {
-      throw std::invalid_argument("compqsim: early exchange receive is unavailable");
-    }
     // pending 析构路径:贴出前的本地清理 + 毒化 + 诊断;贴出后的中止
     // 语义由具体实现处理(见状态机)。
     virtual void abandon() = 0;

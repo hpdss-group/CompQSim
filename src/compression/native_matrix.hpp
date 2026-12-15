@@ -8,7 +8,6 @@
 
 #include "compqsim/options.hpp"
 #include "compression/block_format.hpp"
-#include "planner/execution_plan.hpp"
 
 namespace compqsim::compression {
 
@@ -19,7 +18,7 @@ struct NativeMatrixCheck {
 
 inline NativeMatrixCheck validate_native_matrix(const Options& options,
                                                 std::size_t num_qubits,
-                                                const PlanConfig& config,
+                                                std::uint32_t block_qubits,
                                                 std::uint64_t blocks) {
   NativeMatrixCheck result;
   if (options.codec == kCodecRaw) return result;
@@ -35,7 +34,7 @@ inline NativeMatrixCheck validate_native_matrix(const Options& options,
         "native compression requires fidelity_error_budget in (0,1); use codec=raw for exact storage";
     return result;
   }
-  const std::uint32_t b = config.block_qubits;
+  const std::uint32_t b = block_qubits;
   if (b < 1 || b > 27) {
     result.ok = false;
     result.error = "native compression requires block_qubits in [1,27]";

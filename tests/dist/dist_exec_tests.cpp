@@ -30,7 +30,7 @@
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
 #include "communication/mpi_session.hpp"
-#include "communication/wire_format.hpp"
+#include "compression/envelope_format.hpp"
 #include "runtime/errors.hpp"
 #include "memory/memory_manager.hpp"
 #include "runtime/simulate_internal.hpp"
@@ -280,7 +280,7 @@ TEST_CASE("raw stage storage is global without a storage reduction",
   CHECK(storage.raw_blocks == storage.block_count);
   CHECK(storage.state_metadata_bytes == 0);
   const std::uint64_t expected = storage.raw_state_bytes +
-      compqsim::communication::kEnvelopePrefixSize * storage.block_count;
+      compqsim::compression::kEnvelopePrefixSize * storage.block_count;
   CHECK(storage.serialized_state_bytes == expected);
   for (const auto& stage : stages) {
     CHECK(stage.raw_bytes == storage.raw_state_bytes);

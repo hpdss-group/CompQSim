@@ -4,6 +4,7 @@
 // 覆盖:振幅(含 global_phase 恰乘一次)、概率、二范数、Z 期望、
 // 批量振幅按块合并、查询统计与生命周期(结果在模拟后独立存活)。
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -66,6 +67,34 @@ TEST_CASE("public simulate runs bell end to end", "[simulate][public]") {
 #if COMPQSIM_PROFILING
   CHECK(result.stats().stages >= 1);
 #endif
+}
+
+TEST_CASE("empty and moved-from results reject stats()", "[simulate][public]") {
+  // stats() 须与其它查询同守卫:空/已移动结果无 Impl,不得解引用空指针。
+  const compqsim::SimulationResult empty;
+  CHECK_THROWS_AS(empty.stats(), std::invalid_argument);
+  CHECK_THROWS_WITH(empty.stats(), "compqsim: stats: result has no complete state");
+
+  compqsim::SimulationResult moved_from;
+  compqsim::SimulationResult sink = std::move(moved_from);
+  CHECK_THROWS_AS(moved_from.stats(), std::invalid_argument);
+  CHECK_THROWS_AS(sink.stats(), std::invalid_argument);
+}
+
+TEST_CASE("moved-from result rejects stats() while the target stays usable",
+          "[simulate][public]") {
+  const Circuit circuit = CircuitBuilder(2).h(0).cnot(0, 1).build();
+  Options options;
+  options.codec = "raw";
+  compqsim::SimulationResult result = compqsim::simulate(circuit, options);
+
+  compqsim::SimulationResult target = std::move(result);
+  // 源对象已无 Impl:stats() 须与其它查询一致地拒绝,不得解引用空指针。
+  CHECK_THROWS_AS(result.stats(), std::invalid_argument);
+  // 目标对象完整可用:统计可读、查询结果不变。
+  CHECK_NOTHROW(static_cast<void>(target.stats()));
+  REQUIRE(target.num_qubits() == 2);
+  CHECK(std::abs(target.norm() - 1.0) <= compqsim::test::kFp32Short.atol);
 }
 
 TEST_CASE("public simulate runs identity-only circuits with barriers", "[simulate][public]") {

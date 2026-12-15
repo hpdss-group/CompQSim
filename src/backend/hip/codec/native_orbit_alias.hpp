@@ -34,9 +34,8 @@ class Trial {
                const float2* amplitudes, hipStream_t stream);
   void finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
                     compression::BlockQuality* quality_slice,
-                    compression::WindowBudgetLedger::GroupCredit* credit,
                     const stage_fidelity::CertifiedStageLimits& limits,
-                    long double stage_gain_cap);
+                    long double stage_gain_cap, compression::WindowBudgetLedger& ledger);
 
   void release() noexcept;
 

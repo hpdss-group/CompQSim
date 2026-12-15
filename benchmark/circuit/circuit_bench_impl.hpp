@@ -665,12 +665,13 @@ QueryTimings time_queries(compqsim::SimulationResult& result, std::size_t n, std
   const auto t4 = std::chrono::steady_clock::now();
   t.sink += static_cast<double>(batch.size()) * 1e-30;
   // 最慢 rank(归约在计时区间之外)。
-  t.cold_ms = compqsim::communication::allreduce_max_f64(
-      std::chrono::duration<double, std::milli>(t1 - t0).count());
-  t.warm_ms = compqsim::communication::allreduce_max_f64(
-      std::chrono::duration<double, std::milli>(t3 - t2).count());
-  t.batch_ms = compqsim::communication::allreduce_max_f64(
-      std::chrono::duration<double, std::milli>(t4 - t3).count());
+  const auto reduce_max = [](double v) {
+    compqsim::communication::allreduce_max_f64_span(&v, 1);
+    return v;
+  };
+  t.cold_ms = reduce_max(std::chrono::duration<double, std::milli>(t1 - t0).count());
+  t.warm_ms = reduce_max(std::chrono::duration<double, std::milli>(t3 - t2).count());
+  t.batch_ms = reduce_max(std::chrono::duration<double, std::milli>(t4 - t3).count());
   return t;
 }
 

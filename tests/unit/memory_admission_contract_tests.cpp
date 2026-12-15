@@ -87,7 +87,10 @@ class FakeAllocator final : public mem::DeviceAllocator {
     return free_b;
   }
   std::uint64_t total_bytes() const override { return total_b; }
-  void copy_d2h(const void*, void*, std::uint64_t) override {}
+  bool fail_d2h = false;  // demote 拷贝故障注入
+  void copy_d2h(const void*, void*, std::uint64_t) override {
+    if (fail_d2h) throw std::runtime_error("fake: injected d2h failure");
+  }
   void copy_d2d(void*, const void*, std::uint64_t) override {}
   void copy_h2d(const void*, void*, std::uint64_t) override {}
 
@@ -635,4 +638,45 @@ TEST_CASE("B6 continuous mixed-size lifecycle: quota invariant and identity neve
       fx.mgr.release_payload(h);
     }
   }
+}
+
+TEST_CASE("stale device handle after device reclaim is rejected", "[memory][contract]") {
+  Fixture fx;  // 8 MiB fake
+  const BufferHandle a = fx.mgr.try_allocate_device(1 * MIB, kDev, 8);
+  REQUIRE(!a.null());
+  fx.mgr.release_payload(a);
+  fx.mgr.reclaim_idle(true);  // 物理回收该设备槽(索引携代次保存)
+
+  const BufferHandle b = fx.mgr.try_allocate_device(1 * MIB, kDev, 8);  // 大概率同索引重建
+  REQUIRE(!b.null());
+  CHECK_THROWS_AS(fx.mgr.device_read(a), std::invalid_argument);       // 旧句柄读拒绝
+  CHECK_THROWS_AS(fx.mgr.release_payload(a), std::invalid_argument);   // 旧句柄释放拒绝
+  CHECK(fx.mgr.device_read(b) != nullptr);                             // 新租约不受影响
+  fx.mgr.release_payload(b);
+  fx.mgr.reclaim_idle(true);
+}
+
+TEST_CASE("demote releases the host lease when the device copy fails",
+          "[memory][contract][demote]") {
+  Fixture fx;  // 8 MiB fake
+  const std::uint64_t set = fx.mgr.create_auto_set();
+  const BufferHandle dev = fx.mgr.try_allocate_device(1 * MIB, kDev, 8);
+  REQUIRE(!dev.null());
+  compqsim::compression::CompressedBlock block;
+  block.id = 7;
+  block.meta.codec = compqsim::compression::kCodecRaw;
+  block.meta.payload_len = 1 * MIB;
+  block.meta.params = compqsim::compression::RawParams{};
+  block.payload = dev;
+  fx.mgr.install_block(set, std::move(block));
+
+  fx.fake->fail_d2h = true;
+  CHECK_THROWS_AS(fx.mgr.demote_block(set, 7), std::runtime_error);
+
+  // 失败后块仍驻留设备层,且先分配的 Host 租约已归还(无泄漏槽)。
+  const auto* installed = fx.mgr.find_block(set, 7);
+  REQUIRE(installed != nullptr);
+  CHECK(installed->payload.tier == MemoryTier::kDevice);
+  CHECK(fx.mgr.global_accounting(MemoryTier::kHost).reserved_in_use == 0);
+  fx.mgr.destroy_set(set);
 }

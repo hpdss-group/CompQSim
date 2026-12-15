@@ -15,6 +15,12 @@
 #include <compqsim/result.hpp>
 #include <compqsim/simulator.hpp>
 
+#if !COMPQSIM_TESTS_HAS_HIP
+#include "backend/execution_context.hpp"
+#include "memory/device_allocator.hpp"
+#include "planner/execution_plan.hpp"
+#endif
+
 using compqsim::CircuitBuilder;
 using compqsim::Options;
 
@@ -41,6 +47,21 @@ TEST_CASE("result metadata queries report the missing execution engine", "[simul
   const compqsim::SimulationResult result;
   CHECK_THROWS_WITH(result.stats(), "compqsim: execution engine not built");
   CHECK_THROWS_WITH(result.storage_summary(), "compqsim: execution engine not built");
+}
+
+#endif
+
+#if !COMPQSIM_TESTS_HAS_HIP
+
+TEST_CASE("hip factory stubs throw in cpu-only builds", "[simulate]") {
+  // 常建头中声明的 HIP 工厂符号在无 HIP 构建中须有 stub 定义且实际调用报错,
+  // 不得为链接期未定义引用(estimate_context_memory / create_device_allocator)。
+  CHECK_THROWS_AS(compqsim::memory::create_device_allocator(0), std::runtime_error);
+  const Options options;
+  const compqsim::ExecutionPlan plan;
+  CHECK_THROWS_AS(compqsim::estimate_context_memory(options, plan,
+                                                     compqsim::ContextMemorySnapshot{}),
+                  std::runtime_error);
 }
 
 #endif

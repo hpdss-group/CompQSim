@@ -14,6 +14,8 @@ namespace compqsim::backend::hip {
 constexpr unsigned kThreads = 256;
 constexpr unsigned kMaxPartials = 512;
 using Clock = std::chrono::steady_clock;
+// 常驻统计时钟(恒调,不受 profiling 开关):budget counters 的 ms 字段
+// 在正式构建同样记录。诊断计时走 profile_clock.hpp,不得混用。
 inline double elapsed_ms(Clock::time_point start) {
   return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }

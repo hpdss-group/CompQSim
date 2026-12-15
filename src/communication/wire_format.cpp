@@ -1,5 +1,7 @@
 #include "communication/wire_format.hpp"
 
+#include "compression/envelope_format.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -79,12 +81,10 @@ void put_f64(std::vector<std::byte>& out, double v) {
   put_u64(out, bits);
 }
 
-constexpr std::uint8_t kCodecRawCode = 0;
-
 void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
   compression::validate_block_meta(block.meta);
   put_u64(out, block.id);
-  out.push_back(static_cast<std::byte>(codec_to_code(block.meta.codec)));
+  out.push_back(static_cast<std::byte>(compression::codec_to_code(block.meta.codec)));
   put_u16(out, block.meta.format_version);
   put_u32(out, block.meta.amplitude_count);
   put_u32(out, block.meta.payload_len);
@@ -112,43 +112,6 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
 
 }  // namespace
 
-std::uint8_t codec_to_code(const std::string& codec) {
-  if (codec == compression::kCodecRaw) return kCodecRawCode;
-  if (codec == compression::kCodecNative) return 3;
-  if (codec == compression::kCodecZero) return 6;
-  if (codec == compression::kCodecTemplate) return 10;
-  if (codec == compression::kCodecOrbitAlias) return 12;
-  if (codec == compression::kCodecReal) return 11;
-  throw_wire("unknown codec \"" + codec + "\" has no registry code");
-}
-
-std::string codec_from_code(std::uint8_t code) {
-  switch (code) {
-    case kCodecRawCode:
-      return compression::kCodecRaw;
-    case 3: return compression::kCodecNative;
-    // Tags 4, 5, and 14 were used by retired formats.
-    case 6: return compression::kCodecZero;
-    case 10: return compression::kCodecTemplate;
-    case 12: return compression::kCodecOrbitAlias;
-    case 11: return compression::kCodecReal;
-    default:
-      throw_wire("unknown codec code " + std::to_string(static_cast<int>(code)));
-  }
-}
-
-std::size_t envelope_header_size(const compression::BlockMeta& meta) {
-  if (meta.codec == compression::kCodecOrbitAlias)
-    return kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
-  if (meta.codec == compression::kCodecRaw || meta.codec == compression::kCodecZero ||
-      meta.codec == compression::kCodecTemplate) {
-    return kEnvelopePrefixSize;
-  }
-  if (compression::is_lossy_codec(meta.codec))
-    return kEnvelopePrefixSize + compression::kInterleavedParamsBytes;
-  throw_wire("unknown codec \"" + meta.codec + "\"");
-}
-
 std::uint64_t single_block_upper_bound(const std::string& codec,
                                        std::uint32_t block_qubits) {
   // Exact fallback bounds every block without changing its logical partition.
@@ -158,10 +121,10 @@ std::uint64_t single_block_upper_bound(const std::string& codec,
   // 信封参数部分按该 codec 的最大信封取(raw 信封更小,不影响上界)。
   const std::uint64_t envelope =
       codec == compression::kCodecOrbitAlias
-          ? kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes
+          ? compression::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes
           : (compression::is_lossy_codec(codec)
-                 ? kEnvelopePrefixSize + compression::kInterleavedParamsBytes
-                 : kEnvelopePrefixSize);
+                 ? compression::kEnvelopePrefixSize + compression::kInterleavedParamsBytes
+                 : compression::kEnvelopePrefixSize);
   return kMessageHeaderSize + envelope + block_bound;
 }
 
@@ -184,7 +147,7 @@ std::vector<std::byte> encode_message(
   // allowance for Zero packets) can exceed the sender's admission estimate.
   std::uint64_t total = kMessageHeaderSize;
   for (const auto* block : blocks)
-    total += envelope_header_size(block->meta) + std::uint64_t(block->meta.payload_len);
+    total += compression::envelope_header_size(block->meta) + std::uint64_t(block->meta.payload_len);
   if (total > 0x7FFFFFFF) {
     throw_wire("message size " + std::to_string(total) + " exceeds MPI count limit");
   }
@@ -230,7 +193,7 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     compression::CompressedBlock block;
     block.id = r.u64();
     const std::uint8_t codec_code = r.u8();
-    block.meta.codec = codec_from_code(codec_code);
+    block.meta.codec = compression::codec_from_code(codec_code);
     block.meta.format_version = r.u16();
     if (block.meta.format_version != compression::kFormatVersion) {
       throw_wire("unsupported block format version " +
@@ -284,7 +247,7 @@ std::vector<std::vector<std::byte>> pack_blocks(
   };
   for (const compression::CompressedBlock* block : blocks) {
     const std::uint64_t incremental =
-        envelope_header_size(block->meta) + block->meta.payload_len + kMessageHeaderSize;
+        compression::envelope_header_size(block->meta) + block->meta.payload_len + kMessageHeaderSize;
     if (incremental > cfg.max_message_bytes) {
       // 单块超阈值:独立成包,允许超 B(kBlockSingle)。
       flush();
@@ -303,7 +266,7 @@ std::vector<std::vector<std::byte>> pack_blocks(
     }();
     if (!batch.empty() &&
         (batch.size() >= cfg.max_blocks_per_message ||
-         current + envelope_header_size(block->meta) + block->meta.payload_len >
+         current + compression::envelope_header_size(block->meta) + block->meta.payload_len >
              cfg.max_message_bytes)) {
       flush();
     }

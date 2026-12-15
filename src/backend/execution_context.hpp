@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <complex>
 #include <memory>
 #include <optional>
@@ -61,6 +62,7 @@ struct CompressionStageConfig {
   double energy_lower_bound = 0.;
   std::uint64_t amplitudes = 0;
   compression::NumericBound numeric_bound;
+  bool norm_audit = false;  // 启动时解析一次并透传(见 execute_distributed)
 };
 
 // Compression orchestration counters, readable without parsing log output.
@@ -154,7 +156,6 @@ class ExecutionContext {
   // Reserve stage quality records and install the window offer together.
   virtual void begin_compression_stage(const CompressionStageConfig& stage) = 0;
   // Diagnostic gate-norm audit (COMPQSIM_NORM_AUDIT); default no-op/zero cost.
-  virtual bool norm_audit_enabled() const noexcept { return false; }
   virtual void audit_begin_gate_group() {}
   virtual void audit_end_gate_group() {}
   virtual void audit_take_gate_energies(double& before, double& after) {
@@ -229,8 +230,18 @@ struct ContextMemoryEstimate {
   std::size_t batch_width = 0;
   bool second_bank = false;
 };
+
+// 容量估算的显式快照(由调用方在确定时点采集,估算函数本身不查全局状态):
+// 设备已绑定 → room = 已配置总预算 − 当前占用(无预算时为无限);
+// 设备未绑定(自动设备预检)→ room = 已配置总预算本身(合法性上界,
+// 占用未知,不得以设备 0 的占用冒充);Host room 同理(与设备无关,恒可测)。
+struct ContextMemorySnapshot {
+  std::uint64_t device_room_bytes = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t host_room_bytes = std::numeric_limits<std::uint64_t>::max();
+};
 ContextMemoryEstimate estimate_context_memory(const Options& options,
-                                              const ExecutionPlan& plan);
+                                              const ExecutionPlan& plan,
+                                              const ContextMemorySnapshot& snapshot);
 
 // 可见设备数(HIP 构建来自 hipGetDeviceCount;stub 返回 0)。设备绑定
 // 在进入执行/查询上下文前经 resolve_device_id 一次性解析。

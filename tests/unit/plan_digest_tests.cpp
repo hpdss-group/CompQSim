@@ -6,6 +6,7 @@
 #include <compqsim/circuit_builder.hpp>
 #include <compqsim/options.hpp>
 #include <compqsim/simulator.hpp>
+#include "core/fnv1a.hpp"
 #include "planner/planner.hpp"
 #include "runtime/plan_digest.hpp"
 
@@ -19,6 +20,37 @@ std::uint64_t fingerprint_of(const compqsim::Circuit& circuit, const Options& op
 }
 
 }  // namespace
+
+TEST_CASE("fnv1a hashes integers in little-endian byte order", "[plan][digest]") {
+  // 独立参照:逐字节 FNV-1a 手算(不走被测 u32/u64 路径),验证小端规范化与
+  // 平台端序无关;f64 -0.0 归一与 +0.0 同摘要。
+  const auto fnv_bytes = [](const std::uint8_t* data, std::size_t n) {
+    std::uint64_t state = 0xCBF29CE484222325ULL;
+    for (std::size_t i = 0; i < n; ++i) {
+      state ^= data[i];
+      state *= 0x100000001B3ULL;
+    }
+    return state;
+  };
+  const std::uint64_t v64 = 0x0102030405060708ULL;
+  std::uint8_t le[8];
+  for (int i = 0; i < 8; ++i) le[i] = static_cast<std::uint8_t>((v64 >> (8 * i)) & 0xffu);
+  compqsim::detail::Fnv1a h;
+  h.u64(v64);
+  CHECK(h.state == fnv_bytes(le, 8));
+
+  const std::uint32_t v32 = 0xA1B2C3D4u;
+  std::uint8_t le32[4];
+  for (int i = 0; i < 4; ++i) le32[i] = static_cast<std::uint8_t>((v32 >> (8 * i)) & 0xffu);
+  compqsim::detail::Fnv1a h32;
+  h32.u32(v32);
+  CHECK(h32.state == fnv_bytes(le32, 4));
+
+  compqsim::detail::Fnv1a neg_zero, pos_zero;
+  neg_zero.f64(-0.0);
+  pos_zero.f64(0.0);
+  CHECK(neg_zero.state == pos_zero.state);
+}
 
 TEST_CASE("plan fingerprint is stable for identical inputs", "[plan][digest]") {
   const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).rz(0.4, 3).build();

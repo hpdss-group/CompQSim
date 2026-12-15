@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
     check_host_budget(options, 0, 0);
 
     const StageDistribution source = StageDistribution::initial(layout, info.size);
-    BlockGroupIterator it(layout, {});
+    BlockGroupIterator it(layout, {2});
     WindowScheduler scheduler(info.size);
     const AdmitResult admitted =
         admit_window(it, 0, scheduler, source, state, options, it.blocks_per_group(),
@@ -69,6 +69,66 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(admitted.window.group_count()));
     if (admitted.window.group_count() == 0) {
       std::fprintf(stderr, "window-admission: rejected a window that fits\n");
+      return 1;
+    }
+  }
+  // Cross-card owner coexistence: owner-fetch bytes of the admitted window
+  // must be charged in transient footprints. With a budget that exactly
+  // fits the first group without owner fetches, the same admission with an
+  // active cross-card plan must shrink to zero, while footprints grow.
+  {
+    Options options;
+    options.codec = compression::kCodecRaw;
+    const StateLayout layout(6, 2);  // 16 blocks; iterator inner={2} -> bpg=2, 8 groups
+    const std::uint64_t run_id = communication::allocate_run_id();
+    CompressedState state(layout, info.rank, info.size, run_id);
+    for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+      compression::BlockMeta meta;
+      meta.codec = compression::kCodecRaw;
+      meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
+      meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
+      state.publish(memory::make_block(id, meta, std::byte{0}, layout.block_bytes()));
+    }
+    const StageDistribution source2 = StageDistribution::initial(layout, 2);
+    BlockGroupIterator it(layout, {2});
+    WindowScheduler scheduler2(2);
+    const WindowSchedule window = scheduler2.schedule(1, 2);  // first_group=1 (owner fetches apply)
+    CrossCardAliasPlan cross;
+    cross.active = true;
+    cross.group_xor = 1;
+    cross.block_xor = it.blocks_per_group();
+    cross.distribution = &source2;
+    const std::uint64_t cap = layout.block_bytes();
+    const auto fp_without = transient_footprints(it, window, source2, state,
+                                                 it.blocks_per_group(), cap, 0, nullptr);
+    const auto fp_with = transient_footprints(it, window, source2, state,
+                                              it.blocks_per_group(), cap, 0, &cross);
+    if (!(fp_with[0] > fp_without[0])) {
+      std::fprintf(stderr,
+                   "window-admission-probe: cross-card owner bytes not charged "
+                   "(without=%llu with=%llu)\n",
+                   static_cast<unsigned long long>(fp_without[0]),
+                   static_cast<unsigned long long>(fp_with[0]));
+      return 1;
+    }
+    const std::uint64_t tight_budget = fp_without[0];
+    std::fprintf(stderr,
+                 "window-admission cross-card footprints: without=[%llu,%llu] with=[%llu,%llu]\n",
+                 static_cast<unsigned long long>(fp_without[0]),
+                 static_cast<unsigned long long>(fp_without[1]),
+                 static_cast<unsigned long long>(fp_with[0]),
+                 static_cast<unsigned long long>(fp_with[1]));
+    const AdmitResult without_cross =
+        admit_window(it, 1, scheduler2, source2, state, options, it.blocks_per_group(),
+                     cap, tight_budget, 0, 0, 0, false);
+    const AdmitResult with_cross =
+        admit_window(it, 1, scheduler2, source2, state, options, it.blocks_per_group(),
+                     cap, tight_budget, 0, 0, 0, false, 0, 0, nullptr, &cross);
+    std::fprintf(stderr, "window-admission cross-card: admitted without=%llu with=%llu\n",
+                 static_cast<unsigned long long>(without_cross.window.group_count()),
+                 static_cast<unsigned long long>(with_cross.window.group_count()));
+    if (without_cross.window.group_count() == 0 || with_cross.window.group_count() != 0) {
+      std::fprintf(stderr, "window-admission-probe: cross-card tight-budget admission mismatch\n");
       return 1;
     }
   }

@@ -24,4 +24,11 @@ std::vector<std::uint32_t> mixing_qubits(const GateOp& op);
 // 升序去重的 condition 位集合(全局位号)。
 std::vector<std::uint32_t> condition_qubits(const GateOp& op);
 
+// 触位(mixing ∪ condition),升序去重。
+std::vector<std::uint32_t> touched_qubits(const GateOp& op);
+
+// 两个升序去重位集合的并(升序去重);计划生成与生成期验证共用。
+std::vector<std::uint32_t> union_sorted(const std::vector<std::uint32_t>& a,
+                                        const std::vector<std::uint32_t>& b);
+
 }  // namespace compqsim

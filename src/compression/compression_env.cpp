@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-#include "runtime/fnv1a.hpp"
+#include "core/fnv1a.hpp"
 
 namespace compqsim::compression {
 namespace {
@@ -50,6 +50,7 @@ bool digest_local_only(const char* name) {
 bool identity_excluded(const char* name) {
   return std::string_view(name) == "COMPQSIM_RUNTIME_TRACE";
 }
+
 
 }  // namespace
 

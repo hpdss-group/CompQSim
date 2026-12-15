@@ -88,6 +88,7 @@ set(COMPQSIM_CORE_SOURCES
   src/compression/alias_selection.cpp
   src/compression/block_format.cpp
   src/compression/compression_env.cpp
+  src/compression/envelope_format.cpp
   src/core/layout.cpp
   src/core/options.cpp
   src/frontend/circuit_builder.cpp
@@ -105,7 +106,8 @@ set(COMPQSIM_CORE_SOURCES
   src/runtime/source_retirement.cpp
   src/state/compressed_state.cpp)
 if(NOT COMPQSIM_BUILD_HIP)
-  list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp)
+  list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp
+       src/memory/device_allocator_stub.cpp)
 endif()
 if(NOT COMPQSIM_WITH_MPI)
   list(APPEND COMPQSIM_CORE_SOURCES
@@ -260,6 +262,8 @@ if(COMPQSIM_WITH_MPI)
     src/communication/mpi_exchange.cpp
     src/runtime/distributed_result.cpp
     src/runtime/distributed_simulator.cpp
+    src/runtime/orbit_alias_exchange.cpp
+    src/runtime/window_costs.cpp
     src/runtime/window_driver.cpp)
   target_link_libraries(compqsim_dist
     PUBLIC compqsim::compqsim compqsim_comm MPI::MPI_CXX

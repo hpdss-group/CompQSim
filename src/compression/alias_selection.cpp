@@ -15,9 +15,10 @@ AliasApplyResult apply_alias_proposals(
     std::vector<CompressedBlock>& outputs, BlockQuality* quality_slice,
     const std::vector<AliasProposal>& proposals,
     const stage_fidelity::CertifiedStageLimits& limits, long double gain_cap,
-    WindowBudgetLedger::GroupCredit& credit) {
+    WindowBudgetLedger& ledger) {
   AliasApplyResult result;
   if (proposals.empty()) return result;
+  ledger.verify_active("alias apply");
   if (!quality_slice) throw_invalid("alias apply without a quality slice");
 
   // 1) 描述符预检:先验槽位界限与严格升序(两条生成路径均按槽位升序产出,
@@ -62,12 +63,12 @@ AliasApplyResult apply_alias_proposals(
   for (const auto& block : proposed) aggregate.add(block.moments);
   unified_window::GuardedCreditUpdate update;
   if (!unified_window::guarded_proposal_accepts(
-          aggregate, credit.incoming, gain_cap, &update, limits.bound)) {
+          aggregate, ledger.incoming(), gain_cap, &update, limits.bound)) {
     result.missed = true;
     return result;
   }
 
-  // 4) 无异常安装,最后更新余额。
+  // 4) 无异常安装,最后更新余额(信用唯一写入口)。
   for (std::size_t i = 0; i < proposals.size(); ++i) {
     auto& block = outputs[proposals[i].slot];
     block.reset();
@@ -76,7 +77,7 @@ AliasApplyResult apply_alias_proposals(
     result.saved_bytes += proposals[i].saved_bytes;
     ++result.applied;
   }
-  credit.balance = update.balance;
+  ledger.install_alias_update(update);
   result.accepted = true;
   return result;
 }

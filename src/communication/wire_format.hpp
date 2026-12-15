@@ -29,18 +29,7 @@ constexpr std::uint16_t kWireVersion = 3;
 
 // 消息头:固定 13 字节(magic u32, version u16, type u8, count u16, payload_len u32)。
 constexpr std::size_t kMessageHeaderSize = 13;
-// 块信封固定前缀:id u64, codec u8, format_version u16, amplitude_count u32,
-// payload_len u32, scalar_type u8 (20 bytes). The retired compute-layout byte
-// is gone; every persisted Native payload is AoS.
-constexpr std::size_t kEnvelopePrefixSize = 20;
-
-// codec 注册表:线格式用 u8,进程内用字符串;两端必须一致。
-// 未知 codec(字符串或码)在此模块即抛错 —— 协议错误,不容忍转发。
-std::uint8_t codec_to_code(const std::string& codec);
-std::string codec_from_code(std::uint8_t code);
-
-// 信封头大小(不含 payload):按块元数据的 codec 参数部分。
-std::size_t envelope_header_size(const compression::BlockMeta& meta);
+// 块信封前缀尺寸与 codec 注册表见 compression/envelope_format.hpp。
 
 // 单块包上界 = 消息头 + 信封 + max(Raw 字节, 请求 codec 编码上界)
 // (回退载荷是 raw 字节,可超过 原生编码上界 —— 与 runtime 容量校验同式)。

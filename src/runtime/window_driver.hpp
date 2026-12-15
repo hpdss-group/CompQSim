@@ -26,6 +26,7 @@
 #include "compqsim/options.hpp"
 #include "planner/execution_plan.hpp"
 #include "runtime/distribution.hpp"
+#include "runtime/window_costs.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
 
@@ -68,6 +69,8 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
                          std::uint64_t capacity_bound, std::uint64_t window_budget,
                          int me, std::uint64_t coexistence_bytes,
                          std::size_t stage_index, bool transactional,
-                         std::uint64_t pending_payload = 0, std::uint64_t pending_meta = 0);
+                         std::uint64_t pending_payload = 0, std::uint64_t pending_meta = 0,
+                         const char* trace_path = nullptr,
+                         const CrossCardAliasPlan* cross_card = nullptr);
 
 }  // namespace compqsim

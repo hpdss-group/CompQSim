@@ -6,7 +6,6 @@
 #include "compression/fidelity_policy.hpp"
 #include "compression/native_real_wire.hpp"
 #include "compression/unified_window_budget.hpp"
-#include "communication/wire_format.hpp"
 
 #include <algorithm>
 #include <chrono>

@@ -84,4 +84,22 @@ std::vector<std::uint32_t> condition_qubits(const GateOp& op) {
   return out;
 }
 
+std::vector<std::uint32_t> touched_qubits(const GateOp& op) {
+  std::vector<std::uint32_t> out = mixing_qubits(op);
+  for (const std::uint32_t q : condition_qubits(op)) {
+    out.push_back(q);
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
+std::vector<std::uint32_t> union_sorted(const std::vector<std::uint32_t>& a,
+                                        const std::vector<std::uint32_t>& b) {
+  std::vector<std::uint32_t> out;
+  out.reserve(a.size() + b.size());
+  std::set_union(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(out));
+  return out;
+}
+
 }  // namespace compqsim

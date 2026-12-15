@@ -240,13 +240,6 @@ std::uint64_t allreduce_max_u64(std::uint64_t value) {
   return out;
 }
 
-std::uint64_t allreduce_sum_u64(std::uint64_t value) {
-  require_active("allreduce_sum_u64");
-  std::uint64_t out = value;
-  MPI_Allreduce(&value, &out, 1, MPI_UINT64_T, MPI_SUM, session().comm);
-  return out;
-}
-
 bool allreduce_and(bool value) {
   require_active("allreduce_and");
   int in = value ? 1 : 0;
@@ -259,13 +252,6 @@ double allreduce_sum_f64(double value) {
   require_active("allreduce_sum_f64");
   double out = value;
   MPI_Allreduce(&value, &out, 1, MPI_DOUBLE, MPI_SUM, session().comm);
-  return out;
-}
-
-double allreduce_max_f64(double value) {
-  require_active("allreduce_max_f64");
-  double out = value;
-  MPI_Allreduce(&value, &out, 1, MPI_DOUBLE, MPI_MAX, session().comm);
   return out;
 }
 
@@ -321,9 +307,23 @@ void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   require_active("broadcast_bytes");
   std::int64_t size = static_cast<std::int64_t>(buffer.size());
   MPI_Bcast(&size, 1, MPI_INT64_T, root, session().comm);
-  buffer.resize(static_cast<std::size_t>(size));
-  if (size > 0) {
-    MPI_Bcast(buffer.data(), static_cast<int>(size), MPI_BYTE, root, session().comm);
+  // 长度已全体一致:范围检查在分配与窄化之前,全体同结论的参数拒绝。
+  if (size < 0) {
+    throw std::runtime_error("compqsim: broadcast_bytes: negative length");
+  }
+  const int count = detail::checked_mpi_count(static_cast<std::uint64_t>(size),
+                                              "broadcast_bytes");
+  try {
+    buffer.resize(static_cast<std::size_t>(size));
+  } catch (const std::exception& e) {
+    // 单 rank 分配失败:其余 rank 即将进入载荷广播,静默返回必挂死,
+    // 走作业级终止入口(与查询执行段失败同一协议)。
+    std::fprintf(stderr, "compqsim: broadcast_bytes resize failed: %s\n", e.what());
+    std::fflush(stderr);
+    session_abort(42);
+  }
+  if (count > 0) {
+    MPI_Bcast(buffer.data(), count, MPI_BYTE, root, session().comm);
   }
 }
 
@@ -331,15 +331,23 @@ void broadcast_amplitudes(std::vector<StateAmplitude>& amps, int root) {
   require_active("broadcast_amplitudes");
   std::uint64_t n = amps.size();
   MPI_Bcast(&n, 1, MPI_UINT64_T, root, session().comm);
-  amps.resize(static_cast<std::size_t>(n));
+  // 乘法溢出与计数上限在 resize 之前校验(全体同结论的参数拒绝)。
+  if (n > 0x7FFFFFFFull / sizeof(StateAmplitude)) {
+    throw std::runtime_error(
+        "compqsim: broadcast_amplitudes: block exceeds MPI count limit");
+  }
   const std::uint64_t bytes = n * sizeof(StateAmplitude);
-  if (bytes == 0) {
-    return;
+  const int count = detail::checked_mpi_count(bytes, "broadcast_amplitudes");
+  try {
+    amps.resize(static_cast<std::size_t>(n));
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "compqsim: broadcast_amplitudes resize failed: %s\n", e.what());
+    std::fflush(stderr);
+    session_abort(42);
   }
-  if (bytes > 0x7FFFFFFFull) {
-    throw std::runtime_error("compqsim: broadcast_amplitudes: block exceeds MPI count limit");
+  if (count > 0) {
+    MPI_Bcast(amps.data(), count, MPI_BYTE, root, session().comm);
   }
-  MPI_Bcast(amps.data(), static_cast<int>(bytes), MPI_BYTE, root, session().comm);
 }
 
 std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) {
@@ -353,20 +361,25 @@ std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) 
   std::vector<int> displacements(counts64.size(), 0);
   std::int64_t total = 0;
   for (std::size_t i = 0; i < counts64.size(); ++i) {
-    if (counts64[i] > 0x7FFFFFFF) {
+    if (counts64[i] < 0 || total > 0x7FFFFFFF - counts64[i]) {
       throw std::runtime_error(
-          "compqsim: gather_bytes_root: per-rank bytes exceed MPI count limit");
+          "compqsim: gather_bytes_root: total bytes exceed MPI count limit");
     }
-    counts[i] = static_cast<int>(counts64[i]);
+    counts[i] = detail::checked_mpi_count(static_cast<std::uint64_t>(counts64[i]),
+                                          "gather_bytes_root");
     displacements[i] = static_cast<int>(total);
     total += counts64[i];
   }
-  if (total > 0x7FFFFFFF) {
-    throw std::runtime_error("compqsim: gather_bytes_root: total bytes exceed MPI count limit");
-  }
+  (void)detail::checked_mpi_count(static_cast<std::uint64_t>(total), "gather_bytes_root");
   std::vector<std::byte> gathered;
   if (session().rank == root && total > 0) {
-    gathered.resize(static_cast<std::size_t>(total));
+    try {
+      gathered.resize(static_cast<std::size_t>(total));
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "compqsim: gather_bytes_root resize failed: %s\n", e.what());
+      std::fflush(stderr);
+      session_abort(42);
+    }
   }
   MPI_Gatherv(const_cast<std::byte*>(sendbuf.data()),
               static_cast<int>(sendbuf.size()), MPI_BYTE,
@@ -408,6 +421,14 @@ std::uint64_t allocate_run_id() {
 }
 
 namespace detail {
+
+int checked_mpi_count(std::uint64_t bytes, const char* what) {
+  if (bytes > 0x7FFFFFFFull) {
+    throw std::runtime_error(std::string("compqsim: ") + what +
+                             ": byte count exceeds MPI count limit");
+  }
+  return static_cast<int>(bytes);
+}
 
 MPI_Comm session_comm() {
   require_active("session_comm");

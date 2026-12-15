@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "backend/hip/codec/native_structure_codec.hpp"
-#include "communication/wire_format.hpp"
+#include "compression/envelope_format.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "hip/support/device_test_buffer.hpp"
 #include "hip/support/hip_context.hpp"
@@ -98,7 +98,7 @@ TEST_CASE("structure candidate quote branches: generic reuse and template discar
         const auto encoded = planar.encode_prepared(0, nullptr);
         CHECK(encoded.meta.codec == compqsim::compression::kCodecNative);
         REQUIRE(sizes.size() == 1);
-        CHECK(encoded.meta.payload_len + compqsim::communication::kEnvelopePrefixSize ==
+        CHECK(encoded.meta.payload_len + compqsim::compression::kEnvelopePrefixSize ==
               sizes[0]);
       }
       if (used && quoted > 0) {
@@ -186,7 +186,7 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
   CHECK(encoded.meta.codec == compqsim::compression::kCodecNative);
   REQUIRE(sizes.size() == 1);
   // sizes 按含 InterleavedParams 的长度计价(selffloor:payload + prefix + 8)。
-  CHECK(encoded.meta.payload_len + compqsim::communication::kEnvelopePrefixSize +
+  CHECK(encoded.meta.payload_len + compqsim::compression::kEnvelopePrefixSize +
             compqsim::compression::kInterleavedParamsBytes ==
         sizes[0]);
 }

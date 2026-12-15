@@ -249,7 +249,8 @@ int main(int argc, char** argv) {
         return fail_uniform("config_error", std::string("simulate: ") + error.what());
       }
       const double local_wall = steady_ms_since(t0);
-      const double wall = compqsim::communication::allreduce_max_f64(local_wall);
+      double wall = local_wall;
+      compqsim::communication::allreduce_max_f64_span(&wall, 1);
       const compqsim::memory::DeviceMeters m1 =
           compqsim::memory::MemoryManager::instance().device_meters(-1);
       const bool collected = result.stats().performance_collected;

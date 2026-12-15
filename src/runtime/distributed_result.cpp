@@ -25,15 +25,16 @@
 #include "backend/reload_block.hpp"
 #include "build_config.hpp"
 #include "communication/mpi_session.hpp"
-#include "communication/wire_format.hpp"
+#include "compression/envelope_format.hpp"
 #include "compqsim/execution_session.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
 #include "runtime/distribution.hpp"
-#include "runtime/fnv1a.hpp"
+#include "core/fnv1a.hpp"
 #include "runtime/runtime.hpp"
 #include "state/compressed_state.hpp"
 #include "state/orbit_alias_owner.hpp"
+#include "runtime/orbit_alias_exchange.hpp"
 #include "state/orbit_alias_table.hpp"
 
 namespace compqsim {
@@ -305,7 +306,7 @@ SimulationResult make_simulation_result(CompressedState&& state,
   if (options.codec != compression::kCodecRaw) {
     const auto local = orbit_alias_table::records_of(impl->state);
     const auto all = impl->state.shard_size() > 1
-        ? orbit_alias_table::gather_records(local) : local;
+        ? gather_orbit_alias_records(local) : local;
     for (const auto& alias : all) {
       if (impl->distribution.holder(alias.alias) != impl->distribution.holder(alias.owner))
         impl->remote_aliases.push_back(alias);
@@ -596,7 +597,10 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   }
 }
 
-const RunStats& SimulationResult::stats() const { return impl_->stats; }
+const RunStats& SimulationResult::stats() const {
+  if (!impl_) throw_invalid("stats: result has no complete state");
+  return impl_->stats;
+}
 
 StorageSummary SimulationResult::storage_summary() const {
   if (!impl_ || !impl_->held_complete()) {
@@ -612,7 +616,7 @@ StorageSummary SimulationResult::storage_summary() const {
   // Include the largest codec envelope (alias parameters are the widest).
   // Establish a global bound before the sum so even the collective cannot wrap
   // uint64.
-  constexpr auto max_header = communication::kEnvelopePrefixSize +
+  constexpr auto max_header = compression::kEnvelopePrefixSize +
       compression::kOrbitAliasParamsBytes;
   if (layout.block_bytes() > max - max_header ||
       layout.num_blocks() > max / (layout.block_bytes() + max_header)) {
@@ -632,7 +636,7 @@ StorageSummary SimulationResult::storage_summary() const {
       }
       add(counts[0], std::uint64_t(meta.amplitude_count) * sizeof(StateAmplitude));
       add(counts[1], meta.payload_len);
-      add(counts[2], communication::envelope_header_size(meta) + std::uint64_t(meta.payload_len));
+      add(counts[2], compression::envelope_header_size(meta) + std::uint64_t(meta.payload_len));
       add(counts[3], 1);
       if (meta.codec == compression::kCodecRaw) add(counts[4], 1);
       else if (meta.codec == compression::kCodecZero) add(counts[5], 1);

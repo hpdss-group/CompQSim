@@ -10,7 +10,6 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -32,7 +31,6 @@ class SourceRetirement {
   // block consumed twice, an alias read served twice, or a missing block is a
   // protocol error.
   void consume(BlockId id);
-  void finish_window(bool prefetched);
   void finish_stage(std::size_t stage);
 
  private:
@@ -40,7 +38,7 @@ class SourceRetirement {
     bool consumed = false;
     std::uint32_t alias_reads = 0;
   };
-  void retire_if_done(BlockId id, std::optional<std::uint32_t> payload_len);
+  void retire_if_done(BlockId id);
 
   CompressedState& state_;
   const StageDistribution& source_;
@@ -48,11 +46,9 @@ class SourceRetirement {
   std::vector<BlockLifetime> lifetimes_;
   std::vector<char> held_;
   std::unordered_map<BlockId, BlockId> alias_owner_;
-  std::uint64_t initial_blocks_ = 0, retired_blocks_ = 0, retired_payload_ = 0;
+  std::uint64_t initial_blocks_ = 0, retired_blocks_ = 0;
   std::uint64_t consumed_blocks_ = 0;
-  std::uint64_t windows_ = 0, first_window_blocks_ = 0;
-  std::uint64_t expected_alias_reads_ = 0, alias_reads_ = 0, alias_owners_deferred_ = 0;
-  std::uint64_t prefetched_windows_ = 0;
+  std::uint64_t expected_alias_reads_ = 0, alias_reads_ = 0;
 };
 
 }  // namespace compqsim

@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "core/layout.hpp"
-#include "runtime/window_scheduler.hpp"
+#include "core/schedule_math.hpp"
 
 namespace compqsim {
 

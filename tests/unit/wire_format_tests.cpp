@@ -11,6 +11,7 @@
 
 #include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
+#include "compression/envelope_format.hpp"
 #include "compression/native_packet.hpp"
 #include "memory/memory_manager.hpp"
 
@@ -124,17 +125,17 @@ TEST_CASE("active packet formats preserve their wire ids and envelope sizes", "[
   for (const auto& format : formats) {
     CAPTURE(format.codec);
     meta.codec = format.codec;
-    CHECK(comm::codec_to_code(meta.codec) == format.id);
-    CHECK(comm::codec_from_code(format.id) == meta.codec);
-    CHECK(comm::envelope_header_size(meta) == format.bytes);
+    CHECK(cf::codec_to_code(meta.codec) == format.id);
+    CHECK(cf::codec_from_code(format.id) == meta.codec);
+    CHECK(cf::envelope_header_size(meta) == format.bytes);
   }
 }
 
 TEST_CASE("wire registry rejects retired codecs and unknown tags", "[wire]") {
   for (const auto* retired : {"hipsz", "pfpl"})
-    CHECK_THROWS_AS(comm::codec_to_code(retired), std::runtime_error);
+    CHECK_THROWS_AS(cf::codec_to_code(retired), std::runtime_error);
   for (const auto code : {1, 2, 4, 5, 14, 255})
-    CHECK_THROWS_AS(comm::codec_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
+    CHECK_THROWS_AS(cf::codec_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
 }
 
 TEST_CASE("native metadata rejects incompatible bounds layouts and geometry",
@@ -328,9 +329,9 @@ TEST_CASE("message capacity fits sender admission for Zero and mixed-length pack
   }
   std::uint64_t admission = 0, serialized = comm::kMessageHeaderSize;
   for (const auto& block : blocks) {
-    admission += comm::kMessageHeaderSize + comm::kEnvelopePrefixSize
+    admission += comm::kMessageHeaderSize + cf::kEnvelopePrefixSize
                + cf::kOrbitAliasParamsBytes + block.meta.payload_len;
-    serialized += comm::envelope_header_size(block.meta) + block.meta.payload_len;
+    serialized += cf::envelope_header_size(block.meta) + block.meta.payload_len;
   }
   const auto bytes = comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
   CHECK(bytes.size() == serialized);

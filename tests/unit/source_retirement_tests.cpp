@@ -39,10 +39,7 @@ TEST_CASE("source retirement consumes a shard once and retires local blocks",
     state.publish(compqsim::memory::make_block(id, meta, std::byte{0}, meta.payload_len));
   const StageDistribution distribution = StageDistribution::initial(layout, 1);
   SourceRetirement retirement(state, distribution, 0);
-  for (BlockId id = 0; id < 4; ++id) {
-    retirement.consume(id);
-    retirement.finish_window(false);
-  }
+  for (BlockId id = 0; id < 4; ++id) retirement.consume(id);
   CHECK_NOTHROW(retirement.finish_stage(0));
   CHECK(state.held_count() == 0);
 }

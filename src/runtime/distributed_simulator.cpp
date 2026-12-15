@@ -16,6 +16,7 @@
 
 #include <complex>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -35,13 +36,14 @@
 #include "runtime/device_binding.hpp"
 #include "runtime/distribution.hpp"
 #include "runtime/errors.hpp"
-#include "runtime/fnv1a.hpp"
+#include "core/fnv1a.hpp"
 #include "runtime/plan_digest.hpp"
 #include "runtime/result_factory.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/simulate_internal.hpp"
 #include "compression/compression_env.hpp"
 #include "compression/native_matrix.hpp"
+#include "memory/memory_manager.hpp"
 #include "backend/execution_context.hpp"
 #include "runtime/window_driver.hpp"
 
@@ -154,7 +156,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     if (!env.ok) throw UniformConfigError(env.error);
     execution_plan = plan(circuit, options, R);
     const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
-        options, circuit.num_qubits, execution_plan.config,
+        options, circuit.num_qubits, execution_plan.config.block_qubits,
         execution_plan.layout.num_blocks());
     if (!matrix.ok) throw UniformConfigError(matrix.error);
     std::vector<std::size_t> stage_cuts;
@@ -168,13 +170,30 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 #if COMPQSIM_HAS_HIP
     // Explicit memory budgets are validated from the same context estimate the
     // allocator uses, so a budget rejection is a clean collective config error.
+    // 快照在启动点采集:设备已显式指定时按该设备当前占用算房间;自动设备
+    // 未绑定,房间取已配置总预算(合法性上界,占用未知不以设备 0 冒充)。
     if (options.device_memory_budget_mb != 0 || options.host_memory_budget_mb != 0) {
-      const ContextMemoryEstimate estimate = estimate_context_memory(options, execution_plan);
-      const std::uint64_t device_room = options.device_memory_budget_mb
-          ? (std::uint64_t(options.device_memory_budget_mb) << 20) : ~std::uint64_t{0};
-      const std::uint64_t host_room = options.host_memory_budget_mb
-          ? (std::uint64_t(options.host_memory_budget_mb) << 20) : ~std::uint64_t{0};
-      if (estimate.device_bytes > device_room || estimate.host_bytes > host_room)
+      auto& manager = memory::MemoryManager::instance();
+      ContextMemorySnapshot snapshot;
+      const std::uint64_t device_budget = options.device_memory_budget_mb
+          ? (std::uint64_t(options.device_memory_budget_mb) << 20)
+          : std::numeric_limits<std::uint64_t>::max();
+      if (options.device_id >= 0) {
+        const std::uint64_t occupied = manager.device_occupied_bytes(options.device_id);
+        snapshot.device_room_bytes =
+            device_budget > occupied ? device_budget - occupied : 0;
+      } else {
+        snapshot.device_room_bytes = device_budget;
+      }
+      const std::uint64_t host_budget = options.host_memory_budget_mb
+          ? (std::uint64_t(options.host_memory_budget_mb) << 20)
+          : std::numeric_limits<std::uint64_t>::max();
+      const std::uint64_t host_used = manager.host_usage().occupied_bytes();
+      snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
+      const ContextMemoryEstimate estimate =
+          estimate_context_memory(options, execution_plan, snapshot);
+      if (estimate.device_bytes > snapshot.device_room_bytes ||
+          estimate.host_bytes > snapshot.host_room_bytes)
         throw UniformConfigError(
             "execution context memory demand exceeds the configured budget");
     }
@@ -305,7 +324,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     exchange_cfg.packing.max_message_bytes = options.aggregate_bytes;
     exchange_cfg.message_bound = communication::message_upper_bound(
         options.aggregate_bytes, options.codec, execution_plan.layout.block_qubits);
-    exchange_cfg.receive_budget = 0;  // 接收总量由窗口准入(集体)约束
     communication::MpiBlockExchange exchange(exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);

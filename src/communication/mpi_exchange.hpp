@@ -12,8 +12,8 @@ namespace communication {
 
 class MpiBlockExchange final : public BlockExchange {
  public:
-  // cfg.message_bound / receive_budget 由驱动按消息上界双覆盖公式与窗口
-  // 预算填好(见 wire_format.hpp 的 message_upper_bound)。
+  // cfg.message_bound 由驱动按消息上界双覆盖公式填好(见
+  // wire_format.hpp 的 message_upper_bound);接收总量由窗口准入约束。
   explicit MpiBlockExchange(ExchangeConfig cfg);
   ~MpiBlockExchange() override;
 

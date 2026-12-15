@@ -67,10 +67,9 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
   }
 }
 
-void SourceRetirement::retire_if_done(BlockId id, std::optional<std::uint32_t> payload_len) {
+void SourceRetirement::retire_if_done(BlockId id) {
   const auto& life = lifetimes_.at(id);
   if (!life.consumed || life.alias_reads != 0 || !state_.is_held(id)) return;
-  retired_payload_ += payload_len ? *payload_len : state_.read_held(id).meta.payload_len;
   state_.retract(id);
   ++retired_blocks_;
 }
@@ -88,11 +87,9 @@ void SourceRetirement::consume(BlockId id) {
                " consumed twice");
     if (!state_.is_held(id))
       protocol("source retirement: local source block " + std::to_string(id) + " is missing");
-    const auto payload_len = state_.read_held(id).meta.payload_len;
     life.consumed = true;
     ++consumed_blocks_;
-    if (life.alias_reads != 0) ++alias_owners_deferred_;
-    retire_if_done(id, payload_len);
+    retire_if_done(id);
   } else if (state_.is_held(id)) {
     protocol("source retirement: block " + std::to_string(id) +
              " is held locally but the source distribution assigns it elsewhere");
@@ -116,13 +113,8 @@ void SourceRetirement::consume(BlockId id) {
                " served twice");
     --life.alias_reads;
     ++alias_reads_;
-    retire_if_done(owner, std::nullopt);
+    retire_if_done(owner);
   }
-}
-
-void SourceRetirement::finish_window(bool prefetched) {
-  if (prefetched) ++prefetched_windows_;
-  if (++windows_ == 1) first_window_blocks_ = retired_blocks_;
 }
 
 void SourceRetirement::finish_stage(std::size_t) {

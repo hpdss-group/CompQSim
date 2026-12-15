@@ -5,7 +5,7 @@
 #include <stdexcept>
 
 #include "backend/hip/hip_error.hpp"
-#include "communication/wire_format.hpp"
+#include "compression/envelope_format.hpp"
 #include "compression/alias_selection.hpp"
 #include "compression/unified_window_budget.hpp"
 
@@ -251,9 +251,8 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
 
 void Trial::finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
                   compression::BlockQuality* quality_slice,
-                  compression::WindowBudgetLedger::GroupCredit* credit,
                   const stage_fidelity::CertifiedStageLimits& limits,
-                  long double stage_gain_cap) {
+                  long double stage_gain_cap, compression::WindowBudgetLedger& ledger) {
   if (!enabled() || outputs.empty()) return;
   // 全零跳过组未经 observe:观测未命中即失效 owner 状态,不触碰质量切片。
   if (observed_group_!=group) {
@@ -262,7 +261,7 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
   }
   if (!quality_slice)
     throw std::logic_error("compqsim: alias finalize without bound group quality");
-  if (!credit)
+  if (!ledger.has_active())
     throw std::logic_error("compqsim: alias finalize without group budget");
   const auto count = outputs.size();
   // 跨组 owner 先行组:快照质量供 mate 组延后生成提案,此刻不替换。
@@ -292,8 +291,8 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
     const bool zero=within_group ? outputs[owner].meta.codec==compression::kCodecZero
                                  : owner_zero_[owner];
     const auto& block=outputs[i];
-    const auto previous=communication::envelope_header_size(block.meta)+block.meta.payload_len;
-    const auto cost=communication::kEnvelopePrefixSize+(zero ? 0 : compression::kOrbitAliasParamsBytes);
+    const auto previous=compression::envelope_header_size(block.meta)+block.meta.payload_len;
+    const auto cost=compression::kEnvelopePrefixSize+(zero ? 0 : compression::kOrbitAliasParamsBytes);
     if (previous<=cost) continue;
     compression::AliasProposal proposal;
     proposal.slot = i;
@@ -309,8 +308,8 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
   }
   if (!within_group) owner_ready_ = false;
   if (proposals.empty()) return;
-  compression::apply_alias_proposals(outputs, quality_slice, proposals,
-                                     limits, stage_gain_cap, *credit);
+  (void)compression::apply_alias_proposals(outputs, quality_slice, proposals, limits,
+                                             stage_gain_cap, ledger);
 }
 
 void Trial::release() noexcept {

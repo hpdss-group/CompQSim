@@ -4,8 +4,8 @@
 #pragma once
 
 #include "compqsim/simulator.hpp"
+#include "core/schedule_math.hpp"
 #include "runtime/window_driver.hpp"
-#include "runtime/window_scheduler.hpp"
 
 namespace compqsim {
 namespace detail {

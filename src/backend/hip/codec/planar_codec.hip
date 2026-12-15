@@ -1,7 +1,7 @@
 #include "compression/unified_window_budget.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "compression/native_packet.hpp"
-#include "communication/wire_format.hpp"
+#include "compression/envelope_format.hpp"
 #include "backend/hip/codec/planar_bound.hpp"
 #include "backend/hip/codec/planar_device_buffer.hpp"
 #include "backend/hip/codec/planar_native_batch.hpp"
@@ -248,16 +248,11 @@ struct PlanarCodec::Impl {
   DeviceBuffer chunk_buffer, chunk_decoded, generic_payload, batch_scratch;
   std::array<PreparedBlock, PlanarCodec::kNativeBatchBlocks> prepared;
   std::size_t prepared_count = 0, next_prepared = 0;
-  struct ReloadMeasurements {
-    std::size_t batches=0, workers=0, blocks=0;
-  } reload_measurements;
   PreparedBlock* current_prepared = nullptr;
   std::unique_ptr<native_codec::BatchCodecF32> scalar;
   NativeProducerFence reload_ready, encode_ready;
   std::array<std::unique_ptr<NativeBatchSlot>, kWorkerSlots> batch_slots;
-  std::size_t validation_previews = 0, preview_raw_fallbacks = 0;
   PlanarWindowBudget window_budget;
-  double offered_direction = 0.;
   long double unified_window_budget = 0.;
 
   bool unified_allows(long double n, long double q, long double error) const {
@@ -588,14 +583,8 @@ struct RateEncodeOptions {
   }
 };
 
-  struct DirectInputStats {
-    std::size_t inspected_slots = 0, direct_slots = 0, direct_packets = 0;
-    std::uint64_t avoided_bytes = 0;
-  } direct_input_stats;
-
   const float* prepare_pfpl_raw_input(NativeBatchSlot& slot) {
     if (slot.count && slot.requirements.input_stride == n * sizeof(float2)) {
-      ++direct_input_stats.inspected_slots;
       const auto first = reinterpret_cast<std::uintptr_t>(slot.sources[0]);
       bool contiguous = first && !(first & 7u);
       for (std::size_t i = 1; i < slot.count && contiguous; ++i) {
@@ -603,9 +592,6 @@ struct RateEncodeOptions {
         contiguous = address >= first && address - first == i * slot.requirements.input_stride;
       }
       if (contiguous) {
-        ++direct_input_stats.direct_slots;
-        direct_input_stats.direct_packets += slot.count;
-        direct_input_stats.avoided_bytes += std::uint64_t(slot.count) * slot.requirements.input_stride;
         // Native PFPL reads the input into per-chunk LDS and writes only
         // its own scratch, packet and preview. The current bank stays
         // live through finish_compression, which precedes slot reuse.
@@ -758,7 +744,6 @@ struct RateEncodeOptions {
     unified_window_budget = compression::unified_window::allowance(charge_direction, energy, window_budget.credit);
     const double target = std::min(std::nextafter(1., 0.),
         double(window_budget.direction * mass / energy));
-    offered_direction = target;
     const auto density = target * energy / support;
     const auto slope=window_budget.affine_slope>0.L ? window_budget.affine_slope : window_budget.direction;
     const auto ceiling = (unified_window_budget+slope*
@@ -799,7 +784,7 @@ struct RateEncodeOptions {
         estimated+=std::min(8.L*sum,static_cast<long double>(n*sizeof(float2)));
         variance+=(4.L/3.L)*std::max(0.L,squares-sum*sum/4.L);
       }
-      const auto lower=estimated+communication::kEnvelopePrefixSize*inputs.size()
+      const auto lower=estimated+compression::kEnvelopePrefixSize*inputs.size()
           -16.L*std::sqrt(variance);
       plan.screened=lower>live_quote_screen_limit;
       return plan;
@@ -917,7 +902,6 @@ struct RateEncodeOptions {
         compression::unified_window::allowance(charge_direction, energy, window_budget.credit);
     const double target = std::min(std::nextafter(1., 0.),
         double(window_budget.direction * mass / energy));
-    offered_direction = target;
     const auto density = target * energy / support;
     const auto slope = window_budget.affine_slope > 0.L
         ? window_budget.affine_slope : window_budget.direction;
@@ -1265,11 +1249,9 @@ struct RateEncodeOptions {
       return raw(input, stats);
     const auto index = block.packet_index;
     if (index < 0 || block.packet_check.invalid_header) {
-      ++preview_raw_fallbacks;
       return raw(input, stats);
     }
 
-    ++validation_previews;
     const auto& slot = prepared_slot();
     const auto length = slot.lengths[index];
     if (!length || length > packets[0].bytes)
@@ -1322,9 +1304,7 @@ PlanarCodec::PlanarCodec(std::size_t n, hipStream_t stream, WorkspaceLayout work
     : impl_(std::make_unique<Impl>(codec, n, stream, workspace_layout, batch_width)) {}
 PlanarCodec::~PlanarCodec() = default;
 
-void PlanarCodec::report_native_trial() noexcept {
-  impl_->reload_measurements = {};
-  impl_->direct_input_stats = {};
+void PlanarCodec::reset_budget_counters() noexcept {
   impl_->budget_counters = {};
 }
 
@@ -1384,7 +1364,7 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
   }
   sizes.resize(inputs.size());
   std::size_t sum=0;
-  using communication::kEnvelopePrefixSize;
+  using compression::kEnvelopePrefixSize;
   const auto raw=p.n*sizeof(float2);
   for (std::size_t i=0; i<inputs.size(); ++i) {
     const auto& block=p.prepared[i];
@@ -1674,12 +1654,6 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
                                  hipMemcpyDeviceToDevice, p.stream), "align singleton native reload");
           p.decompress_plane(0, plane.bytes, plane.bound, plane.output);
         });
-    if (fast && result.streams) {
-      auto& metrics = p.reload_measurements;
-      ++metrics.batches;
-      metrics.workers += result.workers;
-      metrics.blocks += result.streams;
-    }
     return result.streams;
   };
   if (items.size() >= 2 && width) return with_batch_width(width, decode_batch);

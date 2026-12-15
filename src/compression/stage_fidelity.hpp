@@ -45,7 +45,6 @@ struct StageAssessment {
   compression::NormGainQuality gain_quality;
   float gain = 1.f;
   long double gain_target = 0.L;
-  long double gain_residual_cap = 0.L;
   bool stage_gain = false;
   bool keep_raw = false;
   bool use_gain = false;

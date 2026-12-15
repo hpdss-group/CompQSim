@@ -1,6 +1,6 @@
 #include "runtime/plan_digest.hpp"
 
-#include "runtime/fnv1a.hpp"
+#include "core/fnv1a.hpp"
 
 namespace compqsim {
 namespace {

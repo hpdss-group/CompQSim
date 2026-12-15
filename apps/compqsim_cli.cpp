@@ -245,7 +245,8 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
                 options.block_qubits, options.group_qubits);
     std::fflush(stdout);
 
-    // Diagnostic only: all ranks retain the same collective query obligations.
+    // Diagnostic only(CLI 墙钟类计时,见 profile_clock.hpp 三分类):
+    // all ranks retain the same collective query obligations.
     const bool timing_dump = std::getenv("COMPQSIM_TIMING") != nullptr;
     const auto t_simulate0 = std::chrono::steady_clock::now();
     compqsim::SimulationResult result = compqsim::simulate(circuit, options);

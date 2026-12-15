@@ -135,6 +135,9 @@ class MemoryManager {
   // 归还租约(陈旧/重复释放抛 std::invalid_argument)。
   void release_payload(const BufferHandle& handle);
 
+  // 测试缝:直接改写槽位代次(代次耗尽分支覆盖);生产代码不得调用。
+  void debug_force_generation(const BufferHandle& handle, std::uint64_t generation);
+
   // ---- 设备层准入(②预算公式;调用时点确定上界,不随分配反复变化)----
   // 本库在该设备的物理占用(在用 + 待回收 + 空闲保留 + 外部登记)。
   std::uint64_t device_occupied_bytes(int device_id) const;
@@ -215,6 +218,11 @@ class MemoryManager {
   MemoryManager() = default;
   ~MemoryManager();  // 契约构建断言无集合残留、无在用租约
 
+  struct Slot;
+  // 空闲表按容量有序;节点在槽创建时预分配并存入 Slot(租出 extract、
+  // 归还 insert(node) 不分配),使归还路径零分配。
+  using FreeList = std::multimap<std::uint64_t, Slot*>;
+
   struct Slot {
     std::uint32_t index = 0;         // slots_ 下标(自持,便于释放回收)
     MemoryTier tier = MemoryTier::kHost;
@@ -224,6 +232,7 @@ class MemoryManager {
     std::uint64_t generation = 0;   // 0 = 从未租出;每次租出/归还推进
     bool leased = false;
     int device_id = -1;             // Device 层隔离键(②)
+    FreeList::node_type free_node_;  // 预分配的空闲表节点(在租期间持有)
   };
 
   struct Set {
@@ -256,12 +265,12 @@ class MemoryManager {
   std::uint64_t cached_device_free(int device_id) const;
   // 共享选槽规则:容量 ∈ [capacity, match_upper_bound] 的首条空闲槽
   //(准入与租出同源,回收后自然重选,不存在跨回收的候选指针)。
-  using FreeList = std::multimap<std::uint64_t, Slot*>;
   static std::uint64_t match_upper_bound(MemoryTier tier, std::uint64_t capacity);
   static bool has_compatible_slot(const FreeList& free_list, std::uint64_t capacity,
                                   std::uint64_t upper, int device_id);
   Slot* lease_compatible_slot(FreeList& free_list, std::uint64_t capacity,
                               std::uint64_t upper, int device_id);
+  void retire_slot(Slot* slot);  // 代次耗尽槽进退役表(容量已预留,不分配)
   Slot& create_slot(MemoryTier tier, std::uint64_t capacity, int device_id);
   std::uint64_t device_idle_bytes(int device_id) const;
   std::uint64_t device_external_bytes(int device_id) const;
@@ -269,7 +278,16 @@ class MemoryManager {
   std::map<std::uint64_t, Set> sets_;
   std::uint64_t next_auto_set_ = std::uint64_t{1} << 63;  // Standalone sets cannot collide with session IDs.
   std::vector<std::unique_ptr<Slot>> slots_;
-  std::vector<std::uint32_t> free_slot_indices_;
+  // 回收索引连同下一发行代次一起保存:槽对象销毁后代次不失忆,
+  // 重建槽位永不与已发行句柄同名(回绕耗尽的代次以 0 墓碑标记,不入此表)。
+  struct RecycledIndex {
+    std::uint32_t index;
+    std::uint64_t generation;
+  };
+  std::vector<RecycledIndex> free_slot_indices_;
+  // 代次耗尽的退役槽:禁止再次租出,但物理缓冲仍走 reclaim 统一回收
+  // (已计入 idle 的容量须经回收才归零)。
+  std::vector<Slot*> retired_slots_;
   std::multimap<std::uint64_t, Slot*> host_free_;   // capacity → 空闲 Host 槽
   std::multimap<std::uint64_t, Slot*> device_free_; // capacity → 空闲 Device 槽
   std::map<int, std::unique_ptr<DeviceAllocator>> device_allocators_;

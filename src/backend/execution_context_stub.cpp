@@ -22,6 +22,12 @@ std::unique_ptr<ExecutionContext> create_query_context(const Options&,
       "COMPQSIM_BUILD_HIP=ON and linking compqsim_hip");
 }
 
+ContextMemoryEstimate estimate_context_memory(const Options&, const ExecutionPlan&,
+                                              const ContextMemorySnapshot&) {
+  throw std::runtime_error(
+      "compqsim: HIP backend not built; context memory estimate unavailable");
+}
+
 int available_device_count() { return 0; }
 
 std::string device_physical_id(int) {

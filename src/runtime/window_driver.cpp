@@ -1,6 +1,8 @@
 #include "runtime/window_driver.hpp"
+#include "runtime/window_costs.hpp"
 #include "compression/unified_window_budget.hpp"
 #include "state/orbit_alias_owner.hpp"
+#include "runtime/orbit_alias_exchange.hpp"
 #include "state/orbit_alias_table.hpp"
 #include "runtime/native_orbit_schedule.hpp"
 #include "runtime/source_retirement.hpp"
@@ -28,6 +30,7 @@
 
 #include "communication/mpi_session.hpp"
 #include "communication/wire_format.hpp"
+#include "compression/envelope_format.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
@@ -151,7 +154,7 @@ compression::BlockQuality alias_block_quality(const StateAmplitude* input,
 // (alias, owner, transform) records. The collective also runs for an empty
 // table so all ranks follow the same protocol.
 std::vector<orbit_alias_table::Record> build_alias_table(CompressedState& state) {
-  return orbit_alias_table::gather_records(orbit_alias_table::records_of(state));
+  return gather_orbit_alias_records(orbit_alias_table::records_of(state));
 }
 
 // 契约构建:窗口级期望集合核对 —— 与两构建一致的块数单计数互补,把
@@ -176,166 +179,11 @@ void verify_expected_block_set(const std::vector<compression::CompressedBlock>& 
 
 // ---- 窗口输入流(③:源 = 当前分布描述,目的 = 组 executor)----
 
-struct WindowFlow {
-  std::uint64_t expected_arrivals = 0;  // executor 角色:线格式到达的输入块数
-  std::vector<communication::OutboundBlocks> outbound;  // 旧持有者 → executor
-  std::vector<BlockId> sent_ids;  // 我作为旧持有者发出的块(发送完成后撤销)
-  std::set<BlockId> local_input_ids;  // 源与 executor 都是我(不经线格式)
-};
-
-// 输入交换的发送意图与流量对价(单计数):
-//   到达核对以 expected_arrivals 与交换后块数一致为准;缺哪块由随后
-//   按组绑定的按 id 查找指出。发送意图持有指向本地持有块的非拥有指针:
-//   begin() 打包即拷贝;发送完成的块随后撤销(最后一次使用之后)。
-WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& window,
-                           const StageDistribution& source, CompressedState& state,
-                           std::uint64_t bpg, int me) {
-  if constexpr (!kContractChecks) {
-    // Both the source distribution and the scheduler assign every block to rank zero.
-    if (state.shard_size() == 1) return {};
-  }
-  WindowFlow flow;
-  std::map<int, communication::OutboundBlocks> by_dst;
-  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
-    const int executor = window.executor(g);
-    for (std::uint64_t r = 0; r < bpg; ++r) {
-      const BlockId id = it.block_id(g, r);
-      const int src = source.holder(id);
-      if (src == me && executor == me) {
-        if constexpr (kContractChecks) flow.local_input_ids.insert(id);
-      } else if (src == me) {
-        // 线格式从 Host 字节打包:Device 驻留块先降级(每块至多一次)。
-        if (state.read_held(id).payload.tier == MemoryTier::kDevice) {
-          state.host_materialize(id);
-        }
-        by_dst[executor].blocks.push_back(&state.read_held(id));
-        flow.sent_ids.push_back(id);
-      } else if (executor == me) {
-        ++flow.expected_arrivals;  // 远端旧持有者发给我
-      }
-    }
-  }
-  for (auto& [dst, out] : by_dst) {
-    out.dst = dst;
-    flow.outbound.push_back(std::move(out));
-  }
-  return flow;
-}
-
-// ---- 窗口准入(③口径:瞬态完整预约 + 执行后持久集中)----
-
-// 每组瞬态对价:作为旧持有者的发送(实际载荷),作为 executor(至多一组)
-// 的输入接收(上界)+ 输出暂存(capacity_bound,含 Raw 回退,不重复预约)。
-// 线格式成帧(消息头摊销按每块最坏)与信封一并计入。
-std::vector<std::uint64_t> transient_footprints(const BlockGroupIterator& it,
-                                                const WindowSchedule& window,
-                                                const StageDistribution& source,
-                                                const CompressedState& state,
-                                                std::uint64_t bpg,
-                                                std::uint64_t capacity_bound, int me) {
-  const std::uint64_t envelope = communication::kMessageHeaderSize +
-                                 communication::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
-  std::vector<std::uint64_t> footprints;
-  footprints.reserve(static_cast<std::size_t>(window.group_count()));
-  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
-    std::uint64_t bytes = 0;
-    const int executor = window.executor(g);
-    for (std::uint64_t r = 0; r < bpg; ++r) {
-      const BlockId id = it.block_id(g, r);
-      const bool held_here = source.holder(id) == me;
-      if (held_here) {
-        bytes += state.read_held(id).meta.payload_len + envelope;  // 发送(实际)
-      }
-      if (executor == me) {
-        bytes += capacity_bound + envelope;  // 接收(上界)或输出暂存
-        if (!held_here) {
-          bytes += capacity_bound + envelope;  // 远端输入的接收
-        }
-      }
-    }
-    footprints.push_back(bytes);
-  }
-  return footprints;
-}
-
-struct PersistentPrefixCost {
-  std::uint64_t payload;
-  std::uint64_t host_only;
-};
-
-// Snapshot the same per-group charges for every candidate prefix once.
-std::vector<PersistentPrefixCost> persistent_prefix_costs(
-    const BlockGroupIterator& it, const WindowSchedule& window, const StageDistribution& source,
-    const CompressedState& state, std::uint64_t bpg, std::uint64_t capacity_bound, int me,
-    bool transactional, std::uint64_t pending_payload, std::uint64_t pending_meta) {
-  const auto rounded_capacity = memory::MemoryManager::round_capacity(capacity_bound);
-  const std::uint64_t envelope = communication::kMessageHeaderSize +
-      communication::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
-  std::vector<PersistentPrefixCost> prefixes;
-  prefixes.reserve(static_cast<std::size_t>(window.group_count()));
-  std::int64_t running = 0;
-  std::uint64_t host_only = pending_meta;
-  for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
-    const bool execute_here = window.executor(g) == me;
-    std::int64_t delta = 0;
-    for (std::uint64_t r = 0; r < bpg; ++r) {
-      const BlockId id = it.block_id(g, r);
-      const bool held_here = source.holder(id) == me;
-      if (execute_here) {
-        const bool replaces_block = !transactional && state.is_held(id);
-        const auto held_capacity = replaces_block ? state.read_held(id).payload.capacity : 0;
-        delta += static_cast<std::int64_t>(rounded_capacity) - static_cast<std::int64_t>(held_capacity);
-        if (!replaces_block)
-          host_only += sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*);
-        if (!held_here) {
-          // The incoming frame and decoded payload coexist until complete().
-          host_only += capacity_bound + envelope + rounded_capacity +
-                       sizeof(compression::CompressedBlock) + 4 * sizeof(void*);
-        }
-      } else if (held_here) {
-        const auto& block = state.read_held(id);
-        if (!transactional)
-          delta -= static_cast<std::int64_t>(block.payload.capacity);
-        if (block.payload.tier == MemoryTier::kDevice && block.meta.payload_len)
-          host_only += memory::MemoryManager::round_capacity(block.meta.payload_len);
-        host_only += block.meta.payload_len + envelope;
-      }
-    }
-    // Released capacity can be reused by later groups. Clamp at each group.
-    running = std::max(std::int64_t{0}, running + delta);
-    prefixes.push_back({static_cast<std::uint64_t>(running) + pending_payload, host_only});
-  }
-  return prefixes;
-}
-
-// 持久集中可容纳性:after ≤ 设备余量 + Host 余量(设备先行、溢出 Host
-// 的可完成路径;Host 预算 0 = 不限)。上界在准入时点一次确定。
-bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options) {
-  auto& manager = memory::MemoryManager::instance();
-  std::uint64_t device_room = 0;
-  if (manager.has_device_allocator(options.device_id)) {
-    device_room =
-        manager.device_usage(options.device_id, options.device_memory_budget_mb).room_bytes();
-  }
-  std::uint64_t host_room = std::numeric_limits<std::uint64_t>::max();
-  if (options.host_memory_budget_mb != 0) {
-    const std::uint64_t used = manager.host_usage().occupied_bytes();
-    const std::uint64_t budget = options.host_memory_budget_mb << 20;
-    host_room = budget > used ? budget - used : 0;
-  }
-  if (cost.host_only > host_room) return false;
-  host_room -= cost.host_only;
-  const std::uint64_t total_room =
-      device_room > std::numeric_limits<std::uint64_t>::max() - host_room
-          ? std::numeric_limits<std::uint64_t>::max()
-          : device_room + host_room;
-  return cost.payload <= total_room;
-}
 
 // ---- 运行时观察点(仅测试/诊断消费;不进公开 API) ----
 // COMPQSIM_RUNTIME_TRACE=<file>:事件行追加(每次事件独立 open+单次
-// append write+close,行级原子;同一进程内的多个用例可各自启停 ——
-// 不缓存 fd,避免先运行的无 trace 用例把 fd=-1 缓存给后续用例)。
+// append write+close,行级原子;路径在 execute_distributed 入口解析一次
+// 并透传,同一进程内的多个用例可各自在 simulate 前启停)。
 // 未设置环境变量时仅一次 getenv 判断,其余零开销:
 //   EXEC stage=<i> group=<g> rank=<r>      —— 本 rank 逻辑完成的组
 //   ZSKIP stage=<i> group=<g> rank=<r>     —— 全零组跳过设备执行
@@ -349,8 +197,8 @@ void trace_line(const char* path, const char* line, std::size_t n) {
   (void)::close(fd);
 }
 
-void trace_group(const char* event, std::size_t stage_index, std::uint64_t group, int rank) {
-  const char* path = std::getenv("COMPQSIM_RUNTIME_TRACE");
+void trace_group(const char* event, std::size_t stage_index, std::uint64_t group, int rank,
+                 const char* path) {
   if (path == nullptr || *path == '\0') {
     return;
   }
@@ -362,8 +210,8 @@ void trace_group(const char* event, std::size_t stage_index, std::uint64_t group
   }
 }
 
-void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t admitted) {
-  const char* path = std::getenv("COMPQSIM_RUNTIME_TRACE");
+void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t admitted,
+                 const char* path) {
   if (path == nullptr || *path == '\0') {
     return;
   }
@@ -421,6 +269,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
     const CompressedState& state, std::uint64_t bpg, std::uint64_t capacity_bound,
     int me, RunStats& stats,
     bool allow_zero_skip, GroupOperation* prepared, bool* group_computed,
+    const char* trace_path,
     PrepareNext&& prepare_next, PollNext&& poll_next) {
   std::vector<compression::CompressedBlock> outputs;
   if (group_computed) *group_computed = false;
@@ -448,7 +297,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
         outputs.push_back(std::move(block));
       }
       poll_next();
-      trace_group("ZSKIP", stage_index, g, me);
+      trace_group("ZSKIP", stage_index, g, me, trace_path);
     } else {
       if (group_computed) *group_computed = true;
       std::optional<GroupOperation> local;
@@ -458,7 +307,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
       }
       auto& op = prepared ? *prepared : *local;
       if (prepared && op.gates_prelaunched())
-        trace_group("S3_GATE", stage_index, g, me);
+        trace_group("S3_GATE", stage_index, g, me, trace_path);
       op.start_gates();
       auto* successor = prepare_next(1u - op.workspace_bank());
       while (!op.advance(successor)) poll_next();
@@ -468,7 +317,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
         stats.blocks_encoded += bpg;
       }
     }
-    trace_group("EXEC", stage_index, g, me);
+    trace_group("EXEC", stage_index, g, me, trace_path);
     ++stats.attempted_groups;
     if constexpr (kProfiling) {
       stats.groups++;
@@ -483,7 +332,7 @@ struct StagePacketTotals {
   double max_bound = 0.0;
 
   void add(const compression::BlockMeta& meta) {
-    bytes += communication::envelope_header_size(meta) + meta.payload_len;
+    bytes += compression::envelope_header_size(meta) + meta.payload_len;
     // Publication-point stream count from the final (post-alias) metadata.
     retained_streams += compression::retained_native_streams(meta);
     if (const auto* stream = std::get_if<compression::InterleavedParams>(&meta.params))
@@ -591,15 +440,6 @@ compression::StageQuality reduce_quality(const std::vector<compression::BlockQua
 // and its reconstructed alias amplitudes have been measured against the
 // current working set. The whole group is then re-certified once from its
 // saved incoming balance; an owner packet that is itself an alias is rejected.
-struct CrossCardAliasPlan {
-  bool active = false;
-  pauli_orbit::Mask mask;
-  std::uint64_t group_xor = 0;
-  std::uint64_t block_xor = 0;
-  std::uint64_t local_xor = 0;
-  const StageDistribution* distribution = nullptr;
-};
-
 // Runs one stage's windows through admission, exchange, optional prefetch,
 // ordered publication and source retirement.
 StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const PreparedGateGroup& prep,
@@ -611,7 +451,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
                          StageMode mode,
                          const pauli_orbit::GroupSchedule* group_order,
                          const CrossCardAliasPlan* cross_card,
-                         const std::vector<std::pair<BlockId, BlockId>>* alias_table) {
+                         const std::vector<std::pair<BlockId, BlockId>>* alias_table,
+                          const char* trace_path) {
   // Derive the attempt facts from the objects already passed: the stage loop
   // must not be able to pair a stale copy with a different iterator/state.
   const int me = state.shard_rank();
@@ -659,7 +500,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       const auto group = group_at(at_cursor);
       const AdmitResult res =
           admit_window(it, group, scheduler, current, state, options, bpg,
-                       capacity_bound, window_budget, me, 0, si, controlled);
+                       capacity_bound, window_budget, me, 0, si, controlled, 0, 0,
+                       trace_path, cross_card);
       if (res.window.group_count() == 0) {
         throw UniformConfigError(
             "window admission: a single group is inadmissible (transient/persistent "
@@ -744,7 +586,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         std::uint64_t coexistence = 0, pending_payload = 0, pending_meta = 0;
         if (window_budget != 0 || kContractChecks) {
           const auto footprints = transient_footprints(
-              it, window, current, state, bpg, capacity_bound, me);
+              it, window, current, state, bpg, capacity_bound, me, cross_card);
           coexistence = std::accumulate(footprints.begin(), footprints.end(),
                                        std::uint64_t{0});
         }
@@ -758,7 +600,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         const AdmitResult next_res =
             admit_window(it, next_group, scheduler, current, state, options, bpg,
                          capacity_bound, window_budget, me, coexistence, si, controlled,
-                         pending_payload, pending_meta);
+                         pending_payload, pending_meta, trace_path, cross_card);
         // A window whose alias candidate needs a current-stage owner must not
         // overlap its input prefetch with that owner's publication. Owner
         // packets are exchanged at window entry after the owner window has
@@ -821,7 +663,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
           si, prep, it, local_group, options, context, inputs, state, bpg, capacity_bound,
           me, stats,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
-          &group_computed, prepare_next, poll_next);
+          &group_computed, trace_path, prepare_next, poll_next);
       if (cross_card && cross_card->active && cross_card->distribution && local_group &&
           group_computed) {
         // Unified alias certification for every rank count and owner locality:
@@ -847,9 +689,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
           for (std::uint64_t slot = 0; slot < bpg; ++slot) {
             const auto& block = outputs[slot];
             if (block.meta.codec == compression::kCodecOrbitAlias) continue;
-            const auto previous = communication::envelope_header_size(block.meta) +
+            const auto previous = compression::envelope_header_size(block.meta) +
                                   block.meta.payload_len;
-            constexpr auto alias_size = communication::kEnvelopePrefixSize +
+            constexpr auto alias_size = compression::kEnvelopePrefixSize +
                                         compression::kOrbitAliasParamsBytes;
             if (previous <= alias_size) continue;
             const BlockId owner_id = it.block_id(group, slot) ^ cross_card->block_xor;
@@ -947,7 +789,6 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         for (auto group = window.first_group(); group < window.end_group(); ++group)
           for (std::uint64_t slot = 0; slot < bpg; ++slot)
             source_retirement->consume(it.block_id(group, slot));
-        source_retirement->finish_window(prepared.has_value());
       } else if (!controlled) {
         for (const BlockId id : flow.sent_ids) state.retract(id);
       }
@@ -973,7 +814,8 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
                          std::uint64_t capacity_bound, std::uint64_t window_budget,
                          int me, std::uint64_t coexistence_bytes,
                          std::size_t stage_index, bool transactional,
-                         std::uint64_t pending_payload, std::uint64_t pending_meta) {
+                         std::uint64_t pending_payload, std::uint64_t pending_meta,
+                         const char* trace_path, const CrossCardAliasPlan* cross_card) {
   const std::uint64_t cand_size =
       scheduler.candidate_count(it.group_count() - cursor);
   const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
@@ -989,7 +831,7 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   std::vector<std::uint64_t> footprints;
   if (check_transient) {
     footprints = transient_footprints(
-        it, candidate, source, state, bpg, capacity_bound, me);
+        it, candidate, source, state, bpg, capacity_bound, me, cross_card);
     w = longest_admissible_prefix(footprints, window_budget);
   }
   if (check_persistent) {
@@ -1010,7 +852,7 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   }
   const auto decided_w = communication::allreduce_min_u64(w);
   const bool decided_pf = communication::allreduce_and(pf);
-  if (me == 0) trace_admit(stage_index, cand_size, decided_w);
+  if (me == 0) trace_admit(stage_index, cand_size, decided_w, trace_path);
   return AdmitResult{candidate.prefix(decided_w), decided_pf};
 }
 
@@ -1022,6 +864,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       std::complex<double>* common_phase, StageCaptureFn stage_capture,
                                        void* stage_capture_user) {
   validate_plan_for_execute(plan, state.layout(), options);
+  // 运行时开关每 simulate 解析一次:trace 路径在整个执行期间固定,各事件
+  // 不再逐次 getenv(进程外修改 env 不影响在途 simulate)。
+  const char* trace_path = std::getenv("COMPQSIM_RUNTIME_TRACE");
+  if (trace_path != nullptr && *trace_path == '\0') trace_path = nullptr;
+  const bool norm_audit = compression::norm_audit_enabled();
   // Native capability matrix is validated once at simulate startup
   // (distributed_simulator); execute_distributed is only reached through it.
 
@@ -1161,6 +1008,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         stage_config.rank_count = R;
         stage_config.exact = proposal.exact;
         stage_config.numeric_bound = compression::numeric_bound(b, stage_bmax, R);
+        stage_config.norm_audit = norm_audit;
         stage_bound = stage_config.numeric_bound;
         if (!offers_error.empty())
           throw std::logic_error(offers_error);
@@ -1202,7 +1050,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         it, prep, current, state, destination, options, context, exchange, scheduler,
         si, mode, attempt_order,
         cross_card.active && mode == StageMode::kNativeLossy ? &cross_card : nullptr,
-        mode != StageMode::kRaw && R > 1 ? &alias_table_refs : nullptr);
+        mode != StageMode::kRaw && R > 1 ? &alias_table_refs : nullptr, trace_path);
 
     if constexpr (kContractChecks) {
       verify_stage_distribution(it, next_distribution, destination, bpg, me);
@@ -1224,7 +1072,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           plan.layout.num_blocks() * plan.layout.block_amplitudes(), proposal.exact || limits.has_value(),
           mode != StageMode::kRaw);
       double audit_gate_log_ratio = 0.0;
-      if (compression::norm_audit_enabled()) {
+      if (norm_audit) {
         double energies[2] = {0.0, 0.0};
         context.audit_take_gate_energies(energies[0], energies[1]);
         communication::allreduce_sum_f64_span(energies, 2);
@@ -1268,7 +1116,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       trial.native_compress_calls = counts[1];
       trial.native_encode_streams = counts[2];
       trial.native_planes = counts[3];
-      if (compression::norm_audit_enabled()) {
+      if (norm_audit) {
         trial.gate_log_norm_ratio = audit_gate_log_ratio;
         trial.codec_log_norm_ratio = trial.log_norm;
       }
@@ -1294,7 +1142,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       stats.encode_round_error_bounds.push_back(times[3]);
     } else {
       stats.stage_storage.push_back({si, plan.layout.num_blocks() * block_bytes,
-          plan.layout.num_blocks() * (block_bytes + communication::kEnvelopePrefixSize) +
+          plan.layout.num_blocks() * (block_bytes + compression::kEnvelopePrefixSize) +
               state.state_metadata_bytes()});
       stats.encode_round_error_bounds.push_back(0.0);
     }

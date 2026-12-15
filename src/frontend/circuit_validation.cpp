@@ -8,20 +8,12 @@
 #include "frontend/gate_catalog.hpp"
 
 namespace compqsim {
-namespace {
-
-// 位编号是 uint32_t：有效编号 0..2^32-1，因此数量上限是 2^32。
-// 数量、寄存器长度与累计偏移一律用 std::size_t 累加，超限即报错，
-// 不做截断或兜底转换。
-constexpr std::size_t kMaxBitCount = std::size_t{1} << 32;
-
-}  // namespace
 
 void validate_circuit(const Circuit& circuit) {
-  if (circuit.num_qubits > kMaxBitCount) {
+  if (circuit.num_qubits > frontend::kMaxBitCount) {
     throw std::invalid_argument("compqsim: circuit declares more than 2^32 qubits");
   }
-  if (circuit.num_clbits > kMaxBitCount) {
+  if (circuit.num_clbits > frontend::kMaxBitCount) {
     throw std::invalid_argument("compqsim: circuit declares more than 2^32 classical bits");
   }
   if (!std::isfinite(circuit.global_phase)) {

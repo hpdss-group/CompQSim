@@ -1,9 +1,7 @@
 #include "compqsim/options.hpp"
 #include "core/errors.hpp"
 
-#include <cmath>
 #include <limits>
-#include <stdexcept>
 #include <string>
 
 #include "core/layout.hpp"
@@ -45,8 +43,7 @@ void Options::validate() const {
   if (codec != "native" && codec != "raw") {
     throw_invalid("Options::codec must be native (raw is internal exact storage)");
   }
-  if (!(fidelity_error_budget >= 0.0 && fidelity_error_budget < 1.0) ||
-      !std::isfinite(fidelity_error_budget))
+  if (!(fidelity_error_budget >= 0.0 && fidelity_error_budget < 1.0))
     throw_invalid("Options::fidelity_error_budget must be finite and in [0,1)");
   if (fidelity_strategy != FidelityStrategy::kTriangle &&
       fidelity_strategy != FidelityStrategy::kRss)

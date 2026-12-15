@@ -9,9 +9,6 @@
 #include <hip/hip_runtime.h>
 
 namespace compqsim {
-namespace {
-
-}  // namespace
 
 int available_device_count() {
   int count = 0;

@@ -14,7 +14,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
-#include <cmath>
 #include <unistd.h>
 #include <random>
 #include <string>
@@ -851,6 +850,11 @@ TEST_CASE("query digest rejects mismatched arguments across ranks", "[dist][dige
                       std::runtime_error);
     REQUIRE_THROWS_AS(result.probability(static_cast<std::uint64_t>(w.rank + 1)),
                       std::runtime_error);
+    // z_expectation:一 rank 传合法位、其余传越界位 → 仍须全体在 digest
+    // 集体校验处协同失败(本地先行校验会让合法 rank 阻塞在 Allreduce 上)。
+    const std::vector<std::uint32_t> zq =
+        w.rank == 0 ? std::vector<std::uint32_t>{0} : std::vector<std::uint32_t>{99};
+    REQUIRE_THROWS_AS(result.z_expectation(zq), std::runtime_error);
   }
   // 一致的查询恢复正常。
   CHECK_NOTHROW(result.amplitude(3));

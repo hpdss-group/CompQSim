@@ -114,7 +114,6 @@ Options base_options() {
   options.codec = "raw";
   options.block_qubits = 2;
   options.group_qubits = 4;
-  options.codec = "raw";
   return options;
 }
 

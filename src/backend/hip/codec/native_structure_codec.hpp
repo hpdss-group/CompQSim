@@ -46,16 +46,12 @@ class NativeStructureCodec {
   void configure_budget_route_stage(double energy,std::uint64_t amplitudes);
   void configure_budget_route_window(long double direction);
   void configure_real_residual(long double cap, long double credit);
-  void report_trial();
 
  private:
   void screen(const std::vector<ConstComplexView>& views);
   std::optional<std::uint64_t> propose_templates(const BlockId* ids);
-  void pack_templates(std::uint64_t structure_bytes, std::uint64_t quoted_bytes);
+  void pack_templates();
   bool encode_real_tail();
-  void note_template_budget_price();
-  void note_template_budget_screened();
-  void note_template_budget_stock_win();
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

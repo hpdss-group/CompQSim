@@ -20,6 +20,7 @@
 #include "planner/gate_semantics.hpp"
 #include "planner/plan_validation.hpp"
 #include "planner/planner.hpp"
+#include "support/circuit_compare.hpp"
 
 using compqsim::Circuit;
 using compqsim::CircuitBuilder;
@@ -366,41 +367,6 @@ TEST_CASE("planner handles identity-only and empty circuits", "[planner]") {
   CHECK(plan(empty_with_barrier, opts, 1).stages.empty());
 }
 
-namespace {
-
-bool same_op(const GateOp& a, const GateOp& b) {
-  if (a.type != b.type || a.qubits != b.qubits) {
-    return false;
-  }
-  for (int i = 0; i < 3; ++i) {
-    if (a.params[i] != b.params[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool same_circuit_shape(const Circuit& a, const Circuit& b) {
-  if (a.num_qubits != b.num_qubits || a.ops.size() != b.ops.size() ||
-      a.barriers.size() != b.barriers.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i < a.ops.size(); ++i) {
-    if (!same_op(a.ops[i], b.ops[i])) {
-      return false;
-    }
-  }
-  for (std::size_t i = 0; i < a.barriers.size(); ++i) {
-    if (a.barriers[i].before_op_index != b.barriers[i].before_op_index ||
-        a.barriers[i].qubits != b.barriers[i].qubits) {
-      return false;
-    }
-  }
-  return true;
-}
-
-}  // namespace
-
 TEST_CASE("planning is deterministic and does not mutate the circuit", "[planner]") {
   CircuitBuilder builder(5);
   const Circuit circuit =
@@ -425,7 +391,7 @@ TEST_CASE("planning is deterministic and does not mutate the circuit", "[planner
   wide.group_qubits = 5;
   static_cast<void>(plan(circuit, wide, 1));
   static_cast<void>(plan(circuit, opts, 1));
-  CHECK(same_circuit_shape(circuit, snapshot));
+  CHECK(compqsim::test::circuits_exactly_equal(circuit, snapshot));
 
   // 可追踪:orig_index 指回原始门;无条件模板类型一致,条件模板携带
   // select 位(原始门的 condition 位)。
@@ -452,6 +418,23 @@ TEST_CASE("validate_plan_for_execute rejects broken plans", "[planner][validate]
   opts.group_qubits = 3;
   const ExecutionPlan good = plan(circuit, opts, 1);
   CHECK_NOTHROW(validate_plan_for_execute(good, good.layout, opts));
+
+  // 生成端解析过的显式 group(超 n 收敛、低于默认 block 时抬升)须通过执行前
+  // 校验——校验端与解析结果比较,而非原始 Options 值。
+  {
+    Options wide;
+    wide.group_qubits = 40;  // n=4 → 收敛为 4
+    const ExecutionPlan p = plan(circuit, wide, 1);
+    CHECK(p.config.group_qubits == 4);
+    CHECK_NOTHROW(validate_plan_for_execute(p, p.layout, wide));
+  }
+  {
+    Options low;
+    low.group_qubits = 2;  // 默认 block=min(4,16)=4 → 抬升为 4
+    const ExecutionPlan p = plan(circuit, low, 1);
+    CHECK(p.config.group_qubits == 4);
+    CHECK_NOTHROW(validate_plan_for_execute(p, p.layout, low));
+  }
 
   // 布局不一致。
   const compqsim::StateLayout other(4, 1);

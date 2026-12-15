@@ -1,7 +1,6 @@
 #include "backend/hip/codec/native_orbit_alias.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <stdexcept>
 
 #include "backend/hip/hip_error.hpp"

@@ -17,6 +17,11 @@ namespace compqsim::frontend {
 enum class GateMixing { kNone, kFirst, kSecond, kBoth };
 enum class GateCondition { kNone, kAll, kFirst };
 
+// -std=c++17 严格模式下 <cmath> 不保证提供 M_PI,全仓统一此定义。
+inline constexpr double kPi = 3.14159265358979323846;
+// 位编号 uint32_t:数量、长度与累计偏移用 size_t 累加,上限 2^32,超限报错。
+inline constexpr std::size_t kMaxBitCount = std::size_t{1} << 32;
+
 struct GateSpec {
   const char* name;      // 规范名（与枚举名一致），用于诊断与 dump
   unsigned arity;        // 作用的 qubit 数

@@ -1,11 +1,11 @@
 // FP32 gate dispatch for AoS and split real/imaginary workspaces.
 // Each prepared gate runs in order on the caller's stream.
 #include "backend/hip/gate/executor.hpp"
+#include "backend/hip/hip_error.hpp"
 #include "backend/hip/gate/cross_program.hpp"
 #include "backend/hip/gate/reflected_program.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -819,13 +819,6 @@ unsigned int full_blocks(std::uint64_t dim) {
   return static_cast<unsigned int>(blocks == 0 ? 1 : blocks);
 }
 
-void check_launch(hipError_t err, const char* what) {
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("compqsim: HIP ") + what +
-                             " failed: " + hipGetErrorString(err));
-  }
-}
-
 template <bool Streaming, WorkspaceLayout Layout, typename Op>
 void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op, const char* what,
                  hipStream_t stream) {
@@ -856,7 +849,7 @@ void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op
       } else {
         launch(op);
       }
-      check_launch(hipGetLastError(), what);
+      hip_check(hipGetLastError(), what);
       return;
     }
   }
@@ -877,7 +870,7 @@ void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op
         pair_wave_packet_kernel<Streaming, false><<<blocks, threads, 0, stream>>>(
             amps.aos, op, static_cast<unsigned>(g.mask0 >> 1));
       }
-      check_launch(hipGetLastError(), what);
+      hip_check(hipGetLastError(), what);
       return;
     }
   }
@@ -885,7 +878,7 @@ void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op
     if (g.q0 == 0 && vector_aos_eligible(amps, dim)) {
       pair_adjacent_kernel<Streaming, Layout, U3RoundedOp><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, U3RoundedOp{op});
-      check_launch(hipGetLastError(), what);
+      hip_check(hipGetLastError(), what);
       return;
     }
   }
@@ -893,7 +886,7 @@ void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op
       dim >= (std::uint64_t{1} << 18) && dim <= (std::uint64_t{1} << 32)) {
     pair_adjacent_kernel<Streaming, Layout, Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
         amps, op);
-    check_launch(hipGetLastError(), what);
+    hip_check(hipGetLastError(), what);
     return;
   }
   if constexpr (Layout == WorkspaceLayout::kAoS &&
@@ -904,7 +897,7 @@ void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op
       // These power-of-two working sets launch exactly one thread per pair.
       pair_compact_kernel<Layout, Op, true><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, static_cast<std::uint32_t>(dim / 2), static_cast<std::uint32_t>(g.mask0), op);
-      check_launch(hipGetLastError(), what);
+      hip_check(hipGetLastError(), what);
       return;
     }
   }
@@ -912,12 +905,12 @@ void launch_pair(ComplexView amps, std::size_t dim, const PreparedGate& g, Op op
       (Layout == WorkspaceLayout::kAoS || g.q0 >= 2)) {
     pair_compact_kernel<Layout, Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
         amps, static_cast<std::uint32_t>(dim / 2), static_cast<std::uint32_t>(g.mask0), op);
-    check_launch(hipGetLastError(), what);
+    hip_check(hipGetLastError(), what);
     return;
   }
   pair_kernel<Layout, Op><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps, dim, g.mask0,
                                                                              op);
-  check_launch(hipGetLastError(), what);
+  hip_check(hipGetLastError(), what);
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
 }
 
@@ -928,7 +921,7 @@ void launch_phase(ComplexView amps, std::size_t dim, const PreparedGate& g, hipS
   if constexpr (Layout == WorkspaceLayout::kAoS) {
     if (g.q0 == 1 && vector_aos_eligible(amps, dim)) {
       phase_bit_one_packet_kernel<Streaming><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(amps.aos, factor);
-      check_launch(hipGetLastError(), "phase bit-one packets kernel launch");
+      hip_check(hipGetLastError(), "phase bit-one packets kernel launch");
       return;
     }
   }
@@ -938,13 +931,13 @@ void launch_phase(ComplexView amps, std::size_t dim, const PreparedGate& g, hipS
         // Match the phase-select identity multiply, including its signed-zero behavior.
         diagonal_adjacent_kernel<Streaming, true, true><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
             amps.aos, 1u, float2{}, factor);
-        check_launch(hipGetLastError(), "phase adjacent kernel launch");
+        hip_check(hipGetLastError(), "phase adjacent kernel launch");
         return;
       }
     }
     phase_select_kernel<Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
         amps, dim, factor);
-    check_launch(hipGetLastError(), "phase-select kernel launch");
+    hip_check(hipGetLastError(), "phase-select kernel launch");
   } else {
     const bool small = dim <= (std::uint64_t{1} << 16);
     const auto wide_bit = (dim <= (std::uint64_t{1} << 20) ? 3u : 4u) +
@@ -954,11 +947,11 @@ void launch_phase(ComplexView amps, std::size_t dim, const PreparedGate& g, hipS
       const auto blocks = full_blocks(small ? dim : dim / 2);
       phase_compact_kernel<Streaming, Layout><<<dim3(blocks), dim3(kBlockThreads), 0, stream>>>(
           amps, static_cast<std::uint32_t>(dim / 2), static_cast<std::uint32_t>(g.mask0), factor);
-      check_launch(hipGetLastError(), "phase compact kernel launch");
+      hip_check(hipGetLastError(), "phase compact kernel launch");
     } else {
       phase_kernel<Streaming, Layout><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, g.mask0, factor);
-      check_launch(hipGetLastError(), "phase kernel launch");
+      hip_check(hipGetLastError(), "phase kernel launch");
     }
   }
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
@@ -982,7 +975,7 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
         } else {
           exchange_tile_kernel<Streaming, false, is_swap><<<blocks, threads, 0, stream>>>(amps.aos, control, partner);
         }
-        check_launch(hipGetLastError(), "tiled exchange launch");
+        hip_check(hipGetLastError(), "tiled exchange launch");
       };
       // Preserve lane order for short 32-byte runs and for long streams
       // of 128-byte runs. Separated 64-byte runs favor compact indexing.
@@ -1005,7 +998,7 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
             controlled_packet_kernel<GateType::CX, false, 3><<<half_grid, threads, 0, stream>>>(
                 amps.aos, control >> 1, distance);
           }
-          check_launch(hipGetLastError(), "CX packet exchange");
+          hip_check(hipGetLastError(), "CX packet exchange");
           return;
         }
         // Group short contiguous runs into workgroup tiles.
@@ -1021,7 +1014,7 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
         const auto below = static_cast<unsigned>(g.mask0 - 1u);
         const auto distance = static_cast<unsigned>(g.mask1) >> (g.q1 > g.q0);
         cx_active_lane_kernel<<<blocks, threads, 0, stream>>>(amps.aos, below, distance);
-        check_launch(hipGetLastError(), "CX active lane kernel launch");
+        hip_check(hipGetLastError(), "CX active lane kernel launch");
         return;
       }
       // A lower target stays inside one packet or one wave even after
@@ -1035,12 +1028,12 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
           controlled_packet_kernel<GateType::CX, false, 2><<<half_grid, threads, 0, stream>>>(
               amps.aos, partner >> 1, static_cast<unsigned>(g.mask1 >> 1));
         }
-        check_launch(hipGetLastError(), "CX active packet kernel launch");
+        hip_check(hipGetLastError(), "CX active packet kernel launch");
         return;
       }
       if (g.type == GateType::CX && g.q0 == 1 && g.q1 == 0) {
         controlled_packet_kernel<GateType::CX, true><<<blocks, threads, 0, stream>>>(amps.aos, 1u, 0u);
-        check_launch(hipGetLastError(), "CX adjacent packet kernel launch");
+        hip_check(hipGetLastError(), "CX adjacent packet kernel launch");
         return;
       }
       if (g.type == GateType::CZ && low < 2 && high >= 2) {
@@ -1049,7 +1042,7 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
         } else {
           controlled_packet_kernel<GateType::CZ, false><<<half_grid, threads, 0, stream>>>(amps.aos, partner >> 1, 0u);
         }
-        check_launch(hipGetLastError(), "CZ active packet kernel launch");
+        hip_check(hipGetLastError(), "CZ active packet kernel launch");
         return;
       }
       if (low < 2 && (g.type == GateType::SWAP || (g.type == GateType::CX && g.q0 == low))) {
@@ -1059,7 +1052,7 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
           } else {
             exchange_select_kernel<false><<<blocks, threads, 0, stream>>>(amps.aos, 1u << low, partner);
           }
-          check_launch(hipGetLastError(), "long-range register exchange");
+          hip_check(hipGetLastError(), "long-range register exchange");
           return;
         }
         const auto launch = [&](auto local) {
@@ -1075,7 +1068,7 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
         };
         if (high <= 5) launch(std::true_type{});
         else launch(std::false_type{});
-        check_launch(hipGetLastError(), "low-bit wave kernel launch");
+        hip_check(hipGetLastError(), "low-bit wave kernel launch");
         return;
       }
     }
@@ -1104,44 +1097,44 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
     } else {
       affected_two_bit_kernel<Streaming, Layout, false><<<blocks, threads, 0, stream>>>(amps, first, second, lower, middle);
     }
-    check_launch(hipGetLastError(), "compact two-bit gate launch");
+    hip_check(hipGetLastError(), "compact two-bit gate launch");
     return;
   }
   if (g.type == GateType::CX) {
     if (g.q0 == 0 && g.mask1 < kLxSpanAmps) {
       exchange_lx_kernel<Layout, false><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, g.mask1);
-      check_launch(hipGetLastError(), "CX-lx kernel launch");
+      hip_check(hipGetLastError(), "CX-lx kernel launch");
     } else if (g.q0 >= 6 && g.q1 >= 6 && dim >= (std::size_t{1} << 20)) {
       const std::uint64_t lower_bits = std::min(g.mask0, g.mask1) - 1;
       const std::uint64_t middle_bits = ((std::max(g.mask0, g.mask1) >> 1) - 1) ^ lower_bits;
       cx_compact_kernel<Streaming, Layout><<<dim3(full_blocks(dim / 2)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim / 4, g.mask0, g.mask1, lower_bits, middle_bits);
-      check_launch(hipGetLastError(), "CX compact kernel launch");
+      hip_check(hipGetLastError(), "CX compact kernel launch");
     } else {
       exchange_kernel<Layout, false><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, g.mask0, g.mask1);
-      check_launch(hipGetLastError(), "CX kernel launch");
+      hip_check(hipGetLastError(), "CX kernel launch");
     }
   } else if (g.type == GateType::CZ) {
     if ((g.mask0 | g.mask1) <= 5) {
       cz_kernel<Layout, true><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, g.mask0, g.mask1);
-      check_launch(hipGetLastError(), "CZ-select kernel launch");
+      hip_check(hipGetLastError(), "CZ-select kernel launch");
     } else {
       cz_kernel<Layout, false><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, g.mask0, g.mask1);
-      check_launch(hipGetLastError(), "CZ kernel launch");
+      hip_check(hipGetLastError(), "CZ kernel launch");
     }
   } else {
     if (low == 0 && upper_mask < kLxSpanAmps) {
       exchange_lx_kernel<Layout, true><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, upper_mask);
-      check_launch(hipGetLastError(), "SWAP-lx kernel launch");
+      hip_check(hipGetLastError(), "SWAP-lx kernel launch");
     } else {
       exchange_kernel<Layout, true><<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
           amps, dim, g.mask0, g.mask1);
-      check_launch(hipGetLastError(), "SWAP kernel launch");
+      hip_check(hipGetLastError(), "SWAP kernel launch");
     }
   }
   return;  // DTK clang 对含 <<<>>> 的 void 函数误报 -Wreturn-type
@@ -1262,7 +1255,7 @@ std::size_t launch_permutation(ComplexView amps, std::size_t dim, const Prepared
           cx_ladder_kernel<Streaming, Layout, true><<<blocks, kBlockThreads, 0, stream>>>(amps, dim, pass);
         else
           cx_ladder_kernel<Streaming, Layout, false><<<blocks, kBlockThreads, 0, stream>>>(amps, dim, pass);
-        check_launch(hipGetLastError(), "CX ladder launch");
+        hip_check(hipGetLastError(), "CX ladder launch");
       }
       return n;
     }
@@ -1277,7 +1270,7 @@ std::size_t launch_permutation(ComplexView amps, std::size_t dim, const Prepared
           reflected_kernel<Streaming, Layout, false><<<fusion_blocks(dim), kBlockThreads, 0, stream>>>(
               amps, dim, pairs[i]);
         }
-        check_launch(hipGetLastError(), "reflected permutation launch");
+        hip_check(hipGetLastError(), "reflected permutation launch");
       }
       return count;
     }
@@ -1289,7 +1282,7 @@ std::size_t launch_permutation(ComplexView amps, std::size_t dim, const Prepared
     const auto blocks = fusion_blocks(dim >> (program.target[1] ? 2 : 1));
     permutation_run_kernel<Streaming, Layout><<<dim3(blocks), dim3(kBlockThreads), 0, stream>>>(
         amps, dim, program);
-    check_launch(hipGetLastError(), "permutation run launch");
+    hip_check(hipGetLastError(), "permutation run launch");
   }
   return length;
 }
@@ -1445,7 +1438,7 @@ void launch_phase_program(ComplexView amps, std::size_t dim, const PhaseProgram&
           sparse_phase_kernel<Streaming, Layout, 2, false><<<blocks, kBlockThreads, 0, stream>>>(
               amps, terms, high, 0u);
       }
-      check_launch(hipGetLastError(), "sparse phase run launch");
+      hip_check(hipGetLastError(), "sparse phase run launch");
       return;
     }
   }
@@ -1463,7 +1456,7 @@ void launch_phase_program(ComplexView amps, std::size_t dim, const PhaseProgram&
     phase_run_kernel<Streaming, Layout, 1><<<dim3(fusion_blocks(dim / 2)), threads, 0, stream>>>(
         amps, dim, program, 0, 0);
   }
-  check_launch(hipGetLastError(), "phase run launch");
+  hip_check(hipGetLastError(), "phase run launch");
   return;
 }
 
@@ -1772,8 +1765,15 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
     const dim3 grid(fusion_blocks(dim >> p.width));
     switch (p.width) {
       case 1:
-        if constexpr (!std::is_same_v<Program, AxialMix>)
+        if constexpr (std::is_same_v<Program, AxialMix>) {
+          // prepare_axial 对 width < 2 返回 0 且仅成功时 emit,故 AxialMix
+          // 的 width 恒 >= 2;此处不可达。显式抛出而非静默丢门,以防将来
+          // 新增发射路径破坏该不变式时无声算错。
+          throw std::invalid_argument(
+              "compqsim: AxialMix with width 1 violates the prepare_axial invariant");
+        } else {
           mix_run_kernel<Streaming, Layout, 1><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets);
+        }
         break;
       case 2: mix_run_kernel<Streaming, Layout, 2><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
       case 3: mix_run_kernel<Streaming, Layout, 3><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
@@ -1812,7 +1812,7 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
         program.phases = pack_sparse_phases(p);
         mix_run_kernel<Streaming, Layout, 2><<<fusion_blocks(dim / 4), threads, 0, stream>>>(
             amps, dim, program, p.rotation.mask | p.partner);
-        check_launch(hipGetLastError(), "shared phase mix launch");
+        hip_check(hipGetLastError(), "shared phase mix launch");
         return;
       }
     }
@@ -1820,14 +1820,14 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
       if (p.partner) {
         mix_run_kernel<Streaming, Layout, 2><<<fusion_blocks(dim / 4), threads, 0, stream>>>(
             amps, dim, p, p.rotation.mask | p.partner);
-        check_launch(hipGetLastError(), "two-axis permutation mix launch");
+        hip_check(hipGetLastError(), "two-axis permutation mix launch");
         return;
       }
     }
     mix_run_kernel<Streaming, Layout, 1><<<fusion_blocks(dim / 2), threads, 0, stream>>>(
         amps, dim, p, p.rotation.mask);
   }
-  check_launch(hipGetLastError(), "mix run launch");
+  hip_check(hipGetLastError(), "mix run launch");
   return;
 }
 
@@ -1916,7 +1916,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
               diagonal_adjacent_kernel<Streaming, false><<<blocks, threads, 0, stream>>>(
                   amps.aos, static_cast<std::uint32_t>(g.mask0), lo, hi);
             }
-            check_launch(hipGetLastError(), "RZ adjacent kernel launch");
+            hip_check(hipGetLastError(), "RZ adjacent kernel launch");
             break;
           }
         }
@@ -1925,7 +1925,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
           if (g.mask0 == dim / 2 && dim >= (std::uint64_t{1} << 22) && dim < (std::uint64_t{1} << 32)) {
             rz_linear_kernel<<<dim3(full_blocks(dim)), dim3(kBlockThreads), 0, stream>>>(
                 amps, lo, hi);
-            check_launch(hipGetLastError(), "RZ linear kernel launch");
+            hip_check(hipGetLastError(), "RZ linear kernel launch");
             break;
           }
         }
@@ -1963,7 +1963,7 @@ void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> facto
     scale_state_kernel<WorkspaceLayout::kSoA><<<blocks, dim3(kBlockThreads), 0, stream>>>(amps, dim, f);
   else
     scale_state_kernel<WorkspaceLayout::kAoS><<<blocks, dim3(kBlockThreads), 0, stream>>>(amps, dim, f);
-  check_launch(hipGetLastError(), "scale kernel launch");
+  hip_check(hipGetLastError(), "scale kernel launch");
   return;
 }
 

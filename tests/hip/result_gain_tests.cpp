@@ -79,9 +79,8 @@ CompressedState mixed_state(const StateLayout& layout,
       hip::checked(hipSetDevice(options.device_id), "select fixture device");
       // Keep an independent, exactly reconstructible packet for both legacy
       // working layouts and for the small blocks used by the stage tests.
-      const auto fixture = test::make_native_packet_fixture(
-          source, layout.block_amplitudes(), workspace_layout_for_options(options),
-          nullptr, 1.0f / 1024);
+      const auto fixture =
+          test::make_native_packet_fixture(source, layout.block_amplitudes(), nullptr, 1.0f / 1024);
       compression::CompressedBlock block;
       block.id = id;
       block.meta = fixture.meta;

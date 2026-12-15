@@ -1,8 +1,6 @@
 #pragma once
 
 #include <climits>
-#include <cstdio>
-#include <cstdlib>
 #include "backend/hip/codec/engine/bit_packets.hpp"
 #include "backend/hip/codec/engine/batch_backend.hpp"
 #include "backend/hip/codec/engine/dither_grid.hpp"
@@ -148,35 +146,11 @@ __device__ unsigned rice_chunk_quote(const unsigned* words, RicePlan* plans, uns
   return *total;
 }
 
-// A different label transport must preserve the original Raw decisions.
-__global__ __launch_bounds__(TPB) void pack_rice_chunks(
-    const float* input,const std::uint32_t* labels,byte* scratch,Chunk* chunks,
-    const unsigned* selected) {
-  __shared__ unsigned long long work[3*(CS/sizeof(unsigned long long))];
-  const auto local=blockIdx.x%kChunksPerBlock;
-  if (!(selected[blockIdx.x/kChunksPerBlock]&(1u<<local))) {
-    pinned::pack_chunk_body(input,labels,scratch,chunks,work);
-    return;
-  }
-  __shared__ RicePlan plans[batch_rice_groups];
-  __shared__ unsigned extent;
-  auto* words=reinterpret_cast<unsigned*>(work);
-  for (unsigned i=threadIdx.x;i<kChunkScalars;i+=TPB)
-    words[i]=labels[std::size_t(blockIdx.x)*kChunkScalars+i];
-  __syncthreads();
-  const auto bytes=rice_chunk_quote(words,plans,&extent);
-  rice_emit_chunk<false>(words,plans,words+kChunkScalars,scratch+std::size_t(blockIdx.x)*CS);
-  if (!threadIdx.x) chunks[blockIdx.x]={bytes,1u,0u};
-}
-
 // Validate before emitting any output. Each wave handles a whole Rice group.
 // Expanding back to labels before dgrid_value preserves signed shifts, the
 // literal-zero sentinel, escaping, and FP32 addition and multiplication.
-template<bool DirectReal>
-__device__ __forceinline__ void store_real_decode(float* output,float2* aos,unsigned item,
-                                                 float q) {
-  if constexpr (DirectReal) aos[item]=make_float2(q,0.f);
-  else output[item]=q;
+__device__ __forceinline__ void store_real_decode(float2* aos,unsigned item,float q) {
+  aos[item]=make_float2(q,0.f);
 }
 
 
@@ -204,9 +178,8 @@ __device__ inline float fast_real_dither_value(unsigned word,float step,
   return float((double(k)-fast_real_dither_offset(grid,local))*double(step));
 }
 
-template<bool DirectReal>
 __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
-    native_codec::detail::DGrid grid,unsigned first,float* output,unsigned short* positions,
+    native_codec::detail::DGrid grid,unsigned first,unsigned short* positions,
     unsigned* failures,float2* aos) {
   const unsigned group_index=threadIdx.x/64u,lane=threadIdx.x%64u;
   RiceGroup group{};
@@ -272,7 +245,7 @@ __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
   for (unsigned i=0;i<8u;++i) {
     const unsigned item=group_index*batch_rice_group+group_first+i;
     const float q=fast_real_dither_value(labels[i],step,grid,first+item);
-    store_real_decode<DirectReal>(output,aos,item,q);
+    store_real_decode(aos,item,q);
   }
 }
 
@@ -327,13 +300,10 @@ inline void pack_labels(const float* input, const std::uint32_t* symbols, unsign
       !scratch || !chunks || !results || !packets || !preview_raw_masks || !packed)
     throw std::invalid_argument("Real codec needs complete blocks and scratch");
   const auto count = blocks * kChunksPerBlock;
-  if (rice_masks && plans)
-    hipLaunchKernelGGL(pack_cached_real_rice_chunks,dim3(count),dim3(TPB),0,stream,
-                      input,symbols,scratch,chunks,rice_masks,plans);
-  else if (rice_masks)
-    hipLaunchKernelGGL(pack_rice_chunks,dim3(count),dim3(TPB),0,stream,input,symbols,scratch,chunks,rice_masks);
-  else
-    hipLaunchKernelGGL(pinned::pack_chunks,dim3(count),dim3(TPB),0,stream,input,symbols,scratch,chunks);
+  if (!rice_masks || !plans)
+    throw std::invalid_argument("Real codec needs rice masks and cached plans");
+  hipLaunchKernelGGL(pack_cached_real_rice_chunks,dim3(count),dim3(TPB),0,stream,
+                    input,symbols,scratch,chunks,rice_masks,plans);
   hipLaunchKernelGGL(native_real_codec::make_headers, dim3(blocks), dim3(1), 0, stream,
                      chunks, results, packets, bound, preview_raw_masks, packed);
   hipLaunchKernelGGL(native_real_codec::compact, dim3(count), dim3(256), 0, stream,
@@ -347,29 +317,24 @@ __device__ inline unsigned long long read_word(const byte* p, unsigned width) {
   return word;
 }
 
-template<bool DirectReal>
-__global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,unsigned* failures,
-                                                    const RealDecodeItem* real_items) {
+__global__ __launch_bounds__(TPB) void decode_chunks(const RealDecodeItem* real_items,
+                                                    unsigned* failures) {
   __shared__ unsigned long long work[3 * (CS / sizeof(unsigned long long))];
   auto* in = reinterpret_cast<byte*>(work);
   auto* out = in + CS;
   auto* temp = out + CS;
   const auto local = blockIdx.x % kChunksPerBlock;
   const auto parent=blockIdx.x/kChunksPerBlock;
-  DecodeItem item{};
-  float2* aos=nullptr;
-  if constexpr (DirectReal) {
-    const auto real=real_items[parent];
-    const auto kind=real.length==kBlockBytes ? raw_block : native_block;
-    item={real.packet,nullptr,{real.length,kind},real.bound};
-    aos=real.output;
-  } else item=items[parent];
+  const auto real=real_items[parent];
+  const auto kind=real.length==kBlockBytes ? raw_block : native_block;
+  DecodeItem item{real.packet,nullptr,{real.length,kind},real.bound};
+  float2* aos=real.output;
   const auto* packet = item.payload;
   const auto block = item.block;
   unsigned start = 0, size = 0;
   native_codec::detail::DGrid grid{};
   bool tagged=false,rice=false,has_rice=false;
-  bool valid = DirectReal ? aos!=nullptr : item.output!=nullptr;
+  bool valid = aos!=nullptr;
   if (block.kind == native_block) {
     valid &= packet && block.stored > kNativeHeaderBytes && block.stored < kBlockBytes &&
         item.bound >= FLT_MIN && item.bound <= FLT_MAX / 2.f;
@@ -414,12 +379,10 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
     return;
   }
 
-  float* destination=nullptr;
-  if constexpr (DirectReal) aos+=local*kChunkScalars;
-  else destination=item.output+local*kChunkScalars;
+  aos+=local*kChunkScalars;
   if (rice) {
-    decode_rice_dither<DirectReal>(packet+start,size,2.f*item.bound,grid,local*kChunkScalars,
-        destination,reinterpret_cast<unsigned short*>(work),failures,aos);
+    decode_rice_dither(packet+start,size,2.f*item.bound,grid,local*kChunkScalars,
+        reinterpret_cast<unsigned short*>(work),failures,aos);
     return;
   }
   const bool coded = size && size < CS;
@@ -449,7 +412,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
         : pinned::decode_label(symbols[i],item.bound);
     else if (size) q=__uint_as_float(
         static_cast<unsigned>(read_word(packet+start+sizeof(float)*i,sizeof(float))));
-    store_real_decode<DirectReal>(destination,aos,i,q);
+    store_real_decode(aos,i,q);
   }
 }
 
@@ -460,17 +423,8 @@ inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned*
   if (!count) return;
   if (!items || !failures || count>UINT_MAX/kChunksPerBlock)
     throw std::invalid_argument("Real codec needs device decode items and a failure counter");
-  hipLaunchKernelGGL((native_real_codec::decode_chunks<true>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
-                     nullptr,failures,items);
-  pinned::check(hipGetLastError());
-}
-
-inline void decode(const DecodeItem* items,unsigned count,unsigned* failures,hipStream_t stream) {
-  if (!count) return;
-  if (!items || !failures || count>UINT_MAX/kChunksPerBlock)
-    throw std::invalid_argument("Real codec needs device decode items and a failure counter");
-  hipLaunchKernelGGL((native_real_codec::decode_chunks<false>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
-                     items,failures,nullptr);
+  hipLaunchKernelGGL(native_real_codec::decode_chunks,dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
+                     items,failures);
   pinned::check(hipGetLastError());
 }
 

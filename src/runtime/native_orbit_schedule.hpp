@@ -1,9 +1,7 @@
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
-#include <vector>
 
 #include "core/layout.hpp"
 

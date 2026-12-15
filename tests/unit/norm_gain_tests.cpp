@@ -5,7 +5,6 @@
 #include "compression/norm_gain.hpp"
 #include "compression/numeric_bound.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <limits>

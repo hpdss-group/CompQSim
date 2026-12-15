@@ -34,19 +34,17 @@ SharedRoutePitch shared_route_pitch(RealRouteOffer offer,unsigned blocks,
 }
 
 __device__ unsigned shared_label_rate(const unsigned* labels,native_bit_rate::Chunk* bit_rows,
-                                      unsigned* bit_scratch,real::RicePlan* rice,unsigned* rice_extent,
-                                      bool use_rice) {
+                                      unsigned* bit_scratch,real::RicePlan* rice,unsigned* rice_extent) {
   native_bit_rate::quote_label_bytes(labels,bit_rows,bit_scratch);
   __syncthreads();
   const auto bits=bit_rows[blockIdx.x].bytes;
-  return use_rice && bits>real::batch_rice_min && bits<CS
+  return bits>real::batch_rice_min && bits<CS
       ? min(bits,real::rice_chunk_quote(labels,rice,rice_extent)) : bits;
 }
 
-template<bool Shifted>
 __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source,
     SharedRoutePitch pitch,const pattern::ScreenEnergy* input,native_bit_rate::Chunk* bit_rows,
-    compqsim::backend::hip::native_codec::detail::RealRouteChunk* output,bool stock_rice) {
+    compqsim::backend::hip::native_codec::detail::RealRouteChunk* output) {
   using namespace compqsim::backend::hip::native_codec::detail;
   constexpr unsigned count=real::kChunkScalars;
   const auto ix=blockIdx.x,block=ix/real_route_records,record=ix%real_route_records;
@@ -66,31 +64,24 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
   DGrid probe{sample ? 1306047253u : 815729377u,
               sample ? 413185561u : 795842697u,true,!stock || !dense,
               stock && dense ? dgrid_odd_zero : 0u};
-  __shared__ unsigned words[Shifted ? count : 2u*count],bit_scratch[native_bit_rate::kQuoteScratchWords];
+  __shared__ unsigned words[count],bit_scratch[native_bit_rate::kQuoteScratchWords];
   __shared__ real::RicePlan rice[real::batch_rice_groups];
   __shared__ unsigned rice_extent;
   for (unsigned i=threadIdx.x;i<count;i+=TPB) {
     const auto coord=stock ? 2u*first+(kind-1u)*count+i : first+i;
     const auto x=stock && (coord&1u) ? 0.f : source[stock ? coord/2u : coord].x;
-    if constexpr (Shifted) words[i]=dgrid_word(x,2.f*half,probe,coord);
-    else words[count+i]=__float_as_uint(x);
+    words[i]=dgrid_word(x,2.f*half,probe,coord);
   }
   __syncthreads();
-  if constexpr (!Shifted) {
-    int extent=CS;
-    d_QABS_4(extent,reinterpret_cast<byte*>(words+count),reinterpret_cast<byte*>(words),
-             half);
-    __syncthreads();
-  }
   // The deterministic Real carrier uses BIT/RZE. Generic also permits Rice.
-  auto bytes=shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent,Shifted || (stock && stock_rice));
+  auto bytes=shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent);
   // The Real carrier permits unmixed only for a block with no original zeros.
-  if (Shifted && !stock && dense) {
+  if (!stock && dense) {
     __syncthreads();
     for (unsigned i=threadIdx.x;i<count;i+=TPB)
       if (words[i] && words[i]<0x800000u) --words[i];
     __syncthreads();
-    bytes=min(bytes,shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent,true));
+    bytes=min(bytes,shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent));
   }
   if (!threadIdx.x) output[ix]={bytes,1u};
 }
@@ -187,8 +178,8 @@ struct RealPrekeyRoute {
                                         offer);
     static_assert(records<=pinned::kChunksPerBlock);
     const dim3 samples(blocks*records);
-    hipLaunchKernelGGL((shared_rate_v2_probe<true>),samples,dim3(TPB),0,queue,
-                       source,pitch,energy,scratch,quotes.data,true);
+    hipLaunchKernelGGL(shared_rate_v2_probe,samples,dim3(TPB),0,queue,
+                       source,pitch,energy,scratch,quotes.data);
     pinned::check(hipGetLastError());
     copy(host_quotes.data(),quotes.data,blocks*records);
     pinned::check(hipStreamSynchronize(queue));

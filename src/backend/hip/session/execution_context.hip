@@ -18,14 +18,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -118,6 +114,12 @@ inline std::size_t select_batch_width_for(
   for (std::size_t width = limit; width >= 4; width /= 2)
     if (fits(width)) return width;
   return 2;  // 小工作集仍需至少两槽(后续分配点会干净拒绝)
+}
+
+inline bool plan_has_multigroup(const ExecutionPlan& plan, std::uint64_t block_qubits) {
+  return std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
+    return block_qubits + stage.inner.size() < plan.layout.num_qubits;
+  });
 }
 
 // 第二工作集决策的唯一实现:溢出保护与谓词注入同点定义。
@@ -227,9 +229,7 @@ class HipExecutionContext : public ExecutionContext {
       structure_capacity_ = profile.structure_capacity;
       stats_.native_batch_capacity_blocks = batch_width_;
       // Preserve native batch width; allocate a second bank only if it fits.
-      const bool multigroup = std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
-        return layout_b_ + stage.inner.size() < plan.layout.num_qubits;
-      });
+      const bool multigroup = plan_has_multigroup(plan, layout_b_);
       const auto base_device = profile.device_bytes(false);
       const bool second_bank = decide_second_bank(
           lossy, options_.fidelity_error_budget, multigroup, ws_bytes_, base_device,
@@ -716,7 +716,6 @@ class HipExecutionContext : public ExecutionContext {
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
     unified_structure_rejected_=0;
     structure_stock_stats_={};
-    if (structure_codec_) structure_codec_->report_trial();
     if (group_bound_)
       throw std::logic_error("compqsim: trial quality taken with an active group");
     std::size_t written = 0;
@@ -1485,12 +1484,8 @@ ContextMemoryEstimate estimate_context_memory(const Options& options,
   const std::uint64_t device_room = snapshot.device_room_bytes;
   const std::uint64_t host_room = snapshot.host_room_bytes;
 
-  const auto base_profile = estimate_context_memory(options, plan, 0, norm_audit);
-  const std::uint64_t ws_amplitudes = base_profile.workspace_bytes / sizeof(float2);
-  const auto multigroup = std::any_of(plan.stages.begin(), plan.stages.end(),
-      [&](const Stage& stage) {
-        return b + stage.inner.size() < plan.layout.num_qubits;
-      });
+  const std::uint64_t ws_amplitudes = geometry.ws_amplitudes;
+  const auto multigroup = plan_has_multigroup(plan, b);
   const auto fits = [&](std::size_t width) {
     const auto profile = estimate_context_memory(options, plan, width, norm_audit);
     return profile.device_bytes(false) <= device_room &&
@@ -1505,8 +1500,6 @@ ContextMemoryEstimate estimate_context_memory(const Options& options,
       [&](std::uint64_t total) { return total <= device_room; });
   result.device_bytes = profile.device_bytes(second_bank);
   result.host_bytes = profile.host_bytes();
-  result.batch_width = width;
-  result.second_bank = second_bank;
   return result;
 }
 

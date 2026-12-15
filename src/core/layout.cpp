@@ -2,7 +2,6 @@
 #include "core/errors.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 #include <string>
 
 namespace compqsim {

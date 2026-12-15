@@ -10,6 +10,7 @@
 
 #include "frontend/gate_catalog.hpp"
 #include "planner/gate_semantics.hpp"
+#include "planner/planner.hpp"
 
 namespace compqsim {
 namespace {
@@ -90,10 +91,18 @@ void validate_plan_for_execute(const ExecutionPlan& plan, const StateLayout& sta
       plan.config.block_qubits == 0 || plan.config.group_qubits < plan.config.block_qubits) {
     throw_invalid("plan carries an invalid resolved PlanConfig");
   }
-  if (options.group_qubits != 0 && options.group_qubits != plan.config.group_qubits) {
-    throw_invalid("Options::group_qubits (" + std::to_string(options.group_qubits) +
-                  ") differs from the plan's resolved group_qubits (" +
-                  std::to_string(plan.config.group_qubits) + ")");
+  // 显式 group 经生成端解析(收敛到 n、抬升到 block)后才写入 plan.config:
+  // 与解析结果比较,而非原始 Options 值——否则 group>n 或 group<默认 block
+  // 的合法配置会在执行前误报。
+  if (options.group_qubits != 0) {
+    const auto expected_group =
+        resolve_plan_config(options, plan.layout.num_qubits).group_qubits;
+    if (expected_group != plan.config.group_qubits) {
+      throw_invalid("Options::group_qubits (" + std::to_string(options.group_qubits) +
+                    ") resolves to " + std::to_string(expected_group) +
+                    ", differing from the plan's resolved group_qubits (" +
+                    std::to_string(plan.config.group_qubits) + ")");
+    }
   }
   const PlanConfig cfg = plan.config;
   const std::uint32_t b = plan.layout.block_qubits;
@@ -220,9 +229,6 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
         throw_invalid("orig_index out of range");
       }
       const GateOp& src = circuit.ops[tmpl.orig_index];
-      if (src.type == GateType::I) {
-        throw_invalid("identity op planned as stage op");
-      }
       frontend::check_gate_op(src, circuit.num_qubits);
 
       const std::vector<std::uint32_t> mixing = mixing_qubits(src);
@@ -278,11 +284,8 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
       } else if (src.type == GateType::CZ) {
         if (select.size() == 1) {
           want[1] = {OpEffect::Kind::Gate, GateType::Z, {1.0, 0.0}};
-        } else if (select.size() == 2) {
-          want[3] = {OpEffect::Kind::Scale, GateType::I, {-1.0, 0.0}};
         } else {
-          throw_invalid("conditional CZ template select size out of range at op " +
-                        std::to_string(tmpl.orig_index));
+          want[3] = {OpEffect::Kind::Scale, GateType::I, {-1.0, 0.0}};
         }
       } else if (src.qubits.size() == 1 &&
                  frontend::gate_spec(src.type).diagonal) {

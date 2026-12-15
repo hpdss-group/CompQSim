@@ -2,7 +2,6 @@
 // 覆盖 Builder/QASM 之外的第三个入口——用户直接构造的 Circuit。
 #include <catch2/catch_test_macros.hpp>
 
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <vector>

@@ -1,8 +1,7 @@
 // 窗口预算启用等价性的共享用例素材:同一电路与逐字节比较循环供
-// raw(runtime_raw_tests)与 hipSZ(hipsz_runtime_tests)两腿复用。
-// 两腿保留各自注册(诊断定位互不掩盖),此处只收敛逐字重复的部分。
+// runtime_raw_tests 的预算启用等价性用例使用。
 // 注:部分缩窗(0 < admitted < candidate)在当前运行时结构不可达,
-// 两腿验证的是预算启用等价性 —— 依据见 tests/COVERAGE.md
+// 验证的是预算启用等价性 —— 依据见 tests/COVERAGE.md
 // "窗口准入缩窗不可达"条目。
 #pragma once
 
@@ -11,7 +10,6 @@
 #include <cstring>
 
 #include "compqsim/circuit_builder.hpp"
-#include "compqsim/options.hpp"
 #include "core/layout.hpp"
 
 namespace compqsim::test {

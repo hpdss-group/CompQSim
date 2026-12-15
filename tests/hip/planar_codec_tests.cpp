@@ -196,7 +196,7 @@ TEST_CASE("native reload rejects a bad second worker packet and reuses both work
     const auto src = i * stride + 1, dst = i * (n + 1) + 1;
     for (std::size_t j = 0; j < n; ++j)
       expected[dst + j] = C(float(int(j % 9) - 4) / 64, float(i + 1) / 128);
-    const auto fixture = test::make_native_packet_fixture(expected.data() + dst, n, layout, stream, 1.f / 1024);
+    const auto fixture = test::make_native_packet_fixture(expected.data() + dst, n, stream, 1.f / 1024);
     meta[i] = fixture.meta;
     std::copy(fixture.payload.begin(), fixture.payload.end(), bytes.begin() + src);
     items.push_back({&meta[i], packets.pointer + src, {reinterpret_cast<float2*>(output.pointer + dst)}});
@@ -470,7 +470,7 @@ TEST_CASE("budget exact packets and historical native reload preserve guarded la
         values[i] = C(value(bits[2 * i % 11]), value(bits[(2 * i + 1) % 11]));
       grid = value(0x3604082du);
     }
-    const auto fixture = test::make_native_packet_fixture(values.data(), values.size(), layout, stream, grid);
+    const auto fixture = test::make_native_packet_fixture(values.data(), values.size(), stream, grid);
     DeviceTestBuffer<std::byte> packet(fixture.payload.size());
     packet.upload(fixture.payload, stream);
     codec.decode(fixture.meta, packet.pointer, decoded.view());

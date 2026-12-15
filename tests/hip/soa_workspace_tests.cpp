@@ -135,7 +135,6 @@ TEST_CASE("SoA workspace keeps its plane origin across valid ranges and Raw quer
   const auto block_amps = plan.layout.block_amplitudes();
   auto replacement = values(block_amps);
   replacement[0] = {-3.f, 7.f};
-  const auto replacement_bytes = bytes(replacement);
   DeviceBytes source(block_bytes);
   REQUIRE(hipMemcpy(source.pointer, replacement.data(), block_bytes, hipMemcpyHostToDevice) == hipSuccess);
   context->upload_block_device(3, raw_meta(plan.layout), source.pointer, block_bytes);

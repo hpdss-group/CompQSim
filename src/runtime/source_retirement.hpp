@@ -31,7 +31,7 @@ class SourceRetirement {
   // block consumed twice, an alias read served twice, or a missing block is a
   // protocol error.
   void consume(BlockId id);
-  void finish_stage(std::size_t stage);
+  void finish_stage();
 
  private:
   struct BlockLifetime {

@@ -8,7 +8,6 @@
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
 #include "backend/hip/codec/planar_device_buffer.hpp"
-#include "backend/workspace_layout.hpp"
 #include "compression/block_format.hpp"
 
 namespace compqsim::test {
@@ -23,11 +22,9 @@ struct NativePacketFixture {
 // Every persisted Native payload is AoS; the compute layout only changes where
 // the caller stores the decoded amplitudes.
 inline NativePacketFixture make_native_packet_fixture(
-    const std::complex<float>* input, std::size_t count, WorkspaceLayout layout,
-    hipStream_t stream, float half_step) {
+    const std::complex<float>* input, std::size_t count, hipStream_t stream, float half_step) {
   using namespace backend::hip;
   using namespace compression;
-  (void)layout;
   if (!count || count > (1u << 16) || (count & (count - 1)))
     throw std::invalid_argument("native fixture requires one power-of-two chunk");
   NativePacketFixture output;

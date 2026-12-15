@@ -1,6 +1,5 @@
 #include "runtime/source_retirement.hpp"
 
-#include <cstdio>
 #include <limits>
 #include <stdexcept>
 
@@ -8,14 +7,9 @@
 #include "runtime/distribution.hpp"
 #include "state/compressed_state.hpp"
 
+#include "core/errors.hpp"
+
 namespace compqsim {
-namespace {
-
-[[noreturn]] void protocol(const std::string& what) {
-  throw std::runtime_error("compqsim: protocol: " + what);
-}
-
-}  // namespace
 
 SourceRetirement::SourceRetirement(CompressedState& state, const StageDistribution& source,
                                    int me,
@@ -25,7 +19,7 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
       held_(state.layout().num_blocks(), 0) {
   state_.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
     if (source_.holder(id) != me_)
-      protocol("source retirement: held block " + std::to_string(id) +
+      throw_protocol("source retirement: held block " + std::to_string(id) +
                " is not owned by this rank");
     held_.at(id) = 1;
     ++initial_blocks_;
@@ -33,14 +27,14 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
     // owner is also held locally are locally served reads.
     if (!alias_table && block.meta.codec == compression::kCodecOrbitAlias) {
       const auto* alias = std::get_if<compression::OrbitAliasParams>(&block.meta.params);
-      if (!alias) protocol("source retirement: alias block has no alias parameters");
+      if (!alias) throw_protocol("source retirement: alias block has no alias parameters");
       if (alias->owner == id || alias->owner >= lifetimes_.size())
-        protocol("source retirement: invalid orbit alias owner");
+        throw_protocol("source retirement: invalid orbit alias owner");
       if (state_.is_held(alias->owner)) {
         alias_owner_.emplace(id, alias->owner);
         auto& reads = lifetimes_.at(alias->owner).alias_reads;
         if (reads == std::numeric_limits<std::uint32_t>::max())
-          protocol("source retirement: orbit read count overflow");
+          throw_protocol("source retirement: orbit read count overflow");
         ++reads;
         ++expected_alias_reads_;
       }
@@ -49,18 +43,18 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
   if (alias_table) {
     for (const auto& [alias_id, owner] : *alias_table) {
       if (alias_id >= lifetimes_.size() || owner >= lifetimes_.size() || alias_id == owner)
-        protocol("source retirement: alias table entry out of range");
+        throw_protocol("source retirement: alias table entry out of range");
       // Only reads served by this rank (owner holder == alias executor) gate
       // retirement here; remote reads were discharged by the stage-start
       // owner transfer.
       if (source_.holder(owner) != me_) continue;
       if (!state_.is_held(owner))
-        protocol("source retirement: locally served alias owner is not held");
+        throw_protocol("source retirement: locally served alias owner is not held");
       if (!alias_owner_.emplace(alias_id, owner).second)
-        protocol("source retirement: duplicate alias table entry");
+        throw_protocol("source retirement: duplicate alias table entry");
       auto& reads = lifetimes_.at(owner).alias_reads;
       if (reads == std::numeric_limits<std::uint32_t>::max())
-        protocol("source retirement: orbit read count overflow");
+        throw_protocol("source retirement: orbit read count overflow");
       ++reads;
       ++expected_alias_reads_;
     }
@@ -75,7 +69,7 @@ void SourceRetirement::retire_if_done(BlockId id) {
 }
 
 void SourceRetirement::consume(BlockId id) {
-  if (id >= lifetimes_.size()) protocol("source retirement: block id out of range");
+  if (id >= lifetimes_.size()) throw_protocol("source retirement: block id out of range");
   // Snapshot before any branch marks this id consumed: for a locally served
   // alias that is not held here, lifetimes_[id].consumed records that its
   // read was already served (see the alias branch below).
@@ -83,15 +77,15 @@ void SourceRetirement::consume(BlockId id) {
   if (source_.holder(id) == me_) {
     auto& life = lifetimes_.at(id);
     if (life.consumed)
-      protocol("source retirement: local source block " + std::to_string(id) +
+      throw_protocol("source retirement: local source block " + std::to_string(id) +
                " consumed twice");
     if (!state_.is_held(id))
-      protocol("source retirement: local source block " + std::to_string(id) + " is missing");
+      throw_protocol("source retirement: local source block " + std::to_string(id) + " is missing");
     life.consumed = true;
     ++consumed_blocks_;
     retire_if_done(id);
   } else if (state_.is_held(id)) {
-    protocol("source retirement: block " + std::to_string(id) +
+    throw_protocol("source retirement: block " + std::to_string(id) +
              " is held locally but the source distribution assigns it elsewhere");
   }
   // Locally served alias read: this rank (owner holder and alias executor)
@@ -104,12 +98,12 @@ void SourceRetirement::consume(BlockId id) {
     // held here, the own-consumption branch above already guards duplicates;
     // otherwise lifetimes_[id].consumed carries the served mark.
     if (!held_.at(id) && served_before)
-      protocol("source retirement: alias block " + std::to_string(id) +
+      throw_protocol("source retirement: alias block " + std::to_string(id) +
                " read served twice");
     if (!held_.at(id)) lifetimes_.at(id).consumed = true;
     auto& life = lifetimes_.at(owner);
     if (life.alias_reads == 0)
-      protocol("source retirement: alias read of block " + std::to_string(owner) +
+      throw_protocol("source retirement: alias read of block " + std::to_string(owner) +
                " served twice");
     --life.alias_reads;
     ++alias_reads_;
@@ -117,7 +111,7 @@ void SourceRetirement::consume(BlockId id) {
   }
 }
 
-void SourceRetirement::finish_stage(std::size_t) {
+void SourceRetirement::finish_stage() {
   for (std::size_t id = 0; id < lifetimes_.size(); ++id) {
     if (!held_[id]) continue;
     if (!lifetimes_[id].consumed)

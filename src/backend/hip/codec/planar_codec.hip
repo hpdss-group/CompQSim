@@ -244,7 +244,7 @@ struct PlanarCodec::Impl {
   int device = 0;
   unsigned blocks;
   std::uint64_t total_bytes = 0, host_bytes = 0;
-  DeviceBuffer trial[2], packets[2], concat, reduction;
+  DeviceBuffer trial, packets, concat, reduction;
   DeviceBuffer chunk_buffer, chunk_decoded, generic_payload, batch_scratch;
   std::array<PreparedBlock, PlanarCodec::kNativeBatchBlocks> prepared;
   std::size_t prepared_count = 0, next_prepared = 0;
@@ -271,14 +271,14 @@ struct PlanarCodec::Impl {
         blocks(partial_count(chunk_amplitudes)) {
     const auto expected = PlanarCodec::estimate_device_bytes(n, workspace_layout, codec, width);
     checked(hipGetDevice(&device), "get device");
-    trial[0].allocate(std::uint64_t(chunk_amplitudes) * sizeof(float2));
+    trial.allocate(std::uint64_t(chunk_amplitudes) * sizeof(float2));
     if (workspace_layout == WorkspaceLayout::kSoA)
       concat.allocate(std::uint64_t(n) * sizeof(float2));
     reduction.allocate(reduction_bytes(blocks));
     const auto requirements = native_memory(native_values);
     const auto capacity = requirements.packet_bytes;
     host_bytes = requirements.host_workspace_bytes;
-    packets[0].allocate(capacity);
+    packets.allocate(capacity);
     if (capacity)
       scalar = std::make_unique<native_codec::BatchCodecF32>(native_values, 1, stream);
     if (multichunk) {
@@ -288,8 +288,8 @@ struct PlanarCodec::Impl {
       // A whole-block persisted native payload is strictly smaller than Raw.
       generic_payload.allocate(std::uint64_t(n) * sizeof(float2));
     }
-    total_bytes = trial[0].bytes + trial[1].bytes + concat.bytes + reduction.bytes +
-                  packets[0].bytes + packets[1].bytes +
+    total_bytes = trial.bytes + concat.bytes + reduction.bytes +
+                  packets.bytes +
                   chunk_buffer.bytes + chunk_decoded.bytes + generic_payload.bytes +
                   (scalar ? scalar->memory_requirements().workspace_bytes : 0);
     if (batch_width) {
@@ -302,7 +302,7 @@ struct PlanarCodec::Impl {
       total_bytes += batch_scratch.bytes;
       for (auto& slot : batch_slots) {
         slot = std::make_unique<NativeBatchSlot>(native_values,
-                                                packets_per_slot(workspace_layout, batch_width));
+                                                packets_per_slot(batch_width));
         total_bytes += slot->device_bytes();
         host_bytes += slot->requirements.host_workspace_bytes;
       }
@@ -321,7 +321,7 @@ struct PlanarCodec::Impl {
   }
   Reduction* partial() { return static_cast<Reduction*>(reduction.data); }
   Reduction* reduced() { return partial() + blocks; }
-  float* trial_plane(unsigned p) { return static_cast<float*>(trial[p].data); }
+  float* trial_plane() { return static_cast<float*>(trial.data); }
   Reduction read_result() {
     Reduction out{};
     checked(hipMemcpyAsync(&out, reduced(), sizeof(out), hipMemcpyDeviceToHost, stream),
@@ -961,10 +961,10 @@ struct RateEncodeOptions {
           source = reinterpret_cast<const float*>(
               inputs[0].aos + std::size_t(c) * chunk_amplitudes);
         }
-        scalar->submit_compression(source, packets[0].data, 1, eb);
+        scalar->submit_compression(source, packets.data, 1, eb);
         std::size_t length = 0;
         scalar->finish_compression(&length, true);
-        if (!length || length >= chunk_amplitudes * 8 || length > packets[0].bytes)
+        if (!length || length >= chunk_amplitudes * 8 || length > packets.bytes)
           return false;
         if (offset + length + compression::kInterleavedParamsBytes >= raw_bytes ||
             offset + length > generic_payload.bytes)
@@ -972,9 +972,9 @@ struct RateEncodeOptions {
         offsets[c] = static_cast<std::uint32_t>(offset);
         lengths[c] = length;
         checked(hipMemcpyAsync(static_cast<unsigned char*>(generic_payload.data) + offset,
-                               packets[0].data, length, hipMemcpyDeviceToDevice, stream),
+                               packets.data, length, hipMemcpyDeviceToDevice, stream),
                 "assemble multichunk native payload");
-        scalar->submit_decompression(packets[0].data, &length,
+        scalar->submit_decompression(packets.data, &length,
                                      reinterpret_cast<float*>(chunk_decoded.data), 1, eb);
         scalar->finish_decompression();
         if (workspace_layout == WorkspaceLayout::kSoA)
@@ -1010,11 +1010,11 @@ struct RateEncodeOptions {
       for (std::uint32_t c = 0; c < chunk_count; ++c) {
         const auto view = offset_view(inputs[0], std::size_t(c) * chunk_amplitudes);
         std::size_t length = lengths[c];
-        checked(hipMemcpyAsync(packets[0].data,
+        checked(hipMemcpyAsync(packets.data,
                                static_cast<const unsigned char*>(generic_payload.data) + offsets[c],
                                length, hipMemcpyDeviceToDevice, stream),
                 "reload multichunk quality packet");
-        scalar->submit_decompression(packets[0].data, &length,
+        scalar->submit_decompression(packets.data, &length,
                                      reinterpret_cast<float*>(chunk_decoded.data), 1, bounds[c]);
         scalar->finish_decompression();
         if (workspace_layout == WorkspaceLayout::kSoA)
@@ -1170,16 +1170,16 @@ struct RateEncodeOptions {
     return finish_reduction();
   }
 
-  void decompress_plane(unsigned p, std::size_t length, double eb, float* output) {
-    if (!length || length > packets[p].bytes) throw std::invalid_argument("compqsim: native plane exceeds decode workspace");
+  void decompress_plane(std::size_t length, double eb, float* output) {
+    if (!length || length > packets.bytes) throw std::invalid_argument("compqsim: native plane exceeds decode workspace");
     hipLaunchKernelGGL(validate_native_packet, dim3(1), dim3(1), 0, stream,
-                       static_cast<const unsigned char*>(packets[p].data), length,
+                       static_cast<const unsigned char*>(packets.data), length,
                        native_values, eb, reduced());
     checked(hipGetLastError(), "native packet validation launch");
     if (read_result().flags[0])
       throw std::invalid_argument("compqsim: invalid native plane header or extent");
-    auto* aligned = reinterpret_cast<std::uintptr_t>(output) % 8 == 0 ? output : trial_plane(p);
-    scalar->submit_decompression(packets[p].data, &length, aligned, 1, eb);
+    auto* aligned = reinterpret_cast<std::uintptr_t>(output) % 8 == 0 ? output : trial_plane();
+    scalar->submit_decompression(packets.data, &length, aligned, 1, eb);
     scalar->finish_decompression();
     if (aligned != output)
       checked(hipMemcpyAsync(output, aligned, native_values * sizeof(float),
@@ -1232,7 +1232,7 @@ struct RateEncodeOptions {
 
     const auto& slot = prepared_slot();
     const auto length = slot.lengths[index];
-    if (!length || length > packets[0].bytes)
+    if (!length || length > packets.bytes)
       throw std::runtime_error("compqsim: invalid native batch packet length");
     ++stats.native_compress_calls;
     const bool shorter = length + compression::kInterleavedParamsBytes < n * sizeof(float2);
@@ -1290,7 +1290,7 @@ std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout 
   const auto chunk_amplitudes = std::min<std::size_t>(n, std::size_t{1u << 16});
   const auto native_values = 2 * chunk_amplitudes;
   const auto memory = native_memory(native_values);
-  const auto batch = batch_memory(n, workspace_layout, batch_width).workspace_bytes;
+  const auto batch = batch_memory(n, batch_width).workspace_bytes;
   const auto scratch = batch_width && n <= (1u << 16)
       ? batch_scratch_bytes(partial_count(chunk_amplitudes)) : 0u;
   std::uint64_t bytes = std::uint64_t(chunk_amplitudes) * sizeof(float2) +
@@ -1312,7 +1312,7 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
   const auto chunk_amplitudes = std::min<std::size_t>(n, std::size_t{1u << 16});
   return native_memory(2 * chunk_amplitudes).host_workspace_bytes +
-         batch_memory(n, workspace_layout, batch_width).host_workspace_bytes;
+         batch_memory(n, batch_width).host_workspace_bytes;
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
@@ -1479,15 +1479,15 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       throw std::invalid_argument("compqsim: invalid interleaved decode metadata");
     const auto decode_chunk = [&](const void* source, std::size_t length, double bound,
                                   float* destination) {
-      if (!length || length > p.packets[0].bytes)
+      if (!length || length > p.packets.bytes)
         throw std::invalid_argument("compqsim: native payload exceeds decode capacity");
-      if (source != p.packets[0].data)
-        checked(hipMemcpyAsync(p.packets[0].data, source, length,
+      if (source != p.packets.data)
+        checked(hipMemcpyAsync(p.packets.data, source, length,
                                hipMemcpyDeviceToDevice, p.stream), "align interleaved packet");
-      p.decompress_plane(0, length, bound, destination);
+      p.decompress_plane(length, bound, destination);
     };
     if (!p.multichunk) {
-      if (meta.payload_len > p.packets[0].bytes)
+      if (meta.payload_len > p.packets.bytes)
         throw std::invalid_argument("compqsim: native payload exceeds decode capacity");
       if (p.workspace_layout == WorkspaceLayout::kSoA) {
         decode_chunk(packet, meta.payload_len, params->error_bound,
@@ -1503,7 +1503,7 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       return;
     }
     const std::size_t header = compression::native_directory_bytes(meta.amplitude_count);
-    if (meta.payload_len < header || meta.payload_len <= header)
+    if (meta.payload_len <= header)
       throw std::invalid_argument("compqsim: invalid native chunk directory");
     std::vector<unsigned char> directory(header);
     checked(hipMemcpyAsync(directory.data(), packet, header,
@@ -1543,12 +1543,12 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       if (next <= offset || next > meta.payload_len)
         throw std::invalid_argument("compqsim: native chunk extents are not increasing");
       const std::size_t length = std::size_t(next - offset);
-      if (length > p.packets[0].bytes)
+      if (length > p.packets.bytes)
         throw std::invalid_argument("compqsim: native chunk exceeds decode capacity");
       const std::size_t chunk_start = std::size_t(c) * p.chunk_amplitudes;
       float* destination = nullptr;
       if (p.workspace_layout == WorkspaceLayout::kSoA) {
-        destination = reinterpret_cast<float*>(p.trial[0].data);
+        destination = reinterpret_cast<float*>(p.trial.data);
       } else {
         destination = reinterpret_cast<float*>(output.aos + chunk_start);
       }
@@ -1556,7 +1556,7 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       if (p.workspace_layout == WorkspaceLayout::kSoA) {
         const auto view = offset_view(output, chunk_start);
         hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
-                           static_cast<const float2*>(p.trial[0].data), p.chunk_amplitudes, view);
+                           static_cast<const float2*>(p.trial.data), p.chunk_amplitudes, view);
         checked(hipGetLastError(), "unpack native chunk");
       }
     }
@@ -1600,10 +1600,9 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
       const auto slot_index = i / blocks_per_slot(width);
       auto& slot = *p.batch_slots[slot_index];
       auto add_native = [&](const unsigned char* packet, std::size_t length, double bound,
-                            float* output, unsigned plane) {
-        (void)plane;
+                            float* output) {
         float effective = 0.0f;
-        if (!length || length > p.packets[0].bytes || !normalize_bound(bound, effective) ||
+        if (!length || length > p.packets.bytes || !normalize_bound(bound, effective) ||
             double(effective) != bound)
           throw std::invalid_argument("compqsim: native payload exceeds decode capacity");
         auto& count = counts[slot_index];
@@ -1616,16 +1615,16 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
       const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);
       if (!params) throw std::invalid_argument("compqsim: missing native interleaved parameters");
       add_native(packet, meta.payload_len, params->error_bound,
-                 reinterpret_cast<float*>(item.output.aos), 0);
+                 reinterpret_cast<float*>(item.output.aos));
     }
 
     drain.complete = true;
     const auto result = reload_native_batches(batches, counts, p.batch_slots, p.stream,
         p.reload_ready.event, p.native_values, fast,
         [&](const NativeReloadPlane& plane) {
-          checked(hipMemcpyAsync(p.packets[0].data, plane.packet, plane.bytes,
+          checked(hipMemcpyAsync(p.packets.data, plane.packet, plane.bytes,
                                  hipMemcpyDeviceToDevice, p.stream), "align singleton native reload");
-          p.decompress_plane(0, plane.bytes, plane.bound, plane.output);
+          p.decompress_plane(plane.bytes, plane.bound, plane.output);
         });
     return result.streams;
   };

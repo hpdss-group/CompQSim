@@ -6,7 +6,6 @@
 #include <stdexcept>
 
 #include "compression/error_control.hpp"
-#include "compression/fidelity_policy.hpp"
 #include "compression/numeric_bound.hpp"
 
 namespace compqsim::compression::unified_window {

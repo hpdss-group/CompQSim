@@ -47,7 +47,6 @@ TEST_CASE("structure candidate quote branches: generic reuse and template discar
   for (const std::size_t terms : {8u}) {
     for (const double direction : {0.05, 0.5, 0.9}) {
       const std::uint32_t seed = 7u;
-      (void)direction;
       const auto values = sparse_pattern(n, terms, seed);
       DeviceTestBuffer<float2> source(n);
       std::vector<float2> packed(n);

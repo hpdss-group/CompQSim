@@ -77,10 +77,6 @@ struct TemplateEngine {
   std::vector<pattern::Selection> h_decisions;
   std::vector<pattern::Moments> h_used;
   std::vector<pattern::ReloadItem> h_reload;
-  unsigned attempted = 0, kept = 0, quality_rejected = 0, rate_rejected = 0;
-  unsigned screen_windows = 0, screen_rejected = 0;
-  unsigned constant_blocks = 0, sparse_blocks = 0, phase_blocks = 0, zero_blocks = 0, phase_proposals = 0;
-  std::uint64_t template_bytes = 0, quoted_stock_bytes = 0;
 
   static std::uint64_t device_bytes(std::size_t count) {
     return count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) + sizeof(unsigned) +
@@ -105,8 +101,6 @@ struct TemplateEngine {
 
   void wait() { pinned::check(hipStreamSynchronize(queue)); }
 
-  std::size_t budget_prices=0, budget_screened=0, budget_stock_wins=0, budget_kept=0;
-
   bool has_phase_hint() const {
     return stage < logical.size() && !logical[stage].terms.empty();
   }
@@ -116,11 +110,7 @@ struct TemplateEngine {
   std::optional<std::uint64_t> propose(const float2* source, unsigned blocks,
                                        NativeStructureCodec::Offer offer, const BlockId* ids,
                                        TemplateScreen screen) {
-    ++attempted;
-    if (screen != TemplateScreen::kSkipped) ++screen_windows;
     if (screen == TemplateScreen::kRejected) {
-      ++screen_rejected;
-      ++quality_rejected;
       return std::nullopt;
     }
     pattern::launch_sparse_constant(source,blocks,simple.data,queue);
@@ -134,7 +124,7 @@ struct TemplateEngine {
     bool fit_more = false;
     for (unsigned i = 0; i < blocks; ++i) {
       const auto& proposals = h_simple[i];
-      if (!proposals.valid) { ++quality_rejected; return std::nullopt; }
+      if (!proposals.valid) { return std::nullopt; }
       auto& selection = h_decisions[i];
       selection = {};
       auto& selected = h_used[i];
@@ -168,7 +158,6 @@ struct TemplateEngine {
       if (h_recipes[i].count) {
         h_needed[i] = 1;
         fit_more = true;
-        ++phase_proposals;
       }
     }
     if (fit_more) {
@@ -195,18 +184,16 @@ struct TemplateEngine {
     for (unsigned i = 0; i < blocks; ++i) {
       // A template window can emit a Zero packet only for an exact-zero input.
       if (h_decisions[i].size == 0 && h_simple[i].nonzero != 0) {
-        ++quality_rejected;
         return std::nullopt;
       }
       total = add(total,pattern_initial(h_used[i]));
       structure += pinned::kEnvelopeBytes + h_decisions[i].size;
     }
-    if (!(total.n > 0.) || !accepts(total,offer)) { ++quality_rejected; return std::nullopt; }
+    if (!(total.n > 0.) || !accepts(total,offer)) { return std::nullopt; }
     return structure;
   }
 
-  void pack(unsigned blocks, std::vector<PlanarEncodeResult>& results,
-            std::uint64_t structure, std::uint64_t quoted) {
+  void pack(unsigned blocks, std::vector<PlanarEncodeResult>& results) {
     const auto start = std::chrono::steady_clock::now();
     put(decisions.data,h_decisions.data(),blocks);
     pinned::check(hipMemsetAsync(faults.data,0,sizeof(unsigned),queue));
@@ -226,25 +213,17 @@ struct TemplateEngine {
         out.meta.codec = compression::kCodecTemplate;
         out.meta.payload_len = selected.size;
         out.device_payload = packets.data + std::size_t(i)*pattern_stride;
-        constant_blocks += selected.kind == pattern_wire::Kind::Constant;
-        sparse_blocks += selected.kind == pattern_wire::Kind::Sparse;
-        phase_blocks += selected.kind == pattern_wire::Kind::Phase;
         out.stats.native_compress_calls = 1;
         out.stats.native_streams = 1;
       } else {
         out.meta.codec = compression::kCodecZero;
         out.meta.params = compression::ZeroParams{};
-        ++zero_blocks;
       }
       out.quality = quality(pattern_initial(h_used[i]));
       out.stats.prepared_quality = true;
     }
     results[0].stats.compress_ms =
         std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-    ++kept;
-    ++budget_kept;
-    template_bytes += structure;
-    quoted_stock_bytes += quoted;
   }
 
   void decode(const NativeDecodeItem* items, std::size_t count) {
@@ -270,12 +249,4 @@ struct TemplateEngine {
     if (failed) throw std::runtime_error("compqsim: invalid template packet during normal reload");
   }
 
-  void report() {
-    if (!attempted) return;
-    screen_windows = screen_rejected = 0;
-    budget_prices=budget_screened=budget_stock_wins=budget_kept=0;
-    attempted = kept = quality_rejected = rate_rejected = 0;
-    constant_blocks = sparse_blocks = phase_blocks = zero_blocks = phase_proposals = 0;
-    template_bytes = quoted_stock_bytes = 0;
-  }
 };

@@ -18,7 +18,6 @@
 
 #include "backend/executor.hpp"
 #include "backend/hip/complex_view.hpp"
-#include "compqsim/result.hpp"
 
 namespace compqsim::backend::hip {
 

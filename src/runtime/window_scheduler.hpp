@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 
 #include "core/schedule_math.hpp"
 
@@ -55,7 +56,12 @@ class WindowSchedule {
 class WindowScheduler {
  public:
   explicit WindowScheduler(int rank_count, ExecutorPolicy policy = ExecutorPolicy::kRoundRobin)
-      : rank_count_(rank_count), policy_(policy) {}
+      : rank_count_(rank_count), policy_(policy) {
+    // rank_count < 1 时 executor_rank 的取模为未定义行为(同类守卫见
+    // StageDistribution/stage_block_bound),构造期即拒绝。
+    if (rank_count < 1)
+      throw std::invalid_argument("compqsim: WindowScheduler: rank_count < 1");
+  }
 
   // 候选窗口组数 = min(remaining, R)(每 executor 至多一组)。
   std::uint64_t candidate_count(std::uint64_t remaining_groups) const noexcept {

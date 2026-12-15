@@ -76,6 +76,37 @@ TEST_CASE("all-to-all exchange preserves ids and payloads", "[mpi][exchange]") {
   }
 }
 
+TEST_CASE("duplicate outbound dst entries are all delivered in order", "[mpi][exchange]") {
+  MpiBlockExchange ex(permissive_config());
+  const int R = ex.size();
+  const int me = ex.rank();
+  const int dst = (me + 1) % R;
+
+  // 两个发送意图条目指向同一 dst(共 3 块):与 Loopback 语义一致,全体
+  // 投递且保持发送序,不得相互覆盖。
+  BlockStore store;
+  std::vector<OutboundBlocks> outbound;
+  std::uint64_t next_id = 200;
+  for (const int n : {2, 1}) {
+    OutboundBlocks out;
+    out.dst = dst;
+    for (int i = 0; i < n; ++i) {
+      store.push_back(make_block(next_id, std::byte{static_cast<std::uint8_t>(next_id - 200)}, 32));
+      out.blocks.push_back(&store.back());
+      ++next_id;
+    }
+    outbound.push_back(std::move(out));
+  }
+  std::vector<cf::CompressedBlock> received = ex.begin(std::move(outbound)).complete();
+
+  REQUIRE(received.size() == 3);
+  for (std::size_t i = 0; i < received.size(); ++i) {
+    CHECK(received[i].id == 200 + i);
+    CHECK(mem::block_payload_read(received[i])[0] ==
+          std::byte{static_cast<std::uint8_t>(i)});
+  }
+}
+
 TEST_CASE("aggregation splits by blocks-per-message and keeps order", "[mpi][exchange]") {
   ExchangeConfig cfg = permissive_config();
   cfg.packing.max_blocks_per_message = 2;  // 5 块 → ≥3 包

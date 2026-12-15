@@ -9,7 +9,6 @@
 //   device-raw  one Device-tier Raw block
 //   native      native and Raw Host blocks admitted before a native query
 #include <cstdio>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>

@@ -14,9 +14,6 @@
 #include "runtime/reload_group.hpp"
 
 namespace compqsim {
-namespace {
-
-}  // namespace
 
 GroupOperation::GroupOperation(const PreparedGateGroup& gates,
                                const BlockGroupIterator& it, std::uint64_t group,

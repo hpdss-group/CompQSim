@@ -46,7 +46,6 @@
 #include <cstdint>
 #include <cctype>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -497,11 +496,7 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
   };
   for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
-    if (flag == "--mode" || flag == "--hipsz-layout" ||
-        flag == "--error-control" || flag == "--epsilon" || flag == "--abs-error-bound" ||
-        flag == "--rms-tolerance" || flag == "--fidelity-target" || flag == "--h-min" ||
-        flag == "--fidelity-proposal" || flag == "--fidelity-layout" ||
-        flag == "--fidelity-predictor" || flag == "--fidelity-abs-bound" ||
+    if (compqsim::cli_parse::is_retired_compression_option(flag) ||
         flag == "--fidelity-search" || flag.rfind("--pfpl-dither", 0) == 0 ||
         flag.rfind("--fidelity-rms-", 0) == 0 || flag == "--fidelity-gate-budget" ||
         flag == "--fidelity-plane-tolerances")

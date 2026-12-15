@@ -71,46 +71,4 @@ __device__ __forceinline__ void quote_label_bytes(
   if (!lane) out[blockIdx.x]={sums[0] ? min(unsigned(CS),sums[0]+6u) : 2u,1u};
 }
 
-__device__ __forceinline__ void quote_label_bytes(const unsigned* symbols, Chunk* out) {
-  __shared__ unsigned scratch[kQuoteScratchWords];
-  quote_label_bytes(symbols, out, scratch);
-}
-
-__global__ __launch_bounds__(TPB) void quote_chunks(const float* source, const unsigned* labels,
-                                                  float bound,Chunk* out) {
-  constexpr unsigned count=CS/sizeof(float);
-  __shared__ unsigned packed[2*count];
-  const auto lane=threadIdx.x;
-  const auto offset=std::size_t(blockIdx.x)*count;
-  unsigned live=0, invalid=0;
-  const float inv=labels ? 0.f : .5f/bound;
-  for (unsigned i=lane;i<count;i+=blockDim.x) {
-    const auto value=source[offset+i];
-    const auto word=__float_as_uint(value);
-    live|=word&0x7fffffffu;
-    if (!labels) {
-      packed[i]=word;
-      const float rounded=roundf(value*inv);
-      invalid|=!isfinite(rounded) || rounded< -2147483648.f || rounded>=2147483648.f;
-    }
-  }
-  const bool nonzero=__syncthreads_or(live!=0u);
-  if (!labels && __syncthreads_or(invalid!=0u)) {
-    if (!lane) out[blockIdx.x]={0u,2u};
-    return;
-  }
-  if (!nonzero) {
-    if (!lane) out[blockIdx.x]={2u,0u};
-    return;
-  }
-  const auto* symbols=labels ? labels+offset : packed+count;
-  if (!labels) {
-    int extent=CS;
-    d_QABS_4(extent,reinterpret_cast<byte*>(packed),reinterpret_cast<byte*>(packed+count),
-             bound);
-  }
-  __syncthreads();
-  quote_label_bytes(symbols, out);
-  return;
-}
 }  // namespace native_bit_rate

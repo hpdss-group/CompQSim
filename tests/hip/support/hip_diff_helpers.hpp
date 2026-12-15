@@ -16,7 +16,6 @@
 
 #include "compqsim/circuit.hpp"
 #include "compqsim/result.hpp"
-#include "compqsim/simulator.hpp"
 #include "backend/executor.hpp"
 #include "backend/hip/gate/executor.hpp"
 #include "hip/support/device_amplitude_buffer.hpp"

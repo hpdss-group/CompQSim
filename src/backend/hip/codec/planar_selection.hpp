@@ -72,15 +72,14 @@ inline std::uint64_t batch_scratch_bytes(std::size_t blocks,
 // Native packets are always AoS, so each slot carries one stream per block
 // regardless of the compute layout. Blocks larger than one 2^16-amplitude
 // chunk are split by the multichunk path and are not batched yet.
-inline std::size_t packets_per_slot(WorkspaceLayout, std::size_t width) {
+inline std::size_t packets_per_slot(std::size_t width) {
   return blocks_per_slot(width);
 }
-inline NativeMemory batch_memory(std::size_t n, WorkspaceLayout layout, std::size_t width) {
+inline NativeMemory batch_memory(std::size_t n, std::size_t width) {
   if (!width) return {};
   if (n > (1u << 16) || width < 2 || width > PlanarCodec::kNativeBatchBlocks)
     throw std::invalid_argument("compqsim: unsupported native batch geometry");
-  (void)layout;
-  const auto packets = packets_per_slot(layout, width);
+  const auto packets = packets_per_slot(width);
   const auto values = 2 * n;
   const auto req = native_codec::BatchCodecF32::estimate(values, packets);
   return {0, kWorkerSlots * (req.workspace_bytes + packets * (req.packet_stride + 2 * req.input_stride)),

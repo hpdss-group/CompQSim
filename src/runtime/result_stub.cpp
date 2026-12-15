@@ -7,6 +7,13 @@
 #include <stdexcept>
 
 namespace compqsim {
+namespace {
+
+[[noreturn]] void throw_stub() {
+  throw std::runtime_error("compqsim: execution engine not built");
+}
+
+}  // namespace
 
 struct SimulationResult::Impl {};
 
@@ -17,29 +24,29 @@ SimulationResult::SimulationResult(SimulationResult&&) noexcept = default;
 SimulationResult& SimulationResult::operator=(SimulationResult&&) noexcept = default;
 
 std::size_t SimulationResult::num_qubits() const {
-  throw std::runtime_error("compqsim: execution engine not built");
+  throw_stub();
 }
 std::complex<double> SimulationResult::amplitude(std::uint64_t) {
-  throw std::runtime_error("compqsim: execution engine not built");
+  throw_stub();
 }
 std::vector<std::complex<double>> SimulationResult::amplitudes(
     const std::vector<std::uint64_t>&) {
-  throw std::runtime_error("compqsim: execution engine not built");
+  throw_stub();
 }
 double SimulationResult::probability(std::uint64_t) {
-  throw std::runtime_error("compqsim: execution engine not built");
+  throw_stub();
 }
 double SimulationResult::norm() {
-  throw std::runtime_error("compqsim: execution engine not built");
+  throw_stub();
 }
 double SimulationResult::z_expectation(const std::vector<std::uint32_t>&) {
-  throw std::runtime_error("compqsim: execution engine not built");
+  throw_stub();
 }
 const RunStats& SimulationResult::stats() const {
-  throw std::runtime_error("compqsim: execution engine not built");
+  throw_stub();
 }
 StorageSummary SimulationResult::storage_summary() const {
-  throw std::runtime_error("compqsim: execution engine not built");
+  throw_stub();
 }
 
 }  // namespace compqsim

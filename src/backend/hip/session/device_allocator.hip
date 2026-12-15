@@ -9,18 +9,12 @@
 #include <stdexcept>
 #include <string>
 
+#include "backend/hip/hip_error.hpp"
 #include "memory/device_allocator.hpp"
 
 namespace compqsim {
 namespace memory {
 namespace {
-
-void hip_check(hipError_t err, const char* what) {
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("compqsim: HIP ") + what +
-                             " failed: " + hipGetErrorString(err));
-  }
-}
 
 class HipDeviceAllocator final : public DeviceAllocator {
  public:

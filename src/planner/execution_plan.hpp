@@ -52,7 +52,9 @@ struct StageOp {
 // Stage = 逻辑执行边界(伙伴封闭性:组内任意振幅经本 Stage 全部操作作用
 // 所需的伙伴振幅仍在组内)。[first_op, last_op) 覆盖一段原始操作区间,
 // 相邻 Stage 区间首尾相接;inner 为额外高位;barrier_ids 引用区间内的
-// 原始 barrier(只记录,不触发切分)。
+// 原始 barrier(只记录,不触发切分)。barrier 无计算语义:运行时不执行、
+// plan_digest 不覆盖(仅 barrier_ids 不同的两份计划执行等价),保留此字段
+// 仅作规划形状可观测性与生成期/执行前校验的覆盖核对。
 struct Stage {
   std::size_t first_op = 0;
   std::size_t last_op = 0;

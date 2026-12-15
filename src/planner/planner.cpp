@@ -1,7 +1,6 @@
 #include "planner/planner.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -81,9 +80,6 @@ StageOp make_template(const GateOp& op, std::size_t orig_index,
     return tmpl;
   }
 
-  if (select.size() > 2) {
-    throw_invalid("internal: more than two outer select bits");
-  }
   for (std::size_t i = 0; i < select.size(); ++i) {
     tmpl.select_bits[i] = select[i];
   }

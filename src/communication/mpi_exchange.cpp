@@ -129,10 +129,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     if (ex->size == 1) {
       posted_ = false;  // 回环:无在途请求
       std::vector<compression::CompressedBlock> received;
-      for (auto& [dst, packet] : outbound_packets) {
-        if (dst != 0) {
-          throw_exchange("singleton exchange with dst " + std::to_string(dst));
-        }
+      for (auto& entry : outbound_packets) {
+        const auto& packet = entry.second;  // entry.first 恒 0(size == 1 时 dst < size)
         std::vector<compression::CompressedBlock> blocks =
             decode_message(packet.data(), packet.size());
         received.insert(received.end(), std::make_move_iterator(blocks.begin()),
@@ -310,7 +308,12 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       if (out.dst < 0 || out.dst >= st_->size) {
         throw_exchange("outbound dst " + std::to_string(out.dst) + " out of range");
       }
-      per_dst[static_cast<std::size_t>(out.dst)] = pack_blocks(out.blocks, st_->cfg.packing);
+      // 同一 dst 可出现多个发送条目:追加而非赋值覆盖(否则前条块被静默
+      // 丢弃),与 LoopbackNetwork 的投递语义一致。
+      auto packets = pack_blocks(out.blocks, st_->cfg.packing);
+      auto& dst_packets = per_dst[static_cast<std::size_t>(out.dst)];
+      dst_packets.insert(dst_packets.end(), std::make_move_iterator(packets.begin()),
+                         std::make_move_iterator(packets.end()));
     }
     if constexpr (kContractChecks) {
       if (st_->cfg.message_bound != 0) {
@@ -350,12 +353,6 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       send_counts[static_cast<std::size_t>(dst)] =
           static_cast<int>(per_dst[static_cast<std::size_t>(dst)].size());
       for (const auto& packet : per_dst[static_cast<std::size_t>(dst)]) {
-        if (packet.size() > 0x7FFFFFFFull) {
-          // 集体协商已开始,失败不对称 → 撤销槽位后抛出(执行区 Abort)。
-          st_->op_open = false;
-          detail::note_exchange_round_closed();
-          throw_exchange("packet exceeds MPI count limit");
-        }
         send_lengths.push_back(static_cast<int>(packet.size()));
       }
     }
@@ -452,9 +449,6 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       }
       for (std::size_t i = 0; i < n_out; ++i) {
         auto& [dst, packet] = op->outbound_packets[i];
-        if (packet.size() > 0x7FFFFFFFull) {
-          throw_exchange("outgoing packet exceeds MPI count limit");
-        }
         if (MPI_Isend(const_cast<std::byte*>(packet.data()),
                       static_cast<int>(packet.size()), MPI_BYTE, dst, kWireTag, st_->comm,
                       &op->requests[n_in + i]) != MPI_SUCCESS) {

@@ -30,11 +30,6 @@ QasmError::QasmError(QasmErrorKind kind, std::string_view source_name, std::uint
 
 namespace {
 
-// -std=c++17 严格模式下 <cmath> 不保证提供 M_PI。
-constexpr double kQasmPi = 3.14159265358979323846;
-// 位编号 uint32_t：数量、长度与累计偏移用 size_t 累加，上限 2^32。
-constexpr std::size_t kMaxBitCount = std::size_t{1} << 32;
-
 enum class Tok : std::uint8_t {
   Ident,
   Number,
@@ -357,10 +352,6 @@ class Parser {
     while (check(Tok::Plus) || check(Tok::Minus)) {
       const Token& op = advance();
       const double rhs = parse_term();
-      if (!std::isfinite(rhs)) {
-        fail(QasmErrorKind::Semantic, source_, op.line, op.column,
-             "expression evaluates to a non-finite value");
-      }
       value = (op.type == Tok::Plus) ? value + rhs : value - rhs;
     }
     return value;
@@ -375,10 +366,6 @@ class Parser {
              "exponentiation '^' is not supported in expressions");
       }
       const double rhs = parse_unary();
-      if (!std::isfinite(rhs)) {
-        fail(QasmErrorKind::Semantic, source_, op.line, op.column,
-             "expression evaluates to a non-finite value");
-      }
       if (op.type == Tok::Star) {
         value *= rhs;
       } else {
@@ -420,7 +407,7 @@ class Parser {
     if (check(Tok::Ident)) {
       const Token& name = advance();
       if (name.text == "pi") {
-        return kQasmPi;
+        return frontend::kPi;
       }
       if (is_known_math_function(name.text)) {
         fail(QasmErrorKind::Unsupported, source_, name.line, name.column,
@@ -516,13 +503,13 @@ class Parser {
       fail(QasmErrorKind::Semantic, source_, length.line, length.column,
            "register length must be positive");
     }
-    if (length.value > static_cast<double>(kMaxBitCount)) {
+    if (length.value > static_cast<double>(frontend::kMaxBitCount)) {
       fail(QasmErrorKind::Semantic, source_, length.line, length.column,
            quantum ? "total qubit count exceeds 2^32" : "total classical bit count exceeds 2^32");
     }
     const std::size_t size = static_cast<std::size_t>(length.value);
     std::size_t& total = quantum ? total_qubits_ : total_clbits_;
-    if (total + size > kMaxBitCount) {
+    if (total + size > frontend::kMaxBitCount) {
       fail(QasmErrorKind::Semantic, source_, length.line, length.column,
            quantum ? "total qubit count exceeds 2^32" : "total classical bit count exceeds 2^32");
     }
@@ -662,7 +649,7 @@ class Parser {
     }
     double params[3] = {0.0, 0.0, 0.0};
     if (name.text == "u2") {
-      params[0] = kQasmPi / 2.0;  // u2(phi,lambda) -> U3(pi/2,phi,lambda)
+      params[0] = frontend::kPi / 2.0;  // u2(phi,lambda) -> U3(pi/2,phi,lambda)
       params[1] = values[0];
       params[2] = values[1];
     } else {

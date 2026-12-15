@@ -23,7 +23,7 @@ inline std::string corpus_path(const std::string& name) {
   const char* dir = std::getenv(kCorpusEnvVar);
   if (dir == nullptr || *dir == '\0') {
     SKIP("MQT corpus not configured: set COMPQSIM_MQT_CORPUS_DIR to the "
-         "directory produced by scripts/generate_mqt_corpus.sh");
+         "directory produced by utils/mqt_corpus/generate.sh");
   }
   return std::string(dir) + "/" + name;
 }

@@ -1,7 +1,5 @@
 #include "compression/compression_env.hpp"
 
-#include <algorithm>
-#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>

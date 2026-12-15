@@ -1,6 +1,5 @@
 #include "runtime/window_driver.hpp"
 #include "runtime/window_costs.hpp"
-#include "compression/unified_window_budget.hpp"
 #include "state/orbit_alias_owner.hpp"
 #include "runtime/orbit_alias_exchange.hpp"
 #include "state/orbit_alias_table.hpp"
@@ -11,12 +10,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <memory>
 #include <numeric>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <fcntl.h>
 #include <limits>
 #include <map>
@@ -34,7 +31,6 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
-#include "compression/native_matrix.hpp"
 #include "compression/compression_env.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
@@ -59,10 +55,6 @@ bool supports_certified_compression(const Options& options) {
 // 每 stage 的执行语义(由 codec 与当期 proposal 一次确定):
 // Raw 原地更新;NativeExact 走候选+认证但不做有损编码;NativeLossy 另含预算支出。
 enum class StageMode { kRaw, kNativeExact, kNativeLossy };
-
-[[noreturn]] void throw_protocol(const std::string& what) {
-  throw std::runtime_error("compqsim: protocol: " + what);
-}
 
 // Targeted owner fetch: each (owner, requester) pair transfers one copy
 // directly from holder to requester through BlockExchange. Every rank derives
@@ -833,7 +825,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
 
       cursor = next_cursor;
     }
-  if (source_retirement) source_retirement->finish_stage(si);
+  if (source_retirement) source_retirement->finish_stage();
   return packet_totals;
 }
 
@@ -1112,8 +1104,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         if (!offers_error.empty())
           throw std::logic_error(offers_error);
         if (!proposal.exact) {
-          if (!stage_offers)
-            throw std::logic_error("guarded stage quote was not probed before reservation");
           stage_config.offer = stage_offers->window;
           stage_config.affine = stage_offers->affine;
           stage_config.energy_lower_bound = std::exp(controller.used_log_norm_lower());
@@ -1177,7 +1167,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const auto assessment = stage_fidelity::assess_stage(
           limits.value_or(stage_fidelity::CertifiedStageLimits{}), controller, proposal, raw_quality,
           plan.layout.num_blocks() * plan.layout.block_amplitudes(), proposal.exact || limits.has_value(),
-          mode != StageMode::kRaw);
+          true);
       double audit_gate_log_ratio = 0.0;
       if (norm_audit) {
         double energies[2] = {0.0, 0.0};

@@ -7,7 +7,6 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <limits>
 #include <string>
 
@@ -283,7 +282,6 @@ struct BatchCodecF32::Impl {
   const std::size_t maximum;
   const bool rice_enabled;
   const bool predict_enabled;
-  std::uint64_t rice_chunks = 0, rice_packets = 0, predict_packets = 0;
   const int bytes, chunks;
   const hipStream_t stream;
   // A batch has only one pending operation. Reuse the per-packet word
@@ -429,16 +427,12 @@ void BatchCodecF32::finish_compression(std::size_t* lengths, bool defer_invalid_
   const auto capacity = native_capacity(p.bytes);
   for (std::size_t i = 0; i < p.active; ++i) {
     const auto encoded = p.host_results.as<int>()[i];
-    const auto chunks = (encoded >> detail::batch_rice_size_bits) & 63;
     const bool preserve_raw = (encoded & (1 << 26)) != 0;
     const auto length = encoded & detail::batch_rice_size_mask;
     if (preserve_raw && defer_invalid_extent) {
       lengths[i] = 0;
       continue;
     }
-    p.rice_chunks += chunks;
-    p.rice_packets += chunks != 0;
-    p.predict_packets += (encoded & (1 << 27)) != 0;
     if (length < 16 + 2 * p.chunks || static_cast<std::size_t>(length) > capacity) {
       if (!defer_invalid_extent) throw std::runtime_error("Invalid native batch output packet length");
       lengths[i] = 0;

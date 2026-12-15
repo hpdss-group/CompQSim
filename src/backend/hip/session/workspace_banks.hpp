@@ -42,11 +42,7 @@ class WorkspaceBanks {
   bool second_available() const noexcept { return banks_[1] != nullptr; }
   unsigned current_bank() const noexcept { return bank_; }
 
-  void select(unsigned bank) {
-    if (bank > (second_available() ? 1u : 0u))
-      throw std::invalid_argument("compqsim: group workspace is unavailable");
-    bank_ = bank;
-  }
+  void select(unsigned bank) { bank_ = bank; }
 
   bool gate_submission_active() const noexcept { return submission_active_; }
   bool any_gate_pending() const noexcept { return pending_[0] || pending_[1]; }

@@ -393,7 +393,6 @@ std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) 
     displacements[i] = static_cast<int>(total);
     total += counts64[i];
   }
-  (void)detail::checked_mpi_count(static_cast<std::uint64_t>(total), "gather_bytes_root");
   std::vector<std::byte> gathered;
   if (session().rank == root && total > 0) {
     try {

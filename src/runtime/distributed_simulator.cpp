@@ -31,7 +31,6 @@
 #include "communication/wire_format.hpp"
 #include "compqsim/circuit_validation.hpp"
 #include "compqsim/execution_session.hpp"
-#include "compression/unified_window_budget.hpp"
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
 #include "runtime/distribution.hpp"

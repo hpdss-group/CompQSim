@@ -10,9 +10,6 @@
 #include "memory/memory_manager.hpp"
 
 namespace compqsim {
-namespace {
-
-}  // namespace
 
 CompressedState::CompressedState(StateLayout layout, std::uint64_t storage_set)
     : CompressedState(std::move(layout), 0, 1, storage_set) {}

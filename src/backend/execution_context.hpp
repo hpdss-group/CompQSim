@@ -217,8 +217,6 @@ std::unique_ptr<QueryContext> create_query_context(const Options& options,
 struct ContextMemoryEstimate {
   std::uint64_t device_bytes = 0;
   std::uint64_t host_bytes = 0;
-  std::size_t batch_width = 0;
-  bool second_bank = false;
 };
 
 // 容量估算的显式快照(由调用方在确定时点采集,估算函数本身不查全局状态):

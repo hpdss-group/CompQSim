@@ -133,6 +133,32 @@ TEST_CASE("loopback input exchange delivers exactly-once per executor", "[loopba
   }
 }
 
+TEST_CASE("loopback duplicate outbound dst entries are all delivered in order", "[loopback]") {
+  // 与 MpiBlockExchange 同一契约:同一 dst 的多个发送条目全体投递、保持发送序。
+  LoopbackNetwork net(2);
+  std::deque<cf::CompressedBlock> store;
+  std::vector<OutboundBlocks> outbound0;
+  std::uint64_t next_id = 200;
+  for (const int n : {2, 1}) {
+    OutboundBlocks out;
+    out.dst = 1;
+    for (int i = 0; i < n; ++i) {
+      store.push_back(raw_block(next_id, std::byte{static_cast<std::uint8_t>(next_id - 200)}, 32));
+      out.blocks.push_back(&store.back());
+      ++next_id;
+    }
+    outbound0.push_back(std::move(out));
+  }
+  auto op0 = net.endpoint(0).begin(std::move(outbound0));
+  auto op1 = net.endpoint(1).begin({});
+  static_cast<void>(op0.complete());
+  const std::vector<cf::CompressedBlock> received = op1.complete();
+  REQUIRE(received.size() == 3);
+  for (std::size_t i = 0; i < received.size(); ++i) {
+    CHECK(received[i].id == 200 + i);
+  }
+}
+
 TEST_CASE("loopback sharding invariant: shards exactly partition the block space",
           "[loopback][state]") {
   // 归属公式(holder(b) = b mod R)由 distribution_tests 权威断言;本用例

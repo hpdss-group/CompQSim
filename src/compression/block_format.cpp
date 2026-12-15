@@ -15,10 +15,6 @@
 
 namespace compqsim {
 namespace compression {
-namespace {
-
-
-}  // namespace
 
 CompressedBlock::CompressedBlock(CompressedBlock&& other) noexcept
     : id(other.id), meta(std::move(other.meta)), payload(other.payload) {

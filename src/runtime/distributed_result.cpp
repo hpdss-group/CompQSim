@@ -62,10 +62,6 @@ void require_session(const char* where) {
 // digest = FNV-1a(查询类型标签, run_id, 参数)。区分 amplitude(0) 与
 // probability(0),发现各 rank 查询不同次模拟的结果;Allreduce MIN==MAX
 // 校验(集体调用序由 SPMD 程序序保证)。
-[[noreturn]] void throw_protocol(const std::string& what) {
-  throw std::runtime_error("compqsim: protocol: " + what);
-}
-
 using detail::Fnv1a;
 
 // Query allocations use the same Host budget as persistent storage. A lease
@@ -530,6 +526,17 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   require_session("z_expectation");
   const StateLayout& layout = impl_->state.layout();
   const std::uint32_t b = layout.block_qubits;
+  // 契约 digest 必须在本地参数校验之前(与 amplitude 等查询一致):各 rank
+  // 参数不一致时全体先在集体校验处协同失败,否则某 rank 本地抛出、其余
+  // rank 阻塞在 Allreduce 上。
+  if constexpr (kContractChecks) {
+    Fnv1a args;
+    args.u32(static_cast<std::uint32_t>(qubits.size()));
+    for (const std::uint32_t q : qubits) {
+      args.u32(q);
+    }
+    verify_query_consistent("z_expectation", impl_->run_id, args.state);
+  }
   std::uint64_t mask = 0;
   for (const std::uint32_t q : qubits) {
     if (static_cast<std::size_t>(q) >= layout.num_qubits) {
@@ -539,14 +546,6 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
       throw_invalid("z_expectation: qubits must be distinct");
     }
     mask |= std::uint64_t{1} << q;
-  }
-  if constexpr (kContractChecks) {
-    Fnv1a args;
-    args.u32(static_cast<std::uint32_t>(qubits.size()));
-    for (const std::uint32_t q : qubits) {
-      args.u32(q);
-    }
-    verify_query_consistent("z_expectation", impl_->run_id, args.state);
   }
   const std::uint64_t low_mask = mask & ((std::uint64_t{1} << b) - 1);
 

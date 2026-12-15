@@ -1,6 +1,5 @@
-// 设备 + stream 的 RAII 上下文(P1 单设备:device 0)。此前
-// executor_hip_tests 本地持有同名类,hipsz_contract_tests 六个用例逐处
-// 手写 SetDevice/Create/Destroy 样板 —— 统一收敛到此。
+// 设备 + stream 的 RAII 上下文(P1 单设备:device 0)。HIP 测试统一经此
+// 持有设备与 stream,不再逐处手写 SetDevice/Create/Destroy 样板。
 #pragma once
 
 #include <catch2/catch_test_macros.hpp>

@@ -16,11 +16,8 @@
 // QASM 字节仅 rank0 读取并广播;每 rank 一行 [rank R] 摘要,root 打印
 // 结果摘要(范数/统计)。
 // 退出码:0 成功;2 输入/语法/不支持功能/参数错误;1 意外内部失败。
-#include <cerrno>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
-#include <limits>
 #include <stdexcept>
 #include <cstdlib>
 #include <exception>
@@ -147,11 +144,7 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
   bool profile_set = false, budget_set = false, codec_set = false;
   for (int i = 0; i < argc; ++i) {
     const std::string flag = argv[i];
-    if (flag == "--mode" || flag == "--error-control" ||
-        flag == "--hipsz-layout" || flag == "--abs-error-bound" || flag == "--eb" ||
-        flag == "--epsilon" || flag == "--rms-tolerance" || flag == "--fidelity-target" ||
-        flag == "--h-min" || flag == "--fidelity-proposal" || flag == "--fidelity-layout" ||
-        flag == "--fidelity-predictor" || flag == "--fidelity-abs-bound")
+    if (compqsim::cli_parse::is_retired_compression_option(flag) || flag == "--eb")
       throw std::invalid_argument("retired compression option '" + flag + "'; use --fidelity-profile and --fidelity-budget");
     if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
     const std::string value = argv[++i];

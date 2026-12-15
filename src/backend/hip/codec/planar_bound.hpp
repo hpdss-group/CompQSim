@@ -1,8 +1,6 @@
 #pragma once
 
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
 #include <limits>
 
 namespace compqsim::backend::hip {

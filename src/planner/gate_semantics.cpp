@@ -80,7 +80,6 @@ std::complex<double> diagonal_factor_lo(const GateOp& op) {
 
 std::complex<double> diagonal_factor_hi(const GateOp& op) {
   check_op(op);
-  constexpr double kPi = 3.14159265358979323846;
   switch (op.type) {
     case GateType::Z:
       return {-1.0, 0.0};
@@ -89,9 +88,9 @@ std::complex<double> diagonal_factor_hi(const GateOp& op) {
     case GateType::SDG:
       return {0.0, -1.0};
     case GateType::T:
-      return std::polar(1.0, kPi / 4.0);
+      return std::polar(1.0, frontend::kPi / 4.0);
     case GateType::TDG:
-      return std::polar(1.0, -kPi / 4.0);
+      return std::polar(1.0, -frontend::kPi / 4.0);
     case GateType::P:
       return std::polar(1.0, op.params[0]);
     case GateType::RZ:

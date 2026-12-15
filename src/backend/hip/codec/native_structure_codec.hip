@@ -10,11 +10,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <fstream>
 #include <cerrno>
 #include <sys/random.h>
 #include <stdexcept>
@@ -137,8 +134,6 @@ struct NativeStructureCodec::Impl {
   const std::size_t count;
   real_codec::Workspace real_workspace;
   RealPrekeyRoute prekey_route;
-  unsigned shared_real=0, shared_generic=0, shared_unpriced=0;
-  unsigned shared_real_fallback=0, shared_real_encoded=0;
   Offer offer{0.,1.,1.,-1.L,0.L,{}};
   std::vector<PlanarEncodeResult> results;
   std::vector<compression::TemplateHintRecipe> template_hints;
@@ -148,7 +143,6 @@ struct NativeStructureCodec::Impl {
   RealPrekeyRoute::Screen screened;
   RealBudgetRoute route=RealBudgetRoute::kStock;
   TemplateScreen screen=TemplateScreen::kSkipped;
-  bool priced=false;
   bool candidate_active_=false;
   std::uint64_t candidate_bytes_=0;
   std::chrono::steady_clock::time_point encode_start{};
@@ -196,13 +190,10 @@ std::optional<NativeStructureCodec::TemplateCandidate> NativeStructureCodec::gen
 bool NativeStructureCodec::finish_candidate(std::uint64_t quoted) {
   auto& p=*impl_;
   if (p.candidate_active_) {
-    note_template_budget_price();
-    if (!quoted) note_template_budget_screened();
     if (quoted && p.candidate_bytes_>=quoted) {
-      note_template_budget_stock_win();
       return encode_real_tail();
     }
-    pack_templates(p.candidate_bytes_, quoted);
+    pack_templates();
     return true;
   }
   return encode_real_tail();
@@ -213,7 +204,6 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
   p.encode_source_=nullptr;
   p.screened={};
   p.route=RealBudgetRoute::kStock;
-  p.priced=false;
   p.screen=TemplateScreen::kSkipped;
   if (!(p.offer.direction>0.)) return;
   if (views.empty() || views.size()>p.count || !views.front().aos)
@@ -243,7 +233,6 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
     if (can_quote && (!p.templates || p.screen==TemplateScreen::kRejected) &&
         !p.screened.input.imaginary_bits && p.screened.input.n>0. && std::isfinite(p.screened.input.n)) {
       p.route=p.prekey_route.quote(source,blocks,p.offer,p.screened.input,totals,real_encoder->quotes.data);
-      p.priced=true;
     }
   }
 }
@@ -254,9 +243,9 @@ std::optional<std::uint64_t> NativeStructureCodec::propose_templates(const Block
   return p.templates->propose(p.encode_source_, p.encode_blocks_, p.offer, ids, p.screen);
 }
 
-void NativeStructureCodec::pack_templates(std::uint64_t structure_bytes, std::uint64_t quoted_bytes) {
+void NativeStructureCodec::pack_templates() {
   auto& p=*impl_;
-  p.templates->pack(p.encode_blocks_, p.results, structure_bytes, quoted_bytes);
+  p.templates->pack(p.encode_blocks_, p.results);
   p.results[0].stats.compress_ms=
       std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-p.encode_start).count();
 }
@@ -267,31 +256,11 @@ bool NativeStructureCodec::encode_real_tail() {
   auto* const real_encoder=p.real_workspace.encoder.get();
   if (!real_encoder || p.offer.residual_cap<0.L) return false;
   if (p.route!=RealBudgetRoute::kReal) {
-    ++p.shared_generic;
-    p.shared_unpriced+=!p.priced;
     return false;
   }
-  ++p.shared_real;
   const bool accepted_real=real_codec::encode(p.real_workspace,p.encode_source_,p.encode_blocks_,
                                               p.screened.input,p.offer,p.results);
-  p.shared_real_encoded+=accepted_real;
-  p.shared_real_fallback+=!accepted_real;
   return accepted_real;
-}
-
-void NativeStructureCodec::note_template_budget_price() {
-  if (impl_->templates) ++impl_->templates->budget_prices;
-}
-
-void NativeStructureCodec::note_template_budget_screened() {
-  if (impl_->templates) ++impl_->templates->budget_screened;
-}
-
-void NativeStructureCodec::note_template_budget_stock_win() {
-  if (impl_->templates) {
-    ++impl_->templates->budget_stock_wins;
-    ++impl_->templates->rate_rejected;
-  }
 }
 
 const PlanarEncodeResult& NativeStructureCodec::at(std::size_t index) const {
@@ -327,11 +296,5 @@ void NativeStructureCodec::configure_budget_route_stage(double energy,std::uint6
   impl_->prekey_route.stage_amplitudes=amplitudes;
 }
 
-void NativeStructureCodec::report_trial() {
-  auto& p=*impl_;
-  if (p.templates) p.templates->report();
-  p.shared_real=p.shared_generic=p.shared_unpriced=0;
-  p.shared_real_fallback=p.shared_real_encoded=0;
-}
 
 }  // namespace compqsim::backend::hip

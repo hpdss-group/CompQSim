@@ -90,4 +90,14 @@ inline const char* fidelity_profile_name(FidelityStrategy strategy,
   return layout == FidelityLayout::kPlanar ? "triangle-soa" : "triangle-aos";
 }
 
+// 已退役的压缩选项共用核心名单(CLI 与 bench 共用;各端另有少量独有
+// 退役名在本端继续判定)。命中后调用方以统一诊断拒绝。
+inline bool is_retired_compression_option(const std::string& flag) {
+  return flag == "--mode" || flag == "--error-control" || flag == "--hipsz-layout" ||
+         flag == "--abs-error-bound" || flag == "--epsilon" || flag == "--rms-tolerance" ||
+         flag == "--fidelity-target" || flag == "--h-min" || flag == "--fidelity-proposal" ||
+         flag == "--fidelity-layout" || flag == "--fidelity-predictor" ||
+         flag == "--fidelity-abs-bound";
+}
+
 }  // namespace compqsim::cli_parse

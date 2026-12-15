@@ -13,12 +13,8 @@
 namespace compqsim {
 namespace {
 
-// -std=c++17 严格模式下 <cmath> 不保证提供 M_PI，自带常量（与测试侧参考一致）。
-constexpr double kPi = 3.14159265358979323846;
-
 // 公共振幅与独立参考保留 FP64；设备态为 FP32，两者交接必须显式转换。
 static_assert(sizeof(Amplitude) == 16, "Amplitude must be 16 bytes (re + im doubles)");
-static_assert(sizeof(StateAmplitude) == 8, "StateAmplitude must be 8 bytes (re + im floats)");
 
 // coeff 布局的唯一写入点（读取一律经由 executor.hpp 的具名访问器）。
 // 所有角度与矩阵计算保留 double，仅在写入 float coeff 时舍入一次。
@@ -83,7 +79,7 @@ void fill_coefficients(PreparedGate& g, const double (&params)[3]) {
     case GateType::TDG:
     case GateType::P: {
       const double angle = g.type == GateType::P ? params[0] :
-                           g.type == GateType::T ? kPi / 4 : -kPi / 4;
+                           g.type == GateType::T ? frontend::kPi / 4 : -frontend::kPi / 4;
       const C factor = std::polar(1.0, angle);
       g.coeff[0] = static_cast<float>(factor.real());
       g.coeff[1] = static_cast<float>(factor.imag());

@@ -40,7 +40,7 @@ TEST_CASE("source retirement consumes a shard once and retires local blocks",
   const StageDistribution distribution = StageDistribution::initial(layout, 1);
   SourceRetirement retirement(state, distribution, 0);
   for (BlockId id = 0; id < 4; ++id) retirement.consume(id);
-  CHECK_NOTHROW(retirement.finish_stage(0));
+  CHECK_NOTHROW(retirement.finish_stage());
   CHECK(state.held_count() == 0);
 }
 
@@ -59,7 +59,7 @@ TEST_CASE("source retirement distinguishes duplicate and missing local blocks",
     retirement.consume(1);
     retirement.consume(2);
     retirement.consume(3);
-    CHECK_NOTHROW(retirement.finish_stage(0));
+    CHECK_NOTHROW(retirement.finish_stage());
   }
   {
     CompressedState state(layout);
@@ -84,7 +84,7 @@ TEST_CASE("source retirement skips non-local blocks and rejects local drift",
   const StageDistribution distribution = StageDistribution::initial(layout, 2);
   SourceRetirement retirement(state, distribution, 1);
   for (BlockId id = 0; id < 4; ++id) retirement.consume(id);
-  CHECK_NOTHROW(retirement.finish_stage(0));
+  CHECK_NOTHROW(retirement.finish_stage());
   CHECK(state.held_count() == 0);
 }
 
@@ -107,7 +107,7 @@ TEST_CASE("source retirement counts local orbit-alias owner reads",
   SourceRetirement retirement(state, distribution, 0);
   retirement.consume(1);  // alias read releases one of the owner's two reads
   retirement.consume(0);  // the owner's own consumption retires it
-  CHECK_NOTHROW(retirement.finish_stage(0));
+  CHECK_NOTHROW(retirement.finish_stage());
   CHECK(state.held_count() == 0);
 }
 
@@ -124,10 +124,10 @@ TEST_CASE("source retirement gates owners on locally served alias reads only",
     SourceRetirement retirement(state, distribution, 0, &table);
     retirement.consume(0);  // own consumption leaves one local alias read
     CHECK(state.held_count() == 1);
-    CHECK_THROWS_AS(retirement.finish_stage(0), std::logic_error);
+    CHECK_THROWS_AS(retirement.finish_stage(), std::logic_error);
     retirement.consume(1);  // alias block consumed here serves the owner read
     CHECK(state.held_count() == 0);
-    CHECK_NOTHROW(retirement.finish_stage(0));
+    CHECK_NOTHROW(retirement.finish_stage());
   }
   {
     // Alias holder rank: its own block is consumed once; the read itself is
@@ -145,7 +145,7 @@ TEST_CASE("source retirement gates owners on locally served alias reads only",
     SourceRetirement retirement(state, distribution, 1, &table);
     retirement.consume(1);
     CHECK(state.held_count() == 0);
-    CHECK_NOTHROW(retirement.finish_stage(0));
+    CHECK_NOTHROW(retirement.finish_stage());
   }
   {
     // Remote-served read (not in the local table): discharged by the
@@ -157,7 +157,7 @@ TEST_CASE("source retirement gates owners on locally served alias reads only",
     SourceRetirement retirement(state, distribution, 0, &no_local_reads);
     retirement.consume(0);
     CHECK(state.held_count() == 0);
-    CHECK_NOTHROW(retirement.finish_stage(0));
+    CHECK_NOTHROW(retirement.finish_stage());
   }
 }
 
@@ -187,7 +187,7 @@ TEST_CASE("source retirement rejects duplicate and missing consumption independe
     SourceRetirement retirement(state, distribution, 0, &table);
     retirement.consume(0);
     retirement.consume(1);  // serves the alias read; block 2 never consumed
-    CHECK_THROWS_AS(retirement.finish_stage(0), std::logic_error);
+    CHECK_THROWS_AS(retirement.finish_stage(), std::logic_error);
   }
   {
     auto state = make_state();
@@ -196,7 +196,7 @@ TEST_CASE("source retirement rejects duplicate and missing consumption independe
     retirement.consume(2);
     retirement.consume(1);  // first serve succeeds and retires block 0
     CHECK_THROWS_AS(retirement.consume(1), std::runtime_error);
-    CHECK_NOTHROW(retirement.finish_stage(0));
+    CHECK_NOTHROW(retirement.finish_stage());
   }
   {
     // Two aliases of one owner: serving alias 1 twice must not substitute
@@ -208,6 +208,6 @@ TEST_CASE("source retirement rejects duplicate and missing consumption independe
     retirement.consume(2);
     retirement.consume(1);
     CHECK_THROWS_AS(retirement.consume(1), std::runtime_error);
-    CHECK_THROWS_AS(retirement.finish_stage(0), std::logic_error);
+    CHECK_THROWS_AS(retirement.finish_stage(), std::logic_error);
   }
 }

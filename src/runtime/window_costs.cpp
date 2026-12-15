@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 #include "build_config.hpp"
 #include "communication/wire_format.hpp"
@@ -54,14 +56,30 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
 // 每组瞬态对价:作为旧持有者的发送(实际载荷),作为 executor(至多一组)
 // 的输入接收(上界)+ 输出暂存(capacity_bound,含 Raw 回退,不重复预约)。
 // 线格式成帧(消息头摊销按每块最坏)与信封一并计入。
+std::uint64_t cross_card_workspace_bytes(std::uint64_t block_amplitudes) {
+  return 3 * block_amplitudes * sizeof(StateAmplitude);
+}
+
+std::uint64_t cross_card_transfer_charge(std::uint64_t payload_bytes, std::uint64_t envelope,
+                                         bool receiver, bool sender_device_tier) {
+  if (receiver)
+    return payload_bytes + memory::MemoryManager::round_capacity(payload_bytes) + envelope;
+  return payload_bytes + envelope +
+         (sender_device_tier ? memory::MemoryManager::round_capacity(payload_bytes) : 0);
+}
+
 std::vector<std::uint64_t> transient_footprints(
     const BlockGroupIterator& it, const WindowSchedule& window,
-    const StageDistribution& source, const CompressedState& state, std::uint64_t bpg,
-    std::uint64_t capacity_bound, int me, const CrossCardAliasPlan* cross_card) {
+    const StageDistribution& source, const CompressedState& state,
+    const CompressedState* destination, std::uint64_t bpg, std::uint64_t capacity_bound,
+    int me, const CrossCardAliasPlan* cross_card, bool owners_published) {
   const std::uint64_t envelope = communication::kMessageHeaderSize +
                                  compression::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
   std::vector<std::uint64_t> footprints;
   footprints.reserve(static_cast<std::size_t>(window.group_count()));
+  const std::uint64_t shard_size =
+      destination != nullptr ? destination->shard_size() : state.shard_size();
+  bool workspace_charged = false;
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
     std::uint64_t bytes = 0;
     const int executor = window.executor(g);
@@ -78,23 +96,36 @@ std::vector<std::uint64_t> transient_footprints(
         }
       }
     }
-    // 跨卡 Alias owner 取包(窗口入口整批 fetch,与普通输入共存):
-    // owner 组已发布(groups < first_group)时,本窗每槽按配对 owner 计价——
-    // executor 侧为接收上界(capacity_bound+帧,解码缓冲整窗持留),
-    // 发送侧(holder≠executor)为实际载荷或上界。与 fetch 的 (owner,
-    // requester) 去重相比此为上界,和其余瞬态项同一保守口径。
-    if (cross_card != nullptr && cross_card->active && cross_card->distribution != nullptr &&
-        window.first_group() > 0 && (g ^ cross_card->group_xor) < window.first_group()) {
+    // 跨卡 Alias owner 配对(较早窗口已发布时本窗逐槽计价):
+    // 远端传输仅 R>1——接收侧本地无法读取远端实际包长,用容量上界;
+    // 发送侧(holder==本rank)按 destination 已发布实际包长,缺失为协议
+    // 错误(owners_published 时);未发布(预取预估)用容量上界。
+    // 本地候选工作区与 rank 数无关:executor==本rank 时整窗计一次三块数组
+    // (记入首个符合组,峰值口径)。
+    if (owner_from_earlier_window(cross_card, g, window.first_group())) {
       for (std::uint64_t r = 0; r < bpg; ++r) {
         const BlockId owner_id = it.block_id(g, r) ^ cross_card->block_xor;
         const int holder = cross_card->distribution->holder(owner_id);
         if (executor == me && holder != me) {
-          bytes += capacity_bound + envelope;
-        } else if (holder == me && executor != me) {
-          bytes += (state.is_held(owner_id) ? state.read_held(owner_id).meta.payload_len
-                                            : capacity_bound) +
-                   envelope;
+          if (shard_size > 1)
+            bytes += cross_card_transfer_charge(capacity_bound, envelope, true, false);
+        } else if (holder == me && executor != me && shard_size > 1) {
+          if (owners_published) {
+            if (destination == nullptr || !destination->is_held(owner_id))
+              throw std::runtime_error(
+                  "compqsim: protocol: alias owner packet is not yet published: " +
+                  std::to_string(owner_id));
+            const auto& owner = destination->read_held(owner_id);
+            bytes += cross_card_transfer_charge(owner.meta.payload_len, envelope, false,
+                                                owner.payload.tier == MemoryTier::kDevice);
+          } else {
+            bytes += cross_card_transfer_charge(capacity_bound, envelope, false, true);
+          }
         }
+      }
+      if (executor == me && !workspace_charged) {
+        bytes += cross_card_workspace_bytes(it.layout().block_amplitudes());
+        workspace_charged = true;
       }
     }
     footprints.push_back(bytes);
@@ -105,8 +136,10 @@ std::vector<std::uint64_t> transient_footprints(
 // Snapshot the same per-group charges for every candidate prefix once.
 std::vector<PersistentPrefixCost> persistent_prefix_costs(
     const BlockGroupIterator& it, const WindowSchedule& window, const StageDistribution& source,
-    const CompressedState& state, std::uint64_t bpg, std::uint64_t capacity_bound, int me,
-    bool transactional, std::uint64_t pending_payload, std::uint64_t pending_meta) {
+    const CompressedState& state, const CompressedState* destination, std::uint64_t bpg,
+    std::uint64_t capacity_bound, int me, bool transactional,
+    std::uint64_t pending_payload, std::uint64_t pending_meta,
+    const CrossCardAliasPlan* cross_card, bool owners_published) {
   const auto rounded_capacity = memory::MemoryManager::round_capacity(capacity_bound);
   const std::uint64_t envelope = communication::kMessageHeaderSize +
       compression::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
@@ -114,6 +147,10 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
   prefixes.reserve(static_cast<std::size_t>(window.group_count()));
   std::int64_t running = 0;
   std::uint64_t host_only = pending_meta;
+  const std::uint64_t shard_size =
+      destination != nullptr ? destination->shard_size() : state.shard_size();
+  std::uint64_t cross_received = 0;
+  bool cross_workspace = false;
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
     const bool execute_here = window.executor(g) == me;
     std::int64_t delta = 0;
@@ -140,15 +177,59 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
         host_only += block.meta.payload_len + envelope;
       }
     }
+    // 跨卡峰值增量:远端接收租约整窗持留(按容量上界,接收方本地不可读
+    // 远端实际长)、本地三块数组(整窗一次)、发送侧 Device 降级拷贝
+    // (按 destination 实际长;已发布却缺失同瞬态口径为协议错误)。
+    if (owner_from_earlier_window(cross_card, g, window.first_group())) {
+      if (execute_here) cross_workspace = true;
+      for (std::uint64_t r = 0; r < bpg; ++r) {
+        const BlockId owner_id = it.block_id(g, r) ^ cross_card->block_xor;
+        const int holder = cross_card->distribution->holder(owner_id);
+        if (shard_size <= 1) break;
+        if (execute_here && holder != me) {
+          cross_received += cross_card_transfer_charge(capacity_bound, envelope, true, false);
+        } else if (!execute_here && holder == me) {
+          if (owners_published) {
+            if (destination == nullptr || !destination->is_held(owner_id))
+              throw std::runtime_error(
+                  "compqsim: protocol: alias owner packet is not yet published: " +
+                  std::to_string(owner_id));
+            const auto& owner = destination->read_held(owner_id);
+            cross_received += cross_card_transfer_charge(
+                owner.meta.payload_len, envelope, false,
+                owner.payload.tier == MemoryTier::kDevice && owner.meta.payload_len != 0);
+          } else {
+            const bool device_tier =
+                destination == nullptr || !destination->is_held(owner_id) ||
+                destination->read_held(owner_id).payload.tier == MemoryTier::kDevice;
+            cross_received +=
+                cross_card_transfer_charge(capacity_bound, envelope, false, device_tier);
+          }
+        }
+      }
+    }
+    const std::uint64_t cross_peak =
+        cross_received +
+        (cross_workspace ? cross_card_workspace_bytes(it.layout().block_amplitudes()) : 0);
     // Released capacity can be reused by later groups. Clamp at each group.
     running = std::max(std::int64_t{0}, running + delta);
-    prefixes.push_back({static_cast<std::uint64_t>(running) + pending_payload, host_only});
+    prefixes.push_back(
+        {static_cast<std::uint64_t>(running) + pending_payload, host_only, cross_peak});
   }
   return prefixes;
 }
 
 // 持久集中可容纳性:after ≤ 设备余量 + Host 余量(设备先行、溢出 Host
 // 的可完成路径;Host 预算 0 = 不限)。上界在准入时点一次确定。
+bool stage_owner_fetch_admissible(std::uint64_t increment, const Options& options) {
+  if (options.host_memory_budget_mb == 0) return true;
+  const std::uint64_t budget = options.host_memory_budget_mb << 20;
+  const std::uint64_t occupied =
+      memory::MemoryManager::instance().host_usage().occupied_bytes();
+  const std::uint64_t room = budget > occupied ? budget - occupied : 0;
+  return increment <= room;
+}
+
 bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options) {
   auto& manager = memory::MemoryManager::instance();
   std::uint64_t device_room = 0;
@@ -162,8 +243,12 @@ bool persistent_admissible(const PersistentPrefixCost& cost, const Options& opti
     const std::uint64_t budget = options.host_memory_budget_mb << 20;
     host_room = budget > used ? budget - used : 0;
   }
-  if (cost.host_only > host_room) return false;
-  host_room -= cost.host_only;
+  const std::uint64_t host_peak =
+      cost.cross_peak > std::numeric_limits<std::uint64_t>::max() - cost.host_only
+          ? std::numeric_limits<std::uint64_t>::max()
+          : cost.host_only + cost.cross_peak;
+  if (host_peak > host_room) return false;
+  host_room -= host_peak;
   const std::uint64_t total_room =
       device_room > std::numeric_limits<std::uint64_t>::max() - host_room
           ? std::numeric_limits<std::uint64_t>::max()

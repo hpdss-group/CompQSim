@@ -9,7 +9,7 @@
 namespace compqsim {
 
 // The caller retains the input packet and orders consumers on the selected workspace.
-inline void submit_block_reload(ExecutionContext& context, std::uint64_t slot,
+inline void submit_block_reload(QueryContext& context, std::uint64_t slot,
                                 const compression::CompressedBlock& block) {
   const auto length = block.meta.payload_len;
   if (block.payload.tier == MemoryTier::kDevice) {

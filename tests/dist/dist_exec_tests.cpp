@@ -366,6 +366,94 @@ TEST_CASE("window budget activation preserves results across ranks (np>=2)",
       compqsim::test::fp32_tolerance(circuit.ops.size()));
 }
 
+TEST_CASE("admission participation mismatch rejects every rank at startup (np>=2)",
+          "[dist][admission][startup]") {
+  // P0 regression: one rank with both budgets off used to skip the admission
+  // collectives while a budgeted peer entered MIN/AND, desynchronizing the
+  // collective sequence. The participation flag now rides the startup
+  // digest, so simulate() throws the same UniformConfigError on every rank
+  // before any exchange; the test timeout turns a hang into a failure.
+  const World w = world();
+  if (w.size < 2) return;
+  const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
+  const auto expect_digest_mismatch = [&](const Options& local) {
+    bool threw = false;
+    std::string message;
+    try {
+      auto result = compqsim::simulate(circuit, local);
+      (void)result;
+    } catch (const compqsim::UniformConfigError& error) {
+      threw = true;
+      message = error.what();
+    } catch (const std::exception& error) {
+      FAIL("non-uniform startup failure: " << error.what());
+    }
+    REQUIRE(threw);
+    CHECK(message.find("digest mismatch") != std::string::npos);
+    // 精确比对:rank0 的错误文本广播到全员后逐字节相等(所有 rank 的
+    // 本地文本必须与参考文本完全相同,而非仅非空)。
+    std::vector<std::byte> reference;
+    if (w.rank == 0)
+      reference.assign(reinterpret_cast<const std::byte*>(message.data()),
+                       reinterpret_cast<const std::byte*>(message.data() + message.size()));
+    compqsim::communication::broadcast_bytes(reference, 0);
+    const std::string expected(reinterpret_cast<const char*>(reference.data()),
+                               reference.size());
+    CHECK(message == expected);
+    CHECK(compqsim::communication::allreduce_and(message == expected));
+  };
+  {
+    Options local;
+    local.codec = "raw";
+    local.block_qubits = 2;
+    local.group_qubits = 4;
+    if (w.rank == 1) local.window_host_budget_mb = 1;
+    expect_digest_mismatch(local);
+  }
+  {
+    Options local;
+    local.codec = "raw";
+    local.block_qubits = 2;
+    local.group_qubits = 4;
+    if (w.rank == 1) local.host_memory_budget_mb = 4096;
+    expect_digest_mismatch(local);
+  }
+  // Session stays reusable after the rejected startups.
+  {
+    Options local;
+    local.codec = "raw";
+    local.block_qubits = 2;
+    local.group_qubits = 4;
+    auto result = compqsim::simulate(circuit, local);
+    CHECK(std::abs(result.norm() - 1.0) <=
+          compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
+  }
+}
+
+TEST_CASE("heterogeneous budget kinds still participate together (np>=2)",
+          "[dist][admission]") {
+  // Rank-local amounts and kinds may differ (rank 0 host-only, rank 1
+  // window-only); participation agrees, so both ranks enter the same
+  // MIN/AND sequence and the run completes.
+  const World w = world();
+  if (w.size < 2) return;
+  const Circuit circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
+  Options local;
+  local.codec = "raw";
+  local.block_qubits = 2;
+  local.group_qubits = 4;
+  if (w.rank == 0) {
+    local.host_memory_budget_mb = 4096;
+  } else {
+    local.window_host_budget_mb = 1;
+  }
+  auto result = compqsim::simulate(circuit, local);
+  compqsim::test::require_fp32_amplitudes_close(
+      result.amplitudes(compqsim::test::all_indices(6)),
+      compqsim::test::reference_statevector(circuit),
+      compqsim::test::fp32_tolerance(circuit.ops.size()));
+}
+
 #if COMPQSIM_TESTS_WITH_NATIVE_CODEC
 TEST_CASE("compressed exchange preserves raw H and complete packets across ranks (np>=2)",
           "[dist][fidelity]") {

@@ -9,13 +9,14 @@ namespace compqsim {
 
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options&, const ExecutionPlan&,
-    const std::vector<compression::TemplateHintRecipe>&) {
+    const std::vector<compression::TemplateHintRecipe>&,
+    const compression::RuntimeSwitches*) {
   throw std::runtime_error(
       "compqsim: HIP backend not built; production execution requires "
       "COMPQSIM_BUILD_HIP=ON and linking compqsim_hip");
 }
 
-std::unique_ptr<ExecutionContext> create_query_context(const Options&,
+std::unique_ptr<QueryContext> create_query_context(const Options&,
                                                         const StateLayout&) {
   throw std::runtime_error(
       "compqsim: HIP backend not built; query decode requires "
@@ -23,7 +24,7 @@ std::unique_ptr<ExecutionContext> create_query_context(const Options&,
 }
 
 ContextMemoryEstimate estimate_context_memory(const Options&, const ExecutionPlan&,
-                                              const ContextMemorySnapshot&) {
+                                              const ContextMemorySnapshot&, bool) {
   throw std::runtime_error(
       "compqsim: HIP backend not built; context memory estimate unavailable");
 }

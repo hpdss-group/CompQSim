@@ -62,7 +62,6 @@ class PlanarCodec {
   // Outputs the final budget-window moments only on its validated last block.
   PlanarEncodeResult encode_prepared(std::size_t index,
       std::optional<compression::unified_window::Moments>* final_moments = nullptr);
-  void reset_budget_counters() noexcept;
   std::size_t decode_native_batch(const std::vector<NativeDecodeItem>& items);
   // Queues a bounded exact AoS packing only; no quality/native work. The
   // caller must retain input and consume the borrowed output before reuse.

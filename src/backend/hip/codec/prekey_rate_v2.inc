@@ -2,19 +2,6 @@
 // packet, its quality certificate, or either production key stream.
 enum class RealBudgetRoute { kReal, kStock };
 
-struct RealBudgetRouteGrids {
-  unsigned windows=0, wider=0;
-  double ratio_min=std::numeric_limits<double>::infinity(), ratio_max=0.;
-
-  void add(double stock, double real) {
-    const double ratio=stock/real;
-    ++windows;
-    wider+=stock>real;
-    ratio_min=std::min(ratio_min,ratio);
-    ratio_max=std::max(ratio_max,ratio);
-  }
-};
-
 struct SharedRoutePitch {
   float real=0.f,stock=0.f;
 };
@@ -26,34 +13,18 @@ struct RealRouteOffer {
 
 SharedRoutePitch shared_route_pitch(RealRouteOffer offer,unsigned blocks,
                                    double norm,unsigned active,long double affine,
-                                   NativeStructureCodec::Offer real_offer,bool shifted) {
+                                   NativeStructureCodec::Offer real_offer) {
   if (!active || !std::isfinite(norm) || !(norm>0.)) return {};
   SharedRoutePitch plan;
-  if (shifted) {
-    if (!real_codec::real_dither_pitch(norm,active,real_offer,plan.real)) plan.real=0.f;
-  } else if (!real_codec::real_nearest_pitch(norm,active,real_codec::real_nominal_allowance(real_offer,norm),
-                                            plan.real)) {
-    plan.real=0.f;
-  }
+  if (!real_codec::real_dither_pitch(norm,active,real_offer,plan.real)) plan.real=0.f;
 
   const long double slots=static_cast<long double>(blocks)*kIn;
   const long double slot_energy=offer.stage_amplitudes
       ? static_cast<long double>(offer.stage_energy)*slots/offer.stage_amplitudes : 0.L;
   long double mass=norm;
-  const auto mode=rate_mass_mode();
-  if (mode!=RateMassMode::kEnergy && offer.stage_amplitudes && offer.stage_energy>0.)
-    mass=mode==RateMassMode::kActive ? static_cast<long double>(offer.stage_energy)*active/(2.L*offer.stage_amplitudes)
-                                    : slot_energy;
+  if (offer.stage_amplitudes && offer.stage_energy>0.)
+    mass=slot_energy;
   const double target=std::min(std::nextafter(1.,0.),double(offer.direction*mass/norm));
-  if (!shifted) {
-    // Quote the same initial deterministic pitch as the actual Generic
-    // encoder. That encoder retains its own safe-grid and exact fallbacks.
-    const auto density=static_cast<long double>(target)*norm/active;
-    float stock=0.f;
-    if (normalize_bound(double(std::sqrt(3.L*density)),stock) && real_codec::label_range(norm,stock))
-      plan.stock=stock;
-    return plan;
-  }
   const auto stock_cap=std::min(static_cast<long double>(target)*norm*offer.norm_lo,
       (affine>0.L ? affine : static_cast<long double>(offer.direction))*norm+std::max(0.L,real_offer.credit));
   const auto support=static_cast<long double>(active);
@@ -124,18 +95,12 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
   if (!threadIdx.x) output[ix]={bytes,1u};
 }
 
-struct SharedRateV2Stats {
-  unsigned windows=0,real=0,stock=0,invalid=0;
-  std::uint64_t real_bytes=0,stock_bytes=0;
-};
-
 RealBudgetRoute choose_shared_rate_v2(const pattern::ScreenEnergy* input,
-    const compqsim::backend::hip::native_codec::detail::RealRouteChunk* quotes,unsigned blocks,SharedRateV2Stats& stats) {
+    const compqsim::backend::hip::native_codec::detail::RealRouteChunk* quotes,unsigned blocks) {
   constexpr auto records=compqsim::backend::hip::native_codec::detail::real_route_records;
   constexpr auto samples=compqsim::backend::hip::native_codec::detail::real_route_samples;
   constexpr auto scale=real::kChunksPerBlock/samples;
   std::uint64_t real=0,stock=0;
-  ++stats.windows;
   for (unsigned i=0;i<blocks;++i) {
     if (!input[i].live) continue;
     unsigned real_bytes=real::kNativeHeaderBytes;
@@ -143,7 +108,6 @@ RealBudgetRoute choose_shared_rate_v2(const pattern::ScreenEnergy* input,
     for (unsigned j=0;j<samples;++j) {
       const auto* row=quotes+i*records+3u*j;
       if (!row[0].valid || !row[1].valid || !row[2].valid || row[0].bytes>=CS) {
-        ++stats.invalid;
         return RealBudgetRoute::kStock;
       }
       real_bytes+=scale*row[0].bytes;
@@ -152,15 +116,9 @@ RealBudgetRoute choose_shared_rate_v2(const pattern::ScreenEnergy* input,
     real+=std::min(real_bytes,real::kBlockBytes);
     stock+=std::min(stock_bytes,pinned::kBlockBytes);
   }
-  stats.real_bytes+=real;
-  stats.stock_bytes+=stock;
   // Compare the two estimates on a common scale. A one-bit-per-active-slot
   // Real preference can hide the entire actual benefit of a good stock grid.
-  if (real && real<stock) {
-    ++stats.real;
-    return RealBudgetRoute::kReal;
-  }
-  ++stats.stock;
+  if (real && real<stock) return RealBudgetRoute::kReal;
   return RealBudgetRoute::kStock;
 }
 
@@ -224,30 +182,17 @@ struct RealPrekeyRoute {
 
   RealBudgetRoute quote(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
                         Initial input, const pattern::ScreenEnergy* energy, native_bit_rate::Chunk* scratch) {
-    const bool shifted=true;
     const RealRouteOffer route_offer{offer.direction,offer.norm_lo,stage_energy,stage_amplitudes};
     const auto pitch=shared_route_pitch(route_offer,blocks,input.n,unsigned(input.active),stock_affine_direction,
-                                        offer,shifted);
+                                        offer);
     static_assert(records<=pinned::kChunksPerBlock);
     const dim3 samples(blocks*records);
-    if (shifted) {
-      hipLaunchKernelGGL((shared_rate_v2_probe<true>),samples,dim3(TPB),0,queue,
-                         source,pitch,energy,scratch,quotes.data,true);
-    } else {
-      static constexpr bool stock_rice=true;
-      hipLaunchKernelGGL((shared_rate_v2_probe<false>),samples,dim3(TPB),0,queue,
-                         source,pitch,energy,scratch,quotes.data,stock_rice);
-    }
+    hipLaunchKernelGGL((shared_rate_v2_probe<true>),samples,dim3(TPB),0,queue,
+                       source,pitch,energy,scratch,quotes.data,true);
     pinned::check(hipGetLastError());
     copy(host_quotes.data(),quotes.data,blocks*records);
     pinned::check(hipStreamSynchronize(queue));
-    if (pitch.real>0.f && pitch.stock>0.f) grids.add(pitch.stock,pitch.real);
-    return choose_shared_rate_v2(host_energy.data(),host_quotes.data(),blocks,stats);
-  }
-
-  void report(bool) {
-    stats={};
-    grids={};
+    return choose_shared_rate_v2(host_energy.data(),host_quotes.data(),blocks);
   }
 
   double stage_energy=0.;
@@ -264,6 +209,4 @@ struct RealPrekeyRoute {
   pinned::Device<pattern::ScreenEnergy> standalone_energy;
   pinned::Device<Chunk> quotes;
   std::vector<Chunk> host_quotes;
-  RealBudgetRouteGrids grids;
-  SharedRateV2Stats stats;
 };

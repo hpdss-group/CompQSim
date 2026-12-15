@@ -399,6 +399,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/stage_fidelity_tests.cpp
     tests/unit/state_tests.cpp
     tests/unit/window_admission_tests.cpp
+    tests/unit/window_costs_tests.cpp
     tests/unit/window_scheduler_tests.cpp
     tests/unit/wire_format_tests.cpp
     tests/unit/loopback_e2e_tests.cpp)

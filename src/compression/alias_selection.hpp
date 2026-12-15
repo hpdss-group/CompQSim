@@ -36,8 +36,6 @@ struct AliasApplyResult {
 // 生成端已以 previous > replacement_size 过滤并算好 saved_bytes。
 AliasApplyResult apply_alias_proposals(
     std::vector<CompressedBlock>& outputs, BlockQuality* quality_slice,
-    const std::vector<AliasProposal>& proposals,
-    const stage_fidelity::CertifiedStageLimits& limits, long double gain_cap,
-    WindowBudgetLedger& ledger);
+    const std::vector<AliasProposal>& proposals, WindowBudgetLedger& ledger);
 
 }  // namespace compqsim::compression

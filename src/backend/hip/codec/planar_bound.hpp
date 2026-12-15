@@ -7,10 +7,6 @@
 
 namespace compqsim::backend::hip {
 
-enum class RateMassMode { kEnergy, kActive, kSlots };
-
-inline RateMassMode rate_mass_mode() { return RateMassMode::kSlots; }
-
 inline bool normalize_bound(double requested, float& bound) {
   if (!(requested > 0.0) || !std::isfinite(requested) ||
       requested > double(std::numeric_limits<float>::max())) return false;

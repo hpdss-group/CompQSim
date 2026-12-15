@@ -14,20 +14,38 @@
 
 namespace compqsim::frontend {
 
+enum class GateMixing { kNone, kFirst, kSecond, kBoth };
+enum class GateCondition { kNone, kAll, kFirst };
+
 struct GateSpec {
   const char* name;      // 规范名（与枚举名一致），用于诊断与 dump
   unsigned arity;        // 作用的 qubit 数
   unsigned num_params;   // 有效参数个数（params[0..num_params-1]）
+  bool diagonal;         // 对角门(条件位为全部触位)
+  GateMixing mixing;     // 需共同访问伙伴振幅的位
+  GateCondition condition;
 };
 
 // GateType values are consecutive, starting at X = 0.
 inline const GateSpec& gate_spec(GateType type) {
   static constexpr GateSpec kSpecs[] = {
-      {"X", 1, 0},   {"Y", 1, 0},    {"Z", 1, 0},   {"H", 1, 0},
-      {"S", 1, 0},   {"T", 1, 0},    {"RX", 1, 1},  {"RY", 1, 1},
-      {"RZ", 1, 1},  {"CX", 2, 0},   {"CZ", 2, 0},  {"SWAP", 2, 0},
-      {"I", 1, 0},   {"SDG", 1, 0},  {"TDG", 1, 0}, {"P", 1, 1},
-      {"U3", 1, 3},
+      {"X", 1, 0, false, GateMixing::kFirst, GateCondition::kNone},
+      {"Y", 1, 0, false, GateMixing::kFirst, GateCondition::kNone},
+      {"Z", 1, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"H", 1, 0, false, GateMixing::kFirst, GateCondition::kNone},
+      {"S", 1, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"T", 1, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"RX", 1, 1, false, GateMixing::kFirst, GateCondition::kNone},
+      {"RY", 1, 1, false, GateMixing::kFirst, GateCondition::kNone},
+      {"RZ", 1, 1, true, GateMixing::kNone, GateCondition::kAll},
+      {"CX", 2, 0, false, GateMixing::kSecond, GateCondition::kFirst},
+      {"CZ", 2, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"SWAP", 2, 0, false, GateMixing::kBoth, GateCondition::kNone},
+      {"I", 1, 0, false, GateMixing::kNone, GateCondition::kNone},
+      {"SDG", 1, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"TDG", 1, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"P", 1, 1, true, GateMixing::kNone, GateCondition::kAll},
+      {"U3", 1, 3, false, GateMixing::kFirst, GateCondition::kNone},
   };
   const auto index = static_cast<unsigned>(type);
   static_assert(std::size(kSpecs) == static_cast<unsigned>(GateType::U3) + 1);

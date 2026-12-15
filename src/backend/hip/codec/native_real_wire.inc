@@ -5,21 +5,6 @@ namespace wire = compression::real_wire;
 constexpr unsigned threads = 256;
 static_assert(kIn == wire::amplitudes && wire::raw_bytes == real::kBlockBytes);
 
-struct Stats {
-  std::uint64_t shared_windows=0, shared_blocks=0, shared_compact_bytes=0, shared_general_bytes=0;
-  std::uint64_t shared_compact_selected=0, shared_general_selected=0, shared_raw_unexpected=0;
-  unsigned windows = 0, eligible = 0, kept = 0;
-  unsigned quality_fallback = 0;
-  std::uint64_t dither_rice_saved=0;
-  unsigned dither_rice_kept=0,dither_rice_chunks=0,dither_unmixed_blocks=0;
-  unsigned dither_tried=0,dither_kept=0,dither_direction=0,dither_range=0,dither_raw=0,dither_quality=0;
-  unsigned previews = 0, packs = 0;
-  unsigned preview_readbacks = 0;
-  unsigned direct_no_budget = 0, direct_range = 0;
-  std::uint64_t stored = 0;
-  double ms = 0.;
-};
-
 // Generate the same QABS labels while reading the AoS input only once.
 // Produce the existing Real workspace and quote from the same shared labels.
 struct alignas(unsigned long long) RealLabelScratch {
@@ -254,7 +239,9 @@ struct EncodeWorkspace {
       : labels(count*real::kBlockScalars), chunks(count*real::kChunksPerBlock),
         sizes(count), scratch(count*real::kBlockBytes), nested(count*real::kStride), bits(count),
         quotes(count*pinned::kChunksPerBlock), rice_masks(rice_mask_count(count)),
-        rice_plans(rice_plan_count(count)), preview(count), host_totals(count), host_sizes(count) {}
+        rice_plans(rice_plan_count(count)), preview(count), host_totals(count), host_sizes(count) {
+    replay_enabled = enabled("COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY");
+  }
 
   static std::uint64_t device_bytes(std::size_t count) {
     return count*(real::kBlockScalars*sizeof(unsigned) +
@@ -280,8 +267,10 @@ struct EncodeWorkspace {
   RealPreviewReadback preview;
   std::vector<Initial> host_totals;
   std::vector<real::Block> host_sizes;
-  Stats stats;
-  unsigned no_plan=0;
+  // 运行级回放状态:随本工作区(一次模拟)创建,跨阶段/窗口/重试延续;
+  // 不再用进程级线程局部计数(同进程后续模拟不再续 key)。
+  bool replay_enabled = false;
+  std::uint64_t replay_position = 0;
 
  private:
   static std::size_t rice_mask_count(std::size_t count) {
@@ -362,11 +351,9 @@ static __global__ void finish_split_real_measure(const Initial* partial,
 }
 
 
-inline unsigned real_dither_key() {
-  static const bool replay=enabled("COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY");
-  if (replay) {
-    static thread_local std::uint64_t position=0;
-    std::uint64_t word=(++position)*0x9e3779b97f4a7c15ULL;
+inline unsigned real_dither_key(EncodeWorkspace& workspace) {
+  if (workspace.replay_enabled) {
+    std::uint64_t word=(++workspace.replay_position)*0x9e3779b97f4a7c15ULL;
     word=(word^(word>>30))*0xbf58476d1ce4e5b9ULL;
     word=(word^(word>>27))*0x94d049bb133111ebULL;
     return unsigned((word^(word>>31))%2147483647u);
@@ -389,46 +376,36 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks,
             std::vector<PlanarEncodeResult>& results) {
   auto& p=*workspace.encoder;
   const auto queue=workspace.queue;
-  auto& stats = p.stats;
-  ++stats.windows;
   if (observed.imaginary_bits || !(observed.n > 0.) || !std::isfinite(observed.n)) return false;
-  ++stats.eligible;
   const auto start = std::chrono::steady_clock::now();
   const auto elapsed = [&] {
     return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now() - start).count();
   };
-  const auto reject = [&](unsigned& counter) { ++counter; stats.ms += elapsed(); return false; };
-
   float bound=0.f;
   const double real_budget=real_nominal_allowance(offer,observed.n);
-  if (!(real_budget>0.) || !observed.active) return reject(stats.direct_no_budget);
+  if (!(real_budget>0.) || !observed.active) return false;
   if (!real_nearest_pitch(observed.n,observed.active,real_budget,bound))
-    return reject(stats.direct_range);
+    return false;
 
   auto* real = reinterpret_cast<float*>(workspace.reps.data);
   const auto scalars = std::size_t(blocks) * kIn;
   auto* const rice_masks=p.rice_masks.data;
-  std::uint64_t rice_saved=0;
-  unsigned rice_chunks=0,unmixed_blocks=0;
   bool shifted=false;
   compqsim::backend::hip::native_codec::detail::DGrid grid{};
   if (scalars<2147483647u) {
     float proposed=0.f;
     if (real_dither_pitch(observed.n,observed.active,offer,proposed)) {
-      ++stats.dither_tried;
       shifted=true;
       bound=proposed;
-      grid={real_dither_key(),real_dither_key(),true,true};
-    } else ++stats.dither_range;
+      grid={real_dither_key(p),real_dither_key(p),true,true};
+    }
   }
   if (!shifted) {
     // Admission may fail before entropy is read. Let the unchanged Generic
     // path nominate its own grid and apply its normal local quality fallback.
-    ++p.no_plan;
     return false;
   }
   auto& readback=p.preview;
-  ++stats.previews;
   const auto chunks=blocks*real::kChunksPerBlock;
   if (shifted) {
     hipLaunchKernelGGL(gather_real_dither,dim3(chunks),dim3(TPB),0,queue,
@@ -453,7 +430,6 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks,
                        real,p.labels.data,p.chunks.data,p.sizes.data,bound,readback.split.data);
     hipLaunchKernelGGL(finish_split_real_measure,dim3((blocks+63u)/64u),dim3(64),0,queue,
                        readback.split.data,p.sizes.data,readback.device.data,blocks);
-    ++stats.preview_readbacks;
   }
   pinned::check(hipGetLastError());
   auto* host=static_cast<unsigned char*>(readback.host);
@@ -461,7 +437,6 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks,
   workspace.wait();
 
   Initial total{};
-  std::uint64_t stored_bytes=0;
   bool has_raw=false;
   for (unsigned i=0;i<blocks;++i) {
     RealPreviewRecord row;
@@ -469,33 +444,21 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks,
     p.host_totals[i]=row.moments;
     p.host_sizes[i]=row.size;
     total=add(total,row.moments);
-    stored_bytes+=pinned::kEnvelopeBytes+row.size.stored+
-        (row.size.kind!=real::zero_block ? pinned::kParameterBytes : 0u);
     if (shifted) {
       has_raw|=row.raw_mask!=0u || row.size.kind==real::raw_block;
-      rice_saved+=row.rice_saved;
-      rice_chunks+=row.rice_chunks&0xffffu;
-      unmixed_blocks+=unsigned((row.rice_chunks&dense_real_dither_mask)!=0u);
     }
   }
   const bool feasible=real_accepts(total,offer);
   if (shifted) {
-    stats.dither_raw+=has_raw;
-    stats.dither_direction+=!feasible;
     const bool unexpected_shared_raw=has_raw;
-    stats.shared_raw_unexpected+=unexpected_shared_raw;
-    if (!feasible || unexpected_shared_raw) {
-      ++stats.dither_quality;
-      return reject(stats.quality_fallback);
-    }
-  } else if (!feasible) return reject(stats.quality_fallback);
+    if (!feasible || unexpected_shared_raw) return false;
+  } else if (!feasible) return false;
 
   // Preview statistics have been consumed. Reuse the readback for the actual
   // packed lengths and Raw mode check, produced together with the headers.
   static_assert(sizeof(real::PackRecord) <= sizeof(RealPreviewRecord));
   static_assert(alignof(real::PackRecord) <= alignof(RealPreviewRecord));
   auto* packed = reinterpret_cast<real::PackRecord*>(readback.device.data);
-  ++stats.packs;
   real::pack_labels(real,p.labels.data,blocks,bound,p.scratch.data,p.chunks.data,
                     p.sizes.data,p.nested.data,p.bits.data,packed,queue,
                     shifted ? rice_masks : nullptr,p.rice_plans.data);
@@ -517,17 +480,6 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks,
   if (bad_mode) throw std::runtime_error("compqsim: real label preview disagrees with raw chunk modes");
   if (bad_size) throw std::runtime_error("compqsim: real byte quote disagrees with BIT/RZE packet");
 
-  if (shifted) {
-    // The production quote picks the shorter of mixed or unmixed compact and the
-    // initial PFPL BIT/RZE quote, for exactly the same quantized words and Raw mask.
-    const auto general_bytes=stored_bytes+rice_saved;
-    ++stats.shared_windows;
-    stats.shared_blocks+=blocks;
-    stats.shared_general_bytes+=general_bytes;
-    stats.shared_compact_bytes+=stored_bytes;
-    stats.shared_compact_selected+=rice_saved!=0;
-    stats.shared_general_selected+=rice_saved==0;
-  }
   const auto duration = elapsed();
   for (unsigned i = 0; i < blocks; ++i) {
     const auto size = p.host_sizes[i];
@@ -549,16 +501,6 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks,
     out.stats.prepared_quality = true;
     out.stats.compress_ms = i ? 0. : duration;
   }
-  ++stats.kept;
-  stats.dither_kept+=shifted;
-  if (shifted && rice_saved) {
-    ++stats.dither_rice_kept;
-    stats.dither_rice_chunks+=rice_chunks;
-    stats.dither_unmixed_blocks+=unmixed_blocks;
-    stats.dither_rice_saved+=rice_saved;
-  }
-  stats.stored += stored_bytes;
-  stats.ms += duration;
   return true;
 }
 
@@ -583,10 +525,6 @@ void decode(Workspace& p, const NativeDecodeItem* items, unsigned count) {
                               sizeof(unsigned), hipMemcpyDeviceToHost, queue));
   pinned::check(hipStreamSynchronize(queue));
   if (failures) throw std::runtime_error("compqsim: real-only packet failed normal reload");
-}
-
-inline void report(Stats& stats) {
-  stats = {};
 }
 
 }  // namespace real_codec

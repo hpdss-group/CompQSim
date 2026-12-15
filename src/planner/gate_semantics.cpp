@@ -20,52 +20,25 @@ void check_op(const GateOp& op) {
   }
 }
 
-bool is_diagonal(GateType type) {
-  switch (type) {
-    case GateType::Z:
-    case GateType::S:
-    case GateType::T:
-    case GateType::SDG:
-    case GateType::TDG:
-    case GateType::RZ:
-    case GateType::P:
-    case GateType::CZ:
-      return true;
-    default:
-      return false;
-  }
-}
+bool is_diagonal(GateType type) { return frontend::gate_spec(type).diagonal; }
 
 }  // namespace
 
 std::vector<std::uint32_t> mixing_qubits(const GateOp& op) {
   check_op(op);
   std::vector<std::uint32_t> out;
-  switch (op.type) {
-    case GateType::X:
-    case GateType::Y:
-    case GateType::H:
-    case GateType::RX:
-    case GateType::RY:
-    case GateType::U3:
+  switch (frontend::gate_spec(op.type).mixing) {
+    case frontend::GateMixing::kFirst:
       out.push_back(op.qubits[0]);
       break;
-    case GateType::CX:
+    case frontend::GateMixing::kSecond:
       out.push_back(op.qubits[1]);  // 目标位
       break;
-    case GateType::SWAP:
+    case frontend::GateMixing::kBoth:
       out.push_back(op.qubits[0]);
       out.push_back(op.qubits[1]);
       break;
-    case GateType::Z:
-    case GateType::S:
-    case GateType::T:
-    case GateType::SDG:
-    case GateType::TDG:
-    case GateType::RZ:
-    case GateType::P:
-    case GateType::CZ:
-    case GateType::I:
+    case frontend::GateMixing::kNone:
       break;
   }
   std::sort(out.begin(), out.end());
@@ -75,9 +48,10 @@ std::vector<std::uint32_t> mixing_qubits(const GateOp& op) {
 std::vector<std::uint32_t> condition_qubits(const GateOp& op) {
   check_op(op);
   std::vector<std::uint32_t> out;
-  if (is_diagonal(op.type)) {
+  const frontend::GateSpec& spec = frontend::gate_spec(op.type);
+  if (spec.condition == frontend::GateCondition::kAll) {
     out = op.qubits;  // 对角门:全部触位都是条件/相位选择位
-  } else if (op.type == GateType::CX) {
+  } else if (spec.condition == frontend::GateCondition::kFirst) {
     out.push_back(op.qubits[0]);  // 控制位
   }
   std::sort(out.begin(), out.end());

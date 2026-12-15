@@ -328,14 +328,9 @@ void NativeStructureCodec::configure_budget_route_stage(double energy,std::uint6
 
 void NativeStructureCodec::report_trial() {
   auto& p=*impl_;
-  p.prekey_route.report(p.templates && p.templates->screen_windows);
   if (p.templates) p.templates->report();
   p.shared_real=p.shared_generic=p.shared_unpriced=0;
   p.shared_real_fallback=p.shared_real_encoded=0;
-  if (auto* encoder=p.real_workspace.encoder.get()) {
-    encoder->no_plan=0;
-    real_codec::report(encoder->stats);
-  }
 }
 
 }  // namespace compqsim::backend::hip

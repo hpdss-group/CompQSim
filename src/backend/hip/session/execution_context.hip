@@ -131,7 +131,7 @@ inline bool decide_second_bank(bool lossy, double fidelity_budget, bool multigro
 
 inline ContextMemoryProfile estimate_context_memory(const Options& options,
                                                     const ExecutionPlan& plan,
-                                                    std::size_t batch_width) {
+                                                    std::size_t batch_width, bool norm_audit) {
   ContextMemoryProfile profile;
   const auto workspace_layout = workspace_layout_for_options(options);
   const auto geometry = context_geometry(plan);
@@ -157,7 +157,7 @@ inline ContextMemoryProfile estimate_context_memory(const Options& options,
         backend::hip::NativeStructureCodec::host_bytes(profile.structure_capacity);
   }
   profile.pinned_host_bytes = raw_block_bytes * 4;
-  if (compression::norm_audit_enabled()) profile.diagnostic_device_bytes = sizeof(double);
+  if (norm_audit) profile.diagnostic_device_bytes = sizeof(double);
   return profile;
 }
 
@@ -185,13 +185,15 @@ __global__ void audit_energy_kernel(backend::hip::ConstComplexView input,
 class HipExecutionContext : public ExecutionContext {
  public:
   HipExecutionContext(const Options& options, const ExecutionPlan& plan,
-                      const std::vector<compression::TemplateHintRecipe>& template_hints)
+                      const std::vector<compression::TemplateHintRecipe>& template_hints,
+                      const compression::RuntimeSwitches* runtime_switches = nullptr)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();
     for (const char* retired : compression::kRetiredEnvVars) {
       if (std::getenv(retired))
         throw std::invalid_argument(std::string("compqsim: retired experiment option: ") + retired);
     }
+    for (auto& counter : gate_plan_hits_) counter.store(0, std::memory_order_relaxed);
     const auto geometry = context_geometry(plan);
     layout_b_ = geometry.block_qubits;
     block_amplitudes_ = geometry.block_amplitudes;
@@ -218,12 +220,14 @@ class HipExecutionContext : public ExecutionContext {
       }
       // 审计缓冲按估算口径在构造期分配(与 profile 的 diagnostic 字节同源
       // 纯读);执行开关由单次模拟配置在 begin_compression_stage 透传覆盖。
-      norm_audit_ = compression::norm_audit_enabled();
+      norm_audit_ = runtime_switches != nullptr
+                        ? runtime_switches->norm_audit
+                        : compression::snapshot_runtime_switches().norm_audit;
       if (norm_audit_) audit_result_.allocate(sizeof(double));
       const bool lossy = compression::is_lossy_codec(options_.codec);
       const auto admission = device_admission();
       if (lossy) batch_width_ = select_batch_width(plan, admission);
-      const auto profile = estimate_context_memory(options_, plan, batch_width_);
+      const auto profile = estimate_context_memory(options_, plan, batch_width_, norm_audit_);
       structure_capacity_ = profile.structure_capacity;
       stats_.native_batch_capacity_blocks = batch_width_;
       // Preserve native batch width; allocate a second bank only if it fits.
@@ -509,7 +513,8 @@ class HipExecutionContext : public ExecutionContext {
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     backend::hip::apply_gates(workspace_view(), std::uint64_t{1} << ws_qubits,
-                              gates, count, gate_submission_stream(), workspace_layout_);
+                              gates, count, gate_submission_stream(), workspace_layout_,
+                              &gate_plan_hits_);
     if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
   }
 
@@ -557,13 +562,12 @@ class HipExecutionContext : public ExecutionContext {
   void finalize_orbit_alias_group(std::uint64_t group, std::vector<compression::CompressedBlock>& blocks) override {
     if (!collect_quality_ || exact_trial_)
       throw std::logic_error("compqsim: alias publication requires a certified compression stage");
-    const auto& limits = budget_ledger_.limits();
     if (group_bound_) require_finalize_slice(group, blocks.size());
     // 全零组无账本活动组:观测未命中路径直接返回、不触碰账本;
     // 观测命中(实际编码组)时活动组必存在(由同一 begin_group 建账保证,缺失抛错)。
     orbit_alias_trial_.finish_group(group, blocks,
         group_bound_ ? trial_quality_.data() + bound_slice_begin_ : nullptr,
-        limits, budget_ledger_.gain_cap(), budget_ledger_);
+        budget_ledger_);
   }
 
   std::size_t finalize_cross_card_alias_group(
@@ -578,8 +582,7 @@ class HipExecutionContext : public ExecutionContext {
     // 提案由 driver 生成端直接产出(含 params 与 saved_bytes);整组认证后
     // 返回应用数,预算拒绝返回 0,非法提案在修改前抛错。
     const auto result = compression::apply_alias_proposals(
-        outputs, trial_quality_.data() + first, proposals, budget_ledger_.limits(),
-        budget_ledger_.gain_cap(), budget_ledger_);
+        outputs, trial_quality_.data() + first, proposals, budget_ledger_);
     return result.applied;
   }
 
@@ -607,25 +610,22 @@ class HipExecutionContext : public ExecutionContext {
     if (!group_bound_ || bound_group_ != group ||
         outputs_count != stage_blocks_per_group_)
       throw std::logic_error("compqsim: alias finalize slice mismatch");
-    require_bound_slice_written();
+    require_bound_slice_written("compqsim: alias finalize before group quality complete");
   }
 
   // Alias finalize 前置:组切片须已写全,不得读到本组未写/跨组污染的记录。
-  void require_bound_slice_written() const {
+  void require_bound_slice_written(const char* incomplete) const {
     if (!group_bound_)
       throw std::logic_error("compqsim: alias finalize without bound group quality");
     for (std::uint64_t i = bound_slice_begin_;
          i < bound_slice_begin_ + stage_blocks_per_group_; ++i)
       if (!quality_written_[static_cast<std::size_t>(i)])
-        throw std::logic_error("compqsim: alias finalize before group quality complete");
+        throw std::logic_error(incomplete);
   }
 
   void end_group() override {
     if (!group_bound_) return;
-    for (std::uint64_t i = bound_slice_begin_;
-         i < bound_slice_begin_ + stage_blocks_per_group_; ++i)
-      if (!quality_written_[static_cast<std::size_t>(i)])
-        throw std::logic_error("compqsim: group quality not fully written");
+    require_bound_slice_written("compqsim: group quality not fully written");
     if (budget_ledger_.has_active()) {
       budget_ledger_.commit();
     }
@@ -673,7 +673,7 @@ class HipExecutionContext : public ExecutionContext {
     limits.lo = stage.offer.norm_lo;
     limits.hi = stage.offer.norm_hi;
     limits.bound = stage.numeric_bound;
-    budget_ledger_.begin_stage(limits, !exact, stage.numeric_bound);
+    budget_ledger_.begin_stage(limits, !exact);
     norm_audit_ = stage.norm_audit;
     if (norm_audit_ && audit_result_.data == nullptr)
       audit_result_.allocate(sizeof(double));
@@ -734,7 +734,6 @@ class HipExecutionContext : public ExecutionContext {
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
     unified_structure_rejected_=0;
     structure_stock_stats_={};
-    if (auto* codec = codecs_.codec()) codec->reset_budget_counters();
     if (structure_codec_) structure_codec_->report_trial();
     if (group_bound_)
       throw std::logic_error("compqsim: trial quality taken with an active group");
@@ -872,19 +871,13 @@ class HipExecutionContext : public ExecutionContext {
   } encode_window_;
 
   struct StructureStockStats {
-    std::size_t calls=0, prepared=0, screened=0, committed=0, discarded=0;
-    double ms=0.;
+    std::size_t prepared=0, committed=0, discarded=0;
   } structure_stock_stats_;
 
   std::uint64_t prepare_structure_budget_stock(std::uint64_t candidate_bytes) {
     auto& packet=encode_window_.quote;
     auto& stats=structure_stock_stats_;
-    ++stats.calls;
-    static const bool enable_screen=[] {
-      return true;
-    }();
-    const bool screen=candidate_bytes && enable_screen;
-    const auto started=std::chrono::steady_clock::now();
+    const bool screen=candidate_bytes!=0;
     auto* codec=codecs_.codec();
     if (screen) codec->configure_live_quote_screen(candidate_bytes);
     const auto planes=codec->prepare_budget_encode_batch(
@@ -892,16 +885,11 @@ class HipExecutionContext : public ExecutionContext {
     if (screen) {
       const bool skip=codec->live_quote_screen_skipped();
       codec->configure_live_quote_screen(0);
-      if (skip) {
-        ++stats.screened;
-        stats.ms+=milliseconds_since(started);
-        return 0;
-      }
+      if (skip) return 0;
     }
     packet.bytes=codec->inspect_budget_packet_bytes(encode_window_.inputs,packet.sizes);
     packet.streams=planes;
     ++stats.prepared;
-    stats.ms+=milliseconds_since(started);
     return packet.bytes;
   }
 
@@ -1087,12 +1075,16 @@ class HipExecutionContext : public ExecutionContext {
 
   void synchronize() override {
     {
-      const auto hits = backend::hip::take_gate_plan_hits();
       auto& gh = stats_.gate_plan_hits;
-      gh.phase += hits.phase; gh.permutation += hits.permutation;
-      gh.counted += hits.counted; gh.axial += hits.axial; gh.plain += hits.plain;
-      gh.mapped += hits.mapped; gh.duo += hits.duo; gh.perm_mix += hits.perm_mix;
-      gh.single += hits.single;
+      gh.phase += gate_plan_hits_[backend::hip::kHitPhase].exchange(0, std::memory_order_relaxed);
+      gh.permutation += gate_plan_hits_[backend::hip::kHitPermutation].exchange(0, std::memory_order_relaxed);
+      gh.counted += gate_plan_hits_[backend::hip::kHitCounted].exchange(0, std::memory_order_relaxed);
+      gh.axial += gate_plan_hits_[backend::hip::kHitAxial].exchange(0, std::memory_order_relaxed);
+      gh.plain += gate_plan_hits_[backend::hip::kHitPlain].exchange(0, std::memory_order_relaxed);
+      gh.mapped += gate_plan_hits_[backend::hip::kHitMapped].exchange(0, std::memory_order_relaxed);
+      gh.duo += gate_plan_hits_[backend::hip::kHitDuo].exchange(0, std::memory_order_relaxed);
+      gh.perm_mix += gate_plan_hits_[backend::hip::kHitPermMix].exchange(0, std::memory_order_relaxed);
+      gh.single += gate_plan_hits_[backend::hip::kHitSingle].exchange(0, std::memory_order_relaxed);
     }
     if constexpr (kProfiling) {
       if (device_window_open_)
@@ -1207,7 +1199,7 @@ class HipExecutionContext : public ExecutionContext {
     return select_batch_width_for(
         compression::is_lossy_codec(options_.codec), options_.fidelity_error_budget,
         block_amplitudes_, ws_amplitudes_, [&](std::size_t width) {
-          const auto profile = estimate_context_memory(options_, plan, width);
+          const auto profile = estimate_context_memory(options_, plan, width, norm_audit_);
           return admission.fits(profile.device_bytes(false)) &&
                  host_capacity_fits(profile.host_bytes());
         });
@@ -1448,6 +1440,7 @@ class HipExecutionContext : public ExecutionContext {
   std::uint64_t bound_slice_begin_ = 0;
   double window_direction_ = 0.;
   compression::WindowBudgetLedger budget_ledger_;
+  backend::hip::GatePlanHitCounters gate_plan_hits_{};
   std::uint64_t unified_structure_rejected_ = 0;
 
   std::optional<stage_fidelity::CertifiedStageLimits> certified_stage_limits() const override {
@@ -1493,7 +1486,8 @@ class HipExecutionContext : public ExecutionContext {
 
 ContextMemoryEstimate estimate_context_memory(const Options& options,
                                               const ExecutionPlan& plan,
-                                              const ContextMemorySnapshot& snapshot) {
+                                              const ContextMemorySnapshot& snapshot,
+                                              bool norm_audit) {
   ContextMemoryEstimate result;
   const auto geometry = context_geometry(plan);
   const std::uint32_t b = geometry.block_qubits;
@@ -1503,20 +1497,20 @@ ContextMemoryEstimate estimate_context_memory(const Options& options,
   const std::uint64_t device_room = snapshot.device_room_bytes;
   const std::uint64_t host_room = snapshot.host_room_bytes;
 
-  const auto base_profile = estimate_context_memory(options, plan, 0);
+  const auto base_profile = estimate_context_memory(options, plan, 0, norm_audit);
   const std::uint64_t ws_amplitudes = base_profile.workspace_bytes / sizeof(float2);
   const auto multigroup = std::any_of(plan.stages.begin(), plan.stages.end(),
       [&](const Stage& stage) {
         return b + stage.inner.size() < plan.layout.num_qubits;
       });
   const auto fits = [&](std::size_t width) {
-    const auto profile = estimate_context_memory(options, plan, width);
+    const auto profile = estimate_context_memory(options, plan, width, norm_audit);
     return profile.device_bytes(false) <= device_room &&
            profile.host_bytes() <= host_room;
   };
   const std::size_t width = select_batch_width_for(
       lossy, options.fidelity_error_budget, block_amplitudes, ws_amplitudes, fits);
-  const auto profile = estimate_context_memory(options, plan, width);
+  const auto profile = estimate_context_memory(options, plan, width, norm_audit);
   const bool second_bank = decide_second_bank(
       lossy, options.fidelity_error_budget, multigroup, profile.workspace_bytes,
       profile.device_bytes(false),
@@ -1530,11 +1524,13 @@ ContextMemoryEstimate estimate_context_memory(const Options& options,
 
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
-    const std::vector<compression::TemplateHintRecipe>& template_hints) {
-  return std::make_unique<HipExecutionContext>(options, plan, template_hints);
+    const std::vector<compression::TemplateHintRecipe>& template_hints,
+    const compression::RuntimeSwitches* runtime_switches) {
+  return std::make_unique<HipExecutionContext>(options, plan, template_hints,
+                                               runtime_switches);
 }
 
-std::unique_ptr<ExecutionContext> create_query_context(const Options& options,
+std::unique_ptr<QueryContext> create_query_context(const Options& options,
                                                       const StateLayout& layout) {
   ExecutionPlan plan;
   plan.layout = layout;

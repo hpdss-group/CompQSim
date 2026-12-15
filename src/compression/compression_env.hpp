@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -117,5 +118,15 @@ std::uint64_t combine_startup_digest(std::uint64_t a, std::uint64_t b);
 // digest. Pure environment read (describe stays read-only); the driver
 // resolves it once per simulate and threads it through the stage config.
 bool norm_audit_enabled();
+
+// Per-simulate snapshot of the runtime switches the execution path needs.
+// trace_path is rank-local (excluded from the startup digest by design);
+// norm_audit is digest-covered. The owning string keeps the trace path
+// alive for the whole run; later environment changes do not affect it.
+struct RuntimeSwitches {
+  bool norm_audit = false;
+  std::optional<std::string> trace_path;
+};
+RuntimeSwitches snapshot_runtime_switches();
 
 }  // namespace compqsim::compression

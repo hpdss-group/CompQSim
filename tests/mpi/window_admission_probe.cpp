@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
   {
     Options options;
     options.codec = compression::kCodecRaw;
+    options.window_host_budget_mb = 1;  // 参与准入集体(字节预算经参数注入)
     const StateLayout layout(6, 2);  // 16 blocks; iterator inner={2} -> bpg=2, 8 groups
     const std::uint64_t run_id = communication::allocate_run_id();
     CompressedState state(layout, info.rank, info.size, run_id);
@@ -91,7 +92,8 @@ int main(int argc, char** argv) {
     }
     const StageDistribution source2 = StageDistribution::initial(layout, 2);
     BlockGroupIterator it(layout, {2});
-    WindowScheduler scheduler2(2);
+    // 本地 owner 路径(np=1):三块候选工作区整窗计一次(3*4*8=96B)。
+    WindowScheduler scheduler2(1);
     const WindowSchedule window = scheduler2.schedule(1, 2);  // first_group=1 (owner fetches apply)
     CrossCardAliasPlan cross;
     cross.active = true;
@@ -99,10 +101,10 @@ int main(int argc, char** argv) {
     cross.block_xor = it.blocks_per_group();
     cross.distribution = &source2;
     const std::uint64_t cap = layout.block_bytes();
-    const auto fp_without = transient_footprints(it, window, source2, state,
-                                                 it.blocks_per_group(), cap, 0, nullptr);
-    const auto fp_with = transient_footprints(it, window, source2, state,
-                                              it.blocks_per_group(), cap, 0, &cross);
+    const auto fp_without = transient_footprints(it, window, source2, state, &state,
+                                                 it.blocks_per_group(), cap, 0, nullptr, true);
+    const auto fp_with = transient_footprints(it, window, source2, state, &state,
+                                              it.blocks_per_group(), cap, 0, &cross, true);
     if (!(fp_with[0] > fp_without[0])) {
       std::fprintf(stderr,
                    "window-admission-probe: cross-card owner bytes not charged "
@@ -120,10 +122,10 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(fp_with[1]));
     const AdmitResult without_cross =
         admit_window(it, 1, scheduler2, source2, state, options, it.blocks_per_group(),
-                     cap, tight_budget, 0, 0, 0, false);
+                     cap, tight_budget, 0, 0, 0, false, 0, 0, nullptr, nullptr, &state, true);
     const AdmitResult with_cross =
         admit_window(it, 1, scheduler2, source2, state, options, it.blocks_per_group(),
-                     cap, tight_budget, 0, 0, 0, false, 0, 0, nullptr, &cross);
+                     cap, tight_budget, 0, 0, 0, false, 0, 0, nullptr, &cross, &state, true);
     std::fprintf(stderr, "window-admission cross-card: admitted without=%llu with=%llu\n",
                  static_cast<unsigned long long>(without_cross.window.group_count()),
                  static_cast<unsigned long long>(with_cross.window.group_count()));

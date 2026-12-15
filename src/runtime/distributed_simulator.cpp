@@ -45,6 +45,7 @@
 #include "compression/native_matrix.hpp"
 #include "memory/memory_manager.hpp"
 #include "backend/execution_context.hpp"
+#include "runtime/window_admission.hpp"
 #include "runtime/window_driver.hpp"
 
 #include <cstdlib>
@@ -145,6 +146,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   // 任何可能因 rank 不同而失败的本地检查(配置/env/hints/计划/支持矩阵)
   // 都在这里转成结果,不提前抛出;随后用一次 AND 与一次摘要 MIN/MAX 汇总,
   // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
+  compression::RuntimeSwitches runtime_switches;
   ExecutionPlan execution_plan;
   compression::TemplateHintsParse parsed_hints;
   std::string startup_error;
@@ -154,6 +156,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     validate_circuit(circuit);
     const compression::StartupCheck env = compression::validate_compression_environment();
     if (!env.ok) throw UniformConfigError(env.error);
+    runtime_switches = compression::snapshot_runtime_switches();
     execution_plan = plan(circuit, options, R);
     const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
         options, circuit.num_qubits, execution_plan.config.block_qubits,
@@ -191,7 +194,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       const std::uint64_t host_used = manager.host_usage().occupied_bytes();
       snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
       const ContextMemoryEstimate estimate =
-          estimate_context_memory(options, execution_plan, snapshot);
+          estimate_context_memory(options, execution_plan, snapshot,
+                                  runtime_switches.norm_audit);
       if (estimate.device_bytes > snapshot.device_room_bytes ||
           estimate.host_bytes > snapshot.host_room_bytes)
         throw UniformConfigError(
@@ -199,8 +203,13 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     }
 #endif
     startup_digest = compression::combine_startup_digest(
-        plan_fingerprint(circuit, execution_plan, options),
-        compression::combine_startup_digest(env.digest, hints.content_hash));
+        compression::combine_startup_digest(
+            plan_fingerprint(circuit, execution_plan, options),
+            compression::combine_startup_digest(env.digest, hints.content_hash)),
+        admission_participates(options.window_host_budget_mb,
+                               options.host_memory_budget_mb, kContractChecks)
+            ? 1
+            : 0);
   } catch (const std::exception& e) {
     startup_error = e.what();
   }
@@ -224,7 +233,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     if (lo != hi)
       throw UniformConfigError(
           "startup configuration digest mismatch across ranks (options, environment, "
-          "hints file content, circuit and plan must be identical)");
+          "hints file content, circuit, plan and admission participation must be identical)");
   }
 
   try {
@@ -296,7 +305,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     std::unique_ptr<ExecutionContext> context;
     std::string context_error;
     try {
-      context = create_execution_context(effective, execution_plan, parsed_hints.recipes);
+      context = create_execution_context(effective, execution_plan, parsed_hints.recipes,
+                                     &runtime_switches);
     } catch (const std::exception& e) {
       context_error = e.what();
     }
@@ -336,7 +346,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     StageDistribution final_distribution = execute_distributed(
         execution_plan, state, effective, *context, exchange, scheduler,
         orbit_masks.empty() ? nullptr : &orbit_masks, &common_phase, stage_capture,
-        stage_capture_user);
+        stage_capture_user, &runtime_switches);
 
     // 统计:仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
     // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间

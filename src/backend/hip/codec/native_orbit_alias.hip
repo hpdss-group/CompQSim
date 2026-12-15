@@ -251,8 +251,7 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
 
 void Trial::finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
                   compression::BlockQuality* quality_slice,
-                  const stage_fidelity::CertifiedStageLimits& limits,
-                  long double stage_gain_cap, compression::WindowBudgetLedger& ledger) {
+                  compression::WindowBudgetLedger& ledger) {
   if (!enabled() || outputs.empty()) return;
   // 全零跳过组未经 observe:观测未命中即失效 owner 状态,不触碰质量切片。
   if (observed_group_!=group) {
@@ -308,8 +307,7 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
   }
   if (!within_group) owner_ready_ = false;
   if (proposals.empty()) return;
-  (void)compression::apply_alias_proposals(outputs, quality_slice, proposals, limits,
-                                             stage_gain_cap, ledger);
+  (void)compression::apply_alias_proposals(outputs, quality_slice, proposals, ledger);
 }
 
 void Trial::release() noexcept {

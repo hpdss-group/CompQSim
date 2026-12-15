@@ -1,7 +1,8 @@
 // simulate：主执行入口（Circuit + Options → SimulationResult）。
 //
-// 第一阶段的执行主线尚未实现，调用即抛 std::logic_error 并明确说明
-// “尚未实现”；不返回空结果或伪造的模拟成功。
+// 分布式 SPMD 执行:各 rank 以相同电路与选项集体调用,经窗口准入、
+// 跨 rank 块交换与分阶段压缩后返回本 rank 的结果视图(SimulationResult,
+// 查询时跨 rank 归约)。未编入 HIP/MPI 的构建由 stub 明确报错。
 #pragma once
 
 #include "compqsim/circuit.hpp"

@@ -29,12 +29,13 @@ std::string device_physical_id(int device_id) {
 
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options&, const ExecutionPlan&,
-    const std::vector<compression::TemplateHintRecipe>&) {
+    const std::vector<compression::TemplateHintRecipe>&,
+    const compression::RuntimeSwitches*) {
   ++context_requests;
   throw std::runtime_error(kContextReached);
 }
 
-std::unique_ptr<ExecutionContext> create_query_context(const Options&,
+std::unique_ptr<QueryContext> create_query_context(const Options&,
                                                        const StateLayout&) {
   throw std::runtime_error("unexpected query context in device binding test");
 }

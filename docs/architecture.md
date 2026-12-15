@@ -16,7 +16,7 @@ CompQSim 以**压缩态为系统主体**：
 
 ```text
 Circuit(不可变;各 rank 独立构造 —— 一致性是调用前提,
-   │        指纹 Allreduce 校验仅契约构建执行)
+   │        启动摘要 Allreduce 校验全构建执行)
    │  Planner(mixing 驱动,两遍;条件位留 Outer;确定性纯函数)
    ▼
 ExecutionPlan(StageOp 有序模板,计划拥有局部化数据)

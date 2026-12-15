@@ -13,9 +13,7 @@ namespace {
 
 AliasApplyResult apply_alias_proposals(
     std::vector<CompressedBlock>& outputs, BlockQuality* quality_slice,
-    const std::vector<AliasProposal>& proposals,
-    const stage_fidelity::CertifiedStageLimits& limits, long double gain_cap,
-    WindowBudgetLedger& ledger) {
+    const std::vector<AliasProposal>& proposals, WindowBudgetLedger& ledger) {
   AliasApplyResult result;
   if (proposals.empty()) return result;
   ledger.verify_active("alias apply");
@@ -62,13 +60,12 @@ AliasApplyResult apply_alias_proposals(
   unified_window::Moments aggregate;
   for (const auto& block : proposed) aggregate.add(block.moments);
   unified_window::GuardedCreditUpdate update;
-  if (!unified_window::guarded_proposal_accepts(
-          aggregate, ledger.incoming(), gain_cap, &update, limits.bound)) {
+  if (!ledger.certify_alias_group(aggregate, update)) {
     result.missed = true;
     return result;
   }
 
-  // 4) 无异常安装,最后更新余额(信用唯一写入口)。
+  // 4) 无分配安装:以上预检完成,以下仅做已预建结果的就位与余额写入。
   for (std::size_t i = 0; i < proposals.size(); ++i) {
     auto& block = outputs[proposals[i].slot];
     block.reset();
@@ -77,7 +74,7 @@ AliasApplyResult apply_alias_proposals(
     result.saved_bytes += proposals[i].saved_bytes;
     ++result.applied;
   }
-  ledger.install_alias_update(update);
+  ledger.install_alias_balance(update);
   result.accepted = true;
   return result;
 }

@@ -238,6 +238,15 @@ bool norm_audit_enabled() {
   return value && std::strcmp(value, "1") == 0;
 }
 
+RuntimeSwitches snapshot_runtime_switches() {
+  RuntimeSwitches switches;
+  switches.norm_audit = norm_audit_enabled();
+  if (const char* trace = std::getenv("COMPQSIM_RUNTIME_TRACE");
+      trace != nullptr && *trace != '\0')
+    switches.trace_path = trace;
+  return switches;
+}
+
 std::uint64_t combine_startup_digest(std::uint64_t a, std::uint64_t b) {
   Fnv1a h;
   h.u64(a);

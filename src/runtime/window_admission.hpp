@@ -18,4 +18,13 @@ namespace compqsim {
 std::size_t longest_admissible_prefix(const std::vector<std::uint64_t>& cand,
                                       std::uint64_t budget_bytes);
 
+// Whether this rank participates in the admission collectives (MIN on width,
+// AND on prefetch feasibility). The startup digest embeds this flag so ranks
+// that disagree on participation are rejected before the first exchange
+// instead of entering divergent collective sequences. Contract builds
+// always participate. Pure function shared by startup validation and
+// admit_window; the budgeted amounts themselves are rank-local.
+bool admission_participates(std::size_t window_host_budget_mb,
+                            std::size_t host_memory_budget_mb, bool contract_checks);
+
 }  // namespace compqsim

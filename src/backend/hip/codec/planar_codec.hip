@@ -718,6 +718,40 @@ struct RateEncodeOptions {
     bool screened=false;
   };
 
+  // Shared nomination arithmetic for the batched and single-scan paths:
+  // stage mass rescaling, unified allowance, target and density, plus the
+  // credit-safe bound request. Types and operation order are preserved;
+  // callers keep their own normalize_bound gates and downstream steps.
+  struct NominationTerms {
+    long double mass = 0.L;
+    long double unified = 0.L;
+    double target = 0.;
+    long double density = 0.L;
+    double credit_safe_request = 0.;
+  };
+  NominationTerms nomination_terms(long double energy, long double support,
+                                   long double count) {
+    long double mass = energy;
+    if (window_budget.stage_amplitudes && window_budget.stage_energy > 0.) {
+      mass = window_budget.stage_energy * count /
+             (2.L * window_budget.stage_amplitudes);
+    }
+    const auto charge_direction = window_budget.affine_slope > 0.L
+        ? window_budget.affine_direction : window_budget.direction;
+    unified_window_budget = compression::unified_window::allowance(
+        charge_direction, energy, window_budget.credit);
+    const double target = std::min(std::nextafter(1., 0.),
+        double(window_budget.direction * mass / energy));
+    const auto density = target * energy / support;
+    const auto slope = window_budget.affine_slope > 0.L
+        ? window_budget.affine_slope : window_budget.direction;
+    const auto ceiling = (unified_window_budget + slope *
+        (window_budget.norm_lo - 1.) * energy) / support;
+    return {mass, unified_window_budget, target, density,
+            double(std::sqrt(std::max(0.L,
+                std::min(density * window_budget.norm_lo, ceiling))))};
+  }
+
   template<std::size_t Width>
   RateNomination nominate_rate_pitch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
     using native_codec::detail::RateInputWindow;
@@ -733,25 +767,15 @@ struct RateEncodeOptions {
       support += s.value[1];
     }
     if (!(energy > 0. && support > 0.)) return {};
-    const auto mass_mode = rate_mass_mode();
-    long double mass = energy;
-    if (mass_mode != RateMassMode::kEnergy && window_budget.stage_amplitudes && window_budget.stage_energy > 0.) {
-      const long double count = mass_mode == RateMassMode::kActive ? support : 2.L * n * inputs.size();
-      mass = window_budget.stage_energy * count / (2.L * window_budget.stage_amplitudes);
-    }
-    const auto charge_direction=window_budget.affine_slope>0.L
-        ? window_budget.affine_direction : window_budget.direction;
-    unified_window_budget = compression::unified_window::allowance(charge_direction, energy, window_budget.credit);
-    const double target = std::min(std::nextafter(1., 0.),
-        double(window_budget.direction * mass / energy));
-    const auto density = target * energy / support;
-    const auto slope=window_budget.affine_slope>0.L ? window_budget.affine_slope : window_budget.direction;
-    const auto ceiling = (unified_window_budget+slope*
-        (window_budget.norm_lo-1.)*energy)/support;
-    normalize_bound(double(std::sqrt(std::max(0.L,
-        std::min(density * window_budget.norm_lo, ceiling)))), credit_safe_half);
+    const auto terms = nomination_terms(energy, support, 2.L * n * inputs.size());
+    const double target = terms.target;
+    const auto density = terms.density;
+    normalize_bound(terms.credit_safe_request, credit_safe_half);
+    // The seed-feasibility check still gates the nomination even though the
+    // legacy seed return path below is gone.
     float seed = 0.f;
     if (!normalize_bound(double(std::sqrt(3.L * density)), seed)) return {};
+    (void)seed;
 
     const auto screen_live_quote = [&](RateNomination plan) {
       if (!live_quote_screen_limit || !(plan.half>0.f)) return plan;
@@ -790,28 +814,21 @@ struct RateEncodeOptions {
       return plan;
     };
 
-    static constexpr bool shifted_grid_nomination = true;
-    if (shifted_grid_nomination) {
-      const long double q_lower = window_budget.norm_lo;
-      const long double nominal_cap = target * energy * q_lower;
-      const long double error_cap = std::min(nominal_cap, unified_window_budget);
-      // Ideal continuous dither. For half-step h, sum(e_i^2) has mean
-      // K*h^2/3 and variance 4*K*h^4/45. The nomination includes the
-      // one-sided 5% second-moment allowance. The packet still has to pass
-      // both actual quality checks, including the FP32 reconstruction.
-      const long double second_moment = support/3.L + std::sqrt(19.L*4.L*support/45.L);
-      float half = 0.f, safe = 0.f;
-      normalize_bound(double(std::sqrt(nominal_cap/support)), safe);
-      if (!(error_cap > 0.L) ||
-          !normalize_bound(double(std::sqrt(error_cap/second_moment)), half)) return {};
-      ++budget_counters.shifted_moments;
-      // A structure challenger can still be screened at the nominated
-      // pitch, using the ordinary rate estimate as a heuristic only.
-      return screen_live_quote({half, safe});
-    }
-    float safe = 0.f;
-    normalize_bound(double(std::sqrt(density * window_budget.norm_lo)), safe);
-    return screen_live_quote({seed, safe});
+    const long double q_lower = window_budget.norm_lo;
+    const long double nominal_cap = target * energy * q_lower;
+    const long double error_cap = std::min(nominal_cap, unified_window_budget);
+    // Ideal continuous dither. For half-step h, sum(e_i^2) has mean
+    // K*h^2/3 and variance 4*K*h^4/45. The nomination includes the
+    // one-sided 5% second-moment allowance. The packet still has to pass
+    // both actual quality checks, including the FP32 reconstruction.
+    const long double second_moment = support/3.L + std::sqrt(19.L*4.L*support/45.L);
+    float half = 0.f, safe = 0.f;
+    normalize_bound(double(std::sqrt(nominal_cap/support)), safe);
+    if (!(error_cap > 0.L) ||
+        !normalize_bound(double(std::sqrt(error_cap/second_moment)), half)) return {};
+    // A structure challenger can still be screened at the nominated
+    // pitch, using the ordinary rate estimate as a heuristic only.
+    return screen_live_quote({half, safe});
   }
 
   bool certify_budget_window() {
@@ -856,28 +873,15 @@ struct RateEncodeOptions {
   }
 
 
-  struct BudgetCounters {
-    std::size_t windows = 0, nearest = 0, safe = 0, exact = 0, tries = 0;
-    std::size_t rejected = 0, consumed = 0;
-    double nomination_ms = 0.;
-    std::size_t early_handoffs = 0, redundant_handoffs = 0;
-    std::size_t shifted_moments = 0;
-  } budget_counters;
-
   struct BudgetHandoff {
     void (*callback)(void*);
     void* user;
-    BudgetCounters& counters;
 
     static void after_first_submit(void* opaque) {
       auto& handoff = *static_cast<BudgetHandoff*>(opaque);
       const auto callback = handoff.callback;
-      if (!callback) {
-        ++handoff.counters.redundant_handoffs;
-        return;
-      }
+      if (!callback) return;
       handoff.callback = nullptr;
-      ++handoff.counters.early_handoffs;
       callback(handoff.user);
     }
   };
@@ -889,26 +893,9 @@ struct RateEncodeOptions {
     const long double energy = scan.value[0];
     const long double support = scan.value[1];
     if (!(energy > 0. && support > 0.)) return {};
-    const auto mass_mode = rate_mass_mode();
-    long double mass = energy;
-    if (mass_mode != RateMassMode::kEnergy && window_budget.stage_amplitudes &&
-        window_budget.stage_energy > 0.) {
-      const long double count = mass_mode == RateMassMode::kActive ? support : 2.L * n;
-      mass = window_budget.stage_energy * count / (2.L * window_budget.stage_amplitudes);
-    }
-    const auto charge_direction = window_budget.affine_slope > 0.L
-        ? window_budget.affine_direction : window_budget.direction;
-    unified_window_budget =
-        compression::unified_window::allowance(charge_direction, energy, window_budget.credit);
-    const double target = std::min(std::nextafter(1., 0.),
-        double(window_budget.direction * mass / energy));
-    const auto density = target * energy / support;
-    const auto slope = window_budget.affine_slope > 0.L
-        ? window_budget.affine_slope : window_budget.direction;
-    const auto ceiling = (unified_window_budget + slope *
-        (window_budget.norm_lo - 1.) * energy) / support;
-    normalize_bound(double(std::sqrt(std::max(0.L,
-        std::min(density * window_budget.norm_lo, ceiling)))), credit_safe_half);
+    const auto terms = nomination_terms(energy, support, 2.L * n);
+    const double target = terms.target;
+    normalize_bound(terms.credit_safe_request, credit_safe_half);
     const long double nominal_cap = target * energy * window_budget.norm_lo;
     const long double error_cap = std::min(nominal_cap, unified_window_budget);
     const long double second_moment = support / 3.L + std::sqrt(19.L * 4.L * support / 45.L);
@@ -931,7 +918,6 @@ struct RateEncodeOptions {
     if (current_prepared || next_prepared != prepared_count)
       throw std::logic_error("compqsim: unfinished budget-only window");
     window_budget = budget;
-    ++budget_counters.windows;
     check_budget_output = false;
     budget_actual = {};
     prepared_count = 1;
@@ -955,7 +941,6 @@ struct RateEncodeOptions {
       prepared[0].quality = {};
       float eb = 0.f;
       if (!normalize_bound(double(half), eb)) return false;
-      ++budget_counters.tries;
       const std::uint64_t raw_bytes = std::uint64_t(n) * 8;
       const std::size_t header = compression::native_directory_bytes(
           static_cast<std::uint32_t>(n));
@@ -1109,34 +1094,30 @@ struct RateEncodeOptions {
       throw std::logic_error("compqsim: unfinished budget-only window");
     // Keep the same offer through nomination, retries and final writeback.
     window_budget = budget;
-    ++budget_counters.windows;
     check_budget_output = false;
     budget_actual = {};
     // The callback runs synchronously at submit, restores this bank and
     // launches only independent gates in the other bank. It does not consume
     // the current packet, which may still be rejected by the certificate.
-    BudgetHandoff handoff{after_submit, user, budget_counters};
+    BudgetHandoff handoff{after_submit, user};
     const auto early_submit = after_submit ? &BudgetHandoff::after_first_submit : nullptr;
     void* submit_user = early_submit ? static_cast<void*>(&handoff) : user;
     const auto exact = [&] {
-      ++budget_counters.exact;
       next_prepared = prepared_count;
       // The existing prepared path preserves canonical Zero and Raw at a
       // disabled grid. It does not submit compression with a zero step.
       return prepare_batch_impl(inputs, 0., early_submit ? early_submit : after_submit,
                                 submit_user);
     };
-    if (!batch_width || multichunk || inputs.size() > batch_width ||
+    if (!batch_width || inputs.size() > batch_width ||
         !(window_budget.direction > 0. && window_budget.direction < 1. &&
           window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
           window_budget.norm_hi >= 1. && std::isfinite(window_budget.norm_hi)))
       return exact();
     credit_safe_half=0.f;
-    const auto started = Clock::now();
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
       return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_scratch);
     });
-    budget_counters.nomination_ms += elapsed_ms(started);
     if (plan.screened) {
       live_quote_screen_skipped=true;
       return 0;
@@ -1148,31 +1129,28 @@ struct RateEncodeOptions {
     for (std::size_t i = 0; i < inputs.size(); ++i) density_scans[i] = prepared[i].scan;
     std::size_t planes = 0;
     float last_half=0.f;
-    const auto attempt = [&](float half, std::size_t& counter) -> bool {
+    const auto attempt = [&](float half) -> bool {
       last_half=half;
-      ++budget_counters.tries;
       planes = prepare_batch_impl(inputs, half, early_submit, submit_user,
                                   density_scans.data());
       const bool valid = certify_budget_window();
       if (!valid) {
-        ++budget_counters.rejected;
         next_prepared = prepared_count;
         return false;
       }
-      ++counter;
       check_budget_output = true;
       // after_submit already ran synchronously at first submit (early_submit).
       return true;
     };
     const auto certified_fallback = [&] {
       if (credit_safe_half > 0.f && credit_safe_half < last_half &&
-          attempt(credit_safe_half, budget_counters.safe)) return planes;
+          attempt(credit_safe_half)) return planes;
       return exact();
     };
-    if (attempt(plan.half, budget_counters.nearest))
+    if (attempt(plan.half))
       return planes;
     if (plan.safe > 0.f && plan.safe < plan.half) {
-      if (attempt(plan.safe, budget_counters.safe)) return planes;
+      if (attempt(plan.safe)) return planes;
     }
     return certified_fallback();
   }
@@ -1304,10 +1282,6 @@ PlanarCodec::PlanarCodec(std::size_t n, hipStream_t stream, WorkspaceLayout work
     : impl_(std::make_unique<Impl>(codec, n, stream, workspace_layout, batch_width)) {}
 PlanarCodec::~PlanarCodec() = default;
 
-void PlanarCodec::reset_budget_counters() noexcept {
-  impl_->budget_counters = {};
-}
-
 std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout workspace_layout,
                                                const std::string& codec, std::size_t batch_width) {
   validate_configuration(codec, n);
@@ -1436,7 +1410,6 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
       if (!all_zero && (!(actual.n > 0.L && actual.q > 0.L) ||
           !p.unified_allows(actual.n,actual.q,actual.error)))
         throw std::logic_error("compqsim: budget-only writeback disagrees with certified preview");
-      ++p.budget_counters.consumed;
       p.check_budget_output = false;
       if (final_moments) *final_moments = actual;
     }

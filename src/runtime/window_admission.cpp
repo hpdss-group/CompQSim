@@ -19,4 +19,9 @@ std::size_t longest_admissible_prefix(const std::vector<std::uint64_t>& cand,
   return prefix;
 }
 
+bool admission_participates(std::size_t window_host_budget_mb,
+                            std::size_t host_memory_budget_mb, bool contract_checks) {
+  return window_host_budget_mb != 0 || host_memory_budget_mb != 0 || contract_checks;
+}
+
 }  // namespace compqsim

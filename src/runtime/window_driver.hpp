@@ -50,7 +50,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                          const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr,
                          std::complex<double>* common_phase = nullptr,
                          StageCaptureFn stage_capture = nullptr,
-                         void* stage_capture_user = nullptr);
+                         void* stage_capture_user = nullptr,
+                         const compression::RuntimeSwitches* runtime_switches = nullptr);
 
 // Window admission result: the collectively admitted common window plus
 // whether the next window's input exchange may coexist with current compute.
@@ -71,6 +72,8 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
                          std::size_t stage_index, bool transactional,
                          std::uint64_t pending_payload = 0, std::uint64_t pending_meta = 0,
                          const char* trace_path = nullptr,
-                         const CrossCardAliasPlan* cross_card = nullptr);
+                         const CrossCardAliasPlan* cross_card = nullptr,
+                         const CompressedState* destination = nullptr,
+                         bool owners_published = true);
 
 }  // namespace compqsim

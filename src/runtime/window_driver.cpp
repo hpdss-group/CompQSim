@@ -150,6 +150,105 @@ compression::BlockQuality alias_block_quality(const StateAmplitude* input,
   return quality;
 }
 
+// 跨卡 Alias 候选测量(自窗口流水线抽离,行为逐字保持):owner 组来自
+// 较早窗口时,逐槽解析 owner(本地取 destination、远端取 window_owners),
+// 在单块三数组中旋转并测量质量,产出升序提案;不满足配对返回空。
+// 槽 0 先读取再复用仍成立:候选先收集(input 在解码 owner 前读入)。
+std::vector<compression::AliasProposal> measure_cross_card_candidates(
+    const std::vector<compression::CompressedBlock>& outputs,
+    const CompressedState& destination,
+    const std::vector<compression::CompressedBlock>& window_owners,
+    const CrossCardAliasPlan& cross_card, const BlockGroupIterator& it,
+    const CompressedState& state, ExecutionContext& context, int me,
+    std::uint64_t bpg, std::uint64_t group, std::uint64_t window_first_group) {
+  std::vector<compression::AliasProposal> proposals;
+  if (!owner_from_earlier_window(&cross_card, group, window_first_group)) return proposals;
+  if (outputs.size() != bpg)
+    throw_protocol("cross-card alias group output count mismatch");
+  const std::uint64_t amps = it.layout().block_amplitudes();
+  struct Candidate {
+    std::size_t slot;
+    BlockId owner_id;
+    const compression::CompressedBlock* owner;
+    std::uint64_t saved_bytes;
+  };
+  std::vector<Candidate> candidates;
+  for (std::uint64_t slot = 0; slot < bpg; ++slot) {
+    const auto& block = outputs[slot];
+    if (block.meta.codec == compression::kCodecOrbitAlias) continue;
+    const auto previous = compression::envelope_header_size(block.meta) +
+                          block.meta.payload_len;
+    constexpr auto alias_size = compression::kEnvelopePrefixSize +
+                                compression::kOrbitAliasParamsBytes;
+    if (previous <= alias_size) continue;
+    const BlockId owner_id = it.block_id(group, slot) ^ cross_card.block_xor;
+    const compression::CompressedBlock* owner = nullptr;
+    if (cross_card.distribution->holder(owner_id) == me) {
+      if (!destination.is_held(owner_id))
+        throw_protocol("alias owner packet is not yet published: " +
+                       std::to_string(owner_id));
+      owner = &destination.read_held(owner_id);
+    } else {
+      const auto found = std::find_if(
+          window_owners.begin(), window_owners.end(),
+          [&](const compression::CompressedBlock& packet) {
+            return packet.id == owner_id;
+          });
+      if (found == window_owners.end())
+        throw_protocol("cross-card alias owner packet missing for block " +
+                       std::to_string(owner_id));
+      owner = &*found;
+    }
+    if (owner->meta.codec == compression::kCodecOrbitAlias) continue;
+    if (owner->meta.amplitude_count != amps) continue;
+    candidates.push_back({static_cast<std::size_t>(slot), owner_id, owner,
+                          previous - alias_size});
+  }
+  if (!candidates.empty()) {
+    std::vector<StateAmplitude> input(amps), owner_amps(amps), reconstructed(amps);
+    context.synchronize();
+    auto& manager = memory::MemoryManager::instance();
+    for (const auto& candidate : candidates) {
+      context.read_workspace_range(
+          candidate.slot * amps, reinterpret_cast<std::byte*>(input.data()),
+          amps * sizeof(StateAmplitude));
+      const auto& owner = *candidate.owner;
+      if (owner.payload.tier == MemoryTier::kDevice && owner.meta.payload_len) {
+        context.upload_block_device(0, owner.meta, manager.device_read(owner.payload),
+                                    owner.meta.payload_len);
+      } else {
+        context.upload_block(0, owner.meta,
+                             reinterpret_cast<const std::byte*>(
+                                 memory::block_payload_read(owner)),
+                             owner.meta.payload_len);
+      }
+      context.decode_block(0, owner.meta);
+      context.read_workspace_range(
+          0, reinterpret_cast<std::byte*>(owner_amps.data()),
+          amps * sizeof(StateAmplitude));
+      for (std::uint64_t j = 0; j < amps; ++j) {
+        const std::uint64_t source = j ^ cross_card.local_xor;
+        reconstructed[j] = orbit_alias_table::rotate_alias_value(
+            owner_amps[source],
+            (candidate.owner_id << state.layout().block_qubits) | source,
+            cross_card.mask.parity, cross_card.mask.phase);
+      }
+      auto quality = alias_block_quality(input.data(), reconstructed.data(), amps);
+      if (quality.moments.nonfinite != 0) continue;
+      compression::AliasProposal proposal;
+      proposal.slot = static_cast<std::uint32_t>(candidate.slot);
+      proposal.quality = quality;
+      proposal.replacement = compression::OrbitAliasParams{
+          candidate.owner_id, cross_card.mask.parity,
+          static_cast<std::uint32_t>(cross_card.local_xor),
+          static_cast<std::uint8_t>(cross_card.mask.phase)};
+      proposal.saved_bytes = candidate.saved_bytes;
+      proposals.push_back(std::move(proposal));
+    }
+  }
+  return proposals;
+}
+
 // Stage-start global alias table: every Native R>1 stage gathers all
 // (alias, owner, transform) records. The collective also runs for an empty
 // table so all ranks follow the same protocol.
@@ -485,6 +584,10 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
     // 静止点单组仍不可容纳 → 协调拒绝(安全点:当前交换已完成、计算
     // 未开始、无在途请求)。所有 rank 按共同窗口序调用集体(打包 MIN
     // 保证分支一致)。
+    // 预取状态机(双动作契约):adopt_inflight 接管在途交换并沿原完成点
+    // 收尾(poll 未就绪也合法);take_ready 只在输入已物化时取走已备输入
+    // 与组(全零组无 ready_group 亦合法)。其余路径(提交/轮询/预备)仍由
+    // 驱动按原时序调用,不新增 poll 循环或同步。
     struct Prefetch {
       bool active = false;                 // 下一窗口已准入且交换已提交
       WindowSchedule window;               // 下一窗口(已缩)
@@ -492,6 +595,25 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       communication::ExchangeOperation op; // 在途交换(可能为空对象)
       std::optional<WindowInputs> ready_inputs;
       std::optional<GroupOperation> ready_group;
+
+      bool adopt_inflight(WindowSchedule& out_window, WindowFlow& out_flow,
+                          communication::ExchangeOperation& out_op) {
+        if (!active) return false;
+        out_window = window;
+        out_flow = std::move(flow);
+        out_op = std::move(op);
+        active = false;
+        return true;
+      }
+      bool take_ready(WindowInputs& out_inputs,
+                      std::optional<GroupOperation>& out_prepared) {
+        if (!ready_inputs) return false;
+        out_inputs = std::move(*ready_inputs);
+        if (ready_group) out_prepared.emplace(std::move(*ready_group));
+        ready_group.reset();
+        ready_inputs.reset();
+        return true;
+      }
     } prefetch;
     const bool overlap_groups = R == 1 && controlled && !proposal_exact &&
         context.stage_pipeline_enabled();
@@ -501,7 +623,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       const AdmitResult res =
           admit_window(it, group, scheduler, current, state, options, bpg,
                        capacity_bound, window_budget, me, 0, si, controlled, 0, 0,
-                       trace_path, cross_card);
+                       trace_path, cross_card, &destination, true);
       if (res.window.group_count() == 0) {
         throw UniformConfigError(
             "window admission: a single group is inadmissible (transient/persistent "
@@ -544,11 +666,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       WindowSchedule window;
       WindowFlow flow;
       communication::ExchangeOperation input_op;
-      if (prefetch.active) {
-        window = prefetch.window;  // 上一轮已准入并提交的下一窗口
-        flow = std::move(prefetch.flow);
-        input_op = std::move(prefetch.op);
-        prefetch.active = false;
+      if (prefetch.adopt_inflight(window, flow, input_op)) {
+        // 上一轮已准入并提交的下一窗口:沿原完成点收尾。
       } else {
         window = admit_or_throw(cursor);
         flow = plan_input_flow(it, window, current, state, bpg, me);
@@ -556,11 +675,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       }
       WindowInputs inputs;
       std::optional<GroupOperation> prepared;
-      if (prefetch.ready_inputs) {
-        inputs = std::move(*prefetch.ready_inputs);
-        if (prefetch.ready_group) prepared.emplace(std::move(*prefetch.ready_group));
-        prefetch.ready_group.reset();
-        prefetch.ready_inputs.reset();
+      if (prefetch.take_ready(inputs, prepared)) {
+        // 已物化输入(ready_group 可空,如全零组)直接取走。
       } else {
         inputs = collect_inputs(input_op.complete(), window, flow);
       }
@@ -571,7 +687,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       if (cross_card && cross_card->active && R > 1 && window.first_group() > 0) {
         std::vector<std::pair<BlockId, int>> requests;
         for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
-          if ((g ^ cross_card->group_xor) >= window.first_group()) continue;
+          if (!owner_from_earlier_window(cross_card, g, window.first_group())) continue;
           const int requester = window.executor(g);
           for (std::uint64_t slot = 0; slot < bpg; ++slot)
             requests.emplace_back(it.block_id(g, slot) ^ cross_card->block_xor, requester);
@@ -585,8 +701,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         const auto next_group = group_at(next_cursor);
         std::uint64_t coexistence = 0, pending_payload = 0, pending_meta = 0;
         if (window_budget != 0 || kContractChecks) {
-          const auto footprints = transient_footprints(
-              it, window, current, state, bpg, capacity_bound, me, cross_card);
+          const auto footprints = transient_footprints(it, window, current, state, &destination,
+                                                       bpg, capacity_bound, me, cross_card,
+                                                       false);
           coexistence = std::accumulate(footprints.begin(), footprints.end(),
                                        std::uint64_t{0});
         }
@@ -600,7 +717,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         const AdmitResult next_res =
             admit_window(it, next_group, scheduler, current, state, options, bpg,
                          capacity_bound, window_budget, me, coexistence, si, controlled,
-                         pending_payload, pending_meta, trace_path, cross_card);
+                         pending_payload, pending_meta, trace_path, cross_card, &destination,
+                         false);
         // A window whose alias candidate needs a current-stage owner must not
         // overlap its input prefetch with that owner's publication. Owner
         // packets are exchanged at window entry after the owner window has
@@ -610,7 +728,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
             next_res.window.first_group() > 0) {
           for (std::uint64_t g = next_res.window.first_group();
                g < next_res.window.end_group(); ++g) {
-            if ((g ^ cross_card->group_xor) < next_res.window.first_group()) {
+            if (owner_from_earlier_window(cross_card, g, next_res.window.first_group())) {
               next_needs_owner = true;
               break;
             }
@@ -673,93 +791,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         // Candidates run in ascending slot order, so a slot-0 candidate is
         // measured before slot 0 is reused as the owner scratch slot.
         const auto group = *local_group;
-        std::vector<compression::AliasProposal> proposals;
-        const auto owner_group = group ^ cross_card->group_xor;
-        if (owner_group < window.first_group()) {
-          if (outputs.size() != bpg)
-            throw_protocol("cross-card alias group output count mismatch");
-          const std::uint64_t amps = it.layout().block_amplitudes();
-          struct Candidate {
-            std::size_t slot;
-            BlockId owner_id;
-            const compression::CompressedBlock* owner;
-            std::uint64_t saved_bytes;
-          };
-          std::vector<Candidate> candidates;
-          for (std::uint64_t slot = 0; slot < bpg; ++slot) {
-            const auto& block = outputs[slot];
-            if (block.meta.codec == compression::kCodecOrbitAlias) continue;
-            const auto previous = compression::envelope_header_size(block.meta) +
-                                  block.meta.payload_len;
-            constexpr auto alias_size = compression::kEnvelopePrefixSize +
-                                        compression::kOrbitAliasParamsBytes;
-            if (previous <= alias_size) continue;
-            const BlockId owner_id = it.block_id(group, slot) ^ cross_card->block_xor;
-            const compression::CompressedBlock* owner = nullptr;
-            if (cross_card->distribution->holder(owner_id) == me) {
-              if (!destination.is_held(owner_id))
-                throw_protocol("alias owner packet is not yet published: " +
-                               std::to_string(owner_id));
-              owner = &destination.read_held(owner_id);
-            } else {
-              const auto found = std::find_if(
-                  window_owners.begin(), window_owners.end(),
-                  [&](const compression::CompressedBlock& packet) {
-                    return packet.id == owner_id;
-                  });
-              if (found == window_owners.end())
-                throw_protocol("cross-card alias owner packet missing for block " +
-                               std::to_string(owner_id));
-              owner = &*found;
-            }
-            if (owner->meta.codec == compression::kCodecOrbitAlias) continue;
-            if (owner->meta.amplitude_count != amps) continue;
-            candidates.push_back({static_cast<std::size_t>(slot), owner_id, owner,
-                                  previous - alias_size});
-          }
-          if (!candidates.empty()) {
-            std::vector<StateAmplitude> input(amps), owner_amps(amps), reconstructed(amps);
-            context.synchronize();
-            auto& manager = memory::MemoryManager::instance();
-            for (const auto& candidate : candidates) {
-              context.read_workspace_range(
-                  candidate.slot * amps, reinterpret_cast<std::byte*>(input.data()),
-                  amps * sizeof(StateAmplitude));
-              const auto& owner = *candidate.owner;
-              if (owner.payload.tier == MemoryTier::kDevice && owner.meta.payload_len) {
-                context.upload_block_device(0, owner.meta, manager.device_read(owner.payload),
-                                            owner.meta.payload_len);
-              } else {
-                context.upload_block(0, owner.meta,
-                                     reinterpret_cast<const std::byte*>(
-                                         memory::block_payload_read(owner)),
-                                     owner.meta.payload_len);
-              }
-              context.decode_block(0, owner.meta);
-              context.read_workspace_range(
-                  0, reinterpret_cast<std::byte*>(owner_amps.data()),
-                  amps * sizeof(StateAmplitude));
-              for (std::uint64_t j = 0; j < amps; ++j) {
-                const std::uint64_t source = j ^ cross_card->local_xor;
-                reconstructed[j] = orbit_alias_table::rotate_alias_value(
-                    owner_amps[source],
-                    (candidate.owner_id << state.layout().block_qubits) | source,
-                    cross_card->mask.parity, cross_card->mask.phase);
-              }
-              auto quality = alias_block_quality(input.data(), reconstructed.data(), amps);
-              if (quality.moments.nonfinite != 0) continue;
-              compression::AliasProposal proposal;
-              proposal.slot = static_cast<std::uint32_t>(candidate.slot);
-              proposal.quality = quality;
-              proposal.replacement = compression::OrbitAliasParams{
-                  candidate.owner_id, cross_card->mask.parity,
-                  static_cast<std::uint32_t>(cross_card->local_xor),
-                  static_cast<std::uint8_t>(cross_card->mask.phase)};
-              proposal.saved_bytes = candidate.saved_bytes;
-              proposals.push_back(std::move(proposal));
-            }
-          }
-        }
+        const auto proposals = measure_cross_card_candidates(
+            outputs, destination, window_owners, *cross_card, it, state, context, me, bpg,
+            group, window.first_group());
         const auto accepted =
             context.finalize_cross_card_alias_group(group, outputs, proposals);
         if (accepted > 0) {
@@ -815,14 +849,16 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
                          int me, std::uint64_t coexistence_bytes,
                          std::size_t stage_index, bool transactional,
                          std::uint64_t pending_payload, std::uint64_t pending_meta,
-                         const char* trace_path, const CrossCardAliasPlan* cross_card) {
+                         const char* trace_path, const CrossCardAliasPlan* cross_card,
+                         const CompressedState* destination, bool owners_published) {
   const std::uint64_t cand_size =
       scheduler.candidate_count(it.group_count() - cursor);
   const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
   const bool check_transient = window_budget != 0 || kContractChecks;
   const bool check_persistent =
       options.host_memory_budget_mb != 0 || kContractChecks;
-  if (!check_transient && !check_persistent) {
+  if (!admission_participates(options.window_host_budget_mb,
+                                options.host_memory_budget_mb, kContractChecks)) {
     // 正式构建 + 无预算:计划确定性保证候选一致;预取恒可(分支恒一)。
     // 零集体(诊断通信不进正式路径)。
     return AdmitResult{candidate, true};
@@ -830,14 +866,15 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   std::uint64_t w = cand_size;
   std::vector<std::uint64_t> footprints;
   if (check_transient) {
-    footprints = transient_footprints(
-        it, candidate, source, state, bpg, capacity_bound, me, cross_card);
+    footprints = transient_footprints(it, candidate, source, state, destination, bpg,
+                                      capacity_bound, me, cross_card, owners_published);
     w = longest_admissible_prefix(footprints, window_budget);
   }
   if (check_persistent) {
-    const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state, bpg,
-                                               capacity_bound, me, transactional,
-                                               pending_payload, pending_meta);
+    const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state,
+                                               destination, bpg, capacity_bound, me,
+                                               transactional, pending_payload, pending_meta,
+                                               cross_card, owners_published);
     while (w > 0 && !persistent_admissible(costs[w - 1], options)) --w;
   }
   // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
@@ -862,13 +899,19 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       const WindowScheduler& scheduler,
                                       const std::vector<pauli_orbit::Mask>* orbit_masks,
                                       std::complex<double>* common_phase, StageCaptureFn stage_capture,
-                                       void* stage_capture_user) {
+                                       void* stage_capture_user,
+                                       const compression::RuntimeSwitches* runtime_switches) {
   validate_plan_for_execute(plan, state.layout(), options);
   // 运行时开关每 simulate 解析一次:trace 路径在整个执行期间固定,各事件
-  // 不再逐次 getenv(进程外修改 env 不影响在途 simulate)。
-  const char* trace_path = std::getenv("COMPQSIM_RUNTIME_TRACE");
-  if (trace_path != nullptr && *trace_path == '\0') trace_path = nullptr;
-  const bool norm_audit = compression::norm_audit_enabled();
+  // 不再逐次 getenv(进程外修改 env 不影响在途 simulate)。直调测试路径
+  // 在入口快照一次,生产路径由 simulate 传入启动时快照。
+  compression::RuntimeSwitches local_switches;
+  const compression::RuntimeSwitches& switches =
+      runtime_switches != nullptr ? *runtime_switches
+                                  : (local_switches = compression::snapshot_runtime_switches(),
+                                     local_switches);
+  const char* trace_path = switches.trace_path ? switches.trace_path->c_str() : nullptr;
+  const bool norm_audit = switches.norm_audit;
   // Native capability matrix is validated once at simulate startup
   // (distributed_simulator); execute_distributed is only reached through it.
 
@@ -966,11 +1009,18 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     auto next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
     cross_card.distribution = &next_distribution;
     std::vector<std::pair<BlockId, BlockId>> alias_table_refs;
+    std::vector<std::pair<BlockId, int>> stage_owner_requests;
+    std::string stage_owner_error;
+    std::uint64_t stage_owner_increment = 0;
     if (mode != StageMode::kRaw && R > 1) {
       const auto alias_table = build_alias_table(state);
       // The executor of the alias block's group this stage is the rank that
-      // will reload it; fetch each remote owner only to that rank.
-      std::vector<std::pair<BlockId, int>> requests;
+      // will reload it; fetch each remote owner only to that rank. The fetch
+      // itself happens after the stage reservation below succeeds: the
+      // cross-card host increment (new receive leases + frames coexist with
+      // the still-held previous owners until replacement) is charged
+      // against the host room first and folded into the existing collective
+      // reservation instead of adding a new collective.
       for (const auto& entry : alias_table) {
         const int executor = next_distribution.holder(entry.alias);
         if (current.holder(entry.owner) == executor) {
@@ -979,13 +1029,38 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           alias_table_refs.emplace_back(entry.alias, entry.owner);
         } else {
           // Remote read: discharged by the targeted transfer below.
-          requests.emplace_back(entry.owner, executor);
+          stage_owner_requests.emplace_back(entry.owner, executor);
         }
       }
-      std::vector<compression::CompressedBlock> owners;
-      if (!requests.empty())
-        owners = fetch_owner_blocks(state, current, me, exchange, requests);
-      context.replace_remote_alias_owners(std::move(owners));
+      if (options.host_memory_budget_mb != 0 && !stage_owner_requests.empty()) {
+        const std::uint64_t envelope = communication::kMessageHeaderSize +
+                                       compression::kEnvelopePrefixSize +
+                                       compression::kOrbitAliasParamsBytes;
+        const std::uint64_t cap =
+            std::max(compression::max_encoded_bytes(options.codec, b), plan.layout.block_bytes());
+        std::uint64_t increment = 0;
+        std::set<std::pair<BlockId, int>> seen;
+        for (const auto& [owner, requester] : stage_owner_requests) {
+          if (!seen.insert({owner, requester}).second) continue;
+          const int holder = current.holder(owner);
+          if (requester == me && holder != me) {
+            increment += cross_card_transfer_charge(cap, envelope, true, false);
+          } else if (holder == me && requester != me && state.is_held(owner)) {
+            const auto& owner_block = state.read_held(owner);
+            increment += cross_card_transfer_charge(
+                owner_block.meta.payload_len, envelope, false,
+                owner_block.payload.tier == MemoryTier::kDevice);
+          }
+        }
+        stage_owner_increment = increment;
+        const std::uint64_t budget = options.host_memory_budget_mb << 20;
+        const std::uint64_t occupied =
+            memory::MemoryManager::instance().host_usage().occupied_bytes();
+        const std::uint64_t room = budget > occupied ? budget - occupied : 0;
+        if (increment > room)
+          stage_owner_error =
+              "cross-card alias owner fetch exceeds the host budget";
+      }
     }
     compression::NumericBound stage_bound;
     std::unique_ptr<CompressedState> candidate;
@@ -994,6 +1069,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                                     communication::allocate_run_id());
       std::string reservation_error;
       try {
+        if (!stage_owner_error.empty())
+          throw std::logic_error(stage_owner_error);
         const auto stage_bmax = stage_block_bound(plan.layout, stage.inner, R);
         std::uint64_t max_held = 0;
         for (int rank = 0; rank < R; ++rank)
@@ -1021,6 +1098,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           stage_config.amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
         }
         context.begin_compression_stage(stage_config);
+        if (!stage_owner_fetch_admissible(stage_owner_increment, options))
+          throw std::logic_error("cross-card alias owner fetch exceeds the host budget");
         if (!proposal.exact && !context.certified_stage_limits())
           throw std::logic_error("guarded stage was not initialized before window publication");
       } catch (const std::exception& error) {
@@ -1032,6 +1111,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       }
     }
     CompressedState& destination = mode != StageMode::kRaw ? *candidate : state;
+    if (mode != StageMode::kRaw && R > 1) {
+      std::vector<compression::CompressedBlock> owners;
+      if (!stage_owner_requests.empty())
+        owners = fetch_owner_blocks(state, current, me, exchange, stage_owner_requests);
+      context.replace_remote_alias_owners(std::move(owners));
+    }
     const auto native_before = stats.native_compress_calls;
     const auto native_planes_before = stats.native_planes;
     const auto comp_before = stats.codec_compress_ms;

@@ -24,12 +24,8 @@ constexpr unsigned kBlockThreads = 256;
 
 // Host dispatch telemetry: one count per launched fusion plan (see
 // GatePlanHits). Drained by the execution context at synchronize points.
-enum PlanHit : unsigned { kHitPhase, kHitPermutation, kHitCounted, kHitAxial,
-                          kHitPlain, kHitMapped, kHitDuo, kHitPermMix, kHitSingle,
-                          kHitCount };
-std::atomic<std::uint64_t> g_plan_hits[kHitCount];
-inline void hit_plan(PlanHit hit) {
-  g_plan_hits[hit].fetch_add(1, std::memory_order_relaxed);
+inline void hit_plan(PlanHit hit, GatePlanHitCounters* counters) {
+  if (counters) (*counters)[hit].fetch_add(1, std::memory_order_relaxed);
 }
 
 __device__ __forceinline__ float2 dadd(float2 a, float2 b) {
@@ -1758,13 +1754,14 @@ __global__ void mix_run_kernel(ComplexView amps, std::uint64_t dim, Program prog
 }
 
 template <bool Streaming, WorkspaceLayout Layout, typename Program>
-void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_t stream) {
-  if constexpr (std::is_same_v<Program, CountedMix>) hit_plan(kHitCounted);
-  else if constexpr (std::is_same_v<Program, AxialMix>) hit_plan(kHitAxial);
-  else if constexpr (std::is_same_v<Program, Duo>) hit_plan(kHitDuo);
-  else if constexpr (std::is_same_v<Program, PermMix>) hit_plan(kHitPermMix);
-  else if constexpr (std::is_same_v<Program, MappedMix>) hit_plan(kHitMapped);
-  else hit_plan(kHitPlain);
+void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_t stream,
+                 GatePlanHitCounters* plan_hits) {
+  if constexpr (std::is_same_v<Program, CountedMix>) hit_plan(kHitCounted, plan_hits);
+  else if constexpr (std::is_same_v<Program, AxialMix>) hit_plan(kHitAxial, plan_hits);
+  else if constexpr (std::is_same_v<Program, Duo>) hit_plan(kHitDuo, plan_hits);
+  else if constexpr (std::is_same_v<Program, PermMix>) hit_plan(kHitPermMix, plan_hits);
+  else if constexpr (std::is_same_v<Program, MappedMix>) hit_plan(kHitMapped, plan_hits);
+  else hit_plan(kHitPlain, plan_hits);
   const dim3 threads(kBlockThreads);
   if constexpr (std::is_same_v<Program, CountedMix>) {
     constexpr auto width = CountedMix::axes;
@@ -1836,10 +1833,10 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
 
 template <bool Streaming, WorkspaceLayout Layout>
 void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
-                      hipStream_t stream) {
+                      hipStream_t stream, GatePlanHitCounters* plan_hits) {
   constexpr unsigned low_mask = Layout == WorkspaceLayout::kAoS ? 7 : 15;
   const auto emit = [&](const auto& plan, std::size_t) {
-    launch_tile<Streaming, Layout>(amps, dim, plan, stream);
+    launch_tile<Streaming, Layout>(amps, dim, plan, stream, plan_hits);
   };
   std::size_t next_rotation = 0;
   for (std::size_t i = 0; i < count; ++i) {
@@ -1855,7 +1852,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         if (length) {
           const auto extra = select_mix(gates + i + length, count - i - length, &program, emit, low_mask, dim);
           if (!extra) {
-            hit_plan(kHitPhase);
+            hit_plan(kHitPhase, plan_hits);
             launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
           }
           i += length + extra - 1;
@@ -1867,7 +1864,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
           (pure > 2 || next_rotation == count || !mix_rotation(gates[next_rotation].type)) &&
           (next_rotation == count || !phase_rotation(gates[next_rotation].type))) {
         if (const auto n = launch_permutation<Streaming, Layout>(amps, dim, gates + i, pure, stream)) {
-          hit_plan(kHitPermutation);
+          hit_plan(kHitPermutation, plan_hits);
           i += n - 1;
           continue;
         }
@@ -1880,7 +1877,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         continue;
       }
     }
-    hit_plan(kHitSingle);
+    hit_plan(kHitSingle, plan_hits);
     switch (g.type) {
       case GateType::U3:
         launch_pair<Streaming, Layout>(amps, dim, g,
@@ -1958,20 +1955,6 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
 
 }  // namespace
 
-GatePlanHits take_gate_plan_hits() {
-  GatePlanHits hits;
-  hits.phase = g_plan_hits[kHitPhase].exchange(0, std::memory_order_relaxed);
-  hits.permutation = g_plan_hits[kHitPermutation].exchange(0, std::memory_order_relaxed);
-  hits.counted = g_plan_hits[kHitCounted].exchange(0, std::memory_order_relaxed);
-  hits.axial = g_plan_hits[kHitAxial].exchange(0, std::memory_order_relaxed);
-  hits.plain = g_plan_hits[kHitPlain].exchange(0, std::memory_order_relaxed);
-  hits.mapped = g_plan_hits[kHitMapped].exchange(0, std::memory_order_relaxed);
-  hits.duo = g_plan_hits[kHitDuo].exchange(0, std::memory_order_relaxed);
-  hits.perm_mix = g_plan_hits[kHitPermMix].exchange(0, std::memory_order_relaxed);
-  hits.single = g_plan_hits[kHitSingle].exchange(0, std::memory_order_relaxed);
-  return hits;
-}
-
 void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> factor,
                  hipStream_t stream, WorkspaceLayout layout) {
   const auto f = make_float2(static_cast<float>(factor.real()), static_cast<float>(factor.imag()));
@@ -1985,7 +1968,8 @@ void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> facto
 }
 
 void apply_gates(ComplexView amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
-                 hipStream_t stream, WorkspaceLayout layout) {
+                 hipStream_t stream, WorkspaceLayout layout,
+                 GatePlanHitCounters* plan_hits) {
   if (layout != WorkspaceLayout::kAoS && layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unknown gate workspace layout");
   check_apply_args(layout == WorkspaceLayout::kAoS ? static_cast<const void*>(amps.aos)
@@ -1996,17 +1980,18 @@ void apply_gates(ComplexView amps, std::size_t dim, const PreparedGate* gates, s
     throw std::invalid_argument("compqsim: SoA gates require distinct real and imaginary planes");
   // Select once per gate sequence. Smaller states benefit from cached access.
   if (layout == WorkspaceLayout::kSoA)
-    apply_gates_impl<false, WorkspaceLayout::kSoA>(amps, dim, gates, count, stream);
+    apply_gates_impl<false, WorkspaceLayout::kSoA>(amps, dim, gates, count, stream, plan_hits);
   else if (dim >= (std::uint64_t{1} << 24))
-    apply_gates_impl<true, WorkspaceLayout::kAoS>(amps, dim, gates, count, stream);
+    apply_gates_impl<true, WorkspaceLayout::kAoS>(amps, dim, gates, count, stream, plan_hits);
   else
-    apply_gates_impl<false, WorkspaceLayout::kAoS>(amps, dim, gates, count, stream);
+    apply_gates_impl<false, WorkspaceLayout::kAoS>(amps, dim, gates, count, stream, plan_hits);
   return;
 }
 
 void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
-                 hipStream_t stream) {
-  apply_gates({amps, nullptr, nullptr}, dim, gates, count, stream, WorkspaceLayout::kAoS);
+                 hipStream_t stream, GatePlanHitCounters* plan_hits) {
+  apply_gates({amps, nullptr, nullptr}, dim, gates, count, stream, WorkspaceLayout::kAoS,
+              plan_hits);
   return;
 }
 

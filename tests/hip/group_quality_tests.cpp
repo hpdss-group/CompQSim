@@ -332,3 +332,27 @@ TEST_CASE("ledger rejects template candidate and reuses the prepared generic pac
   CHECK(counters.stock_discarded == 0);
   CHECK(counters.structure_rejected == 1);
 }
+
+TEST_CASE("interleaved contexts keep gate-plan hits separate", "[hip][executor][stats]") {
+  // 两上下文交替派发后各自同步:命中计数按上下文归属,不再按 drain 时刻串账。
+  auto a = make_context_and_plan();
+  auto b = make_context_and_plan();
+  const auto circuit = compqsim::CircuitBuilder(5).h(0).build();
+  const auto gates = compqsim::prepare_gates(circuit.ops, 5);
+  REQUIRE(!gates.empty());
+  const auto total_hits = [](const compqsim::RunStats& stats) {
+    const auto& h = stats.gate_plan_hits;
+    return h.phase + h.permutation + h.counted + h.axial + h.plain + h.mapped + h.duo +
+           h.perm_mix + h.single;
+  };
+  std::uint32_t ws_qubits = 0;
+  for (std::uint64_t amps = a.context->workspace_amplitudes(); amps > 1; amps >>= 1)
+    ++ws_qubits;
+  a.context->apply_gates_ws(gates.data(), gates.size(), ws_qubits);
+  b.context->apply_gates_ws(gates.data(), gates.size(), ws_qubits);
+  a.context->apply_gates_ws(gates.data(), gates.size(), ws_qubits);
+  a.context->synchronize();
+  b.context->synchronize();
+  CHECK(total_hits(a.context->stats()) == 2 * gates.size());
+  CHECK(total_hits(b.context->stats()) == gates.size());
+}

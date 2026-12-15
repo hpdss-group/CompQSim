@@ -25,10 +25,8 @@ using compqsim::stage_fidelity::CertifiedStageLimits;
 
 compqsim::compression::AliasApplyResult apply_alias(
     std::vector<CompressedBlock>& outputs, BlockQuality* slice,
-    const std::vector<AliasProposal>& proposals, const CertifiedStageLimits& limits,
-    long double gain_cap, WindowBudgetLedger& ledger) {
-  return compqsim::compression::apply_alias_proposals(outputs, slice, proposals, limits,
-                                                      gain_cap, ledger);
+    const std::vector<AliasProposal>& proposals, WindowBudgetLedger& ledger) {
+  return compqsim::compression::apply_alias_proposals(outputs, slice, proposals, ledger);
 }
 
 CertifiedStageLimits test_limits() {
@@ -86,7 +84,7 @@ TEST_CASE("alias apply: whole-group accept installs and recertifies from incomin
   auto outputs = make_outputs(2);
   std::vector<BlockQuality> slice(2, exact_quality());
   WindowBudgetLedger ledger;
-  ledger.begin_stage(test_limits(), true, test_limits().bound);
+  ledger.begin_stage(test_limits(), true);
   ledger.begin_group(false);
   AliasProposal proposal;
   proposal.slot = 1;
@@ -94,7 +92,7 @@ TEST_CASE("alias apply: whole-group accept installs and recertifies from incomin
   proposal.replacement = OrbitAliasParams{0, 0, 0, 0};
   proposal.saved_bytes = 50;
   const auto result = apply_alias(
-      outputs, slice.data(), {proposal}, test_limits(), ledger.gain_cap(), ledger);
+      outputs, slice.data(), {proposal}, ledger);
   CHECK(result.accepted);
   CHECK(result.applied == 1);
   CHECK(result.saved_bytes == 50);
@@ -108,7 +106,7 @@ TEST_CASE("alias apply: zero replacement installs the zero codec", "[alias-selec
   auto outputs = make_outputs(2);
   std::vector<BlockQuality> slice(2, exact_quality());
   WindowBudgetLedger ledger;
-  ledger.begin_stage(test_limits(), true, test_limits().bound);
+  ledger.begin_stage(test_limits(), true);
   ledger.begin_group(false);
   AliasProposal proposal;
   proposal.slot = 0;
@@ -116,7 +114,7 @@ TEST_CASE("alias apply: zero replacement installs the zero codec", "[alias-selec
   proposal.replacement = compqsim::compression::ZeroParams{};
   proposal.saved_bytes = 90;
   const auto result = apply_alias(
-      outputs, slice.data(), {proposal}, test_limits(), ledger.gain_cap(), ledger);
+      outputs, slice.data(), {proposal}, ledger);
   REQUIRE(result.accepted);
   CHECK(outputs[0].meta.codec == compqsim::compression::kCodecZero);
   CHECK(outputs[0].meta.payload_len == 0);
@@ -126,7 +124,7 @@ TEST_CASE("alias apply: budget rejection keeps the ordinary encoding", "[alias-s
   auto outputs = make_outputs(2);
   std::vector<BlockQuality> slice(2, exact_quality());
   WindowBudgetLedger ledger;
-  ledger.begin_stage(test_limits(), true, test_limits().bound);
+  ledger.begin_stage(test_limits(), true);
   ledger.begin_group(false);
   BlockQuality bad = exact_quality();
   bad.moments.e = 10.0;  // 聚合 earned << 0,incoming=0 下必拒
@@ -135,7 +133,7 @@ TEST_CASE("alias apply: budget rejection keeps the ordinary encoding", "[alias-s
   proposal.quality = bad;
   proposal.replacement = OrbitAliasParams{0, 0, 0, 0};
   const auto result = apply_alias(
-      outputs, slice.data(), {proposal}, test_limits(), ledger.gain_cap(), ledger);
+      outputs, slice.data(), {proposal}, ledger);
   CHECK(result.missed);
   CHECK(!result.accepted);
   CHECK(outputs[1].meta.codec == "native");
@@ -146,7 +144,7 @@ TEST_CASE("alias apply: budget rejection keeps the ordinary encoding", "[alias-s
 
 TEST_CASE("alias apply: illegal proposals throw before any mutation", "[alias-selection]") {
   WindowBudgetLedger ledger;
-  ledger.begin_stage(test_limits(), true, test_limits().bound);
+  ledger.begin_stage(test_limits(), true);
   auto unchanged = [](const std::vector<CompressedBlock>& outputs,
                       const std::vector<BlockQuality>& slice, long double balance) {
     return outputs[0].meta.codec == "native" && outputs[0].meta.payload_len == 100 &&
@@ -167,8 +165,7 @@ TEST_CASE("alias apply: illegal proposals throw before any mutation", "[alias-se
     self.quality = exact_quality();
     self.replacement = OrbitAliasParams{1, 0, 0, 0};  // owner == 自身 id
     CHECK_THROWS_AS(apply_alias(outputs, slice.data(),
-                                                                 {good, self}, test_limits(),
-                                                                 ledger.gain_cap(), ledger),
+                                                                 {good, self}, ledger),
                     std::logic_error);
     CHECK(unchanged(outputs, slice, ledger.balance()));
     // 真实租约未被释放或改写(首项合法也必须原样可读)。
@@ -176,7 +173,8 @@ TEST_CASE("alias apply: illegal proposals throw before any mutation", "[alias-se
     CHECK(payload_intact(outputs[1]));
   }
   // 重复槽位与越界槽位在访问输出前拒绝。
-  ledger.begin_stage(test_limits(), true, test_limits().bound);  // 清除上一子块活动组
+  ledger.commit();
+  ledger.begin_stage(test_limits(), true);  // 提交上一子块后开启新阶段
   {
     auto outputs = make_outputs(2);
     std::vector<BlockQuality> slice(2, exact_quality());
@@ -187,14 +185,12 @@ TEST_CASE("alias apply: illegal proposals throw before any mutation", "[alias-se
     a.replacement = OrbitAliasParams{0, 0, 0, 0};
     AliasProposal dup = a;
     CHECK_THROWS_AS(apply_alias(outputs, slice.data(),
-                                                                 {a, dup}, test_limits(),
-                                                                 ledger.gain_cap(), ledger),
+                                                                 {a, dup}, ledger),
                     std::logic_error);
     AliasProposal oob = a;
     oob.slot = 5;
     CHECK_THROWS_AS(apply_alias(outputs, slice.data(), {oob},
-                                                                 test_limits(),
-                                                                 ledger.gain_cap(), ledger),
+                                                                 ledger),
                     std::logic_error);
     CHECK(unchanged(outputs, slice, ledger.balance()));
   }
@@ -203,7 +199,7 @@ TEST_CASE("alias apply: illegal proposals throw before any mutation", "[alias-se
 TEST_CASE("alias apply: reserve settle then recertify discards settled earnings",
           "[alias-selection]") {
   WindowBudgetLedger ledger;
-  ledger.begin_stage(test_limits(), true, test_limits().bound);
+  ledger.begin_stage(test_limits(), true);
   ledger.begin_group(true);
   REQUIRE(ledger.settle(moments_of(1.L, 1.L, 0.L)));
   const long double settled_balance = ledger.balance();
@@ -215,17 +211,18 @@ TEST_CASE("alias apply: reserve settle then recertify discards settled earnings"
   proposal.quality = exact_quality();
   proposal.replacement = OrbitAliasParams{0, 0, 0, 0};
   const auto result = apply_alias(
-      outputs, slice.data(), {proposal}, test_limits(), ledger.gain_cap(), ledger);
+      outputs, slice.data(), {proposal}, ledger);
   REQUIRE(result.accepted);
   const long double alias_balance = ledger.balance();
   // 从组初始余额(incoming=0)重认证:结果与未 settle 的同快照一致,
-  // 普通结算的 earned 不被双重计入。上一组未提交,先重置阶段再开新组。
-  ledger.begin_stage(test_limits(), true, test_limits().bound);
+  // 普通结算的 earned 不被双重计入。提交上一组后再重置阶段开新组。
+  ledger.commit();
+  ledger.begin_stage(test_limits(), true);
   ledger.begin_group(true);
   auto outputs2 = make_outputs(2);
   std::vector<BlockQuality> slice2(2, exact_quality());
   REQUIRE(apply_alias(outputs2, slice2.data(), {proposal},
-                                                       test_limits(), ledger.gain_cap(), ledger)
+                                                       ledger)
               .accepted);
   CHECK(alias_balance == ledger.balance());
   CHECK(alias_balance != settled_balance);
@@ -236,7 +233,7 @@ TEST_CASE("group budget carry-over distinguishes earned credit from none",
   const auto candidate = moments_of(1.L, 1.L, 0.25L);  // earned 约 -0.15
   // 运行 A:第一组 exact 结算赚约 0.2 并提交,同一候选在第二组被接受。
   WindowBudgetLedger ledger_a;
-  ledger_a.begin_stage(test_limits(), true, test_limits().bound);
+  ledger_a.begin_stage(test_limits(), true);
   ledger_a.begin_group(false);
   REQUIRE(ledger_a.settle(moments_of(2.L, 2.L, 0.L)));
   REQUIRE(ledger_a.balance() > 0.15L);
@@ -248,7 +245,7 @@ TEST_CASE("group budget carry-over distinguishes earned credit from none",
   CHECK(ledger_a.settle(candidate));
   // 运行 B:无第一组入账,同一候选逐字相同、零余额下被拒。
   WindowBudgetLedger ledger_b;
-  ledger_b.begin_stage(test_limits(), true, test_limits().bound);
+  ledger_b.begin_stage(test_limits(), true);
   ledger_b.begin_group(false);
   CHECK(ledger_b.incoming() == 0.L);
   CHECK_FALSE(ledger_b.accepts(candidate));
@@ -258,7 +255,7 @@ TEST_CASE("group budget carry-over distinguishes earned credit from none",
 
 TEST_CASE("alias apply and settle require an active group credit", "[alias-selection]") {
   WindowBudgetLedger ledger;
-  ledger.begin_stage(test_limits(), true, test_limits().bound);
+  ledger.begin_stage(test_limits(), true);
   auto outputs = make_outputs(2);
   std::vector<BlockQuality> slice(2, exact_quality());
   AliasProposal proposal;
@@ -270,8 +267,7 @@ TEST_CASE("alias apply and settle require an active group credit", "[alias-selec
   // 无活动组:结算/提交/安装全拒绝,状态不变(不存在可冒充的旧组引用)。
   CHECK_THROWS_AS(ledger.settle(moments_of(1.L, 1.L, 0.L)), std::logic_error);
   CHECK_THROWS_AS(ledger.commit(), std::logic_error);
-  CHECK_THROWS_AS(apply_alias(outputs, slice.data(), {proposal}, test_limits(),
-                              ledger.gain_cap(), ledger),
+  CHECK_THROWS_AS(apply_alias(outputs, slice.data(), {proposal}, ledger),
                   std::logic_error);
   CHECK(outputs[1].meta.codec == "native");
   CHECK(outputs[1].meta.payload_len == 100);
@@ -281,22 +277,20 @@ TEST_CASE("alias apply and settle require an active group credit", "[alias-selec
   // 开组后 settle 再安装成功;已提交组不可再安装。
   ledger.begin_group(false);
   REQUIRE(ledger.settle(moments_of(1.L, 1.L, 0.L)));
-  const auto result = apply_alias(outputs, slice.data(), {proposal}, test_limits(),
-                                  ledger.gain_cap(), ledger);
+  const auto result = apply_alias(outputs, slice.data(), {proposal}, ledger);
   REQUIRE(result.accepted);
   CHECK(outputs[1].meta.codec == compqsim::compression::kCodecOrbitAlias);
   ledger.commit();
   auto outputs2 = make_outputs(2);
   std::vector<BlockQuality> slice2(2, exact_quality());
-  CHECK_THROWS_AS(apply_alias(outputs2, slice2.data(), {proposal}, test_limits(),
-                              ledger.gain_cap(), ledger),
+  CHECK_THROWS_AS(apply_alias(outputs2, slice2.data(), {proposal}, ledger),
                   std::logic_error);
   CHECK(outputs2[1].meta.codec == "native");
 }
 
 TEST_CASE("group commit is single-use and bound to the active group", "[alias-selection]") {
   WindowBudgetLedger ledger;
-  ledger.begin_stage(test_limits(), true, test_limits().bound);
+  ledger.begin_stage(test_limits(), true);
   ledger.begin_group(false);
   // 活动组未提交时再开组拒绝。
   CHECK_THROWS_AS(ledger.begin_group(false), std::logic_error);
@@ -311,7 +305,78 @@ TEST_CASE("group commit is single-use and bound to the active group", "[alias-se
   ledger.begin_group(false);
   CHECK(ledger.incoming() == settled_balance);
   // 新阶段重置后旧提交状态不泄漏:无活动组时 commit 仍拒绝。
-  ledger.begin_stage(test_limits(), true, test_limits().bound);
+  ledger.commit();
+  ledger.begin_stage(test_limits(), true);
   CHECK_THROWS_AS(ledger.commit(), std::logic_error);
   CHECK(ledger.balance() == 0.L);
+}
+
+// 普通调用方不得触达裸余额安装:私有友元面在类型层不可调用。
+template <typename L, typename = void>
+struct HasAliasInstall : std::false_type {};
+template <typename L>
+struct HasAliasInstall<
+    L, std::void_t<decltype(std::declval<L&>().install_alias_balance(
+           std::declval<const compqsim::compression::unified_window::GuardedCreditUpdate&>()))>>
+    : std::true_type {};
+static_assert(!HasAliasInstall<WindowBudgetLedger>::value,
+              "bare alias balance install must stay private to the whole-group replacement");
+
+TEST_CASE("exact stage ledger is disabled and accepts zero coefficients",
+          "[alias-selection][ledger]") {
+  // kNativeExact 阶段的 offers 为 direction=slope=0:账本禁用时不得以
+  // slope>direction 拒绝,一切写操作抛错,终检不返回有效 limits
+  // (驱动以 exact 旁路终检)。有损模式下同系数必须被拒绝。
+  WindowBudgetLedger ledger;
+  CertifiedStageLimits exact_limits;
+  exact_limits.direction = 0.L;
+  exact_limits.slope = 0.L;
+  ledger.begin_stage(exact_limits, false);
+  CHECK_FALSE(ledger.enabled());
+  CHECK_FALSE(ledger.certify_balance().has_value());
+  CHECK_FALSE(ledger.has_active());
+  CHECK_THROWS_AS(ledger.begin_group(false), std::logic_error);
+  CHECK_THROWS_AS(ledger.settle(moments_of(1.L, 1.L, 0.L)), std::logic_error);
+  CHECK_THROWS_AS(ledger.commit(), std::logic_error);
+  WindowBudgetLedger lossy;
+  CHECK_THROWS_AS(lossy.begin_stage(exact_limits, true), std::logic_error);
+}
+
+TEST_CASE("ledger final certification distinguishes active and committed groups",
+          "[alias-selection][ledger]") {
+  WindowBudgetLedger ledger;
+  ledger.begin_stage(test_limits(), true);
+  // 空分片阶段(从未开组)终检有效;全零组提交后仍有效。
+  CHECK(ledger.certify_balance().has_value());
+  ledger.begin_group(false);
+  // 活动组未提交不可终检;组内再 begin_stage 拒绝且状态不变。
+  CHECK_FALSE(ledger.certify_balance().has_value());
+  const long double before = ledger.balance();
+  CHECK_THROWS_AS(ledger.begin_stage(test_limits(), true), std::logic_error);
+  REQUIRE(ledger.has_active());
+  CHECK(ledger.balance() == before);
+  ledger.commit();
+  CHECK(ledger.certify_balance().has_value());
+}
+
+TEST_CASE("alias replacement is single-install per group", "[alias-selection][ledger]") {
+  WindowBudgetLedger ledger;
+  ledger.begin_stage(test_limits(), true);
+  ledger.begin_group(false);
+  auto outputs = make_outputs(2);
+  std::vector<BlockQuality> slice(2, exact_quality());
+  AliasProposal proposal;
+  proposal.slot = 1;
+  proposal.quality = exact_quality();
+  proposal.replacement = OrbitAliasParams{0, 0, 0, 0};
+  proposal.saved_bytes = 50;
+  REQUIRE(apply_alias(outputs, slice.data(), {proposal}, ledger).accepted);
+  const long double balance_after = ledger.balance();
+  // 同组二次安装与安装后结算均拒绝,已安装状态零修改。
+  CHECK_THROWS_AS(apply_alias(outputs, slice.data(), {proposal}, ledger),
+                  std::logic_error);
+  CHECK_THROWS_AS(ledger.settle(moments_of(1.L, 1.L, 0.L)), std::logic_error);
+  CHECK(ledger.balance() == balance_after);
+  CHECK(outputs[1].meta.codec == compqsim::compression::kCodecOrbitAlias);
+  CHECK(payload_intact(outputs[0]));
 }

@@ -77,9 +77,26 @@ struct CompressionCounters {
   std::uint64_t stock_discarded = 0;
 };
 
-class ExecutionContext {
+// 查询侧窄接口:结果层只依赖单块上传/解码/读回/同步与 Alias 旋转,
+// 不依赖编码、门执行或组质量等执行面。ExecutionContext 实现之;
+// 结果(HttpResult)持有本接口的自有指针(延迟创建,寿命越过 simulate)。
+struct QueryContext {
+  virtual ~QueryContext() = default;
+  virtual void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
+                            const std::byte* payload, std::uint64_t len) = 0;
+  virtual void upload_block_device(std::uint64_t rank, const compression::BlockMeta& meta,
+                                   const void* device_payload, std::uint64_t len) = 0;
+  virtual void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) = 0;
+  virtual void apply_orbit_alias(std::uint64_t, const compression::OrbitAliasParams&) {
+    throw std::logic_error("compqsim: orbit aliases require the HIP backend");
+  }
+  virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
+  virtual void synchronize() = 0;
+};
+
+class ExecutionContext : public QueryContext {
  public:
-  virtual ~ExecutionContext() = default;
+  ~ExecutionContext() override = default;
 
   // 工作集振幅数 = 2^max(b + |inner|)(至少容纳一个块,供初始化/查询)。
   virtual std::uint64_t workspace_amplitudes() const = 0;
@@ -93,15 +110,7 @@ class ExecutionContext {
   virtual void end_overlap_gates() {}
   virtual void wait_overlap_gates() {}
 
-  // 上传一个块的编码载荷到工作集槽位 rank(Raw:上传时完成工作态布局适配)。
-  virtual void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
-                            const std::byte* payload, std::uint64_t len) = 0;
-  // 设备驻留载荷的上传(D2D;同 upload_block 语义,来源为 MemoryManager
-  // Device 槽的设备指针)。②起可用。
-  virtual void upload_block_device(std::uint64_t rank, const compression::BlockMeta& meta,
-                                   const void* device_payload, std::uint64_t len) = 0;
-  // 设备解码:槽位 rank 的载荷 → 工作集(Raw:no-op)。
-  virtual void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) = 0;
+  // upload_block/upload_block_device/decode_block 见 QueryContext。
   // Reloads an independent prefix into its original workspace slots.
   virtual std::size_t reload_group_native_bucketed(std::uint64_t,
       const compression::CompressedBlock* const*, std::size_t) { return 0; }
@@ -141,8 +150,7 @@ class ExecutionContext {
   // 推进全部未完成的异步 persist(事件查询;完成即最终拷贝并释放
   // staging 槽)。返回 false = 全部落定;true = 仍有在途。
   virtual bool poll_persists() = 0;
-  // 从工作集起始处读取字节(查询侧单块解码用)。
-  virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
+  // read_workspace 见 QueryContext。
   // Read a bounded amplitude range for cross-card alias quality measurement.
   virtual void read_workspace_range(std::uint64_t first_amplitude, std::byte* out,
                                     std::uint64_t bytes) {
@@ -150,8 +158,7 @@ class ExecutionContext {
       throw std::logic_error("compqsim: range workspace read is unavailable");
     read_workspace(out, bytes);
   }
-  // 等待生产流及其依赖完成(载荷完成边界);后继组独立门流可继续执行。
-  virtual void synchronize() = 0;
+  // synchronize 见 QueryContext。
 
   // Reserve stage quality records and install the window offer together.
   virtual void begin_compression_stage(const CompressionStageConfig& stage) = 0;
@@ -186,9 +193,7 @@ class ExecutionContext {
       const std::vector<compression::AliasProposal>&) {
     return 0;
   }
-  virtual void apply_orbit_alias(std::uint64_t, const compression::OrbitAliasParams&) {
-    throw std::logic_error("compqsim: orbit aliases require the HIP backend");
-  }
+  // apply_orbit_alias 见 QueryContext。
   virtual std::size_t orbit_alias_batch_width() const { return 1; }
   virtual void apply_orbit_alias_batch(std::uint64_t first, const compression::OrbitAliasParams* aliases,
                                        std::size_t count) {
@@ -215,11 +220,12 @@ class ExecutionContext {
 // (来源 = min(device_memory_budget_mb, 当前空闲 − 保留余量),超限列明细)。
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
-    const std::vector<compression::TemplateHintRecipe>& template_hints = {});
+    const std::vector<compression::TemplateHintRecipe>& template_hints = {},
+    const compression::RuntimeSwitches* runtime_switches = nullptr);
 
 // 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
 // Runtime 的资源)。链接期选择语义同上。
-std::unique_ptr<ExecutionContext> create_query_context(const Options& options,
+std::unique_ptr<QueryContext> create_query_context(const Options& options,
                                                         const StateLayout& layout);
 
 // Deterministic context-memory estimate for explicit budgets. Used by startup
@@ -241,7 +247,8 @@ struct ContextMemorySnapshot {
 };
 ContextMemoryEstimate estimate_context_memory(const Options& options,
                                               const ExecutionPlan& plan,
-                                              const ContextMemorySnapshot& snapshot);
+                                              const ContextMemorySnapshot& snapshot,
+                                              bool norm_audit = false);
 
 // 可见设备数(HIP 构建来自 hipGetDeviceCount;stub 返回 0)。设备绑定
 // 在进入执行/查询上下文前经 resolve_device_id 一次性解析。

@@ -117,7 +117,7 @@ void verify_query_consistent(const char* tag, std::uint64_t run_id,
 // Runtime 的缓冲或流)。
 std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& block,
                                     const StateLayout& layout, const Options& options,
-                                    std::unique_ptr<ExecutionContext>& query_context,
+                                    std::unique_ptr<QueryContext>& query_context,
                                     const compression::OrbitAliasParams* alias = nullptr) {
   compression::validate_block_meta(block.meta);
   if (block.meta.codec == compression::kCodecZero) {
@@ -159,7 +159,7 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
 // unit-gain path preserves the original decoded bit patterns without arithmetic.
 std::vector<StateAmplitude> decode_state_block(
     const compression::CompressedBlock& block, const CompressedState& state,
-    const Options& options, std::unique_ptr<ExecutionContext>& query_context) {
+    const Options& options, std::unique_ptr<QueryContext>& query_context) {
   const auto* alias = std::get_if<compression::OrbitAliasParams>(&block.meta.params);
   const auto& decoded = alias ? orbit_alias_owner(block,state) : block;
   auto amps = decode_block(decoded, state.layout(), options, query_context, alias);
@@ -185,7 +185,7 @@ struct SimulationResult::Impl {
   RunStats stats;
   Options options;  // 查询上下文延迟创建所需(device_id 已解析)
   std::uint64_t run_id = 0;
-  std::unique_ptr<ExecutionContext> query_context;
+  std::unique_ptr<QueryContext> query_context;
   // 单块解码缓存:同块连续查询不重复解码/广播。缓存填充为集体操作,
   // 各 rank 顺序流式时调用序一致 —— 命中即全员命中(集体调用序保证)。
   BlockId cached_block = ~BlockId{0};

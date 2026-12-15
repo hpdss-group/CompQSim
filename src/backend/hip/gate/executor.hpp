@@ -10,6 +10,8 @@
 #pragma once
 
 #include <cstddef>
+#include <array>
+#include <atomic>
 #include <complex>
 
 #include <hip/hip_runtime.h>
@@ -20,20 +22,24 @@
 
 namespace compqsim::backend::hip {
 
+// Host dispatch telemetry: one count per launched fusion plan, owned by the
+// calling execution context (no process-global counters).
+enum PlanHit : unsigned { kHitPhase, kHitPermutation, kHitCounted, kHitAxial,
+                          kHitPlain, kHitMapped, kHitDuo, kHitPermMix, kHitSingle,
+                          kHitCount };
+using GatePlanHitCounters = std::array<std::atomic<std::uint64_t>, kHitCount>;
+
 void apply_gates(float2* amps, std::size_t dim, const PreparedGate* gates,
-                 std::size_t count, hipStream_t stream);
+                 std::size_t count, hipStream_t stream,
+                 GatePlanHitCounters* plan_hits = nullptr);
 
 // Selected once on Host. Both instantiations share the same FP32 gate formulas;
 // the SoA planes must cover dim elements and be disjoint.
 void apply_gates(ComplexView amps, std::size_t dim, const PreparedGate* gates,
-                 std::size_t count, hipStream_t stream, WorkspaceLayout layout);
+                 std::size_t count, hipStream_t stream, WorkspaceLayout layout,
+                 GatePlanHitCounters* plan_hits = nullptr);
 
 void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> factor,
                  hipStream_t stream, WorkspaceLayout layout);
-
-// Drains the host-side fusion-plan launch counters accumulated since the
-// previous call (process-wide; attribution during overlapping contexts is
-// by drain time, which is sufficient for plan-usage telemetry).
-GatePlanHits take_gate_plan_hits();
 
 }  // namespace compqsim::backend::hip

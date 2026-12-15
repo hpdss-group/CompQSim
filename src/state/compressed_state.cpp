@@ -1,4 +1,5 @@
 #include "state/compressed_state.hpp"
+#include "core/errors.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -9,13 +10,6 @@
 #include "memory/memory_manager.hpp"
 
 namespace compqsim {
-namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
-
-}  // namespace
 
 CompressedState::CompressedState(StateLayout layout, std::uint64_t storage_set)
     : CompressedState(std::move(layout), 0, 1, storage_set) {}
@@ -134,14 +128,12 @@ BlockId CompressedState::initial_block_id(std::uint64_t k) const {
   return placement_.owned_id(shard_rank_, k);
 }
 
-const std::byte* CompressedState::host_materialize(BlockId id) const {
+const std::byte* CompressedState::host_materialize(BlockId id) {
   const compression::CompressedBlock& block = read_held(id);
   if (!block.meta.payload_len && block.meta.codec == compression::kCodecZero) return nullptr;
   auto& manager = memory::MemoryManager::instance();
   if (block.payload.tier == MemoryTier::kDevice) {
-    manager.demote_block(set_, id);
-    return manager.host_read(manager.find_block(set_, id)->payload,
-                             block.meta.payload_len);
+    manager.demote_block(set_, id);  // Updates this record in place.
   }
   return manager.host_read(block.payload, block.meta.payload_len);
 }

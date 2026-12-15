@@ -12,8 +12,8 @@ namespace communication {
 
 class MpiBlockExchange final : public BlockExchange {
  public:
-  // cfg.message_bound / receive_budget 由驱动按消息上界双覆盖公式与窗口
-  // 预算填好(见 wire_format.hpp 的 message_upper_bound)。
+  // cfg.message_bound 由驱动按消息上界双覆盖公式填好(见
+  // wire_format.hpp 的 message_upper_bound);接收总量由窗口准入约束。
   explicit MpiBlockExchange(ExchangeConfig cfg);
   ~MpiBlockExchange() override;
 
@@ -21,8 +21,9 @@ class MpiBlockExchange final : public BlockExchange {
   int size() const override;
 
   // 开启一次交换(集体:打包 + Alltoall/Alltoallv 描述协商 + 本地校验),
-  // 返回移动所有权持有者;失败语义状态机见 exchange.hpp。MPI 请求仅
-  // 存在于操作对象 complete() 的保护区内部。
+  // 返回移动所有权持有者;失败语义状态机见 exchange.hpp。MPI 请求在
+  // begin() 描述协商后立即贴出(Irecv/Isend),由操作对象在 poll()/
+  // complete() 中推进;契约构建打包失败端只贴接收、零发送。
   ExchangeOperation begin(std::vector<OutboundBlocks> outbound) override;
 
  private:

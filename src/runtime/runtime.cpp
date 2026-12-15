@@ -1,7 +1,6 @@
 #include "runtime/runtime.hpp"
+#include "core/errors.hpp"
 
-#include <algorithm>
-#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -12,15 +11,10 @@
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
-#include "planner/plan_validation.hpp"
 #include "profile_clock.hpp"
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 struct HostScratchLease {
   std::string key;
@@ -42,8 +36,7 @@ void check_host_budget(const Options& options,
     return;
   }
   auto& manager = memory::MemoryManager::instance();
-  const std::uint64_t meta_overhead =
-      block_count * (sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*));
+  const std::uint64_t meta_overhead = block_count * memory::kBlockMetaOverheadBytes;
   const auto total_required = [&] {
     const memory::HostUsage host = manager.host_usage();
     return host.occupied_bytes() + pending_bytes + meta_overhead;
@@ -108,56 +101,6 @@ void initialize_state(CompressedState& state, const Options& options,
     throw_invalid("initialization: state incomplete");
   if constexpr (kProfiling) context.stats().init_wall_ms = ms_since(t0);
   context.stats().encode_round_error_bounds.push_back(0.0);
-}
-
-StagePreparation prepare_stage(const Stage& stage, std::uint32_t block_qubits) {
-  StagePreparation prep;
-  prep.ws_qubits = block_qubits + static_cast<std::uint32_t>(stage.inner.size());
-  std::vector<GateOp> local_ops;
-  prep.effect_index.resize(stage.ops.size());
-  for (std::size_t oi = 0; oi < stage.ops.size(); ++oi) {
-    const StageOp& op = stage.ops[oi];
-    prep.effect_index[oi].fill(-1);
-    for (int slot = 0; slot < 4; ++slot) {
-      if (op.effects[slot].kind == OpEffect::Kind::Gate) {
-        prep.effect_index[oi][slot] = static_cast<int>(local_ops.size());
-        local_ops.push_back(op.effects[slot].gate);
-      }
-    }
-  }
-  prep.prepared = prepare_gates(local_ops, prep.ws_qubits);
-  return prep;
-}
-
-void submit_gate_template(const Stage& stage, const StagePreparation& prep,
-                          const BlockGroupIterator& it, std::uint64_t group,
-                          ExecutionContext& context) {
-  std::vector<PreparedGate> batch;
-  for (std::size_t oi = 0; oi < stage.ops.size(); ++oi) {
-    const StageOp& op = stage.ops[oi];
-    int slot = 0;
-    if (op.select_bits[0] != kNoSelectBit) {
-      slot |= static_cast<int>(it.outer_value(group, op.select_bits[0]));
-    }
-    if (op.select_bits[1] != kNoSelectBit) {
-      slot |= static_cast<int>(it.outer_value(group, op.select_bits[1])) << 1;
-    }
-    const OpEffect& effect = op.effects[slot];
-    if (effect.kind == OpEffect::Kind::Gate) {
-      const int idx = prep.effect_index[oi][slot];
-      batch.push_back(prep.prepared[static_cast<std::size_t>(idx)]);
-    } else if (effect.kind == OpEffect::Kind::Scale) {
-      if (!batch.empty()) {
-        context.apply_gates_ws(batch.data(), batch.size(), prep.ws_qubits);
-        batch.clear();
-      }
-      context.scale_working_set(effect.scale);
-    }
-    // Skip:只跳过当前操作
-  }
-  if (!batch.empty()) {
-    context.apply_gates_ws(batch.data(), batch.size(), prep.ws_qubits);
-  }
 }
 
 }  // namespace compqsim

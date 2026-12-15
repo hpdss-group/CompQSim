@@ -5,7 +5,7 @@
 ## 调度与提交
 
 - **阶段提交。** 旧输入保留到验收结束，输出写入独立候选态。通过后统一提交，拒绝时丢弃候选并从原输入重试，必要时精确回退。
-- **双工作集。** 前组算门时可准备后组输入，前组编码时可启动后组的门计算。两组共用编解码资源，按原顺序写回。显存满足准入条件时可启用流水，`COMPQSIM_S3_PIPELINE=0` 使用单工作集。
+- **双工作集。** 前组算门时可准备后组输入，前组编码时可启动后组的门计算。两组共用编解码资源，按原顺序写回。显存满足准入条件时启用流水，否则自动退回单工作集（无环境开关）。
 - **MPI 缓冲。** Release 的多 rank 路径可在收齐后提前准备后组输入，发送缓冲留到原窗口的交换完成点回收。
 
 ## 合并取舍
@@ -14,4 +14,4 @@
 
 **把当前 `dev_ztx` 整体合回 `develop`，会用双工作集和阶段统一提交替换上游逐块提交的 S3。** 针对 `b9188d8` 的试合并无 Git 冲突，因为冲突已在 `dev_ztx` 中处理。1、2、4 rank 的定向流水测试在 `c626331` 通过，最终发布提交未重跑 GPU 测试。
 
-实现见[窗口调度](../../src/runtime/window_driver.cpp)、[组执行](../../src/runtime/group_operation.cpp)和 [HIP 工作集](../../src/backend/hip/execution_context.hip)。
+实现见[窗口调度](../../src/runtime/window_driver.cpp)、[组执行](../../src/runtime/group_operation.cpp)和 [HIP 工作集](../../src/backend/hip/session/execution_context.hip)。

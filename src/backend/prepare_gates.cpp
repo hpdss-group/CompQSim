@@ -13,12 +13,8 @@
 namespace compqsim {
 namespace {
 
-// -std=c++17 严格模式下 <cmath> 不保证提供 M_PI，自带常量（与测试侧参考一致）。
-constexpr double kPi = 3.14159265358979323846;
-
 // 公共振幅与独立参考保留 FP64；设备态为 FP32，两者交接必须显式转换。
 static_assert(sizeof(Amplitude) == 16, "Amplitude must be 16 bytes (re + im doubles)");
-static_assert(sizeof(StateAmplitude) == 8, "StateAmplitude must be 8 bytes (re + im floats)");
 
 // coeff 布局的唯一写入点（读取一律经由 executor.hpp 的具名访问器）。
 // 所有角度与矩阵计算保留 double，仅在写入 float coeff 时舍入一次。
@@ -61,12 +57,15 @@ void fill_coefficients(PreparedGate& g, const double (&params)[3]) {
       g.coeff[0] = static_cast<float>(std::cos(params[0] / 2.0));  // half_c
       g.coeff[1] = static_cast<float>(std::sin(params[0] / 2.0));  // half_s
       return;
-    case GateType::RZ:
-      g.coeff[0] = static_cast<float>(std::polar(1.0, -params[0] / 2.0).real());  // lo re
-      g.coeff[1] = static_cast<float>(std::polar(1.0, -params[0] / 2.0).imag());  // lo im
-      g.coeff[2] = static_cast<float>(std::polar(1.0, params[0] / 2.0).real());   // hi re
-      g.coeff[3] = static_cast<float>(std::polar(1.0, params[0] / 2.0).imag());   // hi im
+    case GateType::RZ: {
+      const C lo = std::polar(1.0, -params[0] / 2.0);
+      const C hi = std::polar(1.0, params[0] / 2.0);
+      g.coeff[0] = static_cast<float>(lo.real());
+      g.coeff[1] = static_cast<float>(lo.imag());
+      g.coeff[2] = static_cast<float>(hi.real());
+      g.coeff[3] = static_cast<float>(hi.imag());
       return;
+    }
     case GateType::Z:
       g.coeff[0] = static_cast<float>(-1.0);
       return;
@@ -77,17 +76,15 @@ void fill_coefficients(PreparedGate& g, const double (&params)[3]) {
       g.coeff[1] = static_cast<float>(-1.0);
       return;
     case GateType::T:
-      g.coeff[0] = static_cast<float>(std::polar(1.0, kPi / 4).real());
-      g.coeff[1] = static_cast<float>(std::polar(1.0, kPi / 4).imag());
-      return;
     case GateType::TDG:
-      g.coeff[0] = static_cast<float>(std::polar(1.0, -kPi / 4).real());
-      g.coeff[1] = static_cast<float>(std::polar(1.0, -kPi / 4).imag());
+    case GateType::P: {
+      const double angle = g.type == GateType::P ? params[0] :
+                           g.type == GateType::T ? frontend::kPi / 4 : -frontend::kPi / 4;
+      const C factor = std::polar(1.0, angle);
+      g.coeff[0] = static_cast<float>(factor.real());
+      g.coeff[1] = static_cast<float>(factor.imag());
       return;
-    case GateType::P:
-      g.coeff[0] = static_cast<float>(std::polar(1.0, params[0]).real());
-      g.coeff[1] = static_cast<float>(std::polar(1.0, params[0]).imag());
-      return;
+    }
   }
   throw std::invalid_argument("compqsim: unknown gate type (enum value " +
                               std::to_string(static_cast<unsigned>(g.type)) + ")");
@@ -110,30 +107,33 @@ void check_operand(std::uint32_t q, std::uint64_t mask, std::size_t dim, const c
 
 }  // namespace
 
-std::vector<PreparedGate> prepare_gates(const std::vector<GateOp>& gates,
-                                        std::uint32_t num_local_qubits) {
+GatePreparer::GatePreparer(std::uint32_t num_local_qubits) : width_(num_local_qubits) {
   if (num_local_qubits >= 64) {
     throw std::invalid_argument("compqsim: prepare_gates requires num_local_qubits < 64 (got " +
                                 std::to_string(num_local_qubits) + ")");
   }
+}
+
+void GatePreparer::append(std::vector<PreparedGate>& out, const GateOp& op) const {
+  frontend::check_gate_op(op, width_);
+  if (op.type == GateType::I) return;
+  auto& gate = out.emplace_back();
+  gate.type = op.type;
+  gate.q0 = op.qubits[0];
+  gate.mask0 = std::uint64_t{1} << gate.q0;
+  if (op.qubits.size() == 2) {
+    gate.q1 = op.qubits[1];
+    gate.mask1 = std::uint64_t{1} << gate.q1;
+  }
+  fill_coefficients(gate, op.params);
+}
+
+std::vector<PreparedGate> prepare_gates(const std::vector<GateOp>& gates,
+                                        std::uint32_t num_local_qubits) {
+  const GatePreparer prepare(num_local_qubits);
   std::vector<PreparedGate> prepared;
   prepared.reserve(gates.size());
-  for (const GateOp& op : gates) {
-    frontend::check_gate_op(op, num_local_qubits);
-    if (op.type == GateType::I) {
-      continue;  // 恒等门在预处理阶段剔除，不进入执行序列
-    }
-    PreparedGate gate;
-    gate.type = op.type;
-    gate.q0 = op.qubits[0];
-    gate.mask0 = std::uint64_t{1} << gate.q0;
-    if (op.qubits.size() == 2) {
-      gate.q1 = op.qubits[1];
-      gate.mask1 = std::uint64_t{1} << gate.q1;
-    }
-    fill_coefficients(gate, op.params);
-    prepared.push_back(gate);
-  }
+  for (const auto& op : gates) prepare.append(prepared, op);
   return prepared;
 }
 
@@ -157,14 +157,15 @@ void check_apply_args(const void* amps, std::size_t dim, const PreparedGate* gat
   }
   for (std::size_t i = 0; i < count; ++i) {
     const PreparedGate& g = gates[i];
-    if (!frontend::gate_type_is_valid(g.type)) {
-      throw std::invalid_argument("compqsim: unknown gate type (enum value " +
-                                  std::to_string(static_cast<unsigned>(g.type)) + ")");
+    const unsigned arity = frontend::gate_spec(g.type).arity;
+    if (g.workspace_scale) {
+      if (g.type != GateType::I || g.mask0 || g.mask1)
+        throw std::invalid_argument("compqsim: workspace scale cannot have gate operands");
+      continue;
     }
     if (g.type == GateType::I) {
       throw std::invalid_argument("compqsim: prepared gates must not contain I (prepare_gates elides it)");
     }
-    const unsigned arity = frontend::gate_spec(g.type).arity;
     check_operand(g.q0, g.mask0, dim, "first");
     if (arity == 2) {
       check_operand(g.q1, g.mask1, dim, "second");

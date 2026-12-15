@@ -1,6 +1,6 @@
 #include "runtime/plan_digest.hpp"
 
-#include "runtime/fnv1a.hpp"
+#include "core/fnv1a.hpp"
 
 namespace compqsim {
 namespace {
@@ -30,6 +30,8 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   h.u64(plan.layout.block_qubits);
 
   // ---- 全部 Stage 边界/inner/模板 ----
+  h.u64(plan.config.block_qubits);
+  h.u64(plan.config.group_qubits);
   h.u64(plan.stages.size());
   for (const Stage& stage : plan.stages) {
     h.u64(stage.first_op);
@@ -54,8 +56,8 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   }
 
   // ---- 数值相关 Options(排除 device_id 与纯性能参数)----
-  h.u64(plan.layout.block_qubits == 0 ? 0 : options.block_qubits);
-  h.u64(options.group_qubits);
+  // The resolved plan config is hashed above; do not hash the raw Options
+  // zero defaults here (they no longer determine the executed geometry.
   for (const char c : options.codec) h.byte(static_cast<std::uint8_t>(c));
   h.byte(0);
   h.f64(options.fidelity_error_budget);

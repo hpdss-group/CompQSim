@@ -18,7 +18,7 @@ CompQSim 的核心是构建一个 **Compressed-State-Native Quantum Simulator**�
 - 设计更适合量子态的压缩表示，如 Cartesian / Polar / cuSZp3；
 - 支持 block-level adaptive compression：按块选择表示与编码参数。
 
-*现状基础：持久块支持 Raw、Zero 与 hipPFPL 原生压缩，按阶段的 H 预算验收，并在失败时精确回退。*
+*现状基础：持久块由 CompQSim 原生编解码器管理。窗口内按误差额度选包，超额时可使用精确包，阶段汇总质量并更新账本。*
 
 ### 2. 优化电路切分｜Compression-Aware Execution
 
@@ -47,7 +47,7 @@ CompQSim 的核心是构建一个 **Compressed-State-Native Quantum Simulator**�
 - 针对细粒度、变长、不规则通信进行 block aggregation 与通信合并；
 - accelerator-direct RDMA / GDR 优化，避免不必要的 host staging 与解压。
 
-*现状基础：编码载荷已直接上线（线格式 v1、owner→executor 描述协商式交换、聚合消息保持逻辑块边界）；块级聚合、通信合并与 GPU-direct 传输未实现。*
+*现状基础：编码载荷已直接上线（线格式 v3、owner→executor 描述协商式交换、聚合消息保持逻辑块边界）；块级聚合、通信合并与 GPU-direct 传输未实现。*
 
 ## 与当前架构的关系
 

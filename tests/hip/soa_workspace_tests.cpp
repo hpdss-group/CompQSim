@@ -23,7 +23,7 @@ using namespace compqsim;
 Options soa_options() {
   Options options;
   options.device_id = 0;
-  options.codec = compression::kCodecPFPLRaw;
+  options.codec = compression::kCodecNative;
   options.block_qubits = 8;
   options.group_qubits = 10;
   options.fidelity_layout = FidelityLayout::kPlanar;
@@ -109,7 +109,7 @@ TEST_CASE("SoA workspace keeps its plane origin across valid ranges and Raw quer
   const auto options = soa_options();
   REQUIRE(workspace_layout_for_options(options) == WorkspaceLayout::kSoA);
   const auto plan = workspace_plan();
-  auto context = create_execution_context(options, plan);
+  auto context = create_execution_context(options, plan, {}, compression::RuntimeSwitches{});
   REQUIRE(context->workspace_amplitudes() == 1024);
   auto expected = values(1024);
   upload(*context, plan, expected);
@@ -135,7 +135,6 @@ TEST_CASE("SoA workspace keeps its plane origin across valid ranges and Raw quer
   const auto block_amps = plan.layout.block_amplitudes();
   auto replacement = values(block_amps);
   replacement[0] = {-3.f, 7.f};
-  const auto replacement_bytes = bytes(replacement);
   DeviceBytes source(block_bytes);
   REQUIRE(hipMemcpy(source.pointer, replacement.data(), block_bytes, hipMemcpyHostToDevice) == hipSuccess);
   context->upload_block_device(3, raw_meta(plan.layout), source.pointer, block_bytes);
@@ -149,7 +148,7 @@ TEST_CASE("SoA Raw outputs retain bytes while queries and pinned slots are reuse
           "[hip][soa-workspace][lifetime]") {
   const auto options = soa_options();
   const auto plan = workspace_plan();
-  auto context = create_execution_context(options, plan);
+  auto context = create_execution_context(options, plan, {}, compression::RuntimeSwitches{});
   const auto input = values(1024);
   const auto input_bytes = bytes(input);
   upload(*context, plan, input);

@@ -1,7 +1,5 @@
 // Exercise benchmark input/measurement helpers without starting MPI or HIP.
-#define main compqsim_circuit_bench_program_main
-#include "../../benchmark/circuit/circuit_bench.cpp"
-#undef main
+#include "../../benchmark/circuit/circuit_bench_impl.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -168,10 +166,9 @@ TEST_CASE("stage CR uses the harmonic mean of completed stages, not trials or by
   using namespace compqsim_bench;
   compqsim::RunStats stats;
   stats.stage_storage = {{0, 1600, 200}, {1, 800, 400}};
-  compqsim::CompressionTrialStats rejected;
-  rejected.accepted = false;
-  rejected.raw_bytes = 800; rejected.stored_bytes = 1;
-  stats.compression_trials.push_back(rejected);
+  compqsim::CompressionTrialStats unrelated_trial;
+  unrelated_trial.raw_bytes = 800; unrelated_trial.stored_bytes = 1;
+  stats.compression_trials.push_back(unrelated_trial);
   CHECK(stage_compression_ratio_mean(stats) == 3.2); // Neither arithmetic 5 nor byte ratio 4.
   const auto json = [&] { return json_section([&](JsonFields& f) { stage_storage_fields(f, stats); }); };
   CHECK(json().find("\"stage_compression_ratio_mean_method\":\"harmonic\"") != std::string::npos);
@@ -191,34 +188,35 @@ TEST_CASE("benchmark entry preserves native defaults, profiles and codec identit
   REQUIRE(arguments({"bench", "--qasm", "c.qasm"}, defaults));
   const auto base = compqsim_bench::make_options(defaults);
   CHECK(defaults.fidelity_profile == "triangle-aos");
-  CHECK(base.codec == "pcodec");
+  CHECK(base.codec == "native");
   CHECK(defaults.block_qubits == 0);
   CHECK(defaults.group_qubits == 0);
   CHECK(defaults.aggregate_blocks == 8);
   CHECK(defaults.aggregate_bytes == (std::uint64_t{4} << 20));
-  for (const auto& [profile, codec] : std::vector<std::pair<const char*, const char*>>{
-           {"triangle-aos", "pfpl_raw"}, {"triangle-soa", "pfpl_xor"},
-           {"rss-aos", "pcodec"}, {"rss-soa", "pfpl_raw"}}) {
-    CAPTURE(profile, codec);
+  for (const auto* profile : {"triangle-aos", "triangle-soa", "rss-aos", "rss-soa"}) {
+    CAPTURE(profile);
     compqsim_bench::Args args;
     REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-profile", profile,
-                       "--codec", codec}, args));
+                       "--codec", "native"}, args));
     const auto options = compqsim_bench::make_options(args);
     const std::string name = profile;
     const bool soa = name.substr(name.size() - 3) == "soa";
-    CHECK(options.codec == codec);
+    CHECK(options.codec == "native");
     CHECK(options.fidelity_strategy == (name.rfind("rss-", 0) == 0 ? FidelityStrategy::kRss : FidelityStrategy::kTriangle));
     CHECK(options.fidelity_layout == (soa ? FidelityLayout::kPlanar : FidelityLayout::kInterleaved));
     CHECK_NOTHROW(options.validate());
     const ExecutionSessionInfo session{};
     const std::vector<std::pair<std::string, std::string>> meta;
-    const auto record = compqsim_bench::build_record({args, session, meta}, "prepared", "");
-    CHECK(record.find("\"codec\":\"" + std::string(codec) + "\"") != std::string::npos);
+    compqsim_bench::RecordCtx record_ctx{args, session, meta};
+    record_ctx.compression_config = "{}";
+    const auto record = compqsim_bench::build_record(record_ctx, "prepared", "");
+    CHECK(record.find("\"codec\":\"native\"") != std::string::npos);
     CHECK(record.find(soa ? "\"workspace_layout\":\"soa\"" : "\"workspace_layout\":\"aos\"") != std::string::npos);
   }
   for (const auto& extra : std::vector<std::vector<std::string>>{
-           {"--codec", "raw"}, {"--codec", "unknown"}, {"--codec"},
-           {"--codec", "pfpl_raw", "--codec", "pcodec"}, {"--state-format", "float32"}}) {
+           {"--codec", "raw"}, {"--codec", "pfpl_raw"}, {"--codec", "pfpl_xor"},
+           {"--codec", "pcodec"}, {"--codec", "unknown"}, {"--codec"},
+           {"--codec", "native", "--codec", "native"}, {"--state-format", "float32"}}) {
     std::vector<std::string> argv{"bench", "--qasm", "c.qasm"};
     argv.insert(argv.end(), extra.begin(), extra.end());
     compqsim_bench::Args bad;
@@ -226,32 +224,78 @@ TEST_CASE("benchmark entry preserves native defaults, profiles and codec identit
   }
 }
 
-TEST_CASE("benchmark keeps the original ABS budget double and rejects ambiguous input", "[benchmark][profiles]") {
+TEST_CASE("benchmark keeps the fidelity budget double and rejects ambiguous input", "[benchmark][profiles]") {
   compqsim_bench::Args args;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", ".001"}, args));
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-budget", ".001"}, args));
   const auto options = compqsim_bench::make_options(args);
   CHECK(options.fidelity_error_budget == .001);
   // Reconstructing the budget from rounded H would change the seed.
   CHECK(options.fidelity_error_budget != 1.0 - options.fidelity_target());
   errno = ERANGE;  // A previous failed conversion must not reject explicit zero.
   compqsim_bench::Args exact;
-  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", "0"}, exact));
-  CHECK(exact.abs_budget == 0.0);
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-budget", "0"}, exact));
+  CHECK(exact.fidelity_budget == 0.0);
   for (const auto* budget : {"1", "-.001", "nan", "inf", ".001x", "1e-20",
                              "1e-400", "-1e-400"}) {
     CAPTURE(budget);
     compqsim_bench::Args bad;
-    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--abs-budget", budget}, bad));
+    CHECK_FALSE(arguments({"bench", "--qasm", "c.qasm", "--fidelity-budget", budget}, bad));
   }
   for (const auto& extra : std::vector<std::vector<std::string>>{
            {"--fidelity-profile", "unknown"},
            {"--fidelity-profile", "triangle-aos", "--fidelity-profile", "rss-soa"},
-           {"--abs-budget", ".001", "--abs-budget", ".002"}}) {
+           {"--fidelity-budget", ".001", "--fidelity-budget", ".002"}}) {
     std::vector<std::string> argv{"bench", "--qasm", "c.qasm"};
     argv.insert(argv.end(), extra.begin(), extra.end());
     compqsim_bench::Args bad;
     CHECK_FALSE(arguments(argv, bad));
   }
+}
+
+TEST_CASE("benchmark numeric options reject malformed values instead of becoming zero",
+          "[benchmark][options]") {
+  // 旧实现对多数数值选项用未检 strtoull/strtod:"abc" 静默变 0、
+  // "--device -1" 之外的负数变巨值、"nan" 直接通过(float 比较恒假还会
+  // 跳过范数超限判定)。严格解析须以选项名报错拒绝。
+  for (const auto& extra : std::vector<std::vector<std::string>>{
+           {"--device", "abc"},
+           {"--device", "1.5"},
+           {"--device-budget-mb", "abc"},
+           {"--host-budget-mb", "-1"},
+           {"--window-budget-mb", "12x"},
+           {"--block-qubits", "-1"},
+           {"--group-qubits", "3.0"},
+           {"--aggregate-blocks", ""},
+           {"--aggregate-bytes", "99999999999999999999999"},
+           {"--warmup", "abc"},
+           {"--repeats", "-2"},
+           {"--queries", "1e3"},
+           {"--fidelity-min", "abc"},
+           {"--fidelity-min", "nan"},
+           {"--fidelity-min", "1.5"},
+           {"--fidelity-min", "-0.1"},
+           {"--norm-tol", "nan"},
+           {"--norm-tol", "inf"},
+           {"--norm-tol", "-1e-3"}}) {
+    CAPTURE(extra[0], extra[1]);
+    std::vector<std::string> words{"bench", "--qasm", "c.qasm"};
+    words.insert(words.end(), extra.begin(), extra.end());
+    std::vector<char*> argv;
+    for (auto& word : words) argv.push_back(word.data());
+    compqsim_bench::Args bad;
+    std::string error;
+    CHECK_FALSE(compqsim_bench::parse_args(static_cast<int>(argv.size()), argv.data(), bad,
+                                           error));
+    CHECK(error.find(extra[0]) != std::string::npos);
+  }
+  // 合法边界值仍接受(解析收紧不得误伤合法输入)。
+  compqsim_bench::Args good_args;
+  REQUIRE(arguments({"bench", "--qasm", "c.qasm", "--device", "-1",
+                     "--block-qubits", "16", "--warmup", "0", "--repeats", "1",
+                     "--fidelity-min", "0.99", "--norm-tol", "0"},
+                    good_args));
+  CHECK(good_args.device_id == -1);
+  CHECK(good_args.block_qubits == 16);
 }
 
 TEST_CASE("retired compression entry points fail explicitly", "[benchmark][options]") {
@@ -269,4 +313,54 @@ TEST_CASE("retired compression entry points fail explicitly", "[benchmark][optio
     CHECK_FALSE(compqsim_bench::parse_args(static_cast<int>(argv.size()), argv.data(), args, error));
     CHECK(error.find("retired compression option") != std::string::npos);
   }
+}
+
+TEST_CASE("reference verification rejects a nonfinite queried norm", "[benchmark][verify]") {
+  using namespace compqsim_bench;
+  for (const double queried : {std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity()}) {
+    CAPTURE(queried);
+    const auto result = verify_ref_batches(1,
+        [](std::uint64_t, std::size_t, std::vector<std::complex<double>>& out) {
+          out = {{1, 0}, {0, 0}};
+        },
+        [](const auto&) { return std::vector<std::complex<double>>{{1, 0}, {0, 0}}; },
+        [&]() { return queried; }, [] {}, .99, .001, false, 0.0);
+    CHECK_FALSE(result.passed);
+    CHECK_FALSE(result.fail_reason.empty());
+  }
+}
+
+TEST_CASE("shared verification thresholds check finiteness before thresholds", "[benchmark][verify]") {
+  using namespace compqsim_bench;
+  const auto judged = [](double norm, double fidelity, double overlap, double ref_norm,
+                         double l2, double fidelity_min, double norm_tol) {
+    VerifyResult vr;
+    vr.norm = norm;
+    vr.fidelity = fidelity;
+    vr.overlap_abs = overlap;
+    vr.ref_norm = ref_norm;
+    vr.l2_phase_aligned = l2;
+    vr.passed = true;
+    apply_verification_thresholds(vr, fidelity_min, norm_tol);
+    return vr;
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  // Nonfinite participating values fail even with thresholds disabled.
+  CHECK_FALSE(judged(nan, 1.0, 1.0, 1.0, 0.0, 0.0, .001).passed);
+  CHECK_FALSE(judged(1.0, nan, 1.0, 1.0, 0.0, 0.0, .001).passed);
+  CHECK_FALSE(judged(1.0, 1.0, nan, 1.0, 0.0, .99, .001).passed);
+  CHECK_FALSE(judged(1.0, 1.0, 1.0, inf, 0.0, 0.0, .001).passed);
+  CHECK_FALSE(judged(1.0, 1.0, 1.0, 1.0, nan, 0.0, .001).passed);
+  // Equality at either threshold passes (strict inequalities preserved).
+  CHECK(judged(1.125, .75, .875, 1.0, .25, .75, .125).passed);
+  // Finite threshold failures keep the original diagnostics.
+  const auto low_fidelity = judged(1.0, .5, .5, 1.0, .5, .75, .125);
+  CHECK_FALSE(low_fidelity.passed);
+  CHECK(low_fidelity.fail_reason.find("fidelity") != std::string::npos);
+  const auto bad_norm = judged(1.25, 1.0, 1.0, 1.0, .25, 0.0, .125);
+  CHECK_FALSE(bad_norm.passed);
+  CHECK(bad_norm.fail_reason.find("norm dev") != std::string::npos);
 }

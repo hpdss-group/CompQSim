@@ -3,12 +3,12 @@
 // 分工：
 //   - CPU 只承担 Host 职责：门参数预计算（prepare_gates / PreparedGate）、
 //     kernel 提交调度与内存管理；不提供生产级 CPU 态模拟路径。
-//   - HIP 执行入口在 src/backend/hip/executor.hpp（HIP 类型不离开该目录）。
+//   - HIP 执行入口在 src/backend/hip/gate/executor.hpp（HIP 类型不离开该目录）。
 //   - 数值正确性由 tests/support/reference_sim.hpp 独立解释器与 MQT 金值保证，
 //     与 kernel 不共享索引逻辑。
 //
 // 执行契约（CPU/HIP 共用）：
-//   - PreparedGate 仅由 prepare_gates 生成，调用方不得修改；
+//   - PreparedGate 仅由 GatePreparer 和 prepare_scale 生成，调用方不得修改；
 //   - check_apply_args 在提交任何 kernel 之前完成整段校验：非法参数不得
 //     导致前段门已执行；提交或运行失败后状态可能部分更新，不提供回滚；
 //   - count == 0 时直接返回，不做 dim/指针校验；
@@ -32,6 +32,9 @@ namespace compqsim {
 // 舍入为 FP32；设备门系数与门算术均为 float。
 struct PreparedGate {
   GateType type = GateType::I;
+  // An outer selector can specialize an operation to a scalar times I.
+  // In this case coeff[0:2] is the FP32 factor and there is no target.
+  bool workspace_scale = false;
   std::uint32_t q0 = 0;
   std::uint32_t q1 = 0;
   std::uint64_t mask0 = 0;  // 1 << q0
@@ -59,16 +62,33 @@ inline float coeff_phase_lo_im(const PreparedGate& g) { return g.coeff[1]; }
 inline float coeff_phase_hi_re(const PreparedGate& g) { return g.coeff[2]; }
 inline float coeff_phase_hi_im(const PreparedGate& g) { return g.coeff[3]; }
 
+inline PreparedGate prepare_scale(double real, double imag) {
+  PreparedGate result;
+  result.workspace_scale = true;
+  result.coeff[0] = static_cast<float>(real);
+  result.coeff[1] = static_cast<float>(imag);
+  return result;
+}
+
 // Host 预计算：每个 op 先经 frontend::check_gate_op（枚举/arity/参数/位号/
 // 双位互异的唯一规则来源），再预计算掩码与系数；I 门剔除。
 // num_local_qubits >= 64 抛 std::invalid_argument（掩码移位安全前提）。
+class GatePreparer {
+ public:
+  explicit GatePreparer(std::uint32_t width);
+  void append(std::vector<PreparedGate>& out, const GateOp& op) const;
+
+ private:
+  std::uint32_t width_;
+};
+
 std::vector<PreparedGate> prepare_gates(const std::vector<GateOp>& gates,
                                         std::uint32_t num_local_qubits);
 
 // apply 前置校验（HIP 执行入口在提交任何 kernel 之前整体调用）。
 // count == 0 直接返回；否则要求 amps/gates 非空、dim 为 2 的幂且
 // dim * sizeof(float2) 不溢出，并逐门校验（仅该门使用的字段）：
-// q < 64、mask == (1 << q)、mask < dim，双位门另验 q0 != q1；含 I 判非法。
+// q < 64、mask == (1 << q)、mask < dim，双位门另验 q0 != q1；除工作区缩放外，含 I 判非法。
 // 违例抛 std::invalid_argument。
 void check_apply_args(const void* amps, std::size_t dim, const PreparedGate* gates,
                       std::size_t count);

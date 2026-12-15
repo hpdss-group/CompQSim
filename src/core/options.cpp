@@ -1,18 +1,13 @@
 #include "compqsim/options.hpp"
+#include "core/errors.hpp"
 
-#include <cmath>
 #include <limits>
-#include <stdexcept>
 #include <string>
 
 #include "core/layout.hpp"
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 // MiB → 字节的换算不得溢出 size_t。
 constexpr std::size_t kMaxBudgetMb = std::numeric_limits<std::size_t>::max() >> 20;
@@ -45,11 +40,10 @@ void Options::validate() const {
     throw_invalid("Options::block_qubits must be <= group_qubits (got block=" +
                   std::to_string(block_qubits) + ", group=" + std::to_string(group_qubits) + ")");
   }
-  if (codec != "raw" && codec != "pfpl_raw" && codec != "pfpl_xor" && codec != "pcodec") {
-    throw_invalid("Options::codec must be pfpl_raw, pfpl_xor, or pcodec (raw is internal exact storage)");
+  if (codec != "native" && codec != "raw") {
+    throw_invalid("Options::codec must be native (raw is internal exact storage)");
   }
-  if (!(fidelity_error_budget >= 0.0 && fidelity_error_budget < 1.0) ||
-      !std::isfinite(fidelity_error_budget))
+  if (!(fidelity_error_budget >= 0.0 && fidelity_error_budget < 1.0))
     throw_invalid("Options::fidelity_error_budget must be finite and in [0,1)");
   if (fidelity_strategy != FidelityStrategy::kTriangle &&
       fidelity_strategy != FidelityStrategy::kRss)

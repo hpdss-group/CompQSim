@@ -9,14 +9,31 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
 
 #include "core/layout.hpp"
-#include "runtime/window_scheduler.hpp"
+#include "core/schedule_math.hpp"
 
 namespace compqsim {
+
+// Per-stage upper bound on the blocks any single rank can hold:
+// ceil(group_count / ranks) * blocks_per_group. The executor never splits a
+// group, so this is the exact upper bound used by the numeric certificate.
+inline std::uint64_t stage_block_bound(const StateLayout& layout,
+                                       const std::vector<std::uint32_t>& inner, int ranks) {
+  if (ranks < 1) throw std::invalid_argument("compqsim: stage_block_bound ranks < 1");
+  BlockGroupIterator it(layout, inner);
+  const std::uint64_t groups = it.group_count();
+  const std::uint64_t per_rank =
+      (groups + static_cast<std::uint64_t>(ranks) - 1) / static_cast<std::uint64_t>(ranks);
+  if (per_rank != 0 && it.blocks_per_group() >
+                           std::numeric_limits<std::uint64_t>::max() / per_rank)
+    throw std::overflow_error("compqsim: stage block bound overflows");
+  return per_rank * it.blocks_per_group();
+}
 
 class StageDistribution {
  public:
@@ -47,22 +64,18 @@ class StageDistribution {
   // 当前持有者:executor(locate(b).group);绝对组号函数,与窗口无关。
   int holder(BlockId id) const {
     const std::uint64_t group = iterator().locate(id).group;
-    const std::uint64_t shifted =
-        policy_ == ExecutorPolicy::kRoundRobin ? group : group + 1;
-    return static_cast<int>(shifted % static_cast<std::uint64_t>(rank_count_));
+    return executor_rank(group, rank_count_, policy_);
   }
 
   // rank 应持有的块数(空分片合法):持有组数 × 每组块数。
   std::uint64_t held_count(int rank) const {
-    std::uint64_t groups = 0;
-    for (std::uint64_t g = 0; g < iterator().group_count(); ++g) {
-      const std::uint64_t shifted =
-          policy_ == ExecutorPolicy::kRoundRobin ? g : g + 1;
-      if (static_cast<int>(shifted % static_cast<std::uint64_t>(rank_count_)) == rank) {
-        ++groups;
-      }
-    }
-    return groups * iterator().blocks_per_group();
+    if (rank < 0 || rank >= rank_count_) return 0;
+    const auto ranks = static_cast<std::uint64_t>(rank_count_);
+    const auto groups = iterator().group_count();
+    const auto shift = policy_ == ExecutorPolicy::kRoundRobin ? 0u : 1u;
+    const auto residue = (static_cast<std::uint64_t>(rank) + ranks - shift) % ranks;
+    const auto owned_groups = groups / ranks + (residue < groups % ranks);
+    return owned_groups * iterator().blocks_per_group();
   }
 
   const BlockGroupIterator& iterator() const noexcept { return *iter_; }

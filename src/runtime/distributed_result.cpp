@@ -8,6 +8,7 @@
 //   global_phase 恰乘一次(概率与 Z 期望不受相位影响,不走乘相位路径)。
 // 查询与结果生命周期不得跨 finalize_execution_session(debug 断言)。
 #include "compqsim/options.hpp"
+#include "core/errors.hpp"
 #include "compqsim/result.hpp"
 
 #include <algorithm>
@@ -18,27 +19,28 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "backend/reload_block.hpp"
 #include "build_config.hpp"
 #include "communication/mpi_session.hpp"
-#include "communication/wire_format.hpp"
+#include "compression/envelope_format.hpp"
 #include "compqsim/execution_session.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
 #include "runtime/distribution.hpp"
-#include "runtime/fnv1a.hpp"
+#include "core/fnv1a.hpp"
 #include "runtime/runtime.hpp"
 #include "state/compressed_state.hpp"
+#include "state/orbit_alias_owner.hpp"
+#include "runtime/orbit_alias_exchange.hpp"
+#include "state/orbit_alias_table.hpp"
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 void require_session(const char* where) {
   if (!execution_session_active()) {
@@ -61,10 +63,6 @@ void require_session(const char* where) {
 // digest = FNV-1a(查询类型标签, run_id, 参数)。区分 amplitude(0) 与
 // probability(0),发现各 rank 查询不同次模拟的结果;Allreduce MIN==MAX
 // 校验(集体调用序由 SPMD 程序序保证)。
-[[noreturn]] void throw_protocol(const std::string& what) {
-  throw std::runtime_error("compqsim: protocol: " + what);
-}
-
 using detail::Fnv1a;
 
 // Query allocations use the same Host budget as persistent storage. A lease
@@ -113,12 +111,13 @@ void verify_query_consistent(const char* tag, std::uint64_t run_id,
 // Runtime 的缓冲或流)。
 std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& block,
                                     const StateLayout& layout, const Options& options,
-                                    std::unique_ptr<ExecutionContext>& query_context) {
+                                    std::unique_ptr<QueryContext>& query_context,
+                                    const compression::OrbitAliasParams* alias = nullptr) {
   compression::validate_block_meta(block.meta);
   if (block.meta.codec == compression::kCodecZero) {
     return std::vector<StateAmplitude>(block.meta.amplitude_count, {0.0f, 0.0f});
   }
-  if (block.meta.codec == compression::kCodecRaw) {
+  if (block.meta.codec == compression::kCodecRaw && !alias) {
     std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
     const std::uint64_t bytes =
         static_cast<std::uint64_t>(block.meta.amplitude_count) * sizeof(StateAmplitude);
@@ -140,16 +139,8 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
   if (!query_context) {
     query_context = create_query_context(options, layout);
   }
-  if (block.payload.tier == MemoryTier::kDevice) {
-    query_context->upload_block_device(
-        0, block.meta,
-        memory::MemoryManager::instance().device_read(block.payload),
-        block.meta.payload_len);
-  } else {
-    query_context->upload_block(0, block.meta, memory::block_payload_read(block),
-                                block.meta.payload_len);
-  }
-  query_context->decode_block(0, block.meta);
+  submit_block_reload(*query_context, 0, block);
+  if (alias) query_context->apply_orbit_alias(0,*alias);
   std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
   query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()),
                                 static_cast<std::uint64_t>(block.meta.amplitude_count) * sizeof(StateAmplitude));
@@ -162,8 +153,10 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
 // unit-gain path preserves the original decoded bit patterns without arithmetic.
 std::vector<StateAmplitude> decode_state_block(
     const compression::CompressedBlock& block, const CompressedState& state,
-    const Options& options, std::unique_ptr<ExecutionContext>& query_context) {
-  auto amps = decode_block(block, state.layout(), options, query_context);
+    const Options& options, std::unique_ptr<QueryContext>& query_context) {
+  const auto* alias = std::get_if<compression::OrbitAliasParams>(&block.meta.params);
+  const auto& decoded = alias ? orbit_alias_owner(block,state) : block;
+  auto amps = decode_block(decoded, state.layout(), options, query_context, alias);
   const float gain = state.reconstruction_gain();
   if (gain != 1.0f) {
     for (StateAmplitude& amp : amps) {
@@ -178,6 +171,7 @@ std::vector<StateAmplitude> decode_state_block(
 struct SimulationResult::Impl {
   ~Impl() {
     memory::MemoryManager::instance().note_external_host_usage(cache_key(), 0);
+    memory::MemoryManager::instance().note_external_host_usage(index_key(), 0);
   }
 
   CompressedState state;
@@ -186,12 +180,57 @@ struct SimulationResult::Impl {
   RunStats stats;
   Options options;  // 查询上下文延迟创建所需(device_id 已解析)
   std::uint64_t run_id = 0;
-  std::unique_ptr<ExecutionContext> query_context;
+  std::unique_ptr<QueryContext> query_context;
   // 单块解码缓存:同块连续查询不重复解码/广播。缓存填充为集体操作,
   // 各 rank 顺序流式时调用序一致 —— 命中即全员命中(集体调用序保证)。
   BlockId cached_block = ~BlockId{0};
   std::vector<StateAmplitude> cache;
+  std::vector<orbit_alias_table::Record> remote_aliases;
+  // 只读索引(remote_aliases 填充完成后构建,查询期不变):alias->下标
+  // 与 owner->下标序列(保持 remote_aliases 原序,z_expectation 逐
+  // owner 累加次序亦不变)。此前逐块全表扫描为 O(B·A) 元数据匹配。
+  std::unordered_map<BlockId, std::size_t> remote_alias_by_id;
+  std::unordered_map<BlockId, std::vector<std::size_t>> remote_aliases_by_owner;
+  const orbit_alias_table::Record* remote_alias(BlockId id) const {
+    const auto found = remote_alias_by_id.find(id);
+    return found == remote_alias_by_id.end() ? nullptr : &remote_aliases[found->second];
+  }
+  const std::vector<std::size_t>& remote_alias_positions(BlockId owner) const {
+    static const std::vector<std::size_t> kEmpty;
+    const auto found = remote_aliases_by_owner.find(owner);
+    return found == remote_aliases_by_owner.end() ? kEmpty : found->second;
+  }
+  std::uint64_t remote_owner_references(BlockId owner) const {
+    return remote_alias_positions(owner).size();
+  }
   std::string cache_key() const { return "querycache:" + std::to_string(run_id); }
+  std::string index_key() const { return "queryindex:" + std::to_string(run_id); }
+  // 索引占用计账:桶数组 + 条目 + 每 owner 序列向量容量(节点管理开销
+  // 按条目粗略上界计入);空索引不计费。
+  std::uint64_t index_host_bytes() const {
+    if (remote_aliases.empty()) return 0;
+    std::uint64_t bytes =
+        (remote_alias_by_id.bucket_count() + remote_aliases_by_owner.bucket_count()) *
+        sizeof(void*);
+    bytes += remote_alias_by_id.size() * (sizeof(BlockId) + sizeof(std::size_t) + 32);
+    for (const auto& [owner, positions] : remote_aliases_by_owner) {
+      static_cast<void>(owner);
+      bytes += sizeof(BlockId) + sizeof(std::vector<std::size_t>) + 32 +
+               positions.capacity() * sizeof(std::size_t);
+    }
+    return bytes;
+  }
+  void build_remote_index() {
+    if (remote_aliases.empty()) return;
+    remote_alias_by_id.reserve(remote_aliases.size());
+    remote_aliases_by_owner.reserve(remote_aliases.size());
+    for (std::size_t i = 0; i < remote_aliases.size(); ++i) {
+      remote_alias_by_id.emplace(remote_aliases[i].alias, i);
+      remote_aliases_by_owner[remote_aliases[i].owner].push_back(i);
+    }
+    memory::MemoryManager::instance().note_external_host_usage(index_key(),
+                                                               index_host_bytes());
+  }
   // Queries are serial SPMD calls on one result: leases with the same tag never
   // overlap, so result identity + tag is a sufficient external-accounting key.
   // Concurrent or re-entrant queries would need an explicit concurrency
@@ -221,6 +260,43 @@ struct SimulationResult::Impl {
     }
     const std::uint64_t needed = block_host_bytes();
     std::optional<HostQueryLease> reservation;
+    if (const orbit_alias_table::Record* remote = remote_alias(id)) {
+      const auto& layout = state.layout();
+      // 预约峰值 = owner 临时块 + 缓存容量扩容部分(已有容量已由缓存账
+      // 记账,不重复计;冷启动时 owner 与新缓存并存,共两块)。持有者直
+      // 接接收解码返回值,不再预分配后替换的向量。
+      const std::uint64_t cached_bytes = cache.capacity() * sizeof(StateAmplitude);
+      const std::uint64_t cache_growth = cached_bytes < needed ? needed - cached_bytes : 0;
+      reservation.emplace(reservation_key("cache"), needed + cache_growth);
+      check_host_budget(options, 0, 0);
+      const auto owner_holder = holder_of(remote->owner);
+      std::vector<StateAmplitude> owner_amps;
+      if (owner_holder == state.shard_rank()) {
+        owner_amps = decode_block(state.read_held(remote->owner), layout, options,
+                                  query_context);
+      } else {
+        owner_amps.resize(static_cast<std::size_t>(layout.block_amplitudes()),
+                          StateAmplitude{});
+      }
+      communication::broadcast_amplitudes(owner_amps, owner_holder);
+      cache.resize(static_cast<std::size_t>(layout.block_amplitudes()));
+      const float gain = state.reconstruction_gain();
+      for (std::uint64_t j = 0; j < layout.block_amplitudes(); ++j) {
+        const std::uint64_t i = j ^ remote->local_xor;
+        const auto rotated = orbit_alias_table::rotate_alias_value(
+            owner_amps[i], (remote->owner << layout.block_qubits) | i,
+            remote->parity, remote->phase);
+        cache[j] = {rotated.real() * gain, rotated.imag() * gain};
+      }
+      // Every rank derived the identical cache from the broadcast owner
+      // amplitudes; a second broadcast would only repeat the same bytes.
+      cached_block = id;
+      // 与普通分支共用缓存登记点:按实际 capacity 记账至结果销毁
+      // (此前远端首次查询漏记,后续预算判定低估占用)。
+      memory::MemoryManager::instance().note_external_host_usage(
+          cache_key(), cache.capacity() * sizeof(StateAmplitude));
+      return cache;
+    }
     if (state.is_held(id)) {
       // The decoded vector coexists with the retained cache until the move
       // assignment releases the old storage; the old capacity is already
@@ -266,6 +342,16 @@ SimulationResult make_simulation_result(CompressedState&& state,
   impl->stats = stats;
   impl->options = options;
   impl->run_id = run_id;
+  if (options.codec != compression::kCodecRaw) {
+    const auto local = orbit_alias_table::records_of(impl->state);
+    const auto all = impl->state.shard_size() > 1
+        ? gather_orbit_alias_records(local) : local;
+    for (const auto& alias : all) {
+      if (impl->distribution.holder(alias.alias) != impl->distribution.holder(alias.owner))
+        impl->remote_aliases.push_back(alias);
+    }
+  }
+  impl->build_remote_index();
   return SimulationResult(std::move(impl));
 }
 
@@ -454,7 +540,8 @@ double SimulationResult::norm() {
     // 因此不预约稠密缓冲;首个确需解码的块才取得一个可复用租约。
     std::optional<HostQueryLease> scratch;
     double partial = 0.0;
-    impl_->state.for_each_held([&](BlockId, const compression::CompressedBlock& block) {
+    impl_->state.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
+      if (impl_->remote_alias(id)) return;  // The owner holder accounts for it below.
       if (block.meta.codec == compression::kCodecZero) {
         compression::validate_block_meta(block.meta);
         return;
@@ -463,10 +550,14 @@ double SimulationResult::norm() {
         scratch.emplace(impl_->reservation_key("norm"), impl_->block_host_bytes());
         check_host_budget(impl_->options, 0, 0);
       }
+      double block_norm = 0.0;
       for (const Amplitude amp : decode_state_block(block, impl_->state, impl_->options,
                                                    impl_->query_context)) {
-        partial += std::norm(amp);
+        block_norm += std::norm(amp);
       }
+      // A remote alias has the same norm as its owner under the unitary orbit
+      // transform, so the owner holder adds one copy per referencing alias.
+      partial += block_norm * (1.0 + double(impl_->remote_owner_references(id)));
     });
     // 先全局汇总平方模,再开方一次(不汇总各 rank 已开根值)。
     return std::sqrt(communication::allreduce_sum_f64(partial));
@@ -482,6 +573,17 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   require_session("z_expectation");
   const StateLayout& layout = impl_->state.layout();
   const std::uint32_t b = layout.block_qubits;
+  // 契约 digest 必须在本地参数校验之前(与 amplitude 等查询一致):各 rank
+  // 参数不一致时全体先在集体校验处协同失败,否则某 rank 本地抛出、其余
+  // rank 阻塞在 Allreduce 上。
+  if constexpr (kContractChecks) {
+    Fnv1a args;
+    args.u32(static_cast<std::uint32_t>(qubits.size()));
+    for (const std::uint32_t q : qubits) {
+      args.u32(q);
+    }
+    verify_query_consistent("z_expectation", impl_->run_id, args.state);
+  }
   std::uint64_t mask = 0;
   for (const std::uint32_t q : qubits) {
     if (static_cast<std::size_t>(q) >= layout.num_qubits) {
@@ -492,14 +594,6 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
     }
     mask |= std::uint64_t{1} << q;
   }
-  if constexpr (kContractChecks) {
-    Fnv1a args;
-    args.u32(static_cast<std::uint32_t>(qubits.size()));
-    for (const std::uint32_t q : qubits) {
-      args.u32(q);
-    }
-    verify_query_consistent("z_expectation", impl_->run_id, args.state);
-  }
   const std::uint64_t low_mask = mask & ((std::uint64_t{1} << b) - 1);
 
   try {
@@ -508,6 +602,7 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
     // 流式:只遍历本 rank 当前持有的块(每块全局恰一次)。块内低位变化、
     // 高位恒定:块基址贡献固定符号因子(mask & base 天然只剩高位)。
     impl_->state.for_each_held([&](BlockId id, const compression::CompressedBlock& blk) {
+      if (impl_->remote_alias(id)) return;  // The owner holder accounts for it below.
       if (blk.meta.codec == compression::kCodecZero) {
         compression::validate_block_meta(blk.meta);
         return;
@@ -526,6 +621,19 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
             block_sign * ((__builtin_parityll(low_mask & j) != 0) ? -1.0 : 1.0);
         partial += factor * std::norm(promote(amps[j]));
       }
+      // Remote aliases owned by this block preserve each amplitude magnitude;
+      // only the local index and block-sign factors change. 索引按原序
+      // 给出该 owner 的别名下标,累加次序与此前全表过滤一致。
+      for (const std::size_t position : impl_->remote_alias_positions(id)) {
+        const orbit_alias_table::Record& alias = impl_->remote_aliases[position];
+        for (std::uint64_t i = 0; i < amps.size(); ++i) {
+          const std::uint64_t j = i ^ alias.local_xor;
+          const std::uint64_t alias_index = (alias.alias << b) | j;
+          const double factor =
+              (__builtin_parityll(mask & alias_index) != 0) ? -1.0 : 1.0;
+          partial += factor * std::norm(promote(amps[i]));
+        }
+      }
     });
     return communication::allreduce_sum_f64(partial);
   } catch (const std::exception& e) {
@@ -533,7 +641,10 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   }
 }
 
-const RunStats& SimulationResult::stats() const { return impl_->stats; }
+const RunStats& SimulationResult::stats() const {
+  if (!impl_) throw_invalid("stats: result has no complete state");
+  return impl_->stats;
+}
 
 StorageSummary SimulationResult::storage_summary() const {
   if (!impl_ || !impl_->held_complete()) {
@@ -546,17 +657,17 @@ StorageSummary SimulationResult::storage_summary() const {
   }
   const StateLayout& layout = impl_->state.layout();
   const auto max = std::numeric_limits<std::uint64_t>::max();
-  // Include the largest codec envelope: interleaved native encoding selects
-  // Raw by payload length, so its parameter bytes can exceed Raw's envelope.
-  // Establish a
-  // global bound before the sum so even the collective cannot wrap uint64.
-  constexpr auto max_header = communication::kEnvelopePrefixSize + compression::kPlanarParamsBytes;
+  // Include the largest codec envelope (alias parameters are the widest).
+  // Establish a global bound before the sum so even the collective cannot wrap
+  // uint64.
+  constexpr auto max_header = compression::kEnvelopePrefixSize +
+      compression::kOrbitAliasParamsBytes;
   if (layout.block_bytes() > max - max_header ||
       layout.num_blocks() > max / (layout.block_bytes() + max_header)) {
     throw_invalid("storage_summary: state byte count exceeds uint64 range");
   }
   try {
-    std::uint64_t counts[11]{};
+    std::uint64_t counts[10]{};
     const auto add = [max](std::uint64_t& dst, std::uint64_t value) {
       if (value > max - dst) throw std::overflow_error("storage summary overflow");
       dst += value;
@@ -569,25 +680,17 @@ StorageSummary SimulationResult::storage_summary() const {
       }
       add(counts[0], std::uint64_t(meta.amplitude_count) * sizeof(StateAmplitude));
       add(counts[1], meta.payload_len);
-      add(counts[2], communication::envelope_header_size(meta) + std::uint64_t(meta.payload_len));
+      add(counts[2], compression::envelope_header_size(meta) + std::uint64_t(meta.payload_len));
       add(counts[3], 1);
-      if (meta.codec == compression::kCodecRaw) {
-        add(counts[4], 1);
-      } else if (meta.codec == compression::kCodecZero) {
-        add(counts[5], 1);
-      } else if (meta.layout == compression::PayloadLayout::kAoS) {
-        add(counts[10], 1);
-      } else {
-        add(counts[6], 1);
-        const auto& planes = std::get<compression::PlanarParams>(meta.params).planes;
-        for (const auto& plane : planes) {
-          if (plane.kind == compression::PlaneKind::kNative) add(counts[7], 1);
-          else if (plane.kind == compression::PlaneKind::kRaw) add(counts[8], 1);
-          else add(counts[9], 1);  // validate_block_meta already checked the kind.
-        }
-      }
+      if (meta.codec == compression::kCodecRaw) add(counts[4], 1);
+      else if (meta.codec == compression::kCodecZero) add(counts[5], 1);
+      else if (meta.codec == compression::kCodecNative) add(counts[6], 1);
+      else if (meta.codec == compression::kCodecTemplate) add(counts[7], 1);
+      else if (compression::is_real_projection_codec(meta.codec)) add(counts[8], 1);
+      else if (meta.codec == compression::kCodecOrbitAlias) add(counts[9], 1);
+      else throw_invalid("storage_summary: unknown block codec");
     });
-    communication::allreduce_sum_u64_span(counts, 11);
+    communication::allreduce_sum_u64_span(counts, 10);
     if (counts[3] != layout.num_blocks() ||
         counts[0] != layout.num_blocks() * layout.block_bytes()) {
       throw_protocol("storage_summary: incomplete global state");
@@ -598,7 +701,7 @@ StorageSummary SimulationResult::storage_summary() const {
     const auto metadata_bytes = impl_->state.state_metadata_bytes();
     add(counts[2], metadata_bytes);
     return {counts[0], counts[1], counts[2], counts[3], counts[4],
-            counts[5], counts[6], counts[7], counts[8], counts[9], counts[10],
+            counts[5], counts[6], counts[7], counts[8], counts[9],
             metadata_bytes, impl_->state.reconstruction_gain()};
   } catch (const std::exception& e) {
     abort_execution("storage_summary", e);

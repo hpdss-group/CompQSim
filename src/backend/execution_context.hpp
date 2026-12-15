@@ -16,18 +16,27 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <complex>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 
 #include "backend/executor.hpp"
+#include "backend/query_context.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
+#include "compression/alias_selection.hpp"
 #include "compression/block_format.hpp"
+#include "compression/compression_env.hpp"
 #include "compression/error_control.hpp"
+#include "compression/stage_fidelity.hpp"
+#include "compression/numeric_bound.hpp"
 #include "planner/execution_plan.hpp"
 
 namespace compqsim {
+
+namespace pauli_orbit { struct Mask; }
 
 // 显式编码结果:persist 系列的唯一输入。载荷来源(设备侧)保证存活至
 // persist 的最后一次读取完成;同一执行槽位至多一个未消费的临时编码
@@ -40,9 +49,36 @@ struct EncodedResult {
   bool from_encoded_io = false;    // 载荷来源:codec-owned output; Raw AoS borrows its slot.
 };
 
-class ExecutionContext {
+struct CompressionStageConfig {
+  std::size_t stage = 0;
+  // 本 rank 实际持有块数与组几何:质量数组按此尺寸直接索引预分配。
+  std::size_t held_blocks = 0;
+  std::uint64_t blocks_per_group = 0;
+  int rank_count = 1;
+  bool exact = true;
+  stage_fidelity::StructureOffer offer{0., 1., 1.};
+  stage_fidelity::AffineOffer affine;
+  double energy_lower_bound = 0.;
+  std::uint64_t amplitudes = 0;
+  compression::NumericBound numeric_bound;
+  bool norm_audit = false;  // 启动时解析一次并透传(见 execute_distributed)
+};
+
+// Compression orchestration counters, readable without parsing log output.
+// stock_*/structure_rejected count since the last take_trial_quality()
+// (that call resets them); budget_windows is the stage-cumulative ledger
+// commit count.
+struct CompressionCounters {
+  std::uint64_t budget_windows = 0;
+  std::uint64_t structure_rejected = 0;
+  std::uint64_t stock_prepared = 0;
+  std::uint64_t stock_committed = 0;
+  std::uint64_t stock_discarded = 0;
+};
+
+class ExecutionContext : public QueryContext {
  public:
-  virtual ~ExecutionContext() = default;
+  ~ExecutionContext() override = default;
 
   // 工作集振幅数 = 2^max(b + |inner|)(至少容纳一个块,供初始化/查询)。
   virtual std::uint64_t workspace_amplitudes() const = 0;
@@ -54,18 +90,12 @@ class ExecutionContext {
   }
   virtual void begin_overlap_gates() {}
   virtual void end_overlap_gates() {}
-  virtual bool overlap_gates_running(unsigned) { return false; }
   virtual void wait_overlap_gates() {}
 
-  // 上传一个块的编码载荷到工作集槽位 rank(Raw:上传时完成工作态布局适配)。
-  virtual void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
-                            const std::byte* payload, std::uint64_t len) = 0;
-  // 设备驻留载荷的上传(D2D;同 upload_block 语义,来源为 MemoryManager
-  // Device 槽的设备指针)。②起可用。
-  virtual void upload_block_device(std::uint64_t rank, const compression::BlockMeta& meta,
-                                   const void* device_payload, std::uint64_t len) = 0;
-  // 设备解码:槽位 rank 的载荷 → 工作集(Raw:no-op)。
-  virtual void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) = 0;
+  // upload_block/upload_block_device/decode_block 见 QueryContext。
+  // Reloads an independent prefix into its original workspace slots.
+  virtual std::size_t reload_group_native_bucketed(std::uint64_t,
+      const compression::CompressedBlock* const*, std::size_t) { return 0; }
   // Consumes a native prefix while the group holds its payload leases.
   virtual std::size_t reload_group_native(std::uint64_t,
       const compression::CompressedBlock* const*, std::size_t) { return 0; }
@@ -77,13 +107,13 @@ class ExecutionContext {
   virtual void set_valid_range(std::uint64_t amplitudes) = 0;
   // 有效范围内的一致标量乘(组间相对相位用;D4 条件模板使用)。
   virtual void scale_working_set(std::complex<double> factor) = 0;
-  // 设备编码:阶段试验使用配置的ABS界并测量质量；其他内部调用精确导出
+  // 设备编码:认证阶段使用窗口额度并测量质量；其他内部调用精确导出
   // Raw。返回即完成结果(载荷由单结果 token 约束,持久化仍可异步推进)。
   virtual EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits) = 0;
   // Prepare immutable post-gate slots for ordered encode/persist. An optional
   // host callback runs synchronously after batch submission, before its wait.
-  virtual void prepare_group_encode_batch(std::uint64_t, std::uint64_t,
-                                          void (*)(void*) = nullptr, void* = nullptr) {}
+  virtual void prepare_group_encode_batch_for_ids(std::uint64_t, std::uint64_t,
+      const BlockId*, void (*)(void*) = nullptr, void* = nullptr) {}
   // 持久化:把编码结果的载荷显式落到目标 Host 缓冲(经 pinned staging;
   // ①同步语义 —— 返回即字节就绪)。同一结果至多 persist 一次(重复或
   // 陈旧结果抛 std::invalid_argument)。
@@ -102,16 +132,62 @@ class ExecutionContext {
   // 推进全部未完成的异步 persist(事件查询;完成即最终拷贝并释放
   // staging 槽)。返回 false = 全部落定;true = 仍有在途。
   virtual bool poll_persists() = 0;
-  // 从工作集起始处读取字节(查询侧单块解码用)。
-  virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
-  // 等待生产流及其依赖完成(载荷完成边界);后继组独立门流可继续执行。
-  virtual void synchronize() = 0;
+  // read_workspace 见 QueryContext。
+  // Read a bounded amplitude range for cross-card alias quality measurement.
+  virtual void read_workspace_range(std::uint64_t first_amplitude, std::byte* out,
+                                    std::uint64_t bytes) {
+    if (first_amplitude != 0)
+      throw std::logic_error("compqsim: range workspace read is unavailable");
+    read_workspace(out, bytes);
+  }
+  // synchronize 见 QueryContext。
 
-  // A whole-stage attempt uses one common ABS bound and collects quality before
-  // any candidate replaces its source. Exact preserves every FP32 input bit.
-  virtual void configure_trial(double bound, bool exact, std::size_t expected_blocks) = 0;
+  // Reserve stage quality records and install the window offer together.
+  virtual void begin_compression_stage(const CompressionStageConfig& stage) = 0;
+  // Diagnostic gate-norm audit (COMPQSIM_NORM_AUDIT); default no-op/zero cost.
+  virtual void audit_begin_gate_group() {}
+  virtual void audit_end_gate_group() {}
+  virtual void audit_take_gate_energies(double& before, double& after) {
+    before = 0.0;
+    after = 0.0;
+  }
+  virtual CompressionCounters compression_counters() const { return {}; }
+  virtual std::optional<stage_fidelity::CertifiedStageLimits> certified_stage_limits() const {
+    return std::nullopt;
+  }
+  // Single-rank visit geometry for the current optional orbit trial.
+  // Unknown masks clear any trial-local partner state.
+  virtual void configure_orbit_group_order(const pauli_orbit::Mask&, std::uint64_t,
+                                           std::uint64_t, std::uint64_t) {}
+  virtual void observe_orbit_alias_group(std::uint64_t, const BlockId*, std::size_t) {}
+  virtual void finalize_orbit_alias_group(std::uint64_t, std::vector<compression::CompressedBlock>&) {}
+  // Cross-card aliases created in an earlier stage keep their owner packet in
+  // this context until the aliases are consumed by the next stage.
+  virtual void configure_cross_card_alias(bool) {}
+  virtual void replace_remote_alias_owners(std::vector<compression::CompressedBlock>) {}
+  virtual const compression::CompressedBlock* remote_alias_owner(BlockId) const {
+    return nullptr;
+  }
+  // Re-certify the whole group against its saved incoming balance after
+  // replacing selected slots with measured cross-card alias candidates.
+  virtual std::size_t finalize_cross_card_alias_group(
+      std::uint64_t, std::vector<compression::CompressedBlock>&,
+      const std::vector<compression::AliasProposal>&) {
+    return 0;
+  }
+  // apply_orbit_alias 见 QueryContext。
+  virtual std::size_t orbit_alias_batch_width() const { return 1; }
+  virtual void apply_orbit_alias_batch(std::uint64_t first, const compression::OrbitAliasParams* aliases,
+                                       std::size_t count) {
+    for (std::size_t i=0;i<count;++i) apply_orbit_alias(first+i,aliases[i]);
+  }
+  // 组质量绑定(与 begin/end 成对):实际编码组在编码前 begin_group,
+  // alias 决策后、发布前 end_group(校验写全并清绑定)。默认空实现供
+  // 非采集路径;全零跳过组不创建活跃组,直接 write_zero_quality 按组号写。
+  virtual void begin_group(std::uint64_t /*group*/) {}
+  virtual void end_group() {}
   // A skipped canonical-Zero group still contributes one quality record per block.
-  virtual void append_zero_quality(std::size_t count) = 0;
+  virtual void write_zero_quality(std::uint64_t group, std::size_t count) = 0;
   virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;
 
   virtual const RunStats& stats() const = 0;
@@ -124,13 +200,39 @@ class ExecutionContext {
 //   漏链 compqsim_hip 即构建期 undefined reference。
 // 创建时按计划最大工作集位宽分配并检查设备预算
 // (来源 = min(device_memory_budget_mb, 当前空闲 − 保留余量),超限列明细)。
-std::unique_ptr<ExecutionContext> create_execution_context(const Options& options,
-                                                            const ExecutionPlan& plan);
+std::unique_ptr<ExecutionContext> create_execution_context(
+    const Options& options, const ExecutionPlan& plan,
+    const std::vector<compression::TemplateHintRecipe>& template_hints,
+    const compression::RuntimeSwitches& runtime_switches,
+    std::size_t rank_count = 1);
 
 // 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
 // Runtime 的资源)。链接期选择语义同上。
-std::unique_ptr<ExecutionContext> create_query_context(const Options& options,
+std::unique_ptr<QueryContext> create_query_context(const Options& options,
                                                         const StateLayout& layout);
+
+// Deterministic context-memory estimate for explicit budgets. Used by startup
+// validation and by the context allocator (single profile implementation).
+struct ContextMemoryEstimate {
+  std::uint64_t device_bytes = 0;
+  std::uint64_t host_bytes = 0;
+};
+
+// 容量估算的显式快照(由调用方在确定时点采集,估算函数本身不查全局状态):
+// 设备已绑定 → room = 已配置总预算 − 当前占用(无预算时为无限);
+// 设备未绑定(自动设备预检)→ room = 已配置总预算本身(合法性上界,
+// 占用未知,不得以设备 0 的占用冒充);Host room 同理(与设备无关,恒可测)。
+struct ContextMemorySnapshot {
+  std::uint64_t device_room_bytes = std::numeric_limits<std::uint64_t>::max();
+  std::uint64_t host_room_bytes = std::numeric_limits<std::uint64_t>::max();
+  // 会话 rank 数:第二工作区(双缓冲)仅单 rank 后继预计算可达,多 rank
+  // 估算不得计入,由装配层从执行会话显式传入(后端不读取 MPI 状态)。
+  std::size_t rank_count = 1;
+};
+ContextMemoryEstimate estimate_context_memory(const Options& options,
+                                              const ExecutionPlan& plan,
+                                              const ContextMemorySnapshot& snapshot,
+                                              bool norm_audit = false);
 
 // 可见设备数(HIP 构建来自 hipGetDeviceCount;stub 返回 0)。设备绑定
 // 在进入执行/查询上下文前经 resolve_device_id 一次性解析。

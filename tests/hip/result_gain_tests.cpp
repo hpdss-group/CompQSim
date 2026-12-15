@@ -14,11 +14,13 @@
 #include <vector>
 
 #include "backend/execution_context.hpp"
+#include "backend/hip/codec/planar_device_buffer.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "planner/planner.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
 #include "hip/support/group_harness.hpp"
+#include "hip/support/native_packet_fixture.hpp"
 #include "support/reference_sim.hpp"
 #include "communication/mpi_session.hpp"
 #include "compqsim/execution_session.hpp"
@@ -60,7 +62,6 @@ CompressedState mixed_state(const StateLayout& layout,
   CompressedState state(layout, session.rank, session.size);
   const bool native = options.codec != "raw";
   REQUIRE_NOTHROW(options.validate());
-  std::unique_ptr<ExecutionContext> encoder;
   for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
     const BlockId id = state.initial_block_id(k);
     const auto meta = raw_meta(layout);
@@ -74,22 +75,19 @@ CompressedState mixed_state(const StateLayout& layout,
       zero.meta.params = compression::ZeroParams{};
       state.publish(std::move(zero));
     } else if (native && id == 2) {
-      encoder = create_query_context(options, layout);
-      encoder->configure_trial(1.0 / 1024, false, 1);
-      encoder->upload_block(0, meta, reinterpret_cast<const std::byte*>(source), meta.payload_len);
-      // Power-of-two ABS and dyadic source give an independently known exact
-      // native reconstruction, while retaining a real PFPLraw packet.
-      const auto encoded = encoder->encode_block(0, layout.block_qubits);
-      REQUIRE(encoded.meta.codec == "pfpl_raw");
-      REQUIRE(encoded.meta.layout == (options.fidelity_layout == FidelityLayout::kInterleaved
-          ? compression::PayloadLayout::kAoS : compression::PayloadLayout::kPlanar));
+      namespace hip = backend::hip;
+      hip::checked(hipSetDevice(options.device_id), "select fixture device");
+      // Keep an independent, exactly reconstructible packet for both legacy
+      // working layouts and for the small blocks used by the stage tests.
+      const auto fixture =
+          test::make_native_packet_fixture(source, layout.block_amplitudes(), nullptr, 1.0f / 1024);
       compression::CompressedBlock block;
       block.id = id;
-      block.meta = encoded.meta;
-      block.payload = memory::MemoryManager::instance().allocate_payload(encoded.length);
-      encoder->persist(encoded,
-          memory::MemoryManager::instance().host_write(block.payload, encoded.length), encoded.length);
-      encoder->synchronize();
+      block.meta = fixture.meta;
+      auto& manager = memory::MemoryManager::instance();
+      block.payload = manager.allocate_payload(fixture.payload.size());
+      std::memcpy(manager.host_write(block.payload, fixture.payload.size()),
+                  fixture.payload.data(), fixture.payload.size());
       state.publish(std::move(block));
     } else {
       state.publish(memory::make_block(id, meta, source, meta.payload_len));
@@ -104,7 +102,7 @@ SimulationResult retained_result(const StateLayout& layout,
   const auto session = execution_session_info();
   Options options;
   options.device_id = session.local_rank;
-  options.codec = native ? "pfpl_raw" : "raw";
+  options.codec = native ? "native" : "raw";
   auto state = mixed_state(layout, values, options);
   state.set_reconstruction_gain(gain);
   return make_simulation_result(std::move(state), StageDistribution::initial(layout, session.size),
@@ -158,13 +156,13 @@ void check_storage(const SimulationResult& result, float gain, bool native) {
   CHECK(storage.block_count == 4);
   CHECK(storage.zero_blocks == 2);
   CHECK(storage.raw_blocks == (native ? 1 : 2));
-  CHECK(storage.interleaved_blocks == (native ? 1 : 0));
+  CHECK(storage.generic_blocks == (native ? 1 : 0));
   CHECK(storage.reconstruction_gain == gain);
   CHECK(storage.state_metadata_bytes == (gain == 1.0f ? 0 : 4));
-  CHECK(storage.serialized_state_bytes == storage.payload_bytes + 4 * 21 +
-        8 * storage.interleaved_blocks + storage.state_metadata_bytes);
+  CHECK(storage.serialized_state_bytes == storage.payload_bytes + 4 * 20 +
+        8 * storage.generic_blocks + storage.state_metadata_bytes);
 }
-std::vector<StateAmplitude> raw_state_values(const CompressedState& state) {
+std::vector<StateAmplitude> raw_state_values(CompressedState& state) {
   const auto& layout = state.layout();
   std::vector<StateAmplitude> values(std::size_t{1} << layout.num_qubits);
   for (BlockId id = 0; id < layout.num_blocks(); ++id) {
@@ -180,16 +178,22 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
                                    const Options& options, ExecutionContext& context,
                                    const CompressedState& source) {
   CompressedState destination(layout, 0, 1);
-  const StagePreparation prep = prepare_stage(stage, layout.block_qubits);
+  const PreparedGateGroup prep(stage, layout.block_qubits);
   BlockGroupIterator it(layout, stage.inner);
   context.set_valid_range(it.blocks_per_group() * layout.block_amplitudes());
-  context.configure_trial(0.0, true, layout.num_blocks());
+  compqsim::CompressionStageConfig exact_stage;
+  exact_stage.held_blocks = layout.num_blocks();
+  exact_stage.blocks_per_group = it.blocks_per_group();
+  exact_stage.rank_count = 1;
+  context.begin_compression_stage(exact_stage);
+  const auto capacity_bound = compression::max_encoded_bytes(options.codec, layout.block_qubits);
   for (std::uint64_t group = 0; group < it.group_count(); ++group) {
-    GroupOperation submitted(stage, prep, it, group, options, context,
-        test::group_inputs(source, it, group), {}, source.reconstruction_gain());
+    GroupOperation submitted(prep, it, group, options, context, capacity_bound,
+        test::group_inputs(source, it, group), false, source.reconstruction_gain());
     // The gain must survive moving a submitted operation before gate launch.
     GroupOperation op(std::move(submitted));
     while (!op.advance()) {}
+    context.end_group();
     for (auto& block : op.take_outputs()) destination.publish(std::move(block));
   }
   return destination;
@@ -274,20 +278,90 @@ TEST_CASE("host query cache and decode scratch are admitted and released",
   CHECK(manager.external_host_bytes() == before + cache_bytes);
 }
 
+// A remote alias as the very first query must charge the retained cache
+// (capacity) exactly like the ordinary-owner path, and release it with the
+// result. Synthetic state: block 0 = Host Raw owner, block 1 = identity
+// OrbitAlias onto block 0 (parity/phase/local_xor all zero), blocks 2/3 =
+// Zero; layout 6q/b4 with round-robin initial placement over >= 2 ranks.
+TEST_CASE("remote alias first query charges cache and destructor releases it",
+          "[result][budget][alias]") {
+  const auto session = execution_session_info();
+  if (session.size < 2) return;
+  const StateLayout layout(6, 4);
+  REQUIRE(layout.num_blocks() == 4);
+  std::vector<StateAmplitude> owner(layout.block_amplitudes());
+  for (std::size_t j = 0; j < owner.size(); ++j) {
+    owner[j] = {float(j) * .0625f - .5f, float(j % 4) * .25f - .375f};
+  }
+  Options options;
+  options.codec = "native";
+  options.device_id = session.local_rank;
+  options.host_memory_budget_mb = 64;
+
+  CompressedState state(layout, session.rank, session.size);
+  for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
+    const BlockId id = state.initial_block_id(k);
+    if (id == 0) {
+      state.publish(memory::make_block(id, raw_meta(layout), owner.data(),
+                                       raw_meta(layout).payload_len));
+    } else if (id == 1) {
+      compression::CompressedBlock alias;
+      alias.id = id;
+      alias.meta = raw_meta(layout);
+      alias.meta.codec = compression::kCodecOrbitAlias;
+      alias.meta.payload_len = 0;
+      alias.meta.params = compression::OrbitAliasParams{0, 0, 0, 0};
+      state.publish(std::move(alias));
+    } else {
+      compression::CompressedBlock zero;
+      zero.id = id;
+      zero.meta = raw_meta(layout);
+      zero.meta.codec = compression::kCodecZero;
+      zero.meta.payload_len = 0;
+      zero.meta.params = compression::ZeroParams{};
+      state.publish(std::move(zero));
+    }
+  }
+
+  auto& manager = memory::MemoryManager::instance();
+  const std::uint64_t before_construct = manager.external_host_bytes();
+  const std::uint64_t cache_bytes =
+      layout.block_amplitudes() * sizeof(StateAmplitude);
+  {
+    auto result = make_simulation_result(
+        std::move(state), StageDistribution::initial(layout, session.size), 0.0,
+        RunStats{}, options, communication::allocate_run_id());
+    // Construction charges only the remote-alias index (no cache yet);
+    // the first alias query must add exactly the retained cache on top.
+    const std::uint64_t before = manager.external_host_bytes();
+    CHECK(before > before_construct);
+    // First-ever query is the remote alias block (identity rotation of the
+    // owner block): the retained cache must be charged immediately.
+    CHECK(result.amplitude(layout.block_amplitudes()) ==
+          C(owner[0].real(), owner[0].imag()));
+    CHECK(manager.external_host_bytes() == before + cache_bytes);
+    // The ordinary owner block reuses the same single-block cache charge.
+    CHECK(result.amplitude(0) == C(owner[0].real(), owner[0].imag()));
+    CHECK(manager.external_host_bytes() == before + cache_bytes);
+  }
+  // 析构同时清账索引与缓存,回构造前基线。
+  CHECK(manager.external_host_bytes() == before_construct);
+}
+
 TEST_CASE("stage norm gain reaches every decoded codec before gates and survives replay",
           "[hip][compression][stage-norm]") {
   REQUIRE(execution_session_info().size == 1);
   Options options;
   options.device_id = 0;
-  options.codec = "pfpl_raw";
+  options.codec = "native";
   const auto layout_kind = GENERATE(FidelityLayout::kInterleaved, FidelityLayout::kPlanar);
   options.fidelity_layout = layout_kind;
   options.block_qubits = 11;
   options.group_qubits = 12;
   const auto circuit = CircuitBuilder(13).x(0).cnot(0, 11).cnot(1, 12).z(11).build();
-  const auto planned = plan(circuit, options);
+  const auto planned = plan(circuit, options, 1);
   REQUIRE(planned.stages.size() >= 2);
-  auto context = create_execution_context(options, planned);
+  auto context = create_execution_context(options, planned, {}, compression::RuntimeSwitches{});
   const auto initial = artificial_values(planned.layout, true);
   auto state = mixed_state(planned.layout, initial, options);
   state.set_reconstruction_gain(1.234567f);

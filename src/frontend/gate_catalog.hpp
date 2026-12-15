@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -13,48 +14,47 @@
 
 namespace compqsim::frontend {
 
+enum class GateMixing { kNone, kFirst, kSecond, kBoth };
+enum class GateCondition { kNone, kAll, kFirst };
+
+// -std=c++17 严格模式下 <cmath> 不保证提供 M_PI,全仓统一此定义。
+inline constexpr double kPi = 3.14159265358979323846;
+// 位编号 uint32_t:数量、长度与累计偏移用 size_t 累加,上限 2^32,超限报错。
+inline constexpr std::size_t kMaxBitCount = std::size_t{1} << 32;
+
 struct GateSpec {
   const char* name;      // 规范名（与枚举名一致），用于诊断与 dump
   unsigned arity;        // 作用的 qubit 数
   unsigned num_params;   // 有效参数个数（params[0..num_params-1]）
+  bool diagonal;         // 对角门(条件位为全部触位)
+  GateMixing mixing;     // 需共同访问伙伴振幅的位
+  GateCondition condition;
 };
 
-// GateType 是否为已知枚举值（防手写 static_cast 越界值）。
-inline bool gate_type_is_valid(GateType type) {
-  switch (type) {
-    case GateType::X:
-    case GateType::Y:
-    case GateType::Z:
-    case GateType::H:
-    case GateType::S:
-    case GateType::T:
-    case GateType::RX:
-    case GateType::RY:
-    case GateType::RZ:
-    case GateType::CX:
-    case GateType::CZ:
-    case GateType::SWAP:
-    case GateType::I:
-    case GateType::SDG:
-    case GateType::TDG:
-    case GateType::P:
-    case GateType::U3:
-      return true;
-  }
-  return false;
-}
-
-// 返回 GateType 的签名；type 不在已知枚举值内时抛 std::invalid_argument。
+// GateType values are consecutive, starting at X = 0.
 inline const GateSpec& gate_spec(GateType type) {
   static constexpr GateSpec kSpecs[] = {
-      {"X", 1, 0},   {"Y", 1, 0},    {"Z", 1, 0},   {"H", 1, 0},
-      {"S", 1, 0},   {"T", 1, 0},    {"RX", 1, 1},  {"RY", 1, 1},
-      {"RZ", 1, 1},  {"CX", 2, 0},   {"CZ", 2, 0},  {"SWAP", 2, 0},
-      {"I", 1, 0},   {"SDG", 1, 0},  {"TDG", 1, 0}, {"P", 1, 1},
-      {"U3", 1, 3},
+      {"X", 1, 0, false, GateMixing::kFirst, GateCondition::kNone},
+      {"Y", 1, 0, false, GateMixing::kFirst, GateCondition::kNone},
+      {"Z", 1, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"H", 1, 0, false, GateMixing::kFirst, GateCondition::kNone},
+      {"S", 1, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"T", 1, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"RX", 1, 1, false, GateMixing::kFirst, GateCondition::kNone},
+      {"RY", 1, 1, false, GateMixing::kFirst, GateCondition::kNone},
+      {"RZ", 1, 1, true, GateMixing::kNone, GateCondition::kAll},
+      {"CX", 2, 0, false, GateMixing::kSecond, GateCondition::kFirst},
+      {"CZ", 2, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"SWAP", 2, 0, false, GateMixing::kBoth, GateCondition::kNone},
+      {"I", 1, 0, false, GateMixing::kNone, GateCondition::kNone},
+      {"SDG", 1, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"TDG", 1, 0, true, GateMixing::kNone, GateCondition::kAll},
+      {"P", 1, 1, true, GateMixing::kNone, GateCondition::kAll},
+      {"U3", 1, 3, false, GateMixing::kFirst, GateCondition::kNone},
   };
   const auto index = static_cast<unsigned>(type);
-  if (!gate_type_is_valid(type)) {
+  static_assert(std::size(kSpecs) == static_cast<unsigned>(GateType::U3) + 1);
+  if (index >= std::size(kSpecs)) {
     throw std::invalid_argument("compqsim: unknown gate type (enum value " +
                                 std::to_string(index) + ")");
   }
@@ -65,10 +65,6 @@ inline const GateSpec& gate_spec(GateType type) {
 // 双位门操作数不同。Builder/parser 追加每个门时调用（配合共享追加函数，
 // 避免整条电路重复扫描）；电路级元数据检查由 validate_circuit 在最终边界完成。
 inline void check_gate_op(const GateOp& op, std::size_t num_qubits) {
-  if (!gate_type_is_valid(op.type)) {
-    throw std::invalid_argument("compqsim: unknown gate type (enum value " +
-                                std::to_string(static_cast<unsigned>(op.type)) + ")");
-  }
   const GateSpec& spec = gate_spec(op.type);
   if (op.qubits.size() != spec.arity) {
     throw std::invalid_argument(std::string("compqsim: gate ") + spec.name +

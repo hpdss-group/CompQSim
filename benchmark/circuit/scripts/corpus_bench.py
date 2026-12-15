@@ -79,8 +79,10 @@ def classify(rc: int, stderr_text: str, runner_record: dict | None,
     return "runtime_error", reason or f"mpirun exit {rc}"
 
 ROOT = Path(__file__).resolve().parents[3]
-PROFILES = ("triangle-aos", "triangle-soa", "rss-aos", "rss-soa")
-CODEC = "pcodec"
+PROFILES = ("triangle-aos", "rss-aos")
+CODEC = "native"
+ARCHIVED_PROFILES = ("triangle-aos", "triangle-soa", "rss-aos", "rss-soa")
+ARCHIVED_CODECS = ("pfpl_raw", "pcodec")
 GOOD_STATUSES = {"success", "accuracy_failed"}
 
 
@@ -269,7 +271,7 @@ def benchmark_command(job, config, args, reference, output, meta):
     command.extend(args.mpirun_arg)
     command += [str(Path(args.runner).resolve()), "--qasm", job["absolute_qasm"],
                 "--meta", str(meta), "--fidelity-profile", config["id"], "--codec", CODEC,
-                "--abs-budget", repr(args.abs_budget), "--warmup", str(args.warmup),
+                "--fidelity-budget", repr(args.fidelity_budget), "--warmup", str(args.warmup),
                 "--repeats", str(args.repeats), "--verify", "ref-h",
                 "--state-format", "binary-fp64", "--state-file", str(reference),
                 "--label", f"{job['case']}.{config['id']}", "--out", str(output)]
@@ -284,10 +286,36 @@ def classify_outcome(rc, stderr, runner_record, timed_out):
     return classify(rc, stderr, runner_record, timed_out)
 
 
-def validate_config(record, config, args, plan):
+def runner_compression_config(args):
+    """读取 runner 探针的结构化输出;不经 mpirun,不启动 MPI/HIP 会话。"""
+    command = [str(Path(args.runner).resolve()), "--print-compression-config"]
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise ValueError(f"runner compression-config probe failed rc={proc.returncode}: "
+                         f"{proc.stderr.strip()[-500:]}")
+    for line in reversed(proc.stdout.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            description = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(description, dict) and "entries" in description:
+            if not description.get("ok"):
+                raise ValueError(f"runner compression configuration is invalid: "
+                                 f"{description.get('error', '')}")
+            return description
+    raise ValueError("runner compression-config probe emitted no structured description")
+
+
+def validate_config(record, config, args, plan, compression_config=None):
     actual = record["config"]
-    expected = {"codec": CODEC, "fidelity_profile": config["id"], "abs_budget": args.abs_budget,
-                "fidelity_target": 1.0 - args.abs_budget,
+    if compression_config is not None and actual.get("compression_config") != compression_config:
+        raise ValueError("runner compression configuration differs from the frozen run identity "
+                         "(missing or changed effective compression switches)")
+    expected = {"codec": CODEC, "fidelity_profile": config["id"], "fidelity_budget": args.fidelity_budget,
+                "fidelity_target": 1.0 - args.fidelity_budget,
                 "fidelity_accumulation": "rss_empirical" if config["id"].startswith("rss-") else "triangle",
                 "fidelity_layout": "planar" if config["id"].endswith("-soa") else "interleaved",
                 "workspace_layout": "soa" if config["id"].endswith("-soa") else "aos",
@@ -365,8 +393,9 @@ def summarize(args, jobs):
     for path in sorted((root / "records").glob("*.json")):
         rec = json.loads(path.read_text())
         codec = rec.get("codec", "pfpl_raw")  # The original protocol fixed Raw implicitly.
-        if (rec.get("schema") != "compqsim.corpus-point/2" or rec.get("config_id") not in PROFILES
-                or codec not in ("pfpl_raw", CODEC)):
+        profiles = PROFILES if codec == CODEC else ARCHIVED_PROFILES
+        if (rec.get("schema") != "compqsim.corpus-point/2" or rec.get("config_id") not in profiles
+                or (codec != CODEC and codec not in ARCHIVED_CODECS)):
             raise ValueError("different corpus schema/profile/codec requires its matching archived summarizer")
         codecs.add(codec)
         if len(codecs) != 1:
@@ -402,15 +431,18 @@ def summarize(args, jobs):
     groups = defaultdict(list)
     for job in jobs:
         groups[(job["family"], job["view"], job["parameter_status"])].append(job)
+    summary_codec = next(iter(codecs), CODEC)
+    profiles = PROFILES if summary_codec == CODEC else ARCHIVED_PROFILES
+    expected = len(jobs)*len(profiles)
     summaries = []
     for key, members in sorted(groups.items()):
         cases = {j["case"] for j in members}
-        for config in configurations():
-            rows = [lookup[(c, config["id"])] for c in cases if (c, config["id"]) in lookup]
+        for profile in profiles:
+            rows = [lookup[(c, profile)] for c in cases if (c, profile) in lookup]
             measured = [r for r in rows if "storage_fraction_mean" in r]
             eligible = [r for r in measured if r["quality_eligible"]]
             summary = {"family": key[0], "view": key[1], "parameter_status": key[2],
-                       "config_id": config["id"], "expected": len(members),
+                       "config_id": profile, "expected": len(members),
                        "recorded": len(rows), "measured": len(measured), "quality_eligible": len(eligible),
                        "missing": len(members)-len(rows),
                        "statuses": dict(Counter(r["status"] for r in rows)),
@@ -418,7 +450,7 @@ def summarize(args, jobs):
                        "eligible_only": aggregate(eligible, by_case)}
             summaries.append(summary)
     atomic_json(root / "summary.json", {"schema": "compqsim.corpus-summary/2",
-                "generated_utc": utc(), "codec": next(iter(codecs), CODEC), "expected_points": len(jobs)*len(PROFILES),
+                "generated_utc": utc(), "codec": summary_codec, "expected_points": expected,
                 "recorded_points": len(records), "statuses": dict(Counter(r["status"] for r in records)),
                 "groups": summaries})
     for name, rows in (("per-run.csv", sample_rows), ("per-circuit.csv", detail)):
@@ -427,28 +459,29 @@ def summarize(args, jobs):
             writer = csv.DictWriter(stream, columns)
             writer.writeheader()
             writer.writerows(rows)
-    print(json.dumps({"recorded": len(records), "expected": len(jobs)*len(PROFILES),
+    print(json.dumps({"recorded": len(records), "expected": expected,
                       "statuses": dict(Counter(r["status"] for r in records))}), flush=True)
 
 
 def freeze_manifest(args, selection, jobs):
     results = Path(args.results)
-    pipeline = os.environ.get("COMPQSIM_S3_PIPELINE", "1")
-    if pipeline not in ("0", "1"):
-        raise ValueError("COMPQSIM_S3_PIPELINE must be 0 or 1")
     identity = {"selection_sha256": sha256_file(args.selection),
                 "runner_sha256": sha256_file(args.runner),
                 "reference_exporter_sha256": sha256_file(args.reference_exporter),
                 "driver_sha256": sha256_file(__file__),
                 "native_planner_defaults": True, "final_state_only": True,
-                "codec": CODEC, "s3_pipeline": pipeline,
-                "warmup": args.warmup, "repeats": args.repeats, "abs_budget": args.abs_budget,
+                "codec": CODEC,
+                "compression_config": runner_compression_config(args),
+                "warmup": args.warmup, "repeats": args.repeats, "fidelity_budget": args.fidelity_budget,
                 "mpirun": str(Path(args.mpirun).resolve()), "mpirun_args": args.mpirun_arg,
                 "env": {k: os.environ.get(k) for k in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
                         "OMP_NUM_THREADS", "LD_LIBRARY_PATH", "HSA_FORCE_FINE_GRAIN_PCIE")}}
     path = results / "run_manifest.json"
     if path.exists():
         saved = json.loads(path.read_text())
+        if "compression_config" not in saved.get("identity", {}):
+            raise ValueError("saved run manifest has no compression configuration evidence; "
+                             "resume requires a new result directory")
         if saved["identity"] != identity:
             raise ValueError("run identity differs; resume requires identical binaries and protocol")
         return saved
@@ -465,7 +498,8 @@ def freeze_manifest(args, selection, jobs):
 
 
 def run_matrix(args, selection, all_jobs, selected):
-    freeze_manifest(args, selection, all_jobs)
+    manifest = freeze_manifest(args, selection, all_jobs)
+    compression_config = manifest["identity"]["compression_config"]
     results = Path(args.results)
     for job in selected:
         reference, ref_meta = ensure_reference(job, args)
@@ -482,6 +516,18 @@ def run_matrix(args, selection, all_jobs, selected):
                 existing = json.loads(record_path.read_text())
                 if existing["status"] not in GOOD_STATUSES:
                     raise RuntimeError(f"previous fatal result retained: {job_id}; investigate before proceeding")
+                # Re-validate the saved record against the frozen identity:
+                # historical records lack compression configuration evidence
+                # and must not be silently resumed into a new experiment.
+                try:
+                    saved_record = existing.get("runner_record")
+                    if saved_record is None:
+                        raise ValueError("saved record has no runner record")
+                    validate_config(saved_record, config, args, plan, compression_config)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"previous result cannot be verified against the frozen identity: "
+                        f"{job_id}: {exc}; resume requires a new result directory") from exc
                 print(f"RESUME {job_id}", flush=True)
                 continue
             attempt = unique_attempt(results / "runs" / job_id)
@@ -496,18 +542,18 @@ def run_matrix(args, selection, all_jobs, selected):
                 try:
                     if runner_record is None:
                         raise ValueError("runner emitted no structured result")
-                    validate_config(runner_record, config, args, plan)
+                    validate_config(runner_record, config, args, plan, compression_config)
                     if runner_record["source"]["qasm_sha256"] != job["qasm_sha256"]:
                         raise ValueError("runner input hash mismatch")
                     if runner_record["source"]["reference_sha256"] != ref_meta["sha256"]:
                         raise ValueError("runner reference hash mismatch")
-                    samples = extract_samples(runner_record, args.repeats, job["qubits"], 1.0 - args.abs_budget,
+                    samples = extract_samples(runner_record, args.repeats, job["qubits"], 1.0 - args.fidelity_budget,
                                               expected_stages=plan["stages"])
                     status = "success" if all(s["quality_eligible"] for s in samples) else "accuracy_failed"
                 except (KeyError, TypeError, ValueError) as exc:
                     status, reason = "data_error", str(exc)
             record = {"schema": "compqsim.corpus-point/2", "case": job["case"], "family": job["family"],
-                      "config_id": config["id"], "codec": CODEC, "abs_budget": args.abs_budget,
+                      "config_id": config["id"], "codec": CODEC, "fidelity_budget": args.fidelity_budget,
                       "qasm_sha256": job["qasm_sha256"], "reference_sha256": ref_meta["sha256"],
                       "status": status, "failure_reason": reason, "rc": rc, "duration_s": duration,
                       "command": command, "plan": plan, "samples": samples,
@@ -536,15 +582,15 @@ def main():
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--abs-budget", type=float, default=.001)
+    parser.add_argument("--fidelity-budget", type=float, default=.001)
     parser.add_argument("--mpirun", default="/opt/mpi/bin/mpirun")
     parser.add_argument("--mpirun-arg", action="append", default=[])
     args = parser.parse_args()
     if args.reference_workers < 1 or args.reference_workers > 8 or args.repeats < 1 or args.warmup < 0:
         parser.error("workers must be 1..8, repeats positive and warmup nonnegative")
-    if (not math.isfinite(args.abs_budget) or not 0 <= args.abs_budget < 1 or
-            (args.abs_budget > 0 and 1.0 - args.abs_budget == 1.0)):
-        parser.error("--abs-budget must be zero or a finite value in (0,1) with representable H<1")
+    if (not math.isfinite(args.fidelity_budget) or not 0 <= args.fidelity_budget < 1 or
+            (args.fidelity_budget > 0 and 1.0 - args.fidelity_budget == 1.0)):
+        parser.error("--fidelity-budget must be zero or a finite value in (0,1) with representable H<1")
     selection, jobs = selection_jobs(args.selection)
     selected = pilot_jobs(jobs) if args.pilot else jobs
     if args.only_case:

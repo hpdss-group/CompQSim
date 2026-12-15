@@ -15,17 +15,11 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
+
+#include "core/schedule_math.hpp"
 
 namespace compqsim {
-
-// executor 分配策略。kRoundRobin = group mod R(默认);
-// kRoundRobinShifted = (group + 1) mod R —— 测试专用:同为窗口内排列,
-// 用于证明计算结果与调度公式解耦(经 detail::simulate_spmd 显式参数
-// 注入,无进程级全局状态)。
-enum class ExecutorPolicy : std::uint8_t {
-  kRoundRobin = 0,
-  kRoundRobinShifted,
-};
 
 class WindowSchedule {
  public:
@@ -43,9 +37,7 @@ class WindowSchedule {
   std::uint64_t end_group() const noexcept { return first_ + count_; }
   // 绝对组号 → executor rank(对任意组号良定义;窗口内组由驱动保证)。
   int executor(std::uint64_t group) const noexcept {
-    const std::uint64_t shifted =
-        policy_ == ExecutorPolicy::kRoundRobin ? group : group + 1;
-    return static_cast<int>(shifted % static_cast<std::uint64_t>(rank_count_));
+    return executor_rank(group, rank_count_, policy_);
   }
 
   // 契约 2:取本快照的前 count 组作为缩窗(executor 分配保持不变)。
@@ -64,7 +56,12 @@ class WindowSchedule {
 class WindowScheduler {
  public:
   explicit WindowScheduler(int rank_count, ExecutorPolicy policy = ExecutorPolicy::kRoundRobin)
-      : rank_count_(rank_count), policy_(policy) {}
+      : rank_count_(rank_count), policy_(policy) {
+    // rank_count < 1 时 executor_rank 的取模为未定义行为(同类守卫见
+    // StageDistribution/stage_block_bound),构造期即拒绝。
+    if (rank_count < 1)
+      throw std::invalid_argument("compqsim: WindowScheduler: rank_count < 1");
+  }
 
   // 候选窗口组数 = min(remaining, R)(每 executor 至多一组)。
   std::uint64_t candidate_count(std::uint64_t remaining_groups) const noexcept {

@@ -8,12 +8,12 @@
 //   - block_qubits:持久分块位宽 b;0 ⇒ min(n, 16)。
 //   - group_qubits:工作集总位宽上限(= b + 额外高位数);0 ⇒ min(n, 22)。
 //     工作集字节 = 8 * 2^group_qubits。
-//   - codec:pfpl_raw / pfpl_xor / pcodec，默认 pcodec；四种策略/布局
-//     共用同一控制流程。"raw" 只供内部精确存储、回退与参考计算使用。
+//   - codec:默认 native，使用 CompQSim 原生压缩。"raw" 供内部精确
+//     存储、回退与参考计算使用。
 //   - fidelity_strategy / fidelity_layout:triangle 或 RSS，AoS 或 SoA，
 //     恰好四种组合；默认 triangle/AoS。
 //   - fidelity_error_budget:唯一的无量纲误差预算；目标 H = 1 - budget。
-//     原始 double 直接生成物理 ABS 初值，不从 H 反推。0 请求精确回退。
+//     控制器直接使用此预算。原生路径要求正预算；精确存储显式使用 raw 编解码器。
 //   - device_memory_budget_mb:设备显存预算(MiB);0 ⇒ 按设备当前空闲。
 //   - host_memory_budget_mb:Host 内存预算(MiB):会话内本 rank 的 Host 层
 //     总占用(持久载荷池+池空闲保留+pinned staging+查询缓存+查询解码
@@ -42,7 +42,7 @@ struct Options {
   int device_id = -1;
   std::size_t block_qubits = 0;
   std::size_t group_qubits = 0;
-  std::string codec = "pcodec";
+  std::string codec = "native";
   double fidelity_error_budget = .001;
   FidelityLayout fidelity_layout = FidelityLayout::kInterleaved;
   FidelityStrategy fidelity_strategy = FidelityStrategy::kTriangle;
@@ -51,6 +51,9 @@ struct Options {
   std::size_t aggregate_blocks = 8;
   std::uint64_t aggregate_bytes = std::uint64_t{4} << 20;  // 4 MiB
   std::size_t window_host_budget_mb = 0;
+  // Optional phase-template hints file. Empty = no logical template hints.
+  // The file content participates in the cross-rank startup digest.
+  std::string template_hints_path;
 
   double fidelity_target() const noexcept { return 1.0 - fidelity_error_budget; }
 

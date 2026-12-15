@@ -1,42 +1,39 @@
 # 压缩配置
 
-`--fidelity-profile` 选择控制策略和布局，`--codec` 选择 `pfpl_raw`、`pfpl_xor` 或 `pcodec`。四种配置均支持这三个压缩器，默认 `triangle-aos` 和 `pcodec`。
+`--codec native` 指定 CompQSim 原生压缩，也是省略该选项时的默认值。`--fidelity-profile` 选择角度累计方式和门工作布局，默认 `triangle-aos`。
 
-| 配置 | 角度累计 | 门工作区与压缩布局 | 末段处理 |
-| --- | --- | --- | --- |
-| `triangle-aos` | 测得角度直接累加 | 实虚交错 | 满足条件时精炼末包，保留首次末段重试规则 |
-| `triangle-soa` | 同上 | 实虚双平面 | 同上 |
-| `rss-aos` | 测得角度的平方和开根 | 实虚交错 | 调整已有可行增益，沿用压缩载荷 |
-| `rss-soa` | 同上 | 实虚双平面 | 同上 |
+| 配置 | 角度累计 | 门工作区 |
+| --- | --- | --- |
+| `triangle-aos` | 测得角度直接累加 | 实虚交错 |
+| `rss-aos` | 测得角度的平方和开根 | 实虚交错 |
+| `triangle-soa` | 测得角度直接累加 | 实虚双平面 |
+| `rss-soa` | 测得角度的平方和开根 | 实虚双平面 |
+
+原生有损路径是唯一有损路径，无需加载任何环境配置：支持单卡与多卡、`triangle`/`rss` 两种角度累计，由阶段数值界统一认证。超出原生几何域或预算不合法时直接报错；精确执行显式使用 `--codec raw`。旧实验环境变量已被代码主动拒绝，加载它们会直接报错。
 
 ## 预算与验收
 
-`--abs-budget` 默认 `0.001`，目标为 `H = 1 - budget`。预算范围为 `[0,1)`，零预算走精确回退。CLI 拒绝使 H 舍入为 1 的非零预算。保真度配置保存策略、布局和原始预算，H 目标由预算派生。
+`--fidelity-budget` 默认 `0.001`，目标为 `H = 1 - budget`。原生压缩要求预算在 `(0,1)` 内（零预算被拒绝），精确执行使用 `--codec raw`；CLI 拒绝使 H 舍入为 1 的预算。保真度配置保存策略、布局和原始预算，H 目标由预算派生。
 
-多阶段的物理 ABS 初值为 `budget * exp2(-0.5 * n)`。单阶段首包按可用角度预算选初值。每次试算从已提交输入出发，真实解码候选包并测量质量，验收后才提交。拒绝时保留原输入重试。范数增益随状态保存，计入完整包字节，并在后续门运算前应用。
+直接预算路径从各阶段剩余角度和范数预算生成窗口约束。压缩器对候选重建计算范数、重叠与残差，窗口超额时可以局部修补或写入精确包。认证模式汇总最终包的质量统计，供阶段账本和后续预算使用。共用范数增益随提交态保存，并在后续物化时应用。
 
-参考态用于独立验收。累加策略基于角度三角不等式，浮点测量与门舍入尚无端到端误差证明。RSS 是经验模型，历史反例见下文。
+累加的方向界来自角度三角不等式。RSS 的概率结论依赖最终提交压缩误差的方向分布。设备浮点误差和独立参考态验收属于实际运行的校验。
 
 ## 编解码边界
 
-AoS 使用一条实虚交错流，SoA 使用两个标量平面。CompQSim 链接固定 hipPFPL 的 FP32 接口。Pcodec 每条标量流至少为 16 KiB，且须为 16 KiB 的整数倍，否则走精确回退。内部 Raw 和 Zero 用于精确存储与回退。
+原生压缩器在 HIP 上编解码。通用包保存量化标签，并按实际字节选择无损表示。符合结构条件的窗口可以采用相位模板、常值或稀疏包、实值编码和精确别名。内部 Raw 和 Zero 用于精确存储与回退。
 
-标量 Pcodec 使用私有流，FP32 批接口借用调用方的 HIP 流。hipPFPL 提供包容量、设备工作区和锁页 Host 工作区的估算。压缩沿用原 PFPL 量化和网格，实际解码越过 ABS 界时精确回退。
-
-固定 ABS、裸 RMS、混合提案、抖动、门数预算和分平面双容差等研究入口已退役，旧参数显式报错。历史 PTD、PQG1/PQG2 包由归档程序读取。
+现行 CLI 接受 `native`。旧压缩器参数和实验控制选项会显式报错。历史结果和历史码流应配套原归档二进制复核。
 
 ## 实现与测试入口
 
 | 位置 | 职责 |
 | --- | --- |
-| `fidelity_policy.hpp`、`error_control.*` | 角度表达式、预算、候选验收、重试和首包初值 |
-| `dynamic_lambda.hpp`、`compensated_response.hpp` | 未补偿和补偿响应的容差提案 |
-| `norm_gain.hpp`、`compensated_sum.hpp`、`invalid_recovery.hpp` | 增益与舍入界、稳定质量归约、无效候选恢复 |
-| `terminal_gain_target.hpp` | RSS 末段增益调整 |
-| `window_driver.cpp` | 汇总阶段质量、提交候选、拒绝后重放 |
-| `planar_codec.*`、`execution_context.hip` | 布局、编解码、质量测量、工作区及增益应用 |
+| `fidelity_policy.hpp`、`error_control.*` | 角度、范数和跨阶段预算 |
+| `stage_fidelity.hpp`、`window_driver.cpp` | 窗口约束、阶段质量汇总、验收与提交 |
+| `codec/`（含 `engine/`）、`session/execution_context.hip` | 编解码、结构选择、质量测量和增益应用 |
 | `block_format.*`、`native_packet.hpp`、`wire_format.*` | 包校验、编码身份和存储及传输字节 |
-| `options`、`plan_digest`、`circuit_bench`、`cmake/hippfpl.cmake` | 参数、执行身份、独立验收记录和依赖固定 |
+| `options`、`plan_digest`、`circuit_bench` | 参数、执行身份和独立验收记录 |
 
 相关测试见[覆盖说明](../tests/COVERAGE.md)，构建见[开发指南](development.md)。
 

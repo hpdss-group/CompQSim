@@ -1,7 +1,8 @@
-// 线格式 v2 契约测试(HIP/MPI-free):注册表、信封大小、往返保真、
-// 上界公式、畸形拒绝、打包阈值(K/B 与单大块独立成包)。
+// 线格式 v3 契约测试(HIP/MPI-free):注册表、信封大小、AoS 单载荷、
+// b>16 子包目录、往返保真、上界公式、畸形拒绝、打包阈值(K/B 与单大块独立成包)。
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -10,6 +11,8 @@
 
 #include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
+#include "compression/envelope_format.hpp"
+#include "compression/native_packet.hpp"
 #include "memory/memory_manager.hpp"
 
 namespace comm = compqsim::communication;
@@ -27,37 +30,23 @@ cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t le
   return mem::make_block(id, meta, fill, len);
 }
 
-cf::CompressedBlock planar_block(std::uint64_t id, double eb, std::uint32_t len) {
-  cf::BlockMeta meta;
-  meta.codec = cf::kCodecPFPLRaw;
-  meta.amplitude_count = 4096;
-  meta.payload_len = len;
-  cf::PlanarParams params;
-  meta.layout = cf::PayloadLayout::kPlanar;
-  for (auto& plane : params.planes) {
-    plane.kind = cf::PlaneKind::kNative;
-    plane.error_bound = static_cast<double>(static_cast<float>(eb));
-    plane.payload_len = len / 2;
-  }
-  meta.params = params;
-  return mem::make_block(id, meta, std::byte{0x7}, len);
-}
-
 void put_le(std::byte* data, std::uint64_t value, unsigned width) {
   for (unsigned i = 0; i < width; ++i)
     data[i] = std::byte((value >> (8 * i)) & 0xff);
 }
 
-// Structurally valid PFPLRaw envelope; bitstream decoding is tested on HIP.
+// Structurally valid native AoS envelope; bitstream decoding is tested on HIP.
 cf::CompressedBlock interleaved_block(std::uint64_t id) {
   cf::BlockMeta meta;
-  meta.codec = cf::kCodecPFPLRaw;
+  meta.codec = cf::kCodecNative;
   meta.amplitude_count = 4096;
   const double eb = double(0.000001f);
   meta.params = cf::InterleavedParams{eb};
   meta.payload_len = 84;
   auto block = mem::make_block(id, meta, std::byte{0}, meta.payload_len);
   auto* bytes = mem::MemoryManager::instance().host_write(block.payload, meta.payload_len);
+  // Native header: raw extent u64, bound bits u32 at 8, legacy word at 12,
+  // then a 2-entry directory for 32768 raw bytes.
   put_le(bytes, 32768, 8);
   const float f = float(eb);
   std::uint32_t bound = 0;
@@ -68,7 +57,55 @@ cf::CompressedBlock interleaved_block(std::uint64_t id) {
   return block;
 }
 
-// 指针视图(存储由调用点持有;encode/pack 仅在调用内解引用)。
+// One structural native packet stream with 32 one-byte chunks.
+std::vector<std::byte> structural_stream(std::uint64_t raw_bytes, float bound) {
+  const std::size_t chunks = std::size_t((raw_bytes + 16383) / 16384);
+  std::vector<std::byte> out(16 + 2 * chunks + chunks);
+  put_le(out.data(), raw_bytes, 8);
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &bound, sizeof(bits));
+  put_le(out.data() + 8, bits, 4);
+  for (std::size_t i = 0; i < chunks; ++i) {
+    put_le(out.data() + 16 + 2 * i, 1, 2);
+    out[16 + 2 * chunks + i] = std::byte{0};
+  }
+  return out;
+}
+
+// b=17 block payload: uint32 chunk_count + two {u32 offset, f32 bound} entries
+// followed by two structural 2^16-amplitude streams.
+std::vector<std::byte> chunked_payload(float first_bound, float second_bound) {
+  constexpr std::uint64_t chunk_raw = std::uint64_t(1) << 19;
+  const auto first = structural_stream(chunk_raw, first_bound);
+  const auto second = structural_stream(chunk_raw, second_bound);
+  const std::size_t header = cf::kNativeChunkCountBytes + 2 * cf::kNativeChunkDirectoryEntryBytes;
+  std::vector<std::byte> out(header + first.size() + second.size());
+  put_le(out.data(), 2, 4);
+  put_le(out.data() + 4, header, 4);
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &first_bound, sizeof(bits));
+  put_le(out.data() + 8, bits, 4);
+  put_le(out.data() + 12, header + first.size(), 4);
+  std::memcpy(&bits, &second_bound, sizeof(bits));
+  put_le(out.data() + 16, bits, 4);
+  std::copy(first.begin(), first.end(), out.begin() + header);
+  std::copy(second.begin(), second.end(), out.begin() + header + first.size());
+  return out;
+}
+
+cf::CompressedBlock chunked_block(std::uint64_t id, float first_bound, float second_bound) {
+  cf::BlockMeta meta;
+  meta.codec = cf::kCodecNative;
+  meta.amplitude_count = 1u << 17;
+  meta.params = cf::InterleavedParams{double(std::max(first_bound, second_bound))};
+  const auto payload = chunked_payload(first_bound, second_bound);
+  meta.payload_len = static_cast<std::uint32_t>(payload.size());
+  auto block = mem::make_block(id, meta, std::byte{0}, meta.payload_len);
+  std::memcpy(mem::MemoryManager::instance().host_write(block.payload, meta.payload_len),
+              payload.data(), payload.size());
+  return block;
+}
+
 std::vector<const cf::CompressedBlock*> ptrs_of(const std::vector<cf::CompressedBlock>& bs) {
   std::vector<const cf::CompressedBlock*> out;
   out.reserve(bs.size());
@@ -80,33 +117,28 @@ std::vector<const cf::CompressedBlock*> ptrs_of(const std::vector<cf::Compressed
 
 }  // namespace
 
-TEST_CASE("four-profile storage codecs retain wire ids and reject retired codecs", "[wire]") {
-  CHECK(comm::codec_to_code("raw") == 0);
-  CHECK(comm::codec_to_code("pfpl_raw") == 3);
-  CHECK(comm::codec_to_code("zero") == 6);
-  CHECK(comm::codec_to_code("pfpl_xor") == 4);
-  CHECK(comm::codec_to_code("pcodec") == 5);
-  CHECK(comm::codec_from_code(0) == "raw");
-  CHECK(comm::codec_from_code(3) == "pfpl_raw");
-  CHECK(comm::codec_from_code(6) == "zero");
-  CHECK(comm::codec_from_code(4) == "pfpl_xor");
-  CHECK(comm::codec_from_code(5) == "pcodec");
-  for (const auto* retired : {"hipsz", "pfpl"})
-    CHECK_THROWS_AS(comm::codec_to_code(retired), std::runtime_error);
-  for (const auto code : {1, 2, 255})
-    CHECK_THROWS_AS(comm::codec_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
-}
-
-TEST_CASE("envelope sizes follow the four-profile storage layouts", "[wire]") {
+TEST_CASE("active packet formats preserve their wire ids and envelope sizes", "[wire]") {
+  constexpr struct { const char* codec; std::uint8_t id; std::size_t bytes; } formats[] = {
+      {"raw", 0, 20}, {"native", 3, 28}, {"zero", 6, 20}, {"index_template", 10, 20},
+      {"real_projection", 11, 28}, {"orbit_alias", 12, 41}};
   cf::BlockMeta meta;
-  CHECK(comm::envelope_header_size(meta) == 21);
-  meta.codec = cf::kCodecPFPLRaw;
-  CHECK(comm::envelope_header_size(meta) == 29);
-  meta.layout = cf::PayloadLayout::kPlanar;
-  CHECK(comm::envelope_header_size(meta) == 47);
+  for (const auto& format : formats) {
+    CAPTURE(format.codec);
+    meta.codec = format.codec;
+    CHECK(cf::codec_to_code(meta.codec) == format.id);
+    CHECK(cf::codec_from_code(format.id) == meta.codec);
+    CHECK(cf::envelope_header_size(meta) == format.bytes);
+  }
 }
 
-TEST_CASE("interleaved PFPL metadata rejects incompatible bounds layouts and geometry",
+TEST_CASE("wire registry rejects retired codecs and unknown tags", "[wire]") {
+  for (const auto* retired : {"hipsz", "pfpl"})
+    CHECK_THROWS_AS(cf::codec_to_code(retired), std::runtime_error);
+  for (const auto code : {1, 2, 4, 5, 14, 255})
+    CHECK_THROWS_AS(cf::codec_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
+}
+
+TEST_CASE("native metadata rejects incompatible bounds layouts and geometry",
           "[wire][fidelity-aos]") {
   auto block = interleaved_block(1);
   const auto good = block.meta;
@@ -123,19 +155,21 @@ TEST_CASE("interleaved PFPL metadata rejects incompatible bounds layouts and geo
   }
   auto bad = good; bad.params = cf::RawParams{};
   CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
-  bad = good; bad.layout = cf::PayloadLayout::kPlanar;
-  CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
   bad = good; bad.codec = "hipsz";
+  CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
+  bad = good; bad.amplitude_count = 3000;
+  CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
+  bad = good; bad.amplitude_count = 1u << 28;
   CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
 }
 
 TEST_CASE("native host ingress checks versions, extents and chunk directories", "[wire][native]") {
   auto block = interleaved_block(1);
   const auto good = comm::encode_message(MessageType::kBlockSingle, {&block});
-  constexpr std::size_t offset = 13 + 29;
+  constexpr std::size_t offset = 13 + 28;
   REQUIRE(comm::decode_message(good.data(), good.size()).size() == 1);
   auto padding = good;
-  put_le(padding.data() + offset + 12, 0xdeadbeefU, 4); // Legacy padding is not a grid.
+  put_le(padding.data() + offset + 12, 0xdeadbeefU, 4); // Legacy word is not a grid.
   CHECK(comm::decode_message(padding.data(), padding.size()).size() == 1);
   for (const auto version : {0x31475150U, 0x32475150U, 0x31445450U, 0x32445450U, 1U}) {
     auto bad = good;
@@ -149,7 +183,7 @@ TEST_CASE("native host ingress checks versions, extents and chunk directories", 
     CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
   }
   auto planar_sized = good;
-  put_le(planar_sized.data() + offset, 16384, 8); // A plane extent is not a 2N AoS extent.
+  put_le(planar_sized.data() + offset, 16384, 8);
   CHECK_THROWS_AS(comm::decode_message(planar_sized.data(), planar_sized.size()), std::invalid_argument);
   auto truncated = good; truncated.pop_back();
   CHECK_THROWS_AS(comm::decode_message(truncated.data(), truncated.size()), std::runtime_error);
@@ -159,63 +193,119 @@ TEST_CASE("native host ingress checks versions, extents and chunk directories", 
                   std::invalid_argument);
 }
 
+TEST_CASE("b>16 native packets use a validated per-chunk directory", "[wire][native][chunk]") {
+  auto block = chunked_block(3, 1.0f / 1024, 1.0f / 512);
+  CHECK(block.meta.payload_len < (1u << 17) * 8);
+  CHECK_NOTHROW(cf::validate_host_block_payload(
+      block.meta, mem::block_payload_read(block), block.meta.payload_len));
+  const auto message = comm::encode_message(MessageType::kBlockSingle, {&block});
+  const auto decoded = comm::decode_message(message.data(), message.size());
+  REQUIRE(decoded.size() == 1);
+  CHECK(decoded[0].meta.amplitude_count == (1u << 17));
+  CHECK(std::get<cf::InterleavedParams>(decoded[0].meta.params).error_bound ==
+        double(1.0f / 512));
+
+  // Each chunk keeps its own bound; the block representative is the maximum.
+  auto different = chunked_block(4, 1.0f / 2048, 1.0f / 512);
+  CHECK_NOTHROW(cf::validate_host_block_payload(
+      different.meta, mem::block_payload_read(different), different.meta.payload_len));
+
+  // A representative bound below the maximum chunk bound is a protocol error.
+  different.meta.params = cf::InterleavedParams{double(1.0f / 2048)};
+  CHECK_THROWS_AS(cf::validate_host_block_payload(
+      different.meta, mem::block_payload_read(different),
+      different.meta.payload_len), std::invalid_argument);
+
+  const auto base = mem::block_payload_read(block);
+  const std::size_t payload_len = block.meta.payload_len;
+  const auto reject = [&](auto mutate) {
+    std::vector<std::byte> bytes(base, base + payload_len);
+    mutate(bytes);
+    CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, bytes.data(), bytes.size()),
+                    std::invalid_argument);
+  };
+  reject([](std::vector<std::byte>& b) { put_le(b.data(), 3, 4); });       // wrong count
+  reject([](std::vector<std::byte>& b) { put_le(b.data() + 4, 24, 4); });  // first offset
+  reject([](std::vector<std::byte>& b) { put_le(b.data() + 12, 20, 4); }); // non-increasing
+  reject([](std::vector<std::byte>& b) { b[8] ^= std::byte{1}; });         // bad chunk bound
+  reject([](std::vector<std::byte>& b) { put_le(b.data() + 20, 0, 8); });  // nested extent
+  // A directory that does not cover the payload is also rejected.
+  std::vector<std::byte> shortened(base, base + payload_len - 1);
+  CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, shortened.data(), shortened.size()),
+                  std::invalid_argument);
+}
+
 TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]") {
-  // raw:13 + 21 + 2^4×8 = 13+21+128 = 162。
-  CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 21 + 128);
-  // hipSZ 编码上界经 codec 模块 API 取得(公式钉板由 state_tests 权威
-  // 承载);wire 层只手推自身公式:封套 13+47 与 raw 回退 max。
-  CHECK(comm::single_block_upper_bound("pfpl_raw", 1) ==
-        13 + 47 + cf::max_encoded_bytes("pfpl_raw", 1));
-  // b=16 时持久上界为 Raw 的 512 KiB；另加最大平面参数封套。
-  CHECK(comm::single_block_upper_bound("pfpl_raw", 16) ==
-        13 + 47 + cf::max_encoded_bytes("pfpl_raw", 16));
-  // 消息上界 = max(B, 单块包上界)。
-  CHECK(comm::message_upper_bound(100, "raw", 4) == 162);
+  // raw: 13 + 20 + 2^4×8 = 161.
+  CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 20 + 128);
+  // The widest lossy envelope is 20 + 8 parameter bytes.
+  CHECK(comm::single_block_upper_bound("native", 1) ==
+        13 + 28 + cf::max_encoded_bytes("native", 1));
+  CHECK(comm::single_block_upper_bound("native", 16) ==
+        13 + 28 + cf::max_encoded_bytes("native", 16));
+  CHECK(comm::message_upper_bound(100, "raw", 4) == 161);
   CHECK(comm::message_upper_bound(4096, "raw", 4) == 4096);
 }
 
 TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wire]") {
   std::vector<cf::CompressedBlock> blocks;
   blocks.push_back(raw_block(0, std::byte{0xA}, 64));
-  blocks.push_back(planar_block(7, 1e-6, 48));
   blocks.push_back(raw_block(0xFFFFFFFFFFFFFFFFULL, std::byte{0xB}, 16));
-
   cf::CompressedBlock zero;
   zero.id = 8; zero.meta.codec = cf::kCodecZero; zero.meta.amplitude_count = 4096;
   zero.meta.params = cf::ZeroParams{};
   blocks.push_back(std::move(zero));
   blocks.push_back(interleaved_block(9));
+  blocks.push_back(chunked_block(10, 1.0f / 1024, 1.0f / 512));
+  cf::CompressedBlock alias;
+  alias.id = 11;
+  alias.meta.codec = cf::kCodecOrbitAlias;
+  alias.meta.amplitude_count = 1u << 16;
+  alias.meta.payload_len = 0;
+  alias.meta.params = cf::OrbitAliasParams{7, 0x1234, 9, 2};
+  blocks.push_back(std::move(alias));
 
   const std::vector<std::byte> bytes =
       comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
   REQUIRE(!bytes.empty());
   std::vector<cf::CompressedBlock> decoded = comm::decode_message(bytes.data(), bytes.size());
 
-  REQUIRE(decoded.size() == 5);
+  REQUIRE(decoded.size() == 6);
   CHECK(decoded[0].id == 0);
   CHECK(decoded[0].meta.codec == "raw");
   CHECK(decoded[0].meta.payload_len == 64);
   CHECK(mem::block_payload_read(decoded[0])[0] == std::byte{0xA});
 
-  CHECK(decoded[1].id == 7);
-  CHECK(decoded[1].meta.codec == "pfpl_raw");
-  const auto* hp = std::get_if<cf::PlanarParams>(&decoded[1].meta.params);
-  REQUIRE(hp != nullptr);
-  CHECK(hp->planes[0].error_bound == static_cast<double>(1e-6f));
-  CHECK(hp->planes[1].payload_len == 24);
-
-  CHECK(decoded[2].id == 0xFFFFFFFFFFFFFFFFULL);
-  CHECK(mem::block_payload_read(decoded[2])[decoded[2].meta.payload_len - 1] ==
+  CHECK(decoded[1].id == 0xFFFFFFFFFFFFFFFFULL);
+  CHECK(mem::block_payload_read(decoded[1])[decoded[1].meta.payload_len - 1] ==
         std::byte{0xB});
 
-  CHECK(decoded[3].meta.codec == cf::kCodecZero);
-  CHECK(std::holds_alternative<cf::ZeroParams>(decoded[3].meta.params));
-  CHECK(decoded[4].meta.layout == cf::PayloadLayout::kAoS);
-  REQUIRE(std::holds_alternative<cf::InterleavedParams>(decoded[4].meta.params));
-  CHECK(std::get<cf::InterleavedParams>(decoded[4].meta.params).error_bound == double(1e-6f));
-  CHECK(std::memcmp(mem::block_payload_read(decoded[4]), mem::block_payload_read(blocks[4]), 84) == 0);
-  CHECK(bytes.size() == 13 + 21 + 64 + 47 + 48 + 21 + 16 + 21 + 29 + 84);
-  // 空集合:不产生消息。
+  CHECK(decoded[2].meta.codec == cf::kCodecZero);
+  CHECK(std::holds_alternative<cf::ZeroParams>(decoded[2].meta.params));
+
+  CHECK(decoded[3].id == 9);
+  CHECK(decoded[3].meta.codec == "native");
+  REQUIRE(std::holds_alternative<cf::InterleavedParams>(decoded[3].meta.params));
+  CHECK(std::get<cf::InterleavedParams>(decoded[3].meta.params).error_bound == double(1e-6f));
+  CHECK(std::memcmp(mem::block_payload_read(decoded[3]), mem::block_payload_read(blocks[3]), 84) == 0);
+
+  CHECK(decoded[4].id == 10);
+  CHECK(decoded[4].meta.amplitude_count == (1u << 17));
+  CHECK(std::memcmp(mem::block_payload_read(decoded[4]), mem::block_payload_read(blocks[4]),
+                    blocks[4].meta.payload_len) == 0);
+
+  REQUIRE(decoded[5].id == 11);
+  CHECK(decoded[5].meta.codec == cf::kCodecOrbitAlias);
+  CHECK(decoded[5].meta.payload_len == 0);
+  const auto& alias_params = std::get<cf::OrbitAliasParams>(decoded[5].meta.params);
+  CHECK(alias_params.owner == 7);
+  CHECK(alias_params.parity == 0x1234);
+  CHECK(alias_params.local_xor == 9);
+  CHECK(alias_params.phase == 2);
+
+  const std::size_t expected = 13 + 20 + 64 + 20 + 16 + 20 + 28 + 84 + 28 +
+      blocks[4].meta.payload_len + 41;
+  CHECK(bytes.size() == expected);
   CHECK(comm::encode_message(MessageType::kBlockBatch, {}).empty());
 }
 
@@ -239,9 +329,9 @@ TEST_CASE("message capacity fits sender admission for Zero and mixed-length pack
   }
   std::uint64_t admission = 0, serialized = comm::kMessageHeaderSize;
   for (const auto& block : blocks) {
-    admission += comm::kMessageHeaderSize + comm::kEnvelopePrefixSize
-               + cf::kPlanarParamsBytes + block.meta.payload_len;
-    serialized += comm::envelope_header_size(block.meta) + block.meta.payload_len;
+    admission += comm::kMessageHeaderSize + cf::kEnvelopePrefixSize
+               + cf::kOrbitAliasParamsBytes + block.meta.payload_len;
+    serialized += cf::envelope_header_size(block.meta) + block.meta.payload_len;
   }
   const auto bytes = comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
   CHECK(bytes.size() == serialized);
@@ -254,66 +344,53 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
   blocks.push_back(raw_block(3, std::byte{1}, 32));
   std::vector<std::byte> bytes =
       comm::encode_message(MessageType::kBlockBatch, ptrs_of(blocks));
-  REQUIRE(bytes.size() == 13 + 21 + 32);
+  REQUIRE(bytes.size() == 13 + 20 + 32);
 
-  // 截断:Reader::need 为保留的轻量守卫(越界读防线),两构建都拒绝。
   CHECK_THROWS_AS(comm::decode_message(bytes.data(), bytes.size() - 1),
                   std::runtime_error);
   CHECK_THROWS_AS(comm::decode_message(bytes.data(), 5), std::runtime_error);
   CHECK_THROWS_AS(comm::decode_message(nullptr, 0), std::runtime_error);
 
-  // FP64 v1 消息/载荷在 Debug 与 Release 均拒绝，不能误读为 FP32。
   std::vector<std::byte> old_wire = bytes;
   old_wire[4] = std::byte{1};
   old_wire[5] = std::byte{0};
   CHECK_THROWS_AS(comm::decode_message(old_wire.data(), old_wire.size()),
                   std::runtime_error);
   std::vector<std::byte> old_block = bytes;
-  old_block[22] = std::byte{1};  // message 13 + id 8 + codec 1
-  old_block[23] = std::byte{0};
+  old_block[22] = std::byte{2};  // message 13 + id 8 + codec 1
   CHECK_THROWS_AS(comm::decode_message(old_block.data(), old_block.size()),
                   std::runtime_error);
 
-  // 不支持的未来版本同样在两种构建中拒绝。
   std::vector<std::byte> bad_version = bytes;
   bad_version[4] = std::byte{0x63};
   CHECK_THROWS_AS(comm::decode_message(bad_version.data(), bad_version.size()),
                   std::runtime_error);
 
-  // 消息结构检查在 Debug/Release 均执行。
-  // 坏 magic。
   std::vector<std::byte> bad_magic = bytes;
   bad_magic[0] = std::byte{0x00};
   CHECK_THROWS_AS(comm::decode_message(bad_magic.data(), bad_magic.size()),
                   std::runtime_error);
 
-  // 未知消息类型。
   std::vector<std::byte> bad_type = bytes;
   bad_type[6] = std::byte{0x00};
   CHECK_THROWS_AS(comm::decode_message(bad_type.data(), bad_type.size()),
                   std::runtime_error);
 
-  // payload_len 与总长不一致(低字节翻转放大)。
   std::vector<std::byte> bad_len = bytes;
   bad_len[9] = std::byte{0x7F};
   CHECK_THROWS_AS(comm::decode_message(bad_len.data(), bad_len.size()),
                   std::runtime_error);
 
-  // 尾随字节。
   std::vector<std::byte> trailing = bytes;
   trailing.push_back(std::byte{0});
   CHECK_THROWS_AS(comm::decode_message(trailing.data(), trailing.size()),
                   std::runtime_error);
 
-  // 未知 codec 码(信封 codec 字节在偏移 13+8=21):解析必需(无法定位
-  // 下一信封),两构建都拒绝。
   std::vector<std::byte> bad_codec = bytes;
   bad_codec[21] = std::byte{0xFF};
   CHECK_THROWS_AS(comm::decode_message(bad_codec.data(), bad_codec.size()),
                   std::runtime_error);
 
-  // count 与实际信封数不一致(count 改 2):由保留的 need 守卫以截断
-  // 暴露,两构建都拒绝。
   std::vector<std::byte> bad_count = bytes;
   bad_count[7] = std::byte{2};
   CHECK_THROWS_AS(comm::decode_message(bad_count.data(), bad_count.size()),
@@ -323,14 +400,13 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
 TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
   comm::PackingConfig cfg;
   cfg.max_blocks_per_message = 2;
-  cfg.max_message_bytes = 13 + 2 * (21 + 40);  // 恰容 2 块 40B 载荷
+  cfg.max_message_bytes = 13 + 2 * (20 + 40);
 
   std::vector<cf::CompressedBlock> blocks;
   for (int i = 0; i < 5; ++i) {
     blocks.push_back(raw_block(static_cast<std::uint64_t>(i), std::byte{1}, 40));
   }
   std::vector<std::vector<std::byte>> packets = comm::pack_blocks(ptrs_of(blocks), cfg);
-  // 5 块、每包至多 2 块 → 3 包;逐包可解且保序。
   REQUIRE(packets.size() == 3);
   std::vector<std::uint64_t> ids;
   for (const auto& packet : packets) {
@@ -345,32 +421,29 @@ TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {
     CHECK(ids[static_cast<std::size_t>(i)] == static_cast<std::uint64_t>(i));
   }
 
-  // 单块超 B:独立成包(类型字节偏移 6 处为 kBlockSingle=2),前后小块
-  // 各自成批(块序保持,不可跨越大块合并)。
   comm::PackingConfig tight;
   tight.max_blocks_per_message = 8;
-  tight.max_message_bytes = 13 + 21 + 48;  // 一块 ≤48B 可入批
+  tight.max_message_bytes = 13 + 20 + 48;
   std::vector<cf::CompressedBlock> mixed;
   mixed.push_back(raw_block(0, std::byte{1}, 16));
-  mixed.push_back(raw_block(1, std::byte{2}, 256));  // 13+21+256=290 > 82
+  mixed.push_back(raw_block(1, std::byte{2}, 256));
   mixed.push_back(raw_block(2, std::byte{3}, 16));
   std::vector<std::vector<std::byte>> split = comm::pack_blocks(ptrs_of(mixed), tight);
   REQUIRE(split.size() == 3);
-  CHECK(split[0].size() == 13 + 21 + 16);
+  CHECK(split[0].size() == 13 + 20 + 16);
   CHECK(static_cast<std::uint8_t>(split[0][6]) ==
         static_cast<std::uint8_t>(MessageType::kBlockBatch));
-  CHECK(split[1].size() == 13 + 21 + 256);
+  CHECK(split[1].size() == 13 + 20 + 256);
   CHECK(static_cast<std::uint8_t>(split[1][6]) ==
         static_cast<std::uint8_t>(MessageType::kBlockSingle));
-  CHECK(split[2].size() == 13 + 21 + 16);
+  CHECK(split[2].size() == 13 + 20 + 16);
   CHECK(static_cast<std::uint8_t>(split[2][6]) ==
         static_cast<std::uint8_t>(MessageType::kBlockBatch));
 
-  // 空输入无包。
   CHECK(comm::pack_blocks({}, cfg).empty());
 }
 
-TEST_CASE("wire rejects incompatible scalar layout and plane lengths in every build",
+TEST_CASE("wire rejects incompatible scalar and geometry fields in every build",
           "[wire][format]") {
   auto raw = raw_block(7, std::byte{3}, 32);
   const auto raw_bytes = comm::encode_message(MessageType::kBlockBatch, {&raw});
@@ -378,93 +451,15 @@ TEST_CASE("wire rejects incompatible scalar layout and plane lengths in every bu
   bad[32] = std::byte{8};  // FP64 scalar discriminator
   CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
   bad = raw_bytes;
-  bad[33] = std::byte{2};  // unsupported SoA
-  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
-  bad = raw_bytes;
   bad[24] = std::byte{5};  // 5 amplitudes cannot occupy a 32-byte Raw payload
   CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
 
-  auto planar = planar_block(9, 1e-6, 48);
-  const auto planar_bytes = comm::encode_message(MessageType::kBlockBatch, {&planar});
-  bad = planar_bytes;
-  bad[43] = std::byte{25};  // plane lengths no longer sum to the payload length
+  auto native = interleaved_block(9);
+  const auto native_bytes = comm::encode_message(MessageType::kBlockBatch, {&native});
+  bad = native_bytes;
+  bad[28] = std::byte{83};  // payload length no longer matches the raw extent
   CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
-  bad = planar_bytes;
-  bad[34] = std::byte{0xFF};  // unsupported plane kind
-  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
-  bad = planar_bytes;
-  bad[33] = std::byte{2};
-  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::runtime_error);
-  bad = planar_bytes;
-  bad[33] = std::byte{0};  // Planar parameters do not form valid AoS metadata.
-  CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
-  planar.meta.layout = cf::PayloadLayout::kAoS;
-  planar.meta.params = cf::RawParams{};
-  CHECK_THROWS_AS(comm::encode_message(MessageType::kBlockBatch, {&planar}),
-                  std::invalid_argument);
-}
-
-TEST_CASE("XOR and Pcodec native AoS envelopes retain backend identity and extents", "[wire][native]") {
-  auto xor_block = interleaved_block(41);
-  xor_block.meta.codec = cf::kCodecPFPLXor;
-  const auto xor_message = comm::encode_message(MessageType::kBlockSingle, {&xor_block});
-  const auto xor_decoded = comm::decode_message(xor_message.data(), xor_message.size());
-  REQUIRE(xor_decoded.size() == 1);
-  CHECK(xor_decoded.front().meta.codec == cf::kCodecPFPLXor);
-
-  cf::BlockMeta meta;
-  meta.codec = cf::kCodecPcodec;
-  meta.amplitude_count = 4096;
-  meta.payload_len = 120;
-  meta.params = cf::InterleavedParams{double(1e-6f)};
-  auto block = mem::make_block(42, meta, std::byte{0}, meta.payload_len);
-  auto* payload = mem::MemoryManager::instance().host_write(block.payload, meta.payload_len);
-  put_le(payload, 0x323350474f435042ULL, 8);
-  put_le(payload + 8, 32768, 8);
-  put_le(payload + 16, 131072, 8);
-  put_le(payload + 24, 1, 8);
-  put_le(payload + 32, 120, 8);
-  std::uint64_t bound_bits;
-  const double bound = double(1e-6f);
-  std::memcpy(&bound_bits, &bound, sizeof(bound_bits));
-  put_le(payload + 48, bound_bits, 8);
-  put_le(payload + 56, 512, 8);
-  put_le(payload + 64, 80, 8);
-  put_le(payload + 72, 32, 8);
-  const auto message = comm::encode_message(MessageType::kBlockSingle, {&block});
-  const auto decoded = comm::decode_message(message.data(), message.size());
-  REQUIRE(decoded.size() == 1);
-  CHECK(decoded.front().meta.codec == cf::kCodecPcodec);
-  constexpr std::size_t offset = 13 + 29;
-  for (const std::size_t position : {0u, 8u, 16u, 24u, 32u, 40u, 48u, 56u, 64u, 72u, 112u}) {
-    auto bad = message;
-    bad[offset + position] ^= std::byte{1};
-    CAPTURE(position);
-    CHECK_THROWS_AS(comm::decode_message(bad.data(), bad.size()), std::invalid_argument);
-  }
-  auto invalid = meta;
-  invalid.amplitude_count = 4097;
-  CHECK_THROWS_AS(cf::validate_block_meta(invalid), std::invalid_argument);
-}
-
-TEST_CASE("host ingress never treats a native version as high byte-count bits", "[wire][native]") {
-  // A structurally complete directory needs less than1MiB even though its
-  // advertised scalar extent exceedsUINT32. No4GiB allocation is involved.
-  const std::uint64_t raw_bytes = (std::uint64_t{1} << 32) + 16384;
-  const std::size_t chunks = (raw_bytes + 16383) / 16384;
-  std::vector<std::byte> payload(16 + 3 * chunks);
-  cf::BlockMeta meta;
-  meta.codec = cf::kCodecPFPLRaw;
-  meta.amplitude_count = static_cast<std::uint32_t>(raw_bytes / 8);
-  meta.payload_len = static_cast<std::uint32_t>(payload.size());
-  meta.params = cf::InterleavedParams{double(1e-6f)};
-  put_le(payload.data(), raw_bytes, 8);  // Nonzero native version word.
-  const float bound = 1e-6f;
-  std::uint32_t bits;
-  std::memcpy(&bits, &bound, sizeof(bits));
-  put_le(payload.data() + 8, bits, 4);
-  for (std::size_t i = 0; i < chunks; ++i) put_le(payload.data() + 16 + 2 * i, 1, 2);
-  REQUIRE_NOTHROW(cf::validate_block_meta(meta));
-  CHECK_THROWS_AS(cf::validate_host_block_payload(meta, payload.data(), payload.size()),
+  native.meta.params = cf::RawParams{};
+  CHECK_THROWS_AS(comm::encode_message(MessageType::kBlockBatch, {&native}),
                   std::invalid_argument);
 }

@@ -3,6 +3,7 @@
 
 #include "compression/error_control.hpp"
 #include "compression/compensated_sum.hpp"
+#include "compression/numeric_bound.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -91,7 +92,8 @@ inline BlockQuality measure_block_quality(const std::complex<double>* input,
   return test_detail::measure(input, output, count);
 }
 
-inline StageQuality summarize_quality(const std::vector<BlockQuality>& blocks) {
+inline StageQuality summarize_quality(const std::vector<BlockQuality>& blocks,
+                                      const NumericBound& bound) {
   QualityMoments total;
   CompensatedSum n, o, dr, di, e;
   for (const auto& block : blocks) {
@@ -112,15 +114,15 @@ inline StageQuality summarize_quality(const std::vector<BlockQuality>& blocks) {
   total.d_im = di.value();
   total.e = e.value();
   if (!test_detail::valid_moments(total) || total.n <= 0.0) {
-    return finish_quality(total, 0.0);
+    return finish_quality(total, 0.0, bound);
   }
   const std::complex<double> global_projection =
       std::complex<double>(total.d_re, total.d_im) / total.n;
   CompensatedSum residual;
   for (const auto& block : blocks) {
-    residual.add(corrected_residual(block, global_projection));
+    residual.add(corrected_residual(block, global_projection, bound));
   }
-  return finish_quality(total, residual.value());
+  return finish_quality(total, residual.value(), bound);
 }
 
 }  // namespace compqsim::compression

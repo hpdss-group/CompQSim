@@ -1,15 +1,11 @@
 #include "core/layout.hpp"
+#include "core/errors.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 #include <string>
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 std::string to_str(std::uint64_t v) { return std::to_string(v); }
 

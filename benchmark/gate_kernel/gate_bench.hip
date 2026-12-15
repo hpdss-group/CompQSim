@@ -15,11 +15,12 @@
 //   D 线程配置：代表性 kernel（X/P/CX）扫块 {128,256} × 每线程工作项 {1,2,4}。
 //   （实验 C：仅当 A/B 显示低位瓶颈差距时另行触发，本程序不预置。）
 //
-// 用法：compqsim_gate_bench [--reps 20] [--exp A|B|D|all] [--out FILE.csv]
+// 用法：compqsim_gate_bench [--reps 20] [--exp A|B|D|G|all] [--out FILE.csv]
 //                           [--n 8,12,16,20,24,28]
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -33,8 +34,10 @@
 #include <vector>
 
 #include "backend/executor.hpp"
-#include "backend/hip/executor.hpp"
+#include "backend/gate_group.hpp"
+#include "backend/hip/gate/executor.hpp"
 #include "core/types.hpp"
+#include "planner/execution_plan.hpp"
 
 namespace {
 
@@ -297,26 +300,20 @@ struct CsvRow {
   double d2d_gbps;                    // 参照带宽（读写合计口径）
 };
 
-double percentile(std::vector<double> sorted, double q) {
-  std::sort(sorted.begin(), sorted.end());
-  const std::size_t idx = std::min(sorted.size() - 1,
-                                   static_cast<std::size_t>(q * static_cast<double>(sorted.size())));
-  return sorted[idx];
-}
-
 // 计时：事件包住 reps 次连续提交（连续序列模式），另测入队墙钟。
 template <typename Launch>
-double time_batch(Launch launch, int reps, double* submit_us_per_launch) {
+double time_batch(Launch launch, int reps, double* submit_us_per_launch,
+                  hipStream_t stream = nullptr) {
   hipEvent_t e0, e1;
   check(hipEventCreate(&e0), "hipEventCreate");
   check(hipEventCreate(&e1), "hipEventCreate");
-  check(hipEventRecord(e0), "hipEventRecord");
+  check(hipEventRecord(e0, stream), "hipEventRecord");
   const auto t0 = std::chrono::steady_clock::now();
   for (int r = 0; r < reps; ++r) {
     launch();
   }
   const auto t1 = std::chrono::steady_clock::now();
-  check(hipEventRecord(e1), "hipEventRecord");
+  check(hipEventRecord(e1, stream), "hipEventRecord");
   check(hipEventSynchronize(e1), "hipEventSynchronize");
   float ms = 0.0f;
   check(hipEventElapsedTime(&ms, e0, e1), "hipEventElapsedTime");
@@ -413,7 +410,7 @@ int main(int argc, char** argv) {
   check(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, 0), "CU count");
   std::printf("# gate_bench device=%s cu=%d wave=%d reps=%d mode=continuous-sequence dtype=fp32-aos\n",
               prop.name, cus, prop.warpSize, reps);
-  std::printf("# timing: hipEvent over batch (device per-kernel avg); submit: host enqueue avg\n");
+  std::printf("# timing: hipEvent over batch (device per-submission avg); submit: host enqueue avg\n");
 
   hipStream_t stream = nullptr;
   check(hipStreamCreate(&stream), "hipStreamCreate");
@@ -891,6 +888,53 @@ int main(int argc, char** argv) {
   }
   if (exp == "D" || exp == "all") {
     run_experiment_D();
+  }
+  if (exp == "G" || exp == "all") {
+    for (const int n : sizes) {
+      if (n < 2 || n > 28) continue;
+      ensure_state(n);
+      const auto width = static_cast<std::uint32_t>(n);
+      compqsim::Stage stage;
+      stage.ops.resize(3);
+      using Kind = compqsim::OpEffect::Kind;
+      stage.ops[0].effects[0] = {Kind::Gate, {GateType::X, {width - 1}}};
+      stage.ops[1].select_bits[0] = width;
+      stage.ops[1].effects[0] = {Kind::Scale, {}, {0.0, 1.0}};
+      stage.ops[1].effects[1] = {Kind::Scale, {}, {0.0, -1.0}};
+      stage.ops[2].effects[0] = {Kind::Gate, {GateType::CX, {width - 1, 0}}};
+      const compqsim::BlockGroupIterator groups({width + 1, width}, {});
+      const compqsim::PreparedGateGroup prepared(stage, width);
+      const auto layout = compqsim::WorkspaceLayout::kAoS;
+      const compqsim::backend::hip::ComplexView view{dev, nullptr, nullptr};
+      for (std::uint64_t group = 0; group < 2; ++group) {
+        const auto launch = [&] {
+          prepared.submit(groups, group,
+              [&](const PreparedGate* ops, std::size_t count, std::uint32_t qubits) {
+                compqsim::backend::hip::apply_gates(view, std::uint64_t{1} << qubits,
+                                                    ops, count, stream, layout);
+              });
+        };
+        upload_initial();
+        launch();
+        const std::uint64_t high = dev_dim / 2;
+        for (const auto j : std::array<std::uint64_t, 4>{0, 1, high, dev_dim - 1}) {
+          compqsim::StateAmplitude got;
+          check(hipMemcpyAsync(&got, dev + j, sizeof(got), hipMemcpyDeviceToHost, stream),
+                "gate group readback");
+          check(hipStreamSynchronize(stream), "gate group self-check");
+          const auto initial = host[(j ^ ((j & high) != 0)) ^ high];
+          const auto sign = group ? -1.0f : 1.0f;
+          if (got.real() != -sign * initial.imag() || got.imag() != sign * initial.real())
+            die("gate group self-check failed");
+        }
+        for (int warmup = 0; warmup < 5; ++warmup) launch();
+        check(hipStreamSynchronize(stream), "gate group warmup");
+        double submit_us = 0.0;
+        const auto ms = time_batch(launch, reps, &submit_us, stream);
+        rows.push_back({"G", "X/Scale/CX", "prepared-group", n, static_cast<int>(group),
+                        256, 3, ms, ms, ms, submit_us, 0.0});
+      }
+    }
   }
 
   // 输出 CSV。

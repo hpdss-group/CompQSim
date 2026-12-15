@@ -15,8 +15,7 @@
       "inherits": "base",
       "cacheVariables": {
         "COMPQSIM_BUILD_HIP": "ON",
-        "CMAKE_CXX_COMPILER": "g++",
-        "COMPQSIM_WITH_HIPPFPL": "ON"
+        "CMAKE_CXX_COMPILER": "g++"
       }
     },
     {

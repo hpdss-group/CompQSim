@@ -30,6 +30,12 @@ source /opt/dtk/env.sh 2>/dev/null || true
 set -u
 export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
 export LD_LIBRARY_PATH="/opt/mpi/lib:${LD_LIBRARY_PATH:-}"
+# 非交互环境的 PATH 常缺 MPI 启动器(/opt/mpi/bin 不在默认 PATH 时
+# premerge 第一轮会因找不到 mpirun 全面失败);库路径已补,启动器路径
+# 在缺失时一并补齐,仍缺失则在档位检查处给出明确诊断。
+if ! command -v mpirun >/dev/null 2>&1 && [[ -x /opt/mpi/bin/mpirun ]]; then
+  export PATH="/opt/mpi/bin:$PATH"
+fi
 
 rel="$root/build/hip-release"
 dbg="$root/build/hip-debug"
@@ -42,13 +48,44 @@ label_for() {  # 累计档位 → 标签正则
   esac
 }
 build_failed=0
-build_targets() {  # 构建目录 目标...
+build_targets() {  # 构建目录 目标...(失败时保留日志尾部,不静默吞错)
   local dir="$1"; shift
-  if ! cmake --build "$dir" --target "$@" -j >/dev/null 2>&1; then
+  local log
+  log="$(mktemp "${TMPDIR:-/tmp}/compqsim-build.XXXXXX")"
+  if ! cmake --build "$dir" --target "$@" -j >"$log" 2>&1; then
     echo "run_tests: 构建失败($dir: $*)" >&2
+    tail -n 50 "$log" >&2
     build_failed=1
   fi
+  rm -f "$log"
 }
+
+require_configured() {  # 构建目录 预设名
+  if [[ ! -f "$1/CMakeCache.txt" ]]; then
+    echo "run_tests: 构建目录 $1 未配置;先在仓库根执行: cmake --preset $2" >&2
+    exit 1
+  fi
+}
+
+case "$tier" in
+  fast)
+    require_configured "$root/build/cpu-release" cpu-release
+    ;;
+  premerge|extended)
+    require_configured "$rel" hip-release
+    require_configured "$dbg" hip-debug
+    if ! command -v mpirun >/dev/null 2>&1; then
+      echo "run_tests: 未找到 MPI 启动器 mpirun(PATH=$PATH);请安装 MPI 并加入 PATH(或确认 /opt/mpi/bin/mpirun 存在)" >&2
+      exit 1
+    fi
+    # hip-debug 为 ASan 构建:未设 ASAN_OPTIONS 时默认开启泄漏检测,
+    # MPI/HSA 第三方库的导出泄漏会淹没本库结论;需要时显式设置
+    # ASAN_OPTIONS=detect_leaks=0(脚本不代为修改该语义)。
+    if [[ -z "${ASAN_OPTIONS:-}" ]]; then
+      echo "run_tests: 提示: 未设置 ASAN_OPTIONS,hip-debug 将按默认开启泄漏检测" >&2
+    fi
+    ;;
+esac
 
 case "$tier" in
   fast)
@@ -90,5 +127,16 @@ case "$tier" in
             run_ctest hip-debug "${extra[@]+"${extra[@]}"}" || rc=1
             ;;
 esac
+if [[ "$tier" == extended ]]; then
+  if [[ "${COMPQSIM_RUN_ACCEPTANCE:-0}" == 1 ]]; then
+    echo "==> [extended] 20q multicard acceptance"
+    python3 benchmark/circuit/scripts/multicard_acceptance.py \
+        --np "${COMPQSIM_ACCEPTANCE_NP:-1,2,4}" \
+        --repeats "${COMPQSIM_ACCEPTANCE_REPEATS:-30}" || rc=1
+  else
+    echo "run_tests[extended]: acceptance NOT_RUN (set COMPQSIM_RUN_ACCEPTANCE=1;" \
+         "np=${COMPQSIM_ACCEPTANCE_NP:-1,2,4}, repeats=${COMPQSIM_ACCEPTANCE_REPEATS:-30})"
+  fi
+fi
 (( rc == 0 )) && echo "run_tests[$tier]: ALL GREEN"
 exit $rc

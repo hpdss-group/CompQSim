@@ -1,5 +1,5 @@
 // MpiBlockExchange 契约测试(np∈{1,2,3,5}):全互联收发、聚合分包、
-// 自发/空发、就绪确认两分支(预算不足共同退出、超界协同失败)、
+// 自发/空发、就绪确认(超界协同失败)、
 // 操作对象生命周期(单槽/重复 complete/移动/放弃毒化/协同失败后复用)。
 // 用例全体以“每个 rank 都执行同一集体调用序”书写 —— SPMD 集体语义。
 #include <catch2/catch_test_macros.hpp>
@@ -42,7 +42,6 @@ using BlockStore = std::deque<cf::CompressedBlock>;
 ExchangeConfig permissive_config() {
   ExchangeConfig cfg;
   cfg.message_bound = 0;   // 不限(用例自行收紧)
-  cfg.receive_budget = 0;  // 不限
   return cfg;
 }
 
@@ -74,6 +73,37 @@ TEST_CASE("all-to-all exchange preserves ids and payloads", "[mpi][exchange]") {
     REQUIRE(block.meta.payload_len != 0);
     CHECK(mem::block_payload_read(block)[0] == std::byte{static_cast<std::uint8_t>(src)});
     CHECK(block.meta.payload_len == 64);
+  }
+}
+
+TEST_CASE("duplicate outbound dst entries are all delivered in order", "[mpi][exchange]") {
+  MpiBlockExchange ex(permissive_config());
+  const int R = ex.size();
+  const int me = ex.rank();
+  const int dst = (me + 1) % R;
+
+  // 两个发送意图条目指向同一 dst(共 3 块):与 Loopback 语义一致,全体
+  // 投递且保持发送序,不得相互覆盖。
+  BlockStore store;
+  std::vector<OutboundBlocks> outbound;
+  std::uint64_t next_id = 200;
+  for (const int n : {2, 1}) {
+    OutboundBlocks out;
+    out.dst = dst;
+    for (int i = 0; i < n; ++i) {
+      store.push_back(make_block(next_id, std::byte{static_cast<std::uint8_t>(next_id - 200)}, 32));
+      out.blocks.push_back(&store.back());
+      ++next_id;
+    }
+    outbound.push_back(std::move(out));
+  }
+  std::vector<cf::CompressedBlock> received = ex.begin(std::move(outbound)).complete();
+
+  REQUIRE(received.size() == 3);
+  for (std::size_t i = 0; i < received.size(); ++i) {
+    CHECK(received[i].id == 200 + i);
+    CHECK(mem::block_payload_read(received[i])[0] ==
+          std::byte{static_cast<std::uint8_t>(i)});
   }
 }
 
@@ -184,7 +214,7 @@ TEST_CASE("begin snapshots outbound blocks; caller storage is free after begin",
   CHECK(mem::block_payload_read(received[0])[0] == std::byte{0x11});
 }
 
-TEST_CASE("early receive consumption preserves send ownership and unpacks once",
+TEST_CASE("poll lifecycle preserves send ownership and unpacks once",
           "[mpi][exchange]") {
   auto cfg = permissive_config();
   cfg.packing.max_blocks_per_message = 1;
@@ -205,30 +235,15 @@ TEST_CASE("early receive consumption preserves send ownership and unpacks once",
   auto op = ex.begin(std::move(outbound));
   store.clear();  // Wire sends must own their snapshot independently of source blocks.
   ExchangeOperation moved = std::move(op);
-  CHECK_THROWS_AS(op.receives_ready(), std::invalid_argument);
-  CHECK_THROWS_AS(op.take_received(), std::invalid_argument);
-  std::vector<cf::CompressedBlock> received;
-  const bool early = !COMPQSIM_CONTRACT_CHECKS && ex.size() > 1;
-  if (early) {
-    while (!moved.receives_ready()) std::this_thread::yield();
-    CHECK(moved.receives_ready());
-    received = moved.take_received();
-    CHECK_FALSE(moved.receives_ready());
-    CHECK_THROWS_AS(moved.take_received(), std::invalid_argument);
-    CHECK_THROWS_AS(ex.begin({}), std::runtime_error);
-    // Even if MPI has already completed a send, its owning operation and
-    // packed buffers must remain live until the caller explicitly completes it.
-    CHECK(mem::MemoryManager::instance().external_host_bytes() >=
-          host_before + 2 * std::uint64_t(ex.size()) * 64);
-    CHECK(moved.complete().empty());
-  } else {
-    CHECK_FALSE(moved.receives_ready());
-    CHECK_THROWS_AS(moved.take_received(), std::invalid_argument);
-    received = moved.complete();
-  }
-  CHECK_FALSE(moved.receives_ready());
-  CHECK_THROWS_AS(moved.take_received(), std::invalid_argument);
-  CHECK_THROWS_AS(moved.complete(), std::invalid_argument);
+  CHECK_THROWS_AS(op.poll(), std::invalid_argument);     // moved-from 对象拒绝
+  CHECK_THROWS_AS(ex.begin({}), std::runtime_error);     // 单槽:未完成前拒绝再 begin
+  while (!moved.poll()) std::this_thread::yield();       // 轮询推进至请求全部完成
+  CHECK(moved.poll());
+  // 即使请求已完成,发送缓冲仍由操作对象持有至 complete()(生命周期规则)。
+  CHECK(mem::MemoryManager::instance().external_host_bytes() >=
+        host_before + 2 * std::uint64_t(ex.size()) * 64);
+  std::vector<cf::CompressedBlock> received = moved.complete();
+  CHECK_THROWS_AS(moved.complete(), std::invalid_argument);  // 重复 complete 拒绝
   REQUIRE(comm::allreduce_and(received.size() == 2 * std::size_t(ex.size())));
   for (int src = 0; src < ex.size(); ++src) {
     for (unsigned i = 0; i < 2; ++i) {
@@ -240,44 +255,15 @@ TEST_CASE("early receive consumption preserves send ownership and unpacks once",
               std::byte{static_cast<std::uint8_t>(src + i)});
     }
   }
-  // The old operation stays alive while the slot is reused. Empty receives
-  // are also consumable exactly once in the supported implementation.
+  // 槽位释放后可再 begin;空操作 poll 恒真、complete 返回空。
   auto next = ex.begin({});
-  if (early) {
-    CHECK(next.receives_ready());
-    CHECK(next.take_received().empty());
-    CHECK_THROWS_AS(next.take_received(), std::invalid_argument);
-  }
+  CHECK(next.poll());
   CHECK(next.complete().empty());
 }
 
-// 契约负例:接收预算与消息超界的检查(及就绪确认协同失败)
+// 契约负例:消息超界的检查(及就绪确认协同失败)
 // 仅存在于契约检查构建;与被测行为同一步门控。
 #if COMPQSIM_CONTRACT_CHECKS
-TEST_CASE("receive budget shortfall fails the readiness barrier on all ranks",
-          "[mpi][exchange]") {
-  ExchangeConfig cfg = permissive_config();
-  // 预算只容 1 块(64B);每 rank 发 R 块 → 必然超(单 rank 时也超)。
-  cfg.receive_budget = 64;
-  MpiBlockExchange ex(cfg);
-
-  BlockStore store;
-  std::vector<OutboundBlocks> outbound;
-  for (int dst = 0; dst < ex.size(); ++dst) {
-    OutboundBlocks out;
-    out.dst = dst;
-    store.push_back(make_block(1, std::byte{1}, 64));
-    out.blocks.push_back(&store.back());
-    store.push_back(make_block(2, std::byte{2}, 64));
-    out.blocks.push_back(&store.back());
-    outbound.push_back(std::move(out));
-  }
-  // 集体确认:所有 rank 协同抛出(不留未匹配请求);可清理失败 →
-  // 槽位释放,交换器可复用。
-  REQUIRE_THROWS_AS(ex.begin(std::move(outbound)).complete(), std::runtime_error);
-  CHECK(ex.begin({}).complete().empty());
-}
-
 TEST_CASE("oversized declared packet fails readiness on all ranks", "[mpi][exchange]") {
   ExchangeConfig cfg = permissive_config();
   cfg.message_bound = 128;  // 一块 64B 载荷 + 信封 = 85B 可过;256B 超界
@@ -295,6 +281,60 @@ TEST_CASE("oversized declared packet fails readiness on all ranks", "[mpi][excha
   outbound.push_back(std::move(out));
   // R==1 时唯一 rank 即最高号 rank,同样发超界包 → 同样在就绪确认失败。
   REQUIRE_THROWS_AS(ex.begin(std::move(outbound)).complete(), std::runtime_error);
+  CHECK(ex.begin({}).complete().empty());
+}
+
+// 契约负例:故障端同时是接收方。rank 0 的包超界(本地打包失败),rank 1
+// 向 rank 0 发合法 1 MiB 块 11。失败端必须仍按协商入站贴出接收并排干,
+// 否则对端发送挂起、残留消息污染下一轮。本轮先 poll 再 complete;下一轮
+// rank 1 -> rank 0 的块 22 必须完好到达且会话可关闭。
+TEST_CASE("failed pack rank still receives negotiated packets and stays reusable",
+          "[mpi][exchange]") {
+  ExchangeConfig cfg = permissive_config();
+  cfg.message_bound = std::uint64_t{2} << 20;  // 2 MiB:3 MiB 超界、1 MiB 合法
+  MpiBlockExchange ex(cfg);
+  const int R = ex.size();
+  if (R < 2) return;
+  const int me = ex.rank();
+
+  BlockStore store;
+  std::vector<OutboundBlocks> outbound;
+  if (me == 0) {
+    store.push_back(make_block(9, std::byte{9}, std::uint32_t{3} << 20));
+    OutboundBlocks out;
+    out.dst = 1;
+    out.blocks.push_back(&store.back());
+    outbound.push_back(std::move(out));
+  } else if (me == 1) {
+    store.push_back(make_block(11, std::byte{11}, std::uint32_t{1} << 20));
+    OutboundBlocks out;
+    out.dst = 0;
+    out.blocks.push_back(&store.back());
+    outbound.push_back(std::move(out));
+  }
+  auto op = ex.begin(std::move(outbound));
+  while (!op.poll()) std::this_thread::yield();
+  CHECK_THROWS_AS(op.complete(), std::runtime_error);
+
+  BlockStore next_store;
+  std::vector<OutboundBlocks> next_outbound;
+  if (me == 1) {
+    next_store.push_back(make_block(22, std::byte{22}, 32));
+    OutboundBlocks out;
+    out.dst = 0;
+    out.blocks.push_back(&next_store.back());
+    next_outbound.push_back(std::move(out));
+  }
+  const std::vector<cf::CompressedBlock> received =
+      ex.begin(std::move(next_outbound)).complete();
+  if (me == 0) {
+    REQUIRE(received.size() == 1);
+    CHECK(received[0].id == 22);
+    CHECK(received[0].meta.payload_len == 32);
+    CHECK(mem::block_payload_read(received[0])[0] == std::byte{22});
+  } else {
+    CHECK(received.empty());
+  }
   CHECK(ex.begin({}).complete().empty());
 }
 #endif  // COMPQSIM_CONTRACT_CHECKS

@@ -1,6 +1,8 @@
 // 块编码格式与元数据契约(HIP-free)。
 //
-// Four profiles use Raw/XOR/Pcodec with matching AoS/interleaved or SoA/planar storage.
+// Native packets are always AoS (interleaved) FP32 streams; the compute layout
+// is converted at the codec boundary. For b > 16 a block payload is split into
+// 2^16-amplitude subchunks with an explicit chunk directory.
 // Raw and Zero are exact internal representations. Persistent block parameters
 // belong to the payload and are not user-selectable compression modes.
 //
@@ -14,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <variant>
 
 #include "core/buffer_handle.hpp"
@@ -24,32 +27,49 @@ namespace compqsim {
 namespace compression {
 
 inline constexpr const char* kCodecRaw = "raw";
-inline constexpr const char* kCodecPFPLRaw = "pfpl_raw";
-inline constexpr const char* kCodecPFPLXor = "pfpl_xor";
-inline constexpr const char* kCodecPcodec = "pcodec";
+inline constexpr const char* kCodecNative = "native";
 inline constexpr const char* kCodecZero = "zero";
+inline constexpr const char* kCodecOrbitAlias = "orbit_alias";
+inline constexpr const char* kCodecTemplate = "index_template";
+inline constexpr const char* kCodecReal = "real_projection";
+
+inline bool is_real_projection_codec(std::string_view codec) {
+  return codec == kCodecReal;
+}
+
+// 结构 codec(NativeStructureCodec 路径):模板与实数投影两类包。
+inline bool is_structure_codec(std::string_view codec) {
+  return codec == kCodecTemplate || is_real_projection_codec(codec);
+}
 
 // 当前编码格式版本(载荷布局随版本演进;解码按块自身 format_version)。
-inline constexpr std::uint16_t kFormatVersion = 2;
+inline constexpr std::uint16_t kFormatVersion = 3;
 
 // Codec 私有参数(按 codec 解释;Raw 无参数)。
 struct RawParams {};
 
-// PFPL-family AoS packets also encode one stream of 2N FP32 scalars. The
+// Native AoS packets also encode one stream of 2N FP32 scalars. The
 // codec identity is already in BlockMeta; only its effective ABS bound is extra.
 struct InterleavedParams {
   double error_bound = 0.0;
 };
 inline constexpr std::uint64_t kInterleavedParamsBytes = 8;
 
-using CodecParams = std::variant<RawParams, PlanarParams, ZeroParams, InterleavedParams>;
+struct OrbitAliasParams {
+  BlockId owner;
+  std::uint64_t parity;
+  std::uint32_t local_xor;
+  std::uint8_t phase;
+};
+inline constexpr std::size_t kOrbitAliasParamsBytes = 8+8+4+1;
+
+using CodecParams = std::variant<RawParams, ZeroParams, InterleavedParams, OrbitAliasParams>;
 
 // 公共块描述:随块持久,解码仅凭块自身元数据,不依赖全局 Options。
 struct BlockMeta {
   std::string codec = kCodecRaw;
   std::uint16_t format_version = kFormatVersion;
   ScalarType scalar_type = ScalarType::kFp32;
-  PayloadLayout layout = PayloadLayout::kAoS;
   std::uint32_t amplitude_count = 0;  // 2^b
   std::uint32_t payload_len = 0;
   CodecParams params = RawParams{};
@@ -78,16 +98,20 @@ struct CompressedBlock {
 };
 
 bool is_lossy_codec(const std::string& codec) noexcept;
+// Native streams retained in a published packet, derived from its final
+// metadata alone: generic native blocks count one stream per 2^16-amplitude
+// chunk, template/real packets count one, raw/zero/orbit-alias count zero.
+std::uint32_t retained_native_streams(const BlockMeta& meta) noexcept;
 // These checks are required in Release as well as Debug before any device decode.
 void validate_block_meta(const BlockMeta& meta);
 
-// Host ingress checks the native interleaved header and its encoded extents
+// Host ingress checks the native header/directory and its encoded extents
 // before uploading bytes. Internal device packets come from the guarded native
 // encoder; validating them must not add a synchronization to its async path.
 void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload,
                                  std::size_t length);
 
-// 最终持久载荷上界(2^b × 8 字节)。平面压缩加元数据不更小时选 Raw;
+// 最终持久载荷上界(2^b × 8 字节)。原生编码加信封不更小时选 Raw;
 // 原生编码输出和 scratch 的分配上界由 backend 独立计算。
 std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits);
 

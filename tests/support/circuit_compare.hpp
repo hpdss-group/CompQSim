@@ -7,7 +7,6 @@
 
 #include <cmath>
 #include <cstddef>
-#include <vector>
 
 #include "compqsim/circuit.hpp"
 #include "amplitude_checks.hpp"
@@ -42,6 +41,21 @@ inline bool circuits_identical_structure(const Circuit& a, const Circuit& b) {
   for (std::size_t i = 0; i < a.readout.size(); ++i) {
     if (a.readout[i].qubit != b.readout[i].qubit || a.readout[i].clbit != b.readout[i].clbit) {
       return false;
+    }
+  }
+  return true;
+}
+
+// 全字段精确相等(结构 + 参数逐位 + global_phase ==):供快照不变性断言。
+inline bool circuits_exactly_equal(const Circuit& a, const Circuit& b) {
+  if (!circuits_identical_structure(a, b) || a.global_phase != b.global_phase) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.ops.size(); ++i) {
+    for (unsigned k = 0; k < 3; ++k) {
+      if (a.ops[i].params[k] != b.ops[i].params[k]) {
+        return false;
+      }
     }
   }
   return true;

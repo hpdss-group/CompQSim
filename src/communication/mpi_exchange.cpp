@@ -68,8 +68,6 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   std::vector<MPI_Status> statuses_;  // 仅契约构建填充
   bool posted_ = false;
   bool requests_done_ = false;
-  bool receives_done_ = false;
-  bool received_taken_ = false;
 
   std::string ledger_key = "exchange:" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
   ~Op() override {
@@ -105,8 +103,9 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         const std::string reason =
             error.empty() ? std::string("peer rank failed exchange validation") : error;
         error.clear();
-        // ④:请求可能已贴出(错误在就绪确认才全体可见)。全体 rank 对称
-        // 进入本分支 → 双方请求终将匹配完成;排干后方可释放缓冲。
+        // ④:请求已由 begin() 贴出(错误在就绪确认才全体可见)。打包失败
+        // 端只贴接收、发送描述为零,仍与对端发送对称匹配;全体在同一
+        // 就绪点进入本分支排干后方可释放缓冲。
         if (posted_ && !requests.empty()) {
           const int rc =
               MPI_Waitall(static_cast<int>(requests.size()), requests.data(),
@@ -131,10 +130,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     if (ex->size == 1) {
       posted_ = false;  // 回环:无在途请求
       std::vector<compression::CompressedBlock> received;
-      for (auto& [dst, packet] : outbound_packets) {
-        if (dst != 0) {
-          throw_exchange("singleton exchange with dst " + std::to_string(dst));
-        }
+      for (auto& entry : outbound_packets) {
+        const auto& packet = entry.second;  // entry.first 恒 0(size == 1 时 dst < size)
         std::vector<compression::CompressedBlock> blocks =
             decode_message(packet.data(), packet.size());
         received.insert(received.end(), std::make_move_iterator(blocks.begin()),
@@ -179,39 +176,6 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     return true;
   }
 
-  bool receives_ready() override {
-    // Completing a receive subset would replace its final Testall statuses;
-    // checked builds keep the original collective/length-validation path.
-    if constexpr (kContractChecks) return false;
-    if (ex->size == 1 || finished || !posted_ || received_taken_) return false;
-    if (receives_done_) return true;
-    int ready = requests_done_ || incoming.empty();
-    // Receives occupy the request prefix; incoming stays intact until take_received().
-    if (!ready && MPI_Testall(static_cast<int>(incoming.size()), requests.data(),
-                             &ready, MPI_STATUSES_IGNORE) != MPI_SUCCESS)
-      fail_job("MPI_Testall failed while completing exchange receives");
-    if (!ready) return false;
-    receives_done_ = true;
-    return true;
-  }
-
-  std::vector<compression::CompressedBlock> take_received() override {
-    if (kContractChecks || ex->size == 1 || finished || received_taken_ || !receives_done_)
-      throw std::invalid_argument("compqsim: exchange receives are not available for early consumption");
-    try {
-      auto received = unpack_received();
-      received_taken_ = true;
-      incoming.clear();
-      report_ledger();
-      return received;
-    } catch (const std::exception& error) {
-      // Sends may still read owned packet buffers: never unwind their owner.
-      fail_job(error.what());
-    } catch (...) {
-      fail_job("unknown exception while unpacking early exchange receives");
-    }
-  }
-
   std::vector<compression::CompressedBlock> unpack_received() {
     std::vector<compression::CompressedBlock> received;
     if constexpr (kContractChecks) {
@@ -241,7 +205,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   std::vector<compression::CompressedBlock> finish_and_unpack() {
     std::vector<compression::CompressedBlock> received;
     try {
-      if (!received_taken_) received = unpack_received();
+      received = unpack_received();
     } catch (...) {
       finish_clean();
       throw;
@@ -330,6 +294,11 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   auto op = std::make_unique<Op>();
   op->ex = st_.get();
 
+  // Empty singleton rounds still own the slot until complete() or abandon().
+  if (st_->size == 1 && outbound.empty()) {
+    return ExchangeOperation::make(std::move(op));
+  }
+
   // 打包(dst 越界守卫两构建都保留,单分支轻量守卫;契约构建的本地失败
   // —— 含打包抛错与超界遍历 —— 延迟到就绪确认协同失败,正式构建直接
   // 抛出链,由执行区统一 Abort)。
@@ -340,7 +309,12 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       if (out.dst < 0 || out.dst >= st_->size) {
         throw_exchange("outbound dst " + std::to_string(out.dst) + " out of range");
       }
-      per_dst[static_cast<std::size_t>(out.dst)] = pack_blocks(out.blocks, st_->cfg.packing);
+      // 同一 dst 可出现多个发送条目:追加而非赋值覆盖(否则前条块被静默
+      // 丢弃),与 LoopbackNetwork 的投递语义一致。
+      auto packets = pack_blocks(out.blocks, st_->cfg.packing);
+      auto& dst_packets = per_dst[static_cast<std::size_t>(out.dst)];
+      dst_packets.insert(dst_packets.end(), std::make_move_iterator(packets.begin()),
+                         std::make_move_iterator(packets.end()));
     }
     if constexpr (kContractChecks) {
       if (st_->cfg.message_bound != 0) {
@@ -380,18 +354,15 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       send_counts[static_cast<std::size_t>(dst)] =
           static_cast<int>(per_dst[static_cast<std::size_t>(dst)].size());
       for (const auto& packet : per_dst[static_cast<std::size_t>(dst)]) {
-        if (packet.size() > 0x7FFFFFFFull) {
-          // 集体协商已开始,失败不对称 → 撤销槽位后抛出(执行区 Abort)。
-          st_->op_open = false;
-          detail::note_exchange_round_closed();
-          throw_exchange("packet exceeds MPI count limit");
-        }
         send_lengths.push_back(static_cast<int>(packet.size()));
       }
     }
   }
   std::vector<int> recv_counts(static_cast<std::size_t>(R), 0);
-  MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT, st_->comm);
+  if (MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT,
+                   st_->comm) != MPI_SUCCESS) {
+    op->fail_job("MPI_Alltoall failed during description negotiation");
+  }
   // 位移 = 各源/目标的起始位置(先写 [r] 再累计;写 [r+1] 会整体错位,
   // raw 块尺寸均一时重叠写入同值而侥幸掩盖,有损变长载荷即暴露)。
   std::vector<int> recv_displacements(static_cast<std::size_t>(R), 0);
@@ -407,15 +378,16 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
     send_displacements[static_cast<std::size_t>(r)] = total_out;
     total_out += send_counts[static_cast<std::size_t>(r)];
   }
-  MPI_Alltoallv(send_lengths.data(), send_counts.data(), send_displacements.data(),
-                MPI_INT, recv_lengths.data(), recv_counts.data(),
-                recv_displacements.data(), MPI_INT, st_->comm);
+  if (MPI_Alltoallv(send_lengths.data(), send_counts.data(), send_displacements.data(),
+                    MPI_INT, recv_lengths.data(), recv_counts.data(),
+                    recv_displacements.data(), MPI_INT, st_->comm) != MPI_SUCCESS) {
+    op->fail_job("MPI_Alltoallv failed during description negotiation");
+  }
 
   if constexpr (kContractChecks) {
     // 契约构建:声明长度超界遍历与接收预算检查(本地判定,延迟到就绪
     // 确认协同失败)。
     if (!pack_error) {
-      std::uint64_t incoming_bytes = 0;
       for (int src = 0; src < R; ++src) {
         for (int i = 0; i < recv_counts[static_cast<std::size_t>(src)]; ++i) {
           const std::uint64_t len = static_cast<std::uint64_t>(
@@ -428,13 +400,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
                           " exceeds message bound " + std::to_string(st_->cfg.message_bound);
             }
           }
-          incoming_bytes += len;
         }
-      }
-      if (op->error.empty() && st_->cfg.receive_budget != 0 &&
-          incoming_bytes > st_->cfg.receive_budget) {
-        op->error = "incoming bytes " + std::to_string(incoming_bytes) +
-                    " exceed receive budget " + std::to_string(st_->cfg.receive_budget);
       }
     }
   }
@@ -460,7 +426,10 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   // ④:贴出(回环除外)—— 分配先行(接收缓冲与请求数组),Irecv/Isend
   // 立即贴出;贴出段任何失败经作业级失败入口中止,不返回。此后请求由
   // 操作对象持有,poll()/complete() 推进;发送缓冲在请求完成前不得复用。
-  if (!pack_error && st_->size > 1) {
+  // 打包失败(pack_error)时发送描述为零(outbound_packets 为空),但仍须
+  // 按协商的入站描述贴出接收:对端已贴出发送,跳过接收会使其挂起并把
+  // 消息残留到下一轮。就绪确认失败后由 complete() 的排干路径统一收尾。
+  if (st_->size > 1) {
     try {
       const std::size_t n_in = op->incoming.size();
       const std::size_t n_out = op->outbound_packets.size();
@@ -477,17 +446,18 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       op->report_ledger();  // All potentially allocating bookkeeping precedes MPI posts.
       for (std::size_t i = 0; i < n_in; ++i) {
         Op::Incoming& in = op->incoming[i];
-        MPI_Irecv(in.buffer.data(), static_cast<int>(in.length), MPI_BYTE, in.src,
-                  kWireTag, st_->comm, &op->requests[i]);
+        if (MPI_Irecv(in.buffer.data(), static_cast<int>(in.length), MPI_BYTE, in.src,
+                      kWireTag, st_->comm, &op->requests[i]) != MPI_SUCCESS) {
+          throw_exchange("MPI_Irecv failed while posting exchange requests");
+        }
       }
       for (std::size_t i = 0; i < n_out; ++i) {
         auto& [dst, packet] = op->outbound_packets[i];
-        if (packet.size() > 0x7FFFFFFFull) {
-          throw_exchange("outgoing packet exceeds MPI count limit");
+        if (MPI_Isend(const_cast<std::byte*>(packet.data()),
+                      static_cast<int>(packet.size()), MPI_BYTE, dst, kWireTag, st_->comm,
+                      &op->requests[n_in + i]) != MPI_SUCCESS) {
+          throw_exchange("MPI_Isend failed while posting exchange requests");
         }
-        MPI_Isend(const_cast<std::byte*>(packet.data()),
-                  static_cast<int>(packet.size()), MPI_BYTE, dst, kWireTag, st_->comm,
-                  &op->requests[n_in + i]);
       }
       op->posted_ = true;
     } catch (const std::exception& e) {

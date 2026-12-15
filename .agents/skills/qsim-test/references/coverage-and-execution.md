@@ -67,7 +67,7 @@ ctest --preset dtk-hip-release -R '^planner rejects a gate the working set canno
   --output-on-failure --no-tests=error
 ```
 
-新的非交互 HIP 会话先 `source /opt/dtk/env.sh`，执行前核对设备可用和空闲状况；预设为 dtk-hip-debug/release（`CMakeUserPresets.json`）。冻结基线腿独立入口：`utils/correctness/verify_baseline.sh`（ctest 模式由 extended 档自动调用）。依赖守卫 `bash scripts/check_deps.sh` 亦已注册为 ctest 条目 `deps_guard`。
+新的非交互 HIP 会话先 `source /opt/dtk/env.sh`，执行前核对设备可用和空闲状况；预设为 dtk-hip-debug/release（`CMakeUserPresets.json`）。依赖守卫 `bash scripts/check_deps.sh` 亦已注册为 ctest 条目 `deps_guard`。
 
 HIP 工具链来自本地 `CMakeUserPresets.json` 和当前开发文档，当前采用 CMake 原生 HIP 与 DTK 底层 Clang。不要直接复制上游 nvcc/cuStateVec/CUPTI/nvidia-smi 命令到 Hygon。
 

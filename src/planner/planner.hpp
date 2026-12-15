@@ -15,12 +15,6 @@
 
 namespace compqsim {
 
-// 解析后的规划配置(Options 的 0 值默认在此落地)。
-struct PlanConfig {
-  std::uint32_t block_qubits = 0;  // 持久分块位宽 b
-  std::uint32_t group_qubits = 0;  // 工作集总位宽上限(>= block_qubits)
-};
-
 // 解析默认:block 0 ⇒ min(n,16);group 0 ⇒ max(min(n,22), block)。
 // 显式 block > n 抛 std::invalid_argument;group 超过 n 时收敛为 n。
 PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits);
@@ -33,7 +27,11 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits);
 // 资源分配);barrier 只记录引用,不触发切分(空计划——电路无非 I 门
 // ——时 barrier 无执行语义,不引用)。
 // 返回前运行 validate_plan_against_circuit。
-ExecutionPlan plan(const Circuit& circuit, const Options& options);
+// ranks is the session rank count. With ranks>1 and an unspecified
+// group_qubits, the default is lowered to n-ceil(log2(ranks)) when that still
+// fits every gate's mixing width; otherwise the smallest gate-feasible width
+// is used. An explicit Options::group_qubits is never modified.
+ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks);
 
 // 生成期验证(持原始 Circuit):全部非 I 门恰被一个 StageOp 覆盖
 // (对照 Circuit 与 orig_index)、区间覆盖 [0, ops.size())、门语义与

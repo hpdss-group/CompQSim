@@ -14,7 +14,9 @@
 // 协议错误)→ 本 rank 诊断 + MPI_Abort(42),不做集体协调恢复。
 #include "compqsim/simulator.hpp"
 
+#include <complex>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -33,19 +35,19 @@
 #include "runtime/device_binding.hpp"
 #include "runtime/distribution.hpp"
 #include "runtime/errors.hpp"
-#include "runtime/fnv1a.hpp"
+#include "core/fnv1a.hpp"
 #include "runtime/plan_digest.hpp"
 #include "runtime/result_factory.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/simulate_internal.hpp"
+#include "compression/compression_env.hpp"
+#include "compression/native_matrix.hpp"
+#include "memory/memory_manager.hpp"
+#include "runtime/window_admission.hpp"
 #include "runtime/window_driver.hpp"
 
 namespace compqsim {
 namespace {
-
-[[noreturn]] void throw_invalid(const std::string& what) {
-  throw std::invalid_argument("compqsim: " + what);
-}
 
 // 打包归约:同类型同操作的字段一次 Allreduce。字段布局
 // 只在本函数定义(写入与读回成对相邻);RunStats 增删字段时只改这里。
@@ -91,6 +93,32 @@ constexpr double RunStats::* kMaxTimings[] = {
     &RunStats::device_ms,
 };
 
+// Lossy-codec always-collected counters (summed) and codec timings (max).
+// Field order in the packed spans is defined by these tables only.
+constexpr std::uint64_t RunStats::* kLossySummedStats[] = {
+    &RunStats::native_compress_calls,
+    &RunStats::native_planes,
+    &RunStats::abs_rejections,
+    &RunStats::attempted_groups,
+    &RunStats::native_batched_encode_streams,
+    &RunStats::native_batched_reload_streams,
+    &RunStats::native_batched_scan_blocks,
+    &RunStats::native_batched_quality_blocks,
+    &RunStats::aliases_committed,
+    &RunStats::aliases_cross_rank_committed,
+};
+constexpr std::uint64_t GatePlanHits::* kGatePlanHitFields[] = {
+    &GatePlanHits::phase,   &GatePlanHits::permutation, &GatePlanHits::counted,
+    &GatePlanHits::axial,   &GatePlanHits::plain,       &GatePlanHits::mapped,
+    &GatePlanHits::duo,     &GatePlanHits::perm_mix,    &GatePlanHits::single,
+};
+constexpr double RunStats::* kLossyMaxTimings[] = {
+    &RunStats::codec_compress_ms,
+    &RunStats::codec_validation_ms,
+    &RunStats::codec_decode_ms,
+    &RunStats::codec_prepare_ms,
+};
+
 [[maybe_unused]] void reduce_global_stats(RunStats& stats) {
   constexpr std::size_t kSumCount = sizeof(kSummedStats) / sizeof(kSummedStats[0]);
   constexpr std::size_t kMaxCount = sizeof(kMaxStats) / sizeof(kMaxStats[0]);
@@ -121,17 +149,112 @@ SimulationResult simulate(const Circuit& circuit, const Options& options) {
 namespace detail {
 
 SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
-                               ExecutorPolicy executor_policy) {
+                               ExecutorPolicy executor_policy,
+                               StageCaptureFn stage_capture, void* stage_capture_user) {
   // 守卫与一致配置校验(可信相同输入下确定性)在执行区之外,普通抛出。
   if (!execution_session_active()) {
     throw_invalid(
         "simulate: execution session not initialized (call initialize_execution_session "
         "first; every rank must do so)");
   }
-  options.validate();
-  validate_circuit(circuit);
   const ExecutionSessionInfo info = execution_session_info();
   const int R = info.size;
+
+  // ---- 启动校验(所有 rank、Raw/Native 两路径一致执行)----
+  // 任何可能因 rank 不同而失败的本地检查(配置/env/hints/计划/支持矩阵)
+  // 都在这里转成结果,不提前抛出;随后用一次 AND 与一次摘要 MIN/MAX 汇总,
+  // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
+  compression::RuntimeSwitches runtime_switches;
+  ExecutionPlan execution_plan;
+  compression::TemplateHintsParse parsed_hints;
+  std::string startup_error;
+  std::uint64_t startup_digest = 0;
+  try {
+    options.validate();
+    validate_circuit(circuit);
+    const compression::CompressionEnvironmentDescription env =
+        compression::describe_compression_environment();
+    if (!env.ok) throw UniformConfigError(env.error);
+    runtime_switches = compression::runtime_switches(env);
+    execution_plan = plan(circuit, options, R);
+    const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
+        options, circuit.num_qubits, execution_plan.config.block_qubits,
+        execution_plan.layout.num_blocks());
+    if (!matrix.ok) throw UniformConfigError(matrix.error);
+    std::vector<std::size_t> stage_cuts;
+    stage_cuts.reserve(execution_plan.stages.size());
+    for (const auto& stage : execution_plan.stages)
+      stage_cuts.push_back(stage.last_op);
+    parsed_hints = compression::parse_template_hints(
+        options.template_hints_path, circuit.num_qubits, stage_cuts);
+    const auto& hints = parsed_hints;
+    if (!hints.ok) throw UniformConfigError(hints.error);
+#if COMPQSIM_HAS_HIP
+    // Explicit memory budgets are validated from the same context estimate the
+    // allocator uses, so a budget rejection is a clean collective config error.
+    // 快照在启动点采集:设备已显式指定时按该设备当前占用算房间;自动设备
+    // 未绑定,房间取已配置总预算(合法性上界,占用未知不以设备 0 冒充)。
+    if (options.device_memory_budget_mb != 0 || options.host_memory_budget_mb != 0) {
+      auto& manager = memory::MemoryManager::instance();
+      ContextMemorySnapshot snapshot;
+      snapshot.rank_count = static_cast<std::size_t>(R);
+      const std::uint64_t device_budget = options.device_memory_budget_mb
+          ? (std::uint64_t(options.device_memory_budget_mb) << 20)
+          : std::numeric_limits<std::uint64_t>::max();
+      if (options.device_id >= 0) {
+        const std::uint64_t occupied = manager.device_occupied_bytes(options.device_id);
+        snapshot.device_room_bytes =
+            device_budget > occupied ? device_budget - occupied : 0;
+      } else {
+        snapshot.device_room_bytes = device_budget;
+      }
+      const std::uint64_t host_budget = options.host_memory_budget_mb
+          ? (std::uint64_t(options.host_memory_budget_mb) << 20)
+          : std::numeric_limits<std::uint64_t>::max();
+      const std::uint64_t host_used = manager.host_usage().occupied_bytes();
+      snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
+      const ContextMemoryEstimate estimate =
+          estimate_context_memory(options, execution_plan, snapshot,
+                                  runtime_switches.norm_audit);
+      if (estimate.device_bytes > snapshot.device_room_bytes ||
+          estimate.host_bytes > snapshot.host_room_bytes)
+        throw UniformConfigError(
+            "execution context memory demand exceeds the configured budget");
+    }
+#endif
+    startup_digest = compression::combine_startup_digest(
+        compression::combine_startup_digest(
+            plan_fingerprint(circuit, execution_plan, options),
+            compression::combine_startup_digest(env.digest, hints.content_hash)),
+        admission_participates(options.window_host_budget_mb,
+                               options.host_memory_budget_mb, kContractChecks)
+            ? 1
+            : 0);
+  } catch (const std::exception& e) {
+    startup_error = e.what();
+  }
+  {
+    const bool valid = startup_error.empty();
+    const std::uint64_t invalid_code =
+        valid ? ~std::uint64_t{0} : static_cast<std::uint64_t>(info.rank);
+    const std::uint64_t first_bad = communication::allreduce_min_u64(invalid_code);
+    if (!communication::allreduce_and(valid)) {
+      std::vector<std::byte> message;
+      if (!valid)
+        message.assign(reinterpret_cast<const std::byte*>(startup_error.data()),
+                       reinterpret_cast<const std::byte*>(startup_error.data()) +
+                           startup_error.size());
+      communication::broadcast_bytes(message, static_cast<int>(first_bad));
+      throw UniformConfigError(std::string(reinterpret_cast<const char*>(message.data()),
+                                           message.size()));
+    }
+    const std::uint64_t lo = communication::allreduce_min_u64(startup_digest);
+    const std::uint64_t hi = communication::allreduce_max_u64(startup_digest);
+    if (lo != hi)
+      throw UniformConfigError(
+          "startup configuration digest mismatch across ranks (options, environment, "
+          "hints file content, circuit, plan and admission participation must be identical)");
+  }
 
   try {
     // ---- 执行区----
@@ -179,20 +302,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       }
     }
 
-    // 规划(确定性纯函数,各 rank 独立重复);配置不可行 → UniformConfigError。
-    const ExecutionPlan execution_plan = plan(circuit, effective);
-
     if constexpr (kContractChecks) {
-      // 计划指纹(契约构建):MIN==MAX 校验,不一致 = 协调后一致报错。
-      // 正式构建不执行 —— 相同 circuit/options 是调用前提。
-      const std::uint64_t fingerprint =
-          plan_fingerprint(circuit, execution_plan, effective);
-      const std::uint64_t fp_min = communication::allreduce_min_u64(fingerprint);
-      const std::uint64_t fp_max = communication::allreduce_max_u64(fingerprint);
-      if (fp_min != fp_max) {
-        throw UniformConfigError(
-            "plan fingerprint mismatch across ranks (circuits/options must be identical)");
-      }
       // executor 策略跨 rank 一致性:策略是 simulate_spmd 的显式输入,
       // 与 circuit/options 同级的 SPMD 前提 —— MIN==MAX 校验(误用 =
       // 协调后一致报错;同时为 dist 测试的策略注入提供传播证据)。
@@ -215,7 +325,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     std::unique_ptr<ExecutionContext> context;
     std::string context_error;
     try {
-      context = create_execution_context(effective, execution_plan);
+      context = create_execution_context(effective, execution_plan, parsed_hints.recipes,
+                                     runtime_switches, static_cast<std::size_t>(R));
     } catch (const std::exception& e) {
       context_error = e.what();
     }
@@ -243,12 +354,19 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     exchange_cfg.packing.max_message_bytes = options.aggregate_bytes;
     exchange_cfg.message_bound = communication::message_upper_bound(
         options.aggregate_bytes, options.codec, execution_plan.layout.block_qubits);
-    exchange_cfg.receive_budget = 0;  // 接收总量由窗口准入(集体)约束
     communication::MpiBlockExchange exchange(exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);
+    std::vector<pauli_orbit::Mask> orbit_masks;
+    if (effective.codec != compression::kCodecRaw &&
+        execution_plan.layout.num_qubits <= 32) {
+      orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
+    }
+    std::complex<double> common_phase{1., 0.};
     StageDistribution final_distribution = execute_distributed(
-        execution_plan, state, effective, *context, exchange, scheduler);
+        execution_plan, state, effective, *context, exchange, scheduler, runtime_switches,
+        orbit_masks.empty() ? nullptr : &orbit_masks, &common_phase, stage_capture,
+        stage_capture_user);
 
     // 统计:仅统计构建(COMPQSIM_ENABLE_PROFILING)在集合区
     // 经 reduce_global_stats 打包归约(3 次 Allreduce);未开启时计数/时间
@@ -257,38 +375,51 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     RunStats merged = context->stats();
     merged.performance_collected = kProfiling;
     if (compression::is_lossy_codec(effective.codec)) {
-      std::uint64_t counts[] = {merged.native_compress_calls, merged.native_planes,
-          merged.abs_rejections, merged.attempted_groups, merged.native_batched_encode_streams,
-          merged.native_batched_reload_streams, merged.native_batched_scan_blocks,
-          merged.native_batched_quality_blocks};
-      communication::allreduce_sum_u64_span(counts, sizeof(counts) / sizeof(counts[0]));
-      merged.native_compress_calls = counts[0]; merged.native_planes = counts[1];
-      merged.abs_rejections = counts[2]; merged.attempted_groups = counts[3];
-      merged.native_batched_encode_streams = counts[4]; merged.native_batched_reload_streams = counts[5];
-      merged.native_batched_scan_blocks = counts[6]; merged.native_batched_quality_blocks = counts[7];
-      double times[] = {merged.codec_compress_ms, merged.codec_validation_ms,
-                        merged.codec_decode_ms, merged.codec_prepare_ms,
-                        double(merged.native_batch_capacity_blocks),
-                        double(merged.native_max_submitted_batch_blocks)};
-      communication::allreduce_max_f64_span(times, sizeof(times) / sizeof(times[0]));
-      merged.codec_compress_ms = times[0]; merged.codec_validation_ms = times[1];
-      merged.codec_decode_ms = times[2]; merged.codec_prepare_ms = times[3];
-      merged.native_batch_capacity_blocks = std::uint64_t(times[4]);
-      merged.native_max_submitted_batch_blocks = std::uint64_t(times[5]);
+      constexpr std::size_t kDirect = sizeof(kLossySummedStats) / sizeof(kLossySummedStats[0]);
+      constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
+      std::uint64_t counts[kDirect + kHits];
+      for (std::size_t i = 0; i < kDirect; ++i) counts[i] = merged.*(kLossySummedStats[i]);
+      for (std::size_t i = 0; i < kHits; ++i)
+        counts[kDirect + i] = merged.gate_plan_hits.*(kGatePlanHitFields[i]);
+      communication::allreduce_sum_u64_span(counts, kDirect + kHits);
+      for (std::size_t i = 0; i < kDirect; ++i) merged.*(kLossySummedStats[i]) = counts[i];
+      for (std::size_t i = 0; i < kHits; ++i)
+        merged.gate_plan_hits.*(kGatePlanHitFields[i]) = counts[kDirect + i];
+      constexpr std::size_t kTimes = sizeof(kLossyMaxTimings) / sizeof(kLossyMaxTimings[0]);
+      double times[kTimes + 2];
+      for (std::size_t i = 0; i < kTimes; ++i) times[i] = merged.*(kLossyMaxTimings[i]);
+      times[kTimes] = double(merged.native_batch_capacity_blocks);
+      times[kTimes + 1] = double(merged.native_max_submitted_batch_blocks);
+      communication::allreduce_max_f64_span(times, kTimes + 2);
+      for (std::size_t i = 0; i < kTimes; ++i) merged.*(kLossyMaxTimings[i]) = times[i];
+      merged.native_batch_capacity_blocks = std::uint64_t(times[kTimes]);
+      merged.native_max_submitted_batch_blocks = std::uint64_t(times[kTimes + 1]);
     } else {
-      // Raw executes every planned group exactly once. Compute the global
-      // count without adding collectives to its unbudgeted execution path.
+      // Raw executes every planned group exactly once. Gate-plan dispatch
+      // counters are collected in every build and summed here like the
+      // lossy codec counters; this point is past execute_distributed, so
+      // every rank reaches the same collective.
       merged.attempted_groups = 0;
       for (const auto& stage : execution_plan.stages)
         merged.attempted_groups += BlockGroupIterator(execution_plan.layout, stage.inner).group_count();
+      constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
+      std::uint64_t hits[kHits];
+      for (std::size_t i = 0; i < kHits; ++i)
+        hits[i] = merged.gate_plan_hits.*(kGatePlanHitFields[i]);
+      communication::allreduce_sum_u64_span(hits, kHits);
+      for (std::size_t i = 0; i < kHits; ++i)
+        merged.gate_plan_hits.*(kGatePlanHitFields[i]) = hits[i];
     }
     if constexpr (kProfiling) {
       reduce_global_stats(merged);
     }
 
     // 结果身份已在前置守卫后分配(run_id,见上);存储集合随 state 创建。
+    const double output_phase = common_phase == std::complex<double>(1., 0.)
+                                    ? circuit.global_phase
+                                    : std::arg(std::polar(1., circuit.global_phase) * common_phase);
     return make_simulation_result(std::move(state), std::move(final_distribution),
-                                  circuit.global_phase, merged, effective, run_id);
+                                  output_phase, merged, effective, run_id);
   } catch (const UniformConfigError&) {
     throw;  // 已协调、全体一致的配置失败:普通异常路径(CLI rc=2 不变)
   } catch (const std::exception& e) {

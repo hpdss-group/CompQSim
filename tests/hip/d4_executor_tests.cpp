@@ -87,7 +87,7 @@ TEST_CASE("outer cx applies x on matched groups of a superposed control",
   options.codec = "raw";
   options.block_qubits = 2;
   options.group_qubits = 3;
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   const compqsim::StageOp& cx = op_template(p, op_index(circuit, 4));
   REQUIRE(cx.select_bits[0] == 4);  // 确实走 Outer 条件路径
   REQUIRE(cx.select_bits[1] == compqsim::kNoSelectBit);
@@ -108,7 +108,7 @@ TEST_CASE("outer cx with control prepared to one applies in every group",
   options.codec = "raw";
   options.block_qubits = 2;
   options.group_qubits = 3;
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   const compqsim::StageOp& cx = op_template(p, op_index(circuit, 4));
   REQUIRE(cx.select_bits[0] == 4);
   REQUIRE(cx.effects[1].kind == compqsim::OpEffect::Kind::Gate);
@@ -125,7 +125,7 @@ TEST_CASE("outer cz applies z on the 11 sector of a live control",
   options.codec = "raw";
   options.block_qubits = 2;
   options.group_qubits = 3;
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   const compqsim::StageOp& cz = op_template(p, op_index(circuit, 3));
   REQUIRE(cz.select_bits[0] == 3);
   REQUIRE(cz.effects[0].kind == compqsim::OpEffect::Kind::Skip);
@@ -143,7 +143,7 @@ TEST_CASE("both-outer cz scales only the 11 sector", "[runtime][d4]") {
   options.codec = "raw";
   options.block_qubits = 2;
   options.group_qubits = 3;
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   const compqsim::StageOp& cz = op_template(p, op_index(circuit, 3));
   REQUIRE(cz.select_bits[0] == 2);
   REQUIRE(cz.select_bits[1] == 3);
@@ -165,7 +165,7 @@ TEST_CASE("outer rz applies both branch phases on a superposed control",
   options.codec = "raw";
   options.block_qubits = 2;
   options.group_qubits = 3;
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   const compqsim::StageOp& rz = op_template(p, op_index(circuit, 4));
   REQUIRE(rz.select_bits[0] == 3);
   REQUIRE(rz.effects[0].kind == compqsim::OpEffect::Kind::Scale);
@@ -193,7 +193,7 @@ TEST_CASE("outer diagonal family applies per-group factors with live controls",
   options.codec = "raw";
   options.block_qubits = 2;
   options.group_qubits = 3;
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   const compqsim::StageOp& z4 = op_template(p, op_index(circuit, 3));
   REQUIRE(z4.select_bits[0] == 4);
   REQUIRE(z4.effects[1].kind == compqsim::OpEffect::Kind::Scale);
@@ -222,7 +222,7 @@ TEST_CASE("scale and gate interleave preserves order under a live control",
   options.codec = "raw";
   options.block_qubits = 2;
   options.group_qubits = 3;
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   const compqsim::StageOp& rz1 = op_template(p, op_index(circuit, 4));
   const compqsim::StageOp& rz2 = op_template(p, op_index(circuit, 6));
   REQUIRE(rz1.select_bits[0] == 3);
@@ -239,7 +239,7 @@ TEST_CASE("later mixing demotes an earlier conditional to a plain local gate",
   options.codec = "raw";
   options.block_qubits = 2;
   options.group_qubits = 3;
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   const compqsim::StageOp& rz = op_template(p, op_index(circuit, 1));
   REQUIRE(rz.select_bits[0] == compqsim::kNoSelectBit);
   REQUIRE(rz.effects[0].kind == compqsim::OpEffect::Kind::Gate);

@@ -16,10 +16,8 @@ namespace communication {
 
 std::uint64_t allreduce_min_u64(std::uint64_t value);
 std::uint64_t allreduce_max_u64(std::uint64_t value);
-std::uint64_t allreduce_sum_u64(std::uint64_t value);
 bool allreduce_and(bool value);
 double allreduce_sum_f64(double value);
-double allreduce_max_f64(double value);
 
 // 打包归约:同类型同操作的多个字段一次 Allreduce,
 // 长度必须全体一致;n 超过 MPI 计数限制时抛错。
@@ -51,6 +49,11 @@ void session_barrier();
 std::uint64_t allocate_run_id();
 
 namespace detail {
+
+// MPI 计数表示范围检查(纯函数,无需活跃会话):超过 INT_MAX 抛
+// std::runtime_error。调用方须保证各 rank 以同一已广播长度调用,
+// 使拒绝在全体同结论(参数拒绝而非单 rank 故障)。
+int checked_mpi_count(std::uint64_t bytes, const char* what);
 
 // 未完成交换轮计数(供 MpiBlockExchange 记账;Loopback 无会话不参与):
 // begin 开启、complete 成功/可清理失败或操作对象放弃(abandon)关闭,

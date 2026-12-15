@@ -4,12 +4,15 @@
 // 覆盖:振幅(含 global_phase 恰乘一次)、概率、二范数、Z 期望、
 // 批量振幅按块合并、查询统计与生命周期(结果在模拟后独立存活)。
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -65,6 +68,34 @@ TEST_CASE("public simulate runs bell end to end", "[simulate][public]") {
 #endif
 }
 
+TEST_CASE("empty and moved-from results reject stats()", "[simulate][public]") {
+  // stats() 须与其它查询同守卫:空/已移动结果无 Impl,不得解引用空指针。
+  const compqsim::SimulationResult empty;
+  CHECK_THROWS_AS(empty.stats(), std::invalid_argument);
+  CHECK_THROWS_WITH(empty.stats(), "compqsim: stats: result has no complete state");
+
+  compqsim::SimulationResult moved_from;
+  compqsim::SimulationResult sink = std::move(moved_from);
+  CHECK_THROWS_AS(moved_from.stats(), std::invalid_argument);
+  CHECK_THROWS_AS(sink.stats(), std::invalid_argument);
+}
+
+TEST_CASE("moved-from result rejects stats() while the target stays usable",
+          "[simulate][public]") {
+  const Circuit circuit = CircuitBuilder(2).h(0).cnot(0, 1).build();
+  Options options;
+  options.codec = "raw";
+  compqsim::SimulationResult result = compqsim::simulate(circuit, options);
+
+  compqsim::SimulationResult target = std::move(result);
+  // 源对象已无 Impl:stats() 须与其它查询一致地拒绝,不得解引用空指针。
+  CHECK_THROWS_AS(result.stats(), std::invalid_argument);
+  // 目标对象完整可用:统计可读、查询结果不变。
+  CHECK_NOTHROW(static_cast<void>(target.stats()));
+  REQUIRE(target.num_qubits() == 2);
+  CHECK(std::abs(target.norm() - 1.0) <= compqsim::test::kFp32Short.atol);
+}
+
 TEST_CASE("public simulate runs identity-only circuits with barriers", "[simulate][public]") {
   // 全 I 门 + barrier 是合法输入:空计划 + barrier 无执行语义,
   // 端到端保持 |0..0> 而非报错(自 unit/simulate_tests 迁入 —— 该用例
@@ -98,6 +129,28 @@ TEST_CASE("public simulate applies global phase exactly once", "[simulate][publi
   CHECK(std::abs(result.probability(0) - 0.5) <= compqsim::test::kFp32Short.atol);
 }
 
+TEST_CASE("local RZ preserves absolute phase across multiple outer groups", "[simulate][public]") {
+  // q4 is local. H on q5 and q6 forces more than one stage at this group size.
+  // RZ(2*pi) contributes -1 even though P(2*pi) is the identity.
+  auto circuit = CircuitBuilder(7).h(4).h(6).rz(0.8, 4).h(5).rz(2 * std::acos(-1.), 4)
+                     .rz(-0.6, 6).u3(0., 0.5, -0.2, 4).rx(0., 4).p(0., 6).h(5).build();
+  circuit.global_phase = 0.17;
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 5;
+  options.group_qubits = 6;
+  auto result = compqsim::simulate(circuit, options);
+
+  const std::vector<std::uint64_t> indices{0, 16, 64, 80};
+  std::vector<C> expected;
+  for (const auto i : indices) {
+    const double angle = 0.17 + ((i & 16) ? 0.4 + 0.3 : -0.4) + ((i & 64) ? -0.3 : 0.3);
+    expected.push_back(-std::polar(0.5, angle));
+    CHECK(std::abs(result.amplitude(i) - expected.back()) <= compqsim::test::kFp32Short.atol);
+  }
+  compqsim::test::require_fp32_amplitudes_close(result.amplitudes(indices), expected);
+}
+
 TEST_CASE("public simulate z expectation on a product state", "[simulate][public]") {
   const Circuit circuit = CircuitBuilder(3).x(0).x(2).build();
   Options options;
@@ -126,18 +179,18 @@ TEST_CASE("final storage summary includes Raw block headers without changing res
   options.group_qubits = 3;
   auto result = compqsim::simulate(CircuitBuilder(4).h(0).rx(.37, 3).build(), options);
   const auto before = result.storage_summary();
-  // Four FP32 blocks, each with its 21-byte v2 block envelope. No MPI batch
+  // Four FP32 blocks, each with its 20-byte v3 block envelope. No MPI batch
   // framing, allocator capacity or decoder buffers belong in this number.
   CHECK(before.raw_state_bytes == 16 * 8);
   CHECK(before.payload_bytes == 16 * 8);
-  CHECK(before.serialized_state_bytes == 16 * 8 + 4 * 21);
+  CHECK(before.serialized_state_bytes == 16 * 8 + 4 * 20);
   CHECK(before.block_count == 4);
   CHECK(before.raw_blocks == 4);
   CHECK(before.zero_blocks == 0);
-  CHECK(before.planar_blocks == 0);
-  CHECK(before.native_planes == 0);
-  CHECK(before.raw_planes == 0);
-  CHECK(before.zero_planes == 0);
+  CHECK(before.generic_blocks == 0);
+  CHECK(before.template_blocks == 0);
+  CHECK(before.real_blocks == 0);
+  CHECK(before.alias_blocks == 0);
   const auto values = result.amplitudes({0, 1, 8, 9});
   const auto after = result.storage_summary();
   CHECK(after.serialized_state_bytes == before.serialized_state_bytes);
@@ -148,47 +201,200 @@ TEST_CASE("final storage summary includes Raw block headers without changing res
   CHECK(moved.storage_summary().serialized_state_bytes == before.serialized_state_bytes);
 }
 
-#if COMPQSIM_TESTS_WITH_HIPPFPL
-TEST_CASE("four profile storage summaries preserve packet envelopes gain and zero blocks",
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("native storage summary reflects certified compression and exact fallback",
           "[simulate][public][storage-summary]") {
-  CircuitBuilder builder(13);
-  for (unsigned q = 0; q < 12; ++q) builder.h(q);
+  // The production switches are compiled in: the interleaved 16-bit path is
+  // certified without loading any environment file.
+  // A batch needs at least four slots. Exercise four active blocks and four zeros.
+  constexpr std::size_t half = 1u << 18;
+  CircuitBuilder builder(19);
+  for (unsigned q = 0; q < 18; ++q) builder.h(q);
   const Circuit circuit = builder.build();
-  std::vector<std::uint64_t> indices(8192);
+  std::vector<std::uint64_t> indices(2 * half);
   for (std::size_t i = 0; i < indices.size(); ++i) indices[i] = i;
   for (const auto strategy : {compqsim::FidelityStrategy::kTriangle, compqsim::FidelityStrategy::kRss}) {
     for (const auto layout : {compqsim::FidelityLayout::kInterleaved, compqsim::FidelityLayout::kPlanar}) {
       Options options;
-      options.codec = "pfpl_raw";  // Freeze the packet/zero-plane fixture independently of the default.
-      options.fidelity_strategy = strategy; options.fidelity_layout = layout;
-      options.block_qubits = 12; options.group_qubits = 12;
+      options.codec = "native";
+      options.fidelity_strategy = strategy;
+      options.fidelity_layout = layout;
+      options.block_qubits = 16;
+      options.group_qubits = 19;
       auto result = compqsim::simulate(circuit, options);
       const auto values = result.amplitudes(indices);
+      REQUIRE(values.size() == indices.size());
       const auto summary = result.storage_summary();
-      CHECK(summary.raw_state_bytes == 8192 * 8);
-      CHECK(summary.block_count == 2);
-      CHECK(summary.raw_blocks == 0);
-      CHECK(summary.zero_blocks == 1);
-      CHECK(summary.planar_blocks == (layout == compqsim::FidelityLayout::kPlanar ? 1 : 0));
-      CHECK(summary.interleaved_blocks == (layout == compqsim::FidelityLayout::kInterleaved ? 1 : 0));
-      if (layout == compqsim::FidelityLayout::kPlanar) {
-        CHECK(summary.native_planes == 1);
-        CHECK(summary.raw_planes == 0);
-        CHECK(summary.zero_planes == 1);
+      CHECK(summary.raw_state_bytes == indices.size() * 8);
+      CHECK(summary.block_count == 8);
+      CHECK(summary.raw_blocks + summary.zero_blocks + summary.generic_blocks +
+            summary.template_blocks + summary.real_blocks + summary.alias_blocks ==
+            summary.block_count);
+      const auto framed = summary.payload_bytes + summary.block_count * 20 +
+                          summary.state_metadata_bytes;
+      const auto exact_serialized = framed +
+          8 * (summary.generic_blocks + summary.real_blocks) + 21 * summary.alias_blocks;
+      CHECK(summary.serialized_state_bytes == exact_serialized);
+      if (layout == compqsim::FidelityLayout::kInterleaved) {
+        CHECK(summary.raw_blocks == 0);
+        CHECK(summary.zero_blocks == 4);
+        CHECK(summary.generic_blocks + summary.template_blocks + summary.real_blocks +
+              summary.alias_blocks == 4);
+        CHECK(summary.serialized_state_bytes < summary.raw_state_bytes);
+      } else {
+        // After geometry support the SoA compute layout packs the same AoS
+        // payload and also compresses instead of falling back to Raw.
+        CHECK(summary.generic_blocks + summary.template_blocks + summary.real_blocks +
+              summary.zero_blocks == 8);
+        CHECK(summary.serialized_state_bytes <= summary.raw_state_bytes);
       }
-      CHECK(summary.serialized_state_bytes == summary.payload_bytes + 21 * summary.zero_blocks +
-          47 * summary.planar_blocks + 29 * summary.interleaved_blocks + summary.state_metadata_bytes);
       CHECK(summary.state_metadata_bytes == (summary.reconstruction_gain == 1.0f ? 0 : sizeof(float)));
-      CHECK(summary.serialized_state_bytes < summary.raw_state_bytes);
-      // Independent analytic FP64 reference: lower half amplitude1/64, upper0.
+      // Independent analytic reference: lower half amplitude 1/512, upper half zero.
       std::complex<long double> overlap{};
-      for (std::size_t i = 0; i < 4096; ++i)
-        overlap += std::complex<long double>(values[i].real(), values[i].imag()) / 64.0L;
+      for (std::size_t i = 0; i < half; ++i)
+        overlap += std::complex<long double>(values[i].real(), values[i].imag()) / 512.0L;
       CHECK(1.0L - std::abs(1.0L - std::norm(overlap)) >= options.fidelity_target());
-      for (std::size_t i = 4096; i < values.size(); ++i) CHECK(values[i] == C(0, 0));
+      CHECK(std::all_of(values.begin() + half, values.end(), [](C x) { return x == C{}; }));
       CHECK(result.amplitudes(indices) == values);
       CHECK(result.storage_summary().serialized_state_bytes == summary.serialized_state_bytes);
     }
+  }
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("norm audit decomposes the final norm into gate and codec ratios",
+          "[simulate][public][norm-audit]") {
+  CircuitBuilder builder(8);
+  for (unsigned q = 0; q < 8; ++q) builder.h(q).t(q);
+  for (unsigned q = 0; q + 1 < 8; q += 2) builder.cnot(q, q + 1);
+  builder.rz(0.37, 3).cnot(0, 7).rz(-0.21, 5);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "native";
+  options.block_qubits = 4;
+  options.group_qubits = 6;
+  struct AuditGuard {
+    ~AuditGuard() { ::unsetenv("COMPQSIM_NORM_AUDIT"); }
+  };
+  auto result = [&] {
+    AuditGuard guard;
+    ::setenv("COMPQSIM_NORM_AUDIT", "1", 1);
+    return compqsim::simulate(circuit, options);
+  }();
+  const auto& trials = result.stats().compression_trials;
+  REQUIRE_FALSE(trials.empty());
+  double total = 0.0;
+  for (const auto& trial : trials) {
+    CHECK(std::isfinite(trial.gate_log_norm_ratio));
+    CHECK(std::isfinite(trial.codec_log_norm_ratio));
+    CHECK(trial.codec_log_norm_ratio == trial.log_norm);
+    total += trial.gate_log_norm_ratio + trial.codec_log_norm_ratio;
+  }
+  const double norm = result.norm();
+  CHECK(std::abs(total - std::log(norm * norm)) <= 1e-6);
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("native b>16 multichunk GHZ matches the analytic state",
+          "[simulate][public][geometry][multichunk]") {
+  CircuitBuilder builder(18);
+  builder.h(0);
+  for (unsigned q = 0; q + 1 < 18; ++q) builder.cnot(q, q + 1);
+  const Circuit circuit = builder.build();
+  const double inv = std::sqrt(0.5);
+  for (const auto layout : {compqsim::FidelityLayout::kInterleaved,
+                            compqsim::FidelityLayout::kPlanar}) {
+    Options options;
+    options.codec = "native";
+    options.fidelity_layout = layout;
+    options.block_qubits = 17;
+    options.group_qubits = 18;
+    auto result = compqsim::simulate(circuit, options);
+    const double tolerance = options.fidelity_error_budget;
+    CHECK(std::abs(result.norm() - 1.0) <= tolerance);
+    CHECK(std::abs(result.amplitude(0) - C(inv, 0.0)) <= tolerance);
+    CHECK(std::abs(result.amplitude((std::uint64_t{1} << 18) - 1) - C(inv, 0.0)) <=
+          tolerance);
+    CHECK(std::abs(result.amplitude(1)) <= tolerance);
+    CHECK(std::abs(result.amplitude((std::uint64_t{1} << 17) + 3)) <= tolerance);
+    const auto storage = result.storage_summary();
+    CHECK(storage.block_count == 2);
+    CHECK(storage.raw_blocks == 0);
+    CHECK(storage.generic_blocks + storage.zero_blocks == 2);
+    CHECK(storage.alias_blocks == 0);  // Alias first implementation is b<=16.
+  }
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("tiny budgets fall back to exact stages; retained streams follow final packets",
+          "[simulate][public][tiny-budget][streams]") {
+  CircuitBuilder builder(19);
+  for (unsigned q = 0; q < 19; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  const auto make_options = [](double budget, std::size_t b) {
+    Options options;
+    options.codec = "native";
+    options.fidelity_strategy = compqsim::FidelityStrategy::kTriangle;
+    options.fidelity_layout = compqsim::FidelityLayout::kInterleaved;
+    options.fidelity_error_budget = budget;
+    options.block_qubits = b;
+    options.group_qubits = 19;
+    return options;
+  };
+
+  // 1e-14 is below the certifiable padding floor at b=16: every stage must
+  // run exact (fallback flag set, zero encode error, zero native calls)
+  // instead of failing the reservation. A wrong implementation that throws
+  // here, or that quotes a fabricated envelope, fails these checks.
+  {
+    auto result = compqsim::simulate(circuit, make_options(1e-14, 16));
+    const auto& trials = result.stats().compression_trials;
+    REQUIRE_FALSE(trials.empty());
+    for (const auto& trial : trials) {
+      CHECK(trial.exact);
+      CHECK(trial.exact_fallback);
+      CHECK(trial.tau == 0.0);
+      CHECK(trial.relative_l2 == 0.0);
+      CHECK(trial.native_compress_calls == 0);
+      CHECK(trial.native_encode_streams == 0);
+      CHECK(trial.native_planes == 0);
+    }
+    CHECK(std::abs(result.norm() - 1.0) <= 1e-6);
+  }
+
+  // Normal budget on the same non-trivial input must really take the lossy
+  // path: 8 blocks encoded, 4 replaced by orbit aliases at publication, so
+  // retained streams (4) differ from encode-point streams (8). Counting at
+  // the encode point would report 8 retained and fail.
+  {
+    auto result = compqsim::simulate(circuit, make_options(1e-3, 16));
+    const auto& trials = result.stats().compression_trials;
+    REQUIRE_FALSE(trials.empty());
+    const auto& trial = trials.back();
+    REQUIRE_FALSE(trial.exact);
+    CHECK_FALSE(trial.exact_fallback);
+    CHECK(trial.native_compress_calls > 0);
+    CHECK(trial.native_encode_streams == 8);
+    CHECK(trial.native_planes == 4);
+    const auto storage = result.storage_summary();
+    CHECK(storage.alias_blocks == 4);
+    CHECK(storage.template_blocks + storage.generic_blocks + storage.real_blocks == 4);
+  }
+
+  // b=17 generic packets are two native streams each: 4 blocks must report
+  // 8 retained streams, not 4. Counting blocks instead of streams fails.
+  {
+    auto result = compqsim::simulate(circuit, make_options(1e-3, 17));
+    const auto storage = result.storage_summary();
+    REQUIRE(storage.block_count == 4);
+    REQUIRE(storage.generic_blocks == 4);
+    const auto& trial = result.stats().compression_trials.back();
+    CHECK(trial.native_compress_calls == 4);
+    CHECK(trial.native_encode_streams == 8);
+    CHECK(trial.native_planes == 8);
   }
 }
 #endif

@@ -12,8 +12,8 @@
 三档规模：
   - 2..8 qubit 正确性实例：带参考态向量（全振幅对照）。
   - 16 qubit 结构档：仅解析 + 校验 + 门计数对照。
-  - 24 qubit digest 档：无参考态向量（文本金值不可行），数值验证走冻结
-    基线（utils/correctness/verify_baseline.sh）；qasm+meta 同步发布入库副本到
+  - 24 qubit digest 档：无参考态向量（文本金值不可行），作为 dist 端到端
+    回归规模档；qasm+meta 同步发布入库副本到
     tests/data/qasm/corpus/mqt24/，使日常检查不依赖本地语料与网络。
 
 与性能语料档(performance.py)的关系:共享 common.py 的门集/白名单/种子
@@ -41,7 +41,7 @@ FAMILIES = ["ghz", "wstate", "qft", "qftentangled", "qaoa", "vqe_su2",
             "randomcircuit"]
 CORRECTNESS_SIZES = range(2, 9)   # 2..8：带参考态向量
 STRUCTURAL_SIZE = 16               # 仅结构档
-DIGEST_SIZE = 24                   # digest 回归档（数值验证走冻结基线）
+DIGEST_SIZE = 24                   # digest 回归档（dist 端到端规模档）
 SEED = DEFAULT_SEED
 
 
@@ -98,8 +98,8 @@ def main(argv=None) -> None:
     (dst / "MANIFEST.txt").write_text("\n".join(manifest_lines) + "\n")
 
     # 24q digest 档入库副本（tests/data/qasm/corpus/mqt24/，随仓库提交）：
-    # 内容与 corpus/mqtbench/ 中的 24q 文件字节一致；日常 dist 端到端与冻结
-    # 基线复核读取该副本，保证不依赖本地语料、网络与 Python。
+    # 内容与 corpus/mqtbench/ 中的 24q 文件字节一致；日常 dist 端到端读取该
+    # 副本，保证不依赖本地语料、网络与 Python。
     commit_dir = dst.parent.parent / "tests/data/qasm/corpus/mqt24"
     commit_dir.mkdir(parents=True, exist_ok=True)
     digest_tier = [p for p in sorted(dst.iterdir())
@@ -114,8 +114,7 @@ def main(argv=None) -> None:
         "# MQT 24q digest 回归档（入库副本）来源记录", "",
         "- 生成入口: utils/mqt_corpus/generate.sh correctness（本目录为其自动发布产物，勿手改）",
         "- 依赖: mqt.bench==2.3.0, qiskit==2.5.2, SEED=%d" % SEED,
-        "- 作用: dist 端到端与冻结基线的 24q 规模档；无参考态向量（文本金值",
-        "  不可行），数值验证走 tests/data/baseline/ 冻结基线只读复核。",
+        "- 作用: dist 端到端回归的 24q 规模档；无参考态向量（文本金值不可行）。",
         "- 完整语料（含 ≤8q 金值档）在 corpus/mqtbench/（本地生成、不入库）。",
         "",
     ]

@@ -32,6 +32,12 @@ bool is_permutation_within_window(const WindowSchedule& window, int rank_count) 
 
 }  // namespace
 
+TEST_CASE("scheduler rejects non-positive rank counts", "[scheduler]") {
+  CHECK_THROWS_AS(WindowScheduler(0), std::invalid_argument);
+  CHECK_THROWS_AS(WindowScheduler(-1), std::invalid_argument);
+  CHECK_NOTHROW(WindowScheduler(1));
+}
+
 TEST_CASE("scheduler candidate count is capped at rank count", "[scheduler]") {
   const WindowScheduler s(4);
   CHECK(s.candidate_count(0) == 0);

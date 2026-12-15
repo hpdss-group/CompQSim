@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -16,6 +17,17 @@
 namespace comm = compqsim::communication;
 using compqsim::ExecutionSessionInfo;
 using compqsim::ExecutionSessionMode;
+
+TEST_CASE("mpi count check bounds", "[mpi][session]") {
+  // 纯函数边界:0 / INT_MAX 放行,INT_MAX+1 与乘法溢出量级拒绝;不需要真实大缓冲。
+  CHECK(comm::detail::checked_mpi_count(0, "test") == 0);
+  CHECK(comm::detail::checked_mpi_count(0x7FFFFFFFull, "test") == 0x7FFFFFFF);
+  CHECK_THROWS_AS(comm::detail::checked_mpi_count(0x7FFFFFFFull + 1, "test"),
+                  std::runtime_error);
+  CHECK_THROWS_AS(comm::detail::checked_mpi_count(
+                      std::numeric_limits<std::uint64_t>::max(), "test"),
+                  std::runtime_error);
+}
 
 TEST_CASE("session info matches the world communicator", "[mpi][session]") {
   const ExecutionSessionInfo info = compqsim::execution_session_info();
@@ -82,8 +94,9 @@ TEST_CASE("run ids allocate consistently across ranks", "[mpi][session]") {
 TEST_CASE("collective helpers behave", "[mpi][session]") {
   const int rank = compqsim::execution_session_info().rank;
   CHECK(comm::allreduce_min_u64(static_cast<std::uint64_t>(rank)) == 0);
-  CHECK(comm::allreduce_sum_u64(1) ==
-        static_cast<std::uint64_t>(compqsim::execution_session_info().size));
+  std::uint64_t sum_one = 1;
+  comm::allreduce_sum_u64_span(&sum_one, 1);
+  CHECK(sum_one == static_cast<std::uint64_t>(compqsim::execution_session_info().size));
   CHECK_FALSE(comm::allreduce_and(rank == 123456));  // 至少 rank0 为 false
   const double sum = comm::allreduce_sum_f64(1.5);
   CHECK(sum == 1.5 * static_cast<double>(compqsim::execution_session_info().size));

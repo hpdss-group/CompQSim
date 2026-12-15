@@ -1,5 +1,7 @@
 #include "communication/wire_format.hpp"
 
+#include "compression/envelope_format.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -79,27 +81,23 @@ void put_f64(std::vector<std::byte>& out, double v) {
   put_u64(out, bits);
 }
 
-constexpr std::uint8_t kCodecRawCode = 0;
-
 void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
   compression::validate_block_meta(block.meta);
   put_u64(out, block.id);
-  out.push_back(static_cast<std::byte>(codec_to_code(block.meta.codec)));
+  out.push_back(static_cast<std::byte>(compression::codec_to_code(block.meta.codec)));
   put_u16(out, block.meta.format_version);
   put_u32(out, block.meta.amplitude_count);
   put_u32(out, block.meta.payload_len);
   out.push_back(static_cast<std::byte>(block.meta.scalar_type));
-  out.push_back(static_cast<std::byte>(block.meta.layout));
-  if (const auto* raw = std::get_if<compression::RawParams>(&block.meta.params)) {
-    (void)raw;  // raw 无参数
+  if (std::holds_alternative<compression::RawParams>(block.meta.params)) {
+    // raw/template have no parameters.
   } else if (const auto* stream = std::get_if<compression::InterleavedParams>(&block.meta.params)) {
     put_f64(out, stream->error_bound);
-  } else if (const auto* planar = std::get_if<compression::PlanarParams>(&block.meta.params)) {
-    for (const auto& plane : planar->planes) {
-      out.push_back(static_cast<std::byte>(plane.kind));
-      put_f64(out, plane.error_bound);
-      put_u32(out, plane.payload_len);
-    }
+  } else if (const auto* alias = std::get_if<compression::OrbitAliasParams>(&block.meta.params)) {
+    put_u64(out, alias->owner);
+    put_u64(out, alias->parity);
+    put_u32(out, alias->local_xor);
+    out.push_back(static_cast<std::byte>(alias->phase));
   } else if (std::holds_alternative<compression::ZeroParams>(block.meta.params)) {
     // Exact zero marker has no parameters or payload.
   } else {
@@ -114,40 +112,6 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
 
 }  // namespace
 
-std::uint8_t codec_to_code(const std::string& codec) {
-  if (codec == compression::kCodecRaw) return kCodecRawCode;
-  if (codec == compression::kCodecPFPLRaw) return 3;
-  if (codec == compression::kCodecPFPLXor) return 4;
-  if (codec == compression::kCodecPcodec) return 5;
-  if (codec == compression::kCodecZero) return 6;
-  throw_wire("unknown codec \"" + codec + "\" has no registry code");
-}
-
-std::string codec_from_code(std::uint8_t code) {
-  switch (code) {
-    case kCodecRawCode:
-      return compression::kCodecRaw;
-    case 3: return compression::kCodecPFPLRaw;
-    case 4: return compression::kCodecPFPLXor;
-    case 5: return compression::kCodecPcodec;
-    case 6: return compression::kCodecZero;
-    default:
-      throw_wire("unknown codec code " + std::to_string(static_cast<int>(code)));
-  }
-}
-
-std::size_t envelope_header_size(const compression::BlockMeta& meta) {
-  if (meta.codec == compression::kCodecRaw || meta.codec == compression::kCodecZero) {
-    return kEnvelopePrefixSize;
-  }
-  if (meta.layout == compression::PayloadLayout::kPlanar && compression::is_lossy_codec(meta.codec)) {
-    return kEnvelopePrefixSize + compression::kPlanarParamsBytes;
-  }
-  if (compression::is_lossy_codec(meta.codec) && meta.layout == compression::PayloadLayout::kAoS)
-    return kEnvelopePrefixSize + compression::kInterleavedParamsBytes;
-  throw_wire("unknown codec \"" + meta.codec + "\"");
-}
-
 std::uint64_t single_block_upper_bound(const std::string& codec,
                                        std::uint32_t block_qubits) {
   // Exact fallback bounds every block without changing its logical partition.
@@ -156,7 +120,11 @@ std::uint64_t single_block_upper_bound(const std::string& codec,
       std::max(compression::max_encoded_bytes(codec, block_qubits), raw_bytes);
   // 信封参数部分按该 codec 的最大信封取(raw 信封更小,不影响上界)。
   const std::uint64_t envelope =
-      compression::is_lossy_codec(codec) ? kEnvelopePrefixSize + compression::kPlanarParamsBytes : kEnvelopePrefixSize;
+      codec == compression::kCodecOrbitAlias
+          ? compression::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes
+          : (compression::is_lossy_codec(codec)
+                 ? compression::kEnvelopePrefixSize + compression::kInterleavedParamsBytes
+                 : compression::kEnvelopePrefixSize);
   return kMessageHeaderSize + envelope + block_bound;
 }
 
@@ -179,7 +147,7 @@ std::vector<std::byte> encode_message(
   // allowance for Zero packets) can exceed the sender's admission estimate.
   std::uint64_t total = kMessageHeaderSize;
   for (const auto* block : blocks)
-    total += envelope_header_size(block->meta) + std::uint64_t(block->meta.payload_len);
+    total += compression::envelope_header_size(block->meta) + std::uint64_t(block->meta.payload_len);
   if (total > 0x7FFFFFFF) {
     throw_wire("message size " + std::to_string(total) + " exceeds MPI count limit");
   }
@@ -225,7 +193,7 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     compression::CompressedBlock block;
     block.id = r.u64();
     const std::uint8_t codec_code = r.u8();
-    block.meta.codec = codec_from_code(codec_code);
+    block.meta.codec = compression::codec_from_code(codec_code);
     block.meta.format_version = r.u16();
     if (block.meta.format_version != compression::kFormatVersion) {
       throw_wire("unsupported block format version " +
@@ -234,22 +202,19 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     block.meta.amplitude_count = r.u32();
     block.meta.payload_len = r.u32();
     block.meta.scalar_type = static_cast<compression::ScalarType>(r.u8());
-    block.meta.layout = static_cast<compression::PayloadLayout>(r.u8());
-    if (block.meta.codec == compression::kCodecRaw) {
+    if (block.meta.codec == compression::kCodecRaw || block.meta.codec == compression::kCodecTemplate) {
       block.meta.params = compression::RawParams{};
     } else if (block.meta.codec == compression::kCodecZero) {
       block.meta.params = compression::ZeroParams{};
-    } else if (compression::is_lossy_codec(block.meta.codec) &&
-               block.meta.layout == compression::PayloadLayout::kAoS) {
+    } else if (compression::is_lossy_codec(block.meta.codec)) {
       block.meta.params = compression::InterleavedParams{r.f64()};
-    } else if (block.meta.layout == compression::PayloadLayout::kPlanar) {
-      compression::PlanarParams params;
-      for (auto& plane : params.planes) {
-        plane.kind = static_cast<compression::PlaneKind>(r.u8());
-        plane.error_bound = r.f64();
-        plane.payload_len = r.u32();
-      }
-      block.meta.params = params;
+    } else if (block.meta.codec == compression::kCodecOrbitAlias) {
+      compression::OrbitAliasParams alias;
+      alias.owner = r.u64();
+      alias.parity = r.u64();
+      alias.local_xor = r.u32();
+      alias.phase = r.u8();
+      block.meta.params = alias;
     } else {
       throw_wire("unsupported payload layout");
     }
@@ -274,16 +239,19 @@ std::vector<std::vector<std::byte>> pack_blocks(
     const std::vector<const compression::CompressedBlock*>& blocks, const PackingConfig& cfg) {
   std::vector<std::vector<std::byte>> packets;
   std::vector<const compression::CompressedBlock*> batch;
+  // 当前批字节数(含消息头)运行累计:避免每块重扫整批(K 放大时退化)。
+  std::uint64_t batch_bytes = kMessageHeaderSize;
   const auto flush = [&]() {
     if (!batch.empty()) {
       packets.push_back(encode_message(MessageType::kBlockBatch, batch));
       batch.clear();
+      batch_bytes = kMessageHeaderSize;
     }
   };
   for (const compression::CompressedBlock* block : blocks) {
-    const std::uint64_t incremental =
-        envelope_header_size(block->meta) + block->meta.payload_len + kMessageHeaderSize;
-    if (incremental > cfg.max_message_bytes) {
+    const std::uint64_t block_bytes =
+        compression::envelope_header_size(block->meta) + block->meta.payload_len;
+    if (block_bytes + kMessageHeaderSize > cfg.max_message_bytes) {
       // 单块超阈值:独立成包,允许超 B(kBlockSingle)。
       flush();
       packets.push_back(encode_message(
@@ -291,21 +259,13 @@ std::vector<std::vector<std::byte>> pack_blocks(
           std::vector<const compression::CompressedBlock*>{block}));
       continue;
     }
-    const std::uint64_t current = batch.empty() ? 0 : [&] {
-      // 当前批已含消息头与全部信封;精确累计避免重复计算头开销。
-      std::uint64_t bytes = kMessageHeaderSize;
-      for (const compression::CompressedBlock* b : batch) {
-        bytes += envelope_header_size(b->meta) + b->meta.payload_len;
-      }
-      return bytes;
-    }();
     if (!batch.empty() &&
         (batch.size() >= cfg.max_blocks_per_message ||
-         current + envelope_header_size(block->meta) + block->meta.payload_len >
-             cfg.max_message_bytes)) {
+         batch_bytes + block_bytes > cfg.max_message_bytes)) {
       flush();
     }
     batch.push_back(block);
+    batch_bytes += block_bytes;
   }
   flush();
   return packets;

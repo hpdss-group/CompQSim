@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -79,6 +78,117 @@ TEST_CASE("stale handle after slot reuse is rejected", "[memory]") {
   mgr.release_payload(b);                                          // 正常释放
   CHECK_THROWS_AS(mgr.release_payload(b), std::invalid_argument);  // 重复释放
   mgr.reclaim_idle();
+}
+
+TEST_CASE("generation advance stops at exhaustion", "[memory]") {
+  // 纯函数边界:递增规则三入口共用(租出/归还递增,重建发行保存值);
+  // 回绕到 0(空句柄值)必须返回空,由调用方停用该索引。
+  CHECK(compqsim::detail::next_generation(0) == std::optional<std::uint64_t>{1});
+  CHECK(compqsim::detail::next_generation(41) == std::optional<std::uint64_t>{42});
+  CHECK(!compqsim::detail::next_generation(
+             std::numeric_limits<std::uint64_t>::max())
+             .has_value());
+}
+
+TEST_CASE("stale handle after physical reclaim is rejected", "[memory]") {
+  // P0 回归:物理回收销毁槽对象后,同索引重建的新租约不得与旧句柄同名。
+  auto& mgr = mem::MemoryManager::instance();
+  const BufferHandle a = mgr.allocate_payload(64);
+  std::fill(mgr.host_write(a, 64), mgr.host_write(a, 64) + 64, std::byte{0x11});
+  mgr.release_payload(a);
+  mgr.reclaim_idle();  // 物理回收:槽对象销毁,索引进入回收表
+
+  const BufferHandle b = mgr.allocate_payload(64);  // 同容量重租(大概率同索引)
+  std::fill(mgr.host_write(b, 64), mgr.host_write(b, 64) + 64, std::byte{0x22});
+
+  CHECK_THROWS_AS(mgr.host_read(a, 64), std::invalid_argument);   // 旧读拒绝
+  CHECK_THROWS_AS(mgr.host_write(a, 64), std::invalid_argument);  // 旧写拒绝
+  CHECK_THROWS_AS(mgr.release_payload(a), std::invalid_argument); // 旧释放拒绝
+  CHECK(mgr.host_read(b, 64)[0] == std::byte{0x22});  // 新内容不受旧句柄误操作影响
+  mgr.release_payload(b);                            // 新租约仅释放一次
+  CHECK_THROWS_AS(mgr.release_payload(b), std::invalid_argument);
+  mgr.reclaim_idle();
+}
+
+TEST_CASE("stale handle after reclaim with different capacity is rejected", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  const BufferHandle a = mgr.allocate_payload(64);
+  mgr.release_payload(a);
+  mgr.reclaim_idle();
+
+  const BufferHandle b = mgr.allocate_payload(128);  // 异容量重建走回收索引
+  CHECK_THROWS_AS(mgr.host_read(a, 64), std::invalid_argument);
+  CHECK_THROWS_AS(mgr.release_payload(a), std::invalid_argument);
+  std::fill(mgr.host_write(b, 128), mgr.host_write(b, 128) + 128, std::byte{0x33});
+  CHECK(mgr.host_read(b, 128)[0] == std::byte{0x33});
+  mgr.release_payload(b);
+  mgr.reclaim_idle();
+}
+
+TEST_CASE("stale handles stay rejected across repeated reclaim cycles", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  BufferHandle first;
+  for (int cycle = 0; cycle < 4; ++cycle) {
+    const BufferHandle h = mgr.allocate_payload(64);
+    if (cycle == 0) first = h;
+    std::fill(mgr.host_write(h, 64), mgr.host_write(h, 64) + 64,
+              static_cast<std::byte>(0x40 + cycle));
+    if (cycle > 0) {
+      CHECK_THROWS_AS(mgr.host_read(first, 64), std::invalid_argument);
+      CHECK_THROWS_AS(mgr.release_payload(first), std::invalid_argument);
+    }
+    mgr.release_payload(h);
+    mgr.reclaim_idle();
+  }
+  const BufferHandle last = mgr.allocate_payload(64);
+  CHECK_THROWS_AS(mgr.host_read(first, 64), std::invalid_argument);
+  mgr.release_payload(last);
+  mgr.reclaim_idle();
+}
+
+TEST_CASE("generation exhaustion at release retires the slot and reclaim frees it",
+          "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+  const BufferHandle a = mgr.allocate_payload(64);
+  mgr.debug_force_generation(a, kMax);
+  BufferHandle forged = a;
+  forged.generation = kMax;
+  mgr.release_payload(forged);  // 归还递增耗尽 → 槽退役进回收表(generation=0)
+  CHECK_THROWS_AS(mgr.release_payload(forged), std::invalid_argument);
+  CHECK_THROWS_AS(mgr.host_read(forged, 64), std::invalid_argument);
+
+  const BufferHandle b = mgr.allocate_payload(64);  // 退役槽不再发行
+  CHECK(b.slot != a.slot);
+  CHECK(!b.null());
+  const std::uint64_t idle_before = mgr.global_accounting(MemoryTier::kHost).reserved_idle_retained;
+  CHECK(idle_before >= a.capacity);
+  mgr.reclaim_idle();  // 退役缓冲经统一回收路径释放(不在空闲表中也不遗漏)
+  CHECK(mgr.global_accounting(MemoryTier::kHost).reserved_idle_retained ==
+        idle_before - a.capacity);
+  mgr.release_payload(b);
+  mgr.reclaim_idle();
+}
+
+TEST_CASE("generation exhaustion at lease retires the slot and reclaim frees it",
+          "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+  const BufferHandle a = mgr.allocate_payload(64);
+  mgr.debug_force_generation(a, kMax - 1);
+  BufferHandle forged = a;
+  forged.generation = kMax - 1;
+  mgr.release_payload(forged);  // 递增至 MAX 成功入空闲表
+
+  const BufferHandle b = mgr.allocate_payload(64);  // 租出递增耗尽 → 退役 + 新槽
+  CHECK(b.slot != a.slot);
+  CHECK_THROWS_AS(mgr.host_read(forged, 64), std::invalid_argument);
+  CHECK_THROWS_AS(mgr.release_payload(forged), std::invalid_argument);
+  CHECK(!b.null());
+  mgr.release_payload(b);
+  mgr.reclaim_idle();  // 退役槽与空闲槽一并回收,空闲容量归零
+  CHECK(mgr.global_accounting(MemoryTier::kHost).reserved_idle_retained == 0);
+  CHECK(mgr.global_accounting(MemoryTier::kHost).reserved_in_use == 0);
 }
 
 TEST_CASE("concurrent payloads stay isolated and survive release of peers",

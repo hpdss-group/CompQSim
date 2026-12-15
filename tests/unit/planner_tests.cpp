@@ -20,6 +20,7 @@
 #include "planner/gate_semantics.hpp"
 #include "planner/plan_validation.hpp"
 #include "planner/planner.hpp"
+#include "support/circuit_compare.hpp"
 
 using compqsim::Circuit;
 using compqsim::CircuitBuilder;
@@ -116,7 +117,7 @@ TEST_CASE("mixing-driven planner stages fit capacity and cover ops", "[planner]"
   Options opts;
   opts.block_qubits = 2;
   opts.group_qubits = 3;
-  const ExecutionPlan p = plan(circuit, opts);
+  const ExecutionPlan p = plan(circuit, opts, 1);
 
   // mixing 位 3 与 2 不可能同段(b + |{2,3}| > g)→ 必然分裂。
   REQUIRE(p.stages.size() >= 2);
@@ -224,13 +225,75 @@ TEST_CASE("mixing-driven planner stages fit capacity and cover ops", "[planner]"
   CHECK_NOTHROW(validate_plan_for_execute(p, p.layout, opts));
 }
 
+TEST_CASE("rank-aware default group width uses spare parallelism", "[planner][multicard]") {
+  // n=20, b=16: with four ranks the default must leave at least four groups.
+  const Circuit circuit =
+      CircuitBuilder(20).h(0).cnot(0, 1).h(2).cnot(2, 17).t(3).build();
+  Options opts;
+  opts.block_qubits = 16;
+  const ExecutionPlan four = plan(circuit, opts, 4);
+  CHECK(four.config.group_qubits == 18);
+  CHECK(four.layout.block_qubits == 16);
+  const ExecutionPlan two = plan(circuit, opts, 2);
+  CHECK(two.config.group_qubits == 19);
+  const ExecutionPlan one = plan(circuit, opts, 1);
+  CHECK(one.config.group_qubits == 20);
+
+  for (const ExecutionPlan* p : {&four, &two, &one}) {
+    const compqsim::BlockGroupIterator it(p->layout, p->stages.front().inner);
+    CHECK(it.group_count() >=
+          std::min<std::uint64_t>(static_cast<std::uint64_t>(p == &four ? 4 : p == &two ? 2 : 1),
+                                  p->layout.num_blocks()));
+  }
+  // Validation consumes the stored resolved width, not the raw Options default.
+  CHECK_NOTHROW(validate_plan_for_execute(four, four.layout, opts));
+}
+
+TEST_CASE("rank-aware default never drops below gate width or underflows", "[planner][multicard]") {
+  {
+    // n=18, b=16, R=4: four groups need inner=0, but a high-bit gate needs
+    // width 17, so the smallest gate-feasible width wins (two groups).
+    const Circuit circuit = CircuitBuilder(18).h(0).cnot(0, 16).h(1).build();
+    Options opts;
+    opts.block_qubits = 16;
+    const ExecutionPlan p = plan(circuit, opts, 4);
+    CHECK(p.config.group_qubits == 17);
+    const compqsim::BlockGroupIterator it(p.layout, p.stages.front().inner);
+    CHECK(it.group_count() == 2);
+  }
+  {
+    // n - ceil(log2 R) < b: no unsigned underflow; width stays at b.
+    const Circuit circuit = CircuitBuilder(10).h(0).h(1).build();
+    Options opts;
+    opts.block_qubits = 8;
+    const ExecutionPlan p = plan(circuit, opts, 8);
+    CHECK(p.config.group_qubits == 8);
+  }
+  {
+    // Explicit group_qubits is never lowered.
+    const Circuit circuit = CircuitBuilder(20).h(0).build();
+    Options opts;
+    opts.group_qubits = 19;
+    const ExecutionPlan p = plan(circuit, opts, 4);
+    CHECK(p.config.group_qubits == 19);
+  }
+  {
+    // Default capacity shortfall keeps the existing error (no silent widening).
+    const Circuit circuit = CircuitBuilder(2).cnot(0, 1).build();
+    Options opts;
+    opts.block_qubits = 1;
+    opts.group_qubits = 1;
+    CHECK_THROWS_AS(plan(circuit, opts, 4), std::invalid_argument);
+  }
+}
+
 TEST_CASE("mixing growth forces stage splits", "[planner]") {
   CircuitBuilder builder(6);
   const Circuit circuit = builder.h(4).cnot(0, 4).h(5).cnot(0, 5).build();
   Options opts;
   opts.block_qubits = 2;
   opts.group_qubits = 3;
-  const ExecutionPlan p = plan(circuit, opts);
+  const ExecutionPlan p = plan(circuit, opts, 1);
   // h(4) 与 h(5) 都是 mixing 高位;{4,5} 超容量 → 两段。
   REQUIRE(p.stages.size() == 2);
   CHECK(p.stages[0].inner == std::vector<std::uint32_t>({4}));
@@ -246,7 +309,7 @@ TEST_CASE("later mixing demotes an earlier conditional to a local gate", "[plann
   Options opts;
   opts.block_qubits = 2;
   opts.group_qubits = 3;
-  const ExecutionPlan p = plan(circuit, opts);
+  const ExecutionPlan p = plan(circuit, opts, 1);
   REQUIRE(p.stages.size() == 1);
   CHECK(p.stages[0].inner == std::vector<std::uint32_t>({3}));
   const StageOp& rz_tmpl = p.stages[0].ops[0];
@@ -262,7 +325,7 @@ TEST_CASE("diagonal gates never split stages", "[planner]") {
   Options opts;
   opts.block_qubits = 2;
   opts.group_qubits = 2;  // 容量仅 [0,b):对角门不占 Inner
-  const ExecutionPlan p = plan(circuit, opts);
+  const ExecutionPlan p = plan(circuit, opts, 1);
   REQUIRE(p.stages.size() == 1);
   CHECK(p.stages[0].inner.empty());
   const StageOp& cz_tmpl = p.stages[0].ops[3];  // cz(3,5) 双外
@@ -279,7 +342,7 @@ TEST_CASE("planner rejects a gate the working set cannot hold", "[planner]") {
   Options opts;
   opts.block_qubits = 1;
   opts.group_qubits = 1;
-  CHECK_THROWS_AS(plan(circuit, opts), std::invalid_argument);
+  CHECK_THROWS_AS(plan(circuit, opts, 1), std::invalid_argument);
 }
 
 TEST_CASE("planner handles identity-only and empty circuits", "[planner]") {
@@ -287,57 +350,22 @@ TEST_CASE("planner handles identity-only and empty circuits", "[planner]") {
   opts.block_qubits = 2;
   opts.group_qubits = 4;
   const Circuit only_i = CircuitBuilder(3).id(0).id(1).build();
-  const ExecutionPlan p1 = plan(only_i, opts);
+  const ExecutionPlan p1 = plan(only_i, opts, 1);
   CHECK(p1.stages.empty());
 
   const Circuit empty = CircuitBuilder(2).build();
-  const ExecutionPlan p2 = plan(empty, opts);
+  const ExecutionPlan p2 = plan(empty, opts, 1);
   CHECK(p2.stages.empty());
 
   // 空 stages 上的 barrier 无执行语义:接受而非拒绝(计划不引用;曾把
   // 这种合法输入误报为 internal 错误)。
   const Circuit only_i_with_barriers =
       CircuitBuilder(3).id(0).barrier({0, 1}).id(1).barrier({0, 2}).build();
-  CHECK(plan(only_i_with_barriers, opts).stages.empty());
+  CHECK(plan(only_i_with_barriers, opts, 1).stages.empty());
 
   const Circuit empty_with_barrier = CircuitBuilder(2).barrier({0, 1}).build();
-  CHECK(plan(empty_with_barrier, opts).stages.empty());
+  CHECK(plan(empty_with_barrier, opts, 1).stages.empty());
 }
-
-namespace {
-
-bool same_op(const GateOp& a, const GateOp& b) {
-  if (a.type != b.type || a.qubits != b.qubits) {
-    return false;
-  }
-  for (int i = 0; i < 3; ++i) {
-    if (a.params[i] != b.params[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool same_circuit_shape(const Circuit& a, const Circuit& b) {
-  if (a.num_qubits != b.num_qubits || a.ops.size() != b.ops.size() ||
-      a.barriers.size() != b.barriers.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i < a.ops.size(); ++i) {
-    if (!same_op(a.ops[i], b.ops[i])) {
-      return false;
-    }
-  }
-  for (std::size_t i = 0; i < a.barriers.size(); ++i) {
-    if (a.barriers[i].before_op_index != b.barriers[i].before_op_index ||
-        a.barriers[i].qubits != b.barriers[i].qubits) {
-      return false;
-    }
-  }
-  return true;
-}
-
-}  // namespace
 
 TEST_CASE("planning is deterministic and does not mutate the circuit", "[planner]") {
   CircuitBuilder builder(5);
@@ -348,8 +376,8 @@ TEST_CASE("planning is deterministic and does not mutate the circuit", "[planner
   Options opts;
   opts.block_qubits = 2;
   opts.group_qubits = 4;
-  const ExecutionPlan a = plan(circuit, opts);
-  const ExecutionPlan b = plan(circuit, opts);
+  const ExecutionPlan a = plan(circuit, opts, 1);
+  const ExecutionPlan b = plan(circuit, opts, 1);
   CHECK(a.stages.size() == b.stages.size());
   for (std::size_t i = 0; i < a.stages.size(); ++i) {
     CHECK(a.stages[i].first_op == b.stages[i].first_op);
@@ -361,9 +389,9 @@ TEST_CASE("planning is deterministic and does not mutate the circuit", "[planner
   Options wide;
   wide.block_qubits = 3;
   wide.group_qubits = 5;
-  static_cast<void>(plan(circuit, wide));
-  static_cast<void>(plan(circuit, opts));
-  CHECK(same_circuit_shape(circuit, snapshot));
+  static_cast<void>(plan(circuit, wide, 1));
+  static_cast<void>(plan(circuit, opts, 1));
+  CHECK(compqsim::test::circuits_exactly_equal(circuit, snapshot));
 
   // 可追踪:orig_index 指回原始门;无条件模板类型一致,条件模板携带
   // select 位(原始门的 condition 位)。
@@ -388,8 +416,25 @@ TEST_CASE("validate_plan_for_execute rejects broken plans", "[planner][validate]
   Options opts;
   opts.block_qubits = 2;
   opts.group_qubits = 3;
-  const ExecutionPlan good = plan(circuit, opts);
+  const ExecutionPlan good = plan(circuit, opts, 1);
   CHECK_NOTHROW(validate_plan_for_execute(good, good.layout, opts));
+
+  // 生成端解析过的显式 group(超 n 收敛、低于默认 block 时抬升)须通过执行前
+  // 校验——校验端与解析结果比较,而非原始 Options 值。
+  {
+    Options wide;
+    wide.group_qubits = 40;  // n=4 → 收敛为 4
+    const ExecutionPlan p = plan(circuit, wide, 1);
+    CHECK(p.config.group_qubits == 4);
+    CHECK_NOTHROW(validate_plan_for_execute(p, p.layout, wide));
+  }
+  {
+    Options low;
+    low.group_qubits = 2;  // 默认 block=min(4,16)=4 → 抬升为 4
+    const ExecutionPlan p = plan(circuit, low, 1);
+    CHECK(p.config.group_qubits == 4);
+    CHECK_NOTHROW(validate_plan_for_execute(p, p.layout, low));
+  }
 
   // 布局不一致。
   const compqsim::StateLayout other(4, 1);
@@ -458,7 +503,7 @@ TEST_CASE("validate_plan_against_circuit rejects broken plans", "[planner][valid
   Options opts;
   opts.block_qubits = 2;
   opts.group_qubits = 3;
-  const ExecutionPlan good = plan(circuit, opts);
+  const ExecutionPlan good = plan(circuit, opts, 1);
   CHECK_NOTHROW(validate_plan_against_circuit(circuit, good));
 
   // 漏门。
@@ -503,5 +548,66 @@ TEST_CASE("validate_plan_against_circuit rejects broken plans", "[planner][valid
       st.barrier_ids.clear();
     }
     CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad), std::invalid_argument);
+  }
+}
+
+TEST_CASE("validate_plan_against_circuit checks per-branch effect semantics",
+          "[planner][validate]") {
+  using Kind = compqsim::OpEffect::Kind;
+  Options opts;
+  opts.block_qubits = 2;
+  opts.group_qubits = 3;
+
+  // CZ 双外位:仅 slot3 的 Scale(-1) 有语义;相位翻转或槽位错位都须拒绝。
+  {
+    const Circuit circuit = CircuitBuilder(4).cz(2, 3).build();
+    const ExecutionPlan good = plan(circuit, opts, 1);
+    REQUIRE(good.stages.size() == 1);
+    REQUIRE(good.stages[0].ops[0].effects[3].kind == Kind::Scale);
+    CHECK_NOTHROW(validate_plan_against_circuit(circuit, good));
+    {
+      ExecutionPlan bad = good;
+      bad.stages[0].ops[0].effects[3].scale = {1.0, 0.0};  // |11> 相位 -1 被改成 +1
+      CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
+                      std::invalid_argument);
+    }
+    {
+      ExecutionPlan bad = good;
+      bad.stages[0].ops[0].effects[0] = bad.stages[0].ops[0].effects[3];
+      bad.stages[0].ops[0].effects[3].kind = Kind::Skip;
+      CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
+                      std::invalid_argument);
+    }
+  }
+  // CX 控制位在 Outer:Gate(X) 只在 slot1 出现;与 slot0 交换须拒绝。
+  {
+    const Circuit circuit = CircuitBuilder(4).cnot(3, 0).build();
+    const ExecutionPlan good = plan(circuit, opts, 1);
+    REQUIRE(good.stages[0].ops[0].effects[1].kind == Kind::Gate);
+    CHECK_NOTHROW(validate_plan_against_circuit(circuit, good));
+    ExecutionPlan bad = good;
+    std::swap(bad.stages[0].ops[0].effects[0], bad.stages[0].ops[0].effects[1]);
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
+                    std::invalid_argument);
+  }
+  // 单比特对角门在 Outer:S 的 hi 相位为 i;改成 1 须拒绝;RZ 的 lo 相位同理。
+  {
+    const Circuit circuit = CircuitBuilder(4).s(3).build();
+    const ExecutionPlan good = plan(circuit, opts, 1);
+    REQUIRE(good.stages[0].ops[0].effects[1].kind == Kind::Scale);
+    CHECK_NOTHROW(validate_plan_against_circuit(circuit, good));
+    ExecutionPlan bad = good;
+    bad.stages[0].ops[0].effects[1].scale = {1.0, 0.0};
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
+                    std::invalid_argument);
+  }
+  {
+    const Circuit circuit = CircuitBuilder(4).rz(0.7, 3).build();
+    const ExecutionPlan good = plan(circuit, opts, 1);
+    CHECK_NOTHROW(validate_plan_against_circuit(circuit, good));
+    ExecutionPlan bad = good;
+    bad.stages[0].ops[0].effects[0].scale = {1.0, 0.0};  // lo 应为 e^{-i*0.35}
+    CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
+                    std::invalid_argument);
   }
 }

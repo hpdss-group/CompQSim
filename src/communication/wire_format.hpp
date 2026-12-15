@@ -1,4 +1,4 @@
-// 线格式 v2:块消息的显式序列化。小端、版本化;
+// 线格式 v3:块消息的显式序列化(AoS 单载荷;b>16 子包目录)。小端、版本化;
 // 进程内 BlockMeta 原生对象(std::string/variant)不得直接充当协议,
 // 跨进程序列化只经本模块。聚合保持逻辑块边界(核心约定四):一条消息
 // 可含多块,块信封自描述,聚合不改变逻辑块大小、不重新压缩。
@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "compression/block_format.hpp"
+#include "compression/envelope_format.hpp"
 
 namespace compqsim {
 namespace communication {
@@ -25,21 +26,17 @@ enum class MessageType : std::uint8_t {
 };
 
 constexpr std::uint32_t kWireMagic = 0x51534331;  // "CQS1"(小端读序)
-constexpr std::uint16_t kWireVersion = 2;
+constexpr std::uint16_t kWireVersion = 3;
 
 // 消息头:固定 13 字节(magic u32, version u16, type u8, count u16, payload_len u32)。
 constexpr std::size_t kMessageHeaderSize = 13;
-// 块信封固定前缀:id u64, codec u8, format_version u16, amplitude_count u32,
-// payload_len u32, scalar_type u8, layout u8 (21 bytes).
-constexpr std::size_t kEnvelopePrefixSize = 21;
+// 块信封前缀尺寸与 codec 注册表见 compression/envelope_format.hpp。
 
-// codec 注册表:线格式用 u8,进程内用字符串;两端必须一致。
-// 未知 codec(字符串或码)在此模块即抛错 —— 协议错误,不容忍转发。
-std::uint8_t codec_to_code(const std::string& codec);
-std::string codec_from_code(std::uint8_t code);
-
-// 信封头大小(不含 payload):按块元数据的 codec 参数部分。
-std::size_t envelope_header_size(const compression::BlockMeta& meta);
+// 跨卡别名 owner 包的整帧尺寸(消息头 + 信封前缀 + 别名参数):准入计价
+// 的接收方/发送方口径共用此式。
+inline constexpr std::size_t kAliasEnvelopeBytes =
+    kMessageHeaderSize + compression::kEnvelopePrefixSize +
+    compression::kOrbitAliasParamsBytes;
 
 // 单块包上界 = 消息头 + 信封 + max(Raw 字节, 请求 codec 编码上界)
 // (回退载荷是 raw 字节,可超过 原生编码上界 —— 与 runtime 容量校验同式)。

@@ -35,8 +35,7 @@ int main(int argc, char** argv) {
 
   int& argc_ref = argc;
   char**& argv_ref = argv;
-  const compqsim::ExecutionSessionInfo info =
-      compqsim::initialize_execution_session(argc_ref, argv_ref);
+  compqsim::initialize_execution_session(argc_ref, argv_ref);
 
   // 调用者先在 WORLD 上以 tag 7 挂起接收(阻塞接收将在库交换进行期间
   // 保持就绪)。

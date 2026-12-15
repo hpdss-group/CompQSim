@@ -28,6 +28,8 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "compression/block_format.hpp"
@@ -37,6 +39,11 @@
 
 namespace compqsim {
 namespace memory {
+
+// 已发布块的元数据开销估价(块对象 + 键 + std::map 节点开销上界):
+// 准入与核算的四处口径必须同式,集中定义于此。
+inline constexpr std::uint64_t kBlockMetaOverheadBytes =
+    sizeof(compression::CompressedBlock) + sizeof(BlockId) + 4 * sizeof(void*);
 
 // 四口径核算。
 struct Accounting {
@@ -133,6 +140,9 @@ class MemoryManager {
   // 归还租约(陈旧/重复释放抛 std::invalid_argument)。
   void release_payload(const BufferHandle& handle);
 
+  // 测试缝:直接改写槽位代次(代次耗尽分支覆盖);生产代码不得调用。
+  void debug_force_generation(const BufferHandle& handle, std::uint64_t generation);
+
   // ---- 设备层准入(②预算公式;调用时点确定上界,不随分配反复变化)----
   // 本库在该设备的物理占用(在用 + 待回收 + 空闲保留 + 外部登记)。
   std::uint64_t device_occupied_bytes(int device_id) const;
@@ -159,6 +169,9 @@ class MemoryManager {
   // 设备指针访问(仅 Device 槽;Host 槽抛错)。
   const void* device_read(const BufferHandle& handle) const;
   void* device_write(const BufferHandle& handle, std::uint64_t len);
+  // 设备载荷只读拷贝到宿主缓冲(不改变驻留层级;供阶段边界测试采集等
+  // 只读观察使用)。仅 Device 槽;len 超容量抛错。
+  void copy_device_to_host(const BufferHandle& handle, void* dst, std::uint64_t len) const;
   // 设备层降级 Host 的次数(池统计;try_allocate_device 无路径时递增)。
   std::uint64_t device_spill_count() const noexcept { return device_spills_; }
   // 设备层计量快照(诊断/基准差分;口径见 DeviceMeters)。
@@ -210,6 +223,11 @@ class MemoryManager {
   MemoryManager() = default;
   ~MemoryManager();  // 契约构建断言无集合残留、无在用租约
 
+  struct Slot;
+  // 空闲表按容量有序;节点在槽创建时预分配并存入 Slot(租出 extract、
+  // 归还 insert(node) 不分配),使归还路径零分配。
+  using FreeList = std::multimap<std::uint64_t, Slot*>;
+
   struct Slot {
     std::uint32_t index = 0;         // slots_ 下标(自持,便于释放回收)
     MemoryTier tier = MemoryTier::kHost;
@@ -219,6 +237,7 @@ class MemoryManager {
     std::uint64_t generation = 0;   // 0 = 从未租出;每次租出/归还推进
     bool leased = false;
     int device_id = -1;             // Device 层隔离键(②)
+    FreeList::node_type free_node_;  // 预分配的空闲表节点(在租期间持有)
   };
 
   struct Set {
@@ -229,6 +248,12 @@ class MemoryManager {
 
   Slot& leased_slot(const BufferHandle& handle) const;  // 校验索引/generation/在租
   void reclaim_device_idle(int device_id);  // 仅设备层空闲回收(按设备)
+  // 批量回收共用提交步骤(reclaim_idle/reclaim_device_idle 同源):索引
+  // 向量按几何规则预留(可抛,须在销毁任何槽之前完成);单槽退役只剩
+  // noexcept 操作(摘指针、记账、毁槽、回收索引),返回槽容量字节。
+  void reserve_reclaim_indices(std::size_t additional);
+  std::uint64_t destroy_reclaimed_slot(Slot* slot, std::uint64_t generation,
+                                       std::vector<void*>* device_ptrs);
   // ④修正:层级占用增量记账(分配尝试频繁,核算必须 O(1) —— 逐槽扫描
   // 会造成 O(n²) 的灾难性退化)。free 读取按时间缓存(自动预算路径的
   // hipMemGetInfo 不再逐次调用),窗口内以池自身物理净增校正;外部登记
@@ -251,12 +276,12 @@ class MemoryManager {
   std::uint64_t cached_device_free(int device_id) const;
   // 共享选槽规则:容量 ∈ [capacity, match_upper_bound] 的首条空闲槽
   //(准入与租出同源,回收后自然重选,不存在跨回收的候选指针)。
-  using FreeList = std::multimap<std::uint64_t, Slot*>;
   static std::uint64_t match_upper_bound(MemoryTier tier, std::uint64_t capacity);
   static bool has_compatible_slot(const FreeList& free_list, std::uint64_t capacity,
                                   std::uint64_t upper, int device_id);
   Slot* lease_compatible_slot(FreeList& free_list, std::uint64_t capacity,
                               std::uint64_t upper, int device_id);
+  void retire_slot(Slot* slot);  // 代次耗尽槽进退役表(容量已预留,不分配)
   Slot& create_slot(MemoryTier tier, std::uint64_t capacity, int device_id);
   std::uint64_t device_idle_bytes(int device_id) const;
   std::uint64_t device_external_bytes(int device_id) const;
@@ -264,12 +289,28 @@ class MemoryManager {
   std::map<std::uint64_t, Set> sets_;
   std::uint64_t next_auto_set_ = std::uint64_t{1} << 63;  // Standalone sets cannot collide with session IDs.
   std::vector<std::unique_ptr<Slot>> slots_;
-  std::vector<std::uint32_t> free_slot_indices_;
+  // 回收索引连同下一发行代次一起保存:槽对象销毁后代次不失忆,
+  // 重建槽位永不与已发行句柄同名(回绕耗尽的代次以 0 墓碑标记,不入此表)。
+  struct RecycledIndex {
+    std::uint32_t index;
+    std::uint64_t generation;
+  };
+  std::vector<RecycledIndex> free_slot_indices_;
+  // 代次耗尽的退役槽:禁止再次租出,但物理缓冲仍走 reclaim 统一回收
+  // (已计入 idle 的容量须经回收才归零)。
+  std::vector<Slot*> retired_slots_;
   std::multimap<std::uint64_t, Slot*> host_free_;   // capacity → 空闲 Host 槽
   std::multimap<std::uint64_t, Slot*> device_free_; // capacity → 空闲 Device 槽
   std::map<int, std::unique_ptr<DeviceAllocator>> device_allocators_;
   // 外部资源登记(查询上下文/查询缓存;非池槽)。
-  std::map<std::pair<int, std::string>, std::uint64_t> external_device_;
+  struct ExternalDeviceKeyLess {
+    using is_transparent = void;
+    using KeyView = std::pair<int, std::string_view>;
+
+    bool operator()(KeyView lhs, KeyView rhs) const noexcept { return lhs < rhs; }
+  };
+
+  std::map<std::pair<int, std::string>, std::uint64_t, ExternalDeviceKeyLess> external_device_;
   std::map<std::string, std::uint64_t> external_host_;
   std::uint64_t device_spills_ = 0;
   std::uint64_t device_spilled_bytes_ = 0;  // 降级请求容量累计

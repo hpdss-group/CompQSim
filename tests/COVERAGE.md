@@ -4,14 +4,46 @@
 
 | 当前契约 | 入口 |
 | --- | --- |
-| H 预算、两种控制策略、重试与精确回退、增益和无效候选恢复 | compqsim_tests |
-| FP32 SoA 门与缓冲边界、原生包往返及错误、codec 替换保留 encoded-input 所有权 | hip_executor_kernel |
-| 双工作集拒绝重放、标量路径、内存准入、结果与阶段增益 | compression_matrix_np1 / np2 |
+| H 预算、两种控制策略、精确回退（含证书包络不可构造时的精确阶段）、增益与阶段接受/拒绝判定 | compqsim_tests |
+| FP32 SoA 门与缓冲边界 | hip_executor_kernel |
+| 组质量绑定与结算、标量路径、内存准入、结果与阶段增益 | compression_matrix_np1 / np2 |
 | MPI 一致失败、消息所有权与格式、公共结果查询 | 现有 mpi / dist / runtime 测试 |
 | Raw 阶段全局存储字节(无统计归约)、查询 Host 预算准入与租约释放、真实峰值不误拒(批量/有序/稀疏分组/缓存复用/空分片) | dist_exec_np* / compression_matrix_np* / mpi_query_budget_abort / mpi_query_budget_device_raw / mpi_query_budget_native / mpi_query_batch_budget / mpi_query_budget_reuse / mpi_query_empty_shard_norm / mpi_window_admission_boundary |
 | 独立参考态身份、原始 H、完整包与阶段压缩率 | `circuit_bench_helpers` / `reference_large` / `corpus_bench_helpers` |
+| AoS-only v3 载荷、b>16 子包目录、b<16/SoA 与 b>16 多子包端到端、编码预览与重载位等价 | `wire_format_tests`、`hip_codec_operators`、`hip_runtime_core`、`dist_exec_np*` |
+| 数值界与阶段 `Bmax` 矩阵、20/30/40 MiB 内存单调性 | `numeric_bound_tests`、`memory_device_tests` |
+| 启动失败全体一致可达 + 会话复用、Raw/Native 混用、hints 内容不一致 | `dist_exec_np2` 的 startup 负例、`collective_probe_tests` |
+| 范数审计（gate/codec 分解恒等式） | `hip_runtime_core` 的 norm-audit 用例 |
+| Phase 模板解析相位与 hints 几何约束 | `dist_exec_np*` 的 phase-template 用例 |
+| >28q 解析参考（GHZ/Clifford 与均匀态） | `dist_exec_np1` 的 30q analytic 用例 |
+| 本地/跨卡 Alias（b<=16，np1/2/4，质量重测+整组信用、全局表与远程 owner 退休）与远端 owner 查询 | `dist_exec_np1` / `dist_exec_np2` / `dist_exec_np4` alias 用例、`source_retirement` 用例 |
+| 20q 多卡验收流程（synth b16/g18、np1/2/4、两种策略、30 次） | `benchmark/circuit/scripts/multicard_acceptance.py` |
+| 逐 stage 逐块包字节/codec/参数/增益的字节级回归（黄金基线，确定性 dither 重放） | `dist_golden_np1` / `dist_golden_np2`（extended）、`tests/data/golden/` |
 
-冻结基线资产与工具按原版保留，配套使用 develop@b9188d8 的构建。
+## 多卡压缩分支（feat/multicard-compression）
+
+- 风险→测试：AoS-only v3/子包目录 → `tests/unit/wire_format_tests.cpp` 的
+  b>16 目录/边界拒绝与 `tests/hip/planar_codec_tests.cpp` 的 b<16、SoA、
+  b>16 多子包往返；几何能力矩阵与启动拒绝 → `dist_exec_np2` startup 负例；
+  数值界/阶段上界 → `tests/unit/numeric_bound_tests.cpp`（含 >25,000 组合）；
+  设备内存估算一致性/单调性 → `tests/hip/memory_device_tests.cpp`；
+  范数分解 → `simulate_public_tests.cpp` norm-audit；跨卡 Alias 查询 →
+  `dist_exec_tests.cpp` cross-card 用例；20q 验收 → 脚本产物。
+- 说明：跨卡 Alias 采用自然组序，仅在同一 Stage 的
+  `owner_group < window.first_group` 时提交候选；同一窗口的 owner 不提交
+  （无提前发布）。当前阶段候选 owner 在 owner 窗口发布后按窗口交换
+  encoded owner 包；下一阶段开始时执行全阶段 alias→owner 表收集
+  （allreduce 计数 + allgatherv 形态；空表同样执行集合），并缓存上一阶段
+  owner 输入。alias executor 解码 owner、应用 XOR/parity/phase，与当前
+  工作集实测 `BlockQuality`；窗口普通编码完成后按组执行前余额整组重认证，
+  仅通过信用与存储收益双条件时一次性替换 packet/quality/ledger，`windows_`
+  只计一次。全局 alias 表同时驱动 owner 延迟退休：owner rank 记录所有
+  alias 读计数，远程 alias 消费经窗口通知释放。`aliases_cross_rank_committed`
+  只在真正跨 rank owner 提交时计数。Alias 支持 b<=16。
+- 删除/替代：平面 `PlanarParams`/`PayloadLayout` 及其 47 B 信封被 v3
+  AoS 载荷替代；Raw/Zero 语义不变。
+
+下方归档记录对应 develop@b9188d8 的原版测试覆盖，仅供历史追溯。
 
 <details>
 <summary>develop@b9188d8 的原版测试覆盖记录</summary>
@@ -238,5 +270,16 @@ resolve_plan_config/resolve_device_id 封闭站点具体类型），两模块此
 hipsz_contract 六处样板归一）。同轮入口事实修复：run_dist_checks.sh
 幽灵引用 ×5、语料生成器路径、development.md 标签词汇对齐、
 untrack Testing/、删除 baseline/ 占位与空占位 skill。
+
+架构收敛轮新增（88fe71e 后）：tests/unit/distribution_tests.cpp 增质量
+直索引等价扫掠（单卡 XOR 独立逆置换 oracle、多卡物理序、生产
+executor_rank/local_ordinal 对照）；tests/unit/group_operation_tests.cpp
+异步写回故障注入（Bank 配对，修复前红）；tests/unit/alias_selection_tests.cpp
+整组认证原子性、非法零修改、reserve 重认证与跨组余额双向区分；
+tests/hip/group_quality_tests.cpp 组绑定契约（exact 漏写、空 rank、零写
+重复/偏移、关 alias 两组配对、缺快照拒绝）；tests/dist golden 采集用例
+（env 门控，阶段提交后逐包 SHA-256，real_projection 因基线 dither
+非确定性掩码 plen/digest）。脚手架：group_harness 与 result_gain 的手工
+GroupOperation 驱动补 end_group 配对。
 
 </details>

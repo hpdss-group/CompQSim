@@ -1,0 +1,147 @@
+// Stage quote construction and retained-stream accounting.
+// A wrong implementation that (a) throws instead of reporting an
+// unconstructible envelope, (b) silently zeroes delta, or (c) counts
+// published blocks instead of native streams must fail here.
+#include <catch2/catch_test_macros.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+
+#include "compression/block_format.hpp"
+#include "compression/error_control.hpp"
+#include "compression/numeric_bound.hpp"
+#include "compression/stage_fidelity.hpp"
+
+namespace {
+
+using compqsim::FidelityStrategy;
+using compqsim::compression::ErrorController;
+using compqsim::compression::TrialProposal;
+
+compqsim::stage_fidelity::StageOffers quote(double budget, std::uint32_t b,
+                                            std::uint64_t blocks, int ranks,
+                                            TrialProposal* proposal_out = nullptr) {
+  ErrorController controller(budget, 1, FidelityStrategy::kTriangle);
+  const auto proposal = controller.proposal();
+  REQUIRE(!proposal.exact);
+  if (proposal_out) *proposal_out = proposal;
+  const auto bound = compqsim::compression::numeric_bound(b, blocks, ranks);
+  const auto offers = compqsim::stage_fidelity::make_stage_offers(budget, controller,
+                                                                  proposal, 1, bound);
+  REQUIRE(offers.has_value());
+  return *offers;
+}
+
+}  // namespace
+
+TEST_CASE("stage quote constructs at ordinary budgets", "[stage-fidelity]") {
+  TrialProposal proposal;
+  const auto offers = quote(1e-3, 16, 8, 1, &proposal);
+  CHECK(offers.affine.direction >= 0.L);
+  CHECK(offers.affine.slope > offers.affine.direction);
+  CHECK(offers.window.norm_lo > 0.);
+  CHECK(offers.window.norm_hi >= 1.);
+  // 1e-8 (used by the HIP group-quality fixture) is above the padding floor.
+  (void)quote(1e-8, 16, 1, 1);
+}
+
+TEST_CASE("stage quote reports unconstructible envelope at tiny budgets",
+          "[stage-fidelity]") {
+  ErrorController controller(1e-14, 1, FidelityStrategy::kTriangle);
+  const auto proposal = controller.proposal();
+  REQUIRE(!proposal.exact);
+  const auto bound = compqsim::compression::numeric_bound(16, 8, 1);
+  const auto offers = compqsim::stage_fidelity::make_stage_offers(1e-14, controller,
+                                                                  proposal, 1, bound);
+  // Must degrade to the exact path, not throw and not fabricate a quote.
+  CHECK_FALSE(offers.has_value());
+  ErrorController rss(1e-14, 1, FidelityStrategy::kRss);
+  CHECK_FALSE(compqsim::stage_fidelity::make_stage_offers(
+                  1e-14, rss, rss.proposal(), 1, bound)
+                  .has_value());
+}
+
+TEST_CASE("stage quote still throws on coefficient-domain violations",
+          "[stage-fidelity]") {
+  ErrorController controller(1e-3, 1, FidelityStrategy::kTriangle);
+  TrialProposal bogus;
+  bogus.stage = 0;
+  bogus.tau = 0.0;
+  bogus.delta = 2.0;  // outside [0,1): an internal error, not a tiny budget
+  bogus.exact = false;
+  const auto bound = compqsim::compression::numeric_bound(16, 8, 1);
+  CHECK_THROWS_AS(compqsim::stage_fidelity::make_stage_offers(1e-3, controller, bogus, 1,
+                                                              bound),
+                  std::logic_error);
+}
+
+TEST_CASE("exact proposals quote the identity offer", "[stage-fidelity]") {
+  ErrorController controller(0.0, 1, FidelityStrategy::kTriangle);
+  const auto proposal = controller.proposal();
+  REQUIRE(proposal.exact);
+  const auto bound = compqsim::compression::numeric_bound(16, 8, 1);
+  const auto offers =
+      compqsim::stage_fidelity::make_stage_offers(0.0, controller, proposal, 1, bound);
+  REQUIRE(offers.has_value());
+  CHECK(offers->window.norm_lo == 1.);
+  CHECK(offers->window.norm_hi == 1.);
+}
+
+TEST_CASE("retained native streams come from final block metadata",
+          "[stage-fidelity][block-format]") {
+  using namespace compqsim::compression;
+  const auto meta = [](const char* codec, std::uint32_t amplitudes) {
+    BlockMeta out;
+    out.codec = codec;
+    out.amplitude_count = amplitudes;
+    return out;
+  };
+  // Generic native: one stream per 2^16-amplitude chunk, not per block.
+  CHECK(retained_native_streams(meta(kCodecNative, 1u << 16)) == 1);
+  CHECK(retained_native_streams(meta(kCodecNative, 1u << 17)) == 2);
+  CHECK(retained_native_streams(meta(kCodecNative, 1u << 18)) == 4);
+  // Template and real packets are single streams.
+  CHECK(retained_native_streams(meta(kCodecTemplate, 1u << 16)) == 1);
+  CHECK(retained_native_streams(meta(kCodecReal, 1u << 16)) == 1);
+  // Raw, zero and alias packets retain no native stream.
+  CHECK(retained_native_streams(meta(kCodecRaw, 1u << 16)) == 0);
+  CHECK(retained_native_streams(meta(kCodecZero, 1u << 16)) == 0);
+  CHECK(retained_native_streams(meta(kCodecOrbitAlias, 1u << 16)) == 0);
+}
+
+// A candidate whose measured error is far outside the certified envelope
+// must come back not-accepted on both the raw and the stage-gain paths
+// (the driver turns that into the coordinated stage failure). An
+// implementation that fabricates acceptance for out-of-envelope quality
+// (e.g. trusting the requested bound instead of measuring) fails here.
+TEST_CASE("a stage quality outside the certified envelope is rejected, not accepted",
+          "[stage-fidelity]") {
+  using namespace compqsim::compression;
+  ErrorController controller(1e-3, 1, FidelityStrategy::kTriangle);
+  const auto proposal = controller.proposal();
+  REQUIRE_FALSE(proposal.exact);
+  compqsim::stage_fidelity::CertifiedStageLimits limits;
+  limits.direction = 1e-9L;
+  limits.slope = 0.01L;
+  limits.lo = 0.99L;
+  limits.hi = 1.01L;
+  limits.bound = compqsim::compression::numeric_bound(16, 8, 1);
+  StageQuality raw;
+  raw.valid = true;
+  raw.moments = {1.0, 1.0, 0.5, 0.0, 0.5, 0};  // n, o, d_re, d_im, e, nonfinite
+  raw.residual = 0.5;
+  raw.alpha = 0.7;
+  raw.log_norm = 0.0;
+  raw.relative_l2 = std::sqrt(0.5);
+  for (bool gain_enabled : {false, true}) {
+    const auto assessment = compqsim::stage_fidelity::assess_stage(
+        limits, controller, proposal, raw, 8ull * 65536ull, true, gain_enabled);
+    CHECK_FALSE(assessment.packet);
+    CHECK_FALSE(assessment.accepted());
+  }
+  raw.valid = false;
+  const auto invalid = compqsim::stage_fidelity::assess_stage(
+      limits, controller, proposal, raw, 8ull * 65536ull, true, false);
+  CHECK_FALSE(invalid.accepted());
+}

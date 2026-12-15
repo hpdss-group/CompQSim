@@ -21,52 +21,23 @@ class StageDistribution;  // 内部分布描述(仅工厂签名引用;定义在 
 struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
 class CompressedState;  // src/state/(仅内部构造入口需要)
 
+// 试探记录仅在阶段成功提交后生成,故记录本身即已接受的已认证试探
+// (失败试探不生成记录,计数见 RunStats::attempted_groups)——不再设
+// attempt/accepted/feasible 恒定字段误导消费者。
 struct CompressionTrialStats {
   std::size_t stage = 0;
-  unsigned attempt = 0;
-  bool accepted = false;
-  bool feasible = false;  // Passed the unchanged controller; may not be selected.
-  unsigned search_probe = 0;  // 0 = ordinary attempt; positive = fixed triangle terminal probe.
   bool exact = false;
-  bool dynamic_model_valid = false;
-  bool dynamic_budget_feedback_active = false;
-  unsigned dynamic_update_reason = 0;
-  double dynamic_a = 0, dynamic_p = 0, dynamic_lambda_proposal = 0;
-  double dynamic_lambda_before = 0, dynamic_lambda_after = 0;
-  double dynamic_predicted_energy = 0, dynamic_predicted_log_norm = 0;
-  double dynamic_observed_energy = 0, dynamic_mismatch = 0;
-  double dynamic_energy_log_error = 0, dynamic_norm_budget_error = 0;
-  double dynamic_lower_slack = 0, dynamic_upper_slack = 0;
-  bool invalid_recovery_applied = false;
-  bool invalid_compensation_raw_fallback = false;
-  unsigned invalid_quality_reason = 0, invalid_recovery_origin = 0;
-  double recovery_anchor_absolute_bound = 0.0, recovery_invalid_ceiling = 0.0;
-  double recovery_next_absolute_bound = 0.0;
-  double raw_next_lambda = 0.0, compensated_next_lambda = 0.0;
-  bool proposal_compensated = false, forced_compensated = false;
-  bool compensated_retry = false, next_proposal_compensated = false;
-  bool dynamic_response_compensated = false;
-  double retry_factor = 0.0, raw_next_factor = 0.0, compensated_next_factor = 0.0;
-  bool compensated_quality_valid = false;
-  double compensated_angle = 0.0, compensated_angle_roundoff = 0.0;
-  double compensated_log_norm_lower = 0.0, compensated_log_norm_upper = 0.0;
-  float compensated_gain = 1.0f;
+  // Exact because the certified envelope did not construct at this budget
+  // (proposal delta retained, tau zeroed), not because the controller's own
+  // allowance was zero.
+  bool exact_fallback = false;
   double tau = 0.0;
-  double factor = 0.0;
-  double absolute_bound = 0.0;  // Uniform ABS proposal, zero for exact.
   double relative_l2 = 0.0;
   double angle = 0.0;
   double log_norm = 0.0;
   // Norm reconstruction: unscaled fields are measured; corrected
   // angle/log_norm and the rounding interval are analytical, not a second scan.
   bool norm_gain_active = false;
-  // Final-stage proposal using only this candidate's existing empirical model.
-  // This changes the actual rounded gain before the ordinary acceptance check;
-  // it does not improve normalized F or certify RSS against a reference.
-  bool terminal_h_centered = false;
-  float terminal_h_original_gain = 1.0f;
-  double terminal_h_model_min_before = 0.0;
-  double terminal_h_model_min_after = 0.0;
   float input_reconstruction_gain = 1.0f;
   double cumulative_log_norm_lower = 0.0, cumulative_log_norm_upper = 0.0;
   float reconstruction_gain = 1.0f;
@@ -80,8 +51,14 @@ struct CompressionTrialStats {
   std::uint64_t raw_bytes = 0;
   std::uint64_t stored_bytes = 0;  // Serialized block headers and selected payloads.
   std::uint64_t native_compress_calls = 0;
-  std::uint64_t native_planes = 0;  // Native streams retained in this candidate.
-  double wall_ms = 0.0;  // Includes replay, exchange, validation and decision.
+  std::uint64_t native_planes = 0;  // Native streams retained after alias replacement.
+  // Streams produced at encoding points in this stage, before alias
+  // replacement. This counter does not enumerate every encoder-internal retry.
+  std::uint64_t native_encode_streams = 0;
+  // Diagnostic decomposition measured only when COMPQSIM_NORM_AUDIT=1.
+  double gate_log_norm_ratio = 0.0;
+  double codec_log_norm_ratio = 0.0;
+  double wall_ms = 0.0;  // Includes exchange, validation and commit.
   double compression_ms = 0.0;
   double validation_ms = 0.0;
 };
@@ -98,6 +75,20 @@ struct StageStorageStats {
 
 // 运行统计。三时间口径:墙钟(端到端)、Host 提交(入队耗时)、
 // 设备事件(GPU 活动区间)——压缩器内部存在同步,局部耗时不可相加。
+// Host dispatch counts of gate fusion plans (one per launched plan, not
+// per gate). Collected in every build; summed across ranks by simulate().
+struct GatePlanHits {
+  std::uint64_t phase = 0;
+  std::uint64_t permutation = 0;
+  std::uint64_t counted = 0;
+  std::uint64_t axial = 0;
+  std::uint64_t plain = 0;
+  std::uint64_t mapped = 0;
+  std::uint64_t duo = 0;
+  std::uint64_t perm_mix = 0;
+  std::uint64_t single = 0;
+};
+
 struct RunStats {
   // Codec work includes rejected attempts. Trial records distinguish selected work.
   // Quality and these synchronous codec counters are collected in every build.
@@ -113,6 +104,11 @@ struct RunStats {
   std::uint64_t native_batched_quality_blocks = 0;
   std::uint64_t native_batch_capacity_blocks = 0;
   std::uint64_t native_max_submitted_batch_blocks = 0;
+  // Orbit aliases committed this run: total, and the subset whose owner
+  // packet crossed ranks.
+  std::uint64_t aliases_committed = 0;
+  std::uint64_t aliases_cross_rank_committed = 0;
+  GatePlanHits gate_plan_hits;
   std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
   std::uint64_t abs_rejections = 0;
   double codec_compress_ms = 0.0;
@@ -159,7 +155,7 @@ struct RunStats {
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
   std::uint64_t async_overlap_polls = 0;
   // 误差记录(D3):初始化为0;记录接受候选的
-  // 最大实际平面ABS界(精确回退为0)。这是编码界,不是最终态实测误差。
+  // 最大实际分量 ABS 界(精确回退为0)。这是编码界,不是最终态实测误差。
   std::vector<double> encode_round_error_bounds;
   // 时间(毫秒)
   double init_wall_ms = 0.0;
@@ -182,12 +178,10 @@ struct StorageSummary {
   std::uint64_t block_count = 0;
   std::uint64_t raw_blocks = 0;
   std::uint64_t zero_blocks = 0;
-  std::uint64_t planar_blocks = 0;
-  // Plane counts are only for planar blocks; whole Raw/Zero blocks are above.
-  std::uint64_t native_planes = 0;
-  std::uint64_t raw_planes = 0;
-  std::uint64_t zero_planes = 0;
-  std::uint64_t interleaved_blocks = 0;  // Single-stream AoS packets.
+  std::uint64_t generic_blocks = 0;   // Native generic AoS packets.
+  std::uint64_t template_blocks = 0;
+  std::uint64_t real_blocks = 0;
+  std::uint64_t alias_blocks = 0;
   // Logical global state metadata, charged once across ranks. There is no
   // persisted whole-state wire format; the gain accompanies this result object.
   std::uint64_t state_metadata_bytes = 0;

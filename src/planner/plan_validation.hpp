@@ -8,7 +8,6 @@
 #include "compqsim/options.hpp"
 #include "core/layout.hpp"
 #include "planner/execution_plan.hpp"
-#include "planner/planner.hpp"
 
 namespace compqsim {
 

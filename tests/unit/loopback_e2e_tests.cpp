@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "communication/exchange.hpp"
@@ -24,6 +26,13 @@ using comm::LoopbackNetwork;
 using comm::OutboundBlocks;
 
 namespace {
+
+// ExchangeOperation 只能移动构造接管:移动赋值会绕过 abandon() 直接销毁
+// 旧 Impl(pending 语义状态机被跳过),故编译期禁止。
+static_assert(!std::is_move_assignable_v<comm::ExchangeOperation>,
+              "ExchangeOperation must not be move-assignable");
+static_assert(std::is_move_constructible_v<comm::ExchangeOperation>,
+              "ExchangeOperation must stay move-constructible");
 
 cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
   cf::BlockMeta meta;
@@ -124,6 +133,32 @@ TEST_CASE("loopback input exchange delivers exactly-once per executor", "[loopba
   }
 }
 
+TEST_CASE("loopback duplicate outbound dst entries are all delivered in order", "[loopback]") {
+  // 与 MpiBlockExchange 同一契约:同一 dst 的多个发送条目全体投递、保持发送序。
+  LoopbackNetwork net(2);
+  std::deque<cf::CompressedBlock> store;
+  std::vector<OutboundBlocks> outbound0;
+  std::uint64_t next_id = 200;
+  for (const int n : {2, 1}) {
+    OutboundBlocks out;
+    out.dst = 1;
+    for (int i = 0; i < n; ++i) {
+      store.push_back(raw_block(next_id, std::byte{static_cast<std::uint8_t>(next_id - 200)}, 32));
+      out.blocks.push_back(&store.back());
+      ++next_id;
+    }
+    outbound0.push_back(std::move(out));
+  }
+  auto op0 = net.endpoint(0).begin(std::move(outbound0));
+  auto op1 = net.endpoint(1).begin({});
+  static_cast<void>(op0.complete());
+  const std::vector<cf::CompressedBlock> received = op1.complete();
+  REQUIRE(received.size() == 3);
+  for (std::size_t i = 0; i < received.size(); ++i) {
+    CHECK(received[i].id == 200 + i);
+  }
+}
+
 TEST_CASE("loopback sharding invariant: shards exactly partition the block space",
           "[loopback][state]") {
   // 归属公式(holder(b) = b mod R)由 distribution_tests 权威断言;本用例
@@ -220,12 +255,13 @@ TEST_CASE("loopback injected post-transfer failure takes the job-failure entry",
   });
   net.set_fail_after_post(true);
 
-  auto op0 = net.endpoint(0).begin({});
+  std::optional<comm::ExchangeOperation> op0;
+  op0.emplace(net.endpoint(0).begin({}));
   auto op1 = net.endpoint(1).begin({});
-  REQUIRE_THROWS_AS(op0.complete(), JobAbortMarker);
+  REQUIRE_THROWS_AS(op0->complete(), JobAbortMarker);
   CHECK(hook_called);
   // op0 未完成也未进入可清理失败态;异常路径析构(毒化)是唯一后继。
-  op0 = comm::ExchangeOperation{};  // 丢弃 = 异常展开语义
+  op0.reset();  // 析构 = 异常展开语义(移动赋值已被编译期禁止)
   CHECK_THROWS_AS(net.endpoint(0).begin({}), std::runtime_error);
   // 对端 op1 已"贴出"等待消费:其 complete 仍可推进(锁步投递已完成)。
   CHECK(op1.complete().empty());

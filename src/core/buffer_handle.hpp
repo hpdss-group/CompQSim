@@ -9,8 +9,22 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
+#include <optional>
 
 namespace compqsim {
+
+namespace detail {
+
+// 代次推进的唯一规则:递增一,回绕到 0(空句柄值)视为耗尽返回 nullopt。
+// 租出、归还两个递增入口与回收重建发行共用此规则;耗尽的槽索引永久
+// 退役(不再复用),不会与任何已发行或未来句柄同名。
+inline std::optional<std::uint64_t> next_generation(std::uint64_t current) noexcept {
+  if (current == std::numeric_limits<std::uint64_t>::max()) return std::nullopt;
+  return current + 1;
+}
+
+}  // namespace detail
 
 enum class MemoryTier : std::uint8_t {
   kHost = 0,

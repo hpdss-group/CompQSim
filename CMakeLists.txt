@@ -6,7 +6,6 @@ project(compqsim
   LANGUAGES CXX)
 
 option(COMPQSIM_BUILD_HIP "Build the optional HIP backend (requires Hygon DTK)" OFF)
-option(COMPQSIM_WITH_HIPPFPL "Build pinned hipPFPL compression algorithms" OFF)
 option(COMPQSIM_WITH_MPI
        "Build the distributed execution layer (requires OpenMPI). Enables \
 compqsim_dist (the sole simulate() implementation) and the MPI test suite" OFF)
@@ -36,9 +35,10 @@ option(COMPQSIM_BUILD_BENCHMARKS
 # Removed experiment knobs must not silently select another algorithm.
 foreach(_compqsim_retired IN ITEMS
     COMPQSIM_WITH_HIPSZ COMPQSIM_HIPSZ_ROOT HIPSZ_ROOT
-    COMPQSIM_WITH_HIPSZP HIPSZP_ROOT)
+    COMPQSIM_WITH_HIPSZP HIPSZP_ROOT
+    COMPQSIM_WITH_HIPPFPL COMPQSIM_HIPPFPL_SOURCE_DIR COMPQSIM_HIPPFPL_EXPERIMENT_OVERLAY)
   if(DEFINED ${_compqsim_retired})
-    message(FATAL_ERROR "${_compqsim_retired} was removed; use the four fixed profiles")
+    message(FATAL_ERROR "${_compqsim_retired} was removed; use --fidelity-profile")
   endif()
 endforeach()
 unset(_compqsim_retired)
@@ -85,27 +85,30 @@ configure_file(
 # =ON 时真实现唯一存在于 compqsim_dist —— 编译期互斥。
 set(COMPQSIM_CORE_SOURCES
   src/backend/backend_info.cpp
-  src/backend/prepare_gates.cpp
+  src/compression/alias_selection.cpp
   src/compression/block_format.cpp
-  src/compression/error_control.cpp
+  src/compression/compression_env.cpp
+  src/compression/envelope_format.cpp
   src/core/layout.cpp
   src/core/options.cpp
   src/frontend/circuit_builder.cpp
   src/frontend/circuit_dump.cpp
   src/frontend/circuit_validation.cpp
+  src/frontend/qasm_lexer.cpp
   src/frontend/qasm_parser.cpp
   src/memory/memory_manager.cpp
   src/planner/gate_semantics.cpp
   src/planner/plan_validation.cpp
   src/planner/planner.cpp
   src/runtime/device_binding.cpp
-  src/runtime/group_operation.cpp
   src/runtime/plan_digest.cpp
   src/runtime/runtime.cpp
   src/runtime/window_admission.cpp
+  src/runtime/source_retirement.cpp
   src/state/compressed_state.cpp)
 if(NOT COMPQSIM_BUILD_HIP)
-  list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp)
+  list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp
+       src/memory/device_allocator_stub.cpp)
 endif()
 if(NOT COMPQSIM_WITH_MPI)
   list(APPEND COMPQSIM_CORE_SOURCES
@@ -125,6 +128,38 @@ target_include_directories(compqsim
 target_compile_definitions(compqsim PRIVATE COMPQSIM_HAS_HIP=$<BOOL:${COMPQSIM_BUILD_HIP}>)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(compqsim PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Host operators share the core data model and have no HIP or MPI dependency.
+add_library(compqsim_gate_ops STATIC
+  src/backend/gate_group.cpp
+  src/backend/prepare_gates.cpp)
+add_library(compqsim::gate_ops ALIAS compqsim_gate_ops)
+target_link_libraries(compqsim_gate_ops PUBLIC compqsim::compqsim)
+
+add_library(compqsim_fidelity_ops STATIC
+  src/compression/error_control.cpp
+  src/compression/stage_fidelity.cpp)
+add_library(compqsim::fidelity_ops ALIAS compqsim_fidelity_ops)
+target_include_directories(compqsim_fidelity_ops PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+target_compile_features(compqsim_fidelity_ops PUBLIC cxx_std_17)
+
+add_library(compqsim_group_ops STATIC
+  src/runtime/group_operation.cpp
+  src/runtime/reload_group.cpp)
+add_library(compqsim::group_ops ALIAS compqsim_group_ops)
+target_link_libraries(compqsim_group_ops
+  PUBLIC compqsim::gate_ops
+  PRIVATE compqsim_build_config)
+
+set_target_properties(compqsim_gate_ops compqsim_fidelity_ops compqsim_group_ops
+  PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  foreach(operator_target IN ITEMS compqsim_gate_ops compqsim_fidelity_ops compqsim_group_ops)
+    target_compile_options(${operator_target} PRIVATE -Wall -Wextra -Wpedantic)
+  endforeach()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -154,33 +189,52 @@ if(COMPQSIM_BUILD_HIP)
     target_link_libraries(compqsim_hip_runtime INTERFACE ${COMPQSIM_HIP_RUNTIME_LIB})
   endif()
 
-  if(COMPQSIM_WITH_HIPPFPL)
-    include(cmake/hippfpl.cmake)
-  endif()
+  add_library(compqsim_native_codec STATIC
+    src/backend/hip/codec/engine/batch_codec.hip
+    src/backend/hip/codec/engine/encode.hip
+    src/backend/hip/codec/engine/decode.hip)
+  add_library(compqsim::native_codec ALIAS compqsim_native_codec)
+  target_include_directories(compqsim_native_codec
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
+  target_link_libraries(compqsim_native_codec PUBLIC compqsim_hip_runtime)
+  target_compile_features(compqsim_native_codec PUBLIC cxx_std_17)
+  target_compile_definitions(compqsim_native_codec PRIVATE HIP_ENABLE_WARP_SYNC_BUILTINS)
+  target_compile_options(compqsim_native_codec PRIVATE
+    -O3 -ffp-contract=off
+    "SHELL:-Xarch_host -march=native" "SHELL:-Xarch_host -mno-fma")
+  set_target_properties(compqsim_native_codec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-  set(COMPQSIM_HIP_SOURCES
-    src/backend/hip/context_devices.hip
-    src/backend/hip/device_allocator.hip
-    src/backend/hip/execution_context.hip
-    src/backend/hip/executor.hip
-    src/backend/hip/hip_backend.hip
-    src/backend/hip/hip_smoke.hip
-    src/backend/hip/planar_codec.hip)
+  add_library(compqsim_hip_gate_ops STATIC src/backend/hip/gate/executor.hip)
+  add_library(compqsim::hip_gate_ops ALIAS compqsim_hip_gate_ops)
+  target_link_libraries(compqsim_hip_gate_ops PUBLIC compqsim::gate_ops compqsim_hip_runtime)
 
-  add_library(compqsim_hip ${COMPQSIM_HIP_SOURCES})
+  add_library(compqsim_hip_codec_ops STATIC
+    src/backend/hip/codec/planar_codec.hip
+    src/backend/hip/codec/native_structure_codec.hip
+    src/backend/hip/codec/native_orbit_alias.hip)
+  add_library(compqsim::hip_codec_ops ALIAS compqsim_hip_codec_ops)
+  target_link_libraries(compqsim_hip_codec_ops
+    PUBLIC compqsim::compqsim compqsim::fidelity_ops compqsim_hip_runtime
+    PRIVATE compqsim::native_codec compqsim_comm compqsim_build_config)
+
+  add_library(compqsim_hip
+    src/backend/hip/session/context_devices.hip
+    src/backend/hip/session/device_allocator.hip
+    src/backend/hip/session/execution_context.hip
+    src/backend/hip/session/hip_backend.hip
+    src/backend/hip/session/hip_smoke.hip)
   target_link_libraries(compqsim_hip
     PUBLIC compqsim::compqsim compqsim_hip_runtime
-    PRIVATE compqsim_build_config)
-  target_compile_definitions(compqsim_hip PRIVATE
-    COMPQSIM_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>
-    HIP_ENABLE_WARP_SYNC_BUILTINS)
-  if(COMPQSIM_WITH_HIPPFPL)
-    target_link_libraries(compqsim_hip PUBLIC hippfpl::fp32)
-  endif()
+    PRIVATE compqsim::hip_gate_ops compqsim::hip_codec_ops compqsim_build_config)
 
-  if(CMAKE_HIP_COMPILER_ID MATCHES "Clang")
-    target_compile_options(compqsim_hip PRIVATE -Wall -Wextra -Wpedantic)
-  endif()
+  set_target_properties(compqsim_hip_gate_ops compqsim_hip_codec_ops
+    PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  foreach(hip_target IN ITEMS compqsim_hip compqsim_hip_gate_ops compqsim_hip_codec_ops)
+    target_compile_definitions(${hip_target} PRIVATE HIP_ENABLE_WARP_SYNC_BUILTINS)
+    if(CMAKE_HIP_COMPILER_ID MATCHES "Clang")
+      target_compile_options(${hip_target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+  endforeach()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -209,10 +263,15 @@ if(COMPQSIM_WITH_MPI)
     src/communication/mpi_exchange.cpp
     src/runtime/distributed_result.cpp
     src/runtime/distributed_simulator.cpp
-    src/runtime/window_driver.cpp)
+    src/runtime/orbit_alias_exchange.cpp
+    src/runtime/window_costs.cpp
+    src/runtime/window_alias.cpp
+    src/runtime/window_driver.cpp
+    src/runtime/window_pipeline.cpp)
   target_link_libraries(compqsim_dist
     PUBLIC compqsim::compqsim compqsim_comm MPI::MPI_CXX
-    PRIVATE compqsim_build_config)
+    PRIVATE compqsim::group_ops compqsim::fidelity_ops compqsim_build_config)
+  target_compile_definitions(compqsim_dist PRIVATE COMPQSIM_HAS_HIP=$<BOOL:${COMPQSIM_BUILD_HIP}>)
   if(COMPQSIM_BUILD_HIP)
     target_link_libraries(compqsim_dist PUBLIC compqsim_hip)
   endif()
@@ -249,6 +308,11 @@ if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
   add_executable(compqsim_circuit_bench benchmark/circuit/circuit_bench.cpp)
   target_link_libraries(compqsim_circuit_bench
     PRIVATE compqsim_hip compqsim_dist compqsim_build_config)
+endif()
+
+if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP)
+  add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
+  target_link_libraries(compqsim_gate_bench PRIVATE compqsim::hip_gate_ops compqsim_build_config)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -314,36 +378,37 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(deps_guard PROPERTIES LABELS "fast;cpu;guard")
 
   add_executable(compqsim_tests
+    tests/unit/alias_selection_tests.cpp
     tests/unit/backend_info_tests.cpp
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
-    tests/unit/compensated_response_tests.cpp
+    tests/unit/compression_env_tests.cpp
     tests/unit/device_binding_tests.cpp
     tests/unit/distribution_tests.cpp
-    tests/unit/dynamic_lambda_tests.cpp
     tests/unit/executor_prepare_tests.cpp
     tests/unit/error_control_tests.cpp
-    tests/unit/fidelity_prediction_tests.cpp
-    tests/unit/invalid_recovery_tests.cpp
+    tests/unit/group_operation_tests.cpp
     tests/unit/layout_tests.cpp
     tests/unit/memory_admission_contract_tests.cpp
     tests/unit/memory_pool_tests.cpp
     tests/unit/norm_gain_tests.cpp
+    tests/unit/numeric_bound_tests.cpp
     tests/unit/options_tests.cpp
     tests/unit/plan_digest_tests.cpp
     tests/unit/planner_tests.cpp
-    tests/unit/quality_gate_tests.cpp
-    tests/unit/tail_search_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp
+    tests/unit/source_retirement_tests.cpp
+    tests/unit/stage_fidelity_tests.cpp
     tests/unit/state_tests.cpp
     tests/unit/window_admission_tests.cpp
+    tests/unit/window_costs_tests.cpp
     tests/unit/window_scheduler_tests.cpp
     tests/unit/wire_format_tests.cpp
     tests/unit/loopback_e2e_tests.cpp)
   target_link_libraries(compqsim_tests
     PRIVATE compqsim::compqsim compqsim_comm Catch2::Catch2WithMain
-            compqsim_build_config)
+            compqsim::gate_ops compqsim::fidelity_ops compqsim::group_ops compqsim_build_config)
   if(COMPQSIM_BUILD_HIP)
     # 执行工厂强符号:HIP 构建下单元测试同样链接 compqsim_hip。
     target_link_libraries(compqsim_tests PRIVATE compqsim_hip)
@@ -379,12 +444,23 @@ if(COMPQSIM_WITH_TESTS)
   # 更大规模属 dist 矩阵(np 4/8);超时/root 授权/退出码聚合见
   # tests/mpi/run_mpi.sh)。
   if(COMPQSIM_WITH_MPI)
+    # MPI 进程测试的统一环境(单节点、无 hostfile 注入);12s 版供 CLI 输入测试。
+    set(_compqsim_mpi_test_env20
+      "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+    set(_compqsim_mpi_test_env12
+      "COMPQSIM_MPI_TIMEOUT=12;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+    # 单文件 MPI 驱动/探针的统一注册：compqsim_dist + build_config 为公共链接，
+    # 附加库经 ARGN 传入（顺序即链接序）；多源目标不走此helper。
+    function(compqsim_add_dist_driver target source)
+      add_executable(${target} ${source})
+      target_link_libraries(${target} PRIVATE compqsim_dist compqsim_build_config ${ARGN})
+    endfunction()
     add_test(NAME cli_mpi_input_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/mpi_input_tests.sh
               $<TARGET_FILE:compqsim_cli> ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh)
     set_tests_properties(cli_mpi_input_tests PROPERTIES
       LABELS "premerge;cpu;mpi;cli" PROCESSORS 2 TIMEOUT 60
-      ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=12;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+      ENVIRONMENT "${_compqsim_mpi_test_env12}")
     if(NOT COMPQSIM_BUILD_HIP AND COMPQSIM_ENABLE_CONTRACT_CHECKS)
       add_executable(compqsim_device_binding_contract_tests
         tests/mpi/main.cpp tests/mpi/device_binding_contract_tests.cpp)
@@ -395,7 +471,7 @@ if(COMPQSIM_WITH_TESTS)
                 $<TARGET_FILE:compqsim_device_binding_contract_tests>)
       set_tests_properties(mpi_device_binding_contract_np3 PROPERTIES
         LABELS "premerge;cpu;mpi" PROCESSORS 3 TIMEOUT 30
-        ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+        ENVIRONMENT "${_compqsim_mpi_test_env20}")
     endif()
     add_executable(compqsim_mpi_tests
       tests/mpi/main.cpp
@@ -414,16 +490,14 @@ if(COMPQSIM_WITH_TESTS)
     endforeach()
 
     # 会话生命周期契约(独立可执行:owned 重入拒绝 / borrowed 不碰 MPI)。
-    add_executable(compqsim_mpi_finalize_tests tests/mpi/finalize_lifecycle_tests.cpp)
-    target_link_libraries(compqsim_mpi_finalize_tests
-      PRIVATE compqsim_dist compqsim_build_config)
+    compqsim_add_dist_driver(compqsim_mpi_finalize_tests
+      tests/mpi/finalize_lifecycle_tests.cpp)
     add_test(NAME mpi_finalize_lifecycle_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_mpi_finalize_tests>)
     set_tests_properties(mpi_finalize_lifecycle_tests PROPERTIES LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu")
-    add_executable(compqsim_mpi_borrowed_tests tests/mpi/borrowed_session_tests.cpp)
-    target_link_libraries(compqsim_mpi_borrowed_tests
-      PRIVATE compqsim_dist compqsim_build_config)
+    compqsim_add_dist_driver(compqsim_mpi_borrowed_tests
+      tests/mpi/borrowed_session_tests.cpp)
     add_test(NAME mpi_borrowed_session_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_mpi_borrowed_tests>)
@@ -431,9 +505,8 @@ if(COMPQSIM_WITH_TESTS)
     # finalize 前置守卫:未完成交换轮 → 抛错且会话可恢复。np=1 走
     # self fast path;np=2 使 Release 构建也经真实线传输完成该轮(拒绝
     # finalize 后通信域确未释放的 MPI 层证据不再仅限契约构建)。
-    add_executable(compqsim_mpi_open_round_tests tests/mpi/finalize_open_round_tests.cpp)
-    target_link_libraries(compqsim_mpi_open_round_tests
-      PRIVATE compqsim_dist compqsim_build_config)
+    compqsim_add_dist_driver(compqsim_mpi_open_round_tests
+      tests/mpi/finalize_open_round_tests.cpp)
     add_test(NAME mpi_finalize_open_round_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_mpi_open_round_tests>)
@@ -446,34 +519,34 @@ if(COMPQSIM_WITH_TESTS)
     # 多节点验收驱动:拓扑/挂起/中止路径由
     # scripts/run_dist_multinode.sh 按腿调用,不注册 ctest(挂起驱动靠
     # wrapper 超时收尾);通信域隔离注册 np=2(单节点亦可运行)。
-    add_executable(compqsim_topology_driver tests/mpi/topology_driver.cpp)
-    target_link_libraries(compqsim_topology_driver
-      PRIVATE compqsim_dist compqsim_build_config)
-    add_executable(compqsim_hang_driver tests/mpi/hang_driver.cpp)
-    target_link_libraries(compqsim_hang_driver
-      PRIVATE compqsim_dist compqsim_build_config)
-    add_executable(compqsim_exchange_abort_driver tests/mpi/exchange_abort_driver.cpp)
-    target_link_libraries(compqsim_exchange_abort_driver
-      PRIVATE compqsim_dist compqsim_build_config)
+    compqsim_add_dist_driver(compqsim_topology_driver tests/mpi/topology_driver.cpp)
+    compqsim_add_dist_driver(compqsim_hang_driver tests/mpi/hang_driver.cpp)
+    compqsim_add_dist_driver(compqsim_exchange_abort_driver
+      tests/mpi/exchange_abort_driver.cpp)
     # 查询 Host 预算拒绝:独立的失败路径驱动 + 反相验收脚本(必须 Abort,
     # 不能成功返回)。缓存分配前拒绝,不引入新的跨 rank 协调通信。
-    add_executable(compqsim_query_budget_driver tests/mpi/query_budget_driver.cpp)
-    target_link_libraries(compqsim_query_budget_driver
-      PRIVATE compqsim_dist compqsim_build_config)
+    compqsim_add_dist_driver(compqsim_mpi_rc_driver
+      tests/mpi/mpi_rc_abort_driver.cpp)
+    add_test(NAME mpi_rc_abort
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/mpi_rc_test.sh
+              $<TARGET_FILE:compqsim_mpi_rc_driver>)
+    set_tests_properties(mpi_rc_abort PROPERTIES
+      LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
+      ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    compqsim_add_dist_driver(compqsim_query_budget_driver
+      tests/mpi/query_budget_driver.cpp)
     add_test(NAME mpi_query_budget_abort
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_test.sh
               $<TARGET_FILE:compqsim_query_budget_driver>)
     set_tests_properties(mpi_query_budget_abort PROPERTIES
       LABELS "premerge;mpi;budget" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
-      ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+      ENVIRONMENT "${_compqsim_mpi_test_env20}")
     # Query-budget boundary cases: the true peak fits, so the query must return,
     # except for batch-over-budget where the old unaccounted grouping exceeded
     # it. batch = sorted positions, cache-reuse = non-holder retained capacity,
     # empty-rank = no local decode in norm()/z_expectation().
-    add_executable(compqsim_query_budget_success_driver
+    compqsim_add_dist_driver(compqsim_query_budget_success_driver
       tests/mpi/query_budget_success_driver.cpp)
-    target_link_libraries(compqsim_query_budget_success_driver
-      PRIVATE compqsim_dist compqsim_build_config)
     add_test(NAME mpi_query_batch_budget
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_query_budget_success_driver> batch)
@@ -489,46 +562,39 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(mpi_query_batch_budget mpi_query_batch_over_budget
                          mpi_query_budget_reuse mpi_query_empty_shard_norm PROPERTIES
       LABELS "premerge;mpi;budget" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
-      ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+      ENVIRONMENT "${_compqsim_mpi_test_env20}")
     # Window persistent-admission boundary: the retired publish-order vector
-    # must not consume budget. Includes the driver TU to reach admit_window().
-    add_executable(compqsim_window_admission_probe
+    # must not consume budget. Links compqsim_dist for admit_window().
+    compqsim_add_dist_driver(compqsim_window_admission_probe
       tests/mpi/window_admission_probe.cpp)
     target_include_directories(compqsim_window_admission_probe
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    target_link_libraries(compqsim_window_admission_probe
-      PRIVATE compqsim_dist compqsim_build_config)
     add_test(NAME mpi_window_admission_boundary
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_window_admission_probe>)
     set_tests_properties(mpi_window_admission_boundary PROPERTIES
       LABELS "premerge;mpi;admission" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
-      ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
+      ENVIRONMENT "${_compqsim_mpi_test_env20}")
     if(COMPQSIM_BUILD_HIP)
       # Device Raw and native block query-budget rejection (same abort boundary
       # as the host Raw driver, but with non-Host block payloads).
-      add_executable(compqsim_query_budget_gpu_driver
-        tests/mpi/query_budget_gpu_driver.cpp)
-      target_link_libraries(compqsim_query_budget_gpu_driver
-        PRIVATE compqsim_dist compqsim_hip compqsim_build_config)
+      compqsim_add_dist_driver(compqsim_query_budget_gpu_driver
+        tests/mpi/query_budget_gpu_driver.cpp compqsim_hip compqsim::hip_codec_ops)
       add_test(NAME mpi_query_budget_device_raw
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_gpu_test.sh
                 $<TARGET_FILE:compqsim_query_budget_gpu_driver> device-raw)
       set_tests_properties(mpi_query_budget_device_raw PROPERTIES
         LABELS "premerge;mpi;budget;hip" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
-        ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
-      if(COMPQSIM_WITH_HIPPFPL)
-        add_test(NAME mpi_query_budget_native
-          COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_gpu_test.sh
-                  $<TARGET_FILE:compqsim_query_budget_gpu_driver> native)
-        set_tests_properties(mpi_query_budget_native PROPERTIES
-          LABELS "premerge;mpi;budget;hip" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
-          ENVIRONMENT "COMPQSIM_MPI_TIMEOUT=20;OMP_NUM_THREADS=1;COMPQSIM_MPI_HOSTFILE=;COMPQSIM_MPI_HOSTS=")
-      endif()
+        ENVIRONMENT "${_compqsim_mpi_test_env20}")
+      add_test(NAME mpi_query_budget_native
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_gpu_test.sh
+                $<TARGET_FILE:compqsim_query_budget_gpu_driver> native)
+      set_tests_properties(mpi_query_budget_native PROPERTIES
+        LABELS "premerge;mpi;budget;hip" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
+        ENVIRONMENT "${_compqsim_mpi_test_env20}")
     endif()
-    add_executable(compqsim_comm_isolation_tests tests/mpi/comm_isolation_tests.cpp)
-    target_link_libraries(compqsim_comm_isolation_tests
-      PRIVATE compqsim_dist compqsim_build_config)
+    compqsim_add_dist_driver(compqsim_comm_isolation_tests
+      tests/mpi/comm_isolation_tests.cpp)
     add_test(NAME mpi_comm_isolation_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
               $<TARGET_FILE:compqsim_comm_isolation_tests>)
@@ -537,9 +603,7 @@ if(COMPQSIM_WITH_TESTS)
     # 可检测故障注入(np=2;位翻转静默损坏不在 v1 声称范围)。契约类
     # 场景随解码检查门控 —— 仅契约构建注册为 ctest(run_tests.sh
     # premerge/extended 的 Debug 腿即含该注册)。
-    add_executable(compqsim_wire_fault_tests tests/mpi/wire_fault_tests.cpp)
-    target_link_libraries(compqsim_wire_fault_tests
-      PRIVATE compqsim_dist compqsim_build_config)
+    compqsim_add_dist_driver(compqsim_wire_fault_tests tests/mpi/wire_fault_tests.cpp)
     if(COMPQSIM_ENABLE_CONTRACT_CHECKS)
       add_test(NAME wire_fault_tests
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
@@ -565,10 +629,9 @@ if(COMPQSIM_WITH_TESTS)
     endif()
     target_include_directories(compqsim_collective_probe_tests
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    # The native exact-fallback subscenario only exists when the pinned library
-    # is linked; the Raw count contract stays unconditional.
+    # The native exact-fallback scenario requires HIP. The Raw count contract is unconditional.
     target_compile_definitions(compqsim_collective_probe_tests
-      PRIVATE COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>)
+      PRIVATE COMPQSIM_TESTS_WITH_NATIVE_CODEC=$<BOOL:${COMPQSIM_BUILD_HIP}>)
     # 断言口径 = 正式路径(契约检查关、统计关;统计构建会合法增加三次
     # 统计归约):仅双关皆关的构建注册为日常 ctest;Debug/统计构建由
     # run_tests.sh 的 premerge/extended 档覆盖。
@@ -591,7 +654,7 @@ if(COMPQSIM_WITH_TESTS)
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_compile_definitions(compqsim_dist_tests
       PRIVATE
-        COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>
+        COMPQSIM_TESTS_WITH_NATIVE_CODEC=$<BOOL:${COMPQSIM_BUILD_HIP}>
         COMPQSIM_TESTS_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     # 收集粒度:np1/2 的非语料用例进 premerge(~[mqt24],24q 档归
     # extended);np4/8 全量进 extended(规模/rank 专有风险)。
@@ -608,6 +671,17 @@ if(COMPQSIM_WITH_TESTS)
                 $<TARGET_FILE:compqsim_dist_tests>)
       set_tests_properties(dist_exec_np${np} PROPERTIES LABELS "extended;dist;hip;mpi"
         RESOURCE_LOCK "compqsim_gpu")
+    endforeach()
+
+    # 黄金包基线:逐 stage 逐块包字节/参数的字节级回归(embed 见脚本头注释);
+    # --update 复采流程见 tests/data/golden/README.md。
+    foreach(np 1 2)
+      add_test(NAME dist_golden_np${np}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/golden_check.sh ${np}
+                $<TARGET_FILE:compqsim_dist_tests>
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/golden/multicard_np${np}.txt)
+      set_tests_properties(dist_golden_np${np} PROPERTIES LABELS "extended;dist;hip;mpi"
+        RESOURCE_LOCK "compqsim_gpu" TIMEOUT 1200)
     endforeach()
 
   endif()
@@ -635,28 +709,25 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME hip_smoke COMMAND compqsim_hip_smoke_test)
     set_tests_properties(hip_smoke PROPERTIES LABELS "premerge;component;hip" RESOURCE_LOCK "compqsim_gpu")
 
-    # Dense executor numerical tests (Catch2; plain add_test, no build-time
-    # discovery — running the binary needs the device and DTK runtime libs).
-    # dense executor 的完整语料重跑已删除:kernel 数学由 executor_hip_tests
-    # 的基矢/全门矩阵覆盖,生产路径金值由 hip_runtime_corpus(simulate)
-    # 承担(删除-替代关系见 tests/COVERAGE.md)。
+    # Link the numerical tests directly to each device operator archive.
     add_executable(compqsim_hip_executor_tests
       tests/hip/executor_hip_tests.cpp
       tests/hip/soa_gate_view_tests.cpp)
-    if(COMPQSIM_WITH_HIPPFPL)
-      target_sources(compqsim_hip_executor_tests PRIVATE
-        tests/hip/planar_codec_tests.cpp
-        tests/hip/soa_workspace_tests.cpp
-        tests/hip/codec_replacement_tests.cpp)
-    endif()
-    target_link_libraries(compqsim_hip_executor_tests
-      PRIVATE compqsim_hip Catch2::Catch2WithMain compqsim_build_config)
-    target_include_directories(compqsim_hip_executor_tests
-      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-
+    target_link_libraries(compqsim_hip_executor_tests PRIVATE compqsim::hip_gate_ops)
+    add_executable(compqsim_hip_codec_tests tests/hip/planar_codec_tests.cpp
+      tests/hip/structure_candidate_tests.cpp)
+    target_link_libraries(compqsim_hip_codec_tests PRIVATE compqsim::hip_codec_ops)
+    add_executable(compqsim_hip_workspace_tests tests/hip/soa_workspace_tests.cpp)
+    target_link_libraries(compqsim_hip_workspace_tests PRIVATE compqsim_hip)
+    foreach(test_target IN ITEMS compqsim_hip_executor_tests compqsim_hip_codec_tests compqsim_hip_workspace_tests)
+      target_link_libraries(${test_target} PRIVATE Catch2::Catch2WithMain compqsim_build_config)
+      target_include_directories(${test_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    endforeach()
     add_test(NAME hip_executor_kernel COMMAND compqsim_hip_executor_tests)
-    set_tests_properties(hip_executor_kernel PROPERTIES LABELS "premerge;component;hip"
-      RESOURCE_LOCK "compqsim_gpu")
+    add_test(NAME hip_codec_operators COMMAND compqsim_hip_codec_tests)
+    add_test(NAME hip_workspace COMMAND compqsim_hip_workspace_tests)
+    set_tests_properties(hip_executor_kernel hip_codec_operators hip_workspace
+      PROPERTIES LABELS "premerge;component;hip" RESOURCE_LOCK "compqsim_gpu")
 
     # Blocked-runtime tests: manual plans + public simulate() + MQT gold values
     # through the production blocked path。simulate() 为 SPMD 集体
@@ -672,11 +743,12 @@ if(COMPQSIM_WITH_TESTS)
 
       add_executable(compqsim_hip_runtime_tests ${COMPQSIM_RUNTIME_TEST_SOURCES})
       target_link_libraries(compqsim_hip_runtime_tests
-        PRIVATE compqsim_hip compqsim_dist Catch2::Catch2 compqsim_build_config)
+        PRIVATE compqsim_hip compqsim_dist compqsim::group_ops compqsim::hip_gate_ops
+                Catch2::Catch2 compqsim_build_config)
       target_include_directories(compqsim_hip_runtime_tests
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       target_compile_definitions(compqsim_hip_runtime_tests
-        PRIVATE COMPQSIM_TESTS_WITH_HIPPFPL=$<BOOL:${COMPQSIM_WITH_HIPPFPL}>)
+        PRIVATE COMPQSIM_TESTS_WITH_NATIVE_CODEC=$<BOOL:${COMPQSIM_BUILD_HIP}>)
       add_test(NAME hip_runtime_core
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
                 $<TARGET_FILE:compqsim_hip_runtime_tests> "~[corpus]")
@@ -689,12 +761,14 @@ if(COMPQSIM_WITH_TESTS)
         RESOURCE_LOCK "compqsim_gpu")
     endif()
 
-    if(COMPQSIM_WITH_HIPPFPL AND COMPQSIM_WITH_MPI)
+    if(COMPQSIM_WITH_MPI)
       add_executable(compqsim_compression_tests
         tests/dist/main.cpp
-        tests/hip/compression_transaction_tests.cpp
+        tests/hip/group_quality_tests.cpp
         tests/hip/result_gain_tests.cpp)
-      target_link_libraries(compqsim_compression_tests PRIVATE compqsim_hip compqsim_dist Catch2::Catch2 compqsim_build_config)
+      target_link_libraries(compqsim_compression_tests
+        PRIVATE compqsim_hip compqsim_dist compqsim::group_ops compqsim::hip_codec_ops
+                Catch2::Catch2 compqsim_build_config)
       target_include_directories(compqsim_compression_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       foreach(np 1 2)
         # The direct stage-gain fixture requires a singleton session.
@@ -709,16 +783,7 @@ if(COMPQSIM_WITH_TESTS)
       endforeach()
     endif()
 
-    # Gate-kernel benchmark (standalone; intentionally NOT a ctest entry;
-    # 默认 OFF,correctness 检查不被迫编译 benchmark —— 按需显式开启)。
-    if(COMPQSIM_BUILD_BENCHMARKS)
-    add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
-    target_link_libraries(compqsim_gate_bench
-      PRIVATE compqsim_hip compqsim_build_config)
-    endif()
-
     # 旧 compqsim_blocked_bench 已删除(2026-10-15):四组对照/查询档由顶层
-    # compqsim_circuit_bench 统一承担;等价性复核与迁移留档见
-    # benchmark/circuit/MIGRATION.md。
+    # compqsim_circuit_bench 统一承担。
   endif()
 endif()

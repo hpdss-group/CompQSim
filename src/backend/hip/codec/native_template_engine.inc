@@ -1,78 +1,29 @@
 namespace pattern_wire = compq_template::wire;
 constexpr auto pattern_stride = unsigned(pattern_wire::phase_packet_bytes(2));
 
-struct LogicalPhase {
-  unsigned mask;
-  double turn;
-};
-
-struct LogicalTerm {
-  unsigned support_mask, support_value;
-  std::vector<LogicalPhase> phases;
-};
-
-struct LogicalRecipe {
-  std::vector<LogicalTerm> terms;
-};
-
-std::vector<LogicalRecipe> read_logical_hints() {
-  const char* path = std::getenv("COMPQSIM_TEMPLATE_HINTS");
-  if (!path) return {};
-  std::ifstream file(path);
-  if (!file) throw std::runtime_error("compqsim: unable to open logical template hints");
-  std::vector<LogicalRecipe> recipes;
-  unsigned stage, cut, qubits, count;
-  while (file >> stage >> cut >> qubits >> count) {
-    if (stage != recipes.size()+1 || qubits != 28 || !cut || count > 2)
-      throw std::invalid_argument("compqsim: invalid logical template hint row");
-    LogicalRecipe recipe;
-    for (unsigned j = 0; j < count; ++j) {
-      LogicalTerm term{};
-      unsigned terms;
-      if (!(file >> term.support_mask >> term.support_value >> terms) ||
-          (term.support_mask >> qubits) || (term.support_value & ~term.support_mask) || terms > 128)
-        throw std::invalid_argument("compqsim: invalid logical hint support");
-      for (unsigned k = 0; k < terms; ++k) {
-        LogicalPhase phase;
-        if (!(file >> phase.mask >> phase.turn) || (phase.mask >> qubits) ||
-            !std::isfinite(phase.turn) || std::abs(phase.turn) > .5)
-          throw std::invalid_argument("compqsim: invalid logical phase");
-        const auto local = phase.mask & 65535u;
-        if (local && (local & (local-1)))
-          throw std::invalid_argument("compqsim: nonseparable low phase in the logical hint");
-        term.phases.push_back(phase);
-      }
-      recipe.terms.push_back(std::move(term));
-    }
-    recipes.push_back(std::move(recipe));
-  }
-  if (!file.eof() || recipes.empty())
-    throw std::invalid_argument("compqsim: incomplete logical template hints");
-  return recipes;
-}
-
-bool odd_parity(unsigned value) {
+bool odd_parity(std::uint64_t value) {
+  value ^= value >> 32;
   value ^= value >> 16;
   value ^= value >> 8;
   value ^= value >> 4;
   return ((0x6996u >> (value & 15u)) & 1u) != 0;
 }
 
-pattern::Recipe specialize(const LogicalRecipe& recipe, BlockId id) {
-  if (id >= 4096) throw std::invalid_argument("compqsim: logical template expects a 28q b16 block");
-  const unsigned high = static_cast<unsigned>(id) << 16;
+pattern::Recipe specialize(const compression::TemplateHintRecipe& recipe, BlockId id) {
+  if (recipe.qubits < 16 || (id >> (recipe.qubits - 16)) != 0)
+    throw std::invalid_argument("compqsim: logical template hint block id exceeds its qubit space");
+  const std::uint64_t high = std::uint64_t(id) << 16;
   pattern::Recipe local{};
   for (const auto& term : recipe.terms) {
-    if ((high & term.support_mask) != (term.support_value & 0xffff0000u)) continue;
+    if ((high & term.support_mask) != (term.support_value & 0xffff0000ull)) continue;
     auto& t = local.terms[local.count++];
-    t.support_mask = term.support_mask & 65535u;
-    t.support_value = term.support_value & 65535u;
+    t.support_mask = static_cast<unsigned>(term.support_mask & 65535u);
+    t.support_value = static_cast<unsigned>(term.support_value & 65535u);
     double turns[16]{};
     for (const auto& phase : term.phases) {
-      const auto vary = phase.mask & 65535u & ~t.support_mask;
+      const auto vary = phase.mask & 65535ull & ~std::uint64_t(t.support_mask);
       if (!vary) continue;
-      unsigned bit = 0;
-      while ((1u << bit) != vary) ++bit;
+      const unsigned bit = static_cast<unsigned>(__builtin_ctzll(vary));
       turns[bit] += odd_parity((high | t.support_value) & phase.mask) ? -phase.turn : phase.turn;
     }
     constexpr double tau = 6.283185307179586476925286766559;
@@ -115,15 +66,16 @@ TemplateSubtypeMode template_subtype_mode() {
 enum class TemplateScreen { kSkipped, kViable, kRejected };
 
 struct TemplateEngine {
-  TemplateEngine(std::size_t count, hipStream_t stream)
-      : queue(stream), logical(read_logical_hints()), simple(count), phase(count),
+  TemplateEngine(std::size_t count, hipStream_t stream,
+                 std::vector<compression::TemplateHintRecipe> template_hints)
+      : queue(stream), logical(std::move(template_hints)), simple(count), phase(count),
         recipes(count), needed(count),
         decisions(count), reload_items(count), packets(count*pattern_stride),
         faults(1), h_simple(count), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count), h_used(count),
         h_reload(count) {}
 
   hipStream_t queue;
-  std::vector<LogicalRecipe> logical;
+  std::vector<compression::TemplateHintRecipe> logical;
   std::size_t stage = 0;
   pinned::Device<pattern::BlockProposals> simple;
   pinned::Device<pattern::PhaseCandidate> phase;

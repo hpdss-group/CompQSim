@@ -14,6 +14,7 @@
 
 #include "backend/hip/codec/native_codec_types.hpp"
 #include "compression/unified_window_budget.hpp"
+#include "compression/numeric_bound.hpp"
 
 namespace compqsim::backend::hip {
 
@@ -22,6 +23,7 @@ struct PlanarWindowBudget {
   double stage_energy = 0.;
   std::uint64_t stage_amplitudes = 0;
   long double credit = 0.L, affine_direction = 0.L, affine_slope = 0.L, stage_gain_cap = -1.L;
+  compression::NumericBound bound;
 };
 
 // Queue a bounded AoS readback packing to caller-owned scratch on stream.

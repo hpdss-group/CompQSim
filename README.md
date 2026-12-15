@@ -11,14 +11,13 @@ A compression-centric quantum circuit simulator（以压缩态为中心的量子
 ```bash
 scripts/run_tests.sh fast
 
-# 单卡、28 比特、16 比特块、有损压缩
-source benchmark/circuit/configs/stage-gain-native.env
+# 单卡、28 比特、16 比特块、有损压缩（native 为唯一有损路径，无需额外环境配置）
 build/hip-release/compqsim_cli --qasm circuit_28q.qasm --simulate \
     --fidelity-profile rss-aos --fidelity-budget 0.001 --block-qubits 16
 
 # 双卡、每卡一 rank、精确存储
 mpirun --allow-run-as-root -np 2 build/hip-release/compqsim_cli \
-    --qasm circuit_28q.qasm --simulate --fidelity-budget 0
+    --qasm circuit_28q.qasm --simulate --codec raw
 ```
 
 原生有损压缩的启用范围见[压缩配置](docs/fidelity-profiles.md)。

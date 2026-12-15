@@ -39,17 +39,12 @@ void require_budget_equivalence(const Run& a, const Run& b) {
     const auto& ma = a.state.read_held(id).meta;
     const auto& mb = b.state.read_held(id).meta;
     REQUIRE(ma.codec == mb.codec);
-    REQUIRE(ma.layout == mb.layout);
     REQUIRE(ma.scalar_type == mb.scalar_type);
     REQUIRE(ma.amplitude_count == mb.amplitude_count);
-    if (const auto* pa = std::get_if<compqsim::compression::PlanarParams>(&ma.params)) {
-      const auto* pb = std::get_if<compqsim::compression::PlanarParams>(&mb.params);
+    if (const auto* pa = std::get_if<compqsim::compression::InterleavedParams>(&ma.params)) {
+      const auto* pb = std::get_if<compqsim::compression::InterleavedParams>(&mb.params);
       REQUIRE(pb != nullptr);
-      for (std::size_t plane = 0; plane < 2; ++plane) {
-        REQUIRE(pa->planes[plane].kind == pb->planes[plane].kind);
-        REQUIRE(pa->planes[plane].error_bound == pb->planes[plane].error_bound);
-        REQUIRE(pa->planes[plane].payload_len == pb->planes[plane].payload_len);
-      }
+      REQUIRE(pa->error_bound == pb->error_bound);
     }
     REQUIRE(a.state.read_held(id).meta.payload_len ==
             b.state.read_held(id).meta.payload_len);

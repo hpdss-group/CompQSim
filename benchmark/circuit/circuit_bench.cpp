@@ -1013,11 +1013,10 @@ std::string storage_json(const compqsim::StorageSummary& s) {
     f.u64("block_count", s.block_count);
     f.u64("raw_blocks", s.raw_blocks);
     f.u64("zero_blocks", s.zero_blocks);
-    f.u64("planar_blocks", s.planar_blocks);
-    f.u64("interleaved_blocks", s.interleaved_blocks);
-    f.u64("native_planes", s.native_planes);
-    f.u64("raw_planes", s.raw_planes);
-    f.u64("zero_planes", s.zero_planes);
+    f.u64("generic_blocks", s.generic_blocks);
+    f.u64("template_blocks", s.template_blocks);
+    f.u64("real_blocks", s.real_blocks);
+    f.u64("alias_blocks", s.alias_blocks);
     f.str("scope", "final complete state; block envelopes plus payload plus global state metadata; no message framing or capacity");
   });
 }
@@ -1031,6 +1030,8 @@ std::string codec_work_json(const compqsim::RunStats& st) {
     f.u64("native_batched_reload_streams", st.native_batched_reload_streams);
     f.u64("native_batched_scan_blocks", st.native_batched_scan_blocks);
     f.u64("native_batched_quality_blocks", st.native_batched_quality_blocks);
+    f.u64("aliases_committed", st.aliases_committed);
+    f.u64("aliases_cross_rank_committed", st.aliases_cross_rank_committed);
     f.u64("native_batch_capacity_blocks", st.native_batch_capacity_blocks);
     f.u64("native_max_submitted_batch_blocks", st.native_max_submitted_batch_blocks);
     f.u64("attempted_groups", st.attempted_groups);
@@ -1115,6 +1116,8 @@ std::string compression_trials_json(const compqsim::RunStats& st) {
       t.u64("stored_bytes", trial.stored_bytes);
       t.u64("native_compress_calls", trial.native_compress_calls);
       t.u64("native_planes", trial.native_planes);
+      t.num("gate_log_norm_ratio", trial.gate_log_norm_ratio);
+      t.num("codec_log_norm_ratio", trial.codec_log_norm_ratio);
       t.num("wall_ms", trial.wall_ms);
       t.num("compression_ms", trial.compression_ms);
       t.num("validation_ms", trial.validation_ms);

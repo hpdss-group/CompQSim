@@ -48,6 +48,9 @@ struct CompressionTrialStats {
   std::uint64_t stored_bytes = 0;  // Serialized block headers and selected payloads.
   std::uint64_t native_compress_calls = 0;
   std::uint64_t native_planes = 0;  // Native streams retained in this candidate.
+  // Diagnostic decomposition measured only when COMPQSIM_NORM_AUDIT=1.
+  double gate_log_norm_ratio = 0.0;
+  double codec_log_norm_ratio = 0.0;
   double wall_ms = 0.0;  // Includes exchange, validation and commit.
   double compression_ms = 0.0;
   double validation_ms = 0.0;
@@ -80,6 +83,10 @@ struct RunStats {
   std::uint64_t native_batched_quality_blocks = 0;
   std::uint64_t native_batch_capacity_blocks = 0;
   std::uint64_t native_max_submitted_batch_blocks = 0;
+  // Orbit aliases committed this run: total, and the subset whose owner
+  // packet crossed ranks.
+  std::uint64_t aliases_committed = 0;
+  std::uint64_t aliases_cross_rank_committed = 0;
   std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
   std::uint64_t abs_rejections = 0;
   double codec_compress_ms = 0.0;
@@ -126,7 +133,7 @@ struct RunStats {
   //(结构证据:请求已贴出 + 交替推进;墙钟收益另以基准测)。
   std::uint64_t async_overlap_polls = 0;
   // 误差记录(D3):初始化为0;记录接受候选的
-  // 最大实际平面ABS界(精确回退为0)。这是编码界,不是最终态实测误差。
+  // 最大实际分量 ABS 界(精确回退为0)。这是编码界,不是最终态实测误差。
   std::vector<double> encode_round_error_bounds;
   // 时间(毫秒)
   double init_wall_ms = 0.0;
@@ -149,12 +156,10 @@ struct StorageSummary {
   std::uint64_t block_count = 0;
   std::uint64_t raw_blocks = 0;
   std::uint64_t zero_blocks = 0;
-  std::uint64_t planar_blocks = 0;
-  // Plane counts are only for planar blocks; whole Raw/Zero blocks are above.
-  std::uint64_t native_planes = 0;
-  std::uint64_t raw_planes = 0;
-  std::uint64_t zero_planes = 0;
-  std::uint64_t interleaved_blocks = 0;  // Single-stream AoS packets.
+  std::uint64_t generic_blocks = 0;   // Native generic AoS packets.
+  std::uint64_t template_blocks = 0;
+  std::uint64_t real_blocks = 0;
+  std::uint64_t alias_blocks = 0;
   // Logical global state metadata, charged once across ranks. There is no
   // persisted whole-state wire format; the gain accompanies this result object.
   std::uint64_t state_metadata_bytes = 0;

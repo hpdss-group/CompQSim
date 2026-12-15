@@ -26,7 +26,16 @@ void validate_plan_for_execute(const ExecutionPlan& plan, const StateLayout& sta
                   std::to_string(state_layout.num_qubits) + ", b=" +
                   std::to_string(state_layout.block_qubits) + ")");
   }
-  const PlanConfig cfg = resolve_plan_config(options, plan.layout.num_qubits);
+  if (plan.config.block_qubits != plan.layout.block_qubits ||
+      plan.config.block_qubits == 0 || plan.config.group_qubits < plan.config.block_qubits) {
+    throw_invalid("plan carries an invalid resolved PlanConfig");
+  }
+  if (options.group_qubits != 0 && options.group_qubits != plan.config.group_qubits) {
+    throw_invalid("Options::group_qubits (" + std::to_string(options.group_qubits) +
+                  ") differs from the plan's resolved group_qubits (" +
+                  std::to_string(plan.config.group_qubits) + ")");
+  }
+  const PlanConfig cfg = plan.config;
   const std::uint32_t b = plan.layout.block_qubits;
   const std::size_t n = plan.layout.num_qubits;
 

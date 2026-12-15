@@ -15,7 +15,7 @@ using compqsim::Options;
 namespace {
 
 std::uint64_t fingerprint_of(const compqsim::Circuit& circuit, const Options& options) {
-  return compqsim::plan_fingerprint(circuit, compqsim::plan(circuit, options), options);
+  return compqsim::plan_fingerprint(circuit, compqsim::plan(circuit, options, 1), options);
 }
 
 }  // namespace

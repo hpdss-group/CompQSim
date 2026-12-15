@@ -3,6 +3,7 @@
 
 #include "compression/error_control.hpp"
 #include "compression/norm_gain.hpp"
+#include "compression/numeric_bound.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -24,10 +25,12 @@ StructureOffer make_window_offer(double fidelity_error_budget,
                                  std::size_t stages);
 AffineOffer make_affine_offer(const compression::ErrorController& controller,
                               const compression::TrialProposal& proposal,
-                              const StructureOffer& offer);
+                              const StructureOffer& offer,
+                              const compression::NumericBound& bound);
 
 struct CertifiedStageLimits {
   long double direction=0.L, slope=0.L, lo=1.L, hi=1.L;
+  compression::NumericBound bound;
 };
 
 struct StageAssessment {

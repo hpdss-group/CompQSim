@@ -3,14 +3,12 @@
 enum class RealBudgetRoute { kReal, kStock };
 
 bool deterministic_prekey_route_enabled() {
-  static const bool active=compression::triangle_comparison_requested() &&
-      enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
-  return active;
+  // The comparison-mode switch that selected this route was retired; the
+  // production route is the shared prekey path below.
+  return false;
 }
 
-bool shared_prekey_route_enabled() {
-  return deterministic_prekey_route_enabled() || enabled("COMPQSIM_PROOF_SHARED_QUANT");
-}
+bool shared_prekey_route_enabled() { return true; }
 
 struct RealBudgetRouteGrids {
   unsigned windows=0, wider=0;

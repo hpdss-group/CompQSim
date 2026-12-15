@@ -9,6 +9,7 @@
 
 #include "compression/error_control.hpp"
 #include "compression/fidelity_policy.hpp"
+#include "compression/numeric_bound.hpp"
 
 namespace compqsim::compression::unified_window {
 
@@ -21,18 +22,11 @@ inline void validate_mode() {
 }
 
 inline Mode mode() {
-  static const auto selected = [] {
-    const char* setting = std::getenv("COMPQSIM_UNIFIED_WINDOW_BUDGET");
-    if (setting && std::strcmp(setting, "legacy-credit") == 0) return Mode::legacy_credit;
-    return Mode::off;
-  }();
-  return selected;
+  // The guarded legacy-credit ledger is the only production accounting mode.
+  return Mode::legacy_credit;
 }
 
-inline bool affine_requested() {
-  const char* setting=std::getenv("COMPQSIM_UNIFIED_AFFINE");
-  return setting && std::strcmp(setting,"1")==0;
-}
+inline bool affine_requested() { return true; }
 
 struct Moments {
   long double n=0., q=0., error=0.;
@@ -47,13 +41,7 @@ struct Moments {
 };
 
 
-inline bool guarded_requested() {
-  static const bool enabled=[] {
-    const char* value=std::getenv("COMPQSIM_UNIFIED_GUARDED");
-    return value && std::strcmp(value,"1")==0;
-  }();
-  return enabled;
-}
+inline bool guarded_requested() { return true; }
 
 inline long double down(long double value) {
   return std::nextafter(value,-std::numeric_limits<long double>::infinity());
@@ -68,13 +56,11 @@ inline long double up(long double value) {
 // 2^-35 exceeds that bound and covers each measured nonnegative moment.
 static_assert(std::numeric_limits<double>::is_iec559 &&
               std::numeric_limits<long double>::digits>=53);
-inline constexpr long double moment_pad=0x1p-35L;
-inline constexpr long double coefficient_pad=0x1p-44L;
-inline long double moment_lower(long double value) {
-  return value==0.L ? 0.L : down(value/(1.L+moment_pad));
+inline long double moment_lower(long double value, long double pad) {
+  return value==0.L ? 0.L : down(value/(1.L+pad));
 }
-inline long double moment_upper(long double value) {
-  return value==0.L ? 0.L : up(value/(1.L-moment_pad));
+inline long double moment_upper(long double value, long double pad) {
+  return value==0.L ? 0.L : up(value/(1.L-pad));
 }
 
 inline long double guarded_add(long double a,long double b) {
@@ -88,42 +74,38 @@ inline bool guarded_valid(const Moments& m) {
       std::isfinite(m.error) && m.n>=0.L && m.q>=0.L && m.error>=0.L;
 }
 
-inline bool guarded_norm(const Moments& m,long double lo,long double hi) {
+inline bool guarded_norm(const Moments& m,long double lo,long double hi,
+                          const NumericBound& bound) {
   if (!guarded_valid(m) || !(lo>0.L && lo<=1.L && hi>=1.L && std::isfinite(hi))) return false;
   // E is a positive reduction with no underflow in the stated domain.
   if (m.error==0.L && m.n==m.q) return true;
   return m.n>0.L && m.q>0.L &&
-      moment_lower(m.q)>=up(lo*moment_upper(m.n)) &&
-      moment_upper(m.q)<=down(hi*moment_lower(m.n));
+      moment_lower(m.q,bound.energy_pad)>=up(lo*moment_upper(m.n,bound.energy_pad)) &&
+      moment_upper(m.q,bound.energy_pad)<=down(hi*moment_lower(m.n,bound.energy_pad));
 }
 
-inline long double guarded_credit(const Moments& m,long double direction,long double slope) {
+inline long double guarded_credit(const Moments& m,long double direction,long double slope,
+                                  const NumericBound& bound) {
   if (!guarded_valid(m) || !(direction>=0.L && slope>direction && std::isfinite(slope)))
     return -std::numeric_limits<long double>::infinity();
   if (m.error==0.L && m.n==m.q)
-    return m.n==0.L || direction==0.L ? 0.L : down(direction*moment_lower(m.n));
+    return m.n==0.L || direction==0.L ? 0.L : down(direction*moment_lower(m.n,bound.energy_pad));
   const auto target=up(slope-direction);
-  const auto provided=down(slope*moment_lower(m.q));
-  const auto required=up(up(target*moment_upper(m.n))+moment_upper(m.error));
+  const auto provided=down(slope*moment_lower(m.q,bound.energy_pad));
+  const auto required=up(up(target*moment_upper(m.n,bound.energy_pad))+
+                         moment_upper(m.error,bound.energy_pad));
   return down(provided-required);
 }
 
 inline bool guarded_accepts(const Moments& m,long double direction,long double slope,
-                            long double lo,long double hi,long double incoming) {
-  return std::isfinite(incoming) && incoming>=0.L && guarded_norm(m,lo,hi) &&
-      guarded_add(incoming,guarded_credit(m,direction,slope))>=0.L;
+                            long double lo,long double hi,long double incoming,
+                            const NumericBound& bound) {
+  return std::isfinite(incoming) && incoming>=0.L && guarded_norm(m,lo,hi,bound) &&
+      guarded_add(incoming,guarded_credit(m,direction,slope,bound))>=0.L;
 }
 
 
-inline bool stage_gain_requested() {
-  static const bool enabled=[] {
-    const auto* setting=std::getenv("COMPQSIM_PROOF_STAGE_GAIN");
-    if (setting && std::strcmp(setting,"1")==0) return true;
-    const auto* certified=std::getenv("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
-    return certified && std::strcmp(certified,"1")==0 && triangle_comparison_requested();
-  }();
-  return enabled;
-}
+inline bool stage_gain_requested() { return true; }
 
 inline constexpr long double stage_gain_ratio_pad=0x1p-21L;
 inline constexpr long double stage_gain_sine_pad=0x1p-22L;
@@ -148,13 +130,15 @@ inline long double guarded_stage_gain_cap(long double direction,long double slop
 }
 
 inline long double guarded_proposal_credit(const Moments& m,long double direction,
-                                           long double slope,long double stage_gain_cap) {
-  if (!stage_gain_requested()) return guarded_credit(m,direction,slope);
+                                           long double slope,long double stage_gain_cap,
+                                           const NumericBound& bound) {
+  if (!stage_gain_requested()) return guarded_credit(m,direction,slope,bound);
   if (!guarded_valid(m) || !(stage_gain_cap>=0.L))
     return -std::numeric_limits<long double>::infinity();
   if (m.error==0.L && !m.n) return 0.L;
-  const auto allowance=down(stage_gain_cap*moment_lower(m.n));
-  return (m.error==0.L && allowance<=0.L) ? 0.L : down(allowance-moment_upper(m.error));
+  const auto allowance=down(stage_gain_cap*moment_lower(m.n,bound.energy_pad));
+  return (m.error==0.L && allowance<=0.L) ? 0.L
+      : down(allowance-moment_upper(m.error,bound.energy_pad));
 }
 
 struct GuardedCreditUpdate {
@@ -164,10 +148,11 @@ struct GuardedCreditUpdate {
 
 inline bool guarded_proposal_accepts(const Moments& m,long double direction,long double slope,
                                      long double lo,long double hi,long double incoming,
-                                     long double stage_gain_cap,GuardedCreditUpdate* update=nullptr) {
+                                     long double stage_gain_cap,GuardedCreditUpdate* update,
+                                     const NumericBound& bound) {
   if (!std::isfinite(incoming) || incoming<0.L ||
-      (!stage_gain_requested() && !guarded_norm(m,lo,hi))) return false;
-  const auto earned=guarded_proposal_credit(m,direction,slope,stage_gain_cap);
+      (!stage_gain_requested() && !guarded_norm(m,lo,hi,bound))) return false;
+  const auto earned=guarded_proposal_credit(m,direction,slope,stage_gain_cap,bound);
   const auto balance=guarded_add(incoming,earned);
   if (!(balance>=0.L)) return false;
   if (update) *update={earned,balance};

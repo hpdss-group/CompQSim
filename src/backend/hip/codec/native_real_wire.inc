@@ -607,7 +607,6 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks, const B
     const auto size = p.host_sizes[i];
     auto& out = results[i];
     out = {};
-    out.meta.layout = compression::PayloadLayout::kAoS;
     out.meta.amplitude_count = kIn;
     if (size.kind == real::zero_block) {
       out.meta.codec = compression::kCodecZero;

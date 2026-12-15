@@ -61,6 +61,7 @@ void GroupOperation::submit_gates() {
   if (input_reconstruction_gain_ != 1.0f) {
     context_->scale_working_set({double(input_reconstruction_gain_), 0.0});
   }
+  context_->audit_begin_gate_group();
   gates_->submit(*it_, group_,
       [this](const PreparedGate* gates, std::size_t count, std::uint32_t qubits) {
         context_->apply_gates_ws(gates, count, qubits);
@@ -155,6 +156,7 @@ bool GroupOperation::advance(GroupOperation* successor) {
   }
   context_->select_group_workspace(workspace_bank_);
   context_->wait_overlap_gates();
+  context_->audit_end_gate_group();
   if (encode_cursor_ == 0) context_->observe_orbit_alias_group(group_,ids_.data(),ids_.size());
   if (advance_pipeline(successor)) {
     phase_ = Phase::kDone;

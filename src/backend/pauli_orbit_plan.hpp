@@ -70,8 +70,8 @@ inline bool transport(Mask& mask, const GateOp& gate) {
 }
 
 inline std::vector<Mask> stage_masks(const Circuit& circuit, const ExecutionPlan& plan) {
-  if (!circuit.num_qubits || circuit.num_qubits > 28 || circuit.num_qubits != plan.layout.num_qubits)
-    throw std::invalid_argument("Pauli orbit probe requires 1–28 qubits and matching plan geometry");
+  if (!circuit.num_qubits || circuit.num_qubits > 32 || circuit.num_qubits != plan.layout.num_qubits)
+    throw std::invalid_argument("Pauli orbit probe requires 1–32 qubits and matching plan geometry");
   Mask mask{0, (std::uint64_t{1} << circuit.num_qubits) - 1, 0, true};
   std::vector<Mask> result;
   result.reserve(plan.stages.size());

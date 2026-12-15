@@ -3,6 +3,8 @@
 
 #include <compqsim/options.hpp>
 
+#include "compression/numeric_bound.hpp"
+
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -45,9 +47,11 @@ struct StageQuality {
 // The cross term preserves correctness when local projection rounding leaves
 // a nonzero <input,residual>; no subtraction of nearly equal squared norms.
 double corrected_residual(const BlockQuality& block,
-                          std::complex<double> global_projection);
+                          std::complex<double> global_projection,
+                          const NumericBound& bound);
 StageQuality finish_quality(const QualityMoments& global_moments,
-                            double global_residual);
+                            double global_residual,
+                            const NumericBound& bound);
 
 struct TrialProposal {
   std::size_t stage = 0;  // zero based; only commit advances this index

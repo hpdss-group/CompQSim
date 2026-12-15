@@ -80,7 +80,7 @@ simulate() 与查询的失败边界（两构建一致）：
 ## 关键类型
 
 - `StageOp` = 一原始门一模板：orig_index + select_bits（≤2 Outer 位）+ effects[4]（Skip/Gate/Scale）；"≤2 select / 4 槽"是当前 17 门的内部表示限制，非永久契约。
-- `BlockMeta`（公共）和持久 `CodecParams`（`RawParams` / `ZeroParams` / `PlanarParams` / `InterleavedParams`）随块保存，包含 v2、FP32、布局及平面长度/误差界，解码仅凭块自身元数据；线格式经 codec u8 注册表显式序列化。当前编码号为 raw=0、native=3、zero=6；历史算法与实验包由归档旧程序读取。
+- `BlockMeta`（公共）和持久 `CodecParams`（`RawParams` / `ZeroParams` / `InterleavedParams` / `OrbitAliasParams`）随块保存，包含 v3、FP32 与误差界；计算布局不再写入载荷，Native 载荷恒为 AoS，b>16 时带 uint32 子包计数 + `{offset,error_bound}` 目录，解码仅凭块自身元数据。线格式经 codec u8 注册表显式序列化。当前编码号为 raw=0、native=3、zero=6；历史算法与实验包由归档旧程序读取。
 - `RunStats` 始终记录原生压缩调用、ABS 拒绝、编解码和验收耗时、逐轮容差及候选轨迹。有损作业的计数跨 rank 求和，耗时取最大值。
 - profiling 构建另记录执行计数、传输字节、内存峰值和扩展耗时，由 `performance_collected` 标记。嵌套计时不可直接相加。
 - **预算口径**：`device_memory_budget_mb` = 会话内该设备总占用上界（工作集+scratch+持久池+预约+查询设备资源;0=占用+max(0,空闲−安全余量),增量判定;空闲保留只有与租出同一选槽规则兼容的槽才可满足需求——设备层受限 best-fit,可复用容量 ∈ [需求, 2×需求] 的空闲槽、超出转物理分配;不兼容空闲在准入时先回收）;自动预算的空闲读数按 1s 窗口缓存,窗口内以池自身物理净增校正,外部登记变化即失效重采样。设备物理申请的 OOM(容量类)走恢复:刷新实际状态→回收该设备空闲→重新准入→最多重试一次,仍失败降级 Host;普通错误原样上抛。`host_memory_budget_mb` = 本 rank Host 层占用(持久+池保留+staging+查询缓存,超限先回收空闲);`window_host_budget_mb` = 单窗口瞬态(发送/接收/输出暂存)。执行与查询经同一账本。
@@ -89,7 +89,7 @@ simulate() 与查询的失败边界（两构建一致）：
 
 1. **字节精确**：当前 FP32 Raw 搬运、零误差编解码和拆分/拼接，包括 signed zero；有损 codec 的字节稳定性按实际用例单独检查。旧 FP64/v1 冻结摘要按对应格式复核。
 2. **FP32 门数值**：对独立 FP64 解释器/MQT 金值按预设 FP32 舍入容差检查振幅、范数与相位，覆盖门 kernel、不同 b/g 和真实分布式执行。
-3. **压缩误差**：四配置先真实解码验收逐分量 ABS，再按累加或 RSS 的既定 H 模型整阶段验收。最终 H 对独立 FP64 参考另测；RSS 不是任意电路的确定性保证，已有反例见配置说明，FP32 门舍入不包含在压缩证书中。
+3. **压缩误差**：四配置先真实解码验收逐分量 ABS，再按累加或 RSS 的既定 H 模型整阶段验收；`COMPQSIM_NORM_AUDIT=1` 额外记录每阶段 `gate_log_norm_ratio` 与 `codec_log_norm_ratio`，用于核验范数分解恒等式。最终 H 对独立 FP64 参考另测；RSS 不是任意电路的确定性保证，已有反例见配置说明，FP32 门舍入不包含在压缩证书中。
 
 独立数值来源 = CPU 独立 FP64 解释器 + MQT 金值；稠密 HIP 为差分对照。算法覆盖同时要求实际 native 调用和最终保留的 native 平面，不能以全 Raw 回退代替通过。具体设备/rank/场景和原生边界以 [配置说明](fidelity-profiles.md)为准；本轮单节点最多四 rank，不能外推为八 rank 或多节点已验收。
 

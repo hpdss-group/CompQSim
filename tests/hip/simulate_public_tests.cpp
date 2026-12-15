@@ -151,18 +151,18 @@ TEST_CASE("final storage summary includes Raw block headers without changing res
   options.group_qubits = 3;
   auto result = compqsim::simulate(CircuitBuilder(4).h(0).rx(.37, 3).build(), options);
   const auto before = result.storage_summary();
-  // Four FP32 blocks, each with its 21-byte v2 block envelope. No MPI batch
+  // Four FP32 blocks, each with its 20-byte v3 block envelope. No MPI batch
   // framing, allocator capacity or decoder buffers belong in this number.
   CHECK(before.raw_state_bytes == 16 * 8);
   CHECK(before.payload_bytes == 16 * 8);
-  CHECK(before.serialized_state_bytes == 16 * 8 + 4 * 21);
+  CHECK(before.serialized_state_bytes == 16 * 8 + 4 * 20);
   CHECK(before.block_count == 4);
   CHECK(before.raw_blocks == 4);
   CHECK(before.zero_blocks == 0);
-  CHECK(before.planar_blocks == 0);
-  CHECK(before.native_planes == 0);
-  CHECK(before.raw_planes == 0);
-  CHECK(before.zero_planes == 0);
+  CHECK(before.generic_blocks == 0);
+  CHECK(before.template_blocks == 0);
+  CHECK(before.real_blocks == 0);
+  CHECK(before.alias_blocks == 0);
   const auto values = result.amplitudes({0, 1, 8, 9});
   const auto after = result.storage_summary();
   CHECK(after.serialized_state_bytes == before.serialized_state_bytes);
@@ -176,13 +176,8 @@ TEST_CASE("final storage summary includes Raw block headers without changing res
 #if COMPQSIM_TESTS_WITH_NATIVE_CODEC
 TEST_CASE("native storage summary reflects certified compression and exact fallback",
           "[simulate][public][storage-summary]") {
-  // Only a 16-bit interleaved block can enter the certified single-rank path.
-  // Keep the expected route independent of the returned storage summary.
-  const auto enabled = [](const char* name) {
-    const auto* value = std::getenv(name);
-    return value && std::string_view(value) == "1";
-  };
-  const bool certified = enabled("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
+  // The production switches are compiled in: the interleaved 16-bit path is
+  // certified without loading any environment file.
   // A batch needs at least four slots. Exercise four active blocks and four zeros.
   constexpr std::size_t half = 1u << 18;
   CircuitBuilder builder(19);
@@ -204,26 +199,26 @@ TEST_CASE("native storage summary reflects certified compression and exact fallb
       const auto summary = result.storage_summary();
       CHECK(summary.raw_state_bytes == indices.size() * 8);
       CHECK(summary.block_count == 8);
-      CHECK(summary.planar_blocks == 0);
-      CHECK(summary.native_planes + summary.raw_planes + summary.zero_planes == 0);
-      const auto framed = summary.payload_bytes + 8 * 21 + summary.state_metadata_bytes;
-      if (certified && layout == compqsim::FidelityLayout::kInterleaved) {
+      CHECK(summary.raw_blocks + summary.zero_blocks + summary.generic_blocks +
+            summary.template_blocks + summary.real_blocks + summary.alias_blocks ==
+            summary.block_count);
+      const auto framed = summary.payload_bytes + summary.block_count * 20 +
+                          summary.state_metadata_bytes;
+      const auto exact_serialized = framed +
+          8 * (summary.generic_blocks + summary.real_blocks) + 21 * summary.alias_blocks;
+      CHECK(summary.serialized_state_bytes == exact_serialized);
+      if (layout == compqsim::FidelityLayout::kInterleaved) {
         CHECK(summary.raw_blocks == 0);
         CHECK(summary.zero_blocks == 4);
-        CHECK(summary.interleaved_blocks == 4);
+        CHECK(summary.generic_blocks + summary.template_blocks + summary.real_blocks +
+              summary.alias_blocks == 4);
         CHECK(summary.serialized_state_bytes < summary.raw_state_bytes);
-        if (enabled("COMPQSIM_INDEX_TEMPLATE")) {
-          // Constant templates have no parameter bytes. Exact symmetry can replace
-          // two of them with owner references (owner, parity, local XOR, phase).
-          const auto aliases = enabled("COMPQSIM_ORBIT_ALIAS") ? 2 : 0;
-          CHECK(summary.serialized_state_bytes == framed + aliases * (8 + 8 + 4 + 1));
-        }
       } else {
-        CHECK(summary.raw_blocks == 8);
-        CHECK(summary.zero_blocks + summary.interleaved_blocks == 0);
-        CHECK(summary.payload_bytes == summary.raw_state_bytes);
-        CHECK(summary.reconstruction_gain == 1.f);
-        CHECK(summary.serialized_state_bytes == framed);
+        // After geometry support the SoA compute layout packs the same AoS
+        // payload and also compresses instead of falling back to Raw.
+        CHECK(summary.generic_blocks + summary.template_blocks + summary.real_blocks +
+              summary.zero_blocks == 8);
+        CHECK(summary.serialized_state_bytes <= summary.raw_state_bytes);
       }
       CHECK(summary.state_metadata_bytes == (summary.reconstruction_gain == 1.0f ? 0 : sizeof(float)));
       // Independent analytic reference: lower half amplitude 1/512, upper half zero.
@@ -235,6 +230,72 @@ TEST_CASE("native storage summary reflects certified compression and exact fallb
       CHECK(result.amplitudes(indices) == values);
       CHECK(result.storage_summary().serialized_state_bytes == summary.serialized_state_bytes);
     }
+  }
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("norm audit decomposes the final norm into gate and codec ratios",
+          "[simulate][public][norm-audit]") {
+  CircuitBuilder builder(8);
+  for (unsigned q = 0; q < 8; ++q) builder.h(q).t(q);
+  for (unsigned q = 0; q + 1 < 8; q += 2) builder.cnot(q, q + 1);
+  builder.rz(0.37, 3).cnot(0, 7).rz(-0.21, 5);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "native";
+  options.block_qubits = 4;
+  options.group_qubits = 6;
+  struct AuditGuard {
+    ~AuditGuard() { ::unsetenv("COMPQSIM_NORM_AUDIT"); }
+  };
+  auto result = [&] {
+    AuditGuard guard;
+    ::setenv("COMPQSIM_NORM_AUDIT", "1", 1);
+    return compqsim::simulate(circuit, options);
+  }();
+  const auto& trials = result.stats().compression_trials;
+  REQUIRE_FALSE(trials.empty());
+  double total = 0.0;
+  for (const auto& trial : trials) {
+    CHECK(std::isfinite(trial.gate_log_norm_ratio));
+    CHECK(std::isfinite(trial.codec_log_norm_ratio));
+    CHECK(trial.codec_log_norm_ratio == trial.log_norm);
+    total += trial.gate_log_norm_ratio + trial.codec_log_norm_ratio;
+  }
+  const double norm = result.norm();
+  CHECK(std::abs(total - std::log(norm * norm)) <= 1e-6);
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("native b>16 multichunk GHZ matches the analytic state",
+          "[simulate][public][geometry][multichunk]") {
+  CircuitBuilder builder(18);
+  builder.h(0);
+  for (unsigned q = 0; q + 1 < 18; ++q) builder.cnot(q, q + 1);
+  const Circuit circuit = builder.build();
+  const double inv = std::sqrt(0.5);
+  for (const auto layout : {compqsim::FidelityLayout::kInterleaved,
+                            compqsim::FidelityLayout::kPlanar}) {
+    Options options;
+    options.codec = "native";
+    options.fidelity_layout = layout;
+    options.block_qubits = 17;
+    options.group_qubits = 18;
+    auto result = compqsim::simulate(circuit, options);
+    const double tolerance = options.fidelity_error_budget;
+    CHECK(std::abs(result.norm() - 1.0) <= tolerance);
+    CHECK(std::abs(result.amplitude(0) - C(inv, 0.0)) <= tolerance);
+    CHECK(std::abs(result.amplitude((std::uint64_t{1} << 18) - 1) - C(inv, 0.0)) <=
+          tolerance);
+    CHECK(std::abs(result.amplitude(1)) <= tolerance);
+    CHECK(std::abs(result.amplitude((std::uint64_t{1} << 17) + 3)) <= tolerance);
+    const auto storage = result.storage_summary();
+    CHECK(storage.block_count == 2);
+    CHECK(storage.raw_blocks == 0);
+    CHECK(storage.generic_blocks + storage.zero_blocks == 2);
+    CHECK(storage.alias_blocks == 0);  // Alias first implementation is b<=16.
   }
 }
 #endif

@@ -11,6 +11,26 @@
 #endif
 
 namespace compqsim::compression {
+inline constexpr std::uint32_t kNativeChunkAmplitudes = 1u << 16;
+inline constexpr std::size_t kNativeChunkDirectoryEntryBytes = 8;
+inline constexpr std::size_t kNativeChunkCountBytes = 4;
+
+// A block is one native stream up to 2^16 amplitudes. Larger blocks split into
+// 2^16-amplitude streams behind a uint32 count + descriptor directory.
+COMPQSIM_PACKET_HD inline std::uint32_t native_chunk_count(std::uint32_t amplitudes) {
+  return amplitudes <= kNativeChunkAmplitudes ? 1u
+      : amplitudes / kNativeChunkAmplitudes;
+}
+COMPQSIM_PACKET_HD inline bool native_has_chunk_directory(std::uint32_t amplitudes) {
+  return amplitudes > kNativeChunkAmplitudes;
+}
+COMPQSIM_PACKET_HD inline std::size_t native_directory_bytes(std::uint32_t amplitudes) {
+  return native_has_chunk_directory(amplitudes)
+      ? kNativeChunkCountBytes +
+            native_chunk_count(amplitudes) * kNativeChunkDirectoryEntryBytes
+      : 0u;
+}
+
 COMPQSIM_PACKET_HD inline std::uint64_t native_packet_le(const unsigned char* data, unsigned width) {
   std::uint64_t value = 0;
   for (unsigned i = 0; i < width; ++i) value |= std::uint64_t(data[i]) << (8 * i);

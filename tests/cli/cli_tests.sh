@@ -90,7 +90,7 @@ for flag in --mode --hipsz-layout --error-control --abs-error-bound --eb --epsil
   expect_status "retired $flag exits2" 2 "$cli" --qasm "$bell" --simulate "$flag" old
   expect_in "retired $flag diagnostic" "retired compression option" "$last_err"
 done
-for codec in raw zero pfpl pfpl_raw pfpl_xor pcodec hipsz unknown; do
+for codec in zero pfpl pfpl_raw pfpl_xor pcodec hipsz unknown; do
   expect_status "unsupported codec $codec" 2 "$cli" --qasm "$bell" --simulate --codec "$codec"
   expect_in "unsupported codec diagnostic" "unknown --codec" "$last_err"
 done
@@ -120,6 +120,8 @@ done
 if [[ "$mode" == "cpu-only" ]]; then
   expect_status "zero budget parsed" 2 "$cli" --qasm "$bell" --simulate --fidelity-budget 0
   expect_in "zero budget reaches runtime guard" "requires HIP and MPI support" "$last_err"
+  expect_status "raw codec parsed" 2 "$cli" --qasm "$bell" --simulate --codec raw
+  expect_in "raw codec reaches runtime guard" "requires HIP and MPI support" "$last_err"
 else
   expect_status "default profile simulation" 0 env -u COMPQSIM_TIMING "$cli" --qasm "$bell" --simulate
   expect_in "default profile reported" "profile=triangle-aos" "$last_out"
@@ -131,7 +133,11 @@ else
     fail=$((fail + 1))
   fi
   # Upstream semantics: presence enables timing, even when the value is "0".
-  expect_status "zero budget uses exact boundary" 0 env COMPQSIM_TIMING=0 "$cli" --qasm "$bell" --simulate --fidelity-budget 0
+  expect_status "zero budget native is a clean config error" 2 "$cli" --qasm "$bell" --simulate --fidelity-budget 0
+  expect_in "zero budget native diagnostic" "fidelity_error_budget" "$last_err"
+  expect_status "raw codec simulates without HIP native codec" 0 "$cli" --qasm "$bell" --simulate --codec raw
+  expect_fp32_norm "raw codec norm"
+  expect_status "zero-budget exact uses raw" 0 env COMPQSIM_TIMING=0 "$cli" --qasm "$bell" --simulate --codec raw --fidelity-budget 0
   expect_fp32_norm "zero budget norm"
   if [[ "$(grep -Ec '^timing_segments_ms: simulate=[0-9]+\.[0-9]+ norm=[0-9]+\.[0-9]+$' <<<"$last_out")" -eq 1 ]]; then
     pass=$((pass + 1))

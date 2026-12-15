@@ -19,6 +19,14 @@
 
 namespace compqsim {
 
+// Resolved planning configuration (Options zero values landed here). Stored on
+// the plan so execution validation, digest, memory estimates and logging all use
+// the same resolved width instead of re-deriving it.
+struct PlanConfig {
+  std::uint32_t block_qubits = 0;  // persistent block width b
+  std::uint32_t group_qubits = 0;  // working-set width cap b+|inner|
+};
+
 // select_bits 哨兵:该槽不引用任何 Outer 位。
 constexpr std::uint32_t kNoSelectBit = 0xFFFFFFFFu;
 
@@ -54,6 +62,7 @@ struct Stage {
 };
 
 struct ExecutionPlan {
+  PlanConfig config;
   StateLayout layout;
   std::vector<Stage> stages;
 };

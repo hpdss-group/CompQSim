@@ -212,8 +212,37 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits) {
   return cfg;
 }
 
-ExecutionPlan plan(const Circuit& circuit, const Options& options) {
-  const PlanConfig cfg = resolve_plan_config(options, circuit.num_qubits);
+namespace {
+
+// Highest working-set width any single gate needs, and the effective default
+// group width for this rank count.
+PlanConfig resolve_plan_for_ranks(const Circuit& circuit, const Options& options,
+                                  int ranks) {
+  PlanConfig cfg = resolve_plan_config(options, circuit.num_qubits);
+  if (options.group_qubits != 0 || ranks <= 1) return cfg;
+  const std::uint32_t b = cfg.block_qubits;
+  std::size_t gate_high = 0;
+  for (const GateOp& op : circuit.ops) {
+    if (op.type == GateType::I) continue;
+    gate_high = std::max(gate_high, high_bits(mixing_qubits(op), b).size());
+  }
+  const std::size_t gate_width = static_cast<std::size_t>(b) + gate_high;
+  std::size_t ceillog = 0;
+  while ((std::size_t{1} << ceillog) < static_cast<std::size_t>(ranks)) ++ceillog;
+  const std::size_t base = cfg.group_qubits;
+  const std::size_t parallel =
+      circuit.num_qubits >= ceillog ? circuit.num_qubits - ceillog : 0;
+  const std::size_t chosen =
+      gate_width > base ? base : std::min(base, std::max(parallel, gate_width));
+  cfg.group_qubits = static_cast<std::uint32_t>(std::max<std::size_t>(chosen, b));
+  return cfg;
+}
+
+}  // namespace
+
+ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks) {
+  if (ranks < 1) throw_invalid("plan ranks must be >= 1, got " + std::to_string(ranks));
+  const PlanConfig cfg = resolve_plan_for_ranks(circuit, options, ranks);
   const std::uint32_t b = cfg.block_qubits;
   const std::uint32_t g = cfg.group_qubits;
 
@@ -242,6 +271,7 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options) {
   }
 
   ExecutionPlan out;
+  out.config = cfg;
   out.layout = StateLayout(circuit.num_qubits, b);
 
   // 两遍构建:先扫描确定每个 Stage 的最终 Inner(容量判定的唯一依据),

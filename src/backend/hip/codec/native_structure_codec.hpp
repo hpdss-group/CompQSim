@@ -3,11 +3,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <hip/hip_runtime.h>
 
 #include "backend/hip/codec/native_codec_types.hpp"
+#include "compression/compression_env.hpp"
+#include "compression/numeric_bound.hpp"
 #include "core/layout.hpp"
 
 namespace compqsim::backend::hip {
@@ -17,9 +20,11 @@ class NativeStructureCodec {
   struct Offer {
     double direction, norm_lo, norm_hi;
     long double residual_cap=-1.L, credit=0.L;
+    compression::NumericBound bound;
   };
 
-  NativeStructureCodec(std::size_t capacity, hipStream_t stream);
+  NativeStructureCodec(std::size_t capacity, hipStream_t stream,
+                       std::vector<compression::TemplateHintRecipe> template_hints = {});
   ~NativeStructureCodec();
   NativeStructureCodec(const NativeStructureCodec&) = delete;
   NativeStructureCodec& operator=(const NativeStructureCodec&) = delete;

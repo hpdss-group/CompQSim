@@ -14,6 +14,7 @@
 #include "hip/support/device_test_buffer.hpp"
 #include "hip/support/hip_context.hpp"
 #include "hip/support/native_packet_fixture.hpp"
+#include "compression/native_packet.hpp"
 
 namespace {
 using namespace compqsim;
@@ -224,6 +225,97 @@ TEST_CASE("native reload rejects a bad second worker packet and reuses both work
   check_bits(output.read(stream), expected);
 }
 
+
+TEST_CASE("budget codec supports b<16 and SoA compute layouts", "[hip][codec][native][geometry]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 10;
+  for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+    CAPTURE(int(layout));
+    CodecBuffer source(n, layout), decoded(n, layout);
+    std::vector<C> values(n);
+    for (std::size_t i = 0; i < n; ++i)
+      values[i] = C(float(int(i % 11) - 5) / 64, float(int(i % 7) - 3) / 128);
+    source.upload(values, context.stream());
+    decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    PlanarCodec codec(n, context.stream(), layout, compression::kCodecNative, 2);
+    REQUIRE(codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr) == 1);
+    std::optional<compression::unified_window::Moments> settled;
+    const auto encoded = codec.encode_prepared(0, &settled);
+    REQUIRE(encoded.meta.codec == compression::kCodecNative);
+    REQUIRE(encoded.meta.amplitude_count == n);
+    REQUIRE(encoded.meta.payload_len < n * sizeof(C));
+    REQUIRE(encoded.device_payload != nullptr);
+    DeviceTestBuffer<std::byte> packet(encoded.meta.payload_len);
+    REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, packet.count,
+                           hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+    REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+    codec.decode(encoded.meta, packet.pointer, decoded.view());
+    const auto actual = decoded.read(context.stream());
+    double residual = 0.0, input_energy = 0.0, output_energy = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      residual += std::norm(std::complex<double>(actual[i]) - std::complex<double>(values[i]));
+      input_energy += std::norm(std::complex<double>(values[i]));
+      output_energy += std::norm(std::complex<double>(actual[i]));
+    }
+    CHECK(residual <= budget.direction * output_energy);
+    CHECK(output_energy >= budget.norm_lo * input_energy);
+    CHECK(output_energy <= budget.norm_hi * input_energy);
+    REQUIRE(settled);
+    CHECK(settled->valid);
+  }
+}
+
+TEST_CASE("multichunk budget codec packs b>16 directories for AoS and SoA",
+          "[hip][codec][native][geometry]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 17;
+  for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+    CAPTURE(int(layout));
+    CodecBuffer source(n, layout), decoded(n, layout);
+    std::vector<C> values(n);
+    for (std::size_t i = 0; i < n; ++i)
+      values[i] = C(float(int(i % 13) - 6) / 64, float(int(i % 9) - 4) / 128);
+    source.upload(values, context.stream());
+    decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    PlanarCodec codec(n, context.stream(), layout, compression::kCodecNative, 0);
+    REQUIRE(codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr) == 1);
+    std::optional<compression::unified_window::Moments> settled;
+    const auto encoded = codec.encode_prepared(0, &settled);
+    REQUIRE(encoded.meta.codec == compression::kCodecNative);
+    REQUIRE(encoded.meta.amplitude_count == n);
+    CHECK(encoded.meta.payload_len > compression::native_directory_bytes(n));
+    REQUIRE(encoded.meta.payload_len < n * sizeof(C));
+    REQUIRE(encoded.device_payload != nullptr);
+    DeviceTestBuffer<std::byte> packet(encoded.meta.payload_len);
+    REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, packet.count,
+                           hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+    REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+    codec.decode(encoded.meta, packet.pointer, decoded.view());
+    const auto actual = decoded.read(context.stream());
+    double residual = 0.0, output_energy = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      residual += std::norm(std::complex<double>(actual[i]) - std::complex<double>(values[i]));
+      output_energy += std::norm(std::complex<double>(actual[i]));
+    }
+    CHECK(residual <= budget.direction * output_energy);
+    REQUIRE(settled);
+    CHECK(settled->valid);
+  }
+}
 TEST_CASE("budget preview commits a native packet and independently reloads its certified moments",
           "[hip][codec][native]") {
   test::HipContext context;
@@ -251,7 +343,6 @@ TEST_CASE("budget preview commits a native packet and independently reloads its 
   const auto encoded = codec.encode_prepared(0, &settled);
   REQUIRE_FALSE(settled);
   REQUIRE(encoded.meta.codec == compression::kCodecNative);
-  CHECK(encoded.meta.layout == compression::PayloadLayout::kAoS);
   CHECK(encoded.stats.prepared_scan);
   CHECK(encoded.stats.prepared_quality);
   CHECK(encoded.stats.native_compress_calls == 1);
@@ -348,8 +439,6 @@ TEST_CASE("budget exact packets and historical native reload preserve guarded la
       grid = value(0x3604082du);
     }
     const auto fixture = test::make_native_packet_fixture(values.data(), values.size(), layout, stream, grid);
-    CHECK(fixture.meta.layout == (layout == WorkspaceLayout::kAoS
-        ? compression::PayloadLayout::kAoS : compression::PayloadLayout::kPlanar));
     DeviceTestBuffer<std::byte> packet(fixture.payload.size());
     packet.upload(fixture.payload, stream);
     codec.decode(fixture.meta, packet.pointer, decoded.view());

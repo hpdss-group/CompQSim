@@ -86,6 +86,7 @@ configure_file(
 set(COMPQSIM_CORE_SOURCES
   src/backend/backend_info.cpp
   src/compression/block_format.cpp
+  src/compression/compression_env.cpp
   src/core/layout.cpp
   src/core/options.cpp
   src/frontend/circuit_builder.cpp
@@ -100,6 +101,7 @@ set(COMPQSIM_CORE_SOURCES
   src/runtime/plan_digest.cpp
   src/runtime/runtime.cpp
   src/runtime/window_admission.cpp
+  src/runtime/source_retirement.cpp
   src/state/compressed_state.cpp)
 if(NOT COMPQSIM_BUILD_HIP)
   list(APPEND COMPQSIM_CORE_SOURCES src/backend/execution_context_stub.cpp)
@@ -371,6 +373,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/backend_info_tests.cpp
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
+    tests/unit/compression_env_tests.cpp
     tests/unit/device_binding_tests.cpp
     tests/unit/distribution_tests.cpp
     tests/unit/executor_prepare_tests.cpp
@@ -379,11 +382,13 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/memory_admission_contract_tests.cpp
     tests/unit/memory_pool_tests.cpp
     tests/unit/norm_gain_tests.cpp
+    tests/unit/numeric_bound_tests.cpp
     tests/unit/options_tests.cpp
     tests/unit/plan_digest_tests.cpp
     tests/unit/planner_tests.cpp
     tests/unit/qasm_tests.cpp
     tests/unit/simulate_tests.cpp
+    tests/unit/source_retirement_tests.cpp
     tests/unit/state_tests.cpp
     tests/unit/window_admission_tests.cpp
     tests/unit/window_scheduler_tests.cpp

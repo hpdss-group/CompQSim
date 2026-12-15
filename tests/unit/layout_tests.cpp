@@ -145,3 +145,22 @@ TEST_CASE("iterator validates inner sets and lookups", "[layout]") {
   CHECK(it.outer_bit_position(2) == 0);
   CHECK(it.outer_bit_position(4) == 1);
 }
+
+TEST_CASE("32-qubit layout keeps block and global indices exact", "[layout]") {
+  const StateLayout layout(32, 16);
+  CHECK(layout.num_blocks() == 65536);
+  CHECK(layout.block_amplitudes() == 65536);
+  for (const std::uint64_t index :
+       {std::uint64_t{0}, std::uint64_t{1} << 31,
+        (std::uint64_t{1} << 32) - 1}) {
+    const compqsim::BlockId block = compqsim::block_of(index, layout);
+    const std::uint32_t local = compqsim::local_of(index, layout);
+    CHECK(block < layout.num_blocks());
+    CHECK(local < layout.block_amplitudes());
+    CHECK(compqsim::global_index(block, local, layout) == index);
+  }
+  const StateLayout wide(30, 16);
+  CHECK(wide.num_blocks() == 16384);
+  CHECK(compqsim::global_index(wide.num_blocks() - 1, 65535, wide) ==
+        (std::uint64_t{1} << 30) - 1);
+}

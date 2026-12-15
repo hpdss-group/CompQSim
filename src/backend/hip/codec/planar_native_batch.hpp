@@ -50,11 +50,7 @@ struct NativeBatchSlot {
     decoded.allocate(capacity * requirements.input_stride);
   }
   static native_codec::EncodeOptions encode_options() {
-    const auto enabled = [](const char* flag) {
-      const auto* value = std::getenv(flag);
-      return value && value[0] == '1' && value[1] == '\0';
-    };
-    return {enabled("COMPQSIM_PFPL_RICE"), enabled("COMPQSIM_PFPL_PREDICT")};
+    return {true, true};
   }
   ~NativeBatchSlot() { static_cast<void>(hipStreamSynchronize(worker.handle)); }
   std::uint64_t device_bytes() const noexcept {

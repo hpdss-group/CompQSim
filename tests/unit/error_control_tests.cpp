@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "compression/error_control.hpp"
+#include "compression/numeric_bound.hpp"
 
 #include <cmath>
 #include <complex>
@@ -11,11 +12,12 @@ namespace {
 namespace ec = compqsim::compression;
 using Strategy = compqsim::FidelityStrategy;
 using C = std::complex<double>;
+inline ec::NumericBound test_bound() { return ec::numeric_bound(16, 64, 1); }
 
 ec::StageQuality rotation(double angle, double scale = 1) {
   const C input[] = {{1,0}, {0,0}};
   const C output[] = {{scale*std::cos(angle),0}, {scale*std::sin(angle),0}};
-  return ec::summarize_quality({ec::measure_block_quality(input, output, 2)});
+  return ec::summarize_quality({ec::measure_block_quality(input, output, 2)}, test_bound());
 }
 }
 
@@ -24,7 +26,7 @@ TEST_CASE("stage quality retains tiny residuals and uses one global complex proj
   const C input[] = {{1,0}, {0,0}}, output[] = {{1,0}, {0,1e-12}};
   const auto tiny = ec::summarize_quality({
       ec::measure_block_quality(input, output, 1),
-      ec::measure_block_quality(input+1, output+1, 1)});
+      ec::measure_block_quality(input+1, output+1, 1)}, test_bound());
   REQUIRE(tiny.valid);
   CHECK(tiny.moments.n == tiny.moments.o);
   CHECK(std::abs(tiny.residual-1e-24) < 1e-38);
@@ -32,7 +34,7 @@ TEST_CASE("stage quality retains tiny residuals and uses one global complex proj
   const C source[] = {{1,0}, {1,0}}, opposite[] = {{1,0}, {-1,0}};
   const auto q = ec::summarize_quality({
       ec::measure_block_quality(source, opposite, 1),
-      ec::measure_block_quality(source+1, opposite+1, 1)});
+      ec::measure_block_quality(source+1, opposite+1, 1)}, test_bound());
   CHECK(q.residual == 2);
   CHECK_FALSE(ec::ErrorController(.001, 1).accepts(q));
   ec::BlockQuality block;
@@ -40,9 +42,9 @@ TEST_CASE("stage quality retains tiny residuals and uses one global complex proj
   block.projection = C(1,0);
   block.residual = .125;
   block.residual_overlap = C(.25,.25);
-  CHECK(ec::corrected_residual(block, C(1.25,.25)) == 0);
+  CHECK(ec::corrected_residual(block, C(1.25,.25), test_bound()) == 0);
   block.residual = 0;
-  CHECK(std::isnan(ec::corrected_residual(block, C(1.25,.25))));
+  CHECK(std::isnan(ec::corrected_residual(block, C(1.25,.25), test_bound())));
 }
 
 TEST_CASE("triangle and RSS differ in accumulation and remaining angular shares",

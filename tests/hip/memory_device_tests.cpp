@@ -17,6 +17,7 @@
 #include "hip/support/runtime_options.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
+#include "runtime/errors.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
 #include "support/amplitude_checks.hpp"
@@ -341,7 +342,7 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   // GPU 上下文不过 fork,不在测试中演示进程级中止。
   const compqsim::Circuit circuit = mixed_circuit(8);
   compqsim::Options options = raw_options(3, 5);
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   auto context = compqsim::create_execution_context(options, p);
   compqsim::CompressedState state(p.layout, 0, 1);
   compqsim::initialize_state(state, options, *context);
@@ -366,7 +367,7 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   // 编码/持久化影响(临时编码缓冲按槽位串行复用,流序保证)。
   const compqsim::Circuit circuit = mixed_circuit(10);
   compqsim::Options options = raw_options(4, 6);
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   auto context = compqsim::create_execution_context(options, p);
   compqsim::CompressedState state(p.layout, 0, 1);
   compqsim::initialize_state(state, options, *context);
@@ -399,4 +400,32 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
     const std::byte* data = mem::block_payload_read(out0[i]);
     CHECK(std::equal(data, data + out0[i].meta.payload_len, snapshot[i].begin()));
   }
+}
+
+TEST_CASE("device budget admission is monotonic on the 20/30/40 MiB ladder",
+          "[memory][hip][budget]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.attach_device_allocator(0, mem::create_device_allocator(0));
+  const compqsim::Circuit circuit = mixed_circuit(20);
+  const std::size_t budgets[] = {20, 30, 40};
+  bool success[3] = {false, false, false};
+  for (std::size_t i = 0; i < 3; ++i) {
+    mgr.reclaim_idle(true);
+    compqsim::Options options;
+    options.codec = "native";
+    options.block_qubits = 16;
+    options.group_qubits = 18;
+    options.device_memory_budget_mb = budgets[i];
+    try {
+      auto result = compqsim::simulate(circuit, options);
+      success[i] = true;
+      CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
+    } catch (const compqsim::UniformConfigError&) {
+      success[i] = false;
+    } catch (const std::exception& error) {
+      FAIL("non-uniform memory rejection at " << budgets[i] << " MiB: " << error.what());
+    }
+  }
+  if (success[0]) CHECK(success[1]);
+  if (success[1]) CHECK(success[2]);
 }

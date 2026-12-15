@@ -9,15 +9,7 @@ namespace compqsim::backend::hip {
 
 enum class RateMassMode { kEnergy, kActive, kSlots };
 
-inline RateMassMode rate_mass_mode() {
-  static const auto mode = [] {
-    const auto* value = std::getenv("COMPQSIM_PFPL_ABS_RATE_MASS");
-    if (value && std::strcmp(value, "active") == 0) return RateMassMode::kActive;
-    if (value && std::strcmp(value, "slots") == 0) return RateMassMode::kSlots;
-    return RateMassMode::kEnergy;
-  }();
-  return mode;
-}
+inline RateMassMode rate_mass_mode() { return RateMassMode::kSlots; }
 
 inline bool normalize_bound(double requested, float& bound) {
   if (!(requested > 0.0) || !std::isfinite(requested) ||

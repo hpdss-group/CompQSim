@@ -104,16 +104,17 @@ __global__ void exact_moments(ConstComplexView input, std::size_t n, Reduction* 
   moments_partial<InputLayout, true>(input, nullptr, n, partial);
 }
 
-template <WorkspaceLayout InputLayout>
-__device__ void residuals_partial(ConstComplexView input, const float2* reconstructed, std::size_t n,
-                                  Reduction* partial, const QualityReduction* quality) {
+template<WorkspaceLayout InputLayout>
+__device__ void residuals_partial_value(ConstComplexView input, const float2* reconstructed,
+                                        std::size_t n, const QualityReduction& quality,
+                                        Reduction* partial) {
   Reduction local{};
-  if (quality->sums.flags[0]) {
+  if (quality.sums.flags[0]) {
     if (threadIdx.x == 0) partial[blockIdx.x] = local;
     return;
   }
-  const double cr = quality->projection[0];
-  const double ci = quality->projection[1];
+  const double cr = quality.projection[0];
+  const double ci = quality.projection[1];
   // The moments pass already checked both immutable inputs for nonfinite pairs.
   visit_quality_pairs<InputLayout, false>(input, reconstructed, n, [&](float2 u, float2 v) {
     const double ar = double(u.x), ai = double(u.y);
@@ -124,6 +125,13 @@ __device__ void residuals_partial(ConstComplexView input, const float2* reconstr
     local.value[2] += ar * ri - ai * rr;
   });
   finish_quality_partial<3, false>(local, partial);
+  return;
+}
+
+template<WorkspaceLayout InputLayout>
+__device__ void residuals_partial(ConstComplexView input, const float2* reconstructed, std::size_t n,
+                                  Reduction* partial, const QualityReduction* quality) {
+  residuals_partial_value<InputLayout>(input, reconstructed, n, *quality, partial);
   return;
 }
 

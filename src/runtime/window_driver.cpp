@@ -1,7 +1,9 @@
 #include "runtime/window_driver.hpp"
 #include "compression/unified_window_budget.hpp"
 #include "state/orbit_alias_owner.hpp"
+#include "state/orbit_alias_table.hpp"
 #include "runtime/native_orbit_schedule.hpp"
+#include "runtime/source_retirement.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,7 +30,10 @@
 #include "communication/wire_format.hpp"
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
+#include "compression/error_control.hpp"
 #include "compression/fidelity_policy.hpp"
+#include "compression/native_matrix.hpp"
+#include "compression/compression_env.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/plan_validation.hpp"
@@ -49,101 +54,105 @@ extern "C" void compqsim_final_proof_begin(std::size_t stage, unsigned attempt);
 namespace compqsim {
 namespace {
 
-bool supports_certified_compression(const Options& options, int ranks, unsigned block_qubits,
-                                    std::uint64_t blocks) {
-  return ranks == 1 && block_qubits == 16 && blocks <= 4096 &&
-      options.codec == compression::kCodecNative &&
-      options.fidelity_layout == FidelityLayout::kInterleaved &&
-      options.fidelity_error_budget > 0.0;
+bool supports_certified_compression(const Options& options) {
+  return options.codec == compression::kCodecNative;
 }
-
-bool certified_commit_requested() {
-  const auto* value = std::getenv("COMPQSIM_UNIFIED_CERTIFIED_COMMIT");
-  return value && std::strcmp(value, "1") == 0;
-}
-
-bool certified_retirement_requested() {
-  const auto* value = std::getenv("COMPQSIM_UNIFIED_CERTIFIED_RETIRE");
-  return value && std::strcmp(value, "1") == 0;
-}
-
-// Each original packet has its direct use plus one use for every alias that
-// reloads it. An already prefetched group retains its counts until its window
-// finishes, including the device read fence in GroupOperation.
-class SourceRetirement {
- public:
-  explicit SourceRetirement(CompressedState& state)
-      : state_(state), remaining_(state.layout().num_blocks(), 1),
-        initial_blocks_(state.held_count()) {
-    if (initial_blocks_ != remaining_.size())
-      throw std::logic_error("source retirement requires a complete single-rank input");
-    state_.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
-      if (block.meta.codec == compression::kCodecOrbitAlias) {
-        const auto& owner = orbit_alias_owner(block, state_);
-        auto& reads = remaining_.at(owner.id);
-        if (owner.id == id || reads == std::numeric_limits<std::uint32_t>::max())
-          throw std::logic_error("invalid orbit dependency in source retirement");
-        ++reads;
-        ++expected_alias_reads_;
-      }
-    });
-  }
-
-  void consume(BlockId id) {
-    const auto& block = state_.read_held(id);
-    const auto payload_len = block.meta.payload_len;
-    if (block.meta.codec == compression::kCodecOrbitAlias) {
-      const auto owner = std::get<compression::OrbitAliasParams>(block.meta.params).owner;
-      release_read(owner, std::nullopt);
-      ++alias_reads_;
-    } else if (remaining_.at(id) > 1) {
-      ++alias_owners_deferred_;
-    }
-    release_read(id, payload_len);
-  }
-
-  void finish_window(bool prefetched) {
-    if (prefetched) ++prefetched_windows_;
-    if (++windows_ == 1) first_window_blocks_ = retired_blocks_;
-  }
-
-  void finish_stage(std::size_t stage) {
-    if (state_.held_count() != 0 || retired_blocks_ != initial_blocks_ ||
-        alias_reads_ != expected_alias_reads_)
-      throw std::logic_error("source retirement left unconsumed packets");
-    std::fprintf(stderr, "UNIFIED_SOURCE_RETIRED stage=%zu windows=%llu blocks=%llu "
-                         "payload_bytes=%llu first_window_blocks=%llu old_blocks=0 "
-                         "alias_reads=%llu alias_owners_deferred=%llu prefetched_windows=%llu\n",
-                 stage, static_cast<unsigned long long>(windows_),
-                 static_cast<unsigned long long>(retired_blocks_),
-                 static_cast<unsigned long long>(retired_payload_),
-                 static_cast<unsigned long long>(first_window_blocks_),
-                 static_cast<unsigned long long>(alias_reads_),
-                 static_cast<unsigned long long>(alias_owners_deferred_),
-                 static_cast<unsigned long long>(prefetched_windows_));
-  }
-
- private:
-  void release_read(BlockId id, std::optional<std::uint32_t> payload_len) {
-    auto& reads = remaining_.at(id);
-    if (reads == 0) throw std::logic_error("source packet read retired twice");
-    if (--reads == 0) {
-      retired_payload_ += payload_len ? *payload_len : state_.read_held(id).meta.payload_len;
-      state_.retract(id);
-      ++retired_blocks_;
-    }
-  }
-
-  CompressedState& state_;
-  std::vector<std::uint32_t> remaining_;
-  std::uint64_t initial_blocks_, retired_blocks_ = 0, retired_payload_ = 0;
-  std::uint64_t windows_ = 0, first_window_blocks_ = 0;
-  std::uint64_t expected_alias_reads_ = 0, alias_reads_ = 0, alias_owners_deferred_ = 0;
-  std::uint64_t prefetched_windows_ = 0;
-};
 
 [[noreturn]] void throw_protocol(const std::string& what) {
   throw std::runtime_error("compqsim: protocol: " + what);
+}
+
+// Targeted owner fetch: each (owner, requester) pair transfers one copy
+// directly from holder to requester through BlockExchange. Every rank derives
+// the same request list from the window schedule / alias table, so the
+// collective begin() is always matched. Local owners are read in place by the
+// caller and never enter this transfer.
+std::vector<compression::CompressedBlock> fetch_owner_blocks(
+    CompressedState& source_state, const StageDistribution& distribution, int me,
+    communication::BlockExchange& exchange,
+    const std::vector<std::pair<BlockId, int>>& requests) {
+  std::map<int, communication::OutboundBlocks> by_dst;
+  std::set<std::pair<BlockId, int>> seen;
+  std::uint64_t expected = 0;
+  for (const auto& [owner, requester] : requests) {
+    if (!seen.insert({owner, requester}).second) continue;
+    const int holder = distribution.holder(owner);
+    if (holder == me && requester != me) {
+      if (!source_state.is_held(owner))
+        throw_protocol("alias owner packet is not held by its holder: " +
+                       std::to_string(owner));
+      if (source_state.read_held(owner).payload.tier == MemoryTier::kDevice)
+        source_state.host_materialize(owner);
+      by_dst[requester].blocks.push_back(&source_state.read_held(owner));
+    } else if (requester == me && holder != me) {
+      ++expected;
+    }
+  }
+  std::vector<communication::OutboundBlocks> outbound;
+  for (auto& [dst, out] : by_dst) {
+    out.dst = dst;
+    outbound.push_back(std::move(out));
+  }
+  auto operation = exchange.begin(std::move(outbound));
+  auto arrived = operation.complete();
+  if (arrived.size() != expected)
+    throw_protocol("alias owner fetch: arrived " + std::to_string(arrived.size()) +
+                   " blocks, expected " + std::to_string(expected));
+  return arrived;
+}
+
+// Measure the reconstructed alias block D against the current alias working
+// set A, using the same moment convention as the native encoder.
+compression::BlockQuality alias_block_quality(const StateAmplitude* input,
+                                              const StateAmplitude* output,
+                                              std::size_t count) {
+  compression::BlockQuality quality;
+  // Long-double accumulation: strong cancellation in the signed sums and
+  // near-zero residuals must not be decided by binary64 rounding here.
+  long double n = 0.0L, o = 0.0L, d_re = 0.0L, d_im = 0.0L, e = 0.0L;
+  std::uint64_t nonfinite = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    const long double ar = input[i].real(), ai = input[i].imag();
+    const long double br = output[i].real(), bi = output[i].imag();
+    if (!std::isfinite(ar) || !std::isfinite(ai) || !std::isfinite(br) || !std::isfinite(bi)) {
+      ++nonfinite;
+      continue;
+    }
+    n += ar * ar + ai * ai;
+    o += br * br + bi * bi;
+    d_re += ar * br + ai * bi;
+    d_im += ar * bi - ai * br;
+    const long double re = br - ar, im = bi - ai;
+    e += re * re + im * im;
+  }
+  quality.moments = {double(n), double(o), double(d_re), double(d_im), double(e), nonfinite};
+  if (nonfinite) return quality;
+  const std::complex<long double> projection = n > 0.0L
+      ? std::complex<long double>(d_re, d_im) / n : std::complex<long double>{};
+  quality.projection = {double(projection.real()), double(projection.imag())};
+  long double residual = 0.0L, overlap_re = 0.0L, overlap_im = 0.0L;
+  for (std::size_t i = 0; i < count; ++i) {
+    const long double ar = input[i].real(), ai = input[i].imag();
+    const long double br = output[i].real(), bi = output[i].imag();
+    const long double rr = br - (projection.real() * ar - projection.imag() * ai);
+    const long double ri = bi - (projection.real() * ai + projection.imag() * ar);
+    residual += rr * rr + ri * ri;
+    overlap_re += ar * rr + ai * ri;
+    overlap_im += ar * ri - ai * rr;
+  }
+  quality.residual = double(residual);
+  quality.residual_overlap = {double(overlap_re), double(overlap_im)};
+  if (!std::isfinite(residual) || !std::isfinite(overlap_re) ||
+      !std::isfinite(overlap_im))
+    ++quality.moments.nonfinite;
+  return quality;
+}
+
+// Stage-start global alias table: every Native R>1 stage gathers all
+// (alias, owner, transform) records. The collective also runs for an empty
+// table so all ranks follow the same protocol.
+std::vector<orbit_alias_table::Record> build_alias_table(CompressedState& state) {
+  return orbit_alias_table::gather_records(orbit_alias_table::records_of(state));
 }
 
 // 契约构建:窗口级期望集合核对 —— 与两构建一致的块数单计数互补,把
@@ -226,7 +235,7 @@ std::vector<std::uint64_t> transient_footprints(const BlockGroupIterator& it,
                                                 std::uint64_t bpg,
                                                 std::uint64_t capacity_bound, int me) {
   const std::uint64_t envelope = communication::kMessageHeaderSize +
-                                 communication::kEnvelopePrefixSize + compression::kPlanarParamsBytes;
+                                 communication::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
   std::vector<std::uint64_t> footprints;
   footprints.reserve(static_cast<std::size_t>(window.group_count()));
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
@@ -262,7 +271,7 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     bool transactional, std::uint64_t pending_payload, std::uint64_t pending_meta) {
   const auto rounded_capacity = memory::MemoryManager::round_capacity(capacity_bound);
   const std::uint64_t envelope = communication::kMessageHeaderSize +
-      communication::kEnvelopePrefixSize + compression::kPlanarParamsBytes;
+      communication::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes;
   std::vector<PersistentPrefixCost> prefixes;
   prefixes.reserve(static_cast<std::size_t>(window.group_count()));
   std::int64_t running = 0;
@@ -412,9 +421,10 @@ std::vector<compression::CompressedBlock> compute_window_group(
     ExecutionContext& context, const WindowInputs& inputs,
     const CompressedState& state, std::uint64_t bpg, std::uint64_t capacity_bound,
     int me, RunStats& stats,
-    bool allow_zero_skip, GroupOperation* prepared,
+    bool allow_zero_skip, GroupOperation* prepared, bool* group_computed,
     PrepareNext&& prepare_next, PollNext&& poll_next) {
   std::vector<compression::CompressedBlock> outputs;
+  if (group_computed) *group_computed = false;
   if (group) {
     const auto g = *group;
     auto group_inputs = prepared ? std::vector<const compression::CompressedBlock*>{}
@@ -441,6 +451,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
       poll_next();
       trace_group("ZSKIP", stage_index, g, me);
     } else {
+      if (group_computed) *group_computed = true;
       std::optional<GroupOperation> local;
       if (!prepared) {
         local.emplace(prep, it, g, options, context, capacity_bound, std::move(group_inputs), true,
@@ -601,7 +612,8 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
   return AdmitResult{candidate.prefix(decided_w), decided_pf};
 }
 
-compression::StageQuality reduce_quality(const std::vector<compression::BlockQuality>& blocks, std::uint64_t expected_blocks) {
+compression::StageQuality reduce_quality(const std::vector<compression::BlockQuality>& blocks, std::uint64_t expected_blocks,
+                                         const compression::NumericBound& bound) {
   // Five quality moments, followed by nonfinite and total block counts.
   std::array<double, 7> sums{};
   sums[6] = double(blocks.size());
@@ -618,14 +630,28 @@ compression::StageQuality reduce_quality(const std::vector<compression::BlockQua
   const std::complex<double> projection = sums[0] > 0
       ? std::complex<double>(sums[2], sums[3]) / sums[0] : std::complex<double>{};
   double residual = 0.0;
-  for (const auto& b : blocks) residual += compression::corrected_residual(b, projection);
+  for (const auto& b : blocks) residual += compression::corrected_residual(b, projection, bound);
   residual = communication::allreduce_sum_f64(residual);
   compression::QualityMoments moments;
   moments.n = sums[0]; moments.o = sums[1];
   moments.d_re = sums[2]; moments.d_im = sums[3]; moments.e = sums[4];
   moments.nonfinite = sums[5] != 0;
-  return compression::finish_quality(moments, residual);
+  return compression::finish_quality(moments, residual, bound);
 }
+
+// Batch C: the natural group order is unchanged. A block is replaced by an
+// owner reference only after the owner's encoded packet has been published
+// and its reconstructed alias amplitudes have been measured against the
+// current working set. The whole group is then re-certified once from its
+// saved incoming balance; an owner packet that is itself an alias is rejected.
+struct CrossCardAliasPlan {
+  bool active = false;
+  pauli_orbit::Mask mask;
+  std::uint64_t group_xor = 0;
+  std::uint64_t block_xor = 0;
+  std::uint64_t local_xor = 0;
+  const StageDistribution* distribution = nullptr;
+};
 
 // Runs one stage's windows through admission, exchange, optional prefetch,
 // ordered publication and source retirement.
@@ -637,7 +663,9 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
                          const WindowScheduler& scheduler, std::size_t si,
                          bool proposal_exact,
                          const pauli_orbit::GroupSchedule* group_order,
-                         bool retire_source) {
+                         bool retire_source,
+                         const CrossCardAliasPlan* cross_card,
+                         const std::vector<std::pair<BlockId, BlockId>>* alias_table) {
   // Derive the attempt facts from the objects already passed: the stage loop
   // must not be able to pair a stale copy with a different iterator/state.
   const int me = state.shard_rank();
@@ -658,7 +686,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
     // WindowSchedule receives native group IDs. The single-rank visit
     // ordinal advances independently of the mapped physical group number.
     std::optional<SourceRetirement> source_retirement;
-    if (retire_source) source_retirement.emplace(state);
+    if (retire_source) source_retirement.emplace(state, current, me, alias_table);
     const auto group_at = [group_order](std::uint64_t visit) {
       return group_order ? group_order->group_at(visit) : visit;
     };
@@ -750,6 +778,19 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
 
       const auto local_group = local_window_group(window, me, R);
       const auto next_cursor = cursor + window.group_count();
+      std::vector<compression::CompressedBlock> window_owners;
+      if (cross_card && cross_card->active && R > 1 && window.first_group() > 0) {
+        std::vector<std::pair<BlockId, int>> requests;
+        for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
+          if ((g ^ cross_card->group_xor) >= window.first_group()) continue;
+          const int requester = window.executor(g);
+          for (std::uint64_t slot = 0; slot < bpg; ++slot)
+            requests.emplace_back(it.block_id(g, slot) ^ cross_card->block_xor, requester);
+        }
+        if (!requests.empty())
+          window_owners = fetch_owner_blocks(destination, *cross_card->distribution, me,
+                                             exchange, requests);
+      }
       auto prepare_window = [&] {
         if (next_cursor >= group_count) return;
         const auto next_group = group_at(next_cursor);
@@ -771,7 +812,23 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
             admit_window(it, next_group, scheduler, current, state, options, bpg,
                          capacity_bound, window_budget, me, coexistence, si, controlled,
                          pending_payload, pending_meta);
-        if (next_res.window.group_count() != 0 && next_res.prefetch_ok) {
+        // A window whose alias candidate needs a current-stage owner must not
+        // overlap its input prefetch with that owner's publication. Owner
+        // packets are exchanged at window entry after the owner window has
+        // completed.
+        bool next_needs_owner = false;
+        if (cross_card && cross_card->active && R > 1 &&
+            next_res.window.first_group() > 0) {
+          for (std::uint64_t g = next_res.window.first_group();
+               g < next_res.window.end_group(); ++g) {
+            if ((g ^ cross_card->group_xor) < next_res.window.first_group()) {
+              next_needs_owner = true;
+              break;
+            }
+          }
+        }
+        if (next_res.window.group_count() != 0 && next_res.prefetch_ok &&
+            !next_needs_owner) {
           // 分支一(可容纳):提交下一窗口输入交换(与当前计算共存)。
           prefetch.window = next_res.window;
           prefetch.flow =
@@ -812,12 +869,119 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       // Every rank participates in admission before computation, including
       // ranks without a local group in a shortened window.
       prepare_window();
+      bool group_computed = false;
       std::vector<compression::CompressedBlock> outputs = compute_window_group(
           si, prep, it, local_group, options, context, inputs, state, bpg, capacity_bound,
           me, stats,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
-          prepare_next, poll_next);
-      if (group_order) context.finalize_orbit_alias_group(window.first_group(),outputs);
+          &group_computed, prepare_next, poll_next);
+      if (cross_card && cross_card->active && cross_card->distribution && local_group &&
+          group_computed) {
+        // Unified alias certification for every rank count and owner locality:
+        // decode the owner packet, rotate it in one-block buffers, measure the
+        // candidate against the true amplitudes in long double, then let the
+        // context re-certify the whole group before replacing any packet.
+        // Candidates run in ascending slot order, so a slot-0 candidate is
+        // measured before slot 0 is reused as the owner scratch slot.
+        const auto group = *local_group;
+        std::vector<CrossCardAliasProposal> proposals;
+        const auto owner_group = group ^ cross_card->group_xor;
+        if (owner_group < window.first_group()) {
+          if (outputs.size() != bpg)
+            throw_protocol("cross-card alias group output count mismatch");
+          const std::uint64_t amps = it.layout().block_amplitudes();
+          struct Candidate {
+            std::size_t slot;
+            BlockId owner_id;
+            const compression::CompressedBlock* owner;
+          };
+          std::vector<Candidate> candidates;
+          for (std::uint64_t slot = 0; slot < bpg; ++slot) {
+            const auto& block = outputs[slot];
+            if (block.meta.codec == compression::kCodecOrbitAlias) continue;
+            const auto previous = communication::envelope_header_size(block.meta) +
+                                  block.meta.payload_len;
+            constexpr auto alias_size = communication::kEnvelopePrefixSize +
+                                        compression::kOrbitAliasParamsBytes;
+            if (previous <= alias_size) continue;
+            const BlockId owner_id = it.block_id(group, slot) ^ cross_card->block_xor;
+            const compression::CompressedBlock* owner = nullptr;
+            if (cross_card->distribution->holder(owner_id) == me) {
+              if (!destination.is_held(owner_id))
+                throw_protocol("alias owner packet is not yet published: " +
+                               std::to_string(owner_id));
+              owner = &destination.read_held(owner_id);
+            } else {
+              const auto found = std::find_if(
+                  window_owners.begin(), window_owners.end(),
+                  [&](const compression::CompressedBlock& packet) {
+                    return packet.id == owner_id;
+                  });
+              if (found == window_owners.end())
+                throw_protocol("cross-card alias owner packet missing for block " +
+                               std::to_string(owner_id));
+              owner = &*found;
+            }
+            if (owner->meta.codec == compression::kCodecOrbitAlias) continue;
+            if (owner->meta.amplitude_count != amps) continue;
+            candidates.push_back({static_cast<std::size_t>(slot), owner_id, owner});
+          }
+          if (!candidates.empty()) {
+            std::vector<StateAmplitude> input(amps), owner_amps(amps), reconstructed(amps);
+            context.synchronize();
+            auto& manager = memory::MemoryManager::instance();
+            for (const auto& candidate : candidates) {
+              context.read_workspace_range(
+                  candidate.slot * amps, reinterpret_cast<std::byte*>(input.data()),
+                  amps * sizeof(StateAmplitude));
+              const auto& owner = *candidate.owner;
+              if (owner.payload.tier == MemoryTier::kDevice && owner.meta.payload_len) {
+                context.upload_block_device(0, owner.meta, manager.device_read(owner.payload),
+                                            owner.meta.payload_len);
+              } else {
+                context.upload_block(0, owner.meta,
+                                     reinterpret_cast<const std::byte*>(
+                                         memory::block_payload_read(owner)),
+                                     owner.meta.payload_len);
+              }
+              context.decode_block(0, owner.meta);
+              context.read_workspace_range(
+                  0, reinterpret_cast<std::byte*>(owner_amps.data()),
+                  amps * sizeof(StateAmplitude));
+              for (std::uint64_t j = 0; j < amps; ++j) {
+                const std::uint64_t source = j ^ cross_card->local_xor;
+                reconstructed[j] = orbit_alias_table::rotate_alias_value(
+                    owner_amps[source],
+                    (candidate.owner_id << state.layout().block_qubits) | source,
+                    cross_card->mask.parity, cross_card->mask.phase);
+              }
+              auto quality = alias_block_quality(input.data(), reconstructed.data(), amps);
+              if (quality.moments.nonfinite != 0) continue;
+              proposals.push_back({candidate.slot, quality, candidate.owner_id});
+            }
+          }
+        }
+        const auto accepted = context.finalize_cross_card_alias_group(
+            group, outputs, proposals, cross_card->mask.parity,
+            cross_card->local_xor, cross_card->mask.phase);
+        if (accepted > 0) {
+          stats.aliases_committed += accepted;
+          for (const auto& proposal : proposals)
+            if (cross_card->distribution->holder(proposal.owner) != me)
+              ++stats.aliases_cross_rank_committed;
+        }
+      }
+      if (group_order && local_group) {
+        const auto count_aliases = [&outputs] {
+          std::size_t n = 0;
+          for (const auto& block : outputs)
+            if (block.meta.codec == compression::kCodecOrbitAlias) ++n;
+          return n;
+        };
+        const auto before = count_aliases();
+        context.finalize_orbit_alias_group(*local_group, outputs);
+        stats.aliases_committed += count_aliases() - before;
+      }
       publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound,
                       controlled ? &packet_totals : nullptr);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
@@ -849,6 +1013,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       const std::vector<pauli_orbit::Mask>* orbit_masks,
                                       std::complex<double>* common_phase) {
   validate_plan_for_execute(plan, state.layout(), options);
+  {
+    const auto matrix = compression::validate_native_matrix(
+        options, plan.layout.num_qubits, plan.config, plan.layout.num_blocks());
+    if (!matrix.ok) throw UniformConfigError(matrix.error);
+  }
 
   [[maybe_unused]] const auto t0 = profile_now();
   const std::uint32_t b = plan.layout.block_qubits;
@@ -870,19 +1039,16 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   StageDistribution current = StageDistribution::initial(plan.layout, R);
 
   const bool controlled = options.codec != compression::kCodecRaw;
-  const bool certified_commit = certified_commit_requested() &&
-      supports_certified_compression(options, R, b, plan.layout.num_blocks());
+  const bool certified_commit = supports_certified_compression(options);
   if (certified_commit &&
-      (!context.native_structure_enabled() || !compression::unified_window::guarded_requested() ||
+      (!compression::unified_window::guarded_requested() ||
        !compression::unified_window::affine_requested() ||
        compression::unified_window::mode() != compression::unified_window::Mode::legacy_credit))
     throw std::invalid_argument("native compression requires the guarded window budget configuration");
-  const bool retire_source = certified_commit && certified_retirement_requested();
+  const bool retire_source = certified_commit;
   const bool stage_gain_enabled = certified_commit && compression::unified_window::stage_gain_requested();
-  const auto strategy = compression::triangle_comparison_requested() ?
-      FidelityStrategy::kTriangle : options.fidelity_strategy;
-  const auto* dither = std::getenv("COMPQSIM_DITHER_GRID");
-  if (me == 0 && certified_commit && dither && std::strcmp(dither,"1") == 0)
+  const auto strategy = options.fidelity_strategy;
+  if (me == 0 && certified_commit)
     std::fprintf(stderr,"COMPQSIM_DITHER_GRID mode=shifted recovery=1\n");
   if (me == 0)
     std::fprintf(stderr,"COMPQSIM_ACCOUNTING accumulation=%s\n",
@@ -897,8 +1063,23 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     BlockGroupIterator it(plan.layout, stage.inner);
     const auto orbit_mask = orbit_masks ? orbit_masks->at(si) : pauli_orbit::Mask{};
     std::optional<pauli_orbit::GroupSchedule> group_order;
-    if (R == 1 && controlled && orbit_mask.known && orbit_mask.flip) {
-      group_order.emplace(it, orbit_mask.flip);
+    CrossCardAliasPlan cross_card;
+    if (controlled && orbit_mask.known && orbit_mask.flip) {
+      const bool last_stage = si + 1 == plan.stages.size();
+      pauli_orbit::GroupSchedule candidate(it, orbit_mask.flip);
+      const std::uint32_t block_bits = it.layout().block_qubits;
+      if ((R == 1 && block_bits == 16) ||
+          (R > 1 && last_stage && candidate.group_xor() == 0)) {
+        group_order.emplace(candidate);
+      } else if (block_bits <= 16 && candidate.group_xor() != 0 &&
+                 options.fidelity_layout == FidelityLayout::kInterleaved &&
+                 (R > 1 || block_bits < 16)) {
+        cross_card.active = true;
+        cross_card.mask = orbit_mask;
+        cross_card.group_xor = candidate.group_xor();
+        cross_card.local_xor = candidate.local_xor();
+        cross_card.block_xor = orbit_mask.flip >> b;
+      }
     }
     const std::uint64_t bpg = it.blocks_per_group();
     // 有效工作集范围 = 当前 Stage 的组规模(Gate/Scale/扫描按此作用)。
@@ -907,18 +1088,53 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const auto stage_start = std::chrono::steady_clock::now();
     const auto proposal = controlled ? controller.proposal() : compression::TrialProposal{};
     auto next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
+    cross_card.distribution = &next_distribution;
+    std::vector<std::pair<BlockId, BlockId>> alias_table_refs;
+    if (controlled && R > 1) {
+      const auto alias_table = build_alias_table(state);
+      // The executor of the alias block's group this stage is the rank that
+      // will reload it; fetch each remote owner only to that rank.
+      std::vector<std::pair<BlockId, int>> requests;
+      for (const auto& entry : alias_table) {
+        const int executor = next_distribution.holder(entry.alias);
+        if (current.holder(entry.owner) == executor) {
+          // Locally served read: the executor reloads the owner from the
+          // owner holder's source state, so retirement must gate on it.
+          alias_table_refs.emplace_back(entry.alias, entry.owner);
+        } else {
+          // Remote read: discharged by the targeted transfer below.
+          requests.emplace_back(entry.owner, executor);
+        }
+      }
+      std::vector<compression::CompressedBlock> owners;
+      if (!requests.empty())
+        owners = fetch_owner_blocks(state, current, me, exchange, requests);
+      context.replace_remote_alias_owners(std::move(owners));
+    }
+    compression::NumericBound stage_bound;
     std::unique_ptr<CompressedState> candidate;
     if (controlled) {
       candidate = std::make_unique<CompressedState>(plan.layout, me, R,
                                                     communication::allocate_run_id());
       std::string reservation_error;
       try {
-        CompressionStageConfig stage_config{si, next_distribution.held_count(me), proposal.exact,
-                                             {0., 1., 1.}, {}, 0., 0};
+        const auto stage_bmax = stage_block_bound(plan.layout, stage.inner, R);
+        std::uint64_t max_held = 0;
+        for (int rank = 0; rank < R; ++rank)
+          max_held = std::max(max_held, next_distribution.held_count(rank));
+        if (stage_bmax < max_held)
+          throw std::logic_error("stage block bound is below the distribution held_count");
+        CompressionStageConfig stage_config;
+        stage_config.stage = si;
+        stage_config.expected_blocks = stage_bmax;
+        stage_config.exact = proposal.exact;
+        stage_config.numeric_bound = compression::numeric_bound(b, stage_bmax, R);
+        stage_bound = stage_config.numeric_bound;
         if (!proposal.exact) {
           stage_config.offer = stage_fidelity::make_window_offer(
               options.fidelity_error_budget, controller, proposal, plan.stages.size());
-          stage_config.affine = stage_fidelity::make_affine_offer(controller, proposal, stage_config.offer);
+          stage_config.affine = stage_fidelity::make_affine_offer(
+              controller, proposal, stage_config.offer, stage_config.numeric_bound);
           stage_config.energy_lower_bound = std::exp(controller.used_log_norm_lower());
           stage_config.amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
           const auto& affine = stage_config.affine;
@@ -979,9 +1195,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           static_cast<unsigned long long>(selector ? attempt_order->local_xor() : 0),
           static_cast<unsigned long long>(selector ? orbit_mask.parity : 0),selector ? orbit_mask.phase : 0u);
     }
+    context.configure_cross_card_alias(cross_card.active && !proposal.exact);
     const auto packet_totals = run_window_pipeline(
         it, prep, current, state, destination, options, context, exchange, scheduler,
-        si, !controlled || proposal.exact, attempt_order, retire_source);
+        si, !controlled || proposal.exact, attempt_order, retire_source,
+        cross_card.active && !proposal.exact ? &cross_card : nullptr,
+        controlled && R > 1 ? &alias_table_refs : nullptr);
 
     if constexpr (kContractChecks) {
       verify_stage_distribution(it, next_distribution, destination, bpg, me);
@@ -1018,7 +1237,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       auto& manager = memory::MemoryManager::instance();
       const std::string quality_key = "trial-quality:" + std::to_string(candidate->storage_set());
       manager.note_external_host_usage(quality_key, quality_blocks.capacity() * sizeof(compression::BlockQuality));
-      const auto raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks());
+      const auto raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks(), stage_bound);
       if (me==0 && compression::shadow_debit_enabled())
         std::fprintf(stderr,"SHADOW_STAGE_N stage=%zu attempt=%u input_energy=%.17g\n",
                      si,0u,raw_quality.moments.n);
@@ -1030,6 +1249,14 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           limits.value_or(stage_fidelity::CertifiedStageLimits{}), controller, proposal, raw_quality,
           plan.layout.num_blocks() * plan.layout.block_amplitudes(), proposal.exact || limits.has_value(),
           stage_gain_enabled);
+      double audit_gate_log_ratio = 0.0;
+      if (compression::norm_audit_enabled()) {
+        double energies[2] = {0.0, 0.0};
+        context.audit_take_gate_energies(energies[0], energies[1]);
+        communication::allreduce_sum_f64_span(energies, 2);
+        if (energies[0] > 0.0 && energies[1] > 0.0)
+          audit_gate_log_ratio = std::log(energies[1] / energies[0]);
+      }
       const auto& quality = assessment.quality;
       const auto gain = assessment.gain;
       if (assessment.use_gain) candidate->set_reconstruction_gain(gain);
@@ -1080,6 +1307,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       trial.stored_bytes = counts[0] + trial.state_metadata_bytes;
       trial.native_compress_calls = counts[1];
       trial.native_planes = counts[2];
+      if (compression::norm_audit_enabled()) {
+        trial.gate_log_norm_ratio = audit_gate_log_ratio;
+        trial.codec_log_norm_ratio = trial.log_norm;
+      }
       double times[4] = {std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - stage_start).count(),
           stats.codec_compress_ms - comp_before, stats.codec_validation_ms - validation_before,

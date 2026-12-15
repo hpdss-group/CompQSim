@@ -9,7 +9,7 @@
 //   --qasm <file> --simulate [选项]
 //     --codec native             CompQSim 原生压缩，默认
 //     --fidelity-profile <p>       triangle-aos|triangle-soa|rss-aos|rss-soa
-//     --fidelity-budget <budget>       H=1-budget，默认.001；0使用精确回退
+//     --fidelity-budget <budget>       H=1-budget，默认.001；原生要求正预算；精确存储用 --codec raw
 //     --block-qubits <b>           持久分块位宽(0 = 默认 min(n,16))
 //     --group-qubits <g>           工作集位宽上限(0 = 默认 min(n,22))
 //     --window-host-budget-mb <m>  有界组窗口 Host 缓冲预算(0 = 不限)
@@ -59,7 +59,7 @@ void print_help() {
       "Defaults: triangle-aos, fidelity budget 0.001; H=1-budget.\n"
       "Codec: native (default).\n"
       "SoA profiles use the planar working layout. The direct-budget path uses AoS.\n"
-      "A budget of 0 requests exact storage.\n"
+      "Native requires a positive budget; use --codec raw for exact storage.\n"
       "Retired control/epsilon/RMS/proposal/predictor selectors fail.\n"
       "\n"
       "Simulation runs the distributed execution engine (one rank per\n"
@@ -163,7 +163,7 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
     if (flag == "--codec") {
       if (codec_set) throw std::invalid_argument("repeated --codec");
       codec_set = true;
-      if (value != "native")
+      if (value != "native" && value != "raw")
         throw std::invalid_argument("unknown --codec: " + value);
       options.codec = value;
     } else if (flag == "--fidelity-profile") {
@@ -182,6 +182,7 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
     } else if (flag == "--block-qubits") options.block_qubits = parse_size(flag, value);
     else if (flag == "--group-qubits") options.group_qubits = parse_size(flag, value);
     else if (flag == "--window-host-budget-mb") options.window_host_budget_mb = parse_size(flag, value);
+    else if (flag == "--template-hints") options.template_hints_path = value;
     else throw std::invalid_argument("unknown simulate option '" + flag + "'");
   }
   options.validate();

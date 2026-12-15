@@ -17,24 +17,37 @@ std::vector<BlockId> submit_group_reload(
     const auto& block = *inputs[r];
     std::size_t loaded = 0;
     if (block.meta.codec == compression::kCodecOrbitAlias) {
-      if (!source) throw std::invalid_argument("compqsim: orbit alias has no local source state");
-      const auto& owner = orbit_alias_owner(block, *source);
+      const auto& alias = std::get<compression::OrbitAliasParams>(block.meta.params);
+      const auto resolve_owner = [&](const compression::CompressedBlock& alias_block)
+          -> const compression::CompressedBlock* {
+        const auto& params = std::get<compression::OrbitAliasParams>(alias_block.meta.params);
+        if (source && source->is_held(params.owner))
+          return &orbit_alias_owner(alias_block, *source);
+        const auto* cached = context.remote_alias_owner(params.owner);
+        if (!cached)
+          throw std::invalid_argument(
+              "compqsim: orbit alias owner is neither local nor cached");
+        if (cached->meta.codec == compression::kCodecOrbitAlias)
+          throw std::invalid_argument("compqsim: chained orbit alias owner");
+        return cached;
+      };
+      const auto* owner = resolve_owner(block);
       const auto batch = std::min(inputs.size()-r,context.orbit_alias_batch_width());
-      if (batch > 1 && compression::is_lossy_codec(owner.meta.codec)) {
-        std::vector<const compression::CompressedBlock*> owners{&owner};
-        std::vector<compression::OrbitAliasParams> aliases{std::get<compression::OrbitAliasParams>(block.meta.params)};
+      if (batch > 1 && compression::is_lossy_codec(owner->meta.codec)) {
+        std::vector<const compression::CompressedBlock*> owners{owner};
+        std::vector<compression::OrbitAliasParams> aliases{alias};
         for (std::size_t i = 1; i < batch && inputs[r+i]->meta.codec == compression::kCodecOrbitAlias; ++i) {
-          const auto& next = orbit_alias_owner(*inputs[r+i], *source);
-          if (next.meta.codec != owner.meta.codec || next.meta.layout != owner.meta.layout) break;
-          owners.push_back(&next);
+          const auto& next = resolve_owner(*inputs[r+i]);
+          if (next->meta.codec != owner->meta.codec) break;
+          owners.push_back(next);
           aliases.push_back(std::get<compression::OrbitAliasParams>(inputs[r+i]->meta.params));
         }
         loaded = context.reload_group_native(r, owners.data(), owners.size());
         if (loaded) context.apply_orbit_alias_batch(r, aliases.data(), loaded);
       }
       if (!loaded) {
-        submit_block_reload(context, r, owner);
-        context.apply_orbit_alias(r, std::get<compression::OrbitAliasParams>(block.meta.params));
+        submit_block_reload(context, r, *owner);
+        context.apply_orbit_alias(r, alias);
         loaded = 1;
       }
     } else {

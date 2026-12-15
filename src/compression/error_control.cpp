@@ -37,7 +37,8 @@ bool valid_quality(const StageQuality& q) {
 }  // namespace
 
 double corrected_residual(const BlockQuality& block,
-                          std::complex<double> global_projection) {
+                          std::complex<double> global_projection,
+                          const NumericBound& bound) {
   const double invalid = std::numeric_limits<double>::quiet_NaN();
   if (!valid_moments(block.moments) || !finite(block.projection) ||
       !finite(global_projection) || !finite(block.residual_overlap) ||
@@ -54,7 +55,7 @@ double corrected_residual(const BlockQuality& block,
   if (result < 0.0) {
     // Bound cancellation using the terms actually summed, not the state norm:
     // a large norm must not hide a materially inconsistent negative residual.
-    const double roundoff = 64.0 * std::numeric_limits<double>::epsilon() *
+    const double roundoff = double(bound.residual_pad) *
                             (block.residual + spread + std::abs(cross));
     return result >= -roundoff ? 0.0 : invalid;
   }
@@ -62,7 +63,8 @@ double corrected_residual(const BlockQuality& block,
 }
 
 StageQuality finish_quality(const QualityMoments& global_moments,
-                            double global_residual) {
+                            double global_residual,
+                            const NumericBound& bound) {
   StageQuality q;
   q.moments = global_moments;
   q.residual = global_residual;
@@ -70,8 +72,15 @@ StageQuality finish_quality(const QualityMoments& global_moments,
       !(q.moments.o > 0.0) || !std::isfinite(q.residual) || q.residual < 0.0) {
     return q;
   }
+  // Cauchy-Schwarz consistency of the signed inner product within its pad.
+  const long double d_sq = static_cast<long double>(q.moments.d_re) * q.moments.d_re +
+                           static_cast<long double>(q.moments.d_im) * q.moments.d_im;
+  const long double no = static_cast<long double>(q.moments.n) * q.moments.o;
+  if (d_sq > no * (1.0L + bound.signed_pad) * (1.0L + bound.signed_pad)) {
+    return q;
+  }
   const double residual_fraction = q.residual / q.moments.o;
-  if (residual_fraction > 1.0 + 64.0 * std::numeric_limits<double>::epsilon()) {
+  if (residual_fraction > 1.0 + double(bound.residual_pad)) {
     return q;
   }
   q.alpha = std::asin(std::sqrt(std::min(1.0, residual_fraction)));

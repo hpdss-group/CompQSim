@@ -40,6 +40,9 @@
 #include "runtime/result_factory.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/simulate_internal.hpp"
+#include "compression/compression_env.hpp"
+#include "compression/native_matrix.hpp"
+#include "backend/execution_context.hpp"
 #include "runtime/window_driver.hpp"
 
 #include <cstdlib>
@@ -132,11 +135,78 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         "simulate: execution session not initialized (call initialize_execution_session "
         "first; every rank must do so)");
   }
-  options.validate();
-  validate_circuit(circuit);
-  compression::unified_window::validate_mode();
   const ExecutionSessionInfo info = execution_session_info();
   const int R = info.size;
+
+  // ---- 启动校验(所有 rank、Raw/Native 两路径一致执行)----
+  // 任何可能因 rank 不同而失败的本地检查(配置/env/hints/计划/支持矩阵)
+  // 都在这里转成结果,不提前抛出;随后用一次 AND 与一次摘要 MIN/MAX 汇总,
+  // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
+  ExecutionPlan execution_plan;
+  compression::TemplateHintsParse parsed_hints;
+  std::string startup_error;
+  std::uint64_t startup_digest = 0;
+  try {
+    options.validate();
+    validate_circuit(circuit);
+    compression::unified_window::validate_mode();
+    const compression::StartupCheck env = compression::validate_compression_environment();
+    if (!env.ok) throw UniformConfigError(env.error);
+    execution_plan = plan(circuit, options, R);
+    const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
+        options, circuit.num_qubits, execution_plan.config,
+        execution_plan.layout.num_blocks());
+    if (!matrix.ok) throw UniformConfigError(matrix.error);
+    std::vector<std::size_t> stage_cuts;
+    stage_cuts.reserve(execution_plan.stages.size());
+    for (const auto& stage : execution_plan.stages)
+      stage_cuts.push_back(stage.last_op);
+    parsed_hints = compression::parse_template_hints(
+        options.template_hints_path, circuit.num_qubits, stage_cuts);
+    const auto& hints = parsed_hints;
+    if (!hints.ok) throw UniformConfigError(hints.error);
+#if COMPQSIM_HAS_HIP
+    // Explicit memory budgets are validated from the same context estimate the
+    // allocator uses, so a budget rejection is a clean collective config error.
+    if (options.device_memory_budget_mb != 0 || options.host_memory_budget_mb != 0) {
+      const ContextMemoryEstimate estimate = estimate_context_memory(options, execution_plan);
+      const std::uint64_t device_room = options.device_memory_budget_mb
+          ? (std::uint64_t(options.device_memory_budget_mb) << 20) : ~std::uint64_t{0};
+      const std::uint64_t host_room = options.host_memory_budget_mb
+          ? (std::uint64_t(options.host_memory_budget_mb) << 20) : ~std::uint64_t{0};
+      if (estimate.device_bytes > device_room || estimate.host_bytes > host_room)
+        throw UniformConfigError(
+            "execution context memory demand exceeds the configured budget");
+    }
+#endif
+    startup_digest = compression::combine_startup_digest(
+        plan_fingerprint(circuit, execution_plan, options),
+        compression::combine_startup_digest(env.digest, hints.content_hash));
+  } catch (const std::exception& e) {
+    startup_error = e.what();
+  }
+  {
+    const bool valid = startup_error.empty();
+    const std::uint64_t invalid_code =
+        valid ? ~std::uint64_t{0} : static_cast<std::uint64_t>(info.rank);
+    const std::uint64_t first_bad = communication::allreduce_min_u64(invalid_code);
+    if (!communication::allreduce_and(valid)) {
+      std::vector<std::byte> message;
+      if (!valid)
+        message.assign(reinterpret_cast<const std::byte*>(startup_error.data()),
+                       reinterpret_cast<const std::byte*>(startup_error.data()) +
+                           startup_error.size());
+      communication::broadcast_bytes(message, static_cast<int>(first_bad));
+      throw UniformConfigError(std::string(reinterpret_cast<const char*>(message.data()),
+                                           message.size()));
+    }
+    const std::uint64_t lo = communication::allreduce_min_u64(startup_digest);
+    const std::uint64_t hi = communication::allreduce_max_u64(startup_digest);
+    if (lo != hi)
+      throw UniformConfigError(
+          "startup configuration digest mismatch across ranks (options, environment, "
+          "hints file content, circuit and plan must be identical)");
+  }
 
   try {
     // ---- 执行区----
@@ -184,20 +254,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       }
     }
 
-    // 规划(确定性纯函数,各 rank 独立重复);配置不可行 → UniformConfigError。
-    const ExecutionPlan execution_plan = plan(circuit, effective);
-
     if constexpr (kContractChecks) {
-      // 计划指纹(契约构建):MIN==MAX 校验,不一致 = 协调后一致报错。
-      // 正式构建不执行 —— 相同 circuit/options 是调用前提。
-      const std::uint64_t fingerprint =
-          plan_fingerprint(circuit, execution_plan, effective);
-      const std::uint64_t fp_min = communication::allreduce_min_u64(fingerprint);
-      const std::uint64_t fp_max = communication::allreduce_max_u64(fingerprint);
-      if (fp_min != fp_max) {
-        throw UniformConfigError(
-            "plan fingerprint mismatch across ranks (circuits/options must be identical)");
-      }
       // executor 策略跨 rank 一致性:策略是 simulate_spmd 的显式输入,
       // 与 circuit/options 同级的 SPMD 前提 —— MIN==MAX 校验(误用 =
       // 协调后一致报错;同时为 dist 测试的策略注入提供传播证据)。
@@ -220,7 +277,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     std::unique_ptr<ExecutionContext> context;
     std::string context_error;
     try {
-      context = create_execution_context(effective, execution_plan);
+      context = create_execution_context(effective, execution_plan, parsed_hints.recipes);
     } catch (const std::exception& e) {
       context_error = e.what();
     }
@@ -253,10 +310,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 
     const WindowScheduler scheduler(R, executor_policy);
     std::vector<pauli_orbit::Mask> orbit_masks;
-    const auto* orbit_order = std::getenv("COMPQSIM_ORBIT_GROUP_ORDER");
-    if (orbit_order && orbit_order[0] == '1' && orbit_order[1] == '\0' &&
-        R == 1 && effective.codec != compression::kCodecRaw &&
-        execution_plan.layout.num_qubits <= 28) {
+    if (effective.codec != compression::kCodecRaw &&
+        execution_plan.layout.num_qubits <= 32) {
       orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
     }
     std::complex<double> common_phase{1., 0.};
@@ -274,12 +329,15 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       std::uint64_t counts[] = {merged.native_compress_calls, merged.native_planes,
           merged.abs_rejections, merged.attempted_groups, merged.native_batched_encode_streams,
           merged.native_batched_reload_streams, merged.native_batched_scan_blocks,
-          merged.native_batched_quality_blocks};
+          merged.native_batched_quality_blocks, merged.aliases_committed,
+          merged.aliases_cross_rank_committed};
       communication::allreduce_sum_u64_span(counts, sizeof(counts) / sizeof(counts[0]));
       merged.native_compress_calls = counts[0]; merged.native_planes = counts[1];
       merged.abs_rejections = counts[2]; merged.attempted_groups = counts[3];
       merged.native_batched_encode_streams = counts[4]; merged.native_batched_reload_streams = counts[5];
       merged.native_batched_scan_blocks = counts[6]; merged.native_batched_quality_blocks = counts[7];
+      merged.aliases_committed = counts[8];
+      merged.aliases_cross_rank_committed = counts[9];
       double times[] = {merged.codec_compress_ms, merged.codec_validation_ms,
                         merged.codec_decode_ms, merged.codec_prepare_ms,
                         double(merged.native_batch_capacity_blocks),

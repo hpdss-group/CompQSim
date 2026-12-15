@@ -13,7 +13,7 @@
 //   - fidelity_strategy / fidelity_layout:triangle 或 RSS，AoS 或 SoA，
 //     恰好四种组合；默认 triangle/AoS。
 //   - fidelity_error_budget:唯一的无量纲误差预算；目标 H = 1 - budget。
-//     控制器直接使用此预算。0 请求精确存储。
+//     控制器直接使用此预算。原生路径要求正预算；精确存储显式使用 raw 编解码器。
 //   - device_memory_budget_mb:设备显存预算(MiB);0 ⇒ 按设备当前空闲。
 //   - host_memory_budget_mb:Host 内存预算(MiB):会话内本 rank 的 Host 层
 //     总占用(持久载荷池+池空闲保留+pinned staging+查询缓存+查询解码
@@ -51,6 +51,9 @@ struct Options {
   std::size_t aggregate_blocks = 8;
   std::uint64_t aggregate_bytes = std::uint64_t{4} << 20;  // 4 MiB
   std::size_t window_host_budget_mb = 0;
+  // Optional phase-template hints file. Empty = no logical template hints.
+  // The file content participates in the cross-rank startup digest.
+  std::string template_hints_path;
 
   double fidelity_target() const noexcept { return 1.0 - fidelity_error_budget; }
 

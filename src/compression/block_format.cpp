@@ -3,12 +3,14 @@
 #include "compression/native_template_wire.hpp"
 #include "compression/native_real_wire.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace compqsim {
 namespace compression {
@@ -46,6 +48,86 @@ bool is_lossy_codec(const std::string& codec) noexcept {
   return codec == kCodecNative;
 }
 
+namespace {
+
+bool is_power_of_two(std::uint32_t value) {
+  return value != 0 && (value & (value - 1)) == 0;
+}
+
+float bound_from_bits(std::uint32_t bits) {
+  float value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+std::uint32_t bound_bits(float value) {
+  std::uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+
+bool valid_bound(double bound) {
+  return bound > 0.0 && std::isfinite(bound) &&
+      double(float(bound)) == bound &&
+      bound >= std::numeric_limits<float>::min() &&
+      bound <= std::numeric_limits<float>::max() / 2.;
+}
+
+// Each subchunk stream is a complete native packet whose raw extent covers
+// exactly 2^16 complex amplitudes (or one smaller chunk when b <= 16).
+void validate_native_payload(const BlockMeta& meta, const std::byte* payload,
+                             std::size_t length, double block_bound) {
+  const std::uint64_t raw = std::uint64_t(meta.amplitude_count) * 8;
+  const std::uint32_t chunks = native_chunk_count(meta.amplitude_count);
+  const bool directory = native_has_chunk_directory(meta.amplitude_count);
+  const std::size_t payload_length = static_cast<std::size_t>(length);
+  const auto* data = reinterpret_cast<const unsigned char*>(payload);
+  if (!directory) {
+    if (!native_packet_valid(data, payload_length, std::size_t(raw),
+                             bound_bits(float(block_bound))))
+      throw_invalid("invalid native interleaved header or extent");
+    return;
+  }
+  const std::size_t header = native_directory_bytes(meta.amplitude_count);
+  if (payload_length < header) throw_invalid("native chunk directory is truncated");
+  if (native_packet_le(data, 4) != chunks)
+    throw_invalid("native chunk count disagrees with amplitude_count");
+  std::vector<std::uint64_t> offsets(chunks);
+  float maximum = 0.f;
+  for (std::uint32_t chunk = 0; chunk < chunks; ++chunk) {
+    const auto* entry = data + kNativeChunkCountBytes +
+        chunk * kNativeChunkDirectoryEntryBytes;
+    offsets[chunk] = native_packet_le(entry, 4);
+    const float bound = bound_from_bits(
+        static_cast<std::uint32_t>(native_packet_le(entry + 4, 4)));
+    if (!valid_bound(double(bound)))
+      throw_invalid("native chunk error bound is invalid");
+    maximum = std::max(maximum, bound);
+  }
+  if (double(maximum) != block_bound)
+    throw_invalid("native chunk bounds do not match the block representative bound");
+  std::uint64_t expected = header;
+  const std::size_t chunk_raw = std::uint64_t(kNativeChunkAmplitudes) * 8;
+  for (std::uint32_t chunk = 0; chunk < chunks; ++chunk) {
+    if (offsets[chunk] != expected || offsets[chunk] >= payload_length)
+      throw_invalid("native chunk offsets are not contiguous");
+    const std::uint64_t next = chunk + 1 < chunks ? offsets[chunk + 1]
+                                                  : std::uint64_t(payload_length);
+    if (next <= offsets[chunk])
+      throw_invalid("native chunk extents are not increasing");
+    const auto* entry = data + kNativeChunkCountBytes +
+        chunk * kNativeChunkDirectoryEntryBytes;
+    const auto bits = static_cast<std::uint32_t>(native_packet_le(entry + 4, 4));
+    if (!native_packet_valid(data + offsets[chunk], std::size_t(next - offsets[chunk]),
+                             chunk_raw, bits))
+      throw_invalid("invalid native chunk stream header or extent");
+    expected = next;
+  }
+  if (expected != payload_length) throw_invalid("native chunk directory does not cover payload");
+}
+
+}  // namespace
+
 void validate_block_meta(const BlockMeta& meta) {
   if (meta.format_version != kFormatVersion || meta.scalar_type != ScalarType::kFp32)
     throw_invalid("unsupported block version or scalar type");
@@ -53,26 +135,25 @@ void validate_block_meta(const BlockMeta& meta) {
   const std::uint64_t raw = std::uint64_t(meta.amplitude_count) * 8;
   if (meta.codec == kCodecOrbitAlias) {
     const auto* alias = std::get_if<OrbitAliasParams>(&meta.params);
-    if (!alias || meta.amplitude_count != (1u<<16) || meta.payload_len ||
-        meta.layout != PayloadLayout::kAoS || alias->owner >= (1u<<12) ||
-        alias->parity >= (1u<<28) || alias->local_xor >= meta.amplitude_count || alias->phase > 3)
+    if (!alias || meta.amplitude_count > (1u << 16) ||
+        !is_power_of_two(meta.amplitude_count) || meta.payload_len ||
+        alias->owner >= (std::uint64_t{1} << 32) || alias->parity >= (std::uint64_t{1} << 32) ||
+        alias->local_xor >= meta.amplitude_count || alias->phase > 3)
       throw_invalid("invalid orbit alias metadata");
     return;
   }
   if (meta.codec == kCodecRaw) {
-    if (meta.layout != PayloadLayout::kAoS ||
-        !std::holds_alternative<RawParams>(meta.params) || meta.payload_len != raw)
-      throw_invalid("invalid FP32 AoS Raw metadata");
+    if (!std::holds_alternative<RawParams>(meta.params) || meta.payload_len != raw)
+      throw_invalid("invalid FP32 Raw metadata");
     return;
   }
   if (meta.codec == kCodecZero) {
-    if (meta.layout != PayloadLayout::kAoS || meta.payload_len ||
-        !std::holds_alternative<ZeroParams>(meta.params))
+    if (meta.payload_len || !std::holds_alternative<ZeroParams>(meta.params))
       throw_invalid("invalid zero-block metadata");
     return;
   }
   if (meta.codec == kCodecTemplate) {
-    if (meta.amplitude_count != template_wire::kMaxAmplitudes || meta.layout != PayloadLayout::kAoS ||
+    if (meta.amplitude_count != template_wire::kMaxAmplitudes ||
         !std::holds_alternative<RawParams>(meta.params) ||
         meta.payload_len < template_wire::kConstantPacketBytes ||
         meta.payload_len > template_wire::phase_packet_bytes(2))
@@ -81,48 +162,33 @@ void validate_block_meta(const BlockMeta& meta) {
   }
   if (is_real_projection_codec(meta.codec)) {
     const auto* params = std::get_if<InterleavedParams>(&meta.params);
-    if (meta.amplitude_count != real_wire::amplitudes || meta.layout != PayloadLayout::kAoS ||
-        !params || !(params->error_bound >= std::numeric_limits<float>::min()) ||
-        params->error_bound > std::numeric_limits<float>::max() / 2. ||
-        double(float(params->error_bound)) != params->error_bound ||
+    if (meta.amplitude_count != real_wire::amplitudes || !params ||
+        !valid_bound(params->error_bound) ||
         meta.payload_len < real_wire::minimum_bytes ||
         meta.payload_len > real_wire::raw_bytes)
       throw_invalid("invalid b16 real-only block metadata");
     return;
   }
-  if (is_lossy_codec(meta.codec) && meta.layout == PayloadLayout::kAoS) {
-    const auto* p = std::get_if<InterleavedParams>(&meta.params);
-    const auto header_bytes = 16 + 2 * ((raw + 16383) / 16384);
-    if (!p || !(p->error_bound > 0.0) || !std::isfinite(p->error_bound) ||
-        double(float(p->error_bound)) != p->error_bound ||
-        meta.payload_len < header_bytes ||
-        std::uint64_t(meta.payload_len) + kInterleavedParamsBytes >= raw)
-      throw_invalid("invalid native interleaved block metadata");
-    return;
-  }
-  const auto* p = std::get_if<PlanarParams>(&meta.params);
-  if (!is_lossy_codec(meta.codec) || meta.layout != PayloadLayout::kPlanar || !p) throw_invalid("invalid planar block metadata");
-  std::uint64_t length = 0;
-  for (const auto& plane : p->planes) {
-    length += plane.payload_len;
-    switch (plane.kind) {
-      case PlaneKind::kZero:
-        if (plane.payload_len || plane.error_bound != 0) throw_invalid("invalid zero plane");
-        break;
-      case PlaneKind::kRaw:
-        if (plane.payload_len != raw / 2 || plane.error_bound != 0)
-          throw_invalid("invalid Raw plane");
-        break;
-      case PlaneKind::kNative:
-        if (!plane.payload_len || !(plane.error_bound > 0) || !std::isfinite(plane.error_bound) ||
-            double(float(plane.error_bound)) != plane.error_bound)
-          throw_invalid("invalid native plane");
-        break;
-      default: throw_invalid("unknown plane kind");
-    }
-  }
-  if (length != meta.payload_len || length + kPlanarParamsBytes >= raw)
-    throw_invalid("invalid planar payload length");
+  const auto* params = std::get_if<InterleavedParams>(&meta.params);
+  if (!is_lossy_codec(meta.codec) || !params) throw_invalid("invalid native block metadata");
+  if (!is_power_of_two(meta.amplitude_count) || meta.amplitude_count > (1u << 27))
+    throw_invalid("native block amplitude count is not a supported power of two");
+  if (!valid_bound(params->error_bound))
+    throw_invalid("invalid native error bound");
+  // A persisted native packet must be strictly smaller than its Raw envelope
+  // alternative; otherwise the encoder selects Raw for the whole block.
+  if (!meta.payload_len ||
+      std::uint64_t(meta.payload_len) + kInterleavedParamsBytes >= raw)
+    throw_invalid("invalid native block payload length");
+  const auto directory = native_directory_bytes(meta.amplitude_count);
+  if (std::uint64_t(meta.payload_len) <= directory)
+    throw_invalid("invalid native block payload length");
+  const std::uint32_t chunks = native_chunk_count(meta.amplitude_count);
+  const std::uint64_t chunk_raw = std::uint64_t(
+      std::min<std::uint32_t>(meta.amplitude_count, kNativeChunkAmplitudes)) * 8;
+  const std::uint64_t stream_frame = 16 + 2 * ((chunk_raw + 16383) / 16384);
+  if (std::uint64_t(meta.payload_len) < directory + stream_frame * chunks)
+    throw_invalid("invalid native block payload length");
 }
 
 void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload,
@@ -138,28 +204,24 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
   }
   if (is_real_projection_codec(meta.codec)) {
     const auto bound = float(std::get<InterleavedParams>(meta.params).error_bound);
-    std::uint32_t bits;
-    std::memcpy(&bits, &bound, sizeof(bits));
     const auto* data = reinterpret_cast<const unsigned char*>(payload);
-    if (!real_wire::valid_payload(data, length, bits))
+    if (!real_wire::valid_payload(data, length, bound_bits(bound)))
       throw_invalid("invalid real-only packet extent or header");
     return;
   }
-  if (!is_lossy_codec(meta.codec) || meta.layout != PayloadLayout::kAoS) return;
+  if (!is_lossy_codec(meta.codec)) return;
   const float bound = float(std::get<InterleavedParams>(meta.params).error_bound);
-  std::uint32_t bound_bits;
-  std::memcpy(&bound_bits, &bound, sizeof(bound));
-  if (!native_packet_valid(reinterpret_cast<const unsigned char*>(payload), length,
-                           std::size_t(meta.amplitude_count) * 2 * sizeof(float), bound_bits))
-    throw_invalid("invalid native interleaved header or extent");
+  validate_native_payload(meta, payload, length, double(bound));
 }
 
 std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits) {
   if (block_qubits > 59) throw_invalid("block width exceeds byte-count range");
-  if (codec != kCodecRaw && codec != kCodecZero && !is_lossy_codec(codec))
+  if (codec != kCodecRaw && codec != kCodecZero && codec != kCodecOrbitAlias &&
+      !is_lossy_codec(codec))
     throw_invalid("max_encoded_bytes: unknown codec: " + codec);
+  if (codec == kCodecOrbitAlias) return 0;  // Owner reference has no payload.
   // Persisted capacity is distinct from native scratch capacity. The adapter
-  // selects whole-block Raw whenever a serialized planar block is no smaller.
+  // selects whole-block Raw whenever the serialized native packet is no smaller.
   return (std::uint64_t{1} << block_qubits) * 8;
 }
 

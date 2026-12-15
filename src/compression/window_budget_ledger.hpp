@@ -13,9 +13,12 @@ namespace compqsim::compression {
 // Stage-local accounting shared by all admitted window representations.
 class WindowBudgetLedger {
  public:
-  void begin_stage(stage_fidelity::CertifiedStageLimits limits, bool use_common_gain) {
+  void begin_stage(stage_fidelity::CertifiedStageLimits limits, bool use_common_gain,
+                   const compression::NumericBound& bound) {
     *this = {};
     limits_ = limits;
+    limits_.bound = bound;
+    bound_ = bound;
     if (use_common_gain)
       gain_cap_ = unified_window::guarded_stage_gain_cap(limits_.direction, limits_.slope, limits_.hi);
   }
@@ -28,6 +31,7 @@ class WindowBudgetLedger {
   }
 
   const stage_fidelity::CertifiedStageLimits& limits() const noexcept { return limits_; }
+  const compression::NumericBound& bound() const noexcept { return bound_; }
   long double gain_cap() const noexcept { return gain_cap_; }
   long double& balance() noexcept { return balance_; }
   long double incoming_group_balance() const noexcept { return incoming_group_balance_; }
@@ -60,7 +64,7 @@ class WindowBudgetLedger {
   bool accepts(unified_window::Moments moments,
                unified_window::GuardedCreditUpdate* update = nullptr) const {
     return unified_window::guarded_proposal_accepts(moments, limits_.direction, limits_.slope,
-        limits_.lo, limits_.hi, available_credit(), gain_cap_, update);
+        limits_.lo, limits_.hi, available_credit(), gain_cap_, update, bound_);
   }
 
   bool settle(unified_window::Moments moments) {
@@ -78,6 +82,7 @@ class WindowBudgetLedger {
 
  private:
   stage_fidelity::CertifiedStageLimits limits_;
+  compression::NumericBound bound_;
   long double balance_ = 0.L, gain_cap_ = -1.L;
   long double owner_credit_ = 0.L, incoming_group_balance_ = 0.L;
   bool reserve_for_orbit_mate_ = false;

@@ -90,5 +90,16 @@ case "$tier" in
             run_ctest hip-debug "${extra[@]+"${extra[@]}"}" || rc=1
             ;;
 esac
+if [[ "$tier" == extended ]]; then
+  if [[ "${COMPQSIM_RUN_ACCEPTANCE:-0}" == 1 ]]; then
+    echo "==> [extended] 20q multicard acceptance"
+    python3 benchmark/circuit/scripts/multicard_acceptance.py \
+        --np "${COMPQSIM_ACCEPTANCE_NP:-1,2,4}" \
+        --repeats "${COMPQSIM_ACCEPTANCE_REPEATS:-30}" || rc=1
+  else
+    echo "run_tests[extended]: acceptance NOT_RUN (set COMPQSIM_RUN_ACCEPTANCE=1;" \
+         "np=${COMPQSIM_ACCEPTANCE_NP:-1,2,4}, repeats=${COMPQSIM_ACCEPTANCE_REPEATS:-30})"
+  fi
+fi
 (( rc == 0 )) && echo "run_tests[$tier]: ALL GREEN"
 exit $rc

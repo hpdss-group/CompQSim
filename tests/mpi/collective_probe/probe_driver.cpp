@@ -39,6 +39,7 @@
 #include <compqsim/simulator.hpp>
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
+#include "runtime/errors.hpp"
 #include "support/reference_sim.hpp"
 #include "support/fp32_tolerance.hpp"
 
@@ -114,7 +115,7 @@ Options base_options() {
 
 // 计划推导:窗口数 W = Σ_stages ceil(组数 / R)(纯函数,不经通信)。
 std::uint64_t derive_windows(const Circuit& circuit, const Options& options, int ranks) {
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, compqsim::execution_session_info().size);
   std::uint64_t windows = 0;
   for (const auto& stage : p.stages) {
     const compqsim::BlockGroupIterator it(p.layout, stage.inner);
@@ -201,7 +202,7 @@ int main(int argc, char** argv) {
   {
     // ③:回送交换已删除 —— 每窗口仅输入交换(owner→executor 旧持有者
     // →executor)1 轮描述协商;budget==0 且正式构建无准入 MIN。
-    const unsigned long long want[5] = {0, descriptor_rounds, descriptor_rounds, 0, 0};
+    const unsigned long long want[5] = {4, descriptor_rounds, descriptor_rounds, 0, 0};
     ok = report("simulate-budget0", snapshot(), want, assert_mode) && ok;
   }
 
@@ -215,7 +216,7 @@ int main(int argc, char** argv) {
     }();
     // Width and prefetch are distinct component-wise reductions; packing them
     // into lexicographic MIN cannot implement both decisions correctly.
-    const unsigned long long want[5] = {2 * W, descriptor_rounds, descriptor_rounds, 0, 0};
+    const unsigned long long want[5] = {4 + 2 * W, descriptor_rounds, descriptor_rounds, 0, 0};
     ok = report("simulate-budget1m", snapshot(), want, assert_mode) && ok;
     // 数值自检(区间外):缩窗不变性。
     const C a = r1.amplitude(3);
@@ -269,38 +270,39 @@ int main(int argc, char** argv) {
   // builds keep it, production must not. Only registered when the pinned
   // native library is linked; the exact Raw scenarios above stay unchanged.
 #if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+  // Raw exact path remains broadcast-free (no lossy root decision).
   {
     Options exact = base_options();
-    exact.codec = "native";
     exact.fidelity_error_budget = 0.0;
     exact.device_id = info.local_rank;
-    compqsim_probe_begin("lossy-exact");
+    compqsim_probe_begin("raw-exact");
     compqsim::SimulationResult result = compqsim::simulate(circuit, exact);
     compqsim_probe_end();
-    const Counts got = snapshot();
-    // One exact attempt per stage: root_decision publishes one byte (length +
-    // payload Bcast) per stage. The contract-only controller ledger check would
-    // add two more Bcasts per stage; predict/retry add none for an exact accept.
-    const auto exact_plan = compqsim::plan(circuit, exact);
-    const unsigned long long expected_bcast = 2 * exact_plan.stages.size();
-    if (g_rank == 0) {
-      std::printf("probe %-20s measured: allreduce=%llu alltoall=%llu alltoallv=%llu "
-                  "allgather=%llu bcast=%llu\n",
-                  "lossy-exact", got.v[0], got.v[1], got.v[2], got.v[3], got.v[4]);
-      if (assert_mode) {
-        std::printf("probe %-20s expected: bcast=%llu (2 per stage)\n", "lossy-exact",
-                    expected_bcast);
-      }
-    }
-    if (assert_mode && got.v[kKindBcast] != expected_bcast) {
-      if (g_rank == 0) {
-        std::printf("[rank %d] probe lossy-exact: bcast count %llu != expected %llu\n",
-                    g_rank, got.v[kKindBcast], expected_bcast);
-      }
-      ok = false;
-    }
+    const unsigned long long want[5] = {4, descriptor_rounds, descriptor_rounds, 0, 0};
+    ok = report("raw-exact", snapshot(), want, assert_mode) && ok;
     const C probe_amp = result.amplitude(0);
     (void)probe_amp;
+  }
+  // Zero-budget Native is a configuration error on every rank and must not
+  // deadlock; the startup protocol broadcasts the first invalid reason.
+  {
+    Options invalid = base_options();
+    invalid.codec = "native";
+    invalid.fidelity_error_budget = 0.0;
+    bool rejected = false;
+    compqsim_probe_begin("native-invalid");
+    try {
+      auto result = compqsim::simulate(circuit, invalid);
+      (void)result;
+    } catch (const compqsim::UniformConfigError&) {
+      rejected = true;
+    }
+    compqsim_probe_end();
+    if (!rejected) {
+      if (g_rank == 0)
+        std::printf("probe native-invalid: expected UniformConfigError\n");
+      ok = false;
+    }
   }
 #endif
 

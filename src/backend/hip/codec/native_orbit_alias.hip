@@ -254,7 +254,8 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
                   std::vector<compression::BlockQuality>& quality,
                   long double& credit, long double direction, long double lo, long double hi,
                   long double norm_slope,
-                  long double incoming_guarded_credit, long double stage_gain_cap) {
+                  long double incoming_guarded_credit, long double stage_gain_cap,
+                  const compression::NumericBound& bound) {
   if (!enabled() || outputs.empty() || quality.size()<outputs.size()) return;
   const auto first = quality.size()-outputs.size();
   namespace uw = compression::unified_window;
@@ -289,7 +290,7 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
     for (const auto& block : proposed) aggregate.add(block.moments);
     uw::GuardedCreditUpdate update;
     if (!uw::guarded_proposal_accepts(aggregate,direction,norm_slope,lo,hi,
-                                     incoming_guarded_credit,stage_gain_cap,&update)) {
+                                     incoming_guarded_credit,stage_gain_cap,&update,bound)) {
       ++batch_alias_missed_;
       return;
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compression/error_control.hpp"
+#include "compression/numeric_bound.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -23,7 +24,8 @@ struct NormGainQuality {
   double relative_l2_upper = 0.0;
 };
 
-inline bool invalid_gain_input(const StageQuality& raw, std::uint64_t amplitudes) {
+inline bool invalid_gain_input(const StageQuality& raw, std::uint64_t amplitudes,
+                               const NumericBound& bound) {
   const auto& m = raw.moments;
   return !raw.valid || amplitudes == 0 || m.nonfinite != 0 ||
       !(m.n > 0.0) || !std::isfinite(m.n) ||
@@ -31,7 +33,7 @@ inline bool invalid_gain_input(const StageQuality& raw, std::uint64_t amplitudes
       !(m.e >= 0.0) || !std::isfinite(m.e) ||
       !std::isfinite(m.d_re) || !std::isfinite(m.d_im) ||
       !(raw.residual >= 0.0) || !std::isfinite(raw.residual) ||
-      raw.residual > m.o * (1.0 + 64.0 * std::numeric_limits<double>::epsilon()) ||
+      raw.residual > m.o * (1.0 + double(bound.residual_pad)) ||
       !(raw.alpha >= 0.0) || !(raw.alpha <= std::acos(0.0)) ||
       !std::isfinite(raw.log_norm) ||
       !(raw.relative_l2 >= 0.0) || !std::isfinite(raw.relative_l2);
@@ -42,10 +44,11 @@ inline bool invalid_gain_input(const StageQuality& raw, std::uint64_t amplitudes
 // choosing the gain is a separate proposal policy, never a measured state scan.
 inline NormGainQuality make_norm_gain_quality_for_gain(const StageQuality& raw,
                                                         std::uint64_t amplitudes,
-                                                        float actual_gain) {
+                                                        float actual_gain,
+                                                        const NumericBound& bound) {
   NormGainQuality out;
   const auto& m = raw.moments;
-  if (invalid_gain_input(raw, amplitudes)) return out;
+  if (invalid_gain_input(raw, amplitudes, bound)) return out;
 
   const long double n = m.n, o = m.o;
   out.gain = actual_gain;
@@ -82,7 +85,7 @@ inline NormGainQuality make_norm_gain_quality_for_gain(const StageQuality& raw,
   long double scaled_error = term1 + term2;
   // The independent FP64 sums can disagree slightly after cancellation of a
   // pure radial error. Clamp only that numerical scale, not a physical error.
-  const long double error_roundoff = 64.0L * std::numeric_limits<double>::epsilon() *
+  const long double error_roundoff = bound.residual_pad *
       (std::abs(term1) + std::abs(term2));
   if (scaled_error < 0.0L) {
     if (scaled_error < -error_roundoff) return out;
@@ -101,7 +104,7 @@ inline NormGainQuality make_norm_gain_quality_for_gain(const StageQuality& raw,
   out.nominal.log_norm = static_cast<double>(center);
   out.alpha_roundoff = std::nextafter(std::asin(rho),
                                       std::numeric_limits<double>::infinity());
-  const long double arithmetic_pad = 16.0L * std::numeric_limits<double>::epsilon() *
+  const long double arithmetic_pad = bound.signed_pad *
       (1.0L + std::abs(raw.log_norm) + 2.0L * std::abs(log_gain));
   out.log_norm_lower = std::nextafter(static_cast<double>(
       center + 2.0L * std::log1p(-static_cast<long double>(rho)) - arithmetic_pad),
@@ -123,16 +126,17 @@ inline NormGainQuality make_norm_gain_quality_for_gain(const StageQuality& raw,
 
 // Preserve the original two-argument gain selection and all its guards.
 inline NormGainQuality make_norm_gain_quality(const StageQuality& raw,
-                                               std::uint64_t amplitudes) {
+                                               std::uint64_t amplitudes,
+                                               const NumericBound& bound) {
   NormGainQuality out;
   const auto& m = raw.moments;
-  if (invalid_gain_input(raw, amplitudes)) return out;
+  if (invalid_gain_input(raw, amplitudes, bound)) return out;
 
   const long double n = m.n, o = m.o;
   const long double requested = std::sqrt(n / o);
   if (!(requested >= std::numeric_limits<float>::min()) ||
       requested > std::numeric_limits<float>::max()) return out;
-  return make_norm_gain_quality_for_gain(raw, amplitudes, static_cast<float>(requested));
+  return make_norm_gain_quality_for_gain(raw, amplitudes, static_cast<float>(requested), bound);
 }
 
 }  // namespace compqsim::compression

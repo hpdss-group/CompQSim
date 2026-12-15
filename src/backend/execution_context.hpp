@@ -25,7 +25,10 @@
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
 #include "compression/block_format.hpp"
+#include "compression/compression_env.hpp"
+#include "compression/error_control.hpp"
 #include "compression/stage_fidelity.hpp"
+#include "compression/numeric_bound.hpp"
 #include "planner/execution_plan.hpp"
 
 namespace compqsim {
@@ -51,6 +54,13 @@ struct CompressionStageConfig {
   stage_fidelity::AffineOffer affine;
   double energy_lower_bound = 0.;
   std::uint64_t amplitudes = 0;
+  compression::NumericBound numeric_bound;
+};
+
+struct CrossCardAliasProposal {
+  std::size_t slot = 0;
+  compression::BlockQuality quality;
+  BlockId owner = 0;
 };
 
 class ExecutionContext {
@@ -119,11 +129,26 @@ class ExecutionContext {
   virtual bool poll_persists() = 0;
   // 从工作集起始处读取字节(查询侧单块解码用)。
   virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
+  // Read a bounded amplitude range for cross-card alias quality measurement.
+  virtual void read_workspace_range(std::uint64_t first_amplitude, std::byte* out,
+                                    std::uint64_t bytes) {
+    if (first_amplitude != 0)
+      throw std::logic_error("compqsim: range workspace read is unavailable");
+    read_workspace(out, bytes);
+  }
   // 等待生产流及其依赖完成(载荷完成边界);后继组独立门流可继续执行。
   virtual void synchronize() = 0;
 
   // Reserve stage quality records and install the window offer together.
   virtual void begin_compression_stage(const CompressionStageConfig& stage) = 0;
+  // Diagnostic gate-norm audit (COMPQSIM_NORM_AUDIT); default no-op/zero cost.
+  virtual bool norm_audit_enabled() const noexcept { return false; }
+  virtual void audit_begin_gate_group() {}
+  virtual void audit_end_gate_group() {}
+  virtual void audit_take_gate_energies(double& before, double& after) {
+    before = 0.0;
+    after = 0.0;
+  }
   virtual bool native_structure_enabled() const noexcept { return false; }
   virtual std::optional<stage_fidelity::CertifiedStageLimits> certified_stage_limits() const {
     return std::nullopt;
@@ -134,6 +159,21 @@ class ExecutionContext {
                                            std::uint64_t, std::uint64_t) {}
   virtual void observe_orbit_alias_group(std::uint64_t, const BlockId*, std::size_t) {}
   virtual void finalize_orbit_alias_group(std::uint64_t, std::vector<compression::CompressedBlock>&) {}
+  // Cross-card aliases created in an earlier stage keep their owner packet in
+  // this context until the aliases are consumed by the next stage.
+  virtual void configure_cross_card_alias(bool) {}
+  virtual void replace_remote_alias_owners(std::vector<compression::CompressedBlock>) {}
+  virtual const compression::CompressedBlock* remote_alias_owner(BlockId) const {
+    return nullptr;
+  }
+  // Re-certify the whole group against its saved incoming balance after
+  // replacing selected slots with measured cross-card alias candidates.
+  virtual std::size_t finalize_cross_card_alias_group(
+      std::uint64_t, std::vector<compression::CompressedBlock>&,
+      const std::vector<CrossCardAliasProposal>&, std::uint64_t, std::uint64_t,
+      std::uint32_t) {
+    return 0;
+  }
   virtual void apply_orbit_alias(std::uint64_t, const compression::OrbitAliasParams&) {
     throw std::logic_error("compqsim: orbit aliases require the HIP backend");
   }
@@ -156,13 +196,25 @@ class ExecutionContext {
 //   漏链 compqsim_hip 即构建期 undefined reference。
 // 创建时按计划最大工作集位宽分配并检查设备预算
 // (来源 = min(device_memory_budget_mb, 当前空闲 − 保留余量),超限列明细)。
-std::unique_ptr<ExecutionContext> create_execution_context(const Options& options,
-                                                            const ExecutionPlan& plan);
+std::unique_ptr<ExecutionContext> create_execution_context(
+    const Options& options, const ExecutionPlan& plan,
+    const std::vector<compression::TemplateHintRecipe>& template_hints = {});
 
 // 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
 // Runtime 的资源)。链接期选择语义同上。
 std::unique_ptr<ExecutionContext> create_query_context(const Options& options,
                                                         const StateLayout& layout);
+
+// Deterministic context-memory estimate for explicit budgets. Used by startup
+// validation and by the context allocator (single profile implementation).
+struct ContextMemoryEstimate {
+  std::uint64_t device_bytes = 0;
+  std::uint64_t host_bytes = 0;
+  std::size_t batch_width = 0;
+  bool second_bank = false;
+};
+ContextMemoryEstimate estimate_context_memory(const Options& options,
+                                              const ExecutionPlan& plan);
 
 // 可见设备数(HIP 构建来自 hipGetDeviceCount;stub 返回 0)。设备绑定
 // 在进入执行/查询上下文前经 resolve_device_id 一次性解析。

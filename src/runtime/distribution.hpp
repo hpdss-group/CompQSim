@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -17,6 +18,22 @@
 #include "runtime/window_scheduler.hpp"
 
 namespace compqsim {
+
+// Per-stage upper bound on the blocks any single rank can hold:
+// ceil(group_count / ranks) * blocks_per_group. The executor never splits a
+// group, so this is the exact upper bound used by the numeric certificate.
+inline std::uint64_t stage_block_bound(const StateLayout& layout,
+                                       const std::vector<std::uint32_t>& inner, int ranks) {
+  if (ranks < 1) throw std::invalid_argument("compqsim: stage_block_bound ranks < 1");
+  BlockGroupIterator it(layout, inner);
+  const std::uint64_t groups = it.group_count();
+  const std::uint64_t per_rank =
+      (groups + static_cast<std::uint64_t>(ranks) - 1) / static_cast<std::uint64_t>(ranks);
+  if (per_rank != 0 && it.blocks_per_group() >
+                           std::numeric_limits<std::uint64_t>::max() / per_rank)
+    throw std::overflow_error("compqsim: stage block bound overflows");
+  return per_rank * it.blocks_per_group();
+}
 
 class StageDistribution {
  public:

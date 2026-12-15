@@ -20,6 +20,7 @@
 #include <sys/random.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace compqsim::backend::hip {
 namespace {
@@ -32,6 +33,17 @@ using native_codec::detail::TPB;
 using native_codec::detail::d_QABS_4;
 
 bool enabled(const char* key) {
+  // Production algorithm selection is compiled in. Environment variables remain
+  // only for diagnostics (receipts/key replay) and A/B study toggles.
+  const std::string_view name(key);
+  static constexpr std::string_view production[] = {
+      "COMPQSIM_REAL_WIRE", "COMPQSIM_INDEX_TEMPLATE", "COMPQSIM_TEMPLATE_SCREEN",
+      "COMPQSIM_PROOF_REAL_DITHER", "COMPQSIM_PROOF_REAL_DITHER_FAST_RATE",
+      "COMPQSIM_PROOF_REAL_DITHER_FUSE_RELOAD", "COMPQSIM_PROOF_REAL_DITHER_RECODE",
+      "COMPQSIM_PROOF_SHARED_QUANT", "COMPQSIM_PFPL_RICE", "COMPQSIM_PFPL_PREDICT",
+      "COMPQSIM_DITHER_MOMENT_NOMINATION"};
+  for (const auto entry : production)
+    if (name == entry) return true;
   const auto* value=std::getenv(key);
   return value && std::strcmp(value,"1")==0;
 }
@@ -115,7 +127,8 @@ bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
   if (!std::isfinite(m.m.mr) || !std::isfinite(m.m.mi)) return false;
   // Use the same outward-rounded residual and incoming credit as the stage.
   return m.n>0. && m.m.q>0. && compression::unified_window::guarded_proposal_accepts(
-      {m.n,m.m.q,m.m.e},0.L,0.L,offer.norm_lo,offer.norm_hi,offer.credit,offer.residual_cap);
+      {m.n,m.m.q,m.m.e},0.L,0.L,offer.norm_lo,offer.norm_hi,offer.credit,offer.residual_cap,
+      nullptr,offer.bound);
 }
 }
 
@@ -127,25 +140,28 @@ bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
 
 struct NativeStructureCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
-  Impl(std::size_t count,hipStream_t queue)
+  Impl(std::size_t count,hipStream_t queue,
+       std::vector<compression::TemplateHintRecipe> template_hints)
       : count(count), real_workspace(count,queue,enabled("COMPQSIM_REAL_WIRE")),
         prekey_route(count,queue,enabled("COMPQSIM_INDEX_TEMPLATE"),bool(real_workspace.encoder)),
-        results(count) {}
+        results(count), template_hints(std::move(template_hints)) {}
 
   const std::size_t count;
   real_codec::Workspace real_workspace;
   RealPrekeyRoute prekey_route;
   unsigned shared_real=0, shared_generic=0, shared_unpriced=0;
   unsigned shared_real_fallback=0, shared_real_encoded=0;
-  Offer offer{0.,1.,1.};
+  Offer offer{0.,1.,1.,-1.L,0.L,{}};
   std::vector<PlanarEncodeResult> results;
+  std::vector<compression::TemplateHintRecipe> template_hints;
   std::size_t shadow_stage=std::numeric_limits<std::size_t>::max(), shadow_window=0;
 };
 
-NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stream)
-    : impl_(std::make_unique<Impl>(capacity,stream)) {
+NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stream,
+                                           std::vector<compression::TemplateHintRecipe> template_hints)
+    : impl_(std::make_unique<Impl>(capacity,stream,std::move(template_hints))) {
   if (enabled("COMPQSIM_INDEX_TEMPLATE"))
-    impl_->templates=std::make_unique<TemplateEngine>(capacity,stream);
+    impl_->templates=std::make_unique<TemplateEngine>(capacity,stream,std::move(impl_->template_hints));
 }
 NativeStructureCodec::~NativeStructureCodec()=default;
 

@@ -458,7 +458,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
 inline bool fast_real_reload_enabled() {
   static const bool fast_reload=[] {
     const auto* value=std::getenv("COMPQSIM_PROOF_REAL_DITHER_FAST_RELOAD");
-    const bool active=value && value[0]=='1' && value[1]=='\0';
+    const bool active=!value || (value[0]=='1' && value[1]=='\0');
     if (active) std::fprintf(stderr,"PROOF_REAL_FAST_RELOAD active=1\n");
     return active;
   }();
@@ -471,7 +471,7 @@ inline bool fast_real_reload_enabled() {
 inline bool fast_real_math_enabled() {
   static const bool enabled=[] {
     const auto* active=std::getenv("COMPQSIM_PROOF_REAL_DITHER_FAST_MATH");
-    const bool use_fast=active && active[0]=='1' && active[1]=='\0';
+    const bool use_fast=!active || (active[0]=='1' && active[1]=='\0');
     if (use_fast) std::fprintf(stderr,"PROOF_REAL_FAST_MATH active=1\n");
     return use_fast;
   }();

@@ -15,7 +15,6 @@
       -DCMAKE_HIP_COMPILER=/opt/dtk-26.04/llvm/bin/clang++ \
       -DCMAKE_HIP_ARCHITECTURES=gfx936 -DCOMPQSIM_WITH_MPI=ON
     cmake --build --preset hip-release --target compqsim_circuit_bench compqsim_reference_export -j8
-    source benchmark/circuit/configs/stage-gain-native.env
     mpirun -np 1 build/hip-release/compqsim_circuit_bench \
       --qasm circuit.qasm --meta circuit.meta \
       --codec native --fidelity-profile rss-aos --fidelity-budget .001 \

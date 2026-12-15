@@ -3,6 +3,7 @@
 
 #include "compression/compensated_response.hpp"
 #include "compression/norm_gain.hpp"
+#include "compression/numeric_bound.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,9 +14,10 @@
 namespace {
 namespace ec = compqsim::compression;
 using C = std::complex<float>;
+inline ec::NumericBound test_bound() { return ec::numeric_bound(16, 64, 1); }
 
 ec::StageQuality quality(const std::vector<C>& input, const std::vector<C>& output) {
-  return ec::summarize_quality({ec::measure_block_quality(input.data(), output.data(), input.size())});
+  return ec::summarize_quality({ec::measure_block_quality(input.data(), output.data(), input.size())}, test_bound());
 }
 
 std::vector<C> multiply(const std::vector<C>& values, float gain, bool flush = false) {
@@ -35,26 +37,26 @@ std::vector<C> multiply(const std::vector<C>& values, float gain, bool flush = f
 TEST_CASE("norm gain preserves identity and models the actual FP32 gain",
           "[compression][norm_gain]") {
   const std::vector<C> identity{{1,0}, {0,std::numeric_limits<float>::denorm_min()}};
-  const auto unchanged = ec::make_norm_gain_quality(quality(identity, identity), identity.size());
+  const auto unchanged = ec::make_norm_gain_quality(quality(identity, identity), identity.size(), test_bound());
   REQUIRE(unchanged.valid);
   CHECK(unchanged.gain == 1);
   CHECK(unchanged.alpha_roundoff == 0);
   CHECK(multiply(identity, unchanged.gain, true) == identity);
-  const auto rounded = ec::make_norm_gain_quality(quality({{1,0}}, {{1.1f,0}}), 1);
+  const auto rounded = ec::make_norm_gain_quality(quality({{1,0}}, {{1.1f,0}}), 1, test_bound());
   REQUIRE(rounded.valid);
   CHECK(rounded.gain == float(1/double(1.1f)));
   CHECK(rounded.nominal.log_norm != 0);
   const auto actual = quality({{1,0}}, multiply({{1.1f,0}}, rounded.gain));
   CHECK(actual.log_norm >= rounded.log_norm_lower);
   CHECK(actual.log_norm <= rounded.log_norm_upper);
-  const auto explicit_gain = ec::make_norm_gain_quality_for_gain(quality({{1,0}}, {{.75f,0}}), 1, 1.25f);
+  const auto explicit_gain = ec::make_norm_gain_quality_for_gain(quality({{1,0}}, {{.75f,0}}), 1, 1.25f, test_bound());
   REQUIRE(explicit_gain.valid);
   const auto explicit_input = quality({{1,0}}, {{.75f,0}});
-  CHECK_FALSE(ec::make_norm_gain_quality_for_gain(explicit_input, 0, 1.25f).valid);
-  CHECK_FALSE(ec::make_norm_gain_quality_for_gain(explicit_input, 1, 0).valid);
+  CHECK_FALSE(ec::make_norm_gain_quality_for_gain(explicit_input, 0, 1.25f, test_bound()).valid);
+  CHECK_FALSE(ec::make_norm_gain_quality_for_gain(explicit_input, 1, 0, test_bound()).valid);
   CHECK(explicit_gain.nominal.moments.o == .87890625);
   CHECK(explicit_gain.nominal.moments.e == .00390625);
-  const auto phase = ec::make_norm_gain_quality(quality({{1,0}}, {{0,2}}), 1);
+  const auto phase = ec::make_norm_gain_quality(quality({{1,0}}, {{0,2}}), 1, test_bound());
   REQUIRE(phase.valid);
   CHECK(phase.nominal.alpha == 0);
   CHECK(phase.nominal.moments.e == 2);
@@ -70,7 +72,7 @@ TEST_CASE("gain bounds actual float multiplication including subnormal flushing"
     const std::vector<C> input = flush ? multiply(output, 2)
         : std::vector<C>{{.25f,.5f}, {-.75f,.125f}, {.375f,-.5f}};
     const auto raw = quality(input, output);
-    const auto gained = ec::make_norm_gain_quality(raw, input.size());
+    const auto gained = ec::make_norm_gain_quality(raw, input.size(), test_bound());
     REQUIRE(gained.valid);
     const auto actual = quality(input, multiply(output, gained.gain, flush));
     REQUIRE(actual.valid);
@@ -83,10 +85,10 @@ TEST_CASE("gain bounds actual float multiplication including subnormal flushing"
   }
   auto inconsistent = quality({{1,0}}, {{2,0}});
   inconsistent.moments.e = 0;
-  CHECK_FALSE(ec::make_norm_gain_quality(inconsistent, 1).valid);
+  CHECK_FALSE(ec::make_norm_gain_quality(inconsistent, 1, test_bound()).valid);
   inconsistent = quality({{1,0}}, {{2,0}});
   inconsistent.moments.e = std::nextafter(inconsistent.moments.e, 0.);
-  REQUIRE(ec::make_norm_gain_quality(inconsistent, 1).valid);
+  REQUIRE(ec::make_norm_gain_quality(inconsistent, 1, test_bound()).valid);
   const float subnormal = std::numeric_limits<float>::denorm_min();
-  CHECK_FALSE(ec::make_norm_gain_quality(quality({{2*subnormal,0}}, {{subnormal,0}}), 1).valid);
+  CHECK_FALSE(ec::make_norm_gain_quality(quality({{2*subnormal,0}}, {{subnormal,0}}), 1, test_bound()).valid);
 }

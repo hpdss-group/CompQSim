@@ -9,11 +9,6 @@
 
 namespace compqsim::compression {
 
-inline bool triangle_comparison_requested() {
-  const auto* mode = std::getenv("COMPQSIM_COMPARE_TRIANGLE");
-  return mode && mode[0]=='1' && mode[1]=='\0';
-}
-
 inline bool shadow_debit_enabled() {
   static const bool enabled = [] {
     const auto* flag = std::getenv("COMPQSIM_SHADOW_DEBIT");

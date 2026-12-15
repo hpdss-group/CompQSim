@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <cmath>
+#include <unistd.h>
 #include <random>
 #include <string>
 #include <vector>
@@ -95,7 +97,7 @@ Circuit layered_random_circuit(std::size_t n, unsigned layers, unsigned seed) {
 // 且驱动强制每块 exactly-once —— 总数吻合即每组恰执行一次;某 Stage 的
 // 组数 ≥ R 时,鸽笼保证 ≥R 个 executor 各实际执行。
 std::uint64_t expected_groups_total(const Circuit& circuit, const Options& options) {
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, world().size);
   std::uint64_t groups = 0;
   for (const auto& stage : p.stages) {
     const compqsim::BlockGroupIterator it(p.layout, stage.inner);
@@ -117,7 +119,7 @@ TEST_CASE("alternate deterministic executor policy yields identical results", "[
   options.block_qubits = 3;
   options.group_qubits = 5;
 
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, w.size);
   REQUIRE(p.layout.num_blocks() >= 2 * static_cast<std::uint64_t>(w.size));
 
   auto baseline = compqsim::simulate(circuit, options);
@@ -172,7 +174,7 @@ TEST_CASE("forced-sharding random circuits match the cpu reference", "[dist][exe
     options.block_qubits = b;
     options.group_qubits = b + 2;
 
-    const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+    const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, w.size);
     REQUIRE(p.layout.num_blocks() >= 2 * static_cast<std::uint64_t>(w.size));
 
     auto result = compqsim::simulate(circuit, options);
@@ -200,7 +202,7 @@ TEST_CASE("execution covers each planned group exactly once with exact results",
   options.block_qubits = 3;
   options.group_qubits = 5;  // num_blocks = 64,组数充足(group_count ≥ R)
 
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options);
+  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, w.size);
   std::uint64_t total_groups = 0;
   std::uint64_t min_groups_per_stage = ~std::uint64_t{0};
   std::vector<std::uint64_t> stage_base;  // 每 Stage 组 id 的起始偏移
@@ -389,8 +391,9 @@ TEST_CASE("compressed exchange preserves raw H and complete packets across ranks
   const auto storage = result.storage_summary();
   CHECK(storage.raw_state_bytes == (std::uint64_t{8} << 14));
   CHECK(storage.serialized_state_bytes == storage.payload_bytes +
-      21 * (storage.raw_blocks + storage.zero_blocks) + 47 * storage.planar_blocks +
-      29 * storage.interleaved_blocks + storage.state_metadata_bytes);
+      20 * (storage.raw_blocks + storage.zero_blocks + storage.template_blocks) +
+      28 * (storage.generic_blocks + storage.real_blocks) +
+      41 * storage.alias_blocks + storage.state_metadata_bytes);
   REQUIRE_FALSE(result.stats().compression_trials.empty());
   CHECK(storage.serialized_state_bytes == result.stats().compression_trials.back().stored_bytes);
 #if COMPQSIM_PROFILING
@@ -501,6 +504,235 @@ TEST_CASE("result batch and z-expectation boundaries", "[dist][query]") {
   REQUIRE_THROWS_AS(result.z_expectation({0, 6}), std::invalid_argument);
   REQUIRE_THROWS_AS(result.z_expectation({2, 2}), std::invalid_argument);
   CHECK(std::abs(result.z_expectation({}) - 1.0) <= compqsim::test::kFp32Short.l2);
+}
+
+
+TEST_CASE("startup failures are collective and leave the session reusable",
+          "[dist][startup][config]") {
+  const World w = world();
+  if (w.size < 2) return;
+  const Circuit circuit = CircuitBuilder(4).h(0).cnot(0, 3).t(1).build();
+  Options base;
+  base.codec = "native";
+  base.block_qubits = 2;
+  base.group_qubits = 4;
+  const auto expect_uniform = [&](const Options& local, const char* needle) {
+    bool threw = false;
+    std::string message;
+    try {
+      auto result = compqsim::simulate(circuit, local);
+      (void)result;
+    } catch (const compqsim::UniformConfigError& error) {
+      threw = true;
+      message = error.what();
+    } catch (const std::exception& error) {
+      FAIL("non-uniform startup failure: " << error.what());
+    }
+    REQUIRE(threw);
+    if (needle) CHECK(message.find(needle) != std::string::npos);
+  };
+
+  // One rank has an invalid local option; every rank still throws the same
+  // collective configuration error instead of waiting in a later collective.
+  {
+    Options local = base;
+    if (w.rank == 0) local.block_qubits = 64;
+    expect_uniform(local, nullptr);
+  }
+  // One rank is missing its hints file.
+  {
+    Options local = base;
+    if (w.rank == 0) local.template_hints_path = "/definitely/missing-hints";
+    expect_uniform(local, "template hints");
+  }
+  // Raw and Native mixed across ranks (plan/config digest mismatch).
+  {
+    Options local = base;
+    local.codec = (w.rank % 2 == 0) ? "raw" : "native";
+    expect_uniform(local, nullptr);
+  }
+  // Same hints path string but different file content per process. Each process
+  // sees its own file through the per-process /proc/self/fd link.
+  {
+    char template_path[] = "/tmp/compqsim_hint_XXXXXX";
+    const int fd = ::mkstemp(template_path);
+    REQUIRE(fd >= 0);
+    // One stage (cut = b + inner = 2 + 1); ranks differ only by a trailing
+    // space, so both files parse and the content hash must diverge.
+    const std::string content = (w.rank % 2 == 0) ? "1 3 8 0\n" : "1 3 8 0 \n";
+    REQUIRE(::write(fd, content.data(), content.size()) ==
+            static_cast<ssize_t>(content.size()));
+    ::lseek(fd, 0, SEEK_SET);
+    REQUIRE(::dup2(fd, 101) == 101);
+    ::close(fd);
+    Options local = base;
+    local.template_hints_path = "/proc/self/fd/101";
+    expect_uniform(local, "digest mismatch");
+    ::unlink(template_path);
+  }
+  // The execution session stays reusable after all rejected startups.
+  {
+    auto result = compqsim::simulate(circuit, base);
+    CHECK(std::abs(result.norm() - 1.0) <=
+          compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
+    CHECK(std::abs(result.amplitude(0) - C(std::sqrt(0.5), 0.0)) <=
+          compqsim::test::fp32_tolerance(circuit.ops.size()).atol);
+  }
+}
+
+
+TEST_CASE("cross-card orbit alias resolves its remote owner in queries",
+          "[dist][alias][cross-card]") {
+  const World w = world();
+  const Circuit circuit = compqsim::load_qasm2(
+      std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/h.qasm");
+  Options options;
+  options.codec = "native";
+  options.block_qubits = 16;
+  // Eight groups give earlier-window owners for np<8; a single window cannot
+  // satisfy the owner_group < window.first_group condition.
+  options.group_qubits = 17;
+  auto result = compqsim::simulate(circuit, options);
+  REQUIRE(result.num_qubits() == 20);
+  const auto storage = result.storage_summary();
+  if (w.size < 8) CHECK(storage.alias_blocks > 0);
+  if (w.size > 1 && w.size < 8)
+    CHECK(result.stats().aliases_cross_rank_committed > 0);
+  CHECK(result.stats().aliases_committed >=
+        result.stats().aliases_cross_rank_committed);
+  CHECK(result.stats().aliases_committed >= storage.alias_blocks);
+  const double uniform = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 20));
+  const std::uint64_t last = (std::uint64_t{1} << 20) - 1;
+  // One sample per block exercises every local and remote-alias block path.
+  for (std::uint64_t block = 0; block < (std::uint64_t{1} << 4); ++block) {
+    const std::uint64_t index = (block << 16) + 12345;
+    CAPTURE(index);
+    CHECK(std::abs(std::abs(result.amplitude(index)) - uniform) <=
+          compqsim::test::kFp32Short.atol);
+  }
+  CHECK(std::abs(std::abs(result.amplitude(last)) - uniform) <=
+        compqsim::test::kFp32Short.atol);
+  const std::vector<C> batch = result.amplitudes({last, 0, last / 2});
+  REQUIRE(batch.size() == 3);
+  CHECK(std::abs(batch[0] - result.amplitude(last)) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(std::abs(result.norm()) - 1.0) <= compqsim::test::kFp32Short.l2);
+  for (const std::uint32_t q : {std::uint32_t{0}, std::uint32_t{16},
+                                std::uint32_t{17}, std::uint32_t{19}}) {
+    CHECK(std::abs(result.z_expectation({q})) <= compqsim::test::kFp32Short.atol);
+  }
+}
+
+
+TEST_CASE("native phase-template hints preserve the analytic phase state",
+          "[dist][native][phase-template]") {
+  const auto circuit = compqsim::load_qasm2(
+      std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/phase.qasm");
+  Options options;
+  options.codec = "native";
+  options.block_qubits = 16;
+  options.group_qubits = 18;
+  options.template_hints_path =
+      std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/phase.hints";
+  auto result = compqsim::simulate(circuit, options);
+  const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 20));
+  const double pi = std::acos(-1.0);
+  const C expected0 = std::polar(magnitude, -pi / 8.0);
+  const C expected1 = std::polar(magnitude, pi / 8.0);
+  const std::uint64_t last = (std::uint64_t{1} << 20) - 1;
+  for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last, last - 1}) {
+    CAPTURE(index);
+    const C expected = (index & 1u) ? expected1 : expected0;
+    CHECK(std::abs(result.amplitude(index) - expected) <=
+          compqsim::test::kFp32Short.atol);
+  }
+  CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
+  const auto storage = result.storage_summary();
+  CHECK(storage.block_count == 16);
+  CHECK(storage.template_blocks > 0);
+}
+
+
+TEST_CASE("30-qubit GHZ analytic reference matches b16/g22 geometry",
+          "[dist][extended][analytic]") {
+  const World w = world();
+  if (w.size != 1) return;  // Data-volume regression; multi-rank coverage is elsewhere.
+  CircuitBuilder builder(30);
+  builder.h(0);
+  for (std::uint32_t q = 0; q + 1 < 30; ++q) builder.cnot(q, q + 1);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "native";
+  options.block_qubits = 16;
+  options.group_qubits = 22;
+  auto result = compqsim::simulate(circuit, options);
+  const double inv = std::sqrt(0.5);
+  const std::uint64_t last = (std::uint64_t{1} << 30) - 1;
+  CHECK(std::abs(result.amplitude(0) - C(inv, 0.0)) <=
+        compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.amplitude(last) - C(inv, 0.0)) <=
+        compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.amplitude(1)) <= compqsim::test::kFp32Short.atol);
+  CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
+  const auto storage = result.storage_summary();
+  CHECK(storage.block_count == 16384);
+  // Exact orbit aliases may replace template/zero mates; every block is one
+  // of the three structured forms and the amplitudes above already passed.
+  CHECK(storage.zero_blocks + storage.template_blocks + storage.alias_blocks == 16384);
+}
+
+
+TEST_CASE("30-qubit uniform analytic state matches b16/g22 geometry",
+          "[dist][extended][analytic]") {
+  const World w = world();
+  if (w.size != 1) return;
+  CircuitBuilder builder(30);
+  for (std::uint32_t q = 0; q < 30; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "native";
+  options.block_qubits = 16;
+  options.group_qubits = 22;
+  auto result = compqsim::simulate(circuit, options);
+  const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 30));
+  const std::uint64_t last = (std::uint64_t{1} << 30) - 1;
+  for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last / 3, last}) {
+    CAPTURE(index);
+    CHECK(std::abs(std::abs(result.amplitude(index)) - magnitude) <=
+          compqsim::test::kFp32Short.atol);
+  }
+  CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
+  const auto storage = result.storage_summary();
+  CHECK(storage.block_count == 16384);
+  CHECK(storage.template_blocks + storage.zero_blocks + storage.alias_blocks == 16384);
+}
+
+
+TEST_CASE("b<=16 alias tracks local and cross-card owners",
+          "[dist][alias][geometry]") {
+  const World w = world();
+  CircuitBuilder builder(13);
+  for (std::uint32_t q = 0; q < 13; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "native";
+  options.block_qubits = 10;
+  options.group_qubits = 11;
+  auto result = compqsim::simulate(circuit, options);
+  const auto storage = result.storage_summary();
+  if (w.size <= 2) CHECK(storage.alias_blocks > 0);
+  if (w.size == 2) CHECK(result.stats().aliases_cross_rank_committed > 0);
+  CHECK(result.stats().aliases_committed >=
+        result.stats().aliases_cross_rank_committed);
+  CHECK(result.stats().aliases_committed >= storage.alias_blocks);
+  const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 13));
+  const std::uint64_t last = (std::uint64_t{1} << 13) - 1;
+  for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last}) {
+    CAPTURE(index);
+    // Full complex amplitude (not only magnitude): the alias rotation must
+    // preserve phase as well as modulus.
+    CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-4);
+  }
+  CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
 }
 
 // 契约负例:digest 校验仅存在于契约检查构建(Debug/显式开启),

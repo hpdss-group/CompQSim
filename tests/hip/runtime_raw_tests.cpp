@@ -81,7 +81,7 @@ struct BlockedRun {
 
 // 驱动级组合(与 simulate 生产路径同一 execute_distributed;R=1 分片)。
 BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
-  const ExecutionPlan p = plan(circuit, options);
+  const ExecutionPlan p = plan(circuit, options, 1);
   auto context = compqsim::create_execution_context(options, p);
   compqsim::CompressedState state(p.layout, 0, 1);
   initialize_state(state, options, *context);
@@ -104,13 +104,13 @@ TEST_CASE("completed raw stages count every payload and envelope without initial
           "[runtime][raw][stage-storage]") {
   const Circuit circuit = CircuitBuilder(3).cnot(0, 1).cnot(0, 2).t(1).build();
   const Options options = make_options(1, 2);
-  const auto planned = plan(circuit, options);
+  const auto planned = plan(circuit, options, 1);
   REQUIRE(planned.stages.size() >= 2);
   const auto run = run_blocked(circuit, options);
   const auto& stages = run.context->stats().stage_storage;
   REQUIRE(stages.size() == planned.stages.size());
   const std::uint64_t raw_bytes = (std::uint64_t{1} << 3) * sizeof(StateAmplitude);
-  const std::uint64_t stored_bytes = raw_bytes + planned.layout.num_blocks() * 21;
+  const std::uint64_t stored_bytes = raw_bytes + planned.layout.num_blocks() * 20;
   for (std::size_t i = 0; i < stages.size(); ++i) {
     CHECK(stages[i].stage == i);
     CHECK(stages[i].raw_bytes == raw_bytes);
@@ -140,7 +140,7 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
   // 计划覆盖(契约),物化/H2D 只钉下界与整块对齐 —— 精确计数随驻留
   // 策略(跨段缓存/持久化/直拷)属实现形状,不钉。
 #if COMPQSIM_PROFILING
-  const ExecutionPlan p = plan(circuit, options);
+  const ExecutionPlan p = plan(circuit, options, 1);
   const auto& stats = run.context->stats();
   CHECK(stats.stages == p.stages.size());
   std::uint64_t expect_groups = 0;
@@ -167,7 +167,7 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
   const Circuit circuit = CircuitBuilder(3).cnot(0, 1).cnot(0, 2).t(1).build();
   const Options options = make_options(1, 2);
 
-  const ExecutionPlan p = plan(circuit, options);
+  const ExecutionPlan p = plan(circuit, options, 1);
   // mixing 高位 {1} 与 {2} 不能同段(b=1,g=2 ⇒ |inner|≤1)→ 必然分段
   //(写回→再物化);t(1) 为对角门不参与分段。不钉确切段数(分裂形状)。
   REQUIRE(p.stages.size() >= 2);
@@ -212,7 +212,7 @@ TEST_CASE("published outputs survive subsequent group encodes", "[runtime][raw]"
   // 按实际长度独立分配的池缓冲,使持久输出不被临时编码缓冲复用波及。
   const Circuit circuit = CircuitBuilder(4).h(0).cnot(0, 2).t(1).swap(1, 3).build();
   const Options options = make_options(2, 3);
-  const ExecutionPlan p = plan(circuit, options);
+  const ExecutionPlan p = plan(circuit, options, 1);
   auto context = compqsim::create_execution_context(options, p);
   compqsim::CompressedState state(p.layout, 0, 1);
   initialize_state(state, options, *context);
@@ -313,7 +313,7 @@ TEST_CASE("different block/group splits agree within tolerance", "[runtime][raw]
 TEST_CASE("capacity error at planning precedes context creation", "[runtime][raw]") {
   const Circuit circuit = CircuitBuilder(2).cnot(0, 1).build();
   const Options options = make_options(1, 1);
-  REQUIRE_THROWS_AS(plan(circuit, options), std::invalid_argument);
+  REQUIRE_THROWS_AS(plan(circuit, options, 1), std::invalid_argument);
   // 规划失败时不创建上下文(无设备分配)——异常即先行返回。
 }
 
@@ -329,7 +329,7 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
   // ——执行前验证在任何交换/提交之前抛出,状态保持已提交内容。
   const BlockedRun run = run_blocked(circuit, options);
   auto& state = const_cast<compqsim::CompressedState&>(run.state);
-  ExecutionPlan full = plan(circuit, options);
+  ExecutionPlan full = plan(circuit, options, 1);
   ExecutionPlan sabotaged;
   sabotaged.layout = full.layout;
   sabotaged.stages = full.stages;
@@ -367,7 +367,7 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
   options.host_memory_budget_mb = 1;
   options.device_memory_budget_mb = 8;
 
-  const ExecutionPlan p = plan(circuit, options);
+  const ExecutionPlan p = plan(circuit, options, 1);
   auto context = compqsim::create_execution_context(options, p);
   compqsim::CompressedState state(p.layout, 0, 1);
   const auto spills_before = compqsim::memory::MemoryManager::instance().device_spill_count();

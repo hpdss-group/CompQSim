@@ -9,6 +9,7 @@
 #include "backend/pauli_orbit_plan.hpp"
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
+#include "compression/numeric_bound.hpp"
 
 namespace compqsim::backend::hip::orbit_alias {
 
@@ -32,7 +33,8 @@ class Trial {
                     std::vector<compression::BlockQuality>& quality,
                     long double& credit, long double direction, long double lo, long double hi,
                     long double norm_slope,
-                    long double incoming_guarded_credit, long double stage_gain_cap);
+                    long double incoming_guarded_credit, long double stage_gain_cap,
+                    const compression::NumericBound& bound);
 
   void report() const;
   void release() noexcept;

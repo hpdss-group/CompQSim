@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 #include <utility>
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
@@ -74,8 +75,6 @@ extern "C" double compqsim_shadow_prepared_budget_e_upper() { return shadow_prep
 
 namespace {
 using compression::BlockQuality;
-using compression::PayloadLayout;
-using compression::PlaneKind;
 template<WorkspaceLayout InputLayout>
 __global__ void scan_components(ConstComplexView input, std::size_t n, Reduction* partial) {
   __shared__ Reduction shared[kThreads];
@@ -83,10 +82,13 @@ __global__ void scan_components(ConstComplexView input, std::size_t n, Reduction
   const std::size_t step = std::size_t(gridDim.x) * kThreads;
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + threadIdx.x; i < n; i += step) {
     const auto v = load<InputLayout>(input, i);
+    const unsigned x = __float_as_uint(v.x), y = __float_as_uint(v.y);
     local.flags[0] += !isfinite(v.x);
     local.flags[1] += !isfinite(v.y);
-    local.flags[2] += __float_as_uint(v.x) != 0;
-    local.flags[3] += __float_as_uint(v.y) != 0;
+    local.flags[2] += x != 0;
+    local.flags[3] += y != 0;
+    local.value[0] += double(v.x) * v.x + double(v.y) * v.y;
+    local.value[1] += unsigned((x & 0x7fffffffu) != 0) + unsigned((y & 0x7fffffffu) != 0);
   }
   finish_partial(local, shared, partial);
 }
@@ -117,23 +119,20 @@ struct EncodeScanViews {
   ConstComplexView inputs[Width];
 };
 
-// Eight items per lane at the normal 2048-amplitude tile size. The
-// original lane, block and real-before-imaginary FP64 order is preserved.
-template<std::size_t Width>
-__global__ void scan_encode_batch_kernel(EncodeScanViews<Width> views,
+// A partial tile covers at most 2048 amplitudes, so each packed 16-bit count
+// stays below 65536. The loop handles every legal block width, not only b=16.
+template<std::size_t Width, WorkspaceLayout InputLayout>
+__global__ void scan_encode_batch_kernel(EncodeScanViews<Width> views, std::size_t n,
                                         Reduction* partial) {
   static_assert(kThreads == 256);
   const unsigned tid = threadIdx.x;
-  const unsigned stride = gridDim.x * kThreads;
-  const unsigned first = blockIdx.x * kThreads + tid;
+  const std::size_t stride = std::size_t(gridDim.x) * kThreads;
   const auto input = views.inputs[blockIdx.y];
   double energy = 0.;
   unsigned invalid = 0, nonzero = 0, support = 0;
   // Packet flags preserve the sign of zero; density ignores it.
-  // Each packed 16-bit count is at most 2048 per tile, before unpacking.
-  #pragma unroll 4
-  for (unsigned r = 0; r < 8; ++r) {
-    const auto v = load<WorkspaceLayout::kAoS>(input, first + r * stride);
+  for (std::size_t i = std::size_t(blockIdx.x) * kThreads + tid; i < n; i += stride) {
+    const auto v = load<InputLayout>(input, i);
     const unsigned x = __float_as_uint(v.x), y = __float_as_uint(v.y);
     nonzero += unsigned(x != 0) | (unsigned(y != 0) << 16);
     invalid += unsigned(!isfinite(v.x)) | (unsigned(!isfinite(v.y)) << 16);
@@ -181,28 +180,13 @@ __global__ void scan_encode_batch_kernel(EncodeScanViews<Width> views,
   }
 }
 
-// batch_memory requires 65536 amplitudes: one 32-lane subgroup covers
-// all 32 partials. Earlier levels of the scalar tree would add only zeros.
-template<unsigned Fields, unsigned Counts>
-__device__ inline Reduction native_batch_sum(const Reduction* partial) {
-  const auto& x = partial[blockIdx.y * 32 + threadIdx.x];
-  Reduction sum{};
-  for (unsigned j = 0; j < Fields; ++j) {
-    double v = 0.0 + x.value[j];
-    for (int d = 16; d; d >>= 1) v += __shfl_xor(v, d, 32);
-    sum.value[j] = v;
-  }
-  for (unsigned j = 0; j < Counts; ++j) {
-    unsigned v = unsigned(x.flags[j]);
-    for (int d = 16; d; d >>= 1) v += __shfl_xor(v, d, 32);
-    sum.flags[j] = v;
-  }
-  return sum;
-}
-
-__global__ void reduce_final_encode_batch(const Reduction* partial, Reduction* out) {
-  const auto sum = native_batch_sum<2, 4>(partial);
-  if (!threadIdx.x) out[blockIdx.y] = sum;
+// Reduce one row of `blocks` partials per blockIdx.x into out[blockIdx.x].
+__global__ void reduce_batch_rows(const Reduction* partial, unsigned blocks, Reduction* out) {
+  __shared__ Reduction shared[kThreads];
+  Reduction local{};
+  const Reduction* row = partial + std::size_t(blockIdx.x) * blocks;
+  for (unsigned i = threadIdx.x; i < blocks; i += kThreads) combine(local, row[i]);
+  finish_partial(local, shared, out);
 }
 
 struct NativeQualityView {
@@ -214,30 +198,31 @@ struct NativeQualityViews {
   NativeQualityView blocks[Width]{};
 };
 
-template <std::size_t Width>
+template <WorkspaceLayout InputLayout>
+__global__ void chunk_moments(ConstComplexView input, const float2* reconstructed,
+                              std::size_t n, Reduction* partial) {
+  moments_partial<InputLayout, false>(input, reconstructed, n, partial);
+}
+
+template <WorkspaceLayout InputLayout>
+__global__ void chunk_residuals(ConstComplexView input, const float2* reconstructed,
+                                std::size_t n, QualityReduction quality, Reduction* partial) {
+  residuals_partial_value<InputLayout>(input, reconstructed, n, quality, partial);
+}
+
+template <std::size_t Width, WorkspaceLayout InputLayout>
 __global__ void moments_native_batch(NativeQualityViews<Width> views, std::size_t n, Reduction* partial) {
   const auto view = views.blocks[blockIdx.y];
-  moments_partial<WorkspaceLayout::kAoS, false>(
+  moments_partial<InputLayout, false>(
       view.original, view.reconstructed, n, partial + std::size_t(blockIdx.y) * gridDim.x);
   return;
 }
 
-template<bool Project>
-__global__ void finish_quality_native_batch(const Reduction* partial, QualityReduction* quality) {
-  const auto local = native_batch_sum<Project ? 5 : 3, Project ? 1 : 0>(partial);
-  if (threadIdx.x) return;
-  auto& result = quality[blockIdx.y];
-  if constexpr (Project) {
-    result.sums = local;
-    set_projection(result, local);
-  } else result.tail = local;
-}
-
-template <std::size_t Width>
+template <std::size_t Width, WorkspaceLayout InputLayout>
 __global__ void residuals_native_batch(NativeQualityViews<Width> views, std::size_t n,
                                        Reduction* partial, const QualityReduction* quality) {
   const auto view = views.blocks[blockIdx.y];
-  residuals_partial<WorkspaceLayout::kAoS>(
+  residuals_partial<InputLayout>(
       view.original, view.reconstructed, n, partial + std::size_t(blockIdx.y) * gridDim.x,
       quality + blockIdx.y);
   return;
@@ -339,6 +324,9 @@ struct PreparedBlock {
   bool has_scan = false;
   bool quality_ready = false;
   double bound = 0.;
+  bool multichunk_native = false;
+  std::uint32_t multichunk_length = 0;
+  float multichunk_bound = 0.f;
   double scan_ms = 0.0, encode_ms = 0.0, decode_ms = 0.0, quality_ms = 0.0;
 };
 
@@ -347,7 +335,9 @@ struct PreparedBlock {
 struct PlanarCodec::Impl {
   std::string codec;
   std::size_t n;
-  PayloadLayout layout;
+  std::size_t chunk_amplitudes;
+  std::uint32_t chunk_count;
+  bool multichunk;
   WorkspaceLayout workspace_layout;
   std::size_t native_values;
   const std::size_t batch_width;
@@ -356,6 +346,7 @@ struct PlanarCodec::Impl {
   unsigned blocks;
   std::uint64_t total_bytes = 0, host_bytes = 0;
   DeviceBuffer trial[2], packets[2], concat, reduction;
+  DeviceBuffer chunk_buffer, chunk_decoded, generic_payload, batch_scratch;
   std::array<PreparedBlock, PlanarCodec::kNativeBatchBlocks> prepared;
   std::size_t prepared_count = 0, next_prepared = 0;
   struct ReloadMeasurements {
@@ -363,7 +354,7 @@ struct PlanarCodec::Impl {
   } reload_measurements;
   PreparedBlock* current_prepared = nullptr;
   std::unique_ptr<native_codec::BatchCodecF32> scalar;
-  NativeProducerFence reload_ready;
+  NativeProducerFence reload_ready, encode_ready;
   std::array<std::unique_ptr<NativeBatchSlot>, kWorkerSlots> batch_slots;
   std::size_t validation_previews = 0, preview_raw_fallbacks = 0;
   PlanarWindowBudget window_budget;
@@ -373,36 +364,49 @@ struct PlanarCodec::Impl {
   bool unified_allows(long double n, long double q, long double error) const {
     namespace uw = compression::unified_window;
     return uw::guarded_proposal_accepts({n,q,error},window_budget.affine_direction,window_budget.affine_slope,
-        window_budget.norm_lo,window_budget.norm_hi,window_budget.credit,window_budget.stage_gain_cap);
+        window_budget.norm_lo,window_budget.norm_hi,window_budget.credit,window_budget.stage_gain_cap,
+        nullptr, window_budget.bound);
   }
   float credit_safe_half = 0.f;
   Impl(const std::string& name, std::size_t count, hipStream_t producing_stream,
        WorkspaceLayout working_layout, std::size_t width)
-      : codec(name), n(count), layout(working_layout == WorkspaceLayout::kSoA ? PayloadLayout::kPlanar : PayloadLayout::kAoS),
-        workspace_layout(working_layout), native_values(working_layout == WorkspaceLayout::kSoA ? count : 2 * count),
-        batch_width(width), stream(producing_stream), blocks(partial_count(count)) {
+      : codec(name), n(count),
+        chunk_amplitudes(std::min(count, std::size_t{1u << 16})),
+        chunk_count(compression::native_chunk_count(static_cast<std::uint32_t>(count))),
+        multichunk(chunk_count > 1), workspace_layout(working_layout),
+        native_values(2 * chunk_amplitudes), batch_width(width), stream(producing_stream),
+        blocks(partial_count(chunk_amplitudes)) {
     const auto expected = PlanarCodec::estimate_device_bytes(n, workspace_layout, codec, width);
     checked(hipGetDevice(&device), "get device");
-    if (workspace_layout == WorkspaceLayout::kSoA) {
-      for (auto& plane : trial) plane.allocate(std::uint64_t(n) * sizeof(float));
+    trial[0].allocate(std::uint64_t(chunk_amplitudes) * sizeof(float2));
+    if (workspace_layout == WorkspaceLayout::kSoA)
       concat.allocate(std::uint64_t(n) * sizeof(float2));
-    } else {
-      trial[0].allocate(std::uint64_t(n) * sizeof(float2));
-    }
     reduction.allocate(reduction_bytes(blocks));
     const auto requirements = native_memory(native_values);
     const auto capacity = requirements.packet_bytes;
     host_bytes = requirements.host_workspace_bytes;
     packets[0].allocate(capacity);
-    if (workspace_layout == WorkspaceLayout::kSoA) packets[1].allocate(capacity);
     if (capacity)
       scalar = std::make_unique<native_codec::BatchCodecF32>(native_values, 1, stream);
+    if (multichunk) {
+      // Per-chunk AoS staging and decoded reconstruction scratch.
+      chunk_buffer.allocate(std::uint64_t(native_values) * sizeof(float));
+      chunk_decoded.allocate(std::uint64_t(native_values) * sizeof(float));
+      // A whole-block persisted native payload is strictly smaller than Raw.
+      generic_payload.allocate(std::uint64_t(n) * sizeof(float2));
+    }
     total_bytes = trial[0].bytes + trial[1].bytes + concat.bytes + reduction.bytes +
                   packets[0].bytes + packets[1].bytes +
+                  chunk_buffer.bytes + chunk_decoded.bytes + generic_payload.bytes +
                   (scalar ? scalar->memory_requirements().workspace_bytes : 0);
     if (batch_width) {
       checked(hipEventCreateWithFlags(&reload_ready.event, hipEventDisableTiming),
               "allocate native batch producer fence");
+      if (!multichunk)
+        checked(hipEventCreateWithFlags(&encode_ready.event, hipEventDisableTiming),
+                "allocate native encode producer fence");
+      batch_scratch.allocate(batch_scratch_bytes(blocks));
+      total_bytes += batch_scratch.bytes;
       for (auto& slot : batch_slots) {
         slot = std::make_unique<NativeBatchSlot>(native_values,
                                                 packets_per_slot(workspace_layout, batch_width));
@@ -498,7 +502,9 @@ struct PlanarCodec::Impl {
     EncodeScanViews<Width> views{};
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       const auto input = inputs[i];
-      if (!input.aos)
+      const bool valid = workspace_layout == WorkspaceLayout::kSoA
+          ? input.real && input.imaginary : input.aos != nullptr;
+      if (!valid)
         throw std::invalid_argument("compqsim: null batch encode window input");
       views.inputs[i] = input;
     }
@@ -509,13 +515,15 @@ struct PlanarCodec::Impl {
     auto* reduced = partial + partials;
     const auto count = static_cast<unsigned>(inputs.size());
     const dim3 scan_grid(blocks, count);
-    if (n != 65536 || blocks != 32)
-      throw std::logic_error("compqsim: unexpected native scan geometry");
-    hipLaunchKernelGGL((scan_encode_batch_kernel<Width>), scan_grid, dim3(kThreads),
-                       0, stream, views, partial);
+    if (workspace_layout == WorkspaceLayout::kSoA)
+      hipLaunchKernelGGL((scan_encode_batch_kernel<Width, WorkspaceLayout::kSoA>), scan_grid,
+                         dim3(kThreads), 0, stream, views, n, partial);
+    else
+      hipLaunchKernelGGL((scan_encode_batch_kernel<Width, WorkspaceLayout::kAoS>), scan_grid,
+                         dim3(kThreads), 0, stream, views, n, partial);
     checked(hipGetLastError(), "batch encode scan launch");
-    hipLaunchKernelGGL(reduce_final_encode_batch, dim3(1, count), dim3(32), 0,
-                       stream, partial, reduced);
+    hipLaunchKernelGGL(reduce_batch_rows, dim3(count), dim3(kThreads), 0,
+                       stream, partial, blocks, reduced);
     checked(hipGetLastError(), "batch encode scan reduction launch");
     std::array<Reduction, Width> scans{};
     checked(hipMemcpyAsync(scans.data(), reduced, inputs.size() * sizeof(Reduction),
@@ -544,7 +552,7 @@ struct PlanarCodec::Impl {
   static bool fused_checks_enabled() {
     static const bool enabled = [] {
       const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_FUSED_CHECKS");
-      return value && std::string_view(value) == "1";
+      return !value || value[0] == '1';
     }();
     return enabled;
   }
@@ -587,8 +595,7 @@ struct PlanarCodec::Impl {
     const auto& checks = batch.checks;
     const auto count = batch.count;
     if (!count) return;
-    // Input staging is free after both workers have finished encoding.
-    auto& scratch = batch_slots[0]->inputs;
+    auto& scratch = batch_scratch;
     if (count * sizeof(Reduction) > scratch.bytes)
       throw std::logic_error("compqsim: native validation scratch exceeds batch allocation");
     auto* reduced = static_cast<Reduction*>(scratch.data);
@@ -622,56 +629,82 @@ struct PlanarCodec::Impl {
       throw std::logic_error("compqsim: fused native header and AoS quality candidates differ");
     if (!count) return;
 
-    // The prepared packet and true decoded data are separate allocations. The
-    // drained input staging can hold all independent per-block partials/results.
-    auto& scratch = batch_slots[0]->inputs;
+    // The prepared packet and true decoded data are separate allocations. A
+    // dedicated scratch block holds all per-block partials and quality rows.
+    auto& scratch = batch_scratch;
     const auto partial_count = count * blocks;
     const auto header_bytes = native_headers ? count * sizeof(Reduction) : 0;
-    if (partial_count * sizeof(Reduction) + count * sizeof(QualityReduction) + header_bytes > scratch.bytes)
+    const auto required = partial_count * sizeof(Reduction) + 2 * count * sizeof(Reduction) +
+        count * sizeof(QualityReduction) + header_bytes;
+    if (required > scratch.bytes)
       throw std::logic_error("compqsim: native quality scratch exceeds batch allocation");
+    static_assert(alignof(QualityReduction) >= alignof(Reduction));
     auto* partial = static_cast<Reduction*>(scratch.data);
-    auto* quality = reinterpret_cast<QualityReduction*>(partial + partial_count);
+    auto* rows = partial + partial_count;
+    auto* quality = reinterpret_cast<QualityReduction*>(rows + count);
+    auto* headers = reinterpret_cast<Reduction*>(quality + count);
     if (native_headers) {
-      static_assert(alignof(QualityReduction) >= alignof(Reduction));
-      auto* headers = reinterpret_cast<Reduction*>(quality + count);
       hipLaunchKernelGGL((validate_prepared_native<Width>), dim3(1, count), dim3(shadow_debit_enabled()?64:1),
                          0, stream, native_headers->inputs, native_values, headers);
       checked(hipGetLastError(), "fused prepared native header launch");
     }
 
     const dim3 per_block(blocks, count);
-    const dim3 reductions(1, count);
-    hipLaunchKernelGGL((moments_native_batch<Width>),
-                       per_block, dim3(kThreads), 0, stream, views, n, partial);
-    checked(hipGetLastError(), "native batch quality moments launch");
-    hipLaunchKernelGGL((finish_quality_native_batch<true>), reductions, dim3(32),
-                       0, stream, partial, quality);
-    checked(hipGetLastError(), "native batch quality projection launch");
-    hipLaunchKernelGGL((residuals_native_batch<Width>),
-                       per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
-    checked(hipGetLastError(), "native batch quality residuals launch");
-    hipLaunchKernelGGL((finish_quality_native_batch<false>), reductions, dim3(32),
-                       0, stream, partial, quality);
-    checked(hipGetLastError(), "native batch quality final launch");
-    std::array<QualityReduction, Width> measured{};
+    if (workspace_layout == WorkspaceLayout::kSoA) {
+      hipLaunchKernelGGL((moments_native_batch<Width, WorkspaceLayout::kSoA>),
+                         per_block, dim3(kThreads), 0, stream, views, n, partial);
+      checked(hipGetLastError(), "native batch quality moments launch");
+    } else {
+      hipLaunchKernelGGL((moments_native_batch<Width, WorkspaceLayout::kAoS>),
+                         per_block, dim3(kThreads), 0, stream, views, n, partial);
+      checked(hipGetLastError(), "native batch quality moments launch");
+    }
+    hipLaunchKernelGGL(reduce_batch_rows, dim3(count), dim3(kThreads), 0,
+                       stream, partial, blocks, rows);
+    checked(hipGetLastError(), "native batch quality moments reduction launch");
+    std::array<Reduction, Width> moment_rows{};
+    checked(hipMemcpyAsync(moment_rows.data(), rows, count * sizeof(Reduction),
+                           hipMemcpyDeviceToHost, stream), "read native batch quality moments");
+    checked(hipStreamSynchronize(stream), "finish native batch quality moments");
+
+    std::array<QualityReduction, Width> projected{};
+    for (std::size_t i = 0; i < count; ++i) {
+      projected[i].sums = moment_rows[i];
+      const auto& sums = moment_rows[i];
+      const bool valid = !sums.flags[0] && sums.value[0] > 0.0;
+      projected[i].projection[0] = valid ? sums.value[2] / sums.value[0] : 0.0;
+      projected[i].projection[1] = valid ? sums.value[3] / sums.value[0] : 0.0;
+    }
+    if constexpr (Width > 0) {
+      checked(hipMemcpyAsync(quality, projected.data(), count * sizeof(QualityReduction),
+                             hipMemcpyHostToDevice, stream), "upload native batch quality projections");
+      checked(hipGetLastError(), "upload native batch quality projections launch");
+    }
+    if (workspace_layout == WorkspaceLayout::kSoA) {
+      hipLaunchKernelGGL((residuals_native_batch<Width, WorkspaceLayout::kSoA>),
+                         per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
+      checked(hipGetLastError(), "native batch quality residuals launch");
+    } else {
+      hipLaunchKernelGGL((residuals_native_batch<Width, WorkspaceLayout::kAoS>),
+                         per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
+      checked(hipGetLastError(), "native batch quality residuals launch");
+    }
+    hipLaunchKernelGGL(reduce_batch_rows, dim3(count), dim3(kThreads), 0,
+                       stream, partial, blocks, rows);
+    checked(hipGetLastError(), "native batch quality residuals reduction launch");
+    std::array<Reduction, Width> tail_rows{};
+    checked(hipMemcpyAsync(tail_rows.data(), rows, count * sizeof(Reduction),
+                           hipMemcpyDeviceToHost, stream), "read native batch quality residuals");
+    checked(hipStreamSynchronize(stream), "finish native batch quality residuals");
     if (native_headers) {
-      const auto quality_bytes = count * sizeof(QualityReduction);
-      std::array<unsigned char, Width * (sizeof(QualityReduction) + sizeof(Reduction))> combined;
-      checked(hipMemcpyAsync(combined.data(), quality, quality_bytes + header_bytes,
-                             hipMemcpyDeviceToHost, stream), "read budget preview quality and headers");
-      checked(hipStreamSynchronize(stream), "finish budget preview quality and headers");
-      std::memcpy(measured.data(), combined.data(), quality_bytes);
-      for (std::size_t i = 0; i < count; ++i) {
-        Reduction header;
-        std::memcpy(&header, combined.data() + quality_bytes + i * sizeof(header), sizeof(header));
-        *native_headers->checks[i] = unpack_prepared_check(header);
-      }
+      std::array<Reduction, Width> measured_headers{};
+      checked(hipMemcpyAsync(measured_headers.data(), headers, count * sizeof(Reduction),
+                             hipMemcpyDeviceToHost, stream), "read budget preview headers");
+      checked(hipStreamSynchronize(stream), "finish budget preview headers");
+      for (std::size_t i = 0; i < count; ++i)
+        *native_headers->checks[i] = unpack_prepared_check(measured_headers[i]);
       ++fused_check_windows;
       fused_check_packets += count;
-    } else {
-      checked(hipMemcpyAsync(measured.data(), quality, count * sizeof(QualityReduction),
-                             hipMemcpyDeviceToHost, stream), "read native batch quality");
-      checked(hipStreamSynchronize(stream), "finish native batch quality");
     }
     const auto share_ms = elapsed_ms(started) / count;
     for (std::size_t i = 0; i < count; ++i) {
@@ -679,7 +712,9 @@ struct PlanarCodec::Impl {
       // Device-invalid headers are excluded from the original quality path.
       // Their separate sums here are never consumed by the window certificate.
       if (native_headers && block.packet_check.invalid_header) continue;
-      block.quality = measured[i];
+      QualityReduction measured = projected[i];
+      measured.tail = tail_rows[i];
+      block.quality = measured;
       block.quality_ready = true;
       block.quality_ms = share_ms;
     }
@@ -687,7 +722,7 @@ struct PlanarCodec::Impl {
 
 struct RateEncodeOptions {
   RateEncodeOptions() {
-    static const bool enable=[] { const char* p=std::getenv("COMPQSIM_DITHER_GRID");return p && std::string_view(p)=="1"; }();
+    static constexpr bool enable = true;
     native_codec::detail::set_dither_grid_scope(enable);
   }
   ~RateEncodeOptions() {
@@ -703,7 +738,7 @@ struct RateEncodeOptions {
   const float* prepare_pfpl_raw_input(NativeBatchSlot& slot) {
     static const bool direct_input_enabled = [] {
       const auto* value = std::getenv("COMPQSIM_PFPL_DIRECT_INPUT");
-      return value && std::string_view(value) == "1";
+      return !value || value[0] == '1';
     }();
     if (direct_input_enabled && slot.count && slot.requirements.input_stride == n * sizeof(float2)) {
       ++direct_input_stats.inspected_slots;
@@ -747,7 +782,7 @@ struct RateEncodeOptions {
     }
     float eb = 0.0f;
     if (inputs.empty() || !normalize_bound(bound, eb)) return 0;
-    if (!batch_width || layout != PayloadLayout::kAoS || n != (1u << 16))
+    if (!batch_width || multichunk)
       throw std::logic_error("compqsim: native preview geometry is not available");
 
     NativeBatchDrain drain{stream, batch_slots};
@@ -755,7 +790,7 @@ struct RateEncodeOptions {
     const auto started = Clock::now();
     const auto scan_ms = with_batch_width(inputs.size(), [&](auto shape) {
       if (density_scans) return 0.;
-      return scan_encode_batch<decltype(shape)::value>(inputs, batch_slots[0]->inputs);
+      return scan_encode_batch<decltype(shape)::value>(inputs, batch_scratch);
     });
     const auto per_slot = blocks_per_slot(batch_width);
     for (std::size_t i = 0; i < inputs.size(); ++i) {
@@ -764,16 +799,29 @@ struct RateEncodeOptions {
       const auto input = block.input;
       if (!block.scan.flags[0] && !block.scan.flags[1] &&
           (block.scan.flags[2] || block.scan.flags[3])) {
-        block.packet_index = slot.append(reinterpret_cast<const float*>(input.aos));
+        if (workspace_layout == WorkspaceLayout::kSoA) {
+          auto* destination = reinterpret_cast<float2*>(
+              static_cast<unsigned char*>(slot.inputs.data) +
+              slot.count * slot.requirements.input_stride);
+          pack_interleaved(input, WorkspaceLayout::kSoA, n, destination, stream);
+          block.packet_index = slot.append(reinterpret_cast<const float*>(destination));
+        } else {
+          block.packet_index = slot.append(reinterpret_cast<const float*>(input.aos));
+        }
       }
     }
 
+    checked(hipEventRecord(encode_ready.event, stream), "record native encode producer");
+    const bool preview_geometry = native_values == 2 * std::size_t{1u << 16};
     std::size_t streams = 0;
     for (auto& slot : batch_slots) {
       if (!slot->count) continue;
       streams += slot->count;
+      checked(hipStreamWaitEvent(slot->worker.handle, encode_ready.event, 0),
+              "order native encode after producer");
       const auto* source = prepare_pfpl_raw_input(*slot);
-      auto* reconstruction = static_cast<float*>(slot->decoded.data);
+      auto* reconstruction = preview_geometry
+          ? static_cast<float*>(slot->decoded.data) : nullptr;
       const RateEncodeOptions options;
       slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction);
     }
@@ -786,6 +834,20 @@ struct RateEncodeOptions {
       const auto finish = Clock::now();
       slot->codec.finish_compression(slot->lengths.data(), true);
       encode_ms += elapsed_ms(finish);
+    }
+    if (!preview_geometry) {
+      // The compressed-preview path only has the full 2^16 geometry; smaller
+      // blocks decode their compact packets explicitly for quality.
+      for (auto& slot : batch_slots) {
+        if (!slot->count) continue;
+        for (std::size_t index = 0; index < slot->count; ++index) {
+          if (!slot->lengths[index]) continue;
+          const auto length = slot->lengths[index];
+          slot->codec.submit_decompression(slot->packet(index), &length,
+                                           slot->decoded_plane(index), 1, eb);
+          slot->codec.finish_decompression();
+        }
+      }
     }
     if (streams) {
       with_batch_width(prepared_count, [&](auto shape) {
@@ -896,12 +958,7 @@ struct RateEncodeOptions {
       return plan;
     };
 
-    const auto enabled = [](const char* key) {
-      const auto* value = std::getenv(key);
-      return value && std::string_view(value) == "1";
-    };
-    static const bool shifted_grid_nomination =
-        enabled("COMPQSIM_DITHER_GRID") && enabled("COMPQSIM_DITHER_MOMENT_NOMINATION");
+    static constexpr bool shifted_grid_nomination = true;
     if (shifted_grid_nomination) {
       const long double q_lower = window_budget.norm_lo;
       const long double nominal_cap = target * energy * q_lower;
@@ -933,9 +990,25 @@ struct RateEncodeOptions {
       auto& block = prepared[i];
       const auto input_energy = block.scan.value[0];
       if (!std::isfinite(input_energy) || block.scan.flags[0] || block.scan.flags[1]) return false;
+      n_total += input_energy;
+      if (multichunk) {
+        if (!block.multichunk_native) {
+          q_total += input_energy;
+          continue;
+        }
+        if (!block.quality_ready ||
+            std::uint64_t(block.multichunk_length) + compression::kInterleavedParamsBytes >=
+                std::uint64_t(n) * 8)
+          return false;
+        const auto measured = unpack_quality(block.quality).moments;
+        if (measured.nonfinite || !(measured.e >= 0. && measured.o >= 0.)) return false;
+        coded = true;
+        q_total += measured.o;
+        error += measured.e;
+        continue;
+      }
       const auto index = block.packet_index;
       const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
-      n_total += input_energy;
       if (index < 0 || slot.lengths[index] + compression::kInterleavedParamsBytes >= n * sizeof(float2)) {
         q_total += input_energy;
         continue;
@@ -1026,10 +1099,228 @@ struct RateEncodeOptions {
   bool check_budget_output = false;
   std::size_t budget_density_reused = 0;
 
+  RateNomination nominate_single_scan(const Reduction& scan) {
+    if (scan.flags[0] || scan.flags[1]) return {};
+    const long double energy = scan.value[0];
+    const long double support = scan.value[1];
+    if (!(energy > 0. && support > 0.)) return {};
+    const auto mass_mode = rate_mass_mode();
+    long double mass = energy;
+    if (mass_mode != RateMassMode::kEnergy && window_budget.stage_amplitudes &&
+        window_budget.stage_energy > 0.) {
+      const long double count = mass_mode == RateMassMode::kActive ? support : 2.L * n;
+      mass = window_budget.stage_energy * count / (2.L * window_budget.stage_amplitudes);
+    }
+    const auto charge_direction = window_budget.affine_slope > 0.L
+        ? window_budget.affine_direction : window_budget.direction;
+    unified_window_budget =
+        compression::unified_window::allowance(charge_direction, energy, window_budget.credit);
+    const double target = std::min(std::nextafter(1., 0.),
+        double(window_budget.direction * mass / energy));
+    offered_direction = target;
+    const auto density = target * energy / support;
+    const auto slope = window_budget.affine_slope > 0.L
+        ? window_budget.affine_slope : window_budget.direction;
+    const auto ceiling = (unified_window_budget + slope *
+        (window_budget.norm_lo - 1.) * energy) / support;
+    normalize_bound(double(std::sqrt(std::max(0.L,
+        std::min(density * window_budget.norm_lo, ceiling)))), credit_safe_half);
+    const long double nominal_cap = target * energy * window_budget.norm_lo;
+    const long double error_cap = std::min(nominal_cap, unified_window_budget);
+    const long double second_moment = support / 3.L + std::sqrt(19.L * 4.L * support / 45.L);
+    float half = 0.f, safe = 0.f;
+    normalize_bound(double(std::sqrt(nominal_cap / support)), safe);
+    if (!(error_cap > 0.L) ||
+        !normalize_bound(double(std::sqrt(error_cap / second_moment)), half))
+      return {};
+    return {half, safe, false};
+  }
+
+  // Packs one whole block as a directory + concatenated 2^16-amplitude native
+  // streams. The runtime reaches this path with one input at a time because
+  // multichunk blocks are not batched.
+  std::size_t prepare_multichunk_batch(const std::vector<ConstComplexView>& inputs,
+                                       const PlanarWindowBudget& budget,
+                                       void (*after_submit)(void*), void* user) {
+    if (inputs.size() != 1)
+      throw std::logic_error("compqsim: multichunk preparation requires one input");
+    if (current_prepared || next_prepared != prepared_count)
+      throw std::logic_error("compqsim: unfinished budget-only window");
+    window_budget = budget;
+    ++budget_counters.windows;
+    check_budget_output = false;
+    budget_actual = {};
+    prepared_count = 1;
+    next_prepared = 0;
+    prepared[0] = {};
+    prepared[0].input = inputs[0];
+    const auto scan = scan_exact_input(inputs[0]);
+    prepared[0].scan = scan;
+    prepared[0].has_scan = true;
+    if (scan.flags[0] || scan.flags[1]) return 0;
+    if (!scan.flags[2] && !scan.flags[3]) return 0;
+    if (!(window_budget.direction > 0. && window_budget.direction < 1. &&
+          window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
+          window_budget.norm_hi >= 1. && std::isfinite(window_budget.norm_hi)))
+      return 0;
+    const auto plan = nominate_single_scan(scan);
+    if (!(plan.half > 0.f)) return 0;
+    const auto attempt = [&](float half) -> bool {
+      prepared[0].multichunk_native = false;
+      prepared[0].quality_ready = false;
+      prepared[0].quality = {};
+      float eb = 0.f;
+      if (!normalize_bound(double(half), eb)) return false;
+      ++budget_counters.tries;
+      const std::uint64_t raw_bytes = std::uint64_t(n) * 8;
+      const std::size_t header = compression::native_directory_bytes(
+          static_cast<std::uint32_t>(n));
+      std::vector<std::uint32_t> offsets(chunk_count);
+      std::vector<std::size_t> lengths(chunk_count);
+      std::vector<float> bounds(chunk_count, eb);
+      double n_sum = 0., o_sum = 0., dre_sum = 0., dim_sum = 0., e_sum = 0.;
+      unsigned long long nonfinite = 0;
+      std::size_t offset = header;
+      for (std::uint32_t c = 0; c < chunk_count; ++c) {
+        const auto view = offset_view(inputs[0], std::size_t(c) * chunk_amplitudes);
+        const float* source = nullptr;
+        if (workspace_layout == WorkspaceLayout::kSoA) {
+          pack_interleaved(view, WorkspaceLayout::kSoA, chunk_amplitudes,
+                           reinterpret_cast<float2*>(chunk_buffer.data), stream);
+          source = reinterpret_cast<const float*>(chunk_buffer.data);
+        } else {
+          source = reinterpret_cast<const float*>(
+              inputs[0].aos + std::size_t(c) * chunk_amplitudes);
+        }
+        scalar->submit_compression(source, packets[0].data, 1, eb);
+        std::size_t length = 0;
+        scalar->finish_compression(&length, true);
+        if (!length || length >= chunk_amplitudes * 8 || length > packets[0].bytes)
+          return false;
+        if (offset + length + compression::kInterleavedParamsBytes >= raw_bytes ||
+            offset + length > generic_payload.bytes)
+          return false;
+        offsets[c] = static_cast<std::uint32_t>(offset);
+        lengths[c] = length;
+        checked(hipMemcpyAsync(static_cast<unsigned char*>(generic_payload.data) + offset,
+                               packets[0].data, length, hipMemcpyDeviceToDevice, stream),
+                "assemble multichunk native payload");
+        scalar->submit_decompression(packets[0].data, &length,
+                                     reinterpret_cast<float*>(chunk_decoded.data), 1, eb);
+        scalar->finish_decompression();
+        if (workspace_layout == WorkspaceLayout::kSoA)
+          hipLaunchKernelGGL((chunk_moments<WorkspaceLayout::kSoA>), dim3(blocks),
+                             dim3(kThreads), 0, stream, view,
+                             reinterpret_cast<const float2*>(chunk_decoded.data),
+                             chunk_amplitudes, partial());
+        else
+          hipLaunchKernelGGL((chunk_moments<WorkspaceLayout::kAoS>), dim3(blocks),
+                             dim3(kThreads), 0, stream, view,
+                             reinterpret_cast<const float2*>(chunk_decoded.data),
+                             chunk_amplitudes, partial());
+        checked(hipGetLastError(), "multichunk quality moments launch");
+        const auto row = finish_reduction();
+        if (!std::isfinite(row.value[0]) || !std::isfinite(row.value[1]) ||
+            !std::isfinite(row.value[2]) || !std::isfinite(row.value[3]) ||
+            !std::isfinite(row.value[4]))
+          return false;
+        n_sum += row.value[0]; o_sum += row.value[1];
+        dre_sum += row.value[2]; dim_sum += row.value[3]; e_sum += row.value[4];
+        nonfinite += row.flags[0];
+        offset += length;
+      }
+      if (nonfinite || !(n_sum > 0.) || !(o_sum > 0.)) return false;
+      const double projection_re = dre_sum / n_sum;
+      const double projection_im = dim_sum / n_sum;
+      QualityReduction qr{};
+      qr.sums.value[0] = n_sum; qr.sums.value[1] = o_sum;
+      qr.sums.value[2] = dre_sum; qr.sums.value[3] = dim_sum;
+      qr.sums.value[4] = e_sum;
+      qr.projection[0] = projection_re; qr.projection[1] = projection_im;
+      double residual_sum = 0., overlap_re = 0., overlap_im = 0.;
+      for (std::uint32_t c = 0; c < chunk_count; ++c) {
+        const auto view = offset_view(inputs[0], std::size_t(c) * chunk_amplitudes);
+        std::size_t length = lengths[c];
+        checked(hipMemcpyAsync(packets[0].data,
+                               static_cast<const unsigned char*>(generic_payload.data) + offsets[c],
+                               length, hipMemcpyDeviceToDevice, stream),
+                "reload multichunk quality packet");
+        scalar->submit_decompression(packets[0].data, &length,
+                                     reinterpret_cast<float*>(chunk_decoded.data), 1, bounds[c]);
+        scalar->finish_decompression();
+        if (workspace_layout == WorkspaceLayout::kSoA)
+          hipLaunchKernelGGL((chunk_residuals<WorkspaceLayout::kSoA>), dim3(blocks),
+                             dim3(kThreads), 0, stream, view,
+                             reinterpret_cast<const float2*>(chunk_decoded.data),
+                             chunk_amplitudes, qr, partial());
+        else
+          hipLaunchKernelGGL((chunk_residuals<WorkspaceLayout::kAoS>), dim3(blocks),
+                             dim3(kThreads), 0, stream, view,
+                             reinterpret_cast<const float2*>(chunk_decoded.data),
+                             chunk_amplitudes, qr, partial());
+        checked(hipGetLastError(), "multichunk quality residuals launch");
+        const auto row = finish_reduction();
+        if (!std::isfinite(row.value[0]) || !std::isfinite(row.value[1]) ||
+            !std::isfinite(row.value[2]))
+          return false;
+        residual_sum += row.value[0];
+        overlap_re += row.value[1];
+        overlap_im += row.value[2];
+      }
+      qr.tail.value[0] = residual_sum;
+      qr.tail.value[1] = overlap_re;
+      qr.tail.value[2] = overlap_im;
+      prepared[0].quality = qr;
+      prepared[0].quality_ready = true;
+      prepared[0].multichunk_native = true;
+      prepared[0].multichunk_length = static_cast<std::uint32_t>(offset);
+      prepared[0].multichunk_bound = eb;
+      const auto measured = unpack_quality(qr).moments;
+      if (measured.nonfinite || !(measured.n > 0. && measured.o > 0.) ||
+          !(measured.e >= 0.))
+        return false;
+      if (!unified_allows(scan.value[0], measured.o, measured.e)) return false;
+      // Publish the directory after the streams are complete.
+      std::vector<unsigned char> directory(header, 0);
+      const auto write_u32 = [&](std::size_t at, std::uint32_t value) {
+        directory[at] = static_cast<unsigned char>(value & 0xff);
+        directory[at + 1] = static_cast<unsigned char>((value >> 8) & 0xff);
+        directory[at + 2] = static_cast<unsigned char>((value >> 16) & 0xff);
+        directory[at + 3] = static_cast<unsigned char>((value >> 24) & 0xff);
+      };
+      write_u32(0, chunk_count);
+      for (std::uint32_t c = 0; c < chunk_count; ++c) {
+        const auto base = compression::kNativeChunkCountBytes +
+            c * compression::kNativeChunkDirectoryEntryBytes;
+        write_u32(base, offsets[c]);
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &bounds[c], sizeof(bits));
+        write_u32(base + 4, bits);
+      }
+      checked(hipMemcpyAsync(generic_payload.data, directory.data(), header,
+                             hipMemcpyHostToDevice, stream), "upload multichunk directory");
+      checked(hipStreamSynchronize(stream), "finish multichunk directory upload");
+      check_budget_output = true;
+      return true;
+    };
+    bool done = attempt(plan.half);
+    if (!done && plan.safe > 0.f && plan.safe < plan.half)
+      done = attempt(plan.safe);
+    prepared[0].bound = done ? double(prepared[0].multichunk_bound) : 0.;
+    if (!done) {
+      prepared[0].multichunk_native = false;
+      prepared[0].quality_ready = false;
+      return 0;
+    }
+    if (after_submit) after_submit(user);
+    return 1;
+  }
+
   std::size_t prepare_budget_batch(const std::vector<ConstComplexView>& inputs,
                                    const PlanarWindowBudget& budget,
                                    void (*after_submit)(void*), void* user) {
     if (inputs.empty()) return 0;
+    if (multichunk) return prepare_multichunk_batch(inputs, budget, after_submit, user);
     if (current_prepared || next_prepared != prepared_count)
       throw std::logic_error("compqsim: unfinished budget-only window");
     // Keep the same offer through nomination, retries and final writeback.
@@ -1046,7 +1337,7 @@ struct RateEncodeOptions {
     budget_actual = {};
     static const bool fast_pipeline = [] {
       const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_FAST_PIPELINE");
-      return value && std::string_view(value) == "1";
+      return !value || value[0] == '1';
     }();
     // The callback runs synchronously at submit, restores this bank and
     // launches only independent gates in the other bank. It does not consume
@@ -1064,8 +1355,7 @@ struct RateEncodeOptions {
       return prepare_batch_impl(inputs, 0., early_submit ? early_submit : after_submit,
                                 submit_user);
     };
-    if (!batch_width || inputs.size() > batch_width || n != (1u << 16) ||
-        layout != PayloadLayout::kAoS ||
+    if (!batch_width || multichunk || inputs.size() > batch_width ||
         !(window_budget.direction > 0. && window_budget.direction < 1. &&
           window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
           window_budget.norm_hi >= 1. && std::isfinite(window_budget.norm_hi)))
@@ -1073,7 +1363,7 @@ struct RateEncodeOptions {
     credit_safe_half=0.f;
     const auto started = Clock::now();
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
-      return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_slots[0]->inputs);
+      return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_scratch);
     });
     budget_counters.nomination_ms += elapsed_ms(started);
     if (plan.screened) {
@@ -1083,7 +1373,7 @@ struct RateEncodeOptions {
     if (!(plan.half > 0.f)) return exact();
     static const bool reuse_density = [] {
       const auto* value = std::getenv("COMPQSIM_PFPL_BUDGET_REUSE_DENSITY");
-      return value && std::string_view(value) == "1";
+      return !value || value[0] == '1';
     }();
     std::array<Reduction, PlanarCodec::kNativeBatchBlocks> density_scans;
     if (reuse_density) {
@@ -1133,7 +1423,7 @@ struct RateEncodeOptions {
 
   Reduction scan_exact_input(ConstComplexView input) {
     const dim3 grid(blocks), threads(kThreads);
-    if (layout == PayloadLayout::kPlanar)
+    if (workspace_layout == WorkspaceLayout::kSoA)
       hipLaunchKernelGGL((scan_components<WorkspaceLayout::kSoA>),
                          grid, threads, 0, stream, input, n, partial());
     else
@@ -1157,25 +1447,6 @@ struct RateEncodeOptions {
       checked(hipMemcpyAsync(output, aligned, native_values * sizeof(float),
                              hipMemcpyDeviceToDevice, stream), "copy aligned native plane output");
   }
-  template<class DecodeNative>
-  void decode_planar(const compression::PlanarParams& params, const unsigned char* packet,
-                     ComplexView output, DecodeNative decode_native) {
-    float* destination[] = {output.real, output.imaginary};
-    std::size_t offset = 0;
-    for (unsigned plane = 0; plane < 2; ++plane) {
-      const auto& desc = params.planes[plane];
-      if (desc.kind == PlaneKind::kZero) {
-        checked(hipMemsetAsync(destination[plane], 0, n * sizeof(float), stream), "decode zero plane");
-      } else if (desc.kind == PlaneKind::kRaw) {
-        checked(hipMemcpyAsync(destination[plane], packet + offset, desc.payload_len,
-                               hipMemcpyDeviceToDevice, stream), "decode Raw plane");
-      } else {
-        decode_native(packet + offset, desc.payload_len, desc.error_bound, destination[plane], plane);
-      }
-      offset += desc.payload_len;
-    }
-  }
-
   PlanarEncodeResult finish_prepared(PreparedBlock& block) {
     const auto input = block.input;
     const bool valid_input = workspace_layout == WorkspaceLayout::kSoA
@@ -1194,6 +1465,22 @@ struct RateEncodeOptions {
       result.meta.amplitude_count = std::uint32_t(n);
       result.meta.params = compression::ZeroParams{};
       result.stats = stats;
+      return result;
+    }
+    if (multichunk) {
+      if (!block.multichunk_native) return raw(input, stats);
+      PlanarEncodeResult result;
+      result.meta.codec = codec;
+      result.meta.amplitude_count = std::uint32_t(n);
+      result.meta.payload_len = block.multichunk_length;
+      result.meta.params = compression::InterleavedParams{double(block.multichunk_bound)};
+      result.device_payload = generic_payload.data;
+      result.quality = unpack_quality(block.quality);
+      stats.native_compress_calls = 1;
+      stats.native_streams = chunk_count;
+      stats.prepared_quality = true;
+      result.stats = stats;
+      compression::validate_block_meta(result.meta);
       return result;
     }
 
@@ -1230,7 +1517,6 @@ struct RateEncodeOptions {
 
     PlanarEncodeResult result;
     result.meta.codec = codec;
-    result.meta.layout = PayloadLayout::kAoS;
     result.meta.amplitude_count = std::uint32_t(n);
     result.meta.payload_len = std::uint32_t(length);
     result.meta.params = compression::InterleavedParams{double(eb)};
@@ -1259,7 +1545,7 @@ PlanarCodec::PlanarCodec(std::size_t n, hipStream_t stream, WorkspaceLayout work
                          const std::string& codec, std::size_t batch_width)
     : impl_(std::make_unique<Impl>(codec, n, stream, workspace_layout, batch_width)) {}
 PlanarCodec::~PlanarCodec() {
-  if (impl_->layout == PayloadLayout::kAoS) {
+  if (impl_->workspace_layout == WorkspaceLayout::kAoS && !impl_->multichunk) {
     std::fprintf(stderr, "PFPL_ENCODE_QUALITY previews=%zu physical=0 preview_raw_fallbacks=%zu\n",
                  impl_->validation_previews, impl_->preview_raw_fallbacks);
   }
@@ -1315,20 +1601,31 @@ std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout 
   validate_configuration(codec, n);
   if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
-  const auto memory = native_memory(workspace_layout == WorkspaceLayout::kAoS ? 2 * n : n);
+  const auto chunk_amplitudes = std::min<std::size_t>(n, std::size_t{1u << 16});
+  const auto native_values = 2 * chunk_amplitudes;
+  const auto memory = native_memory(native_values);
   const auto batch = batch_memory(n, workspace_layout, batch_width).workspace_bytes;
-  if (workspace_layout == WorkspaceLayout::kAoS)
-    return std::uint64_t(n) * sizeof(float2) + memory.packet_bytes +
-           reduction_bytes(partial_count(n)) + memory.workspace_bytes + batch;
-  return std::uint64_t(n) * sizeof(float2) * 2 + 2 * memory.packet_bytes +
-         reduction_bytes(partial_count(n)) + memory.workspace_bytes + batch;
+  const auto scratch = batch_width && n <= (1u << 16)
+      ? batch_scratch_bytes(partial_count(chunk_amplitudes)) : 0u;
+  std::uint64_t bytes = std::uint64_t(chunk_amplitudes) * sizeof(float2) +
+      memory.packet_bytes + reduction_bytes(partial_count(chunk_amplitudes)) +
+      memory.workspace_bytes + batch + scratch;
+  if (workspace_layout == WorkspaceLayout::kSoA)
+    bytes += std::uint64_t(n) * sizeof(float2);
+  if (n > (1u << 16)) {
+    // Per-chunk AoS staging/decoded scratch and the whole-block payload buffer.
+    bytes += std::uint64_t(native_values) * sizeof(float) * 2 +
+             std::uint64_t(n) * sizeof(float2);
+  }
+  return bytes;
 }
 std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout workspace_layout,
                                              const std::string& codec, std::size_t batch_width) {
   validate_configuration(codec, n);
   if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
-  return native_memory(workspace_layout == WorkspaceLayout::kAoS ? 2 * n : n).host_workspace_bytes +
+  const auto chunk_amplitudes = std::min<std::size_t>(n, std::size_t{1u << 16});
+  return native_memory(2 * chunk_amplitudes).host_workspace_bytes +
          batch_memory(n, workspace_layout, batch_width).host_workspace_bytes;
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
@@ -1344,13 +1641,13 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
                                                      std::vector<std::size_t>& sizes) {
   auto& p=*impl_;
   if (inputs.empty() || inputs.size()!=p.prepared_count || p.current_prepared || p.next_prepared ||
-      p.layout!=PayloadLayout::kAoS || !p.batch_width)
+      p.multichunk || !p.batch_width)
     throw std::logic_error("compqsim: invalid prepared native byte quote");
   if (!p.prepared[0].has_scan) {
     // The exact terminal path exits before its scan. Obtain actual Zero
     // flags without generating a new packet or interpreting empty flags.
     with_batch_width(inputs.size(), [&](auto shape) {
-      p.scan_encode_batch<decltype(shape)::value>(inputs,p.batch_slots[0]->inputs);
+      p.scan_encode_batch<decltype(shape)::value>(inputs,p.batch_scratch);
     });
   }
   sizes.resize(inputs.size());
@@ -1477,7 +1774,7 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
   result.stats.prepared_scan = block.has_scan;
   result.stats.compress_ms += block.encode_ms;
   result.stats.validation_ms += block.decode_ms + block.quality_ms;
-  if (p.layout == PayloadLayout::kAoS) result.stats.validation_ms += block.scan_ms;
+  if (p.workspace_layout == WorkspaceLayout::kAoS) result.stats.validation_ms += block.scan_ms;
   else result.stats.prepare_ms += block.scan_ms;
   return result;
 }
@@ -1529,30 +1826,95 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       checked(hipMemsetAsync(output.imaginary, 0, p.n * sizeof(float), p.stream), "decode zero imaginary plane");
     } else checked(hipMemsetAsync(output.aos, 0, p.n * sizeof(float2), p.stream), "decode zero block");
   } else {
-    if (meta.codec != p.codec || meta.layout != p.layout)
-      throw std::invalid_argument("compqsim: packet layout differs from the selected profile");
-    if (p.layout == PayloadLayout::kAoS) {
-      const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);
-      float effective = 0.0f;
-      if (!params || meta.payload_len > p.packets[0].bytes || !normalize_bound(params->error_bound, effective) ||
-          double(effective) != params->error_bound)
-        throw std::invalid_argument("compqsim: invalid interleaved decode metadata");
-      if (packet != p.packets[0].data)
-        checked(hipMemcpyAsync(p.packets[0].data, packet, meta.payload_len, hipMemcpyDeviceToDevice, p.stream), "align interleaved packet");
-      p.decompress_plane(0, meta.payload_len, params->error_bound, reinterpret_cast<float*>(output.aos));
-    } else {
-      const auto* params = std::get_if<compression::PlanarParams>(&meta.params);
-      if (!params) throw std::invalid_argument("compqsim: missing planar codec parameters");
-      p.decode_planar(*params, static_cast<const unsigned char*>(packet), output,
-          [&](const unsigned char* source, std::size_t length, double bound, float* destination, unsigned plane) {
-            float effective = 0.0f;
-            if (length > p.packets[plane].bytes || !normalize_bound(bound, effective) ||
-                double(effective) != bound)
-              throw std::invalid_argument("compqsim: native payload exceeds decode capacity");
-            checked(hipMemcpyAsync(p.packets[plane].data, source, length, hipMemcpyDeviceToDevice,
-                                   p.stream), "align native decode packet");
-            p.decompress_plane(plane, length, bound, destination);
-          });
+    if (meta.codec != p.codec)
+      throw std::invalid_argument("compqsim: packet codec differs from the selected profile");
+    const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);
+    float effective = 0.0f;
+    if (!params || !normalize_bound(params->error_bound, effective) ||
+        double(effective) != params->error_bound)
+      throw std::invalid_argument("compqsim: invalid interleaved decode metadata");
+    const auto decode_chunk = [&](const void* source, std::size_t length, double bound,
+                                  float* destination) {
+      if (!length || length > p.packets[0].bytes)
+        throw std::invalid_argument("compqsim: native payload exceeds decode capacity");
+      if (source != p.packets[0].data)
+        checked(hipMemcpyAsync(p.packets[0].data, source, length,
+                               hipMemcpyDeviceToDevice, p.stream), "align interleaved packet");
+      p.decompress_plane(0, length, bound, destination);
+    };
+    if (!p.multichunk) {
+      if (meta.payload_len > p.packets[0].bytes)
+        throw std::invalid_argument("compqsim: native payload exceeds decode capacity");
+      if (p.workspace_layout == WorkspaceLayout::kSoA) {
+        decode_chunk(packet, meta.payload_len, params->error_bound,
+                     reinterpret_cast<float*>(p.concat.data));
+        hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                           static_cast<const float2*>(p.concat.data), p.n, output);
+        checked(hipGetLastError(), "unpack native block");
+      } else {
+        decode_chunk(packet, meta.payload_len, params->error_bound,
+                     reinterpret_cast<float*>(output.aos));
+      }
+      checked(hipStreamSynchronize(p.stream), "finish decode");
+      return;
+    }
+    const std::size_t header = compression::native_directory_bytes(meta.amplitude_count);
+    if (meta.payload_len < header || meta.payload_len <= header)
+      throw std::invalid_argument("compqsim: invalid native chunk directory");
+    std::vector<unsigned char> directory(header);
+    checked(hipMemcpyAsync(directory.data(), packet, header,
+                           hipMemcpyDeviceToHost, p.stream), "read native chunk directory");
+    checked(hipStreamSynchronize(p.stream), "finish native chunk directory read");
+    const auto read_u32 = [&](std::size_t offset) {
+      return std::uint32_t(directory[offset]) |
+          (std::uint32_t(directory[offset + 1]) << 8) |
+          (std::uint32_t(directory[offset + 2]) << 16) |
+          (std::uint32_t(directory[offset + 3]) << 24);
+    };
+    if (read_u32(0) != p.chunk_count)
+      throw std::invalid_argument("compqsim: native chunk count differs from geometry");
+    std::vector<std::uint32_t> offsets(p.chunk_count);
+    std::vector<float> bounds(p.chunk_count);
+    float maximum = 0.0f;
+    for (std::uint32_t c = 0; c < p.chunk_count; ++c) {
+      const auto base = compression::kNativeChunkCountBytes + c * compression::kNativeChunkDirectoryEntryBytes;
+      offsets[c] = read_u32(base);
+      const std::uint32_t bits = read_u32(base + 4);
+      float bound = 0.0f;
+      std::memcpy(&bound, &bits, sizeof(bound));
+      if (!(bound > 0.0f) || !std::isfinite(bound))
+        throw std::invalid_argument("compqsim: invalid native chunk bound");
+      bounds[c] = bound;
+      maximum = std::max(maximum, bound);
+    }
+    if (double(maximum) != params->error_bound)
+      throw std::invalid_argument("compqsim: native chunk bounds differ from block bound");
+    const auto* base_pointer = static_cast<const unsigned char*>(packet);
+    for (std::uint32_t c = 0; c < p.chunk_count; ++c) {
+      const std::uint32_t offset = offsets[c];
+      const std::uint32_t next = c + 1 < p.chunk_count ? offsets[c + 1]
+                                                       : std::uint32_t(meta.payload_len);
+      if (c == 0 && offset != header)
+        throw std::invalid_argument("compqsim: native chunk offsets are not contiguous");
+      if (next <= offset || next > meta.payload_len)
+        throw std::invalid_argument("compqsim: native chunk extents are not increasing");
+      const std::size_t length = std::size_t(next - offset);
+      if (length > p.packets[0].bytes)
+        throw std::invalid_argument("compqsim: native chunk exceeds decode capacity");
+      const std::size_t chunk_start = std::size_t(c) * p.chunk_amplitudes;
+      float* destination = nullptr;
+      if (p.workspace_layout == WorkspaceLayout::kSoA) {
+        destination = reinterpret_cast<float*>(p.trial[0].data);
+      } else {
+        destination = reinterpret_cast<float*>(output.aos + chunk_start);
+      }
+      decode_chunk(base_pointer + offset, length, bounds[c], destination);
+      if (p.workspace_layout == WorkspaceLayout::kSoA) {
+        const auto view = offset_view(output, chunk_start);
+        hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                           static_cast<const float2*>(p.trial[0].data), p.chunk_amplitudes, view);
+        checked(hipGetLastError(), "unpack native chunk");
+      }
     }
   }
   checked(hipStreamSynchronize(p.stream), "finish decode");
@@ -1565,6 +1927,12 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
     throw std::invalid_argument("compqsim: native reload batch exceeds block capacity");
   for (const auto& item : items)
     if (!item.meta) throw std::invalid_argument("compqsim: missing native reload metadata");
+  // The multichunk and SoA paths currently use the scalar decode route; the
+  // batched AoS worker path below keeps its packed full-block geometry.
+  if (p.multichunk || p.workspace_layout == WorkspaceLayout::kSoA) {
+    for (const auto& item : items) decode(*item.meta, item.device_payload, item.output);
+    return 0;
+  }
   const auto decode_batch = [&](auto shape) {
     constexpr auto Width = decltype(shape)::value;
     if (p.current_prepared || p.next_prepared < p.prepared_count)
@@ -1574,28 +1942,28 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
 
     static const bool fast_reload=[] {
       const auto* value=std::getenv("COMPQSIM_PFPL_BUDGET_FAST_RELOAD");
-      return value && std::string_view(value)=="1";
+      return !value || value[0]=='1';
     }();
     const bool b16_aos=p.codec==compression::kCodecNative && p.n==(1u<<16) &&
-                       p.layout==PayloadLayout::kAoS && p.workspace_layout==WorkspaceLayout::kAoS;
+                       p.workspace_layout==WorkspaceLayout::kAoS;
     const bool fast=b16_aos && fast_reload;
     NativeBatchDrain drain{p.stream, p.batch_slots};
     for (std::size_t i = 0; i < items.size(); ++i) {
       const auto& item = items[i];
       const auto& meta = *item.meta;
       compression::validate_block_meta(meta);
-      const bool valid_output = p.workspace_layout == WorkspaceLayout::kSoA
-          ? item.output.real && item.output.imaginary : item.output.aos != nullptr;
-      if (!valid_output || meta.amplitude_count != p.n || (meta.payload_len && !item.device_payload))
+      if (!item.output.aos || meta.amplitude_count != p.n ||
+          (meta.payload_len && !item.device_payload))
         throw std::invalid_argument("compqsim: invalid native reload buffers or count");
-      if (meta.codec != p.codec || meta.layout != p.layout)
+      if (meta.codec != p.codec)
         throw std::invalid_argument("compqsim: native reload metadata does not match context");
       const auto slot_index = i / blocks_per_slot(width);
       auto& slot = *p.batch_slots[slot_index];
       auto add_native = [&](const unsigned char* packet, std::size_t length, double bound,
                             float* output, unsigned plane) {
+        (void)plane;
         float effective = 0.0f;
-        if (!length || length > p.packets[plane].bytes || !normalize_bound(bound, effective) ||
+        if (!length || length > p.packets[0].bytes || !normalize_bound(bound, effective) ||
             double(effective) != bound)
           throw std::invalid_argument("compqsim: native payload exceeds decode capacity");
         auto& count = counts[slot_index];
@@ -1605,20 +1973,12 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
         batches[slot_index].planes[index] = {packet, output, length, bound};
       };
       const auto* packet = static_cast<const unsigned char*>(item.device_payload);
-      if (meta.layout == PayloadLayout::kAoS) {
-        const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);
-        if (!params) throw std::invalid_argument("compqsim: missing native interleaved parameters");
-        add_native(packet, meta.payload_len, params->error_bound,
-                   reinterpret_cast<float*>(item.output.aos), 0);
-      } else {
-        const auto* params = std::get_if<compression::PlanarParams>(&meta.params);
-        if (!params) throw std::invalid_argument("compqsim: missing native planar parameters");
-        p.decode_planar(*params, packet, item.output, add_native);
-      }
+      const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);
+      if (!params) throw std::invalid_argument("compqsim: missing native interleaved parameters");
+      add_native(packet, meta.payload_len, params->error_bound,
+                 reinterpret_cast<float*>(item.output.aos), 0);
     }
 
-    // Layout expansion can enqueue Raw or Zero plane copies. Hand their
-    // outstanding stream work to the reload operator with the native planes.
     drain.complete = true;
     const auto result = reload_native_batches(batches, counts, p.batch_slots, p.stream,
         p.reload_ready.event, p.native_values, fast,

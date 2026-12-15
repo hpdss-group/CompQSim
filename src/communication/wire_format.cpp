@@ -83,25 +83,21 @@ constexpr std::uint8_t kCodecRawCode = 0;
 
 void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
   compression::validate_block_meta(block.meta);
-  if (block.meta.codec == compression::kCodecOrbitAlias)
-    throw_wire("orbit aliases are local to a single-rank compressed state");
   put_u64(out, block.id);
   out.push_back(static_cast<std::byte>(codec_to_code(block.meta.codec)));
   put_u16(out, block.meta.format_version);
   put_u32(out, block.meta.amplitude_count);
   put_u32(out, block.meta.payload_len);
   out.push_back(static_cast<std::byte>(block.meta.scalar_type));
-  out.push_back(static_cast<std::byte>(block.meta.layout));
-  if (const auto* raw = std::get_if<compression::RawParams>(&block.meta.params)) {
-    (void)raw;  // raw 无参数
+  if (std::holds_alternative<compression::RawParams>(block.meta.params)) {
+    // raw/template have no parameters.
   } else if (const auto* stream = std::get_if<compression::InterleavedParams>(&block.meta.params)) {
     put_f64(out, stream->error_bound);
-  } else if (const auto* planar = std::get_if<compression::PlanarParams>(&block.meta.params)) {
-    for (const auto& plane : planar->planes) {
-      out.push_back(static_cast<std::byte>(plane.kind));
-      put_f64(out, plane.error_bound);
-      put_u32(out, plane.payload_len);
-    }
+  } else if (const auto* alias = std::get_if<compression::OrbitAliasParams>(&block.meta.params)) {
+    put_u64(out, alias->owner);
+    put_u64(out, alias->parity);
+    put_u32(out, alias->local_xor);
+    out.push_back(static_cast<std::byte>(alias->phase));
   } else if (std::holds_alternative<compression::ZeroParams>(block.meta.params)) {
     // Exact zero marker has no parameters or payload.
   } else {
@@ -148,10 +144,7 @@ std::size_t envelope_header_size(const compression::BlockMeta& meta) {
       meta.codec == compression::kCodecTemplate) {
     return kEnvelopePrefixSize;
   }
-  if (meta.layout == compression::PayloadLayout::kPlanar && compression::is_lossy_codec(meta.codec)) {
-    return kEnvelopePrefixSize + compression::kPlanarParamsBytes;
-  }
-  if (compression::is_lossy_codec(meta.codec) && meta.layout == compression::PayloadLayout::kAoS)
+  if (compression::is_lossy_codec(meta.codec))
     return kEnvelopePrefixSize + compression::kInterleavedParamsBytes;
   throw_wire("unknown codec \"" + meta.codec + "\"");
 }
@@ -164,7 +157,11 @@ std::uint64_t single_block_upper_bound(const std::string& codec,
       std::max(compression::max_encoded_bytes(codec, block_qubits), raw_bytes);
   // 信封参数部分按该 codec 的最大信封取(raw 信封更小,不影响上界)。
   const std::uint64_t envelope =
-      compression::is_lossy_codec(codec) ? kEnvelopePrefixSize + compression::kPlanarParamsBytes : kEnvelopePrefixSize;
+      codec == compression::kCodecOrbitAlias
+          ? kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes
+          : (compression::is_lossy_codec(codec)
+                 ? kEnvelopePrefixSize + compression::kInterleavedParamsBytes
+                 : kEnvelopePrefixSize);
   return kMessageHeaderSize + envelope + block_bound;
 }
 
@@ -234,8 +231,6 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     block.id = r.u64();
     const std::uint8_t codec_code = r.u8();
     block.meta.codec = codec_from_code(codec_code);
-    if (block.meta.codec == compression::kCodecOrbitAlias)
-      throw_wire("orbit alias is unsupported in message input");
     block.meta.format_version = r.u16();
     if (block.meta.format_version != compression::kFormatVersion) {
       throw_wire("unsupported block format version " +
@@ -244,22 +239,19 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     block.meta.amplitude_count = r.u32();
     block.meta.payload_len = r.u32();
     block.meta.scalar_type = static_cast<compression::ScalarType>(r.u8());
-    block.meta.layout = static_cast<compression::PayloadLayout>(r.u8());
     if (block.meta.codec == compression::kCodecRaw || block.meta.codec == compression::kCodecTemplate) {
       block.meta.params = compression::RawParams{};
     } else if (block.meta.codec == compression::kCodecZero) {
       block.meta.params = compression::ZeroParams{};
-    } else if (compression::is_lossy_codec(block.meta.codec) &&
-               block.meta.layout == compression::PayloadLayout::kAoS) {
+    } else if (compression::is_lossy_codec(block.meta.codec)) {
       block.meta.params = compression::InterleavedParams{r.f64()};
-    } else if (block.meta.layout == compression::PayloadLayout::kPlanar) {
-      compression::PlanarParams params;
-      for (auto& plane : params.planes) {
-        plane.kind = static_cast<compression::PlaneKind>(r.u8());
-        plane.error_bound = r.f64();
-        plane.payload_len = r.u32();
-      }
-      block.meta.params = params;
+    } else if (block.meta.codec == compression::kCodecOrbitAlias) {
+      compression::OrbitAliasParams alias;
+      alias.owner = r.u64();
+      alias.parity = r.u64();
+      alias.local_xor = r.u32();
+      alias.phase = r.u8();
+      block.meta.params = alias;
     } else {
       throw_wire("unsupported payload layout");
     }

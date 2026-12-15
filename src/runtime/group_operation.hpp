@@ -26,6 +26,18 @@ namespace compqsim {
 
 class CompressedState;
 
+// 编码输出载荷尺寸判定(group_operation 在编码后调用、window_driver
+// 发布前再次调用):规则同一,时点不同,两侧检查都必须保留。
+enum class PayloadBoundViolation : std::uint8_t { kNone = 0, kCapacity, kRawLength };
+
+inline PayloadBoundViolation payload_bound_violation(std::uint64_t payload_len,
+                                                     std::uint64_t capacity_bound,
+                                                     std::uint64_t block_bytes, bool is_raw) {
+  if (payload_len > capacity_bound) return PayloadBoundViolation::kCapacity;
+  if (is_raw && payload_len != block_bytes) return PayloadBoundViolation::kRawLength;
+  return PayloadBoundViolation::kNone;
+}
+
 class GroupOperation {
  public:
   // 绑定输入并提交上传/解码(流序,不等待);inputs 按组内槽位序

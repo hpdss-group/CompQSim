@@ -10,6 +10,8 @@
 
 #include <compqsim/options.hpp>
 
+#include "core/cli_values.hpp"
+
 using compqsim::Options;
 
 TEST_CASE("options defaults are valid", "[options]") {
@@ -130,4 +132,37 @@ TEST_CASE("one fidelity budget derives H without a second parameter", "[options]
     options.fidelity_error_budget = budget;
     CHECK_THROWS_AS(options.validate(), std::invalid_argument);
   }
+}
+
+TEST_CASE("cli numeric parsers reject leading whitespace and unsigned signs", "[cli][parsing]") {
+  namespace cli = compqsim::cli_parse;
+  unsigned long long uvalue = 0;
+  for (const char* text : {" -1", " 123", "\t7", "+123", "-1", "-0", "", "12x", "1 2"}) {
+    CAPTURE(text);
+    CHECK_FALSE(cli::try_parse_unsigned(text, uvalue));
+  }
+  CHECK(cli::try_parse_unsigned("123", uvalue));
+  CHECK(uvalue == 123);
+  CHECK(cli::try_parse_unsigned("0", uvalue));
+  CHECK(uvalue == 0);
+
+  long long svalue = 0;
+  for (const char* text : {" -1", "\t-2", "", "12x", "--1"}) {
+    CAPTURE(text);
+    CHECK_FALSE(cli::try_parse_signed(text, svalue));
+  }
+  CHECK(cli::try_parse_signed("-1", svalue));
+  CHECK(svalue == -1);
+  CHECK(cli::try_parse_signed("+7", svalue));
+  CHECK(svalue == 7);
+
+  double dvalue = 0.0;
+  for (const char* text : {" 1.5", "\t0.5", "", "nan", "inf", "1.5x"}) {
+    CAPTURE(text);
+    CHECK_FALSE(cli::try_parse_finite_number(text, dvalue));
+  }
+  CHECK(cli::try_parse_finite_number("-1.5", dvalue));
+  CHECK(dvalue == -1.5);
+  CHECK(cli::try_parse_finite_number(".001", dvalue));
+  CHECK(dvalue == .001);
 }

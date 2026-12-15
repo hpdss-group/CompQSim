@@ -70,10 +70,7 @@ TEST_CASE("cross-card sender charges the destination packet, not the stale sourc
   const BlockGroupIterator it(layout, {2});
   const WindowScheduler scheduler(2);
   const WindowSchedule window = scheduler.schedule(1, 1);  // group 1 -> executor 1
-  const CrossCardAliasPlan& cross = [&] {
-    static CrossCardAliasPlan plan = make_cross(dist, it.blocks_per_group());
-    return plan;
-  }();
+  const CrossCardAliasPlan cross = make_cross(dist, it.blocks_per_group());
   // Owners of group 1 are blocks 0,1 (block_xor=2);初始轮转下 holder 分别 0,1。
   REQUIRE(dist.holder(0) == 0);
   REQUIRE(dist.holder(1) == 1);

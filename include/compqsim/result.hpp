@@ -21,11 +21,11 @@ class StageDistribution;  // 内部分布描述(仅工厂签名引用;定义在 
 struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
 class CompressedState;  // src/state/(仅内部构造入口需要)
 
+// 试探记录仅在阶段成功提交后生成,故记录本身即已接受的已认证试探
+// (失败试探不生成记录,计数见 RunStats::attempted_groups)——不再设
+// attempt/accepted/feasible 恒定字段误导消费者。
 struct CompressionTrialStats {
   std::size_t stage = 0;
-  unsigned attempt = 0;
-  bool accepted = false;
-  bool feasible = false;  // Passed the stage certificate.
   bool exact = false;
   // Exact because the certified envelope did not construct at this budget
   // (proposal delta retained, tau zeroed), not because the controller's own

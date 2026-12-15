@@ -166,10 +166,9 @@ TEST_CASE("stage CR uses the harmonic mean of completed stages, not trials or by
   using namespace compqsim_bench;
   compqsim::RunStats stats;
   stats.stage_storage = {{0, 1600, 200}, {1, 800, 400}};
-  compqsim::CompressionTrialStats rejected;
-  rejected.accepted = false;
-  rejected.raw_bytes = 800; rejected.stored_bytes = 1;
-  stats.compression_trials.push_back(rejected);
+  compqsim::CompressionTrialStats unrelated_trial;
+  unrelated_trial.raw_bytes = 800; unrelated_trial.stored_bytes = 1;
+  stats.compression_trials.push_back(unrelated_trial);
   CHECK(stage_compression_ratio_mean(stats) == 3.2); // Neither arithmetic 5 nor byte ratio 4.
   const auto json = [&] { return json_section([&](JsonFields& f) { stage_storage_fields(f, stats); }); };
   CHECK(json().find("\"stage_compression_ratio_mean_method\":\"harmonic\"") != std::string::npos);
@@ -314,4 +313,54 @@ TEST_CASE("retired compression entry points fail explicitly", "[benchmark][optio
     CHECK_FALSE(compqsim_bench::parse_args(static_cast<int>(argv.size()), argv.data(), args, error));
     CHECK(error.find("retired compression option") != std::string::npos);
   }
+}
+
+TEST_CASE("reference verification rejects a nonfinite queried norm", "[benchmark][verify]") {
+  using namespace compqsim_bench;
+  for (const double queried : {std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity(),
+                               -std::numeric_limits<double>::infinity()}) {
+    CAPTURE(queried);
+    const auto result = verify_ref_batches(1,
+        [](std::uint64_t, std::size_t, std::vector<std::complex<double>>& out) {
+          out = {{1, 0}, {0, 0}};
+        },
+        [](const auto&) { return std::vector<std::complex<double>>{{1, 0}, {0, 0}}; },
+        [&]() { return queried; }, [] {}, .99, .001, false, 0.0);
+    CHECK_FALSE(result.passed);
+    CHECK_FALSE(result.fail_reason.empty());
+  }
+}
+
+TEST_CASE("shared verification thresholds check finiteness before thresholds", "[benchmark][verify]") {
+  using namespace compqsim_bench;
+  const auto judged = [](double norm, double fidelity, double overlap, double ref_norm,
+                         double l2, double fidelity_min, double norm_tol) {
+    VerifyResult vr;
+    vr.norm = norm;
+    vr.fidelity = fidelity;
+    vr.overlap_abs = overlap;
+    vr.ref_norm = ref_norm;
+    vr.l2_phase_aligned = l2;
+    vr.passed = true;
+    apply_verification_thresholds(vr, fidelity_min, norm_tol);
+    return vr;
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  // Nonfinite participating values fail even with thresholds disabled.
+  CHECK_FALSE(judged(nan, 1.0, 1.0, 1.0, 0.0, 0.0, .001).passed);
+  CHECK_FALSE(judged(1.0, nan, 1.0, 1.0, 0.0, 0.0, .001).passed);
+  CHECK_FALSE(judged(1.0, 1.0, nan, 1.0, 0.0, .99, .001).passed);
+  CHECK_FALSE(judged(1.0, 1.0, 1.0, inf, 0.0, 0.0, .001).passed);
+  CHECK_FALSE(judged(1.0, 1.0, 1.0, 1.0, nan, 0.0, .001).passed);
+  // Equality at either threshold passes (strict inequalities preserved).
+  CHECK(judged(1.125, .75, .875, 1.0, .25, .75, .125).passed);
+  // Finite threshold failures keep the original diagnostics.
+  const auto low_fidelity = judged(1.0, .5, .5, 1.0, .5, .75, .125);
+  CHECK_FALSE(low_fidelity.passed);
+  CHECK(low_fidelity.fail_reason.find("fidelity") != std::string::npos);
+  const auto bad_norm = judged(1.25, 1.0, 1.0, 1.0, .25, 0.0, .125);
+  CHECK_FALSE(bad_norm.passed);
+  CHECK(bad_norm.fail_reason.find("norm dev") != std::string::npos);
 }

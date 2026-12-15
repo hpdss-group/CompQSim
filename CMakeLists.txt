@@ -94,6 +94,7 @@ set(COMPQSIM_CORE_SOURCES
   src/frontend/circuit_builder.cpp
   src/frontend/circuit_dump.cpp
   src/frontend/circuit_validation.cpp
+  src/frontend/qasm_lexer.cpp
   src/frontend/qasm_parser.cpp
   src/memory/memory_manager.cpp
   src/planner/gate_semantics.cpp
@@ -264,7 +265,9 @@ if(COMPQSIM_WITH_MPI)
     src/runtime/distributed_simulator.cpp
     src/runtime/orbit_alias_exchange.cpp
     src/runtime/window_costs.cpp
-    src/runtime/window_driver.cpp)
+    src/runtime/window_alias.cpp
+    src/runtime/window_driver.cpp
+    src/runtime/window_pipeline.cpp)
   target_link_libraries(compqsim_dist
     PUBLIC compqsim::compqsim compqsim_comm MPI::MPI_CXX
     PRIVATE compqsim::group_ops compqsim::fidelity_ops compqsim_build_config)

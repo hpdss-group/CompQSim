@@ -6,8 +6,6 @@
 
 namespace compqsim::backend::hip::native_codec::detail {
 
-void set_dither_grid_scope(bool);
-bool in_dither_grid_scope();
 struct RateInputWindow {
   static constexpr unsigned capacity = 64;
   const float* blocks[capacity]{};

@@ -59,7 +59,6 @@ compqsim::CompressionStageConfig exact_config(std::size_t held, std::uint64_t bp
   config.held_blocks = held;
   config.blocks_per_group = bpg;
   config.rank_count = ranks;
-  config.expected_blocks = held;
   return config;
 }
 
@@ -75,7 +74,6 @@ compqsim::CompressionStageConfig lossy_config(std::uint64_t block_qubits, std::s
   config.held_blocks = held;
   config.blocks_per_group = bpg;
   config.rank_count = ranks;
-  config.expected_blocks = held;
   config.numeric_bound = compqsim::compression::numeric_bound(
       static_cast<std::uint32_t>(block_qubits), held, ranks);
   const auto offers = compqsim::stage_fidelity::make_stage_offers(
@@ -280,7 +278,6 @@ TEST_CASE("ledger rejects template candidate and reuses the prepared generic pac
   config.held_blocks = 1;
   config.blocks_per_group = 1;
   config.rank_count = 1;
-  config.expected_blocks = 1;
   config.numeric_bound = compqsim::compression::numeric_bound(16, 1, 1);
   const auto offers = compqsim::stage_fidelity::make_stage_offers(
       1e-8, controller, trial, 1, config.numeric_bound);

@@ -103,8 +103,9 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         const std::string reason =
             error.empty() ? std::string("peer rank failed exchange validation") : error;
         error.clear();
-        // ④:请求可能已贴出(错误在就绪确认才全体可见)。全体 rank 对称
-        // 进入本分支 → 双方请求终将匹配完成;排干后方可释放缓冲。
+        // ④:请求已由 begin() 贴出(错误在就绪确认才全体可见)。打包失败
+        // 端只贴接收、发送描述为零,仍与对端发送对称匹配;全体在同一
+        // 就绪点进入本分支排干后方可释放缓冲。
         if (posted_ && !requests.empty()) {
           const int rc =
               MPI_Waitall(static_cast<int>(requests.size()), requests.data(),
@@ -425,7 +426,10 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   // ④:贴出(回环除外)—— 分配先行(接收缓冲与请求数组),Irecv/Isend
   // 立即贴出;贴出段任何失败经作业级失败入口中止,不返回。此后请求由
   // 操作对象持有,poll()/complete() 推进;发送缓冲在请求完成前不得复用。
-  if (!pack_error && st_->size > 1) {
+  // 打包失败(pack_error)时发送描述为零(outbound_packets 为空),但仍须
+  // 按协商的入站描述贴出接收:对端已贴出发送,跳过接收会使其挂起并把
+  // 消息残留到下一轮。就绪确认失败后由 complete() 的排干路径统一收尾。
+  if (st_->size > 1) {
     try {
       const std::size_t n_in = op->incoming.size();
       const std::size_t n_out = op->outbound_packets.size();

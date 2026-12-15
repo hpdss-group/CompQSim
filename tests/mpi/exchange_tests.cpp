@@ -283,4 +283,58 @@ TEST_CASE("oversized declared packet fails readiness on all ranks", "[mpi][excha
   REQUIRE_THROWS_AS(ex.begin(std::move(outbound)).complete(), std::runtime_error);
   CHECK(ex.begin({}).complete().empty());
 }
+
+// 契约负例:故障端同时是接收方。rank 0 的包超界(本地打包失败),rank 1
+// 向 rank 0 发合法 1 MiB 块 11。失败端必须仍按协商入站贴出接收并排干,
+// 否则对端发送挂起、残留消息污染下一轮。本轮先 poll 再 complete;下一轮
+// rank 1 -> rank 0 的块 22 必须完好到达且会话可关闭。
+TEST_CASE("failed pack rank still receives negotiated packets and stays reusable",
+          "[mpi][exchange]") {
+  ExchangeConfig cfg = permissive_config();
+  cfg.message_bound = std::uint64_t{2} << 20;  // 2 MiB:3 MiB 超界、1 MiB 合法
+  MpiBlockExchange ex(cfg);
+  const int R = ex.size();
+  if (R < 2) return;
+  const int me = ex.rank();
+
+  BlockStore store;
+  std::vector<OutboundBlocks> outbound;
+  if (me == 0) {
+    store.push_back(make_block(9, std::byte{9}, std::uint32_t{3} << 20));
+    OutboundBlocks out;
+    out.dst = 1;
+    out.blocks.push_back(&store.back());
+    outbound.push_back(std::move(out));
+  } else if (me == 1) {
+    store.push_back(make_block(11, std::byte{11}, std::uint32_t{1} << 20));
+    OutboundBlocks out;
+    out.dst = 0;
+    out.blocks.push_back(&store.back());
+    outbound.push_back(std::move(out));
+  }
+  auto op = ex.begin(std::move(outbound));
+  while (!op.poll()) std::this_thread::yield();
+  CHECK_THROWS_AS(op.complete(), std::runtime_error);
+
+  BlockStore next_store;
+  std::vector<OutboundBlocks> next_outbound;
+  if (me == 1) {
+    next_store.push_back(make_block(22, std::byte{22}, 32));
+    OutboundBlocks out;
+    out.dst = 0;
+    out.blocks.push_back(&next_store.back());
+    next_outbound.push_back(std::move(out));
+  }
+  const std::vector<cf::CompressedBlock> received =
+      ex.begin(std::move(next_outbound)).complete();
+  if (me == 0) {
+    REQUIRE(received.size() == 1);
+    CHECK(received[0].id == 22);
+    CHECK(received[0].meta.payload_len == 32);
+    CHECK(mem::block_payload_read(received[0])[0] == std::byte{22});
+  } else {
+    CHECK(received.empty());
+  }
+  CHECK(ex.begin({}).complete().empty());
+}
 #endif  // COMPQSIM_CONTRACT_CHECKS

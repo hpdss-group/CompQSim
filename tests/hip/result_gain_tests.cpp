@@ -182,7 +182,6 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
   BlockGroupIterator it(layout, stage.inner);
   context.set_valid_range(it.blocks_per_group() * layout.block_amplitudes());
   compqsim::CompressionStageConfig exact_stage;
-  exact_stage.expected_blocks = layout.num_blocks();
   exact_stage.held_blocks = layout.num_blocks();
   exact_stage.blocks_per_group = it.blocks_per_group();
   exact_stage.rank_count = 1;
@@ -277,6 +276,76 @@ TEST_CASE("host query cache and decode scratch are admitted and released",
   REQUIRE(batch.size() == 3);
   CHECK(batch[0] == C(source[0].real(), source[0].imag()));
   CHECK(manager.external_host_bytes() == before + cache_bytes);
+}
+
+// A remote alias as the very first query must charge the retained cache
+// (capacity) exactly like the ordinary-owner path, and release it with the
+// result. Synthetic state: block 0 = Host Raw owner, block 1 = identity
+// OrbitAlias onto block 0 (parity/phase/local_xor all zero), blocks 2/3 =
+// Zero; layout 6q/b4 with round-robin initial placement over >= 2 ranks.
+TEST_CASE("remote alias first query charges cache and destructor releases it",
+          "[result][budget][alias]") {
+  const auto session = execution_session_info();
+  if (session.size < 2) return;
+  const StateLayout layout(6, 4);
+  REQUIRE(layout.num_blocks() == 4);
+  std::vector<StateAmplitude> owner(layout.block_amplitudes());
+  for (std::size_t j = 0; j < owner.size(); ++j) {
+    owner[j] = {float(j) * .0625f - .5f, float(j % 4) * .25f - .375f};
+  }
+  Options options;
+  options.codec = "native";
+  options.device_id = session.local_rank;
+  options.host_memory_budget_mb = 64;
+
+  CompressedState state(layout, session.rank, session.size);
+  for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
+    const BlockId id = state.initial_block_id(k);
+    if (id == 0) {
+      state.publish(memory::make_block(id, raw_meta(layout), owner.data(),
+                                       raw_meta(layout).payload_len));
+    } else if (id == 1) {
+      compression::CompressedBlock alias;
+      alias.id = id;
+      alias.meta = raw_meta(layout);
+      alias.meta.codec = compression::kCodecOrbitAlias;
+      alias.meta.payload_len = 0;
+      alias.meta.params = compression::OrbitAliasParams{0, 0, 0, 0};
+      state.publish(std::move(alias));
+    } else {
+      compression::CompressedBlock zero;
+      zero.id = id;
+      zero.meta = raw_meta(layout);
+      zero.meta.codec = compression::kCodecZero;
+      zero.meta.payload_len = 0;
+      zero.meta.params = compression::ZeroParams{};
+      state.publish(std::move(zero));
+    }
+  }
+
+  auto& manager = memory::MemoryManager::instance();
+  const std::uint64_t before_construct = manager.external_host_bytes();
+  const std::uint64_t cache_bytes =
+      layout.block_amplitudes() * sizeof(StateAmplitude);
+  {
+    auto result = make_simulation_result(
+        std::move(state), StageDistribution::initial(layout, session.size), 0.0,
+        RunStats{}, options, communication::allocate_run_id());
+    // Construction charges only the remote-alias index (no cache yet);
+    // the first alias query must add exactly the retained cache on top.
+    const std::uint64_t before = manager.external_host_bytes();
+    CHECK(before > before_construct);
+    // First-ever query is the remote alias block (identity rotation of the
+    // owner block): the retained cache must be charged immediately.
+    CHECK(result.amplitude(layout.block_amplitudes()) ==
+          C(owner[0].real(), owner[0].imag()));
+    CHECK(manager.external_host_bytes() == before + cache_bytes);
+    // The ordinary owner block reuses the same single-block cache charge.
+    CHECK(result.amplitude(0) == C(owner[0].real(), owner[0].imag()));
+    CHECK(manager.external_host_bytes() == before + cache_bytes);
+  }
+  // 析构同时清账索引与缓存,回构造前基线。
+  CHECK(manager.external_host_bytes() == before_construct);
 }
 
 TEST_CASE("stage norm gain reaches every decoded codec before gates and survives replay",

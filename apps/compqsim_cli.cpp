@@ -285,10 +285,10 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
                   stats.codec_compress_ms, stats.codec_validation_ms, stats.codec_decode_ms,
                   stats.compression_trials.size());
       for (const auto& trial : stats.compression_trials) {
-        std::printf("compression_trial: stage=%zu attempt=%u accepted=%d exact=%d "
+        std::printf("compression_trial: stage=%zu exact=%d "
                     "raw_bytes=%llu stored_bytes=%llu relative_l2=%.9g "
                     "certificate_lower=%.12g certificate_upper=%.12g wall_ms=%.3f\n",
-                    trial.stage, trial.attempt, trial.accepted, trial.exact,
+                    trial.stage, trial.exact,
                     static_cast<unsigned long long>(trial.raw_bytes),
                     static_cast<unsigned long long>(trial.stored_bytes), trial.relative_l2,
                     trial.certificate_lower, trial.certificate_upper, trial.wall_ms);

@@ -1,9 +1,13 @@
 // CLI/bench 共用的严格数值解析与 fidelity profile 映射(唯一实现):
-// 整数须完整消费、拒绝负号与溢出;浮点须完整消费且有限(业务区间由
-// 调用方在解析后校验)。profile 名与 (strategy, layout) 的对应关系只
-// 在此定义一次,CLI 与 bench 不得再各自推导。
+// 整数须完整消费、拒绝溢出;浮点须完整消费且有限(业务区间由调用方在
+// 解析后校验)。三类解析器共同的边界规则:拒绝前导空白(字符库的
+// strto* 会跳过空白、负号绕过无符号拒绝),无符号数只接受 ASCII
+// 十进制数字(拒绝任何符号),有符号/浮点接受单个前导 +/-。profile 名
+// 与 (strategy, layout) 的对应关系只在此定义一次,CLI 与 bench 不得
+// 再各自推导。
 #pragma once
 
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -15,8 +19,13 @@
 
 namespace compqsim::cli_parse {
 
+inline bool has_leading_whitespace(const std::string& value) {
+  return !value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.front())) != 0;
+}
+
 inline bool try_parse_finite_number(const std::string& value, double& out) {
-  if (value.empty()) return false;
+  if (value.empty() || has_leading_whitespace(value)) return false;
   char* end = nullptr;
   errno = 0;
   const double parsed = std::strtod(value.c_str(), &end);
@@ -29,7 +38,12 @@ inline bool try_parse_finite_number(const std::string& value, double& out) {
 }
 
 inline bool try_parse_unsigned(const std::string& value, unsigned long long& out) {
-  if (value.empty() || value[0] == '-') return false;
+  if (value.empty()) return false;
+  // 只接受十进制数字:任何符号/空白都拒绝(strtoull 会跳过前导空白并
+  // 把负数回绕为巨值," -1" 曾被接受为 ULLONG_MAX)。
+  for (const char c : value) {
+    if (c < '0' || c > '9') return false;
+  }
   char* end = nullptr;
   errno = 0;
   const unsigned long long parsed = std::strtoull(value.c_str(), &end, 10);
@@ -51,7 +65,7 @@ inline bool try_parse_unsigned_as(const std::string& value, T& out) {
 }
 
 inline bool try_parse_signed(const std::string& value, long long& out) {
-  if (value.empty()) return false;
+  if (value.empty() || has_leading_whitespace(value)) return false;
   char* end = nullptr;
   errno = 0;
   const long long parsed = std::strtoll(value.c_str(), &end, 10);

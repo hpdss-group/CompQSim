@@ -21,8 +21,9 @@ class MpiBlockExchange final : public BlockExchange {
   int size() const override;
 
   // 开启一次交换(集体:打包 + Alltoall/Alltoallv 描述协商 + 本地校验),
-  // 返回移动所有权持有者;失败语义状态机见 exchange.hpp。MPI 请求仅
-  // 存在于操作对象 complete() 的保护区内部。
+  // 返回移动所有权持有者;失败语义状态机见 exchange.hpp。MPI 请求在
+  // begin() 描述协商后立即贴出(Irecv/Isend),由操作对象在 poll()/
+  // complete() 中推进;契约构建打包失败端只贴接收、零发送。
   ExchangeOperation begin(std::vector<OutboundBlocks> outbound) override;
 
  private:

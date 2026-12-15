@@ -68,6 +68,40 @@ std::uint64_t cross_card_transfer_charge(std::uint64_t payload_bytes, std::uint6
          (sender_device_tier ? memory::MemoryManager::round_capacity(payload_bytes) : 0);
 }
 
+namespace {
+
+// 单个跨卡 owner 槽的共用事实(瞬态与持久两条计价路径共用):holder
+// 分类、接收/发送方向与 destination 已发布块的来源选择。计价口径
+// (上界/实际长/是否计降级拷贝)仍由各站点按自身规则决定,不在此合并。
+struct CrossCardOwnerFact {
+  bool receiver = false;  // executor==本rank 且 owner 在远端
+  bool sender = false;    // 本rank 持有 owner 且 executor 是远端
+  // destination 中已发布的 owner 块(仅发送侧查找;未发布口径不抛错,
+  // owners_published 时缺失即由本函数报协议错误,与原两站点文案一致)。
+  const compression::CompressedBlock* destination_owner = nullptr;
+};
+
+CrossCardOwnerFact cross_card_owner_fact(
+    BlockId owner_id, const CrossCardAliasPlan& cross_card, bool executor_is_me, int me,
+    std::uint64_t shard_size, const CompressedState* destination, bool owners_published) {
+  CrossCardOwnerFact fact;
+  if (shard_size <= 1) return fact;
+  const int holder = cross_card.distribution->holder(owner_id);
+  fact.receiver = executor_is_me && holder != me;
+  fact.sender = !executor_is_me && holder == me;
+  if (fact.sender) {
+    if (destination != nullptr && destination->is_held(owner_id))
+      fact.destination_owner = &destination->read_held(owner_id);
+    if (owners_published && fact.destination_owner == nullptr)
+      throw std::runtime_error(
+          "compqsim: protocol: alias owner packet is not yet published: " +
+          std::to_string(owner_id));
+  }
+  return fact;
+}
+
+}  // namespace
+
 std::vector<std::uint64_t> transient_footprints(
     const BlockGroupIterator& it, const WindowSchedule& window,
     const StageDistribution& source, const CompressedState& state,
@@ -104,17 +138,13 @@ std::vector<std::uint64_t> transient_footprints(
     if (owner_from_earlier_window(cross_card, g, window.first_group())) {
       for (std::uint64_t r = 0; r < bpg; ++r) {
         const BlockId owner_id = it.block_id(g, r) ^ cross_card->block_xor;
-        const int holder = cross_card->distribution->holder(owner_id);
-        if (executor == me && holder != me) {
-          if (shard_size > 1)
-            bytes += cross_card_transfer_charge(capacity_bound, envelope, true, false);
-        } else if (holder == me && executor != me && shard_size > 1) {
+        const CrossCardOwnerFact fact = cross_card_owner_fact(
+            owner_id, *cross_card, executor == me, me, shard_size, destination, owners_published);
+        if (fact.receiver) {
+          bytes += cross_card_transfer_charge(capacity_bound, envelope, true, false);
+        } else if (fact.sender) {
           if (owners_published) {
-            if (destination == nullptr || !destination->is_held(owner_id))
-              throw std::runtime_error(
-                  "compqsim: protocol: alias owner packet is not yet published: " +
-                  std::to_string(owner_id));
-            const auto& owner = destination->read_held(owner_id);
+            const auto& owner = *fact.destination_owner;
             bytes += cross_card_transfer_charge(owner.meta.payload_len, envelope, false,
                                                 owner.payload.tier == MemoryTier::kDevice);
           } else {
@@ -182,24 +212,20 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
       if (execute_here) cross_workspace = true;
       for (std::uint64_t r = 0; r < bpg; ++r) {
         const BlockId owner_id = it.block_id(g, r) ^ cross_card->block_xor;
-        const int holder = cross_card->distribution->holder(owner_id);
-        if (shard_size <= 1) break;
-        if (execute_here && holder != me) {
+        const CrossCardOwnerFact fact = cross_card_owner_fact(
+            owner_id, *cross_card, execute_here, me, shard_size, destination, owners_published);
+        if (fact.receiver) {
           cross_received += cross_card_transfer_charge(capacity_bound, envelope, true, false);
-        } else if (!execute_here && holder == me) {
+        } else if (fact.sender) {
           if (owners_published) {
-            if (destination == nullptr || !destination->is_held(owner_id))
-              throw std::runtime_error(
-                  "compqsim: protocol: alias owner packet is not yet published: " +
-                  std::to_string(owner_id));
-            const auto& owner = destination->read_held(owner_id);
+            const auto& owner = *fact.destination_owner;
             cross_received += cross_card_transfer_charge(
                 owner.meta.payload_len, envelope, false,
                 owner.payload.tier == MemoryTier::kDevice && owner.meta.payload_len != 0);
           } else {
             const bool device_tier =
-                destination == nullptr || !destination->is_held(owner_id) ||
-                destination->read_held(owner_id).payload.tier == MemoryTier::kDevice;
+                fact.destination_owner == nullptr ||
+                fact.destination_owner->payload.tier == MemoryTier::kDevice;
             cross_received +=
                 cross_card_transfer_charge(capacity_bound, envelope, false, device_tier);
           }

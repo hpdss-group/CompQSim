@@ -1,5 +1,5 @@
-// OpenQASM 2 静态子集读取器实现：手写 tokenizer（跟踪行列）+ 递归下降
-// parser。门入列、末尾测量限制、barrier 规范化与 readout 追加统一经
+// OpenQASM 2 静态子集语法层：递归下降 parser（词法层见
+// qasm_lexer）。门入列、末尾测量限制、barrier 规范化与 readout 追加统一经
 // circuit_append.hpp 的共享追加函数完成；逐门签名检查复用 gate_catalog，
 // QASM 适配表只负责“源名 + 源参数个数 + 转换规则”。
 #include "compqsim/qasm.hpp"
@@ -16,6 +16,7 @@
 
 #include "compqsim/circuit_validation.hpp"
 #include "frontend/circuit_append.hpp"
+#include "frontend/qasm_lexer.hpp"
 
 namespace compqsim {
 
@@ -30,222 +31,10 @@ QasmError::QasmError(QasmErrorKind kind, std::string_view source_name, std::uint
 
 namespace {
 
-enum class Tok : std::uint8_t {
-  Ident,
-  Number,
-  String,
-  LParen,
-  RParen,
-  LBracket,
-  RBracket,
-  LBrace,
-  RBrace,
-  Comma,
-  Semicolon,
-  Arrow,
-  Plus,
-  Minus,
-  Star,
-  Slash,
-  Caret,
-  Assign,
-  Equals,
-  Eof,
-};
-
-struct Token {
-  Tok type = Tok::Eof;
-  std::string text;
-  double value = 0.0;  // Number 专用
-  std::uint32_t line = 0;
-  std::uint32_t column = 0;
-};
-
-[[noreturn]] void fail(QasmErrorKind kind, const std::string& source, std::uint32_t line,
-                       std::uint32_t column, const std::string& message) {
-  throw QasmError(kind, source, line, column, message);
-}
-
-bool is_ident_start(char c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-bool is_ident_char(char c) { return is_ident_start(c) || (c >= '0' && c <= '9'); }
-
-bool is_digit(char c) { return c >= '0' && c <= '9'; }
-
-// 纯十进制整数字面量（寄存器长度与索引要求自然数）。
-bool is_natural_literal(const std::string& text) {
-  if (text.empty()) {
-    return false;
-  }
-  for (const char c : text) {
-    if (!is_digit(c)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::vector<Token> lex(std::string_view text, const std::string& source) {
-  std::vector<Token> tokens;
-  std::uint32_t line = 1;
-  std::uint32_t column = 1;
-  std::size_t i = 0;
-  const auto advance = [&text, &i, &line, &column](std::size_t count) {
-    for (std::size_t k = 0; k < count && i < text.size(); ++k) {
-      if (text[i] == '\n') {
-        ++line;
-        column = 1;
-      } else {
-        ++column;
-      }
-      ++i;
-    }
-  };
-  const auto push = [&tokens](Tok type, std::string token_text, double value,
-                              std::uint32_t token_line, std::uint32_t token_column) {
-    tokens.push_back(Token{type, std::move(token_text), value, token_line, token_column});
-  };
-
-  while (i < text.size()) {
-    const char c = text[i];
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-      advance(1);
-      continue;
-    }
-    if (c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
-      while (i < text.size() && text[i] != '\n') {
-        advance(1);
-      }
-      continue;
-    }
-    if (c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
-      fail(QasmErrorKind::Unsupported, source, line, column,
-           "block comments are not supported (use '//')");
-    }
-    const std::uint32_t token_line = line;
-    const std::uint32_t token_column = column;
-
-    if (is_ident_start(c)) {
-      const std::size_t start = i;
-      while (i < text.size() && is_ident_char(text[i])) {
-        advance(1);
-      }
-      push(Tok::Ident, std::string(text.substr(start, i - start)), 0.0, token_line,
-           token_column);
-      continue;
-    }
-    if (is_digit(c) || (c == '.' && i + 1 < text.size() && is_digit(text[i + 1]))) {
-      const std::size_t start = i;
-      while (i < text.size() && is_digit(text[i])) {
-        advance(1);
-      }
-      if (i < text.size() && text[i] == '.') {
-        advance(1);
-        while (i < text.size() && is_digit(text[i])) {
-          advance(1);
-        }
-      }
-      if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
-        const std::size_t saved_i = i;
-        const std::uint32_t saved_column = column;
-        advance(1);
-        if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
-          advance(1);
-        }
-        if (i < text.size() && is_digit(text[i])) {
-          while (i < text.size() && is_digit(text[i])) {
-            advance(1);
-          }
-        } else {
-          i = saved_i;  // 指数无数字：回退（同行，列可安全回退）
-          column = saved_column;
-        }
-      }
-      const std::string literal(text.substr(start, i - start));
-      char* end = nullptr;
-      const double value = std::strtod(literal.c_str(), &end);
-      if (end == nullptr || *end != '\0' || !std::isfinite(value)) {
-        fail(QasmErrorKind::Syntax, source, token_line, token_column,
-             "invalid number literal '" + literal + "'");
-      }
-      push(Tok::Number, literal, value, token_line, token_column);
-      continue;
-    }
-
-    switch (c) {
-      case '(':
-      case ')':
-      case '[':
-      case ']':
-      case '{':
-      case '}':
-      case ',':
-      case ';':
-      case '+':
-      case '*':
-      case '^': {
-        const Tok type = (c == '(')   ? Tok::LParen
-                         : (c == ')') ? Tok::RParen
-                         : (c == '[') ? Tok::LBracket
-                         : (c == ']') ? Tok::RBracket
-                         : (c == '{') ? Tok::LBrace
-                         : (c == '}') ? Tok::RBrace
-                         : (c == ',') ? Tok::Comma
-                         : (c == ';') ? Tok::Semicolon
-                         : (c == '+') ? Tok::Plus
-                         : (c == '*') ? Tok::Star
-                                      : Tok::Caret;
-        push(type, std::string(1, c), 0.0, token_line, token_column);
-        advance(1);
-        break;
-      }
-      case '-':
-        if (i + 1 < text.size() && text[i + 1] == '>') {
-          push(Tok::Arrow, "->", 0.0, token_line, token_column);
-          advance(2);
-        } else {
-          push(Tok::Minus, "-", 0.0, token_line, token_column);
-          advance(1);
-        }
-        break;
-      case '=':
-        if (i + 1 < text.size() && text[i + 1] == '=') {
-          push(Tok::Equals, "==", 0.0, token_line, token_column);
-          advance(2);
-        } else {
-          push(Tok::Assign, "=", 0.0, token_line, token_column);
-          advance(1);
-        }
-        break;
-      case '/':
-        push(Tok::Slash, "/", 0.0, token_line, token_column);
-        advance(1);
-        break;
-      case '"': {
-        advance(1);
-        const std::size_t start = i;
-        while (i < text.size() && text[i] != '"' && text[i] != '\n') {
-          advance(1);
-        }
-        if (i >= text.size() || text[i] != '"') {
-          fail(QasmErrorKind::Syntax, source, token_line, token_column,
-               "unterminated string literal");
-        }
-        std::string literal(text.substr(start, i - start));
-        advance(1);
-        push(Tok::String, std::move(literal), 0.0, token_line, token_column);
-        break;
-      }
-      default:
-        fail(QasmErrorKind::Syntax, source, token_line, token_column,
-             std::string("unexpected character '") + c + "'");
-    }
-  }
-  push(Tok::Eof, "", 0.0, line, column);
-  return tokens;
-}
+using qasm_detail::Tok;
+using qasm_detail::Token;
+using qasm_detail::fail;
+using qasm_detail::is_natural_literal;
 
 // QASM 适配表：源名 + 源参数个数 + 转换到的规范门。签名规则（arity、
 // 规范参数个数）属于 gate_catalog，此处不复制。
@@ -710,7 +499,7 @@ class Parser {
 
 Circuit parse_qasm2(std::string_view text, std::string_view source_name) {
   const std::string source(source_name);
-  Parser parser(lex(text, source), source);
+  Parser parser(qasm_detail::lex(text, source), source);
   return parser.run();
 }
 

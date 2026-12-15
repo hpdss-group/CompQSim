@@ -51,8 +51,6 @@ struct EncodedResult {
 
 struct CompressionStageConfig {
   std::size_t stage = 0;
-  // 全 rank 上界(ceil(groups/R)*B):仅用于 numeric bound 与准入上界语义。
-  std::size_t expected_blocks = 0;
   // 本 rank 实际持有块数与组几何:质量数组按此尺寸直接索引预分配。
   std::size_t held_blocks = 0;
   std::uint64_t blocks_per_group = 0;
@@ -205,7 +203,8 @@ class ExecutionContext : public QueryContext {
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
     const std::vector<compression::TemplateHintRecipe>& template_hints,
-    const compression::RuntimeSwitches& runtime_switches);
+    const compression::RuntimeSwitches& runtime_switches,
+    std::size_t rank_count = 1);
 
 // 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
 // Runtime 的资源)。链接期选择语义同上。
@@ -226,6 +225,9 @@ struct ContextMemoryEstimate {
 struct ContextMemorySnapshot {
   std::uint64_t device_room_bytes = std::numeric_limits<std::uint64_t>::max();
   std::uint64_t host_room_bytes = std::numeric_limits<std::uint64_t>::max();
+  // 会话 rank 数:第二工作区(双缓冲)仅单 rank 后继预计算可达,多 rank
+  // 估算不得计入,由装配层从执行会话显式传入(后端不读取 MPI 状态)。
+  std::size_t rank_count = 1;
 };
 ContextMemoryEstimate estimate_context_memory(const Options& options,
                                               const ExecutionPlan& plan,

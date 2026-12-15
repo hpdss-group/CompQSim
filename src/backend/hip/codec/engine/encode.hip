@@ -12,10 +12,6 @@
 
 namespace compqsim::backend::hip::native_codec::detail {
 
-static thread_local bool dither_grid_scope = false;
-void set_dither_grid_scope(bool value) { dither_grid_scope=value; }
-bool in_dither_grid_scope() { return dither_grid_scope; }
-
 // The proof assumes independent uniform bytes at this entropy boundary.
 // Linux supplies bytes from its initialized kernel CSPRNG.
 static void read_dither_entropy(void* output, std::size_t size) {
@@ -644,9 +640,9 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
 void encode_batch_chunks(const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models) {
+                         unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models, bool enable_dither_grid) {
   const dim3 grid(chunks, count);
-  const bool shifted = dither_grid_scope && preview;
+  const bool shifted = enable_dither_grid && preview;
   DitherScan scan{};
   if (shifted) {
     std::uint32_t keys[2];

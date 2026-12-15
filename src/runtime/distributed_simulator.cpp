@@ -197,6 +197,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     if (options.device_memory_budget_mb != 0 || options.host_memory_budget_mb != 0) {
       auto& manager = memory::MemoryManager::instance();
       ContextMemorySnapshot snapshot;
+      snapshot.rank_count = static_cast<std::size_t>(R);
       const std::uint64_t device_budget = options.device_memory_budget_mb
           ? (std::uint64_t(options.device_memory_budget_mb) << 20)
           : std::numeric_limits<std::uint64_t>::max();
@@ -325,7 +326,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     std::string context_error;
     try {
       context = create_execution_context(effective, execution_plan, parsed_hints.recipes,
-                                     runtime_switches);
+                                     runtime_switches, static_cast<std::size_t>(R));
     } catch (const std::exception& e) {
       context_error = e.what();
     }

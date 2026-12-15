@@ -248,6 +248,12 @@ class MemoryManager {
 
   Slot& leased_slot(const BufferHandle& handle) const;  // 校验索引/generation/在租
   void reclaim_device_idle(int device_id);  // 仅设备层空闲回收(按设备)
+  // 批量回收共用提交步骤(reclaim_idle/reclaim_device_idle 同源):索引
+  // 向量按几何规则预留(可抛,须在销毁任何槽之前完成);单槽退役只剩
+  // noexcept 操作(摘指针、记账、毁槽、回收索引),返回槽容量字节。
+  void reserve_reclaim_indices(std::size_t additional);
+  std::uint64_t destroy_reclaimed_slot(Slot* slot, std::uint64_t generation,
+                                       std::vector<void*>* device_ptrs);
   // ④修正:层级占用增量记账(分配尝试频繁,核算必须 O(1) —— 逐槽扫描
   // 会造成 O(n²) 的灾难性退化)。free 读取按时间缓存(自动预算路径的
   // hipMemGetInfo 不再逐次调用),窗口内以池自身物理净增校正;外部登记

@@ -416,7 +416,7 @@ inline __device__ float batch_packet_bound(const BatchPacketBounds& bounds, std:
 void encode_batch_chunks(const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, float eb, hipStream_t stream, float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr);
+                         unsigned count, float eb, hipStream_t stream, float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr, bool enable_dither_grid = false);
 void decode_batch_chunks(const unsigned char* packets, float* output,
                          const int* offsets, int* statuses, int* reported,
                          const RiceGroup* descriptors, int bytes, int chunks, std::size_t input_stride,

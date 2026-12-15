@@ -33,8 +33,12 @@ class BatchCodecF32 final {
   BatchMemoryRequirements memory_requirements() const noexcept;
   void submit_compression(const float* input, void* packets, std::size_t count, float bound);
   // The optional device preview is disjoint and uses the decoded slot stride.
+  // enable_dither_grid is the per-submit dithered-grid choice (only takes
+  // effect together with a preview); callers pass it explicitly instead of
+  // relying on ambient thread-local state.
   void submit_compression(const float* input, void* packets, std::size_t count,
-                          float bound, float* encoded_preview);
+                          float bound, float* encoded_preview,
+                          bool enable_dither_grid = false);
   // With deferral, zero length requests a caller-owned exact fallback.
   void finish_compression(std::size_t* lengths, bool defer_invalid_extent = false);
   void submit_decompression(const void* packets, const std::size_t* lengths,

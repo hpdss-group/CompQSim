@@ -117,12 +117,15 @@ bool GroupOperation::advance(GroupOperation* successor) {
       if (encoded.meta.payload_len != encoded.length) {
         throw_invalid("encode: metadata length mismatch");
       }
-      if (encoded.length > capacity_bound_) {
-        throw_invalid("encode: payload length " + std::to_string(encoded.length) +
-                      " exceeds capacity bound " + std::to_string(capacity_bound_));
-      }
-      if (encoded.meta.codec == compression::kCodecRaw && encoded.length != block_bytes_) {
-        throw_invalid("encode: raw payload length must equal block bytes");
+      switch (payload_bound_violation(encoded.length, capacity_bound_, block_bytes_,
+                                      encoded.meta.codec == compression::kCodecRaw)) {
+        case PayloadBoundViolation::kCapacity:
+          throw_invalid("encode: payload length " + std::to_string(encoded.length) +
+                        " exceeds capacity bound " + std::to_string(capacity_bound_));
+        case PayloadBoundViolation::kRawLength:
+          throw_invalid("encode: raw payload length must equal block bytes");
+        case PayloadBoundViolation::kNone:
+          break;
       }
       compression::CompressedBlock block;
       block.id = ids_[static_cast<std::size_t>(cursor)];

@@ -19,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -170,6 +171,7 @@ std::vector<StateAmplitude> decode_state_block(
 struct SimulationResult::Impl {
   ~Impl() {
     memory::MemoryManager::instance().note_external_host_usage(cache_key(), 0);
+    memory::MemoryManager::instance().note_external_host_usage(index_key(), 0);
   }
 
   CompressedState state;
@@ -184,18 +186,51 @@ struct SimulationResult::Impl {
   BlockId cached_block = ~BlockId{0};
   std::vector<StateAmplitude> cache;
   std::vector<orbit_alias_table::Record> remote_aliases;
+  // 只读索引(remote_aliases 填充完成后构建,查询期不变):alias->下标
+  // 与 owner->下标序列(保持 remote_aliases 原序,z_expectation 逐
+  // owner 累加次序亦不变)。此前逐块全表扫描为 O(B·A) 元数据匹配。
+  std::unordered_map<BlockId, std::size_t> remote_alias_by_id;
+  std::unordered_map<BlockId, std::vector<std::size_t>> remote_aliases_by_owner;
   const orbit_alias_table::Record* remote_alias(BlockId id) const {
-    for (const auto& alias : remote_aliases)
-      if (alias.alias == id) return &alias;
-    return nullptr;
+    const auto found = remote_alias_by_id.find(id);
+    return found == remote_alias_by_id.end() ? nullptr : &remote_aliases[found->second];
+  }
+  const std::vector<std::size_t>& remote_alias_positions(BlockId owner) const {
+    static const std::vector<std::size_t> kEmpty;
+    const auto found = remote_aliases_by_owner.find(owner);
+    return found == remote_aliases_by_owner.end() ? kEmpty : found->second;
   }
   std::uint64_t remote_owner_references(BlockId owner) const {
-    std::uint64_t count = 0;
-    for (const auto& alias : remote_aliases)
-      if (alias.owner == owner) ++count;
-    return count;
+    return remote_alias_positions(owner).size();
   }
   std::string cache_key() const { return "querycache:" + std::to_string(run_id); }
+  std::string index_key() const { return "queryindex:" + std::to_string(run_id); }
+  // 索引占用计账:桶数组 + 条目 + 每 owner 序列向量容量(节点管理开销
+  // 按条目粗略上界计入);空索引不计费。
+  std::uint64_t index_host_bytes() const {
+    if (remote_aliases.empty()) return 0;
+    std::uint64_t bytes =
+        (remote_alias_by_id.bucket_count() + remote_aliases_by_owner.bucket_count()) *
+        sizeof(void*);
+    bytes += remote_alias_by_id.size() * (sizeof(BlockId) + sizeof(std::size_t) + 32);
+    for (const auto& [owner, positions] : remote_aliases_by_owner) {
+      static_cast<void>(owner);
+      bytes += sizeof(BlockId) + sizeof(std::vector<std::size_t>) + 32 +
+               positions.capacity() * sizeof(std::size_t);
+    }
+    return bytes;
+  }
+  void build_remote_index() {
+    if (remote_aliases.empty()) return;
+    remote_alias_by_id.reserve(remote_aliases.size());
+    remote_aliases_by_owner.reserve(remote_aliases.size());
+    for (std::size_t i = 0; i < remote_aliases.size(); ++i) {
+      remote_alias_by_id.emplace(remote_aliases[i].alias, i);
+      remote_aliases_by_owner[remote_aliases[i].owner].push_back(i);
+    }
+    memory::MemoryManager::instance().note_external_host_usage(index_key(),
+                                                               index_host_bytes());
+  }
   // Queries are serial SPMD calls on one result: leases with the same tag never
   // overlap, so result identity + tag is a sufficient external-accounting key.
   // Concurrent or re-entrant queries would need an explicit concurrency
@@ -226,15 +261,22 @@ struct SimulationResult::Impl {
     const std::uint64_t needed = block_host_bytes();
     std::optional<HostQueryLease> reservation;
     if (const orbit_alias_table::Record* remote = remote_alias(id)) {
-      reservation.emplace(reservation_key("cache"), needed);
-      check_host_budget(options, 0, 0);
       const auto& layout = state.layout();
+      // 预约峰值 = owner 临时块 + 缓存容量扩容部分(已有容量已由缓存账
+      // 记账,不重复计;冷启动时 owner 与新缓存并存,共两块)。持有者直
+      // 接接收解码返回值,不再预分配后替换的向量。
+      const std::uint64_t cached_bytes = cache.capacity() * sizeof(StateAmplitude);
+      const std::uint64_t cache_growth = cached_bytes < needed ? needed - cached_bytes : 0;
+      reservation.emplace(reservation_key("cache"), needed + cache_growth);
+      check_host_budget(options, 0, 0);
       const auto owner_holder = holder_of(remote->owner);
-      std::vector<StateAmplitude> owner_amps(
-          static_cast<std::size_t>(layout.block_amplitudes()), StateAmplitude{});
+      std::vector<StateAmplitude> owner_amps;
       if (owner_holder == state.shard_rank()) {
         owner_amps = decode_block(state.read_held(remote->owner), layout, options,
                                   query_context);
+      } else {
+        owner_amps.resize(static_cast<std::size_t>(layout.block_amplitudes()),
+                          StateAmplitude{});
       }
       communication::broadcast_amplitudes(owner_amps, owner_holder);
       cache.resize(static_cast<std::size_t>(layout.block_amplitudes()));
@@ -249,6 +291,10 @@ struct SimulationResult::Impl {
       // Every rank derived the identical cache from the broadcast owner
       // amplitudes; a second broadcast would only repeat the same bytes.
       cached_block = id;
+      // 与普通分支共用缓存登记点:按实际 capacity 记账至结果销毁
+      // (此前远端首次查询漏记,后续预算判定低估占用)。
+      memory::MemoryManager::instance().note_external_host_usage(
+          cache_key(), cache.capacity() * sizeof(StateAmplitude));
       return cache;
     }
     if (state.is_held(id)) {
@@ -305,6 +351,7 @@ SimulationResult make_simulation_result(CompressedState&& state,
         impl->remote_aliases.push_back(alias);
     }
   }
+  impl->build_remote_index();
   return SimulationResult(std::move(impl));
 }
 
@@ -575,9 +622,10 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
         partial += factor * std::norm(promote(amps[j]));
       }
       // Remote aliases owned by this block preserve each amplitude magnitude;
-      // only the local index and block-sign factors change.
-      for (const orbit_alias_table::Record& alias : impl_->remote_aliases) {
-        if (alias.owner != id) continue;
+      // only the local index and block-sign factors change. 索引按原序
+      // 给出该 owner 的别名下标,累加次序与此前全表过滤一致。
+      for (const std::size_t position : impl_->remote_alias_positions(id)) {
+        const orbit_alias_table::Record& alias = impl_->remote_aliases[position];
         for (std::uint64_t i = 0; i < amps.size(); ++i) {
           const std::uint64_t j = i ^ alias.local_xor;
           const std::uint64_t alias_index = (alias.alias << b) | j;

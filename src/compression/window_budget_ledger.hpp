@@ -62,8 +62,8 @@ class WindowBudgetLedger {
 
   bool accepts(const GroupCredit& credit, unified_window::Moments moments,
                unified_window::GuardedCreditUpdate* update = nullptr) const {
-    return unified_window::guarded_proposal_accepts(moments, limits_.direction, limits_.slope,
-        limits_.lo, limits_.hi, credit.available(), gain_cap_, update, bound_);
+    return unified_window::guarded_proposal_accepts(moments, credit.available(),
+        gain_cap_, update, bound_);
   }
 
   bool settle(GroupCredit& credit, unified_window::Moments moments) {

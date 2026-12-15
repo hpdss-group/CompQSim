@@ -196,8 +196,7 @@ StageAssessment assess_stage(const CertifiedStageLimits& limits,
       uw::guarded_stage_gain_cap(limits.direction, limits.slope, limits.hi) : 0.L;
   result.packet = limits_valid && (result.stage_gain
       ? raw.valid && m.n > 0. && uw::guarded_proposal_accepts(
-          {m.n, m.o, m.e}, limits.direction, limits.slope, limits.lo, limits.hi, 0.L, cap,
-          nullptr, limits.bound)
+          {m.n, m.o, m.e}, 0.L, cap, nullptr, limits.bound)
       : raw_packet);
 
   result.keep_raw = raw_packet && controller.accepts(raw);

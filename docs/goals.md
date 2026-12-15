@@ -47,7 +47,7 @@ CompQSim 的核心是构建一个 **Compressed-State-Native Quantum Simulator**�
 - 针对细粒度、变长、不规则通信进行 block aggregation 与通信合并；
 - accelerator-direct RDMA / GDR 优化，避免不必要的 host staging 与解压。
 
-*现状基础：编码载荷已直接上线（线格式 v1、owner→executor 描述协商式交换、聚合消息保持逻辑块边界）；块级聚合、通信合并与 GPU-direct 传输未实现。*
+*现状基础：编码载荷已直接上线（线格式 v3、owner→executor 描述协商式交换、聚合消息保持逻辑块边界）；块级聚合、通信合并与 GPU-direct 传输未实现。*
 
 ## 与当前架构的关系
 

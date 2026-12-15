@@ -4,13 +4,13 @@
 
 | 当前契约 | 入口 |
 | --- | --- |
-| H 预算、两种控制策略、重试与精确回退、增益和无效候选恢复 | compqsim_tests |
-| FP32 SoA 门与缓冲边界、原生包往返及错误、codec 替换保留 encoded-input 所有权 | hip_executor_kernel |
-| 双工作集拒绝重放、标量路径、内存准入、结果与阶段增益 | compression_matrix_np1 / np2 |
+| H 预算、两种控制策略、精确回退（含证书包络不可构造时的精确阶段）、增益与阶段接受/拒绝判定 | compqsim_tests |
+| FP32 SoA 门与缓冲边界 | hip_executor_kernel |
+| 组质量绑定与结算、标量路径、内存准入、结果与阶段增益 | compression_matrix_np1 / np2 |
 | MPI 一致失败、消息所有权与格式、公共结果查询 | 现有 mpi / dist / runtime 测试 |
 | Raw 阶段全局存储字节(无统计归约)、查询 Host 预算准入与租约释放、真实峰值不误拒(批量/有序/稀疏分组/缓存复用/空分片) | dist_exec_np* / compression_matrix_np* / mpi_query_budget_abort / mpi_query_budget_device_raw / mpi_query_budget_native / mpi_query_batch_budget / mpi_query_budget_reuse / mpi_query_empty_shard_norm / mpi_window_admission_boundary |
 | 独立参考态身份、原始 H、完整包与阶段压缩率 | `circuit_bench_helpers` / `reference_large` / `corpus_bench_helpers` |
-| AoS-only v3 载荷、b>16 子包目录、b<16/SoA 与 b>16 多子包端到端 | `wire_format_tests`、`hip_codec_operators`、`hip_runtime_core`、`dist_exec_np*` |
+| AoS-only v3 载荷、b>16 子包目录、b<16/SoA 与 b>16 多子包端到端、编码预览与重载位等价 | `wire_format_tests`、`hip_codec_operators`、`hip_runtime_core`、`dist_exec_np*` |
 | 数值界与阶段 `Bmax` 矩阵、20/30/40 MiB 内存单调性 | `numeric_bound_tests`、`memory_device_tests` |
 | 启动失败全体一致可达 + 会话复用、Raw/Native 混用、hints 内容不一致 | `dist_exec_np2` 的 startup 负例、`collective_probe_tests` |
 | 范数审计（gate/codec 分解恒等式） | `hip_runtime_core` 的 norm-audit 用例 |
@@ -18,6 +18,7 @@
 | >28q 解析参考（GHZ/Clifford 与均匀态） | `dist_exec_np1` 的 30q analytic 用例 |
 | 本地/跨卡 Alias（b<=16，np1/2/4，质量重测+整组信用、全局表与远程 owner 退休）与远端 owner 查询 | `dist_exec_np1` / `dist_exec_np2` / `dist_exec_np4` alias 用例、`source_retirement` 用例 |
 | 20q 多卡验收流程（synth b16/g18、np1/2/4、两种策略、30 次） | `benchmark/circuit/scripts/multicard_acceptance.py` |
+| 逐 stage 逐块包字节/codec/参数/增益的字节级回归（黄金基线，确定性 dither 重放） | `dist_golden_np1` / `dist_golden_np2`（extended）、`tests/data/golden/` |
 
 ## 多卡压缩分支（feat/multicard-compression）
 

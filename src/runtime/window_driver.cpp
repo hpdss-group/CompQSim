@@ -1032,11 +1032,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       std::complex<double>* common_phase, StageCaptureFn stage_capture,
                                        void* stage_capture_user) {
   validate_plan_for_execute(plan, state.layout(), options);
-  {
-    const auto matrix = compression::validate_native_matrix(
-        options, plan.layout.num_qubits, plan.config, plan.layout.num_blocks());
-    if (!matrix.ok) throw UniformConfigError(matrix.error);
-  }
+  // Native capability matrix is validated once at simulate startup
+  // (distributed_simulator); execute_distributed is only reached through it.
 
   [[maybe_unused]] const auto t0 = profile_now();
   const std::uint32_t b = plan.layout.block_qubits;
@@ -1060,17 +1057,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   // codec 合约由 Options::validate 保证仅 native/raw,故 native 与"受控"恒等;
   // 循环内每 stage 的确切语义由 StageMode 表达,不再层层派生布尔。
   const bool native_codec = supports_certified_compression(options);
-  if (native_codec &&
-      (!compression::unified_window::guarded_requested() ||
-       !compression::unified_window::affine_requested() ||
-       compression::unified_window::mode() != compression::unified_window::Mode::legacy_credit))
-    throw std::invalid_argument("native compression requires the guarded window budget configuration");
   const auto strategy = options.fidelity_strategy;
-  if (me == 0 && native_codec)
-    std::fprintf(stderr,"COMPQSIM_DITHER_GRID mode=shifted recovery=1\n");
-  if (me == 0)
-    std::fprintf(stderr,"COMPQSIM_ACCOUNTING accumulation=%s\n",
-                 strategy == FidelityStrategy::kTriangle ? "triangle" : "rss");
   compression::ErrorController controller(native_codec ? options.fidelity_error_budget : 0.,
                                           plan.stages.size(), strategy);
 
@@ -1194,13 +1181,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           stage_config.affine = stage_offers->affine;
           stage_config.energy_lower_bound = std::exp(controller.used_log_norm_lower());
           stage_config.amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
-          const auto& affine = stage_config.affine;
-          const auto& offer = stage_config.offer;
-          std::fprintf(stderr,"UNIFIED_GUARDED_OFFER stage=%zu direction=%.17Lg slope=%.17Lg target=%.17Lg\n",
-                       proposal.stage,affine.direction,affine.slope,affine.target);
-          if (me == 0) std::fprintf(stderr,
-              "PAIR_OFFER stage=%zu attempt=0 direction=%.17g norm_lo=%.17g norm_hi=%.17g\n",
-              si,offer.direction,offer.norm_lo,offer.norm_hi);
         }
         context.begin_compression_stage(stage_config);
         if (!proposal.exact && !context.certified_stage_limits())
@@ -1305,7 +1285,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const auto assessment = stage_fidelity::assess_stage(
           limits.value_or(stage_fidelity::CertifiedStageLimits{}), controller, proposal, raw_quality,
           plan.layout.num_blocks() * plan.layout.block_amplitudes(), proposal.exact || limits.has_value(),
-          mode != StageMode::kRaw && compression::unified_window::stage_gain_requested());
+          mode != StageMode::kRaw);
       double audit_gate_log_ratio = 0.0;
       if (compression::norm_audit_enabled()) {
         double energies[2] = {0.0, 0.0};
@@ -1317,17 +1297,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       const auto& quality = assessment.quality;
       const auto gain = assessment.gain;
       if (assessment.use_gain) candidate->set_reconstruction_gain(gain);
-      if (assessment.stage_gain) {
-        const auto& moments = raw_quality.moments;
-        std::fprintf(stderr,"PROOF_STAGE_GAIN stage=%zu raw=%d gain=%.9g n=%.17g q=%.17g e=%.17g "
-            "cap=%.17Lg target=%.17Lg packet=%d gain_ok=%d audit=%d\n",si,int(assessment.keep_raw),
-            double(gain),moments.n,moments.o,moments.e,assessment.gain_residual_cap,assessment.gain_target,
-            int(assessment.packet),int(assessment.certified_gain),int(assessment.audit));
-      }
-      if (mode != StageMode::kRaw)
-        std::fprintf(stderr,"UNIFIED_CERTIFIED_COMMIT stage=%zu exact=%d packet=%d gain=%d audit=%d retire=%d\n",
-            si,int(proposal.exact),int(assessment.packet),int(assessment.certified_gain),int(assessment.audit),
-            int(mode != StageMode::kRaw));
       if (!assessment.accepted())
         throw_protocol("certified stage proof or final audit failed");
 

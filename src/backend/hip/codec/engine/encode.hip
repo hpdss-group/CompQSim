@@ -45,12 +45,6 @@ static void draw_dither_keys(std::uint32_t (&keys)[2]) {
   }
 }
 
-struct DitherInvocationCount {
-  unsigned long long batches=0,packets=0;
-  ~DitherInvocationCount(){if(batches) std::fprintf(stderr,"COMPQSIM_DITHER_PACK batches=%llu packets=%llu key_source=getrandom\n",batches,packets);}
-};
-static thread_local DitherInvocationCount dither_calls;
-
 namespace {
 
 constexpr unsigned kDitherScanTiles = 16;
@@ -661,8 +655,6 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
     scan_dither_tiles<<<dim3(kDitherScanTiles, count), kDitherScanThreads, 0, stream>>>(
         input, input_stride, scratch);
     checked(hipGetLastError());
-    ++dither_calls.batches;
-    dither_calls.packets += count;
   }
   // BatchCodecF32 only accepts previews for full 512 KiB slots.
   // Unpreviewed batches can also include a final partial chunk.

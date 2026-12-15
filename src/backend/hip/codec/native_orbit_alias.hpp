@@ -15,6 +15,8 @@
 namespace compqsim::backend::hip::orbit_alias {
 
 // Holds a comparison workspace across consecutive groups of one stage.
+// Precondition: block amplitudes are exactly 2^16 (kBlockAmplitudes in the
+// .hip); the caller (configure_orbit_group_order) enforces layout_b_ == 16.
 class Trial {
  public:
   Trial() = default;
@@ -36,7 +38,6 @@ class Trial {
                     const stage_fidelity::CertifiedStageLimits& limits,
                     long double stage_gain_cap);
 
-  void report() const;
   void release() noexcept;
 
  private:
@@ -59,8 +60,6 @@ class Trial {
   std::vector<unsigned> host_tile_equal_;
   std::vector<bool> owner_zero_;
   std::vector<compression::BlockQuality> owner_quality_;
-  std::uint64_t compared_=0,exact_=0,aliases_=0,saved_=0;
-  std::uint64_t batch_alias_kept_=0,batch_alias_packets_=0,batch_alias_missed_=0;
 };
 
 }  // namespace compqsim::backend::hip::orbit_alias

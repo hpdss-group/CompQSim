@@ -5,6 +5,7 @@
 #include "backend/hip/gate/reflected_program.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -20,6 +21,16 @@ static_assert(sizeof(float2) == 8, "float2 must be 8 bytes (re + im floats)");
 static_assert(offsetof(float2, y) == sizeof(float), "float2.y must follow float2.x");
 
 constexpr unsigned kBlockThreads = 256;
+
+// Host dispatch telemetry: one count per launched fusion plan (see
+// GatePlanHits). Drained by the execution context at synchronize points.
+enum PlanHit : unsigned { kHitPhase, kHitPermutation, kHitCounted, kHitAxial,
+                          kHitPlain, kHitMapped, kHitDuo, kHitPermMix, kHitSingle,
+                          kHitCount };
+std::atomic<std::uint64_t> g_plan_hits[kHitCount];
+inline void hit_plan(PlanHit hit) {
+  g_plan_hits[hit].fetch_add(1, std::memory_order_relaxed);
+}
 
 __device__ __forceinline__ float2 dadd(float2 a, float2 b) {
   return make_float2(a.x + b.x, a.y + b.y);
@@ -1748,6 +1759,12 @@ __global__ void mix_run_kernel(ComplexView amps, std::uint64_t dim, Program prog
 
 template <bool Streaming, WorkspaceLayout Layout, typename Program>
 void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_t stream) {
+  if constexpr (std::is_same_v<Program, CountedMix>) hit_plan(kHitCounted);
+  else if constexpr (std::is_same_v<Program, AxialMix>) hit_plan(kHitAxial);
+  else if constexpr (std::is_same_v<Program, Duo>) hit_plan(kHitDuo);
+  else if constexpr (std::is_same_v<Program, PermMix>) hit_plan(kHitPermMix);
+  else if constexpr (std::is_same_v<Program, MappedMix>) hit_plan(kHitMapped);
+  else hit_plan(kHitPlain);
   const dim3 threads(kBlockThreads);
   if constexpr (std::is_same_v<Program, CountedMix>) {
     constexpr auto width = CountedMix::axes;
@@ -1837,7 +1854,10 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         const auto length = prepare_phase_prefix(gates + i, count - i, program);
         if (length) {
           const auto extra = select_mix(gates + i + length, count - i - length, &program, emit, low_mask, dim);
-          if (!extra) launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
+          if (!extra) {
+            hit_plan(kHitPhase);
+            launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
+          }
           i += length + extra - 1;
           continue;
         }
@@ -1847,6 +1867,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
           (pure > 2 || next_rotation == count || !mix_rotation(gates[next_rotation].type)) &&
           (next_rotation == count || !phase_rotation(gates[next_rotation].type))) {
         if (const auto n = launch_permutation<Streaming, Layout>(amps, dim, gates + i, pure, stream)) {
+          hit_plan(kHitPermutation);
           i += n - 1;
           continue;
         }
@@ -1859,6 +1880,7 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         continue;
       }
     }
+    hit_plan(kHitSingle);
     switch (g.type) {
       case GateType::U3:
         launch_pair<Streaming, Layout>(amps, dim, g,
@@ -1935,6 +1957,20 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
 }
 
 }  // namespace
+
+GatePlanHits take_gate_plan_hits() {
+  GatePlanHits hits;
+  hits.phase = g_plan_hits[kHitPhase].exchange(0, std::memory_order_relaxed);
+  hits.permutation = g_plan_hits[kHitPermutation].exchange(0, std::memory_order_relaxed);
+  hits.counted = g_plan_hits[kHitCounted].exchange(0, std::memory_order_relaxed);
+  hits.axial = g_plan_hits[kHitAxial].exchange(0, std::memory_order_relaxed);
+  hits.plain = g_plan_hits[kHitPlain].exchange(0, std::memory_order_relaxed);
+  hits.mapped = g_plan_hits[kHitMapped].exchange(0, std::memory_order_relaxed);
+  hits.duo = g_plan_hits[kHitDuo].exchange(0, std::memory_order_relaxed);
+  hits.perm_mix = g_plan_hits[kHitPermMix].exchange(0, std::memory_order_relaxed);
+  hits.single = g_plan_hits[kHitSingle].exchange(0, std::memory_order_relaxed);
+  return hits;
+}
 
 void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> factor,
                  hipStream_t stream, WorkspaceLayout layout) {

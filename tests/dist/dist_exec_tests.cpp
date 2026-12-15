@@ -874,11 +874,11 @@ TEST_CASE("mqt 24q tier: analytic families exact, others invariant; dynamic reje
 
 namespace {
 
-// ---- golden 采集(仅 COMPQSIM_GOLDEN_CAPTURE 置位时运行;基线在重构
-// Step 2 前冻结,之后每步以本用例复采逐字节比对)。
-// 基线事实(冻结时实测):real_projection 的 dither 实现逐次运行非确定
-// (payload 长度/摘要与 trial 统计在 1e-5 量级浮动,其余 codec 逐字节可重复),
-// 故其 plen/digest 与 trial 数值在比对脚本中掩码,codec 种类/参数/计数仍比对。 ----
+// ---- golden 采集(仅 COMPQSIM_GOLDEN_CAPTURE 置位时运行)。
+// 基线 tests/data/golden/multicard_np{1,2}.txt 由 scripts/golden_check.sh
+// 采集(extended 档 dist_golden_np* 比对);采集强制
+// COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY=1,real_projection 的 dither 同样
+// 逐字节确定,不做字段掩码。更新流程见该目录 README.md。 ----
 struct Sha256 {
   static std::uint32_t rotr(std::uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
   static std::string hex(const std::byte* data, std::size_t len) {

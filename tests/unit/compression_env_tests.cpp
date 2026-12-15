@@ -36,12 +36,12 @@ TEST_CASE("compression environment rejects retired switches", "[env][config]") {
     CHECK(check.error.find("retired") != std::string::npos);
   }
   {
-    ScopedEnv flag("COMPQSIM_PFPL_DIRECT_INPUT", "maybe");
+    ScopedEnv flag("COMPQSIM_NORM_AUDIT", "maybe");
     const auto check = compqsim::compression::validate_compression_environment();
     CHECK_FALSE(check.ok);
   }
   {
-    ScopedEnv flag("COMPQSIM_PFPL_DIRECT_INPUT", "0");
+    ScopedEnv flag("COMPQSIM_NORM_AUDIT", "0");
     const auto check = compqsim::compression::validate_compression_environment();
     CHECK(check.ok);
   }
@@ -58,7 +58,7 @@ TEST_CASE("compression environment digest is stable and ignores per-rank trace p
     CHECK(with_trace.digest == baseline.digest);
   }
   {
-    ScopedEnv perf("COMPQSIM_PFPL_BUDGET_FAST_PIPELINE", "0");
+    ScopedEnv perf("COMPQSIM_NORM_AUDIT", "1");
     const auto changed = compqsim::compression::validate_compression_environment();
     CHECK(changed.ok);
     CHECK(changed.digest != baseline.digest);

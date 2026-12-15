@@ -20,7 +20,6 @@
 #include <sys/random.h>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 
 namespace compqsim::backend::hip {
 namespace {
@@ -32,18 +31,10 @@ using native_codec::detail::CS;
 using native_codec::detail::TPB;
 using native_codec::detail::d_QABS_4;
 
+// Production algorithm selection is compiled in (Real wire, templates and
+// the dither routes are unconditional). Environment variables remain only
+// for diagnostics: proof receipts and deterministic key replay.
 bool enabled(const char* key) {
-  // Production algorithm selection is compiled in. Environment variables remain
-  // only for diagnostics (receipts/key replay) and A/B study toggles.
-  const std::string_view name(key);
-  static constexpr std::string_view production[] = {
-      "COMPQSIM_REAL_WIRE", "COMPQSIM_INDEX_TEMPLATE", "COMPQSIM_TEMPLATE_SCREEN",
-      "COMPQSIM_PROOF_REAL_DITHER", "COMPQSIM_PROOF_REAL_DITHER_FAST_RATE",
-      "COMPQSIM_PROOF_REAL_DITHER_FUSE_RELOAD", "COMPQSIM_PROOF_REAL_DITHER_RECODE",
-      "COMPQSIM_PROOF_SHARED_QUANT", "COMPQSIM_PFPL_RICE", "COMPQSIM_PFPL_PREDICT",
-      "COMPQSIM_DITHER_MOMENT_NOMINATION"};
-  for (const auto entry : production)
-    if (name == entry) return true;
   const auto* value=std::getenv(key);
   return value && std::strcmp(value,"1")==0;
 }
@@ -127,8 +118,7 @@ bool real_accepts(Initial m,NativeStructureCodec::Offer offer) {
   if (!std::isfinite(m.m.mr) || !std::isfinite(m.m.mi)) return false;
   // Use the same outward-rounded residual and incoming credit as the stage.
   return m.n>0. && m.m.q>0. && compression::unified_window::guarded_proposal_accepts(
-      {m.n,m.m.q,m.m.e},0.L,0.L,offer.norm_lo,offer.norm_hi,offer.credit,offer.residual_cap,
-      nullptr,offer.bound);
+      {m.n,m.m.q,m.m.e},offer.credit,offer.residual_cap,nullptr,offer.bound);
 }
 }
 
@@ -142,8 +132,8 @@ struct NativeStructureCodec::Impl {
   std::unique_ptr<TemplateEngine> templates;
   Impl(std::size_t count,hipStream_t queue,
        std::vector<compression::TemplateHintRecipe> template_hints)
-      : count(count), real_workspace(count,queue,enabled("COMPQSIM_REAL_WIRE")),
-        prekey_route(count,queue,enabled("COMPQSIM_INDEX_TEMPLATE"),bool(real_workspace.encoder)),
+      : count(count), real_workspace(count,queue,true),
+        prekey_route(count,queue,true,bool(real_workspace.encoder)),
         results(count), template_hints(std::move(template_hints)) {}
 
   const std::size_t count;
@@ -172,24 +162,19 @@ struct NativeStructureCodec::Impl {
 NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stream,
                                            std::vector<compression::TemplateHintRecipe> template_hints)
     : impl_(std::make_unique<Impl>(capacity,stream,std::move(template_hints))) {
-  if (enabled("COMPQSIM_INDEX_TEMPLATE"))
-    impl_->templates=std::make_unique<TemplateEngine>(capacity,stream,std::move(impl_->template_hints));
+  impl_->templates=std::make_unique<TemplateEngine>(capacity,stream,std::move(impl_->template_hints));
 }
 NativeStructureCodec::~NativeStructureCodec()=default;
 
 std::uint64_t NativeStructureCodec::device_bytes(std::size_t count) {
-  const bool templates=enabled("COMPQSIM_INDEX_TEMPLATE");
-  const bool real_enabled=enabled("COMPQSIM_REAL_WIRE");
-  return real_codec::Workspace::device_bytes(count,real_enabled) +
-      RealPrekeyRoute::device_bytes(count,templates,real_enabled) +
-      (templates ? TemplateEngine::device_bytes(count) : 0u);
+  return real_codec::Workspace::device_bytes(count,true) +
+      RealPrekeyRoute::device_bytes(count,true,true) +
+      TemplateEngine::device_bytes(count);
 }
 std::uint64_t NativeStructureCodec::host_bytes(std::size_t count) {
-  const bool templates=enabled("COMPQSIM_INDEX_TEMPLATE");
-  const bool real_enabled=enabled("COMPQSIM_REAL_WIRE");
-  return real_codec::Workspace::host_bytes(count,real_enabled) +
-      RealPrekeyRoute::host_bytes(count,templates,real_enabled) +
-      (templates ? TemplateEngine::host_bytes(count) : 0u) +
+  return real_codec::Workspace::host_bytes(count,true) +
+      RealPrekeyRoute::host_bytes(count,true,true) +
+      TemplateEngine::host_bytes(count) +
       sizeof(Impl)+count*sizeof(PlanarEncodeResult);
 }
 void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
@@ -258,7 +243,7 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views, co
   p.encode_start=std::chrono::steady_clock::now();
   auto* const real_encoder=p.real_workspace.encoder.get();
   const bool can_quote=real_encoder && p.prekey_route.can_quote() && p.offer.residual_cap>=0.L;
-  const bool screen_templates=p.templates && p.templates->screen_enabled && !p.templates->has_phase_hint();
+  const bool screen_templates=p.templates && !p.templates->has_phase_hint();
   if (screen_templates || (!p.templates && can_quote)) {
     static_assert(sizeof(pattern::ScreenEnergy)<=sizeof(pattern::BlockProposals));
     static_assert(alignof(pattern::ScreenEnergy)<=alignof(pattern::BlockProposals));
@@ -295,7 +280,7 @@ bool NativeStructureCodec::encode_real_tail() {
   auto& p=*impl_;
   if (!p.encode_source_) return false;
   auto* const real_encoder=p.real_workspace.encoder.get();
-  if (!real_encoder || !shared_prekey_route_enabled() || p.offer.residual_cap<0.L) return false;
+  if (!real_encoder || p.offer.residual_cap<0.L) return false;
   if (p.route!=RealBudgetRoute::kReal) {
     ++p.shared_generic;
     p.shared_unpriced+=!p.priced;
@@ -378,14 +363,6 @@ void NativeStructureCodec::report_trial() {
   auto& p=*impl_;
   p.prekey_route.report(p.templates && p.templates->screen_windows);
   if (p.templates) p.templates->report();
-  if (p.shared_real || p.shared_generic) {
-    const auto* encoder=p.real_workspace.encoder.get();
-    std::fprintf(stderr,"%s real=%u generic=%u unpriced=%u no_plan=%u "
-                        "real_fallback=%u real_encoded=%u\n",
-                 deterministic_prekey_route_enabled() ? "REAL_PREKEY_ROUTE" : "SHARED_PREKEY_ROUTE",
-                 p.shared_real,p.shared_generic,p.shared_unpriced,encoder ? encoder->no_plan : 0u,
-                 p.shared_real_fallback,p.shared_real_encoded);
-  }
   p.shared_real=p.shared_generic=p.shared_unpriced=0;
   p.shared_real_fallback=p.shared_real_encoded=0;
   if (auto* encoder=p.real_workspace.encoder.get()) {

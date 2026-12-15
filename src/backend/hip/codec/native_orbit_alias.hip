@@ -202,8 +202,6 @@ void Trial::configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot
   for (auto bits=slot_xor_; bits; bits>>=1) slot_pivot_ = slot_pivot_ ? slot_pivot_<<1 : 1;
   observed_group_ = owner_group_ = kNoGroup;
   owner_ready_ = false;
-  compared_ = exact_ = aliases_ = saved_ = 0;
-  batch_alias_kept_ = batch_alias_packets_ = batch_alias_missed_ = 0;
 }
 
 std::size_t Trial::additional_device_bytes(std::uint64_t group, std::size_t count) const {
@@ -311,27 +309,8 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
   }
   if (!within_group) owner_ready_ = false;
   if (proposals.empty()) return;
-  const auto result = compression::apply_alias_proposals(outputs, quality_slice, proposals,
-                                                         limits, stage_gain_cap, *credit);
-  if (result.accepted) {
-    ++batch_alias_kept_;
-    batch_alias_packets_ += result.applied;
-    aliases_ += result.applied;
-    saved_ += result.saved_bytes;
-  } else if (result.missed) {
-    ++batch_alias_missed_;
-  }
-}
-
-void Trial::report() const {
-  if (batch_alias_kept_ || batch_alias_missed_)
-    std::fprintf(stderr,"UNIFIED_ALIAS_BATCH kept=%llu missed=%llu packets=%llu\n",
-        static_cast<unsigned long long>(batch_alias_kept_),
-        static_cast<unsigned long long>(batch_alias_missed_),
-        static_cast<unsigned long long>(batch_alias_packets_));
-  if (compared_) std::fprintf(stderr,"ORBIT_ALIAS compared=%llu exact=%llu kept=%llu saved=%llu scratch=%zu\n",
-      static_cast<unsigned long long>(compared_),static_cast<unsigned long long>(exact_),
-      static_cast<unsigned long long>(aliases_),static_cast<unsigned long long>(saved_),device_bytes());
+  compression::apply_alias_proposals(outputs, quality_slice, proposals,
+                                     limits, stage_gain_cap, *credit);
 }
 
 void Trial::release() noexcept {
@@ -362,12 +341,9 @@ void Trial::compare_live(const float2* owners, const float2* mates, unsigned cou
   hip_check(hipMemcpyAsync(host_tile_equal_.data(),equal_,host_tile_equal_.size()*sizeof(unsigned),hipMemcpyDeviceToHost,stream),
             "read orbit comparison flags");
   hip_check(hipStreamSynchronize(stream),"wait for orbit comparison flags");
-  compared_ += mate_pivot ? count / 2 : count;
   for (unsigned slot = 0; slot < count; ++slot) {
     const auto* flags = host_tile_equal_.data() + std::size_t(slot) * tiles;
-    const unsigned slot_equal = std::all_of(flags, flags + tiles, [](unsigned flag) { return flag != 0; });
-    host_equal_[slot] = slot_equal;
-    exact_ += slot_equal;
+    host_equal_[slot] = std::all_of(flags, flags + tiles, [](unsigned flag) { return flag != 0; });
   }
 }
 

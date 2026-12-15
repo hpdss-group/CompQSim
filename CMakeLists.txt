@@ -664,6 +664,17 @@ if(COMPQSIM_WITH_TESTS)
         RESOURCE_LOCK "compqsim_gpu")
     endforeach()
 
+    # 黄金包基线:逐 stage 逐块包字节/参数的字节级回归(embed 见脚本头注释);
+    # --update 复采流程见 tests/data/golden/README.md。
+    foreach(np 1 2)
+      add_test(NAME dist_golden_np${np}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/golden_check.sh ${np}
+                $<TARGET_FILE:compqsim_dist_tests>
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/golden/multicard_np${np}.txt)
+      set_tests_properties(dist_golden_np${np} PROPERTIES LABELS "extended;dist;hip;mpi"
+        RESOURCE_LOCK "compqsim_gpu" TIMEOUT 1200)
+    endforeach()
+
   endif()
 
   # 语料测试：与普通单元测试同样无条件注册；必需语料缺失时明确失败。

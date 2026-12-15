@@ -207,14 +207,14 @@ __device__ inline float fast_real_dither_value(unsigned word,float step,
 template<bool DirectReal>
 __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
     native_codec::detail::DGrid grid,unsigned first,float* output,unsigned short* positions,
-    unsigned* failures,bool fast_reload,float2* aos,bool fast_math) {
+    unsigned* failures,float2* aos) {
   const unsigned group_index=threadIdx.x/64u,lane=threadIdx.x%64u;
   RiceGroup group{};
   bool invalid=!rice_group<false>(packet,size,group_index,group);
   // For exactly 512 delimiters the number of zero bits bounds every gap,
   // independently of remainder words. Keep the full parser for escape groups
   // and wide groups whose quotients need individual range checks.
-  const bool validate_during_expand=fast_reload && !invalid && !group.escape_count &&
+  const bool validate_during_expand=!invalid && !group.escape_count &&
       8u*group.unary_bytes-batch_rice_group<(batch_escape>>group.k);
   if (!invalid && !lane && !validate_during_expand) invalid=!rice_group_valid(group);
   if (__syncthreads_or(invalid)) {
@@ -271,8 +271,7 @@ __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
   }
   for (unsigned i=0;i<8u;++i) {
     const unsigned item=group_index*batch_rice_group+group_first+i;
-    const float q=fast_math ? fast_real_dither_value(labels[i],step,grid,first+item)
-                            : native_codec::detail::dgrid_value(labels[i],step,grid,first+item);
+    const float q=fast_real_dither_value(labels[i],step,grid,first+item);
     store_real_decode<DirectReal>(output,aos,item,q);
   }
 }
@@ -350,7 +349,7 @@ __device__ inline unsigned long long read_word(const byte* p, unsigned width) {
 
 template<bool DirectReal>
 __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,unsigned* failures,
-                                                    bool fast_reload,const RealDecodeItem* real_items,bool fast_math) {
+                                                    const RealDecodeItem* real_items) {
   __shared__ unsigned long long work[3 * (CS / sizeof(unsigned long long))];
   auto* in = reinterpret_cast<byte*>(work);
   auto* out = in + CS;
@@ -420,7 +419,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
   else destination=item.output+local*kChunkScalars;
   if (rice) {
     decode_rice_dither<DirectReal>(packet+start,size,2.f*item.bound,grid,local*kChunkScalars,
-        destination,reinterpret_cast<unsigned short*>(work),failures,fast_reload,aos,fast_math);
+        destination,reinterpret_cast<unsigned short*>(work),failures,aos);
     return;
   }
   const bool coded = size && size < CS;
@@ -446,8 +445,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
   for (unsigned i=threadIdx.x;i<kChunkScalars;i+=TPB) {
     float q=0.f;
     if (coded) q=grid.on
-        ? (fast_math ? fast_real_dither_value(symbols[i],2.f*item.bound,grid,local*kChunkScalars+i)
-                     : native_codec::detail::dgrid_value(symbols[i],2.f*item.bound,grid,local*kChunkScalars+i))
+        ? fast_real_dither_value(symbols[i],2.f*item.bound,grid,local*kChunkScalars+i)
         : pinned::decode_label(symbols[i],item.bound);
     else if (size) q=__uint_as_float(
         static_cast<unsigned>(read_word(packet+start+sizeof(float)*i,sizeof(float))));
@@ -455,35 +453,15 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const DecodeItem* items,uns
   }
 }
 
-inline bool fast_real_reload_enabled() {
-  static const bool fast_reload=[] {
-    const auto* value=std::getenv("COMPQSIM_PROOF_REAL_DITHER_FAST_RELOAD");
-    const bool active=!value || (value[0]=='1' && value[1]=='\0');
-    if (active) std::fprintf(stderr,"PROOF_REAL_FAST_RELOAD active=1\n");
-    return active;
-  }();
-  return fast_reload;
-}
-
 // The caller checks the common failure counter before any gates use the window.
 // A rejected chunk does not load beyond its structural extent or publish its
 // own values. Other chunks may finish before the caller reports the failure.
-inline bool fast_real_math_enabled() {
-  static const bool enabled=[] {
-    const auto* active=std::getenv("COMPQSIM_PROOF_REAL_DITHER_FAST_MATH");
-    const bool use_fast=!active || (active[0]=='1' && active[1]=='\0');
-    if (use_fast) std::fprintf(stderr,"PROOF_REAL_FAST_MATH active=1\n");
-    return use_fast;
-  }();
-  return enabled;
-}
-
 inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned* failures,hipStream_t stream) {
   if (!count) return;
   if (!items || !failures || count>UINT_MAX/kChunksPerBlock)
     throw std::invalid_argument("Real codec needs device decode items and a failure counter");
   hipLaunchKernelGGL((native_real_codec::decode_chunks<true>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
-                     nullptr,failures,fast_real_reload_enabled(),items,fast_real_math_enabled());
+                     nullptr,failures,items);
   pinned::check(hipGetLastError());
 }
 
@@ -492,7 +470,7 @@ inline void decode(const DecodeItem* items,unsigned count,unsigned* failures,hip
   if (!items || !failures || count>UINT_MAX/kChunksPerBlock)
     throw std::invalid_argument("Real codec needs device decode items and a failure counter");
   hipLaunchKernelGGL((native_real_codec::decode_chunks<false>),dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
-                     items,failures,fast_real_reload_enabled(),nullptr,fast_real_math_enabled());
+                     items,failures,nullptr);
   pinned::check(hipGetLastError());
 }
 

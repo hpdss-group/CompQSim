@@ -16,6 +16,7 @@
 
 #include "backend/executor.hpp"
 #include "backend/hip/complex_view.hpp"
+#include "compqsim/result.hpp"
 
 namespace compqsim::backend::hip {
 
@@ -29,5 +30,10 @@ void apply_gates(ComplexView amps, std::size_t dim, const PreparedGate* gates,
 
 void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> factor,
                  hipStream_t stream, WorkspaceLayout layout);
+
+// Drains the host-side fusion-plan launch counters accumulated since the
+// previous call (process-wide; attribution during overlapping contexts is
+// by drain time, which is sufficient for plan-usage telemetry).
+GatePlanHits take_gate_plan_hits();
 
 }  // namespace compqsim::backend::hip

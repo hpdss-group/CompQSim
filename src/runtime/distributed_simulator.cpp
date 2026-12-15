@@ -150,7 +150,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   try {
     options.validate();
     validate_circuit(circuit);
-    compression::unified_window::validate_mode();
     const compression::StartupCheck env = compression::validate_compression_environment();
     if (!env.ok) throw UniformConfigError(env.error);
     execution_plan = plan(circuit, options, R);
@@ -332,7 +331,12 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
           merged.abs_rejections, merged.attempted_groups, merged.native_batched_encode_streams,
           merged.native_batched_reload_streams, merged.native_batched_scan_blocks,
           merged.native_batched_quality_blocks, merged.aliases_committed,
-          merged.aliases_cross_rank_committed};
+          merged.aliases_cross_rank_committed,
+          merged.gate_plan_hits.phase, merged.gate_plan_hits.permutation,
+          merged.gate_plan_hits.counted, merged.gate_plan_hits.axial,
+          merged.gate_plan_hits.plain, merged.gate_plan_hits.mapped,
+          merged.gate_plan_hits.duo, merged.gate_plan_hits.perm_mix,
+          merged.gate_plan_hits.single};
       communication::allreduce_sum_u64_span(counts, sizeof(counts) / sizeof(counts[0]));
       merged.native_compress_calls = counts[0]; merged.native_planes = counts[1];
       merged.abs_rejections = counts[2]; merged.attempted_groups = counts[3];
@@ -340,6 +344,11 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       merged.native_batched_scan_blocks = counts[6]; merged.native_batched_quality_blocks = counts[7];
       merged.aliases_committed = counts[8];
       merged.aliases_cross_rank_committed = counts[9];
+      merged.gate_plan_hits.phase = counts[10]; merged.gate_plan_hits.permutation = counts[11];
+      merged.gate_plan_hits.counted = counts[12]; merged.gate_plan_hits.axial = counts[13];
+      merged.gate_plan_hits.plain = counts[14]; merged.gate_plan_hits.mapped = counts[15];
+      merged.gate_plan_hits.duo = counts[16]; merged.gate_plan_hits.perm_mix = counts[17];
+      merged.gate_plan_hits.single = counts[18];
       double times[] = {merged.codec_compress_ms, merged.codec_validation_ms,
                         merged.codec_decode_ms, merged.codec_prepare_ms,
                         double(merged.native_batch_capacity_blocks),
@@ -350,11 +359,24 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       merged.native_batch_capacity_blocks = std::uint64_t(times[4]);
       merged.native_max_submitted_batch_blocks = std::uint64_t(times[5]);
     } else {
-      // Raw executes every planned group exactly once. Compute the global
-      // count without adding collectives to its unbudgeted execution path.
+      // Raw executes every planned group exactly once. Gate-plan dispatch
+      // counters are collected in every build and summed here like the
+      // lossy codec counters; this point is past execute_distributed, so
+      // every rank reaches the same collective.
       merged.attempted_groups = 0;
       for (const auto& stage : execution_plan.stages)
         merged.attempted_groups += BlockGroupIterator(execution_plan.layout, stage.inner).group_count();
+      std::uint64_t hits[] = {merged.gate_plan_hits.phase, merged.gate_plan_hits.permutation,
+          merged.gate_plan_hits.counted, merged.gate_plan_hits.axial,
+          merged.gate_plan_hits.plain, merged.gate_plan_hits.mapped,
+          merged.gate_plan_hits.duo, merged.gate_plan_hits.perm_mix,
+          merged.gate_plan_hits.single};
+      communication::allreduce_sum_u64_span(hits, sizeof(hits) / sizeof(hits[0]));
+      merged.gate_plan_hits.phase = hits[0]; merged.gate_plan_hits.permutation = hits[1];
+      merged.gate_plan_hits.counted = hits[2]; merged.gate_plan_hits.axial = hits[3];
+      merged.gate_plan_hits.plain = hits[4]; merged.gate_plan_hits.mapped = hits[5];
+      merged.gate_plan_hits.duo = hits[6]; merged.gate_plan_hits.perm_mix = hits[7];
+      merged.gate_plan_hits.single = hits[8];
     }
     if constexpr (kProfiling) {
       reduce_global_stats(merged);

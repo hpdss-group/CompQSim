@@ -62,8 +62,7 @@ AliasApplyResult apply_alias_proposals(
   for (const auto& block : proposed) aggregate.add(block.moments);
   unified_window::GuardedCreditUpdate update;
   if (!unified_window::guarded_proposal_accepts(
-          aggregate, limits.direction, limits.slope, limits.lo, limits.hi, credit.incoming,
-          gain_cap, &update, limits.bound)) {
+          aggregate, credit.incoming, gain_cap, &update, limits.bound)) {
     result.missed = true;
     return result;
   }

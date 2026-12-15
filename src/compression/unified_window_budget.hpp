@@ -2,9 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <limits>
-#include <cstring>
 #include <stdexcept>
 
 #include "compression/error_control.hpp"
@@ -13,20 +11,8 @@
 
 namespace compqsim::compression::unified_window {
 
-enum class Mode { off, legacy_credit };
-
-inline void validate_mode() {
-  const char* setting=std::getenv("COMPQSIM_UNIFIED_WINDOW_BUDGET");
-  if (setting && (std::strcmp(setting,"energy")==0 || std::strcmp(setting,"slots")==0))
-    throw std::invalid_argument("compqsim: COMPQSIM_UNIFIED_WINDOW_BUDGET energy and slots modes are retired");
-}
-
-inline Mode mode() {
-  // The guarded legacy-credit ledger is the only production accounting mode.
-  return Mode::legacy_credit;
-}
-
-inline bool affine_requested() { return true; }
+// The guarded legacy-credit ledger is the only production accounting mode;
+// there are no alternative modes to select.
 
 struct Moments {
   long double n=0., q=0., error=0.;
@@ -40,8 +26,6 @@ struct Moments {
   }
 };
 
-
-inline bool guarded_requested() { return true; }
 
 inline long double down(long double value) {
   return std::nextafter(value,-std::numeric_limits<long double>::infinity());
@@ -105,8 +89,6 @@ inline bool guarded_accepts(const Moments& m,long double direction,long double s
 }
 
 
-inline bool stage_gain_requested() { return true; }
-
 inline constexpr long double stage_gain_ratio_pad=0x1p-21L;
 inline constexpr long double stage_gain_sine_pad=0x1p-22L;
 
@@ -129,10 +111,8 @@ inline long double guarded_stage_gain_cap(long double direction,long double slop
   return stage_gain_residual_cap(direction,slope,hi);
 }
 
-inline long double guarded_proposal_credit(const Moments& m,long double direction,
-                                           long double slope,long double stage_gain_cap,
+inline long double guarded_proposal_credit(const Moments& m,long double stage_gain_cap,
                                            const NumericBound& bound) {
-  if (!stage_gain_requested()) return guarded_credit(m,direction,slope,bound);
   if (!guarded_valid(m) || !(stage_gain_cap>=0.L))
     return -std::numeric_limits<long double>::infinity();
   if (m.error==0.L && !m.n) return 0.L;
@@ -146,13 +126,11 @@ struct GuardedCreditUpdate {
   long double balance=0.L;
 };
 
-inline bool guarded_proposal_accepts(const Moments& m,long double direction,long double slope,
-                                     long double lo,long double hi,long double incoming,
+inline bool guarded_proposal_accepts(const Moments& m,long double incoming,
                                      long double stage_gain_cap,GuardedCreditUpdate* update,
                                      const NumericBound& bound) {
-  if (!std::isfinite(incoming) || incoming<0.L ||
-      (!stage_gain_requested() && !guarded_norm(m,lo,hi,bound))) return false;
-  const auto earned=guarded_proposal_credit(m,direction,slope,stage_gain_cap,bound);
+  if (!std::isfinite(incoming) || incoming<0.L) return false;
+  const auto earned=guarded_proposal_credit(m,stage_gain_cap,bound);
   const auto balance=guarded_add(incoming,earned);
   if (!(balance>=0.L)) return false;
   if (update) *update={earned,balance};
@@ -170,9 +148,7 @@ inline long double exp_tail(long double x) {
 }
 
 inline long double allowance(long double direction, long double n, long double available_credit) {
-  const long double energy = direction*n;
-  if (mode()==Mode::legacy_credit) return energy+std::max(0.L, available_credit);
-  return energy;
+  return direction*n+std::max(0.L, available_credit);
 }
 
 }  // namespace compqsim::compression::unified_window

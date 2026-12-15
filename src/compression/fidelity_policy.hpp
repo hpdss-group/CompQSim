@@ -9,6 +9,11 @@
 
 namespace compqsim::compression {
 
+// COMPQSIM_SHADOW_DEBIT is excluded from the MPI startup digest
+// (compression_env digest_local_only) because the shadow path is purely
+// observational: it only records counters/prints and copies inputs for
+// final-proof hooks; it must never perform an extra encode attempt or
+// otherwise alter results. Keep it that way, or move it into the digest.
 inline bool shadow_debit_enabled() {
   static const bool enabled = [] {
     const auto* flag = std::getenv("COMPQSIM_SHADOW_DEBIT");

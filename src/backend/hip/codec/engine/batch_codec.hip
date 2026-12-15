@@ -313,11 +313,6 @@ struct BatchCodecF32::Impl {
 
   ~Impl() {
     static_cast<void>(hipStreamSynchronize(stream));
-    if (rice_enabled && rice_packets)
-      std::fprintf(stderr, "PFPL_RICE chunks=%llu packets=%llu\n",
-                   static_cast<unsigned long long>(rice_chunks), static_cast<unsigned long long>(rice_packets));
-    if (predict_enabled && predict_packets)
-      std::fprintf(stderr, "PFPL_PREDICT packets=%llu\n", static_cast<unsigned long long>(predict_packets));
   }
 
   void require_device() const {

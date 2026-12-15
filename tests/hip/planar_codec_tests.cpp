@@ -388,6 +388,38 @@ TEST_CASE("budget preview commits a native packet and independently reloads its 
   check_bits(decoded.read(context.stream()), zeros);
 }
 
+// The stage certificate measures the encoder preview; the next stage
+// reloads through the decoder. The two must agree bit for bit, or the
+// certificate would silently describe a different state than the one
+// that gets executed. (The PlanarCodec-level test above only bounds the
+// moment differences; this pins exact equality at the engine level,
+// where both buffers are directly observable.)
+TEST_CASE("native batch preview is bitwise identical to reload decode",
+          "[hip][codec][native]") {
+  test::HipContext context;
+  constexpr std::size_t values = 1u << 17;
+  backend::hip::native_codec::BatchCodecF32 codec(
+      values, 1, context.stream(), backend::hip::native_codec::EncodeOptions{true, true});
+  DeviceTestBuffer<float> input(values), preview(values), decoded(values);
+  DeviceTestBuffer<std::byte> packets(
+      backend::hip::native_codec::BatchCodecF32::packet_capacity(values));
+  std::vector<float> host(values);
+  for (std::size_t i = 0; i < values; ++i)
+    host[i] = float(int(i % 9) - 4) / 64.f + float(int(i % 7) - 3) / 128.f;
+  input.upload(host, context.stream());
+  constexpr float bound = 0.01f;
+  codec.submit_compression(input.pointer, packets.pointer, 1, bound, preview.pointer);
+  std::size_t lengths[1] = {};
+  codec.finish_compression(lengths);
+  REQUIRE(lengths[0] > 0);
+  codec.submit_decompression(packets.pointer, lengths, decoded.pointer, 1, bound);
+  codec.finish_decompression();
+  const auto preview_host = preview.read(context.stream());
+  const auto decoded_host = decoded.read(context.stream());
+  REQUIRE(std::memcmp(preview_host.data(), decoded_host.data(),
+                      values * sizeof(float)) == 0);
+}
+
 TEST_CASE("budget exact packets and historical native reload preserve guarded layouts",
           "[hip][codec][boundary]") {
   test::HipContext context;

@@ -154,10 +154,6 @@ class HipExecutionContext : public ExecutionContext {
                       const std::vector<compression::TemplateHintRecipe>& template_hints)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();
-    const char* pipeline = std::getenv("COMPQSIM_S3_PIPELINE");
-    if (pipeline && std::strcmp(pipeline, "0") != 0 && std::strcmp(pipeline, "1") != 0)
-      throw std::invalid_argument("compqsim: COMPQSIM_S3_PIPELINE must be 0 or 1");
-    const bool allow_pipeline = !pipeline || pipeline[0] == '1';
     for (const char* retired : {"COMPQSIM_S3_MPI_READY_RETRY", "COMPQSIM_S3_GATE_BEFORE_ADMIT",
                                 "COMPQSIM_S3_RECEIVE_READY", "COMPQSIM_MPI_READY_TRACE"}) {
       if (std::getenv(retired))
@@ -208,7 +204,7 @@ class HipExecutionContext : public ExecutionContext {
         return layout_b_ + stage.inner.size() < plan.layout.num_qubits;
       });
       const auto base_device = profile.device_bytes(false);
-      const bool second_bank = allow_pipeline && lossy && options_.fidelity_error_budget > 0.0 &&
+      const bool second_bank = lossy && options_.fidelity_error_budget > 0.0 &&
           multigroup &&
           ws_bytes_ <= std::numeric_limits<std::uint64_t>::max() - base_device &&
           admission.fits(base_device + ws_bytes_);
@@ -267,15 +263,15 @@ class HipExecutionContext : public ExecutionContext {
   void begin_overlap_gates() override {
     if (!banks_ || !banks_->second_available()) return;
     ensure_device_window();
-    banks_->begin_gates();
+    banks_->begin_gates(banks_->current_bank());
   }
 
   void end_overlap_gates() override {
-    if (banks_) banks_->end_gates();
+    if (banks_) banks_->end_gates(banks_->current_bank());
   }
 
   void wait_overlap_gates() override {
-    if (banks_) banks_->wait_gates(stream_);
+    if (banks_) banks_->wait_gates(banks_->current_bank(), stream_);
   }
 
   void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
@@ -428,11 +424,7 @@ class HipExecutionContext : public ExecutionContext {
 
   std::size_t reload_group_native_bucketed(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
-    static const bool enabled = [] {
-      const auto* flag = std::getenv("COMPQSIM_PFPL_BUCKET_RELOAD");
-      return !flag || std::strcmp(flag, "1") == 0;
-    }();
-    if (!enabled || !structure_codec_ || options_.codec != compression::kCodecNative || layout_b_ != 16 ||
+    if (!structure_codec_ || options_.codec != compression::kCodecNative || layout_b_ != 16 ||
         workspace_layout_ != WorkspaceLayout::kAoS || batch_width_ < 2 ||
         codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
 
@@ -505,7 +497,11 @@ class HipExecutionContext : public ExecutionContext {
     if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
   }
 
-  bool native_structure_enabled() const noexcept override { return bool(structure_codec_); }
+  CompressionCounters compression_counters() const override {
+    return {budget_ledger_.windows(), unified_structure_rejected_,
+            structure_stock_stats_.prepared, structure_stock_stats_.committed,
+            structure_stock_stats_.discarded};
+  }
 
   void configure_orbit_group_order(const pauli_orbit::Mask& mask, std::uint64_t group_xor,
                                   std::uint64_t slot_xor, std::uint64_t local_xor) override {
@@ -657,17 +653,13 @@ class HipExecutionContext : public ExecutionContext {
 
   void begin_compression_stage(const CompressionStageConfig& stage) override {
     const auto exact = stage.exact;
-    namespace uw = compression::unified_window;
-    if (!exact && (!uw::guarded_requested() || uw::mode() == uw::Mode::off))
-      throw std::logic_error("compqsim: lossy compression requires a guarded stage");
     stage_fidelity::CertifiedStageLimits limits;
     limits.direction = stage.affine.direction;
     limits.slope = stage.affine.slope;
     limits.lo = stage.offer.norm_lo;
     limits.hi = stage.offer.norm_hi;
     limits.bound = stage.numeric_bound;
-    budget_ledger_.begin_stage(limits, !exact && uw::stage_gain_requested(),
-                               stage.numeric_bound);
+    budget_ledger_.begin_stage(limits, !exact, stage.numeric_bound);
     audit_stage_gate_before_energy_ = 0.0;
     audit_stage_gate_after_energy_ = 0.0;
     audit_gate_pending_ = false;
@@ -726,32 +718,13 @@ class HipExecutionContext : public ExecutionContext {
   std::vector<compression::BlockQuality> take_trial_quality() override {
     if (banks_ && (banks_->gate_submission_active() || banks_->any_gate_pending()))
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
-    orbit_alias_trial_.report();
-    if (budget_ledger_.orbit_owners())
-      std::fprintf(stderr,"UNIFIED_ORBIT_RESERVE owners=%llu debit=%llu\n",
-          static_cast<unsigned long long>(budget_ledger_.orbit_owners()),
-          static_cast<unsigned long long>(budget_ledger_.orbit_debit_owners()));
-    if (budget_ledger_.windows())
-      std::fprintf(stderr,"UNIFIED_WINDOW_BUDGET batches=%llu structure_rejected=%llu credit=%.17Lg\n",
-          static_cast<unsigned long long>(budget_ledger_.windows()),
-          static_cast<unsigned long long>(unified_structure_rejected_),budget_ledger_.balance());
     unified_structure_rejected_=0;
-    const auto& stock=structure_stock_stats_;
-    if (stock.calls)
-      std::fprintf(stderr,"PFPL_STRUCTURE_STOCK calls=%zu prepared=%zu screened=%zu reused=0 "
-                         "committed=%zu discarded=%zu ms=%.6f\n",
-                   stock.calls,stock.prepared,stock.screened,stock.committed,stock.discarded,
-                   stock.ms);
     structure_stock_stats_={};
     if (shadow_debit_enabled())
       std::fprintf(stderr,"SHADOW_STAGE_END stage=%zu windows=%zu\n",shadow_stage_,shadow_window_);
     if (auto* codec = codecs_.codec()) codec->report_native_trial();
     if (structure_codec_) structure_codec_->report_trial();
-    if (bucket_reload_groups_) {
-      std::fprintf(stderr, "PFPL_BUCKET_RELOAD groups=%zu saved_dispatches=%zu\n",
-                   bucket_reload_groups_, bucket_reload_saved_dispatches_);
-      bucket_reload_groups_ = bucket_reload_saved_dispatches_ = 0;
-    }
+    bucket_reload_groups_ = bucket_reload_saved_dispatches_ = 0;
     if (group_bound_)
       throw std::logic_error("compqsim: trial quality taken with an active group");
     std::size_t written = 0;
@@ -1160,6 +1133,14 @@ class HipExecutionContext : public ExecutionContext {
   }
 
   void synchronize() override {
+    {
+      const auto hits = backend::hip::take_gate_plan_hits();
+      auto& gh = stats_.gate_plan_hits;
+      gh.phase += hits.phase; gh.permutation += hits.permutation;
+      gh.counted += hits.counted; gh.axial += hits.axial; gh.plain += hits.plain;
+      gh.mapped += hits.mapped; gh.duo += hits.duo; gh.perm_mix += hits.perm_mix;
+      gh.single += hits.single;
+    }
     if constexpr (kProfiling) {
       if (device_window_open_)
         hip_check(hipEventRecord(device_end_, stream_), "hipEventRecord(device end)");

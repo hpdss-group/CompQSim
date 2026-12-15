@@ -63,6 +63,18 @@ struct CompressionStageConfig {
   compression::NumericBound numeric_bound;
 };
 
+// Compression orchestration counters, readable without parsing log output.
+// stock_*/structure_rejected count since the last take_trial_quality()
+// (that call resets them); budget_windows is the stage-cumulative ledger
+// commit count.
+struct CompressionCounters {
+  std::uint64_t budget_windows = 0;
+  std::uint64_t structure_rejected = 0;
+  std::uint64_t stock_prepared = 0;
+  std::uint64_t stock_committed = 0;
+  std::uint64_t stock_discarded = 0;
+};
+
 class ExecutionContext {
  public:
   virtual ~ExecutionContext() = default;
@@ -149,7 +161,7 @@ class ExecutionContext {
     before = 0.0;
     after = 0.0;
   }
-  virtual bool native_structure_enabled() const noexcept { return false; }
+  virtual CompressionCounters compression_counters() const { return {}; }
   virtual std::optional<stage_fidelity::CertifiedStageLimits> certified_stage_limits() const {
     return std::nullopt;
   }

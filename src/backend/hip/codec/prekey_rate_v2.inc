@@ -2,14 +2,6 @@
 // packet, its quality certificate, or either production key stream.
 enum class RealBudgetRoute { kReal, kStock };
 
-bool deterministic_prekey_route_enabled() {
-  // The comparison-mode switch that selected this route was retired; the
-  // production route is the shared prekey path below.
-  return false;
-}
-
-bool shared_prekey_route_enabled() { return true; }
-
 struct RealBudgetRouteGrids {
   unsigned windows=0, wider=0;
   double ratio_min=std::numeric_limits<double>::infinity(), ratio_max=0.;
@@ -180,8 +172,8 @@ struct RealPrekeyRoute {
   static constexpr auto records = native_codec::detail::real_route_records;
 
   static std::size_t capacity(std::size_t count, bool templates, bool real_enabled) {
-    return real_enabled && shared_prekey_route_enabled() &&
-        (!templates || enabled("COMPQSIM_TEMPLATE_SCREEN")) ? count : 0;
+    (void)templates;
+    return real_enabled ? count : 0;
   }
 
   RealPrekeyRoute(std::size_t count, hipStream_t queue, bool templates, bool real_enabled)
@@ -232,7 +224,7 @@ struct RealPrekeyRoute {
 
   RealBudgetRoute quote(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
                         Initial input, const pattern::ScreenEnergy* energy, native_bit_rate::Chunk* scratch) {
-    const bool shifted=!deterministic_prekey_route_enabled();
+    const bool shifted=true;
     const RealRouteOffer route_offer{offer.direction,offer.norm_lo,stage_energy,stage_amplitudes};
     const auto pitch=shared_route_pitch(route_offer,blocks,input.n,unsigned(input.active),stock_affine_direction,
                                         offer,shifted);
@@ -242,7 +234,7 @@ struct RealPrekeyRoute {
       hipLaunchKernelGGL((shared_rate_v2_probe<true>),samples,dim3(TPB),0,queue,
                          source,pitch,energy,scratch,quotes.data,true);
     } else {
-      static const bool stock_rice=enabled("COMPQSIM_PFPL_RICE");
+      static constexpr bool stock_rice=true;
       hipLaunchKernelGGL((shared_rate_v2_probe<false>),samples,dim3(TPB),0,queue,
                          source,pitch,energy,scratch,quotes.data,stock_rice);
     }
@@ -253,19 +245,8 @@ struct RealPrekeyRoute {
     return choose_shared_rate_v2(host_energy.data(),host_quotes.data(),blocks,stats);
   }
 
-  void report(bool templates_screened) {
-    if (stats.windows || (templates_screened && can_quote()))
-      std::fprintf(stderr,"PFPL_REAL_ROUTE_LAUNCH screen=%u real_preview=0\n",stats.windows);
-    if (stats.windows) {
-      std::fprintf(stderr,"%s windows=%u real=%u stock=%u invalid=%u real_bytes=%llu stock_bytes=%llu\n",
-                   deterministic_prekey_route_enabled() ? "REAL_PREKEY_RATE" : "PROOF_SHARED_QUANT_RATE",
-                   stats.windows,stats.real,stats.stock,stats.invalid,
-                   static_cast<unsigned long long>(stats.real_bytes),static_cast<unsigned long long>(stats.stock_bytes));
-      stats={};
-    }
-    if (grids.windows)
-      std::fprintf(stderr,"PFPL_REAL_ROUTE_GRIDS windows=%u wider_stock=%u quote_ratio_min=%.9g quote_ratio_max=%.9g\n",
-                   grids.windows,grids.wider,grids.ratio_min,grids.ratio_max);
+  void report(bool) {
+    stats={};
     grids={};
   }
 

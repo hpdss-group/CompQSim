@@ -107,7 +107,6 @@ def inspect_rep(rep: dict, profile: str, budget: float, ops: int) -> dict:
     verification_values = [verification.get(k) for k in ("H", "F", "norm", "phase")]
     stage_storage = rep.get("stage_storage", [])
     checks = {
-        "accepted_trials": bool(trials) and all(t.get("accepted") for t in trials),
         # A degenerate all-exact run also yields good H/F; require exactly
         # EXPECTED_STAGES accepted trials (contiguous from stage 0, agreeing
         # with stage_storage), real native compression work, and stored
@@ -121,9 +120,20 @@ def inspect_rep(rep: dict, profile: str, budget: float, ops: int) -> dict:
         "finite_verification": all(isinstance(v, (int, float))
                                    and math.isfinite(v)
                                    for v in verification_values),
+        # The final norm ratio must stay near 1 (the H gate bounds it only
+        # loosely); a scaled-state bug must not pass on H/F alone.
+        "final_norm": (isinstance(norm, (int, float))
+                       and not isinstance(norm, bool)
+                       and math.isfinite(norm) and abs(norm - 1.0) <= 0.01),
         "native_compress_calls": (type(codec_work.get("native_compress_calls")) is int
                                   and codec_work["native_compress_calls"] > 0),
-        "lossy_trials": any(t.get("exact") is False for t in trials),
+        # At least half the stages must be genuinely lossy, and none may be
+        # an exact fallback (envelope-not-constructible): one-of-twelve
+        # lossy stages does not demonstrate the compression path.
+        "lossy_trials": (bool(trials)
+                         and sum(1 for t in trials if t.get("exact") is False)
+                         >= (len(trials) + 1) // 2
+                         and not any(t.get("exact_fallback") for t in trials)),
         "lossy_storage": (isinstance(storage.get("serialized_state_bytes"), (int, float))
                           and isinstance(storage.get("raw_state_bytes"), (int, float))
                           and storage["serialized_state_bytes"] < storage["raw_state_bytes"]),
@@ -268,6 +278,9 @@ def main() -> int:
             env = dict(os.environ)
             env["COMPQSIM_NORM_AUDIT"] = "1"
             env["COMPQSIM_MPI_TIMEOUT"] = str(args.timeout)
+            # The bench appends to --out; remove any stale record so the
+            # parse below can only see this invocation's output.
+            jsonl.unlink(missing_ok=True)
             started = time.time()
             run = subprocess.run(command, cwd=ROOT, env=env, capture_output=True,
                                  text=True, timeout=args.timeout + 300)
@@ -286,7 +299,8 @@ def main() -> int:
             # stages; the fixed acceptance geometry plans EXPECTED_STAGES.
             reps = [inspect_rep(rep, profile, args.budget, ops)
                     for rep in raw_reps]
-            passed = (len(raw_reps) == args.repeats and bool(reps)
+            passed = (record.get("run", {}).get("status") == "success"
+                      and len(raw_reps) == args.repeats and bool(reps)
                       and all(rep["passed"] for rep in reps))
             if not passed:
                 overall_ok = False

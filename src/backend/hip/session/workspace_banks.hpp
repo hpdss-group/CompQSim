@@ -51,28 +51,28 @@ class WorkspaceBanks {
   bool gate_submission_active() const noexcept { return submission_active_; }
   bool any_gate_pending() const noexcept { return pending_[0] || pending_[1]; }
 
-  void begin_gates() {
+  void begin_gates(unsigned bank) {
     if (!gate_stream_) return;
-    if (submission_active_ || pending_[bank_])
+    if (submission_active_ || pending_[bank])
       throw std::logic_error("compqsim: group gates already pending");
-    hip_check(hipEventRecord(inputs_ready_[bank_], producer_), "record group inputs");
-    hip_check(hipStreamWaitEvent(gate_stream_, inputs_ready_[bank_], 0),
+    hip_check(hipEventRecord(inputs_ready_[bank], producer_), "record group inputs");
+    hip_check(hipStreamWaitEvent(gate_stream_, inputs_ready_[bank], 0),
               "wait for group inputs");
     submission_active_ = true;
   }
 
-  void end_gates() {
+  void end_gates(unsigned bank) {
     if (!gate_stream_) return;
     if (!submission_active_) throw std::logic_error("compqsim: no group gate submission");
-    hip_check(hipEventRecord(done_[bank_], gate_stream_), "record group gates");
-    pending_[bank_] = true;
+    hip_check(hipEventRecord(done_[bank], gate_stream_), "record group gates");
+    pending_[bank] = true;
     submission_active_ = false;
   }
 
-  void wait_gates(hipStream_t consumer) {
-    if (!gate_stream_ || !pending_[bank_]) return;
-    hip_check(hipStreamWaitEvent(consumer, done_[bank_], 0), "wait for group gates");
-    pending_[bank_] = false;
+  void wait_gates(unsigned bank, hipStream_t consumer) {
+    if (!gate_stream_ || !pending_[bank]) return;
+    hip_check(hipStreamWaitEvent(consumer, done_[bank], 0), "wait for group gates");
+    pending_[bank] = false;
   }
 
   hipStream_t submission_stream(hipStream_t fallback) const noexcept {

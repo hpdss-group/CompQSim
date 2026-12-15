@@ -22,6 +22,16 @@
 
 namespace {
 
+// Releases a process-global external-usage registration even when the
+// enclosing REQUIRE throws; without this a failed case would leak phantom
+// host usage into every later case in this binary.
+struct ExternalUsageGuard {
+  std::string key;
+  ~ExternalUsageGuard() {
+    compqsim::memory::MemoryManager::instance().note_external_host_usage(key, 0);
+  }
+};
+
 struct ContextAndPlan {
   std::unique_ptr<compqsim::ExecutionContext> context;
   compqsim::ExecutionPlan plan;
@@ -204,6 +214,7 @@ TEST_CASE("second same-size stage reuses retained written-marker capacity at cri
       std::uint64_t(kHeld) * sizeof(compqsim::compression::BlockQuality);
   REQUIRE(occupied + quality_bytes <= budget);
   const std::string filler_key = "group-quality-budget-inflator";
+  const ExternalUsageGuard guard{filler_key};
   manager.note_external_host_usage(filler_key, budget - occupied - quality_bytes);
   REQUIRE_NOTHROW(context->begin_compression_stage(config));
   manager.note_external_host_usage(filler_key, 0);
@@ -308,30 +319,16 @@ TEST_CASE("ledger rejects template candidate and reuses the prepared generic pac
   const auto encoded = context->encode_block(0, 16);
   context->persist(encoded, encoded.length ? payload.data() : nullptr, payload.size());
   context->end_group();
-  // 计数只在 take 时打印:重定向 fd 2 捕获后逐项断言。
-  std::string log;
-  {
-    const int saved = ::dup(2);
-    FILE* tmp = std::tmpfile();
-    REQUIRE(saved >= 0);
-    REQUIRE(tmp != nullptr);
-    ::dup2(::fileno(tmp), 2);
-    const auto quality = context->take_trial_quality();
-    std::fflush(stderr);
-    ::dup2(saved, 2);
-    ::close(saved);
-    REQUIRE(quality.size() == 1);
-    CHECK(quality[0].moments.e == 0.0);
-    std::rewind(tmp);
-    char buf[4096];
-    std::size_t got = 0;
-    while ((got = std::fread(buf, 1, sizeof(buf), tmp)) > 0) log.append(buf, got);
-    std::fclose(tmp);
-  }
+  // 计数经结构化访问器读取(take_trial_quality 会复位 stock/rejected 计数)。
+  const auto counters = context->compression_counters();
+  const auto quality = context->take_trial_quality();
+  REQUIRE(quality.size() == 1);
+  CHECK(quality[0].moments.e == 0.0);
   CHECK(encoded.meta.codec == compqsim::compression::kCodecRaw);
   CHECK(calls == 1);  // after_submit 恰好一次
-  CHECK(log.find("prepared=1") != std::string::npos);
-  CHECK(log.find("committed=1") != std::string::npos);
-  CHECK(log.find("discarded=0") != std::string::npos);
-  CHECK(log.find("structure_rejected=1") != std::string::npos);
+  CHECK(counters.budget_windows == 1);
+  CHECK(counters.stock_prepared == 1);
+  CHECK(counters.stock_committed == 1);
+  CHECK(counters.stock_discarded == 0);
+  CHECK(counters.structure_rejected == 1);
 }

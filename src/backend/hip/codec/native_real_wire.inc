@@ -285,20 +285,20 @@ struct EncodeWorkspace {
 
  private:
   static std::size_t rice_mask_count(std::size_t count) {
-    return enabled("COMPQSIM_PROOF_REAL_DITHER_RECODE") ? count : 0u;
+    return count;
   }
   static std::size_t rice_plan_count(std::size_t count) {
-    return enabled("COMPQSIM_PROOF_REAL_DITHER_FAST_RATE") ? count*real::kChunksPerBlock : 0u;
+    return count*real::kChunksPerBlock;
   }
 };
 
 struct Workspace {
   Workspace(std::size_t count,hipStream_t stream,bool encode_enabled)
-      : queue(stream), reps(count*kIn/2u), reload(count), decode_items(count), failures(1),
+      : queue(stream), reps(count*kIn/2u), reload(count), failures(1),
         host_reload(count), encoder(encode_enabled ? std::make_unique<EncodeWorkspace>(count) : nullptr) {}
 
   static std::uint64_t device_bytes(std::size_t count,bool encode_enabled) {
-    return count*(kIn/2u*sizeof(float2)+sizeof(Reload)+sizeof(real::DecodeItem))+sizeof(unsigned) +
+    return count*(kIn/2u*sizeof(float2)+sizeof(Reload))+sizeof(unsigned) +
         (encode_enabled ? EncodeWorkspace::device_bytes(count) : 0u);
   }
   static std::uint64_t host_bytes(std::size_t count,bool encode_enabled) {
@@ -314,7 +314,6 @@ struct Workspace {
   // A Real packet can still be decoded when nomination for new Real packets is disabled.
   pinned::Device<float2> reps;
   pinned::Device<Reload> reload;
-  pinned::Device<real::DecodeItem> decode_items;
   pinned::Device<unsigned> failures;
   std::vector<Reload> host_reload;
   std::unique_ptr<EncodeWorkspace> encoder;
@@ -360,24 +359,6 @@ static __global__ void finish_split_real_measure(const Initial* partial,
   const auto even=add(row[0],row[2]);
   const auto odd=add(row[1],row[3]);
   output[block]={add(even,odd),sizes[block]};
-}
-
-static __global__ void prepare_reload(const Reload* items, unsigned count, float* real,
-                                     real::DecodeItem* decoded) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count) return;
-  const auto item = items[i];
-  const auto kind = item.length == wire::raw_bytes ? real::raw_block : real::native_block;
-  decoded[i] = {item.packet, real + std::size_t(i) * kIn, {item.length, kind}, item.bound};
-}
-
-static __global__ void scatter(const Reload* items, const float* real, unsigned* failures) {
-  if (*failures) return;
-  const auto block = blockIdx.x;
-  const auto item = items[block];
-  const auto* source = real + std::size_t(block) * kIn;
-  for (unsigned i = threadIdx.x; i < kIn; i += threads)
-    item.output[i] = make_float2(source[i], 0.f);
 }
 
 extern "C" void compqsim_final_proof_epoch(std::size_t*,unsigned*);
@@ -468,7 +449,6 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks, const B
   };
   const auto reject = [&](unsigned& counter) { ++counter; stats.ms += elapsed(); return false; };
 
-  const bool deterministic_prekey=deterministic_prekey_route_enabled();
   float bound=0.f;
   const double real_budget=real_nominal_allowance(offer,observed.n);
   if (!(real_budget>0.) || !observed.active) return reject(stats.direct_no_budget);
@@ -477,14 +457,12 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks, const B
 
   auto* real = reinterpret_cast<float*>(workspace.reps.data);
   const auto scalars = std::size_t(blocks) * kIn;
-  static const bool dither_enabled=enabled("COMPQSIM_PROOF_REAL_DITHER");
-  static const bool shared_quant=enabled("COMPQSIM_PROOF_SHARED_QUANT");
   auto* const rice_masks=p.rice_masks.data;
   std::uint64_t rice_saved=0;
   unsigned rice_chunks=0,unmixed_blocks=0;
   bool shifted=false;
   compqsim::backend::hip::native_codec::detail::DGrid grid{};
-  if (!deterministic_prekey && dither_enabled && scalars<2147483647u) {
+  if (scalars<2147483647u) {
     float proposed=0.f;
     if (real_dither_pitch(observed.n,observed.active,offer,proposed)) {
       ++stats.dither_tried;
@@ -494,7 +472,7 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks, const B
       grid={real_dither_key(),real_dither_key(),true,true};
     } else ++stats.dither_range;
   }
-  if (!deterministic_prekey && !shifted) {
+  if (!shifted) {
     // Admission may fail before entropy is read. Let the unchanged Generic
     // path nominate its own grid and apply its normal local quality fallback.
     ++p.no_plan;
@@ -556,7 +534,7 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks, const B
   if (shifted) {
     stats.dither_raw+=has_raw;
     stats.dither_direction+=!feasible;
-    const bool unexpected_shared_raw=shared_quant && has_raw;
+    const bool unexpected_shared_raw=has_raw;
     stats.shared_raw_unexpected+=unexpected_shared_raw;
     if (!feasible || unexpected_shared_raw) {
       ++stats.dither_quality;
@@ -591,7 +569,7 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks, const B
   if (bad_mode) throw std::runtime_error("compqsim: real label preview disagrees with raw chunk modes");
   if (bad_size) throw std::runtime_error("compqsim: real byte quote disagrees with BIT/RZE packet");
 
-  if (shared_quant && shifted) {
+  if (shifted) {
     // The production quote picks the shorter of mixed or unmixed compact and the
     // initial PFPL BIT/RZE quote, for exactly the same quantized words and Raw mask.
     const auto general_bytes=stored_bytes+rice_saved;
@@ -653,21 +631,7 @@ void decode(Workspace& p, const NativeDecodeItem* items, unsigned count) {
   pinned::check(hipMemcpyAsync(p.reload.data, descriptors, count * sizeof(Reload),
                               hipMemcpyHostToDevice, queue));
   pinned::check(hipMemsetAsync(p.failures.data, 0, sizeof(unsigned), queue));
-  static const bool fuse_reload=[] {
-    const bool active=enabled("COMPQSIM_PROOF_REAL_DITHER_FUSE_RELOAD");
-    if (active) std::fprintf(stderr,"PROOF_REAL_FUSED_RELOAD active=1\n");
-    return active;
-  }();
-  if (fuse_reload) real::decode_real_aos(p.reload.data,count,p.failures.data,queue);
-  else {
-    auto* real=reinterpret_cast<float*>(p.reps.data);
-    hipLaunchKernelGGL(prepare_reload,dim3((count+threads-1)/threads),dim3(threads),0,queue,
-                       p.reload.data,count,real,p.decode_items.data);
-    pinned::check(hipGetLastError());
-    real::decode(p.decode_items.data,count,p.failures.data,queue);
-    hipLaunchKernelGGL(scatter,dim3(count),dim3(threads),0,queue,p.reload.data,real,p.failures.data);
-    pinned::check(hipGetLastError());
-  }
+  real::decode_real_aos(p.reload.data,count,p.failures.data,queue);
   unsigned failures = 0;
   pinned::check(hipMemcpyAsync(&failures, p.failures.data,
                               sizeof(unsigned), hipMemcpyDeviceToHost, queue));
@@ -676,32 +640,6 @@ void decode(Workspace& p, const NativeDecodeItem* items, unsigned count) {
 }
 
 inline void report(Stats& stats) {
-  if (!stats.windows) return;
-  if (stats.shared_windows || stats.shared_raw_unexpected)
-    std::fprintf(stderr,"PROOF_SHARED_QUANT_WIRE windows=%llu blocks=%llu compact=%llu general=%llu "
-        "compact_selected=%llu general_selected=%llu raw_unexpected=%llu\n",
-        static_cast<unsigned long long>(stats.shared_windows),static_cast<unsigned long long>(stats.shared_blocks),
-        static_cast<unsigned long long>(stats.shared_compact_bytes),static_cast<unsigned long long>(stats.shared_general_bytes),
-        static_cast<unsigned long long>(stats.shared_compact_selected),static_cast<unsigned long long>(stats.shared_general_selected),
-        static_cast<unsigned long long>(stats.shared_raw_unexpected));
-  if (stats.dither_rice_saved)
-    std::fprintf(stderr,"PROOF_REAL_RECODE kept=%u saved=%llu rice_chunks=%u unmixed_blocks=%u\n",stats.dither_rice_kept,
-        static_cast<unsigned long long>(stats.dither_rice_saved),stats.dither_rice_chunks,stats.dither_unmixed_blocks);
-  if (stats.dither_tried || stats.dither_range)
-    std::fprintf(stderr,"PROOF_REAL_DITHER tried=%u kept=%u direction=%u range=%u raw=%u quality=%u\n",
-        stats.dither_tried,stats.dither_kept,stats.dither_direction,stats.dither_range,stats.dither_raw,stats.dither_quality);
-  if (stats.preview_readbacks) {
-    std::fprintf(stderr,"REAL_PREVIEW_SPLIT measurements=%u parts=%u\n",
-                 stats.preview_readbacks,preview_split_parts);
-    std::fprintf(stderr,"REAL_PREVIEW_READBACK combined=%u fused_layout=0\n",
-                 stats.preview_readbacks);
-  }
-  std::fprintf(stderr, "REAL_ENCODE windows=%u eligible=%u exact_real=%u kept=%u "
-      "quality_fallback=%u previews=%u packs=%u direct_no_budget=%u direct_range=%u "
-      "stored=%llu ms=%.6f validation_decodes=0\n",
-      stats.windows,stats.eligible,stats.eligible,stats.kept,stats.quality_fallback,
-      stats.previews,stats.packs,stats.direct_no_budget,stats.direct_range,
-      static_cast<unsigned long long>(stats.stored),stats.ms);
   stats = {};
 }
 

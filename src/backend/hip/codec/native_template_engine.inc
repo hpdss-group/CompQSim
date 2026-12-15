@@ -93,7 +93,6 @@ struct TemplateEngine {
   std::vector<pattern::Moments> h_used;
   std::vector<pattern::ReloadItem> h_reload;
   unsigned attempted = 0, kept = 0, quality_rejected = 0, rate_rejected = 0;
-  const bool screen_enabled = enabled("COMPQSIM_TEMPLATE_SCREEN");
   const TemplateSubtypeMode subtype_mode = template_subtype_mode();
   unsigned lossy_zero_rejected = 0;
   unsigned screen_windows = 0, screen_rejected = 0;
@@ -298,19 +297,8 @@ struct TemplateEngine {
 
   void report() {
     if (!attempted) return;
-    if (screen_windows)
-      std::fprintf(stderr,"TEMPLATE_SCREEN windows=%u rejected=%u\n",screen_windows,screen_rejected);
     screen_windows = screen_rejected = 0;
-    if (budget_prices)
-      std::fprintf(stderr,"TEMPLATE_BUDGET_STOCK candidates=%zu screened=%zu stock_wins=%zu kept=%zu\n",
-                   budget_prices,budget_screened,budget_stock_wins,budget_kept);
     budget_prices=budget_screened=budget_stock_wins=budget_kept=0;
-    std::fprintf(stderr,"TEMPLATE_ENCODE windows=%u kept=%u quality_fallback=%u rate_fallback=%u "
-      "constant=%u sparse=%u phase=%u zero=%u phase_proposals=%u stored=%llu stock_quote=%llu validation_decodes=0\n",
-      attempted,kept,quality_rejected,rate_rejected,constant_blocks,sparse_blocks,phase_blocks,zero_blocks,phase_proposals,
-      static_cast<unsigned long long>(template_bytes),static_cast<unsigned long long>(quoted_stock_bytes));
-    std::fprintf(stderr,"TEMPLATE_SUBTYPE_ZERO lossy_zero_kept=0 lossy_zero_rejected=%u\n",
-                 lossy_zero_rejected);
     lossy_zero_rejected = 0;
     attempted = kept = quality_rejected = rate_rejected = 0;
     constant_blocks = sparse_blocks = phase_blocks = zero_blocks = phase_proposals = 0;

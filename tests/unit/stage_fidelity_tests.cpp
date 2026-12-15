@@ -4,6 +4,7 @@
 // published blocks instead of native streams must fail here.
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 
@@ -107,4 +108,40 @@ TEST_CASE("retained native streams come from final block metadata",
   CHECK(retained_native_streams(meta(kCodecRaw, 1u << 16)) == 0);
   CHECK(retained_native_streams(meta(kCodecZero, 1u << 16)) == 0);
   CHECK(retained_native_streams(meta(kCodecOrbitAlias, 1u << 16)) == 0);
+}
+
+// A candidate whose measured error is far outside the certified envelope
+// must come back not-accepted on both the raw and the stage-gain paths
+// (the driver turns that into the coordinated stage failure). An
+// implementation that fabricates acceptance for out-of-envelope quality
+// (e.g. trusting the requested bound instead of measuring) fails here.
+TEST_CASE("a stage quality outside the certified envelope is rejected, not accepted",
+          "[stage-fidelity]") {
+  using namespace compqsim::compression;
+  ErrorController controller(1e-3, 1, FidelityStrategy::kTriangle);
+  const auto proposal = controller.proposal();
+  REQUIRE_FALSE(proposal.exact);
+  compqsim::stage_fidelity::CertifiedStageLimits limits;
+  limits.direction = 1e-9L;
+  limits.slope = 0.01L;
+  limits.lo = 0.99L;
+  limits.hi = 1.01L;
+  limits.bound = compqsim::compression::numeric_bound(16, 8, 1);
+  StageQuality raw;
+  raw.valid = true;
+  raw.moments = {1.0, 1.0, 0.5, 0.0, 0.5, 0};  // n, o, d_re, d_im, e, nonfinite
+  raw.residual = 0.5;
+  raw.alpha = 0.7;
+  raw.log_norm = 0.0;
+  raw.relative_l2 = std::sqrt(0.5);
+  for (bool gain_enabled : {false, true}) {
+    const auto assessment = compqsim::stage_fidelity::assess_stage(
+        limits, controller, proposal, raw, 8ull * 65536ull, true, gain_enabled);
+    CHECK_FALSE(assessment.packet);
+    CHECK_FALSE(assessment.accepted());
+  }
+  raw.valid = false;
+  const auto invalid = compqsim::stage_fidelity::assess_stage(
+      limits, controller, proposal, raw, 8ull * 65536ull, true, false);
+  CHECK_FALSE(invalid.accepted());
 }

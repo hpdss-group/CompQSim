@@ -125,7 +125,7 @@ void SourceRetirement::finish_window(bool prefetched) {
   if (++windows_ == 1) first_window_blocks_ = retired_blocks_;
 }
 
-void SourceRetirement::finish_stage(std::size_t stage) {
+void SourceRetirement::finish_stage(std::size_t) {
   for (std::size_t id = 0; id < lifetimes_.size(); ++id) {
     if (!held_[id]) continue;
     if (!lifetimes_[id].consumed)
@@ -138,16 +138,6 @@ void SourceRetirement::finish_stage(std::size_t stage) {
   if (state_.held_count() != 0 || retired_blocks_ != initial_blocks_ ||
       consumed_blocks_ != initial_blocks_ || alias_reads_ != expected_alias_reads_)
     throw std::logic_error("source retirement left unconsumed packets");
-  std::fprintf(stderr, "UNIFIED_SOURCE_RETIRED stage=%zu windows=%llu blocks=%llu "
-                       "payload_bytes=%llu first_window_blocks=%llu old_blocks=0 "
-                       "alias_reads=%llu alias_owners_deferred=%llu prefetched_windows=%llu\n",
-               stage, static_cast<unsigned long long>(windows_),
-               static_cast<unsigned long long>(retired_blocks_),
-               static_cast<unsigned long long>(retired_payload_),
-               static_cast<unsigned long long>(first_window_blocks_),
-               static_cast<unsigned long long>(alias_reads_),
-               static_cast<unsigned long long>(alias_owners_deferred_),
-               static_cast<unsigned long long>(prefetched_windows_));
 }
 
 }  // namespace compqsim

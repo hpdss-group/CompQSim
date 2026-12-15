@@ -75,6 +75,20 @@ struct StageStorageStats {
 
 // 运行统计。三时间口径:墙钟(端到端)、Host 提交(入队耗时)、
 // 设备事件(GPU 活动区间)——压缩器内部存在同步,局部耗时不可相加。
+// Host dispatch counts of gate fusion plans (one per launched plan, not
+// per gate). Collected in every build; summed across ranks by simulate().
+struct GatePlanHits {
+  std::uint64_t phase = 0;
+  std::uint64_t permutation = 0;
+  std::uint64_t counted = 0;
+  std::uint64_t axial = 0;
+  std::uint64_t plain = 0;
+  std::uint64_t mapped = 0;
+  std::uint64_t duo = 0;
+  std::uint64_t perm_mix = 0;
+  std::uint64_t single = 0;
+};
+
 struct RunStats {
   // Codec work includes rejected attempts. Trial records distinguish selected work.
   // Quality and these synchronous codec counters are collected in every build.
@@ -94,6 +108,7 @@ struct RunStats {
   // packet crossed ranks.
   std::uint64_t aliases_committed = 0;
   std::uint64_t aliases_cross_rank_committed = 0;
+  GatePlanHits gate_plan_hits;
   std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
   std::uint64_t abs_rejections = 0;
   double codec_compress_ms = 0.0;

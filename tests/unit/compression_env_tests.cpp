@@ -92,13 +92,6 @@ TEST_CASE("experiment identity and MPI digest are separate projections of one ta
     CHECK(entry->in_identity);
   }
   {
-    ScopedEnv ablation("COMPQSIM_TEMPLATE_SUBTYPE_ABLATION", "phase-off");
-    const auto changed = describe_compression_environment();
-    REQUIRE(changed.ok);
-    CHECK(changed.digest != baseline.digest);
-    CHECK(changed.identity_digest != baseline.identity_digest);
-  }
-  {
     // The per-rank trace path is neither digest nor identity.
     ScopedEnv trace("COMPQSIM_RUNTIME_TRACE", "/tmp/trace.rank3");
     const auto changed = describe_compression_environment();

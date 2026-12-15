@@ -300,13 +300,6 @@ struct CsvRow {
   double d2d_gbps;                    // 参照带宽（读写合计口径）
 };
 
-double percentile(std::vector<double> sorted, double q) {
-  std::sort(sorted.begin(), sorted.end());
-  const std::size_t idx = std::min(sorted.size() - 1,
-                                   static_cast<std::size_t>(q * static_cast<double>(sorted.size())));
-  return sorted[idx];
-}
-
 // 计时：事件包住 reps 次连续提交（连续序列模式），另测入队墙钟。
 template <typename Launch>
 double time_batch(Launch launch, int reps, double* submit_us_per_launch,

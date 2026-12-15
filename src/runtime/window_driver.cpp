@@ -31,7 +31,6 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
-#include "compression/fidelity_policy.hpp"
 #include "compression/native_matrix.hpp"
 #include "compression/compression_env.hpp"
 #include "core/layout.hpp"
@@ -46,10 +45,6 @@
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
 
-
-#if COMPQSIM_HAS_HIP
-extern "C" void compqsim_final_proof_begin(std::size_t stage, unsigned attempt);
-#endif
 
 namespace compqsim {
 namespace {
@@ -564,61 +559,6 @@ void verify_stage_distribution(const BlockGroupIterator& it,
 
 // ---- Window admission: independent width and prefetch reductions ----
 
-struct AdmitResult {
-  WindowSchedule window;      // 集体准入后的共同窗口
-  bool prefetch_ok = false;   // 下一窗口输入交换可随当前计算共存
-};
-
-// Width and prefetch feasibility are reduced independently. Coexistence includes
-// the current window and the prospective next window's retained allocations.
-AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
-                         const WindowScheduler& scheduler,
-                         const StageDistribution& source, CompressedState& state,
-                         const Options& options, std::uint64_t bpg,
-                         std::uint64_t capacity_bound, std::uint64_t window_budget,
-                         int me, std::uint64_t coexistence_bytes,
-                         std::size_t stage_index, bool transactional,
-                         std::uint64_t pending_payload = 0, std::uint64_t pending_meta = 0) {
-  const std::uint64_t cand_size =
-      scheduler.candidate_count(it.group_count() - cursor);
-  const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
-  const bool check_transient = window_budget != 0 || kContractChecks;
-  const bool check_persistent =
-      options.host_memory_budget_mb != 0 || kContractChecks;
-  if (!check_transient && !check_persistent) {
-    // 正式构建 + 无预算:计划确定性保证候选一致;预取恒可(分支恒一)。
-    // 零集体(诊断通信不进正式路径)。
-    return AdmitResult{candidate, true};
-  }
-  std::uint64_t w = cand_size;
-  std::vector<std::uint64_t> footprints;
-  if (check_transient) {
-    footprints = transient_footprints(
-        it, candidate, source, state, bpg, capacity_bound, me);
-    w = longest_admissible_prefix(footprints, window_budget);
-  }
-  if (check_persistent) {
-    const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state, bpg,
-                                               capacity_bound, me, transactional,
-                                               pending_payload, pending_meta);
-    while (w > 0 && !persistent_admissible(costs[w - 1], options)) --w;
-  }
-  // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
-  // a component-wise reduction. Include current and next transient allocations.
-  bool pf = true;
-  if (window_budget != 0) {
-    // Persistent admission may shorten w, but the same prefix retains its
-    // executors and per-group footprints.
-    const auto next_bytes = std::accumulate(footprints.begin(), footprints.begin() + w,
-                                           std::uint64_t{0});
-    pf = coexistence_bytes <= window_budget && next_bytes <= window_budget - coexistence_bytes;
-  }
-  const auto decided_w = communication::allreduce_min_u64(w);
-  const bool decided_pf = communication::allreduce_and(pf);
-  if (me == 0) trace_admit(stage_index, cand_size, decided_w);
-  return AdmitResult{candidate.prefix(decided_w), decided_pf};
-}
-
 compression::StageQuality reduce_quality(const std::vector<compression::BlockQuality>& blocks, std::uint64_t expected_blocks,
                                          const compression::NumericBound& bound) {
   // Five quality moments, followed by nonfinite and total block counts.
@@ -1024,6 +964,56 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
 
 }  // namespace
 
+// Width and prefetch feasibility are reduced independently. Coexistence includes
+// the current window and the prospective next window's retained allocations.
+AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
+                         const WindowScheduler& scheduler,
+                         const StageDistribution& source, CompressedState& state,
+                         const Options& options, std::uint64_t bpg,
+                         std::uint64_t capacity_bound, std::uint64_t window_budget,
+                         int me, std::uint64_t coexistence_bytes,
+                         std::size_t stage_index, bool transactional,
+                         std::uint64_t pending_payload, std::uint64_t pending_meta) {
+  const std::uint64_t cand_size =
+      scheduler.candidate_count(it.group_count() - cursor);
+  const WindowSchedule candidate = scheduler.schedule(cursor, cand_size);
+  const bool check_transient = window_budget != 0 || kContractChecks;
+  const bool check_persistent =
+      options.host_memory_budget_mb != 0 || kContractChecks;
+  if (!check_transient && !check_persistent) {
+    // 正式构建 + 无预算:计划确定性保证候选一致;预取恒可(分支恒一)。
+    // 零集体(诊断通信不进正式路径)。
+    return AdmitResult{candidate, true};
+  }
+  std::uint64_t w = cand_size;
+  std::vector<std::uint64_t> footprints;
+  if (check_transient) {
+    footprints = transient_footprints(
+        it, candidate, source, state, bpg, capacity_bound, me);
+    w = longest_admissible_prefix(footprints, window_budget);
+  }
+  if (check_persistent) {
+    const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state, bpg,
+                                               capacity_bound, me, transactional,
+                                               pending_payload, pending_meta);
+    while (w > 0 && !persistent_admissible(costs[w - 1], options)) --w;
+  }
+  // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
+  // a component-wise reduction. Include current and next transient allocations.
+  bool pf = true;
+  if (window_budget != 0) {
+    // Persistent admission may shorten w, but the same prefix retains its
+    // executors and per-group footprints.
+    const auto next_bytes = std::accumulate(footprints.begin(), footprints.begin() + w,
+                                           std::uint64_t{0});
+    pf = coexistence_bytes <= window_budget && next_bytes <= window_budget - coexistence_bytes;
+  }
+  const auto decided_w = communication::allreduce_min_u64(w);
+  const bool decided_pf = communication::allreduce_and(pf);
+  if (me == 0) trace_admit(stage_index, cand_size, decided_w);
+  return AdmitResult{candidate.prefix(decided_w), decided_pf};
+}
+
 StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState& state,
                                       const Options& options, ExecutionContext& context,
                                       communication::BlockExchange& exchange,
@@ -1207,32 +1197,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           attempt_order ? attempt_order->slot_xor() : 0,
           attempt_order ? attempt_order->local_xor() : 0);
     }
-#if COMPQSIM_HAS_HIP
-    const bool final_proof=mode != StageMode::kRaw && R==1 && me==0 && compression::shadow_debit_enabled();
-    if (final_proof) compqsim_final_proof_begin(si,0u);
-#else
-    constexpr bool final_proof = false;
-#endif
-
-    if (final_proof) {
-      const auto highest_bit = [](std::uint64_t bits) {
-        std::uint64_t pivot = 0;
-        for (; bits; bits >>= 1) pivot = pivot ? pivot << 1 : 1;
-        return pivot;
-      };
-      std::uint64_t selector = 0;
-      if (attempt_order) {
-        const auto group_pivot = highest_bit(attempt_order->group_xor());
-        const auto slot_pivot = group_pivot ? 0 : highest_bit(attempt_order->slot_xor());
-        selector = it.block_id(group_pivot, slot_pivot) ^ it.block_id(0, 0);
-      }
-      std::fprintf(stderr,"PROOF_PREKEY_ALIAS stage=%zu trial=%u blocks=%zu selector=%llu "
-          "block_xor=%llu local_xor=%llu parity=%llu phase=%u\n",
-          si,0u,std::size_t(plan.layout.num_blocks()),static_cast<unsigned long long>(selector),
-          static_cast<unsigned long long>(selector ? orbit_mask.flip >> b : 0),
-          static_cast<unsigned long long>(selector ? attempt_order->local_xor() : 0),
-          static_cast<unsigned long long>(selector ? orbit_mask.parity : 0),selector ? orbit_mask.phase : 0u);
-    }
     context.configure_cross_card_alias(cross_card.active && mode == StageMode::kNativeLossy);
     const auto packet_totals = run_window_pipeline(
         it, prep, current, state, destination, options, context, exchange, scheduler,
@@ -1247,37 +1211,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       context.synchronize();
 
       auto quality_blocks = context.take_trial_quality();
-      if (final_proof && !quality_blocks.empty()) {
-        std::size_t cursor=0;
-        for (std::uint64_t g=0;g<it.group_count();++g) {
-          for (std::uint64_t slot=0;slot<bpg;++slot) {
-            const auto id=it.block_id(g,slot);
-            const auto& packet=destination.read_held(id);
-            const auto& m=quality_blocks.at(cursor++).moments;
-            const auto* alias=std::get_if<compression::OrbitAliasParams>(&packet.meta.params);
-
-            if (alias) std::fprintf(stderr,"PROOF_ALIAS_META stage=%zu trial=%u block=%llu owner=%llu "
-                "local_xor=%llu parity=%llu phase=%u\n",si,0u,
-                static_cast<unsigned long long>(id),static_cast<unsigned long long>(alias->owner),
-                static_cast<unsigned long long>(alias->local_xor),static_cast<unsigned long long>(alias->parity),
-                unsigned(alias->phase));
-            std::fprintf(stderr,"PROOF_FINAL stage=%zu trial=%u block=%llu kind=%s owner=%llu "
-                "n=%.17g q=%.17g e=%.17g bad=%llu bytes=%llu mr=%.17g mi=%.17g\n",si,0u,
-                static_cast<unsigned long long>(id),packet.meta.codec.c_str(),
-                static_cast<unsigned long long>(alias ? alias->owner : id),m.n,m.o,m.e,
-                static_cast<unsigned long long>(m.nonfinite),
-                static_cast<unsigned long long>(packet.meta.payload_len),m.d_re,m.d_im);
-          }
-        }
-        if (cursor!=quality_blocks.size()) throw std::logic_error("compqsim: final proof quality order mismatch");
-      }
       auto& manager = memory::MemoryManager::instance();
       const std::string quality_key = "trial-quality:" + std::to_string(candidate->storage_set());
       manager.note_external_host_usage(quality_key, quality_blocks.capacity() * sizeof(compression::BlockQuality));
       const auto raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks(), stage_bound);
-      if (me==0 && compression::shadow_debit_enabled())
-        std::fprintf(stderr,"SHADOW_STAGE_N stage=%zu attempt=%u input_energy=%.17g\n",
-                     si,0u,raw_quality.moments.n);
       std::vector<compression::BlockQuality>().swap(quality_blocks);
       manager.note_external_host_usage(quality_key, 0);
 
@@ -1300,10 +1237,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       if (!assessment.accepted())
         throw_protocol("certified stage proof or final audit failed");
 
-      if (final_proof) std::fprintf(stderr,"PROOF_COMMIT stage=%zu trial=0 accepted=1 gain=%.17g exact=%d "
-          "blocks=%zu n=%.17g q=%.17g e=%.17g alpha=%.17g\n",si,
-          double(gain),int(proposal.exact),std::size_t(plan.layout.num_blocks()),
-          raw_quality.moments.n,raw_quality.moments.o,raw_quality.moments.e,quality.alpha);
       CompressionTrialStats trial;
       trial.stage = si;
       trial.accepted = true;

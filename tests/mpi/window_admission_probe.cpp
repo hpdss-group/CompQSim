@@ -1,8 +1,6 @@
 // Admission-boundary regression: the persistent window admission must not
-// reserve for the retired publish-order vector. The internal admit_window()
-// lives in window_driver.cpp, so this single driver includes that translation
-// unit directly and links the runtime pieces it needs (but not compqsim_dist,
-// which owns the other copy of execute_distributed).
+// reserve for the retired publish-order vector. admit_window() is declared
+// in runtime/window_driver.hpp and linked from compqsim_dist.
 //
 // Scenario: eight already-held 16-byte Raw blocks; all real host usage is
 // registered, leaving exactly 64 bytes of room. The retired vector would have
@@ -12,13 +10,10 @@
 #include <vector>
 
 #include "compqsim/execution_session.hpp"
-
-// The included driver also defines the public execute_distributed symbol,
-// which compqsim_dist owns. Rename only that definition so linking the real
-// runtime for session/collective symbols does not create a duplicate.
-#define execute_distributed compqsim_window_admission_probe_execute
-#include "runtime/window_driver.cpp"
-#undef execute_distributed
+#include "communication/mpi_session.hpp"
+#include "memory/memory_manager.hpp"
+#include "runtime/runtime.hpp"
+#include "runtime/window_driver.hpp"
 
 using namespace compqsim;
 

@@ -21,33 +21,10 @@ namespace {
 
 using detail::Fnv1a;
 
-const char* const kRetired[] = {
-    "COMPQSIM_UNIFIED_CERTIFIED_COMMIT", "COMPQSIM_UNIFIED_CERTIFIED_RETIRE",
-    "COMPQSIM_UNIFIED_GUARDED", "COMPQSIM_UNIFIED_AFFINE",
-    "COMPQSIM_UNIFIED_WINDOW_BUDGET", "COMPQSIM_COMPARE_TRIANGLE",
-    "COMPQSIM_PROOF_STAGE_GAIN", "COMPQSIM_PROOF_REAL_DITHER",
-    "COMPQSIM_PROOF_REAL_DITHER_RECODE", "COMPQSIM_PROOF_REAL_DITHER_FAST_RATE",
-    "COMPQSIM_PROOF_REAL_DITHER_FUSE_RELOAD", "COMPQSIM_PROOF_SHARED_QUANT",
-    "COMPQSIM_ORBIT_ALIAS", "COMPQSIM_ORBIT_GROUP_ORDER", "COMPQSIM_UNIFIED_ORBIT_RESERVE",
-    "COMPQSIM_DITHER_GRID", "COMPQSIM_DITHER_MOMENT_NOMINATION",
-    "COMPQSIM_REAL_WIRE", "COMPQSIM_INDEX_TEMPLATE", "COMPQSIM_TEMPLATE_SCREEN",
-    "COMPQSIM_PFPL_TEMPLATE_BUDGET_SCREEN", "COMPQSIM_PFPL_RICE",
-    "COMPQSIM_PFPL_PREDICT", "COMPQSIM_PFPL_ABS_RATE_MASS",
-    "COMPQSIM_TEMPLATE_HINTS",
-    // Fast-path A/B switches retired: the formerly-default path is the only
-    // path; setting any of these is a startup error, not a silent no-op.
-    "COMPQSIM_PFPL_BUCKET_RELOAD", "COMPQSIM_PFPL_BUDGET_FAST_PIPELINE",
-    "COMPQSIM_PFPL_BUDGET_FAST_RELOAD", "COMPQSIM_PFPL_BUDGET_FUSED_CHECKS",
-    "COMPQSIM_PFPL_BUDGET_REUSE_DENSITY", "COMPQSIM_PFPL_DIRECT_INPUT",
-    "COMPQSIM_PROOF_REAL_DITHER_FAST_MATH", "COMPQSIM_PROOF_REAL_DITHER_FAST_RELOAD",
-    "COMPQSIM_S3_PIPELINE"};
+const char* const kFlags[] = {"COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY",
+                              "COMPQSIM_NORM_AUDIT"};
 
-const char* const kFlags[] = {
-    "COMPQSIM_SHADOW_DEBIT", "COMPQSIM_PROOF_REAL_RECEIPTS",
-    "COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY", "COMPQSIM_NORM_AUDIT"};
-
-const char* const kStringFlags[] = {"COMPQSIM_TEMPLATE_SUBTYPE_ABLATION",
-                                    "COMPQSIM_RUNTIME_TRACE"};
+const char* const kStringFlags[] = {"COMPQSIM_RUNTIME_TRACE"};
 
 std::uint64_t fnv_bytes(const std::string& s) {
   Fnv1a h;
@@ -60,14 +37,13 @@ bool boolean_value(const char* value) {
 }
 
 // Entries that may legitimately differ per rank and therefore stay out of the
-// MPI startup digest: log/trace routing, plus diagnostics that never change
-// results. Deterministic key replay is rank-local yet changes compression
-// results, so it stays out of the digest but inside the experiment identity;
-// the per-rank trace path is excluded from both.
+// MPI startup digest: log/trace routing. Deterministic key replay is
+// rank-local yet changes compression results, so it stays out of the digest
+// but inside the experiment identity; the per-rank trace path is excluded
+// from both.
 bool digest_local_only(const char* name) {
   const std::string_view key(name);
-  return key == "COMPQSIM_RUNTIME_TRACE" || key == "COMPQSIM_SHADOW_DEBIT" ||
-         key == "COMPQSIM_PROOF_REAL_RECEIPTS" ||
+  return key == "COMPQSIM_RUNTIME_TRACE" ||
          key == "COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY";
 }
 
@@ -88,11 +64,11 @@ CompressionEnvironmentDescription describe_compression_environment() {
     out.in_identity = !retired && !identity_excluded(name);
     return out;
   };
-  for (const char* name : kRetired) result.entries.push_back(entry(name, true));
+  for (const char* name : kRetiredEnvVars) result.entries.push_back(entry(name, true));
   for (const char* name : kFlags) result.entries.push_back(entry(name, false));
   for (const char* name : kStringFlags) result.entries.push_back(entry(name, false));
 
-  for (const char* name : kRetired) {
+  for (const char* name : kRetiredEnvVars) {
     if (std::getenv(name)) {
       result.ok = false;
       result.retired_present = name;
@@ -110,16 +86,6 @@ CompressionEnvironmentDescription describe_compression_environment() {
       result.ok = false;
       result.error = item.name + " must be 0 or 1";
       return result;
-    }
-    if (!value) continue;
-    if (item.name == "COMPQSIM_TEMPLATE_SUBTYPE_ABLATION") {
-      const std::string_view mode(value);
-      if (mode != "main" && mode != "lossy-zero-off" && mode != "constant-off" &&
-          mode != "sparse-off" && mode != "phase-off" && mode != "template-use-off") {
-        result.ok = false;
-        result.error = item.name + " has an unknown value: " + value;
-        return result;
-      }
     }
   }
   // Startup digest canonical form: retired names with empty values first, then

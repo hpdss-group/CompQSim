@@ -1,4 +1,3 @@
-#include "compression/fidelity_policy.hpp"
 #include "compression/unified_window_budget.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "compression/native_packet.hpp"
@@ -30,48 +29,6 @@
 #include "backend/hip/codec/engine/rate_probe.hpp"
 
 namespace compqsim::backend::hip {
-
-namespace {
-struct FinalProofInput { const void* pointer; std::uint64_t id; };
-thread_local std::array<FinalProofInput, PlanarCodec::kNativeBatchBlocks> final_proof_inputs{};
-thread_local std::size_t final_proof_count=0, final_proof_stage=0;
-thread_local unsigned final_proof_attempt=0;
-thread_local bool final_proof_use_stock=false;
-std::uint64_t final_proof_id(const void* address) {
-  for (std::size_t i=0;i<final_proof_count;++i)
-    if (final_proof_inputs[i].pointer==address) return final_proof_inputs[i].id;
-  return ~std::uint64_t{0};
-}
-}
-extern "C" void compqsim_final_proof_begin(std::size_t stage,unsigned attempt) {
-  final_proof_stage=stage;
-  final_proof_attempt=attempt;
-  final_proof_count=0;
-  final_proof_use_stock=false;
-}
-extern "C" void compqsim_final_proof_clear_inputs() { final_proof_count=0; }
-extern "C" void compqsim_final_proof_epoch(std::size_t* stage,unsigned* trial) {
-  *stage=final_proof_stage;
-  *trial=final_proof_attempt;
-}
-extern "C" void compqsim_final_proof_input(const void* pointer,std::uint64_t id) {
-  if (final_proof_count<final_proof_inputs.size()) final_proof_inputs[final_proof_count++]={pointer,id};
-}
-extern "C" void compqsim_final_proof_use_stock() { final_proof_use_stock=true; }
-
-
-namespace {
-using compression::shadow_debit_enabled;
-constexpr double shadow_unknown=std::numeric_limits<double>::quiet_NaN();
-thread_local double shadow_prepared_e=shadow_unknown;
-double shadow_upper(long double value) {
-  if (value==0.L) return 0.;
-  // Enclose the existing positive moment reduction, as in guarded_credit.
-  return std::nextafter(static_cast<double>(value/(1.L-0x1p-35L)),
-                        std::numeric_limits<double>::infinity());
-}
-}
-extern "C" double compqsim_shadow_prepared_budget_e_upper() { return shadow_prepared_e; }
 
 namespace {
 using compression::BlockQuality;
@@ -239,80 +196,22 @@ struct NativePreparedInputs {
   NativePreparedInput packets[Width]{};
 };
 
-__device__ double shadow_exact_fp32(unsigned b) {
-  const auto exponent=(b>>23)&255u, fraction=b&0x7fffffu;
-  if (exponent==255) return INFINITY;
-  const double m=double(exponent ? (0x800000u|fraction) : fraction);
-  const double value=ldexp(m,exponent ? int(exponent)-150 : -149);
-  return (b>>31) ? -value : value;
-}
 template<std::size_t Width>
 __global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std::size_t values,
                                         Reduction* out) {
   const auto input = inputs.packets[blockIdx.y];
-  // One wave per packet only in the probe build with the observer enabled.
-  // The existing quality readback carries flags[2:4] and value[6:8].
-  __shared__ int shadow_valid;
-  if (!threadIdx.x)
-    shadow_valid=valid_native_packet(input.packet,input.bytes,values,input.bound);
-  __syncthreads();
   Reduction result{};
-  result.flags[1]=!shadow_valid;
-  if (blockDim.x==64 && shadow_valid && values==131072 && input.original &&
-      (compression::native_packet_le(input.packet,4)&0x80000000u)) {
-    constexpr unsigned chunk_values=4096, chunks=32;
-    const auto grid=native_codec::detail::dgrid_read(input.packet);
-    const float half=__uint_as_float(unsigned(compression::native_packet_le(input.packet+8,4)));
-    const float step=2.f*half;
-    unsigned raw=0;
-    double total=0.;
-    for (unsigned c=0;c<chunks;++c) {
-      if (compression::native_packet_le(input.packet+16+2*c,2)!=16384u) continue;
-      ++raw;
-      for (unsigned j=c*chunk_values+threadIdx.x;j<(c+1)*chunk_values;j+=64) {
-        const float x=input.original[j];
-        const auto word=native_codec::detail::dgrid_word(x,step,grid,j);
-        const float q=native_codec::detail::dgrid_value(word,step,grid,j);
-        const auto bits_x=__float_as_uint(x), bits_q=__float_as_uint(q);
-        if (bits_x==bits_q) continue;
-        // Convert from bits to preserve the real value of binary32 subnormals
-        // even on devices configured to flush binary32 arithmetic to zero.
-        const double xr=shadow_exact_fp32(bits_x), qr=shadow_exact_fp32(bits_q);
-        if (!isfinite(xr) || !isfinite(qr)) { total=INFINITY; continue; }
-        const double diff=xr-qr;
-        total+=diff*diff;
-      }
-    }
-    __shared__ double terms[64];
-    terms[threadIdx.x]=total;
-    __syncthreads();
-    for (unsigned offset=32;offset;offset/=2) {
-      if (threadIdx.x<offset) terms[threadIdx.x]+=terms[threadIdx.x+offset];
-      __syncthreads();
-    }
-    if (!threadIdx.x) {
-      // Positive sums with <=2048 scalar terms per lane plus six tree
-      // levels; the host applies the wider 2^-35 relative enclosure.
-      result.flags[2]=1;
-      result.flags[3]=raw;
-      result.value[6]=half;
-      result.value[7]=terms[0];
-    }
-  }
-  if (!threadIdx.x) out[blockIdx.y]=result;
+  result.flags[1]=!valid_native_packet(input.packet,input.bytes,values,input.bound);
+  out[blockIdx.y]=result;
 }
 
 
 struct PreparedPacketCheck {
   bool invalid_header = false;
-  bool shadow_observed = false;
-  unsigned shadow_chunks = 0;
-  double shadow_half = 0., shadow_raw2 = 0.;
 };
 
 PreparedPacketCheck unpack_prepared_check(const Reduction& measured) {
-  return {bool(measured.flags[1]), bool(measured.flags[2]), unsigned(measured.flags[3]),
-          measured.value[6], shadow_upper(measured.value[7])};
+  return {bool(measured.flags[1])};
 }
 
 struct PreparedBlock {
@@ -608,7 +507,7 @@ struct PlanarCodec::Impl {
     auto* rows = partial + partial_count;
     auto* quality = reinterpret_cast<QualityReduction*>(rows + count);
     auto* headers = reinterpret_cast<Reduction*>(quality + count);
-    hipLaunchKernelGGL((validate_prepared_native<Width>), dim3(1, count), dim3(shadow_debit_enabled()?64:1),
+    hipLaunchKernelGGL((validate_prepared_native<Width>), dim3(1, count), dim3(1),
                        0, stream, native_headers.inputs, native_values, headers);
     checked(hipGetLastError(), "fused prepared native header launch");
 
@@ -931,7 +830,6 @@ struct RateEncodeOptions {
   }
 
   bool certify_budget_window() {
-    shadow_current_e=shadow_unknown;
     long double n_total = 0., q_total = 0., error = 0.;
     bool coded = false;
     for (std::size_t i = 0; i < prepared_count; ++i) {
@@ -968,7 +866,6 @@ struct RateEncodeOptions {
       q_total += measured.o;
       error += measured.e;
     }
-    if (shadow_debit_enabled()) shadow_current_e=shadow_upper(error);
     if (!coded || !(n_total > 0. && q_total > 0.)) return false;
     return unified_allows(n_total,q_total,error);
   }
@@ -980,47 +877,7 @@ struct RateEncodeOptions {
     double nomination_ms = 0.;
     std::size_t early_handoffs = 0, redundant_handoffs = 0;
     std::size_t shifted_moments = 0;
-
-    std::size_t shadow_retry=0;
-    std::size_t shadow_exact_after_draw=0,shadow_selected=0,shadow_observed=0,shadow_chunks=0;
-    long double shadow_stage_raw2=0.L;
   } budget_counters;
-
-  unsigned shadow_attempts=0;
-  double shadow_first_e=shadow_unknown,shadow_current_e=shadow_unknown;
-  std::size_t shadow_ordinal=0,shadow_native=0,shadow_observed=0,shadow_raw=0;
-  std::size_t shadow_raw_blocks=0,shadow_zeros=0;
-  long double shadow_window_raw2=0.L;
-
-  void shadow_trace_proposal(float half) {
-    for (std::size_t i=0;i<prepared_count;++i) {
-      const auto& block=prepared[i];
-      const auto& slot=*batch_slots[i / blocks_per_slot(batch_width)];
-      const int packet=block.packet_index;
-      const auto& check=block.packet_check;
-      const bool prepared_packet=packet>=0;
-      const bool measured=prepared_packet && block.quality_ready && !check.invalid_header;
-      const bool native=measured && slot.lengths[packet]+compression::kInterleavedParamsBytes<n*sizeof(float2);
-      const auto m=measured ? unpack_quality(block.quality).moments : compression::QualityMoments{};
-      std::fprintf(stderr,"PROOF_DRAW stage=%zu trial=%u block=%llu ordinal=%zu try=%u slots=%zu "
-          "half=%.17g slot_half=%.17g price=0 worker=%zu packet_index=%d observed=%d measured=%d native=%d "
-          "n=%.17g q=%.17g e=%.17g bad=%llu raw_chunks=%u raw_diff_upper=%.17g\n",
-          final_proof_stage,final_proof_attempt,static_cast<unsigned long long>(final_proof_id(block.input.aos)),
-          shadow_ordinal,shadow_attempts,std::size_t(2*n),double(half),double(block.bound),
-          i/blocks_per_slot(batch_width),packet,
-          int(check.shadow_observed),int(measured),int(native),block.scan.value[0],m.o,m.e,
-          static_cast<unsigned long long>(m.nonfinite),check.shadow_chunks,check.shadow_raw2);
-    }
-  }
-
-  void shadow_prepared(bool exact) {
-    if (!shadow_debit_enabled()) return;
-    shadow_prepared_e=exact ? 0. : shadow_current_e;
-    std::fprintf(stderr,"SHADOW_PREPARED ordinal=%zu attempts=%u repair_checked=0 repair_changed=0 "
-        "first_e_upper=%.17g final_e_upper=%.17g exact=%d\n",shadow_ordinal,shadow_attempts,
-        shadow_first_e,shadow_prepared_e,int(exact));
-  }
-
 
   struct BudgetHandoff {
     void (*callback)(void*);
@@ -1269,13 +1126,6 @@ struct RateEncodeOptions {
     // Keep the same offer through nomination, retries and final writeback.
     window_budget = budget;
     ++budget_counters.windows;
-    if (shadow_debit_enabled()) {
-      shadow_ordinal=budget_counters.windows;
-      shadow_attempts=0;
-      shadow_native=shadow_observed=shadow_raw=shadow_raw_blocks=shadow_zeros=0;
-      shadow_window_raw2=0.L;
-      shadow_prepared_e=shadow_first_e=shadow_current_e=shadow_unknown;
-    }
     check_budget_output = false;
     budget_actual = {};
     // The callback runs synchronously at submit, restores this bank and
@@ -1286,8 +1136,6 @@ struct RateEncodeOptions {
     void* submit_user = early_submit ? static_cast<void*>(&handoff) : user;
     const auto exact = [&] {
       ++budget_counters.exact;
-      if (shadow_debit_enabled() && shadow_attempts) ++budget_counters.shadow_exact_after_draw;
-      shadow_prepared(true);
       next_prepared = prepared_count;
       // The existing prepared path preserves canonical Zero and Raw at a
       // disabled grid. It does not submit compression with a zero step.
@@ -1319,12 +1167,9 @@ struct RateEncodeOptions {
     const auto attempt = [&](float half, std::size_t& counter) -> bool {
       last_half=half;
       ++budget_counters.tries;
-      if (shadow_debit_enabled() && ++shadow_attempts>1) ++budget_counters.shadow_retry;
       planes = prepare_batch_impl(inputs, half, early_submit, submit_user,
                                   density_scans.data());
-      if (shadow_debit_enabled()) shadow_trace_proposal(half);
       const bool valid = certify_budget_window();
-      if (shadow_debit_enabled() && shadow_attempts==1) shadow_first_e=shadow_current_e;
       if (!valid) {
         ++budget_counters.rejected;
         next_prepared = prepared_count;
@@ -1332,7 +1177,6 @@ struct RateEncodeOptions {
       }
       ++counter;
       check_budget_output = true;
-      shadow_prepared(false);
       // after_submit already ran synchronously at first submit (early_submit).
       return true;
     };
@@ -1480,15 +1324,6 @@ PlanarCodec::~PlanarCodec() = default;
 
 void PlanarCodec::report_native_trial() noexcept {
   impl_->reload_measurements = {};
-  const auto& budget = impl_->budget_counters;
-  if (shadow_debit_enabled() && budget.windows) {
-    std::fprintf(stderr,"SHADOW_SELECTION attempts=%zu retry_attempts=%zu rejected=%zu repair_checked=0 "
-        "repair_changed=0 repair_accepted=0 exact_after_draw=%zu selected_native=%zu observed_native=%zu "
-        "uncovered_native=%zu raw_chunks=%zu raw_scalars=%zu raw_delta2_upper=%.17g\n",budget.tries,
-        budget.shadow_retry,budget.rejected,budget.shadow_exact_after_draw,budget.shadow_selected,budget.shadow_observed,
-        budget.shadow_selected-budget.shadow_observed,budget.shadow_chunks,budget.shadow_chunks*4096,
-        shadow_upper(budget.shadow_stage_raw2));
-  }
   impl_->direct_input_stats = {};
   impl_->budget_counters = {};
 }
@@ -1610,46 +1445,6 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
   } reset{p.current_prepared};
   p.require_device();
   auto result = p.finish_prepared(block);
-
-
-  if (shadow_debit_enabled() && final_proof_use_stock) {
-    final_proof_use_stock=false;
-    const auto& y=result.quality.moments;
-    std::fprintf(stderr,"PROOF_STOCK stage=%zu trial=%u block=%llu ordinal=%zu try=%u repaired=0 "
-        "half=%.17g kind=%s n=%.17g q=%.17g e=%.17g\n",final_proof_stage,final_proof_attempt,
-        static_cast<unsigned long long>(final_proof_id(block.input.aos)),p.shadow_ordinal,p.shadow_attempts,
-        double(block.bound),
-        result.meta.codec.c_str(),y.n,y.o,y.e);
-  }
-  if (shadow_debit_enabled() && p.shadow_ordinal) {
-    if (result.meta.codec==compression::kCodecNative) {
-      ++p.shadow_native;
-      const auto& check=block.packet_check;
-      const auto* params=std::get_if<compression::InterleavedParams>(&result.meta.params);
-      if (p.shadow_attempts==1 && params && check.shadow_observed && check.shadow_half==double(block.bound)) {
-        ++p.shadow_observed;
-        p.shadow_raw+=check.shadow_chunks;
-        if (check.shadow_raw2!=0.)
-          p.shadow_window_raw2=std::nextafter(p.shadow_window_raw2+check.shadow_raw2,
-                                               std::numeric_limits<long double>::infinity());
-      }
-    } else if (result.meta.codec==compression::kCodecZero) ++p.shadow_zeros;
-    else if (result.meta.codec==compression::kCodecRaw) ++p.shadow_raw_blocks;
-    if (p.next_prepared==p.prepared_count) {
-      auto& c=p.budget_counters;
-      c.shadow_selected+=p.shadow_native;
-      c.shadow_observed+=p.shadow_observed;
-      c.shadow_chunks+=p.shadow_raw;
-      if (p.shadow_window_raw2!=0.L)
-        c.shadow_stage_raw2=std::nextafter(c.shadow_stage_raw2+p.shadow_window_raw2,
-                                           std::numeric_limits<long double>::infinity());
-      std::fprintf(stderr,"SHADOW_SELECTED ordinal=%zu blocks=%zu selected_native=%zu observed_native=%zu "
-          "uncovered_native=%zu raw_chunks=%zu raw_scalars=%zu raw_delta2_upper=%.17g "
-          "raw_blocks=%zu zero_blocks=%zu\n",p.shadow_ordinal,p.prepared_count,p.shadow_native,
-          p.shadow_observed,p.shadow_native-p.shadow_observed,p.shadow_raw,p.shadow_raw*4096,
-          shadow_upper(p.shadow_window_raw2),p.shadow_raw_blocks,p.shadow_zeros);
-    }
-  }
 
   if (p.check_budget_output) {
     auto& actual = p.budget_actual;

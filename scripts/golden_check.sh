@@ -14,15 +14,16 @@ if [[ "$mode" != "check" && "$mode" != "--update" ]]; then
   exit 2
 fi
 
-# 钉住有效的压缩配置: unset 全部仍在生效的开关(见 compression_env kFlags),
-# 再置位采集与确定性 dither 重放。retired 开关不 unset —— 命中即启动失败,响亮报错。
+# 钉住有效的压缩配置: unset 全部仍在生效的开关(见 compression_env kFlags
+# 与 kStringFlags),再置位采集与确定性 dither 重放。列表内已退役的
+# PFPL/S3 名一并清除以保证基线采集可复现;未列入的 retired 命中即启动失败。
 for v in \
   COMPQSIM_PFPL_BUCKET_RELOAD COMPQSIM_PFPL_BUDGET_FAST_PIPELINE \
   COMPQSIM_PFPL_BUDGET_FAST_RELOAD COMPQSIM_PFPL_BUDGET_FUSED_CHECKS \
   COMPQSIM_PFPL_BUDGET_REUSE_DENSITY COMPQSIM_PFPL_DIRECT_INPUT \
   COMPQSIM_PROOF_REAL_DITHER_FAST_MATH COMPQSIM_PROOF_REAL_DITHER_FAST_RELOAD \
-  COMPQSIM_S3_PIPELINE COMPQSIM_SHADOW_DEBIT COMPQSIM_PROOF_REAL_RECEIPTS \
-  COMPQSIM_NORM_AUDIT COMPQSIM_TEMPLATE_SUBTYPE_ABLATION COMPQSIM_RUNTIME_TRACE; do
+  COMPQSIM_S3_PIPELINE \
+  COMPQSIM_NORM_AUDIT COMPQSIM_RUNTIME_TRACE; do
   unset "$v" || true
 done
 export COMPQSIM_GOLDEN_CAPTURE=1

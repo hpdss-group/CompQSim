@@ -32,8 +32,8 @@ using native_codec::detail::TPB;
 using native_codec::detail::d_QABS_4;
 
 // Production algorithm selection is compiled in (Real wire, templates and
-// the dither routes are unconditional). Environment variables remain only
-// for diagnostics: proof receipts and deterministic key replay.
+// the dither routes are unconditional). The only remaining environment
+// switch in this codec is deterministic dither key replay (golden baseline).
 bool enabled(const char* key) {
   const auto* value=std::getenv(key);
   return value && std::strcmp(value,"1")==0;
@@ -144,10 +144,8 @@ struct NativeStructureCodec::Impl {
   Offer offer{0.,1.,1.,-1.L,0.L,{}};
   std::vector<PlanarEncodeResult> results;
   std::vector<compression::TemplateHintRecipe> template_hints;
-  std::size_t shadow_stage=std::numeric_limits<std::size_t>::max(), shadow_window=0;
   // 编排子步骤间状态(screen 写入,propose/pack/real 尾部消费)。
   const float2* encode_source_=nullptr;
-  const BlockId* encode_ids_=nullptr;
   unsigned encode_blocks_=0;
   RealPrekeyRoute::Screen screened;
   RealBudgetRoute route=RealBudgetRoute::kStock;
@@ -155,7 +153,6 @@ struct NativeStructureCodec::Impl {
   bool priced=false;
   bool candidate_active_=false;
   std::uint64_t candidate_bytes_=0;
-  std::size_t shadow_call=0;
   std::chrono::steady_clock::time_point encode_start{};
 };
 
@@ -180,17 +177,13 @@ std::uint64_t NativeStructureCodec::host_bytes(std::size_t count) {
 void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
   auto& p=*impl_;
   p.offer=offer;
-  if (compression::shadow_debit_enabled() && p.shadow_stage!=stage) {
-    p.shadow_stage=stage;
-    p.shadow_window=0;
-  }
   if (p.templates) p.templates->stage=stage;
 }
 
 std::optional<NativeStructureCodec::TemplateCandidate> NativeStructureCodec::generate_candidate(
     const std::vector<ConstComplexView>& views, const BlockId* ids) {
   auto& p=*impl_;
-  screen(views, ids);
+  screen(views);
   p.candidate_active_=false;
   p.candidate_bytes_=0;
   const auto bytes=propose_templates(ids);
@@ -207,25 +200,17 @@ bool NativeStructureCodec::finish_candidate(std::uint64_t quoted) {
     if (!quoted) note_template_budget_screened();
     if (quoted && p.candidate_bytes_>=quoted) {
       note_template_budget_stock_win();
-      const bool ok=encode_real_tail();
-      if (ok) report_shadow(p.encode_ids_, p.encode_blocks_);
-      return ok;
+      return encode_real_tail();
     }
     pack_templates(p.candidate_bytes_, quoted);
-    report_shadow(p.encode_ids_, p.encode_blocks_);
     return true;
   }
-  const bool ok=encode_real_tail();
-  if (ok) report_shadow(p.encode_ids_, p.encode_blocks_);
-  return ok;
+  return encode_real_tail();
 }
 
-void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views, const BlockId* ids) {
+void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
   auto& p=*impl_;
-  const bool shadow=compression::shadow_debit_enabled();
-  p.shadow_call=shadow ? p.shadow_window++ : 0;
   p.encode_source_=nullptr;
-  p.encode_ids_=ids;
   p.screened={};
   p.route=RealBudgetRoute::kStock;
   p.priced=false;
@@ -288,27 +273,10 @@ bool NativeStructureCodec::encode_real_tail() {
   }
   ++p.shared_real;
   const bool accepted_real=real_codec::encode(p.real_workspace,p.encode_source_,p.encode_blocks_,
-                                              p.encode_ids_,p.screened.input,p.offer,p.results);
+                                              p.screened.input,p.offer,p.results);
   p.shared_real_encoded+=accepted_real;
   p.shared_real_fallback+=!accepted_real;
   return accepted_real;
-}
-
-void NativeStructureCodec::report_shadow(const BlockId* ids, std::size_t count) {
-  auto& p=*impl_;
-  if (!compression::shadow_debit_enabled()) return;
-  for (std::size_t i=0;i<count;++i) {
-    const auto& out=p.results[i];
-    const auto& m=out.quality.moments;
-    const auto& meta=out.meta;
-    const auto bytes=communication::envelope_header_size(meta)+meta.payload_len;
-    std::fprintf(stderr,
-        "SHADOW_STRUCTURE stage=%zu window=%zu id_valid=%u block=%llu slot=%zu kind=%s"
-        " n=%.17g q=%.17g mr=%.17g mi=%.17g e=%.17g bytes=%llu\n",
-        p.shadow_stage,p.shadow_call,unsigned(ids!=nullptr),
-        static_cast<unsigned long long>(ids ? ids[i] : 0),i,meta.codec.c_str(),
-        m.n,m.o,m.d_re,m.d_im,m.e,static_cast<unsigned long long>(bytes));
-  }
 }
 
 void NativeStructureCodec::note_template_budget_price() {

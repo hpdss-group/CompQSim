@@ -48,21 +48,6 @@ Initial pattern_initial(pattern::Moments m) {
 }
 
 
-enum class TemplateSubtypeMode { kMain, kConstantOff, kSparseOff, kPhaseOff, kTemplateUseOff };
-
-TemplateSubtypeMode template_subtype_mode() {
-  const auto* value=std::getenv("COMPQSIM_TEMPLATE_SUBTYPE_ABLATION");
-  if (!value) return TemplateSubtypeMode::kMain;
-  std::fprintf(stderr, "COMPQSIM_TEMPLATE_SUBTYPE_ABLATION mode=%s\n",value);
-  if (std::strcmp(value, "main")==0 || std::strcmp(value, "lossy-zero-off")==0)
-    return TemplateSubtypeMode::kMain;
-  if (std::strcmp(value, "constant-off")==0) return TemplateSubtypeMode::kConstantOff;
-  if (std::strcmp(value, "sparse-off")==0) return TemplateSubtypeMode::kSparseOff;
-  if (std::strcmp(value, "phase-off")==0) return TemplateSubtypeMode::kPhaseOff;
-  if (std::strcmp(value, "template-use-off")==0) return TemplateSubtypeMode::kTemplateUseOff;
-  throw std::invalid_argument("compqsim: invalid template subtype ablation");
-}
-
 enum class TemplateScreen { kSkipped, kViable, kRejected };
 
 struct TemplateEngine {
@@ -93,8 +78,6 @@ struct TemplateEngine {
   std::vector<pattern::Moments> h_used;
   std::vector<pattern::ReloadItem> h_reload;
   unsigned attempted = 0, kept = 0, quality_rejected = 0, rate_rejected = 0;
-  const TemplateSubtypeMode subtype_mode = template_subtype_mode();
-  unsigned lossy_zero_rejected = 0;
   unsigned screen_windows = 0, screen_rejected = 0;
   unsigned constant_blocks = 0, sparse_blocks = 0, phase_blocks = 0, zero_blocks = 0, phase_proposals = 0;
   std::uint64_t template_bytes = 0, quoted_stock_bytes = 0;
@@ -140,11 +123,6 @@ struct TemplateEngine {
       ++quality_rejected;
       return std::nullopt;
     }
-    if (subtype_mode == TemplateSubtypeMode::kTemplateUseOff) {
-      ++quality_rejected;
-      return std::nullopt;
-    }
-    const bool phase_enabled = subtype_mode != TemplateSubtypeMode::kPhaseOff;
     pattern::launch_sparse_constant(source,blocks,simple.data,queue);
     pinned::check(hipGetLastError());
     get(h_simple.data(),simple.data,blocks);
@@ -163,16 +141,14 @@ struct TemplateEngine {
       selected = pattern::sparse_prefix(proposals.sparse,0);
       h_needed[i] = 0;
       if (selected.n == 0.) continue;
-      if (subtype_mode != TemplateSubtypeMode::kConstantOff &&
-          local_ok(proposals.constant.moments)) {
+      if (local_ok(proposals.constant.moments)) {
         selection.kind = pattern_wire::Kind::Constant;
         selection.size = pattern_wire::kConstantPacketBytes;
         selection.constant = {proposals.constant.centroid.x,proposals.constant.centroid.y};
         selected = proposals.constant.moments;
         continue;
       }
-      for (unsigned k = 1; subtype_mode != TemplateSubtypeMode::kSparseOff &&
-           k <= proposals.sparse.count; ++k) {
+      for (unsigned k = 1; k <= proposals.sparse.count; ++k) {
         const auto sparse = pattern::sparse_prefix(proposals.sparse,k);
         if (!local_ok(sparse)) continue;
         selection.kind = pattern_wire::Kind::Sparse;
@@ -187,7 +163,7 @@ struct TemplateEngine {
         selected = sparse;
         break;
       }
-      if (selection.size || !phase_enabled) continue;
+      if (selection.size) continue;
       h_recipes[i] = ids && stage < logical.size() ? specialize(logical[stage],ids[i]) : pattern::Recipe{};
       if (h_recipes[i].count) {
         h_needed[i] = 1;
@@ -219,7 +195,6 @@ struct TemplateEngine {
     for (unsigned i = 0; i < blocks; ++i) {
       // A template window can emit a Zero packet only for an exact-zero input.
       if (h_decisions[i].size == 0 && h_simple[i].nonzero != 0) {
-        ++lossy_zero_rejected;
         ++quality_rejected;
         return std::nullopt;
       }
@@ -299,7 +274,6 @@ struct TemplateEngine {
     if (!attempted) return;
     screen_windows = screen_rejected = 0;
     budget_prices=budget_screened=budget_stock_wins=budget_kept=0;
-    lossy_zero_rejected = 0;
     attempted = kept = quality_rejected = rate_rejected = 0;
     constant_blocks = sparse_blocks = phase_blocks = zero_blocks = phase_proposals = 0;
     template_bytes = quoted_stock_bytes = 0;

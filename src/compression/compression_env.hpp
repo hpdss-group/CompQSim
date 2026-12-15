@@ -15,6 +15,35 @@ struct StartupCheck {
   std::uint64_t digest = 0;
 };
 
+// Single registry of retired experiment switches (formerly-default paths are
+// now compiled in; setting any of these is a startup error, not a silent
+// no-op). Shared by compression_env validation and the HIP execution
+// context, which enforces the same list at construction. Order is part of
+// the startup digest canonical form: append new retirements at the end.
+inline constexpr const char* kRetiredEnvVars[] = {
+    "COMPQSIM_UNIFIED_CERTIFIED_COMMIT", "COMPQSIM_UNIFIED_CERTIFIED_RETIRE",
+    "COMPQSIM_UNIFIED_GUARDED", "COMPQSIM_UNIFIED_AFFINE",
+    "COMPQSIM_UNIFIED_WINDOW_BUDGET", "COMPQSIM_COMPARE_TRIANGLE",
+    "COMPQSIM_PROOF_STAGE_GAIN", "COMPQSIM_PROOF_REAL_DITHER",
+    "COMPQSIM_PROOF_REAL_DITHER_RECODE", "COMPQSIM_PROOF_REAL_DITHER_FAST_RATE",
+    "COMPQSIM_PROOF_REAL_DITHER_FUSE_RELOAD", "COMPQSIM_PROOF_SHARED_QUANT",
+    "COMPQSIM_ORBIT_ALIAS", "COMPQSIM_ORBIT_GROUP_ORDER", "COMPQSIM_UNIFIED_ORBIT_RESERVE",
+    "COMPQSIM_DITHER_GRID", "COMPQSIM_DITHER_MOMENT_NOMINATION",
+    "COMPQSIM_REAL_WIRE", "COMPQSIM_INDEX_TEMPLATE", "COMPQSIM_TEMPLATE_SCREEN",
+    "COMPQSIM_PFPL_TEMPLATE_BUDGET_SCREEN", "COMPQSIM_PFPL_RICE",
+    "COMPQSIM_PFPL_PREDICT", "COMPQSIM_PFPL_ABS_RATE_MASS",
+    "COMPQSIM_TEMPLATE_HINTS",
+    // Fast-path A/B switches retired: the formerly-default path is the only
+    // path; setting any of these is a startup error, not a silent no-op.
+    "COMPQSIM_PFPL_BUCKET_RELOAD", "COMPQSIM_PFPL_BUDGET_FAST_PIPELINE",
+    "COMPQSIM_PFPL_BUDGET_FAST_RELOAD", "COMPQSIM_PFPL_BUDGET_FUSED_CHECKS",
+    "COMPQSIM_PFPL_BUDGET_REUSE_DENSITY", "COMPQSIM_PFPL_DIRECT_INPUT",
+    "COMPQSIM_PROOF_REAL_DITHER_FAST_MATH", "COMPQSIM_PROOF_REAL_DITHER_FAST_RELOAD",
+    "COMPQSIM_S3_PIPELINE",
+    // MPI-ready handshake experiments (formerly in the HIP execution context).
+    "COMPQSIM_S3_MPI_READY_RETRY", "COMPQSIM_S3_GATE_BEFORE_ADMIT",
+    "COMPQSIM_S3_RECEIVE_READY", "COMPQSIM_MPI_READY_TRACE"};
+
 // Rejects retired production switches (now compiled in), validates the values
 // of the remaining performance/diagnostic variables and returns a stable digest
 // of their normalized state.

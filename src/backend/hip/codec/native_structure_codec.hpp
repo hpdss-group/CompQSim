@@ -48,11 +48,10 @@ class NativeStructureCodec {
   void report_trial();
 
  private:
-  void screen(const std::vector<ConstComplexView>& views, const BlockId* ids);
+  void screen(const std::vector<ConstComplexView>& views);
   std::optional<std::uint64_t> propose_templates(const BlockId* ids);
   void pack_templates(std::uint64_t structure_bytes, std::uint64_t quoted_bytes);
   bool encode_real_tail();
-  void report_shadow(const BlockId* ids, std::size_t count);
   void note_template_budget_price();
   void note_template_budget_screened();
   void note_template_budget_stock_win();

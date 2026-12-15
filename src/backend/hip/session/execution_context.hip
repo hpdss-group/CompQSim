@@ -39,20 +39,12 @@
 #include "compression/alias_selection.hpp"
 #include "compression/block_format.hpp"
 #include "compression/compression_env.hpp"
-#include "compression/fidelity_policy.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/codec/native_orbit_alias.hpp"
-
-extern "C" double compqsim_shadow_prepared_budget_e_upper();
-
-extern "C" void compqsim_final_proof_begin(std::size_t stage, unsigned attempt);
-extern "C" void compqsim_final_proof_clear_inputs();
-extern "C" void compqsim_final_proof_input(const void* pointer, std::uint64_t id);
-extern "C" void compqsim_final_proof_use_stock();
 
 #include "backend/hip/codec/planar_device_buffer.hpp"
 #include "communication/wire_format.hpp"
@@ -64,8 +56,6 @@ extern "C" void compqsim_final_proof_use_stock();
 
 namespace compqsim {
 namespace {
-
-using compression::shadow_debit_enabled;
 
 // Single source of truth for the execution-context resident memory estimate.
 struct ContextMemoryProfile {
@@ -154,8 +144,7 @@ class HipExecutionContext : public ExecutionContext {
                       const std::vector<compression::TemplateHintRecipe>& template_hints)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();
-    for (const char* retired : {"COMPQSIM_S3_MPI_READY_RETRY", "COMPQSIM_S3_GATE_BEFORE_ADMIT",
-                                "COMPQSIM_S3_RECEIVE_READY", "COMPQSIM_MPI_READY_TRACE"}) {
+    for (const char* retired : compression::kRetiredEnvVars) {
       if (std::getenv(retired))
         throw std::invalid_argument(std::string("compqsim: retired experiment option: ") + retired);
     }
@@ -294,7 +283,7 @@ class HipExecutionContext : public ExecutionContext {
     }
     if constexpr (kProfiling) {
       stats_.bytes_h2d += len;
-      host_submit_ms_ += submit_span_ms(t0);
+      host_submit_ms_ += ms_since(t0);
     }
   }
 
@@ -319,7 +308,7 @@ class HipExecutionContext : public ExecutionContext {
     }
     if constexpr (kProfiling) {
       stats_.bytes_h2d += len;
-      host_submit_ms_ += submit_span_ms(t0);
+      host_submit_ms_ += ms_since(t0);
     }
   }
 
@@ -405,7 +394,7 @@ class HipExecutionContext : public ExecutionContext {
       native_reload_items_.push_back({&meta, payload, slot_view(rank)});
       if constexpr (kProfiling) stats_.bytes_h2d += length;
     }
-    if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
+    if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
     const auto started = std::chrono::steady_clock::now();
     std::size_t streams = 0;
     if (structure) {
@@ -486,7 +475,7 @@ class HipExecutionContext : public ExecutionContext {
     ensure_device_window();
     backend::hip::apply_gates(workspace_view(), std::uint64_t{1} << ws_qubits,
                               gates, count, gate_submission_stream(), workspace_layout_);
-    if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
+    if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
   }
 
   void scale_working_set(std::complex<double> factor) override {
@@ -494,7 +483,7 @@ class HipExecutionContext : public ExecutionContext {
     ensure_device_window();
     backend::hip::scale_state(workspace_view(), ws_valid_amplitudes_, factor,
                               gate_submission_stream(), workspace_layout_);
-    if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
+    if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
   }
 
   CompressionCounters compression_counters() const override {
@@ -540,15 +529,6 @@ class HipExecutionContext : public ExecutionContext {
     orbit_alias_trial_.finish_group(group, blocks,
         group_bound_ ? trial_quality_.data() + bound_slice_begin_ : nullptr,
         group_credit_ ? &*group_credit_ : nullptr, limits, budget_ledger_.gain_cap());
-    if (shadow_debit_enabled()) {
-      for (const auto& block : blocks) {
-        if (const auto* alias=std::get_if<compression::OrbitAliasParams>(&block.meta.params))
-          std::fprintf(stderr,"SHADOW_ALIAS stage=%zu block=%llu owner=%llu bytes=%llu\n",
-              shadow_stage_,static_cast<unsigned long long>(block.id),
-              static_cast<unsigned long long>(alias->owner),
-              static_cast<unsigned long long>(communication::envelope_header_size(block.meta)+block.meta.payload_len));
-      }
-    }
   }
 
   std::size_t finalize_cross_card_alias_group(
@@ -666,8 +646,6 @@ class HipExecutionContext : public ExecutionContext {
     window_direction_ = stage.offer.direction;
     budget_stage_energy_ = stage.energy_lower_bound;
     budget_stage_amplitudes_ = stage.amplitudes;
-    shadow_stage_ = stage.stage;
-    shadow_window_ = 0;
     if (structure_codec_) {
       structure_codec_->configure({stage.offer.direction, stage.offer.norm_lo, stage.offer.norm_hi,
                                    -1.L, 0.L, stage.numeric_bound}, stage.stage);
@@ -720,8 +698,6 @@ class HipExecutionContext : public ExecutionContext {
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
     unified_structure_rejected_=0;
     structure_stock_stats_={};
-    if (shadow_debit_enabled())
-      std::fprintf(stderr,"SHADOW_STAGE_END stage=%zu windows=%zu\n",shadow_stage_,shadow_window_);
     if (auto* codec = codecs_.codec()) codec->report_native_trial();
     if (structure_codec_) structure_codec_->report_trial();
     bucket_reload_groups_ = bucket_reload_saved_dispatches_ = 0;
@@ -772,7 +748,7 @@ class HipExecutionContext : public ExecutionContext {
       result.from_encoded_io = workspace_layout_ == WorkspaceLayout::kSoA;
       if constexpr (kProfiling) {
         ++stats_.encode_calls_raw;
-        host_submit_ms_ += submit_span_ms(t0);
+        host_submit_ms_ += ms_since(t0);
       }
       return result;
     }
@@ -790,17 +766,11 @@ class HipExecutionContext : public ExecutionContext {
       encoded=structure_codec_->at(slot);
       if (settle_window) final_moments=window.structure_moments;
     } else if (prepared) {
-      if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
       encoded=codecs_.codec()->encode_prepared(slot, settle_window ? &final_moments : nullptr);
     } else if (exact_trial_) {
       encoded=codecs_.codec()->encode_raw(input);
     } else {
-      if (shadow_debit_enabled()) {
-        compqsim_final_proof_clear_inputs();
-        compqsim_final_proof_input(input.aos,shadow_block_);
-      }
       codecs_.codec()->prepare_budget_encode_batch({input}, planar_window_budget(), nullptr, nullptr);
-      if (shadow_debit_enabled()) compqsim_final_proof_use_stock();
       encoded=codecs_.codec()->encode_prepared(0, &final_moments);
     }
     if (prepared && !window.quote.sizes.empty() &&
@@ -809,8 +779,6 @@ class HipExecutionContext : public ExecutionContext {
     if (prepared) ++window.next;
     if (encoded.quality.moments.nonfinite != 0)
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
-    if (shadow_debit_enabled())
-      shadow_report_final(encoded,prepared,slot);
     compression::validate_block_meta(encoded.meta);
     result.meta = encoded.meta;
     result.length = encoded.meta.payload_len;
@@ -835,7 +803,7 @@ class HipExecutionContext : public ExecutionContext {
       if (compression::is_lossy_codec(encoded.meta.codec)) ++stats_.encode_calls_lossy;
       if (encoded.meta.codec == compression::kCodecRaw) ++stats_.encode_calls_raw;
       if (encoded.stats.raw_fallback) ++stats_.raw_fallbacks;
-      host_submit_ms_ += submit_span_ms(t0);
+      host_submit_ms_ += ms_since(t0);
     }
     report_ledger();
     return result;
@@ -848,40 +816,6 @@ class HipExecutionContext : public ExecutionContext {
             limits.direction, limits.slope, budget_ledger_.gain_cap(), limits.bound};
   }
 
-
-  void shadow_report_final(const backend::hip::PlanarEncodeResult& encoded,
-                           bool prepared,std::size_t slot) const {
-    const auto& tag=encoded.meta.codec;
-    const bool structure=tag==compression::kCodecTemplate ||
-                         compression::is_real_projection_codec(tag);
-    if (!structure && (!prepared || !shadow_quote_bytes_ || slot!=0)) return;
-    const auto& m=encoded.quality.moments;
-    const bool id_valid=prepared && slot<shadow_ids_.size();
-    compression::BlockMeta raw;
-    raw.amplitude_count=static_cast<std::uint32_t>(block_amplitudes_);
-    raw.payload_len=static_cast<std::uint32_t>(raw_block_bytes_);
-    const auto raw_bytes=communication::envelope_header_size(raw)+raw.payload_len;
-    std::fprintf(stderr,"SHADOW_FINAL stage=%zu window=%zu window_blocks=%zu slot=%zu id_valid=%d block=%llu "
-        "kind=%s n=%.17g mr=%.17g e=%.17g bytes=%llu stock_bytes=%llu stock_e=%.17g raw_bytes=%llu\n",
-        shadow_stage_,shadow_window_,prepared ? encode_window_.inputs.size() : 1,slot,int(id_valid),
-        static_cast<unsigned long long>(id_valid ? shadow_ids_[slot] : 0),tag.c_str(),m.n,m.d_re,m.e,
-        static_cast<unsigned long long>(communication::envelope_header_size(encoded.meta)+encoded.meta.payload_len),
-        static_cast<unsigned long long>(prepared ? shadow_quote_bytes_ : 0),
-        prepared ? shadow_quote_e_ : -1.,static_cast<unsigned long long>(raw_bytes));
-  }
-
-  void shadow_note_quote(std::uint64_t bytes) {
-    if (!shadow_debit_enabled()) return;
-    shadow_quote_bytes_=bytes;
-    shadow_quote_e_=compqsim_shadow_prepared_budget_e_upper();
-  }
-
-  std::vector<BlockId> shadow_ids_;
-  std::size_t shadow_stage_ = ~std::size_t{0};
-  BlockId shadow_block_ = ~BlockId{0};
-  std::size_t shadow_window_=0;
-  std::uint64_t shadow_quote_bytes_=0;
-  double shadow_quote_e_=-1.;
 
   // A window owns the ordered views and metadata for one prepared packet set.
   // The selected codec keeps the device buffers until the slots are consumed.
@@ -930,7 +864,6 @@ class HipExecutionContext : public ExecutionContext {
       }
     }
     packet.bytes=codec->inspect_budget_packet_bytes(encode_window_.inputs,packet.sizes);
-    shadow_note_quote(packet.bytes);
     packet.streams=planes;
     ++stats.prepared;
     stats.ms+=milliseconds_since(started);
@@ -987,7 +920,6 @@ class HipExecutionContext : public ExecutionContext {
 
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,
       const BlockId* ids, void (*after_submit)(void*), void* user) override {
-    shadow_block_ = ids && remaining ? *ids : ~BlockId{0};
     const auto bank = banks_->current_bank();
     if (!collect_quality_ || exact_trial_ || !remaining) return;
     auto& window = encode_window_;
@@ -1006,22 +938,8 @@ class HipExecutionContext : public ExecutionContext {
       throw std::logic_error("compqsim: encode batch outside bound group");
     window.inputs.clear();
     window.inputs.reserve(count);
-    if (shadow_debit_enabled()) {
-      ++shadow_window_;
-      shadow_ids_.clear();
-      if (ids) shadow_ids_.assign(ids,ids+count);
-      shadow_quote_bytes_=0;
-      shadow_quote_e_=-1.;
-    }
     for (std::uint64_t offset = 0; offset < count; ++offset)
       window.inputs.push_back(backend::hip::as_const(slot_view(first_rank + offset)));
-    if (shadow_debit_enabled()) {
-      compqsim_final_proof_clear_inputs();
-      if (ids) {
-        for (std::size_t offset=0;offset<count;++offset)
-          compqsim_final_proof_input(window.inputs[offset].aos,ids[offset]);
-      }
-    }
     const auto streams=prepare_window_codec(ids,after_submit,user);
     if (banks_->current_bank() != bank || banks_->gate_submission_active())
       throw std::logic_error("compqsim: gate callback did not restore the encoding workspace");
@@ -1031,7 +949,7 @@ class HipExecutionContext : public ExecutionContext {
     window.bank = bank;
     window.next = 0;
     if constexpr (kProfiling)
-      host_submit_ms_ += std::max(0.0, submit_span_ms(t0) - (host_submit_ms_ - prior_host_submit));
+      host_submit_ms_ += std::max(0.0, ms_since(t0) - (host_submit_ms_ - prior_host_submit));
   }
 
   void persist(const EncodedResult& result, std::byte* destination, std::uint64_t capacity) override {
@@ -1041,7 +959,7 @@ class HipExecutionContext : public ExecutionContext {
       staging_->download_wait(destination, result.length, result_source(result));
       if constexpr (kProfiling) {
         stats_.bytes_d2h += result.length;
-        host_submit_ms_ += submit_span_ms(t0);
+        host_submit_ms_ += ms_since(t0);
       }
     }
     result_consumed_ = true;
@@ -1054,7 +972,7 @@ class HipExecutionContext : public ExecutionContext {
       [[maybe_unused]] const auto t0 = profile_now();
       hip_check(hipMemcpyAsync(destination, result_source(result), result.length,
                                hipMemcpyDeviceToDevice, stream_), "hipMemcpyAsync(D2D persist)");
-      if constexpr (kProfiling) host_submit_ms_ += submit_span_ms(t0);
+      if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
     }
     result_consumed_ = true;
   }
@@ -1068,7 +986,7 @@ class HipExecutionContext : public ExecutionContext {
           staging_->download_submit(destination, result.length, result_source(result)));
       if constexpr (kProfiling) {
         stats_.bytes_d2h += result.length;
-        host_submit_ms_ += submit_span_ms(t0);
+        host_submit_ms_ += ms_since(t0);
       }
     }
     // A zero packet consumes the token without any memcpy. Nonzero source
@@ -1128,7 +1046,7 @@ class HipExecutionContext : public ExecutionContext {
     }
     if constexpr (kProfiling) {
       stats_.bytes_d2h += bytes;
-      host_submit_ms_ += submit_span_ms(t0);
+      host_submit_ms_ += ms_since(t0);
     }
   }
 

@@ -1,7 +1,5 @@
 // Exercise benchmark input/measurement helpers without starting MPI or HIP.
-#define main compqsim_circuit_bench_program_main
-#include "../../benchmark/circuit/circuit_bench.cpp"
-#undef main
+#include "../../benchmark/circuit/circuit_bench_impl.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 

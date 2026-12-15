@@ -292,10 +292,10 @@ COMPQSIM_MQT_CORPUS_DIR="$PWD/corpus/mqtbench" ctest --preset dtk-hip-debug -R f
 
 ## 多节点运行
 
-- **环境唯一真实源**：多节点工作前 `source scripts/env.sh`（环境数据在 `scripts/cluster.env`，换环境只改该文件；每进程 NUMA 绑定用 `scripts/launch_with_binding.sh`）。env.sh 只导出 CompQSim 当前消费的变量（`HSA_FORCE_FINE_GRAIN_PCIE` / `OMP_NUM_THREADS` / SSH agent）；RCCL / 训练栈变量为后续接入预留，整块注释在文件内，接入时取消注释。
+- **环境唯一真实源**：多节点工作前 `source scripts/env.sh`（环境数据在 `scripts/cluster.env`，换环境只改该文件；每进程 NUMA 绑定用 `scripts/launch_with_binding.sh`）。env.sh 只导出 CompQSim 当前消费的变量（`HSA_FORCE_FINE_GRAIN_PCIE` / `OMP_NUM_THREADS` / SSH agent），无预留死变量。
 - env.sh **有意不导出** `COMPQSIM_MPI_HOSTFILE`——它是 run_mpi.sh 的跨节点开关，一旦进入 shell 环境会让所有单节点测试腿静默切成跨节点。手动跨节点：`COMPQSIM_MPI_HOSTFILE=scripts/hostfile bash tests/mpi/run_mpi.sh <np> <exe>`（验收脚本按腿自行设置，不受影响）。
-- **集群**：4 节点 dcu0–dcu3，入口 `10.18.133.8x:2282`（root 免密）；8 DCU / 节点；/workspace 为同一 NFS 导出（二进制同路径，无需部署）。hostfile 条目形如 `10.18.133.80 slots=8`（IP + slots，不含端口）。
-- **控制面**：SSH 端口经 PRRTE 参数传递（OpenMPI 5.0.3 实测入口）：`--prtemca plm_ssh_agent "ssh -p 2282"`；run_mpi.sh 以 `COMPQSIM_MPI_SSH_AGENT` 定制（设 `COMPQSIM_MPI_HOSTFILE` 后自动附加）。
+- **集群**：节点/IP/端口/slots 以 `scripts/cluster.env` 与 `scripts/hostfile` 为准（唯一真实源，本文不重复硬编码）；/workspace 为同一 NFS 导出（二进制同路径，无需部署）。hostfile 条目形如 `<IP> slots=<每节点 DCU 数>`（IP + slots，不含端口）。
+- **控制面**：SSH 端口经 PRRTE 参数传递（OpenMPI 5.0.3 实测入口）：`--prtemca plm_ssh_agent "ssh -p <cluster.env 的 COMPQSIM_SSH_PORT>"`；run_mpi.sh 以 `COMPQSIM_MPI_SSH_AGENT` 定制（设 `COMPQSIM_MPI_HOSTFILE` 后自动附加）。
 - **数据面**：跨节点走默认 UCX（RDMA/IB，实测 32 GB/s、16 MiB 校验和一致）；**本系统 pml ob1 跨节点在 MPI_Init 挂起**（与网卡无关），因此 run_mpi.sh 的 `COMPQSIM_MPI_PML` 默认：单节点 ob1（ASan 通道）、跨节点不固定。数据网卡为独立启动配置（`COMPQSIM_MPI_MCA_EXTRA`，如需 `btl_tcp_if_include`）。
 - **环境传播**：远端非交互 ssh 无 profile；run_mpi.sh 在多节点模式自动 `-x LD_LIBRARY_PATH / -x ASAN_OPTIONS / -x OMPI_ALLOW_RUN_AS_ROOT*`。
 - **部署**：当前集群 /workspace 为同一 NFS 导出，二进制同路径，无需部署步骤；验收脚本绝不兼任部署。（原 deploy_multinode.sh 已删，非共享存储站点需要时从 git 历史恢复。）

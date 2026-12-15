@@ -51,4 +51,23 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                          StageCaptureFn stage_capture = nullptr,
                          void* stage_capture_user = nullptr);
 
+// Window admission result: the collectively admitted common window plus
+// whether the next window's input exchange may coexist with current compute.
+// Declared here (defined beside execute_distributed) so admission-boundary
+// regression drivers can link compqsim_dist normally instead of including
+// the driver translation unit.
+struct AdmitResult {
+  WindowSchedule window;      // 集体准入后的共同窗口
+  bool prefetch_ok = false;   // 下一窗口输入交换可随当前计算共存
+};
+
+AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
+                         const WindowScheduler& scheduler,
+                         const StageDistribution& source, CompressedState& state,
+                         const Options& options, std::uint64_t bpg,
+                         std::uint64_t capacity_bound, std::uint64_t window_budget,
+                         int me, std::uint64_t coexistence_bytes,
+                         std::size_t stage_index, bool transactional,
+                         std::uint64_t pending_payload = 0, std::uint64_t pending_meta = 0);
+
 }  // namespace compqsim

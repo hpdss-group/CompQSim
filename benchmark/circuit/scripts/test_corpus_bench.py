@@ -68,14 +68,14 @@ class CorpusProtocolTests(unittest.TestCase):
                 bench.summarize(argparse.Namespace(results=directory), [job])
 
     @staticmethod
-    def compression_config(pipeline='1', ablation='main'):
+    def compression_config(pipeline='1', norm_audit=''):
         entry = lambda name, value, digest=True, identity=True: {
             'name': name, 'value': value, 'retired': False,
             'in_digest': digest, 'in_identity': identity}
         return {'ok': True, 'error': '', 'retired_present': '', 'digest': 7,
                 'identity_digest': 9,
                 'entries': [entry('COMPQSIM_S3_PIPELINE', pipeline),
-                            entry('COMPQSIM_TEMPLATE_SUBTYPE_ABLATION', ablation),
+                            entry('COMPQSIM_NORM_AUDIT', norm_audit),
                             entry('COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY', '',
                                   digest=False)]}
 
@@ -100,8 +100,8 @@ class CorpusProtocolTests(unittest.TestCase):
             self.assertEqual(bench.configurations(), [{'id': 'triangle-aos'}, {'id': 'rss-aos'}])
             with patch.object(bench, 'runner_compression_config', return_value=probe):
                 self.assertEqual(bench.freeze_manifest(args, {}, []), saved)
-            # Any effective-switch change (e.g. subtype ablation) must refuse resume.
-            changed = self.compression_config(ablation='phase-off')
+            # Any effective-switch change must refuse resume.
+            changed = self.compression_config(norm_audit='1')
             with patch.object(bench, 'runner_compression_config', return_value=changed), \
                     self.assertRaisesRegex(ValueError, 'run identity differs'):
                 bench.freeze_manifest(args, {}, [])
@@ -150,7 +150,7 @@ class CorpusProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'compression configuration differs'):
             bench.validate_config(historical, {'id': 'rss-aos'}, args, plan, probe)
         drifted = json.loads(json.dumps(record))
-        drifted['config']['compression_config'] = self.compression_config(ablation='phase-off')
+        drifted['config']['compression_config'] = self.compression_config(norm_audit='1')
         with self.assertRaisesRegex(ValueError, 'compression configuration differs'):
             bench.validate_config(drifted, {'id': 'rss-aos'}, args, plan, probe)
 

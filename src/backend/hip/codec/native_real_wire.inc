@@ -361,55 +361,6 @@ static __global__ void finish_split_real_measure(const Initial* partial,
   output[block]={add(even,odd),sizes[block]};
 }
 
-extern "C" void compqsim_final_proof_epoch(std::size_t*,unsigned*);
-
-struct UniformRealProofReceipt {
-  std::size_t stage=0;
-  unsigned trial=0;
-  std::uint64_t ordinal=0;
-  const BlockId* ids=nullptr;
-  bool published_candidate=false;
-  bool shifted_candidate=false;
-
-  void before_key(const BlockId* physical,unsigned blocks,const Initial& input,float half) {
-    if (!enabled("COMPQSIM_PROOF_REAL_RECEIPTS")) return;
-    if (enabled("COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY"))
-      throw std::logic_error("compqsim: Real proof receipts require fresh random keys");
-    if (!physical || !blocks || !input.active || input.imaginary_bits!=0u || input.active>std::uint64_t(blocks)*kIn)
-      throw std::logic_error("compqsim: keyed Real proof window has invalid physical inputs");
-    compqsim_final_proof_epoch(&stage,&trial);
-    static thread_local std::uint64_t serial=0;
-    ordinal=++serial;
-    ids=physical;
-    std::string slots;
-    for (unsigned i=0;i<blocks;++i) {
-      if (i) slots.push_back(',');
-      slots+=std::to_string(static_cast<unsigned long long>(ids[i]));
-    }
-    std::fprintf(stderr,"PROOF_REAL_ADMIT stage=%zu trial=%u real=%llu blocks=%u block_slots=%u "
-        "active=%llu n=%.17g half=%.17g gain=1 ids=%s key_source=getrandom\n",
-        stage,trial,static_cast<unsigned long long>(ordinal),blocks,kIn,
-        static_cast<unsigned long long>(input.active),input.n,double(half),slots.c_str());
-  }
-
-  void preview(unsigned i,const RealPreviewRecord& row) const {
-    if (!ordinal) return;
-    const auto& m=row.moments;
-    const auto wire_kind=row.size.kind==real::native_block ? "coded" :
-        row.size.kind==real::raw_block ? "raw" : "zero";
-    std::fprintf(stderr,"PROOF_REAL_PREVIEW stage=%zu trial=%u real=%llu block=%llu first=%llu "
-        "kind=%s raw_mask=%u n=%.17g q=%.17g e=%.17g mr=%.17g mi=%.17g\n",
-        stage,trial,static_cast<unsigned long long>(ordinal),static_cast<unsigned long long>(ids[i]),
-        static_cast<unsigned long long>(i)*kIn,wire_kind,row.raw_mask,
-        m.n,m.m.q,m.m.e,m.m.mr,m.m.mi);
-  }
-
-  ~UniformRealProofReceipt() {
-    if (ordinal) std::fprintf(stderr,"PROOF_REAL_RETURN stage=%zu trial=%u real=%llu "
-        "backend_real=%d shifted=%d\n",stage,trial,static_cast<unsigned long long>(ordinal),
-        int(published_candidate),int(shifted_candidate));
-  }
-};
 
 inline unsigned real_dither_key() {
   static const bool replay=enabled("COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY");
@@ -433,12 +384,11 @@ inline unsigned real_dither_key() {
 }
 
 
-bool encode(Workspace& workspace, const float2* source, unsigned blocks, const BlockId* ids,
+bool encode(Workspace& workspace, const float2* source, unsigned blocks,
             const Initial& observed,NativeStructureCodec::Offer offer,
             std::vector<PlanarEncodeResult>& results) {
   auto& p=*workspace.encoder;
   const auto queue=workspace.queue;
-  UniformRealProofReceipt real_proof;
   auto& stats = p.stats;
   ++stats.windows;
   if (observed.imaginary_bits || !(observed.n > 0.) || !std::isfinite(observed.n)) return false;
@@ -468,7 +418,6 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks, const B
       ++stats.dither_tried;
       shifted=true;
       bound=proposed;
-      real_proof.before_key(ids,blocks,observed,bound);
       grid={real_dither_key(),real_dither_key(),true,true};
     } else ++stats.dither_range;
   }
@@ -523,7 +472,6 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks, const B
     stored_bytes+=pinned::kEnvelopeBytes+row.size.stored+
         (row.size.kind!=real::zero_block ? pinned::kParameterBytes : 0u);
     if (shifted) {
-      real_proof.preview(i,row);
       has_raw|=row.raw_mask!=0u || row.size.kind==real::raw_block;
       rice_saved+=row.rice_saved;
       rice_chunks+=row.rice_chunks&0xffffu;
@@ -603,8 +551,6 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks, const B
   }
   ++stats.kept;
   stats.dither_kept+=shifted;
-  real_proof.published_candidate=true;
-  real_proof.shifted_candidate=shifted;
   if (shifted && rice_saved) {
     ++stats.dither_rice_kept;
     stats.dither_rice_chunks+=rice_chunks;

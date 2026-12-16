@@ -614,17 +614,6 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       } else {
         stats.attempted_groups += window.group_count();
       }
-      if constexpr (kProfiling) {
-        // Host 账本瞬态峰值(跨窗口/阶段取最大):账本在每次 Host 租约授予/
-        // 外部登记增加/块安装时采样(含 Raw 原位发布与 Native 源+候选共存
-        // 的全部在用容量),此处只做最大值保留。旧实现读源集 per-set 峰值,
-        // 漏 Native 候选集且含 Device 驻留载荷长度,口径自本提交起变更。
-        const std::uint64_t ledger_peak =
-            memory::MemoryManager::instance().host_transient_peak();
-        if (ledger_peak > stats.host_peak_transient_bytes)
-          stats.host_peak_transient_bytes = ledger_peak;
-      }
-
       cursor = next_cursor;
     }
   if (source_retirement) source_retirement->finish_stage();

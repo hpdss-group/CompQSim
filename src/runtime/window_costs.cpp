@@ -172,7 +172,10 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
   const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
   std::vector<PersistentPrefixCost> prefixes;
   prefixes.reserve(static_cast<std::size_t>(window.group_count()));
-  std::int64_t running = 0;
+  const std::uint64_t pending_blocks =
+      pending_payload == 0 ? 0
+                           : (pending_payload - 1) / rounded_capacity + 1;
+  std::uint64_t peak_blocks = pending_blocks;
   std::uint64_t host_only = pending_meta;
   const std::uint64_t shard_size =
       destination != nullptr ? destination->shard_size() : state.shard_size();
@@ -180,14 +183,15 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
   bool cross_workspace = false;
   for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
     const bool execute_here = window.executor(g) == me;
-    std::int64_t delta = 0;
     for (std::uint64_t r = 0; r < bpg; ++r) {
       const BlockId id = it.block_id(g, r);
       const bool held_here = source.holder(id) == me;
       if (execute_here) {
         const bool replaces_block = !transactional && state.is_held(id);
-        const auto held_capacity = replaces_block ? state.read_held(id).payload.capacity : 0;
-        delta += static_cast<std::int64_t>(rounded_capacity) - static_cast<std::int64_t>(held_capacity);
+        // New outputs are allocated while the old blocks are still live; the
+        // peak includes every new output block and old capacity is not reused
+        // for admission.
+        ++peak_blocks;
         if (!replaces_block)
           host_only += memory::kBlockMetaOverheadBytes;
         if (!held_here) {
@@ -197,8 +201,6 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
         }
       } else if (held_here) {
         const auto& block = state.read_held(id);
-        if (!transactional)
-          delta -= static_cast<std::int64_t>(block.payload.capacity);
         if (block.payload.tier == MemoryTier::kDevice && block.meta.payload_len)
           host_only += memory::MemoryManager::round_capacity(block.meta.payload_len);
         host_only += block.meta.payload_len + envelope;
@@ -234,10 +236,7 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     const std::uint64_t cross_peak =
         cross_received +
         (cross_workspace ? cross_card_workspace_bytes(it.layout().block_amplitudes()) : 0);
-    // Released capacity can be reused by later groups. Clamp at each group.
-    running = std::max(std::int64_t{0}, running + delta);
-    prefixes.push_back(
-        {static_cast<std::uint64_t>(running) + pending_payload, host_only, cross_peak});
+    prefixes.push_back({peak_blocks, rounded_capacity, host_only, cross_peak});
   }
   return prefixes;
 }
@@ -271,11 +270,12 @@ bool persistent_admissible(const PersistentPrefixCost& cost, const Options& opti
           : cost.host_only + cost.cross_peak;
   if (host_peak > host_room) return false;
   host_room -= host_peak;
-  const std::uint64_t total_room =
-      device_room > std::numeric_limits<std::uint64_t>::max() - host_room
-          ? std::numeric_limits<std::uint64_t>::max()
-          : device_room + host_room;
-  return cost.payload <= total_room;
+  if (cost.payload_blocks == 0) return true;
+  if (cost.block_capacity == 0) return false;
+  const std::uint64_t device_blocks =
+      std::min(cost.payload_blocks, device_room / cost.block_capacity);
+  const std::uint64_t host_blocks = cost.payload_blocks - device_blocks;
+  return host_blocks <= host_room / cost.block_capacity;
 }
 
 }  // namespace compqsim

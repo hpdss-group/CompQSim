@@ -183,6 +183,18 @@ static __global__ void compare(const float2* owners, const float2* mates, const 
 
 Trial::~Trial() { release(); }
 
+std::size_t Trial::estimate_device_bytes(std::size_t blocks, bool owner_snapshot) {
+  return blocks * kMetadataBytesPerBlock +
+         (owner_snapshot ? blocks * kOwnerBytesPerBlock : 0);
+}
+
+void Trial::reserve(std::size_t blocks, bool owner_snapshot) {
+  if (!blocks) return;
+  const auto count = static_cast<unsigned>(blocks);
+  ensure_metadata(count);
+  if (owner_snapshot) ensure_owner_snapshot(count);
+}
+
 bool Trial::enabled() const { return group_xor_ != 0 || slot_xor_ != 0; }
 
 bool Trial::is_cross_group_owner(std::uint64_t group) const {
@@ -202,13 +214,6 @@ void Trial::configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot
   owner_ready_ = false;
 }
 
-std::size_t Trial::additional_device_bytes(std::uint64_t group, std::size_t count) const {
-  if (!count || slot_xor_>=count || (group_xor_ && (group & pivot_))) return 0;
-  const auto metadata_slots=std::max<std::size_t>(capacity_,count)-capacity_;
-  const auto owner_slots=group_xor_ ? std::max<std::size_t>(owner_capacity_,count)-owner_capacity_ : 0;
-  return metadata_slots*kMetadataBytesPerBlock + owner_slots*kOwnerBytesPerBlock;
-}
-
 std::size_t Trial::device_bytes() const {
   return capacity_*kMetadataBytesPerBlock + owner_capacity_*kOwnerBytesPerBlock;
 }
@@ -218,7 +223,8 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
   observed_group_ = kNoGroup;
   if (!enabled() || !count || slot_xor_>=count || !amplitudes) return;
   if (!group_xor_) {
-    ensure_metadata(count);
+    if (count > capacity_)
+      throw std::logic_error("compqsim: orbit alias metadata workspace was not reserved");
     ids_.assign(ids,ids+count);
     for (unsigned i=0;i<count;++i)
       if (ids_[i^slot_xor_]!=(ids[i]^(mask_.flip>>16))) return;
@@ -230,8 +236,8 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
   }
   if (!(group & pivot_)) {
     owner_ready_ = false;
-    ensure_metadata(count);
-    ensure_owner_snapshot(count);
+    if (count > capacity_ || count > owner_capacity_)
+      throw std::logic_error("compqsim: orbit alias owner workspace was not reserved");
     owner_group_ = group;
     ids_.assign(ids, ids+count);
     hip_check(hipMemcpyAsync(owners_,amplitudes,std::size_t(count)*kBlockAmplitudes*sizeof(float2),

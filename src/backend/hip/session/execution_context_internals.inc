@@ -65,12 +65,15 @@
           std::max<std::uint64_t>(stats_.native_max_submitted_batch_blocks, blocks);
   }
 
-  std::size_t select_batch_width(const ExecutionPlan& plan,
-                                 const DeviceAdmission& admission) const {
+  std::size_t select_batch_width(
+      const ExecutionPlan& plan, const DeviceAdmission& admission,
+      std::size_t rank_count,
+      const std::vector<pauli_orbit::Mask>* orbit_masks) const {
     return select_batch_width_for(
         compression::is_lossy_codec(options_.codec), options_.fidelity_error_budget,
         block_amplitudes_, ws_amplitudes_, [&](std::size_t width) {
-          const auto profile = estimate_context_profile(options_, plan, width, norm_audit_);
+          const auto profile = estimate_context_profile(
+              options_, plan, width, norm_audit_, rank_count, orbit_masks);
           return admission.fits(profile.device_bytes(false)) &&
                  host_capacity_fits(profile.host_bytes());
         });

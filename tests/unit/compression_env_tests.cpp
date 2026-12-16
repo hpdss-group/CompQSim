@@ -35,6 +35,13 @@ TEST_CASE("compression environment rejects retired switches", "[env][config]") {
     CHECK_FALSE(check.ok);
     CHECK(check.error.find("retired") != std::string::npos);
   }
+  for (const char* name : {"COMPQSIM_TEMPLATE_SUBTYPE_ABLATION", "COMPQSIM_SHADOW_DEBIT",
+                           "COMPQSIM_PROOF_REAL_RECEIPTS"}) {
+    ScopedEnv retired(name, "1");
+    const auto check = compqsim::compression::describe_compression_environment();
+    CHECK_FALSE(check.ok);
+    CHECK(check.retired_present == name);
+  }
   {
     ScopedEnv flag("COMPQSIM_NORM_AUDIT", "maybe");
     const auto check = compqsim::compression::describe_compression_environment();

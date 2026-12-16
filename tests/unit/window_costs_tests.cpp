@@ -56,6 +56,19 @@ CrossCardAliasPlan make_cross(const StageDistribution& dist, std::uint64_t bpg) 
   cross.distribution = &dist;
   return cross;
 }
+
+class AdmissionAllocator final : public mem::DeviceAllocator {
+ public:
+  void* allocate(std::uint64_t) override {
+    throw mem::DeviceOOMError("admission test allocator");
+  }
+  void deallocate(void*) override {}
+  std::uint64_t free_bytes() const override { return total; }
+  std::uint64_t total_bytes() const override { return total; }
+  void copy_d2h(const void*, void*, std::uint64_t) override {}
+  void copy_h2d(const void*, void*, std::uint64_t) override {}
+  static constexpr std::uint64_t total = std::uint64_t{64} << 20;
+};
 }  // namespace
 
 TEST_CASE("cross-card sender charges the destination packet, not the stale source",
@@ -195,6 +208,55 @@ TEST_CASE("local admission is the pure prefix computation behind admit_window",
                                        (std::uint64_t{1} << 30) + 1, false, 0, 0, nullptr,
                                        true);
   CHECK_FALSE(coexist.prefetch_ok);
+}
+
+TEST_CASE("persistent admission allocates whole blocks to device before host",
+          "[window-costs][admission]") {
+  constexpr std::uint64_t KiB = 1024;
+  constexpr std::uint64_t kBlock = 512 * KiB;
+  const std::uint64_t budget = AdmissionAllocator::total;
+  auto& manager = mem::MemoryManager::instance();
+  manager.attach_device_allocator(0, std::make_unique<AdmissionAllocator>());
+  Options options;
+  options.device_id = 0;
+  options.device_memory_budget_mb = budget >> 20;
+  options.host_memory_budget_mb = budget >> 20;
+  const std::uint64_t device_base = manager.device_occupied_bytes(0);
+  const std::uint64_t host_base = manager.host_usage().occupied_bytes();
+  REQUIRE(device_base + 256 * KiB < budget);
+  REQUIRE(host_base + 896 * KiB < budget);
+  struct ExternalGuard {
+    mem::MemoryManager& manager;
+    ~ExternalGuard() {
+      manager.note_external_device_usage(0, "window-costs-test:device", 0);
+      manager.note_external_host_usage("window-costs-test:host", 0);
+    }
+  } guard{manager};
+  auto set_rooms = [&](std::uint64_t device_room, std::uint64_t host_room) {
+    manager.note_external_device_usage(
+        0, "window-costs-test:device", budget - device_base - device_room);
+    manager.note_external_host_usage(
+        "window-costs-test:host", budget - host_base - host_room);
+  };
+  PersistentPrefixCost cost;
+  cost.payload_blocks = 2;
+  cost.block_capacity = kBlock;
+
+  // Reviewer probe: 256 KiB device + 896 KiB host cannot hold two 512 KiB
+  // blocks; both spill to Host and overflow the budget.
+  set_rooms(256 * KiB, 896 * KiB);
+  CHECK_FALSE(persistent_admissible(cost, options));
+
+  // One whole device block and one Host block fit exactly.
+  set_rooms(kBlock, 896 * KiB);
+  CHECK(persistent_admissible(cost, options));
+  // Host-only transient charge reduces the room available to the spilled block.
+  cost.host_only = 1;
+  set_rooms(kBlock, kBlock);
+  CHECK_FALSE(persistent_admissible(cost, options));
+  cost.host_only = 0;
+  set_rooms(kBlock, kBlock);
+  CHECK(persistent_admissible(cost, options));
 }
 
 TEST_CASE("stage owner pricing classifies local refs and charges remote fetches",

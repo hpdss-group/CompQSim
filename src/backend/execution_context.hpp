@@ -23,6 +23,7 @@
 #include <stdexcept>
 
 #include "backend/executor.hpp"
+#include "backend/pauli_orbit_plan.hpp"
 #include "backend/query_context.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
@@ -208,7 +209,8 @@ std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
     const std::vector<compression::TemplateHintRecipe>& template_hints,
     const compression::RuntimeSwitches& runtime_switches,
-    std::size_t rank_count = 1);
+    std::size_t rank_count = 1,
+    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr);
 
 // 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
 // Runtime 的资源)。链接期选择语义同上。
@@ -233,10 +235,10 @@ struct ContextMemorySnapshot {
   // 估算不得计入,由装配层从执行会话显式传入(后端不读取 MPI 状态)。
   std::size_t rank_count = 1;
 };
-ContextMemoryEstimate estimate_context_memory(const Options& options,
-                                              const ExecutionPlan& plan,
-                                              const ContextMemorySnapshot& snapshot,
-                                              bool norm_audit = false);
+ContextMemoryEstimate estimate_context_memory(
+    const Options& options, const ExecutionPlan& plan,
+    const ContextMemorySnapshot& snapshot, bool norm_audit = false,
+    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr);
 
 // 可见设备数(HIP 构建来自 hipGetDeviceCount;stub 返回 0)。设备绑定
 // 在进入执行/查询上下文前经 resolve_device_id 一次性解析。

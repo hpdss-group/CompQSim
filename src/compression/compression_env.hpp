@@ -37,7 +37,9 @@ inline constexpr const char* kRetiredEnvVars[] = {
     "COMPQSIM_S3_PIPELINE",
     // MPI-ready handshake experiments (formerly in the HIP execution context).
     "COMPQSIM_S3_MPI_READY_RETRY", "COMPQSIM_S3_GATE_BEFORE_ADMIT",
-    "COMPQSIM_S3_RECEIVE_READY", "COMPQSIM_MPI_READY_TRACE"};
+    "COMPQSIM_S3_RECEIVE_READY", "COMPQSIM_MPI_READY_TRACE",
+    "COMPQSIM_TEMPLATE_SUBTYPE_ABLATION", "COMPQSIM_SHADOW_DEBIT",
+    "COMPQSIM_PROOF_REAL_RECEIPTS"};
 
 // One effective-compression-configuration table shared by the MPI startup
 // digest and the experiment identity. `in_digest` entries must agree across

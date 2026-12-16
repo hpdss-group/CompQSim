@@ -71,6 +71,7 @@ CODEC = "native"
 ARCHIVED_PROFILES = ("triangle-aos", "triangle-soa", "rss-aos", "rss-soa")
 ARCHIVED_CODECS = ("pfpl_raw", "pcodec")
 GOOD_STATUSES = {"success", "accuracy_failed"}
+OUTCOME_RETURN_CODES = {"success": 0, "accuracy_failed": 3}
 
 
 def utc():
@@ -317,9 +318,13 @@ def extract_samples(record, expected_repeats, qubits, h_min, expected_stages=Non
     if len(reps) != expected_repeats:
         raise ValueError("runner did not emit all timed repeats")
     result = []
+    def is_number(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
     for index, rep in enumerate(reps):
         store, quality = rep["storage"], rep["verification"]
-        if quality.get("mode") != "ref-h" or not quality.get("ran") or not quality.get("evaluated"):
+        if (quality.get("mode") != "ref-h" or quality.get("ran") is not True
+                or quality.get("evaluated") is not True
+                or type(quality.get("passed")) is not bool):
             raise ValueError("complete H-only verification was not executed")
         # Runtime records the exact initial seed first, then one entry per
         # committed planner stage. The seed is not a post-gate stage.
@@ -327,12 +332,17 @@ def extract_samples(record, expected_repeats, qubits, h_min, expected_stages=Non
             raise ValueError("execution changed native planner stage count")
         raw, stored, payload = (store["raw_state_bytes"], store["serialized_state_bytes"],
                                 store["payload_bytes"])
+        if any(type(value) is not int for value in (raw, stored, payload)):
+            raise ValueError("non-integer FP32 final storage accounting")
         wall, h = rep["wall_ms"], quality["H"]
         if raw != 8 * (1 << qubits) or not (0 <= payload < stored):
             raise ValueError("invalid FP32 final storage accounting")
-        if not all(isinstance(x, (int, float)) and math.isfinite(x) for x in (wall, h)) or wall <= 0:
-            raise ValueError("nonfinite or nonpositive timing/quality value")
-        passed = bool(quality["passed"])
+        # Runner H = 1 - |overlap^2 - 1| is mathematically at most 1 and may
+        # be finite and negative for an unnormalised state; preserve that
+        # value (the threshold check below marks it accuracy_failed).
+        if not (is_number(wall) and is_number(h)) or wall <= 0 or h > 1.0:
+            raise ValueError("nonfinite, out-of-range or nonpositive timing/quality value")
+        passed = quality["passed"]
         if passed != (h >= h_min):
             raise ValueError("H-only result disagrees with declared quality threshold")
         result.append({"rep": index, "wall_ms": wall, "H": h, "quality_eligible": passed,
@@ -358,8 +368,13 @@ def validate_runner_samples(runner_record, job, config_id, plan, reference_sha25
         raise ValueError("runner input hash mismatch")
     if runner_record["source"]["reference_sha256"] != reference_sha256:
         raise ValueError("runner reference hash mismatch")
-    return extract_samples(runner_record, repeats, job["qubits"],
-                           1.0 - fidelity_budget, expected_stages=plan["stages"])
+    samples = extract_samples(runner_record, repeats, job["qubits"],
+                              1.0 - fidelity_budget, expected_stages=plan["stages"])
+    derived = "success" if all(sample["quality_eligible"] for sample in samples) else "accuracy_failed"
+    if runner_record["run"]["status"] != derived:
+        raise ValueError(f"runner status {runner_record['run']['status']!r} "
+                         f"contradicts recomputed status {derived!r}")
+    return samples
 
 
 def validate_record(record, job, *, plan, reference_sha256, repeats, fidelity_budget,
@@ -381,7 +396,7 @@ def validate_record(record, job, *, plan, reference_sha256, repeats, fidelity_bu
     try:
         if record.get("schema") != "compqsim.corpus-point/2":
             raise ValueError("unexpected corpus record schema")
-        if record.get("codec", CODEC) != CODEC:
+        if record.get("codec") != CODEC:
             raise ValueError("record codec is not the native corpus codec")
         if record.get("case") != job["case"]:
             raise ValueError(f"record case {record.get('case')!r} != job case {job['case']!r}")
@@ -398,10 +413,15 @@ def validate_record(record, job, *, plan, reference_sha256, repeats, fidelity_bu
             raise ValueError("record reference hash differs from the reference metadata")
         status = record["status"]
         if status in GOOD_STATUSES:
+            expected_rc = OUTCOME_RETURN_CODES[status]
+            rc = record.get("rc")
+            if type(rc) is not int or rc != expected_rc:
+                raise ValueError(f"record status {status!r} requires return code "
+                                 f"{expected_rc}, got {rc!r}")
             samples = validate_runner_samples(record.get("runner_record"), job, config_id,
                                               plan, reference_sha256, repeats,
                                               fidelity_budget, warmup, compression_config)
-            if record.get("samples") != samples:
+            if json.dumps(record.get("samples"), sort_keys=True) != json.dumps(samples, sort_keys=True):
                 raise ValueError("cached samples differ from the raw runner reps")
             derived = "success" if all(s["quality_eligible"] for s in samples) else "accuracy_failed"
             if status != derived:
@@ -519,6 +539,9 @@ def summarize(args, jobs):
                             reference_sha256=ref_meta["sha256"], repeats=repeats,
                             fidelity_budget=fidelity_budget, warmup=warmup,
                             compression_config=compression_config, path=path)
+        if codec != CODEC and any(key in rec for key in
+                                  ("runner_record", "qasm_sha256", "reference_sha256")):
+            raise ValueError(f"{path}: native record cannot be relabeled as archived codec")
         records.append(rec)
         row = {key: rec.get(key) for key in ("case", "family", "config_id", "codec",
                                             "status", "failure_reason", "qasm_sha256", "duration_s")}
@@ -671,7 +694,18 @@ def run_matrix(args, selection, all_jobs, selected):
                       "status": status, "failure_reason": reason, "rc": rc, "duration_s": duration,
                       "command": command, "plan": plan, "samples": samples,
                       "runner_record": runner_record, "finished_utc": utc()}
+            try:
+                validate_record(record, job, plan=plan, reference_sha256=ref_meta["sha256"],
+                                repeats=args.repeats, fidelity_budget=args.fidelity_budget,
+                                warmup=args.warmup, compression_config=compression_config,
+                                expected_config_id=config["id"], path=record_path)
+            except (KeyError, TypeError, ValueError) as exc:
+                record["status"] = "data_error"
+                record["failure_reason"] = str(exc)
+                record["samples"] = []
             atomic_json(record_path, record)
+            status = record["status"]
+            reason = record["failure_reason"]
             print(f"DONE {job_id} {status} {duration:.3f}s", flush=True)
             if status not in GOOD_STATUSES:
                 summarize(args, all_jobs)

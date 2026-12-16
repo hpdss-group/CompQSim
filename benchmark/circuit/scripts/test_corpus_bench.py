@@ -1,6 +1,8 @@
 """Minimal corpus-result safety and aggregation regressions."""
 import argparse
+import contextlib
 import copy
+import io
 import json
 import math
 import os
@@ -28,6 +30,11 @@ class CorpusProtocolTests(unittest.TestCase):
         failed = bench.extract_samples(self.record(h=.998, passed=False), 1, 20, .999)[0]
         self.assertFalse(failed['quality_eligible'])
         self.assertEqual(failed['H'], .998)
+        # Runner H = 1 - |overlap^2 - 1| may be finite negative; preserve it
+        # and classify it as an accuracy failure rather than rejecting data.
+        negative = bench.extract_samples(self.record(h=-.25, passed=False), 1, 20, .999)[0]
+        self.assertFalse(negative['quality_eligible'])
+        self.assertEqual(negative['H'], -.25)
         for record, repeats in [(self.record(), 2), (self.record(raw=16*2**20), 1),
                                 (self.record(stored=0), 1), (self.record(h=math.nan), 1),
                                 (self.record(h=.998, passed=True), 1)]:
@@ -195,9 +202,10 @@ class CorpusProtocolTests(unittest.TestCase):
             samples = bench.extract_samples(runner, 1, 20, .999, expected_stages=1)
         if status is None:
             status = 'success' if all(s['quality_eligible'] for s in samples) else 'accuracy_failed'
+        rc = bench.OUTCOME_RETURN_CODES.get(status, 1)
         return {'schema': 'compqsim.corpus-point/2', 'case': 'a', 'family': 'BV',
                 'config_id': profile, 'codec': 'native', 'qasm_sha256': self.QASM_SHA,
-                'reference_sha256': self.REF_SHA, 'status': status,
+                'reference_sha256': self.REF_SHA, 'status': status, 'rc': rc,
                 'failure_reason': '', 'samples': samples, 'runner_record': runner}
 
     def write_native_fixture(self, directory):
@@ -238,6 +246,15 @@ class CorpusProtocolTests(unittest.TestCase):
             'stage count': lambda r: r['runner_record']['timing']['reps'][0]['codec_work'].update(encode_rounds=3),
             'cached sample': lambda r: r['samples'][0].update(wall_ms=99.0),
             'status contradiction': lambda r: r.update(status='accuracy_failed'),
+            'runner status': lambda r: r['runner_record']['run'].update(status='runtime_error'),
+            'return code': lambda r: r.update(rc=42),
+            'missing return code': lambda r: r.pop('rc'),
+            'success with accuracy return code': lambda r: r.update(rc=3),
+            'out of range H': lambda r: r['runner_record']['timing']['reps'][0]['verification'].update(
+                H=2.0, passed=True),
+            'non-bool passed': lambda r: r['runner_record']['timing']['reps'][0]['verification'].update(
+                passed=1),
+            'archived codec': lambda r: r.update(codec='pfpl_raw'),
             'compression config': lambda r: r['runner_record']['config'].update(
                 compression_config=self.compression_config(norm_audit='1')),
         }
@@ -252,6 +269,56 @@ class CorpusProtocolTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'a\\.triangle-aos\\.json'):
                     bench.summarize(argparse.Namespace(results=directory), [self.native_job()])
                 self.assertEqual(path.read_text(), before)  # illegal history preserved as-is
+
+    def test_native_accuracy_failure_requires_exit_code_three_and_keeps_negative_h(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.write_native_fixture(directory)
+            runner = self.runner_measurement(h=-.25, passed=False)
+            samples = bench.extract_samples(runner, 1, 20, .999, expected_stages=1)
+            self.assertFalse(samples[0]['quality_eligible'])
+            point = self.native_point(runner=runner, status='accuracy_failed')
+            self.assertEqual(bench.validate_record(
+                point, self.native_job(), plan=self.PLAN, reference_sha256=self.REF_SHA,
+                repeats=1, fidelity_budget=.001, warmup=1,
+                compression_config=self.compression_config()), samples)
+            point['rc'] = 0
+            with self.assertRaisesRegex(ValueError, 'requires return code 3'):
+                bench.validate_record(
+                    point, self.native_job(), plan=self.PLAN, reference_sha256=self.REF_SHA,
+                    repeats=1, fidelity_budget=.001, warmup=1,
+                    compression_config=self.compression_config())
+
+    def test_fresh_final_validation_stops_and_logs_persisted_data_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = self.write_native_fixture(directory)
+            job = self.native_job()
+            args = argparse.Namespace(results=directory, selection=directory,
+                                      runner=directory, reference_exporter=directory,
+                                      warmup=1, repeats=1, fidelity_budget=.001,
+                                      mpirun='/mpirun', mpirun_arg=[], timeout=10)
+            manifest = {'identity': {'compression_config': probe}}
+            ref_meta = {'sha256': self.REF_SHA, 'plan': self.PLAN}
+            with patch.object(bench, 'freeze_manifest', return_value=manifest), \
+                    patch.object(bench, 'ensure_reference',
+                                 return_value=(root / 'ref.f64', ref_meta)), \
+                    patch.object(bench, 'run_process',
+                                 return_value=(0, False, .01, '', '')), \
+                    patch.object(bench, 'read_runner_record',
+                                 return_value=self.runner_measurement(h=.998, passed=False)):
+                # rc=0 contradicts the runner's accuracy_failed record and is
+                # only detected by the final persisted-record validation.
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), \
+                        self.assertRaisesRegex(RuntimeError, 'data_error'):
+                    bench.run_matrix(args, {}, [job], [job])
+            self.assertRegex(output.getvalue(),
+                             r'DONE a\.(?:triangle-aos|rss-aos) data_error')
+            records = list((root / 'records').glob('*.json'))
+            self.assertEqual(len(records), 1)
+            saved = json.loads(records[0].read_text())
+            self.assertEqual(saved['status'], 'data_error')
+            self.assertEqual(saved['samples'], [])
 
     def test_native_summarize_rejects_duplicate_point(self):
         with tempfile.TemporaryDirectory() as directory:

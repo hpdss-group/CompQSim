@@ -32,8 +32,6 @@
     // 纯检测:预算快照不在此处创建(未启用 alias 的有损组也须建账,
     // 统一在随后的 begin_group 内按 lossy 与否创建)。
     if (cross_card_alias_ || !orbit_alias_trial_.enabled()) return;
-    const auto additional = orbit_alias_trial_.additional_device_bytes(group,count);
-    if (additional) require_device_capacity(additional);
     orbit_alias_trial_.observe(group,ids,unsigned(count),workspace_view().aos,stream_);
     report_ledger();
   }
@@ -98,11 +96,8 @@
     if (!count) return;
     if (count==1) { apply_orbit_alias(first,*aliases); return; }
     const auto bytes = count*sizeof(BatchItem);
-    if (bytes>orbit_reload_items_.bytes) {
-      require_device_capacity(bytes);
-      orbit_reload_items_.reset();
-      orbit_reload_items_.allocate(bytes);
-    }
+    if (bytes>orbit_reload_items_.bytes)
+      throw std::logic_error("compqsim: batched orbit alias workspace was not reserved");
     std::vector<BatchItem> items;
     items.reserve(count);
     for (std::size_t i=0;i<count;++i) {

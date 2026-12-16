@@ -3,9 +3,10 @@
 // in runtime/window_driver.hpp and linked from compqsim_dist.
 //
 // Scenario: eight already-held 16-byte Raw blocks; all real host usage is
-// registered, leaving exactly 64 bytes of room. The retired vector would have
-// added 2 * (8 + 1) * sizeof(BlockId) = 144 bytes and rejected the single-group
-// window. The window must be admitted.
+// registered, leaving exactly the four new output payload slots (4 * 64 B)
+// of the single-group window. The old output blocks remain live until publish,
+// so the peak is new-payload-only (old capacity is already occupied); a retired
+// publish-order vector would have added extra bytes and rejected the window.
 #include <cstdio>
 #include <vector>
 
@@ -46,24 +47,27 @@ int main(int argc, char** argv) {
     auto& manager = memory::MemoryManager::instance();
     const std::uint64_t budget = options.host_memory_budget_mb << 20;
     const std::uint64_t occupied = manager.host_usage().occupied_bytes();
-    if (occupied + 64 >= budget) {
+    const BlockGroupIterator it(layout, {2});
+    const std::uint64_t new_payload_room =
+        it.blocks_per_group() * memory::MemoryManager::round_capacity(layout.block_bytes());
+    if (occupied + new_payload_room >= budget) {
       std::fprintf(stderr, "window-admission-probe: state occupies too much host memory\n");
       return 3;
     }
-    std::vector<std::byte> external(budget - occupied - 64);
+    std::vector<std::byte> external(budget - occupied - new_payload_room);
     manager.note_external_host_usage("probe:window-admission", external.size());
     check_host_budget(options, 0, 0);
 
     const StageDistribution source = StageDistribution::initial(layout, info.size);
-    BlockGroupIterator it(layout, {2});
     WindowScheduler scheduler(info.size);
     const AdmitResult admitted =
         admit_window(it, 0, scheduler, source, state, options, it.blocks_per_group(),
                      layout.block_bytes(), 0, info.rank, 0, 0, false);
     manager.note_external_host_usage("probe:window-admission", 0);
     std::fprintf(stderr,
-                 "window-admission held=%llu room=64 admitted=%llu\n",
+                 "window-admission held=%llu room=%llu admitted=%llu\n",
                  static_cast<unsigned long long>(state.held_count()),
+                 static_cast<unsigned long long>(new_payload_room),
                  static_cast<unsigned long long>(admitted.window.group_count()));
     if (admitted.window.group_count() == 0) {
       std::fprintf(stderr, "window-admission: rejected a window that fits\n");

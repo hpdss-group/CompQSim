@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "backend/pauli_orbit_plan.hpp"
 #include "core/layout.hpp"
 
 namespace compqsim::pauli_orbit {
@@ -13,17 +14,11 @@ class GroupSchedule {
  public:
   GroupSchedule(const BlockGroupIterator& groups, std::uint64_t amplitude_flip)
       : group_count_(groups.group_count()) {
-    const auto& layout = groups.layout();
-    if (amplitude_flip >= (std::uint64_t{1} << layout.num_qubits)) {
-      throw std::invalid_argument("compqsim: orbit flip is outside the stage layout");
-    }
-    const auto location = groups.locate(amplitude_flip >> layout.block_qubits);
-    group_xor_ = location.group;
-    slot_xor_ = location.slot;
-    local_xor_ = amplitude_flip & (layout.block_amplitudes() - 1);
-    for (auto remaining = group_xor_; remaining; remaining >>= 1) {
-      group_pivot_ = group_pivot_ ? group_pivot_ << 1 : 1;
-    }
+    const auto location = locate_orbit_xor(groups, amplitude_flip);
+    group_xor_ = location.group_xor;
+    slot_xor_ = location.slot_xor;
+    local_xor_ = location.local_xor;
+    group_pivot_ = location.group_pivot;
   }
 
   std::uint64_t group_xor() const noexcept { return group_xor_; }

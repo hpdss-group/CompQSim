@@ -3,7 +3,8 @@
   HipExecutionContext(const Options& options, const ExecutionPlan& plan,
                       const std::vector<compression::TemplateHintRecipe>& template_hints,
                       const compression::RuntimeSwitches& runtime_switches,
-                      std::size_t rank_count = 1)
+                      std::size_t rank_count = 1,
+                      const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();
     // 退役开关的唯一校验点是 simulate 启动时的 describe(单一 env 捕获);
@@ -43,8 +44,10 @@
       if (norm_audit_) audit_result_.allocate(sizeof(double));
       const bool lossy = compression::is_lossy_codec(options_.codec);
       const auto admission = device_admission();
-      if (lossy) batch_width_ = select_batch_width(plan, admission);
-      const auto profile = estimate_context_profile(options_, plan, batch_width_, norm_audit_);
+      if (lossy)
+        batch_width_ = select_batch_width(plan, admission, rank_count, orbit_masks);
+      const auto profile = estimate_context_profile(
+          options_, plan, batch_width_, norm_audit_, rank_count, orbit_masks);
       structure_capacity_ = profile.structure_capacity;
       stats_.native_batch_capacity_blocks = batch_width_;
       // Preserve native batch width; allocate a second bank only if it fits.
@@ -72,6 +75,8 @@
         structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
             structure_capacity_, stream_, template_hints, runtime_switches.dither_key_replay);
       staging_ = std::make_unique<PinnedStaging>(raw_block_bytes_, stream_);
+      orbit_alias_trial_.reserve(profile.alias_blocks, profile.alias_owner_snapshot);
+      if (profile.alias_reload_bytes) orbit_reload_items_.allocate(profile.alias_reload_bytes);
       if (profile.device_bytes(second_bank) != device_bytes() ||
           profile.host_bytes() != host_bytes())
         throw std::runtime_error("compqsim: context memory estimate does not match allocation");

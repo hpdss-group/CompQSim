@@ -166,6 +166,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
   compression::RuntimeSwitches runtime_switches;
   ExecutionPlan execution_plan;
+  std::vector<pauli_orbit::Mask> orbit_masks;
   compression::TemplateHintsParse parsed_hints;
   std::string startup_error;
   std::uint64_t startup_digest = 0;
@@ -180,6 +181,9 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         options, circuit.num_qubits, execution_plan.config.block_qubits,
         execution_plan.layout.num_blocks());
     if (!matrix.ok) throw UniformConfigError(matrix.error);
+    if (options.codec != compression::kCodecRaw &&
+        execution_plan.layout.num_qubits <= 32)
+      orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
     std::vector<std::size_t> stage_cuts;
     stage_cuts.reserve(execution_plan.stages.size());
     for (const auto& stage : execution_plan.stages)
@@ -213,7 +217,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
       const ContextMemoryEstimate estimate = estimate_context_memory(
           options, execution_plan, snapshot,
-          runtime_switches.norm_audit && options.codec == compression::kCodecNative);
+          runtime_switches.norm_audit && options.codec == compression::kCodecNative,
+          &orbit_masks);
       if (estimate.device_bytes > snapshot.device_room_bytes ||
           estimate.host_bytes > snapshot.host_room_bytes)
         throw UniformConfigError(
@@ -324,7 +329,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     std::string context_error;
     try {
       context = create_execution_context(effective, execution_plan, parsed_hints.recipes,
-                                     runtime_switches, static_cast<std::size_t>(R));
+                                     runtime_switches, static_cast<std::size_t>(R),
+                                     &orbit_masks);
     } catch (const std::exception& e) {
       context_error = e.what();
     }
@@ -357,11 +363,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     communication::MpiBlockExchange exchange(exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);
-    std::vector<pauli_orbit::Mask> orbit_masks;
-    if (effective.codec != compression::kCodecRaw &&
-        execution_plan.layout.num_qubits <= 32) {
-      orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
-    }
     std::complex<double> common_phase{1., 0.};
     StageDistribution final_distribution = execute_distributed(
         execution_plan, state, effective, *context, exchange, scheduler, runtime_switches,
@@ -409,6 +410,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         merged.gate_plan_hits.*(kGatePlanHitFields[i]) = hits[i];
     }
     if constexpr (kProfiling) {
+      merged.host_peak_transient_bytes =
+          memory::MemoryManager::instance().host_transient_peak();
       reduce_global_stats(merged);
     }
 

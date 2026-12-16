@@ -81,13 +81,15 @@ def inspect_rep(rep: dict, profile: str, budget: float, ops: int) -> dict:
     codec_work = rep.get("codec_work", {})
     storage = rep.get("storage", {})
     def num(value):
-        return (value if isinstance(value, (int, float))
-                and not isinstance(value, bool) and math.isfinite(value)
-                else float("nan"))
+        return value if finite_number(value) else float("nan")
+    def finite_number(value):
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value))
     gates = [num(t.get("gate_log_norm_ratio")) for t in trials]
     codecs = [num(t.get("codec_log_norm_ratio")) for t in trials]
     angles = [num(t.get("angle")) for t in trials]
     log_norms = [num(t.get("log_norm")) for t in trials]
+    errors = [num(t.get("relative_l2")) for t in trials]
     sum_gate = sum(gates)
     sum_codec = sum(codecs)
     norm = verification.get("norm")
@@ -98,6 +100,7 @@ def inspect_rep(rep: dict, profile: str, budget: float, ops: int) -> dict:
         identity_error = abs((sum_gate + sum_codec) - identity)
     verification_values = [verification.get(k) for k in ("H", "F", "norm", "phase")]
     stage_storage = rep.get("stage_storage", [])
+    lossy_trials = [t for t in trials if t.get("exact") is False]
     checks = {
         # A degenerate all-exact run also yields good H/F; require exactly
         # EXPECTED_STAGES accepted trials (contiguous from stage 0, agreeing
@@ -109,46 +112,96 @@ def inspect_rep(rep: dict, profile: str, budget: float, ops: int) -> dict:
                         == list(range(EXPECTED_STAGES))),
         # Every reported metric must be a finite number under both profiles
         # (RSS keeps its precision gate on H only, but NaN is never accepted).
-        "finite_verification": all(isinstance(v, (int, float))
-                                   and math.isfinite(v)
+        "finite_verification": all(finite_number(v)
                                    for v in verification_values),
+        "verification_ranges": (
+            finite_number(verification.get("H"))
+            and 0.0 <= verification["H"] <= 1.0
+            and finite_number(verification.get("F"))
+            and 0.0 <= verification["F"] <= 1.0
+            and finite_number(norm) and norm > 0.0),
+        # The bench must actually have executed and passed reference
+        # verification; a finite H alone does not prove verification ran.
+        "verification": (verification.get("mode") == "ref"
+                         and verification.get("ran") is True
+                         and verification.get("evaluated") is True
+                         and verification.get("passed") is True),
         # The final norm ratio must stay near 1 (the H gate bounds it only
         # loosely); a scaled-state bug must not pass on H/F alone.
-        "final_norm": (isinstance(norm, (int, float))
-                       and not isinstance(norm, bool)
-                       and math.isfinite(norm) and abs(norm - 1.0) <= 0.01),
+        "final_norm": (finite_number(norm) and abs(norm - 1.0) <= 0.01),
         "native_compress_calls": (type(codec_work.get("native_compress_calls")) is int
                                   and codec_work["native_compress_calls"] > 0),
         # At least half the stages must be genuinely lossy, and none may be
         # an exact fallback (envelope-not-constructible): one-of-twelve
         # lossy stages does not demonstrate the compression path.
         "lossy_trials": (bool(trials)
-                         and sum(1 for t in trials if t.get("exact") is False)
-                         >= (len(trials) + 1) // 2
+                         and len(lossy_trials) >= (len(trials) + 1) // 2
                          and not any(t.get("exact_fallback") for t in trials)),
-        "lossy_storage": (isinstance(storage.get("serialized_state_bytes"), (int, float))
-                          and isinstance(storage.get("raw_state_bytes"), (int, float))
+        # Each lossy stage must retain native encoded streams in its final
+        # committed result (encoder calls alone can be discarded).
+        "native_retained_streams": (bool(lossy_trials)
+                                    and all(type(t.get("native_planes")) is int
+                                            and t["native_planes"] > 0
+                                            for t in lossy_trials)),
+        "lossy_storage": (finite_number(storage.get("serialized_state_bytes"))
+                          and finite_number(storage.get("raw_state_bytes"))
                           and storage["serialized_state_bytes"] < storage["raw_state_bytes"]),
+        "reconstruction_error": (all(math.isfinite(v) and v >= 0.0 for v in errors)
+                                 and any(errors[i] > 0.0
+                                         for i, t in enumerate(trials)
+                                         if t.get("exact") is False)),
         "finite_metrics": all(math.isfinite(v) for v in
-                              (sum_gate, sum_codec, *angles, *log_norms)),
+                              (sum_gate, sum_codec, *angles, *log_norms, *errors)),
     }
     h = verification.get("H")
-    if not isinstance(h, (int, float)) or not math.isfinite(h):
+    if not finite_number(h) or not (0.0 <= h <= 1.0):
         checks["h_gate"] = False
     else:
         checks["h_gate"] = h >= 1.0 - budget
     # Norm reconstruction must respect each stage's own certificate interval.
     stage_certificates = True
+    expected_input_gain = 1.0
     for trial in trials:
-        if not math.isfinite(trial.get("log_norm", float("nan"))):
+        log_norm = trial.get("log_norm")
+        if not finite_number(log_norm):
             stage_certificates = False
             break
-        if trial.get("norm_gain_active"):
-            lower = trial.get("norm_gain_log_norm_lower", -math.inf)
-            upper = trial.get("norm_gain_log_norm_upper", math.inf)
-            if not (lower <= trial["log_norm"] <= upper):
+        input_gain = trial.get("input_reconstruction_gain")
+        gain_active = trial.get("norm_gain_active")
+        if type(gain_active) is not bool:
+            stage_certificates = False
+            break
+        reconstructed_gain = trial.get("reconstruction_gain")
+        if (not finite_number(input_gain) or input_gain != expected_input_gain
+                or not finite_number(reconstructed_gain) or reconstructed_gain <= 0.0):
+            stage_certificates = False
+            break
+        expected_input_gain = reconstructed_gain
+        if gain_active:
+            lower = trial.get("norm_gain_log_norm_lower")
+            upper = trial.get("norm_gain_log_norm_upper")
+            unscaled_log_norm = trial.get("unscaled_log_norm")
+            if not (finite_number(lower) and finite_number(upper)
+                    and finite_number(unscaled_log_norm)
+                    and lower <= log_norm <= upper):
                 stage_certificates = False
                 break
+            reconstructed_center = unscaled_log_norm + 2.0 * math.log(reconstructed_gain)
+            if not (finite_number(reconstructed_center)
+                    and lower <= reconstructed_center <= upper):
+                stage_certificates = False
+                break
+        elif reconstructed_gain != 1.0:
+            # An enabled gain is recorded in reconstruction_gain; masking the
+            # flag to false must not bypass the gain certificate.
+            stage_certificates = False
+            break
+        lower = trial.get("certificate_lower")
+        upper = trial.get("certificate_upper")
+        if not (finite_number(lower) and finite_number(upper)
+                and 0.0 <= lower <= upper):
+            stage_certificates = False
+            break
     checks["stage_norm_certificate"] = stage_certificates
     identity_tolerance = 1e-6
     checks["norm_identity"] = (identity_error is not None and
@@ -157,19 +210,18 @@ def inspect_rep(rep: dict, profile: str, budget: float, ops: int) -> dict:
     phase = verification.get("phase", 0.0)
     # The synth circuit has no analytic phase target: the overlap phase is a
     # recorded metric. Dedicated analytic phase circuits carry the phase gate.
-    checks["phase"] = isinstance(phase, (int, float)) and math.isfinite(phase)
+    checks["phase"] = finite_number(phase)
     sum_angle = sum(angles)
     f = verification.get("F")
     model_triangle = math.cos(sum_angle + math.acos(1.0 - tau)) ** 2
     angles_rss = [abs(a) for a in angles]
     model_rss = math.cos(math.hypot(*angles_rss)) ** 2 if angles_rss else 1.0
     if profile.startswith("triangle"):
-        checks["triangle_fidelity"] = isinstance(f, (int, float)) and \
-            math.isfinite(f) and f >= model_triangle
+        checks["triangle_fidelity"] = finite_number(f) and f >= model_triangle
     else:
         # RSS only hard-gates H; F must still be finite (checked above) and
         # the model deviation is reported.
-        checks["triangle_fidelity"] = isinstance(f, (int, float)) and math.isfinite(f)
+        checks["triangle_fidelity"] = finite_number(f)
     return {
         "H": h,
         "F": f,
@@ -246,10 +298,17 @@ def main() -> int:
         raise SystemExit("acceptance expects synth block_qubits=16")
     profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
     ranks = [int(v) for v in args.np.split(",") if v.strip()]
+    if not profiles:
+        raise SystemExit("acceptance requires at least one profile")
+    if not ranks:
+        raise SystemExit("acceptance requires at least one rank in --np")
+    if args.repeats <= 0:
+        raise SystemExit("acceptance requires positive --repeats")
 
     records = []
     metrics_rows = []
     overall_ok = True
+    expected_pairs = {(np, profile) for np in ranks for profile in profiles}
     for np in ranks:
         for profile in profiles:
             label = f"multicard-np{np}-{profile}"
@@ -340,6 +399,10 @@ def main() -> int:
                   f"H={aggregate['H']['min']} F={aggregate['F']['min']} "
                   f"CR={aggregate['compression_ratio']['mean']} "
                   f"identity_err={aggregate['norm_identity_error_max']}")
+
+    seen_pairs = {(record.get("np"), record.get("profile")) for record in records}
+    if seen_pairs != expected_pairs or len(records) != len(expected_pairs):
+        overall_ok = False
 
     summary = {
         "schema": "compqsim.multicard_acceptance/1",

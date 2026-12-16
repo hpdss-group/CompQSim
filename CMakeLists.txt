@@ -380,6 +380,10 @@ if(COMPQSIM_WITH_TESTS)
       COMMAND ${Python3_EXECUTABLE}
               ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/circuit/scripts/test_corpus_bench.py)
     set_tests_properties(corpus_bench_helpers PROPERTIES LABELS "fast;cpu;benchmark")
+    add_test(NAME multicard_acceptance_helpers
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/benchmark/circuit/scripts/test_multicard_acceptance.py)
+    set_tests_properties(multicard_acceptance_helpers PROPERTIES LABELS "fast;cpu;benchmark")
     if(COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
       add_executable(compqsim_circuit_bench_helpers_tests
         tests/benchmark/circuit_bench_helpers_tests.cpp)

@@ -68,10 +68,10 @@ class HipExecutionContext : public ExecutionContext {
 
 }  // namespace
 
-ContextMemoryEstimate estimate_context_memory(const Options& options,
-                                              const ExecutionPlan& plan,
-                                              const ContextMemorySnapshot& snapshot,
-                                              bool norm_audit) {
+ContextMemoryEstimate estimate_context_memory(
+    const Options& options, const ExecutionPlan& plan,
+    const ContextMemorySnapshot& snapshot, bool norm_audit,
+    const std::vector<pauli_orbit::Mask>* orbit_masks) {
   ContextMemoryEstimate result;
   const auto geometry = context_geometry(plan);
   const std::uint32_t b = geometry.block_qubits;
@@ -84,13 +84,15 @@ ContextMemoryEstimate estimate_context_memory(const Options& options,
   const std::uint64_t ws_amplitudes = geometry.ws_amplitudes;
   const auto multigroup = plan_has_multigroup(plan, b);
   const auto fits = [&](std::size_t width) {
-    const auto profile = estimate_context_profile(options, plan, width, norm_audit);
+    const auto profile = estimate_context_profile(
+        options, plan, width, norm_audit, snapshot.rank_count, orbit_masks);
     return profile.device_bytes(false) <= device_room &&
            profile.host_bytes() <= host_room;
   };
   const std::size_t width = select_batch_width_for(
       lossy, options.fidelity_error_budget, block_amplitudes, ws_amplitudes, fits);
-  const auto profile = estimate_context_profile(options, plan, width, norm_audit);
+  const auto profile = estimate_context_profile(
+      options, plan, width, norm_audit, snapshot.rank_count, orbit_masks);
   const bool second_bank = decide_second_bank(
       lossy, options.fidelity_error_budget, multigroup, snapshot.rank_count == 1,
       profile.workspace_bytes, profile.device_bytes(false),
@@ -103,9 +105,10 @@ ContextMemoryEstimate estimate_context_memory(const Options& options,
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
     const std::vector<compression::TemplateHintRecipe>& template_hints,
-    const compression::RuntimeSwitches& runtime_switches, std::size_t rank_count) {
-  return std::make_unique<HipExecutionContext>(options, plan, template_hints,
-                                               runtime_switches, rank_count);
+    const compression::RuntimeSwitches& runtime_switches, std::size_t rank_count,
+    const std::vector<pauli_orbit::Mask>* orbit_masks) {
+  return std::make_unique<HipExecutionContext>(
+      options, plan, template_hints, runtime_switches, rank_count, orbit_masks);
 }
 
 std::unique_ptr<QueryContext> create_query_context(const Options& options,

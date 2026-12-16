@@ -232,20 +232,17 @@ StagePreparation prepare_stage(
                                 : (proposal.exact ? StageMode::kNativeExact
                                                   : StageMode::kNativeLossy);
   auto& cross_card = prepared.cross_card;
-  if (prepared.mode == StageMode::kNativeLossy && orbit_mask.known && orbit_mask.flip) {
-    const bool last_stage = si + 1 == plan.stages.size();
-    pauli_orbit::GroupSchedule candidate(it, orbit_mask.flip);
-    const std::uint32_t block_bits = it.layout().block_qubits;
-    if ((R == 1 && block_bits == 16) ||
-        (R > 1 && last_stage && candidate.group_xor() == 0)) {
-      prepared.group_order.emplace(candidate);
-    } else if (block_bits <= 16 && candidate.group_xor() != 0 &&
-               options.fidelity_layout == FidelityLayout::kInterleaved &&
-               (R > 1 || block_bits < 16)) {
+  if (prepared.mode == StageMode::kNativeLossy) {
+    const auto schedule = pauli_orbit::stage_alias_schedule(
+        plan.layout, stage.inner, orbit_mask, si, plan.stages.size(), R,
+        options.fidelity_layout == FidelityLayout::kInterleaved);
+    if (schedule.group_order) {
+      prepared.group_order.emplace(it, orbit_mask.flip);
+    } else if (schedule.cross_card) {
       cross_card.active = true;
       cross_card.mask = orbit_mask;
-      cross_card.group_xor = candidate.group_xor();
-      cross_card.local_xor = candidate.local_xor();
+      cross_card.group_xor = schedule.group_xor;
+      cross_card.local_xor = schedule.local_xor;
       cross_card.block_xor = orbit_mask.flip >> b;
     }
   }

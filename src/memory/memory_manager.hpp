@@ -75,6 +75,13 @@ struct HostUsage {
   }
 };
 
+// Keep the physical reserve outside the user quota at both planning and admission.
+inline std::uint64_t physical_room(std::uint64_t free, std::uint64_t total) {
+  constexpr std::uint64_t floor = 64u << 20;
+  const auto reserve = total / 20 > floor ? total / 20 : floor;
+  return free > reserve ? free - reserve : 0;
+}
+
 // 设备层只读准入快照。room_bytes() 在占用超过预算时返回 0。
 struct DeviceUsage {
   std::uint64_t occupied_bytes = 0;

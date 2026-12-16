@@ -725,9 +725,7 @@ std::uint64_t MemoryManager::device_budget_bytes(int device_id,
   if (total == 0) {
     total = allocator->total_bytes();
   }
-  const std::uint64_t reserve = std::max<std::uint64_t>(64u << 20, total / 20);
-  const std::uint64_t free_now = cached_device_free(device_id);
-  const std::uint64_t available = free_now > reserve ? free_now - reserve : 0;
+  const auto available = physical_room(cached_device_free(device_id), total);
   return device_occupied_bytes(device_id) + available;
 }
 

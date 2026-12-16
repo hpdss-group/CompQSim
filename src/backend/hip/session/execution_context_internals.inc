@@ -29,8 +29,7 @@
     // The physical reserve belongs to free memory, outside the user budget.
     std::size_t free = 0, total = 0;
     hip_check(hipMemGetInfo(&free, &total), "hipMemGetInfo(context admission)");
-    const std::uint64_t reserve = std::max<std::uint64_t>(std::uint64_t{64} << 20, total / 20);
-    return {occupied, budget, free > reserve ? free - reserve : 0};
+    return {occupied, budget, memory::physical_room(free, total)};
   }
 
   void require_device_capacity(std::uint64_t required, const DeviceAdmission& capacity) const {

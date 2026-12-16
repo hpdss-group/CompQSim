@@ -21,6 +21,7 @@
 #include "planner/plan_validation.hpp"
 #include "planner/planner.hpp"
 #include "support/circuit_compare.hpp"
+#include "runtime/schedule_cost.hpp"
 
 using compqsim::Circuit;
 using compqsim::CircuitBuilder;
@@ -610,4 +611,175 @@ TEST_CASE("validate_plan_against_circuit checks per-branch effect semantics",
     CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
                     std::invalid_argument);
   }
+}
+
+TEST_CASE("First-run pipeline exposes the producer handoff and the last drain") {
+  using compqsim::schedule_cost::pipeline_cost;
+  CHECK(pipeline_cost(1, 2, 10, 8, true) == 20);
+  CHECK(pipeline_cost(4, 2, 10, 8, true) == 68);
+  CHECK(pipeline_cost(4, 2, 1, 8, true) == 39.5);
+  CHECK(pipeline_cost(4, 2, 1, 8, false) == 42.5);
+  using compqsim::schedule_cost::active_run;
+  CHECK(active_run(0b1101, 0b1100, 0) == 1);
+  CHECK(active_run(0b1101, 0b1001, 0) == 2);
+  CHECK(active_run(0b1101, 0b1001, 0b1001) == 4);
+  CHECK(active_run(0b1101, 0b1101, 0) == 8);
+}
+
+TEST_CASE("First-run scheduling prices movement and work on one scale") {
+  using namespace compqsim::schedule_cost;
+  CHECK(price({100, {0, 0}}) == 100.);
+  CHECK(price({100, {1, 2}}) == 124.);
+  CHECK(price({120, {0, 0}}) < price({100, {1, 2}}));
+}
+
+TEST_CASE("Capacity counts scratch separately and spills are paid on transfer", "[planner]") {
+  const compqsim::NativePlanLimits small{0, 32}, full{64ull << 30, 32};
+  CHECK(small.group_cap() == 22);
+  CHECK(full.group_cap() == 30);
+  compqsim::schedule_cost::Residency pool;
+  CHECK(pool.advance(8, 2, 10, 0) == 0);
+  CHECK(pool.advance(8, 2, 10, 0) == 0);
+  CHECK(pool.advance(8, 2, 8, 0) == 2);
+  CHECK(pool.advance(0, 0, 12, 0) == 2);
+  CHECK(pool.advance(0, 0, 12, 16) == 4);
+  CHECK(pool.on_host == 0);
+}
+
+TEST_CASE("First-run support projects affine constraints onto storage blocks") {
+  using namespace compqsim::schedule_cost;
+  Support state(32);
+  const auto feed = [&](const Circuit& c) {
+    for (const auto& g : c.ops) state.apply(g);
+    return state.shape(16);
+  };
+  const auto pair = feed(CircuitBuilder(32).h(0).cnot(0, 17).cnot(17, 31).build());
+  CHECK(pair.block_bits == 1);
+  CHECK(pair.within_bits == 0);
+  CHECK(pair.real);
+  CHECK(state.projected_bits(1ull | (1ull << 17)) == 1);
+  CHECK(state.projected_bits(1ull | (1ull << 17) | (1ull << 31)) == 0);
+  const double pi = std::acos(-1.);
+  const auto reset = feed(CircuitBuilder(32).cnot(17, 31).cnot(0, 17).u3(pi/2, 0., pi, 0).build());
+  CHECK(reset.block_bits + reset.within_bits == 0);
+  const auto rotation = feed(CircuitBuilder(32).ry(0.31, 1).swap(1, 21).build());
+  CHECK(rotation.block_bits == 1);
+  CHECK(rotation.within_bits == 0);
+  CHECK(rotation.log_variance > 0.);
+  CHECK(rotation.real);
+  const auto phased = feed(CircuitBuilder(32).rz(0.7, 21).build());
+  CHECK_FALSE(phased.real);
+  CHECK(phased.block_bits == 1);
+  Support broadcast(32);
+  for (const auto& op : CircuitBuilder(32).h(0).h(1).cnot(0, 1).build().ops)
+    broadcast.apply(op);
+  CHECK(broadcast.shape(2).constant);
+  CHECK_FALSE(broadcast.shape(3).constant);
+}
+
+TEST_CASE("First-run footprint separates slots and replaceable packets") {
+  using namespace compqsim::schedule_cost;
+  const PacketModel model{1e-4};
+  const auto one = model.estimate({0, 0, true}, 27, false, false, false);
+  CHECK(one.resident > 0.);
+  CHECK(one.temporary == 0.);
+  CHECK(model.estimate({1, 0, true}, 27, true, true, true).temporary > 0.);
+  const auto dense = model.estimate({16, 16, false}, 27, false, false, false);
+  const auto real = model.estimate({16, 16, true}, 27, false, false, false);
+  const auto paired = model.estimate({16, 16, false}, 27, true, true, false);
+  CHECK(real.resident < dense.resident);
+  CHECK(paired.resident * 2 == dense.resident);
+}
+
+TEST_CASE("A plan objective can move a cut within an unchanged width") {
+  Options opts;
+  opts.block_qubits = 16;
+  opts.group_qubits = 24;
+  CircuitBuilder cb(32);
+  for (unsigned q = 16; q < 32; ++q) cb.h(q).rz(.125, 0);
+  const auto input = cb.build();
+  const auto pick = [&](std::size_t target) {
+    return plan(input, opts, 1, [=](const ExecutionPlan& candidate) {
+      return candidate.stages.size() == 2 && candidate.stages.front().last_op == target ? 0. : 1.;
+    });
+  };
+  CHECK(pick(15).stages.front().last_op == 15);
+  CHECK(pick(16).stages.front().last_op == 16);
+}
+
+TEST_CASE("Large native plans balance the tail at fixed stage count", "[planner]") {
+  Options opt;
+  opt.block_qubits = 16;
+  opt.group_qubits = 30;
+  CircuitBuilder builder(34);
+  builder.rz(0.1, 33);
+  for (unsigned q = 16; q < 34; ++q) builder.h(q);
+  const auto circuit = builder.cnot(33, 0).build();
+  const auto score = [](const ExecutionPlan& p) { return double(p.stages.size()); };
+  const auto balanced = plan(circuit, opt, 1, score);
+  REQUIRE(balanced.stages.size() == 2);
+  CHECK(balanced.stages[0].inner.size() == 9);
+  CHECK(balanced.stages[1].inner.size() == 9);
+  CHECK(balanced.stages[0].first_op == 0);
+  CHECK(balanced.stages.back().last_op == circuit.ops.size());
+  CHECK(plan(CircuitBuilder(34).z(32).build(), opt, 1, score).stages.size() == 1);
+  CHECK(plan(CircuitBuilder(34).id(33).build(), opt, 1, score).stages.empty());
+  const auto greedy = plan(circuit, opt, 2);
+  REQUIRE(greedy.stages.size() == 2);
+  CHECK(greedy.stages.front().inner.size() == 14);
+  CHECK(greedy.stages.back().inner.size() == 4);
+}
+
+TEST_CASE("Native group planning depends on the workspace, not the full-state bit count", "[planner]") {
+  Options opt;
+  opt.block_qubits = 16;
+  opt.group_qubits = 30;
+  for (unsigned n : {35u, 36u, 40u, 48u, 60u, 63u}) {
+    CircuitBuilder builder(n);
+    for (unsigned q = n - 18; q < n; ++q) builder.h(q);
+    const auto p = plan(builder.build(), opt, 1, [](const ExecutionPlan&) { return 1.; });
+    REQUIRE(p.stages.size() == 2);
+    for (const auto& stage : p.stages) {
+      REQUIRE(stage.inner.size() == 9);
+      const compqsim::BlockGroupIterator it(p.layout, stage.inner);
+      const auto last = it.block_id(it.group_count() - 1, it.blocks_per_group() - 1);
+      CHECK(last == p.layout.num_blocks() - 1);
+    }
+    CHECK(p.stages.back().inner.back() == n - 1);
+  }
+}
+
+
+TEST_CASE("Adaptive widths leave enough groups for peers without changing explicit caps",
+          "[planner][distributed]") {
+  CircuitBuilder cb(32);
+  for (unsigned q = 16; q < 32; ++q) cb.h(q);
+  const auto c = cb.build();
+  Options opt;
+  const auto score = [](const ExecutionPlan& p) { return double(p.stages.size()); };
+  const auto p = plan(c, opt, 5, score, 30);
+  CHECK(p.config.group_qubits == 29);
+  for (const auto& stage : p.stages)
+    CHECK(compqsim::BlockGroupIterator(p.layout, stage.inner).group_count() >= 5);
+  CHECK(plan(c, opt, 5, score, 25).config.group_qubits == 25);
+  opt.group_qubits = 23;
+  CHECK(plan(c, opt, 5, score, 30).config.group_qubits == 23);
+}
+
+TEST_CASE("Traffic forecast follows the round-robin owner across cuts", "[planner][distributed]") {
+  using compqsim::schedule_cost::moved_fraction;
+  // Compare the bit formula to actual owner changes, including short groups.
+  for (unsigned ranks : {1u, 2u, 4u, 8u})
+    for (unsigned a = 0; a < 16; ++a)
+      for (unsigned b = 0; b < 16; ++b) {
+        const auto owner = [&](unsigned mask, unsigned id) {
+          unsigned group = 0;
+          for (unsigned bit = 1; mask; bit <<= 1, mask &= mask - 1)
+            if (id & (mask & -mask)) group |= bit;
+          return group % ranks;
+        };
+        unsigned moved = 0;
+        for (unsigned id = 0; id < 16; ++id) moved += owner(a, id) != owner(b, id);
+        CHECK(moved_fraction(a, b, ranks) == moved / 16.);
+      }
 }

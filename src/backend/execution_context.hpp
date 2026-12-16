@@ -37,6 +37,27 @@
 
 namespace compqsim {
 
+// Interleaved native planning with a common device budget across ranks. The context still admits the
+// selected plan against current physical memory and all caller quotas.
+struct NativePlanLimits {
+  std::uint64_t usable;  // after fixed scratch, before banks, aliases and packets
+  std::size_t metadata_per_block;
+
+  unsigned group_cap() const {
+    // Two workspaces plus one group of packets or an orbit snapshot.
+    // Below the normal floor, context admission can still reduce batch width
+    // or decline a second workspace.
+    constexpr auto block_bytes = (std::uint64_t{1} << 16) * sizeof(std::complex<float>);
+    const auto blocks = usable / (3 * block_bytes + metadata_per_block);
+    unsigned cap = 22;
+    while (cap < 30 && (std::uint64_t{1} << (cap + 1 - 16)) <= blocks) ++cap;
+    return cap;
+  }
+};
+NativePlanLimits native_plan_limits(const Options& options, bool norm_audit);
+std::uint64_t native_stage_traffic(const Stage& stage, const StateLayout& layout,
+                                   std::uint64_t prior_mixing);
+
 namespace pauli_orbit { struct Mask; }
 
 // 显式编码结果:persist 系列的唯一输入。载荷来源(设备侧)保证存活至

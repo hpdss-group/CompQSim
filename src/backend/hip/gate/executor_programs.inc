@@ -543,12 +543,16 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
   return;
 }
 
-template <bool Streaming, WorkspaceLayout Layout>
-void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
-                      hipStream_t stream, GatePlanHitCounters* plan_hits) {
+// Walk the very same selectors for planning, in quarter-workspace passes.
+// The planning instantiation submits nothing and cannot affect telemetry.
+template <bool Streaming, WorkspaceLayout Layout, bool Estimate = false>
+std::uint64_t apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gates,
+                              std::size_t count, hipStream_t stream, GatePlanHitCounters* plan_hits) {
+  std::uint64_t traffic = 0;
   constexpr unsigned low_mask = Layout == WorkspaceLayout::kAoS ? 7 : 15;
   const auto emit = [&](const auto& plan, std::size_t) {
-    launch_tile<Streaming, Layout>(amps, dim, plan, stream, plan_hits);
+    if constexpr (Estimate) traffic += 4;
+    else launch_tile<Streaming, Layout>(amps, dim, plan, stream, plan_hits);
   };
   std::size_t next_rotation = 0;
   for (std::size_t i = 0; i < count; ++i) {
@@ -564,8 +568,11 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         if (length) {
           const auto extra = select_mix(gates + i + length, count - i - length, &program, emit, low_mask, dim);
           if (!extra) {
-            hit_plan(kHitPhase, plan_hits);
-            launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
+            if constexpr (Estimate) traffic += 4;
+            else {
+              hit_plan(kHitPhase, plan_hits);
+              launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
+            }
           }
           i += length + extra - 1;
           continue;
@@ -575,8 +582,9 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
       if (pure >= min_permutation && pure <= PhaseProgram::lookahead &&
           (pure > 2 || next_rotation == count || !mix_rotation(gates[next_rotation].type)) &&
           (next_rotation == count || !phase_rotation(gates[next_rotation].type))) {
-        if (const auto n = launch_permutation<Streaming, Layout>(amps, dim, gates + i, pure, stream)) {
-          hit_plan(kHitPermutation, plan_hits);
+        if (const auto n = launch_permutation<Streaming, Layout, Estimate>(
+                amps, dim, gates + i, pure, stream, traffic)) {
+          if constexpr (!Estimate) hit_plan(kHitPermutation, plan_hits);
           i += n - 1;
           continue;
         }
@@ -588,6 +596,12 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         i += n - 1;
         continue;
       }
+    }
+    if constexpr (Estimate) {
+      const bool half = g.type == GateType::CX || g.type == GateType::SWAP ||
+          (phase_rotation(g.type) && g.type != GateType::RZ && g.type != GateType::I);
+      traffic += g.type == GateType::CZ ? 1 : (half ? 2 : 4);
+      continue;
     }
     hit_plan(kHitSingle, plan_hits);
     switch (g.type) {
@@ -663,5 +677,5 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         break;
     }
   }
+  return traffic;
 }
-

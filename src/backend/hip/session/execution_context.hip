@@ -27,6 +27,7 @@
 #include <hip/hip_runtime.h>
 
 #include "backend/execution_context.hpp"
+#include "backend/gate_group.hpp"
 #include "backend/hip/gate/executor.hpp"
 #include "backend/hip/complex_view.hpp"
 #include "backend/reload_block.hpp"
@@ -67,6 +68,61 @@ class HipExecutionContext : public ExecutionContext {
 };
 
 }  // namespace
+
+std::uint64_t native_stage_traffic(const Stage& stage, const StateLayout& layout,
+                                   std::uint64_t prior_mixing) {
+  BlockGroupIterator groups(layout, stage.inner);
+  std::complex<double> phase{1., 0.};
+  const PreparedGateGroup prepared(stage, layout.block_qubits, &phase);
+  std::uint64_t selectors = 0;
+  for (const auto& op : stage.ops)
+    for (auto bit : op.select_bits)
+      if (bit != kNoSelectBit && (prior_mixing & (std::uint64_t{1} << bit)))
+        selectors |= std::uint64_t{1} << groups.outer_bit_position(bit);
+
+  // Each group covers 1/group_count of the state. Average over the distinct
+  // selectors, using four complementary pairs if there are more than eight.
+  std::uint64_t traffic = 0;
+  const auto visit = [&](std::uint64_t group) {
+    prepared.submit(groups, group, [&](const PreparedGate* gates, std::size_t n, unsigned width) {
+      traffic += backend::hip::fused_gate_traffic(gates, n, width);
+    });
+  };
+  if (__builtin_popcountll(selectors) <= 3) {
+    for (auto set = selectors;; set = (set - 1) & selectors) {
+      visit(set);
+      if (!set) break;
+    }
+    return traffic * (8 >> __builtin_popcountll(selectors));
+  }
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto sample = (i * 0x9e3779b97f4a7c15ULL) & selectors;
+    visit(sample);
+    visit(selectors ^ sample);
+  }
+  return traffic;
+}
+
+NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
+  hip_check(hipSetDevice(options.device_id), "select device for group planning");
+  std::size_t free = 0, total = 0;
+  hip_check(hipMemGetInfo(&free, &total), "query workspace capacity");
+  auto room = memory::physical_room(free, total);
+  if (options.device_memory_budget_mb) {
+    const memory::DeviceUsage usage{
+        memory::MemoryManager::instance().device_occupied_bytes(options.device_id),
+        std::uint64_t(options.device_memory_budget_mb) << 20};
+    room = std::min(room, usage.room_bytes());
+  }
+  ExecutionPlan block;
+  block.layout = StateLayout(16, 16);
+  const std::vector<pauli_orbit::Mask> no_aliases;
+  const auto profile = context_planning::estimate_context_profile(
+      options, block, backend::hip::PlanarCodec::kNativeBatchBlocks, norm_audit, 1, &no_aliases);
+  const auto fixed = profile.device_bytes(false) - profile.workspace_bytes;
+  return {room > fixed ? room - fixed : 0,
+          backend::hip::orbit_alias::Trial::estimate_device_bytes(1, false)};
+}
 
 ContextMemoryEstimate estimate_context_memory(
     const Options& options, const ExecutionPlan& plan,

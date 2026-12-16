@@ -30,6 +30,11 @@ constexpr unsigned kBlockThreads = 256;
 #include "backend/hip/gate/executor_programs.inc"
 }  // namespace
 
+std::uint64_t fused_gate_traffic(const PreparedGate* gates, std::size_t count, unsigned width) {
+  return apply_gates_impl<false, WorkspaceLayout::kAoS, true>(
+      {}, std::size_t{1} << width, gates, count, nullptr, nullptr);
+}
+
 void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> factor,
                  hipStream_t stream, WorkspaceLayout layout) {
   if (layout != WorkspaceLayout::kAoS && layout != WorkspaceLayout::kSoA)

@@ -192,8 +192,9 @@ TEST_CASE("native capability matrix enforces the final geometry domain",
   CHECK_FALSE(valid(32, 10));
   CHECK_FALSE(valid(32, 28));
   CHECK_FALSE(valid(33, 20));
-  CHECK_FALSE(valid(33, 16, 2));
-  for (auto n : {33u, 34u, 35u, 40u, 60u}) CHECK(valid(n, 16));
+  CHECK_FALSE(valid(33, 16, 0));
+  for (auto n : {33u, 34u, 35u, 40u, 60u})
+    for (int ranks : {1, 2, 3, 8}) CHECK(valid(n, 16, ranks));
   options.fidelity_layout = FidelityLayout::kPlanar;
   CHECK_FALSE(valid(34, 16));
   options.fidelity_layout = FidelityLayout::kInterleaved;

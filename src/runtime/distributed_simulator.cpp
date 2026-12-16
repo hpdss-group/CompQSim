@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -45,6 +46,9 @@
 #include "memory/memory_manager.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_driver.hpp"
+#if COMPQSIM_HAS_HIP
+#include "runtime/schedule_cost.hpp"
+#endif
 
 namespace compqsim {
 namespace {
@@ -164,19 +168,56 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   // 任何可能因 rank 不同而失败的本地检查(配置/env/hints/计划/支持矩阵)
   // 都在这里转成结果,不提前抛出;随后用一次 AND 与一次摘要 MIN/MAX 汇总,
   // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
+  compression::CompressionEnvironmentDescription env;
   compression::RuntimeSwitches runtime_switches;
   ExecutionPlan execution_plan;
   std::vector<pauli_orbit::Mask> orbit_masks;
+  int selected_device = -1;
+#if COMPQSIM_HAS_HIP
+  std::optional<NativePlanLimits> limits;
+#endif
   compression::TemplateHintsParse parsed_hints;
   std::string startup_error;
   std::uint64_t startup_digest = 0;
   try {
     validate_circuit(circuit);
-    const compression::CompressionEnvironmentDescription env =
-        compression::describe_compression_environment();
+    env = compression::describe_compression_environment();
     if (!env.ok) throw UniformConfigError(env.error);
     runtime_switches = compression::runtime_switches(env);
-    execution_plan = plan(circuit, options, R);
+#if COMPQSIM_HAS_HIP
+    // Explicit hints bind to specific cuts. Bounded host windows have a
+    // separate admission contract. All ranks take the same collective below,
+    // even on a bad option, a failed local probe or mismatched eligibility.
+    if (circuit.num_qubits > 28 && (options.block_qubits == 0 || options.block_qubits == 16) &&
+        options.group_qubits <= 30 && options.codec == compression::kCodecNative &&
+        options.fidelity_layout == FidelityLayout::kInterleaved &&
+        options.template_hints_path.empty() && !options.window_host_budget_mb &&
+        !options.host_memory_budget_mb) {
+      Options local = options;
+      local.device_id = resolve_device_id(options.device_id, available_device_count(),
+                                           info.local_rank);
+      limits = native_plan_limits(local, runtime_switches.norm_audit);
+      selected_device = local.device_id;
+    }
+#endif
+  } catch (const std::exception& e) {
+    startup_error = e.what();
+  }
+#if COMPQSIM_HAS_HIP
+  if (R > 1) {
+    // Zero means use the standard plan. Keep a valid zero-room probe distinct.
+    const auto room = communication::allreduce_min_u64(limits ? limits->usable + 1 : 0);
+    if (room) limits->usable = room - 1;
+    else limits.reset();
+  }
+#endif
+  try {
+    if (!startup_error.empty()) throw UniformConfigError(startup_error);
+#if COMPQSIM_HAS_HIP
+    if (limits) execution_plan = schedule_cost::select(circuit, options, R, *limits);
+    else
+#endif
+      execution_plan = plan(circuit, options, R);
     const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
         options, execution_plan.layout, R);
     if (!matrix.ok) throw UniformConfigError(matrix.error);
@@ -262,10 +303,14 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     // 设备绑定:一次性解析(-1=auto);纯参数守卫失败 → UniformConfigError,
     // 依赖本地设备状态的失败(可能单 rank)→ std::runtime_error,落入下方
     // 执行失败 Abort(不新增归约)。
-    const int device_count = available_device_count();
     Options effective = options;
-    effective.device_id =
-        resolve_device_id(options.device_id, device_count, info.local_rank);
+    if (selected_device >= 0) {
+      effective.device_id = selected_device;
+      effective.group_qubits = execution_plan.config.group_qubits;
+    } else {
+      effective.device_id = resolve_device_id(options.device_id, available_device_count(),
+                                               info.local_rank);
+    }
 
     if constexpr (kContractChecks) {
       // 节点内物理唯一性(契约构建):交换所选设备稳定标识,重复 = AND

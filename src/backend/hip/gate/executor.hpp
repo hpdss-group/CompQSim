@@ -38,6 +38,8 @@ void apply_gates(ComplexView amps, std::size_t dim, const PreparedGate* gates,
                  std::size_t count, hipStream_t stream, WorkspaceLayout layout,
                  GatePlanHitCounters* plan_hits = nullptr);
 
+std::uint64_t fused_gate_traffic(const PreparedGate* gates, std::size_t count, unsigned width);
+
 void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> factor,
                  hipStream_t stream, WorkspaceLayout layout);
 

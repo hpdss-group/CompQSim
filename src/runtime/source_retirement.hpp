@@ -35,6 +35,7 @@ class SourceRetirement {
 
  private:
   struct BlockLifetime {
+    bool held = false;
     bool consumed = false;
     std::uint32_t alias_reads = 0;
   };
@@ -44,7 +45,6 @@ class SourceRetirement {
   const StageDistribution& source_;
   int me_;
   std::vector<BlockLifetime> lifetimes_;
-  std::vector<char> held_;
   std::unordered_map<BlockId, BlockId> alias_owner_;
 };
 

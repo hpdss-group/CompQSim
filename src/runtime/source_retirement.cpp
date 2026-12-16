@@ -15,8 +15,7 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
                                    int me,
                                    const std::vector<std::pair<BlockId, BlockId>>* alias_table)
     : state_(state), source_(source), me_(me),
-      lifetimes_(state.layout().num_blocks()),
-      held_(state.layout().num_blocks(), 0) {
+      lifetimes_(state.layout().num_blocks()) {
   const auto note_alias_read = [this](BlockId owner) {
     auto& reads = lifetimes_.at(owner).alias_reads;
     if (reads == std::numeric_limits<std::uint32_t>::max())
@@ -27,7 +26,7 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
     if (source_.holder(id) != me_)
       throw_protocol("source retirement: held block " + std::to_string(id) +
                " is not owned by this rank");
-    held_.at(id) = 1;
+    lifetimes_.at(id).held = true;
     // Without a global table (single rank), locally held alias blocks whose
     // owner is also held locally are locally served reads.
     if (!alias_table && block.meta.codec == compression::kCodecOrbitAlias) {
@@ -60,22 +59,20 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
 
 void SourceRetirement::retire_if_done(BlockId id) {
   const auto& life = lifetimes_.at(id);
-  if (!life.consumed || life.alias_reads != 0 || !state_.is_held(id)) return;
+  if (!life.consumed || life.alias_reads != 0) return;
   state_.retract(id);
 }
 
 void SourceRetirement::consume(BlockId id) {
   if (id >= lifetimes_.size()) throw_protocol("source retirement: block id out of range");
-  // Snapshot before any branch marks this id consumed: for a locally served
-  // alias that is not held here, lifetimes_[id].consumed records that its
-  // read was already served (see the alias branch below).
-  const bool served_before = lifetimes_.at(id).consumed;
+  // The source is immutable apart from retirement. Check its initial
+  // membership here; retract() checks the live entry when erasing it.
+  auto& life = lifetimes_[id];
   if (source_.holder(id) == me_) {
-    auto& life = lifetimes_.at(id);
     if (life.consumed)
       throw_protocol("source retirement: local source block " + std::to_string(id) +
                " consumed twice");
-    if (!state_.is_held(id))
+    if (!life.held)
       throw_protocol("source retirement: local source block " + std::to_string(id) + " is missing");
     life.consumed = true;
     retire_if_done(id);
@@ -92,22 +89,22 @@ void SourceRetirement::consume(BlockId id) {
     // another alias of the same owner is still outstanding. For an alias
     // held here, the own-consumption branch above already guards duplicates;
     // otherwise lifetimes_[id].consumed carries the served mark.
-    if (!held_.at(id) && served_before)
+    if (!life.held && life.consumed)
       throw_protocol("source retirement: alias block " + std::to_string(id) +
                " read served twice");
-    if (!held_.at(id)) lifetimes_.at(id).consumed = true;
-    auto& life = lifetimes_.at(owner);
-    if (life.alias_reads == 0)
+    life.consumed = true;
+    auto& reads = lifetimes_.at(owner).alias_reads;
+    if (reads == 0)
       throw_protocol("source retirement: alias read of block " + std::to_string(owner) +
                " served twice");
-    --life.alias_reads;
+    --reads;
     retire_if_done(owner);
   }
 }
 
 void SourceRetirement::finish_stage() {
   for (std::size_t id = 0; id < lifetimes_.size(); ++id) {
-    if (!held_[id]) continue;
+    if (!lifetimes_[id].held) continue;
     if (!lifetimes_[id].consumed)
       throw std::logic_error("source retirement: local block " + std::to_string(id) +
                              " was never consumed");

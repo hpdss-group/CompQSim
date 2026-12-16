@@ -427,6 +427,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     // 保持未采集标记(不以全零冒充、不退化为本 rank 值)。误差轮次由驱动
     // 按全体一致值逐 Stage 记录,与此开关无关。stats() 事后纯本地读取。
     RunStats merged = context->stats();
+    merged.group_qubit_limit = execution_plan.config.group_qubits;
     merged.performance_collected = kProfiling;
     if (compression::is_lossy_codec(effective.codec)) {
       constexpr std::size_t kDirect = sizeof(kLossySummedStats) / sizeof(kLossySummedStats[0]);

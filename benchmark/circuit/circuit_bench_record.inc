@@ -82,6 +82,7 @@ std::string codec_work_json(const compqsim::RunStats& st) {
     f.u64("native_batched_quality_blocks", st.native_batched_quality_blocks);
     f.u64("aliases_committed", st.aliases_committed);
     f.u64("aliases_cross_rank_committed", st.aliases_cross_rank_committed);
+    f.u64("group_qubit_limit", st.group_qubit_limit);
     f.u64("native_batch_capacity_blocks", st.native_batch_capacity_blocks);
     f.u64("native_max_submitted_batch_blocks", st.native_max_submitted_batch_blocks);
     f.u64("attempted_groups", st.attempted_groups);
@@ -221,6 +222,10 @@ std::string build_config_section(const RecordCtx& ctx) {
               : "aos");
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
+    f.boolean("group_limit_varied", ctx.reps && std::any_of(
+        ctx.reps->begin(), ctx.reps->end(), [&](const RepRecord& rep) {
+          return rep.codec_stats.group_qubit_limit != ctx.effective_g;
+        }));
     f.u64("requested_block_qubits", ctx.args.block_qubits);
     f.u64("requested_group_qubits", ctx.args.group_qubits);
     f.raw("compression_config", ctx.compression_config);

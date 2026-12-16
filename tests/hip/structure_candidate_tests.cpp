@@ -188,4 +188,21 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
   CHECK(encoded.meta.payload_len + compqsim::compression::kEnvelopePrefixSize +
             compqsim::compression::kInterleavedParamsBytes ==
         sizes[0]);
+
+  SECTION("High support predicates retain index bits above 31") {
+    auto wide = recipe;
+    wide.qubits = 34;
+    constexpr auto high = std::uint64_t{1} << 33;
+    for (auto& term : wide.terms) {
+      term.support_mask |= high;
+      term.support_value |= high;
+    }
+    NativeStructureCodec masked(4, stream, {wide}, false);
+    masked.configure(offer, 0);
+    CHECK_FALSE(masked.generate_candidate(views, ids));
+    const compqsim::BlockId match[] = {high >> 16};
+    const auto present = masked.generate_candidate(views, match);
+    REQUIRE(present);
+    CHECK(present->structure_bytes == candidate->structure_bytes);
+  }
 }

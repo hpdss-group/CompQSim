@@ -15,7 +15,7 @@ pattern::Recipe specialize(const compression::TemplateHintRecipe& recipe, BlockI
   const std::uint64_t high = std::uint64_t(id) << 16;
   pattern::Recipe local{};
   for (const auto& term : recipe.terms) {
-    if ((high & term.support_mask) != (term.support_value & 0xffff0000ull)) continue;
+    if (((high ^ term.support_value) & term.support_mask) >> 16) continue;
     auto& t = local.terms[local.count++];
     t.support_mask = static_cast<unsigned>(term.support_mask & 65535u);
     t.support_value = static_cast<unsigned>(term.support_value & 65535u);

@@ -12,6 +12,7 @@
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 
 namespace {
 
@@ -50,12 +51,9 @@ int main(int argc, char** argv) {
   std::vector<compqsim::communication::OutboundBlocks> outbound;
   compqsim::communication::OutboundBlocks out;
   out.dst = peer;
-  compqsim::compression::CompressedBlock block;
-  block.id = 100 + rank;
-  block.meta.amplitude_count = 2;
-  block.meta.payload_len = 16;
-  block = compqsim::memory::make_block(
-      block.id, block.meta, std::byte{static_cast<std::uint8_t>(0x40 + rank)}, 16);
+  auto block = compqsim::test::raw_block(
+      static_cast<std::uint64_t>(100 + rank),
+      std::byte{static_cast<std::uint8_t>(0x40 + rank)}, 16);
   out.blocks.push_back(&block);
   outbound.push_back(std::move(out));
   auto received = exchange.begin(std::move(outbound)).complete();

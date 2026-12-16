@@ -70,7 +70,7 @@
       total_bytes += batch_scratch.bytes;
       for (auto& slot : batch_slots) {
         slot = std::make_unique<NativeBatchSlot>(native_values,
-                                                packets_per_slot(batch_width));
+                                                blocks_per_slot(batch_width));
         total_bytes += slot->device_bytes();
         host_bytes += slot->requirements.host_workspace_bytes;
       }
@@ -231,7 +231,7 @@
       if (count >= checks.size() || bytes > slot.requirements.packet_stride)
         throw std::logic_error("compqsim: invalid prepared native validation extent");
       inputs.packets[count] =
-          {slot.packet(index), reinterpret_cast<const float*>(block.input.aos), bytes, bound};
+          {slot.packet(index), bytes, bound};
       checks[count++] = &block.packet_check;
     }
     if (submitted != streams)
@@ -483,8 +483,6 @@
   // credit-safe bound request. Types and operation order are preserved;
   // callers keep their own normalize_bound gates and downstream steps.
   struct NominationTerms {
-    long double mass = 0.L;
-    long double unified = 0.L;
     double target = 0.;
     long double density = 0.L;
     double credit_safe_request = 0.;

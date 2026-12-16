@@ -16,6 +16,7 @@
 #include "communication/mpi_session.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 
 namespace comm = compqsim::communication;
 using comm::BlockExchange;
@@ -28,12 +29,7 @@ namespace mem = compqsim::memory;
 
 namespace {
 
-cf::CompressedBlock make_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
-  cf::BlockMeta meta;
-  meta.amplitude_count = len / 8;
-  meta.payload_len = len;
-  return mem::make_block(id, meta, fill, len);
-}
+using compqsim::test::raw_block;
 
 // 发送意图的块存储:deque 保证跨 push 的指针稳定(发送意图持非拥有
 // 指针,须存活至 begin() 返回)。
@@ -58,7 +54,7 @@ TEST_CASE("all-to-all exchange preserves ids and payloads", "[mpi][exchange]") {
   for (int dst = 0; dst < R; ++dst) {
     OutboundBlocks out;
     out.dst = dst;
-    store.push_back(make_block(static_cast<std::uint64_t>(me) * R + dst,
+    store.push_back(raw_block(static_cast<std::uint64_t>(me) * R + dst,
                                std::byte{static_cast<std::uint8_t>(me)}, 64));
     out.blocks.push_back(&store.back());
     outbound.push_back(std::move(out));
@@ -91,7 +87,7 @@ TEST_CASE("duplicate outbound dst entries are all delivered in order", "[mpi][ex
     OutboundBlocks out;
     out.dst = dst;
     for (int i = 0; i < n; ++i) {
-      store.push_back(make_block(next_id, std::byte{static_cast<std::uint8_t>(next_id - 200)}, 32));
+      store.push_back(raw_block(next_id, std::byte{static_cast<std::uint8_t>(next_id - 200)}, 32));
       out.blocks.push_back(&store.back());
       ++next_id;
     }
@@ -119,7 +115,7 @@ TEST_CASE("aggregation splits by blocks-per-message and keeps order", "[mpi][exc
   OutboundBlocks out;
   out.dst = dst;
   for (std::uint64_t i = 0; i < 5; ++i) {
-    store.push_back(make_block(100 + i, std::byte{static_cast<std::uint8_t>(i)}, 32));
+    store.push_back(raw_block(100 + i, std::byte{static_cast<std::uint8_t>(i)}, 32));
     out.blocks.push_back(&store.back());
   }
   outbound.push_back(std::move(out));
@@ -141,7 +137,7 @@ TEST_CASE("empty and self-only submissions complete", "[mpi][exchange]") {
   }
   SECTION("self-only delivery in singleton runs the fast path") {
     if (ex.size() == 1) {
-      cf::CompressedBlock block = make_block(7, std::byte{0x5A}, 48);
+      cf::CompressedBlock block = raw_block(7, std::byte{0x5A}, 48);
       std::vector<OutboundBlocks> outbound;
       OutboundBlocks out;
       out.dst = 0;
@@ -157,7 +153,7 @@ TEST_CASE("empty and self-only submissions complete", "[mpi][exchange]") {
 
 TEST_CASE("operation lifecycle: single slot, repeat, move, abandon", "[mpi][exchange]") {
   MpiBlockExchange ex(permissive_config());
-  cf::CompressedBlock block = make_block(1, std::byte{1}, 16);
+  cf::CompressedBlock block = raw_block(1, std::byte{1}, 16);
   std::vector<OutboundBlocks> outbound;
   OutboundBlocks out;
   out.dst = ex.rank() % ex.size();
@@ -193,7 +189,7 @@ TEST_CASE("begin snapshots outbound blocks; caller storage is free after begin",
   MpiBlockExchange ex(permissive_config());
   const int dst = (ex.rank() + 1) % ex.size();  // R==1 时走自发 fast path
 
-  cf::CompressedBlock block = make_block(11, std::byte{0x11}, 64);
+  cf::CompressedBlock block = raw_block(11, std::byte{0x11}, 64);
   std::vector<OutboundBlocks> outbound;
   OutboundBlocks out;
   out.dst = dst;
@@ -225,7 +221,7 @@ TEST_CASE("poll lifecycle preserves send ownership and unpacks once",
     OutboundBlocks out;
     out.dst = dst;
     for (unsigned i = 0; i < 2; ++i) {
-      store.push_back(make_block(ex.rank() * 1000 + dst * 10 + i,
+      store.push_back(raw_block(ex.rank() * 1000 + dst * 10 + i,
           std::byte{static_cast<std::uint8_t>(ex.rank() + i)}, 64));
       out.blocks.push_back(&store.back());
     }
@@ -272,8 +268,8 @@ TEST_CASE("oversized declared packet fails readiness on all ranks", "[mpi][excha
 
   // 仅一个 rank(最高号)发超界包;其余发合规小包。所有 rank 的
   // complete 都必须在就绪确认点协同失败。
-  cf::CompressedBlock block = ex.rank() == R - 1 ? make_block(9, std::byte{9}, 256)
-                                                : make_block(9, std::byte{9}, 32);
+  cf::CompressedBlock block = ex.rank() == R - 1 ? raw_block(9, std::byte{9}, 256)
+                                                : raw_block(9, std::byte{9}, 32);
   std::vector<OutboundBlocks> outbound;
   OutboundBlocks out;
   out.dst = 0;
@@ -300,13 +296,13 @@ TEST_CASE("failed pack rank still receives negotiated packets and stays reusable
   BlockStore store;
   std::vector<OutboundBlocks> outbound;
   if (me == 0) {
-    store.push_back(make_block(9, std::byte{9}, std::uint32_t{3} << 20));
+    store.push_back(raw_block(9, std::byte{9}, std::uint32_t{3} << 20));
     OutboundBlocks out;
     out.dst = 1;
     out.blocks.push_back(&store.back());
     outbound.push_back(std::move(out));
   } else if (me == 1) {
-    store.push_back(make_block(11, std::byte{11}, std::uint32_t{1} << 20));
+    store.push_back(raw_block(11, std::byte{11}, std::uint32_t{1} << 20));
     OutboundBlocks out;
     out.dst = 0;
     out.blocks.push_back(&store.back());
@@ -319,7 +315,7 @@ TEST_CASE("failed pack rank still receives negotiated packets and stays reusable
   BlockStore next_store;
   std::vector<OutboundBlocks> next_outbound;
   if (me == 1) {
-    next_store.push_back(make_block(22, std::byte{22}, 32));
+    next_store.push_back(raw_block(22, std::byte{22}, 32));
     OutboundBlocks out;
     out.dst = 0;
     out.blocks.push_back(&next_store.back());

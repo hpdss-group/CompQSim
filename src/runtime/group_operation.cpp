@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -18,7 +17,6 @@ namespace compqsim {
 GroupOperation::GroupOperation(const PreparedGateGroup& gates,
                                const BlockGroupIterator& it, std::uint64_t group,
                                const Options& options, ExecutionContext& context,
-                               std::uint64_t capacity_bound,
                                std::vector<const compression::CompressedBlock*> inputs,
                                bool prefer_device_output,
                                float input_reconstruction_gain, unsigned workspace_bank, const CompressedState* source)
@@ -30,11 +28,7 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
       options_(&options),
       context_(&context),
       prefer_device_output_(prefer_device_output),
-      capacity_bound_(capacity_bound),
       block_bytes_(it.layout().block_bytes()) {
-  if (capacity_bound_ < block_bytes_) {
-    throw_invalid("GroupOperation: capacity bound cannot hold a Raw block");
-  }
   const std::uint64_t blocks_per_group = it.blocks_per_group();
   if (inputs.size() != blocks_per_group) {
     throw_invalid("GroupOperation: inputs size " + std::to_string(inputs.size()) +
@@ -114,11 +108,11 @@ bool GroupOperation::advance(GroupOperation* successor) {
       }
       const std::uint32_t b = it_->layout().block_qubits;
       EncodedResult encoded = context_->encode_block(cursor, b);
-      switch (payload_bound_violation(encoded.meta.payload_len, capacity_bound_, block_bytes_,
+      switch (payload_bound_violation(encoded.meta.payload_len, block_bytes_,
                                       encoded.meta.codec == compression::kCodecRaw)) {
         case PayloadBoundViolation::kCapacity:
           throw_invalid("encode: payload length " + std::to_string(encoded.meta.payload_len) +
-                        " exceeds capacity bound " + std::to_string(capacity_bound_));
+                        " exceeds block capacity " + std::to_string(block_bytes_));
         case PayloadBoundViolation::kRawLength:
           throw_invalid("encode: raw payload length must equal block bytes");
         case PayloadBoundViolation::kNone:
@@ -194,7 +188,6 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       prefer_device_output_(other.prefer_device_output_),
       ids_(std::move(other.ids_)),
       outputs_(std::move(other.outputs_)),
-      capacity_bound_(other.capacity_bound_),
       block_bytes_(other.block_bytes_),
       phase_(std::exchange(other.phase_, Phase::kMoved)) {}
 

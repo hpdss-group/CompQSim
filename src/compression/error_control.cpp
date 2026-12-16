@@ -10,7 +10,6 @@ namespace compqsim::compression {
 namespace {
 
 constexpr double kHalfPi = 1.57079632679489661923;
-constexpr double kMargin = 0.99;
 
 bool finite(std::complex<double> value) {
   return std::isfinite(value.real()) && std::isfinite(value.imag());

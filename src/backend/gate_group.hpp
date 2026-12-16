@@ -11,8 +11,6 @@
 
 namespace compqsim {
 
-struct Stage;
-
 // Prepare a stage once. Submission only resolves group selectors and emits
 // one ordered batch of gates and workspace scales per nonempty group.
 class PreparedGateGroup {

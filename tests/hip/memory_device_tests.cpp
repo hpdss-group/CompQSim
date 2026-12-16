@@ -14,6 +14,7 @@
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
 #include "hip/support/group_harness.hpp"
+#include "support/block_fixture.hpp"
 #include "hip/support/runtime_options.hpp"
 #include "support/index_helpers.hpp"
 #include "memory/memory_manager.hpp"
@@ -228,10 +229,7 @@ TEST_CASE("residency and demotion: publish, materialize, accounting", "[memory][
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
   const std::uint64_t set = mgr.create_auto_set();
 
-  compqsim::compression::BlockMeta meta;
-  meta.codec = compqsim::compression::kCodecRaw;
-  meta.amplitude_count = 32;
-  meta.payload_len = 256;
+  const auto meta = compqsim::test::raw_meta(32, 256);
 
   // 设备驻留发布 → 宿主取回语义(降级 D2H)。
   compqsim::compression::CompressedBlock block;
@@ -340,9 +338,7 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   const compqsim::Stage& stage = p.stages.front();
   const compqsim::PreparedGateGroup prep(stage, p.layout.block_qubits);
   compqsim::BlockGroupIterator it(p.layout, stage.inner);
-  const auto capacity_bound =
-      compqsim::compression::max_encoded_bytes(options.codec, p.layout.block_qubits);
-  compqsim::GroupOperation op(prep, it, 0, options, *context, capacity_bound,
+  compqsim::GroupOperation op(prep, it, 0, options, *context,
                               compqsim::test::group_inputs(state, it, 0), false);
   REQUIRE_THROWS_AS(op.take_outputs(), std::invalid_argument);
   // 正常推进到完成后取走(析构路径随之合法)。

@@ -30,7 +30,6 @@ static_assert(kBlockBytes == 262144 && kChunksPerBlock == 16 && kNativeHeaderByt
 
 struct DecodeItem {
   const byte* payload;
-  float* output;
   Block block;
   float bound;
 };
@@ -327,7 +326,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const RealDecodeItem* real_
   const auto parent=blockIdx.x/kChunksPerBlock;
   const auto real=real_items[parent];
   const auto kind=real.length==kBlockBytes ? raw_block : native_block;
-  DecodeItem item{real.packet,nullptr,{real.length,kind},real.bound};
+  DecodeItem item{real.packet,{real.length,kind},real.bound};
   float2* aos=real.output;
   const auto* packet = item.payload;
   const auto block = item.block;

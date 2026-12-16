@@ -170,7 +170,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   std::string startup_error;
   std::uint64_t startup_digest = 0;
   try {
-    options.validate();
     validate_circuit(circuit);
     const compression::CompressionEnvironmentDescription env =
         compression::describe_compression_environment();
@@ -187,8 +186,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       stage_cuts.push_back(stage.last_op);
     parsed_hints = compression::parse_template_hints(
         options.template_hints_path, circuit.num_qubits, stage_cuts);
-    const auto& hints = parsed_hints;
-    if (!hints.ok) throw UniformConfigError(hints.error);
+    if (!parsed_hints.ok) throw UniformConfigError(parsed_hints.error);
 #if COMPQSIM_HAS_HIP
     // Explicit memory budgets are validated from the same context estimate the
     // allocator uses, so a budget rejection is a clean collective config error.
@@ -225,7 +223,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     startup_digest = compression::combine_startup_digest(
         compression::combine_startup_digest(
             plan_fingerprint(circuit, execution_plan, options),
-            compression::combine_startup_digest(env.digest, hints.content_hash)),
+            compression::combine_startup_digest(env.digest, parsed_hints.content_hash)),
         admission_participates(options.window_host_budget_mb,
                                options.host_memory_budget_mb, kContractChecks)
             ? 1
@@ -395,13 +393,9 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       merged.native_batch_capacity_blocks = std::uint64_t(times[kTimes]);
       merged.native_max_submitted_batch_blocks = std::uint64_t(times[kTimes + 1]);
     } else {
-      // Raw executes every planned group exactly once. Gate-plan dispatch
-      // counters are collected in every build and summed here like the
-      // lossy codec counters; this point is past execute_distributed, so
-      // every rank reaches the same collective.
-      merged.attempted_groups = 0;
-      for (const auto& stage : execution_plan.stages)
-        merged.attempted_groups += BlockGroupIterator(execution_plan.layout, stage.inner).group_count();
+      // Raw: attempted_groups 已由流水线逐组计数(与 lossy 同源,不重算);
+      // gate-plan hits 与 lossy 同样归约;此处已过 execute_distributed,
+      // 全体 rank 到达同一集体。
       constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
       std::uint64_t hits[kHits];
       for (std::size_t i = 0; i < kHits; ++i)

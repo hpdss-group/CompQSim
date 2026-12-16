@@ -27,7 +27,6 @@
 #include "backend/backend_info.hpp"
 #include "compqsim/circuit.hpp"
 #include "core/cli_values.hpp"
-#include "compqsim/circuit_validation.hpp"
 #include "compqsim/execution_session.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/qasm.hpp"
@@ -51,6 +50,7 @@ void print_help() {
       "  compqsim_cli --qasm <file> --simulate [--fidelity-profile <p>]\n"
       "                 [--codec native] [--fidelity-budget <e>] [--block-qubits <b>]\n"
       "                 [--group-qubits <g>] [--window-host-budget-mb <m>]\n"
+      "                 [--template-hints <path>]\n"
       "  compqsim_cli --help | --version | --check-config\n"
       "\n"
       "Profiles: triangle-aos, triangle-soa, rss-aos, rss-soa.\n"
@@ -141,6 +141,7 @@ std::size_t parse_size(const std::string& flag, const std::string& value) {
 compqsim::Options parse_simulate_options(int argc, char** argv) {
   compqsim::Options options;
   bool profile_set = false, budget_set = false, codec_set = false;
+  bool block_set = false, group_set = false, window_set = false, hints_set = false;
   for (int i = 0; i < argc; ++i) {
     const std::string flag = argv[i];
     if (compqsim::cli_parse::is_retired_compression_option(flag) || flag == "--eb")
@@ -163,15 +164,26 @@ compqsim::Options parse_simulate_options(int argc, char** argv) {
       if (budget_set) throw std::invalid_argument("repeated --fidelity-budget");
       budget_set = true;
       options.fidelity_error_budget = parse_number(flag, value);
-    } else if (flag == "--block-qubits") options.block_qubits = parse_size(flag, value);
-    else if (flag == "--group-qubits") options.group_qubits = parse_size(flag, value);
-    else if (flag == "--window-host-budget-mb") options.window_host_budget_mb = parse_size(flag, value);
-    else if (flag == "--template-hints") options.template_hints_path = value;
+    } else if (flag == "--block-qubits") {
+      if (block_set) throw std::invalid_argument("repeated --block-qubits");
+      block_set = true;
+      options.block_qubits = parse_size(flag, value);
+    } else if (flag == "--group-qubits") {
+      if (group_set) throw std::invalid_argument("repeated --group-qubits");
+      group_set = true;
+      options.group_qubits = parse_size(flag, value);
+    } else if (flag == "--window-host-budget-mb") {
+      if (window_set) throw std::invalid_argument("repeated --window-host-budget-mb");
+      window_set = true;
+      options.window_host_budget_mb = parse_size(flag, value);
+    } else if (flag == "--template-hints") {
+      if (hints_set) throw std::invalid_argument("repeated --template-hints");
+      hints_set = true;
+      options.template_hints_path = value;
+    }
     else throw std::invalid_argument("unknown simulate option '" + flag + "'");
   }
   options.validate();
-  if (options.fidelity_error_budget > 0.0 && !(options.fidelity_target() < 1.0))
-    throw std::invalid_argument("positive --fidelity-budget must give representable H below 1");
   return options;
 }
 

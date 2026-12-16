@@ -80,6 +80,7 @@ class WorkspaceBanks {
     return (banks_[0] ? bytes_ : 0) + (banks_[1] ? bytes_ : 0);
   }
 
+ private:
   void release() noexcept {
     if (gate_stream_) static_cast<void>(hipStreamSynchronize(gate_stream_));
     if (banks_[0]) static_cast<void>(hipFree(banks_[0]));
@@ -98,7 +99,6 @@ class WorkspaceBanks {
     bank_ = 0;
   }
 
- private:
   hipStream_t producer_ = nullptr;
   std::uint64_t bytes_ = 0;
   void* banks_[2] = {nullptr, nullptr};

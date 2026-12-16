@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -15,7 +14,6 @@
 #include "memory/memory_manager.hpp"
 #include "core/errors.hpp"
 #include "runtime/orbit_alias_exchange.hpp"
-#include "state/orbit_alias_owner.hpp"
 #include "state/orbit_alias_table.hpp"
 
 namespace compqsim {
@@ -62,7 +60,7 @@ std::vector<compression::CompressedBlock> fetch_owner_blocks(
 
 // Measure the reconstructed alias block D against the current alias working
 // set A, using the same moment convention as the native encoder.
-compression::BlockQuality alias_block_quality(const StateAmplitude* input,
+static compression::BlockQuality alias_block_quality(const StateAmplitude* input,
                                               const StateAmplitude* output,
                                               std::size_t count) {
   compression::BlockQuality quality;
@@ -116,7 +114,7 @@ std::vector<compression::AliasProposal> measure_cross_card_candidates(
     const CompressedState& destination,
     const std::vector<compression::CompressedBlock>& window_owners,
     const CrossCardAliasPlan& cross_card, const BlockGroupIterator& it,
-    const CompressedState& state, ExecutionContext& context, int me,
+    ExecutionContext& context, int me,
     std::uint64_t bpg, std::uint64_t group, std::uint64_t window_first_group) {
   std::vector<compression::AliasProposal> proposals;
   if (!owner_from_earlier_window(&cross_card, group, window_first_group)) return proposals;
@@ -189,7 +187,7 @@ std::vector<compression::AliasProposal> measure_cross_card_candidates(
         const std::uint64_t source = j ^ cross_card.local_xor;
         reconstructed[j] = orbit_alias_table::rotate_alias_value(
             owner_amps[source],
-            (candidate.owner_id << state.layout().block_qubits) | source,
+            (candidate.owner_id << it.layout().block_qubits) | source,
             cross_card.mask.parity, cross_card.mask.phase);
       }
       auto quality = alias_block_quality(input.data(), reconstructed.data(), amps);

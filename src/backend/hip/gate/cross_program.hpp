@@ -163,6 +163,7 @@ struct CountedMix : MixProgram {
 };
 
 inline bool make_phase_count(const PhaseProgram& suffix, std::uint64_t axis, CountedMix::PhaseCount& p) {
+  p = CountedMix::PhaseCount{};  // 全新累加器(不依赖调用方清零)
   for (unsigned i = 0; i < suffix.size; ++i) {
     const auto& term = suffix.terms[i];
     if (!(term.mask & axis) || !(((suffix.skip_hi | suffix.skip_lo) >> i) & 1u)) return false;
@@ -203,6 +204,7 @@ inline std::size_t counted_axis(const PreparedGate* gates, std::size_t count,
 }
 
 inline std::size_t prepare_counted(const PreparedGate* gates, std::size_t count, CountedMix& p) {
+  p = CountedMix{};  // 全新程序(不依赖调用方清零)
   std::size_t used = 0;
   while (p.width < CountedMix::axes && used < count) {
     const auto& g = gates[used];

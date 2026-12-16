@@ -30,6 +30,7 @@ from common import (  # noqa: E402  (同目录脚本式 import)
     DEFAULT_SEED,
     assert_subset,
     collect_sha256,
+    deterministic_params,
     pkg_version,
     write_sha256_manifest,
 )
@@ -55,7 +56,7 @@ def build_family_circuit(family: str, size: int):
         qc = get_benchmark(benchmark=family, level=BenchmarkLevel.ALG,
                            circuit_size=size, random_parameters=False)
     if qc.num_parameters > 0:
-        qc = qc.assign_parameters([0.1 + 0.037 * i for i in range(qc.num_parameters)])
+        qc = qc.assign_parameters(deterministic_params(qc.num_parameters))
     return qc
 
 

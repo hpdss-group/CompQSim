@@ -244,6 +244,20 @@ std::string build_config_section(const RecordCtx& ctx) {
   });
 }
 
+inline std::vector<double> sorted_wall_times(const std::vector<RepRecord>& reps) {
+  std::vector<double> walls;
+  walls.reserve(reps.size());
+  for (const RepRecord& r : reps) walls.push_back(r.wall_ms);
+  std::sort(walls.begin(), walls.end());
+  return walls;
+}
+
+inline double median_of_sorted(const std::vector<double>& walls) {
+  if (walls.empty()) return 0.0;
+  const std::size_t N = walls.size();
+  return N % 2 == 1 ? walls[N / 2] : 0.5 * (walls[N / 2 - 1] + walls[N / 2]);
+}
+
 std::string build_timing_section(const RecordCtx& ctx) {
   return json_section([&](JsonFields& f) {
     f.num("session_init_ms", ctx.session_init_ms);
@@ -280,15 +294,9 @@ std::string build_timing_section(const RecordCtx& ctx) {
       }
       reps_json += "]";
       f.raw("reps", reps_json);
-      std::vector<double> walls;
-      walls.reserve(ctx.reps->size());
-      for (const RepRecord& r : *ctx.reps) {
-        walls.push_back(r.wall_ms);
-      }
-      std::sort(walls.begin(), walls.end());
+      const std::vector<double> walls = sorted_wall_times(*ctx.reps);
       const std::size_t N = walls.size();
-      const double median =
-          N % 2 == 1 ? walls[N / 2] : 0.5 * (walls[N / 2 - 1] + walls[N / 2]);
+      const double median = median_of_sorted(walls);
       // 近端秩四分位(整数索引,不插值;小样本口径稳定)。
       const double q1 = walls[(N - 1) / 4];
       const double q3 = walls[3 * (N - 1) / 4];

@@ -390,17 +390,7 @@ int main(int argc, char** argv) {
       if (!args.out.empty()) {
         append_record(args, json);
       }
-      const double median = [&] {
-        std::vector<double> walls;
-        for (const RepRecord& r : reps) {
-          walls.push_back(r.wall_ms);
-        }
-        std::sort(walls.begin(), walls.end());
-        return walls.empty() ? 0.0 : (walls.size() % 2 == 1
-                                          ? walls[walls.size() / 2]
-                                          : 0.5 * (walls[walls.size() / 2 - 1] +
-                                                   walls[walls.size() / 2]));
-      }();
+      const double median = median_of_sorted(sorted_wall_times(reps));
       std::fprintf(stderr,
                    "[circuit_bench] DONE status=%s median=%.1fms reps=%zu verify=%s "
                    "norm=%s fidelity=%s\n",

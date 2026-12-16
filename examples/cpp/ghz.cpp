@@ -1,8 +1,10 @@
 // 示例:程序化构造 4-qubit GHZ 电路,经分布式执行引擎模拟
 // 并查询 Pauli-Z 期望与振幅。simulate() 为 SPMD 集体调用 —— main 先初始
 // 化执行会话;不经 mpirun 直接运行 = singleton(np=1)。
+#include <cmath>
 #include <cstdio>
 
+#include "compqsim/circuit.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/execution_session.hpp"
 #include "compqsim/options.hpp"
@@ -25,6 +27,7 @@ int main(int argc, char** argv) {
   options.codec = "raw";  // 基础 HIP+MPI 示例不要求可选压缩库。
   options.validate();
   // 结果生命周期不得跨 finalize_execution_session(公共契约)。
+  bool ok = true;
   {
     auto result = compqsim::simulate(circuit, options);
 
@@ -34,8 +37,16 @@ int main(int argc, char** argv) {
     // GHZ 的 ZZ 串期望 = 1(两支路同号)。
     std::printf("<Z0Z1> = %.6f  <Z0Z3> = %.6f\n",
                 result.z_expectation({0, 1}), result.z_expectation({0, 3}));
+    const double want = 0.7071067811865476;
+    if (std::abs(result.amplitude(0).real() - want) > 1e-6 ||
+        std::abs(result.amplitude(15).real() - want) > 1e-6 ||
+        std::abs(result.z_expectation({0, 1}) - 1.0) > 1e-6 ||
+        std::abs(result.z_expectation({0, 3}) - 1.0) > 1e-6) {
+      std::fprintf(stderr, "ghz: amplitudes/expectations deviate from analytic values\n");
+      ok = false;
+    }
   }  // result 析构(先于 finalize)
   }
   compqsim::finalize_execution_session();
-  return 0;
+  return ok ? 0 : 1;
 }

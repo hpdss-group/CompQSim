@@ -14,6 +14,7 @@
 #include "memory/memory_manager.hpp"
 #include "runtime/runtime.hpp"
 #include "runtime/window_driver.hpp"
+#include "support/block_fixture.hpp"
 
 using namespace compqsim;
 
@@ -33,10 +34,7 @@ int main(int argc, char** argv) {
     const std::uint64_t run_id = communication::allocate_run_id();
     CompressedState state(layout, info.rank, info.size, run_id);
     for (BlockId id = 0; id < layout.num_blocks(); ++id) {
-      compression::BlockMeta meta;
-      meta.codec = compression::kCodecRaw;
-      meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
-      meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
+      const auto meta = test::raw_meta(layout);
       auto block = memory::make_block(id, meta, std::byte{0}, layout.block_bytes());
       if (id == 0) {
         reinterpret_cast<StateAmplitude*>(
@@ -84,10 +82,7 @@ int main(int argc, char** argv) {
     const std::uint64_t run_id = communication::allocate_run_id();
     CompressedState state(layout, info.rank, info.size, run_id);
     for (BlockId id = 0; id < layout.num_blocks(); ++id) {
-      compression::BlockMeta meta;
-      meta.codec = compression::kCodecRaw;
-      meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
-      meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
+      const auto meta = test::raw_meta(layout);
       state.publish(memory::make_block(id, meta, std::byte{0}, layout.block_bytes()));
     }
     const StageDistribution source2 = StageDistribution::initial(layout, 2);

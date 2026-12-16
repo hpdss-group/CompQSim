@@ -15,6 +15,7 @@
 #include "memory/memory_manager.hpp"
 #include "runtime/result_factory.hpp"
 #include "runtime/runtime.hpp"
+#include "support/block_fixture.hpp"
 
 using namespace compqsim;
 
@@ -37,10 +38,7 @@ int main(int argc, char** argv) {
   const std::uint64_t run_id = compqsim::communication::allocate_run_id();
   compqsim::CompressedState state(layout, info.rank, info.size, run_id);
 
-  compression::BlockMeta meta;
-  meta.codec = compression::kCodecRaw;
-  meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
-  meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
+  const auto meta = test::raw_meta(layout);
   auto block = compqsim::memory::make_block(0, meta, std::byte{0}, layout.block_bytes());
   auto* values = reinterpret_cast<compqsim::StateAmplitude*>(
       compqsim::memory::MemoryManager::instance().host_write(block.payload,

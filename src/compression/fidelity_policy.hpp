@@ -8,6 +8,9 @@
 
 namespace compqsim::compression {
 
+// 阶段损失安全边际(错误控制器与阶段评估共用,不得各自硬编码)。
+inline constexpr double kMargin = 0.99;
+
 // The RSS recurrence uses the cross-stage error-direction model.
 inline double accumulated_angle(FidelityStrategy strategy, double used, double increment) {
   return strategy == FidelityStrategy::kRss ? std::hypot(used, increment) : used + increment;

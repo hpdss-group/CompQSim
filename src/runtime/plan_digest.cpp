@@ -25,9 +25,7 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   h.u64(circuit.ops.size());
   for (const GateOp& op : circuit.ops) digest_op(h, op);
 
-  // ---- layout ----
-  h.u64(plan.layout.num_qubits);
-  h.u64(plan.layout.block_qubits);
+  // layout 由 circuit.num_qubits 与 config.block_qubits 决定,不重复哈希。
 
   // ---- 全部 Stage 边界/inner/模板 ----
   h.u64(plan.config.block_qubits);

@@ -18,21 +18,12 @@
 #include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 
 namespace comm = compqsim::communication;
 namespace cf = compqsim::compression;
 
 namespace {
-
-cf::CompressedBlock sample_block(std::uint64_t id) {
-  cf::CompressedBlock block;
-  block.id = id;
-  block.meta.codec = cf::kCodecRaw;
-  block.meta.amplitude_count = 8;
-  block.meta.payload_len = 64;
-  block = compqsim::memory::make_block(block.id, block.meta, std::byte{0x5A}, 64);
-  return block;
-}
 
 bool expect_decode_throw(const std::vector<std::byte>& bytes, const char* marker,
                          int rank) {
@@ -58,10 +49,9 @@ int main(int argc, char** argv) {
   char**& argv_ref = argv;
   const compqsim::ExecutionSessionInfo info =
       compqsim::initialize_execution_session(argc_ref, argv_ref);
-  static_cast<void>(argc > 1 ? argv[1] : "all");  // 场景参数保留兼容入口
   bool ok = true;
 
-  const cf::CompressedBlock sample = sample_block(7);
+  const cf::CompressedBlock sample = compqsim::test::raw_block(7, std::byte{0x5A}, 64);
   const std::vector<std::byte> good =
       comm::encode_message(comm::MessageType::kBlockBatch, {&sample});
   if (good.size() != 13 + 20 + 64) {

@@ -175,9 +175,8 @@ PlanConfig resolve_plan_for_ranks(const Circuit& circuit, const Options& options
   const std::size_t base = cfg.group_qubits;
   const std::size_t parallel =
       circuit.num_qubits >= ceillog ? circuit.num_qubits - ceillog : 0;
-  const std::size_t chosen =
-      gate_width > base ? base : std::min(base, std::max(parallel, gate_width));
-  cfg.group_qubits = static_cast<std::uint32_t>(std::max<std::size_t>(chosen, b));
+  const std::size_t chosen = std::min(base, std::max(parallel, gate_width));
+  cfg.group_qubits = static_cast<std::uint32_t>(chosen);
   return cfg;
 }
 
@@ -191,9 +190,6 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks) {
 
   // 全部触位先过唯一规则来源(位号 vs 电路位数在此检查)。
   for (const GateOp& op : circuit.ops) {
-    if (op.type == GateType::I) {
-      continue;
-    }
     frontend::check_gate_op(op, circuit.num_qubits);
   }
 
@@ -236,13 +232,13 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks) {
       if (op.type == GateType::I) {
         continue;
       }
-      std::vector<std::uint32_t> merged =
-          union_sorted(cur_inner, high_bits(mixing_qubits(op), b));
+      std::vector<std::uint32_t> high = high_bits(mixing_qubits(op), b);
+      std::vector<std::uint32_t> merged = union_sorted(cur_inner, high);
       if (static_cast<std::uint64_t>(b) + merged.size() > g) {
         spans.push_back({span_begin, i, std::move(cur_inner)});
         cur_inner.clear();
         span_begin = i;
-        merged = high_bits(mixing_qubits(op), b);  // 单门预检已保证可容纳
+        merged = std::move(high);  // 单门预检已保证可容纳
       }
       cur_inner = std::move(merged);
       span_open = true;

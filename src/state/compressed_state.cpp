@@ -2,11 +2,9 @@
 #include "core/errors.hpp"
 
 #include <cmath>
-#include <stdexcept>
 #include <string>
 #include <utility>
 
-#include "build_config.hpp"
 #include "memory/memory_manager.hpp"
 
 namespace compqsim {

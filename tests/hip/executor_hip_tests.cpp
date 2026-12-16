@@ -41,10 +41,10 @@ using compqsim::PreparedGate;
 using compqsim::prepare_gates;
 using compqsim::test::DeviceAmplitudeBuffer;
 using compqsim::test::HipContext;
+using compqsim::test::kRefPi;
 using C = std::complex<double>;
 
 constexpr std::uint64_t kSeed = 0x5eed1234u;
-constexpr double kPi = 3.14159265358979323846;  // -std=c++17 严格模式下自带常量
 
 std::vector<C> random_state(std::size_t dim, std::mt19937_64& rng) {
   std::normal_distribution<double> dist(0.0, 1.0);
@@ -575,7 +575,7 @@ TEST_CASE("hip_executor_long_circuit_tolerance", "[hip][executor]") {
   std::mt19937_64 rng(kSeed + 60);
   std::uniform_int_distribution<int> kind(0, 16);
   std::uniform_int_distribution<std::uint32_t> qubit(0, n - 1);
-  std::uniform_real_distribution<double> angle(-2 * kPi, 2 * kPi);
+  std::uniform_real_distribution<double> angle(-2 * kRefPi, 2 * kRefPi);
 
   const std::vector<C> initial = random_state(dim, rng);
   double norm2_before = 0.0;

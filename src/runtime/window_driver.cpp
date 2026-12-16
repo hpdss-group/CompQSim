@@ -1,10 +1,8 @@
 #include "runtime/window_driver.hpp"
 #include "runtime/window_driver_internal.hpp"
 #include "runtime/window_costs.hpp"
-#include "runtime/orbit_alias_exchange.hpp"
 #include "state/orbit_alias_table.hpp"
 #include "runtime/native_orbit_schedule.hpp"
-#include "runtime/source_retirement.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,16 +33,11 @@
 #include "core/errors.hpp"
 #include "runtime/group_operation.hpp"
 #include "compression/stage_fidelity.hpp"
-#include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
 
 
 namespace compqsim {
 namespace {
-
-bool supports_certified_compression(const Options& options) {
-  return options.codec == compression::kCodecNative;
-}
 
 // Stage 完成不变量(契约构建):本地集合 == 该 Stage 分布描述的期望集合。
 void verify_stage_distribution(const BlockGroupIterator& it,
@@ -185,12 +178,14 @@ struct StagePreparation {
 };
 
 StagePreparation prepare_stage(
-    const ExecutionPlan& plan, const Stage& stage, std::size_t si, std::uint32_t b, int R,
+    const ExecutionPlan& plan, std::size_t si, int R,
     int me, bool native_codec, const compression::ErrorController& controller,
     const Options& options, CompressedState& state, const StageDistribution& current,
     const StageDistribution& next_distribution, const BlockGroupIterator& it,
     const pauli_orbit::Mask& orbit_mask,
     std::chrono::steady_clock::time_point& stage_start) {
+  const Stage& stage = plan.stages[si];
+  const std::uint32_t b = plan.layout.block_qubits;
   StagePreparation prepared;
   auto& proposal = prepared.proposal;
   proposal = native_codec ? controller.proposal() : compression::TrialProposal{};
@@ -236,7 +231,7 @@ StagePreparation prepare_stage(
                                 : (proposal.exact ? StageMode::kNativeExact
                                                   : StageMode::kNativeLossy);
   auto& cross_card = prepared.cross_card;
-  if (prepared.mode != StageMode::kRaw && orbit_mask.known && orbit_mask.flip) {
+  if (prepared.mode == StageMode::kNativeLossy && orbit_mask.known && orbit_mask.flip) {
     const bool last_stage = si + 1 == plan.stages.size();
     pauli_orbit::GroupSchedule candidate(it, orbit_mask.flip);
     const std::uint32_t block_bits = it.layout().block_qubits;
@@ -314,7 +309,13 @@ void commit_stage(const StageCommitParams& params) {
   auto& manager = memory::MemoryManager::instance();
   const std::string quality_key = "trial-quality:" + std::to_string(candidate.storage_set());
   manager.note_external_host_usage(quality_key, quality_blocks.capacity() * sizeof(compression::BlockQuality));
-  const auto raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks(), params.stage_bound);
+  compression::StageQuality raw_quality;
+  try {
+    raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks(), params.stage_bound);
+  } catch (...) {
+    manager.note_external_host_usage(quality_key, 0);  // 异常路径同样释放登记,防影子占用残留
+    throw;
+  }
   std::vector<compression::BlockQuality>().swap(quality_blocks);
   manager.note_external_host_usage(quality_key, 0);
 
@@ -432,10 +433,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
   // codec 合约由 Options::validate 保证仅 native/raw,故 native 与"受控"恒等;
   // 循环内每 stage 的确切语义由 StageMode 表达,不再层层派生布尔。
-  const bool native_codec = supports_certified_compression(options);
-  const auto strategy = options.fidelity_strategy;
+  const bool native_codec = options.codec == compression::kCodecNative;
   compression::ErrorController controller(native_codec ? options.fidelity_error_budget : 0.,
-                                          plan.stages.size(), strategy);
+                                          plan.stages.size(), options.fidelity_strategy);
 
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const float input_reconstruction_gain = state.reconstruction_gain();
@@ -451,7 +451,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // 阶段准备(纯本地):模式/数值界/报价/别名调度与计价;集体仍在下方
     // 预订与取包时点由驱动发起,stage_start 在计价前打点(见 prepare_stage)。
     StagePreparation prepared = prepare_stage(
-        plan, stage, si, b, R, me, native_codec, controller, options, state, current,
+        plan, si, R, me, native_codec, controller, options, state, current,
         next_distribution, it, orbit_mask, stage_start);
     auto& proposal = prepared.proposal;
     const bool exact_fallback = prepared.exact_fallback;

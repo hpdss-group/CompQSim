@@ -5,7 +5,6 @@
 
 #include <cerrno>
 #include <cstdint>
-#include <cstdio>
 #include <stdexcept>
 #include <system_error>
 #include <sys/random.h>
@@ -127,16 +126,12 @@ __device__ inline RicePair rice_complex_word(const unsigned* labels, unsigned co
   return {labels[2 * complex], labels[2 * complex + 1], true};
 }
 
-__device__ inline unsigned rice_zigzag(int value) {
-  return (unsigned(value) << 1) ^ (value < 0 ? ~0u : 0u);
-}
-
 __device__ RicePair rice_pair_residual(RicePair a, RicePair b, RiceCoefficient model) {
   if (!rice_is_pair(a, b)) return b;
   const int ar = rice_signed(a.re), ai = rice_signed(a.im);
   const int re = rice_signed(b.re) - rice_predict_round(model.re * ar - model.im * ai);
   const int im = rice_signed(b.im) - rice_predict_round(model.re * ai + model.im * ar);
-  const auto rz = rice_zigzag(re), iz = rice_zigzag(im);
+  const auto rz = dgrid_zz(re), iz = dgrid_zz(im);
   return {rz, iz, max(rz, iz) < batch_escape};
 }
 
@@ -178,7 +173,7 @@ __device__ unsigned rice_qabs_sample(float input, float inv_step, float step, fl
   const int bin = int(roundf(scaled));
   if (bin >= (1 << 22) || bin <= -(1 << 22) || fabsf(input - bin * step) > bound)
     return batch_escape;
-  return rice_zigzag(bin);
+  return dgrid_zz(bin);
 }
 
 __global__ void rice_nominate(const float* input, std::size_t stride, float bound,
@@ -279,7 +274,7 @@ __device__ bool rice_group_model(const unsigned* words, unsigned lane, unsigned 
     const unsigned target = imag ? b.im : b.re;
     const int other = rice_signed(imag ? a.re : a.im);
     const int prediction = model.re * x + (imag ? model.im : -model.im) * other;
-    const auto residual = rice_zigzag(rice_signed(target) - rice_predict_round(prediction));
+    const auto residual = dgrid_zz(rice_signed(target) - rice_predict_round(prediction));
     saved = int(target >> k) - int(residual >> k);
   }
   saved = rice_row_sum(saved);

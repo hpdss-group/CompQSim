@@ -88,10 +88,10 @@ std::vector<std::pair<int, int>> run_scenario(int waits) {
   y.meta.payload_len = 8;
   FakeContext fake;
   fake.poll_waits = waits;
-  compqsim::GroupOperation a(prep, it, 0, options, fake, layout.block_bytes(), {&x}, false,
+  compqsim::GroupOperation a(prep, it, 0, options, fake, {&x}, false,
                              1.0f, 0);
   a.start_gates();
-  compqsim::GroupOperation b(prep, it, 1, options, fake, layout.block_bytes(), {&y}, false,
+  compqsim::GroupOperation b(prep, it, 1, options, fake, {&y}, false,
                              1.0f, 1);
   while (!a.advance(&b)) {
   }

@@ -203,7 +203,6 @@ class MemoryManager {
   // 失效该设备 free/total 缓存并重置保留水位 —— 新分配器即新数据源)。
   void attach_device_allocator(int device_id, std::unique_ptr<DeviceAllocator> allocator);
   DeviceAllocator* device_allocator(int device_id) const;
-  bool has_device_allocator(int device_id) const;
 
   // 外部设备资源登记(查询上下文等工作集/暂存;非池槽):按 key 覆盖
   // 记账,计入会话设备占用;析构方负责清零。
@@ -244,6 +243,7 @@ class MemoryManager {
   };
 
   Slot& leased_slot(const BufferHandle& handle) const;  // 校验索引/generation/在租
+  Slot& leased_host_slot(const BufferHandle& handle, std::uint64_t len, const char* op) const;
   void reclaim_device_idle(int device_id);  // 仅设备层空闲回收(按设备)
   // 批量回收共用提交步骤(reclaim_idle/reclaim_device_idle 同源):索引
   // 向量按几何规则预留(可抛,须在销毁任何槽之前完成);单槽退役只剩
@@ -269,6 +269,7 @@ class MemoryManager {
   void note_leased(const Slot& slot);
   void note_released(const Slot& slot);
   void note_idle_gone(const Slot& slot);
+  TierCounters& counters_for(const Slot& slot);
   void touch_device_peak(int device_id);  // 保留水位 = max(在用+空闲)
   std::uint64_t cached_device_free(int device_id) const;
   // 共享选槽规则:容量 ∈ [capacity, match_upper_bound] 的首条空闲槽

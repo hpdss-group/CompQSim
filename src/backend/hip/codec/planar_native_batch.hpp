@@ -5,7 +5,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <array>
 #include <memory>
 #include <stdexcept>
@@ -41,16 +40,13 @@ struct NativeBatchSlot {
   std::size_t count = 0;
 
   NativeBatchSlot(std::size_t values, std::size_t max_packets)
-      : codec(values, max_packets, worker.handle, encode_options()), requirements(codec.memory_requirements()),
+      : codec(values, max_packets, worker.handle, {true, true}), requirements(codec.memory_requirements()),
         capacity(max_packets) {
     if (requirements.input_stride != values * sizeof(float) || capacity > lengths.size())
       throw std::logic_error("compqsim: invalid native batch slot geometry");
     inputs.allocate(capacity * requirements.input_stride);
     packets.allocate(capacity * requirements.packet_stride);
     decoded.allocate(capacity * requirements.input_stride);
-  }
-  static native_codec::EncodeOptions encode_options() {
-    return {true, true};
   }
   ~NativeBatchSlot() { static_cast<void>(hipStreamSynchronize(worker.handle)); }
   std::uint64_t device_bytes() const noexcept {

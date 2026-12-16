@@ -7,7 +7,6 @@
 
 #include "build_config.hpp"
 #include "communication/wire_format.hpp"
-#include "compression/envelope_format.hpp"
 #include "memory/memory_manager.hpp"
 
 namespace compqsim {
@@ -261,7 +260,7 @@ bool stage_owner_fetch_admissible(std::uint64_t increment, const Options& option
 bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options) {
   auto& manager = memory::MemoryManager::instance();
   std::uint64_t device_room = 0;
-  if (manager.has_device_allocator(options.device_id)) {
+  if (manager.device_allocator(options.device_id) != nullptr) {
     device_room =
         manager.device_usage(options.device_id, options.device_memory_budget_mb).room_bytes();
   }

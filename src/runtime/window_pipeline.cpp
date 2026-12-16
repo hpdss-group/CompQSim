@@ -4,7 +4,6 @@
 #include "runtime/window_driver_internal.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
@@ -21,7 +20,6 @@
 #include "build_config.hpp"
 #include "communication/mpi_session.hpp"
 #include "compression/block_format.hpp"
-#include "compression/envelope_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "core/errors.hpp"
 #include "runtime/group_operation.hpp"
@@ -144,8 +142,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
     std::size_t stage_index, const PreparedGateGroup& prep,
     const BlockGroupIterator& it, std::optional<std::uint64_t> group, const Options& options,
     ExecutionContext& context, const WindowInputs& inputs,
-    const CompressedState& state, std::uint64_t bpg, std::uint64_t capacity_bound,
-    int me, RunStats& stats,
+    const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
     bool allow_zero_skip, GroupOperation* prepared, bool* group_computed,
     const char* trace_path,
     PrepareNext&& prepare_next, PollNext&& poll_next) {
@@ -180,7 +177,7 @@ std::vector<compression::CompressedBlock> compute_window_group(
       if (group_computed) *group_computed = true;
       std::optional<GroupOperation> local;
       if (!prepared) {
-        local.emplace(prep, it, g, options, context, capacity_bound, std::move(group_inputs), true,
+        local.emplace(prep, it, g, options, context, std::move(group_inputs), true,
                       state.reconstruction_gain(), 0, &state);
       }
       auto& op = prepared ? *prepared : *local;
@@ -208,11 +205,10 @@ std::vector<compression::CompressedBlock> compute_window_group(
 // 共存峰值仅契约/统计构建维护(正式构建不执行 pending 累计)。
 void publish_outputs(CompressedState& state, const Options& options,
                      std::vector<compression::CompressedBlock> outputs,
-                     std::uint64_t block_bytes, std::uint64_t capacity_bound,
-                     StagePacketTotals* totals) {
+                     std::uint64_t block_bytes, StagePacketTotals* totals) {
   [[maybe_unused]] std::uint64_t pending_bytes = 0;
   for (auto& block : outputs) {
-    switch (payload_bound_violation(block.meta.payload_len, capacity_bound, block_bytes,
+    switch (payload_bound_violation(block.meta.payload_len, block_bytes,
                                     block.meta.codec == compression::kCodecRaw)) {
       case PayloadBoundViolation::kCapacity:
         throw_protocol("output block " + std::to_string(block.id) +
@@ -267,8 +263,6 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
   const bool proposal_exact = mode == StageMode::kNativeExact;
   const std::uint64_t window_budget =
       options.window_host_budget_mb == 0 ? 0 : options.window_host_budget_mb << 20;
-  // Options.codec 经校验仅 native/raw,编码上界恒等于整块字节数。
-  const std::uint64_t capacity_bound = block_bytes;
   // A controlled attempt publishes each block once into a fresh candidate.
   // Raw updates the source in place and counts its fixed wire size at commit.
   StagePacketTotals packet_totals;
@@ -331,7 +325,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       const auto group = group_at(at_cursor);
       const AdmitResult res =
           admit_window(it, group, scheduler, current, state, options, bpg,
-                       capacity_bound, window_budget, me, 0, si, controlled, 0, 0,
+                       block_bytes, window_budget, me, 0, si, controlled, 0, 0,
                        trace_path, cross_card, &destination, true);
       if (res.window.group_count() == 0) {
         throw UniformConfigError(
@@ -411,7 +405,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         std::uint64_t coexistence = 0, pending_payload = 0, pending_meta = 0;
         if (window_budget != 0 || kContractChecks) {
           const auto footprints = transient_footprints(it, window, current, state, &destination,
-                                                       bpg, capacity_bound, me, cross_card,
+                                                       bpg, block_bytes, me, cross_card,
                                                        false);
           coexistence = std::accumulate(footprints.begin(), footprints.end(),
                                        std::uint64_t{0});
@@ -419,12 +413,12 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         if (options.host_memory_budget_mb != 0 || kContractChecks) {
           const auto pending_blocks = local_group ? bpg : 0;
           pending_payload = pending_blocks *
-              memory::MemoryManager::round_capacity(capacity_bound);
+              memory::MemoryManager::round_capacity(block_bytes);
           pending_meta = pending_blocks * memory::kBlockMetaOverheadBytes;
         }
         const AdmitResult next_res =
             admit_window(it, next_group, scheduler, current, state, options, bpg,
-                         capacity_bound, window_budget, me, coexistence, si, controlled,
+                         block_bytes, window_budget, me, coexistence, si, controlled,
                          pending_payload, pending_meta, trace_path, cross_card, &destination,
                          false);
         // A window whose alias candidate needs a current-stage owner must not
@@ -469,7 +463,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         prefetch.ready_inputs.emplace(collect_inputs(prefetch.op->complete(), next, prefetch.flow));
         auto blocks = group_input_blocks(it, g, bpg, *prefetch.ready_inputs, state);
         if (all_zero_inputs(blocks)) return nullptr;
-        prefetch.ready_group.emplace(prep, it, g, options, context, capacity_bound,
+        prefetch.ready_group.emplace(prep, it, g, options, context,
                                     std::move(blocks), true,
                                     state.reconstruction_gain(), bank, &state);
         return &*prefetch.ready_group;
@@ -486,7 +480,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       prepare_window();
       bool group_computed = false;
       std::vector<compression::CompressedBlock> outputs = compute_window_group(
-          si, prep, it, local_group, options, context, inputs, state, bpg, capacity_bound,
+          si, prep, it, local_group, options, context, inputs, state, bpg,
           me, stats,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
           &group_computed, trace_path, prepare_next, poll_next);
@@ -500,7 +494,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         // measured before slot 0 is reused as the owner scratch slot.
         const auto group = *local_group;
         const auto proposals = measure_cross_card_candidates(
-            outputs, destination, window_owners, *cross_card, it, state, context, me, bpg,
+            outputs, destination, window_owners, *cross_card, it, context, me, bpg,
             group, window.first_group());
         const auto accepted =
             context.finalize_cross_card_alias_group(group, outputs, proposals);
@@ -524,7 +518,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         stats.aliases_committed += count_aliases() - before;
       }
       context.end_group();
-      publish_outputs(destination, options, std::move(outputs), block_bytes, capacity_bound,
+      publish_outputs(destination, options, std::move(outputs), block_bytes,
                       controlled ? &packet_totals : nullptr);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
       if (source_retirement) {

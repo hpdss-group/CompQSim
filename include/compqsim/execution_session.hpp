@@ -30,7 +30,6 @@ enum class ExecutionSessionMode : std::uint8_t {
   kNotInitialized = 0,
   kOwned,      // 本库初始化的 MPI(拥有 finalize 权)
   kBorrowed,    // 调用者已初始化的 MPI(借用,不 finalize)
-  kFinalized,   // 拥有模式已 finalize(不可重启)
 };
 
 struct ExecutionSessionInfo {

@@ -18,7 +18,7 @@
         ? window_budget.affine_slope : window_budget.direction;
     const auto ceiling = (unified_window_budget + slope *
         (window_budget.norm_lo - 1.) * energy) / support;
-    return {mass, unified_window_budget, target, density,
+    return {target, density,
             double(std::sqrt(std::max(0.L,
                 std::min(density * window_budget.norm_lo, ceiling))))};
   }

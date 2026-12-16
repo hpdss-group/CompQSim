@@ -5,6 +5,10 @@ Runs the reviewer synth.qasm input at b=16/g=18 across np x strategy x repeats
 with COMPQSIM_NORM_AUDIT=1, verifies the FP64 reference against the committed
 SHA256SUMS, records H/F/norm/phase/CR and the per-stage norm decomposition, and
 applies the section 1.2 acceptance rules.
+
+The acceptance protocol is pinned to the synth input (b=16/g=18,
+EXPECTED_STAGES=12): --qasm/--ref-info/--hashes only locate files; the
+geometry and stage count do not follow the input.
 """
 from __future__ import annotations
 

@@ -4,7 +4,6 @@
 #include <cmath>
 #include <complex>
 #include <limits>
-#include <stdexcept>
 #include <string>
 
 #include "core/errors.hpp"

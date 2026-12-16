@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "backend/execution_context.hpp"
 #include "backend/reload_block.hpp"
 #include "state/orbit_alias_owner.hpp"
 

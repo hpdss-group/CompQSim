@@ -49,6 +49,7 @@ from common import (  # noqa: E402  (同目录脚本式 import)
     BASIS_GATES,
     DEFAULT_SEED,
     assert_subset,
+    deterministic_params,
     pkg_version,
     write_sha256_manifest,
 )
@@ -123,7 +124,7 @@ def bind_parameters(qc, args):
         return qc, []
     count = qc.num_parameters
     if args.param_mode == "deterministic":
-        values = [0.1 + 0.037 * i for i in range(count)]
+        values = deterministic_params(count)
     else:
         import numpy as np
         rng = np.random.default_rng(args.param_seed)

@@ -20,6 +20,11 @@ ALLOWED_HEADS = set(BASIS_GATES) | {"barrier", "measure", "qreg", "creg",
 DEFAULT_SEED = 20261008
 
 
+def deterministic_params(count: int):
+    """确定性参数绑定 p_i = 0.1 + 0.037*i(金值档与性能档共用约定)。"""
+    return [0.1 + 0.037 * i for i in range(count)]
+
+
 def assert_subset(text: str, family: str, size: int) -> None:
     """对最终导出的 QASM 文本做子集断言(不止依赖 count_ops 白名单)。"""
     for lineno, line in enumerate(text.splitlines(), 1):

@@ -220,7 +220,7 @@ bool MemoryManager::has_compatible_slot(const FreeList& free_list,
                                         int device_id) {
   for (auto it = free_list.lower_bound(capacity); it != free_list.end() && it->first <= upper;
        ++it) {
-    if (device_id < 0 || it->second->device_id == device_id) {
+    if (it->second->device_id == device_id) {
       return true;  // 短路:单槽请求只需存在性,不统计可复用字节
     }
   }
@@ -275,33 +275,26 @@ void MemoryManager::touch_device_peak(int device_id) {
   }
 }
 
+MemoryManager::TierCounters& MemoryManager::counters_for(const Slot& slot) {
+  return slot.tier == MemoryTier::kHost ? host_counters_
+                                        : device_counters_[slot.device_id];
+}
+
 void MemoryManager::note_leased(const Slot& slot) {
-  if (slot.tier == MemoryTier::kHost) {
-    host_counters_.in_use += slot.capacity;
-  } else {
-    device_counters_[slot.device_id].in_use += slot.capacity;
-    touch_device_peak(slot.device_id);
-  }
+  counters_for(slot).in_use += slot.capacity;
+  if (slot.tier != MemoryTier::kHost) touch_device_peak(slot.device_id);
 }
 
 void MemoryManager::note_released(const Slot& slot) {
-  if (slot.tier == MemoryTier::kHost) {
-    host_counters_.in_use -= slot.capacity;
-    host_counters_.idle += slot.capacity;
-  } else {
-    device_counters_[slot.device_id].in_use -= slot.capacity;
-    device_counters_[slot.device_id].idle += slot.capacity;
-    touch_device_peak(slot.device_id);
-  }
+  auto& counters = counters_for(slot);
+  counters.in_use -= slot.capacity;
+  counters.idle += slot.capacity;
+  if (slot.tier != MemoryTier::kHost) touch_device_peak(slot.device_id);
 }
 
 void MemoryManager::note_idle_gone(const Slot& slot) {
-  if (slot.tier == MemoryTier::kHost) {
-    host_counters_.idle -= slot.capacity;
-  } else {
-    device_counters_[slot.device_id].idle -= slot.capacity;
-    touch_device_peak(slot.device_id);
-  }
+  counters_for(slot).idle -= slot.capacity;
+  if (slot.tier != MemoryTier::kHost) touch_device_peak(slot.device_id);
 }
 
 // free 读取时间缓存(自动预算的 hipMemGetInfo 开销 ~百 µs,不允许随每次
@@ -439,29 +432,27 @@ void MemoryManager::release_payload(const BufferHandle& handle) {
   free_list.insert(std::move(slot.free_node_));  // 节点句柄插回,零分配
 }
 
-const std::byte* MemoryManager::host_read(const BufferHandle& handle,
-                                          std::uint64_t len) const {
-  const Slot& slot = leased_slot(handle);
+MemoryManager::Slot& MemoryManager::leased_host_slot(const BufferHandle& handle,
+                                                     std::uint64_t len, const char* op) const {
+  Slot& slot = leased_slot(handle);
   if (slot.tier != MemoryTier::kHost) {
-    throw_invalid("host_read on non-host buffer (device data moves via device-side APIs)");
+    throw_invalid(std::string("host_") + op +
+                  " on non-host buffer (device data moves via device-side APIs)");
   }
   if (len > slot.capacity) {
-    throw_invalid("read length " + std::to_string(len) + " exceeds capacity " +
+    throw_invalid(std::string(op) + " length " + std::to_string(len) + " exceeds capacity " +
                   std::to_string(slot.capacity));
   }
-  return slot.host;
+  return slot;
+}
+
+const std::byte* MemoryManager::host_read(const BufferHandle& handle,
+                                          std::uint64_t len) const {
+  return leased_host_slot(handle, len, "read").host;
 }
 
 std::byte* MemoryManager::host_write(const BufferHandle& handle, std::uint64_t len) {
-  Slot& slot = leased_slot(handle);
-  if (slot.tier != MemoryTier::kHost) {
-    throw_invalid("host_write on non-host buffer (device data moves via device-side APIs)");
-  }
-  if (len > slot.capacity) {
-    throw_invalid("write length " + std::to_string(len) + " exceeds capacity " +
-                  std::to_string(slot.capacity));
-  }
-  return slot.host;
+  return leased_host_slot(handle, len, "write").host;
 }
 
 Accounting MemoryManager::set_accounting(std::uint64_t set_id) const {
@@ -630,10 +621,6 @@ DeviceAllocator* MemoryManager::device_allocator(int device_id) const {
   return it == device_allocators_.end() ? nullptr : it->second.get();
 }
 
-bool MemoryManager::has_device_allocator(int device_id) const {
-  return device_allocators_.find(device_id) != device_allocators_.end();
-}
-
 std::uint64_t MemoryManager::device_idle_bytes(int device_id) const {
   const auto it = device_counters_.find(device_id);
   return it == device_counters_.end() ? 0 : it->second.idle;
@@ -743,21 +730,20 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
     return BufferHandle{};  // 设备层不可用:调用方降级 Host
   }
   const std::uint64_t capacity = round_capacity(len);
+  const auto spill = [&]() {
+    ++device_spills_;  // 无可完成设备路径:降级 Host(可完成性由 Host 保证)
+    device_spilled_bytes_ += capacity;
+    return BufferHandle{};
+  };
   if (!device_admits(device_id, user_budget_mb, capacity)) {
     // 仅回收该设备的空闲保留再判 —— 不触碰 Host 空闲表(逐次全池回收
     // 会摧毁 Host 池复用,造成每块 new+清零的分配churn)。
+    bool recovered = false;
     if (device_idle_bytes(device_id) > 0) {
       reclaim_device_idle(device_id);
-      if (!device_admits(device_id, user_budget_mb, capacity)) {
-        ++device_spills_;  // 无可完成设备路径:降级 Host(可完成性由 Host 保证)
-        device_spilled_bytes_ += capacity;
-        return BufferHandle{};
-      }
-    } else {
-      ++device_spills_;
-      device_spilled_bytes_ += capacity;
-      return BufferHandle{};
+      recovered = device_admits(device_id, user_budget_mb, capacity);
     }
+    if (!recovered) return spill();
   }
   try {
     return allocate_payload(len, MemoryTier::kDevice, device_id);
@@ -772,9 +758,7 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
     }
     if (!device_admits(device_id, user_budget_mb, capacity)) {
       ++oom_spilled_;
-      ++device_spills_;
-      device_spilled_bytes_ += capacity;
-      return BufferHandle{};
+      return spill();
     }
     try {
       BufferHandle handle = allocate_payload(len, MemoryTier::kDevice, device_id);
@@ -782,9 +766,7 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
       return handle;
     } catch (const DeviceOOMError&) {
       ++oom_spilled_;
-      ++device_spills_;
-      device_spilled_bytes_ += capacity;
-      return BufferHandle{};
+      return spill();
     }
   }
 }

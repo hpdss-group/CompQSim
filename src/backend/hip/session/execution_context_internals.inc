@@ -259,7 +259,7 @@
   }
 
   hipStream_t gate_submission_stream() const {
-    return banks_ ? banks_->submission_stream(stream_) : stream_;
+    return banks_->submission_stream(stream_);
   }
 
   backend::hip::ComplexView workspace_view() const {

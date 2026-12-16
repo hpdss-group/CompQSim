@@ -128,11 +128,4 @@ __device__ void residuals_partial_value(ConstComplexView input, const float2* re
   return;
 }
 
-template<WorkspaceLayout InputLayout>
-__device__ void residuals_partial(ConstComplexView input, const float2* reconstructed, std::size_t n,
-                                  Reduction* partial, const QualityReduction* quality) {
-  residuals_partial_value<InputLayout>(input, reconstructed, n, *quality, partial);
-  return;
-}
-
 }  // namespace compqsim::backend::hip

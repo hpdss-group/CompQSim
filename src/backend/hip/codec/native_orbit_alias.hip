@@ -6,7 +6,6 @@
 #include "backend/hip/hip_error.hpp"
 #include "compression/envelope_format.hpp"
 #include "compression/alias_selection.hpp"
-#include "compression/unified_window_budget.hpp"
 
 namespace compqsim::backend::hip::orbit_reload {
 

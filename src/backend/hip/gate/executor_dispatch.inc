@@ -154,7 +154,7 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
       const auto blocks = dim3(full_blocks(dim));
       const auto half_grid = dim3(full_blocks(dim / 2));
       const auto threads = dim3(kBlockThreads);
-      const auto launch_tile = [&](auto swap) {
+      const auto launch_exchange_tile = [&](auto swap) {
         constexpr bool is_swap = decltype(swap)::value;
         const unsigned control = 1u << low;
         if (partner < kBlockThreads) {
@@ -169,7 +169,7 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
       if (g.type == GateType::SWAP && dim >= (std::uint64_t{1} << 24) &&
           (low == 2 || (low == 3 && high == low + 1) ||
            (low == 4 && dim > (std::uint64_t{1} << 24)))) {
-        launch_tile(std::true_type{});
+        launch_exchange_tile(std::true_type{});
         return;
       }
       // Larger states use the compact two-bit kernel for 128-byte active runs.
@@ -191,7 +191,7 @@ void launch_two_bit(ComplexView amps, std::size_t dim, const PreparedGate& g, hi
         // Group short contiguous runs into workgroup tiles.
         if ((control == 8u && dim > (std::uint64_t{1} << 22)) ||
             (control == 4u && g.q1 > 5 && dim >= (std::uint64_t{1} << 24))) {
-          launch_tile(std::false_type{});
+          launch_exchange_tile(std::false_type{});
           return;
         }
       }

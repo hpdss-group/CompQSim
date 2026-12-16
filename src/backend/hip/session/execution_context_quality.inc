@@ -214,7 +214,7 @@
   }
 
   std::vector<compression::BlockQuality> take_trial_quality() override {
-    if (banks_ && (banks_->gate_submission_active() || banks_->any_gate_pending()))
+    if (banks_->gate_submission_active() || banks_->any_gate_pending())
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
     unified_structure_rejected_=0;
     structure_stock_stats_={};

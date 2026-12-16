@@ -55,7 +55,7 @@ std::vector<compression::AliasProposal> measure_cross_card_candidates(
     const CompressedState& destination,
     const std::vector<compression::CompressedBlock>& window_owners,
     const CrossCardAliasPlan& cross_card, const BlockGroupIterator& it,
-    const CompressedState& state, ExecutionContext& context, int me,
+    ExecutionContext& context, int me,
     std::uint64_t bpg, std::uint64_t group, std::uint64_t window_first_group);
 
 // Stage 起始全局别名表(每 Native R>1 stage 全体收集,空表也走集体)。

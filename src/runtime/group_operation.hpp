@@ -30,9 +30,8 @@ class CompressedState;
 enum class PayloadBoundViolation : std::uint8_t { kNone = 0, kCapacity, kRawLength };
 
 inline PayloadBoundViolation payload_bound_violation(std::uint64_t payload_len,
-                                                     std::uint64_t capacity_bound,
                                                      std::uint64_t block_bytes, bool is_raw) {
-  if (payload_len > capacity_bound) return PayloadBoundViolation::kCapacity;
+  if (payload_len > block_bytes) return PayloadBoundViolation::kCapacity;
   if (is_raw && payload_len != block_bytes) return PayloadBoundViolation::kRawLength;
   return PayloadBoundViolation::kNone;
 }
@@ -41,13 +40,11 @@ class GroupOperation {
  public:
   // 绑定输入并提交上传/解码(流序,不等待);inputs 按组内槽位序
   //(调用方保证与 it.block_id(group, rank) 对应)。
-  // Use the pipeline's validated payload bound, including Raw fallback.
   // prefer_device_output=false 时输出恒落 Host(测试接缝:便于直接比对
   // 字节;生产恒传 true 设备优先)。
   GroupOperation(const PreparedGateGroup& gates,
                  const BlockGroupIterator& it, std::uint64_t group,
                  const Options& options, ExecutionContext& context,
-                 std::uint64_t capacity_bound,
                  std::vector<const compression::CompressedBlock*> inputs,
                  bool prefer_device_output,
                  float input_reconstruction_gain = 1.0f, unsigned workspace_bank = 0,
@@ -94,7 +91,6 @@ class GroupOperation {
   bool prefer_device_output_;
   std::vector<BlockId> ids_;
   std::vector<compression::CompressedBlock> outputs_;  // 租约持有(已提交 persist)
-  std::uint64_t capacity_bound_ = 0;
   std::uint64_t block_bytes_ = 0;
   Phase phase_ = Phase::kMoved;
 };

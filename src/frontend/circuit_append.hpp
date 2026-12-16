@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -14,22 +13,6 @@
 #include "frontend/gate_catalog.hpp"
 
 namespace compqsim::frontend {
-
-inline void check_qubit_in_range(std::uint32_t qubit, std::size_t num_qubits) {
-  if (static_cast<std::size_t>(qubit) >= num_qubits) {
-    throw_invalid("qubit index " + std::to_string(qubit) +
-                                " out of range (circuit has " +
-                                std::to_string(num_qubits) + " qubits)");
-  }
-}
-
-inline void check_clbit_in_range(std::uint32_t clbit, std::size_t num_clbits) {
-  if (static_cast<std::size_t>(clbit) >= num_clbits) {
-    throw_invalid("classical bit index " + std::to_string(clbit) +
-                                " out of range (circuit has " +
-                                std::to_string(num_clbits) + " classical bits)");
-  }
-}
 
 // 追加一个量子门：先经单操作检查，成功才入列（失败不污染电路）。
 // 末尾测量限制：readout 非空即视为已进入测量阶段，任何量子门都被拒绝——

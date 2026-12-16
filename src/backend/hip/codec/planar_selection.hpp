@@ -12,7 +12,6 @@
 
 #include <hip/hip_runtime.h>
 
-#include "backend/hip/codec/planar_bound.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/codec/planar_reduction.hpp"
 #include "compression/block_format.hpp"
@@ -59,8 +58,8 @@ auto with_batch_width(std::size_t width, F&& run) {
 
 // Upper bound for the shared reduction/quality scratch block used by a batch.
 // It must cover the fused native-header + quality path for every legal width.
-inline std::uint64_t batch_scratch_bytes(std::size_t blocks,
-                                         std::size_t max_blocks = PlanarCodec::kNativeBatchBlocks) {
+inline std::uint64_t batch_scratch_bytes(std::size_t blocks) {
+  constexpr std::size_t max_blocks = PlanarCodec::kNativeBatchBlocks;
   const std::uint64_t scan =
       (std::uint64_t(max_blocks) * blocks + max_blocks) * sizeof(Reduction);
   const std::uint64_t quality =
@@ -72,14 +71,11 @@ inline std::uint64_t batch_scratch_bytes(std::size_t blocks,
 // Native packets are always AoS, so each slot carries one stream per block
 // regardless of the compute layout. Blocks larger than one 2^16-amplitude
 // chunk are split by the multichunk path and are not batched yet.
-inline std::size_t packets_per_slot(std::size_t width) {
-  return blocks_per_slot(width);
-}
 inline NativeMemory batch_memory(std::size_t n, std::size_t width) {
   if (!width) return {};
   if (n > (1u << 16) || width < 2 || width > PlanarCodec::kNativeBatchBlocks)
     throw std::invalid_argument("compqsim: unsupported native batch geometry");
-  const auto packets = packets_per_slot(width);
+  const auto packets = blocks_per_slot(width);
   const auto values = 2 * n;
   const auto req = native_codec::BatchCodecF32::estimate(values, packets);
   return {0, kWorkerSlots * (req.workspace_bytes + packets * (req.packet_stride + 2 * req.input_stride)),

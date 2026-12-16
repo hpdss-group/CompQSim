@@ -200,9 +200,6 @@ struct SimulationResult::Impl {
     const auto found = remote_aliases_by_owner.find(owner);
     return found == remote_aliases_by_owner.end() ? kEmpty : found->second;
   }
-  std::uint64_t remote_owner_references(BlockId owner) const {
-    return remote_alias_positions(owner).size();
-  }
   std::string cache_key() const { return "querycache:" + std::to_string(run_id); }
   std::string index_key() const { return "queryindex:" + std::to_string(run_id); }
   // 索引占用计账:桶数组 + 条目 + 每 owner 序列向量容量(节点管理开销
@@ -274,9 +271,6 @@ struct SimulationResult::Impl {
       if (owner_holder == state.shard_rank()) {
         owner_amps = decode_block(state.read_held(remote->owner), layout, options,
                                   query_context);
-      } else {
-        owner_amps.resize(static_cast<std::size_t>(layout.block_amplitudes()),
-                          StateAmplitude{});
       }
       communication::broadcast_amplitudes(owner_amps, owner_holder);
       cache.resize(static_cast<std::size_t>(layout.block_amplitudes()));
@@ -557,7 +551,7 @@ double SimulationResult::norm() {
       }
       // A remote alias has the same norm as its owner under the unitary orbit
       // transform, so the owner holder adds one copy per referencing alias.
-      partial += block_norm * (1.0 + double(impl_->remote_owner_references(id)));
+      partial += block_norm * (1.0 + double(impl_->remote_alias_positions(id).size()));
     });
     // 先全局汇总平方模,再开方一次(不汇总各 rank 已开根值)。
     return std::sqrt(communication::allreduce_sum_f64(partial));

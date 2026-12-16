@@ -19,6 +19,10 @@ cd "$root"
 tier="${1:?用法: run_tests.sh <fast|premerge|extended> [-- ctest 参数透传]}"
 shift
 extra=()
+if [[ -n "${1:-}" && "${1:-}" != "--" ]]; then
+  echo "run_tests: 档位后只接受 -- 透传 ctest 参数,收到 '$1'" >&2
+  exit 2
+fi
 if [[ "${1:-}" == "--" ]]; then shift; extra=("$@"); fi
 case "$tier" in
   fast|premerge|extended) ;;
@@ -119,13 +123,9 @@ run_ctest() {  # test preset(携带 LD_LIBRARY_PATH/ASAN_OPTIONS 的净化器口
 rc=0
 case "$tier" in
   fast)     run_ctest cpu-release "${extra[@]+"${extra[@]}"}" || rc=1 ;;
-  premerge)
+  premerge|extended)
             run_ctest hip-release "${extra[@]+"${extra[@]}"}" || rc=1
             run_ctest hip-debug "${extra[@]+"${extra[@]}"}" || rc=1 ;;
-  extended)
-            run_ctest hip-release "${extra[@]+"${extra[@]}"}" || rc=1
-            run_ctest hip-debug "${extra[@]+"${extra[@]}"}" || rc=1
-            ;;
 esac
 if [[ "$tier" == extended ]]; then
   if [[ "${COMPQSIM_RUN_ACCEPTANCE:-0}" == 1 ]]; then

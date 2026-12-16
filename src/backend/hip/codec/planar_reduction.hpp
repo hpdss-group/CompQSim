@@ -21,14 +21,13 @@ inline double elapsed_ms(Clock::time_point start) {
 }
 
 
-// The first five values and value[7] can carry sums. Packet checks use
-// value[6] for the observed grid half-step and read it back without combining it.
-// Shared memory and host readback use this fixed POD.
+// The five values carry sums; packet checks use flags[1]. Shared memory
+// and host readback use this fixed POD.
 struct Reduction {
-  double value[8];
+  double value[5];
   unsigned long long flags[4];
 };
-static_assert(sizeof(Reduction) == 96);
+static_assert(sizeof(Reduction) == 72);
 
 // Preserve moments and the projection while the lossy residual pass reuses
 // partials. Exact blocks only need the initialized prefix.
@@ -37,7 +36,7 @@ struct QualityReduction {
   double projection[2];
   Reduction tail;
 };
-static_assert(sizeof(QualityReduction) == 208);
+static_assert(sizeof(QualityReduction) == 160);
 constexpr std::size_t kExactQualityBytes = offsetof(QualityReduction, tail);
 static_assert(kExactQualityBytes == sizeof(Reduction) + 2 * sizeof(double));
 constexpr std::uint64_t reduction_bytes(unsigned blocks) {
@@ -47,7 +46,6 @@ constexpr std::uint64_t reduction_bytes(unsigned blocks) {
 
 __device__ void combine(Reduction& a, const Reduction& b) {
   for (unsigned j = 0; j < 5; ++j) a.value[j] += b.value[j];
-  a.value[7] += b.value[7];
   for (unsigned j = 0; j < 4; ++j) a.flags[j] += b.flags[j];
   return;
 }

@@ -29,7 +29,7 @@
       hip_check(hipSetDevice(options_.device_id), "hipSetDevice");
       device_selected_ = true;
       auto& manager = memory::MemoryManager::instance();
-      if (!manager.has_device_allocator(options_.device_id)) {
+      if (manager.device_allocator(options_.device_id) == nullptr) {
         manager.attach_device_allocator(options_.device_id,
                                          memory::create_device_allocator(options_.device_id));
       }
@@ -75,7 +75,6 @@
         hip_check(hipEventCreate(&device_start_), "hipEventCreate(device start)");
         hip_check(hipEventCreate(&device_end_), "hipEventCreate(device end)");
       }
-      report_ledger();
     } catch (...) {
       release_resources();
       throw;
@@ -89,11 +88,11 @@
   std::uint64_t workspace_amplitudes() const override { return ws_amplitudes_; }
 
   bool stage_pipeline_enabled() const noexcept override {
-    return banks_ && banks_->second_available();
+    return banks_->second_available();
   }
 
   void select_group_workspace(unsigned bank) override {
-    if (!banks_ || bank > (banks_->second_available() ? 1u : 0u))
+    if (bank > (banks_->second_available() ? 1u : 0u))
       throw std::invalid_argument("compqsim: group workspace is unavailable");
     if (bank == banks_->current_bank()) return;
     if (banks_->gate_submission_active() || (result_token_ != 0 && !result_consumed_))
@@ -102,17 +101,17 @@
   }
 
   void begin_overlap_gates() override {
-    if (!banks_ || !banks_->second_available()) return;
+    if (!banks_->second_available()) return;
     ensure_device_window();
     banks_->begin_gates(banks_->current_bank());
   }
 
   void end_overlap_gates() override {
-    if (banks_) banks_->end_gates(banks_->current_bank());
+    banks_->end_gates(banks_->current_bank());
   }
 
   void wait_overlap_gates() override {
-    if (banks_) banks_->wait_gates(banks_->current_bank(), stream_);
+    banks_->wait_gates(banks_->current_bank(), stream_);
   }
 
   void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
@@ -193,7 +192,7 @@
     const auto limit = std::min(remaining, batch_width_);
     if (!limit) return 0;
     std::size_t count = 0;
-    const bool structure = structure_codec_ && remaining &&
+    const bool structure = structure_codec_ &&
         compression::is_structure_codec(blocks[0]->meta.codec);
     const auto& packet_codec = structure ? blocks[0]->meta.codec : options_.codec;
     while (count < limit && blocks[count]->meta.codec == packet_codec) ++count;

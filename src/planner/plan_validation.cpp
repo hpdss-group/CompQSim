@@ -5,7 +5,6 @@
 #include <cmath>
 #include <set>
 #include <cstdint>
-#include <stdexcept>
 #include <string>
 
 #include "frontend/gate_catalog.hpp"
@@ -52,8 +51,17 @@ void validate_plan_structure(const ExecutionPlan& plan, std::size_t num_qubits) 
       }
       std::uint32_t prev_select = 0;
       bool have_prev = false;
+      bool seen_sentinel = false;
       for (int s = 0; s < 2; ++s) {
-        if (op.select_bits[s] == kNoSelectBit) continue;
+        if (op.select_bits[s] == kNoSelectBit) {
+          seen_sentinel = true;
+          continue;
+        }
+        if (seen_sentinel) {
+          throw_invalid("stage " + std::to_string(si) + " op " +
+                        std::to_string(op.orig_index) +
+                        " select_bits sentinel must trail");
+        }
         if (have_prev && prev_select >= op.select_bits[s]) {
           throw_invalid("select bits must be strictly ascending and distinct");
         }
@@ -225,10 +233,7 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
     inner_and_block = union_sorted(inner_and_block, st.inner);
 
     for (const StageOp& tmpl : st.ops) {
-      if (tmpl.orig_index >= circuit.ops.size()) {
-        throw_invalid("orig_index out of range");
-      }
-      const GateOp& src = circuit.ops[tmpl.orig_index];
+      const GateOp& src = circuit.ops[tmpl.orig_index];  // §1 已保证 orig 在界内
       frontend::check_gate_op(src, circuit.num_qubits);
 
       const std::vector<std::uint32_t> mixing = mixing_qubits(src);
@@ -288,7 +293,7 @@ void validate_plan_against_circuit(const Circuit& circuit, const ExecutionPlan& 
           want[3] = {OpEffect::Kind::Scale, GateType::I, {-1.0, 0.0}};
         }
       } else if (src.qubits.size() == 1 &&
-                 frontend::gate_spec(src.type).diagonal) {
+                 frontend::gate_spec(src.type).condition == frontend::GateCondition::kAll) {
         if (select.size() != 1 || select[0] != src.qubits[0]) {
           throw_invalid("conditional diagonal template select must be the outer "
                         "qubit at op " +

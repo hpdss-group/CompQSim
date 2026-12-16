@@ -30,6 +30,7 @@
 #include "planner/planner.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
+#include "hip/support/state_snapshot.hpp"
 #include "runtime/window_driver.hpp"
 #include "state/compressed_state.hpp"
 #include "support/amplitude_checks.hpp"
@@ -55,17 +56,10 @@ namespace {
 
 // 把 Raw 编码状态按布局拼回全态向量(解码与写回同一布局规则的读取侧)。
 std::vector<C> state_to_vector(compqsim::CompressedState& state) {
-  const StateLayout& layout = state.layout();
-  std::vector<C> out(std::size_t{1} << layout.num_qubits, C(0.0, 0.0));
-  std::vector<StateAmplitude> decoded(layout.block_amplitudes());
-  for (compqsim::BlockId id = 0; id < layout.num_blocks(); ++id) {
-    const auto& block = state.read_held(id);
-    REQUIRE(block.meta.codec == "raw");
-    std::memcpy(decoded.data(), state.host_materialize(id), layout.block_bytes());
-    for (std::size_t i = 0; i < decoded.size(); ++i) {
-      out[id * layout.block_amplitudes() + i] = C(decoded[i]);
-    }
-  }
+  const auto raw = compqsim::test::raw_state_snapshot(state);
+  std::vector<C> out;
+  out.reserve(raw.size());
+  for (const auto amp : raw) out.push_back(C(amp));
   return out;
 }
 

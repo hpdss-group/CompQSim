@@ -49,7 +49,8 @@ TEST_CASE("simulate_corpus_mqt_hip", "[corpus][mqt][simulate]") {
     REQUIRE(circuit.num_qubits == std::stoull(meta.at("qubits")));
     // OpenQASM 2 无法表达整条电路的全局相位:按元数据设置一次
     // (与 executor_hip_tests 的对照口径一致,结果查询恰乘一次)。
-    circuit.global_phase = std::stod(meta.at("global_phase"));
+    const double global_phase = std::stod(meta.at("global_phase"));
+    circuit.global_phase = global_phase;
 
     compqsim::Options options;  // 显式 Raw；默认 b=min(n,16)、g=min(n,22)
 
@@ -64,7 +65,6 @@ TEST_CASE("simulate_corpus_mqt_hip", "[corpus][mqt][simulate]") {
 
     const std::vector<C> want = mqt::read_state(state_name);
     REQUIRE(want.size() == dim);
-    const double global_phase = std::stod(meta.at("global_phase"));
     if (global_phase != 0.0) {
       ++nonzero_phase_instances;
     }

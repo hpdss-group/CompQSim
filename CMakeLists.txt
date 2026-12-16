@@ -304,6 +304,9 @@ if(COMPQSIM_BUILD_BENCHMARKS)
   target_link_libraries(compqsim_reference_export PRIVATE compqsim::compqsim OpenMP::OpenMP_CXX)
   target_include_directories(compqsim_reference_export PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 endif()
+if(COMPQSIM_BUILD_BENCHMARKS AND NOT (COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI))
+  message(WARNING "COMPQSIM_BUILD_BENCHMARKS=ON but circuit bench requires HIP+MPI; compqsim_circuit_bench will not be built")
+endif()
 if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
   add_executable(compqsim_circuit_bench benchmark/circuit/circuit_bench.cpp)
   target_link_libraries(compqsim_circuit_bench
@@ -311,6 +314,9 @@ if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
   target_include_directories(compqsim_circuit_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 endif()
 
+if(COMPQSIM_BUILD_BENCHMARKS AND NOT COMPQSIM_BUILD_HIP)
+  message(WARNING "COMPQSIM_BUILD_BENCHMARKS=ON but gate bench requires HIP; compqsim_gate_bench will not be built")
+endif()
 if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP)
   add_executable(compqsim_gate_bench benchmark/gate_kernel/gate_bench.hip)
   target_link_libraries(compqsim_gate_bench PRIVATE compqsim::hip_gate_ops compqsim_build_config)
@@ -320,6 +326,9 @@ endif()
 # Examples: programmatic use of the public API (session + simulate; requires
 # the HIP+MPI engine build — 四配置矩阵中的唯一执行配置). Run in ctest
 # (exit code 0, singleton).
+if(COMPQSIM_WITH_EXAMPLES AND NOT (COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP))
+  message(WARNING "COMPQSIM_WITH_EXAMPLES=ON but examples require HIP+MPI; examples will not be built")
+endif()
 if(COMPQSIM_WITH_EXAMPLES AND COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP)
   foreach(example IN ITEMS bell ghz)
     add_executable(example_${example} examples/cpp/${example}.cpp)
@@ -334,6 +343,7 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Build-time check: every public header compiles standalone (one TU each).
+if(COMPQSIM_WITH_TESTS)
 add_library(compqsim_public_headers STATIC
   tests/headers/circuit.tu.cpp
   tests/headers/circuit_builder.tu.cpp
@@ -345,6 +355,7 @@ add_library(compqsim_public_headers STATIC
   tests/headers/simulator.tu.cpp
   tests/headers/version.tu.cpp)
 target_link_libraries(compqsim_public_headers PUBLIC compqsim::compqsim)
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests.
@@ -465,6 +476,9 @@ if(COMPQSIM_WITH_TESTS)
     set_tests_properties(cli_mpi_input_tests PROPERTIES
       LABELS "premerge;cpu;mpi;cli" PROCESSORS 2 TIMEOUT 60
       ENVIRONMENT "${_compqsim_mpi_test_env12}")
+    # 无预设覆盖 NOT-HIP+MPI+contract 组合(cpu 预设关 MPI、hip 预设开 HIP):
+    # 手动: cmake --preset cpu-debug -DCOMPQSIM_WITH_MPI=ON 后构建
+    # compqsim_device_binding_contract_tests 并定向运行本测试。
     if(NOT COMPQSIM_BUILD_HIP AND COMPQSIM_ENABLE_CONTRACT_CHECKS)
       add_executable(compqsim_device_binding_contract_tests
         tests/mpi/main.cpp tests/mpi/device_binding_contract_tests.cpp)
@@ -622,7 +636,7 @@ if(COMPQSIM_WITH_TESTS)
     if(COMPQSIM_ENABLE_CONTRACT_CHECKS)
       add_test(NAME wire_fault_tests
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
-                $<TARGET_FILE:compqsim_wire_fault_tests> all)
+                $<TARGET_FILE:compqsim_wire_fault_tests>)
     set_tests_properties(wire_fault_tests PROPERTIES LABELS "premerge;mpi;wire" RESOURCE_LOCK "compqsim_gpu")
     endif()
 

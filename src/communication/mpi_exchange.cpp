@@ -12,6 +12,7 @@
 #include "build_config.hpp"
 #include "memory/memory_manager.hpp"
 #include "communication/mpi_internal.hpp"
+#include "compqsim/execution_session.hpp"
 #include "communication/mpi_session.hpp"
 #include "spin_backoff.hpp"
 
@@ -27,11 +28,6 @@ namespace {
 // 单一 tag 已保证匹配(描述协商确定了消息集合与顺序)。库专用通信域
 //(会话 dup)进一步与调用者上下文隔离。
 constexpr int kWireTag = 7;
-
-// 作业级失败入口(保护区专用,不返回;MPI 实现 = 会话 Abort)。
-[[noreturn]] void mpi_job_abort() {
-  session_abort(42);
-}
 
 }  // namespace
 
@@ -86,7 +82,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     std::fprintf(stderr, "[rank %d] compqsim: exchange protected region failure: %s\n",
                  ex->rank, what);
     std::fflush(stderr);
-    mpi_job_abort();
+    session_abort(42);
   }
 
   std::vector<compression::CompressedBlock> complete() override {
@@ -128,7 +124,6 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     // R == 1 fast path:self 消息直接内存移动(同一实现的内部捷径,非第二
     // 路径;仍走完整线格式解析,保持与多 rank 一致的校验)。
     if (ex->size == 1) {
-      posted_ = false;  // 回环:无在途请求
       std::vector<compression::CompressedBlock> received;
       for (auto& entry : outbound_packets) {
         const auto& packet = entry.second;  // entry.first 恒 0(size == 1 时 dst < size)

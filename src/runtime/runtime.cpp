@@ -2,14 +2,12 @@
 #include "core/errors.hpp"
 
 #include <cstring>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
-#include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
 

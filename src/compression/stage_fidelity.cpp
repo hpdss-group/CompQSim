@@ -59,7 +59,7 @@ StructureOffer make_window_offer(double fidelity_error_budget,
                                  const compression::TrialProposal& proposal,
                                  std::size_t stages) {
   if (proposal.exact) return {0.,1.,1.};
-  const double loss = .99*fidelity_error_budget;
+  const double loss = compression::kMargin * fidelity_error_budget;
   const double lower = control.used_log_norm_lower();
   const double upper = control.used_log_norm_upper();
   const double used = control.used_angle();

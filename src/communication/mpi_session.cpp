@@ -1,4 +1,5 @@
 #include "communication/mpi_session.hpp"
+#include "compqsim/execution_session.hpp"
 #include "core/errors.hpp"
 
 #include <algorithm>
@@ -281,11 +282,7 @@ namespace {
 // 打包归约共用:长度一致性由调用方(统计字段布局)保证,此处只守 MPI
 // 计数表示范围(执行能力)。
 int span_count(std::size_t n, const char* where) {
-  if (n > static_cast<std::size_t>(0x7FFFFFFF)) {
-    throw std::runtime_error(std::string("compqsim: ") + where +
-                             ": span exceeds MPI count limit");
-  }
-  return static_cast<int>(n);
+  return detail::checked_mpi_count(n, where);
 }
 
 template <typename T>

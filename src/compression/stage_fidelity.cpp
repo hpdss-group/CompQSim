@@ -1,7 +1,6 @@
 #include "compression/stage_fidelity.hpp"
 
 #include "compression/compensated_response.hpp"
-#include "compression/fidelity_policy.hpp"
 #include "compression/unified_window_budget.hpp"
 
 #include <algorithm>
@@ -11,31 +10,34 @@
 #include <stdexcept>
 
 namespace compqsim::stage_fidelity {
-namespace {
 
 // For RSS angles in [0, pi/2], sin(sqrt(t))^2 is concave with f(0)=0.
 // Thus cos(hypot(used, alpha))^2 >= cos(used)^2 - sin(alpha)^2.
 // The sufficient stage debit is E <= W*Q - T*N. Its components add over
 // disjoint windows. Nullopt means the certified envelope does not fit at
-// this budget; coefficient-domain violations still throw.
+// this budget. Inconsistent ledger inputs are still programming errors.
 std::optional<AffineOffer> make_affine_offer(const compression::ErrorController& controller,
                                              const compression::TrialProposal& proposal,
-                                             const StructureOffer& offer,
                                              const compression::NumericBound& bound) {
   namespace uw = compression::unified_window;
-  const long double u=controller.used_angle(), lower=controller.used_log_norm_lower(),
-      upper=controller.used_log_norm_upper(), delta=proposal.delta;
-  if (!(u>=0.L && u<=.5L && std::abs(lower)<=.5L && std::abs(upper)<=.5L &&
-        delta>=0.L && delta<1.L))
-    throw std::logic_error("guarded affine stage lies outside the coefficient domain");
+  if (proposal.exact) return AffineOffer{};
+  const auto& offer = proposal.window;
+  const long double u = controller.used_angle();
+  const long double lower = static_cast<long double>(proposal.log_overlap_floor) -
+                            controller.used_log_norm_lower();
+  const long double upper = static_cast<long double>(proposal.log_norm_ceiling) -
+                            controller.used_log_norm_upper();
+  if (!(u >= 0.L && lower <= 0.L && upper >= 0.L &&
+        std::isfinite(lower) && std::isfinite(upper)))
+    throw std::logic_error("invalid affine stage limits");
+  // Stay inside the certified Taylor domain even for very loose budgets.
+  if (u > .5L || lower < -.5L || upper > .5L) return std::nullopt;
   const auto u2=u*u;
   const long double coefficient_pad = bound.residual_pad;
   // cos(u)^2 alternating expansion ending at its negative sixth-degree term.
   auto w=uw::down(1.L-u2+u2*u2*(1.L/3.L-2.L*u2/45.L)-coefficient_pad);
-  auto t=uw::up((1.L-delta)*(uw::exp_polynomial(-lower)+uw::exp_tail(lower))+
-                     coefficient_pad);
-  const auto upper_ratio=uw::down((1.L+delta)*(uw::exp_polynomial(-upper)-uw::exp_tail(upper))-
-                                  coefficient_pad);
+  auto t=uw::up(uw::exp_polynomial(lower)+uw::exp_tail(lower)+coefficient_pad);
+  const auto upper_ratio=uw::down(uw::exp_polynomial(upper)-uw::exp_tail(upper)-coefficient_pad);
   if (controller.strategy()==FidelityStrategy::kTriangle && u>0.L && w>t) {
     // For p=sin^2(alpha), cos^2(u+alpha) >= w-p-2*u*sqrt(p).
     // Bound 2*sqrt(p) by lambda+p/lambda. Any lambda>0 is valid;
@@ -52,56 +54,6 @@ std::optional<AffineOffer> make_affine_offer(const compression::ErrorController&
         offer.norm_lo<=1. && offer.norm_hi>=1. && offer.norm_hi<=upper_ratio))
     return std::nullopt;
   return AffineOffer{direction,w};
-}
-
-StructureOffer make_window_offer(double fidelity_error_budget,
-                                 const compression::ErrorController& control,
-                                 const compression::TrialProposal& proposal,
-                                 std::size_t stages) {
-  if (proposal.exact) return {0.,1.,1.};
-  const double loss = compression::kMargin * fidelity_error_budget;
-  const double lower = control.used_log_norm_lower();
-  const double upper = control.used_log_norm_upper();
-  const double used = control.used_angle();
-  const double log_cos = std::log(std::cos(used));
-  const auto remaining = stages-proposal.stage;
-  const double current_room = lower+2.*log_cos-std::log1p(-proposal.delta);
-  const double terminal_room = lower+2.*log_cos-std::log1p(-loss);
-  const double upper_room = std::min(std::log1p(proposal.delta)-upper,
-      (std::log1p(loss)-upper)/remaining);
-  if (!(current_room > 0. && terminal_room > 0. && upper_room > 0.))
-    return {0.,1.,1.};
-
-  // Reserve up to one eighth of the smaller lower-overlap allowance for
-  // negative raw norm drift. Positive drift does not buy directional credit.
-  const double negative = .125*std::min(current_room,terminal_room/remaining);
-  const double positive = .90*upper_room;
-  const auto physical_cap = [&](double log_limit) {
-    return std::acos(std::clamp(std::exp(.5*log_limit),0.,1.));
-  };
-  const double current = physical_cap(std::log1p(-proposal.delta)-lower+negative);
-  const double terminal = physical_cap(std::log1p(-loss)-lower+remaining*negative);
-  const double paced = std::min(std::asin(std::clamp(proposal.tau,0.,1.)),
-      std::min(compression::remaining_angle_share(control.strategy(),current,used,1),
-               compression::remaining_angle_share(control.strategy(),terminal,used,remaining)));
-  const double sine = std::sin(.995*paced);
-  return {sine*sine,std::exp(-negative),std::exp(positive)};
-}
-
-}  // namespace
-
-std::optional<StageOffers> make_stage_offers(double fidelity_error_budget,
-                                             const compression::ErrorController& controller,
-                                             const compression::TrialProposal& proposal,
-                                             std::size_t stages,
-                                             const compression::NumericBound& bound) {
-  if (proposal.exact) return StageOffers{{0., 1., 1.}, AffineOffer{}};
-  const StructureOffer window =
-      make_window_offer(fidelity_error_budget, controller, proposal, stages);
-  const std::optional<AffineOffer> affine =
-      make_affine_offer(controller, proposal, window, bound);
-  if (!affine) return std::nullopt;
-  return StageOffers{window, *affine};
 }
 
 namespace {

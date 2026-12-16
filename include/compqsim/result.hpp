@@ -27,11 +27,9 @@ class CompressedState;  // src/state/(仅内部构造入口需要)
 struct CompressionTrialStats {
   std::size_t stage = 0;
   bool exact = false;
-  // Exact because the certified envelope did not construct at this budget
-  // (proposal delta retained, tau zeroed), not because the controller's own
-  // allowance was zero.
+  // Exact because the certified envelope could not be constructed.
   bool exact_fallback = false;
-  double tau = 0.0;
+  double tau = 0.0;  // Sine of the initial window angle, zero for exact stages.
   double relative_l2 = 0.0;
   double angle = 0.0;
   double log_norm = 0.0;

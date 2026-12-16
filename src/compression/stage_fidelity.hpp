@@ -11,28 +11,13 @@
 
 namespace compqsim::stage_fidelity {
 
-// Every window contributes its encoded moments in a common budget unit.
-struct StructureOffer {
-  double direction, norm_lo, norm_hi;
-};
-
 struct AffineOffer {
   long double direction=0.L, slope=0.L;
 };
 
-struct StageOffers {
-  StructureOffer window;
-  AffineOffer affine;
-};
-
-// The single stage-quote entry shared by production and tests. Returns
-// nullopt when the certified envelope cannot be constructed at this budget
-// (the caller then runs the exact stage; the proposal's cumulative delta is
-// unchanged). Coefficient-domain violations are internal errors and throw.
-std::optional<StageOffers> make_stage_offers(double fidelity_error_budget,
-                                             const compression::ErrorController& controller,
+// nullopt selects exact encoding before any rank submits a window.
+std::optional<AffineOffer> make_affine_offer(const compression::ErrorController& controller,
                                              const compression::TrialProposal& proposal,
-                                             std::size_t stages,
                                              const compression::NumericBound& bound);
 
 struct CertifiedStageLimits {

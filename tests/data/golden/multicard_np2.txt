@@ -286,86 +286,86 @@ GOLDEN1 scenario=alias-tri rank=1 stage=7 block=5 codec=orbit_alias fv=3 scalar=
 GOLDEN1 scenario=alias-tri rank=1 stage=7 block=7 codec=orbit_alias fv=3 scalar=4 amps=65536 plen=0 params=own=8,par=0,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=alias-tri rank=1 stage=7 block=9 codec=index_template fv=3 scalar=4 amps=65536 plen=24 params=raw digest=c895df107c21fa07f4091afd70206e5515b0bd7d122cae0c857359632c543df1
 GOLDEN1 scenario=alias-tri rank=1 stage=7 gain=1
-GOLDEN1 scenario=generic-rss rank=0 stage=0 block=0 codec=native fv=3 scalar=4 amps=1024 plen=82 params=err=0.003691886318847537 digest=80c15a0861a191e9f9cb90f82f465b19b4e15970a3b9c60fbad78aa1bee1adff
+GOLDEN1 scenario=generic-rss rank=0 stage=0 block=0 codec=native fv=3 scalar=4 amps=1024 plen=82 params=err=0.003692372003570199 digest=9dbfa2537a2caae7f639b0d0acdab60b6869cb0638137ce4d6b0fb0546a3467e
 GOLDEN1 scenario=generic-rss rank=0 stage=0 block=2 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-rss rank=0 stage=0 block=4 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.003691886318847537 digest=5600873f740be43667ce0e33f38eec8b7da45476f4e9ee7d47c322b71d58b90c
+GOLDEN1 scenario=generic-rss rank=0 stage=0 block=4 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.003692372003570199 digest=9e60857967341035754a40dd1a7e0a0213d64f007ae7998c4b75aa9fe87cd852
 GOLDEN1 scenario=generic-rss rank=0 stage=0 block=6 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-rss rank=0 stage=0 gain=1.003642201423645
-GOLDEN1 scenario=generic-rss rank=0 stage=1 block=0 codec=native fv=3 scalar=4 amps=1024 plen=151 params=err=0.0016600373201072216 digest=7cbdf08cfa0749ecaf031bca58fdccdc636b7c23043b7e85f552504d8371c349
-GOLDEN1 scenario=generic-rss rank=0 stage=1 block=1 codec=native fv=3 scalar=4 amps=1024 plen=151 params=err=0.0016600373201072216 digest=7cbdf08cfa0749ecaf031bca58fdccdc636b7c23043b7e85f552504d8371c349
-GOLDEN1 scenario=generic-rss rank=0 stage=1 block=2 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0016600373201072216 digest=94ce87d0d06f407b2c8e193e6f0ab4ed0a088543c8cb353d895bb49b9af22383
+GOLDEN1 scenario=generic-rss rank=0 stage=0 gain=1.0035102367401123
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=0 codec=native fv=3 scalar=4 amps=1024 plen=151 params=err=0.0016601504758000374 digest=a1a08102cb410203c61ebb062be73a0d78de3cdd4961f2d9d1e73ca357b762ef
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=1 codec=native fv=3 scalar=4 amps=1024 plen=151 params=err=0.0016601504758000374 digest=a1a08102cb410203c61ebb062be73a0d78de3cdd4961f2d9d1e73ca357b762ef
+GOLDEN1 scenario=generic-rss rank=0 stage=1 block=2 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0016601504758000374 digest=456e89588e4beccf5016b923c62cda2ddb50032c098b37797a5e2d73a17ea10d
 GOLDEN1 scenario=generic-rss rank=0 stage=1 block=3 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-rss rank=0 stage=1 gain=1.0002992153167725
-GOLDEN1 scenario=generic-rss rank=0 stage=2 block=0 codec=native fv=3 scalar=4 amps=1024 plen=161 params=err=0.0015143051277846098 digest=cb9dacf78a20bb4c81c849f8be01a07bac9e1ae34305fd6fa928d91fc91713dc
+GOLDEN1 scenario=generic-rss rank=0 stage=1 gain=1.000231146812439
+GOLDEN1 scenario=generic-rss rank=0 stage=2 block=0 codec=native fv=3 scalar=4 amps=1024 plen=161 params=err=0.0015143954660743475 digest=91de1867e2810392b6f64565a374da800b9beb793b501ae15186493a590ab4ac
 GOLDEN1 scenario=generic-rss rank=0 stage=2 block=2 codec=raw fv=3 scalar=4 amps=1024 plen=8192 params=raw digest=39c5474aeeef14e5bd4cbb8a8b07bc99bad16ea5ac285d40cb29687a7fb7efdf
-GOLDEN1 scenario=generic-rss rank=0 stage=2 block=4 codec=native fv=3 scalar=4 amps=1024 plen=161 params=err=0.0015143051277846098 digest=cb9dacf78a20bb4c81c849f8be01a07bac9e1ae34305fd6fa928d91fc91713dc
+GOLDEN1 scenario=generic-rss rank=0 stage=2 block=4 codec=native fv=3 scalar=4 amps=1024 plen=161 params=err=0.0015143954660743475 digest=91de1867e2810392b6f64565a374da800b9beb793b501ae15186493a590ab4ac
 GOLDEN1 scenario=generic-rss rank=0 stage=2 block=6 codec=raw fv=3 scalar=4 amps=1024 plen=8192 params=raw digest=39c5474aeeef14e5bd4cbb8a8b07bc99bad16ea5ac285d40cb29687a7fb7efdf
-GOLDEN1 scenario=generic-rss rank=0 stage=2 gain=0.99480783939361572
-GOLDEN1 scenario=generic-rss rank=0 stage=3 block=0 codec=native fv=3 scalar=4 amps=1024 plen=141 params=err=0.0031171981245279312 digest=b7ae33f3af5dd7699bbc739c2b562fd18bd5ee61dbda2f478b5a55714b159101
-GOLDEN1 scenario=generic-rss rank=0 stage=3 block=1 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0031171981245279312 digest=332f5c10f382ad872c24da7f6713a490ee0bb83ea33628db4a5717741137fa29
-GOLDEN1 scenario=generic-rss rank=0 stage=3 block=2 codec=native fv=3 scalar=4 amps=1024 plen=141 params=err=0.0031171981245279312 digest=b7ae33f3af5dd7699bbc739c2b562fd18bd5ee61dbda2f478b5a55714b159101
+GOLDEN1 scenario=generic-rss rank=0 stage=2 gain=0.99474859237670898
+GOLDEN1 scenario=generic-rss rank=0 stage=3 block=0 codec=native fv=3 scalar=4 amps=1024 plen=141 params=err=0.0031173690222203732 digest=88902f88b3b71a012697aa2aa1a09a14fcb5ef23dbdcc38176185de64f7ee053
+GOLDEN1 scenario=generic-rss rank=0 stage=3 block=1 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0031173690222203732 digest=f9518761fca089ea272e2309b5a50c3eeb7d1f6a173c94dcceb6fed66c60b45c
+GOLDEN1 scenario=generic-rss rank=0 stage=3 block=2 codec=native fv=3 scalar=4 amps=1024 plen=141 params=err=0.0031173690222203732 digest=88902f88b3b71a012697aa2aa1a09a14fcb5ef23dbdcc38176185de64f7ee053
 GOLDEN1 scenario=generic-rss rank=0 stage=3 block=3 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-rss rank=0 stage=3 gain=0.98812681436538696
+GOLDEN1 scenario=generic-rss rank=0 stage=3 gain=0.98807263374328613
 GOLDEN1 scenario=generic-rss rank=1 stage=0 block=1 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=generic-rss rank=1 stage=0 block=3 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=generic-rss rank=1 stage=0 block=5 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=generic-rss rank=1 stage=0 block=7 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-rss rank=1 stage=0 gain=1.003642201423645
+GOLDEN1 scenario=generic-rss rank=1 stage=0 gain=1.0035102367401123
 GOLDEN1 scenario=generic-rss rank=1 stage=1 block=4 codec=raw fv=3 scalar=4 amps=1024 plen=8192 params=raw digest=26c5a2c1f7ae7dfa992d5a24ab176f66ea018f78c5d3f48816954de22ac1a915
 GOLDEN1 scenario=generic-rss rank=1 stage=1 block=5 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=generic-rss rank=1 stage=1 block=6 codec=raw fv=3 scalar=4 amps=1024 plen=8192 params=raw digest=26c5a2c1f7ae7dfa992d5a24ab176f66ea018f78c5d3f48816954de22ac1a915
 GOLDEN1 scenario=generic-rss rank=1 stage=1 block=7 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-rss rank=1 stage=1 gain=1.0002992153167725
-GOLDEN1 scenario=generic-rss rank=1 stage=2 block=1 codec=native fv=3 scalar=4 amps=1024 plen=161 params=err=0.0015143051277846098 digest=cb9dacf78a20bb4c81c849f8be01a07bac9e1ae34305fd6fa928d91fc91713dc
+GOLDEN1 scenario=generic-rss rank=1 stage=1 gain=1.000231146812439
+GOLDEN1 scenario=generic-rss rank=1 stage=2 block=1 codec=native fv=3 scalar=4 amps=1024 plen=161 params=err=0.0015143954660743475 digest=91de1867e2810392b6f64565a374da800b9beb793b501ae15186493a590ab4ac
 GOLDEN1 scenario=generic-rss rank=1 stage=2 block=3 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-rss rank=1 stage=2 block=5 codec=native fv=3 scalar=4 amps=1024 plen=161 params=err=0.0015143051277846098 digest=cb9dacf78a20bb4c81c849f8be01a07bac9e1ae34305fd6fa928d91fc91713dc
+GOLDEN1 scenario=generic-rss rank=1 stage=2 block=5 codec=native fv=3 scalar=4 amps=1024 plen=161 params=err=0.0015143954660743475 digest=91de1867e2810392b6f64565a374da800b9beb793b501ae15186493a590ab4ac
 GOLDEN1 scenario=generic-rss rank=1 stage=2 block=7 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-rss rank=1 stage=2 gain=0.99480783939361572
-GOLDEN1 scenario=generic-rss rank=1 stage=3 block=4 codec=native fv=3 scalar=4 amps=1024 plen=141 params=err=0.0031171981245279312 digest=b7ae33f3af5dd7699bbc739c2b562fd18bd5ee61dbda2f478b5a55714b159101
-GOLDEN1 scenario=generic-rss rank=1 stage=3 block=5 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0031171981245279312 digest=332f5c10f382ad872c24da7f6713a490ee0bb83ea33628db4a5717741137fa29
-GOLDEN1 scenario=generic-rss rank=1 stage=3 block=6 codec=native fv=3 scalar=4 amps=1024 plen=141 params=err=0.0031171981245279312 digest=b7ae33f3af5dd7699bbc739c2b562fd18bd5ee61dbda2f478b5a55714b159101
+GOLDEN1 scenario=generic-rss rank=1 stage=2 gain=0.99474859237670898
+GOLDEN1 scenario=generic-rss rank=1 stage=3 block=4 codec=native fv=3 scalar=4 amps=1024 plen=141 params=err=0.0031173690222203732 digest=88902f88b3b71a012697aa2aa1a09a14fcb5ef23dbdcc38176185de64f7ee053
+GOLDEN1 scenario=generic-rss rank=1 stage=3 block=5 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0031173690222203732 digest=f9518761fca089ea272e2309b5a50c3eeb7d1f6a173c94dcceb6fed66c60b45c
+GOLDEN1 scenario=generic-rss rank=1 stage=3 block=6 codec=native fv=3 scalar=4 amps=1024 plen=141 params=err=0.0031173690222203732 digest=88902f88b3b71a012697aa2aa1a09a14fcb5ef23dbdcc38176185de64f7ee053
 GOLDEN1 scenario=generic-rss rank=1 stage=3 block=7 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-rss rank=1 stage=3 gain=0.98812681436538696
-GOLDEN1 scenario=generic-tri rank=0 stage=0 block=0 codec=native fv=3 scalar=4 amps=1024 plen=92 params=err=0.0018462844891473651 digest=37aeb6ebf96a1d3c93777d6856558f152300844477be326334b1c856cedbbf0b
+GOLDEN1 scenario=generic-rss rank=1 stage=3 gain=0.98807263374328613
+GOLDEN1 scenario=generic-tri rank=0 stage=0 block=0 codec=native fv=3 scalar=4 amps=1024 plen=92 params=err=0.001846235478296876 digest=a3461c6fe429da43e5e8093417e15e3fbe70b35e01c0a3859843bc3ab1a38fd4
 GOLDEN1 scenario=generic-tri rank=0 stage=0 block=2 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-tri rank=0 stage=0 block=4 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0018462844891473651 digest=6cf6b934d19573927a98e10d9b833d99a279e787055bfea077d535d04f8b24f5
+GOLDEN1 scenario=generic-tri rank=0 stage=0 block=4 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.001846235478296876 digest=88300d181de915c555b54e27c913da6f4b4b9e451d7fe19d8b051899418b6a18
 GOLDEN1 scenario=generic-tri rank=0 stage=0 block=6 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-tri rank=0 stage=0 gain=1.0011298656463623
-GOLDEN1 scenario=generic-tri rank=0 stage=1 block=0 codec=native fv=3 scalar=4 amps=1024 plen=165 params=err=0.00089777825633063912 digest=861480fa59aeca6be210568a2bf3f81dd668eb174e008a8e852fd0666834066e
-GOLDEN1 scenario=generic-tri rank=0 stage=1 block=1 codec=native fv=3 scalar=4 amps=1024 plen=165 params=err=0.00089777825633063912 digest=861480fa59aeca6be210568a2bf3f81dd668eb174e008a8e852fd0666834066e
-GOLDEN1 scenario=generic-tri rank=0 stage=1 block=2 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.00089777825633063912 digest=f19ef30ffd237ed7bf680de745178ed85c3c6f895c00f785e751f016e1d9b90c
+GOLDEN1 scenario=generic-tri rank=0 stage=0 gain=1.0011564493179321
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=0 codec=native fv=3 scalar=4 amps=1024 plen=165 params=err=0.00089777266839519143 digest=e97dda287f396eab80dc14cab30297c17282e09596b4a1a5e4018fb66dd1488a
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=1 codec=native fv=3 scalar=4 amps=1024 plen=165 params=err=0.00089777266839519143 digest=e97dda287f396eab80dc14cab30297c17282e09596b4a1a5e4018fb66dd1488a
+GOLDEN1 scenario=generic-tri rank=0 stage=1 block=2 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.00089777266839519143 digest=54833bea023157e54090c2124d9e150fecd078ec018ea7a93592a8c3096f1e64
 GOLDEN1 scenario=generic-tri rank=0 stage=1 block=3 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-tri rank=0 stage=1 gain=0.99882680177688599
-GOLDEN1 scenario=generic-tri rank=0 stage=2 block=0 codec=native fv=3 scalar=4 amps=1024 plen=188 params=err=0.00093278783606365323 digest=745b80562294072bba7deeb886516002f531146526fe67c7ee6ae6bc45600d16
+GOLDEN1 scenario=generic-tri rank=0 stage=1 gain=0.99883300065994263
+GOLDEN1 scenario=generic-tri rank=0 stage=2 block=0 codec=native fv=3 scalar=4 amps=1024 plen=188 params=err=0.0009327501174993813 digest=055c24e508c666147ca39217d948b7c6a1676bfd26ea7f65b8682bb6e45ba2ac
 GOLDEN1 scenario=generic-tri rank=0 stage=2 block=2 codec=raw fv=3 scalar=4 amps=1024 plen=8192 params=raw digest=39c5474aeeef14e5bd4cbb8a8b07bc99bad16ea5ac285d40cb29687a7fb7efdf
-GOLDEN1 scenario=generic-tri rank=0 stage=2 block=4 codec=native fv=3 scalar=4 amps=1024 plen=188 params=err=0.00093278783606365323 digest=745b80562294072bba7deeb886516002f531146526fe67c7ee6ae6bc45600d16
+GOLDEN1 scenario=generic-tri rank=0 stage=2 block=4 codec=native fv=3 scalar=4 amps=1024 plen=188 params=err=0.0009327501174993813 digest=055c24e508c666147ca39217d948b7c6a1676bfd26ea7f65b8682bb6e45ba2ac
 GOLDEN1 scenario=generic-tri rank=0 stage=2 block=6 codec=raw fv=3 scalar=4 amps=1024 plen=8192 params=raw digest=39c5474aeeef14e5bd4cbb8a8b07bc99bad16ea5ac285d40cb29687a7fb7efdf
-GOLDEN1 scenario=generic-tri rank=0 stage=2 gain=1.0020442008972168
-GOLDEN1 scenario=generic-tri rank=0 stage=3 block=0 codec=native fv=3 scalar=4 amps=1024 plen=158 params=err=0.0025845938362181187 digest=da060aecb62ea31250b165f45205749d970106bbb12fb784b77034609678be02
-GOLDEN1 scenario=generic-tri rank=0 stage=3 block=1 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0025845938362181187 digest=8804ea2d006bc2f3ec6a82db6d160799b7ea93999797bda4124140f44f4b567c
-GOLDEN1 scenario=generic-tri rank=0 stage=3 block=2 codec=native fv=3 scalar=4 amps=1024 plen=158 params=err=0.0025845938362181187 digest=da060aecb62ea31250b165f45205749d970106bbb12fb784b77034609678be02
+GOLDEN1 scenario=generic-tri rank=0 stage=2 gain=1.0020846128463745
+GOLDEN1 scenario=generic-tri rank=0 stage=3 block=0 codec=native fv=3 scalar=4 amps=1024 plen=158 params=err=0.0025844175834208727 digest=c8677f360fc8cd27d51e568788ced8024a309bcbd6e8d157dd4e83cc8e5a192f
+GOLDEN1 scenario=generic-tri rank=0 stage=3 block=1 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0025844175834208727 digest=3dc9af6604431dcf7a4b711a65c17adf28105ede016000de64f1b9818f8a2eed
+GOLDEN1 scenario=generic-tri rank=0 stage=3 block=2 codec=native fv=3 scalar=4 amps=1024 plen=158 params=err=0.0025844175834208727 digest=c8677f360fc8cd27d51e568788ced8024a309bcbd6e8d157dd4e83cc8e5a192f
 GOLDEN1 scenario=generic-tri rank=0 stage=3 block=3 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-tri rank=0 stage=3 gain=1.0035645961761475
+GOLDEN1 scenario=generic-tri rank=0 stage=3 gain=1.0036330223083496
 GOLDEN1 scenario=generic-tri rank=1 stage=0 block=1 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=generic-tri rank=1 stage=0 block=3 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=generic-tri rank=1 stage=0 block=5 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=generic-tri rank=1 stage=0 block=7 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-tri rank=1 stage=0 gain=1.0011298656463623
+GOLDEN1 scenario=generic-tri rank=1 stage=0 gain=1.0011564493179321
 GOLDEN1 scenario=generic-tri rank=1 stage=1 block=4 codec=raw fv=3 scalar=4 amps=1024 plen=8192 params=raw digest=26c5a2c1f7ae7dfa992d5a24ab176f66ea018f78c5d3f48816954de22ac1a915
 GOLDEN1 scenario=generic-tri rank=1 stage=1 block=5 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=generic-tri rank=1 stage=1 block=6 codec=raw fv=3 scalar=4 amps=1024 plen=8192 params=raw digest=26c5a2c1f7ae7dfa992d5a24ab176f66ea018f78c5d3f48816954de22ac1a915
 GOLDEN1 scenario=generic-tri rank=1 stage=1 block=7 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-tri rank=1 stage=1 gain=0.99882680177688599
-GOLDEN1 scenario=generic-tri rank=1 stage=2 block=1 codec=native fv=3 scalar=4 amps=1024 plen=188 params=err=0.00093278783606365323 digest=745b80562294072bba7deeb886516002f531146526fe67c7ee6ae6bc45600d16
+GOLDEN1 scenario=generic-tri rank=1 stage=1 gain=0.99883300065994263
+GOLDEN1 scenario=generic-tri rank=1 stage=2 block=1 codec=native fv=3 scalar=4 amps=1024 plen=188 params=err=0.0009327501174993813 digest=055c24e508c666147ca39217d948b7c6a1676bfd26ea7f65b8682bb6e45ba2ac
 GOLDEN1 scenario=generic-tri rank=1 stage=2 block=3 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-tri rank=1 stage=2 block=5 codec=native fv=3 scalar=4 amps=1024 plen=188 params=err=0.00093278783606365323 digest=745b80562294072bba7deeb886516002f531146526fe67c7ee6ae6bc45600d16
+GOLDEN1 scenario=generic-tri rank=1 stage=2 block=5 codec=native fv=3 scalar=4 amps=1024 plen=188 params=err=0.0009327501174993813 digest=055c24e508c666147ca39217d948b7c6a1676bfd26ea7f65b8682bb6e45ba2ac
 GOLDEN1 scenario=generic-tri rank=1 stage=2 block=7 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-tri rank=1 stage=2 gain=1.0020442008972168
-GOLDEN1 scenario=generic-tri rank=1 stage=3 block=4 codec=native fv=3 scalar=4 amps=1024 plen=158 params=err=0.0025845938362181187 digest=da060aecb62ea31250b165f45205749d970106bbb12fb784b77034609678be02
-GOLDEN1 scenario=generic-tri rank=1 stage=3 block=5 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0025845938362181187 digest=8804ea2d006bc2f3ec6a82db6d160799b7ea93999797bda4124140f44f4b567c
-GOLDEN1 scenario=generic-tri rank=1 stage=3 block=6 codec=native fv=3 scalar=4 amps=1024 plen=158 params=err=0.0025845938362181187 digest=da060aecb62ea31250b165f45205749d970106bbb12fb784b77034609678be02
+GOLDEN1 scenario=generic-tri rank=1 stage=2 gain=1.0020846128463745
+GOLDEN1 scenario=generic-tri rank=1 stage=3 block=4 codec=native fv=3 scalar=4 amps=1024 plen=158 params=err=0.0025844175834208727 digest=c8677f360fc8cd27d51e568788ced8024a309bcbd6e8d157dd4e83cc8e5a192f
+GOLDEN1 scenario=generic-tri rank=1 stage=3 block=5 codec=native fv=3 scalar=4 amps=1024 plen=20 params=err=0.0025844175834208727 digest=3dc9af6604431dcf7a4b711a65c17adf28105ede016000de64f1b9818f8a2eed
+GOLDEN1 scenario=generic-tri rank=1 stage=3 block=6 codec=native fv=3 scalar=4 amps=1024 plen=158 params=err=0.0025844175834208727 digest=c8677f360fc8cd27d51e568788ced8024a309bcbd6e8d157dd4e83cc8e5a192f
 GOLDEN1 scenario=generic-tri rank=1 stage=3 block=7 codec=zero fv=3 scalar=4 amps=1024 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-GOLDEN1 scenario=generic-tri rank=1 stage=3 gain=1.0035645961761475
+GOLDEN1 scenario=generic-tri rank=1 stage=3 gain=1.0036330223083496
 GOLDEN1 scenario=phase-rss rank=0 stage=0 block=0 codec=index_template fv=3 scalar=4 amps=65536 plen=164 params=raw digest=704c09a6c9f746c3284ac4165f8e888f00dea20caa5cdc87fa5c7c11ecd09d33
 GOLDEN1 scenario=phase-rss rank=0 stage=0 block=1 codec=index_template fv=3 scalar=4 amps=65536 plen=164 params=raw digest=704c09a6c9f746c3284ac4165f8e888f00dea20caa5cdc87fa5c7c11ecd09d33
 GOLDEN1 scenario=phase-rss rank=0 stage=0 block=10 codec=zero fv=3 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
@@ -594,22 +594,22 @@ GOLDENTRIAL scenario=alias-tri rank=1 stage=4 l2=0 angle=0 lognorm=0 exact=0 sto
 GOLDENTRIAL scenario=alias-tri rank=1 stage=5 l2=0 angle=0 lognorm=0 exact=0 stored=680
 GOLDENTRIAL scenario=alias-tri rank=1 stage=6 l2=0 angle=0 lognorm=0 exact=0 stored=680
 GOLDENTRIAL scenario=alias-tri rank=1 stage=7 l2=0 angle=0 lognorm=0 exact=0 stored=680
-GOLDENTRIAL scenario=generic-rss rank=0 stage=0 l2=0.0036927666078832942 angle=0.0025232370256150116 lognorm=0.00011121873291332609 exact=0 stored=282
-GOLDENTRIAL scenario=generic-rss rank=0 stage=1 l2=0.0097409205845666591 angle=0.0034093812383054227 lognorm=0.00013166514157677964 exact=0 stored=16894
-GOLDENTRIAL scenario=generic-rss rank=0 stage=2 l2=0.0097832488733947676 angle=0.0097720968391718111 lognorm=0.00016794225636467141 exact=0 stored=17224
-GOLDENTRIAL scenario=generic-rss rank=0 stage=3 l2=0.026551626705047845 angle=0.024792667252911096 lognorm=0.0002603030899059968 exact=0 stored=816
-GOLDENTRIAL scenario=generic-rss rank=1 stage=0 l2=0.0036927666078832942 angle=0.0025232370256150116 lognorm=0.00011121873291332609 exact=0 stored=282
-GOLDENTRIAL scenario=generic-rss rank=1 stage=1 l2=0.0097409205845666591 angle=0.0034093812383054227 lognorm=0.00013166514157677964 exact=0 stored=16894
-GOLDENTRIAL scenario=generic-rss rank=1 stage=2 l2=0.0097832488733947676 angle=0.0097720968391718111 lognorm=0.00016794225636467141 exact=0 stored=17224
-GOLDENTRIAL scenario=generic-rss rank=1 stage=3 l2=0.026551626705047845 angle=0.024792667252911096 lognorm=0.0002603030899059968 exact=0 stored=816
-GOLDENTRIAL scenario=generic-tri rank=0 stage=0 l2=0.0025312235217609933 angle=0.0020587677721937881 lognorm=0.00011126501751733224 exact=0 stored=292
-GOLDENTRIAL scenario=generic-tri rank=0 stage=1 l2=0.0053895065471983679 angle=0.0024251601014257042 lognorm=0.0001317673291887144 exact=0 stored=16922
-GOLDENTRIAL scenario=generic-tri rank=0 stage=2 l2=0.0047126305366992386 angle=0.0027968078874624478 lognorm=0.00016798746078479463 exact=0 stored=17332
-GOLDENTRIAL scenario=generic-tri rank=0 stage=3 l2=0.010175573841427747 angle=0.01009825673724858 lognorm=0.00026014502498582519 exact=0 stored=884
-GOLDENTRIAL scenario=generic-tri rank=1 stage=0 l2=0.0025312235217609933 angle=0.0020587677721937881 lognorm=0.00011126501751733224 exact=0 stored=292
-GOLDENTRIAL scenario=generic-tri rank=1 stage=1 l2=0.0053895065471983679 angle=0.0024251601014257042 lognorm=0.0001317673291887144 exact=0 stored=16922
-GOLDENTRIAL scenario=generic-tri rank=1 stage=2 l2=0.0047126305366992386 angle=0.0027968078874624478 lognorm=0.00016798746078479463 exact=0 stored=17332
-GOLDENTRIAL scenario=generic-tri rank=1 stage=3 l2=0.010175573841427747 angle=0.01009825673724858 lognorm=0.00026014502498582519 exact=0 stored=884
+GOLDENTRIAL scenario=generic-rss rank=0 stage=0 l2=0.0036927795000494946 angle=0.0025232564812073875 lognorm=0.0001113680058622087 exact=0 stored=282
+GOLDENTRIAL scenario=generic-rss rank=0 stage=1 l2=0.0097409255789089547 angle=0.0034094012771342368 lognorm=0.0001316610017676306 exact=0 stored=16894
+GOLDENTRIAL scenario=generic-rss rank=0 stage=2 l2=0.0097832178638534873 angle=0.0097720651928908386 lognorm=0.00016793778122995855 exact=0 stored=17224
+GOLDENTRIAL scenario=generic-rss rank=0 stage=3 l2=0.026551700782288513 angle=0.024792729321955573 lognorm=0.00026016807891357502 exact=0 stored=816
+GOLDENTRIAL scenario=generic-rss rank=1 stage=0 l2=0.0036927795000494946 angle=0.0025232564812073875 lognorm=0.0001113680058622087 exact=0 stored=282
+GOLDENTRIAL scenario=generic-rss rank=1 stage=1 l2=0.0097409255789089547 angle=0.0034094012771342368 lognorm=0.0001316610017676306 exact=0 stored=16894
+GOLDENTRIAL scenario=generic-rss rank=1 stage=2 l2=0.0097832178638534873 angle=0.0097720651928908386 lognorm=0.00016793778122995855 exact=0 stored=17224
+GOLDENTRIAL scenario=generic-rss rank=1 stage=3 l2=0.026551700782288513 angle=0.024792729321955573 lognorm=0.00026016807891357502 exact=0 stored=816
+GOLDENTRIAL scenario=generic-tri rank=0 stage=0 l2=0.0025312294251014721 angle=0.0020587772936238799 lognorm=0.00011125291804867573 exact=0 stored=292
+GOLDENTRIAL scenario=generic-tri rank=0 stage=1 l2=0.005389506331192194 angle=0.0024251438572510217 lognorm=0.00013169271223188115 exact=0 stored=16922
+GOLDENTRIAL scenario=generic-tri rank=0 stage=2 l2=0.0047126135594991302 angle=0.0027967983725471607 lognorm=0.00016792069806083091 exact=0 stored=17332
+GOLDENTRIAL scenario=generic-tri rank=0 stage=3 l2=0.010175543781577449 angle=0.010098223924485419 lognorm=0.0002603575660506861 exact=0 stored=884
+GOLDENTRIAL scenario=generic-tri rank=1 stage=0 l2=0.0025312294251014721 angle=0.0020587772936238799 lognorm=0.00011125291804867573 exact=0 stored=292
+GOLDENTRIAL scenario=generic-tri rank=1 stage=1 l2=0.005389506331192194 angle=0.0024251438572510217 lognorm=0.00013169271223188115 exact=0 stored=16922
+GOLDENTRIAL scenario=generic-tri rank=1 stage=2 l2=0.0047126135594991302 angle=0.0027967983725471607 lognorm=0.00016792069806083091 exact=0 stored=17332
+GOLDENTRIAL scenario=generic-tri rank=1 stage=3 l2=0.010175543781577449 angle=0.010098223924485419 lognorm=0.0002603575660506861 exact=0 stored=884
 GOLDENTRIAL scenario=phase-rss rank=0 stage=0 l2=6.6640027987176797e-08 angle=5.6236132127370254e-08 lognorm=-4.5619440932908199e-08 exact=0 stored=976
 GOLDENTRIAL scenario=phase-rss rank=0 stage=1 l2=2.1073427778533075e-08 angle=1.4901164704719261e-08 lognorm=1.1404847223752052e-08 exact=0 stored=2944
 GOLDENTRIAL scenario=phase-rss rank=0 stage=2 l2=0 angle=0 lognorm=0 exact=0 stored=2944

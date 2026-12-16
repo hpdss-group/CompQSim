@@ -77,11 +77,11 @@ compqsim::CompressionStageConfig lossy_config(std::uint64_t block_qubits, std::s
   config.rank_count = ranks;
   config.numeric_bound = compqsim::compression::numeric_bound(
       static_cast<std::uint32_t>(block_qubits), held, ranks);
-  const auto offers = compqsim::stage_fidelity::make_stage_offers(
-      0.001, controller, proposal, 1, config.numeric_bound);
-  REQUIRE(offers.has_value());
-  config.offer = offers->window;
-  config.affine = offers->affine;
+  const auto affine = compqsim::stage_fidelity::make_affine_offer(
+      controller, proposal, config.numeric_bound);
+  REQUIRE(affine.has_value());
+  config.offer = proposal.window;
+  config.affine = *affine;
   config.energy_lower_bound = std::exp(controller.used_log_norm_lower());
   config.amplitudes = amplitudes;
   return config;
@@ -278,11 +278,11 @@ TEST_CASE("ledger rejects template candidate and reuses the prepared generic pac
   config.blocks_per_group = 1;
   config.rank_count = 1;
   config.numeric_bound = compqsim::compression::numeric_bound(16, 1, 1);
-  const auto offers = compqsim::stage_fidelity::make_stage_offers(
-      1e-8, controller, trial, 1, config.numeric_bound);
-  REQUIRE(offers.has_value());
-  config.offer = offers->window;
-  config.affine = offers->affine;
+  const auto affine = compqsim::stage_fidelity::make_affine_offer(
+      controller, trial, config.numeric_bound);
+  REQUIRE(affine.has_value());
+  config.offer = trial.window;
+  config.affine = *affine;
   config.amplitudes = n;
   config.energy_lower_bound = 1.0;
 

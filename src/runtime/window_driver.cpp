@@ -166,7 +166,7 @@ namespace {
 struct StagePreparation {
   compression::TrialProposal proposal;
   bool exact_fallback = false;
-  std::optional<stage_fidelity::StageOffers> stage_offers;
+  std::optional<stage_fidelity::AffineOffer> affine;
   std::string offers_error;
   std::string stage_bound_error;
   std::uint64_t stage_bmax = 0;
@@ -189,8 +189,7 @@ StagePreparation prepare_stage(
   proposal = native_codec ? controller.proposal() : compression::TrialProposal{};
   // Probe the certified stage quote before mode selection. When the
   // envelope cannot be constructed at this budget, run the exact stage
-  // instead: delta (the cumulative loss limit) is retained and only tau is
-  // zeroed. This is a pure function of the plan, options and the globally
+  // instead. This is a pure function of the plan, options and the globally
   // reduced controller state, so every rank decides identically without a
   // new collective. Domain violations are deferred into the reservation
   // error path below, preserving the coordinated failure.
@@ -211,18 +210,17 @@ StagePreparation prepare_stage(
     try {
       if (!prepared.stage_bound_error.empty())
         throw std::logic_error(prepared.stage_bound_error);
-      prepared.stage_offers = stage_fidelity::make_stage_offers(
-          options.fidelity_error_budget, controller, proposal, plan.stages.size(),
-          prepared.stage_numeric_bound);
-      if (!prepared.stage_offers) {
+      prepared.affine = stage_fidelity::make_affine_offer(
+          controller, proposal, prepared.stage_numeric_bound);
+      if (!prepared.affine) {
         prepared.exact_fallback = true;
         proposal.exact = true;
-        proposal.tau = 0.0;
+        proposal.window = {};
         if (me == 0)
           std::fprintf(stderr,
-                       "STAGE_EXACT_FALLBACK stage=%zu budget=%.17g delta=%.17g: "
+                       "STAGE_EXACT_FALLBACK stage=%zu budget=%.17g: "
                        "certified envelope not constructible\n",
-                       si, options.fidelity_error_budget, proposal.delta);
+                       si, options.fidelity_error_budget);
       }
     } catch (const std::exception& error) {
       prepared.offers_error = error.what();
@@ -323,7 +321,7 @@ void commit_stage(const StageCommitParams& params) {
   trial.stage = si;
   trial.exact = proposal.exact;
   trial.exact_fallback = params.exact_fallback;
-  trial.tau = proposal.tau;
+  trial.tau = std::sqrt(proposal.window.direction);
   trial.relative_l2 = quality.relative_l2;
   trial.angle = quality.alpha;
   trial.log_norm = quality.log_norm;
@@ -446,7 +444,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         stage_start);
     auto& proposal = prepared.proposal;
     const bool exact_fallback = prepared.exact_fallback;
-    auto& stage_offers = prepared.stage_offers;
     auto& offers_error = prepared.offers_error;
     auto& stage_bound_error = prepared.stage_bound_error;
     const std::uint64_t stage_bmax = prepared.stage_bmax;
@@ -503,8 +500,8 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         if (!offers_error.empty())
           throw std::logic_error(offers_error);
         if (!proposal.exact) {
-          stage_config.offer = stage_offers->window;
-          stage_config.affine = stage_offers->affine;
+          stage_config.offer = proposal.window;
+          stage_config.affine = *prepared.affine;
           stage_config.energy_lower_bound = std::exp(controller.used_log_norm_lower());
           stage_config.amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
         }

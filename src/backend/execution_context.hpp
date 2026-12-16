@@ -56,7 +56,7 @@ struct CompressionStageConfig {
   std::uint64_t blocks_per_group = 0;
   int rank_count = 1;
   bool exact = true;
-  stage_fidelity::StructureOffer offer{0., 1., 1.};
+  compression::WindowOffer offer;
   stage_fidelity::AffineOffer affine;
   double energy_lower_bound = 0.;
   std::uint64_t amplitudes = 0;

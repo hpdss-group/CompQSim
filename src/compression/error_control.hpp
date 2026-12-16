@@ -53,10 +53,14 @@ StageQuality finish_quality(const QualityMoments& global_moments,
                             double global_residual,
                             const NumericBound& bound);
 
+struct WindowOffer {
+  double direction = 0.0, norm_lo = 1.0, norm_hi = 1.0;
+};
+
 struct TrialProposal {
-  std::size_t stage = 0;  // zero based; only commit advances this index
-  double tau = 0.0;
-  double delta = 0.0;
+  double log_overlap_floor = 0.0;
+  double log_norm_ceiling = 0.0;
+  WindowOffer window;
   bool exact = true;
 };
 
@@ -82,13 +86,11 @@ class ErrorController {
   double used_log_norm_upper() const noexcept { return used_log_norm_upper_; }
 
  private:
-  double stage_loss_limit() const noexcept;
-  bool satisfies_lower_budget(double lower_log_overlap, double delta) const;
-  bool accepts_interval(double alpha, double lower, double upper) const;
+  TrialProposal remaining_offer() const;
 
   FidelityStrategy strategy_;
   double loss_;
-  double angle_cap_;
+  TrialProposal offer_;
   std::size_t stage_count_;
   std::size_t completed_stages_ = 0;
   double used_angle_ = 0.0;

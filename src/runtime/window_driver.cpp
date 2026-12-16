@@ -157,8 +157,9 @@ StageOwnerPricing price_stage_owners(
 
 namespace {
 
-// 单 stage 准备结果(纯本地计算):模式、数值界、报价、别名调度与计价。
-// 集体(阶段预订的 allreduce_and、取包交换)仍由驱动在原时点发起;
+// 单 stage 本地准备结果(纯本地计算,无集体):模式、数值界、报价与
+// 别名调度。全局 Alias 收集、本地计价与预订、协调归约、按需取包按
+// execute_distributed 的显式阶段序在其后依次发生(见主循环注释);
 // cross_card.distribution 由驱动指回 next_distribution。
 struct StagePreparation {
   compression::TrialProposal proposal;
@@ -171,17 +172,12 @@ struct StagePreparation {
   StageMode mode = StageMode::kRaw;
   std::optional<pauli_orbit::GroupSchedule> group_order;
   CrossCardAliasPlan cross_card;
-  std::vector<std::pair<BlockId, BlockId>> alias_table_refs;
-  std::vector<std::pair<BlockId, int>> stage_owner_requests;
-  std::string stage_owner_error;
-  std::uint64_t stage_owner_increment = 0;
 };
 
 StagePreparation prepare_stage(
     const ExecutionPlan& plan, std::size_t si, int R,
     int me, bool native_codec, const compression::ErrorController& controller,
-    const Options& options, CompressedState& state, const StageDistribution& current,
-    const StageDistribution& next_distribution, const BlockGroupIterator& it,
+    const Options& options, const BlockGroupIterator& it,
     const pauli_orbit::Mask& orbit_mask,
     std::chrono::steady_clock::time_point& stage_start) {
   const Stage& stage = plan.stages[si];
@@ -248,24 +244,9 @@ StagePreparation prepare_stage(
       cross_card.block_xor = orbit_mask.flip >> b;
     }
   }
-  // 阶段计时起点保持原位:探针不计入、计价计入(与拆分前一致)。
+  // 阶段计时起点保持原位:探针不计入、其后收集/计价/预订/取包计入
+  // (与拆分前一致墙钟来源)。
   stage_start = std::chrono::steady_clock::now();
-  if (prepared.mode != StageMode::kRaw && R > 1) {
-    const auto alias_table = build_alias_table(state);
-    // The executor of the alias block's group this stage is the rank that
-    // will reload it; fetch each remote owner only to that rank. The fetch
-    // itself happens after the stage reservation below succeeds: the
-    // cross-card host increment (new receive leases + frames coexist with
-    // the still-held previous owners until replacement) is charged
-    // against the host room first and folded into the existing collective
-    // reservation instead of adding a new collective.
-    StageOwnerPricing pricing = price_stage_owners(
-        alias_table, current, next_distribution, state, options, plan.layout, me);
-    prepared.alias_table_refs = std::move(pricing.local_refs);
-    prepared.stage_owner_requests = std::move(pricing.requests);
-    prepared.stage_owner_increment = pricing.increment;
-    prepared.stage_owner_error = std::move(pricing.error);
-  }
   return prepared;
 }
 
@@ -448,11 +429,21 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     context.set_valid_range(bpg << b);
     auto next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
     std::chrono::steady_clock::time_point stage_start;
-    // 阶段准备(纯本地):模式/数值界/报价/别名调度与计价;集体仍在下方
-    // 预订与取包时点由驱动发起,stage_start 在计价前打点(见 prepare_stage)。
+    // Stage phase order (collectives only where noted; every rank follows
+    // the same sequence, including ranks with no alias records):
+    //   1 local preparation (prepare_stage, pure local; stage_start set
+    //     at its end, so later phases count into the stage wall time)
+    //   2 global alias gather (build_alias_table; collective even when
+    //     this rank's table is empty, Native multi-rank stages only)
+    //   3 local pricing + reservation (price_stage_owners, then the
+    //     candidate/begin-stage checks inside the reservation try below)
+    //   4 coordination reduction (the reservation allreduce_and, as before)
+    //   5 on-demand owner fetch (exchange, only with remote requests)
+    //   6 window execution (run_window_pipeline) and stage commit
+    //     (commit_stage quality/audit/count reductions, unchanged)
     StagePreparation prepared = prepare_stage(
-        plan, si, R, me, native_codec, controller, options, state, current,
-        next_distribution, it, orbit_mask, stage_start);
+        plan, si, R, me, native_codec, controller, options, it, orbit_mask,
+        stage_start);
     auto& proposal = prepared.proposal;
     const bool exact_fallback = prepared.exact_fallback;
     auto& stage_offers = prepared.stage_offers;
@@ -464,10 +455,26 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     auto& group_order = prepared.group_order;
     auto& cross_card = prepared.cross_card;
     cross_card.distribution = &next_distribution;
-    auto& alias_table_refs = prepared.alias_table_refs;
-    auto& stage_owner_requests = prepared.stage_owner_requests;
-    auto& stage_owner_error = prepared.stage_owner_error;
-    const std::uint64_t stage_owner_increment = prepared.stage_owner_increment;
+    // Phase 2+3 (alias gather/pricing): the executor of an alias block's
+    // group this stage reloads it, so each remote owner is fetched only to
+    // that rank. The fetch itself happens in phase 5 after the reservation
+    // reduction succeeds; the cross-card host increment (new receive
+    // leases + frames coexist with still-held previous owners until
+    // replacement) is priced here (locally) and folded into the phase-4
+    // reservation instead of adding a new collective.
+    std::vector<std::pair<BlockId, BlockId>> alias_table_refs;
+    std::vector<std::pair<BlockId, int>> stage_owner_requests;
+    std::string stage_owner_error;
+    std::uint64_t stage_owner_increment = 0;
+    if (mode != StageMode::kRaw && R > 1) {
+      const auto alias_table = build_alias_table(state);
+      StageOwnerPricing pricing = price_stage_owners(
+          alias_table, current, next_distribution, state, options, plan.layout, me);
+      alias_table_refs = std::move(pricing.local_refs);
+      stage_owner_requests = std::move(pricing.requests);
+      stage_owner_increment = pricing.increment;
+      stage_owner_error = std::move(pricing.error);
+    }
     compression::NumericBound stage_bound;
     std::unique_ptr<CompressedState> candidate;
     if (mode != StageMode::kRaw) {
@@ -509,12 +516,15 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       } catch (const std::exception& error) {
         reservation_error = error.what();
       }
+      // Phase 4: coordination reduction over the local reservation outcomes.
       if (!communication::allreduce_and(reservation_error.empty())) {
         throw UniformConfigError("stage quality reservation failed: " +
             (reservation_error.empty() ? std::string("peer rank resource limit") : reservation_error));
       }
     }
     CompressedState& destination = mode != StageMode::kRaw ? *candidate : state;
+    // Phase 5: on-demand remote owner fetch (exchange collective; every
+    // rank enters begin() with the same derived request list).
     if (mode != StageMode::kRaw && R > 1) {
       std::vector<compression::CompressedBlock> owners;
       if (!stage_owner_requests.empty())
@@ -535,6 +545,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           attempt_order ? attempt_order->local_xor() : 0);
     }
     context.configure_cross_card_alias(cross_card.active && mode == StageMode::kNativeLossy);
+    // Phase 6: window execution, then the stage commit reductions below.
     const auto packet_totals = run_window_pipeline(
         it, prep, current, state, destination, options, context, exchange, scheduler,
         si, mode, attempt_order,

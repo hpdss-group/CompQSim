@@ -10,7 +10,9 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/packet_forecast.hpp"
 #include "runtime/reload_group.hpp"
+#include "state/compressed_state.hpp"
 
 namespace compqsim {
 
@@ -36,6 +38,20 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
   }
   if (!(input_reconstruction_gain_ > 0.0f) || !std::isfinite(input_reconstruction_gain_)) {
     throw_invalid("GroupOperation: input reconstruction gain must be finite and positive");
+  }
+  // Price only this rank's share, rounded up to a whole group. Real
+  // admission still checks each allocation against the local live budget.
+  auto& pool = memory::MemoryManager::instance();
+  constexpr unsigned b = compression::template_wire::kFactorCount;
+  if (prefer_device_output && blocks_per_group > 1 && it.layout().block_qubits == b &&
+      options.codec == compression::kCodecNative && pool.device_allocator(options.device_id)) {
+    const auto ranks = source ? source->shard_size() : 1;
+    const auto groups = 1 + (it.group_count() - 1) / ranks;
+    const auto n = static_cast<unsigned>(it.layout().num_qubits);
+    const schedule_cost::PacketModel model{options.fidelity_error_budget};
+    const auto bytes = model.estimate({n - b, b, false}, b, false, false, true).group;
+    batch_allocations_ = pool.device_usage(options.device_id, options.device_memory_budget_mb)
+                             .room_bytes() >= bytes * blocks_per_group * groups;
   }
   context_->select_group_workspace(workspace_bank_);
   ids_ = submit_group_reload(context, inputs, source);
@@ -126,7 +142,8 @@ bool GroupOperation::advance(GroupOperation* successor) {
       } else {
         if (prefer_device_output_) {
           block.payload = manager.try_allocate_device(encoded.meta.payload_len, options_->device_id,
-                                                      options_->device_memory_budget_mb);
+                                                      options_->device_memory_budget_mb,
+                                                      batch_allocations_ ? remaining : 1);
         }
         if (block.payload.null()) {
           block.payload = manager.allocate_payload(encoded.meta.payload_len);
@@ -186,6 +203,7 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       options_(other.options_),
       context_(other.context_),
       prefer_device_output_(other.prefer_device_output_),
+      batch_allocations_(other.batch_allocations_),
       ids_(std::move(other.ids_)),
       outputs_(std::move(other.outputs_)),
       block_bytes_(other.block_bytes_),

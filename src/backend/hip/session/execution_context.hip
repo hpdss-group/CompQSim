@@ -58,6 +58,53 @@ namespace {
 
 using namespace context_planning;
 
+// Idle memory buys the same amount of physical and quota headroom. Live
+// packets and unused segments of a partly leased page remain fully charged.
+struct DeviceAdmission {
+  std::uint64_t occupied, budget, reclaimable, room;
+  bool fits(std::uint64_t required) const { return required <= room; }
+};
+
+DeviceAdmission device_admission(const Options& options) {
+  auto& pool = memory::MemoryManager::instance();
+  const auto occupied = pool.device_occupied_bytes(options.device_id);
+  const auto idle = pool.reclaimable_bytes(options.device_id);
+  const auto budget = options.device_memory_budget_mb
+      ? std::uint64_t(options.device_memory_budget_mb) << 20
+      : std::numeric_limits<std::uint64_t>::max();
+  std::size_t free = 0, total = 0;
+  hip_check(hipMemGetInfo(&free, &total), "query workspace capacity");
+  const memory::DeviceUsage retained{occupied - idle, budget};
+  return {occupied, budget, idle,
+          std::min(retained.room_bytes(), memory::physical_room(free + idle, total))};
+}
+
+struct PacketCopies {
+  struct Copy {
+    const unsigned char* src;
+    unsigned char* dst;
+    std::uint32_t bytes;
+  } items[backend::hip::PlanarCodec::kNativeBatchBlocks];
+};
+
+__global__ void copy_packets(PacketCopies copies) {
+  const auto item = copies.items[blockIdx.y];
+  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const auto stride = gridDim.x * blockDim.x;
+  if ((reinterpret_cast<std::uintptr_t>(item.src) | reinterpret_cast<std::uintptr_t>(item.dst)) & 15u) {
+    for (auto i = tid; i < item.bytes; i += stride) item.dst[i] = item.src[i];
+    return;
+  }
+  const auto* src = static_cast<const unsigned char*>(__builtin_assume_aligned(item.src, 16));
+  auto* dst = static_cast<unsigned char*>(__builtin_assume_aligned(item.dst, 16));
+  for (auto i = tid; i < item.bytes / 16; i += stride)
+    __builtin_memcpy(dst + 16 * i, src + 16 * i, 16);
+  if (tid < item.bytes % 16) {
+    const auto i = item.bytes - 1 - tid;
+    dst[i] = src[i];
+  }
+}
+
 class HipExecutionContext : public ExecutionContext {
  public:
 #include "backend/hip/session/execution_context_lifecycle.inc"
@@ -105,15 +152,7 @@ std::uint64_t native_stage_traffic(const Stage& stage, const StateLayout& layout
 
 NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
   hip_check(hipSetDevice(options.device_id), "select device for group planning");
-  std::size_t free = 0, total = 0;
-  hip_check(hipMemGetInfo(&free, &total), "query workspace capacity");
-  auto room = memory::physical_room(free, total);
-  if (options.device_memory_budget_mb) {
-    const memory::DeviceUsage usage{
-        memory::MemoryManager::instance().device_occupied_bytes(options.device_id),
-        std::uint64_t(options.device_memory_budget_mb) << 20};
-    room = std::min(room, usage.room_bytes());
-  }
+  const auto room = device_admission(options).room;
   ExecutionPlan block;
   block.layout = StateLayout(16, 16);
   const std::vector<pauli_orbit::Mask> no_aliases;

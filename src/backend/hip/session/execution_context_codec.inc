@@ -6,7 +6,9 @@
     // 提交编码前先验组内槽位范围:越界槽位不得借阶段总界限串入相邻组。
     quality_state_.require_encode_slot(rank);
     [[maybe_unused]] const auto t0 = profile_now();
-    ensure_device_window();
+    // Prepared results belong to a window already bound to this device.
+    if (encode_window_.pending()) require_consumed();
+    else ensure_device_window();
     const std::uint64_t token = issue_result_token();
     const auto input = backend::hip::as_const(slot_view(rank));
     EncodedResult result;
@@ -82,7 +84,6 @@
       if (encoded.stats.raw_fallback) ++stats_.raw_fallbacks;
       host_submit_ms_ += ms_since(t0);
     }
-    report_ledger();
     return result;
   }
 
@@ -229,6 +230,7 @@
   void persist(const EncodedResult& result, std::byte* destination, std::uint64_t capacity) override {
     validate_persist(result, destination, capacity);
     if (result.meta.payload_len != 0) {
+      flush_packet_copies();
       [[maybe_unused]] const auto t0 = profile_now();
       staging_->download_wait(destination, result.meta.payload_len, result_source(result));
       if constexpr (kProfiling) {
@@ -236,7 +238,7 @@
         host_submit_ms_ += ms_since(t0);
       }
     }
-    result_consumed_ = true;
+    finish_persist();
   }
 
   void persist_to_device(const EncodedResult& result, void* destination,
@@ -244,11 +246,18 @@
     validate_persist(result, destination, capacity);
     if (result.meta.payload_len != 0) {
       [[maybe_unused]] const auto t0 = profile_now();
-      hip_check(hipMemcpyAsync(destination, result_source(result), result.meta.payload_len,
-                               hipMemcpyDeviceToDevice, stream_), "hipMemcpyAsync(D2D persist)");
+      if ((encode_window_.pending() || copy_count_) && result.from_encoded_io &&
+          result.meta.codec != compression::kCodecRaw) {
+        packet_copies_.items[copy_count_++] = {
+            static_cast<const unsigned char*>(result_source(result)),
+            static_cast<unsigned char*>(destination), result.meta.payload_len};
+      } else {
+        hip_check(hipMemcpyAsync(destination, result_source(result), result.meta.payload_len,
+                                 hipMemcpyDeviceToDevice, stream_), "hipMemcpyAsync(D2D persist)");
+      }
       if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
     }
-    result_consumed_ = true;
+    finish_persist();
   }
 
   void persist_async(const EncodedResult& result, std::byte* destination,
@@ -265,7 +274,7 @@
     }
     // A zero packet consumes the token without any memcpy. Nonzero source
     // reads are now queued on the same stream that the next codec use waits on.
-    result_consumed_ = true;
+    finish_persist();
   }
 
   bool poll_persists() override { return staging_->poll_all_downloads(); }

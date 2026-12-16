@@ -43,7 +43,7 @@
                     options_.codec == compression::kCodecNative;
       if (norm_audit_) audit_result_.allocate(sizeof(double));
       const bool lossy = compression::is_lossy_codec(options_.codec);
-      const auto admission = device_admission();
+      const auto admission = device_admission(options_);
       if (lossy)
         batch_width_ = select_batch_width(plan, admission, rank_count, orbit_masks);
       const auto profile = estimate_context_profile(

@@ -1,6 +1,32 @@
 // HipExecutionContext 分节片段:容量准入、账本发布、编解码器保障、槽位视图、资源释放、统一窗口结算与状态成员。
 // 由 execution_context.hip 在类体内按序包含,不可独立包含。
  private:
+  PacketCopies packet_copies_{};
+  unsigned copy_count_ = 0;
+
+  void finish_persist() {
+    // The last slot can also be Zero, Raw or spilled to host. Enqueue all
+    // preceding device writes before this window's scratch can be reused.
+    if (!encode_window_.pending() || copy_count_ == std::size(packet_copies_.items))
+      flush_packet_copies();
+    result_consumed_ = true;
+  }
+
+  void flush_packet_copies() {
+    if (!copy_count_) return;
+    [[maybe_unused]] const auto t0 = profile_now();
+    if (copy_count_ == 1) {
+      const auto& c = packet_copies_.items[0];
+      hip_check(hipMemcpyAsync(c.dst, c.src, c.bytes, hipMemcpyDeviceToDevice, stream_),
+                "hipMemcpyAsync(single packet)");
+    } else {
+      hipLaunchKernelGGL(copy_packets, dim3(8, copy_count_), dim3(256), 0, stream_, packet_copies_);
+      hip_check(hipGetLastError(), "batch packet persist");
+    }
+    copy_count_ = 0;
+    if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
+  }
+
   static std::uint64_t checked_sum(std::uint64_t a, std::uint64_t b) {
     if (b > std::numeric_limits<std::uint64_t>::max() - a) {
       throw std::overflow_error("compqsim: context memory size overflows");
@@ -14,33 +40,20 @@
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   }
 
-
-  struct DeviceAdmission {
-    std::uint64_t occupied, budget, available;
-    bool fits(std::uint64_t required) const noexcept {
-      return occupied <= budget && required <= budget - occupied && required <= available;
+  void require_device_capacity(std::uint64_t required, DeviceAdmission capacity) const {
+    if (required && capacity.fits(required) && capacity.room - required < capacity.reclaimable) {
+      const auto need = capacity.reclaimable - (capacity.room - required);
+      memory::MemoryManager::instance().reclaim_device_idle(options_.device_id, need);
+      capacity = device_admission(options_);
     }
-  };
-
-  DeviceAdmission device_admission() const {
-    auto& manager = memory::MemoryManager::instance();
-    const auto occupied = manager.device_occupied_bytes(options_.device_id);
-    const auto budget = manager.device_budget_bytes(options_.device_id, options_.device_memory_budget_mb);
-    // The physical reserve belongs to free memory, outside the user budget.
-    std::size_t free = 0, total = 0;
-    hip_check(hipMemGetInfo(&free, &total), "hipMemGetInfo(context admission)");
-    return {occupied, budget, memory::physical_room(free, total)};
-  }
-
-  void require_device_capacity(std::uint64_t required, const DeviceAdmission& capacity) const {
-    if (!capacity.fits(required))
+    if (!capacity.fits(required) || (required && capacity.room - required < capacity.reclaimable))
       throw std::invalid_argument("compqsim: device memory budget exceeded before context allocation: occupied " +
                                   std::to_string(capacity.occupied) + ", additional " + std::to_string(required) +
                                   ", budget " + std::to_string(capacity.budget));
   }
 
   void require_device_capacity(std::uint64_t required) const {
-    require_device_capacity(required, device_admission());
+    require_device_capacity(required, device_admission(options_));
   }
 
   bool host_capacity_fits(std::uint64_t additional) const {
@@ -274,10 +287,13 @@
     return slot_view(rank).aos;
   }
 
-  void ensure_device_window() {
+  void require_consumed() const {
     if (result_token_ != 0 && !result_consumed_) {
       throw std::logic_error("compqsim: consume the encoded result before reusing its source");
     }
+  }
+  void ensure_device_window() {
+    require_consumed();
     hip_check(hipSetDevice(options_.device_id), "hipSetDevice(context)");
     if constexpr (kProfiling) {
       if (!device_window_open_) {

@@ -205,7 +205,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
           ? (std::uint64_t(options.device_memory_budget_mb) << 20)
           : std::numeric_limits<std::uint64_t>::max();
       if (options.device_id >= 0) {
-        const std::uint64_t occupied = manager.device_occupied_bytes(options.device_id);
+        const auto occupied = manager.device_occupied_bytes(options.device_id) -
+                              manager.reclaimable_bytes(options.device_id);
         snapshot.device_room_bytes =
             device_budget > occupied ? device_budget - occupied : 0;
       } else {

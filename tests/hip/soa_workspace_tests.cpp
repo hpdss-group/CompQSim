@@ -101,6 +101,68 @@ struct DeviceBytes {
 };
 }  // namespace
 
+TEST_CASE("Prepared device packets survive scratch reuse when the window ends on host",
+          "[hip][soa-workspace][prepared-persist]") {
+  Options options;
+  options.device_id = 0;
+  options.block_qubits = 16;
+  options.group_qubits = 18;
+  options.fidelity_strategy = FidelityStrategy::kRss;
+  auto plan = workspace_plan();
+  plan.layout = StateLayout(18, 16);
+  plan.stages[0].inner = {16, 17};
+  auto context = create_execution_context(options, plan, {}, {});
+  const auto n = plan.layout.block_amplitudes();
+  const auto stride = plan.layout.block_bytes();
+  auto input = values(4 * n);
+  for (auto& x : input) x *= 1.f / 128.f;
+  upload(*context, plan, input);
+  CompressionStageConfig stage;
+  stage.held_blocks = stage.blocks_per_group = 4;
+  stage.exact = false;
+  stage.offer = {.0005, .999, 1.001};
+  stage.affine = {.0005L, 1.L};
+  stage.energy_lower_bound = .1;
+  stage.amplitudes = 4 * n;
+  stage.numeric_bound = compression::numeric_bound(16, 4, 1);
+  context->begin_compression_stage(stage);
+  context->begin_group(0);
+  const BlockId ids[] = {0, 1, 2, 3};
+  DeviceBytes packets(2 * stride);
+  compression::BlockMeta saved[2];
+  std::vector<std::byte> host(2 * stride);
+  // The next preparation reuses packet scratch before the group fence.
+  for (unsigned i = 0; i < 4; ++i) {
+    context->prepare_group_encode_batch_for_ids(i, i < 3 ? 3 - i : 1, ids + i);
+    const auto result = context->encode_block(i, 16);
+    REQUIRE(result.meta.codec == compression::kCodecNative);
+    if (i < 2) {
+      saved[i] = result.meta;
+      context->persist_to_device(result, static_cast<std::byte*>(packets.pointer) + i * stride, stride);
+    } else {
+      context->persist_async(result, host.data() + (i - 2) * stride, stride);
+    }
+  }
+  context->synchronize();
+  while (context->poll_persists()) {}
+  context->end_group();
+  const auto quality = context->take_trial_quality();
+  REQUIRE(quality.size() == 4);
+  std::vector<StateAmplitude> decoded(n);
+  for (unsigned i = 0; i < 2; ++i) {
+    // The query staging buffer holds exactly one slot.
+    context->upload_block_device(0, saved[i], static_cast<std::byte*>(packets.pointer) + i * stride,
+                                 saved[i].payload_len);
+    context->decode_block(0, saved[i]);
+    context->read_workspace(reinterpret_cast<std::byte*>(decoded.data()), stride);
+    context->synchronize();
+    double error = 0.;
+    for (std::size_t j = 0; j < n; ++j)
+      error += std::norm(std::complex<double>(decoded[j]) - std::complex<double>(input[i * n + j]));
+    CHECK(std::abs(error - quality[i].moments.e) < 1e-10);
+  }
+}
+
 TEST_CASE("SoA workspace keeps its plane origin across valid ranges and Raw queries",
           "[hip][soa-workspace][component]") {
   const auto options = soa_options();

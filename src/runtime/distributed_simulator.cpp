@@ -166,7 +166,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 
   // ---- 启动校验(所有 rank、Raw/Native 两路径一致执行)----
   // 任何可能因 rank 不同而失败的本地检查(配置/env/hints/计划/支持矩阵)
-  // 都在这里转成结果,不提前抛出;随后用一次 AND 与一次摘要 MIN/MAX 汇总,
+  // 都在这里转成结果,不提前抛出;先协商容量,再用 AND 与摘要 MIN/MAX 汇总,
   // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
   compression::CompressionEnvironmentDescription env;
   compression::RuntimeSwitches runtime_switches;
@@ -179,45 +179,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   compression::TemplateHintsParse parsed_hints;
   std::string startup_error;
   std::uint64_t startup_digest = 0;
-  try {
-    validate_circuit(circuit);
-    env = compression::describe_compression_environment();
-    if (!env.ok) throw UniformConfigError(env.error);
-    runtime_switches = compression::runtime_switches(env);
-#if COMPQSIM_HAS_HIP
-    // Explicit hints bind to specific cuts. Bounded host windows have a
-    // separate admission contract. All ranks take the same collective below,
-    // even on a bad option, a failed local probe or mismatched eligibility.
-    if (circuit.num_qubits > 28 && (options.block_qubits == 0 || options.block_qubits == 16) &&
-        options.group_qubits <= 30 && options.codec == compression::kCodecNative &&
-        options.fidelity_layout == FidelityLayout::kInterleaved &&
-        options.template_hints_path.empty() && !options.window_host_budget_mb &&
-        !options.host_memory_budget_mb) {
-      Options local = options;
-      local.device_id = resolve_device_id(options.device_id, available_device_count(),
-                                           info.local_rank);
-      limits = native_plan_limits(local, runtime_switches.norm_audit);
-      selected_device = local.device_id;
-    }
-#endif
-  } catch (const std::exception& e) {
-    startup_error = e.what();
-  }
-#if COMPQSIM_HAS_HIP
-  if (R > 1) {
-    // Zero means use the standard plan. Keep a valid zero-room probe distinct.
-    const auto room = communication::allreduce_min_u64(limits ? limits->usable + 1 : 0);
-    if (room) limits->usable = room - 1;
-    else limits.reset();
-  }
-#endif
-  try {
-    if (!startup_error.empty()) throw UniformConfigError(startup_error);
-#if COMPQSIM_HAS_HIP
-    if (limits) execution_plan = schedule_cost::select(circuit, options, R, *limits);
-    else
-#endif
-      execution_plan = plan(circuit, options, R);
+  const auto check_plan = [&] {
     const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
         options, execution_plan.layout, R);
     if (!matrix.ok) throw UniformConfigError(matrix.error);
@@ -272,15 +234,63 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
                                options.host_memory_budget_mb, kContractChecks)
             ? 1
             : 0);
+  };
+  try {
+    validate_circuit(circuit);
+    env = compression::describe_compression_environment();
+    if (!env.ok) throw UniformConfigError(env.error);
+    runtime_switches = compression::runtime_switches(env);
+#if COMPQSIM_HAS_HIP
+    // Explicit hints bind to fixed cuts. Bounded host windows use separate admission.
+    if (circuit.num_qubits > 28 && (options.block_qubits == 0 || options.block_qubits == 16) &&
+        options.group_qubits <= 30 && options.codec == compression::kCodecNative &&
+        options.fidelity_layout == FidelityLayout::kInterleaved &&
+        options.template_hints_path.empty() && !options.window_host_budget_mb &&
+        !options.host_memory_budget_mb) {
+      options.validate();  // Validate before the device probe, which precedes plan().
+      Options local = options;
+      local.device_id = resolve_device_id(options.device_id, available_device_count(),
+                                            info.local_rank);
+      limits = native_plan_limits(local, runtime_switches.norm_audit);
+      selected_device = local.device_id;
+    } else
+#endif
+    {
+      execution_plan = plan(circuit, options, R);
+      check_plan();
+    }
   } catch (const std::exception& e) {
     startup_error = e.what();
   }
+
   {
+    // Reuse the startup MIN: errors sort first by rank, then adaptive
+    // capacities by bytes. Standard plans contribute the neutral element.
+    // Even mismatched options reach the same collective before digest checks.
+    constexpr auto none = std::numeric_limits<std::uint64_t>::max();
+    const auto rank = static_cast<std::uint64_t>(info.rank);
+    auto vote = startup_error.empty() ? none : rank;
+#if COMPQSIM_HAS_HIP
+    const auto ranks = static_cast<std::uint64_t>(R);
+    if (limits && startup_error.empty()) vote = ranks + std::min(limits->usable, none - ranks - 1);
+#endif
+    auto first_bad = communication::allreduce_min_u64(vote);
+#if COMPQSIM_HAS_HIP
+    if (limits && first_bad >= ranks) {
+      try {
+        limits->usable = first_bad - ranks;
+        execution_plan = schedule_cost::select(circuit, options, R, *limits);
+        check_plan();
+      } catch (const std::exception& e) {
+        startup_error = e.what();
+      }
+    }
+#endif
     const bool valid = startup_error.empty();
-    const std::uint64_t invalid_code =
-        valid ? ~std::uint64_t{0} : static_cast<std::uint64_t>(info.rank);
-    const std::uint64_t first_bad = communication::allreduce_min_u64(invalid_code);
     if (!communication::allreduce_and(valid)) {
+      // Only an error after negotiating capacity needs a new reporting rank.
+      if (first_bad >= static_cast<std::uint64_t>(R))
+        first_bad = communication::allreduce_min_u64(valid ? none : rank);
       std::vector<std::byte> message;
       if (!valid)
         message.assign(reinterpret_cast<const std::byte*>(startup_error.data()),

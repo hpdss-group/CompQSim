@@ -199,12 +199,15 @@
         throw std::logic_error("compqsim: batch ranks must be consumed in order");
       return;
     }
+    // b > 16 has no batch or structure slots: encode_block's single-block
+    // preparation is the existing multichunk path. Skip the empty batch.
+    const auto count = std::min<std::uint64_t>(remaining,
+        std::max(structure_capacity_, batch_width_));
+    if (count == 0) return;
     [[maybe_unused]] const auto t0 = profile_now();
     [[maybe_unused]] const auto prior_host_submit = host_submit_ms_;
     ensure_device_window();
     ensure_native_codec();
-    const auto count = std::min<std::uint64_t>(remaining,
-        std::max(structure_capacity_, batch_width_));
     if (first_rank + count > stage_blocks_per_group_)
       throw std::logic_error("compqsim: encode batch outside bound group");
     window.inputs.clear();

@@ -211,9 +211,9 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
           : std::numeric_limits<std::uint64_t>::max();
       const std::uint64_t host_used = manager.host_usage().occupied_bytes();
       snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
-      const ContextMemoryEstimate estimate =
-          estimate_context_memory(options, execution_plan, snapshot,
-                                  runtime_switches.norm_audit);
+      const ContextMemoryEstimate estimate = estimate_context_memory(
+          options, execution_plan, snapshot,
+          runtime_switches.norm_audit && options.codec == compression::kCodecNative);
       if (estimate.device_bytes > snapshot.device_room_bytes ||
           estimate.host_bytes > snapshot.host_room_bytes)
         throw UniformConfigError(

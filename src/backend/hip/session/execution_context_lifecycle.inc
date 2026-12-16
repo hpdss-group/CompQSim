@@ -35,7 +35,11 @@
       }
       // 审计缓冲按估算口径在构造期分配(与 profile 的 diagnostic 字节同源
       // 纯读);执行开关由单次模拟配置在 begin_compression_stage 透传覆盖。
-      norm_audit_ = runtime_switches.norm_audit;
+      // 审计结果只由 Native 阶段提交(CompressionTrialStats)消费:Raw 阶段
+      // 不进入 begin_compression_stage/commit_stage,开启开关也不得增加门组
+      // 同步与诊断缓冲。codec 在单次运行内固定,构造期即可判定。
+      norm_audit_ = runtime_switches.norm_audit &&
+                    options_.codec == compression::kCodecNative;
       if (norm_audit_) audit_result_.allocate(sizeof(double));
       const bool lossy = compression::is_lossy_codec(options_.codec);
       const auto admission = device_admission();

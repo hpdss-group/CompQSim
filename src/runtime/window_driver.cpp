@@ -194,15 +194,18 @@ StagePreparation prepare_stage(
   // reduced controller state, so every rank decides identically without a
   // new collective. Domain violations are deferred into the reservation
   // error path below, preserving the coordinated failure.
-  // 阶段块上界与数值界只计算一次,供探针报价与阶段准入共用。计算
-  // 失败记入 stage_bound_error:探针点转入 offers_error、准入点转入
-  // reservation_error,原有协同报错时点与全体一致失败语义不变。
-  try {
-    prepared.stage_bmax = stage_block_bound(plan.layout, stage.inner, R);
-    prepared.stage_numeric_bound =
-        compression::numeric_bound(b, prepared.stage_bmax, R);
-  } catch (const std::exception& error) {
-    prepared.stage_bound_error = error.what();
+  // 阶段块上界与数值界只由 Native 的探针报价与阶段准入消费;Raw 不计算,
+  // 避免在 Raw 路径执行无人读取的工作。计算失败记入 stage_bound_error:
+  // 探针点转入 offers_error、准入点转入 reservation_error,原有协同报错
+  // 时点与全体一致失败语义不变。
+  if (native_codec) {
+    try {
+      prepared.stage_bmax = stage_block_bound(plan.layout, stage.inner, R);
+      prepared.stage_numeric_bound =
+          compression::numeric_bound(b, prepared.stage_bmax, R);
+    } catch (const std::exception& error) {
+      prepared.stage_bound_error = error.what();
+    }
   }
   if (native_codec && !proposal.exact) {
     try {

@@ -11,6 +11,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 #include <utility>
@@ -262,6 +263,39 @@ TEST_CASE("native storage summary reflects certified compression and exact fallb
 }
 #endif
 
+TEST_CASE("raw norm audit switch leaves results bit-identical",
+          "[simulate][public][norm-audit]") {
+  CircuitBuilder builder(5);
+  for (unsigned q = 0; q < 5; ++q) builder.h(q).t(q);
+  builder.cnot(0, 4).rz(0.31, 2).cnot(1, 3);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 2;
+  options.group_qubits = 3;
+  std::vector<std::uint64_t> indices(32);
+  for (std::uint64_t i = 0; i < indices.size(); ++i) indices[i] = i;
+
+  auto baseline = compqsim::simulate(circuit, options);
+  const auto baseline_values = baseline.amplitudes(indices);
+  const auto baseline_norm = baseline.norm();
+  const auto baseline_serialized = baseline.storage_summary().serialized_state_bytes;
+  CHECK(baseline.stats().compression_trials.empty());
+
+  struct AuditGuard {
+    ~AuditGuard() { ::unsetenv("COMPQSIM_NORM_AUDIT"); }
+  };
+  AuditGuard guard;
+  ::setenv("COMPQSIM_NORM_AUDIT", "1", 1);
+  auto audited = compqsim::simulate(circuit, options);
+  CHECK(audited.amplitudes(indices) == baseline_values);
+  CHECK(audited.norm() == baseline_norm);
+  CHECK(audited.storage_summary().serialized_state_bytes == baseline_serialized);
+  // Raw stages never publish compression trials, so the diagnostic has no
+  // consumer and must not add audit work.
+  CHECK(audited.stats().compression_trials.empty());
+}
+
 #if COMPQSIM_TESTS_WITH_NATIVE_CODEC
 TEST_CASE("norm audit decomposes the final norm into gate and codec ratios",
           "[simulate][public][norm-audit]") {
@@ -293,6 +327,42 @@ TEST_CASE("norm audit decomposes the final norm into gate and codec ratios",
   }
   const double norm = result.norm();
   CHECK(std::abs(total - std::log(norm * norm)) <= 1e-6);
+}
+#endif
+
+#if COMPQSIM_TESTS_WITH_NATIVE_CODEC
+TEST_CASE("native b=15 keeps the certified uniform state", "[simulate][public][geometry]") {
+  // b=15 shares the single-chunk encode path with b=16 (covered by the
+  // storage-summary case) while b=17 takes the b>16 multichunk path. Half the
+  // blocks are exactly zero, so this also covers the Zero fast path.
+  constexpr std::size_t half = 1u << 18;
+  CircuitBuilder builder(19);
+  for (unsigned q = 0; q < 18; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  std::vector<std::uint64_t> indices(half);
+  for (std::size_t i = 0; i < indices.size(); ++i) indices[i] = i;
+  for (const auto layout : {compqsim::FidelityLayout::kInterleaved,
+                            compqsim::FidelityLayout::kPlanar}) {
+    Options options;
+    options.codec = "native";
+    options.fidelity_layout = layout;
+    options.block_qubits = 15;
+    options.group_qubits = 19;
+    auto result = compqsim::simulate(circuit, options);
+    const auto values = result.amplitudes(indices);
+    REQUIRE(values.size() == indices.size());
+    // Independent analytic reference: lower half amplitude 1/512, upper half zero.
+    std::complex<long double> overlap{};
+    for (const auto& value : values)
+      overlap += std::complex<long double>(value.real(), value.imag()) / 512.0L;
+    CHECK(1.0L - std::abs(1.0L - std::norm(overlap)) >= options.fidelity_target());
+    CHECK(std::abs(result.amplitude(half)) <= options.fidelity_error_budget);
+    CHECK(std::abs(result.amplitude(2 * half - 1)) <= options.fidelity_error_budget);
+    const auto storage = result.storage_summary();
+    CHECK(storage.block_count == 16);
+    CHECK(storage.zero_blocks == 8);
+    CHECK(storage.raw_blocks == 0);
+  }
 }
 #endif
 

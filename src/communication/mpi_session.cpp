@@ -281,15 +281,11 @@ namespace {
 
 // 打包归约共用:长度一致性由调用方(统计字段布局)保证,此处只守 MPI
 // 计数表示范围(执行能力)。
-int span_count(std::size_t n, const char* where) {
-  return detail::checked_mpi_count(n, where);
-}
-
 template <typename T>
 void allreduce_span_inplace(T* values, std::size_t n, MPI_Datatype datatype, MPI_Op op,
                             const char* where, const char* what) {
   if (n == 0) return;
-  check_mpi(MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, where), datatype, op,
+  check_mpi(MPI_Allreduce(MPI_IN_PLACE, values, detail::checked_mpi_count(n, where), datatype, op,
                           session().comm),
             what);
 }

@@ -133,7 +133,7 @@ class WindowBudgetLedger {
     verify_active("commit");
     balance_ = active_credit_.balance_;
     windows_ += active_credit_.windows_delta_;
-    state_ = GroupState::kCommitted;
+    state_ = GroupState::kNone;
   }
 
  private:
@@ -142,7 +142,7 @@ class WindowBudgetLedger {
                                                 const std::vector<AliasProposal>&,
                                                 WindowBudgetLedger&);
 
-  enum class GroupState { kNone, kActive, kCommitted };
+  enum class GroupState { kNone, kActive };
 
   // 整组替换预检(只读):以组初余额和账本自有系数聚合认证。已安装过的组
   // 拒绝(同组恰一次)。返回候选更新供随后的无分配安装使用。

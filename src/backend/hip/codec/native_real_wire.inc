@@ -204,7 +204,7 @@ struct EncodeWorkspace {
   EncodeWorkspace(std::size_t count, bool dither_key_replay)
       : labels(count*real::kBlockScalars), chunks(count*real::kChunksPerBlock),
         sizes(count), scratch(count*real::kBlockBytes), nested(count*real::kStride), bits(count),
-        quotes(count*real::kChunksPerBlock), rice_masks(rice_mask_count(count)),
+        quotes(count*real::kChunksPerBlock), rice_masks(count),
         rice_plans(rice_plan_count(count)), preview(count), host_totals(count), host_sizes(count),
         replay_enabled(dither_key_replay) {}
 
@@ -214,7 +214,7 @@ struct EncodeWorkspace {
         real::kBlockBytes + real::kStride + sizeof(unsigned) +
         real::kChunksPerBlock*sizeof(native_bit_rate::Chunk) +
         sizeof(RealPreviewRecord)) +
-        rice_mask_count(count)*sizeof(unsigned) + rice_plan_count(count)*sizeof(real::RealRicePlanCache);
+        count*sizeof(unsigned) + rice_plan_count(count)*sizeof(real::RealRicePlanCache);
   }
 
   static std::uint64_t host_bytes(std::size_t count) {
@@ -238,25 +238,22 @@ struct EncodeWorkspace {
   std::uint64_t replay_position = 0;
 
  private:
-  static std::size_t rice_mask_count(std::size_t count) {
-    return count;
-  }
   static std::size_t rice_plan_count(std::size_t count) {
     return count*real::kChunksPerBlock;
   }
 };
 
 struct Workspace {
-  Workspace(std::size_t count,hipStream_t stream,bool encode_enabled,bool dither_key_replay)
+  Workspace(std::size_t count,hipStream_t stream,bool dither_key_replay)
       : queue(stream), reps(count*kIn/2u), reload(count), failures(1),
-        host_reload(count), encoder(encode_enabled ? std::make_unique<EncodeWorkspace>(count, dither_key_replay) : nullptr) {}
+        host_reload(count), encoder(std::make_unique<EncodeWorkspace>(count, dither_key_replay)) {}
 
-  static std::uint64_t device_bytes(std::size_t count,bool encode_enabled) {
+  static std::uint64_t device_bytes(std::size_t count) {
     return count*(kIn/2u*sizeof(float2)+sizeof(Reload))+sizeof(unsigned) +
-        (encode_enabled ? EncodeWorkspace::device_bytes(count) : 0u);
+        EncodeWorkspace::device_bytes(count);
   }
-  static std::uint64_t host_bytes(std::size_t count,bool encode_enabled) {
-    return count*sizeof(Reload)+(encode_enabled ? EncodeWorkspace::host_bytes(count) : 0u);
+  static std::uint64_t host_bytes(std::size_t count) {
+    return count*sizeof(Reload)+EncodeWorkspace::host_bytes(count);
   }
 
   template<class T> void get(T* host,const T* device,std::size_t n) const {

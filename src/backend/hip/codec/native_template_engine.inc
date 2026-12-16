@@ -48,7 +48,7 @@ Initial pattern_initial(pattern::Moments m) {
 }
 
 
-enum class TemplateScreen { kSkipped, kViable, kRejected };
+enum class TemplateScreen { kSkipped, kRejected };
 
 struct TemplateEngine {
   TemplateEngine(std::size_t count, hipStream_t stream,

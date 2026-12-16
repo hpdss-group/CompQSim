@@ -127,8 +127,8 @@ struct NativeStructureCodec::Impl {
   Impl(std::size_t count,hipStream_t queue,
        std::vector<compression::TemplateHintRecipe> template_hints,
        bool dither_key_replay)
-      : count(count), real_workspace(count,queue,true,dither_key_replay),
-        prekey_route(count,queue,true,true),
+      : count(count), real_workspace(count,queue,dither_key_replay),
+        prekey_route(count,queue),
         results(count), template_hints(std::move(template_hints)) {}
 
   const std::size_t count;
@@ -158,13 +158,13 @@ NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stre
 NativeStructureCodec::~NativeStructureCodec()=default;
 
 std::uint64_t NativeStructureCodec::device_bytes(std::size_t count) {
-  return real_codec::Workspace::device_bytes(count,true) +
-      RealPrekeyRoute::device_bytes(count,true,true) +
+  return real_codec::Workspace::device_bytes(count) +
+      RealPrekeyRoute::device_bytes(count) +
       TemplateEngine::device_bytes(count);
 }
 std::uint64_t NativeStructureCodec::host_bytes(std::size_t count) {
-  return real_codec::Workspace::host_bytes(count,true) +
-      RealPrekeyRoute::host_bytes(count,true,true) +
+  return real_codec::Workspace::host_bytes(count) +
+      RealPrekeyRoute::host_bytes(count) +
       TemplateEngine::host_bytes(count) +
       sizeof(Impl)+count*sizeof(PlanarEncodeResult);
 }
@@ -224,7 +224,7 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
     auto* totals=p.prekey_route.can_quote()
         ? reinterpret_cast<pattern::ScreenEnergy*>(p.templates->simple.data) : nullptr;
     p.screened=p.prekey_route.screen(source,blocks,p.offer,p.templates->faults.data,totals);
-    p.screen=p.screened.maybe_viable ? TemplateScreen::kViable : TemplateScreen::kRejected;
+    if (!p.screened.maybe_viable) p.screen=TemplateScreen::kRejected;
     if (can_quote && p.screen==TemplateScreen::kRejected &&
         !p.screened.input.imaginary_bits && p.screened.input.n>0. && std::isfinite(p.screened.input.n)) {
       p.route=p.prekey_route.quote(source,blocks,p.offer,p.screened.input,totals,real_encoder->quotes.data);

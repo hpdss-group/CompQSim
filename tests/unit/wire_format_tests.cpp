@@ -257,7 +257,7 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   alias.meta.codec = cf::kCodecOrbitAlias;
   alias.meta.amplitude_count = 1u << 16;
   alias.meta.payload_len = 0;
-  alias.meta.params = cf::OrbitAliasParams{7, 0x1234, 9, 2};
+  alias.meta.params = cf::OrbitAliasParams{7, (1ULL << 34) | 0x1234, 9, 2};
   blocks.push_back(std::move(alias));
 
   const std::vector<std::byte> bytes =
@@ -294,7 +294,7 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   CHECK(decoded[5].meta.payload_len == 0);
   const auto& alias_params = std::get<cf::OrbitAliasParams>(decoded[5].meta.params);
   CHECK(alias_params.owner == 7);
-  CHECK(alias_params.parity == 0x1234);
+  CHECK(alias_params.parity == ((1ULL << 34) | 0x1234));
   CHECK(alias_params.local_xor == 9);
   CHECK(alias_params.phase == 2);
 

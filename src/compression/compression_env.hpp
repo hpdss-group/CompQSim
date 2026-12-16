@@ -98,8 +98,7 @@ struct TemplateHintsParse {
 // hints. Otherwise the file must exist, describe exactly one recipe per
 // stage (stage_cuts[i] = stage i's last_op from the execution plan), use
 // only bits within both the recipe qubit space and the circuit, and consume
-// the whole file (a trailing partial record is an error). All masks are
-// uint64_t, so a 32-qubit recipe cannot shift out of range.
+// the whole file (a trailing partial record is an error).
 TemplateHintsParse parse_template_hints(const std::string& path,
                                         std::size_t num_qubits,
                                         const std::vector<std::size_t>& stage_cuts);

@@ -2,12 +2,10 @@
 // HIP/MPI-free; returns a stable error for collective startup aggregation.
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
 #include <string>
 
 #include "compqsim/options.hpp"
-#include "compression/block_format.hpp"
+#include "compression/envelope_format.hpp"
 
 namespace compqsim::compression {
 
@@ -17,45 +15,24 @@ struct NativeMatrixCheck {
 };
 
 inline NativeMatrixCheck validate_native_matrix(const Options& options,
-                                                std::size_t num_qubits,
-                                                std::uint32_t block_qubits,
-                                                std::uint64_t blocks) {
-  NativeMatrixCheck result;
-  if (options.codec == kCodecRaw) return result;
-  if (options.codec != kCodecNative) {
-    result.ok = false;
-    result.error = "unsupported codec for native execution: " + options.codec;
-    return result;
-  }
+                                                const StateLayout& layout, int ranks) {
+  if (!state_byte_counts_fit(layout))
+    return {false, "state byte count exceeds uint64 range"};
+  if (options.codec == kCodecRaw) return {};
+  if (options.codec != kCodecNative)
+    return {false, "unsupported codec for native execution: " + options.codec};
   const double budget = options.fidelity_error_budget;
-  if (!(budget > 0.0 && budget < 1.0)) {
-    result.ok = false;
-    result.error =
-        "native compression requires fidelity_error_budget in (0,1); use codec=raw for exact storage";
-    return result;
-  }
-  const std::uint32_t b = block_qubits;
-  if (b < 1 || b > 27) {
-    result.ok = false;
-    result.error = "native compression requires block_qubits in [1,27]";
-    return result;
-  }
-  if (b > num_qubits) {
-    result.ok = false;
-    result.error = "native compression requires block_qubits <= num_qubits";
-    return result;
-  }
-  if (num_qubits > 32) {
-    result.ok = false;
-    result.error = "native compression requires num_qubits <= 32";
-    return result;
-  }
-  if (blocks == 0 || blocks > 65536) {
-    result.ok = false;
-    result.error = "native compression requires num_blocks in [1,65536]";
-    return result;
-  }
-  return result;
+  if (!(budget > 0.0 && budget < 1.0))
+    return {false, "native compression requires fidelity_error_budget in (0,1); use codec=raw for exact storage"};
+  if (layout.block_qubits > 27)
+    return {false, "native compression requires block_qubits in [1,27]"};
+  // The large-state path uses the same 16-bit blocks and 64-bit indices.
+  // Other block widths and distributed execution keep their tested domain.
+  const bool wide = ranks == 1 && layout.block_qubits == 16 &&
+                    options.fidelity_layout == FidelityLayout::kInterleaved;
+  if (!wide && (layout.num_qubits > 32 || layout.num_blocks() > 65536))
+    return {false, "larger native states require one rank, interleaved layout and block_qubits=16"};
+  return {};
 }
 
 }  // namespace compqsim::compression

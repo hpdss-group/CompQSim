@@ -1,5 +1,6 @@
 #include "compression/envelope_format.hpp"
 
+#include <limits>
 #include <stdexcept>
 
 namespace compqsim::compression {
@@ -34,6 +35,14 @@ std::string codec_from_code(std::uint8_t code) {
     if (code == entry.code) return entry.name;
   }
   throw_registry("unknown codec code " + std::to_string(static_cast<int>(code)));
+}
+
+bool state_byte_counts_fit(const StateLayout& layout) noexcept {
+  constexpr auto limit = std::numeric_limits<std::uint64_t>::max() - sizeof(float);
+  constexpr auto header = kEnvelopePrefixSize + kOrbitAliasParamsBytes;
+  static_assert(kOrbitAliasParamsBytes >= kInterleavedParamsBytes);
+  return layout.num_blocks() && layout.block_bytes() <= limit - header &&
+         layout.num_blocks() <= limit / (layout.block_bytes() + header);
 }
 
 std::size_t envelope_header_size(const BlockMeta& meta) {

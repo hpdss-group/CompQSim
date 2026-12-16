@@ -1,4 +1,5 @@
 #include "compression/compression_env.hpp"
+#include "core/layout.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -186,7 +187,7 @@ TemplateHintsParse parse_template_hints(const std::string& path,
     if (stage != rows || !cut || !qubits || !count)
       return fail("incomplete logical template hints");
     if (rows > stage_cuts.size() || *cut != stage_cuts[rows - 1] || *count > 2 ||
-        *qubits > 32 || *qubits < num_qubits)
+        *qubits > kMaxQubits || *qubits < num_qubits)
       return fail("invalid logical template hint row " + std::to_string(rows));
     TemplateHintRecipe recipe;
     recipe.qubits = static_cast<std::uint32_t>(*qubits);

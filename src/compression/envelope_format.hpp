@@ -16,6 +16,10 @@ namespace compqsim::compression {
 // Native 载荷恒为 AoS。
 inline constexpr std::size_t kEnvelopePrefixSize = 20;
 
+// Bound all packet counts before allocation or collective sums. A stage
+// can also carry a single FP32 reconstruction gain.
+bool state_byte_counts_fit(const StateLayout& layout) noexcept;
+
 // codec 注册表:线格式用 u8,进程内用字符串;两端必须一致。
 // 未知 codec(字符串或码)抛 std::runtime_error —— 协议错误,不容转发。
 std::uint8_t codec_to_code(const std::string& codec);

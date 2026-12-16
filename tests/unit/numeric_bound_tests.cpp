@@ -185,21 +185,22 @@ TEST_CASE("native capability matrix enforces the final geometry domain",
           "[planner][bound][matrix]") {
   Options options;
   options.codec = "native";
-  std::uint32_t block_qubits = 16;
-  CHECK(compression::validate_native_matrix(options, 32, block_qubits, 65536).ok);
-  block_qubits = 10;  // 2^(32-10) blocks > 65536
-  CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 1u << 22).ok);
-  block_qubits = 28;  // block width above the native domain
-  CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 16).ok);
-  block_qubits = 16;
+  const auto valid = [&](unsigned n, unsigned b, int ranks = 1) {
+    return compression::validate_native_matrix(options, StateLayout(n, b), ranks).ok;
+  };
+  CHECK(valid(32, 16, 2));
+  CHECK_FALSE(valid(32, 10));
+  CHECK_FALSE(valid(32, 28));
+  CHECK_FALSE(valid(33, 20));
+  CHECK_FALSE(valid(33, 16, 2));
+  for (auto n : {33u, 34u, 35u, 40u, 60u}) CHECK(valid(n, 16));
+  options.fidelity_layout = FidelityLayout::kPlanar;
+  CHECK_FALSE(valid(34, 16));
+  options.fidelity_layout = FidelityLayout::kInterleaved;
+  CHECK_FALSE(valid(61, 16));  // 8 * 2^61 bytes already overflow.
   options.fidelity_error_budget = 0.0;
-  CHECK_FALSE(compression::validate_native_matrix(options, 20, block_qubits, 16).ok);
-  options.fidelity_error_budget = 0.001;
-  CHECK_FALSE(compression::validate_native_matrix(options, 33, block_qubits, 16).ok);
-  block_qubits = 20;  // 2^(33-20) still accepted by geometry, n is not
-  CHECK_FALSE(compression::validate_native_matrix(options, 33, block_qubits, 8192).ok);
-  Options raw = options;
-  raw.codec = "raw";
-  block_qubits = 28;
-  CHECK(compression::validate_native_matrix(raw, 32, block_qubits, 16).ok);
+  CHECK_FALSE(valid(20, 16));
+  options.codec = "raw";
+  CHECK(valid(32, 28));
+  CHECK_FALSE(valid(63, 16));
 }

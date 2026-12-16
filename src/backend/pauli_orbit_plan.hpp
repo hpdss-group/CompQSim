@@ -72,8 +72,8 @@ inline bool transport(Mask& mask, const GateOp& gate) {
 }
 
 inline std::vector<Mask> stage_masks(const Circuit& circuit, const ExecutionPlan& plan) {
-  if (!circuit.num_qubits || circuit.num_qubits > 32 || circuit.num_qubits != plan.layout.num_qubits)
-    throw std::invalid_argument("Pauli orbit probe requires 1–32 qubits and matching plan geometry");
+  if (!circuit.num_qubits || circuit.num_qubits > kMaxQubits || circuit.num_qubits != plan.layout.num_qubits)
+    throw std::invalid_argument("Pauli orbit probe requires valid qubits and matching plan geometry");
   Mask mask{0, (std::uint64_t{1} << circuit.num_qubits) - 1, 0, true};
   std::vector<Mask> result;
   result.reserve(plan.stages.size());
@@ -137,6 +137,8 @@ inline StageAliasSchedule stage_alias_schedule(
   const bool last_stage = stage_index + 1 == stage_count;
   if ((rank_count == 1 && layout.block_qubits == 16) ||
       (rank_count > 1 && last_stage && location.group_xor == 0)) {
+    // The local comparison kernel uses one grid.y row per block.
+    if (layout.block_qubits == 16 && inner.size() >= 16) return result;
     result.group_order = true;
   } else if (layout.block_qubits <= 16 && location.group_xor != 0 && interleaved &&
              (rank_count > 1 || layout.block_qubits < 16)) {

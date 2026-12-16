@@ -687,13 +687,7 @@ StorageSummary SimulationResult::storage_summary() const {
   }
   const StateLayout& layout = impl_->state.layout();
   const auto max = std::numeric_limits<std::uint64_t>::max();
-  // Include the largest codec envelope (alias parameters are the widest).
-  // Establish a global bound before the sum so even the collective cannot wrap
-  // uint64.
-  constexpr auto max_header = compression::kEnvelopePrefixSize +
-      compression::kOrbitAliasParamsBytes;
-  if (layout.block_bytes() > max - max_header ||
-      layout.num_blocks() > max / (layout.block_bytes() + max_header)) {
+  if (!compression::state_byte_counts_fit(layout)) {
     throw_invalid("storage_summary: state byte count exceeds uint64 range");
   }
   try {

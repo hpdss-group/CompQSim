@@ -178,11 +178,9 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     runtime_switches = compression::runtime_switches(env);
     execution_plan = plan(circuit, options, R);
     const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
-        options, circuit.num_qubits, execution_plan.config.block_qubits,
-        execution_plan.layout.num_blocks());
+        options, execution_plan.layout, R);
     if (!matrix.ok) throw UniformConfigError(matrix.error);
-    if (options.codec != compression::kCodecRaw &&
-        execution_plan.layout.num_qubits <= 32)
+    if (options.codec != compression::kCodecRaw)
       orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
     std::vector<std::size_t> stage_cuts;
     stage_cuts.reserve(execution_plan.stages.size());

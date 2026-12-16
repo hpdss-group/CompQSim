@@ -136,7 +136,8 @@ void validate_block_meta(const BlockMeta& meta) {
     const auto* alias = std::get_if<OrbitAliasParams>(&meta.params);
     if (!alias || meta.amplitude_count > (1u << 16) ||
         !is_power_of_two(meta.amplitude_count) || meta.payload_len ||
-        alias->owner >= (std::uint64_t{1} << 32) || alias->parity >= (std::uint64_t{1} << 32) ||
+        alias->owner >= (std::uint64_t{1} << kMaxQubits) / meta.amplitude_count ||
+        alias->parity >= (std::uint64_t{1} << kMaxQubits) ||
         alias->local_xor >= meta.amplitude_count || alias->phase > 3)
       throw_invalid("invalid orbit alias metadata");
     return;

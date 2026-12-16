@@ -421,6 +421,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/simulate_tests.cpp
     tests/unit/source_retirement_tests.cpp
     tests/unit/stage_fidelity_tests.cpp
+    tests/unit/stage_quality_state_tests.cpp
     tests/unit/state_tests.cpp
     tests/unit/window_admission_tests.cpp
     tests/unit/window_costs_tests.cpp

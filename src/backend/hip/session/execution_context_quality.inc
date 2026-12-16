@@ -40,82 +40,49 @@
 
   std::size_t finalize_orbit_alias_group(
       std::uint64_t group, std::vector<compression::CompressedBlock>& blocks) override {
-    require_certified_stage(
+    quality_state_.require_certified(
         "compqsim: alias publication requires a certified compression stage");
-    if (group_bound_) require_finalize_slice(group, blocks.size());
+    if (quality_state_.bound())
+      quality_state_.require_finalize_slice(group, blocks.size());
     // 全零组无账本活动组:观测未命中路径直接返回、不触碰账本;
     // 观测命中(实际编码组)时活动组必存在(由同一 begin_group 建账保证,缺失抛错)。
-    return orbit_alias_trial_.finish_group(
-        group, blocks,
-        group_bound_ ? trial_quality_.data() + bound_slice_begin_ : nullptr,
-        budget_ledger_);
+    return orbit_alias_trial_.finish_group(group, blocks,
+                                           quality_state_.bound_slice_data(),
+                                           budget_ledger_);
   }
 
   std::size_t finalize_cross_card_alias_group(
       std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
       const std::vector<compression::AliasProposal>& proposals) override {
-    require_certified_stage(
+    quality_state_.require_certified(
         "compqsim: cross-card alias requires a certified compression stage");
     if (outputs.empty())
       throw std::logic_error("compqsim: cross-card alias group quality is missing");
-    require_finalize_slice(group, outputs.size());
-    const auto first = bound_slice_begin_;
+    quality_state_.require_finalize_slice(group, outputs.size());
     // 提案由 driver 生成端直接产出(含 params 与 saved_bytes);整组认证后
     // 返回应用数,预算拒绝返回 0,非法提案在修改前抛错。
     const auto result = compression::apply_alias_proposals(
-        outputs, trial_quality_.data() + first, proposals, budget_ledger_);
+        outputs, quality_state_.bound_slice_data(), proposals, budget_ledger_);
     return result.aliases;
   }
 
   void begin_group(std::uint64_t group) override {
-    if (!collect_quality_) return;
-    if (group_bound_)
-      throw std::logic_error("compqsim: group quality binding already active");
-    if (stage_rank_count_ < 1 || stage_blocks_per_group_ == 0)
-      throw std::logic_error("compqsim: group quality geometry missing");
-    bound_slice_begin_ =
-        local_ordinal(group, stage_rank_count_) * stage_blocks_per_group_;
-    if (bound_slice_begin_ + stage_blocks_per_group_ > held_trial_blocks_)
-      throw std::logic_error("compqsim: group quality slice outside held blocks");
-    bound_group_ = group;
-    group_bound_ = true;
-    if (!exact_trial_) {
+    if (!quality_state_.begin_group(group)) return;
+    if (!quality_state_.exact()) {
       const bool reserve = !cross_card_alias_ && orbit_alias_trial_.enabled() &&
                            orbit_alias_trial_.is_cross_group_owner(group);
       budget_ledger_.begin_group(reserve);
     }
   }
 
-  // finalize 前置:须处于认证压缩阶段(质量收集开且非 exact 试算)。
-  void require_certified_stage(const char* what) const {
-    if (!collect_quality_ || exact_trial_) throw std::logic_error(what);
-  }
-
-  // 两个 finalize 共用的切片契约:组号匹配、输出数恰为本组槽数、切片已写全。
-  void require_finalize_slice(std::uint64_t group, std::size_t outputs_count) const {
-    if (!group_bound_ || bound_group_ != group ||
-        outputs_count != stage_blocks_per_group_)
-      throw std::logic_error("compqsim: alias finalize slice mismatch");
-    require_bound_slice_written("compqsim: alias finalize before group quality complete");
-  }
-
-  // Alias finalize 前置:组切片须已写全,不得读到本组未写/跨组污染的记录。
-  void require_bound_slice_written(const char* incomplete) const {
-    if (!group_bound_)
-      throw std::logic_error("compqsim: alias finalize without bound group quality");
-    for (std::uint64_t i = bound_slice_begin_;
-         i < bound_slice_begin_ + stage_blocks_per_group_; ++i)
-      if (!quality_written_[static_cast<std::size_t>(i)])
-        throw std::logic_error(incomplete);
-  }
-
   void end_group() override {
-    if (!group_bound_) return;
-    require_bound_slice_written("compqsim: group quality not fully written");
+    if (!quality_state_.bound()) return;
+    quality_state_.require_bound_slice_written(
+        "compqsim: group quality not fully written");
     if (budget_ledger_.has_active()) {
       budget_ledger_.commit();
     }
-    group_bound_ = false;
+    quality_state_.clear_group_binding();
   }
 
   void apply_orbit_alias(std::uint64_t rank, const compression::OrbitAliasParams& alias) override {
@@ -174,45 +141,15 @@
                                    -1.L, 0.L, stage.numeric_bound}, stage.stage);
       if (!exact) structure_codec_->configure_budget_route_stage(stage.energy_lower_bound, stage.amplitudes);
     }
-    collect_quality_ = false;
-    held_trial_blocks_ = stage.held_blocks;
-    stage_blocks_per_group_ = stage.blocks_per_group;
-    stage_rank_count_ = stage.rank_count;
-    group_bound_ = false;
-    if (held_trial_blocks_ > trial_quality_.max_size()) {
-      throw std::length_error("compqsim: trial quality stage size exceeds the vector limit");
-    }
-    {
-      // 按数组分别计费:容量足够计零(保留容量已计入已占用,原地复用);
-      // 需要扩容计完整新缓冲——assign 扩容期新旧缓冲同时存活,峰值 =
-      // 已占用的旧缓冲 + 新缓冲,不得按缺口低估。
-      const auto charge = [](std::size_t capacity, std::size_t held, std::size_t elem) {
-        return capacity < held ? std::uint64_t(held) * elem : std::uint64_t{0};
-      };
-      const std::uint64_t additional =
-          charge(trial_quality_.capacity(), held_trial_blocks_,
-                 sizeof(compression::BlockQuality)) +
-          charge(quality_written_.capacity(), held_trial_blocks_, sizeof(std::uint8_t));
-      if (additional) require_host_capacity(additional);
-    }
-    // 直索引预分配:每槽对应本 rank 的物理块序,写入标记另行计数防漏写掩盖。
-    trial_quality_.assign(held_trial_blocks_, compression::BlockQuality{});
-    quality_written_.assign(held_trial_blocks_, std::uint8_t{0});
-    exact_trial_ = exact;
-    collect_quality_ = true;
+    quality_state_.begin_stage(
+        {stage.held_blocks, stage.blocks_per_group, stage.rank_count, exact},
+        [this](std::uint64_t additional) { require_host_capacity(additional); });
     report_ledger();
   }
 
   void write_zero_quality(std::uint64_t group, std::size_t count) override {
-    if (!collect_quality_ || exact_trial_ || stage_rank_count_ < 1 ||
-        count > stage_blocks_per_group_) {
-      throw std::logic_error("compqsim: skipped Zero quality is outside the active lossy trial");
-    }
     // 全零组不创建活跃绑定:按组号直接定位切片写入。
-    const std::uint64_t begin =
-        local_ordinal(group, stage_rank_count_) * stage_blocks_per_group_;
-    for (std::size_t i = 0; i < count; ++i)
-      write_quality_at(static_cast<std::size_t>(begin + i), compression::BlockQuality{});
+    quality_state_.write_zero(group, count);
   }
 
   std::vector<compression::BlockQuality> take_trial_quality() override {
@@ -220,17 +157,7 @@
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
     unified_structure_rejected_=0;
     structure_stock_stats_={};
-    if (group_bound_)
-      throw std::logic_error("compqsim: trial quality taken with an active group");
-    std::size_t written = 0;
-    for (const auto flag : quality_written_) written += flag;
-    if (written != held_trial_blocks_)
-      throw std::logic_error("compqsim: trial quality incomplete");
-    auto result = std::move(trial_quality_);
-    trial_quality_ = {};
-    quality_written_ = {};
-    collect_quality_ = false;
-    held_trial_blocks_ = 0;
+    auto result = quality_state_.take();
     report_ledger();
     return result;
   }

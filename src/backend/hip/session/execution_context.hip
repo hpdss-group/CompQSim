@@ -39,7 +39,6 @@
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
-#include "core/schedule_math.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/codec/native_orbit_alias.hpp"
 
@@ -49,6 +48,7 @@
 #include "backend/hip/hip_error.hpp"
 #include "backend/hip/session/pinned_staging.hpp"
 #include "backend/hip/session/workspace_banks.hpp"
+#include "backend/hip/session/stage_quality_state.hpp"
 #include "backend/hip/session/context_planning.hpp"
 #include "backend/hip/codec/codec_session.hpp"
 

@@ -192,15 +192,6 @@
     return ++result_token_;
   }
 
-  void write_quality_at(std::size_t offset, const compression::BlockQuality& quality) {
-    if (offset >= held_trial_blocks_)
-      throw std::logic_error("compqsim: trial quality offset outside held blocks");
-    if (quality_written_[offset])
-      throw std::logic_error("compqsim: trial quality written twice");
-    quality_written_[offset] = std::uint8_t{1};
-    trial_quality_[offset] = quality;
-  }
-
   std::uint64_t device_bytes() const {
     return (banks_ ? banks_->allocated_bytes() : 0) + codecs_.capacity() +
            orbit_alias_trial_.device_bytes() + orbit_reload_items_.bytes + audit_result_.bytes +
@@ -211,8 +202,7 @@
   std::uint64_t host_bytes() const {
     return (staging_ ? 4 * staging_->slot_bytes() : 0) +
            (codecs_.has_codec() ? codecs_.codec()->host_workspace_bytes() : 0) +
-           std::uint64_t(trial_quality_.capacity()) * sizeof(compression::BlockQuality) +
-           std::uint64_t(quality_written_.capacity()) * sizeof(std::uint8_t) +
+           quality_state_.host_bytes() +
            (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(structure_capacity_) : 0);
   }
 
@@ -337,16 +327,7 @@
   const void* planar_source_ = nullptr;
   std::uint64_t result_token_ = 0;
   bool result_consumed_ = false;
-  bool collect_quality_ = false;
-  bool exact_trial_ = false;
-  std::size_t held_trial_blocks_ = 0;
-  std::uint64_t stage_blocks_per_group_ = 0;
-  int stage_rank_count_ = 1;
-  std::vector<compression::BlockQuality> trial_quality_;
-  std::vector<std::uint8_t> quality_written_;
-  bool group_bound_ = false;
-  std::uint64_t bound_group_ = 0;
-  std::uint64_t bound_slice_begin_ = 0;
+  StageQualityState quality_state_;
   double window_direction_ = 0.;
   compression::WindowBudgetLedger budget_ledger_;
   backend::hip::GatePlanHitCounters gate_plan_hits_{};
@@ -358,18 +339,8 @@
 
   void unified_settle(std::uint64_t first_slot, std::size_t count,
       const std::optional<compression::unified_window::Moments>& final_moments) {
-    namespace uw = compression::unified_window;
-    uw::Moments moments;
-    if (final_moments) {
-      moments = *final_moments;
-    } else {
-      if (!group_bound_) throw std::logic_error("unified window statistics missing");
-      const auto begin = bound_slice_begin_ + first_slot;
-      if (begin + count > held_trial_blocks_)
-        throw std::logic_error("unified window statistics missing");
-      for (std::uint64_t i = begin; i < begin + count; ++i)
-        moments.add(trial_quality_[static_cast<std::size_t>(i)].moments);
-    }
+    const auto moments = final_moments ? *final_moments
+                                       : quality_state_.bound_moments(first_slot, count);
     if (!budget_ledger_.settle(moments))
       throw std::logic_error("unified window writeback exceeded its allowance");
   }

@@ -29,27 +29,38 @@ int main(int argc, char** argv) {
   {
     auto result = compqsim::simulate(circuit, options);
 
-    if (info.rank == 0) {
-    std::printf("bell state: |00> = %.6f |11> = %.6f (norm %.6f)\n",
-                result.amplitude(0).real(), result.amplitude(3).real(), result.norm());
-    std::printf("expectation |00|+|11| = %.6f %.6f\n", result.probability(0),
-                result.probability(3));
+    // Collective queries (amplitude/probability/norm): every rank must
+    // issue the same calls in the same order; each statement below is a
+    // separate call so argument evaluation order and short-circuiting
+    // cannot skip or reorder a collective. Only printing is rank-0-only.
+    const auto amp0 = result.amplitude(0);
+    const auto amp3 = result.amplitude(3);
+    const double norm = result.norm();
+    const double prob0 = result.probability(0);
+    const double prob3 = result.probability(3);
     const double want = 0.7071067811865476;
-    if (std::abs(result.amplitude(0).real() - want) > 1e-6 ||
-        std::abs(result.amplitude(3).real() - want) > 1e-6 ||
-        std::abs(result.probability(0) - 0.5) > 1e-6 ||
-        std::abs(result.probability(3) - 0.5) > 1e-6) {
-      std::fprintf(stderr, "bell: amplitudes/probabilities deviate from analytic values\n");
-      ok = false;
-    }
-    const auto& stats = result.stats();
-    if (stats.performance_collected) {
-      std::printf("stats: groups=%llu blocks=%llu\n",
-                  static_cast<unsigned long long>(stats.groups),
-                  static_cast<unsigned long long>(stats.blocks_encoded));
-    } else {
-      std::printf("stats: not collected (requires COMPQSIM_ENABLE_PROFILING)\n");
-    }
+    const bool values_ok = std::abs(amp0.real() - want) <= 1e-6 &&
+                           std::abs(amp3.real() - want) <= 1e-6 &&
+                           std::abs(norm - 1.0) <= 1e-6 &&
+                           std::abs(prob0 - 0.5) <= 1e-6 &&
+                           std::abs(prob3 - 0.5) <= 1e-6;
+    if (!values_ok) ok = false;
+    if (info.rank == 0) {
+      std::printf("bell state: |00> = %.6f |11> = %.6f (norm %.6f)\n", amp0.real(),
+                  amp3.real(), norm);
+      std::printf("expectation |00|+|11| = %.6f %.6f\n", prob0, prob3);
+      if (!values_ok) {
+        std::fprintf(stderr, "bell: amplitudes/probabilities deviate from analytic values\n");
+      }
+      // stats() is a purely local read (no collective).
+      const auto& stats = result.stats();
+      if (stats.performance_collected) {
+        std::printf("stats: groups=%llu blocks=%llu\n",
+                    static_cast<unsigned long long>(stats.groups),
+                    static_cast<unsigned long long>(stats.blocks_encoded));
+      } else {
+        std::printf("stats: not collected (requires COMPQSIM_ENABLE_PROFILING)\n");
+      }
     }
   }
   compqsim::finalize_execution_session();

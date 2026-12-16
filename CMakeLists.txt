@@ -337,6 +337,13 @@ if(COMPQSIM_WITH_EXAMPLES AND COMPQSIM_WITH_MPI AND COMPQSIM_BUILD_HIP)
     add_test(NAME example_${example} COMMAND example_${example})
     set_tests_properties(example_${example} PROPERTIES LABELS "premerge;e2e;hip;mpi"
       RESOURCE_LOCK "compqsim_gpu")
+    # Double-rank leg via the shared MPI wrapper (timeout + root allowance):
+    # collective queries must run on every rank, not only rank 0.
+    add_test(NAME example_${example}_np2
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+              $<TARGET_FILE:example_${example}>)
+    set_tests_properties(example_${example}_np2 PROPERTIES LABELS "premerge;e2e;hip;mpi"
+      RESOURCE_LOCK "compqsim_gpu" TIMEOUT 180)
   endforeach()
 
 endif()

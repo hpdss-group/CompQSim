@@ -567,12 +567,19 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
             source_retirement->consume(it.block_id(group, slot));
       };
       const bool retire_early = source_retirement && prepared && prepared->gates_prelaunched();
-      if (retire_early) retire_inputs();
+      // Submit the next bank's reload before walking the old packet table.
+      // A prelaunched group has already validated every read. Alias owners
+      // still have their own read counts, and no new output is allocated yet.
+      auto prepare_and_retire = [&](unsigned bank) {
+        auto* next = prepare_next(bank);
+        if (retire_early) retire_inputs();
+        return next;
+      };
       ComputedGroup computed = compute_window_group(
           si, prep, it, local_group, options, context, inputs, state, bpg,
           me, stats,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
-          trace_path, prepare_next, poll_next);
+          trace_path, prepare_and_retire, poll_next);
       auto outputs = std::move(computed.outputs);
       if (cross_card && cross_card->active && cross_card->distribution && local_group &&
           computed.executed) {

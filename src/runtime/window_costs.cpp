@@ -258,11 +258,6 @@ bool stage_owner_fetch_admissible(std::uint64_t increment, const Options& option
 
 bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options) {
   auto& manager = memory::MemoryManager::instance();
-  std::uint64_t device_room = 0;
-  if (manager.device_allocator(options.device_id) != nullptr) {
-    device_room =
-        manager.device_usage(options.device_id, options.device_memory_budget_mb).room_bytes();
-  }
   std::uint64_t host_room = host_room_bytes(options);
   const std::uint64_t host_peak =
       cost.cross_peak > std::numeric_limits<std::uint64_t>::max() - cost.host_only
@@ -273,9 +268,18 @@ bool persistent_admissible(const PersistentPrefixCost& cost, const Options& opti
   if (cost.payload_blocks == 0) return true;
   if (cost.block_capacity == 0) return false;
   const std::uint64_t device_blocks =
-      std::min(cost.payload_blocks, device_room / cost.block_capacity);
+      manager.device_admissible_blocks(options.device_id, options.device_memory_budget_mb,
+                                       cost.block_capacity, cost.payload_blocks);
   const std::uint64_t host_blocks = cost.payload_blocks - device_blocks;
-  return host_blocks <= host_room / cost.block_capacity;
+  if (host_blocks == 0) return true;
+  // Idle host slots of the exact rounded capacity are reused by
+  // allocate_payload without adding new occupied bytes; only additional
+  // physical slots must fit in the remaining Host room (peak coexistence).
+  const std::uint64_t reusable_host =
+      manager.reusable_payload_slots(MemoryTier::kHost, cost.block_capacity);
+  const std::uint64_t new_host_blocks =
+      host_blocks - std::min(host_blocks, reusable_host);
+  return new_host_blocks <= host_room / cost.block_capacity;
 }
 
 }  // namespace compqsim

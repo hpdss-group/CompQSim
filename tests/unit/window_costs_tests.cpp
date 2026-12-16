@@ -60,7 +60,7 @@ CrossCardAliasPlan make_cross(const StageDistribution& dist, std::uint64_t bpg) 
 class AdmissionAllocator final : public mem::DeviceAllocator {
  public:
   void* allocate(std::uint64_t) override {
-    throw mem::DeviceOOMError("admission test allocator");
+    return reinterpret_cast<void*>(std::uintptr_t{0x100000} + ++allocations_ * 0x10000);
   }
   void deallocate(void*) override {}
   std::uint64_t free_bytes() const override { return total; }
@@ -68,6 +68,9 @@ class AdmissionAllocator final : public mem::DeviceAllocator {
   void copy_d2h(const void*, void*, std::uint64_t) override {}
   void copy_h2d(const void*, void*, std::uint64_t) override {}
   static constexpr std::uint64_t total = std::uint64_t{64} << 20;
+
+ private:
+  std::uint64_t allocations_ = 0;
 };
 }  // namespace
 
@@ -216,6 +219,7 @@ TEST_CASE("persistent admission allocates whole blocks to device before host",
   constexpr std::uint64_t kBlock = 512 * KiB;
   const std::uint64_t budget = AdmissionAllocator::total;
   auto& manager = mem::MemoryManager::instance();
+  manager.reclaim_idle(true);
   manager.attach_device_allocator(0, std::make_unique<AdmissionAllocator>());
   Options options;
   options.device_id = 0;
@@ -257,6 +261,74 @@ TEST_CASE("persistent admission allocates whole blocks to device before host",
   cost.host_only = 0;
   set_rooms(kBlock, kBlock);
   CHECK(persistent_admissible(cost, options));
+}
+
+TEST_CASE("admission credits reusable idle slots without dropping peak capacity",
+          "[window-costs][admission]") {
+  constexpr std::uint64_t KiB = 1024;
+  constexpr std::uint64_t kBlock = 512 * KiB;
+  constexpr std::uint64_t budget_bytes = std::uint64_t{64} << 20;
+  auto& manager = mem::MemoryManager::instance();
+  manager.reclaim_idle(true);
+  struct Cleanup {
+    mem::MemoryManager& manager;
+    ~Cleanup() {
+      manager.note_external_device_usage(0, "window-costs-test:idle-device", 0);
+      manager.note_external_host_usage("window-costs-test:idle-host", 0);
+      manager.reclaim_idle(true);
+    }
+  } cleanup{manager};
+
+  // Two reusable Host idle slots cover two blocks even with zero Host room;
+  // a third block still needs new physical capacity and is rejected.
+  {
+    Options options;
+    options.device_id = 7;  // no device allocator attached on this id
+    options.host_memory_budget_mb = budget_bytes >> 20;
+    const auto first = manager.allocate_payload(kBlock, MemoryTier::kHost);
+    const auto second = manager.allocate_payload(kBlock, MemoryTier::kHost);
+    manager.release_payload(second);
+    manager.release_payload(first);
+    REQUIRE(manager.reusable_payload_slots(MemoryTier::kHost, kBlock) >= 2);
+    const std::uint64_t occupied = manager.host_usage().occupied_bytes();
+    REQUIRE(occupied < budget_bytes);
+    manager.note_external_host_usage("window-costs-test:idle-host",
+                                     budget_bytes - occupied);
+    PersistentPrefixCost cost;
+    cost.block_capacity = kBlock;
+    cost.payload_blocks = 2;
+    CHECK(persistent_admissible(cost, options));
+    cost.payload_blocks = 3;
+    CHECK_FALSE(persistent_admissible(cost, options));
+    manager.note_external_host_usage("window-costs-test:idle-host", 0);
+    manager.reclaim_idle(false);
+  }
+
+  // Device idle slots of the compatible capacity are reusable under the
+  // allocator's own admission/reuse order; only the configured number fits
+  // once the budget is tight.
+  {
+    manager.attach_device_allocator(0, std::make_unique<AdmissionAllocator>());
+    const auto first = manager.allocate_payload(kBlock, MemoryTier::kDevice, 0);
+    const auto second = manager.allocate_payload(kBlock, MemoryTier::kDevice, 0);
+    manager.release_payload(second);
+    manager.release_payload(first);
+    REQUIRE(manager.reusable_payload_slots(MemoryTier::kDevice, kBlock, 0) == 2);
+    const std::uint64_t occupied = manager.device_occupied_bytes(0);
+    REQUIRE(occupied < budget_bytes);
+    manager.note_external_device_usage(0, "window-costs-test:idle-device",
+                                       budget_bytes - occupied);
+    CHECK(manager.device_admissible_blocks(0, budget_bytes >> 20, kBlock, 2) == 2);
+    CHECK(manager.device_admissible_blocks(0, budget_bytes >> 20, kBlock, 3) == 2);
+    Options options;
+    options.device_id = 0;
+    options.device_memory_budget_mb = budget_bytes >> 20;
+    options.host_memory_budget_mb = budget_bytes >> 20;
+    PersistentPrefixCost cost;
+    cost.block_capacity = kBlock;
+    cost.payload_blocks = 2;
+    CHECK(persistent_admissible(cost, options));
+  }
 }
 
 TEST_CASE("stage owner pricing classifies local refs and charges remote fetches",

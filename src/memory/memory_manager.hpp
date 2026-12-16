@@ -158,6 +158,14 @@ class MemoryManager {
   // 占用 + 增量 ≤ 上界 即可容纳。
   bool device_admits(int device_id, std::uint64_t user_budget_mb,
                      std::uint64_t demand_bytes) const;
+  // 只读预测:按与 allocate_payload 相同的选槽规则,当前空闲表中可被
+  // 同长度载荷复用的槽数(Device 同设备且容量 ∈ [cap,2cap],Host 精确容量)。
+  std::uint64_t reusable_payload_slots(MemoryTier tier, std::uint64_t len,
+                                       int device_id = -1) const;
+  // 只读预测:按 try_allocate_device 的复用/新增/单次回收顺序,当前状态
+  // 最多可容纳多少块同长度(≤ limit)设备载荷;不修改池状态。
+  std::uint64_t device_admissible_blocks(int device_id, std::uint64_t user_budget_mb,
+                                         std::uint64_t len, std::uint64_t limit) const;
   // 尝试设备分配:预算不满足时先回收设备空闲保留再判;仍不可容纳 →
   // 返回空句柄(调用方降级 Host;可完成路径由 Host 预约保证)。物理
   // 申请抛 DeviceOOMError 时进入恢复:刷新实际状态(失效 free 缓存)→

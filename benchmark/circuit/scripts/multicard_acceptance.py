@@ -75,6 +75,39 @@ def gate_tolerance(gate_count: int) -> float:
     return 1e-5 if gate_count <= 32 else 1e-4
 
 
+def profile_config(profile: str) -> dict:
+    soa = profile.endswith("-soa")
+    return {
+        "codec": "native",
+        "fidelity_profile": profile,
+        "fidelity_accumulation": "rss_empirical" if profile.startswith("rss-") else "triangle",
+        "fidelity_layout": "planar" if soa else "interleaved",
+        "workspace_layout": "soa" if soa else "aos",
+    }
+
+
+def runner_identity_errors(record: dict, np: int, profile: str,
+                           block_qubits: int, group_qubits: int,
+                           budget: float) -> list[str]:
+    errors = []
+    session = record.get("session") or {}
+    if type(session.get("ranks")) is not int or session.get("ranks") != np:
+        errors.append(f"session.ranks={session.get('ranks')!r}, expected {np}")
+    config = record.get("config") or {}
+    expected = profile_config(profile)
+    expected.update({
+        "block_qubits": block_qubits,
+        "group_qubits": group_qubits,
+        "fidelity_budget": budget,
+        "fidelity_target": 1.0 - budget,
+        "verify_mode": "ref",
+    })
+    for key, value in expected.items():
+        if config.get(key) != value:
+            errors.append(f"config.{key}={config.get(key)!r}, expected {value!r}")
+    return errors
+
+
 def inspect_rep(rep: dict, profile: str, budget: float, ops: int) -> dict:
     verification = rep.get("verification", {})
     trials = rep.get("compression_trials", [])
@@ -307,6 +340,7 @@ def main() -> int:
 
     records = []
     metrics_rows = []
+    reported_pairs = set()
     overall_ok = True
     expected_pairs = {(np, profile) for np in ranks for profile in profiles}
     for np in ranks:
@@ -345,12 +379,19 @@ def main() -> int:
                                 "stderr_tail": run.stderr[-2000:]})
                 continue
             record = parse_record(jsonl, run.stdout)
+            identity_errors = runner_identity_errors(
+                record, np, profile, block_qubits, group_qubits, args.budget)
+            identity_ok = not identity_errors
+            reported_pairs.add((
+                (record.get("session") or {}).get("ranks"),
+                (record.get("config") or {}).get("fidelity_profile")))
             raw_reps = record.get("timing", {}).get("reps", [])
             # ref-info "stages" counts reference-export spans, not plan
             # stages; the fixed acceptance geometry plans EXPECTED_STAGES.
             reps = [inspect_rep(rep, profile, args.budget, ops)
                     for rep in raw_reps]
-            passed = (record.get("run", {}).get("status") == "success"
+            passed = (identity_ok
+                      and record.get("run", {}).get("status") == "success"
                       and len(raw_reps) == args.repeats and bool(reps)
                       and all(rep["passed"] for rep in reps))
             if not passed:
@@ -358,6 +399,8 @@ def main() -> int:
             aggregate = {
                 "status": record.get("run", {}).get("status"),
                 "passed": passed,
+                "identity_ok": identity_ok,
+                "identity_errors": identity_errors,
                 "repeats": len(reps),
                 "repeats_ok": len(raw_reps) == args.repeats,
                 "aliases_committed": summarize(
@@ -401,7 +444,8 @@ def main() -> int:
                   f"identity_err={aggregate['norm_identity_error_max']}")
 
     seen_pairs = {(record.get("np"), record.get("profile")) for record in records}
-    if seen_pairs != expected_pairs or len(records) != len(expected_pairs):
+    if (seen_pairs != expected_pairs or reported_pairs != expected_pairs
+            or len(records) != len(expected_pairs)):
         overall_ok = False
 
     summary = {

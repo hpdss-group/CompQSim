@@ -63,6 +63,27 @@ class MulticardAcceptanceTests(unittest.TestCase):
         result = self.inspect(valid_rep())
         self.assertTrue(result["passed"], result["checks"])
 
+    def test_runner_identity_rejects_substituted_matrix_record(self):
+        record = {
+            "session": {"ranks": 1},
+            "config": {
+                **acceptance.profile_config("rss-aos"),
+                "block_qubits": 16,
+                "group_qubits": 18,
+                "fidelity_budget": 0.001,
+                "fidelity_target": 0.999,
+                "verify_mode": "ref",
+            },
+        }
+        self.assertEqual(acceptance.runner_identity_errors(
+            record, 1, "rss-aos", 16, 18, 0.001), [])
+        errors = acceptance.runner_identity_errors(
+            record, 2, "rss-soa", 16, 18, 0.001)
+        self.assertTrue(any(error.startswith("session.ranks=") for error in errors), errors)
+        self.assertTrue(any(error.startswith("config.fidelity_profile=") for error in errors), errors)
+        self.assertTrue(any(error.startswith("config.workspace_layout=") for error in errors), errors)
+        self.assertTrue(any(error.startswith("config.fidelity_layout=") for error in errors), errors)
+
     def test_tampered_metrics_and_gain_certificates_fail(self):
         def retype_gain_false_and_drop_gain_bounds(rep):
             trial = rep["compression_trials"][3]

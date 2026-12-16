@@ -750,6 +750,65 @@ bool MemoryManager::device_admits(int device_id, std::uint64_t user_budget_mb,
   return occupied + need_new <= budget;
 }
 
+std::uint64_t MemoryManager::reusable_payload_slots(MemoryTier tier, std::uint64_t len,
+                                                    int device_id) const {
+  if (len == 0) return 0;
+  const std::uint64_t capacity = round_capacity(len);
+  const std::uint64_t upper = match_upper_bound(tier, capacity);
+  const FreeList& free_list = tier == MemoryTier::kHost ? host_free_ : device_free_;
+  std::uint64_t count = 0;
+  for (auto it = free_list.lower_bound(capacity);
+       it != free_list.end() && it->first <= upper; ++it) {
+    if (tier == MemoryTier::kDevice && it->second->device_id != device_id) continue;
+    ++count;
+  }
+  return count;
+}
+
+std::uint64_t MemoryManager::device_admissible_blocks(
+    int device_id, std::uint64_t user_budget_mb, std::uint64_t len,
+    std::uint64_t limit) const {
+  if (limit == 0 || len == 0 || device_allocator(device_id) == nullptr) return 0;
+  const std::uint64_t capacity = round_capacity(len);
+  const std::uint64_t upper = match_upper_bound(MemoryTier::kDevice, capacity);
+  const std::uint64_t budget = device_budget_bytes(device_id, user_budget_mb);
+  std::uint64_t occupied = device_occupied_bytes(device_id);
+  const std::uint64_t total_idle = device_idle_bytes(device_id);
+  std::uint64_t compatible_count = 0;
+  std::uint64_t compatible_capacity = 0;
+  for (auto it = device_free_.lower_bound(capacity);
+       it != device_free_.end() && it->first <= upper; ++it) {
+    if (it->second->device_id != device_id) continue;
+    ++compatible_count;
+    compatible_capacity += it->first;
+  }
+  const auto available_new = [&](std::uint64_t used) -> std::uint64_t {
+    return used < budget ? (budget - used) / capacity : 0;
+  };
+  if (occupied <= budget) {
+    const std::uint64_t reused = std::min(limit, compatible_count);
+    if (reused == limit) return limit;
+    // All compatible idle slots are consumed before new physical capacity or
+    // the allocator's single idle-reclaim retry is needed.
+    const std::uint64_t idle_after_reuse = total_idle - compatible_capacity;
+    std::uint64_t admitted = reused;
+    std::uint64_t remaining = limit - reused;
+    const std::uint64_t fresh = std::min(remaining, available_new(occupied));
+    admitted += fresh;
+    remaining -= fresh;
+    occupied += fresh * capacity;
+    if (remaining != 0 && idle_after_reuse != 0) {
+      occupied -= idle_after_reuse;
+      admitted += std::min(remaining, available_new(occupied));
+    }
+    return admitted;
+  }
+  // Existing occupancy already exceeds the budget: the first attempt reclaims
+  // all device idle slots before retrying (reusable slots are reclaimed too).
+  occupied = occupied > total_idle ? occupied - total_idle : 0;
+  return std::min(limit, available_new(occupied));
+}
+
 BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id,
                                                 std::uint64_t user_budget_mb) {
   if (device_allocator(device_id) == nullptr) {

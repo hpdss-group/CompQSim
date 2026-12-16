@@ -100,10 +100,6 @@ void MemoryManager::destroy_set(std::uint64_t set_id) {
   sets_.erase(it);  // 块表析构经 RAII 归还全部载荷租约
 }
 
-bool MemoryManager::has_set(std::uint64_t set_id) const {
-  return sets_.find(set_id) != sets_.end();
-}
-
 bool MemoryManager::sets_empty() const { return sets_.empty(); }
 
 HostUsage MemoryManager::host_usage() const {
@@ -880,7 +876,7 @@ void MemoryManager::copy_device_to_host(const BufferHandle& handle, void* dst,
   allocator->copy_d2h(slot.device, dst, len);
 }
 
-bool MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
+void MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
   auto set_it = sets_.find(set_id);
   if (set_it == sets_.end()) {
     throw_invalid("storage set " + std::to_string(set_id) + " does not exist");
@@ -892,7 +888,7 @@ bool MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
   }
   compression::CompressedBlock& block = block_it->second;
   if (block.payload.tier != MemoryTier::kDevice) {
-    return true;  // 已在 Host:no-op
+    return;  // 已在 Host:no-op
   }
   // 设备槽自持 device_id(分配时记录);按其归属设备取分配器。
   const Slot& slot = leased_slot(block.payload);
@@ -912,7 +908,6 @@ bool MemoryManager::demote_block(std::uint64_t set_id, BlockId id) {
   const BufferHandle old = block.payload;
   block.payload = host;
   release_payload(old);  // 设备槽进入空闲保留(延迟释放)
-  return true;
 }
 
 void MemoryManager::note_external_device_usage(int device_id, const std::string& key,

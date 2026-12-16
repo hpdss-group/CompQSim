@@ -11,7 +11,7 @@
 #include "backend/backend_info.hpp"
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 
 namespace backend = compqsim::backend;
 

@@ -99,7 +99,7 @@ inline bool decide_second_bank(bool lossy, double fidelity_budget, bool multigro
          fits_total(base_device + ws_bytes);
 }
 
-inline ContextMemoryProfile estimate_context_memory(const Options& options,
+inline ContextMemoryProfile estimate_context_profile(const Options& options,
                                                     const ExecutionPlan& plan,
                                                     std::size_t batch_width, bool norm_audit) {
   ContextMemoryProfile profile;

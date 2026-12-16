@@ -8,6 +8,7 @@
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 #include "runtime/distribution.hpp"
 #include "runtime/source_retirement.hpp"
 #include "state/compressed_state.hpp"
@@ -20,14 +21,7 @@ using compqsim::StateLayout;
 namespace cf = compqsim::compression;
 
 namespace {
-cf::BlockMeta raw_meta(std::uint32_t amps, std::uint32_t payload_len) {
-  cf::BlockMeta meta;
-  meta.codec = cf::kCodecRaw;
-  meta.amplitude_count = amps;
-  meta.payload_len = payload_len;
-  meta.params = cf::RawParams{};
-  return meta;
-}
+using compqsim::test::raw_meta;
 }  // namespace
 
 TEST_CASE("source retirement consumes a shard once and retires local blocks",

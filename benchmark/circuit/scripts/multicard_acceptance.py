@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 import os
@@ -19,6 +18,8 @@ import subprocess
 import sys
 import time
 
+from _bench_common import last_json_record, sha256_file
+
 ROOT = Path(__file__).resolve().parents[3]
 CORPUS = ROOT / "tests/data/qasm/corpus/multicard"
 # Plan stage count for the pinned synth geometry (n=20, b=16, g=18), fixed by
@@ -26,12 +27,6 @@ CORPUS = ROOT / "tests/data/qasm/corpus/multicard"
 EXPECTED_STAGES = 12
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def find_binary(name: str, explicit: str | None) -> Path:
@@ -64,17 +59,10 @@ def parse_record(jsonl: Path, stdout: str) -> dict:
     if jsonl.exists():
         candidates.extend(reversed(jsonl.read_text().splitlines()))
     candidates.extend(reversed(stdout.splitlines()))
-    for line in candidates:
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(record, dict) and "run" in record and "timing" in record:
-            return record
-    raise RuntimeError("benchmark produced no JSON record")
+    record = last_json_record(candidates, ("run", "timing"))
+    if record is None:
+        raise RuntimeError("benchmark produced no JSON record")
+    return record
 
 
 def gate_tolerance(gate_count: int) -> float:

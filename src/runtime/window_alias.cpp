@@ -2,7 +2,6 @@
 // 定向取包、单块别名质量测量、候选提案与 stage 起始别名表收集。
 #include "runtime/window_driver_internal.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -14,7 +13,7 @@
 
 #include "compression/envelope_format.hpp"
 #include "memory/memory_manager.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 #include "runtime/orbit_alias_exchange.hpp"
 #include "state/orbit_alias_owner.hpp"
 #include "state/orbit_alias_table.hpp"

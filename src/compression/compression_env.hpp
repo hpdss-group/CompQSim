@@ -81,7 +81,6 @@ struct TemplateHintTerm {
 };
 
 struct TemplateHintRecipe {
-  std::size_t cut = 0;
   std::uint32_t qubits = 0;
   std::vector<TemplateHintTerm> terms;
 };

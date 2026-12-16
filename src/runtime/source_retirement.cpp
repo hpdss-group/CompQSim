@@ -17,6 +17,13 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
     : state_(state), source_(source), me_(me),
       lifetimes_(state.layout().num_blocks()),
       held_(state.layout().num_blocks(), 0) {
+  const auto note_alias_read = [this](BlockId owner) {
+    auto& reads = lifetimes_.at(owner).alias_reads;
+    if (reads == std::numeric_limits<std::uint32_t>::max())
+      throw_protocol("source retirement: orbit read count overflow");
+    ++reads;
+    ++expected_alias_reads_;
+  };
   state_.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
     if (source_.holder(id) != me_)
       throw_protocol("source retirement: held block " + std::to_string(id) +
@@ -32,11 +39,7 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
         throw_protocol("source retirement: invalid orbit alias owner");
       if (state_.is_held(alias->owner)) {
         alias_owner_.emplace(id, alias->owner);
-        auto& reads = lifetimes_.at(alias->owner).alias_reads;
-        if (reads == std::numeric_limits<std::uint32_t>::max())
-          throw_protocol("source retirement: orbit read count overflow");
-        ++reads;
-        ++expected_alias_reads_;
+        note_alias_read(alias->owner);
       }
     }
   });
@@ -52,11 +55,7 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
         throw_protocol("source retirement: locally served alias owner is not held");
       if (!alias_owner_.emplace(alias_id, owner).second)
         throw_protocol("source retirement: duplicate alias table entry");
-      auto& reads = lifetimes_.at(owner).alias_reads;
-      if (reads == std::numeric_limits<std::uint32_t>::max())
-        throw_protocol("source retirement: orbit read count overflow");
-      ++reads;
-      ++expected_alias_reads_;
+      note_alias_read(owner);
     }
   }
 }

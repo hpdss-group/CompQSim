@@ -21,7 +21,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +29,9 @@ from common import (  # noqa: E402  (同目录脚本式 import)
     BASIS_GATES,
     DEFAULT_SEED,
     assert_subset,
+    collect_sha256,
     pkg_version,
+    write_sha256_manifest,
 )
 
 from mqt.bench import BenchmarkLevel, get_benchmark  # noqa: E402
@@ -119,11 +120,9 @@ def main(argv=None) -> None:
         "",
     ]
     commit_sha = []
-    for path in sorted(commit_dir.iterdir()):
-        if path.suffix in (".qasm", ".meta"):
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            commit_provenance.append(f"- {path.name}: sha256={digest}")
-            commit_sha.append(f"{digest}  {path.name}")
+    for path, digest in collect_sha256(commit_dir, suffixes=(".qasm", ".meta")):
+        commit_provenance.append(f"- {path.name}: sha256={digest}")
+        commit_sha.append(f"{digest}  {path.name}")
     (commit_dir / "PROVENANCE.md").write_text("\n".join(commit_provenance) + "\n")
     (commit_dir / "MANIFEST.sha256").write_text("\n".join(commit_sha) + "\n")
 
@@ -145,13 +144,7 @@ def main(argv=None) -> None:
     ]
     (dst / "PROVENANCE.md").write_text("\n".join(provenance))
 
-    sha_lines = []
-    for path in sorted(dst.iterdir()):
-        if path.name in ("MANIFEST.sha256",):
-            continue
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sha_lines.append(f"{digest}  {path.name}")
-    (dst / "MANIFEST.sha256").write_text("\n".join(sha_lines) + "\n")
+    write_sha256_manifest(dst)
     print(f"wrote {len(manifest_lines)} instances + manifest to {dst}")
 
 

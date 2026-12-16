@@ -34,7 +34,7 @@ struct ExecutionSession {
   int node_id = 0;
   int node_count = 1;
   std::uint64_t next_run_id = 1;
-  // 未完成交换轮计数(submit 开启、wait/析构关闭):finalize 前置守卫。
+  // 未完成交换轮计数(begin 开启、complete 关闭):finalize 前置守卫。
   std::uint64_t open_exchange_rounds = 0;
 };
 
@@ -54,11 +54,15 @@ void require_active(const char* where) {
 // 执行/收尾期 MPI 调用失败:返回码是唯一错误信号(用户会话可能装
 // MPI_ERRORS_RETURN,吞掉返回码会静默损坏)。可能单 rank 不对称 →
 // 与既有 poll() fail-fast 先例一致,走作业级中止,不新增集体。
+[[noreturn]] void abort_job(MPI_Comm comm, int code) {
+  MPI_Abort(comm, code);
+  std::abort();  // MPI_Abort 未生效时兜底
+}
+
 [[noreturn]] void mpi_call_failed(const char* what, int rc) {
   std::fprintf(stderr, "compqsim: MPI call failed: %s (rc=%d, job abort)\n", what, rc);
   std::fflush(stderr);
-  MPI_Abort(MPI_COMM_WORLD, 42);
-  std::abort();  // MPI_Abort 未生效时兜底
+  abort_job(MPI_COMM_WORLD, 42);
 }
 
 void check_mpi(int rc, const char* what) {
@@ -74,8 +78,7 @@ void check_mpi(int rc, const char* what) {
                "(asymmetric per-rank failure, no local recovery, MPI_Abort 42)\n",
                what);
   std::fflush(stderr);
-  MPI_Abort(MPI_COMM_WORLD, 42);
-  std::abort();  // MPI_Abort 未生效时兜底
+  abort_job(MPI_COMM_WORLD, 42);
 }
 
 // 节点拓扑:节点代表 = 节点内(SHARED 域)最小全局 rank;全体 Allgather
@@ -238,20 +241,25 @@ void finalize_execution_session() {
 
 namespace communication {
 
+namespace {
+
+template <typename T>
+T allreduce_scalar(T value, MPI_Datatype datatype, MPI_Op op, const char* what) {
+  T out = value;
+  check_mpi(MPI_Allreduce(&value, &out, 1, datatype, op, session().comm), what);
+  return out;
+}
+
+}  // namespace
+
 std::uint64_t allreduce_min_u64(std::uint64_t value) {
   require_active("allreduce_min_u64");
-  std::uint64_t out = value;
-  check_mpi(MPI_Allreduce(&value, &out, 1, MPI_UINT64_T, MPI_MIN, session().comm),
-            "MPI_Allreduce(min_u64)");
-  return out;
+  return allreduce_scalar(value, MPI_UINT64_T, MPI_MIN, "MPI_Allreduce(min_u64)");
 }
 
 std::uint64_t allreduce_max_u64(std::uint64_t value) {
   require_active("allreduce_max_u64");
-  std::uint64_t out = value;
-  check_mpi(MPI_Allreduce(&value, &out, 1, MPI_UINT64_T, MPI_MAX, session().comm),
-            "MPI_Allreduce(max_u64)");
-  return out;
+  return allreduce_scalar(value, MPI_UINT64_T, MPI_MAX, "MPI_Allreduce(max_u64)");
 }
 
 bool allreduce_and(bool value) {
@@ -265,10 +273,7 @@ bool allreduce_and(bool value) {
 
 double allreduce_sum_f64(double value) {
   require_active("allreduce_sum_f64");
-  double out = value;
-  check_mpi(MPI_Allreduce(&value, &out, 1, MPI_DOUBLE, MPI_SUM, session().comm),
-            "MPI_Allreduce(sum_f64)");
-  return out;
+  return allreduce_scalar(value, MPI_DOUBLE, MPI_SUM, "MPI_Allreduce(sum_f64)");
 }
 
 namespace {
@@ -283,44 +288,52 @@ int span_count(std::size_t n, const char* where) {
   return static_cast<int>(n);
 }
 
+template <typename T>
+void allreduce_span_inplace(T* values, std::size_t n, MPI_Datatype datatype, MPI_Op op,
+                            const char* where, const char* what) {
+  if (n == 0) return;
+  check_mpi(MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, where), datatype, op,
+                          session().comm),
+            what);
+}
+
+// 单 rank 分配失败:其余 rank 即将进入载荷广播,静默返回必挂死,走作业级
+// 终止入口(与查询执行段失败同一协议)。
+template <typename T>
+void resize_or_abort(std::vector<T>& buffer, std::size_t n, const char* what) {
+  try {
+    buffer.resize(n);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "compqsim: %s resize failed: %s\n", what, e.what());
+    std::fflush(stderr);
+    session_abort(42);
+  }
+}
+
 }  // namespace
 
 void allreduce_sum_u64_span(std::uint64_t* values, std::size_t n) {
   require_active("allreduce_sum_u64_span");
-  if (n == 0) {
-    return;
-  }
-  check_mpi(MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_sum_u64_span"),
-                           MPI_UINT64_T, MPI_SUM, session().comm),
-            "MPI_Allreduce(sum_u64_span)");
+  allreduce_span_inplace(values, n, MPI_UINT64_T, MPI_SUM, "allreduce_sum_u64_span",
+                         "MPI_Allreduce(sum_u64_span)");
 }
 
 void allreduce_max_u64_span(std::uint64_t* values, std::size_t n) {
   require_active("allreduce_max_u64_span");
-  if (n == 0) {
-    return;
-  }
-  check_mpi(MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_max_u64_span"),
-                           MPI_UINT64_T, MPI_MAX, session().comm),
-            "MPI_Allreduce(max_u64_span)");
+  allreduce_span_inplace(values, n, MPI_UINT64_T, MPI_MAX, "allreduce_max_u64_span",
+                         "MPI_Allreduce(max_u64_span)");
 }
 
 void allreduce_max_f64_span(double* values, std::size_t n) {
   require_active("allreduce_max_f64_span");
-  if (n == 0) {
-    return;
-  }
-  check_mpi(MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_max_f64_span"),
-                           MPI_DOUBLE, MPI_MAX, session().comm),
-            "MPI_Allreduce(max_f64_span)");
+  allreduce_span_inplace(values, n, MPI_DOUBLE, MPI_MAX, "allreduce_max_f64_span",
+                         "MPI_Allreduce(max_f64_span)");
 }
 
 void allreduce_sum_f64_span(double* values, std::size_t n) {
   require_active("allreduce_sum_f64_span");
-  if (n == 0) return;
-  check_mpi(MPI_Allreduce(MPI_IN_PLACE, values, span_count(n, "allreduce_sum_f64_span"),
-                           MPI_DOUBLE, MPI_SUM, session().comm),
-            "MPI_Allreduce(sum_f64_span)");
+  allreduce_span_inplace(values, n, MPI_DOUBLE, MPI_SUM, "allreduce_sum_f64_span",
+                         "MPI_Allreduce(sum_f64_span)");
 }
 
 void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
@@ -333,15 +346,7 @@ void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   }
   const int count = detail::checked_mpi_count(static_cast<std::uint64_t>(size),
                                               "broadcast_bytes");
-  try {
-    buffer.resize(static_cast<std::size_t>(size));
-  } catch (const std::exception& e) {
-    // 单 rank 分配失败:其余 rank 即将进入载荷广播,静默返回必挂死,
-    // 走作业级终止入口(与查询执行段失败同一协议)。
-    std::fprintf(stderr, "compqsim: broadcast_bytes resize failed: %s\n", e.what());
-    std::fflush(stderr);
-    session_abort(42);
-  }
+  resize_or_abort(buffer, static_cast<std::size_t>(size), "broadcast_bytes");
   if (count > 0) {
     check_mpi(MPI_Bcast(buffer.data(), count, MPI_BYTE, root, session().comm),
             "MPI_Bcast(bytes payload)");
@@ -359,13 +364,7 @@ void broadcast_amplitudes(std::vector<StateAmplitude>& amps, int root) {
   }
   const std::uint64_t bytes = n * sizeof(StateAmplitude);
   const int count = detail::checked_mpi_count(bytes, "broadcast_amplitudes");
-  try {
-    amps.resize(static_cast<std::size_t>(n));
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "compqsim: broadcast_amplitudes resize failed: %s\n", e.what());
-    std::fflush(stderr);
-    session_abort(42);
-  }
+  resize_or_abort(amps, static_cast<std::size_t>(n), "broadcast_amplitudes");
   if (count > 0) {
     check_mpi(MPI_Bcast(amps.data(), count, MPI_BYTE, root, session().comm),
             "MPI_Bcast(amplitudes payload)");
@@ -395,13 +394,7 @@ std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) 
   }
   std::vector<std::byte> gathered;
   if (session().rank == root && total > 0) {
-    try {
-      gathered.resize(static_cast<std::size_t>(total));
-    } catch (const std::exception& e) {
-      std::fprintf(stderr, "compqsim: gather_bytes_root resize failed: %s\n", e.what());
-      std::fflush(stderr);
-      session_abort(42);
-    }
+    resize_or_abort(gathered, static_cast<std::size_t>(total), "gather_bytes_root");
   }
   check_mpi(MPI_Gatherv(const_cast<std::byte*>(sendbuf.data()),
                          static_cast<int>(sendbuf.size()), MPI_BYTE,
@@ -430,8 +423,7 @@ void session_abort(int code) {
   std::fprintf(stderr, "[rank %d] compqsim: unrecoverable distributed error, MPI_Abort(%d)\n",
                session().rank, code);
   std::fflush(stderr);
-  MPI_Abort(session().comm != MPI_COMM_NULL ? session().comm : MPI_COMM_WORLD, code);
-  std::abort();  // MPI_Abort 未生效时兜底
+  abort_job(session().comm != MPI_COMM_NULL ? session().comm : MPI_COMM_WORLD, code);
 }
 
 std::uint64_t allocate_run_id() {
@@ -465,7 +457,7 @@ void note_exchange_round_open() {
 }
 
 void note_exchange_round_closed() {
-  // 关闭与开启严格成对(submit 开启,wait/析构关闭);失衡即内部缺陷。
+  // 关闭与开启严格成对(begin 开启,complete 关闭);失衡即内部缺陷。
   if (session().open_exchange_rounds == 0) {
     throw_invalid("note_exchange_round_closed: exchange round accounting underflow");
   }

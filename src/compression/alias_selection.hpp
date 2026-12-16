@@ -18,6 +18,7 @@ struct AliasProposal {
   std::uint64_t saved_bytes = 0;
 };
 
+// 生产调用方不据此分支(安装失败已在函数内回退);missed/applied 供测试观测。
 struct AliasApplyResult {
   bool accepted = false;  // 整组认证通过并已安装
   bool missed = false;    // 预算拒绝(与非法提案抛错区分)

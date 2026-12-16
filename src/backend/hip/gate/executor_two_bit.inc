@@ -109,5 +109,4 @@ __global__ void exchange_lx_kernel(ComplexView amps, std::uint64_t dim, std::uin
   return;
 }
 
-// ---- Host 侧 launch ----
 

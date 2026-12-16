@@ -7,7 +7,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
-#include <string>
+
 #include <vector>
 #include "backend/hip/codec/engine/batch_codec.hpp"
 #include "backend/hip/codec/planar_codec.hpp"

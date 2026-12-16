@@ -5,19 +5,20 @@
 #include <stdexcept>
 #include <string>
 
+#include "core/errors.hpp"
 #include "frontend/gate_catalog.hpp"
 
 namespace compqsim {
 
 void validate_circuit(const Circuit& circuit) {
   if (circuit.num_qubits > frontend::kMaxBitCount) {
-    throw std::invalid_argument("compqsim: circuit declares more than 2^32 qubits");
+    throw_invalid("circuit declares more than 2^32 qubits");
   }
   if (circuit.num_clbits > frontend::kMaxBitCount) {
-    throw std::invalid_argument("compqsim: circuit declares more than 2^32 classical bits");
+    throw_invalid("circuit declares more than 2^32 classical bits");
   }
   if (!std::isfinite(circuit.global_phase)) {
-    throw std::invalid_argument("compqsim: global phase must be finite");
+    throw_invalid("global phase must be finite");
   }
   for (std::size_t i = 0; i < circuit.ops.size(); ++i) {
     try {
@@ -31,39 +32,39 @@ void validate_circuit(const Circuit& circuit) {
   std::size_t previous_index = 0;
   for (const Barrier& barrier : circuit.barriers) {
     if (barrier.before_op_index > circuit.ops.size()) {
-      throw std::invalid_argument("compqsim: barrier before_op_index " +
+      throw_invalid("barrier before_op_index " +
                                   std::to_string(barrier.before_op_index) +
                                   " beyond ops.size() " + std::to_string(circuit.ops.size()));
     }
     if (!first_barrier && barrier.before_op_index < previous_index) {
-      throw std::invalid_argument("compqsim: barriers must be ordered by before_op_index");
+      throw_invalid("barriers must be ordered by before_op_index");
     }
     first_barrier = false;
     previous_index = barrier.before_op_index;
     if (barrier.qubits.empty()) {
-      throw std::invalid_argument("compqsim: barrier requires at least one qubit");
+      throw_invalid("barrier requires at least one qubit");
     }
     for (std::size_t k = 0; k < barrier.qubits.size(); ++k) {
       const std::uint32_t qubit = barrier.qubits[k];
       if (static_cast<std::size_t>(qubit) >= circuit.num_qubits) {
-        throw std::invalid_argument("compqsim: barrier qubit index " + std::to_string(qubit) +
+        throw_invalid("barrier qubit index " + std::to_string(qubit) +
                                     " out of range (circuit has " +
                                     std::to_string(circuit.num_qubits) + " qubits)");
       }
       if (k > 0 && qubit <= barrier.qubits[k - 1]) {
-        throw std::invalid_argument(
-            "compqsim: barrier qubits must be strictly increasing (normalized form)");
+        throw_invalid(
+            "barrier qubits must be strictly increasing (normalized form)");
       }
     }
   }
   for (const Readout& readout : circuit.readout) {
     if (static_cast<std::size_t>(readout.qubit) >= circuit.num_qubits) {
-      throw std::invalid_argument("compqsim: readout qubit index " +
+      throw_invalid("readout qubit index " +
                                   std::to_string(readout.qubit) + " out of range (circuit has " +
                                   std::to_string(circuit.num_qubits) + " qubits)");
     }
     if (static_cast<std::size_t>(readout.clbit) >= circuit.num_clbits) {
-      throw std::invalid_argument("compqsim: readout classical bit index " +
+      throw_invalid("readout classical bit index " +
                                   std::to_string(readout.clbit) + " out of range (circuit has " +
                                   std::to_string(circuit.num_clbits) + " classical bits)");
     }

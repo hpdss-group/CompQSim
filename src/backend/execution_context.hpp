@@ -43,7 +43,6 @@ namespace pauli_orbit { struct Mask; }
 // 结果(接口约束 —— persist 消费后来源方可复用)。
 struct EncodedResult {
   compression::BlockMeta meta;     // 实际元数据(最终 codec 与 payload_len)
-  std::uint64_t length = 0;        // 实际编码长度(== meta.payload_len)
   std::uint64_t token = 0;         // 消费身份(上下文校验;防陈旧结果 persist)
   std::uint64_t ws_rank = 0;       // 载荷来源:工作集槽位(Raw/回退)
   bool from_encoded_io = false;    // 载荷来源:codec-owned output; Raw AoS borrows its slot.

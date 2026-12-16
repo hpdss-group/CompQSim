@@ -40,7 +40,7 @@
       const bool lossy = compression::is_lossy_codec(options_.codec);
       const auto admission = device_admission();
       if (lossy) batch_width_ = select_batch_width(plan, admission);
-      const auto profile = estimate_context_memory(options_, plan, batch_width_, norm_audit_);
+      const auto profile = estimate_context_profile(options_, plan, batch_width_, norm_audit_);
       structure_capacity_ = profile.structure_capacity;
       stats_.native_batch_capacity_blocks = batch_width_;
       // Preserve native batch width; allocate a second bank only if it fits.

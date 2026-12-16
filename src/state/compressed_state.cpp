@@ -142,14 +142,4 @@ void CompressedState::note_transient(std::uint64_t pending_bytes) {
   memory::MemoryManager::instance().note_transient(set_, pending_bytes);
 }
 
-StorageStats CompressedState::storage_statistics() const {
-  const memory::Accounting acc = memory::MemoryManager::instance().set_accounting(set_);
-  StorageStats stats;
-  stats.block_count = held_count();
-  stats.payload_bytes = acc.payload_bytes;
-  stats.reserved_bytes = acc.reserved_in_use;
-  stats.peak_transient_bytes = memory::MemoryManager::instance().peak_transient(set_);
-  return stats;
-}
-
 }  // namespace compqsim

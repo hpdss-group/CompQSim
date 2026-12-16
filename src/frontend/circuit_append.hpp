@@ -10,13 +10,14 @@
 #include <vector>
 
 #include "compqsim/circuit.hpp"
+#include "core/errors.hpp"
 #include "frontend/gate_catalog.hpp"
 
 namespace compqsim::frontend {
 
 inline void check_qubit_in_range(std::uint32_t qubit, std::size_t num_qubits) {
   if (static_cast<std::size_t>(qubit) >= num_qubits) {
-    throw std::invalid_argument("compqsim: qubit index " + std::to_string(qubit) +
+    throw_invalid("qubit index " + std::to_string(qubit) +
                                 " out of range (circuit has " +
                                 std::to_string(num_qubits) + " qubits)");
   }
@@ -24,7 +25,7 @@ inline void check_qubit_in_range(std::uint32_t qubit, std::size_t num_qubits) {
 
 inline void check_clbit_in_range(std::uint32_t clbit, std::size_t num_clbits) {
   if (static_cast<std::size_t>(clbit) >= num_clbits) {
-    throw std::invalid_argument("compqsim: classical bit index " + std::to_string(clbit) +
+    throw_invalid("classical bit index " + std::to_string(clbit) +
                                 " out of range (circuit has " +
                                 std::to_string(num_clbits) + " classical bits)");
   }
@@ -44,7 +45,7 @@ inline void append_gate(Circuit& circuit, GateType type, std::vector<std::uint32
   check_gate_op(op, circuit.num_qubits);
   if (!circuit.readout.empty()) {
     const GateSpec& spec = gate_spec(type);
-    throw std::invalid_argument(std::string("compqsim: gate ") + spec.name +
+    throw_invalid(std::string("gate ") + spec.name +
                                 " is not allowed after the first measure");
   }
   circuit.ops.push_back(std::move(op));
@@ -54,7 +55,7 @@ inline void append_gate(Circuit& circuit, GateType type, std::vector<std::uint32
 // barrier 在测量后仍允许（它只限制重排，不是量子门）。
 inline void append_barrier(Circuit& circuit, std::vector<std::uint32_t> qubits) {
   if (qubits.empty()) {
-    throw std::invalid_argument("compqsim: barrier requires at least one qubit");
+    throw_invalid("barrier requires at least one qubit");
   }
   for (const std::uint32_t qubit : qubits) {
     check_qubit_in_range(qubit, circuit.num_qubits);

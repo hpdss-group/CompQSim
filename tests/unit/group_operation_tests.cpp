@@ -55,7 +55,7 @@ struct FakeContext : ExecutionContext {
   EncodedResult encode_block(std::uint64_t, std::uint32_t) override {
     EncodedResult result;
     result.meta.codec = compqsim::compression::kCodecRaw;
-    result.meta.payload_len = result.length = 8192;
+    result.meta.payload_len = 8192;
     return result;
   }
   void persist(const EncodedResult&, std::byte*, std::uint64_t) override {}

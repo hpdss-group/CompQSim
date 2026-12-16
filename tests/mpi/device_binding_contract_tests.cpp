@@ -9,7 +9,7 @@
 #include <compqsim/simulator.hpp>
 #include "backend/execution_context.hpp"
 #include "communication/mpi_session.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 
 namespace {
 bool duplicate_devices = true;

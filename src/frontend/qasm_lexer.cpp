@@ -11,13 +11,13 @@ namespace compqsim::qasm_detail {
   throw QasmError(kind, source, line, column, message);
 }
 
-bool is_ident_start(char c) {
+static bool is_ident_start(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }
 
-bool is_ident_char(char c) { return is_ident_start(c) || (c >= '0' && c <= '9'); }
+static bool is_ident_char(char c) { return is_ident_start(c) || (c >= '0' && c <= '9'); }
 
-bool is_digit(char c) { return c >= '0' && c <= '9'; }
+static bool is_digit(char c) { return c >= '0' && c <= '9'; }
 
 // 纯十进制整数字面量（寄存器长度与索引要求自然数）。
 bool is_natural_literal(const std::string& text) {

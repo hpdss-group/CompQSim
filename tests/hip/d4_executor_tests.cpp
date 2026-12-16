@@ -14,8 +14,7 @@
 
 #include <cmath>
 #include <complex>
-#include <cstdint>
-#include <vector>
+#include <cstddef>
 
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"

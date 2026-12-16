@@ -28,7 +28,6 @@
       result.meta.amplitude_count = static_cast<std::uint32_t>(block_amplitudes_);
       result.meta.payload_len = static_cast<std::uint32_t>(raw_block_bytes_);
       result.meta.params = compression::RawParams{};
-      result.length = raw_block_bytes_;
       result.from_encoded_io = workspace_layout_ == WorkspaceLayout::kSoA;
       if constexpr (kProfiling) {
         ++stats_.encode_calls_raw;
@@ -65,10 +64,9 @@
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
     compression::validate_block_meta(encoded.meta);
     result.meta = encoded.meta;
-    result.length = encoded.meta.payload_len;
     result.from_encoded_io = true;
     planar_source_ = encoded.device_payload;
-    if (result.length != 0 && planar_source_ == nullptr)
+    if (result.meta.payload_len != 0 && planar_source_ == nullptr)
       throw std::runtime_error("compqsim: encoder returned a null nonempty payload");
     stats_.native_compress_calls += encoded.stats.native_compress_calls;
     stats_.native_batched_scan_blocks += encoded.stats.prepared_scan;
@@ -227,11 +225,11 @@
 
   void persist(const EncodedResult& result, std::byte* destination, std::uint64_t capacity) override {
     validate_persist(result, destination, capacity);
-    if (result.length != 0) {
+    if (result.meta.payload_len != 0) {
       [[maybe_unused]] const auto t0 = profile_now();
-      staging_->download_wait(destination, result.length, result_source(result));
+      staging_->download_wait(destination, result.meta.payload_len, result_source(result));
       if constexpr (kProfiling) {
-        stats_.bytes_d2h += result.length;
+        stats_.bytes_d2h += result.meta.payload_len;
         host_submit_ms_ += ms_since(t0);
       }
     }
@@ -241,9 +239,9 @@
   void persist_to_device(const EncodedResult& result, void* destination,
                          std::uint64_t capacity) override {
     validate_persist(result, destination, capacity);
-    if (result.length != 0) {
+    if (result.meta.payload_len != 0) {
       [[maybe_unused]] const auto t0 = profile_now();
-      hip_check(hipMemcpyAsync(destination, result_source(result), result.length,
+      hip_check(hipMemcpyAsync(destination, result_source(result), result.meta.payload_len,
                                hipMemcpyDeviceToDevice, stream_), "hipMemcpyAsync(D2D persist)");
       if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
     }
@@ -253,12 +251,12 @@
   void persist_async(const EncodedResult& result, std::byte* destination,
                      std::uint64_t capacity) override {
     validate_persist(result, destination, capacity);
-    if (result.length != 0) {
+    if (result.meta.payload_len != 0) {
       [[maybe_unused]] const auto t0 = profile_now();
       static_cast<void>(
-          staging_->download_submit(destination, result.length, result_source(result)));
+          staging_->download_submit(destination, result.meta.payload_len, result_source(result)));
       if constexpr (kProfiling) {
-        stats_.bytes_d2h += result.length;
+        stats_.bytes_d2h += result.meta.payload_len;
         host_submit_ms_ += ms_since(t0);
       }
     }

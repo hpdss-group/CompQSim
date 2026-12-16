@@ -312,7 +312,7 @@ TEST_CASE("ledger rejects template candidate and reuses the prepared generic pac
   context->prepare_group_encode_batch_for_ids(
       0, 1, ids, [](void* state) { ++*static_cast<int*>(state); }, &calls);
   const auto encoded = context->encode_block(0, 16);
-  context->persist(encoded, encoded.length ? payload.data() : nullptr, payload.size());
+  context->persist(encoded, encoded.meta.payload_len ? payload.data() : nullptr, payload.size());
   context->end_group();
   // 计数经结构化访问器读取(take_trial_quality 会复位 stock/rejected 计数)。
   const auto counters = context->compression_counters();

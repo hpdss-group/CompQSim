@@ -1,4 +1,3 @@
-#include "compression/window_budget_ledger.hpp"
 // ExecutionContext 的 HIP 实现:工作集、流与编解码缓冲的唯一资源所有者。
 //
 // 资源:设备置位 + 生产流 + 工作集缓冲(计划最大位宽一次分配)
@@ -17,7 +16,6 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -37,6 +35,7 @@
 #include "compression/alias_selection.hpp"
 #include "compression/block_format.hpp"
 #include "compression/compression_env.hpp"
+#include "compression/window_budget_ledger.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
@@ -85,13 +84,13 @@ ContextMemoryEstimate estimate_context_memory(const Options& options,
   const std::uint64_t ws_amplitudes = geometry.ws_amplitudes;
   const auto multigroup = plan_has_multigroup(plan, b);
   const auto fits = [&](std::size_t width) {
-    const auto profile = estimate_context_memory(options, plan, width, norm_audit);
+    const auto profile = estimate_context_profile(options, plan, width, norm_audit);
     return profile.device_bytes(false) <= device_room &&
            profile.host_bytes() <= host_room;
   };
   const std::size_t width = select_batch_width_for(
       lossy, options.fidelity_error_budget, block_amplitudes, ws_amplitudes, fits);
-  const auto profile = estimate_context_memory(options, plan, width, norm_audit);
+  const auto profile = estimate_context_profile(options, plan, width, norm_audit);
   const bool second_bank = decide_second_bank(
       lossy, options.fidelity_error_budget, multigroup, snapshot.rank_count == 1,
       profile.workspace_bytes, profile.device_bytes(false),

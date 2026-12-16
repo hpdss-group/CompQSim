@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <stdexcept>
 
 #include "compression/error_control.hpp"
 #include "compression/numeric_bound.hpp"

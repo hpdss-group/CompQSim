@@ -15,9 +15,6 @@
   }
 
 
-
-
-
   struct DeviceAdmission {
     std::uint64_t occupied, budget, available;
     bool fits(std::uint64_t required) const noexcept {
@@ -73,7 +70,7 @@
     return select_batch_width_for(
         compression::is_lossy_codec(options_.codec), options_.fidelity_error_budget,
         block_amplitudes_, ws_amplitudes_, [&](std::size_t width) {
-          const auto profile = estimate_context_memory(options_, plan, width, norm_audit_);
+          const auto profile = estimate_context_profile(options_, plan, width, norm_audit_);
           return admission.fits(profile.device_bytes(false)) &&
                  host_capacity_fits(profile.host_bytes());
         });
@@ -179,8 +176,8 @@
       throw std::invalid_argument("compqsim: persist: encoded result is stale or already consumed");
     }
     validate_meta(result.meta);
-    if (result.length != result.meta.payload_len || result.length > capacity ||
-        (result.length != 0 && destination == nullptr)) {
+    if (result.meta.payload_len > capacity ||
+        (result.meta.payload_len != 0 && destination == nullptr)) {
       throw std::invalid_argument("compqsim: persist capacity or payload length is invalid");
     }
   }

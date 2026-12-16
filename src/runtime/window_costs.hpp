@@ -89,6 +89,10 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     std::uint64_t pending_payload, std::uint64_t pending_meta,
     const CrossCardAliasPlan* cross_card = nullptr, bool owners_published = true);
 
+// Host 余量:预算为 0 时不限(返回 ∞),否则 max(预算-当前占用, 0)。
+// 准入预检/权威复核/取包计价同口径共用。
+std::uint64_t host_room_bytes(const Options& options);
+
 // 持久集中可容纳性:after ≤ 设备余量 + Host 余量(设备先行、溢出 Host
 // 的可完成路径;Host 预算 0 = 不限)。上界在准入时点一次确定。
 bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options);

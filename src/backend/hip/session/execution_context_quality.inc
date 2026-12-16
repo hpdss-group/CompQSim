@@ -39,8 +39,8 @@
   }
 
   void finalize_orbit_alias_group(std::uint64_t group, std::vector<compression::CompressedBlock>& blocks) override {
-    if (!collect_quality_ || exact_trial_)
-      throw std::logic_error("compqsim: alias publication requires a certified compression stage");
+    require_certified_stage(
+        "compqsim: alias publication requires a certified compression stage");
     if (group_bound_) require_finalize_slice(group, blocks.size());
     // 全零组无账本活动组:观测未命中路径直接返回、不触碰账本;
     // 观测命中(实际编码组)时活动组必存在(由同一 begin_group 建账保证,缺失抛错)。
@@ -52,8 +52,8 @@
   std::size_t finalize_cross_card_alias_group(
       std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
       const std::vector<compression::AliasProposal>& proposals) override {
-    if (!collect_quality_ || exact_trial_)
-      throw std::logic_error("compqsim: cross-card alias requires a certified compression stage");
+    require_certified_stage(
+        "compqsim: cross-card alias requires a certified compression stage");
     if (outputs.empty())
       throw std::logic_error("compqsim: cross-card alias group quality is missing");
     require_finalize_slice(group, outputs.size());
@@ -82,6 +82,11 @@
                            orbit_alias_trial_.is_cross_group_owner(group);
       budget_ledger_.begin_group(reserve);
     }
+  }
+
+  // finalize 前置:须处于认证压缩阶段(质量收集开且非 exact 试算)。
+  void require_certified_stage(const char* what) const {
+    if (!collect_quality_ || exact_trial_) throw std::logic_error(what);
   }
 
   // 两个 finalize 共用的切片契约:组号匹配、输出数恰为本组槽数、切片已写全。

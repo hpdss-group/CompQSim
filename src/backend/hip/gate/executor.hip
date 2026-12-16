@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <string>
 #include <type_traits>
 
 #include <hip/hip_runtime.h>
@@ -22,8 +21,6 @@ static_assert(offsetof(float2, y) == sizeof(float), "float2.y must follow float2
 
 constexpr unsigned kBlockThreads = 256;
 
-// Host dispatch telemetry: one count per launched fusion plan (see
-// GatePlanHits). Drained by the execution context at synchronize points.
 #include "backend/hip/gate/executor_ops.inc"
 #include "backend/hip/gate/executor_phase.inc"
 #include "backend/hip/gate/executor_exchange.inc"
@@ -35,6 +32,8 @@ constexpr unsigned kBlockThreads = 256;
 
 void scale_state(ComplexView amps, std::uint64_t dim, std::complex<double> factor,
                  hipStream_t stream, WorkspaceLayout layout) {
+  if (layout != WorkspaceLayout::kAoS && layout != WorkspaceLayout::kSoA)
+    throw std::invalid_argument("compqsim: unknown gate workspace layout");
   const auto f = make_float2(static_cast<float>(factor.real()), static_cast<float>(factor.imag()));
   const auto blocks = dim3(full_blocks(dim));
   if (layout == WorkspaceLayout::kSoA)

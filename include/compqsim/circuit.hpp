@@ -27,7 +27,7 @@ enum class GateType : std::uint8_t {
   RZ,
   CX,    // qubits = {control, target}
   CZ,    // qubits = {control, target}
-  SWAP,  // qubits = {a, b}；语义门，分解为 CX 或映射处理属后续 lowering
+  SWAP,  // qubits = {a, b}；语义门（HIP 执行器直接执行）
   I,
   SDG,
   TDG,

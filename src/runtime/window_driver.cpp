@@ -1,7 +1,6 @@
 #include "runtime/window_driver.hpp"
 #include "runtime/window_driver_internal.hpp"
 #include "runtime/window_costs.hpp"
-#include "state/orbit_alias_owner.hpp"
 #include "runtime/orbit_alias_exchange.hpp"
 #include "state/orbit_alias_table.hpp"
 #include "runtime/native_orbit_schedule.hpp"
@@ -12,18 +11,12 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
-#include <numeric>
 #include <cstdint>
 #include <cstdio>
-#include <fcntl.h>
-#include <limits>
-#include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -39,9 +32,8 @@
 #include "planner/plan_validation.hpp"
 #include "profile_clock.hpp"
 #include "runtime/distribution.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 #include "runtime/group_operation.hpp"
-#include "runtime/runtime.hpp"
 #include "compression/stage_fidelity.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_scheduler.hpp"
@@ -119,10 +111,6 @@ compression::StageQuality reduce_quality(const std::vector<compression::BlockQua
   return compression::finish_quality(moments, residual, bound);
 }
 
-// Batch C: the natural group order is unchanged. A block is replaced by an
-// owner reference only after the owner's encoded packet has been published
-// and its reconstructed alias amplitudes have been measured against the
-
 }  // namespace
 
 using window_detail::StageMode;
@@ -133,7 +121,7 @@ using window_detail::run_window_pipeline;
 StageOwnerPricing price_stage_owners(
     const std::vector<orbit_alias_table::Record>& alias_table,
     const StageDistribution& current, const StageDistribution& next, const CompressedState& state,
-    const Options& options, const StateLayout& layout, std::uint32_t b, int me) {
+    const Options& options, const StateLayout& layout, int me) {
   StageOwnerPricing pricing;
   // 请求在构造端按首次出现顺序去重一次:计价与后续定向传输读同一份
   // 序列,不再各自二次去重(传输端对窗内新 owner 请求仍保留防御去重)。
@@ -152,9 +140,8 @@ StageOwnerPricing price_stage_owners(
   }
   if (options.host_memory_budget_mb != 0 && !pricing.requests.empty()) {
     const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
-    const std::uint64_t cap =
-        std::max(compression::max_encoded_bytes(options.codec, b),
-                 layout.block_bytes());
+    // Options.codec 经校验仅 native/raw,二者编码上界恒为整块字节数。
+    const std::uint64_t cap = layout.block_bytes();
     std::uint64_t increment = 0;
     for (const auto& [owner, requester] : pricing.requests) {
       const int holder = current.holder(owner);
@@ -168,10 +155,7 @@ StageOwnerPricing price_stage_owners(
       }
     }
     pricing.increment = increment;
-    const std::uint64_t budget = options.host_memory_budget_mb << 20;
-    const std::uint64_t occupied =
-        memory::MemoryManager::instance().host_usage().occupied_bytes();
-    const std::uint64_t room = budget > occupied ? budget - occupied : 0;
+    const std::uint64_t room = host_room_bytes(options);
     if (increment > room)
       pricing.error = "cross-card alias owner fetch exceeds the host budget";
   }
@@ -281,7 +265,7 @@ StagePreparation prepare_stage(
     // against the host room first and folded into the existing collective
     // reservation instead of adding a new collective.
     StageOwnerPricing pricing = price_stage_owners(
-        alias_table, current, next_distribution, state, options, plan.layout, b, me);
+        alias_table, current, next_distribution, state, options, plan.layout, me);
     prepared.alias_table_refs = std::move(pricing.local_refs);
     prepared.stage_owner_requests = std::move(pricing.requests);
     prepared.stage_owner_increment = pricing.increment;

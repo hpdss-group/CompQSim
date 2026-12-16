@@ -489,6 +489,7 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
       case 2: mix_run_kernel<Streaming, Layout, 2><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
       case 3: mix_run_kernel<Streaming, Layout, 3><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
       case 4: mix_run_kernel<Streaming, Layout, 4><<<grid, threads, 0, stream>>>(amps, dim, p, p.targets); break;
+      default: throw std::invalid_argument("compqsim: unsupported mix width");
     }
   } else if constexpr (std::is_same_v<Program, Duo>) {
     const auto& a = p.left;

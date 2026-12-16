@@ -114,13 +114,10 @@ bool GroupOperation::advance(GroupOperation* successor) {
       }
       const std::uint32_t b = it_->layout().block_qubits;
       EncodedResult encoded = context_->encode_block(cursor, b);
-      if (encoded.meta.payload_len != encoded.length) {
-        throw_invalid("encode: metadata length mismatch");
-      }
-      switch (payload_bound_violation(encoded.length, capacity_bound_, block_bytes_,
+      switch (payload_bound_violation(encoded.meta.payload_len, capacity_bound_, block_bytes_,
                                       encoded.meta.codec == compression::kCodecRaw)) {
         case PayloadBoundViolation::kCapacity:
-          throw_invalid("encode: payload length " + std::to_string(encoded.length) +
+          throw_invalid("encode: payload length " + std::to_string(encoded.meta.payload_len) +
                         " exceeds capacity bound " + std::to_string(capacity_bound_));
         case PayloadBoundViolation::kRawLength:
           throw_invalid("encode: raw payload length must equal block bytes");
@@ -130,21 +127,21 @@ bool GroupOperation::advance(GroupOperation* successor) {
       compression::CompressedBlock block;
       block.id = ids_[static_cast<std::size_t>(cursor)];
       block.meta = encoded.meta;
-      if (encoded.length == 0) {
+      if (encoded.meta.payload_len == 0) {
         context_->persist(encoded, nullptr, 0);
       } else {
         if (prefer_device_output_) {
-          block.payload = manager.try_allocate_device(encoded.length, options_->device_id,
+          block.payload = manager.try_allocate_device(encoded.meta.payload_len, options_->device_id,
                                                       options_->device_memory_budget_mb);
         }
         if (block.payload.null()) {
-          block.payload = manager.allocate_payload(encoded.length);
+          block.payload = manager.allocate_payload(encoded.meta.payload_len);
           context_->persist_async(encoded,
-                                  manager.host_write(block.payload, encoded.length),
-                                  encoded.length);
+                                  manager.host_write(block.payload, encoded.meta.payload_len),
+                                  encoded.meta.payload_len);
         } else {
           context_->persist_to_device(
-              encoded, manager.device_write(block.payload, encoded.length), encoded.length);
+              encoded, manager.device_write(block.payload, encoded.meta.payload_len), encoded.meta.payload_len);
         }
       }
       outputs_.push_back(std::move(block));

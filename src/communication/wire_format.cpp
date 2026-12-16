@@ -26,6 +26,10 @@ void put_u16(std::vector<std::byte>& out, std::uint16_t v) {
 void put_u32(std::vector<std::byte>& out, std::uint32_t v) {
   for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFF));
 }
+void write_u32_at(std::vector<std::byte>& out, std::size_t pos, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i)
+    out[pos + i] = static_cast<std::byte>((v >> (8 * i)) & 0xFF);
+}
 void put_u64(std::vector<std::byte>& out, std::uint64_t v) {
   for (int i = 0; i < 8; ++i) out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFF));
 }
@@ -164,10 +168,7 @@ std::vector<std::byte> encode_message(
   }
   const std::uint32_t payload_len =
       static_cast<std::uint32_t>(out.size() - kMessageHeaderSize);
-  for (int i = 0; i < 4; ++i) {
-    out[payload_len_pos + i] =
-        static_cast<std::byte>((payload_len >> (8 * i)) & 0xFF);
-  }
+  write_u32_at(out, payload_len_pos, payload_len);
   return out;
 }
 

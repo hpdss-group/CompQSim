@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "frontend/gate_catalog.hpp"
 #include "planner/execution_plan.hpp"
 
 namespace compqsim::pauli_orbit {
@@ -57,8 +58,8 @@ inline bool transport(Mask& mask, const GateOp& gate) {
     case GateType::P:
       return !x || gate.params[0] == 0.;
     case GateType::U3: {
-      constexpr double pi = 3.14159265358979323846;
-      if (gate.params[0] == pi / 2 && gate.params[1] == 0. && gate.params[2] == pi) {
+      if (gate.params[0] == frontend::kPi / 2 && gate.params[1] == 0. &&
+          gate.params[2] == frontend::kPi) {
         hadamard();
         return true;
       }

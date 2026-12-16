@@ -7,6 +7,7 @@
 
 #include "backend/executor.hpp"
 #include "core/layout.hpp"
+#include "planner/execution_plan.hpp"
 
 namespace compqsim {
 
@@ -33,9 +34,9 @@ class PreparedGateGroup {
     batch.reserve(operations_.size());
     for (const auto& op : operations_) {
       unsigned slot = 0;
-      if (op.select_bits[0] != kNoQubit)
+      if (op.select_bits[0] != kNoSelectBit)
         slot |= groups.outer_value(group, op.select_bits[0]);
-      if (op.select_bits[1] != kNoQubit)
+      if (op.select_bits[1] != kNoSelectBit)
         slot |= groups.outer_value(group, op.select_bits[1]) << 1;
       const auto index = op.indices[slot];
       if (index != Operation::skip) batch.push_back(gates_[index]);

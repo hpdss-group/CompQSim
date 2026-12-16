@@ -308,6 +308,7 @@ if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP AND COMPQSIM_WITH_MPI)
   add_executable(compqsim_circuit_bench benchmark/circuit/circuit_bench.cpp)
   target_link_libraries(compqsim_circuit_bench
     PRIVATE compqsim_hip compqsim_dist compqsim_build_config)
+  target_include_directories(compqsim_circuit_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 endif()
 
 if(COMPQSIM_BUILD_BENCHMARKS AND COMPQSIM_BUILD_HIP)
@@ -366,13 +367,15 @@ if(COMPQSIM_WITH_TESTS)
         tests/benchmark/circuit_bench_helpers_tests.cpp)
       target_link_libraries(compqsim_circuit_bench_helpers_tests
         PRIVATE compqsim_hip compqsim_dist compqsim_build_config Catch2::Catch2WithMain)
+      target_include_directories(compqsim_circuit_bench_helpers_tests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       add_test(NAME circuit_bench_helpers COMMAND compqsim_circuit_bench_helpers_tests)
       set_tests_properties(circuit_bench_helpers PROPERTIES LABELS "fast;cpu;benchmark")
     endif()
   endif()
 
-  # 依赖方向守卫(HIP/native-codec/MPI 头文件边界)挂进 ctest:原先仅由
-  # run_checks.sh 手动调用,漏跑不设防(scripts/check_deps.sh 自身只读)。
+  # 依赖方向守卫(HIP/native-codec/MPI 头文件边界)挂进 ctest:原先仅靠手动
+  # 调用 check_deps.sh,漏跑不设防(脚本自身只读)。
   add_test(NAME deps_guard
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_deps.sh)
     set_tests_properties(deps_guard PROPERTIES LABELS "fast;cpu;guard")
@@ -454,6 +457,7 @@ if(COMPQSIM_WITH_TESTS)
     function(compqsim_add_dist_driver target source)
       add_executable(${target} ${source})
       target_link_libraries(${target} PRIVATE compqsim_dist compqsim_build_config ${ARGN})
+      target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     endfunction()
     add_test(NAME cli_mpi_input_tests
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/mpi_input_tests.sh
@@ -528,16 +532,19 @@ if(COMPQSIM_WITH_TESTS)
     compqsim_add_dist_driver(compqsim_mpi_rc_driver
       tests/mpi/mpi_rc_abort_driver.cpp)
     add_test(NAME mpi_rc_abort
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/mpi_rc_test.sh
-              $<TARGET_FILE:compqsim_mpi_rc_driver>)
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
+              $<TARGET_FILE:compqsim_mpi_rc_driver> --
+              "rc swallowed" "MPI call failed")
     set_tests_properties(mpi_rc_abort PROPERTIES
       LABELS "premerge;mpi;session" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
       ENVIRONMENT "${_compqsim_mpi_test_env20}")
     compqsim_add_dist_driver(compqsim_query_budget_driver
       tests/mpi/query_budget_driver.cpp)
     add_test(NAME mpi_query_budget_abort
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_test.sh
-              $<TARGET_FILE:compqsim_query_budget_driver>)
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 1
+              $<TARGET_FILE:compqsim_query_budget_driver> --
+              "query unexpectedly returned"
+              "unrecoverable query failure in amplitude: .*host memory budget exceeded")
     set_tests_properties(mpi_query_budget_abort PROPERTIES
       LABELS "premerge;mpi;budget" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
       ENVIRONMENT "${_compqsim_mpi_test_env20}")
@@ -551,8 +558,10 @@ if(COMPQSIM_WITH_TESTS)
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
               $<TARGET_FILE:compqsim_query_budget_success_driver> batch)
     add_test(NAME mpi_query_batch_over_budget
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_batch_test.sh
-              $<TARGET_FILE:compqsim_query_budget_success_driver>)
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 1
+              $<TARGET_FILE:compqsim_query_budget_success_driver> batch-over-budget --
+              "query unexpectedly returned"
+              "unrecoverable query failure in amplitudes: .*host memory budget exceeded")
     add_test(NAME mpi_query_budget_reuse
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
               $<TARGET_FILE:compqsim_query_budget_success_driver> cache-reuse)
@@ -581,14 +590,20 @@ if(COMPQSIM_WITH_TESTS)
       compqsim_add_dist_driver(compqsim_query_budget_gpu_driver
         tests/mpi/query_budget_gpu_driver.cpp compqsim_hip compqsim::hip_codec_ops)
       add_test(NAME mpi_query_budget_device_raw
-        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_gpu_test.sh
-                $<TARGET_FILE:compqsim_query_budget_gpu_driver> device-raw)
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 1
+                $<TARGET_FILE:compqsim_query_budget_gpu_driver> device-raw --
+                "query unexpectedly returned"
+                "QUERY-BUDGET-GPU-DRIVER mode=device-raw"
+                "unrecoverable query failure in amplitude: .*host memory budget exceeded")
       set_tests_properties(mpi_query_budget_device_raw PROPERTIES
         LABELS "premerge;mpi;budget;hip" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
         ENVIRONMENT "${_compqsim_mpi_test_env20}")
       add_test(NAME mpi_query_budget_native
-        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/query_budget_gpu_test.sh
-                $<TARGET_FILE:compqsim_query_budget_gpu_driver> native)
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 1
+                $<TARGET_FILE:compqsim_query_budget_gpu_driver> native --
+                "query unexpectedly returned"
+                "QUERY-BUDGET-GPU-DRIVER mode=native"
+                "unrecoverable query failure in amplitude: .*host memory budget exceeded")
       set_tests_properties(mpi_query_budget_native PROPERTIES
         LABELS "premerge;mpi;budget;hip" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
         ENVIRONMENT "${_compqsim_mpi_test_env20}")
@@ -613,8 +628,9 @@ if(COMPQSIM_WITH_TESTS)
 
     # 集体通信探针(固定场景逐区间精确计数,验证正式构建
     # 未引入诊断通信)。驱动经链接序(拦截库先于 libmpi)把 MPI 集体符号
-    # 解析到拦截库,拦截库直转 PMPI_*;仅双关皆关的正式构建注册为
-    # ctest(run_tests.sh 的 extended 档执行)。
+    # 解析到拦截库,拦截库直转 PMPI_*;仅双关皆关的正式构建构建并注册为
+    # ctest(run_tests.sh 的 extended 档 Release 腿执行)。
+    if(NOT COMPQSIM_ENABLE_CONTRACT_CHECKS AND NOT COMPQSIM_ENABLE_PROFILING)
     add_library(compqsim_collective_probe SHARED
       tests/mpi/collective_probe/probe_interposer.cpp)
     target_link_libraries(compqsim_collective_probe PRIVATE MPI::MPI_CXX)
@@ -633,10 +649,10 @@ if(COMPQSIM_WITH_TESTS)
     target_compile_definitions(compqsim_collective_probe_tests
       PRIVATE COMPQSIM_TESTS_WITH_NATIVE_CODEC=$<BOOL:${COMPQSIM_BUILD_HIP}>)
     # 断言口径 = 正式路径(契约检查关、统计关;统计构建会合法增加三次
-    # 统计归约):仅双关皆关的构建注册为日常 ctest;Debug/统计构建由
-    # run_tests.sh 的 premerge/extended 档覆盖。
-    if(NOT COMPQSIM_ENABLE_CONTRACT_CHECKS AND NOT COMPQSIM_ENABLE_PROFILING)
-      add_test(NAME collective_probe_tests
+    # 统计归约,契约构建另有诊断集体):仅双关皆关的正式构建构建并注册
+    # 探针(extended 档的 Release 腿执行);Debug/统计构建不构建探针——
+    # 其期望计数为正式路径专用,跨配置强行复用期望表只会误报。
+    add_test(NAME collective_probe_tests
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
                 $<TARGET_FILE:compqsim_collective_probe_tests> assert)
     set_tests_properties(collective_probe_tests PROPERTIES LABELS "extended;mpi;probe" RESOURCE_LOCK "compqsim_gpu")

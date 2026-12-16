@@ -10,13 +10,14 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <type_traits>
+
 #include <vector>
 
 #include "communication/exchange.hpp"
 #include "communication/loopback_exchange.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 #include "state/compressed_state.hpp"
 
 namespace comm = compqsim::communication;
@@ -34,13 +35,7 @@ static_assert(!std::is_move_assignable_v<comm::ExchangeOperation>,
 static_assert(std::is_move_constructible_v<comm::ExchangeOperation>,
               "ExchangeOperation must stay move-constructible");
 
-cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
-  cf::BlockMeta meta;
-  meta.codec = cf::kCodecRaw;
-  meta.amplitude_count = len / 8;
-  meta.payload_len = len;
-  return mem::make_block(id, meta, fill, len);
-}
+using compqsim::test::raw_block;
 
 // 模拟一个 Stage 的输入交换形态:num_blocks 块按 owner=id%R 分片,
 // 每组 blocks_per_group 块,executor=group%R;owner 把组内自己持有的块

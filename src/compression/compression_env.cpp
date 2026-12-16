@@ -189,7 +189,6 @@ TemplateHintsParse parse_template_hints(const std::string& path,
         *qubits > 32 || *qubits < num_qubits)
       return fail("invalid logical template hint row " + std::to_string(rows));
     TemplateHintRecipe recipe;
-    recipe.cut = static_cast<std::size_t>(*cut);
     recipe.qubits = static_cast<std::uint32_t>(*qubits);
     for (std::uint64_t j = 0; j < *count; ++j) {
       TemplateHintTerm term;

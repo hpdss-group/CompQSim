@@ -7,7 +7,7 @@
 // 注意:仅 Release 腿调用 —— 契约构建的本地失败延迟到 complete() 的
 // 就绪确认,begin 不抛,本驱动会误报 "unexpectedly succeeded"。
 #include <cstdio>
-#include <stdexcept>
+
 #include <vector>
 
 #include <compqsim/execution_session.hpp>

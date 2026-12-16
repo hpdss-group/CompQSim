@@ -22,6 +22,7 @@
 #include "communication/mpi_session.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 #include "runtime/result_factory.hpp"
 #include "runtime/runtime.hpp"
 
@@ -29,13 +30,7 @@ using namespace compqsim;
 
 namespace {
 
-compression::BlockMeta raw_meta(const StateLayout& layout) {
-  compression::BlockMeta meta;
-  meta.codec = compression::kCodecRaw;
-  meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
-  meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
-  return meta;
-}
+using compqsim::test::raw_meta;
 
 void publish_raw(CompressedState& state, BlockId id, const StateLayout& layout,
                  std::uint64_t first_amplitude) {

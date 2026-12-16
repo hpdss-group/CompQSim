@@ -51,7 +51,7 @@ std::optional<AffineOffer> make_affine_offer(const compression::ErrorController&
   if (!(direction>=0.L && w>direction && offer.norm_lo>0. &&
         offer.norm_lo<=1. && offer.norm_hi>=1. && offer.norm_hi<=upper_ratio))
     return std::nullopt;
-  return AffineOffer{direction,w,t};
+  return AffineOffer{direction,w};
 }
 
 StructureOffer make_window_offer(double fidelity_error_budget,
@@ -189,22 +189,22 @@ StageAssessment assess_stage(const CertifiedStageLimits& limits,
                              bool stage_gain_enabled) {
   namespace uw = compression::unified_window;
   StageAssessment result;
-  result.stage_gain = stage_gain_enabled && !proposal.exact;
+  const bool stage_gain = stage_gain_enabled && !proposal.exact;
   const bool raw_packet = limits_valid && certified_stage_packet(limits, proposal, raw);
   const auto& m = raw.moments;
-  const auto cap = result.stage_gain ?
+  const auto cap = stage_gain ?
       uw::guarded_stage_gain_cap(limits.direction, limits.slope, limits.hi) : 0.L;
-  result.packet = limits_valid && (result.stage_gain
+  result.packet = limits_valid && (stage_gain
       ? raw.valid && m.n > 0. && uw::guarded_proposal_accepts(
           {m.n, m.o, m.e}, 0.L, cap, nullptr, limits.bound)
       : raw_packet);
 
-  result.keep_raw = raw_packet && controller.accepts(raw);
-  result.gain_target = result.stage_gain ? uw::stage_gain_target(limits.hi) : 0.L;
+  const bool keep_raw = raw_packet && controller.accepts(raw);
+  const long double gain_target = stage_gain ? uw::stage_gain_target(limits.hi) : 0.L;
 
   result.quality = raw;
-  if (result.stage_gain && !result.keep_raw) {
-    result.gain_quality = stage_common_gain(raw, slots, result.gain_target, limits.bound);
+  if (stage_gain && !keep_raw) {
+    result.gain_quality = stage_common_gain(raw, slots, gain_target, limits.bound);
     if (result.gain_quality.valid) {
       const auto corrected = compression::compensated_quality(result.gain_quality);
       result.use_gain = controller.accepts(corrected);
@@ -215,9 +215,9 @@ StageAssessment assess_stage(const CertifiedStageLimits& limits,
     }
   }
 
-  result.certified_gain = result.packet && (!result.stage_gain || result.keep_raw ||
+  result.certified_gain = result.packet && (!stage_gain || keep_raw ||
       certified_stage_common_gain(limits, raw, slots, result.gain));
-  result.audit = result.keep_raw || result.use_gain;
+  result.audit = keep_raw || result.use_gain;
   return result;
 }
 

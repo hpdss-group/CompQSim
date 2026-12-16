@@ -11,6 +11,7 @@
 #include <string>
 
 #include "compqsim/circuit.hpp"
+#include "core/errors.hpp"
 
 namespace compqsim::frontend {
 
@@ -55,10 +56,20 @@ inline const GateSpec& gate_spec(GateType type) {
   const auto index = static_cast<unsigned>(type);
   static_assert(std::size(kSpecs) == static_cast<unsigned>(GateType::U3) + 1);
   if (index >= std::size(kSpecs)) {
-    throw std::invalid_argument("compqsim: unknown gate type (enum value " +
-                                std::to_string(index) + ")");
+    throw_invalid("unknown gate type (enum value " + std::to_string(index) + ")");
   }
   return kSpecs[index];
+}
+
+// arity 单项检查(枚举须先合法):触位个数与签名不符即抛错。
+// check_gate_op 与 planner 的防御性重检共用同一实现与文案。
+inline void check_gate_arity(const GateOp& op) {
+  const GateSpec& spec = gate_spec(op.type);
+  if (op.qubits.size() != spec.arity) {
+    throw_invalid(std::string("gate ") + spec.name + " expects " +
+                  std::to_string(spec.arity) + " qubit(s), got " +
+                  std::to_string(op.qubits.size()));
+  }
 }
 
 // 单操作检查：枚举合法、arity、参数有限、未用参数槽为 0、qubit 在界内、
@@ -66,30 +77,26 @@ inline const GateSpec& gate_spec(GateType type) {
 // 避免整条电路重复扫描）；电路级元数据检查由 validate_circuit 在最终边界完成。
 inline void check_gate_op(const GateOp& op, std::size_t num_qubits) {
   const GateSpec& spec = gate_spec(op.type);
-  if (op.qubits.size() != spec.arity) {
-    throw std::invalid_argument(std::string("compqsim: gate ") + spec.name +
-                                " expects " + std::to_string(spec.arity) +
-                                " qubit(s), got " + std::to_string(op.qubits.size()));
-  }
+  check_gate_arity(op);
   for (unsigned i = 0; i < 3; ++i) {
     if (!std::isfinite(op.params[i])) {
-      throw std::invalid_argument(std::string("compqsim: gate ") + spec.name +
+      throw_invalid(std::string("gate ") + spec.name +
                                   " has a non-finite parameter");
     }
     if (i >= spec.num_params && op.params[i] != 0.0) {
-      throw std::invalid_argument(std::string("compqsim: gate ") + spec.name +
+      throw_invalid(std::string("gate ") + spec.name +
                                   " must keep unused parameter slots at 0");
     }
   }
   for (const std::uint32_t qubit : op.qubits) {
     if (static_cast<std::size_t>(qubit) >= num_qubits) {
-      throw std::invalid_argument("compqsim: qubit index " + std::to_string(qubit) +
+      throw_invalid("qubit index " + std::to_string(qubit) +
                                   " out of range (circuit has " +
                                   std::to_string(num_qubits) + " qubits)");
     }
   }
   if (spec.arity == 2 && op.qubits[0] == op.qubits[1]) {
-    throw std::invalid_argument(std::string("compqsim: gate ") + spec.name +
+    throw_invalid(std::string("gate ") + spec.name +
                                 " operands must differ (both " +
                                 std::to_string(op.qubits[0]) + ")");
   }

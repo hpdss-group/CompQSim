@@ -14,7 +14,6 @@
 #pragma once
 
 #include <cstdint>
-#include <utility>
 #include <vector>
 
 #include "backend/execution_context.hpp"
@@ -43,6 +42,8 @@ class GroupOperation {
   // 绑定输入并提交上传/解码(流序,不等待);inputs 按组内槽位序
   //(调用方保证与 it.block_id(group, rank) 对应)。
   // Use the pipeline's validated payload bound, including Raw fallback.
+  // prefer_device_output=false 时输出恒落 Host(测试接缝:便于直接比对
+  // 字节;生产恒传 true 设备优先)。
   GroupOperation(const PreparedGateGroup& gates,
                  const BlockGroupIterator& it, std::uint64_t group,
                  const Options& options, ExecutionContext& context,

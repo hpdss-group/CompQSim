@@ -27,18 +27,14 @@
 #include "compqsim/options.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 #include "runtime/result_factory.hpp"
 
 namespace {
 using namespace compqsim;
 using C = std::complex<double>;
 
-compression::BlockMeta raw_meta(const StateLayout& layout) {
-  compression::BlockMeta meta;
-  meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
-  meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
-  return meta;
-}
+using compqsim::test::raw_meta;
 
 std::vector<StateAmplitude> artificial_values(const StateLayout& layout, bool native) {
   std::vector<StateAmplitude> values(std::size_t{1} << layout.num_qubits);

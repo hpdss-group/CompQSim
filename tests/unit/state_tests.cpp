@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <set>
+
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -14,24 +14,18 @@
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 #include "state/compressed_state.hpp"
 
 using compqsim::BlockId;
 using compqsim::CompressedState;
 using compqsim::StateLayout;
-using compqsim::StorageStats;
 namespace cf = compqsim::compression;
 namespace mem = compqsim::memory;
 
 namespace {
 
-cf::BlockMeta raw_meta(std::uint32_t amps, std::uint32_t payload_len) {
-  cf::BlockMeta meta;
-  meta.codec = cf::kCodecRaw;
-  meta.amplitude_count = amps;
-  meta.payload_len = payload_len;
-  return meta;
-}
+using compqsim::test::raw_meta;
 
 }  // namespace
 
@@ -74,7 +68,9 @@ TEST_CASE("held set: publish, replace, retract, iterate", "[state]") {
   state.publish(mem::make_block(2, raw_meta(4, 32), std::byte{0xCD}, 32));
   CHECK(state.held_count() == 3);
   CHECK(mem::block_payload_read(state.read_held(2))[0] == std::byte{0xCD});
-  CHECK(state.storage_statistics().payload_bytes == 3 * 32);
+  CHECK(mem::MemoryManager::instance()
+            .set_accounting(state.storage_set())
+            .payload_bytes == 3 * 32);
 
   // 撤销:记录移除、租约释放;未持有撤销抛错。
   state.retract(1);
@@ -121,7 +117,7 @@ TEST_CASE("storage set survives state move and dies with it", "[state]") {
     CHECK(moved.storage_set() == set_id);
     CHECK(moved.held_count() == 1);
   }  // moved 析构 → 集合销毁
-  CHECK_FALSE(mem::MemoryManager::instance().has_set(set_id));
+  CHECK(mem::MemoryManager::instance().sets_empty());  // 集合已随 state 析构销毁
 }
 
 // 峰值统计仅契约/统计构建维护(正式构建不执行任何峰值计算);与块表内
@@ -133,13 +129,13 @@ TEST_CASE("storage statistics track transient peak", "[state]") {
   for (BlockId id = 0; id < 4; ++id) {
     state.publish(mem::make_block(id, raw_meta(2, 16), std::byte{0}, 16));
   }
-  const StorageStats stats = state.storage_statistics();
-  CHECK(stats.block_count == 4);
-  CHECK(stats.payload_bytes == 64);
-  CHECK(stats.peak_transient_bytes == 64);
+  auto& manager = mem::MemoryManager::instance();
+  CHECK(state.held_count() == 4);
+  CHECK(manager.set_accounting(state.storage_set()).payload_bytes == 64);
+  CHECK(manager.peak_transient(state.storage_set()) == 64);
 
   // 当前组新旧载荷共存:64(旧)+ 32(新)→ 峰值 96。
   state.note_transient(32);
-  CHECK(state.storage_statistics().peak_transient_bytes == 96);
+  CHECK(manager.peak_transient(state.storage_set()) == 96);
 }
 #endif  // COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING

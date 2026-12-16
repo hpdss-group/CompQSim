@@ -50,6 +50,7 @@ from common import (  # noqa: E402  (同目录脚本式 import)
     DEFAULT_SEED,
     assert_subset,
     pkg_version,
+    write_sha256_manifest,
 )
 
 from mqt.bench import BenchmarkLevel, get_benchmark  # noqa: E402
@@ -298,12 +299,7 @@ def main(argv=None) -> None:
         f"- 再生成: {command}", "",
     ]
     (dst / "PROVENANCE.md").write_text("\n".join(provenance))
-    sha_lines = []
-    for path in sorted(dst.iterdir()):
-        if path.name == "MANIFEST.sha256":
-            continue
-        sha_lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
-    (dst / "MANIFEST.sha256").write_text("\n".join(sha_lines) + "\n")
+    write_sha256_manifest(dst)
     print(f"wrote {len(manifest_lines)} instances + manifest to {dst}")
 
 

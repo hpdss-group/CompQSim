@@ -1,8 +1,6 @@
 #include "planner/planner.hpp"
 
 #include <algorithm>
-#include <set>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -152,7 +150,7 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits) {
     cfg.group_qubits = std::max(default_group, cfg.block_qubits);
   }
   if (cfg.group_qubits < cfg.block_qubits) {
-    cfg.group_qubits = cfg.block_qubits;  // 显式 group >= block 已由 validate 保证
+    cfg.group_qubits = cfg.block_qubits;  // 显式 group 可小于默认 block(validate 只约束双显式)
   }
   return cfg;
 }
@@ -199,7 +197,8 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks) {
     frontend::check_gate_op(op, circuit.num_qubits);
   }
 
-  // 单门容量预检(mixing 位驱动;对角门的 condition 位可留 Outer,
+  // 单门容量预检(mixing 位驱动;对角门的 condition 位可留 Outer,故只按
+  // mixing 高位计入所需工作集宽度)。
   for (std::size_t i = 0; i < circuit.ops.size(); ++i) {
     const GateOp& op = circuit.ops[i];
     if (op.type == GateType::I) {

@@ -103,7 +103,6 @@ bool run_sole_option(int argc, char** argv) {
 int run_qasm(const std::string& path, const std::string& action) {
   try {
     const compqsim::Circuit circuit = compqsim::load_qasm2(path);
-    compqsim::validate_circuit(circuit);
     std::printf("%s", compqsim::frontend::format_circuit_summary(circuit).c_str());
     std::printf("validation: OK\n");
     if (action == "--dump-circuit") {
@@ -220,7 +219,6 @@ int run_simulate(const std::string& path, const compqsim::Options& options) {
     const std::string text = broadcast_qasm_text(path);
     const compqsim::Circuit circuit =
         compqsim::parse_qasm2(std::string_view(text), path);
-    compqsim::validate_circuit(circuit);
 
     const char* profile = compqsim::cli_parse::fidelity_profile_name(
         options.fidelity_strategy, options.fidelity_layout);

@@ -12,8 +12,4 @@ inline WorkspaceLayout workspace_layout_for_options(const Options& options) noex
       ? WorkspaceLayout::kSoA : WorkspaceLayout::kAoS;
 }
 
-inline const char* workspace_layout_name(WorkspaceLayout layout) noexcept {
-  return layout == WorkspaceLayout::kSoA ? "soa" : "aos";
-}
-
 }  // namespace compqsim

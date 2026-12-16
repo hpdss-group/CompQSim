@@ -4,13 +4,10 @@
 #include "runtime/window_driver_internal.hpp"
 
 #include <algorithm>
-#include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
-#include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -26,7 +23,7 @@
 #include "compression/block_format.hpp"
 #include "compression/envelope_format.hpp"
 #include "memory/memory_manager.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/window_driver.hpp"
 #include "runtime/runtime.hpp"
@@ -73,7 +70,8 @@ void trace_line(const char* path, const char* line, std::size_t n) {
   if (fd < 0) {
     return;
   }
-  (void)::write(fd, line, n);
+  const ssize_t ignored = ::write(fd, line, n);  // 诊断观察点:写失败不影响执行
+  (void)ignored;
   (void)::close(fd);
 }
 
@@ -242,10 +240,10 @@ void publish_outputs(CompressedState& state, const Options& options,
 
 namespace window_detail {
 
-// current working set. The whole group is then re-certified once from its
-// saved incoming balance; an owner packet that is itself an alias is rejected.
 // Runs one stage's windows through admission, exchange, optional prefetch,
-// ordered publication and source retirement.
+// ordered publication and source retirement. Each group is re-certified once
+// from its saved incoming balance; an owner packet that is itself an alias
+// is rejected.
 StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const PreparedGateGroup& prep,
                          const StageDistribution& current,
                          CompressedState& state, CompressedState& destination,
@@ -269,9 +267,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
   const bool proposal_exact = mode == StageMode::kNativeExact;
   const std::uint64_t window_budget =
       options.window_host_budget_mb == 0 ? 0 : options.window_host_budget_mb << 20;
-  const std::uint64_t capacity_bound = std::max(
-      compression::max_encoded_bytes(options.codec, state.layout().block_qubits),
-      block_bytes);
+  // Options.codec 经校验仅 native/raw,编码上界恒等于整块字节数。
+  const std::uint64_t capacity_bound = block_bytes;
   // A controlled attempt publishes each block once into a fresh candidate.
   // Raw updates the source in place and counts its fixed wire size at commit.
   StagePacketTotals packet_totals;

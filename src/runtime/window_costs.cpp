@@ -245,13 +245,17 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
 
 // 持久集中可容纳性:after ≤ 设备余量 + Host 余量(设备先行、溢出 Host
 // 的可完成路径;Host 预算 0 = 不限)。上界在准入时点一次确定。
-bool stage_owner_fetch_admissible(std::uint64_t increment, const Options& options) {
-  if (options.host_memory_budget_mb == 0) return true;
+std::uint64_t host_room_bytes(const Options& options) {
+  if (options.host_memory_budget_mb == 0)
+    return std::numeric_limits<std::uint64_t>::max();
   const std::uint64_t budget = options.host_memory_budget_mb << 20;
   const std::uint64_t occupied =
       memory::MemoryManager::instance().host_usage().occupied_bytes();
-  const std::uint64_t room = budget > occupied ? budget - occupied : 0;
-  return increment <= room;
+  return budget > occupied ? budget - occupied : 0;
+}
+
+bool stage_owner_fetch_admissible(std::uint64_t increment, const Options& options) {
+  return increment <= host_room_bytes(options);
 }
 
 bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options) {
@@ -261,12 +265,7 @@ bool persistent_admissible(const PersistentPrefixCost& cost, const Options& opti
     device_room =
         manager.device_usage(options.device_id, options.device_memory_budget_mb).room_bytes();
   }
-  std::uint64_t host_room = std::numeric_limits<std::uint64_t>::max();
-  if (options.host_memory_budget_mb != 0) {
-    const std::uint64_t used = manager.host_usage().occupied_bytes();
-    const std::uint64_t budget = options.host_memory_budget_mb << 20;
-    host_room = budget > used ? budget - used : 0;
-  }
+  std::uint64_t host_room = host_room_bytes(options);
   const std::uint64_t host_peak =
       cost.cross_peak > std::numeric_limits<std::uint64_t>::max() - cost.host_only
           ? std::numeric_limits<std::uint64_t>::max()

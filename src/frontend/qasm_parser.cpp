@@ -5,7 +5,6 @@
 #include "compqsim/qasm.hpp"
 
 #include <cmath>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <map>

@@ -7,6 +7,9 @@
 """
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 # 17 门支持集的 Qiskit 名称(内部规范名 GateType::P/U3 与之分层对应)。
 BASIS_GATES = ["id", "x", "y", "z", "h", "s", "sdg", "t", "tdg",
                "rx", "ry", "rz", "u1", "u3", "cx", "cz", "swap"]
@@ -27,6 +30,25 @@ def assert_subset(text: str, family: str, size: int) -> None:
         if head not in ALLOWED_HEADS or stripped.startswith(("gate ", "opaque")):
             msg = f"{family}({size}):qasm:{lineno}: 语句不在支持子集内: {stripped}"
             raise SystemExit(msg)
+
+
+def collect_sha256(directory, suffixes=None):
+    """按文件名序收集目录内文件的 (path, sha256)(可选后缀过滤)。"""
+    entries = []
+    for path in sorted(Path(directory).iterdir()):
+        if suffixes is not None and path.suffix not in suffixes:
+            continue
+        entries.append((path, hashlib.sha256(path.read_bytes()).hexdigest()))
+    return entries
+
+
+def write_sha256_manifest(directory, exclude=("MANIFEST.sha256",)):
+    """写 MANIFEST.sha256(sha256sum 格式:'<digest>  <name>' 双空格),返回行列表。"""
+    lines = [f"{digest}  {path.name}"
+             for path, digest in collect_sha256(directory)
+             if path.name not in exclude]
+    (Path(directory) / "MANIFEST.sha256").write_text("\n".join(lines) + "\n")
+    return lines
 
 
 def pkg_version(name: str) -> str:

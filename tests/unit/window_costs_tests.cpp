@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <set>
 #include <stdexcept>
-#include <string>
+
 #include <vector>
 
 #include "communication/wire_format.hpp"
@@ -14,6 +14,7 @@
 #include "compression/envelope_format.hpp"
 #include "core/layout.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 #include "runtime/distribution.hpp"
 #include "runtime/window_costs.hpp"
 #include "runtime/window_driver.hpp"
@@ -30,20 +31,14 @@ std::uint64_t envelope_bytes() {
          compression::kOrbitAliasParamsBytes;
 }
 
-compqsim::compression::BlockMeta raw_meta(std::uint32_t payload_len) {
-  compqsim::compression::BlockMeta meta;
-  meta.codec = compression::kCodecRaw;
-  meta.amplitude_count = 4;
-  meta.payload_len = payload_len;
-  return meta;
-}
+using compqsim::test::raw_meta;
 
 CompressedState make_state(const StateLayout& layout, int rank, int size,
                            std::uint32_t payload_len, const std::set<BlockId>& ids) {
   static std::uint64_t next_run = 700001;
   CompressedState state(layout, rank, size, next_run++);
   for (const BlockId id : ids)
-    state.publish(mem::make_block(id, raw_meta(payload_len), std::byte{0}, payload_len));
+    state.publish(mem::make_block(id, raw_meta(4, payload_len), std::byte{0}, payload_len));
   return state;
 }
 
@@ -231,7 +226,7 @@ TEST_CASE("stage owner pricing classifies local refs and charges remote fetches"
 
   Options options;
   options.host_memory_budget_mb = 1;
-  const auto pricing = price_stage_owners(records, current, next, source, options, layout, 2, 0);
+  const auto pricing = price_stage_owners(records, current, next, source, options, layout, 0);
   REQUIRE(pricing.local_refs.size() == 1);
   CHECK(pricing.local_refs[0] ==
         std::make_pair(records[1].alias, records[1].owner));
@@ -244,8 +239,7 @@ TEST_CASE("stage owner pricing classifies local refs and charges remote fetches"
   CHECK(pricing.error.empty());
 
   // 无 Host 预算时不计价(增量恒 0),分类不变。
-  const auto unpriced = price_stage_owners(records, current, next, source, Options{}, layout,
-                                          2, 0);
+  const auto unpriced = price_stage_owners(records, current, next, source, Options{}, layout, 0);
   CHECK(unpriced.increment == 0);
   CHECK(unpriced.requests.size() == 1);
 }

@@ -114,7 +114,6 @@ class MemoryManager {
   // 自动身份(CPU 单测等无会话场景),返回新身份。
   std::uint64_t create_auto_set();
   void destroy_set(std::uint64_t set_id);  // 释放全部记录与租约
-  bool has_set(std::uint64_t set_id) const;
   std::uint64_t metadata_bytes() const;
   bool sets_empty() const;  // finalize 契约断言用
 
@@ -179,9 +178,8 @@ class MemoryManager {
 
   // ---- 降级(受控 Host 后备) ----
   // 单块 D→H(拷贝经设备分配器,安全点调用):Device 驻留块的宿主侧
-  // 取回语义(线格式发送前/测试读取)。块已在 Host 时为 no-op;返回
-  // 降级后的 Host 句柄是否有效。
-  bool demote_block(std::uint64_t set_id, BlockId id);
+  // 取回语义(线格式发送前/测试读取)。块已在 Host 时为 no-op;失败抛错。
+  void demote_block(std::uint64_t set_id, BlockId id);
 
   // ---- Host 访问(仅 Host 槽;Device 槽抛错——设备数据只经设备侧接口移动) ----
   const std::byte* host_read(const BufferHandle& handle, std::uint64_t len) const;
@@ -193,14 +191,13 @@ class MemoryManager {
   // Host 准入快照(in-use/idle/external/metadata 同一来源;只读)。
   HostUsage host_usage() const;
 
-  // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0——与
-  // StorageStats.peak_transient_bytes 的既定门控一致)。
+  // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0)。
   void note_transient(std::uint64_t set_id, std::uint64_t pending_bytes);
   std::uint64_t peak_transient(std::uint64_t set_id) const;
 
   // 空闲容量回收:归还池空闲保留(仅未租出槽),返回回收字节数。
   // device=true 时连同设备层空闲槽(经分配器释放;安全点调用)。
-  std::uint64_t reclaim_idle(bool device = true);
+  std::uint64_t reclaim_idle(bool device = false);
 
   // ②:设备分配器挂载(按 device_id 隔离;重复挂载覆盖旧实例,同时
   // 失效该设备 free/total 缓存并重置保留水位 —— 新分配器即新数据源)。
@@ -330,7 +327,7 @@ class MemoryManager {
   mutable std::map<int, DeviceFreeSample> device_free_cache_;
 };
 
-// ---- 便利构造与块级只读访问(测试/线格式/初始化共用) ----
+// ---- 测试夹具构造与块级只读访问 ----
 
 // 按实际长度分配池缓冲并拷入字节,构造完整编码块。
 compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,

@@ -34,7 +34,7 @@
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
 #include "runtime/distribution.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 #include "core/fnv1a.hpp"
 #include "runtime/plan_digest.hpp"
 #include "runtime/result_factory.hpp"

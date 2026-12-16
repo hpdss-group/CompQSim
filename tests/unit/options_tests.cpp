@@ -4,7 +4,7 @@
 // 窗口预算为纯性能参数(不进计划指纹)。
 #include <catch2/catch_test_macros.hpp>
 
-#include <cmath>
+
 #include <limits>
 #include <stdexcept>
 

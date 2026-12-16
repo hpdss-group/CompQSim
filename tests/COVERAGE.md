@@ -180,7 +180,8 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
   z_expectation 越界/重复抛 invalid_argument、空 Z 串期望恒 1。
 - stats() root 本地读取契约(统计专项,profiling 断言):读取走归约缓存,
   退化为集体则在 np≥2 挂起/超时即失败;collective_probe 精确计数单列
-  extended(“正式构建无诊断通信”仍按明示承诺保留验证)。
+  extended(“正式构建无诊断通信”仍按明示承诺保留验证;仅双关皆关的
+  正式构建构建并运行探针,Debug/统计构建不含探针目标)。
 
 ## 真实缺陷回归清单（必须保留）
 

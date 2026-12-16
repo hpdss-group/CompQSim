@@ -21,12 +21,8 @@ import subprocess
 import sys
 import time
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+from _bench_common import last_json_record, sha256_file
+
 
 def read_runner_record(out_json: Path, stdout_text: str) -> dict | None:
     """优先读 runner 落盘记录;否则从 stdout 提取(UCX 等可能污染 stdout,
@@ -37,16 +33,7 @@ def read_runner_record(out_json: Path, stdout_text: str) -> dict | None:
             return json.loads(lines[-1])
         except Exception:
             pass
-    for line in reversed(stdout_text.splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                rec = json.loads(line)
-                if isinstance(rec, dict) and "run" in rec:
-                    return rec
-            except Exception:
-                continue
-    return None
+    return last_json_record(reversed(stdout_text.splitlines()), ("run",))
 
 def classify(rc: int, stderr_text: str, runner_record: dict | None,
              timed_out: bool) -> tuple:
@@ -293,20 +280,13 @@ def runner_compression_config(args):
     if proc.returncode != 0:
         raise ValueError(f"runner compression-config probe failed rc={proc.returncode}: "
                          f"{proc.stderr.strip()[-500:]}")
-    for line in reversed(proc.stdout.splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            description = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(description, dict) and "entries" in description:
-            if not description.get("ok"):
-                raise ValueError(f"runner compression configuration is invalid: "
-                                 f"{description.get('error', '')}")
-            return description
-    raise ValueError("runner compression-config probe emitted no structured description")
+    description = last_json_record(reversed(proc.stdout.splitlines()), ("entries",))
+    if description is None:
+        raise ValueError("runner compression-config probe emitted no structured description")
+    if not description.get("ok"):
+        raise ValueError(f"runner compression configuration is invalid: "
+                         f"{description.get('error', '')}")
+    return description
 
 
 def validate_config(record, config, args, plan, compression_config=None):

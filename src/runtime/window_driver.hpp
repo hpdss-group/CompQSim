@@ -86,7 +86,7 @@ struct StageOwnerPricing {
 StageOwnerPricing price_stage_owners(
     const std::vector<orbit_alias_table::Record>& alias_table,
     const StageDistribution& current, const StageDistribution& next, const CompressedState& state,
-    const Options& options, const StateLayout& layout, std::uint32_t b, int me);
+    const Options& options, const StateLayout& layout, int me);
 
 // Window admission result: the collectively admitted common window plus
 // whether the next window's input exchange may coexist with current compute.

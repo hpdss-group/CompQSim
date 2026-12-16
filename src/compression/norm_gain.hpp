@@ -39,8 +39,8 @@ inline bool invalid_gain_input(const StageQuality& raw, std::uint64_t amplitudes
 }
 
 // Evaluate this packet with the actual represented gain. This shares the frozen
-// arithmetic and guards with the original norm-restoring two-argument API;
-// choosing the gain is a separate proposal policy, never a measured state scan.
+// arithmetic and guards with the original auto-gain selection; choosing the
+// gain is a separate proposal policy, never a measured state scan.
 inline NormGainQuality make_norm_gain_quality_for_gain(const StageQuality& raw,
                                                         std::uint64_t amplitudes,
                                                         float actual_gain,
@@ -121,21 +121,6 @@ inline NormGainQuality make_norm_gain_quality_for_gain(const StageQuality& raw,
       std::isfinite(out.alpha_roundoff) && std::isfinite(out.log_norm_lower) &&
       std::isfinite(out.log_norm_upper) && std::isfinite(out.relative_l2_upper);
   return out;
-}
-
-// Preserve the original two-argument gain selection and all its guards.
-inline NormGainQuality make_norm_gain_quality(const StageQuality& raw,
-                                               std::uint64_t amplitudes,
-                                               const NumericBound& bound) {
-  NormGainQuality out;
-  const auto& m = raw.moments;
-  if (invalid_gain_input(raw, amplitudes, bound)) return out;
-
-  const long double n = m.n, o = m.o;
-  const long double requested = std::sqrt(n / o);
-  if (!(requested >= std::numeric_limits<float>::min()) ||
-      requested > std::numeric_limits<float>::max()) return out;
-  return make_norm_gain_quality_for_gain(raw, amplitudes, static_cast<float>(requested), bound);
 }
 
 }  // namespace compqsim::compression

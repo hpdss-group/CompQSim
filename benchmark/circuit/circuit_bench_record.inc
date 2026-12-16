@@ -214,8 +214,11 @@ std::string build_config_section(const RecordCtx& ctx) {
         ? "rss_empirical" : "triangle");
     f.str("fidelity_layout", ctx.args.fidelity_layout == compqsim::FidelityLayout::kInterleaved
         ? "interleaved" : "planar");
-    f.str("workspace_layout", compqsim::workspace_layout_name(
-        compqsim::workspace_layout_for_options(make_options(ctx.args))));
+    f.str("workspace_layout",
+          compqsim::workspace_layout_for_options(make_options(ctx.args)) ==
+                  compqsim::WorkspaceLayout::kSoA
+              ? "soa"
+              : "aos");
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
     f.u64("requested_block_qubits", ctx.args.block_qubits);

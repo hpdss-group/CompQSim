@@ -125,7 +125,6 @@ TEST_CASE("template hints geometry is checked against the plan", "[env][hints]")
   REQUIRE(good.ok);
   CHECK(good.content_hash != 0);
   CHECK(good.recipes.size() == cuts.size());
-  CHECK(good.recipes[0].cut == 19);
   // Stage-count mismatch in both directions is rejected.
   CHECK_FALSE(compqsim::compression::parse_template_hints(path, 20, {19, 21}).ok);
   CHECK_FALSE(compqsim::compression::parse_template_hints(

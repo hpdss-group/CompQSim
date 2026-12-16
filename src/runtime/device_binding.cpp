@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 
 namespace compqsim {
 

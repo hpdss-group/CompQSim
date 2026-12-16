@@ -75,6 +75,7 @@ class ErrorController {
   FidelityStrategy strategy() const noexcept { return strategy_; }
 
   bool complete() const noexcept { return completed_stages_ == stage_count_; }
+  // 测试观测面(生产路径以 complete() 判定完成)。
   std::size_t completed_stages() const noexcept { return completed_stages_; }
   double used_angle() const noexcept { return used_angle_; }
   double used_log_norm_lower() const noexcept { return used_log_norm_lower_; }

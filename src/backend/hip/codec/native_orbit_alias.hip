@@ -247,14 +247,15 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
   observed_group_ = group;
 }
 
-void Trial::finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
-                  compression::BlockQuality* quality_slice,
-                  compression::WindowBudgetLedger& ledger) {
-  if (!enabled() || outputs.empty()) return;
+std::size_t Trial::finish_group(
+    std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
+    compression::BlockQuality* quality_slice,
+    compression::WindowBudgetLedger& ledger) {
+  if (!enabled() || outputs.empty()) return 0;
   // 全零跳过组未经 observe:观测未命中即失效 owner 状态,不触碰质量切片。
   if (observed_group_!=group) {
     owner_ready_ = false;
-    return;
+    return 0;
   }
   if (!quality_slice)
     throw std::logic_error("compqsim: alias finalize without bound group quality");
@@ -267,14 +268,14 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
     owner_zero_.clear();
     for (const auto& block : outputs) owner_zero_.push_back(block.meta.codec==compression::kCodecZero);
     owner_ready_ = true;
-    return;
+    return 0;
   }
   const bool within_group = !group_xor_;
   if (host_equal_.size()!=count || ids_.size()!=count ||
       (!within_group && (!owner_ready_ || owner_zero_.size()!=count ||
                          owner_quality_.size()!=count))) {
     owner_ready_ = false;
-    return;
+    return 0;
   }
   // 提案生成(收益只在此判断):精确比较已证者复用 owner 质量,零 owner
   // 生成 Zero 替换,其余生成 OrbitAlias 参数;无收益候选直接跳过。
@@ -304,8 +305,8 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
     proposals.push_back(std::move(proposal));
   }
   if (!within_group) owner_ready_ = false;
-  if (proposals.empty()) return;
-  (void)compression::apply_alias_proposals(outputs, quality_slice, proposals, ledger);
+  if (proposals.empty()) return 0;
+  return compression::apply_alias_proposals(outputs, quality_slice, proposals, ledger).aliases;
 }
 
 void Trial::release() noexcept {

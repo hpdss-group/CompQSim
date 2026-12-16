@@ -10,8 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "backend/reload_block.hpp"
 #include "compression/envelope_format.hpp"
-#include "memory/memory_manager.hpp"
 #include "core/errors.hpp"
 #include "runtime/orbit_alias_exchange.hpp"
 #include "state/orbit_alias_table.hpp"
@@ -29,10 +29,10 @@ std::vector<compression::CompressedBlock> fetch_owner_blocks(
     communication::BlockExchange& exchange,
     const std::vector<std::pair<BlockId, int>>& requests) {
   std::map<int, communication::OutboundBlocks> by_dst;
-  std::set<std::pair<BlockId, int>> seen;
   std::uint64_t expected = 0;
+  // 两个生成端(stage pricing 与窗口请求)都保证 (owner, requester) 唯一;
+  // 同一 owner 仍可被不同 requester 各取一份,故此处只按对转发、不再去重。
   for (const auto& [owner, requester] : requests) {
-    if (!seen.insert({owner, requester}).second) continue;
     const int holder = distribution.holder(owner);
     if (holder == me && requester != me) {
       if (!source_state.is_held(owner))
@@ -164,22 +164,14 @@ std::vector<compression::AliasProposal> measure_cross_card_candidates(
   if (!candidates.empty()) {
     std::vector<StateAmplitude> input(amps), owner_amps(amps), reconstructed(amps);
     context.synchronize();
-    auto& manager = memory::MemoryManager::instance();
     for (const auto& candidate : candidates) {
       context.read_workspace_range(
           candidate.slot * amps, reinterpret_cast<std::byte*>(input.data()),
           amps * sizeof(StateAmplitude));
       const auto& owner = *candidate.owner;
-      if (owner.payload.tier == MemoryTier::kDevice && owner.meta.payload_len) {
-        context.upload_block_device(0, owner.meta, manager.device_read(owner.payload),
-                                    owner.meta.payload_len);
-      } else {
-        context.upload_block(0, owner.meta,
-                             reinterpret_cast<const std::byte*>(
-                                 memory::block_payload_read(owner)),
-                             owner.meta.payload_len);
-      }
-      context.decode_block(0, owner.meta);
+      // Shared reload contract: device payloads copy D2D, host packets upload
+      // through staging, and Zero packets need no payload before decode.
+      submit_block_reload(context, 0, owner);
       context.read_workspace_range(
           0, reinterpret_cast<std::byte*>(owner_amps.data()),
           amps * sizeof(StateAmplitude));

@@ -159,7 +159,12 @@ class ExecutionContext : public QueryContext {
   virtual void configure_orbit_group_order(const pauli_orbit::Mask&, std::uint64_t,
                                            std::uint64_t, std::uint64_t) {}
   virtual void observe_orbit_alias_group(std::uint64_t, const BlockId*, std::size_t) {}
-  virtual void finalize_orbit_alias_group(std::uint64_t, std::vector<compression::CompressedBlock>&) {}
+  // Returns the number of installed OrbitAlias replacements (Zero replacements
+  // are not aliases).
+  virtual std::size_t finalize_orbit_alias_group(
+      std::uint64_t, std::vector<compression::CompressedBlock>&) {
+    return 0;
+  }
   // Cross-card aliases created in an earlier stage keep their owner packet in
   // this context until the aliases are consumed by the next stage.
   virtual void configure_cross_card_alias(bool) {}

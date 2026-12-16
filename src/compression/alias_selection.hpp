@@ -19,10 +19,14 @@ struct AliasProposal {
 };
 
 // 生产调用方不据此分支(安装失败已在函数内回退);missed/applied 供测试观测。
+// aliases 与 zeroes 是 applied 的两个互斥分项:只有 OrbitAlias 替换计入
+// aliases,Zero 替换单独计数,供运行统计报告实际别名提交数。
 struct AliasApplyResult {
   bool accepted = false;  // 整组认证通过并已安装
   bool missed = false;    // 预算拒绝(与非法提案抛错区分)
   std::size_t applied = 0;
+  std::size_t aliases = 0;
+  std::size_t zeroes = 0;
   std::uint64_t saved_bytes = 0;
 };
 

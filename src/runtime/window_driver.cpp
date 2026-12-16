@@ -118,7 +118,8 @@ StageOwnerPricing price_stage_owners(
     const Options& options, const StateLayout& layout, int me) {
   StageOwnerPricing pricing;
   // 请求在构造端按首次出现顺序去重一次:计价与后续定向传输读同一份
-  // 序列,不再各自二次去重(传输端对窗内新 owner 请求仍保留防御去重)。
+  // 序列;窗口请求按组内互异块 id 生成,两个生成端都保证 (owner,
+  // requester) 唯一,传输端不再二次去重。
   std::set<std::pair<BlockId, int>> seen_requests;
   for (const auto& entry : alias_table) {
     const int executor = next.holder(entry.alias);

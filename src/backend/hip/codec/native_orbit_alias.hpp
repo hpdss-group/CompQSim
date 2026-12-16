@@ -32,9 +32,12 @@ class Trial {
 
   void observe(std::uint64_t group, const BlockId* ids, unsigned count,
                const float2* amplitudes, hipStream_t stream);
-  void finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
-                    compression::BlockQuality* quality_slice,
-                    compression::WindowBudgetLedger& ledger);
+  // Returns the number of installed OrbitAlias replacements (Zero replacements
+  // are applied but not counted as aliases).
+  std::size_t finish_group(std::uint64_t group,
+                           std::vector<compression::CompressedBlock>& outputs,
+                           compression::BlockQuality* quality_slice,
+                           compression::WindowBudgetLedger& ledger);
 
   void release() noexcept;
 

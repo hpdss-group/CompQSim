@@ -67,11 +67,15 @@ AliasApplyResult apply_alias_proposals(
 
   // 4) 无分配安装:以上预检完成,以下仅做已预建结果的就位与余额写入。
   for (std::size_t i = 0; i < proposals.size(); ++i) {
+    // Categorize before the move: the moved-from meta is not inspected.
+    const bool installed_alias = finals[i].codec == kCodecOrbitAlias;
     auto& block = outputs[proposals[i].slot];
     block.reset();
     block.meta = std::move(finals[i]);
     quality_slice[proposals[i].slot] = proposals[i].quality;
     result.saved_bytes += proposals[i].saved_bytes;
+    if (installed_alias) ++result.aliases;
+    else ++result.zeroes;
     ++result.applied;
   }
   ledger.install_alias_balance(update);

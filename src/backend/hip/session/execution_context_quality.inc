@@ -38,13 +38,15 @@
     report_ledger();
   }
 
-  void finalize_orbit_alias_group(std::uint64_t group, std::vector<compression::CompressedBlock>& blocks) override {
+  std::size_t finalize_orbit_alias_group(
+      std::uint64_t group, std::vector<compression::CompressedBlock>& blocks) override {
     require_certified_stage(
         "compqsim: alias publication requires a certified compression stage");
     if (group_bound_) require_finalize_slice(group, blocks.size());
     // 全零组无账本活动组:观测未命中路径直接返回、不触碰账本;
     // 观测命中(实际编码组)时活动组必存在(由同一 begin_group 建账保证,缺失抛错)。
-    orbit_alias_trial_.finish_group(group, blocks,
+    return orbit_alias_trial_.finish_group(
+        group, blocks,
         group_bound_ ? trial_quality_.data() + bound_slice_begin_ : nullptr,
         budget_ledger_);
   }
@@ -62,7 +64,7 @@
     // 返回应用数,预算拒绝返回 0,非法提案在修改前抛错。
     const auto result = compression::apply_alias_proposals(
         outputs, trial_quality_.data() + first, proposals, budget_ledger_);
-    return result.applied;
+    return result.aliases;
   }
 
   void begin_group(std::uint64_t group) override {

@@ -567,26 +567,23 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         const auto proposals = measure_cross_card_candidates(
             outputs, destination, window_owners, *cross_card, it, context, me, bpg,
             group, window.first_group());
-        const auto accepted =
+        const auto committed =
             context.finalize_cross_card_alias_group(group, outputs, proposals);
-        if (accepted > 0) {
-          stats.aliases_committed += accepted;
-          for (const auto& proposal : proposals)
-            if (cross_card->distribution->holder(
-                    std::get<compression::OrbitAliasParams>(proposal.replacement).owner) != me)
+        if (committed > 0) {
+          stats.aliases_committed += committed;
+          for (const auto& proposal : proposals) {
+            const auto* alias =
+                std::get_if<compression::OrbitAliasParams>(&proposal.replacement);
+            if (alias && cross_card->distribution->holder(alias->owner) != me)
               ++stats.aliases_cross_rank_committed;
+          }
         }
       }
       if (group_order && local_group) {
-        const auto count_aliases = [&outputs] {
-          std::size_t n = 0;
-          for (const auto& block : outputs)
-            if (block.meta.codec == compression::kCodecOrbitAlias) ++n;
-          return n;
-        };
-        const auto before = count_aliases();
-        context.finalize_orbit_alias_group(*local_group, outputs);
-        stats.aliases_committed += count_aliases() - before;
+        // The context reports installed OrbitAlias replacements; Zero
+        // replacements are applied but are not alias commits.
+        stats.aliases_committed +=
+            context.finalize_orbit_alias_group(*local_group, outputs);
       }
       context.end_group();
       publish_outputs(destination, options, std::move(outputs), block_bytes,

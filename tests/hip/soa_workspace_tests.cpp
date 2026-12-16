@@ -135,6 +135,13 @@ TEST_CASE("Mixed orbit reload leaves ordinary slots between aliases intact",
     for (std::size_t i = 3 * count; i < 4 * count; ++i) expected[i] = -expected[i];
     const auto block_bytes = plan.layout.block_bytes();
     const auto want = bytes(expected);
+    std::vector<std::byte> range(2 * block_bytes + 3);
+    context->read_workspace_range(count - 1, range.data(), range.size());
+    require_bytes(range, want.data() + block_bytes - sizeof(StateAmplitude));
+    CHECK_THROWS_AS(context->read_workspace_range(UINT64_MAX, range.data(), 8),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(context->read_workspace_range(0, range.data(), UINT64_MAX),
+                    std::invalid_argument);
     std::vector<std::byte> got(block_bytes);
     for (unsigned rank = 0; rank < 4; ++rank) {
       const auto result = context->encode_block(rank, plan.layout.block_qubits);

@@ -159,23 +159,21 @@
   // read_workspace/read_workspace_range 共用的传输核(校验与统计在各自入口)。
   void read_workspace_transfer(std::uint64_t first_amplitude, std::byte* output,
                                std::uint64_t bytes) {
-    if (workspace_layout_ == WorkspaceLayout::kSoA) {
-      // Preserve the external AoS byte prefix, including a partial final
-      // amplitude, without allocating an AoS mirror of the whole workspace.
-      std::uint64_t offset = 0;
-      while (offset < bytes) {
-        const auto length = std::min(raw_block_bytes_, bytes - offset);
+    // Staging holds one block in either layout. Stream the requested AoS
+    // prefix through it, including an optional partial final amplitude.
+    for (std::uint64_t offset = 0; offset < bytes;) {
+      const auto length = std::min(raw_block_bytes_, bytes - offset);
+      const auto input = backend::hip::as_const(backend::hip::offset_view(
+          workspace_view(), first_amplitude + offset / sizeof(float2)));
+      const void* source = input.aos;
+      if (workspace_layout_ == WorkspaceLayout::kSoA) {
         const auto amplitudes = (length + sizeof(float2) - 1) / sizeof(float2);
-        const auto input = backend::hip::as_const(backend::hip::offset_view(
-            workspace_view(), first_amplitude + offset / sizeof(float2)));
         backend::hip::pack_interleaved(input, workspace_layout_, amplitudes,
             static_cast<float2*>(codecs_.encoded_io()), stream_);
-        staging_->download_wait(output + offset, length, codecs_.encoded_io());
-        offset += length;
+        source = codecs_.encoded_io();
       }
-    } else {
-      const auto input = backend::hip::offset_view(workspace_view(), first_amplitude);
-      staging_->download_wait(output, bytes, input.aos);
+      staging_->download_wait(output + offset, length, source);
+      offset += length;
     }
   }
 

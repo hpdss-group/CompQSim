@@ -281,8 +281,8 @@
 
   void read_workspace_range(std::uint64_t first_amplitude, std::byte* output,
                             std::uint64_t bytes) override {
-    if (first_amplitude + (bytes + sizeof(StateAmplitude) - 1) / sizeof(StateAmplitude) >
-        ws_valid_amplitudes_)
+    if (first_amplitude > ws_valid_amplitudes_ ||
+        bytes > (ws_valid_amplitudes_ - first_amplitude) * sizeof(StateAmplitude))
       throw std::invalid_argument("compqsim: workspace range read exceeds valid range");
     if (bytes == 0) return;
     if (output == nullptr)

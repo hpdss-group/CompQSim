@@ -340,6 +340,44 @@ TEST_CASE("compressed block is a move-only lease holder", "[memory]") {
   mgr.reclaim_idle();
 }
 
+#if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
+TEST_CASE("host ledger transient peak retains maxima across sizes and phases", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.reset_host_transient_peak();
+  const std::uint64_t at_reset = mgr.host_transient_peak();
+
+  // First-segment maximum: a later smaller lease must not lower the peak.
+  const BufferHandle big = mgr.allocate_payload(8192);
+  const std::uint64_t big_peak = mgr.host_transient_peak();
+  CHECK(big_peak >= at_reset + 8192);
+  mgr.release_payload(big);
+  const BufferHandle small = mgr.allocate_payload(64);
+  CHECK(mgr.host_transient_peak() == big_peak);
+  mgr.release_payload(small);
+
+  // Last-segment maximum: a still larger later lease raises the peak.
+  const BufferHandle bigger = mgr.allocate_payload(16384);
+  const std::uint64_t bigger_peak = mgr.host_transient_peak();
+  CHECK(bigger_peak > big_peak);
+  CHECK(bigger_peak >= at_reset + 16384);
+
+  // External host registrations are part of the ledger and sampled too.
+  mgr.note_external_host_usage("test:transient-peak", 4096);
+  CHECK(mgr.host_transient_peak() >= bigger_peak + 4096);
+  mgr.note_external_host_usage("test:transient-peak", 0);
+  mgr.release_payload(bigger);
+
+  // Reset snapshots only the ledger total (in-use + external + metadata):
+  // idle-retained pool capacity from the releases above is excluded.
+  mgr.reset_host_transient_peak();
+  const mem::HostUsage usage = mgr.host_usage();
+  CHECK(mgr.host_transient_peak() ==
+        usage.reserved_in_use + usage.external_bytes + usage.metadata_bytes);
+  CHECK(usage.reserved_idle_retained >= 16384);
+  mgr.reclaim_idle();
+}
+#endif
+
 TEST_CASE("round capacity stays bounded and monotone", "[memory]") {
   CHECK(mem::MemoryManager::round_capacity(1) >= 1);
   CHECK(mem::MemoryManager::round_capacity(1) <= 64);           // 小分配粒度 64

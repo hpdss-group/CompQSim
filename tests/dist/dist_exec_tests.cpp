@@ -262,6 +262,30 @@ TEST_CASE("execution covers each planned group exactly once with exact results",
   std::remove(trace_path.c_str());
 }
 
+#if COMPQSIM_PROFILING
+TEST_CASE("profiling host transient peak is sampled from the host ledger", "[dist][profiling]") {
+  const Circuit circuit = layered_random_circuit(8, 3, 13579u);
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 2;
+  options.group_qubits = 4;
+  auto result = compqsim::simulate(circuit, options);
+  CHECK(result.stats().performance_collected);
+  CHECK(result.stats().host_peak_transient_bytes > 0);
+  CHECK(std::abs(result.norm() - 1.0) <=
+        compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
+  // A second run with a different block size resets the ledger peak at its
+  // own assembly point and still records a positive sampled maximum.
+  Options wider = options;
+  wider.block_qubits = 3;
+  wider.group_qubits = 5;
+  auto second = compqsim::simulate(circuit, wider);
+  CHECK(second.stats().host_peak_transient_bytes > 0);
+  CHECK(std::abs(second.norm() - 1.0) <=
+        compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
+}
+#endif
+
 TEST_CASE("raw stage storage is global without a storage reduction",
           "[dist][raw][storage]") {
   // Raw stages always rewrite the complete state with fixed-length blocks.

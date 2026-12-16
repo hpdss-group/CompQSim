@@ -139,6 +139,7 @@ void MemoryManager::install_block(std::uint64_t set_id,
   }
   if constexpr (kContractChecks || kProfiling) {
     set.peak_transient_bytes = std::max(set.peak_transient_bytes, set.payload_bytes);
+    note_host_transient();  // 安装使元数据账本增加,采样含新元数据的总量
   }
 }
 
@@ -280,9 +281,23 @@ MemoryManager::TierCounters& MemoryManager::counters_for(const Slot& slot) {
                                         : device_counters_[slot.device_id];
 }
 
+void MemoryManager::note_host_transient() {
+  if constexpr (kContractChecks || kProfiling) {
+    // O(1) counters + metadata estimate over the (few) storage sets; no
+    // per-block table scan.
+    const std::uint64_t total =
+        host_counters_.in_use + external_host_total_ + metadata_bytes();
+    host_transient_peak_bytes_ = std::max(host_transient_peak_bytes_, total);
+  }
+}
+
 void MemoryManager::note_leased(const Slot& slot) {
   counters_for(slot).in_use += slot.capacity;
-  if (slot.tier != MemoryTier::kHost) touch_device_peak(slot.device_id);
+  if (slot.tier != MemoryTier::kHost) {
+    touch_device_peak(slot.device_id);
+  } else {
+    note_host_transient();
+  }
 }
 
 void MemoryManager::note_released(const Slot& slot) {
@@ -501,6 +516,17 @@ void MemoryManager::note_transient(std::uint64_t set_id, std::uint64_t pending_b
 std::uint64_t MemoryManager::peak_transient(std::uint64_t set_id) const {
   const auto set_it = sets_.find(set_id);
   return set_it == sets_.end() ? 0 : set_it->second.peak_transient_bytes;
+}
+
+std::uint64_t MemoryManager::host_transient_peak() const {
+  return host_transient_peak_bytes_;
+}
+
+void MemoryManager::reset_host_transient_peak() {
+  if constexpr (kContractChecks || kProfiling) {
+    host_transient_peak_bytes_ = 0;
+    note_host_transient();  // 以当前账本总量为新运行起点(含既存占用)
+  }
 }
 
 void MemoryManager::reserve_reclaim_indices(std::size_t additional) {
@@ -911,16 +937,19 @@ void MemoryManager::note_external_device_usage(int device_id, const std::string&
 }
 
 void MemoryManager::note_external_host_usage(const std::string& key, std::uint64_t bytes) {
-  if (bytes == 0) external_host_.erase(key);
-  else external_host_[key] = bytes;
+  const auto it = external_host_.find(key);
+  const std::uint64_t previous = it == external_host_.end() ? 0 : it->second;
+  if (bytes == 0) {
+    if (it != external_host_.end()) external_host_.erase(it);
+  } else {
+    external_host_[key] = bytes;
+  }
+  external_host_total_ = external_host_total_ - previous + bytes;
+  if (bytes > previous) note_host_transient();
 }
 
 std::uint64_t MemoryManager::external_host_bytes() const {
-  std::uint64_t bytes = 0;
-  for (const auto& [key, value] : external_host_) {
-    bytes += value;
-  }
-  return bytes;
+  return external_host_total_;
 }
 
 compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,

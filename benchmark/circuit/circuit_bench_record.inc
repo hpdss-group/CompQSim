@@ -347,6 +347,9 @@ std::string build_stats_section(const RecordCtx& ctx) {
           f.u64("bytes_h2d", st->bytes_h2d);
           f.u64("bytes_d2h", st->bytes_d2h);
           f.u64("host_peak_transient_bytes", st->host_peak_transient_bytes);
+          f.str("host_peak_transient_definition",
+                "v2 host-ledger peak: in-use reserved + external + set metadata, "
+                "excl idle-retained and device-tier; sampled at host lease/external/install");
           f.u64("persistent_payload_bytes", st->persistent_payload_bytes);
           f.u64("persistent_reserved_bytes", st->persistent_reserved_bytes);
           f.u64("pool_idle_retained_bytes", st->pool_idle_retained_bytes);

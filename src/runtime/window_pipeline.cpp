@@ -204,11 +204,16 @@ std::vector<compression::CompressedBlock> compute_window_group(
 
 // executor 发布:容量/raw 长度为保留的轻量本地守卫(单比较);新旧载荷
 // 共存峰值仅契约/统计构建维护(正式构建不执行 pending 累计)。
+// 采样在安装之前:此时新输出已分配、旧记录(Raw 原位替换时为旧块;
+// Native 候选时为候选集中已装块)尚存,pending 尚未入账,不会重复计。
+// 目标集即 destination:Raw 时与源同集,Native 时为候选集,两者均在安装
+// 前以「集内已发布 + pending」采样(Native 的源集占用由 Host 账本峰值
+// 的在用容量覆盖,见 MemoryManager::host_transient_peak)。
 void publish_outputs(CompressedState& state, const Options& options,
                      std::vector<compression::CompressedBlock> outputs,
                      std::uint64_t block_bytes, StagePacketTotals* totals) {
   [[maybe_unused]] std::uint64_t pending_bytes = 0;
-  for (auto& block : outputs) {
+  for (const auto& block : outputs) {
     switch (payload_bound_violation(block.meta.payload_len, block_bytes,
                                     block.meta.codec == compression::kCodecRaw)) {
       case PayloadBoundViolation::kCapacity:
@@ -223,11 +228,13 @@ void publish_outputs(CompressedState& state, const Options& options,
     if constexpr (kContractChecks || kProfiling) {
       pending_bytes += block.meta.payload_len;
     }
-    if (totals) totals->add(block.meta);
-    state.publish(std::move(block));  // 发布:替换或安装当前记录
   }
   if constexpr (kContractChecks || kProfiling) {
-    state.note_transient(pending_bytes);
+    state.note_transient(pending_bytes);  // 安装前采样:pending 未入账
+  }
+  for (auto& block : outputs) {
+    if (totals) totals->add(block.meta);
+    state.publish(std::move(block));  // 发布:替换或安装当前记录
   }
   // 提交点安全点:持久量复查(本 rank 持有量判定,失败归执行类 Abort)。
   check_host_budget(options, 0, 0);
@@ -546,8 +553,14 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         stats.attempted_groups += window.group_count();
       }
       if constexpr (kProfiling) {
-        stats.host_peak_transient_bytes =
-            memory::MemoryManager::instance().peak_transient(state.storage_set());
+        // Host 账本瞬态峰值(跨窗口/阶段取最大):账本在每次 Host 租约授予/
+        // 外部登记增加/块安装时采样(含 Raw 原位发布与 Native 源+候选共存
+        // 的全部在用容量),此处只做最大值保留。旧实现读源集 per-set 峰值,
+        // 漏 Native 候选集且含 Device 驻留载荷长度,口径自本提交起变更。
+        const std::uint64_t ledger_peak =
+            memory::MemoryManager::instance().host_transient_peak();
+        if (ledger_peak > stats.host_peak_transient_bytes)
+          stats.host_peak_transient_bytes = ledger_peak;
       }
 
       cursor = next_cursor;

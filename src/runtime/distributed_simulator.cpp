@@ -340,6 +340,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 
     // 分片状态与初始化(各 owner 本地构造 |0..0> 对应块,零通信)。持久
     // host 预算按本 rank 分片量判定(不保证全体一致)→ 失败走 Abort。
+    // 本运行 Host 瞬态峰值自此计量(reset 快照含既存占用,如上一结果仍存活)。
+    memory::MemoryManager::instance().reset_host_transient_peak();
     CompressedState state(execution_plan.layout, info.rank, R, run_id);
     initialize_state(state, effective, *context);
     check_host_budget(effective, 0, 0);

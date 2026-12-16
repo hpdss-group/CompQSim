@@ -192,8 +192,22 @@ class MemoryManager {
   HostUsage host_usage() const;
 
   // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0)。
+  // pending_bytes 必须是尚未安装的新载荷字节:峰值采样点为安装前
+  // (旧记录尚存、新载荷已分配),不得在发布后调用(否则已入账载荷
+  // 被再加一次)。
   void note_transient(std::uint64_t set_id, std::uint64_t pending_bytes);
   std::uint64_t peak_transient(std::uint64_t set_id) const;
+
+  // Host 账本瞬态峰值(仅契约/统计构建维护,正式构建恒 0):运行期间
+  // Host 账本三类占用之和的最大值 -- 池在用容量(host_counters in_use,
+  // 含已发布与临时租约的取整容量)+ 外部 Host 登记 + 存储集合元数据
+  // 估价(metadata_bytes)。池空闲保留容量与 Device 层载荷不计入(它们
+  // 各有独立口径:pool_idle_retained_bytes / device_* 系列)。
+  // 采样点:Host 租约授予、外部 Host 登记变更与块安装时(即每次账本
+  // 增加的时刻),窗口/阶段间以最大值保留。reset 以当前账本总量为
+  // 新运行的起点(已存活的旧结果等既存占用计入起点)。
+  std::uint64_t host_transient_peak() const;
+  void reset_host_transient_peak();
 
   // 空闲容量回收:归还池空闲保留(仅未租出槽),返回回收字节数。
   // device=true 时连同设备层空闲槽(经分配器释放;安全点调用)。
@@ -267,6 +281,7 @@ class MemoryManager {
     std::int64_t pool_delta = 0;  // 采样后池物理净增(申请+/释放-)
   };
   void note_leased(const Slot& slot);
+  void note_host_transient();
   void note_released(const Slot& slot);
   void note_idle_gone(const Slot& slot);
   TierCounters& counters_for(const Slot& slot);
@@ -310,6 +325,8 @@ class MemoryManager {
 
   std::map<std::pair<int, std::string>, std::uint64_t, ExternalDeviceKeyLess> external_device_;
   std::map<std::string, std::uint64_t> external_host_;
+  std::uint64_t external_host_total_ = 0;  // external_host_ 值之和(增量维护)
+  std::uint64_t host_transient_peak_bytes_ = 0;
   std::uint64_t device_spills_ = 0;
   std::uint64_t device_spilled_bytes_ = 0;  // 降级请求容量累计
   // OOM 恢复计量(oom_events 口径:进入恢复流程的请求数;异常逃出路径

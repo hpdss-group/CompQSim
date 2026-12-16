@@ -126,6 +126,12 @@ struct RunStats {
   // 字节
   std::uint64_t bytes_h2d = 0;
   std::uint64_t bytes_d2h = 0;
+  // Host 账本瞬态峰值(仅统计构建;口径 v2):运行期间(自 simulate() 装配
+  // 重置点起)Host 账本占用之最大值 = 池在用容量 + 外部 Host 登记 +
+  // 存储集合元数据估价,在每次 Host 租约授予/外部登记增加/块安装时
+  // 采样,跨 rank 取最大(max 归约)。不含池空闲保留容量与 Device 层
+  // 载荷。v1 旧口径(per-set payload_len + 发布后 pending,重复计且漏
+  // Native 候选)的基准数据不可与本字段直接对比。
   std::uint64_t host_peak_transient_bytes = 0;
   // 阶段②池统计(仅统计构建采集,未采集为 0)。统计构建下 simulate()
   // 集合区已做全局归约:payload/reserved/idle/device_resident/spill 与

@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "build_config.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
@@ -428,3 +429,24 @@ TEST_CASE("device budget admission is monotonic on the 20/30/40 MiB ladder",
   if (success[0]) CHECK(success[1]);
   if (success[1]) CHECK(success[2]);
 }
+
+#if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
+TEST_CASE("host transient peak excludes device-tier payloads", "[memory][hip]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.attach_device_allocator(0, mem::create_device_allocator(0));
+  mgr.reset_host_transient_peak();
+  const std::uint64_t at_reset = mgr.host_transient_peak();
+
+  const BufferHandle dev = mgr.allocate_payload(65536, MemoryTier::kDevice, 0);
+  REQUIRE(!dev.null());
+  CHECK(mgr.host_transient_peak() == at_reset);  // 纯 Device 驻留不进 Host 账本峰值
+  mgr.release_payload(dev);
+  CHECK(mgr.host_transient_peak() == at_reset);
+
+  const BufferHandle host = mgr.allocate_payload(4096);
+  CHECK(mgr.host_transient_peak() > at_reset);
+  mgr.release_payload(host);
+  mgr.reclaim_idle(true);
+  mgr.reclaim_idle(false);
+}
+#endif

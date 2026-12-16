@@ -222,3 +222,38 @@ TEST_CASE("quality direct index: multi-rank visit restriction equals physical or
   CHECK(stats.empty_shards > 0);
   CHECK(stats.visits > 0);
 }
+
+TEST_CASE("Peak-first windows preserve local ordinals, including partial last windows",
+          "[distribution][planner]") {
+  const StateLayout layout(10, 4);
+  const std::vector<std::uint32_t> inner{5, 7};
+  for (auto policy : {ExecutorPolicy::kRoundRobin, ExecutorPolicy::kRoundRobinShifted})
+    for (int ranks : {1, 2, 3, 5, 8, 21}) {
+      const StageDistribution dist(layout, inner, ranks, policy);
+      const WindowScheduler scheduler(ranks, policy);
+      const BlockGroupIterator it(layout, inner);
+      const auto count = it.group_count();
+      for (std::uint64_t peak = 0; peak < count; ++peak) {
+        std::set<std::uint64_t> seen;
+        for (std::uint64_t v = 0; v < count;) {
+          const auto start = scheduler.visit_group(v, count, peak);
+          const auto n = scheduler.candidate_count(count - start);
+          if (v == 0) {
+            CHECK(start <= peak);
+            CHECK(peak < start + n);
+          }
+          REQUIRE(n > 0);
+          for (auto g = start; g < start + n; ++g) {
+            REQUIRE(seen.insert(g).second);
+            for (std::uint64_t slot = 0; slot < it.blocks_per_group(); ++slot) {
+              const auto id = it.block_id(g, slot);
+              const auto idx = compqsim::local_ordinal(g, ranks) * it.blocks_per_group() + slot;
+              CHECK(dist.block_at(dist.holder(id), idx) == id);
+            }
+          }
+          v += n;
+        }
+        CHECK(seen.size() == count);
+      }
+    }
+}

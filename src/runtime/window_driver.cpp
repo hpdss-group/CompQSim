@@ -251,8 +251,8 @@ StagePreparation prepare_stage(
 }
 
 // 阶段提交参数包(驱动在原时点组装;本函数内的集体仍按原序发起:
-// 质量归约 -> 审计归约 -> 计数/时间归约 -> swap -> controller.commit
-// -> session_barrier,顺序与拆分前一致)。
+// 质量归约 -> 可选的末段峰值归约 -> 审计归约 -> 计数/时间归约
+// -> swap -> controller.commit -> session_barrier)。
 struct StageCommitParams {
   ExecutionContext& context;
   compression::ErrorController& controller;
@@ -275,7 +275,22 @@ struct StageCommitParams {
   std::chrono::steady_clock::time_point stage_start;
 };
 
-void commit_stage(const StageCommitParams& params) {
+// Find the peak from the same output moments used for certification. Only
+// a scalar energy and the winning block ID need to cross ranks.
+BlockId peak_output(const std::vector<compression::BlockQuality>& blocks,
+                    const StageDistribution& distribution, int rank, int ranks) {
+  const auto peak = std::max_element(blocks.begin(), blocks.end(),
+      [](const auto& a, const auto& b) { return a.moments.o < b.moments.o; });
+  const double local = peak == blocks.end() ? -1. : peak->moments.o;
+  double global = local;
+  if (ranks > 1) communication::allreduce_max_f64_span(&global, 1);
+  const auto id = peak != blocks.end() && local == global
+      ? distribution.block_at(rank, peak - blocks.begin())
+      : std::numeric_limits<BlockId>::max();
+  return ranks == 1 ? id : communication::allreduce_min_u64(id);
+}
+
+BlockId commit_stage(const StageCommitParams& params, const StageDistribution* prioritize) {
   auto& context = params.context;
   auto& controller = params.controller;
   auto& state = params.state;
@@ -286,6 +301,7 @@ void commit_stage(const StageCommitParams& params) {
   const std::size_t si = params.si;
   context.synchronize();
 
+  BlockId peak = 0;
   compression::StageQuality raw_quality;
   {
     // 质量缓冲在本次归约期间与设备读回共存;作用域结束(含异常)即清零
@@ -295,6 +311,8 @@ void commit_stage(const StageCommitParams& params) {
         "trial-quality:" + std::to_string(candidate.storage_set()),
         quality_blocks.capacity() * sizeof(compression::BlockQuality));
     raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks(), params.stage_bound);
+    if (prioritize)
+      peak = peak_output(quality_blocks, *prioritize, state.shard_rank(), state.shard_size());
     std::vector<compression::BlockQuality>().swap(quality_blocks);
   }
 
@@ -370,6 +388,7 @@ void commit_stage(const StageCommitParams& params) {
   stats.compression_trials.push_back(trial);
   stats.stage_storage.push_back({si, trial.raw_bytes, trial.stored_bytes});
   stats.encode_round_error_bounds.push_back(times[3]);
+  return peak;
 }
 
 }  // namespace
@@ -416,6 +435,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   compression::ErrorController controller(native_codec ? options.fidelity_error_budget : 0.,
                                           plan.stages.size(), options.fidelity_strategy);
 
+  BlockId peak_block = 0;
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const float input_reconstruction_gain = state.reconstruction_gain();
     const Stage& stage = plan.stages[si];
@@ -438,7 +458,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     //   4 coordination reduction (the reservation allreduce_and, as before)
     //   5 on-demand owner fetch (exchange, only with remote requests)
     //   6 window execution (run_window_pipeline) and stage commit
-    //     (commit_stage quality/audit/count reductions, unchanged)
+    //     (optional terminal order agreement, then quality/optional peak/audit/count)
     StagePreparation prepared = prepare_stage(
         plan, si, R, me, native_codec, controller, options, it, orbit_mask,
         stage_start);
@@ -545,7 +565,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // Phase 6: window execution, then the stage commit reductions below.
     const auto packet_totals = run_window_pipeline(
         it, prep, current, state, destination, options, context, exchange, scheduler,
-        si, mode, attempt_order,
+        si, mode, peak_block, attempt_order,
         cross_card.active && mode == StageMode::kNativeLossy ? &cross_card : nullptr,
         mode != StageMode::kRaw && R > 1 ? &alias_table_refs : nullptr, trace_path);
 
@@ -558,7 +578,15 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                       input_reconstruction_gain, norm_audit, packet_totals,
                                       native_before, native_planes_before, comp_before,
                                       validation_before, stage_start};
-      commit_stage(commit_params);
+      // Only the terminal stage reorders independent groups. A larger
+      // early contribution can release more credit for later windows.
+      bool prioritize = si + 2 == plan.stages.size() && plan.layout.num_qubits > 28 &&
+                        b == 16 && options.fidelity_layout == FidelityLayout::kInterleaved;
+      if (prioritize) {
+        const bool unbounded = !options.host_memory_budget_mb && !options.window_host_budget_mb;
+        prioritize = R == 1 ? unbounded : communication::allreduce_and(unbounded);
+      }
+      peak_block = commit_stage(commit_params, prioritize ? &next_distribution : nullptr);
     } else {
       stats.stage_storage.push_back({si, plan.layout.num_blocks() * block_bytes,
           plan.layout.num_blocks() * (block_bytes + compression::kEnvelopePrefixSize) +

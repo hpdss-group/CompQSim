@@ -67,18 +67,30 @@ class StageDistribution {
     return executor_rank(group, rank_count_, policy_);
   }
 
+  // Invert local_ordinal for the rank-local quality array. The outer
+  // executor residue depends on the same policy as holder().
+  BlockId block_at(int rank, std::uint64_t index) const {
+    if (index >= held_count(rank))
+      throw std::out_of_range("compqsim: local block ordinal outside this shard");
+    const auto slots = iter_->blocks_per_group();
+    const auto group = index / slots * rank_count_ + residue(rank);
+    return iter_->block_id(group, index % slots);
+  }
+
   // rank 应持有的块数(空分片合法):持有组数 × 每组块数。
   std::uint64_t held_count(int rank) const {
     if (rank < 0 || rank >= rank_count_) return 0;
     const auto ranks = static_cast<std::uint64_t>(rank_count_);
     const auto groups = iter_->group_count();
-    const auto shift = policy_ == ExecutorPolicy::kRoundRobin ? 0u : 1u;
-    const auto residue = (static_cast<std::uint64_t>(rank) + ranks - shift) % ranks;
-    const auto owned_groups = groups / ranks + (residue < groups % ranks);
+    const auto owned_groups = groups / ranks + (residue(rank) < groups % ranks);
     return owned_groups * iter_->blocks_per_group();
   }
 
  private:
+  std::uint64_t residue(int rank) const noexcept {
+    const auto shift = executor_rank(0, rank_count_, policy_);
+    return (std::uint64_t(rank) + rank_count_ - shift) % rank_count_;
+  }
   std::unique_ptr<BlockGroupIterator> iter_;  // 唯一指针:迭代器不可默认构造
   int rank_count_ = 1;
   ExecutorPolicy policy_ = ExecutorPolicy::kRoundRobin;

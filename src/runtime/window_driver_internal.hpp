@@ -67,7 +67,7 @@ StagePacketTotals run_window_pipeline(
     const StageDistribution& current, CompressedState& state,
     CompressedState& destination, const Options& options, ExecutionContext& context,
     communication::BlockExchange& exchange, const WindowScheduler& scheduler,
-    std::size_t si, StageMode mode,
+    std::size_t si, StageMode mode, BlockId peak_block,
     const pauli_orbit::GroupSchedule* group_order,
     const CrossCardAliasPlan* cross_card,
     const std::vector<std::pair<BlockId, BlockId>>* alias_table,

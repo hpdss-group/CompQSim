@@ -264,7 +264,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
                          const Options& options, ExecutionContext& context,
                          communication::BlockExchange& exchange,
                          const WindowScheduler& scheduler, std::size_t si,
-                         StageMode mode,
+                         StageMode mode, BlockId peak_block,
                          const pauli_orbit::GroupSchedule* group_order,
                          const CrossCardAliasPlan* cross_card,
                          const std::vector<std::pair<BlockId, BlockId>>* alias_table,
@@ -284,12 +284,16 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
   // A controlled attempt publishes each block once into a fresh candidate.
   // Raw updates the source in place and counts its fixed wire size at commit.
   StagePacketTotals packet_totals;
-    // WindowSchedule receives native group IDs. The single-rank visit
-    // ordinal advances independently of the mapped physical group number.
+    // The visit order changes neither absolute group IDs nor quality slots.
     std::optional<SourceRetirement> source_retirement;
     if (controlled) source_retirement.emplace(state, current, me, alias_table);
-    const auto group_at = [group_order](std::uint64_t visit) {
-      return group_order ? group_order->group_at(visit) : visit;
+    // Owner publication takes precedence. Energy ordering is only offered
+    // without host limits, so the scheduler always admits the full rank window.
+    const auto peak = controlled && !proposal_exact && !group_order && !cross_card && peak_block
+        ? it.locate(peak_block).group : 0;
+    const auto group_at = [&](std::uint64_t visit) {
+      return group_order ? group_order->group_at(visit)
+                         : scheduler.visit_group(visit, group_count, peak);
     };
     std::uint64_t cursor = 0;
     // ④有界前瞻:当前 Group 与一个已准入的下一窗口输入交换在途。

@@ -74,6 +74,17 @@ class WindowScheduler {
     return WindowSchedule(cursor, w, rank_count_, policy_);
   }
 
+  // Prioritize the window containing the peak block. On one rank, XOR
+  // preserves the locality of every aligned subcube. With peers, rotate
+  // whole windows so executors still receive contiguous group numbers.
+  std::uint64_t visit_group(std::uint64_t visit, std::uint64_t groups,
+                            std::uint64_t peak) const noexcept {
+    if (!peak) return visit;
+    if (rank_count_ == 1) return visit ^ peak;
+    const auto start = peak - peak % rank_count_;
+    return (visit + start) % groups;
+  }
+
   int rank_count() const noexcept { return rank_count_; }
   ExecutorPolicy policy() const noexcept { return policy_; }
 

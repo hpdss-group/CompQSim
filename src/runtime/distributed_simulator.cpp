@@ -195,8 +195,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 #if COMPQSIM_HAS_HIP
     // Explicit memory budgets are validated from the same context estimate the
     // allocator uses, so a budget rejection is a clean collective config error.
-    // 快照在启动点采集:设备已显式指定时按该设备当前占用算房间;自动设备
-    // 未绑定,房间取已配置总预算(合法性上界,占用未知不以设备 0 冒充)。
+    // The adaptive probe also resolves an automatic device. Only a still
+    // unbound device uses the configured quota as its admission upper bound.
     if (options.device_memory_budget_mb != 0 || options.host_memory_budget_mb != 0) {
       auto& manager = memory::MemoryManager::instance();
       ContextMemorySnapshot snapshot;
@@ -204,9 +204,9 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       const std::uint64_t device_budget = options.device_memory_budget_mb
           ? (std::uint64_t(options.device_memory_budget_mb) << 20)
           : std::numeric_limits<std::uint64_t>::max();
-      if (options.device_id >= 0) {
-        const auto occupied = manager.device_occupied_bytes(options.device_id) -
-                              manager.reclaimable_bytes(options.device_id);
+      const int device = selected_device >= 0 ? selected_device : options.device_id;
+      if (device >= 0) {
+        const auto occupied = manager.device_occupied_bytes(device) - manager.reclaimable_bytes(device);
         snapshot.device_room_bytes =
             device_budget > occupied ? device_budget - occupied : 0;
       } else {

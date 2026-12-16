@@ -366,6 +366,42 @@ TEST_CASE("SoA Raw outputs retain bytes while queries and pinned slots are reuse
     require_bytes(retained[rank], input_bytes.data() + rank * count);
 }
 
+TEST_CASE("Preallocated alias descriptors remain usable at a full rank budget",
+          "[hip][workspace][orbit]") {
+  Options options;
+  options.device_id = 0;
+  options.block_qubits = 16;
+  options.group_qubits = 18;
+  options.device_memory_budget_mb = 1024;
+  auto plan = workspace_plan();
+  plan.layout = StateLayout(19, 16);
+  plan.stages[0].inner = {16, 17};
+  auto context = create_execution_context(options, plan, {}, {}, 2);
+  const auto count = plan.layout.block_amplitudes();
+  auto expected = values(4 * count);
+  upload(*context, plan, expected);
+
+  auto& pool = memory::MemoryManager::instance();
+  const auto held = pool.device_occupied_bytes(0) - pool.reclaimable_bytes(0);
+  const auto quota = options.device_memory_budget_mb << 20;
+  REQUIRE(held <= quota);
+  struct Reservation {
+    ~Reservation() {
+      memory::MemoryManager::instance().note_external_device_usage(0, "alias-test", 0);
+    }
+  } reservation;
+  pool.note_external_device_usage(0, "alias-test", quota - held);
+  REQUIRE(context->orbit_alias_batch_width() >= 3);
+  const compression::OrbitAliasParams transforms[] = {{4, 0, 1, 0}, {}, {5, 0, 0, 2}};
+  context->apply_orbit_alias_batch(0, transforms, 3);
+  for (std::size_t i = 0; i < count; i += 2)
+    std::swap(expected[i], expected[i + 1]);
+  for (std::size_t i = 2 * count; i < 3 * count; ++i) expected[i] = -expected[i];
+  const auto wanted = bytes(expected);
+  require_bytes(read(*context, wanted.size()), wanted.data());
+  CHECK(pool.device_occupied_bytes(0) - pool.reclaimable_bytes(0) == quota);
+}
+
 TEST_CASE("Resident reload validates complete groups and restores interleaved ranks",
           "[hip][workspace][resident]") {
   Options options;

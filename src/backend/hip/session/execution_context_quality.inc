@@ -89,18 +89,18 @@
   }
 
   std::size_t orbit_alias_batch_width() const override {
-    return std::min<std::size_t>(batch_width_, staging_->slot_bytes() /
-                                 sizeof(backend::hip::orbit_reload::BatchItem));
+    return std::min(staging_->slot_bytes(), orbit_reload_items_.bytes) /
+           sizeof(backend::hip::orbit_reload::BatchItem);
   }
 
   void apply_orbit_alias_batch(std::uint64_t first, const compression::OrbitAliasParams* aliases,
                                std::size_t count) override {
     using backend::hip::orbit_reload::BatchItem;
-    if (!count) return;
-    if (count==1) { apply_orbit_alias(first,*aliases); return; }
-    const auto bytes = count*sizeof(BatchItem);
-    if (bytes>orbit_reload_items_.bytes)
-      throw std::logic_error("compqsim: batched orbit alias workspace was not reserved");
+    // The plan reserves descriptors only for stages that can reload aliases.
+    // Standalone contexts and small blocks can always use the scalar transform.
+    if (count < 2 || count > orbit_alias_batch_width())
+      return ExecutionContext::apply_orbit_alias_batch(first, aliases, count);
+    const auto bytes = count * sizeof(BatchItem);
     std::vector<BatchItem> items;
     items.reserve(count);
     for (std::size_t i=0;i<count;++i) {

@@ -53,7 +53,8 @@ class PlanarCodec {
   // after_submit is a synchronous host callback, never retained or run on a worker.
   std::size_t prepare_budget_encode_batch(const std::vector<ConstComplexView>&,
                                           const PlanarWindowBudget& budget,
-                                          void (*after_submit)(void*), void* user);
+                                          void (*after_submit)(void*), void* user,
+                                          const NativeInputStats* screened = nullptr);
   std::size_t inspect_budget_packet_bytes(const std::vector<ConstComplexView>&,
                                           std::vector<std::size_t>& sizes);
   void configure_live_quote_screen(std::size_t real_bytes);

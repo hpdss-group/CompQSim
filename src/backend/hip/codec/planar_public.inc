@@ -35,15 +35,15 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
   const auto chunk_amplitudes = std::min<std::size_t>(n, std::size_t{1u << 16});
   return native_memory(2 * chunk_amplitudes).host_workspace_bytes +
-         batch_memory(n, batch_width).host_workspace_bytes;
+         batch_memory(n, batch_width).host_workspace_bytes + batch_width * sizeof(CheckedPreview);
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
 std::size_t PlanarCodec::prepare_budget_encode_batch(
     const std::vector<ConstComplexView>& inputs, const PlanarWindowBudget& budget,
-    void (*after_submit)(void*), void* user) {
+    void (*after_submit)(void*), void* user, const NativeInputStats* screened) {
   impl_->require_device();
-  return impl_->prepare_budget_batch(inputs, budget, after_submit, user);
+  return impl_->prepare_budget_batch(inputs, budget, after_submit, user, screened);
 }
 
 std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComplexView>& inputs,
@@ -72,7 +72,7 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
       float eb=0.f;
       const int index=block.packet_index;
       if (index>=0 && !block.scan.flags[0] && !block.scan.flags[1] &&
-          !block.packet_check.invalid_header &&
+          !block.invalid_header &&
           normalize_bound(block.bound,eb) && geometry_supported(p.native_values)) {
         const auto& slot=*p.batch_slots[i/blocks_per_slot(p.batch_width)];
         const auto length=slot.lengths[index]+compression::kInterleavedParamsBytes;

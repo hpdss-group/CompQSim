@@ -334,7 +334,7 @@ struct BatchCodecF32::Impl {
   }
 
   void launch_compression(const float* input, void* packets, std::size_t count, float bound,
-                               float* preview, bool enable_dither_grid) {
+                               float* preview, bool enable_dither_grid, std::uint64_t support) {
     active = count;
     pending = Pending::compression;
     const auto stride = memory.packet_stride;
@@ -346,7 +346,7 @@ struct BatchCodecF32::Impl {
                                 memory.input_stride, stride, count, bound, stream, preview,
                                 preview && rice_enabled ? encoded_offsets : nullptr,
                                 preview && predict_enabled ? models : nullptr,
-                                enable_dither_grid);
+                                enable_dither_grid, support);
     const dim3 stripes((chunks + kPackSlots - 1) / kPackSlots, count);
     scan_pack_staged<<<stripes, kCopyThreads, 0, stream>>>(
         scratch_bytes, data, memory.input_stride, stride, bytes, chunks, bound,
@@ -413,12 +413,12 @@ void BatchCodecF32::submit_compression(const float* input, void* packets, std::s
 
 void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
                                       float bound, float* encoded_preview,
-                                      bool enable_dither_grid) {
+                                      bool enable_dither_grid, std::uint64_t support) {
   auto& p = *impl_;
   p.require_submit(input, packets, count);
   p.require_preview(input, packets, encoded_preview);
   check_encode_bound(bound);
-  p.launch_compression(input, packets, count, bound, encoded_preview, enable_dither_grid);
+  p.launch_compression(input, packets, count, bound, encoded_preview, enable_dither_grid, support);
 }
 
 void BatchCodecF32::finish_compression(std::size_t* lengths, bool defer_invalid_extent) {

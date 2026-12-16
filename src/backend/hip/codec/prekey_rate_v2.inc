@@ -113,67 +113,90 @@ RealBudgetRoute choose_shared_rate_v2(const pattern::ScreenEnergy* input,
   return RealBudgetRoute::kStock;
 }
 
-// The structure dispatcher shares one ordered screening pass between route
-// selection and the template codec.
+// Screen only the immutable suffix of this group. Rate probes, credit and
+// dither draws remain local to the window that is about to be encoded.
 struct RealPrekeyRoute {
   using Chunk = native_codec::detail::RealRouteChunk;
   static constexpr auto records = native_codec::detail::real_route_records;
 
+  static constexpr unsigned span = 16;
+  using Moment = pattern::screen_detail::Moments;
+  static constexpr unsigned tiles = pattern::screen_detail::kTiles;
   RealPrekeyRoute(std::size_t count, hipStream_t queue)
-      : queue(queue), host_energy(count),
-        quotes(count*records), host_quotes(count*records) {}
+      : queue(queue), host_energy(span * count), rows(host_energy.size()),
+        parts(host_energy.size() * tiles), quotes(count * records), host_quotes(count * records) {}
 
   static std::uint64_t device_bytes(std::size_t count) {
-    return count * (records*sizeof(Chunk));
+    return count * (records * sizeof(Chunk) +
+                    span * (sizeof(pattern::ScreenEnergy) + tiles * sizeof(Moment)));
   }
 
   static std::uint64_t host_bytes(std::size_t count) {
-    return count * (sizeof(pattern::ScreenEnergy)+records*sizeof(Chunk));
+    return count * (span * sizeof(pattern::ScreenEnergy) + records * sizeof(Chunk));
   }
 
-  bool can_quote() const { return !host_energy.empty(); }
+  const NativeInputStats* inputs() const { return host_energy.data() + first; }
+  const Moment* partial() const { return parts.data + first * tiles; }
+  void reset() { expected = nullptr; }
 
   struct Screen {
     Initial input{};
     bool maybe_viable = false;
+    bool impossible = false;
+    bool dominant = true;
   };
 
   Screen screen(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
-                unsigned* flag, pattern::ScreenEnergy* energy) {
-    if (!energy) pinned::check(hipMemsetAsync(flag,0,sizeof(unsigned),queue));
-    pattern::launch_rejection_screen(source,blocks,offer.direction,offer.norm_lo,offer.norm_hi,flag,queue,energy);
-    pinned::check(hipGetLastError());
-    unsigned viable = 0;
-    if (energy) copy(host_energy.data(),energy,blocks);
-    else copy(&viable,flag,1);
-    pinned::check(hipStreamSynchronize(queue));
-    Screen result;
-    if (energy) {
-      for (unsigned i=0; i<blocks; ++i) {
-        const auto& row=host_energy[i];
-        result.input.n+=row.norm;
-        result.input.imaginary_bits|=unsigned(row.imag!=0.);
-        result.input.active+=row.live;
-        viable|=row.viable;
-      }
+                std::size_t consecutive) {
+    namespace detail = pattern::screen_detail;
+    if (source != expected || blocks > end - next || !consecutive) {
+      next = 0;
+      end = static_cast<unsigned>(std::min(host_energy.size(),
+                                          std::max(consecutive, std::size_t(blocks))));
+      hipLaunchKernelGGL(detail::screen, dim3(end, tiles), dim3(detail::kThreads), 0,
+                         queue, source, parts.data);
+      pinned::check(hipGetLastError());
+      hipLaunchKernelGGL(detail::finish_screen, dim3(end), dim3(tiles), 0, queue,
+                         parts.data, offer.direction, offer.norm_lo, offer.norm_hi, rows.data);
+      pinned::check(hipGetLastError());
+      copy(host_energy.data(), rows.data, end);
+      pinned::check(hipStreamSynchronize(queue));
     }
-    result.maybe_viable=viable!=0;
+    first = next;
+    next += blocks;
+    expected = source + std::size_t(blocks) * kIn;
+    Screen result;
+    for (unsigned i = 0; i < blocks; ++i) {
+      const auto& row = inputs()[i];
+      result.input.n += row.norm;
+      result.input.imaginary_bits |= row.imag;
+      result.input.active += row.live;
+      result.maybe_viable |= row.viable != 0;
+      result.dominant &= row.dominant != 0;
+      result.impossible |= !row.viable && row.norm > 0.;
+    }
     return result;
   }
 
   RealBudgetRoute quote(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
-                        Initial input, const pattern::ScreenEnergy* energy, native_bit_rate::Chunk* scratch) {
+                        Initial input, native_bit_rate::Chunk* scratch) {
     const RealRouteOffer route_offer{offer.direction,offer.norm_lo,stage_energy,stage_amplitudes};
     const auto pitch=shared_route_pitch(route_offer,blocks,input.n,unsigned(input.active),stock_affine_direction,
                                         offer);
+    // Only pay for the rate probe where either carrier can plausibly win.
+    // The pitch comparison never changes the quality allowance.
+    if (pitch.real > 0.f && pitch.stock > 0.f) {
+      if (pitch.stock <= 2. * pitch.real) return RealBudgetRoute::kReal;
+      if (pitch.stock >= 4. * pitch.real) return RealBudgetRoute::kStock;
+    }
     static_assert(records<=pinned::kChunksPerBlock);
     const dim3 samples(blocks*records);
     hipLaunchKernelGGL(shared_rate_v2_probe,samples,dim3(TPB),0,queue,
-                       source,pitch,energy,scratch,quotes.data);
+                       source,pitch,rows.data+first,scratch,quotes.data);
     pinned::check(hipGetLastError());
     copy(host_quotes.data(),quotes.data,blocks*records);
     pinned::check(hipStreamSynchronize(queue));
-    return choose_shared_rate_v2(host_energy.data(),host_quotes.data(),blocks);
+    return choose_shared_rate_v2(inputs(),host_quotes.data(),blocks);
   }
 
   double stage_energy=0.;
@@ -187,6 +210,10 @@ struct RealPrekeyRoute {
 
   hipStream_t queue;
   std::vector<pattern::ScreenEnergy> host_energy;
+  pinned::Device<pattern::ScreenEnergy> rows;
+  pinned::Device<Moment> parts;
+  unsigned first = 0, next = 0, end = 0;
+  const float2* expected = nullptr;
   pinned::Device<Chunk> quotes;
   std::vector<Chunk> host_quotes;
 };

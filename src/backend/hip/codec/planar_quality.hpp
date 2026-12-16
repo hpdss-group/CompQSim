@@ -21,24 +21,36 @@ inline constexpr unsigned kQualityWidth = 32;
 // independently. Counts fit in 32 bits even at the maximum planar extent.
 template<unsigned Fields, bool CountInvalid>
 __device__ inline void finish_quality_partial(Reduction local, Reduction* out) {
-  static_assert(kThreads == 256 && (Fields == 5 || Fields == 3));
-  __shared__ double sums[Fields][kThreads];
-  __shared__ unsigned counts[CountInvalid ? kThreads : 1];
+  static_assert(kThreads == 256 && (Fields == Reduction::kCenteredFields || Fields == 5 || Fields == 3));
+  // One publish barrier for all wave partials. Preserve the original
+  // thread-pairing order (0+128)+(64+192) for each FP64 field.
+  constexpr unsigned peers = kThreads - kQualityWidth;
+  __shared__ double sums[Fields][peers];
+  __shared__ unsigned counts[CountInvalid ? peers : 1];
   const unsigned tid = threadIdx.x;
   unsigned bad = unsigned(local.flags[0]);
+  if (tid >= kQualityWidth) {
+    for (unsigned j = 0; j < Fields; ++j)
+      sums[j][tid - kQualityWidth] = local.value[j];
+    if constexpr (CountInvalid) counts[tid - kQualityWidth] = bad;
+  }
+  __syncthreads();
+  if (tid >= kQualityWidth) return;
   #pragma unroll
-  for (unsigned d = kThreads / 2; d >= kQualityWidth; d >>= 1) {
-    if (tid >= d && tid < 2 * d) {
-      for (unsigned j = 0; j < Fields; ++j) sums[j][tid] = local.value[j];
-      if constexpr (CountInvalid) counts[tid] = bad;
-    }
-    __syncthreads();
-    if (tid < d) {
-      for (unsigned j = 0; j < Fields; ++j) local.value[j] += sums[j][tid + d];
-      if constexpr (CountInvalid) bad += counts[tid + d];
+  for (unsigned j = 0; j < Fields; ++j) {
+    auto* src = sums[j] + tid;
+    if constexpr (kQualityWidth == 64) {
+      local.value[j] = (local.value[j] + src[64]) + (src[0] + src[128]);
+    } else {
+      const auto a = (local.value[j] + src[96]) + (src[32] + src[160]);
+      const auto b = (src[0] + src[128]) + (src[64] + src[192]);
+      local.value[j] = a + b;
     }
   }
-  if (tid >= kQualityWidth) return;
+  if constexpr (CountInvalid) {
+    for (unsigned j = 0; j < peers; j += kQualityWidth)
+      bad += counts[tid + j];
+  }
   for (int d = kQualityWidth / 2; d; d >>= 1) {
     for (unsigned j = 0; j < Fields; ++j) local.value[j] += __shfl_xor(local.value[j], d, kQualityWidth);
     if constexpr (CountInvalid) bad += __shfl_xor(bad, d, kQualityWidth);
@@ -76,15 +88,17 @@ __device__ inline void visit_quality_pairs(ConstComplexView input, const float2*
   }
 }
 
-template <WorkspaceLayout InputLayout, bool Exact>
+template <WorkspaceLayout InputLayout, bool Exact, bool Centered = false>
 __device__ void moments_partial(ConstComplexView input, const float2* reconstructed, std::size_t n,
                                 Reduction* partial) {
   Reduction local{};
   visit_quality_pairs<InputLayout, Exact>(input, reconstructed, n, [&](float2 u, float2 v) {
-    if (!isfinite(u.x) || !isfinite(u.y) || !isfinite(v.x) || !isfinite(v.y)) {
-      ++local.flags[0];
-      return;
-    }
+    const bool ok = isfinite(u.x) && isfinite(u.y) && isfinite(v.x) && isfinite(v.y);
+    local.flags[0] += !ok;
+    u.x = ok ? u.x : 0.f;
+    u.y = ok ? u.y : 0.f;
+    v.x = ok ? v.x : 0.f;
+    v.y = ok ? v.y : 0.f;
     const double ar = double(u.x), ai = double(u.y), br = double(v.x), bi = double(v.y);
     const double nn = ar * ar + ai * ai;
     local.value[0] += nn;
@@ -94,8 +108,14 @@ __device__ void moments_partial(ConstComplexView input, const float2* reconstruc
     local.value[3] += Exact ? 0.0 : ar * bi - ai * br;
     const double re = br - ar, im = bi - ai;
     local.value[4] += re * re + im * im;
+    // Accumulate <x, q-x> directly. Subtracting the two large moments
+    // <x,q> and <x,x> loses the small component needed for recentering.
+    if constexpr (Centered) {
+      local.value[5] += ar * re + ai * im;
+      local.value[6] += ar * im - ai * re;
+    }
   });
-  finish_quality_partial<5, true>(local, partial);
+  finish_quality_partial<Centered ? Reduction::kCenteredFields : 5, true>(local, partial);
   return;
 }
 

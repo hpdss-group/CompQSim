@@ -10,9 +10,6 @@ struct RateInputWindow {
   const float* blocks[capacity]{};
 };
 
-// Per-block input summaries from the existing template screen. The route
-// sampler and screen share these records on the same device stream.
-struct RealRouteInput { double norm, imag; unsigned live, viable; };
 struct RealRouteChunk { unsigned bytes, valid; };
 inline constexpr unsigned real_route_samples = 2;
 inline constexpr unsigned real_route_records = 3 * real_route_samples;

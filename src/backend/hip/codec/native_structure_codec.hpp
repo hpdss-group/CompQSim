@@ -38,8 +38,13 @@ class NativeStructureCodec {
   struct TemplateCandidate {
     std::uint64_t structure_bytes = 0;
   };
+  // consecutive counts contiguous immutable blocks from views.front()
+  // through the group boundary. Zero disables lookahead for standalone use.
   std::optional<TemplateCandidate> generate_candidate(
-      const std::vector<ConstComplexView>& views, const BlockId* ids);
+      const std::vector<ConstComplexView>& views, const BlockId* ids,
+      std::size_t consecutive = 0);
+  // Valid for the current generate/finish cycle, null on an unscreened path.
+  const NativeInputStats* scanned_inputs() const;
   bool finish_candidate(std::uint64_t quoted_bytes);
   const PlanarEncodeResult& at(std::size_t index) const;
   void decode(const NativeDecodeItem* items, std::size_t count);
@@ -48,7 +53,7 @@ class NativeStructureCodec {
   void configure_real_residual(long double cap, long double credit);
 
  private:
-  void screen(const std::vector<ConstComplexView>& views);
+  void screen(const std::vector<ConstComplexView>& views, std::size_t consecutive);
   std::optional<std::uint64_t> propose_templates(const BlockId* ids);
   void pack_templates();
   bool encode_real_tail();

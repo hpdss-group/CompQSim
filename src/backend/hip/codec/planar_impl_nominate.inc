@@ -24,12 +24,26 @@
   }
 
   template<std::size_t Width>
-  RateNomination nominate_rate_pitch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
+  RateNomination nominate_rate_pitch(const std::vector<ConstComplexView>& inputs,
+                                     DeviceBuffer& scratch, const NativeInputStats* screened) {
     using native_codec::detail::RateInputWindow;
-    if (inputs.size() > RateInputWindow::capacity) return {};
+    static_assert(PlanarCodec::kNativeBatchBlocks <= RateInputWindow::capacity);
     // The scan at unit pitch is only for current-window energy and support.
     // Actual integer-range guards use the eventual selected pitch.
-    scan_encode_batch<Width>(inputs, scratch);
+    if (screened) {
+      for (std::size_t i = 0; i < inputs.size(); ++i) {
+        auto& scan = prepared[i].scan;
+        scan = {};
+        scan.value[0] = screened[i].norm;
+        scan.value[1] = screened[i].live;
+        // FP32 values squared and summed in FP64 cannot overflow.
+        scan.flags[0] = !std::isfinite(screened[i].norm);
+        scan.flags[2] = screened[i].support_flags & 1u;
+        prepared[i].has_scan = true;
+      }
+    } else {
+      scan_encode_batch<Width>(inputs, scratch);
+    }
     long double energy = 0., support = 0.;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       const auto& s = prepared[i].scan;
@@ -132,7 +146,7 @@
         q_total += input_energy;
         continue;
       }
-      if (!block.quality_ready || block.packet_check.invalid_header) return false;
+      if (!block.quality_ready || block.invalid_header) return false;
       const auto measured = unpack_quality(block.quality).moments;
       if (measured.nonfinite || !(measured.e >= 0. && measured.o >= 0.)) return false;
       coded = true;

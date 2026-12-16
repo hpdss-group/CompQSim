@@ -21,13 +21,14 @@ inline double elapsed_ms(Clock::time_point start) {
 }
 
 
-// The five values carry sums; packet checks use flags[1]. Shared memory
-// and host readback use this fixed POD.
+// The fused worker also stores the two components of <x, q-x>.
+// Generic scans and standalone reductions need only the first five.
 struct Reduction {
-  double value[5];
+  static constexpr unsigned kCenteredFields = 7;
+  double value[kCenteredFields];
   unsigned long long flags[4];
 };
-static_assert(sizeof(Reduction) == 72);
+static_assert(sizeof(Reduction) == 88);
 
 // Preserve moments and the projection while the lossy residual pass reuses
 // partials. Exact blocks only need the initialized prefix.
@@ -36,7 +37,7 @@ struct QualityReduction {
   double projection[2];
   Reduction tail;
 };
-static_assert(sizeof(QualityReduction) == 160);
+static_assert(sizeof(QualityReduction) == 192);
 constexpr std::size_t kExactQualityBytes = offsetof(QualityReduction, tail);
 static_assert(kExactQualityBytes == sizeof(Reduction) + 2 * sizeof(double));
 constexpr std::uint64_t reduction_bytes(unsigned blocks) {

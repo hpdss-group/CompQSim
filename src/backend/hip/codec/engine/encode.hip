@@ -81,14 +81,20 @@ struct DitherScan {
   unsigned char* packets;
   std::size_t packet_stride;
   unsigned a, b;
+  std::uint64_t support;
 };
 
 __device__ inline DGrid prepare_dither_header(DitherScan scan, std::size_t input_stride) {
   const unsigned packet = blockIdx.x;
-  const auto* partial = reinterpret_cast<const unsigned*>(scan.scratch + packet * input_stride);
-  unsigned flags = partial[threadIdx.x % kDitherScanTiles];
-  for (unsigned d = kDitherScanTiles / 2; d; d >>= 1)
-    flags |= __shfl_xor(flags, d, kDitherScanTiles);
+  unsigned flags;
+  if (scan.support) {
+    flags = unsigned(scan.support >> (4 * packet)) & 15u;
+  } else {
+    const auto* partial = reinterpret_cast<const unsigned*>(scan.scratch + packet * input_stride);
+    flags = partial[threadIdx.x % kDitherScanTiles];
+    for (unsigned d = kDitherScanTiles / 2; d; d >>= 1)
+      flags |= __shfl_xor(flags, d, kDitherScanTiles);
+  }
   const bool any_zero_even = flags & 1u, any_zero_odd = flags & 2u;
   const bool any_active_even = flags & 4u, any_active_odd = flags & 8u;
   const unsigned zero_mode = !any_zero_even && !any_active_odd ? dgrid_odd_zero :
@@ -635,17 +641,20 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
 void encode_batch_chunks(const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models, bool enable_dither_grid) {
+                         unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models, bool enable_dither_grid,
+                         std::uint64_t support) {
   const dim3 grid(chunks, count);
   const bool shifted = enable_dither_grid && preview;
   DitherScan scan{};
   if (shifted) {
     std::uint32_t keys[2];
     draw_dither_keys(keys);
-    scan = {scratch, packets, packet_stride, keys[0], keys[1]};
-    scan_dither_tiles<<<dim3(kDitherScanTiles, count), kDitherScanThreads, 0, stream>>>(
-        input, input_stride, scratch);
-    checked(hipGetLastError());
+    scan = {scratch, packets, packet_stride, keys[0], keys[1], count <= 16 ? support : 0};
+    if (!scan.support) {
+      scan_dither_tiles<<<dim3(kDitherScanTiles, count), kDitherScanThreads, 0, stream>>>(
+          input, input_stride, scratch);
+      checked(hipGetLastError());
+    }
   }
   // BatchCodecF32 only accepts previews for full 512 KiB slots.
   // Unpreviewed batches can also include a final partial chunk.

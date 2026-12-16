@@ -114,15 +114,6 @@ __global__ void reduce_batch_rows(const Reduction* partial, unsigned blocks, Red
   finish_partial(local, shared, out);
 }
 
-struct NativeQualityView {
-  ConstComplexView original;
-  const float2* reconstructed;
-};
-template<std::size_t Width>
-struct NativeQualityViews {
-  NativeQualityView blocks[Width]{};
-};
-
 template <WorkspaceLayout InputLayout>
 __global__ void chunk_moments(ConstComplexView input, const float2* reconstructed,
                               std::size_t n, Reduction* partial) {
@@ -135,50 +126,80 @@ __global__ void chunk_residuals(ConstComplexView input, const float2* reconstruc
   residuals_partial_value<InputLayout>(input, reconstructed, n, quality, partial);
 }
 
-template <std::size_t Width, WorkspaceLayout InputLayout>
-__global__ void moments_native_batch(NativeQualityViews<Width> views, std::size_t n, Reduction* partial) {
-  const auto view = views.blocks[blockIdx.y];
-  moments_partial<InputLayout, false>(
-      view.original, view.reconstructed, n, partial + std::size_t(blockIdx.y) * gridDim.x);
-  return;
-}
-
-template <std::size_t Width, WorkspaceLayout InputLayout>
-__global__ void residuals_native_batch(NativeQualityViews<Width> views, std::size_t n,
-                                       Reduction* partial, const QualityReduction* quality) {
-  const auto view = views.blocks[blockIdx.y];
-  residuals_partial_value<InputLayout>(
-      view.original, view.reconstructed, n, quality[blockIdx.y],
-      partial + std::size_t(blockIdx.y) * gridDim.x);
-  return;
-}
-
-struct NativePreparedInput {
-  const unsigned char* packet;
-  std::size_t bytes;
-  double bound;
-};
-template<std::size_t Width>
-struct NativePreparedInputs {
-  NativePreparedInput packets[Width]{};
+struct CheckedPreview {
+  Reduction sums;
+  std::size_t extent;
 };
 
-template<std::size_t Width>
-__global__ void validate_prepared_native(NativePreparedInputs<Width> inputs, std::size_t values,
-                                        Reduction* out) {
-  const auto input = inputs.packets[blockIdx.y];
-  Reduction result{};
-  result.flags[1]=!valid_native_packet(input.packet,input.bytes,values,input.bound);
-  out[blockIdx.y]=result;
-}
-
-
-struct PreparedPacketCheck {
-  bool invalid_header = false;
+struct PreviewReadback {
+  CheckedPreview* host = nullptr;
+  CheckedPreview* device = nullptr;
+  PreviewReadback() = default;
+  PreviewReadback(const PreviewReadback&) = delete;
+  PreviewReadback& operator=(const PreviewReadback&) = delete;
+  ~PreviewReadback() {
+    if (host) static_cast<void>(hipHostFree(host));
+  }
+  void allocate(std::size_t count) {
+    void* address = nullptr;
+    checked(hipHostMalloc(&address, count * sizeof(CheckedPreview), hipHostMallocMapped),
+            "allocate native certificate readback");
+    host = static_cast<CheckedPreview*>(address);
+    checked(hipHostGetDevicePointer(&address, host, 0), "map native certificate readback");
+    device = static_cast<CheckedPreview*>(address);
+  }
 };
 
-PreparedPacketCheck unpack_prepared_check(const Reduction& measured) {
-  return {bool(measured.flags[1])};
+struct WorkerInputs {
+  const float2* original[blocks_per_slot(PlanarCodec::kNativeBatchBlocks)]{};
+};
+
+__global__ void worker_moments(WorkerInputs inputs, const float2* decoded, std::size_t n,
+                               Reduction* partial) {
+  const auto* original = inputs.original[blockIdx.y];
+  // Small blocks are explicitly decoded. An invalid extent has no decoded data.
+  if (!original) {
+    if (!threadIdx.x) partial[blockIdx.y * gridDim.x + blockIdx.x] = {};
+    return;
+  }
+  moments_partial<WorkspaceLayout::kAoS, false, true>(
+      {original, nullptr, nullptr}, decoded + blockIdx.y * n, n,
+      partial + blockIdx.y * gridDim.x);
+}
+
+// One subgroup per packet. A native batch covers at most 32 directory
+// entries and 32 moment partials. Zero padding keeps the 256-lane sum order.
+__global__ void certify_worker(const Reduction* partial, unsigned parts, CheckedPreview* reports,
+                               const unsigned char* packets, std::size_t stride, float bound,
+                               unsigned raw_bytes) {
+  const auto lane = threadIdx.x;
+  const auto* packet = packets + blockIdx.y * stride;
+  Reduction sum{};
+  if (lane < parts) sum = partial[blockIdx.y * parts + lane];
+  bool rice = false;
+  const auto chunks = (raw_bytes + 16383u) / 16384u;
+  // Read only the fixed header and directory inside the allocation. The host
+  // compares the checked extent with the encoder length after the stream fence.
+  const bool valid = compression::native_frame_valid(
+      packet, stride, raw_bytes, __float_as_uint(bound), rice);
+  unsigned length = 0;
+  if (valid && lane < chunks)
+    length = compression::native_chunk_length(packet, lane, min(16384u, raw_bytes-lane*16384u), rice);
+  unsigned bad = !valid || (lane < chunks && !length);
+  unsigned nonfinite = unsigned(sum.flags[0]);
+#pragma unroll
+  for (int d = 16; d; d >>= 1) {
+#pragma unroll
+    for (unsigned k = 0; k < Reduction::kCenteredFields; ++k)
+      sum.value[k] += __shfl_xor(sum.value[k], d, 32);
+    nonfinite += __shfl_xor(nonfinite, d, 32);
+    length += __shfl_xor(length, d, 32);
+    bad |= __shfl_xor(bad, d, 32);
+  }
+  if (!lane) {
+    sum.flags[0] = nonfinite;
+    reports[blockIdx.y] = {sum, bad ? 0u : length + 16u + 2u * chunks};
+  }
 }
 
 struct PreparedBlock {
@@ -186,7 +207,7 @@ struct PreparedBlock {
   Reduction scan{};
   QualityReduction quality{};
   int packet_index = -1;
-  PreparedPacketCheck packet_check{};
+  bool invalid_header = false;
   bool has_scan = false;
   bool quality_ready = false;
   double bound = 0.;

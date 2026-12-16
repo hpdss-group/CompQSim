@@ -19,6 +19,7 @@
   PreparedBlock* current_prepared = nullptr;
   std::unique_ptr<native_codec::BatchCodecF32> scalar;
   NativeProducerFence reload_ready, encode_ready;
+  PreviewReadback preview;
   std::array<std::unique_ptr<NativeBatchSlot>, kWorkerSlots> batch_slots;
   PlanarWindowBudget window_budget;
   long double unified_window_budget = 0.;
@@ -67,6 +68,8 @@
         checked(hipEventCreateWithFlags(&encode_ready.event, hipEventDisableTiming),
                 "allocate native encode producer fence");
       batch_scratch.allocate(batch_scratch_bytes(blocks));
+      preview.allocate(batch_width);
+      host_bytes += batch_width * sizeof(CheckedPreview);
       total_bytes += batch_scratch.bytes;
       for (auto& slot : batch_slots) {
         slot = std::make_unique<NativeBatchSlot>(native_values,
@@ -201,147 +204,79 @@
   }
 
 
-  template<std::size_t Width>
-  struct PreparedHeaderBatch {
-    NativePreparedInputs<Width> inputs;
-    std::array<PreparedPacketCheck*, Width> checks{};
-    std::size_t count = 0;
-  };
+  void submit_certificate(const NativeBatchSlot& slot, std::size_t base, float bound,
+                          bool encoded_preview, hipStream_t queue) {
+    if (blocks > 32 || base + slot.count > batch_width ||
+        (base + slot.count) * blocks * sizeof(Reduction) > batch_scratch.bytes)
+      throw std::logic_error("compqsim: invalid native certificate geometry");
+    WorkerInputs inputs;
+    for (std::size_t i = 0; i < slot.count; ++i) {
+      if (encoded_preview || slot.lengths[i])
+        inputs.original[i] = reinterpret_cast<const float2*>(slot.sources[i]);
+    }
+    // Both workspace layouts submit AoS native packets. The gather and
+    // decode buffers stay live until the host consumes every worker report.
+    auto* dst = static_cast<Reduction*>(batch_scratch.data) + base * blocks;
+    hipLaunchKernelGGL(worker_moments, dim3(blocks, slot.count), dim3(kThreads), 0, queue,
+                       inputs, reinterpret_cast<const float2*>(slot.decoded.data), n, dst);
+    checked(hipGetLastError(), "native preview moments");
+    hipLaunchKernelGGL(certify_worker, dim3(1, slot.count), dim3(32), 0, queue,
+                       dst, blocks, preview.device + base, slot.packet(0),
+                       slot.requirements.packet_stride, bound, unsigned(n * sizeof(float2)));
+    checked(hipGetLastError(), "native preview certificate");
+  }
 
-  template<std::size_t Width>
-  void collect_prepared_native_checks(double bound, std::size_t streams,
-                                      PreparedHeaderBatch<Width>& batch) {
-    auto& inputs = batch.inputs;
-    auto& checks = batch.checks;
-    auto& count = batch.count;
+  void collect_certificates(std::size_t streams) {
+    const auto started = Clock::now();
+    const auto width = blocks_per_slot(batch_width);
     std::size_t submitted = 0;
     for (std::size_t i = 0; i < prepared_count; ++i) {
       auto& block = prepared[i];
       const auto index = block.packet_index;
       if (index < 0) continue;
-      const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
-      if (std::size_t(index) >= slot.count)
-        throw std::logic_error("compqsim: native prepared index exceeds submitted packet count");
+      const auto& slot = *batch_slots[i / width];
+      if (std::size_t(index) >= slot.count || slot.lengths[index] > slot.requirements.packet_stride)
+        throw std::logic_error("compqsim: invalid prepared packet extent");
       ++submitted;
-      const auto bytes = slot.lengths[index];
-      if (!bytes) {
-        block.packet_check.invalid_header = true;
+      const auto& report = preview.host[(i / width) * width + index];
+      if (!slot.lengths[index] || report.extent != slot.lengths[index]) {
+        block.invalid_header = true;
         continue;
       }
-      if (count >= checks.size() || bytes > slot.requirements.packet_stride)
-        throw std::logic_error("compqsim: invalid prepared native validation extent");
-      inputs.packets[count] =
-          {slot.packet(index), bytes, bound};
-      checks[count++] = &block.packet_check;
+      auto& q = block.quality;
+      q.sums = report.sums;
+      block.quality_ready = true;
+      const auto* m = q.sums.value;
+      if (q.sums.flags[0] || !(m[0] > 0.)) continue;
+      q.projection[0] = m[2] / m[0];
+      q.projection[1] = m[3] / m[0];
+      // With d=y-x and a=projection-1, reuse <x,d> to form ||d-a*x||².
+      // When cancellation would dominate, measure the residual directly.
+      const double a = q.projection[0] - 1., b = q.projection[1];
+      const double error = m[4] - 2. * (a*m[5] + b*m[6]) + (a*a + b*b)*m[0];
+      if (error >= .01*m[4] && std::isfinite(error)) {
+        q.tail.value[0] = error;
+        q.tail.value[1] = m[5] - a*m[0];
+        q.tail.value[2] = m[6] - b*m[0];
+      } else {
+        const auto* decoded = reinterpret_cast<const float2*>(slot.decoded_plane(index));
+        if (workspace_layout == WorkspaceLayout::kSoA)
+          hipLaunchKernelGGL((chunk_residuals<WorkspaceLayout::kSoA>), dim3(blocks), dim3(kThreads),
+                             0, stream, block.input, decoded, n, q, partial());
+        else
+          hipLaunchKernelGGL((chunk_residuals<WorkspaceLayout::kAoS>), dim3(blocks), dim3(kThreads),
+                             0, stream, block.input, decoded, n, q, partial());
+        q.tail = finish_reduction();
+      }
     }
     if (submitted != streams)
-      throw std::logic_error("compqsim: prepared native validation stream count changed");
+      throw std::logic_error("compqsim: prepared validation stream count changed");
+    const auto share = elapsed_ms(started) / streams;
+    for (std::size_t i = 0; i < prepared_count; ++i)
+      if (prepared[i].quality_ready) prepared[i].quality_ms = share;
   }
 
-  template<std::size_t Width>
-  void measure_prepared_quality(const PreparedHeaderBatch<Width>& native_headers) {
-    const auto started = Clock::now();
-    NativeQualityViews<Width> views;
-    std::array<PreparedBlock*, Width> measured_blocks{};
-    std::size_t count = 0;
-    for (std::size_t i = 0; i < prepared_count; ++i) {
-      auto& block = prepared[i];
-      const auto index = block.packet_index;
-      if (index < 0 || block.packet_check.invalid_header) continue;
-      const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
-      views.blocks[count] = {block.input, reinterpret_cast<const float2*>(slot.decoded_plane(index))};
-      measured_blocks[count++] = &block;
-    }
-    if (native_headers.count != count)
-      throw std::logic_error("compqsim: fused native header and AoS quality candidates differ");
-    if (!count) return;
-
-    // The prepared packet and true decoded data are separate allocations. A
-    // dedicated scratch block holds all per-block partials and quality rows.
-    auto& scratch = batch_scratch;
-    const auto partial_count = count * blocks;
-    const auto header_bytes = count * sizeof(Reduction);
-    const auto required = partial_count * sizeof(Reduction) + 2 * count * sizeof(Reduction) +
-        count * sizeof(QualityReduction) + header_bytes;
-    if (required > scratch.bytes)
-      throw std::logic_error("compqsim: native quality scratch exceeds batch allocation");
-    static_assert(alignof(QualityReduction) >= alignof(Reduction));
-    auto* partial = static_cast<Reduction*>(scratch.data);
-    auto* rows = partial + partial_count;
-    auto* quality = reinterpret_cast<QualityReduction*>(rows + count);
-    auto* headers = reinterpret_cast<Reduction*>(quality + count);
-    hipLaunchKernelGGL((validate_prepared_native<Width>), dim3(1, count), dim3(1),
-                       0, stream, native_headers.inputs, native_values, headers);
-    checked(hipGetLastError(), "fused prepared native header launch");
-
-    const dim3 per_block(blocks, count);
-    if (workspace_layout == WorkspaceLayout::kSoA) {
-      hipLaunchKernelGGL((moments_native_batch<Width, WorkspaceLayout::kSoA>),
-                         per_block, dim3(kThreads), 0, stream, views, n, partial);
-      checked(hipGetLastError(), "native batch quality moments launch");
-    } else {
-      hipLaunchKernelGGL((moments_native_batch<Width, WorkspaceLayout::kAoS>),
-                         per_block, dim3(kThreads), 0, stream, views, n, partial);
-      checked(hipGetLastError(), "native batch quality moments launch");
-    }
-    hipLaunchKernelGGL(reduce_batch_rows, dim3(count), dim3(kThreads), 0,
-                       stream, partial, blocks, rows);
-    checked(hipGetLastError(), "native batch quality moments reduction launch");
-    std::array<Reduction, Width> moment_rows{};
-    checked(hipMemcpyAsync(moment_rows.data(), rows, count * sizeof(Reduction),
-                           hipMemcpyDeviceToHost, stream), "read native batch quality moments");
-    checked(hipStreamSynchronize(stream), "finish native batch quality moments");
-
-    std::array<QualityReduction, Width> projected{};
-    for (std::size_t i = 0; i < count; ++i) {
-      projected[i].sums = moment_rows[i];
-      const auto& sums = moment_rows[i];
-      const bool valid = !sums.flags[0] && sums.value[0] > 0.0;
-      projected[i].projection[0] = valid ? sums.value[2] / sums.value[0] : 0.0;
-      projected[i].projection[1] = valid ? sums.value[3] / sums.value[0] : 0.0;
-    }
-    if constexpr (Width > 0) {
-      checked(hipMemcpyAsync(quality, projected.data(), count * sizeof(QualityReduction),
-                             hipMemcpyHostToDevice, stream), "upload native batch quality projections");
-      checked(hipGetLastError(), "upload native batch quality projections launch");
-    }
-    if (workspace_layout == WorkspaceLayout::kSoA) {
-      hipLaunchKernelGGL((residuals_native_batch<Width, WorkspaceLayout::kSoA>),
-                         per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
-      checked(hipGetLastError(), "native batch quality residuals launch");
-    } else {
-      hipLaunchKernelGGL((residuals_native_batch<Width, WorkspaceLayout::kAoS>),
-                         per_block, dim3(kThreads), 0, stream, views, n, partial, quality);
-      checked(hipGetLastError(), "native batch quality residuals launch");
-    }
-    hipLaunchKernelGGL(reduce_batch_rows, dim3(count), dim3(kThreads), 0,
-                       stream, partial, blocks, rows);
-    checked(hipGetLastError(), "native batch quality residuals reduction launch");
-    std::array<Reduction, Width> tail_rows{};
-    checked(hipMemcpyAsync(tail_rows.data(), rows, count * sizeof(Reduction),
-                           hipMemcpyDeviceToHost, stream), "read native batch quality residuals");
-    checked(hipStreamSynchronize(stream), "finish native batch quality residuals");
-    std::array<Reduction, Width> measured_headers{};
-    checked(hipMemcpyAsync(measured_headers.data(), headers, count * sizeof(Reduction),
-                           hipMemcpyDeviceToHost, stream), "read budget preview headers");
-    checked(hipStreamSynchronize(stream), "finish budget preview headers");
-    for (std::size_t i = 0; i < count; ++i)
-      *native_headers.checks[i] = unpack_prepared_check(measured_headers[i]);
-    const auto share_ms = elapsed_ms(started) / count;
-    for (std::size_t i = 0; i < count; ++i) {
-      auto& block = *measured_blocks[i];
-      // Device-invalid headers are excluded from the original quality path.
-      // Their separate sums here are never consumed by the window certificate.
-      if (block.packet_check.invalid_header) continue;
-      QualityReduction measured = projected[i];
-      measured.tail = tail_rows[i];
-      block.quality = measured;
-      block.quality_ready = true;
-      block.quality_ms = share_ms;
-    }
-  }
-
-  const float* prepare_pfpl_raw_input(NativeBatchSlot& slot) {
+  const float* prepare_native_input(NativeBatchSlot& slot) {
     if (slot.count && slot.requirements.input_stride == n * sizeof(float2)) {
       const auto first = reinterpret_cast<std::uintptr_t>(slot.sources[0]);
       bool contiguous = first && !(first & 7u);
@@ -350,7 +285,7 @@
         contiguous = address >= first && address - first == i * slot.requirements.input_stride;
       }
       if (contiguous) {
-        // Native PFPL reads the input into per-chunk LDS and writes only
+        // The native encoder reads the input into per-chunk LDS and writes only
         // its own scratch, packet and preview. The current bank stays
         // live through finish_compression, which precedes slot reuse.
         return slot.sources[0];
@@ -362,7 +297,8 @@
 
   std::size_t prepare_batch_impl(const std::vector<ConstComplexView>& inputs, double bound,
                                  void (*after_submit)(void*), void* user,
-                                 const Reduction* density_scans = nullptr) {
+                                 const Reduction* density_scans,
+                                 const NativeInputStats* screened = nullptr) {
     const auto width = batch_width ? batch_width : PlanarCodec::kScanBatchBlocks;
     if (current_prepared || next_prepared != prepared_count || inputs.size() > width)
       throw std::logic_error("compqsim: invalid native encode window");
@@ -390,6 +326,8 @@
       return scan_encode_batch<decltype(shape)::value>(inputs, batch_scratch);
     });
     const auto per_slot = blocks_per_slot(batch_width);
+    static_assert(blocks_per_slot(PlanarCodec::kNativeBatchBlocks) <= 16);
+    std::array<std::uint64_t, kWorkerSlots> support{};
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       auto& block = prepared[i];
       auto& slot = *batch_slots[i / per_slot];
@@ -404,6 +342,10 @@
           block.packet_index = slot.append(reinterpret_cast<const float*>(destination));
         } else {
           block.packet_index = slot.append(reinterpret_cast<const float*>(input.aos));
+          // A compacted packet can have a different slot from its source.
+          if (screened)
+            support[i / per_slot] |= std::uint64_t(screened[i].support_flags >> 1)
+                                     << (4 * block.packet_index);
         }
       }
     }
@@ -411,18 +353,21 @@
     checked(hipEventRecord(encode_ready.event, stream), "record native encode producer");
     const bool preview_geometry = native_values == 2 * std::size_t{1u << 16};
     std::size_t streams = 0;
-    for (auto& slot : batch_slots) {
+    for (std::size_t worker=0; worker<batch_slots.size(); ++worker) {
+      auto& slot = batch_slots[worker];
       if (!slot->count) continue;
       streams += slot->count;
       checked(hipStreamWaitEvent(slot->worker.handle, encode_ready.event, 0),
               "order native encode after producer");
-      const auto* source = prepare_pfpl_raw_input(*slot);
+      const auto* source = prepare_native_input(*slot);
       auto* reconstruction = preview_geometry
           ? static_cast<float*>(slot->decoded.data) : nullptr;
       // 抖动网格选择显式传入(此前由作用域对象写 thread_local 且恒开,
       // 实际生效条件仍为 preview_geometry 非空,与旧行为一致)。
       slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction,
-                                     true);
+                                     true, support[worker]);
+      if (preview_geometry)
+        submit_certificate(*slot, worker * per_slot, eb, true, slot->worker.handle);
     }
     double encode_ms = std::max(0.0, elapsed_ms(started) - scan_ms);
     if (streams && after_submit) after_submit(user);
@@ -449,14 +394,16 @@
       }
     }
     if (streams) {
-      with_batch_width(prepared_count, [&](auto shape) {
-        constexpr auto Width = decltype(shape)::value;
+      if (!preview_geometry) {
         const auto validate = Clock::now();
-        PreparedHeaderBatch<Width> headers;
-        collect_prepared_native_checks(double(eb), streams, headers);
+        for (std::size_t worker = 0; worker < batch_slots.size(); ++worker) {
+          const auto& slot = *batch_slots[worker];
+          if (slot.count) submit_certificate(slot, worker * per_slot, eb, false, stream);
+        }
+        checked(hipStreamSynchronize(stream), "finish decoded packet certificates");
         decode_ms += elapsed_ms(validate);
-        measure_prepared_quality<Width>(headers);
-      });
+      }
+      collect_certificates(streams);
       for (std::size_t i = 0; i < prepared_count; ++i) {
         auto& block = prepared[i];
         const auto count = block.packet_index >= 0;

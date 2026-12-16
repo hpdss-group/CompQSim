@@ -482,3 +482,95 @@ TEST_CASE("budget exact packets and historical native reload preserve guarded la
     check_bits(decoded.read(stream), sentinel);
   }
 }
+
+TEST_CASE("A disabled grid reuses only this batch's bitwise zero flags", "[hip][codec][native]") {
+  test::HipContext context;
+  const auto stream = context.stream();
+  const auto layout = WorkspaceLayout::kAoS;
+  constexpr std::size_t n = 1u << 16;
+  CodecBuffer a(n, layout), b(n, layout), tmp(n, layout);
+  std::vector<C> zeros(n), signed_zeros(n);
+  signed_zeros.back() = C(-0.f, +0.f);
+  a.upload(zeros, stream);
+  tmp.upload(zeros, stream);
+  b.upload(signed_zeros, stream);
+  PlanarCodec codec(n, stream, layout, compression::kCodecNative, 2);
+  backend::hip::PlanarWindowBudget budget;
+  budget.direction = .001;
+  budget.norm_lo = .9;
+  budget.norm_hi = 1.1;
+  REQUIRE(codec.prepare_budget_encode_batch({a.input(), b.input()}, budget, nullptr, nullptr) == 0);
+  const auto first = codec.encode_prepared(0);
+  CHECK(first.stats.prepared_scan);
+  CHECK(first.meta.codec == compression::kCodecZero);
+  const auto second = codec.encode_prepared(1);
+  CHECK(second.stats.prepared_scan);
+  REQUIRE(second.meta.codec == compression::kCodecRaw);
+  codec.decode(second.meta, second.device_payload, tmp.view());
+  check_bits(tmp.read(stream), signed_zeros);
+
+  // Same address, different data. A preflight bypass cannot reuse prior flags.
+  signed_zeros[7] = C(.125f, -.25f);
+  a.upload(signed_zeros, stream);
+  REQUIRE(codec.prepare_budget_encode_batch({a.input()}, {}, nullptr, nullptr) == 0);
+  const auto raw = codec.encode_prepared(0);
+  REQUIRE(raw.meta.codec == compression::kCodecRaw);
+  codec.decode(raw.meta, raw.device_payload, tmp.view());
+  check_bits(tmp.read(stream), signed_zeros);
+
+  signed_zeros[4] = C(0.f, std::numeric_limits<float>::infinity());
+  a.upload(signed_zeros, stream);
+  REQUIRE(codec.prepare_budget_encode_batch({a.input()}, budget, nullptr, nullptr) == 0);
+  const auto invalid = codec.encode_prepared(0);
+  REQUIRE(invalid.meta.codec == compression::kCodecRaw);
+  CHECK(invalid.quality.moments.nonfinite != 0);
+}
+
+TEST_CASE("compacted previews preserve worker indices and component support", "[hip][codec][native]") {
+  test::HipContext context;
+  const auto stream = context.stream();
+  constexpr std::size_t n = 1u << 16;
+  constexpr auto layout = WorkspaceLayout::kAoS;
+  CodecBuffer zero(n, layout), re(n, layout), im(n, layout), dst(n, layout);
+  std::vector<C> zeros(n), real(n, C(.25f, 0.f)), imaginary(n, C(0.f, -.5f));
+  zero.upload(zeros, stream);
+  re.upload(real, stream);
+  im.upload(imaginary, stream);
+  dst.upload(std::vector<C>(n, C(1.f, 1.f)), stream);
+  PlanarCodec codec(n, stream, layout, compression::kCodecNative, 4);
+  PlanarCodec decoder(n, stream, layout, compression::kCodecNative, 0);
+  backend::hip::PlanarWindowBudget budget;
+  budget.direction = .001;
+  budget.norm_lo = .9;
+  budget.norm_hi = 1.1;
+  budget.affine_direction = budget.stage_gain_cap = .001L;
+  budget.affine_slope = .002L;
+  const backend::hip::NativeInputStats stats[] = {
+      {0., 0, 0, 0, 6, 1}, {n*.0625, 0, n, 1, 13, 0},
+      {0., 0, 0, 0, 6, 1}, {n*.25, 1, n, 1, 19, 0}};
+  REQUIRE(codec.prepare_budget_encode_batch({zero.input(), re.input(), zero.input(), im.input()},
+                                             budget, nullptr, nullptr, stats) == 2);
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto encoded = codec.encode_prepared(i);
+    if (i%2 == 0) {
+      CHECK(encoded.meta.codec == compression::kCodecZero);
+      continue;
+    }
+    REQUIRE(encoded.meta.codec == compression::kCodecNative);
+    CHECK(encoded.stats.prepared_quality);
+    CHECK(encoded.quality.moments.n == stats[i].norm);
+    DeviceTestBuffer<unsigned char> packet(encoded.meta.payload_len);
+    REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, encoded.meta.payload_len,
+                           hipMemcpyDeviceToDevice, stream) == hipSuccess);
+    decoder.decode(encoded.meta, packet.pointer, dst.view());
+    const auto decoded = dst.read(stream);
+    double e = 0.;
+    const auto& original = i == 1 ? real : imaginary;
+    for (std::size_t j = 0; j < n; ++j)
+      e += std::norm(std::complex<double>(decoded[j]) - std::complex<double>(original[j]));
+    CHECK(std::abs(e-encoded.quality.moments.e) <= 1e-10 * (1. + e));
+    CHECK(std::all_of(decoded.begin(), decoded.end(), [i](C v) {
+      return i == 1 ? v.imag() == 0.f : v.real() == 0.f;
+    }));
+  }
+}

@@ -177,11 +177,14 @@
 
   std::size_t prepare_budget_batch(const std::vector<ConstComplexView>& inputs,
                                    const PlanarWindowBudget& budget,
-                                   void (*after_submit)(void*), void* user) {
+                                   void (*after_submit)(void*), void* user,
+                                   const NativeInputStats* screened) {
     if (inputs.empty()) return 0;
     if (multichunk) return prepare_multichunk_batch(inputs, budget, after_submit, user);
     if (current_prepared || next_prepared != prepared_count)
       throw std::logic_error("compqsim: unfinished budget-only window");
+    if (screened && (workspace_layout != WorkspaceLayout::kAoS || n != (1u << 16)))
+      throw std::logic_error("compqsim: invalid shared input statistics geometry");
     // Keep the same offer through nomination, retries and final writeback.
     window_budget = budget;
     check_budget_output = false;
@@ -192,11 +195,13 @@
     BudgetHandoff handoff{after_submit, user};
     const auto early_submit = after_submit ? &BudgetHandoff::after_first_submit : nullptr;
     void* submit_user = early_submit ? static_cast<void*>(&handoff) : user;
+    std::array<Reduction, PlanarCodec::kNativeBatchBlocks> density_scans;
+    const Reduction* known = nullptr;
     const auto exact = [&] {
       next_prepared = prepared_count;
       // The existing prepared path preserves canonical Zero and Raw at a
       // disabled grid. It does not submit compression with a zero step.
-      return prepare_batch_impl(inputs, 0., early_submit, submit_user);
+      return prepare_batch_impl(inputs, 0., early_submit, submit_user, known);
     };
     if (!batch_width || inputs.size() > batch_width ||
         !(window_budget.direction > 0. && window_budget.direction < 1. &&
@@ -205,23 +210,22 @@
       return exact();
     credit_safe_half=0.f;
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
-      return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_scratch);
+      return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_scratch, screened);
     });
     if (plan.screened) {
       live_quote_screen_skipped=true;
       return 0;
     }
-    if (!(plan.half > 0.f)) return exact();
-    std::array<Reduction, PlanarCodec::kNativeBatchBlocks> density_scans;
-    // Both paths use the same AoS density scan. It computes no
-    // pitch-dependent range result and does not set per-block bounds.
+    // Nomination has already classified every block, even if the grid failed.
     for (std::size_t i = 0; i < inputs.size(); ++i) density_scans[i] = prepared[i].scan;
+    known = density_scans.data();
+    if (!(plan.half > 0.f)) return exact();
     std::size_t planes = 0;
     float last_half=0.f;
     const auto attempt = [&](float half) -> bool {
       last_half=half;
       planes = prepare_batch_impl(inputs, half, early_submit, submit_user,
-                                  density_scans.data());
+                                  known, screened);
       const bool valid = certify_budget_window();
       if (!valid) {
         next_prepared = prepared_count;
@@ -315,7 +319,7 @@
     if (scan.flags[0] || scan.flags[1] || !normalize_bound(block.bound, eb))
       return raw(input, stats);
     const auto index = block.packet_index;
-    if (index < 0 || block.packet_check.invalid_header) {
+    if (index < 0 || block.invalid_header) {
       return raw(input, stats);
     }
 

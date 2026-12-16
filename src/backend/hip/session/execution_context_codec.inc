@@ -124,7 +124,7 @@
     auto* codec=codecs_.codec();
     if (screen) codec->configure_live_quote_screen(candidate_bytes);
     const auto planes=codec->prepare_budget_encode_batch(
-        encode_window_.inputs,encode_window_.budget,nullptr,nullptr);
+        encode_window_.inputs,encode_window_.budget,nullptr,nullptr,structure_codec_->scanned_inputs());
     if (screen) {
       const bool skip=codec->live_quote_screen_skipped();
       codec->configure_live_quote_screen(0);
@@ -136,11 +136,13 @@
     return packet.bytes;
   }
 
-  std::size_t prepare_window_codec(const BlockId* ids, void (*after_submit)(void*), void* user) {
+  std::size_t prepare_window_codec(const BlockId* ids, std::size_t consecutive,
+                                   void (*after_submit)(void*), void* user) {
     auto& window=encode_window_;
     window.quote={};
     window.budget=planar_window_budget();
     window.use_structure=false;
+    const backend::hip::NativeInputStats* screened=nullptr;
     if (batch_width_ && structure_codec_) {
       auto& structure=*structure_codec_;
       structure.configure_real_residual(window.budget.stage_gain_cap,window.budget.credit);
@@ -148,7 +150,8 @@
       // 两步编排:generate(筛选+模板候选)→ 本层 generic 报价 →
       // finish(比价/real/统计在 codec 内)。结构结果的账本复核与
       // generic 包的丢弃/复用仍在下方统一处置。
-      const auto candidate=structure.generate_candidate(window.inputs,ids);
+      const auto candidate=structure.generate_candidate(window.inputs,ids,consecutive);
+      screened=structure.scanned_inputs();
       const std::uint64_t quoted=
           candidate ? prepare_structure_budget_stock(candidate->structure_bytes) : 0;
       window.use_structure=structure.finish_candidate(quoted);
@@ -181,7 +184,7 @@
       if (after_submit) after_submit(user);
       return window.inputs.size();
     }
-    return codecs_.codec()->prepare_budget_encode_batch(window.inputs,window.budget,after_submit,user);
+    return codecs_.codec()->prepare_budget_encode_batch(window.inputs,window.budget,after_submit,user,screened);
   }
 
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,
@@ -203,13 +206,15 @@
     [[maybe_unused]] const auto prior_host_submit = host_submit_ms_;
     ensure_device_window();
     ensure_native_codec();
-    if (first_rank + count > quality_state_.blocks_per_group())
+    const auto group_size = quality_state_.blocks_per_group();
+    if (first_rank >= group_size || count > group_size - first_rank)
       throw std::logic_error("compqsim: encode batch outside bound group");
     window.inputs.clear();
     window.inputs.reserve(count);
     for (std::uint64_t offset = 0; offset < count; ++offset)
       window.inputs.push_back(backend::hip::as_const(slot_view(first_rank + offset)));
-    const auto streams=prepare_window_codec(ids,after_submit,user);
+    const auto streams=prepare_window_codec(ids,std::min(remaining,group_size-first_rank),
+                                            after_submit,user);
     if (banks_->current_bank() != bank || banks_->gate_submission_active())
       throw std::logic_error("compqsim: gate callback did not restore the encoding workspace");
     stats_.native_batched_encode_streams += streams;

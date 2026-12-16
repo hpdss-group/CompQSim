@@ -48,8 +48,6 @@ Initial pattern_initial(pattern::Moments m) {
 }
 
 
-enum class TemplateScreen { kSkipped, kRejected };
-
 struct TemplateEngine {
   TemplateEngine(std::size_t count, hipStream_t stream,
                  std::vector<compression::TemplateHintRecipe> template_hints)
@@ -84,7 +82,7 @@ struct TemplateEngine {
   }
 
   static std::uint64_t host_bytes(std::size_t count) {
-    return sizeof(TemplateEngine) + count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) +
+    return count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) +
         sizeof(unsigned) + sizeof(pattern::Selection) + sizeof(pattern::Moments) +
         sizeof(pattern::ReloadItem));
   }
@@ -109,18 +107,33 @@ struct TemplateEngine {
   // 本函数与 pack() 之间完成,引擎不再回调上层。
   std::optional<std::uint64_t> propose(const float2* source, unsigned blocks,
                                        NativeStructureCodec::Offer offer, const BlockId* ids,
-                                       TemplateScreen screen) {
-    if (screen == TemplateScreen::kRejected) {
-      return std::nullopt;
-    }
-    pattern::launch_sparse_constant(source,blocks,simple.data,queue);
-    pinned::check(hipGetLastError());
-    get(h_simple.data(),simple.data,blocks);
-    wait();
+                                       const pattern::screen_detail::Moments* peak_tiles) {
     const auto local_ok = [offer](pattern::Moments m) {
       return m.n > 0. && std::isfinite(m.n) && std::isfinite(m.q) && std::isfinite(m.mr) &&
           std::isfinite(m.mi) && std::isfinite(m.e) && accepts(pattern_initial(m),offer);
     };
+    // If one entry carries over 99% of the energy, the projection onto a
+    // constant retains at most (1/sqrt(65536)+sqrt(.01))^2 < .011 of it.
+    bool ready = false;
+    if (peak_tiles && offer.norm_lo >= .5) {
+      using namespace pattern::screen_detail;
+      hipLaunchKernelGGL(single_anchor, dim3(blocks), dim3(kThreads), 0, queue, source,
+                         peak_tiles, simple.data);
+      pinned::check(hipGetLastError());
+      get(h_simple.data(), simple.data, blocks);
+      wait();
+      ready = true;
+      for (unsigned i = 0; i < blocks; ++i) {
+        const auto& row = h_simple[i];
+        ready &= row.valid && (!row.nonzero || local_ok(pattern::sparse_prefix(row.sparse, 1)));
+      }
+    }
+    if (!ready) {
+      pattern::launch_sparse_constant(source, blocks, simple.data, queue);
+      pinned::check(hipGetLastError());
+      get(h_simple.data(), simple.data, blocks);
+      wait();
+    }
     bool fit_more = false;
     for (unsigned i = 0; i < blocks; ++i) {
       const auto& proposals = h_simple[i];

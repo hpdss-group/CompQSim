@@ -206,3 +206,48 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
     CHECK(present->structure_bytes == candidate->structure_bytes);
   }
 }
+
+TEST_CASE("structure screen respects contiguous group and stage boundaries",
+          "[hip][codec][structure]") {
+  HipContext context;
+  const auto stream = context.stream();
+  constexpr std::size_t n = 1u << 16;
+  std::vector<float2> input(4*n);
+  input[257] = {1.f, 0.f};
+  input[n+65535] = {0.f, 2.f};
+  input[2*n] = {-0.f, 0.f};
+  for (std::size_t i = 3*n; i < 4*n; ++i) input[i] = {i&1u ? -1.f : 1.f, 0.f};
+  DeviceTestBuffer<float2> device(input.size());
+  device.upload(input, stream);
+  NativeStructureCodec codec(2, stream, {}, false);
+  NativeStructureCodec::Offer offer{0.01, 0.9, 1.1};
+  codec.configure(offer, 0);
+  const compqsim::BlockId ids[] = {0, 1};
+  const auto at = [&](std::size_t b) {
+    return compqsim::backend::hip::ConstComplexView{device.pointer + n*b, nullptr, nullptr};
+  };
+  REQUIRE(codec.generate_candidate({at(0)}, ids, 4));
+  REQUIRE(codec.scanned_inputs());
+  CHECK(codec.scanned_inputs()[0].norm == 1.);
+  REQUIRE(codec.finish_candidate(0));
+  REQUIRE(codec.generate_candidate({at(1), at(2)}, ids, 3));
+  REQUIRE(codec.scanned_inputs());
+  CHECK(codec.scanned_inputs()[0].norm == 4.);
+  CHECK(codec.scanned_inputs()[0].imag != 0);
+  CHECK(codec.scanned_inputs()[1].live == 0);
+  CHECK((codec.scanned_inputs()[1].support_flags & 1u) != 0);
+  REQUIRE(codec.finish_candidate(0));
+
+  SECTION("use the tail of the previous screen once") {
+    CHECK_FALSE(codec.generate_candidate({at(3)}, ids, 1));
+    CHECK(codec.scanned_inputs()[0].live == n);
+    CHECK_FALSE(codec.finish_candidate(0));
+  }
+  SECTION("stage change invalidates lookahead at the same address") {
+    device.upload(std::vector<float2>(input.size()), stream);
+    codec.configure(offer, 1);
+    CHECK_FALSE(codec.generate_candidate({at(3)}, ids, 1));
+    CHECK(codec.scanned_inputs()[0].live == 0);
+    CHECK(codec.scanned_inputs()[0].norm == 0.);
+  }
+}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <hip/hip_runtime_api.h>
 
@@ -35,10 +36,11 @@ class BatchCodecF32 final {
   // The optional device preview is disjoint and uses the decoded slot stride.
   // enable_dither_grid is the per-submit dithered-grid choice (only takes
   // effect together with a preview); callers pass it explicitly instead of
-  // relying on ambient thread-local state.
+  // relying on ambient thread-local state. Optional support packs the four
+  // zero/active component flags per packet. Zero requests the device scan.
   void submit_compression(const float* input, void* packets, std::size_t count,
                           float bound, float* encoded_preview,
-                          bool enable_dither_grid = false);
+                          bool enable_dither_grid = false, std::uint64_t support = 0);
   // With deferral, zero length requests a caller-owned exact fallback.
   void finish_compression(std::size_t* lengths, bool defer_invalid_extent = false);
   void submit_decompression(const void* packets, const std::size_t* lengths,

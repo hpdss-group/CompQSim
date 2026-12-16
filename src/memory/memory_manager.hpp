@@ -61,7 +61,8 @@ struct HostUsage {
   std::uint64_t external_bytes = 0;
   std::uint64_t metadata_bytes = 0;
 
-  std::uint64_t occupied_bytes() const noexcept {
+  std::uint64_t occupied_bytes(std::uint64_t pending = 0,
+                               std::uint64_t metadata = 0) const noexcept {
     constexpr auto max = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t total = 0;
     const auto add = [&total](std::uint64_t value) {
@@ -71,6 +72,8 @@ struct HostUsage {
     add(reserved_idle_retained);
     add(external_bytes);
     add(metadata_bytes);
+    add(pending);
+    add(metadata);
     return total;
   }
 };

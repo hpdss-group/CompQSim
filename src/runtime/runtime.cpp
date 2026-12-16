@@ -24,12 +24,13 @@ void check_host_budget(const Options& options,
     return;
   }
   auto& manager = memory::MemoryManager::instance();
-  const std::uint64_t meta_overhead = block_count * memory::kBlockMetaOverheadBytes;
-  const auto total_required = [&] {
-    const memory::HostUsage host = manager.host_usage();
-    return host.occupied_bytes() + pending_bytes + meta_overhead;
-  };
   const std::uint64_t budget = options.host_memory_budget_mb << 20;
+  if (block_count > budget / memory::kBlockMetaOverheadBytes)
+    throw_invalid("host memory budget exceeded by block metadata");
+  const auto meta_overhead = block_count * memory::kBlockMetaOverheadBytes;
+  const auto total_required = [&] {
+    return manager.host_usage().occupied_bytes(pending_bytes, meta_overhead);
+  };
   if (total_required() <= budget) {
     return;
   }
@@ -52,6 +53,8 @@ void initialize_state(CompressedState& state, const Options& options,
   [[maybe_unused]] const auto t0 = profile_now();
   const auto& layout = state.layout();
   auto& manager = memory::MemoryManager::instance();
+  // Include the local record for each zero block, without charging for dense payloads.
+  check_host_budget(options, 0, state.initial_block_count());
   for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
     const BlockId id = state.initial_block_id(k);
     compression::CompressedBlock block;

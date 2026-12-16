@@ -27,6 +27,15 @@
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 
+TEST_CASE("Pending payload and block records cannot wrap host usage", "[memory][contract]") {
+  compqsim::memory::HostUsage usage;
+  usage.reserved_in_use = 1;
+  constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+  CHECK(usage.occupied_bytes(10, 20) == 31);
+  CHECK(usage.occupied_bytes(max, 0) == max);
+  CHECK(usage.occupied_bytes(10, max - 10) == max);
+}
+
 namespace mem = compqsim::memory;
 using compqsim::BufferHandle;
 using compqsim::MemoryTier;

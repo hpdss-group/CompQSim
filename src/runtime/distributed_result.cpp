@@ -172,6 +172,13 @@ struct SimulationResult::Impl {
   ~Impl() {
     memory::MemoryManager::instance().note_external_host_usage(cache_key(), 0);
     memory::MemoryManager::instance().note_external_host_usage(index_key(), 0);
+    if (index_reservation_active_) {
+      // Construction failed after the reservation but before settlement:
+      // clear the reservation exactly once here (the success path clears
+      // the flag at settlement, so this never double-clears).
+      memory::MemoryManager::instance().note_external_host_usage(
+          reservation_key("index"), 0);
+    }
   }
 
   CompressedState state;
@@ -202,13 +209,15 @@ struct SimulationResult::Impl {
   }
   std::string cache_key() const { return "querycache:" + std::to_string(run_id); }
   std::string index_key() const { return "queryindex:" + std::to_string(run_id); }
-  // 索引占用计账:桶数组 + 条目 + 每 owner 序列向量容量(节点管理开销
-  // 按条目粗略上界计入);空索引不计费。
+  bool index_reservation_active_ = false;
+  // 索引占用计账:远程记录向量容量 + 桶数组 + 条目 + 每 owner 序列向量
+  // 容量(节点管理开销按条目粗略上界计入);空索引不计费。
   std::uint64_t index_host_bytes() const {
     if (remote_aliases.empty()) return 0;
     std::uint64_t bytes =
+        remote_aliases.capacity() * sizeof(orbit_alias_table::Record) +
         (remote_alias_by_id.bucket_count() + remote_aliases_by_owner.bucket_count()) *
-        sizeof(void*);
+            sizeof(void*);
     bytes += remote_alias_by_id.size() * (sizeof(BlockId) + sizeof(std::size_t) + 32);
     for (const auto& [owner, positions] : remote_aliases_by_owner) {
       static_cast<void>(owner);
@@ -217,16 +226,40 @@ struct SimulationResult::Impl {
     }
     return bytes;
   }
+  // Conservative upper bound for index_host_bytes() at `count` remote
+  // records, used for the pre-build reservation: bucket arrays after
+  // reserve(count) stay below 2*count+16 buckets in libstdc++, distinct
+  // owners are at most count, and per-owner position capacities grow
+  // geometrically (< 2x their sizes, plus slack).
+  static std::uint64_t index_host_bytes_upper_bound(std::size_t count) {
+    if (count == 0) return 0;
+    const std::uint64_t n = count;
+    const std::uint64_t buckets = 2 * n + 16;
+    return n * sizeof(orbit_alias_table::Record) +
+           2 * buckets * sizeof(void*) +
+           n * (sizeof(BlockId) + sizeof(std::size_t) + 32) +
+           n * (sizeof(BlockId) + sizeof(std::vector<std::size_t>) + 32) +
+           (2 * n + 16) * sizeof(std::size_t);
+  }
   void build_remote_index() {
-    if (remote_aliases.empty()) return;
-    remote_alias_by_id.reserve(remote_aliases.size());
-    remote_aliases_by_owner.reserve(remote_aliases.size());
-    for (std::size_t i = 0; i < remote_aliases.size(); ++i) {
-      remote_alias_by_id.emplace(remote_aliases[i].alias, i);
-      remote_aliases_by_owner[remote_aliases[i].owner].push_back(i);
+    if (!remote_aliases.empty()) {
+      remote_alias_by_id.reserve(remote_aliases.size());
+      remote_aliases_by_owner.reserve(remote_aliases.size());
+      for (std::size_t i = 0; i < remote_aliases.size(); ++i) {
+        remote_alias_by_id.emplace(remote_aliases[i].alias, i);
+        remote_aliases_by_owner[remote_aliases[i].owner].push_back(i);
+      }
+      memory::MemoryManager::instance().note_external_host_usage(index_key(),
+                                                                 index_host_bytes());
     }
-    memory::MemoryManager::instance().note_external_host_usage(index_key(),
-                                                               index_host_bytes());
+    if (index_reservation_active_) {
+      // Settlement handover: the long-term index registration above and the
+      // reservation release happen together; actual index bytes are by
+      // construction within the reserved upper bound.
+      memory::MemoryManager::instance().note_external_host_usage(
+          reservation_key("index"), 0);
+      index_reservation_active_ = false;
+    }
   }
   // Queries are serial SPMD calls on one result: leases with the same tag never
   // overlap, so result identity + tag is a sufficient external-accounting key.
@@ -340,6 +373,27 @@ SimulationResult make_simulation_result(CompressedState&& state,
     const auto local = orbit_alias_table::records_of(impl->state);
     const auto all = impl->state.shard_size() > 1
         ? gather_orbit_alias_records(local) : local;
+    std::size_t remote_count = 0;
+    for (const auto& alias : all) {
+      if (impl->distribution.holder(alias.alias) != impl->distribution.holder(alias.owner))
+        ++remote_count;
+    }
+    // Reserve the construction peak before the long-term structures grow:
+    // the local/all temporaries coexist with the remote vector and the
+    // index maps until this scope exits. Settlement by actual capacity
+    // happens in build_remote_index (same handover point); a budget
+    // failure here throws invalid_argument into simulate()'s existing
+    // execution-failure Abort boundary -- no new budget negotiation.
+    const std::uint64_t reservation =
+        (local.capacity() + all.capacity()) * sizeof(orbit_alias_table::Record) +
+        SimulationResult::Impl::index_host_bytes_upper_bound(remote_count);
+    if (reservation != 0) {
+      memory::MemoryManager::instance().note_external_host_usage(
+          impl->reservation_key("index"), reservation);
+      impl->index_reservation_active_ = true;
+      check_host_budget(options, 0, 0);
+    }
+    impl->remote_aliases.reserve(remote_count);
     for (const auto& alias : all) {
       if (impl->distribution.holder(alias.alias) != impl->distribution.holder(alias.owner))
         impl->remote_aliases.push_back(alias);

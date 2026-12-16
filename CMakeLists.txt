@@ -589,8 +589,19 @@ if(COMPQSIM_WITH_TESTS)
     add_test(NAME mpi_query_empty_shard_norm
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
               $<TARGET_FILE:compqsim_query_budget_success_driver> empty-rank)
+    add_test(NAME mpi_query_alias_index
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+              $<TARGET_FILE:compqsim_query_budget_success_driver> alias-index)
+    add_test(NAME mpi_query_alias_index_np1
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 1
+              $<TARGET_FILE:compqsim_query_budget_success_driver> alias-index)
+    add_test(NAME mpi_query_alias_index_over_budget
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 2
+              $<TARGET_FILE:compqsim_query_budget_success_driver> alias-index-over-budget)
     set_tests_properties(mpi_query_batch_budget mpi_query_batch_over_budget
-                         mpi_query_budget_reuse mpi_query_empty_shard_norm PROPERTIES
+                         mpi_query_budget_reuse mpi_query_empty_shard_norm
+                         mpi_query_alias_index mpi_query_alias_index_np1
+                         mpi_query_alias_index_over_budget PROPERTIES
       LABELS "premerge;mpi;budget" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
       ENVIRONMENT "${_compqsim_mpi_test_env20}")
     # Window persistent-admission boundary: the retired publish-order vector

@@ -10,10 +10,16 @@
 //   cache-reuse      (np=2): non-holder broadcast reuses retained capacity
 //   empty-rank       (np=2): a rank with no local block does not reserve dense
 //                            scratch for norm()/z_expectation()
+//   alias-index      (np=1/2): remote-alias index settles by actual capacity
+//                            (record vector included), two results coexist and
+//                            die in reverse order, remote amplitude resolves
+//   alias-index-over-budget (np=2): the pre-build reservation must reject
+//                            under a full budget and leave no accounting behind
 //
 // Success modes return 0 only when every query returns the expected value.
 #include <cmath>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -24,6 +30,7 @@
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
 #include "runtime/result_factory.hpp"
+#include "state/orbit_alias_table.hpp"
 #include "runtime/runtime.hpp"
 
 using namespace compqsim;
@@ -209,6 +216,112 @@ int run_empty_rank(const ExecutionSessionInfo& info) {
   return 0;
 }
 
+SimulationResult make_alias_result(const ExecutionSessionInfo& info) {
+  const StateLayout layout(5, 2);  // 8 blocks, 4 amplitudes each
+  Options options;
+  options.codec = compression::kCodecNative;
+  options.host_memory_budget_mb = 1;
+  const std::uint64_t run_id = communication::allocate_run_id();
+  CompressedState state(layout, info.rank, info.size, run_id);
+  for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+    if (static_cast<int>(id % static_cast<BlockId>(info.size)) != info.rank) continue;
+    if (id == 0 || (info.size == 2 && id == 1)) {
+      publish_raw(state, id, layout, 0);  // owner block, amplitude 0 = 1
+      continue;
+    }
+    compression::CompressedBlock block;
+    block.id = id;
+    block.meta.codec = compression::kCodecOrbitAlias;
+    block.meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
+    block.meta.payload_len = 0;
+    const BlockId owner = info.size == 2 ? static_cast<BlockId>(id % 2 == 0 ? 1 : 0) : 0;
+    block.meta.params = compression::OrbitAliasParams{owner, 0, 0, 0};
+    state.publish(std::move(block));
+  }
+  return make_simulation_result(std::move(state),
+                                StageDistribution::initial(layout, info.size), 0.0,
+                                RunStats{}, options, run_id);
+}
+
+int run_alias_index(const ExecutionSessionInfo& info) {
+  if (info.size != 1 && info.size != 2) return 2;
+  auto& manager = memory::MemoryManager::instance();
+  const std::uint64_t baseline = manager.external_host_bytes();
+  std::uint64_t index_bytes = 0;
+  {
+    auto result = make_alias_result(info);
+    index_bytes = manager.external_host_bytes() - baseline;
+    if (info.size == 2) {
+      // Six remote records on every rank (3 aliases referencing owner 1 on
+      // rank 0, 3 referencing owner 0 on rank 1). Lower bound from the
+      // accounting formula: record capacities + bucket arrays (>= count
+      // buckets each) + entries + the single-owner position vector. The
+      // pre-fix formula omitted the record vector and stayed below this.
+      constexpr std::uint64_t count = 6;
+      const std::uint64_t minimum =
+          count * sizeof(orbit_alias_table::Record) + 2 * count * sizeof(void*) +
+          count * (sizeof(BlockId) + sizeof(std::size_t) + 32) +
+          (sizeof(BlockId) + sizeof(std::vector<std::size_t>) + 32) +
+          count * sizeof(std::size_t);
+      if (index_bytes < minimum) {
+        std::fprintf(stderr, "[rank %d] alias-index bytes %llu < minimum %llu\n", info.rank,
+                     static_cast<unsigned long long>(index_bytes),
+                     static_cast<unsigned long long>(minimum));
+        return 3;
+      }
+      // Remote alias block 2 resolves through owner block 1 (amp 0 = 1).
+      const Amplitude amp = result.amplitude(2 * 4);
+      if (std::abs(amp.real() - 1.0) > 1e-6 || std::abs(amp.imag()) > 1e-6) {
+        std::fprintf(stderr, "[rank %d] alias-index amp=%g+%g\n", info.rank, amp.real(), amp.imag());
+        return 4;
+      }
+    } else if (index_bytes != 0) {
+      std::fprintf(stderr, "[rank %d] single-rank index bytes %llu != 0\n", info.rank,
+                   static_cast<unsigned long long>(index_bytes));
+      return 3;
+    }
+  }
+  if (manager.external_host_bytes() != baseline) return 5;
+  // Two results alive at once, destroyed in reverse order: each settlement
+  // is registered (and cleared) exactly once per result.
+  {
+    auto first = make_alias_result(info);
+    const std::uint64_t one = manager.external_host_bytes() - baseline;
+    if (one != index_bytes) return 6;
+    {
+      auto second = make_alias_result(info);
+      if (manager.external_host_bytes() != baseline + 2 * one) return 7;
+    }
+    if (manager.external_host_bytes() != baseline + one) return 8;
+  }
+  if (manager.external_host_bytes() != baseline) return 9;
+  std::fprintf(stderr, "[rank %d] QUERY-BUDGET-SUCCESS mode=alias-index bytes=%llu\n",
+               info.rank, static_cast<unsigned long long>(index_bytes));
+  return 0;
+}
+
+int run_alias_index_over_budget(const ExecutionSessionInfo& info) {
+  if (info.size != 2) return 2;
+  auto& manager = memory::MemoryManager::instance();
+  constexpr std::uint64_t pad = std::uint64_t{1} << 20;
+  manager.note_external_host_usage("probe:alias-pad", pad);
+  bool rejected = false;
+  try {
+    auto result = make_alias_result(info);
+    static_cast<void>(result);
+  } catch (const std::invalid_argument& e) {
+    rejected = std::string(e.what()).find("host memory budget exceeded") != std::string::npos;
+  }
+  const std::uint64_t remaining = manager.external_host_bytes();
+  const bool sets_empty = manager.sets_empty();
+  manager.note_external_host_usage("probe:alias-pad", 0);
+  if (!rejected) return 3;
+  if (remaining != pad) return 4;  // reservation cleared on the failure path
+  if (!sets_empty) return 5;       // failed construction destroyed its state set
+  std::fprintf(stderr, "[rank %d] QUERY-BUDGET-SUCCESS mode=alias-index-over-budget\n", info.rank);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -225,8 +338,15 @@ int main(int argc, char** argv) {
     rc = run_cache_reuse(info);
   } else if (mode == "empty-rank") {
     rc = run_empty_rank(info);
+  } else if (mode == "alias-index") {
+    rc = run_alias_index(info);
+  } else if (mode == "alias-index-over-budget") {
+    rc = run_alias_index_over_budget(info);
   } else {
-    std::fprintf(stderr, "usage: %s <batch|batch-over-budget|cache-reuse|empty-rank>\n", argv[0]);
+    std::fprintf(stderr,
+                 "usage: %s <batch|batch-over-budget|cache-reuse|empty-rank|alias-index|"
+                 "alias-index-over-budget>\n",
+                 argv[0]);
   }
   finalize_execution_session();
   return rc;

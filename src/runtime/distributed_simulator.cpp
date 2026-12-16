@@ -393,16 +393,19 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       merged.native_batch_capacity_blocks = std::uint64_t(times[kTimes]);
       merged.native_max_submitted_batch_blocks = std::uint64_t(times[kTimes + 1]);
     } else {
-      // Raw: attempted_groups 已由流水线逐组计数(与 lossy 同源,不重算);
+      // Raw: attempted_groups 由流水线按 executor 本 rank 计数,与 lossy
+      // 同样求和归约(否则多 rank 下仅为本 rank 局部组数);
       // gate-plan hits 与 lossy 同样归约;此处已过 execute_distributed,
       // 全体 rank 到达同一集体。
       constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
-      std::uint64_t hits[kHits];
+      std::uint64_t hits[kHits + 1];
       for (std::size_t i = 0; i < kHits; ++i)
         hits[i] = merged.gate_plan_hits.*(kGatePlanHitFields[i]);
-      communication::allreduce_sum_u64_span(hits, kHits);
+      hits[kHits] = merged.attempted_groups;
+      communication::allreduce_sum_u64_span(hits, kHits + 1);
       for (std::size_t i = 0; i < kHits; ++i)
         merged.gate_plan_hits.*(kGatePlanHitFields[i]) = hits[i];
+      merged.attempted_groups = hits[kHits];
     }
     if constexpr (kProfiling) {
       reduce_global_stats(merged);

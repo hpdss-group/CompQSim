@@ -82,11 +82,14 @@ case "$tier" in
       echo "run_tests: 未找到 MPI 启动器 mpirun(PATH=$PATH);请安装 MPI 并加入 PATH(或确认 /opt/mpi/bin/mpirun 存在)" >&2
       exit 1
     fi
-    # hip-debug 为 ASan 构建:未设 ASAN_OPTIONS 时默认开启泄漏检测,
-    # MPI/HSA 第三方库的导出泄漏会淹没本库结论;需要时显式设置
-    # ASAN_OPTIONS=detect_leaks=0(脚本不代为修改该语义)。
+    # hip-debug 为 ASan 构建:DTK ASan 的 suppressions 解析不可用且第三方
+    # 运行时(MPI/PMIx/libhsa/libgalaxyhip)保留分配至进程退出、部分栈被截断,
+    # 泄漏检测输出在本环境不可行动(见 premerge 实测)。未设 ASAN_OPTIONS
+    # 时默认关闭泄漏检出(其余 ASan 检查不变);需要查本库泄漏时显式设置
+    # ASAN_OPTIONS=detect_leaks=1 运行并自行甄别第三方栈。
     if [[ -z "${ASAN_OPTIONS:-}" ]]; then
-      echo "run_tests: 提示: 未设置 ASAN_OPTIONS,hip-debug 将按默认开启泄漏检测" >&2
+      export ASAN_OPTIONS=detect_leaks=0
+      echo "run_tests: 未设置 ASAN_OPTIONS,hip-debug 默认 detect_leaks=0(第三方运行时保留分配不可检出归因;显式设置 ASAN_OPTIONS 可覆盖)" >&2
     fi
     ;;
 esac

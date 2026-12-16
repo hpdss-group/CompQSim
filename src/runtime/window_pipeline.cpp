@@ -193,7 +193,8 @@ std::vector<compression::CompressedBlock> compute_window_group(
       }
     }
     trace_group("EXEC", stage_index, g, me, trace_path);
-    ++stats.attempted_groups;
+    // attempted_groups is counted at the window completion boundary in
+    // run_window_pipeline (see below), not per local group here.
     if constexpr (kProfiling) {
       stats.groups++;
     }
@@ -527,6 +528,22 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
             source_retirement->consume(it.block_id(group, slot));
       } else if (!controlled) {
         for (const BlockId id : flow.sent_ids) state.retract(id);
+      }
+      // Window completion boundary (outputs published, sources retired):
+      // controlled stages count this rank's single executed group and the
+      // lossy reduction in simulate() sums those local counts; rejected
+      // trials therefore still count. Raw instead adds the full admitted
+      // window width on every rank: windows partition each stage's groups
+      // (contiguous cursor advance, WindowScheduler contract) and every
+      // rank shares the same completed window descriptors, so each rank
+      // accumulates the identical global total and no Raw sum is needed.
+      // Each group is computed exactly once -- compute_window_group runs
+      // once per window with at most one local group, and a failure
+      // propagates to Abort rather than retrying the group.
+      if (controlled) {
+        if (local_group) ++stats.attempted_groups;
+      } else {
+        stats.attempted_groups += window.group_count();
       }
       if constexpr (kProfiling) {
         stats.host_peak_transient_bytes =

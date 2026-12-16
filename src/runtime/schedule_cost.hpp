@@ -123,7 +123,9 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const auto flip = masks[i].known ? masks[i].flip & outer : 0;
     const double live = std::ldexp(1., support.projected_bits(inner | ((std::uint64_t{1} << b) - 1)));
     const double active = std::ceil(live * share);
-    const auto run = std::min(active, active_run(outer, prior, ranks == 1 ? flip : 0));
+    // Without a second bank every group must drain before the next reload.
+    const auto run = overlap ? std::min(active, active_run(outer, prior, ranks == 1 ? flip : 0))
+                             : 1.;
     const double moved = i ? moved_fraction(previous_outer, outer, ranks) : 0.;
     previous_outer = outer;
     const double bytes = std::ldexp(8., w);

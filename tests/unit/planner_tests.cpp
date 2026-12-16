@@ -626,6 +626,25 @@ TEST_CASE("First-run pipeline exposes the producer handoff and the last drain") 
   CHECK(active_run(0b1101, 0b1101, 0) == 8);
 }
 
+#if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("Single-bank plans cannot claim overlap even with consecutive active groups", "[planner]") {
+  CircuitBuilder cb(32);
+  for (unsigned i = 0; i < 32; ++i) cb.ry(0.313, i);
+  const auto circuit = cb.build();
+  Options options;
+  options.group_qubits = 26;
+  for (unsigned ranks : {1u, 2u, 3u}) {
+    const auto p = plan(circuit, options, ranks);
+    const auto bank = std::uint64_t{8} << compqsim::workspace_shape(p).qubits;
+    compqsim::schedule_cost::TrafficCache quotes;
+    const auto work = [&](std::uint64_t room) {
+      return compqsim::schedule_cost::estimate(circuit, p, {room, 0}, options, ranks, quotes).work;
+    };
+    CHECK(work(2 * bank - 1) > work(2 * bank));
+  }
+}
+#endif
+
 TEST_CASE("First-run scheduling prices movement and work on one scale") {
   using namespace compqsim::schedule_cost;
   CHECK(price({100, {0, 0}}) == 100.);

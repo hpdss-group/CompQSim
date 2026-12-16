@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -150,6 +151,48 @@ inline StageAliasSchedule stage_alias_schedule(
     result.local_xor = location.local_xor;
   }
   return result;
+}
+
+// The interleaved context reserves all alias storage before executing any stage.
+// Use the same geometry when pricing candidate plans and admitting the winner.
+struct AliasWorkspaceRequirement {
+  std::size_t blocks = 0;
+  bool owner_snapshot = false;
+  std::size_t reload_blocks = 0;
+};
+
+inline AliasWorkspaceRequirement alias_workspace_requirement(
+    const ExecutionPlan& plan, const WorkspaceShape& workspace, std::size_t ranks,
+    const std::vector<Mask>* masks) {
+  AliasWorkspaceRequirement req;
+  const auto b = plan.layout.block_qubits;
+  if (b > 16) return req;
+  if (!masks) {
+    // Standalone contexts without stage masks need the conservative footprint.
+    if (b == 16) {
+      req.blocks = std::size_t{1} << (workspace.qubits - b);
+      req.owner_snapshot = ranks == 1 && workspace.max_groups > 1;
+      req.reload_blocks = req.blocks;
+    }
+    return req;
+  }
+  bool may_reload = false;
+  for (std::size_t i = 0; i < plan.stages.size(); ++i) {
+    const auto& inner = plan.stages[i].inner;
+    const auto blocks = std::size_t{1} << inner.size();
+    // Only later stages can consume an alias, including cross-rank owners.
+    if (may_reload) req.reload_blocks = std::max(req.reload_blocks, blocks);
+    if (i >= masks->size()) continue;
+    const auto schedule = stage_alias_schedule(plan.layout, inner, (*masks)[i], i,
+                                               plan.stages.size(), static_cast<int>(ranks), true);
+    if (b == 16 && schedule.group_order && (schedule.group_xor || schedule.slot_xor)) {
+      req.blocks = std::max(req.blocks, blocks);
+      req.owner_snapshot |= schedule.group_xor != 0;
+      may_reload = true;
+    }
+    may_reload |= schedule.cross_card;
+  }
+  return req;
 }
 
 }  // namespace compqsim::pauli_orbit

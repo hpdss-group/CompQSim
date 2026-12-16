@@ -42,6 +42,7 @@ namespace compqsim {
 struct NativePlanLimits {
   std::uint64_t usable;  // after fixed scratch, before banks, aliases and packets
   std::size_t metadata_per_block;
+  std::size_t reload_per_block = 0;
 
   unsigned group_cap() const {
     // Two workspaces plus one group of packets or an orbit snapshot.

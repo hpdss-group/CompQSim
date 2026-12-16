@@ -645,6 +645,33 @@ TEST_CASE("Single-bank plans cannot claim overlap even with consecutive active g
 }
 #endif
 
+TEST_CASE("Alias admission reserves owners and only later reloads across ranks", "[planner]") {
+  using namespace compqsim::pauli_orbit;
+  ExecutionPlan p;
+  p.layout = compqsim::StateLayout(22, 16);
+  p.stages.resize(3);
+  p.stages[0].inner = {16};
+  p.stages[1].inner = {16, 17, 18};
+  p.stages[2].inner = {16, 17, 18, 19};
+  const auto workspace = compqsim::workspace_shape(p);
+  std::vector<Mask> masks{{1u << 18, 0, 0, true}, {1u << 16, 0, 0, true}};
+  const auto single = alias_workspace_requirement(p, workspace, 1, &masks);
+  CHECK(single.blocks == 8);
+  CHECK(single.owner_snapshot);
+  CHECK(single.reload_blocks == 16);
+  for (unsigned ranks : {2, 3, 5}) {
+    const auto remote = alias_workspace_requirement(p, workspace, ranks, &masks);
+    CHECK(remote.blocks == 0);
+    CHECK_FALSE(remote.owner_snapshot);
+    CHECK(remote.reload_blocks == 16);
+  }
+  masks = {{}, {}, {1u << 17, 0, 0, true}};
+  const auto last = alias_workspace_requirement(p, workspace, 2, &masks);
+  CHECK(last.blocks == 16);
+  CHECK_FALSE(last.owner_snapshot);
+  CHECK(last.reload_blocks == 0);
+}
+
 TEST_CASE("First-run scheduling prices movement and work on one scale") {
   using namespace compqsim::schedule_cost;
   CHECK(price({100, {0, 0}}) == 100.);

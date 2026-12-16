@@ -93,9 +93,17 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   const auto masks = pauli_orbit::stage_masks(circuit, p);
   const auto workspace = workspace_shape(p);
   const unsigned b = p.layout.block_qubits;
-  const double batch = std::ldexp(8., b + 5);  // 32 blocks of complex FP32
+  constexpr std::size_t batch_blocks = 32;
+  const double block = std::ldexp(8., b);
+  const double batch = block * batch_blocks;
   const double bank = std::ldexp(8., workspace.qubits);
-  const bool overlap = workspace.max_groups > ranks && 2 * bank <= limits.usable;
+  const bool lossy = options.fidelity_error_budget > 0.;
+  const auto alias = lossy ? pauli_orbit::alias_workspace_requirement(p, workspace, ranks, &masks)
+                           : pauli_orbit::AliasWorkspaceRequirement{};
+  const double reserved = alias.blocks * (limits.metadata_per_block + (alias.owner_snapshot ? block : 0.)) +
+                          std::min(alias.reload_blocks, batch_blocks) * limits.reload_per_block;
+  const double available = std::max(0., limits.usable - reserved);
+  const bool overlap = lossy && workspace.max_groups > ranks && 2 * bank <= available;
 
   Cost cost;
   const auto first = compression::ErrorController(options.fidelity_error_budget, p.stages.size(),
@@ -103,7 +111,6 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   const PacketModel packets{first.exact ? 0. : first.window.direction};
   Support support(p.layout.num_qubits);
   std::uint64_t prior = 0;
-  double snapshot = 0, metadata = 0;
   Residency pool[2];
   double tail = 0.;
   std::uint64_t previous_outer = 0;
@@ -131,19 +138,14 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const double bytes = std::ldexp(8., w);
     const double batches = std::max(1., bytes / batch);
     const auto quote = quotes.try_emplace({s.first_op, s.last_op}, 0.);
-    if (quote.second) quote.first->second = native_stage_traffic(s, p.layout, prior) / 32.;
+    if (quote.second) quote.first->second = native_stage_traffic(s, p.layout, prior) / double(batch_blocks);
     const double passes = quote.first->second;
     prior |= inner;
 
-    // Folded banks still overlap. The orbit comparison keeps its high water mark.
-    const bool paired = masks[i].known && (masks[i].flip >> b) &&
+    const bool paired = lossy && masks[i].known && (masks[i].flip >> b) &&
                         (ranks == 1 || flip || i + 1 == p.stages.size());
-    if (paired && (ranks == 1 || !flip)) {
-      metadata = std::max(metadata, std::ldexp(double(limits.metadata_per_block), w - b));
-      if (flip) snapshot = std::max(snapshot, bytes);
-    }
     const double banks = overlap && i < workspace.narrow_begin ? 2 * bank : bank;
-    const double room = std::max(0., limits.usable - banks - snapshot - metadata);
+    const double room = std::max(0., available - banks);
     for (auto j = s.first_op; j < s.last_op; ++j) support.apply(circuit.ops[j]);
     const auto shape = support.shape(b);
     // A sparse/constant template bypasses the quantizer. Dense input needs

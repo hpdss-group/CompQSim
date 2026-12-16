@@ -58,7 +58,6 @@ StageAssessment assess_stage(const CertifiedStageLimits& limits,
                              const compression::ErrorController& controller,
                              const compression::TrialProposal& proposal,
                              const compression::StageQuality& raw,
-                             std::uint64_t slots, bool limits_valid,
-                             bool stage_gain_enabled);
+                             std::uint64_t slots, bool limits_valid);
 
 }  // namespace compqsim::stage_fidelity

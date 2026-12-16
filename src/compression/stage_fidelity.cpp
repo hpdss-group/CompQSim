@@ -185,11 +185,10 @@ StageAssessment assess_stage(const CertifiedStageLimits& limits,
                              const compression::ErrorController& controller,
                              const compression::TrialProposal& proposal,
                              const compression::StageQuality& raw,
-                             std::uint64_t slots, bool limits_valid,
-                             bool stage_gain_enabled) {
+                             std::uint64_t slots, bool limits_valid) {
   namespace uw = compression::unified_window;
   StageAssessment result;
-  const bool stage_gain = stage_gain_enabled && !proposal.exact;
+  const bool stage_gain = !proposal.exact;
   const bool raw_packet = limits_valid && certified_stage_packet(limits, proposal, raw);
   const auto& m = raw.moments;
   const auto cap = stage_gain ?

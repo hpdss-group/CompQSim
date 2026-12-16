@@ -196,8 +196,7 @@
       next_prepared = prepared_count;
       // The existing prepared path preserves canonical Zero and Raw at a
       // disabled grid. It does not submit compression with a zero step.
-      return prepare_batch_impl(inputs, 0., early_submit ? early_submit : after_submit,
-                                submit_user);
+      return prepare_batch_impl(inputs, 0., early_submit, submit_user);
     };
     if (!batch_width || inputs.size() > batch_width ||
         !(window_budget.direction > 0. && window_budget.direction < 1. &&

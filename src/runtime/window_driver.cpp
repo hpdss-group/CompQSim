@@ -306,8 +306,8 @@ void commit_stage(const StageCommitParams& params) {
   const auto limits = context.certified_stage_limits();
   const auto assessment = stage_fidelity::assess_stage(
       limits.value_or(stage_fidelity::CertifiedStageLimits{}), controller, proposal, raw_quality,
-      plan.layout.num_blocks() * plan.layout.block_amplitudes(), proposal.exact || limits.has_value(),
-      true);
+      plan.layout.num_blocks() * plan.layout.block_amplitudes(),
+      proposal.exact || limits.has_value());
   double audit_gate_log_ratio = 0.0;
   if (params.norm_audit) {
     double energies[2] = {0.0, 0.0};

@@ -26,6 +26,7 @@
 #include "compression/error_control.hpp"
 #include "compression/compression_env.hpp"
 #include "core/layout.hpp"
+#include "memory/host_lease.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/plan_validation.hpp"
 #include "profile_clock.hpp"
@@ -286,19 +287,17 @@ void commit_stage(const StageCommitParams& params) {
   const std::size_t si = params.si;
   context.synchronize();
 
-  auto quality_blocks = context.take_trial_quality();
-  auto& manager = memory::MemoryManager::instance();
-  const std::string quality_key = "trial-quality:" + std::to_string(candidate.storage_set());
-  manager.note_external_host_usage(quality_key, quality_blocks.capacity() * sizeof(compression::BlockQuality));
   compression::StageQuality raw_quality;
-  try {
+  {
+    // 质量缓冲在本次归约期间与设备读回共存;作用域结束(含异常)即清零
+    // 登记。缓存与长期索引仍由结果对象自行登记。
+    auto quality_blocks = context.take_trial_quality();
+    memory::HostLease quality_lease(
+        "trial-quality:" + std::to_string(candidate.storage_set()),
+        quality_blocks.capacity() * sizeof(compression::BlockQuality));
     raw_quality = reduce_quality(quality_blocks, plan.layout.num_blocks(), params.stage_bound);
-  } catch (...) {
-    manager.note_external_host_usage(quality_key, 0);  // 异常路径同样释放登记,防影子占用残留
-    throw;
+    std::vector<compression::BlockQuality>().swap(quality_blocks);
   }
-  std::vector<compression::BlockQuality>().swap(quality_blocks);
-  manager.note_external_host_usage(quality_key, 0);
 
   const auto limits = context.certified_stage_limits();
   const auto assessment = stage_fidelity::assess_stage(

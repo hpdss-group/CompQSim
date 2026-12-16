@@ -30,6 +30,7 @@
 #include "compression/envelope_format.hpp"
 #include "compqsim/execution_session.hpp"
 #include "core/layout.hpp"
+#include "memory/host_lease.hpp"
 #include "memory/memory_manager.hpp"
 #include "runtime/distribution.hpp"
 #include "core/fnv1a.hpp"
@@ -69,24 +70,6 @@ using detail::Fnv1a;
 // is installed before allocation so nested admissions (the lazily created
 // query context) and concurrent external accounting see the peak, and it is
 // released on scope exit even if decoding or the collective throws.
-class HostQueryLease {
- public:
-  HostQueryLease(std::string key, std::uint64_t bytes)
-      : key_(std::move(key)), active_(bytes != 0) {
-    if (active_) {
-      memory::MemoryManager::instance().note_external_host_usage(key_, bytes);
-    }
-  }
-  HostQueryLease(const HostQueryLease&) = delete;
-  HostQueryLease& operator=(const HostQueryLease&) = delete;
-  ~HostQueryLease() {
-    if (active_) memory::MemoryManager::instance().note_external_host_usage(key_, 0);
-  }
-
- private:
-  std::string key_;
-  bool active_ = false;
-};
 
 // 校验各 rank 的查询一致(类型/run_id/参数);不一致 = 不可恢复错误。
 void verify_query_consistent(const char* tag, std::uint64_t run_id,
@@ -272,6 +255,27 @@ struct SimulationResult::Impl {
     return state.layout().block_amplitudes() * sizeof(StateAmplitude);
   }
 
+  // norm 与 Z 期望共享的本地块访问:只遍历本 rank 当前持有、需要稠密
+  // 解码的块(远端 alias 由 owner 持有者计入;Zero 只验元数据)。空分片
+  // 与全零分片不预约,首个确需解码的块才取得可复用租约。访问顺序由
+  // for_each_held 决定,调用方保持各自的局部累加次序。
+  template <typename Fn>
+  void for_each_decoded_block(const char* tag, Fn&& visit) {
+    std::optional<memory::HostLease> scratch;
+    state.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
+      if (remote_alias(id)) return;
+      if (block.meta.codec == compression::kCodecZero) {
+        compression::validate_block_meta(block.meta);
+        return;
+      }
+      if (!scratch) {
+        scratch.emplace(reservation_key(tag), block_host_bytes());
+        check_host_budget(options, 0, 0);
+      }
+      visit(id, decode_state_block(block, state, options, query_context));
+    });
+  }
+
   // 当前持有者(最终分布;Bcast root 与本地解码判定)。
   int holder_of(BlockId id) const { return distribution.holder(id); }
 
@@ -289,7 +293,7 @@ struct SimulationResult::Impl {
       return cache;
     }
     const std::uint64_t needed = block_host_bytes();
-    std::optional<HostQueryLease> reservation;
+    std::optional<memory::HostLease> reservation;
     if (const orbit_alias_table::Record* remote = remote_alias(id)) {
       const auto& layout = state.layout();
       // 预约峰值 = owner 临时块 + 缓存容量扩容部分(已有容量已由缓存账
@@ -484,7 +488,7 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
         (ordered ? 0
                  : indices.size() * sizeof(std::size_t) +
                        (counting ? block_count * sizeof(std::size_t) : 0));
-    HostQueryLease out_lease(impl_->reservation_key("amplitudes"), query_bytes);
+    memory::HostLease out_lease(impl_->reservation_key("amplitudes"), query_bytes);
     check_host_budget(impl_->options, 0, 0);
     std::vector<std::complex<double>> out(indices.size());
     const std::complex<double> phase = std::polar(1.0, impl_->global_phase);
@@ -583,30 +587,18 @@ double SimulationResult::norm() {
     verify_query_consistent("norm", impl_->run_id, args.state);
   }
   try {
-    // 流式:只遍历本 rank 当前持有的块(每块全局恰被一个持有者归约 ——
-    // 发布/撤销不变量保证;不经单块缓存)。空分片和 Zero 快速路径不解码,
-    // 因此不预约稠密缓冲;首个确需解码的块才取得一个可复用租约。
-    std::optional<HostQueryLease> scratch;
+    // 流式:每块全局恰被一个持有者归约(发布/撤销不变量保证;不经单块
+    // 缓存)。共享访问骨架负责跳过远端 alias 与 Zero,并按需预约。
     double partial = 0.0;
-    impl_->state.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
-      if (impl_->remote_alias(id)) return;  // The owner holder accounts for it below.
-      if (block.meta.codec == compression::kCodecZero) {
-        compression::validate_block_meta(block.meta);
-        return;
-      }
-      if (!scratch) {
-        scratch.emplace(impl_->reservation_key("norm"), impl_->block_host_bytes());
-        check_host_budget(impl_->options, 0, 0);
-      }
-      double block_norm = 0.0;
-      for (const Amplitude amp : decode_state_block(block, impl_->state, impl_->options,
-                                                   impl_->query_context)) {
-        block_norm += std::norm(amp);
-      }
-      // A remote alias has the same norm as its owner under the unitary orbit
-      // transform, so the owner holder adds one copy per referencing alias.
-      partial += block_norm * (1.0 + double(impl_->remote_alias_positions(id).size()));
-    });
+    impl_->for_each_decoded_block(
+        "norm", [&](BlockId id, const std::vector<StateAmplitude>& amps) {
+          double block_norm = 0.0;
+          for (const Amplitude amp : amps) block_norm += std::norm(amp);
+          // A remote alias has the same norm as its owner under the unitary
+          // orbit transform, so the owner holder adds one copy per alias.
+          partial += block_norm *
+                     (1.0 + double(impl_->remote_alias_positions(id).size()));
+        });
     // 先全局汇总平方模,再开方一次(不汇总各 rank 已开根值)。
     return std::sqrt(communication::allreduce_sum_f64(partial));
   } catch (const std::exception& e) {
@@ -645,44 +637,34 @@ double SimulationResult::z_expectation(const std::vector<std::uint32_t>& qubits)
   const std::uint64_t low_mask = mask & ((std::uint64_t{1} << b) - 1);
 
   try {
-    std::optional<HostQueryLease> scratch;
     double partial = 0.0;
-    // 流式:只遍历本 rank 当前持有的块(每块全局恰一次)。块内低位变化、
-    // 高位恒定:块基址贡献固定符号因子(mask & base 天然只剩高位)。
-    impl_->state.for_each_held([&](BlockId id, const compression::CompressedBlock& blk) {
-      if (impl_->remote_alias(id)) return;  // The owner holder accounts for it below.
-      if (blk.meta.codec == compression::kCodecZero) {
-        compression::validate_block_meta(blk.meta);
-        return;
-      }
-      if (!scratch) {
-        scratch.emplace(impl_->reservation_key("z_expectation"), impl_->block_host_bytes());
-        check_host_budget(impl_->options, 0, 0);
-      }
-      const std::uint64_t base = id << b;
-      const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
-      const double block_sign = high_parity_odd ? -1.0 : 1.0;
-      const std::vector<StateAmplitude> amps =
-          decode_state_block(blk, impl_->state, impl_->options, impl_->query_context);
-      for (std::uint64_t j = 0; j < amps.size(); ++j) {
-        const double factor =
-            block_sign * ((__builtin_parityll(low_mask & j) != 0) ? -1.0 : 1.0);
-        partial += factor * std::norm(promote(amps[j]));
-      }
-      // Remote aliases owned by this block preserve each amplitude magnitude;
-      // only the local index and block-sign factors change. 索引按原序
-      // 给出该 owner 的别名下标,累加次序与此前全表过滤一致。
-      for (const std::size_t position : impl_->remote_alias_positions(id)) {
-        const orbit_alias_table::Record& alias = impl_->remote_aliases[position];
-        for (std::uint64_t i = 0; i < amps.size(); ++i) {
-          const std::uint64_t j = i ^ alias.local_xor;
-          const std::uint64_t alias_index = (alias.alias << b) | j;
-          const double factor =
-              (__builtin_parityll(mask & alias_index) != 0) ? -1.0 : 1.0;
-          partial += factor * std::norm(promote(amps[i]));
-        }
-      }
-    });
+    // 块内低位变化、高位恒定:块基址贡献固定符号因子(mask & base 天然
+    // 只剩高位)。共享访问骨架保持 for_each_held 顺序,局部累加次序不变。
+    impl_->for_each_decoded_block(
+        "z_expectation",
+        [&](BlockId id, const std::vector<StateAmplitude>& amps) {
+          const std::uint64_t base = id << b;
+          const bool high_parity_odd = __builtin_parityll(mask & base) != 0;
+          const double block_sign = high_parity_odd ? -1.0 : 1.0;
+          for (std::uint64_t j = 0; j < amps.size(); ++j) {
+            const double factor =
+                block_sign * ((__builtin_parityll(low_mask & j) != 0) ? -1.0 : 1.0);
+            partial += factor * std::norm(promote(amps[j]));
+          }
+          // Remote aliases owned by this block preserve each amplitude
+          // magnitude; only the local index and block-sign factors change.
+          // 索引按原序给出该 owner 的别名下标,累加次序与全表过滤一致。
+          for (const std::size_t position : impl_->remote_alias_positions(id)) {
+            const orbit_alias_table::Record& alias = impl_->remote_aliases[position];
+            for (std::uint64_t i = 0; i < amps.size(); ++i) {
+              const std::uint64_t j = i ^ alias.local_xor;
+              const std::uint64_t alias_index = (alias.alias << b) | j;
+              const double factor =
+                  (__builtin_parityll(mask & alias_index) != 0) ? -1.0 : 1.0;
+              partial += factor * std::norm(promote(amps[i]));
+            }
+          }
+        });
     return communication::allreduce_sum_f64(partial);
   } catch (const std::exception& e) {
     abort_execution("z_expectation", e);

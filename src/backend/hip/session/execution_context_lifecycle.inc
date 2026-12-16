@@ -3,7 +3,8 @@
   HipExecutionContext(const Options& options, const ExecutionPlan& plan,
                       const std::vector<compression::TemplateHintRecipe>& template_hints,
                       const compression::RuntimeSwitches& runtime_switches,
-                      std::size_t rank_count = 1)
+                      std::size_t rank_count = 1,
+                      const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();
     // 退役开关的唯一校验点是 simulate 启动时的 describe(单一 env 捕获);
@@ -29,18 +30,24 @@
       hip_check(hipSetDevice(options_.device_id), "hipSetDevice");
       device_selected_ = true;
       auto& manager = memory::MemoryManager::instance();
-      if (!manager.has_device_allocator(options_.device_id)) {
+      if (manager.device_allocator(options_.device_id) == nullptr) {
         manager.attach_device_allocator(options_.device_id,
                                          memory::create_device_allocator(options_.device_id));
       }
       // 审计缓冲按估算口径在构造期分配(与 profile 的 diagnostic 字节同源
       // 纯读);执行开关由单次模拟配置在 begin_compression_stage 透传覆盖。
-      norm_audit_ = runtime_switches.norm_audit;
+      // 审计结果只由 Native 阶段提交(CompressionTrialStats)消费:Raw 阶段
+      // 不进入 begin_compression_stage/commit_stage,开启开关也不得增加门组
+      // 同步与诊断缓冲。codec 在单次运行内固定,构造期即可判定。
+      norm_audit_ = runtime_switches.norm_audit &&
+                    options_.codec == compression::kCodecNative;
       if (norm_audit_) audit_result_.allocate(sizeof(double));
       const bool lossy = compression::is_lossy_codec(options_.codec);
       const auto admission = device_admission();
-      if (lossy) batch_width_ = select_batch_width(plan, admission);
-      const auto profile = estimate_context_memory(options_, plan, batch_width_, norm_audit_);
+      if (lossy)
+        batch_width_ = select_batch_width(plan, admission, rank_count, orbit_masks);
+      const auto profile = estimate_context_profile(
+          options_, plan, batch_width_, norm_audit_, rank_count, orbit_masks);
       structure_capacity_ = profile.structure_capacity;
       stats_.native_batch_capacity_blocks = batch_width_;
       // Preserve native batch width; allocate a second bank only if it fits.
@@ -68,6 +75,8 @@
         structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
             structure_capacity_, stream_, template_hints, runtime_switches.dither_key_replay);
       staging_ = std::make_unique<PinnedStaging>(raw_block_bytes_, stream_);
+      orbit_alias_trial_.reserve(profile.alias_blocks, profile.alias_owner_snapshot);
+      if (profile.alias_reload_bytes) orbit_reload_items_.allocate(profile.alias_reload_bytes);
       if (profile.device_bytes(second_bank) != device_bytes() ||
           profile.host_bytes() != host_bytes())
         throw std::runtime_error("compqsim: context memory estimate does not match allocation");
@@ -75,7 +84,6 @@
         hip_check(hipEventCreate(&device_start_), "hipEventCreate(device start)");
         hip_check(hipEventCreate(&device_end_), "hipEventCreate(device end)");
       }
-      report_ledger();
     } catch (...) {
       release_resources();
       throw;
@@ -89,11 +97,11 @@
   std::uint64_t workspace_amplitudes() const override { return ws_amplitudes_; }
 
   bool stage_pipeline_enabled() const noexcept override {
-    return banks_ && banks_->second_available();
+    return banks_->second_available();
   }
 
   void select_group_workspace(unsigned bank) override {
-    if (!banks_ || bank > (banks_->second_available() ? 1u : 0u))
+    if (bank > (banks_->second_available() ? 1u : 0u))
       throw std::invalid_argument("compqsim: group workspace is unavailable");
     if (bank == banks_->current_bank()) return;
     if (banks_->gate_submission_active() || (result_token_ != 0 && !result_consumed_))
@@ -102,17 +110,17 @@
   }
 
   void begin_overlap_gates() override {
-    if (!banks_ || !banks_->second_available()) return;
+    if (!banks_->second_available()) return;
     ensure_device_window();
     banks_->begin_gates(banks_->current_bank());
   }
 
   void end_overlap_gates() override {
-    if (banks_) banks_->end_gates(banks_->current_bank());
+    banks_->end_gates(banks_->current_bank());
   }
 
   void wait_overlap_gates() override {
-    if (banks_) banks_->wait_gates(banks_->current_bank(), stream_);
+    banks_->wait_gates(banks_->current_bank(), stream_);
   }
 
   void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
@@ -193,7 +201,7 @@
     const auto limit = std::min(remaining, batch_width_);
     if (!limit) return 0;
     std::size_t count = 0;
-    const bool structure = structure_codec_ && remaining &&
+    const bool structure = structure_codec_ &&
         compression::is_structure_codec(blocks[0]->meta.codec);
     const auto& packet_codec = structure ? blocks[0]->meta.codec : options_.codec;
     while (count < limit && blocks[count]->meta.codec == packet_codec) ++count;

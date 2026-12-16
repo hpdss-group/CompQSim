@@ -124,9 +124,6 @@ bool parse_args(int argc, char** argv, Args& args, std::string& error) {
     } else if (flag == "--fidelity-profile") {
       if (explicit_profile) return fail("repeated --fidelity-profile");
       explicit_profile = true;
-      if (value != "triangle-aos" && value != "triangle-soa" &&
-          value != "rss-aos" && value != "rss-soa")
-        return fail("unknown --fidelity-profile '" + value + "'");
       args.fidelity_profile = value;
     } else if (flag == "--fidelity-budget") {
       if (explicit_budget) return fail("repeated --fidelity-budget");

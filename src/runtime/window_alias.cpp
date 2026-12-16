@@ -2,21 +2,18 @@
 // 定向取包、单块别名质量测量、候选提案与 stage 起始别名表收集。
 #include "runtime/window_driver_internal.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <map>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "backend/reload_block.hpp"
 #include "compression/envelope_format.hpp"
-#include "memory/memory_manager.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 #include "runtime/orbit_alias_exchange.hpp"
-#include "state/orbit_alias_owner.hpp"
 #include "state/orbit_alias_table.hpp"
 
 namespace compqsim {
@@ -32,10 +29,10 @@ std::vector<compression::CompressedBlock> fetch_owner_blocks(
     communication::BlockExchange& exchange,
     const std::vector<std::pair<BlockId, int>>& requests) {
   std::map<int, communication::OutboundBlocks> by_dst;
-  std::set<std::pair<BlockId, int>> seen;
   std::uint64_t expected = 0;
+  // 两个生成端(stage pricing 与窗口请求)都保证 (owner, requester) 唯一;
+  // 同一 owner 仍可被不同 requester 各取一份,故此处只按对转发、不再去重。
   for (const auto& [owner, requester] : requests) {
-    if (!seen.insert({owner, requester}).second) continue;
     const int holder = distribution.holder(owner);
     if (holder == me && requester != me) {
       if (!source_state.is_held(owner))
@@ -63,7 +60,7 @@ std::vector<compression::CompressedBlock> fetch_owner_blocks(
 
 // Measure the reconstructed alias block D against the current alias working
 // set A, using the same moment convention as the native encoder.
-compression::BlockQuality alias_block_quality(const StateAmplitude* input,
+static compression::BlockQuality alias_block_quality(const StateAmplitude* input,
                                               const StateAmplitude* output,
                                               std::size_t count) {
   compression::BlockQuality quality;
@@ -117,7 +114,7 @@ std::vector<compression::AliasProposal> measure_cross_card_candidates(
     const CompressedState& destination,
     const std::vector<compression::CompressedBlock>& window_owners,
     const CrossCardAliasPlan& cross_card, const BlockGroupIterator& it,
-    const CompressedState& state, ExecutionContext& context, int me,
+    ExecutionContext& context, int me,
     std::uint64_t bpg, std::uint64_t group, std::uint64_t window_first_group) {
   std::vector<compression::AliasProposal> proposals;
   if (!owner_from_earlier_window(&cross_card, group, window_first_group)) return proposals;
@@ -167,22 +164,14 @@ std::vector<compression::AliasProposal> measure_cross_card_candidates(
   if (!candidates.empty()) {
     std::vector<StateAmplitude> input(amps), owner_amps(amps), reconstructed(amps);
     context.synchronize();
-    auto& manager = memory::MemoryManager::instance();
     for (const auto& candidate : candidates) {
       context.read_workspace_range(
           candidate.slot * amps, reinterpret_cast<std::byte*>(input.data()),
           amps * sizeof(StateAmplitude));
       const auto& owner = *candidate.owner;
-      if (owner.payload.tier == MemoryTier::kDevice && owner.meta.payload_len) {
-        context.upload_block_device(0, owner.meta, manager.device_read(owner.payload),
-                                    owner.meta.payload_len);
-      } else {
-        context.upload_block(0, owner.meta,
-                             reinterpret_cast<const std::byte*>(
-                                 memory::block_payload_read(owner)),
-                             owner.meta.payload_len);
-      }
-      context.decode_block(0, owner.meta);
+      // Shared reload contract: device payloads copy D2D, host packets upload
+      // through staging, and Zero packets need no payload before decode.
+      submit_block_reload(context, 0, owner);
       context.read_workspace_range(
           0, reinterpret_cast<std::byte*>(owner_amps.data()),
           amps * sizeof(StateAmplitude));
@@ -190,7 +179,7 @@ std::vector<compression::AliasProposal> measure_cross_card_candidates(
         const std::uint64_t source = j ^ cross_card.local_xor;
         reconstructed[j] = orbit_alias_table::rotate_alias_value(
             owner_amps[source],
-            (candidate.owner_id << state.layout().block_qubits) | source,
+            (candidate.owner_id << it.layout().block_qubits) | source,
             cross_card.mask.parity, cross_card.mask.phase);
       }
       auto quality = alias_block_quality(input.data(), reconstructed.data(), amps);

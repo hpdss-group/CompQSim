@@ -147,15 +147,14 @@ template <std::size_t Width, WorkspaceLayout InputLayout>
 __global__ void residuals_native_batch(NativeQualityViews<Width> views, std::size_t n,
                                        Reduction* partial, const QualityReduction* quality) {
   const auto view = views.blocks[blockIdx.y];
-  residuals_partial<InputLayout>(
-      view.original, view.reconstructed, n, partial + std::size_t(blockIdx.y) * gridDim.x,
-      quality + blockIdx.y);
+  residuals_partial_value<InputLayout>(
+      view.original, view.reconstructed, n, quality[blockIdx.y],
+      partial + std::size_t(blockIdx.y) * gridDim.x);
   return;
 }
 
 struct NativePreparedInput {
   const unsigned char* packet;
-  const float* original;
   std::size_t bytes;
   double bound;
 };

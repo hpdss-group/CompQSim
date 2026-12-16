@@ -127,8 +127,8 @@ struct NativeStructureCodec::Impl {
   Impl(std::size_t count,hipStream_t queue,
        std::vector<compression::TemplateHintRecipe> template_hints,
        bool dither_key_replay)
-      : count(count), real_workspace(count,queue,true,dither_key_replay),
-        prekey_route(count,queue,true,bool(real_workspace.encoder)),
+      : count(count), real_workspace(count,queue,dither_key_replay),
+        prekey_route(count,queue),
         results(count), template_hints(std::move(template_hints)) {}
 
   const std::size_t count;
@@ -158,20 +158,20 @@ NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stre
 NativeStructureCodec::~NativeStructureCodec()=default;
 
 std::uint64_t NativeStructureCodec::device_bytes(std::size_t count) {
-  return real_codec::Workspace::device_bytes(count,true) +
-      RealPrekeyRoute::device_bytes(count,true,true) +
+  return real_codec::Workspace::device_bytes(count) +
+      RealPrekeyRoute::device_bytes(count) +
       TemplateEngine::device_bytes(count);
 }
 std::uint64_t NativeStructureCodec::host_bytes(std::size_t count) {
-  return real_codec::Workspace::host_bytes(count,true) +
-      RealPrekeyRoute::host_bytes(count,true,true) +
+  return real_codec::Workspace::host_bytes(count) +
+      RealPrekeyRoute::host_bytes(count) +
       TemplateEngine::host_bytes(count) +
       sizeof(Impl)+count*sizeof(PlanarEncodeResult);
 }
 void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
   auto& p=*impl_;
   p.offer=offer;
-  if (p.templates) p.templates->stage=stage;
+  p.templates->stage=stage;
 }
 
 std::optional<NativeStructureCodec::TemplateCandidate> NativeStructureCodec::generate_candidate(
@@ -217,20 +217,15 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
   p.encode_blocks_=blocks;
   p.encode_start=std::chrono::steady_clock::now();
   auto* const real_encoder=p.real_workspace.encoder.get();
-  const bool can_quote=real_encoder && p.prekey_route.can_quote() && p.offer.residual_cap>=0.L;
-  const bool screen_templates=p.templates && !p.templates->has_phase_hint();
-  if (screen_templates || (!p.templates && can_quote)) {
+  const bool can_quote=p.prekey_route.can_quote() && p.offer.residual_cap>=0.L;
+  if (!p.templates->has_phase_hint()) {
     static_assert(sizeof(pattern::ScreenEnergy)<=sizeof(pattern::BlockProposals));
     static_assert(alignof(pattern::ScreenEnergy)<=alignof(pattern::BlockProposals));
-    auto* totals=p.templates ? (p.prekey_route.can_quote()
-        ? reinterpret_cast<pattern::ScreenEnergy*>(p.templates->simple.data) : nullptr)
-        : p.prekey_route.standalone_screen();
-    p.screened=p.prekey_route.screen(source,blocks,p.offer,p.templates ? p.templates->faults.data : nullptr,totals);
-    if (p.templates)
-      p.screen=p.screened.maybe_viable ? TemplateScreen::kViable : TemplateScreen::kRejected;
-    // Keep the original template-first ordering, even for the use-off
-    // ablation. Standalone Real has no template proposal to rule out.
-    if (can_quote && (!p.templates || p.screen==TemplateScreen::kRejected) &&
+    auto* totals=p.prekey_route.can_quote()
+        ? reinterpret_cast<pattern::ScreenEnergy*>(p.templates->simple.data) : nullptr;
+    p.screened=p.prekey_route.screen(source,blocks,p.offer,p.templates->faults.data,totals);
+    if (!p.screened.maybe_viable) p.screen=TemplateScreen::kRejected;
+    if (can_quote && p.screen==TemplateScreen::kRejected &&
         !p.screened.input.imaginary_bits && p.screened.input.n>0. && std::isfinite(p.screened.input.n)) {
       p.route=p.prekey_route.quote(source,blocks,p.offer,p.screened.input,totals,real_encoder->quotes.data);
     }
@@ -239,7 +234,7 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
 
 std::optional<std::uint64_t> NativeStructureCodec::propose_templates(const BlockId* ids) {
   auto& p=*impl_;
-  if (!p.templates || !p.encode_source_) return std::nullopt;
+  if (!p.encode_source_) return std::nullopt;
   return p.templates->propose(p.encode_source_, p.encode_blocks_, p.offer, ids, p.screen);
 }
 
@@ -253,8 +248,7 @@ void NativeStructureCodec::pack_templates() {
 bool NativeStructureCodec::encode_real_tail() {
   auto& p=*impl_;
   if (!p.encode_source_) return false;
-  auto* const real_encoder=p.real_workspace.encoder.get();
-  if (!real_encoder || p.offer.residual_cap<0.L) return false;
+  if (p.offer.residual_cap<0.L) return false;
   if (p.route!=RealBudgetRoute::kReal) {
     return false;
   }
@@ -275,7 +269,6 @@ void NativeStructureCodec::decode(const NativeDecodeItem* items,std::size_t coun
     return;
   }
   if (items[0].meta->codec == compression::kCodecTemplate) {
-    if (!p.templates) throw std::runtime_error("compqsim: template runtime is disabled");
     p.templates->decode(items,count);
     return;
   }

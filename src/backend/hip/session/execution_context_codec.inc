@@ -3,13 +3,8 @@
   EncodedResult encode_block(std::uint64_t rank, std::uint32_t block_qubits) override {
     if (block_qubits != layout_b_)
       throw std::invalid_argument("compqsim: encode block geometry differs from the context");
-    if (collect_quality_) {
-      // 提交编码前先验组内槽位范围:越界槽位不得借阶段总界限串入相邻组。
-      if (!group_bound_)
-        throw std::logic_error("compqsim: encode without bound group quality");
-      if (rank >= stage_blocks_per_group_)
-        throw std::logic_error("compqsim: encode slot outside bound group");
-    }
+    // 提交编码前先验组内槽位范围:越界槽位不得借阶段总界限串入相邻组。
+    quality_state_.require_encode_slot(rank);
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     const std::uint64_t token = issue_result_token();
@@ -17,7 +12,7 @@
     EncodedResult result;
     result.token = token;
     result.ws_rank = rank;
-    if (!collect_quality_) {
+    if (!quality_state_.collecting()) {
       if (workspace_layout_ == WorkspaceLayout::kSoA) {
         ensure_native_codec();
         planar_source_ = codecs_.codec()->pack_raw(input, block_amplitudes_);
@@ -28,7 +23,6 @@
       result.meta.amplitude_count = static_cast<std::uint32_t>(block_amplitudes_);
       result.meta.payload_len = static_cast<std::uint32_t>(raw_block_bytes_);
       result.meta.params = compression::RawParams{};
-      result.length = raw_block_bytes_;
       result.from_encoded_io = workspace_layout_ == WorkspaceLayout::kSoA;
       if constexpr (kProfiling) {
         ++stats_.encode_calls_raw;
@@ -39,11 +33,11 @@
     ensure_native_codec();
     auto& window = encode_window_;
     const bool prepared = window.pending();
-    if (prepared && (exact_trial_ || banks_->current_bank() != window.bank ||
+    if (prepared && (quality_state_.exact() || banks_->current_bank() != window.bank ||
                      rank != window.first_rank + window.next))
       throw std::logic_error("compqsim: prepared encode does not match the active trial");
     const auto slot = window.next;
-    const bool settle_window = !exact_trial_ && (!prepared || slot + 1 == window.inputs.size());
+    const bool settle_window = !quality_state_.exact() && (!prepared || slot + 1 == window.inputs.size());
     std::optional<compression::unified_window::Moments> final_moments;
     backend::hip::PlanarEncodeResult encoded;
     if (prepared && window.use_structure) {
@@ -51,7 +45,7 @@
       if (settle_window) final_moments=window.structure_moments;
     } else if (prepared) {
       encoded=codecs_.codec()->encode_prepared(slot, settle_window ? &final_moments : nullptr);
-    } else if (exact_trial_) {
+    } else if (quality_state_.exact()) {
       encoded=codecs_.codec()->encode_raw(input);
     } else {
       codecs_.codec()->prepare_budget_encode_batch({input}, planar_window_budget(), nullptr, nullptr);
@@ -65,10 +59,9 @@
       throw std::runtime_error("compqsim: non-finite amplitude in working set; simulation failed");
     compression::validate_block_meta(encoded.meta);
     result.meta = encoded.meta;
-    result.length = encoded.meta.payload_len;
     result.from_encoded_io = true;
     planar_source_ = encoded.device_payload;
-    if (result.length != 0 && planar_source_ == nullptr)
+    if (result.meta.payload_len != 0 && planar_source_ == nullptr)
       throw std::runtime_error("compqsim: encoder returned a null nonempty payload");
     stats_.native_compress_calls += encoded.stats.native_compress_calls;
     stats_.native_batched_scan_blocks += encoded.stats.prepared_scan;
@@ -78,7 +71,7 @@
     stats_.codec_compress_ms += encoded.stats.compress_ms;
     stats_.codec_validation_ms += encoded.stats.validation_ms;
     stats_.codec_prepare_ms += encoded.stats.prepare_ms;
-    write_quality_at(static_cast<std::size_t>(bound_slice_begin_ + rank), encoded.quality);
+    quality_state_.write_bound(rank, encoded.quality);
     if (settle_window)
       unified_settle(prepared ? window.first_rank : rank,
                      prepared ? window.inputs.size() : 1, final_moments);
@@ -194,20 +187,23 @@
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,
       const BlockId* ids, void (*after_submit)(void*), void* user) override {
     const auto bank = banks_->current_bank();
-    if (!collect_quality_ || exact_trial_ || !remaining) return;
+    if (!quality_state_.collecting() || quality_state_.exact() || !remaining) return;
     auto& window = encode_window_;
     if (window.pending()) {
       if (banks_->current_bank() != window.bank || first_rank != window.first_rank + window.next)
         throw std::logic_error("compqsim: batch ranks must be consumed in order");
       return;
     }
+    // b > 16 has no batch or structure slots: encode_block's single-block
+    // preparation is the existing multichunk path. Skip the empty batch.
+    const auto count = std::min<std::uint64_t>(remaining,
+        std::max(structure_capacity_, batch_width_));
+    if (count == 0) return;
     [[maybe_unused]] const auto t0 = profile_now();
     [[maybe_unused]] const auto prior_host_submit = host_submit_ms_;
     ensure_device_window();
     ensure_native_codec();
-    const auto count = std::min<std::uint64_t>(remaining,
-        std::max(structure_capacity_, batch_width_));
-    if (first_rank + count > stage_blocks_per_group_)
+    if (first_rank + count > quality_state_.blocks_per_group())
       throw std::logic_error("compqsim: encode batch outside bound group");
     window.inputs.clear();
     window.inputs.reserve(count);
@@ -227,11 +223,11 @@
 
   void persist(const EncodedResult& result, std::byte* destination, std::uint64_t capacity) override {
     validate_persist(result, destination, capacity);
-    if (result.length != 0) {
+    if (result.meta.payload_len != 0) {
       [[maybe_unused]] const auto t0 = profile_now();
-      staging_->download_wait(destination, result.length, result_source(result));
+      staging_->download_wait(destination, result.meta.payload_len, result_source(result));
       if constexpr (kProfiling) {
-        stats_.bytes_d2h += result.length;
+        stats_.bytes_d2h += result.meta.payload_len;
         host_submit_ms_ += ms_since(t0);
       }
     }
@@ -241,9 +237,9 @@
   void persist_to_device(const EncodedResult& result, void* destination,
                          std::uint64_t capacity) override {
     validate_persist(result, destination, capacity);
-    if (result.length != 0) {
+    if (result.meta.payload_len != 0) {
       [[maybe_unused]] const auto t0 = profile_now();
-      hip_check(hipMemcpyAsync(destination, result_source(result), result.length,
+      hip_check(hipMemcpyAsync(destination, result_source(result), result.meta.payload_len,
                                hipMemcpyDeviceToDevice, stream_), "hipMemcpyAsync(D2D persist)");
       if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
     }
@@ -253,12 +249,12 @@
   void persist_async(const EncodedResult& result, std::byte* destination,
                      std::uint64_t capacity) override {
     validate_persist(result, destination, capacity);
-    if (result.length != 0) {
+    if (result.meta.payload_len != 0) {
       [[maybe_unused]] const auto t0 = profile_now();
       static_cast<void>(
-          staging_->download_submit(destination, result.length, result_source(result)));
+          staging_->download_submit(destination, result.meta.payload_len, result_source(result)));
       if constexpr (kProfiling) {
-        stats_.bytes_d2h += result.length;
+        stats_.bytes_d2h += result.meta.payload_len;
         host_submit_ms_ += ms_since(t0);
       }
     }

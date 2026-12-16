@@ -20,6 +20,7 @@
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
 #include "hip/support/group_harness.hpp"
+#include "hip/support/state_snapshot.hpp"
 #include "hip/support/native_packet_fixture.hpp"
 #include "support/reference_sim.hpp"
 #include "communication/mpi_session.hpp"
@@ -27,18 +28,14 @@
 #include "compqsim/options.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 #include "runtime/result_factory.hpp"
 
 namespace {
 using namespace compqsim;
 using C = std::complex<double>;
 
-compression::BlockMeta raw_meta(const StateLayout& layout) {
-  compression::BlockMeta meta;
-  meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
-  meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
-  return meta;
-}
+using compqsim::test::raw_meta;
 
 std::vector<StateAmplitude> artificial_values(const StateLayout& layout, bool native) {
   std::vector<StateAmplitude> values(std::size_t{1} << layout.num_qubits);
@@ -162,17 +159,6 @@ void check_storage(const SimulationResult& result, float gain, bool native) {
   CHECK(storage.serialized_state_bytes == storage.payload_bytes + 4 * 20 +
         8 * storage.generic_blocks + storage.state_metadata_bytes);
 }
-std::vector<StateAmplitude> raw_state_values(CompressedState& state) {
-  const auto& layout = state.layout();
-  std::vector<StateAmplitude> values(std::size_t{1} << layout.num_qubits);
-  for (BlockId id = 0; id < layout.num_blocks(); ++id) {
-    const auto& block = state.read_held(id);
-    REQUIRE(block.meta.codec == compression::kCodecRaw);
-    std::memcpy(values.data() + id * layout.block_amplitudes(),
-                state.host_materialize(id), layout.block_bytes());
-  }
-  return values;
-}
 
 CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout,
                                    const Options& options, ExecutionContext& context,
@@ -186,9 +172,8 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
   exact_stage.blocks_per_group = it.blocks_per_group();
   exact_stage.rank_count = 1;
   context.begin_compression_stage(exact_stage);
-  const auto capacity_bound = compression::max_encoded_bytes(options.codec, layout.block_qubits);
   for (std::uint64_t group = 0; group < it.group_count(); ++group) {
-    GroupOperation submitted(prep, it, group, options, context, capacity_bound,
+    GroupOperation submitted(prep, it, group, options, context,
         test::group_inputs(source, it, group), false, source.reconstruction_gain());
     // The gain must survive moving a submitted operation before gate launch.
     GroupOperation op(std::move(submitted));
@@ -372,11 +357,11 @@ TEST_CASE("stage norm gain reaches every decoded codec before gates and survives
     // Replay reads the same encoded source and reapplies gain exactly once;
     // neither the first candidate nor the source may be scaled in place.
     auto replay = execute_test_stage(planned.stages[s], planned.layout, options, *context, state);
-    CHECK(raw_state_values(first) == raw_state_values(replay));
+    CHECK(compqsim::test::raw_state_snapshot(first) == compqsim::test::raw_state_snapshot(replay));
     CHECK(state.reconstruction_gain() == gain);
     CHECK(first.reconstruction_gain() == 1.0f);
     apply_oracle_stage(expected, circuit, planned.stages[s], gain);
-    const auto actual = raw_state_values(first);
+    const auto actual = compqsim::test::raw_state_snapshot(first);
     REQUIRE(actual.size() == expected.size());
     for (std::size_t i = 0; i < actual.size(); ++i) CHECK(C(actual[i]) == expected[i]);
     state = std::move(first);

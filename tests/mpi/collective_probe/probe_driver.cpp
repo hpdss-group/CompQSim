@@ -43,7 +43,7 @@
 #include <compqsim/simulator.hpp>
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 #include "support/reference_sim.hpp"
 #include "support/fp32_tolerance.hpp"
 

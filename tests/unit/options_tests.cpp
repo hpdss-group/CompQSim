@@ -4,7 +4,7 @@
 // 窗口预算为纯性能参数(不进计划指纹)。
 #include <catch2/catch_test_macros.hpp>
 
-#include <cmath>
+
 #include <limits>
 #include <stdexcept>
 
@@ -128,6 +128,9 @@ TEST_CASE("one fidelity budget derives H without a second parameter", "[options]
   options.fidelity_error_budget = 0.0;
   CHECK(options.fidelity_target() == 1.0);
   CHECK_NOTHROW(options.validate());
+  options.fidelity_error_budget = 1e-20;
+  CHECK(options.fidelity_target() == 1.0);  // 正预算不可表示为 H<1
+  CHECK_THROWS_AS(options.validate(), std::invalid_argument);
   for (const auto budget : {-1.0, 1.0, 1.001, std::nan(""), std::numeric_limits<double>::infinity()}) {
     options.fidelity_error_budget = budget;
     CHECK_THROWS_AS(options.validate(), std::invalid_argument);

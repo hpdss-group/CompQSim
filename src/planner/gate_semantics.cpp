@@ -1,30 +1,13 @@
 #include "planner/gate_semantics.hpp"
 
 #include <algorithm>
-#include <cmath>
-#include <stdexcept>
-#include <string>
 
+#include "core/errors.hpp"
 #include "frontend/gate_catalog.hpp"
 
 namespace compqsim {
-namespace {
-
-// 防御性 arity 检查(触位 vs 电路位数的完整检查由调用方
-// frontend::check_gate_op(op, circuit.num_qubits) 完成)。
-void check_op(const GateOp& op) {
-  const frontend::GateSpec& spec = frontend::gate_spec(op.type);
-  if (op.qubits.size() != spec.arity) {
-    throw std::invalid_argument(std::string("compqsim: gate ") + spec.name +
-                                " expects " + std::to_string(spec.arity) +
-                                " qubit(s), got " + std::to_string(op.qubits.size()));
-  }
-}
-
-}  // namespace
-
 std::vector<std::uint32_t> mixing_qubits(const GateOp& op) {
-  check_op(op);
+  frontend::check_gate_arity(op);
   std::vector<std::uint32_t> out;
   switch (frontend::gate_spec(op.type).mixing) {
     case frontend::GateMixing::kFirst:
@@ -45,7 +28,7 @@ std::vector<std::uint32_t> mixing_qubits(const GateOp& op) {
 }
 
 std::vector<std::uint32_t> condition_qubits(const GateOp& op) {
-  check_op(op);
+  frontend::check_gate_arity(op);
   std::vector<std::uint32_t> out;
   const frontend::GateSpec& spec = frontend::gate_spec(op.type);
   if (spec.condition == frontend::GateCondition::kAll) {
@@ -68,10 +51,11 @@ std::vector<std::uint32_t> touched_qubits(const GateOp& op) {
 }
 
 std::complex<double> diagonal_factor_lo(const GateOp& op) {
-  check_op(op);
-  if (op.qubits.size() != 1 || !frontend::gate_spec(op.type).diagonal) {
-    throw std::invalid_argument(
-        "compqsim: diagonal_factor_lo: not a single-qubit diagonal gate");
+  frontend::check_gate_arity(op);
+  if (op.qubits.size() != 1 ||
+      frontend::gate_spec(op.type).condition != frontend::GateCondition::kAll) {
+    throw_invalid(
+        "diagonal_factor_lo: not a single-qubit diagonal gate");
   }
   // RZ 两分支都非 1(bit=0 为 e^{-iθ/2});其余对角门 bit=0 为 1。
   return op.type == GateType::RZ ? std::polar(1.0, -op.params[0] / 2.0)
@@ -79,7 +63,7 @@ std::complex<double> diagonal_factor_lo(const GateOp& op) {
 }
 
 std::complex<double> diagonal_factor_hi(const GateOp& op) {
-  check_op(op);
+  frontend::check_gate_arity(op);
   switch (op.type) {
     case GateType::Z:
       return {-1.0, 0.0};
@@ -96,8 +80,8 @@ std::complex<double> diagonal_factor_hi(const GateOp& op) {
     case GateType::RZ:
       return std::polar(1.0, op.params[0] / 2.0);
     default:
-      throw std::invalid_argument(
-          "compqsim: diagonal_factor_hi: not a single-qubit diagonal gate");
+      throw_invalid(
+          "diagonal_factor_hi: not a single-qubit diagonal gate");
   }
 }
 

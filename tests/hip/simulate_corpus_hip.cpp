@@ -18,6 +18,7 @@
 
 #include "support/mqt_corpus.hpp"
 #include "support/amplitude_checks.hpp"
+#include "support/index_helpers.hpp"
 
 namespace mqt = compqsim::test::mqt;
 
@@ -48,7 +49,8 @@ TEST_CASE("simulate_corpus_mqt_hip", "[corpus][mqt][simulate]") {
     REQUIRE(circuit.num_qubits == std::stoull(meta.at("qubits")));
     // OpenQASM 2 无法表达整条电路的全局相位:按元数据设置一次
     // (与 executor_hip_tests 的对照口径一致,结果查询恰乘一次)。
-    circuit.global_phase = std::stod(meta.at("global_phase"));
+    const double global_phase = std::stod(meta.at("global_phase"));
+    circuit.global_phase = global_phase;
 
     compqsim::Options options;  // 显式 Raw；默认 b=min(n,16)、g=min(n,22)
 
@@ -58,15 +60,11 @@ TEST_CASE("simulate_corpus_mqt_hip", "[corpus][mqt][simulate]") {
 
     // 全索引批量查询(按块合并,每块只解码一次);global_phase 恰乘一次。
     const std::uint64_t dim = std::uint64_t{1} << circuit.num_qubits;
-    std::vector<std::uint64_t> indices(dim);
-    for (std::uint64_t i = 0; i < dim; ++i) {
-      indices[static_cast<std::size_t>(i)] = i;
-    }
+    const auto indices = compqsim::test::all_indices(circuit.num_qubits);
     const std::vector<C> got = result.amplitudes(indices);
 
     const std::vector<C> want = mqt::read_state(state_name);
     REQUIRE(want.size() == dim);
-    const double global_phase = std::stod(meta.at("global_phase"));
     if (global_phase != 0.0) {
       ++nonzero_phase_instances;
     }

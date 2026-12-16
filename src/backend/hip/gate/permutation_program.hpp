@@ -22,6 +22,15 @@ inline bool xor_gate(GateType type) {
   return type == GateType::CX || type == GateType::X;
 }
 
+// CX/X 共用解码:CX 的 dst 为目标位、src 为控制位;X 的 src 为常数 1 位。
+inline std::uint64_t xor_dst(const PreparedGate& g) {
+  return g.type == GateType::CX ? g.mask1 : g.mask0;
+}
+
+inline std::uint64_t xor_src(const PreparedGate& g) {
+  return g.type == GateType::CX ? g.mask0 : PermutationProgram::one;
+}
+
 // A wire contains its input XOR the parity of delta[q]. Bit 63 is the
 // constant one. Both permutation and phase matching need the same affine map.
 struct AffineMap {
@@ -29,7 +38,7 @@ struct AffineMap {
 
   void append(const PreparedGate& g) {
     const bool cx = g.type == GateType::CX;
-    const auto mask = cx ? g.mask1 : g.mask0;
+    const auto mask = xor_dst(g);
     auto& row = delta[cx ? g.q1 : g.q0];
     row ^= cx ? (delta[g.q0] ^ g.mask0) : PermutationProgram::one;
     if (row) changed |= mask;

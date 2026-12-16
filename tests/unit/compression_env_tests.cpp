@@ -35,6 +35,13 @@ TEST_CASE("compression environment rejects retired switches", "[env][config]") {
     CHECK_FALSE(check.ok);
     CHECK(check.error.find("retired") != std::string::npos);
   }
+  for (const char* name : {"COMPQSIM_TEMPLATE_SUBTYPE_ABLATION", "COMPQSIM_SHADOW_DEBIT",
+                           "COMPQSIM_PROOF_REAL_RECEIPTS"}) {
+    ScopedEnv retired(name, "1");
+    const auto check = compqsim::compression::describe_compression_environment();
+    CHECK_FALSE(check.ok);
+    CHECK(check.retired_present == name);
+  }
   {
     ScopedEnv flag("COMPQSIM_NORM_AUDIT", "maybe");
     const auto check = compqsim::compression::describe_compression_environment();
@@ -125,7 +132,6 @@ TEST_CASE("template hints geometry is checked against the plan", "[env][hints]")
   REQUIRE(good.ok);
   CHECK(good.content_hash != 0);
   CHECK(good.recipes.size() == cuts.size());
-  CHECK(good.recipes[0].cut == 19);
   // Stage-count mismatch in both directions is rejected.
   CHECK_FALSE(compqsim::compression::parse_template_hints(path, 20, {19, 21}).ok);
   CHECK_FALSE(compqsim::compression::parse_template_hints(

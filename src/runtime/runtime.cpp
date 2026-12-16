@@ -2,29 +2,17 @@
 #include "core/errors.hpp"
 
 #include <cstring>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
-#include "core/layout.hpp"
+#include "memory/host_lease.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
 
 namespace compqsim {
-namespace {
-
-struct HostScratchLease {
-  std::string key;
-  HostScratchLease(std::string name, std::uint64_t bytes) : key(std::move(name)) {
-    memory::MemoryManager::instance().note_external_host_usage(key, bytes);
-  }
-  ~HostScratchLease() { memory::MemoryManager::instance().note_external_host_usage(key, 0); }
-};
-
-}  // namespace
 
 // Host 预算 = 持久保留(在用)+ 池空闲保留 + 待提交载荷 + 每块元数据开销;
 // 超限时先回收池空闲保留(空闲容量可回收)再复查。
@@ -78,7 +66,8 @@ void initialize_state(CompressedState& state, const Options& options,
     } else {
       block.meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
       check_host_budget(options, layout.block_bytes(), 1);
-      HostScratchLease seed("seed:" + std::to_string(state.storage_set()), layout.block_bytes());
+      memory::HostLease seed("seed:" + std::to_string(state.storage_set()),
+                             layout.block_bytes());
       std::vector<StateAmplitude> values(layout.block_amplitudes(), {0.0f, 0.0f});
       if (id == 0) values[0] = {1.0f, 0.0f};
       block.payload = manager.try_allocate_device(layout.block_bytes(), options.device_id,

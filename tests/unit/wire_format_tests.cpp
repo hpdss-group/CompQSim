@@ -14,6 +14,7 @@
 #include "compression/envelope_format.hpp"
 #include "compression/native_packet.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 
 namespace comm = compqsim::communication;
 namespace cf = compqsim::compression;
@@ -22,13 +23,7 @@ using comm::MessageType;
 
 namespace {
 
-cf::CompressedBlock raw_block(std::uint64_t id, std::byte fill, std::uint32_t len) {
-  cf::BlockMeta meta;
-  meta.codec = cf::kCodecRaw;
-  meta.amplitude_count = len / 8;
-  meta.payload_len = len;
-  return mem::make_block(id, meta, fill, len);
-}
+using compqsim::test::raw_block;
 
 void put_le(std::byte* data, std::uint64_t value, unsigned width) {
   for (unsigned i = 0; i < width; ++i)

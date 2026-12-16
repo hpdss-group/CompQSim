@@ -1,7 +1,8 @@
 // DeviceAllocator:MemoryManager 的设备能力接口(HIP-free 声明;
 // 实现唯一存在于 backend/hip —— 链接期强符号,同 execution_context 工厂
 // 模式)。MemoryManager 通过该隔离接口使用设备分配/查询能力,自身不含
-// 任何设备头。①仅声明与挂载占位,②接入真实实现与设备池。
+// 任何设备头。真实实现在 backend/hip/session/device_allocator.hip,
+// 经 MemoryManager::attach_device_allocator 挂载。
 #pragma once
 
 #include <cstdint>

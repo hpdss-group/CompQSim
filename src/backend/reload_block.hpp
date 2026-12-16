@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-#include "backend/execution_context.hpp"
+#include "backend/query_context.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
 

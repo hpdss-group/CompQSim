@@ -182,4 +182,3 @@ __global__ void phase_select_kernel(ComplexView amps, std::uint64_t dim, float2 
   return;  // DTK clang 对 void kernel 误报 -Wreturn-type
 }
 
-// Only the 10 endpoint performs the exchange. SWAP flips both bits.

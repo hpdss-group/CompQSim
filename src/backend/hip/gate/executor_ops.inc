@@ -1,5 +1,7 @@
 // 门执行核分节片段:缩放、单门算子与单比特配对核。
 // 由 executor.hip 在匿名命名空间内按序包含,不可独立包含。
+// Host dispatch telemetry: one count per launched fusion plan (see
+// GatePlanHits). Drained by the execution context at synchronize points.
 inline void hit_plan(PlanHit hit, GatePlanHitCounters* counters) {
   if (counters) (*counters)[hit].fetch_add(1, std::memory_order_relaxed);
 }

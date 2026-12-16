@@ -23,6 +23,7 @@
 #include <stdexcept>
 
 #include "backend/executor.hpp"
+#include "backend/pauli_orbit_plan.hpp"
 #include "backend/query_context.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
@@ -43,7 +44,6 @@ namespace pauli_orbit { struct Mask; }
 // 结果(接口约束 —— persist 消费后来源方可复用)。
 struct EncodedResult {
   compression::BlockMeta meta;     // 实际元数据(最终 codec 与 payload_len)
-  std::uint64_t length = 0;        // 实际编码长度(== meta.payload_len)
   std::uint64_t token = 0;         // 消费身份(上下文校验;防陈旧结果 persist)
   std::uint64_t ws_rank = 0;       // 载荷来源:工作集槽位(Raw/回退)
   bool from_encoded_io = false;    // 载荷来源:codec-owned output; Raw AoS borrows its slot.
@@ -160,7 +160,12 @@ class ExecutionContext : public QueryContext {
   virtual void configure_orbit_group_order(const pauli_orbit::Mask&, std::uint64_t,
                                            std::uint64_t, std::uint64_t) {}
   virtual void observe_orbit_alias_group(std::uint64_t, const BlockId*, std::size_t) {}
-  virtual void finalize_orbit_alias_group(std::uint64_t, std::vector<compression::CompressedBlock>&) {}
+  // Returns the number of installed OrbitAlias replacements (Zero replacements
+  // are not aliases).
+  virtual std::size_t finalize_orbit_alias_group(
+      std::uint64_t, std::vector<compression::CompressedBlock>&) {
+    return 0;
+  }
   // Cross-card aliases created in an earlier stage keep their owner packet in
   // this context until the aliases are consumed by the next stage.
   virtual void configure_cross_card_alias(bool) {}
@@ -204,7 +209,8 @@ std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
     const std::vector<compression::TemplateHintRecipe>& template_hints,
     const compression::RuntimeSwitches& runtime_switches,
-    std::size_t rank_count = 1);
+    std::size_t rank_count = 1,
+    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr);
 
 // 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
 // Runtime 的资源)。链接期选择语义同上。
@@ -229,10 +235,10 @@ struct ContextMemorySnapshot {
   // 估算不得计入,由装配层从执行会话显式传入(后端不读取 MPI 状态)。
   std::size_t rank_count = 1;
 };
-ContextMemoryEstimate estimate_context_memory(const Options& options,
-                                              const ExecutionPlan& plan,
-                                              const ContextMemorySnapshot& snapshot,
-                                              bool norm_audit = false);
+ContextMemoryEstimate estimate_context_memory(
+    const Options& options, const ExecutionPlan& plan,
+    const ContextMemorySnapshot& snapshot, bool norm_audit = false,
+    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr);
 
 // 可见设备数(HIP 构建来自 hipGetDeviceCount;stub 返回 0)。设备绑定
 // 在进入执行/查询上下文前经 resolve_device_id 一次性解析。

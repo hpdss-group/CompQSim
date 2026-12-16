@@ -63,7 +63,7 @@ class StageDistribution {
 
   // 当前持有者:executor(locate(b).group);绝对组号函数,与窗口无关。
   int holder(BlockId id) const {
-    const std::uint64_t group = iterator().locate(id).group;
+    const std::uint64_t group = iter_->locate(id).group;
     return executor_rank(group, rank_count_, policy_);
   }
 
@@ -71,14 +71,12 @@ class StageDistribution {
   std::uint64_t held_count(int rank) const {
     if (rank < 0 || rank >= rank_count_) return 0;
     const auto ranks = static_cast<std::uint64_t>(rank_count_);
-    const auto groups = iterator().group_count();
+    const auto groups = iter_->group_count();
     const auto shift = policy_ == ExecutorPolicy::kRoundRobin ? 0u : 1u;
     const auto residue = (static_cast<std::uint64_t>(rank) + ranks - shift) % ranks;
     const auto owned_groups = groups / ranks + (residue < groups % ranks);
-    return owned_groups * iterator().blocks_per_group();
+    return owned_groups * iter_->blocks_per_group();
   }
-
-  const BlockGroupIterator& iterator() const noexcept { return *iter_; }
 
  private:
   std::unique_ptr<BlockGroupIterator> iter_;  // 唯一指针:迭代器不可默认构造

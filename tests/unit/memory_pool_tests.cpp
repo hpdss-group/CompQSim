@@ -8,12 +8,13 @@
 #include <cstdint>
 #include <stdexcept>
 #include <utility>
-#include <vector>
+
 
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "core/buffer_handle.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 
 namespace mem = compqsim::memory;
 namespace cf = compqsim::compression;
@@ -23,13 +24,7 @@ using compqsim::MemoryTier;
 
 namespace {
 
-cf::BlockMeta raw_meta(std::uint32_t payload_len) {
-  cf::BlockMeta meta;
-  meta.codec = cf::kCodecRaw;
-  meta.amplitude_count = payload_len / 8;
-  meta.payload_len = payload_len;
-  return meta;
-}
+using compqsim::test::raw_meta;
 
 }  // namespace
 
@@ -218,8 +213,8 @@ TEST_CASE("storage sets are isolated by identity", "[memory]") {
   const std::uint64_t s2 = mgr.create_auto_set();
   CHECK(s1 != s2);
 
-  mgr.install_block(s1, mem::make_block(7, raw_meta(32), std::byte{0x1}, 32));
-  mgr.install_block(s2, mem::make_block(7, raw_meta(32), std::byte{0x2}, 32));
+  mgr.install_block(s1, mem::make_block(7, raw_meta(4, 32), std::byte{0x1}, 32));
+  mgr.install_block(s2, mem::make_block(7, raw_meta(4, 32), std::byte{0x2}, 32));
 
   // 同一 BlockId 在不同集合中互不可见、内容互不干扰。
   REQUIRE(mgr.find_block(s1, 7) != nullptr);
@@ -248,9 +243,9 @@ TEST_CASE("published record is not overwritten by operation input", "[memory]") 
   // 块记录 —— 已发布记录保持不变,直至显式发布。
   auto& mgr = mem::MemoryManager::instance();
   const std::uint64_t set = mgr.create_auto_set();
-  mgr.install_block(set, mem::make_block(3, raw_meta(64), std::byte{0xA}, 64));
+  mgr.install_block(set, mem::make_block(3, raw_meta(8, 64), std::byte{0xA}, 64));
 
-  cf::CompressedBlock received = mem::make_block(3, raw_meta(64), std::byte{0xB}, 64);
+  cf::CompressedBlock received = mem::make_block(3, raw_meta(8, 64), std::byte{0xB}, 64);
   CHECK(mem::block_payload_read(*mgr.find_block(set, 3))[0] == std::byte{0xA});
   CHECK(mem::block_payload_read(received)[0] == std::byte{0xB});
 
@@ -266,8 +261,8 @@ TEST_CASE("published record is not overwritten by operation input", "[memory]") 
 TEST_CASE("accounting identity counts each physical allocation once", "[memory]") {
   auto& mgr = mem::MemoryManager::instance();
   const std::uint64_t set = mgr.create_auto_set();
-  mgr.install_block(set, mem::make_block(1, raw_meta(128), std::byte{0}, 128));
-  mgr.install_block(set, mem::make_block(2, raw_meta(64), std::byte{0}, 64));
+  mgr.install_block(set, mem::make_block(1, raw_meta(16, 128), std::byte{0}, 128));
+  mgr.install_block(set, mem::make_block(2, raw_meta(8, 64), std::byte{0}, 64));
   const BufferHandle op_held = mgr.allocate_payload(256);  // 操作持有(非块表)
 
   const mem::Accounting set_acc = mgr.set_accounting(set);
@@ -287,7 +282,7 @@ TEST_CASE("accounting identity counts each physical allocation once", "[memory]"
 
   // 替换:旧载荷(128B 容量类)释放入空闲,新载荷(32→64B 容量类)另配
   // —— 在用/空闲各自精确核对,每份物理分配只计一次。
-  mgr.install_block(set, mem::make_block(1, raw_meta(32), std::byte{0}, 32));
+  mgr.install_block(set, mem::make_block(1, raw_meta(4, 32), std::byte{0}, 32));
   const mem::Accounting after = mgr.global_accounting(MemoryTier::kHost);
   CHECK(after.reserved_in_use == 64 + 64 + 256);    // 新 b1 + b2 + 操作持有
   CHECK(after.reserved_idle_retained == 128);       // 旧 b1 载荷空闲保留
@@ -327,7 +322,7 @@ TEST_CASE("compressed block is a move-only lease holder", "[memory]") {
   auto& mgr = mem::MemoryManager::instance();
   const mem::Accounting before = mgr.global_accounting(MemoryTier::kHost);
 
-  cf::CompressedBlock block = mem::make_block(9, raw_meta(64), std::byte{0xE}, 64);
+  cf::CompressedBlock block = mem::make_block(9, raw_meta(8, 64), std::byte{0xE}, 64);
   CHECK(mgr.global_accounting(MemoryTier::kHost).reserved_in_use ==
         before.reserved_in_use + 64);
 
@@ -344,6 +339,44 @@ TEST_CASE("compressed block is a move-only lease holder", "[memory]") {
 
   mgr.reclaim_idle();
 }
+
+#if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
+TEST_CASE("host ledger transient peak retains maxima across sizes and phases", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.reset_host_transient_peak();
+  const std::uint64_t at_reset = mgr.host_transient_peak();
+
+  // First-segment maximum: a later smaller lease must not lower the peak.
+  const BufferHandle big = mgr.allocate_payload(8192);
+  const std::uint64_t big_peak = mgr.host_transient_peak();
+  CHECK(big_peak >= at_reset + 8192);
+  mgr.release_payload(big);
+  const BufferHandle small = mgr.allocate_payload(64);
+  CHECK(mgr.host_transient_peak() == big_peak);
+  mgr.release_payload(small);
+
+  // Last-segment maximum: a still larger later lease raises the peak.
+  const BufferHandle bigger = mgr.allocate_payload(16384);
+  const std::uint64_t bigger_peak = mgr.host_transient_peak();
+  CHECK(bigger_peak > big_peak);
+  CHECK(bigger_peak >= at_reset + 16384);
+
+  // External host registrations are part of the ledger and sampled too.
+  mgr.note_external_host_usage("test:transient-peak", 4096);
+  CHECK(mgr.host_transient_peak() >= bigger_peak + 4096);
+  mgr.note_external_host_usage("test:transient-peak", 0);
+  mgr.release_payload(bigger);
+
+  // Reset snapshots only the ledger total (in-use + external + metadata):
+  // idle-retained pool capacity from the releases above is excluded.
+  mgr.reset_host_transient_peak();
+  const mem::HostUsage usage = mgr.host_usage();
+  CHECK(mgr.host_transient_peak() ==
+        usage.reserved_in_use + usage.external_bytes + usage.metadata_bytes);
+  CHECK(usage.reserved_idle_retained >= 16384);
+  mgr.reclaim_idle();
+}
+#endif
 
 TEST_CASE("round capacity stays bounded and monotone", "[memory]") {
   CHECK(mem::MemoryManager::round_capacity(1) >= 1);

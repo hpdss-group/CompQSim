@@ -210,7 +210,7 @@ fi
 # 跨节点协议错误(契约构建):wire fault 两 rank 分跨两节点。
 export COMPQSIM_MPI_HOSTFILE="$hf_split"
 if [[ -x "$debug_build/compqsim_wire_fault_tests" ]]; then
-  COMPQSIM_MPI_TIMEOUT=120 bash "$run_mpi" 2 "$debug_build/compqsim_wire_fault_tests" all \
+  COMPQSIM_MPI_TIMEOUT=120 bash "$run_mpi" 2 "$debug_build/compqsim_wire_fault_tests" \
     > "$logdir/wire-fault.log" 2>&1
   rc=$?
   if [[ $rc -eq 0 ]]; then

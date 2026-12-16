@@ -19,8 +19,6 @@ namespace compqsim {
 
 // 全局位号/位宽安全上限(索引与移位均在 uint64 内)。
 constexpr std::uint32_t kMaxQubits = 63;
-// “无此位”哨兵。
-constexpr std::uint32_t kNoQubit = 0xFFFFFFFFu;
 
 // 持久布局:n 个量子比特按 2^b 振幅分块。构造即校验。
 struct StateLayout {
@@ -50,7 +48,6 @@ inline bool operator!=(const StateLayout& a, const StateLayout& b) noexcept {
 // 索引拆分/拼接(互逆;越界抛 std::invalid_argument)。
 BlockId block_of(std::uint64_t global_index, const StateLayout& layout);
 std::uint32_t local_of(std::uint64_t global_index, const StateLayout& layout);
-std::uint64_t global_index(BlockId block, std::uint32_t local, const StateLayout& layout);
 
 // 全局位 → 工作集局部位:j < b 映射为 j;j ∈ inner 映射为 b + rank(j);
 // 其余(Outer 位或越界位)抛 std::invalid_argument。解码与写回共用本规则。
@@ -80,12 +77,6 @@ class BlockGroupIterator {
     std::uint64_t slot = 0;
   };
   GroupSlot locate(BlockId id) const;
-
-  // rank 对应块解码到工作集的振幅偏移(字节偏移 = ws_offset * 8)。
-  std::uint64_t ws_offset(std::uint64_t rank) const;
-
-  // 全局位 → 工作集局部位(规则同 ws_local_bit 自由函数)。
-  std::uint32_t ws_local_bit(std::uint32_t global_bit) const;
 
   // Outer 位 global_bit 在组编号中的比特位置;非 Outer 位抛错。
   std::uint32_t outer_bit_position(std::uint32_t global_bit) const;

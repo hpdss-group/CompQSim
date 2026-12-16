@@ -16,6 +16,14 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/utils/mqt_corpus"
 
+case "${1:-}" in
+  correctness|performance) ;;
+  *)
+    sed -n '2,16p' "$0" >&2  # 打印文件头作为用法说明
+    exit 2
+    ;;
+esac
+
 venv_dir="$(mktemp -d)"
 trap 'rm -rf "$venv_dir"' EXIT
 python3 -m venv "$venv_dir/venv"

@@ -12,10 +12,12 @@
 //   A 生产路径基线（apply_gates 真实路径，256×2）：
 //     门类 {H,RX,RZ,P,U3,X,CX,CZ,SWAP} × n{8..28} × 位置 {0,1,4,5,6,7,n-1}；
 //   B 两比特门索引策略：insert-zero（生产）vs 条件判断（本文件变体 kernel）；
-//   D 线程配置：代表性 kernel（X/P/CX）扫块 {128,256} × 每线程工作项 {1,2,4}。
+//   B2 候选变体：H 条件对 / P select / CZ select（本文件变体 kernel）；
+//   D 线程配置：代表性 kernel（X/P/CX）扫块 {128,256} × 每线程工作项 {1,2,4}；
+//   G PreparedGateGroup 路径：X/Scale/CX 组提交（生产 group 路径基线）。
 //   （实验 C：仅当 A/B 显示低位瓶颈差距时另行触发，本程序不预置。）
 //
-// 用法：compqsim_gate_bench [--reps 20] [--exp A|B|D|G|all] [--out FILE.csv]
+// 用法：compqsim_gate_bench [--reps 20] [--exp A|B|B2|D|G|all] [--out FILE.csv]
 //                           [--n 8,12,16,20,24,28]
 #include <hip/hip_runtime.h>
 
@@ -28,7 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <map>
+
 #include <string>
 #include <utility>
 #include <vector>
@@ -295,7 +297,7 @@ void check(hipError_t err, const char* what) {
 struct CsvRow {
   std::string exp, gate, variant;
   int n, pos, block, items;
-  double median_ms, p10_ms, p90_ms;   // 设备侧单门时间（连续批均值）
+  double median_ms;                   // 设备侧单门时间（连续批均值）
   double submit_us;                   // Host 单次提交开销
   double d2d_gbps;                    // 参照带宽（读写合计口径）
 };
@@ -376,7 +378,10 @@ int main(int argc, char** argv) {
   std::vector<int> sizes = {8, 12, 16, 20, 24, 28};
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    const auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
+    const auto next = [&]() -> std::string {
+      if (i + 1 >= argc) die("missing value for " + arg);
+      return argv[++i];
+    };
     if (arg == "--reps") {
       reps = std::atoi(next().c_str());
     } else if (arg == "--exp") {
@@ -401,6 +406,14 @@ int main(int argc, char** argv) {
   }
   if (reps < 5) {
     die("--reps must be >= 5");
+  }
+  if (exp != "A" && exp != "B" && exp != "B2" && exp != "D" && exp != "G" &&
+      exp != "all") {
+    die("--exp must be one of A|B|B2|D|G|all, got: " + exp);
+  }
+  if (sizes.empty()) die("--n must list at least one size");
+  for (const int n : sizes) {
+    if (n < 2 || n > 28) die("--n sizes must be in [2, 28], got " + std::to_string(n));
   }
 
   check(hipSetDevice(0), "hipSetDevice");
@@ -577,7 +590,7 @@ int main(int argc, char** argv) {
                                                     prepared.size(), stream);
               },
               reps, &submit_us);
-          rows.push_back({"A", gate.name, "production", n, pos, 256, 2, ms, ms, ms, submit_us,
+          rows.push_back({"A", gate.name, "production", n, pos, 256, 2, ms, submit_us,
                           d2d});
 
           self_check("A", gate, n, a, b, [&] {
@@ -687,8 +700,8 @@ int main(int argc, char** argv) {
             } else {
               ms = time_batch([&] { run_conditional(); }, reps, &submit_us);
             }
-            rows.push_back({"B", gate.name, variant, n, static_cast<int>(pc.a), 256, 2, ms, ms,
-                            ms, submit_us, d2d});
+            rows.push_back({"B", gate.name, variant, n, static_cast<int>(pc.a), 256, 2, ms,
+                            submit_us, d2d});
           }
 
           self_check("B-cond", gate, n, pc.a, pc.b, [&] { run_conditional(); });
@@ -717,7 +730,7 @@ int main(int argc, char** argv) {
         check(hipStreamSynchronize(stream), "warmup sync");
         double submit_us = 0.0;
         const double ms = time_batch(launch, reps, &submit_us);
-        rows.push_back({"B2", gate_name, variant, n, pos, 256, 0, ms, ms, ms, submit_us, d2d});
+        rows.push_back({"B2", gate_name, variant, n, pos, 256, 0, ms, submit_us, d2d});
       };
 
       const float inv_sqrt2 = static_cast<float>(1.0 / std::sqrt(2.0));
@@ -859,7 +872,7 @@ int main(int argc, char** argv) {
               check(hipStreamSynchronize(stream), "warmup sync");
               double submit_us = 0.0;
               const double ms = time_batch(launch, reps, &submit_us);
-              rows.push_back({"D", kc.name, "template", n, pos, block, items, ms, ms, ms,
+              rows.push_back({"D", kc.name, "template", n, pos, block, items, ms,
                               submit_us, d2d});
               // 每 (kernel, n) 首个配置自检一次：模板 kernel 与生产同构，
               // 验证 launch 几何（块/工作项/尾部余数）不破坏索引正确性。
@@ -932,19 +945,19 @@ int main(int argc, char** argv) {
         double submit_us = 0.0;
         const auto ms = time_batch(launch, reps, &submit_us, stream);
         rows.push_back({"G", "X/Scale/CX", "prepared-group", n, static_cast<int>(group),
-                        256, 3, ms, ms, ms, submit_us, 0.0});
+                        256, 3, ms, submit_us, 0.0});
       }
     }
   }
 
   // 输出 CSV。
-  std::string csv = "exp,gate,variant,n,pos,block,items,median_ms,p10_ms,p90_ms,submit_us,"
+  std::string csv = "exp,gate,variant,n,pos,block,items,median_ms,submit_us,"
                     "d2d_gbps,empty_submit_us\n";
   for (const CsvRow& r : rows) {
     char line[512];
-    std::snprintf(line, sizeof(line), "%s,%s,%s,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.3f,%.2f,%.3f\n",
+    std::snprintf(line, sizeof(line), "%s,%s,%s,%d,%d,%d,%d,%.6f,%.3f,%.2f,%.3f\n",
                   r.exp.c_str(), r.gate.c_str(), r.variant.c_str(), r.n, r.pos, r.block, r.items,
-                  r.median_ms, r.p10_ms, r.p90_ms, r.submit_us, r.d2d_gbps, empty_submit_us);
+                  r.median_ms, r.submit_us, r.d2d_gbps, empty_submit_us);
     csv += line;
   }
   std::fputs(csv.c_str(), stdout);

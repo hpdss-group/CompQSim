@@ -14,6 +14,7 @@
 
 #include "backend/gate_group.hpp"
 #include "planner/execution_plan.hpp"
+#include "support/reference_sim.hpp"
 
 namespace {
 
@@ -23,8 +24,7 @@ using compqsim::PreparedGate;
 using compqsim::check_apply_args;
 using compqsim::prepare_gates;
 using C = std::complex<double>;
-
-constexpr double kPi = 3.14159265358979323846;
+using compqsim::test::kRefPi;
 
 GateOp op(GateType type, std::vector<std::uint32_t> qubits,
           std::vector<double> params = {}) {
@@ -137,11 +137,11 @@ TEST_CASE("prepared coefficients match gate formulas", "[executor][prepare]") {
   CHECK(compqsim::coeff_phase_re(sdg[0]) == 0.0);
   CHECK(compqsim::coeff_phase_im(sdg[0]) == -1.0);
   const std::vector<PreparedGate> t = one(GateType::T, 1, {0});
-  CHECK(compqsim::coeff_phase_re(t[0]) == static_cast<float>(std::polar(1.0, kPi / 4).real()));
-  CHECK(compqsim::coeff_phase_im(t[0]) == static_cast<float>(std::polar(1.0, kPi / 4).imag()));
+  CHECK(compqsim::coeff_phase_re(t[0]) == static_cast<float>(std::polar(1.0, kRefPi / 4).real()));
+  CHECK(compqsim::coeff_phase_im(t[0]) == static_cast<float>(std::polar(1.0, kRefPi / 4).imag()));
   const std::vector<PreparedGate> tdg = one(GateType::TDG, 1, {0});
-  CHECK(compqsim::coeff_phase_re(tdg[0]) == static_cast<float>(std::polar(1.0, -kPi / 4).real()));
-  CHECK(compqsim::coeff_phase_im(tdg[0]) == static_cast<float>(std::polar(1.0, -kPi / 4).imag()));
+  CHECK(compqsim::coeff_phase_re(tdg[0]) == static_cast<float>(std::polar(1.0, -kRefPi / 4).real()));
+  CHECK(compqsim::coeff_phase_im(tdg[0]) == static_cast<float>(std::polar(1.0, -kRefPi / 4).imag()));
   const std::vector<PreparedGate> p = one(GateType::P, 1, {0}, {0.6});
   CHECK(compqsim::coeff_phase_re(p[0]) == static_cast<float>(std::polar(1.0, 0.6).real()));
   CHECK(compqsim::coeff_phase_im(p[0]) == static_cast<float>(std::polar(1.0, 0.6).imag()));

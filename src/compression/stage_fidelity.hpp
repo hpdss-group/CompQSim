@@ -17,7 +17,7 @@ struct StructureOffer {
 };
 
 struct AffineOffer {
-  long double direction=0.L, slope=0.L, target=0.L;
+  long double direction=0.L, slope=0.L;
 };
 
 struct StageOffers {
@@ -44,9 +44,6 @@ struct StageAssessment {
   compression::StageQuality quality;
   compression::NormGainQuality gain_quality;
   float gain = 1.f;
-  long double gain_target = 0.L;
-  bool stage_gain = false;
-  bool keep_raw = false;
   bool use_gain = false;
   bool packet = false;
   bool certified_gain = false;
@@ -61,7 +58,6 @@ StageAssessment assess_stage(const CertifiedStageLimits& limits,
                              const compression::ErrorController& controller,
                              const compression::TrialProposal& proposal,
                              const compression::StageQuality& raw,
-                             std::uint64_t slots, bool limits_valid,
-                             bool stage_gain_enabled);
+                             std::uint64_t slots, bool limits_valid);
 
 }  // namespace compqsim::stage_fidelity

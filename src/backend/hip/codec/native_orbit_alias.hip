@@ -6,7 +6,6 @@
 #include "backend/hip/hip_error.hpp"
 #include "compression/envelope_format.hpp"
 #include "compression/alias_selection.hpp"
-#include "compression/unified_window_budget.hpp"
 
 namespace compqsim::backend::hip::orbit_reload {
 
@@ -184,6 +183,18 @@ static __global__ void compare(const float2* owners, const float2* mates, const 
 
 Trial::~Trial() { release(); }
 
+std::size_t Trial::estimate_device_bytes(std::size_t blocks, bool owner_snapshot) {
+  return blocks * kMetadataBytesPerBlock +
+         (owner_snapshot ? blocks * kOwnerBytesPerBlock : 0);
+}
+
+void Trial::reserve(std::size_t blocks, bool owner_snapshot) {
+  if (!blocks) return;
+  const auto count = static_cast<unsigned>(blocks);
+  ensure_metadata(count);
+  if (owner_snapshot) ensure_owner_snapshot(count);
+}
+
 bool Trial::enabled() const { return group_xor_ != 0 || slot_xor_ != 0; }
 
 bool Trial::is_cross_group_owner(std::uint64_t group) const {
@@ -203,13 +214,6 @@ void Trial::configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot
   owner_ready_ = false;
 }
 
-std::size_t Trial::additional_device_bytes(std::uint64_t group, std::size_t count) const {
-  if (!count || slot_xor_>=count || (group_xor_ && (group & pivot_))) return 0;
-  const auto metadata_slots=std::max<std::size_t>(capacity_,count)-capacity_;
-  const auto owner_slots=group_xor_ ? std::max<std::size_t>(owner_capacity_,count)-owner_capacity_ : 0;
-  return metadata_slots*kMetadataBytesPerBlock + owner_slots*kOwnerBytesPerBlock;
-}
-
 std::size_t Trial::device_bytes() const {
   return capacity_*kMetadataBytesPerBlock + owner_capacity_*kOwnerBytesPerBlock;
 }
@@ -219,7 +223,8 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
   observed_group_ = kNoGroup;
   if (!enabled() || !count || slot_xor_>=count || !amplitudes) return;
   if (!group_xor_) {
-    ensure_metadata(count);
+    if (count > capacity_)
+      throw std::logic_error("compqsim: orbit alias metadata workspace was not reserved");
     ids_.assign(ids,ids+count);
     for (unsigned i=0;i<count;++i)
       if (ids_[i^slot_xor_]!=(ids[i]^(mask_.flip>>16))) return;
@@ -231,8 +236,8 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
   }
   if (!(group & pivot_)) {
     owner_ready_ = false;
-    ensure_metadata(count);
-    ensure_owner_snapshot(count);
+    if (count > capacity_ || count > owner_capacity_)
+      throw std::logic_error("compqsim: orbit alias owner workspace was not reserved");
     owner_group_ = group;
     ids_.assign(ids, ids+count);
     hip_check(hipMemcpyAsync(owners_,amplitudes,std::size_t(count)*kBlockAmplitudes*sizeof(float2),
@@ -248,14 +253,15 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
   observed_group_ = group;
 }
 
-void Trial::finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
-                  compression::BlockQuality* quality_slice,
-                  compression::WindowBudgetLedger& ledger) {
-  if (!enabled() || outputs.empty()) return;
+std::size_t Trial::finish_group(
+    std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
+    compression::BlockQuality* quality_slice,
+    compression::WindowBudgetLedger& ledger) {
+  if (!enabled() || outputs.empty()) return 0;
   // 全零跳过组未经 observe:观测未命中即失效 owner 状态,不触碰质量切片。
   if (observed_group_!=group) {
     owner_ready_ = false;
-    return;
+    return 0;
   }
   if (!quality_slice)
     throw std::logic_error("compqsim: alias finalize without bound group quality");
@@ -268,14 +274,14 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
     owner_zero_.clear();
     for (const auto& block : outputs) owner_zero_.push_back(block.meta.codec==compression::kCodecZero);
     owner_ready_ = true;
-    return;
+    return 0;
   }
   const bool within_group = !group_xor_;
   if (host_equal_.size()!=count || ids_.size()!=count ||
       (!within_group && (!owner_ready_ || owner_zero_.size()!=count ||
                          owner_quality_.size()!=count))) {
     owner_ready_ = false;
-    return;
+    return 0;
   }
   // 提案生成(收益只在此判断):精确比较已证者复用 owner 质量,零 owner
   // 生成 Zero 替换,其余生成 OrbitAlias 参数;无收益候选直接跳过。
@@ -305,8 +311,8 @@ void Trial::finish_group(std::uint64_t group, std::vector<compression::Compresse
     proposals.push_back(std::move(proposal));
   }
   if (!within_group) owner_ready_ = false;
-  if (proposals.empty()) return;
-  (void)compression::apply_alias_proposals(outputs, quality_slice, proposals, ledger);
+  if (proposals.empty()) return 0;
+  return compression::apply_alias_proposals(outputs, quality_slice, proposals, ledger).aliases;
 }
 
 void Trial::release() noexcept {

@@ -95,6 +95,8 @@ TEST_CASE("alias apply: whole-group accept installs and recertifies from incomin
       outputs, slice.data(), {proposal}, ledger);
   CHECK(result.accepted);
   CHECK(result.applied == 1);
+  CHECK(result.aliases == 1);
+  CHECK(result.zeroes == 0);
   CHECK(result.saved_bytes == 50);
   CHECK(outputs[1].meta.codec == compqsim::compression::kCodecOrbitAlias);
   CHECK(outputs[1].meta.payload_len == 0);
@@ -116,6 +118,9 @@ TEST_CASE("alias apply: zero replacement installs the zero codec", "[alias-selec
   const auto result = apply_alias(
       outputs, slice.data(), {proposal}, ledger);
   REQUIRE(result.accepted);
+  CHECK(result.applied == 1);
+  CHECK(result.aliases == 0);
+  CHECK(result.zeroes == 1);
   CHECK(outputs[0].meta.codec == compqsim::compression::kCodecZero);
   CHECK(outputs[0].meta.payload_len == 0);
 }

@@ -5,7 +5,6 @@
 
 #include <hip/hip_runtime.h>
 #include <cfloat>
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>

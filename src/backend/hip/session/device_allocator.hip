@@ -6,7 +6,6 @@
 #include <hip/hip_runtime.h>
 
 #include <memory>
-#include <stdexcept>
 #include <string>
 
 #include "backend/hip/hip_error.hpp"

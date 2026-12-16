@@ -26,7 +26,6 @@ struct QueryTimings {
   double cold_ms = 0.0;
   double warm_ms = 0.0;
   double batch_ms = 0.0;
-  double sink = 0.0;
 };
 
 struct VerifyResult {
@@ -110,18 +109,16 @@ QueryTimings time_queries(compqsim::SimulationResult& result, std::size_t n, std
   }
   const std::uint64_t probe = block_amps - 1;
   const auto t0 = std::chrono::steady_clock::now();
-  const std::complex<double> cold = result.amplitude(probe);
+  result.amplitude(probe);
   const auto t1 = std::chrono::steady_clock::now();
-  t.sink += std::abs(cold);
   result.amplitude(probe);  // 计时区间外预热目标块
   const auto t2 = std::chrono::steady_clock::now();
   for (unsigned i = 0; i < k; ++i) {
-    t.sink -= std::abs(result.amplitude(probe)) * 1e-30;  // 防优化
+    result.amplitude(probe);
   }
   const auto t3 = std::chrono::steady_clock::now();
   const auto batch = result.amplitudes(batch_idx);
   const auto t4 = std::chrono::steady_clock::now();
-  t.sink += static_cast<double>(batch.size()) * 1e-30;
   // 最慢 rank(归约在计时区间之外)。
   const auto reduce_max = [](double v) {
     compqsim::communication::allreduce_max_f64_span(&v, 1);
@@ -139,6 +136,15 @@ std::uint64_t binary_reference_extent(std::size_t n) {
   if (n > 32 || std::numeric_limits<std::streamoff>::max() < (std::uint64_t{16} << n))
     throw std::invalid_argument("streamed binary-fp64 reference requires <=32q and 64-bit file offsets");
   return std::uint64_t{16} << n;
+}
+
+inline double le_f64_component(const std::byte* bytes, std::size_t offset) {
+  std::uint64_t bits = 0;
+  for (unsigned k = 0; k < 8; ++k)
+    bits |= std::uint64_t(std::to_integer<unsigned char>(bytes[offset + k])) << (8 * k);
+  double value = 0;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
 }
 
 // Sequential little-endian FP64 input, bounded to one amplitude batch. The
@@ -171,17 +177,10 @@ class BinaryReferenceReader {
     if (file_.gcount() != size || !file_)
       throw std::invalid_argument("binary-fp64 reference: truncated batch or read error");
     if (hash_) sha_.update(reinterpret_cast<const std::uint8_t*>(bytes_.data()), count * 16);
-    const auto component = [&](std::size_t offset) {
-      std::uint64_t bits = 0;
-      for (unsigned k = 0; k < 8; ++k)
-        bits |= std::uint64_t(std::to_integer<unsigned char>(bytes_[offset + k])) << (8 * k);
-      double value = 0;
-      std::memcpy(&value, &bits, sizeof(value));
-      return value;
-    };
     out.resize(count);
     for (std::size_t j = 0; j < count; ++j) {
-      out[j] = {component(j * 16), component(j * 16 + 8)};
+      out[j] = {le_f64_component(bytes_.data(), j * 16),
+                le_f64_component(bytes_.data(), j * 16 + 8)};
       if (!std::isfinite(out[j].real()) || !std::isfinite(out[j].imag()))
         throw std::invalid_argument("binary-fp64 reference: nonfinite component");
       nonzero_ = nonzero_ || out[j] != std::complex<double>{};
@@ -228,16 +227,9 @@ std::vector<std::complex<double>> parse_reference(
   if (format == "binary-fp64") {
     static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559,
                   "binary-fp64 requires IEEE-754 binary64");
-    auto component = [&](std::size_t offset) {
-      std::uint64_t bits = 0;
-      for (unsigned k = 0; k < 8; ++k)
-        bits |= std::uint64_t(std::to_integer<unsigned char>(bytes[offset + k])) << (8 * k);
-      double value = 0;
-      std::memcpy(&value, &bits, sizeof(value));
-      return value;
-    };
     for (std::size_t i = 0; i < amps; ++i)
-      ref[i] = {component(16 * i), component(16 * i + 8)};
+      ref[i] = {le_f64_component(bytes.data(), 16 * i),
+                le_f64_component(bytes.data(), 16 * i + 8)};
   } else {
     // Own a terminator: strtod must never read beyond the file buffer.
     const std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());

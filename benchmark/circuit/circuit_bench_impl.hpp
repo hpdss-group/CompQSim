@@ -23,6 +23,7 @@
 //   ref             全振幅参考态(二进制单rank<=32q,文本<=24q,--state-file):
 //                   归一化 fidelity、范数偏差、相位对齐后 L2;分块批量
 //                   流式累积,不将全态一次聚合到单点
+//   ref-h           同 ref 但仅按 H=1-预算 一侧计分(语料质量验收档)
 //   analytic:ghz    GHZ 解析参考(两个非零振幅;大规模可用的流式 overlap)
 //   analytic:w      W 态解析参考(n 个单激发振幅)
 //   阈值:--fidelity-min(未设=只报告不判失败)、--norm-tol(默认 1e-3);
@@ -38,7 +39,6 @@
 #pragma once
 
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -73,6 +73,7 @@
 #include "core/errors.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
+#include "support/sha256.hpp"
 
 // 静态归档链接契约:compqsim_hip.a 先于 compqsim.a 被扫描,本 TU 若不
 // 引用任何 compqsim_hip 符号,工厂实现所在成员不会被提取。

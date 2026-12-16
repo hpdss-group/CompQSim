@@ -4,9 +4,9 @@
 #include <cmath>
 #include <complex>
 #include <limits>
-#include <stdexcept>
 #include <string>
 
+#include "core/errors.hpp"
 #include "core/types.hpp"
 #include "frontend/gate_catalog.hpp"
 
@@ -86,21 +86,21 @@ void fill_coefficients(PreparedGate& g, const double (&params)[3]) {
       return;
     }
   }
-  throw std::invalid_argument("compqsim: unknown gate type (enum value " +
+  throw_invalid("unknown gate type (enum value " +
                               std::to_string(static_cast<unsigned>(g.type)) + ")");
 }
 
 void check_operand(std::uint32_t q, std::uint64_t mask, std::size_t dim, const char* which) {
   if (q >= 64) {
-    throw std::invalid_argument(std::string("compqsim: prepared gate ") + which +
+    throw_invalid(std::string("prepared gate ") + which +
                                 " qubit index must be < 64 (got " + std::to_string(q) + ")");
   }
   if (mask != (std::uint64_t{1} << q)) {
-    throw std::invalid_argument(std::string("compqsim: prepared gate ") + which +
+    throw_invalid(std::string("prepared gate ") + which +
                                 " mask is inconsistent with its qubit index");
   }
   if (mask >= dim) {
-    throw std::invalid_argument(std::string("compqsim: prepared gate ") + which +
+    throw_invalid(std::string("prepared gate ") + which +
                                 " qubit index is out of range for dim");
   }
 }
@@ -109,7 +109,7 @@ void check_operand(std::uint32_t q, std::uint64_t mask, std::size_t dim, const c
 
 GatePreparer::GatePreparer(std::uint32_t num_local_qubits) : width_(num_local_qubits) {
   if (num_local_qubits >= 64) {
-    throw std::invalid_argument("compqsim: prepare_gates requires num_local_qubits < 64 (got " +
+    throw_invalid("prepare_gates requires num_local_qubits < 64 (got " +
                                 std::to_string(num_local_qubits) + ")");
   }
 }
@@ -143,34 +143,34 @@ void check_apply_args(const void* amps, std::size_t dim, const PreparedGate* gat
     return;  // 空序列为合法 no-op，不做 dim/指针校验
   }
   if (amps == nullptr) {
-    throw std::invalid_argument("compqsim: apply_gates requires a non-null amplitude buffer");
+    throw_invalid("apply_gates requires a non-null amplitude buffer");
   }
   if (gates == nullptr) {
-    throw std::invalid_argument("compqsim: apply_gates requires a non-null gate array");
+    throw_invalid("apply_gates requires a non-null gate array");
   }
   if (dim == 0 || (dim & (dim - 1)) != 0) {
-    throw std::invalid_argument("compqsim: apply_gates requires dim to be a power of two (got " +
+    throw_invalid("apply_gates requires dim to be a power of two (got " +
                                 std::to_string(dim) + ")");
   }
   if (dim > std::numeric_limits<std::size_t>::max() / (2 * sizeof(float))) {
-    throw std::invalid_argument("compqsim: dim overflows addressable amplitude bytes");
+    throw_invalid("dim overflows addressable amplitude bytes");
   }
   for (std::size_t i = 0; i < count; ++i) {
     const PreparedGate& g = gates[i];
     const unsigned arity = frontend::gate_spec(g.type).arity;
     if (g.workspace_scale) {
       if (g.type != GateType::I || g.mask0 || g.mask1)
-        throw std::invalid_argument("compqsim: workspace scale cannot have gate operands");
+        throw_invalid("workspace scale cannot have gate operands");
       continue;
     }
     if (g.type == GateType::I) {
-      throw std::invalid_argument("compqsim: prepared gates must not contain I (prepare_gates elides it)");
+      throw_invalid("prepared gates must not contain I (prepare_gates elides it)");
     }
     check_operand(g.q0, g.mask0, dim, "first");
     if (arity == 2) {
       check_operand(g.q1, g.mask1, dim, "second");
       if (g.q0 == g.q1) {
-        throw std::invalid_argument("compqsim: two-qubit gate operands must differ");
+        throw_invalid("two-qubit gate operands must differ");
       }
     }
   }

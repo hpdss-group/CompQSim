@@ -46,6 +46,7 @@ class WindowBudgetLedger {
       throw std::logic_error("compqsim: lossy stage gain cap is invalid");
   }
 
+  // 测试观测面(生产路径经 certify_balance 等判据)。
   bool enabled() const noexcept { return enabled_; }
 
   // 阶段终检(仅有损):活动组未提交、余额非法或系数非法均返回 nullopt;
@@ -77,7 +78,7 @@ class WindowBudgetLedger {
 
   bool has_active() const noexcept { return state_ == GroupState::kActive; }
 
-  // 活动组余额/组初余额;无活动组时为已提交的阶段余额。
+  // 活动组余额/组初余额;无活动组时为已提交的阶段余额。测试观测面。
   long double balance() const noexcept {
     return has_active() ? active_credit_.balance_ : balance_;
   }
@@ -132,7 +133,7 @@ class WindowBudgetLedger {
     verify_active("commit");
     balance_ = active_credit_.balance_;
     windows_ += active_credit_.windows_delta_;
-    state_ = GroupState::kCommitted;
+    state_ = GroupState::kNone;
   }
 
  private:
@@ -141,7 +142,7 @@ class WindowBudgetLedger {
                                                 const std::vector<AliasProposal>&,
                                                 WindowBudgetLedger&);
 
-  enum class GroupState { kNone, kActive, kCommitted };
+  enum class GroupState { kNone, kActive };
 
   // 整组替换预检(只读):以组初余额和账本自有系数聚合认证。已安装过的组
   // 拒绝(同组恰一次)。返回候选更新供随后的无分配安装使用。

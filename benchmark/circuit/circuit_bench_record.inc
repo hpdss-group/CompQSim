@@ -214,8 +214,11 @@ std::string build_config_section(const RecordCtx& ctx) {
         ? "rss_empirical" : "triangle");
     f.str("fidelity_layout", ctx.args.fidelity_layout == compqsim::FidelityLayout::kInterleaved
         ? "interleaved" : "planar");
-    f.str("workspace_layout", compqsim::workspace_layout_name(
-        compqsim::workspace_layout_for_options(make_options(ctx.args))));
+    f.str("workspace_layout",
+          compqsim::workspace_layout_for_options(make_options(ctx.args)) ==
+                  compqsim::WorkspaceLayout::kSoA
+              ? "soa"
+              : "aos");
     f.u64("block_qubits", ctx.effective_b);
     f.u64("group_qubits", ctx.effective_g);
     f.u64("requested_block_qubits", ctx.args.block_qubits);
@@ -239,6 +242,20 @@ std::string build_config_section(const RecordCtx& ctx) {
       f.num("norm_tol", ctx.args.norm_tol);
     }
   });
+}
+
+inline std::vector<double> sorted_wall_times(const std::vector<RepRecord>& reps) {
+  std::vector<double> walls;
+  walls.reserve(reps.size());
+  for (const RepRecord& r : reps) walls.push_back(r.wall_ms);
+  std::sort(walls.begin(), walls.end());
+  return walls;
+}
+
+inline double median_of_sorted(const std::vector<double>& walls) {
+  if (walls.empty()) return 0.0;
+  const std::size_t N = walls.size();
+  return N % 2 == 1 ? walls[N / 2] : 0.5 * (walls[N / 2 - 1] + walls[N / 2]);
 }
 
 std::string build_timing_section(const RecordCtx& ctx) {
@@ -277,15 +294,9 @@ std::string build_timing_section(const RecordCtx& ctx) {
       }
       reps_json += "]";
       f.raw("reps", reps_json);
-      std::vector<double> walls;
-      walls.reserve(ctx.reps->size());
-      for (const RepRecord& r : *ctx.reps) {
-        walls.push_back(r.wall_ms);
-      }
-      std::sort(walls.begin(), walls.end());
+      const std::vector<double> walls = sorted_wall_times(*ctx.reps);
       const std::size_t N = walls.size();
-      const double median =
-          N % 2 == 1 ? walls[N / 2] : 0.5 * (walls[N / 2 - 1] + walls[N / 2]);
+      const double median = median_of_sorted(walls);
       // 近端秩四分位(整数索引,不插值;小样本口径稳定)。
       const double q1 = walls[(N - 1) / 4];
       const double q3 = walls[3 * (N - 1) / 4];
@@ -336,6 +347,9 @@ std::string build_stats_section(const RecordCtx& ctx) {
           f.u64("bytes_h2d", st->bytes_h2d);
           f.u64("bytes_d2h", st->bytes_d2h);
           f.u64("host_peak_transient_bytes", st->host_peak_transient_bytes);
+          f.str("host_peak_transient_definition",
+                "v2 host-ledger peak: in-use reserved + external + set metadata, "
+                "excl idle-retained and device-tier; sampled at host lease/external/install");
           f.u64("persistent_payload_bytes", st->persistent_payload_bytes);
           f.u64("persistent_reserved_bytes", st->persistent_reserved_bytes);
           f.u64("pool_idle_retained_bytes", st->pool_idle_retained_bytes);

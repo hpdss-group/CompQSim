@@ -14,15 +14,11 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
-#include <string_view>
 #include <type_traits>
 #include <vector>
-#include <utility>
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
 #include "backend/hip/codec/engine/dither_grid.hpp"

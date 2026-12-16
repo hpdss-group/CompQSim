@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <string>
+
 #include <vector>
 
 #include "backend/execution_context.hpp"
@@ -30,6 +30,7 @@
 #include "planner/planner.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
+#include "hip/support/state_snapshot.hpp"
 #include "runtime/window_driver.hpp"
 #include "state/compressed_state.hpp"
 #include "support/amplitude_checks.hpp"
@@ -55,17 +56,10 @@ namespace {
 
 // 把 Raw 编码状态按布局拼回全态向量(解码与写回同一布局规则的读取侧)。
 std::vector<C> state_to_vector(compqsim::CompressedState& state) {
-  const StateLayout& layout = state.layout();
-  std::vector<C> out(std::size_t{1} << layout.num_qubits, C(0.0, 0.0));
-  std::vector<StateAmplitude> decoded(layout.block_amplitudes());
-  for (compqsim::BlockId id = 0; id < layout.num_blocks(); ++id) {
-    const auto& block = state.read_held(id);
-    REQUIRE(block.meta.codec == "raw");
-    std::memcpy(decoded.data(), state.host_materialize(id), layout.block_bytes());
-    for (std::size_t i = 0; i < decoded.size(); ++i) {
-      out[id * layout.block_amplitudes() + i] = C(decoded[i]);
-    }
-  }
+  const auto raw = compqsim::test::raw_state_snapshot(state);
+  std::vector<C> out;
+  out.reserve(raw.size());
+  for (const auto amp : raw) out.push_back(C(amp));
   return out;
 }
 
@@ -94,16 +88,12 @@ BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
   return BlockedRun{std::move(state), std::move(context)};
 }
 
-Options make_options(std::size_t b, std::size_t g) {
-  return compqsim::test::runtime_options(b, g);
-}
-
 }  // namespace
 
 TEST_CASE("completed raw stages count every payload and envelope without initialization",
           "[runtime][raw][stage-storage]") {
   const Circuit circuit = CircuitBuilder(3).cnot(0, 1).cnot(0, 2).t(1).build();
-  const Options options = make_options(1, 2);
+  const Options options = compqsim::test::runtime_options(1, 2);
   const auto planned = plan(circuit, options, 1);
   REQUIRE(planned.stages.size() >= 2);
   auto run = run_blocked(circuit, options);
@@ -129,7 +119,7 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
                               .cz(2, 4)
                               .h(4)
                               .build();
-  const Options options = make_options(2, 4);
+  const Options options = compqsim::test::runtime_options(2, 4);
 
   BlockedRun run = run_blocked(circuit, options);
   const std::vector<C> got = state_to_vector(run.state);
@@ -157,15 +147,17 @@ TEST_CASE("blocked raw execution matches reference and dense paths", "[runtime][
   CHECK(stats.device_resident_bytes > 0);
 #endif
 
-  // 存储统计:raw 恰为全态字节。
-  CHECK(run.state.storage_statistics().payload_bytes == (std::uint64_t{1} << 5) * sizeof(StateAmplitude));
+  // 存储核算:raw 恰为全态字节。
+  CHECK(compqsim::memory::MemoryManager::instance()
+            .set_accounting(run.state.storage_set())
+            .payload_bytes == (std::uint64_t{1} << 5) * sizeof(StateAmplitude));
 }
 
 TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runtime][raw]") {
   // b=1, g=2:两个 mixing 高位 {1} 与 {2} 超容量 → 分段(写回→再物化);
   // t(1) 为对角门,不参与分段。
   const Circuit circuit = CircuitBuilder(3).cnot(0, 1).cnot(0, 2).t(1).build();
-  const Options options = make_options(1, 2);
+  const Options options = compqsim::test::runtime_options(1, 2);
 
   const ExecutionPlan p = plan(circuit, options, 1);
   // mixing 高位 {1} 与 {2} 不能同段(b=1,g=2 ⇒ |inner|≤1)→ 必然分段
@@ -196,7 +188,7 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
 
 TEST_CASE("blocked raw execution is deterministic", "[runtime][raw]") {
   const Circuit circuit = CircuitBuilder(4).h(0).cnot(0, 2).t(3).swap(1, 2).build();
-  const Options options = make_options(2, 3);
+  const Options options = compqsim::test::runtime_options(2, 3);
 
   BlockedRun a = run_blocked(circuit, options);
   BlockedRun b = run_blocked(circuit, options);
@@ -212,7 +204,7 @@ TEST_CASE("published outputs survive subsequent group encodes", "[runtime][raw]"
   // 已持久化载荷在第二组编码/持久化后逐字节不变 —— 显式编码结果 +
   // 按实际长度独立分配的池缓冲,使持久输出不被临时编码缓冲复用波及。
   const Circuit circuit = CircuitBuilder(4).h(0).cnot(0, 2).t(1).swap(1, 3).build();
-  const Options options = make_options(2, 3);
+  const Options options = compqsim::test::runtime_options(2, 3);
   const ExecutionPlan p = plan(circuit, options, 1);
   auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
@@ -248,7 +240,7 @@ TEST_CASE("window admission path leaves outputs byte-identical", "[runtime][raw]
   // budget==0(跳过足迹/准入)与足额有限预算(走 footprint + Allreduce
   // 准入路径)产出逐字节一致;编码轮次(逐轮约定误差界)一致。
   const Circuit circuit = CircuitBuilder(5).h(0).cnot(0, 3).t(2).swap(1, 4).rx(0.5, 3).build();
-  Options unbudgeted = make_options(2, 4);
+  Options unbudgeted = compqsim::test::runtime_options(2, 4);
   Options budgeted = unbudgeted;
   budgeted.window_host_budget_mb = 64;  // 足额:不缩窗,仅启用准入路径
 
@@ -277,7 +269,7 @@ TEST_CASE("window budget activation leaves published outputs byte-identical",
   // 不覆盖;①输出独立性回归,raw 腿)。电路与比较循环与 hipSZ 腿共享
   //(support/window_budget_case.hpp)。
   const Circuit circuit = compqsim::test::window_budget_circuit();
-  Options wide = make_options(8, 10);  // 16 块,4 组
+  Options wide = compqsim::test::runtime_options(8, 10);  // 16 块,4 组
   Options narrow = wide;
   narrow.window_host_budget_mb = 1;  // 启用准入路径(足印 ≪ 预算,不缩窗)
 
@@ -306,21 +298,21 @@ TEST_CASE("different block/group splits agree within tolerance", "[runtime][raw]
   const std::vector<std::pair<std::size_t, std::size_t>> configs = {
       {1, 3}, {2, 4}, {3, 5}, {6, 6}};
   for (const auto& [b, g] : configs) {
-    BlockedRun run = run_blocked(circuit, make_options(b, g));
+    BlockedRun run = run_blocked(circuit, compqsim::test::runtime_options(b, g));
     compqsim::test::require_fp32_amplitudes_close(state_to_vector(run.state), want);
   }
 }
 
 TEST_CASE("capacity error at planning precedes context creation", "[runtime][raw]") {
   const Circuit circuit = CircuitBuilder(2).cnot(0, 1).build();
-  const Options options = make_options(1, 1);
+  const Options options = compqsim::test::runtime_options(1, 1);
   REQUIRE_THROWS_AS(plan(circuit, options, 1), std::invalid_argument);
   // 规划失败时不创建上下文(无设备分配)——异常即先行返回。
 }
 
 TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
   const Circuit circuit = CircuitBuilder(3).cnot(0, 1).cnot(0, 2).build();
-  const Options options = make_options(1, 2);
+  const Options options = compqsim::test::runtime_options(1, 2);
 
   // 基准:完整计划执行。
   BlockedRun baseline_run = run_blocked(circuit, options);
@@ -364,7 +356,7 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
   // 全部块 → 部分降级)、Host 预算 1 MiB:初始化逐块检查预算并拒绝
   // 后续增长；已发布的前缀仍是精确初态，尚未执行任何门。
   const Circuit circuit = CircuitBuilder(21).h(0).cnot(0, 9).build();
-  Options options = make_options(13, 15);
+  Options options = compqsim::test::runtime_options(13, 15);
   options.host_memory_budget_mb = 1;
   options.device_memory_budget_mb = 8;
 

@@ -4,7 +4,7 @@
 // 证据链:抛错 → active() 仍真 → complete() 仍能集体完成 → finalize 成功。
 #include <cstdio>
 #include <stdexcept>
-#include <vector>
+
 
 #include <compqsim/execution_session.hpp>
 #include "communication/exchange.hpp"

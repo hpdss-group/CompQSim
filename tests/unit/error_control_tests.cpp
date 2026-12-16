@@ -12,7 +12,7 @@ namespace {
 namespace ec = compqsim::compression;
 using Strategy = compqsim::FidelityStrategy;
 using C = std::complex<double>;
-inline ec::NumericBound test_bound() { return ec::numeric_bound(16, 64, 1); }
+using compqsim::compression::test_detail::test_bound;
 
 ec::StageQuality rotation(double angle, double scale = 1) {
   const C input[] = {{1,0}, {0,0}};

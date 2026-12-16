@@ -14,6 +14,7 @@ struct AxialMix : MixProgram {
 
 inline std::size_t prepare_axial(const PreparedGate* gates, std::size_t count,
                                  AxialMix& p) {
+  p = AxialMix{};  // 全新程序(不依赖调用方清零)
   std::size_t used = 0;
   std::uint64_t partner = 0, offset = 0, reads = 0;
   while (p.width + !!partner < AxialMix::capacity && used + 1 < count) {
@@ -26,9 +27,8 @@ inline std::size_t prepare_axial(const PreparedGate* gates, std::size_t count,
     for (; i < count; ++i) {
       const auto& g = gates[i];
       if (!xor_gate(g.type)) break;
-      const bool cx = g.type == GateType::CX;
-      const auto dst = cx ? g.mask1 : g.mask0;
-      const auto src = cx ? g.mask0 : PermutationProgram::one;
+      const auto dst = xor_dst(g);
+      const auto src = xor_src(g);
       if (dst == rotation.mask0) {
         control ^= src;
         inputs |= src;

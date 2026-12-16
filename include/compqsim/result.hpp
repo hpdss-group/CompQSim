@@ -126,6 +126,12 @@ struct RunStats {
   // 字节
   std::uint64_t bytes_h2d = 0;
   std::uint64_t bytes_d2h = 0;
+  // Host 账本瞬态峰值(仅统计构建;口径 v2):运行期间(自 simulate() 装配
+  // 重置点起)Host 账本占用之最大值 = 池在用容量 + 外部 Host 登记 +
+  // 存储集合元数据估价,在每次 Host 租约授予/外部登记增加/块安装时
+  // 采样,跨 rank 取最大(max 归约)。不含池空闲保留容量与 Device 层
+  // 载荷。v1 旧口径(per-set payload_len + 发布后 pending,重复计且漏
+  // Native 候选)的基准数据不可与本字段直接对比。
   std::uint64_t host_peak_transient_bytes = 0;
   // 阶段②池统计(仅统计构建采集,未采集为 0)。统计构建下 simulate()
   // 集合区已做全局归约:payload/reserved/idle/device_resident/spill 与
@@ -199,6 +205,15 @@ class SimulationResult {
 
   std::size_t num_qubits() const;
 
+  // Query classification (SPMD contract): amplitude/amplitudes/probability/
+  // norm/z_expectation/storage_summary are collective queries -- every rank
+  // must call them with the same arguments in the same order while the
+  // session is active (a cold block decode broadcasts, norm/Z/storage
+  // reduce; a warm cache hit may communicate nothing, but the call itself
+  // is still part of the collective sequence). Only the printing or
+  // consumption of the returned value may be rank-local. In contrast,
+  // num_qubits() and stats() are purely local reads with no communication.
+  //
   // 振幅查询:统一乘 global_phase(恰一次;概率与 Z 期望不受影响)。
   std::complex<double> amplitude(std::uint64_t index);
   // 批量振幅:按 BlockId 合并请求,每块只解码一次;返回顺序与输入一致。
@@ -209,6 +224,8 @@ class SimulationResult {
   // Pauli-Z 串期望 ⟨⊗ Z_q⟩:逐块流式;qubits 须互异且 < num_qubits。
   double z_expectation(const std::vector<std::uint32_t>& qubits);
 
+  // Local read only: returns this rank's (already reduced) stats object
+  // by reference; never communicates and is safe to call rank-locally.
   const RunStats& stats() const;
 
   // Collective, read-only metadata query, available in every build. Call on all

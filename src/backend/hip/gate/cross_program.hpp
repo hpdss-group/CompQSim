@@ -100,9 +100,8 @@ inline std::size_t map_output(const PreparedGate* gates, std::size_t count,
   std::size_t n = 0;
   while (n < count && xor_gate(gates[n].type)) {
     const auto& g = gates[n];
-    const bool cx = g.type == GateType::CX;
-    const auto dst = cx ? g.mask1 : g.mask0;
-    const auto src = cx ? g.mask0 : PermutationProgram::one;
+    const auto dst = xor_dst(g);
+    const auto src = xor_src(g);
     if (dst & first.targets) {
       if (second) {
         if (src & second->targets) return 0;
@@ -138,12 +137,12 @@ inline bool gather_translation(const PreparedGate* run, std::size_t n, PermMix& 
     const auto& g = run[i];
     const bool cx = g.type == GateType::CX;
     if (cx) reads |= g.mask0;
-    const auto target = cx ? g.mask1 : g.mask0;
+    const auto target = xor_dst(g);
     if (target != axis) {
       if (p.first || (p.partner && target != p.partner)) return false;
       p.partner = target;
     }
-    p.control[target != axis] ^= cx ? g.mask0 : PermutationProgram::one;
+    p.control[target != axis] ^= xor_src(g);
   }
   return (p.control[0] || p.control[1]) && !(reads & (axis | p.partner));
 }
@@ -164,6 +163,7 @@ struct CountedMix : MixProgram {
 };
 
 inline bool make_phase_count(const PhaseProgram& suffix, std::uint64_t axis, CountedMix::PhaseCount& p) {
+  p = CountedMix::PhaseCount{};  // 全新累加器(不依赖调用方清零)
   for (unsigned i = 0; i < suffix.size; ++i) {
     const auto& term = suffix.terms[i];
     if (!(term.mask & axis) || !(((suffix.skip_hi | suffix.skip_lo) >> i) & 1u)) return false;
@@ -204,6 +204,7 @@ inline std::size_t counted_axis(const PreparedGate* gates, std::size_t count,
 }
 
 inline std::size_t prepare_counted(const PreparedGate* gates, std::size_t count, CountedMix& p) {
+  p = CountedMix{};  // 全新程序(不依赖调用方清零)
   std::size_t used = 0;
   while (p.width < CountedMix::axes && used < count) {
     const auto& g = gates[used];

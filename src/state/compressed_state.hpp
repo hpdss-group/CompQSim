@@ -14,20 +14,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <utility>
 
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
 #include "state/block_placement.hpp"
 
 namespace compqsim {
-
-struct StorageStats {
-  std::uint64_t block_count = 0;           // 本 rank 当前持有块数
-  std::uint64_t payload_bytes = 0;         // 有效载荷字节(Σ payload_len)
-  std::uint64_t reserved_bytes = 0;        // 已发布载荷的实际保留容量(Σ capacity)
-  std::uint64_t peak_transient_bytes = 0;  // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0)
-};
 
 class CompressedState {
  public:
@@ -92,8 +84,6 @@ class CompressedState {
 
   // 记录当前组待提交新载荷字节数(峰值统计;仅契约/统计构建)。
   void note_transient(std::uint64_t pending_bytes);
-
-  StorageStats storage_statistics() const;
 
  private:
   StateLayout layout_;

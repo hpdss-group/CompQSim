@@ -110,6 +110,7 @@ class PinnedStaging {
     return active;
   }
 
+ private:
   // 推进单个提交:事件完成 → 最终 pinned→host 拷贝并返回 false;
   // 未完成返回 true(不阻塞)。票据已被强制排干 → 直接返回 false。
   bool poll_download(const DownloadPending& pending) {
@@ -126,7 +127,6 @@ class PinnedStaging {
     return false;
   }
 
- private:
   void release_slots() noexcept {
     for (auto* slot : {&upload_[0], &upload_[1], &down_[0], &down_[1]}) {
       if (slot->done != nullptr) static_cast<void>(hipEventSynchronize(slot->done));

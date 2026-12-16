@@ -73,7 +73,7 @@ __global__ void scatter_native_reload(NativeReloadBatch<Width> batch, const floa
 }
 
 struct NativeReloadResult {
-  std::size_t streams = 0, workers = 0;
+  std::size_t streams = 0;
 };
 
 // The caller validates descriptors and lends both slots and the producer fence
@@ -104,7 +104,6 @@ NativeReloadResult reload_native_batches(
   for (std::size_t i = 0; i < kWorkerSlots; ++i) {
     if (!batched(i)) continue;
     result.streams += counts[i];
-    ++result.workers;
     auto& slot = *slots[i];
     for (std::size_t plane = 0; plane < counts[i]; ++plane) {
       const auto& descriptor = batches[i].planes[plane];

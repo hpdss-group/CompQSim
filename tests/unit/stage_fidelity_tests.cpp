@@ -110,11 +110,92 @@ TEST_CASE("retained native streams come from final block metadata",
   CHECK(retained_native_streams(meta(kCodecOrbitAlias, 1u << 16)) == 0);
 }
 
+namespace {
+
+// A radially shrunk packet: output = kept * input, so the measured moments
+// are consistent (o = kept², d = kept, e = loss²) and the true log norm is
+// log(o/n). This is the shape the stage-gain path is meant to repair.
+compqsim::compression::StageQuality scaled_quality(double loss) {
+  using namespace compqsim::compression;
+  StageQuality quality;
+  const double kept = 1.0 - loss;
+  quality.valid = true;
+  quality.moments = {1.0, kept * kept, kept, 0.0, loss * loss, 0};
+  quality.residual = loss * loss;
+  quality.alpha = std::asin(std::sqrt(quality.moments.e / quality.moments.o));
+  quality.log_norm = std::log(quality.moments.o / quality.moments.n);
+  quality.relative_l2 = loss;
+  return quality;
+}
+
+compqsim::stage_fidelity::CertifiedStageLimits gain_limits() {
+  compqsim::stage_fidelity::CertifiedStageLimits limits;
+  limits.direction = 0.001L;
+  limits.slope = 0.01L;
+  limits.lo = 0.95L;
+  limits.hi = 1.01L;
+  limits.bound = compqsim::compression::numeric_bound(16, 8, 1);
+  return limits;
+}
+
+}  // namespace
+
+TEST_CASE("exact stage quality commits without a stage gain", "[stage-fidelity]") {
+  using namespace compqsim::compression;
+  ErrorController controller(0.0, 1, FidelityStrategy::kTriangle);
+  const auto proposal = controller.proposal();
+  REQUIRE(proposal.exact);
+  StageQuality raw;
+  raw.valid = true;
+  raw.moments = {1.0, 1.0, 1.0, 0.0, 0.0, 0};
+  raw.residual = 0.0;
+  raw.alpha = 0.0;
+  raw.log_norm = 0.0;
+  raw.relative_l2 = 0.0;
+  const auto assessment = compqsim::stage_fidelity::assess_stage(
+      compqsim::stage_fidelity::CertifiedStageLimits{}, controller, proposal, raw,
+      8ull * 65536ull, true);
+  CHECK(assessment.packet);
+  CHECK_FALSE(assessment.use_gain);
+  CHECK(assessment.accepted());
+}
+
+TEST_CASE("a lossy packet inside the budget keeps its measured quality",
+          "[stage-fidelity]") {
+  using namespace compqsim::compression;
+  ErrorController controller(0.05, 1, FidelityStrategy::kTriangle);
+  const auto proposal = controller.proposal();
+  REQUIRE_FALSE(proposal.exact);
+  const auto raw = scaled_quality(0.005);
+  const auto assessment = compqsim::stage_fidelity::assess_stage(
+      gain_limits(), controller, proposal, raw, 8ull * 65536ull, true);
+  CHECK(assessment.packet);
+  CHECK_FALSE(assessment.use_gain);
+  CHECK(assessment.quality.log_norm == raw.log_norm);
+  CHECK(assessment.accepted());
+}
+
+TEST_CASE("a lossy norm deficit is repaired by the certified stage gain",
+          "[stage-fidelity]") {
+  using namespace compqsim::compression;
+  ErrorController controller(0.01, 1, FidelityStrategy::kTriangle);
+  const auto proposal = controller.proposal();
+  REQUIRE_FALSE(proposal.exact);
+  const auto raw = scaled_quality(0.005);
+  const auto assessment = compqsim::stage_fidelity::assess_stage(
+      gain_limits(), controller, proposal, raw, 8ull * 65536ull, true);
+  CHECK(assessment.packet);
+  REQUIRE(assessment.use_gain);
+  CHECK(assessment.gain > 1.0f);
+  CHECK(assessment.quality.moments.o > raw.moments.o);
+  CHECK(assessment.accepted());
+}
+
 // A candidate whose measured error is far outside the certified envelope
-// must come back not-accepted on both the raw and the stage-gain paths
-// (the driver turns that into the coordinated stage failure). An
-// implementation that fabricates acceptance for out-of-envelope quality
-// (e.g. trusting the requested bound instead of measuring) fails here.
+// must come back not-accepted (the driver turns that into the coordinated
+// stage failure). An implementation that fabricates acceptance for
+// out-of-envelope quality (e.g. trusting the requested bound instead of
+// measuring) fails here.
 TEST_CASE("a stage quality outside the certified envelope is rejected, not accepted",
           "[stage-fidelity]") {
   using namespace compqsim::compression;
@@ -134,14 +215,12 @@ TEST_CASE("a stage quality outside the certified envelope is rejected, not accep
   raw.alpha = 0.7;
   raw.log_norm = 0.0;
   raw.relative_l2 = std::sqrt(0.5);
-  for (bool gain_enabled : {false, true}) {
-    const auto assessment = compqsim::stage_fidelity::assess_stage(
-        limits, controller, proposal, raw, 8ull * 65536ull, true, gain_enabled);
-    CHECK_FALSE(assessment.packet);
-    CHECK_FALSE(assessment.accepted());
-  }
+  const auto assessment = compqsim::stage_fidelity::assess_stage(
+      limits, controller, proposal, raw, 8ull * 65536ull, true);
+  CHECK_FALSE(assessment.packet);
+  CHECK_FALSE(assessment.accepted());
   raw.valid = false;
   const auto invalid = compqsim::stage_fidelity::assess_stage(
-      limits, controller, proposal, raw, 8ull * 65536ull, true, false);
+      limits, controller, proposal, raw, 8ull * 65536ull, true);
   CHECK_FALSE(invalid.accepted());
 }

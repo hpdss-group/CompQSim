@@ -10,14 +10,17 @@
 #include <stdexcept>
 #include <vector>
 
+#include "build_config.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
 #include "hip/support/group_harness.hpp"
+#include "support/block_fixture.hpp"
 #include "hip/support/runtime_options.hpp"
+#include "support/index_helpers.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 #include "runtime/group_operation.hpp"
 #include "runtime/runtime.hpp"
 #include "support/amplitude_checks.hpp"
@@ -37,10 +40,6 @@ compqsim::Circuit mixed_circuit(std::size_t n) {
       .t(2)
       .rz(0.4, 1)
       .build();
-}
-
-compqsim::Options raw_options(std::size_t b, std::size_t g) {
-  return compqsim::test::runtime_options(b, g);
 }
 
 }  // namespace
@@ -148,14 +147,14 @@ TEST_CASE("best-fit borrow across block sizes: b18 slots serve b17 outputs; old-
 
   // 腿 1:b18 产物释放 → 空闲 2 MiB 槽 → b17 输出借用。
   {
-    compqsim::Options big = raw_options(18, 19);
+    compqsim::Options big = compqsim::test::runtime_options(18, 19);
     {
       auto donor = compqsim::simulate(circuit, big);
       CHECK(std::abs(donor.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
     }  // 析构 → 2 MiB 槽进空闲保留
     REQUIRE(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained >= 2 << 20);
 
-    compqsim::Options small = raw_options(17, 19);
+    compqsim::Options small = compqsim::test::runtime_options(17, 19);
     small.device_memory_budget_mb = budget >> 20;
     const mem::DeviceMeters before = mgr.device_meters(0);
     auto result = compqsim::simulate(circuit, small);
@@ -163,17 +162,14 @@ TEST_CASE("best-fit borrow across block sizes: b18 slots serve b17 outputs; old-
     CHECK(mgr.device_occupied_bytes(0) <= budget);  // 不超卖
     CHECK(mgr.device_meters(0).device_reuse_hits > before.device_reuse_hits);  // 借用发生
     const auto& want = compqsim::test::reference_statevector(circuit);
-    std::vector<std::uint64_t> indices(want.size());
-    for (std::size_t i = 0; i < indices.size(); ++i) {
-      indices[i] = i;
-    }
+  const auto indices = compqsim::test::all_indices(circuit.num_qubits);
     compqsim::test::require_fp32_amplitudes_close(result.amplitudes(indices), want);
   }
 
   // 腿 2:旧 Result 共存(b18 驻留在租)下运行 b17:仍完成且互不串线。
   {
-    compqsim::Options big = raw_options(18, 19);
-    compqsim::Options small = raw_options(17, 19);
+    compqsim::Options big = compqsim::test::runtime_options(18, 19);
+    compqsim::Options small = compqsim::test::runtime_options(17, 19);
     small.device_memory_budget_mb = budget >> 20;
     auto old_result = compqsim::simulate(circuit, big);
     CHECK(mgr.device_occupied_bytes(0) > 0);  // 旧 Result 持久占用入账
@@ -234,10 +230,7 @@ TEST_CASE("residency and demotion: publish, materialize, accounting", "[memory][
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
   const std::uint64_t set = mgr.create_auto_set();
 
-  compqsim::compression::BlockMeta meta;
-  meta.codec = compqsim::compression::kCodecRaw;
-  meta.amplitude_count = 32;
-  meta.payload_len = 256;
+  const auto meta = compqsim::test::raw_meta(32, 256);
 
   // 设备驻留发布 → 宿主取回语义(降级 D2H)。
   compqsim::compression::CompressedBlock block;
@@ -254,12 +247,12 @@ TEST_CASE("residency and demotion: publish, materialize, accounting", "[memory][
   std::vector<std::byte> before_host;
   {
     // 降级 → Host 句柄;二次降级 no-op。
-    CHECK(mgr.demote_block(set, 1));
+    mgr.demote_block(set, 1);
     const auto* rec = mgr.find_block(set, 1);
     CHECK(rec->payload.tier == MemoryTier::kHost);
     const std::byte* p = mgr.host_read(rec->payload, len);
     before_host.assign(p, p + len);
-    CHECK(mgr.demote_block(set, 1));  // no-op 路径
+    mgr.demote_block(set, 1);  // no-op 路径
     const std::byte* q = mgr.host_read(mgr.find_block(set, 1)->payload, len);
     CHECK(std::equal(before_host.begin(), before_host.end(), q));
   }
@@ -277,7 +270,7 @@ TEST_CASE("forced device spill: end-to-end correctness and queries", "[memory][h
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
 
   const compqsim::Circuit circuit = mixed_circuit(20);
-  compqsim::Options options = raw_options(9, 11);  // FP32 块 4KiB，完整态 8MiB
+  compqsim::Options options = compqsim::test::runtime_options(9, 11);  // FP32 块 4KiB，完整态 8MiB
   options.device_memory_budget_mb = 5;
   // 状态自身 8MiB > 5MiB 设备预算，保证溢出而不依赖上下文内部常量；
   // b/g 保持小工作区，Host 不限额，因此应可完成并正确查询。
@@ -285,10 +278,7 @@ TEST_CASE("forced device spill: end-to-end correctness and queries", "[memory][h
   CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
 
   const std::vector<C> want = compqsim::test::reference_statevector(circuit);
-  std::vector<std::uint64_t> indices(want.size());
-  for (std::size_t i = 0; i < indices.size(); ++i) {
-    indices[i] = i;
-  }
+  const auto indices = compqsim::test::all_indices(circuit.num_qubits);
   compqsim::test::require_fp32_amplitudes_close(result.amplitudes(indices), want);
   CHECK(mgr.device_spill_count() > 0);
 }
@@ -300,7 +290,7 @@ TEST_CASE("simulate under old-result occupancy completes and queries", "[memory]
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
 
   const compqsim::Circuit circuit = mixed_circuit(8);
-  compqsim::Options options = raw_options(3, 5);
+  compqsim::Options options = compqsim::test::runtime_options(3, 5);
   auto first = compqsim::simulate(circuit, options);
   CHECK(mgr.device_occupied_bytes(0) > 0);  // 旧 Result 的持久占用入账
 
@@ -317,7 +307,7 @@ TEST_CASE("failed run cleans up; old result survives; next run works", "[memory]
   mgr.attach_device_allocator(0, mem::create_device_allocator(0));
 
   const compqsim::Circuit circuit = mixed_circuit(8);
-  compqsim::Options options = raw_options(3, 5);
+  compqsim::Options options = compqsim::test::runtime_options(3, 5);
   auto survivor = compqsim::simulate(circuit, options);
 
   compqsim::Options doomed = options;
@@ -341,7 +331,7 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   // 两构建一致)。在途析构的硬契约(契约构建中止诊断)由代码承担 ——
   // GPU 上下文不过 fork,不在测试中演示进程级中止。
   const compqsim::Circuit circuit = mixed_circuit(8);
-  compqsim::Options options = raw_options(3, 5);
+  compqsim::Options options = compqsim::test::runtime_options(3, 5);
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
@@ -349,9 +339,7 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   const compqsim::Stage& stage = p.stages.front();
   const compqsim::PreparedGateGroup prep(stage, p.layout.block_qubits);
   compqsim::BlockGroupIterator it(p.layout, stage.inner);
-  const auto capacity_bound =
-      compqsim::compression::max_encoded_bytes(options.codec, p.layout.block_qubits);
-  compqsim::GroupOperation op(prep, it, 0, options, *context, capacity_bound,
+  compqsim::GroupOperation op(prep, it, 0, options, *context,
                               compqsim::test::group_inputs(state, it, 0), false);
   REQUIRE_THROWS_AS(op.take_outputs(), std::invalid_argument);
   // 正常推进到完成后取走(析构路径随之合法)。
@@ -367,7 +355,7 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   // 连续两个 GroupOperation 交替推进,先完成者的已发布输出不受后者
   // 编码/持久化影响(临时编码缓冲按槽位串行复用,流序保证)。
   const compqsim::Circuit circuit = mixed_circuit(10);
-  compqsim::Options options = raw_options(4, 6);
+  compqsim::Options options = compqsim::test::runtime_options(4, 6);
   const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, 1);
   auto context = compqsim::create_execution_context(options, p, {}, compqsim::compression::RuntimeSwitches{});
   compqsim::CompressedState state(p.layout, 0, 1);
@@ -441,3 +429,24 @@ TEST_CASE("device budget admission is monotonic on the 20/30/40 MiB ladder",
   if (success[0]) CHECK(success[1]);
   if (success[1]) CHECK(success[2]);
 }
+
+#if COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
+TEST_CASE("host transient peak excludes device-tier payloads", "[memory][hip]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.attach_device_allocator(0, mem::create_device_allocator(0));
+  mgr.reset_host_transient_peak();
+  const std::uint64_t at_reset = mgr.host_transient_peak();
+
+  const BufferHandle dev = mgr.allocate_payload(65536, MemoryTier::kDevice, 0);
+  REQUIRE(!dev.null());
+  CHECK(mgr.host_transient_peak() == at_reset);  // 纯 Device 驻留不进 Host 账本峰值
+  mgr.release_payload(dev);
+  CHECK(mgr.host_transient_peak() == at_reset);
+
+  const BufferHandle host = mgr.allocate_payload(4096);
+  CHECK(mgr.host_transient_peak() > at_reset);
+  mgr.release_payload(host);
+  mgr.reclaim_idle(true);
+  mgr.reclaim_idle(false);
+}
+#endif

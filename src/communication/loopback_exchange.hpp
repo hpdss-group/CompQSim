@@ -22,8 +22,6 @@
 namespace compqsim {
 namespace communication {
 
-class LoopbackExchange;  // 定义在 loopback_exchange.cpp(测试传输实现)
-
 class LoopbackNetwork {
  public:
   LoopbackNetwork(int endpoints, ExchangeConfig cfg = {});

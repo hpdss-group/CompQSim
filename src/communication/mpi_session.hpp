@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <vector>
 
-#include "compqsim/execution_session.hpp"
 #include "core/types.hpp"
 
 namespace compqsim {

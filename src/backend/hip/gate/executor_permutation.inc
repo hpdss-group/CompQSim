@@ -138,5 +138,3 @@ std::size_t launch_permutation(ComplexView amps, std::size_t dim, const Prepared
   return length;
 }
 
-// A sparse term skips one parity class. Fold polarity into a spare
-// index bit so the inner loop reads just one active factor per term.

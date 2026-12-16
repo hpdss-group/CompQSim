@@ -1,8 +1,6 @@
 #include "planner/planner.hpp"
 
 #include <algorithm>
-#include <set>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -152,7 +150,7 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits) {
     cfg.group_qubits = std::max(default_group, cfg.block_qubits);
   }
   if (cfg.group_qubits < cfg.block_qubits) {
-    cfg.group_qubits = cfg.block_qubits;  // 显式 group >= block 已由 validate 保证
+    cfg.group_qubits = cfg.block_qubits;  // 显式 group 可小于默认 block(validate 只约束双显式)
   }
   return cfg;
 }
@@ -177,9 +175,8 @@ PlanConfig resolve_plan_for_ranks(const Circuit& circuit, const Options& options
   const std::size_t base = cfg.group_qubits;
   const std::size_t parallel =
       circuit.num_qubits >= ceillog ? circuit.num_qubits - ceillog : 0;
-  const std::size_t chosen =
-      gate_width > base ? base : std::min(base, std::max(parallel, gate_width));
-  cfg.group_qubits = static_cast<std::uint32_t>(std::max<std::size_t>(chosen, b));
+  const std::size_t chosen = std::min(base, std::max(parallel, gate_width));
+  cfg.group_qubits = static_cast<std::uint32_t>(chosen);
   return cfg;
 }
 
@@ -193,13 +190,11 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks) {
 
   // 全部触位先过唯一规则来源(位号 vs 电路位数在此检查)。
   for (const GateOp& op : circuit.ops) {
-    if (op.type == GateType::I) {
-      continue;
-    }
     frontend::check_gate_op(op, circuit.num_qubits);
   }
 
-  // 单门容量预检(mixing 位驱动;对角门的 condition 位可留 Outer,
+  // 单门容量预检(mixing 位驱动;对角门的 condition 位可留 Outer,故只按
+  // mixing 高位计入所需工作集宽度)。
   for (std::size_t i = 0; i < circuit.ops.size(); ++i) {
     const GateOp& op = circuit.ops[i];
     if (op.type == GateType::I) {
@@ -237,13 +232,13 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks) {
       if (op.type == GateType::I) {
         continue;
       }
-      std::vector<std::uint32_t> merged =
-          union_sorted(cur_inner, high_bits(mixing_qubits(op), b));
+      std::vector<std::uint32_t> high = high_bits(mixing_qubits(op), b);
+      std::vector<std::uint32_t> merged = union_sorted(cur_inner, high);
       if (static_cast<std::uint64_t>(b) + merged.size() > g) {
         spans.push_back({span_begin, i, std::move(cur_inner)});
         cur_inner.clear();
         span_begin = i;
-        merged = high_bits(mixing_qubits(op), b);  // 单门预检已保证可容纳
+        merged = std::move(high);  // 单门预检已保证可容纳
       }
       cur_inner = std::move(merged);
       span_open = true;

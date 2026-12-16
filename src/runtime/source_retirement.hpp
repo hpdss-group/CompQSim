@@ -46,9 +46,6 @@ class SourceRetirement {
   std::vector<BlockLifetime> lifetimes_;
   std::vector<char> held_;
   std::unordered_map<BlockId, BlockId> alias_owner_;
-  std::uint64_t initial_blocks_ = 0, retired_blocks_ = 0;
-  std::uint64_t consumed_blocks_ = 0;
-  std::uint64_t expected_alias_reads_ = 0, alias_reads_ = 0;
 };
 
 }  // namespace compqsim

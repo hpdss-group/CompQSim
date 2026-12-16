@@ -12,6 +12,9 @@
 
 namespace compqsim::qasm_detail {
 
+// LBrace/RBrace/Assign/Equals 无 parser 消费点,但须可词法:全文件先词法
+// 后语法,缺此四者会使 if/gate 等不支持构造在词法层以 Syntax+字符列报错,
+// 掩盖 parser 的 Unsupported 语句级诊断(种类与位置由 qasm_tests 锁定)。
 enum class Tok : std::uint8_t {
   Ident,
   Number,

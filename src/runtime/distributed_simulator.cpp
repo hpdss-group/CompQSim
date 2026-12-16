@@ -34,7 +34,7 @@
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
 #include "runtime/distribution.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 #include "core/fnv1a.hpp"
 #include "runtime/plan_digest.hpp"
 #include "runtime/result_factory.hpp"
@@ -166,11 +166,11 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
   compression::RuntimeSwitches runtime_switches;
   ExecutionPlan execution_plan;
+  std::vector<pauli_orbit::Mask> orbit_masks;
   compression::TemplateHintsParse parsed_hints;
   std::string startup_error;
   std::uint64_t startup_digest = 0;
   try {
-    options.validate();
     validate_circuit(circuit);
     const compression::CompressionEnvironmentDescription env =
         compression::describe_compression_environment();
@@ -181,14 +181,16 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         options, circuit.num_qubits, execution_plan.config.block_qubits,
         execution_plan.layout.num_blocks());
     if (!matrix.ok) throw UniformConfigError(matrix.error);
+    if (options.codec != compression::kCodecRaw &&
+        execution_plan.layout.num_qubits <= 32)
+      orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
     std::vector<std::size_t> stage_cuts;
     stage_cuts.reserve(execution_plan.stages.size());
     for (const auto& stage : execution_plan.stages)
       stage_cuts.push_back(stage.last_op);
     parsed_hints = compression::parse_template_hints(
         options.template_hints_path, circuit.num_qubits, stage_cuts);
-    const auto& hints = parsed_hints;
-    if (!hints.ok) throw UniformConfigError(hints.error);
+    if (!parsed_hints.ok) throw UniformConfigError(parsed_hints.error);
 #if COMPQSIM_HAS_HIP
     // Explicit memory budgets are validated from the same context estimate the
     // allocator uses, so a budget rejection is a clean collective config error.
@@ -213,9 +215,10 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
           : std::numeric_limits<std::uint64_t>::max();
       const std::uint64_t host_used = manager.host_usage().occupied_bytes();
       snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
-      const ContextMemoryEstimate estimate =
-          estimate_context_memory(options, execution_plan, snapshot,
-                                  runtime_switches.norm_audit);
+      const ContextMemoryEstimate estimate = estimate_context_memory(
+          options, execution_plan, snapshot,
+          runtime_switches.norm_audit && options.codec == compression::kCodecNative,
+          &orbit_masks);
       if (estimate.device_bytes > snapshot.device_room_bytes ||
           estimate.host_bytes > snapshot.host_room_bytes)
         throw UniformConfigError(
@@ -225,7 +228,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     startup_digest = compression::combine_startup_digest(
         compression::combine_startup_digest(
             plan_fingerprint(circuit, execution_plan, options),
-            compression::combine_startup_digest(env.digest, hints.content_hash)),
+            compression::combine_startup_digest(env.digest, parsed_hints.content_hash)),
         admission_participates(options.window_host_budget_mb,
                                options.host_memory_budget_mb, kContractChecks)
             ? 1
@@ -326,7 +329,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     std::string context_error;
     try {
       context = create_execution_context(effective, execution_plan, parsed_hints.recipes,
-                                     runtime_switches, static_cast<std::size_t>(R));
+                                     runtime_switches, static_cast<std::size_t>(R),
+                                     &orbit_masks);
     } catch (const std::exception& e) {
       context_error = e.what();
     }
@@ -342,6 +346,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 
     // 分片状态与初始化(各 owner 本地构造 |0..0> 对应块,零通信)。持久
     // host 预算按本 rank 分片量判定(不保证全体一致)→ 失败走 Abort。
+    // 本运行 Host 瞬态峰值自此计量(reset 快照含既存占用,如上一结果仍存活)。
+    memory::MemoryManager::instance().reset_host_transient_peak();
     CompressedState state(execution_plan.layout, info.rank, R, run_id);
     initialize_state(state, effective, *context);
     check_host_budget(effective, 0, 0);
@@ -357,11 +363,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     communication::MpiBlockExchange exchange(exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);
-    std::vector<pauli_orbit::Mask> orbit_masks;
-    if (effective.codec != compression::kCodecRaw &&
-        execution_plan.layout.num_qubits <= 32) {
-      orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
-    }
     std::complex<double> common_phase{1., 0.};
     StageDistribution final_distribution = execute_distributed(
         execution_plan, state, effective, *context, exchange, scheduler, runtime_switches,
@@ -395,13 +396,11 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       merged.native_batch_capacity_blocks = std::uint64_t(times[kTimes]);
       merged.native_max_submitted_batch_blocks = std::uint64_t(times[kTimes + 1]);
     } else {
-      // Raw executes every planned group exactly once. Gate-plan dispatch
-      // counters are collected in every build and summed here like the
-      // lossy codec counters; this point is past execute_distributed, so
-      // every rank reaches the same collective.
-      merged.attempted_groups = 0;
-      for (const auto& stage : execution_plan.stages)
-        merged.attempted_groups += BlockGroupIterator(execution_plan.layout, stage.inner).group_count();
+      // Raw: attempted_groups 已由流水线在每个窗口发布收尾后按窗口宽度
+      // 于全体 rank 相同累加(窗口为组集合的连续划分,各 rank 共享同一
+      // 已完成窗口描述),到此已是相同的全局值,不再求和归约;仅
+      // gate-plan hits 与 lossy 同样归约。此处已过 execute_distributed,
+      // 全体 rank 到达同一集体。
       constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
       std::uint64_t hits[kHits];
       for (std::size_t i = 0; i < kHits; ++i)
@@ -411,6 +410,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         merged.gate_plan_hits.*(kGatePlanHitFields[i]) = hits[i];
     }
     if constexpr (kProfiling) {
+      merged.host_peak_transient_bytes =
+          memory::MemoryManager::instance().host_transient_peak();
       reduce_global_stats(merged);
     }
 

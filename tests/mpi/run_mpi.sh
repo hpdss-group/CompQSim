@@ -41,7 +41,6 @@ fi
 ssh_agent="${COMPQSIM_MPI_SSH_AGENT:-ssh -p ${COMPQSIM_SSH_PORT:-} ${COMPQSIM_SSH_OPTS:-}}"
 # 置空的 COMPQSIM_MPI_PML 视同未设(避免透传空值给 --mca pml)。
 pml="${COMPQSIM_MPI_PML:-ob1}"
-[[ -z "$pml" ]] && pml="ob1"
 if [[ "$multi" == 1 && "$pml" == "ob1" ]]; then
   # 跨节点默认不走 ob1(见上方注释);显式 COMPQSIM_MPI_PML=ob1 仍可强制。
   pml="none"

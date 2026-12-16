@@ -5,7 +5,6 @@
 #include "compqsim/qasm.hpp"
 
 #include <cmath>
-#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -297,7 +296,7 @@ class Parser {
            quantum ? "total qubit count exceeds 2^32" : "total classical bit count exceeds 2^32");
     }
     const std::size_t size = static_cast<std::size_t>(length.value);
-    std::size_t& total = quantum ? total_qubits_ : total_clbits_;
+    std::size_t& total = quantum ? circuit_.num_qubits : circuit_.num_clbits;
     if (total + size > frontend::kMaxBitCount) {
       fail(QasmErrorKind::Semantic, source_, length.line, length.column,
            quantum ? "total qubit count exceeds 2^32" : "total classical bit count exceeds 2^32");
@@ -307,11 +306,6 @@ class Parser {
     reg.size = size;
     reg.quantum = quantum;
     total += size;
-    if (quantum) {
-      circuit_.num_qubits = total;
-    } else {
-      circuit_.num_clbits = total;
-    }
   }
 
   ResolvedArg parse_arg(bool want_quantum, const char* what) {
@@ -489,8 +483,6 @@ class Parser {
   std::string source_;
   std::size_t pos_ = 0;
   std::map<std::string, RegInfo> regs_;
-  std::size_t total_qubits_ = 0;
-  std::size_t total_clbits_ = 0;
   bool qelib_included_ = false;
   Circuit circuit_;
 };

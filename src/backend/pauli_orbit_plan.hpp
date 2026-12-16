@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "core/layout.hpp"
+#include "frontend/gate_catalog.hpp"
 #include "planner/execution_plan.hpp"
 
 namespace compqsim::pauli_orbit {
@@ -57,8 +59,8 @@ inline bool transport(Mask& mask, const GateOp& gate) {
     case GateType::P:
       return !x || gate.params[0] == 0.;
     case GateType::U3: {
-      constexpr double pi = 3.14159265358979323846;
-      if (gate.params[0] == pi / 2 && gate.params[1] == 0. && gate.params[2] == pi) {
+      if (gate.params[0] == frontend::kPi / 2 && gate.params[1] == 0. &&
+          gate.params[2] == frontend::kPi) {
         hadamard();
         return true;
       }
@@ -81,6 +83,69 @@ inline std::vector<Mask> stage_masks(const Circuit& circuit, const ExecutionPlan
       throw std::logic_error("Pauli orbit probe received invalid native gate cuts");
     for (; gate < stage.last_op && mask.known; ++gate) mask.known = transport(mask, circuit.ops[gate]);
     result.push_back(mask);
+  }
+  return result;
+}
+
+// Stage-local orbit decomposition (group/slot/in-block XOR plus the highest
+// group XOR bit). Shared by execution scheduling and workspace estimation so
+// both see exactly the same partner geometry.
+struct OrbitXorLocation {
+  std::uint64_t group_xor = 0;
+  std::uint64_t slot_xor = 0;
+  std::uint64_t local_xor = 0;
+  std::uint64_t group_pivot = 0;
+};
+
+inline OrbitXorLocation locate_orbit_xor(const BlockGroupIterator& groups,
+                                         std::uint64_t amplitude_flip) {
+  const auto& layout = groups.layout();
+  if (amplitude_flip >= (std::uint64_t{1} << layout.num_qubits))
+    throw std::invalid_argument("compqsim: orbit flip is outside the stage layout");
+  const auto location = groups.locate(amplitude_flip >> layout.block_qubits);
+  OrbitXorLocation result;
+  result.group_xor = location.group;
+  result.slot_xor = location.slot;
+  result.local_xor = amplitude_flip & (layout.block_amplitudes() - 1);
+  for (auto bits = result.group_xor; bits; bits >>= 1)
+    result.group_pivot = result.group_pivot ? result.group_pivot << 1 : 1;
+  return result;
+}
+
+inline OrbitXorLocation locate_orbit_xor(const StateLayout& layout,
+                                         const std::vector<std::uint32_t>& inner,
+                                         std::uint64_t amplitude_flip) {
+  const BlockGroupIterator groups(layout, inner);
+  return locate_orbit_xor(groups, amplitude_flip);
+}
+
+struct StageAliasSchedule {
+  bool group_order = false;
+  bool cross_card = false;
+  std::uint64_t group_xor = 0;
+  std::uint64_t slot_xor = 0;
+  std::uint64_t local_xor = 0;
+};
+
+inline StageAliasSchedule stage_alias_schedule(
+    const StateLayout& layout, const std::vector<std::uint32_t>& inner,
+    const Mask& mask, std::size_t stage_index, std::size_t stage_count,
+    int rank_count, bool interleaved) {
+  StageAliasSchedule result;
+  if (!mask.known || !mask.flip) return result;
+  const auto location = locate_orbit_xor(layout, inner, mask.flip);
+  const bool last_stage = stage_index + 1 == stage_count;
+  if ((rank_count == 1 && layout.block_qubits == 16) ||
+      (rank_count > 1 && last_stage && location.group_xor == 0)) {
+    result.group_order = true;
+  } else if (layout.block_qubits <= 16 && location.group_xor != 0 && interleaved &&
+             (rank_count > 1 || layout.block_qubits < 16)) {
+    result.cross_card = true;
+  }
+  if (result.group_order || result.cross_card) {
+    result.group_xor = location.group_xor;
+    result.slot_xor = location.slot_xor;
+    result.local_xor = location.local_xor;
   }
   return result;
 }

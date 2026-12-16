@@ -45,6 +45,9 @@ void Options::validate() const {
   }
   if (!(fidelity_error_budget >= 0.0 && fidelity_error_budget < 1.0))
     throw_invalid("Options::fidelity_error_budget must be finite and in [0,1)");
+  if (fidelity_error_budget > 0.0 && !(fidelity_target() < 1.0))
+    throw_invalid("Options::fidelity_error_budget positive value must give a "
+                  "representable fidelity target below 1");
   if (fidelity_strategy != FidelityStrategy::kTriangle &&
       fidelity_strategy != FidelityStrategy::kRss)
     throw_invalid("unknown fidelity strategy");

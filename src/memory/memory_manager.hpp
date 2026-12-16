@@ -114,7 +114,6 @@ class MemoryManager {
   // 自动身份(CPU 单测等无会话场景),返回新身份。
   std::uint64_t create_auto_set();
   void destroy_set(std::uint64_t set_id);  // 释放全部记录与租约
-  bool has_set(std::uint64_t set_id) const;
   std::uint64_t metadata_bytes() const;
   bool sets_empty() const;  // finalize 契约断言用
 
@@ -159,6 +158,14 @@ class MemoryManager {
   // 占用 + 增量 ≤ 上界 即可容纳。
   bool device_admits(int device_id, std::uint64_t user_budget_mb,
                      std::uint64_t demand_bytes) const;
+  // 只读预测:按与 allocate_payload 相同的选槽规则,当前空闲表中可被
+  // 同长度载荷复用的槽数(Device 同设备且容量 ∈ [cap,2cap],Host 精确容量)。
+  std::uint64_t reusable_payload_slots(MemoryTier tier, std::uint64_t len,
+                                       int device_id = -1) const;
+  // 只读预测:按 try_allocate_device 的复用/新增/单次回收顺序,当前状态
+  // 最多可容纳多少块同长度(≤ limit)设备载荷;不修改池状态。
+  std::uint64_t device_admissible_blocks(int device_id, std::uint64_t user_budget_mb,
+                                         std::uint64_t len, std::uint64_t limit) const;
   // 尝试设备分配:预算不满足时先回收设备空闲保留再判;仍不可容纳 →
   // 返回空句柄(调用方降级 Host;可完成路径由 Host 预约保证)。物理
   // 申请抛 DeviceOOMError 时进入恢复:刷新实际状态(失效 free 缓存)→
@@ -179,9 +186,8 @@ class MemoryManager {
 
   // ---- 降级(受控 Host 后备) ----
   // 单块 D→H(拷贝经设备分配器,安全点调用):Device 驻留块的宿主侧
-  // 取回语义(线格式发送前/测试读取)。块已在 Host 时为 no-op;返回
-  // 降级后的 Host 句柄是否有效。
-  bool demote_block(std::uint64_t set_id, BlockId id);
+  // 取回语义(线格式发送前/测试读取)。块已在 Host 时为 no-op;失败抛错。
+  void demote_block(std::uint64_t set_id, BlockId id);
 
   // ---- Host 访问(仅 Host 槽;Device 槽抛错——设备数据只经设备侧接口移动) ----
   const std::byte* host_read(const BufferHandle& handle, std::uint64_t len) const;
@@ -193,20 +199,32 @@ class MemoryManager {
   // Host 准入快照(in-use/idle/external/metadata 同一来源;只读)。
   HostUsage host_usage() const;
 
-  // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0——与
-  // StorageStats.peak_transient_bytes 的既定门控一致)。
+  // 提交期新旧载荷共存峰值(仅契约/统计构建维护,正式构建恒 0)。
+  // pending_bytes 必须是尚未安装的新载荷字节:峰值采样点为安装前
+  // (旧记录尚存、新载荷已分配),不得在发布后调用(否则已入账载荷
+  // 被再加一次)。
   void note_transient(std::uint64_t set_id, std::uint64_t pending_bytes);
   std::uint64_t peak_transient(std::uint64_t set_id) const;
 
+  // Host 账本瞬态峰值(仅契约/统计构建维护,正式构建恒 0):运行期间
+  // Host 账本三类占用之和的最大值 -- 池在用容量(host_counters in_use,
+  // 含已发布与临时租约的取整容量)+ 外部 Host 登记 + 存储集合元数据
+  // 估价(metadata_bytes)。池空闲保留容量与 Device 层载荷不计入(它们
+  // 各有独立口径:pool_idle_retained_bytes / device_* 系列)。
+  // 采样点:Host 租约授予、外部 Host 登记变更与块安装时(即每次账本
+  // 增加的时刻),窗口/阶段间以最大值保留。reset 以当前账本总量为
+  // 新运行的起点(已存活的旧结果等既存占用计入起点)。
+  std::uint64_t host_transient_peak() const;
+  void reset_host_transient_peak();
+
   // 空闲容量回收:归还池空闲保留(仅未租出槽),返回回收字节数。
   // device=true 时连同设备层空闲槽(经分配器释放;安全点调用)。
-  std::uint64_t reclaim_idle(bool device = true);
+  std::uint64_t reclaim_idle(bool device = false);
 
   // ②:设备分配器挂载(按 device_id 隔离;重复挂载覆盖旧实例,同时
   // 失效该设备 free/total 缓存并重置保留水位 —— 新分配器即新数据源)。
   void attach_device_allocator(int device_id, std::unique_ptr<DeviceAllocator> allocator);
   DeviceAllocator* device_allocator(int device_id) const;
-  bool has_device_allocator(int device_id) const;
 
   // 外部设备资源登记(查询上下文等工作集/暂存;非池槽):按 key 覆盖
   // 记账,计入会话设备占用;析构方负责清零。
@@ -247,6 +265,7 @@ class MemoryManager {
   };
 
   Slot& leased_slot(const BufferHandle& handle) const;  // 校验索引/generation/在租
+  Slot& leased_host_slot(const BufferHandle& handle, std::uint64_t len, const char* op) const;
   void reclaim_device_idle(int device_id);  // 仅设备层空闲回收(按设备)
   // 批量回收共用提交步骤(reclaim_idle/reclaim_device_idle 同源):索引
   // 向量按几何规则预留(可抛,须在销毁任何槽之前完成);单槽退役只剩
@@ -270,8 +289,10 @@ class MemoryManager {
     std::int64_t pool_delta = 0;  // 采样后池物理净增(申请+/释放-)
   };
   void note_leased(const Slot& slot);
+  void note_host_transient();
   void note_released(const Slot& slot);
   void note_idle_gone(const Slot& slot);
+  TierCounters& counters_for(const Slot& slot);
   void touch_device_peak(int device_id);  // 保留水位 = max(在用+空闲)
   std::uint64_t cached_device_free(int device_id) const;
   // 共享选槽规则:容量 ∈ [capacity, match_upper_bound] 的首条空闲槽
@@ -312,6 +333,8 @@ class MemoryManager {
 
   std::map<std::pair<int, std::string>, std::uint64_t, ExternalDeviceKeyLess> external_device_;
   std::map<std::string, std::uint64_t> external_host_;
+  std::uint64_t external_host_total_ = 0;  // external_host_ 值之和(增量维护)
+  std::uint64_t host_transient_peak_bytes_ = 0;
   std::uint64_t device_spills_ = 0;
   std::uint64_t device_spilled_bytes_ = 0;  // 降级请求容量累计
   // OOM 恢复计量(oom_events 口径:进入恢复流程的请求数;异常逃出路径
@@ -330,7 +353,7 @@ class MemoryManager {
   mutable std::map<int, DeviceFreeSample> device_free_cache_;
 };
 
-// ---- 便利构造与块级只读访问(测试/线格式/初始化共用) ----
+// ---- 测试夹具构造与块级只读访问 ----
 
 // 按实际长度分配池缓冲并拷入字节,构造完整编码块。
 compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta& meta,

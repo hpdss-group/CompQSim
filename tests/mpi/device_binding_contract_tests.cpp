@@ -9,7 +9,7 @@
 #include <compqsim/simulator.hpp>
 #include "backend/execution_context.hpp"
 #include "communication/mpi_session.hpp"
-#include "runtime/errors.hpp"
+#include "core/errors.hpp"
 
 namespace {
 bool duplicate_devices = true;
@@ -30,7 +30,8 @@ std::string device_physical_id(int device_id) {
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options&, const ExecutionPlan&,
     const std::vector<compression::TemplateHintRecipe>&,
-    const compression::RuntimeSwitches&, std::size_t) {
+    const compression::RuntimeSwitches&, std::size_t,
+    const std::vector<pauli_orbit::Mask>*) {
   ++context_requests;
   throw std::runtime_error(kContextReached);
 }

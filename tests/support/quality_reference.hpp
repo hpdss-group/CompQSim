@@ -2,7 +2,7 @@
 #pragma once
 
 #include "compression/error_control.hpp"
-#include "compression/compensated_sum.hpp"
+#include "support/compensated_sum.hpp"
 #include "compression/numeric_bound.hpp"
 
 #include <algorithm>
@@ -13,6 +13,8 @@
 
 namespace compqsim::compression {
 namespace test_detail {
+
+inline NumericBound test_bound() { return numeric_bound(16, 64, 1); }
 
 inline bool finite(std::complex<double> value) {
   return std::isfinite(value.real()) && std::isfinite(value.imag());

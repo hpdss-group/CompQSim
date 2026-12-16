@@ -3,7 +3,7 @@
 // 断言至少覆盖 generic 胜出复用与模板胜出丢弃两条 prepared>0 分支。
 #include <catch2/catch_test_macros.hpp>
 
-#include <cmath>
+
 #include <cstdint>
 #include <cstdio>
 #include <random>
@@ -124,7 +124,7 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
   // 两项各支撑于一个 8 元余类(低 3 位自由),共 16 个非零:
   // 超出稀疏上限 8 使稀疏候选必失败,phase 两项精确匹配。
   const compqsim::compression::TemplateHintRecipe recipe{
-      0, 16,
+      16,
       {{0xFFF8, 0x1230, {{1, 0.125}, {2, 0.25}, {4, 0.375}}},
        {0xFFF8, 0x2348, {{1, 0.125}, {2, 0.25}, {4, 0.375}}}}};
   const std::complex<float> c0{1.f, 0.f};

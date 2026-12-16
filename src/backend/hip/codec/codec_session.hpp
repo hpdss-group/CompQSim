@@ -6,8 +6,6 @@
 #include <cstdint>
 #include <memory>
 
-#include <hip/hip_runtime.h>
-
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/codec/planar_device_buffer.hpp"
 

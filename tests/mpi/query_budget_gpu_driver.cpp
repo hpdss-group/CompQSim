@@ -21,6 +21,7 @@
 #include "compression/block_format.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
+#include "support/block_fixture.hpp"
 #include "runtime/result_factory.hpp"
 #include "runtime/runtime.hpp"
 
@@ -28,12 +29,7 @@ using namespace compqsim;
 
 namespace {
 
-compression::BlockMeta raw_meta(const StateLayout& layout) {
-  compression::BlockMeta meta;
-  meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
-  meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
-  return meta;
-}
+using compqsim::test::raw_meta;
 
 compression::CompressedBlock encode_native_block(const Options& options,
                                                  const StateLayout& layout) {

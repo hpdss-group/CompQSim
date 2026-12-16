@@ -15,6 +15,7 @@
 #include "compression/numeric_bound.hpp"
 #include "compression/stage_fidelity.hpp"
 #include "hip/support/group_harness.hpp"
+#include "support/block_fixture.hpp"
 #include "memory/memory_manager.hpp"
 #include "planner/planner.hpp"
 
@@ -168,9 +169,7 @@ TEST_CASE("lossy actual encodes across two groups without alias", "[group-qualit
   for (std::size_t i = 0; i < values.size(); ++i)
     values[i] = {0.1f * float(int(i % 3) - 1), 0.05f * float(i % 2)};
   compqsim::CompressedState state(layout, 0, 1);
-  compqsim::compression::BlockMeta meta;
-  meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
-  meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
+  const auto meta = compqsim::test::raw_meta(layout);
   for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
     const auto id = state.initial_block_id(k);
     state.publish(compqsim::memory::make_block(
@@ -312,7 +311,7 @@ TEST_CASE("ledger rejects template candidate and reuses the prepared generic pac
   context->prepare_group_encode_batch_for_ids(
       0, 1, ids, [](void* state) { ++*static_cast<int*>(state); }, &calls);
   const auto encoded = context->encode_block(0, 16);
-  context->persist(encoded, encoded.length ? payload.data() : nullptr, payload.size());
+  context->persist(encoded, encoded.meta.payload_len ? payload.data() : nullptr, payload.size());
   context->end_group();
   // 计数经结构化访问器读取(take_trial_quality 会复位 stock/rejected 计数)。
   const auto counters = context->compression_counters();

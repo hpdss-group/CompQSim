@@ -114,34 +114,24 @@ RealBudgetRoute choose_shared_rate_v2(const pattern::ScreenEnergy* input,
 }
 
 // The structure dispatcher shares one ordered screening pass between route
-// selection and the template codec. Standalone Real owns only the small
-// energy summaries; template-enabled calls reuse the template scratch.
+// selection and the template codec.
 struct RealPrekeyRoute {
   using Chunk = native_codec::detail::RealRouteChunk;
   static constexpr auto records = native_codec::detail::real_route_records;
 
-  static std::size_t capacity(std::size_t count, bool templates, bool real_enabled) {
-    (void)templates;
-    return real_enabled ? count : 0;
+  RealPrekeyRoute(std::size_t count, hipStream_t queue)
+      : queue(queue), host_energy(count),
+        quotes(count*records), host_quotes(count*records) {}
+
+  static std::uint64_t device_bytes(std::size_t count) {
+    return count * (records*sizeof(Chunk));
   }
 
-  RealPrekeyRoute(std::size_t count, hipStream_t queue, bool templates, bool real_enabled)
-      : queue(queue), host_energy(capacity(count, templates, real_enabled)),
-        standalone_energy(templates ? 0 : host_energy.size()),
-        quotes(host_energy.size()*records), host_quotes(host_energy.size()*records) {}
-
-  static std::uint64_t device_bytes(std::size_t count, bool templates, bool real_enabled) {
-    return capacity(count, templates, real_enabled) *
-        (records*sizeof(Chunk)+(templates ? 0 : sizeof(pattern::ScreenEnergy)));
-  }
-
-  static std::uint64_t host_bytes(std::size_t count, bool templates, bool real_enabled) {
-    return capacity(count, templates, real_enabled) *
-        (sizeof(pattern::ScreenEnergy)+records*sizeof(Chunk));
+  static std::uint64_t host_bytes(std::size_t count) {
+    return count * (sizeof(pattern::ScreenEnergy)+records*sizeof(Chunk));
   }
 
   bool can_quote() const { return !host_energy.empty(); }
-  pattern::ScreenEnergy* standalone_screen() const { return standalone_energy.data; }
 
   struct Screen {
     Initial input{};
@@ -197,7 +187,6 @@ struct RealPrekeyRoute {
 
   hipStream_t queue;
   std::vector<pattern::ScreenEnergy> host_energy;
-  pinned::Device<pattern::ScreenEnergy> standalone_energy;
   pinned::Device<Chunk> quotes;
   std::vector<Chunk> host_quotes;
 };

@@ -74,8 +74,11 @@ std::vector<std::uint64_t> transient_footprints(
     int me, const CrossCardAliasPlan* cross_card = nullptr, bool owners_published = true);
 
 struct PersistentPrefixCost {
-  std::uint64_t payload;
-  std::uint64_t host_only;
+  // 执行期峰值必须容纳的新输出载荷完整块数与单块取整容量。新输出在旧块
+  // 释放前分配,因此按块计价设备优先、剩余降级 Host,与写回分配同口径。
+  std::uint64_t payload_blocks = 0;
+  std::uint64_t block_capacity = 0;
+  std::uint64_t host_only = 0;
   // 窗内峰值增量(非持久):跨卡接收租约(整窗持留)+ 本地三块数组 +
   // 发送侧 Device->Host 降级拷贝,与持久成本同时存活时计入 Host 峰值。
   std::uint64_t cross_peak = 0;
@@ -89,8 +92,13 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     std::uint64_t pending_payload, std::uint64_t pending_meta,
     const CrossCardAliasPlan* cross_card = nullptr, bool owners_published = true);
 
-// 持久集中可容纳性:after ≤ 设备余量 + Host 余量(设备先行、溢出 Host
-// 的可完成路径;Host 预算 0 = 不限)。上界在准入时点一次确定。
+// Host 余量:预算为 0 时不限(返回 ∞),否则 max(预算-当前占用, 0)。
+// 准入预检/权威复核/取包计价同口径共用。
+std::uint64_t host_room_bytes(const Options& options);
+
+// 持久集中可容纳性:先扣除 Host 瞬态峰值,再按完整块计算设备层可接收
+// 块数,剩余块必须在 Host 余量内(设备先行、溢出 Host 的可完成路径;
+// Host 预算 0 = 不限)。上界在准入时点一次确定。
 bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options);
 
 // 阶段起始 owner 取包的权威复核:质量缓冲预订后以当前 Host 占用检查

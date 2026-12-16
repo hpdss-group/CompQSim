@@ -24,17 +24,24 @@ class Trial {
   Trial& operator=(const Trial&) = delete;
   ~Trial();
 
+  // Complete device footprint for a maximum group of `blocks` slots.
+  static std::size_t estimate_device_bytes(std::size_t blocks, bool owner_snapshot);
   bool enabled() const;
   bool is_cross_group_owner(std::uint64_t group) const;
   void configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot, unsigned local);
-  std::size_t additional_device_bytes(std::uint64_t group, std::size_t count) const;
+  // Pre-allocate the workspace covered by estimate_device_bytes so execution
+  // never grows the allocation after budget admission.
+  void reserve(std::size_t blocks, bool owner_snapshot);
   std::size_t device_bytes() const;
 
   void observe(std::uint64_t group, const BlockId* ids, unsigned count,
                const float2* amplitudes, hipStream_t stream);
-  void finish_group(std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
-                    compression::BlockQuality* quality_slice,
-                    compression::WindowBudgetLedger& ledger);
+  // Returns the number of installed OrbitAlias replacements (Zero replacements
+  // are applied but not counted as aliases).
+  std::size_t finish_group(std::uint64_t group,
+                           std::vector<compression::CompressedBlock>& outputs,
+                           compression::BlockQuality* quality_slice,
+                           compression::WindowBudgetLedger& ledger);
 
   void release() noexcept;
 

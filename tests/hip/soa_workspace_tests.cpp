@@ -4,7 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
-#include <complex>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -16,6 +16,8 @@
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
 #include "planner/execution_plan.hpp"
+
+#include "support/block_fixture.hpp"
 
 namespace {
 using namespace compqsim;
@@ -39,12 +41,7 @@ ExecutionPlan workspace_plan() {
   return plan;
 }
 
-compression::BlockMeta raw_meta(const StateLayout& layout) {
-  compression::BlockMeta meta;
-  meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
-  meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());
-  return meta;
-}
+using compqsim::test::raw_meta;
 
 std::vector<StateAmplitude> values(std::size_t n) {
   std::vector<StateAmplitude> data(n);
@@ -159,7 +156,7 @@ TEST_CASE("SoA Raw outputs retain bytes while queries and pinned slots are reuse
   for (std::uint64_t rank = 0; rank < 4; ++rank) {
     const auto result = context->encode_block(rank, plan.layout.block_qubits);
     REQUIRE(result.meta.codec == compression::kCodecRaw);
-    REQUIRE(result.length == count);
+    REQUIRE(result.meta.payload_len == count);
     // Reading must not overwrite the unconsumed Raw output's scratch.
     require_bytes(read(*context, input_bytes.size()), input_bytes.data());
     if (rank == 1 || rank == 3) {

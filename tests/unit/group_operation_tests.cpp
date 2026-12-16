@@ -14,6 +14,8 @@
 #include "memory/memory_manager.hpp"
 #include "planner/execution_plan.hpp"
 #include "runtime/group_operation.hpp"
+#include "runtime/reload_group.hpp"
+#include "state/compressed_state.hpp"
 
 namespace {
 
@@ -31,6 +33,8 @@ struct FakeContext : ExecutionContext {
   unsigned bank = 0;
   int pending = -1;
   int poll_waits = 0;
+  bool ready = true;
+  bool successor_ready() const override { return ready; }
   std::vector<std::pair<int, int>> audit_pairs;  // (begin_bank, end_bank)
 
   void select_group_workspace(unsigned b) override { bank = b; }
@@ -71,7 +75,7 @@ struct FakeContext : ExecutionContext {
   RunStats& stats() override { return stats_; }
 };
 
-std::vector<std::pair<int, int>> run_scenario(int waits) {
+std::vector<std::pair<int, int>> run_scenario(int waits, bool ready) {
   const StateLayout layout(11, 10);  // bpg=1、groups=2
   const BlockGroupIterator it(layout, {});
   const Options options;
@@ -88,6 +92,7 @@ std::vector<std::pair<int, int>> run_scenario(int waits) {
   y.meta.payload_len = 8;
   FakeContext fake;
   fake.poll_waits = waits;
+  fake.ready = ready;
   compqsim::GroupOperation a(prep, it, 0, options, fake, {&x}, false,
                              1.0f, 0);
   a.start_gates();
@@ -96,6 +101,7 @@ std::vector<std::pair<int, int>> run_scenario(int waits) {
   while (!a.advance(&b)) {
   }
   (void)a.take_outputs();
+  CHECK(b.gates_prelaunched() == ready);
   while (!b.advance()) {
   }
   (void)b.take_outputs();
@@ -106,9 +112,9 @@ std::vector<std::pair<int, int>> run_scenario(int waits) {
 
 TEST_CASE("GroupOperation audit pairing under delayed async writeback",
           "[group-operation]") {
-  for (int waits : {0, 1, 3}) {
+  for (bool ready : {false, true}) for (int waits : {0, 1, 3}) {
     INFO("pending polls = " << waits);
-    const auto pairs = run_scenario(waits);
+    const auto pairs = run_scenario(waits, ready);
     // 每组审计恰 begin/end 各一次且 bank 自洽;旧实现在 waits>=1 时
     // 第二组被记为 (1,0)(门前 Bank 1、门后误读 Bank 0)。
     CHECK(pairs.size() == 2);
@@ -117,4 +123,42 @@ TEST_CASE("GroupOperation audit pairing under delayed async writeback",
       CHECK(pairs[1] == std::make_pair(1, 1));
     }
   }
+}
+
+TEST_CASE("Remote alias reload checks the same layout as a local owner",
+          "[group-operation][state][orbit]") {
+  using namespace compqsim;
+  struct Remote final : FakeContext {
+    CompressedBlock owner;
+    int applications = 0;
+    const CompressedBlock* remote_alias_owner(BlockId) const override { return &owner; }
+    void apply_orbit_alias(std::uint64_t, const compression::OrbitAliasParams&) override {
+      ++applications;
+    }
+  } device;
+  const StateLayout layout(34, 16);
+  CompressedState state(layout, 0, 2);
+  device.owner.id = 1;
+  device.owner.meta.amplitude_count = layout.block_amplitudes();
+  device.owner.meta.codec = compression::kCodecZero;
+  device.owner.meta.params = compression::ZeroParams{};
+  CompressedBlock alias;
+  alias.id = 2;
+  alias.meta.amplitude_count = layout.block_amplitudes();
+  alias.meta.codec = compression::kCodecOrbitAlias;
+  alias.meta.params = compression::OrbitAliasParams{1, std::uint64_t{1} << 33, 3, 0};
+  const auto reload = [&] { return submit_group_reload(device, {&alias}, &state); };
+  CHECK(reload() == std::vector<BlockId>{alias.id});
+  auto& p = std::get<compression::OrbitAliasParams>(alias.meta.params);
+  p.parity <<= 1;
+  CHECK_THROWS_AS(reload(), std::invalid_argument);
+  p.parity = 0;
+  p.owner = 3;
+  CHECK_THROWS_AS(reload(), std::invalid_argument);
+  p.owner = device.owner.id = layout.num_blocks();
+  CHECK_THROWS_AS(reload(), std::invalid_argument);
+  p.owner = device.owner.id = 1;
+  alias.meta.amplitude_count = device.owner.meta.amplitude_count = 1024;
+  CHECK_THROWS_AS(reload(), std::invalid_argument);
+  CHECK(device.applications == 1);
 }

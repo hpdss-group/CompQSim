@@ -24,15 +24,8 @@ std::vector<BlockId> submit_group_reload(
   const auto resolve = [&](const compression::CompressedBlock& block)
       -> const compression::CompressedBlock& {
     if (block.meta.codec != compression::kCodecOrbitAlias) return block;
-    const auto& params = std::get<compression::OrbitAliasParams>(block.meta.params);
-    if (source && source->is_held(params.owner)) return orbit_alias_owner(block, *source);
-    const auto* cached = context.remote_alias_owner(params.owner);
-    compression::validate_block_meta(block.meta);
-    if (!cached || cached->id != params.owner || params.owner == block.id || !block.payload.null() ||
-        cached->meta.codec == compression::kCodecOrbitAlias ||
-        cached->meta.amplitude_count != block.meta.amplitude_count)
-      throw std::invalid_argument("compqsim: invalid or missing remote orbit alias owner");
-    return *cached;
+    return orbit_alias_owner(block, source,
+        [&](BlockId id) { return context.remote_alias_owner(id); });
   };
   for (std::size_t r = 0; r < inputs.size();) {
     const auto& block = *inputs[r];
@@ -40,11 +33,11 @@ std::vector<BlockId> submit_group_reload(
     const auto& first = resolve(block);
     std::size_t loaded = 0;
     if (!alias && block.meta.codec == compression::kCodecZero) {
-      loaded = context.reload_group_native(r, inputs.data()+r, inputs.size()-r);
+      loaded = context.reload_group_native(r, inputs.data() + r, inputs.size() - r);
     } else if (compression::is_lossy_codec(first.meta.codec)) {
       if (!alias)
-        loaded = context.reload_group_native_bucketed(r, inputs.data()+r, inputs.size()-r);
-      const auto count = std::min(inputs.size()-r, width);
+        loaded = context.reload_group_native_bucketed(r, inputs.data() + r, inputs.size() - r);
+      const auto count = std::min(inputs.size() - r, width);
       if (!loaded && count > 1) {
         // Only build a pointer list when an alias is in range. Carry the
         // lookahead across short ordinary runs, including scalar fallbacks.
@@ -75,7 +68,7 @@ std::vector<BlockId> submit_group_reload(
         }
       }
       if (!loaded && !alias)
-        loaded = context.reload_group_native(r, inputs.data()+r, inputs.size()-r);
+        loaded = context.reload_group_native(r, inputs.data() + r, inputs.size() - r);
     }
     if (!loaded) {
       submit_block_reload(context, r, first);

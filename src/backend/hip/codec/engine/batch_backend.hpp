@@ -15,6 +15,29 @@ inline constexpr unsigned batch_preview_values = 2u * 65536u;
 static_assert(batch_preview_values <= batch_max_values);
 inline constexpr std::size_t batch_max_packets = 32;
 
+// Resident packets write into disjoint slots of an unpublished AoS group.
+// The rank map allows interleaved zero and template slots without a scatter.
+// The caller keeps all payloads and scratch alive until status is consumed.
+struct ResidentPackets {
+  const unsigned char* data[batch_max_packets];
+  std::uint64_t ranks[batch_max_packets];
+};
+inline __device__ const unsigned char* packet_at(const unsigned char* base, std::size_t index,
+                                                 std::size_t stride) {
+  return base + index * stride;
+}
+inline __device__ const unsigned char* packet_at(const ResidentPackets& packets, std::size_t index,
+                                                 std::size_t) {
+  return packets.data[index];
+}
+
+inline __device__ std::size_t destination_rank(const unsigned char*, std::size_t index) {
+  return index;
+}
+inline __device__ std::size_t destination_rank(const ResidentPackets& packets, std::size_t index) {
+  return packets.ranks[index];
+}
+
 struct BatchPacketBounds {
   float values[batch_max_packets];
 };
@@ -412,6 +435,23 @@ inline __device__ Bound batch_packet_bound(Bound uniform, std::size_t) { return 
 inline __device__ float batch_packet_bound(const BatchPacketBounds& bounds, std::size_t packet) {
   return bounds.values[packet];
 }
+
+inline constexpr int resident_bytes = batch_preview_values * sizeof(float);
+inline constexpr int resident_chunks = resident_bytes / batch_chunk_bytes;
+struct ResidentScratch {
+  RiceGroup descriptors[batch_max_packets * resident_chunks * batch_rice_groups];
+  int offsets[batch_max_packets * resident_chunks];
+  int status[batch_max_packets];
+};
+struct ResidentBatch {
+  ResidentPackets packets{};
+  BatchPacketBounds bounds{};
+  int sizes[batch_max_packets]{};
+};
+void submit_resident(const ResidentBatch& batch, unsigned count, float* output,
+                     ResidentScratch* scratch, int* reported, hipStream_t stream);
+void decode_resident(ResidentPackets packets, unsigned count, float* output,
+                     ResidentScratch* scratch, int* reported, hipStream_t stream);
 
 void encode_batch_chunks(const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,

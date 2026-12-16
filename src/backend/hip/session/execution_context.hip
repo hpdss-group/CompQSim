@@ -41,6 +41,7 @@
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
+#include "backend/hip/codec/engine/batch_backend.hpp"
 #include "backend/hip/codec/native_orbit_alias.hpp"
 
 #include "backend/hip/codec/planar_device_buffer.hpp"
@@ -108,6 +109,7 @@ __global__ void copy_packets(PacketCopies copies) {
 class HipExecutionContext : public ExecutionContext {
  public:
 #include "backend/hip/session/execution_context_lifecycle.inc"
+#include "backend/hip/session/execution_context_reload.inc"
 #include "backend/hip/session/execution_context_quality.inc"
 #include "backend/hip/session/execution_context_codec.inc"
 #include "backend/hip/session/execution_context_audit.inc"
@@ -169,7 +171,6 @@ ContextMemoryEstimate estimate_context_memory(
     const std::vector<pauli_orbit::Mask>* orbit_masks) {
   ContextMemoryEstimate result;
   const auto geometry = context_geometry(plan);
-  const std::uint32_t b = geometry.block_qubits;
   const std::uint64_t block_amplitudes = geometry.block_amplitudes;
   const bool lossy = compression::is_lossy_codec(options.codec);
   // 房间全部来自调用方显式快照;未绑定设备时为总预算合法性上界(见头注释)。
@@ -177,7 +178,6 @@ ContextMemoryEstimate estimate_context_memory(
   const std::uint64_t host_room = snapshot.host_room_bytes;
 
   const std::uint64_t ws_amplitudes = geometry.ws_amplitudes;
-  const auto multigroup = plan_has_multigroup(plan, b);
   const auto fits = [&](std::size_t width) {
     const auto profile = estimate_context_profile(
         options, plan, width, norm_audit, snapshot.rank_count, orbit_masks);
@@ -188,9 +188,8 @@ ContextMemoryEstimate estimate_context_memory(
       lossy, options.fidelity_error_budget, block_amplitudes, ws_amplitudes, fits);
   const auto profile = estimate_context_profile(
       options, plan, width, norm_audit, snapshot.rank_count, orbit_masks);
-  const bool second_bank = decide_second_bank(
-      lossy, options.fidelity_error_budget, multigroup, snapshot.rank_count == 1,
-      profile.workspace_bytes, profile.device_bytes(false),
+  const bool second_bank = use_second_bank(
+      plan, snapshot.rank_count, options, profile,
       [&](std::uint64_t total) { return total <= device_room; });
   result.device_bytes = profile.device_bytes(second_bank);
   result.host_bytes = profile.host_bytes();

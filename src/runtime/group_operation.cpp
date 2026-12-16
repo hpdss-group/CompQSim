@@ -59,9 +59,7 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
 }
 
 void GroupOperation::submit_gates() {
-  // All block decodes are ordered on the same stream. Apply the one whole-state
-  // FP32 gain once to this group's valid range, including Raw/Zero inputs,
-  // before any gate.
+  // begin_overlap_gates validates the reload before the shared gain and gates.
   if (input_reconstruction_gain_ != 1.0f) {
     context_->scale_working_set({double(input_reconstruction_gain_), 0.0});
   }
@@ -110,14 +108,14 @@ bool GroupOperation::advance(GroupOperation* successor) {
         Handoff handoff{*this, *successor};
         const auto start_successor = [](void* opaque) {
           auto& work = *static_cast<Handoff*>(opaque);
+          if (!work.current.context_->successor_ready()) return;
           work.next.start_gates();
           work.current.context_->select_group_workspace(work.current.workspace_bank_);
         };
         context_->prepare_group_encode_batch_for_ids(cursor, remaining, ids_.data() + cursor,
                                                      start_successor, &handoff);
-        // Scalar, singleton and Raw/Zero batches may submit no native work.
-        // Start the independent gates before encode_block borrows a result;
-        // the successor never touches the shared codec or current workspace.
+        // A scalar batch may skip the callback. A pending reload can
+        // be checked again on the next batch or at normal group entry.
         if (!successor->gates_prelaunched()) start_successor(&handoff);
       } else {
         context_->prepare_group_encode_batch_for_ids(cursor, remaining, ids_.data() + cursor);

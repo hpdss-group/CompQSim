@@ -217,6 +217,7 @@
   std::uint64_t host_bytes() const {
     return (staging_ ? 4 * staging_->slot_bytes() : 0) +
            (codecs_.has_codec() ? codecs_.codec()->host_workspace_bytes() : 0) +
+           std::uint64_t(resident_status_.capacity()) * sizeof(int) +
            quality_state_.host_bytes() +
            (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(structure_capacity_) : 0);
   }
@@ -306,6 +307,8 @@
   void release_resources() noexcept {
     if (device_selected_) static_cast<void>(hipSetDevice(options_.device_id));
     if (stream_) static_cast<void>(hipStreamSynchronize(stream_));
+    if (banks_ && banks_->second_available())
+      static_cast<void>(hipStreamSynchronize(banks_->reload_stream()));
     staging_.reset();
     orbit_alias_trial_.release();
     orbit_reload_items_.reset();
@@ -343,6 +346,9 @@
   std::size_t batch_width_ = 0;
   std::vector<backend::hip::NativeDecodeItem> native_reload_items_;
   const void* planar_source_ = nullptr;
+  std::vector<int> resident_status_;
+  std::size_t resident_pending_ = 0;
+  unsigned resident_bank_ = 0;
   std::uint64_t result_token_ = 0;
   bool result_consumed_ = false;
   StageQualityState quality_state_;

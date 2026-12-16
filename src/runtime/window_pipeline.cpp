@@ -349,7 +349,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         return true;
       }
     } prefetch;
-    const bool overlap_groups = R == 1 && controlled && !proposal_exact &&
+    const bool overlap_groups = controlled && !proposal_exact &&
         context.stage_pipeline_enabled();
 
     // Fixed admission parameters (constant for the whole stage) are kept
@@ -522,6 +522,11 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
           return &*prefetch.ready_group;
         if (prefetch.state == Prefetch::State::kInputsReady)
           return nullptr;  // 全零后继:输入已就绪且无 GroupOperation
+        // A cross-rank owner comparison decodes into slot zero after
+        // encoding. Do not lend its upload scratch to a deferred reload.
+        if (cross_card && local_group &&
+            owner_from_earlier_window(cross_card, *local_group, window.first_group()))
+          return nullptr;
         const auto& next = prefetch.window;
         const auto group = local_window_group(next, me, R);
         if (!group) return nullptr;

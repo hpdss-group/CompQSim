@@ -109,6 +109,8 @@ class ExecutionContext : public QueryContext {
   virtual void select_group_workspace(unsigned bank) {
     if (bank != 0) throw std::invalid_argument("compqsim: group workspace is unavailable");
   }
+  // A prepared successor may still be validating a resident reload.
+  virtual bool successor_ready() const { return true; }
   virtual void begin_overlap_gates() {}
   virtual void end_overlap_gates() {}
   virtual void wait_overlap_gates() {}
@@ -246,14 +248,13 @@ struct ContextMemoryEstimate {
 };
 
 // 容量估算的显式快照(由调用方在确定时点采集,估算函数本身不查全局状态):
-// 设备已绑定 → room = 已配置总预算 − 当前占用(无预算时为无限);
+// 设备已绑定 → room = 已配置总预算 − 不可回收占用(无预算时为无限);
 // 设备未绑定(自动设备预检)→ room = 已配置总预算本身(合法性上界,
 // 占用未知,不得以设备 0 的占用冒充);Host room 同理(与设备无关,恒可测)。
 struct ContextMemorySnapshot {
   std::uint64_t device_room_bytes = std::numeric_limits<std::uint64_t>::max();
   std::uint64_t host_room_bytes = std::numeric_limits<std::uint64_t>::max();
-  // 会话 rank 数:第二工作区(双缓冲)仅单 rank 后继预计算可达,多 rank
-  // 估算不得计入,由装配层从执行会话显式传入(后端不读取 MPI 状态)。
+  // 后端按本地组数判定第二工作区资格,不自行读取 MPI 状态。
   std::size_t rank_count = 1;
 };
 ContextMemoryEstimate estimate_context_memory(

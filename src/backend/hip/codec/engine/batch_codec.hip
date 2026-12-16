@@ -198,15 +198,15 @@ struct PacketLengths {
   int values[detail::batch_max_packets];
 };
 
-template <class Bounds>
-__global__ __launch_bounds__(kDirectoryWidth * detail::batch_rice_groups * kVerifyLanes)
-void check_packet(const unsigned char* packets, std::size_t stride, int bytes,
-                  int chunks, PacketLengths sizes, int* offsets, int* statuses,
-                  int* reported, detail::RiceGroup* descriptors, Bounds required_bounds) {
+template <class Bounds, class Packets>
+__global__
+__launch_bounds__(kDirectoryWidth* detail::batch_rice_groups* kVerifyLanes) void check_packet(
+    Packets packets, std::size_t stride, int bytes, int chunks, PacketLengths sizes, int* offsets,
+    int* statuses, int* reported, detail::RiceGroup* descriptors, Bounds required_bounds) {
   const std::size_t packet = blockIdx.x;
   const int stored = sizes.values[packet];
   const int frame = 16 + 2 * chunks;
-  const auto* native = packets + packet * stride;
+  const auto* native = detail::packet_at(packets, packet, stride);
   const auto* header = reinterpret_cast<const unsigned long long*>(native);
   const auto* directory = reinterpret_cast<const unsigned short*>(native + 16);
   const float eb = reinterpret_cast<const float*>(native)[2];
@@ -258,6 +258,20 @@ void check_packet(const unsigned char* packets, std::size_t stride, int bytes,
 }
 
 }  // namespace
+
+void detail::submit_resident(const detail::ResidentBatch& batch, unsigned count, float* output,
+                             detail::ResidentScratch* scratch, int* reported, hipStream_t stream) {
+  constexpr unsigned threads = kDirectoryWidth * detail::batch_rice_groups * kVerifyLanes;
+  static_assert(detail::resident_chunks == kDirectoryWidth);
+  PacketLengths sizes{};
+  for (unsigned i = 0; i < count; ++i)
+    sizes.values[i] = batch.sizes[i];
+  check_packet<detail::BatchPacketBounds><<<count, threads, 0, stream>>>(
+      batch.packets, 0, detail::resident_bytes, detail::resident_chunks, sizes, scratch->offsets,
+      scratch->status, reported, scratch->descriptors, batch.bounds);
+  checked(hipGetLastError());
+  detail::decode_resident(batch.packets, count, output, scratch, reported, stream);
+}
 
 std::size_t BatchCodecF32::packet_capacity(std::size_t values) {
   if (!values || values > detail::batch_max_values)

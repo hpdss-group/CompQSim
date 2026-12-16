@@ -16,6 +16,8 @@
 #include "compression/block_format.hpp"
 #include "core/layout.hpp"
 #include "planner/execution_plan.hpp"
+#include "memory/memory_manager.hpp"
+#include "runtime/reload_group.hpp"
 
 #include "support/block_fixture.hpp"
 
@@ -92,6 +94,20 @@ void scale(std::vector<StateAmplitude>& data, std::size_t count, float re, float
   }
 }
 
+void begin_four_blocks(ExecutionContext& context, std::uint64_t n, int ranks) {
+  CompressionStageConfig stage;
+  stage.held_blocks = stage.blocks_per_group = 4;
+  stage.rank_count = ranks;
+  stage.exact = false;
+  stage.offer = {.0005, .999, 1.001};
+  stage.affine = {.0005L, 1.L};
+  stage.energy_lower_bound = .1;
+  stage.amplitudes = 4 * n;
+  stage.numeric_bound = compression::numeric_bound(16, 4, ranks);
+  context.begin_compression_stage(stage);
+  context.begin_group(0);
+}
+
 struct DeviceBytes {
   void* pointer = nullptr;
   explicit DeviceBytes(std::size_t count) {
@@ -100,6 +116,75 @@ struct DeviceBytes {
   ~DeviceBytes() { if (pointer) hipFree(pointer); }
 };
 }  // namespace
+
+TEST_CASE("Mixed orbit reload leaves ordinary slots between aliases intact",
+          "[hip][soa-workspace][mixed-orbit]") {
+  const auto plan = workspace_plan();
+  const auto count = plan.layout.block_amplitudes();
+  for (auto layout : {FidelityLayout::kInterleaved, FidelityLayout::kPlanar}) {
+    CAPTURE(static_cast<int>(layout));
+    auto options = soa_options();
+    options.fidelity_layout = layout;
+    auto context = create_execution_context(options, plan, {}, {});
+    auto expected = values(4 * count);
+    upload(*context, plan, expected);
+    const compression::OrbitAliasParams transforms[] = {{0, 0, 1, 0}, {}, {2, 0, 0, 2}};
+    context->apply_orbit_alias_batch(1, transforms, 3);
+    for (std::size_t i = 0; i < count; i += 2)
+      std::swap(expected[count+i], expected[count+i+1]);
+    for (std::size_t i = 3 * count; i < 4 * count; ++i) expected[i] = -expected[i];
+    const auto block_bytes = plan.layout.block_bytes();
+    const auto want = bytes(expected);
+    std::vector<std::byte> got(block_bytes);
+    for (unsigned rank = 0; rank < 4; ++rank) {
+      const auto result = context->encode_block(rank, plan.layout.block_qubits);
+      REQUIRE(result.meta.payload_len == block_bytes);
+      context->persist(result, got.data(), got.size());
+      require_bytes(got, want.data() + rank * block_bytes);
+    }
+  }
+}
+
+TEST_CASE("Zero reload clears only the contiguous prefix in the active workspace",
+          "[hip][soa-workspace][zero-run]") {
+  const auto plan = workspace_plan();
+  const auto slots = plan.layout.block_amplitudes();
+  for (auto layout : {FidelityLayout::kInterleaved, FidelityLayout::kPlanar}) {
+    CAPTURE(static_cast<int>(layout));
+    auto options = soa_options();
+    options.fidelity_layout = layout;
+    auto context = create_execution_context(options, plan, {}, {});
+    auto expected = values(4 * slots);
+    upload(*context, plan, expected);
+    context->set_valid_range(3 * slots);
+
+    compression::CompressedBlock a, b, stop;
+    a.meta.codec = compression::kCodecZero;
+    a.meta.params = compression::ZeroParams{};
+    a.meta.amplitude_count = static_cast<std::uint32_t>(slots);
+    b.meta = a.meta;
+    stop.meta = raw_meta(plan.layout);
+    const compression::CompressedBlock* inputs[] = {&a, &b, &stop};
+    b.meta.payload_len = 1;
+    CHECK_THROWS_AS(context->reload_group_native(0, inputs, 3), std::invalid_argument);
+    b.meta.payload_len = 0;
+    CHECK_THROWS_AS(context->reload_group_native(2, inputs, 3), std::invalid_argument);
+    REQUIRE(context->reload_group_native(1, inputs, 3) == 2);
+
+    // The first slot and the inactive fourth slot are sentinels on both planes.
+    context->set_valid_range(0);
+    const auto block_bytes = plan.layout.block_bytes();
+    auto want = bytes(expected);
+    std::fill_n(want.begin() + block_bytes, 2 * block_bytes, std::byte{0});
+    std::vector<std::byte> got(block_bytes);
+    for (unsigned rank = 0; rank < 4; ++rank) {
+      const auto result = context->encode_block(rank, plan.layout.block_qubits);
+      REQUIRE(result.meta.payload_len == block_bytes);
+      context->persist(result, got.data(), got.size());
+      require_bytes(got, want.data() + rank * block_bytes);
+    }
+  }
+}
 
 TEST_CASE("Prepared device packets survive scratch reuse when the window ends on host",
           "[hip][soa-workspace][prepared-persist]") {
@@ -117,16 +202,7 @@ TEST_CASE("Prepared device packets survive scratch reuse when the window ends on
   auto input = values(4 * n);
   for (auto& x : input) x *= 1.f / 128.f;
   upload(*context, plan, input);
-  CompressionStageConfig stage;
-  stage.held_blocks = stage.blocks_per_group = 4;
-  stage.exact = false;
-  stage.offer = {.0005, .999, 1.001};
-  stage.affine = {.0005L, 1.L};
-  stage.energy_lower_bound = .1;
-  stage.amplitudes = 4 * n;
-  stage.numeric_bound = compression::numeric_bound(16, 4, 1);
-  context->begin_compression_stage(stage);
-  context->begin_group(0);
+  begin_four_blocks(*context, n, 1);
   const BlockId ids[] = {0, 1, 2, 3};
   DeviceBytes packets(2 * stride);
   compression::BlockMeta saved[2];
@@ -239,4 +315,114 @@ TEST_CASE("SoA Raw outputs retain bytes while queries and pinned slots are reuse
   // At least three subsequent packs/pinned-slot rotations cannot corrupt it.
   for (std::uint64_t rank = 0; rank < 4; ++rank)
     require_bytes(retained[rank], input_bytes.data() + rank * count);
+}
+
+TEST_CASE("Resident reload validates complete groups and restores interleaved ranks",
+          "[hip][workspace][resident]") {
+  Options options;
+  options.device_id = 0;
+  options.block_qubits = 16;
+  options.group_qubits = 18;
+  options.fidelity_strategy = FidelityStrategy::kRss;
+  auto plan = workspace_plan();
+  plan.layout = StateLayout(20, 16);
+  plan.stages[0].inner = {16, 17};
+  compression::CompressedBlock saved[4], zero;
+  // Four groups: two local groups per rank can overlap, one cannot.
+  ContextMemorySnapshot snapshot;
+  snapshot.rank_count = 4;
+  const auto single = estimate_context_memory(options, plan, snapshot);
+  snapshot.rank_count = 2;
+  const auto dual = estimate_context_memory(options, plan, snapshot);
+  CHECK(dual.device_bytes == single.device_bytes + 4 * plan.layout.block_bytes());
+  auto context = create_execution_context(options, plan, {}, {}, 2);
+  REQUIRE(context->stage_pipeline_enabled());
+  const auto n = plan.layout.block_amplitudes();
+  const auto stride = plan.layout.block_bytes();
+  auto input = values(4 * n);
+  for (auto& x : input)
+    x *= 1.f / 128.f;
+  upload(*context, plan, input);
+  begin_four_blocks(*context, n, 2);
+  auto& manager = memory::MemoryManager::instance();
+  const BlockId ids[] = {0, 1, 2, 3};
+  for (unsigned i = 0; i < 4; ++i) {
+    context->prepare_group_encode_batch_for_ids(i, 4 - i, ids + i);
+    const auto result = context->encode_block(i, 16);
+    REQUIRE(result.meta.codec == compression::kCodecNative);
+    saved[i].meta = result.meta;
+    saved[i].payload = manager.try_allocate_device(result.meta.payload_len, 0, 0);
+    REQUIRE(saved[i].payload.tier == MemoryTier::kDevice);
+    context->persist_to_device(result, manager.device_write(saved[i].payload, result.meta.payload_len),
+                               result.meta.payload_len);
+  }
+  context->synchronize();
+  context->end_group();
+  REQUIRE(context->take_trial_quality().size() == 4);
+
+  // Independent, single-packet decoder provides the expected bytes.
+  std::vector<std::byte> expected[4];
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto& block = saved[i];
+    context->upload_block_device(0, block.meta, manager.device_read(block.payload),
+                                 block.meta.payload_len);
+    context->decode_block(0, block.meta);
+    expected[i] = read(*context, stride);
+  }
+  context->select_group_workspace(1);
+  const compression::CompressedBlock* blocks[] = {saved, saved + 1, saved + 2, saved + 3};
+  auto load = [&] {
+    const auto loaded = context->reload_group_native_bucketed(0, blocks, 4);
+    REQUIRE(loaded == 4);
+    context->begin_overlap_gates();
+    context->end_overlap_gates();
+    context->wait_overlap_gates();
+    context->synchronize();
+  };
+  auto compare = [&] {
+    const std::vector<std::byte> empty(stride);
+    std::vector<std::byte> got(stride);
+    for (unsigned i = 0; i < 4; ++i) {
+      const auto result = context->encode_block(i, 16);
+      REQUIRE(result.meta.codec == compression::kCodecRaw);
+      context->persist(result, got.data(), stride);
+      require_bytes(got, blocks[i] == &zero ? empty.data() : expected[i].data());
+    }
+  };
+  load();
+  compare();
+  zero.meta.codec = compression::kCodecZero;
+  zero.meta.amplitude_count = n;
+  zero.meta.params = compression::ZeroParams{};
+  blocks[1] = blocks[3] = &zero;
+  load();
+  compare();
+  // Resolve a cached remote owner between ordinary packets. The alias
+  // transform must leave its ordinary neighbours untouched.
+  std::vector<compression::CompressedBlock> cache;
+  saved[1].id = 5;
+  cache.push_back(std::move(saved[1]));
+  context->replace_remote_alias_owners(std::move(cache));
+  compression::CompressedBlock alias;
+  alias.id = 1;
+  alias.meta.codec = compression::kCodecOrbitAlias;
+  alias.meta.amplitude_count = n;
+  alias.meta.params = compression::OrbitAliasParams{5, 0, 1, 0};
+  blocks[1] = &alias;
+  blocks[3] = saved + 3;
+  for (std::size_t i = 0; i < 4; ++i)
+    if (i != 1) saved[i].id = i;
+  const std::vector<const compression::CompressedBlock*> inputs(std::begin(blocks), std::end(blocks));
+  const std::vector<BlockId> ids_expected{0, 1, 2, 3};
+  REQUIRE(submit_group_reload(*context, inputs, nullptr) == ids_expected);
+  context->synchronize();
+  for (std::size_t i = 0; i < n; i += 2) {
+    auto first = expected[1].begin() + i * sizeof(StateAmplitude);
+    std::swap_ranges(first, first + sizeof(StateAmplitude), first + sizeof(StateAmplitude));
+  }
+  compare();
+  blocks[1] = context->remote_alias_owner(5);
+  REQUIRE(blocks[1]);
+  REQUIRE(hipMemset(manager.device_write(saved[3].payload, 16), 0, 16) == hipSuccess);
+  CHECK_THROWS_AS(load(), std::invalid_argument);
 }

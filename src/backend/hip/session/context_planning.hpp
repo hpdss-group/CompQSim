@@ -88,22 +88,24 @@ inline std::size_t select_batch_width_for(
   return 2;  // 小工作集仍需至少两槽(后续分配点会干净拒绝)
 }
 
-inline bool plan_has_multigroup(const ExecutionPlan& plan, std::uint64_t block_qubits) {
+inline bool plan_has_successor(const ExecutionPlan& plan, std::size_t ranks) {
   return std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
-    return block_qubits + stage.inner.size() < plan.layout.num_qubits;
+    return (plan.layout.num_blocks() >> stage.inner.size()) > ranks;
   });
 }
 
-// 第二工作集决策的唯一实现:溢出保护与谓词注入同点定义。single_rank
-// 是装配层传入的会话资格(驱动仅单 rank 预计算后继组可达第二工作区),
-// 多 rank 不得分配,也不得在容量估算中计入。
-inline bool decide_second_bank(bool lossy, double fidelity_budget, bool multigroup,
-                               bool single_rank, std::uint64_t ws_bytes,
-                               std::uint64_t base_device,
-                               const std::function<bool(std::uint64_t)>& fits_total) {
-  return single_rank && lossy && fidelity_budget > 0.0 && multigroup &&
-         ws_bytes <= std::numeric_limits<std::uint64_t>::max() - base_device &&
-         fits_total(base_device + ws_bytes);
+// A second bank needs more than one group on at least one rank. Use the
+// same eligibility test during preflight and actual allocation.
+inline bool use_second_bank(const ExecutionPlan& plan, std::size_t ranks, const Options& options,
+                            const ContextMemoryProfile& profile,
+                            const std::function<bool(std::uint64_t)>& fits_total) {
+  if (!compression::is_lossy_codec(options.codec) || options.fidelity_error_budget == 0.)
+    return false;
+  const auto base = profile.device_bytes(false);
+  if (profile.workspace_bytes > std::numeric_limits<std::uint64_t>::max() - base ||
+      !fits_total(base + profile.workspace_bytes))
+    return false;
+  return plan_has_successor(plan, ranks);
 }
 
 struct AliasWorkspaceRequirement {
@@ -125,7 +127,7 @@ inline AliasWorkspaceRequirement alias_workspace_requirement(
     if (layout_b != 16) return requirement;
     requirement.blocks = static_cast<std::size_t>(ws_amplitudes / block_amplitudes);
     requirement.owner_snapshot =
-        rank_count == 1 && plan_has_multigroup(plan, layout_b);
+        rank_count == 1 && plan_has_successor(plan, rank_count);
     requirement.reload_blocks = requirement.blocks;
     return requirement;
   }

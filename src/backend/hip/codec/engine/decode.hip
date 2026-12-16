@@ -180,10 +180,12 @@ static __device__ inline void decode_rice_chunk(const RiceGroup* descriptors, fl
   expand_rice_eight(group, positions, lane, step, destination, dg, base + group_index * batch_rice_group);
 }
 
-template<bool Whole>
-__global__ __launch_bounds__(TPB) void decode_chunks(
-    const unsigned char* packets, float* output, const int* offsets, int* statuses, int* reported,
-    const RiceGroup* descriptors, int bytes, int chunks, std::size_t input_stride, std::size_t packet_stride) {
+template <bool Whole, class Packets>
+__global__
+__launch_bounds__(TPB) void decode_chunks(Packets packets, float* output, const int* offsets,
+                                          int* statuses, int* reported,
+                                          const RiceGroup* descriptors, int bytes, int chunks,
+                                          std::size_t input_stride, std::size_t packet_stride) {
   const std::size_t packet = blockIdx.y;
   // A sibling workgroup can set a late RZE error. Poll once per workgroup
   // and broadcast the decision before any collective or packet access.
@@ -200,14 +202,15 @@ __global__ __launch_bounds__(TPB) void decode_chunks(
   const int chunk = blockIdx.x;
   const int base = chunk * CS;
   const int raw_size = Whole ? CS : min(CS, bytes - base);
-  const auto* native = packets + packet * packet_stride;
+  const auto* native = packet_at(packets, packet, packet_stride);
   const auto* sizes = reinterpret_cast<const unsigned short*>(native + 16);
   const auto* source = native + offsets[packet * chunks + chunk];
   const float eb = reinterpret_cast<const float*>(native)[2];
   const auto dg=dgrid_read(native);
   const auto entry = sizes[chunk];
   int stored = entry & batch_extent_mask;
-  auto* destination = reinterpret_cast<byte*>(output) + packet * input_stride + base;
+  auto* destination =
+      reinterpret_cast<byte*>(output) + destination_rank(packets, packet) * input_stride + base;
   if (entry & batch_rice_bit) {
     const auto* groups = descriptors + (packet * chunks + chunk) * batch_rice_groups;
     decode_rice_chunk(groups, 2 * eb, reinterpret_cast<float*>(destination),
@@ -256,6 +259,14 @@ __global__ __launch_bounds__(TPB) void decode_chunks(
 }
 
 }  // namespace
+
+void decode_resident(ResidentPackets packets, unsigned count, float* output,
+                     ResidentScratch* scratch, int* reported, hipStream_t stream) {
+  decode_chunks<true><<<dim3(resident_chunks, count), TPB, 0, stream>>>(
+      packets, output, scratch->offsets, scratch->status, reported, scratch->descriptors,
+      resident_bytes, resident_chunks, resident_bytes, std::size_t{0});
+  checked(hipGetLastError());
+}
 
 void decode_batch_chunks(const unsigned char* packets, float* output,
                          const int* offsets, int* statuses, int* reported,

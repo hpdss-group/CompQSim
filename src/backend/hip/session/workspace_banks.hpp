@@ -47,13 +47,18 @@ class WorkspaceBanks {
   bool gate_submission_active() const noexcept { return submission_active_; }
   bool any_gate_pending() const noexcept { return pending_[0] || pending_[1]; }
 
-  void begin_gates(unsigned bank) {
+  hipStream_t reload_stream() const noexcept { return gate_stream_ ? gate_stream_ : producer_; }
+  void enter_reload() {
+    if (!gate_stream_) return;
+    hip_check(hipEventRecord(inputs_ready_[bank_], producer_), "record scratch available");
+    hip_check(hipStreamWaitEvent(gate_stream_, inputs_ready_[bank_], 0), "acquire scratch");
+  }
+
+  void begin_gates(unsigned bank, bool inputs_checked) {
     if (!gate_stream_) return;
     if (submission_active_ || pending_[bank])
       throw std::logic_error("compqsim: group gates already pending");
-    hip_check(hipEventRecord(inputs_ready_[bank], producer_), "record group inputs");
-    hip_check(hipStreamWaitEvent(gate_stream_, inputs_ready_[bank], 0),
-              "wait for group inputs");
+    if (!inputs_checked) enter_reload();
     submission_active_ = true;
   }
 

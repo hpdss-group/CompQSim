@@ -88,7 +88,10 @@
         alias.owner<<layout_b_,alias.local_xor,alias.parity,alias.phase,stream_),"reload orbit alias");
   }
 
-  std::size_t orbit_alias_batch_width() const override { return batch_width_; }
+  std::size_t orbit_alias_batch_width() const override {
+    return std::min<std::size_t>(batch_width_, staging_->slot_bytes() /
+                                 sizeof(backend::hip::orbit_reload::BatchItem));
+  }
 
   void apply_orbit_alias_batch(std::uint64_t first, const compression::OrbitAliasParams* aliases,
                                std::size_t count) override {
@@ -110,7 +113,6 @@
     staging_->upload_async(reinterpret_cast<const std::byte*>(items.data()),bytes,orbit_reload_items_.data);
     hip_check(backend::hip::orbit_reload::apply_batch_in_place(static_cast<const BatchItem*>(orbit_reload_items_.data),
               count,block_amplitudes_,stream_),"reload batched orbit aliases");
-    report_ledger();
   }
 
   void begin_compression_stage(const CompressionStageConfig& stage) override {

@@ -117,6 +117,18 @@
 
   void begin_compression_stage(const CompressionStageConfig& stage) override {
     const auto exact = stage.exact;
+    if (narrow_begin_ && stage.stage == narrow_begin_ && banks_->second_available() &&
+        ws_valid_amplitudes_ <= ws_amplitudes_ / 2) {
+      // Finished groups have joined both streams. Preserve two independent
+      // logical banks, including the correct plane stride for SoA.
+      if (resident_pending_) throw std::logic_error("compqsim: reload not consumed at stage boundary");
+      banks_->fold();
+      --ws_qubits_;
+      ws_amplitudes_ /= 2;
+      ws_bytes_ /= 2;
+      narrow_begin_ = 0;
+      report_ledger();
+    }
     stage_fidelity::CertifiedStageLimits limits;
     limits.direction = stage.affine.direction;
     limits.slope = stage.affine.slope;

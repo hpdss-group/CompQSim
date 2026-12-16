@@ -9,6 +9,7 @@
 // 步骤产生融合操作,不修改公开 Circuit)。
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <complex>
@@ -68,5 +69,28 @@ struct ExecutionPlan {
   StateLayout layout;
   std::vector<Stage> stages;
 };
+
+// Shared by the first-run cost model and the context allocator. The first
+// narrower stage is safe for folding only after the last peak, not the first.
+struct WorkspaceShape {
+  std::uint32_t qubits;
+  std::size_t narrow_begin = 0;
+  std::uint64_t max_groups = 0;
+};
+
+inline WorkspaceShape workspace_shape(const ExecutionPlan& plan) {
+  WorkspaceShape shape{plan.layout.block_qubits};
+  const auto blocks = plan.layout.num_blocks();
+  for (std::size_t i = 0; i < plan.stages.size(); ++i) {
+    const auto inner = plan.stages[i].inner.size();
+    const auto width = plan.layout.block_qubits + inner;
+    if (width >= shape.qubits) {
+      shape.qubits = static_cast<std::uint32_t>(width);
+      shape.narrow_begin = i + 1;
+    }
+    if (inner < 64) shape.max_groups = std::max(shape.max_groups, blocks >> inner);
+  }
+  return shape;
+}
 
 }  // namespace compqsim

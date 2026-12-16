@@ -14,7 +14,8 @@
     layout_b_ = geometry.block_qubits;
     block_amplitudes_ = geometry.block_amplitudes;
     raw_block_bytes_ = block_amplitudes_ * sizeof(float2);
-    ws_qubits_ = geometry.ws_qubits;
+    ws_qubits_ = geometry.workspace.qubits;
+    narrow_begin_ = geometry.workspace.narrow_begin;
     ws_amplitudes_ = geometry.ws_amplitudes;
     ws_valid_amplitudes_ = ws_amplitudes_;
     ws_bytes_ = ws_amplitudes_ * sizeof(float2);
@@ -52,7 +53,7 @@
       stats_.native_batch_capacity_blocks = batch_width_;
       // Preserve native batch width; allocate a second bank only if it fits.
       const bool second_bank = use_second_bank(
-          plan, rank_count, options_, profile,
+          geometry.workspace, rank_count, options_, profile,
           [&](std::uint64_t total) { return admission.fits(total); });
       const auto resident_bytes = profile.device_bytes(second_bank);
       require_device_capacity(resident_bytes, admission);

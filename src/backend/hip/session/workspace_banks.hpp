@@ -39,7 +39,7 @@ class WorkspaceBanks {
   WorkspaceBanks(const WorkspaceBanks&) = delete;
   WorkspaceBanks& operator=(const WorkspaceBanks&) = delete;
 
-  bool second_available() const noexcept { return banks_[1] != nullptr; }
+  bool second_available() const noexcept { return gate_stream_ != nullptr; }
   unsigned current_bank() const noexcept { return bank_; }
 
   void select(unsigned bank) { bank_ = bank; }
@@ -80,7 +80,19 @@ class WorkspaceBanks {
     return submission_active_ && gate_stream_ ? gate_stream_ : fallback;
   }
 
-  void* current() const noexcept { return banks_[bank_]; }
+  void fold() {
+    if (!banks_[1] || submission_active_ || any_gate_pending())
+      throw std::logic_error("compqsim: group workspace cannot be folded");
+    hip_check(hipStreamSynchronize(producer_), "drain workspace consumers");
+    hip_check(hipFree(banks_[1]), "free unused group workspace");
+    banks_[1] = nullptr;
+  }
+
+  void* current() const noexcept {
+    if (bank_ == 1 && !banks_[1])
+      return static_cast<unsigned char*>(banks_[0]) + bytes_ / 2;
+    return banks_[bank_];
+  }
   std::uint64_t allocated_bytes() const noexcept {
     return (banks_[0] ? bytes_ : 0) + (banks_[1] ? bytes_ : 0);
   }

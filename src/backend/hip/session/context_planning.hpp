@@ -51,7 +51,7 @@ struct ContextMemoryProfile {
 struct ContextGeometry {
   std::uint32_t block_qubits = 0;
   std::uint64_t block_amplitudes = 0;
-  std::uint32_t ws_qubits = 0;
+  WorkspaceShape workspace{};
   std::uint64_t ws_amplitudes = 0;
 };
 
@@ -61,14 +61,10 @@ inline ContextGeometry context_geometry(const ExecutionPlan& plan) {
   if (geometry.block_qubits >= 29)
     throw std::invalid_argument("compqsim: FP32 Raw block exceeds the u32 payload limit");
   geometry.block_amplitudes = std::uint64_t{1} << geometry.block_qubits;
-  geometry.ws_qubits = geometry.block_qubits;
-  for (const Stage& stage : plan.stages)
-    geometry.ws_qubits = std::max(
-        geometry.ws_qubits,
-        geometry.block_qubits + static_cast<std::uint32_t>(stage.inner.size()));
-  if (geometry.ws_qubits >= 61)
+  geometry.workspace = workspace_shape(plan);
+  if (geometry.workspace.qubits >= 61)
     throw std::invalid_argument("compqsim: workspace byte size overflows");
-  geometry.ws_amplitudes = std::uint64_t{1} << geometry.ws_qubits;
+  geometry.ws_amplitudes = std::uint64_t{1} << geometry.workspace.qubits;
   return geometry;
 }
 
@@ -88,24 +84,16 @@ inline std::size_t select_batch_width_for(
   return 2;  // 小工作集仍需至少两槽(后续分配点会干净拒绝)
 }
 
-inline bool plan_has_successor(const ExecutionPlan& plan, std::size_t ranks) {
-  return std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
-    return (plan.layout.num_blocks() >> stage.inner.size()) > ranks;
-  });
-}
-
 // A second bank needs more than one group on at least one rank. Use the
 // same eligibility test during preflight and actual allocation.
-inline bool use_second_bank(const ExecutionPlan& plan, std::size_t ranks, const Options& options,
+inline bool use_second_bank(const WorkspaceShape& shape, std::size_t ranks, const Options& options,
                             const ContextMemoryProfile& profile,
                             const std::function<bool(std::uint64_t)>& fits_total) {
-  if (!compression::is_lossy_codec(options.codec) || options.fidelity_error_budget == 0.)
-    return false;
   const auto base = profile.device_bytes(false);
-  if (profile.workspace_bytes > std::numeric_limits<std::uint64_t>::max() - base ||
-      !fits_total(base + profile.workspace_bytes))
-    return false;
-  return plan_has_successor(plan, ranks);
+  return shape.max_groups > ranks && compression::is_lossy_codec(options.codec) &&
+         options.fidelity_error_budget > 0. &&
+         profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
+         fits_total(base + profile.workspace_bytes);
 }
 
 struct AliasWorkspaceRequirement {
@@ -120,14 +108,14 @@ struct AliasWorkspaceRequirement {
 // retain the conservative legacy footprint.
 inline AliasWorkspaceRequirement alias_workspace_requirement(
     const Options& options, const ExecutionPlan& plan, std::size_t rank_count,
-    const std::vector<pauli_orbit::Mask>* orbit_masks, std::uint64_t layout_b,
-    std::uint64_t ws_amplitudes, std::uint64_t block_amplitudes) {
+    const std::vector<pauli_orbit::Mask>* orbit_masks, const ContextGeometry& geometry) {
+  const auto layout_b = geometry.block_qubits;
   AliasWorkspaceRequirement requirement;
   if (orbit_masks == nullptr) {
     if (layout_b != 16) return requirement;
-    requirement.blocks = static_cast<std::size_t>(ws_amplitudes / block_amplitudes);
+    requirement.blocks = static_cast<std::size_t>(geometry.ws_amplitudes / geometry.block_amplitudes);
     requirement.owner_snapshot =
-        rank_count == 1 && plan_has_successor(plan, rank_count);
+        rank_count == 1 && geometry.workspace.max_groups > 1;
     requirement.reload_blocks = requirement.blocks;
     return requirement;
   }
@@ -182,8 +170,7 @@ inline ContextMemoryProfile estimate_context_profile(
   if (lossy && options.fidelity_error_budget > 0.0 &&
       workspace_layout == WorkspaceLayout::kAoS && layout_b <= 16) {
     const auto alias = alias_workspace_requirement(
-        options, plan, rank_count, orbit_masks, layout_b,
-        geometry.ws_amplitudes, block_amplitudes);
+        options, plan, rank_count, orbit_masks, geometry);
     if (layout_b == 16) {
       profile.alias_blocks = alias.blocks;
       profile.alias_owner_snapshot = alias.owner_snapshot;

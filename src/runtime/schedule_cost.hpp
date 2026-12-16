@@ -69,13 +69,6 @@ struct Residency {
   }
 };
 
-inline unsigned peak_width(const ExecutionPlan& p) {
-  unsigned peak = p.layout.block_qubits;
-  for (const auto& s : p.stages)
-    peak = std::max(peak, unsigned(p.layout.block_qubits + s.inner.size()));
-  return peak;
-}
-
 // Round-robin ownership uses the low group bits. For 2^k ranks, matching
 // these k ordered bit positions gives one independent equality per change
 // (a missing high group bit is zero). Model payload as uniform over block
@@ -98,12 +91,11 @@ using TrafficCache = std::map<std::pair<std::size_t, std::size_t>, double>;
 inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
                      const Options& options, unsigned ranks, TrafficCache& quotes) {
   const auto masks = pauli_orbit::stage_masks(circuit, p);
-  const unsigned b = p.layout.block_qubits, peak = peak_width(p);
+  const auto workspace = workspace_shape(p);
+  const unsigned b = p.layout.block_qubits;
   const double batch = std::ldexp(8., b + 5);  // 32 blocks of complex FP32
-  const double bank = std::ldexp(8., peak);
-  std::size_t last_peak = 0;
-  for (std::size_t i = 0; i < p.stages.size(); ++i)
-    if (b + p.stages[i].inner.size() == peak) last_peak = i;
+  const double bank = std::ldexp(8., workspace.qubits);
+  const bool overlap = workspace.max_groups > ranks && 2 * bank <= limits.usable;
 
   Cost cost;
   const auto first = compression::ErrorController(options.fidelity_error_budget, p.stages.size(),
@@ -148,7 +140,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
       metadata = std::max(metadata, std::ldexp(double(limits.metadata_per_block), w - b));
       if (flip) snapshot = std::max(snapshot, bytes);
     }
-    const double banks = i <= last_peak ? 2 * bank : bank;
+    const double banks = overlap && i < workspace.narrow_begin ? 2 * bank : bank;
     const double room = std::max(0., limits.usable - banks - snapshot - metadata);
     for (auto j = s.first_op; j < s.last_op; ++j) support.apply(circuit.ops[j]);
     const auto shape = support.shape(b);

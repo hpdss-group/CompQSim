@@ -189,7 +189,7 @@ ContextMemoryEstimate estimate_context_memory(
   const auto profile = estimate_context_profile(
       options, plan, width, norm_audit, snapshot.rank_count, orbit_masks);
   const bool second_bank = use_second_bank(
-      plan, snapshot.rank_count, options, profile,
+      geometry.workspace, snapshot.rank_count, options, profile,
       [&](std::uint64_t total) { return total <= device_room; });
   result.device_bytes = profile.device_bytes(second_bank);
   result.host_bytes = profile.host_bytes();

@@ -524,7 +524,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
           return nullptr;  // 全零后继:输入已就绪且无 GroupOperation
         // A cross-rank owner comparison decodes into slot zero after
         // encoding. Do not lend its upload scratch to a deferred reload.
-        if (cross_card && local_group &&
+        if (local_group &&
             owner_from_earlier_window(cross_card, *local_group, window.first_group()))
           return nullptr;
         const auto& next = prefetch.window;
@@ -558,6 +558,16 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       // Every rank participates in admission before computation, including
       // ranks without a local group in a shortened window.
       prepare_window();
+      // A prelaunched group has joined its validated reload. The previous
+      // producer fence and the completed exchange cover all packet readers.
+      // SourceRetirement still holds owners needed by later aliases.
+      const auto retire_inputs = [&] {
+        for (auto group = window.first_group(); group < window.end_group(); ++group)
+          for (std::uint64_t slot = 0; slot < bpg; ++slot)
+            source_retirement->consume(it.block_id(group, slot));
+      };
+      const bool retire_early = source_retirement && prepared && prepared->gates_prelaunched();
+      if (retire_early) retire_inputs();
       ComputedGroup computed = compute_window_group(
           si, prep, it, local_group, options, context, inputs, state, bpg,
           me, stats,
@@ -597,13 +607,8 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       context.end_group();
       publish_outputs(destination, options, std::move(outputs), block_bytes,
                       controlled ? &packet_totals : nullptr);
-      // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
       if (source_retirement) {
-        // Controlled stages retire via the balance tracker (exists iff
-        // controlled); Raw retracts the blocks this rank sent.
-        for (auto group = window.first_group(); group < window.end_group(); ++group)
-          for (std::uint64_t slot = 0; slot < bpg; ++slot)
-            source_retirement->consume(it.block_id(group, slot));
+        if (!retire_early) retire_inputs();
       } else {
         for (const BlockId id : flow.sent_ids) state.retract(id);
       }

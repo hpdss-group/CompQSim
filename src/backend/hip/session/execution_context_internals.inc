@@ -326,6 +326,7 @@
   WorkspaceLayout workspace_layout_ = WorkspaceLayout::kAoS;
   RunStats stats_;
   std::uint32_t layout_b_ = 0;
+  std::size_t narrow_begin_ = 0;
   std::uint32_t ws_qubits_ = 0;
   std::uint64_t block_amplitudes_ = 0;
   std::uint64_t raw_block_bytes_ = 0;

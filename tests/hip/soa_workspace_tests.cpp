@@ -239,6 +239,55 @@ TEST_CASE("Prepared device packets survive scratch reuse when the window ends on
   }
 }
 
+TEST_CASE("A narrow suffix keeps two non-overlapping logical workspaces",
+          "[hip][workspace][narrow-suffix]") {
+  Options options;
+  options.device_id = 0;
+  options.block_qubits = 16;
+  options.group_qubits = 17;
+  options.fidelity_strategy = FidelityStrategy::kRss;
+  auto plan = workspace_plan();
+  plan.layout = StateLayout(19, 16);
+  plan.stages.resize(4);
+  plan.stages[0].inner = plan.stages[2].inner = {16};
+  auto context = create_execution_context(options, plan, {}, {}, 2);
+  REQUIRE(context->stage_pipeline_enabled());
+  const auto n = plan.layout.block_amplitudes();
+  for (std::size_t i = 0; i < plan.stages.size(); ++i) {
+    context->set_valid_range((i % 2 ? 1 : 2) * n);
+    CompressionStageConfig stage;
+    stage.stage = i;
+    stage.rank_count = 2;
+    stage.held_blocks = 4;
+    stage.blocks_per_group = i % 2 ? 1 : 2;
+    stage.exact = false;
+    stage.offer = {.0005, .999, 1.001};
+    stage.affine = {.0005L, 1.L};
+    stage.energy_lower_bound = .1;
+    stage.amplitudes = 8 * n;
+    stage.numeric_bound = compression::numeric_bound(16, 4, 2);
+    context->begin_compression_stage(stage);
+    REQUIRE(context->workspace_amplitudes() == (i == 3 ? 1 : 2) * n);
+    for (auto g = 0u; g < stage.held_blocks / stage.blocks_per_group; ++g)
+      context->write_zero_quality(2 * g, stage.blocks_per_group);
+    REQUIRE(context->take_trial_quality().size() == 4);
+  }
+  REQUIRE(context->stage_pipeline_enabled());
+  CHECK_THROWS_AS(context->set_valid_range(2 * n), std::invalid_argument);
+  const auto meta = raw_meta(plan.layout);
+  const auto input = bytes(values(2 * n));
+  const auto stride = plan.layout.block_bytes();
+  for (unsigned bank : {0u, 1u}) {
+    context->select_group_workspace(bank);
+    context->upload_block(0, meta, input.data() + bank * stride, stride);
+  }
+  context->synchronize();
+  for (unsigned bank : {1u, 0u}) {
+    context->select_group_workspace(bank);
+    require_bytes(read(*context, stride), input.data() + bank * stride);
+  }
+}
+
 TEST_CASE("SoA workspace keeps its plane origin across valid ranges and Raw queries",
           "[hip][soa-workspace][component]") {
   const auto options = soa_options();

@@ -1102,6 +1102,64 @@ TEST_CASE("prepared preview matches actual writeback representation", "[hip][cod
   CHECK(saw_raw);
 }
 
+TEST_CASE("batched prepared quotes select the worker by logical block index",
+          "[hip][codec][native][batched]") {
+  // b=12 with width two puts one packet in each worker, so both blocks
+  // carry packet_index 0. The second block's quote must come from worker
+  // one; reading worker zero's length would quote the first packet for
+  // both blocks and disagree with the committed writeback.
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 12;
+  const auto stream = context.stream();
+  for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+    CAPTURE(int(layout));
+    CodecBuffer first(n, layout), second(n, layout);
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<float> uniform(-1.f, 1.f);
+    std::vector<C> values0(n), values1(n);
+    for (auto& v : values0) v = C(uniform(rng), uniform(rng));
+    for (std::size_t i = 0; i < n; ++i)
+      values1[i] = C(float(int(i % 11) - 5) / 64, float(int(i % 7) - 3) / 128);
+    first.upload(values0, stream);
+    second.upload(values1, stream);
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    PlanarCodec codec(n, stream, layout, compression::kCodecNative, 2);
+    REQUIRE(codec.prepare_budget_encode_batch({first.input(), second.input()}, budget,
+                                              nullptr, nullptr) == 2);
+    std::vector<std::size_t> quote_sizes;
+    const auto quoted = codec.inspect_budget_packet_bytes(
+        {first.input(), second.input()}, quote_sizes);
+    REQUIRE(quote_sizes.size() == 2);
+    const auto outcome0 = codec.prepared_outcome(0, true);
+    const auto outcome1 = codec.prepared_outcome(1, true);
+    REQUIRE(outcome0.has_value());
+    REQUIRE(outcome1.has_value());
+    REQUIRE(outcome0->meta.codec == compression::kCodecNative);
+    REQUIRE(outcome1->meta.codec == compression::kCodecNative);
+    const auto encoded0 = codec.encode_prepared(0, nullptr);
+    const auto encoded1 = codec.encode_prepared(1, nullptr);
+    REQUIRE(encoded0.meta.codec == compression::kCodecNative);
+    REQUIRE(encoded1.meta.codec == compression::kCodecNative);
+    REQUIRE(encoded0.meta.payload_len != encoded1.meta.payload_len);
+    const auto wire = [](const auto& result) {
+      return compression::envelope_header_size(result.meta) + result.meta.payload_len;
+    };
+    CHECK(outcome0->meta.payload_len == encoded0.meta.payload_len);
+    CHECK(outcome1->meta.payload_len == encoded1.meta.payload_len);
+    CHECK(outcome0->wire_bytes == wire(encoded0));
+    CHECK(outcome1->wire_bytes == wire(encoded1));
+    CHECK(quote_sizes[0] == wire(encoded0));
+    CHECK(quote_sizes[1] == wire(encoded1));
+    CHECK(quoted == wire(encoded0) + wire(encoded1));
+  }
+}
+
 TEST_CASE("batched encode scan does not misclassify pure imaginary blocks as zero",
           "[hip][codec][native][geometry][batched]") {
   // Every amplitude is bitwise +0 real and nonzero imaginary. At b=21

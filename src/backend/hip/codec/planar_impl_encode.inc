@@ -895,8 +895,11 @@
     return certified_fallback();
   }
 
+  const NativeBatchSlot& prepared_slot(std::size_t index) const {
+    return *batch_slots[index / blocks_per_slot(batch_width)];
+  }
   const NativeBatchSlot& prepared_slot() const {
-    return *batch_slots[(next_prepared - 1) / blocks_per_slot(batch_width)];
+    return prepared_slot(next_prepared - 1);
   }
 
   Reduction scan_exact_input(ConstComplexView input) {
@@ -982,8 +985,8 @@
     const auto packet_index = block.packet_index;
     if (packet_index < 0 || block.packet_check.invalid_header || !batch_width)
       return raw_outcome();
-    const auto& slot = *batch_slots[std::size_t(packet_index) / blocks_per_slot(batch_width)];
-    const auto length = slot.lengths[packet_index];
+    const auto& slot = prepared_slot(index);
+    const auto length = slot.lengths[std::size_t(packet_index)];
     if (!length || length > packets.bytes)
       throw std::runtime_error("compqsim: invalid native batch packet length");
     const bool shorter = length + compression::kInterleavedParamsBytes < n * sizeof(float2);

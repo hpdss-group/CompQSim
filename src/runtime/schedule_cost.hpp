@@ -5,6 +5,7 @@
 #include <bitset>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <utility>
 #include <vector>
@@ -96,16 +97,29 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   constexpr std::size_t batch_blocks = 32;
   const double block = std::ldexp(8., b);
   const double batch = block * batch_blocks;
-  const double bank = std::ldexp(8., workspace.qubits);
   const bool lossy = options.fidelity_error_budget > 0.;
   const auto alias = lossy ? pauli_orbit::alias_workspace_requirement(p, workspace, ranks, &masks)
                            : pauli_orbit::AliasWorkspaceRequirement{};
-  const double reserved = alias.blocks * (limits.metadata_per_block + (alias.owner_snapshot ? block : 0.)) +
-                          std::min(alias.reload_blocks, batch_blocks) * limits.reload_per_block;
-  const double available = std::max(0., limits.usable - reserved);
-  const bool overlap = lossy && workspace.max_groups > ranks && 2 * bank <= available;
-
   Cost cost;
+  // Subtract the mandatory footprint before ranking. Packet storage may
+  // spill, but a workspace or a pinned orbit owner cannot.
+  auto room_bytes = limits.usable;
+  const auto reserve = [&](std::uint64_t count, std::uint64_t bytes) {
+    if (count && bytes > room_bytes / count) return false;
+    room_bytes -= count * bytes;
+    return true;
+  };
+  if (workspace.qubits >= std::numeric_limits<std::uint64_t>::digits - 3 ||
+      !reserve(alias.blocks, limits.metadata_per_block) ||
+      !reserve(alias.owner_snapshot ? alias.blocks : 0, std::uint64_t{8} << b) ||
+      !reserve(std::min(alias.reload_blocks, batch_blocks), limits.reload_per_block) ||
+      !reserve(1, std::uint64_t{8} << workspace.qubits)) {
+    cost.work = std::numeric_limits<double>::infinity();
+    return cost;
+  }
+  const auto bank = std::uint64_t{8} << workspace.qubits;
+  const bool overlap = lossy && workspace.max_groups > ranks && bank <= room_bytes;
+
   const auto first = compression::ErrorController(options.fidelity_error_budget, p.stages.size(),
                                                   options.fidelity_strategy).proposal();
   const PacketModel packets{first.exact ? 0. : first.window.direction};
@@ -144,8 +158,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
 
     const bool paired = lossy && masks[i].known && (masks[i].flip >> b) &&
                         (ranks == 1 || flip || i + 1 == p.stages.size());
-    const double banks = overlap && i < workspace.narrow_begin ? 2 * bank : bank;
-    const double room = std::max(0., available - banks);
+    const double room = overlap && i < workspace.narrow_begin ? room_bytes - bank : room_bytes;
     for (auto j = s.first_op; j < s.last_op; ++j) support.apply(circuit.ops[j]);
     const auto shape = support.shape(b);
     // A sparse/constant template bypasses the quantizer. Dense input needs
@@ -184,9 +197,28 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
 inline ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
                             const NativePlanLimits& limits) {
   TrafficCache quotes;
-  return plan(circuit, options, ranks, [&](const ExecutionPlan& p) {
+  const auto score = [&](const ExecutionPlan& p) {
     return p.stages.empty() ? 0. : price(estimate(circuit, p, limits, options, ranks, quotes));
-  }, limits.group_cap());
+  };
+  const auto ceiling = limits.group_cap();
+  // Search balanced cuts where two banks, an orbit snapshot and a packet
+  // group can coexist. A one-pass candidate must not prune this search.
+  const auto streamed = std::max<unsigned>(kDefaultGroupQubits, ceiling - 2);
+  auto best = plan(circuit, options, ranks, score, streamed);
+  if (options.group_qubits || best.config.group_qubits < streamed ||
+      circuit.num_qubits <= streamed || best.stages.empty()) return best;
+
+  double minimum = score(best);
+  for (unsigned cap = streamed + 1; cap <= std::min<unsigned>(ceiling, circuit.num_qubits); ++cap) {
+    auto trial = plan(circuit, options, ranks, {}, cap);
+    if (trial.config.group_qubits < cap) break;  // rank parallelism limit
+    const double value = score(trial);
+    if (value < minimum) {
+      minimum = value;
+      best = std::move(trial);
+    }
+  }
+  return best;
 }
 
 }  // namespace compqsim::schedule_cost

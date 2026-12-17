@@ -245,7 +245,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     // Explicit hints bind to fixed cuts. Bounded host windows use separate admission.
     if (circuit.num_qubits > kDefaultGroupQubits &&
         (options.block_qubits == 0 || options.block_qubits == 16) &&
-        options.group_qubits <= 30 && options.codec == compression::kCodecNative &&
+        options.codec == compression::kCodecNative &&
         options.fidelity_layout == FidelityLayout::kInterleaved &&
         options.template_hints_path.empty() && !options.window_host_budget_mb &&
         !options.host_memory_budget_mb) {

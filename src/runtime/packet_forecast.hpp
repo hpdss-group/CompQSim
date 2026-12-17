@@ -174,7 +174,7 @@ struct PacketModel {
     constexpr unsigned raw = 8u << b;
     const double live = std::ldexp(1., shape.block_bits);
     const unsigned local = 1u << shape.within_bits;
-    const unsigned per_group = 1u << (width - b);
+    const auto per_group = std::uint64_t{1} << (width - b);
     const bool sparse = local <= wire::kMaxSparseEntries && direction > 0;
     unsigned payload = raw;
     if (shape.constant && direction > 0.) {

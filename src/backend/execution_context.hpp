@@ -45,13 +45,10 @@ struct NativePlanLimits {
   std::size_t reload_per_block = 0;
 
   unsigned group_cap() const {
-    // Two workspaces plus one group of packets or an orbit snapshot.
-    // Below the normal floor, context admission can still reduce batch width
-    // or decline a second workspace.
-    constexpr auto block_bytes = (std::uint64_t{1} << 16) * sizeof(std::complex<float>);
-    const auto blocks = usable / (3 * block_bytes + metadata_per_block);
+    // Search ceiling only. Check actual banks and alias storage for each cut.
+    const auto amplitudes = usable / sizeof(std::complex<float>);
     unsigned cap = kDefaultGroupQubits;
-    while (cap < 30 && (std::uint64_t{1} << (cap + 1 - 16)) <= blocks) ++cap;
+    while ((amplitudes >> cap) > 1) ++cap;
     return cap;
   }
 };

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <cmath>
 #include <string>
 #include <utility>
 #include <vector>
@@ -412,8 +413,7 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
       // without forcing symmetric, fully populated stages.
       const bool split = min_passes == 1;
       const auto spans = split ? greedy_spans(circuit, b, cap) : balanced_spans(circuit, b, cap);
-      if (cap == g) min_passes = spans.size();
-      if (!split && spans.size() > min_passes + 1) break;
+      if (min_passes && !split && spans.size() > min_passes + 1) break;
       ExecutionPlan probe{cfg, out.layout, {}};
       unsigned peak = b;
       for (const auto& span : spans) {
@@ -421,6 +421,8 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
         peak = std::max(peak, b + static_cast<unsigned>(span.inner.size()));
       }
       const double score = objective(probe);
+      // An infeasible cut must not set the pruning bound for narrower plans.
+      if (!min_passes && std::isfinite(score)) min_passes = spans.size();
       if (cap == g || score < best) {
         best = score;
         stages = std::move(probe.stages);

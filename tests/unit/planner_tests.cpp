@@ -8,6 +8,7 @@
 #include <complex>
 #include <cstdint>
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -626,7 +627,39 @@ TEST_CASE("First-run pipeline exposes the producer handoff and the last drain") 
   CHECK(active_run(0b1101, 0b1101, 0) == 8);
 }
 
+TEST_CASE("Unaffordable cuts do not prune admissible multi-stage plans", "[planner]") {
+  CircuitBuilder cb(31);
+  for (unsigned layer = 0; layer < 3; ++layer)
+    for (unsigned i = 0; i < 31; ++i) cb.ry(.12, i);
+  const auto circuit = cb.build();
+  const auto p = plan(circuit, Options{}, 1, [](const ExecutionPlan& candidate) {
+    return compqsim::workspace_shape(candidate).qubits > 24
+               ? std::numeric_limits<double>::infinity() : double(candidate.stages.size());
+  }, 31);
+  CHECK(compqsim::workspace_shape(p).qubits <= 24);
+  CHECK(p.stages.size() > 2);
+}
+
 #if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("Native search compares resident and streamed plans within per-rank memory", "[planner]") {
+  for (unsigned n : {26u, 31u, 32u, 35u}) {
+    CircuitBuilder cb(n);
+    for (unsigned layer = 0; layer < 4; ++layer)
+      for (unsigned i = 0; i < n; ++i) cb.ry(.12, i);
+    const auto circuit = cb.build();
+    const auto bank = std::uint64_t{8} << n;
+    const auto choose = [&](std::uint64_t bytes, int ranks) {
+      auto p = compqsim::schedule_cost::select(circuit, Options{}, ranks, {bytes, 32});
+      compqsim::validate_plan_against_circuit(circuit, p);
+      return compqsim::workspace_shape(p).qubits;
+    };
+    CHECK(choose(bank * 3 / 2, 1) == n);
+    CHECK(choose(bank - 1, 1) < n);
+    CHECK(choose(bank * 2, 2) <= n - 1);
+    CHECK(choose(bank * 2, 3) <= n - 2);
+  }
+}
+
 TEST_CASE("Single-bank plans cannot claim overlap even with consecutive active groups", "[planner]") {
   CircuitBuilder cb(32);
   for (unsigned i = 0; i < 32; ++i) cb.ry(0.313, i);
@@ -640,6 +673,8 @@ TEST_CASE("Single-bank plans cannot claim overlap even with consecutive active g
     const auto work = [&](std::uint64_t room) {
       return compqsim::schedule_cost::estimate(circuit, p, {room, 0}, options, ranks, quotes).work;
     };
+    CHECK_FALSE(std::isfinite(work(bank - 1)));
+    CHECK(std::isfinite(work(bank)));
     CHECK(work(2 * bank - 1) > work(2 * bank));
   }
 }
@@ -682,7 +717,13 @@ TEST_CASE("First-run scheduling prices movement and work on one scale") {
 TEST_CASE("Capacity counts scratch separately and spills are paid on transfer", "[planner]") {
   const compqsim::NativePlanLimits small{0, 32}, full{64ull << 30, 32};
   CHECK(small.group_cap() == 22);
-  CHECK(full.group_cap() == 30);
+  CHECK(full.group_cap() == 33);
+  for (unsigned width : {24u, 29u, 31u, 32u, 35u, 60u}) {
+    const auto bytes = std::uint64_t{8} << width;
+    const compqsim::NativePlanLimits exact{bytes, 32}, short_one{bytes - 1, 32};
+    CHECK(exact.group_cap() == width);
+    CHECK(short_one.group_cap() == width - 1);
+  }
   compqsim::schedule_cost::Residency pool;
   CHECK(pool.advance(8, 2, 10, 0) == 0);
   CHECK(pool.advance(8, 2, 10, 0) == 0);

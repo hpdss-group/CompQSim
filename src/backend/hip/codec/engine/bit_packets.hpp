@@ -7,14 +7,12 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include "raw_primitives.hpp"
+#include "full_chunk_encode.hpp"
 
 namespace compqsim::backend::hip::native_codec::bit_packets {
 using detail::byte;
 using detail::CS;
 using detail::TPB;
-using detail::d_BIT_4;
-using detail::d_RZE_1;
 
 constexpr unsigned kChunkScalars = CS / sizeof(float);
 constexpr unsigned kBlockScalars = 2u << 16u;
@@ -56,12 +54,6 @@ inline void validate_bound(float bound) {
     throw std::invalid_argument("native quantization requires a positive normal half-step");
 }
 
-__device__ inline float decode_label(std::uint32_t label, float bound) {
-  if (label >= kEscape) return __uint_as_float(label);
-  const int value = int(label >> 1) ^ -int(label & 1u);
-  return value * (2.f * bound);
-}
-
 // Dense blocks omit the exact-zero tag. Escapes keep their original FP32 bits.
 __device__ inline unsigned stored_label(unsigned word, bool dense) {
   return word - unsigned(dense && word < kEscape);
@@ -72,16 +64,12 @@ __device__ inline unsigned stored_label(unsigned word, bool dense) {
 __device__ __forceinline__ bool pack_chunk_body(const unsigned* symbols, bool dense,
     byte* packet, unsigned length, unsigned long long* work) {
   auto* in = reinterpret_cast<byte*>(work);
-  auto* out = in + CS;
-  auto* temp = out + CS;
   auto* staged = reinterpret_cast<unsigned*>(in);
   for (unsigned i = threadIdx.x; i < kChunkScalars; i += TPB)
     staged[i] = stored_label(symbols[i], dense);
   __syncthreads();
   int bytes = CS;
-  d_BIT_4(bytes, in, out);
-  __syncthreads();
-  const bool packed = d_RZE_1(bytes, out, in, temp);
+  const bool packed = detail::full_chunk::pack<true>(in, bytes);
   __syncthreads();
   if (!packed || unsigned(bytes) != length) return false;
   for (unsigned i = threadIdx.x; i < length; i += TPB) packet[i] = in[i];

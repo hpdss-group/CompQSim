@@ -3,15 +3,14 @@
 #include <climits>
 #include "backend/hip/codec/engine/bit_packets.hpp"
 #include "backend/hip/codec/engine/batch_backend.hpp"
-#include "backend/hip/codec/engine/dither_grid.hpp"
+#include "backend/hip/codec/engine/full_chunk_decode.hpp"
 
 namespace compqsim::backend::hip::native_real_codec {
 namespace pinned = native_codec::bit_packets;
 using native_codec::detail::byte;
 using native_codec::detail::CS;
 using native_codec::detail::TPB;
-using native_codec::detail::d_iBIT_4;
-using native_codec::detail::d_iRZE_1;
+namespace full_chunk = native_codec::detail::full_chunk;
 
 using pinned::Block;
 using pinned::Chunk;
@@ -226,7 +225,7 @@ __device__ inline void save_real_rice_plan(QuotedRicePlan& slot,const RicePlan* 
 __global__ __launch_bounds__(TPB) void pack_real_chunks(
     const unsigned* labels, byte* packets, const Chunk* chunks, PackRecord* records,
     const unsigned* selected, const RealRicePlanCache* cache) {
-  __shared__ unsigned long long work[3*(CS/sizeof(unsigned long long))];
+  __shared__ unsigned long long work[full_chunk::work_bytes / sizeof(unsigned long long)];
   const auto block = blockIdx.x / kChunksPerBlock;
   auto& record = records[block];
   if (record.size.kind != native_block) return;
@@ -249,11 +248,12 @@ __global__ __launch_bounds__(TPB) void pack_real_chunks(
   }
   __shared__ RicePlan groups[batch_rice_groups];
   if (threadIdx.x<batch_rice_groups) groups[threadIdx.x]=plan.groups[threadIdx.x];
-  auto* words=reinterpret_cast<unsigned*>(work);
-  for (unsigned i=threadIdx.x;i<kChunkScalars;i+=TPB)
-    words[i]=pinned::stored_label(source[i],dense);
+  // Read each lane's eight symbols before using the slab as Rice scratch.
+  unsigned values[8];
+  __builtin_memcpy(values, source + 8 * threadIdx.x, sizeof(values));
+  for (auto& word : values) word = pinned::stored_label(word, dense);
   __syncthreads();
-  rice_emit_chunk<false>(words,groups,words+kChunkScalars,output);
+  rice_emit_chunk<false>(values, groups, reinterpret_cast<unsigned*>(work), output);
 }
 
 __device__ inline unsigned long long read_word(const byte* p, unsigned width) {
@@ -269,10 +269,7 @@ struct RealBatch {
 };
 
 __global__ __launch_bounds__(TPB) void decode_chunks(RealBatch batch, unsigned* failures) {
-  __shared__ unsigned long long work[3 * (CS / sizeof(unsigned long long))];
-  auto* in = reinterpret_cast<byte*>(work);
-  auto* out = in + CS;
-  auto* temp = out + CS;
+  __shared__ unsigned long long work[full_chunk::work_bytes / sizeof(unsigned long long)];
   const auto local = blockIdx.x % kChunksPerBlock;
   const auto parent=blockIdx.x/kChunksPerBlock;
   const auto real=batch.items[parent];
@@ -335,33 +332,15 @@ __global__ __launch_bounds__(TPB) void decode_chunks(RealBatch batch, unsigned* 
         reinterpret_cast<unsigned short*>(work),failures,aos);
     return;
   }
-  const bool coded = size && size < CS;
-  if (coded) {
-    if ((unsigned(packet[start + size - 1u]) << 8u |
-         unsigned(packet[start + size - 2u])) != CS) {
-      if (!threadIdx.x) atomicAdd(failures, 1u);
-      return;
-    }
-    for (unsigned i = threadIdx.x; i < size; i += TPB) in[i] = packet[start + i];
-    __syncthreads();
-    int extent = size;
-    d_iRZE_1(extent, in, out, temp);
-    __syncthreads();
-    if (extent == CS) d_iBIT_4(extent, out, in);
-    __syncthreads();
-    if (extent != CS) {
-      if (!threadIdx.x) atomicAdd(failures, 1u);
-      return;
-    }
+  if (size && size < CS) {
+    const bool ok = full_chunk::unpack<true>(packet + start, size, CS,
+        reinterpret_cast<byte*>(work), aos, 2.f * item.bound, grid, local * kChunkScalars);
+    if (!ok && !threadIdx.x) atomicAdd(failures, 1u);
+    return;
   }
-  const auto* symbols = reinterpret_cast<const std::uint32_t*>(in);
-  for (unsigned i=threadIdx.x;i<kChunkScalars;i+=TPB) {
-    float q=0.f;
-    if (coded) q=grid.on
-        ? fast_real_dither_value(symbols[i],2.f*item.bound,grid,local*kChunkScalars+i)
-        : pinned::decode_label(symbols[i],item.bound);
-    else if (size) q=__uint_as_float(
-        static_cast<unsigned>(read_word(packet+start+sizeof(float)*i,sizeof(float))));
+  for (unsigned i=threadIdx.x; i<kChunkScalars; i+=TPB) {
+    const float q = size ? __uint_as_float(
+        static_cast<unsigned>(read_word(packet+start+sizeof(float)*i,sizeof(float)))) : 0.f;
     store_real_decode(aos,i,q);
   }
 }

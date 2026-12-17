@@ -524,9 +524,9 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
                 batch_rice_group == 512 && batch_escape == (1u << 23));
   // The final quote barrier retires all reads of the shared labels.
   // The selected labels stay in registers, so Rice can recycle that slab.
-  constexpr int side = 2472;
+  constexpr int side = full_chunk::side_bytes;
   static_assert(kQuoteBytes <= side && side % 8 == 0);
-  __shared__ long long work[(small ? CS + side : 3 * CS) / sizeof(long long)];
+  __shared__ long long work[(Whole ? full_chunk::work_bytes : 3 * CS) / sizeof(long long)];
   auto* out = reinterpret_cast<byte*>(work);
   auto* in = out + CS;
   auto* temp = small ? in : in + CS;
@@ -600,7 +600,7 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
     force_raw = choice.stock == CS;
     if (!force_raw && choice.rice < choice.stock) {
       auto* destination = scratch + packet * input_stride + base;
-      rice_emit_chunk<Predict>(labels, plans, reinterpret_cast<unsigned*>(out), destination, choice.selected);
+      rice_emit_chunk<Predict>(choice.selected, plans, reinterpret_cast<unsigned*>(out), destination);
       if (!threadIdx.x) {
         stock_chunks[packet * gridDim.x + chunk] = choice.stock | (choice.predicted ? 0x8000 : 0);
         reinterpret_cast<unsigned short*>(packets + packet * packet_stride + 16)[chunk] =
@@ -611,17 +611,8 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   }
   bool compressed = false;
   if (!force_raw) {
-#if COMPQSIM_NATIVE_WAVE64
-    if constexpr (small) {
-      compressed = full_chunk::encode<direct>(
-          out, reinterpret_cast<int*>(temp), stored, reinterpret_cast<const float*>(source), bound);
-    } else
-#endif
-    {
-      d_BIT_4(stored, out, in);
-      __syncthreads();
-      compressed = d_RZE_1(stored, in, out, temp) && stored < raw_size;
-    }
+    compressed = full_chunk::pack<Whole, direct>(
+        out, stored, reinterpret_cast<const float*>(source), bound);
     __syncthreads();
   }
 

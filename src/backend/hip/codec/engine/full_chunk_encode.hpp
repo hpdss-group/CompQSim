@@ -242,3 +242,21 @@ static __device__ inline bool encode(byte* slab, int* scratch, int& stored,
 
 }  // namespace compqsim::backend::hip::native_codec::detail::full_chunk
 #endif
+
+namespace compqsim::backend::hip::native_codec::detail::full_chunk {
+// Both real and complex encoders enter here with staged labels, except
+// the direct full-plane path which reads its FP32 input in encode().
+template<bool Whole, bool Direct = false>
+static __device__ inline bool pack(byte* slab, int& stored, const float* input = nullptr,
+                                   float bound = 0.f) {
+  static_assert(!Direct || (Whole && COMPQSIM_NATIVE_WAVE64));
+#if COMPQSIM_NATIVE_WAVE64
+  if constexpr (Whole) return encode<Direct>(slab, reinterpret_cast<int*>(slab + CS), stored, input, bound);
+#endif
+  auto* bits = slab + CS;
+  const auto raw_size = stored;
+  d_BIT_4(stored, slab, bits);
+  __syncthreads();
+  return d_RZE_1(stored, bits, slab, bits + CS) && stored < raw_size;
+}
+}  // namespace compqsim::backend::hip::native_codec::detail::full_chunk

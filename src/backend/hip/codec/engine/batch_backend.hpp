@@ -331,25 +331,19 @@ __device__ inline unsigned finish_stock(const unsigned* layer, const unsigned* w
 }
 
 template<bool Predict, class Plan>
-inline __device__ void rice_emit_chunk(const unsigned* words, const Plan* plans, unsigned* scratch,
-                                       unsigned char* packet, const unsigned* selected = nullptr) {
+inline __device__ void rice_emit_chunk(const unsigned (&values)[8], const Plan* plans,
+                                       unsigned* scratch, unsigned char* packet) {
   const unsigned group = threadIdx.x / 64;
   const unsigned lane = threadIdx.x & 63u;
   const auto p = plans[group];
-  const auto* data = words + group * batch_rice_group + 8 * lane;
   auto* packed = scratch + p.scratch_offset;
   auto* unary = packed + batch_rice_group * p.k / 32;
   const bool packed_remainders = p.k <= 15 && !p.escapes;
   const unsigned start_word = packed_remainders ? batch_rice_group * p.k / 32 : 0;
   const unsigned words_used = batch_rice_group * p.k / 32 + (p.unary + 3) / 4;
   for (unsigned j = start_word + lane; j < words_used; j += 64) packed[j] = 0;
-  unsigned values[8];
   bool predicted = false;
   if constexpr (Predict) predicted = p.model_bit < batch_rice_no_prediction;
-  // General encoding supplies the labels already chosen during quoting.
-  // The real-only encoder reads its direct labels from the input slab.
-  const auto* src = selected ? selected : data;
-  for (unsigned j = 0; j < 8; ++j) values[j] = src[j];
   unsigned bits = 0, escapes = 0;
   if (!p.escapes) {
     bits = 8;

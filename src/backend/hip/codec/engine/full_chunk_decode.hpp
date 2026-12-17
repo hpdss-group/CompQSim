@@ -1,6 +1,21 @@
 #pragma once
 #include "full_chunk.hpp"
 
+namespace compqsim::backend::hip::native_codec::detail::full_chunk {
+static __device__ inline void store(float& dst, float value) { dst = value; }
+static __device__ inline void store(float2& dst, float value) { dst = make_float2(value, 0.f); }
+
+// Packet starts need not be aligned. Copy raw bytes, including any FP32 tail.
+static __device__ inline void copy_chunk(byte* dst, const byte* src, int size) {
+  for (int i = threadIdx.x; i < size / 8; i += TPB)
+    __builtin_memcpy(dst + 8 * i, src + 8 * i, 8);
+  if (int(threadIdx.x) < (size & 7)) {
+    const int i = size - 1 - threadIdx.x;
+    dst[i] = src[i];
+  }
+}
+}  // namespace compqsim::backend::hip::native_codec::detail::full_chunk
+
 #if COMPQSIM_NATIVE_WAVE64
 namespace compqsim::backend::hip::native_codec::detail::full_chunk {
 
@@ -255,7 +270,8 @@ static __device__ inline bool expand_bitmap(const byte* source, int stored,
   return d_ZEdecode_full_byte_permute<Swizzle>(source, ze_end, bitmap, expanded, scratch);
 }
 
-static __device__ inline void restore_full_chunk(const byte* expanded, float* result, float eb2, DGrid dg, unsigned base)
+template<class Output>
+static __device__ inline void restore_full_chunk(const byte* expanded, Output* result, float eb2, DGrid dg, unsigned base)
 {
   constexpr int width = 32;
   constexpr int words = CS / sizeof(float);
@@ -275,9 +291,40 @@ static __device__ inline void restore_full_chunk(const byte* expanded, float* re
     const int source = word / width + lane * (words / width);
     unsigned int packed = storage[ze_full_byte_bit_word_index(source)];
     packed = transpose(packed, lane, p16, p8);
-    result[word] = dgrid_value(packed, eb2, dg, base + word);
+    store(result[word], dgrid_value(packed, eb2, dg, base + word));
   }
 }
 
 }  // namespace compqsim::backend::hip::native_codec::detail::full_chunk
 #endif
+
+namespace compqsim::backend::hip::native_codec::detail::full_chunk {
+// The directory already bounds the extent. A uniform failure leaves
+// the output untouched. Only full BIT planes use the wave64 swizzle.
+template<bool Whole, class Output>
+static __device__ inline bool unpack(const byte* source, int stored, int raw_size,
+                                     byte* slab, Output* result, float step, DGrid dg, unsigned base) {
+  if ((stored != 2 && stored < 6) ||
+      (int(source[stored - 2]) | (int(source[stored - 1]) << 8)) != raw_size) return false;
+  auto* labels = slab + CS;
+#if COMPQSIM_NATIVE_WAVE64
+  const bool ok = expand_bitmap<Whole>(source, stored, slab, reinterpret_cast<int*>(labels));
+  if (__syncthreads_or(!ok)) return false;
+  if constexpr (Whole) {
+    restore_full_chunk(slab, result, step, dg, base);
+    return true;
+  }
+#else
+  copy_chunk(labels, source, stored);
+  __syncthreads();
+  d_iRZE_1(stored, labels, slab, labels + CS);
+  if (__syncthreads_or(stored != raw_size)) return false;
+#endif
+  d_iBIT_4(raw_size, slab, labels);
+  __syncthreads();
+  const auto* words = reinterpret_cast<const unsigned*>(labels);
+  for (unsigned j = threadIdx.x; j < raw_size / sizeof(float); j += TPB)
+    store(result[j], dgrid_value(words[j], step, dg, base + j));
+  return true;
+}
+}  // namespace compqsim::backend::hip::native_codec::detail::full_chunk

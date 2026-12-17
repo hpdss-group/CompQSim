@@ -45,16 +45,6 @@ URL: The latest version of this code is available at https://github.com/burtsche
 Sponsor: This code is based upon work supported by the U.S. Department of Energy, Office of Science, Office of Advanced Scientific Research (ASCR), under contract DE-SC0022223.
 */
 
-// Packet starts need not be aligned. Copy raw bytes, including any FP32 tail.
-static __device__ inline void copy_chunk(byte* dst, const byte* src, int size) {
-  for (int i = threadIdx.x; i < size / 8; i += TPB)
-    __builtin_memcpy(dst + 8 * i, src + 8 * i, 8);
-  if (int(threadIdx.x) < (size & 7)) {
-    const int i = size - 1 - threadIdx.x;
-    dst[i] = src[i];
-  }
-}
-
 static __device__ __forceinline__ void unpack_rice_eight(RiceGroup group, const unsigned short* positions,
                                                         unsigned lane, unsigned (&words)[8]) {
   const unsigned first = 8 * lane;
@@ -190,15 +180,10 @@ __launch_bounds__(TPB) void decode_chunks(Packets packets, float* output, const 
   // A sibling workgroup can set a late RZE error. Poll once per workgroup
   // and broadcast the decision before any collective or packet access.
   if (__syncthreads_or(threadIdx.x == 0 && __atomic_load_n(statuses + packet, __ATOMIC_RELAXED) != 0)) return;
-  // Full RZE: BIT 16 KiB, 32 scan words, masks and a 32-bit cursor.
-  // Rice (8192 bytes for positions) reuses the same allocation.
-  constexpr bool fast = Whole && COMPQSIM_NATIVE_WAVE64;
-  constexpr int stock_bytes = CS + 32*sizeof(int) + 2048 + 256 + 32 + sizeof(int);
-  static_assert(stock_bytes == 18852 && stock_bytes >= batch_rice_groups *
-                batch_rice_group * sizeof(unsigned short));
-  // The tail path needs a second slab for the variable-length inverse BIT.
-  constexpr int work_bytes = fast ? stock_bytes : (COMPQSIM_NATIVE_WAVE64 ? 2 : 3) * CS;
-  __shared__ long long work[(work_bytes + 7) / 8];
+  // Only partial inverse BIT on wave64 needs a second slab.
+  constexpr int work_bytes = !Whole && COMPQSIM_NATIVE_WAVE64 ? 2 * CS : full_chunk::work_bytes;
+  static_assert(work_bytes >= batch_rice_groups * batch_rice_group * sizeof(unsigned short));
+  __shared__ long long work[work_bytes / sizeof(long long)];
   const int chunk = blockIdx.x;
   const int base = chunk * CS;
   const int raw_size = Whole ? CS : min(CS, bytes - base);
@@ -219,43 +204,14 @@ __launch_bounds__(TPB) void decode_chunks(Packets packets, float* output, const 
   }
 
   if (stored == raw_size) {
-    copy_chunk(destination, source, raw_size);
+    full_chunk::copy_chunk(destination, source, raw_size);
     return;
   }
 
-  // The directory bounds the extent. Check the footer before reading any
-  // masks, including for batches ending in a partial chunk.
-  bool ok = (stored == 2 || stored >= 6) && rice_u16(source + stored - 2) == raw_size;
-  auto* slab = reinterpret_cast<byte*>(work);
-  auto* labels = slab + CS;
-#if COMPQSIM_NATIVE_WAVE64
-  // RZE always pads its bitmap to CS. Only full BIT planes use a swizzle.
-  ok = ok && full_chunk::expand_bitmap<Whole>(source, stored, slab, reinterpret_cast<int*>(labels));
-#else
-  if (ok) {
-    copy_chunk(labels, source, stored);
-    __syncthreads();
-    d_iRZE_1(stored, labels, slab, labels + CS);
-  }
-#endif
-  // The vote publishes the slab. Elect one writer for the mapped status.
-  if (__syncthreads_or(!ok)) {
-    if (threadIdx.x == 0 && atomicExch(statuses + packet, 2) != 2) reported[packet] = 2;
-    return;
-  }
-
-  auto* result = reinterpret_cast<float*>(destination);
-#if COMPQSIM_NATIVE_WAVE64
-  if constexpr (fast) {
-    full_chunk::restore_full_chunk(slab, result, 2 * eb, dg, base / sizeof(float));
-    return;
-  }
-#endif
-  d_iBIT_4(raw_size, slab, labels);
-  __syncthreads();
-  const auto* words = reinterpret_cast<const unsigned*>(labels);
-  for (unsigned j = threadIdx.x; j < raw_size / sizeof(float); j += TPB)
-    result[j] = dgrid_value(words[j], 2 * eb, dg, base / sizeof(float) + j);
+  const bool ok = full_chunk::unpack<Whole>(
+      source, stored, raw_size, reinterpret_cast<byte*>(work),
+      reinterpret_cast<float*>(destination), 2 * eb, dg, base / sizeof(float));
+  if (!ok && threadIdx.x == 0 && atomicExch(statuses + packet, 2) != 2) reported[packet] = 2;
 }
 
 }  // namespace

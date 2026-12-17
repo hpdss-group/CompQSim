@@ -10,6 +10,13 @@
 #define COMPQSIM_NATIVE_WAVE64 0
 #endif
 
+namespace compqsim::backend::hip::native_codec::detail::full_chunk {
+// Full BIT/RZE reuses the 16 KiB label slab. The side holds the scan,
+// cursor and bitmap layers, rounded up for the shared 64-bit words.
+constexpr int side_bytes = (33 * sizeof(int) + CS / 8 + CS / 64 + CS / 512 + 7) & ~7;
+constexpr int work_bytes = COMPQSIM_NATIVE_WAVE64 ? CS + side_bytes : 3 * CS;
+}  // namespace compqsim::backend::hip::native_codec::detail::full_chunk
+
 #if COMPQSIM_NATIVE_WAVE64
 namespace compqsim::backend::hip::native_codec::detail::full_chunk {
 // Adapted from hipPFPL's full-chunk BIT/RZE implementation. The same

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "backend/hip/codec/native_template_sparse.hpp"
 #include "backend/hip/codec/native_template_screen.hpp"
 #include "compression/native_template_wire.hpp"
 
@@ -10,6 +9,10 @@ namespace wire = compqsim::compression::template_wire;
 struct Recipe {
   unsigned count;
   wire::PhaseTerm terms[2];
+};
+
+struct Moments {
+  double n, q, mr, mi, e;
 };
 
 struct PhaseCandidate {
@@ -22,7 +25,7 @@ struct Selection {
   wire::Kind kind;
   unsigned count, size;
   wire::Complex32 constant;
-  wire::SparseEntry sparse[kMaxSparse];
+  wire::SparseEntry sparse[wire::kMaxSparseEntries];
   Recipe phase;
 };
 
@@ -191,6 +194,54 @@ static __global__ void pack(const Selection* selections, unsigned count, unsigne
   if (stored != row.size) atomicAdd(faults, 1u);
 }
 
+// Collect the complete nonzero set of every selected Sparse slot, in
+// ascending index order, directly into its Selection row. Runs only
+// for slots the caller has already chosen (common scan counted the
+// nonzeros; exactness is the count bound plus this complete sweep).
+static __global__ void collect_sparse(const float2* input, Selection* selections,
+                                      unsigned amplitudes, unsigned* faults) {
+  const unsigned block = blockIdx.x;
+  Selection& row = selections[block];
+  if (row.kind != wire::Kind::Sparse || !row.size) return;
+  __shared__ wire::SparseEntry entries[wire::kMaxSparseEntries];
+  __shared__ unsigned count;
+  __shared__ unsigned overflow;
+  if (!threadIdx.x) {
+    count = 0;
+    overflow = 0;
+  }
+  __syncthreads();
+  const auto* source = input + std::size_t(block) * amplitudes;
+  for (unsigned i = threadIdx.x; i < amplitudes; i += blockDim.x) {
+    const float2 value = source[i];
+    if (value.x != 0.f || value.y != 0.f) {
+      const unsigned at = atomicAdd(&count, 1u);
+      if (at < wire::kMaxSparseEntries) {
+        entries[at] = {i, {value.x, value.y}};
+      } else {
+        atomicOr(&overflow, 1u);
+      }
+    }
+  }
+  __syncthreads();
+  if (!threadIdx.x) {
+    if (overflow || count != row.count) {
+      atomicAdd(faults, 1u);
+      return;
+    }
+    for (unsigned a = 1; a < count; ++a) {
+      const auto entry = entries[a];
+      unsigned b = a;
+      while (b && entries[b - 1].index > entry.index) {
+        entries[b] = entries[b - 1];
+        --b;
+      }
+      entries[b] = entry;
+    }
+    for (unsigned j = 0; j < count; ++j) row.sparse[j] = entries[j];
+  }
+}
+
 template<unsigned kReloadTiles, compqsim::WorkspaceLayout Layout>
 static __global__ void reload(const ReloadItem* items, unsigned* faults, unsigned amplitudes) {
   const auto& item = items[blockIdx.x];
@@ -199,7 +250,7 @@ static __global__ void reload(const ReloadItem* items, unsigned* faults, unsigne
   __shared__ Recipe recipe;
   __shared__ Tables tables;
   __shared__ wire::Complex32 constant;
-  __shared__ wire::SparseEntry sparse[kMaxSparse];
+  __shared__ wire::SparseEntry sparse[wire::kMaxSparseEntries];
   if (!threadIdx.x) {
     ok = wire::parse_packet(item.packet, item.size, amplitudes, packet);
     if (!ok) {

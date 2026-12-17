@@ -47,21 +47,8 @@ pattern::Recipe specialize(const compression::TemplateHintRecipe& recipe, BlockI
   return local;
 }
 
-Initial pattern_initial(pattern::Moments m) {
-  // The direct residual is zero only when the FP32 reconstruction equals the
-  // input. Use one energy for the identity moments so independent reductions
-  // cannot introduce a spurious projection correction.
-  if (m.e == 0. && m.n > 0. && m.q > 0. && std::isfinite(m.n) && std::isfinite(m.q) &&
-      std::isfinite(m.mr) && std::isfinite(m.mi))
-    return {m.n, {m.n,m.n,0.,0.}, 0, 0u};
-  return {m.n, {m.q,m.mr,m.mi,m.e}, 0, 0u};
-}
-
-
-// Per-block template nomination: propose() below decides each block
-// independently (constant/sparse need the rejection-screen viable flag,
-// phase fits use their own quality check), so one block without a
-// candidate never revokes another block's.
+// Per-block exact template nomination lives in TemplateEngine::propose
+// below (shared-scan features in, exact candidates out).
 
 struct TemplateEngine {
   TemplateEngine(std::size_t count, hipStream_t stream,
@@ -70,10 +57,10 @@ struct TemplateEngine {
       : queue(stream), logical(std::move(template_hints)), amplitudes_(amplitudes),
         block_qubits_(pattern_wire::bits_of(amplitudes)),
         pattern_stride_(unsigned(pattern_wire::phase_packet_bytes(2, amplitudes))),
-        layout_(layout), simple(count), phase(count),
+        layout_(layout), phase(count),
         recipes(count), needed(count),
         decisions(count), reload_items(count), packets(count*pattern_stride_),
-        faults(1), h_simple(count), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count), h_used(count),
+        faults(1), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count),
         h_candidate(count), h_reload(count) {}
 
   hipStream_t queue;
@@ -83,7 +70,6 @@ struct TemplateEngine {
   const WorkspaceLayout layout_;
   std::vector<compression::TemplateHintRecipe> logical;
   std::size_t stage = 0;
-  pinned::Device<pattern::BlockProposals> simple;
   pinned::Device<pattern::PhaseCandidate> phase;
   pinned::Device<pattern::Recipe> recipes;
   pinned::Device<unsigned> needed;
@@ -91,25 +77,25 @@ struct TemplateEngine {
   pinned::Device<pattern::ReloadItem> reload_items;
   pinned::Device<byte> packets;
   pinned::Device<unsigned> faults;
-  std::vector<pattern::BlockProposals> h_simple;
   std::vector<pattern::PhaseCandidate> h_phase;
   std::vector<pattern::Recipe> h_recipes;
   std::vector<unsigned> h_needed;
   std::vector<pattern::Selection> h_decisions;
-  std::vector<pattern::Moments> h_used;
+  std::vector<double> h_norm_;
   std::vector<char> h_candidate;
+  const float2* current_source_ = nullptr;
   std::size_t candidate_blocks_ = 0;
   std::vector<pattern::ReloadItem> h_reload;
 
   static std::uint64_t device_bytes(std::size_t count, unsigned amplitudes) {
     const auto stride = unsigned(pattern_wire::phase_packet_bytes(2, amplitudes));
-    return count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) + sizeof(unsigned) +
+    return count*(sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) + sizeof(unsigned) +
         sizeof(pattern::Selection) + sizeof(pattern::ReloadItem) + stride) + sizeof(unsigned);
   }
 
   static std::uint64_t host_bytes(std::size_t count) {
-    return sizeof(TemplateEngine) + count*(sizeof(pattern::BlockProposals) + sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) +
-        sizeof(unsigned) + sizeof(pattern::Selection) + sizeof(pattern::Moments) +
+    return sizeof(TemplateEngine) + count*(sizeof(pattern::PhaseCandidate) + sizeof(pattern::Recipe) +
+        sizeof(unsigned) + sizeof(pattern::Selection) + sizeof(double) +
         sizeof(char) + sizeof(pattern::ReloadItem));
   }
 
@@ -127,133 +113,79 @@ struct TemplateEngine {
 
   // 只选不打包:返回结构字节(无结果时 nullopt)。报价与比价由上层在
   // 本函数与 pack() 之间完成,引擎不再回调上层。
+  // Per-block exact template nomination from the shared scan features:
+  // Zero / Constant (first amplitude) / Sparse (complete nonzero set)
+  // are decided on the host from BlockFeatures alone; Phase fits run
+  // only for blocks with no exact candidate and are admitted only on
+  // the device-side exact reconstruction check. One block without a
+  // candidate never revokes another block's.
   std::optional<std::uint64_t> propose(const float2* source, unsigned blocks,
-                                       [[maybe_unused]] NativeStructureCodec::Offer offer, const BlockId* ids,
-                                       const std::vector<pattern::ScreenEnergy>* rows) {
-    // Screen verdicts trim device work: viable==2 (exact zero) skips the
-    // scan entirely, viable==0 skips the residual second pass (phase
-    // fits are unaffected). The flags buffer is reused for the phase
-    // needed-mask below, on the same queue.
-    for (unsigned i = 0; i < blocks; ++i)
-      h_needed[i] = !rows ? 1u : (*rows)[i].norm == 0. ? 2u : ((*rows)[i].viable ? 1u : 0u);
-    // No slot may pass Constant/Sparse (every row is exact-zero or
-    // screen-rejected): skip the proposal kernel and its readback
-    // entirely. The screen proof already bounds what the host loop below
-    // could select from a real scan, and Phase fits (own exact quality
-    // check, device kernel over the source) never read h_simple beyond
-    // valid/nonzero/input_energy, synthesized here from the screen rows.
-    // Non-finite inputs are viable by the screen's guards, so they keep
-    // the real scan (which marks them invalid).
-    const bool any_scan = !rows || rows->size() != blocks ||
-        std::any_of(h_needed.begin(), h_needed.begin() + blocks,
-                    [](unsigned need) { return need == 1u; });
-    if (any_scan) {
-      put(needed.data, h_needed.data(), blocks);
-      pattern::launch_sparse_constant(source, blocks, simple.data, queue, amplitudes_, needed.data);
-      pinned::check(hipGetLastError());
-      get(h_simple.data(),simple.data,blocks);
-      wait();
-    } else {
-      for (unsigned i = 0; i < blocks; ++i) {
-        h_simple[i] = {};
-        h_simple[i].valid = 1;
-        h_simple[i].nonzero = (*rows)[i].norm > 0. ? 1u : 0u;
-        h_simple[i].sparse.input_energy = (*rows)[i].norm;
-      }
-    }
-    // Exact structural admission (Scheme B): a template candidate is
-    // admissible only when its reconstruction is bit-for-bit the input
-    // numerically (per-component FP32 equality, -0 == +0), witnessed by
-    // a zero FP64 residual sum. The offer direction no longer admits
-    // approximate templates; quality certification happens at window
-    // level for the lossy transports only.
-    const auto local_ok = [](pattern::Moments m) {
-      return m.n > 0. && std::isfinite(m.n) && std::isfinite(m.q) && std::isfinite(m.mr) &&
-          std::isfinite(m.mi) && std::isfinite(m.e) && m.e == 0.;
-    };
+                                       const BlockId* ids,
+                                       const std::vector<pattern::BlockFeatures>* rows) {
+    current_source_ = source;
+    h_candidate.assign(blocks, 0);
+    h_norm_.assign(blocks, 0.);
     bool fit_more = false;
     candidate_blocks_ = 0;
+    const bool have_rows = rows && rows->size() == blocks;
     for (unsigned i = 0; i < blocks; ++i) {
-      const auto& proposals = h_simple[i];
       auto& selection = h_decisions[i];
       selection = {};
-      auto& selected = h_used[i];
-      selected = pattern::sparse_prefix(proposals.sparse,0);
       h_needed[i] = 0;
-      h_candidate[i] = 0;
-      if (!proposals.valid) continue;
-      if (proposals.nonzero == 0) {
+      if (!have_rows) continue;
+      const auto& f = (*rows)[i];
+      if (!f.finite) continue;
+      h_norm_[i] = f.norm;
+      if (f.nonzero_amplitudes == 0) {
         // Exact-zero block: the Zero packet (size 0) is its candidate.
         h_candidate[i] = 1;
-        selected = {};
         continue;
       }
-      if (selected.n == 0.) continue;
-      // The rejection screen bounds constant/sparse proposals per block;
-      // phase fits below use their own exact quality check and run
-      // regardless of the screen verdict.
-      const bool viable = !rows || (*rows)[i].viable;
-      if (viable && proposals.constant_exact && local_ok(proposals.constant.moments)) {
+      if (f.is_constant) {
         selection.kind = pattern_wire::Kind::Constant;
-        selection.size = pattern_wire::kConstantPacketBytes;
-        selection.constant = {proposals.constant.centroid.x,proposals.constant.centroid.y};
-        selected = proposals.constant.moments;
+        selection.size = unsigned(pattern_wire::kConstantPacketBytes);
+        selection.constant = {f.first_real, f.first_imag};
         h_candidate[i] = 1;
         continue;
       }
-      // Exact sparse: the collected anchors must be the complete
-      // nonzero set (count not truncated by the energy ranking), which
-      // the zero-residual check then witnesses.
-      for (unsigned k = viable && proposals.nonzero <= pattern::kMaxSparse ? 1u
-                                                                           : proposals.sparse.count + 1u;
-           k <= proposals.sparse.count; ++k) {
-        const auto sparse = pattern::sparse_prefix(proposals.sparse,k);
-        if (!local_ok(sparse)) continue;
+      if (f.nonzero_amplitudes <= pattern_wire::kMaxSparseEntries) {
+        // Entries are collected at pack time for winning slots only;
+        // the scan's complete nonzero count is the exactness proof.
         selection.kind = pattern_wire::Kind::Sparse;
-        selection.size = unsigned(pattern_wire::sparse_packet_bytes(k));
-        selection.count = k;
-        for (unsigned j = 0; j < k; ++j) {
-          const auto anchor = proposals.sparse.anchors[j];
-          selection.sparse[j] = {anchor.index,{anchor.value.x,anchor.value.y}};
-        }
-        std::sort(selection.sparse,selection.sparse+k,
-                  [](auto a, auto b) { return a.index < b.index; });
-        selected = sparse;
+        selection.size = unsigned(pattern_wire::sparse_packet_bytes(f.nonzero_amplitudes));
+        selection.count = f.nonzero_amplitudes;
         h_candidate[i] = 1;
-        break;
+        continue;
       }
-      if (selection.size) continue;
-      h_recipes[i] = ids && stage < logical.size() ? specialize(logical[stage],ids[i],block_qubits_) : pattern::Recipe{};
+      h_recipes[i] = ids && stage < logical.size() ? specialize(logical[stage], ids[i], block_qubits_)
+                                                   : pattern::Recipe{};
       if (h_recipes[i].count) {
         h_needed[i] = 1;
         fit_more = true;
       }
     }
     if (fit_more) {
-      put(needed.data,h_needed.data(),blocks);
-      put(recipes.data,h_recipes.data(),blocks);
-      hipLaunchKernelGGL(pattern::device::fit,dim3(blocks),dim3(pattern::device::kThreads),0,queue,
-                         source,recipes.data,needed.data,phase.data,amplitudes_);
+      put(needed.data, h_needed.data(), blocks);
+      put(recipes.data, h_recipes.data(), blocks);
+      hipLaunchKernelGGL(pattern::device::fit, dim3(blocks), dim3(pattern::device::kThreads), 0, queue,
+                         source, recipes.data, needed.data, phase.data, amplitudes_);
       pinned::check(hipGetLastError());
-      get(h_phase.data(),phase.data,blocks);
+      get(h_phase.data(), phase.data, blocks);
       wait();
       for (unsigned i = 0; i < blocks; ++i) {
         if (!h_needed[i]) continue;
         const auto& candidate = h_phase[i];
-        if (!candidate.exact || !local_ok(candidate.quality)) continue;
+        if (!candidate.exact) continue;
         auto& selection = h_decisions[i];
         selection.kind = pattern_wire::Kind::Phase;
         selection.size = unsigned(pattern_wire::phase_packet_bytes(candidate.shape.count, amplitudes_));
         selection.phase = candidate.shape;
-        h_used[i] = candidate.quality;
         h_candidate[i] = 1;
       }
     }
     // Per-block candidates only: blocks without a candidate fall back to
     // Real/Generic in the caller, and the unified ledger re-certifies the
-    // combined window moments there. (Previously one block without a
-    // template revoked the whole window's candidates, and this aggregate
-    // accepts() check duplicated that revocation.)
+    // combined window moments there.
     std::uint64_t structure = 0;
     for (unsigned i = 0; i < blocks; ++i) {
       if (!h_candidate[i]) continue;
@@ -286,7 +218,10 @@ struct TemplateEngine {
       out.meta.representation = compqsim::compression::Representation::kZero;
       out.meta.params = compression::ZeroParams{};
     }
-    out.quality = quality(pattern_initial(h_used[i]));
+    // Exact candidates reconstruct the input, so the preview is the
+    // identity moment on the scanned input energy.
+    const double nn = i < h_norm_.size() ? h_norm_[i] : 0.;
+    out.quality = quality(Initial{nn, {nn, nn, 0., 0.}, 0, 0u});
     out.stats.prepared_quality = true;
     return out;
   }
@@ -310,6 +245,16 @@ struct TemplateEngine {
     if (any_payload) {
       put(decisions.data,masked.data(),blocks);
       pinned::check(hipMemsetAsync(faults.data,0,sizeof(unsigned),queue));
+      bool any_sparse = false;
+      for (unsigned i = 0; i < blocks && i < mask.size(); ++i)
+        any_sparse = any_sparse || (mask[i] && masked[i].kind == pattern_wire::Kind::Sparse);
+      if (any_sparse) {
+        if (!current_source_)
+          throw std::logic_error("compqsim: sparse pack without a scanned source");
+        hipLaunchKernelGGL(pattern::device::collect_sparse,dim3(blocks),dim3(128),0,queue,
+                           current_source_,decisions.data,amplitudes_,faults.data);
+        pinned::check(hipGetLastError());
+      }
       hipLaunchKernelGGL(pattern::device::pack,dim3((blocks+31u)/32u),dim3(32),0,queue,
                         decisions.data,blocks,packets.data,pattern_stride_,faults.data,amplitudes_);
       pinned::check(hipGetLastError());

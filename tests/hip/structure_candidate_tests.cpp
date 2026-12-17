@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <cstdio>
@@ -971,6 +972,32 @@ TEST_CASE("exact structural admission rejects one-ulp and ninth-nonzero deviatio
     CHECK_FALSE(bad_has);
     CHECK_FALSE(bad->template_fact(0).has_value());
   }
+  // Zero: signed-zero mixtures are numerically zero.
+  {
+    std::vector<C> values(n, C(0.f, 0.f));
+    values[3] = {-0.f, 0.f};
+    values[9] = {0.f, -0.f};
+    auto [structure, has] = make_codec(values, {});
+    REQUIRE(has);
+    const auto fact = structure->template_fact(0);
+    REQUIRE(fact.has_value());
+    CHECK(fact->meta.representation == compqsim::compression::Representation::kZero);
+  }
+  // Constant: a subnormal constant is preserved exactly (scan treats
+  // subnormals as nonzero and the packet stores the first value).
+  {
+    std::vector<C> values(n, C(subnormal_one(), 0.f));
+    auto [structure, has] = make_codec(values, {});
+    REQUIRE(has);
+    CHECK(structure_wins(*structure, {}, unsigned(n)));
+    const auto& encoded = structure->at(0);
+    DeviceTestBuffer<float2> decoded(n);
+    const compqsim::backend::hip::NativeDecodeItem item{
+        &encoded.meta, encoded.device_payload, {decoded.pointer, nullptr, nullptr}};
+    structure->decode(&item, 1);
+    const auto read = decoded.read(stream);
+    for (std::size_t i = 0; i < n; ++i) CHECK(C(read[i].x, read[i].y) == values[i]);
+  }
   // Sparse: eight nonzeros (one a subnormal) admitted exactly; a
   // ninth, arbitrarily tiny nonzero revokes the candidate.
   {
@@ -1017,3 +1044,4 @@ TEST_CASE("exact structural admission rejects one-ulp and ninth-nonzero deviatio
     CHECK_FALSE(bad->template_fact(0).has_value());
   }
 }
+

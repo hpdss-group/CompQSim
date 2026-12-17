@@ -45,7 +45,7 @@ class NativeStructureCodec {
   static std::uint64_t device_bytes(std::size_t capacity, unsigned amplitudes);
   static std::uint64_t host_bytes(std::size_t capacity, unsigned amplitudes);
   void configure(Offer offer, std::size_t stage);
-  // 后端只提供候选事实并执行选中编码(选择/剪枝/阶梯在 HIP-free 的
+  // 后端只提供候选事实并执行选中编码(选择/阶梯在 HIP-free 的
   // compression/quality/window_encoder):generate 只筛选并逐块生成模板
   // 候选(不打包、不探 Real);template_fact 给出候选槽的精确报价与预览
   // 质量矩;选中后 pack_templates 按掩码打包。Real 提名在模板提名之后

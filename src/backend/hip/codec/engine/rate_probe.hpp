@@ -29,9 +29,20 @@ __host__ __device__ inline float rate_scalar_at(RateBlockView view, std::size_t 
   return (s & 1) ? view.imaginary[s >> 1] : view.real[s >> 1];
 }
 
-// Per-block input summaries from the existing template screen. The route
-// sampler and screen share these records on the same device stream.
-struct RealRouteInput { double norm, imag; unsigned live, viable; };
+// Per-block features from the one shared scan (Scheme B): exact
+// structural identification (nonzero count, constant, real) plus the
+// energy/support summaries the Real route sampler consumes. The route
+// sampler and the scan share these records on the same device stream.
+struct BlockFeatures {
+  double norm = 0.;                 // FP64 input energy of the block
+  unsigned active_components = 0;   // scalar components != 0 (re + im)
+  unsigned nonzero_amplitudes = 0;  // complex amplitudes != 0 (numeric)
+  float first_real = 0.f;           // first amplitude (Constant packet)
+  float first_imag = 0.f;
+  unsigned is_constant = 0;         // every amplitude numerically == first
+  unsigned is_real = 0;             // every imaginary component == 0
+  unsigned finite = 0;              // every component finite
+};
 struct RealRouteChunk { unsigned bytes, valid; };
 inline constexpr unsigned real_route_samples = 2;
 inline constexpr unsigned real_route_records = 3 * real_route_samples;

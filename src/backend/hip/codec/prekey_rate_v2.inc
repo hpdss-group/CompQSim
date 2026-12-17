@@ -42,7 +42,7 @@ __device__ unsigned shared_label_rate(const unsigned* labels,native_bit_rate::Ch
 }
 
 __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source,
-    SharedRoutePitch pitch,const pattern::ScreenEnergy* input,native_bit_rate::Chunk* bit_rows,
+    SharedRoutePitch pitch,const pattern::BlockFeatures* input,native_bit_rate::Chunk* bit_rows,
     compqsim::backend::hip::native_codec::detail::RealRouteChunk* output,
     unsigned amplitudes,unsigned chunks) {
   using namespace compqsim::backend::hip::native_codec::detail;
@@ -51,7 +51,7 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
   const auto sample=record/3u,kind=record%3u;
   const bool stock=kind!=0u;
   const float half=stock ? pitch.stock : pitch.real;
-  if (!input[block].live || !(half>0.f)) {
+  if (!input[block].active_components || !(half>0.f)) {
     if (!threadIdx.x) output[ix]={2u,unsigned(half>0.f)};
     return;
   }
@@ -61,7 +61,7 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
   unsigned chunk=(5u*block+3u)%8u+8u*sample;
   if (chunks) chunk%=chunks;
   const std::size_t first=std::size_t(block)*amplitudes+std::size_t(chunk)*count;
-  const bool dense=input[block].live==amplitudes;
+  const bool dense=input[block].active_components==amplitudes;
   DGrid probe{sample ? 1306047253u : 815729377u,
               sample ? 413185561u : 795842697u,true,!stock || !dense,
               stock && dense ? dgrid_odd_zero : 0u};
@@ -91,11 +91,11 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
 // same capped estimates. A block with any imaginary component, no live
 // scalars, or an invalid probe row never prefers Real; other blocks in
 // the same window are judged independently.
-inline bool block_prefers_real(const pattern::ScreenEnergy& row,
+inline bool block_prefers_real(const pattern::BlockFeatures& row,
     const compqsim::backend::hip::native_codec::detail::RealRouteChunk* quotes,
     real::Geometry g) {
   constexpr auto samples=compqsim::backend::hip::native_codec::detail::real_route_samples;
-  if (!row.live || row.imag != 0.) return false;
+  if (!row.active_components || !row.is_real) return false;
   const double scale=double(g.chunks)/double(samples);
   const unsigned stock_header=16u+2u*(2u*g.amplitudes/4096u);
   const std::uint64_t stock_cap=2ull*g.block_bytes;
@@ -127,54 +127,47 @@ struct RealPrekeyRoute {
         quotes(count*records), host_quotes(count*records), energy_rows(count) {}
 
   static std::uint64_t device_bytes(std::size_t count) {
-    return count * (records*sizeof(Chunk) + sizeof(pattern::ScreenEnergy));
+    return count * (records*sizeof(Chunk) + sizeof(pattern::BlockFeatures));
   }
 
   // Independent device rows for the screen (previously aliased onto the
   // template proposal buffer, which later kernels overwrite): Real
   // nomination now runs after template nomination and must not read
   // rows another kernel has since replaced.
-  void upload_energy(const std::vector<pattern::ScreenEnergy>& rows, unsigned blocks) {
+  void upload_features(const std::vector<pattern::BlockFeatures>& rows, unsigned blocks) {
     pinned::check(hipMemcpyAsync(energy_rows.data, rows.data(),
-                                 blocks * sizeof(pattern::ScreenEnergy),
+                                 blocks * sizeof(pattern::BlockFeatures),
                                  hipMemcpyHostToDevice, queue));
   }
 
   static std::uint64_t host_bytes(std::size_t count) {
-    return count * (sizeof(pattern::ScreenEnergy)+records*sizeof(Chunk));
+    return count * (sizeof(pattern::BlockFeatures)+records*sizeof(Chunk));
   }
 
   bool can_quote() const { return !host_energy.empty(); }
 
   struct Screen {
     Initial input{};
-    bool maybe_viable = false;
-    // Per-block rows (empty on the flag-only path): norm/imag/live/viable
-    // per block, retained for per-block Real nomination.
-    std::vector<pattern::ScreenEnergy> rows;
+    // Per-block shared-scan features, retained for template nomination
+    // and per-block Real nomination.
+    std::vector<pattern::BlockFeatures> rows;
   };
 
-  Screen screen(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
-                unsigned* flag, pattern::ScreenEnergy* energy) {
-    if (!energy) pinned::check(hipMemsetAsync(flag,0,sizeof(unsigned),queue));
-    pattern::launch_rejection_screen(source,blocks,offer.direction,offer.norm_lo,offer.norm_hi,flag,queue,energy,amplitudes_);
-    pinned::check(hipGetLastError());
-    unsigned viable = 0;
-    if (energy) copy(host_energy.data(),energy,blocks);
-    else copy(&viable,flag,1);
-    pinned::check(hipStreamSynchronize(queue));
+  Screen screen(const float2* source, unsigned blocks,
+                pattern::BlockFeatures* energy) {
     Screen result;
-    if (energy) {
-      result.rows.assign(host_energy.begin(), host_energy.begin()+blocks);
-      for (unsigned i=0; i<blocks; ++i) {
-        const auto& row=host_energy[i];
-        result.input.n+=row.norm;
-        result.input.imaginary_bits|=unsigned(row.imag!=0.);
-        result.input.active+=row.live;
-        viable|=row.viable;
-      }
+    if (!energy) return result;
+    pattern::launch_feature_scan(source,blocks,energy,queue,amplitudes_);
+    pinned::check(hipGetLastError());
+    copy(host_energy.data(),energy,blocks);
+    pinned::check(hipStreamSynchronize(queue));
+    result.rows.assign(host_energy.begin(), host_energy.begin()+blocks);
+    for (unsigned i=0; i<blocks; ++i) {
+      const auto& row=host_energy[i];
+      result.input.n+=row.norm;
+      result.input.imaginary_bits|=row.is_real ? 0u : 1u;
+      result.input.active+=row.active_components;
     }
-    result.maybe_viable=viable!=0;
     return result;
   }
 
@@ -183,13 +176,13 @@ struct RealPrekeyRoute {
   // on its own so one complex block cannot veto the others.
   std::vector<char> quote_per_block(const float2* source, unsigned blocks,
                                     NativeStructureCodec::Offer offer,
-                                    Initial input, const pattern::ScreenEnergy* energy,
+                                    Initial input, const pattern::BlockFeatures* energy,
                                     native_bit_rate::Chunk* scratch) {
     // No purely-real live block: skip the probe launch entirely instead
     // of sampling blocks that can never take the Real route.
     bool any_pure_real=false;
     for (unsigned i=0;i<blocks && i<host_energy.size();++i)
-      any_pure_real |= host_energy[i].live && host_energy[i].imag==0.;
+      any_pure_real |= host_energy[i].active_components && host_energy[i].is_real;
     if (!any_pure_real) return std::vector<char>(blocks,0);
     const RealRouteOffer route_offer{offer.direction,offer.norm_lo,stage_energy,stage_amplitudes};
     const auto pitch=shared_route_pitch(route_offer,blocks,input.n,unsigned(input.active),stock_affine_direction,
@@ -211,7 +204,7 @@ struct RealPrekeyRoute {
   double stage_energy=0.;
   std::uint64_t stage_amplitudes=0;
   long double stock_affine_direction=0.L;
-  pinned::Device<pattern::ScreenEnergy> energy_rows;
+  pinned::Device<pattern::BlockFeatures> energy_rows;
 
  private:
   template<class T> void copy(T* host, const T* device, std::size_t count) const {
@@ -220,7 +213,7 @@ struct RealPrekeyRoute {
 
   hipStream_t queue;
   unsigned amplitudes_;
-  std::vector<pattern::ScreenEnergy> host_energy;
+  std::vector<pattern::BlockFeatures> host_energy;
   pinned::Device<Chunk> quotes;
   std::vector<Chunk> host_quotes;
 };

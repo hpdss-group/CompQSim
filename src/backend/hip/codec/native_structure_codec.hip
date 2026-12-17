@@ -79,10 +79,6 @@ compression::BlockQuality quality(Initial input) {
 // The common coefficient one gives an additive bound for projected windows.
 // General codec windows still participate in the outer measured stage gate.
 double distortion(Initial m) { return m.m.q>0. ? m.m.e/m.m.q : INFINITY; }
-bool accepts(Initial m,NativeStructureCodec::Offer offer) {
-  return distortion(m)<=offer.direction && m.m.q>=offer.norm_lo*m.n && m.m.q<=offer.norm_hi*m.n;
-}
-
 namespace real_codec {
 double real_residual_allowance(NativeStructureCodec::Offer offer,double n) {
   return double(compression::unified_window::allowance(offer.residual_cap,n,offer.credit));
@@ -157,7 +153,7 @@ struct NativeStructureCodec::Impl {
   Initial screen_input_{};  // whole-window screen aggregate (Real probe pitch)
   // Per-block screen rows and Real nominations from the shared probe:
   // hints never gate these (they only nominate Phase template fits).
-  std::vector<pattern::ScreenEnergy> screen_rows_;
+  std::vector<pattern::BlockFeatures> features_;
   std::vector<char> real_selected_;
 };
 
@@ -182,7 +178,7 @@ std::uint64_t NativeStructureCodec::host_bytes(std::size_t count, unsigned ampli
   return real_codec::Workspace::host_bytes(count, amplitudes) +
       RealPrekeyRoute::host_bytes(count) +
       TemplateEngine::host_bytes(count) +
-      sizeof(Impl)+count*(sizeof(PlanarEncodeResult)+sizeof(pattern::ScreenEnergy)+sizeof(char));
+      sizeof(Impl)+count*(sizeof(PlanarEncodeResult)+sizeof(pattern::BlockFeatures)+sizeof(char));
 }
 void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
   auto& p=*impl_;
@@ -220,9 +216,9 @@ std::vector<char> NativeStructureCodec::nominate_real(
   std::vector<char> mask(p.encode_blocks_, 0);
   bool any=false;
   for (unsigned i=0;i<p.encode_blocks_;++i) {
-    const bool ok = i<p.screen_rows_.size() && !p.templates->candidate(i) &&
-        p.screen_rows_[i].live && p.screen_rows_[i].imag==0. &&
-        p.screen_rows_[i].norm>0. && std::isfinite(p.screen_rows_[i].norm) &&
+    const bool ok = i<p.features_.size() && !p.templates->candidate(i) &&
+        p.features_[i].finite && p.features_[i].active_components && p.features_[i].is_real &&
+        p.features_[i].norm>0. && std::isfinite(p.features_[i].norm) &&
         (!eligible || (i<eligible->size() && (*eligible)[i]));
     mask[i]=char(ok);
     any = any || ok;
@@ -231,10 +227,10 @@ std::vector<char> NativeStructureCodec::nominate_real(
   // Probe only eligible blocks: zero their device rows (the screen rows
   // live in the route's own buffer now, untouched by template kernels),
   // then mask the returned nominations defensively.
-  auto rows=p.screen_rows_;
+  auto rows=p.features_;
   for (unsigned i=0;i<p.encode_blocks_ && i<rows.size();++i)
     if (!mask[i]) rows[i]={};
-  p.prekey_route.upload_energy(rows, p.encode_blocks_);
+  p.prekey_route.upload_features(rows, p.encode_blocks_);
   auto* const real_encoder=p.real_workspace.encoder.get();
   const auto quoted=p.prekey_route.quote_per_block(
       p.encode_source_, p.encode_blocks_, p.offer, p.screen_input_,
@@ -270,8 +266,8 @@ std::vector<char> NativeStructureCodec::pack_real_candidates(
     while (end<blocks && nominated(end)) ++end;
     Initial subset{};
     for (unsigned k=i;k<end;++k) {
-      subset.n+=p.screen_rows_[k].norm;
-      subset.active+=p.screen_rows_[k].live;
+      subset.n+=p.features_[k].norm;
+      subset.active+=p.features_[k].active_components;
     }
     if (real_codec::encode(p.real_workspace,
                            p.encode_source_+std::size_t(i)*p.amplitudes_, end-i,
@@ -287,7 +283,7 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
   auto& p=*impl_;
   p.encode_source_=nullptr;
   p.screened={};
-  p.screen_rows_.clear();
+  p.features_.clear();
   p.real_selected_.clear();
   if (!(p.offer.direction>0.)) return;
   if (views.empty() || views.size()>p.count)
@@ -337,20 +333,20 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
   // deferred to nominate_real(), after template nomination, and reads
   // the route's own energy buffer (never a template-owned scratch the
   // proposal kernels overwrite).
-  pattern::ScreenEnergy* totals=p.prekey_route.can_quote()
+  pattern::BlockFeatures* totals=p.prekey_route.can_quote()
       ? p.prekey_route.energy_rows.data : nullptr;
-  p.screened=p.prekey_route.screen(source,blocks,p.offer,p.templates->faults.data,totals);
+  p.screened=p.prekey_route.screen(source,blocks,totals);
   p.screen_input_=p.screened.input;
-  p.screen_rows_=std::move(p.screened.rows);
+  p.features_=std::move(p.screened.rows);
   p.real_selected_.assign(blocks,0);
 }
 
 std::optional<std::uint64_t> NativeStructureCodec::propose_templates(const BlockId* ids) {
   auto& p=*impl_;
   if (!p.encode_source_) return std::nullopt;
-  const std::vector<pattern::ScreenEnergy>* rows =
-      p.screen_rows_.size()==p.encode_blocks_ ? &p.screen_rows_ : nullptr;
-  return p.templates->propose(p.encode_source_, p.encode_blocks_, p.offer, ids, rows);
+  const std::vector<pattern::BlockFeatures>* rows =
+      p.features_.size()==p.encode_blocks_ ? &p.features_ : nullptr;
+  return p.templates->propose(p.encode_source_, p.encode_blocks_, ids, rows);
 }
 
 const PlanarEncodeResult& NativeStructureCodec::at(std::size_t index) const {

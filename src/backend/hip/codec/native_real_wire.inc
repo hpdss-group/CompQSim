@@ -1,51 +1,62 @@
-// The Real workspace holds one FP32 value for every original complex amplitude.
+// Quantize and accumulate quality in one pass. The wire convention
+// (with or without an explicit zero label) never changes the reconstruction.
 namespace real_codec {
 namespace wire = compression::real_wire;
-
-constexpr unsigned threads = 256;
+namespace codec = native_codec::detail;
 static_assert(kIn == wire::amplitudes && wire::raw_bytes == real::kBlockBytes);
 
-// Generate the same QABS labels while reading the AoS input only once.
-// Produce the existing Real workspace and quote from the same shared labels.
-struct alignas(unsigned long long) RealLabelScratch {
-  unsigned words[2 * real::kChunkScalars];
+struct ChunkQuote {
+  unsigned short bytes, stock, dense;
+  bool live, dense_rice;
 };
-static_assert(native_bit_rate::kQuoteScratchWords <= real::kChunkScalars);
+static_assert(sizeof(ChunkQuote) == 8 && CS < (1u << 16));
 
-__device__ inline unsigned dense_real_dither_word(unsigned word) {
-  return word<0x800000u ? word-1u : word;
+constexpr unsigned waves_per_chunk=TPB/32;
+static_assert(TPB % 32 == 0);
+
+__device__ inline double4 sum_real(double4 s) {
+#pragma unroll
+  for (int d=16;d;d>>=1) {
+    s.x+=__shfl_down(s.x,d,32);
+    s.y+=__shfl_down(s.y,d,32);
+    s.z+=__shfl_down(s.z,d,32);
+    s.w+=__shfl_down(s.w,d,32);
+  }
+  return s;
 }
 
-constexpr unsigned dense_real_dither_mask=0x80000000u;
-
 static __global__ __launch_bounds__(TPB) void gather_real_dither(
-    const float2* source,float* real,unsigned* labels,float bound,
-    native_bit_rate::Chunk* quote,compqsim::backend::hip::native_codec::detail::DGrid grid,bool try_rice,real::RealRicePlanCache* cache) {
-  __shared__ RealLabelScratch workspace;
-  auto* original=workspace.words;
-  auto* symbols=original+real::kChunkScalars;
+    const float2* source,unsigned* labels,float bound,
+    ChunkQuote* quote, codec::DGrid grid, real::RealRicePlanCache* cache, double4* partials) {
+  __shared__ unsigned scratch[native_bit_rate::kQuoteScratchWords];
+  __shared__ unsigned symbols[real::kChunkScalars];
   const auto first=std::size_t(blockIdx.x)*real::kChunkScalars;
   unsigned live=0, has_zero=0;
+  double4 m{};
   for (unsigned i=threadIdx.x;i<real::kChunkScalars;i+=TPB) {
     const float x=source[first+i].x;
-    real[first+i]=x;
-    const auto word=compqsim::backend::hip::native_codec::detail::dgrid_word(x,2.f*bound,grid,unsigned(first+i));
+    float y;
+    const unsigned j=unsigned(first+i);
+    const auto word=codec::dgrid_quantize(x,2.f*bound,grid,j,codec::dgrid_offset(grid,j),&y);
+    const double a=x,b=y,e=a-b;
+    m.x+=a*a; m.y+=b*b; m.z+=a*b; m.w+=e*e;
     symbols[i]=word;
     labels[first+i]=word;
     live|=word;
     has_zero|=unsigned(x==0.f || word==0u);
   }
+  // Mixed and dense label conventions reconstruct the same y. Raw chunks
+  // disqualify the entire candidate, so their preview is never committed.
+  m=sum_real(m);
+  if (!(threadIdx.x&31)) partials[blockIdx.x*waves_per_chunk+threadIdx.x/32]=m;
   if (!__syncthreads_or(live!=0u)) {
-    if (!threadIdx.x) quote[blockIdx.x]={2u,0u};
+    if (!threadIdx.x) quote[blockIdx.x] = {2, 2, 0, false, false};
     return;
   }
-  native_bit_rate::quote_label_bytes(symbols,quote,original);
-  if (!try_rice) return;
+  const auto stock=native_bit_rate::quote_label_bytes(symbols,scratch);
   const bool dense=!__syncthreads_or(has_zero!=0u);
-  auto& row=quote[blockIdx.x];
-  const unsigned stock=row.bytes;
   if (stock==CS) {
-    if (!threadIdx.x && dense) row.live=1u|(CS<<16u);
+    if (!threadIdx.x) quote[blockIdx.x] = {CS, CS, 0, true, false};
     return;
   }
 
@@ -53,171 +64,94 @@ static __global__ __launch_bounds__(TPB) void gather_real_dither(
   __shared__ unsigned extent;
   const unsigned mixed_rice=stock>real::batch_rice_min ? real::rice_chunk_quote(symbols,plans,&extent) : stock;
   const unsigned mixed=min(stock,mixed_rice);
-  if (cache && mixed_rice<stock) real::save_real_rice_plan(cache[blockIdx.x].mixed,plans,mixed_rice);
+  if (mixed_rice<stock) real::save_real_rice_plan(cache[blockIdx.x].mixed,plans,mixed_rice);
   unsigned unmixed=0;
   bool unmixed_rice=false;
   if (dense) {
     for (unsigned i=threadIdx.x;i<real::kChunkScalars;i+=TPB)
-      symbols[i]=dense_real_dither_word(labels[first+i]);
+      symbols[i]=pinned::stored_label(symbols[i],true);
     __syncthreads();
-    native_bit_rate::quote_label_bytes(symbols,quote,original);
-    __syncthreads();
-    const auto unmixed_stock=row.bytes;
+    const auto unmixed_stock=native_bit_rate::quote_label_bytes(symbols,scratch);
     const auto alternate_rice=unmixed_stock>real::batch_rice_min
         ? real::rice_chunk_quote(symbols,plans,&extent) : unmixed_stock;
     unmixed_rice=alternate_rice<unmixed_stock;
     unmixed=min(unmixed_stock,alternate_rice);
     if (unmixed>=CS) { unmixed=0; unmixed_rice=false; }
-    if (cache && unmixed_rice) real::save_real_rice_plan(cache[blockIdx.x].unmixed,plans,alternate_rice);
+    if (unmixed_rice) real::save_real_rice_plan(cache[blockIdx.x].unmixed,plans,alternate_rice);
   }
   if (!threadIdx.x) {
-    // A Raw chunk stays Raw, while a coded chunk must remain coded.
-    const auto mixed_previous=mixed<stock ? stock : 0u;
-    row={mixed,1u|(mixed_previous<<1u)|(unmixed<<16u)|
-        (unmixed_rice ? dense_real_dither_mask : 0u)};
+    quote[blockIdx.x] = {static_cast<unsigned short>(mixed), static_cast<unsigned short>(stock),
+                         static_cast<unsigned short>(unmixed), true, unmixed_rice};
   }
 }
 
+using RealPreviewRecord = real::PackRecord;
 
-// Translate the label quote to the same per-chunk and whole-block choices
-// made by native_real_codec::make_headers. Only the winning candidate is packed.
-static __device__ __forceinline__ void make_preview_layout(unsigned block,
-    const native_bit_rate::Chunk* quote, real::Chunk* chunks, real::Block* sizes, unsigned* raw_chunks) {
-  const auto base = block * real::kChunksPerBlock;
-  unsigned end = real::kNativeHeaderBytes, nonzero = 0, raw_mask = 0;
-  for (unsigned i = 0; i < real::kChunksPerBlock; ++i) {
-    const auto row = quote[base + i];
-    chunks[base + i] = {row.bytes, row.live, end};
-    end += row.bytes;
-    nonzero |= row.live;
-    raw_mask |= unsigned(row.bytes == CS) << i;
-  }
-  raw_chunks[block] = raw_mask;
-  if (!nonzero) sizes[block] = {0u, real::zero_block};
-  else if (end + pinned::kParameterBytes >= real::kBlockBytes)
-    sizes[block] = {real::kBlockBytes, real::raw_block};
-  else sizes[block] = {end, real::native_block};
-}
-
-struct RealPreviewRecord {
-  Initial moments;
-  real::Block size;
-  unsigned raw_mask=0;
-};
-
-
-static __global__ void layout_real_dither(native_bit_rate::Chunk* quote, real::Chunk* chunks,
-                                           real::Block* sizes, unsigned* bits,
-                                           RealPreviewRecord* output, unsigned* rice_masks) {
+// One wave reduces the quality moments and fixes both the packet directory
+// and the final output address for every chunk before encoding starts.
+static __global__ void layout_real_dither(const ChunkQuote* quote, real::Chunk* chunks,
+    RealPreviewRecord* output, unsigned* rice_masks, const double4* partials, byte* packets,
+    float bound, codec::DGrid grid) {
   const unsigned block = blockIdx.x;
-  auto* rows=quote+block*real::kChunksPerBlock;
-  unsigned stock_extent=real::kNativeHeaderBytes;
-  unsigned mixed_extent=stock_extent,unmixed_extent=stock_extent;
-  bool dense=true;
-  for (unsigned i=0;i<real::kChunksPerBlock;++i) {
-    const auto row=rows[i];
-    const unsigned stock=(row.live>>1u)&0x7fffu;
-    const unsigned unmixed=(row.live>>16u)&0x7fffu;
-    stock_extent+=stock ? stock : row.bytes;
-    mixed_extent+=row.bytes;
-    unmixed_extent+=unmixed;
-    dense&=unmixed!=0u;
+  constexpr unsigned parts=real::kChunksPerBlock*waves_per_chunk;
+  double4 m{};
+  for (unsigned i=threadIdx.x;i<parts;i+=32) {
+    const auto v=partials[block*parts+i];
+    m.x+=v.x; m.y+=v.y; m.z+=v.z; m.w+=v.w;
   }
-  const bool native=stock_extent+pinned::kParameterBytes<real::kBlockBytes;
-  const bool unmixed=native && dense && unmixed_extent<mixed_extent;
-  unsigned mask=0;
-  for (unsigned i=0;i<real::kChunksPerBlock;++i) {
-    const auto row=rows[i];
-    const unsigned stock=(row.live>>1u)&0x7fffu;
-    if (unmixed) {
-      rows[i]={(row.live>>16u)&0x7fffu,1u};
-      mask|=unsigned((row.live&dense_real_dither_mask)!=0u)<<i;
-    } else if (native) {
-      mask|=unsigned(stock!=0u)<<i;
-    } else if (stock) {
-      rows[i]={stock,1u};
-    }
+  m=sum_real(m);
+  if (threadIdx.x) return;
+  const auto first = block * real::kChunksPerBlock;
+  const auto* rows = quote + first;
+  unsigned stock_extent = real::kNativeHeaderBytes;
+  unsigned mixed_extent = stock_extent, dense_extent = stock_extent;
+  unsigned mixed_rice = 0, dense_rice = 0;
+  bool dense = true, live = false, raw = false;
+  for (unsigned i=0; i<real::kChunksPerBlock; ++i) {
+    const auto row = rows[i];
+    stock_extent += row.stock;
+    mixed_extent += row.bytes;
+    dense_extent += row.dense;
+    mixed_rice |= unsigned(row.bytes < row.stock) << i;
+    dense_rice |= unsigned(row.dense_rice) << i;
+    dense &= row.dense != 0u;
+    raw |= row.bytes == CS;
+    live |= row.live;
   }
-  if (unmixed) mask|=dense_real_dither_mask;
-  rice_masks[block]=mask;
-  make_preview_layout(block,quote,chunks,sizes,bits);
-  output[block] = {{}, sizes[block], bits[block]};
-}
 
-constexpr unsigned preview_split_parts=4;
-constexpr unsigned preview_split_lanes=threads/preview_split_parts;
-static_assert(threads==256 && preview_split_lanes==64);
-
-static __global__ __launch_bounds__(preview_split_lanes) void split_real_measure(
-    const float* real, unsigned* labels, const real::Chunk* chunks, const real::Block* sizes,
-    float bound, Initial* output, compqsim::backend::hip::native_codec::detail::DGrid grid,
-    const unsigned* rice_masks) {
-  const unsigned lane=threadIdx.x, part=blockIdx.x, block=blockIdx.y;
-  const unsigned first_lane=preview_split_parts*lane+part;
-  const bool unmixed = (rice_masks[block] & dense_real_dither_mask);
-  const auto first=std::size_t(block)*kIn;
-  const auto* layout=chunks+std::size_t(block)*real::kChunksPerBlock;
-  const auto kind=sizes[block].kind;
-  Initial local{};
-  for (unsigned chunk=0;chunk<real::kChunksPerBlock;++chunk) {
-    const bool coded=kind==real::native_block && layout[chunk].length!=CS;
-    const auto chunk_first=first+chunk*real::kChunkScalars;
-    for (unsigned i=first_lane;i<real::kChunkScalars;i+=threads) {
-      const auto at=chunk_first+i;
-      const auto x=real[at];
-      const unsigned label=coded ? labels[at] : 0u;
-      if (unmixed && coded) labels[at] = dense_real_dither_word(label);
-      const auto q = !coded   ? (kind == real::zero_block ? 0.f : x)
-                            : compqsim::backend::hip::native_codec::detail::dgrid_value(
-                                  label, 2.f * bound, grid, unsigned(at));
-      observe(local,make_float2(x,0.f),make_float2(q,0.f));
-    }
+  // Preserve the original eligibility rule. A Raw chunk or a whole
+  // block that does not fit falls through to the general codec.
+  if (!live || raw || stock_extent + pinned::kParameterBytes >= real::kBlockBytes) {
+    output[block] = {m.x,m.y,m.z,m.w,{0u,live ? real::raw_block : real::zero_block},0u};
+    return;
   }
-  // The old 256-lane reduction combines strides 128,64,...,1. Interleaving
-  // original lanes by part keeps all strides >=4 local and unchanged.
-  __shared__ Initial partial[preview_split_lanes];
-  partial[lane]=local;
-  __syncthreads();
-  for (unsigned stride=preview_split_lanes/2;stride;stride/=2u) {
-    if (lane<stride) partial[lane]=add(partial[lane],partial[lane+stride]);
-    __syncthreads();
+  dense &= dense_extent < mixed_extent;
+  const auto rice = dense ? dense_rice : mixed_rice;
+  rice_masks[block] = rice | (dense ? real::dense_mask : 0u);
+  auto* packet = packets + std::size_t(block) * real::kStride;
+  auto* header = reinterpret_cast<unsigned*>(packet);
+  header[0] = real::kBlockBytes | codec::dgrid_on | (dense ? 0u : codec::dgrid_mixed);
+  header[1] = grid.a;
+  header[2] = __float_as_uint(bound);
+  header[3] = codec::dgrid_mod(static_cast<unsigned long long>(grid.a)*block*kIn+grid.b);
+  if (rice) header[3] |= 0x80000000u;
+  auto* directory = reinterpret_cast<unsigned short*>(header+4);
+  unsigned end = real::kNativeHeaderBytes;
+  for (unsigned i=0; i<real::kChunksPerBlock; ++i) {
+    const auto row = rows[i];
+    const unsigned length = dense ? row.dense : row.bytes;
+    directory[i] = length | ((rice >> i & 1u) ? real::batch_rice_bit : 0u);
+    chunks[first+i] = {length, end};
+    end += length;
   }
-  if (!lane) output[block*preview_split_parts+part]=partial[0];
-}
-
-static __global__ void finish_split_real_measure(const Initial* partial, RealPreviewRecord* output,
-                                                  unsigned blocks) {
-  const unsigned block=blockIdx.x*blockDim.x+threadIdx.x;
-  if (block>=blocks) return;
-  const auto* row=partial+block*preview_split_parts;
-  const auto even=add(row[0],row[2]);
-  const auto odd=add(row[1],row[3]);
-  output[block].moments = add(even, odd);
-}
-
-static __global__ void mark_real_dither(const real::Block* sizes,byte* packets,const unsigned* rice_masks,
-                                        compqsim::backend::hip::native_codec::detail::DGrid grid) {
-  const auto block=blockIdx.x;
-  if (sizes[block].kind!=real::native_block) return;
-  auto* header=reinterpret_cast<unsigned*>(packets+std::size_t(block)*real::kStride);
-  header[0]=real::kBlockBytes | compqsim::backend::hip::native_codec::detail::dgrid_on | compqsim::backend::hip::native_codec::detail::dgrid_mixed;
-  header[1]=grid.a;
-  header[3]=compqsim::backend::hip::native_codec::detail::dgrid_mod(static_cast<unsigned long long>(grid.a)*block*kIn+grid.b);
-  const auto mask=rice_masks ? rice_masks[block] : 0u;
-  if (mask&dense_real_dither_mask) header[0]&=~compqsim::backend::hip::native_codec::detail::dgrid_mixed;
-  if (!(mask&0xffffu)) return;
-  header[3]|=0x80000000u;
-  auto* directory=reinterpret_cast<unsigned short*>(header+4u);
-  for (unsigned i=0;i<real::kChunksPerBlock;++i)
-    if ((mask>>i)&1u) directory[i]|=real::batch_rice_bit;
+  output[block] = {m.x,m.y,m.z,m.w,{end,real::native_block},0u};
 }
 
 struct RealPreviewReadback {
   pinned::Device<RealPreviewRecord> device;
-  pinned::Device<Initial> split;
   void* host=nullptr;
 
-  explicit RealPreviewReadback(std::size_t count) : device(count), split(count*preview_split_parts) {
+  explicit RealPreviewReadback(std::size_t count) : device(count) {
     pinned::check(hipHostMalloc(&host,count*sizeof(RealPreviewRecord),hipHostMallocDefault));
   }
   ~RealPreviewReadback() { if (host) (void)hipHostFree(host); }
@@ -228,35 +162,31 @@ struct RealPreviewReadback {
 struct EncodeWorkspace {
   EncodeWorkspace(std::size_t count, bool dither_key_replay)
       : labels(count*real::kBlockScalars), chunks(count*real::kChunksPerBlock),
-        sizes(count), scratch(count*real::kBlockBytes), nested(count*real::kStride), bits(count),
+        partials(count*real::kChunksPerBlock*waves_per_chunk), nested(count*real::kStride),
         quotes(count*real::kChunksPerBlock), rice_masks(count),
-        rice_plans(rice_plan_count(count)), preview(count), host_totals(count), host_sizes(count),
+        rice_plans(rice_plan_count(count)), preview(count),
         replay_enabled(dither_key_replay) {}
 
   static std::uint64_t device_bytes(std::size_t count) {
     return count*(real::kBlockScalars*sizeof(unsigned) +
-        real::kChunksPerBlock*sizeof(real::Chunk) + sizeof(real::Block) +
-        real::kBlockBytes + real::kStride + sizeof(unsigned) +
-        real::kChunksPerBlock*sizeof(native_bit_rate::Chunk) +
-        sizeof(RealPreviewRecord) + preview_split_parts*sizeof(Initial)) +
+        real::kChunksPerBlock*(sizeof(real::Chunk) + waves_per_chunk*sizeof(double4) +
+            sizeof(ChunkQuote)) + real::kStride +
+        sizeof(RealPreviewRecord)) +
         count*sizeof(unsigned) + rice_plan_count(count)*sizeof(real::RealRicePlanCache);
   }
 
   static std::uint64_t host_bytes(std::size_t count) {
-    return count*(sizeof(RealPreviewRecord)+sizeof(Initial)+sizeof(real::Block));
+    return count*sizeof(RealPreviewRecord);
   }
 
   pinned::Device<unsigned> labels;
   pinned::Device<real::Chunk> chunks;
-  pinned::Device<real::Block> sizes;
-  pinned::Device<byte> scratch,nested;
-  pinned::Device<unsigned> bits;
-  pinned::Device<native_bit_rate::Chunk> quotes;
+  pinned::Device<double4> partials;
+  pinned::Device<byte> nested;
+  pinned::Device<ChunkQuote> quotes;
   pinned::Device<unsigned> rice_masks;
   pinned::Device<real::RealRicePlanCache> rice_plans;
   RealPreviewReadback preview;
-  std::vector<Initial> host_totals;
-  std::vector<real::Block> host_sizes;
   // 运行级回放状态:随本工作区(一次模拟)创建,跨阶段/窗口/重试延续;
   // 不再用进程级线程局部计数(同进程后续模拟不再续 key)。
   bool replay_enabled = false;
@@ -270,11 +200,11 @@ struct EncodeWorkspace {
 
 struct Workspace {
   Workspace(std::size_t count,hipStream_t stream,bool dither_key_replay)
-      : queue(stream), reps(count*kIn/2u), reload(count), failures(1),
+      : queue(stream), reload(count), failures(1),
         host_reload(count), encoder(count, dither_key_replay) {}
 
   static std::uint64_t device_bytes(std::size_t count) {
-    return count*(kIn/2u*sizeof(float2)+sizeof(Reload))+sizeof(unsigned) +
+    return count*sizeof(Reload)+sizeof(unsigned) +
         EncodeWorkspace::device_bytes(count);
   }
   static std::uint64_t host_bytes(std::size_t count) {
@@ -287,7 +217,6 @@ struct Workspace {
   void wait() const { pinned::check(hipStreamSynchronize(queue)); }
 
   hipStream_t queue;
-  pinned::Device<float2> reps;
   pinned::Device<Reload> reload;
   pinned::Device<unsigned> failures;
   std::vector<Reload> host_reload;
@@ -313,7 +242,6 @@ inline unsigned real_dither_key(EncodeWorkspace& workspace) {
   }
 }
 
-
 bool encode(Workspace& workspace, const float2* source, unsigned blocks,
             const Initial& observed,NativeStructureCodec::Offer offer,
             std::vector<PlanarEncodeResult>& results) {
@@ -325,82 +253,44 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks,
     return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now() - start).count();
   };
   float bound=0.f;
-  const double real_budget=real_nominal_allowance(offer,observed.n);
-  if (!(real_budget>0.) || !observed.active) return false;
-  if (!real_nearest_pitch(observed.n,observed.active,real_budget,bound))
+  // The dithered grid has its own label-range check. Draw keys only after admission.
+  if (std::size_t(blocks) * kIn >= 2147483647u ||
+      !real_dither_pitch(observed.n,observed.active,offer,bound))
     return false;
-
-  auto* real = reinterpret_cast<float*>(workspace.reps.data);
-  const auto scalars = std::size_t(blocks) * kIn;
-  auto* const rice_masks=p.rice_masks.data;
-  compqsim::backend::hip::native_codec::detail::DGrid grid{};
-  float proposed=0.f;
-  // Admission may fail before entropy is read. Let the unchanged Generic
-  // path nominate its own grid and apply its normal local quality fallback.
-  if (scalars>=2147483647u || !real_dither_pitch(observed.n,observed.active,offer,proposed))
-    return false;
-  bound=proposed;
-  grid={real_dither_key(p),real_dither_key(p),true,true};
+  const codec::DGrid grid{real_dither_key(p),real_dither_key(p),true,true};
+  auto* const rice_masks = p.rice_masks.data;
   auto& readback=p.preview;
   const auto chunks=blocks*real::kChunksPerBlock;
   hipLaunchKernelGGL(gather_real_dither,dim3(chunks),dim3(TPB),0,queue,
-                     source,real,p.labels.data,bound,p.quotes.data,grid,rice_masks!=nullptr,p.rice_plans.data);
+                     source,p.labels.data,bound,p.quotes.data,grid,p.rice_plans.data,p.partials.data);
+  pinned::check(hipGetLastError());
+  hipLaunchKernelGGL(layout_real_dither,dim3(blocks),dim3(32),0,queue,p.quotes.data,
+                     p.chunks.data,readback.device.data,rice_masks,p.partials.data,p.nested.data,bound,grid);
+  pinned::check(hipGetLastError());
+  hipLaunchKernelGGL(real::pack_real_chunks,dim3(chunks),dim3(TPB),0,queue,
+                     p.labels.data,p.nested.data,p.chunks.data,readback.device.data,rice_masks,p.rice_plans.data);
   pinned::check(hipGetLastError());
 
-  hipLaunchKernelGGL(layout_real_dither, dim3(blocks), dim3(1), 0, queue, p.quotes.data,
-                     p.chunks.data, p.sizes.data, p.bits.data, readback.device.data, rice_masks);
-  pinned::check(hipGetLastError());
-  hipLaunchKernelGGL(split_real_measure, dim3(preview_split_parts,blocks),
-                     dim3(preview_split_lanes), 0, queue, real, p.labels.data, p.chunks.data,
-                     p.sizes.data, bound, readback.split.data, grid, rice_masks);
-  pinned::check(hipGetLastError());
-  hipLaunchKernelGGL(finish_split_real_measure, dim3((blocks+63u)/64u), dim3(64), 0, queue,
-                     readback.split.data, readback.device.data, blocks);
-  pinned::check(hipGetLastError());
-  auto* host=static_cast<unsigned char*>(readback.host);
-  workspace.get(host,reinterpret_cast<const unsigned char*>(readback.device.data),blocks*sizeof(RealPreviewRecord));
+  // The assembled candidate stays private until the whole window passes.
+  auto* host = static_cast<RealPreviewRecord*>(readback.host);
+  workspace.get(host,readback.device.data,blocks);
   workspace.wait();
-
+  auto moments = [](const RealPreviewRecord& row) -> Initial {
+    return {row.n,{row.q,row.mr,0.,row.error},0,0};
+  };
   Initial total{};
-  bool has_raw=false;
-  for (unsigned i=0;i<blocks;++i) {
-    RealPreviewRecord row;
-    std::memcpy(&row,host+i*sizeof(row),sizeof(row));
-    p.host_totals[i]=row.moments;
-    p.host_sizes[i]=row.size;
-    total=add(total,row.moments);
-    has_raw|=row.raw_mask!=0u || row.size.kind==real::raw_block;
+  bool has_raw = false;
+  for (unsigned i=0; i<blocks; ++i) {
+    const auto& row = host[i];
+    if (row.mismatch) throw std::runtime_error("compqsim: real byte quote disagrees with packet");
+    total=add(total,moments(row));
+    has_raw |= row.size.kind==real::raw_block;
   }
-  const bool feasible=real_accepts(total,offer);
-  if (!feasible || has_raw) return false;
-
-  // Preview statistics have been consumed. Reuse the readback for the actual
-  // packed lengths and Raw mode check, produced together with the headers.
-  static_assert(sizeof(real::PackRecord) <= sizeof(RealPreviewRecord));
-  static_assert(alignof(real::PackRecord) <= alignof(RealPreviewRecord));
-  auto* packed = reinterpret_cast<real::PackRecord*>(readback.device.data);
-  real::pack_labels(real,p.labels.data,blocks,bound,p.scratch.data,p.chunks.data,
-                    p.sizes.data,p.nested.data,p.bits.data,packed,queue,
-                    rice_masks,p.rice_plans.data);
-  hipLaunchKernelGGL(mark_real_dither,dim3(blocks),dim3(1),0,queue,
-                     p.sizes.data,p.nested.data,rice_masks,grid);
-  pinned::check(hipGetLastError());
-  workspace.get(host, reinterpret_cast<const unsigned char*>(packed), blocks*sizeof(real::PackRecord));
-  workspace.wait();
-  bool bad_mode = false, bad_size = false;
-  for (unsigned i = 0; i < blocks; ++i) {
-    real::PackRecord row;
-    std::memcpy(&row, host + i*sizeof(row), sizeof(row));
-    bad_mode |= row.mode_mismatch != 0;
-    bad_size |= p.host_sizes[i].stored != row.block.stored;
-    p.host_sizes[i] = row.block;
-  }
-  if (bad_mode) throw std::runtime_error("compqsim: real label preview disagrees with raw chunk modes");
-  if (bad_size) throw std::runtime_error("compqsim: real byte quote disagrees with BIT/RZE packet");
+  if (has_raw || !real_accepts(total,offer)) return false;
 
   const auto duration = elapsed();
   for (unsigned i = 0; i < blocks; ++i) {
-    const auto size = p.host_sizes[i];
+    const auto size = host[i].size;
     auto& out = results[i];
     out = {};
     out.meta.amplitude_count = kIn;
@@ -415,7 +305,7 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks,
       out.stats.native_compress_calls = 1;
       out.stats.native_streams = 1;
     }
-    out.quality = quality(p.host_totals[i]);
+    out.quality = quality(moments(host[i]));
     out.stats.prepared_quality = true;
     out.stats.compress_ms = i ? 0. : duration;
   }

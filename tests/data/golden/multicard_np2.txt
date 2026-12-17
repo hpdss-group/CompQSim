@@ -626,7 +626,7 @@ GOLDENTRIAL scenario=phase-tri rank=1 stage=0 l2=6.6640027987176797e-08 angle=5.
 GOLDENTRIAL scenario=phase-tri rank=1 stage=1 l2=2.1073427778533075e-08 angle=1.4901164704719261e-08 lognorm=1.1404847223752052e-08 exact=0 stored=2944
 GOLDENTRIAL scenario=phase-tri rank=1 stage=2 l2=0 angle=0 lognorm=0 exact=0 stored=2944
 GOLDENTRIAL scenario=phase-tri rank=1 stage=3 l2=0 angle=0 lognorm=0 exact=0 stored=2944
-GOLDENTRIAL scenario=real-rss rank=0 stage=0 l2=0.029223949873655928 angle=0.029220946131467387 lognorm=0.00044543518852901233 exact=0 stored=592024
-GOLDENTRIAL scenario=real-rss rank=1 stage=0 l2=0.029223949873655928 angle=0.029220946131467387 lognorm=0.00044543518852901233 exact=0 stored=592024
-GOLDENTRIAL scenario=real-tri rank=0 stage=0 l2=0.029223949873655928 angle=0.029220946131467387 lognorm=0.00044543518852901233 exact=0 stored=592024
-GOLDENTRIAL scenario=real-tri rank=1 stage=0 l2=0.029223949873655928 angle=0.029220946131467387 lognorm=0.00044543518852901233 exact=0 stored=592024
+GOLDENTRIAL scenario=real-rss rank=0 stage=0 l2=0.0292239498736559 angle=0.029220946131467362 lognorm=0.0004454351885287905 exact=0 stored=592024
+GOLDENTRIAL scenario=real-rss rank=1 stage=0 l2=0.0292239498736559 angle=0.029220946131467362 lognorm=0.0004454351885287905 exact=0 stored=592024
+GOLDENTRIAL scenario=real-tri rank=0 stage=0 l2=0.0292239498736559 angle=0.029220946131467362 lognorm=0.0004454351885287905 exact=0 stored=592024
+GOLDENTRIAL scenario=real-tri rank=1 stage=0 l2=0.0292239498736559 angle=0.029220946131467362 lognorm=0.0004454351885287905 exact=0 stored=592024

@@ -26,7 +26,6 @@ namespace pattern = compq_template;
 using native_codec::detail::byte;
 using native_codec::detail::CS;
 using native_codec::detail::TPB;
-using native_codec::detail::d_QABS_4;
 
 // Production algorithm selection is compiled in (Real wire, templates and
 // the dither routes are unconditional). The only remaining environment
@@ -42,18 +41,6 @@ struct Initial { double n; Moment m; std::uint64_t active; unsigned imaginary_bi
 
 __host__ __device__ Initial add(Initial a, Initial b) {
   return {a.n+b.n,{a.m.q+b.m.q,a.m.mr+b.m.mr,a.m.mi+b.m.mi,a.m.e+b.m.e},a.active+b.active,a.imaginary_bits|b.imaginary_bits};
-}
-
-__device__ void observe(Initial& data, float2 x, float2 q) {
-  const double xr=x.x, xi=x.y, qr=q.x, qi=q.y;
-  const double dr=xr-qr, di=xi-qi;
-  data.n+=xr*xr+xi*xi;
-  data.m.q+=qr*qr+qi*qi;
-  data.m.mr+=xr*qr+xi*qi;
-  data.m.mi+=xr*qi-xi*qr;
-  data.m.e+=dr*dr+di*di;
-  data.active+=unsigned(x.x!=0.f)+unsigned(x.y!=0.f);
-  return;
 }
 
 compression::BlockQuality quality(Initial input) {
@@ -86,19 +73,6 @@ double real_nominal_allowance(NativeStructureCodec::Offer offer,double n) {
   const double radial=std::sqrt(target)-std::sqrt(n);
   const double nominal=offer.direction*target-radial*radial;
   return std::min(nominal,real_residual_allowance(offer,n));
-}
-
-inline bool label_range(double source_norm, float bound) {
-  return std::sqrt(source_norm) * double(.5f / bound) < 0x1p31 * (1. - 0x1p-20);
-}
-
-bool real_nearest_pitch(double n,std::uint64_t active,double budget,float& half) {
-  if (!(budget>0.) || !active) return false;
-  // Guard the rounded reciprocal and the signed integer conversion in QABS.
-  const double grid_floor=std::max(double(std::numeric_limits<float>::min()),
-                                 std::sqrt(n)/(2.*0x1p31*(1.-0x1p-18)));
-  return normalize_bound(std::max(std::sqrt(3.*budget/double(active)),grid_floor),half) &&
-      label_range(n,half);
 }
 
 bool real_dither_pitch(double n,long double active,NativeStructureCodec::Offer offer,float& half) {
@@ -233,7 +207,7 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views, st
   const auto& input=p.screened.input;
   if (!p.screened.maybe_viable && p.offer.residual_cap>=0.L &&
       !input.imaginary_bits && input.n>0. && std::isfinite(input.n)) {
-    p.route=p.prekey_route.quote(source,blocks,p.offer,input,p.real_workspace.encoder.quotes.data);
+    p.route=p.prekey_route.quote(source,blocks,p.offer,input);
   }
 }
 

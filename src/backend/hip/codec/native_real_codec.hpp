@@ -42,54 +42,12 @@ struct RealDecodeItem {
 };
 
 struct PackRecord {
-  Block block;
-  unsigned mode_mismatch;
+  double n, q, mr, error;
+  Block size;
+  unsigned mismatch;
 };
 
-__global__ void make_headers(Chunk* chunks, Block* blocks, byte* packets, float bound,
-                             const unsigned* preview_raw_masks, PackRecord* packed) {
-  auto* own = chunks + std::size_t(blockIdx.x) * kChunksPerBlock;
-  auto* packet = packets + std::size_t(blockIdx.x) * kStride;
-  unsigned end = kNativeHeaderBytes, nonzero = 0, raw_mask = 0;
-  for (unsigned i = 0; i < kChunksPerBlock; ++i) {
-    own[i].offset = end;
-    end += own[i].length;
-    nonzero |= own[i].nonzero;
-    raw_mask |= unsigned(own[i].length == CS) << i;
-  }
-  Block block;
-  if (!nonzero) {
-    block = {0u, zero_block};
-  } else if (end + pinned::kParameterBytes >= kBlockBytes) {
-    block = {kBlockBytes, raw_block};
-  } else {
-    block = {end, native_block};
-    auto* header = reinterpret_cast<unsigned long long*>(packet);
-    header[0] = kBlockBytes;
-    header[1] = __float_as_uint(bound);
-    auto* directory = reinterpret_cast<unsigned short*>(packet + 16u);
-    for (unsigned i = 0; i < kChunksPerBlock; ++i) directory[i] = own[i].length;
-  }
-  blocks[blockIdx.x] = block;
-  packed[blockIdx.x] = {block, unsigned(block.kind == native_block &&
-                                       raw_mask != preview_raw_masks[blockIdx.x])};
-}
-
-__global__ void compact(const float* original, const byte* scratch, const Chunk* chunks,
-                        const Block* blocks, byte* packets) {
-  const auto parent = blockIdx.x / kChunksPerBlock;
-  const auto local = blockIdx.x % kChunksPerBlock;
-  const auto block = blocks[parent];
-  if (block.kind == zero_block) return;
-  const auto chunk = chunks[blockIdx.x];
-  const auto offset = std::size_t(blockIdx.x) * CS;
-  auto* packet = packets + std::size_t(parent) * kStride;
-  const bool raw = block.kind == raw_block;
-  const auto* source = raw ? reinterpret_cast<const byte*>(original) : scratch;
-  auto* dest = packet + (raw ? local * CS : chunk.offset);
-  const auto length = raw ? unsigned(CS) : chunk.length;
-  for (unsigned i = threadIdx.x; i < length; i += blockDim.x) dest[i] = source[offset + i];
-}
+constexpr unsigned dense_mask = 0x80000000u;
 
 // Real packets use the plain Rice layout and reject predictor metadata.
 using native_codec::detail::batch_escape;
@@ -264,50 +222,38 @@ __device__ inline void save_real_rice_plan(QuotedRicePlan& slot,const RicePlan* 
   if (!lane) slot.bytes=bytes;
 }
 
-// The selected tag in measure_real_dither identifies exactly the plan that
-// was quoted for these words. Stock and Raw keep their existing emitter.
-__global__ __launch_bounds__(TPB) void pack_cached_real_rice_chunks(
-    const float* input,const unsigned* labels,byte* scratch,Chunk* chunks,
-    const unsigned* selected,const RealRicePlanCache* cache) {
+// The layout kernel reserved disjoint extents, including the directory.
+__global__ __launch_bounds__(TPB) void pack_real_chunks(
+    const unsigned* labels, byte* packets, const Chunk* chunks, PackRecord* records,
+    const unsigned* selected, const RealRicePlanCache* cache) {
   __shared__ unsigned long long work[3*(CS/sizeof(unsigned long long))];
-  const auto local=blockIdx.x%kChunksPerBlock;
-  const auto mask=selected[blockIdx.x/kChunksPerBlock];
-  if (!(mask&(1u<<local))) {
-    pinned::pack_chunk_body(input,labels,scratch,chunks,work);
+  const auto block = blockIdx.x / kChunksPerBlock;
+  auto& record = records[block];
+  if (record.size.kind != native_block) return;
+  const auto local = blockIdx.x % kChunksPerBlock;
+  const auto mask = selected[block];
+  const bool dense = mask & dense_mask;
+  const auto chunk = chunks[blockIdx.x];
+  auto* output = packets + std::size_t(block) * kStride + chunk.offset;
+  const auto* source = labels + std::size_t(blockIdx.x) * kChunkScalars;
+  if (!(mask & (1u << local))) {
+    if (!pinned::pack_chunk_body(source, dense, output, chunk.length, work) && !threadIdx.x)
+      atomicExch(&record.mismatch, 1u);
     return;
   }
   const auto& options=cache[blockIdx.x];
-  const auto& plan=(mask&0x80000000u) ? options.unmixed : options.mixed;
+  const auto& plan = dense ? options.unmixed : options.mixed;
+  if (plan.bytes != chunk.length) {
+    if (!threadIdx.x) atomicExch(&record.mismatch, 1u);
+    return;
+  }
   __shared__ RicePlan groups[batch_rice_groups];
   if (threadIdx.x<batch_rice_groups) groups[threadIdx.x]=plan.groups[threadIdx.x];
   auto* words=reinterpret_cast<unsigned*>(work);
   for (unsigned i=threadIdx.x;i<kChunkScalars;i+=TPB)
-    words[i]=labels[std::size_t(blockIdx.x)*kChunkScalars+i];
+    words[i]=pinned::stored_label(source[i],dense);
   __syncthreads();
-  rice_emit_chunk<false>(words,groups,words+kChunkScalars,scratch+std::size_t(blockIdx.x)*CS);
-  if (!threadIdx.x) chunks[blockIdx.x]={plan.bytes,1u,0u};
-}
-
-// Device buffers reserve one 262144-byte scratch slice and one kStride
-// packet slot per parent block, 16 Chunk records and one Block summary.
-inline void pack_labels(const float* input, const std::uint32_t* symbols, unsigned blocks,
-                        float bound, byte* scratch, Chunk* chunks, Block* results, byte* packets,
-                        const unsigned* preview_raw_masks, PackRecord* packed, hipStream_t stream,
-                        const unsigned* rice_masks, const RealRicePlanCache* plans) {
-  pinned::validate_bound(bound);
-  if (!input || !symbols || !blocks || blocks > UINT_MAX / kChunksPerBlock ||
-      !scratch || !chunks || !results || !packets || !preview_raw_masks || !packed)
-    throw std::invalid_argument("Real codec needs complete blocks and scratch");
-  const auto count = blocks * kChunksPerBlock;
-  if (!rice_masks || !plans)
-    throw std::invalid_argument("Real codec needs rice masks and cached plans");
-  hipLaunchKernelGGL(pack_cached_real_rice_chunks,dim3(count),dim3(TPB),0,stream,
-                    input,symbols,scratch,chunks,rice_masks,plans);
-  hipLaunchKernelGGL(native_real_codec::make_headers, dim3(blocks), dim3(1), 0, stream,
-                     chunks, results, packets, bound, preview_raw_masks, packed);
-  hipLaunchKernelGGL(native_real_codec::compact, dim3(count), dim3(256), 0, stream,
-                     input, scratch, chunks, results, packets);
-  pinned::check(hipGetLastError());
+  rice_emit_chunk<false>(words,groups,words+kChunkScalars,output);
 }
 
 __device__ inline unsigned long long read_word(const byte* p, unsigned width) {

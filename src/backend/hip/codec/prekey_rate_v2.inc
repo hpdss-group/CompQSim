@@ -33,17 +33,15 @@ SharedRoutePitch shared_route_pitch(RealRouteOffer offer,unsigned blocks,
   return plan;
 }
 
-__device__ unsigned shared_label_rate(const unsigned* labels,native_bit_rate::Chunk* bit_rows,
-                                      unsigned* bit_scratch,real::RicePlan* rice,unsigned* rice_extent) {
-  native_bit_rate::quote_label_bytes(labels,bit_rows,bit_scratch);
-  __syncthreads();
-  const auto bits=bit_rows[blockIdx.x].bytes;
+__device__ unsigned shared_label_rate(const unsigned* labels, unsigned* bit_scratch,
+                                      real::RicePlan* rice, unsigned* rice_extent) {
+  const auto bits=native_bit_rate::quote_label_bytes(labels,bit_scratch);
   return bits>real::batch_rice_min && bits<CS
       ? min(bits,real::rice_chunk_quote(labels,rice,rice_extent)) : bits;
 }
 
 __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source,
-    SharedRoutePitch pitch,const pattern::ScreenEnergy* input,native_bit_rate::Chunk* bit_rows,
+    SharedRoutePitch pitch,const pattern::ScreenEnergy* input,
     compqsim::backend::hip::native_codec::detail::RealRouteChunk* output) {
   using namespace compqsim::backend::hip::native_codec::detail;
   constexpr unsigned count=real::kChunkScalars;
@@ -74,14 +72,14 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
   }
   __syncthreads();
   // The deterministic Real carrier uses BIT/RZE. Generic also permits Rice.
-  auto bytes=shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent);
+  auto bytes=shared_label_rate(words,bit_scratch,rice,&rice_extent);
   // The Real carrier permits unmixed only for a block with no original zeros.
   if (!stock && dense) {
     __syncthreads();
     for (unsigned i=threadIdx.x;i<count;i+=TPB)
       if (words[i] && words[i]<0x800000u) --words[i];
     __syncthreads();
-    bytes=min(bytes,shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent));
+    bytes=min(bytes,shared_label_rate(words,bit_scratch,rice,&rice_extent));
   }
   if (!threadIdx.x) output[ix]={bytes,1u};
 }
@@ -184,7 +182,7 @@ struct RealPrekeyRoute {
   }
 
   RealBudgetRoute quote(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
-                        Initial input, native_bit_rate::Chunk* scratch) {
+                        Initial input) {
     const RealRouteOffer route_offer{offer.direction,offer.norm_lo,stage_energy,stage_amplitudes};
     const auto pitch=shared_route_pitch(route_offer,blocks,input.n,unsigned(input.active),stock_affine_direction,
                                         offer);
@@ -194,10 +192,9 @@ struct RealPrekeyRoute {
       if (pitch.stock <= 2. * pitch.real) return RealBudgetRoute::kReal;
       if (pitch.stock >= 4. * pitch.real) return RealBudgetRoute::kStock;
     }
-    static_assert(records<=pinned::kChunksPerBlock);
     const dim3 samples(blocks*records);
     hipLaunchKernelGGL(shared_rate_v2_probe,samples,dim3(TPB),0,queue,
-                       source,pitch,rows.data+first,scratch,quotes.data);
+                       source,pitch,rows.data+first,quotes.data);
     pinned::check(hipGetLastError());
     copy(host_quotes.data(),quotes.data,blocks*records);
     pinned::check(hipStreamSynchronize(queue));

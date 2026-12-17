@@ -288,6 +288,48 @@ inline __device__ void rice_layout(Plan& plan, unsigned& wire, unsigned& scratch
   scratch += batch_rice_group * plan.k / 32 + (plan.unary + 3) / 4;
 }
 
+// Each octet OR holds one flag per bit plane. Equal adjacent bitmap
+// bytes have identical flags in all eight columns, regardless of the
+// fixed bit permutation inside a byte. Count changes without transposing.
+__device__ inline unsigned octet_or(unsigned x) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) && (__AMDGCN_WAVEFRONT_SIZE == 64) && __has_builtin(__builtin_amdgcn_mov_dpp)
+  x |= __builtin_amdgcn_mov_dpp(x, 0xb1, 15, 15, false);
+  x |= __builtin_amdgcn_mov_dpp(x, 0x4e, 15, 15, false);
+  x |= __builtin_amdgcn_mov_dpp(x, 0x141, 15, 15, false);
+#else
+  for (unsigned delta = 1; delta < 8; delta <<= 1) x |= __shfl_xor(x, delta, 8);
+#endif
+  return x;
+}
+
+__device__ inline void stock_changes(unsigned* bitmap, unsigned* wave_bytes, unsigned word) {
+  const unsigned tid = threadIdx.x;
+  // The first row follows the last row of the next higher bit plane.
+  // Shifting also supplies the initial zero at the top plane.
+  const unsigned prior = bitmap[(tid - 8) & (blockDim.x - 1)] >> unsigned(tid < 8);
+  const auto changes = octet_or(word ^ prior);
+  // Each octet owns eight identical copies. Retire the reads of the
+  // previous row before reusing the primary masks in place.
+  __syncthreads();
+  bitmap[tid] = changes;
+  const unsigned total = rice_wave_sum(__popc(word) + (tid & 7 ? 0u : __popc(changes)));
+  if (!(tid & 63)) wave_bytes[tid / 64] = total;
+}
+
+// At the second level there are eight rows per plane; at the last, one.
+__device__ inline unsigned finish_stock(const unsigned* layer, const unsigned* wave_bytes) {
+  const unsigned lane = threadIdx.x;
+  const unsigned word = layer[8 * lane + (lane & 7)];
+  const unsigned prior = __shfl(word, (lane - 8) & 63, 64) >> unsigned(lane < 8);
+  const auto changes = octet_or(word ^ prior);
+  unsigned last = changes ^ (changes >> 1);
+  for (int delta = 8; delta < 64; delta <<= 1) last |= __shfl_xor(last, delta, 64);
+  const unsigned subtotal = lane < 8 ? wave_bytes[lane] : 0;
+  const unsigned upper = (lane & 7 ? 0u : __popc(changes)) + (lane ? 0u : __popc(last));
+  const auto total = rice_wave_sum(subtotal + upper);
+  return total ? min(unsigned(batch_chunk_bytes), total + 6) : 2;
+}
+
 template<bool Predict, class Plan>
 inline __device__ void rice_emit_chunk(const unsigned* words, const Plan* plans, unsigned* scratch,
                                        unsigned char* packet, const unsigned* selected = nullptr) {

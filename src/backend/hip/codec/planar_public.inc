@@ -39,6 +39,19 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
+
+void PlanarCodec::prime_batch_workers() {
+  auto& p = *impl_;
+  if (!p.encode_ready.event) return;
+  p.require_device();
+  // A stream wait acquires the hardware queue. The first actual encode
+  // records its own producer fence after screening, as usual.
+  checked(hipEventRecord(p.encode_ready.event, p.stream), "prime native producer fence");
+  for (const auto& slot : p.batch_slots)
+    checked(hipStreamWaitEvent(slot->worker.handle, p.encode_ready.event, 0),
+            "prime native encode queue");
+}
+
 std::size_t PlanarCodec::prepare_budget_encode_batch(
     const std::vector<ConstComplexView>& inputs, const PlanarWindowBudget& budget,
     void (*after_submit)(void*), void* user, const NativeInputStats* screened,

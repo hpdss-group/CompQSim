@@ -335,6 +335,7 @@
   std::size_t structure_capacity_ = 0;
   std::size_t batch_width_ = 0;
   bool pace_encode_ = false;
+  bool prime_workers_ = false;
   std::vector<backend::hip::NativeDecodeItem> native_reload_items_;
   const void* planar_source_ = nullptr;
   std::vector<int> resident_status_;

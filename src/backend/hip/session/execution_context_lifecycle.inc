@@ -66,6 +66,10 @@
                             block_amplitudes_, stream_, workspace_layout_, options_.codec,
                             batch_width_));
         verify_codec_allocation(profile.codec_device_bytes, profile.codec_host_bytes);
+        // A single full-width group can hide lazy queue setup behind its gates.
+        // A known phase template can bypass the workers entirely.
+        prime_workers_ = width && geometry.workspace.max_groups == 1 &&
+                         (template_hints.empty() || template_hints.front().terms.empty());
       }
       if (structure_capacity_)
         structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
@@ -123,6 +127,10 @@
 
   void end_overlap_gates() override {
     banks_->end_gates(banks_->current_bank());
+    if (prime_workers_ && quality_state_.collecting() && !quality_state_.exact()) {
+      codecs_.codec()->prime_batch_workers();
+      prime_workers_ = false;
+    }
   }
 
   void prefetch_screen() override {

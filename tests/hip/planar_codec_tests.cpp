@@ -422,6 +422,7 @@ TEST_CASE("a full certificate preserves component masks across compacted dither 
   budget.stage_gain_cap = .001L;
   unsigned callbacks = 0;
   const auto submitted = [](void* count) { ++*static_cast<unsigned*>(count); };
+  codec.prime_batch_workers();
   REQUIRE(codec.prepare_budget_encode_batch(inputs, budget, submitted, &callbacks, stats.data(),
                                              /*stagger_workers=*/true) == 47);
   CHECK(callbacks == 1);

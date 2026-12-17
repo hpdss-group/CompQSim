@@ -51,6 +51,9 @@ class PlanarCodec {
   // Plan the group layout at the base width. Double it only out of spare room.
   static constexpr std::size_t kBaseBatchBlocks = 32;
   static constexpr std::size_t kNativeBatchBlocks = 2 * kBaseBatchBlocks;
+  // Start lazy HIP queues without preparing or consuming an input batch.
+  void prime_batch_workers();
+
   // Immutable views consumed in rank order; persist each borrowed result.
   // after_submit is a synchronous host callback, never retained or run on a worker.
   std::size_t prepare_budget_encode_batch(const std::vector<ConstComplexView>&,

@@ -94,16 +94,17 @@ void scale(std::vector<StateAmplitude>& data, std::size_t count, float re, float
   }
 }
 
-void begin_four_blocks(ExecutionContext& context, std::uint64_t n, int ranks) {
+void begin_blocks(ExecutionContext& context, std::uint64_t n, int ranks,
+                  std::uint64_t blocks = 4) {
   CompressionStageConfig stage;
-  stage.held_blocks = stage.blocks_per_group = 4;
+  stage.held_blocks = stage.blocks_per_group = blocks;
   stage.rank_count = ranks;
   stage.exact = false;
   stage.offer = {.0005, .999, 1.001};
   stage.affine = {.0005L, 1.L};
   stage.energy_lower_bound = .1;
-  stage.amplitudes = 4 * n;
-  stage.numeric_bound = compression::numeric_bound(16, 4, ranks);
+  stage.amplitudes = blocks * n;
+  stage.numeric_bound = compression::numeric_bound(16, blocks, ranks);
   context.begin_compression_stage(stage);
   context.begin_group(0);
 }
@@ -209,7 +210,7 @@ TEST_CASE("Prepared device packets survive scratch reuse when the window ends on
   auto input = values(4 * n);
   for (auto& x : input) x *= 1.f / 128.f;
   upload(*context, plan, input);
-  begin_four_blocks(*context, n, 1);
+  begin_blocks(*context, n, 1);
   const BlockId ids[] = {0, 1, 2, 3};
   DeviceBytes packets(2 * stride);
   compression::BlockMeta saved[2];
@@ -457,7 +458,7 @@ TEST_CASE("Resident reload validates complete groups and restores interleaved ra
   for (auto& x : input)
     x *= 1.f / 128.f;
   upload(*context, plan, input);
-  begin_four_blocks(*context, n, 2);
+  begin_blocks(*context, n, 2);
   auto& manager = memory::MemoryManager::instance();
   const BlockId ids[] = {0, 1, 2, 3};
   for (unsigned i = 0; i < 4; ++i) {
@@ -484,6 +485,58 @@ TEST_CASE("Resident reload validates complete groups and restores interleaved ra
     expected[i] = read(*context, stride);
   }
   context->select_group_workspace(1);
+  // A complete local group on a two-rank stage can reuse old slots across
+  // batch boundaries. Check both the admission identity and the actual data.
+  {
+    constexpr unsigned count = 128;
+    auto big = options;
+    big.group_qubits = 23;
+    auto wide_plan = workspace_plan();
+    wide_plan.layout = StateLayout(26, 16);
+    wide_plan.stages[0].inner = {16, 17, 18, 19, 20, 21, 22};
+    auto wide = create_execution_context(big, wide_plan, {}, {}, 2);
+    REQUIRE(wide->stage_pipeline_enabled());
+    std::vector<BlockId> outgoing(count);
+    std::vector<const compression::CompressedBlock*> incoming(count);
+    for (unsigned i = 0; i < count; ++i) {
+      outgoing[i] = i;
+      incoming[i] = saved + (i % 4);
+      wide->upload_block(i, raw_meta(wide_plan.layout),
+          reinterpret_cast<const std::byte*>(input.data()), stride);
+    }
+    wide->synchronize();
+    begin_blocks(*wide, n, 2, count);
+    REQUIRE(wide->can_refill_group(count));
+    CHECK_FALSE(wide->can_refill_group(count - 1));
+    wide->select_group_workspace(1);
+    wide->begin_overlap_gates();
+    wide->end_overlap_gates();
+    wide->select_group_workspace(0);
+    wide->offer_refill(incoming);
+    std::vector<std::byte> tmp(stride);
+    for (unsigned i = 0; i < count; ++i) {
+      wide->prepare_group_encode_batch_for_ids(i, count - i, outgoing.data() + i);
+      const auto result = wide->encode_block(i, 16);
+      wide->persist(result, tmp.data(), stride);
+    }
+    wide->synchronize();
+    wide->end_group();
+    wide->select_group_workspace(1);
+    wide->wait_overlap_gates();
+    wide->select_group_workspace(0);
+    std::swap(incoming[64], incoming[65]);
+    CHECK_THROWS_AS(wide->reload_group_native_bucketed(0, incoming.data(), count), std::logic_error);
+    std::swap(incoming[64], incoming[65]);
+    REQUIRE(wide->reload_group_native_bucketed(0, incoming.data(), count) == count);
+    wide->begin_overlap_gates();
+    wide->end_overlap_gates();
+    wide->wait_overlap_gates();
+    for (auto i : {0, 31, 32, 63, 64, 95, 96, 127}) {
+      wide->read_workspace_range(i * n, tmp.data(), stride);
+      wide->synchronize();
+      require_bytes(tmp, expected[i % 4].data());
+    }
+  }
   const compression::CompressedBlock* blocks[] = {saved, saved + 1, saved + 2, saved + 3};
   auto load = [&] {
     const auto loaded = context->reload_group_native_bucketed(0, blocks, 4);

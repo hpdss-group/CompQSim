@@ -65,6 +65,15 @@
   }
 
   void begin_group(std::uint64_t group) override {
+    // A late exchange can prevent preparation of a local successor. Drain
+    // unclaimed reads before the producer reuses the descriptor scratch.
+    if (refill_.issued) {
+      if (refill_.issued != resident_pending_)
+        throw std::logic_error("compqsim: incomplete refill at group entry");
+      consume_resident(resident_pending_, banks_->reload_stream());
+      resident_pending_ = refill_.issued = 0;
+      refill_.inputs.clear();
+    }
     if (!quality_state_.begin_group(group)) return;
     if (!quality_state_.exact()) {
       const bool reserve = !cross_card_alias_ && orbit_alias_trial_.enabled() &&
@@ -80,6 +89,9 @@
     if (budget_ledger_.has_active()) {
       budget_ledger_.commit();
     }
+    if (refill_.issued && refill_.issued != resident_pending_)
+      throw std::logic_error("compqsim: incomplete refill at group end");
+    if (!refill_.issued) refill_.inputs.clear();
     quality_state_.clear_group_binding();
   }
 

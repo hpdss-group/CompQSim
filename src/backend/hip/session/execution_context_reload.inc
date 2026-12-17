@@ -162,10 +162,43 @@
     return count;
   }
 
+  bool can_refill_group(std::uint64_t blocks) const override {
+    return !pace_encode_ && !norm_audit_ && !refill_.issued && structure_codec_ &&
+           blocks == ws_valid_amplitudes_ / block_amplitudes_ && banks_->second_available() &&
+           blocks > batch_width_ && batch_width_ >= 2 &&
+           options_.codec == compression::kCodecNative && layout_b_ == 16 &&
+           workspace_layout_ == WorkspaceLayout::kAoS &&
+           codecs_.capacity() >= batch_width_ * raw_block_bytes_;
+  }
+
+  void offer_refill(std::vector<const compression::CompressedBlock*> inputs) override {
+    if (!can_refill_group(inputs.size()) || !refill_.inputs.empty() ||
+        std::find(inputs.begin(), inputs.end(), nullptr) != inputs.end())
+      throw std::logic_error("compqsim: invalid resident refill offer");
+    const auto prior = refill_.inputs.capacity();
+    refill_.inputs = std::move(inputs);
+    if (refill_.inputs.capacity() != prior) report_ledger();
+  }
+
+  // The other bank must already own the gate queue. The producer event
+  // fences all reads of retired slots, including raw copies and host spills.
+  void refill_released(std::size_t released) {
+    const auto n = refill_.inputs.size();
+    if (released <= refill_.issued || !n || !banks_->any_gate_pending() || resident_pending_)
+      return;
+    if (released > n || copy_count_ || !result_consumed_ || encode_window_.pending() ||
+        (refill_.issued && resident_bank_ != banks_->current_bank()))
+      throw std::logic_error("compqsim: invalid workspace refill boundary");
+    if (!reload_resident(0, refill_.inputs.data(), n, nullptr, false, released)) {
+      if (refill_.issued) throw std::logic_error("compqsim: interrupted workspace refill");
+      refill_.inputs.clear();
+    }
+  }
+
   std::size_t reload_resident(std::uint64_t first_rank,
                               const compression::CompressedBlock* const* blocks,
                               std::size_t available, const std::uint64_t* ranks = nullptr,
-                              bool require_all = false) {
+                              bool require_all = false, std::size_t released = 0) {
     namespace native = backend::hip::native_codec::detail;
     if (available < 2 || codecs_.capacity() <= sizeof(native::ResidentScratch) ||
         raw_block_bytes_ != native::resident_bytes)
@@ -173,7 +206,9 @@
     const auto limit =
         std::min(available, (codecs_.capacity() - sizeof(native::ResidentScratch)) / sizeof(int));
     auto& manager = memory::MemoryManager::instance();
-    std::size_t count = 0;
+    // Validate the complete immutable group before lending its first slot.
+    const auto begin = released ? refill_.issued : 0;
+    std::size_t count = begin ? available : 0;
     bool has_real = false;
     for (; count < limit; ++count) {
       const auto& block = *blocks[count];
@@ -203,6 +238,7 @@
     if (resident_pending_) throw std::logic_error("compqsim: multiple resident groups in flight");
     const bool complete = !require_all && banks_->second_available() && !first_rank &&
                           count == available && count == ws_valid_amplitudes_ / block_amplitudes_;
+    if (released && !complete) return 0;
     if (complete) banks_->enter_reload();
     const auto queue = complete ? banks_->reload_stream() : stream_;
     const auto started = std::chrono::steady_clock::now();
@@ -227,13 +263,17 @@
       reported += r;
       r = 0;
     };
+    // The initial validation covers every slot, including later Real slices.
+    // Clear once. A later slice must not erase errors in an earlier one.
     if (has_real)
       hip_check(hipMemsetAsync(reported,0,count*sizeof(int),queue),"clear resident Real status");
-    for (std::size_t i=0; i<count; ++i) {
+    reported += begin;
+    const auto end = released ? released : count;
+    for (std::size_t i = begin; i < end; ++i) {
       const auto& block = *blocks[i];
       const auto* data = static_cast<const unsigned char*>(manager.device_read(block.payload));
       const auto slot = ranks ? ranks[i] : first_rank + i;
-      if (has_real && compression::is_real_projection_codec(block.meta.codec)) {
+      if (block.meta.codec != compression::kCodecNative) {
         real[r++] = {&block.meta,data,slot_view(slot)};
         if (r == launch_width) submit_real();
       } else {
@@ -247,9 +287,10 @@
     }
     if (n) submit();
     if (r) submit_real();
-    stats_.native_batched_reload_streams += count;
+    stats_.native_batched_reload_streams += end - begin;
     if (complete) {
-      resident_pending_ = count;
+      if (released) refill_.issued = end;
+      if (end == count) resident_pending_ = count;
       resident_bank_ = banks_->current_bank();
     } else {
       consume_resident(count, queue);
@@ -285,6 +326,16 @@
         workspace_layout_ != WorkspaceLayout::kAoS || batch_width_ < 2 ||
         codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
 
+    if (refill_.issued) {
+      if (first_rank || banks_->current_bank() != resident_bank_ ||
+          remaining != refill_.inputs.size() || remaining != refill_.issued ||
+          remaining != resident_pending_ ||
+          !std::equal(refill_.inputs.begin(), refill_.inputs.end(), blocks))
+        throw std::logic_error("compqsim: resident refill differs from the admitted inputs");
+      refill_.issued = 0;
+      refill_.inputs.clear();
+      return remaining;  // begin_overlap_gates still checks every status.
+    }
     if (auto ready = reload_resident(first_rank, blocks, remaining)) return ready;
     constexpr auto batch = backend::hip::PlanarCodec::kNativeBatchBlocks;
     // Look farther only for interleaved packets. Keep the search local to

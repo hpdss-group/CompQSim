@@ -112,6 +112,10 @@ class ExecutionContext : public QueryContext {
   }
   // A prepared successor may still be validating a resident reload.
   virtual bool successor_ready() const { return true; }
+  // Optional reuse of released slots for immutable local inputs. Ownership
+  // and validation stay with the ordinary window and group lifetimes.
+  virtual bool can_refill_group(std::uint64_t) const { return false; }
+  virtual void offer_refill(std::vector<const compression::CompressedBlock*>) {}
   // Input-only lookahead for the selected bank. Defer credit and routing
   // until the previous group has committed its quality.
   virtual void prefetch_screen() {}

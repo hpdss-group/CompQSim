@@ -517,6 +517,34 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
 
       };
 
+      // A deterministic window can have a fully local input group even in
+      // a distributed stage. Only peek at that rank's held, resident inputs.
+      // The usual exchange, admission and retirement still run in order.
+      auto offer_refill = [&](std::uint64_t visit) {
+        if (visit >= group_count || group_order || (cross_card && cross_card->active) ||
+            admission_participates(options.window_host_budget_mb,
+                                   options.host_memory_budget_mb, kContractChecks) ||
+            !context.can_refill_group(bpg))
+          return;
+        const auto start = group_at(visit);
+        const auto later = scheduler.schedule(start, scheduler.candidate_count(group_count - start));
+        const auto group = local_window_group(later, me, R);
+        if (!group) return;
+        std::vector<const compression::CompressedBlock*> blocks;
+        blocks.reserve(bpg);
+        for (std::uint64_t r = 0; r < bpg; ++r) {
+          const auto id = it.block_id(*group, r);
+          if (current.holder(id) != me) return;
+          const auto& block = state.read_held(id);
+          if (block.payload.tier != MemoryTier::kDevice ||
+              (block.meta.codec != compression::kCodecNative &&
+               !compression::is_real_projection_codec(block.meta.codec)))
+            return;
+          blocks.push_back(&block);
+        }
+        context.offer_refill(std::move(blocks));
+      };
+
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {
         if (!overlap_groups || prefetch.state == Prefetch::State::kIdle) return nullptr;
         if (prefetch.state == Prefetch::State::kGroupPrepared)
@@ -547,6 +575,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
                                     std::move(blocks), true,
                                     state.reconstruction_gain(), bank, &state);
         prefetch.state = Prefetch::State::kGroupPrepared;
+        offer_refill(next_cursor + next.group_count());
         return &*prefetch.ready_group;
       };
       auto poll_next = [&] {

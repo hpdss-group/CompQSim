@@ -215,6 +215,22 @@
     window.inputs.reserve(count);
     for (std::uint64_t offset = 0; offset < count; ++offset)
       window.inputs.push_back(backend::hip::as_const(slot_view(first_rank + offset)));
+    // Run the refill while the new batch is encoding. Only its predecessor's
+    // certified slots can be reused: the current batch may still need Raw.
+    struct Handoff {
+      HipExecutionContext* context;
+      std::uint64_t released;
+      void (*next)(void*);
+      void* argument;
+    } handoff{this, first_rank, after_submit, user};
+    if (first_rank && !refill_.inputs.empty()) {
+      after_submit = [](void* opaque) {
+        auto& task = *static_cast<Handoff*>(opaque);
+        if (task.next) task.next(task.argument);
+        task.context->refill_released(task.released);
+      };
+      user = &handoff;
+    }
     const auto streams=prepare_window_codec(ids,std::min(remaining,group_size-first_rank),
                                             after_submit,user);
     if (banks_->current_bank() != bank || banks_->gate_submission_active())

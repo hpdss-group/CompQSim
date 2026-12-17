@@ -16,7 +16,7 @@ namespace compqsim {
 namespace memory {
 namespace {
 
-constexpr std::size_t kMaxPacketSlots = 16;
+constexpr std::size_t kMaxPacketSlots = 32;
 constexpr std::uint64_t kSmallGranularity = 64;    // len < 4 KiB:64B 对齐
 constexpr std::uint64_t kLargeGranularity = 4096;  // len >= 4 KiB:4KiB 对齐
 constexpr std::uint64_t kLargeThreshold = 4096;
@@ -762,11 +762,11 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
   }
   try {
     if (need_reclaim) return allocate_payload(len, MemoryTier::kDevice, device_id);
-    // Never speculate near the device limit. One page is at most 1 MiB.
+    // Never speculate near the device limit. One page is at most 2 MiB.
     std::size_t count = 1;
-    if (remaining > 1 && capacity >= kLargeThreshold && capacity <= (512u << 10) &&
+    if (remaining > 1 && capacity <= (512u << 10) &&
         usage.room_bytes() >= (128u << 20))
-      count = std::min<std::size_t>({remaining, kMaxPacketSlots, (1u << 20) / capacity});
+      count = std::min<std::size_t>({remaining, kMaxPacketSlots, (2u << 20) / capacity});
     return activate(create_slot(MemoryTier::kDevice, capacity, device_id, count));
   } catch (const DeviceOOMError&) {
     // OOM 恢复(低频慢路径,全量回收可接受):刷新实际状态(失效 free

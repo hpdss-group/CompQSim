@@ -778,6 +778,28 @@ TEST_CASE("Packet slots share physical pages but release and recycle independent
   CHECK(f.fake->dealloc_calls == 1);
   f.check_identity();
 }
+TEST_CASE("Batched packet pages respect size classes, page limits and headroom",
+          "[memory][contract]") {
+  Fixture f(512 * MIB);
+  auto& m = f.mgr;
+  for (const auto bytes : {64u, 65536u, 131072u}) {
+    HandleGuard first(m, m.try_allocate_device(bytes - 1, kDev, 512, 64));
+    HandleGuard second(m, m.try_allocate_device(bytes, kDev, 512, 63));
+    REQUIRE_FALSE(first.handle.null());
+    REQUIRE_FALSE(second.handle.null());
+    const auto expected = bytes <= 65536 ? 32 * bytes : 2 * MIB;
+    CHECK(f.fake->live_bytes() == expected);
+    CHECK(m.device_read(first.handle) != m.device_read(second.handle));
+    first.reset({});
+    CHECK(m.reclaim_device_idle(kDev) == 0);
+    second.reset({});
+    CHECK(m.reclaim_device_idle(kDev) == expected);
+  }
+  HandleGuard small(m, m.try_allocate_device(17, kDev, 1, 32));
+  CHECK(f.fake->live_bytes() == 64);
+  f.check_identity();
+}
+
 TEST_CASE("Packet page misses retry one slot and respect pressure", "[memory][contract]") {
   Fixture f(512 * MIB);
   auto& m = f.mgr;

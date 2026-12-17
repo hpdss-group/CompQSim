@@ -52,7 +52,7 @@
       if (!live_quote_screen_limit || !(plan.half>0.f)) return plan;
       RateInputWindow views{};
       for (std::size_t i = 0; i < inputs.size(); ++i)
-        views.blocks[i] = reinterpret_cast<const float*>(inputs[i].aos);
+        views.blocks[i] = {inputs[i].aos, inputs[i].real, inputs[i].imaginary};
       constexpr auto offset = RateInputWindow::capacity * sizeof(int);
       const auto records = 4 * inputs.size();
       if (scratch.bytes < offset + records * sizeof(unsigned))
@@ -61,7 +61,8 @@
       auto* sampled_bytes = reinterpret_cast<unsigned*>(static_cast<char*>(scratch.data) + offset);
       std::array<unsigned, 4 * Width> measured{};
       native_codec::detail::submit_rate_probe(views, static_cast<unsigned>(inputs.size()),
-                                         plan.half, topology, sampled_bytes, stream);
+                                         plan.half, topology, sampled_bytes, stream,
+                                         n, workspace_layout == WorkspaceLayout::kAoS);
       checked(hipMemcpyAsync(measured.data(), sampled_bytes, records * sizeof(unsigned),
                              hipMemcpyDeviceToHost, stream), "read rate probe bytes");
       checked(hipStreamSynchronize(stream), "finish native window rate probe");
@@ -74,9 +75,13 @@
           sum+=bytes;
           squares+=bytes*bytes;
         }
-        // Four stratified chunks sample 32 chunks. Keep the raw cap and
-        // count only the common outer envelope in the estimated lower side.
-        estimated+=std::min(8.L*sum,static_cast<long double>(n*sizeof(float2)));
+        // Four stratified chunks sample the block's 4096-scalar chunks;
+        // each sample represents num_chunks/4 chunks (8 at 2^16). Keep the
+        // raw cap and count only the common outer envelope in the
+        // estimated lower side.
+        const long double chunks_per_sample =
+            std::max(1.L, static_cast<long double>(2 * n / 4096) / 4.L);
+        estimated+=std::min(chunks_per_sample*sum,static_cast<long double>(n*sizeof(float2)));
         variance+=(4.L/3.L)*std::max(0.L,squares-sum*sum/4.L);
       }
       const auto lower=estimated+compression::kEnvelopePrefixSize*inputs.size()

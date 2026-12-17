@@ -28,7 +28,7 @@ struct Selection {
 struct ReloadItem {
   const unsigned char* packet;
   unsigned size;
-  float2* output;
+  compqsim::backend::hip::ComplexView output;
 };
 
 namespace device {
@@ -40,12 +40,21 @@ __device__ inline float2 multiply(float2 a, float2 b) {
   return make_float2(fmaf(a.x, b.x, -a.y * b.y), fmaf(a.x, b.y, a.y * b.x));
 }
 
-using Tables = float2[2][2][kByteValues];
+// Byte-sliced factor tables for up to 32 index bits (structure geometry
+// caps at 27 bits, i.e. 4 slices); slices beyond the actual block width
+// are never read by basis().
+using Tables = float2[2][4][kByteValues];
 
-__device__ inline void generate_tables(const Recipe& recipe, Tables& tables) {
-  for (unsigned work = threadIdx.x; work < recipe.count * 2u * kByteValues; work += blockDim.x) {
-    const unsigned term = work / (2u * kByteValues);
-    const unsigned high = (work / kByteValues) % 2u;
+__device__ inline unsigned byte_count(unsigned amplitudes) {
+  unsigned bits = 0;
+  while ((1u << bits) < amplitudes) ++bits;
+  return (bits + 7u) / 8u;
+}
+
+__device__ inline void generate_tables(const Recipe& recipe, Tables& tables, unsigned bytes) {
+  for (unsigned work = threadIdx.x; work < recipe.count * bytes * kByteValues; work += blockDim.x) {
+    const unsigned term = work / (bytes * kByteValues);
+    const unsigned high = (work / kByteValues) % bytes;
     auto bits = (work % kByteValues) << (8u * high);
     bits &= recipe.terms[term].rot_mask;
     float2 f = make_float2(1.f, 0.f);
@@ -60,17 +69,23 @@ __device__ inline void generate_tables(const Recipe& recipe, Tables& tables) {
   __syncthreads();
 }
 
-__device__ inline float2 basis(const Recipe& recipe, const Tables& tables, unsigned term, unsigned i) {
+__device__ inline float2 basis(const Recipe& recipe, const Tables& tables, unsigned term, unsigned i,
+                               unsigned bytes) {
   const auto& t = recipe.terms[term];
   if ((i & t.support_mask) != t.support_value) return make_float2(0.f, 0.f);
-  return multiply(tables[term][0][i & 255u], tables[term][1][i >> 8u]);
+  float2 value = tables[term][0][i & 255u];
+  if (bytes > 1u) value = multiply(value, tables[term][1][(i >> 8u) & 255u]);
+  if (bytes > 2u) value = multiply(value, tables[term][2][(i >> 16u) & 255u]);
+  if (bytes > 3u) value = multiply(value, tables[term][3][(i >> 24u) & 255u]);
+  return value;
 }
 
-__device__ inline float2 evaluate(const Recipe& recipe, const Tables& tables, unsigned i) {
+__device__ inline float2 evaluate(const Recipe& recipe, const Tables& tables, unsigned i,
+                                  unsigned bytes) {
   float2 q = make_float2(0.f, 0.f);
   for (unsigned j = 0; j < recipe.count; ++j) {
     const auto a = recipe.terms[j].coefficient;
-    const float2 b = multiply(make_float2(a.real, a.imag), basis(recipe, tables, j, i));
+    const float2 b = multiply(make_float2(a.real, a.imag), basis(recipe, tables, j, i, bytes));
     q.x += b.x;
     q.y += b.y;
   }
@@ -102,20 +117,21 @@ __device__ inline void reduce(T* lanes, T local) {
 
 
 static __global__ void fit(const float2* input, const Recipe* recipes, const unsigned* needed,
-                           PhaseCandidate* output) {
+                           PhaseCandidate* output, unsigned amplitudes) {
   const unsigned block = blockIdx.x, lane = threadIdx.x;
   if (!needed[block]) return;
   const auto& recipe = recipes[block];
+  const unsigned bytes = byte_count(amplitudes);
   __shared__ Tables tables;
   __shared__ Gram rows[kThreads];
   __shared__ Moments moments[kThreads];
   __shared__ Recipe selected;
-  generate_tables(recipe, tables);
-  const auto* x = input + std::size_t(block) * kBlockComplex;
+  generate_tables(recipe, tables, bytes);
+  const auto* x = input + std::size_t(block) * amplitudes;
   Gram gram{};
-  for (unsigned i = lane; i < kBlockComplex; i += kThreads) {
-    const auto f0 = basis(recipe, tables, 0, i);
-    const auto f1 = recipe.count == 2 ? basis(recipe, tables, 1, i) : make_float2(0.f, 0.f);
+  for (unsigned i = lane; i < amplitudes; i += kThreads) {
+    const auto f0 = basis(recipe, tables, 0, i, bytes);
+    const auto f1 = recipe.count == 2 ? basis(recipe, tables, 1, i, bytes) : make_float2(0.f, 0.f);
     const double a = f0.x, b = f0.y, c = f1.x, d = f1.y;
     const double u = x[i].x, v = x[i].y;
     gram = add(gram, {a*a + b*b, c*c + d*d, a*c + b*d, a*d - b*c,
@@ -141,8 +157,8 @@ static __global__ void fit(const float2* input, const Recipe* recipes, const uns
   }
   __syncthreads();
   Moments result{};
-  for (unsigned i = lane; i < kBlockComplex; i += kThreads) {
-    const float2 q = evaluate(selected, tables, i);
+  for (unsigned i = lane; i < amplitudes; i += kThreads) {
+    const float2 q = evaluate(selected, tables, i, bytes);
     const double a = x[i].x, b = x[i].y, c = q.x, d = q.y;
     result = add(result, {a*a + b*b, c*c + d*d, a*c + b*d, a*d - b*c,
                          (a-c)*(a-c) + (b-d)*(b-d)});
@@ -152,24 +168,23 @@ static __global__ void fit(const float2* input, const Recipe* recipes, const uns
 }
 
 static __global__ void pack(const Selection* selections, unsigned count, unsigned char* out,
-                            unsigned stride, unsigned* faults) {
+                            unsigned stride, unsigned* faults, unsigned amplitudes) {
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count || !selections[i].size) return;
   const auto& row = selections[i];
   auto* p = out + std::size_t(i) * stride;
   std::size_t stored = 0;
   switch (row.kind) {
-    case wire::Kind::Constant: stored = wire::pack_constant(p, stride, kBlockComplex, row.constant); break;
-    case wire::Kind::Sparse: stored = wire::pack_sparse(p, stride, kBlockComplex, row.sparse, row.count); break;
-    case wire::Kind::Phase: stored = wire::pack_phase(p, stride, kBlockComplex, row.phase.terms, row.phase.count); break;
+    case wire::Kind::Constant: stored = wire::pack_constant(p, stride, amplitudes, row.constant); break;
+    case wire::Kind::Sparse: stored = wire::pack_sparse(p, stride, amplitudes, row.sparse, row.count); break;
+    case wire::Kind::Phase: stored = wire::pack_phase(p, stride, amplitudes, row.phase.terms, row.phase.count); break;
     default: break;
   }
   if (stored != row.size) atomicAdd(faults, 1u);
 }
 
-template<unsigned kReloadTiles>
-static __global__ void reload(const ReloadItem* items, unsigned* faults) {
-  static_assert(kBlockComplex % kReloadTiles == 0);
+template<unsigned kReloadTiles, compqsim::WorkspaceLayout Layout>
+static __global__ void reload(const ReloadItem* items, unsigned* faults, unsigned amplitudes) {
   const auto& item = items[blockIdx.x];
   __shared__ wire::PacketView packet;
   __shared__ unsigned ok;
@@ -178,7 +193,7 @@ static __global__ void reload(const ReloadItem* items, unsigned* faults) {
   __shared__ wire::Complex32 constant;
   __shared__ wire::SparseEntry sparse[kMaxSparse];
   if (!threadIdx.x) {
-    ok = wire::parse_packet(item.packet, item.size, kBlockComplex, packet);
+    ok = wire::parse_packet(item.packet, item.size, amplitudes, packet);
     if (!ok) {
       if (blockIdx.y == 0) atomicAdd(faults, 1u);
     }
@@ -192,25 +207,26 @@ static __global__ void reload(const ReloadItem* items, unsigned* faults) {
   }
   __syncthreads();
   if (!ok) return;
-  constexpr unsigned span = kBlockComplex / kReloadTiles;
+  const unsigned span = amplitudes / kReloadTiles;
   const unsigned begin = blockIdx.y * span;
+  const unsigned bytes = byte_count(amplitudes);
   if (packet.kind == wire::Kind::Sparse) {
     for (unsigned i = begin + threadIdx.x; i < begin + span; i += blockDim.x)
-      item.output[i] = make_float2(0.f, 0.f);
+      compqsim::backend::hip::store<Layout>(item.output, i, make_float2(0.f, 0.f));
     __syncthreads();
     if (threadIdx.x < packet.count) {
       const auto entry = sparse[threadIdx.x];
       if (entry.index >= begin && entry.index < begin + span)
-        item.output[entry.index] = make_float2(entry.value.real, entry.value.imag);
+        compqsim::backend::hip::store<Layout>(item.output, entry.index, make_float2(entry.value.real, entry.value.imag));
     }
     return;
   }
-  if (packet.kind == wire::Kind::Phase) generate_tables(recipe, tables);
+  if (packet.kind == wire::Kind::Phase) generate_tables(recipe, tables, bytes);
   for (unsigned i = begin + threadIdx.x; i < begin + span; i += blockDim.x) {
     float2 q = make_float2(0.f, 0.f);
-    if (packet.kind == wire::Kind::Phase) q = evaluate(recipe, tables, i);
+    if (packet.kind == wire::Kind::Phase) q = evaluate(recipe, tables, i, bytes);
     else q = make_float2(constant.real, constant.imag);
-    item.output[i] = q;
+    compqsim::backend::hip::store<Layout>(item.output, i, q);
   }
 }
 

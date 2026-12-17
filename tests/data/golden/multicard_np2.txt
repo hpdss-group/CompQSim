@@ -1,5 +1,5 @@
 GOLDEN1 scenario=alias-rss rank=0 stage=0 block=0 codec=index_template fv=3 scalar=4 amps=65536 plen=24 params=raw digest=fe9d23214a308dc8c0b0dcc00dbd444c1a954c320d80cbb964f5816566519f0e
-GOLDEN1 scenario=alias-rss rank=0 stage=0 block=1 codec=index_template fv=3 scalar=4 amps=65536 plen=24 params=raw digest=fe9d23214a308dc8c0b0dcc00dbd444c1a954c320d80cbb964f5816566519f0e
+GOLDEN1 scenario=alias-rss rank=0 stage=0 block=1 codec=orbit_alias fv=3 scalar=4 amps=65536 plen=0 params=own=0,par=917504,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=alias-rss rank=0 stage=0 block=12 codec=zero fv=3 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=alias-rss rank=0 stage=0 block=13 codec=zero fv=3 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=alias-rss rank=0 stage=0 block=4 codec=zero fv=3 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
@@ -143,7 +143,7 @@ GOLDEN1 scenario=alias-rss rank=1 stage=7 block=7 codec=orbit_alias fv=3 scalar=
 GOLDEN1 scenario=alias-rss rank=1 stage=7 block=9 codec=index_template fv=3 scalar=4 amps=65536 plen=24 params=raw digest=c895df107c21fa07f4091afd70206e5515b0bd7d122cae0c857359632c543df1
 GOLDEN1 scenario=alias-rss rank=1 stage=7 gain=1
 GOLDEN1 scenario=alias-tri rank=0 stage=0 block=0 codec=index_template fv=3 scalar=4 amps=65536 plen=24 params=raw digest=fe9d23214a308dc8c0b0dcc00dbd444c1a954c320d80cbb964f5816566519f0e
-GOLDEN1 scenario=alias-tri rank=0 stage=0 block=1 codec=index_template fv=3 scalar=4 amps=65536 plen=24 params=raw digest=fe9d23214a308dc8c0b0dcc00dbd444c1a954c320d80cbb964f5816566519f0e
+GOLDEN1 scenario=alias-tri rank=0 stage=0 block=1 codec=orbit_alias fv=3 scalar=4 amps=65536 plen=0 params=own=0,par=917504,xor=65535,ph=0 digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=alias-tri rank=0 stage=0 block=12 codec=zero fv=3 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=alias-tri rank=0 stage=0 block=13 codec=zero fv=3 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 GOLDEN1 scenario=alias-tri rank=0 stage=0 block=4 codec=zero fv=3 scalar=4 amps=65536 plen=0 params=zero digest=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
@@ -546,10 +546,10 @@ GOLDEN1 scenario=real-tri rank=0 stage=0 block=8 codec=real_projection fv=3 scal
 GOLDEN1 scenario=real-tri rank=0 stage=0 block=9 codec=real_projection fv=3 scalar=4 amps=65536 plen=36952 params=err=4.9441801820648834e-05 digest=52b622ed575eca20996958ab0696e72e74315fcbfe26a6f0c50a6957abd6959a
 GOLDEN1 scenario=real-tri rank=0 stage=0 gain=0.99976807832717896
 GOLDEN1 scenario=real-tri rank=1 stage=0 gain=0.99976807832717896
-GOLDENSTATS scenario=alias-rss rank=0 aliases=44 cross=44 native_calls=94
-GOLDENSTATS scenario=alias-rss rank=1 aliases=44 cross=44 native_calls=94
-GOLDENSTATS scenario=alias-tri rank=0 aliases=44 cross=44 native_calls=94
-GOLDENSTATS scenario=alias-tri rank=1 aliases=44 cross=44 native_calls=94
+GOLDENSTATS scenario=alias-rss rank=0 aliases=45 cross=44 native_calls=94
+GOLDENSTATS scenario=alias-rss rank=1 aliases=45 cross=44 native_calls=94
+GOLDENSTATS scenario=alias-tri rank=0 aliases=45 cross=44 native_calls=94
+GOLDENSTATS scenario=alias-tri rank=1 aliases=45 cross=44 native_calls=94
 GOLDENSTATS scenario=generic-rss rank=0 aliases=0 cross=0 native_calls=15
 GOLDENSTATS scenario=generic-rss rank=1 aliases=0 cross=0 native_calls=15
 GOLDENSTATS scenario=generic-tri rank=0 aliases=0 cross=0 native_calls=15
@@ -562,7 +562,7 @@ GOLDENSTATS scenario=real-rss rank=0 aliases=0 cross=0 native_calls=16
 GOLDENSTATS scenario=real-rss rank=1 aliases=0 cross=0 native_calls=16
 GOLDENSTATS scenario=real-tri rank=0 aliases=0 cross=0 native_calls=16
 GOLDENSTATS scenario=real-tri rank=1 aliases=0 cross=0 native_calls=16
-GOLDENTRIAL scenario=alias-rss rank=0 stage=0 l2=0 angle=0 lognorm=0 exact=0 stored=368
+GOLDENTRIAL scenario=alias-rss rank=0 stage=0 l2=0 angle=0 lognorm=0 exact=0 stored=365
 GOLDENTRIAL scenario=alias-rss rank=0 stage=1 l2=0 angle=0 lognorm=0 exact=0 stored=416
 GOLDENTRIAL scenario=alias-rss rank=0 stage=2 l2=0 angle=0 lognorm=0 exact=0 stored=500
 GOLDENTRIAL scenario=alias-rss rank=0 stage=3 l2=0 angle=0 lognorm=0 exact=0 stored=680
@@ -570,7 +570,7 @@ GOLDENTRIAL scenario=alias-rss rank=0 stage=4 l2=0 angle=0 lognorm=0 exact=0 sto
 GOLDENTRIAL scenario=alias-rss rank=0 stage=5 l2=0 angle=0 lognorm=0 exact=0 stored=680
 GOLDENTRIAL scenario=alias-rss rank=0 stage=6 l2=0 angle=0 lognorm=0 exact=0 stored=680
 GOLDENTRIAL scenario=alias-rss rank=0 stage=7 l2=0 angle=0 lognorm=0 exact=0 stored=680
-GOLDENTRIAL scenario=alias-rss rank=1 stage=0 l2=0 angle=0 lognorm=0 exact=0 stored=368
+GOLDENTRIAL scenario=alias-rss rank=1 stage=0 l2=0 angle=0 lognorm=0 exact=0 stored=365
 GOLDENTRIAL scenario=alias-rss rank=1 stage=1 l2=0 angle=0 lognorm=0 exact=0 stored=416
 GOLDENTRIAL scenario=alias-rss rank=1 stage=2 l2=0 angle=0 lognorm=0 exact=0 stored=500
 GOLDENTRIAL scenario=alias-rss rank=1 stage=3 l2=0 angle=0 lognorm=0 exact=0 stored=680
@@ -578,7 +578,7 @@ GOLDENTRIAL scenario=alias-rss rank=1 stage=4 l2=0 angle=0 lognorm=0 exact=0 sto
 GOLDENTRIAL scenario=alias-rss rank=1 stage=5 l2=0 angle=0 lognorm=0 exact=0 stored=680
 GOLDENTRIAL scenario=alias-rss rank=1 stage=6 l2=0 angle=0 lognorm=0 exact=0 stored=680
 GOLDENTRIAL scenario=alias-rss rank=1 stage=7 l2=0 angle=0 lognorm=0 exact=0 stored=680
-GOLDENTRIAL scenario=alias-tri rank=0 stage=0 l2=0 angle=0 lognorm=0 exact=0 stored=368
+GOLDENTRIAL scenario=alias-tri rank=0 stage=0 l2=0 angle=0 lognorm=0 exact=0 stored=365
 GOLDENTRIAL scenario=alias-tri rank=0 stage=1 l2=0 angle=0 lognorm=0 exact=0 stored=416
 GOLDENTRIAL scenario=alias-tri rank=0 stage=2 l2=0 angle=0 lognorm=0 exact=0 stored=500
 GOLDENTRIAL scenario=alias-tri rank=0 stage=3 l2=0 angle=0 lognorm=0 exact=0 stored=680
@@ -586,7 +586,7 @@ GOLDENTRIAL scenario=alias-tri rank=0 stage=4 l2=0 angle=0 lognorm=0 exact=0 sto
 GOLDENTRIAL scenario=alias-tri rank=0 stage=5 l2=0 angle=0 lognorm=0 exact=0 stored=680
 GOLDENTRIAL scenario=alias-tri rank=0 stage=6 l2=0 angle=0 lognorm=0 exact=0 stored=680
 GOLDENTRIAL scenario=alias-tri rank=0 stage=7 l2=0 angle=0 lognorm=0 exact=0 stored=680
-GOLDENTRIAL scenario=alias-tri rank=1 stage=0 l2=0 angle=0 lognorm=0 exact=0 stored=368
+GOLDENTRIAL scenario=alias-tri rank=1 stage=0 l2=0 angle=0 lognorm=0 exact=0 stored=365
 GOLDENTRIAL scenario=alias-tri rank=1 stage=1 l2=0 angle=0 lognorm=0 exact=0 stored=416
 GOLDENTRIAL scenario=alias-tri rank=1 stage=2 l2=0 angle=0 lognorm=0 exact=0 stored=500
 GOLDENTRIAL scenario=alias-tri rank=1 stage=3 l2=0 angle=0 lognorm=0 exact=0 stored=680

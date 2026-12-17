@@ -181,12 +181,19 @@ NativeReloadResult reload_native_batches(
           throw std::runtime_error("Invalid native batch packet at slot " + std::to_string(packet));
   }
 
+  // Decode singleton slots into their decoded scratch first, exactly like
+  // batched slots, so a failing singleton (a 2+1 split's tail packet)
+  // cannot leave an earlier slot's scatter already published. Only after
+  // every slot has decoded successfully does the scatter below publish,
+  // batched and singleton alike.
+  for (std::size_t i = 0; i < kWorkerSlots; ++i) {
+    if (!counts[i] || batched(i)) continue;
+    auto plane = batches[i].planes[0];
+    plane.output = static_cast<float*>(slots[i]->decoded.data);
+    decode_singleton(plane);
+  }
   for (std::size_t i = 0; i < kWorkerSlots; ++i) {
     if (!counts[i]) continue;
-    if (!batched(i)) {
-      decode_singleton(batches[i].planes[0]);
-      continue;
-    }
     const auto* decoded = static_cast<const float*>(slots[i]->decoded.data);
     hipLaunchKernelGGL((scatter_native_reload<Width>), dim3(counts[i], stripes), dim3(kThreads),
                        0, stream, batches[i], decoded, native_values);

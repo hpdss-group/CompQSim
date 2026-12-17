@@ -87,6 +87,21 @@ struct TemplateHintRecipe {
   std::vector<TemplateHintTerm> terms;
 };
 
+// The one separability rule shared by hint parsing and template
+// specialization: within a block of the given width, the phase bits that
+// are neither fixed by the term's support mask nor by the block index are
+// "free". A phase is separable (representable as one per-bit rotation)
+// exactly when it has at most one free bit; specialization formerly took
+// only the lowest free bit, silently dropping the others.
+inline std::uint64_t template_phase_vary_mask(std::uint64_t mask,
+                                              std::uint64_t support_mask,
+                                              std::size_t block_qubits) {
+  if (block_qubits >= 64) return mask & ~support_mask;
+  const std::uint64_t local_mask =
+      block_qubits == 0 ? 0 : ((std::uint64_t{1} << block_qubits) - 1);
+  return mask & local_mask & ~support_mask;
+}
+
 struct TemplateHintsParse {
   bool ok = true;
   std::string error;
@@ -99,9 +114,19 @@ struct TemplateHintsParse {
 // stage (stage_cuts[i] = stage i's last_op from the execution plan), use
 // only bits within both the recipe qubit space and the circuit, and consume
 // the whole file (a trailing partial record is an error). All masks are
-// uint64_t, so a 32-qubit recipe cannot shift out of range.
+// uint64_t, so a 32-qubit recipe cannot shift out of range. Phase
+// separability is judged at the actual block width (block_qubits, threaded
+// from the execution plan by the production caller; the historical default
+// of 16 is retained only for geometry-free callers).
+// The trailing-argument and geometry-first overloads share one parser.
 TemplateHintsParse parse_template_hints(const std::string& path,
                                         std::size_t num_qubits,
+                                        const std::vector<std::size_t>& stage_cuts,
+                                        std::size_t block_qubits = 16);
+// Geometry-first overload with the same contract.
+TemplateHintsParse parse_template_hints(const std::string& path,
+                                        std::size_t num_qubits,
+                                        std::size_t block_qubits,
                                         const std::vector<std::size_t>& stage_cuts);
 
 std::uint64_t combine_startup_digest(std::uint64_t a, std::uint64_t b);

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <climits>
+#include <memory>
 #include "backend/hip/codec/engine/bit_packets.hpp"
+#include "backend/hip/complex_view.hpp"
 #include "backend/hip/codec/engine/batch_backend.hpp"
 #include "backend/hip/codec/engine/dither_grid.hpp"
 
@@ -21,12 +23,27 @@ using pinned::raw_block;
 using pinned::zero_block;
 
 constexpr unsigned kChunkScalars = pinned::kChunkScalars;
-constexpr unsigned kBlockScalars = 2u << 15u;
-constexpr unsigned kBlockBytes = kBlockScalars * sizeof(float);
-constexpr unsigned kChunksPerBlock = kBlockScalars / kChunkScalars;
-constexpr unsigned kNativeHeaderBytes = 16u + 2u * kChunksPerBlock;
-constexpr unsigned kStride = (kBlockBytes + kNativeHeaderBytes + 7u) & ~7u;
-static_assert(kBlockBytes == 262144 && kChunksPerBlock == 16 && kNativeHeaderBytes == 48);
+
+// Runtime geometry derived from the actual block amplitude count: one
+// FP32 scalar per complex amplitude in kChunkScalars-scalar subchunks.
+// At 2^16 amplitudes this reproduces the historical 16-subchunk,
+// 48-byte-header, 262144-byte layout exactly.
+struct Geometry {
+  unsigned amplitudes = 0;
+  unsigned chunks = 0;
+  unsigned block_bytes = 0;
+  unsigned header_bytes = 0;
+  unsigned stride = 0;
+};
+__host__ __device__ inline Geometry geometry_for(unsigned amplitudes) {
+  Geometry g;
+  g.amplitudes = amplitudes;
+  g.chunks = amplitudes / kChunkScalars;
+  g.block_bytes = amplitudes * sizeof(float);
+  g.header_bytes = 16u + 2u * g.chunks;
+  g.stride = (g.block_bytes + g.header_bytes + 7u) & ~7u;
+  return g;
+}
 
 struct DecodeItem {
   const byte* payload;
@@ -38,7 +55,7 @@ struct RealDecodeItem {
   const byte* packet;
   unsigned length;
   float bound;
-  float2* output;
+  ComplexView output;
 };
 
 struct PackRecord {
@@ -47,43 +64,43 @@ struct PackRecord {
 };
 
 __global__ void make_headers(Chunk* chunks, Block* blocks, byte* packets, float bound,
-                             const unsigned* preview_raw_masks, PackRecord* packed) {
-  auto* own = chunks + std::size_t(blockIdx.x) * kChunksPerBlock;
-  auto* packet = packets + std::size_t(blockIdx.x) * kStride;
-  unsigned end = kNativeHeaderBytes, nonzero = 0, raw_mask = 0;
-  for (unsigned i = 0; i < kChunksPerBlock; ++i) {
+                             const byte* preview_raw_flags, PackRecord* packed, Geometry g) {
+  auto* own = chunks + std::size_t(blockIdx.x) * g.chunks;
+  auto* packet = packets + std::size_t(blockIdx.x) * g.stride;
+  unsigned end = g.header_bytes, nonzero = 0, raw_mismatch = 0;
+  for (unsigned i = 0; i < g.chunks; ++i) {
     own[i].offset = end;
     end += own[i].length;
     nonzero |= own[i].nonzero;
-    raw_mask |= unsigned(own[i].length == CS) << i;
+    raw_mismatch |= unsigned(own[i].length == CS) !=
+        (preview_raw_flags[std::size_t(blockIdx.x) * g.chunks + i] != 0);
   }
   Block block;
   if (!nonzero) {
     block = {0u, zero_block};
-  } else if (end + pinned::kParameterBytes >= kBlockBytes) {
-    block = {kBlockBytes, raw_block};
+  } else if (end + pinned::kParameterBytes >= g.block_bytes) {
+    block = {g.block_bytes, raw_block};
   } else {
     block = {end, native_block};
     auto* header = reinterpret_cast<unsigned long long*>(packet);
-    header[0] = kBlockBytes;
+    header[0] = g.block_bytes;
     header[1] = __float_as_uint(bound);
     auto* directory = reinterpret_cast<unsigned short*>(packet + 16u);
-    for (unsigned i = 0; i < kChunksPerBlock; ++i) directory[i] = own[i].length;
+    for (unsigned i = 0; i < g.chunks; ++i) directory[i] = own[i].length;
   }
   blocks[blockIdx.x] = block;
-  packed[blockIdx.x] = {block, unsigned(block.kind == native_block &&
-                                       raw_mask != preview_raw_masks[blockIdx.x])};
+  packed[blockIdx.x] = {block, unsigned(block.kind == native_block && raw_mismatch)};
 }
 
 __global__ void compact(const float* original, const byte* scratch, const Chunk* chunks,
-                        const Block* blocks, byte* packets) {
-  const auto parent = blockIdx.x / kChunksPerBlock;
-  const auto local = blockIdx.x % kChunksPerBlock;
+                        const Block* blocks, byte* packets, Geometry g) {
+  const auto parent = blockIdx.x / g.chunks;
+  const auto local = blockIdx.x % g.chunks;
   const auto block = blocks[parent];
   if (block.kind == zero_block) return;
   const auto chunk = chunks[blockIdx.x];
   const auto offset = std::size_t(blockIdx.x) * CS;
-  auto* packet = packets + std::size_t(parent) * kStride;
+  auto* packet = packets + std::size_t(parent) * g.stride;
   const bool raw = block.kind == raw_block;
   const auto* source = raw ? reinterpret_cast<const byte*>(original) : scratch;
   auto* dest = packet + (raw ? local * CS : chunk.offset);
@@ -148,8 +165,9 @@ __device__ unsigned rice_chunk_quote(const unsigned* words, RicePlan* plans, uns
 // Validate before emitting any output. Each wave handles a whole Rice group.
 // Expanding back to labels before dgrid_value preserves signed shifts, the
 // literal-zero sentinel, escaping, and FP32 addition and multiplication.
-__device__ __forceinline__ void store_real_decode(float2* aos,unsigned item,float q) {
-  aos[item]=make_float2(q,0.f);
+template<WorkspaceLayout Layout>
+__device__ __forceinline__ void store_real_decode(ComplexView destination,unsigned item,float q) {
+  store<Layout>(destination,item,make_float2(q,0.f));
 }
 
 
@@ -177,9 +195,10 @@ __device__ inline float fast_real_dither_value(unsigned word,float step,
   return float((double(k)-fast_real_dither_offset(grid,local))*double(step));
 }
 
+template<WorkspaceLayout Layout>
 __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
     native_codec::detail::DGrid grid,unsigned first,unsigned short* positions,
-    unsigned* failures,float2* aos) {
+    unsigned* failures,ComplexView aos) {
   const unsigned group_index=threadIdx.x/64u,lane=threadIdx.x%64u;
   RiceGroup group{};
   bool invalid=!rice_group<false>(packet,size,group_index,group);
@@ -244,7 +263,7 @@ __device__ void decode_rice_dither(const byte* packet,unsigned size,float step,
   for (unsigned i=0;i<8u;++i) {
     const unsigned item=group_index*batch_rice_group+group_first+i;
     const float q=fast_real_dither_value(labels[i],step,grid,first+item);
-    store_real_decode(aos,item,q);
+    store_real_decode<Layout>(aos,item,q);
   }
 }
 
@@ -264,20 +283,19 @@ __device__ inline void save_real_rice_plan(QuotedRicePlan& slot,const RicePlan* 
   if (!lane) slot.bytes=bytes;
 }
 
-// The selected tag in measure_real_dither identifies exactly the plan that
-// was quoted for these words. Stock and Raw keep their existing emitter.
+// The per-subchunk flags and per-block mode byte written by
+// measure_real_dither identify exactly the plan that was quoted for these
+// words. Stock and Raw keep their existing emitter.
 __global__ __launch_bounds__(TPB) void pack_cached_real_rice_chunks(
     const float* input,const unsigned* labels,byte* scratch,Chunk* chunks,
-    const unsigned* selected,const RealRicePlanCache* cache) {
+    const byte* selected,const byte* modes,const RealRicePlanCache* cache,Geometry g) {
   __shared__ unsigned long long work[3*(CS/sizeof(unsigned long long))];
-  const auto local=blockIdx.x%kChunksPerBlock;
-  const auto mask=selected[blockIdx.x/kChunksPerBlock];
-  if (!(mask&(1u<<local))) {
+  if (!selected[blockIdx.x]) {
     pinned::pack_chunk_body(input,labels,scratch,chunks,work);
     return;
   }
   const auto& options=cache[blockIdx.x];
-  const auto& plan=(mask&0x80000000u) ? options.unmixed : options.mixed;
+  const auto& plan=modes[blockIdx.x/g.chunks] ? options.unmixed : options.mixed;
   __shared__ RicePlan groups[batch_rice_groups];
   if (threadIdx.x<batch_rice_groups) groups[threadIdx.x]=plan.groups[threadIdx.x];
   auto* words=reinterpret_cast<unsigned*>(work);
@@ -288,25 +306,26 @@ __global__ __launch_bounds__(TPB) void pack_cached_real_rice_chunks(
   if (!threadIdx.x) chunks[blockIdx.x]={plan.bytes,1u,0u};
 }
 
-// Device buffers reserve one 262144-byte scratch slice and one kStride
-// packet slot per parent block, 16 Chunk records and one Block summary.
+// Device buffers reserve one block_bytes scratch slice and one stride
+// packet slot per parent block, chunks Chunk records and one Block summary.
 inline void pack_labels(const float* input, const std::uint32_t* symbols, unsigned blocks,
                         float bound, byte* scratch, Chunk* chunks, Block* results, byte* packets,
-                        const unsigned* preview_raw_masks, PackRecord* packed, hipStream_t stream,
-                        const unsigned* rice_masks, const RealRicePlanCache* plans) {
+                        const byte* preview_raw_flags, PackRecord* packed, hipStream_t stream,
+                        const byte* rice_flags, const byte* rice_modes,
+                        const RealRicePlanCache* plans, Geometry g) {
   pinned::validate_bound(bound);
-  if (!input || !symbols || !blocks || blocks > UINT_MAX / kChunksPerBlock ||
-      !scratch || !chunks || !results || !packets || !preview_raw_masks || !packed)
+  if (!input || !symbols || !blocks || (g.chunks && blocks > UINT_MAX / g.chunks) ||
+      !scratch || !chunks || !results || !packets || !preview_raw_flags || !packed)
     throw std::invalid_argument("Real codec needs complete blocks and scratch");
-  const auto count = blocks * kChunksPerBlock;
-  if (!rice_masks || !plans)
-    throw std::invalid_argument("Real codec needs rice masks and cached plans");
+  const auto count = blocks * g.chunks;
+  if (!rice_flags || !rice_modes || !plans)
+    throw std::invalid_argument("Real codec needs rice flags and cached plans");
   hipLaunchKernelGGL(pack_cached_real_rice_chunks,dim3(count),dim3(TPB),0,stream,
-                    input,symbols,scratch,chunks,rice_masks,plans);
+                    input,symbols,scratch,chunks,rice_flags,rice_modes,plans,g);
   hipLaunchKernelGGL(native_real_codec::make_headers, dim3(blocks), dim3(1), 0, stream,
-                     chunks, results, packets, bound, preview_raw_masks, packed);
+                     chunks, results, packets, bound, preview_raw_flags, packed, g);
   hipLaunchKernelGGL(native_real_codec::compact, dim3(count), dim3(256), 0, stream,
-                     input, scratch, chunks, results, packets);
+                     input, scratch, chunks, results, packets, g);
   pinned::check(hipGetLastError());
 }
 
@@ -316,72 +335,189 @@ __device__ inline unsigned long long read_word(const byte* p, unsigned width) {
   return word;
 }
 
+// Per-packet directory parse results shared by every subchunk decode block.
+// Parsing the directory once per packet (parse_real_packets) replaces the
+// former per-subchunk rescan, whose cost grew quadratically with the
+// subchunk count (65536 subchunks at b=28).
+// Plain aggregates: HIP does not support initializing __shared__ objects,
+// so no default member initializers here.
+struct ChunkInfo {
+  unsigned start, size, rice;
+};
+struct PacketInfo {
+  unsigned valid, grid_a, grid_b, zero_component, grid_on, grid_mixed;
+};
+
+// One block per packet; the block's threads cooperatively validate every
+// directory entry and prefix-sum the chunk starts (segment scan: each
+// thread owns one contiguous segment, thread 0 scans the segment sums).
+template<WorkspaceLayout Layout>
+__global__ __launch_bounds__(TPB) void parse_real_packets(const RealDecodeItem* real_items,
+                                                          ChunkInfo* chunks_out,
+                                                          PacketInfo* infos, Geometry g) {
+  __shared__ unsigned seg_sums[TPB];
+  __shared__ unsigned seg_offsets[TPB];
+  __shared__ unsigned seg_valid[TPB];
+  __shared__ unsigned seg_rice[TPB];
+  __shared__ unsigned shared_valid, shared_tagged;
+  __shared__ PacketInfo shared_info;
+  const auto parent = blockIdx.x;
+  const auto real = real_items[parent];
+  const auto* packet = real.packet;
+  const bool raw = real.length == g.block_bytes;
+  if (!threadIdx.x) {
+    PacketInfo info{};
+    bool valid = Layout == WorkspaceLayout::kAoS ? real.output.aos != nullptr
+                                                 : real.output.real && real.output.imaginary;
+    bool tagged = false;
+    if (raw) {
+      valid &= packet && real.length == g.block_bytes;
+    } else {
+      valid &= packet && real.length > g.header_bytes && real.length < g.block_bytes &&
+               real.bound >= FLT_MIN && real.bound <= FLT_MAX / 2.f;
+      if (valid) {
+        const auto marker = read_word(packet, 4);
+        const auto grid = native_codec::detail::dgrid_read(packet);
+        info = {0u, grid.a, grid.b, grid.zero_component, grid.on ? 1u : 0u,
+                grid.mixed ? 1u : 0u};
+        if (grid.on) {
+          // Same masked rule as the host validators: the header carries
+          // only the low 28 bits of the raw extent.
+          valid = (marker & native_codec::detail::dgrid_bytes_mask) ==
+                      (g.block_bytes & native_codec::detail::dgrid_bytes_mask) &&
+                  (marker & native_codec::detail::dgrid_on) != 0 &&
+                  grid.a < 2147483647u && grid.b < 2147483647u &&
+                  read_word(packet + 8u, 4) == __float_as_uint(real.bound);
+          tagged = (read_word(packet + 12u, 4) >> 31u) != 0u;
+        } else {
+          valid = read_word(packet, 8) == g.block_bytes &&
+                  read_word(packet + 8u, 8) == __float_as_uint(real.bound);
+        }
+      } else if (packet && real.length >= 16u) {
+        const auto grid = native_codec::detail::dgrid_read(packet);
+        info = {0u, grid.a, grid.b, grid.zero_component, grid.on ? 1u : 0u,
+                grid.mixed ? 1u : 0u};
+      }
+    }
+    info.valid = valid ? 1u : 0u;
+    shared_info = info;
+    shared_valid = valid ? 1u : 0u;
+    shared_tagged = tagged ? 1u : 0u;
+  }
+  __syncthreads();
+  auto* base = chunks_out + std::size_t(parent) * g.chunks;
+  if (raw) {
+    for (unsigned i = threadIdx.x; i < g.chunks; i += TPB)
+      base[i] = {i * CS, CS, 0u};
+    if (!threadIdx.x) infos[parent] = shared_info;
+    return;
+  }
+  if (!shared_valid) {
+    if (!threadIdx.x) infos[parent] = shared_info;
+    return;
+  }
+  const unsigned seg = (g.chunks + TPB - 1) / TPB;
+  const unsigned begin = threadIdx.x * seg;
+  const unsigned end = begin + seg < g.chunks ? begin + seg : g.chunks;
+  unsigned sum = 0, valid = 1, any_rice = 0;
+  for (unsigned i = begin; i < end; ++i) {
+    const auto entry = unsigned(read_word(packet + 16u + 2u * i, 2));
+    const auto length = entry & batch_extent_mask;
+    const bool coded_rice = (entry & batch_rice_bit) != 0u;
+    const bool entry_valid = length >= 2u && length <= CS &&
+                             (!coded_rice || (shared_tagged && length >= batch_rice_min &&
+                                              length < CS));
+    valid &= entry_valid ? 1u : 0u;
+    any_rice |= coded_rice ? 1u : 0u;
+    base[i] = {0u, length, coded_rice ? 1u : 0u};
+    sum += length;
+  }
+  seg_sums[threadIdx.x] = sum;
+  seg_valid[threadIdx.x] = valid;
+  seg_rice[threadIdx.x] = any_rice;
+  __syncthreads();
+  if (!threadIdx.x) {
+    unsigned running = g.header_bytes, all_valid = shared_valid, has_rice = 0;
+    for (unsigned t = 0; t < TPB; ++t) {
+      seg_offsets[t] = running;
+      running += seg_sums[t];
+      all_valid &= seg_valid[t];
+      has_rice |= seg_rice[t];
+    }
+    shared_valid = all_valid && running == real.length &&
+                           (shared_tagged != 0) == (has_rice != 0)
+                       ? 1u
+                       : 0u;
+  }
+  __syncthreads();
+  unsigned running = seg_offsets[threadIdx.x];
+  for (unsigned i = begin; i < end; ++i) {
+    base[i].start = running;
+    running += base[i].size;
+  }
+  if (!threadIdx.x) {
+    shared_info.valid = shared_valid;
+    infos[parent] = shared_info;
+  }
+}
+
+template<WorkspaceLayout Layout>
 __global__ __launch_bounds__(TPB) void decode_chunks(const RealDecodeItem* real_items,
-                                                    unsigned* failures) {
+                                                     const ChunkInfo* chunk_infos,
+                                                     const PacketInfo* packet_infos,
+                                                    unsigned* failures, Geometry g) {
   __shared__ unsigned long long work[3 * (CS / sizeof(unsigned long long))];
   auto* in = reinterpret_cast<byte*>(work);
   auto* out = in + CS;
   auto* temp = out + CS;
-  const auto local = blockIdx.x % kChunksPerBlock;
-  const auto parent=blockIdx.x/kChunksPerBlock;
+  const auto local = blockIdx.x % g.chunks;
+  const auto parent=blockIdx.x/g.chunks;
   const auto real=real_items[parent];
-  const auto kind=real.length==kBlockBytes ? raw_block : native_block;
-  DecodeItem item{real.packet,{real.length,kind},real.bound};
-  float2* aos=real.output;
+  DecodeItem item{real.packet,{real.length,raw_block},real.bound};
+  ComplexView destination=real.output;
   const auto* packet = item.payload;
-  const auto block = item.block;
+  // The directory was parsed once per packet by parse_real_packets; this
+  // block only reads its own chunk record and the packet verdict.
+  __shared__ unsigned shared_start, shared_size;
+  __shared__ bool shared_rice, shared_valid;
+  __shared__ unsigned shared_grid_a, shared_grid_b, shared_zero_component;
+  __shared__ bool shared_grid_on, shared_grid_mixed;
   unsigned start = 0, size = 0;
   native_codec::detail::DGrid grid{};
-  bool tagged=false,rice=false,has_rice=false;
-  bool valid = aos!=nullptr;
-  if (block.kind == native_block) {
-    valid &= packet && block.stored > kNativeHeaderBytes && block.stored < kBlockBytes &&
-        item.bound >= FLT_MIN && item.bound <= FLT_MAX / 2.f;
-    if (valid) {
-      const auto marker=read_word(packet,4);
-      grid=native_codec::detail::dgrid_read(packet);
-      if (grid.on) {
-        valid=(marker|native_codec::detail::dgrid_mixed)==
-            (kBlockBytes | native_codec::detail::dgrid_on | native_codec::detail::dgrid_mixed) &&
-            grid.a<2147483647u && grid.b<2147483647u &&
-            read_word(packet+8u,4)==__float_as_uint(item.bound);
-        tagged=(read_word(packet+12u,4)>>31u)!=0u;
-      } else {
-        valid = read_word(packet, 8) == kBlockBytes &&
-            read_word(packet + 8u, 8) == __float_as_uint(item.bound);
-      }
-      unsigned end = kNativeHeaderBytes;
-      for (unsigned i = 0; i < kChunksPerBlock; ++i) {
-        const auto entry=unsigned(read_word(packet+16u+2u*i,2));
-        const auto length=entry&batch_extent_mask;
-        const bool coded_rice=(entry&batch_rice_bit)!=0u;
-        valid &= length>=2u && length<=CS && (!coded_rice || (tagged && length>=batch_rice_min && length<CS));
-        has_rice |= coded_rice;
-        if (i == local) {
-          rice=coded_rice;
-          start = end;
-          size = length;
-        }
-        end += length;
-      }
-      valid &= end == block.stored && tagged==has_rice;
-    }
-  } else if (block.kind == raw_block) {
-    valid &= packet && block.stored == kBlockBytes;
-    start = local * CS;
-    size = CS;
-  } else {
-    valid &= block.kind == zero_block && block.stored == 0u;
+  bool rice = false;
+  if (!threadIdx.x) {
+    const auto info = packet_infos[parent];
+    const auto chunk = chunk_infos[std::size_t(parent) * g.chunks + local];
+    start = chunk.start;
+    size = chunk.size;
+    rice = chunk.rice != 0;
+    grid = {info.grid_a, info.grid_b, info.grid_on != 0, info.grid_mixed != 0,
+            info.zero_component};
+    shared_start = start;
+    shared_size = size;
+    shared_rice = rice;
+    shared_valid = info.valid != 0;
+    shared_grid_a = grid.a;
+    shared_grid_b = grid.b;
+    shared_grid_on = grid.on;
+    shared_grid_mixed = grid.mixed;
+    shared_zero_component = grid.zero_component;
   }
-  if (!valid) {
+  __syncthreads();
+  start = shared_start;
+  size = shared_size;
+  rice = shared_rice;
+  grid = {shared_grid_a, shared_grid_b, shared_grid_on, shared_grid_mixed,
+          shared_zero_component};
+  if (!shared_valid) {
     if (!threadIdx.x) atomicAdd(failures, 1u);
     return;
   }
 
-  aos+=local*kChunkScalars;
+  destination = offset_view(destination, std::size_t(local) * kChunkScalars);
   if (rice) {
-    decode_rice_dither(packet+start,size,2.f*item.bound,grid,local*kChunkScalars,
-        reinterpret_cast<unsigned short*>(work),failures,aos);
+    decode_rice_dither<Layout>(packet+start,size,2.f*item.bound,grid,local*kChunkScalars,
+        reinterpret_cast<unsigned short*>(work),failures,destination);
     return;
   }
   const bool coded = size && size < CS;
@@ -411,20 +547,43 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const RealDecodeItem* real_
         : pinned::decode_label(symbols[i],item.bound);
     else if (size) q=__uint_as_float(
         static_cast<unsigned>(read_word(packet+start+sizeof(float)*i,sizeof(float))));
-    store_real_decode(aos,i,q);
+    store_real_decode<Layout>(destination,i,q);
   }
 }
 
 // The caller checks the common failure counter before any gates use the window.
 // A rejected chunk does not load beyond its structural extent or publish its
 // own values. Other chunks may finish before the caller reports the failure.
-inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned* failures,hipStream_t stream) {
+inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned* failures,
+                            hipStream_t stream, Geometry g, WorkspaceLayout layout,
+                            ChunkInfo* chunk_scratch = nullptr,
+                            PacketInfo* packet_scratch = nullptr) {
   if (!count) return;
-  if (!items || !failures || count>UINT_MAX/kChunksPerBlock)
+  if (!items || !failures || !g.chunks || count>UINT_MAX/g.chunks)
     throw std::invalid_argument("Real codec needs device decode items and a failure counter");
-  hipLaunchKernelGGL(native_real_codec::decode_chunks,dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
-                     items,failures);
-  pinned::check(hipGetLastError());
+  // Persistent caller-owned scratch (Workspace) avoids a per-call allocation;
+  // the fallback keeps the historical entry point working standalone.
+  std::unique_ptr<pinned::Device<ChunkInfo>> chunk_fallback;
+  std::unique_ptr<pinned::Device<PacketInfo>> packet_fallback;
+  if (!chunk_scratch || !packet_scratch) {
+    chunk_fallback = std::make_unique<pinned::Device<ChunkInfo>>(std::size_t(count) * g.chunks);
+    packet_fallback = std::make_unique<pinned::Device<PacketInfo>>(count);
+    chunk_scratch = chunk_fallback->data;
+    packet_scratch = packet_fallback->data;
+  }
+  const auto launch = [&](auto layout_tag) {
+    constexpr auto layout_value = decltype(layout_tag)::value;
+    hipLaunchKernelGGL((native_real_codec::parse_real_packets<layout_value>),
+                       dim3(count),dim3(TPB),0,stream,items,chunk_scratch,packet_scratch,g);
+    pinned::check(hipGetLastError());
+    hipLaunchKernelGGL((native_real_codec::decode_chunks<layout_value>),
+                       dim3(count*g.chunks),dim3(TPB),0,stream,items,chunk_scratch,
+                       packet_scratch,failures,g);
+    pinned::check(hipGetLastError());
+  };
+  if (layout == WorkspaceLayout::kAoS) launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
+  else launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
+  if (packet_fallback) pinned::check(hipStreamSynchronize(stream));
 }
 
 }  // namespace compqsim::backend::hip::native_real_codec

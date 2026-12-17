@@ -134,8 +134,7 @@ void validate_block_meta(const BlockMeta& meta) {
   const std::uint64_t raw = std::uint64_t(meta.amplitude_count) * 8;
   if (meta.codec == kCodecOrbitAlias) {
     const auto* alias = std::get_if<OrbitAliasParams>(&meta.params);
-    if (!alias || meta.amplitude_count > (1u << 16) ||
-        !is_power_of_two(meta.amplitude_count) || meta.payload_len ||
+    if (!alias || !is_power_of_two(meta.amplitude_count) || meta.payload_len ||
         alias->owner >= (std::uint64_t{1} << 32) || alias->parity >= (std::uint64_t{1} << 32) ||
         alias->local_xor >= meta.amplitude_count || alias->phase > 3)
       throw_invalid("invalid orbit alias metadata");
@@ -152,25 +151,25 @@ void validate_block_meta(const BlockMeta& meta) {
     return;
   }
   if (meta.codec == kCodecTemplate) {
-    if (meta.amplitude_count != template_wire::kMaxAmplitudes ||
+    if (!template_wire::detail::valid_amplitude_count(meta.amplitude_count) ||
         !std::holds_alternative<RawParams>(meta.params) ||
         meta.payload_len < template_wire::kConstantPacketBytes ||
-        meta.payload_len > template_wire::phase_packet_bytes(2))
-      throw_invalid("invalid b16 template metadata");
+        meta.payload_len > template_wire::phase_packet_bytes(2, meta.amplitude_count))
+      throw_invalid("invalid template metadata");
     return;
   }
   if (is_real_projection_codec(meta.codec)) {
     const auto* params = std::get_if<InterleavedParams>(&meta.params);
-    if (meta.amplitude_count != real_wire::amplitudes || !params ||
+    if (!real_wire::valid_amplitude_count(meta.amplitude_count) || !params ||
         !valid_bound(params->error_bound) ||
-        meta.payload_len < real_wire::minimum_bytes ||
-        meta.payload_len > real_wire::raw_bytes)
-      throw_invalid("invalid b16 real-only block metadata");
+        meta.payload_len < real_wire::minimum_bytes_for(meta.amplitude_count) ||
+        meta.payload_len > real_wire::raw_bytes_for(meta.amplitude_count))
+      throw_invalid("invalid real-only block metadata");
     return;
   }
   const auto* params = std::get_if<InterleavedParams>(&meta.params);
   if (!is_lossy_codec(meta.codec) || !params) throw_invalid("invalid native block metadata");
-  if (!is_power_of_two(meta.amplitude_count) || meta.amplitude_count > (1u << 27))
+  if (!is_power_of_two(meta.amplitude_count) || meta.amplitude_count > (1u << 28))
     throw_invalid("native block amplitude count is not a supported power of two");
   if (!valid_bound(params->error_bound))
     throw_invalid("invalid native error bound");
@@ -204,7 +203,7 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
   if (is_real_projection_codec(meta.codec)) {
     const auto bound = float(std::get<InterleavedParams>(meta.params).error_bound);
     const auto* data = reinterpret_cast<const unsigned char*>(payload);
-    if (!real_wire::valid_payload(data, length, bound_bits(bound)))
+    if (!real_wire::valid_payload(data, length, bound_bits(bound), meta.amplitude_count))
       throw_invalid("invalid real-only packet extent or header");
     return;
   }

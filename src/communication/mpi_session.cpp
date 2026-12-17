@@ -329,39 +329,41 @@ void allreduce_sum_f64_span(double* values, std::size_t n) {
                          "MPI_Allreduce(sum_f64_span)");
 }
 
+namespace {
+
+// MPI counts are int-sized; broadcast payloads in same-collective segments
+// (every rank derives the same segmentation from the broadcast length).
+void broadcast_segmented(std::byte* data, std::uint64_t bytes, int root, const char* what) {
+  constexpr std::uint64_t kSegment = std::uint64_t{1} << 28;
+  for (std::uint64_t off = 0; off < bytes; off += kSegment) {
+    const int count = static_cast<int>(std::min(kSegment, bytes - off));
+    check_mpi(MPI_Bcast(data + static_cast<std::size_t>(off), count, MPI_BYTE, root,
+                        session().comm),
+              what);
+  }
+}
+
+}  // namespace
+
 void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   require_active("broadcast_bytes");
   std::int64_t size = static_cast<std::int64_t>(buffer.size());
   check_mpi(MPI_Bcast(&size, 1, MPI_INT64_T, root, session().comm), "MPI_Bcast(bytes size)");
-  // 长度已全体一致:范围检查在分配与窄化之前,全体同结论的参数拒绝。
   if (size < 0) {
     throw std::runtime_error("compqsim: broadcast_bytes: negative length");
   }
-  const int count = detail::checked_mpi_count(static_cast<std::uint64_t>(size),
-                                              "broadcast_bytes");
   resize_or_abort(buffer, static_cast<std::size_t>(size), "broadcast_bytes");
-  if (count > 0) {
-    check_mpi(MPI_Bcast(buffer.data(), count, MPI_BYTE, root, session().comm),
-            "MPI_Bcast(bytes payload)");
-  }
+  broadcast_segmented(buffer.data(), static_cast<std::uint64_t>(size), root,
+                      "MPI_Bcast(bytes payload)");
 }
 
 void broadcast_amplitudes(std::vector<StateAmplitude>& amps, int root) {
   require_active("broadcast_amplitudes");
   std::uint64_t n = amps.size();
   check_mpi(MPI_Bcast(&n, 1, MPI_UINT64_T, root, session().comm), "MPI_Bcast(amplitudes size)");
-  // 乘法溢出与计数上限在 resize 之前校验(全体同结论的参数拒绝)。
-  if (n > 0x7FFFFFFFull / sizeof(StateAmplitude)) {
-    throw std::runtime_error(
-        "compqsim: broadcast_amplitudes: block exceeds MPI count limit");
-  }
-  const std::uint64_t bytes = n * sizeof(StateAmplitude);
-  const int count = detail::checked_mpi_count(bytes, "broadcast_amplitudes");
   resize_or_abort(amps, static_cast<std::size_t>(n), "broadcast_amplitudes");
-  if (count > 0) {
-    check_mpi(MPI_Bcast(amps.data(), count, MPI_BYTE, root, session().comm),
-            "MPI_Bcast(amplitudes payload)");
-  }
+  broadcast_segmented(reinterpret_cast<std::byte*>(amps.data()),
+                      n * sizeof(StateAmplitude), root, "MPI_Bcast(amplitudes payload)");
 }
 
 std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) {

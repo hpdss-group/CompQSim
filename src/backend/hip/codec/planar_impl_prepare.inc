@@ -15,6 +15,20 @@
   DeviceBuffer trial, packets, concat, reduction;
   DeviceBuffer chunk_buffer, chunk_decoded, generic_payload, batch_scratch;
   std::array<PreparedBlock, PlanarCodec::kNativeBatchBlocks> prepared;
+  // One entry per submitted 2^16-amplitude subpacket stream of a batched
+  // multichunk window (logical-major order); quality is measured per
+  // stream and aggregated per logical block before certification.
+  struct StreamEntry {
+    std::size_t logical = 0;
+    std::uint32_t chunk = 0;
+    ConstComplexView input{};
+    int packet_index = -1;
+    std::size_t slot = 0;
+    std::size_t length = 0;
+    bool packet_invalid = false;
+  };
+  std::array<StreamEntry, PlanarCodec::kNativeBatchBlocks> streams_{};
+  std::size_t stream_count_ = 0;
   std::size_t prepared_count = 0, next_prepared = 0;
   PreparedBlock* current_prepared = nullptr;
   std::unique_ptr<native_codec::BatchCodecF32> scalar;
@@ -63,14 +77,13 @@
     if (batch_width) {
       checked(hipEventCreateWithFlags(&reload_ready.event, hipEventDisableTiming),
               "allocate native batch producer fence");
-      if (!multichunk)
-        checked(hipEventCreateWithFlags(&encode_ready.event, hipEventDisableTiming),
-                "allocate native encode producer fence");
+      checked(hipEventCreateWithFlags(&encode_ready.event, hipEventDisableTiming),
+              "allocate native encode producer fence");
       batch_scratch.allocate(batch_scratch_bytes(blocks));
       total_bytes += batch_scratch.bytes;
       for (auto& slot : batch_slots) {
         slot = std::make_unique<NativeBatchSlot>(native_values,
-                                                blocks_per_slot(batch_width));
+                                                blocks_per_slot(batch_streams_window(batch_width, chunk_count)));
         total_bytes += slot->device_bytes();
         host_bytes += slot->requirements.host_workspace_bytes;
       }
@@ -342,7 +355,7 @@
   }
 
   const float* prepare_pfpl_raw_input(NativeBatchSlot& slot) {
-    if (slot.count && slot.requirements.input_stride == n * sizeof(float2)) {
+    if (slot.count && slot.requirements.input_stride == chunk_amplitudes * sizeof(float2)) {
       const auto first = reinterpret_cast<std::uintptr_t>(slot.sources[0]);
       bool contiguous = first && !(first & 7u);
       for (std::size_t i = 1; i < slot.count && contiguous; ++i) {
@@ -409,7 +422,7 @@
     }
 
     checked(hipEventRecord(encode_ready.event, stream), "record native encode producer");
-    const bool preview_geometry = native_values == 2 * std::size_t{1u << 16};
+    const bool preview_geometry = native_preview_supported(native_values);
     std::size_t streams = 0;
     for (auto& slot : batch_slots) {
       if (!slot->count) continue;
@@ -420,7 +433,7 @@
       auto* reconstruction = preview_geometry
           ? static_cast<float*>(slot->decoded.data) : nullptr;
       // 抖动网格选择显式传入(此前由作用域对象写 thread_local 且恒开,
-      // 实际生效条件仍为 preview_geometry 非空,与旧行为一致)。
+      // 实际生效条件仍为 preview_geometry 非空)。
       slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction,
                                      true);
     }
@@ -435,8 +448,9 @@
       encode_ms += elapsed_ms(finish);
     }
     if (!preview_geometry) {
-      // The compressed-preview path only has the full 2^16 geometry; smaller
-      // blocks decode their compact packets explicitly for quality.
+      // Partial-chunk packets have no preview; decode their compact
+      // packets explicitly for quality (the batched entry point above
+      // handles every whole-chunk width).
       for (auto& slot : batch_slots) {
         if (!slot->count) continue;
         for (std::size_t index = 0; index < slot->count; ++index) {

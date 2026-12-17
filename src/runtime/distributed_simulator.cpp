@@ -189,7 +189,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     for (const auto& stage : execution_plan.stages)
       stage_cuts.push_back(stage.last_op);
     parsed_hints = compression::parse_template_hints(
-        options.template_hints_path, circuit.num_qubits, stage_cuts);
+        options.template_hints_path, circuit.num_qubits, stage_cuts,
+        execution_plan.layout.block_qubits);
     if (!parsed_hints.ok) throw UniformConfigError(parsed_hints.error);
 #if COMPQSIM_HAS_HIP
     // Explicit memory budgets are validated from the same context estimate the

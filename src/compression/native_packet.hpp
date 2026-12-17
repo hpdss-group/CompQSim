@@ -45,7 +45,15 @@ COMPQSIM_PACKET_HD inline bool native_packet_valid(const unsigned char* packet, 
   const std::size_t chunks = (raw_bytes + 16383) / 16384;
   const auto raw_word=native_packet_le(packet,4);
   const bool shifted=bool(raw_word>>31);
-  if (stored < 16 + 2 * chunks || (shifted?(raw_word&0x0fffffffu):raw_word) != raw_bytes ||
+  // A dither ("shifted") header carries the raw extent in its low 28 bits
+  // only; bits 28-30 are dither mode flags and bit 31 is the dither marker.
+  // Whole-block Real packets reach 2^30 raw bytes (b=28), so the full extent
+  // cannot fit the field: encoders store raw_bytes & 0x0fffffff and every
+  // validator compares the masked field, deriving the full extent from the
+  // amplitude count it already knows.
+  if (stored < 16 + 2 * chunks ||
+      (shifted ? (raw_word & 0x0fffffffu) != (raw_bytes & 0x0fffffffu)
+               : raw_word != raw_bytes) ||
       (!shifted && native_packet_le(packet + 4, 4) != 0) ||
       native_packet_le(packet + 8, 4) != expected_bound_bits) return false;
   // Legacy padding is uninterpreted unless a chunk declares the Rice layout.

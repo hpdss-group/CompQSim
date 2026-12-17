@@ -138,57 +138,88 @@ hipError_t apply_batch_in_place(const BatchItem* device_items, std::size_t item_
 namespace compqsim::backend::hip::orbit_alias {
 namespace {
 
-constexpr unsigned kBlockAmplitudes = 1u << 16;
 constexpr unsigned kThreads = 256;
 constexpr unsigned kSmallBatch = 16;
-constexpr unsigned kSmallBatchTiles = 32;
-constexpr unsigned kLargeBatchTiles = 16;
-constexpr std::size_t kMetadataBytesPerBlock = sizeof(BlockId) + kSmallBatchTiles * sizeof(unsigned);
-constexpr std::size_t kOwnerBytesPerBlock = kBlockAmplitudes * sizeof(float2);
+constexpr unsigned kMaxTiles = 32;
+constexpr std::size_t kMetadataBytesPerBlock = sizeof(BlockId) + kMaxTiles * sizeof(unsigned);
+
+// Number of comparison tiles per slot for the actual block length: shrink
+// the shards with the block so small blocks (e.g. b=12) do not launch
+// mostly-empty tiles, and cap at kMaxTiles for large blocks.
+inline unsigned tiles_for(std::size_t block_amplitudes) {
+  const auto desired = block_amplitudes / kThreads;
+  if (!desired) return 1;
+  return static_cast<unsigned>(desired < kMaxTiles ? desired : kMaxTiles);
+}
+
+__global__ void snapshot_pack_soa(ConstComplexView source, float2* destination,
+                                  std::size_t total) {
+  const auto stride = std::size_t(gridDim.x) * blockDim.x;
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride)
+    destination[i] = load<WorkspaceLayout::kSoA>(source, i);
+}
 
 __device__ inline bool same_scalar(float a, float b) {
   const auto wa=__float_as_uint(a), wb=__float_as_uint(b);
   return (wa==wb && (wa&0x7fffffffu)<0x7f800000u) || ((wa|wb)&0x7fffffffu)==0;
 }
 
-template<unsigned Tiles>
-static __global__ void compare(const float2* owners, const float2* mates, const BlockId* owner_ids,
+template<WorkspaceLayout OwnerLayout, WorkspaceLayout MateLayout>
+static __global__ void compare(ConstComplexView owners, ConstComplexView mates,
+                               const BlockId* owner_ids,
                                unsigned slot_xor, unsigned local_xor, std::uint64_t parity,
-                               unsigned phase, unsigned mate_pivot, unsigned* equal) {
-  static_assert(kBlockAmplitudes % (Tiles * kThreads) == 0);
-  constexpr unsigned tile_amplitudes = kBlockAmplitudes / Tiles;
+                               unsigned phase, unsigned mate_pivot, unsigned block_qubits,
+                               unsigned block_amplitudes, unsigned tiles, unsigned* equal) {
   const unsigned slot = blockIdx.y;
   const unsigned tile = blockIdx.x;
-  const auto flag = std::size_t(slot) * Tiles + tile;
+  const auto flag = std::size_t(slot) * tiles + tile;
   if (mate_pivot && !(slot & mate_pivot)) {
     if (!threadIdx.x) equal[flag] = 0;
     return;
   }
+  const auto tile_amplitudes = (block_amplitudes + tiles - 1) / tiles;
+  const auto begin = std::size_t(tile) * tile_amplitudes;
+  const auto end = std::min(begin + tile_amplitudes, std::size_t(block_amplitudes));
   const auto owner = slot ^ slot_xor;
-  const auto first = std::size_t(owner) * kBlockAmplitudes;
-  const auto second = std::size_t(slot) * kBlockAmplitudes;
-  const auto base = owner_ids[owner] << 16;
-  const auto start = tile * tile_amplitudes;
+  const auto first = std::size_t(owner) * block_amplitudes;
+  const auto second = std::size_t(slot) * block_amplitudes;
+  const auto base = std::uint64_t(owner_ids[owner]) << block_qubits;
   unsigned mismatch = 0;
-  for (unsigned i = start + threadIdx.x; i < start + tile_amplitudes; i += kThreads) {
-    const auto a = orbit_reload::detail::rotate(owners[first+i], base|i, parity, phase);
-    const auto b = mates[second+(i^local_xor)];
+  for (std::size_t i = begin + threadIdx.x; i < end; i += kThreads) {
+    const auto a = orbit_reload::detail::rotate(
+        load<OwnerLayout>(owners, first + i), base | i, parity, phase);
+    const auto b = load<MateLayout>(mates, second + (i ^ local_xor));
     mismatch |= !same_scalar(a.x,b.x) || !same_scalar(a.y,b.y);
   }
   const auto different = __syncthreads_or(mismatch != 0);
   if (!threadIdx.x) equal[flag] = !different;
 }
 
+template<WorkspaceLayout OwnerLayout, WorkspaceLayout MateLayout>
+void launch_compare(ConstComplexView owners, ConstComplexView mates, const BlockId* owner_ids,
+                    unsigned slot_xor, unsigned local_xor, std::uint64_t parity,
+                    unsigned phase, unsigned mate_pivot, unsigned block_qubits,
+                    unsigned block_amplitudes, unsigned tiles, unsigned* equal,
+                    hipStream_t stream, unsigned count) {
+  hipLaunchKernelGGL((compare<OwnerLayout, MateLayout>), dim3(tiles, count),
+                     dim3(kThreads), 0, stream, owners, mates, owner_ids, slot_xor,
+                     local_xor, parity, phase, mate_pivot, block_qubits, block_amplitudes,
+                     tiles, equal);
+}
+
 }  // namespace
 
 Trial::~Trial() { release(); }
 
-std::size_t Trial::estimate_device_bytes(std::size_t blocks, bool owner_snapshot) {
+std::size_t Trial::estimate_device_bytes(std::size_t blocks, bool owner_snapshot,
+                                         std::size_t block_amplitudes) {
   return blocks * kMetadataBytesPerBlock +
-         (owner_snapshot ? blocks * kOwnerBytesPerBlock : 0);
+         (owner_snapshot ? blocks * block_amplitudes * sizeof(float2) : 0);
 }
 
-void Trial::reserve(std::size_t blocks, bool owner_snapshot) {
+void Trial::reserve(std::size_t blocks, bool owner_snapshot, std::size_t block_amplitudes) {
+  block_amplitudes_ = block_amplitudes;
   if (!blocks) return;
   const auto count = static_cast<unsigned>(blocks);
   ensure_metadata(count);
@@ -201,11 +232,14 @@ bool Trial::is_cross_group_owner(std::uint64_t group) const {
   return group_xor_ && observed_group_==group && !(group & pivot_);
 }
 
-void Trial::configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot, unsigned local) {
+void Trial::configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot, unsigned local,
+                      std::uint32_t block_qubits, std::size_t block_amplitudes) {
   mask_ = mask;
   group_xor_ = mask.known ? group : 0;
   slot_xor_ = slot;
   local_xor_ = local;
+  block_qubits_ = block_qubits;
+  block_amplitudes_ = block_amplitudes;
   pivot_ = 0;
   for (auto bits=group_xor_; bits; bits>>=1) pivot_ = pivot_ ? pivot_<<1 : 1;
   slot_pivot_ = 0;
@@ -215,22 +249,26 @@ void Trial::configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot
 }
 
 std::size_t Trial::device_bytes() const {
-  return capacity_*kMetadataBytesPerBlock + owner_capacity_*kOwnerBytesPerBlock;
+  return capacity_*kMetadataBytesPerBlock +
+         owner_capacity_*block_amplitudes_*sizeof(float2);
 }
 
 void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
-             const float2* amplitudes, hipStream_t stream) {
+             ConstComplexView amplitudes, WorkspaceLayout layout, hipStream_t stream) {
   observed_group_ = kNoGroup;
-  if (!enabled() || !count || slot_xor_>=count || !amplitudes) return;
+  const bool valid_view = layout == WorkspaceLayout::kAoS ? amplitudes.aos != nullptr
+                                                          : amplitudes.real && amplitudes.imaginary;
+  if (!enabled() || !count || slot_xor_>=count || !valid_view || !block_amplitudes_) return;
+  const auto block_xor = mask_.flip >> block_qubits_;
   if (!group_xor_) {
     if (count > capacity_)
       throw std::logic_error("compqsim: orbit alias metadata workspace was not reserved");
     ids_.assign(ids,ids+count);
     for (unsigned i=0;i<count;++i)
-      if (ids_[i^slot_xor_]!=(ids[i]^(mask_.flip>>16))) return;
+      if (ids_[i^slot_xor_]!=(ids[i]^block_xor)) return;
     hip_check(hipMemcpyAsync(device_ids_,ids_.data(),count*sizeof(BlockId),hipMemcpyHostToDevice,stream),
               "copy orbit group IDs");
-    compare_live(amplitudes,amplitudes,count,slot_pivot_,stream);
+    compare_live(amplitudes,amplitudes,count,slot_pivot_,layout,layout,stream);
     observed_group_ = group;
     return;
   }
@@ -240,15 +278,27 @@ void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
       throw std::logic_error("compqsim: orbit alias owner workspace was not reserved");
     owner_group_ = group;
     ids_.assign(ids, ids+count);
-    hip_check(hipMemcpyAsync(owners_,amplitudes,std::size_t(count)*kBlockAmplitudes*sizeof(float2),
-                             hipMemcpyDeviceToDevice,stream), "stage one orbit owner group");
+    const auto total = std::size_t(count) * block_amplitudes_;
+    if (layout == WorkspaceLayout::kAoS) {
+      hip_check(hipMemcpyAsync(owners_,amplitudes.aos,total*sizeof(float2),
+                               hipMemcpyDeviceToDevice,stream), "stage one orbit owner group");
+    } else {
+      // The snapshot is stored AoS for both layouts; pack the SoA planes once
+      // here so the delayed mate comparison reads one owner view.
+      const auto grids = (total - 1) / kThreads + 1;
+      const auto grid = unsigned(grids < 4096 ? grids : 4096);
+      hipLaunchKernelGGL(snapshot_pack_soa, dim3(grid), dim3(kThreads), 0, stream,
+                         amplitudes, owners_, total);
+      hip_check(hipGetLastError(), "stage one orbit owner group (SoA)");
+    }
     hip_check(hipMemcpyAsync(device_ids_,ids_.data(),count*sizeof(BlockId),hipMemcpyHostToDevice,stream),
               "copy orbit owner IDs");
   } else {
     if (!owner_ready_ || owner_group_!=(group^group_xor_) || ids_.size()!=count) return;
     for (unsigned i=0; i<count; ++i)
-      if (ids_[i^slot_xor_]!=(ids[i]^(mask_.flip>>16))) return;
-    compare_live(owners_,amplitudes,count,0,stream);
+      if (ids_[i^slot_xor_]!=(ids[i]^block_xor)) return;
+    compare_live(ConstComplexView{owners_, nullptr, nullptr}, amplitudes, count, 0,
+                 WorkspaceLayout::kAoS, layout, stream);
   }
   observed_group_ = group;
 }
@@ -325,18 +375,30 @@ void Trial::release() noexcept {
   capacity_ = owner_capacity_ = 0;
 }
 
-void Trial::compare_live(const float2* owners, const float2* mates, unsigned count,
-                  unsigned mate_pivot, hipStream_t stream) {
-  // Narrow batches need more tiles per slot to fill the device.
-  const unsigned tiles = count <= kSmallBatch ? kSmallBatchTiles : kLargeBatchTiles;
-  const dim3 grid(tiles, count), threads(kThreads);
-  if (tiles == kSmallBatchTiles) {
-    hipLaunchKernelGGL((compare<kSmallBatchTiles>),grid,threads,0,stream,owners,mates,
-                       device_ids_,slot_xor_,local_xor_,mask_.parity,mask_.phase,mate_pivot,equal_);
-  } else {
-    hipLaunchKernelGGL((compare<kLargeBatchTiles>),grid,threads,0,stream,owners,mates,
-                       device_ids_,slot_xor_,local_xor_,mask_.parity,mask_.phase,mate_pivot,equal_);
-  }
+void Trial::compare_live(ConstComplexView owners, ConstComplexView mates, unsigned count,
+                  unsigned mate_pivot, WorkspaceLayout owner_layout,
+                  WorkspaceLayout mate_layout, hipStream_t stream) {
+  // Tiles shrink with the actual block length (see tiles_for); narrow
+  // batches use the full tile count to fill the device.
+  const unsigned tiles = tiles_for(block_amplitudes_);
+  const auto launch = [&](auto owner_tag, auto mate_tag) {
+    launch_compare<decltype(owner_tag)::value, decltype(mate_tag)::value>(
+        owners, mates, device_ids_, slot_xor_, local_xor_, mask_.parity,
+        static_cast<unsigned>(mask_.phase), mate_pivot, block_qubits_,
+        static_cast<unsigned>(block_amplitudes_), tiles, equal_, stream, count);
+  };
+  if (owner_layout == WorkspaceLayout::kAoS && mate_layout == WorkspaceLayout::kAoS)
+    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{},
+           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
+  else if (owner_layout == WorkspaceLayout::kAoS)
+    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{},
+           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
+  else if (mate_layout == WorkspaceLayout::kAoS)
+    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
+           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
+  else
+    launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
+           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
   hip_check(hipGetLastError(),"compare live orbit partners");
   host_equal_.resize(count);
   host_tile_equal_.resize(std::size_t(count) * tiles);
@@ -357,7 +419,7 @@ void Trial::ensure_metadata(unsigned count) {
   equal_=nullptr;
   capacity_=0;
   hip_check(hipMalloc(reinterpret_cast<void**>(&device_ids_),count*sizeof(BlockId)),"allocate orbit owner IDs");
-  hip_check(hipMalloc(reinterpret_cast<void**>(&equal_),std::size_t(count)*kSmallBatchTiles*sizeof(unsigned)),
+  hip_check(hipMalloc(reinterpret_cast<void**>(&equal_),std::size_t(count)*kMaxTiles*sizeof(unsigned)),
             "allocate orbit comparison flags");
   capacity_ = count;
 }
@@ -367,7 +429,8 @@ void Trial::ensure_owner_snapshot(unsigned count) {
   if (owners_) static_cast<void>(hipFree(owners_));
   owners_=nullptr;
   owner_capacity_=0;
-  hip_check(hipMalloc(reinterpret_cast<void**>(&owners_),count*kOwnerBytesPerBlock),"allocate one orbit group");
+  hip_check(hipMalloc(reinterpret_cast<void**>(&owners_),
+                      std::size_t(count)*block_amplitudes_*sizeof(float2)),"allocate one orbit group");
   owner_capacity_=count;
 }
 

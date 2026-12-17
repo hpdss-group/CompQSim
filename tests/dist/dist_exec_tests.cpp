@@ -856,6 +856,69 @@ TEST_CASE("b<=16 alias tracks local and cross-card owners",
   CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
 }
 
+TEST_CASE("alias tracks owners beyond b16 across ranks", "[dist][alias][geometry]") {
+  // Uniform H^n state at b=17/18 with g=b+1 (8 groups, one inner bit):
+  // the cross-group partner (outer-bit flip) must be measured/committed
+  // through the actual block geometry on both compute layouts. np=2
+  // exercises the cross-card owner fetch + host measurement; np=1
+  // exercises the local trial snapshot path. A fixed b<=16 gate or a
+  // wrong owner shift fails the hit and/or analytic sample checks.
+  const World w = world();
+  for (const std::uint32_t b : {std::uint32_t{17}, std::uint32_t{18}}) {
+    const std::uint32_t n = b + 4;
+    CircuitBuilder builder(n);
+    for (std::uint32_t q = 0; q < n; ++q) builder.h(q);
+    const Circuit circuit = builder.build();
+    const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << n));
+    const std::uint64_t last = (std::uint64_t{1} << n) - 1;
+    for (const auto layout : {compqsim::FidelityLayout::kInterleaved,
+                              compqsim::FidelityLayout::kPlanar}) {
+      CAPTURE(b, int(layout));
+      Options options;
+      options.codec = "native";
+      options.fidelity_layout = layout;
+      options.fidelity_error_budget = 1e-3;
+      options.block_qubits = b;
+      options.group_qubits = b + 1;
+      auto result = compqsim::simulate(circuit, options);
+      const auto storage = result.storage_summary();
+      if (w.size <= 2) CHECK(storage.alias_blocks > 0);
+      if (w.size == 2) CHECK(result.stats().aliases_cross_rank_committed > 0);
+      CHECK(result.stats().aliases_committed >= storage.alias_blocks);
+      for (const std::uint64_t index :
+           {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{12345}, last}) {
+        CAPTURE(index);
+        CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-4);
+      }
+      CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+    }
+  }
+}
+
+TEST_CASE("oversized block transfer segments across ranks", "[dist][exchange][segmented]") {
+  // A 2^25-amplitude Raw block serializes to a packet just over the
+  // 256 MiB MPI segment bound; np=2 must deliver it intact through the
+  // segmented exchange (multi-segment posting + int64 length negotiation).
+  const World w = world();
+  if (w.size < 2) return;
+  CircuitBuilder builder(26);
+  builder.h(25).h(0);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 25;
+  options.group_qubits = 26;
+  auto result = compqsim::simulate(circuit, options);
+  const double magnitude = 0.5;
+  for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1},
+                                    std::uint64_t{1} << 25, (std::uint64_t{1} << 25) + 1}) {
+    CAPTURE(index);
+    CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-6);
+  }
+  CHECK(std::abs(result.amplitude((std::uint64_t{1} << 26) - 1)) <= 1e-6);
+  CHECK(std::abs(result.norm() - 1.0) <= 1e-6);
+}
+
 // 契约负例:digest 校验仅存在于契约检查构建(Debug/显式开启),
 // 与被测行为同一步门控 —— 正式构建下这两条用例不编译。
 #if COMPQSIM_CONTRACT_CHECKS

@@ -8,9 +8,9 @@
 
   void configure_orbit_group_order(const pauli_orbit::Mask& mask, std::uint64_t group_xor,
                                   std::uint64_t slot_xor, std::uint64_t local_xor) override {
-    const bool active = layout_b_==16 &&
-                       workspace_layout_==WorkspaceLayout::kAoS && options_.codec==compression::kCodecNative;
-    orbit_alias_trial_.configure(mask,active ? group_xor : 0,active ? unsigned(slot_xor) : 0,unsigned(local_xor));
+    const bool active = options_.codec==compression::kCodecNative;
+    orbit_alias_trial_.configure(mask,active ? group_xor : 0,active ? unsigned(slot_xor) : 0,unsigned(local_xor),
+                                 layout_b_, static_cast<std::size_t>(block_amplitudes_));
   }
 
   void replace_remote_alias_owners(
@@ -32,7 +32,8 @@
     // 纯检测:预算快照不在此处创建(未启用 alias 的有损组也须建账,
     // 统一在随后的 begin_group 内按 lossy 与否创建)。
     if (cross_card_alias_ || !orbit_alias_trial_.enabled()) return;
-    orbit_alias_trial_.observe(group,ids,unsigned(count),workspace_view().aos,stream_);
+    orbit_alias_trial_.observe(group,ids,unsigned(count),backend::hip::as_const(workspace_view()),
+                               workspace_layout_,stream_);
     report_ledger();
   }
 

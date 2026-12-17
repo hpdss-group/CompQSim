@@ -17,17 +17,28 @@ namespace compqsim::compression::template_wire {
 // Header: magic:u32, version:u8, kind:u8, reserved:u16, amplitudes:u32, count:u32.
 inline constexpr std::uint32_t kMagic = 0x50545143u;  // CQTP
 inline constexpr std::uint8_t kVersion = 1;
-inline constexpr unsigned kFactorCount = 16;
+// Factor capacity is a compile-time storage bound only; the wire term
+// carries exactly log2(amplitudes) factors, derived from the header's
+// amplitude count, so the b=16 packet layout is unchanged (148 bytes).
+inline constexpr unsigned kFactorCount = 28;
 inline constexpr std::uint32_t kMaxAmplitudes = 1u << kFactorCount;
 inline constexpr std::uint32_t kMaxPhaseTerms = 2;
 inline constexpr std::uint32_t kMaxSparseEntries = 8;
 inline constexpr std::size_t kHeaderBytes = 16;
 inline constexpr std::size_t kComplexBytes = 8;
 inline constexpr std::size_t kSparseEntryBytes = 4 + kComplexBytes;
-inline constexpr std::size_t kPhaseTermBytes = 12 + (1 + kFactorCount) * kComplexBytes;
 inline constexpr std::size_t kConstantPacketBytes = kHeaderBytes + kComplexBytes;
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
-static_assert(kPhaseTermBytes == 148);
+
+COMPQSIM_TEMPLATE_HD inline constexpr unsigned bits_of(std::uint32_t amplitudes) {
+  unsigned bits = 0;
+  while ((std::uint32_t{1} << bits) < amplitudes) ++bits;
+  return bits;
+}
+COMPQSIM_TEMPLATE_HD inline constexpr std::size_t phase_term_bytes(std::uint32_t amplitudes) {
+  return 12 + (1 + bits_of(amplitudes)) * kComplexBytes;
+}
+static_assert(phase_term_bytes(1u << 16) == 148);
 
 enum class Kind : std::uint8_t { Constant = 1, Sparse = 2, Phase = 3 };
 
@@ -133,8 +144,11 @@ COMPQSIM_TEMPLATE_HD constexpr std::size_t sparse_packet_bytes(std::uint32_t cou
   return count && count <= kMaxSparseEntries ? kHeaderBytes + std::size_t(count) * kSparseEntryBytes : 0;
 }
 
-COMPQSIM_TEMPLATE_HD constexpr std::size_t phase_packet_bytes(std::uint32_t count) {
-  return count && count <= kMaxPhaseTerms ? kHeaderBytes + std::size_t(count) * kPhaseTermBytes : 0;
+COMPQSIM_TEMPLATE_HD inline std::size_t phase_packet_bytes(std::uint32_t count,
+                                                          std::uint32_t amplitudes) {
+  if (!count || count > kMaxPhaseTerms || !detail::valid_amplitude_count(amplitudes))
+    return 0;
+  return kHeaderBytes + std::size_t(count) * phase_term_bytes(amplitudes);
 }
 
 // Readers operate on a successfully parsed view and an in-range entry index.
@@ -148,13 +162,14 @@ COMPQSIM_TEMPLATE_HD inline SparseEntry read_sparse(const PacketView& packet, st
 }
 
 COMPQSIM_TEMPLATE_HD inline PhaseTerm read_phase(const PacketView& packet, std::uint32_t entry) {
-  const auto* bytes = packet.body + std::size_t(entry) * kPhaseTermBytes;
+  const auto* bytes = packet.body + std::size_t(entry) * phase_term_bytes(packet.amplitude_count);
   PhaseTerm term{};
   term.support_mask = detail::read_u32(bytes);
   term.support_value = detail::read_u32(bytes + 4);
   term.rot_mask = detail::read_u32(bytes + 8);
   term.coefficient = detail::read_complex(bytes + 12);
-  for (unsigned bit = 0; bit < kFactorCount; ++bit)
+  const unsigned bits = bits_of(packet.amplitude_count);
+  for (unsigned bit = 0; bit < bits; ++bit)
     term.factors[bit] = detail::read_complex(bytes + 20 + bit * kComplexBytes);
   return term;
 }
@@ -188,14 +203,15 @@ COMPQSIM_TEMPLATE_HD inline bool parse_packet(const unsigned char* data, std::si
       break;
     }
     case Kind::Phase: {
-      const auto bytes = phase_packet_bytes(count);
+      const auto bytes = phase_packet_bytes(count, amplitudes);
       if (!bytes || length != bytes) return false;
+      const unsigned bits = bits_of(amplitudes);
       for (std::uint32_t i = 0; i < count; ++i) {
-        const auto* entry = view.body + std::size_t(i) * kPhaseTermBytes;
+        const auto* entry = view.body + std::size_t(i) * phase_term_bytes(amplitudes);
         const auto rot_mask = detail::read_u32(entry + 8);
         if (!detail::valid_masks(amplitudes, detail::read_u32(entry), detail::read_u32(entry + 4), rot_mask) ||
             !detail::finite_complex(entry + 12)) return false;
-        for (unsigned bit = 0; bit < kFactorCount; ++bit) {
+        for (unsigned bit = 0; bit < bits; ++bit) {
           const auto* factor = entry + 20 + bit * kComplexBytes;
           if (rot_mask & (std::uint32_t{1} << bit)) {
             if (!detail::finite_complex(factor)) return false;
@@ -250,13 +266,14 @@ COMPQSIM_TEMPLATE_HD inline std::size_t pack_sparse(unsigned char* output, std::
 
 COMPQSIM_TEMPLATE_HD inline std::size_t pack_phase(unsigned char* output, std::size_t capacity, std::uint32_t amplitudes,
                               const PhaseTerm* terms, std::uint32_t count) {
-  const auto bytes = phase_packet_bytes(count);
+  const auto bytes = phase_packet_bytes(count, amplitudes);
   if (!output || !terms || !bytes || capacity < bytes || !detail::valid_amplitude_count(amplitudes)) return 0;
+  const unsigned bits = bits_of(amplitudes);
   for (std::uint32_t i = 0; i < count; ++i) {
     const auto& term = terms[i];
     if (!detail::valid_masks(amplitudes, term.support_mask, term.support_value, term.rot_mask) ||
         !detail::finite_complex(term.coefficient)) return 0;
-    for (unsigned bit = 0; bit < kFactorCount; ++bit) {
+    for (unsigned bit = 0; bit < bits; ++bit) {
       if ((term.rot_mask & (std::uint32_t{1} << bit)) && !detail::finite_complex(term.factors[bit]))
         return 0;
     }
@@ -264,12 +281,12 @@ COMPQSIM_TEMPLATE_HD inline std::size_t pack_phase(unsigned char* output, std::s
   detail::write_header(output, Kind::Phase, amplitudes, count);
   for (std::uint32_t i = 0; i < count; ++i) {
     const auto& term = terms[i];
-    auto* entry = output + kHeaderBytes + std::size_t(i) * kPhaseTermBytes;
+    auto* entry = output + kHeaderBytes + std::size_t(i) * phase_term_bytes(amplitudes);
     detail::write_u32(entry, term.support_mask);
     detail::write_u32(entry + 4, term.support_value);
     detail::write_u32(entry + 8, term.rot_mask);
     detail::write_complex(entry + 12, term.coefficient);
-    for (unsigned bit = 0; bit < kFactorCount; ++bit) {
+    for (unsigned bit = 0; bit < bits; ++bit) {
       const auto factor = (term.rot_mask & (std::uint32_t{1} << bit)) ? term.factors[bit] : Complex32{1.f, 0.f};
       detail::write_complex(entry + 20 + bit * kComplexBytes, factor);
     }

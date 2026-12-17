@@ -56,6 +56,17 @@ class PlanarCodec {
                                           void (*after_submit)(void*), void* user);
   std::size_t inspect_budget_packet_bytes(const std::vector<ConstComplexView>&,
                                           std::vector<std::size_t>& sizes);
+  // The final writeback decision for a prepared block: the exact
+  // representation (native/Raw/Zero), its envelope-inclusive wire size
+  // and, on request, its quality moments (exact moments for Raw slots,
+  // computed once and shared with writeback). Lets callers quote sizes
+  // and pre-certify mixed windows against what will actually be written.
+  struct PreparedOutcome {
+    compression::BlockMeta meta;
+    std::size_t wire_bytes = 0;
+    std::optional<compression::BlockQuality> quality;
+  };
+  std::optional<PreparedOutcome> prepared_outcome(std::size_t index, bool with_moments);
   void configure_live_quote_screen(std::size_t real_bytes);
   bool live_quote_screen_skipped() const;
   void discard_budget_packet();

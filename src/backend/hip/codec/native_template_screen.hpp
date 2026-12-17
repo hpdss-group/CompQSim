@@ -21,7 +21,8 @@ struct Moments {
 // computing the projection, proposal moments, and offer comparisons.
 constexpr double roundoff = 0x1p-35;
 
-inline __device__ bool may_pass(Moments m, double direction, double norm_lo, double norm_hi) {
+inline __device__ bool may_pass(Moments m, double direction, double norm_lo, double norm_hi,
+                                unsigned amplitudes) {
   if (!m.nonzero_bits) return false;
   // Keep tiny nonzero blocks on the original path. At sqrt(N) >= 2^-64,
   // flushing every FP32 subnormal would perturb the block norm by less than
@@ -40,8 +41,8 @@ inline __device__ bool may_pass(Moments m, double direction, double norm_lo, dou
   // Even the unrounded best constant leaves N - |sum(x)|^2 / n.
   // Bound the sum error by Cauchy-Schwarz using the upper input energy.
   const double upper_sum = sqrt(m.real * m.real + m.imag * m.imag) +
-                           roundoff * sqrt(kBlockComplex * upper_n);
-  const double upper_projection = (upper_sum * upper_sum / kBlockComplex) * (1. + roundoff);
+                           roundoff * sqrt(double(amplitudes) * upper_n);
+  const double upper_projection = (upper_sum * upper_sum / double(amplitudes)) * (1. + roundoff);
   const double lower_residual = lower_n - upper_projection;
   const double allowed_residual = direction * norm_hi * upper_n * (1. + roundoff) + roundoff * upper_n;
   return !(lower_residual > allowed_residual);
@@ -49,11 +50,12 @@ inline __device__ bool may_pass(Moments m, double direction, double norm_lo, dou
 
 template<bool ExportEnergy>
 static __global__ void screen(const float2* input, double direction, double norm_lo,
-                              double norm_hi, unsigned* maybe_viable, ScreenEnergy* totals) {
+                              double norm_hi, unsigned* maybe_viable, ScreenEnergy* totals,
+                              unsigned amplitudes) {
   const unsigned thread = threadIdx.x;
-  const auto* source = input + std::size_t(blockIdx.x) * kBlockComplex;
+  const auto* source = input + std::size_t(blockIdx.x) * amplitudes;
   Moments local{};
-  for (unsigned i = thread; i < kBlockComplex; i += kThreads) {
+  for (unsigned i = thread; i < amplitudes; i += kThreads) {
     const auto value = source[i];
     const double re = value.x, im = value.y;
     const double energy = re * re + im * im;
@@ -97,7 +99,7 @@ static __global__ void screen(const float2* input, double direction, double norm
       total.peak = fmax(total.peak, next.peak);
       total.nonzero_bits |= next.nonzero_bits;
     }
-    const bool viable = may_pass(total, direction, norm_lo, norm_hi);
+    const bool viable = may_pass(total, direction, norm_lo, norm_hi, amplitudes);
     // Route probes inspect the imaginary field only for zero/nonzero.
     if constexpr (ExportEnergy)
       totals[blockIdx.x] = {total.energy,double(total.imaginary_bits!=0u),total.live,unsigned(viable)};
@@ -112,14 +114,14 @@ static __global__ void screen(const float2* input, double direction, double norm
 // this to skip an unhinted window only, since phase proposals use other fits.
 inline void launch_rejection_screen(const float2* input, unsigned blocks, double direction,
                                      double norm_lo, double norm_hi, unsigned* maybe_viable,
-                                     hipStream_t stream, ScreenEnergy* totals=nullptr) {
+                                     hipStream_t stream, ScreenEnergy* totals, unsigned amplitudes) {
   if (!blocks) return;
   if (totals) {
     hipLaunchKernelGGL((screen_detail::screen<true>), dim3(blocks), dim3(screen_detail::kThreads), 0, stream,
-                       input, direction, norm_lo, norm_hi, maybe_viable, totals);
+                       input, direction, norm_lo, norm_hi, maybe_viable, totals, amplitudes);
   } else {
     hipLaunchKernelGGL((screen_detail::screen<false>), dim3(blocks), dim3(screen_detail::kThreads), 0, stream,
-                       input, direction, norm_lo, norm_hi, maybe_viable, totals);
+                       input, direction, norm_lo, norm_hi, maybe_viable, totals, amplitudes);
   }
 }
 

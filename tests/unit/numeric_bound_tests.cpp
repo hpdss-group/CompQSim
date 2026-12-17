@@ -189,8 +189,10 @@ TEST_CASE("native capability matrix enforces the final geometry domain",
   CHECK(compression::validate_native_matrix(options, 32, block_qubits, 65536).ok);
   block_qubits = 10;  // 2^(32-10) blocks > 65536
   CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 1u << 22).ok);
-  block_qubits = 28;  // block width above the native domain
-  CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 16).ok);
+  block_qubits = 28;  // widest native block in the current u32 formats
+  CHECK(compression::validate_native_matrix(options, 32, block_qubits, 16).ok);
+  block_qubits = 29;  // above the native domain (needs u64 metadata)
+  CHECK_FALSE(compression::validate_native_matrix(options, 32, block_qubits, 8).ok);
   block_qubits = 16;
   options.fidelity_error_budget = 0.0;
   CHECK_FALSE(compression::validate_native_matrix(options, 20, block_qubits, 16).ok);

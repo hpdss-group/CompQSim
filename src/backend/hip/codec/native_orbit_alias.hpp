@@ -15,8 +15,10 @@
 namespace compqsim::backend::hip::orbit_alias {
 
 // Holds a comparison workspace across consecutive groups of one stage.
-// Precondition: block amplitudes are exactly 2^16 (kBlockAmplitudes in the
-// .hip); the caller (configure_orbit_group_order) enforces layout_b_ == 16.
+// Block geometry (actual block_qubits/block_amplitudes from the layout and
+// the AoS/SoA workspace view) is supplied at configure/reserve time; the
+// comparison kernel and all buffers derive their sizes from it, so any
+// legal block width shares this one implementation.
 class Trial {
  public:
   Trial() = default;
@@ -25,17 +27,19 @@ class Trial {
   ~Trial();
 
   // Complete device footprint for a maximum group of `blocks` slots.
-  static std::size_t estimate_device_bytes(std::size_t blocks, bool owner_snapshot);
+  static std::size_t estimate_device_bytes(std::size_t blocks, bool owner_snapshot,
+                                           std::size_t block_amplitudes);
   bool enabled() const;
   bool is_cross_group_owner(std::uint64_t group) const;
-  void configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot, unsigned local);
+  void configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot, unsigned local,
+                 std::uint32_t block_qubits, std::size_t block_amplitudes);
   // Pre-allocate the workspace covered by estimate_device_bytes so execution
   // never grows the allocation after budget admission.
-  void reserve(std::size_t blocks, bool owner_snapshot);
+  void reserve(std::size_t blocks, bool owner_snapshot, std::size_t block_amplitudes);
   std::size_t device_bytes() const;
 
   void observe(std::uint64_t group, const BlockId* ids, unsigned count,
-               const float2* amplitudes, hipStream_t stream);
+               ConstComplexView amplitudes, WorkspaceLayout layout, hipStream_t stream);
   // Returns the number of installed OrbitAlias replacements (Zero replacements
   // are applied but not counted as aliases).
   std::size_t finish_group(std::uint64_t group,
@@ -48,14 +52,17 @@ class Trial {
  private:
   static constexpr auto kNoGroup = std::numeric_limits<std::uint64_t>::max();
 
-  void compare_live(const float2* owners, const float2* mates, unsigned count,
-                    unsigned mate_pivot, hipStream_t stream);
+  void compare_live(ConstComplexView owners, ConstComplexView mates, unsigned count,
+                    unsigned mate_pivot, WorkspaceLayout owner_layout,
+                    WorkspaceLayout mate_layout, hipStream_t stream);
   void ensure_metadata(unsigned count);
   void ensure_owner_snapshot(unsigned count);
 
   pauli_orbit::Mask mask_{};
   std::uint64_t group_xor_=0,pivot_=0,observed_group_=kNoGroup,owner_group_=kNoGroup;
   unsigned slot_xor_=0,slot_pivot_=0,local_xor_=0,capacity_=0,owner_capacity_=0;
+  std::uint32_t block_qubits_=0;
+  std::size_t block_amplitudes_=0;
   float2* owners_=nullptr;
   BlockId* device_ids_=nullptr;
   unsigned* equal_=nullptr;

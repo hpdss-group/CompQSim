@@ -1,14 +1,33 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <hip/hip_runtime_api.h>
 
 namespace compqsim::backend::hip::native_codec::detail {
 
+// Self-contained block view (mirrors ConstComplexView fields) so this
+// header stays usable from the engine translation unit, whose include
+// path does not carry the public headers.
+struct RateBlockView {
+  const float2* aos = nullptr;
+  const float* real = nullptr;
+  const float* imaginary = nullptr;
+};
+
 struct RateInputWindow {
   static constexpr unsigned capacity = 64;
-  const float* blocks[capacity]{};
+  RateBlockView blocks[capacity]{};
 };
+
+// Scalar s of the interleaved (AoS) stream for one logical block, read
+// through the actual compute view: AoS stores re/im interleaved, SoA
+// stores the planes separately.
+__host__ __device__ inline float rate_scalar_at(RateBlockView view, std::size_t s,
+                                                  bool aos) {
+  if (aos) return reinterpret_cast<const float*>(view.aos)[s];
+  return (s & 1) ? view.imaginary[s >> 1] : view.real[s >> 1];
+}
 
 // Per-block input summaries from the existing template screen. The route
 // sampler and screen share these records on the same device stream.
@@ -17,8 +36,10 @@ struct RealRouteChunk { unsigned bytes, valid; };
 inline constexpr unsigned real_route_samples = 2;
 inline constexpr unsigned real_route_records = 3 * real_route_samples;
 
-// Four byte-count estimates are written per live 16q AoS block.
+// Four stratified byte-count estimates are written per live block, sampled
+// over the actual amplitude count through the compute layout's views.
 void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
-                       int* topology, unsigned* sampled_bytes, hipStream_t stream);
+                       int* topology, unsigned* sampled_bytes, hipStream_t stream,
+                       std::size_t amplitudes, bool aos);
 
 }  // namespace compqsim::backend::hip::native_codec::detail

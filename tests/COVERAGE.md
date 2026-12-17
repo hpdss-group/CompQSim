@@ -16,7 +16,7 @@
 | 范数审计（gate/codec 分解恒等式） | `hip_runtime_core` 的 norm-audit 用例 |
 | Phase 模板解析相位与 hints 几何约束 | `dist_exec_np*` 的 phase-template 用例 |
 | >28q 解析参考（GHZ/Clifford 与均匀态） | `dist_exec_np1` 的 30q analytic 用例 |
-| 本地/跨卡 Alias（b<=16，np1/2/4，质量重测+整组信用、全局表与远程 owner 退休）与远端 owner 查询 | `dist_exec_np1` / `dist_exec_np2` / `dist_exec_np4` alias 用例、`source_retirement` 用例 |
+| 本地/跨卡 Alias（任意块宽/布局，np1/2/4，质量重测+整组信用、全局表与远程 owner 退休）与远端 owner 查询 | `dist_exec_np1` / `dist_exec_np2` / `dist_exec_np4` alias 用例、`source_retirement` 用例 |
 | 20q 多卡验收流程（synth b16/g18、np1/2/4、两种策略、30 次） | `benchmark/circuit/scripts/multicard_acceptance.py` |
 | 逐 stage 逐块包字节/codec/参数/增益的字节级回归（黄金基线，确定性 dither 重放） | `dist_golden_np1` / `dist_golden_np2`（extended）、`tests/data/golden/` |
 
@@ -39,7 +39,8 @@
   仅通过信用与存储收益双条件时一次性替换 packet/quality/ledger，`windows_`
   只计一次。全局 alias 表同时驱动 owner 延迟退休：owner rank 记录所有
   alias 读计数，远程 alias 消费经窗口通知释放。`aliases_cross_rank_committed`
-  只在真正跨 rank owner 提交时计数。Alias 支持 b<=16。
+  只在真正跨 rank owner 提交时计数。Alias 按实际块几何运行（本地试探覆盖
+b=12–18 × AoS/SoA 与跨卡 b=17/18）。
 - 删除/替代：平面 `PlanarParams`/`PayloadLayout` 及其 47 B 信封被 v3
   AoS 载荷替代；Raw/Zero 语义不变。
 

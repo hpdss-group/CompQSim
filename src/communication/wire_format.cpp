@@ -152,8 +152,10 @@ std::vector<std::byte> encode_message(
   std::uint64_t total = kMessageHeaderSize;
   for (const auto* block : blocks)
     total += compression::envelope_header_size(block->meta) + std::uint64_t(block->meta.payload_len);
-  if (total > 0x7FFFFFFF) {
-    throw_wire("message size " + std::to_string(total) + " exceeds MPI count limit");
+  // The message header carries a u32 payload length; the MPI layer posts
+  // oversized messages as same-tag segments, so int32 is not the limit here.
+  if (total > 0xFFFFFFFFull) {
+    throw_wire("message size " + std::to_string(total) + " exceeds u32 payload length field");
   }
   std::vector<std::byte> out;
   out.reserve(static_cast<std::size_t>(total));

@@ -187,3 +187,39 @@ TEST_CASE("template hints accept 32-qubit masks without wide shifts", "[env][hin
   std::error_code ec;
   fs::remove(path, ec);
 }
+
+TEST_CASE("template hints judge phase separability at the actual block width",
+          "[env][hints][geometry]") {
+  namespace fs = std::filesystem;
+  using compqsim::compression::parse_template_hints;
+  const auto path = fs::temp_directory_path() / "compqsim_hints_geometry.txt";
+  const auto write = [&path](const std::string& content) {
+    std::ofstream out(path);
+    REQUIRE(out.good());
+    out << content;
+    out.close();
+    REQUIRE(out.good());
+  };
+  const std::vector<std::size_t> cuts{19};
+  // b=12: bits 0 and 12 vary jointly only if the block is wider than 12;
+  // at the actual width bit 12 is a per-block sign and bit 0 is the sole
+  // free bit. The fixed low-16 check formerly rejected this legal hint.
+  write("1 19 20 1 0 0 1 4097 0.125\n");
+  CHECK(parse_template_hints(path.string(), 20, cuts, 12).ok);
+  CHECK(parse_template_hints(path.string(), 20, 12, cuts).ok);
+  CHECK_FALSE(parse_template_hints(path.string(), 20, cuts, 16).ok);
+  CHECK_FALSE(parse_template_hints(path.string(), 20, cuts).ok);
+  // Both bits above a b=12 block: no free bit at all, still legal.
+  write("1 19 20 1 0 0 1 12288 0.125\n");
+  CHECK(parse_template_hints(path.string(), 20, cuts, 12).ok);
+  // b=18: bits 16 and 17 are both free, which the fixed low-16 check used
+  // to pass (specialization then silently kept only the lowest bit).
+  write("1 19 20 1 0 0 1 196608 0.125\n");
+  CHECK_FALSE(parse_template_hints(path.string(), 20, cuts, 18).ok);
+  CHECK(parse_template_hints(path.string(), 20, cuts, 16).ok);
+  // Fixing bit 17 through the support mask leaves a single free bit.
+  write("1 19 20 1 131072 131072 1 196608 0.125\n");
+  CHECK(parse_template_hints(path.string(), 20, cuts, 18).ok);
+  std::error_code ec;
+  fs::remove(path, ec);
+}

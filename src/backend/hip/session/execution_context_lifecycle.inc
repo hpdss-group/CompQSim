@@ -73,9 +73,11 @@
       }
       if (structure_capacity_)
         structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
-            structure_capacity_, stream_, template_hints, runtime_switches.dither_key_replay);
+            structure_capacity_, stream_, template_hints, runtime_switches.dither_key_replay,
+            static_cast<unsigned>(block_amplitudes_), workspace_layout_);
       staging_ = std::make_unique<PinnedStaging>(raw_block_bytes_, stream_);
-      orbit_alias_trial_.reserve(profile.alias_blocks, profile.alias_owner_snapshot);
+      orbit_alias_trial_.reserve(profile.alias_blocks, profile.alias_owner_snapshot,
+                                 static_cast<std::size_t>(block_amplitudes_));
       if (profile.alias_reload_bytes) orbit_reload_items_.allocate(profile.alias_reload_bytes);
       if (profile.device_bytes(second_bank) != device_bytes() ||
           profile.host_bytes() != host_bytes())
@@ -197,7 +199,7 @@
 
   std::size_t reload_group_native(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
-    if (batch_width_ < 2 || codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
+    if (!batch_width_ || codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
     const auto limit = std::min(remaining, batch_width_);
     if (!limit) return 0;
     std::size_t count = 0;
@@ -205,7 +207,14 @@
         compression::is_structure_codec(blocks[0]->meta.codec);
     const auto& packet_codec = structure ? blocks[0]->meta.codec : options_.codec;
     while (count < limit && blocks[count]->meta.codec == packet_codec) ++count;
-    if (count < 2) return 0;
+    if (!count) return 0;
+    // Batch by subpacket count, not logical blocks: one wide generic block
+    // (chunk_count >= 2, e.g. the single b=21 block at width 1) already
+    // fills a batched reload, while structure packets are one stream each.
+    const std::size_t streams_per_block = structure
+        ? 1
+        : compression::native_chunk_count(static_cast<std::uint32_t>(block_amplitudes_));
+    if (count * streams_per_block < 2) return 0;
     return reload_native_blocks(first_rank, blocks, count, nullptr);
   }
 
@@ -259,8 +268,9 @@
 
   std::size_t reload_group_native_bucketed(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
-    if (!structure_codec_ || options_.codec != compression::kCodecNative || layout_b_ != 16 ||
-        workspace_layout_ != WorkspaceLayout::kAoS || batch_width_ < 2 ||
+    if (!structure_codec_ || options_.codec != compression::kCodecNative ||
+        !backend::hip::structure_geometry_supported(block_amplitudes_) ||
+        batch_width_ < 2 ||
         codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
 
     constexpr std::size_t width = 2 * backend::hip::PlanarCodec::kNativeBatchBlocks;

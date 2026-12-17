@@ -101,6 +101,34 @@ cf::CompressedBlock chunked_block(std::uint64_t id, float first_bound, float sec
   return block;
 }
 
+// Structurally valid Real dither packet: every subchunk declares a 2-byte
+// extent. legacy_or selects the historical header word (full raw extent
+// OR-ed with the dither flags); otherwise the word stores only the low
+// 28 bits of the extent, as the current encoder does.
+cf::CompressedBlock real_dither_block(std::uint64_t id, std::uint32_t amplitudes,
+                                      bool legacy_or) {
+  const std::uint32_t chunks = amplitudes / 4096;
+  const std::uint32_t raw = amplitudes * 4;
+  const float bound = 1.0f / 1024;
+  cf::BlockMeta meta;
+  meta.codec = cf::kCodecReal;
+  meta.amplitude_count = amplitudes;
+  meta.params = cf::InterleavedParams{double(bound)};
+  meta.payload_len = 16 + 4 * chunks;
+  auto block = mem::make_block(id, meta, std::byte{0}, meta.payload_len);
+  auto* bytes = mem::MemoryManager::instance().host_write(block.payload, meta.payload_len);
+  const std::uint32_t marker = legacy_or ? (raw | 0xc0000000u)
+                                         : ((raw & 0x0fffffffu) | 0xc0000000u);
+  put_le(bytes, marker, 4);
+  put_le(bytes + 4, 12345, 4);
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &bound, sizeof(bits));
+  put_le(bytes + 8, bits, 4);
+  put_le(bytes + 12, 6789, 4);
+  for (std::uint32_t c = 0; c < chunks; ++c) put_le(bytes + 16 + 2 * c, 2, 2);
+  return block;
+}
+
 std::vector<const cf::CompressedBlock*> ptrs_of(const std::vector<cf::CompressedBlock>& bs) {
   std::vector<const cf::CompressedBlock*> out;
   out.reserve(bs.size());
@@ -228,6 +256,48 @@ TEST_CASE("b>16 native packets use a validated per-chunk directory", "[wire][nat
   std::vector<std::byte> shortened(base, base + payload_len - 1);
   CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, shortened.data(), shortened.size()),
                   std::invalid_argument);
+}
+
+TEST_CASE("real dither packets validate on the host at b=26..28", "[wire][real]") {
+  // The raw extent of a b>=26 Real block (2^28 bytes and up) does not fit
+  // the dither header's low-28-bit field; host validation formerly compared
+  // the masked field against the full extent and rejected every such
+  // packet on host reload/MPI receive even though device decode accepted
+  // it. Both header spellings must validate, corrupt fields must not.
+  for (const std::uint32_t b : {25u, 26u, 27u, 28u}) {
+    CAPTURE(b);
+    const std::uint32_t amplitudes = std::uint32_t{1} << b;
+    auto block = real_dither_block(1, amplitudes, false);
+    CHECK_NOTHROW(cf::validate_host_block_payload(
+        block.meta, mem::block_payload_read(block), block.meta.payload_len));
+    const auto message = comm::encode_message(MessageType::kBlockSingle, {&block});
+    CHECK(comm::decode_message(message.data(), message.size()).size() == 1);
+    // Corrupting the stored extent (low bit) or the bound is still caught.
+    const auto* base = mem::block_payload_read(block);
+    const std::size_t len = block.meta.payload_len;
+    std::vector<std::byte> bytes(base, base + len);
+    bytes[0] ^= std::byte{1};
+    CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, bytes.data(), bytes.size()),
+                    std::invalid_argument);
+    std::vector<std::byte> bad_bound(base, base + len);
+    bad_bound[8] ^= std::byte{1};
+    CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, bad_bound.data(),
+                                                    bad_bound.size()),
+                    std::invalid_argument);
+    std::vector<std::byte> bad_entry(base, base + len);
+    put_le(bad_entry.data() + 16, 1, 2);
+    CHECK_THROWS_AS(cf::validate_host_block_payload(block.meta, bad_entry.data(),
+                                                    bad_entry.size()),
+                    std::invalid_argument);
+  }
+  // Packets written with the historical full-extent header word remain
+  // readable at the widths where the extent collided with flag bits.
+  for (const std::uint32_t b : {26u, 28u}) {
+    CAPTURE(b);
+    auto block = real_dither_block(2, std::uint32_t{1} << b, true);
+    CHECK_NOTHROW(cf::validate_host_block_payload(
+        block.meta, mem::block_payload_read(block), block.meta.payload_len));
+  }
 }
 
 TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]") {

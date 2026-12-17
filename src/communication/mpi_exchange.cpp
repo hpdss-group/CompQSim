@@ -29,6 +29,12 @@ namespace {
 //(会话 dup)进一步与调用者上下文隔离。
 constexpr int kWireTag = 7;
 
+// MPI counts are int-sized: packets larger than this are posted as a
+// sequence of same-tag segments (MPI non-overtaking matching keeps the
+// per-peer segment order), so a single logical block can exceed the
+// int32 message limit without a second wire format.
+constexpr std::uint64_t kSegmentBytes = std::uint64_t{1} << 28;
+
 }  // namespace
 
 struct MpiBlockExchange::State {
@@ -62,6 +68,15 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   // ④:贴出的请求(Irecv/Isend);posted_ 且 !requests_done_ 时在途。
   std::vector<MPI_Request> requests;
   std::vector<MPI_Status> statuses_;  // 仅契约构建填充
+  // Posted MPI segments in request order (receives first, then sends);
+  // each segment is one MPI call against a slice of a packet buffer.
+  struct Segment {
+    bool incoming = true;
+    std::size_t index = 0;
+    std::uint64_t offset = 0;
+    int length = 0;
+  };
+  std::vector<Segment> segments_;
   bool posted_ = false;
   bool requests_done_ = false;
 
@@ -73,7 +88,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     std::uint64_t bytes = 0;
     for (const auto& packet : outbound_packets) bytes += packet.second.capacity();
     for (const auto& in : incoming) bytes += in.buffer.capacity();
-    bytes += requests.capacity() * sizeof(MPI_Request) + statuses_.capacity() * sizeof(MPI_Status);
+    bytes += requests.capacity() * sizeof(MPI_Request) + statuses_.capacity() * sizeof(MPI_Status) +
+             segments_.capacity() * sizeof(Segment);
     memory::MemoryManager::instance().note_external_host_usage(ledger_key, bytes);
   }
 
@@ -175,12 +191,24 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     std::vector<compression::CompressedBlock> received;
     if constexpr (kContractChecks) {
       // 防御:实际到达字节数必须与协商长度一致(不依赖 decode 侧的
-      // 间接症状)。
-      for (std::size_t i = 0; i < incoming.size(); ++i) {
+      // 间接症状)。大包按分片到达,逐分片核对后按包汇总。
+      std::vector<std::uint64_t> arrived(incoming.size(), 0);
+      for (std::size_t si = 0; si < segments_.size(); ++si) {
+        const auto& segment = segments_[si];
+        if (!segment.incoming) continue;
         int actual = 0;
-        if (MPI_Get_count(&statuses_[i], MPI_BYTE, &actual) != MPI_SUCCESS ||
-            static_cast<std::uint64_t>(actual) != incoming[i].length) {
-          throw_exchange("received " + std::to_string(actual) + " bytes from rank " +
+        if (MPI_Get_count(&statuses_[si], MPI_BYTE, &actual) != MPI_SUCCESS ||
+            actual != segment.length) {
+          throw_exchange("received segment of " + std::to_string(actual) +
+                         " bytes from rank " +
+                         std::to_string(incoming[segment.index].src) +
+                         ", negotiated segment " + std::to_string(segment.length));
+        }
+        arrived[segment.index] += static_cast<std::uint64_t>(actual);
+      }
+      for (std::size_t i = 0; i < incoming.size(); ++i) {
+        if (arrived[i] != incoming[i].length) {
+          throw_exchange("received " + std::to_string(arrived[i]) + " bytes from rank " +
                          std::to_string(incoming[i].src) + ", negotiated " +
                          std::to_string(incoming[i].length));
         }
@@ -343,13 +371,13 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   // 对齐;正式构建无延迟失败概念,恒为打包产物。
   const int R = st_->size;
   std::vector<int> send_counts(static_cast<std::size_t>(R), 0);
-  std::vector<int> send_lengths;
+  std::vector<std::int64_t> send_lengths;
   if (!pack_error) {
     for (int dst = 0; dst < R; ++dst) {
       send_counts[static_cast<std::size_t>(dst)] =
           static_cast<int>(per_dst[static_cast<std::size_t>(dst)].size());
       for (const auto& packet : per_dst[static_cast<std::size_t>(dst)]) {
-        send_lengths.push_back(static_cast<int>(packet.size()));
+        send_lengths.push_back(static_cast<std::int64_t>(packet.size()));
       }
     }
   }
@@ -366,7 +394,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
     recv_displacements[static_cast<std::size_t>(r)] = total_in;
     total_in += recv_counts[static_cast<std::size_t>(r)];
   }
-  std::vector<int> recv_lengths(static_cast<std::size_t>(std::max(total_in, 0)), 0);
+  std::vector<std::int64_t> recv_lengths(static_cast<std::size_t>(std::max(total_in, 0)), 0);
   std::vector<int> send_displacements(static_cast<std::size_t>(R), 0);
   int total_out = 0;
   for (int r = 0; r < R; ++r) {
@@ -374,8 +402,8 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
     total_out += send_counts[static_cast<std::size_t>(r)];
   }
   if (MPI_Alltoallv(send_lengths.data(), send_counts.data(), send_displacements.data(),
-                    MPI_INT, recv_lengths.data(), recv_counts.data(),
-                    recv_displacements.data(), MPI_INT, st_->comm) != MPI_SUCCESS) {
+                    MPI_INT64_T, recv_lengths.data(), recv_counts.data(),
+                    recv_displacements.data(), MPI_INT64_T, st_->comm) != MPI_SUCCESS) {
     op->fail_job("MPI_Alltoallv failed during description negotiation");
   }
 
@@ -426,32 +454,47 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   // 消息残留到下一轮。就绪确认失败后由 complete() 的排干路径统一收尾。
   if (st_->size > 1) {
     try {
-      const std::size_t n_in = op->incoming.size();
-      const std::size_t n_out = op->outbound_packets.size();
       for (Op::Incoming& in : op->incoming) {
-        if (in.length > 0x7FFFFFFFull) {
-          throw_exchange("incoming packet exceeds MPI count limit");
-        }
         in.buffer.resize(static_cast<std::size_t>(in.length));
       }
-      op->requests.assign(n_in + n_out, MPI_REQUEST_NULL);
+      // Segment every packet for posting: MPI counts are int-sized, and
+      // same-tag messages from one peer match in posting order, so the
+      // segment sequence reassembles each packet in place.
+      op->segments_.clear();
+      for (std::size_t i = 0; i < op->incoming.size(); ++i) {
+        const auto length = op->incoming[i].length;
+        for (std::uint64_t off = 0; off < length; off += kSegmentBytes)
+          op->segments_.push_back(
+              {true, i, off, static_cast<int>(std::min(kSegmentBytes, length - off))});
+      }
+      for (std::size_t i = 0; i < op->outbound_packets.size(); ++i) {
+        const auto length = op->outbound_packets[i].second.size();
+        for (std::size_t off = 0; off < length; off += kSegmentBytes)
+          op->segments_.push_back(
+              {false, i, off, static_cast<int>(std::min<std::size_t>(kSegmentBytes, length - off))});
+      }
+      op->requests.assign(op->segments_.size(), MPI_REQUEST_NULL);
       if constexpr (kContractChecks) {
         op->statuses_.assign(op->requests.size(), MPI_Status{});
       }
       op->report_ledger();  // All potentially allocating bookkeeping precedes MPI posts.
-      for (std::size_t i = 0; i < n_in; ++i) {
-        Op::Incoming& in = op->incoming[i];
-        if (MPI_Irecv(in.buffer.data(), static_cast<int>(in.length), MPI_BYTE, in.src,
-                      kWireTag, st_->comm, &op->requests[i]) != MPI_SUCCESS) {
-          throw_exchange("MPI_Irecv failed while posting exchange requests");
-        }
-      }
-      for (std::size_t i = 0; i < n_out; ++i) {
-        auto& [dst, packet] = op->outbound_packets[i];
-        if (MPI_Isend(const_cast<std::byte*>(packet.data()),
-                      static_cast<int>(packet.size()), MPI_BYTE, dst, kWireTag, st_->comm,
-                      &op->requests[n_in + i]) != MPI_SUCCESS) {
-          throw_exchange("MPI_Isend failed while posting exchange requests");
+      for (std::size_t si = 0; si < op->segments_.size(); ++si) {
+        const auto& segment = op->segments_[si];
+        if (segment.incoming) {
+          Op::Incoming& in = op->incoming[segment.index];
+          if (MPI_Irecv(in.buffer.data() + static_cast<std::size_t>(segment.offset),
+                        segment.length, MPI_BYTE, in.src,
+                        kWireTag, st_->comm, &op->requests[si]) != MPI_SUCCESS) {
+            throw_exchange("MPI_Irecv failed while posting exchange requests");
+          }
+        } else {
+          auto& [dst, packet] = op->outbound_packets[segment.index];
+          if (MPI_Isend(const_cast<std::byte*>(packet.data() +
+                                               static_cast<std::size_t>(segment.offset)),
+                        segment.length, MPI_BYTE, dst, kWireTag, st_->comm,
+                        &op->requests[si]) != MPI_SUCCESS) {
+            throw_exchange("MPI_Isend failed while posting exchange requests");
+          }
         }
       }
       op->posted_ = true;

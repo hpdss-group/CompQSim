@@ -234,8 +234,7 @@ StagePreparation prepare_stage(
   auto& cross_card = prepared.cross_card;
   if (prepared.mode == StageMode::kNativeLossy) {
     const auto schedule = pauli_orbit::stage_alias_schedule(
-        plan.layout, stage.inner, orbit_mask, si, plan.stages.size(), R,
-        options.fidelity_layout == FidelityLayout::kInterleaved);
+        plan.layout, stage.inner, orbit_mask, si, plan.stages.size(), R);
     if (schedule.group_order) {
       prepared.group_order.emplace(it, orbit_mask.flip);
     } else if (schedule.cross_card) {

@@ -34,6 +34,7 @@
 #include "build_config.hpp"
 #include "compression/alias_selection.hpp"
 #include "compression/block_format.hpp"
+#include "compression/native_packet.hpp"
 #include "compression/compression_env.hpp"
 #include "compression/window_budget_ledger.hpp"
 #include "memory/device_allocator.hpp"

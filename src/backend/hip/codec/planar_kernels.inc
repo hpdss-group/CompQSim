@@ -44,8 +44,13 @@ struct EncodeScanViews {
   ConstComplexView inputs[Width];
 };
 
-// A partial tile covers at most 2048 amplitudes, so each packed 16-bit count
-// stays below 65536. The loop handles every legal block width, not only b=16.
+// Real and imaginary counts stay in separate lanes, as in scan_components:
+// the grid is only partial_count(chunk_amplitudes) blocks wide, so a tile
+// reaches 65536 amplitudes at b=21 and a packed 16-bit lane would wrap to
+// zero. Per-partial 32-bit lanes cannot wrap for a legal block: tiles are
+// at most 2048 amplitudes up to one chunk and ceil(n/32) beyond it, with n
+// bounded by validate_configuration. The row reduction sums the lanes into
+// the 64-bit Reduction flags.
 template<std::size_t Width, WorkspaceLayout InputLayout>
 __global__ void scan_encode_batch_kernel(EncodeScanViews<Width> views, std::size_t n,
                                         Reduction* partial) {
@@ -54,52 +59,60 @@ __global__ void scan_encode_batch_kernel(EncodeScanViews<Width> views, std::size
   const std::size_t stride = std::size_t(gridDim.x) * kThreads;
   const auto input = views.inputs[blockIdx.y];
   double energy = 0.;
-  unsigned invalid = 0, nonzero = 0, support = 0;
+  unsigned invalid_re = 0, invalid_im = 0, nonzero_re = 0, nonzero_im = 0, support = 0;
   // Packet flags preserve the sign of zero; density ignores it.
   for (std::size_t i = std::size_t(blockIdx.x) * kThreads + tid; i < n; i += stride) {
     const auto v = load<InputLayout>(input, i);
     const unsigned x = __float_as_uint(v.x), y = __float_as_uint(v.y);
-    nonzero += unsigned(x != 0) | (unsigned(y != 0) << 16);
-    invalid += unsigned(!isfinite(v.x)) | (unsigned(!isfinite(v.y)) << 16);
+    nonzero_re += unsigned(x != 0);
+    nonzero_im += unsigned(y != 0);
+    invalid_re += unsigned(!isfinite(v.x));
+    invalid_im += unsigned(!isfinite(v.y));
     support += unsigned((x & 0x7fffffffu) != 0) + unsigned((y & 0x7fffffffu) != 0);
     const double re = v.x, im = v.y;
     energy += re * re;
     energy += im * im;
   }
   __shared__ double sum[kThreads];
-  __shared__ unsigned flags[3][kThreads];
+  __shared__ unsigned flags[5][kThreads];
   #pragma unroll
   for (unsigned d = 128; d >= kQualityWidth; d >>= 1) {
     if (tid >= d && tid < 2 * d) {
       sum[tid] = energy;
-      flags[0][tid] = invalid;
-      flags[1][tid] = nonzero;
-      flags[2][tid] = support;
+      flags[0][tid] = invalid_re;
+      flags[1][tid] = invalid_im;
+      flags[2][tid] = nonzero_re;
+      flags[3][tid] = nonzero_im;
+      flags[4][tid] = support;
     }
     __syncthreads();
     if (tid < d) {
       energy += sum[tid + d];
-      invalid += flags[0][tid + d];
-      nonzero += flags[1][tid + d];
-      support += flags[2][tid + d];
+      invalid_re += flags[0][tid + d];
+      invalid_im += flags[1][tid + d];
+      nonzero_re += flags[2][tid + d];
+      nonzero_im += flags[3][tid + d];
+      support += flags[4][tid + d];
     }
   }
   if (tid < kQualityWidth) {
     #pragma unroll
     for (int d = kQualityWidth / 2; d; d >>= 1) {
       energy += __shfl_down(energy, d, kQualityWidth);
-      invalid += __shfl_down(invalid, d, kQualityWidth);
-      nonzero += __shfl_down(nonzero, d, kQualityWidth);
+      invalid_re += __shfl_down(invalid_re, d, kQualityWidth);
+      invalid_im += __shfl_down(invalid_im, d, kQualityWidth);
+      nonzero_re += __shfl_down(nonzero_re, d, kQualityWidth);
+      nonzero_im += __shfl_down(nonzero_im, d, kQualityWidth);
       support += __shfl_down(support, d, kQualityWidth);
     }
     if (!tid) {
       Reduction result{};
       result.value[0] = energy;
       result.value[1] = support;
-      result.flags[0] = invalid & 65535u;
-      result.flags[1] = invalid >> 16;
-      result.flags[2] = nonzero & 65535u;
-      result.flags[3] = nonzero >> 16;
+      result.flags[0] = invalid_re;
+      result.flags[1] = invalid_im;
+      result.flags[2] = nonzero_re;
+      result.flags[3] = nonzero_im;
       partial[blockIdx.y * gridDim.x + blockIdx.x] = result;
     }
   }
@@ -191,6 +204,14 @@ struct PreparedBlock {
   bool quality_ready = false;
   double bound = 0.;
   bool multichunk_native = false;
+  // Exact (Raw) moments computed once by prepared_outcome and reused by
+  // finish_prepared's Raw fallback, so quote, writeback and settlement
+  // share bit-identical moments for Raw slots.
+  std::optional<compression::BlockQuality> exact_quality_cache;
+  // The split-stream path assembled (and indexed) the whole-block payload
+  // in generic_payload during preparation; finish_prepared must not try
+  // to reassemble it from batch slots a later window already reused.
+  bool multichunk_assembled = false;
   std::uint32_t multichunk_length = 0;
   float multichunk_bound = 0.f;
   double scan_ms = 0.0, encode_ms = 0.0, decode_ms = 0.0, quality_ms = 0.0;

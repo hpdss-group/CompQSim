@@ -199,14 +199,16 @@
     return (banks_ ? banks_->allocated_bytes() : 0) + codecs_.capacity() +
            orbit_alias_trial_.device_bytes() + orbit_reload_items_.bytes + audit_result_.bytes +
            (codecs_.has_codec() ? codecs_.codec()->workspace_bytes() : 0) +
-           (structure_codec_ ? backend::hip::NativeStructureCodec::device_bytes(structure_capacity_) : 0);
+           (structure_codec_ ? backend::hip::NativeStructureCodec::device_bytes(
+                                 structure_capacity_, static_cast<unsigned>(block_amplitudes_)) : 0);
   }
 
   std::uint64_t host_bytes() const {
     return (staging_ ? 4 * staging_->slot_bytes() : 0) +
            (codecs_.has_codec() ? codecs_.codec()->host_workspace_bytes() : 0) +
            quality_state_.host_bytes() +
-           (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(structure_capacity_) : 0);
+           (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(
+                                 structure_capacity_, static_cast<unsigned>(block_amplitudes_)) : 0);
   }
 
   void publish_ledger(std::uint64_t device, std::uint64_t host) {

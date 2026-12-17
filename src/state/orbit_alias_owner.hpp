@@ -11,7 +11,7 @@ inline const compression::CompressedBlock& orbit_alias_owner(
   const auto* params = std::get_if<compression::OrbitAliasParams>(&alias.meta.params);
   const auto& layout = state.layout();
   if (!params || alias.meta.codec != compression::kCodecOrbitAlias || !alias.payload.null() ||
-      layout.num_qubits>32 || layout.block_qubits>16 ||
+      layout.num_qubits>32 ||
       alias.id>=layout.num_blocks() || params->owner>=layout.num_blocks() || params->owner==alias.id ||
       params->parity >= (std::uint64_t{1} << layout.num_qubits))
     throw std::invalid_argument("compqsim: invalid orbit alias owner or layout");

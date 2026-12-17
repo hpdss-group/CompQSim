@@ -43,9 +43,9 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
                            std::uint64_t bpg, int me);
 
 // Alias owner 配对谓词(生成与计价共用):owner 组来自较早窗口
-// (严格小于本窗首组),才可能已发布并被取包/测量。与 rank 数无关——
-// 单卡 b<16 同样进入本地候选测量并分配三块 Host 数组;远端传输在
-// 计价处另叠加 R>1 与 holder!=executor 条件。
+// (严格小于本窗首组),才可能已发布并被取包/测量。跨卡候选在任意块宽
+// 与布局下按同一调度谓词进入本地候选测量并分配三块 Host 数组;远端
+// 传输在计价处另叠加 R>1 与 holder!=executor 条件。
 inline bool owner_from_earlier_window(const CrossCardAliasPlan* cross_card, std::uint64_t group,
                                       std::uint64_t first_group) {
   return cross_card != nullptr && cross_card->active && cross_card->distribution != nullptr &&

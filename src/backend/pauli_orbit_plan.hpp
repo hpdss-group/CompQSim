@@ -23,21 +23,42 @@ inline bool transport(Mask& mask, const GateOp& gate) {
   const auto bit = std::uint64_t{1} << gate.qubits[0];
   const bool x = (mask.flip & bit) != 0;
   const bool z = (mask.parity & bit) != 0;
-  const auto hadamard = [&] {
-    if (x && z) mask.phase ^= 2;
-    if (x != z) {
-      mask.flip ^= bit;
-      mask.parity ^= bit;
+  const auto hadamard = [&](std::uint64_t qbit) {
+    const bool qx = (mask.flip & qbit) != 0;
+    const bool qz = (mask.parity & qbit) != 0;
+    if (qx && qz) mask.phase ^= 2;
+    if (qx != qz) {
+      mask.flip ^= qbit;
+      mask.parity ^= qbit;
     }
   };
   switch (gate.type) {
     case GateType::H:
-      hadamard();
+      hadamard(bit);
       return true;
     case GateType::CX: {
       const auto target = std::uint64_t{1} << gate.qubits[1];
       if (x) mask.flip ^= target;
       if (mask.parity & target) mask.parity ^= bit;
+      return true;
+    }
+    case GateType::CZ: {
+      // CZ == H(b) CX(a,b) H(b) by definition; composing the three
+      // transports gives the closed form (flip unchanged, parity_a ^= x_b,
+      // parity_b ^= x_a) plus the H-bracket phase terms, which a direct
+      // generator rule would have to reproduce sector by sector.
+      const auto target = std::uint64_t{1} << gate.qubits[1];
+      hadamard(target);
+      if (mask.flip & bit) mask.flip ^= target;
+      if (mask.parity & target) mask.parity ^= bit;
+      hadamard(target);
+      return true;
+    }
+    case GateType::SWAP: {
+      // A permutation: flip/parity bits simply exchange places.
+      const auto target = std::uint64_t{1} << gate.qubits[1];
+      if (x != ((mask.flip & target) != 0)) mask.flip ^= bit | target;
+      if (z != ((mask.parity & target) != 0)) mask.parity ^= bit | target;
       return true;
     }
     case GateType::X:
@@ -61,7 +82,7 @@ inline bool transport(Mask& mask, const GateOp& gate) {
     case GateType::U3: {
       if (gate.params[0] == frontend::kPi / 2 && gate.params[1] == 0. &&
           gate.params[2] == frontend::kPi) {
-        hadamard();
+        hadamard(bit);
         return true;
       }
       return false;
@@ -130,16 +151,27 @@ struct StageAliasSchedule {
 inline StageAliasSchedule stage_alias_schedule(
     const StateLayout& layout, const std::vector<std::uint32_t>& inner,
     const Mask& mask, std::size_t stage_index, std::size_t stage_count,
-    int rank_count, bool interleaved) {
+    int rank_count) {
   StageAliasSchedule result;
   if (!mask.known || !mask.flip) return result;
   const auto location = locate_orbit_xor(layout, inner, mask.flip);
-  const bool last_stage = stage_index + 1 == stage_count;
-  if ((rank_count == 1 && layout.block_qubits == 16) ||
-      (rank_count > 1 && last_stage && location.group_xor == 0)) {
+  (void)stage_index;
+  (void)stage_count;
+  // Single qualification predicate shared by scheduling, workspace
+  // reservation and the backend trial: the local group-order trial runs
+  // single-rank at any block width/layout, and multi-rank for a
+  // within-group partner at every stage; a cross-group partner is
+  // measured through the cross-card host path. No width/layout branch.
+  // A within-group partner lives in the group the executing rank already
+  // holds, so committing it in a non-last stage needs no new transport:
+  // later stages resolve exactly like any other alias -- local owners are
+  // reload-gated by SourceRetirement's local refs, remote owners are
+  // priced, fetched and cached per stage before the window runs, and the
+  // final-result reload uses the same paths already exercised by
+  // single-rank group-order and cross-card aliases in earlier stages.
+  if (rank_count == 1 || (rank_count > 1 && location.group_xor == 0)) {
     result.group_order = true;
-  } else if (layout.block_qubits <= 16 && location.group_xor != 0 && interleaved &&
-             (rank_count > 1 || layout.block_qubits < 16)) {
+  } else if (location.group_xor != 0) {
     result.cross_card = true;
   }
   if (result.group_order || result.cross_card) {

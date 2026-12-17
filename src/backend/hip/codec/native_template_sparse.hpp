@@ -6,7 +6,6 @@
 
 namespace compq_template {
 
-inline constexpr unsigned kBlockComplex = 1u << 16;
 inline constexpr unsigned kMaxSparse = 8;
 
 struct Moments {
@@ -88,19 +87,30 @@ __device__ inline void merge_anchors(RankedIndex* left, const RankedIndex* right
   for (unsigned i = 0; i < kMaxSparse; ++i) left[i] = merged[i];
 }
 
-static __global__ void propose(const float2* input, BlockProposals* output) {
+static __global__ void propose(const float2* input, BlockProposals* output,
+                               unsigned amplitudes, const unsigned* viable) {
   __shared__ RankedIndex top[kThreads][kMaxSparse];
   __shared__ InputMoments moments[kThreads];
   __shared__ Residuals residuals[kThreads];
   __shared__ float2 centroid;
 
   const unsigned lane = threadIdx.x;
-  const auto* source = input + std::size_t(blockIdx.x) * kBlockComplex;
+  const auto* source = input + std::size_t(blockIdx.x) * amplitudes;
   auto* block = output + blockIdx.x;
+  // Screened-out blocks (viable==0) still need the first pass for
+  // valid/nonzero/input_energy; screened zero blocks (viable==2) skip
+  // even that -- the screen already proved every component zero.
+  if (viable && viable[blockIdx.x] == 2u) {
+    if (!lane) {
+      *block = {};
+      block->valid = 1;
+    }
+    return;
+  }
   RankedIndex local[kMaxSparse];
   for (auto& anchor : local) anchor = {0., kNoIndex};
   InputMoments sum{};
-  for (unsigned i = lane; i < kBlockComplex; i += kThreads) {
+  for (unsigned i = lane; i < amplitudes; i += kThreads) {
     const auto value = source[i];
     const double real = value.x, imaginary = value.y;
     if (!isfinite(real) || !isfinite(imaginary)) {
@@ -142,8 +152,20 @@ static __global__ void propose(const float2* input, BlockProposals* output) {
     }
     return;
   }
+  if (viable && !viable[blockIdx.x]) {
+    // Constant/sparse residuals cannot pass for this block (screen
+    // proof); skip the second pass and report only the summary the
+    // host needs to reach the phase-fit nomination.
+    if (!lane) {
+      *block = {};
+      block->valid = 1;
+      block->nonzero = full.nonzero;
+      block->sparse.input_energy = full.energy;
+    }
+    return;
+  }
   if (!lane) {
-    centroid = make_float2(float(full.real / kBlockComplex), float(full.imaginary / kBlockComplex));
+    centroid = make_float2(float(full.real / amplitudes), float(full.imaginary / amplitudes));
   }
   __syncthreads();
 
@@ -155,7 +177,7 @@ static __global__ void propose(const float2* input, BlockProposals* output) {
   }
   const double cx = centroid.x, cy = centroid.y;
   Residuals error{};
-  for (unsigned i = lane; i < kBlockComplex; i += kThreads) {
+  for (unsigned i = lane; i < amplitudes; i += kThreads) {
     const auto value = source[i];
     const double x = value.x, y = value.y;
     const double dx = x - cx, dy = y - cy;
@@ -180,7 +202,7 @@ static __global__ void propose(const float2* input, BlockProposals* output) {
   *block = {};
   block->valid = 1;
   block->nonzero = full.nonzero;
-  block->constant = {{full.energy, kBlockComplex * (cx * cx + cy * cy),
+  block->constant = {{full.energy, double(amplitudes) * (cx * cx + cy * cy),
                       full.real * cx + full.imaginary * cy, full.real * cy - full.imaginary * cx,
                       residuals[0].constant}, centroid};
   auto& sparse = block->sparse;
@@ -205,9 +227,11 @@ static __global__ void propose(const float2* input, BlockProposals* output) {
 }  // namespace detail
 
 inline void launch_sparse_constant(const float2* input, unsigned blocks, BlockProposals* output,
-                                   hipStream_t stream) {
+                                   hipStream_t stream, unsigned amplitudes,
+                                   const unsigned* viable = nullptr) {
   if (!blocks) return;
-  hipLaunchKernelGGL(detail::propose, dim3(blocks), dim3(detail::kThreads), 0, stream, input, output);
+  hipLaunchKernelGGL(detail::propose, dim3(blocks), dim3(detail::kThreads), 0, stream, input, output,
+                     amplitudes, viable);
 }
 
 }  // namespace compq_template

@@ -222,3 +222,96 @@ TEST_CASE("quality direct index: multi-rank visit restriction equals physical or
   CHECK(stats.empty_shards > 0);
   CHECK(stats.visits > 0);
 }
+
+TEST_CASE("multi-rank within-group orbit alias is scheduled at every stage",
+          "[distribution][alias]") {
+  // b=12, inner={12}: flip bit 12 is the slot xor inside a group (the
+  // partner block sits in the same group on the same rank), while flip
+  // bit 13 crosses groups. The group-order trial must run for the
+  // within-group partner at non-last stages too: an alias committed there
+  // is reloaded by later stages exactly like single-rank group-order and
+  // cross-card aliases (local reads retirement-gated, remote owners
+  // fetched per stage), so the former last-stage-only gate only lost
+  // coverage. Cross-group partners keep the cross-card path.
+  const StateLayout layout(20, 12);
+  const std::vector<std::uint32_t> inner{12};
+  const compqsim::pauli_orbit::Mask within{std::uint64_t{1} << 12, 0, 0, true};
+  const compqsim::pauli_orbit::Mask across{std::uint64_t{1} << 13, 0, 0, true};
+  for (std::size_t stage = 0; stage < 3; ++stage) {
+    const auto in = compqsim::pauli_orbit::stage_alias_schedule(
+        layout, inner, within, stage, 3, 2);
+    CHECK(in.group_order);
+    CHECK_FALSE(in.cross_card);
+    CHECK(in.group_xor == 0);
+    CHECK(in.slot_xor == 1);
+    const auto out = compqsim::pauli_orbit::stage_alias_schedule(
+        layout, inner, across, stage, 3, 2);
+    CHECK_FALSE(out.group_order);
+    CHECK(out.cross_card);
+    CHECK(out.group_xor != 0);
+  }
+  const auto single = compqsim::pauli_orbit::stage_alias_schedule(
+      layout, inner, within, 0, 3, 1);
+  CHECK(single.group_order);
+}
+
+TEST_CASE("SWAP and CZ transport match their CX decompositions on every mask",
+          "[distribution][alias]") {
+  // Alias eligibility must not depend on how a two-qubit gate is spelled:
+  // SWAP == CX(a,b) CX(b,a) CX(a,b) and CZ == H(b) CX(a,b) H(b) as
+  // operators, so Pauli transport through the native spelling must match
+  // transport through the decomposition for every flip/parity/phase
+  // sector, in both qubit orders.
+  using compqsim::GateOp;
+  using compqsim::GateType;
+  const auto gate1 = [](GateType type, std::uint32_t a) {
+    GateOp op;
+    op.type = type;
+    op.qubits = {a};
+    return op;
+  };
+  const auto gate2 = [](GateType type, std::uint32_t a, std::uint32_t b) {
+    GateOp op;
+    op.type = type;
+    op.qubits = {a, b};
+    return op;
+  };
+  const auto apply = [&](compqsim::pauli_orbit::Mask mask,
+                         const std::vector<GateOp>& ops) {
+    for (const auto& op : ops) REQUIRE(compqsim::pauli_orbit::transport(mask, op));
+    REQUIRE(mask.known);
+    return mask;
+  };
+  for (const auto order : {std::pair{0u, 1u}, std::pair{2u, 5u}}) {
+    const auto [a, b] = order;
+    const std::vector<GateOp> swap_cx{gate2(GateType::CX, a, b), gate2(GateType::CX, b, a),
+                                      gate2(GateType::CX, a, b)};
+    const std::vector<GateOp> cz_cx{gate1(GateType::H, b), gate2(GateType::CX, a, b),
+                                    gate1(GateType::H, b)};
+    for (unsigned bits = 0; bits < 16; ++bits) {
+      for (unsigned phase = 0; phase < 4; ++phase) {
+        compqsim::pauli_orbit::Mask start;
+        start.flip = ((bits & 1u) ? std::uint64_t{1} << a : 0) |
+                     ((bits & 2u) ? std::uint64_t{1} << b : 0);
+        start.parity = ((bits & 4u) ? std::uint64_t{1} << a : 0) |
+                       ((bits & 8u) ? std::uint64_t{1} << b : 0);
+        start.phase = phase;
+        start.known = true;
+        const auto swap_native = apply(start, {gate2(GateType::SWAP, a, b)});
+        const auto swap_decomp = apply(start, swap_cx);
+        CHECK(swap_native.flip == swap_decomp.flip);
+        CHECK(swap_native.parity == swap_decomp.parity);
+        CHECK(swap_native.phase == swap_decomp.phase);
+        const auto cz_native = apply(start, {gate2(GateType::CZ, a, b)});
+        const auto cz_decomp = apply(start, cz_cx);
+        CHECK(cz_native.flip == cz_decomp.flip);
+        CHECK(cz_native.parity == cz_decomp.parity);
+        CHECK(cz_native.phase == cz_decomp.phase);
+        const auto cz_swapped = apply(start, {gate2(GateType::CZ, b, a)});
+        CHECK(cz_swapped.flip == cz_native.flip);
+        CHECK(cz_swapped.parity == cz_native.parity);
+        CHECK(cz_swapped.phase == cz_native.phase);
+      }
+    }
+  }
+}

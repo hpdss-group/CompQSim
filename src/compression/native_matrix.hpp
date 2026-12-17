@@ -35,9 +35,9 @@ inline NativeMatrixCheck validate_native_matrix(const Options& options,
     return result;
   }
   const std::uint32_t b = block_qubits;
-  if (b < 1 || b > 27) {
+  if (b < 1 || b > 28) {
     result.ok = false;
-    result.error = "native compression requires block_qubits in [1,27]";
+    result.error = "native compression requires block_qubits in [1,28]";
     return result;
   }
   if (b > num_qubits) {

@@ -571,11 +571,26 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
           continue;
         }
       }
-      // Leave a whole X/CX run preceding a rotation available to the phase matcher.
-      if (pure >= min_permutation && pure <= PhaseProgram::lookahead &&
-          (pure > 2 || next_rotation == count || !mix_rotation(gates[next_rotation].type)) &&
-          (next_rotation == count || !phase_rotation(gates[next_rotation].type))) {
-        if (const auto n = launch_permutation<Streaming, Layout>(amps, dim, gates + i, pure, stream)) {
+      // Leave a whole X/CX run preceding a rotation available to the phase
+      // matcher. A run longer than the phase lookahead cannot be claimed by
+      // it (its scan stops at the lookahead), so fuse such a run from the
+      // first gate in lookahead-bounded segments -- each segment uses the
+      // same bounded rescans as a short run -- instead of executing the
+      // excess singly while the remaining run shrinks to the lookahead.
+      // Within the lookahead the phase attempt above already had first
+      // refusal and only declines when no diagonal prefix closes in the
+      // window, so a declined match fuses the permutation prefix now
+      // (even when the next gate is a phase rotation) instead of
+      // stranding the tail before it; the suffix is reconsidered from
+      // the new position.
+      const bool long_run = pure > PhaseProgram::lookahead;
+      if (pure >= min_permutation &&
+          (long_run || (pure <= PhaseProgram::lookahead &&
+                        (pure > 2 || next_rotation == count ||
+                         !mix_rotation(gates[next_rotation].type))))) {
+        const auto segment = long_run ? PhaseProgram::lookahead : pure;
+        if (const auto n =
+                launch_permutation<Streaming, Layout>(amps, dim, gates + i, segment, stream)) {
           hit_plan(kHitPermutation, plan_hits);
           i += n - 1;
           continue;

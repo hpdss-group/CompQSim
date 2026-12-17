@@ -228,7 +228,8 @@ void check_packet(const unsigned char* packets, std::size_t stride, int bytes,
       // Positive extents and exact total imply every prefix fits in stored.
       const bool valid = !prefix.invalid() && any_rice == tagged &&
           stored >= frame && stored <= frame + bytes && frame + int(prefix.sum & kSizeMask) == stored &&
-          (shifted ? (unsigned(header[0]) & detail::dgrid_bytes_mask) == unsigned(bytes)
+          (shifted ? (unsigned(header[0]) & detail::dgrid_bytes_mask) ==
+                         (unsigned(bytes) & detail::dgrid_bytes_mask)
                    : header[0] == static_cast<unsigned long long>(bytes)) &&
           eb >= FLT_MIN && eb <= FLT_MAX / 2 &&
           (required_bound == 0.0 || double(eb) == required_bound);
@@ -327,10 +328,14 @@ struct BatchCodecF32::Impl {
   }
 
   void require_preview(const float* input, const void* packets, const float* preview) const {
-    if (preview && (bytes != int(detail::batch_preview_values * sizeof(float)) ||
+    // Preview/Rice/predict/dither encode whole 16 KiB chunks, so any
+    // whole-chunk byte length qualifies (not only the full 512 KiB slot);
+    // a partial final chunk cannot be previewed.
+    if (preview && (bytes % detail::batch_chunk_bytes != 0 ||
                     preview == input || static_cast<const void*>(preview) == packets ||
                     (reinterpret_cast<std::uintptr_t>(preview) & 7)))
-      throw std::invalid_argument("Encode preview requires full aligned disjoint native slots");
+      throw std::invalid_argument(
+          "Encode preview requires whole-chunk aligned disjoint native slots");
   }
 
   void launch_compression(const float* input, void* packets, std::size_t count, float bound,

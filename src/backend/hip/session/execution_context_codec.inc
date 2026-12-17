@@ -40,9 +40,15 @@
     const bool settle_window = !quality_state_.exact() && (!prepared || slot + 1 == window.inputs.size());
     std::optional<compression::unified_window::Moments> final_moments;
     backend::hip::PlanarEncodeResult encoded;
-    if (prepared && window.use_structure) {
-      encoded=structure_codec_->at(slot);
-      if (settle_window) final_moments=window.structure_moments;
+    const bool structure_slot = prepared && slot < window.structure_slots.size() &&
+                                window.structure_slots[slot] != 0;
+    if (prepared && window.any_structure()) {
+      if (window.generic_retained) {
+        auto generic=codecs_.codec()->encode_prepared(slot, nullptr);
+        encoded = structure_slot ? structure_codec_->at(slot) : generic;
+      } else {
+        encoded=structure_codec_->at(slot);
+      }
     } else if (prepared) {
       encoded=codecs_.codec()->encode_prepared(slot, settle_window ? &final_moments : nullptr);
     } else if (quality_state_.exact()) {
@@ -51,7 +57,7 @@
       codecs_.codec()->prepare_budget_encode_batch({input}, planar_window_budget(), nullptr, nullptr);
       encoded=codecs_.codec()->encode_prepared(0, &final_moments);
     }
-    if (prepared && !window.quote.sizes.empty() &&
+    if (prepared && !structure_slot && !window.quote.sizes.empty() &&
         compression::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=window.quote.sizes[slot])
       throw std::logic_error("compqsim: native byte quote disagrees with committed packet");
     if (prepared) ++window.next;
@@ -72,6 +78,10 @@
     stats_.codec_validation_ms += encoded.stats.validation_ms;
     stats_.codec_prepare_ms += encoded.stats.prepare_ms;
     quality_state_.write_bound(rank, encoded.quality);
+    if (prepared && window.any_structure())
+      window.actual_moments.add(encoded.quality.moments);
+    if (settle_window && prepared && window.any_structure())
+      final_moments=window.actual_moments;
     if (settle_window)
       unified_settle(prepared ? window.first_rank : rank,
                      prepared ? window.inputs.size() : 1, final_moments);
@@ -108,7 +118,30 @@
     std::uint64_t first_rank=0;
     unsigned bank=0;
     std::size_t next=0;
-    bool use_structure=false;
+    // Per-slot structure routing: slots marked here consume the structure
+    // codec's results (template/real/zero), the rest consume generic
+    // prepared packets. generic_retained marks a mixed window whose
+    // generic packets must be advanced on every slot (structure slots
+    // discard theirs) to keep prepared indices in order.
+    std::vector<char> structure_slots;
+    bool generic_retained=false;
+    // Actual writeback moments accumulated per consumed slot; settlement
+    // uses these (not the prepare-time precheck moments) so ledger
+    // accounting always matches what was written.
+    compression::unified_window::Moments actual_moments;
+    void (*after_submit)(void*)=nullptr;
+    void* after_user=nullptr;
+    bool after_fired=false;
+    void fire_after_submit() {
+      if (!after_fired && after_submit) { after_fired=true; after_submit(after_user); }
+    }
+    static void forward_after_submit(void* self) {
+      static_cast<EncodeWindow*>(self)->fire_after_submit();
+    }
+    bool any_structure() const {
+      for (char slot : structure_slots) if (slot) return true;
+      return false;
+    }
 
     bool pending() const { return next<inputs.size(); }
   } encode_window_;
@@ -123,12 +156,20 @@
     const bool screen=candidate_bytes!=0;
     auto* codec=codecs_.codec();
     if (screen) codec->configure_live_quote_screen(candidate_bytes);
+    // Forward the successor callback at generic first submit instead of
+    // deferring it until after the quote readback below.
     const auto planes=codec->prepare_budget_encode_batch(
-        encode_window_.inputs,encode_window_.budget,nullptr,nullptr);
+        encode_window_.inputs,encode_window_.budget,
+        &EncodeWindow::forward_after_submit,&encode_window_);
     if (screen) {
       const bool skip=codec->live_quote_screen_skipped();
       codec->configure_live_quote_screen(0);
-      if (skip) return 0;
+      if (skip) {
+        // The screened nomination prepared scans but no packet; retire the
+        // prepared state so the next window starts clean.
+        codec->discard_budget_packet();
+        return 0;
+      }
     }
     packet.bytes=codec->inspect_budget_packet_bytes(encode_window_.inputs,packet.sizes);
     packet.streams=planes;
@@ -139,49 +180,77 @@
   std::size_t prepare_window_codec(const BlockId* ids, void (*after_submit)(void*), void* user) {
     auto& window=encode_window_;
     window.quote={};
+    window.structure_slots.clear();
+    window.generic_retained=false;
+    window.structure_moments.reset();
+    window.actual_moments={};
+    window.after_submit=after_submit;
+    window.after_user=user;
+    window.after_fired=false;
     window.budget=planar_window_budget();
-    window.use_structure=false;
     if (batch_width_ && structure_codec_) {
       auto& structure=*structure_codec_;
       structure.configure_real_residual(window.budget.stage_gain_cap,window.budget.credit);
       structure.configure_budget_route_window(budget_ledger_.limits().direction);
-      // 两步编排:generate(筛选+模板候选)→ 本层 generic 报价 →
-      // finish(比价/real/统计在 codec 内)。结构结果的账本复核与
-      // generic 包的丢弃/复用仍在下方统一处置。
+      // 两步编排(逐块):generate(筛选+逐块模板候选)→ 本层 generic 报价 →
+      // finish(逐块比价/按类型合批在 codec 内)。合并矩查询账本预检:
+      // 结构块取已打包结果矩,generic 块取已备包预览矩;任一未知或不合
+      // 则整窗回退 generic(已备包仍在,不重复编码)。
       const auto candidate=structure.generate_candidate(window.inputs,ids);
-      const std::uint64_t quoted=
-          candidate ? prepare_structure_budget_stock(candidate->structure_bytes) : 0;
-      window.use_structure=structure.finish_candidate(quoted);
-    }
-    window.structure_moments.reset();
-    if (window.use_structure) {
-      compression::unified_window::Moments moments;
-      for (std::size_t i=0; i<window.inputs.size(); ++i)
-        moments.add(structure_codec_->at(i).quality.moments);
-      if (budget_ledger_.accepts(moments)) {
-        window.structure_moments=moments;
+      const bool all_candidate=
+          candidate && candidate->candidate_blocks==window.inputs.size();
+      // The live quote screen may skip generic preparation only when
+      // every block has a template candidate; otherwise generic packets
+      // (and their per-slot sizes) are needed for the remaining slots.
+      (void)prepare_structure_budget_stock(all_candidate ? candidate->structure_bytes : 0);
+      auto mask=structure.finish_candidate(window.quote.sizes);
+      bool any=false, all=!mask.empty();
+      if (mask.size()==window.inputs.size()) {
+        for (char slot : mask) { any = any || slot; all = all && slot; }
       } else {
-        window.use_structure=false;
+        mask.clear();
+      }
+      if (any) {
+        compression::unified_window::Moments combined;
+        bool known=true;
+        for (std::size_t i=0; i<window.inputs.size() && known; ++i) {
+          if (mask[i]) {
+            combined.add(structure.at(i).quality.moments);
+          } else {
+            const auto outcome=codecs_.codec()->prepared_outcome(i,true);
+            if (!outcome || !outcome->quality) known=false;
+            else combined.add(outcome->quality->moments);
+          }
+        }
+        if (known && budget_ledger_.accepts(combined)) {
+          window.structure_slots=mask;
+          window.structure_moments=combined;
+          if (all) {
+            if (window.quote.bytes) {
+              codecs_.codec()->discard_budget_packet();
+              window.quote={};
+              ++structure_stock_stats_.discarded;
+            }
+            window.fire_after_submit();
+            return window.inputs.size();
+          }
+          window.generic_retained=true;
+          ++structure_stock_stats_.committed;
+          window.fire_after_submit();
+          return window.quote.streams;
+        }
         ++unified_structure_rejected_;
       }
     }
 
-    if (!window.use_structure && window.quote.bytes) {
+    if (window.quote.bytes) {
       // Retain the prepared Generic packet and its per-slot byte quote.
       ++structure_stock_stats_.committed;
-      if (after_submit) after_submit(user);
+      window.fire_after_submit();
       return window.quote.streams;
     }
-    if (window.use_structure) {
-      if (window.quote.bytes) {
-        codecs_.codec()->discard_budget_packet();
-        window.quote={};
-        ++structure_stock_stats_.discarded;
-      }
-      if (after_submit) after_submit(user);
-      return window.inputs.size();
-    }
-    return codecs_.codec()->prepare_budget_encode_batch(window.inputs,window.budget,after_submit,user);
+    return codecs_.codec()->prepare_budget_encode_batch(
+        window.inputs,window.budget,&EncodeWindow::forward_after_submit,&encode_window_);
   }
 
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,
@@ -194,8 +263,8 @@
         throw std::logic_error("compqsim: batch ranks must be consumed in order");
       return;
     }
-    // b > 16 has no batch or structure slots: encode_block's single-block
-    // preparation is the existing multichunk path. Skip the empty batch.
+    // Widths whose batch/structure capacity is zero keep the single-block
+    // preparation in encode_block. Skip the empty batch.
     const auto count = std::min<std::uint64_t>(remaining,
         std::max(structure_capacity_, batch_width_));
     if (count == 0) return;

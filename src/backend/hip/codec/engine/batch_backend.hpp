@@ -308,10 +308,9 @@ __device__ inline void stock_changes(unsigned* bitmap, unsigned* wave_bytes, uns
   // Shifting also supplies the initial zero at the top plane.
   const unsigned prior = bitmap[(tid - 8) & (blockDim.x - 1)] >> unsigned(tid < 8);
   const auto changes = octet_or(word ^ prior);
-  // Each octet owns eight identical copies. Retire the reads of the
-  // previous row before reusing the primary masks in place.
-  __syncthreads();
-  bitmap[tid] = changes;
+  // One word per octet. Keep it separate so the previous row is still
+  // readable by the next wave without a second block-wide barrier.
+  if (!(tid & 7)) bitmap[blockDim.x + tid / 8] = changes;
   const unsigned total = rice_wave_sum(__popc(word) + (tid & 7 ? 0u : __popc(changes)));
   if (!(tid & 63)) wave_bytes[tid / 64] = total;
 }
@@ -319,7 +318,7 @@ __device__ inline void stock_changes(unsigned* bitmap, unsigned* wave_bytes, uns
 // At the second level there are eight rows per plane; at the last, one.
 __device__ inline unsigned finish_stock(const unsigned* layer, const unsigned* wave_bytes) {
   const unsigned lane = threadIdx.x;
-  const unsigned word = layer[8 * lane + (lane & 7)];
+  const unsigned word = layer[blockDim.x + lane];
   const unsigned prior = __shfl(word, (lane - 8) & 63, 64) >> unsigned(lane < 8);
   const auto changes = octet_or(word ^ prior);
   unsigned last = changes ^ (changes >> 1);

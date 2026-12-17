@@ -4,7 +4,7 @@
 #include "backend/hip/codec/engine/raw_primitives.hpp"
 
 namespace compqsim::backend::hip::native_bit_rate {
-constexpr unsigned kQuoteScratchWords = native_codec::detail::TPB + 9u;
+constexpr unsigned kQuoteScratchWords = native_codec::detail::TPB * 9 / 8 + 9u;
 
 // Reuse the general BIT/RZE quote. Count bitmap transitions in registers
 // without transposing the input or building separate lower bitmap levels.
@@ -12,7 +12,7 @@ __device__ __forceinline__ unsigned quote_label_bytes(const unsigned* symbols, u
   using namespace native_codec::detail;
   static_assert(TPB == 512 && CS == 16384);
   const unsigned tid = threadIdx.x;
-  auto* waves = scratch + TPB;
+  auto* waves = scratch + TPB * 9 / 8;
   unsigned merged = 0;
 #pragma unroll
   for (unsigned i = 0; i < 8; ++i) merged |= symbols[8 * tid + i];

@@ -300,6 +300,9 @@ __device__ bool rice_group_model(const unsigned* words, unsigned lane, unsigned 
 // The selected code cannot be longer. Escapes are written off-chip.
 constexpr unsigned kRiceBodyBytes = 1600;
 constexpr unsigned kQuoteBytes = TPB * sizeof(unsigned);
+// The first barrier in capture_quote retires the moment scratch before
+// stock_changes writes the second bitmap level into the same region.
+constexpr unsigned kBitmapBytes = kQuoteBytes + TPB / 8 * sizeof(unsigned);
 static_assert(batch_rice_groups * (kRiceBodyBytes + 6*batch_rice_group + 6) < (1u << 16));
 static_assert(batch_rice_groups * kRiceBodyBytes <= CS);
 
@@ -453,7 +456,7 @@ __device__ RateChoice capture_quote(const unsigned* words, byte* scratch, RicePl
 
 __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
     float half, const int* topology, unsigned* sampled_bytes) {
-  __shared__ long long work[(CS + kQuoteBytes) / sizeof(long long)];
+  __shared__ long long work[(CS + kBitmapBytes) / sizeof(long long)];
   __shared__ RicePlan plans[batch_rice_groups];
   auto* base = reinterpret_cast<byte*>(work);
   auto* scratch = base + CS;
@@ -523,7 +526,7 @@ __device__ inline void reduce_chunk(const Reduction& sums, double* temp, Reducti
   if constexpr (!Rice) __syncthreads();
 }
 
-template <bool Preview, bool Rice, bool Predict, bool Whole>
+template <bool Preview, bool Rice, bool Predict, bool Whole, bool Fused = false>
 __global__ __launch_bounds__(TPB) void encode_chunks(
     const float* input, unsigned char* scratch, unsigned char* packets, int bytes,
     std::size_t input_stride, std::size_t packet_stride, float bound, float* preview,
@@ -537,7 +540,7 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   // The final quote barrier retires all reads of the shared labels.
   // The selected labels stay in registers, so Rice can recycle that slab.
   constexpr int side = full_chunk::side_bytes;
-  static_assert(kQuoteBytes <= side && side % 8 == 0);
+  static_assert(kBitmapBytes <= side && side % 8 == 0);
   __shared__ long long work[(Whole ? full_chunk::work_bytes : 3 * CS) / sizeof(long long)];
   auto* out = reinterpret_cast<byte*>(work);
   auto* in = out + CS;
@@ -549,7 +552,14 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   const auto* source = reinterpret_cast<const byte*>(input) + packet * input_stride + base;
   const auto* source_words = reinterpret_cast<const unsigned long long*>(source);
   int stored = raw_size;
-  const auto dg = Preview && shifted ? dgrid_read(packets + packet * packet_stride) : DGrid{};
+  auto dg = Preview && (Fused || shifted) ? dgrid_read(packets + packet * packet_stride) : DGrid{};
+  // The shifted nomination kernel on this stream has already published
+  // the dither header. This path only needs moments, not a preview array.
+  if constexpr (Fused) {
+    static_assert(Preview && Rice && Predict && Whole);
+    dg.on = true;
+    preview = nullptr;
+  }
   float* preview_chunk = nullptr;
   if (preview)
     preview_chunk = reinterpret_cast<float*>(reinterpret_cast<byte*>(preview) + packet * input_stride + base);
@@ -571,7 +581,7 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
                                        dgrid_phase_offset(phase + slope), &value.y);
         labels[i] = re | (static_cast<unsigned long long>(im) << 32);
         if (preview_chunk) __builtin_memcpy(preview_chunk + 2 * i, &value, sizeof(value));
-        if (partials)
+        if (Fused || partials)
           add_moment<false, true, true>(sums, make_float2(__uint_as_float(unsigned(pair)),
                                                         __uint_as_float(unsigned(pair >> 32))), value);
       }
@@ -587,7 +597,7 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   // With dithered partials, reduce_chunk already publishes all labels
   // before the first cross-thread label read.
   if constexpr (!direct) {
-    if (!dg.on || !partials) __syncthreads();
+    if (!Fused && (!dg.on || !partials)) __syncthreads();
   }
 
   if constexpr (Preview) {
@@ -602,7 +612,7 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
       }
       __syncthreads();
     }
-    if (partials) {
+    if (Fused || partials) {
       reduce_chunk<Rice>(sums, reinterpret_cast<double*>(temp),
                          partials + packet * gridDim.x + chunk);
     }
@@ -694,7 +704,11 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
         predict ? predictor_models : nullptr, {}, scan);
     checked(hipGetLastError());
   }
-  if (predict) {
+  if (predict && shifted && partials && !preview) {
+    encode_chunks<true, true, true, true, true><<<grid, TPB, 0, stream>>>(
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, stock_chunks,
+        predictor_models, true, partials);
+  } else if (predict) {
     encode_chunks<true, true, true, true><<<grid, TPB, 0, stream>>>(
         input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, predictor_models, shifted, partials);
   } else if (stock_chunks)

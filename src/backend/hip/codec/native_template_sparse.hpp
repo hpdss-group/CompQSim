@@ -35,6 +35,7 @@ struct BlockProposals {
   SparseProposal sparse;
   std::uint32_t valid;
   std::uint32_t nonzero;
+  std::uint32_t constant_exact;
 };
 
 __host__ __device__ inline Moments sparse_prefix(const SparseProposal& candidate, unsigned keep) {
@@ -56,7 +57,7 @@ struct RankedIndex {
 
 struct InputMoments {
   double energy, real, imaginary;
-  unsigned invalid, nonzero;
+  unsigned invalid, nonzero, all_equal;
 };
 
 struct Residuals {
@@ -110,6 +111,8 @@ static __global__ void propose(const float2* input, BlockProposals* output,
   RankedIndex local[kMaxSparse];
   for (auto& anchor : local) anchor = {0., kNoIndex};
   InputMoments sum{};
+  sum.all_equal = 1;
+  const float2 first = source[0];
   for (unsigned i = lane; i < amplitudes; i += kThreads) {
     const auto value = source[i];
     const double real = value.x, imaginary = value.y;
@@ -117,6 +120,9 @@ static __global__ void propose(const float2* input, BlockProposals* output,
       sum.invalid = 1;
       continue;
     }
+    // Numeric equality against the first amplitude (-0 == +0). This is
+    // the exact Constant admission test; the packet stores first itself.
+    if (!(value.x == first.x && value.y == first.y)) sum.all_equal = 0;
     const double energy = real * real + imaginary * imaginary;
     sum.real += real;
     sum.imaginary += imaginary;
@@ -140,6 +146,7 @@ static __global__ void propose(const float2* input, BlockProposals* output,
       current.imaginary += other.imaginary;
       current.invalid |= other.invalid;
       current.nonzero += other.nonzero;
+      current.all_equal &= other.all_equal;
     }
     __syncthreads();
   }
@@ -165,7 +172,12 @@ static __global__ void propose(const float2* input, BlockProposals* output,
     return;
   }
   if (!lane) {
-    centroid = make_float2(float(full.real / amplitudes), float(full.imaginary / amplitudes));
+    // Exact constant blocks store the first amplitude itself, never a
+    // rounded centroid; the mean remains only as the (inadmissible)
+    // proposal value for non-constant blocks until Commit 3 removes it.
+    centroid = full.all_equal ? first
+                              : make_float2(float(full.real / amplitudes),
+                                            float(full.imaginary / amplitudes));
   }
   __syncthreads();
 
@@ -202,6 +214,7 @@ static __global__ void propose(const float2* input, BlockProposals* output,
   *block = {};
   block->valid = 1;
   block->nonzero = full.nonzero;
+  block->constant_exact = full.all_equal;
   block->constant = {{full.energy, double(amplitudes) * (cx * cx + cy * cy),
                       full.real * cx + full.imaginary * cy, full.real * cy - full.imaginary * cx,
                       residuals[0].constant}, centroid};

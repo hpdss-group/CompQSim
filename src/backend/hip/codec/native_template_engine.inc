@@ -128,7 +128,7 @@ struct TemplateEngine {
   // 只选不打包:返回结构字节(无结果时 nullopt)。报价与比价由上层在
   // 本函数与 pack() 之间完成,引擎不再回调上层。
   std::optional<std::uint64_t> propose(const float2* source, unsigned blocks,
-                                       NativeStructureCodec::Offer offer, const BlockId* ids,
+                                       [[maybe_unused]] NativeStructureCodec::Offer offer, const BlockId* ids,
                                        const std::vector<pattern::ScreenEnergy>* rows) {
     // Screen verdicts trim device work: viable==2 (exact zero) skips the
     // scan entirely, viable==0 skips the residual second pass (phase
@@ -161,9 +161,15 @@ struct TemplateEngine {
         h_simple[i].sparse.input_energy = (*rows)[i].norm;
       }
     }
-    const auto local_ok = [offer](pattern::Moments m) {
+    // Exact structural admission (Scheme B): a template candidate is
+    // admissible only when its reconstruction is bit-for-bit the input
+    // numerically (per-component FP32 equality, -0 == +0), witnessed by
+    // a zero FP64 residual sum. The offer direction no longer admits
+    // approximate templates; quality certification happens at window
+    // level for the lossy transports only.
+    const auto local_ok = [](pattern::Moments m) {
       return m.n > 0. && std::isfinite(m.n) && std::isfinite(m.q) && std::isfinite(m.mr) &&
-          std::isfinite(m.mi) && std::isfinite(m.e) && accepts(pattern_initial(m),offer);
+          std::isfinite(m.mi) && std::isfinite(m.e) && m.e == 0.;
     };
     bool fit_more = false;
     candidate_blocks_ = 0;
@@ -187,7 +193,7 @@ struct TemplateEngine {
       // phase fits below use their own exact quality check and run
       // regardless of the screen verdict.
       const bool viable = !rows || (*rows)[i].viable;
-      if (viable && local_ok(proposals.constant.moments)) {
+      if (viable && proposals.constant_exact && local_ok(proposals.constant.moments)) {
         selection.kind = pattern_wire::Kind::Constant;
         selection.size = pattern_wire::kConstantPacketBytes;
         selection.constant = {proposals.constant.centroid.x,proposals.constant.centroid.y};
@@ -195,7 +201,11 @@ struct TemplateEngine {
         h_candidate[i] = 1;
         continue;
       }
-      for (unsigned k = viable ? 1u : proposals.sparse.count + 1u;
+      // Exact sparse: the collected anchors must be the complete
+      // nonzero set (count not truncated by the energy ranking), which
+      // the zero-residual check then witnesses.
+      for (unsigned k = viable && proposals.nonzero <= pattern::kMaxSparse ? 1u
+                                                                           : proposals.sparse.count + 1u;
            k <= proposals.sparse.count; ++k) {
         const auto sparse = pattern::sparse_prefix(proposals.sparse,k);
         if (!local_ok(sparse)) continue;
@@ -230,7 +240,7 @@ struct TemplateEngine {
       for (unsigned i = 0; i < blocks; ++i) {
         if (!h_needed[i]) continue;
         const auto& candidate = h_phase[i];
-        if (!local_ok(candidate.quality)) continue;
+        if (!candidate.exact || !local_ok(candidate.quality)) continue;
         auto& selection = h_decisions[i];
         selection.kind = pattern_wire::Kind::Phase;
         selection.size = unsigned(pattern_wire::phase_packet_bytes(candidate.shape.count, amplitudes_));

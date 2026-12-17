@@ -15,6 +15,7 @@ struct Recipe {
 struct PhaseCandidate {
   Recipe shape;
   Moments quality;
+  unsigned exact;
 };
 
 struct Selection {
@@ -126,6 +127,9 @@ static __global__ void fit(const float2* input, const Recipe* recipes, const uns
   __shared__ Gram rows[kThreads];
   __shared__ Moments moments[kThreads];
   __shared__ Recipe selected;
+  __shared__ unsigned any_mismatch;
+  if (!lane) any_mismatch = 0;
+  __syncthreads();
   generate_tables(recipe, tables, bytes);
   const auto* x = input + std::size_t(block) * amplitudes;
   Gram gram{};
@@ -162,9 +166,13 @@ static __global__ void fit(const float2* input, const Recipe* recipes, const uns
     const double a = x[i].x, b = x[i].y, c = q.x, d = q.y;
     result = add(result, {a*a + b*b, c*c + d*d, a*c + b*d, a*d - b*c,
                          (a-c)*(a-c) + (b-d)*(b-d)});
+    // Exact admission: the decoder evaluates through this same FP32
+    // path, so per-component numeric equality here proves the packet
+    // reconstructs the input exactly (no tolerance).
+    if (q.x != x[i].x || q.y != x[i].y) atomicOr(&any_mismatch, 1u);
   }
   reduce(moments, result);
-  if (!lane) output[block] = {selected, moments[0]};
+  if (!lane) output[block] = {selected, moments[0], any_mismatch == 0u ? 1u : 0u};
 }
 
 static __global__ void pack(const Selection* selections, unsigned count, unsigned char* out,

@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <memory>
+#include <utility>
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -64,6 +67,20 @@ bool structure_wins(NativeStructureCodec& structure,
   }
   const auto plan = compqsim::compression::preferred_plan(slots, amplitudes);
   return plan.sources[0] != compqsim::compression::SlotSource::kPlanar;
+}
+
+// Exact quarter-turn rotation (permutation/sign only), so host-built
+// Phase samples are exactly the values a quarter-turn Phase packet
+// decodes to; the device factor for a quarter turn differs from the
+// axis value by ~1e-16 relative, far below one FP32 ulp of the chosen
+// binary-exact coefficients.
+C quarter_turn(C v, unsigned quarters) {
+  switch (quarters & 3u) {
+    case 1: return {-v.imag(), v.real()};
+    case 2: return {-v.real(), -v.imag()};
+    case 3: return {v.imag(), -v.real()};
+    default: return v;
+  }
 }
 
 std::vector<C> sparse_pattern(std::size_t n, std::size_t terms, std::uint32_t seed) {
@@ -226,20 +243,18 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
   // 超出稀疏上限 8 使稀疏候选必失败,phase 两项精确匹配。
   const compqsim::compression::TemplateHintRecipe recipe{
       16,
-      {{0xFFF8, 0x1230, {{1, 0.125}, {2, 0.25}, {4, 0.375}}},
-       {0xFFF8, 0x2348, {{1, 0.125}, {2, 0.25}, {4, 0.375}}}}};
-  const std::complex<float> c0{1.f, 0.f};
-  const std::complex<float> c1{0.882f, 0.179f};
-  const std::complex<float> factors[3] = {std::polar(1.f, 0.25f * 3.14159265f),
-                                          std::polar(1.f, 0.5f * 3.14159265f),
-                                          std::polar(1.f, 0.75f * 3.14159265f)};
+      {{0xFFF8, 0x1230, {{1, 0.25}, {2, 0.5}, {4, 0.75}}},
+       {0xFFF8, 0x2348, {{1, 0.25}, {2, 0.5}, {4, 0.75}}}}};
+  const std::complex<float> c0{0.75f, 0.25f};
+  const std::complex<float> c1{0.5f, -0.25f};
   std::vector<float2> packed(n);
   for (std::size_t i = 0; i < n; ++i) {
     std::complex<float> v{0.f, 0.f};
     const auto basis = [&]() {
       std::complex<float> b{1.f, 0.f};
+      const unsigned quarters[3] = {1u, 2u, 3u};
       for (int bit = 0; bit < 3; ++bit)
-        if (i & (1u << bit)) b *= factors[bit];
+        if (i & (1u << bit)) b = quarter_turn(b, quarters[bit]);
       return b;
     };
     if ((i & 0xFFF8u) == 0x1230u) v = c0 * basis();
@@ -398,21 +413,16 @@ TEST_CASE("structure codecs round-trip sparse and phase patterns at actual block
         const compqsim::compression::TemplateHintRecipe recipe{
             bits,
             {{support_mask, support_value,
-              {{1, 0.125}, {2, 0.25}, {4, 0.375}, {high_bit, 0.2}}}}};
+              {{1, 0.25}, {2, 0.5}, {4, 0.75}, {high_bit, 0.25}}}}};
         const std::complex<float> c0{0.75f, 0.25f};
-        const auto factors = [&]() {
-          std::vector<std::complex<float>> result;
-          for (const double turn : {0.125, 0.25, 0.375, 0.2})
-            result.push_back(std::polar(1.f, float(2.0 * 3.141592653589793 * turn)));
-          return result;
-        }();
         std::vector<C> values(n, C(0.f, 0.f));
         for (std::size_t i = 0; i < n; ++i) {
           if ((i & support_mask) != support_value) continue;
           std::complex<float> v = c0;
           const unsigned rot_bits[] = {0u, 1u, 2u, bits - 1};
+          const unsigned quarters[] = {1u, 2u, 3u, 1u};
           for (unsigned f = 0; f < 4; ++f)
-            if (i & (std::uint32_t{1} << rot_bits[f])) v *= factors[f];
+            if (i & (std::uint32_t{1} << rot_bits[f])) v = quarter_turn(v, quarters[f]);
           values[i] = {v.real(), v.imag()};
         }
         DeviceTestBuffer<float2> aos(n);
@@ -432,7 +442,7 @@ TEST_CASE("structure codecs round-trip sparse and phase patterns at actual block
         const std::uint64_t term_bytes = 12 + (1 + bits) * 8;
         CHECK(candidate->structure_bytes == compqsim::compression::kEnvelopePrefixSize + 16u + term_bytes);
         CHECK(structure_wins(structure, {}, unsigned(n)));
-        decode_and_check(structure, structure.at(0), values, 1e-5);
+        decode_and_check(structure, structure.at(0), values, 0.0);
       }
     }
   }
@@ -567,19 +577,16 @@ TEST_CASE("dense phase fit survives a screen-rejected constant/sparse scan",
   const compqsim::compression::TemplateHintRecipe recipe{
       bits,
       {{0, 0,
-        {{1, 0.125}, {2, 0.25}, {4, 0.375}, {std::uint32_t{1} << (bits - 1), 0.2}}}}};
+        {{1, 0.25}, {2, 0.5}, {4, 0.75}, {std::uint32_t{1} << (bits - 1), 0.25}}}}};
   const std::complex<float> c0{0.75f, 0.25f};
-  const std::complex<float> factors[4] = {std::polar(1.f, 0.125f * 6.2831853f),
-                                          std::polar(1.f, 0.25f * 6.2831853f),
-                                          std::polar(1.f, 0.375f * 6.2831853f),
-                                          std::polar(1.f, 0.2f * 6.2831853f)};
   std::vector<float2> packed(n);
   std::vector<C> values(n);
   for (std::size_t i = 0; i < n; ++i) {
     std::complex<float> v = c0;
     const unsigned rot_bits[] = {0u, 1u, 2u, bits - 1};
+    const unsigned quarters[] = {1u, 2u, 3u, 1u};
     for (unsigned f = 0; f < 4; ++f)
-      if (i & (std::uint32_t{1} << rot_bits[f])) v *= factors[f];
+      if (i & (std::uint32_t{1} << rot_bits[f])) v = quarter_turn(v, quarters[f]);
     values[i] = {v.real(), v.imag()};
     packed[i] = {v.real(), v.imag()};
   }
@@ -609,7 +616,7 @@ TEST_CASE("dense phase fit survives a screen-rejected constant/sparse scan",
   double worst = 0.0;
   for (std::size_t i = 0; i < n; ++i)
     worst = std::max(worst, double(std::abs(C(read[i].x, read[i].y) - values[i])));
-  CHECK(worst <= 1e-5);
+  CHECK(worst == 0.0);
 }
 
 TEST_CASE("real route compares actual packet bytes against the generic quote",
@@ -918,4 +925,101 @@ TEST_CASE("real nomination is per-block and independent of phase hints",
   run_case(true, false);
   run_case(false, true);
   run_case(true, true);
+}
+
+TEST_CASE("exact structural admission rejects one-ulp and ninth-nonzero deviations",
+          "[hip][codec][structure]") {
+  // Scheme B admission boundaries: each case below would have passed
+  // the former approximate (centroid / energy-truncation / tolerance)
+  // admission and must now produce no template candidate at all.
+  HipContext context;
+  const auto stream = context.stream();
+  constexpr unsigned bits = 12;
+  constexpr std::size_t n = std::size_t{1} << bits;
+  const auto make_codec = [&](const std::vector<C>& values,
+                              const std::vector<compqsim::compression::TemplateHintRecipe>& hints) {
+    DeviceTestBuffer<float2> source(n);
+    std::vector<float2> packed(n);
+    for (std::size_t i = 0; i < n; ++i) packed[i] = {values[i].real(), values[i].imag()};
+    source.upload(packed, stream);
+    const std::vector<compqsim::backend::hip::ConstComplexView> views{
+        compqsim::backend::hip::ConstComplexView{source.pointer, nullptr, nullptr}};
+    auto structure = std::make_unique<NativeStructureCodec>(
+        2, stream, hints, false, unsigned(n), compqsim::WorkspaceLayout::kAoS);
+    NativeStructureCodec::Offer offer;
+    offer.direction = 0.001;
+    offer.norm_lo = 0.5;
+    offer.norm_hi = 2.0;
+    offer.residual_cap = -1.L;
+    offer.credit = 0.L;
+    structure->configure(offer, 0);
+    const compqsim::BlockId ids[] = {0};
+    const auto candidate = structure->generate_candidate(views, ids);
+    return std::pair<std::unique_ptr<NativeStructureCodec>, bool>{std::move(structure),
+                                                                  candidate.has_value()};
+  };
+  const auto subnormal_one = [] {
+    const std::uint32_t bits_one = 1u;
+    float value = 0.f;
+    std::memcpy(&value, &bits_one, sizeof(value));
+    return value;
+  };
+
+  // Constant: exact copies admitted (packet stores the first value);
+  // one component one ulp away rejected.
+  {
+    std::vector<C> values(n, C(0.5f, -0.25f));
+    auto [structure, has] = make_codec(values, {});
+    REQUIRE(has);
+    CHECK(structure->template_fact(0).has_value());
+    values[17] = {std::nextafter(0.5f, 1.0f), -0.25f};
+    auto [bad, bad_has] = make_codec(values, {});
+    CHECK_FALSE(bad_has);
+    CHECK_FALSE(bad->template_fact(0).has_value());
+  }
+  // Sparse: eight nonzeros (one a subnormal) admitted exactly; a
+  // ninth, arbitrarily tiny nonzero revokes the candidate.
+  {
+    std::vector<C> values(n, C(0.f, 0.f));
+    for (unsigned k = 0; k < 7; ++k) values[100 * k] = {0.5f, -0.25f};
+    values[4000] = {subnormal_one(), 0.f};
+    auto [structure, has] = make_codec(values, {});
+    REQUIRE(has);
+    CHECK(structure_wins(*structure, {}, unsigned(n)));
+    const auto& encoded = structure->at(0);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kStructural);
+    DeviceTestBuffer<float2> decoded(n);
+    const compqsim::backend::hip::NativeDecodeItem item{
+        &encoded.meta, encoded.device_payload, {decoded.pointer, nullptr, nullptr}};
+    structure->decode(&item, 1);
+    const auto read = decoded.read(stream);
+    for (std::size_t i = 0; i < n; ++i) CHECK(C(read[i].x, read[i].y) == values[i]);
+
+    values[4001] = {subnormal_one(), 0.f};
+    auto [bad, bad_has] = make_codec(values, {});
+    CHECK_FALSE(bad_has);
+    CHECK_FALSE(bad->template_fact(0).has_value());
+  }
+  // Phase: the exact quarter-turn pattern admitted; one ulp of
+  // perturbation on one component rejected.
+  {
+    const compqsim::compression::TemplateHintRecipe recipe{
+        bits,
+        {{0, 0, {{1, 0.25}, {2, 0.5}, {4, 0.75}, {std::uint32_t{1} << (bits - 1), 0.25}}}}};
+    std::vector<C> values(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      C v{0.75f, 0.25f};
+      const unsigned rot_bits[] = {0u, 1u, 2u, bits - 1};
+      const unsigned quarters[] = {1u, 2u, 3u, 1u};
+      for (unsigned f = 0; f < 4; ++f)
+        if (i & (std::uint32_t{1} << rot_bits[f])) v = quarter_turn(v, quarters[f]);
+      values[i] = v;
+    }
+    auto [structure, has] = make_codec(values, {recipe});
+    REQUIRE(has);
+    values[123] = {std::nextafter(values[123].real(), 2.0f), values[123].imag()};
+    auto [bad, bad_has] = make_codec(values, {recipe});
+    CHECK_FALSE(bad_has);
+    CHECK_FALSE(bad->template_fact(0).has_value());
+  }
 }

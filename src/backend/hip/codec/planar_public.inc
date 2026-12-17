@@ -15,7 +15,7 @@ std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout 
   const auto memory = native_memory(native_values);
   const auto batch = batch_memory(n, batch_width).workspace_bytes;
   const auto scratch = batch_width && n <= (1u << 16)
-      ? batch_scratch_bytes(partial_count(chunk_amplitudes)) : 0u;
+      ? batch_scratch_bytes(partial_count(chunk_amplitudes), batch_width) : 0u;
   std::uint64_t bytes = std::uint64_t(chunk_amplitudes) * sizeof(float2) +
       memory.packet_bytes + reduction_bytes(partial_count(chunk_amplitudes)) +
       memory.workspace_bytes + batch + scratch;

@@ -209,7 +209,9 @@
     // Outputs have disjoint ranks. Batch each format independently so alternating
     // codecs don't cause one launch per block. Each Real batch atomically reports
     // errors into the first word of its range; status is checked before gates.
-    static_assert(backend::hip::PlanarCodec::kNativeBatchBlocks <= native::batch_max_packets);
+    // A certificate can cover two workers. A resident kernel still consumes
+    // at most one worker's descriptors and reuses its scratch in queue order.
+    const auto launch_width = std::min(batch_width_, native::batch_max_packets);
     native::ResidentBatch batch;
     backend::hip::NativeDecodeItem real[native::batch_max_packets];
     unsigned n = 0, r = 0;
@@ -233,14 +235,14 @@
       const auto slot = ranks ? ranks[i] : first_rank + i;
       if (has_real && compression::is_real_projection_codec(block.meta.codec)) {
         real[r++] = {&block.meta,data,slot_view(slot)};
-        if (r == batch_width_) submit_real();
+        if (r == launch_width) submit_real();
       } else {
         batch.packets.data[n] = data;
         batch.packets.ranks[n] = slot;
         batch.sizes[n] = int(block.meta.payload_len);
         batch.bounds.values[n] =
             float(std::get<compression::InterleavedParams>(block.meta.params).error_bound);
-        if (++n == batch_width_) submit();
+        if (++n == launch_width) submit();
       }
     }
     if (n) submit();

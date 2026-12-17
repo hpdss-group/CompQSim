@@ -67,7 +67,7 @@
       if (!multichunk)
         checked(hipEventCreateWithFlags(&encode_ready.event, hipEventDisableTiming),
                 "allocate native encode producer fence");
-      batch_scratch.allocate(batch_scratch_bytes(blocks));
+      batch_scratch.allocate(batch_scratch_bytes(blocks, batch_width));
       preview.allocate(batch_width);
       host_bytes += batch_width * sizeof(CheckedPreview);
       total_bytes += batch_scratch.bytes;
@@ -340,11 +340,15 @@
       return scan_encode_batch<decltype(shape)::value>(inputs, batch_scratch);
     });
     const auto per_slot = blocks_per_slot(batch_width);
-    static_assert(blocks_per_slot(PlanarCodec::kNativeBatchBlocks) <= 16);
-    std::array<std::uint64_t, kWorkerSlots> support{};
+    using native_codec::DitherRuns;
+    static_assert(blocks_per_slot(PlanarCodec::kNativeBatchBlocks) <= 2 * DitherRuns::kPackets);
+    std::array<DitherRuns, kWorkerSlots> support{};
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       auto& block = prepared[i];
       auto& slot = *batch_slots[i / per_slot];
+      auto& runs = support[i / per_slot];
+      const auto offset = i % per_slot;
+      if (offset == DitherRuns::kPackets) runs.split = slot.count;
       const auto input = block.input;
       if (!block.scan.flags[0] && !block.scan.flags[1] &&
           (block.scan.flags[2] || block.scan.flags[3])) {
@@ -356,10 +360,11 @@
           block.packet_index = slot.append(reinterpret_cast<const float*>(destination));
         } else {
           block.packet_index = slot.append(reinterpret_cast<const float*>(input.aos));
-          // A compacted packet can have a different slot from its source.
-          if (screened)
-            support[i / per_slot] |= std::uint64_t(screened[i].support_flags >> 1)
-                                     << (4 * block.packet_index);
+          if (screened) {
+            const bool second = offset >= DitherRuns::kPackets;
+            const auto index = block.packet_index - (second ? runs.split : 0);
+            runs.flags[second] |= std::uint64_t(screened[i].support_flags >> 1) << (4 * index);
+          }
         }
       }
     }

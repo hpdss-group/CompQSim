@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <vector>
 
@@ -69,34 +68,6 @@ inline ContextGeometry context_geometry(const ExecutionPlan& plan) {
   return geometry;
 }
 
-// 批宽选择的唯一搜索:几何上限与回退规则单点定义;可行性谓词由调用方
-// 注入(构造器:准入物理量+Host 容量;公开估算:预算房间),两处口径不变。
-inline std::size_t select_batch_width_for(
-    bool lossy, double fidelity_budget, std::uint64_t block_amplitudes,
-    std::uint64_t ws_amplitudes, const std::function<bool(std::size_t)>& fits) {
-  using backend::hip::PlanarCodec;
-  if (!lossy || fidelity_budget == 0.0) return 0;
-  // Multichunk blocks use the dedicated directory path without batch slots.
-  if (block_amplitudes > (std::uint64_t{1} << 16)) return 0;
-  const auto limit = std::min<std::uint64_t>(ws_amplitudes / block_amplitudes,
-                                             PlanarCodec::kNativeBatchBlocks);
-  for (std::size_t width = limit; width >= 4; width /= 2)
-    if (fits(width)) return width;
-  return 2;  // 小工作集仍需至少两槽(后续分配点会干净拒绝)
-}
-
-// A second bank needs more than one group on at least one rank. Use the
-// same eligibility test during preflight and actual allocation.
-inline bool use_second_bank(const WorkspaceShape& shape, std::size_t ranks, const Options& options,
-                            const ContextMemoryProfile& profile,
-                            const std::function<bool(std::uint64_t)>& fits_total) {
-  const auto base = profile.device_bytes(false);
-  return shape.max_groups > ranks && compression::is_lossy_codec(options.codec) &&
-         options.fidelity_error_budget > 0. &&
-         profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
-         fits_total(base + profile.workspace_bytes);
-}
-
 inline ContextMemoryProfile estimate_context_profile(
     const Options& options, const ExecutionPlan& plan, std::size_t batch_width,
     bool norm_audit, std::size_t rank_count = 1,
@@ -135,7 +106,7 @@ inline ContextMemoryProfile estimate_context_profile(
   if (lossy && options.fidelity_error_budget > 0.0 &&
       workspace_layout == WorkspaceLayout::kAoS && layout_b == 16) {
     profile.structure_capacity =
-        std::min<std::size_t>(32, std::max<std::size_t>(1, batch_width));
+        std::max<std::size_t>(1, batch_width);
     profile.structure_device_bytes =
         backend::hip::NativeStructureCodec::device_bytes(profile.structure_capacity);
     profile.structure_host_bytes =
@@ -144,6 +115,42 @@ inline ContextMemoryProfile estimate_context_profile(
   profile.pinned_host_bytes = raw_block_bytes * 4;
   if (norm_audit) profile.diagnostic_device_bytes = sizeof(double);
   return profile;
+}
+
+struct ContextAllocation {
+  ContextMemoryProfile profile;
+  std::size_t batch_width;
+  bool second_bank;
+};
+
+// Preflight and construction must choose the same width for the same room.
+// Never trade an eligible second bank for a wider certificate.
+template<class FitsDevice, class FitsHost>
+ContextAllocation select_context_allocation(
+    const Options& options, const ExecutionPlan& plan, const ContextGeometry& geometry,
+    bool norm_audit, std::size_t ranks, const std::vector<pauli_orbit::Mask>* orbit_masks,
+    FitsDevice fits_device, FitsHost fits_host) {
+  using backend::hip::PlanarCodec;
+  const bool controlled = compression::is_lossy_codec(options.codec) &&
+                          options.fidelity_error_budget > 0.;
+  const bool overlap = controlled && geometry.workspace.max_groups > ranks;
+  std::size_t width = 0;
+  if (controlled && geometry.block_qubits <= 16) {
+    const auto slots = geometry.ws_amplitudes / geometry.block_amplitudes;
+    width = std::clamp<std::uint64_t>(slots, 2, PlanarCodec::kNativeBatchBlocks);
+  }
+  for (;;) {
+    const auto profile = estimate_context_profile(options, plan, width, norm_audit, ranks, orbit_masks);
+    const auto base = profile.device_bytes(false);
+    const bool second = overlap &&
+        profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
+        fits_device(base + profile.workspace_bytes);
+    const bool keep_overlap = !overlap || second || width <= PlanarCodec::kBaseBatchBlocks;
+    // Return the minimum profile even if it will fail explicit admission.
+    if (width <= 2 || (keep_overlap && fits_device(base) && fits_host(profile.host_bytes())))
+      return {profile, width, second};
+    width /= 2;
+  }
 }
 
 constexpr unsigned kAuditThreads = 256;

@@ -45,16 +45,13 @@
       if (norm_audit_) audit_result_.allocate(sizeof(double));
       const bool lossy = compression::is_lossy_codec(options_.codec);
       const auto admission = device_admission(options_);
-      if (lossy)
-        batch_width_ = select_batch_width(plan, admission, rank_count, orbit_masks);
-      const auto profile = estimate_context_profile(
-          options_, plan, batch_width_, norm_audit_, rank_count, orbit_masks);
+      const auto [profile, width, second_bank] = select_context_allocation(
+          options_, plan, geometry, norm_audit_, rank_count, orbit_masks,
+          [&](std::uint64_t total) { return admission.fits(total); },
+          [&](std::uint64_t total) { return host_capacity_fits(total); });
+      batch_width_ = width;
       structure_capacity_ = profile.structure_capacity;
       stats_.native_batch_capacity_blocks = batch_width_;
-      // Preserve native batch width; allocate a second bank only if it fits.
-      const bool second_bank = use_second_bank(
-          geometry.workspace, rank_count, options_, profile,
-          [&](std::uint64_t total) { return admission.fits(total); });
       const auto resident_bytes = profile.device_bytes(second_bank);
       require_device_capacity(resident_bytes, admission);
       require_host_capacity(profile.host_bytes());

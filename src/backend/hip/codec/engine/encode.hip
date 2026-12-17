@@ -81,15 +81,18 @@ struct DitherScan {
   const unsigned char* scratch;
   unsigned char* packets;
   std::size_t packet_stride;
-  unsigned a, b;
-  std::uint64_t support;
+  unsigned a[2], b[2];
+  DitherRuns runs;
 };
 
 __device__ inline DGrid prepare_dither_header(DitherScan scan, std::size_t input_stride) {
   const unsigned packet = blockIdx.x;
+  const bool second = packet >= scan.runs.split;
+  const unsigned local = second ? packet - scan.runs.split : packet;
+  const auto support = scan.runs.flags[second];
   unsigned flags;
-  if (scan.support) {
-    flags = unsigned(scan.support >> (4 * packet)) & 15u;
+  if (support) {
+    flags = unsigned(support >> (4 * local)) & 15u;
   } else {
     const auto* partial = reinterpret_cast<const unsigned*>(scan.scratch + packet * input_stride);
     flags = partial[threadIdx.x % kDitherScanTiles];
@@ -101,15 +104,15 @@ __device__ inline DGrid prepare_dither_header(DitherScan scan, std::size_t input
   const unsigned zero_mode = !any_zero_even && !any_active_odd ? dgrid_odd_zero :
       !any_zero_odd && !any_active_even ? dgrid_even_zero :
       any_zero_even || any_zero_odd ? dgrid_mixed : 0u;
-  const unsigned origin = dgrid_mod(static_cast<unsigned long long>(scan.a) *
-                                    (packet * batch_preview_values) + scan.b);
+  const unsigned origin = dgrid_mod(static_cast<unsigned long long>(scan.a[second]) *
+                                    (local * batch_preview_values) + scan.b[second]);
   if (!threadIdx.x) {
     auto* dst = reinterpret_cast<unsigned*>(scan.packets + packet * scan.packet_stride);
     dst[0] = dgrid_on | zero_mode | kDitherPacketBytes;
-    dst[1] = scan.a;
+    dst[1] = scan.a[second];
     dst[3] = origin;
   }
-  return {scan.a, origin, true, zero_mode == dgrid_mixed,
+  return {scan.a[second], origin, true, zero_mode == dgrid_mixed,
           zero_mode & (dgrid_odd_zero | dgrid_even_zero)};
 }
 
@@ -652,15 +655,24 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
                          std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks,
                          int* predictor_models, bool enable_dither_grid,
-                         std::uint64_t support, Reduction* partials) {
+                         DitherRuns support, Reduction* partials) {
   const dim3 grid(chunks, count);
   const bool shifted = enable_dither_grid && (preview || partials);
   DitherScan scan{};
   if (shifted) {
-    std::uint32_t keys[2];
-    draw_dither_keys(keys);
-    scan = {scratch, packets, packet_stride, keys[0], keys[1], count <= 16 ? support : 0};
-    if (!scan.support) {
+    if (support.split > DitherRuns::kPackets || count > support.split + DitherRuns::kPackets)
+      throw std::invalid_argument("compqsim: invalid compacted dither runs");
+    scan = {scratch, packets, packet_stride, {}, {}, support};
+    bool need_scan = false;
+    for (unsigned run = 0; run < 2; ++run) {
+      if (run ? count <= support.split : !support.split) continue;
+      std::uint32_t keys[2];
+      draw_dither_keys(keys);
+      scan.a[run] = keys[0];
+      scan.b[run] = keys[1];
+      need_scan |= !support.flags[run];
+    }
+    if (need_scan) {
       scan_dither_tiles<<<dim3(kDitherScanTiles, count), kDitherScanThreads, 0, stream>>>(
           input, input_stride, scratch);
       checked(hipGetLastError());

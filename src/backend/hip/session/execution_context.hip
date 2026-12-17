@@ -159,7 +159,7 @@ NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
   block.layout = StateLayout(16, 16);
   const std::vector<pauli_orbit::Mask> no_aliases;
   const auto profile = context_planning::estimate_context_profile(
-      options, block, backend::hip::PlanarCodec::kNativeBatchBlocks, norm_audit, 1, &no_aliases);
+      options, block, backend::hip::PlanarCodec::kBaseBatchBlocks, norm_audit, 1, &no_aliases);
   const auto fixed = profile.device_bytes(false) - profile.workspace_bytes;
   return {room > fixed ? room - fixed : 0,
           backend::hip::orbit_alias::Trial::estimate_device_bytes(1, false),
@@ -170,30 +170,13 @@ ContextMemoryEstimate estimate_context_memory(
     const Options& options, const ExecutionPlan& plan,
     const ContextMemorySnapshot& snapshot, bool norm_audit,
     const std::vector<pauli_orbit::Mask>* orbit_masks) {
+  const auto allocation = select_context_allocation(
+      options, plan, context_geometry(plan), norm_audit, snapshot.rank_count, orbit_masks,
+      [&](std::uint64_t total) { return total <= snapshot.device_room_bytes; },
+      [&](std::uint64_t total) { return total <= snapshot.host_room_bytes; });
   ContextMemoryEstimate result;
-  const auto geometry = context_geometry(plan);
-  const std::uint64_t block_amplitudes = geometry.block_amplitudes;
-  const bool lossy = compression::is_lossy_codec(options.codec);
-  // 房间全部来自调用方显式快照;未绑定设备时为总预算合法性上界(见头注释)。
-  const std::uint64_t device_room = snapshot.device_room_bytes;
-  const std::uint64_t host_room = snapshot.host_room_bytes;
-
-  const std::uint64_t ws_amplitudes = geometry.ws_amplitudes;
-  const auto fits = [&](std::size_t width) {
-    const auto profile = estimate_context_profile(
-        options, plan, width, norm_audit, snapshot.rank_count, orbit_masks);
-    return profile.device_bytes(false) <= device_room &&
-           profile.host_bytes() <= host_room;
-  };
-  const std::size_t width = select_batch_width_for(
-      lossy, options.fidelity_error_budget, block_amplitudes, ws_amplitudes, fits);
-  const auto profile = estimate_context_profile(
-      options, plan, width, norm_audit, snapshot.rank_count, orbit_masks);
-  const bool second_bank = use_second_bank(
-      geometry.workspace, snapshot.rank_count, options, profile,
-      [&](std::uint64_t total) { return total <= device_room; });
-  result.device_bytes = profile.device_bytes(second_bank);
-  result.host_bytes = profile.host_bytes();
+  result.device_bytes = allocation.profile.device_bytes(allocation.second_bank);
+  result.host_bytes = allocation.profile.host_bytes();
   return result;
 }
 

@@ -388,6 +388,56 @@ TEST_CASE("budget preview commits a native packet and independently reloads its 
   check_bits(decoded.read(context.stream()), zeros);
 }
 
+TEST_CASE("a full certificate preserves component masks across compacted dither runs",
+          "[hip][codec][native]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 16;
+  constexpr auto layout = WorkspaceLayout::kAoS;
+  const auto stream = context.stream();
+  PlanarCodec codec(n, stream, layout, compression::kCodecNative, 64);
+  CodecBuffer zero(n, layout), real(n, layout), imag(n, layout), decoded(n, layout);
+  zero.upload(std::vector<C>(n), stream);
+  decoded.upload(std::vector<C>(n, C(-1.f, -1.f)), stream);
+  real.upload(std::vector<C>(n, C(.125f, 0.f)), stream);
+  imag.upload(std::vector<C>(n, C(0.f, .125f)), stream);
+  std::vector<backend::hip::ConstComplexView> inputs;
+  std::vector<backend::hip::NativeInputStats> stats(64);
+  // First worker loses an entire run, second worker loses a single packet.
+  for (unsigned i = 0; i < 64; ++i) {
+    if (i < 16 || i == 33) {
+      inputs.push_back(zero.input());
+      continue;
+    }
+    inputs.push_back((i & 1 ? imag : real).input());
+    stats[i].norm = n / 64.;
+    stats[i].live = n;
+    stats[i].support_flags = 1u | (i & 1 ? 2u | 16u : 4u | 8u);
+  }
+  backend::hip::PlanarWindowBudget budget;
+  budget.direction = .001;
+  budget.norm_lo = .9;
+  budget.norm_hi = 1.1;
+  budget.affine_direction = .001L;
+  budget.affine_slope = .002L;
+  budget.stage_gain_cap = .001L;
+  REQUIRE(codec.prepare_budget_encode_batch(inputs, budget, nullptr, nullptr, stats.data()) == 47);
+  std::vector<backend::hip::PlanarEncodeResult> packets;
+  for (unsigned i = 0; i < inputs.size(); ++i) {
+    packets.push_back(codec.encode_prepared(i));
+    const auto expected = stats[i].live ? compression::kCodecNative : compression::kCodecZero;
+    REQUIRE(packets.back().meta.codec == expected);
+  }
+  for (unsigned i : {16u, 31u, 32u, 47u, 48u, 63u}) {
+    CAPTURE(i);
+    codec.decode(packets[i].meta, packets[i].device_payload, decoded.view());
+    const auto values = decoded.read(stream);
+    CHECK(std::all_of(values.begin(), values.end(), [i](C z) {
+      if (i & 1) z = C(z.imag(), z.real());
+      return z.imag() == 0.f && std::abs(z.real() - .125f) < .02f;
+    }));
+  }
+}
+
 // The stage certificate measures the encoder preview; the next stage
 // reloads through the decoder. The two must agree bit for bit, or the
 // certificate would silently describe a different state than the one
@@ -447,7 +497,7 @@ TEST_CASE("fused quality counts raw chunks as exact even inside a compressed pac
   for (bool dither : {false, true}) {
     CAPTURE(dither);
     constexpr float bound = 0x1p-25f;
-    codec.submit_compression(input.pointer, packet.pointer, 1, bound, nullptr, dither, 0,
+    codec.submit_compression(input.pointer, packet.pointer, 1, bound, nullptr, dither, {},
                              {parts.pointer, reports.pointer});
     std::size_t length = 0;
     codec.finish_compression(&length);

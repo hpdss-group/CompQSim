@@ -48,7 +48,9 @@ class PlanarCodec {
   // Exact bypass for callers that already selected Raw.
   PlanarEncodeResult encode_raw(ConstComplexView input);
   static constexpr std::size_t kScanBatchBlocks = 16;
-  static constexpr std::size_t kNativeBatchBlocks = 32;
+  // Plan the group layout at the base width. Double it only out of spare room.
+  static constexpr std::size_t kBaseBatchBlocks = 32;
+  static constexpr std::size_t kNativeBatchBlocks = 2 * kBaseBatchBlocks;
   // Immutable views consumed in rank order; persist each borrowed result.
   // after_submit is a synchronous host callback, never retained or run on a worker.
   std::size_t prepare_budget_encode_batch(const std::vector<ConstComplexView>&,

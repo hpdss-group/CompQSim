@@ -28,6 +28,14 @@ struct BatchQuality {
   CheckedPreview* reports = nullptr;
 };
 
+// One worker can encode two independently keyed runs of up to 16 packets.
+// Zero blocks leave no packet, so the second run can start before packet 16.
+struct DitherRuns {
+  static constexpr unsigned kPackets = 16;
+  std::uint64_t flags[2]{};
+  unsigned split = kPackets;
+};
+
 struct BatchMemoryRequirements {
   std::size_t input_stride;
   std::size_t packet_stride;
@@ -59,11 +67,11 @@ class BatchCodecF32 final {
   // enable_dither_grid is the per-submit dithered-grid choice (only takes
   // effect with a preview or report); callers pass it explicitly instead of
   // relying on ambient thread-local state. Optional support packs the four
-  // zero/active component flags per packet. Zero requests the device scan.
+  // zero/active component flags per packet. Empty flags request the device scan.
   // A quality report can replace the decoded preview or accompany it.
   void submit_compression(const float* input, void* packets, std::size_t count,
                           float bound, float* encoded_preview,
-                          bool enable_dither_grid = false, std::uint64_t support = 0,
+                          bool enable_dither_grid = false, DitherRuns support = {},
                           BatchQuality quality = {});
   // With deferral, zero length requests a caller-owned exact fallback.
   void finish_compression(std::size_t* lengths, bool defer_invalid_extent = false);

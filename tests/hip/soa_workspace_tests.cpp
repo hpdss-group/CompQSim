@@ -409,6 +409,28 @@ TEST_CASE("Preallocated alias descriptors remain usable at a full rank budget",
   CHECK(pool.device_occupied_bytes(0) - pool.reclaimable_bytes(0) == quota);
 }
 
+TEST_CASE("A wider certificate must not displace a second local bank", "[hip][workspace]") {
+  Options options;
+  options.block_qubits = 16;
+  options.group_qubits = 22;
+  options.fidelity_strategy = FidelityStrategy::kRss;
+  auto plan = workspace_plan();
+  plan.layout = StateLayout(24, 16);
+  plan.stages[0].inner = {16, 17, 18, 19, 20, 21};
+  ContextMemorySnapshot snapshot;
+  snapshot.rank_count = 2;
+  const auto full = estimate_context_memory(options, plan, snapshot);
+  snapshot.device_room_bytes = full.device_bytes - 1;
+  const auto narrow = estimate_context_memory(options, plan, snapshot);
+  CHECK(narrow.device_bytes <= snapshot.device_room_bytes);
+  CHECK(narrow.host_bytes < full.host_bytes);
+  // Force the same narrow width through host admission, now with one group per rank.
+  snapshot.host_room_bytes = narrow.host_bytes;
+  snapshot.rank_count = 4;
+  const auto single = estimate_context_memory(options, plan, snapshot);
+  CHECK(narrow.device_bytes == single.device_bytes + 64 * plan.layout.block_bytes());
+}
+
 TEST_CASE("Resident reload validates complete groups and restores interleaved ranks",
           "[hip][workspace][resident]") {
   Options options;

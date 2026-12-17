@@ -359,7 +359,7 @@ struct BatchCodecF32::Impl {
   }
 
   void launch_compression(const float* input, void* packets, std::size_t count, float bound,
-                          float* preview, bool enable_dither_grid, std::uint64_t support,
+                          float* preview, bool enable_dither_grid, DitherRuns support,
                           BatchQuality quality) {
     active = count;
     pending = Pending::compression;
@@ -440,7 +440,7 @@ void BatchCodecF32::submit_compression(const float* input, void* packets, std::s
 
 void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
                                       float bound, float* encoded_preview,
-                                      bool enable_dither_grid, std::uint64_t support,
+                                      bool enable_dither_grid, DitherRuns support,
                                       BatchQuality quality) {
   auto& p = *impl_;
   p.require_submit(input, packets, count);

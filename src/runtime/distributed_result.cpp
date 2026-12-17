@@ -89,44 +89,29 @@ void verify_query_consistent(const char* tag, std::uint64_t run_id,
   }
 }
 
-// 解码单个块为稠密振幅(按块自身元数据分派;不依赖全局 Options)。
-// 有损块经查询上下文设备解码(延迟创建,结果自有,绝不借用已销毁
-// Runtime 的缓冲或流)。
-std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& block,
-                                    const StateLayout& layout, const Options& options,
-                                    std::unique_ptr<QueryContext>& query_context,
-                                    const compression::OrbitAliasParams* alias = nullptr) {
+// Decode at block granularity but transfer only the requested AoS range.
+// Apply an alias on the device before slicing: XOR need not preserve order.
+std::vector<StateAmplitude> decode_block(
+    const compression::CompressedBlock& block, const StateLayout& layout, const Options& options,
+    std::unique_ptr<QueryContext>& query_context,
+    const compression::OrbitAliasParams* alias = nullptr,
+    std::uint64_t first = 0, std::uint64_t count = 0) {
   compression::validate_block_meta(block.meta);
-  if (block.meta.codec == compression::kCodecZero) {
-    return std::vector<StateAmplitude>(block.meta.amplitude_count, {0.0f, 0.0f});
-  }
-  if (block.meta.codec == compression::kCodecRaw && !alias) {
-    std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
-    const std::uint64_t bytes =
-        static_cast<std::uint64_t>(block.meta.amplitude_count) * sizeof(StateAmplitude);
-    if (block.payload.tier == MemoryTier::kDevice) {
-      // 设备驻留 Raw 块:经查询上下文取回(恒等上传直达工作集)。
-      if (!query_context) {
-        query_context = create_query_context(options, layout);
-      }
-      query_context->upload_block_device(
-          0, block.meta,
-          memory::MemoryManager::instance().device_read(block.payload), bytes);
-      query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()), bytes);
-      query_context->synchronize();
-      return amps;
-    }
-    std::memcpy(amps.data(), memory::block_payload_read(block), bytes);
+  if (!count) count = block.meta.amplitude_count;
+  if (first > block.meta.amplitude_count || count > block.meta.amplitude_count - first)
+    throw_invalid("query range exceeds block");
+  std::vector<StateAmplitude> amps(count);
+  const auto bytes = count * sizeof(StateAmplitude);
+  if (block.meta.codec == compression::kCodecZero) return amps;
+  if (block.meta.codec == compression::kCodecRaw && !alias &&
+      block.payload.tier != MemoryTier::kDevice) {
+    std::memcpy(amps.data(), memory::block_payload_read(block) + first * sizeof(StateAmplitude), bytes);
     return amps;
   }
-  if (!query_context) {
-    query_context = create_query_context(options, layout);
-  }
+  if (!query_context) query_context = create_query_context(options, layout);
   submit_block_reload(*query_context, 0, block);
-  if (alias) query_context->apply_orbit_alias(0,*alias);
-  std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
-  query_context->read_workspace(reinterpret_cast<std::byte*>(amps.data()),
-                                static_cast<std::uint64_t>(block.meta.amplitude_count) * sizeof(StateAmplitude));
+  if (alias) query_context->apply_orbit_alias(0, *alias);
+  query_context->read_workspace_range(first, reinterpret_cast<std::byte*>(amps.data()), bytes);
   query_context->synchronize();
   return amps;
 }
@@ -136,10 +121,11 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
 // unit-gain path preserves the original decoded bit patterns without arithmetic.
 std::vector<StateAmplitude> decode_state_block(
     const compression::CompressedBlock& block, const CompressedState& state,
-    const Options& options, std::unique_ptr<QueryContext>& query_context) {
+    const Options& options, std::unique_ptr<QueryContext>& query_context,
+    std::uint64_t first = 0, std::uint64_t count = 0) {
   const auto* alias = std::get_if<compression::OrbitAliasParams>(&block.meta.params);
   const auto& decoded = alias ? orbit_alias_owner(block,state) : block;
-  auto amps = decode_block(decoded, state.layout(), options, query_context, alias);
+  auto amps = decode_block(decoded, state.layout(), options, query_context, alias, first, count);
   const float gain = state.reconstruction_gain();
   if (gain != 1.0f) {
     for (StateAmplitude& amp : amps) {
@@ -285,16 +271,17 @@ struct SimulationResult::Impl {
     return state.held_count() == distribution.held_count(state.shard_rank());
   }
 
-  // 集体取块:owner 本地解码,振幅字节经 Bcast 全体取回 —— 位精确,
+  // 集体取区间:owner 本地解码,所需振幅字节经 Bcast 全体取回 —— 位精确,
   // 不经求和算术(-0.0 等位模式与 np 无关)。缓存命中零通信;顺序流式
   // 时每块只广播一次。
-  const std::vector<StateAmplitude>& block_amplitudes(BlockId id) {
-    if (cached_block == id) {
-      return cache;
-    }
-    const std::uint64_t needed = block_host_bytes();
+  // The pointer starts at the requested offset, even on a cache hit.
+  const StateAmplitude* block_amplitudes(BlockId id, std::uint64_t first = 0,
+                                         std::uint64_t count = 0) {
+    if (!count) count = state.layout().block_amplitudes();
+    if (cached_block == id) return cache.data() + first;
     std::optional<memory::HostLease> reservation;
-    if (const orbit_alias_table::Record* remote = remote_alias(id)) {
+    if (const auto* remote = remote_alias(id)) {
+      const auto needed = block_host_bytes();
       const auto& layout = state.layout();
       // 预约峰值 = owner 临时块 + 缓存容量扩容部分(已有容量已由缓存账
       // 记账,不重复计;冷启动时 owner 与新缓存并存,共两块)。持有者直
@@ -326,17 +313,18 @@ struct SimulationResult::Impl {
       // (此前远端首次查询漏记,后续预算判定低估占用)。
       memory::MemoryManager::instance().note_external_host_usage(
           cache_key(), cache.capacity() * sizeof(StateAmplitude));
-      return cache;
+      return cache.data() + first;
     }
+    const auto needed = count * sizeof(StateAmplitude);
     if (state.is_held(id)) {
       // The decoded vector coexists with the retained cache until the move
       // assignment releases the old storage; the old capacity is already
       // charged, so only the new vector is admitted.
       reservation.emplace(reservation_key("cache"), needed);
       check_host_budget(options, 0, 0);
-      cache = decode_state_block(state.read_held(id), state, options, query_context);
+      cache = decode_state_block(state.read_held(id), state, options, query_context, first, count);
     } else {
-      // A broadcast reuses retained capacity; admit only a real growth and
+      // A broadcast reuses retained capacity. Admit only a real growth and
       // reserve exactly so the resulting capacity is known.
       cache.clear();
       if (cache.capacity() * sizeof(StateAmplitude) < needed) {
@@ -346,11 +334,12 @@ struct SimulationResult::Impl {
       }
     }
     communication::broadcast_amplitudes(cache, holder_of(id));
-    cached_block = id;
+    // Only a complete block may be reused by a subsequent query.
+    cached_block = count == state.layout().block_amplitudes() ? id : ~BlockId{0};
     // Host 查询缓存进同一账本(单块振幅缓存,按实际 capacity 计账)。
     memory::MemoryManager::instance().note_external_host_usage(
         cache_key(), cache.capacity() * sizeof(StateAmplitude));
-    return cache;
+    return cache.data();
   }
 };
 
@@ -427,7 +416,7 @@ std::complex<double> SimulationResult::amplitude(std::uint64_t index) {
     throw_invalid("amplitude: index " + std::to_string(index) + " out of range");
   }
   try {
-    const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_of(index, layout));
+    const auto* amps = impl_->block_amplitudes(block_of(index, layout));
     const Amplitude amp = promote(amps[local_of(index, layout)]);
     // global_phase 恰乘一次(概率与 Z 期望不受影响,不走此路径)。
     return amp * std::polar(1.0, impl_->global_phase);
@@ -492,59 +481,43 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
     check_host_budget(impl_->options, 0, 0);
     std::vector<std::complex<double>> out(indices.size());
     const std::complex<double> phase = std::polar(1.0, impl_->global_phase);
-    if (ordered) {
-      std::size_t at = 0;
-      while (at < indices.size()) {
-        const BlockId block_id = block_at(at);
-        std::size_t end = at + 1;
-        while (end < indices.size() && block_at(end) == block_id) ++end;
-        const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_id);
-        for (; at < end; ++at) {
-          out[at] = promote(amps[local_of(indices[at], layout)]) * phase;
-        }
-      }
-    } else if (counting) {
+    std::vector<std::size_t> order(ordered ? 0 : indices.size());
+    if (counting) {
       std::vector<std::size_t> offsets(block_count, 0);
       for (std::size_t i = 0; i < indices.size(); ++i) ++offsets[block_at(i)];
       std::size_t running = 0;
-      for (std::size_t block = 0; block < offsets.size(); ++block) {
-        const std::size_t frequency = offsets[block];
-        offsets[block] = running;
+      for (auto& offset : offsets) {
+        const auto frequency = offset;
+        offset = running;
         running += frequency;
       }
-      std::vector<std::size_t> order(indices.size());
-      for (std::size_t i = 0; i < indices.size(); ++i) {
-        order[offsets[block_at(i)]++] = i;
-      }
-      // After placement offsets[b] is the end of block b; its start is the end
-      // of the previous block (zero for the first block).
-      for (std::size_t block = 0; block < offsets.size(); ++block) {
-        const std::size_t begin = block == 0 ? 0 : offsets[block - 1];
-        const std::size_t end = offsets[block];
-        if (begin == end) continue;
-        const std::vector<StateAmplitude>& amps =
-            impl_->block_amplitudes(static_cast<BlockId>(block));
-        for (std::size_t at = begin; at < end; ++at) {
-          const std::size_t pos = order[at];
-          out[pos] = promote(amps[local_of(indices[pos], layout)]) * phase;
-        }
-      }
-    } else {
-      std::vector<std::size_t> order(indices.size());
+      for (std::size_t i = 0; i < indices.size(); ++i) order[offsets[block_at(i)]++] = i;
+    } else if (!ordered) {
       for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
       std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
         return block_at(a) < block_at(b);
       });
-      std::size_t at = 0;
-      while (at < order.size()) {
-        const BlockId block_id = block_at(order[at]);
-        std::size_t end = at + 1;
-        while (end < order.size() && block_at(order[end]) == block_id) ++end;
-        const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_id);
-        for (; at < end; ++at) {
-          const std::size_t pos = order[at];
-          out[pos] = promote(amps[local_of(indices[pos], layout)]) * phase;
-        }
+    }
+
+    const auto position = [&](std::size_t at) { return ordered ? at : order[at]; };
+    for (std::size_t at = 0; at < indices.size();) {
+      const BlockId block = block_at(position(at));
+      auto lo = local_of(indices[position(at)], layout);
+      auto hi = lo;
+      std::size_t end = at + 1;
+      while (end < indices.size() && block_at(position(end)) == block) {
+        const auto j = local_of(indices[position(end++)], layout);
+        lo = std::min(lo, j);
+        hi = std::max(hi, j);
+      }
+      // Intermediate groups are read only once. Keep the last block in
+      // full for subsequent scalar queries and the cache budget contract.
+      const auto* amps = end == indices.size()
+          ? impl_->block_amplitudes(block) + lo
+          : impl_->block_amplitudes(block, lo, std::uint64_t(hi) - lo + 1);
+      for (; at < end; ++at) {
+        const auto i = position(at);
+        out[i] = promote(amps[local_of(indices[i], layout) - lo]) * phase;
       }
     }
     return out;
@@ -570,7 +543,7 @@ double SimulationResult::probability(std::uint64_t index) {
   }
   try {
     // 概率不受 global_phase 影响:直接取块(不经相位乘法路径)。
-    const std::vector<StateAmplitude>& amps = impl_->block_amplitudes(block_of(index, layout));
+    const auto* amps = impl_->block_amplitudes(block_of(index, layout));
     return std::norm(promote(amps[local_of(index, layout)]));
   } catch (const std::exception& e) {
     abort_execution("probability", e);

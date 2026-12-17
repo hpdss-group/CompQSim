@@ -130,6 +130,27 @@ TEST_CASE("public simulate applies global phase exactly once", "[simulate][publi
   CHECK(std::abs(result.probability(0) - 0.5) <= compqsim::test::kFp32Short.atol);
 }
 
+TEST_CASE("Amplitude ranges preserve order, duplicates and cache offsets", "[simulate][public]") {
+  CircuitBuilder builder(8);
+  for (unsigned q = 0; q < 8; ++q) builder.ry(.2 + .1 * q, q).rz(.3, q);
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 4;
+  options.group_qubits = 6;
+  auto result = compqsim::simulate(builder.build(), options);
+  const auto a = result.amplitude(3), b = result.amplitude(8);
+  const auto c = result.amplitude(14), d = result.amplitude(255);
+  CHECK(result.amplitudes({3, 14, 8}) == std::vector<C>{a, c, b});
+  CHECK(result.amplitudes({8, 8}) == std::vector<C>{b, b});
+  CHECK(result.amplitude(3) == a);
+  CHECK(result.amplitudes({255, 14, 255, 8}) == std::vector<C>{d, c, d, b});
+  std::vector<std::uint64_t> indices{255, 3, 14, 8};
+  indices.resize(17, 3);
+  std::vector<C> expected{d, a, c, b};
+  expected.resize(indices.size(), a);
+  CHECK(result.amplitudes(indices) == expected);
+}
+
 TEST_CASE("local RZ preserves absolute phase across multiple outer groups", "[simulate][public]") {
   // q4 is local. H on q5 and q6 forces more than one stage at this group size.
   // RZ(2*pi) contributes -1 even though P(2*pi) is the identity.
@@ -228,6 +249,9 @@ TEST_CASE("native storage summary reflects certified compression and exact fallb
       const auto summary = result.storage_summary();
       CHECK(summary.raw_state_bytes == indices.size() * 8);
       CHECK(summary.block_count == 8);
+      const auto probe = result.amplitudes({half + 9, 117, 119, 117, half - 1});
+      CHECK(probe == std::vector<C>{values[half + 9], values[117], values[119],
+                                    values[117], values[half - 1]});
       CHECK(summary.raw_blocks + summary.zero_blocks + summary.generic_blocks +
             summary.template_blocks + summary.real_blocks + summary.alias_blocks ==
             summary.block_count);

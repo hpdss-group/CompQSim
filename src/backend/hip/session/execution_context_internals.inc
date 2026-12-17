@@ -142,11 +142,12 @@
     }
   }
 
-  // read_workspace/read_workspace_range 共用的传输核(校验与统计在各自入口)。
+  // read_workspace/read_workspace_range 共用的传输与统计。
   void read_workspace_transfer(std::uint64_t first_amplitude, std::byte* output,
                                std::uint64_t bytes) {
+    [[maybe_unused]] const auto t0 = profile_now();
     // Staging holds one block in either layout. Stream the requested AoS
-    // prefix through it, including an optional partial final amplitude.
+    // range through it, including an optional partial final amplitude.
     for (std::uint64_t offset = 0; offset < bytes;) {
       const auto length = std::min(raw_block_bytes_, bytes - offset);
       const auto input = backend::hip::as_const(backend::hip::offset_view(
@@ -160,6 +161,10 @@
       }
       staging_->download_wait(output + offset, length, source);
       offset += length;
+    }
+    if constexpr (kProfiling) {
+      stats_.bytes_d2h += bytes;
+      host_submit_ms_ += ms_since(t0);
     }
   }
 

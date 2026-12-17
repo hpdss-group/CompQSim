@@ -23,6 +23,13 @@ struct QueryContext {
     throw std::logic_error("compqsim: orbit aliases require the HIP backend");
   }
   virtual void read_workspace(std::byte* out, std::uint64_t bytes) = 0;
+  // Read a bounded amplitude range for queries and cross-card alias measurements.
+  virtual void read_workspace_range(std::uint64_t first_amplitude, std::byte* out,
+                                    std::uint64_t bytes) {
+    if (first_amplitude != 0)
+      throw std::logic_error("compqsim: range workspace read is unavailable");
+    read_workspace(out, bytes);
+  }
   virtual void synchronize() = 0;
 };
 

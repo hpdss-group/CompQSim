@@ -295,11 +295,6 @@
     if (bytes > ws_bytes_) throw std::invalid_argument("compqsim: workspace read exceeds capacity");
     if (bytes == 0) return;
     if (output == nullptr) throw std::invalid_argument("compqsim: null workspace read output");
-    [[maybe_unused]] const auto t0 = profile_now();
     read_workspace_transfer(0, output, bytes);
-    if constexpr (kProfiling) {
-      stats_.bytes_d2h += bytes;
-      host_submit_ms_ += ms_since(t0);
-    }
   }
 

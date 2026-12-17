@@ -160,13 +160,6 @@ class ExecutionContext : public QueryContext {
   // staging 槽)。返回 false = 全部落定;true = 仍有在途。
   virtual bool poll_persists() = 0;
   // read_workspace 见 QueryContext。
-  // Read a bounded amplitude range for cross-card alias quality measurement.
-  virtual void read_workspace_range(std::uint64_t first_amplitude, std::byte* out,
-                                    std::uint64_t bytes) {
-    if (first_amplitude != 0)
-      throw std::logic_error("compqsim: range workspace read is unavailable");
-    read_workspace(out, bytes);
-  }
   // synchronize 见 QueryContext。
 
   // Reserve stage quality records and install the window offer together.

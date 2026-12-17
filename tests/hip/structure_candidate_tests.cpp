@@ -226,6 +226,7 @@ TEST_CASE("structure screen respects contiguous group and stage boundaries",
   const auto at = [&](std::size_t b) {
     return compqsim::backend::hip::ConstComplexView{device.pointer + n*b, nullptr, nullptr};
   };
+  codec.prefetch_screen(device.pointer, 4);
   REQUIRE(codec.generate_candidate({at(0)}, ids, 4));
   REQUIRE(codec.scanned_inputs());
   CHECK(codec.scanned_inputs()[0].norm == 1.);
@@ -242,6 +243,13 @@ TEST_CASE("structure screen respects contiguous group and stage boundaries",
     CHECK_FALSE(codec.generate_candidate({at(3)}, ids, 1));
     CHECK(codec.scanned_inputs()[0].live == n);
     CHECK_FALSE(codec.finish_candidate(0));
+  }
+  SECTION("new group replaces the old lookahead even at its expected address") {
+    device.upload(std::vector<float2>(input.size()), stream);
+    codec.prefetch_screen(at(3).aos, 1);
+    CHECK_FALSE(codec.generate_candidate({at(3)}, ids, 1));
+    REQUIRE(codec.scanned_inputs());
+    CHECK(codec.scanned_inputs()[0].live == 0);
   }
   SECTION("stage change invalidates lookahead at the same address") {
     device.upload(std::vector<float2>(input.size()), stream);

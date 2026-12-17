@@ -34,6 +34,19 @@ struct FakeContext : ExecutionContext {
   int pending = -1;
   int poll_waits = 0;
   bool ready = true;
+  int retired = 0;
+  int screened = -1;
+  void prefetch_screen() override {
+    CHECK(screened == -1);
+    screened = static_cast<int>(bank);
+  }
+  void prepare_group_encode_batch_for_ids(std::uint64_t, std::uint64_t, const compqsim::BlockId*,
+                                          void (*submit)(void*), void* user) override {
+    if (ready && submit) {
+      submit(user);
+      CHECK(retired == 1);
+    }
+  }
   bool successor_ready() const override { return ready; }
   std::vector<std::pair<int, int>> audit_pairs;  // (begin_bank, end_bank)
 
@@ -98,8 +111,12 @@ std::vector<std::pair<int, int>> run_scenario(int waits, bool ready) {
   a.start_gates();
   compqsim::GroupOperation b(prep, it, 1, options, fake, {&y}, false,
                              1.0f, 1);
-  while (!a.advance(&b)) {
+  while (!a.advance(&b, [&] { ++fake.retired; })) {
+    CHECK(fake.screened == -1);
   }
+  CHECK(fake.retired == 1);
+  CHECK(fake.screened == (ready ? 1 : -1));
+  CHECK(fake.bank == 0);
   (void)a.take_outputs();
   CHECK(b.gates_prelaunched() == ready);
   while (!b.advance()) {

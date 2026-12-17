@@ -112,6 +112,9 @@ class ExecutionContext : public QueryContext {
   }
   // A prepared successor may still be validating a resident reload.
   virtual bool successor_ready() const { return true; }
+  // Input-only lookahead for the selected bank. Defer credit and routing
+  // until the previous group has committed its quality.
+  virtual void prefetch_screen() {}
   virtual void begin_overlap_gates() {}
   virtual void end_overlap_gates() {}
   virtual void wait_overlap_gates() {}

@@ -128,6 +128,13 @@
     banks_->end_gates(banks_->current_bank());
   }
 
+  void prefetch_screen() override {
+    if (!batch_width_ || !structure_codec_ || !quality_state_.collecting() || quality_state_.exact())
+      return;
+    wait_overlap_gates();
+    structure_codec_->prefetch_screen(workspace_view().aos, quality_state_.blocks_per_group());
+  }
+
   void wait_overlap_gates() override {
     banks_->wait_gates(banks_->current_bank(), stream_);
   }

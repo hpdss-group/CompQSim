@@ -14,6 +14,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "backend/execution_context.hpp"
@@ -59,7 +60,10 @@ class GroupOperation {
   // persist → 全部落定并 fence 后返回 true(输出可发布)。不阻塞地
   // 返回 false 表示尚有未完成工作。
   // successor 如有，须使用同一执行上下文的另一工作区，且已绑定输入。
-  bool advance(GroupOperation* successor = nullptr);
+  // Release validated inputs once, at first batch submission or before
+  // the first output allocation on paths without a submission callback.
+  bool advance(GroupOperation* successor = nullptr,
+               std::function<void()> before_output = {});
   // A prepared successor may enqueue gates without consuming codec state.
   void start_gates();
   bool gates_prelaunched() const noexcept {

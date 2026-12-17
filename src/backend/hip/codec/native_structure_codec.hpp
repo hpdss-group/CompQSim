@@ -32,6 +32,9 @@ class NativeStructureCodec {
   static std::uint64_t device_bytes(std::size_t capacity);
   static std::uint64_t host_bytes(std::size_t capacity);
   void configure(Offer offer, std::size_t stage);
+  // After the preceding group has consumed its last screen, enqueue the
+  // next group's immutable input statistics. No offer credit or keys are spent.
+  void prefetch_screen(const float2* source, std::size_t blocks);
   // 两步编排(替代旧报价回调):generate 只筛选并生成模板候选(不打包);
   // 上层据候选字节报价 generic 后调 finish,比价、real 选择与统计在 codec
   // 内部完成。Context 仍负责 generic 报价、组预算复核与包处置。

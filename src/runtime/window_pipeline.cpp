@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -155,7 +156,7 @@ ComputedGroup compute_window_group(
     const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
     bool allow_zero_skip, GroupOperation* prepared,
     const char* trace_path,
-    PrepareNext&& prepare_next, PollNext&& poll_next) {
+    PrepareNext&& prepare_next, PollNext&& poll_next, std::function<void()> retire) {
   ComputedGroup result;
   auto& outputs = result.outputs;
   if (group) {
@@ -195,7 +196,7 @@ ComputedGroup compute_window_group(
         trace_group("S3_GATE", stage_index, g, me, trace_path);
       op.start_gates();
       auto* successor = prepare_next(1u - op.workspace_bank());
-      while (!op.advance(successor)) poll_next();
+      while (!op.advance(successor, std::move(retire))) poll_next();
       outputs = op.take_outputs();
       if constexpr (kProfiling) {
         stats.blocks_materialized += bpg;
@@ -567,19 +568,15 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
             source_retirement->consume(it.block_id(group, slot));
       };
       const bool retire_early = source_retirement && prepared && prepared->gates_prelaunched();
-      // Submit the next bank's reload before walking the old packet table.
-      // A prelaunched group has already validated every read. Alias owners
-      // still have their own read counts, and no new output is allocated yet.
-      auto prepare_and_retire = [&](unsigned bank) {
-        auto* next = prepare_next(bank);
-        if (retire_early) retire_inputs();
-        return next;
-      };
+      // Release while the first batch runs. The gate fence has covered
+      // all input reads and alias owners still have separate read counts.
+      std::function<void()> before_output;
+      if (retire_early) before_output = retire_inputs;
       ComputedGroup computed = compute_window_group(
           si, prep, it, local_group, options, context, inputs, state, bpg,
           me, stats,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
-          trace_path, prepare_and_retire, poll_next);
+          trace_path, prepare_next, poll_next, std::move(before_output));
       auto outputs = std::move(computed.outputs);
       if (cross_card && cross_card->active && cross_card->distribution && local_group &&
           computed.executed) {

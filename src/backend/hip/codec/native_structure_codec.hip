@@ -202,6 +202,12 @@ bool NativeStructureCodec::finish_candidate(std::uint64_t quoted) {
   return encode_real_tail();
 }
 
+void NativeStructureCodec::prefetch_screen(const float2* source, std::size_t blocks) {
+  auto& p = *impl_;
+  if (source && blocks && p.offer.direction > 0. && !p.templates.has_phase_hint())
+    p.prekey_route.submit_screen(source, blocks, p.offer);
+}
+
 void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views, std::size_t consecutive) {
   auto& p=*impl_;
   p.encode_source_=nullptr;

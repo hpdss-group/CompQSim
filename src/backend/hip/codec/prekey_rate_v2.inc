@@ -139,6 +139,19 @@ struct RealPrekeyRoute {
   const Moment* partial() const { return parts.data + first * tiles; }
   void reset() { expected = nullptr; }
 
+  void submit_screen(const float2* source, std::size_t count, NativeStructureCodec::Offer offer) {
+    namespace detail = pattern::screen_detail;
+    expected = source;
+    next = 0;
+    end = static_cast<unsigned>(std::min(host_energy.size(), count));
+    hipLaunchKernelGGL(detail::screen, dim3(end, tiles), dim3(detail::kThreads), 0,
+                       queue, source, parts.data);
+    pinned::check(hipGetLastError());
+    hipLaunchKernelGGL(detail::finish_screen, dim3(end), dim3(tiles), 0, queue,
+                       parts.data, offer.direction, offer.norm_lo, offer.norm_hi, rows.data);
+    pinned::check(hipGetLastError());
+  }
+
   struct Screen {
     Initial input{};
     bool maybe_viable = false;
@@ -148,17 +161,9 @@ struct RealPrekeyRoute {
 
   Screen screen(const float2* source, unsigned blocks, NativeStructureCodec::Offer offer,
                 std::size_t consecutive) {
-    namespace detail = pattern::screen_detail;
-    if (source != expected || blocks > end - next || !consecutive) {
-      next = 0;
-      end = static_cast<unsigned>(std::min(host_energy.size(),
-                                          std::max(consecutive, std::size_t(blocks))));
-      hipLaunchKernelGGL(detail::screen, dim3(end, tiles), dim3(detail::kThreads), 0,
-                         queue, source, parts.data);
-      pinned::check(hipGetLastError());
-      hipLaunchKernelGGL(detail::finish_screen, dim3(end), dim3(tiles), 0, queue,
-                         parts.data, offer.direction, offer.norm_lo, offer.norm_hi, rows.data);
-      pinned::check(hipGetLastError());
+    if (!consecutive || source != expected || blocks > end - next)
+      submit_screen(source, std::max(consecutive, std::size_t(blocks)), offer);
+    if (!next) {
       copy(host_energy.data(), rows.data, end);
       pinned::check(hipStreamSynchronize(queue));
     }

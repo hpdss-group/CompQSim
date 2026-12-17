@@ -79,7 +79,8 @@ void GroupOperation::start_gates() {
   phase_ = Phase::kGatesSubmitted;
 }
 
-bool GroupOperation::advance(GroupOperation* successor) {
+bool GroupOperation::advance(GroupOperation* successor,
+                             std::function<void()> before_output) {
   if (phase_ == Phase::kDone) {
     return true;
   }
@@ -100,14 +101,25 @@ bool GroupOperation::advance(GroupOperation* successor) {
     // 异步 persist,由下面的 poll 推进。循环无中途退出点,游标取局部变量;
     // encode 全部提交后进入 kPersisting,移动只需转移相位与现有资源。
     auto& manager = memory::MemoryManager::instance();
+    const auto retire = [&] {
+      if (before_output) {
+        before_output();
+        before_output = {};
+      }
+    };
     std::uint64_t cursor = 0;
     while (cursor < ids_.size()) {
       const auto remaining = ids_.size() - cursor;
       if (successor && !successor->gates_prelaunched()) {
-        struct Handoff { GroupOperation& current; GroupOperation& next; };
-        Handoff handoff{*this, *successor};
+        struct Handoff {
+          GroupOperation& current;
+          GroupOperation& next;
+          decltype(retire)& release;
+        };
+        Handoff handoff{*this, *successor, retire};
         const auto start_successor = [](void* opaque) {
           auto& work = *static_cast<Handoff*>(opaque);
+          work.release();
           if (!work.current.context_->successor_ready()) return;
           work.next.start_gates();
           work.current.context_->select_group_workspace(work.current.workspace_bank_);
@@ -120,6 +132,7 @@ bool GroupOperation::advance(GroupOperation* successor) {
       } else {
         context_->prepare_group_encode_batch_for_ids(cursor, remaining, ids_.data() + cursor);
       }
+      if (cursor == 0) retire();
       const std::uint32_t b = it_->layout().block_qubits;
       EncodedResult encoded = context_->encode_block(cursor, b);
       switch (payload_bound_violation(encoded.meta.payload_len, block_bytes_,
@@ -165,6 +178,13 @@ bool GroupOperation::advance(GroupOperation* successor) {
   // 全部输出落定:设备侧 persist/上传按流序,边界 fence 统一收口后输出
   // 可发布(载荷完成)。
   context_->synchronize();
+  // Only the device-side input scan crosses this publication boundary.
+  // Gate audit, alias checks and budget commits remain in group order.
+  if (successor && successor->gates_prelaunched()) {
+    context_->select_group_workspace(successor->workspace_bank_);
+    context_->prefetch_screen();
+    context_->select_group_workspace(workspace_bank_);
+  }
   phase_ = Phase::kDone;
   return true;
 }

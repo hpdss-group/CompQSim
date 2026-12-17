@@ -747,6 +747,34 @@ TEST_CASE("demote releases the host lease when the device copy fails",
   fx.mgr.destroy_set(set);
 }
 
+TEST_CASE("Reclaiming one idle page preserves interleaved slots from a live page",
+          "[memory][contract]") {
+  Fixture f(512 * MIB);
+  auto& m = f.mgr;
+  constexpr auto bytes = 64 * KIB;
+  HandleGuard a(m, m.try_allocate_device(bytes, kDev, 512, 2));
+  HandleGuard b(m, m.try_allocate_device(bytes, kDev, 512, 2));
+  HandleGuard c(m, m.try_allocate_device(bytes, kDev, 512, 2));
+  HandleGuard d(m, m.try_allocate_device(bytes, kDev, 512, 2));
+  REQUIRE(f.fake->alloc_calls == 2);
+  const auto keep = m.device_read(d.handle);
+  const auto stale = c.handle;
+  a.reset({});
+  c.reset({});
+  b.reset({});
+  REQUIRE(m.reclaim_device_idle(kDev, 1) == 2 * bytes);
+  CHECK(m.reusable_payload_slots(MemoryTier::kDevice, bytes, kDev) == 1);
+  CHECK(m.device_read(d.handle) == keep);
+  HandleGuard next(m, m.try_allocate_device(bytes, kDev, 512));
+  CHECK(next.handle.slot == stale.slot);
+  CHECK_THROWS(m.device_read(stale));
+  CHECK(f.fake->alloc_calls == 2);
+  d.reset({});
+  next.reset({});
+  CHECK(m.reclaim_idle(true) == 2 * bytes);
+  f.check_identity();
+}
+
 TEST_CASE("Packet slots share physical pages but release and recycle independently",
           "[memory][contract]") {
   Fixture f(512 * MIB);

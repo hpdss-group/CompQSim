@@ -255,14 +255,18 @@ class MemoryManager {
   ~MemoryManager();  // 契约构建断言无集合残留、无在用租约
 
   struct Slot;
-  // 空闲表按容量有序;节点在槽创建时预分配并存入 Slot(租出 extract、
-  // 归还 insert(node) 不分配),使归还路径零分配。
-  using FreeList = std::multimap<std::uint64_t, Slot*>;
+  // The tree orders size classes only. Slots stay in their class until
+  // physical reclamation, so returning a lease never needs a tree insertion.
+  struct FreeBin {
+    Slot* first = nullptr;
+    Slot* last = nullptr;
+    std::size_t owners = 0;
+  };
+  using FreeList = std::map<std::uint64_t, FreeBin>;
 
-  // A page owns one physical allocation. Slots have separate leases. Once the
-  // last lease ends every iterator is valid and the whole page can be evicted.
+  // Members keep a stable address and can only be evicted as a whole.
   struct DevicePage {
-    std::vector<FreeList::iterator> idle;
+    std::vector<Slot*> members;
     std::size_t leased = 0;
   };
 
@@ -282,7 +286,11 @@ class MemoryManager {
     std::uint8_t segment = 0;
     std::shared_ptr<DevicePage> page;
     int device_id = -1;             // Device 层隔离键(②)
-    FreeList::node_type free_node_;  // 预分配的空闲表节点(在租期间持有)
+    FreeList::iterator bin;
+    Slot* prev = nullptr;
+    Slot* next = nullptr;
+    void enqueue() noexcept;
+    void unlink() noexcept;
   };
 
   struct Set {
@@ -321,8 +329,8 @@ class MemoryManager {
   // 共享选槽规则:容量 ∈ [capacity, match_upper_bound] 的首条空闲槽
   //(准入与租出同源,回收后自然重选,不存在跨回收的候选指针)。
   static std::uint64_t match_upper_bound(MemoryTier tier, std::uint64_t capacity);
-  static FreeList::const_iterator compatible(const FreeList& list, std::uint64_t capacity,
-                                            std::uint64_t upper, int device_id);
+  static Slot* compatible(const FreeList& list, std::uint64_t capacity,
+                          std::uint64_t upper, int device_id);
   BufferHandle borrow(MemoryTier tier, std::uint64_t capacity, int device_id);
   BufferHandle activate(Slot& slot);
   Slot& create_slot(MemoryTier tier, std::uint64_t capacity, int device_id, std::size_t count = 1);
@@ -338,8 +346,8 @@ class MemoryManager {
     std::uint64_t generation;
   };
   std::vector<RecycledIndex> free_slot_indices_;
-  // Key zero is reserved for retired slots. The node remains available for
-  // reclamation but cannot satisfy any positive allocation.
+  // Retired slots stay in their size class for page reclamation.
+  // A zero generation keeps them out of reuse and admission.
   FreeList host_free_;
   FreeList device_free_;
   std::map<int, std::unique_ptr<DeviceAllocator>> device_allocators_;

@@ -218,21 +218,40 @@ std::uint64_t MemoryManager::match_upper_bound(MemoryTier tier,
              : capacity * 2;
 }
 
-MemoryManager::FreeList::const_iterator MemoryManager::compatible(
+void MemoryManager::Slot::enqueue() noexcept {
+  auto& queue = bin->second;
+  prev = queue.last;
+  next = nullptr;
+  if (prev) prev->next = this;
+  else queue.first = this;
+  queue.last = this;
+}
+
+void MemoryManager::Slot::unlink() noexcept {
+  auto& queue = bin->second;
+  if (prev) prev->next = next;
+  else queue.first = next;
+  if (next) next->prev = prev;
+  else queue.last = prev;
+  prev = next = nullptr;
+}
+
+MemoryManager::Slot* MemoryManager::compatible(
     const FreeList& list, std::uint64_t capacity, std::uint64_t upper, int device_id) {
   for (auto it = list.lower_bound(capacity); it != list.end() && it->first <= upper; ++it) {
-    if (it->second->reusable(capacity, device_id)) return it;
+    for (auto* slot = it->second.first; slot; slot = slot->next)
+      if (slot->reusable(capacity, device_id)) return slot;
   }
-  return list.end();
+  return nullptr;
 }
 
 BufferHandle MemoryManager::borrow(MemoryTier tier, std::uint64_t capacity, int device_id) {
   auto& list = tier == MemoryTier::kHost ? host_free_ : device_free_;
-  const auto it = compatible(list, capacity, match_upper_bound(tier, capacity),
-                             tier == MemoryTier::kHost ? -1 : device_id);
-  if (it == list.end()) return {};
-  auto& slot = *it->second;
-  slot.free_node_ = list.extract(it);
+  auto* found = compatible(list, capacity, match_upper_bound(tier, capacity),
+                           tier == MemoryTier::kHost ? -1 : device_id);
+  if (!found) return {};
+  auto& slot = *found;
+  slot.unlink();
   if (!slot.fresh) slot.generation = *detail::next_generation(slot.generation);
   if (tier == MemoryTier::kDevice) ++device_reuse_hits_;
   note_idle_gone(slot);
@@ -272,7 +291,7 @@ void MemoryManager::note_leased(const Slot& slot) {
   if (slot.tier != MemoryTier::kHost) {
     if (slot.page) {
       if (slot.page->leased++ == 0)
-        used.pinned += (slot.page->idle.size() - 1) * slot.capacity;
+        used.pinned += (slot.page->members.size() - 1) * slot.capacity;
       else
         used.pinned -= slot.capacity;
     }
@@ -289,7 +308,7 @@ void MemoryManager::note_released(const Slot& slot) {
   if (slot.tier != MemoryTier::kHost) {
     if (slot.page) {
       if (--slot.page->leased == 0)
-        used.pinned -= (slot.page->idle.size() - 1) * slot.capacity;
+        used.pinned -= (slot.page->members.size() - 1) * slot.capacity;
       else
         used.pinned += slot.capacity;
     }
@@ -329,8 +348,8 @@ std::uint64_t MemoryManager::cached_device_free(int device_id) const {
 
 MemoryManager::Slot& MemoryManager::create_slot(MemoryTier tier, std::uint64_t capacity,
                                                 int device_id, std::size_t count) {
-  // Prepare every throwing operation, including free-list nodes, before
-  // committing either the physical allocation or any recycled index.
+  // Prepare the entire page and its size class before physical allocation.
+  // Recycled identities are consumed only after allocation succeeds.
   const auto reused = std::min(count, free_slot_indices_.size());
   const auto needed = slots_.size() + (count - reused);
   if (needed > std::numeric_limits<std::uint32_t>::max())
@@ -347,10 +366,9 @@ MemoryManager::Slot& MemoryManager::create_slot(MemoryTier tier, std::uint64_t c
   std::shared_ptr<DevicePage> page;
   if (count > 1) {
     page = std::make_shared<DevicePage>();
-    page->idle.resize(count);
+    page->members.resize(count);
   }
   std::array<std::unique_ptr<Slot>, kMaxPacketSlots> pending;
-  FreeList nodes;
   for (std::size_t i = 0; i < count; ++i) {
     auto& slot = pending[i];
     slot = std::make_unique<Slot>();
@@ -359,18 +377,26 @@ MemoryManager::Slot& MemoryManager::create_slot(MemoryTier tier, std::uint64_t c
     slot->capacity = capacity;
     slot->page = page;
     slot->segment = static_cast<std::uint8_t>(i);
-    slot->free_node_ = nodes.extract(nodes.emplace(capacity, slot.get()));
+    if (page) page->members[i] = slot.get();
   }
   Slot& first = *pending.front();
-  if (tier == MemoryTier::kHost) {
-    first.host = new std::byte[capacity]();
-  } else {
-    auto* base = static_cast<std::byte*>(allocator->allocate(capacity * count));
-    for (std::size_t i = 0; i < count; ++i) pending[i]->device = base + i * capacity;
-    device_free_cache_[device_id].pool_delta += static_cast<std::int64_t>(capacity * count);
-    device_counters_[device_id].idle += capacity * (count - 1);
-    ++device_pool_allocs_;
+  auto& list = tier == MemoryTier::kHost ? host_free_ : device_free_;
+  const auto [bin, inserted] = list.try_emplace(capacity);
+  try {
+    if (tier == MemoryTier::kHost) {
+      first.host = new std::byte[capacity]();
+    } else {
+      auto* base = static_cast<std::byte*>(allocator->allocate(capacity * count));
+      for (std::size_t i = 0; i < count; ++i) pending[i]->device = base + i * capacity;
+      device_free_cache_[device_id].pool_delta += static_cast<std::int64_t>(capacity * count);
+      device_counters_[device_id].idle += capacity * (count - 1);
+      ++device_pool_allocs_;
+    }
+  } catch (...) {
+    if (inserted) list.erase(bin);
+    throw;
   }
+  bin->second.owners += count;
   for (std::size_t i = 0; i < count; ++i) {
     auto& slot = *pending[i];
     if (i < reused) {
@@ -384,7 +410,8 @@ MemoryManager::Slot& MemoryManager::create_slot(MemoryTier tier, std::uint64_t c
       slot.generation = 1;
       slots_.push_back(std::move(pending[i]));
     }
-    if (i) page->idle[i] = device_free_.insert(std::move(slot.free_node_));
+    slot.bin = bin;
+    if (i) slot.enqueue();
   }
   return first;
 }
@@ -411,13 +438,10 @@ void MemoryManager::release_payload(const BufferHandle& handle) {
   const auto next = detail::next_generation(slot.generation);
   if (!next || !detail::next_generation(*next)) {
     slot.generation = 0;
-    slot.free_node_.key() = 0;
   } else {
     slot.generation = *next;
   }
-  auto& list = slot.tier == MemoryTier::kHost ? host_free_ : device_free_;
-  const auto it = list.insert(std::move(slot.free_node_));
-  if (slot.page) slot.page->idle[slot.segment] = it;
+  slot.enqueue();
 }
 
 MemoryManager::Slot& MemoryManager::leased_host_slot(const BufferHandle& handle,
@@ -524,46 +548,49 @@ std::uint64_t MemoryManager::reclaim_device_idle(int device_id, std::uint64_t ta
 std::uint64_t MemoryManager::reclaim(bool host, bool device, int device_id, std::uint64_t target) {
   // Select whole allocations, largest first. Only the base segment emits
   // siblings. Allocate all scratch before mutating any list or recycled id.
-  std::vector<FreeList::iterator> victims;
+  std::vector<Slot*> victims;
   std::vector<std::pair<DeviceAllocator*, void*>> buffers;
   std::uint64_t bytes = 0;
   if (device) {
-    auto it = device_free_.end();
-    while (it != device_free_.begin() && bytes < target) {
-      const auto& slot = *(--it)->second;
-      if ((device_id >= 0 && device_id != slot.device_id) || slot.segment) continue;
-      if (slot.page && slot.page->leased) continue;
-      (void)device_free_cache_[slot.device_id];
-      buffers.emplace_back(device_allocator(slot.device_id), slot.device);
-      if (slot.page) {
-        const auto& idle = slot.page->idle;
-        victims.insert(victims.end(), idle.begin(), idle.end());
-        bytes += slot.capacity * idle.size();
-      } else {
-        victims.push_back(it);
-        bytes += slot.capacity;
+    for (auto it = device_free_.rbegin(); it != device_free_.rend() && bytes < target; ++it) {
+      for (auto* slot = it->second.last; slot && bytes < target; slot = slot->prev) {
+        if ((device_id >= 0 && device_id != slot->device_id) || slot->segment) continue;
+        if (slot->page && slot->page->leased) continue;
+        (void)device_free_cache_[slot->device_id];
+        buffers.emplace_back(device_allocator(slot->device_id), slot->device);
+        if (slot->page) {
+          const auto& members = slot->page->members;
+          victims.insert(victims.end(), members.begin(), members.end());
+          bytes += slot->capacity * members.size();
+        } else {
+          victims.push_back(slot);
+          bytes += slot->capacity;
+        }
       }
     }
   }
-  reserve_reclaim_indices(victims.size() + (host ? host_free_.size() : 0));
-  const auto discard = [&](FreeList& list, FreeList::iterator it) {
-    auto& slot = *it->second;
-    const auto index = slot.index;
-    if (slot.generation) free_slot_indices_.push_back({index, slot.generation});
-    note_idle_gone(slot);
-    if (slot.tier == MemoryTier::kHost) {
-      bytes += slot.capacity;
-      delete[] slot.host;
-    } else {
-      device_free_cache_[slot.device_id].pool_delta -= static_cast<std::int64_t>(slot.capacity);
-    }
-    list.erase(it);
-    slots_[index].reset();
-  };
   if (host) {
-    while (!host_free_.empty()) discard(host_free_, host_free_.begin());
+    for (const auto& entry : host_free_)
+      for (auto* slot = entry.second.first; slot; slot = slot->next)
+        victims.push_back(slot);
   }
-  for (auto it : victims) discard(device_free_, it);
+  reserve_reclaim_indices(victims.size());
+  for (auto* slot : victims) {
+    const auto index = slot->index;
+    if (slot->generation) free_slot_indices_.push_back({index, slot->generation});
+    note_idle_gone(*slot);
+    const bool on_host = slot->tier == MemoryTier::kHost;
+    if (on_host) {
+      bytes += slot->capacity;
+      delete[] slot->host;
+    } else {
+      device_free_cache_[slot->device_id].pool_delta -= static_cast<std::int64_t>(slot->capacity);
+    }
+    slot->unlink();
+    if (--slot->bin->second.owners == 0)
+      (on_host ? host_free_ : device_free_).erase(slot->bin);
+    slots_[index].reset();
+  }
   for (const auto& [allocator, ptr] : buffers) allocator->deallocate(ptr);
   return bytes;
 }
@@ -677,7 +704,7 @@ bool MemoryManager::device_admits(int device_id, std::uint64_t user_budget_mb,
   const bool satisfied_by_idle =
       demand_bytes == 0 ||
       compatible(device_free_, demand_capacity, match_upper_bound(MemoryTier::kDevice, demand_capacity),
-                 device_id) != device_free_.end();
+                 device_id) != nullptr;
   const std::uint64_t need_new = satisfied_by_idle ? 0 : demand_capacity;
   return occupied <= budget && need_new <= budget - occupied;
 }
@@ -691,7 +718,8 @@ std::uint64_t MemoryManager::reusable_payload_slots(MemoryTier tier, std::uint64
   std::uint64_t count = 0;
   for (auto it = free_list.lower_bound(capacity);
        it != free_list.end() && it->first <= upper; ++it) {
-    if (it->second->reusable(capacity, tier == MemoryTier::kHost ? -1 : device_id)) ++count;
+    for (auto* slot = it->second.first; slot; slot = slot->next)
+      if (slot->reusable(capacity, tier == MemoryTier::kHost ? -1 : device_id)) ++count;
   }
   return count;
 }
@@ -711,23 +739,25 @@ std::uint64_t MemoryManager::device_admissible_blocks(
   std::uint64_t reused = 0;
   for (auto it = device_free_.lower_bound(capacity);
        it != device_free_.end() && it->first <= upper; ++it) {
-    const auto& slot = *it->second;
-    if (!slot.reusable(capacity, device_id)) continue;
-    if (!slot.page || !slot.page->leased) {
-      if (occupied > budget) continue;
-      if (!slot.page) {
-        reclaimable -= slot.capacity;
-      } else {
-        // The first matching segment pins the entire page. Segment zero may
-        // have retired, so charge the lowest reusable index exactly once.
-        const auto& idle = slot.page->idle;
-        if (std::none_of(idle.begin(), idle.begin() + slot.segment, [&](auto pos) {
-              return pos->second->reusable(capacity, device_id);
-            }))
-          reclaimable -= slot.capacity * idle.size();
+    for (auto* entry = it->second.first; entry; entry = entry->next) {
+      const auto& slot = *entry;
+      if (!slot.reusable(capacity, device_id)) continue;
+      if (!slot.page || !slot.page->leased) {
+        if (occupied > budget) continue;
+        if (!slot.page) {
+          reclaimable -= slot.capacity;
+        } else {
+          // The first matching segment pins the entire page. Segment zero may
+          // have retired, so charge the lowest reusable index exactly once.
+          const auto& idle = slot.page->members;
+          if (std::none_of(idle.begin(), idle.begin() + slot.segment, [&](auto pos) {
+                return pos->reusable(capacity, device_id);
+              }))
+            reclaimable -= slot.capacity * idle.size();
+        }
       }
+      if (++reused == limit) return limit;
     }
-    if (++reused == limit) return limit;
   }
   const auto room = user_budget_mb ? budget - (occupied - reclaimable)
       : physical_room(cached_device_free(device_id) + reclaimable, device_total_cache_.at(device_id));

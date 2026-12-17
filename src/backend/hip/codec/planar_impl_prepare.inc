@@ -159,7 +159,7 @@
   }
 
   template<std::size_t Width>
-  double scan_encode_batch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
+  void scan_encode_batch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
     if (inputs.size() > Width)
       throw std::logic_error("compqsim: encode scan exceeds descriptor capacity");
     const auto start = Clock::now();
@@ -200,7 +200,6 @@
     const double elapsed = elapsed_ms(start);
     for (std::size_t i = 0; i < inputs.size(); ++i)
       prepared[i].scan_ms = elapsed / inputs.size();
-    return elapsed;
   }
 
 
@@ -311,7 +310,7 @@
 
   std::size_t prepare_batch_impl(const std::vector<ConstComplexView>& inputs, double bound,
                                  void (*after_submit)(void*), void* user,
-                                 const Reduction* density_scans,
+                                 bool scanned,
                                  const NativeInputStats* screened = nullptr,
                                  bool stagger_workers = false) {
     const auto width = batch_width ? batch_width : PlanarCodec::kScanBatchBlocks;
@@ -320,13 +319,14 @@
     prepared_count = inputs.size();
     next_prepared = 0;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-      prepared[i] = {};
-      prepared[i].input = inputs[i];
-      prepared[i].bound = bound;
-      if (density_scans) {
-        prepared[i].scan = density_scans[i];
-        prepared[i].has_scan = true;
-      }
+      // Keep nomination's scan across retries, never a previous window's.
+      auto& block = prepared[i];
+      const auto scan = scanned ? block.scan : Reduction{};
+      block = {};
+      block.input = inputs[i];
+      block.bound = bound;
+      block.scan = scan;
+      block.has_scan = scanned;
     }
     float eb = 0.0f;
     if (inputs.empty() || !normalize_bound(bound, eb)) return 0;
@@ -336,10 +336,6 @@
     NativeBatchDrain drain{stream, batch_slots};
     for (auto& slot : batch_slots) slot->count = 0;
     const auto started = Clock::now();
-    const auto scan_ms = with_batch_width(inputs.size(), [&](auto shape) {
-      if (density_scans) return 0.;
-      return scan_encode_batch<decltype(shape)::value>(inputs, batch_scratch);
-    });
     const auto per_slot = blocks_per_slot(batch_width);
     using native_codec::DitherRuns;
     static_assert(blocks_per_slot(PlanarCodec::kNativeBatchBlocks) <= 2 * DitherRuns::kPackets);
@@ -393,7 +389,7 @@
         checked(hipEventRecord(encode_ready.event, slot->worker.handle),
                 "stagger wide batch encoders");
     }
-    double encode_ms = std::max(0.0, elapsed_ms(started) - scan_ms);
+    double encode_ms = elapsed_ms(started);
     if (streams && after_submit) after_submit(user);
     double decode_ms = 0.0;
     for (std::size_t worker = 0; worker < batch_slots.size(); ++worker) {

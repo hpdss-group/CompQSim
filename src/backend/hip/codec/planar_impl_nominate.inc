@@ -124,22 +124,6 @@
       const auto input_energy = block.scan.value[0];
       if (!std::isfinite(input_energy) || block.scan.flags[0] || block.scan.flags[1]) return false;
       n_total += input_energy;
-      if (multichunk) {
-        if (!block.multichunk_native) {
-          q_total += input_energy;
-          continue;
-        }
-        if (!block.quality_ready ||
-            std::uint64_t(block.multichunk_length) + compression::kInterleavedParamsBytes >=
-                std::uint64_t(n) * 8)
-          return false;
-        const auto& measured = block.quality.moments;
-        if (measured.nonfinite || !(measured.e >= 0. && measured.o >= 0.)) return false;
-        coded = true;
-        q_total += measured.o;
-        error += measured.e;
-        continue;
-      }
       const auto index = block.packet_index;
       const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
       if (index < 0 || slot.lengths[index] + compression::kInterleavedParamsBytes >= n * sizeof(float2)) {

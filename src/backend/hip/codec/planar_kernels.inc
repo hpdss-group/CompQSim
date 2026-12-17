@@ -181,9 +181,7 @@ struct PreparedBlock {
   bool has_scan = false;
   bool quality_ready = false;
   double bound = 0.;
-  bool multichunk_native = false;
   std::uint32_t multichunk_length = 0;
-  float multichunk_bound = 0.f;
   double scan_ms = 0.0, encode_ms = 0.0, decode_ms = 0.0, quality_ms = 0.0;
 };
 

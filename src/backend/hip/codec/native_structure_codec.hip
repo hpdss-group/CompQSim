@@ -116,8 +116,7 @@ struct NativeStructureCodec::Impl {
   RealPrekeyRoute::Screen screened;
   RealBudgetRoute route=RealBudgetRoute::kStock;
   const NativeInputStats* scanned = nullptr;
-  bool candidate_active_=false;
-  std::uint64_t candidate_bytes_=0;
+  std::optional<std::uint64_t> candidate_bytes_;
   std::chrono::steady_clock::time_point encode_start{};
 };
 
@@ -150,13 +149,9 @@ std::optional<NativeStructureCodec::TemplateCandidate> NativeStructureCodec::gen
     const std::vector<ConstComplexView>& views, const BlockId* ids, std::size_t consecutive) {
   auto& p=*impl_;
   screen(views, consecutive);
-  p.candidate_active_=false;
-  p.candidate_bytes_=0;
-  const auto bytes=propose_templates(ids);
-  if (!bytes) return std::nullopt;
-  p.candidate_active_=true;
-  p.candidate_bytes_=*bytes;
-  return TemplateCandidate{*bytes};
+  p.candidate_bytes_ = propose_templates(ids);
+  if (!p.candidate_bytes_) return std::nullopt;
+  return TemplateCandidate{*p.candidate_bytes_};
 }
 
 const NativeInputStats* NativeStructureCodec::scanned_inputs() const {
@@ -165,14 +160,10 @@ const NativeInputStats* NativeStructureCodec::scanned_inputs() const {
 
 bool NativeStructureCodec::finish_candidate(std::uint64_t quoted) {
   auto& p=*impl_;
-  if (p.candidate_active_) {
-    if (quoted && p.candidate_bytes_>=quoted) {
-      return encode_real_tail();
-    }
-    pack_templates();
-    return true;
-  }
-  return encode_real_tail();
+  if (!p.candidate_bytes_ || (quoted && *p.candidate_bytes_ >= quoted))
+    return encode_real_tail();
+  pack_templates();
+  return true;
 }
 
 void NativeStructureCodec::prefetch_screen(const float2* source, std::size_t blocks) {

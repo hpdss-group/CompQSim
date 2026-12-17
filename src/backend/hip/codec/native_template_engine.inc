@@ -207,7 +207,6 @@ struct TemplateEngine {
   }
 
   void pack(unsigned blocks, std::vector<PlanarEncodeResult>& results) {
-    const auto start = std::chrono::steady_clock::now();
     put(decisions.data,h_decisions.data(),blocks);
     pinned::check(hipMemsetAsync(faults.data,0,sizeof(unsigned),queue));
     hipLaunchKernelGGL(pattern::device::pack,dim3((blocks+31u)/32u),dim3(32),0,queue,
@@ -235,8 +234,6 @@ struct TemplateEngine {
       out.quality = quality(pattern_initial(h_used[i]));
       out.stats.prepared_quality = true;
     }
-    results[0].stats.compress_ms =
-        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
   }
 
   void decode(const NativeDecodeItem* items, std::size_t count) {

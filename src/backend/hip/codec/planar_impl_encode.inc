@@ -26,9 +26,6 @@
     const auto plan = nominate_single_scan(scan);
     if (!(plan.half > 0.f)) return 0;
     const auto attempt = [&](float half) -> bool {
-      prepared[0].multichunk_native = false;
-      prepared[0].quality_ready = false;
-      prepared[0].quality = {};
       float eb = 0.f;
       if (!normalize_bound(double(half), eb)) return false;
       const std::uint64_t raw_bytes = std::uint64_t(n) * 8;
@@ -36,7 +33,6 @@
           static_cast<std::uint32_t>(n));
       std::vector<std::uint32_t> offsets(chunk_count);
       std::vector<std::size_t> lengths(chunk_count);
-      std::vector<float> bounds(chunk_count, eb);
       double n_sum = 0., o_sum = 0., dre_sum = 0., dim_sum = 0., e_sum = 0.;
       unsigned long long nonfinite = 0;
       std::size_t offset = header;
@@ -105,7 +101,7 @@
                                length, hipMemcpyDeviceToDevice, stream),
                 "reload multichunk quality packet");
         scalar->submit_decompression(packets.data, &length,
-                                     reinterpret_cast<float*>(chunk_decoded.data), 1, bounds[c]);
+                                     reinterpret_cast<float*>(chunk_decoded.data), 1, eb);
         scalar->finish_decompression();
         if (workspace_layout == WorkspaceLayout::kSoA)
           hipLaunchKernelGGL((chunk_residuals<WorkspaceLayout::kSoA>), dim3(blocks),
@@ -129,12 +125,8 @@
       qr.tail.value[0] = residual_sum;
       qr.tail.value[1] = overlap_re;
       qr.tail.value[2] = overlap_im;
-      prepared[0].quality = unpack_quality(qr);
-      prepared[0].quality_ready = true;
-      prepared[0].multichunk_native = true;
-      prepared[0].multichunk_length = static_cast<std::uint32_t>(offset);
-      prepared[0].multichunk_bound = eb;
-      const auto& measured = prepared[0].quality.moments;
+      const auto quality = unpack_quality(qr);
+      const auto& measured = quality.moments;
       if (measured.nonfinite || !(measured.n > 0. && measured.o > 0.) ||
           !(measured.e >= 0.))
         return false;
@@ -148,29 +140,28 @@
         directory[at + 3] = static_cast<unsigned char>((value >> 24) & 0xff);
       };
       write_u32(0, chunk_count);
+      std::uint32_t bits = 0;
+      std::memcpy(&bits, &eb, sizeof(bits));
       for (std::uint32_t c = 0; c < chunk_count; ++c) {
         const auto base = compression::kNativeChunkCountBytes +
             c * compression::kNativeChunkDirectoryEntryBytes;
         write_u32(base, offsets[c]);
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, &bounds[c], sizeof(bits));
         write_u32(base + 4, bits);
       }
       checked(hipMemcpyAsync(generic_payload.data, directory.data(), header,
                              hipMemcpyHostToDevice, stream), "upload multichunk directory");
       checked(hipStreamSynchronize(stream), "finish multichunk directory upload");
+      // Publish only a certified packet. A zero length keeps the exact path.
+      prepared[0].quality = quality;
+      prepared[0].bound = eb;
+      prepared[0].multichunk_length = static_cast<std::uint32_t>(offset);
       check_budget_output = true;
       return true;
     };
     bool done = attempt(plan.half);
     if (!done && plan.safe > 0.f && plan.safe < plan.half)
       done = attempt(plan.safe);
-    prepared[0].bound = done ? double(prepared[0].multichunk_bound) : 0.;
-    if (!done) {
-      prepared[0].multichunk_native = false;
-      prepared[0].quality_ready = false;
-      return 0;
-    }
+    if (!done) return 0;
     if (after_submit) after_submit(user);
     return 1;
   }
@@ -195,19 +186,17 @@
     BudgetHandoff handoff{after_submit, user};
     const auto early_submit = after_submit ? &BudgetHandoff::after_first_submit : nullptr;
     void* submit_user = early_submit ? static_cast<void*>(&handoff) : user;
-    std::array<Reduction, PlanarCodec::kNativeBatchBlocks> density_scans;
-    const Reduction* known = nullptr;
-    const auto exact = [&] {
+    const auto exact = [&](bool scanned) {
       next_prepared = prepared_count;
       // The existing prepared path preserves canonical Zero and Raw at a
       // disabled grid. It does not submit compression with a zero step.
-      return prepare_batch_impl(inputs, 0., early_submit, submit_user, known);
+      return prepare_batch_impl(inputs, 0., early_submit, submit_user, scanned);
     };
     if (!batch_width || inputs.size() > batch_width ||
         !(window_budget.direction > 0. && window_budget.direction < 1. &&
           window_budget.norm_lo > 0. && window_budget.norm_lo <= 1. &&
           window_budget.norm_hi >= 1. && std::isfinite(window_budget.norm_hi)))
-      return exact();
+      return exact(false);
     credit_safe_half=0.f;
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
       return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_scratch, screened);
@@ -217,15 +206,13 @@
       return 0;
     }
     // Nomination has already classified every block, even if the grid failed.
-    for (std::size_t i = 0; i < inputs.size(); ++i) density_scans[i] = prepared[i].scan;
-    known = density_scans.data();
-    if (!(plan.half > 0.f)) return exact();
+    if (!(plan.half > 0.f)) return exact(true);
     std::size_t planes = 0;
     float last_half=0.f;
     const auto attempt = [&](float half) -> bool {
       last_half=half;
       planes = prepare_batch_impl(inputs, half, early_submit, submit_user,
-                                  known, screened, stagger_workers);
+                                  true, screened, stagger_workers);
       const bool valid = certify_budget_window();
       if (!valid) {
         next_prepared = prepared_count;
@@ -238,7 +225,7 @@
     const auto certified_fallback = [&] {
       if (credit_safe_half > 0.f && credit_safe_half < last_half &&
           attempt(credit_safe_half)) return planes;
-      return exact();
+      return exact(true);
     };
     if (attempt(plan.half))
       return planes;
@@ -302,12 +289,12 @@
       return result;
     }
     if (multichunk) {
-      if (!block.multichunk_native) return raw(input, stats);
+      if (!block.multichunk_length) return raw(input, stats);
       PlanarEncodeResult result;
       result.meta.codec = codec;
       result.meta.amplitude_count = std::uint32_t(n);
       result.meta.payload_len = block.multichunk_length;
-      result.meta.params = compression::InterleavedParams{double(block.multichunk_bound)};
+      result.meta.params = compression::InterleavedParams{block.bound};
       result.device_payload = generic_payload.data;
       result.quality = block.quality;
       stats.native_compress_calls = 1;

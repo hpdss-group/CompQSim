@@ -91,6 +91,39 @@ void compare(unsigned n, const std::vector<GateOp>& ops, hipStream_t stream, boo
 }
 }  // namespace
 
+TEST_CASE("Fusion traffic follows mask capacity across wide workspaces",
+          "[hip][executor][fusion]") {
+  using G = GateType;
+  // The planner runs on the host. No state allocation is needed for these widths.
+  const auto traffic = [](const std::vector<GateOp>& ops, unsigned width) {
+    const auto gates = prepare_gates(ops, width);
+    return backend::hip::fused_gate_traffic(gates.data(), gates.size(), width);
+  };
+  // Nine predicates need a spare pair and a polarity bit in the packed mask.
+  std::vector<GateOp> phases(9, gate(G::P, {2}));
+  phases.push_back(gate(G::H, {30}));
+  CHECK(traffic(phases, 31) == 4);
+  CHECK(traffic(phases, 32) == 8);
+  // An eight-term prefix still fits one phase-mix pass without packing.
+  phases.pop_back();
+  phases.back() = gate(G::H, {32});
+  CHECK(traffic(phases, 33) == 4);
+
+  // Counted rotations have a full 32-bit control mask. Wider groups split
+  // the controlled phase and its rotation from the two trailing rotations.
+  const auto cx = gate(G::CX, {31, 6});
+  const std::vector<GateOp> counted{gate(G::H, {6}), cx, gate(G::P, {6}), cx,
+                                    gate(G::H, {7}), gate(G::H, {8})};
+  CHECK(traffic(counted, 32) == 4);
+  CHECK(traffic(counted, 33) == 8);
+
+  // A five-edge ladder uses two passes or five separate half-state CXs.
+  std::vector<GateOp> ladder;
+  for (unsigned i = 26; i < 31; ++i) ladder.push_back(gate(G::CX, {i, i + 1}));
+  CHECK(traffic(ladder, 32) == 8);
+  CHECK(traffic(ladder, 33) == 10);
+}
+
 TEST_CASE("Workspace scales preserve outer phases and their FP32 rounding",
           "[hip][executor][scale]") {
   test::HipContext context;

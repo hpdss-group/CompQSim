@@ -635,3 +635,100 @@ TEST_CASE("selected real falls back to its prepared generic without reprepare",
   CHECK(counters.budget_windows == 2);
   CHECK(calls == 2);
 }
+
+
+
+
+TEST_CASE("reprepare refreshes generic quotes for already-generic slots",
+          "[group-quality]") {
+  // One b=18 window, four slots: direct-win Real (nine spikes, packet
+  // below the generic lower bound, so no round-1 Generic), a dense
+  // Real that wins its exact comparison, a plain Generic slot, and a
+  // Zero slot. The preferred window fails certification; the direct
+  // Real has no Generic alternative, so the fallback reprepares once
+  // with mask {preferred Generic} U {preferred Real} = all three
+  // lossy slots. The reprepare re-encodes the already-Generic slot
+  // with fresh dither draws — certification and writeback must both
+  // consume the refreshed quote, never the round-1 bytes (regression:
+  // stale expected_bytes threw "native byte quote disagrees").
+  constexpr std::size_t n = 262144;
+  compqsim::Options options;
+  options.device_id = 0;
+  options.codec = "native";
+  options.block_qubits = 18;
+  options.group_qubits = 20;
+  options.fidelity_error_budget = 0.001;
+  auto builder = compqsim::CircuitBuilder(20).h(0).cnot(0, 18).cnot(1, 19);
+  const auto planned = compqsim::plan(builder.build(), options, 1);
+  auto context = compqsim::create_execution_context(
+      options, planned, {}, compqsim::compression::RuntimeSwitches{});
+  compqsim::compression::ErrorController controller(0.001, 1,
+                                                    compqsim::FidelityStrategy::kTriangle);
+  const auto trial = controller.proposal();
+  compqsim::CompressionStageConfig config;
+  config.stage = 0;
+  config.exact = false;
+  config.held_blocks = 4;
+  config.blocks_per_group = 4;
+  config.rank_count = 1;
+  config.numeric_bound = compqsim::compression::numeric_bound(18, 4, 1);
+  const auto offers = compqsim::stage_fidelity::make_stage_offers(
+      0.001, controller, trial, 1, config.numeric_bound);
+  REQUIRE(offers.has_value());
+  config.offer = offers->window;
+  config.affine = offers->affine;
+  config.amplitudes = n;
+  config.energy_lower_bound = 11000.0;
+  config.offer.direction = 0.9;
+  config.affine.direction = 0.8L;
+  config.affine.slope = 1.6L;
+  std::vector<compqsim::StateAmplitude> direct_values(n, {0.f, 0.f});
+  for (unsigned k = 0; k < 9; ++k) direct_values[1000 * k] = {1.f, 0.f};
+  std::vector<compqsim::StateAmplitude> dense_real(n), complex_values(n);
+  double e0 = 0, e1 = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    dense_real[i] = {float(int(i % 13) - 6) / 64.f, 0.f};
+    e0 += std::norm(std::complex<double>(dense_real[i]));
+    complex_values[i] = {float(int(i % 13) - 6) / 64.f, float(int(i % 7) - 3) / 128.f};
+    e1 += std::norm(std::complex<double>(complex_values[i]));
+  }
+  for (auto& v : dense_real) v *= float(105.0 / std::sqrt(e0));
+  for (auto& v : complex_values) v *= float(1.0 / std::sqrt(e1));
+  std::vector<compqsim::StateAmplitude> zeros(n, {0.f, 0.f});
+  std::vector<std::byte> payload(n * sizeof(compqsim::StateAmplitude));
+  context->begin_compression_stage(config);
+  upload_raw_block(*context, 0, direct_values);
+  upload_raw_block(*context, 1, dense_real);
+  upload_raw_block(*context, 2, complex_values);
+  upload_raw_block(*context, 3, zeros);
+  context->begin_group(0);
+  const compqsim::BlockId ids[4] = {0, 1, 2, 3};
+  int calls = 0;
+  context->prepare_group_encode_batch_for_ids(
+      0, 4, ids, [](void* state) { ++*static_cast<int*>(state); }, &calls);
+  compqsim::EncodedResult enc[4];
+  for (unsigned i = 0; i < 4; ++i) {
+    enc[i] = context->encode_block(i, 18);
+    context->persist(enc[i], enc[i].meta.payload_len ? payload.data() : nullptr, payload.size());
+  }
+  context->end_group();
+  const auto counters = context->compression_counters();
+  const auto quality = context->take_trial_quality();
+  REQUIRE(quality.size() == 4);
+  // Both Real slots were replaced by their reprepared Generic packets;
+  // the already-Generic slot consumed the refreshed packet/quote.
+  CHECK(enc[0].meta.representation == compqsim::compression::Representation::kQuantized);
+  CHECK(enc[1].meta.representation == compqsim::compression::Representation::kQuantized);
+  CHECK(enc[2].meta.representation == compqsim::compression::Representation::kQuantized);
+  CHECK(enc[3].meta.representation == compqsim::compression::Representation::kZero);
+  CHECK(quality[1].moments.e > 0.0);
+  CHECK(quality[2].moments.e > 0.0);
+  CHECK(quality[3].moments.e == 0.0);
+  // Round-1 preparation plus exactly one reprepare (discarding the
+  // round-1 batch), committed once; one callback, one settlement.
+  CHECK(counters.stock_prepared == 2);
+  CHECK(counters.stock_committed == 1);
+  CHECK(counters.stock_discarded == 1);
+  CHECK(counters.budget_windows == 1);
+  CHECK(calls == 1);
+}

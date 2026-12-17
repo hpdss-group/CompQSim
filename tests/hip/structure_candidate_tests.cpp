@@ -1044,4 +1044,3 @@ TEST_CASE("exact structural admission rejects one-ulp and ninth-nonzero deviatio
     CHECK_FALSE(bad->template_fact(0).has_value());
   }
 }
-

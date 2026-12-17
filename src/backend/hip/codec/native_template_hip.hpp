@@ -11,13 +11,8 @@ struct Recipe {
   wire::PhaseTerm terms[2];
 };
 
-struct Moments {
-  double n, q, mr, mi, e;
-};
-
 struct PhaseCandidate {
   Recipe shape;
-  Moments quality;
   unsigned exact;
 };
 
@@ -105,10 +100,6 @@ __device__ inline Gram add(Gram a, Gram b) {
           a.r0 + b.r0, a.i0 + b.i0, a.r1 + b.r1, a.i1 + b.i1};
 }
 
-__device__ inline Moments add(Moments a, Moments b) {
-  return {a.n + b.n, a.q + b.q, a.mr + b.mr, a.mi + b.mi, a.e + b.e};
-}
-
 template<class T>
 __device__ inline void reduce(T* lanes, T local) {
   lanes[threadIdx.x] = local;
@@ -128,11 +119,8 @@ static __global__ void fit(const float2* input, const Recipe* recipes, const uns
   const unsigned bytes = byte_count(amplitudes);
   __shared__ Tables tables;
   __shared__ Gram rows[kThreads];
-  __shared__ Moments moments[kThreads];
+  __shared__ unsigned mismatch_lanes[kThreads];
   __shared__ Recipe selected;
-  __shared__ unsigned any_mismatch;
-  if (!lane) any_mismatch = 0;
-  __syncthreads();
   generate_tables(recipe, tables, bytes);
   const auto* x = input + std::size_t(block) * amplitudes;
   Gram gram{};
@@ -163,19 +151,22 @@ static __global__ void fit(const float2* input, const Recipe* recipes, const uns
     }
   }
   __syncthreads();
-  Moments result{};
+  // Exact admission only: the decoder evaluates through this same FP32
+  // path, so per-component numeric equality here proves the packet
+  // reconstructs the input exactly (no tolerance). The preview energy
+  // comes from the shared scan, so no quality moments are computed.
+  unsigned mismatch = 0;
   for (unsigned i = lane; i < amplitudes; i += kThreads) {
     const float2 q = evaluate(selected, tables, i, bytes);
-    const double a = x[i].x, b = x[i].y, c = q.x, d = q.y;
-    result = add(result, {a*a + b*b, c*c + d*d, a*c + b*d, a*d - b*c,
-                         (a-c)*(a-c) + (b-d)*(b-d)});
-    // Exact admission: the decoder evaluates through this same FP32
-    // path, so per-component numeric equality here proves the packet
-    // reconstructs the input exactly (no tolerance).
-    if (q.x != x[i].x || q.y != x[i].y) atomicOr(&any_mismatch, 1u);
+    if (q.x != x[i].x || q.y != x[i].y) mismatch = 1;
   }
-  reduce(moments, result);
-  if (!lane) output[block] = {selected, moments[0], any_mismatch == 0u ? 1u : 0u};
+  mismatch_lanes[lane] = mismatch;
+  __syncthreads();
+  for (unsigned offset = kThreads / 2; offset; offset /= 2) {
+    if (lane < offset) mismatch_lanes[lane] |= mismatch_lanes[lane + offset];
+    __syncthreads();
+  }
+  if (!lane) output[block] = {selected, mismatch_lanes[0] == 0u ? 1u : 0u};
 }
 
 static __global__ void pack(const Selection* selections, unsigned count, unsigned char* out,

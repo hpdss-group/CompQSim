@@ -339,8 +339,16 @@
           }
           compression::WindowPlan attempt=plan;
           for (std::size_t i=0;i<blocks;++i) {
-            if (attempt.sources[i]!=compression::SlotSource::kReal) continue;
-            attempt.sources[i]=compression::SlotSource::kPlanar;
+            if (attempt.sources[i]==compression::SlotSource::kReal)
+              attempt.sources[i]=compression::SlotSource::kPlanar;
+          }
+          // A reprepare re-encodes every submitted Generic slot (new
+          // dither draws), so refresh the expected bytes of ALL Planar
+          // slots in the attempt from the current batch facts — slots
+          // that were already Planar must not keep last round's quote.
+          // Missing facts certify as unknown below and fall to Raw.
+          for (std::size_t i=0;i<blocks;++i) {
+            if (attempt.sources[i]!=compression::SlotSource::kPlanar) continue;
             attempt.expected_bytes[i]=slots[i].generic_prepared()
                 ? slots[i].generic->exact->bytes : 0;
             attempt.need_generic[i]=0;

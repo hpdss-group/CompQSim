@@ -174,12 +174,15 @@
         std::min(available, (codecs_.capacity() - sizeof(native::ResidentScratch)) / sizeof(int));
     auto& manager = memory::MemoryManager::instance();
     std::size_t count = 0;
+    bool has_real = false;
     for (; count < limit; ++count) {
       const auto& block = *blocks[count];
       const auto& meta = block.meta;
-      if (meta.codec != compression::kCodecNative ||
-          block.payload.tier != MemoryTier::kDevice)
-        break;
+      if (block.payload.tier != MemoryTier::kDevice) break;
+      if (meta.codec != compression::kCodecNative) {
+        if (!structure_codec_ || !compression::is_real_projection_codec(meta.codec)) break;
+        has_real = true;
+      }
       validate_upload(ranks ? ranks[count] : first_rank + count, meta, meta.payload_len);
       if (meta.payload_len > block.payload.capacity)
         throw std::invalid_argument("compqsim: resident packet exceeds its lease");
@@ -196,30 +199,52 @@
     auto* scratch = static_cast<native::ResidentScratch*>(codecs_.encoded_io());
     auto* reported = reinterpret_cast<int*>(scratch + 1);
     // Only complete, consecutive, double-buffered groups can defer status
-    // validation. Mixed batches need the shared upload scratch immediately.
+    // validation. Partial groups need the shared upload scratch immediately.
     if (resident_pending_) throw std::logic_error("compqsim: multiple resident groups in flight");
     const bool complete = !require_all && banks_->second_available() && !first_rank &&
                           count == available && count == ws_valid_amplitudes_ / block_amplitudes_;
     if (complete) banks_->enter_reload();
     const auto queue = complete ? banks_->reload_stream() : stream_;
     const auto started = std::chrono::steady_clock::now();
-    for (std::size_t start = 0; start < count;) {
-      const unsigned n = unsigned(std::min(batch_width_, count - start));
-      native::ResidentBatch batch;
-      for (unsigned i = 0; i < n; ++i) {
-        const auto& block = *blocks[start + i];
-        batch.packets.data[i] =
-            static_cast<const unsigned char*>(manager.device_read(block.payload));
-        batch.packets.ranks[i] = ranks ? ranks[start + i] : first_rank + start + i;
-        batch.sizes[i] = int(block.meta.payload_len);
-        batch.bounds.values[i] =
+    // Outputs have disjoint ranks. Batch each format independently so alternating
+    // codecs don't cause one launch per block. Each Real batch atomically reports
+    // errors into the first word of its range; status is checked before gates.
+    static_assert(backend::hip::PlanarCodec::kNativeBatchBlocks <= native::batch_max_packets);
+    native::ResidentBatch batch;
+    backend::hip::NativeDecodeItem real[native::batch_max_packets];
+    unsigned n = 0, r = 0;
+    auto submit = [&] {
+      native::submit_resident(batch,n,reinterpret_cast<float*>(slot_view(0).aos),scratch,reported,queue);
+      record_batch_width(n,n);
+      reported += n;
+      n = 0;
+    };
+    auto submit_real = [&] {
+      structure_codec_->enqueue_real(real,r,reinterpret_cast<unsigned*>(reported),queue);
+      record_batch_width(r,r);
+      reported += r;
+      r = 0;
+    };
+    if (has_real)
+      hip_check(hipMemsetAsync(reported,0,count*sizeof(int),queue),"clear resident Real status");
+    for (std::size_t i=0; i<count; ++i) {
+      const auto& block = *blocks[i];
+      const auto* data = static_cast<const unsigned char*>(manager.device_read(block.payload));
+      const auto slot = ranks ? ranks[i] : first_rank + i;
+      if (has_real && compression::is_real_projection_codec(block.meta.codec)) {
+        real[r++] = {&block.meta,data,slot_view(slot)};
+        if (r == batch_width_) submit_real();
+      } else {
+        batch.packets.data[n] = data;
+        batch.packets.ranks[n] = slot;
+        batch.sizes[n] = int(block.meta.payload_len);
+        batch.bounds.values[n] =
             float(std::get<compression::InterleavedParams>(block.meta.params).error_bound);
+        if (++n == batch_width_) submit();
       }
-      native::submit_resident(batch, n, reinterpret_cast<float*>(slot_view(0).aos), scratch,
-                              reported + start, queue);
-      record_batch_width(n, n);
-      start += n;
     }
+    if (n) submit();
+    if (r) submit_real();
     stats_.native_batched_reload_streams += count;
     if (complete) {
       resident_pending_ = count;

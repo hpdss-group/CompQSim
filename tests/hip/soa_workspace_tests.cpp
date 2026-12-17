@@ -517,4 +517,34 @@ TEST_CASE("Resident reload validates complete groups and restores interleaved ra
   REQUIRE(blocks[1]);
   REQUIRE(hipMemset(manager.device_write(saved[3].payload, 16), 0, 16) == hipSuccess);
   CHECK_THROWS_AS(load(), std::invalid_argument);
+
+  // Mix plain Real planes with native packets in alternating slots. Keep the
+  // expected interleaved values independent of both GPU decoder paths.
+  compression::CompressedBlock planes[2];
+  std::vector<float> plane(n);
+  for (unsigned i = 0; i < 2; ++i) {
+    auto& block = planes[i];
+    const unsigned slot = 2 * i + 1;
+    block.meta.codec = compression::kCodecReal;
+    block.meta.amplitude_count = n;
+    block.meta.payload_len = n * sizeof(float);
+    block.meta.params = compression::InterleavedParams{0x1p-14};
+    block.payload = manager.try_allocate_device(block.meta.payload_len, 0, 0);
+    REQUIRE(block.payload.tier == MemoryTier::kDevice);
+    for (std::size_t j = 0; j < n; ++j) {
+      plane[j] = float((j % 31) + slot) / 64.f;
+      const StateAmplitude value{plane[j], 0.f};
+      std::memcpy(expected[slot].data() + j * sizeof(value), &value, sizeof(value));
+    }
+    REQUIRE(hipMemcpy(manager.device_write(block.payload, block.meta.payload_len), plane.data(),
+                      block.meta.payload_len, hipMemcpyHostToDevice) == hipSuccess);
+    blocks[slot] = &block;
+  }
+  load();
+  compare();
+  // A shorter length denotes an encoded packet. Its invalid header must
+  // surface at the group barrier, before any gate can consume this bank.
+  planes[1].meta.payload_len = 128;
+  REQUIRE(context->reload_group_native_bucketed(0, blocks, 4) == 4);
+  CHECK_THROWS_AS(context->begin_overlap_gates(), std::invalid_argument);
 }

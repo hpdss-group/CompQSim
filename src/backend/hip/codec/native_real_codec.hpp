@@ -262,15 +262,20 @@ __device__ inline unsigned long long read_word(const byte* p, unsigned width) {
   return word;
 }
 
-__global__ __launch_bounds__(TPB) void decode_chunks(const RealDecodeItem* real_items,
-                                                    unsigned* failures) {
+// Kernel arguments are copied at submission. Successive batches need no
+// upload scratch and share only a failure count until the group barrier.
+struct RealBatch {
+  RealDecodeItem items[native_codec::detail::batch_max_packets];
+};
+
+__global__ __launch_bounds__(TPB) void decode_chunks(RealBatch batch, unsigned* failures) {
   __shared__ unsigned long long work[3 * (CS / sizeof(unsigned long long))];
   auto* in = reinterpret_cast<byte*>(work);
   auto* out = in + CS;
   auto* temp = out + CS;
   const auto local = blockIdx.x % kChunksPerBlock;
   const auto parent=blockIdx.x/kChunksPerBlock;
-  const auto real=real_items[parent];
+  const auto real=batch.items[parent];
   const auto kind=real.length==kBlockBytes ? raw_block : native_block;
   DecodeItem item{real.packet,{real.length,kind},real.bound};
   float2* aos=real.output;
@@ -364,12 +369,9 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const RealDecodeItem* real_
 // The caller checks the common failure counter before any gates use the window.
 // A rejected chunk does not load beyond its structural extent or publish its
 // own values. Other chunks may finish before the caller reports the failure.
-inline void decode_real_aos(const RealDecodeItem* items,unsigned count,unsigned* failures,hipStream_t stream) {
-  if (!count) return;
-  if (!items || !failures || count>UINT_MAX/kChunksPerBlock)
-    throw std::invalid_argument("Real codec needs device decode items and a failure counter");
+inline void decode_real_aos(const RealBatch& batch,unsigned count,unsigned* failures,hipStream_t stream) {
   hipLaunchKernelGGL(native_real_codec::decode_chunks,dim3(count*kChunksPerBlock),dim3(TPB),0,stream,
-                     items,failures);
+                     batch,failures);
   pinned::check(hipGetLastError());
 }
 

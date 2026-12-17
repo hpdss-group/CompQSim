@@ -200,15 +200,14 @@ struct EncodeWorkspace {
 
 struct Workspace {
   Workspace(std::size_t count,hipStream_t stream,bool dither_key_replay)
-      : queue(stream), reload(count), failures(1),
-        host_reload(count), encoder(count, dither_key_replay) {}
+      : queue(stream), failures(1), encoder(count, dither_key_replay) {}
 
   static std::uint64_t device_bytes(std::size_t count) {
-    return count*sizeof(Reload)+sizeof(unsigned) +
+    return sizeof(unsigned) +
         EncodeWorkspace::device_bytes(count);
   }
   static std::uint64_t host_bytes(std::size_t count) {
-    return count*sizeof(Reload)+EncodeWorkspace::host_bytes(count);
+    return EncodeWorkspace::host_bytes(count);
   }
 
   template<class T> void get(T* host,const T* device,std::size_t n) const {
@@ -217,9 +216,7 @@ struct Workspace {
   void wait() const { pinned::check(hipStreamSynchronize(queue)); }
 
   hipStream_t queue;
-  pinned::Device<Reload> reload;
   pinned::Device<unsigned> failures;
-  std::vector<Reload> host_reload;
   EncodeWorkspace encoder;
 };
 
@@ -310,29 +307,6 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks,
     out.stats.compress_ms = i ? 0. : duration;
   }
   return true;
-}
-
-void decode(Workspace& p, const NativeDecodeItem* items, unsigned count) {
-  const auto queue = p.queue;
-  auto* descriptors = p.host_reload.data();
-  for (unsigned i = 0; i < count; ++i) {
-    const auto& item = items[i];
-    if (!compression::is_real_projection_codec(item.meta->codec) || !item.output.aos)
-      throw std::invalid_argument("compqsim: invalid real-only reload batch");
-    if (item.meta->payload_len < wire::minimum_bytes)
-      throw std::invalid_argument("compqsim: truncated real-only reload packet");
-    descriptors[i] = {static_cast<const byte*>(item.device_payload), item.meta->payload_len,
-        float(std::get<compression::InterleavedParams>(item.meta->params).error_bound), item.output.aos};
-  }
-  pinned::check(hipMemcpyAsync(p.reload.data, descriptors, count * sizeof(Reload),
-                              hipMemcpyHostToDevice, queue));
-  pinned::check(hipMemsetAsync(p.failures.data, 0, sizeof(unsigned), queue));
-  real::decode_real_aos(p.reload.data,count,p.failures.data,queue);
-  unsigned failures = 0;
-  pinned::check(hipMemcpyAsync(&failures, p.failures.data,
-                              sizeof(unsigned), hipMemcpyDeviceToHost, queue));
-  pinned::check(hipStreamSynchronize(queue));
-  if (failures) throw std::runtime_error("compqsim: real-only packet failed normal reload");
 }
 
 }  // namespace real_codec

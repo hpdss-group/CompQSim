@@ -51,6 +51,9 @@ class NativeStructureCodec {
   bool finish_candidate(std::uint64_t quoted_bytes);
   const PlanarEncodeResult& at(std::size_t index) const;
   void decode(const NativeDecodeItem* items, std::size_t count);
+  // The caller owns the zeroed failure counter and consumes it before gates.
+  static void enqueue_real(const NativeDecodeItem* items, std::size_t count,
+                           unsigned* failures, hipStream_t queue);
   void configure_budget_route_stage(double energy,std::uint64_t amplitudes);
   void configure_budget_route_window(long double direction);
   void configure_real_residual(long double cap, long double credit);

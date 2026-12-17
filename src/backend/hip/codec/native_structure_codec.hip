@@ -34,7 +34,6 @@ using native_codec::detail::TPB;
 // the HipExecutionContext constructor, never by re-reading the environment.
 
 constexpr unsigned kIn = compression::real_wire::amplitudes;
-using Reload = real::RealDecodeItem;
 
 struct Moment { double q, mr, mi, e; };
 struct Initial { double n; Moment m; std::uint64_t active; unsigned imaginary_bits; };
@@ -237,11 +236,37 @@ const PlanarEncodeResult& NativeStructureCodec::at(std::size_t index) const {
   return impl_->results.at(index);
 }
 
+void NativeStructureCodec::enqueue_real(const NativeDecodeItem* items, std::size_t count,
+                                        unsigned* failures, hipStream_t queue) {
+  while (count) {
+    real::RealBatch batch{};
+    const unsigned n = std::min(count,native_codec::detail::batch_max_packets);
+    for (unsigned i=0; i<n; ++i) {
+      const auto& item = items[i];
+      if (!compression::is_real_projection_codec(item.meta->codec) || !item.output.aos)
+        throw std::invalid_argument("compqsim: invalid real-only reload batch");
+      if (item.meta->payload_len < compression::real_wire::minimum_bytes)
+        throw std::invalid_argument("compqsim: truncated real-only reload packet");
+      batch.items[i] = {static_cast<const byte*>(item.device_payload),item.meta->payload_len,
+          float(std::get<compression::InterleavedParams>(item.meta->params).error_bound),item.output.aos};
+    }
+    real::decode_real_aos(batch,n,failures,queue);
+    items += n;
+    count -= n;
+  }
+}
+
 void NativeStructureCodec::decode(const NativeDecodeItem* items,std::size_t count) {
   auto& p=*impl_;
   if (!count || count>p.count) throw std::invalid_argument("compqsim: invalid structure codec reload batch");
   if (compression::is_real_projection_codec(items[0].meta->codec)) {
-    real_codec::decode(p.real_workspace, items, unsigned(count));
+    auto& work = p.real_workspace;
+    unsigned failures = 0;
+    pinned::check(hipMemsetAsync(work.failures.data,0,sizeof(unsigned),work.queue));
+    enqueue_real(items,count,work.failures.data,work.queue);
+    work.get(&failures,work.failures.data,1);
+    work.wait();
+    if (failures) throw std::runtime_error("compqsim: real-only packet failed normal reload");
     return;
   }
   if (items[0].meta->codec == compression::kCodecTemplate) {

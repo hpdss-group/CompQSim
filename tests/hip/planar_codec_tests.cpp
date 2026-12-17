@@ -420,7 +420,11 @@ TEST_CASE("a full certificate preserves component masks across compacted dither 
   budget.affine_direction = .001L;
   budget.affine_slope = .002L;
   budget.stage_gain_cap = .001L;
-  REQUIRE(codec.prepare_budget_encode_batch(inputs, budget, nullptr, nullptr, stats.data()) == 47);
+  unsigned callbacks = 0;
+  const auto submitted = [](void* count) { ++*static_cast<unsigned*>(count); };
+  REQUIRE(codec.prepare_budget_encode_batch(inputs, budget, submitted, &callbacks, stats.data(),
+                                             /*stagger_workers=*/true) == 47);
+  CHECK(callbacks == 1);
   std::vector<backend::hip::PlanarEncodeResult> packets;
   for (unsigned i = 0; i < inputs.size(); ++i) {
     packets.push_back(codec.encode_prepared(i));

@@ -178,7 +178,7 @@
   std::size_t prepare_budget_batch(const std::vector<ConstComplexView>& inputs,
                                    const PlanarWindowBudget& budget,
                                    void (*after_submit)(void*), void* user,
-                                   const NativeInputStats* screened) {
+                                   const NativeInputStats* screened, bool stagger_workers) {
     if (inputs.empty()) return 0;
     if (multichunk) return prepare_multichunk_batch(inputs, budget, after_submit, user);
     if (current_prepared || next_prepared != prepared_count)
@@ -225,7 +225,7 @@
     const auto attempt = [&](float half) -> bool {
       last_half=half;
       planes = prepare_batch_impl(inputs, half, early_submit, submit_user,
-                                  known, screened);
+                                  known, screened, stagger_workers);
       const bool valid = certify_budget_window();
       if (!valid) {
         next_prepared = prepared_count;

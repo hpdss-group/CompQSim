@@ -312,7 +312,8 @@
   std::size_t prepare_batch_impl(const std::vector<ConstComplexView>& inputs, double bound,
                                  void (*after_submit)(void*), void* user,
                                  const Reduction* density_scans,
-                                 const NativeInputStats* screened = nullptr) {
+                                 const NativeInputStats* screened = nullptr,
+                                 bool stagger_workers = false) {
     const auto width = batch_width ? batch_width : PlanarCodec::kScanBatchBlocks;
     if (current_prepared || next_prepared != prepared_count || inputs.size() > width)
       throw std::logic_error("compqsim: invalid native encode window");
@@ -386,6 +387,11 @@
                                             : native_codec::BatchQuality{};
       slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, nullptr,
                                      preview_geometry, support[worker], quality);
+      // Worker 0 already captured the producer fence. Worker 1 can wait for
+      // its new record instead, without holding up the host callback below.
+      if (stagger_workers && worker == 0 && batch_slots[1]->count)
+        checked(hipEventRecord(encode_ready.event, slot->worker.handle),
+                "stagger wide batch encoders");
     }
     double encode_ms = std::max(0.0, elapsed_ms(started) - scan_ms);
     if (streams && after_submit) after_submit(user);

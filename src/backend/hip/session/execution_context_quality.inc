@@ -116,6 +116,7 @@
   }
 
   void begin_compression_stage(const CompressionStageConfig& stage) override {
+    pace_encode_ = false;
     const auto exact = stage.exact;
     if (narrow_begin_ && stage.stage == narrow_begin_ && banks_->second_available() &&
         ws_valid_amplitudes_ <= ws_amplitudes_ / 2) {

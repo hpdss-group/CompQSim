@@ -128,6 +128,10 @@
   void prefetch_screen() override {
     if (!batch_width_ || !structure_codec_ || !quality_state_.collecting() || quality_state_.exact())
       return;
+    // If gates outlasted the previous encode, leave room for the next
+    // reload/gate stream during the handoff. Always keep the producer fence.
+    pace_encode_ = batch_width_ > backend::hip::PlanarCodec::kBaseBatchBlocks &&
+                   banks_->gates_in_flight();
     wait_overlap_gates();
     structure_codec_->prefetch_screen(workspace_view().aos, quality_state_.blocks_per_group());
   }

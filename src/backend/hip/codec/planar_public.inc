@@ -41,9 +41,10 @@ std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->tota
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
 std::size_t PlanarCodec::prepare_budget_encode_batch(
     const std::vector<ConstComplexView>& inputs, const PlanarWindowBudget& budget,
-    void (*after_submit)(void*), void* user, const NativeInputStats* screened) {
+    void (*after_submit)(void*), void* user, const NativeInputStats* screened,
+    bool stagger_workers) {
   impl_->require_device();
-  return impl_->prepare_budget_batch(inputs, budget, after_submit, user, screened);
+  return impl_->prepare_budget_batch(inputs, budget, after_submit, user, screened, stagger_workers);
 }
 
 std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComplexView>& inputs,

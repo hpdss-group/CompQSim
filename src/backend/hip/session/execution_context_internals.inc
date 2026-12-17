@@ -329,6 +329,7 @@
   std::unordered_map<BlockId, std::size_t> remote_alias_owner_index_;
   std::size_t structure_capacity_ = 0;
   std::size_t batch_width_ = 0;
+  bool pace_encode_ = false;
   std::vector<backend::hip::NativeDecodeItem> native_reload_items_;
   const void* planar_source_ = nullptr;
   std::vector<int> resident_status_;

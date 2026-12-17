@@ -70,6 +70,14 @@ class WorkspaceBanks {
     submission_active_ = false;
   }
 
+  bool gates_in_flight() const {
+    if (!gate_stream_ || !pending_[bank_]) return false;
+    const auto state = hipEventQuery(done_[bank_]);
+    if (state == hipErrorNotReady) return true;
+    hip_check(state, "query overlapped group gates");
+    return false;
+  }
+
   void wait_gates(unsigned bank, hipStream_t consumer) {
     if (!gate_stream_ || !pending_[bank]) return;
     hip_check(hipStreamWaitEvent(consumer, done_[bank], 0), "wait for group gates");

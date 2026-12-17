@@ -185,7 +185,8 @@
       if (after_submit) after_submit(user);
       return window.inputs.size();
     }
-    return codecs_.codec()->prepare_budget_encode_batch(window.inputs,window.budget,after_submit,user,screened);
+    return codecs_.codec()->prepare_budget_encode_batch(
+        window.inputs, window.budget, after_submit, user, screened, after_submit && pace_encode_);
   }
 
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,

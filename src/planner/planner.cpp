@@ -15,15 +15,20 @@
 namespace compqsim {
 namespace {
 
-std::vector<std::uint32_t> high_bits(const std::vector<std::uint32_t>& touched,
-                                     std::uint32_t block_qubits) {
-  std::vector<std::uint32_t> out;
-  for (const std::uint32_t q : touched) {
-    if (q >= block_qubits) {
-      out.push_back(q);
-    }
-  }
-  return out;  // touched 已升序,high 子序列保持升序
+std::uint64_t bit_mask(const std::vector<std::uint32_t>& bits) {
+  std::uint64_t mask = 0;
+  for (auto q : bits) mask |= std::uint64_t{1} << q;
+  return mask;
+}
+
+// Diagonal controls can stay outside the working set. All cut strategies
+// use the same mask, and only materialized stages need sorted bit indices.
+std::uint64_t inner_mask(const GateOp& op, unsigned b) {
+  return bit_mask(mixing_qubits(op)) & (~std::uint64_t{0} << b);
+}
+
+unsigned bit_count(std::uint64_t bits) {
+  return static_cast<unsigned>(std::bitset<64>(bits).count());
 }
 
 GateOp localize_gate(const GateOp& op, const std::vector<std::uint32_t>& inner,
@@ -160,50 +165,24 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits) {
 
 namespace {
 
-// Highest working-set width any single gate needs, and the effective default
-// group width for this rank count.
-PlanConfig resolve_plan_for_ranks(const Circuit& circuit, const Options& options,
-                                  int ranks, unsigned automatic_cap) {
-  PlanConfig cfg = resolve_plan_config(options, circuit.num_qubits);
-  if (options.group_qubits != 0) return cfg;
-  if (automatic_cap)
-    cfg.group_qubits = std::max(cfg.block_qubits, std::min<unsigned>(automatic_cap, circuit.num_qubits));
-  if (ranks <= 1) return cfg;
-  const std::uint32_t b = cfg.block_qubits;
-  std::size_t gate_high = 0;
-  for (const GateOp& op : circuit.ops) {
-    if (op.type == GateType::I) continue;
-    gate_high = std::max(gate_high, high_bits(mixing_qubits(op), b).size());
-  }
-  const std::size_t gate_width = static_cast<std::size_t>(b) + gate_high;
-  std::size_t ceillog = 0;
-  while ((std::size_t{1} << ceillog) < static_cast<std::size_t>(ranks)) ++ceillog;
-  const std::size_t base = cfg.group_qubits;
-  const std::size_t parallel =
-      circuit.num_qubits >= ceillog ? circuit.num_qubits - ceillog : 0;
-  const std::size_t chosen = std::min(base, std::max(parallel, gate_width));
-  cfg.group_qubits = static_cast<std::uint32_t>(chosen);
-  return cfg;
-}
-
 struct StageSpan {
   std::size_t first_op;
   std::size_t last_op;
-  std::vector<std::uint32_t> inner;
+  std::uint64_t inner;
 };
 
 Stage materialize(const Circuit& circuit, unsigned b, const StageSpan& span) {
   Stage st;
   st.first_op = span.first_op;
   st.last_op = span.last_op;
-  st.inner = span.inner;
+  for (unsigned q = b; q < circuit.num_qubits; ++q)
+    if ((span.inner >> q) & 1u) st.inner.push_back(q);
   st.ops.reserve(st.last_op - st.first_op);
   for (auto i = st.first_op; i < st.last_op; ++i)
     if (circuit.ops[i].type != GateType::I)
       st.ops.push_back(make_template(circuit.ops[i], i, st.inner, b));
   return st;
 }
-
 
 // One planning pass can quote several alternative cuts. Only the two
 // changing stages need fresh local gate templates. Preserve the terminal
@@ -212,28 +191,12 @@ void refine_cuts(const Circuit& circuit, ExecutionPlan& plan, const PlanCost& ob
                  double current) {
   const auto b = plan.layout.block_qubits;
   auto& stages = plan.stages;
-  const auto mask = [](const auto& bits) {
-    std::uint64_t m = 0;
-    for (auto q : bits) m |= std::uint64_t{1} << q;
-    return m;
-  };
-  const auto writes = [&](std::size_t i) {
-    const auto& op = circuit.ops[i];
-    return op.type == GateType::I ? std::uint64_t{0} :
-        mask(mixing_qubits(op)) & (~std::uint64_t{0} << b);
-  };
-  const auto count = [](std::uint64_t bits) { return std::bitset<64>(bits).count(); };
-  const auto span = [](std::size_t begin, std::size_t end, std::uint64_t bits) {
-    StageSpan s{begin, end, {}};
-    for (unsigned q = 0; bits; ++q, bits >>= 1)
-      if (bits & 1) s.inner.push_back(q);
-    return s;
-  };
+  const auto writes = [&](std::size_t i) { return inner_mask(circuit.ops[i], b); };
   std::vector<std::uint64_t> suffix;
   for (std::size_t j = 1; j < stages.size(); ++j) {
     auto& left = stages[j - 1];
     auto& right = stages[j];
-    const auto l = mask(left.inner), r = mask(right.inner);
+    const auto l = bit_mask(left.inner), r = bit_mask(right.inner);
     const auto peak = std::max(left.inner.size(), right.inner.size());
     const auto begin = left.first_op, cut = right.first_op, end = right.last_op;
     suffix.resize(end - begin + 1);
@@ -249,14 +212,14 @@ void refine_cuts(const Circuit& circuit, ExecutionPlan& plan, const PlanCost& ob
       const auto rm = suffix[i - begin];
       // Probe short shifts and ends of constant-mask runs, including long
       // diagonal runs. Bound mask changes and preserve the final layout.
-      if (i == cut || (!lm || !rm) || count(lm) > peak || count(rm) > peak ||
-          count(lm ^ l) > 2 || count(rm ^ r) > 2 ||
+      if (i == cut || (!lm || !rm) || bit_count(lm) > peak || bit_count(rm) > peak ||
+          bit_count(lm ^ l) > 2 || bit_count(rm ^ r) > 2 ||
           (j + 1 == stages.size() && rm != r)) continue;
       if (i + 4 < cut || i > cut + 4) {
         if (lm == prev && rm == suffix[i - begin + 1]) continue;
       }
-      left = materialize(circuit, b, span(begin, i, lm));
-      right = materialize(circuit, b, span(i, end, rm));
+      left = materialize(circuit, b, {begin, i, lm});
+      right = materialize(circuit, b, {i, end, rm});
       const auto score = objective(plan);
       if (score < current) {
         current = score;
@@ -271,23 +234,22 @@ void refine_cuts(const Circuit& circuit, ExecutionPlan& plan, const PlanCost& ob
 
 std::vector<StageSpan> greedy_spans(const Circuit& circuit, unsigned b, unsigned g) {
   std::vector<StageSpan> spans;
-  std::vector<std::uint32_t> cur_inner;
+  std::uint64_t cur_inner = 0;
   std::size_t span_begin = 0;
   bool span_open = false;
   for (std::size_t i = 0; i < circuit.ops.size(); ++i) {
     const GateOp& op = circuit.ops[i];
     if (op.type == GateType::I) continue;
-    auto high = high_bits(mixing_qubits(op), b);
-    auto merged = union_sorted(cur_inner, high);
-    if (b + merged.size() > g) {
-      spans.push_back({span_begin, i, std::move(cur_inner)});
+    const auto high = inner_mask(op, b);
+    if (b + bit_count(cur_inner | high) > g) {
+      spans.push_back({span_begin, i, cur_inner});
       span_begin = i;
-      merged = std::move(high);  // 单门预检已保证可容纳
+      cur_inner = 0;  // 单门预检已保证可容纳
     }
-    cur_inner = std::move(merged);
+    cur_inner |= high;
     span_open = true;
   }
-  if (span_open) spans.push_back({span_begin, circuit.ops.size(), std::move(cur_inner)});
+  if (span_open) spans.push_back({span_begin, circuit.ops.size(), cur_inner});
   return spans;
 }
 
@@ -314,9 +276,7 @@ std::vector<StageSpan> balanced_spans(const Circuit& circuit, unsigned b, unsign
     const auto& op = circuit.ops[i];
     if (op.type == GateType::I) continue;
     has_gate = true;
-    std::uint64_t hit = 0;
-    for (auto q : mixing_qubits(op))
-      if (q >= b) hit |= std::uint64_t{1} << q;
+    const auto hit = inner_mask(op, b);
     if (!hit) continue;
     paths.back().cut = i;
     next.clear();
@@ -333,7 +293,7 @@ std::vector<StageSpan> balanced_spans(const Circuit& circuit, unsigned b, unsign
     active.clear();
     Prefix best;
     for (const auto& part : next) {
-      const auto width = b + static_cast<unsigned>(std::bitset<64>(part.mask).count());
+      const auto width = b + bit_count(part.mask);
       if (width > g) break;
       auto cost = paths[part.begin].cost;
       ++cost[0];
@@ -347,16 +307,13 @@ std::vector<StageSpan> balanced_spans(const Circuit& circuit, unsigned b, unsign
     paths.push_back(best);
   }
   if (!has_gate) return {};
-  if (paths.size() == 1) return {{0, circuit.ops.size(), {}}};
+  if (paths.size() == 1) return {{0, circuit.ops.size(), 0}};
   paths.front().cut = 0;
   paths.back().cut = circuit.ops.size();
   std::vector<StageSpan> stages;
   for (auto i = paths.size() - 1; i; i = paths[i].parent) {
     const auto& path = paths[i];
-    StageSpan span{paths[path.parent].cut, path.cut, {}};
-    for (unsigned q = b; q < circuit.num_qubits; ++q)
-      if ((path.inner >> q) & 1u) span.inner.push_back(q);
-    stages.push_back(std::move(span));
+    stages.push_back({paths[path.parent].cut, path.cut, path.inner});
   }
   std::reverse(stages.begin(), stages.end());
   return stages;
@@ -367,9 +324,10 @@ std::vector<StageSpan> balanced_spans(const Circuit& circuit, unsigned b, unsign
 ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
                    const PlanCost& objective, unsigned automatic_cap) {
   if (ranks < 1) throw_invalid("plan ranks must be >= 1, got " + std::to_string(ranks));
-  const PlanConfig cfg = resolve_plan_for_ranks(circuit, options, ranks, automatic_cap);
-  const std::uint32_t b = cfg.block_qubits;
-  const std::uint32_t g = cfg.group_qubits;
+  auto cfg = resolve_plan_config(options, circuit.num_qubits);
+  const auto b = cfg.block_qubits;
+  if (!options.group_qubits && automatic_cap)
+    cfg.group_qubits = std::max(b, std::min<unsigned>(automatic_cap, circuit.num_qubits));
 
   // 全部触位先过唯一规则来源(位号 vs 电路位数在此检查)。
   for (const GateOp& op : circuit.ops) {
@@ -377,23 +335,31 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
   }
 
   // 单门容量预检(mixing 位驱动;对角门的 condition 位可留 Outer)。
-  std::size_t minimum = b;
+  unsigned minimum = b;
   for (std::size_t i = 0; i < circuit.ops.size(); ++i) {
     const GateOp& op = circuit.ops[i];
     if (op.type == GateType::I) {
       continue;
     }
-    const std::size_t high = high_bits(mixing_qubits(op), b).size();
+    const auto high = bit_count(inner_mask(op, b));
     minimum = std::max(minimum, b + high);
-    if (b + high > g) {
+    if (b + high > cfg.group_qubits) {
       const frontend::GateSpec& spec = frontend::gate_spec(op.type);
       throw_invalid("gate " + std::string(spec.name) + " at op " + std::to_string(i) +
                     " needs working set width " + std::to_string(b + high) +
-                    " > group_qubits=" + std::to_string(g) +
+                    " > group_qubits=" + std::to_string(cfg.group_qubits) +
                     "; increase Options::group_qubits or Options::block_qubits");
     }
   }
 
+  // Leave groups for the other ranks without cutting below a single gate.
+  if (!options.group_qubits && ranks > 1) {
+    unsigned rank_bits = 0;
+    for (auto n = ranks - 1; n; n >>= 1) ++rank_bits;
+    const unsigned parallel = circuit.num_qubits > rank_bits ? circuit.num_qubits - rank_bits : 0;
+    cfg.group_qubits = std::min(cfg.group_qubits, std::max(parallel, minimum));
+  }
+  const auto g = cfg.group_qubits;
   ExecutionPlan out;
   out.config = cfg;
   out.layout = StateLayout(circuit.num_qubits, b);
@@ -418,7 +384,7 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
       unsigned peak = b;
       for (const auto& span : spans) {
         probe.stages.push_back(materialize(circuit, b, span));
-        peak = std::max(peak, b + static_cast<unsigned>(span.inner.size()));
+        peak = std::max(peak, b + bit_count(span.inner));
       }
       const double score = objective(probe);
       // An infeasible cut must not set the pruning bound for narrower plans.

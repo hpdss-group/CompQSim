@@ -179,11 +179,15 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
         : pauli_orbit::StageAliasSchedule{};
     const bool paired = schedule.local_pairs() || schedule.cross_card;
     const auto flip = schedule.group_xor ? masks[i].flip & outer : 0;
-    const double live = std::ldexp(1., support.projected_bits(inner | ((std::uint64_t{1} << b) - 1)));
-    const double active = raw ? groups : std::ceil(live * share);
+    double active = groups;
+    if (!raw) {
+      const auto hidden = inner | ((std::uint64_t{1} << b) - 1);
+      active = std::ceil(std::ldexp(1., support.projected_bits(hidden)) * share);
+      for (auto j = s.first_op; j < s.last_op; ++j) support.apply(circuit.ops[j]);
+    }
     // Cross-rank consumers may require a published owner at window
     // entry. Do not count this overlap without proof of independence.
-    const double consecutive = schedule.cross_card ? 1. :
+    const double consecutive = count == 1 || schedule.cross_card ? 1. :
         std::min(active, active_run(outer, prior, schedule.group_order ? flip : 0));
     const double moved = i ? moved_fraction(previous_outer, outer, ranks) : 0.;
     previous_outer = outer;
@@ -194,7 +198,6 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const double passes = quote.first->second;
     prior |= inner;
 
-    for (auto j = s.first_op; j < s.last_op; ++j) support.apply(circuit.ops[j]);
     // Exact persistence visits every block, including zeros.
     const auto shape = raw ? Shape{static_cast<unsigned>(p.layout.num_qubits - b), b, false}
                            : support.shape(b);
@@ -239,7 +242,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
         const double spill = path.pool[k].advance(share * packet.resident, packet.group, room,
                                                   packet.temporary);
         path.cost.movement[k] += (spill + exchange) / batch;
-        if (!k) path.direct = contiguous && path.pool[k].on_host == 0.;
+        if (m && !k) path.direct = contiguous && path.pool[k].on_host == 0.;
       }
       previous_payload[k] = packet.payload;
     }

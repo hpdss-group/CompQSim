@@ -69,12 +69,10 @@ inline ContextGeometry context_geometry(const ExecutionPlan& plan) {
 }
 
 inline ContextMemoryProfile estimate_context_profile(
-    const Options& options, const ExecutionPlan& plan, std::size_t batch_width,
-    bool norm_audit, std::size_t rank_count = 1,
-    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr) {
+    const Options& options, const ContextGeometry& geometry, std::size_t batch_width,
+    bool norm_audit, const pauli_orbit::AliasWorkspaceRequirement& alias) {
   ContextMemoryProfile profile;
   const auto workspace_layout = workspace_layout_for_options(options);
-  const auto geometry = context_geometry(plan);
   const std::uint32_t layout_b = geometry.block_qubits;
   const std::uint64_t block_amplitudes = geometry.block_amplitudes;
   const std::uint64_t raw_block_bytes = block_amplitudes * sizeof(float2);
@@ -89,9 +87,10 @@ inline ContextMemoryProfile estimate_context_profile(
   }
   if (lossy && options.fidelity_error_budget > 0.0 &&
       workspace_layout == WorkspaceLayout::kAoS && layout_b <= 16) {
-    const auto alias = pauli_orbit::alias_workspace_requirement(
-        plan, geometry.workspace, rank_count, orbit_masks);
     if (layout_b == 16) {
+      profile.structure_capacity = batch_width;
+      profile.structure_device_bytes = backend::hip::NativeStructureCodec::device_bytes(batch_width);
+      profile.structure_host_bytes = backend::hip::NativeStructureCodec::host_bytes(batch_width);
       profile.alias_blocks = alias.blocks;
       profile.alias_owner_blocks = alias.owner_blocks;
       profile.alias_device_bytes = backend::hip::orbit_alias::Trial::estimate_device_bytes(
@@ -102,15 +101,6 @@ inline ContextMemoryProfile estimate_context_profile(
       profile.alias_reload_bytes =
           reload_blocks * sizeof(backend::hip::orbit_reload::BatchItem);
     }
-  }
-  if (lossy && options.fidelity_error_budget > 0.0 &&
-      workspace_layout == WorkspaceLayout::kAoS && layout_b == 16) {
-    profile.structure_capacity =
-        std::max<std::size_t>(1, batch_width);
-    profile.structure_device_bytes =
-        backend::hip::NativeStructureCodec::device_bytes(profile.structure_capacity);
-    profile.structure_host_bytes =
-        backend::hip::NativeStructureCodec::host_bytes(profile.structure_capacity);
   }
   profile.pinned_host_bytes = raw_block_bytes * 4;
   if (norm_audit) profile.diagnostic_device_bytes = sizeof(double);
@@ -138,13 +128,16 @@ ContextAllocation select_context_allocation(
                        mode != WorkspaceMode::kSingle;
   if (mode == WorkspaceMode::kPipeline && !overlap)
     throw std::invalid_argument("compqsim: pipeline requires consecutive groups per rank");
+  pauli_orbit::AliasWorkspaceRequirement alias;
   std::size_t width = 0;
   if (controlled && geometry.block_qubits <= 16) {
+    if (workspace_layout_for_options(options) == WorkspaceLayout::kAoS)
+      alias = pauli_orbit::alias_workspace_requirement(plan, geometry.workspace, ranks, orbit_masks);
     const auto slots = geometry.ws_amplitudes / geometry.block_amplitudes;
     width = std::clamp<std::uint64_t>(slots, 2, PlanarCodec::kNativeBatchBlocks);
   }
   for (;;) {
-    const auto profile = estimate_context_profile(options, plan, width, norm_audit, ranks, orbit_masks);
+    const auto profile = estimate_context_profile(options, geometry, width, norm_audit, alias);
     const auto base = profile.device_bytes(false);
     const bool second = overlap &&
         profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&

@@ -157,9 +157,9 @@ NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
   const auto room = device_admission(options).room;
   ExecutionPlan block;
   block.layout = StateLayout(16, 16);
-  const std::vector<pauli_orbit::Mask> no_aliases;
   const auto profile = context_planning::estimate_context_profile(
-      options, block, backend::hip::PlanarCodec::kBaseBatchBlocks, norm_audit, 1, &no_aliases);
+      options, context_planning::context_geometry(block),
+      backend::hip::PlanarCodec::kBaseBatchBlocks, norm_audit, {});
   const auto fixed = profile.device_bytes(false) - profile.workspace_bytes;
   return {room > fixed ? room - fixed : 0,
           backend::hip::orbit_alias::Trial::estimate_device_bytes(1, 0),

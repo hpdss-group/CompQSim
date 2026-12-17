@@ -175,7 +175,7 @@ __global__ void certify_worker(const Reduction* partial, unsigned parts, Checked
 struct PreparedBlock {
   ConstComplexView input{};
   Reduction scan{};
-  QualityReduction quality{};
+  BlockQuality quality{};
   int packet_index = -1;
   bool invalid_header = false;
   bool has_scan = false;

@@ -247,11 +247,14 @@
         block.invalid_header = true;
         continue;
       }
-      auto& q = block.quality;
+      QualityReduction q{};
       q.sums = report.sums;
       block.quality_ready = true;
       const auto* m = q.sums.value;
-      if (q.sums.flags[0] || !(m[0] > 0.)) continue;
+      if (q.sums.flags[0] || !(m[0] > 0.)) {
+        block.quality = unpack_quality(q);
+        continue;
+      }
       q.projection[0] = m[2] / m[0];
       q.projection[1] = m[3] / m[0];
       // With d=y-x and a=projection-1, reuse <x,d> to form ||d-a*x||².
@@ -278,6 +281,7 @@
                              0, stream, block.input, decoded, n, q, partial());
         q.tail = finish_reduction();
       }
+      block.quality = unpack_quality(q);
     }
     if (submitted != streams)
       throw std::logic_error("compqsim: prepared validation stream count changed");

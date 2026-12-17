@@ -129,12 +129,12 @@
       qr.tail.value[0] = residual_sum;
       qr.tail.value[1] = overlap_re;
       qr.tail.value[2] = overlap_im;
-      prepared[0].quality = qr;
+      prepared[0].quality = unpack_quality(qr);
       prepared[0].quality_ready = true;
       prepared[0].multichunk_native = true;
       prepared[0].multichunk_length = static_cast<std::uint32_t>(offset);
       prepared[0].multichunk_bound = eb;
-      const auto measured = unpack_quality(qr).moments;
+      const auto& measured = prepared[0].quality.moments;
       if (measured.nonfinite || !(measured.n > 0. && measured.o > 0.) ||
           !(measured.e >= 0.))
         return false;
@@ -286,9 +286,12 @@
       throw std::invalid_argument("compqsim: invalid prepared codec input");
 
     PlanarEncodeStats stats;
-    auto started = Clock::now();
-    const auto scan = block.has_scan ? block.scan : scan_exact_input(input);
-    stats.validation_ms += elapsed_ms(started);
+    if (!block.has_scan) {
+      const auto started = Clock::now();
+      block.scan = scan_exact_input(input);
+      stats.validation_ms += elapsed_ms(started);
+    }
+    const auto& scan = block.scan;
     if (scan.flags[2] == 0 && scan.flags[3] == 0) {
       // The scan has checked that every input component is bitwise +0.
       PlanarEncodeResult result;
@@ -306,7 +309,7 @@
       result.meta.payload_len = block.multichunk_length;
       result.meta.params = compression::InterleavedParams{double(block.multichunk_bound)};
       result.device_payload = generic_payload.data;
-      result.quality = unpack_quality(block.quality);
+      result.quality = block.quality;
       stats.native_compress_calls = 1;
       stats.native_streams = chunk_count;
       stats.prepared_quality = true;
@@ -334,10 +337,8 @@
         throw std::logic_error("compqsim: prepared native packet is missing its certified preview");
       return raw(input, stats);
     }
-    started = Clock::now();
     stats.prepared_quality = true;
-    const auto measured = unpack_quality(block.quality);
-    stats.validation_ms += elapsed_ms(started);
+    const auto& measured = block.quality;
     if (measured.moments.nonfinite) {
       stats.abs_rejected = true;
       return raw(input, stats);

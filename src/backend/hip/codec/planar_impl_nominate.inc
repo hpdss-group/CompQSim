@@ -133,7 +133,7 @@
             std::uint64_t(block.multichunk_length) + compression::kInterleavedParamsBytes >=
                 std::uint64_t(n) * 8)
           return false;
-        const auto measured = unpack_quality(block.quality).moments;
+        const auto& measured = block.quality.moments;
         if (measured.nonfinite || !(measured.e >= 0. && measured.o >= 0.)) return false;
         coded = true;
         q_total += measured.o;
@@ -147,7 +147,7 @@
         continue;
       }
       if (!block.quality_ready || block.invalid_header) return false;
-      const auto measured = unpack_quality(block.quality).moments;
+      const auto& measured = block.quality.moments;
       if (measured.nonfinite || !(measured.e >= 0. && measured.o >= 0.)) return false;
       coded = true;
       q_total += measured.o;

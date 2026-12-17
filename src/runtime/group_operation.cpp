@@ -107,6 +107,7 @@ bool GroupOperation::advance(GroupOperation* successor,
         before_output = {};
       }
     };
+    outputs_.reserve(ids_.size());
     std::uint64_t cursor = 0;
     while (cursor < ids_.size()) {
       const auto remaining = ids_.size() - cursor;
@@ -145,7 +146,7 @@ bool GroupOperation::advance(GroupOperation* successor,
         case PayloadBoundViolation::kNone:
           break;
       }
-      compression::CompressedBlock block;
+      auto& block = outputs_.emplace_back();
       block.id = ids_[static_cast<std::size_t>(cursor)];
       block.meta = encoded.meta;
       if (encoded.meta.payload_len == 0) {
@@ -166,7 +167,6 @@ bool GroupOperation::advance(GroupOperation* successor,
               encoded, manager.device_write(block.payload, encoded.meta.payload_len), encoded.meta.payload_len);
         }
       }
-      outputs_.push_back(std::move(block));
       ++cursor;
     }
     phase_ = Phase::kPersisting;

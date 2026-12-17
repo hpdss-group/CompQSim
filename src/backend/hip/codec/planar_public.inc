@@ -79,7 +79,7 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
         if (length<raw) {
           if (!block.quality_ready)
             throw std::logic_error("compqsim: native byte quote requires certified preview");
-          if (!p.unpack_quality(block.quality).moments.nonfinite) payload=length;
+          if (!block.quality.moments.nonfinite) payload=length;
         }
       }
     }

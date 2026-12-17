@@ -349,6 +349,7 @@
   } refill_;
   std::vector<int> resident_status_;
   std::size_t resident_pending_ = 0;
+  bool resident_refilled_ = false;
   unsigned resident_bank_ = 0;
   std::uint64_t result_token_ = 0;
   bool result_consumed_ = false;

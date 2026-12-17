@@ -54,6 +54,21 @@ class WorkspaceBanks {
     hip_check(hipStreamWaitEvent(gate_stream_, inputs_ready_[bank_], 0), "acquire scratch");
   }
 
+  // A retired bank has no gate work left. Its gate fence can mark the
+  // last refill on the same stream until the next gate submission.
+  void mark_refill() {
+    if (!gate_stream_ || pending_[bank_] || submission_active_)
+      throw std::logic_error("compqsim: refill overlaps live gates");
+    hip_check(hipEventRecord(done_[bank_], gate_stream_), "record resident refill");
+  }
+
+  bool refill_ready(unsigned bank) const {
+    const auto status = hipEventQuery(done_[bank]);
+    if (status == hipErrorNotReady) return false;
+    hip_check(status, "query resident refill");
+    return true;
+  }
+
   void begin_gates(unsigned bank, bool inputs_checked) {
     if (!gate_stream_) return;
     if (submission_active_ || pending_[bank])

@@ -528,6 +528,13 @@ TEST_CASE("Resident reload validates complete groups and restores interleaved ra
     CHECK_THROWS_AS(wide->reload_group_native_bucketed(0, incoming.data(), count), std::logic_error);
     std::swap(incoming[64], incoming[65]);
     REQUIRE(wide->reload_group_native_bucketed(0, incoming.data(), count) == count);
+    // The producer polls the retired bank while it still owns the other
+    // workspace. Multiple queries must not consume the validation result.
+    wide->select_group_workspace(1);
+    REQUIRE(hipDeviceSynchronize() == hipSuccess);
+    REQUIRE(wide->successor_ready());
+    REQUIRE(wide->successor_ready());
+    wide->select_group_workspace(0);
     wide->begin_overlap_gates();
     wide->end_overlap_gates();
     wide->wait_overlap_gates();

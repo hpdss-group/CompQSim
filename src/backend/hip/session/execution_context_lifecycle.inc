@@ -111,6 +111,7 @@
 
   bool successor_ready() const override {
     if (!resident_pending_) return true;
+    if (resident_refilled_) return banks_->refill_ready(resident_bank_);
     const auto status = hipStreamQuery(banks_->reload_stream());
     if (status == hipErrorNotReady) return false;
     hip_check(status, "query resident input completion");

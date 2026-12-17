@@ -290,7 +290,11 @@
     stats_.native_batched_reload_streams += end - begin;
     if (complete) {
       if (released) refill_.issued = end;
-      if (end == count) resident_pending_ = count;
+      if (end == count) {
+        resident_refilled_ = released != 0;
+        if (resident_refilled_) banks_->mark_refill();
+        resident_pending_ = count;
+      }
       resident_bank_ = banks_->current_bank();
     } else {
       consume_resident(count, queue);

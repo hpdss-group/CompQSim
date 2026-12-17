@@ -39,19 +39,18 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
   if (!(input_reconstruction_gain_ > 0.0f) || !std::isfinite(input_reconstruction_gain_)) {
     throw_invalid("GroupOperation: input reconstruction gain must be finite and positive");
   }
-  // Price only this rank's share, rounded up to a whole group. Real
-  // admission still checks each allocation against the local live budget.
+  // Price this rank's share, rounding up to a whole group. The existing
+  // reusable pool is part of its packet budget, not external scratch.
   auto& pool = memory::MemoryManager::instance();
   constexpr unsigned b = compression::template_wire::kFactorCount;
   if (prefer_device_output && blocks_per_group > 1 && it.layout().block_qubits == b &&
       options.codec == compression::kCodecNative && pool.device_allocator(options.device_id)) {
     const auto ranks = source ? source->shard_size() : 1;
     const auto groups = 1 + (it.group_count() - 1) / ranks;
-    const auto n = static_cast<unsigned>(it.layout().num_qubits);
     const schedule_cost::PacketModel model{options.fidelity_error_budget};
-    const auto bytes = model.estimate({n - b, b, false}, b, false, false, true).group;
-    batch_allocations_ = pool.device_usage(options.device_id, options.device_memory_budget_mb)
-                             .room_bytes() >= bytes * blocks_per_group * groups;
+    const auto usage = pool.device_usage(options.device_id, options.device_memory_budget_mb);
+    const auto held = pool.device_meters(options.device_id).device_retained_now_bytes;
+    batch_allocations_ = model.allow_pages(usage, held, groups * blocks_per_group);
   }
   context_->select_group_workspace(workspace_bank_);
   ids_ = submit_group_reload(context, inputs, source);

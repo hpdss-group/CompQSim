@@ -167,6 +167,18 @@ struct Footprint {
 struct PacketModel {
   double direction;
 
+  // Fragmentation can pin most of a page until its last packet is gone.
+  // Prefer individual slots if the per-rank pool cannot even accommodate
+  // one dense component per block. Actual page admission stays local.
+  bool allow_pages(memory::DeviceUsage usage, std::uint64_t held, std::uint64_t rank_blocks) const {
+    if (!rank_blocks || held > usage.occupied_bytes) return false;
+    const auto external = usage.occupied_bytes - held;
+    if (external >= usage.budget_bytes) return false;
+    constexpr unsigned b = compression::template_wire::kFactorCount;
+    const auto component = estimate({0, b, true}, b, false, false, true).group;
+    return (usage.budget_bytes - external) / rank_blocks >= component;
+  }
+
   Footprint estimate(const Shape& shape, unsigned width, bool alias, bool mate,
                      bool stress) const {
     namespace wire = compression::template_wire;

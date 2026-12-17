@@ -837,6 +837,17 @@ TEST_CASE("First-run support projects affine constraints onto storage blocks") {
   CHECK_FALSE(broadcast.shape(3).constant);
 }
 
+TEST_CASE("Packet pages account for rank ownership, workspace and pool reuse", "[planner]") {
+  const compqsim::schedule_cost::PacketModel model{.001};
+  const auto slot = static_cast<std::uint64_t>(model.estimate({0, 16, true}, 16, false, false, true).group);
+  const auto room = 8 * slot;
+  CHECK(model.allow_pages({0, room}, 0, 8));
+  CHECK(model.allow_pages({room, room}, room, 8));
+  CHECK_FALSE(model.allow_pages({room, room}, room - 1, 8));
+  CHECK_FALSE(model.allow_pages({0, room}, 0, 16));
+  CHECK_FALSE(model.allow_pages({room, room - 1}, 0, 1));
+}
+
 TEST_CASE("First-run footprint separates slots and replaceable packets") {
   using namespace compqsim::schedule_cost;
   const PacketModel model{1e-4};

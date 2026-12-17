@@ -1161,14 +1161,12 @@ TEST_CASE("golden packet capture per stage (env-gated)", "[dist][golden]") {
     o.group_qubits = 17;
     scenarios.push_back({"alias", compqsim::load_qasm2(dir + "h.qasm"), o, "alias"});
   }
-  {
-    Options o;
-    o.codec = "native";
-    o.block_qubits = 16;
-    o.group_qubits = 18;
-    o.template_hints_path = dir + "phase.hints";
-    scenarios.push_back({"phase", compqsim::load_qasm2(dir + "phase.qasm"), o, "template"});
-  }
+  // The hinted phase scenario is intentionally not golden-captured:
+  // FP32-produced phase states are not bitwise Phase-exact (Scheme B),
+  // so they encode as generic packets whose dither keys are drawn
+  // from kernel entropy per encode and cannot form a byte baseline.
+  // Phase-template behavior is covered by [phase-template] and the
+  // [structure] codec tests instead.
   {
     Options o;
     o.codec = "native";

@@ -6,8 +6,10 @@
 stage 增益、每 stage trial 统计与全局计数。排序后与文件逐字节比对。
 
 - 场景与选项固定在用例内：`tests/data/qasm/corpus/multicard/` 的
-  h（别名）、phase+hints（模板）、real（实值）与种子 777 的 13q
-  随机电路（通用包），各跑 triangle 与 rss，预算 0.001。
+  h（别名，含精确 Constant 模板包）、real（实值）与种子 777 的 13q
+  随机电路（通用包），各跑 triangle 与 rss，预算 0.001。phase+hints
+  场景已移出采集：精确准入下 FP32 门产物不再是逐位 Phase 模板，
+  其 Generic 包的 dither 走内核熵源、逐次编码不确定（见用例内注释）。
 - 采集钉住有效压缩配置：unset 全部现行开关后置位
   `COMPQSIM_GOLDEN_CAPTURE=1` 与 `COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY=1`
   （确定性 dither 序列，消除 Real 路径的熵源非确定性；见

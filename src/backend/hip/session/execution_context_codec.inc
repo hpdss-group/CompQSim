@@ -195,14 +195,13 @@
     if (!quality_state_.collecting() || quality_state_.exact() || !remaining) return;
     auto& window = encode_window_;
     if (window.pending()) {
-      if (banks_->current_bank() != window.bank || first_rank != window.first_rank + window.next)
+      if (bank != window.bank || first_rank != window.first_rank + window.next)
         throw std::logic_error("compqsim: batch ranks must be consumed in order");
       return;
     }
     // b > 16 has no batch or structure slots: encode_block's single-block
     // preparation is the existing multichunk path. Skip the empty batch.
-    const auto count = std::min<std::uint64_t>(remaining,
-        std::max(structure_capacity_, batch_width_));
+    const auto count = std::min<std::uint64_t>(remaining, batch_width_);
     if (count == 0) return;
     [[maybe_unused]] const auto t0 = profile_now();
     [[maybe_unused]] const auto prior_host_submit = host_submit_ms_;

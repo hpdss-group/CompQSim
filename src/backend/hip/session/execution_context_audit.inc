@@ -32,7 +32,7 @@
 
   void audit_begin_gate_group() override {
     if (!norm_audit_ || audit_gate_pending_) return;
-    audit_gate_before_ = audit_energy(ws_valid_amplitudes_, gate_submission_stream());
+    audit_gate_before_ = audit_energy(ws_valid_amplitudes_, banks_->submission_stream());
     audit_gate_pending_ = true;
   }
   void audit_end_gate_group() override {

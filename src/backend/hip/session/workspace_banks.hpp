@@ -69,19 +69,19 @@ class WorkspaceBanks {
     return true;
   }
 
-  void begin_gates(unsigned bank, bool inputs_checked) {
+  void begin_gates(bool inputs_checked) {
     if (!gate_stream_) return;
-    if (submission_active_ || pending_[bank])
+    if (submission_active_ || pending_[bank_])
       throw std::logic_error("compqsim: group gates already pending");
     if (!inputs_checked) enter_reload();
     submission_active_ = true;
   }
 
-  void end_gates(unsigned bank) {
+  void end_gates() {
     if (!gate_stream_) return;
     if (!submission_active_) throw std::logic_error("compqsim: no group gate submission");
-    hip_check(hipEventRecord(done_[bank], gate_stream_), "record group gates");
-    pending_[bank] = true;
+    hip_check(hipEventRecord(done_[bank_], gate_stream_), "record group gates");
+    pending_[bank_] = true;
     submission_active_ = false;
   }
 
@@ -93,14 +93,14 @@ class WorkspaceBanks {
     return false;
   }
 
-  void wait_gates(unsigned bank, hipStream_t consumer) {
-    if (!gate_stream_ || !pending_[bank]) return;
-    hip_check(hipStreamWaitEvent(consumer, done_[bank], 0), "wait for group gates");
-    pending_[bank] = false;
+  void wait_gates() {
+    if (!gate_stream_ || !pending_[bank_]) return;
+    hip_check(hipStreamWaitEvent(producer_, done_[bank_], 0), "wait for group gates");
+    pending_[bank_] = false;
   }
 
-  hipStream_t submission_stream(hipStream_t fallback) const noexcept {
-    return submission_active_ && gate_stream_ ? gate_stream_ : fallback;
+  hipStream_t submission_stream() const noexcept {
+    return submission_active_ ? gate_stream_ : producer_;
   }
 
   void fold() {
@@ -130,13 +130,6 @@ class WorkspaceBanks {
       if (done_[bank]) static_cast<void>(hipEventDestroy(done_[bank]));
     }
     if (gate_stream_) static_cast<void>(hipStreamDestroy(gate_stream_));
-    banks_[0] = banks_[1] = nullptr;
-    inputs_ready_[0] = inputs_ready_[1] = nullptr;
-    done_[0] = done_[1] = nullptr;
-    gate_stream_ = nullptr;
-    pending_[0] = pending_[1] = false;
-    submission_active_ = false;
-    bank_ = 0;
   }
 
   hipStream_t producer_ = nullptr;

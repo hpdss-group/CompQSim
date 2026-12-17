@@ -204,7 +204,7 @@
     return (banks_ ? banks_->allocated_bytes() : 0) + codecs_.capacity() +
            orbit_alias_trial_.device_bytes() + orbit_reload_items_.bytes + audit_result_.bytes +
            (codecs_.has_codec() ? codecs_.codec()->workspace_bytes() : 0) +
-           (structure_codec_ ? backend::hip::NativeStructureCodec::device_bytes(structure_capacity_) : 0);
+           (structure_codec_ ? backend::hip::NativeStructureCodec::device_bytes(batch_width_) : 0);
   }
 
   std::uint64_t host_bytes() const {
@@ -213,7 +213,7 @@
            std::uint64_t(resident_status_.capacity()) * sizeof(int) +
            refill_.inputs.capacity() * sizeof(const compression::CompressedBlock*) +
            quality_state_.host_bytes() +
-           (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(structure_capacity_) : 0);
+           (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(batch_width_) : 0);
   }
 
   void publish_ledger(std::uint64_t device, std::uint64_t host) {
@@ -256,10 +256,6 @@
     if (rank >= ws_amplitudes_ / block_amplitudes_) {
       throw std::invalid_argument("compqsim: workspace slot rank is out of range");
     }
-  }
-
-  hipStream_t gate_submission_stream() const {
-    return banks_->submission_stream(stream_);
   }
 
   backend::hip::ComplexView workspace_view() const {
@@ -337,7 +333,6 @@
   std::unique_ptr<backend::hip::NativeStructureCodec> structure_codec_;
   std::vector<compression::CompressedBlock> remote_alias_owners_;
   std::unordered_map<BlockId, std::size_t> remote_alias_owner_index_;
-  std::size_t structure_capacity_ = 0;
   std::size_t batch_width_ = 0;
   bool pace_encode_ = false;
   bool prime_workers_ = false;

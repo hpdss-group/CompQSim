@@ -50,7 +50,6 @@
           [&](std::uint64_t total) { return admission.fits(total); },
           [&](std::uint64_t total) { return host_capacity_fits(total); });
       batch_width_ = width;
-      structure_capacity_ = profile.structure_capacity;
       stats_.native_batch_capacity_blocks = batch_width_;
       const auto resident_bytes = profile.device_bytes(second_bank);
       require_device_capacity(resident_bytes, admission);
@@ -71,9 +70,9 @@
         prime_workers_ = width && geometry.workspace.max_groups == 1 &&
                          (template_hints.empty() || template_hints.front().terms.empty());
       }
-      if (structure_capacity_)
+      if (profile.structure_capacity)
         structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
-            structure_capacity_, stream_, template_hints, runtime_switches.dither_key_replay);
+            profile.structure_capacity, stream_, template_hints, runtime_switches.dither_key_replay);
       staging_ = std::make_unique<PinnedStaging>(raw_block_bytes_, stream_);
       orbit_alias_trial_.reserve(profile.alias_blocks, profile.alias_owner_blocks);
       if (profile.alias_reload_bytes) orbit_reload_items_.allocate(profile.alias_reload_bytes);
@@ -123,11 +122,11 @@
     finish_resident();
     if (!banks_->second_available()) return;
     ensure_device_window();
-    banks_->begin_gates(banks_->current_bank(), checked);
+    banks_->begin_gates(checked);
   }
 
   void end_overlap_gates() override {
-    banks_->end_gates(banks_->current_bank());
+    banks_->end_gates();
     if (prime_workers_ && quality_state_.collecting() && !quality_state_.exact()) {
       codecs_.codec()->prime_batch_workers();
       prime_workers_ = false;
@@ -146,7 +145,7 @@
   }
 
   void wait_overlap_gates() override {
-    banks_->wait_gates(banks_->current_bank(), stream_);
+    banks_->wait_gates();
   }
 
   void apply_gates_ws(const PreparedGate* gates, std::size_t count,
@@ -155,7 +154,7 @@
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     backend::hip::apply_gates(workspace_view(), std::uint64_t{1} << ws_qubits,
-                              gates, count, gate_submission_stream(), workspace_layout_,
+                              gates, count, banks_->submission_stream(), workspace_layout_,
                               &gate_plan_hits_);
     if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
   }
@@ -164,7 +163,7 @@
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     backend::hip::scale_state(workspace_view(), ws_valid_amplitudes_, factor,
-                              gate_submission_stream(), workspace_layout_);
+                              banks_->submission_stream(), workspace_layout_);
     if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
   }
 

@@ -72,7 +72,7 @@
     const auto limit = std::min(remaining, batch_width_);
     if (!limit) return 0;
     std::size_t count = 0;
-    const bool structure = structure_codec_ && remaining &&
+    const bool structure = structure_codec_ &&
         compression::is_structure_codec(blocks[0]->meta.codec);
     const auto& packet_codec = structure ? blocks[0]->meta.codec : options_.codec;
     while (count < limit && blocks[count]->meta.codec == packet_codec) ++count;
@@ -167,13 +167,15 @@
     return count;
   }
 
-  bool can_refill_group(std::uint64_t blocks) const override {
-    return !pace_encode_ && !norm_audit_ && !refill_.issued && structure_codec_ &&
-           blocks == ws_valid_amplitudes_ / block_amplitudes_ && banks_->second_available() &&
-           blocks > batch_width_ && batch_width_ >= 2 &&
-           options_.codec == compression::kCodecNative && layout_b_ == 16 &&
-           workspace_layout_ == WorkspaceLayout::kAoS &&
+  bool can_batch_structures() const {
+    return structure_codec_ && batch_width_ >= 2 &&
            codecs_.capacity() >= batch_width_ * raw_block_bytes_;
+  }
+
+  bool can_refill_group(std::uint64_t blocks) const override {
+    return !pace_encode_ && !norm_audit_ && !refill_.issued && can_batch_structures() &&
+           banks_->second_available() && blocks > batch_width_ &&
+           blocks == ws_valid_amplitudes_ / block_amplitudes_;
   }
 
   void offer_refill(std::vector<const compression::CompressedBlock*> inputs) override {
@@ -350,9 +352,7 @@
 
   std::size_t reload_group_native_bucketed(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
-    if (!structure_codec_ || options_.codec != compression::kCodecNative || layout_b_ != 16 ||
-        workspace_layout_ != WorkspaceLayout::kAoS || batch_width_ < 2 ||
-        codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
+    if (!can_batch_structures()) return 0;
 
     if (refill_.issued) {
       if (first_rank || banks_->current_bank() != resident_bank_ ||
@@ -377,7 +377,6 @@
       if (meta.codec == compression::kCodecTemplate) return pattern;
       return scalar;
     };
-    const auto capacity = [&](Kind kind) { return kind == generic ? batch_width_ : structure_capacity_; };
     std::array<std::array<std::uint16_t, width>, kinds> offsets;
     std::array<std::size_t, kinds> sizes{};
     std::size_t count = 0, contiguous_dispatches = 0, run = 0;
@@ -389,28 +388,27 @@
       // Aliases are resolved by GroupOperation against the source state.
       if (meta.codec == compression::kCodecOrbitAlias) break;
       const auto kind = classify(meta);
-      if (kind != scalar && (kind != previous ||
-          (count && meta.codec != blocks[count - 1]->meta.codec) || run == capacity(kind))) {
+      if (kind != scalar && (kind != previous || run == batch_width_)) {
         ++contiguous_dispatches;
         run = 0;
       }
       previous = kind;
       ++run;
-      if (kind != scalar && count + 1 == run && run == capacity(kind))
+      if (kind != scalar && count + 1 == run && run == batch_width_)
         return reload_native_blocks(first_rank, blocks, run, nullptr);
       offsets[kind][sizes[kind]++] = static_cast<std::uint16_t>(count);
     }
 
     std::size_t bucket_dispatches = 0;
     for (auto kind : {generic, real, pattern})
-      bucket_dispatches += (sizes[kind] + capacity(kind) - 1) / capacity(kind);
+      bucket_dispatches += (sizes[kind] + batch_width_ - 1) / batch_width_;
     if (bucket_dispatches >= contiguous_dispatches) return 0;
 
     std::array<const compression::CompressedBlock*, batch> packets;
     std::array<std::uint64_t, batch> ranks;
     for (auto kind : {generic, real, pattern}) {
-      for (std::size_t off = 0; off < sizes[kind]; off += capacity(kind)) {
-        const auto size = std::min(capacity(kind), sizes[kind] - off);
+      for (std::size_t off = 0; off < sizes[kind]; off += batch_width_) {
+        const auto size = std::min(batch_width_, sizes[kind] - off);
         for (std::size_t i = 0; i < size; ++i) {
           const auto offset = offsets[kind][off + i];
           packets[i] = blocks[offset];

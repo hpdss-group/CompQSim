@@ -20,9 +20,9 @@ struct PhaseMix {
   std::uint64_t partner;
 
   // Share predicates only if a second pair can vary a high, unused index
-  // bit. The packed selector reserves bit 31 to store its polarity.
+  // bit. This same bit is free to encode polarity in the packed mask.
   std::uint64_t shared_bit(std::size_t dim) const {
-    if (size < 3 || dim > (std::uint64_t{1} << 31)) return 0;
+    if (size < 3 || dim > (std::uint64_t{1} << 32)) return 0;
     const auto active = (1u << size) - 1;
     if (((skip_lo | skip_hi) & active) != active) return 0;
     auto free = (dim - 1) & ~std::uint64_t{63} & ~rotation.mask;

@@ -11,13 +11,13 @@ struct SparsePhases {
 };
 
 template <class Program>
-SparsePhases pack_sparse_phases(const Program& program) {
+SparsePhases pack_sparse_phases(const Program& program, std::uint32_t polarity) {
   SparsePhases terms{};
   for (unsigned t = 0; t < program.size; ++t) {
     const auto& term = program.terms[t];
     const auto mask = static_cast<std::uint32_t>(term.mask);
     if (!(program.skip_lo & (1u << t)))
-      terms.terms[terms.size++] = {mask | 0x80000000u, term.lo.x, term.lo.y};
+      terms.terms[terms.size++] = {mask | polarity, term.lo.x, term.lo.y};
     if (!(program.skip_hi & (1u << t)))
       terms.terms[terms.size++] = {mask, term.hi.x, term.hi.y};
   }
@@ -48,7 +48,8 @@ __global__ void sparse_phase_kernel(ComplexView amps, SparsePhases terms,
       values[t] = read_amp<Streaming, Layout>(amps, index);
     }
   }
-  const auto x = k | 0x80000000u;
+  // This bit varies within the tile but is absent from every phase mask.
+  const auto x = k | (Packed ? 1u : high);
   for (unsigned j = 0; j < terms.size; ++j) {
     const auto& term = terms.terms[j];
     if (__builtin_parity(x & term.mask)) {
@@ -120,16 +121,16 @@ void launch_phase_program(ComplexView amps, std::size_t dim, const PhaseProgram&
   std::uint64_t unused = free_bits & ~std::uint64_t{63};
   const auto active = ~0u >> (32 - program.size);
   // The extra predicate work is bounded by a quarter of the original
-  // term count. The phase masks and their inverses share bit 31.
+  // term count. A free tile axis encodes inverted predicates.
   const auto dense = unsigned(__builtin_popcount(active & ~(program.skip_lo | program.skip_hi)));
-  if (program.size >= 3 && dim >= 4 * kBlockThreads && dim <= (std::uint64_t{1} << 31) &&
+  if (program.size >= 3 && dim >= 4 * kBlockThreads && dim <= (std::uint64_t{1} << 32) &&
       program.size + dense <= SparsePhases::capacity && 4 * dense <= program.size) {
     const bool packed = Layout == WorkspaceLayout::kAoS && (free_bits & 1) &&
                         reinterpret_cast<std::uintptr_t>(amps.aos) % alignof(float4) == 0;
     if (packed || unused) {
-      const auto terms = pack_sparse_phases(program);
       auto available = static_cast<std::uint32_t>(unused) | (packed ? 1u : 0u);
       const auto high = 1u << (31 - __builtin_clz(available));
+      const auto terms = pack_sparse_phases(program, packed ? 1u : high);
       available ^= high;
       if (available && program.size >= 6) {
         const auto low = packed ? 1u : 1u << (31 - __builtin_clz(available));
@@ -334,7 +335,7 @@ __device__ __forceinline__ void shared_phases(const SharedPhaseMix& p, unsigned 
 template <unsigned W>
 __device__ __forceinline__ void apply_tile(const SharedPhaseMix& p, std::uint64_t base, float2* t) {
   static_assert(W == 2);
-  const auto x = std::uint32_t(base) | 0x80000000u;
+  const auto x = std::uint32_t(base | p.partner);
   shared_phases(p, 0, p.before, x, t);
   apply_rotation(p.rotation, t[0], t[1]);
   apply_rotation(p.rotation, t[2], t[3]);
@@ -521,7 +522,7 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
         program.partner = p.partner;
         program.rotation = p.rotation;
         program.before = p.before;
-        program.phases = pack_sparse_phases(p);
+        program.phases = pack_sparse_phases(p, static_cast<std::uint32_t>(p.partner));
         mix_run_kernel<Streaming, Layout, 2><<<fusion_blocks(dim / 4), threads, 0, stream>>>(
             amps, dim, program, p.rotation.mask | p.partner);
         hip_check(hipGetLastError(), "shared phase mix launch");

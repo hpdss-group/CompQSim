@@ -99,11 +99,14 @@ TEST_CASE("Fusion traffic follows mask capacity across wide workspaces",
     const auto gates = prepare_gates(ops, width);
     return backend::hip::fused_gate_traffic(gates.data(), gates.size(), width);
   };
-  // Nine predicates need a spare pair and a polarity bit in the packed mask.
+  // The unused partner bit doubles as polarity, even when bit 31 is read.
   std::vector<GateOp> phases(9, gate(G::P, {2}));
   phases.push_back(gate(G::H, {30}));
   CHECK(traffic(phases, 31) == 4);
-  CHECK(traffic(phases, 32) == 8);
+  CHECK(traffic(phases, 32) == 4);
+  phases.front() = gate(G::P, {31});
+  CHECK(traffic(phases, 32) == 4);
+  CHECK(traffic(phases, 33) == 8);
   // An eight-term prefix still fits one phase-mix pass without packing.
   phases.pop_back();
   phases.back() = gate(G::H, {32});

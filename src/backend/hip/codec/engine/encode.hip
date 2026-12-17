@@ -473,24 +473,35 @@ __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
   if (!threadIdx.x) sampled_bytes[4u * block + sample] = near.bytes();
 }
 
-// Reduce one 16 KiB chunk before the entropy encoder reuses temp.
-// First reduce within waves, then assign one subgroup to each moment.
-__device__ inline void reduce_chunk(Reduction sums, double* temp, Reduction* dst) {
+// Only N, Q, E and the two components of D need a wave reduction.
+// The Rice quote uses the front of temp. Its first barrier protects
+// the reduction scratch behind it before packing reuses that space.
+template <bool Rice>
+__device__ inline void reduce_chunk(const Reduction& sums, double* temp, Reduction* dst) {
   constexpr unsigned width = COMPQSIM_NATIVE_WAVE64 ? 64 : 32;
   constexpr unsigned waves = TPB / width;
-  constexpr unsigned fields = Reduction::kCenteredFields;
+  constexpr unsigned fields = Reduction::kCenteredFields - 2;
+  constexpr unsigned offset = Rice ? kQuoteBytes : 0;
+  static_assert(offset % sizeof(double) == 0);
+  static_assert(offset + (fields + 1) * waves * sizeof(double) <=
+                (COMPQSIM_NATIVE_WAVE64 ? full_chunk::side_bytes : CS));
+  temp += offset / sizeof(double);
   static_assert((fields + 1) * waves <= TPB && width % waves == 0);
   const unsigned tid = threadIdx.x;
+  double fieldsums[fields];
+#pragma unroll
+  for (unsigned i = 0; i < fields; ++i)
+    fieldsums[i] = sums.value[i < 2 ? i : i + 2];
   unsigned bad = unsigned(sums.flags[0]);
 #pragma unroll
   for (int d = width / 2; d; d >>= 1) {
 #pragma unroll
-    for (double& v : sums.value) v += __shfl_down(v, d, width);
+    for (double& v : fieldsums) v += __shfl_down(v, d, width);
     bad += __shfl_down(bad, d, width);
   }
   if (tid % width == 0) {
 #pragma unroll
-    for (unsigned j = 0; j < fields; ++j) temp[j * waves + tid / width] = sums.value[j];
+    for (unsigned j = 0; j < fields; ++j) temp[j * waves + tid / width] = fieldsums[j];
     temp[fields * waves + tid / width] = bad;
   }
   __syncthreads();
@@ -501,14 +512,15 @@ __device__ inline void reduce_chunk(Reduction sums, double* temp, Reduction* dst
     for (int d = waves / 2; d; d >>= 1) part += __shfl_down(part, d, waves);
     if (tid % waves == 0) {
       if (field < fields) {
-        dst->value[field] = part;
+        dst->value[field < 2 ? field : field + 2] = part;
       } else {
         dst->flags[0] = unsigned(part);
         dst->flags[1] = dst->flags[2] = dst->flags[3] = 0;
+        dst->value[2] = dst->value[3] = 0.;
       }
     }
   }
-  __syncthreads();
+  if constexpr (!Rice) __syncthreads();
 }
 
 template <bool Preview, bool Rice, bool Predict, bool Whole>
@@ -560,8 +572,8 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
         labels[i] = re | (static_cast<unsigned long long>(im) << 32);
         if (preview_chunk) __builtin_memcpy(preview_chunk + 2 * i, &value, sizeof(value));
         if (partials)
-          add_moment<false, true>(sums, make_float2(__uint_as_float(unsigned(pair)),
-                                                  __uint_as_float(unsigned(pair >> 32))), value);
+          add_moment<false, true, true>(sums, make_float2(__uint_as_float(unsigned(pair)),
+                                                        __uint_as_float(unsigned(pair >> 32))), value);
       }
     };
     // The packet scan has already ruled out zeros in both components.
@@ -572,7 +584,11 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   } else if constexpr (!direct) {
     d_QABS_4(stored, source, out, bound);
   }
-  if constexpr (!direct) __syncthreads();
+  // With dithered partials, reduce_chunk already publishes all labels
+  // before the first cross-thread label read.
+  if constexpr (!direct) {
+    if (!dg.on || !partials) __syncthreads();
+  }
 
   if constexpr (Preview) {
     if (!dg.on) {
@@ -582,13 +598,13 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
         const float2 value = make_float2(dgrid_value(selected[2 * i], 2 * bound, dg, j),
                                         dgrid_value(selected[2 * i + 1], 2 * bound, dg, j + 1));
         if (preview_chunk) __builtin_memcpy(preview_chunk + 2 * i, &value, sizeof(value));
-        if (partials) add_moment<false, true>(sums, reinterpret_cast<const float2*>(source)[i], value);
+        if (partials) add_moment<false, true, true>(sums, reinterpret_cast<const float2*>(source)[i], value);
       }
       __syncthreads();
     }
     if (partials) {
-      static_assert((Reduction::kCenteredFields + 1) * (TPB / 32) * sizeof(double) <= side);
-      reduce_chunk(sums, reinterpret_cast<double*>(temp), partials + packet * gridDim.x + chunk);
+      reduce_chunk<Rice>(sums, reinterpret_cast<double*>(temp),
+                         partials + packet * gridDim.x + chunk);
     }
   }
   bool force_raw = false;

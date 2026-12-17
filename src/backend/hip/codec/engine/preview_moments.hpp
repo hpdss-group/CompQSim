@@ -6,8 +6,9 @@
 #include "compression/native_packet.hpp"
 
 namespace compqsim::backend::hip::native_codec {
-template <bool Exact, bool Centered>
+template <bool Exact, bool Centered, bool RebuildCross = false>
 __device__ inline void add_moment(Reduction& local, float2 u, float2 v) {
+  static_assert(!RebuildCross || Centered);
   const bool ok = isfinite(u.x) && isfinite(u.y) && isfinite(v.x) && isfinite(v.y);
   local.flags[0] += !ok;
   u.x = ok ? u.x : 0.f;
@@ -19,8 +20,10 @@ __device__ inline void add_moment(Reduction& local, float2 u, float2 v) {
   local.value[0] += nn;
   // Explicit exact expressions avoid contraction residue in a*b-b*a.
   local.value[1] += Exact ? nn : br * br + bi * bi;
-  local.value[2] += Exact ? nn : ar * br + ai * bi;
-  local.value[3] += Exact ? 0.0 : ar * bi - ai * br;
+  if constexpr (!RebuildCross) {
+    local.value[2] += Exact ? nn : ar * br + ai * bi;
+    local.value[3] += Exact ? 0.0 : ar * bi - ai * br;
+  }
   const double re = br - ar, im = bi - ai;
   local.value[4] += re * re + im * im;
   // Accumulate <x, q-x> directly. Subtracting the two large moments
@@ -53,8 +56,8 @@ __device__ inline void finalize_packet(const Reduction* partial, unsigned parts,
   // Raw chunks reload x. Only the fused path reduces by directory
   // entry, so replace its estimate by the exact moments of (x, x).
   if (Chunked && length == bytes) {
-    sum.value[1] = sum.value[2] = sum.value[0];
-    sum.value[3] = sum.value[4] = sum.value[5] = sum.value[6] = 0.;
+    sum.value[1] = sum.value[0];
+    sum.value[4] = sum.value[5] = sum.value[6] = 0.;
   }
   unsigned bad = !valid || (lane < chunks && !length);
   unsigned nonfinite = unsigned(sum.flags[0]);
@@ -62,12 +65,18 @@ __device__ inline void finalize_packet(const Reduction* partial, unsigned parts,
   for (int d = 16; d; d >>= 1) {
 #pragma unroll
     for (unsigned k = 0; k < Reduction::kCenteredFields; ++k)
-      sum.value[k] += __shfl_xor(sum.value[k], d, 32);
+      if (!Chunked || (k != 2 && k != 3)) sum.value[k] += __shfl_xor(sum.value[k], d, 32);
     nonfinite += __shfl_xor(nonfinite, d, 32);
     length += __shfl_xor(length, d, 32);
     bad |= __shfl_xor(bad, d, 32);
   }
   if (!lane) {
+    // Chunked encoders accumulate D = <x, q-x> directly. Recover <x,q>
+    // once, after replacing raw chunks and combining the whole packet.
+    if constexpr (Chunked) {
+      sum.value[2] = sum.value[0] + sum.value[5];
+      sum.value[3] = sum.value[6];
+    }
     sum.flags[0] = nonfinite;
     reports[blockIdx.y] = {sum, bad ? 0u : length + 16u + 2u * chunks};
   }

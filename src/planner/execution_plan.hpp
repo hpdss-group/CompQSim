@@ -20,6 +20,8 @@
 
 namespace compqsim {
 
+inline constexpr unsigned kDefaultGroupQubits = 22;
+
 // Resolved planning configuration (Options zero values landed here). Stored on
 // the plan so execution validation, digest, memory estimates and logging all use
 // the same resolved width instead of re-deriving it.

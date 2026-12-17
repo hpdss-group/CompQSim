@@ -796,6 +796,29 @@ TEST_CASE("Native group planning depends on the workspace, not the full-state bi
 }
 
 
+TEST_CASE("An in-memory plan can split when sparse groups cost less", "[planner]") {
+  CircuitBuilder builder(27);
+  for (unsigned q = 16; q < 27; ++q) builder.h(q);
+  builder.barrier({16, 26});
+  for (unsigned q = 16; q < 27; ++q) builder.h(q);
+  const auto c = builder.build();
+  Options opt;
+  const auto sparse = [](const ExecutionPlan& p) {
+    return p.stages.size() == 4 ? 0. : 1.;
+  };
+  const auto dense = [](const ExecutionPlan& p) { return double(p.stages.size()); };
+  const auto one = plan(c, opt, 1, dense, 30);
+  REQUIRE(one.stages.size() == 1);
+  CHECK(one.stages.front().inner.size() == 11);
+  const auto split = plan(c, opt, 1, sparse, 30);
+  REQUIRE(split.stages.size() == 4);
+  for (const auto& s : split.stages) CHECK(s.inner.size() < 11);
+  const auto capped = plan(c, opt, 1, dense, 23);
+  for (const auto& s : capped.stages) CHECK(s.inner.size() <= 7);
+  opt.group_qubits = 27;
+  CHECK(plan(c, opt, 1, sparse, 30).stages.size() == 1);
+}
+
 TEST_CASE("Adaptive widths leave enough groups for peers without changing explicit caps",
           "[planner][distributed]") {
   CircuitBuilder cb(32);

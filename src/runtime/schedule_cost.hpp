@@ -158,7 +158,8 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     // Skipped groups visit the block directory but launch no device work.
     // Account for one late full producer group: all windows must finish
     // before the next stage may publish, even when average costs tie.
-    tail = std::max(tail, batches * store);
+    // A rank with only one group already pays the full drain in pipeline_cost.
+    if (groups > 1.) tail = std::max(tail, batches * store);
     cost.work += groups + 2. * active + groups * batches +
                  active / run *
                      pipeline_cost(run, reload_passes * batches, passes * batches, store * batches,

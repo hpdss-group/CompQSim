@@ -144,7 +144,7 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits) {
                              ")");
   }
   const std::uint32_t default_group =
-      static_cast<std::uint32_t>(std::min<std::size_t>(num_qubits, 22));
+      static_cast<std::uint32_t>(std::min<std::size_t>(num_qubits, kDefaultGroupQubits));
   if (options.group_qubits != 0) {
     cfg.group_qubits = static_cast<std::uint32_t>(
         std::min<std::size_t>(options.group_qubits, num_qubits));
@@ -268,6 +268,28 @@ void refine_cuts(const Circuit& circuit, ExecutionPlan& plan, const PlanCost& ob
   }
 }
 
+std::vector<StageSpan> greedy_spans(const Circuit& circuit, unsigned b, unsigned g) {
+  std::vector<StageSpan> spans;
+  std::vector<std::uint32_t> cur_inner;
+  std::size_t span_begin = 0;
+  bool span_open = false;
+  for (std::size_t i = 0; i < circuit.ops.size(); ++i) {
+    const GateOp& op = circuit.ops[i];
+    if (op.type == GateType::I) continue;
+    auto high = high_bits(mixing_qubits(op), b);
+    auto merged = union_sorted(cur_inner, high);
+    if (b + merged.size() > g) {
+      spans.push_back({span_begin, i, std::move(cur_inner)});
+      span_begin = i;
+      merged = std::move(high);  // 单门预检已保证可容纳
+    }
+    cur_inner = std::move(merged);
+    span_open = true;
+  }
+  if (span_open) spans.push_back({span_begin, circuit.ops.size(), std::move(cur_inner)});
+  return spans;
+}
+
 // Keep the minimum number of full-state passes. Among equal-pass plans,
 // minimize group submissions, then the largest workspace. At a fixed end
 // all possible inner masks are nested. Equal masks have identical future
@@ -380,14 +402,18 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
   // 更小的 Inner 位会移动已有局部位号。
   auto& stages = out.stages;
   if (objective) {
-    // Limit the width search to one extra state pass. Widths between a
-    // plan's peak and its cap give the same DP solution.
+    // A streamed plan may spend one extra pass on better balance.
+    // A plan fitting in one pass also competes with sparse splits.
     double best = 0.;
     std::size_t min_passes = 0;
     for (unsigned cap = g;;) {
-      const auto spans = balanced_spans(circuit, b, cap);
+      // A single pass can still process mostly zero amplitudes. Price
+      // narrower greedy cuts against it: these can skip entire groups
+      // without forcing symmetric, fully populated stages.
+      const bool split = min_passes == 1;
+      const auto spans = split ? greedy_spans(circuit, b, cap) : balanced_spans(circuit, b, cap);
       if (cap == g) min_passes = spans.size();
-      if (spans.size() > min_passes + 1) break;
+      if (!split && spans.size() > min_passes + 1) break;
       ExecutionPlan probe{cfg, out.layout, {}};
       unsigned peak = b;
       for (const auto& span : spans) {
@@ -399,33 +425,14 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
         best = score;
         stages = std::move(probe.stages);
       }
-      if (peak <= minimum || peak <= 22 || min_passes < 2) break;
+      if (peak <= minimum || peak <= kDefaultGroupQubits ||
+          (min_passes == 1 && (!automatic_cap || options.group_qubits))) break;
       cap = peak - 1;
     }
-    refine_cuts(circuit, out, objective, best);
+    if (min_passes > 1) refine_cuts(circuit, out, objective, best);
   } else {
-    std::vector<std::uint32_t> cur_inner;
-    std::size_t span_begin = 0;
-    bool span_open = false;
-    for (std::size_t i = 0; i < circuit.ops.size(); ++i) {
-      const GateOp& op = circuit.ops[i];
-      if (op.type == GateType::I) {
-        continue;
-      }
-      std::vector<std::uint32_t> high = high_bits(mixing_qubits(op), b);
-      std::vector<std::uint32_t> merged = union_sorted(cur_inner, high);
-      if (static_cast<std::uint64_t>(b) + merged.size() > g) {
-        stages.push_back(materialize(circuit, b, {span_begin, i, std::move(cur_inner)}));
-        cur_inner.clear();
-        span_begin = i;
-        merged = std::move(high);  // 单门预检已保证可容纳
-      }
-      cur_inner = std::move(merged);
-      span_open = true;
-    }
-    if (span_open) {
-      stages.push_back(materialize(circuit, b, {span_begin, circuit.ops.size(), std::move(cur_inner)}));
-    }
+    for (const auto& span : greedy_spans(circuit, b, g))
+      stages.push_back(materialize(circuit, b, span));
   }
 
   // barrier 分配:位置 p(= before_op_index)分给唯一满足 first < p <= last

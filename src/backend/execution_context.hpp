@@ -50,7 +50,7 @@ struct NativePlanLimits {
     // or decline a second workspace.
     constexpr auto block_bytes = (std::uint64_t{1} << 16) * sizeof(std::complex<float>);
     const auto blocks = usable / (3 * block_bytes + metadata_per_block);
-    unsigned cap = 22;
+    unsigned cap = kDefaultGroupQubits;
     while (cap < 30 && (std::uint64_t{1} << (cap + 1 - 16)) <= blocks) ++cap;
     return cap;
   }

@@ -243,7 +243,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     runtime_switches = compression::runtime_switches(env);
 #if COMPQSIM_HAS_HIP
     // Explicit hints bind to fixed cuts. Bounded host windows use separate admission.
-    if (circuit.num_qubits > 28 && (options.block_qubits == 0 || options.block_qubits == 16) &&
+    if (circuit.num_qubits > kDefaultGroupQubits &&
+        (options.block_qubits == 0 || options.block_qubits == 16) &&
         options.group_qubits <= 30 && options.codec == compression::kCodecNative &&
         options.fidelity_layout == FidelityLayout::kInterleaved &&
         options.template_hints_path.empty() && !options.window_host_budget_mb &&

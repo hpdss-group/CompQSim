@@ -9,6 +9,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include "engine/batch_codec.hpp"
+
 namespace compqsim::backend::hip {
 
 constexpr unsigned kThreads = 256;
@@ -21,14 +23,7 @@ inline double elapsed_ms(Clock::time_point start) {
 }
 
 
-// The fused worker also stores the two components of <x, q-x>.
-// Generic scans and standalone reductions need only the first five.
-struct Reduction {
-  static constexpr unsigned kCenteredFields = 7;
-  double value[kCenteredFields];
-  unsigned long long flags[4];
-};
-static_assert(sizeof(Reduction) == 88);
+using native_codec::Reduction;
 
 // Preserve moments and the projection while the lossy residual pass reuses
 // partials. Exact blocks only need the initialized prefix.

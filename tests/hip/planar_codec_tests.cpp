@@ -420,6 +420,55 @@ TEST_CASE("native batch preview is bitwise identical to reload decode",
                       values * sizeof(float)) == 0);
 }
 
+TEST_CASE("fused quality counts raw chunks as exact even inside a compressed packet",
+          "[hip][codec][native]") {
+  namespace nc = backend::hip::native_codec;
+  test::HipContext context;
+  const auto stream = context.stream();
+  constexpr auto values = 1u << 17;
+  nc::BatchCodecF32 codec(values, 1, stream, {true, true});
+  DeviceTestBuffer<float> input(values), decoded(values);
+  DeviceTestBuffer<std::byte> packet(nc::BatchCodecF32::packet_capacity(values));
+  DeviceTestBuffer<nc::Reduction> parts(nc::BatchQuality::kChunks);
+  DeviceTestBuffer<nc::CheckedPreview> reports(1);
+  std::vector<float> host(values);
+  // Vary all bit planes in chunk zero. One non-escape would round away
+  // from its input, but the final raw entry must preserve that value too.
+  std::uint32_t r = 1234567;
+  host[0] = 1e-9f;
+  for (unsigned i = 1; i < 4096; ++i) {
+    r ^= r << 13;
+    r ^= r >> 17;
+    r ^= r << 5;
+    const auto bits = (r & 0x807fffffu) | ((r & 0x01000000u ? 126u : 129u) << 23);
+    std::memcpy(&host[i], &bits, sizeof(float));
+  }
+  input.upload(host, stream);
+  for (bool dither : {false, true}) {
+    CAPTURE(dither);
+    constexpr float bound = 0x1p-25f;
+    codec.submit_compression(input.pointer, packet.pointer, 1, bound, nullptr, dither, 0,
+                             {parts.pointer, reports.pointer});
+    std::size_t length = 0;
+    codec.finish_compression(&length);
+    REQUIRE(length < values * sizeof(float));
+    const auto bytes = packet.read(stream);
+    const auto* raw = reinterpret_cast<const unsigned char*>(bytes.data());
+    REQUIRE(compression::native_packet_le(raw + 16, 2) == 16384);
+    const auto report = reports.read(stream).front();
+    REQUIRE(report.extent == length);
+    REQUIRE(report.sums.flags[0] == 0);
+    const auto* m = report.sums.value;
+    REQUIRE(m[0] > 0.);
+    CHECK(m[1] == m[0]);
+    CHECK(m[2] == m[0]);
+    for (unsigned k = 3; k < nc::Reduction::kCenteredFields; ++k) CHECK(m[k] == 0.);
+    codec.submit_decompression(packet.pointer, &length, decoded.pointer, 1, bound);
+    codec.finish_decompression();
+    CHECK(decoded.read(stream) == host);
+  }
+}
+
 TEST_CASE("budget exact packets and historical native reload preserve guarded layouts",
           "[hip][codec][boundary]") {
   test::HipContext context;

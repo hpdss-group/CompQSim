@@ -1,4 +1,5 @@
 #include "batch_backend.hpp"
+#include "preview_moments.hpp"
 #include "dither_grid.hpp"
 #include "rate_probe.hpp"
 #include "full_chunk_encode.hpp"
@@ -511,11 +512,49 @@ __global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
   if (!threadIdx.x) sampled_bytes[4u * block + sample] = near.bytes();
 }
 
+// Reduce one 16 KiB chunk before the entropy encoder reuses temp.
+// First reduce within waves, then assign one subgroup to each moment.
+__device__ inline void reduce_chunk(Reduction sums, double* temp, Reduction* dst) {
+  constexpr unsigned width = COMPQSIM_NATIVE_WAVE64 ? 64 : 32;
+  constexpr unsigned waves = TPB / width;
+  constexpr unsigned fields = Reduction::kCenteredFields;
+  static_assert((fields + 1) * waves <= TPB && width % waves == 0);
+  const unsigned tid = threadIdx.x;
+  unsigned bad = unsigned(sums.flags[0]);
+#pragma unroll
+  for (int d = width / 2; d; d >>= 1) {
+#pragma unroll
+    for (double& v : sums.value) v += __shfl_down(v, d, width);
+    bad += __shfl_down(bad, d, width);
+  }
+  if (tid % width == 0) {
+#pragma unroll
+    for (unsigned j = 0; j < fields; ++j) temp[j * waves + tid / width] = sums.value[j];
+    temp[fields * waves + tid / width] = bad;
+  }
+  __syncthreads();
+  if (tid < waves * (fields + 1)) {
+    const unsigned field = tid / waves;
+    double part = temp[tid];
+#pragma unroll
+    for (int d = waves / 2; d; d >>= 1) part += __shfl_down(part, d, waves);
+    if (tid % waves == 0) {
+      if (field < fields) {
+        dst->value[field] = part;
+      } else {
+        dst->flags[0] = unsigned(part);
+        dst->flags[1] = dst->flags[2] = dst->flags[3] = 0;
+      }
+    }
+  }
+  __syncthreads();
+}
+
 template <bool Preview, bool Rice, bool Predict, bool Whole>
 __global__ __launch_bounds__(TPB) void encode_chunks(
     const float* input, unsigned char* scratch, unsigned char* packets, int bytes,
     std::size_t input_stride, std::size_t packet_stride, float bound, float* preview,
-    int* stock_chunks, const int* predictor_models, bool shifted) {
+    int* stock_chunks, const int* predictor_models, bool shifted, Reduction* partials) {
   constexpr bool small = Whole && COMPQSIM_NATIVE_WAVE64;
   // Only the full BIT/RZE path has no second consumer of the labels.
   static_assert((!Preview || Whole) && (!Rice || Preview) && (!Predict || Rice));
@@ -539,11 +578,11 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   int stored = raw_size;
   const auto dg = Preview && shifted ? dgrid_read(packets + packet * packet_stride) : DGrid{};
   float* preview_chunk = nullptr;
-  if constexpr (Preview)
+  if (preview)
     preview_chunk = reinterpret_cast<float*>(reinterpret_cast<byte*>(preview) + packet * input_stride + base);
+  Reduction sums{};
   if (dg.on) {
     auto* labels = reinterpret_cast<unsigned long long*>(out);
-    auto* aligned = static_cast<float*>(__builtin_assume_aligned(preview_chunk, alignof(float2)));
     const auto quantize = [&](DGrid grid) {
       // Adjacent real/imaginary slots share the first phase calculation.
       const double slope = double(grid.a);
@@ -558,7 +597,10 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
         const auto im = dgrid_quantize(__uint_as_float(unsigned(pair >> 32)), 2 * bound, grid, j + 1,
                                        dgrid_phase_offset(phase + slope), &value.y);
         labels[i] = re | (static_cast<unsigned long long>(im) << 32);
-        __builtin_memcpy(aligned + 2 * i, &value, sizeof(value));
+        if (preview_chunk) __builtin_memcpy(preview_chunk + 2 * i, &value, sizeof(value));
+        if (partials)
+          add_moment<false, true>(sums, make_float2(__uint_as_float(unsigned(pair)),
+                                                  __uint_as_float(unsigned(pair >> 32))), value);
       }
     };
     // The packet scan has already ruled out zeros in both components.
@@ -571,14 +613,23 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
   }
   if constexpr (!direct) __syncthreads();
 
-  if (Preview && !dg.on) {
-    const auto* selected = reinterpret_cast<const int*>(out);
-    const float step = 2 * bound;
-    for (int i = threadIdx.x; i < raw_size / int(sizeof(float)); i += TPB)
-      preview_chunk[i] = dgrid_value(selected[i], step, dg,base/sizeof(float)+i);
-    __syncthreads();
+  if constexpr (Preview) {
+    if (!dg.on) {
+      const auto* selected = reinterpret_cast<const unsigned*>(out);
+      for (int i = threadIdx.x; i < raw_size / 8; i += TPB) {
+        const auto j = unsigned(base / sizeof(float)) + 2u * i;
+        const float2 value = make_float2(dgrid_value(selected[2 * i], 2 * bound, dg, j),
+                                        dgrid_value(selected[2 * i + 1], 2 * bound, dg, j + 1));
+        if (preview_chunk) __builtin_memcpy(preview_chunk + 2 * i, &value, sizeof(value));
+        if (partials) add_moment<false, true>(sums, reinterpret_cast<const float2*>(source)[i], value);
+      }
+      __syncthreads();
+    }
+    if (partials) {
+      static_assert((Reduction::kCenteredFields + 1) * (TPB / 32) * sizeof(double) <= side);
+      reduce_chunk(sums, reinterpret_cast<double*>(temp), partials + packet * gridDim.x + chunk);
+    }
   }
-
   bool force_raw = false;
   if constexpr (Rice) {
     const auto* labels = reinterpret_cast<const unsigned*>(out);
@@ -625,7 +676,7 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
     destination[stored - stored_tail + threadIdx.x] = staged[stored - stored_tail + threadIdx.x];
   if constexpr (Preview) {
     // The raw directory entry makes normal decompression copy the input.
-    if (!compressed) {
+    if (!compressed && preview_chunk) {
       auto* preview_words = reinterpret_cast<unsigned long long*>(preview_chunk);
       for (int i = threadIdx.x; i < raw_size / 8; i += TPB) preview_words[i] = source_words[i];
     }
@@ -641,10 +692,11 @@ __global__ __launch_bounds__(TPB) void encode_chunks(
 void encode_batch_chunks(const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks, int* predictor_models, bool enable_dither_grid,
-                         std::uint64_t support) {
+                         unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks,
+                         int* predictor_models, bool enable_dither_grid,
+                         std::uint64_t support, Reduction* partials) {
   const dim3 grid(chunks, count);
-  const bool shifted = enable_dither_grid && preview;
+  const bool shifted = enable_dither_grid && (preview || partials);
   DitherScan scan{};
   if (shifted) {
     std::uint32_t keys[2];
@@ -667,19 +719,19 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
   }
   if (predict) {
     encode_chunks<true, true, true, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, predictor_models, shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, predictor_models, shifted, partials);
   } else if (stock_chunks)
     encode_chunks<true, true, false, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, nullptr, shifted);
-  else if (preview)
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, stock_chunks, nullptr, shifted, partials);
+  else if (preview || partials)
     encode_chunks<true, false, false, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, nullptr, nullptr, shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, preview, nullptr, nullptr, shifted, partials);
   else if (bytes % CS == 0)
     encode_chunks<false, false, false, true><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted, partials);
   else
     encode_chunks<false, false, false, false><<<grid, TPB, 0, stream>>>(
-        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted);
+        input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted, partials);
   checked(hipGetLastError());
 }
 

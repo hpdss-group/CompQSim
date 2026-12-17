@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "batch_codec.hpp"
+
 namespace compqsim::backend::hip::native_codec::detail {
 inline void checked(hipError_t status) {
   if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
@@ -456,8 +458,9 @@ void decode_resident(ResidentPackets packets, unsigned count, float* output,
 void encode_batch_chunks(const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, float eb, hipStream_t stream, float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr, bool enable_dither_grid = false,
-                         std::uint64_t support = 0);
+                         unsigned count, float eb, hipStream_t stream, float* preview, int* stock_chunks,
+                         int* predictor_models, bool enable_dither_grid,
+                         std::uint64_t support, Reduction* partials);
 void decode_batch_chunks(const unsigned char* packets, float* output,
                          const int* offsets, int* statuses, int* reported,
                          const RiceGroup* descriptors, int bytes, int chunks, std::size_t input_stride,

@@ -6,6 +6,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include "backend/hip/codec/engine/preview_moments.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/codec/planar_reduction.hpp"
 
@@ -93,27 +94,7 @@ __device__ void moments_partial(ConstComplexView input, const float2* reconstruc
                                 Reduction* partial) {
   Reduction local{};
   visit_quality_pairs<InputLayout, Exact>(input, reconstructed, n, [&](float2 u, float2 v) {
-    const bool ok = isfinite(u.x) && isfinite(u.y) && isfinite(v.x) && isfinite(v.y);
-    local.flags[0] += !ok;
-    u.x = ok ? u.x : 0.f;
-    u.y = ok ? u.y : 0.f;
-    v.x = ok ? v.x : 0.f;
-    v.y = ok ? v.y : 0.f;
-    const double ar = double(u.x), ai = double(u.y), br = double(v.x), bi = double(v.y);
-    const double nn = ar * ar + ai * ai;
-    local.value[0] += nn;
-    // Explicit exact expressions avoid contraction residue in a*b-b*a.
-    local.value[1] += Exact ? nn : br * br + bi * bi;
-    local.value[2] += Exact ? nn : ar * br + ai * bi;
-    local.value[3] += Exact ? 0.0 : ar * bi - ai * br;
-    const double re = br - ar, im = bi - ai;
-    local.value[4] += re * re + im * im;
-    // Accumulate <x, q-x> directly. Subtracting the two large moments
-    // <x,q> and <x,x> loses the small component needed for recentering.
-    if constexpr (Centered) {
-      local.value[5] += ar * re + ai * im;
-      local.value[6] += ar * im - ai * re;
-    }
+    native_codec::add_moment<Exact, Centered>(local, u, v);
   });
   finish_quality_partial<Centered ? Reduction::kCenteredFields : 5, true>(local, partial);
   return;

@@ -204,29 +204,33 @@
   }
 
 
-  void submit_certificate(const NativeBatchSlot& slot, std::size_t base, float bound,
-                          bool encoded_preview, hipStream_t queue) {
-    if (blocks > 32 || base + slot.count > batch_width ||
-        (base + slot.count) * blocks * sizeof(Reduction) > batch_scratch.bytes)
+  native_codec::BatchQuality quality_output(std::size_t base, std::size_t count) {
+    if (blocks > native_codec::BatchQuality::kChunks || base + count > batch_width ||
+        (base + count) * blocks * sizeof(Reduction) > batch_scratch.bytes)
       throw std::logic_error("compqsim: invalid native certificate geometry");
+    return {static_cast<Reduction*>(batch_scratch.data) + base * blocks, preview.device + base};
+  }
+
+  void submit_certificate(const NativeBatchSlot& slot, std::size_t base, float bound,
+                          hipStream_t queue) {
     WorkerInputs inputs;
     for (std::size_t i = 0; i < slot.count; ++i) {
-      if (encoded_preview || slot.lengths[i])
+      if (slot.lengths[i])
         inputs.original[i] = reinterpret_cast<const float2*>(slot.sources[i]);
     }
     // Both workspace layouts submit AoS native packets. The gather and
     // decode buffers stay live until the host consumes every worker report.
-    auto* dst = static_cast<Reduction*>(batch_scratch.data) + base * blocks;
+    const auto dst = quality_output(base, slot.count);
     hipLaunchKernelGGL(worker_moments, dim3(blocks, slot.count), dim3(kThreads), 0, queue,
-                       inputs, reinterpret_cast<const float2*>(slot.decoded.data), n, dst);
+                       inputs, reinterpret_cast<const float2*>(slot.decoded.data), n, dst.partials);
     checked(hipGetLastError(), "native preview moments");
     hipLaunchKernelGGL(certify_worker, dim3(1, slot.count), dim3(32), 0, queue,
-                       dst, blocks, preview.device + base, slot.packet(0),
+                       dst.partials, blocks, dst.reports, slot.packet(0),
                        slot.requirements.packet_stride, bound, unsigned(n * sizeof(float2)));
     checked(hipGetLastError(), "native preview certificate");
   }
 
-  void collect_certificates(std::size_t streams) {
+  void collect_certificates(std::size_t streams, bool fused) {
     const auto started = Clock::now();
     const auto width = blocks_per_slot(batch_width);
     std::size_t submitted = 0;
@@ -234,7 +238,7 @@
       auto& block = prepared[i];
       const auto index = block.packet_index;
       if (index < 0) continue;
-      const auto& slot = *batch_slots[i / width];
+      auto& slot = *batch_slots[i / width];
       if (std::size_t(index) >= slot.count || slot.lengths[index] > slot.requirements.packet_stride)
         throw std::logic_error("compqsim: invalid prepared packet extent");
       ++submitted;
@@ -259,6 +263,12 @@
         q.tail.value[1] = m[5] - a*m[0];
         q.tail.value[2] = m[6] - b*m[0];
       } else {
+        // Only the direct cancellation check needs an amplitude vector.
+        if (fused) {
+          slot.codec.submit_decompression(slot.packet(index), &slot.lengths[index],
+                                          slot.decoded_plane(index), 1, block.bound);
+          slot.codec.finish_decompression();
+        }
         const auto* decoded = reinterpret_cast<const float2*>(slot.decoded_plane(index));
         if (workspace_layout == WorkspaceLayout::kSoA)
           hipLaunchKernelGGL((chunk_residuals<WorkspaceLayout::kSoA>), dim3(blocks), dim3(kThreads),
@@ -351,7 +361,9 @@
     }
 
     checked(hipEventRecord(encode_ready.event, stream), "record native encode producer");
-    const bool preview_geometry = native_values == 2 * std::size_t{1u << 16};
+    const bool preview_geometry = native_values == 2 * compression::kNativeChunkAmplitudes;
+    if (preview_geometry && blocks != native_codec::BatchQuality::kChunks)
+      throw std::logic_error("compqsim: native quality workspace does not match chunk count");
     std::size_t streams = 0;
     for (std::size_t worker=0; worker<batch_slots.size(); ++worker) {
       auto& slot = batch_slots[worker];
@@ -360,14 +372,11 @@
       checked(hipStreamWaitEvent(slot->worker.handle, encode_ready.event, 0),
               "order native encode after producer");
       const auto* source = prepare_native_input(*slot);
-      auto* reconstruction = preview_geometry
-          ? static_cast<float*>(slot->decoded.data) : nullptr;
-      // 抖动网格选择显式传入(此前由作用域对象写 thread_local 且恒开,
-      // 实际生效条件仍为 preview_geometry 非空,与旧行为一致)。
-      slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, reconstruction,
-                                     true, support[worker]);
-      if (preview_geometry)
-        submit_certificate(*slot, worker * per_slot, eb, true, slot->worker.handle);
+      // Small packets still take the explicit decode-and-measure path.
+      const auto quality = preview_geometry ? quality_output(worker * per_slot, slot->count)
+                                            : native_codec::BatchQuality{};
+      slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, nullptr,
+                                     preview_geometry, support[worker], quality);
     }
     double encode_ms = std::max(0.0, elapsed_ms(started) - scan_ms);
     if (streams && after_submit) after_submit(user);
@@ -398,12 +407,12 @@
         const auto validate = Clock::now();
         for (std::size_t worker = 0; worker < batch_slots.size(); ++worker) {
           const auto& slot = *batch_slots[worker];
-          if (slot.count) submit_certificate(slot, worker * per_slot, eb, false, stream);
+          if (slot.count) submit_certificate(slot, worker * per_slot, eb, stream);
         }
         checked(hipStreamSynchronize(stream), "finish decoded packet certificates");
         decode_ms += elapsed_ms(validate);
       }
-      collect_certificates(streams);
+      collect_certificates(streams, preview_geometry);
       for (std::size_t i = 0; i < prepared_count; ++i) {
         auto& block = prepared[i];
         const auto count = block.packet_index >= 0;

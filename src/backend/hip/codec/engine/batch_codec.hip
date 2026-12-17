@@ -1,6 +1,7 @@
 #include "batch_codec.hpp"
 #include "batch_backend.hpp"
 #include "dither_grid.hpp"
+#include "preview_moments.hpp"
 #include "rate_probe.hpp"
 
 #include <hip/hip_runtime.h>
@@ -60,7 +61,9 @@ struct PinnedBuffer {
 // One 32-lane subgroup covers the full directory. Even a malformed
 // directory has at most 32 * 32767 bytes, so its inclusive size fits
 // in 20 bits. The next two 6-bit fields count Rice and invalid entries.
-constexpr unsigned kDirectoryWidth = 32;
+constexpr unsigned kDirectoryWidth = BatchQuality::kChunks;
+static_assert(kDirectoryWidth == 32 &&
+              kDirectoryWidth * batch_chunk_bytes == detail::batch_preview_values * sizeof(float));
 constexpr unsigned kSizeMask = detail::batch_rice_size_mask;
 constexpr unsigned kPackSlots = 2;
 constexpr unsigned kVerifyLanes = 4;
@@ -101,7 +104,7 @@ __device__ inline ChunkPrefix scan_directory(const unsigned short* directory, in
 __global__ void scan_pack_staged(const unsigned char* scratch, unsigned char* packets,
                                  std::size_t input_stride, std::size_t packet_stride,
                                  int bytes, int chunks, float bound, const int* stock,
-                                 int* sizes, bool shifted) {
+                                 int* sizes, bool shifted, BatchQuality quality) {
   constexpr unsigned width = kCopyThreads / kPackSlots;
   const unsigned tid = threadIdx.x, stripe = blockIdx.x * kPackSlots;
   const std::size_t packet = blockIdx.y;
@@ -144,6 +147,11 @@ __global__ void scan_pack_staged(const unsigned char* scratch, unsigned char* pa
     }
   }
   __syncthreads();
+  // Stripe zero has published the header. No other stripe changes the
+  // directory, so the packet report needs no grid-wide barrier.
+  if (!stripe && quality.reports && tid < kDirectoryWidth)
+    finalize_packet<true>(quality.partials, chunks, quality.reports, packets, packet_stride,
+                          bound, bytes);
   const unsigned slot = tid / width;
   const unsigned chunk = stripe + slot;
   if (chunk >= unsigned(chunks) || invalid) return;
@@ -340,15 +348,19 @@ struct BatchCodecF32::Impl {
       throw std::invalid_argument("Batch requires aligned slots, disjoint buffers and a valid count");
   }
 
-  void require_preview(const float* input, const void* packets, const float* preview) const {
-    if (preview && (bytes != int(detail::batch_preview_values * sizeof(float)) ||
+  void require_preview(const float* input, const void* packets, const float* preview,
+                       BatchQuality quality) const {
+    if (bool(quality.partials) != bool(quality.reports))
+      throw std::invalid_argument("Quality requires packet reports and chunk workspace");
+    if ((preview || quality.reports) && (bytes != int(detail::batch_preview_values * sizeof(float)) ||
                     preview == input || static_cast<const void*>(preview) == packets ||
                     (reinterpret_cast<std::uintptr_t>(preview) & 7)))
       throw std::invalid_argument("Encode preview requires full aligned disjoint native slots");
   }
 
   void launch_compression(const float* input, void* packets, std::size_t count, float bound,
-                               float* preview, bool enable_dither_grid, std::uint64_t support) {
+                          float* preview, bool enable_dither_grid, std::uint64_t support,
+                          BatchQuality quality) {
     active = count;
     pending = Pending::compression;
     const auto stride = memory.packet_stride;
@@ -356,16 +368,17 @@ struct BatchCodecF32::Impl {
     auto* scratch_bytes = scratch.as<unsigned char>();
     auto* encoded_offsets = offsets.as<int>();
     auto* models = packet_state.as<int>();
+    const bool measured = preview || quality.reports;
     detail::encode_batch_chunks(input, scratch_bytes, data, bytes, chunks,
                                 memory.input_stride, stride, count, bound, stream, preview,
-                                preview && rice_enabled ? encoded_offsets : nullptr,
-                                preview && predict_enabled ? models : nullptr,
-                                enable_dither_grid, support);
+                                measured && rice_enabled ? encoded_offsets : nullptr,
+                                measured && predict_enabled ? models : nullptr,
+                                enable_dither_grid, support, quality.partials);
     const dim3 stripes((chunks + kPackSlots - 1) / kPackSlots, count);
     scan_pack_staged<<<stripes, kCopyThreads, 0, stream>>>(
         scratch_bytes, data, memory.input_stride, stride, bytes, chunks, bound,
-        preview && rice_enabled ? encoded_offsets : nullptr, static_cast<int*>(mapped_results),
-        preview && enable_dither_grid);
+        measured && rice_enabled ? encoded_offsets : nullptr, static_cast<int*>(mapped_results),
+        measured && enable_dither_grid, quality);
     checked(hipGetLastError());
   }
 
@@ -427,12 +440,13 @@ void BatchCodecF32::submit_compression(const float* input, void* packets, std::s
 
 void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
                                       float bound, float* encoded_preview,
-                                      bool enable_dither_grid, std::uint64_t support) {
+                                      bool enable_dither_grid, std::uint64_t support,
+                                      BatchQuality quality) {
   auto& p = *impl_;
   p.require_submit(input, packets, count);
-  p.require_preview(input, packets, encoded_preview);
+  p.require_preview(input, packets, encoded_preview, quality);
   check_encode_bound(bound);
-  p.launch_compression(input, packets, count, bound, encoded_preview, enable_dither_grid, support);
+  p.launch_compression(input, packets, count, bound, encoded_preview, enable_dither_grid, support, quality);
 }
 
 void BatchCodecF32::finish_compression(std::size_t* lengths, bool defer_invalid_extent) {

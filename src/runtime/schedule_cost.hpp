@@ -33,6 +33,7 @@ inline double pipeline_cost(double count, double load, double gate, double store
 struct Cost {
   double work = 0;
   std::array<double, 2> movement{};  // estimated host traffic, in batches
+  double gate_passes = 0.;  // unhidden volume, before overlap discounts
 };
 
 // A zero successor breaks prefetch. The low consecutive variable Outer
@@ -54,6 +55,14 @@ inline double active_run(std::uint64_t outer, std::uint64_t prior, std::uint64_t
 // weight at 16 device passes per transferred batch. This is a ranking proxy, never an admission cap.
 inline double price(const Cost& cost) {
   return cost.work + 16. * (cost.movement[0] + cost.movement[1]) / 2.;
+}
+
+// A wider workspace may eliminate codec passes while doing more gate
+// work on previously skipped groups. Rank it against the streamed plan
+// under both nominal prices and a stress case that charges one extra
+// pass per additional gate pass. This is a heuristic, not admission.
+inline double wide_price(const Cost& trial, const Cost& streamed) {
+  return price(trial) + std::max(0., trial.gate_passes - streamed.gate_passes);
 }
 
 // Persistent host packets are uploaded into scratch, never counted twice
@@ -159,6 +168,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const auto quote = quotes.try_emplace({s.first_op, s.last_op}, 0.);
     if (quote.second) quote.first->second = native_stage_traffic(s, p.layout, prior) / double(batch_blocks);
     const double passes = quote.first->second;
+    cost.gate_passes += active * batches * passes;
     prior |= inner;
 
     const double room = overlap && i < workspace.narrow_begin ? room_bytes - bank : room_bytes;
@@ -211,11 +221,13 @@ inline ExecutionPlan select(const Circuit& circuit, const Options& options, int 
   if (options.group_qubits || best.config.group_qubits < streamed ||
       circuit.num_qubits <= streamed || best.stages.empty()) return best;
 
-  double minimum = score(best);
+  const auto baseline = estimate(circuit, best, limits, options, ranks, quotes);
+  double minimum = price(baseline);
   for (unsigned cap = streamed + 1; cap <= std::min<unsigned>(ceiling, circuit.num_qubits); ++cap) {
     auto trial = plan(circuit, options, ranks, {}, cap);
     if (trial.config.group_qubits < cap) break;  // rank parallelism limit
-    const double value = score(trial);
+    const auto cost = estimate(circuit, trial, limits, options, ranks, quotes);
+    const double value = wide_price(cost, baseline);
     if (value < minimum) {
       minimum = value;
       best = std::move(trial);

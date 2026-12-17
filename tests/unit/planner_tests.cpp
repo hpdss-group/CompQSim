@@ -737,6 +737,15 @@ TEST_CASE("First-run scheduling prices movement and work on one scale") {
   CHECK(price({120, {0, 0}}) < price({100, {1, 2}}));
 }
 
+TEST_CASE("Wide cuts must pay for extra gate traffic on newly active groups", "[planner]") {
+  using namespace compqsim::schedule_cost;
+  const Cost streamed{100., {}, 30.};
+  CHECK(wide_price({96., {}, 40.}, streamed) > price(streamed));
+  CHECK(wide_price({80., {}, 40.}, streamed) < price(streamed));
+  CHECK(wide_price({99., {}, 25.}, streamed) == 99.);
+  CHECK(wide_price({80., {1., 1.}, 40.}, streamed) > price(streamed));
+}
+
 TEST_CASE("Capacity counts scratch separately and spills are paid on transfer", "[planner]") {
   const compqsim::NativePlanLimits small{0, 32}, full{64ull << 30, 32};
   CHECK(small.group_cap() == 22);

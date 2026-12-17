@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,6 +32,7 @@
 #include "communication/wire_format.hpp"
 #include "compqsim/circuit_validation.hpp"
 #include "compqsim/execution_session.hpp"
+#include "planner/circuit_simplifier.hpp"
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
 #include "runtime/distribution.hpp"
@@ -176,14 +178,28 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         compression::describe_compression_environment();
     if (!env.ok) throw UniformConfigError(env.error);
     runtime_switches = compression::runtime_switches(env);
-    execution_plan = plan(circuit, options, R);
+    // 复用 Planner 的位宽/配置检查(与原规划入口同一配置错误):公共校验
+    // 允许声明远超 63 位的电路,而化简器按位宽分配 O(n) 状态,必须先以
+    // 该检查拒绝超宽电路,避免在规划拒绝之前先做大分配。plan() 随后
+    // 仍会复检(并解析跨 rank 的默认组宽),此处仅提前同一检查。
+    static_cast<void>(resolve_plan_config(options, circuit.num_qubits));
+    // 电路语义化简(纯 CPU 确定性预处理,各 rank 同输入必然同输出):
+    // 化简保持 ops 长度/位置,执行计划、Alias 与验证统一消费化简电路;
+    // 启动摘要仍哈希原始电路 + 由化简电路生成的计划,rank 间原始输入差异
+    // 不被化简掩盖。用户显式提供 template hints 时跳过化简:提示文件的
+    // stage_cuts 与实际执行计划严格绑定,化简改变的阶段边界不在首版重绑。
+    const std::optional<Circuit> simplified_circuit =
+        options.template_hints_path.empty() ? simplify_circuit(circuit) : std::nullopt;
+    const Circuit& effective_circuit =
+        simplified_circuit ? *simplified_circuit : circuit;
+    execution_plan = plan(effective_circuit, options, R);
     const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
-        options, circuit.num_qubits, execution_plan.config.block_qubits,
+        options, effective_circuit.num_qubits, execution_plan.config.block_qubits,
         execution_plan.layout.num_blocks());
     if (!matrix.ok) throw UniformConfigError(matrix.error);
     if (options.codec != "raw" &&
         execution_plan.layout.num_qubits <= 32)
-      orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
+      orbit_masks = pauli_orbit::stage_masks(effective_circuit, execution_plan);
     std::vector<std::size_t> stage_cuts;
     stage_cuts.reserve(execution_plan.stages.size());
     for (const auto& stage : execution_plan.stages)
@@ -226,6 +242,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
             "execution context memory demand exceeds the configured budget");
     }
 #endif
+    // 指纹第一参数故意用原始 circuit(而非化简电路):与下方由化简电路
+    // 生成的 execution_plan 一同哈希,原始输入差异在摘要层不可见化简。
     startup_digest = compression::combine_startup_digest(
         compression::combine_startup_digest(
             plan_fingerprint(circuit, execution_plan, options),

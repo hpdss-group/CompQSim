@@ -17,6 +17,9 @@ CompQSim 以**压缩态为系统主体**：
 ```text
 Circuit(不可变;各 rank 独立构造 —— 一致性是调用前提,
    │        启动摘要 Allreduce 校验全构建执行)
+   │  语义化简(CPU 确定性预处理:已知状态传播消除确定性冗余门,
+   │        P/CX 段异或符号传播证明相位严格抵消;原位替换为 I 保持
+   │        ops 长度/位置;显式 template hints 时跳过)
    │  Planner(mixing 驱动,两遍;条件位留 Outer;确定性纯函数)
    ▼
 ExecutionPlan(StageOp 有序模板,计划拥有局部化数据)
@@ -60,7 +63,7 @@ simulate() 与查询的失败边界（两构建一致）：
 | `include/compqsim/` | 公开接口（MPI-free） | Circuit/Builder/QASM/validate、Options、execution_session、simulate、SimulationResult+RunStats |
 | `src/core/` | 持久布局与索引（不依赖 HIP/MPI/压缩库） | types、StateLayout、拆分/拼接、ws_local_bit、Options::validate |
 | `src/frontend/` | 产出统一 Circuit 的薄前端 | Builder、QASM2 子集、门目录/校验/dump |
-| `src/planner/` | Circuit → ExecutionPlan | mixing/condition 门语义分析、两遍贪心（条件模板）、结构校验与电路覆盖验证 |
+| `src/planner/` | Circuit → ExecutionPlan | 电路语义化简（`circuit_simplifier`：已知状态传播 + P/CX 符号相位抵消，原位 I 替换，执行计划/Alias 统一消费化简电路，启动摘要仍覆盖原始电路）、mixing/condition 门语义分析、两遍贪心（条件模板）、结构校验与电路覆盖验证 |
 | `src/state/` | 逻辑块身份与本地持有集合门面 | CompressedState（publish/retract/for_each_held;初始轮转分布仅用于初始化枚举）、BlockPlacement（初始分布） |
 | `src/compression/` | 编码格式与元数据 | BlockMeta+表示变体、容量上界公式、CompressedBlock（move-only 载荷租约持有者）；`quality/` 为质量矩/账本/组重认证/原子安装唯一模块（含 HIP-free 窗口选择器 `window_encoder`） |
 | `src/memory/` | 本地编码存储唯一权威 | MemoryManager（Host/Device 池、按 run_id 存储集合=唯一块表、容量预约、降级/回收、四口径核算）、DeviceAllocator 接口（HIP 实现在 backend/hip） |

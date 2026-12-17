@@ -97,6 +97,7 @@ set(COMPQSIM_CORE_SOURCES
   src/frontend/qasm_lexer.cpp
   src/frontend/qasm_parser.cpp
   src/memory/memory_manager.cpp
+  src/planner/circuit_simplifier.cpp
   src/planner/gate_semantics.cpp
   src/planner/plan_validation.cpp
   src/planner/planner.cpp
@@ -408,6 +409,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/backend_info_tests.cpp
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
+    tests/unit/circuit_simplifier_tests.cpp
     tests/unit/compression_env_tests.cpp
     tests/unit/device_binding_tests.cpp
     tests/unit/distribution_tests.cpp

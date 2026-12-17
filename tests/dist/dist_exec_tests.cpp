@@ -22,10 +22,12 @@
 
 #include <compqsim/circuit.hpp>
 #include <compqsim/circuit_builder.hpp>
+#include <compqsim/circuit_validation.hpp>
 #include <compqsim/execution_session.hpp>
 #include <compqsim/options.hpp>
 #include <compqsim/qasm.hpp>
 #include <compqsim/simulator.hpp>
+#include "planner/circuit_simplifier.hpp"
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
 #include "communication/mpi_session.hpp"
@@ -96,11 +98,20 @@ Circuit layered_random_circuit(std::size_t n, unsigned layers, unsigned seed) {
   return builder.build();
 }
 
+// simulate() 实际消费的电路:与生产入口一致的语义化简结果
+// (显式 template hints 时生产路径跳过化简)。
+Circuit effective_circuit(const Circuit& circuit, const Options& options) {
+  if (!options.template_hints_path.empty()) return circuit;
+  const auto simplified = compqsim::simplify_circuit(circuit);
+  return simplified ? *simplified : circuit;
+}
+
 // 计划推导:全部组数(M4 起统计为全局归约口径)。executor = group mod R
 // 且驱动强制每块 exactly-once —— 总数吻合即每组恰执行一次;某 Stage 的
 // 组数 ≥ R 时,鸽笼保证 ≥R 个 executor 各实际执行。
 std::uint64_t expected_groups_total(const Circuit& circuit, const Options& options) {
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, world().size);
+  const compqsim::ExecutionPlan p =
+      compqsim::plan(effective_circuit(circuit, options), options, world().size);
   std::uint64_t groups = 0;
   for (const auto& stage : p.stages) {
     const compqsim::BlockGroupIterator it(p.layout, stage.inner);
@@ -205,7 +216,8 @@ TEST_CASE("execution covers each planned group exactly once with exact results",
   options.block_qubits = 3;
   options.group_qubits = 5;  // num_blocks = 64,组数充足(group_count ≥ R)
 
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, w.size);
+  const compqsim::ExecutionPlan p =
+      compqsim::plan(effective_circuit(circuit, options), options, w.size);
   std::uint64_t total_groups = 0;
   std::uint64_t min_groups_per_stage = ~std::uint64_t{0};
   std::vector<std::uint64_t> stage_base;  // 每 Stage 组 id 的起始偏移
@@ -562,6 +574,25 @@ TEST_CASE("persistent concentration beyond every completable path is rejected",
   open.group_qubits = 21;
   auto result = compqsim::simulate(circuit, open);
   CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
+}
+
+TEST_CASE("oversized circuit returns planner width error before simplification",
+          "[dist][config]") {
+  // 64 位电路通过公共校验(声明上限 2^32)但超出 Planner 的 63 位上限:
+  // 生产入口必须在化简前给出原规划配置错误,化简器不得先按位宽分配
+  // O(n) 状态(2^32 位声明时将是 GB 级分配)。
+  const Circuit circuit = CircuitBuilder(64).h(0).build();
+  REQUIRE_NOTHROW(compqsim::validate_circuit(circuit));
+  const Options options;
+  bool rejected = false;
+  try {
+    auto result = compqsim::simulate(circuit, options);
+  } catch (const compqsim::UniformConfigError& error) {
+    rejected = true;
+    CHECK(std::string(error.what()).find("num_qubits must be in [1, 63], got 64") !=
+          std::string::npos);
+  }
+  REQUIRE(rejected);
 }
 
 TEST_CASE("empty shard boundary: blocks fewer than ranks", "[dist][boundary]") {

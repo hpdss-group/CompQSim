@@ -744,14 +744,20 @@ TEST_CASE("cross-card orbit alias resolves its remote owner in queries",
 }
 
 
-TEST_CASE("native phase-template hints preserve the analytic phase state",
+TEST_CASE("phase hints admit no approximate template and tight budget preserves state",
           "[dist][native][phase-template]") {
+  // Scheme B: the FP32 gate-produced phase state is not a bitwise
+  // exact Phase reconstruction, so the hints must not produce any
+  // (approximate) template packet. Analytic accuracy is instead
+  // governed by the fidelity budget, tightened here so the generic
+  // quantization error stays within the FP32 gate tolerance.
   const auto circuit = compqsim::load_qasm2(
       std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/phase.qasm");
   Options options;
   options.codec = "native";
   options.block_qubits = 16;
   options.group_qubits = 18;
+  options.fidelity_error_budget = 1e-7;
   options.template_hints_path =
       std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/phase.hints";
   auto result = compqsim::simulate(circuit, options);
@@ -769,7 +775,7 @@ TEST_CASE("native phase-template hints preserve the analytic phase state",
   CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
   const auto storage = result.storage_summary();
   CHECK(storage.block_count == 16);
-  CHECK(storage.template_blocks > 0);
+  CHECK(storage.template_blocks == 0);
 }
 
 

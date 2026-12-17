@@ -58,4 +58,26 @@ inline unsigned prepare_reflected(const PreparedGate* gates, std::size_t n,
   return 2;
 }
 
+// The mirror pairs of one involution are disjoint. Keep both endpoints
+// and their translations in the same pass, leaving other rows unchanged.
+// Use the number of 2 MiB regions reachable from low bits as a locality
+// proxy. At >= 1024 regions (BW150 crossover), peel four outer pairs.
+inline unsigned schedule_reflected(ReflectedPass p, ReflectedPass (&parts)[3]) {
+  unsigned n = 0;
+  constexpr unsigned region_bit = 18;  // 2 MiB of FP32 complex amplitudes
+  // Only 14 high bits exist. After two strips at most six remain.
+  const int sum = 31 - p.shift;
+  for (int lo = 0; p.shift >= 0 && sum - lo >= 3 && lo < 8; lo += 4) {
+    if (__builtin_popcount(p.other >> region_bit) < 10) break;
+    const auto mask = (15u << lo) | (15u << (sum - lo - 3));
+    if (!(p.other & mask)) continue;
+    parts[n++] = {p.self | ~mask, p.other & mask, p.flip & mask, p.shift};
+    p.self |= mask;
+    p.other &= ~mask;
+    p.flip &= ~mask;
+  }
+  parts[n++] = p;
+  return n;
+}
+
 }  // namespace compqsim::backend::hip

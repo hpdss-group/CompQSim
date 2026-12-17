@@ -506,6 +506,36 @@ TEST_CASE("Reflected permutations handle shears, swaps and translations",
   check(12, ops, 1);
 }
 
+TEST_CASE("Wide reflection scheduling preserves affine bit maps", "[hip][executor][permutation]") {
+  using namespace backend::hip;
+  const auto check = [](ReflectedPass p, unsigned expected) {
+    ReflectedPass parts[3];
+    const auto count = schedule_reflected(p, parts);
+    REQUIRE(count == expected);
+    const auto apply = [](ReflectedPass pass, std::uint32_t x) {
+      auto y = (x & pass.self) ^ pass.flip;
+      for (unsigned i = 0; i < 32; ++i)
+        if ((pass.other >> i) & 1u) y ^= ((x >> (31 - pass.shift - i)) & 1u) << i;
+      return y;
+    };
+    // Zero and the unit vectors determine the entire affine map.
+    for (unsigned bit = 0; bit <= 32; ++bit) {
+      const auto x = bit == 32 ? 0u : 1u << bit;
+      auto y = x;
+      for (unsigned j = 0; j < count; ++j) {
+        CHECK(apply(parts[j], apply(parts[j], x)) == x);
+        y = apply(parts[j], y);
+      }
+      CHECK(y == apply(p, x));
+    }
+  };
+  check({0, ~0u, 0x81000081u, 0}, 3);
+  check({~0u, 0x0fff0000u, 0x08400000u, 4}, 2);
+  check({~0u, 0x07fc0000u, 0, 4}, 1);
+  check({~0u, 0x800f0000u, 0, 0}, 1);
+  check({~0u, 0xfffc0000u, 0, -1}, 1);
+}
+
 TEST_CASE("A narrow rotation tile can beat a single scattered pass", "[hip][executor][fusion]") {
   using namespace backend::hip;
   std::vector<GateOp> ops;

@@ -143,8 +143,15 @@ constexpr unsigned kThreads = 256;
 constexpr unsigned kSmallBatch = 16;
 constexpr unsigned kSmallBatchTiles = 32;
 constexpr unsigned kLargeBatchTiles = 16;
+constexpr unsigned kMaxCompareRows = 128;  // 2048 thread blocks for wide groups.
 constexpr std::size_t kMetadataBytesPerBlock = sizeof(BlockId) + kSmallBatchTiles * sizeof(unsigned);
 constexpr std::size_t kOwnerBytesPerBlock = kBlockAmplitudes * sizeof(float2);
+
+unsigned checked_block_count(std::size_t blocks) {
+  if (blocks > std::numeric_limits<unsigned>::max())
+    throw std::invalid_argument("compqsim: orbit alias group exceeds the slot count limit");
+  return static_cast<unsigned>(blocks);
+}
 
 __device__ inline bool same_scalar(float a, float b) {
   const auto wa=__float_as_uint(a), wb=__float_as_uint(b);
@@ -153,46 +160,48 @@ __device__ inline bool same_scalar(float a, float b) {
 
 template<unsigned Tiles>
 static __global__ void compare(const float2* owners, const float2* mates, const BlockId* owner_ids,
-                               unsigned slot_xor, unsigned local_xor, std::uint64_t parity,
+                               unsigned count, unsigned slot_xor, unsigned local_xor, std::uint64_t parity,
                                unsigned phase, unsigned mate_pivot, unsigned* equal) {
   static_assert(kBlockAmplitudes % (Tiles * kThreads) == 0);
   constexpr unsigned tile_amplitudes = kBlockAmplitudes / Tiles;
-  const unsigned slot = blockIdx.y;
   const unsigned tile = blockIdx.x;
-  const auto flag = std::size_t(slot) * Tiles + tile;
-  if (mate_pivot && !(slot & mate_pivot)) {
-    if (!threadIdx.x) equal[flag] = 0;
-    return;
-  }
-  const auto owner = slot ^ slot_xor;
-  const auto first = std::size_t(owner) * kBlockAmplitudes;
-  const auto second = std::size_t(slot) * kBlockAmplitudes;
-  const auto base = owner_ids[owner] << 16;
   const auto start = tile * tile_amplitudes;
-  unsigned mismatch = 0;
-  for (unsigned i = start + threadIdx.x; i < start + tile_amplitudes; i += kThreads) {
-    const auto a = orbit_reload::detail::rotate(owners[first+i], base|i, parity, phase);
-    const auto b = mates[second+(i^local_xor)];
-    mismatch |= !same_scalar(a.x,b.x) || !same_scalar(a.y,b.y);
+  // The XOR partner can belong to any row iteration in the full group.
+  for (std::size_t slot = blockIdx.y; slot < count; slot += gridDim.y) {
+    const auto flag = slot * Tiles + tile;
+    if (mate_pivot && !(slot & mate_pivot)) {
+      if (!threadIdx.x) equal[flag] = 0;
+      continue;
+    }
+    const auto owner = slot ^ slot_xor;
+    const auto first = owner * kBlockAmplitudes;
+    const auto second = slot * kBlockAmplitudes;
+    const auto base = owner_ids[owner] << 16;
+    unsigned mismatch = 0;
+    for (unsigned i = start + threadIdx.x; i < start + tile_amplitudes; i += kThreads) {
+      const auto a = orbit_reload::detail::rotate(owners[first+i], base|i, parity, phase);
+      const auto b = mates[second+(i^local_xor)];
+      mismatch |= !same_scalar(a.x,b.x) || !same_scalar(a.y,b.y);
+    }
+    const auto different = __syncthreads_or(mismatch != 0);
+    if (!threadIdx.x) equal[flag] = !different;
   }
-  const auto different = __syncthreads_or(mismatch != 0);
-  if (!threadIdx.x) equal[flag] = !different;
 }
 
 }  // namespace
 
 Trial::~Trial() { release(); }
 
-std::size_t Trial::estimate_device_bytes(std::size_t blocks, bool owner_snapshot) {
-  return blocks * kMetadataBytesPerBlock +
-         (owner_snapshot ? blocks * kOwnerBytesPerBlock : 0);
+std::size_t Trial::estimate_device_bytes(std::size_t blocks, std::size_t owner_blocks) {
+  if (owner_blocks > blocks)
+    throw std::invalid_argument("compqsim: orbit snapshot exceeds the comparison workspace");
+  return checked_block_count(blocks) * kMetadataBytesPerBlock + owner_blocks * kOwnerBytesPerBlock;
 }
 
-void Trial::reserve(std::size_t blocks, bool owner_snapshot) {
-  if (!blocks) return;
-  const auto count = static_cast<unsigned>(blocks);
-  ensure_metadata(count);
-  if (owner_snapshot) ensure_owner_snapshot(count);
+void Trial::reserve(std::size_t blocks, std::size_t owner_blocks) {
+  estimate_device_bytes(blocks, owner_blocks);
+  ensure_metadata(static_cast<unsigned>(blocks));
+  if (owner_blocks) ensure_owner_snapshot(static_cast<unsigned>(owner_blocks));
 }
 
 bool Trial::enabled() const { return group_xor_ != 0 || slot_xor_ != 0; }
@@ -218,9 +227,10 @@ std::size_t Trial::device_bytes() const {
   return capacity_*kMetadataBytesPerBlock + owner_capacity_*kOwnerBytesPerBlock;
 }
 
-void Trial::observe(std::uint64_t group, const BlockId* ids, unsigned count,
+void Trial::observe(std::uint64_t group, const BlockId* ids, std::size_t blocks,
              const float2* amplitudes, hipStream_t stream) {
   observed_group_ = kNoGroup;
+  const auto count = checked_block_count(blocks);
   if (!enabled() || !count || slot_xor_>=count || !amplitudes) return;
   if (!group_xor_) {
     if (count > capacity_)
@@ -329,13 +339,13 @@ void Trial::compare_live(const float2* owners, const float2* mates, unsigned cou
                   unsigned mate_pivot, hipStream_t stream) {
   // Narrow batches need more tiles per slot to fill the device.
   const unsigned tiles = count <= kSmallBatch ? kSmallBatchTiles : kLargeBatchTiles;
-  const dim3 grid(tiles, count), threads(kThreads);
+  const dim3 grid(tiles, std::min(count, kMaxCompareRows)), threads(kThreads);
   if (tiles == kSmallBatchTiles) {
     hipLaunchKernelGGL((compare<kSmallBatchTiles>),grid,threads,0,stream,owners,mates,
-                       device_ids_,slot_xor_,local_xor_,mask_.parity,mask_.phase,mate_pivot,equal_);
+                       device_ids_,count,slot_xor_,local_xor_,mask_.parity,mask_.phase,mate_pivot,equal_);
   } else {
     hipLaunchKernelGGL((compare<kLargeBatchTiles>),grid,threads,0,stream,owners,mates,
-                       device_ids_,slot_xor_,local_xor_,mask_.parity,mask_.phase,mate_pivot,equal_);
+                       device_ids_,count,slot_xor_,local_xor_,mask_.parity,mask_.phase,mate_pivot,equal_);
   }
   hip_check(hipGetLastError(),"compare live orbit partners");
   host_equal_.resize(count);

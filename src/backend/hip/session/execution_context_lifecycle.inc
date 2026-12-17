@@ -75,7 +75,7 @@
         structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
             structure_capacity_, stream_, template_hints, runtime_switches.dither_key_replay);
       staging_ = std::make_unique<PinnedStaging>(raw_block_bytes_, stream_);
-      orbit_alias_trial_.reserve(profile.alias_blocks, profile.alias_owner_snapshot);
+      orbit_alias_trial_.reserve(profile.alias_blocks, profile.alias_owner_blocks);
       if (profile.alias_reload_bytes) orbit_reload_items_.allocate(profile.alias_reload_bytes);
       if (profile.device_bytes(second_bank) != device_bytes() ||
           profile.host_bytes() != host_bytes())

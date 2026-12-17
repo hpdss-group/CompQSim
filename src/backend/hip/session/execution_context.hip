@@ -162,7 +162,7 @@ NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
       options, block, backend::hip::PlanarCodec::kBaseBatchBlocks, norm_audit, 1, &no_aliases);
   const auto fixed = profile.device_bytes(false) - profile.workspace_bytes;
   return {room > fixed ? room - fixed : 0,
-          backend::hip::orbit_alias::Trial::estimate_device_bytes(1, false),
+          backend::hip::orbit_alias::Trial::estimate_device_bytes(1, 0),
           sizeof(backend::hip::orbit_reload::BatchItem)};
 }
 

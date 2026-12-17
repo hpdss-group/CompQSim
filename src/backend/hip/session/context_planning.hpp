@@ -34,7 +34,7 @@ struct ContextMemoryProfile {
   std::uint64_t alias_device_bytes = 0;
   std::uint64_t alias_reload_bytes = 0;
   std::size_t alias_blocks = 0;
-  bool alias_owner_snapshot = false;
+  std::size_t alias_owner_blocks = 0;
   std::size_t structure_capacity = 0;
   std::uint64_t device_bytes(bool second_bank) const {
     return workspace_bytes * (second_bank ? 2 : 1) + io_bytes +
@@ -93,9 +93,9 @@ inline ContextMemoryProfile estimate_context_profile(
         plan, geometry.workspace, rank_count, orbit_masks);
     if (layout_b == 16) {
       profile.alias_blocks = alias.blocks;
-      profile.alias_owner_snapshot = alias.owner_snapshot;
+      profile.alias_owner_blocks = alias.owner_blocks;
       profile.alias_device_bytes = backend::hip::orbit_alias::Trial::estimate_device_bytes(
-          profile.alias_blocks, profile.alias_owner_snapshot);
+          profile.alias_blocks, profile.alias_owner_blocks);
     }
     if (batch_width >= 2 && alias.reload_blocks) {
       const auto reload_blocks = std::min<std::size_t>(alias.reload_blocks, batch_width);

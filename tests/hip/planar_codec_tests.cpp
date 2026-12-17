@@ -10,10 +10,12 @@
 
 #include <vector>
 #include "backend/hip/codec/engine/batch_codec.hpp"
+#include "backend/hip/codec/native_orbit_alias.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "hip/support/device_test_buffer.hpp"
 #include "hip/support/hip_context.hpp"
 #include "hip/support/native_packet_fixture.hpp"
+#include "support/block_fixture.hpp"
 #include "compression/native_packet.hpp"
 
 namespace {
@@ -69,6 +71,72 @@ void check_bits(const std::vector<C>& a, const std::vector<C>& b) {
   CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(C)) == 0);
 }
 }  // namespace
+
+TEST_CASE("Orbit alias metadata covers 65536 slots and rejects narrowing", "[hip][codec][orbit]") {
+  test::HipContext context;
+  backend::hip::orbit_alias::Trial trial;
+  constexpr std::size_t count = 1u << 16;
+  trial.reserve(count, 0);
+  CHECK(trial.device_bytes() == count * trial.estimate_device_bytes(1, 0));
+  constexpr auto too_many = std::size_t{1} + std::numeric_limits<unsigned>::max();
+  CHECK_THROWS_AS(trial.estimate_device_bytes(too_many, 0), std::invalid_argument);
+  CHECK_THROWS_AS(trial.reserve(too_many, 0), std::invalid_argument);
+}
+
+TEST_CASE("Orbit alias compares global XOR partners across grid rows", "[hip][codec][orbit]") {
+  test::HipContext context;
+  const auto stream = context.stream();
+  constexpr unsigned count = 256;  // Two passes through the 128 comparison rows.
+  constexpr unsigned slot_xor = count - 1;
+  constexpr unsigned n = 1u << 16;
+  DeviceTestBuffer<float2> data(count * n);
+  for (bool cross : {false, true}) {
+    CAPTURE(cross);
+    backend::hip::orbit_alias::Trial trial;
+    trial.reserve(count, cross ? count : 0);
+    CHECK(trial.device_bytes() == trial.estimate_device_bytes(count, cross ? count : 0));
+    const BlockId flip = (cross ? count : 0) | slot_xor;
+    trial.configure({flip << 16, 0, 0, true}, cross, slot_xor, 0);
+    std::vector<BlockId> ids(count);
+    std::vector<compression::CompressedBlock> outputs(count);
+    std::vector<compression::BlockQuality> quality(count);
+    compression::WindowBudgetLedger ledger;
+    ledger.begin_stage({.1L, .2L}, true);
+    REQUIRE(hipMemsetAsync(data.pointer, 0, count * n * sizeof(float2), stream) == hipSuccess);
+    // A matched nonzero pair straddles the row boundary. Only slot 0's final
+    // amplitude has no partner, so slot 255 must retain its Raw block.
+    for (unsigned slot : {0u, 1u, count - 2}) {
+      REQUIRE(hipMemsetAsync(data.pointer + (slot + 1) * n - 1, 0x3f,
+                             sizeof(float2), stream) == hipSuccess);
+    }
+    for (unsigned i = 0; i < count; ++i) {
+      ids[i] = outputs[i].id = i;
+      outputs[i].meta = test::raw_meta(n, n * sizeof(float2));
+    }
+    if (cross) {
+      trial.observe(0, ids.data(), count, data.pointer, stream);
+      ledger.begin_group(true);
+      REQUIRE(trial.finish_group(0, outputs, quality.data(), ledger) == 0);
+      ledger.commit();
+      for (unsigned i = 0; i < count; ++i) ids[i] = outputs[i].id = count + i;
+      REQUIRE(hipMemsetAsync(data.pointer + n - 1, 0, sizeof(float2), stream) == hipSuccess);
+    }
+    trial.observe(cross, ids.data(), count, data.pointer, stream);
+    ledger.begin_group(false);
+    const unsigned first_mate = cross ? 0 : count / 2;
+    REQUIRE(trial.finish_group(cross, outputs, quality.data(), ledger) == count - first_mate - 1);
+    for (unsigned i = 0; i < count; ++i) {
+      CAPTURE(i);
+      const auto& meta = outputs[i].meta;
+      if (i < first_mate || i == count - 1) {
+        CHECK(meta.codec == compression::kCodecRaw);
+      } else {
+        REQUIRE(meta.codec == compression::kCodecOrbitAlias);
+        CHECK(std::get<compression::OrbitAliasParams>(meta.params).owner == count - 1 - i);
+      }
+    }
+  }
+}
 
 TEST_CASE("native BIT/RZE chunks keep their wire representation with or without a tail",
           "[hip][codec][native]") {

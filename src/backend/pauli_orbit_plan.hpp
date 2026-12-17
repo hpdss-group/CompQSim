@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -126,6 +127,8 @@ struct StageAliasSchedule {
   std::uint64_t group_xor = 0;
   std::uint64_t slot_xor = 0;
   std::uint64_t local_xor = 0;
+
+  bool local_pairs() const { return group_order && (group_xor || slot_xor); }
 };
 
 inline StageAliasSchedule stage_alias_schedule(
@@ -138,8 +141,10 @@ inline StageAliasSchedule stage_alias_schedule(
   const bool last_stage = stage_index + 1 == stage_count;
   if ((rank_count == 1 && layout.block_qubits == 16) ||
       (rank_count > 1 && last_stage && location.group_xor == 0)) {
-    // The local comparison kernel uses one grid.y row per block.
-    if (layout.block_qubits == 16 && inner.size() >= 16) return result;
+    // The comparison kernel strides over full-group slots. The count
+    // itself must still be representable by the local trial.
+    if (layout.block_qubits == 16 && inner.size() >= std::numeric_limits<unsigned>::digits)
+      return result;
     result.group_order = true;
   } else if (layout.block_qubits <= 16 && location.group_xor != 0 && interleaved &&
              (rank_count > 1 || layout.block_qubits < 16)) {
@@ -157,7 +162,7 @@ inline StageAliasSchedule stage_alias_schedule(
 // Use the same geometry when pricing candidate plans and admitting the winner.
 struct AliasWorkspaceRequirement {
   std::size_t blocks = 0;
-  bool owner_snapshot = false;
+  std::size_t owner_blocks = 0;  // only cross-group comparisons need original amplitudes
   std::size_t reload_blocks = 0;
 };
 
@@ -171,7 +176,7 @@ inline AliasWorkspaceRequirement alias_workspace_requirement(
     // Standalone contexts without stage masks need the conservative footprint.
     if (b == 16) {
       req.blocks = std::size_t{1} << (workspace.qubits - b);
-      req.owner_snapshot = ranks == 1 && workspace.max_groups > 1;
+      if (ranks == 1 && workspace.max_groups > 1) req.owner_blocks = req.blocks;
       req.reload_blocks = req.blocks;
     }
     return req;
@@ -185,9 +190,9 @@ inline AliasWorkspaceRequirement alias_workspace_requirement(
     if (i >= masks->size()) continue;
     const auto schedule = stage_alias_schedule(plan.layout, inner, (*masks)[i], i,
                                                plan.stages.size(), static_cast<int>(ranks), true);
-    if (b == 16 && schedule.group_order && (schedule.group_xor || schedule.slot_xor)) {
+    if (b == 16 && schedule.local_pairs()) {
       req.blocks = std::max(req.blocks, blocks);
-      req.owner_snapshot |= schedule.group_xor != 0;
+      if (schedule.group_xor) req.owner_blocks = std::max(req.owner_blocks, blocks);
       may_reload = true;
     }
     may_reload |= schedule.cross_card;

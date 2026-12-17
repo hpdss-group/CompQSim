@@ -680,6 +680,29 @@ TEST_CASE("Single-bank plans cannot claim overlap even with consecutive active g
 }
 #endif
 
+TEST_CASE("Local aliases span multiple grid rows without reserving an entire wide owner", "[planner]") {
+  using namespace compqsim::pauli_orbit;
+  for (unsigned inner : {15u, 16u, 17u, 20u}) {
+    ExecutionPlan p;
+    p.layout = compqsim::StateLayout(17 + inner, 16);
+    p.stages.resize(2);
+    p.stages.front().inner = {16};
+    auto& wide = p.stages.back().inner;
+    for (unsigned q = 16; q < 16 + inner; ++q) wide.push_back(q);
+    const auto flip = std::uint64_t{1} << (15 + inner);
+    const std::vector<Mask> masks{{flip, 0, 0, true}, {flip, 0, 0, true}};
+    for (int ranks : {1, 2, 3}) {
+      const auto schedule = stage_alias_schedule(p.layout, wide, masks.back(), 1, 2, ranks, true);
+      CHECK(schedule.local_pairs());
+      CHECK(schedule.slot_xor == (flip >> 16));
+      const auto req = alias_workspace_requirement(p, compqsim::workspace_shape(p), ranks, &masks);
+      CHECK(req.blocks == (std::size_t{1} << inner));
+      CHECK(req.owner_blocks == (ranks == 1 ? 2 : 0));
+      CHECK(req.reload_blocks == req.blocks);
+    }
+  }
+}
+
 TEST_CASE("Alias admission reserves owners and only later reloads across ranks", "[planner]") {
   using namespace compqsim::pauli_orbit;
   ExecutionPlan p;
@@ -692,18 +715,18 @@ TEST_CASE("Alias admission reserves owners and only later reloads across ranks",
   std::vector<Mask> masks{{1u << 18, 0, 0, true}, {1u << 16, 0, 0, true}};
   const auto single = alias_workspace_requirement(p, workspace, 1, &masks);
   CHECK(single.blocks == 8);
-  CHECK(single.owner_snapshot);
+  CHECK(single.owner_blocks == 2);
   CHECK(single.reload_blocks == 16);
   for (unsigned ranks : {2, 3, 5}) {
     const auto remote = alias_workspace_requirement(p, workspace, ranks, &masks);
     CHECK(remote.blocks == 0);
-    CHECK_FALSE(remote.owner_snapshot);
+    CHECK(remote.owner_blocks == 0);
     CHECK(remote.reload_blocks == 16);
   }
   masks = {{}, {}, {1u << 17, 0, 0, true}};
   const auto last = alias_workspace_requirement(p, workspace, 2, &masks);
   CHECK(last.blocks == 16);
-  CHECK_FALSE(last.owner_snapshot);
+  CHECK(last.owner_blocks == 0);
   CHECK(last.reload_blocks == 0);
 }
 

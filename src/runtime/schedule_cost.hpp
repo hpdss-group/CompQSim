@@ -111,7 +111,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   };
   if (workspace.qubits >= std::numeric_limits<std::uint64_t>::digits - 3 ||
       !reserve(alias.blocks, limits.metadata_per_block) ||
-      !reserve(alias.owner_snapshot ? alias.blocks : 0, std::uint64_t{8} << b) ||
+      !reserve(alias.owner_blocks, std::uint64_t{8} << b) ||
       !reserve(std::min(alias.reload_blocks, batch_blocks), limits.reload_per_block) ||
       !reserve(1, std::uint64_t{8} << workspace.qubits)) {
     cost.work = std::numeric_limits<double>::infinity();
@@ -141,11 +141,16 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const double groups = std::ceil(all_groups / ranks);
     const double share = groups / all_groups;
     const auto outer = ((std::uint64_t{1} << p.layout.num_qubits) - (std::uint64_t{1} << b)) & ~inner;
-    const auto flip = masks[i].known ? masks[i].flip & outer : 0;
+    const auto schedule = !first.exact
+        ? pauli_orbit::stage_alias_schedule(p.layout, s.inner, masks[i], i, p.stages.size(),
+                                            static_cast<int>(ranks), true)
+        : pauli_orbit::StageAliasSchedule{};
+    const bool paired = schedule.local_pairs() || schedule.cross_card;
+    const auto flip = schedule.group_xor ? masks[i].flip & outer : 0;
     const double live = std::ldexp(1., support.projected_bits(inner | ((std::uint64_t{1} << b) - 1)));
     const double active = std::ceil(live * share);
     // Without a second bank every group must drain before the next reload.
-    const auto run = overlap ? std::min(active, active_run(outer, prior, ranks == 1 ? flip : 0))
+    const auto run = overlap ? std::min(active, active_run(outer, prior, schedule.group_order ? flip : 0))
                              : 1.;
     const double moved = i ? moved_fraction(previous_outer, outer, ranks) : 0.;
     previous_outer = outer;
@@ -156,8 +161,6 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const double passes = quote.first->second;
     prior |= inner;
 
-    const bool paired = lossy && masks[i].known && (masks[i].flip >> b) &&
-                        (ranks == 1 || flip || i + 1 == p.stages.size());
     const double room = overlap && i < workspace.narrow_begin ? room_bytes - bank : room_bytes;
     for (auto j = s.first_op; j < s.last_op; ++j) support.apply(circuit.ops[j]);
     const auto shape = support.shape(b);
@@ -181,7 +184,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
              shape.block_bits == p.layout.num_qubits - b;
     reload_passes = direct ? 2. : simple ? 1. : 4.;
     for (unsigned k = 0; k < 2; ++k) {
-      const auto packet = packets.estimate(shape, w, paired, paired && flip, k);
+      const auto packet = packets.estimate(shape, w, paired, schedule.group_xor != 0, k);
       const double exchange = moved * (previous_payload[k] + headers) / ranks;
       const double spill = pool[k].advance(share * packet.resident, packet.group, room,
                                            packet.temporary);

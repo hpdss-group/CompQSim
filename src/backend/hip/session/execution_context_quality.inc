@@ -32,7 +32,7 @@
     // 纯检测:预算快照不在此处创建(未启用 alias 的有损组也须建账,
     // 统一在随后的 begin_group 内按 lossy 与否创建)。
     if (cross_card_alias_ || !orbit_alias_trial_.enabled()) return;
-    orbit_alias_trial_.observe(group,ids,unsigned(count),workspace_view().aos,stream_);
+    orbit_alias_trial_.observe(group,ids,count,workspace_view().aos,stream_);
     report_ledger();
   }
 

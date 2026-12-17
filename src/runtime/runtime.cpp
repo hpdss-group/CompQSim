@@ -28,17 +28,16 @@ void check_host_budget(const Options& options,
   if (block_count > budget / memory::kBlockMetaOverheadBytes)
     throw_invalid("host memory budget exceeded by block metadata");
   const auto meta_overhead = block_count * memory::kBlockMetaOverheadBytes;
-  const auto total_required = [&] {
-    return manager.host_usage().occupied_bytes(pending_bytes, meta_overhead);
-  };
-  if (total_required() <= budget) {
+  if (manager.host_usage().occupied_bytes(pending_bytes, meta_overhead) <= budget) {
     return;
   }
   // 超限:回收 Host 池空闲保留后复查(设备空闲与 Host 预算无关)。
   manager.reclaim_idle(false);
-  if (const memory::HostUsage host = manager.host_usage(); total_required() > budget) {
+  const auto host = manager.host_usage();
+  const auto required = host.occupied_bytes(pending_bytes, meta_overhead);
+  if (required > budget) {
     throw_invalid("host memory budget exceeded: required " +
-                  std::to_string(total_required() >> 20) + " MiB (in-use " +
+                  std::to_string(required >> 20) + " MiB (in-use " +
                   std::to_string(host.reserved_in_use >> 20) + " + idle " +
                   std::to_string(host.reserved_idle_retained >> 20) + " + external " +
                   std::to_string(host.external_bytes >> 20) + " + pending " +

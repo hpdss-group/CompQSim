@@ -65,12 +65,11 @@ struct CompressionStageConfig {
 };
 
 // Compression orchestration counters, readable without parsing log output.
-// stock_*/structure_rejected count since the last take_trial_quality()
+// stock_* count since the last take_trial_quality()
 // (that call resets them); budget_windows is the stage-cumulative ledger
 // commit count.
 struct CompressionCounters {
   std::uint64_t budget_windows = 0;
-  std::uint64_t structure_rejected = 0;
   std::uint64_t stock_prepared = 0;
   std::uint64_t stock_committed = 0;
   std::uint64_t stock_discarded = 0;

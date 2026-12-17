@@ -99,19 +99,10 @@ void PlanarCodec::skip_prepared(std::size_t index) {
   p.skip_prepared(index);
 }
 
-void PlanarCodec::configure_live_quote_screen(std::size_t real_bytes) {
-  impl_->live_quote_screen_limit=real_bytes;
-  impl_->live_quote_screen_skipped=false;
-}
-
-bool PlanarCodec::live_quote_screen_skipped() const {
-  return impl_->live_quote_screen_skipped;
-}
-
 void PlanarCodec::discard_budget_packet() {
   auto& p=*impl_;
   // Discarding an already-consumed (or already-discarded) quote is a
-  // no-op: screened stock quotes may retire the prepared state before
+  // no-op: a discarded stock quote may retire the prepared state before
   // the structure-wins path runs. Only a partially consumed quote is an
   // error.
   if (p.current_prepared || (p.next_prepared && p.next_prepared < p.prepared_count))

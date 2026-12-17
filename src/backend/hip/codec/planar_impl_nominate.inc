@@ -48,48 +48,6 @@
     if (!normalize_bound(double(std::sqrt(3.L * density)), seed)) return {};
     (void)seed;
 
-    const auto screen_live_quote = [&](RateNomination plan) {
-      if (!live_quote_screen_limit || !(plan.half>0.f)) return plan;
-      RateInputWindow views{};
-      for (std::size_t i = 0; i < inputs.size(); ++i)
-        views.blocks[i] = {inputs[i].aos, inputs[i].real, inputs[i].imaginary};
-      constexpr auto offset = RateInputWindow::capacity * sizeof(int);
-      const auto records = 4 * inputs.size();
-      if (scratch.bytes < offset + records * sizeof(unsigned))
-        throw std::logic_error("compqsim: insufficient native rate probe scratch");
-      auto* topology = static_cast<int*>(scratch.data);
-      auto* sampled_bytes = reinterpret_cast<unsigned*>(static_cast<char*>(scratch.data) + offset);
-      std::array<unsigned, 4 * Width> measured{};
-      native_codec::detail::submit_rate_probe(views, static_cast<unsigned>(inputs.size()),
-                                         plan.half, topology, sampled_bytes, stream,
-                                         n, workspace_layout == WorkspaceLayout::kAoS);
-      checked(hipMemcpyAsync(measured.data(), sampled_bytes, records * sizeof(unsigned),
-                             hipMemcpyDeviceToHost, stream), "read rate probe bytes");
-      checked(hipStreamSynchronize(stream), "finish native window rate probe");
-
-      long double estimated=0., variance=0.;
-      for (std::size_t i=0; i<inputs.size(); ++i) {
-        long double sum=0., squares=0.;
-        for (unsigned j=0; j<4; ++j) {
-          const long double bytes=measured[4*i+j];
-          sum+=bytes;
-          squares+=bytes*bytes;
-        }
-        // Four stratified chunks sample the block's 4096-scalar chunks;
-        // each sample represents num_chunks/4 chunks (8 at 2^16). Keep the
-        // raw cap and count only the common outer envelope in the
-        // estimated lower side.
-        const long double chunks_per_sample =
-            std::max(1.L, static_cast<long double>(2 * n / 4096) / 4.L);
-        estimated+=std::min(chunks_per_sample*sum,static_cast<long double>(n*sizeof(float2)));
-        variance+=(4.L/3.L)*std::max(0.L,squares-sum*sum/4.L);
-      }
-      const auto lower=estimated+compression::kEnvelopePrefixSize*inputs.size()
-          -16.L*std::sqrt(variance);
-      plan.screened=lower>live_quote_screen_limit;
-      return plan;
-    };
-
     const long double q_lower = window_budget.norm_lo;
     const long double nominal_cap = target * energy * q_lower;
     const long double error_cap = std::min(nominal_cap, unified_window_budget);
@@ -102,9 +60,7 @@
     normalize_bound(double(std::sqrt(nominal_cap/support)), safe);
     if (!(error_cap > 0.L) ||
         !normalize_bound(double(std::sqrt(error_cap/second_moment)), half)) return {};
-    // A structure challenger can still be screened at the nominated
-    // pitch, using the ordinary rate estimate as a heuristic only.
-    return screen_live_quote({half, safe});
+    return {half, safe};
   }
 
   bool certify_budget_window() {
@@ -190,7 +146,7 @@
     if (!(error_cap > 0.L) ||
         !normalize_bound(double(std::sqrt(error_cap / second_moment)), half))
       return {};
-    return {half, safe, false};
+    return {half, safe};
   }
 
   // Packs one whole block as a directory + concatenated 2^16-amplitude native

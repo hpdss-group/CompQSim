@@ -336,8 +336,6 @@
   double window_direction_ = 0.;
   compression::WindowBudgetLedger budget_ledger_;
   backend::hip::GatePlanHitCounters gate_plan_hits_{};
-  std::uint64_t unified_structure_rejected_ = 0;
-
   std::optional<stage_fidelity::CertifiedStageLimits> certified_stage_limits() const override {
     return budget_ledger_.certify_balance();
   }

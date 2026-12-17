@@ -225,11 +225,6 @@
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
       return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_scratch);
     });
-    if (plan.screened) {
-      live_quote_screen_skipped = true;
-      reset_raw();
-      return 0;
-    }
     if (!(plan.half > 0.f)) {
       reset_raw();
       return 0;
@@ -521,11 +516,6 @@
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
       return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_scratch);
     });
-    if (plan.screened) {
-      live_quote_screen_skipped = true;
-      reset_raw();
-      return 0;
-    }
     if (!(plan.half > 0.f)) {
       reset_raw();
       return 0;
@@ -868,10 +858,6 @@
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
       return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_scratch);
     });
-    if (plan.screened) {
-      live_quote_screen_skipped=true;
-      return 0;
-    }
     if (!(plan.half > 0.f)) return exact();
     std::array<Reduction, PlanarCodec::kNativeBatchBlocks> density_scans;
     // Both paths use the same AoS density scan. It computes no

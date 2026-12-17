@@ -140,16 +140,12 @@ TEST_CASE("structure candidate quote branches: generic reuse and template discar
         std::printf("STRUCTBRANCH terms=%zu dir=%.2f no-candidate\n", terms, direction);
         continue;
       }
-      planar.configure_live_quote_screen(
-          static_cast<std::size_t>(candidate->structure_bytes));
       (void)planar.prepare_budget_encode_batch(views, budget, nullptr, nullptr);
-      const bool skipped = planar.live_quote_screen_skipped();
       std::vector<std::size_t> sizes;
-      const std::uint64_t quoted =
-          skipped ? 0 : planar.inspect_budget_packet_bytes(views, sizes);
-      std::printf("STRUCTBRANCH terms=%zu dir=%.2f structure=%llu quoted=%llu skipped=%d\n",
+      const std::uint64_t quoted = planar.inspect_budget_packet_bytes(views, sizes);
+      std::printf("STRUCTBRANCH terms=%zu dir=%0.2f structure=%llu quoted=%llu\n",
                   terms, direction, static_cast<unsigned long long>(candidate->structure_bytes),
-                  static_cast<unsigned long long>(quoted), int(skipped));
+                  static_cast<unsigned long long>(quoted));
       const bool used = structure_wins(structure, sizes, unsigned(n));
       std::printf("STRUCTBRANCH terms=%zu dir=%.2f used=%d kind=%s\n", terms, direction, int(used),
                   used ? compqsim::compression::representation_name(structure.at(0).meta.representation) : "-");
@@ -289,9 +285,7 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
   const auto candidate = structure.generate_candidate(views, ids);
   REQUIRE(candidate.has_value());
   CHECK(candidate->structure_bytes == compqsim::compression::kEnvelopePrefixSize + 16u + 2u * 148u);
-  planar.configure_live_quote_screen(static_cast<std::size_t>(candidate->structure_bytes));
   (void)planar.prepare_budget_encode_batch(views, budget, nullptr, nullptr);
-  REQUIRE_FALSE(planar.live_quote_screen_skipped());  // 报价必须真实准备
   std::vector<std::size_t> sizes;
   const std::uint64_t quoted = planar.inspect_budget_packet_bytes(views, sizes);
   REQUIRE(quoted > 0);

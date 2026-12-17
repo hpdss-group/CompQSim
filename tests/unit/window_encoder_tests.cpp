@@ -1,6 +1,6 @@
 // 窗口选择器契约(HIP-free):来源/表示分离、Generic 可证明下界的直接胜出、
-// 精确比价(相等优先 Generic)、整窗证明剪枝(禁止逐块同一余额判断)、
-// 缺包标记 need_generic(绝不伪造 Raw)、固定阶梯(首选→剪枝→全Generic→Raw)。
+// 精确比价(相等优先 Generic)、缺包标记 need_generic(绝不伪造预览)、
+// 固定阶梯(首选→Real 替换 Generic→Raw,胜出精确槽位保持)。
 #include <catch2/catch_test_macros.hpp>
 
 #include <vector>
@@ -131,11 +131,10 @@ TEST_CASE("zero source is direct and raw plan keeps zero slots exact",
   const auto pref = preferred_plan(slots, kB16);
   CHECK(pref.sources[0] == SlotSource::kZero);
   CHECK_FALSE(pref.need_generic[0]);
-  const auto raw = raw_plan(slots);
+  const auto raw = raw_fallback_plan(slots, pref.sources);
   CHECK(raw.sources[0] == SlotSource::kZero);
   CHECK(raw.sources[1] == SlotSource::kRaw);
-  CHECK(raw.rung == 2);
-  CHECK_FALSE(raw.certified);
+  CHECK_FALSE(raw.preview.has_value());
 }
 
 TEST_CASE("certify picks cheaper structure slot and generic elsewhere",
@@ -148,147 +147,87 @@ TEST_CASE("certify picks cheaper structure slot and generic elsewhere",
   slots[1].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 300, 1.L, 0.L);
   slots[1].structure =
       fact(SlotSource::kTemplate, Representation::kStructural, 400, 1.L, 0.L);
-  const auto plan = certify_plan(slots, kB16, ledger);
-  REQUIRE(plan.certified);
-  CHECK(plan.rung == 0);
-  REQUIRE(plan.sources.size() == 2);
+  const auto plan = preferred_plan(slots, kB16);
+  const auto aggregate = certify_sources(slots, plan.sources, ledger);
+  REQUIRE(aggregate.has_value());
   CHECK(plan.sources[0] == SlotSource::kTemplate);
   CHECK(plan.sources[1] == SlotSource::kPlanar);
-  REQUIRE(plan.preview_aggregate.has_value());
-  CHECK(plan.preview_aggregate->n == 2.L);
+  CHECK(aggregate->n == 2.L);
   // 选择只读账本:余额不变。
   CHECK(ledger.balance() == 0.L);
 }
 
-TEST_CASE("selector pruning requires whole-window optimistic proof", "[window-encoder]") {
-  auto ledger = make_ledger();
-  std::vector<SlotCandidates> slots(2);
-  slots[0].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 100, 1.L, 0.L);
-  slots[0].structure =
-      fact(SlotSource::kTemplate, Representation::kStructural, 10, 1.L, 100.0L);
-  slots[1].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 100, 1.L, 0.L);
-  // 固定槽 0 为该结构候选、槽 1 取最有利组合,整窗仍不可接受 ⇒ 可剪枝。
-  CHECK(candidate_is_prunable(slots, 0, *slots[0].structure, ledger));
-  // 无预览矩不可证明 ⇒ 保留。
-  CandidateFact no_preview =
-      fact(SlotSource::kTemplate, Representation::kStructural, 10, 1.L, 0.L, true, false);
-  CHECK_FALSE(candidate_is_prunable(slots, 0, no_preview, ledger));
-  // 精确小误差候选不可剪枝(乐观组合可通过)。
-  const CandidateFact good =
-      fact(SlotSource::kTemplate, Representation::kStructural, 10, 1.L, 0.0L);
-  CHECK_FALSE(candidate_is_prunable(slots, 0, good, ledger));
+TEST_CASE("small amplitudes keep the constant lower-bound honest", "[window-encoder]") {
+  // Production structure geometry starts at b=12, but the selector rule
+  // is geometry-free: at amplitudes=2 the generic lower bound is the
+  // 36 B Raw alternative, so a 44 B Constant may not win directly;
+  // at amplitudes=4 the bound is 47 B and the Constant wins directly.
+  CHECK(quantized_generic_lower_bound_bytes(2u) == std::optional<std::uint64_t>{36});
+  CHECK(quantized_generic_lower_bound_bytes(4u) == std::optional<std::uint64_t>{47});
+  for (const std::uint32_t amplitudes : {2u, 4u}) {
+    std::vector<SlotCandidates> slots(1);
+    slots[0].structure =
+        fact(SlotSource::kTemplate, Representation::kStructural, 44, 1.L, 0.L);
+    const auto plan = preferred_plan(slots, amplitudes);
+    CHECK(plan.need_generic[0] == (amplitudes == 2u));
+    if (amplitudes == 4u) CHECK(plan.sources[0] == SlotSource::kTemplate);
+  }
 }
 
-TEST_CASE("certify prunes to prepared generic when preferred structure fails",
+TEST_CASE("preferred real failure falls back to its prepared generic",
           "[window-encoder]") {
   auto ledger = make_ledger();
   std::vector<SlotCandidates> slots(2);
-  // 槽 0 结构更便宜(184 < 300)但误差巨大;184 B 的 Phase 包在 b=16 不可
-  // 直接胜出下界,真实比价选结构后整窗拒绝,由剪枝改选已备 Generic。
+  // Slot 0: Real is cheaper than Generic but its error busts the window
+  // budget; its Generic packet is already prepared (exact comparison).
   slots[0].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 300, 1.L, 0.L);
-  slots[0].structure =
-      fact(SlotSource::kTemplate, Representation::kStructural, 184, 1.L, 100.0L);
+  slots[0].structure = fact(SlotSource::kReal, Representation::kReal, 200, 1.L, 100.0L);
   slots[1].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 100, 1.L, 0.L);
-  const auto plan = certify_plan(slots, kB16, ledger);
-  REQUIRE(plan.certified);
-  CHECK(plan.rung == 0);
-  CHECK(plan.sources[0] == SlotSource::kPlanar);
-  CHECK(plan.pruned_candidates == 1);
-  REQUIRE(plan.pruned_slots.size() == 1);
-  CHECK(plan.pruned_slots[0] == 0);
+  const auto plan = preferred_plan(slots, kB16);
+  REQUIRE(plan.sources[0] == SlotSource::kReal);
+  CHECK_FALSE(certify_sources(slots, plan.sources, ledger).has_value());
+  // Fixed rung 1: Real -> Generic, everything else unchanged.
+  auto attempt = plan.sources;
+  attempt[0] = SlotSource::kPlanar;
+  const auto aggregate = certify_sources(slots, attempt, ledger);
+  REQUIRE(aggregate.has_value());
+  CHECK(aggregate->error == 0.L);
+  CHECK(ledger.balance() == 0.L);  // certification stays read-only
 }
 
-TEST_CASE("certify marks pruned direct slot need_generic instead of raw",
+TEST_CASE("unusable lossy slots fall to raw while exact winners stay",
           "[window-encoder]") {
   auto ledger = make_ledger();
-  std::vector<SlotCandidates> slots(2);
-  // 槽 0 是 44 B Constant(直接胜出、无 Generic 事实)但预览误差巨大:
-  // 整窗拒绝后剪枝证明它不可能通过,且无现成替代 ⇒ 必须补备 Generic,
-  // 不得整窗 Raw,也不得按零误差蒙混。
+  std::vector<SlotCandidates> slots(4);
+  // Slot 0: exact Constant winner (no generic fact needed).
   slots[0].structure =
-      fact(SlotSource::kTemplate, Representation::kStructural, 44, 1.L, 100.0L);
-  slots[1].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 100, 1.L, 0.L);
-  const auto plan = certify_plan(slots, kB16, ledger);
-  CHECK_FALSE(plan.certified);
-  REQUIRE(plan.pruned_slots.size() == 1);
-  CHECK(plan.pruned_slots[0] == 0);
-  CHECK(plan.need_generic[0]);
-}
-
-TEST_CASE("certify repairs one template from the certified generic baseline",
-          "[window-encoder]") {
-  // 两个模板各自保留都可通过、合在一起超预算:两者都不被整窗乐观证明
-  // 剪枝。修复从全 Generic 基线出发替换单个结构槽(总字节 44+50000)。
-  auto ledger = make_ledger();
-  std::vector<SlotCandidates> slots(2);
-  for (std::size_t i = 0; i < 2; ++i) {
-    slots[i].generic =
-        fact(SlotSource::kPlanar, Representation::kQuantized, 50000, 1.L, 0.L);
-    slots[i].structure =
-        fact(SlotSource::kTemplate, Representation::kStructural, 44, 1.L, 0.15L);
-  }
-  CHECK_FALSE(candidate_is_prunable(slots, 0, *slots[0].structure, ledger));
-  CHECK_FALSE(candidate_is_prunable(slots, 1, *slots[1].structure, ledger));
-  const auto plan = certify_plan(slots, kB16, ledger);
-  REQUIRE(plan.certified);
-  CHECK(plan.rung == 0);
-  REQUIRE(plan.repaired_slots.size() == 1);
-  CHECK(plan.repaired_slots[0] == 0);  // 并列节省取较低槽位
-  CHECK(plan.sources[0] == SlotSource::kTemplate);
-  CHECK(plan.sources[1] == SlotSource::kPlanar);
-  CHECK(plan.expected_bytes[0] + plan.expected_bytes[1] == 50044);
-}
-
-TEST_CASE("certify repair prefers the largest byte saving", "[window-encoder]") {
-  auto ledger = make_ledger();
-  std::vector<SlotCandidates> slots(2);
-  slots[0].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 1000, 1.L, 0.L);
-  slots[0].structure =
-      fact(SlotSource::kTemplate, Representation::kStructural, 900, 1.L, 0.15L);
-  slots[1].generic =
-      fact(SlotSource::kPlanar, Representation::kQuantized, 50000, 1.L, 0.L);
-  slots[1].structure =
-      fact(SlotSource::kTemplate, Representation::kStructural, 44, 1.L, 0.15L);
-  const auto plan = certify_plan(slots, kB16, ledger);
-  REQUIRE(plan.certified);
-  REQUIRE(plan.repaired_slots.size() == 1);
-  CHECK(plan.repaired_slots[0] == 1);  // 节省 49956 > 100,先试槽 1
-  CHECK(plan.sources[0] == SlotSource::kPlanar);
-  CHECK(plan.sources[1] == SlotSource::kTemplate);
-}
-
-TEST_CASE("certify repair without generic previews requests preparation",
-          "[window-encoder]") {
-  auto ledger = make_ledger();
-  std::vector<SlotCandidates> slots(2);
-  for (std::size_t i = 0; i < 2; ++i) {
-    // Generic 已报价但无预览矩:基线不可认证,只能标记补备(不得猜测)。
-    slots[i].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 50000,
-                            1.L, 0.L, true, false);
-    slots[i].structure =
-        fact(SlotSource::kTemplate, Representation::kStructural, 44, 1.L, 0.15L);
-  }
-  const auto plan = certify_plan(slots, kB16, ledger);
-  CHECK_FALSE(plan.certified);
-  CHECK(plan.repaired_slots.empty());
-  CHECK(plan.need_generic[0]);
-  CHECK(plan.need_generic[1]);
-}
-
-TEST_CASE("selector ladder falls back to raw when no preview combination certifies",
-          "[window-encoder]") {
-  auto ledger = make_ledger();
-  std::vector<SlotCandidates> slots(1);
-  slots[0].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 100, 1.L, 100.0L);
-  slots[0].structure =
-      fact(SlotSource::kTemplate, Representation::kStructural, 184, 1.L, 100.0L);
-  const auto plan = certify_plan(slots, kB16, ledger);
-  CHECK_FALSE(plan.certified);
-  const auto generic = generic_plan(slots, ledger);
-  CHECK_FALSE(generic.certified);
-  const auto raw = raw_plan(slots);
-  CHECK(raw.rung == 2);
-  CHECK(raw.sources[0] == SlotSource::kRaw);
+      fact(SlotSource::kTemplate, Representation::kStructural, 44, 1.L, 0.L);
+  // Slot 1: Real wins the byte comparison but neither Real nor its
+  // Generic replacement certifies.
+  slots[1].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 300, 1.L, 100.0L);
+  slots[1].structure = fact(SlotSource::kReal, Representation::kReal, 200, 1.L, 100.0L);
+  // Slot 2: plain Generic, uncertifiable.
+  slots[2].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 100, 1.L, 100.0L);
+  // Slot 3: exact Sparse candidate that lost the byte comparison to
+  // Generic (132 B vs 86 B at b=12); preferred source is Planar, so
+  // the raw rung takes Raw for this slot (no candidate revival).
+  slots[3].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 86, 1.L, 100.0L);
+  slots[3].structure =
+      fact(SlotSource::kTemplate, Representation::kStructural, 132, 1.L, 0.L);
+  const auto plan = preferred_plan(slots, kB12);
+  REQUIRE(plan.sources[0] == SlotSource::kTemplate);
+  REQUIRE(plan.sources[1] == SlotSource::kReal);
+  REQUIRE(plan.sources[3] == SlotSource::kPlanar);
+  CHECK_FALSE(certify_sources(slots, plan.sources, ledger).has_value());
+  auto attempt = plan.sources;
+  attempt[1] = SlotSource::kPlanar;  // rung 1 still fails
+  CHECK_FALSE(certify_sources(slots, attempt, ledger).has_value());
+  const auto raw = raw_fallback_plan(slots, attempt);
+  CHECK(raw.sources[0] == SlotSource::kTemplate);  // exact winner retained
+  CHECK(raw.sources[1] == SlotSource::kRaw);
+  CHECK(raw.sources[2] == SlotSource::kRaw);
+  CHECK(raw.sources[3] == SlotSource::kRaw);  // losing structure not revived
+  CHECK_FALSE(raw.preview.has_value());
 }
 
 TEST_CASE("missing preview can never certify a lossy combination",
@@ -297,10 +236,10 @@ TEST_CASE("missing preview can never certify a lossy combination",
   std::vector<SlotCandidates> slots(1);
   slots[0].generic =
       fact(SlotSource::kPlanar, Representation::kQuantized, 100, 1.L, 0.L, true, false);
-  slots[0].structure = fact(SlotSource::kTemplate, Representation::kStructural, 184, 1.L,
-                             0.L, true, false);
-  const auto plan = certify_plan(slots, kB16, ledger);
-  CHECK_FALSE(plan.certified);
+  slots[0].structure = fact(SlotSource::kTemplate, Representation::kStructural, 90, 1.L,
+                            0.L, true, false);
+  const auto plan = preferred_plan(slots, kB16);
+  CHECK_FALSE(certify_sources(slots, plan.sources, ledger).has_value());
 }
 
 TEST_CASE("selector is deterministic for fixed slots and costs", "[window-encoder]") {
@@ -312,9 +251,9 @@ TEST_CASE("selector is deterministic for fixed slots and costs", "[window-encode
     slots[i].structure =
         fact(SlotSource::kReal, Representation::kReal, 90 + i, 1.L, 0.01L);
   }
-  const auto first = certify_plan(slots, kB12, ledger);
-  const auto second = certify_plan(slots, kB12, ledger);
+  const auto first = preferred_plan(slots, kB12);
+  const auto second = preferred_plan(slots, kB12);
   CHECK(first.sources == second.sources);
-  CHECK(first.certified);
+  CHECK(certify_sources(slots, first.sources, ledger).has_value());
   for (const auto source : first.sources) CHECK(source == SlotSource::kReal);
 }

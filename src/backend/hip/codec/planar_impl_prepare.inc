@@ -493,12 +493,9 @@
 
 
 
-  std::size_t live_quote_screen_limit=0;
-  bool live_quote_screen_skipped=false;
   struct RateNomination {
     float half=0.f;
     float safe=0.f;
-    bool screened=false;
   };
 
   // Shared nomination arithmetic for the batched and single-scan paths:

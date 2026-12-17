@@ -1,7 +1,7 @@
 // HipExecutionContext 分节片段:计数器视图、orbit 别名组配置与终结、组质量切片生命周期与阶段质量。
 // 由 execution_context.hip 在类体内按序包含,不可独立包含。
   CompressionCounters compression_counters() const override {
-    return {budget_ledger_.windows(), unified_structure_rejected_,
+    return {budget_ledger_.windows(),
             structure_stock_stats_.prepared, structure_stock_stats_.committed,
             structure_stock_stats_.discarded};
   }
@@ -154,7 +154,6 @@
   std::vector<compression::BlockQuality> take_trial_quality() override {
     if (banks_->gate_submission_active() || banks_->any_gate_pending())
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
-    unified_structure_rejected_=0;
     structure_stock_stats_={};
     auto result = quality_state_.take();
     report_ledger();

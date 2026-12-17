@@ -3,8 +3,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <random>
+#include <utility>
+#include <vector>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -324,7 +327,6 @@ TEST_CASE("nine-nonzero block is rejected at nomination and falls back exact",
   CHECK(counters.stock_prepared == 1);
   CHECK(counters.stock_committed == 1);
   CHECK(counters.stock_discarded == 0);
-  CHECK(counters.structure_rejected == 0);
 }
 
 namespace {
@@ -437,10 +439,10 @@ TEST_CASE("all-zero window submits no generic streams", "[group-quality]") {
   CHECK(context->stats().native_batched_encode_streams == 0);
 }
 
-TEST_CASE("phase candidate rejected by ledger prepares generic once without rescreening",
+TEST_CASE("inexact phase is rejected at nomination and generic packet is reused",
           "[group-quality]") {
-  // Phase 模板初筛通过但整窗账本拒绝(tiny-budget):采样不得先跳过 Generic
-  // 再在认证失败后反复采样;应直接无采样备 Generic 恰一次并复用其结果。
+  // Phase 图案带尾项而非精确重建:提名期即无 Phase 候选(tiny-budget);
+  // Generic 应恰准备一次并复用其结果,最终零误差包。
   constexpr std::size_t n = 65536;
   const compqsim::compression::TemplateHintRecipe recipe{
       16, {{0xFFF8, 0x1230, {{1, 0.25}, {2, 0.5}, {4, 0.75}}}}};
@@ -538,4 +540,98 @@ TEST_CASE("interleaved contexts keep gate-plan hits separate", "[hip][executor][
   b.context->synchronize();
   CHECK(total_hits(a.context->stats()) == 2 * gates.size());
   CHECK(total_hits(b.context->stats()) == gates.size());
+}
+
+
+
+TEST_CASE("selected real falls back to its prepared generic without reprepare",
+          "[group-quality]") {
+  // Two windows in one group (b=16, four slots). Window 1 is exact
+  // Constant blocks that earn ledger credit. Window 2's dense
+  // pure-real block first wins Real (its own subset allowance spends
+  // the incoming credit a second time), the preferred window then
+  // fails certification, and the fixed rung replaces Real with the
+  // Generic packet already prepared for the exact byte comparison:
+  // exactly one Generic preparation across the whole group, no
+  // discard, and both windows settle once each.
+  constexpr std::size_t n = 65536;
+  compqsim::Options options;
+  options.device_id = 0;
+  options.codec = "native";
+  options.block_qubits = 16;
+  options.group_qubits = 18;
+  options.fidelity_error_budget = 0.001;
+  auto builder = compqsim::CircuitBuilder(18).h(0).cnot(0, 16).cnot(1, 17);
+  const auto planned = compqsim::plan(builder.build(), options, 1);
+  auto context = compqsim::create_execution_context(
+      options, planned, {}, compqsim::compression::RuntimeSwitches{});
+  auto config = make_b16_config(0.001, 4, 4, n);
+  config.offer.direction = 0.1;
+  config.affine.direction = 0.05L;
+  config.affine.slope = 0.1L;
+  std::vector<compqsim::StateAmplitude> const_values(n, {0.002f, 0.f});
+  std::vector<compqsim::StateAmplitude> real_values(n), complex_values(n);
+  double e0 = 0, e1 = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    real_values[i] = {float(int(i % 13) - 6) / 64.f, 0.f};
+    e0 += std::norm(std::complex<double>(real_values[i]));
+    complex_values[i] = {float(int(i % 13) - 6) / 64.f, float(int(i % 7) - 3) / 128.f};
+    e1 += std::norm(std::complex<double>(complex_values[i]));
+  }
+  for (auto& v : real_values) v *= float(1.0 / std::sqrt(e0));
+  for (auto& v : complex_values) v *= float(1.0 / std::sqrt(e1));
+  std::vector<std::byte> payload(n * sizeof(compqsim::StateAmplitude));
+  context->begin_compression_stage(config);
+  upload_raw_block(*context, 0, const_values);
+  upload_raw_block(*context, 1, const_values);
+  upload_raw_block(*context, 2, real_values);
+  upload_raw_block(*context, 3, complex_values);
+  context->begin_group(0);
+  int calls = 0;
+  struct EncodedPair {
+    compqsim::EncodedResult first;
+    compqsim::EncodedResult second;
+  };
+  const auto run_window = [&](std::uint64_t first) {
+    const compqsim::BlockId ids[2] = {first, first + 1};
+    context->prepare_group_encode_batch_for_ids(
+        first, 2, ids, [](void* state) { ++*static_cast<int*>(state); }, &calls);
+    EncodedPair out;
+    out.first = context->encode_block(first, 16);
+    context->persist(out.first,
+                     out.first.meta.payload_len ? payload.data() : nullptr, payload.size());
+    out.second = context->encode_block(first + 1, 16);
+    context->persist(out.second,
+                     out.second.meta.payload_len ? payload.data() : nullptr, payload.size());
+    return out;
+  };
+  const auto w0 = run_window(0);
+  const auto w1 = run_window(2);
+  context->end_group();
+  const auto counters = context->compression_counters();
+  const auto quality = context->take_trial_quality();
+  REQUIRE(quality.size() == 4);
+  // Window 1: exact Constant winners, no Generic preparation at all.
+  CHECK(w0.first.meta.representation ==
+        compqsim::compression::Representation::kStructural);
+  CHECK(w0.second.meta.representation ==
+        compqsim::compression::Representation::kStructural);
+  CHECK(quality[0].moments.e == 0.0);
+  CHECK(quality[1].moments.e == 0.0);
+  // Window 2: the Real slot's final packet is the prepared Generic
+  // (Quantized), not the Real projection that failed certification.
+  CHECK(w1.first.meta.representation ==
+        compqsim::compression::Representation::kQuantized);
+  CHECK(w1.second.meta.representation ==
+        compqsim::compression::Representation::kQuantized);
+  CHECK(quality[2].moments.e > 0.0);
+  CHECK(quality[3].moments.e > 0.0);
+  // Exactly one Generic preparation (the round-1 comparison batch,
+  // reused by the fallback), committed once, never discarded; the
+  // successor callback fired once per window.
+  CHECK(counters.stock_prepared == 1);
+  CHECK(counters.stock_committed == 1);
+  CHECK(counters.stock_discarded == 0);
+  CHECK(counters.budget_windows == 2);
+  CHECK(calls == 2);
 }

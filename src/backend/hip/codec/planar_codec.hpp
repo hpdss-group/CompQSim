@@ -82,8 +82,6 @@ class PlanarCodec {
   // Advance the prepared cursor past an externally provided slot without
   // producing a result; its preview moments join the budget aggregate.
   void skip_prepared(std::size_t index);
-  void configure_live_quote_screen(std::size_t real_bytes);
-  bool live_quote_screen_skipped() const;
   void discard_budget_packet();
   // Outputs the final budget-window moments only on its validated last block.
   PlanarEncodeResult encode_prepared(std::size_t index,

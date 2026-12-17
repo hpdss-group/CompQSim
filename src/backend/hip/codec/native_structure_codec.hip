@@ -6,7 +6,7 @@
 #include "compression/envelope_format.hpp"
 #include "compression/fidelity_policy.hpp"
 #include "compression/native_real_wire.hpp"
-#include "compression/unified_window_budget.hpp"
+#include "compression/quality/moments.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -199,35 +199,28 @@ std::optional<NativeStructureCodec::TemplateCandidate> NativeStructureCodec::gen
   return TemplateCandidate{*bytes, p.templates->candidate_blocks(), views.size()};
 }
 
-std::vector<char> NativeStructureCodec::finish_candidate(
-    const std::vector<std::size_t>& generic_sizes) {
+std::vector<char> NativeStructureCodec::pack_candidates() {
   auto& p=*impl_;
-  std::vector<char> mask(p.encode_blocks_, 0);
-  if (!p.encode_source_) return mask;
+  std::vector<char> available(p.encode_blocks_, 0);
+  if (!p.encode_source_) return available;
   const unsigned blocks=p.encode_blocks_;
-  const bool have_generic=generic_sizes.size()==blocks;
-  // Templates first: a candidate block takes the template route only when
-  // it beats its own generic quote (or no generic quote exists).
-  std::vector<char> templ(blocks, 0);
+  // Templates first: pack every template candidate slot (selection vs
+  // generic is the caller's; at(i) carries its exact quote + preview).
   bool any_template=false;
   for (unsigned i=0;i<blocks;++i) {
-    if (p.templates->candidate(i) &&
-        (!have_generic || p.templates->candidate_bytes(i)<generic_sizes[i])) {
-      templ[i]=1;
+    if (p.templates->candidate(i)) {
+      available[i]=1;
       any_template=true;
     }
   }
-  if (any_template) {
-    pack_templates();
-    for (unsigned i=0;i<blocks;++i) mask[i]=templ[i];
-  }
+  if (any_template) pack_templates();
   // Real second, batched by consecutive runs of Real-nominated blocks
-  // that did not take a template. A run whose encode is infeasible
-  // (raw chunk, pitch or aggregate acceptance) stays generic.
+  // that are not template candidates. A run whose encode is infeasible
+  // (raw chunk, pitch or aggregate acceptance) yields no candidate.
   for (unsigned i=0;i<blocks;) {
-    if (mask[i] || i>=p.real_selected_.size() || !p.real_selected_[i]) { ++i; continue; }
+    if (available[i] || i>=p.real_selected_.size() || !p.real_selected_[i]) { ++i; continue; }
     unsigned end=i+1;
-    while (end<blocks && !mask[end] && end<p.real_selected_.size() && p.real_selected_[end]) ++end;
+    while (end<blocks && !available[end] && end<p.real_selected_.size() && p.real_selected_[end]) ++end;
     Initial subset{};
     for (unsigned k=i;k<end;++k) {
       subset.n+=p.screen_rows_[k].norm;
@@ -236,16 +229,29 @@ std::vector<char> NativeStructureCodec::finish_candidate(
     if (real_codec::encode(p.real_workspace,
                            p.encode_source_+std::size_t(i)*p.amplitudes_, end-i,
                            subset, p.offer, &p.results[i], i)) {
-      // The estimate nominated this run; the actual packed size must
-      // still beat each slot's generic quote (envelope-inclusive).
-      for (unsigned k=i;k<end;++k) {
-        const std::size_t wire =
-            compression::envelope_header_size(p.results[k].meta) +
-            p.results[k].meta.payload_len;
-        if (!have_generic || wire<generic_sizes[k]) mask[k]=1;
-      }
+      for (unsigned k=i;k<end;++k) available[k]=1;
     }
     i=end;
+  }
+  return available;
+}
+
+std::vector<char> NativeStructureCodec::finish_candidate(
+    const std::vector<std::size_t>& generic_sizes) {
+  auto& p=*impl_;
+  std::vector<char> mask(p.encode_blocks_, 0);
+  if (!p.encode_source_) return mask;
+  const unsigned blocks=p.encode_blocks_;
+  const bool have_generic=generic_sizes.size()==blocks;
+  const std::vector<char> available=pack_candidates();
+  // Per-slot byte comparison on exact quotes (template candidate_bytes
+  // and real wire size both equal envelope_header_size+payload_len here).
+  for (unsigned i=0;i<blocks;++i) {
+    if (!available[i]) continue;
+    const std::size_t wire =
+        compression::envelope_header_size(p.results[i].meta) +
+        p.results[i].meta.payload_len;
+    if (!have_generic || wire<generic_sizes[i]) mask[i]=1;
   }
   return mask;
 }
@@ -339,11 +345,11 @@ const PlanarEncodeResult& NativeStructureCodec::at(std::size_t index) const {
 void NativeStructureCodec::decode(const NativeDecodeItem* items,std::size_t count) {
   auto& p=*impl_;
   if (!count || count>p.count) throw std::invalid_argument("compqsim: invalid structure codec reload batch");
-  if (compression::is_real_projection_codec(items[0].meta->codec)) {
+  if (compression::is_real_representation(items[0].meta->representation)) {
     real_codec::decode(p.real_workspace, items, unsigned(count));
     return;
   }
-  if (items[0].meta->codec == compression::kCodecTemplate) {
+  if (items[0].meta->representation == compression::Representation::kStructural) {
     p.templates->decode(items,count);
     return;
   }

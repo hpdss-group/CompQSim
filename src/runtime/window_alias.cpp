@@ -136,11 +136,13 @@ std::vector<compression::AliasProposal> measure_cross_card_candidates(
   std::vector<Candidate> candidates;
   for (std::uint64_t slot = 0; slot < bpg; ++slot) {
     const auto& block = outputs[slot];
-    if (block.meta.codec == compression::kCodecOrbitAlias) continue;
-    const auto previous = compression::envelope_header_size(block.meta) +
-                          block.meta.payload_len;
-    constexpr auto alias_size = compression::kEnvelopePrefixSize +
-                                compression::kOrbitAliasParamsBytes;
+    if (block.meta.representation == compqsim::compression::Representation::kAlias) continue;
+    // 测量前便宜筛选(实际包大小):精确报价统一口径;无净字节收益的
+    // 候选不进入 Owner 重建测量。质量只来自后续实际重建测量。
+    const auto previous = compression::exact_packet_bytes(block.meta);
+    compression::BlockMeta alias_meta;
+    alias_meta.representation = compression::Representation::kAlias;
+    const auto alias_size = compression::envelope_header_size(alias_meta);
     if (previous <= alias_size) continue;
     const BlockId owner_id = it.block_id(group, slot) ^ cross_card.block_xor;
     const compression::CompressedBlock* owner = nullptr;
@@ -156,7 +158,7 @@ std::vector<compression::AliasProposal> measure_cross_card_candidates(
                        std::to_string(owner_id));
       owner = found->second;
     }
-    if (owner->meta.codec == compression::kCodecOrbitAlias) continue;
+    if (owner->meta.representation == compqsim::compression::Representation::kAlias) continue;
     if (owner->meta.amplitude_count != amps) continue;
     candidates.push_back({static_cast<std::size_t>(slot), owner_id, owner,
                           previous - alias_size});

@@ -59,9 +59,9 @@ void initialize_state(CompressedState& state, const Options& options,
     block.meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
     // Initialization is exact and outside the stage budget. A zero marker avoids
     // materializing all empty blocks without introducing unbudgeted compression.
-    if (id != 0 && options.codec != compression::kCodecRaw) {
+    if (id != 0 && options.codec != "raw") {
       check_host_budget(options, 0, 1);
-      block.meta.codec = compression::kCodecZero;
+      block.meta.representation = compqsim::compression::Representation::kZero;
       block.meta.params = compression::ZeroParams{};
     } else {
       block.meta.payload_len = static_cast<std::uint32_t>(layout.block_bytes());

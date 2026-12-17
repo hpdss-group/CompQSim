@@ -80,7 +80,7 @@ BlockedRun run_blocked(const Circuit& circuit, const Options& options) {
   initialize_state(state, options, *context);
 
   comm::ExchangeConfig cfg;
-  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
+  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, compqsim::compression::representation_for_options_codec(options.codec),
                                                 p.layout.block_qubits);
   comm::MpiBlockExchange exchange(cfg);
   { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler,
@@ -178,7 +178,7 @@ TEST_CASE("multi-stage blocked run re-materializes written-back blocks", "[runti
   }
 
   comm::ExchangeConfig cfg;
-  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
+  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, compqsim::compression::representation_for_options_codec(options.codec),
                                                 p.layout.block_qubits);
   comm::MpiBlockExchange exchange(cfg);
   { const compqsim::WindowScheduler scheduler(state.shard_size()); compqsim::execute_distributed(p, state, options, *context, exchange, scheduler,
@@ -331,7 +331,7 @@ TEST_CASE("failing execution leaves committed state intact", "[runtime][raw]") {
   sabotaged.stages[1].ops[0].effects[0] = effect;
 
   comm::ExchangeConfig cfg;
-  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, options.codec,
+  cfg.message_bound = comm::message_upper_bound(options.aggregate_bytes, compqsim::compression::representation_for_options_codec(options.codec),
                                                 full.layout.block_qubits);
   comm::MpiBlockExchange exchange(cfg);
   auto context = compqsim::create_execution_context(options, full, {}, compqsim::compression::RuntimeSwitches{});
@@ -371,7 +371,7 @@ TEST_CASE("device spill respects host budget; persistent check rejects overflow"
   std::vector<StateAmplitude> after(p.layout.block_amplitudes());
   state.for_each_held([&](compqsim::BlockId id, const auto& block) {
     CAPTURE(id);
-    REQUIRE(block.meta.codec == "raw");
+    REQUIRE(block.meta.representation == compqsim::compression::Representation::kRaw);
     std::memcpy(after.data(), state.host_materialize(id), p.layout.block_bytes());
     CHECK(after[0] == (id == 0 ? StateAmplitude(1.0f, 0.0f)
                                : StateAmplitude(0.0f, 0.0f)));

@@ -33,7 +33,7 @@ void put_le(std::byte* data, std::uint64_t value, unsigned width) {
 // Structurally valid native AoS envelope; bitstream decoding is tested on HIP.
 cf::CompressedBlock interleaved_block(std::uint64_t id) {
   cf::BlockMeta meta;
-  meta.codec = cf::kCodecNative;
+  meta.representation = cf::Representation::kQuantized;
   meta.amplitude_count = 4096;
   const double eb = double(0.000001f);
   meta.params = cf::InterleavedParams{eb};
@@ -90,7 +90,7 @@ std::vector<std::byte> chunked_payload(float first_bound, float second_bound) {
 
 cf::CompressedBlock chunked_block(std::uint64_t id, float first_bound, float second_bound) {
   cf::BlockMeta meta;
-  meta.codec = cf::kCodecNative;
+  meta.representation = cf::Representation::kQuantized;
   meta.amplitude_count = 1u << 17;
   meta.params = cf::InterleavedParams{double(std::max(first_bound, second_bound))};
   const auto payload = chunked_payload(first_bound, second_bound);
@@ -111,9 +111,9 @@ cf::CompressedBlock real_dither_block(std::uint64_t id, std::uint32_t amplitudes
   const std::uint32_t raw = amplitudes * 4;
   const float bound = 1.0f / 1024;
   cf::BlockMeta meta;
-  meta.codec = cf::kCodecReal;
+  meta.representation = cf::Representation::kReal;
   meta.amplitude_count = amplitudes;
-  meta.params = cf::InterleavedParams{double(bound)};
+  meta.params = cf::RealParams{double(bound)};
   meta.payload_len = 16 + 4 * chunks;
   auto block = mem::make_block(id, meta, std::byte{0}, meta.payload_len);
   auto* bytes = mem::MemoryManager::instance().host_write(block.payload, meta.payload_len);
@@ -140,25 +140,32 @@ std::vector<const cf::CompressedBlock*> ptrs_of(const std::vector<cf::Compressed
 
 }  // namespace
 
-TEST_CASE("active packet formats preserve their wire ids and envelope sizes", "[wire]") {
-  constexpr struct { const char* codec; std::uint8_t id; std::size_t bytes; } formats[] = {
-      {"raw", 0, 20}, {"native", 3, 28}, {"zero", 6, 20}, {"index_template", 10, 20},
-      {"real_projection", 11, 28}, {"orbit_alias", 12, 41}};
+TEST_CASE("active packet formats carry v4 wire ids and envelope sizes", "[wire]") {
+  // v4 ids are the Representation enum order; v3 ids (zero=6, template=10,
+  // real=11, alias=12) are retired and must be rejected below.
+  constexpr struct { cf::Representation representation; std::uint8_t id; std::size_t bytes; } formats[] = {
+      {cf::Representation::kRaw, 0, 20}, {cf::Representation::kZero, 1, 20},
+      {cf::Representation::kStructural, 2, 20}, {cf::Representation::kQuantized, 3, 28},
+      {cf::Representation::kReal, 4, 28}, {cf::Representation::kAlias, 5, 41}};
   cf::BlockMeta meta;
   for (const auto& format : formats) {
-    CAPTURE(format.codec);
-    meta.codec = format.codec;
-    CHECK(cf::codec_to_code(meta.codec) == format.id);
-    CHECK(cf::codec_from_code(format.id) == meta.codec);
+    CAPTURE(static_cast<int>(format.representation));
+    meta.representation = format.representation;
+    CHECK(cf::representation_to_code(meta.representation) == format.id);
+    CHECK(cf::representation_from_code(format.id) == meta.representation);
     CHECK(cf::envelope_header_size(meta) == format.bytes);
+    // Exact quote for a prepared packet equals its serialized size.
+    meta.payload_len = 100;
+    CHECK(cf::exact_packet_bytes(meta) == format.bytes + 100);
+    meta.payload_len = 0;
   }
 }
 
-TEST_CASE("wire registry rejects retired codecs and unknown tags", "[wire]") {
-  for (const auto* retired : {"hipsz", "pfpl"})
-    CHECK_THROWS_AS(cf::codec_to_code(retired), std::runtime_error);
-  for (const auto code : {1, 2, 4, 5, 14, 255})
-    CHECK_THROWS_AS(cf::codec_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
+TEST_CASE("wire registry rejects retired v3 ids and unknown tags", "[wire]") {
+  CHECK_THROWS_AS(cf::representation_to_code(static_cast<cf::Representation>(99)),
+                  std::runtime_error);
+  for (const auto code : {6, 10, 11, 12, 99, 255})
+    CHECK_THROWS_AS(cf::representation_from_code(static_cast<std::uint8_t>(code)), std::runtime_error);
 }
 
 TEST_CASE("native metadata rejects incompatible bounds layouts and geometry",
@@ -178,7 +185,7 @@ TEST_CASE("native metadata rejects incompatible bounds layouts and geometry",
   }
   auto bad = good; bad.params = cf::RawParams{};
   CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
-  bad = good; bad.codec = "hipsz";
+  bad = good; bad.representation = static_cast<cf::Representation>(99);
   CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
   bad = good; bad.amplitude_count = 3000;
   CHECK_THROWS_AS(cf::validate_block_meta(bad), std::invalid_argument);
@@ -302,14 +309,14 @@ TEST_CASE("real dither packets validate on the host at b=26..28", "[wire][real]"
 
 TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]") {
   // raw: 13 + 20 + 2^4×8 = 161.
-  CHECK(comm::single_block_upper_bound("raw", 4) == 13 + 20 + 128);
+  CHECK(comm::single_block_upper_bound(cf::Representation::kRaw, 4) == 13 + 20 + 128);
   // The widest lossy envelope is 20 + 8 parameter bytes.
-  CHECK(comm::single_block_upper_bound("native", 1) ==
-        13 + 28 + cf::max_encoded_bytes("native", 1));
-  CHECK(comm::single_block_upper_bound("native", 16) ==
-        13 + 28 + cf::max_encoded_bytes("native", 16));
-  CHECK(comm::message_upper_bound(100, "raw", 4) == 161);
-  CHECK(comm::message_upper_bound(4096, "raw", 4) == 4096);
+  CHECK(comm::single_block_upper_bound(cf::Representation::kQuantized, 1) ==
+        13 + 28 + cf::max_encoded_bytes(cf::Representation::kQuantized, 1));
+  CHECK(comm::single_block_upper_bound(cf::Representation::kQuantized, 16) ==
+        13 + 28 + cf::max_encoded_bytes(cf::Representation::kQuantized, 16));
+  CHECK(comm::message_upper_bound(100, cf::Representation::kRaw, 4) == 161);
+  CHECK(comm::message_upper_bound(4096, cf::Representation::kRaw, 4) == 4096);
 }
 
 TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wire]") {
@@ -317,14 +324,14 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   blocks.push_back(raw_block(0, std::byte{0xA}, 64));
   blocks.push_back(raw_block(0xFFFFFFFFFFFFFFFFULL, std::byte{0xB}, 16));
   cf::CompressedBlock zero;
-  zero.id = 8; zero.meta.codec = cf::kCodecZero; zero.meta.amplitude_count = 4096;
+  zero.id = 8; zero.meta.representation = cf::Representation::kZero; zero.meta.amplitude_count = 4096;
   zero.meta.params = cf::ZeroParams{};
   blocks.push_back(std::move(zero));
   blocks.push_back(interleaved_block(9));
   blocks.push_back(chunked_block(10, 1.0f / 1024, 1.0f / 512));
   cf::CompressedBlock alias;
   alias.id = 11;
-  alias.meta.codec = cf::kCodecOrbitAlias;
+  alias.meta.representation = cf::Representation::kAlias;
   alias.meta.amplitude_count = 1u << 16;
   alias.meta.payload_len = 0;
   alias.meta.params = cf::OrbitAliasParams{7, 0x1234, 9, 2};
@@ -337,7 +344,7 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
 
   REQUIRE(decoded.size() == 6);
   CHECK(decoded[0].id == 0);
-  CHECK(decoded[0].meta.codec == "raw");
+  CHECK(decoded[0].meta.representation == cf::Representation::kRaw);
   CHECK(decoded[0].meta.payload_len == 64);
   CHECK(mem::block_payload_read(decoded[0])[0] == std::byte{0xA});
 
@@ -345,11 +352,11 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
   CHECK(mem::block_payload_read(decoded[1])[decoded[1].meta.payload_len - 1] ==
         std::byte{0xB});
 
-  CHECK(decoded[2].meta.codec == cf::kCodecZero);
+  CHECK(decoded[2].meta.representation == cf::Representation::kZero);
   CHECK(std::holds_alternative<cf::ZeroParams>(decoded[2].meta.params));
 
   CHECK(decoded[3].id == 9);
-  CHECK(decoded[3].meta.codec == "native");
+  CHECK(decoded[3].meta.representation == cf::Representation::kQuantized);
   REQUIRE(std::holds_alternative<cf::InterleavedParams>(decoded[3].meta.params));
   CHECK(std::get<cf::InterleavedParams>(decoded[3].meta.params).error_bound == double(1e-6f));
   CHECK(std::memcmp(mem::block_payload_read(decoded[3]), mem::block_payload_read(blocks[3]), 84) == 0);
@@ -360,7 +367,7 @@ TEST_CASE("message round-trip preserves ids, metadata, params and payload", "[wi
                     blocks[4].meta.payload_len) == 0);
 
   REQUIRE(decoded[5].id == 11);
-  CHECK(decoded[5].meta.codec == cf::kCodecOrbitAlias);
+  CHECK(decoded[5].meta.representation == cf::Representation::kAlias);
   CHECK(decoded[5].meta.payload_len == 0);
   const auto& alias_params = std::get<cf::OrbitAliasParams>(decoded[5].meta.params);
   CHECK(alias_params.owner == 7);
@@ -381,7 +388,7 @@ TEST_CASE("message capacity fits sender admission for Zero and mixed-length pack
     for (std::uint64_t id = 0; id < 8; ++id) {
       cf::CompressedBlock block;
       block.id = id;
-      block.meta.codec = cf::kCodecZero;
+      block.meta.representation = cf::Representation::kZero;
       block.meta.amplitude_count = 4096;
       block.meta.params = cf::ZeroParams{};
       blocks.push_back(std::move(block));

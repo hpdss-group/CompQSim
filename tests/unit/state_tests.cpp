@@ -31,22 +31,25 @@ using compqsim::test::raw_meta;
 
 TEST_CASE("block meta defaults", "[state][format]") {
   const cf::BlockMeta meta;
-  CHECK(meta.codec == cf::kCodecRaw);
+  CHECK(meta.representation == cf::Representation::kRaw);
   CHECK(meta.format_version == cf::kFormatVersion);
   CHECK(std::holds_alternative<cf::RawParams>(meta.params));
 
 
 }
 
-TEST_CASE("max encoded bytes per codec", "[state][format]") {
-  CHECK(cf::max_encoded_bytes("raw", 4) == 128);  // 2^4 × 8
+TEST_CASE("max encoded bytes per representation", "[state][format]") {
+  CHECK(cf::max_encoded_bytes(cf::Representation::kRaw, 4) == 128);  // 2^4 × 8
   // Persisted blocks fall back to Raw; native scratch bounds are separate.
-  for (const auto* codec : {"native", "zero"}) {
-    CHECK(cf::max_encoded_bytes(codec, 1) == 16);
-    CHECK(cf::max_encoded_bytes(codec, 16) == 524288);
+  for (const auto representation :
+       {cf::Representation::kQuantized, cf::Representation::kZero, cf::Representation::kStructural,
+        cf::Representation::kReal}) {
+    CHECK(cf::max_encoded_bytes(representation, 1) == 16);
+    CHECK(cf::max_encoded_bytes(representation, 16) == 524288);
   }
-  for (const auto* codec : {"hipsz", "pfpl", "pfpl_raw", "pfpl_xor", "pcodec", "bogus"})
-    CHECK_THROWS_AS(cf::max_encoded_bytes(codec, 4), std::invalid_argument);
+  CHECK(cf::max_encoded_bytes(cf::Representation::kAlias, 4) == 0);
+  CHECK_THROWS_AS(cf::max_encoded_bytes(static_cast<cf::Representation>(99), 4),
+                  std::invalid_argument);
 }
 
 TEST_CASE("held set: publish, replace, retract, iterate", "[state]") {

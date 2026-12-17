@@ -407,12 +407,12 @@ bool encode(Workspace& workspace, const float2* source, unsigned blocks,
     out = {};
     out.meta.amplitude_count = g.amplitudes;
     if (size.kind == real::zero_block) {
-      out.meta.codec = compression::kCodecZero;
+      out.meta.representation = compqsim::compression::Representation::kZero;
       out.meta.params = compression::ZeroParams{};
     } else {
-      out.meta.codec = compression::kCodecReal;
+      out.meta.representation = compqsim::compression::Representation::kReal;
       out.meta.payload_len = size.stored;
-      out.meta.params = compression::InterleavedParams{double(bound)};
+      out.meta.params = compression::RealParams{double(bound)};
       out.device_payload = p.nested.data + std::size_t(packet_base + i) * g.stride;
       out.stats.native_compress_calls = 1;
       out.stats.native_streams = 1;
@@ -433,13 +433,13 @@ void decode(Workspace& p, const NativeDecodeItem* items, unsigned count) {
     const bool valid_output = p.layout_ == WorkspaceLayout::kAoS
         ? item.output.aos != nullptr
         : item.output.real && item.output.imaginary;
-    if (!compression::is_real_projection_codec(item.meta->codec) || !valid_output ||
+    if (!compression::is_real_representation(item.meta->representation) || !valid_output ||
         item.meta->amplitude_count != g.amplitudes)
       throw std::invalid_argument("compqsim: invalid real-only reload batch");
     if (item.meta->payload_len < wire::minimum_bytes_for(g.amplitudes))
       throw std::invalid_argument("compqsim: truncated real-only reload packet");
     descriptors[i] = {static_cast<const byte*>(item.device_payload), item.meta->payload_len,
-        float(std::get<compression::InterleavedParams>(item.meta->params).error_bound), item.output};
+        float(std::get<compression::RealParams>(item.meta->params).error_bound), item.output};
   }
   pinned::check(hipMemcpyAsync(p.reload.data, descriptors, count * sizeof(Reload),
                               hipMemcpyHostToDevice, queue));

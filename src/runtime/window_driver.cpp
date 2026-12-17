@@ -135,7 +135,7 @@ StageOwnerPricing price_stage_owners(
   }
   if (options.host_memory_budget_mb != 0 && !pricing.requests.empty()) {
     const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
-    // Options.codec 经校验仅 native/raw,二者编码上界恒为整块字节数。
+    // Options.representation 经校验仅 native/raw,二者编码上界恒为整块字节数。
     const std::uint64_t cap = layout.block_bytes();
     std::uint64_t increment = 0;
     for (const auto& [owner, requester] : pricing.requests) {
@@ -413,7 +413,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
 
   // codec 合约由 Options::validate 保证仅 native/raw,故 native 与"受控"恒等;
   // 循环内每 stage 的确切语义由 StageMode 表达,不再层层派生布尔。
-  const bool native_codec = options.codec == compression::kCodecNative;
+  const bool native_codec = options.codec == "native";
   compression::ErrorController controller(native_codec ? options.fidelity_error_budget : 0.,
                                           plan.stages.size(), options.fidelity_strategy);
 

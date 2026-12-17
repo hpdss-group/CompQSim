@@ -25,7 +25,7 @@ using namespace compqsim;
 Options soa_options() {
   Options options;
   options.device_id = 0;
-  options.codec = compression::kCodecNative;
+  options.codec = "native";
   options.block_qubits = 8;
   options.group_qubits = 10;
   options.fidelity_layout = FidelityLayout::kPlanar;
@@ -155,7 +155,7 @@ TEST_CASE("SoA Raw outputs retain bytes while queries and pinned slots are reuse
 
   for (std::uint64_t rank = 0; rank < 4; ++rank) {
     const auto result = context->encode_block(rank, plan.layout.block_qubits);
-    REQUIRE(result.meta.codec == compression::kCodecRaw);
+    REQUIRE(result.meta.representation == compqsim::compression::Representation::kRaw);
     REQUIRE(result.meta.payload_len == count);
     // Reading must not overwrite the unconsumed Raw output's scratch.
     require_bytes(read(*context, input_bytes.size()), input_bytes.data());

@@ -45,10 +45,10 @@ class NativeStructureCodec {
   static std::uint64_t device_bytes(std::size_t capacity, unsigned amplitudes);
   static std::uint64_t host_bytes(std::size_t capacity, unsigned amplitudes);
   void configure(Offer offer, std::size_t stage);
-  // 两步编排(替代旧报价回调,按块选择):generate 只筛选并逐块生成模板
-  // 候选(不打包);上层据候选覆盖报价 generic 后调 finish,逐块比价
-  // (模板/Real/generic)、按类型合批与统计在 codec 内部完成,返回逐块
-  // 结构路由掩码。Context 负责 generic 报价、组预算复核与包处置。
+  // 后端只提供候选事实并执行选中编码(选择/剪枝/阶梯在 HIP-free 的
+  // compression/quality/window_encoder):generate 只筛选并逐块生成模板
+  // 候选(不打包);pack_candidates 打包模板候选并编码 Real 提名运行,
+  // 返回逐槽结构候选可用性(at(i) 为该槽精确报价与预览质量的来源)。
   struct TemplateCandidate {
     std::uint64_t structure_bytes = 0;  // envelope-inclusive, candidate blocks only
     std::size_t candidate_blocks = 0;
@@ -56,10 +56,11 @@ class NativeStructureCodec {
   };
   std::optional<TemplateCandidate> generate_candidate(
       const std::vector<ConstComplexView>& views, const BlockId* ids);
-  // generic_sizes[i] is the envelope-inclusive generic quote for block i
-  // (empty when generic preparation was screened away). Returns the
-  // per-block structure mask: 1 = consume at(i) (template/real/zero),
-  // 0 = consume the generic prepared packet for that slot.
+  // 打包全部结构候选(模板候选槽 + Real 提名运行中编码成功槽),不作
+  // generic 比价;返回逐槽可用性掩码。选择由上层选择器完成。
+  std::vector<char> pack_candidates();
+  // 兼容入口(测试直接使用):在 pack_candidates 之上按 generic 精确报价
+  // 逐槽比价,返回结构掩码。生产路径不经此入口(选择器统一决策)。
   std::vector<char> finish_candidate(const std::vector<std::size_t>& generic_sizes);
   const PlanarEncodeResult& at(std::size_t index) const;
   void decode(const NativeDecodeItem* items, std::size_t count);

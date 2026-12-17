@@ -54,7 +54,7 @@ struct FakeContext : ExecutionContext {
   void scale_working_set(std::complex<double>) override {}
   EncodedResult encode_block(std::uint64_t, std::uint32_t) override {
     EncodedResult result;
-    result.meta.codec = compqsim::compression::kCodecRaw;
+    result.meta.representation = compqsim::compression::Representation::kRaw;
     result.meta.payload_len = 8192;
     return result;
   }

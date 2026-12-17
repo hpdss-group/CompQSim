@@ -6,7 +6,7 @@
 
 #include "compression/block_format.hpp"
 #include "compression/stage_fidelity.hpp"
-#include "compression/window_budget_ledger.hpp"
+#include "compression/quality/budget_ledger.hpp"
 
 namespace compqsim::compression {
 
@@ -42,5 +42,25 @@ struct AliasApplyResult {
 AliasApplyResult apply_alias_proposals(
     std::vector<CompressedBlock>& outputs, BlockQuality* quality_slice,
     const std::vector<AliasProposal>& proposals, WindowBudgetLedger& ledger);
+
+// 冻结组提案:候选增删在冻结后禁止;aggregate 为基线切片质量矩按提案
+// 逐槽替换后的整组聚合(组重认证唯一输入)。冻结本身不修改任何输出。
+struct FrozenGroupProposal {
+  std::vector<AliasProposal> proposals;
+  unified_window::Moments aggregate;
+  bool empty() const noexcept { return proposals.empty(); }
+};
+
+// 由已测量的候选提案与已认证基线切片冻结整组提案(纯计算;非法描述符
+// (槽位越界/乱序/非有限质量)抛 std::logic_error,与安装入口同口径)。
+FrozenGroupProposal freeze_alias_proposal(const std::vector<AliasProposal>& proposals,
+                                          const BlockQuality* baseline_slice,
+                                          std::size_t block_count);
+
+// 冻结提案的整组认证与原子安装(与 apply_alias_proposals 同语义;入参
+// 只能来自 freeze_alias_proposal,防止冻结后增删候选)。
+AliasApplyResult apply_frozen_alias_proposal(
+    std::vector<CompressedBlock>& outputs, BlockQuality* quality_slice,
+    const FrozenGroupProposal& frozen, WindowBudgetLedger& ledger);
 
 }  // namespace compqsim::compression

@@ -34,7 +34,7 @@ struct StagePacketTotals {
   double max_bound = 0.0;
 
   void add(const compression::BlockMeta& meta) {
-    bytes += compression::envelope_header_size(meta) + meta.payload_len;
+    bytes += compression::exact_packet_bytes(meta);
     // Publication-point stream count from the final (post-alias) metadata.
     retained_streams += compression::retained_native_streams(meta);
     if (const auto* stream = std::get_if<compression::InterleavedParams>(&meta.params))

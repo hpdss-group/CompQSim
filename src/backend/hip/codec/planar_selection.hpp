@@ -39,8 +39,8 @@ inline bool native_preview_supported(std::size_t values) {
   return values && values % 4096 == 0;
 }
 
-inline void validate_configuration(const std::string& codec, std::size_t n) {
-  if (codec != compression::kCodecNative)
+inline void validate_configuration(compression::Representation codec, std::size_t n) {
+  if (codec != compqsim::compression::Representation::kQuantized)
     throw std::invalid_argument("compqsim: unknown native codec");
   if (!n || n > std::numeric_limits<std::uint32_t>::max() / sizeof(float2))
     throw std::invalid_argument("compqsim: amplitude count exceeds packet size domain");

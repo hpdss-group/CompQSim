@@ -68,7 +68,7 @@ TEST_CASE("structure candidate quote branches: generic reuse and template discar
       structure.configure(offer, 0);
 
       PlanarCodec planar(n, stream, compqsim::WorkspaceLayout::kAoS,
-                         compqsim::compression::kCodecNative, 4);
+                         compqsim::compression::Representation::kQuantized, 4);
       compqsim::backend::hip::PlanarWindowBudget budget;
       budget.direction = direction;
       budget.norm_lo = 0.9;
@@ -95,18 +95,18 @@ TEST_CASE("structure candidate quote branches: generic reuse and template discar
       const auto mask = structure.finish_candidate(sizes);
       const bool used = !mask.empty() && mask[0];
       std::printf("STRUCTBRANCH terms=%zu dir=%.2f used=%d kind=%s\n", terms, direction, int(used),
-                  used ? structure.at(0).meta.codec.c_str() : "-");
+                  used ? compqsim::compression::representation_name(structure.at(0).meta.representation) : "-");
       if (!used && quoted > 0) {
         found_generic_win = true;
         const auto encoded = planar.encode_prepared(0, nullptr);
-        CHECK(encoded.meta.codec == compqsim::compression::kCodecNative);
+        CHECK(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
         REQUIRE(sizes.size() == 1);
         CHECK(encoded.meta.payload_len + compqsim::compression::kEnvelopePrefixSize ==
               sizes[0]);
       }
       if (used && quoted > 0) {
         found_template_win = true;
-        CHECK(structure.at(0).meta.codec != compqsim::compression::kCodecNative);
+        CHECK(structure.at(0).meta.representation != compqsim::compression::Representation::kQuantized);
         // 上层在模板胜出后丢弃已报价 generic 包(必须可丢弃且不抛)。
         CHECK_NOTHROW(planar.discard_budget_packet());
       }
@@ -155,7 +155,7 @@ TEST_CASE("real projection round-trips at the minimum and maximum structure widt
     REQUIRE(mask.size() == 1);
     REQUIRE(mask[0]);
     const auto& encoded = structure.at(0);
-    REQUIRE(encoded.meta.codec == compqsim::compression::kCodecReal);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kReal);
     CHECK(encoded.meta.amplitude_count == n);
     const compqsim::backend::hip::NativeDecodeItem item{&encoded.meta,
                                                         encoded.device_payload,
@@ -219,7 +219,7 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
   structure.configure(offer, 0);
 
   PlanarCodec planar(n, stream, compqsim::WorkspaceLayout::kAoS,
-                     compqsim::compression::kCodecNative, 4);
+                     compqsim::compression::Representation::kQuantized, 4);
   compqsim::backend::hip::PlanarWindowBudget budget;
   budget.direction = 0.9;
   budget.norm_lo = 0.9;
@@ -230,7 +230,7 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
 
   const auto candidate = structure.generate_candidate(views, ids);
   REQUIRE(candidate.has_value());
-  CHECK(candidate->structure_bytes == 21u + 16u + 2u * 148u);
+  CHECK(candidate->structure_bytes == compqsim::compression::kEnvelopePrefixSize + 16u + 2u * 148u);
   planar.configure_live_quote_screen(static_cast<std::size_t>(candidate->structure_bytes));
   (void)planar.prepare_budget_encode_batch(views, budget, nullptr, nullptr);
   REQUIRE_FALSE(planar.live_quote_screen_skipped());  // 报价必须真实准备
@@ -243,7 +243,7 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
   CHECK_FALSE(mask[0]);
   // 已报价 generic 包完好可复用:编码结果与报价尺寸一致。
   const auto encoded = planar.encode_prepared(0, nullptr);
-  CHECK(encoded.meta.codec == compqsim::compression::kCodecNative);
+  CHECK(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
   REQUIRE(sizes.size() == 1);
   // sizes 按含 InterleavedParams 的长度计价(selffloor:payload + prefix + 8)。
   CHECK(encoded.meta.payload_len + compqsim::compression::kEnvelopePrefixSize +
@@ -293,7 +293,7 @@ TEST_CASE("structure codecs round-trip sparse and phase patterns at actual block
       const auto decode_and_check = [&](NativeStructureCodec& structure,
                                         const compqsim::backend::hip::PlanarEncodeResult& encoded,
                                         const std::vector<C>& values, double tolerance) {
-        REQUIRE(encoded.meta.codec == compqsim::compression::kCodecTemplate);
+        REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kStructural);
         CHECK(encoded.meta.amplitude_count == n);
         DeviceTestBuffer<float2> out_aos(n);
         DeviceTestBuffer<float> out_re(n), out_im(n);
@@ -323,7 +323,7 @@ TEST_CASE("structure codecs round-trip sparse and phase patterns at actual block
         if (worst > tolerance)
           std::printf("STRUCTDECODE bits=%u layout=%d codec=%s plen=%u worst_at=%zu "
                       "actual=%g+%g expected=%g+%g\n",
-                      bits, int(layout), encoded.meta.codec.c_str(),
+                      bits, int(layout), compqsim::compression::representation_name(encoded.meta.representation),
                       encoded.meta.payload_len, worst_at,
                       actual[worst_at].real(), actual[worst_at].imag(),
                       values[worst_at].real(), values[worst_at].imag());
@@ -391,7 +391,7 @@ TEST_CASE("structure codecs round-trip sparse and phase patterns at actual block
         const auto candidate = structure.generate_candidate({view}, ids);
         REQUIRE(candidate.has_value());
         const std::uint64_t term_bytes = 12 + (1 + bits) * 8;
-        CHECK(candidate->structure_bytes == 21u + 16u + term_bytes);
+        CHECK(candidate->structure_bytes == compqsim::compression::kEnvelopePrefixSize + 16u + term_bytes);
         const auto mask = structure.finish_candidate({});
         CHECK(mask.size() == 1);
         CHECK(mask[0]);
@@ -436,7 +436,7 @@ TEST_CASE("real projection packet survives host validation and reload at b=26",
   REQUIRE(mask.size() == 1);
   REQUIRE(mask[0]);
   const auto& encoded = structure.at(0);
-  REQUIRE(encoded.meta.codec == compqsim::compression::kCodecReal);
+  REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kReal);
   REQUIRE(encoded.meta.amplitude_count == n);
   std::vector<std::byte> host_packet(encoded.meta.payload_len);
   REQUIRE(hipMemcpyAsync(host_packet.data(), encoded.device_payload, host_packet.size(),
@@ -563,7 +563,7 @@ TEST_CASE("dense phase fit survives a screen-rejected constant/sparse scan",
   REQUIRE(mask.size() == 1);
   REQUIRE(mask[0]);
   const auto& encoded = structure.at(0);
-  REQUIRE(encoded.meta.codec == compqsim::compression::kCodecTemplate);
+  REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kStructural);
   const compqsim::backend::hip::NativeDecodeItem item{
       &encoded.meta, encoded.device_payload, {decoded.pointer, nullptr, nullptr}};
   structure.decode(&item, 1);
@@ -659,9 +659,9 @@ TEST_CASE("structure candidate selection is per-block in a mixed window",
     const compqsim::BlockId ids[] = {0, 1};
     const auto candidate = structure.generate_candidate(views, ids);
     REQUIRE(candidate.has_value());
-    CHECK(candidate->structure_bytes == 45);
+    CHECK(candidate->structure_bytes == compqsim::compression::kEnvelopePrefixSize + 24u);  // constant packet 24B + envelope prefix
     CHECK(candidate->candidate_blocks == 1);
-    PlanarCodec planar(n, stream, layout, compqsim::compression::kCodecNative, 2);
+    PlanarCodec planar(n, stream, layout, compqsim::compression::Representation::kQuantized, 2);
     compqsim::backend::hip::PlanarWindowBudget budget;
     budget.direction = 0.001;
     budget.norm_lo = 0.9;
@@ -678,7 +678,7 @@ TEST_CASE("structure candidate selection is per-block in a mixed window",
     CHECK(mask[0]);
     CHECK_FALSE(mask[1]);
     const auto& encoded = structure.at(0);
-    REQUIRE(encoded.meta.codec == compqsim::compression::kCodecTemplate);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kStructural);
     CHECK(encoded.meta.payload_len == 24);
     DeviceTestBuffer<float2> decoded(n);
     DeviceTestBuffer<float> decoded_re(n), decoded_im(n);
@@ -700,7 +700,7 @@ TEST_CASE("structure candidate selection is per-block in a mixed window",
     // complex block's prepared packet, and reload it within budget.
     (void)planar.encode_prepared(0, nullptr);
     const auto generic = planar.encode_prepared(1, nullptr);
-    REQUIRE(generic.meta.codec == compqsim::compression::kCodecNative);
+    REQUIRE(generic.meta.representation == compqsim::compression::Representation::kQuantized);
     REQUIRE(generic.meta.payload_len > 0);
     DeviceTestBuffer<std::byte> packet(generic.meta.payload_len);
     REQUIRE(hipMemcpyAsync(packet.pointer, generic.device_payload, packet.count,
@@ -786,7 +786,7 @@ TEST_CASE("real nomination is per-block and independent of phase hints",
     CHECK(mask[0]);
     if (mixed) CHECK_FALSE(mask[1]);
     const auto& encoded = structure.at(0);
-    REQUIRE(encoded.meta.codec == compqsim::compression::kCodecReal);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kReal);
     DeviceTestBuffer<float2> decoded(n);
     const compqsim::backend::hip::NativeDecodeItem item{
         &encoded.meta, encoded.device_payload, {decoded.pointer, nullptr, nullptr}};
@@ -801,7 +801,7 @@ TEST_CASE("real nomination is per-block and independent of phase hints",
     CHECK(residual <= 0.01 * energy);
     if (mixed) {
       PlanarCodec planar(n, stream, compqsim::WorkspaceLayout::kAoS,
-                         compqsim::compression::kCodecNative, 2);
+                         compqsim::compression::Representation::kQuantized, 2);
       compqsim::backend::hip::PlanarWindowBudget budget;
       budget.direction = 0.001;
       budget.norm_lo = 0.9;
@@ -812,7 +812,7 @@ TEST_CASE("real nomination is per-block and independent of phase hints",
       (void)planar.prepare_budget_encode_batch(views, budget, nullptr, nullptr);
       (void)planar.encode_prepared(0, nullptr);
       const auto generic = planar.encode_prepared(1, nullptr);
-      REQUIRE(generic.meta.codec == compqsim::compression::kCodecNative);
+      REQUIRE(generic.meta.representation == compqsim::compression::Representation::kQuantized);
       REQUIRE(generic.meta.payload_len > 0);
       DeviceTestBuffer<std::byte> packet(generic.meta.payload_len);
       REQUIRE(hipMemcpyAsync(packet.pointer, generic.device_payload, packet.count,

@@ -88,15 +88,18 @@ void put_f64(std::vector<std::byte>& out, double v) {
 void write_envelope(std::vector<std::byte>& out, const compression::CompressedBlock& block) {
   compression::validate_block_meta(block.meta);
   put_u64(out, block.id);
-  out.push_back(static_cast<std::byte>(compression::codec_to_code(block.meta.codec)));
+  out.push_back(static_cast<std::byte>(compression::representation_to_code(block.meta.representation)));
   put_u16(out, block.meta.format_version);
   put_u32(out, block.meta.amplitude_count);
   put_u32(out, block.meta.payload_len);
   out.push_back(static_cast<std::byte>(block.meta.scalar_type));
-  if (std::holds_alternative<compression::RawParams>(block.meta.params)) {
-    // raw/template have no parameters.
+  if (std::holds_alternative<compression::RawParams>(block.meta.params) ||
+      std::holds_alternative<compression::StructuralParams>(block.meta.params)) {
+    // raw/structural have no parameters.
   } else if (const auto* stream = std::get_if<compression::InterleavedParams>(&block.meta.params)) {
     put_f64(out, stream->error_bound);
+  } else if (const auto* real = std::get_if<compression::RealParams>(&block.meta.params)) {
+    put_f64(out, real->error_bound);
   } else if (const auto* alias = std::get_if<compression::OrbitAliasParams>(&block.meta.params)) {
     put_u64(out, alias->owner);
     put_u64(out, alias->parity);
@@ -105,7 +108,7 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
   } else if (std::holds_alternative<compression::ZeroParams>(block.meta.params)) {
     // Exact zero marker has no parameters or payload.
   } else {
-    throw_wire("block codec \"" + block.meta.codec + "\" has no wire encoding");
+    throw_wire("block representation has no wire encoding");
   }
   // 载荷字节经 memory 层 Host 访问接口读取(校验租约有效性)。
   if (block.meta.payload_len) {
@@ -116,25 +119,26 @@ void write_envelope(std::vector<std::byte>& out, const compression::CompressedBl
 
 }  // namespace
 
-std::uint64_t single_block_upper_bound(const std::string& codec,
+std::uint64_t single_block_upper_bound(compression::Representation representation,
                                        std::uint32_t block_qubits) {
   // Exact fallback bounds every block without changing its logical partition.
   const std::uint64_t raw_bytes = std::uint64_t{1} << (block_qubits + 3);  // 2^b × 8
   const std::uint64_t block_bound =
-      std::max(compression::max_encoded_bytes(codec, block_qubits), raw_bytes);
-  // 信封参数部分按该 codec 的最大信封取(raw 信封更小,不影响上界)。
+      std::max(compression::max_encoded_bytes(representation, block_qubits), raw_bytes);
+  // 信封参数部分按该表示的最大信封取(raw 信封更小,不影响上界)。
   const std::uint64_t envelope =
-      codec == compression::kCodecOrbitAlias
+      representation == compqsim::compression::Representation::kAlias
           ? compression::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes
-          : (compression::is_lossy_codec(codec)
+          : (compression::is_lossy_representation(representation)
                  ? compression::kEnvelopePrefixSize + compression::kInterleavedParamsBytes
                  : compression::kEnvelopePrefixSize);
   return kMessageHeaderSize + envelope + block_bound;
 }
 
 std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
-                                  const std::string& codec, std::uint32_t block_qubits) {
-  const std::uint64_t single = single_block_upper_bound(codec, block_qubits);
+                                  compression::Representation representation,
+                                  std::uint32_t block_qubits) {
+  const std::uint64_t single = single_block_upper_bound(representation, block_qubits);
   return aggregate_bytes_cap > single ? aggregate_bytes_cap : single;
 }
 
@@ -196,7 +200,7 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     compression::CompressedBlock block;
     block.id = r.u64();
     const std::uint8_t codec_code = r.u8();
-    block.meta.codec = compression::codec_from_code(codec_code);
+    block.meta.representation = compression::representation_from_code(codec_code);
     block.meta.format_version = r.u16();
     if (block.meta.format_version != compression::kFormatVersion) {
       throw_wire("unsupported block format version " +
@@ -205,13 +209,17 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
     block.meta.amplitude_count = r.u32();
     block.meta.payload_len = r.u32();
     block.meta.scalar_type = static_cast<compression::ScalarType>(r.u8());
-    if (block.meta.codec == compression::kCodecRaw || block.meta.codec == compression::kCodecTemplate) {
+    if (block.meta.representation == compqsim::compression::Representation::kRaw) {
       block.meta.params = compression::RawParams{};
-    } else if (block.meta.codec == compression::kCodecZero) {
+    } else if (block.meta.representation == compqsim::compression::Representation::kStructural) {
+      block.meta.params = compression::StructuralParams{};
+    } else if (block.meta.representation == compqsim::compression::Representation::kZero) {
       block.meta.params = compression::ZeroParams{};
-    } else if (compression::is_lossy_codec(block.meta.codec)) {
+    } else if (block.meta.representation == compqsim::compression::Representation::kQuantized) {
       block.meta.params = compression::InterleavedParams{r.f64()};
-    } else if (block.meta.codec == compression::kCodecOrbitAlias) {
+    } else if (block.meta.representation == compqsim::compression::Representation::kReal) {
+      block.meta.params = compression::RealParams{r.f64()};
+    } else if (block.meta.representation == compqsim::compression::Representation::kAlias) {
       compression::OrbitAliasParams alias;
       alias.owner = r.u64();
       alias.parity = r.u64();

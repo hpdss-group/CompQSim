@@ -21,8 +21,8 @@ inline NativeMatrixCheck validate_native_matrix(const Options& options,
                                                 std::uint32_t block_qubits,
                                                 std::uint64_t blocks) {
   NativeMatrixCheck result;
-  if (options.codec == kCodecRaw) return result;
-  if (options.codec != kCodecNative) {
+  if (options.codec == "raw") return result;
+  if (options.codec != "native") {
     result.ok = false;
     result.error = "unsupported codec for native execution: " + options.codec;
     return result;

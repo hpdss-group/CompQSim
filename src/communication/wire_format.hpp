@@ -1,5 +1,5 @@
-// 线格式 v3:块消息的显式序列化(AoS 单载荷;b>16 子包目录)。小端、版本化;
-// 进程内 BlockMeta 原生对象(std::string/variant)不得直接充当协议,
+// 线格式 v4:块消息的显式序列化(AoS 单载荷;b>16 子包目录)。小端、版本化;
+// 进程内 BlockMeta 原生对象不得直接充当协议,
 // 跨进程序列化只经本模块。聚合保持逻辑块边界(核心约定四):一条消息
 // 可含多块,块信封自描述,聚合不改变逻辑块大小、不重新压缩。
 //
@@ -26,7 +26,7 @@ enum class MessageType : std::uint8_t {
 };
 
 constexpr std::uint32_t kWireMagic = 0x51534331;  // "CQS1"(小端读序)
-constexpr std::uint16_t kWireVersion = 3;
+constexpr std::uint16_t kWireVersion = 4;
 
 // 消息头:固定 13 字节(magic u32, version u16, type u8, count u16, payload_len u32)。
 constexpr std::size_t kMessageHeaderSize = 13;
@@ -38,15 +38,16 @@ inline constexpr std::size_t kAliasEnvelopeBytes =
     kMessageHeaderSize + compression::kEnvelopePrefixSize +
     compression::kOrbitAliasParamsBytes;
 
-// 单块包上界 = 消息头 + 信封 + max(Raw 字节, 请求 codec 编码上界)
+// 单块包上界 = 消息头 + 信封 + max(Raw 字节, 请求表示编码上界)
 // (回退载荷是 raw 字节,可超过 原生编码上界 —— 与 runtime 容量校验同式)。
-std::uint64_t single_block_upper_bound(const std::string& codec,
+std::uint64_t single_block_upper_bound(compression::Representation representation,
                                        std::uint32_t block_qubits);
 
 // 消息上界(双覆盖):max(B, 单块包上界)。B 为整条聚合消息
 // 字节上限(含消息头与全部块信封)。
 std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
-                                  const std::string& codec, std::uint32_t block_qubits);
+                                  compression::Representation representation,
+                                  std::uint32_t block_qubits);
 
 // 序列化一条多块消息(块序保持输入序;payload_len 覆盖全部信封+载荷)。
 // blocks 为非拥有指针,仅在本调用内解引用(调用者存储拷入消息即别名

@@ -30,7 +30,7 @@ SourceRetirement::SourceRetirement(CompressedState& state, const StageDistributi
     held_.at(id) = 1;
     // Without a global table (single rank), locally held alias blocks whose
     // owner is also held locally are locally served reads.
-    if (!alias_table && block.meta.codec == compression::kCodecOrbitAlias) {
+    if (!alias_table && block.meta.representation == compqsim::compression::Representation::kAlias) {
       const auto* alias = std::get_if<compression::OrbitAliasParams>(&block.meta.params);
       if (!alias) throw_protocol("source retirement: alias block has no alias parameters");
       if (alias->owner == id || alias->owner >= lifetimes_.size())

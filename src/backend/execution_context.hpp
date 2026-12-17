@@ -27,7 +27,7 @@
 #include "backend/query_context.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
-#include "compression/alias_selection.hpp"
+#include "compression/quality/alias_selection.hpp"
 #include "compression/block_format.hpp"
 #include "compression/compression_env.hpp"
 #include "compression/error_control.hpp"

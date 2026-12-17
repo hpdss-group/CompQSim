@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
   }
   {
     Options options;
-    options.codec = compression::kCodecRaw;
+    options.codec = "raw";
     options.host_memory_budget_mb = 1;
     const StateLayout layout(4, 1);  // 8 blocks of 2 amplitudes (16 bytes)
     const std::uint64_t run_id = communication::allocate_run_id();
@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
   // active cross-card plan must shrink to zero, while footprints grow.
   {
     Options options;
-    options.codec = compression::kCodecRaw;
+    options.codec = "raw";
     options.window_host_budget_mb = 1;  // 参与准入集体(字节预算经参数注入)
     const StateLayout layout(6, 2);  // 16 blocks; iterator inner={2} -> bpg=2, 8 groups
     const std::uint64_t run_id = communication::allocate_run_id();

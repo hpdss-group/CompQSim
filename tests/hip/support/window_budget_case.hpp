@@ -36,7 +36,7 @@ void require_budget_equivalence(Run& a, Run& b) {
   for (compqsim::BlockId id = 0; id < a.state.layout().num_blocks(); ++id) {
     const auto& ma = a.state.read_held(id).meta;
     const auto& mb = b.state.read_held(id).meta;
-    REQUIRE(ma.codec == mb.codec);
+    REQUIRE(ma.representation == mb.representation);
     REQUIRE(ma.scalar_type == mb.scalar_type);
     REQUIRE(ma.amplitude_count == mb.amplitude_count);
     if (const auto* pa = std::get_if<compqsim::compression::InterleavedParams>(&ma.params)) {
@@ -47,7 +47,7 @@ void require_budget_equivalence(Run& a, Run& b) {
     REQUIRE(a.state.read_held(id).meta.payload_len ==
             b.state.read_held(id).meta.payload_len);
     if (ma.payload_len == 0) {
-      REQUIRE(ma.codec == "zero");
+      REQUIRE(ma.representation == compqsim::compression::Representation::kZero);
       continue;  // Zero markers have no payload pointer to compare.
     }
     CHECK(std::memcmp(a.state.host_materialize(id),

@@ -663,7 +663,7 @@ TEST_CASE("demote releases the host lease when the device copy fails",
   REQUIRE(!dev.null());
   compqsim::compression::CompressedBlock block;
   block.id = 7;
-  block.meta.codec = compqsim::compression::kCodecRaw;
+  block.meta.representation = compqsim::compression::Representation::kRaw;
   block.meta.payload_len = 1 * MIB;
   block.meta.params = compqsim::compression::RawParams{};
   block.payload = dev;

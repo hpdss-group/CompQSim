@@ -67,7 +67,7 @@ CompressedState mixed_state(const StateLayout& layout,
       compression::CompressedBlock zero;
       zero.id = id;
       zero.meta = meta;
-      zero.meta.codec = compression::kCodecZero;
+      zero.meta.representation = compqsim::compression::Representation::kZero;
       zero.meta.payload_len = 0;
       zero.meta.params = compression::ZeroParams{};
       state.publish(std::move(zero));
@@ -293,7 +293,7 @@ TEST_CASE("remote alias first query charges cache and destructor releases it",
       compression::CompressedBlock alias;
       alias.id = id;
       alias.meta = raw_meta(layout);
-      alias.meta.codec = compression::kCodecOrbitAlias;
+      alias.meta.representation = compqsim::compression::Representation::kAlias;
       alias.meta.payload_len = 0;
       alias.meta.params = compression::OrbitAliasParams{0, 0, 0, 0};
       state.publish(std::move(alias));
@@ -301,7 +301,7 @@ TEST_CASE("remote alias first query charges cache and destructor releases it",
       compression::CompressedBlock zero;
       zero.id = id;
       zero.meta = raw_meta(layout);
-      zero.meta.codec = compression::kCodecZero;
+      zero.meta.representation = compqsim::compression::Representation::kZero;
       zero.meta.payload_len = 0;
       zero.meta.params = compression::ZeroParams{};
       state.publish(std::move(zero));

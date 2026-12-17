@@ -19,6 +19,7 @@
 
 #include "build_config.hpp"
 #include "communication/mpi_session.hpp"
+#include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "core/errors.hpp"
@@ -27,6 +28,7 @@
 #include "runtime/runtime.hpp"
 #include "runtime/source_retirement.hpp"
 #include "runtime/window_admission.hpp"
+#include "runtime/window_contracts.hpp"
 
 namespace compqsim {
 namespace {
@@ -121,7 +123,7 @@ std::vector<const compression::CompressedBlock*> group_input_blocks(
 
 bool all_zero_inputs(const std::vector<const compression::CompressedBlock*>& blocks) {
   return std::all_of(blocks.begin(), blocks.end(), [](const auto* block) {
-    return block->meta.codec == compression::kCodecZero;
+    return block->meta.representation == compqsim::compression::Representation::kZero;
   });
 }
 
@@ -225,7 +227,7 @@ void publish_outputs(CompressedState& state, const Options& options,
   [[maybe_unused]] std::uint64_t pending_bytes = 0;
   for (const auto& block : outputs) {
     switch (payload_bound_violation(block.meta.payload_len, block_bytes,
-                                    block.meta.codec == compression::kCodecRaw)) {
+                                    block.meta.representation == compqsim::compression::Representation::kRaw)) {
       case PayloadBoundViolation::kCapacity:
         throw_protocol("output block " + std::to_string(block.id) +
                        " payload exceeds capacity bound");
@@ -284,6 +286,12 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
   // A controlled attempt publishes each block once into a fresh candidate.
   // Raw updates the source in place and counts its fixed wire size at commit.
   StagePacketTotals packet_totals;
+  // 阶段计划(共享关系与成本依据):请求计划的唯一事实来源;owner 取包与
+  // 预取依赖均由下文按窗生成的 WindowRequestPlan 驱动,不再独立推导。
+  StagePlan stage_plan;
+  if (cross_card != nullptr) stage_plan.cross_card = *cross_card;
+  stage_plan.capacity_bound = block_bytes;
+  stage_plan.envelope_bytes = communication::kAliasEnvelopeBytes;
     // WindowSchedule receives native group IDs. The single-rank visit
     // ordinal advances independently of the mapped physical group number.
     std::optional<SourceRetirement> source_retirement;
@@ -453,16 +461,18 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       const auto next_cursor = cursor + window.group_count();
       std::vector<compression::CompressedBlock> window_owners;
       if (cross_card && cross_card->active && R > 1 && window.first_group() > 0) {
-        std::vector<std::pair<BlockId, int>> requests;
-        for (std::uint64_t g = window.first_group(); g < window.end_group(); ++g) {
-          if (!owner_from_earlier_window(cross_card, g, window.first_group())) continue;
-          const int requester = window.executor(g);
-          for (std::uint64_t slot = 0; slot < bpg; ++slot)
-            requests.emplace_back(it.block_id(g, slot) ^ cross_card->block_xor, requester);
-        }
-        if (!requests.empty())
+        // 只读请求计划驱动取包:全局远端集合为空时一致跳过交换,
+        // 本地 Owner 读取不进入远端请求(测量端本地解析)。
+        const auto request_plan = build_window_request_plan(
+            stage_plan, it, window, current, bpg, block_bytes, me);
+        if (request_plan.has_remote()) {
+          std::vector<std::pair<BlockId, int>> requests;
+          requests.reserve(request_plan.requests.size());
+          for (const auto& request : request_plan.requests)
+            requests.emplace_back(request.owner, request.requester);
           window_owners = fetch_owner_blocks(destination, *cross_card->distribution, me,
                                              exchange, requests);
+        }
       }
       auto prepare_window = [&] {
         if (next_cursor >= group_count) return;
@@ -489,13 +499,11 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         bool next_needs_owner = false;
         if (cross_card && cross_card->active && R > 1 &&
             next_res.window.first_group() > 0) {
-          for (std::uint64_t g = next_res.window.first_group();
-               g < next_res.window.end_group(); ++g) {
-            if (owner_from_earlier_window(cross_card, g, next_res.window.first_group())) {
-              next_needs_owner = true;
-              break;
-            }
-          }
+          // 预取依赖由同一请求计划记录:仅存在远端 Owner 请求时阻断,
+          // 单纯本地 Owner 读取不阻断输入预取。
+          const auto next_plan = build_window_request_plan(
+              stage_plan, it, next_res.window, current, bpg, block_bytes, me);
+          next_needs_owner = next_plan.blocks_prefetch();
         }
         if (next_res.window.group_count() != 0 && next_res.prefetch_ok &&
             !next_needs_owner) {

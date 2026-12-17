@@ -1,4 +1,4 @@
-#include "compression/unified_window_budget.hpp"
+#include "compression/quality/moments.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "compression/native_packet.hpp"
 #include "compression/envelope_format.hpp"

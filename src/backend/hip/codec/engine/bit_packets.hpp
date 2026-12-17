@@ -22,9 +22,10 @@ constexpr unsigned kBlockBytes = kBlockScalars * sizeof(float);
 constexpr unsigned kChunksPerBlock = kBlockScalars / kChunkScalars;
 constexpr unsigned kNativeHeaderBytes = 16u + 2u * kChunksPerBlock;
 constexpr unsigned kParameterBytes = 8u;
-constexpr unsigned kEnvelopeBytes = 21u;
+// 信封大小不另设常量:模板报价统一用 compression::kEnvelopePrefixSize(20B),
+// 与已准备包精确报价 envelope_header_size(meta)+payload_len 同口径。
 constexpr unsigned kEscape = 1u << 23u;
-static_assert(CS == 16384 && TPB == 512 && kNativeHeaderBytes + kParameterBytes + kEnvelopeBytes == 109u);
+static_assert(CS == 16384 && TPB == 512 && kNativeHeaderBytes + kParameterBytes + 20u == 108u);
 
 enum Kind : unsigned { native_block, raw_block, zero_block };
 

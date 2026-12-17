@@ -13,7 +13,7 @@
 #include <hip/hip_runtime.h>
 
 #include "backend/hip/codec/native_codec_types.hpp"
-#include "compression/unified_window_budget.hpp"
+#include "compression/quality/moments.hpp"
 #include "compression/numeric_bound.hpp"
 
 namespace compqsim::backend::hip {
@@ -34,15 +34,15 @@ class PlanarCodec {
  public:
   // A native codec context bound to a device, block size and selected profile layout.
   PlanarCodec(std::size_t amplitude_count, hipStream_t stream, WorkspaceLayout workspace_layout,
-              const std::string& codec = compression::kCodecNative, std::size_t batch_width = 0);
+              compression::Representation codec = compqsim::compression::Representation::kQuantized, std::size_t batch_width = 0);
   ~PlanarCodec();
   PlanarCodec(const PlanarCodec&) = delete;
   PlanarCodec& operator=(const PlanarCodec&) = delete;
 
   static std::uint64_t estimate_device_bytes(std::size_t amplitude_count, WorkspaceLayout workspace_layout,
-                                              const std::string& codec = compression::kCodecNative, std::size_t batch_width = 0);
+                                              compression::Representation codec = compqsim::compression::Representation::kQuantized, std::size_t batch_width = 0);
   static std::uint64_t estimate_host_bytes(std::size_t amplitude_count, WorkspaceLayout workspace_layout,
-                                          const std::string& codec = compression::kCodecNative, std::size_t batch_width = 0);
+                                          compression::Representation codec = compqsim::compression::Representation::kQuantized, std::size_t batch_width = 0);
   std::uint64_t workspace_bytes() const noexcept;
   std::uint64_t host_workspace_bytes() const noexcept;
   // Exact bypass for callers that already selected Raw.

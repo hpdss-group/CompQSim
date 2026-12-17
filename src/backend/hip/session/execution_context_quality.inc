@@ -8,7 +8,7 @@
 
   void configure_orbit_group_order(const pauli_orbit::Mask& mask, std::uint64_t group_xor,
                                   std::uint64_t slot_xor, std::uint64_t local_xor) override {
-    const bool active = options_.codec==compression::kCodecNative;
+    const bool active = options_.codec=="native";
     orbit_alias_trial_.configure(mask,active ? group_xor : 0,active ? unsigned(slot_xor) : 0,unsigned(local_xor),
                                  layout_b_, static_cast<std::size_t>(block_amplitudes_));
   }
@@ -58,10 +58,13 @@
     if (outputs.empty())
       throw std::logic_error("compqsim: cross-card alias group quality is missing");
     quality_state_.require_finalize_slice(group, outputs.size());
-    // 提案由 driver 生成端直接产出(含 params 与 saved_bytes);整组认证后
-    // 返回应用数,预算拒绝返回 0,非法提案在修改前抛错。
-    const auto result = compression::apply_alias_proposals(
-        outputs, quality_state_.bound_slice_data(), proposals, budget_ledger_);
+    // 提案由 driver 生成端直接产出(含 params 与 saved_bytes);此处先
+    // 以已认证基线切片冻结整组提案(冻结后不再增删),再整组重认证安装;
+    // 预算拒绝返回 0,非法提案在修改前抛错。
+    const auto frozen = compression::freeze_alias_proposal(
+        proposals, quality_state_.bound_slice_data(), outputs.size());
+    const auto result = compression::apply_frozen_alias_proposal(
+        outputs, quality_state_.bound_slice_data(), frozen, budget_ledger_);
     return result.aliases;
   }
 

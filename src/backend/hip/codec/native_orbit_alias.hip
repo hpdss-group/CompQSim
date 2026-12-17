@@ -5,7 +5,7 @@
 
 #include "backend/hip/hip_error.hpp"
 #include "compression/envelope_format.hpp"
-#include "compression/alias_selection.hpp"
+#include "compression/quality/alias_selection.hpp"
 
 namespace compqsim::backend::hip::orbit_reload {
 
@@ -322,7 +322,7 @@ std::size_t Trial::finish_group(
   if (group_xor_ && !(group & pivot_)) {
     owner_quality_.assign(quality_slice, quality_slice+count);
     owner_zero_.clear();
-    for (const auto& block : outputs) owner_zero_.push_back(block.meta.codec==compression::kCodecZero);
+    for (const auto& block : outputs) owner_zero_.push_back(block.meta.representation==compression::Representation::kZero);
     owner_ready_ = true;
     return 0;
   }
@@ -342,11 +342,14 @@ std::size_t Trial::finish_group(
     const auto owner=i^slot_xor_;
     if (owner>=count || (within_group && owner==i)) continue;
     // The comparison marks only mates, so the owner keeps its original codec.
-    const bool zero=within_group ? outputs[owner].meta.codec==compression::kCodecZero
+    const bool zero=within_group ? outputs[owner].meta.representation==compression::Representation::kZero
                                  : owner_zero_[owner];
     const auto& block=outputs[i];
-    const auto previous=compression::envelope_header_size(block.meta)+block.meta.payload_len;
-    const auto cost=compression::kEnvelopePrefixSize+(zero ? 0 : compression::kOrbitAliasParamsBytes);
+    const auto previous=compression::exact_packet_bytes(block.meta);
+    compression::BlockMeta replacement_meta;
+    replacement_meta.representation = zero ? compression::Representation::kZero
+                                           : compression::Representation::kAlias;
+    const auto cost=compression::envelope_header_size(replacement_meta);
     if (previous<=cost) continue;
     compression::AliasProposal proposal;
     proposal.slot = i;
@@ -362,7 +365,8 @@ std::size_t Trial::finish_group(
   }
   if (!within_group) owner_ready_ = false;
   if (proposals.empty()) return 0;
-  return compression::apply_alias_proposals(outputs, quality_slice, proposals, ledger).aliases;
+  const auto frozen = compression::freeze_alias_proposal(proposals, quality_slice, outputs.size());
+  return compression::apply_frozen_alias_proposal(outputs, quality_slice, frozen, ledger).aliases;
 }
 
 void Trial::release() noexcept {

@@ -181,7 +181,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         options, circuit.num_qubits, execution_plan.config.block_qubits,
         execution_plan.layout.num_blocks());
     if (!matrix.ok) throw UniformConfigError(matrix.error);
-    if (options.codec != compression::kCodecRaw &&
+    if (options.codec != "raw" &&
         execution_plan.layout.num_qubits <= 32)
       orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
     std::vector<std::size_t> stage_cuts;
@@ -218,7 +218,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
       const ContextMemoryEstimate estimate = estimate_context_memory(
           options, execution_plan, snapshot,
-          runtime_switches.norm_audit && options.codec == compression::kCodecNative,
+          runtime_switches.norm_audit && options.codec == "native",
           &orbit_masks);
       if (estimate.device_bytes > snapshot.device_room_bytes ||
           estimate.host_bytes > snapshot.host_room_bytes)
@@ -360,7 +360,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     exchange_cfg.packing.max_blocks_per_message = options.aggregate_blocks;
     exchange_cfg.packing.max_message_bytes = options.aggregate_bytes;
     exchange_cfg.message_bound = communication::message_upper_bound(
-        options.aggregate_bytes, options.codec, execution_plan.layout.block_qubits);
+        options.aggregate_bytes, compression::representation_for_options_codec(options.codec),
+        execution_plan.layout.block_qubits);
     communication::MpiBlockExchange exchange(exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);
@@ -376,7 +377,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     // 按全体一致值逐 Stage 记录,与此开关无关。stats() 事后纯本地读取。
     RunStats merged = context->stats();
     merged.performance_collected = kProfiling;
-    if (compression::is_lossy_codec(effective.codec)) {
+    if (compression::is_lossy_representation(
+            compression::representation_for_options_codec(effective.codec))) {
       constexpr std::size_t kDirect = sizeof(kLossySummedStats) / sizeof(kLossySummedStats[0]);
       constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
       std::uint64_t counts[kDirect + kHits];

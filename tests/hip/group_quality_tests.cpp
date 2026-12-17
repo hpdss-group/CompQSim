@@ -185,7 +185,7 @@ TEST_CASE("lossy actual encodes across two groups without alias", "[group-qualit
                                                            state);
     REQUIRE(outputs.size() == it.blocks_per_group());
     for (const auto& block : outputs)
-      CHECK(block.meta.codec != compqsim::compression::kCodecRaw);
+      CHECK(block.meta.representation != compqsim::compression::Representation::kRaw);
   }
   CHECK(context.take_trial_quality().size() == layout.num_blocks());
 }
@@ -318,7 +318,7 @@ TEST_CASE("ledger rejects template candidate and reuses the prepared generic pac
   const auto quality = context->take_trial_quality();
   REQUIRE(quality.size() == 1);
   CHECK(quality[0].moments.e == 0.0);
-  CHECK(encoded.meta.codec == compqsim::compression::kCodecRaw);
+  CHECK(encoded.meta.representation == compqsim::compression::Representation::kRaw);
   CHECK(calls == 1);  // after_submit 恰好一次
   CHECK(counters.budget_windows == 1);
   CHECK(counters.stock_prepared == 1);

@@ -109,7 +109,7 @@ bool GroupOperation::advance(GroupOperation* successor) {
       const std::uint32_t b = it_->layout().block_qubits;
       EncodedResult encoded = context_->encode_block(cursor, b);
       switch (payload_bound_violation(encoded.meta.payload_len, block_bytes_,
-                                      encoded.meta.codec == compression::kCodecRaw)) {
+                                      encoded.meta.representation == compqsim::compression::Representation::kRaw)) {
         case PayloadBoundViolation::kCapacity:
           throw_invalid("encode: payload length " + std::to_string(encoded.meta.payload_len) +
                         " exceeds block capacity " + std::to_string(block_bytes_));

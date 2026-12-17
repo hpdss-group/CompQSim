@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "compression/stage_fidelity.hpp"
-#include "compression/unified_window_budget.hpp"
+#include "compression/quality/moments.hpp"
 
 namespace compqsim::compression {
 

@@ -228,7 +228,7 @@ struct TemplateEngine {
     for (unsigned i = 0; i < blocks; ++i) {
       if (!h_candidate[i]) continue;
       ++candidate_blocks_;
-      structure += pinned::kEnvelopeBytes + h_decisions[i].size;
+      structure += compression::kEnvelopePrefixSize + h_decisions[i].size;
     }
     if (!candidate_blocks_) return std::nullopt;
     return structure;
@@ -236,7 +236,7 @@ struct TemplateEngine {
 
   bool candidate(unsigned i) const { return h_candidate[i] != 0; }
   std::uint64_t candidate_bytes(unsigned i) const {
-    return h_candidate[i] ? pinned::kEnvelopeBytes + h_decisions[i].size : 0;
+    return h_candidate[i] ? compression::kEnvelopePrefixSize + h_decisions[i].size : 0;
   }
   std::size_t candidate_blocks() const { return candidate_blocks_; }
 
@@ -257,13 +257,14 @@ struct TemplateEngine {
       out = {};
       out.meta.amplitude_count = amplitudes_;
       if (selected.size) {
-        out.meta.codec = compression::kCodecTemplate;
+        out.meta.representation = compqsim::compression::Representation::kStructural;
+        out.meta.params = compression::StructuralParams{};
         out.meta.payload_len = selected.size;
         out.device_payload = packets.data + std::size_t(i)*pattern_stride_;
         out.stats.native_compress_calls = 1;
         out.stats.native_streams = 1;
       } else {
-        out.meta.codec = compression::kCodecZero;
+        out.meta.representation = compqsim::compression::Representation::kZero;
         out.meta.params = compression::ZeroParams{};
       }
       out.quality = quality(pattern_initial(h_used[i]));
@@ -278,7 +279,7 @@ struct TemplateEngine {
       const bool valid_output = layout_ == WorkspaceLayout::kAoS
           ? items[i].output.aos != nullptr
           : items[i].output.real && items[i].output.imaginary;
-      if (items[i].meta->codec != compression::kCodecTemplate || !valid_output ||
+      if (items[i].meta->representation != compqsim::compression::Representation::kStructural || !valid_output ||
           items[i].meta->amplitude_count != amplitudes_)
         throw std::invalid_argument("compqsim: invalid template reload batch");
       h_reload[i] = {static_cast<const byte*>(items[i].device_payload),items[i].meta->payload_len,items[i].output};

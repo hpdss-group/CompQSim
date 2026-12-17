@@ -89,7 +89,7 @@ TEST_CASE("source retirement counts local orbit-alias owner reads",
   const auto raw = raw_meta(65536, 65536 * 8);
   state.publish(compqsim::memory::make_block(0, raw, std::byte{0}, raw.payload_len));
   cf::BlockMeta alias_meta;
-  alias_meta.codec = cf::kCodecOrbitAlias;
+  alias_meta.representation = cf::Representation::kAlias;
   alias_meta.amplitude_count = 65536;
   alias_meta.payload_len = 0;
   alias_meta.params = cf::OrbitAliasParams{0, 0, 0, 0};
@@ -128,7 +128,7 @@ TEST_CASE("source retirement gates owners on locally served alias reads only",
     // served on the owner rank, not counted here.
     CompressedState state(layout, 1, 2);
     cf::BlockMeta alias_meta;
-    alias_meta.codec = cf::kCodecOrbitAlias;
+    alias_meta.representation = cf::Representation::kAlias;
     alias_meta.amplitude_count = 65536;
     alias_meta.payload_len = 0;
     alias_meta.params = cf::OrbitAliasParams{0, 0, 0, 0};

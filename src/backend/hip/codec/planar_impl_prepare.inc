@@ -1,6 +1,6 @@
 // PlanarCodec::Impl 分节片段:构造、归约/精确质量、预备包检查与批量准备。
 // 由 planar_codec.hip 在 Impl 类体内包含,不可独立包含。
-  std::string codec;
+  compression::Representation codec;
   std::size_t n;
   std::size_t chunk_amplitudes;
   std::uint32_t chunk_count;
@@ -43,7 +43,7 @@
         window_budget.stage_gain_cap, nullptr, window_budget.bound);
   }
   float credit_safe_half = 0.f;
-  Impl(const std::string& name, std::size_t count, hipStream_t producing_stream,
+  Impl(compression::Representation name, std::size_t count, hipStream_t producing_stream,
        WorkspaceLayout working_layout, std::size_t width)
       : codec(name), n(count),
         chunk_amplitudes(std::min(count, std::size_t{1u << 16})),

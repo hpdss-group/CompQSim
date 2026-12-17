@@ -7,7 +7,7 @@
 
 #include "compression/error_control.hpp"
 #include "compression/numeric_bound.hpp"
-#include "compression/unified_window_budget.hpp"
+#include "compression/quality/moments.hpp"
 #include "compression/native_matrix.hpp"
 #include "core/layout.hpp"
 #include "runtime/distribution.hpp"

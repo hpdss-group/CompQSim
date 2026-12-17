@@ -1,4 +1,5 @@
 #include "runtime/window_costs.hpp"
+#include "runtime/window_contracts.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -134,11 +135,14 @@ std::vector<std::uint64_t> transient_footprints(
     // 错误(owners_published 时);未发布(预取预估)用容量上界。
     // 本地候选工作区与 rank 数无关:executor==本rank 时整窗计一次三块数组
     // (记入首个符合组,峰值口径)。
-    if (owner_from_earlier_window(cross_card, g, window.first_group())) {
-      for (std::uint64_t r = 0; r < bpg; ++r) {
-        const BlockId owner_id = it.block_id(g, r) ^ cross_card->block_xor;
+    const std::vector<OwnerRequest> owner_requests(
+        cross_card != nullptr
+            ? cross_card_group_owner_requests(it, g, window.first_group(), *cross_card, executor)
+            : std::vector<OwnerRequest>{});
+    if (!owner_requests.empty()) {
+      for (const auto& request : owner_requests) {
         const CrossCardOwnerFact fact = cross_card_owner_fact(
-            owner_id, *cross_card, executor == me, me, shard_size, destination, owners_published);
+            request.owner, *cross_card, executor == me, me, shard_size, destination, owners_published);
         if (fact.receiver) {
           bytes += cross_card_transfer_charge(capacity_bound, envelope, true, false);
         } else if (fact.sender) {
@@ -209,12 +213,16 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     // 跨卡峰值增量:远端接收租约整窗持留(按容量上界,接收方本地不可读
     // 远端实际长)、本地三块数组(整窗一次)、发送侧 Device 降级拷贝
     // (按 destination 实际长;已发布却缺失同瞬态口径为协议错误)。
-    if (owner_from_earlier_window(cross_card, g, window.first_group())) {
+    const std::vector<OwnerRequest> owner_requests_p(
+        cross_card != nullptr
+            ? cross_card_group_owner_requests(it, g, window.first_group(), *cross_card,
+                                              window.executor(g))
+            : std::vector<OwnerRequest>{});
+    if (!owner_requests_p.empty()) {
       if (execute_here) cross_workspace = true;
-      for (std::uint64_t r = 0; r < bpg; ++r) {
-        const BlockId owner_id = it.block_id(g, r) ^ cross_card->block_xor;
+      for (const auto& request : owner_requests_p) {
         const CrossCardOwnerFact fact = cross_card_owner_fact(
-            owner_id, *cross_card, execute_here, me, shard_size, destination, owners_published);
+            request.owner, *cross_card, execute_here, me, shard_size, destination, owners_published);
         if (fact.receiver) {
           cross_received += cross_card_transfer_charge(capacity_bound, envelope, true, false);
         } else if (fact.sender) {

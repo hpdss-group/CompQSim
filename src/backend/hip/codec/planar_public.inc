@@ -1,12 +1,12 @@
 // PlanarCodec 公共 API 定义(构造、估算、预算批、编码/解码入口)。
 // 由 planar_codec.hip 按序包含,不可独立包含。
 PlanarCodec::PlanarCodec(std::size_t n, hipStream_t stream, WorkspaceLayout workspace_layout,
-                         const std::string& codec, std::size_t batch_width)
+                         compression::Representation codec, std::size_t batch_width)
     : impl_(std::make_unique<Impl>(codec, n, stream, workspace_layout, batch_width)) {}
 PlanarCodec::~PlanarCodec() = default;
 
 std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout workspace_layout,
-                                               const std::string& codec, std::size_t batch_width) {
+                                               compression::Representation codec, std::size_t batch_width) {
   validate_configuration(codec, n);
   if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
@@ -29,7 +29,7 @@ std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout 
   return bytes;
 }
 std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout workspace_layout,
-                                             const std::string& codec, std::size_t batch_width) {
+                                             compression::Representation codec, std::size_t batch_width) {
   validate_configuration(codec, n);
   if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
@@ -174,7 +174,7 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       ? output.real && output.imaginary : output.aos != nullptr;
   if (!valid_output || meta.amplitude_count != p.n || (meta.payload_len && !packet))
     throw std::invalid_argument("compqsim: invalid decode buffers or count");
-  if (meta.codec == compression::kCodecRaw) {
+  if (meta.representation == compqsim::compression::Representation::kRaw) {
     if (p.workspace_layout == WorkspaceLayout::kSoA) {
       hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
                          static_cast<const float2*>(packet), p.n, output);
@@ -182,13 +182,13 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
     } else if (output.aos != packet)
       checked(hipMemcpyAsync(output.aos, packet, p.n * sizeof(float2), hipMemcpyDeviceToDevice,
                             p.stream), "decode Raw block");
-  } else if (meta.codec == compression::kCodecZero) {
+  } else if (meta.representation == compqsim::compression::Representation::kZero) {
     if (p.workspace_layout == WorkspaceLayout::kSoA) {
       checked(hipMemsetAsync(output.real, 0, p.n * sizeof(float), p.stream), "decode zero real plane");
       checked(hipMemsetAsync(output.imaginary, 0, p.n * sizeof(float), p.stream), "decode zero imaginary plane");
     } else checked(hipMemsetAsync(output.aos, 0, p.n * sizeof(float2), p.stream), "decode zero block");
   } else {
-    if (meta.codec != p.codec)
+    if (meta.representation != p.codec)
       throw std::invalid_argument("compqsim: packet codec differs from the selected profile");
     const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);
     float effective = 0.0f;
@@ -314,7 +314,7 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
     std::vector<StreamSrc> streams;
     const bool soa = p.workspace_layout == WorkspaceLayout::kSoA;
     const bool b16_aos = !p.multichunk && !soa &&
-                         p.codec == compression::kCodecNative && p.n == (1u << 16);
+                         p.codec == compqsim::compression::Representation::kQuantized && p.n == (1u << 16);
     const bool fast = b16_aos;
     // One window holds at most kNativeBatchBlocks streams. A single block
     // wider than that (chunk_count > 32) is decoded window by window;
@@ -331,7 +331,7 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
       if (!valid_output || meta.amplitude_count != p.n ||
           (meta.payload_len && !item.device_payload))
         throw std::invalid_argument("compqsim: invalid native reload buffers or count");
-      if (meta.codec != p.codec)
+      if (meta.representation != p.codec)
         throw std::invalid_argument("compqsim: native reload metadata does not match context");
       const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);
       if (!params) throw std::invalid_argument("compqsim: missing native interleaved parameters");

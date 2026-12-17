@@ -1082,7 +1082,10 @@ std::string golden_params(const compqsim::compression::BlockMeta& meta) {
           return std::string{"raw"};
         } else if constexpr (std::is_same_v<P, compqsim::compression::ZeroParams>) {
           return std::string{"zero"};
-        } else if constexpr (std::is_same_v<P, compqsim::compression::InterleavedParams>) {
+        } else if constexpr (std::is_same_v<P, compqsim::compression::StructuralParams>) {
+          return std::string{"structural"};
+        } else if constexpr (std::is_same_v<P, compqsim::compression::InterleavedParams> ||
+                             std::is_same_v<P, compqsim::compression::RealParams>) {
           std::snprintf(buf, sizeof(buf), "err=%.17g", p.error_bound);
           return std::string{buf};
         } else {
@@ -1122,7 +1125,7 @@ void golden_capture_block(void* user, std::size_t stage,
     std::printf("GOLDEN1 scenario=%s rank=%d stage=%zu block=%llu codec=%s fv=%u scalar=%d "
                 "amps=%u plen=%u params=%s digest=%s\n",
                 capture->scenario, capture->rank, stage,
-                static_cast<unsigned long long>(id), meta.codec.c_str(),
+                static_cast<unsigned long long>(id), compqsim::compression::representation_name(meta.representation),
                 static_cast<unsigned>(meta.format_version),
                 static_cast<int>(meta.scalar_type), meta.amplitude_count, meta.payload_len,
                 golden_params(meta).c_str(), digest.c_str());

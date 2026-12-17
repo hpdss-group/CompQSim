@@ -85,7 +85,7 @@ configure_file(
 # =ON 时真实现唯一存在于 compqsim_dist —— 编译期互斥。
 set(COMPQSIM_CORE_SOURCES
   src/backend/backend_info.cpp
-  src/compression/alias_selection.cpp
+  src/compression/quality/alias_selection.cpp
   src/compression/block_format.cpp
   src/compression/compression_env.cpp
   src/compression/envelope_format.cpp
@@ -265,6 +265,7 @@ if(COMPQSIM_WITH_MPI)
     src/runtime/distributed_simulator.cpp
     src/runtime/orbit_alias_exchange.cpp
     src/runtime/window_costs.cpp
+    src/runtime/window_contracts.cpp
     src/runtime/window_alias.cpp
     src/runtime/window_driver.cpp
     src/runtime/window_pipeline.cpp)
@@ -429,6 +430,8 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/state_tests.cpp
     tests/unit/window_admission_tests.cpp
     tests/unit/window_costs_tests.cpp
+    tests/unit/window_contracts_tests.cpp
+    tests/unit/window_encoder_tests.cpp
     tests/unit/window_scheduler_tests.cpp
     tests/unit/wire_format_tests.cpp
     tests/unit/loopback_e2e_tests.cpp)

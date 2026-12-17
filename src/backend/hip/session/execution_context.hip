@@ -32,11 +32,12 @@
 #include "backend/reload_block.hpp"
 #include "backend/workspace_layout.hpp"
 #include "build_config.hpp"
-#include "compression/alias_selection.hpp"
+#include "compression/quality/alias_selection.hpp"
+#include "compression/quality/window_encoder.hpp"
 #include "compression/block_format.hpp"
 #include "compression/native_packet.hpp"
 #include "compression/compression_env.hpp"
-#include "compression/window_budget_ledger.hpp"
+#include "compression/quality/budget_ledger.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
@@ -77,7 +78,7 @@ ContextMemoryEstimate estimate_context_memory(
   const auto geometry = context_geometry(plan);
   const std::uint32_t b = geometry.block_qubits;
   const std::uint64_t block_amplitudes = geometry.block_amplitudes;
-  const bool lossy = compression::is_lossy_codec(options.codec);
+  const bool lossy = (options.codec == "native");
   // 房间全部来自调用方显式快照;未绑定设备时为总预算合法性上界(见头注释)。
   const std::uint64_t device_room = snapshot.device_room_bytes;
   const std::uint64_t host_room = snapshot.host_room_bytes;

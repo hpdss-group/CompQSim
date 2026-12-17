@@ -371,7 +371,7 @@ TEST_CASE("async pipeline outputs match byte-level across repeated advances",
   std::vector<std::vector<std::byte>> snapshot;
   for (const auto& block : out0) {
     if (block.meta.payload_len == 0) {
-      REQUIRE(block.meta.codec == compqsim::compression::kCodecZero);
+      REQUIRE(block.meta.representation == compqsim::compression::Representation::kZero);
       snapshot.emplace_back();
       continue;
     }

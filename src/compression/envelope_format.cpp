@@ -1,20 +1,10 @@
 #include "compression/envelope_format.hpp"
 
 #include <stdexcept>
+#include <string>
 
 namespace compqsim::compression {
 namespace {
-
-// codec 注册表唯一定义:字符串 ↔ 线格式码一处双向。Tags 4、5、14 曾用于
-// 已退役格式,不得复用。
-struct CodecEntry {
-  const char* name;
-  std::uint8_t code;
-};
-constexpr CodecEntry kCodecRegistry[] = {
-    {kCodecRaw, 0},       {kCodecNative, 3},     {kCodecZero, 6},
-    {kCodecTemplate, 10}, {kCodecReal, 11},      {kCodecOrbitAlias, 12},
-};
 
 [[noreturn]] void throw_registry(const std::string& what) {
   throw std::runtime_error("compqsim: wire: " + what);
@@ -22,30 +12,46 @@ constexpr CodecEntry kCodecRegistry[] = {
 
 }  // namespace
 
-std::uint8_t codec_to_code(const std::string& codec) {
-  for (const CodecEntry& entry : kCodecRegistry) {
-    if (codec == entry.name) return entry.code;
+std::uint8_t representation_to_code(Representation representation) {
+  switch (representation) {
+    case Representation::kRaw:
+    case Representation::kZero:
+    case Representation::kStructural:
+    case Representation::kQuantized:
+    case Representation::kReal:
+    case Representation::kAlias:
+      return static_cast<std::uint8_t>(representation);
   }
-  throw_registry("unknown codec \"" + codec + "\" has no registry code");
+  throw_registry("unknown representation id " +
+                 std::to_string(static_cast<int>(static_cast<std::uint8_t>(representation))));
 }
 
-std::string codec_from_code(std::uint8_t code) {
-  for (const CodecEntry& entry : kCodecRegistry) {
-    if (code == entry.code) return entry.name;
+Representation representation_from_code(std::uint8_t code) {
+  switch (code) {
+    case static_cast<std::uint8_t>(Representation::kRaw): return Representation::kRaw;
+    case static_cast<std::uint8_t>(Representation::kZero): return Representation::kZero;
+    case static_cast<std::uint8_t>(Representation::kStructural): return Representation::kStructural;
+    case static_cast<std::uint8_t>(Representation::kQuantized): return Representation::kQuantized;
+    case static_cast<std::uint8_t>(Representation::kReal): return Representation::kReal;
+    case static_cast<std::uint8_t>(Representation::kAlias): return Representation::kAlias;
+    default:
+      throw_registry("unknown representation code " + std::to_string(static_cast<int>(code)));
   }
-  throw_registry("unknown codec code " + std::to_string(static_cast<int>(code)));
 }
 
 std::size_t envelope_header_size(const BlockMeta& meta) {
-  if (meta.codec == kCodecOrbitAlias)
-    return kEnvelopePrefixSize + kOrbitAliasParamsBytes;
-  if (meta.codec == kCodecRaw || meta.codec == kCodecZero ||
-      meta.codec == kCodecTemplate) {
-    return kEnvelopePrefixSize;
+  switch (meta.representation) {
+    case Representation::kAlias:
+      return kEnvelopePrefixSize + kOrbitAliasParamsBytes;
+    case Representation::kRaw:
+    case Representation::kZero:
+    case Representation::kStructural:
+      return kEnvelopePrefixSize;
+    case Representation::kQuantized:
+    case Representation::kReal:
+      return kEnvelopePrefixSize + kInterleavedParamsBytes;
   }
-  if (is_lossy_codec(meta.codec))
-    return kEnvelopePrefixSize + kInterleavedParamsBytes;
-  throw_registry("unknown codec \"" + meta.codec + "\"");
+  throw_registry("unknown representation");
 }
 
 }  // namespace compqsim::compression

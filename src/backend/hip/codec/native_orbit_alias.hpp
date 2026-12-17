@@ -10,7 +10,7 @@
 #include "compression/block_format.hpp"
 #include "compression/error_control.hpp"
 #include "compression/numeric_bound.hpp"
-#include "compression/window_budget_ledger.hpp"
+#include "compression/quality/budget_ledger.hpp"
 
 namespace compqsim::backend::hip::orbit_alias {
 

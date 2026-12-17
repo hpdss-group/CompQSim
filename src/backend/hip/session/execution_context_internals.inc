@@ -70,7 +70,7 @@
       std::size_t rank_count,
       const std::vector<pauli_orbit::Mask>* orbit_masks) const {
     return select_batch_width_for(
-        compression::is_lossy_codec(options_.codec), options_.fidelity_error_budget,
+        (options_.codec == "native"), options_.fidelity_error_budget,
         block_amplitudes_, ws_amplitudes_, [&](std::size_t width) {
           const auto profile = estimate_context_profile(
               options_, plan, width, norm_audit_, rank_count, orbit_masks);
@@ -87,9 +87,9 @@
   }
 
   void ensure_payload_codec(const compression::BlockMeta& meta) {
-    if (!compression::is_lossy_codec(meta.codec))
+    if (!compression::is_compressed_representation(meta))
       throw std::invalid_argument("compqsim: packet layout differs from the selected profile");
-    if (compression::is_structure_codec(meta.codec)) {
+    if (compression::is_structure_representation(meta.representation)) {
       if (!structure_codec_) throw std::invalid_argument("compqsim: native structure reload needs its runtime");
       return;
     }
@@ -101,9 +101,9 @@
     hip_check(hipStreamSynchronize(stream_), "drain before native codec initialization");
     const auto input_bytes = codecs_.capacity() == 0 ? raw_block_bytes_ : 0;
     const auto estimate = backend::hip::PlanarCodec::estimate_device_bytes(
-        block_amplitudes_, workspace_layout_, compression::kCodecNative, batch_width_);
+        block_amplitudes_, workspace_layout_, compqsim::compression::Representation::kQuantized, batch_width_);
     const auto host_estimate = backend::hip::PlanarCodec::estimate_host_bytes(
-        block_amplitudes_, workspace_layout_, compression::kCodecNative, batch_width_);
+        block_amplitudes_, workspace_layout_, compqsim::compression::Representation::kQuantized, batch_width_);
     require_device_capacity(checked_sum(estimate, input_bytes));
     require_host_capacity(host_estimate);
     publish_ledger(checked_sum(device_bytes(), checked_sum(estimate, input_bytes)),
@@ -111,7 +111,7 @@
     try {
       codecs_.ensure_encoded_io(raw_block_bytes_);
       auto codec_object = std::make_unique<backend::hip::PlanarCodec>(
-          block_amplitudes_, stream_, workspace_layout_, compression::kCodecNative, batch_width_);
+          block_amplitudes_, stream_, workspace_layout_, compqsim::compression::Representation::kQuantized, batch_width_);
       codecs_.install(std::move(codec_object));
       verify_codec_allocation(estimate, host_estimate);
     } catch (...) {
@@ -131,7 +131,7 @@
 
   // upload_block/upload_block_device 共用的落点选择与 SoA-Raw 收尾解码。
   void* upload_destination(std::uint64_t rank, const compression::BlockMeta& meta) {
-    if (meta.codec != compression::kCodecRaw) {
+    if (meta.representation != compqsim::compression::Representation::kRaw) {
       ensure_payload_codec(meta);
       return codecs_.encoded_io();
     }
@@ -139,7 +139,7 @@
   }
 
   void decode_soa_raw_upload(std::uint64_t rank, const compression::BlockMeta& meta) {
-    if (workspace_layout_ == WorkspaceLayout::kSoA && meta.codec == compression::kCodecRaw) {
+    if (workspace_layout_ == WorkspaceLayout::kSoA && meta.representation == compqsim::compression::Representation::kRaw) {
       codecs_.codec()->decode(meta, codecs_.encoded_io(), slot_view(rank));
     }
   }

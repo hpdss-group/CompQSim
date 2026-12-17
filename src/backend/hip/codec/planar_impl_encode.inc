@@ -964,7 +964,7 @@
       return finish_outcome();
     };
     if (scan.flags[2] == 0 && scan.flags[3] == 0) {
-      out.meta.codec = compression::kCodecZero;
+      out.meta.representation = compqsim::compression::Representation::kZero;
       out.meta.amplitude_count = std::uint32_t(n);
       out.meta.params = compression::ZeroParams{};
       if (with_moments) out.quality = compression::BlockQuality{};
@@ -972,7 +972,7 @@
     }
     if (multichunk) {
       if (!block.multichunk_native) return raw_outcome();
-      out.meta.codec = codec;
+      out.meta.representation = codec;
       out.meta.amplitude_count = std::uint32_t(n);
       out.meta.payload_len = block.multichunk_length;
       out.meta.params = compression::InterleavedParams{double(block.multichunk_bound)};
@@ -997,7 +997,7 @@
     }
     const auto measured = unpack_quality(block.quality);
     if (measured.moments.nonfinite || !shorter) return raw_outcome();
-    out.meta.codec = codec;
+    out.meta.representation = codec;
     out.meta.amplitude_count = std::uint32_t(n);
     out.meta.payload_len = std::uint32_t(length);
     out.meta.params = compression::InterleavedParams{double(eb)};
@@ -1033,7 +1033,7 @@
     if (scan.flags[2] == 0 && scan.flags[3] == 0) {
       // The scan has checked that every input component is bitwise +0.
       PlanarEncodeResult result;
-      result.meta.codec = compression::kCodecZero;
+      result.meta.representation = compqsim::compression::Representation::kZero;
       result.meta.amplitude_count = std::uint32_t(n);
       result.meta.params = compression::ZeroParams{};
       result.stats = stats;
@@ -1094,7 +1094,7 @@
         checked(hipStreamSynchronize(stream), "finish batched multichunk assembly");
       }
       PlanarEncodeResult result;
-      result.meta.codec = codec;
+      result.meta.representation = codec;
       result.meta.amplitude_count = std::uint32_t(n);
       result.meta.payload_len = block.multichunk_length;
       result.meta.params = compression::InterleavedParams{double(block.multichunk_bound)};
@@ -1138,7 +1138,7 @@
     if (!shorter) return raw_cached(input, stats, block);
 
     PlanarEncodeResult result;
-    result.meta.codec = codec;
+    result.meta.representation = codec;
     result.meta.amplitude_count = std::uint32_t(n);
     result.meta.payload_len = std::uint32_t(length);
     result.meta.params = compression::InterleavedParams{double(eb)};

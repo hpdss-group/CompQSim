@@ -367,7 +367,9 @@ TEST_CASE("stage owner pricing classifies local refs and charges remote fetches"
   REQUIRE(pricing.requests.size() == 1);
   CHECK(pricing.requests[0] == std::make_pair(records[0].owner, 0));
   const std::uint64_t cap = std::max(
-      compression::max_encoded_bytes(options.codec, 2), layout.block_bytes());
+      compression::max_encoded_bytes(
+          compression::representation_for_options_codec(options.codec), 2),
+      layout.block_bytes());
   CHECK(pricing.increment ==
         cross_card_transfer_charge(cap, communication::kAliasEnvelopeBytes, true, false));
   CHECK(pricing.error.empty());

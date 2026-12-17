@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "compression/error_control.hpp"
-#include "compression/unified_window_budget.hpp"
+#include "compression/quality/moments.hpp"
 #include "core/schedule_math.hpp"
 
 namespace compqsim {

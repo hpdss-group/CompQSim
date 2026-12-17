@@ -40,9 +40,9 @@
       // 不进入 begin_compression_stage/commit_stage,开启开关也不得增加门组
       // 同步与诊断缓冲。codec 在单次运行内固定,构造期即可判定。
       norm_audit_ = runtime_switches.norm_audit &&
-                    options_.codec == compression::kCodecNative;
+                    options_.codec == "native";
       if (norm_audit_) audit_result_.allocate(sizeof(double));
-      const bool lossy = compression::is_lossy_codec(options_.codec);
+      const bool lossy = (options_.codec == "native");
       const auto admission = device_admission();
       if (lossy)
         batch_width_ = select_batch_width(plan, admission, rank_count, orbit_masks);
@@ -67,7 +67,7 @@
       if (lossy) {
         codecs_.ensure_encoded_io(profile.io_bytes);
         codecs_.install(std::make_unique<backend::hip::PlanarCodec>(
-                            block_amplitudes_, stream_, workspace_layout_, options_.codec,
+                            block_amplitudes_, stream_, workspace_layout_, compression::representation_for_options_codec(options_.codec),
                             batch_width_));
         verify_codec_allocation(profile.codec_device_bytes, profile.codec_host_bytes);
       }
@@ -171,9 +171,9 @@
   void decode_block(std::uint64_t rank, const compression::BlockMeta& meta) override {
     validate_meta(meta);
     const auto output = slot_view(rank);
-    if (meta.codec == compression::kCodecRaw) return;
+    if (meta.representation == compqsim::compression::Representation::kRaw) return;
     ensure_device_window();
-    if (meta.codec == compression::kCodecZero) {
+    if (meta.representation == compqsim::compression::Representation::kZero) {
       if (workspace_layout_ == WorkspaceLayout::kSoA) {
         // Keep the original asynchronous Zero decode contract.
         hip_check(hipMemsetAsync(output.real, 0, block_amplitudes_ * sizeof(float), stream_),
@@ -187,7 +187,7 @@
     }
     ensure_payload_codec(meta);
     const auto start = std::chrono::steady_clock::now();
-    if (compression::is_structure_codec(meta.codec)) {
+    if (compression::is_structure_representation(meta.representation)) {
       const backend::hip::NativeDecodeItem item{&meta,codecs_.encoded_io(),output};
       structure_codec_->decode(&item,1);
     } else {
@@ -204,9 +204,10 @@
     if (!limit) return 0;
     std::size_t count = 0;
     const bool structure = structure_codec_ &&
-        compression::is_structure_codec(blocks[0]->meta.codec);
-    const auto& packet_codec = structure ? blocks[0]->meta.codec : options_.codec;
-    while (count < limit && blocks[count]->meta.codec == packet_codec) ++count;
+        compression::is_structure_representation(blocks[0]->meta.representation);
+    const auto packet_codec = structure ? blocks[0]->meta.representation
+        : compression::representation_for_options_codec(options_.codec);
+    while (count < limit && blocks[count]->meta.representation == packet_codec) ++count;
     if (!count) return 0;
     // Batch by subpacket count, not logical blocks: one wide generic block
     // (chunk_count >= 2, e.g. the single b=21 block at width 1) already
@@ -221,7 +222,7 @@
   std::size_t reload_native_blocks(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t count, const std::uint64_t* ranks) {
     const bool structure = structure_codec_ &&
-        compression::is_structure_codec(blocks[0]->meta.codec);
+        compression::is_structure_representation(blocks[0]->meta.representation);
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     ensure_native_codec();
@@ -268,7 +269,7 @@
 
   std::size_t reload_group_native_bucketed(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
-    if (!structure_codec_ || options_.codec != compression::kCodecNative ||
+    if (!structure_codec_ || options_.codec != "native" ||
         !backend::hip::structure_geometry_supported(block_amplitudes_) ||
         batch_width_ < 2 ||
         codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
@@ -276,9 +277,9 @@
     constexpr std::size_t width = 2 * backend::hip::PlanarCodec::kNativeBatchBlocks;
     enum Kind : unsigned { scalar, pfpl, real, pattern, kinds };
     const auto classify = [&](const compression::BlockMeta& meta) -> Kind {
-      if (meta.codec == compression::kCodecNative) return pfpl;
-      if (compression::is_real_projection_codec(meta.codec)) return real;
-      if (meta.codec == compression::kCodecTemplate) return pattern;
+      if (meta.representation == compqsim::compression::Representation::kQuantized) return pfpl;
+      if (compression::is_real_representation(meta.representation)) return real;
+      if (meta.representation == compqsim::compression::Representation::kStructural) return pattern;
       return scalar;
     };
     const auto capacity = [&](Kind kind) { return kind == pfpl ? batch_width_ : structure_capacity_; };
@@ -291,10 +292,10 @@
       const auto* block = blocks[count];
       const auto& meta = block->meta;
       // Aliases are resolved by GroupOperation against the source state.
-      if (meta.codec == compression::kCodecOrbitAlias) break;
+      if (meta.representation == compqsim::compression::Representation::kAlias) break;
       const auto kind = classify(meta);
       if (kind != scalar && (kind != previous ||
-          (count && meta.codec != blocks[count - 1]->meta.codec) || run == capacity(kind))) {
+          (count && meta.representation != blocks[count - 1]->meta.representation) || run == capacity(kind))) {
         ++contiguous_dispatches;
         run = 0;
       }

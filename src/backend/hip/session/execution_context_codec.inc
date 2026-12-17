@@ -17,7 +17,7 @@
         ensure_native_codec();
         planar_source_ = codecs_.codec()->pack_raw(input, block_amplitudes_);
       }
-      result.meta.codec = compression::kCodecRaw;
+      result.meta.representation = compqsim::compression::Representation::kRaw;
       result.meta.format_version = compression::kFormatVersion;
       result.meta.scalar_type = compression::ScalarType::kFp32;
       result.meta.amplitude_count = static_cast<std::uint32_t>(block_amplitudes_);
@@ -40,9 +40,12 @@
     const bool settle_window = !quality_state_.exact() && (!prepared || slot + 1 == window.inputs.size());
     std::optional<compression::unified_window::Moments> final_moments;
     backend::hip::PlanarEncodeResult encoded;
-    const bool structure_slot = prepared && slot < window.structure_slots.size() &&
-                                window.structure_slots[slot] != 0;
-    if (prepared && window.any_structure()) {
+    const bool structure_slot = prepared && slot < window.selection.chosen.size() &&
+                                compression::is_structure_kind(window.selection.chosen[slot]);
+    if (prepared && window.raw_fallback) {
+      // 选择器阶梯 rung 2:Raw 独立编码(实际矩在下方累计并整窗结算)。
+      encoded=codecs_.codec()->encode_raw(input);
+    } else if (prepared && window.any_structure()) {
       if (window.generic_retained) {
         auto generic=codecs_.codec()->encode_prepared(slot, nullptr);
         encoded = structure_slot ? structure_codec_->at(slot) : generic;
@@ -57,7 +60,7 @@
       codecs_.codec()->prepare_budget_encode_batch({input}, planar_window_budget(), nullptr, nullptr);
       encoded=codecs_.codec()->encode_prepared(0, &final_moments);
     }
-    if (prepared && !structure_slot && !window.quote.sizes.empty() &&
+    if (prepared && !window.raw_fallback && !structure_slot && !window.quote.sizes.empty() &&
         compression::envelope_header_size(encoded.meta)+encoded.meta.payload_len!=window.quote.sizes[slot])
       throw std::logic_error("compqsim: native byte quote disagrees with committed packet");
     if (prepared) ++window.next;
@@ -78,17 +81,17 @@
     stats_.codec_validation_ms += encoded.stats.validation_ms;
     stats_.codec_prepare_ms += encoded.stats.prepare_ms;
     quality_state_.write_bound(rank, encoded.quality);
-    if (prepared && window.any_structure())
+    if (prepared && (window.any_structure() || window.raw_fallback))
       window.actual_moments.add(encoded.quality.moments);
-    if (settle_window && prepared && window.any_structure())
+    if (settle_window && prepared && (window.any_structure() || window.raw_fallback))
       final_moments=window.actual_moments;
     if (settle_window)
       unified_settle(prepared ? window.first_rank : rank,
                      prepared ? window.inputs.size() : 1, final_moments);
     if constexpr (kProfiling) {
       // Exact Zero blocks are excluded; native plane attempts have a separate counter.
-      if (compression::is_lossy_codec(encoded.meta.codec)) ++stats_.encode_calls_lossy;
-      if (encoded.meta.codec == compression::kCodecRaw) ++stats_.encode_calls_raw;
+      if (compression::is_lossy_representation(encoded.meta.representation)) ++stats_.encode_calls_lossy;
+      if (encoded.meta.representation == compqsim::compression::Representation::kRaw) ++stats_.encode_calls_raw;
       if (encoded.stats.raw_fallback) ++stats_.raw_fallbacks;
       host_submit_ms_ += ms_since(t0);
     }
@@ -114,16 +117,15 @@
     } quote;
     std::vector<backend::hip::ConstComplexView> inputs;
     backend::hip::PlanarWindowBudget budget;
-    std::optional<compression::unified_window::Moments> structure_moments;
     std::uint64_t first_rank=0;
     unsigned bank=0;
     std::size_t next=0;
-    // Per-slot structure routing: slots marked here consume the structure
-    // codec's results (template/real/zero), the rest consume generic
-    // prepared packets. generic_retained marks a mixed window whose
-    // generic packets must be advanced on every slot (structure slots
-    // discard theirs) to keep prepared indices in order.
-    std::vector<char> structure_slots;
+    // 选择器结果(逐槽选中候选 + 阶梯);结构槽消费 structure codec 结果,
+    // 其余槽消费 generic 已备包。generic_retained 标记混合窗:generic
+    // 包须逐槽推进(结构槽丢弃其结果)以保持已备包索引有序。
+    // raw_fallback 为选择器 rung 2(整窗 Raw 独立编码)。
+    compression::SelectionResult selection;
+    bool raw_fallback=false;
     bool generic_retained=false;
     // Actual writeback moments accumulated per consumed slot; settlement
     // uses these (not the prepare-time precheck moments) so ledger
@@ -139,7 +141,8 @@
       static_cast<EncodeWindow*>(self)->fire_after_submit();
     }
     bool any_structure() const {
-      for (char slot : structure_slots) if (slot) return true;
+      for (const auto kind : selection.chosen)
+        if (compression::is_structure_kind(kind)) return true;
       return false;
     }
 
@@ -180,9 +183,9 @@
   std::size_t prepare_window_codec(const BlockId* ids, void (*after_submit)(void*), void* user) {
     auto& window=encode_window_;
     window.quote={};
-    window.structure_slots.clear();
+    window.selection={};
+    window.raw_fallback=false;
     window.generic_retained=false;
-    window.structure_moments.reset();
     window.actual_moments={};
     window.after_submit=after_submit;
     window.after_user=user;
@@ -192,10 +195,10 @@
       auto& structure=*structure_codec_;
       structure.configure_real_residual(window.budget.stage_gain_cap,window.budget.credit);
       structure.configure_budget_route_window(budget_ledger_.limits().direction);
-      // 两步编排(逐块):generate(筛选+逐块模板候选)→ 本层 generic 报价 →
-      // finish(逐块比价/按类型合批在 codec 内)。合并矩查询账本预检:
-      // 结构块取已打包结果矩,generic 块取已备包预览矩;任一未知或不合
-      // 则整窗回退 generic(已备包仍在,不重复编码)。
+      // 后端只提供候选事实:HIP-free 选择器(window_encoder)决定候选
+      // 合法性、剪枝、逐槽选择与重试阶梯,账本只读。事实 = 已筛选并打包
+      // 的结构候选(at(i):精确报价+预览矩)与 generic 已备包报价/预览;
+      // 整窗拒绝时按阶梯回退 generic(已备包复用)或 Raw,账本不变。
       const auto candidate=structure.generate_candidate(window.inputs,ids);
       const bool all_candidate=
           candidate && candidate->candidate_blocks==window.inputs.size();
@@ -203,43 +206,82 @@
       // every block has a template candidate; otherwise generic packets
       // (and their per-slot sizes) are needed for the remaining slots.
       (void)prepare_structure_budget_stock(all_candidate ? candidate->structure_bytes : 0);
-      auto mask=structure.finish_candidate(window.quote.sizes);
-      bool any=false, all=!mask.empty();
-      if (mask.size()==window.inputs.size()) {
-        for (char slot : mask) { any = any || slot; all = all && slot; }
-      } else {
-        mask.clear();
-      }
-      if (any) {
-        compression::unified_window::Moments combined;
-        bool known=true;
-        for (std::size_t i=0; i<window.inputs.size() && known; ++i) {
-          if (mask[i]) {
-            combined.add(structure.at(i).quality.moments);
-          } else {
-            const auto outcome=codecs_.codec()->prepared_outcome(i,true);
-            if (!outcome || !outcome->quality) known=false;
-            else combined.add(outcome->quality->moments);
+      const auto available=structure.pack_candidates();
+      const std::size_t blocks=window.inputs.size();
+      std::vector<compression::SlotCandidates> slots(blocks);
+      bool any_structure_fact=false;
+      for (std::size_t i=0;i<blocks;++i) {
+        if (window.quote.sizes.size()==blocks) {
+          compression::CandidateFact fact;
+          fact.kind=compression::CandidateKind::kQuantized;
+          fact.predicted.upper_bound_bytes=window.quote.sizes[i];
+          fact.exact=compression::ExactQuote{window.quote.sizes[i]};
+          if (const auto outcome=codecs_.codec()->prepared_outcome(i,true)) {
+            fact.kind=compression::candidate_kind(outcome->meta.representation);
+            if (outcome->quality)
+              fact.preview=compression::moments_of(outcome->quality->moments);
           }
+          slots[i].generic=std::move(fact);
         }
-        if (known && budget_ledger_.accepts(combined)) {
-          window.structure_slots=mask;
-          window.structure_moments=combined;
-          if (all) {
+        if (available.size()==blocks && available[i]) {
+          const auto& result=structure.at(i);
+          compression::CandidateFact fact;
+          fact.kind=compression::candidate_kind(result.meta.representation);
+          const std::uint64_t exact_bytes=
+              compression::envelope_header_size(result.meta)+result.meta.payload_len;
+          fact.predicted.upper_bound_bytes=exact_bytes;
+          fact.exact=compression::ExactQuote{exact_bytes};
+          fact.preview=compression::moments_of(result.quality.moments);
+          slots[i].structure=std::move(fact);
+          any_structure_fact=true;
+        }
+      }
+      auto selection=compression::select_window_candidates(slots,budget_ledger_);
+      window.selection=selection;
+      {
+        bool any_structure_chosen=false;
+        for (const auto kind : selection.chosen)
+          any_structure_chosen = any_structure_chosen || compression::is_structure_kind(kind);
+        // 结构拒绝计数:存在结构候选但整窗未采用任一结构槽,且候选是被
+        // 证明剪枝或在阶梯上被账本拒绝(结构更贵未采用不计)。
+        if (any_structure_fact && !any_structure_chosen &&
+            (selection.pruned_candidates>0 || selection.ladder_rung>0))
+          ++unified_structure_rejected_;
+      }
+      if (selection.certified && selection.ladder_rung==0) {
+        bool any=false, all_structure=!selection.chosen.empty();
+        for (const auto kind : selection.chosen) {
+          any = any || compression::is_structure_kind(kind);
+          all_structure = all_structure && compression::is_structure_kind(kind);
+        }
+        if (any) {
+          if (all_structure) {
             if (window.quote.bytes) {
               codecs_.codec()->discard_budget_packet();
               window.quote={};
               ++structure_stock_stats_.discarded;
             }
             window.fire_after_submit();
-            return window.inputs.size();
+            return blocks;
           }
-          window.generic_retained=true;
+          // 混合窗:generic 已备包获选槽直接复用并逐槽推进未获选槽。
+          window.generic_retained=window.quote.bytes!=0;
           ++structure_stock_stats_.committed;
           window.fire_after_submit();
-          return window.quote.streams;
+          return window.quote.streams ? window.quote.streams : blocks;
         }
-        ++unified_structure_rejected_;
+        // 全 generic:落到下方已备包保留路径。
+      } else if (selection.ladder_rung==2) {
+        // 整窗预览认证在混合与 generic 两级均失败:阶梯末级 Raw 独立编码
+        // (encode_block 逐槽 encode_raw 并以实际矩整窗结算)。
+        window.raw_fallback=true;
+        if (window.quote.bytes) {
+          codecs_.codec()->discard_budget_packet();
+          window.quote={};
+          ++structure_stock_stats_.discarded;
+        }
+        window.fire_after_submit();
+        return blocks;
       }
     }
 

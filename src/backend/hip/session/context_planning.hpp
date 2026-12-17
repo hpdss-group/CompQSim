@@ -156,13 +156,13 @@ inline ContextMemoryProfile estimate_context_profile(
   const std::uint64_t block_amplitudes = geometry.block_amplitudes;
   const std::uint64_t raw_block_bytes = block_amplitudes * sizeof(float2);
   profile.workspace_bytes = geometry.ws_amplitudes * sizeof(float2);
-  const bool lossy = compression::is_lossy_codec(options.codec);
+  const bool lossy = (options.codec == "native");
   if (lossy) {
     profile.io_bytes = raw_block_bytes * std::max<std::size_t>(1, batch_width);
     profile.codec_device_bytes = backend::hip::PlanarCodec::estimate_device_bytes(
-        block_amplitudes, workspace_layout, options.codec, batch_width);
+        block_amplitudes, workspace_layout, compression::representation_for_options_codec(options.codec), batch_width);
     profile.codec_host_bytes = backend::hip::PlanarCodec::estimate_host_bytes(
-        block_amplitudes, workspace_layout, options.codec, batch_width);
+        block_amplitudes, workspace_layout, compression::representation_for_options_codec(options.codec), batch_width);
   }
   if (lossy && options.fidelity_error_budget > 0.0) {
     const auto alias = alias_workspace_requirement(

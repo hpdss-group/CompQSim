@@ -36,14 +36,20 @@ CompressedBlock& CompressedBlock::operator=(CompressedBlock&& other) noexcept {
 
 CompressedBlock::~CompressedBlock() { reset(); }
 
-bool is_lossy_codec(const std::string& codec) noexcept {
-  if (is_structure_codec(codec)) return true;
-  return codec == kCodecNative;
+Representation representation_for_options_codec(std::string_view codec) {
+  if (codec == "native") return Representation::kQuantized;
+  if (codec == "raw") return Representation::kRaw;
+  throw_invalid("Options::codec must be native or raw");
+}
+
+bool is_lossy_representation(const BlockMeta& meta) noexcept {
+  // Structural(模板)包精确重建 FP32 值,不属有损;Real/Quantized 有损。
+  return exactness(meta.representation) == Exactness::kLossy;
 }
 
 std::uint32_t retained_native_streams(const BlockMeta& meta) noexcept {
-  if (meta.codec == kCodecNative) return native_chunk_count(meta.amplitude_count);
-  if (is_structure_codec(meta.codec)) return 1;
+  if (meta.representation == compqsim::compression::Representation::kQuantized) return native_chunk_count(meta.amplitude_count);
+  if (is_structure_representation(meta.representation)) return 1;
   return 0;
 }
 
@@ -128,11 +134,24 @@ void validate_native_payload(const BlockMeta& meta, const std::byte* payload,
 }  // namespace
 
 void validate_block_meta(const BlockMeta& meta) {
+  // Representation is a closed enum: any out-of-range id is rejected here
+  // before family/exactness helpers (whose defaults are unreachable) run.
+  switch (meta.representation) {
+    case Representation::kRaw:
+    case Representation::kZero:
+    case Representation::kStructural:
+    case Representation::kQuantized:
+    case Representation::kReal:
+    case Representation::kAlias:
+      break;
+    default:
+      throw_invalid("unknown block representation");
+  }
   if (meta.format_version != kFormatVersion || meta.scalar_type != ScalarType::kFp32)
     throw_invalid("unsupported block version or scalar type");
   if (!meta.amplitude_count) throw_invalid("empty amplitude block");
   const std::uint64_t raw = std::uint64_t(meta.amplitude_count) * 8;
-  if (meta.codec == kCodecOrbitAlias) {
+  if (meta.representation == Representation::kAlias) {
     const auto* alias = std::get_if<OrbitAliasParams>(&meta.params);
     if (!alias || !is_power_of_two(meta.amplitude_count) || meta.payload_len ||
         alias->owner >= (std::uint64_t{1} << 32) || alias->parity >= (std::uint64_t{1} << 32) ||
@@ -140,26 +159,26 @@ void validate_block_meta(const BlockMeta& meta) {
       throw_invalid("invalid orbit alias metadata");
     return;
   }
-  if (meta.codec == kCodecRaw) {
+  if (meta.representation == compqsim::compression::Representation::kRaw) {
     if (!std::holds_alternative<RawParams>(meta.params) || meta.payload_len != raw)
       throw_invalid("invalid FP32 Raw metadata");
     return;
   }
-  if (meta.codec == kCodecZero) {
+  if (meta.representation == Representation::kZero) {
     if (meta.payload_len || !std::holds_alternative<ZeroParams>(meta.params))
       throw_invalid("invalid zero-block metadata");
     return;
   }
-  if (meta.codec == kCodecTemplate) {
+  if (meta.representation == Representation::kStructural) {
     if (!template_wire::detail::valid_amplitude_count(meta.amplitude_count) ||
-        !std::holds_alternative<RawParams>(meta.params) ||
+        !std::holds_alternative<StructuralParams>(meta.params) ||
         meta.payload_len < template_wire::kConstantPacketBytes ||
         meta.payload_len > template_wire::phase_packet_bytes(2, meta.amplitude_count))
       throw_invalid("invalid template metadata");
     return;
   }
-  if (is_real_projection_codec(meta.codec)) {
-    const auto* params = std::get_if<InterleavedParams>(&meta.params);
+  if (is_real_representation(meta.representation)) {
+    const auto* params = std::get_if<RealParams>(&meta.params);
     if (!real_wire::valid_amplitude_count(meta.amplitude_count) || !params ||
         !valid_bound(params->error_bound) ||
         meta.payload_len < real_wire::minimum_bytes_for(meta.amplitude_count) ||
@@ -168,7 +187,7 @@ void validate_block_meta(const BlockMeta& meta) {
     return;
   }
   const auto* params = std::get_if<InterleavedParams>(&meta.params);
-  if (!is_lossy_codec(meta.codec) || !params) throw_invalid("invalid native block metadata");
+  if (!is_lossy_representation(meta.representation) || !params) throw_invalid("invalid native block metadata");
   if (!is_power_of_two(meta.amplitude_count) || meta.amplitude_count > (1u << 28))
     throw_invalid("native block amplitude count is not a supported power of two");
   if (!valid_bound(params->error_bound))
@@ -194,30 +213,33 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
   validate_block_meta(meta);
   if (length != meta.payload_len || (length && !payload))
     throw_invalid("invalid host block payload length or pointer");
-  if (meta.codec == kCodecTemplate) {
+  if (meta.representation == Representation::kStructural) {
     if (!template_wire::valid_packet(reinterpret_cast<const unsigned char*>(payload), length,
                                     meta.amplitude_count))
       throw_invalid("invalid template payload");
     return;
   }
-  if (is_real_projection_codec(meta.codec)) {
-    const auto bound = float(std::get<InterleavedParams>(meta.params).error_bound);
+  if (is_real_representation(meta.representation)) {
+    const auto bound = float(std::get<RealParams>(meta.params).error_bound);
     const auto* data = reinterpret_cast<const unsigned char*>(payload);
     if (!real_wire::valid_payload(data, length, bound_bits(bound), meta.amplitude_count))
       throw_invalid("invalid real-only packet extent or header");
     return;
   }
-  if (!is_lossy_codec(meta.codec)) return;
+  if (!is_lossy_representation(meta.representation)) return;
   const float bound = float(std::get<InterleavedParams>(meta.params).error_bound);
   validate_native_payload(meta, payload, length, double(bound));
 }
 
-std::uint64_t max_encoded_bytes(const std::string& codec, std::uint32_t block_qubits) {
+std::uint64_t max_encoded_bytes(Representation representation, std::uint32_t block_qubits) {
+  if (static_cast<std::uint8_t>(representation) > static_cast<std::uint8_t>(Representation::kAlias))
+    throw_invalid("max_encoded_bytes: unknown representation");
+  if (representation != Representation::kRaw && representation != Representation::kZero &&
+      representation != Representation::kStructural && representation != Representation::kAlias &&
+      !is_lossy_representation(representation))
+    throw_invalid("max_encoded_bytes: unknown representation");
   if (block_qubits > 59) throw_invalid("block width exceeds byte-count range");
-  if (codec != kCodecRaw && codec != kCodecZero && codec != kCodecOrbitAlias &&
-      !is_lossy_codec(codec))
-    throw_invalid("max_encoded_bytes: unknown codec: " + codec);
-  if (codec == kCodecOrbitAlias) return 0;  // Owner reference has no payload.
+  if (representation == Representation::kAlias) return 0;  // Owner reference has no payload.
   // Persisted capacity is distinct from native scratch capacity. The adapter
   // selects whole-block Raw whenever the serialized native packet is no smaller.
   return (std::uint64_t{1} << block_qubits) * 8;

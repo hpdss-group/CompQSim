@@ -97,10 +97,10 @@ std::vector<StateAmplitude> decode_block(const compression::CompressedBlock& blo
                                     std::unique_ptr<QueryContext>& query_context,
                                     const compression::OrbitAliasParams* alias = nullptr) {
   compression::validate_block_meta(block.meta);
-  if (block.meta.codec == compression::kCodecZero) {
+  if (block.meta.representation == compqsim::compression::Representation::kZero) {
     return std::vector<StateAmplitude>(block.meta.amplitude_count, {0.0f, 0.0f});
   }
-  if (block.meta.codec == compression::kCodecRaw && !alias) {
+  if (block.meta.representation == compqsim::compression::Representation::kRaw && !alias) {
     std::vector<StateAmplitude> amps(block.meta.amplitude_count, StateAmplitude(0.0f, 0.0f));
     const std::uint64_t bytes =
         static_cast<std::uint64_t>(block.meta.amplitude_count) * sizeof(StateAmplitude);
@@ -264,7 +264,7 @@ struct SimulationResult::Impl {
     std::optional<memory::HostLease> scratch;
     state.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
       if (remote_alias(id)) return;
-      if (block.meta.codec == compression::kCodecZero) {
+      if (block.meta.representation == compqsim::compression::Representation::kZero) {
         compression::validate_block_meta(block.meta);
         return;
       }
@@ -373,7 +373,7 @@ SimulationResult make_simulation_result(CompressedState&& state,
   impl->stats = stats;
   impl->options = options;
   impl->run_id = run_id;
-  if (options.codec != compression::kCodecRaw) {
+  if (options.codec != "raw") {
     const auto local = orbit_alias_table::records_of(impl->state);
     const auto all = impl->state.shard_size() > 1
         ? gather_orbit_alias_records(local) : local;
@@ -712,12 +712,12 @@ StorageSummary SimulationResult::storage_summary() const {
       add(counts[1], meta.payload_len);
       add(counts[2], compression::envelope_header_size(meta) + std::uint64_t(meta.payload_len));
       add(counts[3], 1);
-      if (meta.codec == compression::kCodecRaw) add(counts[4], 1);
-      else if (meta.codec == compression::kCodecZero) add(counts[5], 1);
-      else if (meta.codec == compression::kCodecNative) add(counts[6], 1);
-      else if (meta.codec == compression::kCodecTemplate) add(counts[7], 1);
-      else if (compression::is_real_projection_codec(meta.codec)) add(counts[8], 1);
-      else if (meta.codec == compression::kCodecOrbitAlias) add(counts[9], 1);
+      if (meta.representation == compqsim::compression::Representation::kRaw) add(counts[4], 1);
+      else if (meta.representation == compqsim::compression::Representation::kZero) add(counts[5], 1);
+      else if (meta.representation == compqsim::compression::Representation::kQuantized) add(counts[6], 1);
+      else if (meta.representation == compqsim::compression::Representation::kStructural) add(counts[7], 1);
+      else if (compression::is_real_representation(meta.representation)) add(counts[8], 1);
+      else if (meta.representation == compqsim::compression::Representation::kAlias) add(counts[9], 1);
       else throw_invalid("storage_summary: unknown block codec");
     });
     communication::allreduce_sum_u64_span(counts, 10);

@@ -83,7 +83,7 @@ WindowRequestPlan build_window_request_plan(const StagePlan& stage_plan,
                                             std::uint64_t capacity_bound, int me);
 
 // ---- 候选与选择结果 ----
-// CandidateFact/SlotCandidates/SelectionResult 与选择逻辑见
+// CandidateFact/SlotCandidates/WindowPlan(SlotSource) 与选择逻辑见
 // compression/quality/window_encoder.hpp(后端只提供事实并执行选中编码)。
 
 // 窗口编码结果:整窗认证通过后才结算到活动组;账本在重试期间不变。

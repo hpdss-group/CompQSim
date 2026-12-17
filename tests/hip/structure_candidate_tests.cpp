@@ -1,5 +1,6 @@
 // 结构 codec 两步编排分支测试:模板报价的 generic 复用/丢弃必须真实触发。
-// 以确定性图案网格驱动 generate_candidate → generic 报价 → finish_candidate,
+// 以确定性图案网格驱动生产链路 generate_candidate → template_fact →
+// 选择器(preferred_plan) → pack_templates/pack_real_candidates,
 // 断言至少覆盖 generic 胜出复用与模板胜出丢弃两条 prepared>0 分支。
 #include <catch2/catch_test_macros.hpp>
 
@@ -13,6 +14,7 @@
 #include "backend/hip/codec/native_structure_codec.hpp"
 #include "compression/block_format.hpp"
 #include "compression/envelope_format.hpp"
+#include "compression/quality/window_encoder.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "hip/support/device_test_buffer.hpp"
 #include "hip/support/hip_context.hpp"
@@ -24,6 +26,45 @@ using compqsim::backend::hip::PlanarCodec;
 using compqsim::test::DeviceTestBuffer;
 using compqsim::test::HipContext;
 using C = std::complex<float>;
+
+compqsim::compression::CandidateFact structure_fact_of(
+    const compqsim::backend::hip::PlanarEncodeResult& result,
+    compqsim::compression::SlotSource source) {
+  compqsim::compression::CandidateFact fact;
+  fact.source = source;
+  fact.representation = result.meta.representation;
+  const std::uint64_t exact = compqsim::compression::envelope_header_size(result.meta) +
+                              result.meta.payload_len;
+  fact.exact = compqsim::compression::ExactQuote{exact};
+  fact.predicted.upper_bound_bytes = exact;
+  fact.preview = compqsim::compression::moments_of(result.quality.moments);
+  return fact;
+}
+
+// Production selection for one template slot: pack the candidate, then let
+// the HIP-free selector choose between its exact bytes and the generic
+// quote (or the provable generic lower bound when no quote was prepared).
+bool structure_wins(NativeStructureCodec& structure,
+                    const std::vector<std::size_t>& generic_sizes,
+                    std::uint32_t amplitudes) {
+  const auto fact_result = structure.template_fact(0);
+  if (!fact_result) return false;
+  structure.pack_templates({1});
+  std::vector<compqsim::compression::SlotCandidates> slots(1);
+  slots[0].structure = structure_fact_of(
+      *fact_result,
+      fact_result->meta.representation == compqsim::compression::Representation::kZero
+          ? compqsim::compression::SlotSource::kZero
+          : compqsim::compression::SlotSource::kTemplate);
+  if (generic_sizes.size() == 1 && generic_sizes[0]) {
+    compqsim::compression::CandidateFact generic;
+    generic.source = compqsim::compression::SlotSource::kPlanar;
+    generic.exact = compqsim::compression::ExactQuote{generic_sizes[0]};
+    slots[0].generic = generic;
+  }
+  const auto plan = compqsim::compression::preferred_plan(slots, amplitudes);
+  return plan.sources[0] != compqsim::compression::SlotSource::kPlanar;
+}
 
 std::vector<C> sparse_pattern(std::size_t n, std::size_t terms, std::uint32_t seed) {
   std::vector<C> values(n, C(0.f, 0.f));
@@ -92,8 +133,7 @@ TEST_CASE("structure candidate quote branches: generic reuse and template discar
       std::printf("STRUCTBRANCH terms=%zu dir=%.2f structure=%llu quoted=%llu skipped=%d\n",
                   terms, direction, static_cast<unsigned long long>(candidate->structure_bytes),
                   static_cast<unsigned long long>(quoted), int(skipped));
-      const auto mask = structure.finish_candidate(sizes);
-      const bool used = !mask.empty() && mask[0];
+      const bool used = structure_wins(structure, sizes, unsigned(n));
       std::printf("STRUCTBRANCH terms=%zu dir=%.2f used=%d kind=%s\n", terms, direction, int(used),
                   used ? compqsim::compression::representation_name(structure.at(0).meta.representation) : "-");
       if (!used && quoted > 0) {
@@ -151,9 +191,12 @@ TEST_CASE("real projection round-trips at the minimum and maximum structure widt
     const compqsim::BlockId ids[] = {0};
     const auto candidate = structure.generate_candidate(views, ids);
     CHECK_FALSE(candidate.has_value());
-    const auto mask = structure.finish_candidate({});
-    REQUIRE(mask.size() == 1);
-    REQUIRE(mask[0]);
+    const auto nominated = structure.nominate_real(nullptr);
+    REQUIRE(nominated.size() == 1);
+    REQUIRE(nominated[0]);
+    const auto available = structure.pack_real_candidates(nominated);
+    REQUIRE(available.size() == 1);
+    REQUIRE(available[0]);
     const auto& encoded = structure.at(0);
     REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kReal);
     CHECK(encoded.meta.amplitude_count == n);
@@ -238,9 +281,7 @@ TEST_CASE("structure candidate quote branch: large phase packet loses to generic
   const std::uint64_t quoted = planar.inspect_budget_packet_bytes(views, sizes);
   REQUIRE(quoted > 0);
   CHECK(quoted < candidate->structure_bytes);  // generic 更小
-  const auto mask = structure.finish_candidate(sizes);
-  CHECK(mask.size() == 1);
-  CHECK_FALSE(mask[0]);
+  CHECK_FALSE(structure_wins(structure, sizes, unsigned(n)));
   // 已报价 generic 包完好可复用:编码结果与报价尺寸一致。
   const auto encoded = planar.encode_prepared(0, nullptr);
   CHECK(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
@@ -347,9 +388,7 @@ TEST_CASE("structure codecs round-trip sparse and phase patterns at actual block
         const compqsim::BlockId ids[] = {0};
         const auto candidate = structure.generate_candidate({view}, ids);
         REQUIRE(candidate.has_value());
-        const auto mask = structure.finish_candidate({});
-        CHECK(mask.size() == 1);
-        CHECK(mask[0]);
+        CHECK(structure_wins(structure, {}, unsigned(n)));
         decode_and_check(structure, structure.at(0), values, 0.0);
       }
 
@@ -392,9 +431,7 @@ TEST_CASE("structure codecs round-trip sparse and phase patterns at actual block
         REQUIRE(candidate.has_value());
         const std::uint64_t term_bytes = 12 + (1 + bits) * 8;
         CHECK(candidate->structure_bytes == compqsim::compression::kEnvelopePrefixSize + 16u + term_bytes);
-        const auto mask = structure.finish_candidate({});
-        CHECK(mask.size() == 1);
-        CHECK(mask[0]);
+        CHECK(structure_wins(structure, {}, unsigned(n)));
         decode_and_check(structure, structure.at(0), values, 1e-5);
       }
     }
@@ -432,9 +469,12 @@ TEST_CASE("real projection packet survives host validation and reload at b=26",
   const compqsim::BlockId ids[] = {0};
   const auto candidate = structure.generate_candidate(views, ids);
   CHECK_FALSE(candidate.has_value());
-  const auto mask = structure.finish_candidate({});
-  REQUIRE(mask.size() == 1);
-  REQUIRE(mask[0]);
+  const auto nominated = structure.nominate_real(nullptr);
+  REQUIRE(nominated.size() == 1);
+  REQUIRE(nominated[0]);
+  const auto available = structure.pack_real_candidates(nominated);
+  REQUIRE(available.size() == 1);
+  REQUIRE(available[0]);
   const auto& encoded = structure.at(0);
   REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kReal);
   REQUIRE(encoded.meta.amplitude_count == n);
@@ -559,9 +599,7 @@ TEST_CASE("dense phase fit survives a screen-rejected constant/sparse scan",
   const compqsim::BlockId ids[] = {0};
   const auto candidate = structure.generate_candidate(views, ids);
   REQUIRE(candidate.has_value());
-  const auto mask = structure.finish_candidate({});
-  REQUIRE(mask.size() == 1);
-  REQUIRE(mask[0]);
+  CHECK(structure_wins(structure, {}, unsigned(n)));
   const auto& encoded = structure.at(0);
   REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kStructural);
   const compqsim::backend::hip::NativeDecodeItem item{
@@ -576,8 +614,8 @@ TEST_CASE("dense phase fit survives a screen-rejected constant/sparse scan",
 
 TEST_CASE("real route compares actual packet bytes against the generic quote",
           "[hip][codec][structure]") {
-  // A Real packet that packs larger than the slot's generic quote must
-  // not enter the structure mask: the estimate alone may not decide.
+  // A Real packet larger than the slot's generic quote must lose the exact
+  // comparison (unless it provably beats every legal generic packet).
   HipContext context;
   const auto stream = context.stream();
   constexpr std::size_t n = 1u << 12;
@@ -602,10 +640,38 @@ TEST_CASE("real route compares actual packet bytes against the generic quote",
   structure.configure_real_residual(0.01L, 0.L);
   const compqsim::BlockId ids[] = {0};
   (void)structure.generate_candidate(views, ids);
-  // A 1-byte generic quote beats any real packet (envelope alone is 21 B).
-  const auto mask = structure.finish_candidate({1});
-  REQUIRE(mask.size() == 1);
-  CHECK_FALSE(mask[0]);
+  const auto nominated = structure.nominate_real(nullptr);
+  REQUIRE(nominated.size() == 1);
+  REQUIRE(nominated[0]);
+  const auto available = structure.pack_real_candidates(nominated);
+  REQUIRE(available.size() == 1);
+  REQUIRE(available[0]);
+  // The estimate alone may not decide: selection uses the actual Real
+  // packet bytes. A generic quote below the provable lower bound is not
+  // a legal outcome, so compare against the smallest legal quote that
+  // still beats (or, when Real is provably cheaper, loses to) Real.
+  const auto& encoded = structure.at(0);
+  const std::uint64_t real_bytes =
+      compqsim::compression::envelope_header_size(encoded.meta) + encoded.meta.payload_len;
+  const auto bound =
+      compqsim::compression::quantized_generic_lower_bound_bytes(unsigned(n));
+  REQUIRE(bound.has_value());
+  std::vector<compqsim::compression::SlotCandidates> slots(1);
+  slots[0].structure =
+      structure_fact_of(encoded, compqsim::compression::SlotSource::kReal);
+  compqsim::compression::CandidateFact generic;
+  generic.source = compqsim::compression::SlotSource::kPlanar;
+  slots[0].generic = generic;
+  if (real_bytes < *bound) {
+    slots[0].generic->exact = compqsim::compression::ExactQuote{*bound};
+    const auto plan = compqsim::compression::preferred_plan(slots, unsigned(n));
+    CHECK(plan.sources[0] == compqsim::compression::SlotSource::kReal);
+  } else {
+    slots[0].generic->exact =
+        compqsim::compression::ExactQuote{real_bytes - 1};
+    const auto plan = compqsim::compression::preferred_plan(slots, unsigned(n));
+    CHECK(plan.sources[0] == compqsim::compression::SlotSource::kPlanar);
+  }
 }
 
 TEST_CASE("structure candidate selection is per-block in a mixed window",
@@ -673,10 +739,24 @@ TEST_CASE("structure candidate selection is per-block in a mixed window",
     std::vector<std::size_t> sizes;
     (void)planar.inspect_budget_packet_bytes(views, sizes);
     REQUIRE(sizes.size() == 2);
-    const auto mask = structure.finish_candidate(sizes);
-    REQUIRE(mask.size() == 2);
-    CHECK(mask[0]);
-    CHECK_FALSE(mask[1]);
+    {
+      const auto fact_result = structure.template_fact(0);
+      REQUIRE(fact_result.has_value());
+      structure.pack_templates({1, 0});
+      std::vector<compqsim::compression::SlotCandidates> slots(2);
+      slots[0].structure = structure_fact_of(
+          *fact_result, compqsim::compression::SlotSource::kTemplate);
+      for (std::size_t i = 0; i < 2; ++i) {
+        compqsim::compression::CandidateFact generic;
+        generic.source = compqsim::compression::SlotSource::kPlanar;
+        generic.exact = compqsim::compression::ExactQuote{sizes[i]};
+        slots[i].generic = generic;
+      }
+      const auto plan =
+          compqsim::compression::preferred_plan(slots, unsigned(n));
+      CHECK(plan.sources[0] == compqsim::compression::SlotSource::kTemplate);
+      CHECK(plan.sources[1] == compqsim::compression::SlotSource::kPlanar);
+    }
     const auto& encoded = structure.at(0);
     REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kStructural);
     CHECK(encoded.meta.payload_len == 24);
@@ -781,10 +861,11 @@ TEST_CASE("real nomination is per-block and independent of phase hints",
     const compqsim::BlockId ids[] = {0, 1};
     const auto candidate = structure.generate_candidate(views, ids);
     CHECK_FALSE(candidate.has_value());
-    const auto mask = structure.finish_candidate({});
-    REQUIRE(mask.size() == views.size());
-    CHECK(mask[0]);
-    if (mixed) CHECK_FALSE(mask[1]);
+    const auto nominated = structure.nominate_real(nullptr);
+    const auto available = structure.pack_real_candidates(nominated);
+    REQUIRE(available.size() == views.size());
+    CHECK(available[0]);
+    if (mixed) CHECK_FALSE(available[1]);
     const auto& encoded = structure.at(0);
     REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kReal);
     DeviceTestBuffer<float2> decoded(n);

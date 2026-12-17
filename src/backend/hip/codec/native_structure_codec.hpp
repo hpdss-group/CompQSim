@@ -47,8 +47,10 @@ class NativeStructureCodec {
   void configure(Offer offer, std::size_t stage);
   // 后端只提供候选事实并执行选中编码(选择/剪枝/阶梯在 HIP-free 的
   // compression/quality/window_encoder):generate 只筛选并逐块生成模板
-  // 候选(不打包);pack_candidates 打包模板候选并编码 Real 提名运行,
-  // 返回逐槽结构候选可用性(at(i) 为该槽精确报价与预览质量的来源)。
+  // 候选(不打包、不探 Real);template_fact 给出候选槽的精确报价与预览
+  // 质量矩;选中后 pack_templates 按掩码打包。Real 提名在模板提名之后
+  // 只对未命中模板的非零纯实槽运行(nominate_real),pack_real_candidates
+  // 编码提名运行并返回逐槽可用性(at(i) 为已编码结构结果)。
   struct TemplateCandidate {
     std::uint64_t structure_bytes = 0;  // envelope-inclusive, candidate blocks only
     std::size_t candidate_blocks = 0;
@@ -56,12 +58,15 @@ class NativeStructureCodec {
   };
   std::optional<TemplateCandidate> generate_candidate(
       const std::vector<ConstComplexView>& views, const BlockId* ids);
-  // 打包全部结构候选(模板候选槽 + Real 提名运行中编码成功槽),不作
-  // generic 比价;返回逐槽可用性掩码。选择由上层选择器完成。
-  std::vector<char> pack_candidates();
-  // 兼容入口(测试直接使用):在 pack_candidates 之上按 generic 精确报价
-  // 逐槽比价,返回结构掩码。生产路径不经此入口(选择器统一决策)。
-  std::vector<char> finish_candidate(const std::vector<std::size_t>& generic_sizes);
+  // 未打包的模板候选事实(最终 meta + 精确字节 + 预览质量);无候选为 nullopt。
+  std::optional<PlanarEncodeResult> template_fact(std::size_t index) const;
+  // Real 提名(模板提名之后):仅未命中模板的非零纯实槽有资格;eligible
+  // 为会话标记的待选槽位掩码(空指针表示全部),返回逐槽提名掩码。
+  std::vector<char> nominate_real(const std::vector<char>* eligible);
+  // 按掩码打包已选模板候选(零候选不启动打包核,不改动未选槽结果)。
+  void pack_templates(const std::vector<char>& mask);
+  // 按掩码编码 Real 提名运行,返回逐槽可用性(编码不可行槽为 0)。
+  std::vector<char> pack_real_candidates(const std::vector<char>& mask);
   const PlanarEncodeResult& at(std::size_t index) const;
   void decode(const NativeDecodeItem* items, std::size_t count);
   void configure_budget_route_stage(double energy,std::uint64_t amplitudes);
@@ -71,7 +76,6 @@ class NativeStructureCodec {
  private:
   void screen(const std::vector<ConstComplexView>& views);
   std::optional<std::uint64_t> propose_templates(const BlockId* ids);
-  void pack_templates();
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

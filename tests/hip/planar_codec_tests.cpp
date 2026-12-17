@@ -591,6 +591,225 @@ TEST_CASE("budget preview commits a native packet and independently reloads its 
   check_bits(decoded.read(context.stream()), zeros);
 }
 
+// Masked (on-demand) submission: the externally provided slot participates
+// in scans, nomination statistics and whole-window certification through
+// its preview moments, but no Generic packet is submitted for it, no
+// outcome is fabricated for it, and the cursor skips it explicitly.
+TEST_CASE("masked budget preparation submits only generic slots",
+          "[hip][codec][native][masked]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 16;
+  const auto layout = WorkspaceLayout::kAoS;
+  CodecBuffer source(n, layout), other(n, layout), decoded(n, layout);
+  std::vector<C> values(n), other_values(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    values[i] = C(float(int(i % 9) - 4) / 64, float(int(i % 7) - 3) / 128);
+    other_values[i] = C(float(int(i % 5) - 2) / 32, float(int(i % 3) - 1) / 64);
+  }
+  source.upload(values, context.stream());
+  other.upload(other_values, context.stream());
+  decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+
+  backend::hip::PlanarWindowBudget budget;
+  budget.direction = 0.001;
+  budget.norm_lo = 0.9;
+  budget.norm_hi = 1.1;
+  budget.affine_direction = 0.001L;
+  budget.affine_slope = 0.002L;
+  budget.stage_gain_cap = 0.001L;
+  double other_energy = 0;
+  for (const auto& v : other_values) other_energy += std::norm(v);
+  compression::unified_window::Moments other_moments;
+  other_moments.n = other_energy;
+  other_moments.q = other_energy;
+  budget.submit_mask = {1, 0};
+  budget.external = {{}, other_moments};
+  PlanarCodec codec(n, context.stream(), layout,
+                    compqsim::compression::Representation::kQuantized, 2);
+  // Exactly one stream submitted although both blocks are nonzero.
+  REQUIRE(codec.prepare_budget_encode_batch(
+              {source.input(), other.input()}, budget, nullptr, nullptr) == 1);
+  // No fabricated Generic outcome for the external slot.
+  CHECK_FALSE(codec.prepared_outcome(1, true).has_value());
+  CHECK_THROWS_AS(codec.encode_prepared(1), std::logic_error);
+  const auto encoded = codec.encode_prepared(0, nullptr);
+  REQUIRE(encoded.meta.representation ==
+          compqsim::compression::Representation::kQuantized);
+  codec.skip_prepared(1);
+  DeviceTestBuffer<std::byte> packet(encoded.meta.payload_len);
+  REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, packet.count,
+                         hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+  REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+  codec.decode(encoded.meta, packet.pointer, decoded.view());
+  const auto actual = decoded.read(context.stream());
+  double energy = 0, residual = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    energy += std::norm(std::complex<double>(values[i]));
+    residual += std::norm(std::complex<double>(actual[i]) -
+                          std::complex<double>(values[i]));
+  }
+  CHECK(residual > 0.0);
+  CHECK(residual <= budget.direction * (energy + other_energy) * 2);
+}
+
+TEST_CASE("masked budget preparation validates mask and external moments",
+          "[hip][codec][native][masked]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 12;
+  const auto layout = WorkspaceLayout::kAoS;
+  CodecBuffer source(n, layout), other(n, layout);
+  std::vector<C> values(n), other_values(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    values[i] = C(float(int(i % 9) - 4) / 64, float(int(i % 7) - 3) / 128);
+    other_values[i] = C(float(int(i % 5) - 2) / 32, 0.f);
+  }
+  source.upload(values, context.stream());
+  other.upload(other_values, context.stream());
+  PlanarCodec codec(n, context.stream(), layout,
+                    compqsim::compression::Representation::kQuantized, 2);
+  backend::hip::PlanarWindowBudget budget;
+  budget.direction = 0.001;
+  budget.norm_lo = 0.9;
+  budget.norm_hi = 1.1;
+  budget.affine_direction = 0.001L;
+  budget.affine_slope = 0.002L;
+  budget.stage_gain_cap = 0.001L;
+  const compression::unified_window::Moments moments;
+  // Short mask: missing slots must not silently become external.
+  budget.submit_mask = {1};
+  budget.external = {moments, moments};
+  CHECK_THROWS_AS(codec.prepare_budget_encode_batch(
+                      {source.input(), other.input()}, budget, nullptr, nullptr),
+                  std::invalid_argument);
+  // Short external vector: missing previews must not default to zero.
+  budget.submit_mask = {1, 0};
+  budget.external = {moments};
+  CHECK_THROWS_AS(codec.prepare_budget_encode_batch(
+                      {source.input(), other.input()}, budget, nullptr, nullptr),
+                  std::invalid_argument);
+}
+
+TEST_CASE("masked budget certification merges lossy external preview moments",
+          "[hip][codec][native][masked]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 16;
+  const auto layout = WorkspaceLayout::kAoS;
+  for (const bool excessive : {true, false}) {
+    CAPTURE(excessive);
+    CodecBuffer source(n, layout), other(n, layout);
+    std::vector<C> values(n), other_values(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      values[i] = C(float(int(i % 9) - 4) / 64, float(int(i % 7) - 3) / 128);
+      other_values[i] = C(float(int(i % 5) - 2) / 32, float(int(i % 3) - 1) / 64);
+    }
+    source.upload(values, context.stream());
+    other.upload(other_values, context.stream());
+    double other_energy = 0;
+    for (const auto& v : other_values) other_energy += std::norm(v);
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    compression::unified_window::Moments external;
+    external.n = other_energy;
+    external.q = other_energy;
+    // A lossless-looking external preview would let the coded attempt
+    // certify; a lossy one beyond the window allowance must not.
+    external.error = excessive ? 0.5L * other_energy : 0.0001L * other_energy;
+    budget.submit_mask = {1, 0};
+    budget.external = {{}, external};
+    PlanarCodec codec(n, context.stream(), layout,
+                      compqsim::compression::Representation::kQuantized, 2);
+    const std::size_t streams = codec.prepare_budget_encode_batch(
+        {source.input(), other.input()}, budget, nullptr, nullptr);
+    if (excessive) {
+      // All coded attempts fail whole-window certification: exact fallback
+      // submits nothing (the external slot is never counted as zero-error).
+      CHECK(streams == 0);
+      std::vector<std::size_t> sizes;
+      (void)codec.inspect_budget_packet_bytes({source.input(), other.input()}, sizes);
+      const auto outcome = codec.prepared_outcome(0, true);
+      REQUIRE(outcome.has_value());
+      CHECK(outcome->meta.representation ==
+            compqsim::compression::Representation::kRaw);
+      CHECK_FALSE(codec.prepared_outcome(1, true).has_value());
+      const auto encoded = codec.encode_prepared(0, nullptr);
+      CHECK(encoded.meta.representation ==
+            compqsim::compression::Representation::kRaw);
+      CHECK(encoded.quality.moments.e == 0.0);
+      codec.skip_prepared(1);
+    } else {
+      REQUIRE(streams == 1);
+      const auto encoded = codec.encode_prepared(0, nullptr);
+      CHECK(encoded.meta.representation ==
+            compqsim::compression::Representation::kQuantized);
+      codec.skip_prepared(1);
+    }
+  }
+}
+
+TEST_CASE("masked multichunk SoA preparation submits only masked logical blocks",
+          "[hip][codec][native][masked][geometry]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 17;
+  const auto layout = WorkspaceLayout::kSoA;
+  CodecBuffer first(n, layout), middle(n, layout), last(n, layout), decoded(n, layout);
+  std::vector<C> first_values(n), middle_values(n), last_values(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    first_values[i] = C(float(int(i % 9) - 4) / 64, float(int(i % 7) - 3) / 128);
+    middle_values[i] = C(float(int(i % 5) - 2) / 32, float(int(i % 3) - 1) / 64);
+    last_values[i] = C(float(int(i % 11) - 5) / 64, float(int(i % 6) - 2) / 128);
+  }
+  first.upload(first_values, context.stream());
+  middle.upload(middle_values, context.stream());
+  last.upload(last_values, context.stream());
+  decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+  double middle_energy = 0, last_energy = 0;
+  for (const auto& v : middle_values) middle_energy += std::norm(v);
+  for (const auto& v : last_values) last_energy += std::norm(v);
+  backend::hip::PlanarWindowBudget budget;
+  budget.direction = 0.001;
+  budget.norm_lo = 0.9;
+  budget.norm_hi = 1.1;
+  budget.affine_direction = 0.001L;
+  budget.affine_slope = 0.002L;
+  budget.stage_gain_cap = 0.001L;
+  compression::unified_window::Moments external;
+  external.n = middle_energy;
+  external.q = middle_energy;
+  budget.submit_mask = {1, 0, 1};
+  budget.external = {{}, external, {}};
+  PlanarCodec codec(n, context.stream(), layout,
+                    compqsim::compression::Representation::kQuantized, 3);
+  // Two submitted logical blocks x two 2^16 substreams; the external
+  // middle block maps to no substreams at all.
+  REQUIRE(codec.prepare_budget_encode_batch(
+              {first.input(), middle.input(), last.input()}, budget, nullptr, nullptr) == 4);
+  CHECK_FALSE(codec.prepared_outcome(1, true).has_value());
+  const auto encoded_first = codec.encode_prepared(0, nullptr);
+  REQUIRE(encoded_first.meta.representation ==
+          compqsim::compression::Representation::kQuantized);
+  codec.skip_prepared(1);
+  const auto encoded_last = codec.encode_prepared(2, nullptr);
+  REQUIRE(encoded_last.meta.representation ==
+          compqsim::compression::Representation::kQuantized);
+  DeviceTestBuffer<std::byte> packet(encoded_last.meta.payload_len);
+  REQUIRE(hipMemcpyAsync(packet.pointer, encoded_last.device_payload, packet.count,
+                         hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+  REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+  codec.decode(encoded_last.meta, packet.pointer, decoded.view());
+  const auto actual = decoded.read(context.stream());
+  double residual = 0;
+  for (std::size_t i = 0; i < n; ++i)
+    residual += std::norm(std::complex<double>(actual[i]) -
+                          std::complex<double>(last_values[i]));
+  CHECK(residual > 0.0);
+  CHECK(residual <= budget.direction * (last_energy + middle_energy) * 4);
+}
+
 // The stage certificate measures the encoder preview; the next stage
 // reloads through the decoder. The two must agree bit for bit, or the
 // certificate would silently describe a different state than the one

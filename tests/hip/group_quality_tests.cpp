@@ -327,6 +327,189 @@ TEST_CASE("ledger rejects template candidate and reuses the prepared generic pac
   CHECK(counters.structure_rejected == 1);
 }
 
+namespace {
+
+compqsim::CompressionStageConfig make_b16_config(double budget, std::uint64_t held,
+                                                 std::uint64_t bpg, std::size_t n) {
+  compqsim::compression::ErrorController controller(budget, 1,
+                                                    compqsim::FidelityStrategy::kTriangle);
+  const auto trial = controller.proposal();
+  compqsim::CompressionStageConfig config;
+  config.stage = 0;
+  config.exact = false;
+  config.held_blocks = held;
+  config.blocks_per_group = bpg;
+  config.rank_count = 1;
+  config.numeric_bound = compqsim::compression::numeric_bound(
+      16, static_cast<std::size_t>(held), 1);
+  const auto offers = compqsim::stage_fidelity::make_stage_offers(
+      budget, controller, trial, 1, config.numeric_bound);
+  REQUIRE(offers.has_value());
+  config.offer = offers->window;
+  config.affine = offers->affine;
+  config.amplitudes = n;
+  config.energy_lower_bound = 1.0;
+  return config;
+}
+
+std::unique_ptr<compqsim::ExecutionContext> make_b16_context(
+    double budget, unsigned qubits, unsigned group_qubits,
+    std::vector<compqsim::compression::TemplateHintRecipe> hints = {}) {
+  compqsim::Options options;
+  options.device_id = 0;
+  options.codec = "native";
+  options.block_qubits = 16;
+  options.group_qubits = group_qubits;
+  options.fidelity_error_budget = budget;
+  auto builder = compqsim::CircuitBuilder(int(qubits)).h(0);
+  if (qubits > 16) builder = builder.cnot(0, 16);  // span both blocks: 2-slot workspace
+  const auto planned = compqsim::plan(builder.build(), options, 1);
+  return compqsim::create_execution_context(options, planned, std::move(hints),
+                                            compqsim::compression::RuntimeSwitches{});
+}
+
+void upload_raw_block(compqsim::ExecutionContext& context, std::uint64_t rank,
+                      const std::vector<compqsim::StateAmplitude>& values) {
+  compqsim::compression::BlockMeta meta;
+  meta.amplitude_count = static_cast<std::uint32_t>(values.size());
+  meta.payload_len = static_cast<std::uint32_t>(values.size() * sizeof(compqsim::StateAmplitude));
+  context.upload_block(rank, meta, reinterpret_cast<const std::byte*>(values.data()),
+                       meta.payload_len);
+  context.decode_block(rank, meta);
+}
+
+std::vector<compqsim::StateAmplitude> phase_pattern(
+    std::size_t n, long double tail_amplitude = 0.L) {
+  const std::complex<float> factors[3] = {std::polar(1.f, 0.25f * 3.14159265f),
+                                          std::polar(1.f, 0.5f * 3.14159265f),
+                                          std::polar(1.f, 0.75f * 3.14159265f)};
+  std::vector<std::complex<float>> values(n, {0.f, 0.f});
+  for (std::size_t i = 0; i < n; ++i) {
+    if ((i & 0xFFF8u) != 0x1230u) continue;
+    std::complex<float> v{1.f, 0.f};
+    for (unsigned bit = 0; bit < 3; ++bit)
+      if (i & (1u << bit)) v *= factors[bit];
+    values[i] = v;
+  }
+  double energy = 0;
+  for (const auto& v : values) energy += std::norm(v);
+  std::vector<compqsim::StateAmplitude> out(n);
+  for (std::size_t i = 0; i < n; ++i)
+    out[i] = {float(values[i].real() / std::sqrt(energy)),
+              float(values[i].imag() / std::sqrt(energy))};
+  if (tail_amplitude > 0.L) out[n - 1] = {float(tail_amplitude), 0.f};
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("all-zero window submits no generic streams", "[group-quality]") {
+  constexpr std::size_t n = 65536;
+  auto context = make_b16_context(1e-8, 16, 16);
+  const auto config = make_b16_config(1e-8, 1, 1, n);
+  const std::vector<compqsim::StateAmplitude> values(n);
+  std::vector<std::byte> payload(n * sizeof(compqsim::StateAmplitude));
+  context->begin_compression_stage(config);
+  upload_raw_block(*context, 0, values);
+  context->begin_group(0);
+  const compqsim::BlockId ids[1] = {0};
+  int calls = 0;
+  context->prepare_group_encode_batch_for_ids(
+      0, 1, ids, [](void* state) { ++*static_cast<int*>(state); }, &calls);
+  const auto encoded = context->encode_block(0, 16);
+  context->persist(encoded, encoded.meta.payload_len ? payload.data() : nullptr, payload.size());
+  context->end_group();
+  const auto counters = context->compression_counters();
+  const auto quality = context->take_trial_quality();
+  REQUIRE(quality.size() == 1);
+  CHECK(encoded.meta.representation == compqsim::compression::Representation::kZero);
+  CHECK(encoded.meta.payload_len == 0);
+  CHECK(calls == 1);
+  CHECK(counters.budget_windows == 1);
+  CHECK(counters.stock_prepared == 0);
+  CHECK(counters.stock_committed == 0);
+  CHECK(context->stats().native_batched_encode_streams == 0);
+}
+
+TEST_CASE("phase candidate rejected by ledger prepares generic once without rescreening",
+          "[group-quality]") {
+  // Phase 模板初筛通过但整窗账本拒绝(tiny-budget):采样不得先跳过 Generic
+  // 再在认证失败后反复采样;应直接无采样备 Generic 恰一次并复用其结果。
+  constexpr std::size_t n = 65536;
+  const compqsim::compression::TemplateHintRecipe recipe{
+      16, {{0xFFF8, 0x1230, {{1, 0.125}, {2, 0.25}, {4, 0.375}}}}};
+  auto context = make_b16_context(1e-8, 16, 16, {recipe});
+  const auto config = make_b16_config(1e-8, 1, 1, n);
+  const auto values = phase_pattern(n, std::sqrt((1.0L - config.offer.norm_lo) * 0.5L));
+  std::vector<std::byte> payload(n * sizeof(compqsim::StateAmplitude));
+  context->begin_compression_stage(config);
+  upload_raw_block(*context, 0, values);
+  context->begin_group(0);
+  const compqsim::BlockId ids[1] = {0};
+  int calls = 0;
+  context->prepare_group_encode_batch_for_ids(
+      0, 1, ids, [](void* state) { ++*static_cast<int*>(state); }, &calls);
+  const auto encoded = context->encode_block(0, 16);
+  context->persist(encoded, encoded.meta.payload_len ? payload.data() : nullptr, payload.size());
+  context->end_group();
+  const auto counters = context->compression_counters();
+  const auto quality = context->take_trial_quality();
+  REQUIRE(quality.size() == 1);
+  CHECK(quality[0].moments.e == 0.0);
+  CHECK(encoded.meta.representation == compqsim::compression::Representation::kRaw);
+  CHECK(calls == 1);
+  CHECK(counters.stock_prepared == 1);
+  CHECK(counters.stock_committed == 1);
+  CHECK(counters.stock_discarded == 0);
+}
+
+TEST_CASE("real and phase window keeps exact generic comparison", "[group-quality]") {
+  // Real 与 Phase 同窗:整窗采样不得跳过 Generic(Real 保留精确比价),
+  // Generic 备包恰一次并按槽位精确字节选择,两块均整窗结算通过。
+  constexpr std::size_t n = 65536;
+  const compqsim::compression::TemplateHintRecipe recipe{
+      17, {{0xFFF8, 0x1230, {{1, 0.125}, {2, 0.25}, {4, 0.375}}}}};
+  auto context = make_b16_context(0.001, 17, 17, {recipe});
+  const auto config = make_b16_config(0.001, 2, 2, n);
+  std::vector<compqsim::StateAmplitude> real_values(n);
+  double energy = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    real_values[i] = {float(int(i % 13) - 6) / 64.f, 0.f};
+    energy += std::norm(std::complex<double>(real_values[i]));
+  }
+  for (auto& v : real_values) v *= float(1.0 / std::sqrt(energy));
+  const auto phase_values = phase_pattern(n);
+  std::vector<std::byte> payload0(n * sizeof(compqsim::StateAmplitude));
+  std::vector<std::byte> payload1(n * sizeof(compqsim::StateAmplitude));
+  context->begin_compression_stage(config);
+  upload_raw_block(*context, 0, real_values);
+  upload_raw_block(*context, 1, phase_values);
+  context->begin_group(0);
+  const compqsim::BlockId ids[2] = {0, 1};
+  int calls = 0;
+  context->prepare_group_encode_batch_for_ids(
+      0, 2, ids, [](void* state) { ++*static_cast<int*>(state); }, &calls);
+  const auto encoded_real = context->encode_block(0, 16);
+  context->persist(encoded_real,
+                    encoded_real.meta.payload_len ? payload0.data() : nullptr, payload0.size());
+  const auto encoded_phase = context->encode_block(1, 16);
+  context->persist(encoded_phase,
+                    encoded_phase.meta.payload_len ? payload1.data() : nullptr, payload1.size());
+  context->end_group();
+  const auto counters = context->compression_counters();
+  const auto quality = context->take_trial_quality();
+  REQUIRE(quality.size() == 2);
+  CHECK(calls == 1);
+  CHECK(counters.stock_prepared == 1);
+  CHECK(counters.stock_committed == 1);
+  CHECK(context->stats().native_batched_encode_streams > 0);
+  // Both structure facts must exist and win their exact comparisons:
+  // Real for the dense pure-real block, Phase template for the phase block.
+  CHECK(encoded_real.meta.representation == compqsim::compression::Representation::kReal);
+  CHECK(encoded_phase.meta.representation ==
+        compqsim::compression::Representation::kStructural);
+}
+
 TEST_CASE("interleaved contexts keep gate-plan hits separate", "[hip][executor][stats]") {
   // 两上下文交替派发后各自同步:命中计数按上下文归属,不再按 drain 时刻串账。
   auto a = make_context_and_plan();

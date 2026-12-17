@@ -202,6 +202,11 @@ struct PreparedBlock {
   PreparedPacketCheck packet_check{};
   bool has_scan = false;
   bool quality_ready = false;
+  // Externally provided slot (masked submission): no Generic packet is
+  // prepared; external_moments is the provider's preview used by window
+  // certification and budget writeback accounting.
+  bool external = false;
+  compression::unified_window::Moments external_moments{};
   double bound = 0.;
   bool multichunk_native = false;
   // Exact (Raw) moments computed once by prepared_outcome and reused by

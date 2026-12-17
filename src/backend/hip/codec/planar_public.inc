@@ -43,6 +43,15 @@ std::size_t PlanarCodec::prepare_budget_encode_batch(
     const std::vector<ConstComplexView>& inputs, const PlanarWindowBudget& budget,
     void (*after_submit)(void*), void* user) {
   impl_->require_device();
+  // Closed contract: a masked submission must align exactly with the
+  // inputs; every non-submitted slot needs its external preview moments.
+  // Missing entries are a programming error, never a zero-moment default.
+  if (!budget.submit_mask.empty() || !budget.external.empty()) {
+    if (budget.submit_mask.size() != inputs.size() ||
+        budget.external.size() != inputs.size())
+      throw std::invalid_argument(
+          "compqsim: masked submission requires aligned mask and external moments");
+  }
   return impl_->prepare_budget_batch(inputs, budget, after_submit, user);
 }
 
@@ -62,6 +71,9 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
   sizes.resize(inputs.size());
   std::size_t sum=0;
   for (std::size_t i=0; i<inputs.size(); ++i) {
+    // Externally provided slots submit no Generic packet (size 0 here);
+    // their bytes belong to the providing backend's facts.
+    if (p.prepared[i].external) { sizes[i]=0; continue; }
     if (!p.prepared[i].has_scan) throw std::logic_error("compqsim: missing native byte quote scan");
     // Sizes come from the same outcome writeback will produce, so the
     // quote can never disagree with the committed packet.
@@ -74,10 +86,17 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
 std::optional<PlanarCodec::PreparedOutcome> PlanarCodec::prepared_outcome(
     std::size_t index, bool with_moments) {
   auto& p=*impl_;
-  if (p.current_prepared || index>=p.prepared_count || !p.prepared[index].has_scan)
+  if (p.current_prepared || index>=p.prepared_count || !p.prepared[index].has_scan ||
+      p.prepared[index].external)
     return std::nullopt;
   const auto outcome=p.prepared_outcome(index, with_moments);
   return PreparedOutcome{outcome.meta, outcome.wire_bytes, outcome.quality};
+}
+
+void PlanarCodec::skip_prepared(std::size_t index) {
+  auto& p=*impl_;
+  p.require_device();
+  p.skip_prepared(index);
 }
 
 void PlanarCodec::configure_live_quote_screen(std::size_t real_bytes) {
@@ -109,6 +128,8 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
   if (p.current_prepared || index != p.next_prepared || index >= p.prepared_count)
     throw std::logic_error("compqsim: invalid prepared block order");
   auto& block = p.prepared[index];
+  if (block.external)
+    throw std::logic_error("compqsim: externally provided slot must be skipped, not encoded");
   ++p.next_prepared;
   p.current_prepared = &block;
   struct ResetPrepared {
@@ -118,19 +139,10 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
   p.require_device();
   auto result = p.finish_prepared(block);
 
-  if (p.check_budget_output) {
-    auto& actual = p.budget_actual;
-    actual.add(result.quality.moments);
-    if (p.next_prepared == p.prepared_count) {
-      // An all-zero batch has zero moments by construction and earns nothing;
-      // it is not a preview/writeback disagreement.
-      const bool all_zero = actual.n == 0.L && actual.q == 0.L && actual.error == 0.L;
-      if (!all_zero && (!(actual.n > 0.L && actual.q > 0.L) ||
-          !p.unified_allows(actual.n,actual.q,actual.error)))
-        throw std::logic_error("compqsim: budget-only writeback disagrees with certified preview");
-      p.check_budget_output = false;
-      if (final_moments) *final_moments = actual;
-    }
+  {
+    compression::unified_window::Moments step;
+    step.add(result.quality.moments);
+    p.budget_advance(step, final_moments);
   }
 
   result.stats.prepared_scan = block.has_scan;

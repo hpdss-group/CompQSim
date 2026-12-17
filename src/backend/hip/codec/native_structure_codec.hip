@@ -154,11 +154,11 @@ struct NativeStructureCodec::Impl {
   const float2* encode_source_=nullptr;
   unsigned encode_blocks_=0;
   RealPrekeyRoute::Screen screened;
+  Initial screen_input_{};  // whole-window screen aggregate (Real probe pitch)
   // Per-block screen rows and Real nominations from the shared probe:
   // hints never gate these (they only nominate Phase template fits).
   std::vector<pattern::ScreenEnergy> screen_rows_;
   std::vector<char> real_selected_;
-  std::chrono::steady_clock::time_point encode_start{};
 };
 
 NativeStructureCodec::NativeStructureCodec(std::size_t capacity,hipStream_t stream,
@@ -199,28 +199,75 @@ std::optional<NativeStructureCodec::TemplateCandidate> NativeStructureCodec::gen
   return TemplateCandidate{*bytes, p.templates->candidate_blocks(), views.size()};
 }
 
-std::vector<char> NativeStructureCodec::pack_candidates() {
+std::optional<PlanarEncodeResult> NativeStructureCodec::template_fact(
+    std::size_t index) const {
+  const auto& p=*impl_;
+  if (index>=p.encode_blocks_ || !p.templates->candidate(unsigned(index)))
+    return std::nullopt;
+  return p.templates->preview(unsigned(index));
+}
+
+std::vector<char> NativeStructureCodec::nominate_real(
+    const std::vector<char>* eligible) {
+  auto& p=*impl_;
+  std::vector<char> selected(p.encode_blocks_, 0);
+  if (!p.encode_source_ || !p.prekey_route.can_quote() ||
+      p.offer.residual_cap<0.L || !(p.screen_input_.n>0.) ||
+      !std::isfinite(p.screen_input_.n))
+    return selected;
+  // Only blocks without a template candidate may probe Real; a template
+  // hit (even one that later loses the exact comparison) never nominates.
+  std::vector<char> mask(p.encode_blocks_, 0);
+  bool any=false;
+  for (unsigned i=0;i<p.encode_blocks_;++i) {
+    const bool ok = i<p.screen_rows_.size() && !p.templates->candidate(i) &&
+        p.screen_rows_[i].live && p.screen_rows_[i].imag==0. &&
+        p.screen_rows_[i].norm>0. && std::isfinite(p.screen_rows_[i].norm) &&
+        (!eligible || (i<eligible->size() && (*eligible)[i]));
+    mask[i]=char(ok);
+    any = any || ok;
+  }
+  if (!any) return selected;
+  // Probe only eligible blocks: zero their device rows (the screen rows
+  // live in the route's own buffer now, untouched by template kernels),
+  // then mask the returned nominations defensively.
+  auto rows=p.screen_rows_;
+  for (unsigned i=0;i<p.encode_blocks_ && i<rows.size();++i)
+    if (!mask[i]) rows[i]={};
+  p.prekey_route.upload_energy(rows, p.encode_blocks_);
+  auto* const real_encoder=p.real_workspace.encoder.get();
+  const auto quoted=p.prekey_route.quote_per_block(
+      p.encode_source_, p.encode_blocks_, p.offer, p.screen_input_,
+      p.prekey_route.energy_rows.data, real_encoder->quotes.data);
+  for (unsigned i=0;i<p.encode_blocks_ && i<quoted.size();++i)
+    selected[i]=char(mask[i] && quoted[i]);
+  p.real_selected_=selected;
+  return selected;
+}
+
+void NativeStructureCodec::pack_templates(const std::vector<char>& mask) {
+  auto& p=*impl_;
+  if (!p.encode_source_) return;
+  p.templates->pack(p.encode_blocks_, p.results, mask);
+}
+
+std::vector<char> NativeStructureCodec::pack_real_candidates(
+    const std::vector<char>& mask) {
   auto& p=*impl_;
   std::vector<char> available(p.encode_blocks_, 0);
   if (!p.encode_source_) return available;
   const unsigned blocks=p.encode_blocks_;
-  // Templates first: pack every template candidate slot (selection vs
-  // generic is the caller's; at(i) carries its exact quote + preview).
-  bool any_template=false;
-  for (unsigned i=0;i<blocks;++i) {
-    if (p.templates->candidate(i)) {
-      available[i]=1;
-      any_template=true;
-    }
-  }
-  if (any_template) pack_templates();
-  // Real second, batched by consecutive runs of Real-nominated blocks
-  // that are not template candidates. A run whose encode is infeasible
-  // (raw chunk, pitch or aggregate acceptance) yields no candidate.
+  const auto nominated=[&](unsigned i) {
+    return i<mask.size() && mask[i] && i<p.real_selected_.size() &&
+        p.real_selected_[i] && !p.templates->candidate(i);
+  };
+  // Batched by consecutive runs of Real-nominated blocks. A run whose
+  // encode is infeasible (raw chunk, pitch or aggregate acceptance)
+  // yields no candidate.
   for (unsigned i=0;i<blocks;) {
-    if (available[i] || i>=p.real_selected_.size() || !p.real_selected_[i]) { ++i; continue; }
+    if (!nominated(i)) { ++i; continue; }
     unsigned end=i+1;
-    while (end<blocks && !available[end] && end<p.real_selected_.size() && p.real_selected_[end]) ++end;
+    while (end<blocks && nominated(end)) ++end;
     Initial subset{};
     for (unsigned k=i;k<end;++k) {
       subset.n+=p.screen_rows_[k].norm;
@@ -234,26 +281,6 @@ std::vector<char> NativeStructureCodec::pack_candidates() {
     i=end;
   }
   return available;
-}
-
-std::vector<char> NativeStructureCodec::finish_candidate(
-    const std::vector<std::size_t>& generic_sizes) {
-  auto& p=*impl_;
-  std::vector<char> mask(p.encode_blocks_, 0);
-  if (!p.encode_source_) return mask;
-  const unsigned blocks=p.encode_blocks_;
-  const bool have_generic=generic_sizes.size()==blocks;
-  const std::vector<char> available=pack_candidates();
-  // Per-slot byte comparison on exact quotes (template candidate_bytes
-  // and real wire size both equal envelope_header_size+payload_len here).
-  for (unsigned i=0;i<blocks;++i) {
-    if (!available[i]) continue;
-    const std::size_t wire =
-        compression::envelope_header_size(p.results[i].meta) +
-        p.results[i].meta.payload_len;
-    if (!have_generic || wire<generic_sizes[i]) mask[i]=1;
-  }
-  return mask;
 }
 
 void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
@@ -302,25 +329,20 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
   }
   p.encode_source_=source;
   p.encode_blocks_=blocks;
-  p.encode_start=std::chrono::steady_clock::now();
-  auto* const real_encoder=p.real_workspace.encoder.get();
-  const bool can_quote=p.prekey_route.can_quote() && p.offer.residual_cap>=0.L;
   // The shared screen always runs: it produces the per-block rows both
   // routes nominate from. A phase hint only adds Phase fits inside
   // propose(); it must not disable the screen or the Real nomination
   // (previously any hint skipped this whole block, so a non-matching
-  // hint silently closed the Real route).
-  static_assert(sizeof(pattern::ScreenEnergy)<=sizeof(pattern::BlockProposals));
-  static_assert(alignof(pattern::ScreenEnergy)<=alignof(pattern::BlockProposals));
-  auto* totals=p.prekey_route.can_quote()
-      ? reinterpret_cast<pattern::ScreenEnergy*>(p.templates->simple.data) : nullptr;
+  // hint silently closed the Real route). Real probing itself is
+  // deferred to nominate_real(), after template nomination, and reads
+  // the route's own energy buffer (never a template-owned scratch the
+  // proposal kernels overwrite).
+  pattern::ScreenEnergy* totals=p.prekey_route.can_quote()
+      ? p.prekey_route.energy_rows.data : nullptr;
   p.screened=p.prekey_route.screen(source,blocks,p.offer,p.templates->faults.data,totals);
+  p.screen_input_=p.screened.input;
   p.screen_rows_=std::move(p.screened.rows);
   p.real_selected_.assign(blocks,0);
-  if (can_quote && totals && p.screened.input.n>0. && std::isfinite(p.screened.input.n)) {
-    p.real_selected_=p.prekey_route.quote_per_block(source,blocks,p.offer,p.screened.input,totals,
-                                                    real_encoder->quotes.data);
-  }
 }
 
 std::optional<std::uint64_t> NativeStructureCodec::propose_templates(const BlockId* ids) {
@@ -329,13 +351,6 @@ std::optional<std::uint64_t> NativeStructureCodec::propose_templates(const Block
   const std::vector<pattern::ScreenEnergy>* rows =
       p.screen_rows_.size()==p.encode_blocks_ ? &p.screen_rows_ : nullptr;
   return p.templates->propose(p.encode_source_, p.encode_blocks_, p.offer, ids, rows);
-}
-
-void NativeStructureCodec::pack_templates() {
-  auto& p=*impl_;
-  p.templates->pack(p.encode_blocks_, p.results);
-  p.results[0].stats.compress_ms=
-      std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-p.encode_start).count();
 }
 
 const PlanarEncodeResult& NativeStructureCodec::at(std::size_t index) const {

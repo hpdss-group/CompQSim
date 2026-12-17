@@ -385,6 +385,12 @@
       prepared[i] = {};
       prepared[i].input = inputs[i];
       prepared[i].bound = bound;
+      if (!window_budget.submit_mask.empty()) {
+        // Alignment with inputs was validated at the public entry point.
+        prepared[i].external = !window_budget.submit_mask[i];
+        if (prepared[i].external)
+          prepared[i].external_moments = window_budget.external[i];
+      }
       if (density_scans) {
         prepared[i].scan = density_scans[i];
         prepared[i].has_scan = true;
@@ -405,6 +411,9 @@
     const auto per_slot = blocks_per_slot(batch_width);
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       auto& block = prepared[i];
+      // Externally provided slots still participated in the scan and in
+      // nomination statistics above, but submit no packet to the workers.
+      if (block.external) continue;
       auto& slot = *batch_slots[i / per_slot];
       const auto input = block.input;
       if (!block.scan.flags[0] && !block.scan.flags[1] &&

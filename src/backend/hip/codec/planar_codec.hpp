@@ -24,6 +24,16 @@ struct PlanarWindowBudget {
   std::uint64_t stage_amplitudes = 0;
   long double credit = 0.L, affine_direction = 0.L, affine_slope = 0.L, stage_gain_cap = -1.L;
   compression::NumericBound bound;
+  // On-demand submission (empty = submit every slot): slots with
+  // submit_mask[i] == 0 are provided externally (template/Real/Zero) and
+  // are never encoded here. Nomination scans and whole-window statistics
+  // still cover every input slot; certification merges external[i]
+  // preview moments for non-submitted slots instead of treating them as
+  // exact. Closed contract: when either vector is present both must be
+  // aligned with inputs (validated at prepare entry; missing moments are
+  // an error, never a zero default).
+  std::vector<char> submit_mask;
+  std::vector<compression::unified_window::Moments> external;
 };
 
 // Queue a bounded AoS readback packing to caller-owned scratch on stream.
@@ -66,7 +76,12 @@ class PlanarCodec {
     std::size_t wire_bytes = 0;
     std::optional<compression::BlockQuality> quality;
   };
+  // Nullopt for externally provided (non-submitted) slots: no Generic
+  // outcome exists for them and none may be fabricated.
   std::optional<PreparedOutcome> prepared_outcome(std::size_t index, bool with_moments);
+  // Advance the prepared cursor past an externally provided slot without
+  // producing a result; its preview moments join the budget aggregate.
+  void skip_prepared(std::size_t index);
   void configure_live_quote_screen(std::size_t real_bytes);
   bool live_quote_screen_skipped() const;
   void discard_budget_packet();

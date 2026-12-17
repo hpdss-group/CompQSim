@@ -1,6 +1,9 @@
 #include "compression/envelope_format.hpp"
 
+#include <algorithm>
 #include <stdexcept>
+
+#include "compression/native_packet.hpp"
 #include <string>
 
 namespace compqsim::compression {
@@ -37,6 +40,28 @@ Representation representation_from_code(std::uint8_t code) {
     default:
       throw_registry("unknown representation code " + std::to_string(static_cast<int>(code)));
   }
+}
+
+std::optional<std::uint64_t> quantized_generic_lower_bound_bytes(
+    std::uint32_t amplitudes) noexcept {
+  // Current generic/structure encoders cover power-of-two geometries up to
+  // 2^28 amplitudes (u32 amplitude counts, 28 phase factors).
+  if (!amplitudes || amplitudes > (1u << 28) ||
+      (amplitudes & (amplitudes - 1)) != 0)
+    return std::nullopt;
+  const std::uint32_t streams = native_chunk_count(amplitudes);
+  const std::uint32_t stream_amplitudes =
+      std::min(amplitudes, kNativeChunkAmplitudes);
+  // 16384-byte chunks per stream; each contributes a 2-byte directory entry
+  // and at least 1 payload byte in any packet native_packet_valid accepts.
+  const std::uint64_t chunks =
+      (std::uint64_t(stream_amplitudes) * sizeof(float) * 2 + 16383) / 16384;
+  const std::uint64_t stream_bytes = 16 + 3 * chunks;
+  const std::uint64_t quantized = kEnvelopePrefixSize + kInterleavedParamsBytes +
+      native_directory_bytes(amplitudes) + std::uint64_t(streams) * stream_bytes;
+  const std::uint64_t raw = kEnvelopePrefixSize +
+      std::uint64_t(amplitudes) * 2 * sizeof(float);
+  return std::min(quantized, raw);
 }
 
 std::size_t envelope_header_size(const BlockMeta& meta) {

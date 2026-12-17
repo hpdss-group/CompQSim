@@ -197,6 +197,12 @@
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       prepared[i] = {};
       prepared[i].input = inputs[i];
+      if (!window_budget.submit_mask.empty()) {
+        // Alignment with inputs was validated at the public entry point.
+        prepared[i].external = !window_budget.submit_mask[i];
+        if (prepared[i].external)
+          prepared[i].external_moments = window_budget.external[i];
+      }
     }
     const auto reset_raw = [&] {
       for (std::size_t i = 0; i < prepared_count; ++i) {
@@ -240,6 +246,10 @@
       for (auto& slot : batch_slots) slot->count = 0;
       const auto per_slot = blocks_per_slot(batch_streams_window(batch_width, chunk_count));
       for (std::size_t li = 0; li < inputs.size(); ++li) {
+        // Externally provided logical blocks map to no substreams at all;
+        // their preview moments enter certification via certify (external
+        // branch), exactly like the single-stream path.
+        if (prepared[li].external) continue;
         const auto& scan = prepared[li].scan;
         if (scan.flags[0] || scan.flags[1]) continue;
         if (!scan.flags[2] && !scan.flags[3]) continue;
@@ -944,6 +954,8 @@
 
   PreparedOutcome prepared_outcome(std::size_t index, bool with_moments) {
     auto& block = prepared[index];
+    if (block.external)
+      throw std::logic_error("compqsim: externally provided slot has no generic outcome");
     if (!block.has_scan)
       throw std::logic_error("compqsim: prepared outcome requires a completed scan");
     const auto& scan = block.scan;
@@ -1017,6 +1029,42 @@
     result.quality = *block.exact_quality_cache;
     result.stats = stats;
     return result;
+  }
+
+  // Shared writeback-budget accumulation: called once per consumed slot
+  // (encoded or externally provided) in slot order; on the last slot the
+  // aggregate must reproduce the certified preview or the writeback is a
+  // protocol error.
+  void budget_advance(const compression::unified_window::Moments& step,
+                      std::optional<compression::unified_window::Moments>* final_moments) {
+    if (!check_budget_output) return;
+    auto& actual = budget_actual;
+    actual.n += step.n;
+    actual.q += step.q;
+    actual.error += step.error;
+    actual.valid = actual.valid && step.valid;
+    if (next_prepared == prepared_count) {
+      const bool all_zero = actual.n == 0.L && actual.q == 0.L && actual.error == 0.L;
+      if (!all_zero && (!(actual.n > 0.L && actual.q > 0.L) ||
+          !unified_allows(actual.n,actual.q,actual.error)))
+        throw std::logic_error("compqsim: budget-only writeback disagrees with certified preview");
+      check_budget_output = false;
+      if (final_moments) *final_moments = actual;
+    }
+  }
+
+  // Advance the cursor past a slot whose result comes from another
+  // backend (external slot, or a submitted Generic outcome the caller
+  // decided against). This only moves the cursor: certification and
+  // settlement aggregate by final source at the session layer, so no
+  // discarded Generic preview may enter Planar's budget aggregate here.
+  // The independent encode_prepared-only path (no skips) keeps its
+  // writeback check; once any slot is skipped that check is disabled.
+  void skip_prepared(std::size_t index) {
+    if (current_prepared || index != next_prepared || index >= prepared_count)
+      throw std::logic_error("compqsim: invalid prepared skip order");
+    check_budget_output = false;
+    ++next_prepared;
   }
 
   PlanarEncodeResult finish_prepared(PreparedBlock& block) {

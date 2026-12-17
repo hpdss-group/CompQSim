@@ -136,11 +136,31 @@ struct TemplateEngine {
     // needed-mask below, on the same queue.
     for (unsigned i = 0; i < blocks; ++i)
       h_needed[i] = !rows ? 1u : (*rows)[i].norm == 0. ? 2u : ((*rows)[i].viable ? 1u : 0u);
-    put(needed.data, h_needed.data(), blocks);
-    pattern::launch_sparse_constant(source, blocks, simple.data, queue, amplitudes_, needed.data);
-    pinned::check(hipGetLastError());
-    get(h_simple.data(),simple.data,blocks);
-    wait();
+    // No slot may pass Constant/Sparse (every row is exact-zero or
+    // screen-rejected): skip the proposal kernel and its readback
+    // entirely. The screen proof already bounds what the host loop below
+    // could select from a real scan, and Phase fits (own exact quality
+    // check, device kernel over the source) never read h_simple beyond
+    // valid/nonzero/input_energy, synthesized here from the screen rows.
+    // Non-finite inputs are viable by the screen's guards, so they keep
+    // the real scan (which marks them invalid).
+    const bool any_scan = !rows || rows->size() != blocks ||
+        std::any_of(h_needed.begin(), h_needed.begin() + blocks,
+                    [](unsigned need) { return need == 1u; });
+    if (any_scan) {
+      put(needed.data, h_needed.data(), blocks);
+      pattern::launch_sparse_constant(source, blocks, simple.data, queue, amplitudes_, needed.data);
+      pinned::check(hipGetLastError());
+      get(h_simple.data(),simple.data,blocks);
+      wait();
+    } else {
+      for (unsigned i = 0; i < blocks; ++i) {
+        h_simple[i] = {};
+        h_simple[i].valid = 1;
+        h_simple[i].nonzero = (*rows)[i].norm > 0. ? 1u : 0u;
+        h_simple[i].sparse.input_energy = (*rows)[i].norm;
+      }
+    }
     const auto local_ok = [offer](pattern::Moments m) {
       return m.n > 0. && std::isfinite(m.n) && std::isfinite(m.q) && std::isfinite(m.mr) &&
           std::isfinite(m.mi) && std::isfinite(m.e) && accepts(pattern_initial(m),offer);
@@ -240,38 +260,67 @@ struct TemplateEngine {
   }
   std::size_t candidate_blocks() const { return candidate_blocks_; }
 
-  void pack(unsigned blocks, std::vector<PlanarEncodeResult>& results) {
+  // Unpacked candidate result for one slot: exact meta (envelope-inclusive
+  // size = kEnvelopePrefixSize + payload_len) and preview quality moments,
+  // identical to what pack() publishes for the slot. Zero candidates carry
+  // payload_len 0. Callers select first (template_fact), pack after.
+  PlanarEncodeResult preview(unsigned i) const {
+    PlanarEncodeResult out;
+    const auto& selected = h_decisions[i];
+    out.meta.amplitude_count = amplitudes_;
+    if (selected.size) {
+      out.meta.representation = compqsim::compression::Representation::kStructural;
+      out.meta.params = compression::StructuralParams{};
+      out.meta.payload_len = selected.size;
+    } else {
+      out.meta.representation = compqsim::compression::Representation::kZero;
+      out.meta.params = compression::ZeroParams{};
+    }
+    out.quality = quality(pattern_initial(h_used[i]));
+    out.stats.prepared_quality = true;
+    return out;
+  }
+
+  // Pack only masked-in candidate slots (selection already decided by the
+  // caller): unselected slots keep their (possibly Real) results untouched
+  // and the device kernel sees size-0 decisions for them. A mask selecting
+  // only Zero candidates launches no kernel at all.
+  void pack(unsigned blocks, std::vector<PlanarEncodeResult>& results,
+            const std::vector<char>& mask) {
     const auto start = std::chrono::steady_clock::now();
-    put(decisions.data,h_decisions.data(),blocks);
-    pinned::check(hipMemsetAsync(faults.data,0,sizeof(unsigned),queue));
-    hipLaunchKernelGGL(pattern::device::pack,dim3((blocks+31u)/32u),dim3(32),0,queue,
-                      decisions.data,blocks,packets.data,pattern_stride_,faults.data,amplitudes_);
-    pinned::check(hipGetLastError());
-    unsigned failures = 0;
-    get(&failures,faults.data,1);
-    wait();
-    if (failures) throw std::runtime_error("compqsim: template byte quote disagrees with encoded packet");
-    for (unsigned i = 0; i < blocks; ++i) {
-      const auto& selected = h_decisions[i];
-      auto& out = results[i];
-      out = {};
-      out.meta.amplitude_count = amplitudes_;
-      if (selected.size) {
-        out.meta.representation = compqsim::compression::Representation::kStructural;
-        out.meta.params = compression::StructuralParams{};
-        out.meta.payload_len = selected.size;
+    std::vector<pattern::Selection> masked(h_decisions.begin(), h_decisions.begin() + blocks);
+    bool any_payload = false;
+    for (unsigned i = 0; i < blocks && i < mask.size(); ++i) {
+      if (!mask[i]) masked[i] = {};
+      else any_payload = any_payload || masked[i].size != 0;
+    }
+    unsigned first_selected = blocks;
+    for (unsigned i = 0; i < blocks && i < mask.size(); ++i)
+      if (mask[i]) { first_selected = i; break; }
+    if (any_payload) {
+      put(decisions.data,masked.data(),blocks);
+      pinned::check(hipMemsetAsync(faults.data,0,sizeof(unsigned),queue));
+      hipLaunchKernelGGL(pattern::device::pack,dim3((blocks+31u)/32u),dim3(32),0,queue,
+                        decisions.data,blocks,packets.data,pattern_stride_,faults.data,amplitudes_);
+      pinned::check(hipGetLastError());
+      unsigned failures = 0;
+      get(&failures,faults.data,1);
+      wait();
+      if (failures) throw std::runtime_error("compqsim: template byte quote disagrees with encoded packet");
+    }
+    for (unsigned i = 0; i < blocks && i < mask.size(); ++i) {
+      if (!mask[i]) continue;
+      auto out = preview(i);
+      if (h_decisions[i].size) {
         out.device_payload = packets.data + std::size_t(i)*pattern_stride_;
         out.stats.native_compress_calls = 1;
         out.stats.native_streams = 1;
-      } else {
-        out.meta.representation = compqsim::compression::Representation::kZero;
-        out.meta.params = compression::ZeroParams{};
       }
-      out.quality = quality(pattern_initial(h_used[i]));
-      out.stats.prepared_quality = true;
+      results[i] = out;
     }
-    results[0].stats.compress_ms =
-        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    if (first_selected < blocks)
+      results[first_selected].stats.compress_ms =
+          std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
   }
 
   void decode(const NativeDecodeItem* items, std::size_t count) {

@@ -124,10 +124,20 @@ struct RealPrekeyRoute {
 
   RealPrekeyRoute(std::size_t count, hipStream_t queue, unsigned amplitudes)
       : queue(queue), amplitudes_(amplitudes), host_energy(count),
-        quotes(count*records), host_quotes(count*records) {}
+        quotes(count*records), host_quotes(count*records), energy_rows(count) {}
 
   static std::uint64_t device_bytes(std::size_t count) {
-    return count * (records*sizeof(Chunk));
+    return count * (records*sizeof(Chunk) + sizeof(pattern::ScreenEnergy));
+  }
+
+  // Independent device rows for the screen (previously aliased onto the
+  // template proposal buffer, which later kernels overwrite): Real
+  // nomination now runs after template nomination and must not read
+  // rows another kernel has since replaced.
+  void upload_energy(const std::vector<pattern::ScreenEnergy>& rows, unsigned blocks) {
+    pinned::check(hipMemcpyAsync(energy_rows.data, rows.data(),
+                                 blocks * sizeof(pattern::ScreenEnergy),
+                                 hipMemcpyHostToDevice, queue));
   }
 
   static std::uint64_t host_bytes(std::size_t count) {
@@ -201,6 +211,7 @@ struct RealPrekeyRoute {
   double stage_energy=0.;
   std::uint64_t stage_amplitudes=0;
   long double stock_affine_direction=0.L;
+  pinned::Device<pattern::ScreenEnergy> energy_rows;
 
  private:
   template<class T> void copy(T* host, const T* device, std::size_t count) const {

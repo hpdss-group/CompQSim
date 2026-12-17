@@ -115,6 +115,16 @@
       const auto input_energy = block.scan.value[0];
       if (!std::isfinite(input_energy) || block.scan.flags[0] || block.scan.flags[1]) return false;
       n_total += input_energy;
+      if (block.external) {
+        // Externally provided (lossy template/Real or exact Zero) slot:
+        // merge its actual preview moments in place of the scan energy;
+        // never count an unsubmitted lossy slot as zero-error.
+        if (!block.external_moments.valid) return false;
+        n_total += block.external_moments.n - input_energy;
+        q_total += block.external_moments.q;
+        error += block.external_moments.error;
+        continue;
+      }
       if (multichunk) {
         if (!block.multichunk_native) {
           q_total += input_energy;

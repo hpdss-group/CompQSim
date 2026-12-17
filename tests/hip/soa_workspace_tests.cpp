@@ -503,7 +503,10 @@ TEST_CASE("Resident reload validates complete groups and restores interleaved ra
   context->select_group_workspace(1);
   // A complete local group on a two-rank stage can reuse old slots across
   // batch boundaries. Check both the admission identity and the actual data.
-  {
+  zero.meta.codec = compression::kCodecZero;
+  zero.meta.amplitude_count = n;
+  zero.meta.params = compression::ZeroParams{};
+  for (unsigned mode = 0; mode != 3; ++mode) {
     constexpr unsigned count = 128;
     auto big = options;
     big.group_qubits = 23;
@@ -528,6 +531,27 @@ TEST_CASE("Resident reload validates complete groups and restores interleaved ra
     wide->begin_overlap_gates();
     wide->end_overlap_gates();
     wide->select_group_workspace(0);
+    // Include a leading zero, a run spanning the batch boundary and
+    // both Real and Native packets. Corrupt only the first slice in mode 2.
+    compression::CompressedBlock real;
+    std::vector<StateAmplitude> real_expected;
+    if (mode) {
+      for (auto& block : incoming) block = &zero;
+      incoming[2] = &saved[2];
+      incoming[65] = &saved[1];
+      real.meta.codec = compression::kCodecReal;
+      real.meta.amplitude_count = n;
+      real.meta.payload_len = n * sizeof(float);
+      real.meta.params = compression::InterleavedParams{0x1p-14};
+      real.payload = manager.try_allocate_device(real.meta.payload_len, 0, 0);
+      REQUIRE(real.payload.tier == MemoryTier::kDevice);
+      const std::vector<float> plane(n, 0.25f);
+      REQUIRE(hipMemcpy(manager.device_write(real.payload, real.meta.payload_len), plane.data(),
+                        real.meta.payload_len, hipMemcpyHostToDevice) == hipSuccess);
+      real_expected.assign(n, StateAmplitude{0.25f, 0.f});
+      if (mode == 2) real.meta.payload_len = 128;
+      incoming[1] = &real;
+    }
     wide->offer_refill(incoming);
     std::vector<std::byte> tmp(stride);
     for (unsigned i = 0; i < count; ++i) {
@@ -543,7 +567,10 @@ TEST_CASE("Resident reload validates complete groups and restores interleaved ra
     std::swap(incoming[64], incoming[65]);
     CHECK_THROWS_AS(wide->reload_group_native_bucketed(0, incoming.data(), count), std::logic_error);
     std::swap(incoming[64], incoming[65]);
-    REQUIRE(wide->reload_group_native_bucketed(0, incoming.data(), count) == count);
+    if (mode)
+      REQUIRE(wide->reload_group_native(0, incoming.data(), count) == count);
+    else
+      REQUIRE(wide->reload_group_native_bucketed(0, incoming.data(), count) == count);
     // The producer polls the retired bank while it still owns the other
     // workspace. Multiple queries must not consume the validation result.
     wide->select_group_workspace(1);
@@ -551,13 +578,20 @@ TEST_CASE("Resident reload validates complete groups and restores interleaved ra
     REQUIRE(wide->successor_ready());
     REQUIRE(wide->successor_ready());
     wide->select_group_workspace(0);
+    if (mode == 2) {
+      CHECK_THROWS_AS(wide->begin_overlap_gates(), std::invalid_argument);
+      continue;
+    }
     wide->begin_overlap_gates();
     wide->end_overlap_gates();
     wide->wait_overlap_gates();
-    for (auto i : {0, 31, 32, 63, 64, 95, 96, 127}) {
+    const std::vector<std::byte> empty(stride);
+    for (auto i : {0, 1, 2, 31, 32, 63, 64, 65, 95, 96, 127}) {
       wide->read_workspace_range(i * n, tmp.data(), stride);
       wide->synchronize();
-      require_bytes(tmp, expected[i % 4].data());
+      if (incoming[i] == &zero) require_bytes(tmp, empty.data());
+      else if (incoming[i] == &real) require_bytes(tmp, reinterpret_cast<const std::byte*>(real_expected.data()));
+      else require_bytes(tmp, expected[i % 4].data());
     }
   }
   const compression::CompressedBlock* blocks[] = {saved, saved + 1, saved + 2, saved + 3};
@@ -581,9 +615,6 @@ TEST_CASE("Resident reload validates complete groups and restores interleaved ra
   };
   load();
   compare();
-  zero.meta.codec = compression::kCodecZero;
-  zero.meta.amplitude_count = n;
-  zero.meta.params = compression::ZeroParams{};
   blocks[1] = blocks[3] = &zero;
   load();
   compare();

@@ -48,7 +48,7 @@
     if (meta.codec == compression::kCodecRaw) return;
     ensure_device_window();
     if (meta.codec == compression::kCodecZero) {
-      clear_zero_slots(output, 1);
+      clear_zero_slots(output, 1, stream_);
       return;
     }
     ensure_payload_codec(meta);
@@ -64,8 +64,10 @@
 
   std::size_t reload_group_native(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
-    if (remaining && blocks[0]->meta.codec == compression::kCodecZero)
+    if (remaining && blocks[0]->meta.codec == compression::kCodecZero) {
+      if (refill_.issued) return reload_group_native_bucketed(first_rank, blocks, remaining);
       return reload_zero_run(first_rank, blocks, remaining);
+    }
     if (batch_width_ < 2 || codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
     const auto limit = std::min(remaining, batch_width_);
     if (!limit) return 0;
@@ -128,13 +130,13 @@
   }
 
 
-  void clear_zero_slots(backend::hip::ComplexView output, std::size_t count) {
+  void clear_zero_slots(backend::hip::ComplexView output, std::size_t count, hipStream_t queue) {
     // A group can exceed 4 GiB. Keep individual fills within a signed 32-bit byte count.
     const auto clear = [&](void* base, std::uint64_t bytes) {
       constexpr std::uint64_t chunk = 1ull << 30;
       for (std::uint64_t off = 0; off < bytes; off += chunk)
         hip_check(hipMemsetAsync(static_cast<std::byte*>(base) + off, 0,
-                                 std::min(bytes - off, chunk), stream_), "clear zero slots");
+                                 std::min(bytes - off, chunk), queue), "clear zero slots");
     };
     if (workspace_layout_ == WorkspaceLayout::kSoA) {
       clear(output.real, count * block_amplitudes_ * sizeof(float));
@@ -144,21 +146,24 @@
     }
   }
 
+  void validate_zero(std::uint64_t rank, const compression::CompressedBlock& block) const {
+    validate_upload(rank, block.meta, 0);
+    if (!block.payload.null())
+      throw std::invalid_argument("compqsim: zero block has a payload");
+  }
+
   std::size_t reload_zero_run(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) {
     std::size_t count = 0;
     while (count < remaining && blocks[count]->meta.codec == compression::kCodecZero) {
-      const auto& block = *blocks[count];
-      validate_upload(first_rank + count, block.meta, 0);
-      if (!block.payload.null())
-        throw std::invalid_argument("compqsim: zero block has a payload");
+      validate_zero(first_rank + count, *blocks[count]);
       ++count;
     }
     const auto valid = ws_valid_amplitudes_ / block_amplitudes_;
     if (first_rank >= valid || count > valid - first_rank)
       throw std::invalid_argument("compqsim: zero run exceeds active workspace");
     ensure_device_window();
-    clear_zero_slots(slot_view(first_rank), count);
+    clear_zero_slots(slot_view(first_rank), count, stream_);
     return count;
   }
 
@@ -209,14 +214,19 @@
     // Validate the complete immutable group before lending its first slot.
     const auto begin = released ? refill_.issued : 0;
     std::size_t count = begin ? available : 0;
-    bool has_real = false;
+    bool clear_status = false;
     for (; count < limit; ++count) {
       const auto& block = *blocks[count];
       const auto& meta = block.meta;
+      if (released && meta.codec == compression::kCodecZero) {
+        validate_zero(first_rank + count, block);
+        clear_status = true;
+        continue;
+      }
       if (block.payload.tier != MemoryTier::kDevice) break;
       if (meta.codec != compression::kCodecNative) {
         if (!structure_codec_ || !compression::is_real_projection_codec(meta.codec)) break;
-        has_real = true;
+        clear_status = true;
       }
       validate_upload(ranks ? ranks[count] : first_rank + count, meta, meta.payload_len);
       if (meta.payload_len > block.payload.capacity)
@@ -263,14 +273,28 @@
       reported += r;
       r = 0;
     };
-    // The initial validation covers every slot, including later Real slices.
-    // Clear once. A later slice must not erase errors in an earlier one.
-    if (has_real)
-      hip_check(hipMemsetAsync(reported,0,count*sizeof(int),queue),"clear resident Real status");
+    // Reports are packed at the start of each slice. Zero runs have no
+    // report and Real batches share a status. Clear the whole group once
+    // so gaps read as success without erasing an earlier slice's error.
+    if (clear_status)
+      hip_check(hipMemsetAsync(reported,0,count*sizeof(int),queue),"clear resident status");
     reported += begin;
     const auto end = released ? released : count;
+    std::size_t zeros = 0;
     for (std::size_t i = begin; i < end; ++i) {
       const auto& block = *blocks[i];
+      if (block.meta.codec == compression::kCodecZero) {
+        const auto start = i;
+        while (i + 1 < end && blocks[i + 1]->meta.codec == compression::kCodecZero) ++i;
+        const auto length = i - start + 1;
+        // A large fill competes with the active encoders. Queue it in the
+        // host certification gap. The last slice has no concurrent encode.
+        if (end < count && length > (end - begin) / 2)
+          codecs_.codec()->pace_refill(queue);
+        clear_zero_slots(slot_view(start), length, queue);
+        zeros += length;
+        continue;
+      }
       const auto* data = static_cast<const unsigned char*>(manager.device_read(block.payload));
       const auto slot = ranks ? ranks[i] : first_rank + i;
       if (block.meta.codec != compression::kCodecNative) {
@@ -287,7 +311,7 @@
     }
     if (n) submit();
     if (r) submit_real();
-    stats_.native_batched_reload_streams += end - begin;
+    stats_.native_batched_reload_streams += end - begin - zeros;
     if (complete) {
       if (released) refill_.issued = end;
       if (end == count) {

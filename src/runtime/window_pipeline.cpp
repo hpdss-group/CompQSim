@@ -536,13 +536,14 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
           const auto id = it.block_id(*group, r);
           if (current.holder(id) != me) return;
           const auto& block = state.read_held(id);
-          if (block.payload.tier != MemoryTier::kDevice ||
-              (block.meta.codec != compression::kCodecNative &&
-               !compression::is_real_projection_codec(block.meta.codec)))
+          if (block.meta.codec != compression::kCodecZero &&
+              (block.payload.tier != MemoryTier::kDevice ||
+               (block.meta.codec != compression::kCodecNative &&
+                !compression::is_real_projection_codec(block.meta.codec))))
             return;
           blocks.push_back(&block);
         }
-        context.offer_refill(std::move(blocks));
+        if (!all_zero_inputs(blocks)) context.offer_refill(std::move(blocks));
       };
 
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {

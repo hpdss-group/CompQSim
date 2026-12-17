@@ -40,6 +40,18 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
 
+void PlanarCodec::pace_refill(hipStream_t consumer) {
+  auto& p = *impl_;
+  if (!p.encode_ready.event) return;
+  // Both workers have already captured the producer fence. Each new
+  // stream wait captures the current record before the next re-record.
+  for (const auto& slot : p.batch_slots) {
+    if (!slot->count) continue;
+    checked(hipEventRecord(p.encode_ready.event, slot->worker.handle), "record native batch");
+    checked(hipStreamWaitEvent(consumer, p.encode_ready.event, 0), "pace sparse refill");
+  }
+}
+
 void PlanarCodec::prime_batch_workers() {
   auto& p = *impl_;
   if (!p.encode_ready.event) return;

@@ -53,6 +53,8 @@ class PlanarCodec {
   static constexpr std::size_t kNativeBatchBlocks = 2 * kBaseBatchBlocks;
   // Start lazy HIP queues without preparing or consuming an input batch.
   void prime_batch_workers();
+  // Order bandwidth-heavy clears after submitted work, without a host wait.
+  void pace_refill(hipStream_t consumer);
 
   // Immutable views consumed in rank order; persist each borrowed result.
   // after_submit is a synchronous host callback, never retained or run on a worker.

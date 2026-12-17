@@ -247,6 +247,22 @@ TEST_CASE("Prepared device packets survive scratch reuse when the window ends on
   }
 }
 
+TEST_CASE("Context honors a priced single workspace even when two fit", "[hip][workspace]") {
+  Options options;
+  options.device_id = 0;
+  options.block_qubits = 16;
+  options.group_qubits = 17;
+  auto plan = workspace_plan();
+  plan.layout = StateLayout(19, 16);
+  plan.stages.resize(1);
+  plan.stages[0].inner = {16};
+  for (auto mode : {WorkspaceMode::kSingle, WorkspaceMode::kPipeline}) {
+    plan.config.workspace = mode;
+    const auto context = create_execution_context(options, plan, {}, {}, 2);
+    CHECK(context->stage_pipeline_enabled() == (mode == WorkspaceMode::kPipeline));
+  }
+}
+
 TEST_CASE("A narrow suffix keeps two non-overlapping logical workspaces",
           "[hip][workspace][narrow-suffix]") {
   Options options;

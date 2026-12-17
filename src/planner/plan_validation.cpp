@@ -95,7 +95,8 @@ void validate_plan_for_execute(const ExecutionPlan& plan, const StateLayout& sta
                   std::to_string(state_layout.num_qubits) + ", b=" +
                   std::to_string(state_layout.block_qubits) + ")");
   }
-  if (plan.config.block_qubits != plan.layout.block_qubits ||
+  if (plan.config.workspace > WorkspaceMode::kPipeline ||
+      plan.config.block_qubits != plan.layout.block_qubits ||
       plan.config.block_qubits == 0 || plan.config.group_qubits < plan.config.block_qubits) {
     throw_invalid("plan carries an invalid resolved PlanConfig");
   }

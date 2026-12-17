@@ -52,6 +52,16 @@ TEST_CASE("fnv1a hashes integers in little-endian byte order", "[plan][digest]")
   CHECK(neg_zero.state == pos_zero.state);
 }
 
+TEST_CASE("Ranks must agree on the selected workspace policy", "[plan][digest][planner]") {
+  const auto circuit = CircuitBuilder(24).h(0).build();
+  const Options options;
+  auto p = compqsim::plan(circuit, options, 2);
+  p.config.workspace = compqsim::WorkspaceMode::kSingle;
+  const auto single = compqsim::plan_fingerprint(circuit, p, options);
+  p.config.workspace = compqsim::WorkspaceMode::kPipeline;
+  CHECK(single != compqsim::plan_fingerprint(circuit, p, options));
+}
+
 TEST_CASE("plan fingerprint is stable for identical inputs", "[plan][digest]") {
   const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).rz(0.4, 3).build();
   Options options;

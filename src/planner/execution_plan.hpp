@@ -22,12 +22,17 @@ namespace compqsim {
 
 inline constexpr unsigned kDefaultGroupQubits = 22;
 
+// Automatic is for unpriced plans. The native planner resolves this once
+// against the common capacity, before ranks create their private contexts.
+enum class WorkspaceMode : std::uint8_t { kAuto, kSingle, kPipeline };
+
 // Resolved planning configuration (Options zero values landed here). Stored on
 // the plan so execution validation, digest, memory estimates and logging all use
 // the same resolved width instead of re-deriving it.
 struct PlanConfig {
   std::uint32_t block_qubits = 0;  // persistent block width b
   std::uint32_t group_qubits = 0;  // working-set width cap b+|inner|
+  WorkspaceMode workspace = WorkspaceMode::kAuto;
 };
 
 // select_bits 哨兵:该槽不引用任何 Outer 位。

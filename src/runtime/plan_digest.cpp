@@ -30,6 +30,7 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   // ---- 全部 Stage 边界/inner/模板 ----
   h.u64(plan.config.block_qubits);
   h.u64(plan.config.group_qubits);
+  h.byte(static_cast<std::uint8_t>(plan.config.workspace));
   h.u64(plan.stages.size());
   for (const Stage& stage : plan.stages) {
     h.u64(stage.first_op);

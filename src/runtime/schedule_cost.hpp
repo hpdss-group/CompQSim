@@ -13,7 +13,9 @@
 #include "backend/execution_context.hpp"
 #include "backend/pauli_orbit_plan.hpp"
 #include "compression/envelope_format.hpp"
+#include "compression/stage_fidelity.hpp"
 #include "planner/planner.hpp"
+#include "runtime/distribution.hpp"
 #include "runtime/packet_forecast.hpp"
 
 namespace compqsim::schedule_cost {
@@ -34,6 +36,7 @@ struct Cost {
   double work = 0;
   std::array<double, 2> movement{};  // estimated host traffic, in batches
   double gate_passes = 0.;  // unhidden volume, before overlap discounts
+  WorkspaceMode workspace = WorkspaceMode::kAuto;
 };
 
 // A zero successor breaks prefetch. The low consecutive variable Outer
@@ -51,10 +54,12 @@ inline double active_run(std::uint64_t outer, std::uint64_t prior, std::uint64_t
   return run;
 }
 
-// Express transfers in native batch passes. Give nominal and stress scenarios equal
-// weight at 16 device passes per transferred batch. This is a ranking proxy, never an admission cap.
+// Offline BW150 calibration, in units of a large streaming gate pass per
+// 16 MiB. Shared by all ranks; never profile or select by circuit identity.
+// A pinned upload/download takes ~570/440 us against ~25 us for a pass.
+// Weight nominal and stressed packet densities equally, only on spill or exchange.
 inline double price(const Cost& cost) {
-  return cost.work + 16. * (cost.movement[0] + cost.movement[1]) / 2.;
+  return cost.work + 20. * (cost.movement[0] + cost.movement[1]) / 2.;
 }
 
 // A wider workspace may eliminate codec passes while doing more gate
@@ -62,7 +67,10 @@ inline double price(const Cost& cost) {
 // under both nominal prices and a stress case that charges one extra
 // pass per additional gate pass. This is a heuristic, not admission.
 inline double wide_price(const Cost& trial, const Cost& streamed) {
-  return price(trial) + std::max(0., trial.gate_passes - streamed.gate_passes);
+  // Use the same nominal/stress mix as packet movement. When expanding
+  // would force host traffic, keep the full gate margin as well.
+  const double margin = trial.movement[1] > 0. ? 1. : .5;
+  return price(trial) + margin * std::max(0., trial.gate_passes - streamed.gate_passes);
 }
 
 // Persistent host packets are uploaded into scratch, never counted twice
@@ -109,7 +117,6 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   const bool lossy = options.fidelity_error_budget > 0.;
   const auto alias = lossy ? pauli_orbit::alias_workspace_requirement(p, workspace, ranks, &masks)
                            : pauli_orbit::AliasWorkspaceRequirement{};
-  Cost cost;
   // Subtract the mandatory footprint before ranking. Packet storage may
   // spill, but a workspace or a pinned orbit owner cannot.
   auto room_bytes = limits.usable;
@@ -123,23 +130,39 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
       !reserve(alias.owner_blocks, std::uint64_t{8} << b) ||
       !reserve(std::min(alias.reload_blocks, batch_blocks), limits.reload_per_block) ||
       !reserve(1, std::uint64_t{8} << workspace.qubits)) {
-    cost.work = std::numeric_limits<double>::infinity();
-    return cost;
+    // The full scratch estimate may be unaffordable while a smaller
+    // batch still fits. Leave final admission to the allocator, but do
+    // not let individual ranks spend their spare room on a second bank.
+    return {std::numeric_limits<double>::infinity(), {}, 0., WorkspaceMode::kSingle};
   }
   const auto bank = std::uint64_t{8} << workspace.qubits;
-  const bool overlap = lossy && workspace.max_groups > ranks && bank <= room_bytes;
-
-  const auto first = compression::ErrorController(options.fidelity_error_budget, p.stages.size(),
-                                                  options.fidelity_strategy).proposal();
-  const PacketModel packets{first.exact ? 0. : first.window.direction};
+  // Extrapolate the first offer. If it cannot certify a lossy window,
+  // budget for Raw until the real stage controller has better information.
+  const compression::ErrorController controller(options.fidelity_error_budget, p.stages.size(),
+                                                options.fidelity_strategy);
+  const auto first = controller.proposal();
+  const bool raw = first.exact || (!p.stages.empty() && !stage_fidelity::make_affine_offer(
+      controller, first, compression::numeric_bound(
+          b, stage_block_bound(p.layout, p.stages.front().inner, ranks), ranks)));
+  const PacketModel packets{raw ? 0. : first.window.direction};
   Support support(p.layout.num_qubits);
   std::uint64_t prior = 0;
-  Residency pool[2];
+  // A full-state pass is the degenerate one-bank case with one group.
+  // Walk the gates once. The second workspace changes both overlap and
+  // how much of the previous stage can stay resident.
+  struct Path {
+    Cost cost;
+    Residency pool[2];
+    bool direct = false;
+  } paths[2]{};
+  paths[0].cost.workspace = WorkspaceMode::kSingle;
+  paths[1].cost.workspace = WorkspaceMode::kPipeline;
+  const unsigned count = !raw && lossy && workspace.max_groups > ranks &&
+                         bank <= room_bytes ? 2 : 1;
   double tail = 0.;
   std::uint64_t previous_outer = 0;
   std::array<double, 2> previous_payload{};
   const double headers = std::ldexp(double(compression::kEnvelopePrefixSize), p.layout.num_qubits - b);
-  bool direct = false;
   double reload_passes = 0.;
   for (std::size_t i = 0; i < p.stages.size(); ++i) {
     const auto& s = p.stages[i];
@@ -150,17 +173,18 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const double groups = std::ceil(all_groups / ranks);
     const double share = groups / all_groups;
     const auto outer = ((std::uint64_t{1} << p.layout.num_qubits) - (std::uint64_t{1} << b)) & ~inner;
-    const auto schedule = !first.exact
+    const auto schedule = !raw
         ? pauli_orbit::stage_alias_schedule(p.layout, s.inner, masks[i], i, p.stages.size(),
                                             static_cast<int>(ranks), true)
         : pauli_orbit::StageAliasSchedule{};
     const bool paired = schedule.local_pairs() || schedule.cross_card;
     const auto flip = schedule.group_xor ? masks[i].flip & outer : 0;
     const double live = std::ldexp(1., support.projected_bits(inner | ((std::uint64_t{1} << b) - 1)));
-    const double active = std::ceil(live * share);
-    // Without a second bank every group must drain before the next reload.
-    const auto run = overlap ? std::min(active, active_run(outer, prior, schedule.group_order ? flip : 0))
-                             : 1.;
+    const double active = raw ? groups : std::ceil(live * share);
+    // Cross-rank consumers may require a published owner at window
+    // entry. Do not count this overlap without proof of independence.
+    const double consecutive = schedule.cross_card ? 1. :
+        std::min(active, active_run(outer, prior, schedule.group_order ? flip : 0));
     const double moved = i ? moved_fraction(previous_outer, outer, ranks) : 0.;
     previous_outer = outer;
     const double bytes = std::ldexp(8., w);
@@ -168,43 +192,62 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const auto quote = quotes.try_emplace({s.first_op, s.last_op}, 0.);
     if (quote.second) quote.first->second = native_stage_traffic(s, p.layout, prior) / double(batch_blocks);
     const double passes = quote.first->second;
-    cost.gate_passes += active * batches * passes;
     prior |= inner;
 
-    const double room = overlap && i < workspace.narrow_begin ? room_bytes - bank : room_bytes;
     for (auto j = s.first_op; j < s.last_op; ++j) support.apply(circuit.ops[j]);
-    const auto shape = support.shape(b);
-    // A sparse/constant template bypasses the quantizer. Dense input needs
-    // the screen, quantization, packing, moments and packet management.
-    const bool simple = packets.direction > 0. &&
-                        (shape.constant || (1u << shape.within_bits) <=
-                                               compression::template_wire::kMaxSparseEntries);
+    // Exact persistence visits every block, including zeros.
+    const auto shape = raw ? Shape{static_cast<unsigned>(p.layout.num_qubits - b), b, false}
+                           : support.shape(b);
+    // A small output is not necessarily cheap to produce. A dense
+    // constant needs a full template fit. At saturation, per 16 MiB:
+    // dense 145 us, real 100 us, dense constant 460 us. A single
+    // 16 MiB gate takes ~30 us; the launch component amortizes with width.
+    const bool sparse = packets.direction > 0. &&
+                        (1u << shape.within_bits) <= compression::template_wire::kMaxSparseEntries;
+    const bool constant = packets.direction > 0. && shape.constant;
     const bool real = shape.real;
-    const double store = simple ? 3. : real ? 11. : 12.;
+    // Orbit compression still compares the two live halves. A group
+    // pair additionally snapshots the owner before its workspace is reused.
+    const double store = (raw ? 1. : sparse ? 3. : constant ? 18. : real ? 4. : 6.) +
+                         (paired ? .5 : 0.) + (schedule.group_xor ? .5 : 0.);
+    const double gate = passes * (batches + .2);
     // Skipped groups visit the block directory but launch no device work.
     // Account for one late full producer group: all windows must finish
     // before the next stage may publish, even when average costs tie.
     // A rank with only one group already pays the full drain in pipeline_cost.
     if (groups > 1.) tail = std::max(tail, batches * store);
-    cost.work += groups + 2. * active + groups * batches +
-                 active / run *
-                     pipeline_cost(run, reload_passes * batches, passes * batches, store * batches,
-                                   direct && moved == 0.);
-    direct = !paired && !real && !simple &&
-             shape.block_bits == p.layout.num_qubits - b;
-    reload_passes = direct ? 2. : simple ? 1. : 4.;
+    const bool contiguous = !raw && !paired && !real && !sparse && !constant &&
+                            shape.block_bits == p.layout.num_qubits - b;
+    for (unsigned m = 0; m < count; ++m) {
+      auto& path = paths[m];
+      const double run = m ? consecutive : 1.;
+      path.cost.gate_passes += active * gate;
+      path.cost.work += groups + 2. * active + groups * batches +
+          active / run * pipeline_cost(run, reload_passes * batches, gate,
+                                       store * batches, path.direct && moved == 0.);
+    }
+    // Decode prices describe the previous representation, even if the
+    // next stage changes its group width or storage representation.
+    // Alias reconstruction permutes the mate half after decoding.
+    reload_passes = ((raw || sparse || constant) ? 1. : real ? 2.6 : 3.6) + (paired ? .5 : 0.);
     for (unsigned k = 0; k < 2; ++k) {
       const auto packet = packets.estimate(shape, w, paired, schedule.group_xor != 0, k);
       const double exchange = moved * (previous_payload[k] + headers) / ranks;
-      const double spill = pool[k].advance(share * packet.resident, packet.group, room,
-                                           packet.temporary);
-      cost.movement[k] += (spill + exchange) / batch;
+      for (unsigned m = 0; m < count; ++m) {
+        auto& path = paths[m];
+        const double room = m && i < workspace.narrow_begin ? room_bytes - bank : room_bytes;
+        const double spill = path.pool[k].advance(share * packet.resident, packet.group, room,
+                                                  packet.temporary);
+        path.cost.movement[k] += (spill + exchange) / batch;
+        if (!k) path.direct = contiguous && path.pool[k].on_host == 0.;
+      }
       previous_payload[k] = packet.payload;
     }
-    direct = direct && pool[0].on_host == 0.;
   }
-  cost.work += tail;
-  return cost;
+  auto best = paths[0].cost;
+  if (count == 2 && price(paths[1].cost) < price(best)) best = paths[1].cost;
+  best.work += tail;
+  return best;
 }
 
 inline ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
@@ -218,10 +261,11 @@ inline ExecutionPlan select(const Circuit& circuit, const Options& options, int 
   // group can coexist. A one-pass candidate must not prune this search.
   const auto streamed = std::max<unsigned>(kDefaultGroupQubits, ceiling - 2);
   auto best = plan(circuit, options, ranks, score, streamed);
-  if (options.group_qubits || best.config.group_qubits < streamed ||
-      circuit.num_qubits <= streamed || best.stages.empty()) return best;
-
+  if (best.stages.empty()) return best;
   const auto baseline = estimate(circuit, best, limits, options, ranks, quotes);
+  best.config.workspace = baseline.workspace;
+  if (options.group_qubits || best.config.group_qubits < streamed) return best;
+
   double minimum = price(baseline);
   for (unsigned cap = streamed + 1; cap <= std::min<unsigned>(ceiling, circuit.num_qubits); ++cap) {
     auto trial = plan(circuit, options, ranks, {}, cap);
@@ -230,6 +274,7 @@ inline ExecutionPlan select(const Circuit& circuit, const Options& options, int 
     const double value = wide_price(cost, baseline);
     if (value < minimum) {
       minimum = value;
+      trial.config.workspace = cost.workspace;
       best = std::move(trial);
     }
   }

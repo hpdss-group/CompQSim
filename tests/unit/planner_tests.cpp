@@ -641,6 +641,37 @@ TEST_CASE("Unaffordable cuts do not prune admissible multi-stage plans", "[plann
 }
 
 #if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("Tight scratch and exact persistence use one shared scheduling decision", "[planner]") {
+  CircuitBuilder cb(24);
+  cb.h(0);
+  const auto circuit = cb.build();
+  Options o;
+  o.group_qubits = 22;
+  const auto forced = compqsim::schedule_cost::select(circuit, o, 3, {0, 0});
+  CHECK(forced.config.workspace == compqsim::WorkspaceMode::kSingle);
+  o.fidelity_error_budget = 1e-14;
+  const auto p = plan(circuit, o, 1);
+  compqsim::schedule_cost::TrafficCache quotes;
+  const auto bank = std::uint64_t{8} << compqsim::workspace_shape(p).qubits;
+  const auto cost = compqsim::schedule_cost::estimate(circuit, p, {bank, 0}, o, 1, quotes);
+  CHECK(cost.workspace == compqsim::WorkspaceMode::kSingle);
+  // The only two nonzero amplitudes do not exempt any block from Raw persistence.
+  CHECK(cost.movement[0] == 8.);
+  CHECK(cost.movement[1] == 8.);
+}
+
+TEST_CASE("Resident plans use one bank and agree on the execution mode", "[planner]") {
+  CircuitBuilder cb(27);
+  for (unsigned i = 0; i < 27; ++i) cb.ry(.38, i);
+  const auto circuit = cb.build();
+  const Options o;
+  auto p = compqsim::schedule_cost::select(circuit, o, 1, {8ull << 30, 32});
+  REQUIRE(p.stages.size() == 1);
+  CHECK(p.config.workspace == compqsim::WorkspaceMode::kSingle);
+  p.config.workspace = static_cast<compqsim::WorkspaceMode>(255);
+  CHECK_THROWS_AS(compqsim::validate_plan_for_execute(p, p.layout, o), std::invalid_argument);
+}
+
 TEST_CASE("Native search compares resident and streamed plans within per-rank memory", "[planner]") {
   for (unsigned n : {26u, 31u, 32u, 35u}) {
     CircuitBuilder cb(n);
@@ -663,19 +694,28 @@ TEST_CASE("Native search compares resident and streamed plans within per-rank me
 TEST_CASE("Single-bank plans cannot claim overlap even with consecutive active groups", "[planner]") {
   CircuitBuilder cb(32);
   for (unsigned i = 0; i < 32; ++i) cb.ry(0.313, i);
+  // Fill both stages to peak width so the second bank cannot be folded
+  // before dense output is produced.
+  for (unsigned i = 16; i < 28; ++i) cb.ry(0.23, i);
   const auto circuit = cb.build();
   Options options;
-  options.group_qubits = 26;
+  options.group_qubits = 30;
   for (unsigned ranks : {1u, 2u, 3u}) {
     const auto p = plan(circuit, options, ranks);
     const auto bank = std::uint64_t{8} << compqsim::workspace_shape(p).qubits;
     compqsim::schedule_cost::TrafficCache quotes;
-    const auto work = [&](std::uint64_t room) {
-      return compqsim::schedule_cost::estimate(circuit, p, {room, 0}, options, ranks, quotes).work;
+    const auto estimate = [&](std::uint64_t room) {
+      return compqsim::schedule_cost::estimate(circuit, p, {room, 0}, options, ranks, quotes);
     };
-    CHECK_FALSE(std::isfinite(work(bank - 1)));
-    CHECK(std::isfinite(work(bank)));
-    CHECK(work(2 * bank - 1) > work(2 * bank));
+    CHECK_FALSE(std::isfinite(estimate(bank - 1).work));
+    CHECK(std::isfinite(estimate(bank).work));
+    CHECK(estimate(2 * bank - 1).workspace == compqsim::WorkspaceMode::kSingle);
+    const auto dual = estimate(2 * bank + (std::uint64_t{8} << 32));
+    CHECK(dual.workspace == compqsim::WorkspaceMode::kPipeline);
+    CHECK(estimate(2 * bank - 1).work > dual.work);
+    // Two workspaces physically fit but leave no room for dense packets.
+    CAPTURE(ranks);
+    CHECK(estimate(2 * bank).workspace == compqsim::WorkspaceMode::kSingle);
   }
 }
 #endif
@@ -733,7 +773,7 @@ TEST_CASE("Alias admission reserves owners and only later reloads across ranks",
 TEST_CASE("First-run scheduling prices movement and work on one scale") {
   using namespace compqsim::schedule_cost;
   CHECK(price({100, {0, 0}}) == 100.);
-  CHECK(price({100, {1, 2}}) == 124.);
+  CHECK(price({100, {1, 2}}) == 130.);
   CHECK(price({120, {0, 0}}) < price({100, {1, 2}}));
 }
 
@@ -741,6 +781,7 @@ TEST_CASE("Wide cuts must pay for extra gate traffic on newly active groups", "[
   using namespace compqsim::schedule_cost;
   const Cost streamed{100., {}, 30.};
   CHECK(wide_price({96., {}, 40.}, streamed) > price(streamed));
+  CHECK(wide_price({93., {}, 40.}, streamed) < price(streamed));
   CHECK(wide_price({80., {}, 40.}, streamed) < price(streamed));
   CHECK(wide_price({99., {}, 25.}, streamed) == 99.);
   CHECK(wide_price({80., {1., 1.}, 40.}, streamed) > price(streamed));

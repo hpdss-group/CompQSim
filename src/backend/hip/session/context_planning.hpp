@@ -133,7 +133,11 @@ ContextAllocation select_context_allocation(
   using backend::hip::PlanarCodec;
   const bool controlled = compression::is_lossy_codec(options.codec) &&
                           options.fidelity_error_budget > 0.;
-  const bool overlap = controlled && geometry.workspace.max_groups > ranks;
+  const auto mode = plan.config.workspace;
+  const bool overlap = controlled && geometry.workspace.max_groups > ranks &&
+                       mode != WorkspaceMode::kSingle;
+  if (mode == WorkspaceMode::kPipeline && !overlap)
+    throw std::invalid_argument("compqsim: pipeline requires consecutive groups per rank");
   std::size_t width = 0;
   if (controlled && geometry.block_qubits <= 16) {
     const auto slots = geometry.ws_amplitudes / geometry.block_amplitudes;
@@ -145,7 +149,10 @@ ContextAllocation select_context_allocation(
     const bool second = overlap &&
         profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
         fits_device(base + profile.workspace_bytes);
-    const bool keep_overlap = !overlap || second || width <= PlanarCodec::kBaseBatchBlocks;
+    const bool keep_overlap = !overlap || second ||
+        (mode == WorkspaceMode::kAuto && width <= PlanarCodec::kBaseBatchBlocks);
+    if (mode == WorkspaceMode::kPipeline && width <= 2 && !second)
+      throw std::runtime_error("compqsim: planned pipeline exceeds current device capacity");
     // Return the minimum profile even if it will fail explicit admission.
     if (width <= 2 || (keep_overlap && fits_device(base) && fits_host(profile.host_bytes())))
       return {profile, width, second};

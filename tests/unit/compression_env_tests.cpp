@@ -171,6 +171,21 @@ TEST_CASE("template hints accept 32-qubit masks without wide shifts", "[env][hin
   REQUIRE(ok.recipes.size() == 1);
   CHECK(ok.recipes[0].terms[0].support_mask == (std::uint64_t{1} << 31));
 
+  // 40-qubit recipes: bit 39 is legal, bit 40 is outside, and
+  // qubits=64 exceeds kMaxQubits.
+  write("1 18 40 1 549755813888 549755813888 1 549755813888 0.125\n");
+  const auto ok40 = compqsim::compression::parse_template_hints(path.string(), 40, {18});
+  REQUIRE(ok40.ok);
+  REQUIRE(ok40.recipes.size() == 1);
+  CHECK(ok40.recipes[0].terms[0].support_mask == (std::uint64_t{1} << 39));
+  write("1 18 40 1 1099511627776 1099511627776 1 1099511627776 0.125\n");
+  const auto wide40 = compqsim::compression::parse_template_hints(path.string(), 40, {18});
+  CHECK_FALSE(wide40.ok);
+  write("1 18 64 1 0 0 1 0 0.125\n");
+  const auto over63 =
+      compqsim::compression::parse_template_hints(path.string(), 40, {18});
+  CHECK_FALSE(over63.ok);
+
   // A mask bit at or beyond the circuit width is rejected even when it fits
   // the (larger) recipe qubit space: bit 20 does not exist in a 20-qubit
   // circuit, and neither do support bits there.

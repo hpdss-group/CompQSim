@@ -118,7 +118,8 @@
     const auto& limits = budget_ledger_.limits();
     return {window_direction_, double(limits.lo), double(limits.hi),
             budget_stage_energy_, budget_stage_amplitudes_, budget_ledger_.available(),
-            limits.direction, limits.slope, budget_ledger_.gain_cap(), limits.bound};
+            limits.direction, limits.slope, budget_ledger_.gain_cap(), limits.bound,
+            {}, {}};
   }
 
 

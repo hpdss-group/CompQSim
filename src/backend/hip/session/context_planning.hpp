@@ -79,67 +79,6 @@ constexpr unsigned kAuditMaxBlocks = 256;
 // 批宽选择的唯一搜索已抽到 batch_width_selection.hpp(不带设备核,
 // 宿主侧可单测);此处仅包含,不再定义。
 
-inline bool plan_has_multigroup(const ExecutionPlan& plan, std::uint64_t block_qubits) {
-  return std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
-    return block_qubits + stage.inner.size() < plan.layout.num_qubits;
-  });
-}
-
-struct AliasWorkspaceRequirement {
-  std::size_t slots = 0;           // 最大 trial 组槽数(元数据/归约部分量)
-  std::size_t storage_blocks = 0;  // 解码缓冲区块数(跨组整组、组内批宽)
-  bool owner_snapshot = false;
-  std::size_t reload_blocks = 0;
-};
-
-// Single source of truth for the Alias workspace covered by budget admission:
-// execution eligibility is derived from the same stage masks and scheduling
-// predicate used by prepare_stage. Without masks (standalone/query contexts)
-// retain the conservative legacy footprint.
-inline AliasWorkspaceRequirement alias_workspace_requirement(
-    const Options& options, const ExecutionPlan& plan, std::size_t rank_count,
-    const std::vector<pauli_orbit::Mask>* orbit_masks, std::uint64_t layout_b,
-    std::uint64_t ws_amplitudes, std::uint64_t block_amplitudes,
-    std::size_t scratch_blocks = 1) {
-  AliasWorkspaceRequirement requirement;
-  (void)options;
-  if (orbit_masks == nullptr) {
-    requirement.slots = static_cast<std::size_t>(ws_amplitudes / block_amplitudes);
-    requirement.owner_snapshot =
-        rank_count == 1 && plan_has_multigroup(plan, layout_b);
-    requirement.storage_blocks = requirement.owner_snapshot ? requirement.slots : 0;
-    requirement.reload_blocks = requirement.slots;
-    return requirement;
-  }
-  std::size_t first_alias_stage = plan.stages.size();
-  for (std::size_t si = 0; si < plan.stages.size(); ++si) {
-    const pauli_orbit::Mask mask =
-        si < orbit_masks->size() ? (*orbit_masks)[si] : pauli_orbit::Mask{};
-    // 预留侧 pair_allowed 保守取真(任一阶段可能有损);与驱动同一决策函数。
-    const auto decision = pauli_orbit::decide_stage_schedule(
-        plan.layout, plan.stages[si].inner, mask, static_cast<int>(rank_count),
-        ExecutorPolicy::kRoundRobin, true);
-    const std::size_t blocks_per_group =
-        std::size_t{1} << plan.stages[si].inner.size();
-    if (decision.trial_active) {
-      requirement.slots = std::max(requirement.slots, blocks_per_group);
-      const bool full = decision.schedule.pair;
-      requirement.storage_blocks = std::max(
-          requirement.storage_blocks,
-          full ? blocks_per_group : std::min(blocks_per_group, scratch_blocks));
-      requirement.owner_snapshot = requirement.owner_snapshot || full;
-      first_alias_stage = std::min(first_alias_stage, si);
-    }
-  }
-  // Aliases committed in a stage may be reloaded by any later stage's group.
-  if (first_alias_stage < plan.stages.size()) {
-    for (std::size_t si = first_alias_stage + 1; si < plan.stages.size(); ++si)
-      requirement.reload_blocks = std::max(
-          requirement.reload_blocks, std::size_t{1} << plan.stages[si].inner.size());
-  }
-  return requirement;
-}
-
 inline ContextMemoryProfile estimate_context_profile(
     const Options& options, const ExecutionPlan& plan, std::size_t batch_width,
     bool norm_audit, std::size_t rank_count = 1,
@@ -147,7 +86,6 @@ inline ContextMemoryProfile estimate_context_profile(
   ContextMemoryProfile profile;
   const auto workspace_layout = workspace_layout_for_options(options);
   const auto geometry = context_geometry(plan);
-  const std::uint32_t layout_b = geometry.block_qubits;
   const std::uint64_t block_amplitudes = geometry.block_amplitudes;
   const std::uint64_t raw_block_bytes = block_amplitudes * sizeof(float2);
   profile.workspace_bytes = geometry.ws_amplitudes * sizeof(float2);
@@ -167,9 +105,7 @@ inline ContextMemoryProfile estimate_context_profile(
             : 0;
     const std::size_t scratch =
         std::max({batch_width, structure_cap, std::size_t{1}});
-    const auto alias = alias_workspace_requirement(
-        options, plan, rank_count, orbit_masks, layout_b,
-        geometry.ws_amplitudes, block_amplitudes, scratch);
+    const auto alias = pauli_orbit::alias_workspace_requirement(plan, geometry.workspace, rank_count, orbit_masks, scratch);
     profile.alias_blocks = alias.storage_blocks;
     profile.alias_slots = alias.slots;
     profile.alias_owner_snapshot = alias.owner_snapshot;

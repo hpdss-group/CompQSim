@@ -114,7 +114,7 @@ struct TemplateHintsParse {
 // stage (stage_cuts[i] = stage i's last_op from the execution plan), use
 // only bits within both the recipe qubit space and the circuit, and consume
 // the whole file (a trailing partial record is an error). All masks are
-// uint64_t, so a 32-qubit recipe cannot shift out of range. Phase
+// uint64_t, covering every layout up to kMaxQubits (63) without shift UB. Phase
 // separability is judged at the actual block width (block_qubits, threaded
 // from the execution plan by the production caller; the historical default
 // of 16 is retained only for geometry-free callers).

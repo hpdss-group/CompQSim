@@ -62,7 +62,6 @@
         if (!trial.mate_slot(i) || trial.exact_slot(i)) continue;
         const auto* owner = owner_blocks[i];
         if (!owner) continue;
-        const unsigned owner_slot = trial.owner_slot(i);
         if (owner->meta.representation == compression::Representation::kAlias) {
           owner_alias_by_slot[i] = 1;
           continue;

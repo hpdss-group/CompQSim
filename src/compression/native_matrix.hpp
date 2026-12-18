@@ -11,6 +11,10 @@
 
 namespace compqsim::compression {
 
+// Matches StateLayout's byte-size limit (2^59 * 8 = 2^62); block width stays
+// in [1, 28] for the u32 block amplitude/payload formats.
+inline constexpr std::size_t kMaxNativeQubits = 59;
+
 struct NativeMatrixCheck {
   bool ok = true;
   std::string error;
@@ -45,14 +49,14 @@ inline NativeMatrixCheck validate_native_matrix(const Options& options,
     result.error = "native compression requires block_qubits <= num_qubits";
     return result;
   }
-  if (num_qubits > 32) {
+  if (num_qubits == 0 || num_qubits > kMaxNativeQubits) {
     result.ok = false;
-    result.error = "native compression requires num_qubits <= 32";
+    result.error = "native compression requires num_qubits in [1,59]";
     return result;
   }
-  if (blocks == 0 || blocks > 65536) {
+  if (blocks == 0) {
     result.ok = false;
-    result.error = "native compression requires num_blocks in [1,65536]";
+    result.error = "native compression requires num_blocks >= 1";
     return result;
   }
   return result;

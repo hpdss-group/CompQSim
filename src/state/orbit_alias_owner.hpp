@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdexcept>
+#include "core/layout.hpp"
 #include "state/compressed_state.hpp"
 
 namespace compqsim {
@@ -11,7 +12,7 @@ inline const compression::CompressedBlock& orbit_alias_owner(
   const auto* params = std::get_if<compression::OrbitAliasParams>(&alias.meta.params);
   const auto& layout = state.layout();
   if (!params || alias.meta.representation != compqsim::compression::Representation::kAlias || !alias.payload.null() ||
-      layout.num_qubits>32 ||
+      layout.num_qubits > kMaxQubits ||
       alias.id>=layout.num_blocks() || params->owner>=layout.num_blocks() || params->owner==alias.id ||
       params->parity >= (std::uint64_t{1} << layout.num_qubits))
     throw std::invalid_argument("compqsim: invalid orbit alias owner or layout");

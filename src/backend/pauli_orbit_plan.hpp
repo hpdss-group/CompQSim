@@ -208,7 +208,7 @@ inline AliasWorkspaceRequirement alias_workspace_requirement(
   const std::size_t max_slots = std::size_t{1} << (workspace.qubits - b);
   if (orbit_masks == nullptr) {
     requirement.slots = max_slots;
-    requirement.owner_snapshot = rank_count == 1 && workspace.max_groups > 1;
+    requirement.owner_snapshot = rank_count >= 1 && workspace.max_groups / 2 >= rank_count;
     requirement.storage_blocks = requirement.owner_snapshot ? max_slots : 0;
     requirement.reload_blocks = max_slots;
     return requirement;

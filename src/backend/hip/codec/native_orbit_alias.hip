@@ -141,7 +141,6 @@ namespace compqsim::backend::hip::orbit_alias {
 namespace {
 
 constexpr unsigned kThreads = 256;
-constexpr unsigned kSmallBatch = 16;
 constexpr unsigned kMaxTiles = 32;
 constexpr unsigned kMaxCompareRows = 128;
 constexpr unsigned kMaxReduceRows = 256;

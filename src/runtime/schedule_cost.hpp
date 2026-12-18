@@ -272,11 +272,6 @@ struct TrafficCache {
     }
   }
 
-  void ensure_trace(const Circuit& circuit) const {
-    ensure_masks(circuit);
-    ensure_supports(circuit);
-  }
-
   pauli_orbit::Mask mask_at(const Circuit& circuit, std::size_t gate) const {
     ensure_masks(circuit);
     const std::size_t cp = gate / kMaskStride;

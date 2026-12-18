@@ -234,10 +234,6 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
 std::uint64_t max_encoded_bytes(Representation representation, std::uint32_t block_qubits) {
   if (static_cast<std::uint8_t>(representation) > static_cast<std::uint8_t>(Representation::kAlias))
     throw_invalid("max_encoded_bytes: unknown representation");
-  if (representation != Representation::kRaw && representation != Representation::kZero &&
-      representation != Representation::kStructural && representation != Representation::kAlias &&
-      !is_lossy_representation(representation))
-    throw_invalid("max_encoded_bytes: unknown representation");
   if (block_qubits > 59) throw_invalid("block width exceeds byte-count range");
   if (representation == Representation::kAlias) return 0;  // Owner reference has no payload.
   // Persisted capacity is distinct from native scratch capacity. The adapter

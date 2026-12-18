@@ -51,6 +51,9 @@ void initialize_state(CompressedState& state, const Options& options,
                       ExecutionContext& context) {
   [[maybe_unused]] const auto t0 = profile_now();
   const auto& layout = state.layout();
+  if (layout.block_qubits > 28) {
+    throw_invalid("initialize_state: block_qubits > 28 exceeds u32 BlockMeta payload range");
+  }
   auto& manager = memory::MemoryManager::instance();
   for (std::uint64_t k = 0; k < state.initial_block_count(); ++k) {
     const BlockId id = state.initial_block_id(k);

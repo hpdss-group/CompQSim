@@ -18,7 +18,6 @@
 #include "compression/native_packet.hpp"
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
-#include "backend/hip/codec/engine/rate_probe.hpp"
 
 namespace compqsim::backend::hip {
 
@@ -81,10 +80,7 @@ inline std::uint64_t batch_scratch_bytes(std::size_t blocks, std::size_t width,
         std::uint64_t(max_blocks) * sizeof(QualityReduction);
     return std::max(scan, quality);
   }
-  const auto scan = width * (blocks + 1) * sizeof(Reduction);
-  const auto rate = native_codec::detail::RateInputWindow::capacity * sizeof(int) +
-                    width * 4 * sizeof(unsigned);
-  return std::max(scan, rate);
+  return width * (blocks + 1) * sizeof(Reduction);
 }
 
 // Native packets are always AoS, so each slot carries one stream per

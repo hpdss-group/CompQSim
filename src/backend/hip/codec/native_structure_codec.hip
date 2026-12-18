@@ -4,7 +4,6 @@
 #include "backend/hip/codec/native_bit_rate.hpp"
 #include "backend/hip/codec/native_template_hip.hpp"
 #include "compression/envelope_format.hpp"
-#include "compression/fidelity_policy.hpp"
 #include "compression/native_real_wire.hpp"
 #include "compression/quality/moments.hpp"
 
@@ -16,7 +15,6 @@
 #include <cerrno>
 #include <sys/random.h>
 #include <stdexcept>
-#include <string>
 
 namespace compqsim::backend::hip {
 namespace {
@@ -321,11 +319,8 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views,
       const auto& f = p.features_[i];
       p.scanned_[i] = {
           f.finite ? f.norm : std::numeric_limits<double>::quiet_NaN(),
-          f.is_real ? 0u : 1u,
           f.active_components,
-          0u,
-          f.support_flags,
-          0u};
+          f.support_flags};
     }
   }
   p.real_selected_.assign(blocks,0);

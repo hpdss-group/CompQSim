@@ -39,8 +39,6 @@
 
 namespace compqsim {
 
-namespace pauli_orbit { struct Mask; }
-
 // Interleaved native planning with a common device budget across ranks. The context still admits the
 // selected plan against current physical memory and all caller quotas.
 struct NativePlanLimits {

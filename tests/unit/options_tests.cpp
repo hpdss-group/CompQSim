@@ -56,6 +56,14 @@ TEST_CASE("options validates communication thresholds", "[options]") {
   Options fine;
   fine.aggregate_bytes = 4096;
   REQUIRE_NOTHROW(fine.validate());
+
+  Options max_bytes;
+  max_bytes.aggregate_bytes = 0xFFFFFFFFull;
+  REQUIRE_NOTHROW(max_bytes.validate());
+
+  Options huge_bytes;
+  huge_bytes.aggregate_bytes = 0x100000000ull;  // > u32 payload length 字段
+  CHECK_THROWS_AS(huge_bytes.validate(), std::invalid_argument);
 }
 
 TEST_CASE("options validates block and group widths", "[options]") {

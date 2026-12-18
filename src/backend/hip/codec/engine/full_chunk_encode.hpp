@@ -59,6 +59,7 @@ static __device__ __forceinline__ unsigned int upper_predecessor(unsigned int va
   return lane == 16 ? boundary : inside;
 #endif
 #endif
+  (void)lane;
   return pfpl_shfl_up_sync(~0u, value, 1, 32);
 }
 

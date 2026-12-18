@@ -2,7 +2,6 @@
 #include "batch_backend.hpp"
 #include "dither_grid.hpp"
 #include "preview_moments.hpp"
-#include "rate_probe.hpp"
 
 #include <hip/hip_runtime.h>
 #include <cfloat>

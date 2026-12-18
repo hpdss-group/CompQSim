@@ -23,9 +23,9 @@ void Options::validate() const {
     throw_invalid("Options::aggregate_blocks must be in [1, 65535], got " +
                   std::to_string(aggregate_blocks));
   }
-  if (aggregate_bytes < 64) {
-    throw_invalid("Options::aggregate_bytes must be >= 64 (message header + envelope), "
-                  "got " +
+  if (aggregate_bytes < 64 || aggregate_bytes > 0xFFFFFFFFull) {
+    throw_invalid("Options::aggregate_bytes must be in [64, 4294967295] "
+                  "(message header + envelope to u32 wire payload length), got " +
                   std::to_string(aggregate_bytes));
   }
   if (block_qubits != 0 && block_qubits > kMaxQubits) {

@@ -15,11 +15,9 @@ using detail::CS;
 using detail::TPB;
 
 constexpr unsigned kChunkScalars = CS / sizeof(float);
-constexpr unsigned kBlockScalars = 2u << 16u;
-constexpr unsigned kChunksPerBlock = kBlockScalars / kChunkScalars;
 constexpr unsigned kParameterBytes = 8u;
 constexpr unsigned kEscape = 1u << 23u;
-static_assert(CS == 16384 && TPB == 512 && 16u + 2u * kChunksPerBlock + kParameterBytes + 20u == 108u);
+static_assert(CS == 16384 && TPB == 512);
 
 enum Kind : unsigned { native_block, raw_block, zero_block };
 

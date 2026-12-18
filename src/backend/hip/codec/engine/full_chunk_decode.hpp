@@ -256,7 +256,7 @@ static __device__ inline bool expand_bitmap(const byte* source, int stored,
   const int payload_end = stored - 2;
   if (payload_end == 0) {
     auto* words = reinterpret_cast<unsigned long long*>(expanded);
-    for (int word = threadIdx.x; word < CS / sizeof(*words); word += TPB)
+    for (int word = threadIdx.x; word < static_cast<int>(CS / sizeof(*words)); word += TPB)
       words[word] = 0;
     return true;
   }

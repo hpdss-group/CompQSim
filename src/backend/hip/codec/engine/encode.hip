@@ -1,7 +1,6 @@
 #include "batch_backend.hpp"
 #include "preview_moments.hpp"
 #include "dither_grid.hpp"
-#include "rate_probe.hpp"
 #include "full_chunk_encode.hpp"
 
 #include <cerrno>
@@ -187,33 +186,24 @@ __device__ unsigned rice_qabs_sample(float input, float inv_step, float step, fl
 }
 
 __global__ void rice_nominate(const float* input, std::size_t stride, float bound,
-                              int* models, RateInputWindow direct,
-                              std::size_t direct_scalars = 0, bool direct_aos = true,
-                              DitherScan scan = {}) {
+                              int* models, DitherScan scan = {}) {
   const auto dg = scan.packets ? prepare_dither_header(scan, stride) : DGrid{};
   if (!models) return;  // Header only for dithered batches without prediction.
   const unsigned lane = threadIdx.x & 31u;
   const unsigned bit = threadIdx.x / 32;
-  const auto direct_view = direct.blocks[blockIdx.x];
-  const bool direct_mode = direct_view.aos || direct_view.real || direct_view.imaginary;
   unsigned group = 16 + 64 * (lane / 8);
   {
-    const unsigned groups = direct_mode
-        ? unsigned(direct_scalars / batch_rice_group)
-        : unsigned(stride / (batch_rice_group * sizeof(float)));
+    const unsigned groups = unsigned(stride / (batch_rice_group * sizeof(float)));
     if (groups) group %= groups;
   }
   const unsigned pair = ((lane & 7u) * 13 + group) & 127u;
   const auto anchor = rice_partner_anchor(pair, bit);
   const auto partner = anchor | (1u << bit);
-  const auto* values = direct_mode ? nullptr :
-      reinterpret_cast<const float*>(reinterpret_cast<const byte*>(input) + blockIdx.x * stride);
+  const auto* values = reinterpret_cast<const float*>(reinterpret_cast<const byte*>(input) + blockIdx.x * stride);
   const float step = 2 * bound;
   const float inverse = 0.5f / bound;
   const auto word = [&](unsigned j) {
-    const float value = direct_mode
-        ? rate_scalar_at(direct_view, std::size_t(group) * batch_rice_group + j, direct_aos)
-        : values[std::size_t(group) * batch_rice_group + j];
+    const float value = values[std::size_t(group) * batch_rice_group + j];
     return dg.on ? dgrid_word(value, step, dg, group * batch_rice_group + j)
                  : rice_qabs_sample(value, inverse, step, bound);
   };
@@ -465,41 +455,6 @@ __device__ RateChoice capture_quote(const unsigned* words, byte* scratch, RicePl
   return choice;
 }
 
-__global__ __launch_bounds__(TPB) void rate_probe_kernel(RateInputWindow inputs,
-    float half, const int* topology, unsigned* sampled_bytes,
-    std::size_t amplitudes, bool aos) {
-  __shared__ long long work[(CS + kBitmapBytes) / sizeof(long long)];
-  __shared__ RicePlan plans[batch_rice_groups];
-  auto* base = reinterpret_cast<byte*>(work);
-  auto* scratch = base + CS;
-  const unsigned block = blockIdx.y;
-  const unsigned sample = blockIdx.x;
-  auto hash = 0x9e3779b9u * (1u + 17u * block + sample + 11u);
-  hash ^= hash >> 16;
-  constexpr int scalars = CS / sizeof(float);
-  const std::size_t total_scalars = 2 * amplitudes;
-  const unsigned num_chunks =
-      unsigned(total_scalars / scalars) ? unsigned(total_scalars / scalars) : 1u;
-  const unsigned quartile = num_chunks / 4u;
-  const unsigned chunk = quartile ? sample * quartile + hash % quartile
-                                  : hash % num_chunks;
-  auto* words = reinterpret_cast<unsigned*>(base);
-  const std::size_t begin = std::size_t(chunk) * scalars;
-  const std::size_t live = begin < total_scalars
-      ? (total_scalars - begin < std::size_t(scalars) ? total_scalars - begin : std::size_t(scalars))
-      : 0;
-  const float inverse = 0.5f / half, step = 2 * half;
-  for (int i = threadIdx.x; i < scalars; i += TPB)
-    words[i] = std::size_t(i) < live
-        ? qabs_label(rate_scalar_at(inputs.blocks[block], begin + i, aos),
-                     inverse, step, half)
-        : 0u;
-  __syncthreads();
-  const auto bit = unsigned(topology[block]);
-  const auto near = capture_quote<true>(words, scratch, plans, bit);
-  if (!threadIdx.x) sampled_bytes[4u * block + sample] = near.bytes();
-}
-
 // Only N, Q, E and the two components of D need a wave reduction.
 // The Rice quote uses the front of temp. Its first barrier protects
 // the reduction scratch behind it before packing reuses that space.
@@ -727,7 +682,7 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
                        bytes % batch_chunk_bytes == 0;
   if (predict || shifted) {
     rice_nominate<<<count, 256, 0, stream>>>(input, input_stride, bound,
-        predict ? predictor_models : nullptr, {}, 0, true, scan);
+        predict ? predictor_models : nullptr, scan);
     checked(hipGetLastError());
   }
   if (predict && shifted && partials && !preview) {
@@ -749,17 +704,6 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
   else
     encode_chunks<false, false, false, false><<<grid, TPB, 0, stream>>>(
         input, scratch, packets, bytes, input_stride, packet_stride, bound, nullptr, nullptr, nullptr, shifted, partials);
-  checked(hipGetLastError());
-}
-
-void submit_rate_probe(RateInputWindow inputs, unsigned count, float half,
-                       int* topology, unsigned* sampled_bytes, hipStream_t stream,
-                       std::size_t amplitudes, bool aos) {
-  rice_nominate<<<count, 256, 0, stream>>>(nullptr, 0, half, topology, inputs,
-                                           2 * amplitudes, aos);
-  checked(hipGetLastError());
-  rate_probe_kernel<<<dim3(4, count), TPB, 0, stream>>>(inputs, half, topology,
-                                                        sampled_bytes, amplitudes, aos);
   checked(hipGetLastError());
 }
 

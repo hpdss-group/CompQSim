@@ -8,6 +8,7 @@
 
 #include "compqsim/options.hpp"
 #include "compression/block_format.hpp"
+#include "core/layout.hpp"
 
 namespace compqsim::compression {
 
@@ -25,17 +26,9 @@ inline NativeMatrixCheck validate_native_matrix(const Options& options,
                                                 std::uint32_t block_qubits,
                                                 std::uint64_t blocks) {
   NativeMatrixCheck result;
-  if (options.codec == "raw") return result;
-  if (options.codec != "native") {
+  if (options.codec != "raw" && options.codec != "native") {
     result.ok = false;
     result.error = "unsupported codec for native execution: " + options.codec;
-    return result;
-  }
-  const double budget = options.fidelity_error_budget;
-  if (!(budget > 0.0 && budget < 1.0)) {
-    result.ok = false;
-    result.error =
-        "native compression requires fidelity_error_budget in (0,1); use codec=raw for exact storage";
     return result;
   }
   const std::uint32_t b = block_qubits;
@@ -49,10 +42,25 @@ inline NativeMatrixCheck validate_native_matrix(const Options& options,
     result.error = "native compression requires block_qubits <= num_qubits";
     return result;
   }
-  if (num_qubits == 0 || num_qubits > kMaxNativeQubits) {
-    result.ok = false;
-    result.error = "native compression requires num_qubits in [1,59]";
-    return result;
+  if (options.codec == "raw") {
+    if (num_qubits == 0 || num_qubits > kMaxQubits) {
+      result.ok = false;
+      result.error = "raw execution requires num_qubits in [1,63]";
+      return result;
+    }
+  } else {
+    const double budget = options.fidelity_error_budget;
+    if (!(budget > 0.0 && budget < 1.0)) {
+      result.ok = false;
+      result.error =
+          "native compression requires fidelity_error_budget in (0,1); use codec=raw for exact storage";
+      return result;
+    }
+    if (num_qubits == 0 || num_qubits > kMaxNativeQubits) {
+      result.ok = false;
+      result.error = "native compression requires num_qubits in [1,59]";
+      return result;
+    }
   }
   if (blocks == 0) {
     result.ok = false;

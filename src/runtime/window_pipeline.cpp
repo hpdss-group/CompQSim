@@ -20,7 +20,6 @@
 
 #include "build_config.hpp"
 #include "communication/mpi_session.hpp"
-#include "communication/wire_format.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
 #include "core/errors.hpp"
@@ -61,7 +60,7 @@ void verify_expected_block_set(const std::vector<compression::CompressedBlock>& 
 // COMPQSIM_RUNTIME_TRACE=<file>:事件行追加(每次事件独立 open+单次
 // append write+close,行级原子;路径在 execute_distributed 入口解析一次
 // 并透传,同一进程内的多个用例可各自在 simulate 前启停)。
-// 未设置环境变量时仅一次 getenv 判断,其余零开销:
+// 未启用 trace 时(path == nullptr)零开销,且不再在窗口内重复调用 getenv:
 //   EXEC stage=<i> group=<g> rank=<r>      —— 本 rank 逻辑完成的组
 //   ZSKIP stage=<i> group=<g> rank=<r>     —— 全零组跳过设备执行
 //   ADMIT stage=<i> candidate=<c> admitted=<w> —— 窗口准入决策(仅 rank 0)

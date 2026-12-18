@@ -271,7 +271,6 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         options.fidelity_layout == FidelityLayout::kInterleaved &&
         options.template_hints_path.empty() && !options.window_host_budget_mb &&
         !options.host_memory_budget_mb) {
-      options.validate();
       Options local = options;
       local.device_id = resolve_device_id(options.device_id, available_device_count(),
                                           info.local_rank);

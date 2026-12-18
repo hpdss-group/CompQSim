@@ -27,9 +27,7 @@
   RateNomination nominate_rate_pitch(const std::vector<ConstComplexView>& inputs,
                                      DeviceBuffer& scratch,
                                      const NativeInputStats* screened = nullptr) {
-    using native_codec::detail::RateInputWindow;
-    static_assert(PlanarCodec::kNativeBatchBlocks <= RateInputWindow::capacity);
-    if (inputs.size() > RateInputWindow::capacity) return {};
+    if (inputs.size() > PlanarCodec::kNativeBatchBlocks) return {};
     // The scan at unit pitch is only for current-window energy and support.
     // Actual integer-range guards use the eventual selected pitch.
     if (screened) {

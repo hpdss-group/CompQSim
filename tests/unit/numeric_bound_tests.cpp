@@ -252,4 +252,6 @@ TEST_CASE("native capability matrix enforces the final geometry domain",
   raw.codec = "raw";
   block_qubits = 28;
   CHECK(compression::validate_native_matrix(raw, 32, block_qubits, 16).ok);
+  CHECK_FALSE(compression::validate_native_matrix(raw, 32, 29, 8).ok);
+  CHECK(compression::validate_native_matrix(raw, 63, 28, std::uint64_t{1} << 35).ok);
 }

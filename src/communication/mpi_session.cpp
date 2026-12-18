@@ -455,15 +455,26 @@ std::vector<std::pair<int, std::vector<std::byte>>> exchange_bytes_sparse(
     }
   }
 
+  constexpr std::size_t kSparseSegmentBytes = std::size_t{1} << 28;
   std::vector<MPI_Request> send_reqs;
   send_reqs.reserve(remotes.size());
   for (const auto& [dst, pkt] : remotes) {
-    MPI_Request req = MPI_REQUEST_NULL;
-    check_mpi(MPI_Issend(pkt.empty() ? nullptr : pkt.data(),
-                         detail::checked_mpi_count(pkt.size(), "exchange_bytes_sparse"),
-                         MPI_BYTE, dst, data_tag, st.comm, &req),
-              "MPI_Issend(exchange_bytes_sparse)");
-    send_reqs.push_back(req);
+    if (pkt.empty()) {
+      MPI_Request req = MPI_REQUEST_NULL;
+      check_mpi(MPI_Issend(nullptr, 0, MPI_BYTE, dst, data_tag, st.comm, &req),
+                "MPI_Issend(exchange_bytes_sparse)");
+      send_reqs.push_back(req);
+      continue;
+    }
+    for (std::size_t off = 0; off < pkt.size(); off += kSparseSegmentBytes) {
+      const std::size_t chunk = std::min(kSparseSegmentBytes, pkt.size() - off);
+      MPI_Request req = MPI_REQUEST_NULL;
+      check_mpi(MPI_Issend(pkt.data() + off,
+                           detail::checked_mpi_count(chunk, "exchange_bytes_sparse"),
+                           MPI_BYTE, dst, data_tag, st.comm, &req),
+                "MPI_Issend(exchange_bytes_sparse)");
+      send_reqs.push_back(req);
+    }
   }
 
   // Hoefler NBX progress loop: drain incoming payloads while the

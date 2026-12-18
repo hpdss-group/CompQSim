@@ -22,7 +22,6 @@
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
 #include "backend/hip/codec/engine/dither_grid.hpp"
-#include "backend/hip/codec/engine/rate_probe.hpp"
 
 namespace compqsim::backend::hip {
 

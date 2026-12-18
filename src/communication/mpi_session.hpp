@@ -3,7 +3,9 @@
 // include/compqsim/execution_session.hpp 的契约。
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "core/types.hpp"
@@ -38,6 +40,12 @@ void broadcast_amplitudes(std::vector<StateAmplitude>& amps, int root);
 // root 侧收集:各 rank 的 counts/字节按 rank 升序拼接返回(root);
 // 非 root 返回空。counts 为每 rank 待发字节(内部经 Allgather+Gatherv)。
 std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf);
+
+// 稀疏点对点字节交换(Hoefler NBX 非阻塞协商屏障,集体调用,SPMD 程序序保证):
+// outgoing 仅包含待发送的目标 rank 与字节载荷;若包含本 rank,则直接本地转交而不走 MPI 网络。
+// 返回按发送方 rank 升序排列的 (sender_rank, bytes) 对(同一发送方合并至多一项)。
+std::vector<std::pair<int, std::vector<std::byte>>> exchange_bytes_sparse(
+    const std::vector<std::pair<int, std::vector<std::byte>>>& outgoing);
 
 void session_barrier();
 

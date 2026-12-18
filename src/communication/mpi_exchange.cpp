@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -25,10 +26,10 @@ namespace {
   throw std::runtime_error("compqsim: exchange: " + what);
 }
 
-// 数据交换消息 tag。窗口协议在每次交换内串行完成 begin→complete,
-// 单一 tag 已保证匹配(描述协商确定了消息集合与顺序)。库专用通信域
-//(会话 dup)进一步与调用者上下文隔离。
-constexpr int kWireTag = 7;
+// 数据交换消息 tag:线格式用轮转区间 [7, 10]、描述用 [11, 14],与
+// exchange_bytes_sparse 的 [20, 27] 完全不相交;四相轮转避免相邻轮
+// 消息串扰,首轮线格式仍用 7(与既有契约一致)。库专用通信域(会话
+// dup)进一步与调用者上下文隔离。
 
 // MPI counts are int-sized: packets larger than this are posted as a
 // sequence of same-tag segments (MPI non-overtaking matching keeps the
@@ -45,6 +46,7 @@ struct MpiBlockExchange::State {
   MPI_Comm comm = MPI_COMM_NULL;  // 会话专用通信域(构造时快照;NULL=未建立)
   bool op_open = false;           // 单槽:存在未完成操作
   bool poisoned = false;          // 曾有操作被放弃 → 拒绝后续 begin
+  std::uint64_t round_seq = 0;    // 交换轮序号:四相轮转 wire/desc tag
 };
 
 // 单次交换持有发送/接收缓冲及 begin() 贴出的请求。提前取回接收块
@@ -54,6 +56,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     int src = 0;
     std::uint64_t length = 0;
     std::vector<std::byte> buffer;
+    bool local = false;  // 自发包本地直达:无 MPI 状态,完成核对时跳过
   };
 
   MpiBlockExchange::State* ex = nullptr;  // 非拥有;交换器须存活至本操作完成或析构
@@ -208,6 +211,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         arrived[segment.index] += static_cast<std::uint64_t>(actual);
       }
       for (std::size_t i = 0; i < incoming.size(); ++i) {
+        if (incoming[i].local) continue;
         if (arrived[i] != incoming[i].length) {
           throw_exchange("received " + std::to_string(arrived[i]) + " bytes from rank " +
                          std::to_string(incoming[i].src) + ", negotiated " +
@@ -326,8 +330,8 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   // 打包(dst 越界守卫两构建都保留,单分支轻量守卫;契约构建的本地失败
   // —— 含打包抛错与超界遍历 —— 延迟到就绪确认协同失败,正式构建直接
   // 抛出链,由执行区统一 Abort)。
-  std::vector<std::vector<std::vector<std::byte>>> per_dst(
-      static_cast<std::size_t>(st_->size));
+  // 稀疏按目标分组(仅本轮实际目标建项;map 序即目标 rank 升序)。
+  std::map<int, std::vector<std::vector<std::byte>>> per_dst;
   const auto pack_all = [&]() {
     for (OutboundBlocks& out : outbound) {
       if (out.dst < 0 || out.dst >= st_->size) {
@@ -336,14 +340,15 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       // 同一 dst 可出现多个发送条目:追加而非赋值覆盖(否则前条块被静默
       // 丢弃),与 LoopbackNetwork 的投递语义一致。
       auto packets = pack_blocks(out.blocks, st_->cfg.packing);
-      auto& dst_packets = per_dst[static_cast<std::size_t>(out.dst)];
+      if (packets.empty()) continue;
+      auto& dst_packets = per_dst[out.dst];
       dst_packets.insert(dst_packets.end(), std::make_move_iterator(packets.begin()),
                          std::make_move_iterator(packets.end()));
     }
     if constexpr (kContractChecks) {
       if (st_->cfg.message_bound != 0) {
-        for (std::size_t dst = 0; dst < per_dst.size(); ++dst) {
-          for (const auto& packet : per_dst[dst]) {
+        for (const auto& [dst, packets] : per_dst) {
+          for (const auto& packet : packets) {
             if (packet.size() > st_->cfg.message_bound) {
               throw_exchange("packet to rank " + std::to_string(dst) + " of " +
                              std::to_string(packet.size()) +
@@ -367,115 +372,196 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
     pack_all();
   }
 
-  // 描述协商(对称集体,无阻塞 Probe):① Alltoall 每目标包数;
-  // ② Alltoallv 展平的每包长度。契约构建下本地失败以零描述参与,保持
-  // 对齐;正式构建无延迟失败概念,恒为打包产物。
-  const int R = st_->size;
-  std::vector<int> send_counts(static_cast<std::size_t>(R), 0);
-  std::vector<std::int64_t> send_lengths;
-  if (!pack_error) {
-    constexpr std::size_t kMaxInt =
-        static_cast<std::size_t>(std::numeric_limits<int>::max());
-    for (int dst = 0; dst < R; ++dst) {
-      const auto& packets = per_dst[static_cast<std::size_t>(dst)];
-      if (packets.size() > kMaxInt) {
-        op->fail_job("outbound packet count exceeds MPI int limit");
-      }
-      send_counts[static_cast<std::size_t>(dst)] = static_cast<int>(packets.size());
-      for (const auto& packet : packets) {
-        send_lengths.push_back(static_cast<std::int64_t>(packet.size()));
+  // R==1 fast path 的发送缓冲(单 rank 无描述协商可言,complete()
+  // 直接解码 outbound_packets)。
+  int wire_tag = 7;
+  if (st_->size == 1) {
+    if (!pack_error) {
+      for (auto& [dst, packets] : per_dst) {
+        for (auto& packet : packets) {
+          op->outbound_packets.emplace_back(dst, std::move(packet));
+        }
       }
     }
-  }
-  std::vector<int> recv_counts(static_cast<std::size_t>(R), 0);
-  if (MPI_Alltoall(send_counts.data(), 1, MPI_INT, recv_counts.data(), 1, MPI_INT,
-                   st_->comm) != MPI_SUCCESS) {
-    op->fail_job("MPI_Alltoall failed during description negotiation");
-  }
-  // 位移 = 各源/目标的起始位置(先写 [r] 再累计;写 [r+1] 会整体错位,
-  // raw 块尺寸均一时重叠写入同值而侥幸掩盖,有损变长载荷即暴露)。
-  std::vector<int> recv_displacements(static_cast<std::size_t>(R), 0);
-  int total_in = 0;
-  for (int r = 0; r < R; ++r) {
-    const int count = recv_counts[static_cast<std::size_t>(r)];
-    if (count < 0 || total_in > std::numeric_limits<int>::max() - count) {
-      op->fail_job("total incoming packet count exceeds MPI int limit");
-    }
-    recv_displacements[static_cast<std::size_t>(r)] = total_in;
-    total_in += count;
-  }
-  std::vector<std::int64_t> recv_lengths(static_cast<std::size_t>(total_in), 0);
-  std::vector<int> send_displacements(static_cast<std::size_t>(R), 0);
-  int total_out = 0;
-  for (int r = 0; r < R; ++r) {
-    const int count = send_counts[static_cast<std::size_t>(r)];
-    if (count < 0 || total_out > std::numeric_limits<int>::max() - count) {
-      op->fail_job("total outbound packet count exceeds MPI int limit");
-    }
-    send_displacements[static_cast<std::size_t>(r)] = total_out;
-    total_out += count;
-  }
-  if (MPI_Alltoallv(send_lengths.data(), send_counts.data(), send_displacements.data(),
-                    MPI_INT64_T, recv_lengths.data(), recv_counts.data(),
-                    recv_displacements.data(), MPI_INT64_T, st_->comm) != MPI_SUCCESS) {
-    op->fail_job("MPI_Alltoallv failed during description negotiation");
   }
 
-  if constexpr (kContractChecks) {
-    // 契约构建:声明长度超界遍历与接收预算检查(本地判定,延迟到就绪
-    // 确认协同失败)。
+  if (st_->size > 1) {
+    // 描述协商(稀疏 NBX):只与本轮实际目标点对点交换每包长度,无需
+    // O(R) 稠密数组与 Alltoall/Alltoallv;无关 rank 对仅经非阻塞屏障
+    // 同步。契约构建下本地失败以零描述参与,保持与对端 NBX 对齐;
+    // 正式构建无延迟失败概念,恒为打包产物。
+    const int phase = static_cast<int>(st_->round_seq % 4);
+    ++st_->round_seq;
+    wire_tag = 7 + phase;
+    const int desc_tag = 11 + phase;
+
+    // 自发直达:本 rank 的包不走网络,直接进 incoming(本地标记)。
     if (!pack_error) {
-      for (int src = 0; src < R; ++src) {
-        for (int i = 0; i < recv_counts[static_cast<std::size_t>(src)]; ++i) {
-          const std::uint64_t len = static_cast<std::uint64_t>(
-              recv_lengths[static_cast<std::size_t>(
-                  recv_displacements[static_cast<std::size_t>(src)] + i)]);
-          if (st_->cfg.message_bound != 0 && len > st_->cfg.message_bound) {
-            if (op->error.empty()) {
+      const auto self_it = per_dst.find(st_->rank);
+      if (self_it != per_dst.end()) {
+        for (auto& pkt : self_it->second) {
+          Op::Incoming in;
+          in.src = st_->rank;
+          in.length = static_cast<std::uint64_t>(pkt.size());
+          in.buffer = std::move(pkt);
+          in.local = true;
+          op->incoming.push_back(std::move(in));
+        }
+        per_dst.erase(self_it);
+      }
+    }
+
+    // 全部描述先备齐(reserve 后统一填充)再贴出发送,保证发送缓冲
+    // 指针在 MPI_Issend 期间稳定。
+    struct PendingDesc {
+      int dst;
+      std::vector<std::uint64_t> lens;
+    };
+    std::vector<PendingDesc> pending_descs;
+    pending_descs.reserve(per_dst.size());
+    if (!pack_error) {
+      constexpr std::size_t kMaxDescPackets =
+          static_cast<std::size_t>(std::numeric_limits<int>::max()) /
+          sizeof(std::uint64_t);
+      for (const auto& [dst, packets] : per_dst) {
+        if (packets.empty()) continue;
+        if (packets.size() > kMaxDescPackets) {
+          op->fail_job("outbound packet count exceeds MPI int limit");
+        }
+        PendingDesc pd;
+        pd.dst = dst;
+        pd.lens.reserve(packets.size());
+        for (const auto& packet : packets) {
+          pd.lens.push_back(static_cast<std::uint64_t>(packet.size()));
+        }
+        pending_descs.push_back(std::move(pd));
+      }
+    }
+    std::vector<MPI_Request> desc_reqs;
+    desc_reqs.reserve(pending_descs.size());
+    for (const auto& pd : pending_descs) {
+      MPI_Request req = MPI_REQUEST_NULL;
+      const int desc_bytes =
+          static_cast<int>(pd.lens.size() * sizeof(std::uint64_t));
+      if (MPI_Issend(pd.lens.empty() ? nullptr : pd.lens.data(), desc_bytes, MPI_BYTE,
+                     pd.dst, desc_tag, st_->comm, &req) != MPI_SUCCESS) {
+        op->fail_job("MPI_Issend failed during descriptor negotiation");
+      }
+      desc_reqs.push_back(req);
+    }
+
+    // Hoefler NBX 推进:边排干入站描述边等发送/屏障完成。屏障在本
+    // rank 全部描述发送完成（即对端已 MPI_Mrecv 匹配）之后才进入,
+    // 故屏障完成时无人仍有未被匹配的描述在途。
+    std::map<int, std::vector<std::uint64_t>> recvd_descs;
+    MPI_Request barrier_req = MPI_REQUEST_NULL;
+    bool sends_done = false;
+    bool barrier_done = false;
+    while (!(sends_done && barrier_done)) {
+      for (;;) {
+        int flag = 0;
+        MPI_Message msg;
+        MPI_Status status;
+        if (MPI_Improbe(MPI_ANY_SOURCE, desc_tag, st_->comm, &flag, &msg, &status) !=
+            MPI_SUCCESS) {
+          op->fail_job("MPI_Improbe failed during descriptor negotiation");
+        }
+        if (flag == 0) break;
+        int bytes = 0;
+        if (MPI_Get_count(&status, MPI_BYTE, &bytes) != MPI_SUCCESS || bytes < 0 ||
+            bytes % static_cast<int>(sizeof(std::uint64_t)) != 0) {
+          op->fail_job("descriptor byte count is not a whole number of packet lengths");
+        }
+        const int src = status.MPI_SOURCE;
+        std::vector<std::uint64_t> lens(static_cast<std::size_t>(bytes) /
+                                        sizeof(std::uint64_t));
+        if (MPI_Mrecv(lens.empty() ? nullptr : lens.data(), bytes, MPI_BYTE, &msg,
+                      MPI_STATUS_IGNORE) != MPI_SUCCESS) {
+          op->fail_job("MPI_Mrecv failed during descriptor negotiation");
+        }
+        recvd_descs[src] = std::move(lens);
+      }
+      if (!sends_done) {
+        int all_sent = desc_reqs.empty() ? 1 : 0;
+        if (all_sent == 0 &&
+            MPI_Testall(static_cast<int>(desc_reqs.size()), desc_reqs.data(), &all_sent,
+                        MPI_STATUSES_IGNORE) != MPI_SUCCESS) {
+          op->fail_job("MPI_Testall failed during descriptor negotiation");
+        }
+        if (all_sent != 0) {
+          sends_done = true;
+          if (MPI_Ibarrier(st_->comm, &barrier_req) != MPI_SUCCESS) {
+            op->fail_job("MPI_Ibarrier failed during descriptor negotiation");
+          }
+        }
+      } else {
+        int bflag = 0;
+        if (MPI_Test(&barrier_req, &bflag, MPI_STATUS_IGNORE) != MPI_SUCCESS) {
+          op->fail_job("MPI_Test failed during descriptor negotiation");
+        }
+        if (bflag != 0) barrier_done = true;
+      }
+    }
+
+    if constexpr (kContractChecks) {
+      // 契约构建:声明长度超界遍历与接收预算检查(本地判定,延迟到
+      // 就绪确认协同失败)。
+      if (!pack_error) {
+        for (const auto& [src, lens] : recvd_descs) {
+          for (const std::uint64_t len : lens) {
+            if (st_->cfg.message_bound != 0 && len > st_->cfg.message_bound &&
+                op->error.empty()) {
               op->error = "declared packet of " + std::to_string(len) +
                           " bytes from rank " + std::to_string(src) +
-                          " exceeds message bound " + std::to_string(st_->cfg.message_bound);
+                          " exceeds message bound " +
+                          std::to_string(st_->cfg.message_bound);
             }
           }
         }
       }
     }
-  }
-  // 落实期望接收(功能骨架:源端点 + 协商长度)。
-  for (int src = 0; src < R; ++src) {
-    for (int i = 0; i < recv_counts[static_cast<std::size_t>(src)]; ++i) {
-      Op::Incoming in;
-      in.src = src;
-      in.length = static_cast<std::uint64_t>(recv_lengths[static_cast<std::size_t>(
-          recv_displacements[static_cast<std::size_t>(src)] + i)]);
-      op->incoming.push_back(std::move(in));
+    // 落实期望接收(功能骨架:源端点 + 协商长度;本地包已先行直达)。
+    for (const auto& [src, lens] : recvd_descs) {
+      for (const std::uint64_t len : lens) {
+        Op::Incoming in;
+        in.src = src;
+        in.length = len;
+        op->incoming.push_back(std::move(in));
+      }
     }
-  }
-  // 落实发送缓冲:在描述协商读取 per_dst 之后 move(先转移会掏空
-  // payload,协商得到零长度 —— 原实现同为协商在前)。
-  if (!pack_error) {
-    for (int dst = 0; dst < st_->size; ++dst) {
-      for (auto& packet : per_dst[static_cast<std::size_t>(dst)]) {
-        op->outbound_packets.emplace_back(dst, std::move(packet));
+    // 保持“按源端点升序、源内保持发送序”的既有到达次序契约。
+    std::stable_sort(op->incoming.begin(), op->incoming.end(),
+                     [](const Op::Incoming& a, const Op::Incoming& b) {
+                       return a.src < b.src;
+                     });
+    // 落实发送缓冲:在描述协商读取 per_dst 之后 move(先转移会掏空
+    // payload,协商得到零长度)。
+    if (!pack_error) {
+      for (auto& [dst, packets] : per_dst) {
+        for (auto& packet : packets) {
+          op->outbound_packets.emplace_back(dst, std::move(packet));
+        }
       }
     }
   }
-  // ④:贴出(回环除外)—— 分配先行(接收缓冲与请求数组),Irecv/Isend
-  // 立即贴出;贴出段任何失败经作业级失败入口中止,不返回。此后请求由
-  // 操作对象持有,poll()/complete() 推进;发送缓冲在请求完成前不得复用。
+  // ④:贴出(本地直达包除外,已在 incoming 中就绪)—— 分配先行
+  // (接收缓冲与请求数组),Irecv/Isend 立即贴出;贴出段任何失败经
+  // 作业级失败入口中止,不返回。此后请求由操作对象持有,
+  // poll()/complete() 推进;发送缓冲在请求完成前不得复用。
   // 打包失败(pack_error)时发送描述为零(outbound_packets 为空),但仍须
   // 按协商的入站描述贴出接收:对端已贴出发送,跳过接收会使其挂起并把
   // 消息残留到下一轮。就绪确认失败后由 complete() 的排干路径统一收尾。
   if (st_->size > 1) {
     try {
       for (Op::Incoming& in : op->incoming) {
-        in.buffer.resize(static_cast<std::size_t>(in.length));
+        if (!in.local) in.buffer.resize(static_cast<std::size_t>(in.length));
       }
       // Segment every packet for posting: MPI counts are int-sized, and
       // same-tag messages from one peer match in posting order, so the
       // segment sequence reassembles each packet in place.
       op->segments_.clear();
       for (std::size_t i = 0; i < op->incoming.size(); ++i) {
+        if (op->incoming[i].local) continue;
         const auto length = op->incoming[i].length;
         for (std::uint64_t off = 0; off < length; off += kSegmentBytes)
           op->segments_.push_back(
@@ -502,14 +588,14 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
           Op::Incoming& in = op->incoming[segment.index];
           if (MPI_Irecv(in.buffer.data() + static_cast<std::size_t>(segment.offset),
                         segment.length, MPI_BYTE, in.src,
-                        kWireTag, st_->comm, &op->requests[si]) != MPI_SUCCESS) {
+                        wire_tag, st_->comm, &op->requests[si]) != MPI_SUCCESS) {
             throw_exchange("MPI_Irecv failed while posting exchange requests");
           }
         } else {
           auto& [dst, packet] = op->outbound_packets[segment.index];
           if (MPI_Isend(const_cast<std::byte*>(packet.data() +
                                                static_cast<std::size_t>(segment.offset)),
-                        segment.length, MPI_BYTE, dst, kWireTag, st_->comm,
+                        segment.length, MPI_BYTE, dst, wire_tag, st_->comm,
                         &op->requests[si]) != MPI_SUCCESS) {
             throw_exchange("MPI_Isend failed while posting exchange requests");
           }

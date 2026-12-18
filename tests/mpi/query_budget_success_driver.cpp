@@ -252,15 +252,13 @@ int run_alias_index(const ExecutionSessionInfo& info) {
     auto result = make_alias_result(info);
     index_bytes = manager.external_host_bytes() - baseline;
     if (info.size == 2) {
-      // Six remote records on every rank (3 aliases referencing owner 1 on
-      // rank 0, 3 referencing owner 0 on rank 1). Lower bound from the
-      // accounting formula: record capacities + bucket arrays (>= count
-      // buckets each) + entries + the single-owner position vector. The
-      // pre-fix formula omitted the record vector and stayed below this.
-      constexpr std::uint64_t count = 6;
+      // Three remote records per rank (3 aliases referencing this rank's
+      // local owner: owner 0 on rank 0, owner 1 on rank 1). Lower bound
+      // from the per-owner accounting formula: record capacities + owner
+      // bucket array (>= count buckets) + the single-owner position vector.
+      constexpr std::uint64_t count = 3;
       const std::uint64_t minimum =
-          count * sizeof(orbit_alias_table::Record) + 2 * count * sizeof(void*) +
-          count * (sizeof(BlockId) + sizeof(std::size_t) + 32) +
+          count * sizeof(orbit_alias_table::Record) + count * sizeof(void*) +
           (sizeof(BlockId) + sizeof(std::vector<std::size_t>) + 32) +
           count * sizeof(std::size_t);
       if (index_bytes < minimum) {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -37,6 +38,7 @@ struct ExecutionSession {
   std::uint64_t next_run_id = 1;
   // 未完成交换轮计数(begin 开启、complete 关闭):finalize 前置守卫。
   std::uint64_t open_exchange_rounds = 0;
+  std::uint64_t sparse_exchange_seq = 0;
 };
 
 ExecutionSession& session() {
@@ -233,6 +235,7 @@ void finalize_execution_session() {
   }
   st.initialized = false;
   st.finalized = true;
+  st.sparse_exchange_seq = 0;
   if (st.owned) {
     check_mpi(MPI_Finalize(), "MPI_Finalize");
   }
@@ -397,6 +400,116 @@ std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) 
                          displacements.data(), MPI_BYTE, root, session().comm),
             "MPI_Gatherv(gather_bytes_root)");
   return gathered;
+}
+
+std::vector<std::pair<int, std::vector<std::byte>>> exchange_bytes_sparse(
+    const std::vector<std::pair<int, std::vector<std::byte>>>& outgoing) {
+  require_active("exchange_bytes_sparse");
+  ExecutionSession& st = session();
+  // Tag range [20, 27] is reserved for this exchange and disjoint from
+  // MpiBlockExchange wire (7..10) and descriptor (11..14) tags. Four
+  // rotating phases keep consecutive rounds from matching stale messages.
+  const int phase = static_cast<int>(st.sparse_exchange_seq % 4);
+  ++st.sparse_exchange_seq;
+  const int data_tag = 20 + phase;
+
+  std::map<int, std::vector<std::byte>> merged;
+  for (const auto& [dst, payload] : outgoing) {
+    if (dst < 0 || dst >= st.size) {
+      mpi_call_failed("exchange_bytes_sparse: dst out of range", dst);
+    }
+    auto& slot = merged[dst];
+    slot.insert(slot.end(), payload.begin(), payload.end());
+  }
+
+  std::map<int, std::vector<std::byte>> received;
+  if (st.size <= 1) {
+    const auto self = merged.find(0);
+    if (self != merged.end()) {
+      received.emplace(0, std::move(self->second));
+    }
+    std::vector<std::pair<int, std::vector<std::byte>>> result;
+    result.reserve(received.size());
+    for (auto& [src, bytes] : received) {
+      result.emplace_back(src, std::move(bytes));
+    }
+    return result;
+  }
+
+  std::vector<std::pair<int, std::vector<std::byte>>> remotes;
+  remotes.reserve(merged.size());
+  for (auto& [dst, payload] : merged) {
+    if (dst == st.rank) {
+      received.emplace(dst, std::move(payload));
+    } else {
+      remotes.emplace_back(dst, std::move(payload));
+    }
+  }
+
+  std::vector<MPI_Request> send_reqs;
+  send_reqs.reserve(remotes.size());
+  for (const auto& [dst, pkt] : remotes) {
+    MPI_Request req = MPI_REQUEST_NULL;
+    check_mpi(MPI_Issend(pkt.empty() ? nullptr : pkt.data(),
+                         detail::checked_mpi_count(pkt.size(), "exchange_bytes_sparse"),
+                         MPI_BYTE, dst, data_tag, st.comm, &req),
+              "MPI_Issend(exchange_bytes_sparse)");
+    send_reqs.push_back(req);
+  }
+
+  // Hoefler NBX progress loop: drain incoming payloads while the
+  // synchronous sends and then the nonblocking barrier are in flight.
+  // The barrier is entered only after every local send completed, i.e.
+  // after each peer matched it with MPI_Mrecv, so no payload can still
+  // be in flight to this rank once the barrier completes.
+  MPI_Request barrier_req = MPI_REQUEST_NULL;
+  bool sends_done = false;
+  bool barrier_done = false;
+  while (!(sends_done && barrier_done)) {
+    for (;;) {
+      int flag = 0;
+      MPI_Message msg;
+      MPI_Status status;
+      check_mpi(MPI_Improbe(MPI_ANY_SOURCE, data_tag, st.comm, &flag, &msg, &status),
+                "MPI_Improbe(exchange_bytes_sparse)");
+      if (flag == 0) break;
+      int count = 0;
+      check_mpi(MPI_Get_count(&status, MPI_BYTE, &count),
+                "MPI_Get_count(exchange_bytes_sparse)");
+      const int src = status.MPI_SOURCE;
+      std::vector<std::byte> buf(static_cast<std::size_t>(count));
+      check_mpi(MPI_Mrecv(count > 0 ? buf.data() : nullptr, count, MPI_BYTE, &msg,
+                          MPI_STATUS_IGNORE),
+                "MPI_Mrecv(exchange_bytes_sparse)");
+      auto& slot = received[src];
+      slot.insert(slot.end(), buf.begin(), buf.end());
+    }
+    if (!sends_done) {
+      int all_sent = send_reqs.empty() ? 1 : 0;
+      if (all_sent == 0) {
+        check_mpi(MPI_Testall(static_cast<int>(send_reqs.size()), send_reqs.data(),
+                              &all_sent, MPI_STATUSES_IGNORE),
+                  "MPI_Testall(exchange_bytes_sparse)");
+      }
+      if (all_sent != 0) {
+        sends_done = true;
+        check_mpi(MPI_Ibarrier(st.comm, &barrier_req),
+                  "MPI_Ibarrier(exchange_bytes_sparse)");
+      }
+    } else {
+      int bflag = 0;
+      check_mpi(MPI_Test(&barrier_req, &bflag, MPI_STATUS_IGNORE),
+                "MPI_Test(exchange_bytes_sparse barrier)");
+      if (bflag != 0) barrier_done = true;
+    }
+  }
+
+  std::vector<std::pair<int, std::vector<std::byte>>> result;
+  result.reserve(received.size());
+  for (auto& [src, bytes] : received) {
+    result.emplace_back(src, std::move(bytes));
+  }
+  return result;
 }
 
 void session_barrier() {

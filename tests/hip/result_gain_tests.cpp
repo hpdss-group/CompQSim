@@ -319,7 +319,13 @@ TEST_CASE("remote alias first query charges cache and destructor releases it",
     // Construction charges only the remote-alias index (no cache yet);
     // the first alias query must add exactly the retained cache on top.
     const std::uint64_t before = manager.external_host_bytes();
-    CHECK(before > before_construct);
+    // Per-owner remote-alias index: only the owner rank (rank 0 holds block 0)
+    // retains the remote-alias index; non-owner ranks store 0 remote records.
+    if (session.rank == 0) {
+      CHECK(before > before_construct);
+    } else {
+      CHECK(before == before_construct);
+    }
     // First-ever query is the remote alias block (identity rotation of the
     // owner block): the retained cache must be charged immediately.
     CHECK(result.amplitude(layout.block_amplitudes()) ==

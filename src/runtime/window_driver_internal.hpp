@@ -48,8 +48,10 @@ std::vector<compression::CompressedBlock> fetch_owner_blocks(
     communication::BlockExchange& exchange,
     const std::vector<std::pair<BlockId, int>>& requests);
 
-// Stage 起始全局别名表(每 Native R>1 stage 全体收集,空表也走集体)。
-std::vector<orbit_alias_table::Record> build_alias_table(CompressedState& state);
+// Stage 起始别名表(每 Native R>1 stage 按目标 rank 路由相关记录,空表也走集体)。
+std::vector<orbit_alias_table::Record> build_alias_table(
+    CompressedState& state, const StageDistribution& current,
+    const StageDistribution& next_distribution);
 
 // 单 stage 窗口流水线:准入/输入交换/组计算/Alias 决议/发布/撤销。
 // decision 为本阶段调度与 Trial 决策(全模式恒有普通或配对描述);

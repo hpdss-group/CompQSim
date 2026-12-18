@@ -161,15 +161,44 @@ struct SimulationResult::Impl {
   // 各 rank 顺序流式时调用序一致 —— 命中即全员命中(集体调用序保证)。
   BlockId cached_block = ~BlockId{0};
   std::vector<StateAmplitude> cache;
+  // 本 rank 只存 owner 由本 rank 持有的别名记录(构造时按
+  // holder(owner) 路由到此);按 alias 的跨 rank 解析走
+  // resolve_remote_alias 的集体查找,不再建全表索引。
   std::vector<orbit_alias_table::Record> remote_aliases;
-  // 只读索引(remote_aliases 填充完成后构建,查询期不变):alias->下标
-  // 与 owner->下标序列(保持 remote_aliases 原序,z_expectation 逐
+  bool has_remote_aliases = false;
+  // 只读索引(remote_aliases 填充完成后构建,查询期不变):
+  // owner->下标序列(保持 remote_aliases 原序,z_expectation 逐
   // owner 累加次序亦不变)。此前逐块全表扫描为 O(B·A) 元数据匹配。
-  std::unordered_map<BlockId, std::size_t> remote_alias_by_id;
   std::unordered_map<BlockId, std::vector<std::size_t>> remote_aliases_by_owner;
-  const orbit_alias_table::Record* remote_alias(BlockId id) const {
-    const auto found = remote_alias_by_id.find(id);
-    return found == remote_alias_by_id.end() ? nullptr : &remote_aliases[found->second];
+  // 集体解析:先本地线性查找(仅命中 owner 本 rank 持有的记录);
+  // 未命中再以归约定位持有者 rank 并广播其记录字节。全体 rank 对
+  // 同一 id 的调用序由 SPMD 查询序一致保证;无远端记录时零 MPI。
+  std::optional<orbit_alias_table::Record> resolve_remote_alias(BlockId id) const {
+    if (!has_remote_aliases) return std::nullopt;
+    const orbit_alias_table::Record* local_hit = nullptr;
+    for (const auto& rec : remote_aliases) {
+      if (rec.alias == id) {
+        local_hit = &rec;
+        break;
+      }
+    }
+    if (state.shard_size() <= 1) {
+      return local_hit ? std::optional<orbit_alias_table::Record>(*local_hit)
+                       : std::nullopt;
+    }
+    const int rank = execution_session_info().rank;
+    const std::uint64_t encoded = communication::allreduce_max_u64(
+        local_hit ? static_cast<std::uint64_t>(rank + 1) : 0ULL);
+    if (encoded == 0ULL) return std::nullopt;
+    const int holder_rank = static_cast<int>(encoded - 1ULL);
+    std::vector<std::byte> bytes;
+    if (rank == holder_rank) {
+      bytes = orbit_alias_table::serialize({*local_hit});
+    }
+    communication::broadcast_bytes(bytes, holder_rank);
+    auto parsed = orbit_alias_table::parse(bytes.data(), bytes.size());
+    if (parsed.empty()) return std::nullopt;
+    return parsed.front();
   }
   const std::vector<std::size_t>& remote_alias_positions(BlockId owner) const {
     static const std::vector<std::size_t> kEmpty;
@@ -185,9 +214,7 @@ struct SimulationResult::Impl {
     if (remote_aliases.empty()) return 0;
     std::uint64_t bytes =
         remote_aliases.capacity() * sizeof(orbit_alias_table::Record) +
-        (remote_alias_by_id.bucket_count() + remote_aliases_by_owner.bucket_count()) *
-            sizeof(void*);
-    bytes += remote_alias_by_id.size() * (sizeof(BlockId) + sizeof(std::size_t) + 32);
+        remote_aliases_by_owner.bucket_count() * sizeof(void*);
     for (const auto& [owner, positions] : remote_aliases_by_owner) {
       static_cast<void>(owner);
       bytes += sizeof(BlockId) + sizeof(std::vector<std::size_t>) + 32 +
@@ -205,17 +232,14 @@ struct SimulationResult::Impl {
     const std::uint64_t n = count;
     const std::uint64_t buckets = 2 * n + 16;
     return n * sizeof(orbit_alias_table::Record) +
-           2 * buckets * sizeof(void*) +
-           n * (sizeof(BlockId) + sizeof(std::size_t) + 32) +
+           buckets * sizeof(void*) +
            n * (sizeof(BlockId) + sizeof(std::vector<std::size_t>) + 32) +
            (2 * n + 16) * sizeof(std::size_t);
   }
   void build_remote_index() {
     if (!remote_aliases.empty()) {
-      remote_alias_by_id.reserve(remote_aliases.size());
       remote_aliases_by_owner.reserve(remote_aliases.size());
       for (std::size_t i = 0; i < remote_aliases.size(); ++i) {
-        remote_alias_by_id.emplace(remote_aliases[i].alias, i);
         remote_aliases_by_owner[remote_aliases[i].owner].push_back(i);
       }
       memory::MemoryManager::instance().note_external_host_usage(index_key(),
@@ -249,7 +273,12 @@ struct SimulationResult::Impl {
   void for_each_decoded_block(const char* tag, Fn&& visit) {
     std::optional<memory::HostLease> scratch;
     state.for_each_held([&](BlockId id, const compression::CompressedBlock& block) {
-      if (remote_alias(id)) return;
+      // 远端别名块本身不计入:其副本由 owner 持有者在下方按 owner 索引计入;
+      // 同 rank 本地 alias 仍由持有者直接解码。
+      if (block.meta.representation == compression::Representation::kAlias) {
+        const auto& params = std::get<compression::OrbitAliasParams>(block.meta.params);
+        if (distribution.holder(params.owner) != state.shard_rank()) return;
+      }
       if (block.meta.representation == compqsim::compression::Representation::kZero) {
         compression::validate_block_meta(block.meta);
         return;
@@ -275,12 +304,20 @@ struct SimulationResult::Impl {
   // 不经求和算术(-0.0 等位模式与 np 无关)。缓存命中零通信;顺序流式
   // 时每块只广播一次。
   // The pointer starts at the requested offset, even on a cache hit.
-  const StateAmplitude* block_amplitudes(BlockId id, std::uint64_t first = 0,
-                                         std::uint64_t count = 0) {
+  const StateAmplitude* block_amplitudes(
+      BlockId id, std::uint64_t first = 0, std::uint64_t count = 0,
+      const std::optional<orbit_alias_table::Record>* resolved = nullptr) {
     if (!count) count = state.layout().block_amplitudes();
     if (cached_block == id) return cache.data() + first;
     std::optional<memory::HostLease> reservation;
-    if (const orbit_alias_table::Record* remote = remote_alias(id)) {
+    std::optional<orbit_alias_table::Record> remote_storage;
+    const std::optional<orbit_alias_table::Record>* remote_ptr = resolved;
+    if (!remote_ptr) {
+      remote_storage = resolve_remote_alias(id);
+      remote_ptr = &remote_storage;
+    }
+    if (remote_ptr->has_value()) {
+      const orbit_alias_table::Record& remote = **remote_ptr;
       const auto needed = block_host_bytes();
       const auto& layout = state.layout();
       // 预约峰值 = owner 临时块 + 缓存容量扩容部分(已有容量已由缓存账
@@ -290,20 +327,20 @@ struct SimulationResult::Impl {
       const std::uint64_t cache_growth = cached_bytes < needed ? needed - cached_bytes : 0;
       reservation.emplace(reservation_key("cache"), needed + cache_growth);
       check_host_budget(options, 0, 0);
-      const auto owner_holder = holder_of(remote->owner);
+      const auto owner_holder = holder_of(remote.owner);
       std::vector<StateAmplitude> owner_amps;
       if (owner_holder == state.shard_rank()) {
-        owner_amps = decode_block(state.read_held(remote->owner), layout, options,
+        owner_amps = decode_block(state.read_held(remote.owner), layout, options,
                                   query_context);
       }
       communication::broadcast_amplitudes(owner_amps, owner_holder);
       cache.resize(static_cast<std::size_t>(layout.block_amplitudes()));
       const float gain = state.reconstruction_gain();
       for (std::uint64_t j = 0; j < layout.block_amplitudes(); ++j) {
-        const std::uint64_t i = j ^ remote->local_xor;
+        const std::uint64_t i = j ^ remote.local_xor;
         const auto rotated = orbit_alias_table::rotate_alias_value(
-            owner_amps[i], (remote->owner << layout.block_qubits) | i,
-            remote->parity, remote->phase);
+            owner_amps[i], (remote.owner << layout.block_qubits) | i,
+            remote.parity, remote.phase);
         cache[j] = {rotated.real() * gain, rotated.imag() * gain};
       }
       // Every rank derived the identical cache from the broadcast owner
@@ -347,12 +384,20 @@ struct SimulationResult::Impl {
   // of broadcasting a full block or dense [lo, hi] span.
   std::vector<StateAmplitude> sparse_block_amplitudes(
       BlockId id, const std::vector<std::uint32_t>& locals,
-      std::uint32_t lo, std::uint64_t span) {
+      std::uint32_t lo, std::uint64_t span,
+      const std::optional<orbit_alias_table::Record>* resolved = nullptr) {
     const std::size_t k = locals.size();
     const std::uint64_t picked_bytes = k * sizeof(StateAmplitude);
-    if (const auto* remote = remote_alias(id)) {
+    std::optional<orbit_alias_table::Record> remote_storage;
+    const std::optional<orbit_alias_table::Record>* remote_ptr = resolved;
+    if (!remote_ptr) {
+      remote_storage = resolve_remote_alias(id);
+      remote_ptr = &remote_storage;
+    }
+    if (remote_ptr->has_value()) {
+      const orbit_alias_table::Record& remote = **remote_ptr;
       const auto& layout = state.layout();
-      const int owner_holder = holder_of(remote->owner);
+      const int owner_holder = holder_of(remote.owner);
       const bool is_owner = owner_holder == state.shard_rank();
       memory::HostLease reservation(
           reservation_key("cache"),
@@ -360,16 +405,16 @@ struct SimulationResult::Impl {
       check_host_budget(options, 0, 0);
       std::vector<StateAmplitude> picked;
       if (is_owner) {
-        const auto owner_amps = decode_block(state.read_held(remote->owner), layout,
+        const auto owner_amps = decode_block(state.read_held(remote.owner), layout,
                                              options, query_context);
         picked.resize(k);
         const float gain = state.reconstruction_gain();
         for (std::size_t t = 0; t < k; ++t) {
           const std::uint64_t j = locals[t];
-          const std::uint64_t i = j ^ remote->local_xor;
+          const std::uint64_t i = j ^ remote.local_xor;
           const auto rotated = orbit_alias_table::rotate_alias_value(
-              owner_amps[i], (remote->owner << layout.block_qubits) | i,
-              remote->parity, remote->phase);
+              owner_amps[i], (remote.owner << layout.block_qubits) | i,
+              remote.parity, remote.phase);
           picked[t] = {rotated.real() * gain, rotated.imag() * gain};
         }
       } else {
@@ -419,34 +464,43 @@ SimulationResult make_simulation_result(CompressedState&& state,
   impl->stats = stats;
   impl->options = options;
   impl->run_id = run_id;
-  if (options.codec != "raw") {
+  if (options.codec != "raw" && impl->state.shard_size() > 1) {
     const auto local = orbit_alias_table::records_of(impl->state);
-    const auto all = impl->state.shard_size() > 1
-        ? gather_orbit_alias_records(local) : local;
-    std::size_t remote_count = 0;
-    for (const auto& alias : all) {
-      if (impl->distribution.holder(alias.alias) != impl->distribution.holder(alias.owner))
-        ++remote_count;
+    std::vector<orbit_alias_table::Record> local_remote;
+    local_remote.reserve(local.size());
+    for (const auto& alias : local) {
+      if (impl->distribution.holder(alias.alias) !=
+          impl->distribution.holder(alias.owner)) {
+        local_remote.push_back(alias);
+      }
+    }
+    const std::uint64_t max_local = communication::allreduce_max_u64(
+        static_cast<std::uint64_t>(local_remote.size()));
+    impl->has_remote_aliases = (max_local > 0);
+    if (impl->has_remote_aliases) {
+      // 只保留 owner 由本 rank 持有的远端记录(norm/z 期望的逐 owner
+      // 副本计数与按 alias 的集体解析共用这一份存储)。
+      impl->remote_aliases = route_orbit_alias_records(
+          local_remote, [&impl](const orbit_alias_table::Record& r) {
+            return std::vector<int>{impl->distribution.holder(r.owner)};
+          });
     }
     // Reserve the construction peak before the long-term structures grow:
-    // the local/all temporaries coexist with the remote vector and the
-    // index maps until this scope exits. Settlement by actual capacity
-    // happens in build_remote_index (same handover point); a budget
-    // failure here throws invalid_argument into simulate()'s existing
+    // the local/local_remote temporaries coexist with the remote vector and
+    // the index map until this scope exits. Settlement by actual capacity
+    // happens in build_remote_index (same handover point); a budget failure here
+    // throws invalid_argument into simulate()'s existing
     // execution-failure Abort boundary -- no new budget negotiation.
     const std::uint64_t reservation =
-        (local.capacity() + all.capacity()) * sizeof(orbit_alias_table::Record) +
-        SimulationResult::Impl::index_host_bytes_upper_bound(remote_count);
+        (local.capacity() + local_remote.capacity() + impl->remote_aliases.capacity()) *
+            sizeof(orbit_alias_table::Record) +
+        SimulationResult::Impl::index_host_bytes_upper_bound(
+            impl->remote_aliases.size());
     if (reservation != 0) {
       memory::MemoryManager::instance().note_external_host_usage(
           impl->reservation_key("index"), reservation);
       impl->index_reservation_active_ = true;
       check_host_budget(options, 0, 0);
-    }
-    impl->remote_aliases.reserve(remote_count);
-    for (const auto& alias : all) {
-      if (impl->distribution.holder(alias.alias) != impl->distribution.holder(alias.owner))
-        impl->remote_aliases.push_back(alias);
     }
   }
   impl->build_remote_index();
@@ -571,22 +625,29 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
       // full for subsequent scalar queries and the cache budget contract.
       const std::uint64_t span = std::uint64_t(hi) - lo + 1;
       const std::size_t count = end - at;
-      if (end < indices.size() && impl_->state.shard_size() > 1 &&
-          impl_->cached_block != block &&
-          (count < span || impl_->remote_alias(block) != nullptr)) {
+      const bool sparse_candidate = end < indices.size() &&
+                                    impl_->state.shard_size() > 1 &&
+                                    impl_->cached_block != block;
+      std::optional<orbit_alias_table::Record> remote;
+      if (sparse_candidate) remote = impl_->resolve_remote_alias(block);
+      if (sparse_candidate && (count < span || remote.has_value())) {
         std::vector<std::uint32_t> locals;
         locals.reserve(count);
         for (std::size_t cur = at; cur < end; ++cur) {
           locals.push_back(local_of(indices[position(cur)], layout));
         }
-        const auto picked = impl_->sparse_block_amplitudes(block, locals, lo, span);
+        const auto picked =
+            impl_->sparse_block_amplitudes(block, locals, lo, span, &remote);
         for (std::size_t t = 0; at < end; ++at, ++t) {
           out[position(at)] = promote(picked[t]) * phase;
         }
       } else {
         const auto* amps = end == indices.size()
-            ? impl_->block_amplitudes(block) + lo
-            : impl_->block_amplitudes(block, lo, span);
+            ? impl_->block_amplitudes(block, 0, 0,
+                                      sparse_candidate ? &remote : nullptr) +
+                  lo
+            : impl_->block_amplitudes(block, lo, span,
+                                      sparse_candidate ? &remote : nullptr);
         for (; at < end; ++at) {
           const auto i = position(at);
           out[i] = promote(amps[local_of(indices[i], layout) - lo]) * phase;

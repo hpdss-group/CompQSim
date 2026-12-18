@@ -159,7 +159,7 @@ StageOwnerPricing price_stage_owners(
 namespace {
 
 // 单 stage 本地准备结果(纯本地计算,无集体):模式、数值界、报价与
-// 别名调度。全局 Alias 收集、本地计价与预订、协调归约、按需取包按
+// 别名调度。分布式 Alias 路由、本地计价与预订、协调归约、按需取包按
 // execute_distributed 的显式阶段序在其后依次发生(见主循环注释);
 // next 分布由驱动在本结果之后按 decision.schedule 构造。
 struct StagePreparation {
@@ -418,8 +418,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // the same sequence, including ranks with no alias records):
     //   1 local preparation (prepare_stage, pure local; stage_start set
     //     at its end, so later phases count into the stage wall time)
-    //   2 global alias gather (build_alias_table; collective even when
-    //     this rank's table is empty, Native multi-rank stages only)
+    //   2 distributed per-peer alias routing (build_alias_table;
+    //     collective even when this rank's table is empty, Native
+    //     multi-rank stages only)
     //   3 local pricing + reservation (price_stage_owners, then the
     //     candidate/begin-stage checks inside the reservation try below)
     //   4 coordination reduction (the reservation allreduce_and, as before)
@@ -440,7 +441,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const auto& stage_numeric_bound = prepared.stage_numeric_bound;
     const StageMode mode = prepared.mode;
     const auto& decision = prepared.decision;
-    // Phase 2+3 (alias gather/pricing): the executor of an alias block's
+    // Phase 2+3 (alias routing/pricing): the executor of an alias block's
     // group this stage reloads it, so each remote owner is fetched only to
     // that rank. The fetch itself happens in phase 5 after the reservation
     // reduction succeeds; the owner host increment (new receive
@@ -454,7 +455,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     std::string stage_owner_error;
     std::uint64_t stage_owner_increment = 0;
     if (mode != StageMode::kRaw && R > 1) {
-      const auto alias_table = build_alias_table(state);
+      const auto alias_table = build_alias_table(state, current, next_distribution);
       StageOwnerPricing pricing = price_stage_owners(
           alias_table, current, next_distribution, state, options, plan.layout, me);
       alias_table_refs = std::move(pricing.local_refs);

@@ -499,6 +499,8 @@ if(COMPQSIM_WITH_TESTS)
         tests/mpi/main.cpp tests/mpi/device_binding_contract_tests.cpp)
       target_link_libraries(compqsim_device_binding_contract_tests
         PRIVATE compqsim_dist Catch2::Catch2 compqsim_build_config)
+      target_include_directories(compqsim_device_binding_contract_tests
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
       add_test(NAME mpi_device_binding_contract_np3
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/run_mpi.sh 3
                 $<TARGET_FILE:compqsim_device_binding_contract_tests>)

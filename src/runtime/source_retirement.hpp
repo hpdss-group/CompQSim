@@ -38,14 +38,18 @@ class SourceRetirement {
     bool consumed = false;
     std::uint32_t alias_reads = 0;
   };
-  void retire_if_done(BlockId id);
+  struct AliasRead {
+    BlockId owner = 0;
+    bool served = false;
+  };
+  void retire_if_done(BlockId id, const BlockLifetime& life);
 
   CompressedState& state_;
   const StageDistribution& source_;
   int me_;
-  std::vector<BlockLifetime> lifetimes_;
-  std::vector<char> held_;
-  std::unordered_map<BlockId, BlockId> alias_owner_;
+  std::uint64_t total_blocks_ = 0;
+  std::unordered_map<BlockId, BlockLifetime> lifetimes_;
+  std::unordered_map<BlockId, AliasRead> alias_reads_;
 };
 
 }  // namespace compqsim

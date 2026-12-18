@@ -1,6 +1,7 @@
 // HipExecutionContext 分节片段:同步、门组审计能量与统计访问。
 // 由 execution_context.hip 在类体内按序包含,不可独立包含。
   void synchronize() override {
+    flush_packet_copies();
     {
       auto& gh = stats_.gate_plan_hits;
       gh.phase += gate_plan_hits_[backend::hip::kHitPhase].exchange(0, std::memory_order_relaxed);

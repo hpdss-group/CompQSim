@@ -205,3 +205,27 @@ TEST_CASE("source retirement rejects duplicate and missing consumption independe
     CHECK_THROWS_AS(retirement.finish_stage(), std::logic_error);
   }
 }
+
+TEST_CASE("source retirement memory scales with locally held blocks, not global num_blocks",
+          "[runtime][retirement]") {
+  // 48 qubits with b=16 has 2^32 global blocks; a global vector would need 32 GiB.
+  const StateLayout layout(48, 16);
+  const StageDistribution distribution = StageDistribution::initial(layout, 4);
+  CompressedState state(layout, 0, 4);
+  cf::BlockMeta zero_meta;
+  zero_meta.representation = cf::Representation::kZero;
+  zero_meta.amplitude_count = 65536;
+  zero_meta.payload_len = 0;
+  for (BlockId id : {BlockId{0}, BlockId{4}}) {
+    cf::CompressedBlock blk;
+    blk.id = id;
+    blk.meta = zero_meta;
+    state.publish(std::move(blk));
+  }
+  SourceRetirement retirement(state, distribution, 0);
+  retirement.consume(0);
+  retirement.consume(1);  // non-local: ignored
+  retirement.consume(4);
+  CHECK_NOTHROW(retirement.finish_stage());
+  CHECK(state.held_count() == 0);
+}

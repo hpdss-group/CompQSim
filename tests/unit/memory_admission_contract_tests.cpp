@@ -27,6 +27,15 @@
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 
+TEST_CASE("Pending payload and block records cannot wrap host usage", "[memory][contract]") {
+  compqsim::memory::HostUsage usage;
+  usage.reserved_in_use = 1;
+  constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+  CHECK(usage.occupied_bytes(10, 20) == 31);
+  CHECK(usage.occupied_bytes(max, 0) == max);
+  CHECK(usage.occupied_bytes(10, max - 10) == max);
+}
+
 namespace mem = compqsim::memory;
 using compqsim::BufferHandle;
 using compqsim::MemoryTier;
@@ -229,6 +238,57 @@ TEST_CASE("R1c slot selection is device-isolated", "[memory][contract]") {
   // 清理设备 1 的空闲(reclaim_idle 覆盖全部设备)。
   mgr.reclaim_idle(true);
   CHECK(fake1->live_bytes() == 0);
+}
+
+TEST_CASE("workspace reclamation preserves live, reusable and peer-device slots",
+          "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  auto other = std::make_unique<FakeAllocator>();
+  other->total_b = other->free_b = 8 * MIB;
+  fx.mgr.attach_device_allocator(1, std::move(other));
+  HandleGuard live(fx.mgr,fx.mgr.allocate_payload(MIB,MemoryTier::kDevice,kDev));
+  const auto* ptr = fx.mgr.device_read(live.handle);
+  {
+    HandleGuard peer(fx.mgr,fx.mgr.allocate_payload(4*MIB,MemoryTier::kDevice,1));
+    HandleGuard large(fx.mgr,fx.mgr.allocate_payload(2*MIB,MemoryTier::kDevice,kDev));
+    HandleGuard small(fx.mgr,fx.mgr.allocate_payload(MIB,MemoryTier::kDevice,kDev));
+  }
+  (void)fx.mgr.device_budget_bytes(kDev,0);
+  const auto samples = fx.fake->free_samples;
+  CHECK(fx.mgr.reclaim_device_idle(kDev,0) == 0);
+  CHECK(fx.mgr.reclaim_device_idle(kDev,MIB+1) == 2*MIB);
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 2*MIB);
+  CHECK(fx.mgr.device_occupied_bytes(1) == 4*MIB);
+  CHECK(fx.mgr.device_read(live.handle) == ptr);
+  (void)fx.mgr.device_budget_bytes(kDev,0);
+  CHECK(fx.fake->free_samples == samples);
+  CHECK(fx.mgr.reclaim_device_idle(kDev,3*MIB) == MIB);
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == MIB);
+  fx.check_identity();
+}
+
+TEST_CASE("Packet admission releases just the missing capacity", "[memory][contract]") {
+  // Both budgets leave 4 MiB usable, including two cached 1 MiB slots.
+  for (unsigned budget : {0u, 4u}) {
+    Fixture fx(68 * MIB);
+    {
+      HandleGuard first(fx.mgr, fx.mgr.allocate_payload(MIB, MemoryTier::kDevice, kDev));
+      HandleGuard second(fx.mgr, fx.mgr.allocate_payload(MIB, MemoryTier::kDevice, kDev));
+    }
+    REQUIRE(device_idle_now() == 2 * MIB);
+    HandleGuard large(fx.mgr, fx.mgr.try_allocate_device(3 * MIB, kDev, budget));
+    REQUIRE_FALSE(large.handle.null());
+    CHECK(fx.fake->dealloc_calls == 1);
+    CHECK(device_idle_now() == MIB);
+    if (budget) {
+      CHECK(fx.mgr.try_allocate_device(2 * MIB, kDev, budget).null());
+      CHECK(device_idle_now() == MIB);
+    }
+    HandleGuard reuse(fx.mgr, fx.mgr.try_allocate_device(MIB, kDev, budget));
+    REQUIRE_FALSE(reuse.handle.null());
+    CHECK(fx.fake->alloc_calls == 3);
+    fx.check_identity();
+  }
 }
 
 TEST_CASE("R1d external registration counts toward quota", "[memory][contract]") {
@@ -596,7 +656,14 @@ TEST_CASE("B5 admission agrees with borrow: satisfied idle needs no new physical
   payload.reset(BufferHandle{});
   const BufferHandle over = fx.mgr.try_allocate_device(5 * MIB, kDev, 2);
   REQUIRE(over.null());
-  CHECK(fx.mgr.device_occupied_bytes(kDev) == 0);  // 回收后仍 5M > 2M 预算
+  // The 5 MiB packet can never fit a 2 MiB limit. Preserve the cached
+  // slot and prove that the next packet reuses it without any allocation.
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 2 * MIB);
+  CHECK(device_idle_now() == 2 * MIB);
+  payload.reset(fx.mgr.try_allocate_device(MIB, kDev, 2));
+  REQUIRE_FALSE(payload.handle.null());
+  CHECK(fx.fake->alloc_calls == allocs);
+  CHECK(fx.fake->dealloc_calls == 0);
 }
 
 TEST_CASE("B6 continuous mixed-size lifecycle: quota invariant and identity never drift",
@@ -678,4 +745,164 @@ TEST_CASE("demote releases the host lease when the device copy fails",
   CHECK(installed->payload.tier == MemoryTier::kDevice);
   CHECK(fx.mgr.global_accounting(MemoryTier::kHost).reserved_in_use == 0);
   fx.mgr.destroy_set(set);
+}
+
+TEST_CASE("Reclaiming one idle page preserves interleaved slots from a live page",
+          "[memory][contract]") {
+  Fixture f(512 * MIB);
+  auto& m = f.mgr;
+  constexpr auto bytes = 64 * KIB;
+  HandleGuard a(m, m.try_allocate_device(bytes, kDev, 512, 2));
+  HandleGuard b(m, m.try_allocate_device(bytes, kDev, 512, 2));
+  HandleGuard c(m, m.try_allocate_device(bytes, kDev, 512, 2));
+  HandleGuard d(m, m.try_allocate_device(bytes, kDev, 512, 2));
+  REQUIRE(f.fake->alloc_calls == 2);
+  const auto keep = m.device_read(d.handle);
+  const auto stale = c.handle;
+  a.reset({});
+  c.reset({});
+  b.reset({});
+  REQUIRE(m.reclaim_device_idle(kDev, 1) == 2 * bytes);
+  CHECK(m.reusable_payload_slots(MemoryTier::kDevice, bytes, kDev) == 1);
+  CHECK(m.device_read(d.handle) == keep);
+  HandleGuard next(m, m.try_allocate_device(bytes, kDev, 512));
+  CHECK(next.handle.slot == stale.slot);
+  CHECK_THROWS(m.device_read(stale));
+  CHECK(f.fake->alloc_calls == 2);
+  d.reset({});
+  next.reset({});
+  CHECK(m.reclaim_idle(true) == 2 * bytes);
+  f.check_identity();
+}
+
+TEST_CASE("Packet slots share physical pages but release and recycle independently",
+          "[memory][contract]") {
+  Fixture f(512 * MIB);
+  auto& m = f.mgr;
+  constexpr auto bytes = 64 * 1024;
+  HandleGuard a(m, m.try_allocate_device(bytes, kDev, 512, 8));
+  HandleGuard b(m, m.try_allocate_device(bytes, kDev, 512, 8));
+  REQUIRE_FALSE(a.handle.null());
+  REQUIRE_FALSE(b.handle.null());
+  CHECK(m.device_read(a.handle) != m.device_read(b.handle));
+  CHECK(f.fake->alloc_calls == 1);
+  CHECK(f.fake->live_bytes() == 8 * bytes);
+  f.check_identity();
+  auto consumed = a.handle;
+  a.reset({});
+  CHECK_THROWS(m.device_read(consumed));
+  CHECK(device_idle_now() == 7 * bytes);
+  CHECK(m.reclaimable_bytes(kDev) == 0);
+  CHECK(m.reclaim_device_idle(kDev) == 0);
+  CHECK(m.reclaim_idle(true) == 0);
+  f.check_identity();
+  HandleGuard c(m, m.try_allocate_device(bytes, kDev, 512));
+  CHECK(f.fake->alloc_calls == 1);
+  b.reset({});
+  CHECK(m.reclaim_device_idle(kDev, 1) == 0);
+  c.reset({});
+  CHECK(m.reclaimable_bytes(kDev) == 8 * bytes);
+  CHECK(m.reclaim_device_idle(kDev, 1) == 8 * bytes);
+  CHECK(f.fake->dealloc_calls == 1);
+  f.check_identity();
+}
+TEST_CASE("Batched packet pages respect size classes, page limits and headroom",
+          "[memory][contract]") {
+  Fixture f(512 * MIB);
+  auto& m = f.mgr;
+  for (const auto bytes : {64u, 65536u, 131072u}) {
+    HandleGuard first(m, m.try_allocate_device(bytes - 1, kDev, 512, 64));
+    HandleGuard second(m, m.try_allocate_device(bytes, kDev, 512, 63));
+    REQUIRE_FALSE(first.handle.null());
+    REQUIRE_FALSE(second.handle.null());
+    const auto expected = bytes <= 65536 ? 32 * bytes : 2 * MIB;
+    CHECK(f.fake->live_bytes() == expected);
+    CHECK(m.device_read(first.handle) != m.device_read(second.handle));
+    first.reset({});
+    CHECK(m.reclaim_device_idle(kDev) == 0);
+    second.reset({});
+    CHECK(m.reclaim_device_idle(kDev) == expected);
+  }
+  HandleGuard small(m, m.try_allocate_device(17, kDev, 1, 32));
+  CHECK(f.fake->live_bytes() == 64);
+  f.check_identity();
+}
+
+TEST_CASE("Packet page misses retry one slot and respect pressure", "[memory][contract]") {
+  Fixture f(512 * MIB);
+  auto& m = f.mgr;
+  constexpr auto bytes = 64 * 1024;
+  f.fake->oom_at = 1;
+  HandleGuard a(m, m.try_allocate_device(bytes, kDev, 512, 8));
+  REQUIRE_FALSE(a.handle.null());
+  CHECK(f.fake->alloc_calls == 2);
+  CHECK(f.fake->live_bytes() == bytes);
+  HandleGuard b(m, m.try_allocate_device(bytes, kDev, 1, 8));
+  CHECK(f.fake->live_bytes() == 2 * bytes);
+  f.check_identity();
+}
+
+TEST_CASE("Reclaimed physical slots cannot revive old device handles", "[memory][contract]") {
+  Fixture f(512 * MIB);
+  auto& m = f.mgr;
+  constexpr auto bytes = 64 * 1024;
+  for (const auto width : {1u, 8u}) {
+    HandleGuard a(m, m.try_allocate_device(bytes, kDev, 512, width));
+    const auto stale = a.handle;
+    a.reset({});
+    REQUIRE(m.reclaim_device_idle(kDev) == width * bytes);
+    std::vector<BufferHandle> active;
+    for (unsigned j = 0; j < width; ++j)
+      active.push_back(m.try_allocate_device(bytes, kDev, 512, width - j));
+    CHECK_THROWS(m.device_read(stale));
+    for (const auto& h : active)
+      m.release_payload(h);
+    REQUIRE(m.reclaim_device_idle(kDev) == width * bytes);
+  }
+  f.check_identity();
+}
+
+TEST_CASE("A retired segment never releases a live sibling or revives after eviction",
+          "[memory][contract]") {
+  Fixture f(512 * MIB);
+  auto& m = f.mgr;
+  constexpr auto bytes = 64 * KIB;
+  for (auto generation : {UINT64_MAX, UINT64_MAX - 1}) {
+    auto retired = m.try_allocate_device(bytes, kDev, 512, 4);
+    HandleGuard sibling(m, m.try_allocate_device(bytes, kDev, 512));
+    m.debug_force_generation(retired, generation);
+    retired.generation = generation;
+    m.release_payload(retired);
+    CHECK(m.reclaim_idle(true) == 0);
+    CHECK_THROWS(m.device_read(retired));
+    sibling.reset({});
+    CHECK(m.reclaim_device_idle(kDev, 1) == 4 * bytes);
+    HandleGuard renewed(m, m.try_allocate_device(bytes, kDev, 512, 4));
+    CHECK(renewed.handle.slot != retired.slot);
+    CHECK_THROWS(m.device_read(retired));
+    renewed.reset({});
+    CHECK(m.reclaim_idle(true) == 4 * bytes);
+    f.check_identity();
+  }
+}
+
+TEST_CASE("Admission counts pinned and never-used segments without double credit",
+          "[memory][contract]") {
+  Fixture f(512 * MIB);
+  auto& m = f.mgr;
+  constexpr auto size = 128 * KIB;
+  HandleGuard first(m, m.try_allocate_device(size, kDev, 512, 8));
+  REQUIRE_FALSE(first.handle.null());
+  REQUIRE(f.fake->live_bytes() == MIB);
+  CHECK(m.device_admissible_blocks(kDev, 1, size, 16) == 7);
+  CHECK(m.reusable_payload_slots(MemoryTier::kDevice, size / 2, kDev) == 0);
+  CHECK(m.device_admissible_blocks(kDev, 1, size / 2, 16) == 0);
+  first.reset({});
+  CHECK(m.device_admissible_blocks(kDev, 1, size, 16) == 8);
+  CHECK(m.device_admissible_blocks(kDev, 1, size / 2, 16) == 1);
+  CHECK(m.device_admissible_blocks(kDev, 1, size / 4, 64) == 32);
+  HandleGuard small(m, m.try_allocate_device(size / 2, kDev, 1));
+  REQUIRE_FALSE(small.handle.null());
+  CHECK(m.try_allocate_device(size / 2, kDev, 1).null());
+  f.check_identity();
 }

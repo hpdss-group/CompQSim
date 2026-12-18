@@ -94,8 +94,8 @@ inline bool transport(Mask& mask, const GateOp& gate) {
 }
 
 inline std::vector<Mask> stage_masks(const Circuit& circuit, const ExecutionPlan& plan) {
-  if (!circuit.num_qubits || circuit.num_qubits > 32 || circuit.num_qubits != plan.layout.num_qubits)
-    throw std::invalid_argument("Pauli orbit probe requires 1–32 qubits and matching plan geometry");
+  if (!circuit.num_qubits || circuit.num_qubits > kMaxQubits || circuit.num_qubits != plan.layout.num_qubits)
+    throw std::invalid_argument("Pauli orbit probe requires valid qubits and matching plan geometry");
   Mask mask{0, (std::uint64_t{1} << circuit.num_qubits) - 1, 0, true};
   std::vector<Mask> result;
   result.reserve(plan.stages.size());
@@ -169,6 +169,7 @@ inline StageScheduleDecision decide_stage_schedule(
   result.schedule.ranks = rank_count;
   result.schedule.shift = policy == ExecutorPolicy::kRoundRobinShifted ? 1 : 0;
   if (!mask.known || !mask.flip) return result;
+  if (inner.size() >= std::numeric_limits<unsigned>::digits) return result;
   const auto location = locate_orbit_xor(groups, mask.flip);
   result.slot_xor = location.slot_xor;
   result.local_xor = location.local_xor;
@@ -189,6 +190,53 @@ inline StageScheduleDecision decide_stage_schedule(
   result.trial_active =
       pair_allowed && (pair || (location.group_xor == 0 && location.slot_xor != 0));
   return result;
+}
+
+// HIP-free alias workspace requirement shared by schedule_cost and context_planning.
+struct AliasWorkspaceRequirement {
+  std::size_t slots = 0;           // max trial group slots (metadata/reduction)
+  std::size_t storage_blocks = 0;  // owner decode/snapshot buffer blocks
+  bool owner_snapshot = false;
+  std::size_t reload_blocks = 0;
+};
+
+inline AliasWorkspaceRequirement alias_workspace_requirement(
+    const ExecutionPlan& plan, const WorkspaceShape& workspace, std::size_t rank_count,
+    const std::vector<Mask>* orbit_masks, std::size_t scratch_blocks = 1) {
+  AliasWorkspaceRequirement requirement;
+  const auto b = plan.layout.block_qubits;
+  const std::size_t max_slots = std::size_t{1} << (workspace.qubits - b);
+  if (orbit_masks == nullptr) {
+    requirement.slots = max_slots;
+    requirement.owner_snapshot = rank_count == 1 && workspace.max_groups > 1;
+    requirement.storage_blocks = requirement.owner_snapshot ? max_slots : 0;
+    requirement.reload_blocks = max_slots;
+    return requirement;
+  }
+  std::size_t first_alias_stage = plan.stages.size();
+  for (std::size_t si = 0; si < plan.stages.size(); ++si) {
+    const Mask mask = si < orbit_masks->size() ? (*orbit_masks)[si] : Mask{};
+    const auto decision = decide_stage_schedule(
+        plan.layout, plan.stages[si].inner, mask, static_cast<int>(rank_count),
+        ExecutorPolicy::kRoundRobin, true);
+    const std::size_t blocks_per_group = std::size_t{1} << plan.stages[si].inner.size();
+    if (decision.trial_active) {
+      requirement.slots = std::max(requirement.slots, blocks_per_group);
+      const bool full = decision.schedule.pair;
+      requirement.storage_blocks = std::max(
+          requirement.storage_blocks,
+          full ? blocks_per_group : std::min(blocks_per_group, scratch_blocks));
+      requirement.owner_snapshot = requirement.owner_snapshot || full;
+      first_alias_stage = std::min(first_alias_stage, si);
+    }
+  }
+  if (first_alias_stage < plan.stages.size()) {
+    for (std::size_t si = first_alias_stage + 1; si < plan.stages.size(); ++si) {
+      requirement.reload_blocks = std::max(
+          requirement.reload_blocks, std::size_t{1} << plan.stages[si].inner.size());
+    }
+  }
+  return requirement;
 }
 
 }  // namespace compqsim::pauli_orbit

@@ -96,6 +96,8 @@ struct RunStats {
   // All four profiles and internal exact fixtures, in stage order.
   // Independent of profiling; empty when the plan contains no stages.
   std::vector<StageStorageStats> stage_storage;
+  // Resolved upper limit after rank and device admission. Stages may use fewer qubits.
+  std::uint32_t group_qubit_limit = 0;
   std::uint64_t native_compress_calls = 0;
   std::uint64_t native_planes = 0;  // Includes all attempts; selected counts are in trials.
   std::uint64_t native_batched_encode_streams = 0;  // Physical scalar packets submitted.

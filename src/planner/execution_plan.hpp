@@ -9,6 +9,7 @@
 // 步骤产生融合操作,不修改公开 Circuit)。
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <complex>
@@ -19,12 +20,19 @@
 
 namespace compqsim {
 
+inline constexpr unsigned kDefaultGroupQubits = 22;
+
+// Automatic is for unpriced plans. The native planner resolves this once
+// against the common capacity, before ranks create their private contexts.
+enum class WorkspaceMode : std::uint8_t { kAuto, kSingle, kPipeline };
+
 // Resolved planning configuration (Options zero values landed here). Stored on
 // the plan so execution validation, digest, memory estimates and logging all use
 // the same resolved width instead of re-deriving it.
 struct PlanConfig {
   std::uint32_t block_qubits = 0;  // persistent block width b
   std::uint32_t group_qubits = 0;  // working-set width cap b+|inner|
+  WorkspaceMode workspace = WorkspaceMode::kAuto;
 };
 
 // select_bits 哨兵:该槽不引用任何 Outer 位。
@@ -68,5 +76,28 @@ struct ExecutionPlan {
   StateLayout layout;
   std::vector<Stage> stages;
 };
+
+// Shared by the first-run cost model and the context allocator. The first
+// narrower stage is safe for folding only after the last peak, not the first.
+struct WorkspaceShape {
+  std::uint32_t qubits;
+  std::size_t narrow_begin = 0;
+  std::uint64_t max_groups = 0;
+};
+
+inline WorkspaceShape workspace_shape(const ExecutionPlan& plan) {
+  WorkspaceShape shape{plan.layout.block_qubits};
+  const auto blocks = plan.layout.num_blocks();
+  for (std::size_t i = 0; i < plan.stages.size(); ++i) {
+    const auto inner = plan.stages[i].inner.size();
+    const auto width = plan.layout.block_qubits + inner;
+    if (width >= shape.qubits) {
+      shape.qubits = static_cast<std::uint32_t>(width);
+      shape.narrow_begin = i + 1;
+    }
+    if (inner < 64) shape.max_groups = std::max(shape.max_groups, blocks >> inner);
+  }
+  return shape;
+}
 
 }  // namespace compqsim

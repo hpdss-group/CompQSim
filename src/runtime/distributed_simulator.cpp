@@ -47,6 +47,9 @@
 #include "memory/memory_manager.hpp"
 #include "runtime/window_admission.hpp"
 #include "runtime/window_driver.hpp"
+#if COMPQSIM_HAS_HIP
+#include "runtime/schedule_cost.hpp"
+#endif
 
 namespace compqsim {
 namespace {
@@ -167,40 +170,26 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   // 任何可能因 rank 不同而失败的本地检查(配置/env/hints/计划/支持矩阵)
   // 都在这里转成结果,不提前抛出;随后用一次 AND 与一次摘要 MIN/MAX 汇总,
   // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
+  compression::CompressionEnvironmentDescription env;
   compression::RuntimeSwitches runtime_switches;
   ExecutionPlan execution_plan;
   std::vector<pauli_orbit::Mask> orbit_masks;
+  std::optional<Circuit> simplified_circuit;
+  const Circuit* effective_circuit = &circuit;
+  int selected_device = -1;
+#if COMPQSIM_HAS_HIP
+  std::optional<NativePlanLimits> limits;
+#endif
   compression::TemplateHintsParse parsed_hints;
   std::string startup_error;
   std::uint64_t startup_digest = 0;
-  try {
-    validate_circuit(circuit);
-    const compression::CompressionEnvironmentDescription env =
-        compression::describe_compression_environment();
-    if (!env.ok) throw UniformConfigError(env.error);
-    runtime_switches = compression::runtime_switches(env);
-    // 复用 Planner 的位宽/配置检查(与原规划入口同一配置错误):公共校验
-    // 允许声明远超 63 位的电路,而化简器按位宽分配 O(n) 状态,必须先以
-    // 该检查拒绝超宽电路,避免在规划拒绝之前先做大分配。plan() 随后
-    // 仍会复检(并解析跨 rank 的默认组宽),此处仅提前同一检查。
-    static_cast<void>(resolve_plan_config(options, circuit.num_qubits));
-    // 电路语义化简(纯 CPU 确定性预处理,各 rank 同输入必然同输出):
-    // 化简保持 ops 长度/位置,执行计划、Alias 与验证统一消费化简电路;
-    // 启动摘要仍哈希原始电路 + 由化简电路生成的计划,rank 间原始输入差异
-    // 不被化简掩盖。用户显式提供 template hints 时跳过化简:提示文件的
-    // stage_cuts 与实际执行计划严格绑定,化简改变的阶段边界不在首版重绑。
-    const std::optional<Circuit> simplified_circuit =
-        options.template_hints_path.empty() ? simplify_circuit(circuit) : std::nullopt;
-    const Circuit& effective_circuit =
-        simplified_circuit ? *simplified_circuit : circuit;
-    execution_plan = plan(effective_circuit, options, R);
+  const auto check_plan = [&] {
     const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
-        options, effective_circuit.num_qubits, execution_plan.config.block_qubits,
+        options, effective_circuit->num_qubits, execution_plan.config.block_qubits,
         execution_plan.layout.num_blocks());
     if (!matrix.ok) throw UniformConfigError(matrix.error);
-    if (options.codec != "raw" &&
-        execution_plan.layout.num_qubits <= 32)
-      orbit_masks = pauli_orbit::stage_masks(effective_circuit, execution_plan);
+    if (options.codec != "raw")
+      orbit_masks = pauli_orbit::stage_masks(*effective_circuit, execution_plan);
     std::vector<std::size_t> stage_cuts;
     stage_cuts.reserve(execution_plan.stages.size());
     for (const auto& stage : execution_plan.stages)
@@ -212,8 +201,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 #if COMPQSIM_HAS_HIP
     // Explicit memory budgets are validated from the same context estimate the
     // allocator uses, so a budget rejection is a clean collective config error.
-    // 快照在启动点采集:设备已显式指定时按该设备当前占用算房间;自动设备
-    // 未绑定,房间取已配置总预算(合法性上界,占用未知不以设备 0 冒充)。
+    // The adaptive probe also resolves an automatic device. Only a still
+    // unbound device uses the configured quota as its admission upper bound.
     if (options.device_memory_budget_mb != 0 || options.host_memory_budget_mb != 0) {
       auto& manager = memory::MemoryManager::instance();
       ContextMemorySnapshot snapshot;
@@ -221,8 +210,9 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       const std::uint64_t device_budget = options.device_memory_budget_mb
           ? (std::uint64_t(options.device_memory_budget_mb) << 20)
           : std::numeric_limits<std::uint64_t>::max();
-      if (options.device_id >= 0) {
-        const std::uint64_t occupied = manager.device_occupied_bytes(options.device_id);
+      const int device = selected_device >= 0 ? selected_device : options.device_id;
+      if (device >= 0) {
+        const auto occupied = manager.device_occupied_bytes(device) - manager.reclaimable_bytes(device);
         snapshot.device_room_bytes =
             device_budget > occupied ? device_budget - occupied : 0;
       } else {
@@ -253,15 +243,78 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
                                options.host_memory_budget_mb, kContractChecks)
             ? 1
             : 0);
+  };
+  try {
+    validate_circuit(circuit);
+    env = compression::describe_compression_environment();
+    if (!env.ok) throw UniformConfigError(env.error);
+    runtime_switches = compression::runtime_switches(env);
+    // 复用 Planner 的位宽/配置检查(与原规划入口同一配置错误):公共校验
+    // 允许声明远超 63 位的电路,而化简器按位宽分配 O(n) 状态,必须先以
+    // 该检查拒绝超宽电路,避免在规划拒绝之前先做大分配。plan() 随后
+    // 仍会复检(并解析跨 rank 的默认组宽),此处仅提前同一检查。
+    static_cast<void>(resolve_plan_config(options, circuit.num_qubits));
+    // 电路语义化简(纯 CPU 确定性预处理,各 rank 同输入必然同输出):
+    // 化简保持 ops 长度/位置,执行计划、Alias 与验证统一消费化简电路;
+    // 启动摘要仍哈希原始电路 + 由化简电路生成的计划,rank 间原始输入差异
+    // 不被化简掩盖。用户显式提供 template hints 时跳过化简:提示文件的
+    // stage_cuts 与实际执行计划严格绑定,化简改变的阶段边界不在首版重绑。
+    if (options.template_hints_path.empty()) {
+      simplified_circuit = simplify_circuit(circuit);
+      if (simplified_circuit) effective_circuit = &*simplified_circuit;
+    }
+#if COMPQSIM_HAS_HIP
+    // Explicit hints bind to fixed cuts. Bounded host windows use separate admission.
+    if (effective_circuit->num_qubits > kDefaultGroupQubits &&
+        (options.block_qubits == 0 || options.block_qubits == 16) &&
+        options.codec == "native" &&
+        options.fidelity_layout == FidelityLayout::kInterleaved &&
+        options.template_hints_path.empty() && !options.window_host_budget_mb &&
+        !options.host_memory_budget_mb) {
+      options.validate();
+      Options local = options;
+      local.device_id = resolve_device_id(options.device_id, available_device_count(),
+                                          info.local_rank);
+      limits = native_plan_limits(local, runtime_switches.norm_audit);
+      if (info.node_count > 1) limits->exchange_multiplier = 4.;
+      selected_device = local.device_id;
+    } else
+#endif
+    {
+      execution_plan = plan(*effective_circuit, options, R);
+      check_plan();
+    }
   } catch (const std::exception& e) {
     startup_error = e.what();
   }
   {
+    // Reuse the startup MIN: errors sort first by rank, then adaptive
+    // capacities by bytes. Standard plans contribute the neutral element.
+    // Even mismatched options reach the same collective before digest checks.
+    constexpr auto none = std::numeric_limits<std::uint64_t>::max();
+    const auto rank = static_cast<std::uint64_t>(info.rank);
+    auto vote = startup_error.empty() ? none : rank;
+#if COMPQSIM_HAS_HIP
+    const auto ranks = static_cast<std::uint64_t>(R);
+    if (limits && startup_error.empty()) vote = ranks + std::min(limits->usable, none - ranks - 1);
+#endif
+    auto first_bad = communication::allreduce_min_u64(vote);
+#if COMPQSIM_HAS_HIP
+    if (limits && first_bad >= ranks) {
+      try {
+        limits->usable = first_bad - ranks;
+        execution_plan = schedule_cost::select(*effective_circuit, options, R, *limits);
+        check_plan();
+      } catch (const std::exception& e) {
+        startup_error = e.what();
+      }
+    }
+#endif
     const bool valid = startup_error.empty();
-    const std::uint64_t invalid_code =
-        valid ? ~std::uint64_t{0} : static_cast<std::uint64_t>(info.rank);
-    const std::uint64_t first_bad = communication::allreduce_min_u64(invalid_code);
     if (!communication::allreduce_and(valid)) {
+      // Only an error after negotiating capacity needs a new reporting rank.
+      if (first_bad >= static_cast<std::uint64_t>(R))
+        first_bad = communication::allreduce_min_u64(valid ? none : rank);
       std::vector<std::byte> message;
       if (!valid)
         message.assign(reinterpret_cast<const std::byte*>(startup_error.data()),
@@ -284,10 +337,14 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     // 设备绑定:一次性解析(-1=auto);纯参数守卫失败 → UniformConfigError,
     // 依赖本地设备状态的失败(可能单 rank)→ std::runtime_error,落入下方
     // 执行失败 Abort(不新增归约)。
-    const int device_count = available_device_count();
     Options effective = options;
-    effective.device_id =
-        resolve_device_id(options.device_id, device_count, info.local_rank);
+    if (selected_device >= 0) {
+      effective.device_id = selected_device;
+      effective.group_qubits = execution_plan.config.group_qubits;
+    } else {
+      effective.device_id = resolve_device_id(options.device_id, available_device_count(),
+                                              info.local_rank);
+    }
 
     if constexpr (kContractChecks) {
       // 节点内物理唯一性(契约构建):交换所选设备稳定标识,重复 = AND
@@ -395,6 +452,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     // 保持未采集标记(不以全零冒充、不退化为本 rank 值)。误差轮次由驱动
     // 按全体一致值逐 Stage 记录,与此开关无关。stats() 事后纯本地读取。
     RunStats merged = context->stats();
+    merged.group_qubit_limit = execution_plan.config.group_qubits;
     merged.performance_collected = kProfiling;
     if (compression::is_lossy_representation(
             compression::representation_for_options_codec(effective.codec))) {

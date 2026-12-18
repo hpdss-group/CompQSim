@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -373,10 +374,15 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   std::vector<int> send_counts(static_cast<std::size_t>(R), 0);
   std::vector<std::int64_t> send_lengths;
   if (!pack_error) {
+    constexpr std::size_t kMaxInt =
+        static_cast<std::size_t>(std::numeric_limits<int>::max());
     for (int dst = 0; dst < R; ++dst) {
-      send_counts[static_cast<std::size_t>(dst)] =
-          static_cast<int>(per_dst[static_cast<std::size_t>(dst)].size());
-      for (const auto& packet : per_dst[static_cast<std::size_t>(dst)]) {
+      const auto& packets = per_dst[static_cast<std::size_t>(dst)];
+      if (packets.size() > kMaxInt) {
+        op->fail_job("outbound packet count exceeds MPI int limit");
+      }
+      send_counts[static_cast<std::size_t>(dst)] = static_cast<int>(packets.size());
+      for (const auto& packet : packets) {
         send_lengths.push_back(static_cast<std::int64_t>(packet.size()));
       }
     }
@@ -391,15 +397,23 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
   std::vector<int> recv_displacements(static_cast<std::size_t>(R), 0);
   int total_in = 0;
   for (int r = 0; r < R; ++r) {
+    const int count = recv_counts[static_cast<std::size_t>(r)];
+    if (count < 0 || total_in > std::numeric_limits<int>::max() - count) {
+      op->fail_job("total incoming packet count exceeds MPI int limit");
+    }
     recv_displacements[static_cast<std::size_t>(r)] = total_in;
-    total_in += recv_counts[static_cast<std::size_t>(r)];
+    total_in += count;
   }
-  std::vector<std::int64_t> recv_lengths(static_cast<std::size_t>(std::max(total_in, 0)), 0);
+  std::vector<std::int64_t> recv_lengths(static_cast<std::size_t>(total_in), 0);
   std::vector<int> send_displacements(static_cast<std::size_t>(R), 0);
   int total_out = 0;
   for (int r = 0; r < R; ++r) {
+    const int count = send_counts[static_cast<std::size_t>(r)];
+    if (count < 0 || total_out > std::numeric_limits<int>::max() - count) {
+      op->fail_job("total outbound packet count exceeds MPI int limit");
+    }
     send_displacements[static_cast<std::size_t>(r)] = total_out;
-    total_out += send_counts[static_cast<std::size_t>(r)];
+    total_out += count;
   }
   if (MPI_Alltoallv(send_lengths.data(), send_counts.data(), send_displacements.data(),
                     MPI_INT64_T, recv_lengths.data(), recv_counts.data(),
@@ -472,6 +486,10 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
         for (std::size_t off = 0; off < length; off += kSegmentBytes)
           op->segments_.push_back(
               {false, i, off, static_cast<int>(std::min<std::size_t>(kSegmentBytes, length - off))});
+      }
+      if (op->segments_.size() >
+          static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw_exchange("total MPI request count exceeds int limit");
       }
       op->requests.assign(op->segments_.size(), MPI_REQUEST_NULL);
       if constexpr (kContractChecks) {

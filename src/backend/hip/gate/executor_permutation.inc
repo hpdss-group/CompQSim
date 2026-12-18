@@ -94,12 +94,13 @@ __global__ void reflected_kernel(ComplexView amps, std::uint64_t dim, ReflectedP
   return;
 }
 
-template <bool Streaming, WorkspaceLayout Layout>
+template <bool Streaming, WorkspaceLayout Layout, bool Estimate>
 std::size_t launch_permutation(ComplexView amps, std::size_t dim, const PreparedGate* gates,
-                               std::size_t count, hipStream_t stream) {
+                               std::size_t count, hipStream_t stream, std::uint64_t& traffic) {
   if (dim <= (std::uint64_t{1} << 32)) {
     LadderPass passes[2];
     if (const auto n = prepare_cx_ladder(gates, count, passes)) {
+      if constexpr (Estimate) { traffic += 8; return n; }
       const auto blocks = fusion_blocks(dim);
       for (const auto& pass : passes) {
         if (gates[0].q1 > gates[0].q0)
@@ -113,15 +114,21 @@ std::size_t launch_permutation(ComplexView amps, std::size_t dim, const Prepared
     ReflectedPass pairs[2];
     if (const auto layers = prepare_reflected(gates, count, pairs)) {
       for (unsigned i = 0; i < layers; ++i) {
-        const auto sum = 31 - pairs[i].shift;
-        if (sum >= 5 && (std::uint64_t{1} << sum) < dim && (pairs[i].other & (7u << (sum - 2)))) {
-          reflected_kernel<Streaming, Layout, true><<<fusion_blocks(dim), kBlockThreads, 0, stream>>>(
-              amps, dim, pairs[i]);
-        } else {
-          reflected_kernel<Streaming, Layout, false><<<fusion_blocks(dim), kBlockThreads, 0, stream>>>(
-              amps, dim, pairs[i]);
+        ReflectedPass parts[3];
+        const auto count_parts = schedule_reflected(pairs[i], parts);
+        if constexpr (Estimate) { traffic += 4 * count_parts; continue; }
+        for (unsigned j = 0; j < count_parts; ++j) {
+          const auto& p = parts[j];
+          const auto sum = 31 - p.shift;
+          if (sum >= 5 && (std::uint64_t{1} << sum) < dim && (p.other & (7u << (sum - 2)))) {
+            reflected_kernel<Streaming, Layout, true><<<fusion_blocks(dim), kBlockThreads, 0, stream>>>(
+                amps, dim, p);
+          } else {
+            reflected_kernel<Streaming, Layout, false><<<fusion_blocks(dim), kBlockThreads, 0, stream>>>(
+                amps, dim, p);
+          }
+          hip_check(hipGetLastError(), "reflected permutation launch");
         }
-        hip_check(hipGetLastError(), "reflected permutation launch");
       }
       return count;
     }
@@ -130,6 +137,7 @@ std::size_t launch_permutation(ComplexView amps, std::size_t dim, const Prepared
   const auto length = permutation_prefix(gates, count, program);
   if (!length) return 0;
   if (!program.identity()) {
+    if constexpr (Estimate) { traffic += 4; return length; }
     const auto blocks = fusion_blocks(dim >> (program.target[1] ? 2 : 1));
     permutation_run_kernel<Streaming, Layout><<<dim3(blocks), dim3(kBlockThreads), 0, stream>>>(
         amps, dim, program);

@@ -15,6 +15,7 @@
     block_amplitudes_ = geometry.block_amplitudes;
     raw_block_bytes_ = block_amplitudes_ * sizeof(float2);
     ws_qubits_ = geometry.ws_qubits;
+    narrow_begin_ = geometry.workspace.narrow_begin;
     ws_amplitudes_ = geometry.ws_amplitudes;
     ws_valid_amplitudes_ = ws_amplitudes_;
     ws_bytes_ = ws_amplitudes_ * sizeof(float2);
@@ -41,21 +42,16 @@
       // 同步与诊断缓冲。codec 在单次运行内固定,构造期即可判定。
       norm_audit_ = runtime_switches.norm_audit &&
                     options_.codec == "native";
-      if (norm_audit_) audit_result_.allocate(sizeof(double));
+      if (norm_audit_) audit_result_.allocate(kAuditMaxBlocks * sizeof(double));
       const bool lossy = (options_.codec == "native");
-      const auto admission = device_admission();
-      if (lossy)
-        batch_width_ = select_batch_width(plan, admission, rank_count, orbit_masks);
-      const auto profile = estimate_context_profile(
-          options_, plan, batch_width_, norm_audit_, rank_count, orbit_masks);
+      const auto admission = device_admission(options_);
+      const auto [profile, width, second_bank] = select_context_allocation(
+          options_, plan, geometry, norm_audit_, rank_count, orbit_masks,
+          [&](std::uint64_t total) { return admission.fits(total); },
+          [&](std::uint64_t total) { return host_capacity_fits(total); });
+      batch_width_ = width;
       structure_capacity_ = profile.structure_capacity;
       stats_.native_batch_capacity_blocks = batch_width_;
-      // Preserve native batch width; allocate a second bank only if it fits.
-      const bool multigroup = plan_has_multigroup(plan, layout_b_);
-      const auto base_device = profile.device_bytes(false);
-      const bool second_bank = decide_second_bank(
-          lossy, options_.fidelity_error_budget, multigroup, rank_count == 1, ws_bytes_,
-          base_device, [&](std::uint64_t total) { return admission.fits(total); });
       const auto resident_bytes = profile.device_bytes(second_bank);
       require_device_capacity(resident_bytes, admission);
       require_host_capacity(profile.host_bytes());
@@ -175,15 +171,7 @@
     if (meta.representation == compqsim::compression::Representation::kRaw) return;
     ensure_device_window();
     if (meta.representation == compqsim::compression::Representation::kZero) {
-      if (workspace_layout_ == WorkspaceLayout::kSoA) {
-        // Keep the original asynchronous Zero decode contract.
-        hip_check(hipMemsetAsync(output.real, 0, block_amplitudes_ * sizeof(float), stream_),
-                  "clear zero real plane");
-        hip_check(hipMemsetAsync(output.imaginary, 0, block_amplitudes_ * sizeof(float), stream_),
-                  "clear zero imaginary plane");
-      } else {
-        hip_check(hipMemsetAsync(output.aos, 0, raw_block_bytes_, stream_), "hipMemsetAsync(zero block)");
-      }
+      clear_zero_slots(output, 1, stream_);
       return;
     }
     ensure_payload_codec(meta);
@@ -198,8 +186,45 @@
     report_ledger();
   }
 
+  void clear_zero_slots(backend::hip::ComplexView output, std::size_t count, hipStream_t queue) {
+    // A group can exceed 4 GiB. Keep individual fills within a signed 32-bit byte count.
+    const auto clear = [&](void* base, std::uint64_t bytes) {
+      constexpr std::uint64_t chunk = 1ull << 30;
+      for (std::uint64_t off = 0; off < bytes; off += chunk)
+        hip_check(hipMemsetAsync(static_cast<std::byte*>(base) + off, 0,
+                                 std::min(bytes - off, chunk), queue), "clear zero slots");
+    };
+    if (workspace_layout_ == WorkspaceLayout::kSoA) {
+      clear(output.real, count * block_amplitudes_ * sizeof(float));
+      clear(output.imaginary, count * block_amplitudes_ * sizeof(float));
+    } else {
+      clear(output.aos, count * raw_block_bytes_);
+    }
+  }
+
+  std::size_t reload_zero_run(std::uint64_t first_rank,
+      const compression::CompressedBlock* const* blocks, std::size_t remaining) {
+    std::size_t count = 0;
+    while (count < remaining &&
+           blocks[count]->meta.representation == compression::Representation::kZero) {
+      validate_upload(first_rank + count, blocks[count]->meta, 0);
+      if (!blocks[count]->payload.null())
+        throw std::invalid_argument("compqsim: zero block has a payload");
+      ++count;
+    }
+    const auto valid = ws_valid_amplitudes_ / block_amplitudes_;
+    if (first_rank >= valid || count > valid - first_rank)
+      throw std::invalid_argument("compqsim: zero run exceeds active workspace");
+    ensure_device_window();
+    clear_zero_slots(slot_view(first_rank), count, stream_);
+    return count;
+  }
+
   std::size_t reload_group_native(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
+    if (remaining && blocks[0]->meta.representation == compression::Representation::kZero) {
+      return reload_zero_run(first_rank, blocks, remaining);
+    }
     if (!batch_width_ || codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
     const auto limit = std::min(remaining, batch_width_);
     if (!limit) return 0;

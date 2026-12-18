@@ -354,7 +354,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         return true;
       }
     } prefetch;
-    const bool overlap_groups = R == 1 && controlled && !proposal_exact &&
+    const bool overlap_groups = controlled && !proposal_exact &&
         context.stage_pipeline_enabled();
 
     // Fixed admission parameters (constant for the whole stage) are kept

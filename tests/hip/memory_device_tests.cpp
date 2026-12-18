@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "build_config.hpp"
+#include "backend/execution_context.hpp"
 #include "compqsim/circuit_builder.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/simulator.hpp"
@@ -71,6 +72,38 @@ TEST_CASE("device tier: allocate, read handle, deferred release, reuse", "[memor
   mgr.release_payload(again);
   CHECK(mgr.reclaim_idle(true) >= 4096);
   CHECK(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained == 0);
+}
+
+TEST_CASE("repeated context creation reclaims only idle workspace shortfall", "[memory][hip]") {
+  constexpr std::uint64_t mib = 1u << 20;
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.reclaim_idle(true);
+  mgr.attach_device_allocator(0, mem::create_device_allocator(0));
+  compqsim::compression::CompressedBlock live;
+  live.payload = mgr.allocate_payload(mib, MemoryTier::kDevice, 0);
+  const auto* ptr = mgr.device_read(live.payload);
+  {
+    std::vector<compqsim::compression::CompressedBlock> previous(3);
+    for (auto& block : previous)
+      block.payload = mgr.allocate_payload(mib, MemoryTier::kDevice, 0);
+  }
+  REQUIRE(mgr.device_occupied_bytes(0) == 4 * mib);
+  auto options = compqsim::test::runtime_options(16, 18);
+  options.device_memory_budget_mb = 5;
+  const auto circuit = compqsim::CircuitBuilder(18).h(16).h(17).build();
+  const auto plan = compqsim::plan(circuit, options, 1);
+  for (int run = 0; run < 2; ++run) {
+    auto context = compqsim::create_execution_context(options, plan, {}, {});
+    CHECK(context->workspace_amplitudes() == (1u << 18));
+    CHECK(mgr.device_occupied_bytes(0) == 5 * mib);
+    CHECK(mgr.global_accounting(MemoryTier::kDevice).reserved_idle_retained == 2 * mib);
+    CHECK(mgr.device_read(live.payload) == ptr);
+  }
+  options.device_memory_budget_mb = 2;
+  CHECK_THROWS_AS(compqsim::create_execution_context(options, plan, {}, {}), std::invalid_argument);
+  CHECK(mgr.device_read(live.payload) == ptr);
+  live.reset();
+  mgr.reclaim_idle(true);
 }
 
 TEST_CASE("device budget: idle satisfies demand without new physical bytes",

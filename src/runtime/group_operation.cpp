@@ -10,7 +10,9 @@
 #include "build_config.hpp"
 #include "compression/block_format.hpp"
 #include "memory/memory_manager.hpp"
+#include "runtime/packet_forecast.hpp"
 #include "runtime/reload_group.hpp"
+#include "state/compressed_state.hpp"
 
 namespace compqsim {
 
@@ -36,6 +38,19 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
   }
   if (!(input_reconstruction_gain_ > 0.0f) || !std::isfinite(input_reconstruction_gain_)) {
     throw_invalid("GroupOperation: input reconstruction gain must be finite and positive");
+  }
+  // Price this rank's share, rounding up to a whole group. The existing
+  // reusable pool is part of its packet budget, not external scratch.
+  auto& pool = memory::MemoryManager::instance();
+  const unsigned b = it.layout().block_qubits;
+  if (prefer_device_output && blocks_per_group > 1 && b <= 16 &&
+      options.codec == "native" && pool.device_allocator(options.device_id)) {
+    const auto ranks = source ? source->shard_size() : 1;
+    const auto groups = 1 + (it.group_count() - 1) / ranks;
+    const schedule_cost::PacketModel model{options.fidelity_error_budget};
+    const auto usage = pool.device_usage(options.device_id, options.device_memory_budget_mb);
+    const auto held = pool.device_meters(options.device_id).device_retained_now_bytes;
+    batch_allocations_ = model.allow_pages(usage, held, groups * blocks_per_group, b);
   }
   context_->select_group_workspace(workspace_bank_);
   ids_ = submit_group_reload(context, inputs, source);
@@ -86,6 +101,7 @@ bool GroupOperation::advance(GroupOperation* successor) {
     // 异步 persist,由下面的 poll 推进。循环无中途退出点,游标取局部变量;
     // encode 全部提交后进入 kPersisting,移动只需转移相位与现有资源。
     auto& manager = memory::MemoryManager::instance();
+    outputs_.reserve(ids_.size());
     std::uint64_t cursor = 0;
     while (cursor < ids_.size()) {
       const auto remaining = ids_.size() - cursor;
@@ -118,7 +134,7 @@ bool GroupOperation::advance(GroupOperation* successor) {
         case PayloadBoundViolation::kNone:
           break;
       }
-      compression::CompressedBlock block;
+      auto& block = outputs_.emplace_back();
       block.id = ids_[static_cast<std::size_t>(cursor)];
       block.meta = encoded.meta;
       if (encoded.meta.payload_len == 0) {
@@ -126,7 +142,8 @@ bool GroupOperation::advance(GroupOperation* successor) {
       } else {
         if (prefer_device_output_) {
           block.payload = manager.try_allocate_device(encoded.meta.payload_len, options_->device_id,
-                                                      options_->device_memory_budget_mb);
+                                                      options_->device_memory_budget_mb,
+                                                      batch_allocations_ ? remaining : 1);
         }
         if (block.payload.null()) {
           block.payload = manager.allocate_payload(encoded.meta.payload_len);
@@ -138,7 +155,6 @@ bool GroupOperation::advance(GroupOperation* successor) {
               encoded, manager.device_write(block.payload, encoded.meta.payload_len), encoded.meta.payload_len);
         }
       }
-      outputs_.push_back(std::move(block));
       ++cursor;
     }
     phase_ = Phase::kPersisting;
@@ -186,6 +202,7 @@ GroupOperation::GroupOperation(GroupOperation&& other) noexcept
       options_(other.options_),
       context_(other.context_),
       prefer_device_output_(other.prefer_device_output_),
+      batch_allocations_(other.batch_allocations_),
       ids_(std::move(other.ids_)),
       outputs_(std::move(other.outputs_)),
       block_bytes_(other.block_bytes_),

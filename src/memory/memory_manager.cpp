@@ -1,6 +1,7 @@
 #include "memory/memory_manager.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@ namespace compqsim {
 namespace memory {
 namespace {
 
+constexpr std::size_t kMaxPacketSlots = 32;
 constexpr std::uint64_t kSmallGranularity = 64;    // len < 4 KiB:64B 对齐
 constexpr std::uint64_t kLargeGranularity = 4096;  // len >= 4 KiB:4KiB 对齐
 constexpr std::uint64_t kLargeThreshold = 4096;
@@ -69,7 +71,7 @@ MemoryManager::~MemoryManager() {
     slot->host = nullptr;
     if (slot->device != nullptr) {
       if (DeviceAllocator* allocator = device_allocator(slot->device_id)) {
-        allocator->deallocate(slot->device);
+        if (!slot->segment) allocator->deallocate(slot->device);
       }
       slot->device = nullptr;
     }
@@ -216,52 +218,44 @@ std::uint64_t MemoryManager::match_upper_bound(MemoryTier tier,
              : capacity * 2;
 }
 
-bool MemoryManager::has_compatible_slot(const FreeList& free_list,
-                                        std::uint64_t capacity, std::uint64_t upper,
-                                        int device_id) {
-  for (auto it = free_list.lower_bound(capacity); it != free_list.end() && it->first <= upper;
-       ++it) {
-    if (it->second->device_id == device_id) {
-      return true;  // 短路:单槽请求只需存在性,不统计可复用字节
-    }
-  }
-  return false;
+void MemoryManager::Slot::enqueue() noexcept {
+  auto& queue = bin->second;
+  prev = queue.last;
+  next = nullptr;
+  if (prev) prev->next = this;
+  else queue.first = this;
+  queue.last = this;
 }
 
-void MemoryManager::retire_slot(Slot* slot) {
-  // 调用方已预留 retired_slots_ 容量(allocate_payload 准备阶段),此处不分配。
-  retired_slots_.push_back(slot);
+void MemoryManager::Slot::unlink() noexcept {
+  auto& queue = bin->second;
+  if (prev) prev->next = next;
+  else queue.first = next;
+  if (next) next->prev = prev;
+  else queue.last = prev;
+  prev = next = nullptr;
 }
 
-MemoryManager::Slot* MemoryManager::lease_compatible_slot(FreeList& free_list,
-                                                          std::uint64_t capacity,
-                                                          std::uint64_t upper,
-                                                          int device_id) {
-  // 单趟迭代:extract 使迭代器失效,耗尽退役后重新 lower_bound 取新起点
-  // (不递增失效迭代器)。
-  auto it = free_list.lower_bound(capacity);
-  while (it != free_list.end() && it->first <= upper) {
-    if (device_id >= 0 && it->second->device_id != device_id) {
-      ++it;
-      continue;
-    }
-    Slot* slot = it->second;
-    auto node = free_list.extract(it);  // 节点所有权移入槽,归还时插回(不分配)
-    const auto next = detail::next_generation(slot->generation);
-    if (!next) {
-      // 代次耗尽:槽退役进入回收表(generation=0 墓碑,节点随槽回收),
-      // 物理缓冲仍经统一回收路径释放;重新定位搜索起点。
-      slot->generation = 0;
-      retire_slot(slot);
-      it = free_list.lower_bound(capacity);
-      continue;
-    }
-    slot->generation = *next;  // 租出推进身份:旧句柄自此失效
-    slot->free_node_ = std::move(node);
-    note_idle_gone(*slot);
-    return slot;
+MemoryManager::Slot* MemoryManager::compatible(
+    const FreeList& list, std::uint64_t capacity, std::uint64_t upper, int device_id) {
+  for (auto it = list.lower_bound(capacity); it != list.end() && it->first <= upper; ++it) {
+    for (auto* slot = it->second.first; slot; slot = slot->next)
+      if (slot->reusable(capacity, device_id)) return slot;
   }
   return nullptr;
+}
+
+BufferHandle MemoryManager::borrow(MemoryTier tier, std::uint64_t capacity, int device_id) {
+  auto& list = tier == MemoryTier::kHost ? host_free_ : device_free_;
+  auto* found = compatible(list, capacity, match_upper_bound(tier, capacity),
+                           tier == MemoryTier::kHost ? -1 : device_id);
+  if (!found) return {};
+  auto& slot = *found;
+  slot.unlink();
+  if (!slot.fresh) slot.generation = *detail::next_generation(slot.generation);
+  if (tier == MemoryTier::kDevice) ++device_reuse_hits_;
+  note_idle_gone(slot);
+  return activate(slot);
 }
 
 void MemoryManager::touch_device_peak(int device_id) {
@@ -292,8 +286,15 @@ void MemoryManager::note_host_transient() {
 }
 
 void MemoryManager::note_leased(const Slot& slot) {
-  counters_for(slot).in_use += slot.capacity;
+  auto& used = counters_for(slot);
+  used.in_use += slot.capacity;
   if (slot.tier != MemoryTier::kHost) {
+    if (slot.page) {
+      if (slot.page->leased++ == 0)
+        used.pinned += (slot.page->members.size() - 1) * slot.capacity;
+      else
+        used.pinned -= slot.capacity;
+    }
     touch_device_peak(slot.device_id);
   } else {
     note_host_transient();
@@ -301,10 +302,18 @@ void MemoryManager::note_leased(const Slot& slot) {
 }
 
 void MemoryManager::note_released(const Slot& slot) {
-  auto& counters = counters_for(slot);
-  counters.in_use -= slot.capacity;
-  counters.idle += slot.capacity;
-  if (slot.tier != MemoryTier::kHost) touch_device_peak(slot.device_id);
+  auto& used = counters_for(slot);
+  used.in_use -= slot.capacity;
+  used.idle += slot.capacity;
+  if (slot.tier != MemoryTier::kHost) {
+    if (slot.page) {
+      if (--slot.page->leased == 0)
+        used.pinned -= (slot.page->members.size() - 1) * slot.capacity;
+      else
+        used.pinned += slot.capacity;
+    }
+    touch_device_peak(slot.device_id);
+  }
 }
 
 void MemoryManager::note_idle_gone(const Slot& slot) {
@@ -338,113 +347,101 @@ std::uint64_t MemoryManager::cached_device_free(int device_id) const {
 }
 
 MemoryManager::Slot& MemoryManager::create_slot(MemoryTier tier, std::uint64_t capacity,
-                                                int device_id) {
-  // 创建分两阶段:一切可抛的准备(索引决策/预留/缓存条目/空闲节点/物理
-  // 分配)全部在登记之前完成;登记提交只剩 noexcept 操作,分配成功后
-  // 不存在失败窗口,无需回滚守卫。
-  while (!free_slot_indices_.empty() && free_slot_indices_.back().generation == 0) {
-    free_slot_indices_.pop_back();  // 耗尽墓碑索引:永久退役,跳过不复用
-  }
-  const bool reuse_index = !free_slot_indices_.empty();
-  std::uint32_t index = 0;
-  std::uint64_t generation = 1;  // 新索引首次发行(0 保留为空句柄)
-  if (reuse_index) {
-    index = free_slot_indices_.back().index;
-    generation = free_slot_indices_.back().generation;  // 回收时保存的下一代次
-  } else {
-    if (static_cast<std::uint64_t>(slots_.size()) >= 0xFFFFFFFFull) {
-      throw_invalid("slot index space exhausted");
-    }
-    index = static_cast<std::uint32_t>(slots_.size());
-    if (slots_.size() == slots_.capacity()) {
-      // 几何扩容(总搬迁 O(N));逐次 reserve(index+1) 在此工具链上为平方退化。
-      const std::size_t cap = slots_.capacity();
-      slots_.reserve(cap == 0 ? 1 : cap * 2);
-    }
-  }
+                                                int device_id, std::size_t count) {
+  // Prepare the entire page and its size class before physical allocation.
+  // Recycled identities are consumed only after allocation succeeds.
+  const auto reused = std::min(count, free_slot_indices_.size());
+  const auto needed = slots_.size() + (count - reused);
+  if (needed > std::numeric_limits<std::uint32_t>::max())
+    throw_invalid("slot index space exhausted");
+  if (slots_.capacity() < needed) slots_.reserve(std::max(needed, slots_.capacity() * 2));
   DeviceAllocator* allocator = nullptr;
   if (tier == MemoryTier::kDevice) {
     allocator = device_allocator(device_id);
-    if (allocator == nullptr) {
-      throw_invalid("no device allocator attached for device " +
-                    std::to_string(device_id));
+    if (!allocator) throw_invalid("no device allocator attached for device " + std::to_string(device_id));
+    (void)device_free_cache_[device_id];
+    (void)device_counters_[device_id];
+    (void)device_pool_peak_[device_id];
+  }
+  std::shared_ptr<DevicePage> page;
+  if (count > 1) {
+    page = std::make_shared<DevicePage>();
+    page->members.resize(count);
+  }
+  std::array<std::unique_ptr<Slot>, kMaxPacketSlots> pending;
+  for (std::size_t i = 0; i < count; ++i) {
+    auto& slot = pending[i];
+    slot = std::make_unique<Slot>();
+    slot->tier = tier;
+    slot->device_id = device_id;
+    slot->capacity = capacity;
+    slot->page = page;
+    slot->segment = static_cast<std::uint8_t>(i);
+    if (page) page->members[i] = slot.get();
+  }
+  Slot& first = *pending.front();
+  auto& list = tier == MemoryTier::kHost ? host_free_ : device_free_;
+  const auto [bin, inserted] = list.try_emplace(capacity);
+  try {
+    if (tier == MemoryTier::kHost) {
+      first.host = new std::byte[capacity]();
+    } else {
+      auto* base = static_cast<std::byte*>(allocator->allocate(capacity * count));
+      for (std::size_t i = 0; i < count; ++i) pending[i]->device = base + i * capacity;
+      device_free_cache_[device_id].pool_delta += static_cast<std::int64_t>(capacity * count);
+      device_counters_[device_id].idle += capacity * (count - 1);
+      ++device_pool_allocs_;
     }
-    (void)device_free_cache_[device_id];  // 缓存条目预建
+  } catch (...) {
+    if (inserted) list.erase(bin);
+    throw;
   }
-  auto owned = std::make_unique<Slot>();
-  owned->tier = tier;
-  owned->capacity = capacity;
-  owned->generation = generation;
-  owned->device_id = device_id;
-  owned->index = index;
-  FreeList& free_list = tier == MemoryTier::kHost ? host_free_ : device_free_;
-  // 空闲节点预分配:插入失败时自由表不变、owned 析构回收;成功后节点
-  // 归槽持有,物理分配失败亦随 owned 析构回收,池无变更。
-  owned->free_node_ = free_list.extract(free_list.insert({capacity, owned.get()}));
-  if (tier == MemoryTier::kHost) {
-    owned->host = new std::byte[capacity]();
-  } else {
-    owned->device = allocator->allocate(capacity);
+  bin->second.owners += count;
+  for (std::size_t i = 0; i < count; ++i) {
+    auto& slot = *pending[i];
+    if (i < reused) {
+      const auto identity = free_slot_indices_.back();
+      free_slot_indices_.pop_back();
+      slot.index = identity.index;
+      slot.generation = identity.generation;
+      slots_[slot.index] = std::move(pending[i]);
+    } else {
+      slot.index = static_cast<std::uint32_t>(slots_.size());
+      slot.generation = 1;
+      slots_.push_back(std::move(pending[i]));
+    }
+    slot.bin = bin;
+    if (i) slot.enqueue();
   }
-  // 登记提交:noexcept 操作(pop_back / 已预留下标赋值或尾插 / 算术计数)。
-  if (reuse_index) {
-    free_slot_indices_.pop_back();
-    slots_[index] = std::move(owned);
-  } else {
-    slots_.push_back(std::move(owned));
-  }
-  if (tier == MemoryTier::kDevice) {
-    // 池自身物理净增:窗口内校正 free 缓存读数(申请后真实 free 已下降)。
-    device_free_cache_[device_id].pool_delta += static_cast<std::int64_t>(capacity);
-    ++device_pool_allocs_;
-  }
-  return *slots_[index];
+  return first;
+}
+
+BufferHandle MemoryManager::activate(Slot& slot) {
+  slot.fresh = false;
+  slot.leased = true;
+  note_leased(slot);
+  return BufferHandle{slot.index, slot.generation, slot.capacity, slot.tier};
 }
 
 BufferHandle MemoryManager::allocate_payload(std::uint64_t len, MemoryTier tier,
                                              int device_id) {
-  if (tier == MemoryTier::kDevice) {
-    // 计数条目预建:note_leased 的 map 插入不得在槽已租出后失败。
-    (void)device_counters_[device_id];
-    (void)device_pool_peak_[device_id];
-  }
-  if (retired_slots_.capacity() < slots_.size() + 1) {
-    // 几何扩容:逐次精确预留(slots+1)会把退役表拖成平方搬迁(热路径)。
-    const std::size_t cap = retired_slots_.capacity();
-    const std::size_t needed = slots_.size() + 1;
-    retired_slots_.reserve(cap == 0 ? needed : std::max(needed, cap * 2));
-  }
-  const std::uint64_t capacity = round_capacity(len);
-  const std::uint64_t upper = match_upper_bound(tier, capacity);
-  FreeList& free_list = tier == MemoryTier::kHost ? host_free_ : device_free_;
-  Slot* slot = lease_compatible_slot(free_list, capacity, upper,
-                                     tier == MemoryTier::kHost ? -1 : device_id);
-  if (slot == nullptr) {
-    slot = &create_slot(tier, capacity, device_id);
-  } else if (tier == MemoryTier::kDevice) {
-    ++device_reuse_hits_;
-  }
-  slot->leased = true;
-  note_leased(*slot);
-  return BufferHandle{slot->index, slot->generation, slot->capacity, slot->tier};
+  const auto capacity = round_capacity(len);
+  auto handle = borrow(tier, capacity, device_id);
+  return handle.null() ? activate(create_slot(tier, capacity, device_id)) : handle;
 }
 
 void MemoryManager::release_payload(const BufferHandle& handle) {
   Slot& slot = leased_slot(handle);
-  const auto next = detail::next_generation(slot.generation);
   slot.leased = false;
   note_released(slot);
-  if (!next) {
-    // 代次耗尽:槽退役进回收表(generation=0 墓碑,节点随槽回收),
-    // 不进入空闲表、永不再发行;物理缓冲经 reclaim 统一回收。
+  // Retire now if either this release or the next lease would wrap.
+  const auto next = detail::next_generation(slot.generation);
+  if (!next || !detail::next_generation(*next)) {
     slot.generation = 0;
-    slot.free_node_ = {};
-    retire_slot(&slot);
-    return;
+  } else {
+    slot.generation = *next;
   }
-  slot.generation = *next;  // 归还推进身份:该句柄自此失效(重复释放即陈旧)
-  FreeList& free_list = slot.tier == MemoryTier::kHost ? host_free_ : device_free_;
-  free_list.insert(std::move(slot.free_node_));  // 节点句柄插回,零分配
+  slot.enqueue();
 }
 
 MemoryManager::Slot& MemoryManager::leased_host_slot(const BufferHandle& handle,
@@ -539,98 +536,63 @@ void MemoryManager::reserve_reclaim_indices(std::size_t additional) {
   }
 }
 
-// 单槽退役共用提交步骤(调用方须已预留索引与设备指针缓冲):Host 槽
-// 释裸缓冲,Device 槽摘指针到 device_ptrs 延迟归还分配器;两层同一
-// 记账顺序(note_idle_gone 在毁槽前,索引回收置于最后),返回容量字节。
-std::uint64_t MemoryManager::destroy_reclaimed_slot(Slot* slot, std::uint64_t generation,
-                                                    std::vector<void*>* device_ptrs) {
-  const std::uint32_t index = slot->index;  // Slot 对象即将销毁,先取下标
-  const std::uint64_t capacity = slot->capacity;
-  if (slot->tier == MemoryTier::kDevice && device_ptrs != nullptr && slot->device != nullptr) {
-    device_ptrs->push_back(slot->device);
-    slot->device = nullptr;
-  }
-  note_idle_gone(*slot);
-  if (slot->tier == MemoryTier::kHost) {
-    delete[] slot->host;
-  } else {
-    // 池自身物理净减:窗口内校正 free 缓存读数(释放后真实 free 已回升)。
-    device_free_cache_[slot->device_id].pool_delta -= static_cast<std::int64_t>(capacity);
-  }
-  slots_[index] = nullptr;  // unique_ptr 析构 Slot(此后 slot 指针失效)
-  free_slot_indices_.push_back({index, generation});
-  return capacity;
+std::uint64_t MemoryManager::reclaim_idle(bool device) {
+  return reclaim(true, device, -1, std::numeric_limits<std::uint64_t>::max());
 }
 
-std::uint64_t MemoryManager::reclaim_idle(bool device) {
-  // 准备(可抛,池未变更):回收索引向量与逐设备缓冲向量按待回收数预留
-  // (几何扩容,避免逐次精确预留的平方搬迁),缓存条目预建。提交阶段只剩
-  // noexcept 操作——杜绝"先毁槽再扩容失败、在空闲表中留下悬空指针"的窗口。
-  std::size_t retired_host = 0, retired_device = 0;
-  for (const Slot* slot : retired_slots_) {
-    if (slot->tier == MemoryTier::kHost) ++retired_host; else ++retired_device;
-  }
-  reserve_reclaim_indices(host_free_.size() + retired_host +
-                           (device ? device_free_.size() + retired_device : std::size_t{0}));
-  std::map<int, std::vector<void*>> to_free;
+std::uint64_t MemoryManager::reclaim_device_idle(int device_id, std::uint64_t target) {
+  if (!target || !reclaimable_bytes(device_id)) return 0;
+  return reclaim(false, true, device_id, target);
+}
+
+std::uint64_t MemoryManager::reclaim(bool host, bool device, int device_id, std::uint64_t target) {
+  // Select whole allocations, largest first. Only the base segment emits
+  // siblings. Allocate all scratch before mutating any list or recycled id.
+  std::vector<Slot*> victims;
+  std::vector<std::pair<DeviceAllocator*, void*>> buffers;
+  std::uint64_t bytes = 0;
   if (device) {
-    std::map<int, std::size_t> counts;
-    for (const auto& [capacity, slot] : device_free_) {
-      static_cast<void>(capacity);
-      ++counts[slot->device_id];
-      (void)device_free_cache_[slot->device_id];
-    }
-    for (const Slot* slot : retired_slots_) {
-      if (slot->tier == MemoryTier::kDevice) {
-        ++counts[slot->device_id];
+    for (auto it = device_free_.rbegin(); it != device_free_.rend() && bytes < target; ++it) {
+      for (auto* slot = it->second.last; slot && bytes < target; slot = slot->prev) {
+        if ((device_id >= 0 && device_id != slot->device_id) || slot->segment) continue;
+        if (slot->page && slot->page->leased) continue;
         (void)device_free_cache_[slot->device_id];
-      }
-    }
-    for (const auto& [dev, count] : counts) to_free[dev].reserve(count);
-  }
-  std::uint64_t reclaimed = 0;
-  for (auto it = host_free_.begin(); it != host_free_.end();) {
-    Slot* slot = it->second;
-    reclaimed += destroy_reclaimed_slot(slot, slot->generation, nullptr);
-    it = host_free_.erase(it);
-  }
-  // 退役 Host 槽:与空闲槽同一回收路径(索引以 generation=0 墓碑回收)。
-  for (auto it = retired_slots_.begin(); it != retired_slots_.end();) {
-    Slot* slot = *it;
-    if (slot->tier != MemoryTier::kHost) {
-      ++it;
-      continue;
-    }
-    reclaimed += destroy_reclaimed_slot(slot, 0, nullptr);
-    it = retired_slots_.erase(it);
-  }
-  if (device) {
-    // 设备空闲释放(延迟回收):安全点调用(无在途 stream 操作引用);
-    // 按设备分组归还分配器。指针已在提交阶段全部摘除,此后 deallocate
-    // 失败至多泄漏缓冲,池状态保持一致。
-    for (auto it = retired_slots_.begin(); it != retired_slots_.end();) {
-      Slot* slot = *it;
-      if (slot->tier != MemoryTier::kDevice) {
-        ++it;
-        continue;
-      }
-      reclaimed += destroy_reclaimed_slot(slot, 0, &to_free[slot->device_id]);
-      it = retired_slots_.erase(it);
-    }
-    for (auto it = device_free_.begin(); it != device_free_.end();) {
-      Slot* slot = it->second;
-      reclaimed += destroy_reclaimed_slot(slot, slot->generation, &to_free[slot->device_id]);
-      it = device_free_.erase(it);
-    }
-    for (auto& [dev, ptrs] : to_free) {
-      if (DeviceAllocator* allocator = device_allocator(dev)) {
-        for (void* ptr : ptrs) {
-          allocator->deallocate(ptr);
+        buffers.emplace_back(device_allocator(slot->device_id), slot->device);
+        if (slot->page) {
+          const auto& members = slot->page->members;
+          victims.insert(victims.end(), members.begin(), members.end());
+          bytes += slot->capacity * members.size();
+        } else {
+          victims.push_back(slot);
+          bytes += slot->capacity;
         }
       }
     }
   }
-  return reclaimed;
+  if (host) {
+    for (const auto& entry : host_free_)
+      for (auto* slot = entry.second.first; slot; slot = slot->next)
+        victims.push_back(slot);
+  }
+  reserve_reclaim_indices(victims.size());
+  for (auto* slot : victims) {
+    const auto index = slot->index;
+    if (slot->generation) free_slot_indices_.push_back({index, slot->generation});
+    note_idle_gone(*slot);
+    const bool on_host = slot->tier == MemoryTier::kHost;
+    if (on_host) {
+      bytes += slot->capacity;
+      delete[] slot->host;
+    } else {
+      device_free_cache_[slot->device_id].pool_delta -= static_cast<std::int64_t>(slot->capacity);
+    }
+    slot->unlink();
+    if (--slot->bin->second.owners == 0)
+      (on_host ? host_free_ : device_free_).erase(slot->bin);
+    slots_[index].reset();
+  }
+  for (const auto& [allocator, ptr] : buffers) allocator->deallocate(ptr);
+  return bytes;
 }
 
 void MemoryManager::attach_device_allocator(int device_id,
@@ -647,9 +609,9 @@ DeviceAllocator* MemoryManager::device_allocator(int device_id) const {
   return it == device_allocators_.end() ? nullptr : it->second.get();
 }
 
-std::uint64_t MemoryManager::device_idle_bytes(int device_id) const {
+std::uint64_t MemoryManager::reclaimable_bytes(int device_id) const {
   const auto it = device_counters_.find(device_id);
-  return it == device_counters_.end() ? 0 : it->second.idle;
+  return it == device_counters_.end() ? 0 : it->second.idle - it->second.pinned;
 }
 
 std::uint64_t MemoryManager::device_external_bytes(int device_id) const {
@@ -725,9 +687,7 @@ std::uint64_t MemoryManager::device_budget_bytes(int device_id,
   if (total == 0) {
     total = allocator->total_bytes();
   }
-  const std::uint64_t reserve = std::max<std::uint64_t>(64u << 20, total / 20);
-  const std::uint64_t free_now = cached_device_free(device_id);
-  const std::uint64_t available = free_now > reserve ? free_now - reserve : 0;
+  const auto available = physical_room(cached_device_free(device_id), total);
   return device_occupied_bytes(device_id) + available;
 }
 
@@ -743,11 +703,10 @@ bool MemoryManager::device_admits(int device_id, std::uint64_t user_budget_mb,
       demand_bytes == 0 ? 0 : round_capacity(demand_bytes);
   const bool satisfied_by_idle =
       demand_bytes == 0 ||
-      has_compatible_slot(device_free_, demand_capacity,
-                          match_upper_bound(MemoryTier::kDevice, demand_capacity),
-                          device_id);
+      compatible(device_free_, demand_capacity, match_upper_bound(MemoryTier::kDevice, demand_capacity),
+                 device_id) != nullptr;
   const std::uint64_t need_new = satisfied_by_idle ? 0 : demand_capacity;
-  return occupied + need_new <= budget;
+  return occupied <= budget && need_new <= budget - occupied;
 }
 
 std::uint64_t MemoryManager::reusable_payload_slots(MemoryTier tier, std::uint64_t len,
@@ -759,8 +718,8 @@ std::uint64_t MemoryManager::reusable_payload_slots(MemoryTier tier, std::uint64
   std::uint64_t count = 0;
   for (auto it = free_list.lower_bound(capacity);
        it != free_list.end() && it->first <= upper; ++it) {
-    if (tier == MemoryTier::kDevice && it->second->device_id != device_id) continue;
-    ++count;
+    for (auto* slot = it->second.first; slot; slot = slot->next)
+      if (slot->reusable(capacity, tier == MemoryTier::kHost ? -1 : device_id)) ++count;
   }
   return count;
 }
@@ -772,75 +731,80 @@ std::uint64_t MemoryManager::device_admissible_blocks(
   const std::uint64_t capacity = round_capacity(len);
   const std::uint64_t upper = match_upper_bound(MemoryTier::kDevice, capacity);
   const std::uint64_t budget = device_budget_bytes(device_id, user_budget_mb);
-  std::uint64_t occupied = device_occupied_bytes(device_id);
-  const std::uint64_t total_idle = device_idle_bytes(device_id);
-  std::uint64_t compatible_count = 0;
-  std::uint64_t compatible_capacity = 0;
+  const auto occupied = device_occupied_bytes(device_id);
+  auto reclaimable = reclaimable_bytes(device_id);
+  // Over quota, the allocator reclaims complete idle pages before borrowing.
+  // In-use pages survive: their free slots are reusable but never reclaimable.
+  if (occupied - reclaimable > budget) return 0;
+  std::uint64_t reused = 0;
   for (auto it = device_free_.lower_bound(capacity);
        it != device_free_.end() && it->first <= upper; ++it) {
-    if (it->second->device_id != device_id) continue;
-    ++compatible_count;
-    compatible_capacity += it->first;
-  }
-  const auto available_new = [&](std::uint64_t used) -> std::uint64_t {
-    return used < budget ? (budget - used) / capacity : 0;
-  };
-  if (occupied <= budget) {
-    const std::uint64_t reused = std::min(limit, compatible_count);
-    if (reused == limit) return limit;
-    // All compatible idle slots are consumed before new physical capacity or
-    // the allocator's single idle-reclaim retry is needed.
-    const std::uint64_t idle_after_reuse = total_idle - compatible_capacity;
-    std::uint64_t admitted = reused;
-    std::uint64_t remaining = limit - reused;
-    const std::uint64_t fresh = std::min(remaining, available_new(occupied));
-    admitted += fresh;
-    remaining -= fresh;
-    occupied += fresh * capacity;
-    if (remaining != 0 && idle_after_reuse != 0) {
-      occupied -= idle_after_reuse;
-      admitted += std::min(remaining, available_new(occupied));
+    for (auto* entry = it->second.first; entry; entry = entry->next) {
+      const auto& slot = *entry;
+      if (!slot.reusable(capacity, device_id)) continue;
+      if (!slot.page || !slot.page->leased) {
+        if (occupied > budget) continue;
+        if (!slot.page) {
+          reclaimable -= slot.capacity;
+        } else {
+          // The first matching segment pins the entire page. Segment zero may
+          // have retired, so charge the lowest reusable index exactly once.
+          const auto& idle = slot.page->members;
+          if (std::none_of(idle.begin(), idle.begin() + slot.segment, [&](auto pos) {
+                return pos->reusable(capacity, device_id);
+              }))
+            reclaimable -= slot.capacity * idle.size();
+        }
+      }
+      if (++reused == limit) return limit;
     }
-    return admitted;
   }
-  // Existing occupancy already exceeds the budget: the first attempt reclaims
-  // all device idle slots before retrying (reusable slots are reclaimed too).
-  occupied = occupied > total_idle ? occupied - total_idle : 0;
-  return std::min(limit, available_new(occupied));
+  const auto room = user_budget_mb ? budget - (occupied - reclaimable)
+      : physical_room(cached_device_free(device_id) + reclaimable, device_total_cache_.at(device_id));
+  return reused + std::min(limit - reused, room / capacity);
 }
 
 BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id,
-                                                std::uint64_t user_budget_mb) {
-  if (device_allocator(device_id) == nullptr) {
-    return BufferHandle{};  // 设备层不可用:调用方降级 Host
+                                                std::uint64_t user_budget_mb,
+                                                std::size_t remaining) {
+  if (!device_allocator(device_id)) return {};
+  const auto capacity = round_capacity(len);
+  // Borrowing an idle slot needs no new physical headroom.
+  if (!user_budget_mb || device_occupied_bytes(device_id) <= (user_budget_mb << 20)) {
+    auto handle = borrow(MemoryTier::kDevice, capacity, device_id);
+    if (!handle.null()) return handle;
   }
-  const std::uint64_t capacity = round_capacity(len);
   const auto spill = [&]() {
     ++device_spills_;  // 无可完成设备路径:降级 Host(可完成性由 Host 保证)
     device_spilled_bytes_ += capacity;
     return BufferHandle{};
   };
-  if (!device_admits(device_id, user_budget_mb, capacity)) {
-    // 仅回收该设备的空闲保留再判 —— 不触碰 Host 空闲表(逐次全池回收
-    // 会摧毁 Host 池复用,造成每块 new+清零的分配churn)。
-    bool recovered = false;
-    if (device_idle_bytes(device_id) > 0) {
+  const auto usage = device_usage(device_id, user_budget_mb);
+  const auto need_reclaim = usage.room_bytes() < capacity;
+  if (need_reclaim) {
+    const auto missing = capacity - usage.room_bytes();
+    if (usage.occupied_bytes > usage.budget_bytes || (!user_budget_mb && !usage.room_bytes())) {
       reclaim_device_idle(device_id);
-      recovered = device_admits(device_id, user_budget_mb, capacity);
+    } else if (!user_budget_mb || missing <= reclaimable_bytes(device_id)) {
+      reclaim_device_idle(device_id, missing);
     }
-    if (!recovered) return spill();
+    if (!device_admits(device_id, user_budget_mb, capacity)) return spill();
   }
   try {
-    return allocate_payload(len, MemoryTier::kDevice, device_id);
+    if (need_reclaim) return allocate_payload(len, MemoryTier::kDevice, device_id);
+    // Never speculate near the device limit. One page is at most 2 MiB.
+    std::size_t count = 1;
+    if (remaining > 1 && capacity <= (512u << 10) &&
+        usage.room_bytes() >= (128u << 20))
+      count = std::min<std::size_t>({remaining, kMaxPacketSlots, (2u << 20) / capacity});
+    return activate(create_slot(MemoryTier::kDevice, capacity, device_id, count));
   } catch (const DeviceOOMError&) {
     // OOM 恢复(低频慢路径,全量回收可接受):刷新实际状态(失效 free
     // 缓存,下判读强制重采样)→ 回收该设备安全 idle → 重新准入 →
     // 最多重试一次;普通错误(非 OOM)不进入本路径,原样上抛。
     ++oom_events_;
     device_free_cache_.erase(device_id);
-    if (device_idle_bytes(device_id) > 0) {
-      reclaim_device_idle(device_id);
-    }
+    reclaim_device_idle(device_id);
     if (!device_admits(device_id, user_budget_mb, capacity)) {
       ++oom_spilled_;
       return spill();
@@ -852,50 +816,6 @@ BufferHandle MemoryManager::try_allocate_device(std::uint64_t len, int device_id
     } catch (const DeviceOOMError&) {
       ++oom_spilled_;
       return spill();
-    }
-  }
-}
-
-// 仅回收设备层空闲槽(按设备隔离;安全点语义同 reclaim_idle 的设备段)。
-void MemoryManager::reclaim_device_idle(int device_id) {
-  // 准备(可抛,池未变更):缓冲向量与回收索引按匹配槽数预留,缓存条目预建。
-  std::size_t matching = 0;
-  for (const auto& [capacity, slot] : device_free_) {
-    static_cast<void>(capacity);
-    if (slot->device_id == device_id && slot->device != nullptr) ++matching;
-  }
-  for (const Slot* slot : retired_slots_) {
-    if (slot->tier == MemoryTier::kDevice && slot->device_id == device_id &&
-        slot->device != nullptr) {
-      ++matching;
-    }
-  }
-  std::vector<void*> to_free;
-  to_free.reserve(matching);
-  reserve_reclaim_indices(matching);
-  (void)device_free_cache_[device_id];
-  for (auto it = retired_slots_.begin(); it != retired_slots_.end();) {
-    Slot* slot = *it;
-    if (slot->tier == MemoryTier::kDevice && slot->device_id == device_id &&
-        slot->device != nullptr) {
-      destroy_reclaimed_slot(slot, 0, &to_free);
-      it = retired_slots_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  for (auto it = device_free_.begin(); it != device_free_.end();) {
-    Slot* slot = it->second;
-    if (slot->device_id == device_id && slot->device != nullptr) {
-      destroy_reclaimed_slot(slot, slot->generation, &to_free);
-      it = device_free_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  if (DeviceAllocator* allocator = device_allocator(device_id)) {
-    for (void* ptr : to_free) {
-      allocator->deallocate(ptr);
     }
   }
 }
@@ -1034,7 +954,8 @@ compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta
 }
 
 const std::byte* block_payload_read(const compression::CompressedBlock& block) {
-  if (!block.meta.payload_len && block.meta.representation == compqsim::compression::Representation::kZero) return nullptr;
+  if (!block.meta.payload_len && block.meta.representation == compression::Representation::kZero)
+    return nullptr;
   return MemoryManager::instance().host_read(block.payload, block.meta.payload_len);
 }
 

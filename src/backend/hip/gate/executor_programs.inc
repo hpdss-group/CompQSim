@@ -11,13 +11,13 @@ struct SparsePhases {
 };
 
 template <class Program>
-SparsePhases pack_sparse_phases(const Program& program) {
+SparsePhases pack_sparse_phases(const Program& program, std::uint32_t polarity) {
   SparsePhases terms{};
   for (unsigned t = 0; t < program.size; ++t) {
     const auto& term = program.terms[t];
     const auto mask = static_cast<std::uint32_t>(term.mask);
     if (!(program.skip_lo & (1u << t)))
-      terms.terms[terms.size++] = {mask | 0x80000000u, term.lo.x, term.lo.y};
+      terms.terms[terms.size++] = {mask | polarity, term.lo.x, term.lo.y};
     if (!(program.skip_hi & (1u << t)))
       terms.terms[terms.size++] = {mask, term.hi.x, term.hi.y};
   }
@@ -48,7 +48,8 @@ __global__ void sparse_phase_kernel(ComplexView amps, SparsePhases terms,
       values[t] = read_amp<Streaming, Layout>(amps, index);
     }
   }
-  const auto x = k | 0x80000000u;
+  // This bit varies within the tile but is absent from every phase mask.
+  const auto x = k | (Packed ? 1u : high);
   for (unsigned j = 0; j < terms.size; ++j) {
     const auto& term = terms.terms[j];
     if (__builtin_parity(x & term.mask)) {
@@ -120,16 +121,16 @@ void launch_phase_program(ComplexView amps, std::size_t dim, const PhaseProgram&
   std::uint64_t unused = free_bits & ~std::uint64_t{63};
   const auto active = ~0u >> (32 - program.size);
   // The extra predicate work is bounded by a quarter of the original
-  // term count. The phase masks and their inverses share bit 31.
+  // term count. A free tile axis encodes inverted predicates.
   const auto dense = unsigned(__builtin_popcount(active & ~(program.skip_lo | program.skip_hi)));
-  if (program.size >= 3 && dim >= 4 * kBlockThreads && dim <= (std::uint64_t{1} << 31) &&
+  if (program.size >= 3 && dim >= 4 * kBlockThreads && dim <= (std::uint64_t{1} << 32) &&
       program.size + dense <= SparsePhases::capacity && 4 * dense <= program.size) {
     const bool packed = Layout == WorkspaceLayout::kAoS && (free_bits & 1) &&
                         reinterpret_cast<std::uintptr_t>(amps.aos) % alignof(float4) == 0;
     if (packed || unused) {
-      const auto terms = pack_sparse_phases(program);
       auto available = static_cast<std::uint32_t>(unused) | (packed ? 1u : 0u);
       const auto high = 1u << (31 - __builtin_clz(available));
+      const auto terms = pack_sparse_phases(program, packed ? 1u : high);
       available ^= high;
       if (available && program.size >= 6) {
         const auto low = packed ? 1u : 1u << (31 - __builtin_clz(available));
@@ -334,7 +335,7 @@ __device__ __forceinline__ void shared_phases(const SharedPhaseMix& p, unsigned 
 template <unsigned W>
 __device__ __forceinline__ void apply_tile(const SharedPhaseMix& p, std::uint64_t base, float2* t) {
   static_assert(W == 2);
-  const auto x = std::uint32_t(base) | 0x80000000u;
+  const auto x = std::uint32_t(base | p.partner);
   shared_phases(p, 0, p.before, x, t);
   apply_rotation(p.rotation, t[0], t[1]);
   apply_rotation(p.rotation, t[2], t[3]);
@@ -521,7 +522,7 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
         program.partner = p.partner;
         program.rotation = p.rotation;
         program.before = p.before;
-        program.phases = pack_sparse_phases(p);
+        program.phases = pack_sparse_phases(p, static_cast<std::uint32_t>(p.partner));
         mix_run_kernel<Streaming, Layout, 2><<<fusion_blocks(dim / 4), threads, 0, stream>>>(
             amps, dim, program, p.rotation.mask | p.partner);
         hip_check(hipGetLastError(), "shared phase mix launch");
@@ -543,12 +544,16 @@ void launch_tile(ComplexView amps, std::size_t dim, const Program& p, hipStream_
   return;
 }
 
-template <bool Streaming, WorkspaceLayout Layout>
-void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gates, std::size_t count,
-                      hipStream_t stream, GatePlanHitCounters* plan_hits) {
+// Walk the very same selectors for planning, in quarter-workspace passes.
+// The planning instantiation submits nothing and cannot affect telemetry.
+template <bool Streaming, WorkspaceLayout Layout, bool Estimate = false>
+std::uint64_t apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gates,
+                              std::size_t count, hipStream_t stream, GatePlanHitCounters* plan_hits) {
+  std::uint64_t traffic = 0;
   constexpr unsigned low_mask = Layout == WorkspaceLayout::kAoS ? 7 : 15;
   const auto emit = [&](const auto& plan, std::size_t) {
-    launch_tile<Streaming, Layout>(amps, dim, plan, stream, plan_hits);
+    if constexpr (Estimate) traffic += 4;
+    else launch_tile<Streaming, Layout>(amps, dim, plan, stream, plan_hits);
   };
   std::size_t next_rotation = 0;
   for (std::size_t i = 0; i < count; ++i) {
@@ -564,8 +569,11 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         if (length) {
           const auto extra = select_mix(gates + i + length, count - i - length, &program, emit, low_mask, dim);
           if (!extra) {
-            hit_plan(kHitPhase, plan_hits);
-            launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
+            if constexpr (Estimate) traffic += 4;
+            else {
+              hit_plan(kHitPhase, plan_hits);
+              launch_phase_program<Streaming, Layout>(amps, dim, program, stream);
+            }
           }
           i += length + extra - 1;
           continue;
@@ -574,24 +582,20 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
       // Leave a whole X/CX run preceding a rotation available to the phase
       // matcher. A run longer than the phase lookahead cannot be claimed by
       // it (its scan stops at the lookahead), so fuse such a run from the
-      // first gate in lookahead-bounded segments -- each segment uses the
-      // same bounded rescans as a short run -- instead of executing the
+      // first gate in lookahead-bounded segments instead of executing the
       // excess singly while the remaining run shrinks to the lookahead.
       // Within the lookahead the phase attempt above already had first
       // refusal and only declines when no diagonal prefix closes in the
-      // window, so a declined match fuses the permutation prefix now
-      // (even when the next gate is a phase rotation) instead of
-      // stranding the tail before it; the suffix is reconsidered from
-      // the new position.
+      // window, so a declined match fuses the permutation prefix now.
       const bool long_run = pure > PhaseProgram::lookahead;
       if (pure >= min_permutation &&
           (long_run || (pure <= PhaseProgram::lookahead &&
                         (pure > 2 || next_rotation == count ||
                          !mix_rotation(gates[next_rotation].type))))) {
         const auto segment = long_run ? PhaseProgram::lookahead : pure;
-        if (const auto n =
-                launch_permutation<Streaming, Layout>(amps, dim, gates + i, segment, stream)) {
-          hit_plan(kHitPermutation, plan_hits);
+        if (const auto n = launch_permutation<Streaming, Layout, Estimate>(
+                amps, dim, gates + i, segment, stream, traffic)) {
+          if constexpr (!Estimate) hit_plan(kHitPermutation, plan_hits);
           i += n - 1;
           continue;
         }
@@ -603,6 +607,12 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         i += n - 1;
         continue;
       }
+    }
+    if constexpr (Estimate) {
+      const bool half = g.type == GateType::CX || g.type == GateType::SWAP ||
+          (phase_rotation(g.type) && g.type != GateType::RZ && g.type != GateType::I);
+      traffic += g.type == GateType::CZ ? 1 : (half ? 2 : 4);
+      continue;
     }
     hit_plan(kHitSingle, plan_hits);
     switch (g.type) {
@@ -678,5 +688,5 @@ void apply_gates_impl(ComplexView amps, std::size_t dim, const PreparedGate* gat
         break;
     }
   }
+  return traffic;
 }
-

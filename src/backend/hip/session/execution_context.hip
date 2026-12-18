@@ -27,6 +27,7 @@
 #include <hip/hip_runtime.h>
 
 #include "backend/execution_context.hpp"
+#include "backend/gate_group.hpp"
 #include "backend/hip/gate/executor.hpp"
 #include "backend/hip/complex_view.hpp"
 #include "backend/reload_block.hpp"
@@ -59,15 +60,62 @@ namespace {
 
 using namespace context_planning;
 
-constexpr unsigned kAuditThreads = 256;
+// Idle memory buys the same amount of physical and quota headroom. Live
+// packets and unused segments of a partly leased page remain fully charged.
+struct DeviceAdmission {
+  std::uint64_t occupied, budget, reclaimable, room;
+  bool fits(std::uint64_t required) const noexcept { return required <= room; }
+};
+
+DeviceAdmission device_admission(const Options& options) {
+  auto& pool = memory::MemoryManager::instance();
+  const auto occupied = pool.device_occupied_bytes(options.device_id);
+  const auto idle = pool.reclaimable_bytes(options.device_id);
+  const auto budget = options.device_memory_budget_mb
+      ? std::uint64_t(options.device_memory_budget_mb) << 20
+      : std::numeric_limits<std::uint64_t>::max();
+  std::size_t free = 0, total = 0;
+  hip_check(hipMemGetInfo(&free, &total), "query workspace capacity");
+  const memory::DeviceUsage retained{occupied - idle, budget};
+  return {occupied, budget, idle,
+          std::min(retained.room_bytes(), memory::physical_room(free + idle, total))};
+}
+
+struct PacketCopies {
+  struct Copy {
+    const unsigned char* src;
+    unsigned char* dst;
+    std::uint32_t bytes;
+  } items[backend::hip::PlanarCodec::kNativeBatchBlocks];
+};
+
+__global__ void copy_packets(PacketCopies copies) {
+  const auto item = copies.items[blockIdx.y];
+  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const auto stride = gridDim.x * blockDim.x;
+  if ((reinterpret_cast<std::uintptr_t>(item.src) | reinterpret_cast<std::uintptr_t>(item.dst)) & 15u) {
+    for (auto i = tid; i < item.bytes; i += stride) item.dst[i] = item.src[i];
+    return;
+  }
+  const auto* src = static_cast<const unsigned char*>(__builtin_assume_aligned(item.src, 16));
+  auto* dst = static_cast<unsigned char*>(__builtin_assume_aligned(item.dst, 16));
+  for (auto i = tid; i < item.bytes / 16; i += stride)
+    __builtin_memcpy(dst + 16 * i, src + 16 * i, 16);
+  if (tid < item.bytes % 16) {
+    const auto i = item.bytes - 1 - tid;
+    dst[i] = src[i];
+  }
+}
 
 template <WorkspaceLayout Layout>
 __global__ void audit_energy_kernel(backend::hip::ConstComplexView input,
                                     std::uint64_t count, double* out) {
   __shared__ double shared[kAuditThreads];
   double local = 0.0;
-  for (std::uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
-       i += gridDim.x * blockDim.x) {
+  const std::uint64_t step =
+      static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
+  for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += step) {
     const auto v = backend::hip::load<Layout>(input, i);
     local += double(v.x) * v.x + double(v.y) * v.y;
   }
@@ -91,37 +139,66 @@ class HipExecutionContext : public ExecutionContext {
 
 }  // namespace
 
+std::uint64_t native_stage_traffic(const Stage& stage, const StateLayout& layout,
+                                   std::uint64_t prior_mixing) {
+  BlockGroupIterator groups(layout, stage.inner);
+  std::complex<double> phase{1., 0.};
+  const PreparedGateGroup prepared(stage, layout.block_qubits, &phase);
+  std::uint64_t selectors = 0;
+  for (const auto& op : stage.ops)
+    for (auto bit : op.select_bits)
+      if (bit != kNoSelectBit && (prior_mixing & (std::uint64_t{1} << bit)))
+        selectors |= std::uint64_t{1} << groups.outer_bit_position(bit);
+
+  // Each group covers 1/group_count of the state. Average over the distinct
+  // selectors, using four complementary pairs if there are more than eight.
+  std::uint64_t traffic = 0;
+  const auto visit = [&](std::uint64_t group) {
+    prepared.submit(groups, group, [&](const PreparedGate* gates, std::size_t n, unsigned width) {
+      traffic += backend::hip::fused_gate_traffic(gates, n, width);
+    });
+  };
+  if (__builtin_popcountll(selectors) <= 3) {
+    for (auto set = selectors;; set = (set - 1) & selectors) {
+      visit(set);
+      if (!set) break;
+    }
+    return traffic * (8 >> __builtin_popcountll(selectors));
+  }
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto sample = (i * 0x9e3779b97f4a7c15ULL) & selectors;
+    visit(sample);
+    visit(selectors ^ sample);
+  }
+  return traffic;
+}
+
+NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
+  hip_check(hipSetDevice(options.device_id), "select device for group planning");
+  const auto room = device_admission(options).room;
+  const std::uint32_t b = options.block_qubits ? options.block_qubits : 16;
+  ExecutionPlan block;
+  block.layout = StateLayout(b, b);
+  const auto profile = context_planning::estimate_context_profile(
+      options, block, backend::hip::PlanarCodec::kNativeBatchBlocks, norm_audit, 1, nullptr);
+  const auto fixed = profile.device_bytes(false) - profile.workspace_bytes;
+  return {room > fixed ? room - fixed : 0,
+          backend::hip::orbit_alias::Trial::estimate_device_bytes(
+              1, 0, static_cast<std::size_t>(std::uint64_t{1} << b)),
+          sizeof(backend::hip::orbit_reload::BatchItem)};
+}
+
 ContextMemoryEstimate estimate_context_memory(
     const Options& options, const ExecutionPlan& plan,
     const ContextMemorySnapshot& snapshot, bool norm_audit,
     const std::vector<pauli_orbit::Mask>* orbit_masks) {
+  const auto allocation = select_context_allocation(
+      options, plan, context_geometry(plan), norm_audit, snapshot.rank_count, orbit_masks,
+      [&](std::uint64_t total) { return total <= snapshot.device_room_bytes; },
+      [&](std::uint64_t total) { return total <= snapshot.host_room_bytes; });
   ContextMemoryEstimate result;
-  const auto geometry = context_geometry(plan);
-  const std::uint32_t b = geometry.block_qubits;
-  const std::uint64_t block_amplitudes = geometry.block_amplitudes;
-  const bool lossy = (options.codec == "native");
-  // 房间全部来自调用方显式快照;未绑定设备时为总预算合法性上界(见头注释)。
-  const std::uint64_t device_room = snapshot.device_room_bytes;
-  const std::uint64_t host_room = snapshot.host_room_bytes;
-
-  const std::uint64_t ws_amplitudes = geometry.ws_amplitudes;
-  const auto multigroup = plan_has_multigroup(plan, b);
-  const auto fits = [&](std::size_t width) {
-    const auto profile = estimate_context_profile(
-        options, plan, width, norm_audit, snapshot.rank_count, orbit_masks);
-    return profile.device_bytes(false) <= device_room &&
-           profile.host_bytes() <= host_room;
-  };
-  const std::size_t width = select_batch_width_for(
-      lossy, options.fidelity_error_budget, block_amplitudes, ws_amplitudes, fits);
-  const auto profile = estimate_context_profile(
-      options, plan, width, norm_audit, snapshot.rank_count, orbit_masks);
-  const bool second_bank = decide_second_bank(
-      lossy, options.fidelity_error_budget, multigroup, snapshot.rank_count == 1,
-      profile.workspace_bytes, profile.device_bytes(false),
-      [&](std::uint64_t total) { return total <= device_room; });
-  result.device_bytes = profile.device_bytes(second_bank);
-  result.host_bytes = profile.host_bytes();
+  result.device_bytes = allocation.profile.device_bytes(allocation.second_bank);
+  result.host_bytes = allocation.profile.host_bytes();
   return result;
 }
 

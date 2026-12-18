@@ -37,4 +37,12 @@ std::string device_physical_id(int) {
   throw std::runtime_error("compqsim: HIP backend not built; no device physical id");
 }
 
+NativePlanLimits native_plan_limits(const Options&, bool) {
+  throw std::runtime_error("compqsim: HIP backend not built; native plan limits unavailable");
+}
+
+std::uint64_t native_stage_traffic(const Stage&, const StateLayout&, std::uint64_t) {
+  throw std::runtime_error("compqsim: HIP backend not built; native stage traffic unavailable");
+}
+
 }  // namespace compqsim

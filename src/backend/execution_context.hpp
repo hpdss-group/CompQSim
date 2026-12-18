@@ -40,6 +40,26 @@ namespace compqsim {
 
 namespace pauli_orbit { struct Mask; }
 
+// Interleaved native planning with a common device budget across ranks. The context still admits the
+// selected plan against current physical memory and all caller quotas.
+struct NativePlanLimits {
+  std::uint64_t usable;  // after fixed scratch, before banks, aliases and packets
+  std::size_t metadata_per_block;
+  std::size_t reload_per_block = 0;
+  double exchange_multiplier = 1.;  // inter-rank MPI transfer cost relative to local PCIe spill
+
+  unsigned group_cap() const {
+    // Search ceiling only. Check actual banks and alias storage for each cut.
+    const auto amplitudes = usable / sizeof(std::complex<float>);
+    unsigned cap = kDefaultGroupQubits;
+    while ((amplitudes >> cap) > 1) ++cap;
+    return cap;
+  }
+};
+NativePlanLimits native_plan_limits(const Options& options, bool norm_audit);
+std::uint64_t native_stage_traffic(const Stage& stage, const StateLayout& layout,
+                                   std::uint64_t prior_mixing);
+
 // 显式编码结果:persist 系列的唯一输入。载荷来源(设备侧)保证存活至
 // persist 的最后一次读取完成;同一执行槽位至多一个未消费的临时编码
 // 结果(接口约束 —— persist 消费后来源方可复用)。

@@ -89,6 +89,7 @@ class GroupOperation {
   const Options* options_ = nullptr;
   ExecutionContext* context_ = nullptr;
   bool prefer_device_output_;
+  bool batch_allocations_ = false;
   std::vector<BlockId> ids_;
   std::vector<compression::CompressedBlock> outputs_;  // 租约持有(已提交 persist)
   std::uint64_t block_bytes_ = 0;

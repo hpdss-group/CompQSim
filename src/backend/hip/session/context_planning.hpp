@@ -16,6 +16,7 @@
 #include "backend/hip/codec/native_structure_codec.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/complex_view.hpp"
+#include "backend/pauli_orbit_plan.hpp"
 #include "backend/workspace_layout.hpp"
 #include "compression/block_format.hpp"
 
@@ -53,6 +54,7 @@ struct ContextMemoryProfile {
 struct ContextGeometry {
   std::uint32_t block_qubits = 0;
   std::uint64_t block_amplitudes = 0;
+  WorkspaceShape workspace{};
   std::uint32_t ws_qubits = 0;
   std::uint64_t ws_amplitudes = 0;
 };
@@ -63,16 +65,16 @@ inline ContextGeometry context_geometry(const ExecutionPlan& plan) {
   if (geometry.block_qubits >= 29)
     throw std::invalid_argument("compqsim: FP32 Raw block exceeds the u32 payload limit");
   geometry.block_amplitudes = std::uint64_t{1} << geometry.block_qubits;
-  geometry.ws_qubits = geometry.block_qubits;
-  for (const Stage& stage : plan.stages)
-    geometry.ws_qubits = std::max(
-        geometry.ws_qubits,
-        geometry.block_qubits + static_cast<std::uint32_t>(stage.inner.size()));
+  geometry.workspace = workspace_shape(plan);
+  geometry.ws_qubits = geometry.workspace.qubits;
   if (geometry.ws_qubits >= 61)
     throw std::invalid_argument("compqsim: workspace byte size overflows");
   geometry.ws_amplitudes = std::uint64_t{1} << geometry.ws_qubits;
   return geometry;
 }
+
+constexpr unsigned kAuditThreads = 256;
+constexpr unsigned kAuditMaxBlocks = 256;
 
 // 批宽选择的唯一搜索已抽到 batch_width_selection.hpp(不带设备核,
 // 宿主侧可单测);此处仅包含,不再定义。
@@ -203,8 +205,70 @@ inline ContextMemoryProfile estimate_context_profile(
             profile.structure_capacity, static_cast<unsigned>(block_amplitudes));
   }
   profile.pinned_host_bytes = raw_block_bytes * 4;
-  if (norm_audit) profile.diagnostic_device_bytes = sizeof(double);
+  if (norm_audit) profile.diagnostic_device_bytes = kAuditMaxBlocks * sizeof(double);
   return profile;
+}
+
+struct ContextAllocation {
+  ContextMemoryProfile profile;
+  std::size_t batch_width = 0;
+  bool second_bank = false;
+};
+
+// Preflight and construction must choose the same width and bank count for the
+// same room, while respecting plan.config.workspace across all block widths.
+template <class FitsDevice, class FitsHost>
+inline ContextAllocation select_context_allocation(
+    const Options& options, const ExecutionPlan& plan, const ContextGeometry& geometry,
+    bool norm_audit, std::size_t ranks, const std::vector<pauli_orbit::Mask>* orbit_masks,
+    FitsDevice fits_device, FitsHost fits_host) {
+  const bool lossy = (options.codec == "native");
+  const bool controlled = lossy && options.fidelity_error_budget > 0.0;
+  const auto mode = plan.config.workspace;
+  const bool overlap = controlled && geometry.workspace.max_groups > ranks &&
+                       mode != WorkspaceMode::kSingle;
+  if (mode == WorkspaceMode::kPipeline && !overlap)
+    throw std::invalid_argument("compqsim: pipeline requires consecutive groups per rank");
+
+  if (mode == WorkspaceMode::kPipeline) {
+    const auto fits_pipeline = [&](std::size_t width) {
+      const auto profile = estimate_context_profile(
+          options, plan, width, norm_audit, ranks, orbit_masks);
+      const auto base = profile.device_bytes(false);
+      return profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
+             fits_device(base + profile.workspace_bytes) &&
+             fits_host(profile.host_bytes());
+    };
+    const std::size_t width = select_batch_width_for(
+        lossy, options.fidelity_error_budget, geometry.block_amplitudes,
+        geometry.ws_amplitudes, fits_pipeline);
+    const auto profile = estimate_context_profile(
+        options, plan, width, norm_audit, ranks, orbit_masks);
+    const auto base = profile.device_bytes(false);
+    const bool second =
+        profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
+        fits_device(base + profile.workspace_bytes);
+    if (!second)
+      throw std::runtime_error("compqsim: planned pipeline exceeds current device capacity");
+    return {profile, width, true};
+  }
+
+  const auto fits_single = [&](std::size_t width) {
+    const auto profile = estimate_context_profile(
+        options, plan, width, norm_audit, ranks, orbit_masks);
+    return fits_device(profile.device_bytes(false)) && fits_host(profile.host_bytes());
+  };
+  const std::size_t width = select_batch_width_for(
+      lossy, options.fidelity_error_budget, geometry.block_amplitudes,
+      geometry.ws_amplitudes, fits_single);
+  const auto profile = estimate_context_profile(
+      options, plan, width, norm_audit, ranks, orbit_masks);
+  const auto base = profile.device_bytes(false);
+  const bool second =
+      overlap &&
+      profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
+      fits_device(base + profile.workspace_bytes);
+  return {profile, width, second};
 }
 
 }  // namespace context_planning

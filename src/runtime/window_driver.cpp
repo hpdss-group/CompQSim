@@ -350,7 +350,6 @@ void commit_stage(const StageCommitParams& params) {
 
   std::swap(state, candidate);
   controller.commit(quality);
-  communication::session_barrier();
   trial.cumulative_log_norm_lower = controller.used_log_norm_lower();
   trial.cumulative_log_norm_upper = controller.used_log_norm_upper();
   trial.certificate_lower = std::exp(controller.used_log_norm_lower()) *

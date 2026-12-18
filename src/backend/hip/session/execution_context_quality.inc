@@ -127,16 +127,17 @@
         alias.owner<<layout_b_,alias.local_xor,alias.parity,alias.phase,stream_),"reload orbit alias");
   }
 
-  std::size_t orbit_alias_batch_width() const override { return batch_width_; }
+  std::size_t orbit_alias_batch_width() const override {
+    return std::min(staging_->slot_bytes(), orbit_reload_items_.bytes) /
+           sizeof(backend::hip::orbit_reload::BatchItem);
+  }
 
   void apply_orbit_alias_batch(std::uint64_t first, const compression::OrbitAliasParams* aliases,
                                std::size_t count) override {
     using backend::hip::orbit_reload::BatchItem;
-    if (!count) return;
-    if (count==1) { apply_orbit_alias(first,*aliases); return; }
-    const auto bytes = count*sizeof(BatchItem);
-    if (bytes>orbit_reload_items_.bytes)
-      throw std::logic_error("compqsim: batched orbit alias workspace was not reserved");
+    if (count < 2 || count > orbit_alias_batch_width())
+      return ExecutionContext::apply_orbit_alias_batch(first, aliases, count);
+    const auto bytes = count * sizeof(BatchItem);
     std::vector<BatchItem> items;
     items.reserve(count);
     for (std::size_t i=0;i<count;++i) {
@@ -154,6 +155,17 @@
 
   void begin_compression_stage(const CompressionStageConfig& stage) override {
     const auto exact = stage.exact;
+    if (narrow_begin_ && stage.stage == narrow_begin_ && banks_->second_available() &&
+        ws_valid_amplitudes_ <= ws_amplitudes_ / 2) {
+      // Finished groups have joined both streams. Preserve two independent
+      // logical banks, including the correct plane stride for SoA.
+      banks_->fold();
+      --ws_qubits_;
+      ws_amplitudes_ /= 2;
+      ws_bytes_ /= 2;
+      narrow_begin_ = 0;
+      report_ledger();
+    }
     stage_fidelity::CertifiedStageLimits limits;
     limits.direction = stage.affine.direction;
     limits.slope = stage.affine.slope;
@@ -163,7 +175,7 @@
     budget_ledger_.begin_stage(limits, !exact);
     norm_audit_ = stage.norm_audit;
     if (norm_audit_ && audit_result_.data == nullptr)
-      audit_result_.allocate(sizeof(double));
+      audit_result_.allocate(kAuditMaxBlocks * sizeof(double));
     audit_stage_gate_before_energy_ = 0.0;
     audit_stage_gate_after_energy_ = 0.0;
     audit_gate_pending_ = false;

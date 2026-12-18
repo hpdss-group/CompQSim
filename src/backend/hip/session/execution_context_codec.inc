@@ -430,6 +430,7 @@
   void persist(const EncodedResult& result, std::byte* destination, std::uint64_t capacity) override {
     validate_persist(result, destination, capacity);
     if (result.meta.payload_len != 0) {
+      flush_packet_copies();
       [[maybe_unused]] const auto t0 = profile_now();
       staging_->download_wait(destination, result.meta.payload_len, result_source(result));
       if constexpr (kProfiling) {
@@ -437,7 +438,7 @@
         host_submit_ms_ += ms_since(t0);
       }
     }
-    result_consumed_ = true;
+    finish_persist();
   }
 
   void persist_to_device(const EncodedResult& result, void* destination,
@@ -445,11 +446,19 @@
     validate_persist(result, destination, capacity);
     if (result.meta.payload_len != 0) {
       [[maybe_unused]] const auto t0 = profile_now();
-      hip_check(hipMemcpyAsync(destination, result_source(result), result.meta.payload_len,
-                               hipMemcpyDeviceToDevice, stream_), "hipMemcpyAsync(D2D persist)");
+      if (layout_b_ <= 16 && (encode_window_.pending() || copy_count_) &&
+          result.from_encoded_io &&
+          result.meta.representation != compression::Representation::kRaw) {
+        packet_copies_.items[copy_count_++] = {
+            static_cast<const unsigned char*>(result_source(result)),
+            static_cast<unsigned char*>(destination), result.meta.payload_len};
+      } else {
+        hip_check(hipMemcpyAsync(destination, result_source(result), result.meta.payload_len,
+                                 hipMemcpyDeviceToDevice, stream_), "hipMemcpyAsync(D2D persist)");
+      }
       if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
     }
-    result_consumed_ = true;
+    finish_persist();
   }
 
   void persist_async(const EncodedResult& result, std::byte* destination,
@@ -466,20 +475,25 @@
     }
     // A zero packet consumes the token without any memcpy. Nonzero source
     // reads are now queued on the same stream that the next codec use waits on.
-    result_consumed_ = true;
+    finish_persist();
   }
 
   bool poll_persists() override { return staging_->poll_all_downloads(); }
+
+  void read_workspace_range(std::uint64_t first_amplitude, std::byte* output,
+                            std::uint64_t bytes) override {
+    if (first_amplitude > ws_valid_amplitudes_ ||
+        bytes > (ws_valid_amplitudes_ - first_amplitude) * sizeof(StateAmplitude))
+      throw std::invalid_argument("compqsim: workspace range read exceeds valid range");
+    if (bytes == 0) return;
+    if (output == nullptr) throw std::invalid_argument("compqsim: null workspace read output");
+    read_workspace_transfer(first_amplitude, output, bytes);
+  }
 
   void read_workspace(std::byte* output, std::uint64_t bytes) override {
     if (bytes > ws_bytes_) throw std::invalid_argument("compqsim: workspace read exceeds capacity");
     if (bytes == 0) return;
     if (output == nullptr) throw std::invalid_argument("compqsim: null workspace read output");
-    [[maybe_unused]] const auto t0 = profile_now();
     read_workspace_transfer(0, output, bytes);
-    if constexpr (kProfiling) {
-      stats_.bytes_d2h += bytes;
-      host_submit_ms_ += ms_since(t0);
-    }
   }
 

@@ -8,6 +8,7 @@
 #include <complex>
 #include <cstdint>
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -21,6 +22,7 @@
 #include "planner/plan_validation.hpp"
 #include "planner/planner.hpp"
 #include "support/circuit_compare.hpp"
+#include "runtime/schedule_cost.hpp"
 
 using compqsim::Circuit;
 using compqsim::CircuitBuilder;
@@ -610,4 +612,395 @@ TEST_CASE("validate_plan_against_circuit checks per-branch effect semantics",
     CHECK_THROWS_AS(validate_plan_against_circuit(circuit, bad),
                     std::invalid_argument);
   }
+}
+
+TEST_CASE("First-run pipeline exposes the producer handoff and the last drain") {
+  using compqsim::schedule_cost::pipeline_cost;
+  CHECK(pipeline_cost(1, 2, 10, 8, true) == 20);
+  CHECK(pipeline_cost(4, 2, 10, 8, true) == 68);
+  CHECK(pipeline_cost(4, 2, 1, 8, true) == 39.5);
+  CHECK(pipeline_cost(4, 2, 1, 8, false) == 42.5);
+  using compqsim::schedule_cost::active_run;
+  CHECK(active_run(0b1101, 0b1100, 0) == 1);
+  CHECK(active_run(0b1101, 0b1001, 0) == 2);
+  CHECK(active_run(0b1101, 0b1001, 0b1001) == 4);
+  CHECK(active_run(0b1101, 0b1101, 0) == 8);
+}
+
+TEST_CASE("Unaffordable cuts do not prune admissible multi-stage plans", "[planner]") {
+  CircuitBuilder cb(31);
+  for (unsigned layer = 0; layer < 3; ++layer)
+    for (unsigned i = 0; i < 31; ++i) cb.ry(.12, i);
+  const auto circuit = cb.build();
+  const auto p = plan(circuit, Options{}, 1, [](const ExecutionPlan& candidate) {
+    return compqsim::workspace_shape(candidate).qubits > 24
+               ? std::numeric_limits<double>::infinity() : double(candidate.stages.size());
+  }, 31);
+  CHECK(compqsim::workspace_shape(p).qubits <= 24);
+  CHECK(p.stages.size() > 2);
+}
+
+#if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("Tight scratch and exact persistence use one shared scheduling decision", "[planner]") {
+  CircuitBuilder cb(24);
+  cb.h(0);
+  const auto circuit = cb.build();
+  Options o;
+  o.group_qubits = 22;
+  const auto forced = compqsim::schedule_cost::select(circuit, o, 3, {0, 0});
+  CHECK(forced.config.workspace == compqsim::WorkspaceMode::kSingle);
+  o.fidelity_error_budget = 1e-14;
+  const auto p = plan(circuit, o, 1);
+  compqsim::schedule_cost::TrafficCache quotes;
+  const auto bank = std::uint64_t{8} << compqsim::workspace_shape(p).qubits;
+  const auto cost = compqsim::schedule_cost::estimate(circuit, p, {bank, 0}, o, 1, quotes);
+  CHECK(cost.workspace == compqsim::WorkspaceMode::kSingle);
+  // The only two nonzero amplitudes do not exempt any block from Raw persistence.
+  CHECK(cost.movement[0] == 8.);
+  CHECK(cost.movement[1] == 8.);
+}
+
+TEST_CASE("Resident plans use one bank and agree on the execution mode", "[planner]") {
+  CircuitBuilder cb(27);
+  for (unsigned i = 0; i < 27; ++i) cb.ry(.38, i);
+  const auto circuit = cb.build();
+  const Options o;
+  auto p = compqsim::schedule_cost::select(circuit, o, 1, {8ull << 30, 32});
+  REQUIRE(p.stages.size() == 1);
+  CHECK(p.config.workspace == compqsim::WorkspaceMode::kSingle);
+  p.config.workspace = static_cast<compqsim::WorkspaceMode>(255);
+  CHECK_THROWS_AS(compqsim::validate_plan_for_execute(p, p.layout, o), std::invalid_argument);
+}
+
+TEST_CASE("Native search compares resident and streamed plans within per-rank memory", "[planner]") {
+  for (unsigned n : {26u, 31u, 32u, 35u}) {
+    CircuitBuilder cb(n);
+    for (unsigned layer = 0; layer < 4; ++layer)
+      for (unsigned i = 0; i < n; ++i) cb.ry(.12, i);
+    const auto circuit = cb.build();
+    const auto bank = std::uint64_t{8} << n;
+    const auto choose = [&](std::uint64_t bytes, int ranks) {
+      auto p = compqsim::schedule_cost::select(circuit, Options{}, ranks, {bytes, 32});
+      compqsim::validate_plan_against_circuit(circuit, p);
+      return compqsim::workspace_shape(p).qubits;
+    };
+    CHECK(choose(bank * 3 / 2, 1) == n);
+    CHECK(choose(bank - 1, 1) < n);
+    CHECK(choose(bank * 2, 2) <= n - 1);
+    CHECK(choose(bank * 2, 3) <= n - 2);
+  }
+}
+
+TEST_CASE("Single-bank plans cannot claim overlap even with consecutive active groups", "[planner]") {
+  CircuitBuilder cb(32);
+  for (unsigned i = 0; i < 32; ++i) cb.ry(0.313, i);
+  // Fill both stages to peak width so the second bank cannot be folded
+  // before dense output is produced.
+  for (unsigned i = 16; i < 28; ++i) cb.ry(0.23, i);
+  const auto circuit = cb.build();
+  Options options;
+  options.group_qubits = 30;
+  for (unsigned ranks : {1u, 2u, 3u}) {
+    const auto p = plan(circuit, options, ranks);
+    const auto bank = std::uint64_t{8} << compqsim::workspace_shape(p).qubits;
+    compqsim::schedule_cost::TrafficCache quotes;
+    const auto estimate = [&](std::uint64_t room) {
+      return compqsim::schedule_cost::estimate(circuit, p, {room, 0}, options, ranks, quotes);
+    };
+    CHECK_FALSE(std::isfinite(estimate(bank - 1).work));
+    CHECK(std::isfinite(estimate(bank).work));
+    CHECK(estimate(2 * bank - 1).workspace == compqsim::WorkspaceMode::kSingle);
+    const auto dual = estimate(2 * bank + (std::uint64_t{8} << 32));
+    CHECK(dual.workspace == compqsim::WorkspaceMode::kPipeline);
+    CHECK(estimate(2 * bank - 1).work > dual.work);
+    // Two workspaces physically fit but leave no room for dense packets.
+    CAPTURE(ranks);
+    CHECK(estimate(2 * bank).workspace == compqsim::WorkspaceMode::kSingle);
+  }
+}
+#endif
+
+TEST_CASE("Local aliases span multiple grid rows without reserving an entire wide owner", "[planner]") {
+  using namespace compqsim::pauli_orbit;
+  for (unsigned inner : {15u, 16u, 17u, 20u}) {
+    ExecutionPlan p;
+    p.layout = compqsim::StateLayout(17 + inner, 16);
+    p.stages.resize(2);
+    p.stages.front().inner = {16};
+    auto& wide = p.stages.back().inner;
+    for (unsigned q = 16; q < 16 + inner; ++q) wide.push_back(q);
+    const auto flip = std::uint64_t{1} << (15 + inner);
+    const std::vector<Mask> masks{{flip, 0, 0, true}, {flip, 0, 0, true}};
+    for (int ranks : {1, 2, 3}) {
+      const auto decision = decide_stage_schedule(
+          p.layout, wide, masks.back(), ranks, compqsim::ExecutorPolicy::kRoundRobin, true);
+      CHECK(decision.trial_active);
+      CHECK_FALSE(decision.schedule.pair);
+      CHECK(decision.slot_xor == (flip >> 16));
+      const auto req = alias_workspace_requirement(p, compqsim::workspace_shape(p), ranks, &masks);
+      const auto groups0 = std::uint64_t{1} << inner;
+      const auto pairs0 = groups0 / 2;
+      const bool stage0_pairs =
+          pairs0 >= static_cast<std::uint64_t>(ranks) &&
+          2 * ((pairs0 + ranks - 1) / ranks) <= (groups0 + ranks - 1) / ranks;
+      CHECK(req.slots == (std::size_t{1} << inner));
+      CHECK(req.owner_snapshot == stage0_pairs);
+      CHECK(req.storage_blocks == (stage0_pairs ? 2u : 1u));
+      CHECK(req.reload_blocks == (stage0_pairs ? req.slots : 0u));
+    }
+  }
+}
+
+TEST_CASE("Alias admission reserves owners and only later reloads across ranks", "[planner]") {
+  using namespace compqsim::pauli_orbit;
+  ExecutionPlan p;
+  p.layout = compqsim::StateLayout(22, 16);
+  p.stages.resize(3);
+  p.stages[0].inner = {16};
+  p.stages[1].inner = {16, 17, 18};
+  p.stages[2].inner = {16, 17, 18, 19};
+  const auto workspace = compqsim::workspace_shape(p);
+  std::vector<Mask> masks{{1u << 18, 0, 0, true}, {1u << 16, 0, 0, true}};
+  const auto single = alias_workspace_requirement(p, workspace, 1, &masks);
+  CHECK(single.slots == 8);
+  CHECK(single.owner_snapshot);
+  CHECK(single.storage_blocks == 2);
+  CHECK(single.reload_blocks == 16);
+  for (unsigned ranks : {2, 3, 5}) {
+    const auto remote = alias_workspace_requirement(p, workspace, ranks, &masks);
+    // Stage 0 has 32 groups (16 pairs >= ranks): even ranks (2) pair on GPU;
+    // odd ranks (3, 5) skip pairing when 2*ceil(16/R) > ceil(32/R), while
+    // Stage 1 always has in-group local pairs (storage = 1).
+    const bool stage0_pairs = 2 * ((16 + ranks - 1) / ranks) <= (32 + ranks - 1) / ranks;
+    CHECK(remote.slots == 8);
+    CHECK(remote.owner_snapshot == stage0_pairs);
+    CHECK(remote.storage_blocks == (stage0_pairs ? 2u : 1u));
+    CHECK(remote.reload_blocks == 16);
+  }
+  const std::vector<Mask> cross_only{{1u << 18, 0, 0, true}, {}};
+  for (unsigned ranks : {2, 3, 5}) {
+    const auto remote = alias_workspace_requirement(p, workspace, ranks, &cross_only);
+    const bool stage0_pairs = 2 * ((16 + ranks - 1) / ranks) <= (32 + ranks - 1) / ranks;
+    CHECK(remote.slots == (stage0_pairs ? 2u : 0u));
+    CHECK(remote.owner_snapshot == stage0_pairs);
+    CHECK(remote.storage_blocks == (stage0_pairs ? 2u : 0u));
+    CHECK(remote.reload_blocks == (stage0_pairs ? 16u : 0u));
+  }
+  masks = {{}, {}, {1u << 17, 0, 0, true}};
+  const auto last = alias_workspace_requirement(p, workspace, 2, &masks);
+  CHECK(last.slots == 16);
+  CHECK_FALSE(last.owner_snapshot);
+  CHECK(last.storage_blocks == 1);
+  CHECK(last.reload_blocks == 0);
+}
+
+TEST_CASE("First-run scheduling prices movement and work on one scale") {
+  using namespace compqsim::schedule_cost;
+  CHECK(price({100, {0, 0}}) == 100.);
+  CHECK(price({100, {1, 2}}) == 130.);
+  CHECK(price({120, {0, 0}}) < price({100, {1, 2}}));
+  CHECK(price({100, {0, 0}, 0., compqsim::WorkspaceMode::kAuto, {1, 2}}) == 130.);
+  CHECK(wide_price({80., {}, 40., compqsim::WorkspaceMode::kAuto, {1., 1.}}, {100., {}, 30.}) >
+        price({100., {}, 30.}));
+}
+
+TEST_CASE("Wide cuts must pay for extra gate traffic on newly active groups", "[planner]") {
+  using namespace compqsim::schedule_cost;
+  const Cost streamed{100., {}, 30.};
+  CHECK(wide_price({96., {}, 40.}, streamed) > price(streamed));
+  CHECK(wide_price({93., {}, 40.}, streamed) < price(streamed));
+  CHECK(wide_price({80., {}, 40.}, streamed) < price(streamed));
+  CHECK(wide_price({99., {}, 25.}, streamed) == 99.);
+  CHECK(wide_price({80., {1., 1.}, 40.}, streamed) > price(streamed));
+}
+
+TEST_CASE("Capacity counts scratch separately and spills are paid on transfer", "[planner]") {
+  const compqsim::NativePlanLimits small{0, 32}, full{64ull << 30, 32};
+  CHECK(small.group_cap() == 22);
+  CHECK(full.group_cap() == 33);
+  for (unsigned width : {24u, 29u, 31u, 32u, 35u, 60u}) {
+    const auto bytes = std::uint64_t{8} << width;
+    const compqsim::NativePlanLimits exact{bytes, 32}, short_one{bytes - 1, 32};
+    CHECK(exact.group_cap() == width);
+    CHECK(short_one.group_cap() == width - 1);
+  }
+  compqsim::schedule_cost::Residency pool;
+  CHECK(pool.advance(8, 2, 10, 0) == 0);
+  CHECK(pool.advance(8, 2, 10, 0) == 0);
+  CHECK(pool.advance(8, 2, 8, 0) == 2);
+  CHECK(pool.advance(0, 0, 12, 0) == 2);
+  CHECK(pool.advance(0, 0, 12, 16) == 4);
+  CHECK(pool.on_host == 0);
+}
+
+TEST_CASE("First-run support projects affine constraints onto storage blocks") {
+  using namespace compqsim::schedule_cost;
+  Support state(32);
+  const auto feed = [&](const Circuit& c) {
+    for (const auto& g : c.ops) state.apply(g);
+    return state.shape(16);
+  };
+  const auto pair = feed(CircuitBuilder(32).h(0).cnot(0, 17).cnot(17, 31).build());
+  CHECK(pair.block_bits == 1);
+  CHECK(pair.within_bits == 0);
+  CHECK(pair.real);
+  CHECK(state.projected_bits(1ull | (1ull << 17)) == 1);
+  CHECK(state.projected_bits(1ull | (1ull << 17) | (1ull << 31)) == 0);
+  const double pi = std::acos(-1.);
+  const auto reset = feed(CircuitBuilder(32).cnot(17, 31).cnot(0, 17).u3(pi/2, 0., pi, 0).build());
+  CHECK(reset.block_bits + reset.within_bits == 0);
+  const auto rotation = feed(CircuitBuilder(32).ry(0.31, 1).swap(1, 21).build());
+  CHECK(rotation.block_bits == 1);
+  CHECK(rotation.within_bits == 0);
+  CHECK(rotation.log_variance > 0.);
+  CHECK(rotation.real);
+  const auto phased = feed(CircuitBuilder(32).rz(0.7, 21).build());
+  CHECK_FALSE(phased.real);
+  CHECK(phased.block_bits == 1);
+  Support broadcast(32);
+  for (const auto& op : CircuitBuilder(32).h(0).h(1).cnot(0, 1).build().ops)
+    broadcast.apply(op);
+  CHECK(broadcast.shape(2).constant);
+  CHECK_FALSE(broadcast.shape(3).constant);
+}
+
+TEST_CASE("Packet pages account for rank ownership, workspace and pool reuse", "[planner]") {
+  const compqsim::schedule_cost::PacketModel model{.001};
+  const auto slot = static_cast<std::uint64_t>(model.estimate({0, 16, true}, 16, false, false, true).group);
+  const auto room = 8 * slot;
+  CHECK(model.allow_pages({0, room}, 0, 8));
+  CHECK(model.allow_pages({room, room}, room, 8));
+  CHECK_FALSE(model.allow_pages({room, room}, room - 1, 8));
+  CHECK_FALSE(model.allow_pages({0, room}, 0, 16));
+  CHECK_FALSE(model.allow_pages({room, room - 1}, 0, 1));
+}
+
+TEST_CASE("First-run footprint separates slots and replaceable packets") {
+  using namespace compqsim::schedule_cost;
+  const PacketModel model{1e-4};
+  const auto one = model.estimate({0, 0, true}, 27, false, false, false);
+  CHECK(one.resident > 0.);
+  CHECK(one.temporary == 0.);
+  CHECK(model.estimate({1, 0, true}, 27, true, true, true).temporary > 0.);
+  const auto dense = model.estimate({16, 16, false}, 27, false, false, false);
+  const auto real = model.estimate({16, 16, true}, 27, false, false, false);
+  const auto paired = model.estimate({16, 16, false}, 27, true, true, false);
+  CHECK(real.resident < dense.resident);
+  CHECK(paired.resident * 2 == dense.resident);
+}
+
+TEST_CASE("A plan objective can move a cut within an unchanged width") {
+  Options opts;
+  opts.block_qubits = 16;
+  opts.group_qubits = 24;
+  CircuitBuilder cb(32);
+  for (unsigned q = 16; q < 32; ++q) cb.h(q).rz(.125, 0);
+  const auto input = cb.build();
+  const auto pick = [&](std::size_t target) {
+    return plan(input, opts, 1, [=](const ExecutionPlan& candidate) {
+      return candidate.stages.size() == 2 && candidate.stages.front().last_op == target ? 0. : 1.;
+    });
+  };
+  CHECK(pick(15).stages.front().last_op == 15);
+  CHECK(pick(16).stages.front().last_op == 16);
+}
+
+TEST_CASE("Large native plans balance the tail at fixed stage count", "[planner]") {
+  Options opt;
+  opt.block_qubits = 16;
+  opt.group_qubits = 30;
+  CircuitBuilder builder(34);
+  builder.rz(0.1, 33);
+  for (unsigned q = 16; q < 34; ++q) builder.h(q);
+  const auto circuit = builder.cnot(33, 0).build();
+  const auto score = [](const ExecutionPlan& p) { return double(p.stages.size()); };
+  const auto balanced = plan(circuit, opt, 1, score);
+  REQUIRE(balanced.stages.size() == 2);
+  CHECK(balanced.stages[0].inner.size() == 9);
+  CHECK(balanced.stages[1].inner.size() == 9);
+  CHECK(balanced.stages[0].first_op == 0);
+  CHECK(balanced.stages.back().last_op == circuit.ops.size());
+  CHECK(plan(CircuitBuilder(34).z(32).build(), opt, 1, score).stages.size() == 1);
+  CHECK(plan(CircuitBuilder(34).id(33).build(), opt, 1, score).stages.empty());
+  const auto greedy = plan(circuit, opt, 2);
+  REQUIRE(greedy.stages.size() == 2);
+  CHECK(greedy.stages.front().inner.size() == 14);
+  CHECK(greedy.stages.back().inner.size() == 4);
+}
+
+TEST_CASE("Native group planning depends on the workspace, not the full-state bit count", "[planner]") {
+  Options opt;
+  opt.block_qubits = 16;
+  opt.group_qubits = 30;
+  for (unsigned n : {35u, 36u, 40u, 48u, 60u, 63u}) {
+    CircuitBuilder builder(n);
+    for (unsigned q = n - 18; q < n; ++q) builder.h(q);
+    const auto p = plan(builder.build(), opt, 1, [](const ExecutionPlan&) { return 1.; });
+    REQUIRE(p.stages.size() == 2);
+    for (const auto& stage : p.stages) {
+      REQUIRE(stage.inner.size() == 9);
+      const compqsim::BlockGroupIterator it(p.layout, stage.inner);
+      const auto last = it.block_id(it.group_count() - 1, it.blocks_per_group() - 1);
+      CHECK(last == p.layout.num_blocks() - 1);
+    }
+    CHECK(p.stages.back().inner.back() == n - 1);
+  }
+}
+
+
+TEST_CASE("An in-memory plan can split when sparse groups cost less", "[planner]") {
+  CircuitBuilder builder(27);
+  for (unsigned q = 16; q < 27; ++q) builder.h(q);
+  builder.barrier({16, 26});
+  for (unsigned q = 16; q < 27; ++q) builder.h(q);
+  const auto c = builder.build();
+  Options opt;
+  const auto sparse = [](const ExecutionPlan& p) {
+    return p.stages.size() == 4 ? 0. : 1.;
+  };
+  const auto dense = [](const ExecutionPlan& p) { return double(p.stages.size()); };
+  const auto one = plan(c, opt, 1, dense, 30);
+  REQUIRE(one.stages.size() == 1);
+  CHECK(one.stages.front().inner.size() == 11);
+  const auto split = plan(c, opt, 1, sparse, 30);
+  REQUIRE(split.stages.size() == 4);
+  for (const auto& s : split.stages) CHECK(s.inner.size() < 11);
+  const auto capped = plan(c, opt, 1, dense, 23);
+  for (const auto& s : capped.stages) CHECK(s.inner.size() <= 7);
+  opt.group_qubits = 27;
+  CHECK(plan(c, opt, 1, sparse, 30).stages.size() == 1);
+}
+
+TEST_CASE("Adaptive widths leave enough groups for peers without changing explicit caps",
+          "[planner][distributed]") {
+  CircuitBuilder cb(32);
+  for (unsigned q = 16; q < 32; ++q) cb.h(q);
+  const auto c = cb.build();
+  Options opt;
+  const auto score = [](const ExecutionPlan& p) { return double(p.stages.size()); };
+  const auto p = plan(c, opt, 5, score, 30);
+  CHECK(p.config.group_qubits == 29);
+  for (const auto& stage : p.stages)
+    CHECK(compqsim::BlockGroupIterator(p.layout, stage.inner).group_count() >= 5);
+  CHECK(plan(c, opt, 5, score, 25).config.group_qubits == 25);
+  opt.group_qubits = 23;
+  CHECK(plan(c, opt, 5, score, 30).config.group_qubits == 23);
+}
+
+TEST_CASE("Traffic forecast follows the round-robin owner across cuts", "[planner][distributed]") {
+  using compqsim::schedule_cost::moved_fraction;
+  // Compare the bit formula to actual owner changes, including short groups.
+  for (unsigned ranks : {1u, 2u, 4u, 8u})
+    for (unsigned a = 0; a < 16; ++a)
+      for (unsigned b = 0; b < 16; ++b) {
+        const auto owner = [&](unsigned mask, unsigned id) {
+          unsigned group = 0;
+          for (unsigned bit = 1; mask; bit <<= 1, mask &= mask - 1)
+            if (id & (mask & -mask)) group |= bit;
+          return group % ranks;
+        };
+        unsigned moved = 0;
+        for (unsigned id = 0; id < 16; ++id) moved += owner(a, id) != owner(b, id);
+        CHECK(moved_fraction(a, b, ranks) == moved / 16.);
+      }
 }

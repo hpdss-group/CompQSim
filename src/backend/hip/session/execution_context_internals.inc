@@ -1,6 +1,32 @@
 // HipExecutionContext 分节片段:容量准入、账本发布、编解码器保障、槽位视图、资源释放、统一窗口结算与状态成员。
 // 由 execution_context.hip 在类体内按序包含,不可独立包含。
  private:
+  PacketCopies packet_copies_{};
+  unsigned copy_count_ = 0;
+
+  void finish_persist() {
+    // The last slot can also be Zero, Raw or spilled to host. Enqueue all
+    // preceding device writes before this window's scratch can be reused.
+    if (!encode_window_.pending() || copy_count_ == std::size(packet_copies_.items))
+      flush_packet_copies();
+    result_consumed_ = true;
+  }
+
+  void flush_packet_copies() {
+    if (!copy_count_) return;
+    [[maybe_unused]] const auto t0 = profile_now();
+    if (copy_count_ == 1) {
+      const auto& c = packet_copies_.items[0];
+      hip_check(hipMemcpyAsync(c.dst, c.src, c.bytes, hipMemcpyDeviceToDevice, stream_),
+                "hipMemcpyAsync(single packet)");
+    } else {
+      hipLaunchKernelGGL(copy_packets, dim3(8, copy_count_), dim3(256), 0, stream_, packet_copies_);
+      hip_check(hipGetLastError(), "batch packet persist");
+    }
+    copy_count_ = 0;
+    if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
+  }
+
   static std::uint64_t checked_sum(std::uint64_t a, std::uint64_t b) {
     if (b > std::numeric_limits<std::uint64_t>::max() - a) {
       throw std::overflow_error("compqsim: context memory size overflows");
@@ -15,33 +41,20 @@
   }
 
 
-  struct DeviceAdmission {
-    std::uint64_t occupied, budget, available;
-    bool fits(std::uint64_t required) const noexcept {
-      return occupied <= budget && required <= budget - occupied && required <= available;
+  void require_device_capacity(std::uint64_t required, DeviceAdmission capacity) const {
+    if (required && capacity.fits(required) && capacity.room - required < capacity.reclaimable) {
+      const auto need = capacity.reclaimable - (capacity.room - required);
+      memory::MemoryManager::instance().reclaim_device_idle(options_.device_id, need);
+      capacity = device_admission(options_);
     }
-  };
-
-  DeviceAdmission device_admission() const {
-    auto& manager = memory::MemoryManager::instance();
-    const auto occupied = manager.device_occupied_bytes(options_.device_id);
-    const auto budget = manager.device_budget_bytes(options_.device_id, options_.device_memory_budget_mb);
-    // The physical reserve belongs to free memory, outside the user budget.
-    std::size_t free = 0, total = 0;
-    hip_check(hipMemGetInfo(&free, &total), "hipMemGetInfo(context admission)");
-    const std::uint64_t reserve = std::max<std::uint64_t>(std::uint64_t{64} << 20, total / 20);
-    return {occupied, budget, free > reserve ? free - reserve : 0};
-  }
-
-  void require_device_capacity(std::uint64_t required, const DeviceAdmission& capacity) const {
-    if (!capacity.fits(required))
+    if (!capacity.fits(required) || (required && capacity.room - required < capacity.reclaimable))
       throw std::invalid_argument("compqsim: device memory budget exceeded before context allocation: occupied " +
                                   std::to_string(capacity.occupied) + ", additional " + std::to_string(required) +
                                   ", budget " + std::to_string(capacity.budget));
   }
 
   void require_device_capacity(std::uint64_t required) const {
-    require_device_capacity(required, device_admission());
+    require_device_capacity(required, device_admission(options_));
   }
 
   bool host_capacity_fits(std::uint64_t additional) const {
@@ -63,20 +76,6 @@
     if (streams)
       stats_.native_max_submitted_batch_blocks =
           std::max<std::uint64_t>(stats_.native_max_submitted_batch_blocks, blocks);
-  }
-
-  std::size_t select_batch_width(
-      const ExecutionPlan& plan, const DeviceAdmission& admission,
-      std::size_t rank_count,
-      const std::vector<pauli_orbit::Mask>* orbit_masks) const {
-    return select_batch_width_for(
-        (options_.codec == "native"), options_.fidelity_error_budget,
-        block_amplitudes_, ws_amplitudes_, [&](std::size_t width) {
-          const auto profile = estimate_context_profile(
-              options_, plan, width, norm_audit_, rank_count, orbit_masks);
-          return admission.fits(profile.device_bytes(false)) &&
-                 host_capacity_fits(profile.host_bytes());
-        });
   }
 
   void verify_codec_allocation(std::uint64_t device_estimate, std::uint64_t host_estimate) const {
@@ -144,26 +143,29 @@
     }
   }
 
-  // read_workspace 的传输核(校验与统计在入口)。
+  // read_workspace/read_workspace_range 共用的传输与统计。
   void read_workspace_transfer(std::uint64_t first_amplitude, std::byte* output,
                                std::uint64_t bytes) {
-    if (workspace_layout_ == WorkspaceLayout::kSoA) {
-      // Preserve the external AoS byte prefix, including a partial final
-      // amplitude, without allocating an AoS mirror of the whole workspace.
-      std::uint64_t offset = 0;
-      while (offset < bytes) {
-        const auto length = std::min(raw_block_bytes_, bytes - offset);
+    [[maybe_unused]] const auto t0 = profile_now();
+    // Staging holds one block in either layout. Stream the requested AoS
+    // range through it, including an optional partial final amplitude.
+    for (std::uint64_t offset = 0; offset < bytes;) {
+      const auto length = std::min(raw_block_bytes_, bytes - offset);
+      const auto input = backend::hip::as_const(backend::hip::offset_view(
+          workspace_view(), first_amplitude + offset / sizeof(float2)));
+      const void* source = input.aos;
+      if (workspace_layout_ == WorkspaceLayout::kSoA) {
         const auto amplitudes = (length + sizeof(float2) - 1) / sizeof(float2);
-        const auto input = backend::hip::as_const(backend::hip::offset_view(
-            workspace_view(), first_amplitude + offset / sizeof(float2)));
         backend::hip::pack_interleaved(input, workspace_layout_, amplitudes,
             static_cast<float2*>(codecs_.encoded_io()), stream_);
-        staging_->download_wait(output + offset, length, codecs_.encoded_io());
-        offset += length;
+        source = codecs_.encoded_io();
       }
-    } else {
-      const auto input = backend::hip::offset_view(workspace_view(), first_amplitude);
-      staging_->download_wait(output, bytes, input.aos);
+      staging_->download_wait(output + offset, length, source);
+      offset += length;
+    }
+    if constexpr (kProfiling) {
+      stats_.bytes_d2h += bytes;
+      host_submit_ms_ += ms_since(t0);
     }
   }
 
@@ -230,20 +232,26 @@
   double audit_energy(std::uint64_t amplitudes, hipStream_t stream) {
     if (!norm_audit_ || !amplitudes || !audit_result_.data) return 0.0;
     if (amplitudes > ws_amplitudes_) amplitudes = ws_amplitudes_;
+    const std::uint64_t needed_blocks =
+        (amplitudes + kAuditThreads - 1) / kAuditThreads;
+    const unsigned grid = static_cast<unsigned>(
+        std::min<std::uint64_t>(kAuditMaxBlocks, std::max<std::uint64_t>(1, needed_blocks)));
     auto* out = static_cast<double*>(audit_result_.data);
     if (workspace_layout_ == WorkspaceLayout::kSoA)
-      hipLaunchKernelGGL((audit_energy_kernel<WorkspaceLayout::kSoA>), dim3(1),
+      hipLaunchKernelGGL((audit_energy_kernel<WorkspaceLayout::kSoA>), dim3(grid),
                          dim3(kAuditThreads), 0, stream,
                          backend::hip::as_const(workspace_view()), amplitudes, out);
     else
-      hipLaunchKernelGGL((audit_energy_kernel<WorkspaceLayout::kAoS>), dim3(1),
+      hipLaunchKernelGGL((audit_energy_kernel<WorkspaceLayout::kAoS>), dim3(grid),
                          dim3(kAuditThreads), 0, stream,
                          backend::hip::as_const(workspace_view()), amplitudes, out);
     hip_check(hipGetLastError(), "audit energy launch");
-    double value = 0.0;
-    hip_check(hipMemcpyAsync(&value, out, sizeof(value), hipMemcpyDeviceToHost, stream),
+    double partials[kAuditMaxBlocks] = {};
+    hip_check(hipMemcpyAsync(partials, out, grid * sizeof(double), hipMemcpyDeviceToHost, stream),
               "audit energy readback");
     hip_check(hipStreamSynchronize(stream), "audit energy synchronize");
+    double value = 0.0;
+    for (unsigned i = 0; i < grid; ++i) value += partials[i];
     return value;
   }
 
@@ -310,6 +318,7 @@
   WorkspaceLayout workspace_layout_ = WorkspaceLayout::kAoS;
   RunStats stats_;
   std::uint32_t layout_b_ = 0;
+  std::size_t narrow_begin_ = 0;
   std::uint32_t ws_qubits_ = 0;
   std::uint64_t block_amplitudes_ = 0;
   std::uint64_t raw_block_bytes_ = 0;

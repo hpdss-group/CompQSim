@@ -3,11 +3,12 @@
 // 规划期完成生成期验证(持原始 Circuit);运行前验证见
 // planner/plan_validation.hpp(不依赖 Circuit)。Planner 不分配显存、
 // 不查询设备、不调用压缩库;可接收 Runtime/统计提供的成本信息
-// (编码大小、编解码耗时、驻留情况),首版只使用容量限制。
+// (编码大小、编解码耗时、驻留情况)。
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 #include "compqsim/circuit.hpp"
 #include "compqsim/options.hpp"
@@ -19,7 +20,7 @@ namespace compqsim {
 // 显式 block > n 抛 std::invalid_argument;group 超过 n 时收敛为 n。
 PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits);
 
-// Greedy Planner(mixing 驱动,不是计划合法性定义):
+// 默认使用贪心切分(mixing 驱动,不是计划合法性定义):
 // Stage 的 Inner 只由 mixing 位闭包产生;condition 位未被覆盖时可留作
 // Outer 条件位(select),两遍构建——先定最终 Inner,再按它整体局部化
 // (后续 mixing 位会使更早的条件模板失效,不得边生成边回补)。
@@ -31,7 +32,11 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits);
 // group_qubits, the default is lowered to n-ceil(log2(ranks)) when that still
 // fits every gate's mixing width; otherwise the smallest gate-feasible width
 // is used. An explicit Options::group_qubits is never modified.
-ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks);
+// Callers may supply a rank-invariant cost and a shared automatic width cap.
+// Barrier references are assigned only after choosing the final partition.
+using PlanCost = std::function<double(const ExecutionPlan&)>;
+ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
+                   const PlanCost& objective = {}, unsigned automatic_cap = 0);
 
 // 生成期验证(持原始 Circuit):全部非 I 门恰被一个 StageOp 覆盖
 // (对照 Circuit 与 orig_index)、区间覆盖 [0, ops.size())、门语义与

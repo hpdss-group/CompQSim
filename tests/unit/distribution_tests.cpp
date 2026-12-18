@@ -4,7 +4,9 @@
 // 切片序号与持有量公式、配对资格真值表(驱动与规划共用同一决策函数)。
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <set>
 #include <vector>
@@ -16,6 +18,7 @@
 #include "runtime/window_scheduler.hpp"
 
 using compqsim::BlockGroupIterator;
+using compqsim::ClusterTopology;
 using compqsim::ExecutorPolicy;
 using compqsim::StageDistribution;
 using compqsim::StageSchedule;
@@ -447,6 +450,204 @@ TEST_CASE("stage schedule visit_index inverts group_at; window local lookup matc
           cursor = window.visit_end();
         }
       }
+    }
+  }
+}
+
+TEST_CASE("ClusterTopology from_rank_nodes: blocked, interleaved and inhomogeneous",
+          "[distribution][hierarchical]") {
+  const auto check_inverse = [](const ClusterTopology& topo) {
+    REQUIRE(topo.valid());
+    for (int slot = 0; slot < topo.ranks; ++slot) {
+      const int rank = topo.slot_to_rank[static_cast<std::size_t>(slot)];
+      CHECK(rank >= 0);
+      CHECK(rank < topo.ranks);
+      CHECK(topo.rank_to_slot[static_cast<std::size_t>(rank)] == slot);
+      CHECK(topo.node_of_rank(rank) == topo.node_of_slot(slot));
+    }
+    for (int rank = 0; rank < topo.ranks; ++rank) {
+      CHECK(topo.slot_to_rank[static_cast<std::size_t>(
+                topo.rank_to_slot[static_cast<std::size_t>(rank)])] == rank);
+    }
+  };
+
+  {  // Homogeneous 2x4, blocked placement: canonical slots are the identity.
+    const ClusterTopology topo =
+        ClusterTopology::from_rank_nodes({0, 0, 0, 0, 1, 1, 1, 1});
+    check_inverse(topo);
+    CHECK(topo.multi_node());
+    CHECK(topo.homogeneous());
+    CHECK(topo.node_count == 2);
+    CHECK(topo.node_offsets == std::vector<int>({0, 4, 8}));
+    CHECK(topo.slot_to_rank == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7}));
+    CHECK(topo.local_size(0) == 4);
+    CHECK(topo.local_size(1) == 4);
+    for (int slot = 0; slot < 8; ++slot) CHECK(topo.node_of_slot(slot) == slot / 4);
+    for (int rank = 0; rank < 8; ++rank) CHECK(topo.node_of_rank(rank) == rank / 4);
+  }
+  {  // Homogeneous 2x4, interleaved MPI ranks: slots group ranks by node.
+    const ClusterTopology topo =
+        ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1});
+    check_inverse(topo);
+    CHECK(topo.multi_node());
+    CHECK(topo.homogeneous());
+    CHECK(topo.node_count == 2);
+    CHECK(topo.node_offsets == std::vector<int>({0, 4, 8}));
+    CHECK(topo.slot_to_rank == std::vector<int>({0, 2, 4, 6, 1, 3, 5, 7}));
+    CHECK(topo.rank_to_slot == std::vector<int>({0, 4, 1, 5, 2, 6, 3, 7}));
+    CHECK(topo.local_size(0) == 4);
+    CHECK(topo.local_size(1) == 4);
+    for (int slot = 0; slot < 8; ++slot) CHECK(topo.node_of_slot(slot) == slot / 4);
+    for (int rank = 0; rank < 8; ++rank) CHECK(topo.node_of_rank(rank) == rank % 2);
+  }
+  {  // Inhomogeneous 2+3+1 ranks over three nodes.
+    const ClusterTopology topo =
+        ClusterTopology::from_rank_nodes({0, 0, 1, 1, 1, 2});
+    check_inverse(topo);
+    CHECK(topo.multi_node());
+    CHECK_FALSE(topo.homogeneous());
+    CHECK(topo.node_count == 3);
+    CHECK(topo.node_offsets == std::vector<int>({0, 2, 5, 6}));
+    CHECK(topo.slot_to_rank == std::vector<int>({0, 1, 2, 3, 4, 5}));
+    CHECK(topo.local_size(0) == 2);
+    CHECK(topo.local_size(1) == 3);
+    CHECK(topo.local_size(2) == 1);
+    const std::vector<int> want_node_of_slot{0, 0, 1, 1, 1, 2};
+    for (int slot = 0; slot < 6; ++slot) {
+      CHECK(topo.node_of_slot(slot) == want_node_of_slot[static_cast<std::size_t>(slot)]);
+      CHECK(topo.node_of_rank(slot) == want_node_of_slot[static_cast<std::size_t>(slot)]);
+    }
+  }
+}
+
+TEST_CASE("hierarchical StageSchedule: inverses, held counts, ordinals and windows",
+          "[distribution][hierarchical]") {
+  const std::vector<std::shared_ptr<const ClusterTopology>> topologies{
+      std::make_shared<const ClusterTopology>(
+          ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1})),
+      std::make_shared<const ClusterTopology>(
+          ClusterTopology::from_rank_nodes({0, 0, 1, 1, 1, 2}))};
+  for (const auto& topo : topologies) {
+    REQUIRE(topo->valid());
+    const int ranks = topo->ranks;
+    for (const std::uint64_t group_count : {std::uint64_t{16}, std::uint64_t{17},
+                                            std::uint64_t{32}}) {
+      for (const bool pair : {false, true}) {
+        if (pair && group_count % 2 != 0) continue;  // pairing needs an even count
+        for (const int shift : {0, 1}) {
+          StageSchedule sched;
+          sched.group_count = group_count;
+          sched.ranks = ranks;
+          sched.shift = shift;
+          sched.pair = pair;
+          if (pair) {
+            sched.group_xor = group_count / 2;
+            sched.pivot = group_count / 2;
+          }
+          sched.hierarchical = true;
+          sched.topology = topo;
+          INFO("group_count=" << group_count << " pair=" << pair << " shift=" << shift
+                              << " ranks=" << ranks);
+          REQUIRE(sched.is_hierarchical());
+
+          for (std::uint64_t v = 0; v < group_count; ++v) {
+            CHECK(sched.visit_index(sched.group_at(v)) == v);
+          }
+          for (std::uint64_t g = 0; g < group_count; ++g) {
+            CHECK(sched.group_at(sched.visit_index(g)) == g);
+          }
+
+          std::vector<std::uint64_t> actual(ranks, 0);
+          for (std::uint64_t g = 0; g < group_count; ++g) {
+            ++actual[static_cast<std::size_t>(sched.executor(g))];
+          }
+          std::uint64_t held_sum = 0;
+          for (int rank = 0; rank < ranks; ++rank) {
+            CHECK(sched.held_groups(rank) ==
+                  actual[static_cast<std::size_t>(rank)]);
+            CHECK(sched.held_groups(rank) <= sched.max_held_groups());
+            held_sum += sched.held_groups(rank);
+          }
+          CHECK(held_sum == group_count);
+
+          for (int rank = 0; rank < ranks; ++rank) {
+            const std::uint64_t held = sched.held_groups(rank);
+            std::vector<int> seen(static_cast<std::size_t>(held), 0);
+            for (std::uint64_t g = 0; g < group_count; ++g) {
+              if (sched.executor(g) != rank) continue;
+              const std::uint64_t ordinal = sched.local_ordinal(g);
+              REQUIRE(ordinal < held);
+              CHECK(seen[static_cast<std::size_t>(ordinal)] == 0);
+              seen[static_cast<std::size_t>(ordinal)] = 1;
+            }
+            for (const int filled : seen) CHECK(filled != 0);
+          }
+
+          const WindowScheduler scheduler(ranks);
+          const auto check_window = [&sched](const WindowSchedule& window) {
+            for (int rank = -1; rank <= sched.ranks; ++rank) {
+              std::optional<std::uint64_t> expected_index;
+              std::optional<std::uint64_t> expected_group;
+              if (rank >= 0 && rank < sched.ranks) {
+                for (std::uint64_t i = 0; i < window.group_count(); ++i) {
+                  if (window.executor_at(i) == rank) {
+                    expected_index = i;
+                    expected_group = window.group_at(i);
+                    break;
+                  }
+                }
+              }
+              CHECK(window.local_index(rank) == expected_index);
+              CHECK(window.local_group(rank) == expected_group);
+            }
+          };
+          std::uint64_t cursor = 0;
+          while (cursor < group_count) {
+            const auto cand = scheduler.candidate_count(sched, cursor);
+            REQUIRE(cand > 0);
+            const WindowSchedule window = scheduler.schedule(sched, cursor, cand);
+            for (std::uint64_t len = 1; len <= window.group_count(); ++len) {
+              check_window(window.prefix(len));
+            }
+            cursor = window.visit_end();
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("hierarchical placement keeps the node when the top outer bit is preserved",
+          "[distribution][hierarchical]") {
+  const auto topo = std::make_shared<const ClusterTopology>(
+      ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1}));
+  for (const bool pair : {false, true}) {
+    StageSchedule sched;
+    sched.group_count = 32;
+    sched.ranks = 8;
+    sched.shift = 0;
+    sched.pair = pair;
+    if (pair) {
+      // Pivot below the top bit (bit 4): low/mid-bit changes, including the
+      // paired mate, must not cross nodes while bit 4 is preserved.
+      sched.group_xor = 8;
+      sched.pivot = 8;
+    }
+    sched.hierarchical = true;
+    sched.topology = topo;
+    REQUIRE(sched.is_hierarchical());
+    for (const int top_bit : {0, 1}) {
+      int expected_node = -1;
+      for (std::uint64_t g = 0; g < 32; ++g) {
+        if (static_cast<int>((g >> 4) & 1) != top_bit) continue;
+        const int node = topo->node_of_rank(sched.executor(g));
+        if (expected_node < 0) {
+          expected_node = node;
+        } else {
+          CHECK(node == expected_node);
+        }
+      }
+      CHECK(expected_node == top_bit);
     }
   }
 }

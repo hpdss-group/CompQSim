@@ -5,9 +5,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
+#include "core/schedule_math.hpp"
 #include "core/types.hpp"
 
 namespace compqsim {
@@ -54,6 +56,9 @@ void session_barrier();
 
 // 供驱动/查询使用的 run_id 分配(全体一致;会话内单调递增)。
 std::uint64_t allocate_run_id();
+
+// Returns the session ClusterTopology (node-grouped canonical slots), or nullptr when inactive.
+std::shared_ptr<const ClusterTopology> session_topology();
 
 namespace detail {
 

@@ -48,6 +48,8 @@ struct NativePlanLimits {
   std::size_t metadata_per_block;
   std::size_t reload_per_block = 0;
   double exchange_multiplier = 1.;  // inter-rank MPI transfer cost relative to local PCIe spill
+  double inter_node_exchange_multiplier = 4.;  // inter-node MPI transfer cost relative to local PCIe spill
+  std::shared_ptr<const ClusterTopology> topology;
 
   unsigned group_cap() const {
     // Search ceiling only. Check actual banks and alias storage for each cut.

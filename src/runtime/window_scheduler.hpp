@@ -51,8 +51,9 @@ class WindowSchedule {
     if (count_ == 0 || rank < 0 || rank >= schedule_.ranks) return std::nullopt;
     const int base = executor_at(0);
     const auto r = static_cast<std::uint64_t>(schedule_.ranks);
-    const auto delta = (static_cast<std::uint64_t>(rank) + r -
-                        static_cast<std::uint64_t>(base)) % r;
+    const auto s = static_cast<std::uint64_t>(schedule_.canonical_slot(rank));
+    const auto base_s = static_cast<std::uint64_t>(schedule_.canonical_slot(base));
+    const auto delta = (s + r - base_s) % r;
     return delta < count_ ? std::optional<std::uint64_t>(delta) : std::nullopt;
   }
   std::optional<std::uint64_t> local_group(int rank) const {

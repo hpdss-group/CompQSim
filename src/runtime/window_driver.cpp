@@ -179,7 +179,8 @@ StagePreparation prepare_stage(
     int me, bool native_codec, const compression::ErrorController& controller,
     const Options& options,
     const pauli_orbit::Mask& orbit_mask, ExecutorPolicy policy,
-    std::chrono::steady_clock::time_point& stage_start) {
+    std::chrono::steady_clock::time_point& stage_start,
+    const std::shared_ptr<const ClusterTopology>& topology, bool allow_hierarchical) {
   const Stage& stage = plan.stages[si];
   const std::uint32_t b = plan.layout.block_qubits;
   StagePreparation prepared;
@@ -188,7 +189,7 @@ StagePreparation prepare_stage(
   // 调度决策全模式恒计算(分布与切片几何需要);Trial 仅 NativeLossy 允许。
   prepared.decision = pauli_orbit::decide_stage_schedule(
       plan.layout, stage.inner, orbit_mask, R, policy,
-      native_codec && !proposal.exact);
+      native_codec && !proposal.exact, topology, allow_hierarchical);
   // Probe the certified stage quote before mode selection. When the
   // envelope cannot be constructed at this budget, run the exact stage
   // instead: delta (the cumulative loss limit) is retained and only tau is
@@ -222,7 +223,8 @@ StagePreparation prepare_stage(
         proposal.exact = true;
         proposal.tau = 0.0;
         prepared.decision = pauli_orbit::decide_stage_schedule(
-            plan.layout, stage.inner, orbit_mask, R, policy, false);
+            plan.layout, stage.inner, orbit_mask, R, policy, false, topology,
+            allow_hierarchical);
         prepared.stage_bmax =
             stage_block_bound(plan.layout, stage.inner, prepared.decision.schedule);
         prepared.stage_numeric_bound =
@@ -411,6 +413,11 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   compression::ErrorController controller(native_codec ? options.fidelity_error_budget : 0.,
                                           plan.stages.size(), options.fidelity_strategy);
 
+  const auto raw_topology = communication::session_topology();
+  const auto stage_topology =
+      (raw_topology && raw_topology->ranks == R) ? raw_topology : nullptr;
+  std::uint64_t prior_inner = 0;
+
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const float input_reconstruction_gain = state.reconstruction_gain();
     const Stage& stage = plan.stages[si];
@@ -434,9 +441,16 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     //   5 on-demand owner fetch (exchange, only with remote requests)
     //   6 window execution (run_window_pipeline) and stage commit
     //     (commit_stage quality/audit/count reductions, unchanged)
+    std::uint64_t stage_inner_mask = 0;
+    for (auto bit : stage.inner) stage_inner_mask |= std::uint64_t{1} << bit;
+    const std::uint64_t stage_outer_mask =
+        ((std::uint64_t{1} << plan.layout.num_qubits) - (std::uint64_t{1} << b)) &
+        ~stage_inner_mask;
+    const bool allow_hierarchical =
+        stage_allows_hierarchical(stage_outer_mask, prior_inner, stage_topology.get());
     StagePreparation prepared = prepare_stage(
         plan, si, R, me, native_codec, controller, options, orbit_mask,
-        scheduler.policy(), stage_start);
+        scheduler.policy(), stage_start, stage_topology, allow_hierarchical);
     auto next_distribution =
         StageDistribution(plan.layout, stage.inner, prepared.decision.schedule);
     auto& proposal = prepared.proposal;
@@ -565,6 +579,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     if (stage_capture) stage_capture(stage_capture_user, si, state);
     current = std::move(next_distribution);
     if constexpr (kProfiling) stats.stages++;
+    prior_inner |= stage_inner_mask;
   }
 
   if constexpr (kProfiling) {

@@ -107,6 +107,117 @@ inline double moved_fraction(std::uint64_t before, std::uint64_t after, unsigned
   return 1. - std::ldexp(1., -int(changes));
 }
 
+struct MovedFractions {
+  double intra = 0.;
+  double inter = 0.;
+};
+
+namespace detail {
+
+inline bool is_power_of_two_u32(unsigned v) noexcept {
+  return v != 0 && (v & (v - 1)) == 0;
+}
+
+inline unsigned floor_log2_u32(unsigned v) noexcept {
+  unsigned k = 0;
+  while (v > 1) {
+    v >>= 1;
+    ++k;
+  }
+  return k;
+}
+
+inline unsigned ceil_log2_u32(unsigned v) noexcept {
+  unsigned k = 0;
+  for (unsigned n = v > 0 ? v - 1 : 0; n > 0; n >>= 1) ++k;
+  return k;
+}
+
+inline unsigned differing_low_bits(std::uint64_t a, std::uint64_t b, unsigned count) noexcept {
+  unsigned changes = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    if ((a & -a) != (b & -b)) ++changes;
+    a &= a - 1;
+    b &= b - 1;
+  }
+  return changes;
+}
+
+inline std::uint64_t drop_low_bits(std::uint64_t x, unsigned count) noexcept {
+  for (unsigned i = 0; i < count && x != 0; ++i) x &= x - 1;
+  return x;
+}
+
+inline unsigned differing_high_bits(std::uint64_t a, std::uint64_t b, unsigned count) noexcept {
+  const auto next_high = [](std::uint64_t& mask) noexcept -> std::uint64_t {
+    if (!mask) return 0;
+    for (int bit = 63; bit >= 0; --bit) {
+      const std::uint64_t v = std::uint64_t{1} << static_cast<unsigned>(bit);
+      if (mask & v) {
+        mask &= ~v;
+        return v;
+      }
+    }
+    return 0;
+  };
+  unsigned changes = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    if (next_high(a) != next_high(b)) ++changes;
+  }
+  return changes;
+}
+
+}  // namespace detail
+
+inline MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
+                                      bool before_hier, bool after_hier,
+                                      unsigned ranks,
+                                      const ClusterTopology* topology) {
+  if (ranks <= 1 || (before == after && before_hier == after_hier)) return {};
+  if (!topology || !topology->multi_node()) {
+    return {moved_fraction(before, after, ranks), 0.};
+  }
+  const unsigned nodes = static_cast<unsigned>(topology->node_count);
+  const unsigned per_node = static_cast<unsigned>(topology->local_size(0));
+  if (topology->homogeneous() &&
+      detail::is_power_of_two_u32(nodes) &&
+      detail::is_power_of_two_u32(per_node)) {
+    const unsigned m = detail::floor_log2_u32(nodes);
+    const unsigned l = detail::floor_log2_u32(per_node);
+    if (before_hier != after_hier) {
+      const double total = 1. - 1. / static_cast<double>(ranks);
+      const double inter = 1. - 1. / static_cast<double>(nodes);
+      return {std::max(0., total - inter), inter};
+    }
+    if (before_hier && after_hier) {
+      const unsigned d_node = detail::differing_high_bits(before, after, m);
+      const unsigned d_local = detail::differing_low_bits(before, after, l);
+      const double inter = 1. - std::ldexp(1., -static_cast<int>(d_node));
+      const double total =
+          1. - std::ldexp(1., -static_cast<int>(std::min(m + l, d_node + d_local)));
+      return {std::max(0., total - inter), inter};
+    }
+    const std::uint64_t before_hi = detail::drop_low_bits(before, l);
+    const std::uint64_t after_hi = detail::drop_low_bits(after, l);
+    const unsigned d_node = detail::differing_low_bits(before_hi, after_hi, m);
+    const unsigned d_local = detail::differing_low_bits(before, after, l);
+    const double inter = 1. - std::ldexp(1., -static_cast<int>(d_node));
+    const double total = 1. - std::ldexp(1., -static_cast<int>(d_node + d_local));
+    return {std::max(0., total - inter), inter};
+  }
+  const unsigned m = detail::ceil_log2_u32(nodes);
+  if (before_hier && after_hier && detail::differing_high_bits(before, after, m) == 0) {
+    if (before == after) return {};
+    const double avg_local = std::max(1., static_cast<double>(ranks) / nodes);
+    return {1. - 1. / avg_local, 0.};
+  }
+  const double total = (before_hier != after_hier)
+                           ? (1. - 1. / static_cast<double>(ranks))
+                           : moved_fraction(before, after, ranks);
+  const double inter = total * (1. - 1. / static_cast<double>(nodes));
+  return {std::max(0., total - inter), inter};
+}
+
 // A span determines both its minimal inner mask and the preceding mixing
 // mask. Cache fusion quotes only during planning of this one circuit.
 struct TrafficKey {
@@ -259,10 +370,18 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   const auto first = controller.proposal();
   std::optional<stage_fidelity::StageOffers> offers;
   if (!first.exact && !p.stages.empty()) {
+    std::uint64_t first_inner = 0;
+    for (auto bit : p.stages.front().inner) first_inner |= std::uint64_t{1} << bit;
+    const std::uint64_t first_outer =
+        ((std::uint64_t{1} << p.layout.num_qubits) - (std::uint64_t{1} << b)) &
+        ~first_inner;
+    const bool first_allow_hier =
+        stage_allows_hierarchical(first_outer, 0, limits.topology.get());
     const auto first_decision = pauli_orbit::decide_stage_schedule(
         p.layout, p.stages.front().inner,
         !masks.empty() ? masks.front() : pauli_orbit::Mask{},
-        static_cast<int>(ranks), ExecutorPolicy::kRoundRobin, true);
+        static_cast<int>(ranks), ExecutorPolicy::kRoundRobin, true,
+        limits.topology, first_allow_hier);
     offers = stage_fidelity::make_stage_offers(
         options.fidelity_error_budget, controller, first, p.stages.size(),
         compression::numeric_bound(
@@ -286,6 +405,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
                          bank <= room_bytes ? 2 : 1;
   double tail = 0.;
   std::uint64_t previous_outer = 0;
+  bool previous_hier = false;
   std::array<double, 2> previous_payload{};
   const double headers = std::ldexp(double(compression::kEnvelopePrefixSize), p.layout.num_qubits - b);
   double reload_passes = 0.;
@@ -295,12 +415,14 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     std::uint64_t inner = 0;
     for (auto bit : s.inner) inner |= std::uint64_t{1} << bit;
     const double all_groups = std::ldexp(1., p.layout.num_qubits - w);
+    const auto outer = ((std::uint64_t{1} << p.layout.num_qubits) - (std::uint64_t{1} << b)) & ~inner;
+    const bool allow_hier = stage_allows_hierarchical(outer, prior, limits.topology.get());
     const auto decision = pauli_orbit::decide_stage_schedule(
         p.layout, s.inner, masks[i], static_cast<int>(ranks),
-        ExecutorPolicy::kRoundRobin, !raw);
+        ExecutorPolicy::kRoundRobin, !raw, limits.topology, allow_hier);
+    const bool hier = decision.schedule.is_hierarchical();
     const double groups = static_cast<double>(decision.schedule.max_held_groups());
     const double share = groups / all_groups;
-    const auto outer = ((std::uint64_t{1} << p.layout.num_qubits) - (std::uint64_t{1} << b)) & ~inner;
     const bool paired = decision.trial_active;
     const bool cross_group = decision.schedule.pair;
     const auto flip = cross_group ? masks[i].flip & outer : 0;
@@ -318,8 +440,13 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     }
     const double consecutive = count == 1 ? 1. :
         std::min(active, active_run(outer, prior, paired ? flip : 0));
-    const double moved = i ? moved_fraction(previous_outer, outer, ranks) : 0.;
+    const auto moved =
+        i ? moved_fractions(previous_outer, outer, previous_hier, hier, ranks,
+                            limits.topology.get())
+          : MovedFractions{};
+    const double moved_total = moved.intra + moved.inter;
     previous_outer = outer;
+    previous_hier = hier;
     const double bytes = std::ldexp(8., w);
     const double batches = std::max(1., bytes / kUnitBytes);
     const auto quote =
@@ -357,23 +484,25 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
       path.cost.gate_passes += active * gate;
       path.cost.work += groups + 2. * active + groups * batches +
           active / run * pipeline_cost(run, reload_passes * batches, gate,
-                                       store * batches, path.direct && moved == 0.);
+                                       store * batches, path.direct && moved_total == 0.);
     }
     // Decode prices describe the previous representation, even if the
     // next stage changes its group width or storage representation.
     // Alias reconstruction permutes the mate half after decoding.
     reload_passes = ((raw || sparse || constant) ? 1. : real ? 2.6 : 3.6) + (paired ? .5 : 0.);
-    const double exchange_mult = std::max(0., limits.exchange_multiplier);
+    const double intra_mult = std::max(0., limits.exchange_multiplier);
+    const double inter_mult = std::max(0., limits.inter_node_exchange_multiplier);
+    const double weighted_moved = intra_mult * moved.intra + inter_mult * moved.inter;
     for (unsigned k = 0; k < 2; ++k) {
       const auto packet = packets.estimate(shape, w, paired, cross_group, k, b);
-      const double exchange = moved * (previous_payload[k] + headers) / ranks;
+      const double exchange = weighted_moved * (previous_payload[k] + headers) / ranks;
       for (unsigned m = 0; m < count; ++m) {
         auto& path = paths[m];
         const double room = m && i < workspace.narrow_begin ? room_bytes - bank : room_bytes;
         const double spill = path.pool[k].advance(share * packet.resident, packet.group, room,
                                                   packet.temporary);
         path.cost.movement[k] += spill / kUnitBytes;
-        path.cost.exchange[k] += exchange_mult * exchange / kUnitBytes;
+        path.cost.exchange[k] += exchange / kUnitBytes;
         if (m && !k) path.direct = contiguous && path.pool[k].on_host == 0.;
       }
       previous_payload[k] = packet.payload;

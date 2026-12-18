@@ -161,7 +161,9 @@ struct StageScheduleDecision {
 
 inline StageScheduleDecision decide_stage_schedule(
     const StateLayout& layout, const std::vector<std::uint32_t>& inner,
-    const Mask& mask, int rank_count, ExecutorPolicy policy, bool pair_allowed) {
+    const Mask& mask, int rank_count, ExecutorPolicy policy, bool pair_allowed,
+    const std::shared_ptr<const ClusterTopology>& topology = nullptr,
+    bool allow_hierarchical = false) {
   if (rank_count < 1)
     throw std::invalid_argument("compqsim: stage schedule ranks < 1");
   const BlockGroupIterator groups(layout, inner);
@@ -169,23 +171,32 @@ inline StageScheduleDecision decide_stage_schedule(
   result.schedule.group_count = groups.group_count();
   result.schedule.ranks = rank_count;
   result.schedule.shift = policy == ExecutorPolicy::kRoundRobinShifted ? 1 : 0;
-  if (!mask.known || !mask.flip) return result;
-  if (inner.size() >= std::numeric_limits<unsigned>::digits) return result;
-  const auto location = locate_orbit_xor(groups, mask.flip);
-  result.slot_xor = location.slot_xor;
-  result.local_xor = location.local_xor;
-  result.block_xor = mask.flip >> layout.block_qubits;
-  const auto groups_count = groups.group_count();
-  const auto pairs = groups_count / 2;
-  const auto ranks = static_cast<std::uint64_t>(rank_count);
-  const bool pair = pair_allowed && location.group_xor != 0 && pairs >= ranks;
-  result.schedule.pair = pair;
-  if (pair) {
-    result.schedule.group_xor = location.group_xor;
-    result.schedule.pivot = location.group_pivot;
+  if (mask.known && mask.flip &&
+      inner.size() < std::numeric_limits<unsigned>::digits) {
+    const auto location = locate_orbit_xor(groups, mask.flip);
+    result.slot_xor = location.slot_xor;
+    result.local_xor = location.local_xor;
+    result.block_xor = mask.flip >> layout.block_qubits;
+    const auto groups_count = groups.group_count();
+    const auto pairs = groups_count / 2;
+    const auto ranks = static_cast<std::uint64_t>(rank_count);
+    const bool pair = pair_allowed && location.group_xor != 0 && pairs >= ranks;
+    result.schedule.pair = pair;
+    if (pair) {
+      result.schedule.group_xor = location.group_xor;
+      result.schedule.pivot = location.group_pivot;
+    }
+    result.trial_active =
+        pair_allowed && (pair || (location.group_xor == 0 && location.slot_xor != 0));
   }
-  result.trial_active =
-      pair_allowed && (pair || (location.group_xor == 0 && location.slot_xor != 0));
+  const std::uint64_t units =
+      result.schedule.pair ? result.schedule.pairs() : result.schedule.group_count;
+  if (allow_hierarchical && topology && topology->multi_node() &&
+      topology->ranks == rank_count &&
+      units >= static_cast<std::uint64_t>(rank_count)) {
+    result.schedule.hierarchical = true;
+    result.schedule.topology = topology;
+  }
   return result;
 }
 

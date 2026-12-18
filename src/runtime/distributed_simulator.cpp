@@ -276,7 +276,11 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       local.device_id = resolve_device_id(options.device_id, available_device_count(),
                                           info.local_rank);
       limits = native_plan_limits(local, runtime_switches.norm_audit);
-      if (info.node_count > 1) limits->exchange_multiplier = 4.;
+      limits->topology = communication::session_topology();
+      if (info.node_count > 1) {
+        limits->exchange_multiplier = 1.;
+        limits->inter_node_exchange_multiplier = 4.;
+      }
       selected_device = local.device_id;
     } else
 #endif

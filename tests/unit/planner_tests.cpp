@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 
 #include <utility>
@@ -1116,3 +1117,176 @@ TEST_CASE("TrafficCache checkpoints and prior-keyed quotes match uncached evalua
                                        (std::uint64_t{1} << 2) | (std::uint64_t{1} << 5)}) == 1);
 #endif
 }
+
+TEST_CASE("stage_allows_hierarchical requires the top outer bits in prior inner",
+          "[planner][hierarchical]") {
+  using compqsim::ClusterTopology;
+  const auto bit = [](unsigned b) { return std::uint64_t{1} << b; };
+  const std::uint64_t all = ~std::uint64_t{0};
+  const std::uint64_t outer = bit(5) | bit(3) | bit(1);
+
+  CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, all, nullptr));
+
+  const auto single = std::make_shared<const ClusterTopology>(
+      ClusterTopology::single_node(8));
+  CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, all, single.get()));
+
+  {  // Two nodes: m = ceil(log2(2)) = 1, only the top outer bit (5) matters.
+    const auto topo = std::make_shared<const ClusterTopology>(
+        ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1}));
+    REQUIRE(topo->multi_node());
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, 0, topo.get()));
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, bit(3) | bit(1), topo.get()));
+    CHECK(compqsim::stage_allows_hierarchical(outer, bit(5), topo.get()));
+    CHECK(compqsim::stage_allows_hierarchical(outer, all, topo.get()));
+  }
+  {  // Three nodes: m = ceil(log2(3)) = 2, the top two outer bits (5 and 3).
+    const auto topo = std::make_shared<const ClusterTopology>(
+        ClusterTopology::from_rank_nodes({0, 0, 1, 1, 1, 2}));
+    REQUIRE(topo->multi_node());
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, 0, topo.get()));
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, bit(5), topo.get()));
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, bit(3) | bit(1), topo.get()));
+    CHECK(compqsim::stage_allows_hierarchical(outer, bit(5) | bit(3), topo.get()));
+    // Fewer outer bits than m can never cover the top m bits.
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(bit(5), all, topo.get()));
+  }
+  {  // Four nodes: m = ceil(log2(4)) = 2.
+    const auto topo = std::make_shared<const ClusterTopology>(
+        ClusterTopology::from_rank_nodes({0, 0, 1, 1, 2, 2, 3, 3}));
+    REQUIRE(topo->multi_node());
+    const std::uint64_t outer4 = bit(6) | bit(4) | bit(2);
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer4, bit(6), topo.get()));
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer4, bit(4) | bit(2), topo.get()));
+    CHECK(compqsim::stage_allows_hierarchical(outer4, bit(6) | bit(4), topo.get()));
+  }
+}
+
+TEST_CASE("moved_fractions splits intra-node and inter-node movement",
+          "[planner][hierarchical]") {
+  using namespace compqsim::schedule_cost;
+  using compqsim::ClusterTopology;
+  const auto bit = [](unsigned b) { return std::uint64_t{1} << b; };
+
+  // Without a multi-node topology every fraction is the flat moved_fraction.
+  const ClusterTopology single = ClusterTopology::single_node(8);
+  for (const unsigned ranks : {1u, 2u, 4u, 8u}) {
+    for (const std::uint64_t a :
+         {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
+          std::uint64_t{5}, std::uint64_t{8}, std::uint64_t{15}, std::uint64_t{16},
+          std::uint64_t{31}, std::uint64_t{41}, std::uint64_t{43}}) {
+      for (const std::uint64_t b :
+           {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
+            std::uint64_t{5}, std::uint64_t{8}, std::uint64_t{15}, std::uint64_t{16},
+            std::uint64_t{31}, std::uint64_t{42}, std::uint64_t{39}}) {
+        for (const bool before_hier : {false, true}) {
+          for (const bool after_hier : {false, true}) {
+            const auto expected = moved_fraction(a, b, ranks);
+            const auto from_null =
+                moved_fractions(a, b, before_hier, after_hier, ranks, nullptr);
+            CHECK(from_null.intra == expected);
+            CHECK(from_null.inter == 0.);
+            const auto from_single =
+                moved_fractions(a, b, before_hier, after_hier, ranks, &single);
+            CHECK(from_single.intra == expected);
+            CHECK(from_single.inter == 0.);
+          }
+        }
+      }
+    }
+  }
+
+  // Homogeneous 2x4 cluster: node bits are the top m=1 outer bit, the low
+  // l=2 set bits are intra-node bits.
+  const ClusterTopology topo2x4 =
+      ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1});
+  REQUIRE(topo2x4.multi_node());
+  REQUIRE(topo2x4.homogeneous());
+
+  {  // Only a low bit moves and the top outer bit is preserved: no inter-node
+    // movement, and intra matches the flat fraction for this change.
+    const std::uint64_t before = bit(5) | bit(3) | bit(0);
+    const std::uint64_t after = bit(5) | bit(3) | bit(1);
+    const auto moved = moved_fractions(before, after, true, true, 8, &topo2x4);
+    CHECK(moved.inter == 0.);
+    CHECK(moved.intra == moved_fraction(before, after, 8));
+    CHECK(moved.intra == 0.5);
+  }
+  {  // The top node bit itself moves (5 -> 4): inter-node movement appears.
+    const std::uint64_t before = bit(5) | bit(3) | bit(0);
+    const std::uint64_t after = bit(4) | bit(3) | bit(0);
+    const auto moved = moved_fractions(before, after, true, true, 8, &topo2x4);
+    CHECK(moved.inter > 0.);
+    CHECK(moved.inter == 0.5);
+    CHECK(moved.intra == 0.);
+  }
+  {  // Flat cyclic placement charges inter-node movement for changing the
+    // mid bit in [l, l+m) (bit 3 -> 2 here); hierarchical keeps it local.
+    const std::uint64_t before = bit(5) | bit(3) | bit(1) | bit(0);
+    const std::uint64_t after = bit(5) | bit(2) | bit(1) | bit(0);
+    const auto hier = moved_fractions(before, after, true, true, 8, &topo2x4);
+    CHECK(hier.inter == 0.);
+    CHECK(hier.intra == 0.);
+    const auto flat = moved_fractions(before, after, false, false, 8, &topo2x4);
+    CHECK(flat.inter > 0.);
+    CHECK(flat.inter == 0.5);
+    CHECK(flat.intra == 0.);
+  }
+  {  // Switching hierarchical placement on/off moves 1 - 1/nodes across nodes.
+    const auto moved =
+        moved_fractions(bit(5) | bit(3), bit(5) | bit(2), true, false, 8, &topo2x4);
+    CHECK(moved.inter == 0.5);
+    CHECK(moved.intra == 0.375);
+  }
+}
+
+#if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("hierarchical topology charges less exchange when the top node bit is invariant",
+          "[planner][hierarchical]") {
+  using compqsim::ClusterTopology;
+  const auto topo = std::make_shared<const ClusterTopology>(
+      ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1}));
+  REQUIRE(topo->multi_node());
+  compqsim::NativePlanLimits limits{std::uint64_t{1} << 20, 32};
+  limits.topology = topo;
+  limits.exchange_multiplier = 1.;
+  limits.inter_node_exchange_multiplier = 4.;
+
+  // b=2 over 8 qubits; stage 0 touches bit 7 and stage 1 (inner {2}) is
+  // hierarchical with top outer bit 7. Stage 2 keeps that top bit (inner
+  // {3}) in one plan and drops it (inner {7}) in the other; both plans
+  // share every earlier stage, circuit prefix and stage-1 packet.
+  const Circuit circuit = CircuitBuilder(8).h(0).h(0).h(0).build();
+  Options options;
+  options.fidelity_error_budget = 0.;  // exact/Raw pricing path
+  const auto make_plan = [](std::vector<std::uint32_t> last_inner) {
+    ExecutionPlan p;
+    p.layout = compqsim::StateLayout(8, 2);
+    p.stages.resize(3);
+    p.stages[0].first_op = 0;
+    p.stages[0].last_op = 1;
+    p.stages[0].inner = {7};
+    p.stages[1].first_op = 1;
+    p.stages[1].last_op = 2;
+    p.stages[1].inner = {2};
+    p.stages[2].first_op = 2;
+    p.stages[2].last_op = 3;
+    p.stages[2].inner = std::move(last_inner);
+    return p;
+  };
+
+  compqsim::schedule_cost::TrafficCache quotes_invariant;
+  const auto invariant = compqsim::schedule_cost::estimate(
+      circuit, make_plan({3}), limits, options, 8, quotes_invariant);
+  compqsim::schedule_cost::TrafficCache quotes_migrating;
+  const auto migrating = compqsim::schedule_cost::estimate(
+      circuit, make_plan({7}), limits, options, 8, quotes_migrating);
+
+  const double exchange_invariant = invariant.exchange[0] + invariant.exchange[1];
+  const double exchange_migrating = migrating.exchange[0] + migrating.exchange[1];
+  REQUIRE(std::isfinite(exchange_invariant));
+  REQUIRE(std::isfinite(exchange_migrating));
+  CHECK(exchange_migrating > 0.);
+  CHECK(exchange_invariant < exchange_migrating);
+}
+#endif

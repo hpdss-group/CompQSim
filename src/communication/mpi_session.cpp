@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,6 +36,7 @@ struct ExecutionSession {
   int local_size = 1;
   int node_id = 0;
   int node_count = 1;
+  std::shared_ptr<const ClusterTopology> topology;
   std::uint64_t next_run_id = 1;
   // 未完成交换轮计数(begin 开启、complete 关闭):finalize 前置守卫。
   std::uint64_t open_exchange_rounds = 0;
@@ -104,6 +106,12 @@ void build_topology(ExecutionSession& st) {
   };
   st.node_count = static_cast<int>(nodes.size());
   st.node_id = node_index(rep);
+  std::vector<int> rank_to_node(static_cast<std::size_t>(st.size), 0);
+  for (int r = 0; r < st.size; ++r) {
+    rank_to_node[static_cast<std::size_t>(r)] = node_index(reps[static_cast<std::size_t>(r)]);
+  }
+  st.topology = std::make_shared<const ClusterTopology>(
+      ClusterTopology::from_rank_nodes(rank_to_node));
 }
 
 }  // namespace
@@ -235,6 +243,7 @@ void finalize_execution_session() {
   }
   st.initialized = false;
   st.finalized = true;
+  st.topology.reset();
   st.sparse_exchange_seq = 0;
   if (st.owned) {
     check_mpi(MPI_Finalize(), "MPI_Finalize");
@@ -542,6 +551,12 @@ std::uint64_t allocate_run_id() {
   const std::uint64_t id = st.next_run_id;
   ++st.next_run_id;  // SPMD 集体调用 → 各 rank 一致递增
   return id;
+}
+
+std::shared_ptr<const ClusterTopology> session_topology() {
+  const ExecutionSession& st = session();
+  if (!st.initialized || st.finalized) return nullptr;
+  return st.topology;
 }
 
 namespace detail {

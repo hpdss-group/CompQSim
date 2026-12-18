@@ -83,38 +83,4 @@ AliasApplyResult apply_alias_proposals(
   return result;
 }
 
-FrozenGroupProposal freeze_alias_proposal(const std::vector<AliasProposal>& proposals,
-                                          const BlockQuality* baseline_slice,
-                                          std::size_t block_count) {
-  if (!baseline_slice && block_count != 0)
-    throw_logic_error("alias freeze without a baseline quality slice");
-  FrozenGroupProposal frozen;
-  frozen.proposals = proposals;
-  std::uint32_t last_slot = 0;
-  bool have_last = false;
-  for (const auto& proposal : proposals) {
-    if (proposal.slot >= block_count)
-      throw_logic_error("alias proposal slot out of range");
-    if (have_last && proposal.slot <= last_slot)
-      throw_logic_error("alias proposals not strictly ascending by slot");
-    if (proposal.quality.moments.nonfinite != 0)
-      throw_logic_error("alias proposal quality is nonfinite");
-    last_slot = proposal.slot;
-    have_last = true;
-  }
-  std::vector<BlockQuality> proposed;
-  if (block_count != 0) proposed.assign(baseline_slice, baseline_slice + block_count);
-  for (const auto& proposal : proposals) proposed[proposal.slot] = proposal.quality;
-  for (const auto& block : proposed) frozen.aggregate.add(block.moments);
-  return frozen;
-}
-
-AliasApplyResult apply_frozen_alias_proposal(
-    std::vector<CompressedBlock>& outputs, BlockQuality* quality_slice,
-    const FrozenGroupProposal& frozen, WindowBudgetLedger& ledger) {
-  // 冻结聚合与重新计算一致性由 apply 的整组重认证保证;此处只转发
-  // 冻结提案(入参类型上已禁止冻结后增删),不接受裸提案列表。
-  return apply_alias_proposals(outputs, quality_slice, frozen.proposals, ledger);
-}
-
 }  // namespace compqsim::compression

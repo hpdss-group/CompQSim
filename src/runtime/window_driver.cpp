@@ -2,7 +2,6 @@
 #include "runtime/window_driver_internal.hpp"
 #include "runtime/window_costs.hpp"
 #include "state/orbit_alias_table.hpp"
-#include "runtime/native_orbit_schedule.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,7 +33,6 @@
 #include "core/errors.hpp"
 #include "runtime/group_operation.hpp"
 #include "compression/stage_fidelity.hpp"
-#include "runtime/window_scheduler.hpp"
 
 
 namespace compqsim {
@@ -141,10 +139,10 @@ StageOwnerPricing price_stage_owners(
     for (const auto& [owner, requester] : pricing.requests) {
       const int holder = current.holder(owner);
       if (requester == me && holder != me) {
-        increment += cross_card_transfer_charge(cap, envelope, true, false);
+        increment += owner_transfer_charge(cap, envelope, true, false);
       } else if (holder == me && requester != me && state.is_held(owner)) {
         const auto& owner_block = state.read_held(owner);
-        increment += cross_card_transfer_charge(
+        increment += owner_transfer_charge(
             owner_block.meta.payload_len, envelope, false,
             owner_block.payload.tier == MemoryTier::kDevice);
       }
@@ -152,8 +150,9 @@ StageOwnerPricing price_stage_owners(
     pricing.increment = increment;
     const std::uint64_t room = host_room_bytes(options);
     if (increment > room)
-      pricing.error = "cross-card alias owner fetch exceeds the host budget";
+      pricing.error = "alias owner fetch exceeds the host budget";
   }
+  pricing.registry = std::move(seen_requests);
   return pricing;
 }
 
@@ -162,7 +161,7 @@ namespace {
 // 单 stage 本地准备结果(纯本地计算,无集体):模式、数值界、报价与
 // 别名调度。全局 Alias 收集、本地计价与预订、协调归约、按需取包按
 // execute_distributed 的显式阶段序在其后依次发生(见主循环注释);
-// cross_card.distribution 由驱动指回 next_distribution。
+// next 分布由驱动在本结果之后按 decision.schedule 构造。
 struct StagePreparation {
   compression::TrialProposal proposal;
   bool exact_fallback = false;
@@ -172,15 +171,14 @@ struct StagePreparation {
   std::uint64_t stage_bmax = 0;
   compression::NumericBound stage_numeric_bound;
   StageMode mode = StageMode::kRaw;
-  std::optional<pauli_orbit::GroupSchedule> group_order;
-  CrossCardAliasPlan cross_card;
+  pauli_orbit::StageScheduleDecision decision;
 };
 
 StagePreparation prepare_stage(
     const ExecutionPlan& plan, std::size_t si, int R,
     int me, bool native_codec, const compression::ErrorController& controller,
     const Options& options, const BlockGroupIterator& it,
-    const pauli_orbit::Mask& orbit_mask,
+    const pauli_orbit::Mask& orbit_mask, ExecutorPolicy policy,
     std::chrono::steady_clock::time_point& stage_start) {
   const Stage& stage = plan.stages[si];
   const std::uint32_t b = plan.layout.block_qubits;
@@ -231,20 +229,10 @@ StagePreparation prepare_stage(
   prepared.mode = !native_codec ? StageMode::kRaw
                                 : (proposal.exact ? StageMode::kNativeExact
                                                   : StageMode::kNativeLossy);
-  auto& cross_card = prepared.cross_card;
-  if (prepared.mode == StageMode::kNativeLossy) {
-    const auto schedule = pauli_orbit::stage_alias_schedule(
-        plan.layout, stage.inner, orbit_mask, si, plan.stages.size(), R);
-    if (schedule.group_order) {
-      prepared.group_order.emplace(it, orbit_mask.flip);
-    } else if (schedule.cross_card) {
-      cross_card.active = true;
-      cross_card.mask = orbit_mask;
-      cross_card.group_xor = schedule.group_xor;
-      cross_card.local_xor = schedule.local_xor;
-      cross_card.block_xor = orbit_mask.flip >> b;
-    }
-  }
+  // 调度决策全模式恒计算(分布与切片几何需要);Trial 仅 NativeLossy 允许。
+  prepared.decision = pauli_orbit::decide_stage_schedule(
+      plan.layout, stage.inner, orbit_mask, R, policy,
+      prepared.mode == StageMode::kNativeLossy);
   // 阶段计时起点保持原位:探针不计入、其后收集/计价/预订/取包计入
   // (与拆分前一致墙钟来源)。
   stage_start = std::chrono::steady_clock::now();
@@ -426,7 +414,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const std::uint64_t bpg = it.blocks_per_group();
     // 有效工作集范围 = 当前 Stage 的组规模(Gate/Scale/扫描按此作用)。
     context.set_valid_range(bpg << b);
-    auto next_distribution = StageDistribution(plan.layout, stage.inner, R, scheduler.policy());
     std::chrono::steady_clock::time_point stage_start;
     // Stage phase order (collectives only where noted; every rank follows
     // the same sequence, including ranks with no alias records):
@@ -442,7 +429,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     //     (commit_stage quality/audit/count reductions, unchanged)
     StagePreparation prepared = prepare_stage(
         plan, si, R, me, native_codec, controller, options, it, orbit_mask,
-        stage_start);
+        scheduler.policy(), stage_start);
+    auto next_distribution =
+        StageDistribution(plan.layout, stage.inner, prepared.decision.schedule);
     auto& proposal = prepared.proposal;
     const bool exact_fallback = prepared.exact_fallback;
     auto& stage_offers = prepared.stage_offers;
@@ -451,18 +440,18 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const std::uint64_t stage_bmax = prepared.stage_bmax;
     const auto& stage_numeric_bound = prepared.stage_numeric_bound;
     const StageMode mode = prepared.mode;
-    auto& group_order = prepared.group_order;
-    auto& cross_card = prepared.cross_card;
-    cross_card.distribution = &next_distribution;
+    const auto& decision = prepared.decision;
     // Phase 2+3 (alias gather/pricing): the executor of an alias block's
     // group this stage reloads it, so each remote owner is fetched only to
     // that rank. The fetch itself happens in phase 5 after the reservation
-    // reduction succeeds; the cross-card host increment (new receive
+    // reduction succeeds; the owner host increment (new receive
     // leases + frames coexist with still-held previous owners until
     // replacement) is priced here (locally) and folded into the phase-4
-    // reservation instead of adding a new collective.
+    // reservation instead of adding a new collective. 请求同时登记为
+    // owner_registry,供本阶段普通窗口输入去重复用同一副本。
     std::vector<std::pair<BlockId, BlockId>> alias_table_refs;
     std::vector<std::pair<BlockId, int>> stage_owner_requests;
+    OwnerRegistry owner_registry;
     std::string stage_owner_error;
     std::uint64_t stage_owner_increment = 0;
     if (mode != StageMode::kRaw && R > 1) {
@@ -471,6 +460,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           alias_table, current, next_distribution, state, options, plan.layout, me);
       alias_table_refs = std::move(pricing.local_refs);
       stage_owner_requests = std::move(pricing.requests);
+      owner_registry = std::move(pricing.registry);
       stage_owner_increment = pricing.increment;
       stage_owner_error = std::move(pricing.error);
     }
@@ -495,6 +485,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         stage_config.held_blocks = next_distribution.held_count(me);
         stage_config.blocks_per_group = bpg;
         stage_config.rank_count = R;
+        stage_config.schedule = decision.schedule;
         stage_config.exact = proposal.exact;
         stage_config.numeric_bound = stage_numeric_bound;
         stage_config.norm_audit = norm_audit;
@@ -509,7 +500,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         }
         context.begin_compression_stage(stage_config);
         if (!stage_owner_fetch_admissible(stage_owner_increment, options))
-          throw std::logic_error("cross-card alias owner fetch exceeds the host budget");
+          throw std::logic_error("alias owner fetch exceeds the host budget");
         if (!proposal.exact && !context.certified_stage_limits())
           throw std::logic_error("guarded stage was not initialized before window publication");
       } catch (const std::exception& error) {
@@ -528,27 +519,26 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       std::vector<compression::CompressedBlock> owners;
       if (!stage_owner_requests.empty())
         owners = fetch_owner_blocks(state, current, me, exchange, stage_owner_requests);
+      for (const auto& owner : owners) stats.transfer_payload_bytes += owner.meta.payload_len;
       context.replace_remote_alias_owners(std::move(owners));
     }
     const auto native_before = stats.native_compress_calls;
     const auto native_planes_before = stats.native_planes;
     const auto comp_before = stats.codec_compress_ms;
     const auto validation_before = stats.codec_validation_ms;
-    const auto* attempt_order =
-        group_order && mode == StageMode::kNativeLossy ? &*group_order : nullptr;
     if (orbit_masks) {
+      const bool trial = decision.trial_active;
       context.configure_orbit_group_order(
-          attempt_order ? orbit_mask : pauli_orbit::Mask{},
-          attempt_order ? attempt_order->group_xor() : 0,
-          attempt_order ? attempt_order->slot_xor() : 0,
-          attempt_order ? attempt_order->local_xor() : 0);
+          trial ? orbit_mask : pauli_orbit::Mask{},
+          trial && decision.schedule.pair ? decision.schedule.group_xor : 0,
+          trial ? static_cast<std::uint64_t>(decision.slot_xor) : 0,
+          trial ? decision.local_xor : 0);
     }
-    context.configure_cross_card_alias(cross_card.active && mode == StageMode::kNativeLossy);
     // Phase 6: window execution, then the stage commit reductions below.
     const auto packet_totals = run_window_pipeline(
         it, prep, current, state, destination, options, context, exchange, scheduler,
-        si, mode, attempt_order,
-        cross_card.active && mode == StageMode::kNativeLossy ? &cross_card : nullptr,
+        si, mode, decision,
+        mode != StageMode::kRaw && R > 1 ? &owner_registry : nullptr,
         mode != StageMode::kRaw && R > 1 ? &alias_table_refs : nullptr, trace_path);
 
     if constexpr (kContractChecks) {

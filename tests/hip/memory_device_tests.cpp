@@ -19,6 +19,7 @@
 #include "hip/support/runtime_options.hpp"
 #include "support/index_helpers.hpp"
 #include "memory/memory_manager.hpp"
+#include "backend/hip/session/context_planning.hpp"
 #include "planner/planner.hpp"
 #include "core/errors.hpp"
 #include "runtime/group_operation.hpp"
@@ -450,3 +451,37 @@ TEST_CASE("host transient peak excludes device-tier payloads", "[memory][hip]") 
   mgr.reclaim_idle(false);
 }
 #endif
+
+TEST_CASE("alias snapshot device bytes scale with group width (g18/g20)", "[memory][hip][alias]") {
+  // b=16:完整组快照 = bpg × 2^16 × 8B(g18:4×512KiB=2MiB,g20:16×512KiB=8MiB),
+  // 必须经 estimate_context_profile 进入设备总估算(与构造期实际分配对齐)。
+  for (const auto [group_qubits, expected_mib] : {std::pair{18u, 2u}, {20u, 8u}}) {
+    CAPTURE(group_qubits);
+    compqsim::CircuitBuilder builder(24);
+    for (std::uint32_t q = 0; q < 24; ++q) builder.h(q);
+    const auto circuit = builder.build();
+    compqsim::Options options;
+    options.codec = "native";
+    options.block_qubits = 16;
+    options.group_qubits = group_qubits;
+    const auto plan = compqsim::plan(circuit, options, 4);
+    const auto masks = compqsim::pauli_orbit::stage_masks(circuit, plan);
+    const auto profile = compqsim::context_planning::estimate_context_profile(
+        options, plan, /*batch_width=*/2, /*norm_audit=*/false,
+        /*rank_count=*/4, &masks);
+    const std::uint64_t snapshot_bytes =
+        static_cast<std::uint64_t>(profile.alias_blocks) * (std::uint64_t{1} << 16) *
+        sizeof(float2);
+    CHECK(snapshot_bytes == std::uint64_t{expected_mib} << 20);
+    CHECK(profile.alias_device_bytes >= snapshot_bytes);
+    CHECK(profile.alias_owner_snapshot);
+    // 总估算必须包含 Alias 项:删除 device_bytes() 中的 alias_device_bytes
+    // 将使总量与分量和不一致。
+    const std::uint64_t sum_others = profile.workspace_bytes + profile.io_bytes +
+                                     profile.codec_device_bytes +
+                                     profile.structure_device_bytes +
+                                     profile.diagnostic_device_bytes +
+                                     profile.alias_reload_bytes;
+    CHECK(profile.device_bytes(false) == sum_others + profile.alias_device_bytes);
+  }
+}

@@ -151,8 +151,14 @@ TEST_CASE("alternate deterministic executor policy yields identical results", "[
                                         compqsim::ExecutorPolicy::kRoundRobin);
     const compqsim::WindowScheduler alt(static_cast<int>(w.size),
                                         compqsim::ExecutorPolicy::kRoundRobinShifted);
-    const compqsim::WindowSchedule def_window = def.schedule(0, groups);
-    const compqsim::WindowSchedule alt_window = alt.schedule(0, groups);
+    const auto def_sched =
+        compqsim::ordinary_stage_schedule(groups, static_cast<int>(w.size),
+                                          compqsim::ExecutorPolicy::kRoundRobin);
+    const auto alt_sched =
+        compqsim::ordinary_stage_schedule(groups, static_cast<int>(w.size),
+                                          compqsim::ExecutorPolicy::kRoundRobinShifted);
+    const compqsim::WindowSchedule def_window = def.schedule(def_sched, 0, groups);
+    const compqsim::WindowSchedule alt_window = alt.schedule(alt_sched, 0, groups);
     bool any_differs = false;
     for (std::uint64_t g = 0; g < groups && !any_differs; ++g) {
       any_differs = def_window.executor(g) != alt_window.executor(g);
@@ -748,10 +754,6 @@ TEST_CASE("cross-card orbit alias resolves its remote owner in queries",
   REQUIRE(result.num_qubits() == 20);
   const auto storage = result.storage_summary();
   if (w.size < 8) CHECK(storage.alias_blocks > 0);
-  if (w.size > 1 && w.size < 8)
-    CHECK(result.stats().aliases_cross_rank_committed > 0);
-  CHECK(result.stats().aliases_committed >=
-        result.stats().aliases_cross_rank_committed);
   CHECK(result.stats().aliases_committed >= storage.alias_blocks);
   const double uniform = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 20));
   const std::uint64_t last = (std::uint64_t{1} << 20) - 1;
@@ -878,9 +880,6 @@ TEST_CASE("b<=16 alias tracks local and cross-card owners",
   auto result = compqsim::simulate(circuit, options);
   const auto storage = result.storage_summary();
   if (w.size <= 2) CHECK(storage.alias_blocks > 0);
-  if (w.size == 2) CHECK(result.stats().aliases_cross_rank_committed > 0);
-  CHECK(result.stats().aliases_committed >=
-        result.stats().aliases_cross_rank_committed);
   CHECK(result.stats().aliases_committed >= storage.alias_blocks);
   const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 13));
   const std::uint64_t last = (std::uint64_t{1} << 13) - 1;
@@ -891,6 +890,63 @@ TEST_CASE("b<=16 alias tracks local and cross-card owners",
     CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-4);
   }
   CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+}
+
+TEST_CASE("pair-ineligible geometry runs ordinary scheduling correctly at np4",
+          "[dist][alias][geometry]") {
+  // groups=4、pairs=2 < R=4:跨组配对资格不成立(decide 真值表由单元
+  // 测试钉死),本几何在 np4 走普通调度;结果仍须与解析参考一致。
+  const World w = world();
+  if (w.size != 4) return;
+  CircuitBuilder builder(13);
+  for (std::uint32_t q = 0; q < 13; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "native";
+  options.block_qubits = 10;
+  options.group_qubits = 11;
+  auto result = compqsim::simulate(circuit, options);
+  const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 13));
+  const std::uint64_t last = (std::uint64_t{1} << 13) - 1;
+  for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last}) {
+    CAPTURE(index);
+    CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-4);
+  }
+  CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+}
+
+TEST_CASE("stage-start owner cache serves ordinary inputs without retransmission",
+          "[dist][alias][geometry]") {
+  // 多阶段几何:前一阶段提交 Alias,下一阶段某 owner 块的普通 executor 与
+  // Alias dest 同 rank 时,阶段起始副本应直接供普通输入(命中计数>0),
+  // 且结果与无复用口径一致(解析参考)。
+  const World w = world();
+  if (w.size != 2) return;
+  CircuitBuilder builder(20);
+  for (std::uint32_t q = 0; q < 20; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 20));
+  const std::uint64_t last = (std::uint64_t{1} << 20) - 1;
+  std::uint64_t total_hits = 0;
+  for (const auto policy :
+       {compqsim::ExecutorPolicy::kRoundRobin, compqsim::ExecutorPolicy::kRoundRobinShifted}) {
+    Options options;
+    options.codec = "native";
+    options.block_qubits = 16;
+    options.group_qubits = 18;
+    {
+      // 每轮结果在下一轮 simulate 前销毁,避免同进程显存叠加干扰查询准入。
+      auto result = compqsim::detail::simulate_spmd(circuit, options, policy);
+      total_hits += result.stats().alias_owner_cache_hits;
+      for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last}) {
+        CAPTURE(index, static_cast<int>(policy));
+        CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-4);
+      }
+      CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+      CHECK(result.stats().transfer_payload_bytes > 0);
+    }
+  }
+  CHECK(total_hits > 0);
 }
 
 TEST_CASE("alias tracks owners beyond b16 across ranks", "[dist][alias][geometry]") {
@@ -920,7 +976,6 @@ TEST_CASE("alias tracks owners beyond b16 across ranks", "[dist][alias][geometry
       auto result = compqsim::simulate(circuit, options);
       const auto storage = result.storage_summary();
       if (w.size <= 2) CHECK(storage.alias_blocks > 0);
-      if (w.size == 2) CHECK(result.stats().aliases_cross_rank_committed > 0);
       CHECK(result.stats().aliases_committed >= storage.alias_blocks);
       for (const std::uint64_t index :
            {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{12345}, last}) {
@@ -1228,10 +1283,9 @@ TEST_CASE("golden packet capture per stage (env-gated)", "[dist][golden]") {
           scenario.circuit, options, compqsim::ExecutorPolicy::kRoundRobin,
           &golden_capture_block, &capture);
       const auto& stats = result.stats();
-      std::printf("GOLDENSTATS scenario=%s rank=%d aliases=%llu cross=%llu native_calls=%llu\n",
+      std::printf("GOLDENSTATS scenario=%s rank=%d aliases=%llu native_calls=%llu\n",
                   name.c_str(), w.rank,
                   static_cast<unsigned long long>(stats.aliases_committed),
-                  static_cast<unsigned long long>(stats.aliases_cross_rank_committed),
                   static_cast<unsigned long long>(stats.native_compress_calls));
       for (const auto& trial : stats.compression_trials) {
         std::printf("GOLDENTRIAL scenario=%s rank=%d stage=%zu l2=%.17g angle=%.17g "

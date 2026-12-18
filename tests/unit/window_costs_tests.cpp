@@ -1,8 +1,9 @@
 // window_costs lives in compqsim_dist; only MPI builds link it.
 #if defined(COMPQSIM_TESTS_HAS_MPI)
-// 跨卡 Alias 内存核算:目标态实际包长、发布时点上界、本地工作区单计。
+// Owner 传输/缓存内存核算:阶段起始取包计价与窗口去重扣减。
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <set>
 #include <stdexcept>
@@ -48,15 +49,6 @@ std::set<BlockId> all_ids(const StateLayout& layout) {
   return ids;
 }
 
-CrossCardAliasPlan make_cross(const StageDistribution& dist, std::uint64_t bpg) {
-  CrossCardAliasPlan cross;
-  cross.active = true;
-  cross.group_xor = 1;
-  cross.block_xor = bpg;
-  cross.distribution = &dist;
-  return cross;
-}
-
 class AdmissionAllocator final : public mem::DeviceAllocator {
  public:
   void* allocate(std::uint64_t) override {
@@ -74,97 +66,61 @@ class AdmissionAllocator final : public mem::DeviceAllocator {
 };
 }  // namespace
 
-TEST_CASE("cross-card sender charges the destination packet, not the stale source",
+TEST_CASE("owner transfer charge: receiver pays frame+lease, sender pays frame",
+            "[window-costs][alias]") {
+  CHECK(owner_transfer_charge(20, 7, true, false) ==
+        20 + memory::MemoryManager::round_capacity(20) + 7);
+  CHECK(owner_transfer_charge(20, 7, false, false) == 27);
+  CHECK(owner_transfer_charge(20, 7, false, true) ==
+        27 + memory::MemoryManager::round_capacity(20));
+}
+
+TEST_CASE("owner registry hit removes ordinary send and receive charges only",
           "[window-costs][alias]") {
   const StateLayout layout(6, 2);
   const StageDistribution dist = StageDistribution::initial(layout, 2);
   const BlockGroupIterator it(layout, {2});
+  const auto sched = ordinary_stage_schedule(it.group_count(), 2, ExecutorPolicy::kRoundRobin);
   const WindowScheduler scheduler(2);
-  const WindowSchedule window = scheduler.schedule(1, 1);  // group 1 -> executor 1
-  const CrossCardAliasPlan cross = make_cross(dist, it.blocks_per_group());
-  // Owners of group 1 are blocks 0,1 (block_xor=2);初始轮转下 holder 分别 0,1。
-  REQUIRE(dist.holder(0) == 0);
-  REQUIRE(dist.holder(1) == 1);
-  REQUIRE(window.executor(1) == 1);
-
-  CompressedState source = make_state(layout, 0, 2, 5, {0, 1, 2, 3});
-  CompressedState destination = make_state(layout, 0, 2, 20, all_ids(layout));
-  const auto fp = transient_footprints(it, window, dist, source, &destination,
-                                       it.blocks_per_group(), 100, 0, &cross, true);
-  // 普通发送计源块 2 的旧包长(5);跨卡发送侧 owner 0(holder=本rank)按
-  // 目标态实际 20 字节计价(旧源包长不得作新包上界)。owner 1 的 holder
-  // 是 executor 本人,远端接收不在本rank。
-  CHECK(fp.size() == 1);
-  CHECK(fp[0] == 25 + 2 * envelope_bytes());
-
-  // 未发布(预取预估):用容量上界(含发送帧与可能的降级拷贝),且不访问目标态。
-  const auto fp_bound = transient_footprints(it, window, dist, source, &destination,
-                                             it.blocks_per_group(), 100, 0, &cross, false);
-  CHECK(fp_bound[0] ==
-        5 + envelope_bytes() + cross_card_transfer_charge(100, envelope_bytes(), false, true));
-  // 共用转移估价:接收=帧载荷+租约+信封;发送=帧(+Device 降级拷贝)。
-  CHECK(cross_card_transfer_charge(20, 7, true, false) ==
-        20 + memory::MemoryManager::round_capacity(20) + 7);
-  CHECK(cross_card_transfer_charge(20, 7, false, false) == 27);
-  CHECK(cross_card_transfer_charge(20, 7, false, true) ==
-        27 + memory::MemoryManager::round_capacity(20));
-
-  // 已发布却缺失目标包:协议错误,不得回退容量界掩盖。
-  CompressedState missing = make_state(layout, 0, 2, 20, {2, 3});
-  CHECK_THROWS_AS(transient_footprints(it, window, dist, source, &missing,
-                                       it.blocks_per_group(), 100, 0, &cross, true),
-                  std::runtime_error);
-}
-
-TEST_CASE("single-rank alias workspace is charged once per window", "[window-costs][alias]") {
-  const StateLayout layout(6, 2);
-  const StageDistribution dist = StageDistribution::initial(layout, 1);
-  const BlockGroupIterator it(layout, {2});
-  const WindowScheduler scheduler(1);
-  const WindowSchedule window = scheduler.schedule(1, 2);
-  const CrossCardAliasPlan cross = make_cross(dist, it.blocks_per_group());
-  CompressedState state = make_state(layout, 0, 1, 32, all_ids(layout));
-
-  const auto without = transient_footprints(it, window, dist, state, &state,
-                                            it.blocks_per_group(), 100, 0, nullptr, true);
-  const auto with = transient_footprints(it, window, dist, state, &state,
-                                         it.blocks_per_group(), 100, 0, &cross, true);
-  const std::uint64_t workspace = cross_card_workspace_bytes(layout.block_amplitudes());
-  CHECK(workspace == 3 * 4 * sizeof(StateAmplitude));
-  REQUIRE(with.size() == 2);
-  CHECK(with[0] == without[0] + workspace);
-  CHECK(with[1] == without[1]);  // 第二组 owner 不在较早窗口,不重复计
-
-  const auto prefixes = persistent_prefix_costs(it, window, dist, state, &state,
-                                                it.blocks_per_group(), 100, 0, false, 0, 0,
-                                                &cross, true);
-  REQUIRE(prefixes.size() == 2);
-  CHECK(prefixes[0].cross_peak == workspace);
-  CHECK(prefixes[1].cross_peak == workspace);
-}
-
-TEST_CASE("cross-card receiver charges frame and lease coexisting", "[window-costs][alias]") {
-  const StateLayout layout(6, 2);
-  const StageDistribution dist = StageDistribution::initial(layout, 2);
-  const BlockGroupIterator it(layout, {2});
-  const WindowScheduler scheduler(2);
-  const WindowSchedule window = scheduler.schedule(1, 1);
-  const CrossCardAliasPlan cross = make_cross(dist, it.blocks_per_group());
-  // me=1 为 executor:owner 0 的 holder=0(远端接收),owner 1 为本地。
-  REQUIRE(window.executor(1) == 1);
-  REQUIRE(dist.holder(0) == 0);
+  const WindowSchedule window = scheduler.schedule(sched, 1, 1);  // group 1 -> executor 1
+  REQUIRE(window.executor_at(0) == 1);
   CompressedState source = make_state(layout, 1, 2, 5, all_ids(layout));
-  CompressedState destination = make_state(layout, 1, 2, 20, all_ids(layout));
-  const auto without = transient_footprints(it, window, dist, source, &destination,
-                                            it.blocks_per_group(), 100, 1, nullptr, true);
-  const auto with = transient_footprints(it, window, dist, source, &destination,
-                                         it.blocks_per_group(), 100, 1, &cross, true);
-  // 增量 = owner0 接收(帧+租约容量上界)+ 本地候选三块数组(整窗一次)。
-  CHECK(with[0] - without[0] ==
-        cross_card_transfer_charge(100, envelope_bytes(), true, false) +
-            cross_card_workspace_bytes(layout.block_amplitudes()));
-}
 
+  const auto without = transient_footprints(it, window, dist, source, &source,
+                                            it.blocks_per_group(), 100, 1, nullptr);
+  OwnerRegistry registry;
+  std::uint64_t remote_blocks = 0;
+  std::uint64_t held_blocks = 0;
+  for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r) {
+    const BlockId id = it.block_id(window.group_at(0), r);
+    registry.insert({id, 1});
+    if (dist.holder(id) != 1) {
+      ++remote_blocks;
+    } else {
+      ++held_blocks;
+    }
+  }
+  const auto with = transient_footprints(it, window, dist, source, &source,
+                                         it.blocks_per_group(), 100, 1, &registry);
+  // 命中只删远端接收份额(每块 capacity+信封);输出暂存与本地发送不变,
+  // 阶段起始副本计价保留在取包增量(不在窗口足迹内重复出现)。
+  CHECK(with[0] + remote_blocks * (100 + envelope_bytes()) +
+            held_blocks * (5 + envelope_bytes()) ==
+        without[0]);
+
+  // 发送侧对称:命中块不进发送意图、不计到达。
+  CompressedState sender_state = make_state(layout, 0, 2, 5, all_ids(layout));
+  const WindowSchedule both = scheduler.schedule(sched, 0, 2);
+  const auto flow_plain = plan_input_flow(it, both, dist, sender_state, it.blocks_per_group(), 0);
+  const auto flow_hit = plan_input_flow(it, both, dist, sender_state, it.blocks_per_group(), 0,
+                                        &registry);
+  CHECK(flow_hit.sent_ids.size() < flow_plain.sent_ids.size());
+  for (const auto& [id, dest] : registry) {
+    (void)dest;
+    CHECK(std::find(flow_hit.sent_ids.begin(), flow_hit.sent_ids.end(), id) ==
+          flow_hit.sent_ids.end());
+  }
+}
 
 TEST_CASE("stage owner fetch check accounts quality reservations already made",
           "[window-costs][alias]") {
@@ -191,25 +147,25 @@ TEST_CASE("local admission is the pure prefix computation behind admit_window",
   const StageDistribution dist = StageDistribution::initial(layout, 2);
   const BlockGroupIterator it(layout, {2});
   const WindowScheduler scheduler(2);
-  const WindowSchedule candidate = scheduler.schedule(0, 2);
+  const auto sched = ordinary_stage_schedule(it.group_count(), 2, ExecutorPolicy::kRoundRobin);
+  const WindowSchedule candidate = scheduler.schedule(sched, 0, 2);
   CompressedState source = make_state(layout, 0, 2, 5, {0, 1, 2, 3});
   Options options;
   const std::uint64_t bpg = it.blocks_per_group();
 
   const auto admitted = local_admission(it, candidate, dist, source, nullptr, options, bpg,
                                         100, std::uint64_t{1} << 30, 0, 0, false, 0, 0,
-                                        nullptr, true);
+                                        nullptr);
   CHECK(admitted.width == candidate.group_count());
   CHECK(admitted.prefetch_ok);
 
   const auto starved = local_admission(it, candidate, dist, source, nullptr, options, bpg,
-                                       100, 1, 0, 0, false, 0, 0, nullptr, true);
+                                       100, 1, 0, 0, false, 0, 0, nullptr);
   CHECK(starved.width == 0);
 
   const auto coexist = local_admission(it, candidate, dist, source, nullptr, options, bpg,
                                        100, std::uint64_t{1} << 30, 0,
-                                       (std::uint64_t{1} << 30) + 1, false, 0, 0, nullptr,
-                                       true);
+                                       (std::uint64_t{1} << 30) + 1, false, 0, 0, nullptr);
   CHECK_FALSE(coexist.prefetch_ok);
 }
 
@@ -336,7 +292,7 @@ TEST_CASE("stage owner pricing classifies local refs and charges remote fetches"
   const StateLayout layout(6, 2);
   const StageDistribution current = StageDistribution::initial(layout, 2);
   const WindowScheduler scheduler(2);
-  const StageDistribution next(layout, {2}, 2, scheduler.policy());
+  const StageDistribution next(layout, {2}, ordinary_stage_schedule(8, 2, scheduler.policy()));
   CompressedState source = make_state(layout, 0, 2, 5, all_ids(layout));
 
   // 找一条远程记录(alias 的现任 executor=0,owner 现持有者=1)与一条本地记录。
@@ -371,7 +327,7 @@ TEST_CASE("stage owner pricing classifies local refs and charges remote fetches"
           compression::representation_for_options_codec(options.codec), 2),
       layout.block_bytes());
   CHECK(pricing.increment ==
-        cross_card_transfer_charge(cap, communication::kAliasEnvelopeBytes, true, false));
+        owner_transfer_charge(cap, communication::kAliasEnvelopeBytes, true, false));
   CHECK(pricing.error.empty());
 
   // 无 Host 预算时不计价(增量恒 0),分类不变。

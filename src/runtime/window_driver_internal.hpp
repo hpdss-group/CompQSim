@@ -1,6 +1,6 @@
 // 窗口驱动内部分工接口(window_driver / window_pipeline / window_alias
 // 三个翻译单元共用):StageMode 与阶段包计数是跨单元的事实类型,其余为
-// 别名取包/测量与窗口流水线的内部入口。不进公开 API。
+// 别名取包与窗口流水线的内部入口。不进公开 API。
 #pragma once
 
 #include <cstdint>
@@ -16,7 +16,6 @@
 #include "compression/envelope_format.hpp"
 #include "core/layout.hpp"
 #include "runtime/distribution.hpp"
-#include "runtime/native_orbit_schedule.hpp"
 #include "runtime/window_costs.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
@@ -49,27 +48,20 @@ std::vector<compression::CompressedBlock> fetch_owner_blocks(
     communication::BlockExchange& exchange,
     const std::vector<std::pair<BlockId, int>>& requests);
 
-// 跨卡 Alias 候选测量:逐槽解析 owner 并在单块缓冲中旋转测量,产出升序提案。
-std::vector<compression::AliasProposal> measure_cross_card_candidates(
-    const std::vector<compression::CompressedBlock>& outputs,
-    const CompressedState& destination,
-    const std::vector<compression::CompressedBlock>& window_owners,
-    const CrossCardAliasPlan& cross_card, const BlockGroupIterator& it,
-    ExecutionContext& context, int me,
-    std::uint64_t bpg, std::uint64_t group, std::uint64_t window_first_group);
-
 // Stage 起始全局别名表(每 Native R>1 stage 全体收集,空表也走集体)。
 std::vector<orbit_alias_table::Record> build_alias_table(CompressedState& state);
 
 // 单 stage 窗口流水线:准入/输入交换/组计算/Alias 决议/发布/撤销。
+// decision 为本阶段调度与 Trial 决策(全模式恒有普通或配对描述);
+// registry 为阶段起始已送达登记(空指针 = 无登记命中)。
 StagePacketTotals run_window_pipeline(
     const BlockGroupIterator& it, const PreparedGateGroup& prep,
     const StageDistribution& current, CompressedState& state,
     CompressedState& destination, const Options& options, ExecutionContext& context,
     communication::BlockExchange& exchange, const WindowScheduler& scheduler,
     std::size_t si, StageMode mode,
-    const pauli_orbit::GroupSchedule* group_order,
-    const CrossCardAliasPlan* cross_card,
+    const pauli_orbit::StageScheduleDecision& decision,
+    const OwnerRegistry* registry,
     const std::vector<std::pair<BlockId, BlockId>>* alias_table,
     const char* trace_path);
 

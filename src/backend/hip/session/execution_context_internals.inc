@@ -144,7 +144,7 @@
     }
   }
 
-  // read_workspace/read_workspace_range 共用的传输核(校验与统计在各自入口)。
+  // read_workspace 的传输核(校验与统计在入口)。
   void read_workspace_transfer(std::uint64_t first_amplitude, std::byte* output,
                                std::uint64_t bytes) {
     if (workspace_layout_ == WorkspaceLayout::kSoA) {
@@ -321,14 +321,12 @@
   std::unique_ptr<WorkspaceBanks> banks_;
   CodecSession codecs_;
   backend::hip::orbit_alias::Trial orbit_alias_trial_;
-  bool cross_card_alias_ = false;
   backend::hip::DeviceBuffer orbit_reload_items_;
   std::unique_ptr<backend::hip::NativeStructureCodec> structure_codec_;
   std::vector<compression::CompressedBlock> remote_alias_owners_;
   std::unordered_map<BlockId, std::size_t> remote_alias_owner_index_;
   std::size_t structure_capacity_ = 0;
   std::size_t batch_width_ = 0;
-  std::vector<backend::hip::NativeDecodeItem> native_reload_items_;
   const void* planar_source_ = nullptr;
   std::uint64_t result_token_ = 0;
   bool result_consumed_ = false;

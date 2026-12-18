@@ -16,7 +16,7 @@
 | 范数审计（gate/codec 分解恒等式） | `hip_runtime_core` 的 norm-audit 用例 |
 | Phase 模板解析相位与 hints 几何约束 | `dist_exec_np*` 的 phase-template 用例 |
 | >28q 解析参考（GHZ/Clifford 与均匀态） | `dist_exec_np1` 的 30q analytic 用例 |
-| 本地/跨卡 Alias（任意块宽/布局，np1/2/4，质量重测+整组信用、全局表与远程 owner 退休）与远端 owner 查询 | `dist_exec_np1` / `dist_exec_np2` / `dist_exec_np4` alias 用例、`source_retirement` 用例 |
+| 同卡配对 Alias（任意块宽/布局，np1/2/4，精确复用+解码后 GPU 实测+整组信用、全局表与远程 owner 退休/复用）与远端 owner 查询 | `dist_exec_np1` / `dist_exec_np2` / `dist_exec_np4` alias 用例、`source_retirement` 用例、`orbit_alias_trial` 设备用例 |
 | 20q 多卡验收流程（synth b16/g18、np1/2/4、两种策略、30 次） | `benchmark/circuit/scripts/multicard_acceptance.py` |
 | 逐 stage 逐块包字节/codec/参数/增益的字节级回归（黄金基线，确定性 dither 重放） | `dist_golden_np1` / `dist_golden_np2`（extended）、`tests/data/golden/` |
 
@@ -27,20 +27,18 @@
   b>16 多子包往返；几何能力矩阵与启动拒绝 → `dist_exec_np2` startup 负例；
   数值界/阶段上界 → `tests/unit/numeric_bound_tests.cpp`（含 >25,000 组合）；
   设备内存估算一致性/单调性 → `tests/hip/memory_device_tests.cpp`；
-  范数分解 → `simulate_public_tests.cpp` norm-audit；跨卡 Alias 查询 →
-  `dist_exec_tests.cpp` cross-card 用例；20q 验收 → 脚本产物。
-- 说明：跨卡 Alias 采用自然组序，仅在同一 Stage 的
-  `owner_group < window.first_group` 时提交候选；同一窗口的 owner 不提交
-  （无提前发布）。当前阶段候选 owner 在 owner 窗口发布后按窗口交换
-  encoded owner 包；下一阶段开始时执行全阶段 alias→owner 表收集
-  （allreduce 计数 + allgatherv 形态；空表同样执行集合），并缓存上一阶段
-  owner 输入。alias executor 解码 owner、应用 XOR/parity/phase，与当前
-  工作集实测 `BlockQuality`；窗口普通编码完成后按组执行前余额整组重认证，
-  仅通过信用与存储收益双条件时一次性替换 packet/quality/ledger，`windows_`
-  只计一次。全局 alias 表同时驱动 owner 延迟退休：owner rank 记录所有
-  alias 读计数，远程 alias 消费经窗口通知释放。`aliases_cross_rank_committed`
-  只在真正跨 rank owner 提交时计数。Alias 按实际块几何运行（本地试探覆盖
-b=12–18 × AoS/SoA 与跨卡 b=17/18）。
+  范数分解 → `simulate_public_tests.cpp` norm-audit；同卡配对 Alias 查询 →
+  `dist_exec_tests.cpp` alias 用例；20q 验收 → 脚本产物。
+- 说明：跨组 Alias 由 StageSchedule 分块访问序同卡配对执行（代表组窗后紧跟
+  配对组窗，缩窗不跨相位边界），资格不成立时普通调度且不建跨组 Alias。
+  Trial 在配对组逐点比较：精确相等复用 Owner 质量矩，非精确解码最终 Owner
+  包后于设备端实测并整组重认证；组内 Alias 同路径仅替换 mate 槽。下一阶段
+  开始执行全阶段 alias→owner 表收集（allreduce 计数 + allgatherv 形态；
+  空表同样执行集合），Owner 包定向取包去重并登记，普通窗口输入命中登记
+  时直接引用缓存副本（内存仍按阶段起始增量计价）。全局 alias 表同时驱动
+  owner 延迟退休：本地读由 SourceRetirement 门限，远程读由阶段起始传输
+  discharged。创建恒同卡，`aliases_cross_rank_committed` 已删除。
+  Alias 按实际块几何运行（本地试探覆盖 b=12–18 × AoS/SoA）。
 - 删除/替代：平面 `PlanarParams`/`PayloadLayout` 及其 47 B 信封被 v3
   AoS 载荷替代；Raw/Zero 语义不变。
 

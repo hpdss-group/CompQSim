@@ -76,8 +76,9 @@
             structure_capacity_, stream_, template_hints, runtime_switches.dither_key_replay,
             static_cast<unsigned>(block_amplitudes_), workspace_layout_);
       staging_ = std::make_unique<PinnedStaging>(raw_block_bytes_, stream_);
-      orbit_alias_trial_.reserve(profile.alias_blocks, profile.alias_owner_snapshot,
-                                 static_cast<std::size_t>(block_amplitudes_));
+      orbit_alias_trial_.reserve(profile.alias_slots, profile.alias_blocks,
+                                 static_cast<std::size_t>(block_amplitudes_),
+                                 workspace_layout_);
       if (profile.alias_reload_bytes) orbit_reload_items_.allocate(profile.alias_reload_bytes);
       if (profile.device_bytes(second_bank) != device_bytes() ||
           profile.host_bytes() != host_bytes())
@@ -221,44 +222,23 @@
 
   std::size_t reload_native_blocks(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t count, const std::uint64_t* ranks) {
-    const bool structure = structure_codec_ &&
-        compression::is_structure_representation(blocks[0]->meta.representation);
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     ensure_native_codec();
-    auto& manager = memory::MemoryManager::instance();
-    native_reload_items_.clear();
-    native_reload_items_.reserve(count);
+    std::vector<std::pair<const compression::CompressedBlock*,
+                          backend::hip::ComplexView>> items;
+    items.reserve(count);
     for (std::size_t offset = 0; offset < count; ++offset) {
       const auto rank = ranks ? ranks[offset] : first_rank + offset;
       const auto& block = *blocks[offset];
-      const auto& meta = block.meta;
-      const auto length = meta.payload_len;
-      validate_upload(rank, meta, length);
-      const void* payload = nullptr;
-      if (block.payload.tier == MemoryTier::kDevice) {
-        payload = manager.device_read(block.payload);
-        if (!payload) throw std::invalid_argument("compqsim: null device block payload");
-      } else {
-        const auto* source = memory::block_payload_read(block);
-        if (!source) throw std::invalid_argument("compqsim: null block payload");
-        compression::validate_host_block_payload(meta, source, length);
-        auto* destination = static_cast<std::byte*>(codecs_.encoded_io()) + offset * raw_block_bytes_;
-        staging_->upload_async(source, length, destination);
-        payload = destination;
-      }
-      native_reload_items_.push_back({&meta, payload, slot_view(rank)});
-      if constexpr (kProfiling) stats_.bytes_h2d += length;
+      validate_upload(rank, block.meta, block.meta.payload_len);
+      items.emplace_back(&block, slot_view(rank));
+      if constexpr (kProfiling) stats_.bytes_h2d += block.meta.payload_len;
     }
     if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
     const auto started = std::chrono::steady_clock::now();
     std::size_t streams = 0;
-    if (structure) {
-      structure_codec_->decode(native_reload_items_.data(),native_reload_items_.size());
-      streams = native_reload_items_.size();
-    } else {
-      streams = codecs_.codec()->decode_native_batch(native_reload_items_);
-    }
+    decode_batch_to_views(items, &streams);
     stats_.native_batched_reload_streams += streams;
     record_batch_width(count, streams);
     stats_.codec_decode_ms += milliseconds_since(started);
@@ -266,6 +246,110 @@
     return count;
   }
 
+  // 统一批量解码到任意视图(普通 reload 与 Alias 实测共用):按表示分桶
+  // (Zero 清零 / Raw 标量解码 / 结构批量 / Planar 批量),主机包经 staging
+  // 落入 encoded_io 分槽,设备包直读;分块上限取 encoded_io 槽数与批宽较小者。
+  // Alias 表示禁止出现(调用方筛选时已跳过)。
+  void decode_batch_to_views(
+      const std::vector<std::pair<const compression::CompressedBlock*,
+                                  backend::hip::ComplexView>>& items,
+      std::size_t* streams_out = nullptr) {
+    struct Pending {
+      const compression::CompressedBlock* block;
+      backend::hip::ComplexView view;
+    };
+    std::vector<Pending> structure_items;
+    std::vector<Pending> planar_items;
+    std::vector<Pending> raw_items;
+    for (const auto& [block, view] : items) {
+      if (!block) throw std::invalid_argument("compqsim: decode-to-view missing block");
+      validate_meta(block->meta);
+      const auto rep = block->meta.representation;
+      if (rep == compression::Representation::kZero) {
+        if (workspace_layout_ == WorkspaceLayout::kSoA) {
+          hip_check(hipMemsetAsync(view.real, 0, block_amplitudes_ * sizeof(float), stream_),
+                    "decode-to-view zero real");
+          hip_check(hipMemsetAsync(view.imaginary, 0, block_amplitudes_ * sizeof(float), stream_),
+                    "decode-to-view zero imaginary");
+        } else {
+          hip_check(hipMemsetAsync(view.aos, 0, raw_block_bytes_, stream_),
+                    "decode-to-view zero");
+        }
+        continue;
+      }
+      if (rep == compression::Representation::kAlias)
+        throw std::invalid_argument("compqsim: alias packet is not a valid decode owner");
+      if (rep == compression::Representation::kRaw) {
+        raw_items.push_back({block, view});
+        continue;
+      }
+      ensure_payload_codec(block->meta);
+      (compression::is_structure_representation(rep) ? structure_items : planar_items)
+          .push_back({block, view});
+    }
+    const auto io_blocks = static_cast<std::size_t>(std::max<std::uint64_t>(
+        1, codecs_.capacity() / std::max<std::uint64_t>(raw_block_bytes_, 1)));
+    const auto stage_into = [&](const compression::CompressedBlock& block,
+                                std::byte* destination) -> const void* {
+      if (block.payload.tier == MemoryTier::kDevice) {
+        const void* payload =
+            memory::MemoryManager::instance().device_read(block.payload);
+        if (!payload) throw std::invalid_argument("compqsim: null device block payload");
+        return payload;
+      }
+      const auto* source = memory::block_payload_read(block);
+      if (!source) throw std::invalid_argument("compqsim: null block payload");
+      compression::validate_host_block_payload(block.meta, source, block.meta.payload_len);
+      staging_->upload_async(source, block.meta.payload_len, destination);
+      return destination;
+    };
+    const auto decode_bucket = [&](std::vector<Pending>& bucket, std::size_t max_items,
+                                   bool structure) {
+      std::vector<backend::hip::NativeDecodeItem> staged;
+      std::size_t begin = 0;
+      while (begin < bucket.size()) {
+        const auto count = std::min({bucket.size() - begin, max_items, io_blocks});
+        staged.clear();
+        staged.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+          const auto& pending = bucket[begin + i];
+          auto* destination = static_cast<std::byte*>(codecs_.encoded_io()) +
+                              i * raw_block_bytes_;
+          staged.push_back({&pending.block->meta,
+                            stage_into(*pending.block, destination), pending.view});
+        }
+        if (structure) {
+          structure_codec_->decode(staged.data(), staged.size());
+          if (streams_out) *streams_out += staged.size();
+        } else {
+          const auto streams = codecs_.codec()->decode_native_batch(staged);
+          if (streams_out) *streams_out += streams;
+        }
+        begin += count;
+      }
+    };
+    if (!structure_items.empty()) {
+      if (!structure_codec_)
+        throw std::invalid_argument("compqsim: native structure reload needs its runtime");
+      decode_bucket(structure_items,
+                    structure_capacity_ ? structure_capacity_ : io_blocks, true);
+    }
+    if (!planar_items.empty()) {
+      ensure_native_codec();
+      decode_bucket(planar_items, batch_width_ ? batch_width_ : io_blocks, false);
+    }
+    if (!raw_items.empty()) {
+      ensure_native_codec();
+      // Raw 无批量路径(标量解码含 SoA 解交织),逐个同步解码;有损阶段的
+      // Raw 回退块占比低,逐个成本可接受。
+      for (const auto& pending : raw_items) {
+        auto* destination = static_cast<std::byte*>(codecs_.encoded_io());
+        const void* payload = stage_into(*pending.block, destination);
+        codecs_.codec()->decode(pending.block->meta, payload, pending.view);
+        if (streams_out) *streams_out += 1;
+      }
+    }
+  }
 
   std::size_t reload_group_native_bucketed(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) override {

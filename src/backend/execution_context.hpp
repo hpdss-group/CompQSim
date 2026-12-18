@@ -33,6 +33,7 @@
 #include "compression/error_control.hpp"
 #include "compression/stage_fidelity.hpp"
 #include "compression/numeric_bound.hpp"
+#include "core/schedule_math.hpp"
 #include "planner/execution_plan.hpp"
 
 namespace compqsim {
@@ -55,6 +56,9 @@ struct CompressionStageConfig {
   std::size_t held_blocks = 0;
   std::uint64_t blocks_per_group = 0;
   int rank_count = 1;
+  // 本阶段执行几何(质量切片下标公式来源);未设(ranks==0)时由上下文按
+  // 普通调度以 rank_count 合成,兼容不经驱动的直接调用方。
+  StageSchedule schedule;
   bool exact = true;
   stage_fidelity::StructureOffer offer{0., 1., 1.};
   stage_fidelity::AffineOffer affine;
@@ -132,13 +136,6 @@ class ExecutionContext : public QueryContext {
   // staging 槽)。返回 false = 全部落定;true = 仍有在途。
   virtual bool poll_persists() = 0;
   // read_workspace 见 QueryContext。
-  // Read a bounded amplitude range for cross-card alias quality measurement.
-  virtual void read_workspace_range(std::uint64_t first_amplitude, std::byte* out,
-                                    std::uint64_t bytes) {
-    if (first_amplitude != 0)
-      throw std::logic_error("compqsim: range workspace read is unavailable");
-    read_workspace(out, bytes);
-  }
   // synchronize 见 QueryContext。
 
   // Reserve stage quality records and install the window offer together.
@@ -160,24 +157,18 @@ class ExecutionContext : public QueryContext {
                                            std::uint64_t, std::uint64_t) {}
   virtual void observe_orbit_alias_group(std::uint64_t, const BlockId*, std::size_t) {}
   // Returns the number of installed OrbitAlias replacements (Zero replacements
-  // are not aliases).
+  // are not aliases). owner_blocks(可空,executed 组恒非空)为每槽 Owner 包:
+  // 配对组取已发布 Owner、组内取本组输出,上下文据此解码实测。
   virtual std::size_t finalize_orbit_alias_group(
-      std::uint64_t, std::vector<compression::CompressedBlock>&) {
+      std::uint64_t, std::vector<compression::CompressedBlock>&,
+      const compression::CompressedBlock* const* = nullptr) {
     return 0;
   }
-  // Cross-card aliases created in an earlier stage keep their owner packet in
+  // Aliases created in an earlier stage keep their owner packet in
   // this context until the aliases are consumed by the next stage.
-  virtual void configure_cross_card_alias(bool) {}
   virtual void replace_remote_alias_owners(std::vector<compression::CompressedBlock>) {}
   virtual const compression::CompressedBlock* remote_alias_owner(BlockId) const {
     return nullptr;
-  }
-  // Re-certify the whole group against its saved incoming balance after
-  // replacing selected slots with measured cross-card alias candidates.
-  virtual std::size_t finalize_cross_card_alias_group(
-      std::uint64_t, std::vector<compression::CompressedBlock>&,
-      const std::vector<compression::AliasProposal>&) {
-    return 0;
   }
   // apply_orbit_alias 见 QueryContext。
   virtual std::size_t orbit_alias_batch_width() const { return 1; }

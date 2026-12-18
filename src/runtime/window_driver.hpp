@@ -70,7 +70,7 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
                                std::uint64_t window_budget, int me,
                                std::uint64_t coexistence_bytes, bool transactional,
                                std::uint64_t pending_payload, std::uint64_t pending_meta,
-                               const CrossCardAliasPlan* cross_card, bool owners_published);
+                               const OwnerRegistry* registry = nullptr);
 
 // 阶段起始跨卡 owner 计价(纯本地计算):别名表分类为本地引用(执行者
 // 本地读 owner 源态)与远程请求(定向取回),并核算远程取回的新租约+帧
@@ -79,6 +79,7 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
 struct StageOwnerPricing {
   std::vector<std::pair<BlockId, BlockId>> local_refs;
   std::vector<std::pair<BlockId, int>> requests;
+  OwnerRegistry registry;  // 去重后的 (owner, dest) 登记,与 requests 同源同内容
   std::uint64_t increment = 0;
   std::string error;
 };
@@ -98,8 +99,8 @@ struct AdmitResult {
   bool prefetch_ok = false;   // 下一窗口输入交换可随当前计算共存
 };
 
-AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
-                         const WindowScheduler& scheduler,
+AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& schedule,
+                         std::uint64_t cursor, const WindowScheduler& scheduler,
                          const StageDistribution& source, CompressedState& state,
                          const Options& options, std::uint64_t bpg,
                          std::uint64_t capacity_bound, std::uint64_t window_budget,
@@ -107,8 +108,7 @@ AdmitResult admit_window(const BlockGroupIterator& it, std::uint64_t cursor,
                          std::size_t stage_index, bool transactional,
                          std::uint64_t pending_payload = 0, std::uint64_t pending_meta = 0,
                          const char* trace_path = nullptr,
-                         const CrossCardAliasPlan* cross_card = nullptr,
-                         const CompressedState* destination = nullptr,
-                         bool owners_published = true);
+                         const OwnerRegistry* registry = nullptr,
+                         const CompressedState* destination = nullptr);
 
 }  // namespace compqsim

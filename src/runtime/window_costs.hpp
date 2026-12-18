@@ -4,11 +4,11 @@
 
 #include <cstdint>
 #include <set>
+#include <utility>
 #include <vector>
 
-#include "backend/pauli_orbit_plan.hpp"
-#include "communication/exchange.hpp"
 #include "compqsim/options.hpp"
+#include "communication/exchange.hpp"
 #include "core/layout.hpp"
 #include "core/types.hpp"
 #include "runtime/distribution.hpp"
@@ -17,16 +17,10 @@
 
 namespace compqsim {
 
-// 跨卡 Alias 计划(准入计价与窗口执行共用同一份事实):掩码给出
-// group/block/local 三级 xor 配对,distribution 为 owner 组的已发布分布。
-struct CrossCardAliasPlan {
-  bool active = false;
-  pauli_orbit::Mask mask;
-  std::uint64_t group_xor = 0;
-  std::uint64_t block_xor = 0;
-  std::uint64_t local_xor = 0;
-  const StageDistribution* distribution = nullptr;
-};
+// 阶段起始已送达登记:(owner, destRank) 在阶段开始已通过定向取包送达 dest。
+// 普通窗口输入命中登记时跳过重复发送/接收(缓存副本计价保留在阶段起始增量),
+// 未命中按普通迁移计价。由驱动按全局 Alias 表 + 分布纯函数生成,全 rank 一致。
+using OwnerRegistry = std::set<std::pair<BlockId, int>>;
 
 struct WindowFlow {
   std::uint64_t expected_arrivals = 0;  // executor 角色:线格式到达的输入块数
@@ -40,38 +34,24 @@ struct WindowFlow {
 // begin() 打包即拷贝;发送完成的块随后撤销(最后一次使用之后)。
 WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& window,
                            const StageDistribution& source, CompressedState& state,
-                           std::uint64_t bpg, int me);
+                           std::uint64_t bpg, int me,
+                           const OwnerRegistry* registry = nullptr);
 
-// Alias owner 配对谓词(生成与计价共用):owner 组来自较早窗口
-// (严格小于本窗首组),才可能已发布并被取包/测量。跨卡候选在任意块宽
-// 与布局下按同一调度谓词进入本地候选测量并分配三块 Host 数组;远端
-// 传输在计价处另叠加 R>1 与 holder!=executor 条件。
-inline bool owner_from_earlier_window(const CrossCardAliasPlan* cross_card, std::uint64_t group,
-                                      std::uint64_t first_group) {
-  return cross_card != nullptr && cross_card->active && cross_card->distribution != nullptr &&
-         ((group ^ cross_card->group_xor) < first_group);
-}
-
-// 本地候选测量的三块 Host 工作数组(input/owner_amps/reconstructed)
-// 净容量,单块按振幅计;每本地执行窗口只计一次(组间释放)。
-std::uint64_t cross_card_workspace_bytes(std::uint64_t block_amplitudes);
-
-// 单个 owner 传输的峰值增量(共用口径):接收侧帧载荷与解包租约同时
+// 单个阶段起始 owner 传输的峰值增量(共用口径):接收侧帧载荷与解包租约同时
 // 存活至 complete(),计 payload + round(payload) + envelope;发送侧
 // 计发送帧(payload+envelope),Device 驻留还须计 Host 降级拷贝。
-std::uint64_t cross_card_transfer_charge(std::uint64_t payload_bytes, std::uint64_t envelope,
-                                         bool receiver, bool sender_device_tier);
+std::uint64_t owner_transfer_charge(std::uint64_t payload_bytes, std::uint64_t envelope,
+                                    bool receiver, bool sender_device_tier);
 
 // 每组瞬态对价:作为旧持有者的发送(实际载荷),作为 executor(至多一组)
 // 的输入接收(上界)+ 输出暂存(capacity_bound,含 Raw 回退,不重复预约)。
-// 线格式成帧(消息头摊销按每块最坏)与信封一并计入。跨卡 owner:
-// owners_published 为真时发送侧按 destination 实际包长计价、缺失即协议
-// 错误;为假(预取预估,owner 尚未发布)用 capacity_bound 上界。
+// 线格式成帧(消息头摊销按每块最坏)与信封一并计入。登记命中的块不计
+// 普通发送/接收份额(副本已在阶段起始计价并整阶段留存)。
 std::vector<std::uint64_t> transient_footprints(
     const BlockGroupIterator& it, const WindowSchedule& window,
     const StageDistribution& source, const CompressedState& state,
     const CompressedState* destination, std::uint64_t bpg, std::uint64_t capacity_bound,
-    int me, const CrossCardAliasPlan* cross_card = nullptr, bool owners_published = true);
+    int me, const OwnerRegistry* registry = nullptr);
 
 struct PersistentPrefixCost {
   // 执行期峰值必须容纳的新输出载荷完整块数与单块取整容量。新输出在旧块
@@ -79,9 +59,6 @@ struct PersistentPrefixCost {
   std::uint64_t payload_blocks = 0;
   std::uint64_t block_capacity = 0;
   std::uint64_t host_only = 0;
-  // 窗内峰值增量(非持久):跨卡接收租约(整窗持留)+ 本地三块数组 +
-  // 发送侧 Device->Host 降级拷贝,与持久成本同时存活时计入 Host 峰值。
-  std::uint64_t cross_peak = 0;
 };
 
 // Snapshot the same per-group charges for every candidate prefix once.
@@ -90,7 +67,7 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     const CompressedState& state, const CompressedState* destination, std::uint64_t bpg,
     std::uint64_t capacity_bound, int me, bool transactional,
     std::uint64_t pending_payload, std::uint64_t pending_meta,
-    const CrossCardAliasPlan* cross_card = nullptr, bool owners_published = true);
+    const OwnerRegistry* registry = nullptr);
 
 // Host 余量:预算为 0 时不限(返回 ∞),否则 max(预算-当前占用, 0)。
 // 准入预检/权威复核/取包计价同口径共用。

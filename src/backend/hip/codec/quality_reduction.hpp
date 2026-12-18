@@ -1,0 +1,80 @@
+// Quality reduction device math shared by the planar codec and the orbit
+// alias trial: fixed-shape Reduction/QualityReduction PODs and the
+// __device__ inline combine/finish/project helpers. No __global__ kernels
+// live here, so multiple translation units may include this header without
+// duplicate-definition errors; each TU keeps its own kernel launches.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include <hip/hip_runtime.h>
+
+namespace compqsim::backend::hip {
+
+inline constexpr unsigned kThreads = 256;
+
+// The five values carry sums; packet checks use flags[1]. Shared memory
+// and host readback use this fixed POD.
+struct Reduction {
+  double value[5];
+  unsigned long long flags[4];
+};
+static_assert(sizeof(Reduction) == 72);
+
+// Preserve moments and the projection while the lossy residual pass reuses
+// partials. Exact blocks only need the initialized prefix.
+struct QualityReduction {
+  Reduction sums;
+  double projection[2];
+  Reduction tail;
+};
+static_assert(sizeof(QualityReduction) == 160);
+constexpr std::size_t kExactQualityBytes = offsetof(QualityReduction, tail);
+static_assert(kExactQualityBytes == sizeof(Reduction) + 2 * sizeof(double));
+constexpr std::uint64_t reduction_bytes(unsigned blocks) {
+  return std::uint64_t(blocks) * sizeof(Reduction) +
+      sizeof(QualityReduction);
+}
+
+__device__ inline void combine(Reduction& a, const Reduction& b) {
+  for (unsigned j = 0; j < 5; ++j) a.value[j] += b.value[j];
+  for (unsigned j = 0; j < 4; ++j) a.flags[j] += b.flags[j];
+  return;
+}
+
+__device__ inline void finish_partial(Reduction local, Reduction* shared, Reduction* out) {
+  shared[threadIdx.x] = local;
+  __syncthreads();
+  for (unsigned stride = kThreads / 2; stride; stride >>= 1) {
+    if (threadIdx.x < stride) combine(shared[threadIdx.x], shared[threadIdx.x + stride]);
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) out[blockIdx.x] = shared[0];
+  return;
+}
+
+__device__ inline void reduce_final_partials(const Reduction* partial, unsigned count,
+                                      Reduction* out, Reduction* shared) {
+  Reduction local{};
+  for (unsigned i = threadIdx.x; i < count; i += kThreads) combine(local, partial[i]);
+  finish_partial(local, shared, out);
+  return;
+}
+
+// Match complex<double> / double with separately rounded divisions.
+__device__ inline void set_projection(QualityReduction& result, const Reduction& sums) {
+  const bool valid = !sums.flags[0] && sums.value[0] > 0.0;
+  result.projection[0] = valid ? __ddiv_rn(sums.value[2], sums.value[0]) : 0.0;
+  result.projection[1] = valid ? __ddiv_rn(sums.value[3], sums.value[0]) : 0.0;
+}
+
+__device__ inline void project_partials(const Reduction* partial, unsigned count,
+                                 QualityReduction* out, Reduction* shared) {
+  Reduction local{};
+  for (unsigned i = threadIdx.x; i < count; i += kThreads) combine(local, partial[i]);
+  finish_partial(local, shared, &out->sums);
+  if (threadIdx.x == 0) set_projection(*out, shared[0]);
+}
+
+}  // namespace compqsim::backend::hip

@@ -471,17 +471,6 @@
 
   bool poll_persists() override { return staging_->poll_all_downloads(); }
 
-  void read_workspace_range(std::uint64_t first_amplitude, std::byte* output,
-                            std::uint64_t bytes) override {
-    if (first_amplitude + (bytes + sizeof(StateAmplitude) - 1) / sizeof(StateAmplitude) >
-        ws_valid_amplitudes_)
-      throw std::invalid_argument("compqsim: workspace range read exceeds valid range");
-    if (bytes == 0) return;
-    if (output == nullptr)
-      throw std::invalid_argument("compqsim: null workspace range read output");
-    read_workspace_transfer(first_amplitude, output, bytes);
-  }
-
   void read_workspace(std::byte* output, std::uint64_t bytes) override {
     if (bytes > ws_bytes_) throw std::invalid_argument("compqsim: workspace read exceeds capacity");
     if (bytes == 0) return;

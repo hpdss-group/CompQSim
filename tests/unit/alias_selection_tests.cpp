@@ -386,32 +386,45 @@ TEST_CASE("alias replacement is single-install per group", "[alias-selection][le
   CHECK(payload_intact(outputs[0]));
 }
 
-TEST_CASE("frozen alias proposal aggregates the replaced baseline slice", "[alias-selection]") {
+TEST_CASE("alias apply aggregates replaced baseline slice before install", "[alias-selection]") {
   using namespace compqsim::compression;
-  std::vector<BlockQuality> baseline(3, exact_quality());
-  baseline[1].moments.e = 0.25;  // 基线普通编码质量
+  auto outputs = make_outputs(3);
+  std::vector<BlockQuality> slice(3, exact_quality());
+  slice[1].moments.e = 0.25;  // 基线普通编码质量
+  WindowBudgetLedger ledger;
+  ledger.begin_stage(test_limits(), true);
+  ledger.begin_group(false);
   AliasProposal proposal;
   proposal.slot = 1;
   proposal.quality = exact_quality();
-  proposal.quality.moments.e = 0.5;  // 别名重建实测质量
+  proposal.quality.moments.e = 0.05;  // 别名重建实测质量(优于基线)
   proposal.replacement = OrbitAliasParams{0, 0, 0, 0};
   proposal.saved_bytes = 10;
-  const auto frozen = freeze_alias_proposal({proposal}, baseline.data(), baseline.size());
-  REQUIRE(frozen.proposals.size() == 1);
-  // 聚合 = 基线(3×n/o=1,e=0.25)中槽 1 换实测(e=0.5)。
-  CHECK(frozen.aggregate.n == 3.L);
-  CHECK(frozen.aggregate.q == 3.L);
-  CHECK(frozen.aggregate.error == 0.5L);
-  // 空提案冻结 = 基线聚合。
-  const auto empty = freeze_alias_proposal({}, baseline.data(), baseline.size());
-  CHECK(empty.aggregate.error == 0.25L);
-  // 非法描述符冻结即抛错(越界/乱序),与安装入口同口径。
+  const auto result = apply_alias(outputs, slice.data(), {proposal}, ledger);
+  REQUIRE(result.accepted);
+  CHECK(result.aliases == 1);
+  // 切片只替换被提案槽,其余基线质量原样保留(聚合的写回面)。
+  CHECK(slice[1].moments.e == 0.05);
+  CHECK(slice[0].moments.e == 0.0);
+  CHECK(slice[2].moments.e == 0.0);
+  CHECK(outputs[1].meta.representation == compqsim::compression::Representation::kAlias);
+  // 空提案不安装、不抛错。
+  WindowBudgetLedger ledger2;
+  ledger2.begin_stage(test_limits(), true);
+  ledger2.begin_group(false);
+  const auto empty = apply_alias(outputs, slice.data(), {}, ledger2);
+  CHECK_FALSE(empty.accepted);
+  CHECK_FALSE(empty.missed);
+  // 非法描述符在修改前抛错(越界/乱序),与安装入口同口径。
+  WindowBudgetLedger ledger3;
+  ledger3.begin_stage(test_limits(), true);
+  ledger3.begin_group(false);
   AliasProposal bad = proposal;
   bad.slot = 3;
-  CHECK_THROWS_AS(freeze_alias_proposal({bad}, baseline.data(), baseline.size()),
-                  std::logic_error);
+  CHECK_THROWS_AS(apply_alias(outputs, slice.data(), {bad}, ledger3), std::logic_error);
   AliasProposal first = proposal;
   first.slot = 0;
-  CHECK_THROWS_AS(freeze_alias_proposal({proposal, first}, baseline.data(), baseline.size()),
+  CHECK_THROWS_AS(apply_alias(outputs, slice.data(), {proposal, first}, ledger3),
                   std::logic_error);
+  CHECK(payload_intact(outputs[0]));
 }

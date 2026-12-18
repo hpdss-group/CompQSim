@@ -59,6 +59,27 @@ namespace {
 
 using namespace context_planning;
 
+constexpr unsigned kAuditThreads = 256;
+
+template <WorkspaceLayout Layout>
+__global__ void audit_energy_kernel(backend::hip::ConstComplexView input,
+                                    std::uint64_t count, double* out) {
+  __shared__ double shared[kAuditThreads];
+  double local = 0.0;
+  for (std::uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += gridDim.x * blockDim.x) {
+    const auto v = backend::hip::load<Layout>(input, i);
+    local += double(v.x) * v.x + double(v.y) * v.y;
+  }
+  shared[threadIdx.x] = local;
+  __syncthreads();
+  for (unsigned stride = kAuditThreads / 2; stride; stride >>= 1) {
+    if (threadIdx.x < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (!threadIdx.x) out[blockIdx.x] = shared[0];
+}
+
 class HipExecutionContext : public ExecutionContext {
  public:
 #include "backend/hip/session/execution_context_lifecycle.inc"

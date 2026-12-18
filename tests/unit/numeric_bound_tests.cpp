@@ -167,7 +167,8 @@ TEST_CASE("stage block bound covers every rank across the geometry matrix",
           std::uint64_t total = 0;
           for (int rank = 0; rank < ranks; ++rank) {
             const StageDistribution distribution(
-                layout, inner, ranks, ExecutorPolicy::kRoundRobin);
+                layout, inner,
+                ordinary_stage_schedule(groups, ranks, ExecutorPolicy::kRoundRobin));
             const std::uint64_t held = distribution.held_count(rank);
             CHECK(bound >= held);
             total += held;

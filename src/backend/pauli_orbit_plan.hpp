@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/layout.hpp"
+#include "core/schedule_math.hpp"
 #include "frontend/gate_catalog.hpp"
 #include "planner/execution_plan.hpp"
 
@@ -140,45 +141,53 @@ inline OrbitXorLocation locate_orbit_xor(const StateLayout& layout,
   return locate_orbit_xor(groups, amplitude_flip);
 }
 
-struct StageAliasSchedule {
-  bool group_order = false;
-  bool cross_card = false;
-  std::uint64_t group_xor = 0;
+// 一阶段的调度决策:StageSchedule(执行几何)与 Trial 参数(slot/local/block
+// XOR)。唯一资格谓词由驱动(实际执行)、上下文规划(预留)与后端 Trial 共用:
+// pair_allowed 表示本阶段允许有损 Trial(驱动传 NativeLossy;规划传保守真)。
+// 配对资格:跨组分量非零、配对数不少于 rank 数(否则必有 rank 全程闲置)、
+// 配对持有组数不超过现有普通界 ceil(groups/R)(否则数值证书 Bmax 不成立)。
+// 不合格时 schedule 为普通调度且本阶段不建跨组 Alias;组内 partner
+// (group_xor==0、slot_xor!=0)走普通窗口 + Trial,不需跨组重排。
+// 提交后于非末阶段同样成立:后续阶段按既有 Alias 解码路径消费(本地读由
+// SourceRetirement 门限、远端 owner 阶段起始取包并缓存),无需阶段位置门。
+struct StageScheduleDecision {
+  StageSchedule schedule;
   std::uint64_t slot_xor = 0;
   std::uint64_t local_xor = 0;
+  std::uint64_t block_xor = 0;  // flip >> b(块级 XOR,定位 owner 块)
+  bool trial_active = false;
 };
 
-inline StageAliasSchedule stage_alias_schedule(
+inline StageScheduleDecision decide_stage_schedule(
     const StateLayout& layout, const std::vector<std::uint32_t>& inner,
-    const Mask& mask, std::size_t stage_index, std::size_t stage_count,
-    int rank_count) {
-  StageAliasSchedule result;
+    const Mask& mask, int rank_count, ExecutorPolicy policy, bool pair_allowed) {
+  if (rank_count < 1)
+    throw std::invalid_argument("compqsim: stage schedule ranks < 1");
+  const BlockGroupIterator groups(layout, inner);
+  StageScheduleDecision result;
+  result.schedule.group_count = groups.group_count();
+  result.schedule.ranks = rank_count;
+  result.schedule.shift = policy == ExecutorPolicy::kRoundRobinShifted ? 1 : 0;
   if (!mask.known || !mask.flip) return result;
-  const auto location = locate_orbit_xor(layout, inner, mask.flip);
-  (void)stage_index;
-  (void)stage_count;
-  // Single qualification predicate shared by scheduling, workspace
-  // reservation and the backend trial: the local group-order trial runs
-  // single-rank at any block width/layout, and multi-rank for a
-  // within-group partner at every stage; a cross-group partner is
-  // measured through the cross-card host path. No width/layout branch.
-  // A within-group partner lives in the group the executing rank already
-  // holds, so committing it in a non-last stage needs no new transport:
-  // later stages resolve exactly like any other alias -- local owners are
-  // reload-gated by SourceRetirement's local refs, remote owners are
-  // priced, fetched and cached per stage before the window runs, and the
-  // final-result reload uses the same paths already exercised by
-  // single-rank group-order and cross-card aliases in earlier stages.
-  if (rank_count == 1 || (rank_count > 1 && location.group_xor == 0)) {
-    result.group_order = true;
-  } else if (location.group_xor != 0) {
-    result.cross_card = true;
+  const auto location = locate_orbit_xor(groups, mask.flip);
+  result.slot_xor = location.slot_xor;
+  result.local_xor = location.local_xor;
+  result.block_xor = mask.flip >> layout.block_qubits;
+  const auto groups_count = groups.group_count();
+  const auto pairs = groups_count / 2;
+  const auto ranks = static_cast<std::uint64_t>(rank_count);
+  const auto ceil_div = [](std::uint64_t a, std::uint64_t b) {
+    return (a + b - 1) / b;
+  };
+  const bool pair = pair_allowed && location.group_xor != 0 && pairs >= ranks &&
+                    2 * ceil_div(pairs, ranks) <= ceil_div(groups_count, ranks);
+  result.schedule.pair = pair;
+  if (pair) {
+    result.schedule.group_xor = location.group_xor;
+    result.schedule.pivot = location.group_pivot;
   }
-  if (result.group_order || result.cross_card) {
-    result.group_xor = location.group_xor;
-    result.slot_xor = location.slot_xor;
-    result.local_xor = location.local_xor;
-  }
+  result.trial_active =
+      pair_allowed && (pair || (location.group_xor == 0 && location.slot_xor != 0));
   return result;
 }
 

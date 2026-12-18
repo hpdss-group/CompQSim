@@ -107,7 +107,8 @@ constexpr std::uint64_t RunStats::* kLossySummedStats[] = {
     &RunStats::native_batched_scan_blocks,
     &RunStats::native_batched_quality_blocks,
     &RunStats::aliases_committed,
-    &RunStats::aliases_cross_rank_committed,
+    &RunStats::transfer_payload_bytes,
+    &RunStats::alias_owner_cache_hits,
 };
 constexpr std::uint64_t GatePlanHits::* kGatePlanHitFields[] = {
     &GatePlanHits::phase,   &GatePlanHits::permutation, &GatePlanHits::counted,

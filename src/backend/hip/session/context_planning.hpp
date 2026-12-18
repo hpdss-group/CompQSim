@@ -34,8 +34,9 @@ struct ContextMemoryProfile {
   std::uint64_t diagnostic_device_bytes = 0;
   std::uint64_t alias_device_bytes = 0;
   std::uint64_t alias_reload_bytes = 0;
-  std::size_t alias_blocks = 0;
-  bool alias_owner_snapshot = false;
+  std::size_t alias_blocks = 0;       // 解码/快照存储容量(块数)
+  std::size_t alias_slots = 0;        // 比较/测量元数据容量(最大组槽数)
+  bool alias_owner_snapshot = false;  // 任一阶段需完整 Owner 快照(跨组)
   std::size_t structure_capacity = 0;
   std::uint64_t device_bytes(bool second_bank) const {
     return workspace_bytes * (second_bank ? 2 : 1) + io_bytes +
@@ -95,7 +96,8 @@ inline bool decide_second_bank(bool lossy, double fidelity_budget, bool multigro
 }
 
 struct AliasWorkspaceRequirement {
-  std::size_t blocks = 0;
+  std::size_t slots = 0;           // 最大 trial 组槽数(元数据/归约部分量)
+  std::size_t storage_blocks = 0;  // 解码缓冲区块数(跨组整组、组内批宽)
   bool owner_snapshot = false;
   std::size_t reload_blocks = 0;
 };
@@ -107,34 +109,37 @@ struct AliasWorkspaceRequirement {
 inline AliasWorkspaceRequirement alias_workspace_requirement(
     const Options& options, const ExecutionPlan& plan, std::size_t rank_count,
     const std::vector<pauli_orbit::Mask>* orbit_masks, std::uint64_t layout_b,
-    std::uint64_t ws_amplitudes, std::uint64_t block_amplitudes) {
+    std::uint64_t ws_amplitudes, std::uint64_t block_amplitudes,
+    std::size_t scratch_blocks = 1) {
   AliasWorkspaceRequirement requirement;
   (void)options;
   if (orbit_masks == nullptr) {
-    requirement.blocks = static_cast<std::size_t>(ws_amplitudes / block_amplitudes);
+    requirement.slots = static_cast<std::size_t>(ws_amplitudes / block_amplitudes);
     requirement.owner_snapshot =
         rank_count == 1 && plan_has_multigroup(plan, layout_b);
-    requirement.reload_blocks = requirement.blocks;
+    requirement.storage_blocks = requirement.owner_snapshot ? requirement.slots : 0;
+    requirement.reload_blocks = requirement.slots;
     return requirement;
   }
   std::size_t first_alias_stage = plan.stages.size();
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const pauli_orbit::Mask mask =
         si < orbit_masks->size() ? (*orbit_masks)[si] : pauli_orbit::Mask{};
-    const auto schedule = pauli_orbit::stage_alias_schedule(
-        plan.layout, plan.stages[si].inner, mask, si, plan.stages.size(),
-        static_cast<int>(rank_count));
+    // 预留侧 pair_allowed 保守取真(任一阶段可能有损);与驱动同一决策函数。
+    const auto decision = pauli_orbit::decide_stage_schedule(
+        plan.layout, plan.stages[si].inner, mask, static_cast<int>(rank_count),
+        ExecutorPolicy::kRoundRobin, true);
     const std::size_t blocks_per_group =
         std::size_t{1} << plan.stages[si].inner.size();
-    const bool trial_active = schedule.group_order &&
-                              (schedule.group_xor != 0 || schedule.slot_xor != 0);
-    if (trial_active) {
-      requirement.blocks = std::max(requirement.blocks, blocks_per_group);
-      requirement.owner_snapshot =
-          requirement.owner_snapshot || schedule.group_xor != 0;
-    }
-    if (trial_active || schedule.cross_card)
+    if (decision.trial_active) {
+      requirement.slots = std::max(requirement.slots, blocks_per_group);
+      const bool full = decision.schedule.pair;
+      requirement.storage_blocks = std::max(
+          requirement.storage_blocks,
+          full ? blocks_per_group : std::min(blocks_per_group, scratch_blocks));
+      requirement.owner_snapshot = requirement.owner_snapshot || full;
       first_alias_stage = std::min(first_alias_stage, si);
+    }
   }
   // Aliases committed in a stage may be reloaded by any later stage's group.
   if (first_alias_stage < plan.stages.size()) {
@@ -165,13 +170,20 @@ inline ContextMemoryProfile estimate_context_profile(
         block_amplitudes, workspace_layout, compression::representation_for_options_codec(options.codec), batch_width);
   }
   if (lossy && options.fidelity_error_budget > 0.0) {
+    const std::size_t structure_cap =
+        backend::hip::structure_geometry_supported(block_amplitudes)
+            ? std::min<std::size_t>(32, std::max<std::size_t>(1, batch_width))
+            : 0;
+    const std::size_t scratch =
+        std::max({batch_width, structure_cap, std::size_t{1}});
     const auto alias = alias_workspace_requirement(
         options, plan, rank_count, orbit_masks, layout_b,
-        geometry.ws_amplitudes, block_amplitudes);
-    profile.alias_blocks = alias.blocks;
+        geometry.ws_amplitudes, block_amplitudes, scratch);
+    profile.alias_blocks = alias.storage_blocks;
+    profile.alias_slots = alias.slots;
     profile.alias_owner_snapshot = alias.owner_snapshot;
     profile.alias_device_bytes = backend::hip::orbit_alias::Trial::estimate_device_bytes(
-        profile.alias_blocks, profile.alias_owner_snapshot,
+        profile.alias_slots, profile.alias_blocks,
         static_cast<std::size_t>(block_amplitudes));
     if (batch_width >= 2 && alias.reload_blocks) {
       const auto reload_blocks = std::min<std::size_t>(alias.reload_blocks, batch_width);
@@ -193,27 +205,6 @@ inline ContextMemoryProfile estimate_context_profile(
   profile.pinned_host_bytes = raw_block_bytes * 4;
   if (norm_audit) profile.diagnostic_device_bytes = sizeof(double);
   return profile;
-}
-
-constexpr unsigned kAuditThreads = 256;
-
-template <WorkspaceLayout Layout>
-__global__ void audit_energy_kernel(backend::hip::ConstComplexView input,
-                                    std::uint64_t count, double* out) {
-  __shared__ double shared[kAuditThreads];
-  double local = 0.0;
-  for (std::uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
-       i += gridDim.x * blockDim.x) {
-    const auto v = backend::hip::load<Layout>(input, i);
-    local += double(v.x) * v.x + double(v.y) * v.y;
-  }
-  shared[threadIdx.x] = local;
-  __syncthreads();
-  for (unsigned stride = kAuditThreads / 2; stride; stride >>= 1) {
-    if (threadIdx.x < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
-    __syncthreads();
-  }
-  if (!threadIdx.x) out[blockIdx.x] = shared[0];
 }
 
 }  // namespace context_planning

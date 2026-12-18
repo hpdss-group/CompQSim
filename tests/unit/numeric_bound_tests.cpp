@@ -1,10 +1,12 @@
 // Numeric summation bounds and per-stage local block upper bounds.
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
 
+#include "backend/pauli_orbit_plan.hpp"
 #include "compression/error_control.hpp"
 #include "compression/numeric_bound.hpp"
 #include "compression/quality/moments.hpp"
@@ -180,6 +182,46 @@ TEST_CASE("stage block bound covers every rank across the geometry matrix",
     }
   }
   CHECK(combinations > 25000);
+}
+
+TEST_CASE("paired stage block bound matches max held count on non-power-of-two ranks",
+          "[planner][bound]") {
+  constexpr std::uint32_t b = 12;
+  std::uint64_t exceeds_ordinary = 0;
+  for (unsigned n : {16u, 18u, 20u}) {
+    const StateLayout layout(n, b);
+    for (unsigned inner_size = 1; inner_size <= 2; ++inner_size) {
+      std::vector<std::uint32_t> inner;
+      for (unsigned j = 0; j < inner_size; ++j) inner.push_back(b + j);
+      // First outer bit: cross-group for every inner above.
+      const pauli_orbit::Mask mask{std::uint64_t{1} << (b + inner_size), 0, 0, true};
+      for (int ranks : {1, 2, 3, 4, 5, 6, 8}) {
+        const auto decision = pauli_orbit::decide_stage_schedule(
+            layout, inner, mask, ranks, ExecutorPolicy::kRoundRobin, true);
+        const auto bound = stage_block_bound(layout, inner, decision.schedule);
+        const StageDistribution dist(layout, inner, decision.schedule);
+        std::uint64_t max_held = 0;
+        std::uint64_t total = 0;
+        for (int r = 0; r < ranks; ++r) {
+          const std::uint64_t held = dist.held_count(r);
+          max_held = std::max(max_held, held);
+          total += held;
+        }
+        CHECK(bound == max_held);
+        CHECK(total == layout.num_blocks());
+        const auto groups = decision.schedule.group_count;
+        const auto pairs = groups / 2;
+        const auto r = static_cast<std::uint64_t>(ranks);
+        if (decision.schedule.pair &&
+            2 * ((pairs + r - 1) / r) > (groups + r - 1) / r)
+          ++exceeds_ordinary;
+      }
+    }
+  }
+  // Non-power-of-two ranks (3, 5, 6) with 2*ceil(pairs/R) > ceil(groups/R)
+  // must actually be exercised, or the checks above would pass vacuously
+  // under the old ordinary bound.
+  CHECK(exceeds_ordinary > 0);
 }
 
 TEST_CASE("native capability matrix enforces the final geometry domain",

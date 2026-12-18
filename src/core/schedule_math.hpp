@@ -110,6 +110,16 @@ struct StageSchedule {
     return 2 * (npairs / r + (residue < npairs % r ? 1 : 0));
   }
 
+  // 所有 rank 持有组数的上界:普通调度为 ceil(group_count / R);
+  // 配对调度为 2 * ceil(pairs / R)(与 held_groups(rank) 上界一致)。
+  std::uint64_t max_held_groups() const noexcept {
+    if (ranks < 1 || group_count == 0) return 0;
+    const auto r = static_cast<std::uint64_t>(ranks);
+    if (!pair) return (group_count + r - 1) / r;
+    const auto npairs = pairs();
+    return 2 * ((npairs + r - 1) / r);
+  }
+
   // 本 rank 的先行组序号(质量切片下标基数):普通为同残差类先行数=floor(g/R)
   // (与 shift 无关);配对为 2*(已完成先行 chunk 数)+phase。
   std::uint64_t local_ordinal(std::uint64_t group) const noexcept {

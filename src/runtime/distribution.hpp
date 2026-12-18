@@ -19,23 +19,33 @@
 
 namespace compqsim {
 
-// Per-stage upper bound on the blocks any single rank can hold under the
-// ordinary executor: ceil(group_count / ranks) * blocks_per_group. The
-// executor never splits a group, so this is the exact upper bound used by
-// the numeric certificate. Pair-scheduled stages are admitted only when
-// their exact held count does not exceed this bound (see
-// pauli_orbit::decide_stage_schedule).
+// Per-stage upper bound on the blocks any single rank can hold:
+// schedule.max_held_groups() * blocks_per_group. The executor never splits
+// a group, so this is the exact upper bound used by the numeric
+// certificate. For paired schedules max_held_groups() is
+// 2 * ceil(pairs / ranks) (see pauli_orbit::decide_stage_schedule, which
+// admits pairing whenever group_xor != 0 and pairs >= ranks); the int
+// ranks overload below delegates via the ordinary schedule.
+inline std::uint64_t stage_block_bound(const StateLayout& layout,
+                                       const std::vector<std::uint32_t>& inner,
+                                       const StageSchedule& schedule) {
+  BlockGroupIterator it(layout, inner);
+  if (!schedule.valid() || schedule.group_count != it.group_count())
+    throw std::invalid_argument("compqsim: stage_block_bound schedule geometry mismatch");
+  const std::uint64_t per_rank = schedule.max_held_groups();
+  if (per_rank != 0 &&
+      it.blocks_per_group() > std::numeric_limits<std::uint64_t>::max() / per_rank)
+    throw std::overflow_error("compqsim: stage block bound overflows");
+  return per_rank * it.blocks_per_group();
+}
+
 inline std::uint64_t stage_block_bound(const StateLayout& layout,
                                        const std::vector<std::uint32_t>& inner, int ranks) {
   if (ranks < 1) throw std::invalid_argument("compqsim: stage_block_bound ranks < 1");
   BlockGroupIterator it(layout, inner);
-  const std::uint64_t groups = it.group_count();
-  const std::uint64_t per_rank =
-      (groups + static_cast<std::uint64_t>(ranks) - 1) / static_cast<std::uint64_t>(ranks);
-  if (per_rank != 0 && it.blocks_per_group() >
-                           std::numeric_limits<std::uint64_t>::max() / per_rank)
-    throw std::overflow_error("compqsim: stage block bound overflows");
-  return per_rank * it.blocks_per_group();
+  return stage_block_bound(
+      layout, inner,
+      ordinary_stage_schedule(it.group_count(), ranks, ExecutorPolicy::kRoundRobin));
 }
 
 class StageDistribution {

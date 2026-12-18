@@ -740,9 +740,7 @@ TEST_CASE("Local aliases span multiple grid rows without reserving an entire wid
       const auto req = alias_workspace_requirement(p, compqsim::workspace_shape(p), ranks, &masks);
       const auto groups0 = std::uint64_t{1} << inner;
       const auto pairs0 = groups0 / 2;
-      const bool stage0_pairs =
-          pairs0 >= static_cast<std::uint64_t>(ranks) &&
-          2 * ((pairs0 + ranks - 1) / ranks) <= (groups0 + ranks - 1) / ranks;
+      const bool stage0_pairs = pairs0 >= static_cast<std::uint64_t>(ranks);
       CHECK(req.slots == (std::size_t{1} << inner));
       CHECK(req.owner_snapshot == stage0_pairs);
       CHECK(req.storage_blocks == (stage0_pairs ? 2u : 1u));
@@ -768,10 +766,10 @@ TEST_CASE("Alias admission reserves owners and only later reloads across ranks",
   CHECK(single.reload_blocks == 16);
   for (unsigned ranks : {2, 3, 5}) {
     const auto remote = alias_workspace_requirement(p, workspace, ranks, &masks);
-    // Stage 0 has 32 groups (16 pairs >= ranks): even ranks (2) pair on GPU;
-    // odd ranks (3, 5) skip pairing when 2*ceil(16/R) > ceil(32/R), while
-    // Stage 1 always has in-group local pairs (storage = 1).
-    const bool stage0_pairs = 2 * ((16 + ranks - 1) / ranks) <= (32 + ranks - 1) / ranks;
+    // Stage 0 has 32 groups (16 pairs >= ranks): all ranks pair on stage 0
+    // (not limited by ceil(groups/R)), while Stage 1 always has in-group
+    // local pairs (storage = 1).
+    const bool stage0_pairs = 16u >= ranks;
     CHECK(remote.slots == 8);
     CHECK(remote.owner_snapshot == stage0_pairs);
     CHECK(remote.storage_blocks == (stage0_pairs ? 2u : 1u));
@@ -780,7 +778,7 @@ TEST_CASE("Alias admission reserves owners and only later reloads across ranks",
   const std::vector<Mask> cross_only{{1u << 18, 0, 0, true}, {}};
   for (unsigned ranks : {2, 3, 5}) {
     const auto remote = alias_workspace_requirement(p, workspace, ranks, &cross_only);
-    const bool stage0_pairs = 2 * ((16 + ranks - 1) / ranks) <= (32 + ranks - 1) / ranks;
+    const bool stage0_pairs = 16u >= ranks;
     CHECK(remote.slots == (stage0_pairs ? 2u : 0u));
     CHECK(remote.owner_snapshot == stage0_pairs);
     CHECK(remote.storage_blocks == (stage0_pairs ? 2u : 0u));

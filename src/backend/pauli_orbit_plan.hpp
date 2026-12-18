@@ -144,8 +144,9 @@ inline OrbitXorLocation locate_orbit_xor(const StateLayout& layout,
 // 一阶段的调度决策:StageSchedule(执行几何)与 Trial 参数(slot/local/block
 // XOR)。唯一资格谓词由驱动(实际执行)、上下文规划(预留)与后端 Trial 共用:
 // pair_allowed 表示本阶段允许有损 Trial(驱动传 NativeLossy;规划传保守真)。
-// 配对资格:跨组分量非零、配对数不少于 rank 数(否则必有 rank 全程闲置)、
-// 配对持有组数不超过现有普通界 ceil(groups/R)(否则数值证书 Bmax 不成立)。
+// 配对资格:跨组分量非零、配对数不少于 rank 数(否则必有 rank 全程闲置);
+// 不受 ceil(groups/R) 普通界限制,stage_block_bound 按配对实际持有上界
+// 2 * ceil(pairs / R) * blocks_per_group 给出数值证书 Bmax。
 // 不合格时 schedule 为普通调度且本阶段不建跨组 Alias;组内 partner
 // (group_xor==0、slot_xor!=0)走普通窗口 + Trial,不需跨组重排。
 // 提交后于非末阶段同样成立:后续阶段按既有 Alias 解码路径消费(本地读由
@@ -177,11 +178,7 @@ inline StageScheduleDecision decide_stage_schedule(
   const auto groups_count = groups.group_count();
   const auto pairs = groups_count / 2;
   const auto ranks = static_cast<std::uint64_t>(rank_count);
-  const auto ceil_div = [](std::uint64_t a, std::uint64_t b) {
-    return (a + b - 1) / b;
-  };
-  const bool pair = pair_allowed && location.group_xor != 0 && pairs >= ranks &&
-                    2 * ceil_div(pairs, ranks) <= ceil_div(groups_count, ranks);
+  const bool pair = pair_allowed && location.group_xor != 0 && pairs >= ranks;
   result.schedule.pair = pair;
   if (pair) {
     result.schedule.group_xor = location.group_xor;

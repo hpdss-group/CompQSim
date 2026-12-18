@@ -185,6 +185,10 @@ StagePreparation prepare_stage(
   StagePreparation prepared;
   auto& proposal = prepared.proposal;
   proposal = native_codec ? controller.proposal() : compression::TrialProposal{};
+  // 调度决策全模式恒计算(分布与切片几何需要);Trial 仅 NativeLossy 允许。
+  prepared.decision = pauli_orbit::decide_stage_schedule(
+      plan.layout, stage.inner, orbit_mask, R, policy,
+      native_codec && !proposal.exact);
   // Probe the certified stage quote before mode selection. When the
   // envelope cannot be constructed at this budget, run the exact stage
   // instead: delta (the cumulative loss limit) is retained and only tau is
@@ -198,7 +202,8 @@ StagePreparation prepare_stage(
   // 时点与全体一致失败语义不变。
   if (native_codec) {
     try {
-      prepared.stage_bmax = stage_block_bound(plan.layout, stage.inner, R);
+      prepared.stage_bmax =
+          stage_block_bound(plan.layout, stage.inner, prepared.decision.schedule);
       prepared.stage_numeric_bound =
           compression::numeric_bound(b, prepared.stage_bmax, R);
     } catch (const std::exception& error) {
@@ -216,6 +221,12 @@ StagePreparation prepare_stage(
         prepared.exact_fallback = true;
         proposal.exact = true;
         proposal.tau = 0.0;
+        prepared.decision = pauli_orbit::decide_stage_schedule(
+            plan.layout, stage.inner, orbit_mask, R, policy, false);
+        prepared.stage_bmax =
+            stage_block_bound(plan.layout, stage.inner, prepared.decision.schedule);
+        prepared.stage_numeric_bound =
+            compression::numeric_bound(b, prepared.stage_bmax, R);
         if (me == 0)
           std::fprintf(stderr,
                        "STAGE_EXACT_FALLBACK stage=%zu budget=%.17g delta=%.17g: "
@@ -229,10 +240,6 @@ StagePreparation prepare_stage(
   prepared.mode = !native_codec ? StageMode::kRaw
                                 : (proposal.exact ? StageMode::kNativeExact
                                                   : StageMode::kNativeLossy);
-  // 调度决策全模式恒计算(分布与切片几何需要);Trial 仅 NativeLossy 允许。
-  prepared.decision = pauli_orbit::decide_stage_schedule(
-      plan.layout, stage.inner, orbit_mask, R, policy,
-      prepared.mode == StageMode::kNativeLossy);
   // 阶段计时起点保持原位:探针不计入、其后收集/计价/预订/取包计入
   // (与拆分前一致墙钟来源)。
   stage_start = std::chrono::steady_clock::now();
@@ -475,9 +482,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           throw std::logic_error(stage_owner_error);
         if (!stage_bound_error.empty())
           throw std::logic_error(stage_bound_error);
-        std::uint64_t max_held = 0;
-        for (int rank = 0; rank < R; ++rank)
-          max_held = std::max(max_held, next_distribution.held_count(rank));
+        const std::uint64_t max_held = next_distribution.schedule().max_held_groups() * bpg;
         if (stage_bmax < max_held)
           throw std::logic_error("stage block bound is below the distribution held_count");
         CompressionStageConfig stage_config;

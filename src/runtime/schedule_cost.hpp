@@ -148,10 +148,15 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   const auto first = controller.proposal();
   std::optional<stage_fidelity::StageOffers> offers;
   if (!first.exact && !p.stages.empty()) {
+    const auto first_decision = pauli_orbit::decide_stage_schedule(
+        p.layout, p.stages.front().inner,
+        !masks.empty() ? masks.front() : pauli_orbit::Mask{},
+        static_cast<int>(ranks), ExecutorPolicy::kRoundRobin, true);
     offers = stage_fidelity::make_stage_offers(
         options.fidelity_error_budget, controller, first, p.stages.size(),
-        compression::numeric_bound(b, stage_block_bound(p.layout, p.stages.front().inner, ranks),
-                                   ranks));
+        compression::numeric_bound(
+            b, stage_block_bound(p.layout, p.stages.front().inner, first_decision.schedule),
+            ranks));
   }
   const bool raw = first.exact || (!p.stages.empty() && !offers.has_value());
   const PacketModel packets{raw || !offers ? 0. : offers->window.direction};
@@ -180,11 +185,12 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     std::uint64_t inner = 0;
     for (auto bit : s.inner) inner |= std::uint64_t{1} << bit;
     const double all_groups = std::ldexp(1., p.layout.num_qubits - w);
-    const double groups = std::ceil(all_groups / ranks);
+    const auto decision = pauli_orbit::decide_stage_schedule(
+        p.layout, s.inner, masks[i], static_cast<int>(ranks),
+        ExecutorPolicy::kRoundRobin, !raw);
+    const double groups = static_cast<double>(decision.schedule.max_held_groups());
     const double share = groups / all_groups;
     const auto outer = ((std::uint64_t{1} << p.layout.num_qubits) - (std::uint64_t{1} << b)) & ~inner;
-    const auto decision = pauli_orbit::decide_stage_schedule(
-        p.layout, s.inner, masks[i], static_cast<int>(ranks), ExecutorPolicy::kRoundRobin, !raw);
     const bool paired = decision.trial_active;
     const bool cross_group = decision.schedule.pair;
     const auto flip = cross_group ? masks[i].flip & outer : 0;

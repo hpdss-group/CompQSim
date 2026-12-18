@@ -287,11 +287,18 @@ TEST_CASE("stage schedule decision: eligibility truth table", "[distribution][al
   const auto few = decide(small, inner, std::uint64_t{1} << 13, 4);
   CHECK_FALSE(few.schedule.pair);
   CHECK_FALSE(few.trial_active);
-  // 界超限:groups=8、pairs=4、R=3 → ceil(4/3)*2=4 > ceil(8/3)=3。
+  // 非 2 的幂 rank(groups=8、pairs=4 >= R=3):允许配对,stage_block_bound
+  // 按实际 2*ceil(pairs/R)=4 组给出上界(每组 2 块 -> 8 块)。
   const StateLayout mid(16, 12);
-  const auto over = decide(mid, inner, std::uint64_t{1} << 13, 3);
-  CHECK_FALSE(over.schedule.pair);
-  CHECK_FALSE(over.trial_active);
+  const auto non_pow2 = decide(mid, inner, std::uint64_t{1} << 13, 3);
+  CHECK(non_pow2.schedule.pair);
+  CHECK(non_pow2.trial_active);
+  CHECK(non_pow2.schedule.max_held_groups() == 4);
+  CHECK(stage_block_bound(mid, inner, non_pow2.schedule) == 8);
+  const StageDistribution non_pow2_dist(mid, inner, non_pow2.schedule);
+  for (int r = 0; r < 3; ++r) {
+    CHECK(non_pow2_dist.held_count(r) <= 8);
+  }
   // exact/非有损阶段(pair_allowed=false)恒普通几何。
   const auto exact_stage = decide(layout, inner, std::uint64_t{1} << 13, 2, false);
   CHECK_FALSE(exact_stage.schedule.pair);

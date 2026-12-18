@@ -1002,3 +1002,117 @@ TEST_CASE("Traffic forecast follows the round-robin owner across cuts", "[planne
         CHECK(moved_fraction(a, b, ranks) == moved / 16.);
       }
 }
+
+TEST_CASE("TrafficCache checkpoints and prior-keyed quotes match uncached evaluation",
+          "[planner]") {
+  using namespace compqsim::schedule_cost;
+  CircuitBuilder builder(8);
+  builder.h(2);
+  // Six-gate cycle returning the Pauli mask on qubits {0,1} to its start
+  // state, so H/CNOT/RY keep the mask known across every checkpoint.
+  const auto filler = [&builder](unsigned cycles) {
+    for (unsigned i = 0; i < cycles; ++i)
+      builder.h(0).cnot(0, 1).ry(0.21, 0).ry(0.37, 1).cnot(0, 1).h(0);
+  };
+  filler(100);
+  builder.h(3).cnot(5, 0);
+  filler(5);
+  builder.h(4);
+  filler(5);
+  const Circuit circuit = builder.build();
+  REQUIRE(circuit.ops.size() == 664);
+
+  Options opts;
+  opts.block_qubits = 2;
+  opts.group_qubits = 3;
+  const ExecutionPlan p = plan(circuit, opts, 1);
+  REQUIRE(p.stages.size() == 3);
+  CHECK(p.stages[0].inner == std::vector<std::uint32_t>({2}));
+  CHECK(p.stages[1].inner == std::vector<std::uint32_t>({3}));
+  CHECK(p.stages[1].first_op == 601);
+  CHECK(p.stages[1].last_op == 633);
+  CHECK(p.stages[2].inner == std::vector<std::uint32_t>({4}));
+
+  TrafficCache quotes;
+  const auto cached_masks = quotes.stage_masks(circuit, p);
+  const auto reference_masks = compqsim::pauli_orbit::stage_masks(circuit, p);
+  REQUIRE(cached_masks.size() == reference_masks.size());
+  for (std::size_t i = 0; i < cached_masks.size(); ++i) {
+    CHECK(cached_masks[i].flip == reference_masks[i].flip);
+    CHECK(cached_masks[i].parity == reference_masks[i].parity);
+    CHECK(cached_masks[i].phase == reference_masks[i].phase);
+    CHECK(cached_masks[i].known == reference_masks[i].known);
+  }
+
+  for (std::size_t at :
+       {std::size_t{0}, std::size_t{63}, std::size_t{64}, std::size_t{255}, std::size_t{256},
+        std::size_t{400}, std::size_t{650}}) {
+    Support reference(static_cast<unsigned>(circuit.num_qubits));
+    for (std::size_t i = 0; i < at; ++i) reference.apply(circuit.ops[i]);
+    const Support cached = quotes.support_at(circuit, at);
+    const auto cached_shape = cached.shape(p.layout.block_qubits);
+    const auto reference_shape = reference.shape(p.layout.block_qubits);
+    CHECK(cached_shape.block_bits == reference_shape.block_bits);
+    CHECK(cached_shape.within_bits == reference_shape.within_bits);
+    CHECK(cached_shape.real == reference_shape.real);
+    CHECK(cached_shape.constant == reference_shape.constant);
+    CHECK(cached_shape.log_mean == reference_shape.log_mean);
+    CHECK(cached_shape.log_variance == reference_shape.log_variance);
+    for (const std::uint64_t hidden :
+         std::vector<std::uint64_t>{std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{2},
+                                    std::uint64_t{3},
+                                    (std::uint64_t{1} << 2) | (std::uint64_t{1} << 3) |
+                                        (std::uint64_t{1} << 5),
+                                    (std::uint64_t{1} << 8) - 1}) {
+      unsigned cached_total = 0;
+      unsigned reference_total = 0;
+      CHECK(cached.projected_bits(hidden, &cached_total) ==
+            reference.projected_bits(hidden, &reference_total));
+      CHECK(cached_total == reference_total);
+    }
+  }
+
+#if COMPQSIM_TESTS_HAS_HIP
+  // The shared stage [601, 633) selects on qubit 5. In p the preceding
+  // inner mask is {2}; inserting an empty inner-{5} stage before it makes
+  // plan_b's preceding mask {2, 5}, so the quote for that stage must not
+  // be reused across the two plans.
+  ExecutionPlan plan_b = p;
+  Stage preceding;
+  preceding.first_op = p.stages[1].first_op;
+  preceding.last_op = p.stages[1].first_op;
+  preceding.inner = {5};
+  plan_b.stages.insert(plan_b.stages.begin() + 1, preceding);
+  REQUIRE(plan_b.stages.size() == 4);
+  CHECK(plan_b.stages[2].first_op == p.stages[1].first_op);
+  CHECK(plan_b.stages[2].last_op == p.stages[1].last_op);
+  CHECK(plan_b.stages[2].inner == p.stages[1].inner);
+
+  Options estimate_options = opts;
+  estimate_options.fidelity_error_budget = 1e-12;
+  const compqsim::NativePlanLimits limits{std::uint64_t{1} << 20, 32};
+  const auto shared_a = estimate(circuit, p, limits, estimate_options, 1, quotes);
+  const auto shared_b = estimate(circuit, plan_b, limits, estimate_options, 1, quotes);
+  TrafficCache fresh_a_quotes;
+  const auto fresh_a = estimate(circuit, p, limits, estimate_options, 1, fresh_a_quotes);
+  TrafficCache fresh_b_quotes;
+  const auto fresh_b = estimate(circuit, plan_b, limits, estimate_options, 1, fresh_b_quotes);
+
+  const auto check_same = [](const Cost& actual, const Cost& expected) {
+    CHECK(actual.work == expected.work);
+    CHECK(actual.gate_passes == expected.gate_passes);
+    CHECK(actual.movement[0] == expected.movement[0]);
+    CHECK(actual.movement[1] == expected.movement[1]);
+    CHECK(actual.exchange[0] == expected.exchange[0]);
+    CHECK(actual.exchange[1] == expected.exchange[1]);
+    CHECK(actual.workspace == expected.workspace);
+  };
+  check_same(shared_a, fresh_a);
+  check_same(shared_b, fresh_b);
+
+  const std::uint64_t shared_inner = std::uint64_t{1} << 3;
+  CHECK(quotes.quotes.count(TrafficKey{601, 633, shared_inner, std::uint64_t{1} << 2}) == 1);
+  CHECK(quotes.quotes.count(TrafficKey{601, 633, shared_inner,
+                                       (std::uint64_t{1} << 2) | (std::uint64_t{1} << 5)}) == 1);
+#endif
+}

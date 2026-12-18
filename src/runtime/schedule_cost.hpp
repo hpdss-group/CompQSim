@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -108,10 +109,120 @@ inline double moved_fraction(std::uint64_t before, std::uint64_t after, unsigned
 
 // A span determines both its minimal inner mask and the preceding mixing
 // mask. Cache fusion quotes only during planning of this one circuit.
-using TrafficCache = std::map<std::pair<std::size_t, std::size_t>, double>;
+struct TrafficKey {
+  std::size_t first_op = 0;
+  std::size_t last_op = 0;
+  std::uint64_t inner = 0;
+  std::uint64_t prior_outer = 0;
+  bool operator<(const TrafficKey& o) const noexcept {
+    return std::tie(first_op, last_op, inner, prior_outer) <
+           std::tie(o.first_op, o.last_op, o.inner, o.prior_outer);
+  }
+};
+
+struct TrafficCache {
+  static constexpr std::size_t kMaskStride = 64;
+  static constexpr std::size_t kSupportStride = 256;
+
+  mutable std::map<TrafficKey, double> quotes;
+  mutable const GateOp* ops_ptr = nullptr;
+  mutable std::size_t op_count = 0;
+  mutable std::size_t num_qubits = 0;
+  mutable std::vector<pauli_orbit::Mask> mask_checkpoints;
+  mutable std::vector<Support> support_checkpoints;
+
+  void ensure_masks(const Circuit& circuit) const {
+    if (same_trace(circuit) && !mask_checkpoints.empty()) return;
+    if (!same_trace(circuit)) reset_trace(circuit);
+    mask_checkpoints.clear();
+    mask_checkpoints.reserve(op_count / kMaskStride + 1);
+    const std::uint64_t all_bits = num_qubits == 64 ? ~std::uint64_t{0}
+                                                    : (std::uint64_t{1} << num_qubits) - 1;
+    pauli_orbit::Mask mask{0, all_bits, 0, true};
+    mask_checkpoints.push_back(mask);
+    for (std::size_t i = 0; i < op_count; ++i) {
+      if (mask.known) mask.known = pauli_orbit::transport(mask, circuit.ops[i]);
+      const std::size_t next = i + 1;
+      if (next % kMaskStride == 0) mask_checkpoints.push_back(mask);
+    }
+  }
+
+  void ensure_supports(const Circuit& circuit) const {
+    if (same_trace(circuit) && !support_checkpoints.empty()) return;
+    if (!same_trace(circuit)) reset_trace(circuit);
+    support_checkpoints.clear();
+    support_checkpoints.reserve(op_count / kSupportStride + 1);
+    Support support(static_cast<unsigned>(num_qubits));
+    support_checkpoints.push_back(support);
+    for (std::size_t i = 0; i < op_count; ++i) {
+      support.apply(circuit.ops[i]);
+      const std::size_t next = i + 1;
+      if (next % kSupportStride == 0) support_checkpoints.push_back(support);
+    }
+  }
+
+  void ensure_trace(const Circuit& circuit) const {
+    ensure_masks(circuit);
+    ensure_supports(circuit);
+  }
+
+  pauli_orbit::Mask mask_at(const Circuit& circuit, std::size_t gate) const {
+    ensure_masks(circuit);
+    const std::size_t cp = gate / kMaskStride;
+    pauli_orbit::Mask mask = mask_checkpoints[cp];
+    for (std::size_t i = cp * kMaskStride; i < gate && mask.known; ++i) {
+      mask.known = pauli_orbit::transport(mask, circuit.ops[i]);
+    }
+    return mask;
+  }
+
+  Support support_at(const Circuit& circuit, std::size_t gate) const {
+    ensure_supports(circuit);
+    const std::size_t cp = gate / kSupportStride;
+    Support sup = support_checkpoints[cp];
+    for (std::size_t i = cp * kSupportStride; i < gate; ++i) {
+      sup.apply(circuit.ops[i]);
+    }
+    return sup;
+  }
+
+  std::vector<pauli_orbit::Mask> stage_masks(const Circuit& circuit,
+                                             const ExecutionPlan& plan) {
+    if (!circuit.num_qubits || circuit.num_qubits > kMaxQubits ||
+        circuit.num_qubits != plan.layout.num_qubits)
+      throw std::invalid_argument(
+          "Pauli orbit probe requires valid qubits and matching plan geometry");
+    ensure_masks(circuit);
+    std::vector<pauli_orbit::Mask> result;
+    result.reserve(plan.stages.size());
+    std::size_t prev = 0;
+    for (const Stage& stage : plan.stages) {
+      if (stage.last_op < prev || stage.last_op > circuit.ops.size())
+        throw std::logic_error("Pauli orbit probe received invalid native gate cuts");
+      prev = stage.last_op;
+      result.push_back(mask_at(circuit, stage.last_op));
+    }
+    return result;
+  }
+
+ private:
+  bool same_trace(const Circuit& circuit) const noexcept {
+    return ops_ptr == circuit.ops.data() && op_count == circuit.ops.size() &&
+           num_qubits == circuit.num_qubits;
+  }
+
+  void reset_trace(const Circuit& circuit) const {
+    quotes.clear();
+    mask_checkpoints.clear();
+    support_checkpoints.clear();
+    ops_ptr = circuit.ops.data();
+    op_count = circuit.ops.size();
+    num_qubits = circuit.num_qubits;
+  }
+};
 inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
                      const Options& options, unsigned ranks, TrafficCache& quotes) {
-  const auto masks = pauli_orbit::stage_masks(circuit, p);
+  const auto masks = quotes.stage_masks(circuit, p);
   const auto workspace = workspace_shape(p);
   const unsigned b = p.layout.block_qubits;
   const std::uint64_t block_amplitudes = std::uint64_t{1} << b;
@@ -160,7 +271,6 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   }
   const bool raw = first.exact || (!p.stages.empty() && !offers.has_value());
   const PacketModel packets{raw || !offers ? 0. : offers->window.direction};
-  Support support(p.layout.num_qubits);
   std::uint64_t prior = 0;
   // A full-state pass is the degenerate one-bank case with one group.
   // Walk the gates once. The second workspace changes both overlap and
@@ -195,10 +305,16 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const bool cross_group = decision.schedule.pair;
     const auto flip = cross_group ? masks[i].flip & outer : 0;
     double active = groups;
+    Support stage_support(p.layout.num_qubits);
     if (!raw) {
       const auto hidden = inner | ((std::uint64_t{1} << b) - 1);
-      active = std::ceil(std::ldexp(1., support.projected_bits(hidden)) * share);
-      for (auto j = s.first_op; j < s.last_op; ++j) support.apply(circuit.ops[j]);
+      stage_support = quotes.support_at(circuit, s.first_op);
+      active = std::ceil(std::ldexp(1., stage_support.projected_bits(hidden)) * share);
+      if (s.last_op - s.first_op <= (s.last_op % TrafficCache::kSupportStride)) {
+        for (auto j = s.first_op; j < s.last_op; ++j) stage_support.apply(circuit.ops[j]);
+      } else {
+        stage_support = quotes.support_at(circuit, s.last_op);
+      }
     }
     const double consecutive = count == 1 ? 1. :
         std::min(active, active_run(outer, prior, paired ? flip : 0));
@@ -206,14 +322,15 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     previous_outer = outer;
     const double bytes = std::ldexp(8., w);
     const double batches = std::max(1., bytes / kUnitBytes);
-    const auto quote = quotes.try_emplace({s.first_op, s.last_op}, 0.);
+    const auto quote =
+        quotes.quotes.try_emplace(TrafficKey{s.first_op, s.last_op, inner, prior & outer}, 0.);
     if (quote.second) quote.first->second = native_stage_traffic(s, p.layout, prior) / kTrafficScale;
     const double passes = quote.first->second;
     prior |= inner;
 
     // Exact persistence visits every block, including zeros.
     const auto shape = raw ? Shape{static_cast<unsigned>(p.layout.num_qubits - b), b, false}
-                           : support.shape(b);
+                           : stage_support.shape(b);
     // A small output is not necessarily cheap to produce. A dense
     // constant needs a full template fit. At saturation, per 16 MiB:
     // dense 145 us, real 100 us, dense constant 460 us. A single

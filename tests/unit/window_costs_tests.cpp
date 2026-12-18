@@ -86,7 +86,7 @@ TEST_CASE("owner registry hit removes ordinary send and receive charges only",
   REQUIRE(window.executor_at(0) == 1);
   CompressedState source = make_state(layout, 1, 2, 5, all_ids(layout));
 
-  const auto without = transient_footprints(it, window, dist, source, &source,
+  const auto without = transient_footprints(it, window, dist, source,
                                             it.blocks_per_group(), 100, 1, nullptr);
   OwnerRegistry registry;
   std::uint64_t remote_blocks = 0;
@@ -100,7 +100,7 @@ TEST_CASE("owner registry hit removes ordinary send and receive charges only",
       ++held_blocks;
     }
   }
-  const auto with = transient_footprints(it, window, dist, source, &source,
+  const auto with = transient_footprints(it, window, dist, source,
                                          it.blocks_per_group(), 100, 1, &registry);
   // 命中只删远端接收份额(每块 capacity+信封);输出暂存与本地发送不变,
   // 阶段起始副本计价保留在取包增量(不在窗口足迹内重复出现)。
@@ -153,17 +153,17 @@ TEST_CASE("local admission is the pure prefix computation behind admit_window",
   Options options;
   const std::uint64_t bpg = it.blocks_per_group();
 
-  const auto admitted = local_admission(it, candidate, dist, source, nullptr, options, bpg,
+  const auto admitted = local_admission(it, candidate, dist, source, options, bpg,
                                         100, std::uint64_t{1} << 30, 0, 0, false, 0, 0,
                                         nullptr);
   CHECK(admitted.width == candidate.group_count());
   CHECK(admitted.prefetch_ok);
 
-  const auto starved = local_admission(it, candidate, dist, source, nullptr, options, bpg,
+  const auto starved = local_admission(it, candidate, dist, source, options, bpg,
                                        100, 1, 0, 0, false, 0, 0, nullptr);
   CHECK(starved.width == 0);
 
-  const auto coexist = local_admission(it, candidate, dist, source, nullptr, options, bpg,
+  const auto coexist = local_admission(it, candidate, dist, source, options, bpg,
                                        100, std::uint64_t{1} << 30, 0,
                                        (std::uint64_t{1} << 30) + 1, false, 0, 0, nullptr);
   CHECK_FALSE(coexist.prefetch_ok);

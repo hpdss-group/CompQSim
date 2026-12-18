@@ -15,6 +15,7 @@
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/codec/planar_reduction.hpp"
 #include "compression/block_format.hpp"
+#include "compression/native_packet.hpp"
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
 #include "backend/hip/codec/engine/rate_probe.hpp"
@@ -92,7 +93,10 @@ inline std::uint64_t batch_scratch_bytes(std::size_t blocks, std::size_t width,
 // batched width is capped so the total stream count stays within the
 // slot geometry (kNativeBatchBlocks streams across both workers).
 inline std::size_t chunk_count_for(std::size_t n) {
-  return (n + (1u << 16) - 1) / (1u << 16);
+  if (!n) return 0;
+  const auto capped =
+      std::min<std::size_t>(n, std::numeric_limits<std::uint32_t>::max());
+  return compression::native_chunk_count(static_cast<std::uint32_t>(capped));
 }
 // Streams submitted in one batch window. A logical block may contribute
 // more subpackets than one window holds (chunk_count > 32 at b>=22): with a

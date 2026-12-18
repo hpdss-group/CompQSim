@@ -125,7 +125,7 @@ constexpr double RunStats::* kLossyMaxTimings[] = {
     &RunStats::codec_prepare_ms,
 };
 
-[[maybe_unused]] void reduce_global_stats(RunStats& stats) {
+void reduce_global_stats(RunStats& stats) {
   constexpr std::size_t kSumCount = sizeof(kSummedStats) / sizeof(kSummedStats[0]);
   constexpr std::size_t kMaxCount = sizeof(kMaxStats) / sizeof(kMaxStats[0]);
   constexpr std::size_t kTimingCount = sizeof(kMaxTimings) / sizeof(kMaxTimings[0]);

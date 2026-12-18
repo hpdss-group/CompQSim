@@ -10,8 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 
 #include "backend/hip/codec/planar_codec.hpp"
+#include "compression/native_packet.hpp"
 
 namespace compqsim::context_planning {
 
@@ -22,8 +24,11 @@ inline std::size_t select_batch_width_for(
   if (!lossy || fidelity_budget == 0.0) return 0;
   // Blocks wider than one 2^16 subpacket batch by subpacket: cap the
   // logical width so width * chunk_count stays within the stream budget.
-  const auto chunk_count = (block_amplitudes + (std::uint64_t{1} << 16) - 1) >>
-                           16;
+  const std::uint64_t chunk_count =
+      block_amplitudes > std::numeric_limits<std::uint32_t>::max()
+          ? std::numeric_limits<std::uint64_t>::max()
+          : compression::native_chunk_count(
+                static_cast<std::uint32_t>(block_amplitudes));
   // A single logical block wider than one 32-stream window still batches:
   // one logical block per window, its subpackets split across consecutive
   // windows (see PlanarCodec's split-stream preparation and reload).

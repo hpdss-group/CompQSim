@@ -177,7 +177,7 @@ struct StagePreparation {
 StagePreparation prepare_stage(
     const ExecutionPlan& plan, std::size_t si, int R,
     int me, bool native_codec, const compression::ErrorController& controller,
-    const Options& options, const BlockGroupIterator& it,
+    const Options& options,
     const pauli_orbit::Mask& orbit_mask, ExecutorPolicy policy,
     std::chrono::steady_clock::time_point& stage_start) {
   const Stage& stage = plan.stages[si];
@@ -435,7 +435,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     //   6 window execution (run_window_pipeline) and stage commit
     //     (commit_stage quality/audit/count reductions, unchanged)
     StagePreparation prepared = prepare_stage(
-        plan, si, R, me, native_codec, controller, options, it, orbit_mask,
+        plan, si, R, me, native_codec, controller, options, orbit_mask,
         scheduler.policy(), stage_start);
     auto next_distribution =
         StageDistribution(plan.layout, stage.inner, prepared.decision.schedule);

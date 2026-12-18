@@ -535,3 +535,22 @@ TEST_CASE("wire rejects incompatible scalar and geometry fields in every build",
   CHECK_THROWS_AS(comm::encode_message(MessageType::kBlockBatch, {&native}),
                   std::invalid_argument);
 }
+
+TEST_CASE("orbit alias metadata allows 64-bit owner and parity within layout range",
+          "[wire][alias]") {
+  cf::BlockMeta good_alias;
+  good_alias.representation = cf::Representation::kAlias;
+  good_alias.amplitude_count = 1u << 12;
+  good_alias.payload_len = 0;
+  good_alias.params =
+      cf::OrbitAliasParams{std::uint64_t{1} << 34, std::uint64_t{1} << 35, 7, 2};
+  CHECK_NOTHROW(cf::validate_block_meta(good_alias));
+
+  auto bad_owner = good_alias;
+  std::get<cf::OrbitAliasParams>(bad_owner.params).owner = std::uint64_t{1} << 63;
+  CHECK_THROWS_AS(cf::validate_block_meta(bad_owner), std::invalid_argument);
+
+  auto bad_parity = good_alias;
+  std::get<cf::OrbitAliasParams>(bad_parity.params).parity = std::uint64_t{1} << 63;
+  CHECK_THROWS_AS(cf::validate_block_meta(bad_parity), std::invalid_argument);
+}

@@ -40,7 +40,6 @@ compqsim::compression::CandidateFact structure_fact_of(
   const std::uint64_t exact = compqsim::compression::envelope_header_size(result.meta) +
                               result.meta.payload_len;
   fact.exact = compqsim::compression::ExactQuote{exact};
-  fact.predicted.upper_bound_bytes = exact;
   fact.preview = compqsim::compression::moments_of(result.quality.moments);
   return fact;
 }

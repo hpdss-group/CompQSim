@@ -97,7 +97,7 @@ struct DeviceBytes {
   explicit DeviceBytes(std::size_t count) {
     REQUIRE(hipMalloc(&pointer, count) == hipSuccess);
   }
-  ~DeviceBytes() { if (pointer) hipFree(pointer); }
+  ~DeviceBytes() { if (pointer) static_cast<void>(hipFree(pointer)); }
 };
 }  // namespace
 

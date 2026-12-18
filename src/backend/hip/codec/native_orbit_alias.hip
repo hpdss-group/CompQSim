@@ -321,24 +321,6 @@ static __global__ void measure_reduce_tail(const Reduction* partials, unsigned t
   }
 }
 
-compression::BlockQuality unpack_measured(const QualityReduction& measured) {
-  compression::BlockQuality q;
-  const auto& sums = measured.sums;
-  const auto& tail = measured.tail;
-  q.projection = {measured.projection[0], measured.projection[1]};
-  q.moments = {sums.value[0], sums.value[1], sums.value[2], sums.value[3],
-               sums.value[4], sums.flags[0]};
-  if (q.moments.nonfinite) return q;
-  q.residual = tail.value[0];
-  q.residual_overlap = {tail.value[1], tail.value[2]};
-  if (!std::isfinite(q.moments.n) || !std::isfinite(q.moments.o) ||
-      !std::isfinite(q.moments.d_re) || !std::isfinite(q.moments.d_im) ||
-      !std::isfinite(q.moments.e) || !std::isfinite(q.residual) ||
-      !std::isfinite(q.residual_overlap.real()) || !std::isfinite(q.residual_overlap.imag()))
-    ++q.moments.nonfinite;
-  return q;
-}
-
 }  // namespace
 
 Trial::~Trial() { release(); }
@@ -366,10 +348,6 @@ bool Trial::enabled() const { return group_xor_ != 0 || slot_xor_ != 0; }
 
 bool Trial::is_cross_group_owner(std::uint64_t group) const {
   return group_xor_ && observed_group_==group && !(group & pivot_);
-}
-
-bool Trial::is_mate_group(std::uint64_t group) const {
-  return group_xor_ && (group & pivot_);
 }
 
 bool Trial::mate_slot(unsigned slot) const noexcept {
@@ -400,10 +378,8 @@ void Trial::configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot
   block_qubits_ = block_qubits;
   block_amplitudes_ = block_amplitudes;
   layout_ = layout;
-  pivot_ = 0;
-  for (auto bits=group_xor_; bits; bits>>=1) pivot_ = pivot_ ? pivot_<<1 : 1;
-  slot_pivot_ = 0;
-  for (auto bits=slot_xor_; bits; bits>>=1) slot_pivot_ = slot_pivot_ ? slot_pivot_<<1 : 1;
+  pivot_ = orbit_reload::detail::pivot_for(group_xor_);
+  slot_pivot_ = static_cast<unsigned>(orbit_reload::detail::pivot_for(slot_xor_));
   observed_group_ = owner_group_ = kNoGroup;
   owner_ready_ = false;
 }
@@ -508,8 +484,7 @@ bool Trial::measure_live(ConstComplexView mates, WorkspaceLayout mate_layout,
         reinterpret_cast<float*>(storage_) +
             std::size_t(storage_capacity_) * block_amplitudes_};
   }
-  const auto launch = [&](auto owner_tag, auto mate_tag, auto tag) {
-    (void)tag;
+  const auto launch = [&](auto owner_tag, auto mate_tag) {
     static constexpr auto OwnerLayout = decltype(owner_tag)::value;
     static constexpr auto MateLayout = decltype(mate_tag)::value;
     hipLaunchKernelGGL((measure_partial<OwnerLayout, MateLayout>), dim3(tiles, tile_rows),
@@ -533,23 +508,23 @@ bool Trial::measure_live(ConstComplexView mates, WorkspaceLayout mate_layout,
   };
   if (layout_ == WorkspaceLayout::kAoS && mate_layout == WorkspaceLayout::kAoS)
     launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{}, 0);
+           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
   else if (layout_ == WorkspaceLayout::kAoS)
     launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{}, 0);
+           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
   else if (mate_layout == WorkspaceLayout::kAoS)
     launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{}, 0);
+           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kAoS>{});
   else
     launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
-           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{}, 0);
+           std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
   std::vector<QualityReduction> host_qualities(count);
   hip_check(hipMemcpyAsync(host_qualities.data(), qualities,
                            count * sizeof(QualityReduction), hipMemcpyDeviceToHost, stream),
             "read orbit alias measured quality");
   hip_check(hipStreamSynchronize(stream), "wait for orbit alias measured quality");
   for (unsigned i = 0; i < count; ++i) {
-    const auto quality = unpack_measured(host_qualities[i]);
+    const auto quality = unpack_quality(host_qualities[i]);
     const unsigned slot = entries[i][0];
     if (slot < measured_.size()) {
       measured_[slot] = quality;

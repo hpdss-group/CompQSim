@@ -44,7 +44,6 @@ class Trial {
   bool enabled() const;
   bool observed(std::uint64_t group) const { return observed_group_ == group; }
   bool is_cross_group_owner(std::uint64_t group) const;
-  bool is_mate_group(std::uint64_t group) const;
   unsigned slot_xor() const noexcept { return slot_xor_; }
   unsigned owner_slot(unsigned slot) const noexcept { return slot ^ slot_xor_; }
   bool mate_slot(unsigned slot) const noexcept;

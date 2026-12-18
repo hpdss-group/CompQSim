@@ -25,12 +25,8 @@ Representation representation_from_code(std::uint8_t code);
 std::size_t envelope_header_size(const BlockMeta& meta);
 
 // 已准备包的唯一精确报价口径:envelope_header_size(meta) + payload_len。
-// 预测报价(PredictedQuote)不经此式,不得冒充精确报价。
 inline std::uint64_t exact_packet_bytes(const BlockMeta& meta) noexcept {
   return envelope_header_size(meta) + meta.payload_len;
-}
-inline ExactQuote exact_quote(const BlockMeta& meta) noexcept {
-  return ExactQuote{exact_packet_bytes(meta)};
 }
 
 // Provable lower bound (envelope-inclusive) on every nonzero Planar Generic

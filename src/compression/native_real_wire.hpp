@@ -12,7 +12,6 @@ namespace compqsim::compression::real_wire {
 // per subchunk. All sizes derive from the actual amplitude count; the
 // b=16 layout (16 subchunks, 48-byte header) is unchanged.
 inline constexpr std::uint32_t kChunkScalars = 4096;
-inline constexpr std::uint32_t kChunkBytes = kChunkScalars * sizeof(float);
 inline constexpr std::uint32_t kMaxAmplitudes = 1u << 28;
 inline constexpr std::uint32_t kMinAmplitudes = kChunkScalars;
 
@@ -25,9 +24,6 @@ inline constexpr std::uint32_t chunks_for(std::uint32_t amplitudes) {
 }
 inline constexpr std::uint32_t raw_bytes_for(std::uint32_t amplitudes) {
   return amplitudes * sizeof(float);
-}
-inline constexpr std::uint32_t header_bytes_for(std::uint32_t amplitudes) {
-  return 16u + 2u * chunks_for(amplitudes);
 }
 inline constexpr std::uint32_t minimum_bytes_for(std::uint32_t amplitudes) {
   return 16u + 4u * chunks_for(amplitudes);

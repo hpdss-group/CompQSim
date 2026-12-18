@@ -99,9 +99,9 @@ int main(int argc, char** argv) {
     for (std::uint64_t r = 0; r < it.blocks_per_group(); ++r)
       registry.insert({it.block_id(window.group_at(0), r), 0});
     const std::uint64_t cap = layout.block_bytes();
-    const auto fp_without = transient_footprints(it, window, source2, state, &state,
+    const auto fp_without = transient_footprints(it, window, source2, state,
                                                  it.blocks_per_group(), cap, 0, nullptr);
-    const auto fp_with = transient_footprints(it, window, source2, state, &state,
+    const auto fp_with = transient_footprints(it, window, source2, state,
                                               it.blocks_per_group(), cap, 0, &registry);
     if (!(fp_with[0] < fp_without[0])) {
       std::fprintf(stderr,
@@ -120,10 +120,10 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(fp_with[1]));
     const AdmitResult without_hit =
         admit_window(it, sched, 1, scheduler2, source2, state, options, it.blocks_per_group(),
-                     cap, tight_budget, 0, 0, 0, false, 0, 0, nullptr, nullptr, &state);
+                     cap, tight_budget, 0, 0, 0, false, 0, 0, nullptr, nullptr);
     const AdmitResult with_hit =
         admit_window(it, sched, 1, scheduler2, source2, state, options, it.blocks_per_group(),
-                     cap, tight_budget, 0, 0, 0, false, 0, 0, nullptr, &registry, &state);
+                     cap, tight_budget, 0, 0, 0, false, 0, 0, nullptr, &registry);
     std::fprintf(stderr, "window-admission registry: admitted without=%llu with=%llu\n",
                  static_cast<unsigned long long>(without_hit.window.group_count()),
                  static_cast<unsigned long long>(with_hit.window.group_count()));

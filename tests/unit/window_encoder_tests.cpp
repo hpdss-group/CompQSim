@@ -29,7 +29,6 @@ CandidateFact fact(SlotSource source, Representation representation,
   CandidateFact out;
   out.source = source;
   out.representation = representation;
-  out.predicted.upper_bound_bytes = exact_bytes;
   if (prepared) out.exact = ExactQuote{exact_bytes};
   if (with_preview) {
     unified_window::Moments preview;

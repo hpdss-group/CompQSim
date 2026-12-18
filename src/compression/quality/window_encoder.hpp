@@ -31,10 +31,6 @@ enum class SlotSource : std::uint8_t {
   kRaw,       // 显式精确 Raw 独立编码(阶梯末级)
 };
 
-inline bool is_structure_source(SlotSource source) noexcept {
-  return source == SlotSource::kTemplate || source == SlotSource::kReal;
-}
-
 // 一个槽位的一个候选事实:source 指提供结果的后端;representation 为已备包
 // 的最终表示(未备包时无意义,仅占位)。exact 只对已准备/已打包的候选成立,
 // 必须等于 envelope_header_size(meta)+payload_len;preview 只用于选择与
@@ -42,7 +38,6 @@ inline bool is_structure_source(SlotSource source) noexcept {
 struct CandidateFact {
   SlotSource source = SlotSource::kRaw;
   Representation representation = Representation::kRaw;
-  PredictedQuote predicted;
   std::optional<ExactQuote> exact;
   std::optional<unified_window::Moments> preview;
 };
@@ -60,9 +55,6 @@ struct SlotCandidates {
   std::optional<CandidateFact> structure;
   bool generic_prepared() const noexcept {
     return generic.has_value() && generic->exact.has_value();
-  }
-  bool structure_prepared() const noexcept {
-    return structure.has_value() && structure->exact.has_value();
   }
 };
 

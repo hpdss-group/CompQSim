@@ -163,9 +163,6 @@ bool is_lossy_representation(const BlockMeta& meta) noexcept;
 inline bool is_lossy_representation(Representation representation) noexcept {
   return exactness(representation) == Exactness::kLossy;
 }
-inline bool is_exact_representation(const BlockMeta& meta) noexcept {
-  return exactness(meta.representation) == Exactness::kExact;
-}
 // 压缩表示(非 Raw/Zero/Alias 的载荷编码;路由谓词,不是精确性判断):
 // Structural/Quantized/Real。旧 is_lossy_codec 的路由用法由此承接。
 inline bool is_compressed_representation(const BlockMeta& meta) noexcept {
@@ -190,12 +187,8 @@ void validate_host_block_payload(const BlockMeta& meta, const std::byte* payload
 // 原生编码输出和 scratch 的分配上界由 backend 独立计算。
 std::uint64_t max_encoded_bytes(Representation representation, std::uint32_t block_qubits);
 
-// 报价分型:预测报价只用于排序与保守界限(不要求等于最终字节);
 // 精确报价只对已准备包成立,等于其序列化字节(见 envelope_format 的
-// exact_packet_bytes)。两型不得互相冒充。
-struct PredictedQuote {
-  std::uint64_t upper_bound_bytes = 0;
-};
+// exact_packet_bytes),不得以预测/上界字节冒充。
 struct ExactQuote {
   std::uint64_t bytes = 0;  // envelope_header_size(meta) + payload_len
 };

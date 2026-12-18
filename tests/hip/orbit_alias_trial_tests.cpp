@@ -122,7 +122,7 @@ void check_quality_close(const BlockQuality& got, const ReferenceQuality& ref,
 struct StreamGuard {
   hipStream_t stream = nullptr;
   StreamGuard() { compqsim::hip_check(hipStreamCreate(&stream), "create stream"); }
-  ~StreamGuard() { hipStreamDestroy(stream); }
+  ~StreamGuard() { static_cast<void>(hipStreamDestroy(stream)); }
 };
 
 struct DeviceFloat2 {
@@ -132,7 +132,7 @@ struct DeviceFloat2 {
                         "alloc float2");
   }
   ~DeviceFloat2() {
-    if (data) hipFree(data);
+    if (data) static_cast<void>(hipFree(data));
   }
   DeviceFloat2(const DeviceFloat2&) = delete;
   DeviceFloat2& operator=(const DeviceFloat2&) = delete;
@@ -157,7 +157,7 @@ struct DeviceFloat {
                         "alloc float");
   }
   ~DeviceFloat() {
-    if (data) hipFree(data);
+    if (data) static_cast<void>(hipFree(data));
   }
   DeviceFloat(const DeviceFloat&) = delete;
   DeviceFloat& operator=(const DeviceFloat&) = delete;

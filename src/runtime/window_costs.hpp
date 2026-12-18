@@ -50,7 +50,7 @@ std::uint64_t owner_transfer_charge(std::uint64_t payload_bytes, std::uint64_t e
 std::vector<std::uint64_t> transient_footprints(
     const BlockGroupIterator& it, const WindowSchedule& window,
     const StageDistribution& source, const CompressedState& state,
-    const CompressedState* destination, std::uint64_t bpg, std::uint64_t capacity_bound,
+    std::uint64_t bpg, std::uint64_t capacity_bound,
     int me, const OwnerRegistry* registry = nullptr);
 
 struct PersistentPrefixCost {
@@ -64,7 +64,7 @@ struct PersistentPrefixCost {
 // Snapshot the same per-group charges for every candidate prefix once.
 std::vector<PersistentPrefixCost> persistent_prefix_costs(
     const BlockGroupIterator& it, const WindowSchedule& window, const StageDistribution& source,
-    const CompressedState& state, const CompressedState* destination, std::uint64_t bpg,
+    const CompressedState& state, std::uint64_t bpg,
     std::uint64_t capacity_bound, int me, bool transactional,
     std::uint64_t pending_payload, std::uint64_t pending_meta,
     const OwnerRegistry* registry = nullptr);

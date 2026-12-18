@@ -197,7 +197,6 @@
         fact.representation=result.meta.representation;
         const std::uint64_t exact_bytes=
             compression::envelope_header_size(result.meta)+result.meta.payload_len;
-        fact.predicted.upper_bound_bytes=exact_bytes;
         fact.exact=compression::ExactQuote{exact_bytes};
         fact.preview=compression::moments_of(result.quality.moments);
         slots[i].structure=std::move(fact);
@@ -283,7 +282,6 @@
           fact.source=compression::SlotSource::kPlanar;
           fact.representation=outcome->meta.representation;
           fact.exact=compression::ExactQuote{outcome->wire_bytes};
-          fact.predicted.upper_bound_bytes=outcome->wire_bytes;
           if (outcome->quality)
             fact.preview=compression::moments_of(outcome->quality->moments);
           slots[i].generic=std::move(fact);

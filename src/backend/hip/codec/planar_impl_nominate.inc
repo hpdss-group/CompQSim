@@ -165,5 +165,8 @@
   }
 
   // Packs one whole block as a directory + concatenated 2^16-amplitude native
-  // streams. The runtime reaches this path with one input at a time because
-  // multichunk blocks are not batched.
+  // streams. This is the serial single-block path (the batch_width == 0
+  // fallback in planar_impl_encode.inc); with a batch width configured,
+  // multichunk preparation instead submits every subpacket through the batch
+  // workers (batched, or split across consecutive windows when one block
+  // exceeds a stream window).

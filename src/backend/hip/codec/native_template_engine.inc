@@ -197,9 +197,6 @@ struct TemplateEngine {
   }
 
   bool candidate(unsigned i) const { return h_candidate[i] != 0; }
-  std::uint64_t candidate_bytes(unsigned i) const {
-    return h_candidate[i] ? compression::kEnvelopePrefixSize + h_decisions[i].size : 0;
-  }
   std::size_t candidate_blocks() const { return candidate_blocks_; }
 
   // Unpacked candidate result for one slot: exact meta (envelope-inclusive

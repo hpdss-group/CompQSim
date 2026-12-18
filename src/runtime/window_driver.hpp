@@ -65,7 +65,7 @@ struct LocalAdmission {
 
 LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,
                                const StageDistribution& source, CompressedState& state,
-                               const CompressedState* destination, const Options& options,
+                               const Options& options,
                                std::uint64_t bpg, std::uint64_t capacity_bound,
                                std::uint64_t window_budget, int me,
                                std::uint64_t coexistence_bytes, bool transactional,
@@ -108,7 +108,6 @@ AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& sche
                          std::size_t stage_index, bool transactional,
                          std::uint64_t pending_payload = 0, std::uint64_t pending_meta = 0,
                          const char* trace_path = nullptr,
-                         const OwnerRegistry* registry = nullptr,
-                         const CompressedState* destination = nullptr);
+                         const OwnerRegistry* registry = nullptr);
 
 }  // namespace compqsim

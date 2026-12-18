@@ -1,5 +1,5 @@
-// Options:运行配置。生产执行路径唯一 = HIP + MPI 分布式引擎;CPU 解释器
-// 只作为测试参考存在,因此不再有 backend 选择字段。
+// Options:运行配置。生产执行路径唯一 = HIP + MPI 分布式引擎,因此不再有
+// backend 选择字段。
 //
 // 字段语义(0 值 = 使用默认,见 planner::resolve_plan_config 与 runtime):
 //   - device_id:-1 = auto(进入执行/查询上下文前一次性解析:可见设备数

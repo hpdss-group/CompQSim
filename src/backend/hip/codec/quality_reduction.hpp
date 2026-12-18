@@ -5,12 +5,14 @@
 // duplicate-definition errors; each TU keeps its own kernel launches.
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
 #include <hip/hip_runtime.h>
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
+#include "compression/error_control.hpp"
 
 namespace compqsim::backend::hip {
 
@@ -34,6 +36,24 @@ static_assert(kExactQualityBytes == sizeof(Reduction) + 2 * sizeof(double));
 constexpr std::uint64_t reduction_bytes(unsigned blocks) {
   return std::uint64_t(blocks) * sizeof(Reduction) +
       sizeof(QualityReduction);
+}
+
+inline compression::BlockQuality unpack_quality(const QualityReduction& measured) {
+  compression::BlockQuality q;
+  const auto& sums = measured.sums;
+  const auto& tail = measured.tail;
+  q.projection = {measured.projection[0], measured.projection[1]};
+  q.moments = {sums.value[0], sums.value[1], sums.value[2], sums.value[3],
+               sums.value[4], sums.flags[0]};
+  if (q.moments.nonfinite) return q;
+  q.residual = tail.value[0];
+  q.residual_overlap = {tail.value[1], tail.value[2]};
+  if (!std::isfinite(q.moments.n) || !std::isfinite(q.moments.o) ||
+      !std::isfinite(q.moments.d_re) || !std::isfinite(q.moments.d_im) ||
+      !std::isfinite(q.moments.e) || !std::isfinite(q.residual) ||
+      !std::isfinite(q.residual_overlap.real()) || !std::isfinite(q.residual_overlap.imag()))
+    ++q.moments.nonfinite;
+  return q;
 }
 
 __device__ inline void combine(Reduction& a, const Reduction& b) {

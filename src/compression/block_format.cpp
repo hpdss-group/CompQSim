@@ -154,7 +154,7 @@ void validate_block_meta(const BlockMeta& meta) {
   if (meta.representation == Representation::kAlias) {
     const auto* alias = std::get_if<OrbitAliasParams>(&meta.params);
     if (!alias || !is_power_of_two(meta.amplitude_count) || meta.payload_len ||
-        alias->owner >= (std::uint64_t{1} << 32) || alias->parity >= (std::uint64_t{1} << 32) ||
+        alias->owner >= (std::uint64_t{1} << 63) || alias->parity >= (std::uint64_t{1} << 63) ||
         alias->local_xor >= meta.amplitude_count || alias->phase > 3)
       throw_invalid("invalid orbit alias metadata");
     return;

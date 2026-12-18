@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 
 #include "core/schedule_math.hpp"
@@ -43,6 +44,21 @@ class WindowSchedule {
   // 绝对组号 → executor rank(对任意组号良定义;窗口内组由驱动保证)。
   int executor(std::uint64_t group) const noexcept { return schedule_.executor(group); }
   std::uint64_t first_group() const { return schedule_.group_at(visit_begin_); }
+
+  // 窗内由 rank 执行的唯一位置与物理组号(O(1) 计算,不在窗内返回 nullopt):
+  // 窗口绝不跨越 StageSchedule 相位边界,相位内相邻组 executor 按 (rank+1)%R 递增。
+  std::optional<std::uint64_t> local_index(int rank) const noexcept {
+    if (count_ == 0 || rank < 0 || rank >= schedule_.ranks) return std::nullopt;
+    const int base = executor_at(0);
+    const auto r = static_cast<std::uint64_t>(schedule_.ranks);
+    const auto delta = (static_cast<std::uint64_t>(rank) + r -
+                        static_cast<std::uint64_t>(base)) % r;
+    return delta < count_ ? std::optional<std::uint64_t>(delta) : std::nullopt;
+  }
+  std::optional<std::uint64_t> local_group(int rank) const {
+    const auto idx = local_index(rank);
+    return idx ? std::optional<std::uint64_t>(group_at(*idx)) : std::nullopt;
+  }
 
   // 契约 2:取本快照的前 count 个访问位置作为缩窗(executor 分配保持不变,
   // 且仍在原阶段相位内)。count > group_count() 为编程误用,取 min 钳制。

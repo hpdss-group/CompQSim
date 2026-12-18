@@ -17,6 +17,51 @@ bool registry_hit(const OwnerRegistry* registry, BlockId id, int dest) {
 }
 }  // namespace
 
+StageLocalIndex StageLocalIndex::build(
+    const BlockGroupIterator& it, const StageSchedule& schedule,
+    const CompressedState& state,
+    const std::vector<std::pair<BlockId, BlockId>>* alias_table) {
+  StageLocalIndex idx;
+  state.for_each_held([&](BlockId id, const compression::CompressedBlock&) {
+    const auto loc = it.locate(id);
+    idx.held.push_back(StageLocalIndex::Entry{schedule.visit_index(loc.group), loc.slot, id});
+  });
+  const auto entry_less = [](const StageLocalIndex::Entry& a,
+                             const StageLocalIndex::Entry& b) {
+    if (a.visit != b.visit) return a.visit < b.visit;
+    if (a.slot != b.slot) return a.slot < b.slot;
+    return a.id < b.id;
+  };
+  std::sort(idx.held.begin(), idx.held.end(), entry_less);
+  idx.retire = idx.held;
+  if (alias_table != nullptr) {
+    for (const auto& [alias_id, owner] : *alias_table) {
+      (void)owner;
+      const auto loc = it.locate(alias_id);
+      idx.retire.push_back(
+          StageLocalIndex::Entry{schedule.visit_index(loc.group), loc.slot, alias_id});
+    }
+    std::sort(idx.retire.begin(), idx.retire.end(), entry_less);
+    idx.retire.erase(std::unique(idx.retire.begin(), idx.retire.end(),
+                                 [](const StageLocalIndex::Entry& a,
+                                    const StageLocalIndex::Entry& b) { return a.id == b.id; }),
+                     idx.retire.end());
+  }
+  return idx;
+}
+
+std::pair<std::size_t, std::size_t> StageLocalIndex::range(
+    const std::vector<Entry>& entries, std::uint64_t visit_begin,
+    std::uint64_t visit_end) noexcept {
+  const auto by_visit = [](const Entry& entry, std::uint64_t visit) {
+    return entry.visit < visit;
+  };
+  const auto begin = std::lower_bound(entries.begin(), entries.end(), visit_begin, by_visit);
+  const auto end = std::lower_bound(entries.begin(), entries.end(), visit_end, by_visit);
+  return {static_cast<std::size_t>(begin - entries.begin()),
+          static_cast<std::size_t>(end - entries.begin())};
+}
+
 // 输入交换的发送意图与流量对价(单计数):
 //   到达核对以 expected_arrivals 与交换后块数一致为准;缺哪块由随后
 //   按组绑定的按 id 查找指出。发送意图持有指向本地持有块的非拥有指针:
@@ -25,37 +70,76 @@ bool registry_hit(const OwnerRegistry* registry, BlockId id, int dest) {
 //   输入由接收端 Owner 缓存提供。
 WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& window,
                            const StageDistribution& source, CompressedState& state,
-                           std::uint64_t bpg, int me, const OwnerRegistry* registry) {
+                           std::uint64_t bpg, int me, const OwnerRegistry* registry,
+                           const StageLocalIndex* local_index) {
   if constexpr (!kContractChecks) {
     // Both the source distribution and the scheduler assign every block to rank zero.
     if (state.shard_size() == 1) return {};
   }
   WindowFlow flow;
   std::map<int, communication::OutboundBlocks> by_dst;
-  for (std::uint64_t i = 0; i < window.group_count(); ++i) {
-    const std::uint64_t g = window.group_at(i);
-    const int executor = window.executor_at(i);
-    for (std::uint64_t r = 0; r < bpg; ++r) {
-      const BlockId id = it.block_id(g, r);
-      const int src = source.holder(id);
-      const bool hit = registry_hit(registry, id, executor);
+  if (local_index == nullptr) {
+    for (std::uint64_t i = 0; i < window.group_count(); ++i) {
+      const std::uint64_t g = window.group_at(i);
+      const int executor = window.executor_at(i);
+      for (std::uint64_t r = 0; r < bpg; ++r) {
+        const BlockId id = it.block_id(g, r);
+        const int src = source.holder(id);
+        const bool hit = registry_hit(registry, id, executor);
+        if (hit) {
+          if constexpr (kContractChecks) {
+            if (executor == me) flow.local_input_ids.insert(id);
+          }
+          continue;
+        }
+        if (src == me && executor == me) {
+          if constexpr (kContractChecks) flow.local_input_ids.insert(id);
+        } else if (src == me) {
+          // 线格式从 Host 字节打包:Device 驻留块先降级(每块至多一次)。
+          if (state.read_held(id).payload.tier == MemoryTier::kDevice) {
+            state.host_materialize(id);
+          }
+          by_dst[executor].blocks.push_back(&state.read_held(id));
+          flow.sent_ids.push_back(id);
+        } else if (executor == me) {
+          ++flow.expected_arrivals;  // 远端旧持有者发给我
+        }
+      }
+    }
+  } else {
+    const auto held_range = StageLocalIndex::range(local_index->held, window.visit_begin(),
+                                                   window.visit_end());
+    for (std::size_t k = held_range.first; k < held_range.second; ++k) {
+      const auto& entry = local_index->held[k];
+      const auto i = entry.visit - window.visit_begin();
+      const int executor = window.executor_at(i);
+      const bool hit = registry_hit(registry, entry.id, executor);
       if (hit) {
         if constexpr (kContractChecks) {
-          if (executor == me) flow.local_input_ids.insert(id);
+          if (executor == me) flow.local_input_ids.insert(entry.id);
         }
-        continue;
-      }
-      if (src == me && executor == me) {
-        if constexpr (kContractChecks) flow.local_input_ids.insert(id);
-      } else if (src == me) {
-        // 线格式从 Host 字节打包:Device 驻留块先降级(每块至多一次)。
-        if (state.read_held(id).payload.tier == MemoryTier::kDevice) {
-          state.host_materialize(id);
-        }
-        by_dst[executor].blocks.push_back(&state.read_held(id));
-        flow.sent_ids.push_back(id);
       } else if (executor == me) {
-        ++flow.expected_arrivals;  // 远端旧持有者发给我
+        if constexpr (kContractChecks) flow.local_input_ids.insert(entry.id);
+      } else {
+        // 线格式从 Host 字节打包:Device 驻留块先降级(每块至多一次)。
+        if (state.read_held(entry.id).payload.tier == MemoryTier::kDevice) {
+          state.host_materialize(entry.id);
+        }
+        by_dst[executor].blocks.push_back(&state.read_held(entry.id));
+        flow.sent_ids.push_back(entry.id);
+      }
+    }
+    if (const auto local_idx = window.local_index(me)) {
+      const std::uint64_t g = window.group_at(*local_idx);
+      for (std::uint64_t r = 0; r < bpg; ++r) {
+        const BlockId id = it.block_id(g, r);
+        if (source.holder(id) != me) {
+          if (registry_hit(registry, id, me)) {
+            if constexpr (kContractChecks) flow.local_input_ids.insert(id);
+          } else {
+            ++flow.expected_arrivals;
+          }
+        }
       }
     }
   }
@@ -80,8 +164,34 @@ std::vector<std::uint64_t> transient_footprints(
     const BlockGroupIterator& it, const WindowSchedule& window,
     const StageDistribution& source, const CompressedState& state,
     std::uint64_t bpg, std::uint64_t capacity_bound,
-    int me, const OwnerRegistry* registry) {
+    int me, const OwnerRegistry* registry, const StageLocalIndex* local_index) {
   const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
+  if (local_index != nullptr) {
+    std::vector<std::uint64_t> footprints(static_cast<std::size_t>(window.group_count()), 0);
+    const auto held_range = StageLocalIndex::range(local_index->held, window.visit_begin(),
+                                                   window.visit_end());
+    for (std::size_t k = held_range.first; k < held_range.second; ++k) {
+      const auto& entry = local_index->held[k];
+      const auto i = entry.visit - window.visit_begin();
+      const int executor = window.executor_at(i);
+      if (!registry_hit(registry, entry.id, executor)) {
+        footprints[static_cast<std::size_t>(i)] +=
+            state.read_held(entry.id).meta.payload_len + envelope;
+      }
+    }
+    if (const auto local_idx = window.local_index(me)) {
+      const std::uint64_t g = window.group_at(*local_idx);
+      auto& bytes = footprints[static_cast<std::size_t>(*local_idx)];
+      for (std::uint64_t r = 0; r < bpg; ++r) {
+        const BlockId id = it.block_id(g, r);
+        bytes += capacity_bound + envelope;
+        if (source.holder(id) != me && !registry_hit(registry, id, me)) {
+          bytes += capacity_bound + envelope;
+        }
+      }
+    }
+    return footprints;
+  }
   std::vector<std::uint64_t> footprints;
   footprints.reserve(static_cast<std::size_t>(window.group_count()));
   for (std::uint64_t i = 0; i < window.group_count(); ++i) {
@@ -113,14 +223,57 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     const CompressedState& state, std::uint64_t bpg,
     std::uint64_t capacity_bound, int me, bool transactional,
     std::uint64_t pending_payload, std::uint64_t pending_meta,
-    const OwnerRegistry* registry) {
+    const OwnerRegistry* registry, const StageLocalIndex* local_index) {
   const std::uint64_t rounded_capacity = memory::MemoryManager::round_capacity(capacity_bound);
   const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
-  std::vector<PersistentPrefixCost> prefixes;
-  prefixes.reserve(static_cast<std::size_t>(window.group_count()));
   const std::uint64_t pending_blocks =
       pending_payload == 0 ? 0
                            : (pending_payload - 1) / rounded_capacity + 1;
+  if (local_index != nullptr) {
+    const auto w = static_cast<std::size_t>(window.group_count());
+    std::vector<std::uint64_t> delta_peak(w, 0), delta_host(w, 0);
+    const auto held_range = StageLocalIndex::range(local_index->held, window.visit_begin(),
+                                                   window.visit_end());
+    for (std::size_t k = held_range.first; k < held_range.second; ++k) {
+      const auto& entry = local_index->held[k];
+      const auto i = static_cast<std::size_t>(entry.visit - window.visit_begin());
+      const int executor = window.executor_at(i);
+      if (executor != me && !registry_hit(registry, entry.id, executor)) {
+        const auto& block = state.read_held(entry.id);
+        if (block.payload.tier == MemoryTier::kDevice && block.meta.payload_len)
+          delta_host[i] += memory::MemoryManager::round_capacity(block.meta.payload_len);
+        delta_host[i] += block.meta.payload_len + envelope;
+      }
+    }
+    if (const auto local_idx = window.local_index(me)) {
+      const std::uint64_t g = window.group_at(*local_idx);
+      const auto li = static_cast<std::size_t>(*local_idx);
+      for (std::uint64_t r = 0; r < bpg; ++r) {
+        const BlockId id = it.block_id(g, r);
+        const bool held_here = source.holder(id) == me;
+        const bool hit = registry_hit(registry, id, me);
+        const bool replaces_block = !transactional && state.is_held(id);
+        ++delta_peak[li];
+        if (!replaces_block) delta_host[li] += memory::kBlockMetaOverheadBytes;
+        if (!held_here && !hit) {
+          delta_host[li] += capacity_bound + envelope + rounded_capacity +
+                            sizeof(compression::CompressedBlock) + 4 * sizeof(void*);
+        }
+      }
+    }
+    std::vector<PersistentPrefixCost> prefixes;
+    prefixes.reserve(w);
+    std::uint64_t peak_blocks = pending_blocks;
+    std::uint64_t host_only = pending_meta;
+    for (std::size_t i = 0; i < w; ++i) {
+      peak_blocks += delta_peak[i];
+      host_only += delta_host[i];
+      prefixes.push_back({peak_blocks, rounded_capacity, host_only});
+    }
+    return prefixes;
+  }
+  std::vector<PersistentPrefixCost> prefixes;
+  prefixes.reserve(static_cast<std::size_t>(window.group_count()));
   std::uint64_t peak_blocks = pending_blocks;
   std::uint64_t host_only = pending_meta;
   for (std::uint64_t i = 0; i < window.group_count(); ++i) {

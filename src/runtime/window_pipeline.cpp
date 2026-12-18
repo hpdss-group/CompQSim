@@ -136,15 +136,6 @@ bool all_zero_inputs(const std::vector<const compression::CompressedBlock*>& blo
   });
 }
 
-// 窗内至多一组属本 rank(候选宽度已按阶段边界封顶,executor 在相位内互异):
-// 在访问序中找首个 executor 为本 rank 的位置。
-std::optional<std::uint64_t> local_window_group(const WindowSchedule& window, int rank) {
-  for (std::uint64_t i = 0; i < window.group_count(); ++i) {
-    if (window.executor_at(i) == rank) return window.group_at(i);
-  }
-  return std::nullopt;
-}
-
 // A window owns at most one group on this rank. Persistence and publication
 // remain ordered even when the next admitted window supplies a second bank.
 // `executed` is true only when the group actually ran through a
@@ -295,6 +286,12 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
   // A controlled attempt publishes each block once into a fresh candidate.
   // Raw updates the source in place and counts its fixed wire size at commit.
   StagePacketTotals packet_totals;
+  std::optional<StageLocalIndex> local_index;
+  if (state.shard_size() > 1 || controlled) {
+    local_index.emplace(StageLocalIndex::build(
+        it, decision.schedule, state, controlled ? alias_table : nullptr));
+  }
+  const StageLocalIndex* local_ptr = local_index ? &*local_index : nullptr;
     // 窗口按访问序(cursor)推进;窗口描述按值持有 StageSchedule。
     std::optional<SourceRetirement> source_retirement;
     if (controlled) source_retirement.emplace(state, current, me, alias_table);
@@ -374,6 +371,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       bool controlled;
       const char* trace_path;
       const OwnerRegistry* registry;
+      const StageLocalIndex* local_ptr;
     };
     struct WindowDemand {
       std::uint64_t coexistence = 0;
@@ -382,7 +380,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
     };
     const FixedAdmission fixed_admission{it, scheduler, current, state, options,
                                          bpg, block_bytes, window_budget, me, si,
-                                         controlled, trace_path, registry};
+                                         controlled, trace_path, registry, local_ptr};
     auto admit = [&](std::uint64_t at_cursor, const WindowDemand& demand) {
       return admit_window(fixed_admission.iterator, decision.schedule, at_cursor,
                           fixed_admission.scheduler, fixed_admission.current,
@@ -392,7 +390,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
                           demand.coexistence, fixed_admission.si,
                           fixed_admission.controlled, demand.pending_payload,
                           demand.pending_meta, fixed_admission.trace_path,
-                          fixed_admission.registry);
+                          fixed_admission.registry, fixed_admission.local_ptr);
     };
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
       const AdmitResult res = admit(at_cursor, WindowDemand{});
@@ -445,7 +443,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         // 上一轮已准入并提交的下一窗口:沿原完成点收尾。
       } else {
         window = admit_or_throw(cursor);
-        flow = plan_input_flow(it, window, current, state, bpg, me, registry);
+        flow = plan_input_flow(it, window, current, state, bpg, me, registry, local_ptr);
         input_op.emplace(exchange.begin(std::move(flow.outbound)));
       }
       WindowInputs inputs;
@@ -456,14 +454,14 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         inputs = collect_inputs(input_op->complete(), window, flow);
       }
 
-      const auto local_group = local_window_group(window, me);
+      const auto local_group = window.local_group(me);
       const auto next_cursor = cursor + window.group_count();
       auto prepare_window = [&] {
         if (next_cursor >= group_count) return;
         std::uint64_t coexistence = 0, pending_payload = 0, pending_meta = 0;
         if (window_budget != 0 || kContractChecks) {
           const auto footprints = transient_footprints(it, window, current, state,
-                                                       bpg, block_bytes, me, registry);
+                                                       bpg, block_bytes, me, registry, local_ptr);
           coexistence = std::accumulate(footprints.begin(), footprints.end(),
                                        std::uint64_t{0});
         }
@@ -481,7 +479,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
             throw_protocol("prefetch submit while previous prefetch is not idle");
           prefetch.window = next_res.window;
           prefetch.flow =
-              plan_input_flow(it, prefetch.window, current, state, bpg, me, registry);
+              plan_input_flow(it, prefetch.window, current, state, bpg, me, registry, local_ptr);
           prefetch.op.emplace(exchange.begin(std::move(prefetch.flow.outbound)));
           prefetch.state = Prefetch::State::kExchangeInFlight;
         }
@@ -500,7 +498,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
           return;
         const auto later = scheduler.schedule(
             decision.schedule, visit, scheduler.candidate_count(decision.schedule, visit));
-        const auto group = local_window_group(later, me);
+        const auto group = later.local_group(me);
         if (!group) return;
         std::vector<const compression::CompressedBlock*> blocks;
         blocks.reserve(bpg);
@@ -525,7 +523,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         if (prefetch.state == Prefetch::State::kInputsReady)
           return nullptr;  // 全零后继:输入已就绪且无 GroupOperation
         const auto& next = prefetch.window;
-        const auto group = local_window_group(next, me);
+        const auto group = next.local_group(me);
         if (!group) return nullptr;
         const auto g = *group;
 
@@ -561,6 +559,13 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       // producer fence and the completed exchange cover all packet readers.
       // SourceRetirement still holds owners needed by later aliases.
       const auto retire_inputs = [&] {
+        if (local_ptr != nullptr) {
+          const auto retire_range = StageLocalIndex::range(
+              local_ptr->retire, window.visit_begin(), window.visit_end());
+          for (std::size_t k = retire_range.first; k < retire_range.second; ++k)
+            source_retirement->consume(local_ptr->retire[k].id);
+          return;
+        }
         for (std::uint64_t i = 0; i < window.group_count(); ++i) {
           const auto group = window.group_at(i);
           for (std::uint64_t slot = 0; slot < bpg; ++slot)
@@ -647,7 +652,8 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
                                std::uint64_t window_budget, int me,
                                std::uint64_t coexistence_bytes, bool transactional,
                                std::uint64_t pending_payload, std::uint64_t pending_meta,
-                               const OwnerRegistry* registry) {
+                               const OwnerRegistry* registry,
+                               const StageLocalIndex* local_index) {
   const bool check_transient = window_budget != 0 || kContractChecks;
   const bool check_persistent =
       options.host_memory_budget_mb != 0 || kContractChecks;
@@ -655,14 +661,14 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
   std::vector<std::uint64_t> footprints;
   if (check_transient) {
     footprints = transient_footprints(it, candidate, source, state, bpg,
-                                      capacity_bound, me, registry);
+                                      capacity_bound, me, registry, local_index);
     w = longest_admissible_prefix(footprints, window_budget);
   }
   if (check_persistent) {
     const auto costs = persistent_prefix_costs(it, candidate.prefix(w), source, state,
                                                bpg, capacity_bound, me,
                                                transactional, pending_payload, pending_meta,
-                                               registry);
+                                               registry, local_index);
     while (w > 0 && !persistent_admissible(costs[w - 1], options)) --w;
   }
   // Width uses MIN and prefetch uses AND; packed lexicographic MIN is not
@@ -688,7 +694,8 @@ AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& sche
                          int me, std::uint64_t coexistence_bytes,
                          std::size_t stage_index, bool transactional,
                          std::uint64_t pending_payload, std::uint64_t pending_meta,
-                         const char* trace_path, const OwnerRegistry* registry) {
+                         const char* trace_path, const OwnerRegistry* registry,
+                         const StageLocalIndex* local_index) {
   const std::uint64_t cand_size = scheduler.candidate_count(schedule, cursor);
   const WindowSchedule candidate = scheduler.schedule(schedule, cursor, cand_size);
   if (!admission_participates(options.window_host_budget_mb,
@@ -700,7 +707,7 @@ AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& sche
   const LocalAdmission local =
       local_admission(it, candidate, source, state, options, bpg,
                       capacity_bound, window_budget, me, coexistence_bytes, transactional,
-                      pending_payload, pending_meta, registry);
+                      pending_payload, pending_meta, registry, local_index);
   const auto decided_w = communication::allreduce_min_u64(local.width);
   const bool decided_pf = communication::allreduce_and(local.prefetch_ok);
   if (me == 0) trace_admit(stage_index, cand_size, decided_w, trace_path);

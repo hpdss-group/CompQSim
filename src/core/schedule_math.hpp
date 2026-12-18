@@ -79,6 +79,20 @@ struct StageSchedule {
     return offset < len ? rep : (rep ^ group_xor);
   }
 
+  // group_at 的 O(1) 逆映射:物理组号 → 访问序位置。
+  std::uint64_t visit_index(std::uint64_t group) const {
+    if (group >= group_count)
+      throw std::out_of_range("compqsim: stage schedule group is outside the stage");
+    if (!pair) return group;
+    const auto chunk_pairs = static_cast<std::uint64_t>(ranks);
+    const auto npairs = pairs();
+    const auto pair_idx = pair_index(group);
+    const auto chunk = pair_idx / chunk_pairs;
+    const auto len = std::min(chunk_pairs, npairs - chunk * chunk_pairs);
+    const auto pos = pair_idx - chunk * chunk_pairs;
+    return 2 * chunk * chunk_pairs + pos + (is_mate(group) ? len : 0);
+  }
+
   // 自 cursor 起至当前阶段(代表/配对)边界的剩余组数。
   std::uint64_t phase_remaining(std::uint64_t cursor) const noexcept {
     if (cursor >= group_count) return 0;

@@ -79,6 +79,12 @@ constexpr unsigned kAuditMaxBlocks = 256;
 // 批宽选择的唯一搜索已抽到 batch_width_selection.hpp(不带设备核,
 // 宿主侧可单测);此处仅包含,不再定义。
 
+inline constexpr std::uint64_t kMaxStagingSlotBytes = std::uint64_t{32} << 20;
+
+inline constexpr std::uint64_t staging_slot_bytes(std::uint64_t raw_block_bytes) noexcept {
+  return raw_block_bytes < kMaxStagingSlotBytes ? raw_block_bytes : kMaxStagingSlotBytes;
+}
+
 inline ContextMemoryProfile estimate_context_profile(
     const Options& options, const ExecutionPlan& plan, std::size_t batch_width,
     bool norm_audit, std::size_t rank_count = 1,
@@ -130,7 +136,7 @@ inline ContextMemoryProfile estimate_context_profile(
         backend::hip::NativeStructureCodec::host_bytes(
             profile.structure_capacity, static_cast<unsigned>(block_amplitudes));
   }
-  profile.pinned_host_bytes = raw_block_bytes * 4;
+  profile.pinned_host_bytes = staging_slot_bytes(raw_block_bytes) * 4;
   if (norm_audit) profile.diagnostic_device_bytes = kAuditMaxBlocks * sizeof(double);
   return profile;
 }

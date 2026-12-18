@@ -176,12 +176,12 @@ struct SimulationResult::Impl {
   std::optional<orbit_alias_table::Record> resolve_remote_alias(BlockId id) const {
     if (!has_remote_aliases) return std::nullopt;
     const orbit_alias_table::Record* local_hit = nullptr;
-    for (const auto& rec : remote_aliases) {
-      if (rec.alias == id) {
-        local_hit = &rec;
-        break;
-      }
-    }
+    const auto it = std::lower_bound(
+        remote_aliases.begin(), remote_aliases.end(), id,
+        [](const orbit_alias_table::Record& rec, BlockId target) {
+          return rec.alias < target;
+        });
+    if (it != remote_aliases.end() && it->alias == id) local_hit = &*it;
     if (state.shard_size() <= 1) {
       return local_hit ? std::optional<orbit_alias_table::Record>(*local_hit)
                        : std::nullopt;
@@ -502,6 +502,12 @@ SimulationResult make_simulation_result(CompressedState&& state,
       impl->index_reservation_active_ = true;
       check_host_budget(options, 0, 0);
     }
+  }
+  if (impl->has_remote_aliases) {
+    std::sort(impl->remote_aliases.begin(), impl->remote_aliases.end(),
+              [](const orbit_alias_table::Record& a, const orbit_alias_table::Record& b) {
+                return a.alias < b.alias;
+              });
   }
   impl->build_remote_index();
   return SimulationResult(std::move(impl));

@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -390,6 +391,61 @@ TEST_CASE("SWAP and CZ transport match their CX decompositions on every mask",
         CHECK(cz_swapped.flip == cz_native.flip);
         CHECK(cz_swapped.parity == cz_native.parity);
         CHECK(cz_swapped.phase == cz_native.phase);
+      }
+    }
+  }
+}
+
+TEST_CASE("stage schedule visit_index inverts group_at; window local lookup matches scan",
+          "[distribution]") {
+  for (const int ranks : {1, 2, 3, 5}) {
+    for (const bool pair : {false, true}) {
+      for (const int shift : {0, 1}) {
+        StageSchedule sched;
+        sched.group_count = 16;
+        sched.ranks = ranks;
+        sched.shift = shift;
+        sched.pair = pair;
+        if (pair) {
+          sched.group_xor = 8;
+          sched.pivot = 8;
+        }
+        for (std::uint64_t v = 0; v < sched.group_count; ++v) {
+          CHECK(sched.visit_index(sched.group_at(v)) == v);
+        }
+        for (std::uint64_t g = 0; g < sched.group_count; ++g) {
+          CHECK(sched.group_at(sched.visit_index(g)) == g);
+        }
+        CHECK_THROWS_AS(sched.visit_index(sched.group_count), std::out_of_range);
+
+        const WindowScheduler scheduler(ranks);
+        const auto check_window = [&](const WindowSchedule& window) {
+          for (int rank = -1; rank <= ranks; ++rank) {
+            std::optional<std::uint64_t> expected_index;
+            std::optional<std::uint64_t> expected_group;
+            if (rank >= 0 && rank < ranks) {
+              for (std::uint64_t i = 0; i < window.group_count(); ++i) {
+                if (window.executor_at(i) == rank) {
+                  expected_index = i;
+                  expected_group = window.group_at(i);
+                  break;
+                }
+              }
+            }
+            CHECK(window.local_index(rank) == expected_index);
+            CHECK(window.local_group(rank) == expected_group);
+          }
+        };
+        std::uint64_t cursor = 0;
+        while (cursor < sched.group_count) {
+          const auto cand = scheduler.candidate_count(sched, cursor);
+          REQUIRE(cand > 0);
+          const WindowSchedule window = scheduler.schedule(sched, cursor, cand);
+          check_window(window);
+          check_window(window.prefix(1));
+          check_window(window.prefix(static_cast<std::uint64_t>(ranks)));
+          cursor = window.visit_end();
+        }
       }
     }
   }

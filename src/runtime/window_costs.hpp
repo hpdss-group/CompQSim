@@ -29,13 +29,36 @@ struct WindowFlow {
   std::set<BlockId> local_input_ids;  // 源与 executor 都是我(不经线格式)
 };
 
+// Stage 级本地索引(仅含本 rank 持有或须由本 rank 退休的块,O(num_blocks / R)):
+// 按 (visit, slot, id) 升序,支持各窗口 O(local_in_window + bpg) 稀疏查询。
+struct StageLocalIndex {
+  struct Entry {
+    std::uint64_t visit = 0;
+    std::uint64_t slot = 0;
+    BlockId id = 0;
+  };
+
+  std::vector<Entry> held;    // 本 rank 当前 state 持有的全部块
+  std::vector<Entry> retire;  // held 并上 alias_table 中的 alias_id(按 id 去重)
+
+  static StageLocalIndex build(
+      const BlockGroupIterator& it, const StageSchedule& schedule,
+      const CompressedState& state,
+      const std::vector<std::pair<BlockId, BlockId>>* alias_table = nullptr);
+
+  static std::pair<std::size_t, std::size_t> range(
+      const std::vector<Entry>& entries, std::uint64_t visit_begin,
+      std::uint64_t visit_end) noexcept;
+};
+
 // 输入交换的发送意图与流量对价(单计数):到达核对以 expected_arrivals
 // 与交换后块数一致为准;发送意图持有指向本地持有块的非拥有指针,
 // begin() 打包即拷贝;发送完成的块随后撤销(最后一次使用之后)。
 WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& window,
                            const StageDistribution& source, CompressedState& state,
                            std::uint64_t bpg, int me,
-                           const OwnerRegistry* registry = nullptr);
+                           const OwnerRegistry* registry = nullptr,
+                           const StageLocalIndex* local_index = nullptr);
 
 // 单个阶段起始 owner 传输的峰值增量(共用口径):接收侧帧载荷与解包租约同时
 // 存活至 complete(),计 payload + round(payload) + envelope;发送侧
@@ -51,7 +74,8 @@ std::vector<std::uint64_t> transient_footprints(
     const BlockGroupIterator& it, const WindowSchedule& window,
     const StageDistribution& source, const CompressedState& state,
     std::uint64_t bpg, std::uint64_t capacity_bound,
-    int me, const OwnerRegistry* registry = nullptr);
+    int me, const OwnerRegistry* registry = nullptr,
+    const StageLocalIndex* local_index = nullptr);
 
 struct PersistentPrefixCost {
   // 执行期峰值必须容纳的新输出载荷完整块数与单块取整容量。新输出在旧块
@@ -67,7 +91,8 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     const CompressedState& state, std::uint64_t bpg,
     std::uint64_t capacity_bound, int me, bool transactional,
     std::uint64_t pending_payload, std::uint64_t pending_meta,
-    const OwnerRegistry* registry = nullptr);
+    const OwnerRegistry* registry = nullptr,
+    const StageLocalIndex* local_index = nullptr);
 
 // Host 余量:预算为 0 时不限(返回 ∞),否则 max(预算-当前占用, 0)。
 // 准入预检/权威复核/取包计价同口径共用。

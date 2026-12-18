@@ -70,7 +70,8 @@ LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedul
                                std::uint64_t window_budget, int me,
                                std::uint64_t coexistence_bytes, bool transactional,
                                std::uint64_t pending_payload, std::uint64_t pending_meta,
-                               const OwnerRegistry* registry = nullptr);
+                               const OwnerRegistry* registry = nullptr,
+                               const StageLocalIndex* local_index = nullptr);
 
 // 阶段起始跨卡 owner 计价(纯本地计算):别名表分类为本地引用(执行者
 // 本地读 owner 源态)与远程请求(定向取回),并核算远程取回的新租约+帧
@@ -108,6 +109,7 @@ AdmitResult admit_window(const BlockGroupIterator& it, const StageSchedule& sche
                          std::size_t stage_index, bool transactional,
                          std::uint64_t pending_payload = 0, std::uint64_t pending_meta = 0,
                          const char* trace_path = nullptr,
-                         const OwnerRegistry* registry = nullptr);
+                         const OwnerRegistry* registry = nullptr,
+                         const StageLocalIndex* local_index = nullptr);
 
 }  // namespace compqsim

@@ -336,4 +336,96 @@ TEST_CASE("stage owner pricing classifies local refs and charges remote fetches"
   CHECK(unpriced.requests.size() == 1);
 }
 
+TEST_CASE("stage local index sparse scans match full scans", "[window-costs]") {
+  const StateLayout layout(7, 2);
+  const std::vector<std::uint32_t> inner{2};
+  const BlockGroupIterator it(layout, inner);
+  const std::uint64_t bpg = it.blocks_per_group();
+  REQUIRE(it.group_count() == 16);
+  for (const int ranks : {2, 3, 5}) {
+    for (const bool pair : {false, true}) {
+      StageSchedule sched;
+      sched.group_count = it.group_count();
+      sched.ranks = ranks;
+      sched.pair = pair;
+      if (pair) {
+        sched.group_xor = 8;
+        sched.pivot = 8;
+      }
+      const WindowScheduler scheduler(ranks);
+      const StageDistribution source = StageDistribution::initial(layout, ranks);
+      OwnerRegistry registry;
+      for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+        if (id % 2 == 0) {
+          registry.insert({id, sched.executor(it.locate(id).group)});
+        }
+      }
+      REQUIRE_FALSE(registry.empty());
+      const auto make_rank_state = [&](int me) {
+        std::set<BlockId> ids;
+        for (BlockId id = 0; id < layout.num_blocks(); ++id) {
+          if (source.holder(id) == me) ids.insert(id);
+        }
+        return make_state(layout, me, ranks, 5, ids);
+      };
+      std::uint64_t cursor = 0;
+      while (cursor < it.group_count()) {
+        const auto cand = scheduler.candidate_count(sched, cursor);
+        REQUIRE(cand > 0);
+        const WindowSchedule full = scheduler.schedule(sched, cursor, cand);
+        std::vector<WindowSchedule> windows{full};
+        if (full.group_count() > 1) windows.push_back(full.prefix(1));
+        for (const WindowSchedule& window : windows) {
+          for (int me = 0; me < ranks; ++me) {
+            CompressedState sparse_state = make_rank_state(me);
+            const auto local_index =
+                StageLocalIndex::build(it, sched, sparse_state);
+            CompressedState fallback_state = make_rank_state(me);
+
+            const auto flow_sparse = plan_input_flow(it, window, source, sparse_state, bpg, me,
+                                                     &registry, &local_index);
+            const auto flow_fallback = plan_input_flow(it, window, source, fallback_state, bpg,
+                                                       me, &registry, nullptr);
+            CHECK(flow_sparse.expected_arrivals == flow_fallback.expected_arrivals);
+            CHECK(flow_sparse.sent_ids == flow_fallback.sent_ids);
+            CHECK(flow_sparse.local_input_ids == flow_fallback.local_input_ids);
+            REQUIRE(flow_sparse.outbound.size() == flow_fallback.outbound.size());
+            for (std::size_t oi = 0; oi < flow_sparse.outbound.size(); ++oi) {
+              CHECK(flow_sparse.outbound[oi].dst == flow_fallback.outbound[oi].dst);
+              REQUIRE(flow_sparse.outbound[oi].blocks.size() ==
+                      flow_fallback.outbound[oi].blocks.size());
+              for (std::size_t bi = 0; bi < flow_sparse.outbound[oi].blocks.size(); ++bi) {
+                CHECK(flow_sparse.outbound[oi].blocks[bi]->id ==
+                      flow_fallback.outbound[oi].blocks[bi]->id);
+              }
+            }
+
+            const auto footprints_sparse = transient_footprints(
+                it, window, source, sparse_state, bpg, 100, me, &registry, &local_index);
+            const auto footprints_fallback = transient_footprints(
+                it, window, source, fallback_state, bpg, 100, me, &registry, nullptr);
+            CHECK(footprints_sparse == footprints_fallback);
+
+            for (const bool transactional : {false, true}) {
+              const auto costs_sparse = persistent_prefix_costs(
+                  it, window, source, sparse_state, bpg, 100, me, transactional, 100, 13,
+                  &registry, &local_index);
+              const auto costs_fallback = persistent_prefix_costs(
+                  it, window, source, fallback_state, bpg, 100, me, transactional, 100, 13,
+                  &registry, nullptr);
+              REQUIRE(costs_sparse.size() == costs_fallback.size());
+              for (std::size_t ci = 0; ci < costs_sparse.size(); ++ci) {
+                CHECK(costs_sparse[ci].payload_blocks == costs_fallback[ci].payload_blocks);
+                CHECK(costs_sparse[ci].block_capacity == costs_fallback[ci].block_capacity);
+                CHECK(costs_sparse[ci].host_only == costs_fallback[ci].host_only);
+              }
+            }
+          }
+        }
+        cursor = full.visit_end();
+      }
+    }
+  }
+}
+
 #endif  // COMPQSIM_TESTS_HAS_MPI

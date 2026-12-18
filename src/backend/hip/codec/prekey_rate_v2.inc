@@ -126,24 +126,18 @@ struct RealPrekeyRoute {
   RealPrekeyRoute(std::size_t count, hipStream_t queue, unsigned amplitudes)
       : queue(queue), amplitudes_(amplitudes), host_energy(span * count),
         quotes(count * records), host_quotes(count * records),
-        energy_rows(span * count) {}
+        energy_rows(span * count), probe_rows(count),
+        screen_partials(span * count * pattern::screen_detail::kTiles) {}
 
   static std::uint64_t device_bytes(std::size_t count) {
-    return count * (records * sizeof(Chunk) + span * sizeof(pattern::BlockFeatures));
+    return count * (records * sizeof(Chunk) +
+                    (span + 1) * sizeof(pattern::BlockFeatures) +
+                    span * pattern::screen_detail::kTiles *
+                        sizeof(pattern::screen_detail::Accumulator));
   }
 
   static std::uint64_t host_bytes(std::size_t count) {
     return count * (span * sizeof(pattern::BlockFeatures) + records * sizeof(Chunk));
-  }
-
-  // Independent device rows for the screen (previously aliased onto the
-  // template proposal buffer, which later kernels overwrite): Real
-  // nomination now runs after template nomination and must not read
-  // rows another kernel has since replaced.
-  void upload_features(const std::vector<pattern::BlockFeatures>& rows, unsigned blocks) {
-    pinned::check(hipMemcpyAsync(energy_rows.data, rows.data(),
-                                 blocks * sizeof(pattern::BlockFeatures),
-                                 hipMemcpyHostToDevice, queue));
   }
 
   bool can_quote() const { return !host_energy.empty(); }
@@ -152,6 +146,7 @@ struct RealPrekeyRoute {
     expected_ = nullptr;
     next_ = 0;
     end_ = 0;
+    first_ = 0;
   }
 
   struct Screen {
@@ -165,9 +160,10 @@ struct RealPrekeyRoute {
     expected_ = nullptr;
     next_ = 0;
     end_ = 0;
+    first_ = 0;
     if (!source || !count || host_energy.empty()) return;
     end_ = static_cast<unsigned>(std::min(host_energy.size(), count));
-    pattern::launch_feature_scan(source, end_, energy_rows.data, queue, amplitudes_);
+    pattern::launch_feature_scan(source, end_, energy_rows.data, queue, amplitudes_, screen_partials.data);
     pinned::check(hipGetLastError());
     copy(host_energy.data(), energy_rows.data, end_);
     expected_ = source;
@@ -183,10 +179,10 @@ struct RealPrekeyRoute {
     const bool hit = consecutive && source == expected_ && blocks <= end_ - next_;
     if (!hit) submit_screen(source, std::max(consecutive, std::size_t(blocks)));
     if (!next_) pinned::check(hipStreamSynchronize(queue));
-    const unsigned first = next_;
+    first_ = next_;
     next_ += blocks;
     expected_ = consecutive ? source + std::size_t(blocks) * amplitudes_ : nullptr;
-    result.rows.assign(host_energy.begin() + first, host_energy.begin() + first + blocks);
+    result.rows.assign(host_energy.begin() + first_, host_energy.begin() + first_ + blocks);
     for (unsigned i = 0; i < blocks; ++i) {
       const auto& row = result.rows[i];
       result.input.n += row.norm;
@@ -202,7 +198,8 @@ struct RealPrekeyRoute {
   std::vector<char> quote_per_block(const float2* source, unsigned blocks,
                                     NativeStructureCodec::Offer offer,
                                     Initial input,
-                                    const std::vector<pattern::BlockFeatures>& rows) {
+                                    const std::vector<pattern::BlockFeatures>& rows,
+                                    bool all_unmasked = false) {
     // No purely-real live block: skip the probe launch entirely instead
     // of sampling blocks that can never take the Real route.
     bool any_pure_real = false;
@@ -223,10 +220,16 @@ struct RealPrekeyRoute {
       }
       if (pitch.stock >= 4. * pitch.real) return std::vector<char>(blocks, 0);
     }
-    upload_features(rows, blocks);
+    const pattern::BlockFeatures* dev_rows = nullptr;
+    if (all_unmasked && first_ + blocks <= end_) {
+      dev_rows = energy_rows.data + first_;
+    } else {
+      pinned::check(hipMemcpyAsync(probe_rows.data, rows.data(), blocks * sizeof(pattern::BlockFeatures), hipMemcpyHostToDevice, queue));
+      dev_rows = probe_rows.data;
+    }
     const dim3 samples(blocks * records);
     hipLaunchKernelGGL(shared_rate_v2_probe, samples, dim3(TPB), 0, queue,
-                       source, pitch, energy_rows.data, quotes.data, amplitudes_,
+                       source, pitch, dev_rows, quotes.data, amplitudes_,
                        real::geometry_for(amplitudes_).chunks);
     pinned::check(hipGetLastError());
     copy(host_quotes.data(), quotes.data, blocks * records);
@@ -244,6 +247,8 @@ struct RealPrekeyRoute {
   std::uint64_t stage_amplitudes=0;
   long double stock_affine_direction=0.L;
   pinned::Device<pattern::BlockFeatures> energy_rows;
+  pinned::Device<pattern::BlockFeatures> probe_rows;
+  pinned::Device<pattern::screen_detail::Accumulator> screen_partials;
 
  private:
   template<class T> void copy(T* host, const T* device, std::size_t count) const {
@@ -254,6 +259,7 @@ struct RealPrekeyRoute {
   unsigned amplitudes_;
   const float2* expected_ = nullptr;
   unsigned next_ = 0, end_ = 0;
+  unsigned first_ = 0;
   std::vector<pattern::BlockFeatures> host_energy;
   pinned::Device<Chunk> quotes;
   std::vector<Chunk> host_quotes;

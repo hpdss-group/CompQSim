@@ -229,14 +229,16 @@ std::vector<char> NativeStructureCodec::nominate_real(
     any = any || ok;
   }
   if (!any) return selected;
-  // Probe only eligible blocks: zero their device rows (the screen rows
-  // live in the route's own buffer now, untouched by template kernels),
-  // then mask the returned nominations defensively.
-  auto rows=p.features_;
-  for (unsigned i=0;i<p.encode_blocks_ && i<rows.size();++i)
-    if (!mask[i]) rows[i]={};
-  const auto quoted=p.prekey_route.quote_per_block(
-      p.encode_source_, p.encode_blocks_, p.offer, p.screen_input_, rows);
+  auto rows = p.features_;
+  bool all_unmasked = true;
+  for (unsigned i = 0; i < p.encode_blocks_ && i < rows.size(); ++i) {
+    if (!mask[i]) {
+      if (rows[i].active_components) all_unmasked = false;
+      rows[i] = {};
+    }
+  }
+  const auto quoted = p.prekey_route.quote_per_block(
+      p.encode_source_, p.encode_blocks_, p.offer, p.screen_input_, rows, all_unmasked);
   for (unsigned i=0;i<p.encode_blocks_ && i<quoted.size();++i)
     selected[i]=char(mask[i] && quoted[i]);
   p.real_selected_=selected;

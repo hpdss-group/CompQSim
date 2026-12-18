@@ -16,17 +16,19 @@ struct Accumulator {
   unsigned all_equal;
   unsigned all_real;
   unsigned finite;
+  unsigned support_flags;
 };
 
 __device__ inline Accumulator add(const Accumulator& a, const Accumulator& b) {
   return {a.energy + b.energy, a.active + b.active, a.nonzero + b.nonzero,
-          a.all_equal & b.all_equal, a.all_real & b.all_real, a.finite & b.finite};
+          a.all_equal & b.all_equal, a.all_real & b.all_real, a.finite & b.finite,
+          a.support_flags | b.support_flags};
 }
 
 // One shared scan per block: exact structural features (nonzero count,
-// constant, pure-real, finite, first amplitude) and the FP64 energy the
-// quality ledger and the Real route pitch consume. Numeric equality
-// throughout (-0 == +0); subnormal components are nonzero.
+// constant, pure-real, finite, first amplitude), the FP64 energy the
+// quality ledger and the Real route pitch consume, and the 5-bit support
+// flags reused by PlanarCodec to skip scan_encode_batch and scan_dither_tiles.
 static __global__ void feature_scan(const float2* input, BlockFeatures* totals,
                                     unsigned amplitudes) {
   const unsigned thread = threadIdx.x;
@@ -40,6 +42,7 @@ static __global__ void feature_scan(const float2* input, BlockFeatures* totals,
     const auto value = source[i];
     if (!isfinite(value.x) || !isfinite(value.y)) {
       local.finite = 0;
+      local.support_flags |= 1u;
       continue;
     }
     const double re = value.x, im = value.y;
@@ -48,6 +51,10 @@ static __global__ void feature_scan(const float2* input, BlockFeatures* totals,
     local.nonzero += unsigned(value.x != 0.f || value.y != 0.f);
     local.all_equal &= unsigned(value.x == first.x && value.y == first.y);
     local.all_real &= unsigned(value.y == 0.f);
+    local.support_flags |=
+        unsigned((__float_as_uint(value.x) | __float_as_uint(value.y)) != 0u) |
+        (unsigned(value.x == 0.f) << 1) | (unsigned(value.y == 0.f) << 2) |
+        (unsigned(value.x != 0.f) << 3) | (unsigned(value.y != 0.f) << 4);
   }
 
   for (unsigned step = warpSize / 2; step; step /= 2) {
@@ -57,6 +64,7 @@ static __global__ void feature_scan(const float2* input, BlockFeatures* totals,
     local.all_equal &= __shfl_down(local.all_equal, step, warpSize);
     local.all_real &= __shfl_down(local.all_real, step, warpSize);
     local.finite &= __shfl_down(local.finite, step, warpSize);
+    local.support_flags |= __shfl_down(local.support_flags, step, warpSize);
   }
   __shared__ Accumulator waves[kThreads / 32];
   if (thread % warpSize == 0) waves[thread / warpSize] = local;
@@ -67,7 +75,7 @@ static __global__ void feature_scan(const float2* input, BlockFeatures* totals,
       total = add(total, waves[wave]);
     totals[blockIdx.x] = {total.energy, total.active, total.nonzero,
                           first.x, first.y, total.all_equal, total.all_real,
-                          total.finite};
+                          total.finite, total.support_flags};
   }
 }
 

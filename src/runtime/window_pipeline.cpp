@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -164,7 +165,8 @@ ComputedGroup compute_window_group(
     const CompressedState& state, std::uint64_t bpg, int me, RunStats& stats,
     bool allow_zero_skip, GroupOperation* prepared,
     const char* trace_path,
-    PrepareNext&& prepare_next, PollNext&& poll_next) {
+    PrepareNext&& prepare_next, PollNext&& poll_next,
+    std::function<void()> retire = {}) {
   ComputedGroup result;
   auto& outputs = result.outputs;
   if (group) {
@@ -205,7 +207,7 @@ ComputedGroup compute_window_group(
         trace_group("S3_GATE", stage_index, g, me, trace_path);
       op.start_gates();
       auto* successor = prepare_next(1u - op.workspace_bank());
-      while (!op.advance(successor)) poll_next();
+      while (!op.advance(successor, std::move(retire))) poll_next();
       outputs = op.take_outputs();
       if constexpr (kProfiling) {
         stats.blocks_materialized += bpg;
@@ -492,6 +494,35 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
 
       };
 
+      // A deterministic window can have a fully local input group even in
+      // a distributed stage. Only peek at that rank's held, resident inputs.
+      // The usual exchange, admission and retirement still run in order.
+      auto offer_refill = [&](std::uint64_t visit) {
+        if (visit >= group_count || decision.trial_active ||
+            admission_participates(options.window_host_budget_mb,
+                                   options.host_memory_budget_mb, kContractChecks) ||
+            !context.can_refill_group(bpg))
+          return;
+        const auto later = scheduler.schedule(
+            decision.schedule, visit, scheduler.candidate_count(decision.schedule, visit));
+        const auto group = local_window_group(later, me);
+        if (!group) return;
+        std::vector<const compression::CompressedBlock*> blocks;
+        blocks.reserve(bpg);
+        for (std::uint64_t r = 0; r < bpg; ++r) {
+          const auto id = it.block_id(*group, r);
+          if (current.holder(id) != me) return;
+          const auto& block = state.read_held(id);
+          if (block.meta.representation != compression::Representation::kZero &&
+              (block.payload.tier != MemoryTier::kDevice ||
+               (block.meta.representation != compression::Representation::kQuantized &&
+                !compression::is_real_representation(block.meta.representation))))
+            return;
+          blocks.push_back(&block);
+        }
+        if (!all_zero_inputs(blocks)) context.offer_refill(std::move(blocks));
+      };
+
       auto prepare_next = [&](unsigned bank) -> GroupOperation* {
         if (!overlap_groups || prefetch.state == Prefetch::State::kIdle) return nullptr;
         if (prefetch.state == Prefetch::State::kGroupPrepared)
@@ -518,6 +549,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
                                     std::move(blocks), true,
                                     state.reconstruction_gain(), bank, &state);
         prefetch.state = Prefetch::State::kGroupPrepared;
+        offer_refill(next_cursor + next.group_count());
         return &*prefetch.ready_group;
       };
       auto poll_next = [&] {
@@ -530,11 +562,24 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       // Every rank participates in admission before computation, including
       // ranks without a local group in a shortened window.
       prepare_window();
+      // A prelaunched group has joined its validated reload. The previous
+      // producer fence and the completed exchange cover all packet readers.
+      // SourceRetirement still holds owners needed by later aliases.
+      const auto retire_inputs = [&] {
+        for (std::uint64_t i = 0; i < window.group_count(); ++i) {
+          const auto group = window.group_at(i);
+          for (std::uint64_t slot = 0; slot < bpg; ++slot)
+            source_retirement->consume(it.block_id(group, slot));
+        }
+      };
+      const bool retire_early = source_retirement && prepared && prepared->gates_prelaunched();
+      std::function<void()> before_output;
+      if (retire_early) before_output = retire_inputs;
       ComputedGroup computed = compute_window_group(
           si, prep, it, local_group, options, context, inputs, state, bpg,
           me, stats,
           controlled && !proposal_exact, prepared ? &*prepared : nullptr,
-          trace_path, prepare_next, poll_next);
+          trace_path, prepare_next, poll_next, std::move(before_output));
       auto outputs = std::move(computed.outputs);
       if (decision.trial_active && local_group) {
         // 同卡配对/组内统一 Trial 收尾:Owner 包由流水线解析(配对组取已发布
@@ -572,13 +617,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
                       controlled ? &packet_totals : nullptr);
       // 撤销:我发出的旧记录(发送已完成 = 最后一次使用)。
       if (source_retirement) {
-        // Controlled stages retire via the balance tracker (exists iff
-        // controlled); Raw retracts the blocks this rank sent.
-        for (std::uint64_t i = 0; i < window.group_count(); ++i) {
-          const auto group = window.group_at(i);
-          for (std::uint64_t slot = 0; slot < bpg; ++slot)
-            source_retirement->consume(it.block_id(group, slot));
-        }
+        if (!retire_early) retire_inputs();
       } else {
         for (const BlockId id : flow.sent_ids) state.retract(id);
       }

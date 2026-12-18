@@ -42,6 +42,7 @@ struct BlockFeatures {
   unsigned is_constant = 0;         // every amplitude numerically == first
   unsigned is_real = 0;             // every imaginary component == 0
   unsigned finite = 0;              // every component finite
+  unsigned support_flags = 0;       // bit 0: any nonzero bit; bits 1..4: zero_re, zero_im, act_re, act_im
 };
 struct RealRouteChunk { unsigned bytes, valid; };
 inline constexpr unsigned real_route_samples = 2;

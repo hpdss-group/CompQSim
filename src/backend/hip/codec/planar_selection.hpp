@@ -17,6 +17,7 @@
 #include "compression/block_format.hpp"
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
+#include "backend/hip/codec/engine/rate_probe.hpp"
 
 namespace compqsim::backend::hip {
 
@@ -65,16 +66,24 @@ auto with_batch_width(std::size_t width, F&& run) {
   return run(std::integral_constant<std::size_t, PlanarCodec::kNativeBatchBlocks>{});
 }
 
-// Upper bound for the shared reduction/quality scratch block used by a batch.
-// It must cover the fused native-header + quality path for every legal width.
-inline std::uint64_t batch_scratch_bytes(std::size_t blocks) {
-  constexpr std::size_t max_blocks = PlanarCodec::kNativeBatchBlocks;
-  const std::uint64_t scan =
-      (std::uint64_t(max_blocks) * blocks + max_blocks) * sizeof(Reduction);
-  const std::uint64_t quality =
-      (std::uint64_t(max_blocks) * blocks + 3 * max_blocks) * sizeof(Reduction) +
-      std::uint64_t(max_blocks) * sizeof(QualityReduction);
-  return std::max(scan, quality);
+// Scans need one result after the partials for each input. The fused
+// certificate reuses just the partials; its reports live in PreviewReadback.
+// Multichunk batches (b > 16) still use the full staged quality scratch.
+inline std::uint64_t batch_scratch_bytes(std::size_t blocks, std::size_t width,
+                                         bool multichunk = false) {
+  if (multichunk) {
+    constexpr std::size_t max_blocks = PlanarCodec::kNativeBatchBlocks;
+    const std::uint64_t scan =
+        (std::uint64_t(max_blocks) * blocks + max_blocks) * sizeof(Reduction);
+    const std::uint64_t quality =
+        (std::uint64_t(max_blocks) * blocks + 3 * max_blocks) * sizeof(Reduction) +
+        std::uint64_t(max_blocks) * sizeof(QualityReduction);
+    return std::max(scan, quality);
+  }
+  const auto scan = width * (blocks + 1) * sizeof(Reduction);
+  const auto rate = native_codec::detail::RateInputWindow::capacity * sizeof(int) +
+                    width * 4 * sizeof(unsigned);
+  return std::max(scan, rate);
 }
 
 // Native packets are always AoS, so each slot carries one stream per

@@ -66,6 +66,10 @@
                             block_amplitudes_, stream_, workspace_layout_, compression::representation_for_options_codec(options_.codec),
                             batch_width_));
         verify_codec_allocation(profile.codec_device_bytes, profile.codec_host_bytes);
+        // A single full-width group can hide lazy queue setup behind its gates.
+        // A known phase template can bypass the workers entirely.
+        prime_workers_ = width && geometry.workspace.max_groups == 1 &&
+                         (template_hints.empty() || template_hints.front().terms.empty());
       }
       if (structure_capacity_)
         structure_codec_ = std::make_unique<backend::hip::NativeStructureCodec>(
@@ -108,18 +112,45 @@
     banks_->select(bank);
   }
 
+  bool successor_ready() const override {
+    if (!resident_pending_) return true;
+    if (resident_refilled_) return banks_->refill_ready(resident_bank_);
+    const auto status = hipStreamQuery(banks_->reload_stream());
+    if (status == hipErrorNotReady) return false;
+    hip_check(status, "query resident input completion");
+    return true;
+  }
+
   void begin_overlap_gates() override {
+    const bool checked = resident_pending_ != 0;
+    finish_resident();
     if (!banks_->second_available()) return;
     ensure_device_window();
-    banks_->begin_gates(banks_->current_bank());
+    banks_->begin_gates(checked);
   }
 
   void end_overlap_gates() override {
-    banks_->end_gates(banks_->current_bank());
+    banks_->end_gates();
+    if (prime_workers_ && quality_state_.collecting() && !quality_state_.exact()) {
+      codecs_.codec()->prime_batch_workers();
+      prime_workers_ = false;
+    }
+  }
+
+  void prefetch_screen() override {
+    if (!batch_width_ || !structure_codec_ || !quality_state_.collecting() || quality_state_.exact())
+      return;
+    // If gates outlasted the previous encode, leave room for the next
+    // reload/gate stream during the handoff. Always keep the producer fence.
+    pace_encode_ = batch_width_ > backend::hip::PlanarCodec::kBaseBatchBlocks &&
+                   banks_->gates_in_flight();
+    wait_overlap_gates();
+    if (workspace_layout_ == WorkspaceLayout::kAoS)
+      structure_codec_->prefetch_screen(workspace_view().aos, quality_state_.blocks_per_group());
   }
 
   void wait_overlap_gates() override {
-    banks_->wait_gates(banks_->current_bank(), stream_);
+    banks_->wait_gates();
   }
 
   void upload_block(std::uint64_t rank, const compression::BlockMeta& meta,
@@ -130,6 +161,7 @@
     compression::validate_host_block_payload(meta, payload, len);
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
+    drain_resident_scratch();
     staging_->upload_async(payload, len, upload_destination(rank, meta));
     // Device Raw queries intentionally upload then read without decode_block.
     decode_soa_raw_upload(rank, meta);
@@ -148,6 +180,7 @@
     if (payload == nullptr) throw std::invalid_argument("compqsim: null device block payload");
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
+    drain_resident_scratch();
     hip_check(hipMemcpyAsync(upload_destination(rank, meta), payload, len,
                              hipMemcpyDeviceToDevice, stream_),
               "hipMemcpyAsync(D2D upload)");
@@ -183,7 +216,6 @@
       codecs_.codec()->decode(meta, codecs_.encoded_io(), output);
     }
     stats_.codec_decode_ms += milliseconds_since(start);
-    report_ledger();
   }
 
   void clear_zero_slots(backend::hip::ComplexView output, std::size_t count, hipStream_t queue) {
@@ -202,14 +234,18 @@
     }
   }
 
+  void validate_zero(std::uint64_t rank, const compression::CompressedBlock& block) const {
+    validate_upload(rank, block.meta, 0);
+    if (!block.payload.null())
+      throw std::invalid_argument("compqsim: zero block has a payload");
+  }
+
   std::size_t reload_zero_run(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) {
     std::size_t count = 0;
     while (count < remaining &&
            blocks[count]->meta.representation == compression::Representation::kZero) {
-      validate_upload(first_rank + count, blocks[count]->meta, 0);
-      if (!blocks[count]->payload.null())
-        throw std::invalid_argument("compqsim: zero block has a payload");
+      validate_zero(first_rank + count, *blocks[count]);
       ++count;
     }
     const auto valid = ws_valid_amplitudes_ / block_amplitudes_;
@@ -223,6 +259,7 @@
   std::size_t reload_group_native(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
     if (remaining && blocks[0]->meta.representation == compression::Representation::kZero) {
+      if (refill_.issued) return reload_group_native_bucketed(first_rank, blocks, remaining);
       return reload_zero_run(first_rank, blocks, remaining);
     }
     if (!batch_width_ || codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
@@ -247,9 +284,15 @@
 
   std::size_t reload_native_blocks(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t count, const std::uint64_t* ranks) {
+    const bool structure = structure_codec_ &&
+        compression::is_structure_representation(blocks[0]->meta.representation);
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     ensure_native_codec();
+    if (!structure && layout_b_ <= 16 && workspace_layout_ == WorkspaceLayout::kAoS) {
+      if (auto ready = reload_resident(first_rank, blocks, count, ranks, true)) return ready;
+    }
+    drain_resident_scratch();
     std::vector<std::pair<const compression::CompressedBlock*,
                           backend::hip::ComplexView>> items;
     items.reserve(count);
@@ -267,7 +310,6 @@
     stats_.native_batched_reload_streams += streams;
     record_batch_width(count, streams);
     stats_.codec_decode_ms += milliseconds_since(started);
-    report_ledger();
     return count;
   }
 
@@ -279,6 +321,7 @@
       const std::vector<std::pair<const compression::CompressedBlock*,
                                   backend::hip::ComplexView>>& items,
       std::size_t* streams_out = nullptr) {
+    drain_resident_scratch();
     struct Pending {
       const compression::CompressedBlock* block;
       backend::hip::ComplexView view;
@@ -376,12 +419,206 @@
     }
   }
 
+  bool can_batch_structures() const {
+    return structure_codec_ && options_.codec == "native" &&
+           backend::hip::structure_geometry_supported(block_amplitudes_) &&
+           batch_width_ >= 2 &&
+           codecs_.capacity() >= batch_width_ * raw_block_bytes_;
+  }
+
+  bool can_refill_group(std::uint64_t blocks) const override {
+    return !pace_encode_ && !norm_audit_ && !refill_.issued &&
+           layout_b_ <= 16 && workspace_layout_ == WorkspaceLayout::kAoS &&
+           can_batch_structures() && banks_->second_available() &&
+           blocks > batch_width_ && blocks == ws_valid_amplitudes_ / block_amplitudes_;
+  }
+
+  void offer_refill(std::vector<const compression::CompressedBlock*> inputs) override {
+    if (!can_refill_group(inputs.size()) || !refill_.inputs.empty() ||
+        std::find(inputs.begin(), inputs.end(), nullptr) != inputs.end())
+      throw std::logic_error("compqsim: invalid resident refill offer");
+    const auto prior = refill_.inputs.capacity();
+    refill_.inputs = std::move(inputs);
+    if (refill_.inputs.capacity() != prior) report_ledger();
+  }
+
+  // The other bank must already own the gate queue. The producer event
+  // fences all reads of retired slots, including raw copies and host spills.
+  void refill_released(std::size_t released) {
+    const auto n = refill_.inputs.size();
+    if (released <= refill_.issued || !n || !banks_->any_gate_pending() || resident_pending_)
+      return;
+    if (released > n || copy_count_ || !result_consumed_ || encode_window_.pending() ||
+        (refill_.issued && resident_bank_ != banks_->current_bank()))
+      throw std::logic_error("compqsim: invalid workspace refill boundary");
+    if (!reload_resident(0, refill_.inputs.data(), n, nullptr, false, released)) {
+      if (refill_.issued) throw std::logic_error("compqsim: interrupted workspace refill");
+      refill_.inputs.clear();
+    }
+  }
+
+  std::size_t reload_resident(std::uint64_t first_rank,
+                              const compression::CompressedBlock* const* blocks,
+                              std::size_t available, const std::uint64_t* ranks = nullptr,
+                              bool require_all = false, std::size_t released = 0) {
+    namespace native = backend::hip::native_codec::detail;
+    if (available < 2 || layout_b_ > 16 || workspace_layout_ != WorkspaceLayout::kAoS ||
+        codecs_.capacity() <= sizeof(native::ResidentScratch) ||
+        raw_block_bytes_ == 0 || raw_block_bytes_ > native::resident_max_bytes)
+      return 0;
+    const auto limit =
+        std::min(available, (codecs_.capacity() - sizeof(native::ResidentScratch)) / sizeof(int));
+    auto& manager = memory::MemoryManager::instance();
+    // Validate the complete immutable group before lending its first slot.
+    const auto begin = released ? refill_.issued : 0;
+    std::size_t count = begin ? available : 0;
+    bool clear_status = false;
+    for (; count < limit; ++count) {
+      const auto& block = *blocks[count];
+      const auto& meta = block.meta;
+      if (released && meta.representation == compression::Representation::kZero) {
+        validate_zero(first_rank + count, block);
+        clear_status = true;
+        continue;
+      }
+      if (block.payload.tier != MemoryTier::kDevice) break;
+      if (meta.representation != compression::Representation::kQuantized) {
+        if (!structure_codec_ || !compression::is_real_representation(meta.representation)) break;
+        clear_status = true;
+      }
+      validate_upload(ranks ? ranks[count] : first_rank + count, meta, meta.payload_len);
+      if (meta.payload_len > block.payload.capacity)
+        throw std::invalid_argument("compqsim: resident packet exceeds its lease");
+      const auto* data = manager.device_read(block.payload);
+      if (!data || reinterpret_cast<std::uintptr_t>(data) % 8) break;
+    }
+    if (count < 2 || (count < available && (require_all || count < batch_width_))) return 0;
+    if (resident_status_.size() < count) {
+      if (!host_capacity_fits(count * sizeof(int))) return 0;
+      resident_status_ = std::vector<int>(count);
+      report_ledger();
+    }
+    ensure_device_window();
+    auto* scratch = static_cast<native::ResidentScratch*>(codecs_.encoded_io());
+    auto* reported = reinterpret_cast<int*>(scratch + 1);
+    // Only complete, consecutive, double-buffered groups can defer status
+    // validation. Partial groups need the shared upload scratch immediately.
+    if (resident_pending_) throw std::logic_error("compqsim: multiple resident groups in flight");
+    const bool complete = !require_all && banks_->second_available() && !first_rank &&
+                          count == available && count == ws_valid_amplitudes_ / block_amplitudes_;
+    if (released && !complete) return 0;
+    if (complete) banks_->enter_reload();
+    const auto queue = complete ? banks_->reload_stream() : stream_;
+    const auto started = std::chrono::steady_clock::now();
+    const auto launch_width = std::min(batch_width_, native::batch_max_packets);
+    native::ResidentBatch batch;
+    backend::hip::NativeDecodeItem real[native::batch_max_packets];
+    unsigned n = 0, r = 0;
+    auto submit = [&] {
+      native::submit_resident(batch, n, static_cast<int>(raw_block_bytes_),
+                              reinterpret_cast<float*>(slot_view(0).aos), scratch, reported, queue);
+      record_batch_width(n, n);
+      reported += n;
+      n = 0;
+    };
+    auto submit_real = [&] {
+      structure_codec_->enqueue_real(real, r, reinterpret_cast<unsigned*>(reported), queue);
+      record_batch_width(r, r);
+      reported += r;
+      r = 0;
+    };
+    if (clear_status)
+      hip_check(hipMemsetAsync(reported, 0, count * sizeof(int), queue), "clear resident status");
+    reported += begin;
+    const auto end = released ? released : count;
+    std::size_t zeros = 0;
+    for (std::size_t i = begin; i < end; ++i) {
+      const auto& block = *blocks[i];
+      if (block.meta.representation == compression::Representation::kZero) {
+        const auto start = i;
+        while (i + 1 < end && blocks[i + 1]->meta.representation == compression::Representation::kZero) ++i;
+        const auto length = i - start + 1;
+        if (end < count && length > (end - begin) / 2)
+          codecs_.codec()->pace_refill(queue);
+        clear_zero_slots(slot_view(start), length, queue);
+        zeros += length;
+        continue;
+      }
+      const auto* data = static_cast<const unsigned char*>(manager.device_read(block.payload));
+      const auto slot = ranks ? ranks[i] : first_rank + i;
+      if (block.meta.representation != compression::Representation::kQuantized) {
+        real[r++] = {&block.meta, data, slot_view(slot)};
+        if (r == launch_width) submit_real();
+      } else {
+        batch.packets.data[n] = data;
+        batch.packets.ranks[n] = slot;
+        batch.sizes[n] = int(block.meta.payload_len);
+        batch.bounds.values[n] =
+            float(std::get<compression::InterleavedParams>(block.meta.params).error_bound);
+        if (++n == launch_width) submit();
+      }
+    }
+    if (n) submit();
+    if (r) submit_real();
+    stats_.native_batched_reload_streams += end - begin - zeros;
+    if (complete) {
+      if (released) refill_.issued = end;
+      if (end == count) {
+        resident_refilled_ = released != 0;
+        if (resident_refilled_) banks_->mark_refill();
+        resident_pending_ = count;
+      }
+      resident_bank_ = banks_->current_bank();
+    } else {
+      consume_resident(count, queue);
+    }
+    stats_.codec_decode_ms += milliseconds_since(started);
+    return count;
+  }
+
+  void consume_resident(std::size_t count, hipStream_t queue) {
+    using Scratch = backend::hip::native_codec::detail::ResidentScratch;
+    auto* reported = static_cast<Scratch*>(codecs_.encoded_io()) + 1;
+    auto& status = resident_status_;
+    hip_check(
+        hipMemcpyAsync(status.data(), reported, count * sizeof(int), hipMemcpyDeviceToHost, queue),
+        "read group status");
+    hip_check(hipStreamSynchronize(queue), "check resident group");
+    for (std::size_t i = 0; i < count; ++i)
+      if (status[i]) throw std::invalid_argument("compqsim: invalid resident native packet");
+  }
+
+  void drain_resident_scratch() {
+    if (!resident_pending_) return;
+    const auto started = std::chrono::steady_clock::now();
+    consume_resident(std::exchange(resident_pending_, 0), banks_->reload_stream());
+    stats_.codec_decode_ms += milliseconds_since(started);
+  }
+
+  void finish_resident() {
+    if (!resident_pending_) return;
+    if (banks_->current_bank() != resident_bank_)
+      throw std::logic_error("compqsim: wrong resident bank");
+    const auto started = std::chrono::steady_clock::now();
+    consume_resident(std::exchange(resident_pending_, 0), banks_->reload_stream());
+    stats_.codec_decode_ms += milliseconds_since(started);
+  }
+
   std::size_t reload_group_native_bucketed(std::uint64_t first_rank,
       const compression::CompressedBlock* const* blocks, std::size_t remaining) override {
-    if (!structure_codec_ || options_.codec != "native" ||
-        !backend::hip::structure_geometry_supported(block_amplitudes_) ||
-        batch_width_ < 2 ||
-        codecs_.capacity() < batch_width_ * raw_block_bytes_) return 0;
+    if (!can_batch_structures()) return 0;
+
+    if (refill_.issued) {
+      if (first_rank || banks_->current_bank() != resident_bank_ ||
+          remaining != refill_.inputs.size() || remaining != refill_.issued ||
+          remaining != resident_pending_ ||
+          !std::equal(refill_.inputs.begin(), refill_.inputs.end(), blocks))
+        throw std::logic_error("compqsim: resident refill differs from the admitted inputs");
+      refill_.issued = 0;
+      refill_.inputs.clear();
+      return remaining;  // begin_overlap_gates still checks every status.
+    }
+    if (auto ready = reload_resident(first_rank, blocks, remaining)) return ready;
 
     constexpr std::size_t width = 2 * backend::hip::PlanarCodec::kNativeBatchBlocks;
     enum Kind : unsigned { scalar, pfpl, real, pattern, kinds };
@@ -438,7 +675,7 @@
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     backend::hip::apply_gates(workspace_view(), std::uint64_t{1} << ws_qubits,
-                              gates, count, gate_submission_stream(), workspace_layout_,
+                              gates, count, banks_->submission_stream(), workspace_layout_,
                               &gate_plan_hits_);
     if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
   }
@@ -447,7 +684,7 @@
     [[maybe_unused]] const auto t0 = profile_now();
     ensure_device_window();
     backend::hip::scale_state(workspace_view(), ws_valid_amplitudes_, factor,
-                              gate_submission_stream(), workspace_layout_);
+                              banks_->submission_stream(), workspace_layout_);
     if constexpr (kProfiling) host_submit_ms_ += ms_since(t0);
   }
 

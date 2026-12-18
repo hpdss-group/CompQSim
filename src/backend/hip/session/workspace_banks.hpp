@@ -47,32 +47,60 @@ class WorkspaceBanks {
   bool gate_submission_active() const noexcept { return submission_active_; }
   bool any_gate_pending() const noexcept { return pending_[0] || pending_[1]; }
 
-  void begin_gates(unsigned bank) {
+  hipStream_t reload_stream() const noexcept { return gate_stream_ ? gate_stream_ : producer_; }
+  void enter_reload() {
     if (!gate_stream_) return;
-    if (submission_active_ || pending_[bank])
+    hip_check(hipEventRecord(inputs_ready_[bank_], producer_), "record scratch available");
+    hip_check(hipStreamWaitEvent(gate_stream_, inputs_ready_[bank_], 0), "acquire scratch");
+  }
+
+  // A retired bank has no gate work left. Its gate fence can mark the
+  // last refill on the same stream until the next gate submission.
+  void mark_refill() {
+    if (!gate_stream_ || pending_[bank_] || submission_active_)
+      throw std::logic_error("compqsim: refill overlaps live gates");
+    hip_check(hipEventRecord(done_[bank_], gate_stream_), "record resident refill");
+  }
+
+  bool refill_ready(unsigned bank) const {
+    const auto status = hipEventQuery(done_[bank]);
+    if (status == hipErrorNotReady) return false;
+    hip_check(status, "query resident refill");
+    return true;
+  }
+
+  void begin_gates(bool inputs_checked) {
+    if (!gate_stream_) return;
+    if (submission_active_ || pending_[bank_])
       throw std::logic_error("compqsim: group gates already pending");
-    hip_check(hipEventRecord(inputs_ready_[bank], producer_), "record group inputs");
-    hip_check(hipStreamWaitEvent(gate_stream_, inputs_ready_[bank], 0),
-              "wait for group inputs");
+    if (!inputs_checked) enter_reload();
     submission_active_ = true;
   }
 
-  void end_gates(unsigned bank) {
+  void end_gates() {
     if (!gate_stream_) return;
     if (!submission_active_) throw std::logic_error("compqsim: no group gate submission");
-    hip_check(hipEventRecord(done_[bank], gate_stream_), "record group gates");
-    pending_[bank] = true;
+    hip_check(hipEventRecord(done_[bank_], gate_stream_), "record group gates");
+    pending_[bank_] = true;
     submission_active_ = false;
   }
 
-  void wait_gates(unsigned bank, hipStream_t consumer) {
-    if (!gate_stream_ || !pending_[bank]) return;
-    hip_check(hipStreamWaitEvent(consumer, done_[bank], 0), "wait for group gates");
-    pending_[bank] = false;
+  bool gates_in_flight() const {
+    if (!gate_stream_ || !pending_[bank_]) return false;
+    const auto state = hipEventQuery(done_[bank_]);
+    if (state == hipErrorNotReady) return true;
+    hip_check(state, "query overlapped group gates");
+    return false;
   }
 
-  hipStream_t submission_stream(hipStream_t fallback) const noexcept {
-    return submission_active_ && gate_stream_ ? gate_stream_ : fallback;
+  void wait_gates() {
+    if (!gate_stream_ || !pending_[bank_]) return;
+    hip_check(hipStreamWaitEvent(producer_, done_[bank_], 0), "wait for group gates");
+    pending_[bank_] = false;
+  }
+
+  hipStream_t submission_stream() const noexcept {
+    return submission_active_ ? gate_stream_ : producer_;
   }
 
   void fold() {

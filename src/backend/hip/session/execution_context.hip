@@ -43,6 +43,7 @@
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
+#include "backend/hip/codec/engine/batch_backend.hpp"
 #include "backend/hip/codec/native_orbit_alias.hpp"
 
 #include "backend/hip/codec/planar_device_buffer.hpp"
@@ -180,7 +181,7 @@ NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
   ExecutionPlan block;
   block.layout = StateLayout(b, b);
   const auto profile = context_planning::estimate_context_profile(
-      options, block, backend::hip::PlanarCodec::kNativeBatchBlocks, norm_audit, 1, nullptr);
+      options, block, backend::hip::PlanarCodec::kBaseBatchBlocks, norm_audit, 1, nullptr);
   const auto fixed = profile.device_bytes(false) - profile.workspace_bytes;
   return {room > fixed ? room - fixed : 0,
           backend::hip::orbit_alias::Trial::estimate_device_bytes(

@@ -129,12 +129,12 @@
       qr.tail.value[0] = residual_sum;
       qr.tail.value[1] = overlap_re;
       qr.tail.value[2] = overlap_im;
-      prepared[0].quality = qr;
+      prepared[0].quality = unpack_quality(qr);
       prepared[0].quality_ready = true;
       prepared[0].multichunk_native = true;
       prepared[0].multichunk_length = static_cast<std::uint32_t>(offset);
       prepared[0].multichunk_bound = eb;
-      const auto measured = unpack_quality(qr).moments;
+      const auto& measured = prepared[0].quality.moments;
       if (measured.nonfinite || !(measured.n > 0. && measured.o > 0.) ||
           !(measured.e >= 0.))
         return false;
@@ -448,7 +448,7 @@
         qr.projection[0] = proj_re[li];
         qr.projection[1] = proj_im[li];
         qr.tail = agg_tails[li];
-        block.quality = qr;
+        block.quality = unpack_quality(qr);
         block.quality_ready = true;
         block.multichunk_native = true;
         block.multichunk_length = static_cast<std::uint32_t>(total);
@@ -774,7 +774,7 @@
       qr.projection[0] = proj_re;
       qr.projection[1] = proj_im;
       qr.tail = agg_tails;
-      prepared[0].quality = qr;
+      prepared[0].quality = unpack_quality(qr);
       prepared[0].quality_ready = true;
       prepared[0].multichunk_native = true;
       prepared[0].multichunk_assembled = true;
@@ -819,7 +819,9 @@
 
   std::size_t prepare_budget_batch(const std::vector<ConstComplexView>& inputs,
                                    const PlanarWindowBudget& budget,
-                                   void (*after_submit)(void*), void* user) {
+                                   void (*after_submit)(void*), void* user,
+                                   const NativeInputStats* screened = nullptr,
+                                   bool stagger_workers = false) {
     if (inputs.empty()) return 0;
     if (multichunk) {
       // Batched subpacket submission whenever a batch width is configured;
@@ -856,7 +858,7 @@
       return exact();
     credit_safe_half=0.f;
     const auto plan = with_batch_width(inputs.size(), [&](auto shape) {
-      return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_scratch);
+      return nominate_rate_pitch<decltype(shape)::value>(inputs, batch_scratch, screened);
     });
     if (!(plan.half > 0.f)) return exact();
     std::array<Reduction, PlanarCodec::kNativeBatchBlocks> density_scans;
@@ -868,7 +870,7 @@
     const auto attempt = [&](float half) -> bool {
       last_half=half;
       planes = prepare_batch_impl(inputs, half, early_submit, submit_user,
-                                  density_scans.data());
+                                  density_scans.data(), screened, stagger_workers);
       const bool valid = certify_budget_window();
       if (!valid) {
         next_prepared = prepared_count;
@@ -974,7 +976,7 @@
       out.meta.amplitude_count = std::uint32_t(n);
       out.meta.payload_len = block.multichunk_length;
       out.meta.params = compression::InterleavedParams{double(block.multichunk_bound)};
-      if (with_moments) out.quality = unpack_quality(block.quality);
+      if (with_moments) out.quality = block.quality;
       return finish_outcome();
     }
     float eb = 0.0f;
@@ -993,7 +995,7 @@
         throw std::logic_error("compqsim: prepared native packet is missing its certified preview");
       return raw_outcome();
     }
-    const auto measured = unpack_quality(block.quality);
+    const auto& measured = block.quality;
     if (measured.moments.nonfinite || !shorter) return raw_outcome();
     out.meta.representation = codec;
     out.meta.amplitude_count = std::uint32_t(n);
@@ -1133,7 +1135,7 @@
       result.meta.payload_len = block.multichunk_length;
       result.meta.params = compression::InterleavedParams{double(block.multichunk_bound)};
       result.device_payload = generic_payload.data;
-      result.quality = unpack_quality(block.quality);
+      result.quality = block.quality;
       stats.native_compress_calls = 1;
       stats.native_streams = chunk_count;
       stats.prepared_quality = true;
@@ -1163,7 +1165,7 @@
     }
     started = Clock::now();
     stats.prepared_quality = true;
-    const auto measured = unpack_quality(block.quality);
+    const auto& measured = block.quality;
     stats.validation_ms += elapsed_ms(started);
     if (measured.moments.nonfinite) {
       stats.abs_rejected = true;

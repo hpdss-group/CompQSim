@@ -32,17 +32,15 @@ SharedRoutePitch shared_route_pitch(RealRouteOffer offer,unsigned blocks,
   return plan;
 }
 
-__device__ unsigned shared_label_rate(const unsigned* labels,native_bit_rate::Chunk* bit_rows,
+__device__ unsigned shared_label_rate(const unsigned* labels,
                                       unsigned* bit_scratch,real::RicePlan* rice,unsigned* rice_extent) {
-  native_bit_rate::quote_label_bytes(labels,bit_rows,bit_scratch);
-  __syncthreads();
-  const auto bits=bit_rows[blockIdx.x].bytes;
+  const auto bits=native_bit_rate::quote_label_bytes(labels,bit_scratch);
   return bits>real::batch_rice_min && bits<CS
       ? min(bits,real::rice_chunk_quote(labels,rice,rice_extent)) : bits;
 }
 
 __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source,
-    SharedRoutePitch pitch,const pattern::BlockFeatures* input,native_bit_rate::Chunk* bit_rows,
+    SharedRoutePitch pitch,const pattern::BlockFeatures* input,
     compqsim::backend::hip::native_codec::detail::RealRouteChunk* output,
     unsigned amplitudes,unsigned chunks) {
   using namespace compqsim::backend::hip::native_codec::detail;
@@ -75,14 +73,14 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
   }
   __syncthreads();
   // The deterministic Real carrier uses BIT/RZE. Generic also permits Rice.
-  auto bytes=shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent);
+  auto bytes=shared_label_rate(words,bit_scratch,rice,&rice_extent);
   // The Real carrier permits unmixed only for a block with no original zeros.
   if (!stock && dense) {
     __syncthreads();
     for (unsigned i=threadIdx.x;i<count;i+=TPB)
       if (words[i] && words[i]<0x800000u) --words[i];
     __syncthreads();
-    bytes=min(bytes,shared_label_rate(words,bit_rows,bit_scratch,rice,&rice_extent));
+    bytes=min(bytes,shared_label_rate(words,bit_scratch,rice,&rice_extent));
   }
   if (!threadIdx.x) output[ix]={bytes,1u};
 }
@@ -117,17 +115,24 @@ inline bool block_prefers_real(const pattern::BlockFeatures& row,
 
 
 // The structure dispatcher shares one ordered screening pass between route
-// selection and the template codec.
+// selection and the template codec, scanning up to `span` contiguous windows
+// ahead in one launch so follow-on windows reuse host features with zero sync.
 struct RealPrekeyRoute {
   using Chunk = native_codec::detail::RealRouteChunk;
   static constexpr auto records = native_codec::detail::real_route_records;
+  static constexpr unsigned span = 16;
 
   RealPrekeyRoute(std::size_t count, hipStream_t queue, unsigned amplitudes)
-      : queue(queue), amplitudes_(amplitudes), host_energy(count),
-        quotes(count*records), host_quotes(count*records), energy_rows(count) {}
+      : queue(queue), amplitudes_(amplitudes), host_energy(span * count),
+        quotes(count * records), host_quotes(count * records),
+        energy_rows(span * count) {}
 
   static std::uint64_t device_bytes(std::size_t count) {
-    return count * (records*sizeof(Chunk) + sizeof(pattern::BlockFeatures));
+    return count * (records * sizeof(Chunk) + span * sizeof(pattern::BlockFeatures));
+  }
+
+  static std::uint64_t host_bytes(std::size_t count) {
+    return count * (span * sizeof(pattern::BlockFeatures) + records * sizeof(Chunk));
   }
 
   // Independent device rows for the screen (previously aliased onto the
@@ -140,11 +145,13 @@ struct RealPrekeyRoute {
                                  hipMemcpyHostToDevice, queue));
   }
 
-  static std::uint64_t host_bytes(std::size_t count) {
-    return count * (sizeof(pattern::BlockFeatures)+records*sizeof(Chunk));
-  }
-
   bool can_quote() const { return !host_energy.empty(); }
+
+  void reset() {
+    expected_ = nullptr;
+    next_ = 0;
+    end_ = 0;
+  }
 
   struct Screen {
     Initial input{};
@@ -153,20 +160,37 @@ struct RealPrekeyRoute {
     std::vector<pattern::BlockFeatures> rows;
   };
 
-  Screen screen(const float2* source, unsigned blocks,
-                pattern::BlockFeatures* energy) {
-    Screen result;
-    if (!energy) return result;
-    pattern::launch_feature_scan(source,blocks,energy,queue,amplitudes_);
+  void submit_screen(const float2* source, std::size_t count) {
+    expected_ = nullptr;
+    next_ = 0;
+    end_ = 0;
+    if (!source || !count || host_energy.empty()) return;
+    end_ = static_cast<unsigned>(std::min(host_energy.size(), count));
+    pattern::launch_feature_scan(source, end_, energy_rows.data, queue, amplitudes_);
     pinned::check(hipGetLastError());
-    copy(host_energy.data(),energy,blocks);
-    pinned::check(hipStreamSynchronize(queue));
-    result.rows.assign(host_energy.begin(), host_energy.begin()+blocks);
-    for (unsigned i=0; i<blocks; ++i) {
-      const auto& row=host_energy[i];
-      result.input.n+=row.norm;
-      result.input.imaginary_bits|=row.is_real ? 0u : 1u;
-      result.input.active+=row.active_components;
+    copy(host_energy.data(), energy_rows.data, end_);
+    expected_ = source;
+  }
+
+  void prefetch(const float2* source, std::size_t blocks) {
+    submit_screen(source, blocks);
+  }
+
+  Screen screen(const float2* source, unsigned blocks, std::size_t consecutive) {
+    Screen result;
+    if (host_energy.empty() || !blocks) return result;
+    const bool hit = consecutive && source == expected_ && blocks <= end_ - next_;
+    if (!hit) submit_screen(source, std::max(consecutive, std::size_t(blocks)));
+    if (!next_) pinned::check(hipStreamSynchronize(queue));
+    const unsigned first = next_;
+    next_ += blocks;
+    expected_ = consecutive ? source + std::size_t(blocks) * amplitudes_ : nullptr;
+    result.rows.assign(host_energy.begin() + first, host_energy.begin() + first + blocks);
+    for (unsigned i = 0; i < blocks; ++i) {
+      const auto& row = result.rows[i];
+      result.input.n += row.norm;
+      result.input.imaginary_bits |= row.is_real ? 0u : 1u;
+      result.input.active += row.active_components;
     }
     return result;
   }
@@ -176,28 +200,40 @@ struct RealPrekeyRoute {
   // on its own so one complex block cannot veto the others.
   std::vector<char> quote_per_block(const float2* source, unsigned blocks,
                                     NativeStructureCodec::Offer offer,
-                                    Initial input, const pattern::BlockFeatures* energy,
-                                    native_bit_rate::Chunk* scratch) {
+                                    Initial input,
+                                    const std::vector<pattern::BlockFeatures>& rows) {
     // No purely-real live block: skip the probe launch entirely instead
     // of sampling blocks that can never take the Real route.
-    bool any_pure_real=false;
-    for (unsigned i=0;i<blocks && i<host_energy.size();++i)
-      any_pure_real |= host_energy[i].active_components && host_energy[i].is_real;
-    if (!any_pure_real) return std::vector<char>(blocks,0);
-    const RealRouteOffer route_offer{offer.direction,offer.norm_lo,stage_energy,stage_amplitudes};
-    const auto pitch=shared_route_pitch(route_offer,blocks,input.n,unsigned(input.active),stock_affine_direction,
-                                        offer,amplitudes_);
-    const dim3 samples(blocks*records);
-    hipLaunchKernelGGL(shared_rate_v2_probe,samples,dim3(TPB),0,queue,
-                       source,pitch,energy,scratch,quotes.data,amplitudes_,
+    bool any_pure_real = false;
+    for (unsigned i = 0; i < blocks && i < rows.size(); ++i)
+      any_pure_real |= rows[i].active_components && rows[i].is_real;
+    if (!any_pure_real) return std::vector<char>(blocks, 0);
+    const RealRouteOffer route_offer{offer.direction, offer.norm_lo, stage_energy, stage_amplitudes};
+    const auto pitch = shared_route_pitch(route_offer, blocks, input.n, unsigned(input.active),
+                                          stock_affine_direction, offer, amplitudes_);
+    // Only pay for the rate probe where either carrier can plausibly win.
+    // The pitch comparison never changes the quality allowance.
+    if (pitch.real > 0.f && pitch.stock > 0.f) {
+      if (pitch.stock <= 2. * pitch.real) {
+        std::vector<char> selected(blocks, 0);
+        for (unsigned i = 0; i < blocks && i < rows.size(); ++i)
+          selected[i] = char(rows[i].active_components && rows[i].is_real);
+        return selected;
+      }
+      if (pitch.stock >= 4. * pitch.real) return std::vector<char>(blocks, 0);
+    }
+    upload_features(rows, blocks);
+    const dim3 samples(blocks * records);
+    hipLaunchKernelGGL(shared_rate_v2_probe, samples, dim3(TPB), 0, queue,
+                       source, pitch, energy_rows.data, quotes.data, amplitudes_,
                        real::geometry_for(amplitudes_).chunks);
     pinned::check(hipGetLastError());
-    copy(host_quotes.data(),quotes.data,blocks*records);
+    copy(host_quotes.data(), quotes.data, blocks * records);
     pinned::check(hipStreamSynchronize(queue));
-    std::vector<char> selected(blocks,0);
-    const auto g=real::geometry_for(amplitudes_);
-    for (unsigned i=0;i<blocks;++i)
-      selected[i]=block_prefers_real(host_energy[i],host_quotes.data()+std::size_t(i)*records,g);
+    std::vector<char> selected(blocks, 0);
+    const auto g = real::geometry_for(amplitudes_);
+    for (unsigned i = 0; i < blocks && i < rows.size(); ++i)
+      selected[i] = block_prefers_real(rows[i], host_quotes.data() + std::size_t(i) * records, g);
     return selected;
   }
 
@@ -213,6 +249,8 @@ struct RealPrekeyRoute {
 
   hipStream_t queue;
   unsigned amplitudes_;
+  const float2* expected_ = nullptr;
+  unsigned next_ = 0, end_ = 0;
   std::vector<pattern::BlockFeatures> host_energy;
   pinned::Device<Chunk> quotes;
   std::vector<Chunk> host_quotes;

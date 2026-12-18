@@ -154,6 +154,8 @@ struct NativeStructureCodec::Impl {
   // Per-block screen rows and Real nominations from the shared probe:
   // hints never gate these (they only nominate Phase template fits).
   std::vector<pattern::BlockFeatures> features_;
+  std::vector<NativeInputStats> scanned_;
+  bool scanned_contiguous_aos_ = false;
   std::vector<char> real_selected_;
 };
 
@@ -178,18 +180,21 @@ std::uint64_t NativeStructureCodec::host_bytes(std::size_t count, unsigned ampli
   return real_codec::Workspace::host_bytes(count, amplitudes) +
       RealPrekeyRoute::host_bytes(count) +
       TemplateEngine::host_bytes(count) +
-      sizeof(Impl)+count*(sizeof(PlanarEncodeResult)+sizeof(pattern::BlockFeatures)+sizeof(char));
+      sizeof(Impl) + count * (sizeof(PlanarEncodeResult) + sizeof(pattern::BlockFeatures) +
+                              sizeof(NativeInputStats) + sizeof(char));
 }
 void NativeStructureCodec::configure(Offer offer, std::size_t stage) {
   auto& p=*impl_;
   p.offer=offer;
   p.templates->stage=stage;
+  p.prekey_route.reset();
 }
 
 std::optional<NativeStructureCodec::TemplateCandidate> NativeStructureCodec::generate_candidate(
-    const std::vector<ConstComplexView>& views, const BlockId* ids) {
+    const std::vector<ConstComplexView>& views, const BlockId* ids,
+    std::size_t consecutive) {
   auto& p=*impl_;
-  screen(views);
+  screen(views, consecutive);
   const auto bytes=propose_templates(ids);
   if (!bytes) return std::nullopt;
   return TemplateCandidate{*bytes, p.templates->candidate_blocks(), views.size()};
@@ -230,11 +235,8 @@ std::vector<char> NativeStructureCodec::nominate_real(
   auto rows=p.features_;
   for (unsigned i=0;i<p.encode_blocks_ && i<rows.size();++i)
     if (!mask[i]) rows[i]={};
-  p.prekey_route.upload_features(rows, p.encode_blocks_);
-  auto* const real_encoder=p.real_workspace.encoder.get();
   const auto quoted=p.prekey_route.quote_per_block(
-      p.encode_source_, p.encode_blocks_, p.offer, p.screen_input_,
-      p.prekey_route.energy_rows.data, real_encoder->quotes.data);
+      p.encode_source_, p.encode_blocks_, p.offer, p.screen_input_, rows);
   for (unsigned i=0;i<p.encode_blocks_ && i<quoted.size();++i)
     selected[i]=char(mask[i] && quoted[i]);
   p.real_selected_=selected;
@@ -279,11 +281,14 @@ std::vector<char> NativeStructureCodec::pack_real_candidates(
   return available;
 }
 
-void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
+void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views,
+                                  std::size_t consecutive) {
   auto& p=*impl_;
   p.encode_source_=nullptr;
   p.screened={};
   p.features_.clear();
+  p.scanned_.clear();
+  p.scanned_contiguous_aos_=false;
   p.real_selected_.clear();
   if (!(p.offer.direction>0.)) return;
   if (views.empty() || views.size()>p.count)
@@ -333,12 +338,44 @@ void NativeStructureCodec::screen(const std::vector<ConstComplexView>& views) {
   // deferred to nominate_real(), after template nomination, and reads
   // the route's own energy buffer (never a template-owned scratch the
   // proposal kernels overwrite).
-  pattern::BlockFeatures* totals=p.prekey_route.can_quote()
-      ? p.prekey_route.energy_rows.data : nullptr;
-  p.screened=p.prekey_route.screen(source,blocks,totals);
+  p.screened=p.prekey_route.screen(source, blocks, contiguous ? consecutive : 0);
   p.screen_input_=p.screened.input;
   p.features_=std::move(p.screened.rows);
+  p.scanned_contiguous_aos_ = contiguous && p.features_.size() == blocks;
+  if (p.scanned_contiguous_aos_) {
+    p.scanned_.resize(blocks);
+    for (unsigned i = 0; i < blocks; ++i) {
+      const auto& f = p.features_[i];
+      p.scanned_[i] = {
+          f.finite ? f.norm : std::numeric_limits<double>::quiet_NaN(),
+          f.is_real ? 0u : 1u,
+          f.active_components,
+          0u,
+          f.support_flags,
+          0u};
+    }
+  }
   p.real_selected_.assign(blocks,0);
+}
+
+const NativeInputStats* NativeStructureCodec::scanned_inputs() const {
+  const auto& p = *impl_;
+  return p.scanned_contiguous_aos_ && p.scanned_.size() == p.encode_blocks_
+      ? p.scanned_.data() : nullptr;
+}
+
+void NativeStructureCodec::prefetch_screen(const float2* input, std::size_t blocks) {
+  auto& p = *impl_;
+  if (p.layout_ != WorkspaceLayout::kAoS || !input || !blocks || !(p.offer.direction > 0.)) return;
+  p.prekey_route.prefetch(input, blocks);
+}
+
+void NativeStructureCodec::enqueue_real(const NativeDecodeItem* items, std::size_t count,
+                                        unsigned* failures, hipStream_t queue) {
+  auto& p = *impl_;
+  if (!count || count > p.count)
+    throw std::invalid_argument("compqsim: invalid structure codec reload batch");
+  real_codec::enqueue_real(p.real_workspace, items, static_cast<unsigned>(count), failures, queue);
 }
 
 std::optional<std::uint64_t> NativeStructureCodec::propose_templates(const BlockId* ids) {

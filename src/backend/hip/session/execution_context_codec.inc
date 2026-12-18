@@ -6,7 +6,9 @@
     // 提交编码前先验组内槽位范围:越界槽位不得借阶段总界限串入相邻组。
     quality_state_.require_encode_slot(rank);
     [[maybe_unused]] const auto t0 = profile_now();
-    ensure_device_window();
+    // Prepared results belong to a window already bound to this device.
+    if (encode_window_.pending()) require_consumed();
+    else ensure_device_window();
     const std::uint64_t token = issue_result_token();
     const auto input = backend::hip::as_const(slot_view(rank));
     EncodedResult result;
@@ -109,7 +111,6 @@
       if (encoded.stats.raw_fallback) ++stats_.raw_fallbacks;
       host_submit_ms_ += ms_since(t0);
     }
-    report_ledger();
     return result;
   }
 
@@ -157,7 +158,8 @@
     std::size_t prepared=0, committed=0, discarded=0;
   } structure_stock_stats_;
 
-  std::size_t prepare_window_codec(const BlockId* ids, void (*after_submit)(void*), void* user) {
+  std::size_t prepare_window_codec(const BlockId* ids, std::size_t consecutive,
+                                   void (*after_submit)(void*), void* user) {
     auto& window=encode_window_;
     window.plan={};
     window.plan_active=false;
@@ -183,7 +185,8 @@
       // 与固定阶梯,账本只读(accepts 预检 / settle 写回结算一次)。
       // 1) 模板提名(不打包):事实 = 精确报价 + 预览质量矩(结构候选已
       //    在编码端通过精确准入,预览为恒等矩)。
-      (void)structure.generate_candidate(window.inputs,ids);
+      (void)structure.generate_candidate(window.inputs, ids, consecutive);
+      const backend::hip::NativeInputStats* screened = structure.scanned_inputs();
       std::vector<compression::SlotCandidates> slots(blocks);
       const auto attach_structure_fact=[&](std::size_t i,
                                            const backend::hip::PlanarEncodeResult& result,
@@ -262,7 +265,8 @@
         // Forward the successor callback at generic first submit instead of
         // deferring it until after the quote readback below.
         generic_streams=codec->prepare_budget_encode_batch(
-            window.inputs,budget,&EncodeWindow::forward_after_submit,&window);
+            window.inputs,budget,&EncodeWindow::forward_after_submit,&window,
+            screened,after_submit && pace_encode_);
         submitted_streams_total+=generic_streams;
         window.generic_prepared=true;
         window.generic_submitted.assign(blocks,1);
@@ -387,7 +391,8 @@
     }
 
     return codecs_.codec()->prepare_budget_encode_batch(
-        window.inputs,window.budget,&EncodeWindow::forward_after_submit,&window);
+        window.inputs,window.budget,&EncodeWindow::forward_after_submit,&window,
+        nullptr,after_submit && pace_encode_);
   }
 
   void prepare_group_encode_batch_for_ids(std::uint64_t first_rank, std::uint64_t remaining,
@@ -396,7 +401,7 @@
     if (!quality_state_.collecting() || quality_state_.exact() || !remaining) return;
     auto& window = encode_window_;
     if (window.pending()) {
-      if (banks_->current_bank() != window.bank || first_rank != window.first_rank + window.next)
+      if (bank != window.bank || first_rank != window.first_rank + window.next)
         throw std::logic_error("compqsim: batch ranks must be consumed in order");
       return;
     }
@@ -409,13 +414,32 @@
     [[maybe_unused]] const auto prior_host_submit = host_submit_ms_;
     ensure_device_window();
     ensure_native_codec();
-    if (first_rank + count > quality_state_.blocks_per_group())
+    const auto group_size = quality_state_.blocks_per_group();
+    if (first_rank >= group_size || count > group_size - first_rank)
       throw std::logic_error("compqsim: encode batch outside bound group");
     window.inputs.clear();
     window.inputs.reserve(count);
     for (std::uint64_t offset = 0; offset < count; ++offset)
       window.inputs.push_back(backend::hip::as_const(slot_view(first_rank + offset)));
-    const auto streams=prepare_window_codec(ids,after_submit,user);
+    // Run the refill while the new batch is encoding. Only its predecessor's
+    // certified slots can be reused: the current batch may still need Raw.
+    struct Handoff {
+      HipExecutionContext* context;
+      std::uint64_t released;
+      void (*next)(void*);
+      void* argument;
+    } handoff{this, first_rank, after_submit, user};
+    if (first_rank && !refill_.inputs.empty()) {
+      after_submit = [](void* opaque) {
+        auto& task = *static_cast<Handoff*>(opaque);
+        if (task.next) task.next(task.argument);
+        task.context->refill_released(task.released);
+      };
+      user = &handoff;
+    }
+    const auto streams = prepare_window_codec(
+        ids, static_cast<std::size_t>(std::min(remaining, group_size - first_rank)),
+        after_submit, user);
     if (banks_->current_bank() != bank || banks_->gate_submission_active())
       throw std::logic_error("compqsim: gate callback did not restore the encoding workspace");
     stats_.native_batched_encode_streams += streams;

@@ -15,7 +15,7 @@ std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout 
   const auto memory = native_memory(native_values);
   const auto batch = batch_memory(n, batch_width).workspace_bytes;
   const auto scratch = batch_width
-      ? batch_scratch_bytes(partial_count(chunk_amplitudes)) : 0u;
+      ? batch_scratch_bytes(partial_count(chunk_amplitudes), batch_width, n > (1u << 16)) : 0u;
   std::uint64_t bytes = std::uint64_t(chunk_amplitudes) * sizeof(float2) +
       memory.packet_bytes + reduction_bytes(partial_count(chunk_amplitudes)) +
       memory.workspace_bytes + batch + scratch;
@@ -34,14 +34,38 @@ std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout wo
   if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
   const auto chunk_amplitudes = std::min<std::size_t>(n, std::size_t{1u << 16});
+  const auto preview_host = (batch_width && n <= (1u << 16))
+      ? batch_width * sizeof(CheckedPreview) : 0u;
   return native_memory(2 * chunk_amplitudes).host_workspace_bytes +
-         batch_memory(n, batch_width).host_workspace_bytes;
+         batch_memory(n, batch_width).host_workspace_bytes + preview_host;
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
+
+void PlanarCodec::pace_refill(hipStream_t consumer) {
+  auto& p = *impl_;
+  if (!p.encode_ready.event) return;
+  for (const auto& slot : p.batch_slots) {
+    if (!slot->count) continue;
+    checked(hipEventRecord(p.encode_ready.event, slot->worker.handle), "record native batch");
+    checked(hipStreamWaitEvent(consumer, p.encode_ready.event, 0), "pace sparse refill");
+  }
+}
+
+void PlanarCodec::prime_batch_workers() {
+  auto& p = *impl_;
+  if (!p.encode_ready.event) return;
+  p.require_device();
+  checked(hipEventRecord(p.encode_ready.event, p.stream), "prime native producer fence");
+  for (const auto& slot : p.batch_slots)
+    checked(hipStreamWaitEvent(slot->worker.handle, p.encode_ready.event, 0),
+            "prime native encode queue");
+}
+
 std::size_t PlanarCodec::prepare_budget_encode_batch(
     const std::vector<ConstComplexView>& inputs, const PlanarWindowBudget& budget,
-    void (*after_submit)(void*), void* user) {
+    void (*after_submit)(void*), void* user, const NativeInputStats* screened,
+    bool stagger_workers) {
   impl_->require_device();
   // Closed contract: a masked submission must align exactly with the
   // inputs; every non-submitted slot needs its external preview moments.
@@ -52,7 +76,7 @@ std::size_t PlanarCodec::prepare_budget_encode_batch(
       throw std::invalid_argument(
           "compqsim: masked submission requires aligned mask and external moments");
   }
-  return impl_->prepare_budget_batch(inputs, budget, after_submit, user);
+  return impl_->prepare_budget_batch(inputs, budget, after_submit, user, screened, stagger_workers);
 }
 
 std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComplexView>& inputs,
@@ -468,7 +492,8 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
     drain.complete = true;
     return total_streams;
   };
-  if ((items.size() >= 2 || p.multichunk) && width) return with_batch_width(width, decode_batch);
+  if ((items.size() >= 2 || p.multichunk) && width)
+    return with_batch_width(batch_streams_window(width, p.chunk_count), decode_batch);
   for (const auto& item : items) decode(*item.meta, item.device_payload, item.output);
   return 0;
 }

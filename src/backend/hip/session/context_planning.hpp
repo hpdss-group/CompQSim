@@ -174,7 +174,8 @@ inline ContextMemoryProfile estimate_context_profile(
   if (lossy && options.fidelity_error_budget > 0.0) {
     const std::size_t structure_cap =
         backend::hip::structure_geometry_supported(block_amplitudes)
-            ? std::min<std::size_t>(32, std::max<std::size_t>(1, batch_width))
+            ? std::min<std::size_t>(backend::hip::PlanarCodec::kNativeBatchBlocks,
+                                    std::max<std::size_t>(1, batch_width))
             : 0;
     const std::size_t scratch =
         std::max({batch_width, structure_cap, std::size_t{1}});
@@ -196,7 +197,8 @@ inline ContextMemoryProfile estimate_context_profile(
   if (lossy && options.fidelity_error_budget > 0.0 &&
       backend::hip::structure_geometry_supported(block_amplitudes)) {
     profile.structure_capacity =
-        std::min<std::size_t>(32, std::max<std::size_t>(1, batch_width));
+        std::min<std::size_t>(backend::hip::PlanarCodec::kNativeBatchBlocks,
+                              std::max<std::size_t>(1, batch_width));
     profile.structure_device_bytes =
         backend::hip::NativeStructureCodec::device_bytes(
             profile.structure_capacity, static_cast<unsigned>(block_amplitudes));
@@ -268,6 +270,18 @@ inline ContextAllocation select_context_allocation(
       overlap &&
       profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
       fits_device(base + profile.workspace_bytes);
+  // Never trade an eligible second bank for a wider 64-block certificate over 32.
+  if (overlap && !second && width > backend::hip::PlanarCodec::kBaseBatchBlocks) {
+    const std::size_t base_width = backend::hip::PlanarCodec::kBaseBatchBlocks;
+    const auto base_profile = estimate_context_profile(
+        options, plan, base_width, norm_audit, ranks, orbit_masks);
+    const auto base_dev = base_profile.device_bytes(false);
+    if (base_profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base_dev &&
+        fits_device(base_dev + base_profile.workspace_bytes) &&
+        fits_host(base_profile.host_bytes())) {
+      return {base_profile, base_width, true};
+    }
+  }
   return {profile, width, second};
 }
 

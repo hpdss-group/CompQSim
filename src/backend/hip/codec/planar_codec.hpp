@@ -58,12 +58,20 @@ class PlanarCodec {
   // Exact bypass for callers that already selected Raw.
   PlanarEncodeResult encode_raw(ConstComplexView input);
   static constexpr std::size_t kScanBatchBlocks = 16;
-  static constexpr std::size_t kNativeBatchBlocks = 32;
+  // Plan the group layout at the base width. Double it only out of spare room.
+  static constexpr std::size_t kBaseBatchBlocks = 32;
+  static constexpr std::size_t kNativeBatchBlocks = 2 * kBaseBatchBlocks;
+  // Start lazy HIP queues without preparing or consuming an input batch.
+  void prime_batch_workers();
+  // Order bandwidth-heavy clears after submitted work, without a host wait.
+  void pace_refill(hipStream_t consumer);
   // Immutable views consumed in rank order; persist each borrowed result.
   // after_submit is a synchronous host callback, never retained or run on a worker.
   std::size_t prepare_budget_encode_batch(const std::vector<ConstComplexView>&,
                                           const PlanarWindowBudget& budget,
-                                          void (*after_submit)(void*), void* user);
+                                          void (*after_submit)(void*), void* user,
+                                          const NativeInputStats* screened = nullptr,
+                                          bool stagger_workers = false);
   std::size_t inspect_budget_packet_bytes(const std::vector<ConstComplexView>&,
                                           std::vector<std::size_t>& sizes);
   // The final writeback decision for a prepared block: the exact

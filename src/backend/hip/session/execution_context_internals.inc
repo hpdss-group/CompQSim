@@ -10,6 +10,10 @@
     if (!encode_window_.pending() || copy_count_ == std::size(packet_copies_.items))
       flush_packet_copies();
     result_consumed_ = true;
+    // The last slice has no following submission to trigger its handoff.
+    if (!refill_.inputs.empty() && !encode_window_.pending() &&
+        encode_window_.first_rank + encode_window_.next == refill_.inputs.size())
+      refill_released(refill_.inputs.size());
   }
 
   void flush_packet_copies() {
@@ -208,6 +212,8 @@
   std::uint64_t host_bytes() const {
     return (staging_ ? 4 * staging_->slot_bytes() : 0) +
            (codecs_.has_codec() ? codecs_.codec()->host_workspace_bytes() : 0) +
+           std::uint64_t(resident_status_.capacity()) * sizeof(int) +
+           refill_.inputs.capacity() * sizeof(const compression::CompressedBlock*) +
            quality_state_.host_bytes() +
            (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(
                                  structure_capacity_, static_cast<unsigned>(block_amplitudes_)) : 0);
@@ -261,10 +267,6 @@
     }
   }
 
-  hipStream_t gate_submission_stream() const {
-    return banks_->submission_stream(stream_);
-  }
-
   backend::hip::ComplexView workspace_view() const {
     void* workspace = banks_->current();
     if (workspace_layout_ == WorkspaceLayout::kAoS)
@@ -285,10 +287,14 @@
     return slot_view(rank).aos;
   }
 
-  void ensure_device_window() {
+  void require_consumed() const {
     if (result_token_ != 0 && !result_consumed_) {
       throw std::logic_error("compqsim: consume the encoded result before reusing its source");
     }
+  }
+
+  void ensure_device_window() {
+    require_consumed();
     hip_check(hipSetDevice(options_.device_id), "hipSetDevice(context)");
     if constexpr (kProfiling) {
       if (!device_window_open_) {
@@ -301,6 +307,8 @@
   void release_resources() noexcept {
     if (device_selected_) static_cast<void>(hipSetDevice(options_.device_id));
     if (stream_) static_cast<void>(hipStreamSynchronize(stream_));
+    if (banks_ && banks_->second_available())
+      static_cast<void>(hipStreamSynchronize(banks_->reload_stream()));
     staging_.reset();
     orbit_alias_trial_.release();
     orbit_reload_items_.reset();
@@ -336,7 +344,17 @@
   std::unordered_map<BlockId, std::size_t> remote_alias_owner_index_;
   std::size_t structure_capacity_ = 0;
   std::size_t batch_width_ = 0;
+  bool pace_encode_ = false;
+  bool prime_workers_ = false;
   const void* planar_source_ = nullptr;
+  struct Refill {
+    std::vector<const compression::CompressedBlock*> inputs;
+    std::size_t issued = 0;
+  } refill_;
+  std::vector<int> resident_status_;
+  std::size_t resident_pending_ = 0;
+  bool resident_refilled_ = false;
+  unsigned resident_bank_ = 0;
   std::uint64_t result_token_ = 0;
   bool result_consumed_ = false;
   StageQualityState quality_state_;

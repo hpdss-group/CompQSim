@@ -194,10 +194,56 @@ PreparedPacketCheck unpack_prepared_check(const Reduction& measured) {
   return {bool(measured.flags[1])};
 }
 
+using native_codec::CheckedPreview;
+
+struct PreviewReadback {
+  CheckedPreview* host = nullptr;
+  CheckedPreview* device = nullptr;
+  PreviewReadback() = default;
+  PreviewReadback(const PreviewReadback&) = delete;
+  PreviewReadback& operator=(const PreviewReadback&) = delete;
+  ~PreviewReadback() {
+    if (host) static_cast<void>(hipHostFree(host));
+  }
+  void allocate(std::size_t count) {
+    void* address = nullptr;
+    checked(hipHostMalloc(&address, count * sizeof(CheckedPreview), hipHostMallocMapped),
+            "allocate native certificate readback");
+    host = static_cast<CheckedPreview*>(address);
+    checked(hipHostGetDevicePointer(&address, host, 0), "map native certificate readback");
+    device = static_cast<CheckedPreview*>(address);
+  }
+};
+
+struct WorkerInputs {
+  const float2* original[blocks_per_slot(PlanarCodec::kNativeBatchBlocks)]{};
+};
+
+__global__ void worker_moments(WorkerInputs inputs, const float2* decoded, std::size_t n,
+                               Reduction* partial) {
+  const auto* original = inputs.original[blockIdx.y];
+  // Small blocks are explicitly decoded. An invalid extent has no decoded data.
+  if (!original) {
+    if (!threadIdx.x) partial[blockIdx.y * gridDim.x + blockIdx.x] = {};
+    return;
+  }
+  moments_partial<WorkspaceLayout::kAoS, false, true>(
+      {original, nullptr, nullptr}, decoded + blockIdx.y * n, n,
+      partial + blockIdx.y * gridDim.x);
+}
+
+// One subgroup per packet. A native batch covers at most 32 directory
+// entries and 32 moment partials. Zero padding keeps the 256-lane sum order.
+__global__ void certify_worker(const Reduction* partial, unsigned parts, CheckedPreview* reports,
+                               const unsigned char* packets, std::size_t stride, float bound,
+                               unsigned raw_bytes) {
+  native_codec::finalize_packet<false>(partial, parts, reports, packets, stride, bound, raw_bytes);
+}
+
 struct PreparedBlock {
   ConstComplexView input{};
   Reduction scan{};
-  QualityReduction quality{};
+  BlockQuality quality{};
   int packet_index = -1;
   PreparedPacketCheck packet_check{};
   bool has_scan = false;

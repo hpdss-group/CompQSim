@@ -111,6 +111,15 @@ class ExecutionContext : public QueryContext {
   virtual void select_group_workspace(unsigned bank) {
     if (bank != 0) throw std::invalid_argument("compqsim: group workspace is unavailable");
   }
+  // A prepared successor may still be validating a resident reload.
+  virtual bool successor_ready() const { return true; }
+  // Optional reuse of released slots for immutable local inputs. Ownership
+  // and validation stay with the ordinary window and group lifetimes.
+  virtual bool can_refill_group(std::uint64_t) const { return false; }
+  virtual void offer_refill(std::vector<const compression::CompressedBlock*>) {}
+  // Input-only lookahead for the selected bank. Defer credit and routing
+  // until the previous group has committed its quality.
+  virtual void prefetch_screen() {}
   virtual void begin_overlap_gates() {}
   virtual void end_overlap_gates() {}
   virtual void wait_overlap_gates() {}

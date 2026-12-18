@@ -10,17 +10,16 @@
 
 #include <hip/hip_runtime.h>
 
+#include "backend/hip/codec/engine/batch_codec.hpp"
+
 namespace compqsim::backend::hip {
 
 inline constexpr unsigned kThreads = 256;
 
-// The five values carry sums; packet checks use flags[1]. Shared memory
-// and host readback use this fixed POD.
-struct Reduction {
-  double value[5];
-  unsigned long long flags[4];
-};
-static_assert(sizeof(Reduction) == 72);
+// Share the 88-byte Reduction POD with the fused native batch encoder:
+// values[0..4] carry standard moments; values[5..6] carry centered <x, q-x>.
+using native_codec::Reduction;
+static_assert(sizeof(Reduction) == 88);
 
 // Preserve moments and the projection while the lossy residual pass reuses
 // partials. Exact blocks only need the initialized prefix.
@@ -29,7 +28,7 @@ struct QualityReduction {
   double projection[2];
   Reduction tail;
 };
-static_assert(sizeof(QualityReduction) == 160);
+static_assert(sizeof(QualityReduction) == 192);
 constexpr std::size_t kExactQualityBytes = offsetof(QualityReduction, tail);
 static_assert(kExactQualityBytes == sizeof(Reduction) + 2 * sizeof(double));
 constexpr std::uint64_t reduction_bytes(unsigned blocks) {
@@ -38,7 +37,7 @@ constexpr std::uint64_t reduction_bytes(unsigned blocks) {
 }
 
 __device__ inline void combine(Reduction& a, const Reduction& b) {
-  for (unsigned j = 0; j < 5; ++j) a.value[j] += b.value[j];
+  for (unsigned j = 0; j < Reduction::kCenteredFields; ++j) a.value[j] += b.value[j];
   for (unsigned j = 0; j < 4; ++j) a.flags[j] += b.flags[j];
   return;
 }

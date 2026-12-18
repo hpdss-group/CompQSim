@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "batch_codec.hpp"
+
 namespace compqsim::backend::hip::native_codec::detail {
 inline void checked(hipError_t status) {
   if (status != hipSuccess) throw std::runtime_error(hipGetErrorString(status));
@@ -14,6 +16,29 @@ inline constexpr std::size_t batch_max_values = 131072;
 inline constexpr unsigned batch_preview_values = 2u * 65536u;
 static_assert(batch_preview_values <= batch_max_values);
 inline constexpr std::size_t batch_max_packets = 32;
+
+// Resident packets write into disjoint slots of an unpublished AoS group.
+// The rank map allows interleaved zero and template slots without a scatter.
+// The caller keeps all payloads and scratch alive until status is consumed.
+struct ResidentPackets {
+  const unsigned char* data[batch_max_packets];
+  std::uint64_t ranks[batch_max_packets];
+};
+inline __device__ const unsigned char* packet_at(const unsigned char* base, std::size_t index,
+                                                 std::size_t stride) {
+  return base + index * stride;
+}
+inline __device__ const unsigned char* packet_at(const ResidentPackets& packets, std::size_t index,
+                                                 std::size_t) {
+  return packets.data[index];
+}
+
+inline __device__ std::size_t destination_rank(const unsigned char*, std::size_t index) {
+  return index;
+}
+inline __device__ std::size_t destination_rank(const ResidentPackets& packets, std::size_t index) {
+  return packets.ranks[index];
+}
 
 struct BatchPacketBounds {
   float values[batch_max_packets];
@@ -263,26 +288,61 @@ inline __device__ void rice_layout(Plan& plan, unsigned& wire, unsigned& scratch
   scratch += batch_rice_group * plan.k / 32 + (plan.unary + 3) / 4;
 }
 
+// Each octet OR holds one flag per bit plane. Equal adjacent bitmap
+// bytes have identical flags in all eight columns, regardless of the
+// fixed bit permutation inside a byte. Count changes without transposing.
+__device__ inline unsigned octet_or(unsigned x) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__) && (__AMDGCN_WAVEFRONT_SIZE == 64) && __has_builtin(__builtin_amdgcn_mov_dpp)
+  x |= __builtin_amdgcn_mov_dpp(x, 0xb1, 15, 15, false);
+  x |= __builtin_amdgcn_mov_dpp(x, 0x4e, 15, 15, false);
+  x |= __builtin_amdgcn_mov_dpp(x, 0x141, 15, 15, false);
+#else
+  for (unsigned delta = 1; delta < 8; delta <<= 1) x |= __shfl_xor(x, delta, 8);
+#endif
+  return x;
+}
+
+__device__ inline void stock_changes(unsigned* bitmap, unsigned* wave_bytes, unsigned word) {
+  const unsigned tid = threadIdx.x;
+  // The first row follows the last row of the next higher bit plane.
+  // Shifting also supplies the initial zero at the top plane.
+  const unsigned prior = bitmap[(tid - 8) & (blockDim.x - 1)] >> unsigned(tid < 8);
+  const auto changes = octet_or(word ^ prior);
+  // One word per octet. Keep it separate so the previous row is still
+  // readable by the next wave without a second block-wide barrier.
+  if (!(tid & 7)) bitmap[blockDim.x + tid / 8] = changes;
+  const unsigned total = rice_wave_sum(__popc(word) + (tid & 7 ? 0u : __popc(changes)));
+  if (!(tid & 63)) wave_bytes[tid / 64] = total;
+}
+
+// At the second level there are eight rows per plane; at the last, one.
+__device__ inline unsigned finish_stock(const unsigned* layer, const unsigned* wave_bytes) {
+  const unsigned lane = threadIdx.x;
+  const unsigned word = layer[blockDim.x + lane];
+  const unsigned prior = __shfl(word, (lane - 8) & 63, 64) >> unsigned(lane < 8);
+  const auto changes = octet_or(word ^ prior);
+  unsigned last = changes ^ (changes >> 1);
+  for (int delta = 8; delta < 64; delta <<= 1) last |= __shfl_xor(last, delta, 64);
+  const unsigned subtotal = lane < 8 ? wave_bytes[lane] : 0;
+  const unsigned upper = (lane & 7 ? 0u : __popc(changes)) + (lane ? 0u : __popc(last));
+  const auto total = rice_wave_sum(subtotal + upper);
+  return total ? min(unsigned(batch_chunk_bytes), total + 6) : 2;
+}
+
 template<bool Predict, class Plan>
-inline __device__ void rice_emit_chunk(const unsigned* words, const Plan* plans, unsigned* scratch,
-                                       unsigned char* packet, const unsigned* selected = nullptr) {
+inline __device__ void rice_emit_chunk(const unsigned (&values)[8], const Plan* plans,
+                                       unsigned* scratch, unsigned char* packet) {
   const unsigned group = threadIdx.x / 64;
   const unsigned lane = threadIdx.x & 63u;
   const auto p = plans[group];
-  const auto* data = words + group * batch_rice_group + 8 * lane;
   auto* packed = scratch + p.scratch_offset;
   auto* unary = packed + batch_rice_group * p.k / 32;
   const bool packed_remainders = p.k <= 15 && !p.escapes;
   const unsigned start_word = packed_remainders ? batch_rice_group * p.k / 32 : 0;
   const unsigned words_used = batch_rice_group * p.k / 32 + (p.unary + 3) / 4;
   for (unsigned j = start_word + lane; j < words_used; j += 64) packed[j] = 0;
-  unsigned values[8];
   bool predicted = false;
   if constexpr (Predict) predicted = p.model_bit < batch_rice_no_prediction;
-  // General encoding supplies the labels already chosen during quoting.
-  // The real-only encoder reads its direct labels from the input slab.
-  const auto* src = selected ? selected : data;
-  for (unsigned j = 0; j < 8; ++j) values[j] = src[j];
   unsigned bits = 0, escapes = 0;
   if (!p.escapes) {
     bits = 8;
@@ -413,10 +473,29 @@ inline __device__ float batch_packet_bound(const BatchPacketBounds& bounds, std:
   return bounds.values[packet];
 }
 
+inline constexpr int resident_max_bytes = batch_preview_values * sizeof(float);
+inline constexpr int resident_max_chunks = resident_max_bytes / batch_chunk_bytes;
+struct ResidentScratch {
+  RiceGroup descriptors[batch_max_packets * resident_max_chunks * batch_rice_groups];
+  int offsets[batch_max_packets * resident_max_chunks];
+  int status[batch_max_packets];
+};
+struct ResidentBatch {
+  ResidentPackets packets{};
+  BatchPacketBounds bounds{};
+  int sizes[batch_max_packets]{};
+};
+void submit_resident(const ResidentBatch& batch, unsigned count, int bytes, float* output,
+                     ResidentScratch* scratch, int* reported, hipStream_t stream);
+void decode_resident(ResidentPackets packets, unsigned count, int bytes, float* output,
+                     ResidentScratch* scratch, int* reported, hipStream_t stream);
+
 void encode_batch_chunks(const float* input, unsigned char* scratch,
                          unsigned char* packets, int bytes, int chunks,
                          std::size_t input_stride, std::size_t packet_stride,
-                         unsigned count, float eb, hipStream_t stream, float* preview = nullptr, int* stock_chunks = nullptr, int* predictor_models = nullptr, bool enable_dither_grid = false);
+                         unsigned count, float eb, hipStream_t stream, float* preview, int* stock_chunks,
+                         int* predictor_models, bool enable_dither_grid,
+                         DitherRuns support, Reduction* partials);
 void decode_batch_chunks(const unsigned char* packets, float* output,
                          const int* offsets, int* statuses, int* reported,
                          const RiceGroup* descriptors, int bytes, int chunks, std::size_t input_stride,

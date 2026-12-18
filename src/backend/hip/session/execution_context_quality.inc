@@ -34,7 +34,6 @@
     if (!orbit_alias_trial_.enabled()) return;
     orbit_alias_trial_.observe(group,ids,unsigned(count),backend::hip::as_const(workspace_view()),
                                workspace_layout_,stream_);
-    report_ledger();
   }
 
   std::size_t finalize_orbit_alias_group(
@@ -104,6 +103,15 @@
   }
 
   void begin_group(std::uint64_t group) override {
+    // A late exchange can prevent preparation of a local successor. Drain
+    // unclaimed reads before the producer reuses the descriptor scratch.
+    if (refill_.issued) {
+      if (refill_.issued != resident_pending_)
+        throw std::logic_error("compqsim: incomplete refill at group entry");
+      consume_resident(resident_pending_, banks_->reload_stream());
+      resident_pending_ = refill_.issued = 0;
+      refill_.inputs.clear();
+    }
     if (!quality_state_.begin_group(group)) return;
     if (!quality_state_.exact()) {
       const bool reserve = orbit_alias_trial_.enabled() &&
@@ -119,6 +127,9 @@
     if (budget_ledger_.has_active()) {
       budget_ledger_.commit();
     }
+    if (refill_.issued && refill_.issued != resident_pending_)
+      throw std::logic_error("compqsim: incomplete refill at group end");
+    if (!refill_.issued) refill_.inputs.clear();
     quality_state_.clear_group_binding();
   }
 
@@ -150,15 +161,16 @@
     staging_->upload_async(reinterpret_cast<const std::byte*>(items.data()),bytes,orbit_reload_items_.data);
     hip_check(backend::hip::orbit_reload::apply_batch_in_place(static_cast<const BatchItem*>(orbit_reload_items_.data),
               count,block_amplitudes_,stream_),"reload batched orbit aliases");
-    report_ledger();
   }
 
   void begin_compression_stage(const CompressionStageConfig& stage) override {
+    pace_encode_ = false;
     const auto exact = stage.exact;
     if (narrow_begin_ && stage.stage == narrow_begin_ && banks_->second_available() &&
         ws_valid_amplitudes_ <= ws_amplitudes_ / 2) {
       // Finished groups have joined both streams. Preserve two independent
       // logical banks, including the correct plane stride for SoA.
+      if (resident_pending_) throw std::logic_error("compqsim: reload not consumed at stage boundary");
       banks_->fold();
       --ws_qubits_;
       ws_amplitudes_ /= 2;

@@ -6,6 +6,15 @@
 
 namespace compqsim::backend::hip {
 
+// Produced for the current contiguous AoS batch, before quantization.
+// live counts numerically nonzero components. Bit 0 of support_flags also
+// detects signed zero for exact packets. Bits 1..4 match the codec scan:
+// any zero real, zero imaginary, active real and active imaginary.
+struct NativeInputStats {
+  double norm;
+  unsigned imag, live, viable, support_flags, dominant;
+};
+
 struct PlanarEncodeStats {
   unsigned native_compress_calls = 0;
   bool prepared_scan = false;

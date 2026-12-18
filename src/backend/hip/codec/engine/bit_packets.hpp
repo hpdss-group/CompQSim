@@ -7,14 +7,12 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include "raw_primitives.hpp"
+#include "full_chunk_encode.hpp"
 
 namespace compqsim::backend::hip::native_codec::bit_packets {
 using detail::byte;
 using detail::CS;
 using detail::TPB;
-using detail::d_BIT_4;
-using detail::d_RZE_1;
 
 constexpr unsigned kChunkScalars = CS / sizeof(float);
 constexpr unsigned kBlockScalars = 2u << 16u;
@@ -22,15 +20,13 @@ constexpr unsigned kBlockBytes = kBlockScalars * sizeof(float);
 constexpr unsigned kChunksPerBlock = kBlockScalars / kChunkScalars;
 constexpr unsigned kNativeHeaderBytes = 16u + 2u * kChunksPerBlock;
 constexpr unsigned kParameterBytes = 8u;
-// 信封大小不另设常量:模板报价统一用 compression::kEnvelopePrefixSize(20B),
-// 与已准备包精确报价 envelope_header_size(meta)+payload_len 同口径。
 constexpr unsigned kEscape = 1u << 23u;
 static_assert(CS == 16384 && TPB == 512 && kNativeHeaderBytes + kParameterBytes + 20u == 108u);
 
 enum Kind : unsigned { native_block, raw_block, zero_block };
 
 struct Chunk {
-  unsigned length, nonzero, offset;
+  unsigned length, offset;
 };
 
 struct Block {
@@ -63,29 +59,26 @@ __device__ inline float decode_label(std::uint32_t label, float bound) {
   return value * (2.f * bound);
 }
 
-__device__ __forceinline__ void pack_chunk_body(const float* x,const std::uint32_t* symbols,
-    byte* scratch,Chunk* chunks,unsigned long long* work) {
+// Dense blocks omit the exact-zero tag. Escapes keep their original FP32 bits.
+__device__ inline unsigned stored_label(unsigned word, bool dense) {
+  return word - unsigned(dense && word < kEscape);
+}
+
+// Encode straight into the quoted range. A Raw chunk invalidates the
+// entire Real candidate and never needs a copy of the original plane.
+__device__ __forceinline__ bool pack_chunk_body(const unsigned* symbols, bool dense,
+    byte* packet, unsigned length, unsigned long long* work) {
   auto* in = reinterpret_cast<byte*>(work);
-  auto* out = in + CS;
-  auto* temp = out + CS;
-  const auto offset = std::size_t{blockIdx.x} * kChunkScalars;
-  auto* staged = reinterpret_cast<std::uint32_t*>(in);
-  unsigned nonzero = 0;
-  for (unsigned i = threadIdx.x; i < kChunkScalars; i += TPB) {
-    staged[i] = symbols[offset + i];
-    nonzero |= __float_as_uint(x[offset + i]) & 0x7fffffffu;
-  }
-  const bool has_nonzero = __syncthreads_or(nonzero != 0);
+  auto* staged = reinterpret_cast<unsigned*>(in);
+  for (unsigned i = threadIdx.x; i < kChunkScalars; i += TPB)
+    staged[i] = stored_label(symbols[i], dense);
+  __syncthreads();
   int bytes = CS;
-  d_BIT_4(bytes, in, out);
+  const bool packed = detail::full_chunk::pack<true>(in, bytes);
   __syncthreads();
-  const bool packed = d_RZE_1(bytes, out, in, temp) && bytes < CS;
-  __syncthreads();
-  const byte* data = packed ? in : reinterpret_cast<const byte*>(x + offset);
-  if (!packed) bytes = CS;
-  for (unsigned i = threadIdx.x; i < unsigned(bytes); i += TPB)
-    scratch[std::size_t{blockIdx.x} * CS + i] = data[i];
-  if (!threadIdx.x) chunks[blockIdx.x] = {unsigned(bytes), unsigned(has_nonzero), 0u};
+  if (!packed || unsigned(bytes) != length) return false;
+  for (unsigned i = threadIdx.x; i < length; i += TPB) packet[i] = in[i];
+  return true;
 }
 
 }  // namespace compqsim::backend::hip::native_codec::bit_packets

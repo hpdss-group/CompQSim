@@ -114,11 +114,13 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   const auto masks = pauli_orbit::stage_masks(circuit, p);
   const auto workspace = workspace_shape(p);
   const unsigned b = p.layout.block_qubits;
-  constexpr std::size_t batch_blocks = 32;
-  const double block = std::ldexp(8., b);
-  const double batch = block * batch_blocks;
+  const std::uint64_t block_amplitudes = std::uint64_t{1} << b;
+  const std::uint64_t chunk_count = (block_amplitudes + (std::uint64_t{1} << 16) - 1) >> 16;
+  const std::size_t alias_batch_blocks = std::max<std::size_t>(1, 32 / chunk_count);
+  constexpr double kUnitBytes = double(16ull << 20);
+  constexpr double kTrafficScale = 32.;
   const bool lossy = options.fidelity_error_budget > 0.;
-  const auto alias = lossy ? pauli_orbit::alias_workspace_requirement(p, workspace, ranks, &masks, batch_blocks)
+  const auto alias = lossy ? pauli_orbit::alias_workspace_requirement(p, workspace, ranks, &masks, alias_batch_blocks)
                            : pauli_orbit::AliasWorkspaceRequirement{};
   // Subtract the mandatory footprint before ranking. Packet storage may
   // spill, but a workspace or a pinned orbit owner cannot.
@@ -131,7 +133,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
   if (workspace.qubits >= std::numeric_limits<std::uint64_t>::digits - 3 ||
       !reserve(alias.slots, limits.metadata_per_block) ||
       !reserve(alias.storage_blocks, std::uint64_t{8} << b) ||
-      !reserve(std::min(alias.reload_blocks, batch_blocks), limits.reload_per_block) ||
+      !reserve(std::min(alias.reload_blocks, alias_batch_blocks), limits.reload_per_block) ||
       !reserve(1, std::uint64_t{8} << workspace.qubits)) {
     // The full scratch estimate may be unaffordable while a smaller
     // batch still fits. Leave final admission to the allocator, but do
@@ -197,9 +199,9 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const double moved = i ? moved_fraction(previous_outer, outer, ranks) : 0.;
     previous_outer = outer;
     const double bytes = std::ldexp(8., w);
-    const double batches = std::max(1., bytes / batch);
+    const double batches = std::max(1., bytes / kUnitBytes);
     const auto quote = quotes.try_emplace({s.first_op, s.last_op}, 0.);
-    if (quote.second) quote.first->second = native_stage_traffic(s, p.layout, prior) / double(batch_blocks);
+    if (quote.second) quote.first->second = native_stage_traffic(s, p.layout, prior) / kTrafficScale;
     const double passes = quote.first->second;
     prior |= inner;
 
@@ -247,8 +249,8 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
         const double room = m && i < workspace.narrow_begin ? room_bytes - bank : room_bytes;
         const double spill = path.pool[k].advance(share * packet.resident, packet.group, room,
                                                   packet.temporary);
-        path.cost.movement[k] += spill / batch;
-        path.cost.exchange[k] += exchange_mult * exchange / batch;
+        path.cost.movement[k] += spill / kUnitBytes;
+        path.cost.exchange[k] += exchange_mult * exchange / kUnitBytes;
         if (m && !k) path.direct = contiguous && path.pool[k].on_host == 0.;
       }
       previous_payload[k] = packet.payload;
@@ -277,7 +279,7 @@ inline ExecutionPlan select(const Circuit& circuit, const Options& options, int 
   if (options.group_qubits || best.config.group_qubits < streamed) return best;
 
   double minimum = price(baseline);
-  for (unsigned cap = streamed + 1; cap <= std::min<unsigned>(ceiling, circuit.num_qubits); ++cap) {
+  for (unsigned cap = std::max(streamed, best.config.group_qubits) + 1; cap <= std::min<unsigned>(ceiling, circuit.num_qubits); ++cap) {
     auto trial = plan(circuit, options, ranks, {}, cap);
     if (trial.config.group_qubits < cap) break;  // rank parallelism limit
     const auto cost = estimate(circuit, trial, limits, options, ranks, quotes);

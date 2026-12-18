@@ -266,7 +266,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 #if COMPQSIM_HAS_HIP
     // Explicit hints bind to fixed cuts. Bounded host windows use separate admission.
     if (effective_circuit->num_qubits > kDefaultGroupQubits &&
-        (options.block_qubits == 0 || options.block_qubits == 16) &&
+        options.block_qubits < 29 && options.block_qubits <= effective_circuit->num_qubits &&
         options.codec == "native" &&
         options.fidelity_layout == FidelityLayout::kInterleaved &&
         options.template_hints_path.empty() && !options.window_host_budget_mb &&

@@ -253,6 +253,8 @@ static __device__ inline bool pack(byte* slab, int& stored, const float* input =
 #if COMPQSIM_NATIVE_WAVE64
   if constexpr (Whole) return encode<Direct>(slab, reinterpret_cast<int*>(slab + CS), stored, input, bound);
 #endif
+  (void)input;
+  (void)bound;
   auto* bits = slab + CS;
   const auto raw_size = stored;
   d_BIT_4(stored, slab, bits);

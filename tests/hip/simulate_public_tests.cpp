@@ -404,6 +404,7 @@ TEST_CASE("native b>16 multichunk GHZ matches the analytic state",
     options.block_qubits = 17;
     options.group_qubits = 18;
     auto result = compqsim::simulate(circuit, options);
+    CHECK(result.stats().group_qubit_limit == options.group_qubits);
     const double tolerance = options.fidelity_error_budget;
     CHECK(std::abs(result.norm() - 1.0) <= tolerance);
     CHECK(std::abs(result.amplitude(0) - C(inv, 0.0)) <= tolerance);

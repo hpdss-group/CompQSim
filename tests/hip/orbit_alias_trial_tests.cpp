@@ -11,7 +11,9 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "backend/hip/codec/native_orbit_alias.hpp"
@@ -699,5 +701,190 @@ TEST_CASE("measured quality stays inside NumericBound pads on cancellation-heavy
           bound.signed_pad * inner_scale);
     CHECK(std::fabs(static_cast<long double>(slice[0].residual) - ref.quality.residual) <=
           bound.residual_pad * (r.n + r.o));
+  }
+}
+
+TEST_CASE("Orbit alias metadata covers 65536 slots and rejects narrowing", "[hip][codec][orbit]") {
+  Trial trial;
+  constexpr std::size_t count = 1u << 16;
+  constexpr std::size_t amps = 1u << 16;
+  trial.reserve(count, 0, amps, compqsim::WorkspaceLayout::kAoS);
+  CHECK(trial.device_bytes() == Trial::estimate_device_bytes(count, 0, amps));
+  constexpr auto too_many = std::size_t{1} + std::numeric_limits<unsigned>::max();
+  CHECK_THROWS_AS(Trial::estimate_device_bytes(too_many, 0, amps), std::invalid_argument);
+  CHECK_THROWS_AS(trial.reserve(too_many, 0, amps, compqsim::WorkspaceLayout::kAoS),
+                  std::invalid_argument);
+}
+
+TEST_CASE("Orbit alias compares and measures across strided grid rows", "[hip][codec][orbit]") {
+  constexpr unsigned b = 12;
+  constexpr unsigned count = 512;
+  constexpr std::size_t amps = std::size_t{1} << b;
+  StreamGuard guard;
+
+  // Part A: exact compare_live over strided compare rows, within-group and
+  // cross-group. Only the last amplitude of slots 0, 1 and count-2 is
+  // nonzero, so the mate of slot 0 (slot count-1, via slot_xor) mismatches
+  // while every other mate compares equal.
+  for (const bool cross : {false, true}) {
+    CAPTURE(cross);
+    DeviceFloat2 data(count * amps);
+    Trial trial;
+    trial.reserve(count, cross ? count : 0, amps, compqsim::WorkspaceLayout::kAoS);
+    CHECK(trial.device_bytes() ==
+          Trial::estimate_device_bytes(count, cross ? count : 0, amps));
+    constexpr unsigned slot_xor = count - 1;
+    compqsim::pauli_orbit::Mask mask{
+        (std::uint64_t(cross ? count : 0) | slot_xor) << b, 0, 0, true};
+    trial.configure(mask, cross ? 1 : 0, slot_xor, 0, b, amps,
+                    compqsim::WorkspaceLayout::kAoS);
+    std::vector<compqsim::BlockId> owner_ids(count), mate_ids(count);
+    for (unsigned i = 0; i < count; ++i) {
+      owner_ids[i] = i;
+      mate_ids[i] = cross ? std::uint64_t(count) + i : i;
+    }
+    compqsim::hip_check(
+        hipMemsetAsync(data.data, 0, count * amps * sizeof(float2), guard.stream),
+        "zero orbit alias data");
+    for (const unsigned slot : {0u, 1u, count - 2}) {
+      compqsim::hip_check(hipMemsetAsync(data.data + (slot + 1) * amps - 1, 0x3f,
+                                         sizeof(float2), guard.stream),
+                          "mark orbit alias block tail");
+    }
+    compqsim::backend::hip::ConstComplexView view{data.data, nullptr, nullptr};
+    const unsigned first_mate = cross ? 0 : count / 2;
+    if (!cross) {
+      trial.observe(0, owner_ids.data(), count, view, compqsim::WorkspaceLayout::kAoS,
+                    guard.stream);
+      REQUIRE(trial.observed(0));
+      CHECK_FALSE(trial.exact_slot(count - 1));
+      WindowBudgetLedger ledger;
+      ledger.begin_stage(test_limits(), true);
+      ledger.begin_group(false);
+      std::vector<BlockQuality> slice(count);
+      REQUIRE(ledger.settle(aggregate_of(slice)));
+      auto outputs = make_outputs(owner_ids, amps);
+      CHECK(trial.finish_group(0, outputs, slice.data(), ledger) ==
+            count - first_mate - 1);
+      CHECK(outputs[count - 1].meta.representation == Representation::kRaw);
+    } else {
+      trial.observe(0, owner_ids.data(), count, view, compqsim::WorkspaceLayout::kAoS,
+                    guard.stream);
+      REQUIRE(trial.observed(0));
+      WindowBudgetLedger ledger;
+      ledger.begin_stage(test_limits(), true);
+      ledger.begin_group(true);
+      std::vector<BlockQuality> owner_slice(count);
+      REQUIRE(ledger.settle(aggregate_of(owner_slice)));
+      auto owner_outputs = make_outputs(owner_ids, amps);
+      CHECK(trial.finish_group(0, owner_outputs, owner_slice.data(), ledger) == 0);
+      ledger.commit();
+      // The owner snapshot above still holds slot 0's nonzero tail; clearing
+      // it in the mate buffer makes slot count-1 mismatch its owner slot 0.
+      compqsim::hip_check(
+          hipMemsetAsync(data.data + amps - 1, 0, sizeof(float2), guard.stream),
+          "clear orbit alias owner tail in mate buffer");
+      trial.observe(1, mate_ids.data(), count, view, compqsim::WorkspaceLayout::kAoS,
+                    guard.stream);
+      REQUIRE(trial.observed(1));
+      CHECK_FALSE(trial.exact_slot(count - 1));
+      ledger.begin_group(false);
+      std::vector<BlockQuality> mate_slice(count);
+      REQUIRE(ledger.settle(aggregate_of(mate_slice)));
+      auto mate_outputs = make_outputs(mate_ids, amps);
+      CHECK(trial.finish_group(1, mate_outputs, mate_slice.data(), ledger) ==
+            count - first_mate - 1);
+      CHECK(mate_outputs[count - 1].meta.representation == Representation::kRaw);
+    }
+  }
+
+  // Part B: lossy measure_live over strided partial/project/residual/reduce
+  // rows (128 compare rows, 256 reduce rows) for 512 lossy mates.
+  {
+    constexpr float delta = 0.05f;
+    constexpr float perturb = 0.08f;
+    std::mt19937 rng(20261218u);
+    std::vector<std::vector<float2>> x(count), xh(count), y(count), recon(count);
+    for (unsigned s = 0; s < count; ++s) {
+      x[s] = random_amps(rng, amps);
+      xh[s] = x[s];
+      for (auto& v : xh[s]) v.x += delta * (s == 0 ? 1.f : 0.37f);
+      y[s].assign(amps, float2{0.f, 0.f});
+      recon[s].assign(amps, float2{0.f, 0.f});
+      const auto base = std::uint64_t(s) << b;
+      for (std::size_t i = 0; i < amps; ++i) {
+        y[s][i] = rotate_ref(x[s][i], base | i, 0, 0);
+        recon[s][i] = rotate_ref(xh[s][i], base | i, 0, 0);
+      }
+      y[s][(s * 131 + 7) % amps].x += perturb * (s == 0 ? 1.f : -0.6f);
+      y[s][(s * 977 + 3) % amps].y += perturb * 0.5f;
+    }
+    std::vector<float2> owner_host(count * amps), mate_host(count * amps);
+    for (unsigned s = 0; s < count; ++s) {
+      std::copy(x[s].begin(), x[s].end(), owner_host.begin() + s * amps);
+      std::copy(y[s].begin(), y[s].end(), mate_host.begin() + s * amps);
+    }
+    DeviceFloat2 owners(count * amps), mates(count * amps);
+    owners.upload(owner_host);
+    mates.upload(mate_host);
+    compqsim::backend::hip::ConstComplexView owner_view{owners.data, nullptr, nullptr};
+    compqsim::backend::hip::ConstComplexView mate_view{mates.data, nullptr, nullptr};
+
+    Trial trial;
+    trial.reserve(count, count, amps, compqsim::WorkspaceLayout::kAoS);
+    compqsim::pauli_orbit::Mask mask{std::uint64_t(count) << b, 0, 0, true};
+    trial.configure(mask, 1, 0, 0, b, amps, compqsim::WorkspaceLayout::kAoS);
+    std::vector<compqsim::BlockId> owner_ids(count), mate_ids(count);
+    for (unsigned i = 0; i < count; ++i) {
+      owner_ids[i] = i;
+      mate_ids[i] = std::uint64_t(count) + i;
+    }
+    trial.observe(0, owner_ids.data(), count, owner_view, compqsim::WorkspaceLayout::kAoS,
+                  guard.stream);
+    REQUIRE(trial.observed(0));
+
+    const compqsim::stage_fidelity::CertifiedStageLimits limits{0.1L, 0.2L, 1.L, 1.L};
+    WindowBudgetLedger ledger;
+    ledger.begin_stage(limits, true);
+    ledger.begin_group(true);
+    std::vector<BlockQuality> owner_slice;
+    owner_slice.reserve(count);
+    for (unsigned s = 0; s < count; ++s)
+      owner_slice.push_back(reference_measure(x[s], xh[s]).quality);
+    auto owner_outputs = make_outputs(owner_ids, amps);
+    REQUIRE(ledger.settle(aggregate_of(owner_slice)));
+    CHECK(trial.finish_group(0, owner_outputs, owner_slice.data(), ledger) == 0);
+    ledger.commit();
+
+    trial.observe(1, mate_ids.data(), count, mate_view, compqsim::WorkspaceLayout::kAoS,
+                  guard.stream);
+    REQUIRE(trial.observed(1));
+    CHECK_FALSE(trial.exact_slot(0));
+    CHECK_FALSE(trial.exact_slot(count - 1));
+    for (unsigned s = 0; s < count; ++s) {
+      compqsim::hip_check(hipMemcpy(trial.storage_view(s).aos, xh[s].data(),
+                                    amps * sizeof(float2), hipMemcpyHostToDevice),
+                          "store decoded owner");
+    }
+    std::vector<std::array<unsigned, 3>> entries;
+    entries.reserve(count);
+    for (unsigned s = 0; s < count; ++s) entries.push_back({s, s, s});
+    REQUIRE(trial.measure_live(mate_view, compqsim::WorkspaceLayout::kAoS, entries,
+                               guard.stream));
+
+    ledger.begin_group(false);
+    std::vector<BlockQuality> mate_slice;
+    mate_slice.reserve(count);
+    for (unsigned s = 0; s < count; ++s)
+      mate_slice.push_back(reference_measure(y[s], y[s]).quality);
+    REQUIRE(ledger.settle(aggregate_of(mate_slice)));
+    auto mate_outputs = make_outputs(mate_ids, amps);
+    CHECK(trial.finish_group(1, mate_outputs, mate_slice.data(), ledger) == count);
+    for (const unsigned s : {0u, 127u, 128u, 255u, 256u, 383u, 511u}) {
+      CAPTURE(s);
+      check_quality_close(mate_slice[s], reference_measure(y[s], recon[s]),
+                          static_cast<long double>(amps));
+      CHECK(mate_outputs[s].meta.representation == Representation::kAlias);
+    }
   }
 }

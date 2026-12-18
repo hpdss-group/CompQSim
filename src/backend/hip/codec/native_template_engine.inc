@@ -54,10 +54,10 @@ struct TemplateEngine {
   TemplateEngine(std::size_t count, hipStream_t stream,
                  std::vector<compression::TemplateHintRecipe> template_hints,
                  unsigned amplitudes, WorkspaceLayout layout)
-      : queue(stream), logical(std::move(template_hints)), amplitudes_(amplitudes),
+      : queue(stream), amplitudes_(amplitudes),
         block_qubits_(pattern_wire::bits_of(amplitudes)),
         pattern_stride_(unsigned(pattern_wire::phase_packet_bytes(2, amplitudes))),
-        layout_(layout), phase(count),
+        layout_(layout), logical(std::move(template_hints)), phase(count),
         recipes(count), needed(count),
         decisions(count), reload_items(count), packets(count*pattern_stride_),
         faults(1), h_phase(count), h_recipes(count), h_needed(count), h_decisions(count),

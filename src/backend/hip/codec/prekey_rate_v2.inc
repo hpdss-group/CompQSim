@@ -124,10 +124,10 @@ struct RealPrekeyRoute {
   static constexpr unsigned span = 16;
 
   RealPrekeyRoute(std::size_t count, hipStream_t queue, unsigned amplitudes)
-      : queue(queue), amplitudes_(amplitudes), host_energy(span * count),
-        quotes(count * records), host_quotes(count * records),
-        energy_rows(span * count), probe_rows(count),
-        screen_partials(span * count * pattern::screen_detail::kTiles) {}
+      : energy_rows(span * count), probe_rows(count),
+        screen_partials(span * count * pattern::screen_detail::kTiles),
+        queue(queue), amplitudes_(amplitudes), host_energy(span * count),
+        quotes(count * records), host_quotes(count * records) {}
 
   static std::uint64_t device_bytes(std::size_t count) {
     return count * (records * sizeof(Chunk) +

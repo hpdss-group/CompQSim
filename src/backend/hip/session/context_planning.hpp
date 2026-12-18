@@ -85,18 +85,6 @@ inline bool plan_has_multigroup(const ExecutionPlan& plan, std::uint64_t block_q
   });
 }
 
-// 第二工作集决策的唯一实现:溢出保护与谓词注入同点定义。single_rank
-// 是装配层传入的会话资格(驱动仅单 rank 预计算后继组可达第二工作区),
-// 多 rank 不得分配,也不得在容量估算中计入。
-inline bool decide_second_bank(bool lossy, double fidelity_budget, bool multigroup,
-                               bool single_rank, std::uint64_t ws_bytes,
-                               std::uint64_t base_device,
-                               const std::function<bool(std::uint64_t)>& fits_total) {
-  return single_rank && lossy && fidelity_budget > 0.0 && multigroup &&
-         ws_bytes <= std::numeric_limits<std::uint64_t>::max() - base_device &&
-         fits_total(base_device + ws_bytes);
-}
-
 struct AliasWorkspaceRequirement {
   std::size_t slots = 0;           // 最大 trial 组槽数(元数据/归约部分量)
   std::size_t storage_blocks = 0;  // 解码缓冲区块数(跨组整组、组内批宽)

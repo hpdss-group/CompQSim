@@ -180,8 +180,12 @@ NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
   const std::uint32_t b = options.block_qubits ? options.block_qubits : 16;
   ExecutionPlan block;
   block.layout = StateLayout(b, b);
+  const std::uint64_t block_amplitudes = std::uint64_t{1} << b;
+  const std::uint64_t chunk_count = (block_amplitudes + (std::uint64_t{1} << 16) - 1) >> 16;
+  const std::size_t base_batch_blocks =
+      std::max<std::size_t>(1, backend::hip::PlanarCodec::kBaseBatchBlocks / chunk_count);
   const auto profile = context_planning::estimate_context_profile(
-      options, block, backend::hip::PlanarCodec::kBaseBatchBlocks, norm_audit, 1, nullptr);
+      options, block, base_batch_blocks, norm_audit, 1, nullptr);
   const auto fixed = profile.device_bytes(false) - profile.workspace_bytes;
   return {room > fixed ? room - fixed : 0,
           backend::hip::orbit_alias::Trial::estimate_device_bytes(

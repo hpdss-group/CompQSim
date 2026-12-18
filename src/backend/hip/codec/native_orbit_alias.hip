@@ -1,6 +1,7 @@
 #include "backend/hip/codec/native_orbit_alias.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 #include "backend/hip/codec/quality_reduction.hpp"
@@ -142,10 +143,18 @@ namespace {
 constexpr unsigned kThreads = 256;
 constexpr unsigned kSmallBatch = 16;
 constexpr unsigned kMaxTiles = 32;
+constexpr unsigned kMaxCompareRows = 128;
+constexpr unsigned kMaxReduceRows = 256;
 constexpr std::size_t kMetadataBytesPerBlock = sizeof(BlockId) + kMaxTiles * sizeof(unsigned);
 // 每槽归约部分量 + 质量结果 + 槽映射三元组(slots 容量口径,见 estimate)。
 constexpr std::size_t kQualityBytesPerSlot =
     kMaxTiles * sizeof(Reduction) + sizeof(QualityReduction) + 3 * sizeof(unsigned);
+
+unsigned checked_block_count(std::size_t blocks) {
+  if (blocks > std::numeric_limits<unsigned>::max())
+    throw std::invalid_argument("compqsim: orbit alias group exceeds the slot count limit");
+  return static_cast<unsigned>(blocks);
+}
 
 // Number of comparison tiles per slot for the actual block length: shrink
 // the shards with the block so small blocks (e.g. b=12) do not launch
@@ -166,30 +175,32 @@ static __global__ void compare(ConstComplexView owners, ConstComplexView mates,
                                const BlockId* owner_ids,
                                unsigned slot_xor, unsigned local_xor, std::uint64_t parity,
                                unsigned phase, unsigned mate_pivot, unsigned block_qubits,
-                               unsigned block_amplitudes, unsigned tiles, unsigned* equal) {
-  const unsigned slot = blockIdx.y;
+                               unsigned block_amplitudes, unsigned tiles, unsigned* equal,
+                               unsigned count) {
   const unsigned tile = blockIdx.x;
-  const auto flag = std::size_t(slot) * tiles + tile;
-  if (mate_pivot && !(slot & mate_pivot)) {
-    if (!threadIdx.x) equal[flag] = 0;
-    return;
-  }
   const auto tile_amplitudes = (block_amplitudes + tiles - 1) / tiles;
   const auto begin = std::size_t(tile) * tile_amplitudes;
   const auto end = std::min(begin + tile_amplitudes, std::size_t(block_amplitudes));
-  const auto owner = slot ^ slot_xor;
-  const auto first = std::size_t(owner) * block_amplitudes;
-  const auto second = std::size_t(slot) * block_amplitudes;
-  const auto base = std::uint64_t(owner_ids[owner]) << block_qubits;
-  unsigned mismatch = 0;
-  for (std::size_t i = begin + threadIdx.x; i < end; i += kThreads) {
-    const auto a = orbit_reload::detail::rotate(
-        load<OwnerLayout>(owners, first + i), base | i, parity, phase);
-    const auto b = load<MateLayout>(mates, second + (i ^ local_xor));
-    mismatch |= !same_scalar(a.x,b.x) || !same_scalar(a.y,b.y);
+  for (std::size_t slot = blockIdx.y; slot < count; slot += gridDim.y) {
+    const auto flag = slot * tiles + tile;
+    if (mate_pivot && !(slot & mate_pivot)) {
+      if (!threadIdx.x) equal[flag] = 0;
+      continue;
+    }
+    const auto owner = slot ^ slot_xor;
+    const auto first = owner * std::size_t(block_amplitudes);
+    const auto second = slot * std::size_t(block_amplitudes);
+    const auto base = std::uint64_t(owner_ids[owner]) << block_qubits;
+    unsigned mismatch = 0;
+    for (std::size_t i = begin + threadIdx.x; i < end; i += kThreads) {
+      const auto a = orbit_reload::detail::rotate(
+          load<OwnerLayout>(owners, first + i), base | i, parity, phase);
+      const auto b = load<MateLayout>(mates, second + (i ^ local_xor));
+      mismatch |= !same_scalar(a.x,b.x) || !same_scalar(a.y,b.y);
+    }
+    const auto different = __syncthreads_or(mismatch != 0);
+    if (!threadIdx.x) equal[flag] = !different;
   }
-  const auto different = __syncthreads_or(mismatch != 0);
-  if (!threadIdx.x) equal[flag] = !different;
 }
 
 template<WorkspaceLayout OwnerLayout, WorkspaceLayout MateLayout>
@@ -198,10 +209,11 @@ void launch_compare(ConstComplexView owners, ConstComplexView mates, const Block
                     unsigned phase, unsigned mate_pivot, unsigned block_qubits,
                     unsigned block_amplitudes, unsigned tiles, unsigned* equal,
                     hipStream_t stream, unsigned count) {
-  hipLaunchKernelGGL((compare<OwnerLayout, MateLayout>), dim3(tiles, count),
+  const unsigned rows = std::min(count, kMaxCompareRows);
+  hipLaunchKernelGGL((compare<OwnerLayout, MateLayout>), dim3(tiles, rows),
                      dim3(kThreads), 0, stream, owners, mates, owner_ids, slot_xor,
                      local_xor, parity, phase, mate_pivot, block_qubits, block_amplitudes,
-                     tiles, equal);
+                     tiles, equal, count);
 }
 
 // ---- 非精确实测:多槽批量两遍归约(设备端投影与残差,一次回读) ----
@@ -216,45 +228,48 @@ static __global__ void measure_partial(ConstComplexView owners, ConstComplexView
                                        unsigned local_xor, std::uint64_t parity,
                                        unsigned phase, unsigned block_qubits,
                                        unsigned block_amplitudes, unsigned tiles,
-                                       Reduction* partials) {
+                                       Reduction* partials, unsigned count) {
   __shared__ Reduction shared[kThreads];
-  const unsigned entry = blockIdx.y;
   const unsigned tile = blockIdx.x;
-  const auto mate_slot = slot_map[3 * entry];
-  const auto owner_slot = slot_map[3 * entry + 1];
-  const auto owner_offset = std::size_t(slot_map[3 * entry + 2]) * block_amplitudes;
   const auto tile_amplitudes = (block_amplitudes + tiles - 1) / tiles;
   const auto begin = std::size_t(tile) * tile_amplitudes;
   const auto end = std::min(begin + tile_amplitudes, std::size_t(block_amplitudes));
-  const auto base = std::uint64_t(owner_ids[owner_slot]) << block_qubits;
-  const auto mate_base = std::size_t(mate_slot) * block_amplitudes;
-  Reduction local{};
-  for (std::size_t i = begin + threadIdx.x; i < end; i += kThreads) {
-    const auto recon = orbit_reload::detail::rotate(
-        load<OwnerLayout>(owners, owner_offset + i), base | i, parity, phase);
-    const auto mate = load<MateLayout>(mates, mate_base + (i ^ local_xor));
-    if (!isfinite(recon.x) || !isfinite(recon.y) || !isfinite(mate.x) || !isfinite(mate.y)) {
-      ++local.flags[0];
-      continue;
+  for (std::size_t entry = blockIdx.y; entry < count; entry += gridDim.y) {
+    const auto mate_slot = slot_map[3 * entry];
+    const auto owner_slot = slot_map[3 * entry + 1];
+    const auto owner_offset = std::size_t(slot_map[3 * entry + 2]) * block_amplitudes;
+    const auto base = std::uint64_t(owner_ids[owner_slot]) << block_qubits;
+    const auto mate_base = std::size_t(mate_slot) * block_amplitudes;
+    Reduction local{};
+    for (std::size_t i = begin + threadIdx.x; i < end; i += kThreads) {
+      const auto recon = orbit_reload::detail::rotate(
+          load<OwnerLayout>(owners, owner_offset + i), base | i, parity, phase);
+      const auto mate = load<MateLayout>(mates, mate_base + (i ^ local_xor));
+      if (!isfinite(recon.x) || !isfinite(recon.y) || !isfinite(mate.x) || !isfinite(mate.y)) {
+        ++local.flags[0];
+        continue;
+      }
+      const double ar = double(mate.x), ai = double(mate.y);
+      const double br = double(recon.x), bi = double(recon.y);
+      local.value[0] += ar * ar + ai * ai;
+      local.value[1] += br * br + bi * bi;
+      local.value[2] += ar * br + ai * bi;
+      local.value[3] += ar * bi - ai * br;
+      const double re = br - ar, im = bi - ai;
+      local.value[4] += re * re + im * im;
     }
-    const double ar = double(mate.x), ai = double(mate.y);
-    const double br = double(recon.x), bi = double(recon.y);
-    local.value[0] += ar * ar + ai * ai;
-    local.value[1] += br * br + bi * bi;
-    local.value[2] += ar * br + ai * bi;
-    local.value[3] += ar * bi - ai * br;
-    const double re = br - ar, im = bi - ai;
-    local.value[4] += re * re + im * im;
+    finish_partial(local, shared, partials + entry * tiles);
+    __syncthreads();
   }
-  finish_partial(local, shared, partials + std::size_t(entry) * tiles);
 }
 
 static __global__ void measure_project(const Reduction* partials, unsigned tiles,
-                                       QualityReduction* qualities) {
+                                       QualityReduction* qualities, unsigned count) {
   __shared__ Reduction shared[kThreads];
-  const unsigned entry = blockIdx.y;
-  project_partials(partials + std::size_t(entry) * tiles, tiles,
-                   qualities + entry, shared);
+  for (std::size_t entry = blockIdx.y; entry < count; entry += gridDim.y) {
+    project_partials(partials + entry * tiles, tiles, qualities + entry, shared);
+    __syncthreads();
+  }
 }
 
 template<WorkspaceLayout OwnerLayout, WorkspaceLayout MateLayout>
@@ -264,44 +279,47 @@ static __global__ void measure_residual(ConstComplexView owners, ConstComplexVie
                                         unsigned phase, unsigned block_qubits,
                                         unsigned block_amplitudes, unsigned tiles,
                                         const QualityReduction* qualities,
-                                        Reduction* partials) {
+                                        Reduction* partials, unsigned count) {
   __shared__ Reduction shared[kThreads];
-  const unsigned entry = blockIdx.y;
   const unsigned tile = blockIdx.x;
-  Reduction local{};
-  const auto& quality = qualities[entry];
-  if (!quality.sums.flags[0]) {
-    const auto mate_slot = slot_map[3 * entry];
-    const auto owner_slot = slot_map[3 * entry + 1];
-    const auto owner_offset = std::size_t(slot_map[3 * entry + 2]) * block_amplitudes;
-    const auto tile_amplitudes = (block_amplitudes + tiles - 1) / tiles;
-    const auto begin = std::size_t(tile) * tile_amplitudes;
-    const auto end = std::min(begin + tile_amplitudes, std::size_t(block_amplitudes));
-    const auto base = std::uint64_t(owner_ids[owner_slot]) << block_qubits;
-    const auto mate_base = std::size_t(mate_slot) * block_amplitudes;
-    const double cr = quality.projection[0];
-    const double ci = quality.projection[1];
-    for (std::size_t i = begin + threadIdx.x; i < end; i += kThreads) {
-      const auto recon = orbit_reload::detail::rotate(
-          load<OwnerLayout>(owners, owner_offset + i), base | i, parity, phase);
-      const auto mate = load<MateLayout>(mates, mate_base + (i ^ local_xor));
-      const double ar = double(mate.x), ai = double(mate.y);
-      const double rr = double(recon.x) - (cr * ar - ci * ai);
-      const double ri = double(recon.y) - (cr * ai + ci * ar);
-      local.value[0] += rr * rr + ri * ri;
-      local.value[1] += ar * rr + ai * ri;
-      local.value[2] += ar * ri - ai * rr;
+  const auto tile_amplitudes = (block_amplitudes + tiles - 1) / tiles;
+  const auto begin = std::size_t(tile) * tile_amplitudes;
+  const auto end = std::min(begin + tile_amplitudes, std::size_t(block_amplitudes));
+  for (std::size_t entry = blockIdx.y; entry < count; entry += gridDim.y) {
+    Reduction local{};
+    const auto& quality = qualities[entry];
+    if (!quality.sums.flags[0]) {
+      const auto mate_slot = slot_map[3 * entry];
+      const auto owner_slot = slot_map[3 * entry + 1];
+      const auto owner_offset = std::size_t(slot_map[3 * entry + 2]) * block_amplitudes;
+      const auto base = std::uint64_t(owner_ids[owner_slot]) << block_qubits;
+      const auto mate_base = std::size_t(mate_slot) * block_amplitudes;
+      const double cr = quality.projection[0];
+      const double ci = quality.projection[1];
+      for (std::size_t i = begin + threadIdx.x; i < end; i += kThreads) {
+        const auto recon = orbit_reload::detail::rotate(
+            load<OwnerLayout>(owners, owner_offset + i), base | i, parity, phase);
+        const auto mate = load<MateLayout>(mates, mate_base + (i ^ local_xor));
+        const double ar = double(mate.x), ai = double(mate.y);
+        const double rr = double(recon.x) - (cr * ar - ci * ai);
+        const double ri = double(recon.y) - (cr * ai + ci * ar);
+        local.value[0] += rr * rr + ri * ri;
+        local.value[1] += ar * rr + ai * ri;
+        local.value[2] += ar * ri - ai * rr;
+      }
     }
+    finish_partial(local, shared, partials + entry * tiles);
+    __syncthreads();
   }
-  finish_partial(local, shared, partials + std::size_t(entry) * tiles);
 }
 
 static __global__ void measure_reduce_tail(const Reduction* partials, unsigned tiles,
-                                           QualityReduction* qualities) {
+                                           QualityReduction* qualities, unsigned count) {
   __shared__ Reduction shared[kThreads];
-  const unsigned entry = blockIdx.y;
-  reduce_final_partials(partials + std::size_t(entry) * tiles, tiles,
-                        &qualities[entry].tail, shared);
+  for (std::size_t entry = blockIdx.y; entry < count; entry += gridDim.y) {
+    reduce_final_partials(partials + entry * tiles, tiles, &qualities[entry].tail, shared);
+    __syncthreads();
+  }
 }
 
 compression::BlockQuality unpack_measured(const QualityReduction& measured) {
@@ -329,12 +347,16 @@ Trial::~Trial() { release(); }
 std::size_t Trial::estimate_device_bytes(std::size_t slots,
                                          std::size_t storage_blocks,
                                          std::size_t block_amplitudes) {
+  static_cast<void>(checked_block_count(slots));
+  static_cast<void>(checked_block_count(storage_blocks));
   return slots * (kMetadataBytesPerBlock + kQualityBytesPerSlot) +
          storage_blocks * block_amplitudes * sizeof(float2);
 }
 
 void Trial::reserve(std::size_t slots, std::size_t storage_blocks,
                     std::size_t block_amplitudes, WorkspaceLayout layout) {
+  if (slots) static_cast<void>(checked_block_count(slots));
+  if (storage_blocks) static_cast<void>(checked_block_count(storage_blocks));
   block_amplitudes_ = block_amplitudes;
   layout_ = layout;
   if (slots) ensure_metadata(static_cast<unsigned>(slots));
@@ -475,6 +497,8 @@ bool Trial::measure_live(ConstComplexView mates, WorkspaceLayout mate_layout,
             "copy orbit alias measure slots");
   const unsigned tiles = tiles_for(block_amplitudes_);
   const unsigned count = static_cast<unsigned>(entries.size());
+  const unsigned tile_rows = std::min(count, kMaxCompareRows);
+  const unsigned reduce_rows = std::min(count, kMaxReduceRows);
   auto* partials = static_cast<Reduction*>(partials_);
   auto* qualities = static_cast<QualityReduction*>(qualities_);
   ConstComplexView owners;
@@ -489,22 +513,23 @@ bool Trial::measure_live(ConstComplexView mates, WorkspaceLayout mate_layout,
     (void)tag;
     static constexpr auto OwnerLayout = decltype(owner_tag)::value;
     static constexpr auto MateLayout = decltype(mate_tag)::value;
-    hipLaunchKernelGGL((measure_partial<OwnerLayout, MateLayout>), dim3(tiles, count),
+    hipLaunchKernelGGL((measure_partial<OwnerLayout, MateLayout>), dim3(tiles, tile_rows),
                        dim3(kThreads), 0, stream, owners, mates, device_ids_, slot_map_,
                        local_xor_, mask_.parity, static_cast<unsigned>(mask_.phase),
-                       block_qubits_, static_cast<unsigned>(block_amplitudes_), tiles, partials);
+                       block_qubits_, static_cast<unsigned>(block_amplitudes_), tiles, partials,
+                       count);
     hip_check(hipGetLastError(), "measure orbit alias partials");
-    hipLaunchKernelGGL(measure_project, dim3(1, count), dim3(kThreads), 0, stream,
-                       partials, tiles, qualities);
+    hipLaunchKernelGGL(measure_project, dim3(1, reduce_rows), dim3(kThreads), 0, stream,
+                       partials, tiles, qualities, count);
     hip_check(hipGetLastError(), "project orbit alias moments");
-    hipLaunchKernelGGL((measure_residual<OwnerLayout, MateLayout>), dim3(tiles, count),
+    hipLaunchKernelGGL((measure_residual<OwnerLayout, MateLayout>), dim3(tiles, tile_rows),
                        dim3(kThreads), 0, stream, owners, mates, device_ids_, slot_map_,
                        local_xor_, mask_.parity, static_cast<unsigned>(mask_.phase),
                        block_qubits_, static_cast<unsigned>(block_amplitudes_), tiles,
-                       qualities, partials);
+                       qualities, partials, count);
     hip_check(hipGetLastError(), "measure orbit alias residuals");
-    hipLaunchKernelGGL(measure_reduce_tail, dim3(1, count), dim3(kThreads), 0, stream,
-                       partials, tiles, qualities);
+    hipLaunchKernelGGL(measure_reduce_tail, dim3(1, reduce_rows), dim3(kThreads), 0, stream,
+                       partials, tiles, qualities, count);
     hip_check(hipGetLastError(), "reduce orbit alias residuals");
   };
   if (layout_ == WorkspaceLayout::kAoS && mate_layout == WorkspaceLayout::kAoS)

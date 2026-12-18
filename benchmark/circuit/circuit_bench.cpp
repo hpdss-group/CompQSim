@@ -176,7 +176,6 @@ int main(int argc, char** argv) {
       return fail_uniform("config_error", std::string("options: ") + e.what());
     }
     const std::size_t effective_b = resolved.block_qubits;
-    const std::size_t effective_g = resolved.group_qubits;
     if (uses_reference && (n > 32 ||
         (n > 24 && (args.state_format != "binary-fp64" || session.size != 1)))) {
       return fail_uniform("config_error",
@@ -222,9 +221,10 @@ int main(int argc, char** argv) {
 
     if (rank == 0) {
       std::fprintf(stderr,
-                   "[circuit_bench] profile=%s n=%zu ops=%zu b=%zu g=%zu "
+                   "[circuit_bench] profile=%s n=%zu ops=%zu b=%zu requested_g=%zu "
                    "budget=%s warmup=%u repeats=%u verify=%s\n",
-                   args.fidelity_profile.c_str(), n, circuit.ops.size(), effective_b, effective_g,
+                   args.fidelity_profile.c_str(), n, circuit.ops.size(), effective_b,
+                   args.group_qubits,
                    fmt_g(args.fidelity_budget).c_str(), args.warmup, args.repeats, args.verify.c_str());
     }
 
@@ -380,7 +380,7 @@ int main(int argc, char** argv) {
                     args.verify == "none" ? nullptr : &verify_result,
                     have_stats ? &last_stats : nullptr,
                     effective_b,
-                    effective_g,
+                    have_stats ? last_stats.group_qubit_limit : resolved.group_qubits,
                     reference_sha,
                     reference_parse_ms};
       ctx.compression_config = compression_config;

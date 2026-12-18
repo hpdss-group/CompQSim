@@ -85,32 +85,33 @@ __global__ __launch_bounds__(TPB) void shared_rate_v2_probe(const float2* source
   if (!threadIdx.x) output[ix]={bytes,1u};
 }
 
-// Per-block form of the shared-rate choice: one block at a time, on the
-// same capped estimates. A block with any imaginary component, no live
-// scalars, or an invalid probe row never prefers Real; other blocks in
-// the same window are judged independently.
-inline bool block_prefers_real(const pattern::BlockFeatures& row,
+// Window-level shared-rate choice over eligible pure-real rows (generalized
+// to any Geometry g): prevents fragmenting a pure-real window into tiny
+// per-block Real runs followed by a redundant Generic pass.
+inline bool window_prefers_real(const std::vector<pattern::BlockFeatures>& rows,
+    unsigned blocks,
     const compqsim::backend::hip::native_codec::detail::RealRouteChunk* quotes,
     real::Geometry g) {
+  constexpr auto records=compqsim::backend::hip::native_codec::detail::real_route_records;
   constexpr auto samples=compqsim::backend::hip::native_codec::detail::real_route_samples;
-  if (!row.active_components || !row.is_real) return false;
   const double scale=double(g.chunks)/double(samples);
   const unsigned stock_header=16u+2u*(2u*g.amplitudes/4096u);
   const std::uint64_t stock_cap=2ull*g.block_bytes;
-  double real_est=g.header_bytes,stock_est=stock_header;
-  for (unsigned j=0;j<samples;++j) {
-    const auto* probe=quotes+3u*j;
-    if (!probe[0].valid || !probe[1].valid || !probe[2].valid || probe[0].bytes>=CS) {
-      return false;
+  std::uint64_t real_total=0,stock_total=0;
+  for (unsigned i=0;i<blocks && i<rows.size();++i) {
+    if (!rows[i].active_components || !rows[i].is_real) continue;
+    double real_est=g.header_bytes,stock_est=stock_header;
+    for (unsigned j=0;j<samples;++j) {
+      const auto* probe=quotes+std::size_t(i)*records+3u*j;
+      if (!probe[0].valid || !probe[1].valid || !probe[2].valid || probe[0].bytes>=CS)
+        return false;
+      real_est+=scale*probe[0].bytes;
+      stock_est+=scale*(probe[1].bytes+probe[2].bytes);
     }
-    real_est+=scale*probe[0].bytes;
-    stock_est+=scale*(probe[1].bytes+probe[2].bytes);
+    real_total+=std::min<std::uint64_t>(std::uint64_t(real_est),g.block_bytes);
+    stock_total+=std::min<std::uint64_t>(std::uint64_t(stock_est),stock_cap);
   }
-  const auto real_capped=std::min<std::uint64_t>(std::uint64_t(real_est),g.block_bytes);
-  const auto stock_capped=std::min<std::uint64_t>(std::uint64_t(stock_est),stock_cap);
-  // Compare the two estimates on a common scale. A one-bit-per-active-slot
-  // Real preference can hide the entire actual benefit of a good stock grid.
-  return real_capped && real_capped<stock_capped;
+  return real_total>0 && real_total<stock_total;
 }
 
 
@@ -232,8 +233,10 @@ struct RealPrekeyRoute {
     pinned::check(hipStreamSynchronize(queue));
     std::vector<char> selected(blocks, 0);
     const auto g = real::geometry_for(amplitudes_);
-    for (unsigned i = 0; i < blocks && i < rows.size(); ++i)
-      selected[i] = block_prefers_real(rows[i], host_quotes.data() + std::size_t(i) * records, g);
+    if (window_prefers_real(rows, blocks, host_quotes.data(), g)) {
+      for (unsigned i = 0; i < blocks && i < rows.size(); ++i)
+        selected[i] = char(rows[i].active_components && rows[i].is_real);
+    }
     return selected;
   }
 

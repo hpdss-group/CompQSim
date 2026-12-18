@@ -312,14 +312,26 @@
         return candidate.preview.has_value();
       };
       // 4) 固定阶梯(线性,无迭代重试):
-      //    a. 首轮备齐 need_generic 后重算首选并整窗认证;
+      //    a. 首轮备齐 need_generic 后重算首选并整窗认证;非零槽皆已打包
+      //       kReal 候选的纯 Real 窗口跳过首轮冗余 Generic 编码直接认证,
+      //       混含 Template/Complex 槽的窗口仍走首轮 Generic 比价,纯
+      //       Real 认证失败时步骤 b 仍回落 Generic;
       //    b. 失败且首选含 Real:替代 Generic 已齐则直接复用(零重备),
       //       缺替代则按「首选 Generic 槽 ∪ 首选 Real 槽」恰重备一轮
       //       (丢弃旧批后刷新全部将被消费的 Generic 事实),胜出
       //       Zero/Template 以外部恒等矩参与认证,再以 Real→Planar
       //       认证;无 Real 槽跳过本步;
       //    c. 仍失败落 Raw 变换(胜出结构槽保持,其余转 Raw)。
-      if (any_need_generic()) {
+      bool has_real_slot=false;
+      bool pure_real_window=true;
+      for (std::size_t i=0;i<blocks;++i) {
+        if (!slots[i].structure) { pure_real_window=false; break; }
+        const auto src=slots[i].structure->source;
+        if (src==compression::SlotSource::kReal) has_real_slot=true;
+        else if (src!=compression::SlotSource::kZero) { pure_real_window=false; break; }
+      }
+      pure_real_window=pure_real_window && has_real_slot;
+      if (!pure_real_window && any_need_generic()) {
         prepare_generic(plan.need_generic);
         plan=compression::preferred_plan(slots,amplitudes);
       }

@@ -4,7 +4,8 @@
 // Raw 恒等编解码零额外设备缓冲)、有界 pinned staging。持久块存储不在
 // 本类型 —— MemoryManager 管理编码载荷的本地存储。
 //
-// 三段完成条件(资源生命周期契约,v1 在边界同步,不实现状态机):
+// 三段完成条件(资源生命周期契约;同步 persist 返回即就绪,异步 persist
+// 经 poll_persists 的事件查询推进至落定):
 //   输入完成 = 本组全部旧载荷上传完毕(旧 Host 输入缓冲可释放);
 //   长度完成 = 本组全部新编码长度可读(Host 可按实际长度安排输出);
 //   载荷完成 = 本组全部新载荷 persist 完毕(可提交新块,设备输出缓冲可复用)。
@@ -27,12 +28,13 @@
 #include "backend/query_context.hpp"
 #include "compqsim/options.hpp"
 #include "compqsim/result.hpp"
-#include "compression/alias_selection.hpp"
+#include "compression/quality/alias_selection.hpp"
 #include "compression/block_format.hpp"
 #include "compression/compression_env.hpp"
 #include "compression/error_control.hpp"
 #include "compression/stage_fidelity.hpp"
 #include "compression/numeric_bound.hpp"
+#include "core/schedule_math.hpp"
 #include "planner/execution_plan.hpp"
 
 namespace compqsim {
@@ -43,6 +45,9 @@ struct NativePlanLimits {
   std::uint64_t usable;  // after fixed scratch, before banks, aliases and packets
   std::size_t metadata_per_block;
   std::size_t reload_per_block = 0;
+  double exchange_multiplier = 1.;  // inter-rank MPI transfer cost relative to local PCIe spill
+  double inter_node_exchange_multiplier = 4.;  // inter-node MPI transfer cost relative to local PCIe spill
+  std::shared_ptr<const ClusterTopology> topology;
 
   unsigned group_cap() const {
     // Search ceiling only. Check actual banks and alias storage for each cut.
@@ -55,8 +60,6 @@ struct NativePlanLimits {
 NativePlanLimits native_plan_limits(const Options& options, bool norm_audit);
 std::uint64_t native_stage_traffic(const Stage& stage, const StateLayout& layout,
                                    std::uint64_t prior_mixing);
-
-namespace pauli_orbit { struct Mask; }
 
 // 显式编码结果:persist 系列的唯一输入。载荷来源(设备侧)保证存活至
 // persist 的最后一次读取完成;同一执行槽位至多一个未消费的临时编码
@@ -74,8 +77,11 @@ struct CompressionStageConfig {
   std::size_t held_blocks = 0;
   std::uint64_t blocks_per_group = 0;
   int rank_count = 1;
+  // 本阶段执行几何(质量切片下标公式来源);未设(ranks==0)时由上下文按
+  // 普通调度以 rank_count 合成,兼容不经驱动的直接调用方。
+  StageSchedule schedule;
   bool exact = true;
-  compression::WindowOffer offer;
+  stage_fidelity::StructureOffer offer{0., 1., 1.};
   stage_fidelity::AffineOffer affine;
   double energy_lower_bound = 0.;
   std::uint64_t amplitudes = 0;
@@ -84,12 +90,11 @@ struct CompressionStageConfig {
 };
 
 // Compression orchestration counters, readable without parsing log output.
-// stock_*/structure_rejected count since the last take_trial_quality()
+// stock_* count since the last take_trial_quality()
 // (that call resets them); budget_windows is the stage-cumulative ledger
 // commit count.
 struct CompressionCounters {
   std::uint64_t budget_windows = 0;
-  std::uint64_t structure_rejected = 0;
   std::uint64_t stock_prepared = 0;
   std::uint64_t stock_committed = 0;
   std::uint64_t stock_discarded = 0;
@@ -182,24 +187,18 @@ class ExecutionContext : public QueryContext {
                                            std::uint64_t, std::uint64_t) {}
   virtual void observe_orbit_alias_group(std::uint64_t, const BlockId*, std::size_t) {}
   // Returns the number of installed OrbitAlias replacements (Zero replacements
-  // are not aliases).
+  // are not aliases). owner_blocks(可空,executed 组恒非空)为每槽 Owner 包:
+  // 配对组取已发布 Owner、组内取本组输出,上下文据此解码实测。
   virtual std::size_t finalize_orbit_alias_group(
-      std::uint64_t, std::vector<compression::CompressedBlock>&) {
+      std::uint64_t, std::vector<compression::CompressedBlock>&,
+      const compression::CompressedBlock* const* = nullptr) {
     return 0;
   }
-  // Cross-card aliases created in an earlier stage keep their owner packet in
+  // Aliases created in an earlier stage keep their owner packet in
   // this context until the aliases are consumed by the next stage.
-  virtual void configure_cross_card_alias(bool) {}
   virtual void replace_remote_alias_owners(std::vector<compression::CompressedBlock>) {}
   virtual const compression::CompressedBlock* remote_alias_owner(BlockId) const {
     return nullptr;
-  }
-  // Re-certify the whole group against its saved incoming balance after
-  // replacing selected slots with measured cross-card alias candidates.
-  virtual std::size_t finalize_cross_card_alias_group(
-      std::uint64_t, std::vector<compression::CompressedBlock>&,
-      const std::vector<compression::AliasProposal>&) {
-    return 0;
   }
   // apply_orbit_alias 见 QueryContext。
   virtual std::size_t orbit_alias_batch_width() const { return 1; }
@@ -246,13 +245,14 @@ struct ContextMemoryEstimate {
 };
 
 // 容量估算的显式快照(由调用方在确定时点采集,估算函数本身不查全局状态):
-// 设备已绑定 → room = 已配置总预算 − 不可回收占用(无预算时为无限);
+// 设备已绑定 → room = 已配置总预算 − 当前占用(无预算时为无限);
 // 设备未绑定(自动设备预检)→ room = 已配置总预算本身(合法性上界,
 // 占用未知,不得以设备 0 的占用冒充);Host room 同理(与设备无关,恒可测)。
 struct ContextMemorySnapshot {
   std::uint64_t device_room_bytes = std::numeric_limits<std::uint64_t>::max();
   std::uint64_t host_room_bytes = std::numeric_limits<std::uint64_t>::max();
-  // 后端按本地组数判定第二工作区资格,不自行读取 MPI 状态。
+  // 会话 rank 数:第二工作区(双缓冲)仅单 rank 后继预计算可达,多 rank
+  // 估算不得计入,由装配层从执行会话显式传入(后端不读取 MPI 状态)。
   std::size_t rank_count = 1;
 };
 ContextMemoryEstimate estimate_context_memory(

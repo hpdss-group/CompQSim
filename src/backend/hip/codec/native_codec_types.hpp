@@ -12,7 +12,7 @@ namespace compqsim::backend::hip {
 // any zero real, zero imaginary, active real and active imaginary.
 struct NativeInputStats {
   double norm;
-  unsigned imag, live, viable, support_flags, dominant;
+  unsigned live, support_flags;
 };
 
 struct PlanarEncodeStats {

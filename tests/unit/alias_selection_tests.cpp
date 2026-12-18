@@ -8,9 +8,9 @@
 #include <stdexcept>
 #include <vector>
 
-#include "compression/alias_selection.hpp"
+#include "compression/quality/alias_selection.hpp"
 #include "compression/block_format.hpp"
-#include "compression/window_budget_ledger.hpp"
+#include "compression/quality/budget_ledger.hpp"
 #include "memory/memory_manager.hpp"
 
 namespace {
@@ -51,7 +51,7 @@ std::vector<CompressedBlock> make_outputs(std::size_t count) {
   auto& manager = compqsim::memory::MemoryManager::instance();
   for (std::size_t i = 0; i < count; ++i) {
     outputs[i].id = static_cast<compqsim::BlockId>(i);
-    outputs[i].meta.codec = "native";
+    outputs[i].meta.representation = compqsim::compression::Representation::kQuantized;
     outputs[i].meta.amplitude_count = 1024;
     outputs[i].meta.payload_len = 100;
     // 真实载荷租约(填充哨兵字节):非法提案路径须证明首项载荷仍可读不变。
@@ -98,10 +98,10 @@ TEST_CASE("alias apply: whole-group accept installs and recertifies from incomin
   CHECK(result.aliases == 1);
   CHECK(result.zeroes == 0);
   CHECK(result.saved_bytes == 50);
-  CHECK(outputs[1].meta.codec == compqsim::compression::kCodecOrbitAlias);
+  CHECK(outputs[1].meta.representation == compqsim::compression::Representation::kAlias);
   CHECK(outputs[1].meta.payload_len == 0);
   CHECK(ledger.balance() > 0.L);  // exact 聚合赚额度,且从 incoming=0 重认证
-  CHECK(outputs[0].meta.codec == "native");
+  CHECK(outputs[0].meta.representation == compqsim::compression::Representation::kQuantized);
 }
 
 TEST_CASE("alias apply: zero replacement installs the zero codec", "[alias-selection]") {
@@ -121,7 +121,7 @@ TEST_CASE("alias apply: zero replacement installs the zero codec", "[alias-selec
   CHECK(result.applied == 1);
   CHECK(result.aliases == 0);
   CHECK(result.zeroes == 1);
-  CHECK(outputs[0].meta.codec == compqsim::compression::kCodecZero);
+  CHECK(outputs[0].meta.representation == compqsim::compression::Representation::kZero);
   CHECK(outputs[0].meta.payload_len == 0);
 }
 
@@ -141,7 +141,7 @@ TEST_CASE("alias apply: budget rejection keeps the ordinary encoding", "[alias-s
       outputs, slice.data(), {proposal}, ledger);
   CHECK(result.missed);
   CHECK(!result.accepted);
-  CHECK(outputs[1].meta.codec == "native");
+  CHECK(outputs[1].meta.representation == compqsim::compression::Representation::kQuantized);
   CHECK(outputs[1].meta.payload_len == 100);
   CHECK(ledger.balance() == 0.L);
   CHECK(slice[1].moments.e == 0.0);
@@ -152,8 +152,8 @@ TEST_CASE("alias apply: illegal proposals throw before any mutation", "[alias-se
   ledger.begin_stage(test_limits(), true);
   auto unchanged = [](const std::vector<CompressedBlock>& outputs,
                       const std::vector<BlockQuality>& slice, long double balance) {
-    return outputs[0].meta.codec == "native" && outputs[0].meta.payload_len == 100 &&
-           outputs[1].meta.codec == "native" && outputs[1].meta.payload_len == 100 &&
+    return outputs[0].meta.representation == compqsim::compression::Representation::kQuantized && outputs[0].meta.payload_len == 100 &&
+           outputs[1].meta.representation == compqsim::compression::Representation::kQuantized && outputs[1].meta.payload_len == 100 &&
            slice[0].moments.e == 0.0 && slice[1].moments.e == 0.0 && balance == 0.L;
   };
   // 首项合法、末项自指:旧逐个替换实现会先装首项;此处至多一项不得落盘。
@@ -274,7 +274,7 @@ TEST_CASE("alias apply and settle require an active group credit", "[alias-selec
   CHECK_THROWS_AS(ledger.commit(), std::logic_error);
   CHECK_THROWS_AS(apply_alias(outputs, slice.data(), {proposal}, ledger),
                   std::logic_error);
-  CHECK(outputs[1].meta.codec == "native");
+  CHECK(outputs[1].meta.representation == compqsim::compression::Representation::kQuantized);
   CHECK(outputs[1].meta.payload_len == 100);
   CHECK(ledger.balance() == 0.L);
   CHECK(slice[1].moments.e == 0.0);
@@ -284,13 +284,13 @@ TEST_CASE("alias apply and settle require an active group credit", "[alias-selec
   REQUIRE(ledger.settle(moments_of(1.L, 1.L, 0.L)));
   const auto result = apply_alias(outputs, slice.data(), {proposal}, ledger);
   REQUIRE(result.accepted);
-  CHECK(outputs[1].meta.codec == compqsim::compression::kCodecOrbitAlias);
+  CHECK(outputs[1].meta.representation == compqsim::compression::Representation::kAlias);
   ledger.commit();
   auto outputs2 = make_outputs(2);
   std::vector<BlockQuality> slice2(2, exact_quality());
   CHECK_THROWS_AS(apply_alias(outputs2, slice2.data(), {proposal}, ledger),
                   std::logic_error);
-  CHECK(outputs2[1].meta.codec == "native");
+  CHECK(outputs2[1].meta.representation == compqsim::compression::Representation::kQuantized);
 }
 
 TEST_CASE("group commit is single-use and bound to the active group", "[alias-selection]") {
@@ -382,6 +382,49 @@ TEST_CASE("alias replacement is single-install per group", "[alias-selection][le
                   std::logic_error);
   CHECK_THROWS_AS(ledger.settle(moments_of(1.L, 1.L, 0.L)), std::logic_error);
   CHECK(ledger.balance() == balance_after);
-  CHECK(outputs[1].meta.codec == compqsim::compression::kCodecOrbitAlias);
+  CHECK(outputs[1].meta.representation == compqsim::compression::Representation::kAlias);
+  CHECK(payload_intact(outputs[0]));
+}
+
+TEST_CASE("alias apply aggregates replaced baseline slice before install", "[alias-selection]") {
+  using namespace compqsim::compression;
+  auto outputs = make_outputs(3);
+  std::vector<BlockQuality> slice(3, exact_quality());
+  slice[1].moments.e = 0.25;  // 基线普通编码质量
+  WindowBudgetLedger ledger;
+  ledger.begin_stage(test_limits(), true);
+  ledger.begin_group(false);
+  AliasProposal proposal;
+  proposal.slot = 1;
+  proposal.quality = exact_quality();
+  proposal.quality.moments.e = 0.05;  // 别名重建实测质量(优于基线)
+  proposal.replacement = OrbitAliasParams{0, 0, 0, 0};
+  proposal.saved_bytes = 10;
+  const auto result = apply_alias(outputs, slice.data(), {proposal}, ledger);
+  REQUIRE(result.accepted);
+  CHECK(result.aliases == 1);
+  // 切片只替换被提案槽,其余基线质量原样保留(聚合的写回面)。
+  CHECK(slice[1].moments.e == 0.05);
+  CHECK(slice[0].moments.e == 0.0);
+  CHECK(slice[2].moments.e == 0.0);
+  CHECK(outputs[1].meta.representation == compqsim::compression::Representation::kAlias);
+  // 空提案不安装、不抛错。
+  WindowBudgetLedger ledger2;
+  ledger2.begin_stage(test_limits(), true);
+  ledger2.begin_group(false);
+  const auto empty = apply_alias(outputs, slice.data(), {}, ledger2);
+  CHECK_FALSE(empty.accepted);
+  CHECK_FALSE(empty.missed);
+  // 非法描述符在修改前抛错(越界/乱序),与安装入口同口径。
+  WindowBudgetLedger ledger3;
+  ledger3.begin_stage(test_limits(), true);
+  ledger3.begin_group(false);
+  AliasProposal bad = proposal;
+  bad.slot = 3;
+  CHECK_THROWS_AS(apply_alias(outputs, slice.data(), {bad}, ledger3), std::logic_error);
+  AliasProposal first = proposal;
+  first.slot = 0;
+  CHECK_THROWS_AS(apply_alias(outputs, slice.data(), {proposal, first}, ledger3),
+                  std::logic_error);
   CHECK(payload_intact(outputs[0]));
 }

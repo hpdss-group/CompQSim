@@ -2,7 +2,6 @@
 #include "batch_backend.hpp"
 #include "dither_grid.hpp"
 #include "preview_moments.hpp"
-#include "rate_probe.hpp"
 
 #include <hip/hip_runtime.h>
 #include <cfloat>
@@ -236,7 +235,8 @@ __launch_bounds__(kDirectoryWidth* detail::batch_rice_groups* kVerifyLanes) void
       // Positive extents and exact total imply every prefix fits in stored.
       const bool valid = !prefix.invalid() && any_rice == tagged &&
           stored >= frame && stored <= frame + bytes && frame + int(prefix.sum & kSizeMask) == stored &&
-          (shifted ? (unsigned(header[0]) & detail::dgrid_bytes_mask) == unsigned(bytes)
+          (shifted ? (unsigned(header[0]) & detail::dgrid_bytes_mask) ==
+                         (unsigned(bytes) & detail::dgrid_bytes_mask)
                    : header[0] == static_cast<unsigned long long>(bytes)) &&
           eb >= FLT_MIN && eb <= FLT_MAX / 2 &&
           (required_bound == 0.0 || double(eb) == required_bound);
@@ -267,18 +267,22 @@ __launch_bounds__(kDirectoryWidth* detail::batch_rice_groups* kVerifyLanes) void
 
 }  // namespace
 
-void detail::submit_resident(const detail::ResidentBatch& batch, unsigned count, float* output,
-                             detail::ResidentScratch* scratch, int* reported, hipStream_t stream) {
+void detail::submit_resident(const detail::ResidentBatch& batch, unsigned count, int bytes,
+                             float* output, detail::ResidentScratch* scratch, int* reported,
+                             hipStream_t stream) {
   constexpr unsigned threads = kDirectoryWidth * detail::batch_rice_groups * kVerifyLanes;
-  static_assert(detail::resident_chunks == kDirectoryWidth);
+  static_assert(detail::resident_max_chunks == kDirectoryWidth);
+  const int chunks = chunks_for(bytes);
+  if (bytes <= 0 || bytes > detail::resident_max_bytes || chunks > detail::resident_max_chunks)
+    throw std::invalid_argument("Unsupported resident native FP32 packet geometry");
   PacketLengths sizes{};
   for (unsigned i = 0; i < count; ++i)
     sizes.values[i] = batch.sizes[i];
   check_packet<detail::BatchPacketBounds><<<count, threads, 0, stream>>>(
-      batch.packets, 0, detail::resident_bytes, detail::resident_chunks, sizes, scratch->offsets,
+      batch.packets, 0, bytes, chunks, sizes, scratch->offsets,
       scratch->status, reported, scratch->descriptors, batch.bounds);
   checked(hipGetLastError());
-  detail::decode_resident(batch.packets, count, output, scratch, reported, stream);
+  detail::decode_resident(batch.packets, count, bytes, output, scratch, reported, stream);
 }
 
 std::size_t BatchCodecF32::packet_capacity(std::size_t values) {
@@ -352,10 +356,14 @@ struct BatchCodecF32::Impl {
                        BatchQuality quality) const {
     if (bool(quality.partials) != bool(quality.reports))
       throw std::invalid_argument("Quality requires packet reports and chunk workspace");
-    if ((preview || quality.reports) && (bytes != int(detail::batch_preview_values * sizeof(float)) ||
+    // Preview/Rice/predict/dither encode whole 16 KiB chunks, so any
+    // whole-chunk byte length qualifies (not only the full 512 KiB slot);
+    // a partial final chunk cannot be previewed.
+    if ((preview || quality.reports) && (bytes % detail::batch_chunk_bytes != 0 ||
                     preview == input || static_cast<const void*>(preview) == packets ||
                     (reinterpret_cast<std::uintptr_t>(preview) & 7)))
-      throw std::invalid_argument("Encode preview requires full aligned disjoint native slots");
+      throw std::invalid_argument(
+          "Encode preview requires whole-chunk aligned disjoint native slots");
   }
 
   void launch_compression(const float* input, void* packets, std::size_t count, float bound,

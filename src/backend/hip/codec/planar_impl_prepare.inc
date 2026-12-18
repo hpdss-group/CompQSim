@@ -1,6 +1,6 @@
 // PlanarCodec::Impl 分节片段:构造、归约/精确质量、预备包检查与批量准备。
 // 由 planar_codec.hip 在 Impl 类体内包含,不可独立包含。
-  std::string codec;
+  compression::Representation codec;
   std::size_t n;
   std::size_t chunk_amplitudes;
   std::uint32_t chunk_count;
@@ -15,6 +15,20 @@
   DeviceBuffer trial, packets, concat, reduction;
   DeviceBuffer chunk_buffer, chunk_decoded, generic_payload, batch_scratch;
   std::array<PreparedBlock, PlanarCodec::kNativeBatchBlocks> prepared;
+  // One entry per submitted 2^16-amplitude subpacket stream of a batched
+  // multichunk window (logical-major order); quality is measured per
+  // stream and aggregated per logical block before certification.
+  struct StreamEntry {
+    std::size_t logical = 0;
+    std::uint32_t chunk = 0;
+    ConstComplexView input{};
+    int packet_index = -1;
+    std::size_t slot = 0;
+    std::size_t length = 0;
+    bool packet_invalid = false;
+  };
+  std::array<StreamEntry, PlanarCodec::kNativeBatchBlocks> streams_{};
+  std::size_t stream_count_ = 0;
   std::size_t prepared_count = 0, next_prepared = 0;
   PreparedBlock* current_prepared = nullptr;
   std::unique_ptr<native_codec::BatchCodecF32> scalar;
@@ -30,7 +44,7 @@
         window_budget.stage_gain_cap, nullptr, window_budget.bound);
   }
   float credit_safe_half = 0.f;
-  Impl(const std::string& name, std::size_t count, hipStream_t producing_stream,
+  Impl(compression::Representation name, std::size_t count, hipStream_t producing_stream,
        WorkspaceLayout working_layout, std::size_t width)
       : codec(name), n(count),
         chunk_amplitudes(std::min(count, std::size_t{1u << 16})),
@@ -64,16 +78,17 @@
     if (batch_width) {
       checked(hipEventCreateWithFlags(&reload_ready.event, hipEventDisableTiming),
               "allocate native batch producer fence");
-      if (!multichunk)
-        checked(hipEventCreateWithFlags(&encode_ready.event, hipEventDisableTiming),
-                "allocate native encode producer fence");
-      batch_scratch.allocate(batch_scratch_bytes(blocks, batch_width));
-      preview.allocate(batch_width);
-      host_bytes += batch_width * sizeof(CheckedPreview);
+      checked(hipEventCreateWithFlags(&encode_ready.event, hipEventDisableTiming),
+              "allocate native encode producer fence");
+      batch_scratch.allocate(batch_scratch_bytes(blocks, batch_width, multichunk));
+      if (!multichunk) {
+        preview.allocate(batch_width);
+        host_bytes += batch_width * sizeof(CheckedPreview);
+      }
       total_bytes += batch_scratch.bytes;
       for (auto& slot : batch_slots) {
         slot = std::make_unique<NativeBatchSlot>(native_values,
-                                                blocks_per_slot(batch_width));
+                                                blocks_per_slot(batch_streams_window(batch_width, chunk_count)));
         total_bytes += slot->device_bytes();
         host_bytes += slot->requirements.host_workspace_bytes;
       }
@@ -107,24 +122,6 @@
     checked(hipGetLastError(), "final reduction launch");
     return read_result();
   }
-  static BlockQuality unpack_quality(const QualityReduction& measured) {
-    BlockQuality q;
-    const auto& sums = measured.sums;
-    const auto& tail = measured.tail;
-    q.projection = {measured.projection[0], measured.projection[1]};
-    q.moments = {sums.value[0], sums.value[1], sums.value[2], sums.value[3],
-                 sums.value[4], sums.flags[0]};
-    if (q.moments.nonfinite) return q;
-    q.residual = tail.value[0];
-    q.residual_overlap = {tail.value[1], tail.value[2]};
-    if (!std::isfinite(q.moments.n) || !std::isfinite(q.moments.o) ||
-        !std::isfinite(q.moments.d_re) || !std::isfinite(q.moments.d_im) ||
-        !std::isfinite(q.moments.e) || !std::isfinite(q.residual) ||
-        !std::isfinite(q.residual_overlap.real()) || !std::isfinite(q.residual_overlap.imag()))
-      ++q.moments.nonfinite;
-    return q;
-  }
-
   template <WorkspaceLayout InputLayout>
   BlockQuality exact_quality(ConstComplexView input) {
     hipLaunchKernelGGL((exact_moments<InputLayout>), dim3(blocks), dim3(kThreads), 0, stream,
@@ -159,7 +156,7 @@
   }
 
   template<std::size_t Width>
-  void scan_encode_batch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
+  double scan_encode_batch(const std::vector<ConstComplexView>& inputs, DeviceBuffer& scratch) {
     if (inputs.size() > Width)
       throw std::logic_error("compqsim: encode scan exceeds descriptor capacity");
     const auto start = Clock::now();
@@ -200,6 +197,7 @@
     const double elapsed = elapsed_ms(start);
     for (std::size_t i = 0; i < inputs.size(); ++i)
       prepared[i].scan_ms = elapsed / inputs.size();
+    return elapsed;
   }
 
 
@@ -217,8 +215,6 @@
       if (slot.lengths[i])
         inputs.original[i] = reinterpret_cast<const float2*>(slot.sources[i]);
     }
-    // Both workspace layouts submit AoS native packets. The gather and
-    // decode buffers stay live until the host consumes every worker report.
     const auto dst = quality_output(base, slot.count);
     hipLaunchKernelGGL(worker_moments, dim3(blocks, slot.count), dim3(kThreads), 0, queue,
                        inputs, reinterpret_cast<const float2*>(slot.decoded.data), n, dst.partials);
@@ -243,7 +239,7 @@
       ++submitted;
       const auto& report = preview.host[(i / width) * width + index];
       if (!slot.lengths[index] || report.extent != slot.lengths[index]) {
-        block.invalid_header = true;
+        block.packet_check.invalid_header = true;
         continue;
       }
       QualityReduction q{};
@@ -256,16 +252,15 @@
       }
       q.projection[0] = m[2] / m[0];
       q.projection[1] = m[3] / m[0];
-      // With d=y-x and a=projection-1, reuse <x,d> to form ||d-a*x||².
+      // With d=y-x and a=projection-1, reuse <x,d> to form ||d-a*x||^2.
       // When cancellation would dominate, measure the residual directly.
       const double a = q.projection[0] - 1., b = q.projection[1];
-      const double error = m[4] - 2. * (a*m[5] + b*m[6]) + (a*a + b*b)*m[0];
-      if (error >= .01*m[4] && std::isfinite(error)) {
+      const double error = m[4] - 2. * (a * m[5] + b * m[6]) + (a * a + b * b) * m[0];
+      if (error >= .01 * m[4] && std::isfinite(error)) {
         q.tail.value[0] = error;
-        q.tail.value[1] = m[5] - a*m[0];
-        q.tail.value[2] = m[6] - b*m[0];
+        q.tail.value[1] = m[5] - a * m[0];
+        q.tail.value[2] = m[6] - b * m[0];
       } else {
-        // Only the direct cancellation check needs an amplitude vector.
         if (fused) {
           slot.codec.submit_decompression(slot.packet(index), &slot.lengths[index],
                                           slot.decoded_plane(index), 1, block.bound);
@@ -289,8 +284,8 @@
       if (prepared[i].quality_ready) prepared[i].quality_ms = share;
   }
 
-  const float* prepare_native_input(NativeBatchSlot& slot) {
-    if (slot.count && slot.requirements.input_stride == n * sizeof(float2)) {
+  const float* prepare_pfpl_raw_input(NativeBatchSlot& slot) {
+    if (slot.count && slot.requirements.input_stride == chunk_amplitudes * sizeof(float2)) {
       const auto first = reinterpret_cast<std::uintptr_t>(slot.sources[0]);
       bool contiguous = first && !(first & 7u);
       for (std::size_t i = 1; i < slot.count && contiguous; ++i) {
@@ -298,7 +293,7 @@
         contiguous = address >= first && address - first == i * slot.requirements.input_stride;
       }
       if (contiguous) {
-        // The native encoder reads the input into per-chunk LDS and writes only
+        // Native PFPL reads the input into per-chunk LDS and writes only
         // its own scratch, packet and preview. The current bank stays
         // live through finish_compression, which precedes slot reuse.
         return slot.sources[0];
@@ -310,7 +305,7 @@
 
   std::size_t prepare_batch_impl(const std::vector<ConstComplexView>& inputs, double bound,
                                  void (*after_submit)(void*), void* user,
-                                 bool scanned,
+                                 const Reduction* density_scans = nullptr,
                                  const NativeInputStats* screened = nullptr,
                                  bool stagger_workers = false) {
     const auto width = batch_width ? batch_width : PlanarCodec::kScanBatchBlocks;
@@ -319,14 +314,19 @@
     prepared_count = inputs.size();
     next_prepared = 0;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-      // Keep nomination's scan across retries, never a previous window's.
-      auto& block = prepared[i];
-      const auto scan = scanned ? block.scan : Reduction{};
-      block = {};
-      block.input = inputs[i];
-      block.bound = bound;
-      block.scan = scan;
-      block.has_scan = scanned;
+      prepared[i] = {};
+      prepared[i].input = inputs[i];
+      prepared[i].bound = bound;
+      if (!window_budget.submit_mask.empty()) {
+        // Alignment with inputs was validated at the public entry point.
+        prepared[i].external = !window_budget.submit_mask[i];
+        if (prepared[i].external)
+          prepared[i].external_moments = window_budget.external[i];
+      }
+      if (density_scans) {
+        prepared[i].scan = density_scans[i];
+        prepared[i].has_scan = true;
+      }
     }
     float eb = 0.0f;
     if (inputs.empty() || !normalize_bound(bound, eb)) return 0;
@@ -336,6 +336,10 @@
     NativeBatchDrain drain{stream, batch_slots};
     for (auto& slot : batch_slots) slot->count = 0;
     const auto started = Clock::now();
+    const auto scan_ms = with_batch_width(inputs.size(), [&](auto shape) {
+      if (density_scans) return 0.;
+      return scan_encode_batch<decltype(shape)::value>(inputs, batch_scratch);
+    });
     const auto per_slot = blocks_per_slot(batch_width);
     using native_codec::DitherRuns;
     static_assert(blocks_per_slot(PlanarCodec::kNativeBatchBlocks) <= 2 * DitherRuns::kPackets);
@@ -346,6 +350,9 @@
       auto& runs = support[i / per_slot];
       const auto offset = i % per_slot;
       if (offset == DitherRuns::kPackets) runs.split = slot.count;
+      // Externally provided slots still participated in the scan and in
+      // nomination statistics above, but submit no packet to the workers.
+      if (block.external) continue;
       const auto input = block.input;
       if (!block.scan.flags[0] && !block.scan.flags[1] &&
           (block.scan.flags[2] || block.scan.flags[3])) {
@@ -367,29 +374,24 @@
     }
 
     checked(hipEventRecord(encode_ready.event, stream), "record native encode producer");
-    const bool preview_geometry = native_values == 2 * compression::kNativeChunkAmplitudes;
-    if (preview_geometry && blocks != native_codec::BatchQuality::kChunks)
-      throw std::logic_error("compqsim: native quality workspace does not match chunk count");
+    const bool preview_geometry = native_preview_supported(native_values);
     std::size_t streams = 0;
-    for (std::size_t worker=0; worker<batch_slots.size(); ++worker) {
+    for (std::size_t worker = 0; worker < batch_slots.size(); ++worker) {
       auto& slot = batch_slots[worker];
       if (!slot->count) continue;
       streams += slot->count;
       checked(hipStreamWaitEvent(slot->worker.handle, encode_ready.event, 0),
               "order native encode after producer");
-      const auto* source = prepare_native_input(*slot);
-      // Small packets still take the explicit decode-and-measure path.
+      const auto* source = prepare_pfpl_raw_input(*slot);
       const auto quality = preview_geometry ? quality_output(worker * per_slot, slot->count)
                                             : native_codec::BatchQuality{};
       slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, nullptr,
                                      preview_geometry, support[worker], quality);
-      // Worker 0 already captured the producer fence. Worker 1 can wait for
-      // its new record instead, without holding up the host callback below.
       if (stagger_workers && worker == 0 && batch_slots[1]->count)
         checked(hipEventRecord(encode_ready.event, slot->worker.handle),
                 "stagger wide batch encoders");
     }
-    double encode_ms = elapsed_ms(started);
+    double encode_ms = std::max(0.0, elapsed_ms(started) - scan_ms);
     if (streams && after_submit) after_submit(user);
     double decode_ms = 0.0;
     for (std::size_t worker = 0; worker < batch_slots.size(); ++worker) {
@@ -400,8 +402,9 @@
       encode_ms += elapsed_ms(finish);
     }
     if (!preview_geometry) {
-      // The compressed-preview path only has the full 2^16 geometry; smaller
-      // blocks decode their compact packets explicitly for quality.
+      // Partial-chunk packets have no preview; decode their compact
+      // packets explicitly for quality (the batched entry point above
+      // handles every whole-chunk width).
       for (auto& slot : batch_slots) {
         if (!slot->count) continue;
         for (std::size_t index = 0; index < slot->count; ++index) {
@@ -437,12 +440,9 @@
 
 
 
-  std::size_t live_quote_screen_limit=0;
-  bool live_quote_screen_skipped=false;
   struct RateNomination {
     float half=0.f;
     float safe=0.f;
-    bool screened=false;
   };
 
   // Shared nomination arithmetic for the batched and single-scan paths:

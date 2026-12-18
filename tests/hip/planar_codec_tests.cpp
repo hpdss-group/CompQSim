@@ -6,16 +6,17 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <random>
 #include <stdexcept>
 
 #include <vector>
 #include "backend/hip/codec/engine/batch_codec.hpp"
-#include "backend/hip/codec/native_orbit_alias.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "hip/support/device_test_buffer.hpp"
 #include "hip/support/hip_context.hpp"
 #include "hip/support/native_packet_fixture.hpp"
-#include "support/block_fixture.hpp"
+#include "backend/hip/session/batch_width_selection.hpp"
+#include "compression/envelope_format.hpp"
 #include "compression/native_packet.hpp"
 
 namespace {
@@ -71,72 +72,6 @@ void check_bits(const std::vector<C>& a, const std::vector<C>& b) {
   CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(C)) == 0);
 }
 }  // namespace
-
-TEST_CASE("Orbit alias metadata covers 65536 slots and rejects narrowing", "[hip][codec][orbit]") {
-  test::HipContext context;
-  backend::hip::orbit_alias::Trial trial;
-  constexpr std::size_t count = 1u << 16;
-  trial.reserve(count, 0);
-  CHECK(trial.device_bytes() == count * trial.estimate_device_bytes(1, 0));
-  constexpr auto too_many = std::size_t{1} + std::numeric_limits<unsigned>::max();
-  CHECK_THROWS_AS(trial.estimate_device_bytes(too_many, 0), std::invalid_argument);
-  CHECK_THROWS_AS(trial.reserve(too_many, 0), std::invalid_argument);
-}
-
-TEST_CASE("Orbit alias compares global XOR partners across grid rows", "[hip][codec][orbit]") {
-  test::HipContext context;
-  const auto stream = context.stream();
-  constexpr unsigned count = 256;  // Two passes through the 128 comparison rows.
-  constexpr unsigned slot_xor = count - 1;
-  constexpr unsigned n = 1u << 16;
-  DeviceTestBuffer<float2> data(count * n);
-  for (bool cross : {false, true}) {
-    CAPTURE(cross);
-    backend::hip::orbit_alias::Trial trial;
-    trial.reserve(count, cross ? count : 0);
-    CHECK(trial.device_bytes() == trial.estimate_device_bytes(count, cross ? count : 0));
-    const BlockId flip = (cross ? count : 0) | slot_xor;
-    trial.configure({flip << 16, 0, 0, true}, cross, slot_xor, 0);
-    std::vector<BlockId> ids(count);
-    std::vector<compression::CompressedBlock> outputs(count);
-    std::vector<compression::BlockQuality> quality(count);
-    compression::WindowBudgetLedger ledger;
-    ledger.begin_stage({.1L, .2L}, true);
-    REQUIRE(hipMemsetAsync(data.pointer, 0, count * n * sizeof(float2), stream) == hipSuccess);
-    // A matched nonzero pair straddles the row boundary. Only slot 0's final
-    // amplitude has no partner, so slot 255 must retain its Raw block.
-    for (unsigned slot : {0u, 1u, count - 2}) {
-      REQUIRE(hipMemsetAsync(data.pointer + (slot + 1) * n - 1, 0x3f,
-                             sizeof(float2), stream) == hipSuccess);
-    }
-    for (unsigned i = 0; i < count; ++i) {
-      ids[i] = outputs[i].id = i;
-      outputs[i].meta = test::raw_meta(n, n * sizeof(float2));
-    }
-    if (cross) {
-      trial.observe(0, ids.data(), count, data.pointer, stream);
-      ledger.begin_group(true);
-      REQUIRE(trial.finish_group(0, outputs, quality.data(), ledger) == 0);
-      ledger.commit();
-      for (unsigned i = 0; i < count; ++i) ids[i] = outputs[i].id = count + i;
-      REQUIRE(hipMemsetAsync(data.pointer + n - 1, 0, sizeof(float2), stream) == hipSuccess);
-    }
-    trial.observe(cross, ids.data(), count, data.pointer, stream);
-    ledger.begin_group(false);
-    const unsigned first_mate = cross ? 0 : count / 2;
-    REQUIRE(trial.finish_group(cross, outputs, quality.data(), ledger) == count - first_mate - 1);
-    for (unsigned i = 0; i < count; ++i) {
-      CAPTURE(i);
-      const auto& meta = outputs[i].meta;
-      if (i < first_mate || i == count - 1) {
-        CHECK(meta.codec == compression::kCodecRaw);
-      } else {
-        REQUIRE(meta.codec == compression::kCodecOrbitAlias);
-        CHECK(std::get<compression::OrbitAliasParams>(meta.params).owner == count - 1 - i);
-      }
-    }
-  }
-}
 
 TEST_CASE("native BIT/RZE chunks keep their wire representation with or without a tail",
           "[hip][codec][native]") {
@@ -251,7 +186,7 @@ TEST_CASE("native reload rejects a bad second worker packet and reuses both work
   const auto stream = context.stream();
   constexpr std::size_t n = 1u << 16, count = 4, stride = n * sizeof(C) + 8;
   constexpr auto layout = WorkspaceLayout::kAoS;
-  PlanarCodec codec(n, stream, layout, compression::kCodecNative, count);
+  PlanarCodec codec(n, stream, layout, compqsim::compression::Representation::kQuantized, count);
   DeviceTestBuffer<std::byte> packets(count * stride);
   DeviceTestBuffer<C> output(count * (n + 1) + 1);
   std::vector<std::byte> bytes(packets.count);
@@ -291,6 +226,62 @@ TEST_CASE("native reload rejects a bad second worker packet and reuses both work
   packets.upload(bytes, stream);
   REQUIRE(codec.decode_native_batch(items) == count);
   check_bits(output.read(stream), expected);
+
+  // Three packets split 2+1 across the worker slots: the first slot is
+  // batched, the tail packet is a singleton. Corrupting the singleton
+  // (header, then payload) must not leave the batched pair published.
+  const std::vector<backend::hip::NativeDecodeItem> tail_items(items.begin(),
+                                                               items.begin() + 3);
+  output.upload(sentinel, stream);
+  bytes[2 * stride + 1] ^= std::byte{1};
+  packets.upload(bytes, stream);
+  CHECK_THROWS_AS(codec.decode_native_batch(tail_items), std::invalid_argument);
+  check_bits(output.read(stream), sentinel);
+  bytes[2 * stride + 1] ^= std::byte{1};
+
+  std::uint16_t tail_extent;
+  std::memcpy(&tail_extent, bytes.data() + 2 * stride + 1 + 16, sizeof(tail_extent));
+  REQUIRE(tail_extent < 16384);
+  auto& tail_footer =
+      bytes[2 * stride + 1 + 16 + 2 * (n * sizeof(C) / 16384) + tail_extent - 1];
+  tail_footer ^= std::byte{1};
+  packets.upload(bytes, stream);
+  CHECK_THROWS_AS(codec.decode_native_batch(tail_items), std::runtime_error);
+  check_bits(output.read(stream), sentinel);
+  tail_footer ^= std::byte{1};
+  packets.upload(bytes, stream);
+  // The return counts batched-worker streams only (the scalar singleton
+  // tail is not a batched stream), so the 2+1 split reports 2.
+  REQUIRE(codec.decode_native_batch(tail_items) == 2);
+  check_bits(output.read(stream), [&] {
+    auto want = sentinel;
+    for (std::size_t j = 0; j < 3 * (n + 1); ++j) want[j] = expected[j];
+    return want;
+  }());
+}
+
+TEST_CASE("batch width selection stays inside the geometry limit and checks fits",
+          "[hip][codec][native]") {
+  // Pure selector contract: every candidate (including 2 and 1) must pass
+  // the injected fits() predicate and stay within the geometry limit.
+  // b=17 with a single-block workspace has limit 1; a budget that only
+  // fits width 1 must still select 1, and no fit must select 0.
+  using compqsim::context_planning::select_batch_width_for;
+  const auto select = [](std::uint64_t block, std::uint64_t ws, std::size_t fit_max) {
+    return select_batch_width_for(true, 1e-3, block, ws,
+                                  [fit_max](std::size_t w) { return w <= fit_max; });
+  };
+  CHECK(select(1u << 17, 1u << 17, 1) == 1);
+  CHECK(select(1u << 16, 1u << 18, 1) == 1);
+  CHECK(select(1u << 16, 1u << 18, 0) == 0);
+  CHECK(select(1u << 16, 1u << 18, 4) == 4);
+  CHECK(select(1024, 6144, 3) == 3);
+  CHECK(select(1024, 6144, 2) == 2);
+  CHECK(select(1024, 6144, 1) == 1);
+  CHECK(select(1u << 22, 1u << 22, 1) == 1);
+  CHECK(select(1u << 22, 1u << 22, 0) == 0);
+  CHECK(select_batch_width_for(false, 1e-3, 1u << 16, 1u << 18,
+                               [](std::size_t) { return true; }) == 0);
 }
 
 
@@ -312,11 +303,11 @@ TEST_CASE("budget codec supports b<16 and SoA compute layouts", "[hip][codec][na
     budget.affine_direction = 0.001L;
     budget.affine_slope = 0.002L;
     budget.stage_gain_cap = 0.001L;
-    PlanarCodec codec(n, context.stream(), layout, compression::kCodecNative, 2);
+    PlanarCodec codec(n, context.stream(), layout, compqsim::compression::Representation::kQuantized, 2);
     REQUIRE(codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr) == 1);
     std::optional<compression::unified_window::Moments> settled;
     const auto encoded = codec.encode_prepared(0, &settled);
-    REQUIRE(encoded.meta.codec == compression::kCodecNative);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
     REQUIRE(encoded.meta.amplitude_count == n);
     REQUIRE(encoded.meta.payload_len < n * sizeof(C));
     REQUIRE(encoded.device_payload != nullptr);
@@ -359,11 +350,11 @@ TEST_CASE("multichunk budget codec packs b>16 directories for AoS and SoA",
     budget.affine_direction = 0.001L;
     budget.affine_slope = 0.002L;
     budget.stage_gain_cap = 0.001L;
-    PlanarCodec codec(n, context.stream(), layout, compression::kCodecNative, 0);
+    PlanarCodec codec(n, context.stream(), layout, compqsim::compression::Representation::kQuantized, 0);
     REQUIRE(codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr) == 1);
     std::optional<compression::unified_window::Moments> settled;
     const auto encoded = codec.encode_prepared(0, &settled);
-    REQUIRE(encoded.meta.codec == compression::kCodecNative);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
     REQUIRE(encoded.meta.amplitude_count == n);
     CHECK(encoded.meta.payload_len > compression::native_directory_bytes(n));
     REQUIRE(encoded.meta.payload_len < n * sizeof(C));
@@ -384,6 +375,150 @@ TEST_CASE("multichunk budget codec packs b>16 directories for AoS and SoA",
     CHECK(settled->valid);
   }
 }
+TEST_CASE("batched subpacket codec packs b>=16 blocks and batch-reloads both layouts",
+          "[hip][codec][native][geometry][batched]") {
+  // Every logical block is submitted as chunk_count 2^16 subpacket streams
+  // in one batch window and reloaded through decode_native_batch. A serial
+  // per-subpacket fallback returns fewer streams (or zero on reload), a
+  // wrong stream order scrambles blocks, and SoA reload without the AoS
+  // scratch route fails the bitwise comparison with the scalar decode.
+  test::HipContext context;
+  for (const std::uint32_t b : {16u, 17u, 18u}) {
+    const std::size_t n = std::size_t{1} << b;
+    const std::size_t chunks = n >> 16;
+    for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+      CAPTURE(b, int(layout));
+      constexpr std::size_t blocks = 4;
+      std::vector<std::unique_ptr<CodecBuffer>> source, decoded;
+      std::vector<backend::hip::ConstComplexView> inputs;
+      std::vector<std::vector<C>> expected(blocks);
+      for (std::size_t blk = 0; blk < blocks; ++blk) {
+        source.push_back(std::make_unique<CodecBuffer>(n, layout));
+        decoded.push_back(std::make_unique<CodecBuffer>(n, layout));
+        expected[blk].resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+          const std::size_t g = blk * n + i;
+          expected[blk][i] = C(float(int(g % 13) - 6) / 64, float(int(g % 9) - 4) / 128);
+        }
+        source[blk]->upload(expected[blk], context.stream());
+        decoded[blk]->upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+        inputs.push_back(source[blk]->input());
+      }
+      backend::hip::PlanarWindowBudget budget;
+      budget.direction = 0.001;
+      budget.norm_lo = 0.9;
+      budget.norm_hi = 1.1;
+      budget.affine_direction = 0.001L;
+      budget.affine_slope = 0.002L;
+      budget.stage_gain_cap = 0.001L;
+      PlanarCodec codec(n, context.stream(), layout, compqsim::compression::Representation::kQuantized, 4);
+      REQUIRE(codec.prepare_budget_encode_batch(inputs, budget, nullptr, nullptr) ==
+              blocks * chunks);
+      std::vector<compression::BlockMeta> metas(blocks);
+      std::vector<std::unique_ptr<DeviceTestBuffer<std::byte>>> packets;
+      for (std::size_t blk = 0; blk < blocks; ++blk) {
+        std::optional<compression::unified_window::Moments> settled;
+        const auto encoded = codec.encode_prepared(blk, &settled);
+        REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
+        REQUIRE(encoded.meta.amplitude_count == n);
+        REQUIRE(encoded.meta.payload_len < n * sizeof(C));
+        if (chunks > 1)
+          REQUIRE(encoded.meta.payload_len > compression::native_directory_bytes(n));
+        REQUIRE(encoded.device_payload != nullptr);
+        packets.push_back(std::make_unique<DeviceTestBuffer<std::byte>>(encoded.meta.payload_len));
+        REQUIRE(hipMemcpyAsync(packets.back()->pointer, encoded.device_payload,
+                               encoded.meta.payload_len, hipMemcpyDeviceToDevice,
+                               context.stream()) == hipSuccess);
+        REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+        metas[blk] = encoded.meta;
+        if (blk + 1 == blocks) {
+          REQUIRE(settled);
+          CHECK(settled->valid);
+        }
+      }
+      std::vector<backend::hip::NativeDecodeItem> items;
+      for (std::size_t blk = 0; blk < blocks; ++blk)
+        items.push_back({&metas[blk], packets[blk]->pointer, decoded[blk]->view()});
+      REQUIRE(codec.decode_native_batch(items) == blocks * chunks);
+      for (std::size_t blk = 0; blk < blocks; ++blk) {
+        const auto actual = decoded[blk]->read(context.stream());
+        double residual = 0.0, output_energy = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+          residual += std::norm(std::complex<double>(actual[i]) -
+                                std::complex<double>(expected[blk][i]));
+          output_energy += std::norm(std::complex<double>(actual[i]));
+        }
+        CHECK(residual <= budget.direction * output_energy);
+        // Batch reload is bitwise identical to the scalar directory decode.
+        CodecBuffer scalar_decoded(n, layout);
+        scalar_decoded.upload(std::vector<C>(n, C(-3.25f, 7.5f)), context.stream());
+        codec.decode(metas[blk], packets[blk]->pointer, scalar_decoded.view());
+        check_bits(actual, scalar_decoded.read(context.stream()));
+      }
+    }
+  }
+}
+
+TEST_CASE("subpacket codec covers width-1 batched windows to b21 and the serial path at b22",
+          "[hip][codec][native][geometry][batched]") {
+  // chunk_count 8/16/32: a single logical block fills a whole batch window
+  // (width 1). At b=22 (64 subpackets) one block exceeds the stream budget
+  // and the serial multichunk path must still aggregate quality correctly.
+  test::HipContext context;
+  for (const std::uint32_t b : {19u, 20u, 21u, 22u}) {
+    const std::size_t n = std::size_t{1} << b;
+    const std::size_t chunks = n >> 16;
+    const std::size_t width = chunks <= 32 ? 1 : 0;
+    for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+      CAPTURE(b, int(layout));
+      CodecBuffer source(n, layout), decoded(n, layout);
+      std::vector<C> values(n);
+      for (std::size_t i = 0; i < n; ++i)
+        values[i] = C(float(int(i % 13) - 6) / 64, float(int(i % 9) - 4) / 128);
+      source.upload(values, context.stream());
+      decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+      backend::hip::PlanarWindowBudget budget;
+      budget.direction = 0.001;
+      budget.norm_lo = 0.9;
+      budget.norm_hi = 1.1;
+      budget.affine_direction = 0.001L;
+      budget.affine_slope = 0.002L;
+      budget.stage_gain_cap = 0.001L;
+      PlanarCodec codec(n, context.stream(), layout, compqsim::compression::Representation::kQuantized, width);
+      const std::size_t submitted =
+          codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr);
+      if (width) REQUIRE(submitted == chunks);
+      else REQUIRE(submitted == 1);
+      std::optional<compression::unified_window::Moments> settled;
+      const auto encoded = codec.encode_prepared(0, &settled);
+      REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
+      REQUIRE(encoded.meta.amplitude_count == n);
+      REQUIRE(encoded.meta.payload_len > compression::native_directory_bytes(n));
+      REQUIRE(encoded.meta.payload_len < n * sizeof(C));
+      REQUIRE(settled);
+      CHECK(settled->valid);
+      DeviceTestBuffer<std::byte> packet(encoded.meta.payload_len);
+      REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, packet.count,
+                             hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+      REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+      if (width) {
+        const backend::hip::NativeDecodeItem item{&encoded.meta, packet.pointer,
+                                                  decoded.view()};
+        REQUIRE(codec.decode_native_batch({item}) == chunks);
+      } else {
+        codec.decode(encoded.meta, packet.pointer, decoded.view());
+      }
+      const auto actual = decoded.read(context.stream());
+      double residual = 0.0, output_energy = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        residual += std::norm(std::complex<double>(actual[i]) - std::complex<double>(values[i]));
+        output_energy += std::norm(std::complex<double>(actual[i]));
+      }
+      CHECK(residual <= budget.direction * output_energy);
+    }
+  }
+}
+
 TEST_CASE("budget preview commits a native packet and independently reloads its certified moments",
           "[hip][codec][native]") {
   test::HipContext context;
@@ -404,13 +539,13 @@ TEST_CASE("budget preview commits a native packet and independently reloads its 
   budget.affine_direction = 0.001L;
   budget.affine_slope = 0.002L;
   budget.stage_gain_cap = 0.001L;
-  PlanarCodec codec(n, context.stream(), layout, compression::kCodecNative, 2);
+  PlanarCodec codec(n, context.stream(), layout, compqsim::compression::Representation::kQuantized, 2);
   REQUIRE(codec.prepare_budget_encode_batch({source.input(), zero.input()}, budget, nullptr, nullptr) == 1);
   CHECK_THROWS_AS(codec.encode_prepared(1), std::logic_error);
   std::optional<compression::unified_window::Moments> settled;
   const auto encoded = codec.encode_prepared(0, &settled);
   REQUIRE_FALSE(settled);
-  REQUIRE(encoded.meta.codec == compression::kCodecNative);
+  REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
   CHECK(encoded.stats.prepared_scan);
   CHECK(encoded.stats.prepared_quality);
   CHECK(encoded.stats.native_compress_calls == 1);
@@ -423,7 +558,7 @@ TEST_CASE("budget preview commits a native packet and independently reloads its 
                          hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
   REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
   const auto encoded_zero = codec.encode_prepared(1, &settled);
-  REQUIRE(encoded_zero.meta.codec == compression::kCodecZero);
+  REQUIRE(encoded_zero.meta.representation == compqsim::compression::Representation::kZero);
   REQUIRE(encoded_zero.device_payload == nullptr);
   REQUIRE(settled);
   REQUIRE(settled->valid);
@@ -456,59 +591,223 @@ TEST_CASE("budget preview commits a native packet and independently reloads its 
   check_bits(decoded.read(context.stream()), zeros);
 }
 
-TEST_CASE("a full certificate preserves component masks across compacted dither runs",
-          "[hip][codec][native]") {
+// Masked (on-demand) submission: the externally provided slot participates
+// in scans, nomination statistics and whole-window certification through
+// its preview moments, but no Generic packet is submitted for it, no
+// outcome is fabricated for it, and the cursor skips it explicitly.
+TEST_CASE("masked budget preparation submits only generic slots",
+          "[hip][codec][native][masked]") {
   test::HipContext context;
   constexpr std::size_t n = 1u << 16;
-  constexpr auto layout = WorkspaceLayout::kAoS;
-  const auto stream = context.stream();
-  PlanarCodec codec(n, stream, layout, compression::kCodecNative, 64);
-  CodecBuffer zero(n, layout), real(n, layout), imag(n, layout), decoded(n, layout);
-  zero.upload(std::vector<C>(n), stream);
-  decoded.upload(std::vector<C>(n, C(-1.f, -1.f)), stream);
-  real.upload(std::vector<C>(n, C(.125f, 0.f)), stream);
-  imag.upload(std::vector<C>(n, C(0.f, .125f)), stream);
-  std::vector<backend::hip::ConstComplexView> inputs;
-  std::vector<backend::hip::NativeInputStats> stats(64);
-  // First worker loses an entire run, second worker loses a single packet.
-  for (unsigned i = 0; i < 64; ++i) {
-    if (i < 16 || i == 33) {
-      inputs.push_back(zero.input());
-      continue;
-    }
-    inputs.push_back((i & 1 ? imag : real).input());
-    stats[i].norm = n / 64.;
-    stats[i].live = n;
-    stats[i].support_flags = 1u | (i & 1 ? 2u | 16u : 4u | 8u);
+  const auto layout = WorkspaceLayout::kAoS;
+  CodecBuffer source(n, layout), other(n, layout), decoded(n, layout);
+  std::vector<C> values(n), other_values(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    values[i] = C(float(int(i % 9) - 4) / 64, float(int(i % 7) - 3) / 128);
+    other_values[i] = C(float(int(i % 5) - 2) / 32, float(int(i % 3) - 1) / 64);
   }
+  source.upload(values, context.stream());
+  other.upload(other_values, context.stream());
+  decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+
   backend::hip::PlanarWindowBudget budget;
-  budget.direction = .001;
-  budget.norm_lo = .9;
+  budget.direction = 0.001;
+  budget.norm_lo = 0.9;
   budget.norm_hi = 1.1;
-  budget.affine_direction = .001L;
-  budget.affine_slope = .002L;
-  budget.stage_gain_cap = .001L;
-  unsigned callbacks = 0;
-  const auto submitted = [](void* count) { ++*static_cast<unsigned*>(count); };
-  codec.prime_batch_workers();
-  REQUIRE(codec.prepare_budget_encode_batch(inputs, budget, submitted, &callbacks, stats.data(),
-                                             /*stagger_workers=*/true) == 47);
-  CHECK(callbacks == 1);
-  std::vector<backend::hip::PlanarEncodeResult> packets;
-  for (unsigned i = 0; i < inputs.size(); ++i) {
-    packets.push_back(codec.encode_prepared(i));
-    const auto expected = stats[i].live ? compression::kCodecNative : compression::kCodecZero;
-    REQUIRE(packets.back().meta.codec == expected);
+  budget.affine_direction = 0.001L;
+  budget.affine_slope = 0.002L;
+  budget.stage_gain_cap = 0.001L;
+  double other_energy = 0;
+  for (const auto& v : other_values) other_energy += std::norm(v);
+  compression::unified_window::Moments other_moments;
+  other_moments.n = other_energy;
+  other_moments.q = other_energy;
+  budget.submit_mask = {1, 0};
+  budget.external = {{}, other_moments};
+  PlanarCodec codec(n, context.stream(), layout,
+                    compqsim::compression::Representation::kQuantized, 2);
+  // Exactly one stream submitted although both blocks are nonzero.
+  REQUIRE(codec.prepare_budget_encode_batch(
+              {source.input(), other.input()}, budget, nullptr, nullptr) == 1);
+  // No fabricated Generic outcome for the external slot.
+  CHECK_FALSE(codec.prepared_outcome(1, true).has_value());
+  CHECK_THROWS_AS(codec.encode_prepared(1), std::logic_error);
+  const auto encoded = codec.encode_prepared(0, nullptr);
+  REQUIRE(encoded.meta.representation ==
+          compqsim::compression::Representation::kQuantized);
+  codec.skip_prepared(1);
+  DeviceTestBuffer<std::byte> packet(encoded.meta.payload_len);
+  REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, packet.count,
+                         hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+  REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+  codec.decode(encoded.meta, packet.pointer, decoded.view());
+  const auto actual = decoded.read(context.stream());
+  double energy = 0, residual = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    energy += std::norm(std::complex<double>(values[i]));
+    residual += std::norm(std::complex<double>(actual[i]) -
+                          std::complex<double>(values[i]));
   }
-  for (unsigned i : {16u, 31u, 32u, 47u, 48u, 63u}) {
-    CAPTURE(i);
-    codec.decode(packets[i].meta, packets[i].device_payload, decoded.view());
-    const auto values = decoded.read(stream);
-    CHECK(std::all_of(values.begin(), values.end(), [i](C z) {
-      if (i & 1) z = C(z.imag(), z.real());
-      return z.imag() == 0.f && std::abs(z.real() - .125f) < .02f;
-    }));
+  CHECK(residual > 0.0);
+  CHECK(residual <= budget.direction * (energy + other_energy) * 2);
+}
+
+TEST_CASE("masked budget preparation validates mask and external moments",
+          "[hip][codec][native][masked]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 12;
+  const auto layout = WorkspaceLayout::kAoS;
+  CodecBuffer source(n, layout), other(n, layout);
+  std::vector<C> values(n), other_values(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    values[i] = C(float(int(i % 9) - 4) / 64, float(int(i % 7) - 3) / 128);
+    other_values[i] = C(float(int(i % 5) - 2) / 32, 0.f);
   }
+  source.upload(values, context.stream());
+  other.upload(other_values, context.stream());
+  PlanarCodec codec(n, context.stream(), layout,
+                    compqsim::compression::Representation::kQuantized, 2);
+  backend::hip::PlanarWindowBudget budget;
+  budget.direction = 0.001;
+  budget.norm_lo = 0.9;
+  budget.norm_hi = 1.1;
+  budget.affine_direction = 0.001L;
+  budget.affine_slope = 0.002L;
+  budget.stage_gain_cap = 0.001L;
+  const compression::unified_window::Moments moments;
+  // Short mask: missing slots must not silently become external.
+  budget.submit_mask = {1};
+  budget.external = {moments, moments};
+  CHECK_THROWS_AS(codec.prepare_budget_encode_batch(
+                      {source.input(), other.input()}, budget, nullptr, nullptr),
+                  std::invalid_argument);
+  // Short external vector: missing previews must not default to zero.
+  budget.submit_mask = {1, 0};
+  budget.external = {moments};
+  CHECK_THROWS_AS(codec.prepare_budget_encode_batch(
+                      {source.input(), other.input()}, budget, nullptr, nullptr),
+                  std::invalid_argument);
+}
+
+TEST_CASE("masked budget certification merges lossy external preview moments",
+          "[hip][codec][native][masked]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 16;
+  const auto layout = WorkspaceLayout::kAoS;
+  for (const bool excessive : {true, false}) {
+    CAPTURE(excessive);
+    CodecBuffer source(n, layout), other(n, layout);
+    std::vector<C> values(n), other_values(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      values[i] = C(float(int(i % 9) - 4) / 64, float(int(i % 7) - 3) / 128);
+      other_values[i] = C(float(int(i % 5) - 2) / 32, float(int(i % 3) - 1) / 64);
+    }
+    source.upload(values, context.stream());
+    other.upload(other_values, context.stream());
+    double other_energy = 0;
+    for (const auto& v : other_values) other_energy += std::norm(v);
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    compression::unified_window::Moments external;
+    external.n = other_energy;
+    external.q = other_energy;
+    // A lossless-looking external preview would let the coded attempt
+    // certify; a lossy one beyond the window allowance must not.
+    external.error = excessive ? 0.5L * other_energy : 0.0001L * other_energy;
+    budget.submit_mask = {1, 0};
+    budget.external = {{}, external};
+    PlanarCodec codec(n, context.stream(), layout,
+                      compqsim::compression::Representation::kQuantized, 2);
+    const std::size_t streams = codec.prepare_budget_encode_batch(
+        {source.input(), other.input()}, budget, nullptr, nullptr);
+    if (excessive) {
+      // All coded attempts fail whole-window certification: exact fallback
+      // submits nothing (the external slot is never counted as zero-error).
+      CHECK(streams == 0);
+      std::vector<std::size_t> sizes;
+      (void)codec.inspect_budget_packet_bytes({source.input(), other.input()}, sizes);
+      const auto outcome = codec.prepared_outcome(0, true);
+      REQUIRE(outcome.has_value());
+      CHECK(outcome->meta.representation ==
+            compqsim::compression::Representation::kRaw);
+      CHECK_FALSE(codec.prepared_outcome(1, true).has_value());
+      const auto encoded = codec.encode_prepared(0, nullptr);
+      CHECK(encoded.meta.representation ==
+            compqsim::compression::Representation::kRaw);
+      CHECK(encoded.quality.moments.e == 0.0);
+      codec.skip_prepared(1);
+    } else {
+      REQUIRE(streams == 1);
+      const auto encoded = codec.encode_prepared(0, nullptr);
+      CHECK(encoded.meta.representation ==
+            compqsim::compression::Representation::kQuantized);
+      codec.skip_prepared(1);
+    }
+  }
+}
+
+TEST_CASE("masked multichunk SoA preparation submits only masked logical blocks",
+          "[hip][codec][native][masked][geometry]") {
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 17;
+  const auto layout = WorkspaceLayout::kSoA;
+  CodecBuffer first(n, layout), middle(n, layout), last(n, layout), decoded(n, layout);
+  std::vector<C> first_values(n), middle_values(n), last_values(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    first_values[i] = C(float(int(i % 9) - 4) / 64, float(int(i % 7) - 3) / 128);
+    middle_values[i] = C(float(int(i % 5) - 2) / 32, float(int(i % 3) - 1) / 64);
+    last_values[i] = C(float(int(i % 11) - 5) / 64, float(int(i % 6) - 2) / 128);
+  }
+  first.upload(first_values, context.stream());
+  middle.upload(middle_values, context.stream());
+  last.upload(last_values, context.stream());
+  decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+  double middle_energy = 0, last_energy = 0;
+  for (const auto& v : middle_values) middle_energy += std::norm(v);
+  for (const auto& v : last_values) last_energy += std::norm(v);
+  backend::hip::PlanarWindowBudget budget;
+  budget.direction = 0.001;
+  budget.norm_lo = 0.9;
+  budget.norm_hi = 1.1;
+  budget.affine_direction = 0.001L;
+  budget.affine_slope = 0.002L;
+  budget.stage_gain_cap = 0.001L;
+  compression::unified_window::Moments external;
+  external.n = middle_energy;
+  external.q = middle_energy;
+  budget.submit_mask = {1, 0, 1};
+  budget.external = {{}, external, {}};
+  PlanarCodec codec(n, context.stream(), layout,
+                    compqsim::compression::Representation::kQuantized, 3);
+  // Two submitted logical blocks x two 2^16 substreams; the external
+  // middle block maps to no substreams at all.
+  REQUIRE(codec.prepare_budget_encode_batch(
+              {first.input(), middle.input(), last.input()}, budget, nullptr, nullptr) == 4);
+  CHECK_FALSE(codec.prepared_outcome(1, true).has_value());
+  const auto encoded_first = codec.encode_prepared(0, nullptr);
+  REQUIRE(encoded_first.meta.representation ==
+          compqsim::compression::Representation::kQuantized);
+  codec.skip_prepared(1);
+  const auto encoded_last = codec.encode_prepared(2, nullptr);
+  REQUIRE(encoded_last.meta.representation ==
+          compqsim::compression::Representation::kQuantized);
+  DeviceTestBuffer<std::byte> packet(encoded_last.meta.payload_len);
+  REQUIRE(hipMemcpyAsync(packet.pointer, encoded_last.device_payload, packet.count,
+                         hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+  REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+  codec.decode(encoded_last.meta, packet.pointer, decoded.view());
+  const auto actual = decoded.read(context.stream());
+  double residual = 0;
+  for (std::size_t i = 0; i < n; ++i)
+    residual += std::norm(std::complex<double>(actual[i]) -
+                          std::complex<double>(last_values[i]));
+  CHECK(residual > 0.0);
+  CHECK(residual <= budget.direction * (last_energy + middle_energy) * 4);
 }
 
 // The stage certificate measures the encoder preview; the next stage
@@ -543,52 +842,107 @@ TEST_CASE("native batch preview is bitwise identical to reload decode",
                       values * sizeof(float)) == 0);
 }
 
-TEST_CASE("fused quality counts raw chunks as exact even inside a compressed packet",
-          "[hip][codec][native]") {
-  namespace nc = backend::hip::native_codec;
+TEST_CASE("native preview generalizes to whole-chunk small packets", "[hip][codec][native]") {
+  // The encoder preview (used for certified quality at b=12-15) must exist
+  // at every whole-16KiB-chunk packet length, with the dither grid active,
+  // and stay bitwise identical to the decoder output. A partial final
+  // chunk keeps rejecting previews and round-trips without one.
   test::HipContext context;
-  const auto stream = context.stream();
-  constexpr auto values = 1u << 17;
-  nc::BatchCodecF32 codec(values, 1, stream, {true, true});
-  DeviceTestBuffer<float> input(values), decoded(values);
-  DeviceTestBuffer<std::byte> packet(nc::BatchCodecF32::packet_capacity(values));
-  DeviceTestBuffer<nc::Reduction> parts(nc::BatchQuality::kChunks);
-  DeviceTestBuffer<nc::CheckedPreview> reports(1);
-  std::vector<float> host(values);
-  // Vary all bit planes in chunk zero. One non-escape would round away
-  // from its input, but the final raw entry must preserve that value too.
-  std::uint32_t r = 1234567;
-  host[0] = 1e-9f;
-  for (unsigned i = 1; i < 4096; ++i) {
-    r ^= r << 13;
-    r ^= r >> 17;
-    r ^= r << 5;
-    const auto bits = (r & 0x807fffffu) | ((r & 0x01000000u ? 126u : 129u) << 23);
-    std::memcpy(&host[i], &bits, sizeof(float));
-  }
-  input.upload(host, stream);
-  for (bool dither : {false, true}) {
-    CAPTURE(dither);
-    constexpr float bound = 0x1p-25f;
-    codec.submit_compression(input.pointer, packet.pointer, 1, bound, nullptr, dither, {},
-                             {parts.pointer, reports.pointer});
-    std::size_t length = 0;
-    codec.finish_compression(&length);
-    REQUIRE(length < values * sizeof(float));
-    const auto bytes = packet.read(stream);
-    const auto* raw = reinterpret_cast<const unsigned char*>(bytes.data());
-    REQUIRE(compression::native_packet_le(raw + 16, 2) == 16384);
-    const auto report = reports.read(stream).front();
-    REQUIRE(report.extent == length);
-    REQUIRE(report.sums.flags[0] == 0);
-    const auto* m = report.sums.value;
-    REQUIRE(m[0] > 0.);
-    CHECK(m[1] == m[0]);
-    CHECK(m[2] == m[0]);
-    for (unsigned k = 3; k < nc::Reduction::kCenteredFields; ++k) CHECK(m[k] == 0.);
-    codec.submit_decompression(packet.pointer, &length, decoded.pointer, 1, bound);
+  constexpr float bound = 0.01f;
+  for (const std::size_t values : {std::size_t{4096}, std::size_t{8192},
+                                   std::size_t{65536}}) {
+    CAPTURE(values);
+    backend::hip::native_codec::BatchCodecF32 codec(
+        values, 1, context.stream(), backend::hip::native_codec::EncodeOptions{true, true});
+    DeviceTestBuffer<float> input(values), preview(values), decoded(values);
+    DeviceTestBuffer<std::byte> packets(
+        backend::hip::native_codec::BatchCodecF32::packet_capacity(values));
+    std::vector<float> host(values);
+    for (std::size_t i = 0; i < values; ++i)
+      host[i] = float(int(i % 9) - 4) / 64.f + float(int(i % 7) - 3) / 128.f;
+    input.upload(host, context.stream());
+    codec.submit_compression(input.pointer, packets.pointer, 1, bound, preview.pointer, true);
+    std::size_t lengths[1] = {};
+    codec.finish_compression(lengths);
+    REQUIRE(lengths[0] > 0);
+    const auto packet = packets.read(context.stream());
+    REQUIRE(packet.size() >= 4);
+    std::uint32_t header0 = 0;
+    std::memcpy(&header0, packet.data(), sizeof(header0));
+    CHECK(header0 >> 31);  // dither-grid (shifted) header is active
+    codec.submit_decompression(packets.pointer, lengths, decoded.pointer, 1, bound);
     codec.finish_decompression();
-    CHECK(decoded.read(stream) == host);
+    const auto preview_host = preview.read(context.stream());
+    const auto decoded_host = decoded.read(context.stream());
+    REQUIRE(std::memcmp(preview_host.data(), decoded_host.data(),
+                        values * sizeof(float)) == 0);
+    double max_error = 0.0;
+    for (std::size_t i = 0; i < values; ++i)
+      max_error = std::max(max_error, std::abs(double(decoded_host[i]) - host[i]));
+    CHECK(max_error <= 2 * bound);
+  }
+  {
+    constexpr std::size_t values = 2048;  // one partial 8 KiB chunk
+    backend::hip::native_codec::BatchCodecF32 codec(
+        values, 1, context.stream(), backend::hip::native_codec::EncodeOptions{true, true});
+    DeviceTestBuffer<float> input(values), preview(values), decoded(values);
+    DeviceTestBuffer<std::byte> packets(
+        backend::hip::native_codec::BatchCodecF32::packet_capacity(values));
+    input.upload(std::vector<float>(values, 0.25f), context.stream());
+    CHECK_THROWS_AS(codec.submit_compression(input.pointer, packets.pointer, 1, bound,
+                                             preview.pointer, true),
+                    std::invalid_argument);
+    std::size_t lengths[1] = {};
+    codec.submit_compression(input.pointer, packets.pointer, 1, bound);
+    codec.finish_compression(lengths);
+    REQUIRE(lengths[0] > 0);
+    codec.submit_decompression(packets.pointer, lengths, decoded.pointer, 1, bound);
+    codec.finish_decompression();
+    const auto decoded_host = decoded.read(context.stream());
+    double max_error = 0.0;
+    for (const float v : decoded_host) max_error = std::max(max_error, std::abs(double(v) - 0.25));
+    CHECK(max_error <= 2 * bound);
+  }
+  // Planar route at b=12: the certified packet must carry the shifted
+  // dither header (previously only the full 2^16 geometry did).
+  {
+    constexpr std::size_t n = 1u << 12;
+    CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
+    std::vector<C> values(n);
+    for (std::size_t i = 0; i < n; ++i)
+      values[i] = C(float(int(i % 11) - 5) / 64, float(int(i % 7) - 3) / 128);
+    source.upload(values, context.stream());
+    decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS,
+                      compqsim::compression::Representation::kQuantized, 2);
+    REQUIRE(codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr) == 1);
+    const auto encoded = codec.encode_prepared(0);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
+    REQUIRE(encoded.meta.payload_len > 4);
+    DeviceTestBuffer<std::byte> packet(encoded.meta.payload_len);
+    REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, packet.count,
+                           hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+    REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+    const auto bytes = packet.read(context.stream());
+    std::uint32_t header0 = 0;
+    std::memcpy(&header0, bytes.data(), sizeof(header0));
+    CHECK(header0 >> 31);
+    codec.decode(encoded.meta, packet.pointer, decoded.view());
+    const auto actual = decoded.read(context.stream());
+    double residual = 0.0, output_energy = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      residual += std::norm(std::complex<double>(actual[i]) -
+                            std::complex<double>(values[i]));
+      output_energy += std::norm(std::complex<double>(actual[i]));
+    }
+    CHECK(residual <= budget.direction * output_energy);
   }
 }
 
@@ -610,7 +964,7 @@ TEST_CASE("budget exact packets and historical native reload preserve guarded la
       decoded.upload(sentinel, stream);
       REQUIRE(codec.prepare_budget_encode_batch({source.input()}, {}, nullptr, nullptr) == 0);
       const auto encoded = codec.encode_prepared(0);
-      REQUIRE(encoded.meta.codec == compression::kCodecRaw);
+      REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kRaw);
       CHECK(encoded.stats.native_compress_calls == 0);
       CHECK((encoded.quality.moments.nonfinite != 0) == nonfinite);
       codec.decode(encoded.meta, encoded.device_payload, decoded.view());
@@ -620,7 +974,7 @@ TEST_CASE("budget exact packets and historical native reload preserve guarded la
     source.upload(zeros, stream);
     REQUIRE(codec.prepare_budget_encode_batch({source.input()}, {}, nullptr, nullptr) == 0);
     const auto zero = codec.encode_prepared(0);
-    REQUIRE(zero.meta.codec == compression::kCodecZero);
+    REQUIRE(zero.meta.representation == compqsim::compression::Representation::kZero);
     REQUIRE(zero.device_payload == nullptr);
     codec.decode(zero.meta, nullptr, decoded.view());
     check_bits(decoded.read(stream), zeros);
@@ -655,94 +1009,476 @@ TEST_CASE("budget exact packets and historical native reload preserve guarded la
   }
 }
 
-TEST_CASE("A disabled grid reuses only this batch's bitwise zero flags", "[hip][codec][native]") {
+TEST_CASE("split-stream batched codec packs and reloads one b>=22 block",
+          "[hip][codec][native][geometry][batched]") {
+  // One logical block wider than a 32-stream window (b=22: 64 subpackets,
+  // b=23: 128) is prepared and reloaded in consecutive windows; the
+  // returned stream counts cover every subpacket, the whole-block quality
+  // aggregates across windows, and the batched reload is bitwise the
+  // scalar directory decode. The serial width-0 path returns 1 on encode
+  // and 0 on reload, so these counts pin the batched path really ran.
   test::HipContext context;
-  const auto stream = context.stream();
-  const auto layout = WorkspaceLayout::kAoS;
-  constexpr std::size_t n = 1u << 16;
-  CodecBuffer a(n, layout), b(n, layout), tmp(n, layout);
-  std::vector<C> zeros(n), signed_zeros(n);
-  signed_zeros.back() = C(-0.f, +0.f);
-  a.upload(zeros, stream);
-  tmp.upload(zeros, stream);
-  b.upload(signed_zeros, stream);
-  PlanarCodec codec(n, stream, layout, compression::kCodecNative, 2);
-  backend::hip::PlanarWindowBudget budget;
-  budget.direction = .001;
-  budget.norm_lo = .9;
-  budget.norm_hi = 1.1;
-  REQUIRE(codec.prepare_budget_encode_batch({a.input(), b.input()}, budget, nullptr, nullptr) == 0);
-  const auto first = codec.encode_prepared(0);
-  CHECK(first.stats.prepared_scan);
-  CHECK(first.meta.codec == compression::kCodecZero);
-  const auto second = codec.encode_prepared(1);
-  CHECK(second.stats.prepared_scan);
-  REQUIRE(second.meta.codec == compression::kCodecRaw);
-  codec.decode(second.meta, second.device_payload, tmp.view());
-  check_bits(tmp.read(stream), signed_zeros);
-
-  // Same address, different data. A preflight bypass cannot reuse prior flags.
-  signed_zeros[7] = C(.125f, -.25f);
-  a.upload(signed_zeros, stream);
-  REQUIRE(codec.prepare_budget_encode_batch({a.input()}, {}, nullptr, nullptr) == 0);
-  const auto raw = codec.encode_prepared(0);
-  REQUIRE(raw.meta.codec == compression::kCodecRaw);
-  codec.decode(raw.meta, raw.device_payload, tmp.view());
-  check_bits(tmp.read(stream), signed_zeros);
-
-  signed_zeros[4] = C(0.f, std::numeric_limits<float>::infinity());
-  a.upload(signed_zeros, stream);
-  REQUIRE(codec.prepare_budget_encode_batch({a.input()}, budget, nullptr, nullptr) == 0);
-  const auto invalid = codec.encode_prepared(0);
-  REQUIRE(invalid.meta.codec == compression::kCodecRaw);
-  CHECK(invalid.quality.moments.nonfinite != 0);
+  for (const std::uint32_t b : {22u, 23u}) {
+    const std::size_t n = std::size_t{1} << b;
+    const std::size_t chunks = n >> 16;
+    for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+      CAPTURE(b, int(layout));
+      CodecBuffer source(n, layout), decoded(n, layout);
+      std::vector<C> values(n);
+      for (std::size_t i = 0; i < n; ++i)
+        values[i] = C(float(int(i % 13) - 6) / 64, float(int(i % 9) - 4) / 128);
+      source.upload(values, context.stream());
+      decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+      backend::hip::PlanarWindowBudget budget;
+      budget.direction = 0.001;
+      budget.norm_lo = 0.9;
+      budget.norm_hi = 1.1;
+      budget.affine_direction = 0.001L;
+      budget.affine_slope = 0.002L;
+      budget.stage_gain_cap = 0.001L;
+      PlanarCodec codec(n, context.stream(), layout, compqsim::compression::Representation::kQuantized, 1);
+      REQUIRE(codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr) ==
+              chunks);
+      std::optional<compression::unified_window::Moments> settled;
+      const auto encoded = codec.encode_prepared(0, &settled);
+      REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
+      REQUIRE(encoded.meta.amplitude_count == n);
+      REQUIRE(encoded.meta.payload_len > compression::native_directory_bytes(n));
+      REQUIRE(encoded.meta.payload_len < n * sizeof(C));
+      REQUIRE(settled);
+      CHECK(settled->valid);
+      DeviceTestBuffer<std::byte> packet(encoded.meta.payload_len);
+      REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, packet.count,
+                             hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+      REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+      const backend::hip::NativeDecodeItem item{&encoded.meta, packet.pointer,
+                                                decoded.view()};
+      REQUIRE(codec.decode_native_batch({item}) == chunks);
+      const auto actual = decoded.read(context.stream());
+      double residual = 0.0, output_energy = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        residual += std::norm(std::complex<double>(actual[i]) -
+                              std::complex<double>(values[i]));
+        output_energy += std::norm(std::complex<double>(actual[i]));
+      }
+      CHECK(residual <= budget.direction * output_energy);
+      CodecBuffer scalar_decoded(n, layout);
+      scalar_decoded.upload(std::vector<C>(n, C(-3.25f, 7.5f)), context.stream());
+      codec.decode(encoded.meta, packet.pointer, scalar_decoded.view());
+      check_bits(actual, scalar_decoded.read(context.stream()));
+    }
+  }
 }
 
-TEST_CASE("compacted previews preserve worker indices and component support", "[hip][codec][native]") {
+TEST_CASE("split-stream reload rejects a corrupt later window before publishing",
+          "[hip][codec][native][geometry][batched]") {
+  // A packet corrupted in the last subpacket (second window at b=22) must
+  // fail the whole reload without writing the sentinel output, matching
+  // the single-window guard's no-publish-on-error property.
   test::HipContext context;
-  const auto stream = context.stream();
-  constexpr std::size_t n = 1u << 16;
-  constexpr auto layout = WorkspaceLayout::kAoS;
-  CodecBuffer zero(n, layout), re(n, layout), im(n, layout), dst(n, layout);
-  std::vector<C> zeros(n), real(n, C(.25f, 0.f)), imaginary(n, C(0.f, -.5f));
-  zero.upload(zeros, stream);
-  re.upload(real, stream);
-  im.upload(imaginary, stream);
-  dst.upload(std::vector<C>(n, C(1.f, 1.f)), stream);
-  PlanarCodec codec(n, stream, layout, compression::kCodecNative, 4);
-  PlanarCodec decoder(n, stream, layout, compression::kCodecNative, 0);
+  constexpr std::size_t n = std::size_t{1} << 22;
+  constexpr std::size_t chunks = n >> 16;
+  const auto layout = WorkspaceLayout::kAoS;
+  CodecBuffer source(n, layout), decoded(n, layout);
+  std::vector<C> values(n);
+  for (std::size_t i = 0; i < n; ++i)
+    values[i] = C(float(int(i % 13) - 6) / 64, float(int(i % 9) - 4) / 128);
+  source.upload(values, context.stream());
+  const std::vector<C> sentinel(n, C(-17.5f, .23f));
+  decoded.upload(sentinel, context.stream());
   backend::hip::PlanarWindowBudget budget;
-  budget.direction = .001;
-  budget.norm_lo = .9;
+  budget.direction = 0.001;
+  budget.norm_lo = 0.9;
   budget.norm_hi = 1.1;
-  budget.affine_direction = budget.stage_gain_cap = .001L;
-  budget.affine_slope = .002L;
-  const backend::hip::NativeInputStats stats[] = {
-      {0., 0, 0, 0, 6, 1}, {n*.0625, 0, n, 1, 13, 0},
-      {0., 0, 0, 0, 6, 1}, {n*.25, 1, n, 1, 19, 0}};
-  REQUIRE(codec.prepare_budget_encode_batch({zero.input(), re.input(), zero.input(), im.input()},
-                                             budget, nullptr, nullptr, stats) == 2);
-  for (unsigned i = 0; i < 4; ++i) {
-    const auto encoded = codec.encode_prepared(i);
-    if (i%2 == 0) {
-      CHECK(encoded.meta.codec == compression::kCodecZero);
-      continue;
+  budget.affine_direction = 0.001L;
+  budget.affine_slope = 0.002L;
+  budget.stage_gain_cap = 0.001L;
+  PlanarCodec codec(n, context.stream(), layout, compqsim::compression::Representation::kQuantized, 1);
+  REQUIRE(codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr) ==
+          chunks);
+  const auto encoded = codec.encode_prepared(0, nullptr);
+  REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kQuantized);
+  DeviceTestBuffer<std::byte> packet(encoded.meta.payload_len);
+  REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, packet.count,
+                         hipMemcpyDeviceToDevice, context.stream()) == hipSuccess);
+  REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+  auto bytes = packet.read(context.stream());
+  const auto read_u32 = [&bytes](std::size_t at) {
+    return std::uint32_t(bytes[at]) | (std::uint32_t(bytes[at + 1]) << 8) |
+           (std::uint32_t(bytes[at + 2]) << 16) | (std::uint32_t(bytes[at + 3]) << 24);
+  };
+  const std::size_t last_entry = compression::kNativeChunkCountBytes +
+      (chunks - 1) * compression::kNativeChunkDirectoryEntryBytes;
+  const std::size_t last_offset = read_u32(last_entry);
+  REQUIRE(last_offset + 8 < bytes.size());
+  bytes[last_offset + 8] ^= std::byte{1};
+  packet.upload(bytes, context.stream());
+  const backend::hip::NativeDecodeItem item{&encoded.meta, packet.pointer,
+                                            decoded.view()};
+  CHECK_THROWS_AS(codec.decode_native_batch({item}), std::invalid_argument);
+  check_bits(decoded.read(context.stream()), sentinel);
+  bytes[last_offset + 8] ^= std::byte{1};
+
+  // Payload-only corruption in the last subpacket (second reload window):
+  // keep the subpacket header and every length intact, flip the first
+  // payload byte of its first chunk. Header prevalidation cannot see
+  // this; the reload must fail before the first window is published, so
+  // the whole sentinel buffer survives.
+  constexpr std::size_t subpacket_chunks = (1u << 16) * sizeof(C) / 16384;
+  const std::size_t payload_start = last_offset + 16 + 2 * subpacket_chunks;
+  REQUIRE(payload_start < bytes.size());
+  bytes[payload_start] ^= std::byte{1};
+  packet.upload(bytes, context.stream());
+  CHECK_THROWS_AS(codec.decode_native_batch({item}), std::runtime_error);
+  check_bits(decoded.read(context.stream()), sentinel);
+  bytes[payload_start] ^= std::byte{1};
+  packet.upload(bytes, context.stream());
+  REQUIRE(codec.decode_native_batch({item}) == chunks);
+  const auto restored = decoded.read(context.stream());
+  double residual = 0.0, output_energy = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    residual += std::norm(std::complex<double>(restored[i]) -
+                          std::complex<double>(values[i]));
+    output_energy += std::norm(std::complex<double>(restored[i]));
+  }
+  CHECK(residual <= budget.direction * output_energy);
+
+  // The SoA route publishes by unpacking each window after its reload;
+  // the same payload corruption must also leave its buffer untouched.
+  {
+    CodecBuffer soa_decoded(n, WorkspaceLayout::kSoA);
+    soa_decoded.upload(sentinel, context.stream());
+    PlanarCodec soa_codec(n, context.stream(), WorkspaceLayout::kSoA,
+                          compqsim::compression::Representation::kQuantized, 1);
+    const backend::hip::NativeDecodeItem soa_item{&encoded.meta, packet.pointer,
+                                                  soa_decoded.view()};
+    bytes[payload_start] ^= std::byte{1};
+    packet.upload(bytes, context.stream());
+    CHECK_THROWS_AS(soa_codec.decode_native_batch({soa_item}), std::runtime_error);
+    check_bits(soa_decoded.read(context.stream()), sentinel);
+    bytes[payload_start] ^= std::byte{1};
+    packet.upload(bytes, context.stream());
+    REQUIRE(soa_codec.decode_native_batch({soa_item}) == chunks);
+    const auto soa_actual = soa_decoded.read(context.stream());
+    residual = 0.0;
+    output_energy = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      residual += std::norm(std::complex<double>(soa_actual[i]) -
+                            std::complex<double>(values[i]));
+      output_energy += std::norm(std::complex<double>(soa_actual[i]));
     }
-    REQUIRE(encoded.meta.codec == compression::kCodecNative);
-    CHECK(encoded.stats.prepared_quality);
-    CHECK(encoded.quality.moments.n == stats[i].norm);
-    DeviceTestBuffer<unsigned char> packet(encoded.meta.payload_len);
-    REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload, encoded.meta.payload_len,
-                           hipMemcpyDeviceToDevice, stream) == hipSuccess);
-    decoder.decode(encoded.meta, packet.pointer, dst.view());
-    const auto decoded = dst.read(stream);
-    double e = 0.;
-    const auto& original = i == 1 ? real : imaginary;
-    for (std::size_t j = 0; j < n; ++j)
-      e += std::norm(std::complex<double>(decoded[j]) - std::complex<double>(original[j]));
-    CHECK(std::abs(e-encoded.quality.moments.e) <= 1e-10 * (1. + e));
-    CHECK(std::all_of(decoded.begin(), decoded.end(), [i](C v) {
-      return i == 1 ? v.imag() == 0.f : v.real() == 0.f;
-    }));
+    CHECK(residual <= budget.direction * output_energy);
+  }
+}
+
+TEST_CASE("prepared preview matches actual writeback representation", "[hip][codec][native]") {
+  // The certified preview quality of a prepared block must describe the
+  // packet that encode_prepared actually writes: when the native packet
+  // is not shorter than Raw, writeback flips to Raw with exact moments,
+  // and a preview-based precheck would certify the wrong moments.
+  test::HipContext context;
+  constexpr std::size_t n = 4096;
+  bool saw_native = false, saw_raw = false;
+  for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+    CAPTURE(seed);
+    CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> uniform(-1.f, 1.f);
+    std::vector<C> values(n);
+    for (auto& v : values) v = C(uniform(rng), uniform(rng));
+    source.upload(values, context.stream());
+    decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS,
+                      compqsim::compression::Representation::kQuantized, 2);
+    (void)codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr);
+    std::vector<std::size_t> quote_sizes;
+    (void)codec.inspect_budget_packet_bytes({source.input()}, quote_sizes);
+    const auto outcome = codec.prepared_outcome(0, true);
+    REQUIRE(outcome.has_value());
+    REQUIRE(outcome->quality.has_value());
+    const auto encoded = codec.encode_prepared(0, nullptr);
+    if (encoded.meta.representation == compqsim::compression::Representation::kRaw) saw_raw = true;
+    if (encoded.meta.representation == compqsim::compression::Representation::kQuantized) saw_native = true;
+    CHECK(outcome->meta.representation == encoded.meta.representation);
+    CHECK(outcome->wire_bytes ==
+          compression::envelope_header_size(encoded.meta) + encoded.meta.payload_len);
+    REQUIRE(quote_sizes.size() == 1);
+    CHECK(quote_sizes[0] == outcome->wire_bytes);
+    CHECK(outcome->quality->moments.n == encoded.quality.moments.n);
+    CHECK(outcome->quality->moments.o == encoded.quality.moments.o);
+    CHECK(outcome->quality->moments.d_re == encoded.quality.moments.d_re);
+    CHECK(outcome->quality->moments.d_im == encoded.quality.moments.d_im);
+    CHECK(outcome->quality->moments.e == encoded.quality.moments.e);
+    CHECK(outcome->quality->moments.nonfinite == encoded.quality.moments.nonfinite);
+    if (encoded.meta.representation == compqsim::compression::Representation::kRaw) {
+      codec.decode(encoded.meta, encoded.device_payload, decoded.view());
+      check_bits(decoded.read(context.stream()), values);
+    }
+  }
+  CHECK(saw_native);
+  // A tiny direction cannot be certified: preparation falls back to the
+  // exact path, whose slots carry no preview at all. Mixed-window
+  // prechecks must still obtain their (exact) moments somehow instead of
+  // revoking every structure candidate in the window.
+  {
+    CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> uniform(-1.f, 1.f);
+    std::vector<C> values(n);
+    for (auto& v : values) v = C(uniform(rng), uniform(rng));
+    source.upload(values, context.stream());
+    decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 1e-12;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 1e-12L;
+    budget.affine_slope = 2e-12L;
+    budget.stage_gain_cap = 1e-12L;
+    PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS,
+                      compqsim::compression::Representation::kQuantized, 2);
+    (void)codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr);
+    std::vector<std::size_t> quote_sizes;
+    (void)codec.inspect_budget_packet_bytes({source.input()}, quote_sizes);
+    const auto outcome = codec.prepared_outcome(0, true);
+    REQUIRE(outcome.has_value());
+    REQUIRE(outcome->quality.has_value());
+    const auto encoded = codec.encode_prepared(0, nullptr);
+    CHECK(outcome->meta.representation == encoded.meta.representation);
+    CHECK(outcome->quality->moments.e == encoded.quality.moments.e);
+    CHECK(outcome->quality->moments.n == encoded.quality.moments.n);
+    if (encoded.meta.representation == compqsim::compression::Representation::kRaw) {
+      codec.decode(encoded.meta, encoded.device_payload, decoded.view());
+      check_bits(decoded.read(context.stream()), values);
+    }
+  }
+  // Nonfinite input: Raw outcome carrying the exact (nonfinite) moments.
+  {
+    CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
+    const std::vector<C> values(n, C(0.f, std::numeric_limits<float>::infinity()));
+    source.upload(values, context.stream());
+    decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS,
+                      compqsim::compression::Representation::kQuantized, 2);
+    (void)codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr);
+    std::vector<std::size_t> quote_sizes;
+    (void)codec.inspect_budget_packet_bytes({source.input()}, quote_sizes);
+    const auto outcome = codec.prepared_outcome(0, true);
+    REQUIRE(outcome.has_value());
+    REQUIRE(outcome->quality.has_value());
+    CHECK(outcome->meta.representation == compqsim::compression::Representation::kRaw);
+    const auto encoded = codec.encode_prepared(0, nullptr);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kRaw);
+    CHECK(outcome->quality->moments.nonfinite == encoded.quality.moments.nonfinite);
+    CHECK(outcome->quality->moments.nonfinite > 0);
+    saw_raw = true;
+    codec.decode(encoded.meta, encoded.device_payload, decoded.view());
+    check_bits(decoded.read(context.stream()), values);
+  }
+  // Zero block: Zero outcome with zero moments and envelope-only wire size.
+  {
+    CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
+    const std::vector<C> values(n);
+    source.upload(values, context.stream());
+    decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS,
+                      compqsim::compression::Representation::kQuantized, 2);
+    (void)codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr);
+    std::vector<std::size_t> quote_sizes;
+    (void)codec.inspect_budget_packet_bytes({source.input()}, quote_sizes);
+    const auto outcome = codec.prepared_outcome(0, true);
+    REQUIRE(outcome.has_value());
+    REQUIRE(outcome->quality.has_value());
+    CHECK(outcome->meta.representation == compqsim::compression::Representation::kZero);
+    CHECK(outcome->quality->moments.n == 0);
+    CHECK(outcome->quality->moments.e == 0);
+    const auto encoded = codec.encode_prepared(0, nullptr);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kZero);
+    codec.decode(encoded.meta, nullptr, decoded.view());
+    check_bits(decoded.read(context.stream()), values);
+  }
+  CHECK(saw_raw);
+}
+
+TEST_CASE("batched prepared quotes select the worker by logical block index",
+          "[hip][codec][native][batched]") {
+  // b=12 with width two puts one packet in each worker, so both blocks
+  // carry packet_index 0. The second block's quote must come from worker
+  // one; reading worker zero's length would quote the first packet for
+  // both blocks and disagree with the committed writeback.
+  test::HipContext context;
+  constexpr std::size_t n = 1u << 12;
+  const auto stream = context.stream();
+  for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+    CAPTURE(int(layout));
+    CodecBuffer first(n, layout), second(n, layout);
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<float> uniform(-1.f, 1.f);
+    std::vector<C> values0(n), values1(n);
+    for (auto& v : values0) v = C(uniform(rng), uniform(rng));
+    for (std::size_t i = 0; i < n; ++i)
+      values1[i] = C(float(int(i % 11) - 5) / 64, float(int(i % 7) - 3) / 128);
+    first.upload(values0, stream);
+    second.upload(values1, stream);
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    PlanarCodec codec(n, stream, layout, compqsim::compression::Representation::kQuantized, 2);
+    REQUIRE(codec.prepare_budget_encode_batch({first.input(), second.input()}, budget,
+                                              nullptr, nullptr) == 2);
+    std::vector<std::size_t> quote_sizes;
+    const auto quoted = codec.inspect_budget_packet_bytes(
+        {first.input(), second.input()}, quote_sizes);
+    REQUIRE(quote_sizes.size() == 2);
+    const auto outcome0 = codec.prepared_outcome(0, true);
+    const auto outcome1 = codec.prepared_outcome(1, true);
+    REQUIRE(outcome0.has_value());
+    REQUIRE(outcome1.has_value());
+    REQUIRE(outcome0->meta.representation == compqsim::compression::Representation::kQuantized);
+    REQUIRE(outcome1->meta.representation == compqsim::compression::Representation::kQuantized);
+    const auto encoded0 = codec.encode_prepared(0, nullptr);
+    const auto encoded1 = codec.encode_prepared(1, nullptr);
+    REQUIRE(encoded0.meta.representation == compqsim::compression::Representation::kQuantized);
+    REQUIRE(encoded1.meta.representation == compqsim::compression::Representation::kQuantized);
+    REQUIRE(encoded0.meta.payload_len != encoded1.meta.payload_len);
+    const auto wire = [](const auto& result) {
+      return compression::envelope_header_size(result.meta) + result.meta.payload_len;
+    };
+    CHECK(outcome0->meta.payload_len == encoded0.meta.payload_len);
+    CHECK(outcome1->meta.payload_len == encoded1.meta.payload_len);
+    CHECK(outcome0->wire_bytes == wire(encoded0));
+    CHECK(outcome1->wire_bytes == wire(encoded1));
+    CHECK(quote_sizes[0] == wire(encoded0));
+    CHECK(quote_sizes[1] == wire(encoded1));
+    CHECK(quoted == wire(encoded0) + wire(encoded1));
+  }
+}
+
+TEST_CASE("batched encode scan does not misclassify pure imaginary blocks as zero",
+          "[hip][codec][native][geometry][batched]") {
+  // Every amplitude is bitwise +0 real and nonzero imaginary. At b=21
+  // (one 65536-amplitude scan tile) and b=22 (131072) the packed 16-bit
+  // imaginary counter of the batched scan wrapped to zero, so the block
+  // was committed as a Zero packet and fidelity acceptance failed.
+  test::HipContext context;
+  for (const std::uint32_t b : {21u, 22u}) {
+    const std::size_t n = std::size_t{1} << b;
+    for (const auto layout : {WorkspaceLayout::kAoS, WorkspaceLayout::kSoA}) {
+      CAPTURE(b, int(layout));
+      CodecBuffer source(n, layout), decoded(n, layout);
+      std::vector<C> values(n);
+      for (std::size_t i = 0; i < n; ++i)
+        values[i] = C(0.0f, 0.125f * float(1 + (i % 7)));
+      source.upload(values, context.stream());
+      decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+      // Width one exercises the batched scan; an empty budget keeps the
+      // exact Raw fallback so the round trip must be bitwise.
+      PlanarCodec codec(n, context.stream(), layout, compqsim::compression::Representation::kQuantized, 1);
+      REQUIRE(codec.prepare_budget_encode_batch({source.input()}, {}, nullptr, nullptr) == 0);
+      const auto encoded = codec.encode_prepared(0);
+      REQUIRE(encoded.meta.representation != compqsim::compression::Representation::kZero);
+      REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kRaw);
+      codec.decode(encoded.meta, encoded.device_payload, decoded.view());
+      check_bits(decoded.read(context.stream()), values);
+    }
+  }
+  // Purely real nonzero input pins the real lane on the same b=21 tile.
+  {
+    constexpr std::size_t n = std::size_t{1} << 21;
+    CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
+    std::vector<C> values(n);
+    for (std::size_t i = 0; i < n; ++i)
+      values[i] = C(0.125f * float(1 + (i % 7)), 0.0f);
+    source.upload(values, context.stream());
+    decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS,
+                      compqsim::compression::Representation::kQuantized, 1);
+    REQUIRE(codec.prepare_budget_encode_batch({source.input()}, {}, nullptr, nullptr) == 0);
+    const auto encoded = codec.encode_prepared(0);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kRaw);
+    codec.decode(encoded.meta, encoded.device_payload, decoded.view());
+    check_bits(decoded.read(context.stream()), values);
+  }
+  // All-imaginary-nonfinite input pins the invalid counters on the same
+  // path: it must stay Raw, never Zero or Native.
+  {
+    constexpr std::size_t n = std::size_t{1} << 21;
+    CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
+    const std::vector<C> values(
+        n, C(0.0f, std::numeric_limits<float>::infinity()));
+    source.upload(values, context.stream());
+    decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS,
+                      compqsim::compression::Representation::kQuantized, 1);
+    REQUIRE(codec.prepare_budget_encode_batch({source.input()}, {}, nullptr, nullptr) == 0);
+    const auto encoded = codec.encode_prepared(0);
+    REQUIRE(encoded.meta.representation == compqsim::compression::Representation::kRaw);
+    codec.decode(encoded.meta, encoded.device_payload, decoded.view());
+    check_bits(decoded.read(context.stream()), values);
+  }
+  // A certified budget on the same pure imaginary input must produce a
+  // decodable packet (Native or the exact fallback), never Zero.
+  {
+    constexpr std::size_t n = std::size_t{1} << 21;
+    CodecBuffer source(n, WorkspaceLayout::kAoS), decoded(n, WorkspaceLayout::kAoS);
+    std::vector<C> values(n);
+    for (std::size_t i = 0; i < n; ++i)
+      values[i] = C(0.0f, 0.125f * float(1 + (i % 7)));
+    source.upload(values, context.stream());
+    decoded.upload(std::vector<C>(n, C(-17.5f, .23f)), context.stream());
+    backend::hip::PlanarWindowBudget budget;
+    budget.direction = 0.001;
+    budget.norm_lo = 0.9;
+    budget.norm_hi = 1.1;
+    budget.affine_direction = 0.001L;
+    budget.affine_slope = 0.002L;
+    budget.stage_gain_cap = 0.001L;
+    PlanarCodec codec(n, context.stream(), WorkspaceLayout::kAoS,
+                      compqsim::compression::Representation::kQuantized, 1);
+    codec.prepare_budget_encode_batch({source.input()}, budget, nullptr, nullptr);
+    const auto encoded = codec.encode_prepared(0);
+    REQUIRE(encoded.meta.representation != compqsim::compression::Representation::kZero);
+    DeviceTestBuffer<std::byte> packet(encoded.meta.payload_len);
+    if (encoded.meta.payload_len) {
+      REQUIRE(hipMemcpyAsync(packet.pointer, encoded.device_payload,
+                             encoded.meta.payload_len, hipMemcpyDeviceToDevice,
+                             context.stream()) == hipSuccess);
+      REQUIRE(hipStreamSynchronize(context.stream()) == hipSuccess);
+    }
+    codec.decode(encoded.meta, encoded.meta.payload_len ? packet.pointer : nullptr,
+                 decoded.view());
+    const auto actual = decoded.read(context.stream());
+    double residual = 0.0, output_energy = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      residual += std::norm(std::complex<double>(actual[i]) -
+                            std::complex<double>(values[i]));
+      output_energy += std::norm(std::complex<double>(actual[i]));
+    }
+    CHECK(residual <= budget.direction * output_energy);
   }
 }

@@ -170,29 +170,28 @@ struct PacketModel {
   // Fragmentation can pin most of a page until its last packet is gone.
   // Prefer individual slots if the per-rank pool cannot even accommodate
   // one dense component per block. Actual page admission stays local.
-  bool allow_pages(memory::DeviceUsage usage, std::uint64_t held, std::uint64_t rank_blocks) const {
+  bool allow_pages(memory::DeviceUsage usage, std::uint64_t held, std::uint64_t rank_blocks,
+                   unsigned b = 16) const {
     if (!rank_blocks || held > usage.occupied_bytes) return false;
     const auto external = usage.occupied_bytes - held;
     if (external >= usage.budget_bytes) return false;
-    constexpr unsigned b = compression::template_wire::kFactorCount;
-    const auto component = estimate({0, b, true}, b, false, false, true).group;
+    const auto component = estimate({0, b, true}, b, false, false, true, b).group;
     return (usage.budget_bytes - external) / rank_blocks >= component;
   }
 
   Footprint estimate(const Shape& shape, unsigned width, bool alias, bool mate,
-                     bool stress) const {
+                     bool stress, unsigned b = 16) const {
     namespace wire = compression::template_wire;
-    constexpr unsigned b = wire::kFactorCount;
-    constexpr unsigned raw = 8u << b;
+    const std::uint64_t raw = std::uint64_t{8} << b;
     const double live = std::ldexp(1., shape.block_bits);
-    const unsigned local = 1u << shape.within_bits;
+    const std::uint64_t local = std::uint64_t{1} << shape.within_bits;
     const auto per_group = std::uint64_t{1} << (width - b);
     const bool sparse = local <= wire::kMaxSparseEntries && direction > 0;
-    unsigned payload = raw;
+    std::uint64_t payload = raw;
     if (shape.constant && direction > 0.) {
       payload = wire::kConstantPacketBytes;
     } else if (sparse) {
-      payload = wire::sparse_packet_bytes(local);
+      payload = wire::sparse_packet_bytes(static_cast<std::uint32_t>(local));
     } else if (direction > 0.) {
       // h^2 = 3 D / K, so a signed label at RMS size uses about
       // log2(1 + 1/sqrt(3 D/E)) bits. Estimate one BIT mask per 8
@@ -206,22 +205,22 @@ struct PacketModel {
         bits = std::min(bits, .5 * m * std::erfc(-z / std::sqrt(2.)) +
                                sd * std::exp(-.5 * z * z) / std::sqrt(2. * 3.14159265358979323846));
       }
-      const unsigned scalars = shape.real ? 1 : 2;
-      const unsigned chunks = 16 * scalars;
+      const std::uint64_t scalars = shape.real ? 1 : 2;
+      const std::uint64_t chunks = (b >= 12 ? std::uint64_t{1} << (b - 12) : 1) * scalars;
       const double density = std::ldexp(double(local), -int(b));
       const double masks = stress ? std::min(1., 8. * density) : 1. - std::pow(1. - density, 8);
       const double body = (stress ? 585. : 512.) * bits * masks;
       const double proposed = 16. + chunks * (2. + 6. + std::ceil(body));
-      const unsigned limit = raw * scalars / 2;
-      payload = static_cast<unsigned>(std::min<double>(limit, proposed));
+      const std::uint64_t limit = raw * scalars / 2;
+      payload = static_cast<std::uint64_t>(std::min<double>(double(limit), proposed));
     }
     const double copies = alias && !stress && live >= 2 ? live / 2 : 0;
     const double slot = memory::MemoryManager::round_capacity(payload);
     // A nominally empty batch in the mate can be persisted as Raw (e.g.
     // signed zeros) and dropped only when the completed group is aliased.
     const double transient = stress && mate && sparse ?
-        std::max(0., per_group - live) * raw : 0.;
-    return {(live - copies) * payload, (live - copies) * slot,
+        std::max(0., per_group - live) * double(raw) : 0.;
+    return {(live - copies) * double(payload), (live - copies) * slot,
             std::min(live, double(per_group)) * slot, transient};
   }
 };

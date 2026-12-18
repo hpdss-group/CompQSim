@@ -44,6 +44,7 @@
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   }
 
+
   void require_device_capacity(std::uint64_t required, DeviceAdmission capacity) const {
     if (required && capacity.fits(required) && capacity.room - required < capacity.reclaimable) {
       const auto need = capacity.reclaimable - (capacity.room - required);
@@ -89,9 +90,9 @@
   }
 
   void ensure_payload_codec(const compression::BlockMeta& meta) {
-    if (!compression::is_lossy_codec(meta.codec))
+    if (!compression::is_compressed_representation(meta))
       throw std::invalid_argument("compqsim: packet layout differs from the selected profile");
-    if (compression::is_structure_codec(meta.codec)) {
+    if (compression::is_structure_representation(meta.representation)) {
       if (!structure_codec_) throw std::invalid_argument("compqsim: native structure reload needs its runtime");
       return;
     }
@@ -103,9 +104,9 @@
     hip_check(hipStreamSynchronize(stream_), "drain before native codec initialization");
     const auto input_bytes = codecs_.capacity() == 0 ? raw_block_bytes_ : 0;
     const auto estimate = backend::hip::PlanarCodec::estimate_device_bytes(
-        block_amplitudes_, workspace_layout_, compression::kCodecNative, batch_width_);
+        block_amplitudes_, workspace_layout_, compqsim::compression::Representation::kQuantized, batch_width_);
     const auto host_estimate = backend::hip::PlanarCodec::estimate_host_bytes(
-        block_amplitudes_, workspace_layout_, compression::kCodecNative, batch_width_);
+        block_amplitudes_, workspace_layout_, compqsim::compression::Representation::kQuantized, batch_width_);
     require_device_capacity(checked_sum(estimate, input_bytes));
     require_host_capacity(host_estimate);
     publish_ledger(checked_sum(device_bytes(), checked_sum(estimate, input_bytes)),
@@ -113,7 +114,7 @@
     try {
       codecs_.ensure_encoded_io(raw_block_bytes_);
       auto codec_object = std::make_unique<backend::hip::PlanarCodec>(
-          block_amplitudes_, stream_, workspace_layout_, compression::kCodecNative, batch_width_);
+          block_amplitudes_, stream_, workspace_layout_, compqsim::compression::Representation::kQuantized, batch_width_);
       codecs_.install(std::move(codec_object));
       verify_codec_allocation(estimate, host_estimate);
     } catch (...) {
@@ -133,7 +134,7 @@
 
   // upload_block/upload_block_device 共用的落点选择与 SoA-Raw 收尾解码。
   void* upload_destination(std::uint64_t rank, const compression::BlockMeta& meta) {
-    if (meta.codec != compression::kCodecRaw) {
+    if (meta.representation != compqsim::compression::Representation::kRaw) {
       ensure_payload_codec(meta);
       return codecs_.encoded_io();
     }
@@ -141,7 +142,7 @@
   }
 
   void decode_soa_raw_upload(std::uint64_t rank, const compression::BlockMeta& meta) {
-    if (workspace_layout_ == WorkspaceLayout::kSoA && meta.codec == compression::kCodecRaw) {
+    if (workspace_layout_ == WorkspaceLayout::kSoA && meta.representation == compqsim::compression::Representation::kRaw) {
       codecs_.codec()->decode(meta, codecs_.encoded_io(), slot_view(rank));
     }
   }
@@ -204,7 +205,8 @@
     return (banks_ ? banks_->allocated_bytes() : 0) + codecs_.capacity() +
            orbit_alias_trial_.device_bytes() + orbit_reload_items_.bytes + audit_result_.bytes +
            (codecs_.has_codec() ? codecs_.codec()->workspace_bytes() : 0) +
-           (structure_codec_ ? backend::hip::NativeStructureCodec::device_bytes(batch_width_) : 0);
+           (structure_codec_ ? backend::hip::NativeStructureCodec::device_bytes(
+                                 structure_capacity_, static_cast<unsigned>(block_amplitudes_)) : 0);
   }
 
   std::uint64_t host_bytes() const {
@@ -213,7 +215,8 @@
            std::uint64_t(resident_status_.capacity()) * sizeof(int) +
            refill_.inputs.capacity() * sizeof(const compression::CompressedBlock*) +
            quality_state_.host_bytes() +
-           (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(batch_width_) : 0);
+           (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(
+                                 structure_capacity_, static_cast<unsigned>(block_amplitudes_)) : 0);
   }
 
   void publish_ledger(std::uint64_t device, std::uint64_t host) {
@@ -235,20 +238,26 @@
   double audit_energy(std::uint64_t amplitudes, hipStream_t stream) {
     if (!norm_audit_ || !amplitudes || !audit_result_.data) return 0.0;
     if (amplitudes > ws_amplitudes_) amplitudes = ws_amplitudes_;
+    const std::uint64_t needed_blocks =
+        (amplitudes + kAuditThreads - 1) / kAuditThreads;
+    const unsigned grid = static_cast<unsigned>(
+        std::min<std::uint64_t>(kAuditMaxBlocks, std::max<std::uint64_t>(1, needed_blocks)));
     auto* out = static_cast<double*>(audit_result_.data);
     if (workspace_layout_ == WorkspaceLayout::kSoA)
-      hipLaunchKernelGGL((audit_energy_kernel<WorkspaceLayout::kSoA>), dim3(1),
+      hipLaunchKernelGGL((audit_energy_kernel<WorkspaceLayout::kSoA>), dim3(grid),
                          dim3(kAuditThreads), 0, stream,
                          backend::hip::as_const(workspace_view()), amplitudes, out);
     else
-      hipLaunchKernelGGL((audit_energy_kernel<WorkspaceLayout::kAoS>), dim3(1),
+      hipLaunchKernelGGL((audit_energy_kernel<WorkspaceLayout::kAoS>), dim3(grid),
                          dim3(kAuditThreads), 0, stream,
                          backend::hip::as_const(workspace_view()), amplitudes, out);
     hip_check(hipGetLastError(), "audit energy launch");
-    double value = 0.0;
-    hip_check(hipMemcpyAsync(&value, out, sizeof(value), hipMemcpyDeviceToHost, stream),
+    double partials[kAuditMaxBlocks] = {};
+    hip_check(hipMemcpyAsync(partials, out, grid * sizeof(double), hipMemcpyDeviceToHost, stream),
               "audit energy readback");
     hip_check(hipStreamSynchronize(stream), "audit energy synchronize");
+    double value = 0.0;
+    for (unsigned i = 0; i < grid; ++i) value += partials[i];
     return value;
   }
 
@@ -283,6 +292,7 @@
       throw std::logic_error("compqsim: consume the encoded result before reusing its source");
     }
   }
+
   void ensure_device_window() {
     require_consumed();
     hip_check(hipSetDevice(options_.device_id), "hipSetDevice(context)");
@@ -328,15 +338,14 @@
   std::unique_ptr<WorkspaceBanks> banks_;
   CodecSession codecs_;
   backend::hip::orbit_alias::Trial orbit_alias_trial_;
-  bool cross_card_alias_ = false;
   backend::hip::DeviceBuffer orbit_reload_items_;
   std::unique_ptr<backend::hip::NativeStructureCodec> structure_codec_;
   std::vector<compression::CompressedBlock> remote_alias_owners_;
   std::unordered_map<BlockId, std::size_t> remote_alias_owner_index_;
+  std::size_t structure_capacity_ = 0;
   std::size_t batch_width_ = 0;
   bool pace_encode_ = false;
   bool prime_workers_ = false;
-  std::vector<backend::hip::NativeDecodeItem> native_reload_items_;
   const void* planar_source_ = nullptr;
   struct Refill {
     std::vector<const compression::CompressedBlock*> inputs;
@@ -352,8 +361,6 @@
   double window_direction_ = 0.;
   compression::WindowBudgetLedger budget_ledger_;
   backend::hip::GatePlanHitCounters gate_plan_hits_{};
-  std::uint64_t unified_structure_rejected_ = 0;
-
   std::optional<stage_fidelity::CertifiedStageLimits> certified_stage_limits() const override {
     return budget_ledger_.certify_balance();
   }

@@ -22,10 +22,12 @@
 
 #include <compqsim/circuit.hpp>
 #include <compqsim/circuit_builder.hpp>
+#include <compqsim/circuit_validation.hpp>
 #include <compqsim/execution_session.hpp>
 #include <compqsim/options.hpp>
 #include <compqsim/qasm.hpp>
 #include <compqsim/simulator.hpp>
+#include "planner/circuit_simplifier.hpp"
 #include "planner/execution_plan.hpp"
 #include "planner/planner.hpp"
 #include "communication/mpi_session.hpp"
@@ -96,11 +98,20 @@ Circuit layered_random_circuit(std::size_t n, unsigned layers, unsigned seed) {
   return builder.build();
 }
 
+// simulate() 实际消费的电路:与生产入口一致的语义化简结果
+// (显式 template hints 时生产路径跳过化简)。
+Circuit effective_circuit(const Circuit& circuit, const Options& options) {
+  if (!options.template_hints_path.empty()) return circuit;
+  const auto simplified = compqsim::simplify_circuit(circuit);
+  return simplified ? *simplified : circuit;
+}
+
 // 计划推导:全部组数(M4 起统计为全局归约口径)。executor = group mod R
 // 且驱动强制每块 exactly-once —— 总数吻合即每组恰执行一次;某 Stage 的
 // 组数 ≥ R 时,鸽笼保证 ≥R 个 executor 各实际执行。
 std::uint64_t expected_groups_total(const Circuit& circuit, const Options& options) {
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, world().size);
+  const compqsim::ExecutionPlan p =
+      compqsim::plan(effective_circuit(circuit, options), options, world().size);
   std::uint64_t groups = 0;
   for (const auto& stage : p.stages) {
     const compqsim::BlockGroupIterator it(p.layout, stage.inner);
@@ -140,8 +151,14 @@ TEST_CASE("alternate deterministic executor policy yields identical results", "[
                                         compqsim::ExecutorPolicy::kRoundRobin);
     const compqsim::WindowScheduler alt(static_cast<int>(w.size),
                                         compqsim::ExecutorPolicy::kRoundRobinShifted);
-    const compqsim::WindowSchedule def_window = def.schedule(0, groups);
-    const compqsim::WindowSchedule alt_window = alt.schedule(0, groups);
+    const auto def_sched =
+        compqsim::ordinary_stage_schedule(groups, static_cast<int>(w.size),
+                                          compqsim::ExecutorPolicy::kRoundRobin);
+    const auto alt_sched =
+        compqsim::ordinary_stage_schedule(groups, static_cast<int>(w.size),
+                                          compqsim::ExecutorPolicy::kRoundRobinShifted);
+    const compqsim::WindowSchedule def_window = def.schedule(def_sched, 0, groups);
+    const compqsim::WindowSchedule alt_window = alt.schedule(alt_sched, 0, groups);
     bool any_differs = false;
     for (std::uint64_t g = 0; g < groups && !any_differs; ++g) {
       any_differs = def_window.executor(g) != alt_window.executor(g);
@@ -205,7 +222,8 @@ TEST_CASE("execution covers each planned group exactly once with exact results",
   options.block_qubits = 3;
   options.group_qubits = 5;  // num_blocks = 64,组数充足(group_count ≥ R)
 
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, w.size);
+  const compqsim::ExecutionPlan p =
+      compqsim::plan(effective_circuit(circuit, options), options, w.size);
   std::uint64_t total_groups = 0;
   std::uint64_t min_groups_per_stage = ~std::uint64_t{0};
   std::vector<std::uint64_t> stage_base;  // 每 Stage 组 id 的起始偏移
@@ -564,6 +582,25 @@ TEST_CASE("persistent concentration beyond every completable path is rejected",
   CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::fp32_tolerance(circuit.ops.size()).l2);
 }
 
+TEST_CASE("oversized circuit returns planner width error before simplification",
+          "[dist][config]") {
+  // 64 位电路通过公共校验(声明上限 2^32)但超出 Planner 的 63 位上限:
+  // 生产入口必须在化简前给出原规划配置错误,化简器不得先按位宽分配
+  // O(n) 状态(2^32 位声明时将是 GB 级分配)。
+  const Circuit circuit = CircuitBuilder(64).h(0).build();
+  REQUIRE_NOTHROW(compqsim::validate_circuit(circuit));
+  const Options options;
+  bool rejected = false;
+  try {
+    auto result = compqsim::simulate(circuit, options);
+  } catch (const compqsim::UniformConfigError& error) {
+    rejected = true;
+    CHECK(std::string(error.what()).find("num_qubits must be in [1, 63], got 64") !=
+          std::string::npos);
+  }
+  REQUIRE(rejected);
+}
+
 TEST_CASE("empty shard boundary: blocks fewer than ranks", "[dist][boundary]") {
   const World w = world();
   // n=3, b=2 → 2 块;R>2 时高号 rank 空分片(合法)。
@@ -717,10 +754,6 @@ TEST_CASE("cross-card orbit alias resolves its remote owner in queries",
   REQUIRE(result.num_qubits() == 20);
   const auto storage = result.storage_summary();
   if (w.size < 8) CHECK(storage.alias_blocks > 0);
-  if (w.size > 1 && w.size < 8)
-    CHECK(result.stats().aliases_cross_rank_committed > 0);
-  CHECK(result.stats().aliases_committed >=
-        result.stats().aliases_cross_rank_committed);
   CHECK(result.stats().aliases_committed >= storage.alias_blocks);
   const double uniform = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 20));
   const std::uint64_t last = (std::uint64_t{1} << 20) - 1;
@@ -744,14 +777,20 @@ TEST_CASE("cross-card orbit alias resolves its remote owner in queries",
 }
 
 
-TEST_CASE("native phase-template hints preserve the analytic phase state",
+TEST_CASE("phase hints admit no approximate template and tight budget preserves state",
           "[dist][native][phase-template]") {
+  // Scheme B: the FP32 gate-produced phase state is not a bitwise
+  // exact Phase reconstruction, so the hints must not produce any
+  // (approximate) template packet. Analytic accuracy is instead
+  // governed by the fidelity budget, tightened here so the generic
+  // quantization error stays within the FP32 gate tolerance.
   const auto circuit = compqsim::load_qasm2(
       std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/phase.qasm");
   Options options;
   options.codec = "native";
   options.block_qubits = 16;
   options.group_qubits = 18;
+  options.fidelity_error_budget = 1e-7;
   options.template_hints_path =
       std::string(COMPQSIM_TESTS_DATA_DIR) + "/qasm/corpus/multicard/phase.hints";
   auto result = compqsim::simulate(circuit, options);
@@ -769,7 +808,7 @@ TEST_CASE("native phase-template hints preserve the analytic phase state",
   CHECK(std::abs(result.norm() - 1.0) <= compqsim::test::kFp32Short.l2);
   const auto storage = result.storage_summary();
   CHECK(storage.block_count == 16);
-  CHECK(storage.template_blocks > 0);
+  CHECK(storage.template_blocks == 0);
 }
 
 
@@ -841,9 +880,6 @@ TEST_CASE("b<=16 alias tracks local and cross-card owners",
   auto result = compqsim::simulate(circuit, options);
   const auto storage = result.storage_summary();
   if (w.size <= 2) CHECK(storage.alias_blocks > 0);
-  if (w.size == 2) CHECK(result.stats().aliases_cross_rank_committed > 0);
-  CHECK(result.stats().aliases_committed >=
-        result.stats().aliases_cross_rank_committed);
   CHECK(result.stats().aliases_committed >= storage.alias_blocks);
   const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 13));
   const std::uint64_t last = (std::uint64_t{1} << 13) - 1;
@@ -854,6 +890,125 @@ TEST_CASE("b<=16 alias tracks local and cross-card owners",
     CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-4);
   }
   CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+}
+
+TEST_CASE("pair-ineligible geometry runs ordinary scheduling correctly at np4",
+          "[dist][alias][geometry]") {
+  // groups=4、pairs=2 < R=4:跨组配对资格不成立(decide 真值表由单元
+  // 测试钉死),本几何在 np4 走普通调度;结果仍须与解析参考一致。
+  const World w = world();
+  if (w.size != 4) return;
+  CircuitBuilder builder(13);
+  for (std::uint32_t q = 0; q < 13; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "native";
+  options.block_qubits = 10;
+  options.group_qubits = 11;
+  auto result = compqsim::simulate(circuit, options);
+  const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 13));
+  const std::uint64_t last = (std::uint64_t{1} << 13) - 1;
+  for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last}) {
+    CAPTURE(index);
+    CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-4);
+  }
+  CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+}
+
+TEST_CASE("stage-start owner cache serves ordinary inputs without retransmission",
+          "[dist][alias][geometry]") {
+  // 多阶段几何:前一阶段提交 Alias,下一阶段某 owner 块的普通 executor 与
+  // Alias dest 同 rank 时,阶段起始副本应直接供普通输入(命中计数>0),
+  // 且结果与无复用口径一致(解析参考)。
+  const World w = world();
+  if (w.size != 2) return;
+  CircuitBuilder builder(20);
+  for (std::uint32_t q = 0; q < 20; ++q) builder.h(q);
+  const Circuit circuit = builder.build();
+  const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 20));
+  const std::uint64_t last = (std::uint64_t{1} << 20) - 1;
+  std::uint64_t total_hits = 0;
+  for (const auto policy :
+       {compqsim::ExecutorPolicy::kRoundRobin, compqsim::ExecutorPolicy::kRoundRobinShifted}) {
+    Options options;
+    options.codec = "native";
+    options.block_qubits = 16;
+    options.group_qubits = 18;
+    {
+      // 每轮结果在下一轮 simulate 前销毁,避免同进程显存叠加干扰查询准入。
+      auto result = compqsim::detail::simulate_spmd(circuit, options, policy);
+      total_hits += result.stats().alias_owner_cache_hits;
+      for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1}, last}) {
+        CAPTURE(index, static_cast<int>(policy));
+        CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-4);
+      }
+      CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+      CHECK(result.stats().transfer_payload_bytes > 0);
+    }
+  }
+  CHECK(total_hits > 0);
+}
+
+TEST_CASE("alias tracks owners beyond b16 across ranks", "[dist][alias][geometry]") {
+  // Uniform H^n state at b=17/18 with g=b+1 (8 groups, one inner bit):
+  // the cross-group partner (outer-bit flip) must be measured/committed
+  // through the actual block geometry on both compute layouts. np=2
+  // exercises the cross-card owner fetch + host measurement; np=1
+  // exercises the local trial snapshot path. A fixed b<=16 gate or a
+  // wrong owner shift fails the hit and/or analytic sample checks.
+  const World w = world();
+  for (const std::uint32_t b : {std::uint32_t{17}, std::uint32_t{18}}) {
+    const std::uint32_t n = b + 4;
+    CircuitBuilder builder(n);
+    for (std::uint32_t q = 0; q < n; ++q) builder.h(q);
+    const Circuit circuit = builder.build();
+    const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << n));
+    const std::uint64_t last = (std::uint64_t{1} << n) - 1;
+    for (const auto layout : {compqsim::FidelityLayout::kInterleaved,
+                              compqsim::FidelityLayout::kPlanar}) {
+      CAPTURE(b, int(layout));
+      Options options;
+      options.codec = "native";
+      options.fidelity_layout = layout;
+      options.fidelity_error_budget = 1e-3;
+      options.block_qubits = b;
+      options.group_qubits = b + 1;
+      auto result = compqsim::simulate(circuit, options);
+      const auto storage = result.storage_summary();
+      if (w.size <= 2) CHECK(storage.alias_blocks > 0);
+      CHECK(result.stats().aliases_committed >= storage.alias_blocks);
+      for (const std::uint64_t index :
+           {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{12345}, last}) {
+        CAPTURE(index);
+        CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-4);
+      }
+      CHECK(std::abs(result.norm() - 1.0) <= 1e-3);
+    }
+  }
+}
+
+TEST_CASE("oversized block transfer segments across ranks", "[dist][exchange][segmented]") {
+  // A 2^25-amplitude Raw block serializes to a packet just over the
+  // 256 MiB MPI segment bound; np=2 must deliver it intact through the
+  // segmented exchange (multi-segment posting + int64 length negotiation).
+  const World w = world();
+  if (w.size < 2) return;
+  CircuitBuilder builder(26);
+  builder.h(25).h(0);
+  const Circuit circuit = builder.build();
+  Options options;
+  options.codec = "raw";
+  options.block_qubits = 25;
+  options.group_qubits = 26;
+  auto result = compqsim::simulate(circuit, options);
+  const double magnitude = 0.5;
+  for (const std::uint64_t index : {std::uint64_t{0}, std::uint64_t{1},
+                                    std::uint64_t{1} << 25, (std::uint64_t{1} << 25) + 1}) {
+    CAPTURE(index);
+    CHECK(std::abs(result.amplitude(index) - C(magnitude, 0.0)) <= 1e-6);
+  }
+  CHECK(std::abs(result.amplitude((std::uint64_t{1} << 26) - 1)) <= 1e-6);
+  CHECK(std::abs(result.norm() - 1.0) <= 1e-6);
 }
 
 // 契约负例:digest 校验仅存在于契约检查构建(Debug/显式开启),
@@ -1019,7 +1174,10 @@ std::string golden_params(const compqsim::compression::BlockMeta& meta) {
           return std::string{"raw"};
         } else if constexpr (std::is_same_v<P, compqsim::compression::ZeroParams>) {
           return std::string{"zero"};
-        } else if constexpr (std::is_same_v<P, compqsim::compression::InterleavedParams>) {
+        } else if constexpr (std::is_same_v<P, compqsim::compression::StructuralParams>) {
+          return std::string{"structural"};
+        } else if constexpr (std::is_same_v<P, compqsim::compression::InterleavedParams> ||
+                             std::is_same_v<P, compqsim::compression::RealParams>) {
           std::snprintf(buf, sizeof(buf), "err=%.17g", p.error_bound);
           return std::string{buf};
         } else {
@@ -1059,7 +1217,7 @@ void golden_capture_block(void* user, std::size_t stage,
     std::printf("GOLDEN1 scenario=%s rank=%d stage=%zu block=%llu codec=%s fv=%u scalar=%d "
                 "amps=%u plen=%u params=%s digest=%s\n",
                 capture->scenario, capture->rank, stage,
-                static_cast<unsigned long long>(id), meta.codec.c_str(),
+                static_cast<unsigned long long>(id), compqsim::compression::representation_name(meta.representation),
                 static_cast<unsigned>(meta.format_version),
                 static_cast<int>(meta.scalar_type), meta.amplitude_count, meta.payload_len,
                 golden_params(meta).c_str(), digest.c_str());
@@ -1089,14 +1247,12 @@ TEST_CASE("golden packet capture per stage (env-gated)", "[dist][golden]") {
     o.group_qubits = 17;
     scenarios.push_back({"alias", compqsim::load_qasm2(dir + "h.qasm"), o, "alias"});
   }
-  {
-    Options o;
-    o.codec = "native";
-    o.block_qubits = 16;
-    o.group_qubits = 18;
-    o.template_hints_path = dir + "phase.hints";
-    scenarios.push_back({"phase", compqsim::load_qasm2(dir + "phase.qasm"), o, "template"});
-  }
+  // The hinted phase scenario is intentionally not golden-captured:
+  // FP32-produced phase states are not bitwise Phase-exact (Scheme B),
+  // so they encode as generic packets whose dither keys are drawn
+  // from kernel entropy per encode and cannot form a byte baseline.
+  // Phase-template behavior is covered by [phase-template] and the
+  // [structure] codec tests instead.
   {
     Options o;
     o.codec = "native";
@@ -1127,10 +1283,9 @@ TEST_CASE("golden packet capture per stage (env-gated)", "[dist][golden]") {
           scenario.circuit, options, compqsim::ExecutorPolicy::kRoundRobin,
           &golden_capture_block, &capture);
       const auto& stats = result.stats();
-      std::printf("GOLDENSTATS scenario=%s rank=%d aliases=%llu cross=%llu native_calls=%llu\n",
+      std::printf("GOLDENSTATS scenario=%s rank=%d aliases=%llu native_calls=%llu\n",
                   name.c_str(), w.rank,
                   static_cast<unsigned long long>(stats.aliases_committed),
-                  static_cast<unsigned long long>(stats.aliases_cross_rank_committed),
                   static_cast<unsigned long long>(stats.native_compress_calls));
       for (const auto& trial : stats.compression_trials) {
         std::printf("GOLDENTRIAL scenario=%s rank=%d stage=%zu l2=%.17g angle=%.17g "

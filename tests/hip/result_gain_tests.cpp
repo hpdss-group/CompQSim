@@ -67,7 +67,7 @@ CompressedState mixed_state(const StateLayout& layout,
       compression::CompressedBlock zero;
       zero.id = id;
       zero.meta = meta;
-      zero.meta.codec = compression::kCodecZero;
+      zero.meta.representation = compqsim::compression::Representation::kZero;
       zero.meta.payload_len = 0;
       zero.meta.params = compression::ZeroParams{};
       state.publish(std::move(zero));
@@ -293,7 +293,7 @@ TEST_CASE("remote alias first query charges cache and destructor releases it",
       compression::CompressedBlock alias;
       alias.id = id;
       alias.meta = raw_meta(layout);
-      alias.meta.codec = compression::kCodecOrbitAlias;
+      alias.meta.representation = compqsim::compression::Representation::kAlias;
       alias.meta.payload_len = 0;
       alias.meta.params = compression::OrbitAliasParams{0, 0, 0, 0};
       state.publish(std::move(alias));
@@ -301,7 +301,7 @@ TEST_CASE("remote alias first query charges cache and destructor releases it",
       compression::CompressedBlock zero;
       zero.id = id;
       zero.meta = raw_meta(layout);
-      zero.meta.codec = compression::kCodecZero;
+      zero.meta.representation = compqsim::compression::Representation::kZero;
       zero.meta.payload_len = 0;
       zero.meta.params = compression::ZeroParams{};
       state.publish(std::move(zero));
@@ -319,7 +319,13 @@ TEST_CASE("remote alias first query charges cache and destructor releases it",
     // Construction charges only the remote-alias index (no cache yet);
     // the first alias query must add exactly the retained cache on top.
     const std::uint64_t before = manager.external_host_bytes();
-    CHECK(before > before_construct);
+    // Per-owner remote-alias index: only the owner rank (rank 0 holds block 0)
+    // retains the remote-alias index; non-owner ranks store 0 remote records.
+    if (session.rank == 0) {
+      CHECK(before > before_construct);
+    } else {
+      CHECK(before == before_construct);
+    }
     // First-ever query is the remote alias block (identity rotation of the
     // owner block): the retained cache must be charged immediately.
     CHECK(result.amplitude(layout.block_amplitudes()) ==

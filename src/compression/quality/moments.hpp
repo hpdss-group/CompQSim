@@ -33,8 +33,9 @@ inline long double up(long double value) {
 }
 
 // Binary32 inputs converted to binary64, with no loss of subnormals.
-// NumericBound includes the actual block width and the largest rank's
-// reduction length for this stage.
+// A 16-qubit block has 2^17 real terms. Even a serial positive sum,
+// subtraction/squaring and a 4096-block host sum fit below gamma_(2^17+4104).
+// 2^-35 exceeds that bound and covers each measured nonnegative moment.
 static_assert(std::numeric_limits<double>::is_iec559 &&
               std::numeric_limits<long double>::digits>=53);
 inline long double moment_lower(long double value, long double pad) {

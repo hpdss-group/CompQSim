@@ -14,7 +14,7 @@
 #include <vector>
 
 #include "compression/error_control.hpp"
-#include "compression/unified_window_budget.hpp"
+#include "compression/quality/moments.hpp"
 #include "core/schedule_math.hpp"
 
 namespace compqsim {
@@ -26,6 +26,8 @@ class StageQualityState {
     std::uint64_t blocks_per_group = 0;
     int rank_count = 1;
     bool exact = true;
+    // 本阶段执行几何;未设(valid()==false)时按普通调度以 rank_count 合成。
+    StageSchedule schedule;
   };
 
   // Mirrors the former inline sequence in begin_compression_stage: geometry
@@ -39,6 +41,9 @@ class StageQualityState {
     held_trial_blocks_ = config.held_blocks;
     stage_blocks_per_group_ = config.blocks_per_group;
     stage_rank_count_ = config.rank_count;
+    schedule_ = config.schedule.valid()
+        ? config.schedule
+        : ordinary_stage_schedule(0, config.rank_count, ExecutorPolicy::kRoundRobin);
     group_bound_ = false;
     if (held_trial_blocks_ > trial_quality_.max_size()) {
       throw std::length_error(
@@ -87,7 +92,7 @@ class StageQualityState {
       throw std::logic_error("compqsim: group quality geometry missing");
     }
     bound_slice_begin_ =
-        local_ordinal(group, stage_rank_count_) * stage_blocks_per_group_;
+        schedule_.local_ordinal(group) * stage_blocks_per_group_;
     if (bound_slice_begin_ + stage_blocks_per_group_ > held_trial_blocks_) {
       throw std::logic_error("compqsim: group quality slice outside held blocks");
     }
@@ -150,7 +155,7 @@ class StageQualityState {
           "compqsim: skipped Zero quality is outside the active lossy trial");
     }
     const std::uint64_t begin =
-        local_ordinal(group, stage_rank_count_) * stage_blocks_per_group_;
+        schedule_.local_ordinal(group) * stage_blocks_per_group_;
     for (std::size_t i = 0; i < count; ++i) {
       write_at(static_cast<std::size_t>(begin + i), compression::BlockQuality{});
     }
@@ -201,6 +206,7 @@ class StageQualityState {
     trial_quality_[offset] = quality;
   }
 
+  StageSchedule schedule_;
   bool collect_quality_ = false;
   bool exact_trial_ = false;
   std::size_t held_trial_blocks_ = 0;

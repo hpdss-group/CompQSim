@@ -42,15 +42,15 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
   // Price this rank's share, rounding up to a whole group. The existing
   // reusable pool is part of its packet budget, not external scratch.
   auto& pool = memory::MemoryManager::instance();
-  constexpr unsigned b = compression::template_wire::kFactorCount;
-  if (prefer_device_output && blocks_per_group > 1 && it.layout().block_qubits == b &&
-      options.codec == compression::kCodecNative && pool.device_allocator(options.device_id)) {
+  const unsigned b = it.layout().block_qubits;
+  if (prefer_device_output && blocks_per_group > 1 && b <= 16 &&
+      options.codec == "native" && pool.device_allocator(options.device_id)) {
     const auto ranks = source ? source->shard_size() : 1;
     const auto groups = 1 + (it.group_count() - 1) / ranks;
     const schedule_cost::PacketModel model{options.fidelity_error_budget};
     const auto usage = pool.device_usage(options.device_id, options.device_memory_budget_mb);
     const auto held = pool.device_meters(options.device_id).device_retained_now_bytes;
-    batch_allocations_ = model.allow_pages(usage, held, groups * blocks_per_group);
+    batch_allocations_ = model.allow_pages(usage, held, groups * blocks_per_group, b);
   }
   context_->select_group_workspace(workspace_bank_);
   ids_ = submit_group_reload(context, inputs, source);
@@ -58,7 +58,9 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
 }
 
 void GroupOperation::submit_gates() {
-  // begin_overlap_gates validates the reload before the shared gain and gates.
+  // All block decodes are ordered on the same stream. Apply the one whole-state
+  // FP32 gain once to this group's valid range, including Raw/Zero inputs,
+  // before any gate.
   if (input_reconstruction_gain_ != 1.0f) {
     context_->scale_working_set({double(input_reconstruction_gain_), 0.0});
   }
@@ -136,7 +138,7 @@ bool GroupOperation::advance(GroupOperation* successor,
       const std::uint32_t b = it_->layout().block_qubits;
       EncodedResult encoded = context_->encode_block(cursor, b);
       switch (payload_bound_violation(encoded.meta.payload_len, block_bytes_,
-                                      encoded.meta.codec == compression::kCodecRaw)) {
+                                      encoded.meta.representation == compqsim::compression::Representation::kRaw)) {
         case PayloadBoundViolation::kCapacity:
           throw_invalid("encode: payload length " + std::to_string(encoded.meta.payload_len) +
                         " exceeds block capacity " + std::to_string(block_bytes_));

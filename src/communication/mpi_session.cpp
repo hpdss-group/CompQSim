@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -34,9 +36,11 @@ struct ExecutionSession {
   int local_size = 1;
   int node_id = 0;
   int node_count = 1;
+  std::shared_ptr<const ClusterTopology> topology;
   std::uint64_t next_run_id = 1;
   // 未完成交换轮计数(begin 开启、complete 关闭):finalize 前置守卫。
   std::uint64_t open_exchange_rounds = 0;
+  std::uint64_t sparse_exchange_seq = 0;
 };
 
 ExecutionSession& session() {
@@ -102,6 +106,12 @@ void build_topology(ExecutionSession& st) {
   };
   st.node_count = static_cast<int>(nodes.size());
   st.node_id = node_index(rep);
+  std::vector<int> rank_to_node(static_cast<std::size_t>(st.size), 0);
+  for (int r = 0; r < st.size; ++r) {
+    rank_to_node[static_cast<std::size_t>(r)] = node_index(reps[static_cast<std::size_t>(r)]);
+  }
+  st.topology = std::make_shared<const ClusterTopology>(
+      ClusterTopology::from_rank_nodes(rank_to_node));
 }
 
 }  // namespace
@@ -233,6 +243,8 @@ void finalize_execution_session() {
   }
   st.initialized = false;
   st.finalized = true;
+  st.topology.reset();
+  st.sparse_exchange_seq = 0;
   if (st.owned) {
     check_mpi(MPI_Finalize(), "MPI_Finalize");
   }
@@ -329,39 +341,41 @@ void allreduce_sum_f64_span(double* values, std::size_t n) {
                          "MPI_Allreduce(sum_f64_span)");
 }
 
+namespace {
+
+// MPI counts are int-sized; broadcast payloads in same-collective segments
+// (every rank derives the same segmentation from the broadcast length).
+void broadcast_segmented(std::byte* data, std::uint64_t bytes, int root, const char* what) {
+  constexpr std::uint64_t kSegment = std::uint64_t{1} << 28;
+  for (std::uint64_t off = 0; off < bytes; off += kSegment) {
+    const int count = static_cast<int>(std::min(kSegment, bytes - off));
+    check_mpi(MPI_Bcast(data + static_cast<std::size_t>(off), count, MPI_BYTE, root,
+                        session().comm),
+              what);
+  }
+}
+
+}  // namespace
+
 void broadcast_bytes(std::vector<std::byte>& buffer, int root) {
   require_active("broadcast_bytes");
   std::int64_t size = static_cast<std::int64_t>(buffer.size());
   check_mpi(MPI_Bcast(&size, 1, MPI_INT64_T, root, session().comm), "MPI_Bcast(bytes size)");
-  // 长度已全体一致:范围检查在分配与窄化之前,全体同结论的参数拒绝。
   if (size < 0) {
     throw std::runtime_error("compqsim: broadcast_bytes: negative length");
   }
-  const int count = detail::checked_mpi_count(static_cast<std::uint64_t>(size),
-                                              "broadcast_bytes");
   resize_or_abort(buffer, static_cast<std::size_t>(size), "broadcast_bytes");
-  if (count > 0) {
-    check_mpi(MPI_Bcast(buffer.data(), count, MPI_BYTE, root, session().comm),
-            "MPI_Bcast(bytes payload)");
-  }
+  broadcast_segmented(buffer.data(), static_cast<std::uint64_t>(size), root,
+                      "MPI_Bcast(bytes payload)");
 }
 
 void broadcast_amplitudes(std::vector<StateAmplitude>& amps, int root) {
   require_active("broadcast_amplitudes");
   std::uint64_t n = amps.size();
   check_mpi(MPI_Bcast(&n, 1, MPI_UINT64_T, root, session().comm), "MPI_Bcast(amplitudes size)");
-  // 乘法溢出与计数上限在 resize 之前校验(全体同结论的参数拒绝)。
-  if (n > 0x7FFFFFFFull / sizeof(StateAmplitude)) {
-    throw std::runtime_error(
-        "compqsim: broadcast_amplitudes: block exceeds MPI count limit");
-  }
-  const std::uint64_t bytes = n * sizeof(StateAmplitude);
-  const int count = detail::checked_mpi_count(bytes, "broadcast_amplitudes");
   resize_or_abort(amps, static_cast<std::size_t>(n), "broadcast_amplitudes");
-  if (count > 0) {
-    check_mpi(MPI_Bcast(amps.data(), count, MPI_BYTE, root, session().comm),
-            "MPI_Bcast(amplitudes payload)");
-  }
+  broadcast_segmented(reinterpret_cast<std::byte*>(amps.data()),
+                      n * sizeof(StateAmplitude), root, "MPI_Bcast(amplitudes payload)");
 }
 
 std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) {
@@ -397,6 +411,127 @@ std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf) 
   return gathered;
 }
 
+std::vector<std::pair<int, std::vector<std::byte>>> exchange_bytes_sparse(
+    const std::vector<std::pair<int, std::vector<std::byte>>>& outgoing) {
+  require_active("exchange_bytes_sparse");
+  ExecutionSession& st = session();
+  // Tag range [20, 27] is reserved for this exchange and disjoint from
+  // MpiBlockExchange wire (7..10) and descriptor (11..14) tags. Four
+  // rotating phases keep consecutive rounds from matching stale messages.
+  const int phase = static_cast<int>(st.sparse_exchange_seq % 4);
+  ++st.sparse_exchange_seq;
+  const int data_tag = 20 + phase;
+
+  std::map<int, std::vector<std::byte>> merged;
+  for (const auto& [dst, payload] : outgoing) {
+    if (dst < 0 || dst >= st.size) {
+      mpi_call_failed("exchange_bytes_sparse: dst out of range", dst);
+    }
+    auto& slot = merged[dst];
+    slot.insert(slot.end(), payload.begin(), payload.end());
+  }
+
+  std::map<int, std::vector<std::byte>> received;
+  if (st.size <= 1) {
+    const auto self = merged.find(0);
+    if (self != merged.end()) {
+      received.emplace(0, std::move(self->second));
+    }
+    std::vector<std::pair<int, std::vector<std::byte>>> result;
+    result.reserve(received.size());
+    for (auto& [src, bytes] : received) {
+      result.emplace_back(src, std::move(bytes));
+    }
+    return result;
+  }
+
+  std::vector<std::pair<int, std::vector<std::byte>>> remotes;
+  remotes.reserve(merged.size());
+  for (auto& [dst, payload] : merged) {
+    if (dst == st.rank) {
+      received.emplace(dst, std::move(payload));
+    } else {
+      remotes.emplace_back(dst, std::move(payload));
+    }
+  }
+
+  constexpr std::size_t kSparseSegmentBytes = std::size_t{1} << 28;
+  std::vector<MPI_Request> send_reqs;
+  send_reqs.reserve(remotes.size());
+  for (const auto& [dst, pkt] : remotes) {
+    if (pkt.empty()) {
+      MPI_Request req = MPI_REQUEST_NULL;
+      check_mpi(MPI_Issend(nullptr, 0, MPI_BYTE, dst, data_tag, st.comm, &req),
+                "MPI_Issend(exchange_bytes_sparse)");
+      send_reqs.push_back(req);
+      continue;
+    }
+    for (std::size_t off = 0; off < pkt.size(); off += kSparseSegmentBytes) {
+      const std::size_t chunk = std::min(kSparseSegmentBytes, pkt.size() - off);
+      MPI_Request req = MPI_REQUEST_NULL;
+      check_mpi(MPI_Issend(pkt.data() + off,
+                           detail::checked_mpi_count(chunk, "exchange_bytes_sparse"),
+                           MPI_BYTE, dst, data_tag, st.comm, &req),
+                "MPI_Issend(exchange_bytes_sparse)");
+      send_reqs.push_back(req);
+    }
+  }
+
+  // Hoefler NBX progress loop: drain incoming payloads while the
+  // synchronous sends and then the nonblocking barrier are in flight.
+  // The barrier is entered only after every local send completed, i.e.
+  // after each peer matched it with MPI_Mrecv, so no payload can still
+  // be in flight to this rank once the barrier completes.
+  MPI_Request barrier_req = MPI_REQUEST_NULL;
+  bool sends_done = false;
+  bool barrier_done = false;
+  while (!(sends_done && barrier_done)) {
+    for (;;) {
+      int flag = 0;
+      MPI_Message msg;
+      MPI_Status status;
+      check_mpi(MPI_Improbe(MPI_ANY_SOURCE, data_tag, st.comm, &flag, &msg, &status),
+                "MPI_Improbe(exchange_bytes_sparse)");
+      if (flag == 0) break;
+      int count = 0;
+      check_mpi(MPI_Get_count(&status, MPI_BYTE, &count),
+                "MPI_Get_count(exchange_bytes_sparse)");
+      const int src = status.MPI_SOURCE;
+      std::vector<std::byte> buf(static_cast<std::size_t>(count));
+      check_mpi(MPI_Mrecv(count > 0 ? buf.data() : nullptr, count, MPI_BYTE, &msg,
+                          MPI_STATUS_IGNORE),
+                "MPI_Mrecv(exchange_bytes_sparse)");
+      auto& slot = received[src];
+      slot.insert(slot.end(), buf.begin(), buf.end());
+    }
+    if (!sends_done) {
+      int all_sent = send_reqs.empty() ? 1 : 0;
+      if (all_sent == 0) {
+        check_mpi(MPI_Testall(static_cast<int>(send_reqs.size()), send_reqs.data(),
+                              &all_sent, MPI_STATUSES_IGNORE),
+                  "MPI_Testall(exchange_bytes_sparse)");
+      }
+      if (all_sent != 0) {
+        sends_done = true;
+        check_mpi(MPI_Ibarrier(st.comm, &barrier_req),
+                  "MPI_Ibarrier(exchange_bytes_sparse)");
+      }
+    } else {
+      int bflag = 0;
+      check_mpi(MPI_Test(&barrier_req, &bflag, MPI_STATUS_IGNORE),
+                "MPI_Test(exchange_bytes_sparse barrier)");
+      if (bflag != 0) barrier_done = true;
+    }
+  }
+
+  std::vector<std::pair<int, std::vector<std::byte>>> result;
+  result.reserve(received.size());
+  for (auto& [src, bytes] : received) {
+    result.emplace_back(src, std::move(bytes));
+  }
+  return result;
+}
+
 void session_barrier() {
   require_active("session_barrier");
   check_mpi(MPI_Barrier(session().comm), "MPI_Barrier");
@@ -427,6 +562,12 @@ std::uint64_t allocate_run_id() {
   const std::uint64_t id = st.next_run_id;
   ++st.next_run_id;  // SPMD 集体调用 → 各 rank 一致递增
   return id;
+}
+
+std::shared_ptr<const ClusterTopology> session_topology() {
+  const ExecutionSession& st = session();
+  if (!st.initialized || st.finalized) return nullptr;
+  return st.topology;
 }
 
 namespace detail {

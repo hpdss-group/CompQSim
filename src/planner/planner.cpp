@@ -410,16 +410,14 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
   if (!stages.empty()) {
     for (std::size_t bi = 0; bi < circuit.barriers.size(); ++bi) {
       const std::size_t p = circuit.barriers[bi].before_op_index;
-      bool assigned = false;
-      for (std::size_t si = 0; si < stages.size(); ++si) {
-        if ((p > stages[si].first_op && p <= stages[si].last_op) ||
-            (p == 0 && si == 0)) {
-          stages[si].barrier_ids.push_back(bi);
-          assigned = true;
-          break;
-        }
-      }
-      if (!assigned) {
+      auto it = std::lower_bound(
+          stages.begin(), stages.end(), p,
+          [](const Stage& s, std::size_t pos) { return s.last_op < pos; });
+      if (it != stages.end() &&
+          ((p == 0 && it == stages.begin()) ||
+           (p > it->first_op && p <= it->last_op))) {
+        it->barrier_ids.push_back(bi);
+      } else {
         throw_invalid("internal: barrier " + std::to_string(bi) +
                       " could not be assigned to any stage");
       }

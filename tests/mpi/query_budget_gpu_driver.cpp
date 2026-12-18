@@ -44,7 +44,7 @@ compression::CompressedBlock encode_native_block(const Options& options,
   hip::checked(hipMemcpy(device.data, source.data(), layout.block_bytes(), hipMemcpyHostToDevice),
                "upload native fixture");
   hip::PlanarCodec encoder(layout.block_amplitudes(), nullptr, WorkspaceLayout::kAoS,
-                           compression::kCodecNative, 2);
+                           compqsim::compression::Representation::kQuantized, 2);
   const hip::ConstComplexView input{static_cast<const float2*>(device.data), nullptr, nullptr};
   hip::PlanarWindowBudget budget;
   budget.direction = 0.001;
@@ -55,8 +55,9 @@ compression::CompressedBlock encode_native_block(const Options& options,
   budget.stage_gain_cap = 0.001L;
   encoder.prepare_budget_encode_batch({input}, budget, nullptr, nullptr);
   const auto encoded = encoder.encode_prepared(0);
-  if (encoded.meta.codec != compression::kCodecNative)
-    throw std::runtime_error("query-budget native fixture was encoded as " + encoded.meta.codec);
+  if (encoded.meta.representation != compqsim::compression::Representation::kQuantized)
+    throw std::runtime_error(std::string{"query-budget native fixture was encoded as "} +
+                             compression::representation_name(encoded.meta.representation));
   compression::CompressedBlock block;
   block.id = 0;
   block.meta = encoded.meta;
@@ -104,7 +105,7 @@ int main(int argc, char** argv) {
     compression::CompressedBlock block;
     block.id = 0;
     block.meta = raw_meta(layout);
-    block.meta.codec = compression::kCodecRaw;
+    block.meta.representation = compqsim::compression::Representation::kRaw;
     block.payload = manager.allocate_payload(layout.block_bytes(), MemoryTier::kDevice, 0);
     std::vector<StateAmplitude> source(layout.block_amplitudes(), StateAmplitude(0.0f, 0.0f));
     source[0] = {1.0f, 0.0f};
@@ -126,7 +127,7 @@ int main(int argc, char** argv) {
       compression::CompressedBlock zero;
       zero.id = id;
       zero.meta = meta;
-      zero.meta.codec = compression::kCodecZero;
+      zero.meta.representation = compqsim::compression::Representation::kZero;
       zero.meta.payload_len = 0;
       zero.meta.params = compression::ZeroParams{};
       state.publish(std::move(zero));

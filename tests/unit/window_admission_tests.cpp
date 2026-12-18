@@ -39,6 +39,12 @@ TEST_CASE("empty candidates yield zero", "[admission]") {
   CHECK(longest_admissible_prefix({}, 1000) == 0);
 }
 
+TEST_CASE("huge demand cannot wrap uint64 cumulative sum", "[admission]") {
+  constexpr auto max_u64 = ~std::uint64_t{0};
+  CHECK(longest_admissible_prefix(bytes({100, max_u64}), 500) == 1);
+  CHECK(longest_admissible_prefix(bytes({max_u64, 1}), max_u64) == 1);
+}
+
 TEST_CASE("admission participation is the OR of both budgets and contract builds",
           "[admission]") {
   using compqsim::admission_participates;

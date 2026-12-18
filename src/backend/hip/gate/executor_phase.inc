@@ -47,6 +47,7 @@ __global__ void pair_buffer_cta_kernel(float2* amps, std::uint32_t records,
   __builtin_memcpy(&low, &low_word, sizeof(low));
   __builtin_memcpy(&high, &high_word, sizeof(high));
 #else
+  (void)records;
   auto low = amps[low_start + lane];
   auto high = amps[high_start + lane];
 #endif

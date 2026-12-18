@@ -27,9 +27,11 @@ class CompressedState;  // src/state/(仅内部构造入口需要)
 struct CompressionTrialStats {
   std::size_t stage = 0;
   bool exact = false;
-  // Exact because the certified envelope could not be constructed.
+  // Exact because the certified envelope did not construct at this budget
+  // (proposal delta retained, tau zeroed), not because the controller's own
+  // allowance was zero.
   bool exact_fallback = false;
-  double tau = 0.0;  // Sine of the initial window angle, zero for exact stages.
+  double tau = 0.0;
   double relative_l2 = 0.0;
   double angle = 0.0;
   double log_norm = 0.0;
@@ -104,10 +106,14 @@ struct RunStats {
   std::uint64_t native_batched_quality_blocks = 0;
   std::uint64_t native_batch_capacity_blocks = 0;
   std::uint64_t native_max_submitted_batch_blocks = 0;
-  // Orbit aliases committed this run: total, and the subset whose owner
-  // packet crossed ranks.
+  // Orbit aliases committed this run. Creation is same-rank by construction
+  // (paired groups share an executor; within-group owners are group-local).
   std::uint64_t aliases_committed = 0;
-  std::uint64_t aliases_cross_rank_committed = 0;
+  // Actual transferred payload bytes (ordinary migrations + stage-start
+  // owner fetches, receiver-counted and summed across ranks for native runs).
+  std::uint64_t transfer_payload_bytes = 0;
+  // Ordinary inputs served from the stage-start owner cache (registry hits).
+  std::uint64_t alias_owner_cache_hits = 0;
   GatePlanHits gate_plan_hits;
   std::uint64_t attempted_groups = 0;  // Global group executions, including rejected trials.
   std::uint64_t abs_rejections = 0;

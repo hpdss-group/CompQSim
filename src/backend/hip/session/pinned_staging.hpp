@@ -39,15 +39,30 @@ class PinnedStaging {
 
   // host → pinned → 异步 H2D(上传专用槽)。复用前等待该槽事件。
   void upload_async(const std::byte* host, std::uint64_t len, void* dev) {
-    Slot& slot = upload_[up_cursor_++ & 1];
-    hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging up)");
-    if (len > slot.bytes) {
+    if (len <= upload_[0].bytes) {
+      Slot& slot = upload_[up_cursor_++ & 1];
+      hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging up)");
+      std::memcpy(slot.ptr, host, len);
+      hip_check(hipMemcpyAsync(dev, slot.ptr, len, hipMemcpyHostToDevice, stream_),
+                "hipMemcpyAsync(H2D)");
+      hip_check(hipEventRecord(slot.done, stream_), "hipEventRecord(staging H2D)");
+      return;
+    }
+    const std::uint64_t slot_bytes = upload_[0].bytes;
+    if (slot_bytes == 0) {
       throw std::invalid_argument("compqsim: staging payload exceeds staging capacity");
     }
-    std::memcpy(slot.ptr, host, len);
-    hip_check(hipMemcpyAsync(dev, slot.ptr, len, hipMemcpyHostToDevice, stream_),
-              "hipMemcpyAsync(H2D)");
-    hip_check(hipEventRecord(slot.done, stream_), "hipEventRecord(staging H2D)");
+    for (std::uint64_t off = 0; off < len;) {
+      const std::uint64_t chunk = len - off < slot_bytes ? len - off : slot_bytes;
+      Slot& slot = upload_[up_cursor_++ & 1];
+      hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging up)");
+      std::memcpy(slot.ptr, host + off, chunk);
+      hip_check(hipMemcpyAsync(static_cast<std::byte*>(dev) + off, slot.ptr, chunk,
+                               hipMemcpyHostToDevice, stream_),
+                "hipMemcpyAsync(H2D)");
+      hip_check(hipEventRecord(slot.done, stream_), "hipEventRecord(staging H2D)");
+      off += chunk;
+    }
   }
 
   // 同步等待封装(查询/初始化等安全点路径):提交后等到数据落 host。
@@ -70,7 +85,34 @@ class PinnedStaging {
   // 两下载槽均在途时,同步排干最旧提交(有界:至多两个未消费下载)。
   DownloadPending download_submit(std::byte* host, std::uint64_t len, const void* dev) {
     if (len > down_[0].bytes) {
-      throw std::invalid_argument("compqsim: staging payload exceeds staging capacity");
+      const std::uint64_t slot_bytes = down_[0].bytes;
+      if (slot_bytes == 0) {
+        throw std::invalid_argument("compqsim: staging payload exceeds staging capacity");
+      }
+      int first = -1, second = -1;
+      if (down_ticket_slot_[0] != 0 && down_ticket_slot_[1] != 0) {
+        first = down_ticket_slot_[0] < down_ticket_slot_[1] ? 0 : 1;
+        second = 1 - first;
+      } else if (down_ticket_slot_[0] != 0) {
+        first = 0;
+      } else if (down_ticket_slot_[1] != 0) {
+        first = 1;
+      }
+      if (first >= 0) force_drain(&down_[first]);
+      if (second >= 0) force_drain(&down_[second]);
+      Slot& slot = down_[0];
+      for (std::uint64_t off = 0; off < len;) {
+        const std::uint64_t chunk = len - off < slot_bytes ? len - off : slot_bytes;
+        hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging down)");
+        hip_check(hipMemcpyAsync(slot.ptr, static_cast<const std::byte*>(dev) + off, chunk,
+                                 hipMemcpyDeviceToHost, stream_),
+                  "hipMemcpyAsync(D2H)");
+        hip_check(hipEventRecord(slot.done, stream_), "hipEventRecord(staging D2H)");
+        hip_check(hipEventSynchronize(slot.done), "hipEventSynchronize(staging down)");
+        std::memcpy(host + off, slot.ptr, chunk);
+        off += chunk;
+      }
+      return DownloadPending{nullptr, 0};
     }
     Slot* slot = nullptr;
     if (down_ticket_slot_[0] == 0) {
@@ -114,6 +156,7 @@ class PinnedStaging {
   // 推进单个提交:事件完成 → 最终 pinned→host 拷贝并返回 false;
   // 未完成返回 true(不阻塞)。票据已被强制排干 → 直接返回 false。
   bool poll_download(const DownloadPending& pending) {
+    if (pending.slot == nullptr || pending.ticket == 0) return false;
     const int idx = pending.slot == &down_[0] ? 0 : 1;
     if (down_ticket_slot_[idx] != pending.ticket) {
       return false;

@@ -25,9 +25,9 @@
 
   template<std::size_t Width>
   RateNomination nominate_rate_pitch(const std::vector<ConstComplexView>& inputs,
-                                     DeviceBuffer& scratch, const NativeInputStats* screened) {
-    using native_codec::detail::RateInputWindow;
-    static_assert(PlanarCodec::kNativeBatchBlocks <= RateInputWindow::capacity);
+                                     DeviceBuffer& scratch,
+                                     const NativeInputStats* screened = nullptr) {
+    if (inputs.size() > PlanarCodec::kNativeBatchBlocks) return {};
     // The scan at unit pitch is only for current-window energy and support.
     // Actual integer-range guards use the eventual selected pitch.
     if (screened) {
@@ -36,7 +36,6 @@
         scan = {};
         scan.value[0] = screened[i].norm;
         scan.value[1] = screened[i].live;
-        // FP32 values squared and summed in FP64 cannot overflow.
         scan.flags[0] = !std::isfinite(screened[i].norm);
         scan.flags[2] = screened[i].support_flags & 1u;
         prepared[i].has_scan = true;
@@ -62,43 +61,6 @@
     if (!normalize_bound(double(std::sqrt(3.L * density)), seed)) return {};
     (void)seed;
 
-    const auto screen_live_quote = [&](RateNomination plan) {
-      if (!live_quote_screen_limit || !(plan.half>0.f)) return plan;
-      RateInputWindow views{};
-      for (std::size_t i = 0; i < inputs.size(); ++i)
-        views.blocks[i] = reinterpret_cast<const float*>(inputs[i].aos);
-      constexpr auto offset = RateInputWindow::capacity * sizeof(int);
-      const auto records = 4 * inputs.size();
-      if (scratch.bytes < offset + records * sizeof(unsigned))
-        throw std::logic_error("compqsim: insufficient native rate probe scratch");
-      auto* topology = static_cast<int*>(scratch.data);
-      auto* sampled_bytes = reinterpret_cast<unsigned*>(static_cast<char*>(scratch.data) + offset);
-      std::array<unsigned, 4 * Width> measured{};
-      native_codec::detail::submit_rate_probe(views, static_cast<unsigned>(inputs.size()),
-                                         plan.half, topology, sampled_bytes, stream);
-      checked(hipMemcpyAsync(measured.data(), sampled_bytes, records * sizeof(unsigned),
-                             hipMemcpyDeviceToHost, stream), "read rate probe bytes");
-      checked(hipStreamSynchronize(stream), "finish native window rate probe");
-
-      long double estimated=0., variance=0.;
-      for (std::size_t i=0; i<inputs.size(); ++i) {
-        long double sum=0., squares=0.;
-        for (unsigned j=0; j<4; ++j) {
-          const long double bytes=measured[4*i+j];
-          sum+=bytes;
-          squares+=bytes*bytes;
-        }
-        // Four stratified chunks sample 32 chunks. Keep the raw cap and
-        // count only the common outer envelope in the estimated lower side.
-        estimated+=std::min(8.L*sum,static_cast<long double>(n*sizeof(float2)));
-        variance+=(4.L/3.L)*std::max(0.L,squares-sum*sum/4.L);
-      }
-      const auto lower=estimated+compression::kEnvelopePrefixSize*inputs.size()
-          -16.L*std::sqrt(variance);
-      plan.screened=lower>live_quote_screen_limit;
-      return plan;
-    };
-
     const long double q_lower = window_budget.norm_lo;
     const long double nominal_cap = target * energy * q_lower;
     const long double error_cap = std::min(nominal_cap, unified_window_budget);
@@ -111,9 +73,7 @@
     normalize_bound(double(std::sqrt(nominal_cap/support)), safe);
     if (!(error_cap > 0.L) ||
         !normalize_bound(double(std::sqrt(error_cap/second_moment)), half)) return {};
-    // A structure challenger can still be screened at the nominated
-    // pitch, using the ordinary rate estimate as a heuristic only.
-    return screen_live_quote({half, safe});
+    return {half, safe};
   }
 
   bool certify_budget_window() {
@@ -124,13 +84,39 @@
       const auto input_energy = block.scan.value[0];
       if (!std::isfinite(input_energy) || block.scan.flags[0] || block.scan.flags[1]) return false;
       n_total += input_energy;
+      if (block.external) {
+        // Externally provided (lossy template/Real or exact Zero) slot:
+        // merge its actual preview moments in place of the scan energy;
+        // never count an unsubmitted lossy slot as zero-error.
+        if (!block.external_moments.valid) return false;
+        n_total += block.external_moments.n - input_energy;
+        q_total += block.external_moments.q;
+        error += block.external_moments.error;
+        continue;
+      }
+      if (multichunk) {
+        if (!block.multichunk_native) {
+          q_total += input_energy;
+          continue;
+        }
+        if (!block.quality_ready ||
+            std::uint64_t(block.multichunk_length) + compression::kInterleavedParamsBytes >=
+                std::uint64_t(n) * 8)
+          return false;
+        const auto& measured = block.quality.moments;
+        if (measured.nonfinite || !(measured.e >= 0. && measured.o >= 0.)) return false;
+        coded = true;
+        q_total += measured.o;
+        error += measured.e;
+        continue;
+      }
       const auto index = block.packet_index;
       const auto& slot = *batch_slots[i / blocks_per_slot(batch_width)];
       if (index < 0 || slot.lengths[index] + compression::kInterleavedParamsBytes >= n * sizeof(float2)) {
         q_total += input_energy;
         continue;
       }
-      if (!block.quality_ready || block.invalid_header) return false;
+      if (!block.quality_ready || block.packet_check.invalid_header) return false;
       const auto& measured = block.quality.moments;
       if (measured.nonfinite || !(measured.e >= 0. && measured.o >= 0.)) return false;
       coded = true;
@@ -173,9 +159,12 @@
     if (!(error_cap > 0.L) ||
         !normalize_bound(double(std::sqrt(error_cap / second_moment)), half))
       return {};
-    return {half, safe, false};
+    return {half, safe};
   }
 
   // Packs one whole block as a directory + concatenated 2^16-amplitude native
-  // streams. The runtime reaches this path with one input at a time because
-  // multichunk blocks are not batched.
+  // streams. This is the serial single-block path (the batch_width == 0
+  // fallback in planar_impl_encode.inc); with a batch width configured,
+  // multichunk preparation instead submits every subpacket through the batch
+  // workers (batched, or split across consecutive windows when one block
+  // exceeds a stream window).

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 
 #include <utility>
@@ -732,13 +733,19 @@ TEST_CASE("Local aliases span multiple grid rows without reserving an entire wid
     const auto flip = std::uint64_t{1} << (15 + inner);
     const std::vector<Mask> masks{{flip, 0, 0, true}, {flip, 0, 0, true}};
     for (int ranks : {1, 2, 3}) {
-      const auto schedule = stage_alias_schedule(p.layout, wide, masks.back(), 1, 2, ranks, true);
-      CHECK(schedule.local_pairs());
-      CHECK(schedule.slot_xor == (flip >> 16));
+      const auto decision = decide_stage_schedule(
+          p.layout, wide, masks.back(), ranks, compqsim::ExecutorPolicy::kRoundRobin, true);
+      CHECK(decision.trial_active);
+      CHECK_FALSE(decision.schedule.pair);
+      CHECK(decision.slot_xor == (flip >> 16));
       const auto req = alias_workspace_requirement(p, compqsim::workspace_shape(p), ranks, &masks);
-      CHECK(req.blocks == (std::size_t{1} << inner));
-      CHECK(req.owner_blocks == (ranks == 1 ? 2 : 0));
-      CHECK(req.reload_blocks == req.blocks);
+      const auto groups0 = std::uint64_t{1} << inner;
+      const auto pairs0 = groups0 / 2;
+      const bool stage0_pairs = pairs0 >= static_cast<std::uint64_t>(ranks);
+      CHECK(req.slots == (std::size_t{1} << inner));
+      CHECK(req.owner_snapshot == stage0_pairs);
+      CHECK(req.storage_blocks == (stage0_pairs ? 2u : 1u));
+      CHECK(req.reload_blocks == (stage0_pairs ? req.slots : 0u));
     }
   }
 }
@@ -754,19 +761,35 @@ TEST_CASE("Alias admission reserves owners and only later reloads across ranks",
   const auto workspace = compqsim::workspace_shape(p);
   std::vector<Mask> masks{{1u << 18, 0, 0, true}, {1u << 16, 0, 0, true}};
   const auto single = alias_workspace_requirement(p, workspace, 1, &masks);
-  CHECK(single.blocks == 8);
-  CHECK(single.owner_blocks == 2);
+  CHECK(single.slots == 8);
+  CHECK(single.owner_snapshot);
+  CHECK(single.storage_blocks == 2);
   CHECK(single.reload_blocks == 16);
   for (unsigned ranks : {2, 3, 5}) {
     const auto remote = alias_workspace_requirement(p, workspace, ranks, &masks);
-    CHECK(remote.blocks == 0);
-    CHECK(remote.owner_blocks == 0);
+    // Stage 0 has 32 groups (16 pairs >= ranks): all ranks pair on stage 0
+    // (not limited by ceil(groups/R)), while Stage 1 always has in-group
+    // local pairs (storage = 1).
+    const bool stage0_pairs = 16u >= ranks;
+    CHECK(remote.slots == 8);
+    CHECK(remote.owner_snapshot == stage0_pairs);
+    CHECK(remote.storage_blocks == (stage0_pairs ? 2u : 1u));
     CHECK(remote.reload_blocks == 16);
+  }
+  const std::vector<Mask> cross_only{{1u << 18, 0, 0, true}, {}};
+  for (unsigned ranks : {2, 3, 5}) {
+    const auto remote = alias_workspace_requirement(p, workspace, ranks, &cross_only);
+    const bool stage0_pairs = 16u >= ranks;
+    CHECK(remote.slots == (stage0_pairs ? 2u : 0u));
+    CHECK(remote.owner_snapshot == stage0_pairs);
+    CHECK(remote.storage_blocks == (stage0_pairs ? 2u : 0u));
+    CHECK(remote.reload_blocks == (stage0_pairs ? 16u : 0u));
   }
   masks = {{}, {}, {1u << 17, 0, 0, true}};
   const auto last = alias_workspace_requirement(p, workspace, 2, &masks);
-  CHECK(last.blocks == 16);
-  CHECK(last.owner_blocks == 0);
+  CHECK(last.slots == 16);
+  CHECK_FALSE(last.owner_snapshot);
+  CHECK(last.storage_blocks == 1);
   CHECK(last.reload_blocks == 0);
 }
 
@@ -775,6 +798,9 @@ TEST_CASE("First-run scheduling prices movement and work on one scale") {
   CHECK(price({100, {0, 0}}) == 100.);
   CHECK(price({100, {1, 2}}) == 130.);
   CHECK(price({120, {0, 0}}) < price({100, {1, 2}}));
+  CHECK(price({100, {0, 0}, 0., compqsim::WorkspaceMode::kAuto, {1, 2}}) == 130.);
+  CHECK(wide_price({80., {}, 40., compqsim::WorkspaceMode::kAuto, {1., 1.}}, {100., {}, 30.}) >
+        price({100., {}, 30.}));
 }
 
 TEST_CASE("Wide cuts must pay for extra gate traffic on newly active groups", "[planner]") {
@@ -977,3 +1003,290 @@ TEST_CASE("Traffic forecast follows the round-robin owner across cuts", "[planne
         CHECK(moved_fraction(a, b, ranks) == moved / 16.);
       }
 }
+
+TEST_CASE("TrafficCache checkpoints and prior-keyed quotes match uncached evaluation",
+          "[planner]") {
+  using namespace compqsim::schedule_cost;
+  CircuitBuilder builder(8);
+  builder.h(2);
+  // Six-gate cycle returning the Pauli mask on qubits {0,1} to its start
+  // state, so H/CNOT/RY keep the mask known across every checkpoint.
+  const auto filler = [&builder](unsigned cycles) {
+    for (unsigned i = 0; i < cycles; ++i)
+      builder.h(0).cnot(0, 1).ry(0.21, 0).ry(0.37, 1).cnot(0, 1).h(0);
+  };
+  filler(100);
+  builder.h(3).cnot(5, 0);
+  filler(5);
+  builder.h(4);
+  filler(5);
+  const Circuit circuit = builder.build();
+  REQUIRE(circuit.ops.size() == 664);
+
+  Options opts;
+  opts.block_qubits = 2;
+  opts.group_qubits = 3;
+  const ExecutionPlan p = plan(circuit, opts, 1);
+  REQUIRE(p.stages.size() == 3);
+  CHECK(p.stages[0].inner == std::vector<std::uint32_t>({2}));
+  CHECK(p.stages[1].inner == std::vector<std::uint32_t>({3}));
+  CHECK(p.stages[1].first_op == 601);
+  CHECK(p.stages[1].last_op == 633);
+  CHECK(p.stages[2].inner == std::vector<std::uint32_t>({4}));
+
+  TrafficCache quotes;
+  const auto cached_masks = quotes.stage_masks(circuit, p);
+  const auto reference_masks = compqsim::pauli_orbit::stage_masks(circuit, p);
+  REQUIRE(cached_masks.size() == reference_masks.size());
+  for (std::size_t i = 0; i < cached_masks.size(); ++i) {
+    CHECK(cached_masks[i].flip == reference_masks[i].flip);
+    CHECK(cached_masks[i].parity == reference_masks[i].parity);
+    CHECK(cached_masks[i].phase == reference_masks[i].phase);
+    CHECK(cached_masks[i].known == reference_masks[i].known);
+  }
+
+  for (std::size_t at :
+       {std::size_t{0}, std::size_t{63}, std::size_t{64}, std::size_t{255}, std::size_t{256},
+        std::size_t{400}, std::size_t{650}}) {
+    Support reference(static_cast<unsigned>(circuit.num_qubits));
+    for (std::size_t i = 0; i < at; ++i) reference.apply(circuit.ops[i]);
+    const Support cached = quotes.support_at(circuit, at);
+    const auto cached_shape = cached.shape(p.layout.block_qubits);
+    const auto reference_shape = reference.shape(p.layout.block_qubits);
+    CHECK(cached_shape.block_bits == reference_shape.block_bits);
+    CHECK(cached_shape.within_bits == reference_shape.within_bits);
+    CHECK(cached_shape.real == reference_shape.real);
+    CHECK(cached_shape.constant == reference_shape.constant);
+    CHECK(cached_shape.log_mean == reference_shape.log_mean);
+    CHECK(cached_shape.log_variance == reference_shape.log_variance);
+    for (const std::uint64_t hidden :
+         std::vector<std::uint64_t>{std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{2},
+                                    std::uint64_t{3},
+                                    (std::uint64_t{1} << 2) | (std::uint64_t{1} << 3) |
+                                        (std::uint64_t{1} << 5),
+                                    (std::uint64_t{1} << 8) - 1}) {
+      unsigned cached_total = 0;
+      unsigned reference_total = 0;
+      CHECK(cached.projected_bits(hidden, &cached_total) ==
+            reference.projected_bits(hidden, &reference_total));
+      CHECK(cached_total == reference_total);
+    }
+  }
+
+#if COMPQSIM_TESTS_HAS_HIP
+  // The shared stage [601, 633) selects on qubit 5. In p the preceding
+  // inner mask is {2}; inserting an empty inner-{5} stage before it makes
+  // plan_b's preceding mask {2, 5}, so the quote for that stage must not
+  // be reused across the two plans.
+  ExecutionPlan plan_b = p;
+  Stage preceding;
+  preceding.first_op = p.stages[1].first_op;
+  preceding.last_op = p.stages[1].first_op;
+  preceding.inner = {5};
+  plan_b.stages.insert(plan_b.stages.begin() + 1, preceding);
+  REQUIRE(plan_b.stages.size() == 4);
+  CHECK(plan_b.stages[2].first_op == p.stages[1].first_op);
+  CHECK(plan_b.stages[2].last_op == p.stages[1].last_op);
+  CHECK(plan_b.stages[2].inner == p.stages[1].inner);
+
+  Options estimate_options = opts;
+  estimate_options.fidelity_error_budget = 1e-12;
+  const compqsim::NativePlanLimits limits{std::uint64_t{1} << 20, 32};
+  const auto shared_a = estimate(circuit, p, limits, estimate_options, 1, quotes);
+  const auto shared_b = estimate(circuit, plan_b, limits, estimate_options, 1, quotes);
+  TrafficCache fresh_a_quotes;
+  const auto fresh_a = estimate(circuit, p, limits, estimate_options, 1, fresh_a_quotes);
+  TrafficCache fresh_b_quotes;
+  const auto fresh_b = estimate(circuit, plan_b, limits, estimate_options, 1, fresh_b_quotes);
+
+  const auto check_same = [](const Cost& actual, const Cost& expected) {
+    CHECK(actual.work == expected.work);
+    CHECK(actual.gate_passes == expected.gate_passes);
+    CHECK(actual.movement[0] == expected.movement[0]);
+    CHECK(actual.movement[1] == expected.movement[1]);
+    CHECK(actual.exchange[0] == expected.exchange[0]);
+    CHECK(actual.exchange[1] == expected.exchange[1]);
+    CHECK(actual.workspace == expected.workspace);
+  };
+  check_same(shared_a, fresh_a);
+  check_same(shared_b, fresh_b);
+
+  const std::uint64_t shared_inner = std::uint64_t{1} << 3;
+  CHECK(quotes.quotes.count(TrafficKey{601, 633, shared_inner, std::uint64_t{1} << 2}) == 1);
+  CHECK(quotes.quotes.count(TrafficKey{601, 633, shared_inner,
+                                       (std::uint64_t{1} << 2) | (std::uint64_t{1} << 5)}) == 1);
+#endif
+}
+
+TEST_CASE("stage_allows_hierarchical requires the top outer bits in prior inner",
+          "[planner][hierarchical]") {
+  using compqsim::ClusterTopology;
+  const auto bit = [](unsigned b) { return std::uint64_t{1} << b; };
+  const std::uint64_t all = ~std::uint64_t{0};
+  const std::uint64_t outer = bit(5) | bit(3) | bit(1);
+
+  CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, all, nullptr));
+
+  const auto single = std::make_shared<const ClusterTopology>(
+      ClusterTopology::single_node(8));
+  CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, all, single.get()));
+
+  {  // Two nodes: m = ceil(log2(2)) = 1, only the top outer bit (5) matters.
+    const auto topo = std::make_shared<const ClusterTopology>(
+        ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1}));
+    REQUIRE(topo->multi_node());
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, 0, topo.get()));
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, bit(3) | bit(1), topo.get()));
+    CHECK(compqsim::stage_allows_hierarchical(outer, bit(5), topo.get()));
+    CHECK(compqsim::stage_allows_hierarchical(outer, all, topo.get()));
+  }
+  {  // Three nodes: m = ceil(log2(3)) = 2, the top two outer bits (5 and 3).
+    const auto topo = std::make_shared<const ClusterTopology>(
+        ClusterTopology::from_rank_nodes({0, 0, 1, 1, 1, 2}));
+    REQUIRE(topo->multi_node());
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, 0, topo.get()));
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, bit(5), topo.get()));
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, bit(3) | bit(1), topo.get()));
+    CHECK(compqsim::stage_allows_hierarchical(outer, bit(5) | bit(3), topo.get()));
+    // Fewer outer bits than m can never cover the top m bits.
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(bit(5), all, topo.get()));
+  }
+  {  // Four nodes: m = ceil(log2(4)) = 2.
+    const auto topo = std::make_shared<const ClusterTopology>(
+        ClusterTopology::from_rank_nodes({0, 0, 1, 1, 2, 2, 3, 3}));
+    REQUIRE(topo->multi_node());
+    const std::uint64_t outer4 = bit(6) | bit(4) | bit(2);
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer4, bit(6), topo.get()));
+    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer4, bit(4) | bit(2), topo.get()));
+    CHECK(compqsim::stage_allows_hierarchical(outer4, bit(6) | bit(4), topo.get()));
+  }
+}
+
+TEST_CASE("moved_fractions splits intra-node and inter-node movement",
+          "[planner][hierarchical]") {
+  using namespace compqsim::schedule_cost;
+  using compqsim::ClusterTopology;
+  const auto bit = [](unsigned b) { return std::uint64_t{1} << b; };
+
+  // Without a multi-node topology every fraction is the flat moved_fraction.
+  const ClusterTopology single = ClusterTopology::single_node(8);
+  for (const unsigned ranks : {1u, 2u, 4u, 8u}) {
+    for (const std::uint64_t a :
+         {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
+          std::uint64_t{5}, std::uint64_t{8}, std::uint64_t{15}, std::uint64_t{16},
+          std::uint64_t{31}, std::uint64_t{41}, std::uint64_t{43}}) {
+      for (const std::uint64_t b :
+           {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{3},
+            std::uint64_t{5}, std::uint64_t{8}, std::uint64_t{15}, std::uint64_t{16},
+            std::uint64_t{31}, std::uint64_t{42}, std::uint64_t{39}}) {
+        for (const bool before_hier : {false, true}) {
+          for (const bool after_hier : {false, true}) {
+            const auto expected = moved_fraction(a, b, ranks);
+            const auto from_null =
+                moved_fractions(a, b, before_hier, after_hier, ranks, nullptr);
+            CHECK(from_null.intra == expected);
+            CHECK(from_null.inter == 0.);
+            const auto from_single =
+                moved_fractions(a, b, before_hier, after_hier, ranks, &single);
+            CHECK(from_single.intra == expected);
+            CHECK(from_single.inter == 0.);
+          }
+        }
+      }
+    }
+  }
+
+  // Homogeneous 2x4 cluster: node bits are the top m=1 outer bit, the low
+  // l=2 set bits are intra-node bits.
+  const ClusterTopology topo2x4 =
+      ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1});
+  REQUIRE(topo2x4.multi_node());
+  REQUIRE(topo2x4.homogeneous());
+
+  {  // Only a low bit moves and the top outer bit is preserved: no inter-node
+    // movement, and intra matches the flat fraction for this change.
+    const std::uint64_t before = bit(5) | bit(3) | bit(0);
+    const std::uint64_t after = bit(5) | bit(3) | bit(1);
+    const auto moved = moved_fractions(before, after, true, true, 8, &topo2x4);
+    CHECK(moved.inter == 0.);
+    CHECK(moved.intra == moved_fraction(before, after, 8));
+    CHECK(moved.intra == 0.5);
+  }
+  {  // The top node bit itself moves (5 -> 4): inter-node movement appears.
+    const std::uint64_t before = bit(5) | bit(3) | bit(0);
+    const std::uint64_t after = bit(4) | bit(3) | bit(0);
+    const auto moved = moved_fractions(before, after, true, true, 8, &topo2x4);
+    CHECK(moved.inter > 0.);
+    CHECK(moved.inter == 0.5);
+    CHECK(moved.intra == 0.);
+  }
+  {  // Flat cyclic placement charges inter-node movement for changing the
+    // mid bit in [l, l+m) (bit 3 -> 2 here); hierarchical keeps it local.
+    const std::uint64_t before = bit(5) | bit(3) | bit(1) | bit(0);
+    const std::uint64_t after = bit(5) | bit(2) | bit(1) | bit(0);
+    const auto hier = moved_fractions(before, after, true, true, 8, &topo2x4);
+    CHECK(hier.inter == 0.);
+    CHECK(hier.intra == 0.);
+    const auto flat = moved_fractions(before, after, false, false, 8, &topo2x4);
+    CHECK(flat.inter > 0.);
+    CHECK(flat.inter == 0.5);
+    CHECK(flat.intra == 0.);
+  }
+  {  // Switching hierarchical placement on/off moves 1 - 1/nodes across nodes.
+    const auto moved =
+        moved_fractions(bit(5) | bit(3), bit(5) | bit(2), true, false, 8, &topo2x4);
+    CHECK(moved.inter == 0.5);
+    CHECK(moved.intra == 0.375);
+  }
+}
+
+#if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("hierarchical topology charges less exchange when the top node bit is invariant",
+          "[planner][hierarchical]") {
+  using compqsim::ClusterTopology;
+  const auto topo = std::make_shared<const ClusterTopology>(
+      ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1}));
+  REQUIRE(topo->multi_node());
+  compqsim::NativePlanLimits limits{std::uint64_t{1} << 20, 32};
+  limits.topology = topo;
+  limits.exchange_multiplier = 1.;
+  limits.inter_node_exchange_multiplier = 4.;
+
+  // b=2 over 8 qubits; stage 0 touches bit 7 and stage 1 (inner {2}) is
+  // hierarchical with top outer bit 7. Stage 2 keeps that top bit (inner
+  // {3}) in one plan and drops it (inner {7}) in the other; both plans
+  // share every earlier stage, circuit prefix and stage-1 packet.
+  const Circuit circuit = CircuitBuilder(8).h(0).h(0).h(0).build();
+  Options options;
+  options.fidelity_error_budget = 0.;  // exact/Raw pricing path
+  const auto make_plan = [](std::vector<std::uint32_t> last_inner) {
+    ExecutionPlan p;
+    p.layout = compqsim::StateLayout(8, 2);
+    p.stages.resize(3);
+    p.stages[0].first_op = 0;
+    p.stages[0].last_op = 1;
+    p.stages[0].inner = {7};
+    p.stages[1].first_op = 1;
+    p.stages[1].last_op = 2;
+    p.stages[1].inner = {2};
+    p.stages[2].first_op = 2;
+    p.stages[2].last_op = 3;
+    p.stages[2].inner = std::move(last_inner);
+    return p;
+  };
+
+  compqsim::schedule_cost::TrafficCache quotes_invariant;
+  const auto invariant = compqsim::schedule_cost::estimate(
+      circuit, make_plan({3}), limits, options, 8, quotes_invariant);
+  compqsim::schedule_cost::TrafficCache quotes_migrating;
+  const auto migrating = compqsim::schedule_cost::estimate(
+      circuit, make_plan({7}), limits, options, 8, quotes_migrating);
+
+  const double exchange_invariant = invariant.exchange[0] + invariant.exchange[1];
+  const double exchange_migrating = migrating.exchange[0] + migrating.exchange[1];
+  REQUIRE(std::isfinite(exchange_invariant));
+  REQUIRE(std::isfinite(exchange_migrating));
+  CHECK(exchange_migrating > 0.);
+  CHECK(exchange_invariant < exchange_migrating);
+}
+#endif

@@ -32,6 +32,7 @@
 #include "communication/wire_format.hpp"
 #include "compqsim/circuit_validation.hpp"
 #include "compqsim/execution_session.hpp"
+#include "planner/circuit_simplifier.hpp"
 #include "planner/planner.hpp"
 #include "runtime/device_binding.hpp"
 #include "runtime/distribution.hpp"
@@ -109,7 +110,8 @@ constexpr std::uint64_t RunStats::* kLossySummedStats[] = {
     &RunStats::native_batched_scan_blocks,
     &RunStats::native_batched_quality_blocks,
     &RunStats::aliases_committed,
-    &RunStats::aliases_cross_rank_committed,
+    &RunStats::transfer_payload_bytes,
+    &RunStats::alias_owner_cache_hits,
 };
 constexpr std::uint64_t GatePlanHits::* kGatePlanHitFields[] = {
     &GatePlanHits::phase,   &GatePlanHits::permutation, &GatePlanHits::counted,
@@ -123,7 +125,7 @@ constexpr double RunStats::* kLossyMaxTimings[] = {
     &RunStats::codec_prepare_ms,
 };
 
-[[maybe_unused]] void reduce_global_stats(RunStats& stats) {
+void reduce_global_stats(RunStats& stats) {
   constexpr std::size_t kSumCount = sizeof(kSummedStats) / sizeof(kSummedStats[0]);
   constexpr std::size_t kMaxCount = sizeof(kMaxStats) / sizeof(kMaxStats[0]);
   constexpr std::size_t kTimingCount = sizeof(kMaxTimings) / sizeof(kMaxTimings[0]);
@@ -166,12 +168,14 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
 
   // ---- 启动校验(所有 rank、Raw/Native 两路径一致执行)----
   // 任何可能因 rank 不同而失败的本地检查(配置/env/hints/计划/支持矩阵)
-  // 都在这里转成结果,不提前抛出;先协商容量,再用 AND 与摘要 MIN/MAX 汇总,
+  // 都在这里转成结果,不提前抛出;随后用一次 AND 与一次摘要 MIN/MAX 汇总,
   // 避免某个 rank 在集合点之前退出导致其余 rank 挂起。
   compression::CompressionEnvironmentDescription env;
   compression::RuntimeSwitches runtime_switches;
   ExecutionPlan execution_plan;
   std::vector<pauli_orbit::Mask> orbit_masks;
+  std::optional<Circuit> simplified_circuit;
+  const Circuit* effective_circuit = &circuit;
   int selected_device = -1;
 #if COMPQSIM_HAS_HIP
   std::optional<NativePlanLimits> limits;
@@ -181,16 +185,18 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   std::uint64_t startup_digest = 0;
   const auto check_plan = [&] {
     const compression::NativeMatrixCheck matrix = compression::validate_native_matrix(
-        options, execution_plan.layout, R);
+        options, effective_circuit->num_qubits, execution_plan.config.block_qubits,
+        execution_plan.layout.num_blocks());
     if (!matrix.ok) throw UniformConfigError(matrix.error);
-    if (options.codec != compression::kCodecRaw)
-      orbit_masks = pauli_orbit::stage_masks(circuit, execution_plan);
+    if (options.codec != "raw")
+      orbit_masks = pauli_orbit::stage_masks(*effective_circuit, execution_plan);
     std::vector<std::size_t> stage_cuts;
     stage_cuts.reserve(execution_plan.stages.size());
     for (const auto& stage : execution_plan.stages)
       stage_cuts.push_back(stage.last_op);
     parsed_hints = compression::parse_template_hints(
-        options.template_hints_path, circuit.num_qubits, stage_cuts);
+        options.template_hints_path, circuit.num_qubits, stage_cuts,
+        execution_plan.layout.block_qubits);
     if (!parsed_hints.ok) throw UniformConfigError(parsed_hints.error);
 #if COMPQSIM_HAS_HIP
     // Explicit memory budgets are validated from the same context estimate the
@@ -219,7 +225,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
       const ContextMemoryEstimate estimate = estimate_context_memory(
           options, execution_plan, snapshot,
-          runtime_switches.norm_audit && options.codec == compression::kCodecNative,
+          runtime_switches.norm_audit && options.codec == "native",
           &orbit_masks);
       if (estimate.device_bytes > snapshot.device_room_bytes ||
           estimate.host_bytes > snapshot.host_room_bytes)
@@ -227,6 +233,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
             "execution context memory demand exceeds the configured budget");
     }
 #endif
+    // 指纹第一参数故意用原始 circuit(而非化简电路):与下方由化简电路
+    // 生成的 execution_plan 一同哈希,原始输入差异在摘要层不可见化简。
     startup_digest = compression::combine_startup_digest(
         compression::combine_startup_digest(
             plan_fingerprint(circuit, execution_plan, options),
@@ -241,30 +249,47 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     env = compression::describe_compression_environment();
     if (!env.ok) throw UniformConfigError(env.error);
     runtime_switches = compression::runtime_switches(env);
+    // 复用 Planner 的位宽/配置检查(与原规划入口同一配置错误):公共校验
+    // 允许声明远超 63 位的电路,而化简器按位宽分配 O(n) 状态,必须先以
+    // 该检查拒绝超宽电路,避免在规划拒绝之前先做大分配。plan() 随后
+    // 仍会复检(并解析跨 rank 的默认组宽),此处仅提前同一检查。
+    static_cast<void>(resolve_plan_config(options, circuit.num_qubits));
+    // 电路语义化简(纯 CPU 确定性预处理,各 rank 同输入必然同输出):
+    // 化简保持 ops 长度/位置,执行计划、Alias 与验证统一消费化简电路;
+    // 启动摘要仍哈希原始电路 + 由化简电路生成的计划,rank 间原始输入差异
+    // 不被化简掩盖。用户显式提供 template hints 时跳过化简:提示文件的
+    // stage_cuts 与实际执行计划严格绑定,化简改变的阶段边界不在首版重绑。
+    if (options.template_hints_path.empty()) {
+      simplified_circuit = simplify_circuit(circuit);
+      if (simplified_circuit) effective_circuit = &*simplified_circuit;
+    }
 #if COMPQSIM_HAS_HIP
     // Explicit hints bind to fixed cuts. Bounded host windows use separate admission.
-    if (circuit.num_qubits > kDefaultGroupQubits &&
-        (options.block_qubits == 0 || options.block_qubits == 16) &&
-        options.codec == compression::kCodecNative &&
+    if (effective_circuit->num_qubits > kDefaultGroupQubits &&
+        options.block_qubits < 29 && options.block_qubits <= effective_circuit->num_qubits &&
+        options.codec == "native" &&
         options.fidelity_layout == FidelityLayout::kInterleaved &&
         options.template_hints_path.empty() && !options.window_host_budget_mb &&
         !options.host_memory_budget_mb) {
-      options.validate();  // Validate before the device probe, which precedes plan().
       Options local = options;
       local.device_id = resolve_device_id(options.device_id, available_device_count(),
-                                            info.local_rank);
+                                          info.local_rank);
       limits = native_plan_limits(local, runtime_switches.norm_audit);
+      limits->topology = communication::session_topology();
+      if (info.node_count > 1) {
+        limits->exchange_multiplier = 1.;
+        limits->inter_node_exchange_multiplier = 4.;
+      }
       selected_device = local.device_id;
     } else
 #endif
     {
-      execution_plan = plan(circuit, options, R);
+      execution_plan = plan(*effective_circuit, options, R);
       check_plan();
     }
   } catch (const std::exception& e) {
     startup_error = e.what();
   }
-
   {
     // Reuse the startup MIN: errors sort first by rank, then adaptive
     // capacities by bytes. Standard plans contribute the neutral element.
@@ -281,7 +306,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     if (limits && first_bad >= ranks) {
       try {
         limits->usable = first_bad - ranks;
-        execution_plan = schedule_cost::select(circuit, options, R, *limits);
+        execution_plan = schedule_cost::select(*effective_circuit, options, R, *limits);
         check_plan();
       } catch (const std::exception& e) {
         startup_error = e.what();
@@ -321,7 +346,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       effective.group_qubits = execution_plan.config.group_qubits;
     } else {
       effective.device_id = resolve_device_id(options.device_id, available_device_count(),
-                                               info.local_rank);
+                                              info.local_rank);
     }
 
     if constexpr (kContractChecks) {
@@ -414,7 +439,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     exchange_cfg.packing.max_blocks_per_message = options.aggregate_blocks;
     exchange_cfg.packing.max_message_bytes = options.aggregate_bytes;
     exchange_cfg.message_bound = communication::message_upper_bound(
-        options.aggregate_bytes, options.codec, execution_plan.layout.block_qubits);
+        options.aggregate_bytes, compression::representation_for_options_codec(options.codec),
+        execution_plan.layout.block_qubits);
     communication::MpiBlockExchange exchange(exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);
@@ -431,7 +457,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     RunStats merged = context->stats();
     merged.group_qubit_limit = execution_plan.config.group_qubits;
     merged.performance_collected = kProfiling;
-    if (compression::is_lossy_codec(effective.codec)) {
+    if (compression::is_lossy_representation(
+            compression::representation_for_options_codec(effective.codec))) {
       constexpr std::size_t kDirect = sizeof(kLossySummedStats) / sizeof(kLossySummedStats[0]);
       constexpr std::size_t kHits = sizeof(kGatePlanHitFields) / sizeof(kGatePlanHitFields[0]);
       std::uint64_t counts[kDirect + kHits];

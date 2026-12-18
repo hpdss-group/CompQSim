@@ -1,4 +1,4 @@
-#include "compression/unified_window_budget.hpp"
+#include "compression/quality/moments.hpp"
 #include "backend/hip/codec/planar_codec.hpp"
 #include "compression/native_packet.hpp"
 #include "compression/envelope_format.hpp"
@@ -22,7 +22,6 @@
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
 #include "backend/hip/codec/engine/dither_grid.hpp"
-#include "backend/hip/codec/engine/rate_probe.hpp"
 
 namespace compqsim::backend::hip {
 

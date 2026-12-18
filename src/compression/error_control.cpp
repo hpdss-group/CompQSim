@@ -97,66 +97,66 @@ ErrorController::ErrorController(double fidelity_error_budget,
                                  std::size_t stage_count,
                                  FidelityStrategy strategy)
     : strategy_(strategy),
-      loss_(kMargin * (1.0 - (1.0 - fidelity_error_budget))),
+      loss_(kMargin * (1.0 - (1.0 - fidelity_error_budget))), angle_cap_(0.0),
       stage_count_(stage_count) {
   if ((strategy != FidelityStrategy::kTriangle && strategy != FidelityStrategy::kRss) ||
       !std::isfinite(fidelity_error_budget) || fidelity_error_budget < 0.0 ||
       fidelity_error_budget >= 1.0) {
     throw std::invalid_argument("compqsim: invalid compression error controller options");
   }
-  if (stage_count_) offer_ = remaining_offer();
+  angle_cap_ = std::acos(std::sqrt((1.0 - loss_) / (1.0 + loss_)));
+}
+
+bool ErrorController::satisfies_lower_budget(double lower_log_overlap, double delta) const {
+  // A zero budget must still accept an exact round trip (target H == 1).
+  if (delta > 0.0)
+    return lower_log_overlap > std::log1p(-delta);
+  return lower_log_overlap >= std::log1p(-delta);
+}
+
+double ErrorController::stage_loss_limit() const noexcept {
+  return loss_ * (static_cast<double>(completed_stages_ + 1) /
+                  static_cast<double>(stage_count_));
 }
 
 TrialProposal ErrorController::proposal() const {
   if (complete()) {
     throw std::logic_error("compqsim: no compression stage remains");
   }
-  return offer_;
-}
-
-// Compute one offer per ledger state. The grid, affine certificate and
-// prefix audit all consume these same limits, even after unused credit.
-TrialProposal ErrorController::remaining_offer() const {
   TrialProposal out;
-  const auto remaining = stage_count_ - completed_stages_;
-  const double floor = std::log1p(-loss_);
-  const double ceiling = std::log1p(loss_);
-  const double room = used_log_norm_lower_ + 2.0 * std::log(std::cos(used_angle_)) - floor;
-  const double upper_share = (ceiling - used_log_norm_upper_) / remaining;
-  if (!(room > 0.0 && upper_share > 0.0)) return out;
-
-  // Split the remaining allowance in the same units as the angle ledger.
-  // One eighth of the remaining log-overlap room covers negative norm drift.
-  const double reserve = .125 * room;
-  const double cap = std::asin(std::sqrt(-std::expm1(floor - used_log_norm_lower_ + reserve)));
-  const double angle = remaining_angle_share(strategy_, cap, used_angle_, remaining);
-  if (!(angle > 0.0)) return out;
-  const double next = accumulated_angle(strategy_, used_angle_, angle);
-  const double negative = reserve / remaining;
-  out.log_overlap_floor = remaining == 1 ? floor :
-      std::max(floor, used_log_norm_lower_ - negative + 2.0 * std::log(std::cos(next)));
-  out.log_norm_ceiling = remaining == 1 ? ceiling : used_log_norm_upper_ + upper_share;
-  const double sine = std::sin(.995 * angle);
-  out.window = {sine * sine, std::exp(-negative), std::exp(.90 * upper_share)};
-  out.exact = false;
+  out.stage = completed_stages_;
+  out.delta = stage_loss_limit();
+  out.tau = std::sin(remaining_angle_share(strategy_, angle_cap_, used_angle_,
+                                           stage_count_ - completed_stages_));
+  out.exact = !(out.tau > 0.0);
   return out;
 }
 
-bool ErrorController::accepts(const StageQuality& candidate) const {
-  if (complete() || !valid_quality(candidate)) return false;
-  const auto& limit = offer_;
-  if (limit.exact)
-    return candidate.moments.e == 0.0 && candidate.alpha == 0.0 && candidate.log_norm == 0.0 &&
-           (!candidate.norm_interval || (candidate.log_norm_lower == 0.0 && candidate.log_norm_upper == 0.0));
+bool ErrorController::accepts_interval(double alpha, double lower, double upper) const {
+  if (complete()) return false;
+  const double a = accumulated_angle(strategy_, used_angle_, alpha);
+  const double lo = used_log_norm_lower_ + lower;
+  const double hi = used_log_norm_upper_ + upper;
+  const double delta = stage_loss_limit();
+  return std::isfinite(a) && std::isfinite(lo) && std::isfinite(hi) &&
+         lower <= upper && a >= 0.0 && a < kHalfPi &&
+         satisfies_lower_budget(lo + 2.0 * std::log(std::cos(a)), delta) &&
+         hi <= std::log1p(delta);
+}
 
-  const double angle = accumulated_angle(strategy_, used_angle_, candidate.alpha);
-  const double lower = used_log_norm_lower_ +
-      (candidate.norm_interval ? candidate.log_norm_lower : candidate.log_norm);
-  const double upper = used_log_norm_upper_ +
-      (candidate.norm_interval ? candidate.log_norm_upper : candidate.log_norm);
-  return std::isfinite(lower) && std::isfinite(upper) && angle < kHalfPi &&
-         lower + 2.0 * std::log(std::cos(angle)) > limit.log_overlap_floor &&
-         upper <= limit.log_norm_ceiling;
+bool ErrorController::accepts(const StageQuality& candidate) const {
+  if (complete() || !valid_quality(candidate)) {
+    return false;
+  }
+  if (proposal().exact && (candidate.moments.e != 0.0 || candidate.alpha != 0.0 ||
+                           candidate.log_norm != 0.0 ||
+                           (candidate.norm_interval && (candidate.log_norm_lower != 0.0 ||
+                                                        candidate.log_norm_upper != 0.0)))) {
+    return false;
+  }
+  return accepts_interval(candidate.alpha,
+      candidate.norm_interval ? candidate.log_norm_lower : candidate.log_norm,
+      candidate.norm_interval ? candidate.log_norm_upper : candidate.log_norm);
 }
 
 void ErrorController::commit(const StageQuality& candidate) {
@@ -167,7 +167,6 @@ void ErrorController::commit(const StageQuality& candidate) {
   used_log_norm_lower_ += candidate.norm_interval ? candidate.log_norm_lower : candidate.log_norm;
   used_log_norm_upper_ += candidate.norm_interval ? candidate.log_norm_upper : candidate.log_norm;
   ++completed_stages_;
-  if (!complete()) offer_ = remaining_offer();
 }
 
 }  // namespace compqsim::compression

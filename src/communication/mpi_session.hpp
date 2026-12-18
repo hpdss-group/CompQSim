@@ -3,9 +3,13 @@
 // include/compqsim/execution_session.hpp 的契约。
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
+#include "core/schedule_math.hpp"
 #include "core/types.hpp"
 
 namespace compqsim {
@@ -39,6 +43,12 @@ void broadcast_amplitudes(std::vector<StateAmplitude>& amps, int root);
 // 非 root 返回空。counts 为每 rank 待发字节(内部经 Allgather+Gatherv)。
 std::vector<std::byte> gather_bytes_root(const std::vector<std::byte>& sendbuf);
 
+// 稀疏点对点字节交换(Hoefler NBX 非阻塞协商屏障,集体调用,SPMD 程序序保证):
+// outgoing 仅包含待发送的目标 rank 与字节载荷;若包含本 rank,则直接本地转交而不走 MPI 网络。
+// 返回按发送方 rank 升序排列的 (sender_rank, bytes) 对(同一发送方合并至多一项)。
+std::vector<std::pair<int, std::vector<std::byte>>> exchange_bytes_sparse(
+    const std::vector<std::pair<int, std::vector<std::byte>>>& outgoing);
+
 void session_barrier();
 
 // 不可恢复错误:诊断输出后 MPI_Abort(不返回)。
@@ -46,6 +56,9 @@ void session_barrier();
 
 // 供驱动/查询使用的 run_id 分配(全体一致;会话内单调递增)。
 std::uint64_t allocate_run_id();
+
+// Returns the session ClusterTopology (node-grouped canonical slots), or nullptr when inactive.
+std::shared_ptr<const ClusterTopology> session_topology();
 
 namespace detail {
 

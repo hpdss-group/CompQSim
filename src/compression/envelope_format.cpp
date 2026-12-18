@@ -1,21 +1,13 @@
 #include "compression/envelope_format.hpp"
 
-#include <limits>
+#include <algorithm>
 #include <stdexcept>
+
+#include "compression/native_packet.hpp"
+#include <string>
 
 namespace compqsim::compression {
 namespace {
-
-// codec 注册表唯一定义:字符串 ↔ 线格式码一处双向。Tags 4、5、14 曾用于
-// 已退役格式,不得复用。
-struct CodecEntry {
-  const char* name;
-  std::uint8_t code;
-};
-constexpr CodecEntry kCodecRegistry[] = {
-    {kCodecRaw, 0},       {kCodecNative, 3},     {kCodecZero, 6},
-    {kCodecTemplate, 10}, {kCodecReal, 11},      {kCodecOrbitAlias, 12},
-};
 
 [[noreturn]] void throw_registry(const std::string& what) {
   throw std::runtime_error("compqsim: wire: " + what);
@@ -23,38 +15,68 @@ constexpr CodecEntry kCodecRegistry[] = {
 
 }  // namespace
 
-std::uint8_t codec_to_code(const std::string& codec) {
-  for (const CodecEntry& entry : kCodecRegistry) {
-    if (codec == entry.name) return entry.code;
+std::uint8_t representation_to_code(Representation representation) {
+  switch (representation) {
+    case Representation::kRaw:
+    case Representation::kZero:
+    case Representation::kStructural:
+    case Representation::kQuantized:
+    case Representation::kReal:
+    case Representation::kAlias:
+      return static_cast<std::uint8_t>(representation);
   }
-  throw_registry("unknown codec \"" + codec + "\" has no registry code");
+  throw_registry("unknown representation id " +
+                 std::to_string(static_cast<int>(static_cast<std::uint8_t>(representation))));
 }
 
-std::string codec_from_code(std::uint8_t code) {
-  for (const CodecEntry& entry : kCodecRegistry) {
-    if (code == entry.code) return entry.name;
+Representation representation_from_code(std::uint8_t code) {
+  switch (code) {
+    case static_cast<std::uint8_t>(Representation::kRaw): return Representation::kRaw;
+    case static_cast<std::uint8_t>(Representation::kZero): return Representation::kZero;
+    case static_cast<std::uint8_t>(Representation::kStructural): return Representation::kStructural;
+    case static_cast<std::uint8_t>(Representation::kQuantized): return Representation::kQuantized;
+    case static_cast<std::uint8_t>(Representation::kReal): return Representation::kReal;
+    case static_cast<std::uint8_t>(Representation::kAlias): return Representation::kAlias;
+    default:
+      throw_registry("unknown representation code " + std::to_string(static_cast<int>(code)));
   }
-  throw_registry("unknown codec code " + std::to_string(static_cast<int>(code)));
 }
 
-bool state_byte_counts_fit(const StateLayout& layout) noexcept {
-  constexpr auto limit = std::numeric_limits<std::uint64_t>::max() - sizeof(float);
-  constexpr auto header = kEnvelopePrefixSize + kOrbitAliasParamsBytes;
-  static_assert(kOrbitAliasParamsBytes >= kInterleavedParamsBytes);
-  return layout.num_blocks() && layout.block_bytes() <= limit - header &&
-         layout.num_blocks() <= limit / (layout.block_bytes() + header);
+std::optional<std::uint64_t> quantized_generic_lower_bound_bytes(
+    std::uint32_t amplitudes) noexcept {
+  // Current generic/structure encoders cover power-of-two geometries up to
+  // 2^28 amplitudes (u32 amplitude counts, 28 phase factors).
+  if (!amplitudes || amplitudes > (1u << 28) ||
+      (amplitudes & (amplitudes - 1)) != 0)
+    return std::nullopt;
+  const std::uint32_t streams = native_chunk_count(amplitudes);
+  const std::uint32_t stream_amplitudes =
+      std::min(amplitudes, kNativeChunkAmplitudes);
+  // 16384-byte chunks per stream; each contributes a 2-byte directory entry
+  // and at least 1 payload byte in any packet native_packet_valid accepts.
+  const std::uint64_t chunks =
+      (std::uint64_t(stream_amplitudes) * sizeof(float) * 2 + 16383) / 16384;
+  const std::uint64_t stream_bytes = 16 + 3 * chunks;
+  const std::uint64_t quantized = kEnvelopePrefixSize + kInterleavedParamsBytes +
+      native_directory_bytes(amplitudes) + std::uint64_t(streams) * stream_bytes;
+  const std::uint64_t raw = kEnvelopePrefixSize +
+      std::uint64_t(amplitudes) * 2 * sizeof(float);
+  return std::min(quantized, raw);
 }
 
 std::size_t envelope_header_size(const BlockMeta& meta) {
-  if (meta.codec == kCodecOrbitAlias)
-    return kEnvelopePrefixSize + kOrbitAliasParamsBytes;
-  if (meta.codec == kCodecRaw || meta.codec == kCodecZero ||
-      meta.codec == kCodecTemplate) {
-    return kEnvelopePrefixSize;
+  switch (meta.representation) {
+    case Representation::kAlias:
+      return kEnvelopePrefixSize + kOrbitAliasParamsBytes;
+    case Representation::kRaw:
+    case Representation::kZero:
+    case Representation::kStructural:
+      return kEnvelopePrefixSize;
+    case Representation::kQuantized:
+    case Representation::kReal:
+      return kEnvelopePrefixSize + kInterleavedParamsBytes;
   }
-  if (is_lossy_codec(meta.codec))
-    return kEnvelopePrefixSize + kInterleavedParamsBytes;
-  throw_registry("unknown codec \"" + meta.codec + "\"");
+  throw_registry("unknown representation");
 }
 
 }  // namespace compqsim::compression

@@ -130,6 +130,13 @@ class WorkspaceBanks {
       if (done_[bank]) static_cast<void>(hipEventDestroy(done_[bank]));
     }
     if (gate_stream_) static_cast<void>(hipStreamDestroy(gate_stream_));
+    banks_[0] = banks_[1] = nullptr;
+    inputs_ready_[0] = inputs_ready_[1] = nullptr;
+    done_[0] = done_[1] = nullptr;
+    gate_stream_ = nullptr;
+    pending_[0] = pending_[1] = false;
+    submission_active_ = false;
+    bank_ = 0;
   }
 
   hipStream_t producer_ = nullptr;

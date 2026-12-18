@@ -81,8 +81,9 @@ std::string codec_work_json(const compqsim::RunStats& st) {
     f.u64("native_batched_scan_blocks", st.native_batched_scan_blocks);
     f.u64("native_batched_quality_blocks", st.native_batched_quality_blocks);
     f.u64("aliases_committed", st.aliases_committed);
-    f.u64("aliases_cross_rank_committed", st.aliases_cross_rank_committed);
+    f.u64("transfer_payload_bytes", st.transfer_payload_bytes);
     f.u64("group_qubit_limit", st.group_qubit_limit);
+    f.u64("alias_owner_cache_hits", st.alias_owner_cache_hits);
     f.u64("native_batch_capacity_blocks", st.native_batch_capacity_blocks);
     f.u64("native_max_submitted_batch_blocks", st.native_max_submitted_batch_blocks);
     f.u64("attempted_groups", st.attempted_groups);

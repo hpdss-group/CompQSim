@@ -473,11 +473,11 @@ inline __device__ float batch_packet_bound(const BatchPacketBounds& bounds, std:
   return bounds.values[packet];
 }
 
-inline constexpr int resident_bytes = batch_preview_values * sizeof(float);
-inline constexpr int resident_chunks = resident_bytes / batch_chunk_bytes;
+inline constexpr int resident_max_bytes = batch_preview_values * sizeof(float);
+inline constexpr int resident_max_chunks = resident_max_bytes / batch_chunk_bytes;
 struct ResidentScratch {
-  RiceGroup descriptors[batch_max_packets * resident_chunks * batch_rice_groups];
-  int offsets[batch_max_packets * resident_chunks];
+  RiceGroup descriptors[batch_max_packets * resident_max_chunks * batch_rice_groups];
+  int offsets[batch_max_packets * resident_max_chunks];
   int status[batch_max_packets];
 };
 struct ResidentBatch {
@@ -485,9 +485,9 @@ struct ResidentBatch {
   BatchPacketBounds bounds{};
   int sizes[batch_max_packets]{};
 };
-void submit_resident(const ResidentBatch& batch, unsigned count, float* output,
+void submit_resident(const ResidentBatch& batch, unsigned count, int bytes, float* output,
                      ResidentScratch* scratch, int* reported, hipStream_t stream);
-void decode_resident(ResidentPackets packets, unsigned count, float* output,
+void decode_resident(ResidentPackets packets, unsigned count, int bytes, float* output,
                      ResidentScratch* scratch, int* reported, hipStream_t stream);
 
 void encode_batch_chunks(const float* input, unsigned char* scratch,

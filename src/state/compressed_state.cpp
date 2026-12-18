@@ -128,7 +128,7 @@ BlockId CompressedState::initial_block_id(std::uint64_t k) const {
 
 const std::byte* CompressedState::host_materialize(BlockId id) {
   const compression::CompressedBlock& block = read_held(id);
-  if (!block.meta.payload_len && block.meta.codec == compression::kCodecZero) return nullptr;
+  if (!block.meta.payload_len && block.meta.representation == compqsim::compression::Representation::kZero) return nullptr;
   auto& manager = memory::MemoryManager::instance();
   if (block.payload.tier == MemoryTier::kDevice) {
     manager.demote_block(set_, id);  // Updates this record in place.

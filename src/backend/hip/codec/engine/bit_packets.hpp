@@ -15,14 +15,9 @@ using detail::CS;
 using detail::TPB;
 
 constexpr unsigned kChunkScalars = CS / sizeof(float);
-constexpr unsigned kBlockScalars = 2u << 16u;
-constexpr unsigned kBlockBytes = kBlockScalars * sizeof(float);
-constexpr unsigned kChunksPerBlock = kBlockScalars / kChunkScalars;
-constexpr unsigned kNativeHeaderBytes = 16u + 2u * kChunksPerBlock;
 constexpr unsigned kParameterBytes = 8u;
-constexpr unsigned kEnvelopeBytes = 21u;
 constexpr unsigned kEscape = 1u << 23u;
-static_assert(CS == 16384 && TPB == 512 && kNativeHeaderBytes + kParameterBytes + kEnvelopeBytes == 109u);
+static_assert(CS == 16384 && TPB == 512);
 
 enum Kind : unsigned { native_block, raw_block, zero_block };
 
@@ -49,9 +44,10 @@ template <class T> struct Device {
   Device& operator=(const Device&) = delete;
 };
 
-inline void validate_bound(float bound) {
-  if (!(bound >= FLT_MIN && bound <= FLT_MAX / 2.f))
-    throw std::invalid_argument("native quantization requires a positive normal half-step");
+__device__ inline float decode_label(std::uint32_t label, float bound) {
+  if (label >= kEscape) return __uint_as_float(label);
+  const int value = int(label >> 1) ^ -int(label & 1u);
+  return value * (2.f * bound);
 }
 
 // Dense blocks omit the exact-zero tag. Escapes keep their original FP32 bits.

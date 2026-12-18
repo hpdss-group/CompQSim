@@ -54,7 +54,7 @@ int run_batch(const ExecutionSessionInfo& info) {
   if (info.size != 1) return 2;
   const StateLayout layout(11, 8);  // 8 Raw blocks of 256 amplitudes
   Options options;
-  options.codec = compression::kCodecRaw;
+  options.codec = "raw";
   options.host_memory_budget_mb = 1;
   const std::uint64_t run_id = communication::allocate_run_id();
   CompressedState state(layout, info.rank, info.size, run_id);
@@ -119,7 +119,7 @@ int run_batch_over_budget(const ExecutionSessionInfo& info) {
   if (info.size != 1) return 2;
   const StateLayout layout(11, 8);
   Options options;
-  options.codec = compression::kCodecRaw;
+  options.codec = "raw";
   options.host_memory_budget_mb = 1;
   const std::uint64_t run_id = communication::allocate_run_id();
   CompressedState state(layout, info.rank, info.size, run_id);
@@ -155,7 +155,7 @@ int run_cache_reuse(const ExecutionSessionInfo& info) {
   }
   const StateLayout layout(18, 17);  // two 1 MiB blocks
   Options options;
-  options.codec = compression::kCodecRaw;
+  options.codec = "raw";
   options.host_memory_budget_mb = 4;
   const std::uint64_t run_id = communication::allocate_run_id();
   CompressedState state(layout, info.rank, info.size, run_id);
@@ -188,7 +188,7 @@ int run_empty_rank(const ExecutionSessionInfo& info) {
   if (info.size != 2) return 2;
   const StateLayout layout(19, 19);  // one 4 MiB block on rank 0
   Options options;
-  options.codec = compression::kCodecRaw;
+  options.codec = "raw";
   // Different local budgets: rank 0 must decode the block, rank 1 has no block.
   options.host_memory_budget_mb = info.rank == 0 ? 16 : 1;
   const std::uint64_t run_id = communication::allocate_run_id();
@@ -219,7 +219,7 @@ int run_empty_rank(const ExecutionSessionInfo& info) {
 SimulationResult make_alias_result(const ExecutionSessionInfo& info) {
   const StateLayout layout(5, 2);  // 8 blocks, 4 amplitudes each
   Options options;
-  options.codec = compression::kCodecNative;
+  options.codec = "native";
   options.host_memory_budget_mb = 1;
   const std::uint64_t run_id = communication::allocate_run_id();
   CompressedState state(layout, info.rank, info.size, run_id);
@@ -231,7 +231,7 @@ SimulationResult make_alias_result(const ExecutionSessionInfo& info) {
     }
     compression::CompressedBlock block;
     block.id = id;
-    block.meta.codec = compression::kCodecOrbitAlias;
+    block.meta.representation = compqsim::compression::Representation::kAlias;
     block.meta.amplitude_count = static_cast<std::uint32_t>(layout.block_amplitudes());
     block.meta.payload_len = 0;
     const BlockId owner = info.size == 2 ? static_cast<BlockId>(id % 2 == 0 ? 1 : 0) : 0;
@@ -252,15 +252,13 @@ int run_alias_index(const ExecutionSessionInfo& info) {
     auto result = make_alias_result(info);
     index_bytes = manager.external_host_bytes() - baseline;
     if (info.size == 2) {
-      // Six remote records on every rank (3 aliases referencing owner 1 on
-      // rank 0, 3 referencing owner 0 on rank 1). Lower bound from the
-      // accounting formula: record capacities + bucket arrays (>= count
-      // buckets each) + entries + the single-owner position vector. The
-      // pre-fix formula omitted the record vector and stayed below this.
-      constexpr std::uint64_t count = 6;
+      // Three remote records per rank (3 aliases referencing this rank's
+      // local owner: owner 0 on rank 0, owner 1 on rank 1). Lower bound
+      // from the per-owner accounting formula: record capacities + owner
+      // bucket array (>= count buckets) + the single-owner position vector.
+      constexpr std::uint64_t count = 3;
       const std::uint64_t minimum =
-          count * sizeof(orbit_alias_table::Record) + 2 * count * sizeof(void*) +
-          count * (sizeof(BlockId) + sizeof(std::size_t) + 32) +
+          count * sizeof(orbit_alias_table::Record) + count * sizeof(void*) +
           (sizeof(BlockId) + sizeof(std::vector<std::size_t>) + 32) +
           count * sizeof(std::size_t);
       if (index_bytes < minimum) {

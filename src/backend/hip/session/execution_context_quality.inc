@@ -1,16 +1,17 @@
 // HipExecutionContext 分节片段:计数器视图、orbit 别名组配置与终结、组质量切片生命周期与阶段质量。
 // 由 execution_context.hip 在类体内按序包含,不可独立包含。
   CompressionCounters compression_counters() const override {
-    return {budget_ledger_.windows(), unified_structure_rejected_,
+    return {budget_ledger_.windows(),
             structure_stock_stats_.prepared, structure_stock_stats_.committed,
             structure_stock_stats_.discarded};
   }
 
   void configure_orbit_group_order(const pauli_orbit::Mask& mask, std::uint64_t group_xor,
-                                  std::uint64_t slot_xor, std::uint64_t local_xor) override {
-    const bool active = layout_b_==16 &&
-                       workspace_layout_==WorkspaceLayout::kAoS && options_.codec==compression::kCodecNative;
-    orbit_alias_trial_.configure(mask,active ? group_xor : 0,active ? unsigned(slot_xor) : 0,unsigned(local_xor));
+                                   std::uint64_t slot_xor, std::uint64_t local_xor) override {
+    const bool active = options_.codec=="native";
+    orbit_alias_trial_.configure(mask,active ? group_xor : 0,active ? unsigned(slot_xor) : 0,unsigned(local_xor),
+                                 layout_b_, static_cast<std::size_t>(block_amplitudes_),
+                                 workspace_layout_);
   }
 
   void replace_remote_alias_owners(
@@ -27,40 +28,77 @@
     return found == remote_alias_owner_index_.end() ? nullptr
                                                     : &remote_alias_owners_[found->second];
   }
-  void configure_cross_card_alias(bool active) override { cross_card_alias_ = active; }
   void observe_orbit_alias_group(std::uint64_t group, const BlockId* ids, std::size_t count) override {
     // 纯检测:预算快照不在此处创建(未启用 alias 的有损组也须建账,
     // 统一在随后的 begin_group 内按 lossy 与否创建)。
-    if (cross_card_alias_ || !orbit_alias_trial_.enabled()) return;
-    orbit_alias_trial_.observe(group,ids,count,workspace_view().aos,stream_);
+    if (!orbit_alias_trial_.enabled()) return;
+    orbit_alias_trial_.observe(group,ids,unsigned(count),backend::hip::as_const(workspace_view()),
+                               workspace_layout_,stream_);
   }
 
   std::size_t finalize_orbit_alias_group(
-      std::uint64_t group, std::vector<compression::CompressedBlock>& blocks) override {
+      std::uint64_t group, std::vector<compression::CompressedBlock>& blocks,
+      const compression::CompressedBlock* const* owner_blocks) override {
     quality_state_.require_certified(
         "compqsim: alias publication requires a certified compression stage");
     if (quality_state_.bound())
       quality_state_.require_finalize_slice(group, blocks.size());
-    // 全零组无账本活动组:观测未命中路径直接返回、不触碰账本;
+    // 全零组无账本活动组:观测未命中路径直接走 finish_group 返回、不触碰账本;
     // 观测命中(实际编码组)时活动组必存在(由同一 begin_group 建账保证,缺失抛错)。
-    return orbit_alias_trial_.finish_group(group, blocks,
-                                           quality_state_.bound_slice_data(),
-                                           budget_ledger_);
-  }
-
-  std::size_t finalize_cross_card_alias_group(
-      std::uint64_t group, std::vector<compression::CompressedBlock>& outputs,
-      const std::vector<compression::AliasProposal>& proposals) override {
-    quality_state_.require_certified(
-        "compqsim: cross-card alias requires a certified compression stage");
-    if (outputs.empty())
-      throw std::logic_error("compqsim: cross-card alias group quality is missing");
-    quality_state_.require_finalize_slice(group, outputs.size());
-    // 提案由 driver 生成端直接产出(含 params 与 saved_bytes);整组认证后
-    // 返回应用数,预算拒绝返回 0,非法提案在修改前抛错。
-    const auto result = compression::apply_alias_proposals(
-        outputs, quality_state_.bound_slice_data(), proposals, budget_ledger_);
-    return result.aliases;
+    auto& trial = orbit_alias_trial_;
+    std::vector<char> owner_alias_by_slot;
+    if (trial.observed(group) && !trial.is_cross_group_owner(group) &&
+        owner_blocks != nullptr) {
+      // 筛选→解码→实测编排:精确槽不测;非精确且有存储收益、Owner 非
+      // Alias 的 mate 槽分块解码最终 Owner 包至存储后设备端实测。
+      // 跨组(完整快照,容量=bpg)一次解码整组;组内按存储容量分块。
+      const auto count = blocks.size();
+      owner_alias_by_slot.assign(count, 0);
+      std::vector<unsigned> candidates;
+      compression::BlockMeta alias_meta;
+      alias_meta.representation = compression::Representation::kAlias;
+      const auto alias_cost = compression::envelope_header_size(alias_meta);
+      for (unsigned i = 0; i < count; ++i) {
+        if (!trial.mate_slot(i) || trial.exact_slot(i)) continue;
+        const auto* owner = owner_blocks[i];
+        if (!owner) continue;
+        if (owner->meta.representation == compression::Representation::kAlias) {
+          owner_alias_by_slot[i] = 1;
+          continue;
+        }
+        if (compression::exact_packet_bytes(blocks[i].meta) <= alias_cost) continue;
+        candidates.push_back(i);
+      }
+      // 精确槽若 Owner 为 Alias 同样跳过(保持“Owner 永不为 Alias”不变量)。
+      for (unsigned i = 0; i < count; ++i) {
+        if (!trial.mate_slot(i) || !trial.exact_slot(i)) continue;
+        const auto* owner = owner_blocks[i];
+        if (owner && owner->meta.representation == compression::Representation::kAlias)
+          owner_alias_by_slot[i] = 1;
+      }
+      const std::size_t chunk = std::max<std::size_t>(trial.storage_blocks(), 1);
+      for (std::size_t begin = 0; begin < candidates.size(); begin += chunk) {
+        const std::size_t end = std::min(candidates.size(), begin + chunk);
+        std::vector<std::pair<const compression::CompressedBlock*,
+                              backend::hip::ComplexView>> decode_items;
+        std::vector<std::array<unsigned, 3>> entries;
+        for (std::size_t k = begin; k < end; ++k) {
+          const unsigned slot = candidates[k];
+          const unsigned owner_slot = trial.owner_slot(slot);
+          // 第三元为存储块序号(非振幅偏移):64 位偏移在设备端由块号×振幅计算,
+          // 避免大组宽时 32 位振幅偏移回绕。
+          const unsigned storage_block = static_cast<unsigned>(k - begin);
+          decode_items.emplace_back(owner_blocks[slot], trial.storage_view(storage_block));
+          entries.push_back({slot, owner_slot, storage_block});
+        }
+        decode_batch_to_views(decode_items);
+        trial.measure_live(backend::hip::as_const(workspace_view()), workspace_layout_,
+                           entries, stream_);
+      }
+    }
+    return trial.finish_group(group, blocks,
+                              quality_state_.bound_slice_data(),
+                              budget_ledger_, owner_alias_by_slot);
   }
 
   void begin_group(std::uint64_t group) override {
@@ -75,7 +113,7 @@
     }
     if (!quality_state_.begin_group(group)) return;
     if (!quality_state_.exact()) {
-      const bool reserve = !cross_card_alias_ && orbit_alias_trial_.enabled() &&
+      const bool reserve = orbit_alias_trial_.enabled() &&
                            orbit_alias_trial_.is_cross_group_owner(group);
       budget_ledger_.begin_group(reserve);
     }
@@ -107,8 +145,6 @@
   void apply_orbit_alias_batch(std::uint64_t first, const compression::OrbitAliasParams* aliases,
                                std::size_t count) override {
     using backend::hip::orbit_reload::BatchItem;
-    // The plan reserves descriptors only for stages that can reload aliases.
-    // Standalone contexts and small blocks can always use the scalar transform.
     if (count < 2 || count > orbit_alias_batch_width())
       return ExecutionContext::apply_orbit_alias_batch(first, aliases, count);
     const auto bytes = count * sizeof(BatchItem);
@@ -150,7 +186,7 @@
     budget_ledger_.begin_stage(limits, !exact);
     norm_audit_ = stage.norm_audit;
     if (norm_audit_ && audit_result_.data == nullptr)
-      audit_result_.allocate(sizeof(double));
+      audit_result_.allocate(kAuditMaxBlocks * sizeof(double));
     audit_stage_gate_before_energy_ = 0.0;
     audit_stage_gate_after_energy_ = 0.0;
     audit_gate_pending_ = false;
@@ -163,7 +199,7 @@
       if (!exact) structure_codec_->configure_budget_route_stage(stage.energy_lower_bound, stage.amplitudes);
     }
     quality_state_.begin_stage(
-        {stage.held_blocks, stage.blocks_per_group, stage.rank_count, exact},
+        {stage.held_blocks, stage.blocks_per_group, stage.rank_count, exact, stage.schedule},
         [this](std::uint64_t additional) { require_host_capacity(additional); });
     report_ledger();
   }
@@ -176,7 +212,6 @@
   std::vector<compression::BlockQuality> take_trial_quality() override {
     if (banks_->gate_submission_active() || banks_->any_gate_pending())
       throw std::logic_error("compqsim: stage quality requested before group gates were consumed");
-    unified_structure_rejected_=0;
     structure_stock_stats_={};
     auto result = quality_state_.take();
     report_ledger();

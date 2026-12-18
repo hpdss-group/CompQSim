@@ -216,7 +216,8 @@ std::vector<SeqEntry> expected_sequence(const char* scenario, std::uint64_t wind
     exp.push_back(E(0, 1, 8, 1)); exp.push_back(E(0, 2, 8, 1));
   };
   const auto exchange_round = [&] {
-    exp.push_back(E(1, 0, 4, 1)); exp.push_back(E(2, 0, 4, 0));
+    // Description negotiation uses MPI_INT64_T lengths (mpi_exchange.cpp).
+    exp.push_back(E(1, 0, 4, 1)); exp.push_back(E(2, 0, 8, 0));
   };
   const std::string s(scenario);
   if (s == "simulate-budget0" || s == "raw-exact") {

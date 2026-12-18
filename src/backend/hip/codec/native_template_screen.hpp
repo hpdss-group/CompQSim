@@ -1,194 +1,173 @@
 #pragma once
 
-#include "backend/hip/codec/native_template_sparse.hpp"
-#include "backend/hip/codec/native_codec_types.hpp"
+#include "backend/hip/codec/engine/rate_probe.hpp"
 
 namespace compq_template {
-using ScreenEnergy = compqsim::backend::hip::NativeInputStats;
+using BlockFeatures = compqsim::backend::hip::native_codec::detail::BlockFeatures;
 
 namespace screen_detail {
 
 constexpr unsigned kThreads = 256;
+constexpr unsigned kTiles = 32;
 
-struct Moments {
-  double energy, real, imag, peak;
-  unsigned live, imaginary_bits, support_flags;
+struct Accumulator {
+  double energy;
+  unsigned active;
+  unsigned nonzero;
+  unsigned all_equal;
+  unsigned all_real;
+  unsigned finite;
+  unsigned support_flags;
 };
 
-// Bound the estimates in both this screen and the existing proposal path.
-// At most 512 serial additions and 8 tree levels feed each FP64 sum.
-// The guard exceeds the corresponding gamma bound and leaves room for
-// computing the projection, proposal moments, and offer comparisons.
-constexpr double roundoff = 0x1p-35;
-
-inline __device__ bool may_pass(Moments m, double direction, double norm_lo, double norm_hi) {
-  if (!m.live) return false;
-  // Keep tiny nonzero blocks on the original path. At sqrt(N) >= 2^-64,
-  // flushing every FP32 subnormal would perturb the block norm by less than
-  // sqrt(2 * 65536) * 2^-126 / 2^-64, well within the guard below.
-  if (!(m.energy >= 0x1p-128) || !isfinite(m.energy) || !isfinite(m.real) || !isfinite(m.imag) ||
-      !(direction > 0. && direction <= 1. && norm_lo > 0. && norm_hi >= norm_lo) || !isfinite(norm_hi))
-    return true;
-
-  const double lower_n = m.energy * (1. - roundoff);
-  const double upper_n = m.energy * (1. + roundoff);
-  // A sparse proposal copies at most kMaxSparse values from the input.
-  const double sparse_q_upper = kMaxSparse * m.peak * (1. + roundoff);
-  const double allowed_q_lower = norm_lo * lower_n * (1. - roundoff);
-  if (!(sparse_q_upper < allowed_q_lower)) return true;
-
-  // Even the unrounded best constant leaves N - |sum(x)|^2 / n.
-  // Bound the sum error by Cauchy-Schwarz using the upper input energy.
-  const double upper_sum = sqrt(m.real * m.real + m.imag * m.imag) +
-                           roundoff * sqrt(kBlockComplex * upper_n);
-  const double upper_projection = (upper_sum * upper_sum / kBlockComplex) * (1. + roundoff);
-  const double lower_residual = lower_n - upper_projection;
-  const double allowed_residual = direction * norm_hi * upper_n * (1. + roundoff) + roundoff * upper_n;
-  return !(lower_residual > allowed_residual);
+__device__ inline Accumulator add(const Accumulator& a, const Accumulator& b) {
+  return {a.energy + b.energy, a.active + b.active, a.nonzero + b.nonzero,
+          a.all_equal & b.all_equal, a.all_real & b.all_real, a.finite & b.finite,
+          a.support_flags | b.support_flags};
 }
 
-constexpr unsigned kTiles = 32;
-static __global__ void screen(const float2* input, Moments* partials) {
+// One shared scan per block: exact structural features (nonzero count,
+// constant, pure-real, finite, first amplitude), the FP64 energy the
+// quality ledger and the Real route pitch consume, and the 5-bit support
+// flags reused by PlanarCodec to skip scan_encode_batch and scan_dither_tiles.
+static __global__ void feature_scan(const float2* input, BlockFeatures* totals,
+                                    unsigned amplitudes) {
   const unsigned thread = threadIdx.x;
-  const auto* source = input + std::size_t(blockIdx.x) * kBlockComplex;
-  Moments local{};
-  source += blockIdx.y * kThreads;
-  for (unsigned i = thread; i < kBlockComplex; i += kThreads * kTiles) {
+  const auto* source = input + std::size_t(blockIdx.x) * amplitudes;
+  const float2 first = source[0];
+  Accumulator local{};
+  local.all_equal = 1;
+  local.all_real = 1;
+  local.finite = 1;
+  for (unsigned i = thread; i < amplitudes; i += kThreads) {
     const auto value = source[i];
+    if (!isfinite(value.x) || !isfinite(value.y)) {
+      local.finite = 0;
+      local.support_flags |= 1u;
+      continue;
+    }
     const double re = value.x, im = value.y;
-    const double energy = re * re + im * im;
-    const auto imaginary_bits = __float_as_uint(value.y) & 0x7fffffffu;
-    local.energy += re * re;
-    local.energy += im * im;
-    local.imaginary_bits |= imaginary_bits;
-    local.support_flags |= unsigned((__float_as_uint(value.x) | __float_as_uint(value.y)) != 0) |
-                           (value.x == 0.f ? 2u : 8u) | (value.y == 0.f ? 4u : 16u);
-    local.live +=
-        unsigned((__float_as_uint(value.x) & 0x7fffffffu) != 0) + unsigned(imaginary_bits != 0);
-    local.real += re;
-    local.imag += im;
-    local.peak = fmax(local.peak, energy);
+    local.energy += re * re + im * im;
+    local.active += unsigned(value.x != 0.f) + unsigned(value.y != 0.f);
+    local.nonzero += unsigned(value.x != 0.f || value.y != 0.f);
+    local.all_equal &= unsigned(value.x == first.x && value.y == first.y);
+    local.all_real &= unsigned(value.y == 0.f);
+    local.support_flags |=
+        unsigned((__float_as_uint(value.x) | __float_as_uint(value.y)) != 0u) |
+        (unsigned(value.x == 0.f) << 1) | (unsigned(value.y == 0.f) << 2) |
+        (unsigned(value.x != 0.f) << 3) | (unsigned(value.y != 0.f) << 4);
   }
 
-  // Match the generic density reduction exactly, including the lane order.
-  __shared__ double sums[kThreads];
-#pragma unroll
-  for (unsigned d = kThreads / 2; d >= warpSize; d >>= 1) {
-    if (thread >= d && thread < 2 * d) sums[thread] = local.energy;
-    __syncthreads();
-    if (thread < d) local.energy += sums[thread + d];
-  }
-  if (thread >= warpSize) local.energy = 0.;
   for (unsigned step = warpSize / 2; step; step /= 2) {
     local.energy += __shfl_down(local.energy, step, warpSize);
-    local.imaginary_bits |= __shfl_down(local.imaginary_bits, step, warpSize);
-    local.live += __shfl_down(local.live, step, warpSize);
+    local.active += __shfl_down(local.active, step, warpSize);
+    local.nonzero += __shfl_down(local.nonzero, step, warpSize);
+    local.all_equal &= __shfl_down(local.all_equal, step, warpSize);
+    local.all_real &= __shfl_down(local.all_real, step, warpSize);
+    local.finite &= __shfl_down(local.finite, step, warpSize);
     local.support_flags |= __shfl_down(local.support_flags, step, warpSize);
-    local.real += __shfl_down(local.real, step, warpSize);
-    local.imag += __shfl_down(local.imag, step, warpSize);
-    local.peak = fmax(local.peak, __shfl_down(local.peak, step, warpSize));
   }
-  __shared__ Moments waves[kThreads / 32];
+  __shared__ Accumulator waves[kThreads / 32];
   if (thread % warpSize == 0) waves[thread / warpSize] = local;
   __syncthreads();
   if (!thread) {
-    Moments total = waves[0];
-    for (unsigned wave = 1; wave < kThreads / warpSize; ++wave) {
-      const auto next = waves[wave];
-      total.energy += next.energy;
-      total.imaginary_bits |= next.imaginary_bits;
-      total.live += next.live;
-      total.support_flags |= next.support_flags;
-      total.real += next.real;
-      total.imag += next.imag;
-      total.peak = fmax(total.peak, next.peak);
-    }
-    partials[blockIdx.x * kTiles + blockIdx.y] = total;
+    Accumulator total = waves[0];
+    for (unsigned wave = 1; wave < kThreads / warpSize; ++wave)
+      total = add(total, waves[wave]);
+    totals[blockIdx.x] = {total.energy, total.active, total.nonzero,
+                          first.x, first.y, total.all_equal, total.all_real,
+                          total.finite, total.support_flags};
   }
 }
 
-static __global__ void finish_screen(const Moments* partials, double direction, double norm_lo,
-                                     double norm_hi, ScreenEnergy* totals) {
+static __global__ void feature_scan_tiles(const float2* input, Accumulator* partials, unsigned amplitudes, unsigned tiles) {
+  const unsigned thread = threadIdx.x;
+  const auto* source = input + std::size_t(blockIdx.x) * amplitudes;
+  const float2 first = source[0];
+  Accumulator local{}; local.all_equal = 1; local.all_real = 1; local.finite = 1;
+  for (unsigned i = blockIdx.y * kThreads + thread; i < amplitudes; i += kThreads * tiles) {
+    const auto value = source[i];
+    if (!isfinite(value.x) || !isfinite(value.y)) {
+      local.finite = 0;
+      local.support_flags |= 1u;
+      continue;
+    }
+    const double re = value.x, im = value.y;
+    local.energy += re * re + im * im;
+    local.active += unsigned(value.x != 0.f) + unsigned(value.y != 0.f);
+    local.nonzero += unsigned(value.x != 0.f || value.y != 0.f);
+    local.all_equal &= unsigned(value.x == first.x && value.y == first.y);
+    local.all_real &= unsigned(value.y == 0.f);
+    local.support_flags |=
+        unsigned((__float_as_uint(value.x) | __float_as_uint(value.y)) != 0u) |
+        (unsigned(value.x == 0.f) << 1) | (unsigned(value.y == 0.f) << 2) |
+        (unsigned(value.x != 0.f) << 3) | (unsigned(value.y != 0.f) << 4);
+  }
+
+  for (unsigned step = warpSize / 2; step; step /= 2) {
+    local.energy += __shfl_down(local.energy, step, warpSize);
+    local.active += __shfl_down(local.active, step, warpSize);
+    local.nonzero += __shfl_down(local.nonzero, step, warpSize);
+    local.all_equal &= __shfl_down(local.all_equal, step, warpSize);
+    local.all_real &= __shfl_down(local.all_real, step, warpSize);
+    local.finite &= __shfl_down(local.finite, step, warpSize);
+    local.support_flags |= __shfl_down(local.support_flags, step, warpSize);
+  }
+  __shared__ Accumulator waves[kThreads / 32];
+  if (thread % warpSize == 0) waves[thread / warpSize] = local;
+  __syncthreads();
+  if (!thread) {
+    Accumulator total = waves[0];
+    for (unsigned wave = 1; wave < kThreads / warpSize; ++wave)
+      total = add(total, waves[wave]);
+    partials[std::size_t(blockIdx.x) * tiles + blockIdx.y] = total;
+  }
+}
+
+static __global__ void finish_feature_scan(const float2* input, const Accumulator* partials, BlockFeatures* totals, unsigned amplitudes, unsigned tiles) {
   const unsigned lane = threadIdx.x;
-  Moments m = partials[blockIdx.x * kTiles + lane];
-#pragma unroll
-  for (int d = kTiles / 2; d; d >>= 1) {
-    m.energy += __shfl_xor(m.energy, d, kTiles);
-    m.support_flags |= __shfl_down(m.support_flags, d, kTiles);
-    m.real += __shfl_down(m.real, d, kTiles);
-    m.imag += __shfl_down(m.imag, d, kTiles);
-    m.peak = fmax(m.peak, __shfl_down(m.peak, d, kTiles));
-    m.imaginary_bits |= __shfl_down(m.imaginary_bits, d, kTiles);
-    m.live += __shfl_down(m.live, d, kTiles);
+  Accumulator m = partials[std::size_t(blockIdx.x) * tiles + lane];
+  for (unsigned step = tiles / 2; step; step >>= 1) {
+    m.energy += __shfl_down(m.energy, step, tiles);
+    m.active += __shfl_down(m.active, step, tiles);
+    m.nonzero += __shfl_down(m.nonzero, step, tiles);
+    m.all_equal &= __shfl_down(m.all_equal, step, tiles);
+    m.all_real &= __shfl_down(m.all_real, step, tiles);
+    m.finite &= __shfl_down(m.finite, step, tiles);
+    m.support_flags |= __shfl_down(m.support_flags, step, tiles);
   }
-  if (!lane)
-    totals[blockIdx.x] = {
-        m.energy,
-        m.imaginary_bits,
-        m.live,
-        unsigned(may_pass(m, direction, norm_lo, norm_hi)),
-        m.support_flags,
-        unsigned(!m.live || (isfinite(m.energy) && m.peak > 0.99 * m.energy))};
-}
-
-// Revisit just the peak tile. Accumulate the rest directly instead of
-// subtracting near-equal energies, even when the tail is many orders smaller.
-static __global__ void single_anchor(const float2* input, const Moments* partials,
-                                     BlockProposals* proposals) {
-  const unsigned block = blockIdx.x, lane = threadIdx.x;
-  const auto* tiles = partials + block * kTiles;
-  __shared__ unsigned which;
-  __shared__ double peak;
-  __shared__ double tail[kThreads];
-  __shared__ unsigned index[kThreads];
   if (!lane) {
-    unsigned best = 0;
-    for (unsigned t = 1; t < kTiles; ++t)
-      if (tiles[t].peak > tiles[best].peak) best = t;
-    which = best;
-    peak = tiles[best].peak;
-    proposals[block] = {};
-  }
-  __syncthreads();
-  if (peak == 0.) {
-    if (!lane) proposals[block].valid = 1;
-    return;
-  }
-  const auto* data = input + std::size_t(block) * kBlockComplex;
-  constexpr unsigned span = kBlockComplex / kTiles;
-  double rest = lane < kTiles && lane != which ? tiles[lane].energy : 0.;
-  unsigned anchor = 0;
-  for (unsigned i = lane; i < span; i += kThreads) {
-    const auto at = which * kThreads + lane + (i / kThreads) * kThreads * kTiles;
-    const auto v = data[at];
-    const double x = v.x, y = v.y;
-    const double e = x * x + y * y;
-    if (e == peak)
-      anchor = at + 1;
-    else
-      rest += e;
-  }
-  tail[lane] = rest;
-  index[lane] = anchor;
-  __syncthreads();
-  for (unsigned d = kThreads / 2; d; d /= 2) {
-    if (lane < d) {
-      tail[lane] += tail[lane + d];
-      index[lane] |= index[lane + d];
-    }
-    __syncthreads();
-  }
-  if (!lane && index[0]) {
-    auto& result = proposals[block];
-    result.valid = result.nonzero = 1;
-    result.sparse.input_energy = peak + tail[0];
-    result.sparse.count = 1;
-    result.sparse.anchors[0] = {index[0] - 1, data[index[0] - 1]};
-    result.sparse.prefix_energy[0] = peak;
-    result.sparse.prefix_residual[0] = tail[0];
+    const float2 first = input[std::size_t(blockIdx.x) * amplitudes];
+    totals[blockIdx.x] = {m.energy, m.active, m.nonzero, first.x, first.y, m.all_equal, m.all_real, m.finite, m.support_flags};
   }
 }
 
 }  // namespace screen_detail
+
+// The caller owns the totals buffer on this stream; one kernel launch
+// covers the whole window. No quality-direction screening remains:
+// exact structural candidates are identified from the features
+// themselves, and Phase fits run on demand for the remaining blocks.
+inline void launch_feature_scan(const float2* input, unsigned blocks,
+                                BlockFeatures* totals, hipStream_t stream,
+                                unsigned amplitudes,
+                                screen_detail::Accumulator* partials = nullptr) {
+  if (!blocks || !totals) return;
+  const unsigned max_tiles = amplitudes / screen_detail::kThreads;
+  unsigned tiles = 1;
+  while (tiles * 2 <= screen_detail::kTiles && tiles * 2 <= max_tiles) tiles *= 2;
+  if (partials && tiles >= 2) {
+    hipLaunchKernelGGL((screen_detail::feature_scan_tiles), dim3(blocks, tiles),
+                       dim3(screen_detail::kThreads), 0, stream, input, partials,
+                       amplitudes, tiles);
+    hipLaunchKernelGGL((screen_detail::finish_feature_scan), dim3(blocks),
+                       dim3(tiles), 0, stream, input, partials, totals,
+                       amplitudes, tiles);
+    return;
+  }
+  hipLaunchKernelGGL((screen_detail::feature_scan), dim3(blocks),
+                     dim3(screen_detail::kThreads), 0, stream, input, totals,
+                     amplitudes);
+}
 
 }  // namespace compq_template

@@ -1,4 +1,4 @@
-#include "compression/alias_selection.hpp"
+#include "compression/quality/alias_selection.hpp"
 
 #include <stdexcept>
 
@@ -38,16 +38,16 @@ AliasApplyResult apply_alias_proposals(
   finals.reserve(proposals.size());
   for (const auto& proposal : proposals) {
     const auto& block = outputs[proposal.slot];
-    if (block.meta.codec == kCodecOrbitAlias)
+    if (block.meta.representation == Representation::kAlias)
       throw_logic_error("alias proposal targets an alias block");
     BlockMeta final_meta = block.meta;
     final_meta.payload_len = 0;
     if (const auto* alias = std::get_if<OrbitAliasParams>(&proposal.replacement)) {
       if (alias->owner == block.id) throw_logic_error("alias proposal owner is the block itself");
-      final_meta.codec = kCodecOrbitAlias;
+      final_meta.representation = Representation::kAlias;
       final_meta.params = *alias;
     } else {
-      final_meta.codec = kCodecZero;
+      final_meta.representation = Representation::kZero;
       final_meta.params = ZeroParams{};
     }
     validate_block_meta(final_meta);
@@ -68,7 +68,7 @@ AliasApplyResult apply_alias_proposals(
   // 4) 无分配安装:以上预检完成,以下仅做已预建结果的就位与余额写入。
   for (std::size_t i = 0; i < proposals.size(); ++i) {
     // Categorize before the move: the moved-from meta is not inspected.
-    const bool installed_alias = finals[i].codec == kCodecOrbitAlias;
+    const bool installed_alias = finals[i].representation == Representation::kAlias;
     auto& block = outputs[proposals[i].slot];
     block.reset();
     block.meta = std::move(finals[i]);

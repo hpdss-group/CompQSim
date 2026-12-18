@@ -223,7 +223,8 @@ int main(int argc, char** argv) {
       std::fprintf(stderr,
                    "[circuit_bench] profile=%s n=%zu ops=%zu b=%zu requested_g=%zu "
                    "budget=%s warmup=%u repeats=%u verify=%s\n",
-                   args.fidelity_profile.c_str(), n, circuit.ops.size(), effective_b, args.group_qubits,
+                   args.fidelity_profile.c_str(), n, circuit.ops.size(), effective_b,
+                   args.group_qubits,
                    fmt_g(args.fidelity_budget).c_str(), args.warmup, args.repeats, args.verify.c_str());
     }
 

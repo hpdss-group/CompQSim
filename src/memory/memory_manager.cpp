@@ -954,7 +954,8 @@ compression::CompressedBlock make_block(BlockId id, const compression::BlockMeta
 }
 
 const std::byte* block_payload_read(const compression::CompressedBlock& block) {
-  if (!block.meta.payload_len && block.meta.codec == compression::kCodecZero) return nullptr;
+  if (!block.meta.payload_len && block.meta.representation == compression::Representation::kZero)
+    return nullptr;
   return MemoryManager::instance().host_read(block.payload, block.meta.payload_len);
 }
 

@@ -15,9 +15,9 @@
 #include "backend/hip/codec/planar_codec.hpp"
 #include "backend/hip/codec/planar_reduction.hpp"
 #include "compression/block_format.hpp"
+#include "compression/native_packet.hpp"
 
 #include "backend/hip/codec/engine/batch_codec.hpp"
-#include "backend/hip/codec/engine/rate_probe.hpp"
 
 namespace compqsim::backend::hip {
 
@@ -31,8 +31,17 @@ inline bool geometry_supported(std::size_t n) {
   return n > 0 && n <= kMaxNativeValues;
 }
 
-inline void validate_configuration(const std::string& codec, std::size_t n) {
-  if (codec != compression::kCodecNative)
+// The encoder preview (dither grid, Rice and prediction) works on whole
+// 16 KiB chunks: a packet whose float count is a whole number of chunks
+// (4096 floats each) can carry a preview at any width, not only the full
+// 2^16-amplitude subpacket. Shorter partial-chunk packets keep the
+// explicit per-packet rebuild for quality.
+inline bool native_preview_supported(std::size_t values) {
+  return values && values % 4096 == 0;
+}
+
+inline void validate_configuration(compression::Representation codec, std::size_t n) {
+  if (codec != compqsim::compression::Representation::kQuantized)
     throw std::invalid_argument("compqsim: unknown native codec");
   if (!n || n > std::numeric_limits<std::uint32_t>::max() / sizeof(float2))
     throw std::invalid_argument("compqsim: amplitude count exceeds packet size domain");
@@ -59,23 +68,50 @@ auto with_batch_width(std::size_t width, F&& run) {
 
 // Scans need one result after the partials for each input. The fused
 // certificate reuses just the partials; its reports live in PreviewReadback.
-// A rate probe shares this buffer but needs only one topology and four sizes.
-inline std::uint64_t batch_scratch_bytes(std::size_t blocks, std::size_t width) {
-  const auto scan = width * (blocks + 1) * sizeof(Reduction);
-  const auto rate = native_codec::detail::RateInputWindow::capacity * sizeof(int) +
-                    width * 4 * sizeof(unsigned);
-  return std::max(scan, rate);
+// Multichunk batches (b > 16) still use the full staged quality scratch.
+inline std::uint64_t batch_scratch_bytes(std::size_t blocks, std::size_t width,
+                                         bool multichunk = false) {
+  if (multichunk) {
+    constexpr std::size_t max_blocks = PlanarCodec::kNativeBatchBlocks;
+    const std::uint64_t scan =
+        (std::uint64_t(max_blocks) * blocks + max_blocks) * sizeof(Reduction);
+    const std::uint64_t quality =
+        (std::uint64_t(max_blocks) * blocks + 3 * max_blocks) * sizeof(Reduction) +
+        std::uint64_t(max_blocks) * sizeof(QualityReduction);
+    return std::max(scan, quality);
+  }
+  return width * (blocks + 1) * sizeof(Reduction);
 }
 
-// Native packets are always AoS, so each slot carries one stream per block
-// regardless of the compute layout. Blocks larger than one 2^16-amplitude
-// chunk are split by the multichunk path and are not batched yet.
+// Native packets are always AoS, so each slot carries one stream per
+// 2^16-amplitude subpacket regardless of the compute layout. A logical
+// block wider than one subpacket contributes chunk_count streams; the
+// batched width is capped so the total stream count stays within the
+// slot geometry (kNativeBatchBlocks streams across both workers).
+inline std::size_t chunk_count_for(std::size_t n) {
+  if (!n) return 0;
+  const auto capped =
+      std::min<std::size_t>(n, std::numeric_limits<std::uint32_t>::max());
+  return compression::native_chunk_count(static_cast<std::uint32_t>(capped));
+}
+// Streams submitted in one batch window. A logical block may contribute
+// more subpackets than one window holds (chunk_count > 32 at b>=22): with a
+// logical width of one, its subpackets are processed in consecutive
+// windows of at most kNativeBatchBlocks streams and the per-logical
+// quality is aggregated across those windows. Wider logical batches whose
+// total stream count exceeds one window remain unsupported.
+inline std::size_t batch_streams_window(std::size_t width, std::size_t chunks) {
+  if (!width) return 0;
+  if (width > PlanarCodec::kNativeBatchBlocks ||
+      (width * chunks > PlanarCodec::kNativeBatchBlocks && width != 1))
+    throw std::invalid_argument("compqsim: unsupported native batch geometry");
+  return std::min(width * chunks, PlanarCodec::kNativeBatchBlocks);
+}
 inline NativeMemory batch_memory(std::size_t n, std::size_t width) {
   if (!width) return {};
-  if (n > (1u << 16) || width < 2 || width > PlanarCodec::kNativeBatchBlocks)
-    throw std::invalid_argument("compqsim: unsupported native batch geometry");
-  const auto packets = blocks_per_slot(width);
-  const auto values = 2 * n;
+  const auto chunks = chunk_count_for(n);
+  const auto packets = blocks_per_slot(batch_streams_window(width, chunks));
+  const auto values = 2 * std::min<std::size_t>(n, 1u << 16);
   const auto req = native_codec::BatchCodecF32::estimate(values, packets);
   return {0, kWorkerSlots * (req.workspace_bytes + packets * (req.packet_stride + 2 * req.input_stride)),
              kWorkerSlots * req.host_workspace_bytes};

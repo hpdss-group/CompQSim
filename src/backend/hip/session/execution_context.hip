@@ -33,10 +33,12 @@
 #include "backend/reload_block.hpp"
 #include "backend/workspace_layout.hpp"
 #include "build_config.hpp"
-#include "compression/alias_selection.hpp"
+#include "compression/quality/alias_selection.hpp"
+#include "compression/quality/window_encoder.hpp"
 #include "compression/block_format.hpp"
+#include "compression/native_packet.hpp"
 #include "compression/compression_env.hpp"
-#include "compression/window_budget_ledger.hpp"
+#include "compression/quality/budget_ledger.hpp"
 #include "memory/device_allocator.hpp"
 #include "memory/memory_manager.hpp"
 #include "profile_clock.hpp"
@@ -63,7 +65,7 @@ using namespace context_planning;
 // packets and unused segments of a partly leased page remain fully charged.
 struct DeviceAdmission {
   std::uint64_t occupied, budget, reclaimable, room;
-  bool fits(std::uint64_t required) const { return required <= room; }
+  bool fits(std::uint64_t required) const noexcept { return required <= room; }
 };
 
 DeviceAdmission device_admission(const Options& options) {
@@ -106,10 +108,30 @@ __global__ void copy_packets(PacketCopies copies) {
   }
 }
 
+template <WorkspaceLayout Layout>
+__global__ void audit_energy_kernel(backend::hip::ConstComplexView input,
+                                    std::uint64_t count, double* out) {
+  __shared__ double shared[kAuditThreads];
+  double local = 0.0;
+  const std::uint64_t step =
+      static_cast<std::uint64_t>(gridDim.x) * static_cast<std::uint64_t>(blockDim.x);
+  for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += step) {
+    const auto v = backend::hip::load<Layout>(input, i);
+    local += double(v.x) * v.x + double(v.y) * v.y;
+  }
+  shared[threadIdx.x] = local;
+  __syncthreads();
+  for (unsigned stride = kAuditThreads / 2; stride; stride >>= 1) {
+    if (threadIdx.x < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (!threadIdx.x) out[blockIdx.x] = shared[0];
+}
+
 class HipExecutionContext : public ExecutionContext {
  public:
 #include "backend/hip/session/execution_context_lifecycle.inc"
-#include "backend/hip/session/execution_context_reload.inc"
 #include "backend/hip/session/execution_context_quality.inc"
 #include "backend/hip/session/execution_context_codec.inc"
 #include "backend/hip/session/execution_context_audit.inc"
@@ -155,14 +177,19 @@ std::uint64_t native_stage_traffic(const Stage& stage, const StateLayout& layout
 NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
   hip_check(hipSetDevice(options.device_id), "select device for group planning");
   const auto room = device_admission(options).room;
+  const std::uint32_t b = options.block_qubits ? options.block_qubits : 16;
   ExecutionPlan block;
-  block.layout = StateLayout(16, 16);
+  block.layout = StateLayout(b, b);
+  const std::uint64_t block_amplitudes = std::uint64_t{1} << b;
+  const std::uint64_t chunk_count = (block_amplitudes + (std::uint64_t{1} << 16) - 1) >> 16;
+  const std::size_t base_batch_blocks =
+      std::max<std::size_t>(1, backend::hip::PlanarCodec::kBaseBatchBlocks / chunk_count);
   const auto profile = context_planning::estimate_context_profile(
-      options, context_planning::context_geometry(block),
-      backend::hip::PlanarCodec::kBaseBatchBlocks, norm_audit, {});
+      options, block, base_batch_blocks, norm_audit, 1, nullptr);
   const auto fixed = profile.device_bytes(false) - profile.workspace_bytes;
   return {room > fixed ? room - fixed : 0,
-          backend::hip::orbit_alias::Trial::estimate_device_bytes(1, 0),
+          backend::hip::orbit_alias::Trial::estimate_device_bytes(
+              1, 0, static_cast<std::size_t>(std::uint64_t{1} << b)),
           sizeof(backend::hip::orbit_reload::BatchItem)};
 }
 

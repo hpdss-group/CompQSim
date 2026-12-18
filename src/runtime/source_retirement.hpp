@@ -10,7 +10,6 @@
 #pragma once
 
 #include <cstdint>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -34,18 +33,36 @@ class SourceRetirement {
   void finish_stage();
 
  private:
-  struct BlockLifetime {
-    bool held = false;
-    bool consumed = false;
-    std::uint32_t alias_reads = 0;
+  struct OwnerReads {
+    std::uint64_t local_idx = 0;
+    BlockId owner = 0;
+    std::uint32_t remaining = 0;
   };
-  void retire_if_done(BlockId id);
+  struct AliasEntry {
+    BlockId alias = 0;
+    std::uint64_t owner_and_served = 0;
+  };
+  static constexpr std::uint64_t kServedBit = std::uint64_t{1} << 63;
+
+  std::uint64_t local_index(BlockId id) const;
+  bool is_present(std::uint64_t idx) const noexcept;
+  bool is_consumed(std::uint64_t idx) const noexcept;
+  void set_present(std::uint64_t idx) noexcept;
+  void set_consumed(std::uint64_t idx) noexcept;
+  void retire_if_done(BlockId id, std::uint64_t idx);
 
   CompressedState& state_;
   const StageDistribution& source_;
   int me_;
-  std::vector<BlockLifetime> lifetimes_;
-  std::unordered_map<BlockId, BlockId> alias_owner_;
+  std::uint64_t total_blocks_ = 0;
+  std::uint64_t held_capacity_ = 0;
+  std::uint64_t bpg_ = 1;
+  std::uint64_t present_count_ = 0;
+  std::uint64_t consumed_count_ = 0;
+  std::uint64_t outstanding_alias_reads_ = 0;
+  std::vector<std::uint8_t> block_flags_;  // 2 bits/block: bit0=present, bit1=consumed
+  std::vector<OwnerReads> owner_reads_;    // sorted by local_idx
+  std::vector<AliasEntry> alias_reads_;    // sorted by alias
 };
 
 }  // namespace compqsim

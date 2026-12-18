@@ -85,7 +85,7 @@ configure_file(
 # =ON 时真实现唯一存在于 compqsim_dist —— 编译期互斥。
 set(COMPQSIM_CORE_SOURCES
   src/backend/backend_info.cpp
-  src/compression/alias_selection.cpp
+  src/compression/quality/alias_selection.cpp
   src/compression/block_format.cpp
   src/compression/compression_env.cpp
   src/compression/envelope_format.cpp
@@ -97,6 +97,7 @@ set(COMPQSIM_CORE_SOURCES
   src/frontend/qasm_lexer.cpp
   src/frontend/qasm_parser.cpp
   src/memory/memory_manager.cpp
+  src/planner/circuit_simplifier.cpp
   src/planner/gate_semantics.cpp
   src/planner/plan_validation.cpp
   src/planner/planner.cpp
@@ -407,6 +408,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/backend_info_tests.cpp
     tests/unit/builder_tests.cpp
     tests/unit/circuit_validation_tests.cpp
+    tests/unit/circuit_simplifier_tests.cpp
     tests/unit/compression_env_tests.cpp
     tests/unit/device_binding_tests.cpp
     tests/unit/distribution_tests.cpp
@@ -429,6 +431,7 @@ if(COMPQSIM_WITH_TESTS)
     tests/unit/state_tests.cpp
     tests/unit/window_admission_tests.cpp
     tests/unit/window_costs_tests.cpp
+    tests/unit/window_encoder_tests.cpp
     tests/unit/window_scheduler_tests.cpp
     tests/unit/wire_format_tests.cpp
     tests/unit/loopback_e2e_tests.cpp)
@@ -773,7 +776,7 @@ if(COMPQSIM_WITH_TESTS)
       tests/hip/structure_candidate_tests.cpp)
     target_link_libraries(compqsim_hip_codec_tests PRIVATE compqsim::hip_codec_ops)
     add_executable(compqsim_hip_workspace_tests tests/hip/soa_workspace_tests.cpp)
-    target_link_libraries(compqsim_hip_workspace_tests PRIVATE compqsim_hip compqsim::group_ops)
+    target_link_libraries(compqsim_hip_workspace_tests PRIVATE compqsim_hip)
     foreach(test_target IN ITEMS compqsim_hip_executor_tests compqsim_hip_codec_tests compqsim_hip_workspace_tests)
       target_link_libraries(${test_target} PRIVATE Catch2::Catch2WithMain compqsim_build_config)
       target_include_directories(${test_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
@@ -820,6 +823,7 @@ if(COMPQSIM_WITH_TESTS)
       add_executable(compqsim_compression_tests
         tests/dist/main.cpp
         tests/hip/group_quality_tests.cpp
+        tests/hip/orbit_alias_trial_tests.cpp
         tests/hip/result_gain_tests.cpp)
       target_link_libraries(compqsim_compression_tests
         PRIVATE compqsim_hip compqsim_dist compqsim::group_ops compqsim::hip_codec_ops

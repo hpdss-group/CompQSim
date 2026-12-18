@@ -216,11 +216,18 @@ __launch_bounds__(TPB) void decode_chunks(Packets packets, float* output, const 
 
 }  // namespace
 
-void decode_resident(ResidentPackets packets, unsigned count, float* output,
+void decode_resident(ResidentPackets packets, unsigned count, int bytes, float* output,
                      ResidentScratch* scratch, int* reported, hipStream_t stream) {
-  decode_chunks<true><<<dim3(resident_chunks, count), TPB, 0, stream>>>(
-      packets, output, scratch->offsets, scratch->status, reported, scratch->descriptors,
-      resident_bytes, resident_chunks, resident_bytes, std::size_t{0});
+  const int chunks = (bytes + CS - 1) / CS;
+  const dim3 grid(chunks, count);
+  if (bytes % CS == 0)
+    decode_chunks<true><<<grid, TPB, 0, stream>>>(
+        packets, output, scratch->offsets, scratch->status, reported, scratch->descriptors,
+        bytes, chunks, std::size_t(bytes), std::size_t{0});
+  else
+    decode_chunks<false><<<grid, TPB, 0, stream>>>(
+        packets, output, scratch->offsets, scratch->status, reported, scratch->descriptors,
+        bytes, chunks, std::size_t(bytes), std::size_t{0});
   checked(hipGetLastError());
 }
 

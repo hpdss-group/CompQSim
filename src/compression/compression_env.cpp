@@ -1,5 +1,4 @@
 #include "compression/compression_env.hpp"
-#include "core/layout.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -14,6 +13,7 @@
 #include <vector>
 
 #include "core/fnv1a.hpp"
+#include "core/layout.hpp"
 
 namespace compqsim::compression {
 namespace {
@@ -116,7 +116,15 @@ CompressionEnvironmentDescription describe_compression_environment() {
 
 TemplateHintsParse parse_template_hints(const std::string& path,
                                         std::size_t num_qubits,
+                                        std::size_t block_qubits,
                                         const std::vector<std::size_t>& stage_cuts) {
+  return parse_template_hints(path, num_qubits, stage_cuts, block_qubits);
+}
+
+TemplateHintsParse parse_template_hints(const std::string& path,
+                                        std::size_t num_qubits,
+                                        const std::vector<std::size_t>& stage_cuts,
+                                        std::size_t block_qubits) {
   TemplateHintsParse result;
   if (path.empty()) return result;
   std::ifstream file(path, std::ios::binary);
@@ -215,8 +223,12 @@ TemplateHintsParse parse_template_hints(const std::string& path,
           return fail("invalid logical phase at row " + std::to_string(rows));
         phase.mask = *mask;
         phase.turn = *turn;
-        const auto local = phase.mask & 65535u;
-        if (local && (local & (local - 1)) != 0)
+        // Same free-bit rule as template specialization, at the actual
+        // block width: bits above the block and bits fixed by the support
+        // mask contribute a per-block sign only.
+        const auto vary =
+            template_phase_vary_mask(phase.mask, *support_mask, block_qubits);
+        if (vary && (vary & (vary - 1)) != 0)
           return fail("nonseparable low phase in logical hint at row " +
                       std::to_string(rows));
         term.phases.push_back(phase);

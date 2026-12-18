@@ -2,11 +2,19 @@
 // runtime 调度与 backend 执行上下文共同使用,故置于 core 层)。
 //
 // executor 只决定计算位置(StageDistribution::holder 回答持有位置,两者
-// 可指向同一 rank 但语义不得合并);公式是 StageDistribution 与
-// WindowSchedule 的唯一共用实现,保持两类各自语义的转发口径。
+// 可指向同一 rank 但语义不得合并);StageSchedule 是组→执行位置、访问序、
+// 质量切片与持有量的唯一描述。普通调度 executor=(group+shift)%R、访问序
+// 物理序;配对调度去掉 pivot 位得连续 pair_index,executor=(pair+shift)%R,
+// 访问序按每 R 个配对分块(先代表组、后配对组),使代表组与配对组同卡且
+// 同一 rank 上代表紧跟其配对(快照生命周期)。shift 仅来自测试注入的
+// ExecutorPolicy(生产恒 0),不改变残差类与切片公式。
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <vector>
 
 namespace compqsim {
 
@@ -19,18 +27,336 @@ enum class ExecutorPolicy : std::uint8_t {
   kRoundRobinShifted,
 };
 
-// 绝对组号 → executor rank 的唯一公式实现。StageDistribution::holder 与
-// WindowSchedule::executor 均转发至此,保持两类各自语义(持有 vs 计算位置)。
-inline int executor_rank(std::uint64_t group, int rank_count,
-                         ExecutorPolicy policy) noexcept {
-  const std::uint64_t shifted = policy == ExecutorPolicy::kRoundRobin ? group : group + 1;
-  return static_cast<int>(shifted % static_cast<std::uint64_t>(rank_count));
+// MPI-free cluster node topology shared between communication/session initialization,
+// runtime StageSchedule / WindowDriver, and cost estimation.
+struct ClusterTopology {
+  int ranks = 1;
+  int node_count = 1;
+  std::vector<int> node_offsets;  // size == node_count + 1: [0, L_0, ..., ranks]
+  std::vector<int> slot_to_rank;  // canonical slot (sorted by node, then rank) -> MPI rank
+  std::vector<int> rank_to_slot;  // MPI rank -> canonical slot
+
+  bool valid() const noexcept {
+    return ranks >= 1 && node_count >= 1 &&
+           node_offsets.size() == static_cast<std::size_t>(node_count + 1) &&
+           node_offsets.front() == 0 && node_offsets.back() == ranks &&
+           slot_to_rank.size() == static_cast<std::size_t>(ranks) &&
+           rank_to_slot.size() == static_cast<std::size_t>(ranks);
+  }
+
+  bool multi_node() const noexcept { return valid() && node_count > 1 && ranks > 1; }
+
+  int local_size(int node) const noexcept {
+    return node_offsets[static_cast<std::size_t>(node) + 1] -
+           node_offsets[static_cast<std::size_t>(node)];
+  }
+
+  bool homogeneous() const noexcept {
+    if (!valid()) return false;
+    const int expected = local_size(0);
+    for (int u = 1; u < node_count; ++u) {
+      if (local_size(u) != expected) return false;
+    }
+    return true;
+  }
+
+  int node_of_slot(int slot) const noexcept {
+    const auto it =
+        std::upper_bound(node_offsets.begin() + 1, node_offsets.end(), slot);
+    return static_cast<int>(it - node_offsets.begin()) - 1;
+  }
+
+  int node_of_rank(int rank) const noexcept {
+    return node_of_slot(rank_to_slot[static_cast<std::size_t>(rank)]);
+  }
+
+  static ClusterTopology single_node(int rank_count) {
+    if (rank_count < 1)
+      throw std::invalid_argument("compqsim: ClusterTopology: rank_count < 1");
+    ClusterTopology topo;
+    topo.ranks = rank_count;
+    topo.node_count = 1;
+    topo.node_offsets = {0, rank_count};
+    topo.slot_to_rank.resize(static_cast<std::size_t>(rank_count));
+    topo.rank_to_slot.resize(static_cast<std::size_t>(rank_count));
+    for (int r = 0; r < rank_count; ++r) {
+      topo.slot_to_rank[static_cast<std::size_t>(r)] = r;
+      topo.rank_to_slot[static_cast<std::size_t>(r)] = r;
+    }
+    return topo;
+  }
+
+  static ClusterTopology from_rank_nodes(const std::vector<int>& rank_to_node) {
+    if (rank_to_node.empty())
+      throw std::invalid_argument("compqsim: ClusterTopology: empty rank_to_node");
+    const int ranks = static_cast<int>(rank_to_node.size());
+    std::vector<int> unique_nodes = rank_to_node;
+    std::sort(unique_nodes.begin(), unique_nodes.end());
+    unique_nodes.erase(std::unique(unique_nodes.begin(), unique_nodes.end()),
+                       unique_nodes.end());
+    const int node_count = static_cast<int>(unique_nodes.size());
+    std::vector<std::vector<int>> members(static_cast<std::size_t>(node_count));
+    for (int r = 0; r < ranks; ++r) {
+      const int u = static_cast<int>(
+          std::lower_bound(unique_nodes.begin(), unique_nodes.end(),
+                           rank_to_node[static_cast<std::size_t>(r)]) -
+          unique_nodes.begin());
+      members[static_cast<std::size_t>(u)].push_back(r);
+    }
+    ClusterTopology topo;
+    topo.ranks = ranks;
+    topo.node_count = node_count;
+    topo.node_offsets.assign(static_cast<std::size_t>(node_count + 1), 0);
+    topo.slot_to_rank.reserve(static_cast<std::size_t>(ranks));
+    topo.rank_to_slot.assign(static_cast<std::size_t>(ranks), 0);
+    int offset = 0;
+    for (int u = 0; u < node_count; ++u) {
+      for (int r : members[static_cast<std::size_t>(u)]) {
+        const int slot = static_cast<int>(topo.slot_to_rank.size());
+        topo.slot_to_rank.push_back(r);
+        topo.rank_to_slot[static_cast<std::size_t>(r)] = slot;
+        ++offset;
+      }
+      topo.node_offsets[static_cast<std::size_t>(u) + 1] = offset;
+    }
+    return topo;
+  }
+};
+
+// Guard against sparse-prefix skew on |0...0>: only enable contiguous-by-node
+// hierarchical placement once the top m = ceil(log2(node_count)) bits of outer_mask
+// have already been touched by prior_inner_mask so all M nodes hold active blocks.
+inline bool stage_allows_hierarchical(std::uint64_t outer_mask,
+                                      std::uint64_t prior_inner_mask,
+                                      const ClusterTopology* topology) noexcept {
+  if (!topology || !topology->multi_node()) return false;
+  unsigned m = 0;
+  for (unsigned n = static_cast<unsigned>(topology->node_count - 1); n > 0; n >>= 1) {
+    ++m;
+  }
+  if (m == 0) return false;
+  std::uint64_t top_bits = 0;
+  unsigned found = 0;
+  for (int bit = 63; bit >= 0 && found < m; --bit) {
+    const std::uint64_t b = std::uint64_t{1} << static_cast<unsigned>(bit);
+    if (outer_mask & b) {
+      top_bits |= b;
+      ++found;
+    }
+  }
+  if (found < m) return false;
+  return (top_bits & prior_inner_mask) == top_bits;
 }
 
-// 本 rank 已执行先行组数(组内偏移基数)。前置条件:executor_rank(group)==本 rank。
-// 同 executor ⇔ 同 (group mod R)(shifted 只置换余数类),先行同类组数恰 floor(group/R)。
-inline std::uint64_t local_ordinal(std::uint64_t group, int rank_count) noexcept {
-  return group / static_cast<std::uint64_t>(rank_count);
+// 一阶段的组调度描述(按值持有,约 40 字节):普通或配对,由
+// pauli_orbit::decide_stage_schedule 依据 mask 与资格式一次性确定。
+struct StageSchedule {
+  std::uint64_t group_count = 0;
+  std::uint64_t group_xor = 0;
+  std::uint64_t pivot = 0;  // group_xor 最高置位值;无配对时 0
+  int ranks = 0;
+  int shift = 0;
+  bool pair = false;
+  bool hierarchical = false;
+  std::shared_ptr<const ClusterTopology> topology;
+
+  bool valid() const noexcept { return ranks >= 1 && group_count >= 1; }
+
+  std::uint64_t pairs() const noexcept { return group_count / 2; }
+
+  std::uint64_t unit_count() const noexcept { return pair ? pairs() : group_count; }
+
+  bool is_hierarchical() const noexcept {
+    return hierarchical && topology && topology->multi_node() &&
+           topology->ranks == ranks && ranks >= 1 &&
+           unit_count() >= static_cast<std::uint64_t>(ranks);
+  }
+
+  int canonical_slot(int rank) const noexcept {
+    if (ranks < 1 || rank < 0 || rank >= ranks) return 0;
+    const auto r = static_cast<std::uint64_t>(ranks);
+    const std::uint64_t s =
+        is_hierarchical()
+            ? static_cast<std::uint64_t>(topology->rank_to_slot[static_cast<std::size_t>(rank)])
+            : static_cast<std::uint64_t>(rank);
+    return static_cast<int>((s + r - static_cast<std::uint64_t>(shift) % r) % r);
+  }
+
+  std::uint64_t node_unit_begin(int node, std::uint64_t q,
+                                std::uint64_t rem) const noexcept {
+    const auto p = static_cast<std::uint64_t>(
+        topology->node_offsets[static_cast<std::size_t>(node)]);
+    return p * q + std::min<std::uint64_t>(p, rem);
+  }
+
+  std::uint64_t unit_at(std::uint64_t unit_visit) const noexcept {
+    if (!is_hierarchical()) return unit_visit;
+    const auto n = unit_count();
+    const auto r = static_cast<std::uint64_t>(ranks);
+    const auto q = n / r;
+    const auto rem = n % r;
+    const auto t = unit_visit / r;
+    const int s = static_cast<int>(unit_visit % r);
+    const int u = topology->node_of_slot(s);
+    const auto p_u = static_cast<std::uint64_t>(
+        topology->node_offsets[static_cast<std::size_t>(u)]);
+    const auto l_u = static_cast<std::uint64_t>(topology->local_size(u));
+    const auto l = static_cast<std::uint64_t>(s) - p_u;
+    const auto b_u = node_unit_begin(u, q, rem);
+    return b_u + t * l_u + l;
+  }
+
+  std::uint64_t unit_visit_of(std::uint64_t unit) const noexcept {
+    if (!is_hierarchical()) return unit;
+    const auto n = unit_count();
+    const auto r = static_cast<std::uint64_t>(ranks);
+    const auto q = n / r;
+    const auto rem = n % r;
+    int lo = 0;
+    int hi = topology->node_count;
+    while (lo + 1 < hi) {
+      const int mid = lo + (hi - lo) / 2;
+      if (node_unit_begin(mid, q, rem) <= unit) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    const int u = lo;
+    const auto b_u = node_unit_begin(u, q, rem);
+    const auto off = unit - b_u;
+    const auto l_u = static_cast<std::uint64_t>(topology->local_size(u));
+    const auto t = off / l_u;
+    const auto l = off % l_u;
+    const auto s =
+        static_cast<std::uint64_t>(topology->node_offsets[static_cast<std::size_t>(u)]) + l;
+    return t * r + s;
+  }
+
+  // 去掉 pivot 位:低位不变、高位右移一位。配对组先规范化到代表组
+  // (mate 的低位被 group_xor 低位翻转,直接去位会错位),普通调度恒等。
+  std::uint64_t pair_index(std::uint64_t group) const noexcept {
+    if (!pivot) return group;
+    const std::uint64_t canon = is_mate(group) ? (group ^ group_xor) : group;
+    const auto below = pivot - 1;
+    return (canon & below) | ((canon & ~(pivot | below)) >> 1);
+  }
+
+  bool is_mate(std::uint64_t group) const noexcept {
+    return pair && pivot && (group & pivot);
+  }
+
+  std::uint64_t rep_group(std::uint64_t pair_idx) const noexcept {
+    if (!pivot) return pair_idx;
+    const auto below = pivot - 1;
+    return (pair_idx & below) | ((pair_idx & ~below) << 1);
+  }
+
+  int executor(std::uint64_t group) const noexcept {
+    const std::uint64_t base = pair ? pair_index(group) : group;
+    const auto r = static_cast<std::uint64_t>(ranks);
+    if (!is_hierarchical()) {
+      return static_cast<int>((base + static_cast<std::uint64_t>(shift)) % r);
+    }
+    const auto s = unit_visit_of(base) % r;
+    const auto shifted = (s + static_cast<std::uint64_t>(shift)) % r;
+    return topology->slot_to_rank[static_cast<std::size_t>(shifted)];
+  }
+
+  // 访问序第 visit 个物理组。配对:chunk=[cR,(c+1)R) 的代表依次、配对依次。
+  std::uint64_t group_at(std::uint64_t visit) const {
+    if (visit >= group_count)
+      throw std::out_of_range("compqsim: stage schedule visit is outside the stage");
+    if (!pair) return unit_at(visit);
+    const auto chunk_pairs = static_cast<std::uint64_t>(ranks);
+    const auto npairs = pairs();
+    const auto chunk = visit / (2 * chunk_pairs);
+    const auto offset = visit - 2 * chunk * chunk_pairs;
+    const auto len = std::min(chunk_pairs, npairs - chunk * chunk_pairs);
+    const auto unit_visit =
+        chunk * chunk_pairs + (offset < len ? offset : offset - len);
+    const auto pair_idx = unit_at(unit_visit);
+    const auto rep = rep_group(pair_idx);
+    return offset < len ? rep : (rep ^ group_xor);
+  }
+
+  // group_at 的 O(1) 逆映射:物理组号 → 访问序位置。
+  std::uint64_t visit_index(std::uint64_t group) const {
+    if (group >= group_count)
+      throw std::out_of_range("compqsim: stage schedule group is outside the stage");
+    if (!pair) return unit_visit_of(group);
+    const auto chunk_pairs = static_cast<std::uint64_t>(ranks);
+    const auto npairs = pairs();
+    const auto unit_visit = unit_visit_of(pair_index(group));
+    const auto chunk = unit_visit / chunk_pairs;
+    const auto len = std::min(chunk_pairs, npairs - chunk * chunk_pairs);
+    const auto pos = unit_visit - chunk * chunk_pairs;
+    return 2 * chunk * chunk_pairs + pos + (is_mate(group) ? len : 0);
+  }
+
+  // 自 cursor 起至当前阶段(代表/配对)边界的剩余组数。
+  std::uint64_t phase_remaining(std::uint64_t cursor) const noexcept {
+    if (cursor >= group_count) return 0;
+    if (!pair) return group_count - cursor;
+    const auto chunk_pairs = static_cast<std::uint64_t>(ranks);
+    const auto npairs = pairs();
+    const auto chunk = cursor / (2 * chunk_pairs);
+    const auto offset = cursor - 2 * chunk * chunk_pairs;
+    const auto len = std::min(chunk_pairs, npairs - chunk * chunk_pairs);
+    return offset < len ? (len - offset) : (2 * len - offset);
+  }
+
+  std::uint64_t candidate_count(std::uint64_t cursor) const noexcept {
+    return std::min<std::uint64_t>(static_cast<std::uint64_t>(ranks),
+                                   phase_remaining(cursor));
+  }
+
+  // 本 rank 持有组数(非块数)。
+  std::uint64_t held_groups(int rank) const noexcept {
+    if (rank < 0 || rank >= ranks) return 0;
+    const auto r = static_cast<std::uint64_t>(ranks);
+    const auto residue = static_cast<std::uint64_t>(canonical_slot(rank));
+    if (!pair) {
+      return group_count / r + (residue < group_count % r ? 1 : 0);
+    }
+    const auto npairs = pairs();
+    return 2 * (npairs / r + (residue < npairs % r ? 1 : 0));
+  }
+
+  // 所有 rank 持有组数的上界:普通调度为 ceil(group_count / R);
+  // 配对调度为 2 * ceil(pairs / R)(与 held_groups(rank) 上界一致)。
+  std::uint64_t max_held_groups() const noexcept {
+    if (ranks < 1 || group_count == 0) return 0;
+    const auto r = static_cast<std::uint64_t>(ranks);
+    if (!pair) return (group_count + r - 1) / r;
+    const auto npairs = pairs();
+    return 2 * ((npairs + r - 1) / r);
+  }
+
+  // 本 rank 的先行组序号(质量切片下标基数):普通为同残差类先行数=floor(g/R)
+  // (与 shift 无关);配对为 2*(已完成先行 chunk 数)+phase。
+  std::uint64_t local_ordinal(std::uint64_t group) const noexcept {
+    if (!is_hierarchical()) {
+      if (pair) {
+        return 2 * (pair_index(group) / static_cast<std::uint64_t>(ranks)) +
+               (is_mate(group) ? 1 : 0);
+      }
+      return group / static_cast<std::uint64_t>(ranks);
+    }
+    const auto r = static_cast<std::uint64_t>(ranks);
+    const auto base = pair ? pair_index(group) : group;
+    const auto t = unit_visit_of(base) / r;
+    return pair ? (2 * t + (is_mate(group) ? 1 : 0)) : t;
+  }
+};
+
+inline StageSchedule ordinary_stage_schedule(std::uint64_t group_count, int ranks,
+                                             ExecutorPolicy policy) noexcept {
+  StageSchedule schedule;
+  schedule.group_count = group_count;
+  schedule.ranks = ranks;
+  schedule.shift = policy == ExecutorPolicy::kRoundRobinShifted ? 1 : 0;
+  return schedule;
 }
 
 }  // namespace compqsim

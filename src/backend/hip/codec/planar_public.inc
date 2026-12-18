@@ -1,12 +1,12 @@
 // PlanarCodec 公共 API 定义(构造、估算、预算批、编码/解码入口)。
 // 由 planar_codec.hip 按序包含,不可独立包含。
 PlanarCodec::PlanarCodec(std::size_t n, hipStream_t stream, WorkspaceLayout workspace_layout,
-                         const std::string& codec, std::size_t batch_width)
+                         compression::Representation codec, std::size_t batch_width)
     : impl_(std::make_unique<Impl>(codec, n, stream, workspace_layout, batch_width)) {}
 PlanarCodec::~PlanarCodec() = default;
 
 std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout workspace_layout,
-                                               const std::string& codec, std::size_t batch_width) {
+                                               compression::Representation codec, std::size_t batch_width) {
   validate_configuration(codec, n);
   if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
@@ -14,8 +14,8 @@ std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout 
   const auto native_values = 2 * chunk_amplitudes;
   const auto memory = native_memory(native_values);
   const auto batch = batch_memory(n, batch_width).workspace_bytes;
-  const auto scratch = batch_width && n <= (1u << 16)
-      ? batch_scratch_bytes(partial_count(chunk_amplitudes), batch_width) : 0u;
+  const auto scratch = batch_width
+      ? batch_scratch_bytes(partial_count(chunk_amplitudes), batch_width, n > (1u << 16)) : 0u;
   std::uint64_t bytes = std::uint64_t(chunk_amplitudes) * sizeof(float2) +
       memory.packet_bytes + reduction_bytes(partial_count(chunk_amplitudes)) +
       memory.workspace_bytes + batch + scratch;
@@ -29,13 +29,15 @@ std::uint64_t PlanarCodec::estimate_device_bytes(std::size_t n, WorkspaceLayout 
   return bytes;
 }
 std::uint64_t PlanarCodec::estimate_host_bytes(std::size_t n, WorkspaceLayout workspace_layout,
-                                             const std::string& codec, std::size_t batch_width) {
+                                             compression::Representation codec, std::size_t batch_width) {
   validate_configuration(codec, n);
   if (workspace_layout != WorkspaceLayout::kAoS && workspace_layout != WorkspaceLayout::kSoA)
     throw std::invalid_argument("compqsim: unsupported codec workspace layout");
   const auto chunk_amplitudes = std::min<std::size_t>(n, std::size_t{1u << 16});
+  const auto preview_host = (batch_width && n <= (1u << 16))
+      ? batch_width * sizeof(CheckedPreview) : 0u;
   return native_memory(2 * chunk_amplitudes).host_workspace_bytes +
-         batch_memory(n, batch_width).host_workspace_bytes + batch_width * sizeof(CheckedPreview);
+         batch_memory(n, batch_width).host_workspace_bytes + preview_host;
 }
 std::uint64_t PlanarCodec::workspace_bytes() const noexcept { return impl_->total_bytes; }
 std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_->host_bytes; }
@@ -43,8 +45,6 @@ std::uint64_t PlanarCodec::host_workspace_bytes() const noexcept { return impl_-
 void PlanarCodec::pace_refill(hipStream_t consumer) {
   auto& p = *impl_;
   if (!p.encode_ready.event) return;
-  // Both workers have already captured the producer fence. Each new
-  // stream wait captures the current record before the next re-record.
   for (const auto& slot : p.batch_slots) {
     if (!slot->count) continue;
     checked(hipEventRecord(p.encode_ready.event, slot->worker.handle), "record native batch");
@@ -56,8 +56,6 @@ void PlanarCodec::prime_batch_workers() {
   auto& p = *impl_;
   if (!p.encode_ready.event) return;
   p.require_device();
-  // A stream wait acquires the hardware queue. The first actual encode
-  // records its own producer fence after screening, as usual.
   checked(hipEventRecord(p.encode_ready.event, p.stream), "prime native producer fence");
   for (const auto& slot : p.batch_slots)
     checked(hipStreamWaitEvent(slot->worker.handle, p.encode_ready.event, 0),
@@ -69,6 +67,15 @@ std::size_t PlanarCodec::prepare_budget_encode_batch(
     void (*after_submit)(void*), void* user, const NativeInputStats* screened,
     bool stagger_workers) {
   impl_->require_device();
+  // Closed contract: a masked submission must align exactly with the
+  // inputs; every non-submitted slot needs its external preview moments.
+  // Missing entries are a programming error, never a zero-moment default.
+  if (!budget.submit_mask.empty() || !budget.external.empty()) {
+    if (budget.submit_mask.size() != inputs.size() ||
+        budget.external.size() != inputs.size())
+      throw std::invalid_argument(
+          "compqsim: masked submission requires aligned mask and external moments");
+  }
   return impl_->prepare_budget_batch(inputs, budget, after_submit, user, screened, stagger_workers);
 }
 
@@ -76,7 +83,7 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
                                                      std::vector<std::size_t>& sizes) {
   auto& p=*impl_;
   if (inputs.empty() || inputs.size()!=p.prepared_count || p.current_prepared || p.next_prepared ||
-      p.multichunk || !p.batch_width)
+      !p.batch_width)
     throw std::logic_error("compqsim: invalid prepared native byte quote");
   if (!p.prepared[0].has_scan) {
     // The exact terminal path exits before its scan. Obtain actual Zero
@@ -87,46 +94,42 @@ std::size_t PlanarCodec::inspect_budget_packet_bytes(const std::vector<ConstComp
   }
   sizes.resize(inputs.size());
   std::size_t sum=0;
-  using compression::kEnvelopePrefixSize;
-  const auto raw=p.n*sizeof(float2);
   for (std::size_t i=0; i<inputs.size(); ++i) {
-    const auto& block=p.prepared[i];
-    if (!block.has_scan) throw std::logic_error("compqsim: missing native byte quote scan");
-    std::size_t payload=0;
-    if (block.scan.flags[2] || block.scan.flags[3]) {
-      payload=raw;
-      float eb=0.f;
-      const int index=block.packet_index;
-      if (index>=0 && !block.scan.flags[0] && !block.scan.flags[1] &&
-          !block.invalid_header &&
-          normalize_bound(block.bound,eb) && geometry_supported(p.native_values)) {
-        const auto& slot=*p.batch_slots[i/blocks_per_slot(p.batch_width)];
-        const auto length=slot.lengths[index]+compression::kInterleavedParamsBytes;
-        if (length<raw) {
-          if (!block.quality_ready)
-            throw std::logic_error("compqsim: native byte quote requires certified preview");
-          if (!block.quality.moments.nonfinite) payload=length;
-        }
-      }
-    }
-    sizes[i]=payload+kEnvelopePrefixSize;
+    // Externally provided slots submit no Generic packet (size 0 here);
+    // their bytes belong to the providing backend's facts.
+    if (p.prepared[i].external) { sizes[i]=0; continue; }
+    if (!p.prepared[i].has_scan) throw std::logic_error("compqsim: missing native byte quote scan");
+    // Sizes come from the same outcome writeback will produce, so the
+    // quote can never disagree with the committed packet.
+    sizes[i]=p.prepared_outcome(i,false).wire_bytes;
     sum+=sizes[i];
   }
   return sum;
 }
 
-void PlanarCodec::configure_live_quote_screen(std::size_t real_bytes) {
-  impl_->live_quote_screen_limit=real_bytes;
-  impl_->live_quote_screen_skipped=false;
+std::optional<PlanarCodec::PreparedOutcome> PlanarCodec::prepared_outcome(
+    std::size_t index, bool with_moments) {
+  auto& p=*impl_;
+  if (p.current_prepared || index>=p.prepared_count || !p.prepared[index].has_scan ||
+      p.prepared[index].external)
+    return std::nullopt;
+  const auto outcome=p.prepared_outcome(index, with_moments);
+  return PreparedOutcome{outcome.meta, outcome.wire_bytes, outcome.quality};
 }
 
-bool PlanarCodec::live_quote_screen_skipped() const {
-  return impl_->live_quote_screen_skipped;
+void PlanarCodec::skip_prepared(std::size_t index) {
+  auto& p=*impl_;
+  p.require_device();
+  p.skip_prepared(index);
 }
 
 void PlanarCodec::discard_budget_packet() {
   auto& p=*impl_;
-  if (p.current_prepared || p.next_prepared)
+  // Discarding an already-consumed (or already-discarded) quote is a
+  // no-op: a discarded stock quote may retire the prepared state before
+  // the structure-wins path runs. Only a partially consumed quote is an
+  // error.
+  if (p.current_prepared || (p.next_prepared && p.next_prepared < p.prepared_count))
     throw std::logic_error("compqsim: cannot discard a partially consumed PFPL quote");
   p.next_prepared=p.prepared_count;
   p.check_budget_output=false;
@@ -140,6 +143,8 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
   if (p.current_prepared || index != p.next_prepared || index >= p.prepared_count)
     throw std::logic_error("compqsim: invalid prepared block order");
   auto& block = p.prepared[index];
+  if (block.external)
+    throw std::logic_error("compqsim: externally provided slot must be skipped, not encoded");
   ++p.next_prepared;
   p.current_prepared = &block;
   struct ResetPrepared {
@@ -149,19 +154,10 @@ PlanarEncodeResult PlanarCodec::encode_prepared(std::size_t index,
   p.require_device();
   auto result = p.finish_prepared(block);
 
-  if (p.check_budget_output) {
-    auto& actual = p.budget_actual;
-    actual.add(result.quality.moments);
-    if (p.next_prepared == p.prepared_count) {
-      // An all-zero batch has zero moments by construction and earns nothing;
-      // it is not a preview/writeback disagreement.
-      const bool all_zero = actual.n == 0.L && actual.q == 0.L && actual.error == 0.L;
-      if (!all_zero && (!(actual.n > 0.L && actual.q > 0.L) ||
-          !p.unified_allows(actual.n,actual.q,actual.error)))
-        throw std::logic_error("compqsim: budget-only writeback disagrees with certified preview");
-      p.check_budget_output = false;
-      if (final_moments) *final_moments = actual;
-    }
+  {
+    compression::unified_window::Moments step;
+    step.add(result.quality.moments);
+    p.budget_advance(step, final_moments);
   }
 
   result.stats.prepared_scan = block.has_scan;
@@ -205,7 +201,7 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
       ? output.real && output.imaginary : output.aos != nullptr;
   if (!valid_output || meta.amplitude_count != p.n || (meta.payload_len && !packet))
     throw std::invalid_argument("compqsim: invalid decode buffers or count");
-  if (meta.codec == compression::kCodecRaw) {
+  if (meta.representation == compqsim::compression::Representation::kRaw) {
     if (p.workspace_layout == WorkspaceLayout::kSoA) {
       hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
                          static_cast<const float2*>(packet), p.n, output);
@@ -213,13 +209,13 @@ void PlanarCodec::decode(const compression::BlockMeta& meta, const void* packet,
     } else if (output.aos != packet)
       checked(hipMemcpyAsync(output.aos, packet, p.n * sizeof(float2), hipMemcpyDeviceToDevice,
                             p.stream), "decode Raw block");
-  } else if (meta.codec == compression::kCodecZero) {
+  } else if (meta.representation == compqsim::compression::Representation::kZero) {
     if (p.workspace_layout == WorkspaceLayout::kSoA) {
       checked(hipMemsetAsync(output.real, 0, p.n * sizeof(float), p.stream), "decode zero real plane");
       checked(hipMemsetAsync(output.imaginary, 0, p.n * sizeof(float), p.stream), "decode zero imaginary plane");
     } else checked(hipMemsetAsync(output.aos, 0, p.n * sizeof(float2), p.stream), "decode zero block");
   } else {
-    if (meta.codec != p.codec)
+    if (meta.representation != p.codec)
       throw std::invalid_argument("compqsim: packet codec differs from the selected profile");
     const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);
     float effective = 0.0f;
@@ -320,64 +316,184 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
     throw std::invalid_argument("compqsim: native reload batch exceeds block capacity");
   for (const auto& item : items)
     if (!item.meta) throw std::invalid_argument("compqsim: missing native reload metadata");
-  // The multichunk and SoA paths currently use the scalar decode route; the
-  // batched AoS worker path below keeps its packed full-block geometry.
-  if (p.multichunk || p.workspace_layout == WorkspaceLayout::kSoA) {
-    for (const auto& item : items) decode(*item.meta, item.device_payload, item.output);
-    return 0;
-  }
+  // Batched reload covers every geometry: multichunk blocks expand to
+  // their 2^16 subpacket streams behind the directory, and SoA outputs
+  // decode into per-plane AoS scratch in the slot input buffers before
+  // one unpack pass per stream. The fast (unguarded) parser path remains
+  // reserved for the historical full-block AoS geometry.
   const auto decode_batch = [&](auto shape) {
     constexpr auto Width = decltype(shape)::value;
     if (p.current_prepared || p.next_prepared < p.prepared_count)
       throw std::logic_error("compqsim: native reload overlaps prepared encoding");
-    std::array<NativeReloadBatch<Width>, kWorkerSlots> batches{};
-    std::array<std::size_t, kWorkerSlots> counts{};
-
-    const bool b16_aos=p.codec==compression::kCodecNative && p.n==(1u<<16) &&
-                       p.workspace_layout==WorkspaceLayout::kAoS;
-    const bool fast=b16_aos;
+    struct StreamSrc {
+      const unsigned char* packet = nullptr;
+      std::size_t length = 0;
+      double bound = 0;
+      std::size_t item = 0;
+      std::uint32_t chunk = 0;
+    };
+    struct StreamDest {
+      std::size_t item = 0;
+      std::uint32_t chunk = 0;
+      std::size_t slot = 0;
+      std::size_t plane = 0;
+    };
+    std::vector<StreamSrc> streams;
+    const bool soa = p.workspace_layout == WorkspaceLayout::kSoA;
+    const bool b16_aos = !p.multichunk && !soa &&
+                         p.codec == compqsim::compression::Representation::kQuantized && p.n == (1u << 16);
+    const bool fast = b16_aos;
+    // One window holds at most kNativeBatchBlocks streams. A single block
+    // wider than that (chunk_count > 32) is decoded window by window;
+    // the slot buffers are reused only after each window is scattered.
+    const auto window_streams = batch_streams_window(width, p.chunk_count);
+    const auto per_slot = blocks_per_slot(window_streams);
     NativeBatchDrain drain{p.stream, p.batch_slots};
     for (std::size_t i = 0; i < items.size(); ++i) {
       const auto& item = items[i];
       const auto& meta = *item.meta;
       compression::validate_block_meta(meta);
-      if (!item.output.aos || meta.amplitude_count != p.n ||
+      const bool valid_output = soa ? (item.output.real && item.output.imaginary)
+                                    : item.output.aos != nullptr;
+      if (!valid_output || meta.amplitude_count != p.n ||
           (meta.payload_len && !item.device_payload))
         throw std::invalid_argument("compqsim: invalid native reload buffers or count");
-      if (meta.codec != p.codec)
+      if (meta.representation != p.codec)
         throw std::invalid_argument("compqsim: native reload metadata does not match context");
-      const auto slot_index = i / blocks_per_slot(width);
-      auto& slot = *p.batch_slots[slot_index];
-      auto add_native = [&](const unsigned char* packet, std::size_t length, double bound,
-                            float* output) {
+      const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);
+      if (!params) throw std::invalid_argument("compqsim: missing native interleaved parameters");
+      const auto* packet = static_cast<const unsigned char*>(item.device_payload);
+      const auto add_stream = [&](const unsigned char* stream_packet, std::size_t length,
+                                  double bound, std::uint32_t chunk) {
         float effective = 0.0f;
         if (!length || length > p.packets.bytes || !normalize_bound(bound, effective) ||
             double(effective) != bound)
           throw std::invalid_argument("compqsim: native payload exceeds decode capacity");
-        auto& count = counts[slot_index];
-        if (count >= Width || count >= slot.capacity)
-          throw std::logic_error("compqsim: native reload slot exceeds descriptor capacity");
-        const auto index = count++;
-        batches[slot_index].planes[index] = {packet, output, length, bound};
+        streams.push_back({stream_packet, length, bound, i, chunk});
       };
-      const auto* packet = static_cast<const unsigned char*>(item.device_payload);
-      const auto* params = std::get_if<compression::InterleavedParams>(&meta.params);
-      if (!params) throw std::invalid_argument("compqsim: missing native interleaved parameters");
-      add_native(packet, meta.payload_len, params->error_bound,
-                 reinterpret_cast<float*>(item.output.aos));
+      if (!p.multichunk) {
+        add_stream(packet, meta.payload_len, params->error_bound, 0);
+        continue;
+      }
+      const std::size_t header = compression::native_directory_bytes(meta.amplitude_count);
+      if (meta.payload_len <= header)
+        throw std::invalid_argument("compqsim: invalid native chunk directory");
+      std::vector<unsigned char> directory(header);
+      checked(hipMemcpyAsync(directory.data(), packet, header,
+                             hipMemcpyDeviceToHost, p.stream), "read native chunk directory");
+      checked(hipStreamSynchronize(p.stream), "finish native chunk directory read");
+      const auto read_u32 = [&](std::size_t offset) {
+        return std::uint32_t(directory[offset]) |
+            (std::uint32_t(directory[offset + 1]) << 8) |
+            (std::uint32_t(directory[offset + 2]) << 16) |
+            (std::uint32_t(directory[offset + 3]) << 24);
+      };
+      if (read_u32(0) != p.chunk_count)
+        throw std::invalid_argument("compqsim: native chunk count differs from geometry");
+      std::vector<std::uint32_t> offsets(p.chunk_count);
+      std::vector<float> bounds(p.chunk_count);
+      float maximum = 0.0f;
+      for (std::uint32_t c = 0; c < p.chunk_count; ++c) {
+        const auto base = compression::kNativeChunkCountBytes +
+            c * compression::kNativeChunkDirectoryEntryBytes;
+        offsets[c] = read_u32(base);
+        const std::uint32_t bits = read_u32(base + 4);
+        float bound = 0.0f;
+        std::memcpy(&bound, &bits, sizeof(bound));
+        if (!(bound > 0.0f) || !std::isfinite(bound))
+          throw std::invalid_argument("compqsim: invalid native chunk bound");
+        bounds[c] = bound;
+        maximum = std::max(maximum, bound);
+      }
+      if (double(maximum) != params->error_bound)
+        throw std::invalid_argument("compqsim: native chunk bounds differ from block bound");
+      for (std::uint32_t c = 0; c < p.chunk_count; ++c) {
+        const std::uint32_t offset = offsets[c];
+        const std::uint32_t next = c + 1 < p.chunk_count ? offsets[c + 1]
+                                                         : std::uint32_t(meta.payload_len);
+        if (c == 0 && offset != header)
+          throw std::invalid_argument("compqsim: native chunk offsets are not contiguous");
+        if (next <= offset || next > meta.payload_len)
+          throw std::invalid_argument("compqsim: native chunk extents are not increasing");
+        add_stream(packet + offset, std::size_t(next - offset), double(bounds[c]), c);
+      }
     }
-
+    if (streams.empty()) return std::size_t{0};
+    // Several windows: a bad packet in a later window must leave every
+    // output untouched (the single-window guard inside
+    // reload_native_batches keeps the same property within one window).
+    // Trial-decode every window into slot scratch before the publishing
+    // pass: headers and payloads are checked by the batched workers with
+    // one readback per window, where a header-only precheck (let alone a
+    // per-stream sync launch, 4096 subpackets at b=28) would miss payload
+    // corruption in later windows after earlier ones already published.
+    const auto run_windows = [&](bool publish) {
+      std::size_t total_streams = 0;
+      for (std::size_t begin = 0; begin < streams.size(); begin += window_streams) {
+        const std::size_t end = std::min(streams.size(), begin + window_streams);
+        std::array<NativeReloadBatch<Width>, kWorkerSlots> batches{};
+        std::array<std::size_t, kWorkerSlots> counts{};
+        std::array<StreamDest, PlanarCodec::kNativeBatchBlocks> dests{};
+        std::size_t dest_count = 0;
+        for (std::size_t index = begin; index < end; ++index) {
+          const auto& src = streams[index];
+          const auto slot_index = (index - begin) / per_slot;
+          if (slot_index >= kWorkerSlots)
+            throw std::logic_error("compqsim: native reload slot exceeds descriptor capacity");
+          auto& slot = *p.batch_slots[slot_index];
+          auto& count = counts[slot_index];
+          if (count >= Width || count >= slot.capacity)
+            throw std::logic_error("compqsim: native reload slot exceeds descriptor capacity");
+          const auto plane = count++;
+          const auto& item = items[src.item];
+          float* output = nullptr;
+          if (soa) {
+            output = static_cast<float*>(slot.inputs.data) + plane * p.native_values;
+          } else if (!publish) {
+            // Trial pass: batched slots scatter onto their own decoded
+            // plane and singleton slots decode there directly; the caller
+            // discards the scratch contents.
+            output = slot.decoded_plane(plane);
+          } else if (p.multichunk) {
+            output = reinterpret_cast<float*>(
+                item.output.aos + std::size_t(src.chunk) * p.chunk_amplitudes);
+          } else {
+            output = reinterpret_cast<float*>(item.output.aos);
+          }
+          batches[slot_index].planes[plane] = {src.packet, output, src.length, src.bound};
+          dests[dest_count++] = {src.item, src.chunk, slot_index, plane};
+        }
+        const auto result = reload_native_batches(batches, counts, p.batch_slots, p.stream,
+            p.reload_ready.event, p.native_values, fast,
+            [&](const NativeReloadPlane& plane) {
+              checked(hipMemcpyAsync(p.packets.data, plane.packet, plane.bytes,
+                                     hipMemcpyDeviceToDevice, p.stream), "align singleton native reload");
+              p.decompress_plane(plane.bytes, plane.bound, plane.output);
+            });
+        total_streams += result.streams;
+        if (soa && publish) {
+          for (std::size_t di = 0; di < dest_count; ++di) {
+            const auto& dest = dests[di];
+            const auto& slot = *p.batch_slots[dest.slot];
+            const auto* decoded = reinterpret_cast<const float2*>(
+                static_cast<const float*>(slot.inputs.data) + dest.plane * p.native_values);
+            const auto view = offset_view(items[dest.item].output,
+                                          std::size_t(dest.chunk) * p.chunk_amplitudes);
+            hipLaunchKernelGGL(unpack_planes, dim3(p.blocks), dim3(kThreads), 0, p.stream,
+                               decoded, p.chunk_amplitudes, view);
+            checked(hipGetLastError(), "unpack batched native reload");
+          }
+        }
+      }
+      return total_streams;
+    };
+    if (streams.size() > window_streams) (void)run_windows(false);
+    const std::size_t total_streams = run_windows(true);
     drain.complete = true;
-    const auto result = reload_native_batches(batches, counts, p.batch_slots, p.stream,
-        p.reload_ready.event, p.native_values, fast,
-        [&](const NativeReloadPlane& plane) {
-          checked(hipMemcpyAsync(p.packets.data, plane.packet, plane.bytes,
-                                 hipMemcpyDeviceToDevice, p.stream), "align singleton native reload");
-          p.decompress_plane(plane.bytes, plane.bound, plane.output);
-        });
-    return result.streams;
+    return total_streams;
   };
-  if (items.size() >= 2 && width) return with_batch_width(width, decode_batch);
+  if ((items.size() >= 2 || p.multichunk) && width)
+    return with_batch_width(batch_streams_window(width, p.chunk_count), decode_batch);
   for (const auto& item : items) decode(*item.meta, item.device_payload, item.output);
   return 0;
 }

@@ -20,6 +20,7 @@
     // 同步只读索引(id -> 下标,首次出现优先,与此前线性首匹配一致);
     // 向量本体在下次替换前不变,指针返回仍指向向量元素。
     remote_alias_owner_index_.clear();
+    remote_alias_owner_index_.reserve(remote_alias_owners_.size());
     for (std::size_t i = 0; i < remote_alias_owners_.size(); ++i)
       remote_alias_owner_index_.emplace(remote_alias_owners_[i].id, i);
   }

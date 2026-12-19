@@ -193,8 +193,8 @@ TEST_CASE("benchmark entry preserves native defaults, profiles and codec identit
   CHECK(base.codec == "native");
   CHECK(defaults.block_qubits == 0);
   CHECK(defaults.group_qubits == 0);
-  CHECK(defaults.aggregate_blocks == 8);
-  CHECK(defaults.aggregate_bytes == (std::uint64_t{4} << 20));
+  CHECK(defaults.aggregate_blocks == 256);
+  CHECK(defaults.aggregate_bytes == (std::uint64_t{16} << 20));
   for (const auto* profile : {"triangle-aos", "triangle-soa", "rss-aos", "rss-soa"}) {
     CAPTURE(profile);
     compqsim_bench::Args args;

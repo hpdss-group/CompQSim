@@ -37,6 +37,12 @@ std::vector<orbit_alias_table::Record> route_orbit_alias_records(
   }
   const auto incoming = communication::exchange_bytes_sparse(outgoing);
   std::vector<orbit_alias_table::Record> result;
+  std::size_t est = 0;
+  for (const auto& [src, bytes] : incoming) {
+    static_cast<void>(src);
+    est += bytes.size() / 29;
+  }
+  result.reserve(est);
   for (const auto& [src, bytes] : incoming) {
     static_cast<void>(src);
     auto recs = orbit_alias_table::parse(bytes.data(), bytes.size());

@@ -16,6 +16,7 @@
 #include <string>
 #include <unistd.h>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include "build_config.hpp"
@@ -105,7 +106,7 @@ void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::uint64_t
 // ---- 组计算与本地发布(③:executor 即新持有者)----
 
 // Shared input lookup for the current and prepared successor group.
-using WindowInputs = std::map<BlockId, compression::CompressedBlock>;
+using WindowInputs = std::unordered_map<BlockId, compression::CompressedBlock>;
 
 std::vector<const compression::CompressedBlock*> group_input_blocks(
     const BlockGroupIterator& it, std::uint64_t group, std::uint64_t bpg,
@@ -427,6 +428,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         verify_expected_block_set(arrived, expected_arrival_ids, "input exchange");
       }
       WindowInputs inputs;
+      inputs.reserve(arrived.size());
       for (auto& block : arrived) {
         inputs.emplace(block.id, std::move(block));
       }

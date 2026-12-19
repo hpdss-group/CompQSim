@@ -167,6 +167,19 @@ inline unsigned differing_high_bits(std::uint64_t a, std::uint64_t b, unsigned c
   return changes;
 }
 
+inline std::uint64_t drop_high_bits(std::uint64_t x, unsigned count) noexcept {
+  for (unsigned i = 0; i < count && x != 0; ++i) {
+    for (int bit = 63; bit >= 0; --bit) {
+      const std::uint64_t v = std::uint64_t{1} << static_cast<unsigned>(bit);
+      if (x & v) {
+        x &= ~v;
+        break;
+      }
+    }
+  }
+  return x;
+}
+
 }  // namespace detail
 
 inline MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
@@ -216,6 +229,67 @@ inline MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
                            : moved_fraction(before, after, ranks);
   const double inter = total * (1. - 1. / static_cast<double>(nodes));
   return {std::max(0., total - inter), inter};
+}
+
+inline MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
+                                      PlacementMode before_mode,
+                                      PlacementMode after_mode,
+                                      unsigned ranks,
+                                      const ClusterTopology* topology) {
+  if (ranks <= 1 || (before == after && before_mode == after_mode)) return {};
+  const bool before_hier = before_mode != PlacementMode::kFlat;
+  const bool after_hier = after_mode != PlacementMode::kFlat;
+  if (!topology || !topology->multi_node()) {
+    if (before_mode == PlacementMode::kRankContiguous &&
+        after_mode == PlacementMode::kRankContiguous) {
+      if (detail::is_power_of_two_u32(ranks)) {
+        const unsigned d =
+            detail::differing_high_bits(before, after, detail::floor_log2_u32(ranks));
+        return {1. - std::ldexp(1., -static_cast<int>(d)), 0.};
+      }
+      const unsigned k = detail::ceil_log2_u32(ranks);
+      if (detail::differing_high_bits(before, after, k) == 0) return {};
+      return {1. - 1. / static_cast<double>(ranks), 0.};
+    }
+    if (before_mode == PlacementMode::kFlat && after_mode == PlacementMode::kFlat) {
+      return {moved_fraction(before, after, ranks), 0.};
+    }
+    return {1. - 1. / static_cast<double>(ranks), 0.};
+  }
+  const unsigned nodes = static_cast<unsigned>(topology->node_count);
+  const unsigned per_node = static_cast<unsigned>(topology->local_size(0));
+  if (topology->homogeneous() &&
+      detail::is_power_of_two_u32(nodes) &&
+      detail::is_power_of_two_u32(per_node)) {
+    const unsigned m = detail::floor_log2_u32(nodes);
+    const unsigned l = detail::floor_log2_u32(per_node);
+    if (before_mode == PlacementMode::kRankContiguous &&
+        after_mode == PlacementMode::kRankContiguous) {
+      const unsigned d_node = detail::differing_high_bits(before, after, m);
+      const unsigned d_local = detail::differing_high_bits(
+          detail::drop_high_bits(before, m), detail::drop_high_bits(after, m), l);
+      const double inter = 1. - std::ldexp(1., -static_cast<int>(d_node));
+      const double total =
+          1. - std::ldexp(1., -static_cast<int>(std::min(m + l, d_node + d_local)));
+      return {std::max(0., total - inter), inter};
+    }
+    if ((before_mode == PlacementMode::kNodeContiguous &&
+         after_mode == PlacementMode::kRankContiguous) ||
+        (before_mode == PlacementMode::kRankContiguous &&
+         after_mode == PlacementMode::kNodeContiguous)) {
+      const unsigned d_node = detail::differing_high_bits(before, after, m);
+      const double inter = 1. - std::ldexp(1., -static_cast<int>(d_node));
+      const double total = 1. - 1. / static_cast<double>(ranks);
+      return {std::max(0., total - inter), inter};
+    }
+    return moved_fractions(before, after, before_hier, after_hier, ranks, topology);
+  }
+  if (before_mode == PlacementMode::kRankContiguous &&
+      after_mode == PlacementMode::kRankContiguous &&
+      detail::differing_high_bits(before, after, detail::ceil_log2_u32(ranks)) == 0) {
+    return {};
+  }
+  return moved_fractions(before, after, before_hier, after_hier, ranks, topology);
 }
 
 // A span determines both its minimal inner mask and the preceding mixing
@@ -370,13 +444,13 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const std::uint64_t first_outer =
         ((std::uint64_t{1} << p.layout.num_qubits) - (std::uint64_t{1} << b)) &
         ~first_inner;
-    const bool first_allow_hier =
-        stage_allows_hierarchical(first_outer, 0, limits.topology.get());
+    const auto first_mode =
+        select_stage_placement(first_outer, 0, static_cast<int>(ranks), limits.topology.get());
     const auto first_decision = pauli_orbit::decide_stage_schedule(
         p.layout, p.stages.front().inner,
         !masks.empty() ? masks.front() : pauli_orbit::Mask{},
         static_cast<int>(ranks), ExecutorPolicy::kRoundRobin, true,
-        limits.topology, first_allow_hier);
+        limits.topology, first_mode != PlacementMode::kFlat, first_mode);
     offers = stage_fidelity::make_stage_offers(
         options.fidelity_error_budget, controller, first, p.stages.size(),
         compression::numeric_bound(
@@ -400,7 +474,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
                          bank <= room_bytes ? 2 : 1;
   double tail = 0.;
   std::uint64_t previous_outer = 0;
-  bool previous_hier = false;
+  PlacementMode previous_mode = PlacementMode::kFlat;
   std::array<double, 2> previous_payload{};
   const double headers = std::ldexp(double(compression::kEnvelopePrefixSize), p.layout.num_qubits - b);
   double reload_passes = 0.;
@@ -411,11 +485,13 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     for (auto bit : s.inner) inner |= std::uint64_t{1} << bit;
     const double all_groups = std::ldexp(1., p.layout.num_qubits - w);
     const auto outer = ((std::uint64_t{1} << p.layout.num_qubits) - (std::uint64_t{1} << b)) & ~inner;
-    const bool allow_hier = stage_allows_hierarchical(outer, prior, limits.topology.get());
+    const auto stage_mode =
+        select_stage_placement(outer, prior, static_cast<int>(ranks), limits.topology.get());
     const auto decision = pauli_orbit::decide_stage_schedule(
         p.layout, s.inner, masks[i], static_cast<int>(ranks),
-        ExecutorPolicy::kRoundRobin, !raw, limits.topology, allow_hier);
-    const bool hier = decision.schedule.is_hierarchical();
+        ExecutorPolicy::kRoundRobin, !raw, limits.topology,
+        stage_mode != PlacementMode::kFlat, stage_mode);
+    const PlacementMode actual_mode = decision.schedule.effective_placement();
     const double groups = static_cast<double>(decision.schedule.max_held_groups());
     const double share = groups / all_groups;
     const bool paired = decision.trial_active;
@@ -436,12 +512,12 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     const double consecutive = count == 1 ? 1. :
         std::min(active, active_run(outer, prior, paired ? flip : 0));
     const auto moved =
-        i ? moved_fractions(previous_outer, outer, previous_hier, hier, ranks,
+        i ? moved_fractions(previous_outer, outer, previous_mode, actual_mode, ranks,
                             limits.topology.get())
           : MovedFractions{};
     const double moved_total = moved.intra + moved.inter;
     previous_outer = outer;
-    previous_hier = hier;
+    previous_mode = actual_mode;
     const double bytes = std::ldexp(8., w);
     const double batches = std::max(1., bytes / kUnitBytes);
     const auto quote =

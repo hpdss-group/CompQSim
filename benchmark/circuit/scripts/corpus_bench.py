@@ -302,7 +302,7 @@ def validate_config(record, config, args, plan, compression_config=None):
                 "workspace_layout": "soa" if config["id"].endswith("-soa") else "aos",
                 "block_qubits": plan["block_qubits"], "group_qubits": plan["group_qubits"],
                 "requested_block_qubits": 0, "requested_group_qubits": 0,
-                "aggregate_blocks": 8, "aggregate_bytes": 4 << 20,
+                "aggregate_blocks": 256, "aggregate_bytes": 16 << 20,
                 "device_memory_budget_mb": 0, "host_memory_budget_mb": 0,
                 "window_host_budget_mb": 0, "warmup": args.warmup, "repeats": args.repeats,
                 "queries": 0, "verify_mode": "ref-h", "fidelity_min": None, "norm_tol": None}

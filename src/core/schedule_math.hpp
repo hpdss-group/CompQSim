@@ -126,26 +126,58 @@ struct ClusterTopology {
 // Guard against sparse-prefix skew on |0...0>: only enable contiguous-by-node
 // hierarchical placement once the top m = ceil(log2(node_count)) bits of outer_mask
 // have already been touched by prior_inner_mask so all M nodes hold active blocks.
-inline bool stage_allows_hierarchical(std::uint64_t outer_mask,
-                                      std::uint64_t prior_inner_mask,
-                                      const ClusterTopology* topology) noexcept {
-  if (!topology || !topology->multi_node()) return false;
-  unsigned m = 0;
-  for (unsigned n = static_cast<unsigned>(topology->node_count - 1); n > 0; n >>= 1) {
-    ++m;
-  }
-  if (m == 0) return false;
+enum class PlacementMode : std::uint8_t {
+  kFlat = 0,
+  kNodeContiguous = 1,
+  kRankContiguous = 2,
+};
+
+inline bool top_bits_covered(std::uint64_t outer_mask, std::uint64_t prior_inner_mask,
+                             unsigned count) noexcept {
+  if (count == 0) return false;
   std::uint64_t top_bits = 0;
   unsigned found = 0;
-  for (int bit = 63; bit >= 0 && found < m; --bit) {
+  for (int bit = 63; bit >= 0 && found < count; --bit) {
     const std::uint64_t b = std::uint64_t{1} << static_cast<unsigned>(bit);
     if (outer_mask & b) {
       top_bits |= b;
       ++found;
     }
   }
-  if (found < m) return false;
+  if (found < count) return false;
   return (top_bits & prior_inner_mask) == top_bits;
+}
+
+inline unsigned ceil_log2_int(int count) noexcept {
+  unsigned k = 0;
+  for (unsigned n = count > 1 ? static_cast<unsigned>(count - 1) : 0; n > 0; n >>= 1) ++k;
+  return k;
+}
+
+inline PlacementMode select_stage_placement(std::uint64_t outer_mask,
+                                            std::uint64_t prior_inner_mask,
+                                            int ranks,
+                                            const ClusterTopology* topology) noexcept {
+  if (ranks <= 1) return PlacementMode::kFlat;
+  const unsigned r_bits = ceil_log2_int(ranks);
+  if (top_bits_covered(outer_mask, prior_inner_mask, r_bits)) {
+    return PlacementMode::kRankContiguous;
+  }
+  if (topology && topology->multi_node()) {
+    const unsigned m_bits = ceil_log2_int(topology->node_count);
+    if (top_bits_covered(outer_mask, prior_inner_mask, m_bits)) {
+      return PlacementMode::kNodeContiguous;
+    }
+  }
+  return PlacementMode::kFlat;
+}
+
+inline bool stage_allows_hierarchical(std::uint64_t outer_mask,
+                                      std::uint64_t prior_inner_mask,
+                                      const ClusterTopology* topology) noexcept {
+  if (!topology || !topology->multi_node()) return false;
+  return top_bits_covered(outer_mask, prior_inner_mask,
+                          ceil_log2_int(topology->node_count));
 }
 
 // 一阶段的组调度描述(按值持有,约 40 字节):普通或配对,由
@@ -159,6 +191,7 @@ struct StageSchedule {
   bool pair = false;
   bool hierarchical = false;
   std::shared_ptr<const ClusterTopology> topology;
+  PlacementMode placement = PlacementMode::kFlat;
 
   bool valid() const noexcept { return ranks >= 1 && group_count >= 1; }
 
@@ -166,17 +199,34 @@ struct StageSchedule {
 
   std::uint64_t unit_count() const noexcept { return pair ? pairs() : group_count; }
 
+  PlacementMode effective_placement() const noexcept {
+    if (ranks <= 1 || unit_count() < static_cast<std::uint64_t>(ranks)) {
+      return PlacementMode::kFlat;
+    }
+    if (placement == PlacementMode::kRankContiguous) {
+      return PlacementMode::kRankContiguous;
+    }
+    if ((placement == PlacementMode::kNodeContiguous ||
+         (placement == PlacementMode::kFlat && hierarchical)) &&
+        topology && topology->multi_node() && topology->ranks == ranks) {
+      return PlacementMode::kNodeContiguous;
+    }
+    return PlacementMode::kFlat;
+  }
+
   bool is_hierarchical() const noexcept {
-    return hierarchical && topology && topology->multi_node() &&
-           topology->ranks == ranks && ranks >= 1 &&
-           unit_count() >= static_cast<std::uint64_t>(ranks);
+    return effective_placement() != PlacementMode::kFlat;
+  }
+
+  bool use_topology_slots() const noexcept {
+    return is_hierarchical() && topology && topology->valid() && topology->ranks == ranks;
   }
 
   int canonical_slot(int rank) const noexcept {
     if (ranks < 1 || rank < 0 || rank >= ranks) return 0;
     const auto r = static_cast<std::uint64_t>(ranks);
     const std::uint64_t s =
-        is_hierarchical()
+        use_topology_slots()
             ? static_cast<std::uint64_t>(topology->rank_to_slot[static_cast<std::size_t>(rank)])
             : static_cast<std::uint64_t>(rank);
     return static_cast<int>((s + r - static_cast<std::uint64_t>(shift) % r) % r);
@@ -190,28 +240,46 @@ struct StageSchedule {
   }
 
   std::uint64_t unit_at(std::uint64_t unit_visit) const noexcept {
-    if (!is_hierarchical()) return unit_visit;
+    const auto mode = effective_placement();
+    if (mode == PlacementMode::kFlat) return unit_visit;
     const auto n = unit_count();
     const auto r = static_cast<std::uint64_t>(ranks);
     const auto q = n / r;
     const auto rem = n % r;
     const auto t = unit_visit / r;
-    const int s = static_cast<int>(unit_visit % r);
-    const int u = topology->node_of_slot(s);
+    const auto s = unit_visit % r;
+    if (mode == PlacementMode::kRankContiguous) {
+      const auto b_s = s * q + std::min<std::uint64_t>(s, rem);
+      return b_s + t;
+    }
+    const int u = topology->node_of_slot(static_cast<int>(s));
     const auto p_u = static_cast<std::uint64_t>(
         topology->node_offsets[static_cast<std::size_t>(u)]);
     const auto l_u = static_cast<std::uint64_t>(topology->local_size(u));
-    const auto l = static_cast<std::uint64_t>(s) - p_u;
+    const auto l = s - p_u;
     const auto b_u = node_unit_begin(u, q, rem);
     return b_u + t * l_u + l;
   }
 
   std::uint64_t unit_visit_of(std::uint64_t unit) const noexcept {
-    if (!is_hierarchical()) return unit;
+    const auto mode = effective_placement();
+    if (mode == PlacementMode::kFlat) return unit;
     const auto n = unit_count();
     const auto r = static_cast<std::uint64_t>(ranks);
     const auto q = n / r;
     const auto rem = n % r;
+    if (mode == PlacementMode::kRankContiguous) {
+      const auto split = rem * (q + 1);
+      if (unit < split) {
+        const auto s = unit / (q + 1);
+        const auto t = unit % (q + 1);
+        return t * r + s;
+      }
+      const auto off = unit - split;
+      const auto s = rem + off / q;
+      const auto t = off % q;
+      return t * r + s;
+    }
     int lo = 0;
     int hi = topology->node_count;
     while (lo + 1 < hi) {
@@ -260,7 +328,9 @@ struct StageSchedule {
     }
     const auto s = unit_visit_of(base) % r;
     const auto shifted = (s + static_cast<std::uint64_t>(shift)) % r;
-    return topology->slot_to_rank[static_cast<std::size_t>(shifted)];
+    return use_topology_slots()
+               ? topology->slot_to_rank[static_cast<std::size_t>(shifted)]
+               : static_cast<int>(shifted);
   }
 
   // 访问序第 visit 个物理组。配对:chunk=[cR,(c+1)R) 的代表依次、配对依次。

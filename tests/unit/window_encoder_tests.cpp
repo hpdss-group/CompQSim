@@ -185,10 +185,12 @@ TEST_CASE("preferred real failure falls back to its prepared generic",
   const auto plan = preferred_plan(slots, kB16);
   REQUIRE(plan.sources[0] == SlotSource::kReal);
   CHECK_FALSE(certify_sources(slots, plan.sources, ledger).has_value());
-  // Fixed rung 1: Real -> Generic, everything else unchanged.
-  auto attempt = plan.sources;
-  attempt[0] = SlotSource::kPlanar;
-  const auto aggregate = certify_sources(slots, attempt, ledger);
+  // Fixed rung 1: Real -> Generic via the selector's attempt transform.
+  const auto attempt_plan = real_to_generic_attempt(plan, slots);
+  CHECK(attempt_plan.sources[0] == SlotSource::kPlanar);
+  CHECK(attempt_plan.expected_bytes[0] == 300);
+  CHECK(attempt_plan.expected_bytes[1] == 100);  // Planar quote refreshed
+  const auto aggregate = certify_sources(slots, attempt_plan.sources, ledger);
   REQUIRE(aggregate.has_value());
   CHECK(aggregate->error == 0.L);
   CHECK(ledger.balance() == 0.L);  // certification stays read-only
@@ -218,15 +220,68 @@ TEST_CASE("unusable lossy slots fall to raw while exact winners stay",
   REQUIRE(plan.sources[1] == SlotSource::kReal);
   REQUIRE(plan.sources[3] == SlotSource::kPlanar);
   CHECK_FALSE(certify_sources(slots, plan.sources, ledger).has_value());
-  auto attempt = plan.sources;
-  attempt[1] = SlotSource::kPlanar;  // rung 1 still fails
-  CHECK_FALSE(certify_sources(slots, attempt, ledger).has_value());
-  const auto raw = raw_fallback_plan(slots, attempt);
+  const auto attempt = real_to_generic_attempt(plan, slots);  // rung 1 still fails
+  CHECK_FALSE(certify_sources(slots, attempt.sources, ledger).has_value());
+  const auto raw = raw_fallback_plan(slots, attempt.sources);
   CHECK(raw.sources[0] == SlotSource::kTemplate);  // exact winner retained
   CHECK(raw.sources[1] == SlotSource::kRaw);
   CHECK(raw.sources[2] == SlotSource::kRaw);
   CHECK(raw.sources[3] == SlotSource::kRaw);  // losing structure not revived
   CHECK_FALSE(raw.preview.has_value());
+}
+
+TEST_CASE("pure real window classification gates the generic fast path",
+          "[window-encoder]") {
+  std::vector<SlotCandidates> slots(2);
+  slots[0].structure = fact(SlotSource::kReal, Representation::kReal, 100, 1.L, 0.L);
+  slots[1].structure = fact(SlotSource::kZero, Representation::kZero, 53, 0.L, 0.L);
+  CHECK(pure_real_window(slots));  // Real + Zero only
+
+  slots[1].structure = fact(SlotSource::kTemplate, Representation::kStructural, 60, 1.L, 0.L);
+  CHECK_FALSE(pure_real_window(slots));  // template present -> mixed window
+
+  slots[1].structure.reset();
+  CHECK_FALSE(pure_real_window(slots));  // slot without structure fact
+
+  slots[0].structure = fact(SlotSource::kZero, Representation::kZero, 53, 0.L, 0.L);
+  slots[1].structure = fact(SlotSource::kZero, Representation::kZero, 53, 0.L, 0.L);
+  CHECK_FALSE(pure_real_window(slots));  // all-zero is not a Real window
+
+  CHECK_FALSE(pure_real_window({}));  // empty window
+}
+
+TEST_CASE("real to generic attempt refreshes stale quotes and resets preview",
+          "[window-encoder]") {
+  std::vector<SlotCandidates> slots(2);
+  slots[0].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 300, 1.L, 0.L);
+  slots[0].structure = fact(SlotSource::kReal, Representation::kReal, 200, 1.L, 0.L);
+  slots[1].generic = fact(SlotSource::kPlanar, Representation::kQuantized, 100, 1.L, 0.L);
+  auto plan = preferred_plan(slots, kB16);
+  REQUIRE(plan.sources[0] == SlotSource::kReal);
+  REQUIRE(plan.sources[1] == SlotSource::kPlanar);
+  // Simulate a reprepare: quotes from the previous round are stale.
+  plan.expected_bytes[1] = 999;
+  plan.need_generic[1] = 1;
+  plan.preview = unified_window::Moments{};
+  CHECK(plan_needs_generic(plan));
+  CHECK(plan_uses_source(plan, SlotSource::kReal));
+
+  const auto attempt = real_to_generic_attempt(plan, slots);
+  CHECK(attempt.sources[0] == SlotSource::kPlanar);
+  CHECK(attempt.expected_bytes[0] == 300);
+  CHECK(attempt.expected_bytes[1] == 100);  // refreshed, not stale 999
+  CHECK(attempt.need_generic[0] == 0);
+  CHECK(attempt.need_generic[1] == 0);
+  CHECK_FALSE(attempt.preview.has_value());
+  CHECK_FALSE(plan_needs_generic(attempt));
+  CHECK_FALSE(plan_uses_source(attempt, SlotSource::kReal));
+  CHECK(real_slots_generic_prepared(slots, plan.sources));
+
+  // A Real slot without a prepared Generic is not ready for zero-reprepare.
+  slots[0].generic.reset();
+  CHECK_FALSE(real_slots_generic_prepared(slots, plan.sources));
+  const auto missing = real_to_generic_attempt(plan, slots);
+  CHECK(missing.expected_bytes[0] == 0);  // unknown quote, certifies as missing
 }
 
 TEST_CASE("missing preview can never certify a lossy combination",

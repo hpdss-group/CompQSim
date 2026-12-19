@@ -33,19 +33,32 @@ StageLocalIndex StageLocalIndex::build(
     return a.id < b.id;
   };
   std::sort(idx.held.begin(), idx.held.end(), entry_less);
-  idx.retire = idx.held;
   if (alias_table != nullptr) {
+    std::vector<StageLocalIndex::Entry> cand;
+    cand.reserve(alias_table->size());
     for (const auto& [alias_id, owner] : *alias_table) {
       (void)owner;
       const auto loc = it.locate(alias_id);
-      idx.retire.push_back(
+      cand.push_back(
           StageLocalIndex::Entry{schedule.visit_index(loc.group), loc.slot, alias_id});
     }
-    std::sort(idx.retire.begin(), idx.retire.end(), entry_less);
-    idx.retire.erase(std::unique(idx.retire.begin(), idx.retire.end(),
-                                 [](const StageLocalIndex::Entry& a,
-                                    const StageLocalIndex::Entry& b) { return a.id == b.id; }),
-                     idx.retire.end());
+    std::sort(cand.begin(), cand.end(), entry_less);
+    cand.erase(std::unique(cand.begin(), cand.end(),
+                           [](const StageLocalIndex::Entry& a,
+                              const StageLocalIndex::Entry& b) { return a.id == b.id; }),
+               cand.end());
+    // 与 held 同为 (visit,slot,id) 升序:同 id 必同 locate(同三元组),
+    // 双指针归并滤除已持有项,余下恰为退休集合的 alias-only 部分。
+    const auto entry_eq = [](const StageLocalIndex::Entry& a,
+                             const StageLocalIndex::Entry& b) {
+      return a.visit == b.visit && a.slot == b.slot && a.id == b.id;
+    };
+    std::size_t h = 0;
+    for (const auto& entry : cand) {
+      while (h < idx.held.size() && entry_less(idx.held[h], entry)) ++h;
+      if (h < idx.held.size() && entry_eq(idx.held[h], entry)) continue;
+      idx.retire_extra.push_back(entry);
+    }
   }
   return idx;
 }
@@ -157,7 +170,7 @@ std::vector<std::uint64_t> transient_footprints(
     const StageDistribution& source, const CompressedState& state,
     std::uint64_t bpg, std::uint64_t capacity_bound,
     int me, const OwnerRegistry* registry, const StageLocalIndex* local_index) {
-  const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
+  const std::uint64_t envelope = communication::kPacketBlockOverheadBytes;
   if (local_index != nullptr) {
     std::vector<std::uint64_t> footprints(static_cast<std::size_t>(window.group_count()), 0);
     const auto held_range = StageLocalIndex::range(local_index->held, window.visit_begin(),
@@ -217,7 +230,7 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     std::uint64_t pending_payload, std::uint64_t pending_meta,
     const OwnerRegistry* registry, const StageLocalIndex* local_index) {
   const std::uint64_t rounded_capacity = memory::MemoryManager::round_capacity(capacity_bound);
-  const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
+  const std::uint64_t envelope = communication::kPacketBlockOverheadBytes;
   const std::uint64_t pending_blocks =
       pending_payload == 0 ? 0
                            : (pending_payload - 1) / rounded_capacity + 1;
@@ -329,8 +342,10 @@ bool persistent_admissible(const PersistentPrefixCost& cost, const Options& opti
                                        cost.block_capacity, cost.payload_blocks);
   const std::uint64_t host_blocks = cost.payload_blocks - device_blocks;
   if (host_blocks == 0) return true;
-  // Idle host slots of the exact rounded capacity are reused by
-  // allocate_payload without adding new occupied bytes; only additional
+  // Idle host slots reusable at the Raw block capacity are also reused by
+  // allocate_payload for the (smaller-or-equal) encoded payload: Host
+  // best-fit shares match_upper_bound with admission, so a credited slot
+  // adds no new occupied bytes at allocation either. Only additional
   // physical slots must fit in the remaining Host room (peak coexistence).
   const std::uint64_t reusable_host =
       manager.reusable_payload_slots(MemoryTier::kHost, cost.block_capacity);

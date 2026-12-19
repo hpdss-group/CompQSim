@@ -1,6 +1,7 @@
 // 集体通信探针拦截库(验证正式构建未引入诊断通信)。
 // 标准 MPI profiling 接口:拦截 MPI_Allreduce / MPI_Alltoall / MPI_Alltoallv /
-// MPI_Allgather / MPI_Bcast,直转对应 PMPI_*(无 dlsym)。驱动程序经链接序
+// MPI_Allgather / MPI_Bcast / MPI_Ibarrier(NBX 描述协商的终止屏障),直转
+// 对应 PMPI_*(无 dlsym)。驱动程序经链接序
 // (拦截库先于 libmpi)使符号解析到此处;探针驱动通过下面的 C 接口划定
 // 计数区间:
 //   compqsim_probe_begin(name) .. compqsim_probe_end()
@@ -20,7 +21,8 @@
 
 namespace {
 
-enum ProbeKind { kAllreduce = 0, kAlltoall = 1, kAlltoallv = 2, kAllgather = 3, kBcast = 4 };
+enum ProbeKind { kAllreduce = 0, kAlltoall = 1, kAlltoallv = 2, kAllgather = 3, kBcast = 4,
+                 kIbarrier = 5 };
 
 struct ProbeEntry {
   int kind = 0;
@@ -57,8 +59,8 @@ std::vector<ProbeEntry> g_probe_last_entries;
 extern "C" {
 
 enum { kProbeAllreduce = 0, kProbeAlltoall = 1, kProbeAlltoallv = 2,
-       kProbeAllgather = 3, kProbeBcast = 4 };
-constexpr int kProbeKinds = 5;
+       kProbeAllgather = 3, kProbeBcast = 4, kProbeIbarrier = 5 };
+constexpr int kProbeKinds = 6;
 
 unsigned long long g_probe_current[kProbeKinds];
 unsigned long long g_probe_last[kProbeKinds];
@@ -186,6 +188,16 @@ int MPI_Allgather(const void* sendbuf, int sendcount, MPI_Datatype sendtype, voi
     g_probe_entries.push_back(std::move(e));
   }
   return PMPI_Allgather(sendbuf, sendcount, sendtype, recvbuf, recvcount, recvtype, comm);
+}
+
+int MPI_Ibarrier(MPI_Comm comm, MPI_Request* request) {
+  if (g_probe_in_region) {
+    ++g_probe_current[kProbeIbarrier];
+    ProbeEntry e;
+    e.kind = kIbarrier;
+    g_probe_entries.push_back(std::move(e));
+  }
+  return PMPI_Ibarrier(comm, request);
 }
 
 int MPI_Bcast(void* buffer, int count, MPI_Datatype datatype, int root, MPI_Comm comm) {

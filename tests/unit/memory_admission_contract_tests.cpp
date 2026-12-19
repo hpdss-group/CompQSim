@@ -96,6 +96,25 @@ class FakeAllocator final : public mem::DeviceAllocator {
     return free_b;
   }
   std::uint64_t total_bytes() const override { return total_b; }
+  std::uint64_t scratch_b = 0;  // 会话级工作区容量(测试可控注入)
+  std::uint64_t scratch_bytes() const override { return scratch_b; }
+  std::uint64_t pinned_b = 0;  // 工作区 pinned 宿主镜像容量(测试可控注入)
+  std::uint64_t pinned_host_bytes() const override { return pinned_b; }
+  bool ipc_supported = false;
+  std::uint64_t ipc_alloc_calls = 0;
+  mem::ScratchPeak meta_peak_b{};  // 测试可控注入的 meta 扩容峰值
+  mem::ScratchPeak meta_scratch_peak(std::size_t) const override { return meta_peak_b; }
+  bool supports_ipc() const override { return ipc_supported; }
+  void* allocate_ipc_buffer(std::uint64_t bytes, mem::IpcMemHandle&) override {
+    ++ipc_alloc_calls;
+    if (bytes > free_b) throw mem::DeviceOOMError("fake: ipc OOM");
+    free_b -= bytes;
+    void* p = const_cast<void*>(reinterpret_cast<const void*>(
+        0x20000000ull + ipc_alloc_calls * 0x1000000ull));
+    live[p] = bytes;
+    return p;
+  }
+  void free_ipc_buffer(void* p) override { deallocate(p); }
   bool fail_d2h = false;  // demote 拷贝故障注入
   void copy_d2h(const void*, void*, std::uint64_t) override {
     if (fail_d2h) throw std::runtime_error("fake: injected d2h failure");
@@ -685,7 +704,8 @@ TEST_CASE("B6 continuous mixed-size lifecycle: quota invariant and identity neve
     } else {
       CHECK(h.tier == MemoryTier::kDevice);
       CHECK(h.capacity >= len);
-      CHECK(h.capacity <= 2 * ((len + 4095) / 4096) * 4096);  // 借用上界
+      // 借用上界:一级 ≤2×取整容量;二级(预算余量不足时复用已入账大槽)
+      // 容量可更大,但配额不变量(下方 occupied ≤ 预算)恒成立。
     }
     // 配额不变量:设备物理占用(在用+空闲+外部)恒 ≤ 预算。
     CHECK(fx.mgr.device_occupied_bytes(kDev) <= budget_mb * MIB);
@@ -704,6 +724,223 @@ TEST_CASE("B6 continuous mixed-size lifecycle: quota invariant and identity neve
       fx.mgr.release_payload(h);
     }
   }
+}
+
+TEST_CASE("allocator scratch counts toward occupied and tightens admission",
+          "[memory][contract]") {
+  Fixture fx(16 * MIB);
+  HandleGuard live(fx.mgr, fx.mgr.allocate_payload(1 * MIB, MemoryTier::kDevice, kDev));
+  REQUIRE(fx.mgr.device_occupied_bytes(kDev) == 1 * MIB);
+
+  // Session scratch (meta/staging buffers) is physical device capacity:
+  // it must enter the occupied ledger so pool admission cannot resell it.
+  fx.fake->scratch_b = 2 * MIB;
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 3 * MIB);
+  // Occupied (3 MiB) already exceeds a 2 MiB user budget: no new device
+  // slot is admitted.
+  CHECK(fx.mgr.try_allocate_device(1 * MIB, kDev, 2).null());
+
+  fx.fake->scratch_b = 0;
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 1 * MIB);
+}
+
+// P1 回归(准入/分配一致性):窗口按 Raw 容量(512K)计价认可页内空闲槽,
+// 编码后实际长度 128K 时该槽 >2×128K 一级不可借;预算已满(room=0)时
+// 二级规则必须复用该已入账槽,而非回收失败后溢出 Host(Host 本已满)。
+TEST_CASE("tight device budget reuses oversized pinned idle slot instead of spilling",
+          "[memory][contract]") {
+  Fixture fx(kAutoTotal);  // 自动余量充足,仅用于建页
+  HandleGuard keep(fx.mgr, fx.mgr.try_allocate_device(512 * KIB, kDev, 0, 4));
+  REQUIRE(!keep.handle.null());
+  HandleGuard peer(fx.mgr, fx.mgr.try_allocate_device(512 * KIB, kDev, 0));
+  REQUIRE(!peer.handle.null());
+  keep.reset(BufferHandle{});  // 512K 空闲,页仍被 peer 租用 → 不可回收
+  HandleGuard filler(fx.mgr, fx.mgr.try_allocate_device(126 * MIB, kDev, 0));
+  REQUIRE(!filler.handle.null());
+  REQUIRE(fx.mgr.device_occupied_bytes(kDev) == 128 * MIB);  // 页 2MiB + 126MiB = 预算
+
+  HandleGuard host(fx.mgr, fx.mgr.allocate_payload(MIB, MemoryTier::kHost));
+  const std::uint64_t spills = fx.mgr.device_spill_count();
+  // Raw 准入认可空闲槽(与编码前计价一致):
+  CHECK(fx.mgr.device_admissible_blocks(kDev, 128, 512 * KIB, 1) == 1);
+
+  const BufferHandle h = fx.mgr.try_allocate_device(128 * KIB, kDev, 128);
+  REQUIRE(!h.null());
+  HandleGuard payload(fx.mgr, h);
+  CHECK(h.tier == MemoryTier::kDevice);
+  CHECK(h.capacity == 512 * KIB);  // 页内空闲槽兑现,零新增物理
+  CHECK(fx.mgr.device_spill_count() == spills);
+  CHECK(fx.mgr.global_accounting(MemoryTier::kHost).reserved_in_use == MIB);
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 128 * MIB);
+}
+
+// P1 回归(IPC slab 统一物理容量):分配前按峰值准入并原子登记;新旧 slab
+// 共存时新分配在登记余量内收缩,无余量时拒绝且不产生任何物理申请。
+TEST_CASE("ipc slab allocation admits at peak coexistence and registers atomically",
+          "[memory][contract]") {
+  Fixture fx(16 * MIB);
+  fx.fake->ipc_supported = true;
+  HandleGuard live(fx.mgr, fx.mgr.allocate_payload(512 * KIB, MemoryTier::kDevice, kDev));
+  mem::IpcMemHandle handle{};
+  std::uint64_t cap = 0;
+  void* slab = fx.mgr.try_allocate_ipc_slab(kDev, {1, 0}, "test:slabs", 512 * KIB, 4 * MIB, 0,
+                                            cap, handle);
+  REQUIRE(slab != nullptr);
+  CHECK(cap == 512 * KIB);  // 1MiB 预算减已租 512K:desired 收缩至余量
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == MIB);  // 租约 + slab 登记
+  const std::uint64_t ipc_calls = fx.fake->ipc_alloc_calls;
+
+  std::uint64_t cap2 = 0;
+  CHECK(fx.mgr.try_allocate_ipc_slab(kDev, {1, 0}, "test:slabs", 512 * KIB, 512 * KIB, 0,
+                                    cap2, handle) == nullptr);
+  CHECK(fx.fake->ipc_alloc_calls == ipc_calls);  // 拒绝在任何物理申请之前
+
+  fx.mgr.release_ipc_slab(kDev, "test:slabs", cap, slab);
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 512 * KIB);
+  slab = fx.mgr.try_allocate_ipc_slab(kDev, {1, 0}, "test:slabs", 512 * KIB, 512 * KIB, 0,
+                                     cap, handle);
+  REQUIRE(slab != nullptr);
+  fx.mgr.release_ipc_slab(kDev, "test:slabs", cap, slab);
+  fx.check_identity();
+}
+
+// P1 回归(辅助工作区峰值):扩容准入按设备/Host 双侧峰值增量与当前
+// 操作显式预算复核;pinned 宿主镜像进入 Host 账本同一口径。
+TEST_CASE("scratch growth admission enforces device and host peaks; pinned is ledgered",
+          "[memory][contract]") {
+  Fixture fx(16 * MIB);
+  HandleGuard live(fx.mgr, fx.mgr.allocate_payload(512 * KIB, MemoryTier::kDevice, kDev));
+  const compqsim::ScratchBudget budget{1, 1};
+  CHECK(fx.mgr.device_scratch_admits(kDev, 512 * KIB, 0, budget));
+  CHECK_FALSE(fx.mgr.device_scratch_admits(kDev, 512 * KIB + 4096, 0, budget));
+
+  const std::uint64_t host_before = fx.mgr.host_usage().occupied_bytes();
+  const std::uint64_t host_room = host_before >= MIB ? 0 : MIB - host_before;
+  CHECK(fx.mgr.device_scratch_admits(kDev, 0, host_room, budget));
+  CHECK_FALSE(fx.mgr.device_scratch_admits(kDev, 0, host_room + 4096, budget));
+
+  fx.fake->pinned_b = 256 * KIB;
+  CHECK(fx.mgr.host_usage().external_bytes ==
+        fx.mgr.external_host_bytes() + 256 * KIB);
+  fx.fake->pinned_b = 0;
+}
+
+// P1 回归(同一物理容量只计价一次):可整体回收的大槽按回收字节计入
+// 准入(2×128K 块),实际分配必须先回收再以精确槽分配——不得由二级
+// 借用独占整槽后令第二块溢出。
+TEST_CASE("admission counting reclaimable bytes is honored by reclaim then allocate",
+          "[memory][contract]") {
+  Fixture fx(16 * MIB);
+  HandleGuard warm(fx.mgr, fx.mgr.allocate_payload(MIB, MemoryTier::kDevice, kDev));
+  warm.reset(BufferHandle{});  // 1MiB 空闲单槽(可整体回收),占用恰=1MiB 预算
+  CHECK(fx.mgr.device_admissible_blocks(kDev, 1, 128 * KIB, 2) == 2);
+
+  HandleGuard a(fx.mgr, fx.mgr.try_allocate_device(128 * KIB, kDev, 1));
+  REQUIRE(!a.handle.null());
+  HandleGuard b(fx.mgr, fx.mgr.try_allocate_device(128 * KIB, kDev, 1));
+  REQUIRE(!b.handle.null());
+  CHECK(a.handle.tier == MemoryTier::kDevice);
+  CHECK(b.handle.tier == MemoryTier::kDevice);
+  CHECK(a.handle.capacity == 128 * KIB);  // 回收整槽后精确分配,非独占借用
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 256 * KIB);
+  fx.check_identity();
+}
+
+// P1 回归(fresh 页内槽兑现):从未租出的页成员在页被钉住时不可回收,
+// 按实际可复用槽计价并可被小于槽容量的编码长度借用(零新增物理)。
+TEST_CASE("admission credits fresh pinned page slots at encoded size", "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  HandleGuard keep(fx.mgr, fx.mgr.try_allocate_device(512 * KIB, kDev, 0, 4));
+  REQUIRE(!keep.handle.null());  // 页 2MiB,余 3 槽 fresh 空闲,占用=2MiB 预算
+  CHECK(fx.mgr.device_admissible_blocks(kDev, 2, 128 * KIB, 1) == 1);
+
+  const BufferHandle h = fx.mgr.try_allocate_device(128 * KIB, kDev, 2);
+  REQUIRE(!h.null());
+  HandleGuard payload(fx.mgr, h);
+  CHECK(h.tier == MemoryTier::kDevice);
+  CHECK(h.capacity == 512 * KIB);  // fresh 钉住槽兑现,无 Host 溢出
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 2 * MIB);
+}
+
+// P1 回归(slab 复用轮 meta 预检 + 预算隔离):meta 峰值超限时本轮
+// admitting 失败(调用方走 wire);准入只依赖逐次传递的显式预算——
+// 穿插任意其他预算的查询/判定互不污染(无全局绑定状态)。
+TEST_CASE("ipc scratch admission is per-round and budgets are caller-scoped",
+          "[memory][contract]") {
+  Fixture fx(16 * MIB);
+  fx.fake->ipc_supported = true;
+  HandleGuard live(fx.mgr, fx.mgr.allocate_payload(512 * KIB, MemoryTier::kDevice, kDev));
+
+  fx.fake->meta_peak_b = {512 * KIB, 0};
+  CHECK(fx.mgr.admit_ipc_scratch(kDev, {1, 0}, 24));  // 1MiB 预算:余量恰 512K
+  fx.fake->meta_peak_b = {512 * KIB + 4096, 0};
+  CHECK_FALSE(fx.mgr.admit_ipc_scratch(kDev, {1, 0}, 24));
+  mem::IpcMemHandle handle{};
+  std::uint64_t cap = 0;
+  const std::uint64_t ipc_calls = fx.fake->ipc_alloc_calls;
+  CHECK(fx.mgr.try_allocate_ipc_slab(kDev, {1, 0}, "test:slabs", 512 * KIB, 512 * KIB, 24,
+                                    cap, handle) == nullptr);
+  CHECK(fx.fake->ipc_alloc_calls == ipc_calls);
+
+  // 穿插其他预算的查询/分配不改变本预算的判定结果。
+  fx.fake->meta_peak_b = {MIB, 0};
+  (void)fx.mgr.device_usage(kDev, 0);
+  void* slab2 = fx.mgr.try_allocate_ipc_slab(kDev, {8, 0}, "test:other", 512 * KIB,
+                                             512 * KIB, 24, cap, handle);
+  REQUIRE(slab2 != nullptr);
+  fx.mgr.release_ipc_slab(kDev, "test:other", cap, slab2);
+  CHECK_FALSE(fx.mgr.device_scratch_admits(kDev, MIB, 0, {1, 0}));
+  CHECK(fx.mgr.device_scratch_admits(kDev, MIB, 0, {8, 0}));
+  fx.fake->meta_peak_b = {};
+}
+
+// P1 回归(混合长度顺序):准入按 Raw 上界(512K×2)计价整页可回收字节;
+// 实际先小后大(256K→512K)不得因小包借用页内段钉住整页而令大包溢出。
+// 未发布页段不借用,小包经回收整页后精确分配,大包在余量内续配。
+TEST_CASE("mixed encoded sizes honor admission regardless of allocation order",
+          "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  {
+    HandleGuard warm(fx.mgr, fx.mgr.try_allocate_device(256 * KIB, kDev, 0, 4));
+    REQUIRE(!warm.handle.null());  // 1MiB 页(4×256K),出生带租约
+  }  // 释放后整页未发布:1MiB 可回收,占用=1MiB
+  REQUIRE(fx.mgr.device_occupied_bytes(kDev) == MIB);
+  HandleGuard host(fx.mgr, fx.mgr.allocate_payload(MIB, MemoryTier::kHost));
+  const std::uint64_t spills = fx.mgr.device_spill_count();
+  CHECK(fx.mgr.device_admissible_blocks(kDev, 1, 512 * KIB, 2) == 2);
+
+  HandleGuard small(fx.mgr, fx.mgr.try_allocate_device(256 * KIB, kDev, 1));
+  REQUIRE(!small.handle.null());
+  CHECK(small.handle.tier == MemoryTier::kDevice);
+  CHECK(small.handle.capacity == 256 * KIB);  // 回收整页后精确分配,页未被钉住借用
+  HandleGuard big(fx.mgr, fx.mgr.try_allocate_device(512 * KIB, kDev, 1));
+  REQUIRE(!big.handle.null());
+  CHECK(big.handle.tier == MemoryTier::kDevice);
+  CHECK(big.handle.capacity == 512 * KIB);
+  CHECK(fx.mgr.device_spill_count() == spills);
+  CHECK(fx.mgr.global_accounting(MemoryTier::kHost).reserved_in_use == MIB);
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 768 * KIB);
+}
+
+// P1 回归(回收后重走选槽):占用超预算时二级借用被门控拒绝,回收达标后
+// device_admits 认可的二级槽必须由 borrow_device_slot 兑现,不得经
+// allocate_payload 一级旁路重新申请物理显存突破预算。
+TEST_CASE("post-reclaim allocation re-runs full slot selection including tier2",
+          "[memory][contract]") {
+  Fixture fx(kAutoTotal);
+  HandleGuard spare(fx.mgr, fx.mgr.allocate_payload(2 * MIB, MemoryTier::kDevice, kDev));
+  spare.reset(BufferHandle{});  // 可回收单槽(2MiB 级距,页创建不会借用它)
+  HandleGuard keep(fx.mgr, fx.mgr.try_allocate_device(512 * KIB, kDev, 0, 4));
+  REQUIRE(!keep.handle.null());  // 2MiB 页,keep 租用一段,余 fresh 钉住
+  REQUIRE(fx.mgr.device_occupied_bytes(kDev) == 4 * MIB);  // 页 2MiB + spare 2MiB
+
+  const BufferHandle h = fx.mgr.try_allocate_device(128 * KIB, kDev, 2);
+  REQUIRE(!h.null());
+  HandleGuard payload(fx.mgr, h);
+  CHECK(h.tier == MemoryTier::kDevice);
+  CHECK(h.capacity == 512 * KIB);  // 回收 spare 后二级兑现钉住页 fresh 段
+  CHECK(fx.mgr.device_occupied_bytes(kDev) == 2 * MIB);  // 零新增物理
+  CHECK(fx.fake->live_bytes() == 2 * MIB);
 }
 
 TEST_CASE("stale device handle after device reclaim is rejected", "[memory][contract]") {
@@ -896,13 +1133,20 @@ TEST_CASE("Admission counts pinned and never-used segments without double credit
   REQUIRE(f.fake->live_bytes() == MIB);
   CHECK(m.device_admissible_blocks(kDev, 1, size, 16) == 7);
   CHECK(m.reusable_payload_slots(MemoryTier::kDevice, size / 2, kDev) == 0);
-  CHECK(m.device_admissible_blocks(kDev, 1, size / 2, 16) == 0);
+  // 页被钉住时 fresh 成员不可回收:半尺寸编码同样按槽计价(每成员一行,
+  // 不重复计价),与实际二级借用一致(旧规则在此漏计并溢出 Host)。
+  CHECK(m.device_admissible_blocks(kDev, 1, size / 2, 16) == 7);
   first.reset({});
   CHECK(m.device_admissible_blocks(kDev, 1, size, 16) == 8);
-  CHECK(m.device_admissible_blocks(kDev, 1, size / 2, 16) == 1);
+  // 整页未发布:任何尺寸的块都经回收整页后精确分配(1MiB/64KiB=16 块),
+  // 不借用页内段钉住整页——同一容量只按回收字节计价一次。
+  CHECK(m.device_admissible_blocks(kDev, 1, size / 2, 16) == 16);
   CHECK(m.device_admissible_blocks(kDev, 1, size / 4, 64) == 32);
   HandleGuard small(m, m.try_allocate_device(size / 2, kDev, 1));
   REQUIRE_FALSE(small.handle.null());
-  CHECK(m.try_allocate_device(size / 2, kDev, 1).null());
+  CHECK(small.handle.capacity == size / 2);  // 回收整页后精确槽,非借用段
+  HandleGuard second(m, m.try_allocate_device(size / 2, kDev, 1));
+  REQUIRE_FALSE(second.handle.null());
+  CHECK(second.handle.capacity == size / 2);
   f.check_identity();
 }

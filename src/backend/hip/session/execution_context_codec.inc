@@ -301,10 +301,6 @@
           }
         }
       };
-      const auto any_need_generic=[&]() {
-        for (char need : plan.need_generic) if (need) return true;
-        return false;
-      };
       const auto try_certify=[&](compression::WindowPlan& candidate) {
         candidate.preview=compression::certify_sources(
             slots,candidate.sources,budget_ledger_);
@@ -321,54 +317,22 @@
       //       Zero/Template 以外部恒等矩参与认证,再以 Real→Planar
       //       认证;无 Real 槽跳过本步;
       //    c. 仍失败落 Raw 变换(胜出结构槽保持,其余转 Raw)。
-      bool has_real_slot=false;
-      bool pure_real_window=true;
-      for (std::size_t i=0;i<blocks;++i) {
-        if (!slots[i].structure) { pure_real_window=false; break; }
-        const auto src=slots[i].structure->source;
-        if (src==compression::SlotSource::kReal) has_real_slot=true;
-        else if (src!=compression::SlotSource::kZero) { pure_real_window=false; break; }
-      }
-      pure_real_window=pure_real_window && has_real_slot;
-      if (!pure_real_window && any_need_generic()) {
+      if (!compression::pure_real_window(slots) &&
+          compression::plan_needs_generic(plan)) {
         prepare_generic(plan.need_generic);
         plan=compression::preferred_plan(slots,amplitudes);
       }
       bool certified=try_certify(plan);
       if (!certified) {
-        bool has_real=false;
-        for (const auto source : plan.sources)
-          has_real = has_real || source==compression::SlotSource::kReal;
-        if (has_real) {
-          bool all_ready=true;
-          for (std::size_t i=0;i<blocks;++i)
-            if (plan.sources[i]==compression::SlotSource::kReal &&
-                !slots[i].generic_prepared())
-              all_ready=false;
-          if (!all_ready) {
+        if (compression::plan_uses_source(plan,compression::SlotSource::kReal)) {
+          if (!compression::real_slots_generic_prepared(slots,plan.sources)) {
             std::vector<char> submit(blocks,0);
             for (std::size_t i=0;i<blocks;++i)
               submit[i]=char(plan.sources[i]==compression::SlotSource::kPlanar ||
                              plan.sources[i]==compression::SlotSource::kReal);
             prepare_generic(submit);
           }
-          compression::WindowPlan attempt=plan;
-          for (std::size_t i=0;i<blocks;++i) {
-            if (attempt.sources[i]==compression::SlotSource::kReal)
-              attempt.sources[i]=compression::SlotSource::kPlanar;
-          }
-          // A reprepare re-encodes every submitted Generic slot (new
-          // dither draws), so refresh the expected bytes of ALL Planar
-          // slots in the attempt from the current batch facts — slots
-          // that were already Planar must not keep last round's quote.
-          // Missing facts certify as unknown below and fall to Raw.
-          for (std::size_t i=0;i<blocks;++i) {
-            if (attempt.sources[i]!=compression::SlotSource::kPlanar) continue;
-            attempt.expected_bytes[i]=slots[i].generic_prepared()
-                ? slots[i].generic->exact->bytes : 0;
-            attempt.need_generic[i]=0;
-          }
-          attempt.preview.reset();
+          auto attempt=compression::real_to_generic_attempt(plan,slots);
           if (try_certify(attempt)) {
             plan=std::move(attempt);
             certified=true;

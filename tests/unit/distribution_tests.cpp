@@ -544,7 +544,7 @@ TEST_CASE("hierarchical StageSchedule: inverses, held counts, ordinals and windo
             sched.group_xor = group_count / 2;
             sched.pivot = group_count / 2;
           }
-          sched.hierarchical = true;
+          sched.placement = compqsim::PlacementMode::kNodeContiguous;
           sched.topology = topo;
           INFO("group_count=" << group_count << " pair=" << pair << " shift=" << shift
                               << " ranks=" << ranks);
@@ -633,7 +633,7 @@ TEST_CASE("hierarchical placement keeps the node when the top outer bit is prese
       sched.group_xor = 8;
       sched.pivot = 8;
     }
-    sched.hierarchical = true;
+    sched.placement = compqsim::PlacementMode::kNodeContiguous;
     sched.topology = topo;
     REQUIRE(sched.is_hierarchical());
     for (const int top_bit : {0, 1}) {
@@ -686,7 +686,6 @@ TEST_CASE("rank-contiguous StageSchedule: inverses, held counts, ordinals and wi
             sched.pivot = group_count / 2;
           }
           sched.placement = compqsim::PlacementMode::kRankContiguous;
-          sched.hierarchical = true;
           sched.topology = config.topology;
           INFO("group_count=" << group_count << " pair=" << pair << " shift=" << shift
                               << " ranks=" << ranks);
@@ -773,7 +772,6 @@ TEST_CASE("rank-contiguous placement keeps the exact GPU when the top outer bits
       sched.pivot = 4;
     }
     sched.placement = compqsim::PlacementMode::kRankContiguous;
-    sched.hierarchical = true;
     REQUIRE(sched.effective_placement() == compqsim::PlacementMode::kRankContiguous);
     for (int top_value = 0; top_value < 4; ++top_value) {
       int expected_rank = -1;

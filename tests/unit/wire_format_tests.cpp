@@ -315,7 +315,14 @@ TEST_CASE("upper bound formulas cover raw fallback and aggregation cap", "[wire]
         13 + 28 + cf::max_encoded_bytes(cf::Representation::kQuantized, 1));
   CHECK(comm::single_block_upper_bound(cf::Representation::kQuantized, 16) ==
         13 + 28 + cf::max_encoded_bytes(cf::Representation::kQuantized, 16));
-  CHECK(comm::message_upper_bound(100, cf::Representation::kRaw, 4) == 161);
+  // IPC1 single-block bound: 90 (IPC1 header) + 20 (envelope) + 9 (kind +
+  // slab offset) + 128. Mixed Device+Host packets to one dst can be IPC1
+  // encapsulated, so the message bound must cover whichever format is
+  // larger — message_upper_bound(100, Raw, 4) is IPC-bound, not wire-bound.
+  CHECK(comm::ipc_single_block_upper_bound(cf::Representation::kRaw, 4) == 90 + 20 + 9 + 128);
+  CHECK(comm::ipc_single_block_upper_bound(cf::Representation::kRaw, 4) >
+        comm::single_block_upper_bound(cf::Representation::kRaw, 4));
+  CHECK(comm::message_upper_bound(100, cf::Representation::kRaw, 4) == 90 + 20 + 9 + 128);
   CHECK(comm::message_upper_bound(4096, cf::Representation::kRaw, 4) == 4096);
 }
 

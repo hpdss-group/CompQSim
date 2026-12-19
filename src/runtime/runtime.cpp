@@ -20,10 +20,10 @@ namespace compqsim {
 // 载荷与池保留总量;触发点不变(init + 每提交安全点),失败仍归执行类 Abort。
 void check_host_budget(const Options& options,
                        std::uint64_t pending_bytes, std::uint64_t block_count) {
+  auto& manager = memory::MemoryManager::instance();
   if (options.host_memory_budget_mb == 0) {
     return;
   }
-  auto& manager = memory::MemoryManager::instance();
   const std::uint64_t meta_overhead = block_count * memory::kBlockMetaOverheadBytes;
   const auto total_required = [&] {
     const memory::HostUsage host = manager.host_usage();

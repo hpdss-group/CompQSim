@@ -450,7 +450,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
         p.layout, p.stages.front().inner,
         !masks.empty() ? masks.front() : pauli_orbit::Mask{},
         static_cast<int>(ranks), ExecutorPolicy::kRoundRobin, true,
-        limits.topology, first_mode != PlacementMode::kFlat, first_mode);
+        limits.topology, first_mode);
     offers = stage_fidelity::make_stage_offers(
         options.fidelity_error_budget, controller, first, p.stages.size(),
         compression::numeric_bound(
@@ -489,8 +489,7 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
         select_stage_placement(outer, prior, static_cast<int>(ranks), limits.topology.get());
     const auto decision = pauli_orbit::decide_stage_schedule(
         p.layout, s.inner, masks[i], static_cast<int>(ranks),
-        ExecutorPolicy::kRoundRobin, !raw, limits.topology,
-        stage_mode != PlacementMode::kFlat, stage_mode);
+        ExecutorPolicy::kRoundRobin, !raw, limits.topology, stage_mode);
     const PlacementMode actual_mode = decision.schedule.effective_placement();
     const double groups = static_cast<double>(decision.schedule.max_held_groups());
     const double share = groups / all_groups;

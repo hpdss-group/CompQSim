@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -382,11 +383,12 @@ struct SimulationResult::Impl {
   // Sparse intermediate-block query under MPI: decode on the holder rank only,
   // extract only the requested local indices, and broadcast k amplitudes instead
   // of broadcasting a full block or dense [lo, hi] span.
+  // local_at(t) 经调用方已有的位置索引直接取第 t 个查询的块内下标,
+  // 不物化中间 locals 数组(查询峰值账本无此项、分配点唯一)。
   std::vector<StateAmplitude> sparse_block_amplitudes(
-      BlockId id, const std::vector<std::uint32_t>& locals,
+      BlockId id, std::size_t k, const std::function<std::uint32_t(std::size_t)>& local_at,
       std::uint32_t lo, std::uint64_t span,
       const std::optional<orbit_alias_table::Record>* resolved = nullptr) {
-    const std::size_t k = locals.size();
     const std::uint64_t picked_bytes = k * sizeof(StateAmplitude);
     std::optional<orbit_alias_table::Record> remote_storage;
     const std::optional<orbit_alias_table::Record>* remote_ptr = resolved;
@@ -410,7 +412,7 @@ struct SimulationResult::Impl {
         picked.resize(k);
         const float gain = state.reconstruction_gain();
         for (std::size_t t = 0; t < k; ++t) {
-          const std::uint64_t j = locals[t];
+          const std::uint64_t j = local_at(t);
           const std::uint64_t i = j ^ remote.local_xor;
           const auto rotated = orbit_alias_table::rotate_alias_value(
               owner_amps[i], (remote.owner << layout.block_qubits) | i,
@@ -435,7 +437,7 @@ struct SimulationResult::Impl {
                                               query_context, lo, span);
       picked.resize(k);
       for (std::size_t t = 0; t < k; ++t) {
-        picked[t] = decoded[locals[t] - lo];
+        picked[t] = decoded[local_at(t) - lo];
       }
     } else {
       picked.reserve(k);
@@ -586,9 +588,10 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
     const std::uint64_t block_count = layout.num_blocks();
     const bool counting = !ordered && block_count <= indices.size();
     // Query-owned heap, exactly: output vector plus (for unordered requests)
-    // one position index; counting also owns one offset per block. The lease
-    // admits this peak before any allocation, and each branch allocates only
-    // these vectors.
+    // one position index; counting also owns one offset per block. The sparse
+    // path reads indices through the position index directly (no locals
+    // vector). The lease admits this peak before any allocation, and each
+    // branch allocates only these vectors.
     const std::uint64_t query_bytes =
         indices.size() * sizeof(std::complex<double>) +
         (ordered ? 0
@@ -637,13 +640,10 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
       std::optional<orbit_alias_table::Record> remote;
       if (sparse_candidate) remote = impl_->resolve_remote_alias(block);
       if (sparse_candidate && (count < span || remote.has_value())) {
-        std::vector<std::uint32_t> locals;
-        locals.reserve(count);
-        for (std::size_t cur = at; cur < end; ++cur) {
-          locals.push_back(local_of(indices[position(cur)], layout));
-        }
-        const auto picked =
-            impl_->sparse_block_amplitudes(block, locals, lo, span, &remote);
+        const auto picked = impl_->sparse_block_amplitudes(
+            block, count,
+            [&](std::size_t t) { return local_of(indices[position(at + t)], layout); }, lo,
+            span, &remote);
         for (std::size_t t = 0; at < end; ++at, ++t) {
           out[position(at)] = promote(picked[t]) * phase;
         }

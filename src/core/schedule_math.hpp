@@ -172,16 +172,9 @@ inline PlacementMode select_stage_placement(std::uint64_t outer_mask,
   return PlacementMode::kFlat;
 }
 
-inline bool stage_allows_hierarchical(std::uint64_t outer_mask,
-                                      std::uint64_t prior_inner_mask,
-                                      const ClusterTopology* topology) noexcept {
-  if (!topology || !topology->multi_node()) return false;
-  return top_bits_covered(outer_mask, prior_inner_mask,
-                          ceil_log2_int(topology->node_count));
-}
-
-// 一阶段的组调度描述(按值持有,约 40 字节):普通或配对,由
+// 一阶段的组调度描述(按值持有):普通或配对,由
 // pauli_orbit::decide_stage_schedule 依据 mask 与资格式一次性确定。
+// 布局放置只由 placement 一项表示(无派生布尔并行状态)。
 struct StageSchedule {
   std::uint64_t group_count = 0;
   std::uint64_t group_xor = 0;
@@ -189,7 +182,6 @@ struct StageSchedule {
   int ranks = 0;
   int shift = 0;
   bool pair = false;
-  bool hierarchical = false;
   std::shared_ptr<const ClusterTopology> topology;
   PlacementMode placement = PlacementMode::kFlat;
 
@@ -206,8 +198,7 @@ struct StageSchedule {
     if (placement == PlacementMode::kRankContiguous) {
       return PlacementMode::kRankContiguous;
     }
-    if ((placement == PlacementMode::kNodeContiguous ||
-         (placement == PlacementMode::kFlat && hierarchical)) &&
+    if (placement == PlacementMode::kNodeContiguous &&
         topology && topology->multi_node() && topology->ranks == ranks) {
       return PlacementMode::kNodeContiguous;
     }

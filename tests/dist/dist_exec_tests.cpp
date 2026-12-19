@@ -1326,10 +1326,10 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
   const World w = world();
   const auto info = compqsim::execution_session_info();
   const int visible = compqsim::available_device_count();
-  // HIP IPC 仅同节点 peer 可达(发现走节点内 SHARED comm);跨节点整例跳过,
-  // IPC 直连往返只在单节点多卡拓扑有定义。
-  bool capable = w.size >= 2 && visible >= 2 && info.local_rank < visible &&
-                 info.node_count == 1;
+  // 节点内 IPC + 节点间 Wire 混合验证:单节点目标走 IPC,跨节点目标
+  // 自动回落 wire(各段按 has_ipc_peer 核对 IPC 计数与落点层级),
+  // 整例不再按 node_count 跳过(多节点下 local_size-1 断言照常成立)。
+  bool capable = w.size >= 2 && visible >= 2 && info.local_rank < visible;
   capable = compqsim::communication::allreduce_and(capable);
   if (!capable) return;
   const int dev = compqsim::resolve_device_id(-1, visible, info.local_rank);
@@ -1420,7 +1420,9 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
   cfg.packing.max_blocks_per_message = 64;
   cfg.packing.max_message_bytes = std::uint64_t{16} << 20;
   compqsim::communication::MpiBlockExchange ex(cfg);
-  REQUIRE(ex.ipc_peer_count() == static_cast<std::size_t>(w.size - 1));
+  // HIP IPC 仅节点内可达:期望对端数是本节点 local_size-1,而非全局
+  // size-1(多节点下每 rank 至多与同节点 peer 建 IPC,跨节点走 wire)。
+  REQUIRE(ex.ipc_peer_count() == static_cast<std::size_t>(info.local_size - 1));
 
   // 1) kDevice -> kDevice round-trip (12 blocks > kDirectMemcpyThreshold=8).
   {
@@ -1429,13 +1431,25 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
     for (std::uint32_t i = 0; i < 12; ++i) {
       src.push_back(make_device_block(make_id(w.rank, i), 64u * 1024, seed_for(1, i)));
     }
+    const std::uint64_t ipc_before = ex.ipc_packets_sent();
     auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
     auto received = op.complete();
     REQUIRE(received.size() == 12);
-    REQUIRE(ex.ipc_packets_sent() >= 1);
+    // 发送侧看 dst:同节点 IPC 对端本轮必发 IPC 包,跨节点目标零 IPC。
+    // 接收侧看来源 pred:IPC 收到的块必为 Device 落点;wire 落点层级
+    // 由解码侧预算决定,不预设(两条判定不可混用,节点边界处分叉)。
+    if (ex.has_ipc_peer(dst)) {
+      CHECK(ex.ipc_packets_sent() - ipc_before >= 1);
+    } else {
+      CHECK(ex.ipc_packets_sent() == ipc_before);
+    }
     for (std::uint32_t i = 0; i < 12; ++i) {
       CHECK(received[i].id == make_id(pred, i));
-      check_device_pattern(received[i], seed_for(1, i));
+      if (ex.has_ipc_peer(pred)) {
+        check_device_pattern(received[i], seed_for(1, i));
+      } else {
+        check_any_tier_pattern(received[i], seed_for(1, i));
+      }
       CHECK(src[i].payload.tier == compqsim::MemoryTier::kDevice);
       check_device_pattern(src[i], seed_for(1, i));
     }
@@ -1531,6 +1545,12 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
     for (std::uint32_t i = 0; i < 4; ++i) {
       src.push_back(make_device_block(make_id(w.rank, 500 + i), 512u * 1024, seed_for(6, i)));
     }
+    // P1 regression: slab physical capacity must be admitted before
+    // allocation. Occupied device bytes already exceed the 1 MiB budget
+    // by orders of magnitude at this point, so the 2 MiB slab round has
+    // zero room and must take the wire path — the pre-fix code allocated
+    // the 4 MiB minimum slab unconditionally and sent IPC1 packets.
+    // (Net occupied-delta would be masked by receiver-side idle reclaim.)
     auto op = tight_ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
     auto received = op.complete();
     REQUIRE(received.size() == 4);
@@ -1538,6 +1558,7 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
       CHECK(received[i].id == make_id(pred, 500 + i));
       check_any_tier_pattern(received[i], seed_for(6, i));
     }
+    CHECK(tight_ex.ipc_packets_sent() == 0);
   }
 
   // 6) Multi-peer all-to-all: 12 device blocks per peer (> kDirectMemcpyThreshold)
@@ -1566,6 +1587,13 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
     auto op = ex.begin(std::move(outbound));
     auto received = op.complete();
     REQUIRE(received.size() == static_cast<std::size_t>(w.size - 1) * 12);
+    // 混合通信核对:每同节点 IPC 对端恰 1 个 IPC 包(12 块单批),
+    // 跨节点对端零 IPC 包(走 wire)。
+    std::uint64_t expected_ipc_packets = 0;
+    for (int other = 0; other < w.size; ++other) {
+      if (other != w.rank && ex.has_ipc_peer(other)) ++expected_ipc_packets;
+    }
+    CHECK(ex.ipc_packets_sent() - ipc_before == expected_ipc_packets);
     std::size_t idx = 0;
     for (int src_rank = 0; src_rank < w.size; ++src_rank) {
       if (src_rank == w.rank) continue;
@@ -1579,7 +1607,7 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
       }
     }
     REQUIRE(idx == received.size());
-    REQUIRE(ex.ipc_packets_sent() > ipc_before);
+    // IPC 包数已在上方按同节点对端数精确核对(无对端时增量为 0 合法)。
   }
 
   // 7) Oversized chunked SDMA: 40 x 1 MiB (= 40 MiB > 32 MiB rx chunk cap)
@@ -1595,10 +1623,20 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
     auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
     auto received = op.complete();
     REQUIRE(received.size() == 40);
-    REQUIRE(ex.ipc_packets_sent() > ipc_before);
+    // 发送看 dst(节点边界 rank 的 dst 跨节点时走 wire,增量合法为 0);
+    // 接收看 pred:IPC 来源必 Device 落点,wire 来源不预设层级。
+    if (ex.has_ipc_peer(dst)) {
+      CHECK(ex.ipc_packets_sent() - ipc_before >= 1);
+    } else {
+      CHECK(ex.ipc_packets_sent() == ipc_before);
+    }
     for (std::size_t i = 0; i < 40; ++i) {
       CHECK(received[i].id == make_id(pred, std::uint64_t{1000} + i));
-      check_device_pattern(received[i], seed_for(7, i));
+      if (ex.has_ipc_peer(pred)) {
+        check_device_pattern(received[i], seed_for(7, i));
+      } else {
+        check_any_tier_pattern(received[i], seed_for(7, i));
+      }
     }
   }
   // Every Block local above is scoped and destroyed: no lease leaks.

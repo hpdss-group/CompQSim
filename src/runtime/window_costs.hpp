@@ -52,8 +52,11 @@ struct StageLocalIndex {
     BlockId id = 0;
   };
 
-  std::vector<Entry> held;    // 本 rank 当前 state 持有的全部块
-  std::vector<Entry> retire;  // held 并上 alias_table 中的 alias_id(按 id 去重)
+  std::vector<Entry> held;  // 本 rank 当前 state 持有的全部块
+  // alias_table 中本 rank 不持有的 alias_id(按 id 去重后与 held 取差),
+  // 与 held 同序。退休集合 = held ∪ retire_extra,两段不相交、各 id
+  // 恰一次;held 不再整份拷贝进退休集合(Raw 模式下旧实现纯浪费一倍)。
+  std::vector<Entry> retire_extra;
 
   static StageLocalIndex build(
       const BlockGroupIterator& it, const StageSchedule& schedule,

@@ -927,26 +927,35 @@
                              hipMemcpyDeviceToDevice, stream), "copy aligned native plane output");
   }
   // The representation, wire size and (optionally) quality moments this
-  // prepared slot will actually write back, mirroring finish_prepared's
-  // branch for branch: Zero scan, multichunk native, Raw fallbacks
+  // prepared slot will actually write back. resolve_outcome is the single
+  // derivation shared by the quote path (prepared_outcome) and writeback
+  // (finish_prepared): Zero scan, multichunk native, Raw fallbacks
   // (nonfinite/unbound/invalid header/not shorter/missing preview) and
   // the certified native packet. Quote, per-block comparison, ledger
   // precheck and settlement all consume this one outcome instead of
   // re-deriving it (the former prepared_quality preview could describe a
-  // native packet that writeback then replaced with Raw).
+  // native packet that writeback then replaced with Raw). finish_prepared
+  // only materializes payloads and stats from the resolved kind/flags;
+  // it must not re-decide the representation.
   struct PreparedOutcome {
+    enum class Kind { kZero, kRaw, kNative, kMultichunkNative };
+    Kind kind = Kind::kRaw;
     compression::BlockMeta meta;
     std::size_t wire_bytes = 0;
     std::optional<compression::BlockQuality> quality;
+    int packet_index = -1;          // valid for kNative
+    bool native_attempted = false;  // length validated; compress call counted
+    bool quality_checked = false;   // measured-quality gate reached
+    bool abs_rejected = false;      // nonfinite moments flipped native to Raw
   };
 
-  PreparedOutcome prepared_outcome(std::size_t index, bool with_moments) {
-    auto& block = prepared[index];
-    if (block.external)
-      throw std::logic_error("compqsim: externally provided slot has no generic outcome");
-    if (!block.has_scan)
-      throw std::logic_error("compqsim: prepared outcome requires a completed scan");
-    const auto& scan = block.scan;
+  // Single derivation for quote and writeback. `scan` is supplied by the
+  // caller: the quote path requires a completed prepare scan (and signals
+  // its absence with nullopt at the public layer), while finish_prepared
+  // scans on demand. No outcome is cached on the block: resolvers read
+  // current block fields, so prepare-time field resets cannot go stale.
+  PreparedOutcome resolve_outcome(PreparedBlock& block, std::size_t index,
+                                  bool with_moments, const Reduction& scan) {
     PreparedOutcome out;
     const auto finish_outcome = [&] {
       out.wire_bytes = compression::envelope_header_size(out.meta) + out.meta.payload_len;
@@ -964,6 +973,7 @@
       return finish_outcome();
     };
     if (scan.flags[2] == 0 && scan.flags[3] == 0) {
+      out.kind = PreparedOutcome::Kind::kZero;
       out.meta.representation = compqsim::compression::Representation::kZero;
       out.meta.amplitude_count = std::uint32_t(n);
       out.meta.params = compression::ZeroParams{};
@@ -972,6 +982,7 @@
     }
     if (multichunk) {
       if (!block.multichunk_native) return raw_outcome();
+      out.kind = PreparedOutcome::Kind::kMultichunkNative;
       out.meta.representation = codec;
       out.meta.amplitude_count = std::uint32_t(n);
       out.meta.payload_len = block.multichunk_length;
@@ -989,6 +1000,7 @@
     const auto length = slot.lengths[std::size_t(packet_index)];
     if (!length || length > packets.bytes)
       throw std::runtime_error("compqsim: invalid native batch packet length");
+    out.native_attempted = true;
     const bool shorter = length + compression::kInterleavedParamsBytes < n * sizeof(float2);
     if (!block.quality_ready) {
       if (shorter)
@@ -996,13 +1008,29 @@
       return raw_outcome();
     }
     const auto& measured = block.quality;
-    if (measured.moments.nonfinite || !shorter) return raw_outcome();
+    out.quality_checked = true;
+    if (measured.moments.nonfinite) {
+      out.abs_rejected = true;
+      return raw_outcome();
+    }
+    if (!shorter) return raw_outcome();
+    out.kind = PreparedOutcome::Kind::kNative;
+    out.packet_index = packet_index;
     out.meta.representation = codec;
     out.meta.amplitude_count = std::uint32_t(n);
     out.meta.payload_len = std::uint32_t(length);
     out.meta.params = compression::InterleavedParams{double(eb)};
     if (with_moments) out.quality = measured;
     return finish_outcome();
+  }
+
+  PreparedOutcome prepared_outcome(std::size_t index, bool with_moments) {
+    auto& block = prepared[index];
+    if (block.external)
+      throw std::logic_error("compqsim: externally provided slot has no generic outcome");
+    if (!block.has_scan)
+      throw std::logic_error("compqsim: prepared outcome requires a completed scan");
+    return resolve_outcome(block, index, with_moments, block.scan);
   }
 
   PlanarEncodeResult raw_cached(ConstComplexView input, PlanarEncodeStats stats,
@@ -1066,17 +1094,24 @@
     auto started = Clock::now();
     const auto scan = block.has_scan ? block.scan : scan_exact_input(input);
     stats.validation_ms += elapsed_ms(started);
-    if (scan.flags[2] == 0 && scan.flags[3] == 0) {
+    // Single derivation shared with the quote path; below only payload
+    // materialization and stats happen. The scan fallback above preserves
+    // finish's scan-on-demand tolerance (the quote path refuses instead).
+    const auto outcome = resolve_outcome(block, next_prepared - 1, false, scan);
+    if (outcome.native_attempted) ++stats.native_compress_calls;
+    if (outcome.quality_checked) stats.prepared_quality = true;
+    if (outcome.abs_rejected) stats.abs_rejected = true;
+    if (outcome.kind == PreparedOutcome::Kind::kZero) {
       // The scan has checked that every input component is bitwise +0.
       PlanarEncodeResult result;
-      result.meta.representation = compqsim::compression::Representation::kZero;
-      result.meta.amplitude_count = std::uint32_t(n);
-      result.meta.params = compression::ZeroParams{};
+      result.meta = outcome.meta;
       result.stats = stats;
       return result;
     }
-    if (multichunk) {
-      if (!block.multichunk_native) return raw_cached(input, stats, block);
+    if (outcome.kind == PreparedOutcome::Kind::kRaw) {
+      return raw_cached(input, stats, block);
+    }
+    if (outcome.kind == PreparedOutcome::Kind::kMultichunkNative) {
       // Batched windows assembled their subpacket streams in the batch
       // slots; concatenate them behind the chunk directory in the shared
       // payload buffer now (the caller persists before the next block).
@@ -1130,10 +1165,7 @@
         checked(hipStreamSynchronize(stream), "finish batched multichunk assembly");
       }
       PlanarEncodeResult result;
-      result.meta.representation = codec;
-      result.meta.amplitude_count = std::uint32_t(n);
-      result.meta.payload_len = block.multichunk_length;
-      result.meta.params = compression::InterleavedParams{double(block.multichunk_bound)};
+      result.meta = outcome.meta;
       result.device_payload = generic_payload.data;
       result.quality = block.quality;
       stats.native_compress_calls = 1;
@@ -1144,42 +1176,12 @@
       return result;
     }
 
-    float eb = 0.0f;
-    if (scan.flags[0] || scan.flags[1] || !normalize_bound(block.bound, eb))
-      return raw_cached(input, stats, block);
-    const auto index = block.packet_index;
-    if (index < 0 || block.packet_check.invalid_header) {
-      return raw_cached(input, stats, block);
-    }
-
-    const auto& slot = prepared_slot();
-    const auto length = slot.lengths[index];
-    if (!length || length > packets.bytes)
-      throw std::runtime_error("compqsim: invalid native batch packet length");
-    ++stats.native_compress_calls;
-    const bool shorter = length + compression::kInterleavedParamsBytes < n * sizeof(float2);
-    if (!block.quality_ready) {
-      if (shorter)
-        throw std::logic_error("compqsim: prepared native packet is missing its certified preview");
-      return raw_cached(input, stats, block);
-    }
-    started = Clock::now();
-    stats.prepared_quality = true;
-    const auto& measured = block.quality;
-    stats.validation_ms += elapsed_ms(started);
-    if (measured.moments.nonfinite) {
-      stats.abs_rejected = true;
-      return raw_cached(input, stats, block);
-    }
-    if (!shorter) return raw_cached(input, stats, block);
-
+    // Only the certified native packet reaches here; its meta, packet
+    // index and stats flags were all decided by resolve_outcome above.
     PlanarEncodeResult result;
-    result.meta.representation = codec;
-    result.meta.amplitude_count = std::uint32_t(n);
-    result.meta.payload_len = std::uint32_t(length);
-    result.meta.params = compression::InterleavedParams{double(eb)};
-    result.device_payload = slot.packet(index);
-    result.quality = measured;
+    result.meta = outcome.meta;
+    result.device_payload = prepared_slot().packet(outcome.packet_index);
+    result.quality = block.quality;
     stats.native_streams = 1;
     result.stats = stats;
     compression::validate_block_meta(result.meta);

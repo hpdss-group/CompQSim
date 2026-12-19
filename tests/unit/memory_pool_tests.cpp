@@ -318,6 +318,29 @@ TEST_CASE("reclaim idle releases only unleased buffers", "[memory]") {
   mgr.reclaim_idle();
 }
 
+// P1 regression: window admission credits idle slots at Raw block capacity
+// while encode allocates by compressed payload length. Host best-fit must
+// reuse the already-counted large idle slot for the smaller payload;
+// exact-match allocation stacked a new slot on top of the retained idle
+// capacity and the execution peak exceeded the admitted Host budget.
+TEST_CASE("host allocation reuses larger idle slot for smaller payload", "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  mgr.reclaim_idle();
+  constexpr std::uint64_t kMiB = 1024 * 1024;
+  const BufferHandle warm = mgr.allocate_payload(kMiB, MemoryTier::kHost);
+  mgr.release_payload(warm);  // 1 MiB idle retained (already counted, non-fresh)
+
+  const BufferHandle h = mgr.allocate_payload(128 * 1024, MemoryTier::kHost);
+  CHECK(h.capacity == kMiB);  // large slot reused — no new physical slot
+  const mem::Accounting during = mgr.global_accounting(MemoryTier::kHost);
+  CHECK(during.reserved_in_use == kMiB);
+  CHECK(during.reserved_idle_retained == 0);
+
+  mgr.release_payload(h);
+  mgr.reclaim_idle();
+  CHECK(mgr.global_accounting(MemoryTier::kHost).reserved_idle_retained == 0);
+}
+
 TEST_CASE("compressed block is a move-only lease holder", "[memory]") {
   auto& mgr = mem::MemoryManager::instance();
   const mem::Accounting before = mgr.global_accounting(MemoryTier::kHost);

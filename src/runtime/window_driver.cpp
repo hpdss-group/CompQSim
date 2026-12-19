@@ -133,7 +133,7 @@ StageOwnerPricing price_stage_owners(
     }
   }
   if (options.host_memory_budget_mb != 0 && !pricing.requests.empty()) {
-    const std::uint64_t envelope = communication::kAliasEnvelopeBytes;
+    const std::uint64_t envelope = communication::kPacketBlockOverheadBytes;
     // Options.representation 经校验仅 native/raw,二者编码上界恒为整块字节数。
     const std::uint64_t cap = layout.block_bytes();
     std::uint64_t increment = 0;
@@ -181,7 +181,7 @@ StagePreparation prepare_stage(
     const Options& options,
     const pauli_orbit::Mask& orbit_mask, ExecutorPolicy policy,
     std::chrono::steady_clock::time_point& stage_start,
-    const std::shared_ptr<const ClusterTopology>& topology, bool allow_hierarchical,
+    const std::shared_ptr<const ClusterTopology>& topology,
     PlacementMode placement = PlacementMode::kFlat) {
   const Stage& stage = plan.stages[si];
   const std::uint32_t b = plan.layout.block_qubits;
@@ -191,7 +191,7 @@ StagePreparation prepare_stage(
   // 调度决策全模式恒计算(分布与切片几何需要);Trial 仅 NativeLossy 允许。
   prepared.decision = pauli_orbit::decide_stage_schedule(
       plan.layout, stage.inner, orbit_mask, R, policy,
-      native_codec && !proposal.exact, topology, allow_hierarchical, placement);
+      native_codec && !proposal.exact, topology, placement);
   // Probe the certified stage quote before mode selection. When the
   // envelope cannot be constructed at this budget, run the exact stage
   // instead: delta (the cumulative loss limit) is retained and only tau is
@@ -226,7 +226,7 @@ StagePreparation prepare_stage(
         proposal.tau = 0.0;
         prepared.decision = pauli_orbit::decide_stage_schedule(
             plan.layout, stage.inner, orbit_mask, R, policy, false, topology,
-            allow_hierarchical, placement);
+            placement);
         prepared.stage_bmax =
             stage_block_bound(plan.layout, stage.inner, prepared.decision.schedule);
         prepared.stage_numeric_bound =
@@ -450,10 +450,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
         ~stage_inner_mask;
     const PlacementMode placement =
         select_stage_placement(stage_outer_mask, prior_inner, R, stage_topology.get());
-    const bool allow_hierarchical = (placement != PlacementMode::kFlat);
     StagePreparation prepared = prepare_stage(
         plan, si, R, me, native_codec, controller, options, orbit_mask,
-        scheduler.policy(), stage_start, stage_topology, allow_hierarchical, placement);
+        scheduler.policy(), stage_start, stage_topology, placement);
     auto next_distribution =
         StageDistribution(plan.layout, stage.inner, prepared.decision.schedule);
     auto& proposal = prepared.proposal;

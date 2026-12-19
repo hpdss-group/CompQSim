@@ -17,6 +17,7 @@
 #include "build_config.hpp"
 #include "memory/memory_manager.hpp"
 #include "communication/mpi_internal.hpp"
+#include "communication/wire_format.hpp"
 #include "compqsim/execution_session.hpp"
 #include "communication/mpi_session.hpp"
 #include "spin_backoff.hpp"
@@ -46,7 +47,9 @@ constexpr std::uint16_t kIpcWireVersion = 1;
 // Tag layout: wire [7,10], desc [11,14], ipc_ack [15,18], sparse [20,27].
 constexpr std::uint64_t kMinIpcSlabBytes = std::uint64_t{4} << 20;  // 4 MiB
 constexpr std::uint64_t kMaxDoublingSlabBytes = std::uint64_t{64} << 20;  // 64 MiB
-constexpr std::size_t kIpcHeaderBytes = 90;
+// 包头尺寸的唯一定义在 wire_format.hpp(kIpcPacketHeaderSize),本文件封包
+// 与 ipc_single_block_upper_bound 共用,杜绝两套协议各自计算长度。
+constexpr std::size_t kIpcHeaderBytes = kIpcPacketHeaderSize;
 constexpr std::uint8_t kIpcKindEmpty = 0;
 constexpr std::uint8_t kIpcKindSlab = 1;
 constexpr std::uint8_t kIpcKindInlineHost = 2;
@@ -222,16 +225,13 @@ struct MpiBlockExchange::State {
   std::map<int, PeerSendSlab> send_slabs;
   std::map<int, RemoteIpcMap> remote_maps;
   std::string ipc_ledger_key;
-
-  void update_ipc_device_ledger() {
-    if (cfg.device_id < 0) return;
-    std::uint64_t total = 0;
-    for (const auto& [peer, slab] : send_slabs) {
-      (void)peer;
-      total += slab.capacity + slab.retired_cap;
-    }
-    memory::MemoryManager::instance().note_external_device_usage(cfg.device_id,
-                                                                  ipc_ledger_key, total);
+  // slab 物理容量(分配/释放/登记)统一经 MemoryManager 的
+  // try_allocate_ipc_slab/release_ipc_slab(key = ipc_ledger_key),
+  // 本地状态只保留指针/容量/代次,不再自行汇总台账。
+  // 工作区预算逐操作显式传递(本交换器 cfg),不经任何全局绑定状态:
+  // 多交换器共存时互不污染。
+  ScratchBudget scratch_budget() const {
+    return {cfg.device_memory_budget_mb, cfg.host_memory_budget_mb};
   }
 };
 
@@ -437,7 +437,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
           if (ex->cfg.device_id >= 0 && alloc != nullptr) {
             blocks = decode_message_to_tier(in.buffer.data(), in.buffer.size(),
                                             ex->cfg.device_id,
-                                            ex->cfg.device_memory_budget_mb);
+                                            ex->cfg.device_memory_budget_mb,
+                                            ex->cfg.host_memory_budget_mb);
           } else {
             blocks = decode_message(in.buffer.data(), in.buffer.size());
           }
@@ -574,7 +575,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         }
         if (!dev_scatter_items.empty()) {
           alloc->scatter_d2d(rmap.ptr, total_slab_bytes, dev_scatter_items.data(),
-                             dev_scatter_items.size(), /*remote_slab=*/true);
+                             dev_scatter_items.size(), /*remote_slab=*/true,
+                             ex->scratch_budget());
           any_ipc_scatter = true;
         }
         for (const HostSpill& spill : host_spill_items) {
@@ -583,7 +585,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
           std::byte* dst_ptr =
               manager.host_write(pkt_blocks[spill.block_index].payload, spill.payload_len);
           const memory::GatherItem spill_item{src_ptr, 0, spill.payload_len};
-          alloc->gather_d2h_batch(dst_ptr, &spill_item, 1);
+          alloc->gather_d2h_batch(dst_ptr, &spill_item, 1, ex->scratch_budget());
           compression::validate_host_block_payload(
               pkt_blocks[spill.block_index].meta,
               manager.host_read(pkt_blocks[spill.block_index].payload, spill.payload_len),
@@ -591,7 +593,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         }
         if (!inline_h2d_items.empty()) {
           alloc->scatter_h2d_batch(in.buffer.data(), inline_h2d_items.data(),
-                                   inline_h2d_items.size());
+                                   inline_h2d_items.size(), ex->scratch_budget());
         }
         received.insert(received.end(), std::make_move_iterator(pkt_blocks.begin()),
                         std::make_move_iterator(pkt_blocks.end()));
@@ -622,17 +624,17 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
 
       // Retired slabs are free only now: every peer has acked that its scatter
       // (and sync_copy_stream above) finished reading the previous generation.
-      bool freed_any = false;
+      // 释放经 MemoryManager 同步注销登记(物理释放与台账同一出口)。
       for (int dst : ipc_sent_peers) {
         auto it = ex->send_slabs.find(dst);
         if (it != ex->send_slabs.end() && it->second.retired_ptr != nullptr) {
-          if (alloc != nullptr) alloc->free_ipc_buffer(it->second.retired_ptr);
+          memory::MemoryManager::instance().release_ipc_slab(
+              ex->cfg.device_id, ex->ipc_ledger_key, it->second.retired_cap,
+              it->second.retired_ptr);
           it->second.retired_ptr = nullptr;
           it->second.retired_cap = 0;
-          freed_any = true;
         }
       }
-      if (freed_any) ex->update_ipc_device_ledger();
     } catch (...) {
       // Ack requests may be in flight (or a peer may be waiting for our ack):
       // unwinding with dangling MPI state is unrecoverable, matching the
@@ -766,17 +768,20 @@ MpiBlockExchange::~MpiBlockExchange() {
         for (auto& [peer, slab] : st_->send_slabs) {
           (void)peer;
           try {
-            if (slab.ptr != nullptr) alloc->free_ipc_buffer(slab.ptr);
+            if (slab.ptr != nullptr)
+              memory::MemoryManager::instance().release_ipc_slab(
+                  st_->cfg.device_id, st_->ipc_ledger_key, slab.capacity, slab.ptr);
           } catch (...) {
           }
           try {
-            if (slab.retired_ptr != nullptr) alloc->free_ipc_buffer(slab.retired_ptr);
+            if (slab.retired_ptr != nullptr)
+              memory::MemoryManager::instance().release_ipc_slab(
+                  st_->cfg.device_id, st_->ipc_ledger_key, slab.retired_cap,
+                  slab.retired_ptr);
           } catch (...) {
           }
         }
       }
-      memory::MemoryManager::instance().note_external_device_usage(
-          st_->cfg.device_id, st_->ipc_ledger_key, 0);
     }
   } catch (...) {
   }
@@ -785,6 +790,9 @@ MpiBlockExchange::~MpiBlockExchange() {
 int MpiBlockExchange::rank() const { return st_->rank; }
 int MpiBlockExchange::size() const { return st_->size; }
 std::size_t MpiBlockExchange::ipc_peer_count() const { return st_->ipc_peers.size(); }
+bool MpiBlockExchange::has_ipc_peer(int rank) const {
+  return st_->ipc_peers.count(rank) > 0;
+}
 std::uint64_t MpiBlockExchange::ipc_packets_sent() const { return st_->ipc_packets_sent; }
 
 ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) {
@@ -874,32 +882,45 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
           }
         }
         auto& slab = st_->send_slabs[dst];
-        if (slab.capacity < total_slab_bytes) {
-          const std::uint64_t new_cap =
+        const std::size_t meta_bytes = gather_items.size() * sizeof(memory::GatherItem);
+        if (slab.capacity >= total_slab_bytes &&
+            !manager.admit_ipc_scratch(st_->cfg.device_id, st_->scratch_budget(),
+                                       meta_bytes)) {
+          // slab 复用不等于工作区够用:大条目数轮的 gather meta 可能需
+          // 扩容。提交 gather 前预检本轮峰值,不足即回落 wire —— gather
+          // 中途不得因 meta 扩容抛错留下半开交换轮。
+          use_ipc = false;
+        }
+        if (use_ipc && slab.capacity < total_slab_bytes) {
+          const std::uint64_t desired_cap =
               total_slab_bytes > kMaxDoublingSlabBytes
                   ? total_slab_bytes
                   : std::max({total_slab_bytes, slab.capacity * 2, kMinIpcSlabBytes});
+          // slab 预算检查、峰值共存与登记统一在 MemoryManager:当前占用
+          // 已含旧 slab(扩容后转 retired 至 ACK 返回)与其他 peer 台账,
+          // 并预留本轮发送侧 gather meta 扩容峰值。拒绝返回空指针 ——
+          // 本轮该目标回落普通 wire 路径,禁止先分配再事后登记超预算。
+          std::uint64_t cap_out = 0;
           memory::IpcMemHandle new_handle{};
-          void* new_ptr = nullptr;
-          try {
-            new_ptr = alloc->allocate_ipc_buffer(new_cap, new_handle);
-          } catch (const memory::DeviceOOMError&) {
-            use_ipc = false;  // Tight device memory: fall back to the wire path.
-          }
-          if (use_ipc) {
+          void* new_ptr = manager.try_allocate_ipc_slab(
+              st_->cfg.device_id, st_->scratch_budget(), st_->ipc_ledger_key,
+              total_slab_bytes, desired_cap, meta_bytes, cap_out, new_handle);
+          if (new_ptr == nullptr) {
+            use_ipc = false;
+          } else {
             if (slab.ptr != nullptr) {
               slab.retired_ptr = slab.ptr;
               slab.retired_cap = slab.capacity;
             }
             slab.ptr = new_ptr;
-            slab.capacity = new_cap;
+            slab.capacity = cap_out;
             ++slab.generation;
             slab.handle = new_handle;
-            st_->update_ipc_device_ledger();
           }
         }
         if (use_ipc) {
-          alloc->gather_d2d(slab.ptr, gather_items.data(), gather_items.size());
+          alloc->gather_d2d(slab.ptr, gather_items.data(), gather_items.size(),
+                            st_->scratch_budget());
           any_ipc_gather = true;
           // Every packet for dst carries the same (generation, handle, total).
           std::vector<std::vector<std::byte>> ipc_packets;
@@ -939,7 +960,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
           continue;
         }
       }
-      auto packets = pack_blocks(blocks, st_->cfg.packing);
+      auto packets = pack_blocks(blocks, st_->cfg.packing, st_->scratch_budget());
       if (packets.empty()) continue;
       auto& dst_packets = per_dst[dst];
       dst_packets.insert(dst_packets.end(), std::make_move_iterator(packets.begin()),

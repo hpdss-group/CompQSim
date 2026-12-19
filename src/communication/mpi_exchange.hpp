@@ -22,6 +22,7 @@ class MpiBlockExchange final : public BlockExchange {
   int rank() const override;
   int size() const override;
   std::size_t ipc_peer_count() const;
+  bool has_ipc_peer(int rank) const;
   std::uint64_t ipc_packets_sent() const;
 
   // 开启一次交换(集体:打包 + Alltoall/Alltoallv 描述协商 + 本地校验),

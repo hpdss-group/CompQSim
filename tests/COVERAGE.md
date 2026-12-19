@@ -189,9 +189,11 @@ MaxAbsScanner 协议与 NaN 标志、交错分量。装配层（memset 0、Raw �
   (缓存窗口重复使用已耗额度)、R3 失败(容量类 OOM 未进恢复)由
   `unit/memory_admission_contract_tests.cpp`
   17 用例承载(FakeAllocator 注入,反例输入沿自探索轮;计数恒等式仅约束
-  正常返回路径);受限 best-fit(≤2×)契约由同文件 B1-B6 承载(恰好 2× 可借、超 2×
-  不借、精确优先、跨设备不借、准入-租出一致、变尺寸连续生命周期配额
-  不变量),真机窗口定向审计(b17 2MiB 槽借 b16 1MiB 输出 + 旧 Result
+  正常返回路径);两级 best-fit(一线 ≤2× 恒借、余量不足时二级复用已入账
+  大槽)契约由同文件 B1-B6 与"tight device budget"回归承载(恰好 2× 可借、
+  常规路径超 2× 不借、紧预算兑现 Raw 准入槽、精确优先、跨设备不借、
+  准入-租出一致、变尺寸连续生命周期配额不变量),IPC slab 峰值准入与
+  工作区扩容峰值由同文件 slab/scratch 回归承载,真机窗口定向审计(b17 2MiB 槽借 b16 1MiB 输出 + 旧 Result
   共存,双向断言不超卖/不误拒)由 `memory_device_tests.cpp` "best-fit
   borrow across block sizes" 承载。真机边界由 `memory_device_tests.cpp` "incompatible idle
   under tight user budget"(配额不被物理突破)与 "external registration

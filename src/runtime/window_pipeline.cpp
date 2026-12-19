@@ -561,10 +561,16 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       // SourceRetirement still holds owners needed by later aliases.
       const auto retire_inputs = [&] {
         if (local_ptr != nullptr) {
-          const auto retire_range = StageLocalIndex::range(
-              local_ptr->retire, window.visit_begin(), window.visit_end());
-          for (std::size_t k = retire_range.first; k < retire_range.second; ++k)
-            source_retirement->consume(local_ptr->retire[k].id);
+          // Retire set = held ∪ retire_extra (disjoint, each id once).
+          // Consume is order-independent across the two segments:
+          // retire_if_done defers an owner with outstanding alias reads
+          // and re-checks when the alias consume lands (either order).
+          for (const auto* entries : {&local_ptr->held, &local_ptr->retire_extra}) {
+            const auto seg = StageLocalIndex::range(
+                *entries, window.visit_begin(), window.visit_end());
+            for (std::size_t k = seg.first; k < seg.second; ++k)
+              source_retirement->consume((*entries)[k].id);
+          }
           return;
         }
         for (std::uint64_t i = 0; i < window.group_count(); ++i) {

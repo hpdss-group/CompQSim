@@ -1118,47 +1118,61 @@ TEST_CASE("TrafficCache checkpoints and prior-keyed quotes match uncached evalua
 #endif
 }
 
-TEST_CASE("stage_allows_hierarchical requires the top outer bits in prior inner",
+TEST_CASE("placement selection requires the top outer bits in prior inner",
           "[planner][hierarchical]") {
   using compqsim::ClusterTopology;
+  using compqsim::PlacementMode;
   const auto bit = [](unsigned b) { return std::uint64_t{1} << b; };
   const std::uint64_t all = ~std::uint64_t{0};
   const std::uint64_t outer = bit(5) | bit(3) | bit(1);
 
-  CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, all, nullptr));
-
+  // Rank-contiguous selection is topology-independent: with all top outer
+  // bits already touched it wins even without a topology.
+  CHECK(compqsim::select_stage_placement(outer, all, 8, nullptr) ==
+        PlacementMode::kRankContiguous);
   const auto single = std::make_shared<const ClusterTopology>(
       ClusterTopology::single_node(8));
-  CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, all, single.get()));
+  CHECK(compqsim::select_stage_placement(outer, all, 8, single.get()) ==
+        PlacementMode::kRankContiguous);
 
-  {  // Two nodes: m = ceil(log2(2)) = 1, only the top outer bit (5) matters.
+  {  // Two nodes, 8 ranks: rank branch needs {5,3,1}, node branch only {5}.
     const auto topo = std::make_shared<const ClusterTopology>(
         ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1}));
     REQUIRE(topo->multi_node());
-    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, 0, topo.get()));
-    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, bit(3) | bit(1), topo.get()));
-    CHECK(compqsim::stage_allows_hierarchical(outer, bit(5), topo.get()));
-    CHECK(compqsim::stage_allows_hierarchical(outer, all, topo.get()));
+    CHECK(compqsim::select_stage_placement(outer, 0, 8, topo.get()) == PlacementMode::kFlat);
+    CHECK(compqsim::select_stage_placement(outer, bit(3) | bit(1), 8, topo.get()) ==
+          PlacementMode::kFlat);
+    CHECK(compqsim::select_stage_placement(outer, bit(5), 8, topo.get()) ==
+          PlacementMode::kNodeContiguous);
+    CHECK(compqsim::select_stage_placement(outer, all, 8, topo.get()) ==
+          PlacementMode::kRankContiguous);
   }
-  {  // Three nodes: m = ceil(log2(3)) = 2, the top two outer bits (5 and 3).
+  {  // Three nodes, 6 ranks: rank branch needs 3 outer bits, node branch {5,3}.
     const auto topo = std::make_shared<const ClusterTopology>(
         ClusterTopology::from_rank_nodes({0, 0, 1, 1, 1, 2}));
     REQUIRE(topo->multi_node());
-    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, 0, topo.get()));
-    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, bit(5), topo.get()));
-    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer, bit(3) | bit(1), topo.get()));
-    CHECK(compqsim::stage_allows_hierarchical(outer, bit(5) | bit(3), topo.get()));
-    // Fewer outer bits than m can never cover the top m bits.
-    CHECK_FALSE(compqsim::stage_allows_hierarchical(bit(5), all, topo.get()));
+    CHECK(compqsim::select_stage_placement(outer, 0, 6, topo.get()) == PlacementMode::kFlat);
+    CHECK(compqsim::select_stage_placement(outer, bit(5), 6, topo.get()) ==
+          PlacementMode::kFlat);
+    CHECK(compqsim::select_stage_placement(outer, bit(3) | bit(1), 6, topo.get()) ==
+          PlacementMode::kFlat);
+    CHECK(compqsim::select_stage_placement(outer, bit(5) | bit(3), 6, topo.get()) ==
+          PlacementMode::kNodeContiguous);
+    // Fewer outer bits than either branch needs can never cover the top bits.
+    CHECK(compqsim::select_stage_placement(bit(5), all, 6, topo.get()) ==
+          PlacementMode::kFlat);
   }
-  {  // Four nodes: m = ceil(log2(4)) = 2.
+  {  // Four nodes, 8 ranks: node branch needs top two outer bits {6,4}.
     const auto topo = std::make_shared<const ClusterTopology>(
         ClusterTopology::from_rank_nodes({0, 0, 1, 1, 2, 2, 3, 3}));
     REQUIRE(topo->multi_node());
     const std::uint64_t outer4 = bit(6) | bit(4) | bit(2);
-    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer4, bit(6), topo.get()));
-    CHECK_FALSE(compqsim::stage_allows_hierarchical(outer4, bit(4) | bit(2), topo.get()));
-    CHECK(compqsim::stage_allows_hierarchical(outer4, bit(6) | bit(4), topo.get()));
+    CHECK(compqsim::select_stage_placement(outer4, bit(6), 8, topo.get()) ==
+          PlacementMode::kFlat);
+    CHECK(compqsim::select_stage_placement(outer4, bit(4) | bit(2), 8, topo.get()) ==
+          PlacementMode::kFlat);
+    CHECK(compqsim::select_stage_placement(outer4, bit(6) | bit(4), 8, topo.get()) ==
+          PlacementMode::kNodeContiguous);
   }
 }
 

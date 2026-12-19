@@ -28,8 +28,8 @@ using namespace compqsim;
 namespace mem = memory;
 
 std::uint64_t envelope_bytes() {
-  return communication::kMessageHeaderSize + compression::kEnvelopePrefixSize +
-         compression::kOrbitAliasParamsBytes;
+  // 生产口径:两线格式统一的单块包开销上界(wire_format.hpp)。
+  return communication::kPacketBlockOverheadBytes;
 }
 
 using compqsim::test::raw_meta;
@@ -327,7 +327,7 @@ TEST_CASE("stage owner pricing classifies local refs and charges remote fetches"
           compression::representation_for_options_codec(options.codec), 2),
       layout.block_bytes());
   CHECK(pricing.increment ==
-        owner_transfer_charge(cap, communication::kAliasEnvelopeBytes, true, false));
+        owner_transfer_charge(cap, communication::kPacketBlockOverheadBytes, true, false));
   CHECK(pricing.error.empty());
 
   // 无 Host 预算时不计价(增量恒 0),分类不变。
@@ -426,6 +426,44 @@ TEST_CASE("stage local index sparse scans match full scans", "[window-costs]") {
       }
     }
   }
+}
+
+TEST_CASE("stage local index retire set is held plus alias-only extras",
+          "[window-costs]") {
+  const StateLayout layout(6, 2);
+  const BlockGroupIterator it(layout, {2});
+  const auto sched = ordinary_stage_schedule(it.group_count(), 2, ExecutorPolicy::kRoundRobin);
+  // 本 rank 持有 {1,5,9};alias 表含已持有(5,重复项)、未持有(7,3)与重复(7)。
+  CompressedState state = make_state(layout, 0, 2, 5, {1, 5, 9});
+  const std::vector<std::pair<BlockId, BlockId>> alias_table{
+      {5, 1}, {7, 5}, {3, 9}, {7, 5}};
+
+  const auto idx = StageLocalIndex::build(it, sched, state, &alias_table);
+  REQUIRE(idx.held.size() == 3);
+  // 退休集合 = held ∪ {7,3}:尾段恰是 alias-only 差集(去重后 2 项),
+  // 与 held 不交;旧实现整份拷贝 held 进 retire 的浪费已消除。
+  REQUIRE(idx.retire_extra.size() == 2);
+  std::set<BlockId> union_ids;
+  for (const auto& e : idx.held) CHECK(union_ids.insert(e.id).second);
+  for (const auto& e : idx.retire_extra) CHECK(union_ids.insert(e.id).second);
+  CHECK(union_ids == std::set<BlockId>{1, 3, 5, 7, 9});
+  // 两段各自按 (visit,slot,id) 升序:range() 的二分前提成立。
+  const auto sorted = [](const std::vector<StageLocalIndex::Entry>& v) {
+    return std::is_sorted(v.begin(), v.end(),
+                          [](const StageLocalIndex::Entry& a,
+                             const StageLocalIndex::Entry& b) {
+                            if (a.visit != b.visit) return a.visit < b.visit;
+                            if (a.slot != b.slot) return a.slot < b.slot;
+                            return a.id < b.id;
+                          });
+  };
+  CHECK(sorted(idx.held));
+  CHECK(sorted(idx.retire_extra));
+
+  // 无 alias 表:尾段为空,退休集合退化为 held 本身(不拷贝)。
+  const auto plain = StageLocalIndex::build(it, sched, state);
+  CHECK(plain.held.size() == 3);
+  CHECK(plain.retire_extra.empty());
 }
 
 #endif  // COMPQSIM_TESTS_HAS_MPI

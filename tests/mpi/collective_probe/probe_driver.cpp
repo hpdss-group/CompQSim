@@ -8,11 +8,14 @@
 //                 推导 + 调用清单独立得出,不以实测反填。
 //
 // 期望表口径 = 正式路径(契约检查/统计均关闭):
-//   simulate(budget==0): 每窗口 1 次交换 × (Alltoall + Alltoallv) 描述
-//     协商;窗口本身无 Allreduce/Allgather/Bcast;窗口数 W = Σ_stages ceil(组数/R)
-//     (budget==0 直接采用候选窗口,候选 = min(剩余组数, R))。单 rank 无需空交换描述。
-//     simulate 固定开销 5 次 Allreduce = 启动校验 4 次(MIN/AND/MIN/MAX)
-//     + Raw 门命中计数打包 SUM 1 次(每构建都做,见 distributed_simulator)。
+//   simulate: 每窗口 1 次交换,描述协商为稀疏 NBX 点对点(Issend/Improbe,
+//     不经集体)+ 恰 1 次 MPI_Ibarrier 收尾同步;窗口本身无
+//     Alltoall/Alltoallv(探针保留拦截并断言零次,防回退)。窗口数
+//     W = Σ_stages ceil(组数/R)(budget==0 直接采用候选窗口,候选 =
+//     min(剩余组数, R))。交换器构造时另有节点内 IPC 发现 2 次 Allgather
+//     (仅 size>1 且已绑定设备)。simulate 固定开销 5 次 Allreduce =
+//     启动校验 4 次(MIN/AND/MIN/MAX)+ Raw 门命中计数打包 SUM 1 次
+//     (每构建都做,见 distributed_simulator)。
 //   simulate(budget 充足): 每窗口额外 MIN(宽度) + AND(预取) 两次 Allreduce。
 //   冷单块 amplitude: owner 解码 + 振幅 Bcast(长度+数据)= 2 次 Bcast,
 //     位精确不经算术。
@@ -54,7 +57,6 @@ unsigned long long compqsim_probe_count(int kind);
 int compqsim_probe_sequence_length();
 int compqsim_probe_entry(int i, int* kind, int* op_code, int* datatype_size,
                          int* count, int* root);
-int compqsim_probe_alltoallv_peer(int i, int peer, int* send_count, int* recv_count);
 }
 
 using compqsim::Circuit;
@@ -65,9 +67,8 @@ using C = std::complex<double>;
 namespace {
 
 constexpr int kKindAllreduce = 0;
-constexpr int kKindAlltoallv = 2;
-const char* const kKindNames[5] = {"allreduce", "alltoall", "alltoallv", "allgather",
-                                   "bcast"};
+const char* const kKindNames[6] = {"allreduce", "alltoall", "alltoallv", "allgather",
+                                   "bcast", "ibarrier"};
 
 // 固定场景电路(与 dist_exec_tests 同型,种子固定 → 各 rank 构造一致)。
 Circuit layered_circuit() {
@@ -133,33 +134,33 @@ std::uint64_t derive_windows(const Circuit& circuit, const Options& options, int
 int g_rank = 0;
 
 struct Counts {
-  unsigned long long v[5];
+  unsigned long long v[6];
 };
 
 Counts snapshot() {
   Counts c;
-  for (int k = 0; k < 5; ++k) {
+  for (int k = 0; k < 6; ++k) {
     c.v[k] = compqsim_probe_count(k);
   }
   return c;
 }
 
-bool report(const char* scenario, const Counts& got, const unsigned long long want[5],
+bool report(const char* scenario, const Counts& got, const unsigned long long want[6],
             bool assert_mode) {
   if (g_rank == 0) {
     std::printf("probe %-20s measured: allreduce=%llu alltoall=%llu alltoallv=%llu "
-                "allgather=%llu bcast=%llu\n",
-                scenario, got.v[0], got.v[1], got.v[2], got.v[3], got.v[4]);
+                "allgather=%llu bcast=%llu ibarrier=%llu\n",
+                scenario, got.v[0], got.v[1], got.v[2], got.v[3], got.v[4], got.v[5]);
     if (assert_mode) {
       std::printf("probe %-20s expected: allreduce=%llu alltoall=%llu alltoallv=%llu "
-                  "allgather=%llu bcast=%llu\n",
-                  scenario, want[0], want[1], want[2], want[3], want[4]);
+                  "allgather=%llu bcast=%llu ibarrier=%llu\n",
+                  scenario, want[0], want[1], want[2], want[3], want[4], want[5]);
     }
   }
   if (!assert_mode) {
     return true;
   }
-  for (int k = 0; k < 5; ++k) {
+  for (int k = 0; k < 6; ++k) {
     if (got.v[k] != want[k]) {
       std::printf("[rank %d] probe %s: %s count %llu != expected %llu\n", g_rank, scenario,
                   kKindNames[k], got.v[k], want[k]);
@@ -195,8 +196,9 @@ std::vector<SeqEntry> local_sequence() {
 }
 
 // 全序签名跨 rank 核对(仅 assert 模式;驱动层 MPI_Gatherv/Gather 在探针区间
-// 外执行,不计入签名):标量字段序列必须全 rank 逐条相等;Alltoallv 计数按
-// peer 配对(a 发往 b 的计数 == b 收到来自 a 的计数)。
+// 外执行,不计入签名):标量字段序列必须全 rank 逐条相等。NBX 协商是
+// 点对点消息,不产生集体签名;其匹配/终止正确性由分布式执行测试覆盖,
+// 本探针只钉集体调用面(Ibarrier 收尾是 NBX 唯一的集体同步点)。
 bool sequences_match(const std::vector<SeqEntry>& a, const std::vector<SeqEntry>& b) {
   return a == b;
 }
@@ -216,16 +218,24 @@ std::vector<SeqEntry> expected_sequence(const char* scenario, std::uint64_t wind
     exp.push_back(E(0, 1, 8, 1)); exp.push_back(E(0, 2, 8, 1));
   };
   const auto exchange_round = [&] {
-    // Description negotiation uses MPI_INT64_T lengths (mpi_exchange.cpp).
-    exp.push_back(E(1, 0, 4, 1)); exp.push_back(E(2, 0, 8, 0));
+    // Sparse NBX negotiation is point-to-point; its only collective is the
+    // terminating nonblocking barrier (mpi_exchange.cpp begin()).
+    exp.push_back(E(5, 0, 0, 0));
+  };
+  const auto ipc_discovery = [&] {
+    // MpiBlockExchange constructor: node-local IPC peer discovery runs
+    // two u64 Allgathers on the SHARED communicator (size>1, device-bound).
+    exp.push_back(E(3, 0, 8, 1)); exp.push_back(E(3, 0, 8, 1));
   };
   const std::string s(scenario);
   if (s == "simulate-budget0" || s == "raw-exact") {
     startup4();
+    ipc_discovery();
     for (std::uint64_t i = 0; i < windows; ++i) exchange_round();
     exp.push_back(E(0, 3, 8, 9));
   } else if (s == "simulate-budget1m") {
     startup4();
+    ipc_discovery();
     for (std::uint64_t i = 0; i < windows; ++i) {
       exp.push_back(E(0, 1, 8, 1)); exp.push_back(E(0, 4, 4, 1));
       exchange_round();
@@ -313,61 +323,6 @@ bool check_sequence(const char* scenario, bool assert_mode, int ranks,
     }
   }
 
-  // Alltoallv 逐 peer 配对:先全体一致条目数,再定长 Gather 到 root 配对。
-  int local_v = 0;
-  for (const SeqEntry& e : local) {
-    if (e.kind == kKindAlltoallv) ++local_v;
-  }
-  std::vector<int> vcounts(static_cast<std::size_t>(ranks), 0);
-  MPI_Allgather(&local_v, 1, MPI_INT, vcounts.data(), 1, MPI_INT, MPI_COMM_WORLD);
-  int pair_ok = 1;
-  for (int r = 0; r < ranks; ++r) {
-    if (vcounts[static_cast<std::size_t>(r)] != local_v) pair_ok = 0;
-  }
-  std::vector<int> all_peer_ok_v(1, pair_ok);
-  int all_v_same = 0;
-  MPI_Allreduce(&all_peer_ok_v[0], &all_v_same, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-  pair_ok = all_v_same;
-  if (pair_ok) {
-    std::vector<int> flat_peer;
-    flat_peer.reserve(static_cast<std::size_t>(local_v) * 2 * static_cast<std::size_t>(ranks));
-    for (int i = 0; i < local_len; ++i) {
-      if (local[static_cast<std::size_t>(i)].kind != kKindAlltoallv) continue;
-      for (int p = 0; p < ranks; ++p) {
-        int s = -1, recv = -1;
-        if (compqsim_probe_alltoallv_peer(i, p, &s, &recv) == 0) pair_ok = 0;
-        flat_peer.push_back(s);
-        flat_peer.push_back(recv);
-      }
-    }
-    const int per_rank = static_cast<int>(flat_peer.size());
-    std::vector<int> gathered;
-    if (g_rank == 0) gathered.assign(static_cast<std::size_t>(per_rank) * ranks, 0);
-    MPI_Gather(flat_peer.data(), per_rank, MPI_INT, g_rank == 0 ? gathered.data() : nullptr,
-               per_rank, MPI_INT, 0, MPI_COMM_WORLD);
-    if (g_rank == 0 && pair_ok) {
-      const int stride = 2 * ranks;  // 每条目:send[ranks] + recv[ranks] 交错存放为 (s,r) 对
-      for (int t = 0; t < local_v && pair_ok; ++t) {
-        for (int a = 0; a < ranks && pair_ok; ++a) {
-          for (int b = 0; b < ranks; ++b) {
-            const int send_ab =
-                gathered[static_cast<std::size_t>(a * per_rank + t * stride + 2 * b)];
-            const int recv_ba =
-                gathered[static_cast<std::size_t>(b * per_rank + t * stride + 2 * a + 1)];
-            if (send_ab != recv_ba) {
-              std::printf("[rank 0] probe %s: alltoallv pairing mismatch entry %d %d->%d "
-                          "send=%d recv=%d\n",
-                          scenario, t, a, b, send_ab, recv_ba);
-              pair_ok = 0;
-              break;
-            }
-          }
-        }
-      }
-    }
-    int gathered_ok = pair_ok;
-    MPI_Allreduce(&gathered_ok, &pair_ok, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-  }
   const int golden_local =
       (ranks == 2 && sequences_match(local, expected_sequence(scenario, windows))) ? 1 : 0;
   int golden_all = 1;
@@ -378,7 +333,7 @@ bool check_sequence(const char* scenario, bool assert_mode, int ranks,
       std::printf("[rank 0] probe %s: sequence != golden expected sequence\n", scenario);
     }
   }
-  int verdict = (seq_ok != 0 && pair_ok != 0 && golden_all != 0) ? 1 : 0;
+  int verdict = (seq_ok != 0 && golden_all != 0) ? 1 : 0;
   MPI_Bcast(&verdict, 1, MPI_INT, 0, MPI_COMM_WORLD);
   return verdict != 0;
 }
@@ -416,6 +371,9 @@ int main(int argc, char** argv) {
   options1m.window_host_budget_mb = 1;  // 充足预算:整候选窗口可容纳(本电路足印 << 1MiB)
   const std::uint64_t W = derive_windows(circuit, options0, info.size);
   const auto descriptor_rounds = info.size == 1 ? 0ULL : W;
+  // NBX 每轮恰 1 次 Ibarrier;Alltoall/Alltoallv 断言零次(防回退)。
+  // 交换器构造的节点内 IPC 发现 = 2 次 Allgather(size>1 且设备已绑定)。
+  const unsigned long long ipc_allgather_rounds = info.size == 1 ? 0ULL : 2ULL;
   if (g_rank == 0) {
     std::printf("probe scenario: n=8 b=2 g=4 raw, ranks=%d, windows(W)=%llu, mode=%s\n",
                 info.size, static_cast<unsigned long long>(W),
@@ -434,9 +392,10 @@ int main(int argc, char** argv) {
     return r;
   }();
   {
-    // ③:回送交换已删除 —— 每窗口仅输入交换(owner→executor 旧持有者
-    // →executor)1 轮描述协商;budget==0 且正式构建无准入 MIN。
-    const unsigned long long want[5] = {5, descriptor_rounds, descriptor_rounds, 0, 0};
+    // ③:每窗口仅输入交换(owner→executor 旧持有者→executor)1 轮 NBX
+    // 描述协商(恰 1 次 Ibarrier);budget==0 且正式构建无准入 MIN。
+    const unsigned long long want[6] = {5, 0, 0, ipc_allgather_rounds, 0,
+                                        descriptor_rounds};
     ok = report("simulate-budget0", snapshot(), want, assert_mode) && ok;
     ok = check_sequence("simulate-budget0", assert_mode, info.size, W) && ok;
   }
@@ -451,7 +410,8 @@ int main(int argc, char** argv) {
     }();
     // Width and prefetch are distinct component-wise reductions; packing them
     // into lexicographic MIN cannot implement both decisions correctly.
-    const unsigned long long want[5] = {5 + 2 * W, descriptor_rounds, descriptor_rounds, 0, 0};
+    const unsigned long long want[6] = {5 + 2 * W, 0, 0, ipc_allgather_rounds, 0,
+                                        descriptor_rounds};
     ok = report("simulate-budget1m", snapshot(), want, assert_mode) && ok;
     ok = check_sequence("simulate-budget1m", assert_mode, info.size, W) && ok;
     if (assert_mode && !record_swap_negative_test(expected_sequence("simulate-budget1m", W))) {
@@ -470,7 +430,7 @@ int main(int argc, char** argv) {
     compqsim_probe_begin("cold-amplitude");
     cold = result0.amplitude(3);
     compqsim_probe_end();
-    const unsigned long long want[5] = {0, 0, 0, 0, 2};
+    const unsigned long long want[6] = {0, 0, 0, 0, 2, 0};
     ok = report("cold-amplitude", snapshot(), want, assert_mode) && ok;
     ok = check_sequence("cold-amplitude", assert_mode, info.size, W) && ok;
     ok = (std::abs(cold - reference[3]) <= tolerance.atol + tolerance.rtol * std::abs(reference[3])) && ok;
@@ -481,7 +441,7 @@ int main(int argc, char** argv) {
     compqsim_probe_begin("warm-amplitude");
     const C warm = result0.amplitude(3);
     compqsim_probe_end();
-    const unsigned long long want[5] = {0, 0, 0, 0, 0};
+    const unsigned long long want[6] = {0, 0, 0, 0, 0, 0};
     ok = report("warm-amplitude", snapshot(), want, assert_mode) && ok;
     ok = check_sequence("warm-amplitude", assert_mode, info.size, W) && ok;
     ok = (warm == cold) && ok;
@@ -492,7 +452,7 @@ int main(int argc, char** argv) {
     compqsim_probe_begin("norm");
     const double nrm = result0.norm();
     compqsim_probe_end();
-    const unsigned long long want[5] = {1, 0, 0, 0, 0};
+    const unsigned long long want[6] = {1, 0, 0, 0, 0, 0};
     ok = report("norm", snapshot(), want, assert_mode) && ok;
     ok = check_sequence("norm", assert_mode, info.size, W) && ok;
     ok = (std::abs(nrm - 1.0) <= tolerance.l2) && ok;
@@ -503,7 +463,7 @@ int main(int argc, char** argv) {
     compqsim_probe_begin("stats");
     const std::size_t rounds = result0.stats().encode_round_error_bounds.size();
     compqsim_probe_end();
-    const unsigned long long want[5] = {0, 0, 0, 0, 0};
+    const unsigned long long want[6] = {0, 0, 0, 0, 0, 0};
     ok = report("stats", snapshot(), want, assert_mode) && ok;
     ok = check_sequence("stats", assert_mode, info.size, W) && ok;
     ok = (rounds >= 1) && ok;
@@ -523,7 +483,8 @@ int main(int argc, char** argv) {
     compqsim_probe_begin("raw-exact");
     compqsim::SimulationResult result = compqsim::simulate(circuit, exact);
     compqsim_probe_end();
-    const unsigned long long want[5] = {5, descriptor_rounds, descriptor_rounds, 0, 0};
+    const unsigned long long want[6] = {5, 0, 0, ipc_allgather_rounds, 0,
+                                        descriptor_rounds};
     ok = report("raw-exact", snapshot(), want, assert_mode) && ok;
     ok = check_sequence("raw-exact", assert_mode, info.size, W) && ok;
     const C probe_amp = result.amplitude(0);

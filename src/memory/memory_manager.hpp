@@ -153,7 +153,8 @@ class MemoryManager {
   void debug_force_generation(const BufferHandle& handle, std::uint64_t generation);
 
   // ---- 设备层准入(②预算公式;调用时点确定上界,不随分配反复变化)----
-  // 本库在该设备的物理占用(在用 + 待回收 + 空闲保留 + 外部登记)。
+  // 本库在该设备的物理占用(在用 + 待回收 + 空闲保留 + 外部登记 +
+  // 分配器会话级工作区 scratch_bytes)。
   std::uint64_t device_occupied_bytes(int device_id) const;
   // 预算上界:非零用户预算 → 该值;零(自动)→ 当前物理占用 + 可用空闲
   // (可用空闲 = max(0, 缓存校正空闲 − 安全余量),安全余量 = max(64MiB,
@@ -162,14 +163,19 @@ class MemoryManager {
   // 当前占用与预算的只读快照(无分配器时 budget=0)。
   DeviceUsage device_usage(int device_id, std::uint64_t user_budget_mb) const;
   // 增量判定:本次需新增物理容量 = max(0, demand − 空闲保留**可满足**
-  // 部分);可满足 = 存在与租出同一选槽规则兼容的空闲槽(设备层受限
-  // best-fit:容量 ∈ [demand, 2×demand];短路存在性,不统计字节)。
+  // 部分);可满足 = 与租出同一规则兼容的空闲槽存在(设备层两级 best-fit:
+  // 一级 [demand, 2×demand] 恒可借;二级非回收大槽仅在新增物理将突破
+  // 预算(余量 < demand 且占用 ≤ 上界)时复用。可回收容量不经此判满足,
+  // 由回收后余量计价。Host 层无界 best-fit。
   // 增量按 round_capacity 取整口径计价(与物理申请容量一致)。
   // 占用 + 增量 ≤ 上界 即可容纳。
   bool device_admits(int device_id, std::uint64_t user_budget_mb,
                      std::uint64_t demand_bytes) const;
   // 只读预测:按与 allocate_payload 相同的选槽规则,当前空闲表中可被
-  // 同长度载荷复用的槽数(Device 同设备且容量 ∈ [cap,2cap],Host 精确容量)。
+  // 同长度载荷复用的槽数(Device 同设备且容量 ∈ [cap,2cap](一级规则);
+  // Host 无界 best-fit,容量 ≥ cap 的已用槽均可复用 —— 与租出同一
+  // match_upper_bound)。设备层二级复用依赖预算余量,由
+  // device_admissible_blocks 的模拟统一计价,不经本预测。
   std::uint64_t reusable_payload_slots(MemoryTier tier, std::uint64_t len,
                                        int device_id = -1) const;
   // 只读预测:按 try_allocate_device 的复用/新增/单次回收顺序,当前状态
@@ -247,6 +253,31 @@ class MemoryManager {
   void note_external_host_usage(const std::string& key, std::uint64_t bytes);
   std::uint64_t external_host_bytes() const;
 
+  // ---- IPC 发送 slab 的物理容量管理(唯一路径)----
+  // 分配前按峰值准入:新 slab 与同 key 已登记 slab(含退休未释放者)
+  // 共存计价,并预留本轮发送侧 gather meta 扩容峰值(接收侧 scatter/
+  // spill 的工作区由接收侧分配器内部直拷路径消化,不跨 rank 预留)。
+  // 额度不足时在 [needed, desired] 内收缩,低于 needed 返回空指针
+  // (调用方走 wire 路径);成功即登记 external,占用即时反映。
+  void* try_allocate_ipc_slab(int device_id, const ScratchBudget& budget,
+                              const std::string& key, std::uint64_t needed,
+                              std::uint64_t desired, std::size_t meta_bytes,
+                              std::uint64_t& cap_out, IpcMemHandle& handle_out);
+  // 释放 slab 并注销登记(物理释放后注销;key 累计不得为负)。
+  void release_ipc_slab(int device_id, const std::string& key, std::uint64_t cap,
+                        void* ptr);
+  // 复用已有 slab 的每轮预检:本轮 gather meta 扩容峰值是否在预算内。
+  // 只读判定(不登记、不分配);false 时调用方本轮走 wire 路径。
+  bool admit_ipc_scratch(int device_id, const ScratchBudget& budget,
+                         std::size_t meta_bytes) const;
+
+  // ---- 工作区扩容准入(分配器 meta/staging 扩容点复核)----
+  // 按峰值增量与当前操作显式预算(ScratchBudget,调用方逐次传递)复核
+  // 设备/Host 上界;无任何全局/最近绑定状态。返回 false 时扩容点抛
+  // DeviceOOMError,绝不静默突破预算。
+  bool device_scratch_admits(int device_id, std::uint64_t device_growth,
+                             std::uint64_t host_growth, const ScratchBudget& budget) const;
+
   // 容量取整(公开供测试断言有界性):浪费上界 = min(cap-1, 4095)。
   static std::uint64_t round_capacity(std::uint64_t len);
 
@@ -318,6 +349,7 @@ class MemoryManager {
     std::uint64_t free_bytes = 0;
     std::chrono::steady_clock::time_point sampled_at{};
     std::int64_t pool_delta = 0;  // 采样后池物理净增(申请+/释放-)
+    std::uint64_t scratch_bytes = 0;  // 采样时分配器工作区容量(增长校正基准)
   };
   void note_leased(const Slot& slot);
   void note_host_transient();
@@ -331,7 +363,22 @@ class MemoryManager {
   static std::uint64_t match_upper_bound(MemoryTier tier, std::uint64_t capacity);
   static Slot* compatible(const FreeList& list, std::uint64_t capacity,
                           std::uint64_t upper, int device_id);
-  BufferHandle borrow(MemoryTier tier, std::uint64_t capacity, int device_id);
+  BufferHandle borrow(MemoryTier tier, std::uint64_t capacity, int device_id,
+                      std::uint64_t upper);
+  BufferHandle borrow_found(Slot& slot, MemoryTier tier);
+  // 二级资格(分配与准入模拟共用谓词):槽不可回收(所在页仍有租约)且
+  // 非一级槽;可整体回收的槽不入二级(其字节经回收路径变现,见
+  // try_allocate_device),fresh 页内槽仅在页被钉住时入二级。
+  static bool tier2_eligible(const Slot& slot, std::uint64_t capacity,
+                             std::uint64_t upper1, int device_id);
+  static Slot* compatible_tier2(const FreeList& list, std::uint64_t capacity,
+                                int device_id);
+  // 设备层两级借用(try_allocate_device 唯一入口):一级 [cap,2cap] 恒借;
+  // 二级非回收大槽仅当占用 ≤ 上界且余量 < cap(新物理必突破)时复用。
+  BufferHandle borrow_device_slot(std::uint64_t capacity, int device_id,
+                                  const DeviceUsage& usage);
+  std::uint64_t allocator_pinned_host_bytes() const;
+  std::uint64_t external_device_value(int device_id, const std::string& key) const;
   BufferHandle activate(Slot& slot);
   Slot& create_slot(MemoryTier tier, std::uint64_t capacity, int device_id, std::size_t count = 1);
   std::uint64_t device_external_bytes(int device_id) const;

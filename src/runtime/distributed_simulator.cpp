@@ -443,6 +443,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         execution_plan.layout.block_qubits);
     exchange_cfg.device_id = effective.device_id;
     exchange_cfg.device_memory_budget_mb = effective.device_memory_budget_mb;
+    exchange_cfg.host_memory_budget_mb = effective.host_memory_budget_mb;
     communication::MpiBlockExchange exchange(exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);

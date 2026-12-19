@@ -42,4 +42,12 @@ struct BufferHandle {
 
 inline constexpr BufferHandle kNullBuffer{};
 
+// 当前操作所属的显式预算(device/host,MiB;0 = 自动/不限):由每次
+// 工作区操作(交换/编解码)的调用方逐次传递,不再依赖任何全局最近
+// 绑定状态,多个交换器/上下文共存时互不污染。
+struct ScratchBudget {
+  std::uint64_t device_mb = 0;
+  std::uint64_t host_mb = 0;
+};
+
 }  // namespace compqsim

@@ -180,33 +180,48 @@ compression::CompressedBlock read_block_envelope(Reader& r) {
   return block;
 }
 
+// 单块长度上界的两个共享分量:信封参数按该表示的最大信封取
+// (raw 信封更小,不影响上界),载荷按 max(编码上界, Raw 字节)。
+std::pair<std::uint64_t, std::uint64_t> envelope_and_block_bound(
+    compression::Representation representation, std::uint32_t block_qubits) {
+  const std::uint64_t raw_bytes = std::uint64_t{1} << (block_qubits + 3);  // 2^b × 8
+  const std::uint64_t block_bound =
+      std::max(compression::max_encoded_bytes(representation, block_qubits), raw_bytes);
+  const std::uint64_t envelope =
+      representation == compqsim::compression::Representation::kAlias
+          ? kMaxEnvelopeBytes
+          : (compression::is_lossy_representation(representation)
+                 ? compression::kEnvelopePrefixSize + compression::kInterleavedParamsBytes
+                 : compression::kEnvelopePrefixSize);
+  return {envelope, block_bound};
+}
+
 }  // namespace
 
 std::uint64_t single_block_upper_bound(compression::Representation representation,
                                        std::uint32_t block_qubits) {
   // Exact fallback bounds every block without changing its logical partition.
-  const std::uint64_t raw_bytes = std::uint64_t{1} << (block_qubits + 3);  // 2^b × 8
-  const std::uint64_t block_bound =
-      std::max(compression::max_encoded_bytes(representation, block_qubits), raw_bytes);
-  // 信封参数部分按该表示的最大信封取(raw 信封更小,不影响上界)。
-  const std::uint64_t envelope =
-      representation == compqsim::compression::Representation::kAlias
-          ? compression::kEnvelopePrefixSize + compression::kOrbitAliasParamsBytes
-          : (compression::is_lossy_representation(representation)
-                 ? compression::kEnvelopePrefixSize + compression::kInterleavedParamsBytes
-                 : compression::kEnvelopePrefixSize);
+  const auto [envelope, block_bound] = envelope_and_block_bound(representation, block_qubits);
   return kMessageHeaderSize + envelope + block_bound;
+}
+
+std::uint64_t ipc_single_block_upper_bound(compression::Representation representation,
+                                           std::uint32_t block_qubits) {
+  const auto [envelope, block_bound] = envelope_and_block_bound(representation, block_qubits);
+  return kIpcPacketHeaderSize + envelope + kIpcEntryMaxOverheadBytes + block_bound;
 }
 
 std::uint64_t message_upper_bound(std::uint64_t aggregate_bytes_cap,
                                   compression::Representation representation,
                                   std::uint32_t block_qubits) {
   const std::uint64_t single = single_block_upper_bound(representation, block_qubits);
-  return aggregate_bytes_cap > single ? aggregate_bytes_cap : single;
+  const std::uint64_t ipc_single = ipc_single_block_upper_bound(representation, block_qubits);
+  return std::max({aggregate_bytes_cap, single, ipc_single});
 }
 
 std::vector<std::byte> encode_message(
-    MessageType type, const std::vector<const compression::CompressedBlock*>& blocks) {
+    MessageType type, const std::vector<const compression::CompressedBlock*>& blocks,
+    const ScratchBudget& budget) {
   if (blocks.empty()) {
     return {};
   }
@@ -307,7 +322,7 @@ std::vector<std::byte> encode_message(
     if (allocator == nullptr) {
       throw_wire("no device allocator attached for device " + std::to_string(dev_id));
     }
-    allocator->gather_d2h_batch(out.data(), items.data(), items.size());
+    allocator->gather_d2h_batch(out.data(), items.data(), items.size(), budget);
   }
   const std::uint32_t payload_len =
       static_cast<std::uint32_t>(out.size() - kMessageHeaderSize);
@@ -340,7 +355,8 @@ std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
 }
 
 std::vector<compression::CompressedBlock> decode_message_to_tier(
-    const std::byte* data, std::size_t len, int device_id, std::uint64_t device_budget_mb) {
+    const std::byte* data, std::size_t len, int device_id, std::uint64_t device_budget_mb,
+    std::uint64_t host_budget_mb) {
   if (device_id < 0) return decode_message(data, len);
   auto& manager = memory::MemoryManager::instance();
   memory::DeviceAllocator* allocator = manager.device_allocator(device_id);
@@ -378,21 +394,23 @@ std::vector<compression::CompressedBlock> decode_message_to_tier(
   }
   if (r.remaining() != 0) throw_wire("trailing bytes after last envelope");
   if (!scatter_items.empty()) {
-    allocator->scatter_h2d_batch(data, scatter_items.data(), scatter_items.size());
+    allocator->scatter_h2d_batch(data, scatter_items.data(), scatter_items.size(),
+                                 {device_budget_mb, host_budget_mb});
   }
   // CompressedBlock RAII releases every lease above if anything threw.
   return blocks;
 }
 
 std::vector<std::vector<std::byte>> pack_blocks(
-    const std::vector<const compression::CompressedBlock*>& blocks, const PackingConfig& cfg) {
+    const std::vector<const compression::CompressedBlock*>& blocks, const PackingConfig& cfg,
+    const ScratchBudget& budget) {
   std::vector<std::vector<std::byte>> packets;
   std::vector<const compression::CompressedBlock*> batch;
   // 当前批字节数(含消息头)运行累计:避免每块重扫整批(K 放大时退化)。
   std::uint64_t batch_bytes = kMessageHeaderSize;
   const auto flush = [&]() {
     if (!batch.empty()) {
-      packets.push_back(encode_message(MessageType::kBlockBatch, batch));
+      packets.push_back(encode_message(MessageType::kBlockBatch, batch, budget));
       batch.clear();
       batch_bytes = kMessageHeaderSize;
     }
@@ -405,7 +423,7 @@ std::vector<std::vector<std::byte>> pack_blocks(
       flush();
       packets.push_back(encode_message(
           MessageType::kBlockSingle,
-          std::vector<const compression::CompressedBlock*>{block}));
+          std::vector<const compression::CompressedBlock*>{block}, budget));
       continue;
     }
     if (!batch.empty() &&

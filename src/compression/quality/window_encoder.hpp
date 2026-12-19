@@ -198,4 +198,60 @@ inline WindowPlan raw_fallback_plan(const std::vector<SlotCandidates>& slots,
   return plan;
 }
 
+// 纯 Real 窗口:每槽都有结构事实且来源仅 kReal/kZero,至少一个 kReal。
+// 会话据此跳过首轮 Generic 备包直接认证(认证失败仍走 Real→Generic 阶梯)。
+inline bool pure_real_window(const std::vector<SlotCandidates>& slots) noexcept {
+  bool has_real = false;
+  for (const auto& slot : slots) {
+    if (!slot.structure) return false;
+    if (slot.structure->source == SlotSource::kReal) {
+      has_real = true;
+    } else if (slot.structure->source != SlotSource::kZero) {
+      return false;
+    }
+  }
+  return has_real;
+}
+
+inline bool plan_needs_generic(const WindowPlan& plan) noexcept {
+  for (char need : plan.need_generic)
+    if (need) return true;
+  return false;
+}
+
+inline bool plan_uses_source(const WindowPlan& plan, SlotSource source) noexcept {
+  for (const auto chosen : plan.sources)
+    if (chosen == source) return true;
+  return false;
+}
+
+// 首选为 Real 的槽位是否都已备好 Generic 包(阶梯 b 复用判定)。
+inline bool real_slots_generic_prepared(const std::vector<SlotCandidates>& slots,
+                                        const std::vector<SlotSource>& sources) noexcept {
+  if (slots.size() != sources.size()) return false;
+  for (std::size_t i = 0; i < slots.size(); ++i)
+    if (sources[i] == SlotSource::kReal && !slots[i].generic_prepared()) return false;
+  return true;
+}
+
+// 阶梯 b 的尝试计划:Real 槽转 Planar;重备换了全部 Generic 事实
+// (新随机抽取),故所有 Planar 槽的期望字节须从当前事实刷新(stale 报价
+// 会与写回核对冲突),缺事实记 0 并在认证时因无预览落空。预览不沿用。
+inline WindowPlan real_to_generic_attempt(const WindowPlan& plan,
+                                          const std::vector<SlotCandidates>& slots) {
+  WindowPlan attempt = plan;
+  for (std::size_t i = 0; i < attempt.sources.size(); ++i)
+    if (attempt.sources[i] == SlotSource::kReal)
+      attempt.sources[i] = SlotSource::kPlanar;
+  for (std::size_t i = 0; i < attempt.sources.size() && i < slots.size(); ++i) {
+    if (attempt.sources[i] != SlotSource::kPlanar) continue;
+    attempt.expected_bytes[i] = slots[i].generic_prepared()
+                                    ? slots[i].generic->exact->bytes
+                                    : 0;
+    attempt.need_generic[i] = 0;
+  }
+  attempt.preview.reset();
+  return attempt;
+}
+
 }  // namespace compqsim::compression

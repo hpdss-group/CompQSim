@@ -20,8 +20,10 @@ export OMP_NUM_THREADS=1
 # ===== CompQSim 启动 seam(本仓库脚本经环境变量消费,零改动)=====
 export COMPQSIM_MPI_SSH_AGENT="ssh -p ${COMPQSIM_SSH_PORT} ${COMPQSIM_SSH_OPTS}"
 # COMPQSIM_MPI_HOSTFILE 有意不设(见文件头);COMPQSIM_MPI_PML 也不设:
-# run_mpi.sh 按单/跨节点自动选择(单节点 ob1、跨节点默认 UCX;ob1 跨节点
-# 在 MPI_Init 挂起)。
+# run_mpi.sh 按单/跨节点自动选择(单节点 ob1;跨节点仅 IB 的 UCX——每个
+# rank 经 tests/mpi/ib_wrap.sh 按 cluster.env 的 BUS_SUBNET 网卡选中本
+# 节点 IB 设备,无 IB 直接报错退出,不回退默认设备枚举;ob1 跨节点在
+# MPI_Init 挂起)。
 
 # ===== ② RCCL / 训练栈变量(接入 RCCL 时取消注释;当前无消费者)=====
 # 说明:CompQSim 现走 MPI+UCX,HIP 之外的这些导出对当前路径无效;

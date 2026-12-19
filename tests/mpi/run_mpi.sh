@@ -10,10 +10,11 @@
 #   COMPQSIM_MPI_SSH_AGENT(跨节点 ssh 启动代理,默认由 env.sh(→cluster.env)
 #     的端口/选项拼装;经 --prtemca plm_ssh_agent 传递 —— OpenMPI 5/PRRTE 实测入口)
 #   COMPQSIM_MPI_MCA_EXTRA(可选,追加的 --mca 参数,原样展开)
-#   COMPQSIM_MPI_PML(默认:单节点 ob1[绕开 UCX ABI 缺陷];
-#     跨节点 "none" = 不固定 pml,走默认 UCX —— 本机 OpenMPI 5.0.3 的
-#     pml ob1 跨节点在 MPI_Init 挂起[与网卡选择无关],数据面实测 UCX
-#     32 GB/s 且 16MiB 校验和一致。设为其他值则原样传递。)
+#   COMPQSIM_MPI_PML(仅单节点有效,默认 ob1[绕开单节点 UCX ABI 缺陷])。
+#     跨节点仅支持 IB 一条路径:强制不固定 pml(默认 UCX;pml ob1 跨节点在
+#     MPI_Init 挂起),且每个 rank 经同目录 ib_wrap.sh 按本节点 IB 网卡
+#     自动钉死 UCX 设备为对应 IB 设备;无可用 IB 设备时 rank 直接报错
+#     退出,绝不回退 RoCE/管理网/默认设备枚举。
 # 单节点默认行为与历史版本完全一致。
 set -u
 
@@ -41,8 +42,8 @@ fi
 ssh_agent="${COMPQSIM_MPI_SSH_AGENT:-ssh -p ${COMPQSIM_SSH_PORT:-} ${COMPQSIM_SSH_OPTS:-}}"
 # 置空的 COMPQSIM_MPI_PML 视同未设(避免透传空值给 --mca pml)。
 pml="${COMPQSIM_MPI_PML:-ob1}"
-if [[ "$multi" == 1 && "$pml" == "ob1" ]]; then
-  # 跨节点默认不走 ob1(见上方注释);显式 COMPQSIM_MPI_PML=ob1 仍可强制。
+if [[ "$multi" == 1 ]]; then
+  # 跨节点仅 IB/UCX 一条路径(见上方注释):强制 pml 不固定,不接受覆盖。
   pml="none"
 fi
 if [[ "$multi" == 1 && -z "${COMPQSIM_MPI_SSH_AGENT}" && -z "${COMPQSIM_SSH_PORT:-}" ]]; then
@@ -105,7 +106,16 @@ if [[ "$multi" == 1 ]]; then
   done
 fi
 
-timeout "${timeout_s}" mpirun "${args[@]}" "${exe}" "$@"
+# 跨节点:每个 rank 先经 ib_wrap.sh 按本节点 IB 网卡钉死 UCX 设备再 exec
+# 真实可执行(IB 唯一路径;垫片与真实 exe 同在共享文件系统上可达)。
+launch=()
+if [[ "$multi" == 1 ]]; then
+  wrap_sh="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ib_wrap.sh"
+  [[ -x "$wrap_sh" ]] || { echo "mpi wrapper: 跨节点启动缺少 IB 包装脚本 $wrap_sh" >&2; exit 2; }
+  launch=("$wrap_sh")
+fi
+
+timeout "${timeout_s}" mpirun "${args[@]}" "${launch[@]}" "${exe}" "$@"
 rc=$?
 if [[ $rc -ne 0 ]]; then
   echo "mpi wrapper: np=${np} exe=${exe} failed rc=${rc}" >&2

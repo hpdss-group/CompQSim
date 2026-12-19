@@ -9,7 +9,8 @@
 # COMPQSIM_MPI_SSH_AGENT 传给 PRRTE)。
 # 每腿输出 PASS/FAIL/NOT_RUN(原因);绝不静默缩小矩阵 —— 资源不足的
 # 目标规模记 NOT_RUN,不冒充全绿。任何 FAIL → 总体非零退出。
-# 网络/环境事实:跨节点数据面走默认 UCX(pml ob1 在本系统
+# 网络/环境事实:跨节点数据面仅 IB(run_mpi.sh 经 ib_wrap.sh 按节点
+# 选 IB 设备强制 UCX_NET_DEVICES,无 IB 报错不回退;pml ob1 在本系统
 # 跨节点 MPI_Init 挂起);节点间共享 NFS(/workspace 同一导出);节点
 # 入口/端口见 scripts/cluster.env。
 set -uo pipefail

@@ -57,10 +57,11 @@ namespace {
 struct World {
   int rank = 0;
   int size = 1;
+  int node_count = 1;
 };
 World world() {
   const compqsim::ExecutionSessionInfo info = compqsim::execution_session_info();
-  return World{info.rank, info.size};
+  return World{info.rank, info.size, info.node_count};
 }
 
 // 分层伪随机电路(种子固定 → 各 rank 构造一致)。
@@ -758,7 +759,8 @@ TEST_CASE("cross-card orbit alias resolves its remote owner in queries",
   auto result = compqsim::simulate(circuit, options);
   REQUIRE(result.num_qubits() == 20);
   const auto storage = result.storage_summary();
-  if (w.size < 8) CHECK(storage.alias_blocks > 0);
+  // 跨节点拓扑感知计划可合法提交 0 个 alias 块;>0 只在单节点断言。
+  if (w.size < 8 && w.node_count == 1) CHECK(storage.alias_blocks > 0);
   CHECK(result.stats().aliases_committed >= storage.alias_blocks);
   const double uniform = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 20));
   const std::uint64_t last = (std::uint64_t{1} << 20) - 1;
@@ -884,7 +886,7 @@ TEST_CASE("b<=16 alias tracks local and cross-card owners",
   options.group_qubits = 11;
   auto result = compqsim::simulate(circuit, options);
   const auto storage = result.storage_summary();
-  if (w.size <= 2) CHECK(storage.alias_blocks > 0);
+  if (w.size <= 2 && w.node_count == 1) CHECK(storage.alias_blocks > 0);
   CHECK(result.stats().aliases_committed >= storage.alias_blocks);
   const double magnitude = 1.0 / std::sqrt(static_cast<double>(std::uint64_t{1} << 13));
   const std::uint64_t last = (std::uint64_t{1} << 13) - 1;
@@ -980,7 +982,7 @@ TEST_CASE("alias tracks owners beyond b16 across ranks", "[dist][alias][geometry
       options.group_qubits = b + 1;
       auto result = compqsim::simulate(circuit, options);
       const auto storage = result.storage_summary();
-      if (w.size <= 2) CHECK(storage.alias_blocks > 0);
+      if (w.size <= 2 && w.node_count == 1) CHECK(storage.alias_blocks > 0);
       CHECK(result.stats().aliases_committed >= storage.alias_blocks);
       for (const std::uint64_t index :
            {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{12345}, last}) {
@@ -1304,7 +1306,7 @@ TEST_CASE("golden packet capture per stage (env-gated)", "[dist][golden]") {
       const auto storage = result.storage_summary();
       const std::string expect = scenario.expect;
       if (expect == "alias") {
-        if (w.size < 8) CHECK(storage.alias_blocks > 0);
+        if (w.size < 8 && w.node_count == 1) CHECK(storage.alias_blocks > 0);
       } else if (expect == "template") {
         CHECK(storage.template_blocks > 0);
       } else if (expect == "real") {
@@ -1324,7 +1326,10 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
   const World w = world();
   const auto info = compqsim::execution_session_info();
   const int visible = compqsim::available_device_count();
-  bool capable = w.size >= 2 && visible >= 2 && info.local_rank < visible;
+  // HIP IPC 仅同节点 peer 可达(发现走节点内 SHARED comm);跨节点整例跳过,
+  // IPC 直连往返只在单节点多卡拓扑有定义。
+  bool capable = w.size >= 2 && visible >= 2 && info.local_rank < visible &&
+                 info.node_count == 1;
   capable = compqsim::communication::allreduce_and(capable);
   if (!capable) return;
   const int dev = compqsim::resolve_device_id(-1, visible, info.local_rank);

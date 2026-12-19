@@ -1395,5 +1395,112 @@ TEST_CASE("moved_fractions placement overload prices rank-contiguous locality",
     const auto moved_node = moved_fractions(before, top_changed, rank_contiguous,
                                             rank_contiguous, 8, &topo2x4);
     CHECK(moved_node.inter > 0.);
+
+    // kNodeContiguous <-> kRankContiguous on same node (d_node == 0) prices
+    // intra-node reshuffle by 1 - 1/per_node (0.75), not 1 - 1/ranks (0.875).
+    const auto mode_switch_same_node = moved_fractions(
+        before, before, PlacementMode::kNodeContiguous, rank_contiguous, 8, &topo2x4);
+    CHECK(mode_switch_same_node.inter == 0.);
+    CHECK(std::abs(mode_switch_same_node.intra - 0.75) < 1e-12);
+  }
+
+  {  // Non-power-of-two multi-node 2x3 (R = 6): switching kNodeContiguous <->
+    // kRankContiguous with identical outer mask moves intra-node (not 0), and
+    // low-bit changes under kRankContiguous cross rank boundaries (not 0).
+    const ClusterTopology topo2x3 =
+        ClusterTopology::from_rank_nodes({0, 0, 0, 1, 1, 1});
+    REQUIRE(topo2x3.multi_node());
+    REQUIRE(topo2x3.homogeneous());
+    const std::uint64_t before = bit(5) | bit(4) | bit(3) | bit(0);
+    const std::uint64_t low_flip = bit(5) | bit(4) | bit(3) | bit(1);
+    const auto switch_same_mask = moved_fractions(
+        before, before, PlacementMode::kNodeContiguous, rank_contiguous, 6, &topo2x3);
+    CHECK(switch_same_mask.inter == 0.);
+    CHECK(std::abs(switch_same_mask.intra - (2.0 / 3.0)) < 1e-12);
+
+    const auto rc_low_flip = moved_fractions(
+        before, low_flip, rank_contiguous, rank_contiguous, 6, &topo2x3);
+    CHECK(rc_low_flip.intra + rc_low_flip.inter > 0.);
   }
 }
+
+TEST_CASE("plan narrows below kDefaultGroupQubits when wider cuts are infeasible",
+          "[planner]") {
+  // Regression (C7B, CPU-only): when 22q is infeasible (+inf), plan() must keep
+  // shrinking cap below kDefaultGroupQubits (22) down toward minimum.
+  compqsim::CircuitBuilder cb(24);
+  for (std::uint32_t q = 0; q < 24; ++q) cb.h(q);
+  const auto circuit = cb.build();
+  compqsim::Options opts;
+  opts.block_qubits = 16;
+  opts.group_qubits = 0;
+  const auto p = compqsim::plan(
+      circuit, opts, 1,
+      [](const compqsim::ExecutionPlan& candidate) -> double {
+        unsigned peak = candidate.config.block_qubits;
+        for (const auto& s : candidate.stages) {
+          peak = std::max<unsigned>(
+              peak, candidate.config.block_qubits + static_cast<unsigned>(s.inner.size()));
+        }
+        return peak >= compqsim::kDefaultGroupQubits
+                   ? std::numeric_limits<double>::infinity()
+                   : static_cast<double>(candidate.stages.size());
+      },
+      22);
+  REQUIRE_FALSE(p.stages.empty());
+  unsigned peak = p.config.block_qubits;
+  for (const auto& s : p.stages) {
+    peak = std::max<unsigned>(peak, p.config.block_qubits + static_cast<unsigned>(s.inner.size()));
+  }
+  CHECK(peak < compqsim::kDefaultGroupQubits);
+
+  // ClusterTopology::valid rejects non-strictly-increasing offsets and bad bijections.
+  compqsim::ClusterTopology bad_offsets = compqsim::ClusterTopology::from_rank_nodes({0, 1});
+  bad_offsets.node_offsets = {0, 0, 2};
+  CHECK_FALSE(bad_offsets.valid());
+
+  compqsim::ClusterTopology bad_map = compqsim::ClusterTopology::single_node(2);
+  bad_map.slot_to_rank = {0, 0};
+  CHECK_FALSE(bad_map.valid());
+}
+
+#if COMPQSIM_TESTS_HAS_HIP
+TEST_CASE("schedule_cost::select handles wide native blocks and tight device budgets",
+          "[planner][schedule-cost]") {
+  using namespace compqsim::schedule_cost;
+  {  // Regression (C7A): wide native b=26, n=28, automatic group_qubits=0 with H(27)
+    // must not throw before reaching wide cuts up to ceiling=28.
+    compqsim::CircuitBuilder cb(28);
+    cb.h(27);
+    const auto circuit = cb.build();
+    compqsim::Options opts;
+    opts.codec = "native";
+    opts.block_qubits = 26;
+    opts.group_qubits = 0;
+    compqsim::NativePlanLimits limits{std::uint64_t{32} << 30, 1024};  // ceiling = 28
+    const auto p = select(circuit, opts, 1, limits);
+    CHECK(p.config.block_qubits == 26);
+    CHECK(p.config.group_qubits >= 27);
+    CHECK(p.stages.size() == 1);
+  }
+
+  {  // Regression (C7B): tight device budget where 22q workspace (32 MiB) cannot fit
+    // must narrow below kDefaultGroupQubits (22) to find a feasible plan.
+    compqsim::CircuitBuilder cb(24);
+    for (std::uint32_t q = 0; q < 24; ++q) cb.h(q);
+    const auto circuit = cb.build();
+    compqsim::Options opts;
+    opts.codec = "native";
+    opts.block_qubits = 16;
+    opts.group_qubits = 0;
+    compqsim::NativePlanLimits limits{std::uint64_t{20} << 20, 1024};  // 20 MiB: fits 20q, rejects 22q
+    const auto p = select(circuit, opts, 1, limits);
+    REQUIRE_FALSE(p.stages.empty());
+    unsigned peak = p.config.block_qubits;
+    for (const auto& s : p.stages) {
+      peak = std::max<unsigned>(peak, p.config.block_qubits + static_cast<unsigned>(s.inner.size()));
+    }
+    CHECK(peak < compqsim::kDefaultGroupQubits);
+  }
+}
+#endif

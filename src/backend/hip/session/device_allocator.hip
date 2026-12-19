@@ -196,13 +196,37 @@ class HipDeviceAllocator final : public DeviceAllocator {
       return false;
     }
     if (can == 0) return false;
-    if (hipSetDevice(device_id_) == hipSuccess) {
-      const hipError_t ep = hipDeviceEnablePeerAccess(peer_device_id, 0);
-      if (ep != hipSuccess && ep != hipErrorPeerAccessAlreadyEnabled) {
-        static_cast<void>(hipGetLastError());
-      }
+    if (hipSetDevice(device_id_) != hipSuccess) {
+      static_cast<void>(hipGetLastError());
+      return false;
+    }
+    const hipError_t ep = hipDeviceEnablePeerAccess(peer_device_id, 0);
+    if (ep != hipSuccess && ep != hipErrorPeerAccessAlreadyEnabled) {
+      static_cast<void>(hipGetLastError());
+      return false;
     }
     return true;
+  }
+
+  bool can_access_peer_pci(std::uint32_t peer_pci_hash) const override {
+    if (peer_pci_hash == 0 || peer_pci_hash == pci_hash32_) return false;
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) != hipSuccess) {
+      static_cast<void>(hipGetLastError());
+      return false;
+    }
+    for (int d = 0; d < dev_count; ++d) {
+      if (d == device_id_) continue;
+      hipDeviceProp_t props{};
+      if (hipGetDeviceProperties(&props, d) != hipSuccess) {
+        static_cast<void>(hipGetLastError());
+        continue;
+      }
+      if (pci_hash32(props) == peer_pci_hash) {
+        return can_access_peer(d);
+      }
+    }
+    return false;
   }
 
   void* allocate_ipc_buffer(std::uint64_t bytes, IpcMemHandle& handle_out) override {
@@ -269,17 +293,38 @@ class HipDeviceAllocator final : public DeviceAllocator {
     hip_check(hipGetLastError(), "gather_blocks_kernel");
   }
 
-  void scatter_d2d(const void* src_slab, std::uint64_t total_slab_bytes,
+  void scatter_d2d(const void* src_slab,
                    const ScatterItem* items, std::size_t count, bool remote_slab,
                    const ScratchBudget& budget) override {
-    (void)total_slab_bytes;
     if (count == 0) return;
     hip_check(hipSetDevice(device_id_), "hipSetDevice(scatter)");
-    // meta 扩容峰值不被预算接纳时直拷(dev→dev 逐项 memcpy,零工作区):
-    // 与本地小批量同为既有机制,不引入第二套 copies 路径。
+    const auto launch_scatter_slice = [&](const ScatterItem* slice, std::size_t slice_count) {
+      const std::size_t meta_bytes = slice_count * sizeof(ScatterItem);
+      const std::size_t meta_off = allocate_meta_offset(meta_bytes, budget);
+      auto* h_meta = static_cast<unsigned char*>(h_meta_pinned_) + meta_off;
+      auto* d_meta = static_cast<unsigned char*>(d_meta_buf_) + meta_off;
+      std::memcpy(h_meta, slice, meta_bytes);
+      hip_check(hipMemcpyAsync(d_meta, h_meta, meta_bytes, hipMemcpyHostToDevice,
+                               copy_stream_),
+                "hipMemcpyAsync(scatter meta)");
+      const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(slice_count, 4096));
+      hipLaunchKernelGGL(scatter_blocks_kernel, dim3(grid), dim3(256), 0, copy_stream_,
+                         static_cast<const unsigned char*>(src_slab),
+                         reinterpret_cast<const ScatterItem*>(d_meta), slice_count);
+      hip_check(hipGetLastError(), "scatter_blocks_kernel");
+    };
+    // meta 扩容峰值不被预算接纳时:远端 uncached IPC 指针优先复用既有 meta 环
+    // 分片走直连 kernel(避免 SDMA 回退),仅当尚无 meta 缓冲或本地小批量时直拷。
     const ScratchPeak meta_peak = meta_growth_peak(count * sizeof(ScatterItem));
     const bool kernel_ok = !scratch_reserve ||
                            scratch_reserve(meta_peak.device, meta_peak.host_pinned, budget);
+    if (remote_slab && !kernel_ok && meta_cap_bytes_ >= sizeof(ScatterItem)) {
+      const std::size_t max_slice = meta_cap_bytes_ / sizeof(ScatterItem);
+      for (std::size_t off = 0; off < count; off += max_slice) {
+        launch_scatter_slice(items + off, std::min(max_slice, count - off));
+      }
+      return;
+    }
     if ((!remote_slab && count <= kDirectMemcpyThreshold) || !kernel_ok) {
       for (std::size_t i = 0; i < count; ++i) {
         if (items[i].bytes == 0) continue;
@@ -290,19 +335,7 @@ class HipDeviceAllocator final : public DeviceAllocator {
       }
       return;
     }
-    const std::size_t meta_bytes = count * sizeof(ScatterItem);
-    const std::size_t meta_off = allocate_meta_offset(meta_bytes, budget);
-    auto* h_meta = static_cast<unsigned char*>(h_meta_pinned_) + meta_off;
-    auto* d_meta = static_cast<unsigned char*>(d_meta_buf_) + meta_off;
-    std::memcpy(h_meta, items, meta_bytes);
-    hip_check(hipMemcpyAsync(d_meta, h_meta, meta_bytes, hipMemcpyHostToDevice,
-                             copy_stream_),
-              "hipMemcpyAsync(scatter meta)");
-    const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(count, 4096));
-    hipLaunchKernelGGL(scatter_blocks_kernel, dim3(grid), dim3(256), 0, copy_stream_,
-                       static_cast<const unsigned char*>(src_slab),
-                       reinterpret_cast<const ScatterItem*>(d_meta), count);
-    hip_check(hipGetLastError(), "scatter_blocks_kernel");
+    launch_scatter_slice(items, count);
   }
 
   void gather_d2h_batch(void* host_dst, const GatherItem* items, std::size_t count,
@@ -399,8 +432,7 @@ class HipDeviceAllocator final : public DeviceAllocator {
         hip_check(hipMemcpyAsync(d_staging_buf_, h_staging_pinned_, chunk_aligned,
                                  hipMemcpyHostToDevice, copy_stream_),
                   "hipMemcpyAsync(scatter_h2d)");
-        scatter_d2d(d_staging_buf_, chunk_aligned, chunk_dev.data(), chunk_dev.size(), false,
-                    budget);
+        scatter_d2d(d_staging_buf_, chunk_dev.data(), chunk_dev.size(), false, budget);
       }
       sync_copy_stream();
       chunk_dev.clear();
@@ -433,18 +465,28 @@ class HipDeviceAllocator final : public DeviceAllocator {
   }
 
  private:
+  // 扩容与峰值查询的唯一计算公式:返回 0 表示无需新分配(含回绕到环首复用)。
+  std::size_t next_meta_capacity(std::size_t meta_bytes) const {
+    if (meta_bytes == 0) return 0;
+    const std::size_t aligned = static_cast<std::size_t>(align16(meta_bytes));
+    if (meta_used_bytes_ + aligned <= meta_cap_bytes_) return 0;
+    const std::size_t desired = std::min(
+        kMaxMetaCapBytes,
+        std::max({meta_used_bytes_ + aligned, meta_cap_bytes_ * 2, std::size_t{16384}}));
+    if (desired <= meta_cap_bytes_ && aligned <= meta_cap_bytes_) return 0;
+    return std::max({desired, aligned, std::size_t{4096}});
+  }
+
   std::size_t allocate_meta_offset(std::size_t bytes, const ScratchBudget& budget) {
     const std::size_t aligned = static_cast<std::size_t>(align16(bytes));
     if (meta_used_bytes_ + aligned > meta_cap_bytes_) {
-      const std::size_t desired = std::min(
-          kMaxMetaCapBytes,
-          std::max({meta_used_bytes_ + aligned, meta_cap_bytes_ * 2, std::size_t{16384}}));
+      const std::size_t next_cap = next_meta_capacity(bytes);
       if (meta_used_bytes_ > 0) {
         // Wait for in-flight copy_stream_ kernels reading earlier metadata slices.
         sync_copy_stream();  // resets meta_used_bytes_ = 0
       }
-      if (desired > meta_cap_bytes_ || aligned > meta_cap_bytes_) {
-        ensure_meta_buffers(std::max(desired, aligned), budget);
+      if (next_cap > 0) {
+        ensure_meta_buffers(next_cap, budget);
       }
     }
     const std::size_t off = meta_used_bytes_;
@@ -452,19 +494,9 @@ class HipDeviceAllocator final : public DeviceAllocator {
     return off;
   }
 
-  // 扩容峰值增量的唯一公式(peak 查询与实际扩容共用):新缓冲先分配、
-  // 旧缓冲后释放,峰值增量即新容量(设备与 pinned 同容量同式)。
   ScratchPeak meta_growth_peak(std::size_t meta_bytes) const {
-    if (meta_bytes == 0) return {};
-    const std::size_t aligned = static_cast<std::size_t>(align16(meta_bytes));
-    if (meta_used_bytes_ + aligned <= meta_cap_bytes_) return {};
-    const std::size_t desired =
-        std::min(kMaxMetaCapBytes,
-                 std::max({meta_used_bytes_ + aligned, meta_cap_bytes_ * 2,
-                           std::size_t{16384}}));
-    const std::size_t new_cap =
-        std::max({std::max(desired, aligned), meta_cap_bytes_ * 2, std::size_t{4096}});
-    return {new_cap, new_cap};
+    const std::size_t next_cap = next_meta_capacity(meta_bytes);
+    return next_cap > 0 ? ScratchPeak{next_cap, next_cap} : ScratchPeak{};
   }
 
   ScratchPeak staging_growth_peak(std::uint64_t bytes) const {
@@ -481,18 +513,26 @@ class HipDeviceAllocator final : public DeviceAllocator {
   // Monotonic scratch growth: allocate the new buffers first, free the old only after.
   // 分配前由管理器钩子按峰值复核预算(scratch_reserve),拒绝即抛
   // DeviceOOMError —— 扩容绝不静默突破配额。
-  void ensure_meta_buffers(std::size_t bytes, const ScratchBudget& budget) {
-    if (bytes <= meta_cap_bytes_) return;
-    const std::size_t new_cap = std::max({bytes, meta_cap_bytes_ * 2, std::size_t{4096}});
+  void ensure_meta_buffers(std::size_t new_cap, const ScratchBudget& budget) {
+    if (new_cap <= meta_cap_bytes_) return;
     if (scratch_reserve && !scratch_reserve(new_cap, new_cap, budget)) {
       throw DeviceOOMError("compqsim: HIP meta scratch growth exceeds memory budget");
     }
     void* new_host = nullptr;
-    hip_check(hipHostMalloc(&new_host, new_cap, hipHostMallocDefault), "hipHostMalloc(meta)");
+    const hipError_t herr = hipHostMalloc(&new_host, new_cap, hipHostMallocDefault);
+    if (herr == hipErrorOutOfMemory || herr == hipErrorMemoryAllocation) {
+      throw DeviceOOMError(std::string("compqsim: HIP hipHostMalloc(meta) OOM: ") +
+                           hipGetErrorString(herr));
+    }
+    hip_check(herr, "hipHostMalloc(meta)");
     void* new_dev = nullptr;
     const hipError_t err = hipMalloc(&new_dev, new_cap);
     if (err != hipSuccess) {
       static_cast<void>(hipHostFree(new_host));
+      if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) {
+        throw DeviceOOMError(std::string("compqsim: HIP hipMalloc(meta) OOM: ") +
+                             hipGetErrorString(err));
+      }
       hip_check(err, "hipMalloc(meta)");
     }
     if (h_meta_pinned_ != nullptr) static_cast<void>(hipHostFree(h_meta_pinned_));
@@ -500,6 +540,7 @@ class HipDeviceAllocator final : public DeviceAllocator {
     h_meta_pinned_ = new_host;
     d_meta_buf_ = new_dev;
     meta_cap_bytes_ = new_cap;
+    if (on_scratch_grown) on_scratch_grown();
   }
 
   void ensure_staging_buffers(std::uint64_t bytes, const ScratchBudget& budget) {
@@ -510,18 +551,28 @@ class HipDeviceAllocator final : public DeviceAllocator {
     }
     if (peak.device) {
       void* p = nullptr;
-      hip_check(hipMalloc(&p, peak.device), "hipMalloc(staging)");
+      const hipError_t err = hipMalloc(&p, peak.device);
+      if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) {
+        throw DeviceOOMError(std::string("compqsim: HIP hipMalloc(staging) OOM: ") +
+                             hipGetErrorString(err));
+      }
+      hip_check(err, "hipMalloc(staging)");
       if (d_staging_buf_ != nullptr) static_cast<void>(hipFree(d_staging_buf_));
       d_staging_buf_ = p;
       d_staging_cap_ = peak.device;
     }
     if (peak.host_pinned) {
       void* p = nullptr;
-      hip_check(hipHostMalloc(&p, peak.host_pinned, hipHostMallocDefault),
-                "hipHostMalloc(staging)");
+      const hipError_t herr = hipHostMalloc(&p, peak.host_pinned, hipHostMallocDefault);
+      if (herr == hipErrorOutOfMemory || herr == hipErrorMemoryAllocation) {
+        throw DeviceOOMError(std::string("compqsim: HIP hipHostMalloc(staging) OOM: ") +
+                             hipGetErrorString(herr));
+      }
+      hip_check(herr, "hipHostMalloc(staging)");
       if (h_staging_pinned_ != nullptr) static_cast<void>(hipHostFree(h_staging_pinned_));
       h_staging_pinned_ = p;
       h_staging_cap_ = peak.host_pinned;
+      if (on_scratch_grown) on_scratch_grown();
     }
   }
 

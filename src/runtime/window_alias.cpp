@@ -49,17 +49,15 @@ std::vector<compression::CompressedBlock> fetch_owner_blocks(
 }
 
 // Stage 起始别名表:每 Native R>1 stage 把每条 (alias, owner, transform)
-// 记录路由到持有 owner、别名源与下一阶段执行者三方。每 rank 只从与
-// 自身相关的记录导出 (owner, requester) 请求与本地引用;无关 rank 不
-// 持有无关记录。集体也为空表执行,全体 rank 同序进入稀疏交换。
+// 记录路由到持有 owner 与下一阶段执行者两方(其余 rank 既不发包也不读 owner)。
+// 集体也为空表执行,全体 rank 同序进入稀疏交换。
 std::vector<orbit_alias_table::Record> build_alias_table(
     CompressedState& state, const StageDistribution& current,
     const StageDistribution& next_distribution) {
   return route_orbit_alias_records(
       orbit_alias_table::records_of(state),
       [&current, &next_distribution](const orbit_alias_table::Record& r) {
-        return std::vector<int>{current.holder(r.owner), current.holder(r.alias),
-                                next_distribution.holder(r.alias)};
+        return std::vector<int>{current.holder(r.owner), next_distribution.holder(r.alias)};
       });
 }
 

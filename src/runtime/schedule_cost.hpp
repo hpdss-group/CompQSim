@@ -15,6 +15,7 @@
 #include "backend/pauli_orbit_plan.hpp"
 #include "compression/envelope_format.hpp"
 #include "compression/stage_fidelity.hpp"
+#include "planner/gate_semantics.hpp"
 #include "planner/planner.hpp"
 #include "runtime/distribution.hpp"
 #include "runtime/packet_forecast.hpp"
@@ -183,79 +184,31 @@ inline std::uint64_t drop_high_bits(std::uint64_t x, unsigned count) noexcept {
 }  // namespace detail
 
 inline MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
-                                      bool before_hier, bool after_hier,
-                                      unsigned ranks,
-                                      const ClusterTopology* topology) {
-  if (ranks <= 1 || (before == after && before_hier == after_hier)) return {};
-  if (!topology || !topology->multi_node()) {
-    return {moved_fraction(before, after, ranks), 0.};
-  }
-  const unsigned nodes = static_cast<unsigned>(topology->node_count);
-  const unsigned per_node = static_cast<unsigned>(topology->local_size(0));
-  if (topology->homogeneous() &&
-      detail::is_power_of_two_u32(nodes) &&
-      detail::is_power_of_two_u32(per_node)) {
-    const unsigned m = detail::floor_log2_u32(nodes);
-    const unsigned l = detail::floor_log2_u32(per_node);
-    if (before_hier != after_hier) {
-      const double total = 1. - 1. / static_cast<double>(ranks);
-      const double inter = 1. - 1. / static_cast<double>(nodes);
-      return {std::max(0., total - inter), inter};
-    }
-    if (before_hier && after_hier) {
-      const unsigned d_node = detail::differing_high_bits(before, after, m);
-      const unsigned d_local = detail::differing_low_bits(before, after, l);
-      const double inter = 1. - std::ldexp(1., -static_cast<int>(d_node));
-      const double total =
-          1. - std::ldexp(1., -static_cast<int>(std::min(m + l, d_node + d_local)));
-      return {std::max(0., total - inter), inter};
-    }
-    const std::uint64_t before_hi = detail::drop_low_bits(before, l);
-    const std::uint64_t after_hi = detail::drop_low_bits(after, l);
-    const unsigned d_node = detail::differing_low_bits(before_hi, after_hi, m);
-    const unsigned d_local = detail::differing_low_bits(before, after, l);
-    const double inter = 1. - std::ldexp(1., -static_cast<int>(d_node));
-    const double total = 1. - std::ldexp(1., -static_cast<int>(d_node + d_local));
-    return {std::max(0., total - inter), inter};
-  }
-  const unsigned m = detail::ceil_log2_u32(nodes);
-  if (before_hier && after_hier && detail::differing_high_bits(before, after, m) == 0) {
-    if (before == after) return {};
-    const double avg_local = std::max(1., static_cast<double>(ranks) / nodes);
-    return {1. - 1. / avg_local, 0.};
-  }
-  const double total = (before_hier != after_hier)
-                           ? (1. - 1. / static_cast<double>(ranks))
-                           : moved_fraction(before, after, ranks);
-  const double inter = total * (1. - 1. / static_cast<double>(nodes));
-  return {std::max(0., total - inter), inter};
-}
-
-inline MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
                                       PlacementMode before_mode,
                                       PlacementMode after_mode,
                                       unsigned ranks,
                                       const ClusterTopology* topology) {
   if (ranks <= 1 || (before == after && before_mode == after_mode)) return {};
-  const bool before_hier = before_mode != PlacementMode::kFlat;
-  const bool after_hier = after_mode != PlacementMode::kFlat;
   if (!topology || !topology->multi_node()) {
-    if (before_mode == PlacementMode::kRankContiguous &&
-        after_mode == PlacementMode::kRankContiguous) {
+    // On a single node, kNodeContiguous degenerates to kFlat (round-robin).
+    const bool before_rc = before_mode == PlacementMode::kRankContiguous;
+    const bool after_rc = after_mode == PlacementMode::kRankContiguous;
+    if (before_rc && after_rc) {
       if (detail::is_power_of_two_u32(ranks)) {
         const unsigned d =
             detail::differing_high_bits(before, after, detail::floor_log2_u32(ranks));
         return {1. - std::ldexp(1., -static_cast<int>(d)), 0.};
       }
-      const unsigned k = detail::ceil_log2_u32(ranks);
-      if (detail::differing_high_bits(before, after, k) == 0) return {};
+      // For non-power-of-two ranks, chunk boundaries do not align with top
+      // ceil(log2(r)) bits, so any outer-mask change crosses rank boundaries.
       return {1. - 1. / static_cast<double>(ranks), 0.};
     }
-    if (before_mode == PlacementMode::kFlat && after_mode == PlacementMode::kFlat) {
+    if (!before_rc && !after_rc) {
       return {moved_fraction(before, after, ranks), 0.};
     }
     return {1. - 1. / static_cast<double>(ranks), 0.};
   }
+
   const unsigned nodes = static_cast<unsigned>(topology->node_count);
   const unsigned per_node = static_cast<unsigned>(topology->local_size(0));
   if (topology->homogeneous() &&
@@ -263,6 +216,22 @@ inline MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
       detail::is_power_of_two_u32(per_node)) {
     const unsigned m = detail::floor_log2_u32(nodes);
     const unsigned l = detail::floor_log2_u32(per_node);
+    const bool before_hier = before_mode != PlacementMode::kFlat;
+    const bool after_hier = after_mode != PlacementMode::kFlat;
+    if (before_hier != after_hier) {
+      const double total = 1. - 1. / static_cast<double>(ranks);
+      const double inter = 1. - 1. / static_cast<double>(nodes);
+      return {std::max(0., total - inter), inter};
+    }
+    if (!before_hier && !after_hier) {
+      const std::uint64_t before_hi = detail::drop_low_bits(before, l);
+      const std::uint64_t after_hi = detail::drop_low_bits(after, l);
+      const unsigned d_node = detail::differing_low_bits(before_hi, after_hi, m);
+      const unsigned d_local = detail::differing_low_bits(before, after, l);
+      const double inter = 1. - std::ldexp(1., -static_cast<int>(d_node));
+      const double total = 1. - std::ldexp(1., -static_cast<int>(d_node + d_local));
+      return {std::max(0., total - inter), inter};
+    }
     if (before_mode == PlacementMode::kRankContiguous &&
         after_mode == PlacementMode::kRankContiguous) {
       const unsigned d_node = detail::differing_high_bits(before, after, m);
@@ -273,23 +242,63 @@ inline MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
           1. - std::ldexp(1., -static_cast<int>(std::min(m + l, d_node + d_local)));
       return {std::max(0., total - inter), inter};
     }
-    if ((before_mode == PlacementMode::kNodeContiguous &&
-         after_mode == PlacementMode::kRankContiguous) ||
-        (before_mode == PlacementMode::kRankContiguous &&
-         after_mode == PlacementMode::kNodeContiguous)) {
+    if (before_mode == PlacementMode::kNodeContiguous &&
+        after_mode == PlacementMode::kNodeContiguous) {
       const unsigned d_node = detail::differing_high_bits(before, after, m);
+      const unsigned d_local = detail::differing_low_bits(before, after, l);
       const double inter = 1. - std::ldexp(1., -static_cast<int>(d_node));
-      const double total = 1. - 1. / static_cast<double>(ranks);
+      const double total =
+          1. - std::ldexp(1., -static_cast<int>(std::min(m + l, d_node + d_local)));
       return {std::max(0., total - inter), inter};
     }
-    return moved_fractions(before, after, before_hier, after_hier, ranks, topology);
+    // kNodeContiguous <-> kRankContiguous on homogeneous power-of-two cluster:
+    // both partition nodes by the same top m bits.
+    const unsigned d_node = detail::differing_high_bits(before, after, m);
+    const double inter = 1. - std::ldexp(1., -static_cast<int>(d_node));
+    if (d_node == 0) {
+      if (before == after && static_cast<unsigned>(__builtin_popcountll(before)) <= m + l) {
+        return {0., 0.};
+      }
+      return {1. - 1. / static_cast<double>(per_node), 0.};
+    }
+    const double total = 1. - 1. / static_cast<double>(ranks);
+    return {std::max(0., total - inter), inter};
   }
-  if (before_mode == PlacementMode::kRankContiguous &&
-      after_mode == PlacementMode::kRankContiguous &&
-      detail::differing_high_bits(before, after, detail::ceil_log2_u32(ranks)) == 0) {
-    return {};
+
+  // Non-power-of-two or heterogeneous multi-node cluster.
+  const unsigned m = detail::ceil_log2_u32(nodes);
+  const bool before_hier = before_mode != PlacementMode::kFlat;
+  const bool after_hier = after_mode != PlacementMode::kFlat;
+  const double avg_local = std::max(1., static_cast<double>(ranks) / nodes);
+  if (before_hier && after_hier) {
+    const bool same_node_partition =
+        topology->homogeneous() && detail::is_power_of_two_u32(nodes) &&
+        detail::differing_high_bits(before, after, m) == 0;
+    if (same_node_partition ||
+        (before == after && before_mode != after_mode)) {
+      return {1. - 1. / avg_local, 0.};
+    }
+    if (before_mode == PlacementMode::kNodeContiguous &&
+        after_mode == PlacementMode::kNodeContiguous &&
+        detail::differing_high_bits(before, after, m) == 0) {
+      return {1. - 1. / avg_local, 0.};
+    }
   }
-  return moved_fractions(before, after, before_hier, after_hier, ranks, topology);
+  const double total = (before_mode != after_mode)
+                           ? (1. - 1. / static_cast<double>(ranks))
+                           : moved_fraction(before, after, ranks);
+  const double inter = std::min(total, 1. - 1. / static_cast<double>(nodes));
+  return {std::max(0., total - inter), inter};
+}
+
+inline MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
+                                      bool before_hier, bool after_hier,
+                                      unsigned ranks,
+                                      const ClusterTopology* topology) {
+  return moved_fractions(before, after,
+                         before_hier ? PlacementMode::kNodeContiguous : PlacementMode::kFlat,
+                         after_hier ? PlacementMode::kNodeContiguous : PlacementMode::kFlat,
+                         ranks, topology);
 }
 
 // A span determines both its minimal inner mask and the preceding mixing
@@ -510,12 +519,16 @@ inline Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const Nativ
     }
     const double consecutive = count == 1 ? 1. :
         std::min(active, active_run(outer, prior, paired ? flip : 0));
+    const std::uint64_t unit_outer =
+        (cross_group && flip)
+            ? (outer & ~(std::uint64_t{1} << (63 - __builtin_clzll(flip))))
+            : outer;
     const auto moved =
-        i ? moved_fractions(previous_outer, outer, previous_mode, actual_mode, ranks,
+        i ? moved_fractions(previous_outer, unit_outer, previous_mode, actual_mode, ranks,
                             limits.topology.get())
           : MovedFractions{};
     const double moved_total = moved.intra + moved.inter;
-    previous_outer = outer;
+    previous_outer = unit_outer;
     previous_mode = actual_mode;
     const double bytes = std::ldexp(8., w);
     const double batches = std::max(1., bytes / kUnitBytes);
@@ -591,9 +604,23 @@ inline ExecutionPlan select(const Circuit& circuit, const Options& options, int 
     return p.stages.empty() ? 0. : price(estimate(circuit, p, limits, options, ranks, quotes));
   };
   const auto ceiling = limits.group_cap();
+  const auto resolved_b = resolve_plan_config(options, circuit.num_qubits).block_qubits;
+  unsigned min_gate_width = resolved_b;
+  for (const GateOp& op : circuit.ops) {
+    if (op.type == GateType::I) continue;
+    unsigned high = 0;
+    for (std::uint32_t q : mixing_qubits(op)) {
+      if (q >= resolved_b) ++high;
+    }
+    min_gate_width = std::max(min_gate_width, resolved_b + high);
+  }
   // Search balanced cuts where two banks, an orbit snapshot and a packet
-  // group can coexist. A one-pass candidate must not prune this search.
-  const auto streamed = std::max<unsigned>(kDefaultGroupQubits, ceiling > 2 ? ceiling - 2 : 0);
+  // group can coexist. Never cap below a single gate's required width when
+  // ceiling admits it (e.g. wide native b=21..28 with automatic group_qubits).
+  const auto streamed = std::min<unsigned>(
+      ceiling,
+      std::max({static_cast<unsigned>(kDefaultGroupQubits),
+                ceiling > 2 ? ceiling - 2 : 0u, min_gate_width}));
   auto best = plan(circuit, options, ranks, score, streamed);
   if (best.stages.empty()) return best;
   const auto baseline = estimate(circuit, best, limits, options, ranks, quotes);

@@ -456,73 +456,35 @@ std::vector<std::pair<int, std::vector<std::byte>>> exchange_bytes_sparse(
   }
 
   constexpr std::size_t kSparseSegmentBytes = std::size_t{1} << 28;
-  std::vector<MPI_Request> send_reqs;
-  send_reqs.reserve(remotes.size());
+  std::vector<detail::NbxSendSegment> sends;
+  sends.reserve(remotes.size());
   for (const auto& [dst, pkt] : remotes) {
     if (pkt.empty()) {
-      MPI_Request req = MPI_REQUEST_NULL;
-      check_mpi(MPI_Issend(nullptr, 0, MPI_BYTE, dst, data_tag, st.comm, &req),
-                "MPI_Issend(exchange_bytes_sparse)");
-      send_reqs.push_back(req);
+      sends.push_back({dst, nullptr, 0});
       continue;
     }
     for (std::size_t off = 0; off < pkt.size(); off += kSparseSegmentBytes) {
       const std::size_t chunk = std::min(kSparseSegmentBytes, pkt.size() - off);
-      MPI_Request req = MPI_REQUEST_NULL;
-      check_mpi(MPI_Issend(pkt.data() + off,
-                           detail::checked_mpi_count(chunk, "exchange_bytes_sparse"),
-                           MPI_BYTE, dst, data_tag, st.comm, &req),
-                "MPI_Issend(exchange_bytes_sparse)");
-      send_reqs.push_back(req);
+      sends.push_back({dst, pkt.data() + off,
+                       detail::checked_mpi_count(chunk, "exchange_bytes_sparse")});
     }
   }
 
-  // Hoefler NBX progress loop: drain incoming payloads while the
-  // synchronous sends and then the nonblocking barrier are in flight.
-  // The barrier is entered only after every local send completed, i.e.
-  // after each peer matched it with MPI_Mrecv, so no payload can still
-  // be in flight to this rank once the barrier completes.
-  MPI_Request barrier_req = MPI_REQUEST_NULL;
-  bool sends_done = false;
-  bool barrier_done = false;
-  while (!(sends_done && barrier_done)) {
-    for (;;) {
-      int flag = 0;
-      MPI_Message msg;
-      MPI_Status status;
-      check_mpi(MPI_Improbe(MPI_ANY_SOURCE, data_tag, st.comm, &flag, &msg, &status),
-                "MPI_Improbe(exchange_bytes_sparse)");
-      if (flag == 0) break;
-      int count = 0;
-      check_mpi(MPI_Get_count(&status, MPI_BYTE, &count),
-                "MPI_Get_count(exchange_bytes_sparse)");
-      const int src = status.MPI_SOURCE;
-      std::vector<std::byte> buf(static_cast<std::size_t>(count));
-      check_mpi(MPI_Mrecv(count > 0 ? buf.data() : nullptr, count, MPI_BYTE, &msg,
-                          MPI_STATUS_IGNORE),
-                "MPI_Mrecv(exchange_bytes_sparse)");
-      auto& slot = received[src];
-      slot.insert(slot.end(), buf.begin(), buf.end());
-    }
-    if (!sends_done) {
-      int all_sent = send_reqs.empty() ? 1 : 0;
-      if (all_sent == 0) {
-        check_mpi(MPI_Testall(static_cast<int>(send_reqs.size()), send_reqs.data(),
-                              &all_sent, MPI_STATUSES_IGNORE),
-                  "MPI_Testall(exchange_bytes_sparse)");
-      }
-      if (all_sent != 0) {
-        sends_done = true;
-        check_mpi(MPI_Ibarrier(st.comm, &barrier_req),
-                  "MPI_Ibarrier(exchange_bytes_sparse)");
-      }
-    } else {
-      int bflag = 0;
-      check_mpi(MPI_Test(&barrier_req, &bflag, MPI_STATUS_IGNORE),
-                "MPI_Test(exchange_bytes_sparse barrier)");
-      if (bflag != 0) barrier_done = true;
-    }
-  }
+  detail::nbx_exchange_sparse(
+      st.comm, data_tag, sends,
+      [&](int src, int count, MPI_Message* msg) {
+        std::vector<std::byte> buf(static_cast<std::size_t>(count));
+        check_mpi(MPI_Mrecv(count > 0 ? buf.data() : nullptr, count, MPI_BYTE, msg,
+                            MPI_STATUS_IGNORE),
+                  "MPI_Mrecv(exchange_bytes_sparse)");
+        auto& slot = received[src];
+        if (slot.empty()) {
+          slot = std::move(buf);
+        } else {
+          slot.insert(slot.end(), buf.begin(), buf.end());
+        }
+      },
+      [](const char* what) { mpi_call_failed(what, MPI_ERR_OTHER); });
 
   std::vector<std::pair<int, std::vector<std::byte>>> result;
   result.reserve(received.size());

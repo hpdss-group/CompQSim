@@ -1150,3 +1150,32 @@ TEST_CASE("Admission counts pinned and never-used segments without double credit
   CHECK(second.handle.capacity == size / 2);
   f.check_identity();
 }
+
+TEST_CASE("Admission over budget with pageless tier-1 idle slots matches try_allocate_device",
+          "[memory][contract]") {
+  Fixture f(64 * MIB);
+  auto& m = f.mgr;
+  // Occupied = 512 KiB (live) + 2 x 512 KiB (pageless idle) = 1.5 MiB > 1 MiB budget,
+  // while occupied - reclaimable = 512 KiB <= 1 MiB (room after reclaim = 512 KiB).
+  HandleGuard live(m, m.try_allocate_device(512 * KIB, kDev, 4));
+  HandleGuard idle1(m, m.try_allocate_device(512 * KIB, kDev, 4));
+  HandleGuard idle2(m, m.try_allocate_device(512 * KIB, kDev, 4));
+  REQUIRE_FALSE(live.handle.null());
+  REQUIRE_FALSE(idle1.handle.null());
+  REQUIRE_FALSE(idle2.handle.null());
+  CHECK(m.device_id_of(live.handle) == kDev);
+  idle1.reset({});
+  idle2.reset({});
+  REQUIRE(m.device_occupied_bytes(kDev) == 3 * 512 * KIB);
+  REQUIRE(m.reclaimable_bytes(kDev) == 2 * 512 * KIB);
+
+  // Regression (C4): pageless tier-1 slots must not burn loop iterations and return 0.
+  CHECK(m.device_admissible_blocks(kDev, 1, 512 * KIB, 1) == 1);
+  CHECK(m.device_admissible_blocks(kDev, 1, 512 * KIB, 4) == 1);
+  HandleGuard alloc(m, m.try_allocate_device(512 * KIB, kDev, 1));
+  CHECK_FALSE(alloc.handle.null());
+  CHECK_THROWS_AS(m.attach_device_allocator(kDev, nullptr), std::invalid_argument);
+  alloc.reset({});
+  live.reset({});
+  f.check_identity();
+}

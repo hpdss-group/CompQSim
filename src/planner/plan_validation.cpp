@@ -97,7 +97,9 @@ void validate_plan_for_execute(const ExecutionPlan& plan, const StateLayout& sta
   }
   if (plan.config.workspace > WorkspaceMode::kPipeline ||
       plan.config.block_qubits != plan.layout.block_qubits ||
-      plan.config.block_qubits == 0 || plan.config.group_qubits < plan.config.block_qubits) {
+      plan.config.block_qubits == 0 ||
+      plan.config.group_qubits < plan.config.block_qubits ||
+      plan.config.group_qubits > plan.layout.num_qubits) {
     throw_invalid("plan carries an invalid resolved PlanConfig");
   }
   // 显式 group 经生成端解析(收敛到 n、抬升到 block)后才写入 plan.config:

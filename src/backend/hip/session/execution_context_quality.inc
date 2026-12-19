@@ -166,7 +166,7 @@
   void begin_compression_stage(const CompressionStageConfig& stage) override {
     pace_encode_ = false;
     const auto exact = stage.exact;
-    if (narrow_begin_ && stage.stage == narrow_begin_ && banks_->second_available() &&
+    if (narrow_begin_ && stage.stage >= narrow_begin_ && banks_->second_available() &&
         ws_valid_amplitudes_ <= ws_amplitudes_ / 2) {
       // Finished groups have joined both streams. Preserve two independent
       // logical banks, including the correct plane stride for SoA.
@@ -186,8 +186,11 @@
     limits.bound = stage.numeric_bound;
     budget_ledger_.begin_stage(limits, !exact);
     norm_audit_ = stage.norm_audit;
-    if (norm_audit_ && audit_result_.data == nullptr)
-      audit_result_.allocate(kAuditMaxBlocks * sizeof(double));
+    if (norm_audit_ && audit_result_.data == nullptr) {
+      const std::uint64_t audit_bytes = kAuditMaxBlocks * sizeof(double);
+      require_device_capacity(audit_bytes, device_admission(options_));
+      audit_result_.allocate(audit_bytes);
+    }
     audit_stage_gate_before_energy_ = 0.0;
     audit_stage_gate_after_energy_ = 0.0;
     audit_gate_pending_ = false;

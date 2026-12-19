@@ -44,7 +44,8 @@ GroupOperation::GroupOperation(const PreparedGateGroup& gates,
   auto& pool = memory::MemoryManager::instance();
   const unsigned b = it.layout().block_qubits;
   if (prefer_device_output && blocks_per_group > 1 && b <= 16 &&
-      options.codec == "native" && pool.device_allocator(options.device_id)) {
+      options.codec == "native" && options.host_memory_budget_mb == 0 &&
+      pool.device_allocator(options.device_id)) {
     const auto ranks = source ? source->shard_size() : 1;
     const auto groups = 1 + (it.group_count() - 1) / ranks;
     const schedule_cost::PacketModel model{options.fidelity_error_budget};
@@ -209,6 +210,13 @@ GroupOperation::~GroupOperation() {
                    "(a job-level failure path must follow)\n");
       std::fflush(stderr);
       std::abort();
+    }
+  } else if (phase_ != Phase::kDone && phase_ != Phase::kMoved && context_ != nullptr) {
+    // 异常栈展开:先排干在途异步 D2H,再销毁 outputs_ 释放 Host 租约,
+    // 防止 PinnedStaging::deliver 写入已释放/复用内存。
+    try {
+      context_->synchronize();
+    } catch (...) {
     }
   }
 }

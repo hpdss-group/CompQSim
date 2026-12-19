@@ -674,6 +674,9 @@ std::uint64_t MemoryManager::reclaim(bool host, bool device, int device_id, std:
 
 void MemoryManager::attach_device_allocator(int device_id,
                                             std::unique_ptr<DeviceAllocator> allocator) {
+  if (allocator == nullptr) {
+    throw_invalid("cannot attach null device allocator for device " + std::to_string(device_id));
+  }
   // 工作区扩容点复核同一预算上界(峰值增量):分配器不自带预算参数,
   // 经本钩子向管理器查询,保证 meta/staging 增长不突破用户预算。
   allocator->scratch_reserve = [this, device_id](std::uint64_t device_growth,
@@ -681,6 +684,7 @@ void MemoryManager::attach_device_allocator(int device_id,
                                                  const ScratchBudget& budget) {
     return device_scratch_admits(device_id, device_growth, host_growth, budget);
   };
+  allocator->on_scratch_grown = [this]() { note_host_transient(); };
   device_allocators_[device_id] = std::move(allocator);
   // 新分配器 = 新数据源:free/total 缓存与保留水位全部失效重来。
   device_free_cache_.erase(device_id);
@@ -834,8 +838,10 @@ std::uint64_t MemoryManager::device_admissible_blocks(
   const std::uint64_t budget = device_budget_bytes(device_id, user_budget_mb);
   const auto occupied = device_occupied_bytes(device_id);
   auto reclaimable = reclaimable_bytes(device_id);
-  // Over quota, the allocator reclaims complete idle pages before borrowing.
-  // In-use pages survive: their free slots are reusable but never reclaimable.
+  // Over quota, try_allocate_device reclaims all complete idle pages and
+  // pageless single slots before borrowing. In-use pages survive: their free
+  // slots remain reusable (tier1/tier2) while reclaimed bytes feed room_now().
+  const bool over_budget = occupied > budget;
   if (occupied - reclaimable > budget) return 0;
   // 顺序模拟(与逐块实际分配同序,单游标提前结束,不预扫/预分配):
   // 每块依次走一级槽 → 余量足够则新物理(可回收字节经回收变现计入
@@ -853,15 +859,6 @@ std::uint64_t MemoryManager::device_admissible_blocks(
     return physical_room(free_sim > 0 ? static_cast<std::uint64_t>(free_sim) : 0,
                          device_total_cache_.at(device_id));
   };
-  // 一级槽仅两种形态:无页单槽(借用即从可回收中扣除该槽)或已钉住页
-  // 成员(无回收变化)。未发布页段不入一级(见 compatible),其容量经
-  // room 的可回收项计价——同一物理容量只走回收一条变现路径。
-  const auto pin_charge = [&](const Slot& slot) -> bool {
-    if (slot.page) return true;
-    if (occupied > budget) return false;
-    reclaimable -= slot.capacity;
-    return true;
-  };
   auto it1 = device_free_.lower_bound(capacity);
   Slot* cur1 = it1 == device_free_.end() ? nullptr : it1->second.first;
   auto it2 = device_free_.lower_bound(capacity);
@@ -874,6 +871,7 @@ std::uint64_t MemoryManager::device_admissible_blocks(
         Slot* slot = cur1;
         cur1 = cur1->next;
         if (slot->page && slot->page->leased == 0) continue;  // 未发布页段:回收变现
+        if (over_budget && !slot->page) continue;             // 超预算时无页槽经回收变现
         if (slot->reusable(capacity, device_id)) {
           tier1 = slot;
           break;
@@ -885,7 +883,9 @@ std::uint64_t MemoryManager::device_admissible_blocks(
       }
     }
     if (tier1 != nullptr) {
-      if (pin_charge(*tier1)) ++reused;
+      // 无页单槽借用即从可回收中扣除该槽;已钉住页成员无回收变化。
+      if (!tier1->page) reclaimable -= tier1->capacity;
+      ++reused;
       continue;
     }
     if (room_now() >= capacity) {
@@ -1014,6 +1014,14 @@ void* MemoryManager::device_write(const BufferHandle& handle, std::uint64_t len)
   return slot.device;
 }
 
+int MemoryManager::device_id_of(const BufferHandle& handle) const {
+  const Slot& slot = leased_slot(handle);
+  if (slot.tier != MemoryTier::kDevice) {
+    throw_invalid("device_id_of on non-device buffer");
+  }
+  return slot.device_id;
+}
+
 void MemoryManager::copy_device_to_host(const BufferHandle& handle, void* dst,
                                         std::uint64_t len) const {
   const Slot& slot = leased_slot(handle);
@@ -1130,12 +1138,21 @@ void* MemoryManager::try_allocate_ipc_slab(int device_id, const ScratchBudget& b
   const ScratchPeak meta = allocator->meta_scratch_peak(meta_bytes);
   if (meta.host_pinned > 0 && budget.host_mb != 0) {
     const std::uint64_t host_budget = budget.host_mb << 20;
-    const std::uint64_t occupied = host_usage().occupied_bytes();
-    if (meta.host_pinned > (host_budget > occupied ? host_budget - occupied : 0))
-      return nullptr;
+    std::uint64_t occupied = host_usage().occupied_bytes();
+    if (meta.host_pinned > (host_budget > occupied ? host_budget - occupied : 0)) {
+      reclaim_idle(false);
+      occupied = host_usage().occupied_bytes();
+      if (meta.host_pinned > (host_budget > occupied ? host_budget - occupied : 0))
+        return nullptr;
+    }
   }
-  // 占用已含同 key 旧 slab 与退休 slab(登记未注销),余量即峰值可用额度。
-  const std::uint64_t room = device_usage(device_id, budget.device_mb).room_bytes();
+  // 占用已含同 key 旧 slab 与退休 slab(登记未注销),余量不足时先回收设备空闲槽。
+  std::uint64_t room = device_usage(device_id, budget.device_mb).room_bytes();
+  if ((room <= meta.device || room - meta.device < needed) &&
+      reclaimable_bytes(device_id) > 0) {
+    reclaim_device_idle(device_id);
+    room = device_usage(device_id, budget.device_mb).room_bytes();
+  }
   if (room <= meta.device || room - meta.device < needed) return nullptr;
   const std::uint64_t cap = std::min(desired, room - meta.device);
   if (cap < needed) return nullptr;
@@ -1143,10 +1160,16 @@ void* MemoryManager::try_allocate_ipc_slab(int device_id, const ScratchBudget& b
   try {
     ptr = allocator->allocate_ipc_buffer(cap, handle_out);
   } catch (const DeviceOOMError&) {
+    device_free_cache_.erase(device_id);
     return nullptr;  // 物理余量不足:调用方走 wire 路径(与预算拒绝同一出口)。
   }
-  note_external_device_usage(device_id, key,
-                             external_device_value(device_id, key) + cap);
+  try {
+    note_external_device_usage(device_id, key,
+                               external_device_value(device_id, key) + cap);
+  } catch (...) {
+    allocator->free_ipc_buffer(ptr);
+    throw;
+  }
   cap_out = cap;
   return ptr;
 }

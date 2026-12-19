@@ -80,6 +80,8 @@ class DeviceAllocator {
   std::function<bool(std::uint64_t device_growth, std::uint64_t host_growth,
                      const ScratchBudget&)>
       scratch_reserve;
+  // 宿主 pinned 工作区完成扩容后的记账通知(刷新 host_transient_peak)。
+  std::function<void()> on_scratch_grown;
   // 安全点同步拷贝(②:窗口边界后使用;④随异步化演进)。
   virtual void copy_d2h(const void* device, void* host, std::uint64_t bytes) = 0;
   virtual void copy_h2d(const void* host, void* device, std::uint64_t bytes) = 0;
@@ -87,6 +89,9 @@ class DeviceAllocator {
   virtual bool supports_ipc() const { return false; }
   virtual std::uint32_t physical_id_hash() const { return 0; }
   virtual bool can_access_peer(int /*peer_device_id*/) const { return false; }
+  // 按物理 PCI 身份解析本进程可见设备并启用/校验对端 P2P 读访问(不假设
+  // 各进程局部 device_id 编号一致)。
+  virtual bool can_access_peer_pci(std::uint32_t /*peer_pci_hash*/) const { return false; }
   virtual void* allocate_ipc_buffer(std::uint64_t /*bytes*/, IpcMemHandle& /*handle_out*/) {
     throw std::runtime_error("compqsim: device IPC unsupported");
   }
@@ -103,7 +108,7 @@ class DeviceAllocator {
                           std::size_t /*count*/, const ScratchBudget& = {}) {
     throw std::runtime_error("compqsim: gather_d2d unsupported");
   }
-  virtual void scatter_d2d(const void* /*src_slab*/, std::uint64_t /*total_slab_bytes*/,
+  virtual void scatter_d2d(const void* /*src_slab*/,
                            const ScatterItem* /*items*/, std::size_t /*count*/,
                            bool /*remote_slab*/ = false,
                            const ScratchBudget& = {}) {

@@ -95,6 +95,7 @@ class Trial {
   std::uint64_t group_xor_=0,pivot_=0,observed_group_=kNoGroup,owner_group_=kNoGroup;
   unsigned slot_xor_=0,slot_pivot_=0,local_xor_=0,capacity_=0;
   unsigned storage_capacity_=0;
+  std::size_t storage_capacity_bytes_=0;
   std::uint32_t block_qubits_=0;
   std::size_t block_amplitudes_=0;
   WorkspaceLayout layout_ = WorkspaceLayout::kAoS;

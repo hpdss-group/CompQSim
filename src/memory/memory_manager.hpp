@@ -195,6 +195,8 @@ class MemoryManager {
   // 设备指针访问(仅 Device 槽;Host 槽抛错)。
   const void* device_read(const BufferHandle& handle) const;
   void* device_write(const BufferHandle& handle, std::uint64_t len);
+  // 返回已租出 Device 槽所属设备编号(非 Device 槽抛错)。
+  int device_id_of(const BufferHandle& handle) const;
   // 设备载荷只读拷贝到宿主缓冲(不改变驻留层级;供阶段边界测试采集等
   // 只读观察使用)。仅 Device 槽;len 超容量抛错。
   void copy_device_to_host(const BufferHandle& handle, void* dst, std::uint64_t len) const;

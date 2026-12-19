@@ -691,13 +691,16 @@ void Trial::ensure_metadata(unsigned count) {
 }
 
 void Trial::ensure_storage(unsigned count) {
-  if (count<=storage_capacity_) return;
+  const std::size_t needed_bytes = std::size_t(count) * block_amplitudes_ * sizeof(float2);
+  if (count <= storage_capacity_ && needed_bytes <= storage_capacity_bytes_) return;
   if (storage_) static_cast<void>(hipFree(storage_));
-  storage_=nullptr;
-  storage_capacity_=0;
-  hip_check(hipMalloc(reinterpret_cast<void**>(&storage_),
-                      std::size_t(count)*block_amplitudes_*sizeof(float2)),"allocate orbit alias storage");
-  storage_capacity_=count;
+  storage_ = nullptr;
+  storage_capacity_ = 0;
+  storage_capacity_bytes_ = 0;
+  hip_check(hipMalloc(reinterpret_cast<void**>(&storage_), needed_bytes),
+            "allocate orbit alias storage");
+  storage_capacity_ = count;
+  storage_capacity_bytes_ = needed_bytes;
 }
 
 }  // namespace compqsim::backend::hip::orbit_alias

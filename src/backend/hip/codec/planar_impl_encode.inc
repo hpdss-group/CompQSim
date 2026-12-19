@@ -14,6 +14,11 @@
     next_prepared = 0;
     prepared[0] = {};
     prepared[0].input = inputs[0];
+    if (!window_budget.submit_mask.empty() && !window_budget.submit_mask[0]) {
+      prepared[0].external = true;
+      prepared[0].external_moments = window_budget.external[0];
+      return 0;
+    }
     const auto scan = scan_exact_input(inputs[0]);
     prepared[0].scan = scan;
     prepared[0].has_scan = true;
@@ -162,9 +167,15 @@
       check_budget_output = true;
       return true;
     };
+    float last_half = plan.half;
     bool done = attempt(plan.half);
-    if (!done && plan.safe > 0.f && plan.safe < plan.half)
+    if (!done && plan.safe > 0.f && plan.safe < plan.half) {
+      last_half = plan.safe;
       done = attempt(plan.safe);
+    }
+    if (!done && credit_safe_half > 0.f && credit_safe_half < last_half) {
+      done = attempt(credit_safe_half);
+    }
     prepared[0].bound = done ? double(prepared[0].multichunk_bound) : 0.;
     if (!done) {
       prepared[0].multichunk_native = false;
@@ -463,8 +474,13 @@
       drain.complete = true;
       return true;
     };
+    float last_half = plan.half;
     if (attempt(plan.half)) return submitted_streams;
-    if (plan.safe > 0.f && plan.safe < plan.half && attempt(plan.safe))
+    if (plan.safe > 0.f && plan.safe < plan.half) {
+      last_half = plan.safe;
+      if (attempt(plan.safe)) return submitted_streams;
+    }
+    if (credit_safe_half > 0.f && credit_safe_half < last_half && attempt(credit_safe_half))
       return submitted_streams;
     reset_raw();
     check_budget_output = false;
@@ -496,6 +512,11 @@
     stream_count_ = 0;
     prepared[0] = {};
     prepared[0].input = inputs[0];
+    if (!window_budget.submit_mask.empty() && !window_budget.submit_mask[0]) {
+      prepared[0].external = true;
+      prepared[0].external_moments = window_budget.external[0];
+      return 0;
+    }
     const auto reset_raw = [&] {
       prepared[0].multichunk_native = false;
       prepared[0].multichunk_assembled = false;
@@ -809,8 +830,13 @@
       drain.complete = true;
       return true;
     };
+    float last_half = plan.half;
     if (attempt(plan.half)) return submitted_streams;
-    if (plan.safe > 0.f && plan.safe < plan.half && attempt(plan.safe))
+    if (plan.safe > 0.f && plan.safe < plan.half) {
+      last_half = plan.safe;
+      if (attempt(plan.safe)) return submitted_streams;
+    }
+    if (credit_safe_half > 0.f && credit_safe_half < last_half && attempt(credit_safe_half))
       return submitted_streams;
     reset_raw();
     check_budget_output = false;

@@ -18,6 +18,8 @@ pattern::Recipe specialize(const compression::TemplateHintRecipe& recipe, BlockI
   pattern::Recipe local{};
   for (const auto& term : recipe.terms) {
     if ((high & term.support_mask) != (term.support_value & ~local_mask)) continue;
+    if (local.count >= 2)
+      throw std::invalid_argument("compqsim: logical template hint exceeds 2 active terms");
     auto& t = local.terms[local.count++];
     t.support_mask = static_cast<unsigned>(term.support_mask & local_mask);
     t.support_value = static_cast<unsigned>(term.support_value & local_mask);
@@ -232,8 +234,8 @@ struct TemplateEngine {
     const auto start = std::chrono::steady_clock::now();
     std::vector<pattern::Selection> masked(h_decisions.begin(), h_decisions.begin() + blocks);
     bool any_payload = false;
-    for (unsigned i = 0; i < blocks && i < mask.size(); ++i) {
-      if (!mask[i]) masked[i] = {};
+    for (unsigned i = 0; i < blocks; ++i) {
+      if (i >= mask.size() || !mask[i]) masked[i] = {};
       else any_payload = any_payload || masked[i].size != 0;
     }
     unsigned first_selected = blocks;

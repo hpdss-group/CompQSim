@@ -409,10 +409,7 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const RealDecodeItem* real_
                                                      const ChunkInfo* chunk_infos,
                                                      const PacketInfo* packet_infos,
                                                     unsigned* failures, Geometry g) {
-  __shared__ unsigned long long work[3 * (CS / sizeof(unsigned long long))];
-  auto* in = reinterpret_cast<byte*>(work);
-  auto* out = in + CS;
-  auto* temp = out + CS;
+  __shared__ unsigned long long work[full_chunk::work_bytes / sizeof(unsigned long long)];
   const auto local = blockIdx.x % g.chunks;
   const auto parent=blockIdx.x/g.chunks;
   const auto real=real_items[parent];
@@ -464,41 +461,24 @@ __global__ __launch_bounds__(TPB) void decode_chunks(const RealDecodeItem* real_
     return;
   }
   const bool coded = size && size < CS;
-  if constexpr (Layout == WorkspaceLayout::kAoS) {
-    if (coded && grid.on) {
-      const bool ok = full_chunk::unpack<true>(
-          packet + start, size, CS, reinterpret_cast<byte*>(work), destination.aos,
-          2.f * item.bound, grid, local * kChunkScalars);
-      if (!ok && !threadIdx.x) atomicAdd(failures, 1u);
-      return;
-    }
-  }
   if (coded) {
-    if ((unsigned(packet[start + size - 1u]) << 8u |
-         unsigned(packet[start + size - 2u])) != CS) {
-      if (!threadIdx.x) atomicAdd(failures, 1u);
-      return;
+    bool ok = false;
+    if constexpr (Layout == WorkspaceLayout::kAoS) {
+      ok = full_chunk::unpack<true>(
+          packet + start, static_cast<int>(size), CS, reinterpret_cast<byte*>(work),
+          destination.aos, 2.f * item.bound, grid, local * kChunkScalars);
+    } else {
+      ok = full_chunk::unpack<true>(
+          packet + start, static_cast<int>(size), CS, reinterpret_cast<byte*>(work),
+          full_chunk::SoaRealDest{destination.real, destination.imaginary},
+          2.f * item.bound, grid, local * kChunkScalars);
     }
-    for (unsigned i = threadIdx.x; i < size; i += TPB) in[i] = packet[start + i];
-    __syncthreads();
-    int extent = size;
-    d_iRZE_1(extent, in, out, temp);
-    __syncthreads();
-    if (extent == CS) d_iBIT_4(extent, out, in);
-    __syncthreads();
-    if (extent != CS) {
-      if (!threadIdx.x) atomicAdd(failures, 1u);
-      return;
-    }
+    if (!ok && !threadIdx.x) atomicAdd(failures, 1u);
+    return;
   }
-  const auto* symbols = reinterpret_cast<const std::uint32_t*>(in);
   for (unsigned i=threadIdx.x;i<kChunkScalars;i+=TPB) {
-    float q=0.f;
-    if (coded) q=grid.on
-        ? fast_real_dither_value(symbols[i],2.f*item.bound,grid,local*kChunkScalars+i)
-        : pinned::decode_label(symbols[i],item.bound);
-    else if (size) q=__uint_as_float(
-        static_cast<unsigned>(read_word(packet+start+sizeof(float)*i,sizeof(float))));
+    const float q = size ? __uint_as_float(
+        static_cast<unsigned>(read_word(packet+start+sizeof(float)*i,sizeof(float)))) : 0.f;
     store_real_decode<Layout>(destination,i,q);
   }
 }

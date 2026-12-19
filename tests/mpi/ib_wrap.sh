@@ -8,15 +8,15 @@
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$here/../../scripts/cluster.env"
 
-dev="$(ip -br addr show up 2>/dev/null | awk -v pfx="${BUS_SUBNET}" 'index($3, pfx) == 1 {print $1; exit}')"
+dev="$(ip -br addr show up 2>/dev/null | awk -v pfx="${BUS_SUBNET}" '{for (i = 3; i <= NF; ++i) if (index($i, pfx) == 1) {print $1; exit}}')"
 if [[ -z "$dev" ]]; then
   echo "ib_wrap: 本节点无 ${BUS_SUBNET}x 地址的 IB 网卡,拒绝回退非 IB 路径" >&2
   exit 127
 fi
-hca="$(ibdev2netdev 2>/dev/null | awk -v d="$dev" '$5 == d && $6 == "(Up)" {print $1; exit}')"
-if [[ -z "$hca" ]]; then
+hca_port="$(ibdev2netdev 2>/dev/null | awk -v d="$dev" '$5 == d && $6 == "(Up)" {print $1 ":" $3; exit}')"
+if [[ -z "$hca_port" ]]; then
   echo "ib_wrap: IB 网卡 $dev 在 ibdev2netdev 无 Up 的 HCA 映射,拒绝回退非 IB 路径" >&2
   exit 127
 fi
-export UCX_NET_DEVICES="${hca}:1"
+export UCX_NET_DEVICES="${hca_port}"
 exec "$@"

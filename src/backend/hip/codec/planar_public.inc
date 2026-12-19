@@ -469,7 +469,8 @@ std::size_t PlanarCodec::decode_native_batch(const std::vector<NativeDecodeItem>
               checked(hipMemcpyAsync(p.packets.data, plane.packet, plane.bytes,
                                      hipMemcpyDeviceToDevice, p.stream), "align singleton native reload");
               p.decompress_plane(plane.bytes, plane.bound, plane.output);
-            });
+            },
+            publish);
         total_streams += result.streams;
         if (soa && publish) {
           for (std::size_t di = 0; di < dest_count; ++di) {

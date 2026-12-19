@@ -464,6 +464,10 @@ TEST_CASE("stage local index retire set is held plus alias-only extras",
   const auto plain = StageLocalIndex::build(it, sched, state);
   CHECK(plain.held.size() == 3);
   CHECK(plain.retire_extra.empty());
+
+  // Zero-length payload must not throw in owner_transfer_charge.
+  CHECK(owner_transfer_charge(0, 7, true, false) == 7);
+  CHECK(owner_transfer_charge(0, 7, false, true) == 7);
 }
 
 #endif  // COMPQSIM_TESTS_HAS_MPI

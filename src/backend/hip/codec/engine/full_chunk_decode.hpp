@@ -2,8 +2,18 @@
 #include "full_chunk.hpp"
 
 namespace compqsim::backend::hip::native_codec::detail::full_chunk {
-static __device__ inline void store(float& dst, float value) { dst = value; }
-static __device__ inline void store(float2& dst, float value) { dst = make_float2(value, 0.f); }
+struct SoaRealDest {
+  float* re = nullptr;
+  float* im = nullptr;
+};
+static __device__ inline void store_at(float* dst, int idx, float value) { dst[idx] = value; }
+static __device__ inline void store_at(float2* dst, int idx, float value) {
+  dst[idx] = make_float2(value, 0.f);
+}
+static __device__ inline void store_at(SoaRealDest dst, int idx, float value) {
+  dst.re[idx] = value;
+  dst.im[idx] = 0.f;
+}
 
 // Packet starts need not be aligned. Copy raw bytes, including any FP32 tail.
 static __device__ inline void copy_chunk(byte* dst, const byte* src, int size) {
@@ -271,7 +281,7 @@ static __device__ inline bool expand_bitmap(const byte* source, int stored,
 }
 
 template<class Output>
-static __device__ inline void restore_full_chunk(const byte* expanded, Output* result, float eb2, DGrid dg, unsigned base)
+static __device__ inline void restore_full_chunk(const byte* expanded, Output result, float eb2, DGrid dg, unsigned base)
 {
   constexpr int width = 32;
   constexpr int words = CS / sizeof(float);
@@ -291,7 +301,7 @@ static __device__ inline void restore_full_chunk(const byte* expanded, Output* r
     const int source = word / width + lane * (words / width);
     unsigned int packed = storage[ze_full_byte_bit_word_index(source)];
     packed = transpose(packed, lane, p16, p8);
-    store(result[word], dgrid_value(packed, eb2, dg, base + word));
+    store_at(result, word, dgrid_value(packed, eb2, dg, base + word));
   }
 }
 
@@ -303,7 +313,7 @@ namespace compqsim::backend::hip::native_codec::detail::full_chunk {
 // the output untouched. Only full BIT planes use the wave64 swizzle.
 template<bool Whole, class Output>
 static __device__ inline bool unpack(const byte* source, int stored, int raw_size,
-                                     byte* slab, Output* result, float step, DGrid dg, unsigned base) {
+                                     byte* slab, Output result, float step, DGrid dg, unsigned base) {
   if ((stored != 2 && stored < 6) ||
       (int(source[stored - 2]) | (int(source[stored - 1]) << 8)) != raw_size) return false;
   auto* labels = slab + CS;
@@ -324,7 +334,7 @@ static __device__ inline bool unpack(const byte* source, int stored, int raw_siz
   __syncthreads();
   const auto* words = reinterpret_cast<const unsigned*>(labels);
   for (unsigned j = threadIdx.x; j < raw_size / sizeof(float); j += TPB)
-    store(result[j], dgrid_value(words[j], step, dg, base + j));
+    store_at(result, static_cast<int>(j), dgrid_value(words[j], step, dg, base + j));
   return true;
 }
 }  // namespace compqsim::backend::hip::native_codec::detail::full_chunk

@@ -86,7 +86,7 @@ NativeReloadResult reload_native_batches(
     const std::array<std::size_t, kWorkerSlots>& counts,
     const std::array<std::unique_ptr<NativeBatchSlot>, kWorkerSlots>& slots,
     hipStream_t stream, hipEvent_t ready, std::size_t native_values, bool fast,
-    DecodeSingleton decode_singleton) {
+    DecodeSingleton decode_singleton, bool publish = true) {
   std::array<std::array<unsigned, Width>, kWorkerSlots> invalid{};
   std::array<std::array<float, Width>, kWorkerSlots> required_bounds{};
   std::array<std::array<int, Width>, kWorkerSlots> decode_statuses{};
@@ -192,12 +192,14 @@ NativeReloadResult reload_native_batches(
     plane.output = static_cast<float*>(slots[i]->decoded.data);
     decode_singleton(plane);
   }
-  for (std::size_t i = 0; i < kWorkerSlots; ++i) {
-    if (!counts[i]) continue;
-    const auto* decoded = static_cast<const float*>(slots[i]->decoded.data);
-    hipLaunchKernelGGL((scatter_native_reload<Width>), dim3(counts[i], stripes), dim3(kThreads),
-                       0, stream, batches[i], decoded, native_values);
-    checked(hipGetLastError(), "native reload scatter launch");
+  if (publish) {
+    for (std::size_t i = 0; i < kWorkerSlots; ++i) {
+      if (!counts[i]) continue;
+      const auto* decoded = static_cast<const float*>(slots[i]->decoded.data);
+      hipLaunchKernelGGL((scatter_native_reload<Width>), dim3(counts[i], stripes), dim3(kThreads),
+                         0, stream, batches[i], decoded, native_values);
+      checked(hipGetLastError(), "native reload scatter launch");
+    }
   }
   checked(hipStreamSynchronize(stream), "finish native reload scatter");
   drain.complete = true;

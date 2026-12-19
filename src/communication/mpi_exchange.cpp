@@ -175,8 +175,10 @@ std::vector<std::byte> encode_ipc_packet(std::uint64_t slab_gen,
                                          const memory::IpcMemHandle& handle,
                                          std::uint64_t total_slab_bytes,
                                          const IpcSendEntry* entries, std::size_t count) {
+  std::uint64_t exact_bytes = kIpcHeaderBytes;
+  for (std::size_t i = 0; i < count; ++i) exact_bytes += ipc_entry_bytes(entries[i]);
   std::vector<std::byte> out;
-  out.reserve(kIpcHeaderBytes);
+  out.reserve(static_cast<std::size_t>(exact_bytes));
   ipc_put_u32(out, kIpcWireMagic);
   ipc_put_u16(out, kIpcWireVersion);
   ipc_put_u64(out, slab_gen);
@@ -271,6 +273,57 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   bool requests_done_ = false;
   int ipc_ack_tag = 15;
   std::vector<int> ipc_sent_peers;  // sorted, deduplicated peers sent IPC1 packets this round
+  // 本轮扩容的发送 slab 回滚记录:若本轮打包失败或契约构建协同 failed-clean
+  // (尚无任何对端进入 unpack 打开新 handle),释放新 slab 并还原旧 slab,
+  // 避免 retired_ptr 永久残留导致显存泄漏及对端 IPC 永久禁用。
+  struct GrownSlabRollback {
+    int dst = -1;
+    void* old_ptr = nullptr;
+    std::uint64_t old_cap = 0;
+    std::uint64_t old_gen = 0;
+    memory::IpcMemHandle old_handle{};
+    void* new_ptr = nullptr;
+    std::uint64_t new_cap = 0;
+  };
+  std::vector<GrownSlabRollback> grown_slabs;
+
+  void rollback_grown_slabs() noexcept {
+    if (grown_slabs.empty() || ex == nullptr || ex->cfg.device_id < 0) {
+      grown_slabs.clear();
+      return;
+    }
+    auto& manager = memory::MemoryManager::instance();
+    if (auto* alloc = manager.device_allocator(ex->cfg.device_id)) {
+      try {
+        alloc->sync_copy_stream();
+      } catch (...) {
+      }
+    }
+    for (const auto& g : grown_slabs) {
+      try {
+        if (g.new_ptr != nullptr) {
+          manager.release_ipc_slab(ex->cfg.device_id, ex->ipc_ledger_key, g.new_cap,
+                                   g.new_ptr);
+        }
+      } catch (...) {
+      }
+      auto it = ex->send_slabs.find(g.dst);
+      if (it != ex->send_slabs.end()) {
+        it->second.ptr = g.old_ptr;
+        it->second.capacity = g.old_cap;
+        it->second.generation = g.old_gen;
+        it->second.handle = g.old_handle;
+        it->second.retired_ptr = nullptr;
+        it->second.retired_cap = 0;
+      }
+    }
+    grown_slabs.clear();
+  }
+
+  bool complete_may_block() const override {
+    if constexpr (kContractChecks) return ex != nullptr && ex->size > 1;
+    return !ipc_sent_peers.empty();
+  }
 
   std::string ledger_key = "exchange:" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
   ~Op() override {
@@ -323,6 +376,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         posted_ = false;
         outbound_packets.clear();
         incoming.clear();
+        rollback_grown_slabs();
         report_ledger();
         finish_clean();  // 协同失败(请求已排干):槽位释放、可复用
         throw_exchange(reason);
@@ -330,13 +384,20 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     }
 
     // R == 1 fast path:self 消息直接内存移动(同一实现的内部捷径,非第二
-    // 路径;仍走完整线格式解析,保持与多 rank 一致的校验)。
+    // 路径;仍走完整线格式解析,保持与多 rank 一致的校验与设备驻留策略)。
     if (ex->size == 1) {
+      auto& manager = memory::MemoryManager::instance();
+      memory::DeviceAllocator* alloc =
+          (ex->cfg.device_id >= 0) ? manager.device_allocator(ex->cfg.device_id) : nullptr;
       std::vector<compression::CompressedBlock> received;
       for (auto& entry : outbound_packets) {
         const auto& packet = entry.second;  // entry.first 恒 0(size == 1 时 dst < size)
         std::vector<compression::CompressedBlock> blocks =
-            decode_message(packet.data(), packet.size());
+            (ex->cfg.device_id >= 0 && alloc != nullptr)
+                ? decode_message_to_tier(packet.data(), packet.size(), ex->cfg.device_id,
+                                         ex->cfg.device_memory_budget_mb,
+                                         ex->cfg.host_memory_budget_mb)
+                : decode_message(packet.data(), packet.size());
         received.insert(received.end(), std::make_move_iterator(blocks.begin()),
                         std::make_move_iterator(blocks.end()));
       }
@@ -428,7 +489,13 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
 
     std::vector<int> ipc_sources_to_ack;
     bool any_ipc_scatter = false;
-    bool saw_ipc_packet = false;
+    bool has_incoming_ipc = false;
+    for (const Incoming& in : incoming) {
+      if (in.buffer.size() >= 4 && ipc_read_u32_le(in.buffer.data()) == kIpcWireMagic) {
+        has_incoming_ipc = true;
+        break;
+      }
+    }
     bool ack_wait_done = false;
     try {
       for (Incoming& in : incoming) {
@@ -447,7 +514,6 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
           continue;
         }
 
-        saw_ipc_packet = true;
         IpcReader r{in.buffer.data(), in.buffer.size()};
         const std::uint32_t magic = r.u32();
         const std::uint16_t version = r.u16();
@@ -520,8 +586,6 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
           compression::validate_block_meta(block.meta);
           const std::uint8_t storage_kind = r.u8();
           const std::uint32_t payload_len = block.meta.payload_len;
-          const std::size_t remaining_blocks =
-              static_cast<std::size_t>(block_count - bi);
           if (storage_kind == kIpcKindEmpty) {
             if (payload_len != 0) {
               throw_exchange("malformed IPC1 packet: empty entry with payload");
@@ -533,9 +597,9 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
                 payload_len > total_slab_bytes - slab_offset) {
               throw_exchange("malformed IPC1 packet: slab entry out of bounds");
             }
+            // 临时接收块不投机分页(remaining=1),避免钉死多槽页挤压后续块。
             auto handle_dev = manager.try_allocate_device(payload_len, ex->cfg.device_id,
-                                                          ex->cfg.device_memory_budget_mb,
-                                                          remaining_blocks);
+                                                          ex->cfg.device_memory_budget_mb, 1);
             if (!handle_dev.null()) {
               block.payload = handle_dev;
               dev_scatter_items.push_back(memory::ScatterItem{
@@ -552,8 +616,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
             const std::byte* inline_ptr = in.buffer.data() + r.pos;
             compression::validate_host_block_payload(block.meta, inline_ptr, payload_len);
             auto handle_dev = manager.try_allocate_device(payload_len, ex->cfg.device_id,
-                                                          ex->cfg.device_memory_budget_mb,
-                                                          remaining_blocks);
+                                                          ex->cfg.device_memory_budget_mb, 1);
             if (!handle_dev.null()) {
               block.payload = handle_dev;
               inline_h2d_items.push_back(memory::ScatterItem{
@@ -574,7 +637,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
           throw_exchange("malformed IPC1 packet: trailing bytes");
         }
         if (!dev_scatter_items.empty()) {
-          alloc->scatter_d2d(rmap.ptr, total_slab_bytes, dev_scatter_items.data(),
+          alloc->scatter_d2d(rmap.ptr, dev_scatter_items.data(),
                              dev_scatter_items.size(), /*remote_slab=*/true,
                              ex->scratch_budget());
           any_ipc_scatter = true;
@@ -639,12 +702,13 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
       // Ack requests may be in flight (or a peer may be waiting for our ack):
       // unwinding with dangling MPI state is unrecoverable, matching the
       // protected-region state machine. Plain wire-only failures (no acks
-      // posted, no IPC packet seen) keep the failed-clean rethrow.
-      if (!ack_wait_done && (!ack_reqs.empty() || saw_ipc_packet)) {
+      // posted, no incoming IPC packet) keep the failed-clean rethrow.
+      if (!ack_wait_done && (!ack_reqs.empty() || has_incoming_ipc)) {
         fail_job("exception during IPC unpack with ack requests in flight");
       }
       throw;
     }
+    grown_slabs.clear();
     return received;
   }
 
@@ -721,33 +785,48 @@ MpiBlockExchange::MpiBlockExchange(ExchangeConfig cfg) : st_(new State) {
       "exchange:ipc_slabs:" + std::to_string(reinterpret_cast<std::uintptr_t>(st_.get()));
 
   // Node-local IPC peer discovery (SHARED comm via local_allgather_u64).
-  // Participation must be uniform across node ranks: every rank inside the
-  // outer gate runs both allgathers and packs has_ipc=0 when it has no IPC
-  // allocator, instead of gating the collectives on local allocator state
-  // (which would deadlock on a heterogeneous node).
-  if (st_->size > 1 && st_->cfg.enable_device_ipc && st_->cfg.device_id >= 0) {
+  // Participation must be uniform across node ranks: gate only on global
+  // (size > 1 && enable_device_ipc) and pack has_ipc=0 when local device/
+  // allocator is absent. Round 1 exchanges physical PCI hashes; Round 2
+  // exchanges each receiver's verified P2P read mask (receiver -> sender),
+  // eliminating both process-local device_id assumptions and asymmetric-link
+  // direction mismatches.
+  if (st_->size > 1 && st_->cfg.enable_device_ipc) {
     memory::DeviceAllocator* alloc =
-        memory::MemoryManager::instance().device_allocator(st_->cfg.device_id);
+        (st_->cfg.device_id >= 0)
+            ? memory::MemoryManager::instance().device_allocator(st_->cfg.device_id)
+            : nullptr;
     const bool has_ipc = alloc != nullptr && alloc->supports_ipc();
+    const std::uint32_t my_pci = has_ipc ? alloc->physical_id_hash() : 0u;
     const std::uint64_t my_info =
         (has_ipc ? (std::uint64_t{1} << 63) : std::uint64_t{0}) |
         (static_cast<std::uint64_t>(static_cast<std::uint32_t>(st_->rank)) << 32) |
-        static_cast<std::uint64_t>(has_ipc ? alloc->physical_id_hash() : 0u);
-    const std::uint64_t my_dev =
-        static_cast<std::uint64_t>(static_cast<std::uint32_t>(st_->cfg.device_id));
+        static_cast<std::uint64_t>(my_pci);
     const std::vector<std::uint64_t> node_info = local_allgather_u64(my_info);
-    const std::vector<std::uint64_t> node_dev = local_allgather_u64(my_dev);
-    if (has_ipc) {
-      const std::uint32_t my_pci = alloc->physical_id_hash();
-      for (std::size_t i = 0; i < node_info.size(); ++i) {
+    std::size_t my_local_slot = node_info.size();
+    std::uint64_t my_can_read_mask = 0;
+    for (std::size_t i = 0; i < node_info.size(); ++i) {
+      const bool peer_has_ipc = (node_info[i] >> 63) != 0;
+      const int peer_rank =
+          static_cast<int>((node_info[i] >> 32) & 0x7FFFFFFFull);
+      const std::uint32_t peer_pci = static_cast<std::uint32_t>(node_info[i]);
+      if (peer_rank == st_->rank) {
+        my_local_slot = i;
+        continue;
+      }
+      if (has_ipc && peer_has_ipc && i < 64 && peer_pci != my_pci &&
+          alloc->can_access_peer_pci(peer_pci)) {
+        my_can_read_mask |= (std::uint64_t{1} << i);
+      }
+    }
+    const std::vector<std::uint64_t> node_can_read = local_allgather_u64(my_can_read_mask);
+    if (has_ipc && my_local_slot < 64) {
+      const std::uint64_t my_bit = std::uint64_t{1} << my_local_slot;
+      for (std::size_t i = 0; i < node_info.size() && i < node_can_read.size(); ++i) {
         const bool peer_has_ipc = (node_info[i] >> 63) != 0;
         const int peer_rank =
             static_cast<int>((node_info[i] >> 32) & 0x7FFFFFFFull);
-        const std::uint32_t peer_pci = static_cast<std::uint32_t>(node_info[i]);
-        const int peer_dev =
-            static_cast<int>(static_cast<std::uint32_t>(node_dev[i]));
-        if (peer_has_ipc && peer_rank != st_->rank && peer_pci != my_pci &&
-            alloc->can_access_peer(peer_dev)) {
+        if (peer_has_ipc && peer_rank != st_->rank && (node_can_read[i] & my_bit) != 0) {
           st_->ipc_peers.insert(peer_rank);
         }
       }
@@ -761,6 +840,10 @@ MpiBlockExchange::~MpiBlockExchange() {
     if (st_ && st_->cfg.device_id >= 0) {
       auto* alloc = memory::MemoryManager::instance().device_allocator(st_->cfg.device_id);
       if (alloc != nullptr) {
+        try {
+          alloc->sync_copy_stream();
+        } catch (...) {
+        }
         for (auto& [peer, rmap] : st_->remote_maps) {
           (void)peer;
           if (rmap.ptr != nullptr) alloc->close_ipc_buffer(rmap.ptr);
@@ -827,6 +910,8 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
           ? memory::MemoryManager::instance().device_allocator(st_->cfg.device_id)
           : nullptr;
   bool any_ipc_gather = false;
+  std::uint64_t staged_host_bytes = 0;
+  std::uint64_t round_ipc_packets = 0;
   const auto pack_all = [&]() {
     // Group raw block pointers by dst first, preserving exact send order
     // across duplicate OutboundBlocks entries for the same dst (append,
@@ -840,6 +925,10 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       dst_blocks.insert(dst_blocks.end(), out.blocks.begin(), out.blocks.end());
     }
     auto& manager = memory::MemoryManager::instance();
+    const auto note_staged = [&](const std::vector<std::vector<std::byte>>& pkts) {
+      for (const auto& p : pkts) staged_host_bytes += p.capacity();
+      manager.note_external_host_usage(op->ledger_key, staged_host_bytes);
+    };
     for (auto& [dst, blocks] : per_dst_blocks) {
       if (blocks.empty()) continue;
       bool has_device_block = false;
@@ -891,6 +980,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
           // 中途不得因 meta 扩容抛错留下半开交换轮。
           use_ipc = false;
         }
+        bool grew_this_dst = false;
         if (use_ipc && slab.capacity < total_slab_bytes) {
           const std::uint64_t desired_cap =
               total_slab_bytes > kMaxDoublingSlabBytes
@@ -908,6 +998,9 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
           if (new_ptr == nullptr) {
             use_ipc = false;
           } else {
+            op->grown_slabs.push_back(Op::GrownSlabRollback{
+                dst, slab.ptr, slab.capacity, slab.generation, slab.handle, new_ptr, cap_out});
+            grew_this_dst = true;
             if (slab.ptr != nullptr) {
               slab.retired_ptr = slab.ptr;
               slab.retired_cap = slab.capacity;
@@ -919,8 +1012,28 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
           }
         }
         if (use_ipc) {
-          alloc->gather_d2d(slab.ptr, gather_items.data(), gather_items.size(),
-                            st_->scratch_budget());
+          try {
+            alloc->gather_d2d(slab.ptr, gather_items.data(), gather_items.size(),
+                              st_->scratch_budget());
+          } catch (const memory::DeviceOOMError&) {
+            // Auto-budget 下驱动页对齐可能导致 fresh hipMemGetInfo 余量略低于
+            // 预检值:若 gather meta 扩容被拒,回滚本目标刚扩的新 slab 并优雅回落 wire。
+            if (grew_this_dst) {
+              const auto g = op->grown_slabs.back();
+              op->grown_slabs.pop_back();
+              manager.release_ipc_slab(st_->cfg.device_id, st_->ipc_ledger_key, g.new_cap,
+                                       g.new_ptr);
+              slab.ptr = g.old_ptr;
+              slab.capacity = g.old_cap;
+              slab.generation = g.old_gen;
+              slab.handle = g.old_handle;
+              slab.retired_ptr = nullptr;
+              slab.retired_cap = 0;
+            }
+            use_ipc = false;
+          }
+        }
+        if (use_ipc) {
           any_ipc_gather = true;
           // Every packet for dst carries the same (generation, handle, total).
           std::vector<std::vector<std::byte>> ipc_packets;
@@ -952,7 +1065,8 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
             batch_bytes += entry_bytes;
           }
           flush_ipc();
-          st_->ipc_packets_sent += ipc_packets.size();
+          round_ipc_packets += ipc_packets.size();
+          note_staged(ipc_packets);
           auto& dst_packets = per_dst[dst];
           dst_packets.insert(dst_packets.end(), std::make_move_iterator(ipc_packets.begin()),
                              std::make_move_iterator(ipc_packets.end()));
@@ -962,6 +1076,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       }
       auto packets = pack_blocks(blocks, st_->cfg.packing, st_->scratch_budget());
       if (packets.empty()) continue;
+      note_staged(packets);
       auto& dst_packets = per_dst[dst];
       dst_packets.insert(dst_packets.end(), std::make_move_iterator(packets.begin()),
                          std::make_move_iterator(packets.end()));
@@ -990,7 +1105,12 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       pack_error = true;
     }
   } else {
-    pack_all();
+    try {
+      pack_all();
+    } catch (...) {
+      op->rollback_grown_slabs();
+      throw;
+    }
   }
   // IPC gathers are stream-ordered on the copy stream: receivers must not
   // read a slab before its gather completes, so sync before any MPI post
@@ -1007,7 +1127,13 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       alloc->sync_copy_stream();
     }
   }
-  if (pack_error) op->ipc_sent_peers.clear();
+  if (pack_error) {
+    op->ipc_sent_peers.clear();
+    op->rollback_grown_slabs();
+    memory::MemoryManager::instance().note_external_host_usage(op->ledger_key, 0);
+  } else {
+    st_->ipc_packets_sent += round_ipc_packets;
+  }
 
   // R==1 fast path 的发送缓冲(单 rank 无描述协商可言,complete()
   // 直接解码 outbound_packets)。
@@ -1075,71 +1201,33 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
         pending_descs.push_back(std::move(pd));
       }
     }
-    std::vector<MPI_Request> desc_reqs;
-    desc_reqs.reserve(pending_descs.size());
+    std::vector<detail::NbxSendSegment> desc_sends;
+    desc_sends.reserve(pending_descs.size());
     for (const auto& pd : pending_descs) {
-      MPI_Request req = MPI_REQUEST_NULL;
       const int desc_bytes =
           static_cast<int>(pd.lens.size() * sizeof(std::uint64_t));
-      if (MPI_Issend(pd.lens.empty() ? nullptr : pd.lens.data(), desc_bytes, MPI_BYTE,
-                     pd.dst, desc_tag, st_->comm, &req) != MPI_SUCCESS) {
-        op->fail_job("MPI_Issend failed during descriptor negotiation");
-      }
-      desc_reqs.push_back(req);
+      desc_sends.push_back(
+          {pd.dst, pd.lens.empty() ? nullptr : pd.lens.data(), desc_bytes});
     }
 
-    // Hoefler NBX 推进:边排干入站描述边等发送/屏障完成。屏障在本
-    // rank 全部描述发送完成（即对端已 MPI_Mrecv 匹配）之后才进入,
-    // 故屏障完成时无人仍有未被匹配的描述在途。
+    // 统一 Hoefler NBX 推进:异常与 MPI 错统一经 fail_job 中止,不在在途
+    // MPI_Issend 期间栈展开。
     std::map<int, std::vector<std::uint64_t>> recvd_descs;
-    MPI_Request barrier_req = MPI_REQUEST_NULL;
-    bool sends_done = false;
-    bool barrier_done = false;
-    while (!(sends_done && barrier_done)) {
-      for (;;) {
-        int flag = 0;
-        MPI_Message msg;
-        MPI_Status status;
-        if (MPI_Improbe(MPI_ANY_SOURCE, desc_tag, st_->comm, &flag, &msg, &status) !=
-            MPI_SUCCESS) {
-          op->fail_job("MPI_Improbe failed during descriptor negotiation");
-        }
-        if (flag == 0) break;
-        int bytes = 0;
-        if (MPI_Get_count(&status, MPI_BYTE, &bytes) != MPI_SUCCESS || bytes < 0 ||
-            bytes % static_cast<int>(sizeof(std::uint64_t)) != 0) {
-          op->fail_job("descriptor byte count is not a whole number of packet lengths");
-        }
-        const int src = status.MPI_SOURCE;
-        std::vector<std::uint64_t> lens(static_cast<std::size_t>(bytes) /
-                                        sizeof(std::uint64_t));
-        if (MPI_Mrecv(lens.empty() ? nullptr : lens.data(), bytes, MPI_BYTE, &msg,
-                      MPI_STATUS_IGNORE) != MPI_SUCCESS) {
-          op->fail_job("MPI_Mrecv failed during descriptor negotiation");
-        }
-        recvd_descs[src] = std::move(lens);
-      }
-      if (!sends_done) {
-        int all_sent = desc_reqs.empty() ? 1 : 0;
-        if (all_sent == 0 &&
-            MPI_Testall(static_cast<int>(desc_reqs.size()), desc_reqs.data(), &all_sent,
-                        MPI_STATUSES_IGNORE) != MPI_SUCCESS) {
-          op->fail_job("MPI_Testall failed during descriptor negotiation");
-        }
-        if (all_sent != 0) {
-          sends_done = true;
-          if (MPI_Ibarrier(st_->comm, &barrier_req) != MPI_SUCCESS) {
-            op->fail_job("MPI_Ibarrier failed during descriptor negotiation");
+    detail::nbx_exchange_sparse(
+        st_->comm, desc_tag, desc_sends,
+        [&](int src, int bytes, MPI_Message* msg) {
+          if (bytes % static_cast<int>(sizeof(std::uint64_t)) != 0) {
+            op->fail_job("descriptor byte count is not a whole number of packet lengths");
           }
-        }
-      } else {
-        int bflag = 0;
-        if (MPI_Test(&barrier_req, &bflag, MPI_STATUS_IGNORE) != MPI_SUCCESS) {
-          op->fail_job("MPI_Test failed during descriptor negotiation");
-        }
-        if (bflag != 0) barrier_done = true;
-      }
-    }
+          std::vector<std::uint64_t> lens(static_cast<std::size_t>(bytes) /
+                                          sizeof(std::uint64_t));
+          if (MPI_Mrecv(lens.empty() ? nullptr : lens.data(), bytes, MPI_BYTE, msg,
+                        MPI_STATUS_IGNORE) != MPI_SUCCESS) {
+            op->fail_job("MPI_Mrecv failed during descriptor negotiation");
+          }
+          recvd_descs[src] = std::move(lens);
+        },
+        [&](const char* what) { op->fail_job(what); });
 
     if constexpr (kContractChecks) {
       // 契约构建:声明长度超界遍历与接收预算检查(本地判定,延迟到

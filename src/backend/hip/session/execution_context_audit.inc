@@ -19,6 +19,7 @@
         hip_check(hipEventRecord(device_end_, stream_), "hipEventRecord(device end)");
     }
     hip_check(hipStreamSynchronize(stream_), "hipStreamSynchronize");
+    if (staging_) static_cast<void>(staging_->poll_all_downloads());
     if constexpr (kProfiling) {
       if (device_window_open_) {
         float elapsed = 0.0f;

@@ -42,7 +42,6 @@
       // 同步与诊断缓冲。codec 在单次运行内固定,构造期即可判定。
       norm_audit_ = runtime_switches.norm_audit &&
                     options_.codec == "native";
-      if (norm_audit_) audit_result_.allocate(kAuditMaxBlocks * sizeof(double));
       const bool lossy = (options_.codec == "native");
       const auto admission = device_admission(options_);
       const auto [profile, width, second_bank] = select_context_allocation(
@@ -57,6 +56,7 @@
       require_host_capacity(profile.host_bytes());
       // Reserve the complete footprint before creating any private buffers.
       publish_ledger(resident_bytes, profile.host_bytes());
+      if (norm_audit_) audit_result_.allocate(kAuditMaxBlocks * sizeof(double));
       hip_check(hipStreamCreateWithFlags(&stream_, second_bank ? hipStreamNonBlocking : hipStreamDefault),
                 "create producer stream");
       banks_ = std::make_unique<WorkspaceBanks>(stream_, ws_bytes_, second_bank);
@@ -592,6 +592,8 @@
     if (!resident_pending_) return;
     const auto started = std::chrono::steady_clock::now();
     consume_resident(std::exchange(resident_pending_, 0), banks_->reload_stream());
+    refill_.issued = 0;
+    refill_.inputs.clear();
     stats_.codec_decode_ms += milliseconds_since(started);
   }
 

@@ -518,3 +518,30 @@ TEST_CASE("alias snapshot device bytes scale with group width (g18/g20)", "[memo
     CHECK(profile.device_bytes(false) == sum_others + profile.alias_device_bytes);
   }
 }
+
+TEST_CASE("HipDeviceAllocator meta_scratch_peak reports zero at 16 MiB ring wrap-around",
+          "[memory][hip]") {
+  auto alloc = mem::create_device_allocator(0);
+  // Grow meta ring to its 16 MiB cap via one gather_d2d call with 16 MiB / 24B items,
+  // or directly probe meta_scratch_peak at the 16 MiB boundary:
+  // Regression (C6): requesting an additional slice <= 16 MiB that wraps the ring
+  // after meta_cap_bytes_ == 16 MiB must report {0, 0} (not {32 MiB, 32 MiB}).
+  constexpr std::size_t kCap = std::size_t{16} << 20;
+  constexpr std::size_t kItemCount = kCap / sizeof(mem::GatherItem);
+  void* dst = alloc->allocate(64);
+  void* src = alloc->allocate(64);
+  std::vector<mem::GatherItem> items(kItemCount, mem::GatherItem{src, 0, 0});
+  alloc->gather_d2d(dst, items.data(), items.size());
+  // Trigger growth up to the exact 16 MiB kMaxMetaCapBytes ceiling (kItemCount*24
+  // is 16 bytes shy of 16 MiB), leaving meta_used_bytes_ = 1024 * 24 > 0.
+  alloc->gather_d2d(dst, items.data(), 1024);
+  // Ring is now at kMaxMetaCapBytes with meta_used_bytes_ > 0; querying a slice
+  // that exceeds remaining tail (meta_used + aligned > 16 MiB) while fitting in
+  // 16 MiB (aligned <= 16 MiB) wraps around after sync with zero new allocation.
+  const mem::ScratchPeak wrap_peak = alloc->meta_scratch_peak(kItemCount * sizeof(mem::GatherItem));
+  CHECK(wrap_peak.device == 0);
+  CHECK(wrap_peak.host_pinned == 0);
+  alloc->sync_copy_stream();
+  alloc->deallocate(src);
+  alloc->deallocate(dst);
+}

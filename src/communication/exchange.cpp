@@ -25,6 +25,10 @@ std::vector<compression::CompressedBlock> ExchangeOperation::complete() {
 
 bool ExchangeOperation::poll() { return active_impl()->poll(); }
 
+bool ExchangeOperation::complete_may_block() const {
+  return active_impl()->complete_may_block();
+}
+
 
 ExchangeOperation::Impl* ExchangeOperation::active_impl() const {
   if (!impl_) {

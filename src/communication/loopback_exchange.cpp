@@ -186,7 +186,9 @@ class LoopbackExchange final : public BlockExchange {
           throw_loopback("outbound dst " + std::to_string(out.dst) + " out of range");
         }
       }
-      std::vector<std::vector<std::byte>> packets = pack_blocks(out.blocks, net_.cfg.packing);
+      std::vector<std::vector<std::byte>> packets =
+          pack_blocks(out.blocks, net_.cfg.packing,
+                      {net_.cfg.device_memory_budget_mb, net_.cfg.host_memory_budget_mb});
       if constexpr (kContractChecks) {
         if (net_.cfg.message_bound != 0) {
           for (const auto& packet : packets) {

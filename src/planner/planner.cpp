@@ -299,7 +299,12 @@ std::vector<StageSpan> balanced_spans(const Circuit& circuit, unsigned b, unsign
       ++cost[0];
       // All cuts share the factor 2^(n-g). Drop it to keep the cost local
       // to the workspace even when the number of global groups is large.
-      cost[1] += std::uint64_t{1} << (g - width);
+      const unsigned shift = g - width;
+      const std::uint64_t add =
+          shift >= 63 ? (std::numeric_limits<std::uint64_t>::max)() : (std::uint64_t{1} << shift);
+      cost[1] = add > (std::numeric_limits<std::uint64_t>::max)() - cost[1]
+                    ? (std::numeric_limits<std::uint64_t>::max)()
+                    : cost[1] + add;
       cost[2] = std::max<std::uint64_t>(cost[2], width);
       if (active.empty() || cost < best.cost) best = {cost, part.begin, 0, part.mask};
       active.push_back(part);
@@ -393,7 +398,7 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
         best = score;
         stages = std::move(probe.stages);
       }
-      if (peak <= minimum || peak <= kDefaultGroupQubits ||
+      if (peak <= minimum || (std::isfinite(best) && peak <= kDefaultGroupQubits) ||
           (min_passes == 1 && (!automatic_cap || options.group_qubits))) break;
       cap = peak - 1;
     }

@@ -37,11 +37,26 @@ struct ClusterTopology {
   std::vector<int> rank_to_slot;  // MPI rank -> canonical slot
 
   bool valid() const noexcept {
-    return ranks >= 1 && node_count >= 1 &&
-           node_offsets.size() == static_cast<std::size_t>(node_count + 1) &&
-           node_offsets.front() == 0 && node_offsets.back() == ranks &&
-           slot_to_rank.size() == static_cast<std::size_t>(ranks) &&
-           rank_to_slot.size() == static_cast<std::size_t>(ranks);
+    if (ranks < 1 || node_count < 1 ||
+        node_offsets.size() != static_cast<std::size_t>(node_count + 1) ||
+        node_offsets.front() != 0 || node_offsets.back() != ranks ||
+        slot_to_rank.size() != static_cast<std::size_t>(ranks) ||
+        rank_to_slot.size() != static_cast<std::size_t>(ranks)) {
+      return false;
+    }
+    for (int u = 0; u < node_count; ++u) {
+      if (node_offsets[static_cast<std::size_t>(u) + 1] <=
+          node_offsets[static_cast<std::size_t>(u)]) {
+        return false;
+      }
+    }
+    for (int s = 0; s < ranks; ++s) {
+      const int r = slot_to_rank[static_cast<std::size_t>(s)];
+      if (r < 0 || r >= ranks || rank_to_slot[static_cast<std::size_t>(r)] != s) {
+        return false;
+      }
+    }
+    return true;
   }
 
   bool multi_node() const noexcept { return valid() && node_count > 1 && ranks > 1; }

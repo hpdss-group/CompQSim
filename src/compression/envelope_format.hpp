@@ -25,7 +25,7 @@ Representation representation_from_code(std::uint8_t code);
 std::size_t envelope_header_size(const BlockMeta& meta);
 
 // 已准备包的唯一精确报价口径:envelope_header_size(meta) + payload_len。
-inline std::uint64_t exact_packet_bytes(const BlockMeta& meta) noexcept {
+inline std::uint64_t exact_packet_bytes(const BlockMeta& meta) {
   return envelope_header_size(meta) + meta.payload_len;
 }
 

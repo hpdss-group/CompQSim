@@ -21,15 +21,24 @@ std::vector<BlockId> submit_group_reload(
       const auto& alias = std::get<compression::OrbitAliasParams>(block.meta.params);
       const auto resolve_owner = [&](const compression::CompressedBlock& alias_block)
           -> const compression::CompressedBlock* {
+        if (source) {
+          return &orbit_alias_owner(alias_block, source->layout(), [&](BlockId owner_id) {
+            if (source->is_held(owner_id)) return &source->read_held(owner_id);
+            return context.remote_alias_owner(owner_id);
+          });
+        }
         const auto& params = std::get<compression::OrbitAliasParams>(alias_block.meta.params);
-        if (source && source->is_held(params.owner))
-          return &orbit_alias_owner(alias_block, *source);
+        compression::validate_block_meta(alias_block.meta);
+        if (!alias_block.payload.null() || params.owner == alias_block.id)
+          throw std::invalid_argument("compqsim: invalid orbit alias block");
         const auto* cached = context.remote_alias_owner(params.owner);
         if (!cached)
           throw std::invalid_argument(
               "compqsim: orbit alias owner is neither local nor cached");
-        if (cached->meta.representation == compqsim::compression::Representation::kAlias)
-          throw std::invalid_argument("compqsim: chained orbit alias owner");
+        if (cached->id != params.owner ||
+            cached->meta.representation == compqsim::compression::Representation::kAlias ||
+            cached->meta.amplitude_count != alias_block.meta.amplitude_count)
+          throw std::invalid_argument("compqsim: chained orbit alias or incompatible owner");
         return cached;
       };
       const auto* owner = resolve_owner(block);

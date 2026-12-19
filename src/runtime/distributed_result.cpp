@@ -639,7 +639,8 @@ std::vector<std::complex<double>> SimulationResult::amplitudes(
                                     impl_->cached_block != block;
       std::optional<orbit_alias_table::Record> remote;
       if (sparse_candidate) remote = impl_->resolve_remote_alias(block);
-      if (sparse_candidate && (count < span || remote.has_value())) {
+      if (sparse_candidate &&
+          (count < span || (remote.has_value() && count < layout.block_amplitudes()))) {
         const auto picked = impl_->sparse_block_amplitudes(
             block, count,
             [&](std::size_t t) { return local_of(indices[position(at + t)], layout); }, lo,

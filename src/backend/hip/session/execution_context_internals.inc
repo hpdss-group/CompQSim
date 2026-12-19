@@ -310,6 +310,7 @@
     if (banks_ && banks_->second_available())
       static_cast<void>(hipStreamSynchronize(banks_->reload_stream()));
     staging_.reset();
+    audit_result_.reset();
     orbit_alias_trial_.release();
     orbit_reload_items_.reset();
     structure_codec_.reset();

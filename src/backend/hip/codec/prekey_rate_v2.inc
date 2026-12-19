@@ -11,7 +11,7 @@ struct RealRouteOffer {
 };
 
 SharedRoutePitch shared_route_pitch(RealRouteOffer offer,unsigned blocks,
-                                   double norm,unsigned active,long double affine,
+                                   double norm,std::uint64_t active,long double affine,
                                    NativeStructureCodec::Offer real_offer,unsigned amplitudes) {
   if (!active || !std::isfinite(norm) || !(norm>0.)) return {};
   SharedRoutePitch plan;
@@ -207,7 +207,7 @@ struct RealPrekeyRoute {
       any_pure_real |= rows[i].active_components && rows[i].is_real;
     if (!any_pure_real) return std::vector<char>(blocks, 0);
     const RealRouteOffer route_offer{offer.direction, offer.norm_lo, stage_energy, stage_amplitudes};
-    const auto pitch = shared_route_pitch(route_offer, blocks, input.n, unsigned(input.active),
+    const auto pitch = shared_route_pitch(route_offer, blocks, input.n, input.active,
                                           stock_affine_direction, offer, amplitudes_);
     // Only pay for the rate probe where either carrier can plausibly win.
     // The pitch comparison never changes the quality allowance.

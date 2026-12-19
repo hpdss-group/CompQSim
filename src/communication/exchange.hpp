@@ -93,12 +93,17 @@ class ExchangeOperation {
   // 不再等待);未完成返回 false。无在途(未贴出/已完成/回环)→ 恒 true。
   bool poll();
 
+  // 返回 true 表示即便 poll() 已就绪,complete() 仍可能因契约集体确认或
+  // 发送侧 IPC ack 等待对端而阻塞;预取重叠路径据此延后 complete()。
+  bool complete_may_block() const;
+
   // 内部实现接口(具体交换实现持有;非公共契约)。
   struct Impl {
     virtual ~Impl() = default;
     virtual std::vector<compression::CompressedBlock> complete() = 0;
     // ④:非阻塞推进(默认无在途 → true)。
     virtual bool poll() { return true; }
+    virtual bool complete_may_block() const { return false; }
     // pending 析构路径:贴出前的本地清理 + 毒化 + 诊断;贴出后的中止
     // 语义由具体实现处理(见状态机)。
     virtual void abandon() = 0;

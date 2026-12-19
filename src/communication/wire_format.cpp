@@ -269,24 +269,6 @@ std::vector<std::byte> encode_message(
   }
 
   auto& manager = memory::MemoryManager::instance();
-  // BufferHandle carries no device_id (the slot's device is MemoryManager-private),
-  // so the gather allocator is resolved from the attached set: the production
-  // invariant is one attached allocator per process. With several attached,
-  // fall back to per-block copy_device_to_host (which resolves the slot device
-  // internally) rather than guessing an allocator for a foreign device pointer.
-  constexpr int kProbeDeviceIds = 256;
-  int attached_count = 0;
-  int attached_id = -1;
-  for (int dev = 0; dev < kProbeDeviceIds; ++dev) {
-    if (manager.device_allocator(dev) != nullptr) {
-      ++attached_count;
-      attached_id = dev;
-    }
-  }
-  if (attached_count == 0) {
-    throw_wire("device block in message but no device allocator is attached");
-  }
-  const bool batched = attached_count == 1;
 
   std::vector<std::byte> out;
   out.reserve(static_cast<std::size_t>(total));
@@ -303,13 +285,12 @@ std::vector<std::byte> encode_message(
     const std::size_t off = out.size();
     out.resize(off + block->meta.payload_len);
     if (block->payload.tier == MemoryTier::kDevice) {
-      if (batched) {
-        dev_gathers[attached_id].push_back(memory::GatherItem{
-            manager.device_read(block->payload), off, block->meta.payload_len});
-      } else {
-        manager.copy_device_to_host(block->payload, out.data() + off,
-                                     block->meta.payload_len);
+      const int dev = manager.device_id_of(block->payload);
+      if (manager.device_allocator(dev) == nullptr) {
+        throw_wire("device block in message but no device allocator is attached");
       }
+      dev_gathers[dev].push_back(memory::GatherItem{
+          manager.device_read(block->payload), off, block->meta.payload_len});
     } else {
       std::memcpy(out.data() + off, memory::block_payload_read(*block),
                   block->meta.payload_len);
@@ -376,9 +357,8 @@ std::vector<compression::CompressedBlock> decode_message_to_tier(
       // no host copy left to validate without an extra round trip.
       compression::validate_host_block_payload(block.meta, data + r.pos,
                                                static_cast<std::size_t>(payload_len));
-      const std::size_t remaining = static_cast<std::size_t>(count - i);
-      auto handle = manager.try_allocate_device(payload_len, device_id, device_budget_mb,
-                                                 remaining);
+      // 临时接收块不投机分页(remaining=1),避免钉死多槽页挤压后续 Raw 块。
+      auto handle = manager.try_allocate_device(payload_len, device_id, device_budget_mb, 1);
       if (!handle.null()) {
         block.payload = handle;
         scatter_items.push_back(memory::ScatterItem{

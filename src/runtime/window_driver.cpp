@@ -149,7 +149,11 @@ StageOwnerPricing price_stage_owners(
       }
     }
     pricing.increment = increment;
-    const std::uint64_t room = host_room_bytes(options);
+    std::uint64_t room = host_room_bytes(options);
+    if (increment > room) {
+      memory::MemoryManager::instance().reclaim_idle(false);
+      room = host_room_bytes(options);
+    }
     if (increment > room)
       pricing.error = "alias owner fetch exceeds the host budget";
   }

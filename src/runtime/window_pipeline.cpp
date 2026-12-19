@@ -393,7 +393,13 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
                           fixed_admission.registry, fixed_admission.local_ptr);
     };
     auto admit_or_throw = [&](std::uint64_t at_cursor) -> WindowSchedule {
-      const AdmitResult res = admit(at_cursor, WindowDemand{});
+      AdmitResult res = admit(at_cursor, WindowDemand{});
+      if (res.window.group_count() == 0 && options.host_memory_budget_mb != 0) {
+        // 集体重试一次:先回收本 rank 历史小尺寸 Host 空闲池再重新准入,
+        // 避免滞留的不可复用小槽触发虚假 UniformConfigError。
+        memory::MemoryManager::instance().reclaim_idle(false);
+        res = admit(at_cursor, WindowDemand{});
+      }
       if (res.window.group_count() == 0) {
         throw UniformConfigError(
             "window admission: a single group is inadmissible (transient/persistent "
@@ -528,7 +534,7 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
         if (!group) return nullptr;
         const auto g = *group;
 
-        if (!prefetch.op->poll()) return nullptr;
+        if (prefetch.op->complete_may_block() || !prefetch.op->poll()) return nullptr;
 
         // Use the shared decoder before the current group starts native
         // compression. Publication stays in the original window order.

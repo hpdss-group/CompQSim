@@ -107,6 +107,7 @@ class WorkspaceBanks {
     if (!banks_[1] || submission_active_ || any_gate_pending())
       throw std::logic_error("compqsim: group workspace cannot be folded");
     hip_check(hipStreamSynchronize(producer_), "drain workspace consumers");
+    if (gate_stream_) hip_check(hipStreamSynchronize(gate_stream_), "drain workspace gates");
     hip_check(hipFree(banks_[1]), "free unused group workspace");
     banks_[1] = nullptr;
   }

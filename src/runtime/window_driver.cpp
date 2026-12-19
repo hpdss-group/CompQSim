@@ -539,7 +539,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // rank enters begin() with the same derived request list).
     if (mode != StageMode::kRaw && R > 1) {
       std::vector<compression::CompressedBlock> owners;
-      if (!stage_owner_requests.empty())
+      if (!communication::allreduce_and(stage_owner_requests.empty()))
         owners = fetch_owner_blocks(state, current, me, exchange, stage_owner_requests);
       for (const auto& owner : owners) stats.transfer_payload_bytes += owner.meta.payload_len;
       context.replace_remote_alias_owners(std::move(owners));

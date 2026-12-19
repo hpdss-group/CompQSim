@@ -3,6 +3,8 @@
 // 完整线格式编解码,同一实现路径)。
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "communication/exchange.hpp"
@@ -19,6 +21,8 @@ class MpiBlockExchange final : public BlockExchange {
 
   int rank() const override;
   int size() const override;
+  std::size_t ipc_peer_count() const;
+  std::uint64_t ipc_packets_sent() const;
 
   // 开启一次交换(集体:打包 + Alltoall/Alltoallv 描述协商 + 本地校验),
   // 返回移动所有权持有者;失败语义状态机见 exchange.hpp。MPI 请求在

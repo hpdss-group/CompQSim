@@ -1415,6 +1415,7 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
   cfg.packing.max_blocks_per_message = 64;
   cfg.packing.max_message_bytes = std::uint64_t{16} << 20;
   compqsim::communication::MpiBlockExchange ex(cfg);
+  REQUIRE(ex.ipc_peer_count() == static_cast<std::size_t>(w.size - 1));
 
   // 1) kDevice -> kDevice round-trip (12 blocks > kDirectMemcpyThreshold=8).
   {
@@ -1426,6 +1427,7 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
     auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
     auto received = op.complete();
     REQUIRE(received.size() == 12);
+    REQUIRE(ex.ipc_packets_sent() >= 1);
     for (std::uint32_t i = 0; i < 12; ++i) {
       CHECK(received[i].id == make_id(pred, i));
       check_device_pattern(received[i], seed_for(1, i));
@@ -1536,6 +1538,7 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
   // 6) Multi-peer all-to-all: 12 device blocks per peer (> kDirectMemcpyThreshold)
   // in a single begin(); received order is ascending src, then send order.
   {
+    const std::uint64_t ipc_before = ex.ipc_packets_sent();
     std::vector<std::vector<Block>> src_by_dst(static_cast<std::size_t>(w.size));
     for (int other = 0; other < w.size; ++other) {
       if (other == w.rank) continue;
@@ -1571,11 +1574,13 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
       }
     }
     REQUIRE(idx == received.size());
+    REQUIRE(ex.ipc_packets_sent() > ipc_before);
   }
 
   // 7) Oversized chunked SDMA: 40 x 1 MiB (= 40 MiB > 32 MiB rx chunk cap)
   // in a single begin() to the next rank.
   {
+    const std::uint64_t ipc_before = ex.ipc_packets_sent();
     std::vector<Block> src;
     src.reserve(40);
     for (std::size_t i = 0; i < 40; ++i) {
@@ -1585,6 +1590,7 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
     auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
     auto received = op.complete();
     REQUIRE(received.size() == 40);
+    REQUIRE(ex.ipc_packets_sent() > ipc_before);
     for (std::size_t i = 0; i < 40; ++i) {
       CHECK(received[i].id == make_id(pred, std::uint64_t{1000} + i));
       check_device_pattern(received[i], seed_for(7, i));

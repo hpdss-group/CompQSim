@@ -218,6 +218,7 @@ struct MpiBlockExchange::State {
     std::uint64_t generation = 0;
   };
   std::unordered_set<int> ipc_peers;
+  std::uint64_t ipc_packets_sent = 0;
   std::map<int, PeerSendSlab> send_slabs;
   std::map<int, RemoteIpcMap> remote_maps;
   std::string ipc_ledger_key;
@@ -581,7 +582,8 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
               static_cast<const std::byte*>(rmap.ptr) + spill.slab_offset;
           std::byte* dst_ptr =
               manager.host_write(pkt_blocks[spill.block_index].payload, spill.payload_len);
-          alloc->copy_d2h(src_ptr, dst_ptr, spill.payload_len);
+          const memory::GatherItem spill_item{src_ptr, 0, spill.payload_len};
+          alloc->gather_d2h_batch(dst_ptr, &spill_item, 1);
           compression::validate_host_block_payload(
               pkt_blocks[spill.block_index].meta,
               manager.host_read(pkt_blocks[spill.block_index].payload, spill.payload_len),
@@ -738,7 +740,7 @@ MpiBlockExchange::MpiBlockExchange(ExchangeConfig cfg) : st_(new State) {
       for (std::size_t i = 0; i < node_info.size(); ++i) {
         const bool peer_has_ipc = (node_info[i] >> 63) != 0;
         const int peer_rank =
-            static_cast<int>(static_cast<std::uint32_t>(node_info[i] >> 32));
+            static_cast<int>((node_info[i] >> 32) & 0x7FFFFFFFull);
         const std::uint32_t peer_pci = static_cast<std::uint32_t>(node_info[i]);
         const int peer_dev =
             static_cast<int>(static_cast<std::uint32_t>(node_dev[i]));
@@ -782,6 +784,8 @@ MpiBlockExchange::~MpiBlockExchange() {
 
 int MpiBlockExchange::rank() const { return st_->rank; }
 int MpiBlockExchange::size() const { return st_->size; }
+std::size_t MpiBlockExchange::ipc_peer_count() const { return st_->ipc_peers.size(); }
+std::uint64_t MpiBlockExchange::ipc_packets_sent() const { return st_->ipc_packets_sent; }
 
 ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) {
   if (st_->op_open) {
@@ -927,6 +931,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
             batch_bytes += entry_bytes;
           }
           flush_ipc();
+          st_->ipc_packets_sent += ipc_packets.size();
           auto& dst_packets = per_dst[dst];
           dst_packets.insert(dst_packets.end(), std::make_move_iterator(ipc_packets.begin()),
                              std::make_move_iterator(ipc_packets.end()));

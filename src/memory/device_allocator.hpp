@@ -5,6 +5,8 @@
 // 经 MemoryManager::attach_device_allocator 挂载。
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -21,6 +23,23 @@ class DeviceOOMError : public std::runtime_error {
   explicit DeviceOOMError(const std::string& what) : std::runtime_error(what) {}
 };
 
+// Opaque 64-byte handle wrapping hipIpcMemHandle_t (HIP-free).
+struct IpcMemHandle {
+  std::array<std::byte, 64> bytes{};
+};
+
+struct GatherItem {
+  const void* src = nullptr;
+  std::uint64_t dst_offset = 0;
+  std::uint64_t bytes = 0;
+};
+
+struct ScatterItem {
+  void* dst = nullptr;
+  std::uint64_t src_offset = 0;
+  std::uint64_t bytes = 0;
+};
+
 class DeviceAllocator {
  public:
   virtual ~DeviceAllocator() = default;
@@ -35,6 +54,47 @@ class DeviceAllocator {
   // 安全点同步拷贝(②:窗口边界后使用;④随异步化演进)。
   virtual void copy_d2h(const void* device, void* host, std::uint64_t bytes) = 0;
   virtual void copy_h2d(const void* host, void* device, std::uint64_t bytes) = 0;
+
+  virtual bool supports_ipc() const { return false; }
+  virtual std::uint32_t physical_id_hash() const { return 0; }
+  virtual bool can_access_peer(int /*peer_device_id*/) const { return false; }
+  virtual void* allocate_ipc_buffer(std::uint64_t /*bytes*/, IpcMemHandle& /*handle_out*/) {
+    throw std::runtime_error("compqsim: device IPC unsupported");
+  }
+  virtual void free_ipc_buffer(void* p) { deallocate(p); }
+  virtual void* open_ipc_buffer(const IpcMemHandle& /*handle*/) {
+    throw std::runtime_error("compqsim: device IPC unsupported");
+  }
+  virtual void close_ipc_buffer(void* /*p*/) {}
+  virtual void copy_d2d_async(const void* /*src_device*/, void* /*dst_device*/,
+                              std::uint64_t /*bytes*/) {
+    throw std::runtime_error("compqsim: copy_d2d_async unsupported");
+  }
+  virtual void gather_d2d(void* /*dst_slab*/, const GatherItem* /*items*/,
+                          std::size_t /*count*/) {
+    throw std::runtime_error("compqsim: gather_d2d unsupported");
+  }
+  virtual void scatter_d2d(const void* /*src_slab*/, std::uint64_t /*total_slab_bytes*/,
+                           const ScatterItem* /*items*/, std::size_t /*count*/,
+                           bool /*remote_slab*/ = false) {
+    throw std::runtime_error("compqsim: scatter_d2d unsupported");
+  }
+  virtual void gather_d2h_batch(void* host_dst, const GatherItem* items, std::size_t count) {
+    auto* dst_bytes = static_cast<std::byte*>(host_dst);
+    for (std::size_t i = 0; i < count; ++i) {
+      if (items[i].bytes == 0) continue;
+      copy_d2h(items[i].src, dst_bytes + items[i].dst_offset, items[i].bytes);
+    }
+  }
+  virtual void scatter_h2d_batch(const void* host_src, const ScatterItem* items,
+                                 std::size_t count) {
+    const auto* src_bytes = static_cast<const std::byte*>(host_src);
+    for (std::size_t i = 0; i < count; ++i) {
+      if (items[i].bytes == 0) continue;
+      copy_h2d(src_bytes + items[i].src_offset, items[i].dst, items[i].bytes);
+    }
+  }
+  virtual void sync_copy_stream() {}
 };
 
 // 链接期工厂:HIP=OFF 时 stub 报错;ON 时强符号唯一存在于 compqsim_hip。

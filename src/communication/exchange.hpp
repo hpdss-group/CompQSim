@@ -66,6 +66,9 @@ struct OutboundBlocks {
 struct ExchangeConfig {
   PackingConfig packing;              // K/B(默认 8 / 4 MiB)
   std::uint64_t message_bound = 0;    // 包长上限(消息上界,双覆盖公式)
+  int device_id = -1;                 // Resolved local GPU device ID (-1 = Host-only wire)
+  std::uint64_t device_memory_budget_mb = 0;  // Receiver device budget (0 = auto)
+  bool enable_device_ipc = true;      // Enable native intra-node IPC when supported
 };
 
 // 一次交换的生命周期持有者(move-only;具体实现经 make() 构造)。

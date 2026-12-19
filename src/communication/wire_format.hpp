@@ -61,6 +61,12 @@ std::vector<std::byte> encode_message(
 std::vector<compression::CompressedBlock> decode_message(const std::byte* data,
                                                           std::size_t len);
 
+// Same wire validation as decode_message, but attempts to place non-empty block payloads
+// into MemoryTier::kDevice on `device_id` via batched scatter_h2d_batch, spilling cleanly
+// to Host when device_id < 0, no allocator is attached, or the device budget is tight.
+std::vector<compression::CompressedBlock> decode_message_to_tier(
+    const std::byte* data, std::size_t len, int device_id, std::uint64_t device_budget_mb);
+
 // 打包参数:K = 每条聚合消息的最大块数;B = 整条聚合消息字节上限(默认
 // 8 / 4 MiB,Options 可覆盖;测试可压到 1×1 强制多轮)。
 struct PackingConfig {

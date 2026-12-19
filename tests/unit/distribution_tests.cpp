@@ -651,3 +651,142 @@ TEST_CASE("hierarchical placement keeps the node when the top outer bit is prese
     }
   }
 }
+
+TEST_CASE("rank-contiguous StageSchedule: inverses, held counts, ordinals and windows",
+          "[distribution][rank-contiguous]") {
+  struct PlacementConfig {
+    int ranks;
+    std::shared_ptr<const ClusterTopology> topology;
+  };
+  std::vector<PlacementConfig> configs;
+  for (const int ranks : {2, 3, 4, 5, 8}) {
+    configs.push_back(PlacementConfig{ranks, nullptr});
+  }
+  configs.push_back(PlacementConfig{
+      8, std::make_shared<const ClusterTopology>(
+             ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1}))});
+  configs.push_back(PlacementConfig{
+      6, std::make_shared<const ClusterTopology>(
+             ClusterTopology::from_rank_nodes({0, 0, 1, 1, 1, 2}))});
+
+  for (const auto& config : configs) {
+    const int ranks = config.ranks;
+    for (const std::uint64_t group_count : {std::uint64_t{16}, std::uint64_t{17},
+                                            std::uint64_t{32}}) {
+      for (const bool pair : {false, true}) {
+        if (pair && group_count % 2 != 0) continue;  // pairing needs an even count
+        for (const int shift : {0, 1}) {
+          StageSchedule sched;
+          sched.group_count = group_count;
+          sched.ranks = ranks;
+          sched.shift = shift;
+          sched.pair = pair;
+          if (pair) {
+            sched.group_xor = group_count / 2;
+            sched.pivot = group_count / 2;
+          }
+          sched.placement = compqsim::PlacementMode::kRankContiguous;
+          sched.hierarchical = true;
+          sched.topology = config.topology;
+          INFO("group_count=" << group_count << " pair=" << pair << " shift=" << shift
+                              << " ranks=" << ranks);
+          REQUIRE(sched.effective_placement() ==
+                  compqsim::PlacementMode::kRankContiguous);
+          REQUIRE(sched.is_hierarchical());
+
+          for (std::uint64_t v = 0; v < group_count; ++v) {
+            CHECK(sched.visit_index(sched.group_at(v)) == v);
+          }
+          for (std::uint64_t g = 0; g < group_count; ++g) {
+            CHECK(sched.group_at(sched.visit_index(g)) == g);
+          }
+
+          std::vector<std::uint64_t> actual(ranks, 0);
+          for (std::uint64_t g = 0; g < group_count; ++g) {
+            ++actual[static_cast<std::size_t>(sched.executor(g))];
+          }
+          std::uint64_t held_sum = 0;
+          for (int rank = 0; rank < ranks; ++rank) {
+            CHECK(sched.held_groups(rank) == actual[static_cast<std::size_t>(rank)]);
+            CHECK(sched.held_groups(rank) <= sched.max_held_groups());
+            held_sum += sched.held_groups(rank);
+          }
+          CHECK(held_sum == group_count);
+
+          for (int rank = 0; rank < ranks; ++rank) {
+            const std::uint64_t held = sched.held_groups(rank);
+            std::vector<int> seen(static_cast<std::size_t>(held), 0);
+            for (std::uint64_t g = 0; g < group_count; ++g) {
+              if (sched.executor(g) != rank) continue;
+              const std::uint64_t ordinal = sched.local_ordinal(g);
+              REQUIRE(ordinal < held);
+              CHECK(seen[static_cast<std::size_t>(ordinal)] == 0);
+              seen[static_cast<std::size_t>(ordinal)] = 1;
+            }
+            for (const int filled : seen) CHECK(filled != 0);
+          }
+
+          const WindowScheduler scheduler(ranks);
+          const auto check_window = [&sched](const WindowSchedule& window) {
+            for (int rank = -1; rank <= sched.ranks; ++rank) {
+              std::optional<std::uint64_t> expected_index;
+              std::optional<std::uint64_t> expected_group;
+              if (rank >= 0 && rank < sched.ranks) {
+                for (std::uint64_t i = 0; i < window.group_count(); ++i) {
+                  if (window.executor_at(i) == rank) {
+                    expected_index = i;
+                    expected_group = window.group_at(i);
+                    break;
+                  }
+                }
+              }
+              CHECK(window.local_index(rank) == expected_index);
+              CHECK(window.local_group(rank) == expected_group);
+            }
+          };
+          std::uint64_t cursor = 0;
+          while (cursor < group_count) {
+            const auto cand = scheduler.candidate_count(sched, cursor);
+            REQUIRE(cand > 0);
+            const WindowSchedule window = scheduler.schedule(sched, cursor, cand);
+            for (std::uint64_t len = 1; len <= window.group_count(); ++len) {
+              check_window(window.prefix(len));
+            }
+            cursor = window.visit_end();
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("rank-contiguous placement keeps the exact GPU when the top outer bits are preserved",
+          "[distribution][rank-contiguous]") {
+  for (const bool pair : {false, true}) {
+    StageSchedule sched;
+    sched.group_count = 32;
+    sched.ranks = 4;
+    sched.shift = 0;
+    sched.pair = pair;
+    if (pair) {
+      sched.group_xor = 4;
+      sched.pivot = 4;
+    }
+    sched.placement = compqsim::PlacementMode::kRankContiguous;
+    sched.hierarchical = true;
+    REQUIRE(sched.effective_placement() == compqsim::PlacementMode::kRankContiguous);
+    for (int top_value = 0; top_value < 4; ++top_value) {
+      int expected_rank = -1;
+      for (std::uint64_t g = 0; g < sched.group_count; ++g) {
+        if (static_cast<int>(g >> 3) != top_value) continue;
+        const int rank = sched.executor(g);
+        if (expected_rank < 0) {
+          expected_rank = rank;
+        } else {
+          CHECK(rank == expected_rank);
+        }
+      }
+      CHECK(expected_rank == top_value);
+    }
+  }
+}

@@ -163,7 +163,8 @@ inline StageScheduleDecision decide_stage_schedule(
     const StateLayout& layout, const std::vector<std::uint32_t>& inner,
     const Mask& mask, int rank_count, ExecutorPolicy policy, bool pair_allowed,
     const std::shared_ptr<const ClusterTopology>& topology = nullptr,
-    bool allow_hierarchical = false) {
+    bool allow_hierarchical = false,
+    PlacementMode placement = PlacementMode::kFlat) {
   if (rank_count < 1)
     throw std::invalid_argument("compqsim: stage schedule ranks < 1");
   const BlockGroupIterator groups(layout, inner);
@@ -191,11 +192,21 @@ inline StageScheduleDecision decide_stage_schedule(
   }
   const std::uint64_t units =
       result.schedule.pair ? result.schedule.pairs() : result.schedule.group_count;
-  if (allow_hierarchical && topology && topology->multi_node() &&
-      topology->ranks == rank_count &&
-      units >= static_cast<std::uint64_t>(rank_count)) {
-    result.schedule.hierarchical = true;
-    result.schedule.topology = topology;
+  const PlacementMode requested =
+      placement != PlacementMode::kFlat
+          ? placement
+          : (allow_hierarchical ? PlacementMode::kNodeContiguous : PlacementMode::kFlat);
+  if (units >= static_cast<std::uint64_t>(rank_count) && rank_count > 1) {
+    if (requested == PlacementMode::kRankContiguous) {
+      result.schedule.placement = PlacementMode::kRankContiguous;
+      result.schedule.hierarchical = true;
+      if (topology && topology->ranks == rank_count) result.schedule.topology = topology;
+    } else if (requested == PlacementMode::kNodeContiguous && topology &&
+               topology->multi_node() && topology->ranks == rank_count) {
+      result.schedule.placement = PlacementMode::kNodeContiguous;
+      result.schedule.hierarchical = true;
+      result.schedule.topology = topology;
+    }
   }
   return result;
 }

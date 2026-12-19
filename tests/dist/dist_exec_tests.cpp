@@ -41,6 +41,11 @@
 #include "support/index_helpers.hpp"
 #include "support/reference_sim.hpp"
 #include "support/sha256.hpp"
+#include "backend/execution_context.hpp"
+#include "communication/mpi_exchange.hpp"
+#include "memory/device_allocator.hpp"
+#include "runtime/device_binding.hpp"
+#include "support/block_fixture.hpp"
 
 using compqsim::Circuit;
 using compqsim::CircuitBuilder;
@@ -1310,4 +1315,286 @@ TEST_CASE("golden packet capture per stage (env-gated)", "[dist][golden]") {
       CHECK(std::abs(result.norm() - 1.0) <= 0.01);
     }
   }
+}
+
+TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]") {
+  // No <hip/...> or <mpi.h> here (check_deps): device access goes through
+  // DeviceAllocator / MemoryManager only. Every rank runs the identical
+  // ring sequence, so all collectives match by construction.
+  const World w = world();
+  const auto info = compqsim::execution_session_info();
+  const int visible = compqsim::available_device_count();
+  bool capable = w.size >= 2 && visible >= 2 && info.local_rank < visible;
+  capable = compqsim::communication::allreduce_and(capable);
+  if (!capable) return;
+  const int dev = compqsim::resolve_device_id(-1, visible, info.local_rank);
+  const int dst = (w.rank + 1) % w.size;
+  const int pred = (w.rank + w.size - 1) % w.size;
+
+  auto& manager = compqsim::memory::MemoryManager::instance();
+  if (manager.device_allocator(dev) == nullptr) {
+    manager.attach_device_allocator(dev, compqsim::memory::create_device_allocator(dev));
+  }
+  auto* alloc = manager.device_allocator(dev);
+  REQUIRE(alloc != nullptr);
+
+  using Block = compqsim::compression::CompressedBlock;
+  const auto pattern_byte = [](std::uint8_t seed, std::size_t i) -> std::byte {
+    return static_cast<std::byte>(static_cast<unsigned char>(seed + 131u * i));
+  };
+  const auto seed_for = [](unsigned tag, std::size_t i) -> std::uint8_t {
+    return static_cast<std::uint8_t>(tag * 17u + i * 29u + 3u);
+  };
+  const auto make_id = [](int sender, std::uint64_t seq) -> std::uint64_t {
+    return static_cast<std::uint64_t>(sender) * 100000 + seq;
+  };
+  const auto make_device_block = [&](std::uint64_t id, std::uint32_t len,
+                                     std::uint8_t seed) -> Block {
+    Block block;
+    block.id = id;
+    block.meta = compqsim::test::raw_meta(len / 8, len);
+    auto handle = manager.try_allocate_device(len, dev, 256, 1);
+    REQUIRE(!handle.null());
+    block.payload = handle;
+    std::vector<std::byte> host(len);
+    for (std::size_t i = 0; i < host.size(); ++i) host[i] = pattern_byte(seed, i);
+    alloc->copy_h2d(host.data(), manager.device_write(block.payload, len), len);
+    return block;
+  };
+  const auto make_host_block = [&](std::uint64_t id, std::uint32_t len,
+                                   std::uint8_t seed) -> Block {
+    Block block = compqsim::test::raw_block(id, std::byte{0}, len);
+    std::byte* dst_ptr = manager.host_write(block.payload, len);
+    for (std::size_t i = 0; i < len; ++i) dst_ptr[i] = pattern_byte(seed, i);
+    return block;
+  };
+  const auto make_zero_block = [&](std::uint64_t id) -> Block {
+    Block block;
+    block.id = id;
+    block.meta.representation = compqsim::compression::Representation::kZero;
+    block.meta.params = compqsim::compression::ZeroParams{};
+    block.meta.amplitude_count = 128;
+    block.meta.payload_len = 0;
+    return block;
+  };
+  const auto ptrs_of = [](const std::vector<Block>& blocks) {
+    std::vector<const Block*> ptrs;
+    ptrs.reserve(blocks.size());
+    for (const auto& b : blocks) ptrs.push_back(&b);
+    return ptrs;
+  };
+  const auto count_mismatch = [&](const std::byte* got, std::size_t len,
+                                  std::uint8_t seed) -> std::size_t {
+    std::size_t mismatches = 0;
+    for (std::size_t i = 0; i < len; ++i) {
+      if (got[i] != pattern_byte(seed, i)) ++mismatches;
+    }
+    return mismatches;
+  };
+  const auto check_device_pattern = [&](const Block& block, std::uint8_t seed) {
+    REQUIRE(block.payload.tier == compqsim::MemoryTier::kDevice);
+    std::vector<std::byte> got(block.meta.payload_len);
+    manager.copy_device_to_host(block.payload, got.data(), got.size());
+    CHECK(count_mismatch(got.data(), got.size(), seed) == 0);
+  };
+  const auto check_any_tier_pattern = [&](const Block& block, std::uint8_t seed) {
+    if (block.payload.tier == compqsim::MemoryTier::kDevice) {
+      check_device_pattern(block, seed);
+    } else {
+      REQUIRE(block.payload.tier == compqsim::MemoryTier::kHost);
+      const std::byte* got = manager.host_read(block.payload, block.meta.payload_len);
+      CHECK(count_mismatch(got, block.meta.payload_len, seed) == 0);
+    }
+  };
+
+  compqsim::communication::ExchangeConfig cfg;
+  cfg.device_id = dev;
+  cfg.device_memory_budget_mb = 256;
+  cfg.enable_device_ipc = true;
+  // One packet per dst so 12-block rounds exercise the >8 gather/scatter kernels.
+  cfg.packing.max_blocks_per_message = 64;
+  cfg.packing.max_message_bytes = std::uint64_t{16} << 20;
+  compqsim::communication::MpiBlockExchange ex(cfg);
+  REQUIRE(ex.ipc_peer_count() == static_cast<std::size_t>(w.size - 1));
+
+  // 1) kDevice -> kDevice round-trip (12 blocks > kDirectMemcpyThreshold=8).
+  {
+    std::vector<Block> src;
+    src.reserve(12);
+    for (std::uint32_t i = 0; i < 12; ++i) {
+      src.push_back(make_device_block(make_id(w.rank, i), 64u * 1024, seed_for(1, i)));
+    }
+    auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
+    auto received = op.complete();
+    REQUIRE(received.size() == 12);
+    REQUIRE(ex.ipc_packets_sent() >= 1);
+    for (std::uint32_t i = 0; i < 12; ++i) {
+      CHECK(received[i].id == make_id(pred, i));
+      check_device_pattern(received[i], seed_for(1, i));
+      CHECK(src[i].payload.tier == compqsim::MemoryTier::kDevice);
+      check_device_pattern(src[i], seed_for(1, i));
+    }
+  }
+
+  // 2) Mixed kDevice + kZero + kHost + kDevice stream, exact order/tiers.
+  {
+    std::vector<Block> src;
+    src.reserve(4);
+    src.push_back(make_device_block(make_id(w.rank, 100), 8192, seed_for(2, 0)));
+    src.push_back(make_zero_block(make_id(w.rank, 101)));
+    src.push_back(make_host_block(make_id(w.rank, 102), 4096, seed_for(2, 2)));
+    src.push_back(make_device_block(make_id(w.rank, 103), 16384, seed_for(2, 3)));
+    auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
+    auto received = op.complete();
+    REQUIRE(received.size() == 4);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+      CHECK(received[i].id == make_id(pred, 100 + i));
+    }
+    check_device_pattern(received[0], seed_for(2, 0));
+    CHECK(received[1].meta.payload_len == 0);
+    CHECK(received[1].payload.null());
+    check_any_tier_pattern(received[2], seed_for(2, 2));
+    check_device_pattern(received[3], seed_for(2, 3));
+  }
+
+  // 3) begin() snapshot: mutating/releasing sources after begin() returns
+  // must not affect what the receiver gets.
+  {
+    const std::uint32_t len = 32u * 1024;
+    std::vector<Block> src;
+    src.reserve(4);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+      src.push_back(make_device_block(make_id(w.rank, 200 + i), len, seed_for(3, i)));
+    }
+    auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
+    const std::vector<std::byte> ff(len, std::byte{0xFF});
+    for (auto& block : src) {
+      alloc->copy_h2d(ff.data(), manager.device_write(block.payload, len), len);
+    }
+    src.clear();
+    auto received = op.complete();
+    REQUIRE(received.size() == 4);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+      CHECK(received[i].id == make_id(pred, 200 + i));
+      check_device_pattern(received[i], seed_for(3, i));
+    }
+  }
+
+  // 4) Send-slab growth across consecutive rounds (1 MiB, then 6 MiB > 4 MiB
+  // initial slab): the second round retires and regrows the slab.
+  {
+    {
+      std::vector<Block> src;
+      src.reserve(4);
+      for (std::uint32_t i = 0; i < 4; ++i) {
+        src.push_back(
+            make_device_block(make_id(w.rank, 300 + i), 256u * 1024, seed_for(4, i)));
+      }
+      auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
+      auto received = op.complete();
+      REQUIRE(received.size() == 4);
+      for (std::uint32_t i = 0; i < 4; ++i) {
+        CHECK(received[i].id == make_id(pred, 300 + i));
+        check_device_pattern(received[i], seed_for(4, i));
+      }
+    }
+    {
+      std::vector<Block> src;
+      src.reserve(6);
+      for (std::uint32_t i = 0; i < 6; ++i) {
+        src.push_back(
+            make_device_block(make_id(w.rank, 400 + i), std::uint32_t{1} << 20, seed_for(5, i)));
+      }
+      auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
+      auto received = op.complete();
+      REQUIRE(received.size() == 6);
+      for (std::uint32_t i = 0; i < 6; ++i) {
+        CHECK(received[i].id == make_id(pred, 400 + i));
+        check_device_pattern(received[i], seed_for(5, i));
+      }
+    }
+  }
+
+  // 5) Tight receiver budget: 2 MiB of kDevice blocks through a 1 MiB-budget
+  // exchange must arrive bit-exact (spilled to Host where budget exhausted).
+  {
+    compqsim::communication::ExchangeConfig tight_cfg = cfg;
+    tight_cfg.device_memory_budget_mb = 1;
+    compqsim::communication::MpiBlockExchange tight_ex(tight_cfg);
+    std::vector<Block> src;
+    src.reserve(4);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+      src.push_back(make_device_block(make_id(w.rank, 500 + i), 512u * 1024, seed_for(6, i)));
+    }
+    auto op = tight_ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
+    auto received = op.complete();
+    REQUIRE(received.size() == 4);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+      CHECK(received[i].id == make_id(pred, 500 + i));
+      check_any_tier_pattern(received[i], seed_for(6, i));
+    }
+  }
+
+  // 6) Multi-peer all-to-all: 12 device blocks per peer (> kDirectMemcpyThreshold)
+  // in a single begin(); received order is ascending src, then send order.
+  {
+    const std::uint64_t ipc_before = ex.ipc_packets_sent();
+    std::vector<std::vector<Block>> src_by_dst(static_cast<std::size_t>(w.size));
+    for (int other = 0; other < w.size; ++other) {
+      if (other == w.rank) continue;
+      auto& src = src_by_dst[static_cast<std::size_t>(other)];
+      src.reserve(12);
+      for (std::size_t i = 0; i < 12; ++i) {
+        src.push_back(make_device_block(
+            make_id(w.rank, std::uint64_t{600} +
+                                static_cast<std::uint64_t>(other) * 100 + i),
+            64u * 1024, seed_for(7 + static_cast<unsigned>(other), i)));
+      }
+    }
+    std::vector<compqsim::communication::OutboundBlocks> outbound;
+    outbound.reserve(static_cast<std::size_t>(w.size - 1));
+    for (int other = 0; other < w.size; ++other) {
+      if (other == w.rank) continue;
+      outbound.push_back(compqsim::communication::OutboundBlocks{
+          other, ptrs_of(src_by_dst[static_cast<std::size_t>(other)])});
+    }
+    auto op = ex.begin(std::move(outbound));
+    auto received = op.complete();
+    REQUIRE(received.size() == static_cast<std::size_t>(w.size - 1) * 12);
+    std::size_t idx = 0;
+    for (int src_rank = 0; src_rank < w.size; ++src_rank) {
+      if (src_rank == w.rank) continue;
+      for (std::size_t i = 0; i < 12; ++i) {
+        CHECK(received[idx].id ==
+              make_id(src_rank, std::uint64_t{600} +
+                                    static_cast<std::uint64_t>(w.rank) * 100 + i));
+        check_device_pattern(received[idx],
+                             seed_for(7 + static_cast<unsigned>(w.rank), i));
+        ++idx;
+      }
+    }
+    REQUIRE(idx == received.size());
+    REQUIRE(ex.ipc_packets_sent() > ipc_before);
+  }
+
+  // 7) Oversized chunked SDMA: 40 x 1 MiB (= 40 MiB > 32 MiB rx chunk cap)
+  // in a single begin() to the next rank.
+  {
+    const std::uint64_t ipc_before = ex.ipc_packets_sent();
+    std::vector<Block> src;
+    src.reserve(40);
+    for (std::size_t i = 0; i < 40; ++i) {
+      src.push_back(make_device_block(make_id(w.rank, std::uint64_t{1000} + i),
+                                      std::uint32_t{1} << 20, seed_for(7, i)));
+    }
+    auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
+    auto received = op.complete();
+    REQUIRE(received.size() == 40);
+    REQUIRE(ex.ipc_packets_sent() > ipc_before);
+    for (std::size_t i = 0; i < 40; ++i) {
+      CHECK(received[i].id == make_id(pred, std::uint64_t{1000} + i));
+      check_device_pattern(received[i], seed_for(7, i));
+    }
+  }
+  // Every Block local above is scoped and destroyed: no lease leaks.
 }

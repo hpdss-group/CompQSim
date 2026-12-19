@@ -95,10 +95,6 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
         if (src == me && executor == me) {
           if constexpr (kContractChecks) flow.local_input_ids.insert(id);
         } else if (src == me) {
-          // 线格式从 Host 字节打包:Device 驻留块先降级(每块至多一次)。
-          if (state.read_held(id).payload.tier == MemoryTier::kDevice) {
-            state.host_materialize(id);
-          }
           by_dst[executor].blocks.push_back(&state.read_held(id));
           flow.sent_ids.push_back(id);
         } else if (executor == me) {
@@ -121,10 +117,6 @@ WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& w
       } else if (executor == me) {
         if constexpr (kContractChecks) flow.local_input_ids.insert(entry.id);
       } else {
-        // 线格式从 Host 字节打包:Device 驻留块先降级(每块至多一次)。
-        if (state.read_held(entry.id).payload.tier == MemoryTier::kDevice) {
-          state.host_materialize(entry.id);
-        }
         by_dst[executor].blocks.push_back(&state.read_held(entry.id));
         flow.sent_ids.push_back(entry.id);
       }

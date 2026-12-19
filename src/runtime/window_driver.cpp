@@ -118,7 +118,8 @@ StageOwnerPricing price_stage_owners(
   // 请求在构造端按首次出现顺序去重一次:计价与后续定向传输读同一份
   // 序列;窗口请求按组内互异块 id 生成,两个生成端都保证 (owner,
   // requester) 唯一,传输端不再二次去重。
-  std::set<std::pair<BlockId, int>> seen_requests;
+  OwnerRegistry seen_requests;
+  seen_requests.reserve(alias_table.size());
   for (const auto& entry : alias_table) {
     const int executor = next.holder(entry.alias);
     if (current.holder(entry.owner) == executor) {
@@ -180,7 +181,8 @@ StagePreparation prepare_stage(
     const Options& options,
     const pauli_orbit::Mask& orbit_mask, ExecutorPolicy policy,
     std::chrono::steady_clock::time_point& stage_start,
-    const std::shared_ptr<const ClusterTopology>& topology, bool allow_hierarchical) {
+    const std::shared_ptr<const ClusterTopology>& topology, bool allow_hierarchical,
+    PlacementMode placement = PlacementMode::kFlat) {
   const Stage& stage = plan.stages[si];
   const std::uint32_t b = plan.layout.block_qubits;
   StagePreparation prepared;
@@ -189,7 +191,7 @@ StagePreparation prepare_stage(
   // 调度决策全模式恒计算(分布与切片几何需要);Trial 仅 NativeLossy 允许。
   prepared.decision = pauli_orbit::decide_stage_schedule(
       plan.layout, stage.inner, orbit_mask, R, policy,
-      native_codec && !proposal.exact, topology, allow_hierarchical);
+      native_codec && !proposal.exact, topology, allow_hierarchical, placement);
   // Probe the certified stage quote before mode selection. When the
   // envelope cannot be constructed at this budget, run the exact stage
   // instead: delta (the cumulative loss limit) is retained and only tau is
@@ -224,7 +226,7 @@ StagePreparation prepare_stage(
         proposal.tau = 0.0;
         prepared.decision = pauli_orbit::decide_stage_schedule(
             plan.layout, stage.inner, orbit_mask, R, policy, false, topology,
-            allow_hierarchical);
+            allow_hierarchical, placement);
         prepared.stage_bmax =
             stage_block_bound(plan.layout, stage.inner, prepared.decision.schedule);
         prepared.stage_numeric_bound =
@@ -446,11 +448,12 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const std::uint64_t stage_outer_mask =
         ((std::uint64_t{1} << plan.layout.num_qubits) - (std::uint64_t{1} << b)) &
         ~stage_inner_mask;
-    const bool allow_hierarchical =
-        stage_allows_hierarchical(stage_outer_mask, prior_inner, stage_topology.get());
+    const PlacementMode placement =
+        select_stage_placement(stage_outer_mask, prior_inner, R, stage_topology.get());
+    const bool allow_hierarchical = (placement != PlacementMode::kFlat);
     StagePreparation prepared = prepare_stage(
         plan, si, R, me, native_codec, controller, options, orbit_mask,
-        scheduler.policy(), stage_start, stage_topology, allow_hierarchical);
+        scheduler.policy(), stage_start, stage_topology, allow_hierarchical, placement);
     auto next_distribution =
         StageDistribution(plan.layout, stage.inner, prepared.decision.schedule);
     auto& proposal = prepared.proposal;
@@ -536,7 +539,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     // rank enters begin() with the same derived request list).
     if (mode != StageMode::kRaw && R > 1) {
       std::vector<compression::CompressedBlock> owners;
-      if (!stage_owner_requests.empty())
+      if (!communication::allreduce_and(stage_owner_requests.empty()))
         owners = fetch_owner_blocks(state, current, me, exchange, stage_owner_requests);
       for (const auto& owner : owners) stats.transfer_payload_bytes += owner.meta.payload_len;
       context.replace_remote_alias_owners(std::move(owners));

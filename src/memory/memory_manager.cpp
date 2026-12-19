@@ -220,11 +220,19 @@ std::uint64_t MemoryManager::match_upper_bound(MemoryTier tier,
 
 void MemoryManager::Slot::enqueue() noexcept {
   auto& queue = bin->second;
-  prev = queue.last;
-  next = nullptr;
-  if (prev) prev->next = this;
-  else queue.first = this;
-  queue.last = this;
+  if (!fresh) {
+    prev = nullptr;
+    next = queue.first;
+    if (next) next->prev = this;
+    else queue.last = this;
+    queue.first = this;
+  } else {
+    prev = queue.last;
+    next = nullptr;
+    if (prev) prev->next = this;
+    else queue.first = this;
+    queue.last = this;
+  }
 }
 
 void MemoryManager::Slot::unlink() noexcept {
@@ -239,8 +247,10 @@ void MemoryManager::Slot::unlink() noexcept {
 MemoryManager::Slot* MemoryManager::compatible(
     const FreeList& list, std::uint64_t capacity, std::uint64_t upper, int device_id) {
   for (auto it = list.lower_bound(capacity); it != list.end() && it->first <= upper; ++it) {
-    for (auto* slot = it->second.first; slot; slot = slot->next)
+    for (auto* slot = it->second.first; slot; slot = slot->next) {
+      if (it->first > capacity && slot->fresh) break;
       if (slot->reusable(capacity, device_id)) return slot;
+    }
   }
   return nullptr;
 }
@@ -384,7 +394,7 @@ MemoryManager::Slot& MemoryManager::create_slot(MemoryTier tier, std::uint64_t c
   const auto [bin, inserted] = list.try_emplace(capacity);
   try {
     if (tier == MemoryTier::kHost) {
-      first.host = new std::byte[capacity]();
+      first.host = new std::byte[capacity];
     } else {
       auto* base = static_cast<std::byte*>(allocator->allocate(capacity * count));
       for (std::size_t i = 0; i < count; ++i) pending[i]->device = base + i * capacity;

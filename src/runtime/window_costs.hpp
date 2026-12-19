@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <set>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -20,7 +21,20 @@ namespace compqsim {
 // 阶段起始已送达登记:(owner, destRank) 在阶段开始已通过定向取包送达 dest。
 // 普通窗口输入命中登记时跳过重复发送/接收(缓存副本计价保留在阶段起始增量),
 // 未命中按普通迁移计价。由驱动按全局 Alias 表 + 分布纯函数生成,全 rank 一致。
-using OwnerRegistry = std::set<std::pair<BlockId, int>>;
+struct OwnerRegistryHash {
+  std::size_t operator()(const std::pair<BlockId, int>& k) const noexcept {
+    std::uint64_t h =
+        k.first ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.second)) *
+                   0x9e3779b97f4a7c15ull);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebull;
+    h ^= h >> 31;
+    return static_cast<std::size_t>(h);
+  }
+};
+using OwnerRegistry = std::unordered_set<std::pair<BlockId, int>, OwnerRegistryHash>;
 
 struct WindowFlow {
   std::uint64_t expected_arrivals = 0;  // executor 角色:线格式到达的输入块数

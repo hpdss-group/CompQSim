@@ -48,8 +48,8 @@ struct Options {
   FidelityStrategy fidelity_strategy = FidelityStrategy::kTriangle;
   std::size_t device_memory_budget_mb = 0;
   std::size_t host_memory_budget_mb = 0;
-  std::size_t aggregate_blocks = 8;
-  std::uint64_t aggregate_bytes = std::uint64_t{4} << 20;  // 4 MiB
+  std::size_t aggregate_blocks = 256;
+  std::uint64_t aggregate_bytes = std::uint64_t{16} << 20;  // 16 MiB
   std::size_t window_host_budget_mb = 0;
   // Optional phase-template hints file. Empty = no logical template hints.
   // The file content participates in the cross-rank startup digest.

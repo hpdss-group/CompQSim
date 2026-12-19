@@ -441,6 +441,8 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     exchange_cfg.message_bound = communication::message_upper_bound(
         options.aggregate_bytes, compression::representation_for_options_codec(options.codec),
         execution_plan.layout.block_qubits);
+    exchange_cfg.device_id = effective.device_id;
+    exchange_cfg.device_memory_budget_mb = effective.device_memory_budget_mb;
     communication::MpiBlockExchange exchange(exchange_cfg);
 
     const WindowScheduler scheduler(R, executor_policy);

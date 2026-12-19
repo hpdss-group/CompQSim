@@ -1,12 +1,16 @@
 // DeviceAllocator 的 HIP 实现(MemoryManager 设备能力的唯一提供者;
 // 链接期强符号 create_device_allocator 与执行上下文工厂同模式)。
 // 分配/释放/容量查询按 device_id 隔离;拷贝原语为 ② 的安全点同步版
-//(④随异步化演进)。调用方保证:释放/拷贝时无在途 stream 操作引用
+// (④随异步化演进)。调用方保证:释放/拷贝时无在途 stream 操作引用
 // 该缓冲(窗口边界同步点之后)。
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "backend/hip/hip_error.hpp"
 #include "memory/device_allocator.hpp"
@@ -15,10 +19,104 @@ namespace compqsim {
 namespace memory {
 namespace {
 
+static_assert(sizeof(hipIpcMemHandle_t) == 64, "hipIpcMemHandle_t must be 64 bytes");
+
+constexpr std::uint64_t kStagingCapBytes = std::uint64_t{16} << 20;   // 16 MiB
+constexpr std::size_t kMaxMetaCapBytes = std::size_t{16} << 20;       // 16 MiB
+constexpr std::size_t kDirectMemcpyThreshold = 8;
+
+inline std::uint64_t align16(std::uint64_t n) { return (n + 15ull) & ~15ull; }
+
+// FNV-1a 32-bit over the PCI identity triple; 0 is reserved as "no hash".
+inline std::uint32_t pci_hash32(const hipDeviceProp_t& props) {
+  std::uint32_t h = 2166136261u;
+  const auto mix = [&h](std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+      h ^= (v >> (8 * i)) & 0xFFu;
+      h *= 16777619u;
+    }
+  };
+  mix(static_cast<std::uint32_t>(props.pciDomainID));
+  mix(static_cast<std::uint32_t>(props.pciBusID));
+  mix(static_cast<std::uint32_t>(props.pciDeviceID));
+  return h == 0 ? 1u : h;
+}
+
+__global__ void gather_blocks_kernel(unsigned char* __restrict__ dst_slab,
+                                     const GatherItem* __restrict__ items,
+                                     std::size_t count) {
+  for (std::size_t i = blockIdx.x; i < count; i += gridDim.x) {
+    const GatherItem& item = items[i];
+    if (item.bytes == 0) continue;
+    const auto* src = static_cast<const unsigned char*>(item.src);
+    auto* dst = dst_slab + item.dst_offset;
+    if (((uintptr_t(src) | uintptr_t(dst)) & 15u) == 0) {
+      const std::size_t nvec = static_cast<std::size_t>(item.bytes) >> 4;
+      const auto* src4 = reinterpret_cast<const uint4*>(src);
+      auto* dst4 = reinterpret_cast<uint4*>(dst);
+      for (std::size_t idx = threadIdx.x; idx < nvec; idx += blockDim.x) {
+        dst4[idx] = src4[idx];
+      }
+      const std::size_t rem = static_cast<std::size_t>(item.bytes) & 15u;
+      const std::size_t base = nvec << 4;
+      for (std::size_t idx = threadIdx.x; idx < rem; idx += blockDim.x) {
+        dst[base + idx] = src[base + idx];
+      }
+    } else {
+      for (std::size_t idx = threadIdx.x; idx < item.bytes; idx += blockDim.x) {
+        dst[idx] = src[idx];
+      }
+    }
+  }
+}
+
+__global__ void scatter_blocks_kernel(const unsigned char* __restrict__ src_slab,
+                                      const ScatterItem* __restrict__ items,
+                                      std::size_t count) {
+  for (std::size_t i = blockIdx.x; i < count; i += gridDim.x) {
+    const ScatterItem& item = items[i];
+    if (item.bytes == 0) continue;
+    const auto* src = src_slab + item.src_offset;
+    auto* dst = static_cast<unsigned char*>(item.dst);
+    if (((uintptr_t(src) | uintptr_t(dst)) & 15u) == 0) {
+      const std::size_t nvec = static_cast<std::size_t>(item.bytes) >> 4;
+      const auto* src4 = reinterpret_cast<const uint4*>(src);
+      auto* dst4 = reinterpret_cast<uint4*>(dst);
+      for (std::size_t idx = threadIdx.x; idx < nvec; idx += blockDim.x) {
+        dst4[idx] = src4[idx];
+      }
+      const std::size_t rem = static_cast<std::size_t>(item.bytes) & 15u;
+      const std::size_t base = nvec << 4;
+      for (std::size_t idx = threadIdx.x; idx < rem; idx += blockDim.x) {
+        dst[base + idx] = src[base + idx];
+      }
+    } else {
+      for (std::size_t idx = threadIdx.x; idx < item.bytes; idx += blockDim.x) {
+        dst[idx] = src[idx];
+      }
+    }
+  }
+}
+
 class HipDeviceAllocator final : public DeviceAllocator {
  public:
   explicit HipDeviceAllocator(int device_id) : device_id_(device_id) {
     hip_check(hipSetDevice(device_id_), "hipSetDevice(allocator)");
+    hip_check(hipStreamCreateWithFlags(&copy_stream_, hipStreamNonBlocking),
+              "hipStreamCreateWithFlags(copy)");
+    hipDeviceProp_t props{};
+    hip_check(hipGetDeviceProperties(&props, device_id_), "hipGetDeviceProperties(ipc)");
+    pci_hash32_ = pci_hash32(props);
+  }
+
+  ~HipDeviceAllocator() override {
+    // Never throw: a failed hipSetDevice leaves nothing safe to free.
+    if (hipSetDevice(device_id_) != hipSuccess) return;
+    if (d_staging_buf_ != nullptr) static_cast<void>(hipFree(d_staging_buf_));
+    if (d_meta_buf_ != nullptr) static_cast<void>(hipFree(d_meta_buf_));
+    if (h_staging_pinned_ != nullptr) static_cast<void>(hipHostFree(h_staging_pinned_));
+    if (h_meta_pinned_ != nullptr) static_cast<void>(hipHostFree(h_meta_pinned_));
+    if (copy_stream_ != nullptr) static_cast<void>(hipStreamDestroy(copy_stream_));
   }
 
   void* allocate(std::uint64_t bytes) override {
@@ -67,8 +165,284 @@ class HipDeviceAllocator final : public DeviceAllocator {
     hip_check(hipMemcpy(device, host, bytes, hipMemcpyHostToDevice), "hipMemcpy(H2D)");
   }
 
+  bool supports_ipc() const override { return true; }
+
+  std::uint32_t physical_id_hash() const override { return pci_hash32_; }
+
+  bool can_access_peer(int peer_device_id) const override {
+    if (peer_device_id < 0 || peer_device_id == device_id_) return false;
+    int can = 0;
+    if (hipDeviceCanAccessPeer(&can, device_id_, peer_device_id) != hipSuccess) {
+      static_cast<void>(hipGetLastError());
+      return false;
+    }
+    if (can == 0) return false;
+    if (hipSetDevice(device_id_) == hipSuccess) {
+      const hipError_t ep = hipDeviceEnablePeerAccess(peer_device_id, 0);
+      if (ep != hipSuccess && ep != hipErrorPeerAccessAlreadyEnabled) {
+        static_cast<void>(hipGetLastError());
+      }
+    }
+    return true;
+  }
+
+  void* allocate_ipc_buffer(std::uint64_t bytes, IpcMemHandle& handle_out) override {
+    hip_check(hipSetDevice(device_id_), "hipSetDevice(alloc_ipc)");
+    void* p = nullptr;
+    const hipError_t err = hipExtMallocWithFlags(&p, bytes, hipDeviceMallocUncached);
+    if (err == hipErrorOutOfMemory || err == hipErrorMemoryAllocation) {
+      throw DeviceOOMError(std::string("compqsim: HIP hipExtMallocWithFlags(ipc) OOM: ") +
+                           hipGetErrorString(err));
+    }
+    hip_check(err, "hipExtMallocWithFlags(ipc)");
+    hipIpcMemHandle_t raw{};
+    const hipError_t handle_err = hipIpcGetMemHandle(&raw, p);
+    if (handle_err != hipSuccess) {
+      static_cast<void>(hipFree(p));
+      hip_check(handle_err, "hipIpcGetMemHandle");
+    }
+    std::memcpy(handle_out.bytes.data(), &raw, 64);
+    return p;
+  }
+
+  void free_ipc_buffer(void* p) override { deallocate(p); }
+
+  void* open_ipc_buffer(const IpcMemHandle& handle) override {
+    hip_check(hipSetDevice(device_id_), "hipSetDevice(open_ipc)");
+    hipIpcMemHandle_t raw{};
+    std::memcpy(&raw, handle.bytes.data(), 64);
+    void* p = nullptr;
+    hip_check(hipIpcOpenMemHandle(&p, raw, hipIpcMemLazyEnablePeerAccess),
+              "hipIpcOpenMemHandle");
+    return p;
+  }
+
+  void close_ipc_buffer(void* p) override {
+    if (p == nullptr) return;
+    if (hipSetDevice(device_id_) == hipSuccess) {
+      static_cast<void>(hipIpcCloseMemHandle(p));
+    }
+  }
+
+  void copy_d2d_async(const void* src, void* dst, std::uint64_t bytes) override {
+    if (bytes == 0) return;
+    hip_check(hipSetDevice(device_id_), "hipSetDevice(d2d)");
+    hip_check(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, copy_stream_),
+              "hipMemcpyAsync(D2D)");
+  }
+
+  void gather_d2d(void* dst_slab, const GatherItem* items, std::size_t count) override {
+    if (count == 0) return;
+    hip_check(hipSetDevice(device_id_), "hipSetDevice(gather)");
+    const std::size_t meta_bytes = count * sizeof(GatherItem);
+    const std::size_t meta_off = allocate_meta_offset(meta_bytes);
+    auto* h_meta = static_cast<unsigned char*>(h_meta_pinned_) + meta_off;
+    auto* d_meta = static_cast<unsigned char*>(d_meta_buf_) + meta_off;
+    std::memcpy(h_meta, items, meta_bytes);
+    hip_check(hipMemcpyAsync(d_meta, h_meta, meta_bytes, hipMemcpyHostToDevice,
+                             copy_stream_),
+              "hipMemcpyAsync(gather meta)");
+    const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(count, 4096));
+    hipLaunchKernelGGL(gather_blocks_kernel, dim3(grid), dim3(256), 0, copy_stream_,
+                       static_cast<unsigned char*>(dst_slab),
+                       reinterpret_cast<const GatherItem*>(d_meta), count);
+    hip_check(hipGetLastError(), "gather_blocks_kernel");
+  }
+
+  void scatter_d2d(const void* src_slab, std::uint64_t total_slab_bytes,
+                   const ScatterItem* items, std::size_t count, bool remote_slab) override {
+    (void)total_slab_bytes;
+    if (count == 0) return;
+    hip_check(hipSetDevice(device_id_), "hipSetDevice(scatter)");
+    if (!remote_slab && count <= kDirectMemcpyThreshold) {
+      for (std::size_t i = 0; i < count; ++i) {
+        if (items[i].bytes == 0) continue;
+        hip_check(hipMemcpyAsync(items[i].dst,
+                                 static_cast<const unsigned char*>(src_slab) + items[i].src_offset,
+                                 items[i].bytes, hipMemcpyDeviceToDevice, copy_stream_),
+                  "hipMemcpyAsync(scatter item)");
+      }
+      return;
+    }
+    const std::size_t meta_bytes = count * sizeof(ScatterItem);
+    const std::size_t meta_off = allocate_meta_offset(meta_bytes);
+    auto* h_meta = static_cast<unsigned char*>(h_meta_pinned_) + meta_off;
+    auto* d_meta = static_cast<unsigned char*>(d_meta_buf_) + meta_off;
+    std::memcpy(h_meta, items, meta_bytes);
+    hip_check(hipMemcpyAsync(d_meta, h_meta, meta_bytes, hipMemcpyHostToDevice,
+                             copy_stream_),
+              "hipMemcpyAsync(scatter meta)");
+    const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(count, 4096));
+    hipLaunchKernelGGL(scatter_blocks_kernel, dim3(grid), dim3(256), 0, copy_stream_,
+                       static_cast<const unsigned char*>(src_slab),
+                       reinterpret_cast<const ScatterItem*>(d_meta), count);
+    hip_check(hipGetLastError(), "scatter_blocks_kernel");
+  }
+
+  void gather_d2h_batch(void* host_dst, const GatherItem* items, std::size_t count) override {
+    if (count == 0) return;
+    hip_check(hipSetDevice(device_id_), "hipSetDevice(gather_d2h)");
+    auto* dst_host = static_cast<std::byte*>(host_dst);
+    std::vector<GatherItem> chunk_dev;
+    std::vector<std::uint64_t> chunk_host_offsets;
+    std::uint64_t chunk_aligned = 0;
+    const auto flush = [&]() {
+      if (chunk_dev.empty()) return;
+      ensure_staging_buffers(chunk_aligned);
+      gather_d2d(d_staging_buf_, chunk_dev.data(), chunk_dev.size());
+      hip_check(hipMemcpyAsync(h_staging_pinned_, d_staging_buf_, chunk_aligned,
+                               hipMemcpyDeviceToHost, copy_stream_),
+                "hipMemcpyAsync(gather_d2h)");
+      sync_copy_stream();
+      for (std::size_t k = 0; k < chunk_dev.size(); ++k) {
+        std::memcpy(dst_host + chunk_host_offsets[k],
+                    static_cast<const std::byte*>(h_staging_pinned_) + chunk_dev[k].dst_offset,
+                    static_cast<std::size_t>(chunk_dev[k].bytes));
+      }
+      chunk_dev.clear();
+      chunk_host_offsets.clear();
+      chunk_aligned = 0;
+    };
+    for (std::size_t i = 0; i < count; ++i) {
+      if (items[i].bytes == 0) continue;
+      const std::uint64_t aligned = align16(items[i].bytes);
+      if (aligned > kStagingCapBytes) {
+        flush();
+        hip_check(hipMemcpyAsync(dst_host + items[i].dst_offset, items[i].src, items[i].bytes,
+                                 hipMemcpyDeviceToHost, copy_stream_),
+                  "hipMemcpyAsync(d2h large)");
+        sync_copy_stream();
+        continue;
+      }
+      if (chunk_aligned + aligned > kStagingCapBytes) flush();
+      chunk_dev.push_back(GatherItem{items[i].src, chunk_aligned, items[i].bytes});
+      chunk_host_offsets.push_back(items[i].dst_offset);
+      chunk_aligned += aligned;
+    }
+    flush();
+  }
+
+  void scatter_h2d_batch(const void* host_src, const ScatterItem* items,
+                         std::size_t count) override {
+    if (count == 0) return;
+    hip_check(hipSetDevice(device_id_), "hipSetDevice(scatter_h2d)");
+    const auto* src_host = static_cast<const std::byte*>(host_src);
+    std::vector<ScatterItem> chunk_dev;
+    std::vector<std::uint64_t> chunk_host_offsets;
+    std::uint64_t chunk_aligned = 0;
+    const auto flush = [&]() {
+      if (chunk_dev.empty()) return;
+      ensure_staging_buffers(chunk_aligned);
+      for (std::size_t k = 0; k < chunk_dev.size(); ++k) {
+        std::memcpy(static_cast<std::byte*>(h_staging_pinned_) + chunk_dev[k].src_offset,
+                    src_host + chunk_host_offsets[k],
+                    static_cast<std::size_t>(chunk_dev[k].bytes));
+      }
+      hip_check(hipMemcpyAsync(d_staging_buf_, h_staging_pinned_, chunk_aligned,
+                               hipMemcpyHostToDevice, copy_stream_),
+                "hipMemcpyAsync(scatter_h2d)");
+      scatter_d2d(d_staging_buf_, chunk_aligned, chunk_dev.data(), chunk_dev.size(), false);
+      sync_copy_stream();
+      chunk_dev.clear();
+      chunk_host_offsets.clear();
+      chunk_aligned = 0;
+    };
+    for (std::size_t i = 0; i < count; ++i) {
+      if (items[i].bytes == 0) continue;
+      const std::uint64_t aligned = align16(items[i].bytes);
+      if (aligned > kStagingCapBytes) {
+        flush();
+        hip_check(hipMemcpyAsync(items[i].dst, src_host + items[i].src_offset, items[i].bytes,
+                                 hipMemcpyHostToDevice, copy_stream_),
+                  "hipMemcpyAsync(h2d large)");
+        sync_copy_stream();
+        continue;
+      }
+      if (chunk_aligned + aligned > kStagingCapBytes) flush();
+      chunk_dev.push_back(ScatterItem{items[i].dst, chunk_aligned, items[i].bytes});
+      chunk_host_offsets.push_back(items[i].src_offset);
+      chunk_aligned += aligned;
+    }
+    flush();
+  }
+
+  void sync_copy_stream() override {
+    hip_check(hipSetDevice(device_id_), "hipSetDevice(sync_copy)");
+    hip_check(hipStreamSynchronize(copy_stream_), "hipStreamSynchronize(copy)");
+    meta_used_bytes_ = 0;
+  }
+
  private:
+  std::size_t allocate_meta_offset(std::size_t bytes) {
+    const std::size_t aligned = static_cast<std::size_t>(align16(bytes));
+    if (meta_used_bytes_ + aligned > meta_cap_bytes_) {
+      const std::size_t desired = std::min(
+          kMaxMetaCapBytes,
+          std::max({meta_used_bytes_ + aligned, meta_cap_bytes_ * 2, std::size_t{16384}}));
+      if (meta_used_bytes_ > 0) {
+        // Wait for in-flight copy_stream_ kernels reading earlier metadata slices.
+        sync_copy_stream();  // resets meta_used_bytes_ = 0
+      }
+      if (desired > meta_cap_bytes_ || aligned > meta_cap_bytes_) {
+        ensure_meta_buffers(std::max(desired, aligned));
+      }
+    }
+    const std::size_t off = meta_used_bytes_;
+    meta_used_bytes_ += aligned;
+    return off;
+  }
+
+  // Monotonic scratch growth: allocate the new buffers first, free the old only after.
+  void ensure_meta_buffers(std::size_t bytes) {
+    if (bytes <= meta_cap_bytes_) return;
+    const std::size_t new_cap = std::max({bytes, meta_cap_bytes_ * 2, std::size_t{4096}});
+    void* new_host = nullptr;
+    hip_check(hipHostMalloc(&new_host, new_cap, hipHostMallocDefault), "hipHostMalloc(meta)");
+    void* new_dev = nullptr;
+    const hipError_t err = hipMalloc(&new_dev, new_cap);
+    if (err != hipSuccess) {
+      static_cast<void>(hipHostFree(new_host));
+      hip_check(err, "hipMalloc(meta)");
+    }
+    if (h_meta_pinned_ != nullptr) static_cast<void>(hipHostFree(h_meta_pinned_));
+    if (d_meta_buf_ != nullptr) static_cast<void>(hipFree(d_meta_buf_));
+    h_meta_pinned_ = new_host;
+    d_meta_buf_ = new_dev;
+    meta_cap_bytes_ = new_cap;
+  }
+
+  void ensure_staging_buffers(std::uint64_t bytes) {
+    if (d_staging_cap_ < bytes) {
+      const std::uint64_t new_cap =
+          std::min(kStagingCapBytes, std::max(bytes, d_staging_cap_ * 2));
+      void* p = nullptr;
+      hip_check(hipMalloc(&p, new_cap), "hipMalloc(staging)");
+      if (d_staging_buf_ != nullptr) static_cast<void>(hipFree(d_staging_buf_));
+      d_staging_buf_ = p;
+      d_staging_cap_ = new_cap;
+    }
+    if (h_staging_cap_ < bytes) {
+      const std::uint64_t new_cap =
+          std::min(kStagingCapBytes, std::max(bytes, h_staging_cap_ * 2));
+      void* p = nullptr;
+      hip_check(hipHostMalloc(&p, new_cap, hipHostMallocDefault), "hipHostMalloc(staging)");
+      if (h_staging_pinned_ != nullptr) static_cast<void>(hipHostFree(h_staging_pinned_));
+      h_staging_pinned_ = p;
+      h_staging_cap_ = new_cap;
+    }
+  }
+
   int device_id_;
+  hipStream_t copy_stream_ = nullptr;
+  std::uint32_t pci_hash32_ = 0;
+  void* h_meta_pinned_ = nullptr;
+  void* d_meta_buf_ = nullptr;
+  std::size_t meta_cap_bytes_ = 0;
+  std::size_t meta_used_bytes_ = 0;
+  void* d_staging_buf_ = nullptr;
+  std::uint64_t d_staging_cap_ = 0;
+  void* h_staging_pinned_ = nullptr;
+  std::uint64_t h_staging_cap_ = 0;
 };
 
 }  // namespace

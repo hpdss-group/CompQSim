@@ -1290,3 +1290,96 @@ TEST_CASE("hierarchical topology charges less exchange when the top node bit is 
   CHECK(exchange_invariant < exchange_migrating);
 }
 #endif
+
+TEST_CASE("select_stage_placement chooses rank- then node-contiguous by covered top bits",
+          "[planner][placement]") {
+  using compqsim::ClusterTopology;
+  using compqsim::PlacementMode;
+  const auto bit = [](unsigned b) { return std::uint64_t{1} << b; };
+  const std::uint64_t all = ~std::uint64_t{0};
+  const std::uint64_t outer = bit(5) | bit(3) | bit(1);
+
+  // Single rank: always flat.
+  CHECK(compqsim::select_stage_placement(outer, all, 1, nullptr) == PlacementMode::kFlat);
+
+  // Single node, four ranks: r_bits = 2, so only the top two outer bits
+  // (5 and 3) in the prior inner mask can select rank-contiguous placement.
+  CHECK(compqsim::select_stage_placement(outer, 0, 4, nullptr) == PlacementMode::kFlat);
+  CHECK(compqsim::select_stage_placement(outer, bit(5), 4, nullptr) == PlacementMode::kFlat);
+  CHECK(compqsim::select_stage_placement(outer, bit(5) | bit(3), 4, nullptr) ==
+        PlacementMode::kRankContiguous);
+  CHECK(compqsim::select_stage_placement(outer, all, 4, nullptr) ==
+        PlacementMode::kRankContiguous);
+  const auto single = std::make_shared<const ClusterTopology>(
+      ClusterTopology::single_node(4));
+  CHECK(compqsim::select_stage_placement(outer, bit(5) | bit(3), 4, single.get()) ==
+        PlacementMode::kRankContiguous);
+
+  // Multi-node 2x4: m_bits = 1 selects node-contiguous, r_bits = 3 selects
+  // rank-contiguous.
+  const auto topo = std::make_shared<const ClusterTopology>(
+      ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1}));
+  REQUIRE(topo->multi_node());
+  CHECK(compqsim::select_stage_placement(outer, 0, 8, topo.get()) == PlacementMode::kFlat);
+  CHECK(compqsim::select_stage_placement(outer, bit(5), 8, topo.get()) ==
+        PlacementMode::kNodeContiguous);
+  CHECK(compqsim::select_stage_placement(outer, bit(5) | bit(3), 8, topo.get()) ==
+        PlacementMode::kNodeContiguous);
+  CHECK(compqsim::select_stage_placement(outer, bit(5) | bit(3) | bit(1), 8, topo.get()) ==
+        PlacementMode::kRankContiguous);
+  CHECK(compqsim::select_stage_placement(outer, all, 8, topo.get()) ==
+        PlacementMode::kRankContiguous);
+}
+
+TEST_CASE("moved_fractions placement overload prices rank-contiguous locality",
+          "[planner][placement]") {
+  using namespace compqsim::schedule_cost;
+  using compqsim::ClusterTopology;
+  using compqsim::PlacementMode;
+  const auto bit = [](unsigned b) { return std::uint64_t{1} << b; };
+  const PlacementMode rank_contiguous = PlacementMode::kRankContiguous;
+
+  {  // Single node, R = 4: the top two outer bits alone decide movement.
+    const ClusterTopology single = ClusterTopology::single_node(4);
+    const std::uint64_t before = bit(5) | bit(4) | bit(2) | bit(0);
+    const std::uint64_t same_top = bit(5) | bit(4) | bit(3) | bit(1);
+    const std::uint64_t one_top_changed = bit(5) | bit(3) | bit(2) | bit(0);
+    for (const ClusterTopology* topology :
+         {static_cast<const ClusterTopology*>(nullptr), &single}) {
+      const auto kept = moved_fractions(before, same_top, rank_contiguous,
+                                        rank_contiguous, 4, topology);
+      CHECK(kept.intra == 0.);
+      CHECK(kept.inter == 0.);
+      const auto changed = moved_fractions(before, one_top_changed, rank_contiguous,
+                                           rank_contiguous, 4, topology);
+      CHECK(changed.intra == 0.5);
+      CHECK(changed.inter == 0.);
+    }
+  }
+
+  {  // Multi-node 2x4, R = 8: the top bit is the node bit and the next two
+    // outer bits are the local rank bits.
+    const ClusterTopology topo2x4 =
+        ClusterTopology::from_rank_nodes({0, 1, 0, 1, 0, 1, 0, 1});
+    REQUIRE(topo2x4.multi_node());
+    REQUIRE(topo2x4.homogeneous());
+    const std::uint64_t before = bit(5) | bit(4) | bit(3) | bit(0);
+    const std::uint64_t same_top3 = bit(5) | bit(4) | bit(3) | bit(1);
+    const std::uint64_t same_top1 = bit(5) | bit(2) | bit(1) | bit(0);
+    const std::uint64_t top_changed = bit(4) | bit(3) | bit(0);
+
+    const auto kept = moved_fractions(before, same_top3, rank_contiguous,
+                                      rank_contiguous, 8, &topo2x4);
+    CHECK(kept.intra == 0.);
+    CHECK(kept.inter == 0.);
+
+    const auto local_only = moved_fractions(before, same_top1, rank_contiguous,
+                                            rank_contiguous, 8, &topo2x4);
+    CHECK(local_only.inter == 0.);
+    CHECK(local_only.intra > 0.);
+
+    const auto moved_node = moved_fractions(before, top_changed, rank_contiguous,
+                                            rank_contiguous, 8, &topo2x4);
+    CHECK(moved_node.inter > 0.);
+  }
+}

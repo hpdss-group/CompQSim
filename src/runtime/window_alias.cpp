@@ -30,8 +30,6 @@ std::vector<compression::CompressedBlock> fetch_owner_blocks(
       if (!source_state.is_held(owner))
         throw_protocol("alias owner packet is not held by its holder: " +
                        std::to_string(owner));
-      if (source_state.read_held(owner).payload.tier == MemoryTier::kDevice)
-        source_state.host_materialize(owner);
       by_dst[requester].blocks.push_back(&source_state.read_held(owner));
     } else if (requester == me && holder != me) {
       ++expected;

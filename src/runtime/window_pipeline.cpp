@@ -435,6 +435,237 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, const Prepar
       return inputs;
     };
 
+    const bool use_super_window =
+        state.shard_size() > 1 && local_ptr != nullptr &&
+        !admission_participates(options.window_host_budget_mb,
+                                options.host_memory_budget_mb, kContractChecks);
+    if (use_super_window) {
+      // 1) Stage-level zero-comm shortcut (one cheap allreduce_max_u64 per stage).
+      bool my_has_remote = false;
+      for (const auto& entry : local_ptr->held) {
+        const int executor = decision.schedule.executor(decision.schedule.group_at(entry.visit));
+        if (executor != me && (registry == nullptr || registry->count({entry.id, executor}) == 0)) {
+          my_has_remote = true;
+          break;
+        }
+      }
+      const bool stage_has_remote =
+          communication::allreduce_max_u64(my_has_remote ? 1ull : 0ull) != 0;
+
+      // 2) Deterministic super-window stride (identical across all ranks).
+      std::uint64_t batch_visits = group_count;
+      if (stage_has_remote) {
+        const std::uint64_t r_u64 = static_cast<std::uint64_t>(state.shard_size());
+        const std::uint64_t raw_cap_bytes =
+            (controlled && !proposal_exact) ? (std::uint64_t{256} << 20)
+                                            : (std::uint64_t{64} << 20);
+        const std::uint64_t raw_cap_blocks = std::max<std::uint64_t>(
+            bpg, raw_cap_bytes / std::max<std::uint64_t>(std::uint64_t{1}, block_bytes));
+        const std::uint64_t target_blocks_per_rank =
+            std::min<std::uint64_t>(std::uint64_t{512}, raw_cap_blocks);
+        std::uint64_t groups_per_rank = std::max<std::uint64_t>(
+            std::uint64_t{1}, target_blocks_per_rank / std::max<std::uint64_t>(std::uint64_t{1}, bpg));
+        if (decision.schedule.pair) {
+          if (groups_per_rank == 1) {
+            groups_per_rank = 2;
+          } else {
+            groups_per_rank &= ~std::uint64_t{1};
+          }
+        }
+        batch_visits = groups_per_rank * r_u64;
+      }
+
+      while (cursor < group_count) {
+        const std::uint64_t batch_end = std::min(cursor + batch_visits, group_count);
+        std::vector<std::uint64_t> local_visits;
+        local_visits.reserve(static_cast<std::size_t>((batch_end - cursor) /
+                                                      static_cast<std::uint64_t>(state.shard_size()) +
+                                                      2));
+        for (std::uint64_t v = cursor; v < batch_end; ++v) {
+          const std::uint64_t g = decision.schedule.group_at(v);
+          if (decision.schedule.executor(g) == me) {
+            local_visits.push_back(v);
+          }
+        }
+
+        // Batched exchange across the entire super-window (skipped completely
+        // when stage_has_remote == false!).
+        WindowInputs inputs;
+        if (stage_has_remote) {
+          std::map<int, communication::OutboundBlocks> by_dst;
+          std::vector<BlockId> sent_ids;
+          const auto held_range = StageLocalIndex::range(local_ptr->held, cursor, batch_end);
+          for (std::size_t k = held_range.first; k < held_range.second; ++k) {
+            const auto& entry = local_ptr->held[k];
+            const std::uint64_t g = decision.schedule.group_at(entry.visit);
+            const int executor = decision.schedule.executor(g);
+            if (executor == me) continue;
+            if (registry != nullptr && registry->count({entry.id, executor}) != 0) continue;
+            by_dst[executor].blocks.push_back(&state.read_held(entry.id));
+            sent_ids.push_back(entry.id);
+          }
+          std::vector<communication::OutboundBlocks> outbound;
+          outbound.reserve(by_dst.size());
+          for (auto& [dst, out] : by_dst) {
+            out.dst = dst;
+            outbound.push_back(std::move(out));
+          }
+          std::uint64_t expected_arrivals = 0;
+          for (const std::uint64_t v : local_visits) {
+            const std::uint64_t g = decision.schedule.group_at(v);
+            for (std::uint64_t r = 0; r < bpg; ++r) {
+              const BlockId id = it.block_id(g, r);
+              if (current.holder(id) != me &&
+                  (registry == nullptr || registry->count({id, me}) == 0)) {
+                ++expected_arrivals;
+              }
+            }
+          }
+          auto arrived = exchange.begin(std::move(outbound)).complete();
+          if (static_cast<std::uint64_t>(arrived.size()) != expected_arrivals) {
+            throw_protocol("super-window exchange: arrived " + std::to_string(arrived.size()) +
+                           " blocks, expected " + std::to_string(expected_arrivals) +
+                           " for rank " + std::to_string(me));
+          }
+          for (const auto& block : arrived) {
+            stats.transfer_payload_bytes += block.meta.payload_len;
+          }
+          inputs.reserve(arrived.size());
+          for (auto& block : arrived) {
+            inputs.emplace(block.id, std::move(block));
+          }
+          if (!source_retirement) {
+            // Raw mode: exchange.begin() already snapshotted all outbound blocks.
+            for (const BlockId id : sent_ids) state.retract(id);
+          }
+        }
+
+        // Local zero-MPI execution loop with full S3 2-bank prepare_next +
+        // offer_refill (including IPC-arrived remote kDevice blocks!).
+        std::uint64_t retire_cursor = cursor;
+        const auto retire_visit_range = [&](std::uint64_t v_begin, std::uint64_t v_end) {
+          if (!source_retirement || v_begin >= v_end) return;
+          const auto retire_range = StageLocalIndex::range(local_ptr->retire, v_begin, v_end);
+          for (std::size_t k = retire_range.first; k < retire_range.second; ++k) {
+            source_retirement->consume(local_ptr->retire[k].id);
+          }
+        };
+        const auto offer_super_refill = [&](std::size_t idx) {
+          if (idx >= local_visits.size() || decision.trial_active ||
+              !context.can_refill_group(bpg))
+            return;
+          const std::uint64_t g = decision.schedule.group_at(local_visits[idx]);
+          std::vector<const compression::CompressedBlock*> blocks;
+          blocks.reserve(static_cast<std::size_t>(bpg));
+          for (std::uint64_t r = 0; r < bpg; ++r) {
+            const BlockId id = it.block_id(g, r);
+            const compression::CompressedBlock* blk = nullptr;
+            const auto found = inputs.find(id);
+            if (found != inputs.end()) {
+              blk = &found->second;
+            } else if (const auto* cached = context.remote_alias_owner(id)) {
+              blk = cached;
+            } else {
+              blk = &state.read_held(id);
+            }
+            if (blk->meta.representation != compression::Representation::kZero &&
+                (blk->payload.tier != MemoryTier::kDevice ||
+                 (blk->meta.representation != compression::Representation::kQuantized &&
+                  !compression::is_real_representation(blk->meta.representation))))
+              return;
+            blocks.push_back(blk);
+          }
+          if (!all_zero_inputs(blocks)) context.offer_refill(std::move(blocks));
+        };
+
+        std::optional<GroupOperation> next_prepared;
+        for (std::size_t j = 0; j < local_visits.size(); ++j) {
+          const std::uint64_t v = local_visits[j];
+          const std::uint64_t g = decision.schedule.group_at(v);
+          retire_visit_range(retire_cursor, v);
+          retire_cursor = v;
+
+          std::optional<GroupOperation> cur_prepared;
+          if (next_prepared) {
+            cur_prepared.emplace(std::move(*next_prepared));
+            next_prepared.reset();
+          }
+
+          auto prepare_next_super = [&](unsigned bank) -> GroupOperation* {
+            if (!overlap_groups || j + 1 >= local_visits.size()) return nullptr;
+            if (next_prepared) return &*next_prepared;
+            const std::uint64_t g_next = decision.schedule.group_at(local_visits[j + 1]);
+            auto next_blocks = group_input_blocks(it, g_next, bpg, inputs, state, context,
+                                                  &stats.alias_owner_cache_hits);
+            if (all_zero_inputs(next_blocks)) return nullptr;
+            next_prepared.emplace(prep, it, g_next, options, context, std::move(next_blocks),
+                                  true, state.reconstruction_gain(), bank, &state);
+            offer_super_refill(j + 2);
+            return &*next_prepared;
+          };
+
+          const bool retire_early =
+              source_retirement && cur_prepared && cur_prepared->gates_prelaunched();
+          std::function<void()> before_output;
+          if (retire_early) {
+            before_output = [&, v]() { retire_visit_range(v, v + 1); };
+          }
+
+          ComputedGroup computed = compute_window_group(
+              si, prep, it, std::optional<std::uint64_t>(g), options, context, inputs, state,
+              bpg, me, stats, controlled && !proposal_exact,
+              cur_prepared ? &*cur_prepared : nullptr, trace_path, prepare_next_super,
+              [] {}, std::move(before_output));
+          auto outputs = std::move(computed.outputs);
+          if (decision.trial_active) {
+            std::vector<const compression::CompressedBlock*> owner_blocks;
+            const bool collect_owners =
+                computed.executed &&
+                (!decision.schedule.pair || decision.schedule.is_mate(g));
+            if (collect_owners) {
+              owner_blocks.resize(static_cast<std::size_t>(outputs.size()));
+              if (decision.schedule.pair) {
+                for (std::uint64_t slot = 0; slot < bpg; ++slot) {
+                  const BlockId owner_id = it.block_id(g, slot) ^ decision.block_xor;
+                  if (!destination.is_held(owner_id))
+                    throw_protocol("alias owner packet is not yet published: " +
+                                   std::to_string(owner_id));
+                  owner_blocks[static_cast<std::size_t>(slot)] =
+                      &destination.read_held(owner_id);
+                }
+              } else {
+                for (std::uint64_t slot = 0; slot < bpg; ++slot) {
+                  owner_blocks[static_cast<std::size_t>(slot)] =
+                      &outputs[static_cast<std::size_t>(slot ^ decision.slot_xor)];
+                }
+              }
+            }
+            stats.aliases_committed +=
+                context.finalize_orbit_alias_group(g, outputs, owner_blocks.data());
+          }
+          context.end_group();
+          publish_outputs(destination, options, std::move(outputs), block_bytes,
+                          controlled ? &packet_totals : nullptr);
+          if (!retire_early) retire_visit_range(v, v + 1);
+          retire_cursor = v + 1;
+
+          // Progressive remote-input release: std::unordered_map::erase
+          // preserves pointers to all other entries held by j+1 / j+2.
+          if (!inputs.empty()) {
+            for (std::uint64_t r = 0; r < bpg; ++r) {
+              inputs.erase(it.block_id(g, r));
+            }
+          }
+          if (controlled) ++stats.attempted_groups;
+        }
+        retire_visit_range(retire_cursor, batch_end);
+        if (!controlled) stats.attempted_groups += (batch_end - cursor);
+        cursor = batch_end;
+      }
+      if (source_retirement) source_retirement->finish_stage();
+      return packet_totals;
+    }
+
     while (cursor < group_count) {
       // ---- 准入 + 输入交换(预取命中或现在提交)----
       WindowSchedule window;

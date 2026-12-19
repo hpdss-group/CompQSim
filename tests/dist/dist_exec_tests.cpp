@@ -1532,5 +1532,63 @@ TEST_CASE("hip ipc direct device block exchange round-trip", "[dist][hip][ipc]")
       check_any_tier_pattern(received[i], seed_for(6, i));
     }
   }
+
+  // 6) Multi-peer all-to-all: 12 device blocks per peer (> kDirectMemcpyThreshold)
+  // in a single begin(); received order is ascending src, then send order.
+  {
+    std::vector<std::vector<Block>> src_by_dst(static_cast<std::size_t>(w.size));
+    for (int other = 0; other < w.size; ++other) {
+      if (other == w.rank) continue;
+      auto& src = src_by_dst[static_cast<std::size_t>(other)];
+      src.reserve(12);
+      for (std::size_t i = 0; i < 12; ++i) {
+        src.push_back(make_device_block(
+            make_id(w.rank, std::uint64_t{600} +
+                                static_cast<std::uint64_t>(other) * 100 + i),
+            64u * 1024, seed_for(7 + static_cast<unsigned>(other), i)));
+      }
+    }
+    std::vector<compqsim::communication::OutboundBlocks> outbound;
+    outbound.reserve(static_cast<std::size_t>(w.size - 1));
+    for (int other = 0; other < w.size; ++other) {
+      if (other == w.rank) continue;
+      outbound.push_back(compqsim::communication::OutboundBlocks{
+          other, ptrs_of(src_by_dst[static_cast<std::size_t>(other)])});
+    }
+    auto op = ex.begin(std::move(outbound));
+    auto received = op.complete();
+    REQUIRE(received.size() == static_cast<std::size_t>(w.size - 1) * 12);
+    std::size_t idx = 0;
+    for (int src_rank = 0; src_rank < w.size; ++src_rank) {
+      if (src_rank == w.rank) continue;
+      for (std::size_t i = 0; i < 12; ++i) {
+        CHECK(received[idx].id ==
+              make_id(src_rank, std::uint64_t{600} +
+                                    static_cast<std::uint64_t>(w.rank) * 100 + i));
+        check_device_pattern(received[idx],
+                             seed_for(7 + static_cast<unsigned>(w.rank), i));
+        ++idx;
+      }
+    }
+    REQUIRE(idx == received.size());
+  }
+
+  // 7) Oversized chunked SDMA: 40 x 1 MiB (= 40 MiB > 32 MiB rx chunk cap)
+  // in a single begin() to the next rank.
+  {
+    std::vector<Block> src;
+    src.reserve(40);
+    for (std::size_t i = 0; i < 40; ++i) {
+      src.push_back(make_device_block(make_id(w.rank, std::uint64_t{1000} + i),
+                                      std::uint32_t{1} << 20, seed_for(7, i)));
+    }
+    auto op = ex.begin({compqsim::communication::OutboundBlocks{dst, ptrs_of(src)}});
+    auto received = op.complete();
+    REQUIRE(received.size() == 40);
+    for (std::size_t i = 0; i < 40; ++i) {
+      CHECK(received[i].id == make_id(pred, std::uint64_t{1000} + i));
+      check_device_pattern(received[i], seed_for(7, i));
+    }
+  }
   // Every Block local above is scoped and destroyed: no lease leaks.
 }

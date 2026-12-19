@@ -22,7 +22,8 @@ namespace {
 static_assert(sizeof(hipIpcMemHandle_t) == 64, "hipIpcMemHandle_t must be 64 bytes");
 
 constexpr std::uint64_t kStagingCapBytes = std::uint64_t{16} << 20;   // 16 MiB
-constexpr std::uint64_t kMaxRxSlabBytes = std::uint64_t{64} << 20;    // 64 MiB
+constexpr std::uint64_t kRxChunkBytes = std::uint64_t{32} << 20;      // 32 MiB
+constexpr std::size_t kMaxMetaCapBytes = std::size_t{16} << 20;       // 16 MiB
 constexpr std::size_t kDirectMemcpyThreshold = 8;
 
 inline std::uint64_t align16(std::uint64_t n) { return (n + 15ull) & ~15ull; }
@@ -239,15 +240,17 @@ class HipDeviceAllocator final : public DeviceAllocator {
       return;
     }
     const std::size_t meta_bytes = count * sizeof(GatherItem);
-    ensure_meta_buffers(meta_bytes);
-    std::memcpy(h_meta_pinned_, items, meta_bytes);
-    hip_check(hipMemcpyAsync(d_meta_buf_, h_meta_pinned_, meta_bytes,
-                             hipMemcpyHostToDevice, copy_stream_),
+    const std::size_t meta_off = allocate_meta_offset(meta_bytes);
+    auto* h_meta = static_cast<unsigned char*>(h_meta_pinned_) + meta_off;
+    auto* d_meta = static_cast<unsigned char*>(d_meta_buf_) + meta_off;
+    std::memcpy(h_meta, items, meta_bytes);
+    hip_check(hipMemcpyAsync(d_meta, h_meta, meta_bytes, hipMemcpyHostToDevice,
+                             copy_stream_),
               "hipMemcpyAsync(gather meta)");
     const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(count, 4096));
     hipLaunchKernelGGL(gather_blocks_kernel, dim3(grid), dim3(256), 0, copy_stream_,
                        static_cast<unsigned char*>(dst_slab),
-                       static_cast<const GatherItem*>(d_meta_buf_), count);
+                       reinterpret_cast<const GatherItem*>(d_meta), count);
     hip_check(hipGetLastError(), "gather_blocks_kernel");
   }
 
@@ -265,22 +268,102 @@ class HipDeviceAllocator final : public DeviceAllocator {
       }
       return;
     }
-    const unsigned char* effective_src = static_cast<const unsigned char*>(src_slab);
-    if (remote_slab && total_slab_bytes > 0 && try_ensure_rx_slab(total_slab_bytes)) {
-      hip_check(hipMemcpyAsync(d_rx_slab_, src_slab, total_slab_bytes,
-                               hipMemcpyDeviceToDevice, copy_stream_),
-                "hipMemcpyAsync(IPC rx bulk)");
-      effective_src = static_cast<const unsigned char*>(d_rx_slab_);
+    if (remote_slab && total_slab_bytes > 0 && ensure_rx_chunk_slab(total_slab_bytes)) {
+      const std::uint64_t chunk_cap = d_rx_slab_cap_;
+      const auto* src_bytes = static_cast<const unsigned char*>(src_slab);
+      struct RxChunk {
+        std::uint64_t win_start = 0;
+        std::uint64_t win_span = 0;
+        std::size_t meta_begin = 0;
+        std::size_t meta_count = 0;
+      };
+      std::vector<ScatterItem> rebased;
+      rebased.reserve(count);
+      std::vector<RxChunk> chunks;
+      std::vector<ScatterItem> direct_large;
+
+      bool have_chunk = false;
+      std::uint64_t win_start = 0;
+      std::uint64_t win_end = 0;
+      std::size_t chunk_begin = 0;
+      const auto flush_chunk = [&]() {
+        if (!have_chunk) return;
+        for (std::size_t k = chunk_begin; k < rebased.size(); ++k) {
+          rebased[k].src_offset -= win_start;
+        }
+        chunks.push_back(RxChunk{win_start, win_end - win_start, chunk_begin,
+                                 rebased.size() - chunk_begin});
+        have_chunk = false;
+      };
+      for (std::size_t i = 0; i < count; ++i) {
+        if (items[i].bytes == 0) continue;
+        if (items[i].bytes > chunk_cap) {
+          direct_large.push_back(items[i]);
+          continue;
+        }
+        const std::uint64_t lo = items[i].src_offset;
+        const std::uint64_t hi = lo + items[i].bytes;
+        if (have_chunk) {
+          const std::uint64_t new_lo = std::min(win_start, lo);
+          const std::uint64_t new_hi = std::max(win_end, hi);
+          if (new_hi - new_lo > chunk_cap) {
+            flush_chunk();
+          } else {
+            win_start = new_lo;
+            win_end = new_hi;
+          }
+        }
+        if (!have_chunk) {
+          win_start = lo;
+          win_end = hi;
+          chunk_begin = rebased.size();
+          have_chunk = true;
+        }
+        rebased.push_back(items[i]);
+      }
+      flush_chunk();
+
+      for (const ScatterItem& item : direct_large) {
+        hip_check(hipMemcpyAsync(item.dst, src_bytes + item.src_offset, item.bytes,
+                                 hipMemcpyDeviceToDevice, copy_stream_),
+                  "hipMemcpyAsync(IPC rx large)");
+      }
+      if (!rebased.empty()) {
+        const std::size_t meta_bytes = rebased.size() * sizeof(ScatterItem);
+        const std::size_t meta_off = allocate_meta_offset(meta_bytes);
+        auto* h_meta = static_cast<unsigned char*>(h_meta_pinned_) + meta_off;
+        auto* d_meta = static_cast<unsigned char*>(d_meta_buf_) + meta_off;
+        std::memcpy(h_meta, rebased.data(), meta_bytes);
+        hip_check(hipMemcpyAsync(d_meta, h_meta, meta_bytes, hipMemcpyHostToDevice,
+                                 copy_stream_),
+                  "hipMemcpyAsync(scatter meta)");
+        const auto* d_meta_base = reinterpret_cast<const ScatterItem*>(d_meta);
+        for (const RxChunk& ch : chunks) {
+          hip_check(hipMemcpyAsync(d_rx_slab_, src_bytes + ch.win_start, ch.win_span,
+                                   hipMemcpyDeviceToDevice, copy_stream_),
+                    "hipMemcpyAsync(IPC rx chunk)");
+          const unsigned grid =
+              static_cast<unsigned>(std::min<std::size_t>(ch.meta_count, 4096));
+          hipLaunchKernelGGL(scatter_blocks_kernel, dim3(grid), dim3(256), 0, copy_stream_,
+                             static_cast<const unsigned char*>(d_rx_slab_),
+                             d_meta_base + ch.meta_begin, ch.meta_count);
+        }
+        hip_check(hipGetLastError(), "scatter_blocks_kernel(chunked)");
+      }
+      return;
     }
     const std::size_t meta_bytes = count * sizeof(ScatterItem);
-    ensure_meta_buffers(meta_bytes);
-    std::memcpy(h_meta_pinned_, items, meta_bytes);
-    hip_check(hipMemcpyAsync(d_meta_buf_, h_meta_pinned_, meta_bytes,
-                             hipMemcpyHostToDevice, copy_stream_),
+    const std::size_t meta_off = allocate_meta_offset(meta_bytes);
+    auto* h_meta = static_cast<unsigned char*>(h_meta_pinned_) + meta_off;
+    auto* d_meta = static_cast<unsigned char*>(d_meta_buf_) + meta_off;
+    std::memcpy(h_meta, items, meta_bytes);
+    hip_check(hipMemcpyAsync(d_meta, h_meta, meta_bytes, hipMemcpyHostToDevice,
+                             copy_stream_),
               "hipMemcpyAsync(scatter meta)");
     const unsigned grid = static_cast<unsigned>(std::min<std::size_t>(count, 4096));
     hipLaunchKernelGGL(scatter_blocks_kernel, dim3(grid), dim3(256), 0, copy_stream_,
-                       effective_src, static_cast<const ScatterItem*>(d_meta_buf_), count);
+                       static_cast<const unsigned char*>(src_slab),
+                       reinterpret_cast<const ScatterItem*>(d_meta), count);
     hip_check(hipGetLastError(), "scatter_blocks_kernel");
   }
 
@@ -374,9 +457,29 @@ class HipDeviceAllocator final : public DeviceAllocator {
   void sync_copy_stream() override {
     hip_check(hipSetDevice(device_id_), "hipSetDevice(sync_copy)");
     hip_check(hipStreamSynchronize(copy_stream_), "hipStreamSynchronize(copy)");
+    meta_used_bytes_ = 0;
   }
 
  private:
+  std::size_t allocate_meta_offset(std::size_t bytes) {
+    const std::size_t aligned = static_cast<std::size_t>(align16(bytes));
+    if (meta_used_bytes_ + aligned > meta_cap_bytes_) {
+      const std::size_t desired = std::min(
+          kMaxMetaCapBytes,
+          std::max({meta_used_bytes_ + aligned, meta_cap_bytes_ * 2, std::size_t{16384}}));
+      if (meta_used_bytes_ > 0) {
+        // Wait for in-flight copy_stream_ kernels reading earlier metadata slices.
+        sync_copy_stream();  // resets meta_used_bytes_ = 0
+      }
+      if (desired > meta_cap_bytes_ || aligned > meta_cap_bytes_) {
+        ensure_meta_buffers(std::max(desired, aligned));
+      }
+    }
+    const std::size_t off = meta_used_bytes_;
+    meta_used_bytes_ += aligned;
+    return off;
+  }
+
   // Monotonic scratch growth: allocate the new buffers first, free the old only after.
   void ensure_meta_buffers(std::size_t bytes) {
     if (bytes <= meta_cap_bytes_) return;
@@ -417,20 +520,27 @@ class HipDeviceAllocator final : public DeviceAllocator {
     }
   }
 
-  bool try_ensure_rx_slab(std::uint64_t bytes) {
-    if (bytes > kMaxRxSlabBytes) return false;
-    if (d_rx_slab_cap_ >= bytes) return true;
-    const std::uint64_t new_cap =
-        std::min(kMaxRxSlabBytes, std::max(bytes, d_rx_slab_cap_ * 2));
-    void* p = nullptr;
-    if (hipMalloc(&p, new_cap) != hipSuccess) {
+  bool ensure_rx_chunk_slab(std::uint64_t want_bytes) {
+    const std::uint64_t target = std::min(want_bytes, kRxChunkBytes);
+    if (d_rx_slab_cap_ >= target && d_rx_slab_ != nullptr) return true;
+    const std::uint64_t candidates[] = {target, std::uint64_t{8} << 20, std::uint64_t{2} << 20};
+    for (const std::uint64_t cand : candidates) {
+      if (cand == 0 || cand > target) continue;
+      if (d_rx_slab_cap_ >= cand && d_rx_slab_ != nullptr) return true;
+      void* p = nullptr;
+      if (hipMalloc(&p, cand) == hipSuccess) {
+        if (d_rx_slab_ != nullptr) {
+          // Ensure in-flight chunked scatters on copy_stream_ finish reading the old slab.
+          sync_copy_stream();
+          static_cast<void>(hipFree(d_rx_slab_));
+        }
+        d_rx_slab_ = p;
+        d_rx_slab_cap_ = cand;
+        return true;
+      }
       static_cast<void>(hipGetLastError());
-      return false;  // Keep any existing rx slab intact.
     }
-    if (d_rx_slab_ != nullptr) static_cast<void>(hipFree(d_rx_slab_));
-    d_rx_slab_ = p;
-    d_rx_slab_cap_ = new_cap;
-    return true;
+    return d_rx_slab_ != nullptr && d_rx_slab_cap_ > 0;
   }
 
   int device_id_;
@@ -439,6 +549,7 @@ class HipDeviceAllocator final : public DeviceAllocator {
   void* h_meta_pinned_ = nullptr;
   void* d_meta_buf_ = nullptr;
   std::size_t meta_cap_bytes_ = 0;
+  std::size_t meta_used_bytes_ = 0;
   void* d_staging_buf_ = nullptr;
   std::uint64_t d_staging_cap_ = 0;
   void* h_staging_pinned_ = nullptr;

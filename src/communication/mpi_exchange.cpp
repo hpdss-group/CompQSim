@@ -45,6 +45,7 @@ constexpr std::uint32_t kIpcWireMagic = 0x49504331;  // "IPC1" (little-endian)
 constexpr std::uint16_t kIpcWireVersion = 1;
 // Tag layout: wire [7,10], desc [11,14], ipc_ack [15,18], sparse [20,27].
 constexpr std::uint64_t kMinIpcSlabBytes = std::uint64_t{4} << 20;  // 4 MiB
+constexpr std::uint64_t kMaxDoublingSlabBytes = std::uint64_t{64} << 20;  // 64 MiB
 constexpr std::size_t kIpcHeaderBytes = 90;
 constexpr std::uint8_t kIpcKindEmpty = 0;
 constexpr std::uint8_t kIpcKindSlab = 1;
@@ -871,7 +872,9 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
         auto& slab = st_->send_slabs[dst];
         if (slab.capacity < total_slab_bytes) {
           const std::uint64_t new_cap =
-              std::max({total_slab_bytes, slab.capacity * 2, kMinIpcSlabBytes});
+              total_slab_bytes > kMaxDoublingSlabBytes
+                  ? total_slab_bytes
+                  : std::max({total_slab_bytes, slab.capacity * 2, kMinIpcSlabBytes});
           memory::IpcMemHandle new_handle{};
           void* new_ptr = nullptr;
           try {

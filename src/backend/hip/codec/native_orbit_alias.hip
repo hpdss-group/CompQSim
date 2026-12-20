@@ -334,14 +334,24 @@ std::size_t Trial::estimate_device_bytes(std::size_t slots,
          storage_blocks * block_amplitudes * sizeof(float2);
 }
 
+std::size_t Trial::estimate_host_bytes(std::size_t slots,
+                                       std::size_t block_amplitudes) {
+  return slots * tiles_for(block_amplitudes) * sizeof(unsigned);
+}
+
 void Trial::reserve(std::size_t slots, std::size_t storage_blocks,
                     std::size_t block_amplitudes, WorkspaceLayout layout) {
+  // Any deferred D2H copy still reading the old buffers must land before
+  // ensure_* frees or reallocates them.
+  wait_equal();
   if (slots) static_cast<void>(checked_block_count(slots));
   if (storage_blocks) static_cast<void>(checked_block_count(storage_blocks));
   block_amplitudes_ = block_amplitudes;
   layout_ = layout;
   if (slots) ensure_metadata(static_cast<unsigned>(slots));
   if (storage_blocks) ensure_storage(static_cast<unsigned>(storage_blocks));
+  if (slots)
+    ensure_pinned_equal(slots * tiles_for(block_amplitudes));
 }
 
 bool Trial::enabled() const { return group_xor_ != 0 || slot_xor_ != 0; }
@@ -371,6 +381,8 @@ ComplexView Trial::storage_view(std::size_t block_index) const {
 void Trial::configure(pauli_orbit::Mask mask, std::uint64_t group, unsigned slot, unsigned local,
                       std::uint32_t block_qubits, std::size_t block_amplitudes,
                       WorkspaceLayout layout) {
+  // Retire the previous group's deferred comparison before reconfiguring.
+  wait_equal();
   mask_ = mask;
   group_xor_ = mask.known ? group : 0;
   slot_xor_ = slot;
@@ -540,6 +552,7 @@ std::size_t Trial::finish_group(
     compression::WindowBudgetLedger& ledger,
     const std::vector<char>& owner_alias_by_slot) {
   if (!enabled() || outputs.empty()) return 0;
+  wait_equal();
   // 全零跳过组未经 observe:观测未命中即失效 owner 状态,不触碰质量切片。
   if (observed_group_!=group) {
     owner_ready_ = false;
@@ -614,24 +627,67 @@ std::size_t Trial::finish_group(
 }
 
 void Trial::release() noexcept {
+  // Drain any in-flight deferred D2H copy first: it reads equal_ into
+  // pinned_tile_equal_, so freeing either buffer before the synchronize
+  // would be a DMA use-after-free (e.g. on exception unwinding).
+  if (equal_pending_ && equal_stream_)
+    static_cast<void>(hipStreamSynchronize(equal_stream_));
+  equal_pending_ = false;
+  equal_pending_count_ = 0;
+  equal_pending_tiles_ = 0;
+  equal_stream_ = nullptr;
   if (storage_) static_cast<void>(hipFree(storage_));
   if (device_ids_) static_cast<void>(hipFree(device_ids_));
   if (equal_) static_cast<void>(hipFree(equal_));
   if (partials_) static_cast<void>(hipFree(partials_));
   if (qualities_) static_cast<void>(hipFree(qualities_));
   if (slot_map_) static_cast<void>(hipFree(slot_map_));
+  if (pinned_tile_equal_) static_cast<void>(hipHostFree(pinned_tile_equal_));
   storage_ = nullptr;
   device_ids_ = nullptr;
   equal_ = nullptr;
   partials_ = nullptr;
   qualities_ = nullptr;
   slot_map_ = nullptr;
+  pinned_tile_equal_ = nullptr;
+  pinned_tile_capacity_ = 0;
   capacity_ = storage_capacity_ = 0;
+}
+
+void Trial::ensure_pinned_equal(std::size_t entries) {
+  if (entries <= pinned_tile_capacity_) return;
+  wait_equal();
+  if (pinned_tile_equal_) static_cast<void>(hipHostFree(pinned_tile_equal_));
+  pinned_tile_equal_ = nullptr;
+  pinned_tile_capacity_ = 0;
+  hip_check(hipHostMalloc(reinterpret_cast<void**>(&pinned_tile_equal_),
+                          entries * sizeof(unsigned), hipHostMallocDefault),
+            "allocate pinned orbit comparison flags");
+  pinned_tile_capacity_ = entries;
+}
+
+void Trial::wait_equal() const {
+  if (!equal_pending_) return;
+  hip_check(hipStreamSynchronize(equal_stream_), "wait for orbit comparison flags");
+  host_equal_.assign(equal_pending_count_, 0);
+  for (unsigned slot = 0; slot < equal_pending_count_; ++slot) {
+    const auto* flags =
+        pinned_tile_equal_ + std::size_t(slot) * equal_pending_tiles_;
+    host_equal_[slot] =
+        std::all_of(flags, flags + equal_pending_tiles_, [](unsigned flag) { return flag != 0; });
+  }
+  equal_pending_ = false;
+  equal_pending_count_ = 0;
+  equal_pending_tiles_ = 0;
+  equal_stream_ = nullptr;
 }
 
 void Trial::compare_live(ConstComplexView owners, ConstComplexView mates, unsigned count,
                   unsigned mate_pivot, WorkspaceLayout owner_layout,
                   WorkspaceLayout mate_layout, hipStream_t stream) {
+  // Materialize any previous deferred comparison before reusing pinned/device
+  // flag buffers; within a group no host read happens until finalize.
+  wait_equal();
   // Tiles shrink with the actual block length (see tiles_for); narrow
   // batches use the full tile count to fill the device.
   const unsigned tiles = tiles_for(block_amplitudes_);
@@ -654,19 +710,20 @@ void Trial::compare_live(ConstComplexView owners, ConstComplexView mates, unsign
     launch(std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{},
            std::integral_constant<WorkspaceLayout, WorkspaceLayout::kSoA>{});
   hip_check(hipGetLastError(),"compare live orbit partners");
-  host_equal_.resize(count);
-  host_tile_equal_.resize(std::size_t(count) * tiles);
-  hip_check(hipMemcpyAsync(host_tile_equal_.data(),equal_,host_tile_equal_.size()*sizeof(unsigned),hipMemcpyDeviceToHost,stream),
+  const std::size_t entries = std::size_t(count) * tiles;
+  ensure_pinned_equal(entries);
+  hip_check(hipMemcpyAsync(pinned_tile_equal_, equal_,
+                           entries * sizeof(unsigned), hipMemcpyDeviceToHost, stream),
             "read orbit comparison flags");
-  hip_check(hipStreamSynchronize(stream),"wait for orbit comparison flags");
-  for (unsigned slot = 0; slot < count; ++slot) {
-    const auto* flags = host_tile_equal_.data() + std::size_t(slot) * tiles;
-    host_equal_[slot] = std::all_of(flags, flags + tiles, [](unsigned flag) { return flag != 0; });
-  }
+  equal_pending_ = true;
+  equal_pending_count_ = count;
+  equal_pending_tiles_ = tiles;
+  equal_stream_ = stream;
 }
 
 void Trial::ensure_metadata(unsigned count) {
   if (count<=capacity_) return;
+  wait_equal();
   if (device_ids_) static_cast<void>(hipFree(device_ids_));
   if (equal_) static_cast<void>(hipFree(equal_));
   if (partials_) static_cast<void>(hipFree(partials_));
@@ -693,6 +750,7 @@ void Trial::ensure_metadata(unsigned count) {
 void Trial::ensure_storage(unsigned count) {
   const std::size_t needed_bytes = std::size_t(count) * block_amplitudes_ * sizeof(float2);
   if (count <= storage_capacity_ && needed_bytes <= storage_capacity_bytes_) return;
+  wait_equal();
   if (storage_) static_cast<void>(hipFree(storage_));
   storage_ = nullptr;
   storage_capacity_ = 0;

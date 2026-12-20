@@ -14,6 +14,33 @@ void digest_op(Fnv1a& h, const GateOp& op) {
   for (const double p : op.params) h.f64(p);
 }
 
+void digest_decision(Fnv1a& h, const StageScheduleDecision& decision) {
+  const StageSchedule& s = decision.schedule;
+  h.u64(s.group_count);
+  h.u64(s.group_xor);
+  h.u64(s.pivot);
+  h.u64(static_cast<std::uint64_t>(s.ranks));
+  h.u64(static_cast<std::uint64_t>(s.shift));
+  h.byte(static_cast<std::uint8_t>(s.pair));
+  h.byte(static_cast<std::uint8_t>(s.placement));
+  h.u32(static_cast<std::uint32_t>(s.placement_bit_count));
+  for (std::size_t p = 0; p < s.placement_bit_count; ++p) h.byte(s.placement_bits[p]);
+  const bool has_topology = s.topology && s.topology->valid();
+  h.byte(has_topology ? 1 : 0);
+  if (has_topology) {
+    h.u64(static_cast<std::uint64_t>(s.topology->ranks));
+    h.u64(static_cast<std::uint64_t>(s.topology->node_count));
+    h.u32(static_cast<std::uint32_t>(s.topology->node_offsets.size()));
+    for (const int offset : s.topology->node_offsets) h.u64(static_cast<std::uint64_t>(offset));
+    h.u32(static_cast<std::uint32_t>(s.topology->slot_to_rank.size()));
+    for (const int rank : s.topology->slot_to_rank) h.u64(static_cast<std::uint64_t>(rank));
+  }
+  h.u64(decision.slot_xor);
+  h.u64(decision.local_xor);
+  h.u64(decision.block_xor);
+  h.byte(decision.trial_active ? 1 : 0);
+}
+
 }  // namespace
 
 std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan,
@@ -31,6 +58,10 @@ std::uint64_t plan_fingerprint(const Circuit& circuit, const ExecutionPlan& plan
   h.u64(plan.config.block_qubits);
   h.u64(plan.config.group_qubits);
   h.byte(static_cast<std::uint8_t>(plan.config.workspace));
+  h.byte(static_cast<std::uint8_t>(plan.config.alias_mode));
+  h.u64(plan.stage_decisions.size());
+  for (const StageScheduleDecision& decision : plan.stage_decisions)
+    digest_decision(h, decision);
   h.u64(plan.stages.size());
   for (const Stage& stage : plan.stages) {
     h.u64(stage.first_op);

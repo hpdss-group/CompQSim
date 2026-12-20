@@ -180,6 +180,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
   int selected_device = -1;
 #if COMPQSIM_HAS_HIP
   std::optional<NativePlanLimits> limits;
+  bool adaptive_native = false;
 #endif
   compression::TemplateHintsParse parsed_hints;
   std::string startup_error;
@@ -226,8 +227,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
       snapshot.host_room_bytes = host_budget > host_used ? host_budget - host_used : 0;
       const ContextMemoryEstimate estimate = estimate_context_memory(
           options, execution_plan, snapshot,
-          runtime_switches.norm_audit && options.codec == "native",
-          &orbit_masks);
+          runtime_switches.norm_audit && options.codec == "native");
       if (estimate.device_bytes > snapshot.device_room_bytes ||
           estimate.host_bytes > snapshot.host_room_bytes)
         throw UniformConfigError(
@@ -266,12 +266,14 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     }
 #if COMPQSIM_HAS_HIP
     // Explicit hints bind to fixed cuts. Bounded host windows use separate admission.
-    if (effective_circuit->num_qubits > kDefaultGroupQubits &&
+    adaptive_native =
+        effective_circuit->num_qubits > kDefaultGroupQubits &&
         options.block_qubits < 29 && options.block_qubits <= effective_circuit->num_qubits &&
         options.codec == "native" &&
         options.fidelity_layout == FidelityLayout::kInterleaved &&
         options.template_hints_path.empty() && !options.window_host_budget_mb &&
-        !options.host_memory_budget_mb) {
+        !options.host_memory_budget_mb;
+    if (adaptive_native) {
       Options local = options;
       try {
         local.device_id = resolve_device_id(options.device_id, available_device_count(),
@@ -297,10 +299,16 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
         limits->inter_node_exchange_multiplier = 4.;
       }
       selected_device = local.device_id;
-    } else
+    }
+    if (!adaptive_native)
 #endif
     {
-      execution_plan = plan(*effective_circuit, options, R);
+      // Fixed-cut paths (small/Planar/bounded) keep the original boundary:
+      // plan with the session topology bound into its stage decisions, then
+      // the coordinated check_plan. Alias-mode cost selection only runs on
+      // the adaptive path above, whose limits model matches its layout.
+      execution_plan = plan(*effective_circuit, options, R, {}, 0,
+                            communication::session_topology());
       check_plan();
     }
   } catch (const std::exception& e) {
@@ -359,7 +367,9 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     Options effective = options;
     if (selected_device >= 0) {
       effective.device_id = selected_device;
-      effective.group_qubits = execution_plan.config.group_qubits;
+#if COMPQSIM_HAS_HIP
+      if (adaptive_native) effective.group_qubits = execution_plan.config.group_qubits;
+#endif
     } else {
       effective.device_id = resolve_device_id(options.device_id, available_device_count(),
                                               info.local_rank);
@@ -425,8 +435,7 @@ SimulationResult simulate_spmd(const Circuit& circuit, const Options& options,
     std::string context_error;
     try {
       context = create_execution_context(effective, execution_plan, parsed_hints.recipes,
-                                     runtime_switches, static_cast<std::size_t>(R),
-                                     &orbit_masks);
+                                     runtime_switches, static_cast<std::size_t>(R));
     } catch (const std::exception& e) {
       context_error = e.what();
     }

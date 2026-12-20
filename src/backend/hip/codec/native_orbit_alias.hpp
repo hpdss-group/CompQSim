@@ -41,13 +41,22 @@ class Trial {
   static std::size_t estimate_device_bytes(std::size_t slots,
                                            std::size_t storage_blocks,
                                            std::size_t block_amplitudes);
+  // Pinned host comparison flags reserved for `slots` slots.
+  static std::size_t estimate_host_bytes(std::size_t slots,
+                                         std::size_t block_amplitudes);
+  std::size_t host_bytes() const noexcept {
+    return pinned_tile_capacity_ * sizeof(unsigned);
+  }
   bool enabled() const;
   bool observed(std::uint64_t group) const { return observed_group_ == group; }
   bool is_cross_group_owner(std::uint64_t group) const;
   unsigned slot_xor() const noexcept { return slot_xor_; }
   unsigned owner_slot(unsigned slot) const noexcept { return slot ^ slot_xor_; }
   bool mate_slot(unsigned slot) const noexcept;
-  bool exact_slot(unsigned slot) const noexcept {
+  // First host read of the comparison result materializes the deferred D2H
+  // copy; the winner is only needed at alias finalize, not during observe().
+  bool exact_slot(unsigned slot) const {
+    wait_equal();
     return slot < host_equal_.size() && host_equal_[slot] != 0;
   }
   std::size_t storage_blocks() const noexcept { return storage_capacity_; }
@@ -90,6 +99,8 @@ class Trial {
                     WorkspaceLayout mate_layout, hipStream_t stream);
   void ensure_metadata(unsigned slots);
   void ensure_storage(unsigned blocks);
+  void ensure_pinned_equal(std::size_t entries);
+  void wait_equal() const;
 
   pauli_orbit::Mask mask_{};
   std::uint64_t group_xor_=0,pivot_=0,observed_group_=kNoGroup,owner_group_=kNoGroup;
@@ -107,8 +118,13 @@ class Trial {
   unsigned* slot_map_=nullptr;   // (mate_slot, owner_slot, owner_offset) x3 per entry
   bool owner_ready_=false;
   std::vector<BlockId> ids_;
-  std::vector<unsigned> host_equal_;
-  std::vector<unsigned> host_tile_equal_;
+  mutable std::vector<unsigned> host_equal_;
+  unsigned* pinned_tile_equal_=nullptr;
+  std::size_t pinned_tile_capacity_=0;
+  mutable bool equal_pending_=false;
+  mutable unsigned equal_pending_count_=0;
+  mutable unsigned equal_pending_tiles_=0;
+  mutable hipStream_t equal_stream_=nullptr;
   std::vector<bool> owner_zero_;
   std::vector<compression::BlockQuality> owner_quality_;
   std::vector<compression::BlockQuality> measured_;  // by mate slot, sized count

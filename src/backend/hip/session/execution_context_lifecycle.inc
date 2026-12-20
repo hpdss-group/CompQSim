@@ -3,8 +3,7 @@
   HipExecutionContext(const Options& options, const ExecutionPlan& plan,
                       const std::vector<compression::TemplateHintRecipe>& template_hints,
                       const compression::RuntimeSwitches& runtime_switches,
-                      std::size_t rank_count = 1,
-                      const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr)
+                      std::size_t rank_count = 1)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();
     dither_key_replay_ = runtime_switches.dither_key_replay;
@@ -46,7 +45,7 @@
       const bool lossy = (options_.codec == "native");
       const auto admission = device_admission(options_);
       const auto [profile, width, second_bank] = select_context_allocation(
-          options_, plan, geometry, norm_audit_, rank_count, orbit_masks,
+          options_, plan, geometry, norm_audit_, rank_count,
           [&](std::uint64_t total) { return admission.fits(total); },
           [&](std::uint64_t total) { return host_capacity_fits(total); });
       batch_width_ = width;

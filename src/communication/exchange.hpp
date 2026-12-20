@@ -97,6 +97,11 @@ class ExchangeOperation {
   // 发送侧 IPC ack 等待对端而阻塞;预取重叠路径据此延后 complete()。
   bool complete_may_block() const;
 
+  // An already-finished local operation for windows with provably no wire
+  // traffic: poll() == true, complete() returns empty, complete_may_block()
+  // == false, and no MPI/collective call is issued.
+  static ExchangeOperation completed();
+
   // 内部实现接口(具体交换实现持有;非公共契约)。
   struct Impl {
     virtual ~Impl() = default;

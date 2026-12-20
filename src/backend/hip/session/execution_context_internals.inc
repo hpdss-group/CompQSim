@@ -217,7 +217,7 @@
            (codecs_.has_codec() ? codecs_.codec()->host_workspace_bytes() : 0) +
            std::uint64_t(resident_status_.capacity()) * sizeof(int) +
            refill_.inputs.capacity() * sizeof(const compression::CompressedBlock*) +
-           quality_state_.host_bytes() +
+           quality_state_.host_bytes() + orbit_alias_trial_.host_bytes() +
            (structure_codec_ ? backend::hip::NativeStructureCodec::host_bytes(
                                  structure_capacity_, static_cast<unsigned>(block_amplitudes_)) : 0);
   }
@@ -344,8 +344,9 @@
   backend::hip::orbit_alias::Trial orbit_alias_trial_;
   backend::hip::DeviceBuffer orbit_reload_items_;
   std::unique_ptr<backend::hip::NativeStructureCodec> structure_codec_;
-  std::vector<compression::CompressedBlock> remote_alias_owners_;
-  std::unordered_map<BlockId, std::size_t> remote_alias_owner_index_;
+  // Address-stable cache: unordered_map references/pointers survive rehash and
+  // erasure of other owners; entries are erased only after their last read.
+  std::unordered_map<BlockId, compression::CompressedBlock> remote_alias_owners_;
   std::size_t structure_capacity_ = 0;
   std::size_t batch_width_ = 0;
   bool pace_encode_ = false;

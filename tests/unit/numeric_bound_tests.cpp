@@ -197,7 +197,8 @@ TEST_CASE("paired stage block bound matches max held count on non-power-of-two r
       const pauli_orbit::Mask mask{std::uint64_t{1} << (b + inner_size), 0, 0, true};
       for (int ranks : {1, 2, 3, 4, 5, 6, 8}) {
         const auto decision = pauli_orbit::decide_stage_schedule(
-            layout, inner, mask, ranks, ExecutorPolicy::kRoundRobin, true);
+            layout, inner, mask, ranks, ExecutorPolicy::kRoundRobin,
+            compqsim::AliasMode::kFull);
         const auto bound = stage_block_bound(layout, inner, decision.schedule);
         const StageDistribution dist(layout, inner, decision.schedule);
         std::uint64_t max_held = 0;

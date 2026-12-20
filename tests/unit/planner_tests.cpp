@@ -734,11 +734,16 @@ TEST_CASE("Local aliases span multiple grid rows without reserving an entire wid
     const std::vector<Mask> masks{{flip, 0, 0, true}, {flip, 0, 0, true}};
     for (int ranks : {1, 2, 3}) {
       const auto decision = decide_stage_schedule(
-          p.layout, wide, masks.back(), ranks, compqsim::ExecutorPolicy::kRoundRobin, true);
+          p.layout, wide, masks.back(), ranks, compqsim::ExecutorPolicy::kRoundRobin,
+          compqsim::AliasMode::kFull);
       CHECK(decision.trial_active);
       CHECK_FALSE(decision.schedule.pair);
       CHECK(decision.slot_xor == (flip >> 16));
-      const auto req = alias_workspace_requirement(p, compqsim::workspace_shape(p), ranks, &masks);
+      p.stage_decisions = build_stage_decisions(p, masks, ranks,
+                                                compqsim::ExecutorPolicy::kRoundRobin,
+                                                compqsim::AliasMode::kFull);
+      const auto req = alias_workspace_requirement(p, p.stage_decisions,
+                                                   compqsim::workspace_shape(p));
       const auto groups0 = std::uint64_t{1} << inner;
       const auto pairs0 = groups0 / 2;
       const bool stage0_pairs = pairs0 >= static_cast<std::uint64_t>(ranks);
@@ -760,13 +765,19 @@ TEST_CASE("Alias admission reserves owners and only later reloads across ranks",
   p.stages[2].inner = {16, 17, 18, 19};
   const auto workspace = compqsim::workspace_shape(p);
   std::vector<Mask> masks{{1u << 18, 0, 0, true}, {1u << 16, 0, 0, true}};
-  const auto single = alias_workspace_requirement(p, workspace, 1, &masks);
+  const auto requirement_for = [&](int ranks, const std::vector<Mask>& ms) {
+    p.stage_decisions = build_stage_decisions(p, ms, ranks,
+                                              compqsim::ExecutorPolicy::kRoundRobin,
+                                              compqsim::AliasMode::kFull);
+    return alias_workspace_requirement(p, p.stage_decisions, workspace);
+  };
+  const auto single = requirement_for(1, masks);
   CHECK(single.slots == 8);
   CHECK(single.owner_snapshot);
   CHECK(single.storage_blocks == 2);
   CHECK(single.reload_blocks == 16);
   for (unsigned ranks : {2, 3, 5}) {
-    const auto remote = alias_workspace_requirement(p, workspace, ranks, &masks);
+    const auto remote = requirement_for(static_cast<int>(ranks), masks);
     // Stage 0 has 32 groups (16 pairs >= ranks): all ranks pair on stage 0
     // (not limited by ceil(groups/R)), while Stage 1 always has in-group
     // local pairs (storage = 1).
@@ -778,7 +789,7 @@ TEST_CASE("Alias admission reserves owners and only later reloads across ranks",
   }
   const std::vector<Mask> cross_only{{1u << 18, 0, 0, true}, {}};
   for (unsigned ranks : {2, 3, 5}) {
-    const auto remote = alias_workspace_requirement(p, workspace, ranks, &cross_only);
+    const auto remote = requirement_for(static_cast<int>(ranks), cross_only);
     const bool stage0_pairs = 16u >= ranks;
     CHECK(remote.slots == (stage0_pairs ? 2u : 0u));
     CHECK(remote.owner_snapshot == stage0_pairs);
@@ -786,7 +797,7 @@ TEST_CASE("Alias admission reserves owners and only later reloads across ranks",
     CHECK(remote.reload_blocks == (stage0_pairs ? 16u : 0u));
   }
   masks = {{}, {}, {1u << 17, 0, 0, true}};
-  const auto last = alias_workspace_requirement(p, workspace, 2, &masks);
+  const auto last = requirement_for(2, masks);
   CHECK(last.slots == 16);
   CHECK_FALSE(last.owner_snapshot);
   CHECK(last.storage_blocks == 1);

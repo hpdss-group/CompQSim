@@ -10,6 +10,7 @@
 
 #include "frontend/gate_catalog.hpp"
 #include "planner/gate_semantics.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "core/errors.hpp"
 
 namespace compqsim {
@@ -160,6 +161,9 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits) {
   if (cfg.group_qubits < cfg.block_qubits) {
     cfg.group_qubits = cfg.block_qubits;  // 显式 group 可小于默认 block(validate 只约束双显式)
   }
+  cfg.alias_mode = (options.codec == "native" && options.fidelity_error_budget > 0.0)
+                       ? AliasMode::kFull
+                       : AliasMode::kOff;
   return cfg;
 }
 
@@ -327,7 +331,8 @@ std::vector<StageSpan> balanced_spans(const Circuit& circuit, unsigned b, unsign
 }  // namespace
 
 ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
-                   const PlanCost& objective, unsigned automatic_cap) {
+                   const PlanCost& objective, unsigned automatic_cap,
+                   const std::shared_ptr<const ClusterTopology>& topology) {
   if (ranks < 1) throw_invalid("plan ranks must be >= 1, got " + std::to_string(ranks));
   auto cfg = resolve_plan_config(options, circuit.num_qubits);
   const auto b = cfg.block_qubits;
@@ -385,7 +390,7 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
       const bool split = min_passes == 1;
       const auto spans = split ? greedy_spans(circuit, b, cap) : balanced_spans(circuit, b, cap);
       if (min_passes && !split && spans.size() > min_passes + 1) break;
-      ExecutionPlan probe{cfg, out.layout, {}};
+      ExecutionPlan probe{cfg, out.layout, {}, {}};
       unsigned peak = b;
       for (const auto& span : spans) {
         probe.stages.push_back(materialize(circuit, b, span));
@@ -429,6 +434,11 @@ ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
     }
   }
 
+  out.stage_decisions = pauli_orbit::build_stage_decisions(
+      out,
+      out.config.alias_mode != AliasMode::kOff ? pauli_orbit::stage_masks(circuit, out)
+                                                : std::vector<pauli_orbit::Mask>{},
+      ranks, ExecutorPolicy::kRoundRobin, out.config.alias_mode, topology);
   validate_plan_against_circuit(circuit, out);
   return out;
 }

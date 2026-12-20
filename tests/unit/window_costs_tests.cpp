@@ -25,6 +25,7 @@
 namespace {
 using namespace compqsim;
 namespace mem = memory;
+namespace cf = compression;
 
 std::uint64_t envelope_bytes() {
   // 生产口径:两线格式统一的单块包开销上界(wire_format.hpp)。
@@ -119,25 +120,6 @@ TEST_CASE("owner registry hit removes ordinary send and receive charges only",
     CHECK(std::find(flow_hit.sent_ids.begin(), flow_hit.sent_ids.end(), id) ==
           flow_hit.sent_ids.end());
   }
-}
-
-TEST_CASE("stage owner fetch check accounts quality reservations already made",
-          "[window-costs][alias]") {
-  // 合计口径:取包增量与已入账占用(此处以外部登记模拟质量缓冲预订)
-  // 各自单项可容纳、合计超限时必须拒绝——这正是预订后权威复核的算术。
-  Options options;
-  options.host_memory_budget_mb = 4;
-  auto& manager = memory::MemoryManager::instance();
-  const std::uint64_t base = manager.host_usage().occupied_bytes();
-  const std::uint64_t budget = std::uint64_t{4} << 20;
-  REQUIRE(base < budget);
-  const std::uint64_t quality = (budget - base) / 2;
-  manager.note_external_host_usage("window-costs-test:stage-owner", quality);
-  const std::uint64_t room_after_quality = budget - base - quality;
-  CHECK(stage_owner_fetch_admissible(room_after_quality, options));
-  CHECK_FALSE(stage_owner_fetch_admissible(room_after_quality + 1, options));
-  manager.note_external_host_usage("window-costs-test:stage-owner", 0);
-  CHECK(stage_owner_fetch_admissible(room_after_quality + quality, options));
 }
 
 TEST_CASE("local admission is the pure prefix computation behind admit_window",
@@ -289,53 +271,103 @@ TEST_CASE("admission credits reusable idle slots without dropping peak capacity"
   }
 }
 
-TEST_CASE("stage owner pricing classifies local refs and charges remote fetches",
+TEST_CASE("stage alias plan routes first-touch owner transfers and local metadata synthesis",
+          "[window-costs][alias]") {
+  const StateLayout layout(6, 2);  // 16 blocks, group = id >> 1 with inner {2}
+  const StageDistribution current = StageDistribution::initial(layout, 2);
+  const BlockGroupIterator it(layout, {2});
+  const auto schedule = ordinary_stage_schedule(it.group_count(), 2,
+                                                ExecutorPolicy::kRoundRobin);
+  const StageDistribution next(layout, {2}, schedule);
+
+  // needs_alias_ref == false: owner 6 (source 0 -> dst 1), alias 2 (next dst
+  // 1) triggers the first-touch owner transfer in alias 2's first window.
+  orbit_alias_table::Record follow;
+  follow.alias = 2;
+  follow.owner = 6;
+  const auto source_plan = build_stage_alias_plan({follow}, current, next, it, schedule, 0);
+  const auto dest_plan = build_stage_alias_plan({follow}, current, next, it, schedule, 1);
+  CHECK(source_plan.retirement_refs.empty());
+  CHECK_FALSE(source_plan.cache_targets.empty());
+  CHECK(source_plan.alias_metadata.empty());
+  REQUIRE(dest_plan.alias_metadata.count(2) == 1);
+  REQUIRE(dest_plan.owner_events.size() == 1);
+  CHECK(dest_plan.owner_events[0].owner == 6);
+  CHECK(dest_plan.owner_events[0].trigger_visit == 1);  // min(alias visit 1, owner visit 3)
+  CHECK(std::find(dest_plan.cached_owner_last_reads.begin(),
+                  dest_plan.cached_owner_last_reads.end(),
+                  std::make_pair(std::uint64_t{3}, BlockId{6})) !=
+        dest_plan.cached_owner_last_reads.end());
+
+  WindowScheduler scheduler(2);
+  const WindowSchedule window = scheduler.schedule(schedule, 1, 1);  // group 1 -> rank 1
+  REQUIRE(window.group_at(0) == 1);
+  CompressedState rank0_state = make_state(layout, 0, 2, 5, {});
+  auto owner_meta = raw_meta(4, 5);
+  rank0_state.publish(mem::make_block(6, owner_meta, std::byte{0}, 5));
+  cf::BlockMeta alias_meta;
+  alias_meta.representation = cf::Representation::kAlias;
+  alias_meta.amplitude_count = 4;
+  alias_meta.payload_len = 0;
+  alias_meta.params = cf::OrbitAliasParams{6, 0, 0, 0};
+  cf::CompressedBlock alias_block;
+  alias_block.id = 2;
+  alias_block.meta = alias_meta;
+  rank0_state.publish(std::move(alias_block));
+  CompressedState rank1_state = make_state(layout, 1, 2, 5, {});
+  const auto source_flow = plan_input_flow(it, window, current, rank0_state,
+                                           it.blocks_per_group(), 0, nullptr, nullptr,
+                                           &source_plan);
+  CHECK(source_flow.expected_arrivals == 0);
+  REQUIRE(source_flow.outbound.size() == 1);
+  REQUIRE(source_flow.outbound[0].blocks.size() == 1);
+  CHECK(source_flow.outbound[0].blocks[0]->id == 6);  // alias metadata not sent
+  const auto dest_flow = plan_input_flow(it, window, current, rank1_state,
+                                         it.blocks_per_group(), 1, nullptr, nullptr,
+                                         &dest_plan);
+  CHECK(dest_flow.expected_arrivals == 1);
+  CHECK(std::find(dest_flow.owner_arrival_ids.begin(), dest_flow.owner_arrival_ids.end(), 6) !=
+        dest_flow.owner_arrival_ids.end());
+  CHECK(std::find(dest_flow.synthesized_alias_ids.begin(),
+                  dest_flow.synthesized_alias_ids.end(), 2) !=
+        dest_flow.synthesized_alias_ids.end());
+  bool found_synth = false, found_owner = false;
+  for (const auto& transfer : dest_flow.transfers) {
+    if (transfer.id == 2 && transfer.dst == 1 && transfer.local_synthesis) found_synth = true;
+    if (transfer.id == 6 && transfer.dst == 1 && transfer.owner_cache) found_owner = true;
+  }
+  CHECK(found_synth);
+  CHECK(found_owner);
+}
+
+TEST_CASE("local alias synthesis avoids the window kAlias envelope charge",
           "[window-costs][alias]") {
   const StateLayout layout(6, 2);
   const StageDistribution current = StageDistribution::initial(layout, 2);
-  const WindowScheduler scheduler(2);
-  const StageDistribution next(layout, {2}, ordinary_stage_schedule(8, 2, scheduler.policy()));
-  CompressedState source = make_state(layout, 0, 2, 5, all_ids(layout));
-
-  // 找一条远程记录(alias 的现任 executor=0,owner 现持有者=1)与一条本地记录。
-  std::vector<orbit_alias_table::Record> records;
-  for (BlockId alias = 0; alias < layout.num_blocks() && records.size() < 2; ++alias) {
-    for (BlockId owner = 0; owner < layout.num_blocks(); ++owner) {
-      const int executor = next.holder(alias);
-      const int holder = current.holder(owner);
-      const bool remote = records.empty() && executor == 0 && holder == 1;
-      const bool local = records.size() == 1 && executor == 0 && holder == 0;
-      if (remote || local) {
-        orbit_alias_table::Record record;
-        record.alias = alias;
-        record.owner = owner;
-        records.push_back(record);
-        break;
-      }
-    }
-  }
-  REQUIRE(records.size() == 2);
-
-  Options options;
-  options.host_memory_budget_mb = 1;
-  const auto pricing = price_stage_owners(records, current, next, source, options, layout, 0);
-  REQUIRE(pricing.local_refs.size() == 1);
-  CHECK(pricing.local_refs[0] ==
-        std::make_pair(records[1].alias, records[1].owner));
-  REQUIRE(pricing.requests.size() == 1);
-  CHECK(pricing.requests[0] == std::make_pair(records[0].owner, 0));
-  const std::uint64_t cap = std::max(
-      compression::max_encoded_bytes(
-          compression::representation_for_options_codec(options.codec), 2),
-      layout.block_bytes());
-  CHECK(pricing.increment ==
-        owner_transfer_charge(cap, communication::kPacketBlockOverheadBytes, true, false));
-  CHECK(pricing.error.empty());
-
-  // 无 Host 预算时不计价(增量恒 0),分类不变。
-  const auto unpriced = price_stage_owners(records, current, next, source, Options{}, layout, 0);
-  CHECK(unpriced.increment == 0);
-  CHECK(unpriced.requests.size() == 1);
+  const BlockGroupIterator it(layout, {2});
+  const auto schedule = ordinary_stage_schedule(it.group_count(), 2,
+                                                ExecutorPolicy::kRoundRobin);
+  const StageDistribution next(layout, {2}, schedule);
+  // source == alias_dst == rank 1, alias metadata currently held by rank 0.
+  orbit_alias_table::Record local;
+  local.alias = 2;
+  local.owner = 3;
+  const auto plan = build_stage_alias_plan({local}, current, next, it, schedule, 1);
+  REQUIRE(plan.alias_metadata.count(2) == 1);
+  CHECK(plan.owner_events.empty());
+  REQUIRE(plan.retirement_refs.size() == 1);
+  WindowScheduler scheduler(2);
+  const WindowSchedule window = scheduler.schedule(schedule, 1, 1);
+  CompressedState state = make_state(layout, 1, 2, 5, {3});
+  const auto without = transient_footprints(it, window, current, state,
+                                            it.blocks_per_group(), 100, 1, nullptr, nullptr,
+                                            nullptr);
+  const auto with = transient_footprints(it, window, current, state,
+                                         it.blocks_per_group(), 100, 1, nullptr, nullptr,
+                                         &plan);
+  REQUIRE(without.size() == 1);
+  CHECK(with[0] < without[0]);
+  CHECK(without[0] - with[0] == 100 + envelope_bytes());
 }
 
 TEST_CASE("stage local index sparse scans match full scans", "[window-costs]") {

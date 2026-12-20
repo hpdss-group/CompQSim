@@ -167,4 +167,61 @@ MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
                          ranks, topology);
 }
 
+namespace {
+std::uint64_t unit_outer_mask(const StateLayout& layout,
+                              const std::vector<std::uint32_t>& inner,
+                              const StageSchedule& schedule) {
+  const auto outer = pauli_orbit::detail::outer_physical_mask(layout, inner);
+  if (!schedule.pair) return outer;
+  const auto bits = pauli_orbit::detail::physical_bits(outer);
+  if (!schedule.pivot || bits.empty()) return outer;
+  const std::size_t pivot_pos =
+      static_cast<std::size_t>(__builtin_ctzll(schedule.pivot));
+  if (pivot_pos >= bits.size()) return outer;
+  return outer & ~(std::uint64_t{1} << bits[pivot_pos]);
+}
+
+double moved_from_differing(unsigned differing) noexcept {
+  return 1. - std::ldexp(1., -static_cast<int>(differing));
+}
+}  // namespace
+
+MovedFractions moved_fractions_for_schedules(
+    const StateLayout& layout, const std::vector<std::uint32_t>& before_inner,
+    const StageSchedule& before, const std::vector<std::uint32_t>& after_inner,
+    const StageSchedule& after, unsigned ranks, const ClusterTopology* topology) {
+  if (ranks <= 1) return {};
+  const auto fallback = [&] {
+    return moved_fractions(unit_outer_mask(layout, before_inner, before),
+                           unit_outer_mask(layout, after_inner, after),
+                           before.effective_placement(), after.effective_placement(),
+                           ranks, topology);
+  };
+  if (before.shift != after.shift) return fallback();
+  const auto a = pauli_orbit::rank_slot_expressions(layout, before_inner, before,
+                                                    static_cast<int>(ranks), topology);
+  const auto b = pauli_orbit::rank_slot_expressions(layout, after_inner, after,
+                                                    static_cast<int>(ranks), topology);
+  if (a.empty() || a.size() != b.size()) return fallback();
+  // Leading slots determine the node on homogeneous power-of-two clusters
+  // (node bits first in both hierarchical modes); single-node layouts have
+  // no inter-node part.
+  unsigned node_slots = 0;
+  if (topology && topology->valid() && topology->multi_node() &&
+      topology->homogeneous() && detail::is_power_of_two_u32(
+                                       static_cast<unsigned>(topology->node_count)))
+    node_slots = detail::floor_log2_u32(static_cast<unsigned>(topology->node_count));
+  unsigned d_node = 0, d_local = 0;
+  for (std::size_t j = 0; j < a.size(); ++j) {
+    if (a[j] == b[j]) continue;
+    if (j < node_slots)
+      ++d_node;
+    else
+      ++d_local;
+  }
+  const double inter = moved_from_differing(d_node);
+  const double total = moved_from_differing(d_node + d_local);
+  return {std::max(0., total - inter), inter};
+}
+
 }  // namespace compqsim::schedule_cost

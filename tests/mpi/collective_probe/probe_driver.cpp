@@ -12,7 +12,9 @@
 //     不经集体)+ 恰 1 次 MPI_Ibarrier 收尾同步;窗口本身无
 //     Alltoall/Alltoallv(探针保留拦截并断言零次,防回退)。窗口数
 //     W = Σ_stages ceil(组数/R)(budget==0 直接采用候选窗口,候选 =
-//     min(剩余组数, R))。交换器构造时另有节点内 IPC 发现 2 次 Allgather
+//     min(剩余组数, R));相邻 Stage 可证明全局驻留时,该 Stage 的窗口
+//     改走本地完成操作,零 Ibarrier(逐窗推导见 derive_windows)。交换器
+//     构造时另有节点内 IPC 发现 2 次 Allgather
 //     (仅 size>1 且已绑定设备)。simulate 固定开销 5 次 Allreduce =
 //     启动校验 4 次(MIN/AND/MIN/MAX)+ Raw 门命中计数打包 SUM 1 次
 //     (每构建都做,见 distributed_simulator)。
@@ -44,7 +46,9 @@
 #include <compqsim/options.hpp>
 #include <compqsim/result.hpp>
 #include <compqsim/simulator.hpp>
+#include "communication/mpi_session.hpp"
 #include "planner/execution_plan.hpp"
+#include "planner/pauli_orbit_plan.hpp"
 #include "planner/planner.hpp"
 #include "core/errors.hpp"
 #include "support/reference_sim.hpp"
@@ -118,17 +122,42 @@ Options base_options() {
   return options;
 }
 
-// 计划推导:窗口数 W = Σ_stages ceil(组数 / R)(纯函数,不经通信)。
-std::uint64_t derive_windows(const Circuit& circuit, const Options& options, int ranks) {
-  const compqsim::ExecutionPlan p = compqsim::plan(circuit, options, compqsim::execution_session_info().size);
+// 计划推导:窗口数 W = Σ_stages ceil(组数 / R)(纯函数,不经通信),以及逐窗口
+// 的驻留标志:相邻两 Stage 间 proves_global_residency 成立时,该 Stage 的全部
+// 窗口走本地完成操作(零 Ibarrier);其余窗口每次交换恰 1 次 Ibarrier。
+struct DerivedWindows {
   std::uint64_t windows = 0;
-  for (const auto& stage : p.stages) {
+  std::uint64_t ibarriers = 0;
+  std::vector<char> resident;  // per window, size == windows
+};
+
+DerivedWindows derive_windows(const Circuit& circuit, const Options& options, int ranks) {
+  const auto topology = compqsim::communication::session_topology();
+  const compqsim::ExecutionPlan p =
+      compqsim::plan(circuit, options, ranks, {}, 0, topology);
+  DerivedWindows derived;
+  std::vector<std::uint32_t> prev_inner;
+  compqsim::StageSchedule prev_sched = compqsim::ordinary_stage_schedule(
+      compqsim::BlockGroupIterator(p.layout, {}).group_count(), ranks,
+      compqsim::ExecutorPolicy::kRoundRobin);
+  for (std::size_t si = 0; si < p.stages.size(); ++si) {
+    const auto& stage = p.stages[si];
     const compqsim::BlockGroupIterator it(p.layout, stage.inner);
     const std::uint64_t groups = it.group_count();
-    windows += (groups + static_cast<std::uint64_t>(ranks) - 1) /
-               static_cast<std::uint64_t>(ranks);
+    const std::uint64_t stage_windows =
+        (groups + static_cast<std::uint64_t>(ranks) - 1) / static_cast<std::uint64_t>(ranks);
+    const bool resident = compqsim::pauli_orbit::proves_global_residency(
+        p.layout, prev_inner, prev_sched, stage.inner, p.stage_decisions[si].schedule,
+        ranks, topology.get());
+    for (std::uint64_t w = 0; w < stage_windows; ++w) {
+      derived.resident.push_back(resident ? 1 : 0);
+      if (!resident && ranks > 1) ++derived.ibarriers;
+    }
+    derived.windows += stage_windows;
+    prev_inner = stage.inner;
+    prev_sched = p.stage_decisions[si].schedule;
   }
-  return windows;
+  return derived;
 }
 
 int g_rank = 0;
@@ -206,7 +235,8 @@ bool sequences_match(const std::vector<SeqEntry>& a, const std::vector<SeqEntry>
 // 金标准期望顺序(np=2 固定场景,由代码推导而非实测反填):
 // 启动 MIN/AND/MIN/MAX + 每窗口交换(预算档另加 MIN/AND 在交换前)
 // + Raw 门命中打包 SUM;冷查询两段 Bcast;native-invalid 为启动失败广播。
-std::vector<SeqEntry> expected_sequence(const char* scenario, std::uint64_t windows) {
+std::vector<SeqEntry> expected_sequence(const char* scenario,
+                                        const std::vector<char>& resident) {
   const auto E = [](int kind, int op, int tsize, int count, int root = -1) {
     SeqEntry e;
     e.kind = kind; e.op = op; e.tsize = tsize; e.count = count; e.root = root;
@@ -231,14 +261,15 @@ std::vector<SeqEntry> expected_sequence(const char* scenario, std::uint64_t wind
   if (s == "simulate-budget0" || s == "raw-exact") {
     startup4();
     ipc_discovery();
-    for (std::uint64_t i = 0; i < windows; ++i) exchange_round();
+    for (const char is_resident : resident)
+      if (!is_resident) exchange_round();
     exp.push_back(E(0, 3, 8, 9));
   } else if (s == "simulate-budget1m") {
     startup4();
     ipc_discovery();
-    for (std::uint64_t i = 0; i < windows; ++i) {
+    for (const char is_resident : resident) {
       exp.push_back(E(0, 1, 8, 1)); exp.push_back(E(0, 4, 4, 1));
-      exchange_round();
+      if (!is_resident) exchange_round();
     }
     exp.push_back(E(0, 3, 8, 9));
   } else if (s == "cold-amplitude") {
@@ -258,7 +289,7 @@ std::vector<SeqEntry> expected_sequence(const char* scenario, std::uint64_t wind
 }
 
 bool check_sequence(const char* scenario, bool assert_mode, int ranks,
-                    std::uint64_t windows) {
+                    const std::vector<char>& resident) {
   if (g_rank == 0 && std::getenv("COMPQSIM_PROBE_DUMP") != nullptr) {
     const std::vector<SeqEntry> seq = local_sequence();
     std::printf("probe-seq %s (%zu entries):\n", scenario, seq.size());
@@ -324,7 +355,7 @@ bool check_sequence(const char* scenario, bool assert_mode, int ranks,
   }
 
   const int golden_local =
-      (ranks == 2 && sequences_match(local, expected_sequence(scenario, windows))) ? 1 : 0;
+      (ranks == 2 && sequences_match(local, expected_sequence(scenario, resident))) ? 1 : 0;
   int golden_all = 1;
   if (ranks == 2) {
     int in = golden_local;
@@ -369,8 +400,9 @@ int main(int argc, char** argv) {
   Options options0 = base_options();  // budget==0(不限)
   Options options1m = base_options();
   options1m.window_host_budget_mb = 1;  // 充足预算:整候选窗口可容纳(本电路足印 << 1MiB)
-  const std::uint64_t W = derive_windows(circuit, options0, info.size);
-  const auto descriptor_rounds = info.size == 1 ? 0ULL : W;
+  const DerivedWindows derived = derive_windows(circuit, options0, info.size);
+  const std::uint64_t W = derived.windows;
+  const auto descriptor_rounds = derived.ibarriers;
   // NBX 每轮恰 1 次 Ibarrier;Alltoall/Alltoallv 断言零次(防回退)。
   // 交换器构造的节点内 IPC 发现 = 2 次 Allgather(size>1 且设备已绑定)。
   const unsigned long long ipc_allgather_rounds = info.size == 1 ? 0ULL : 2ULL;
@@ -397,7 +429,7 @@ int main(int argc, char** argv) {
     const unsigned long long want[6] = {5, 0, 0, ipc_allgather_rounds, 0,
                                         descriptor_rounds};
     ok = report("simulate-budget0", snapshot(), want, assert_mode) && ok;
-    ok = check_sequence("simulate-budget0", assert_mode, info.size, W) && ok;
+    ok = check_sequence("simulate-budget0", assert_mode, info.size, derived.resident) && ok;
   }
 
   // ② simulate,budget=1MiB(充足;每窗口 MIN + AND)。
@@ -413,8 +445,8 @@ int main(int argc, char** argv) {
     const unsigned long long want[6] = {5 + 2 * W, 0, 0, ipc_allgather_rounds, 0,
                                         descriptor_rounds};
     ok = report("simulate-budget1m", snapshot(), want, assert_mode) && ok;
-    ok = check_sequence("simulate-budget1m", assert_mode, info.size, W) && ok;
-    if (assert_mode && !record_swap_negative_test(expected_sequence("simulate-budget1m", W))) {
+    ok = check_sequence("simulate-budget1m", assert_mode, info.size, derived.resident) && ok;
+    if (assert_mode && !record_swap_negative_test(expected_sequence("simulate-budget1m", derived.resident))) {
       if (g_rank == 0)
         std::printf("probe simulate-budget1m: record-swap negative test failed\n");
       ok = false;
@@ -432,7 +464,7 @@ int main(int argc, char** argv) {
     compqsim_probe_end();
     const unsigned long long want[6] = {0, 0, 0, 0, 2, 0};
     ok = report("cold-amplitude", snapshot(), want, assert_mode) && ok;
-    ok = check_sequence("cold-amplitude", assert_mode, info.size, W) && ok;
+    ok = check_sequence("cold-amplitude", assert_mode, info.size, derived.resident) && ok;
     ok = (std::abs(cold - reference[3]) <= tolerance.atol + tolerance.rtol * std::abs(reference[3])) && ok;
   }
 
@@ -443,7 +475,7 @@ int main(int argc, char** argv) {
     compqsim_probe_end();
     const unsigned long long want[6] = {0, 0, 0, 0, 0, 0};
     ok = report("warm-amplitude", snapshot(), want, assert_mode) && ok;
-    ok = check_sequence("warm-amplitude", assert_mode, info.size, W) && ok;
+    ok = check_sequence("warm-amplitude", assert_mode, info.size, derived.resident) && ok;
     ok = (warm == cold) && ok;
   }
 
@@ -454,7 +486,7 @@ int main(int argc, char** argv) {
     compqsim_probe_end();
     const unsigned long long want[6] = {1, 0, 0, 0, 0, 0};
     ok = report("norm", snapshot(), want, assert_mode) && ok;
-    ok = check_sequence("norm", assert_mode, info.size, W) && ok;
+    ok = check_sequence("norm", assert_mode, info.size, derived.resident) && ok;
     ok = (std::abs(nrm - 1.0) <= tolerance.l2) && ok;
   }
 
@@ -465,7 +497,7 @@ int main(int argc, char** argv) {
     compqsim_probe_end();
     const unsigned long long want[6] = {0, 0, 0, 0, 0, 0};
     ok = report("stats", snapshot(), want, assert_mode) && ok;
-    ok = check_sequence("stats", assert_mode, info.size, W) && ok;
+    ok = check_sequence("stats", assert_mode, info.size, derived.resident) && ok;
     ok = (rounds >= 1) && ok;
   }
 
@@ -486,7 +518,7 @@ int main(int argc, char** argv) {
     const unsigned long long want[6] = {5, 0, 0, ipc_allgather_rounds, 0,
                                         descriptor_rounds};
     ok = report("raw-exact", snapshot(), want, assert_mode) && ok;
-    ok = check_sequence("raw-exact", assert_mode, info.size, W) && ok;
+    ok = check_sequence("raw-exact", assert_mode, info.size, derived.resident) && ok;
     const C probe_amp = result.amplitude(0);
     (void)probe_amp;
   }
@@ -510,7 +542,7 @@ int main(int argc, char** argv) {
         std::printf("probe native-invalid: expected UniformConfigError\n");
       ok = false;
     }
-    ok = check_sequence("native-invalid", assert_mode, info.size, W) && ok;
+    ok = check_sequence("native-invalid", assert_mode, info.size, derived.resident) && ok;
   }
 #endif
 

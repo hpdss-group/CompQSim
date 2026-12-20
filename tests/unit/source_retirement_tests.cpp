@@ -28,6 +28,16 @@ namespace {
 using compqsim::test::raw_meta;
 }  // namespace
 
+TEST_CASE("needs_alias_ref covers all five owner/alias distribution combinations",
+          "[runtime][retirement][alias]") {
+  // (source, owner_dst, alias_dst)
+  CHECK(compqsim::needs_alias_ref(0, 0, 0));  // all local
+  CHECK(compqsim::needs_alias_ref(0, 0, 1));  // owner stays, alias remote
+  CHECK(compqsim::needs_alias_ref(1, 0, 1));  // owner remote, alias stays at source
+  CHECK_FALSE(compqsim::needs_alias_ref(1, 0, 0));  // owner to remote, alias follows same remote
+  CHECK(compqsim::needs_alias_ref(2, 0, 1));  // all distinct ranks
+}
+
 TEST_CASE("source retirement consumes a shard once and retires local blocks",
           "[runtime][retirement]") {
   const StateLayout layout(4, 2);  // 4 blocks
@@ -241,7 +251,7 @@ TEST_CASE("source retirement under paired ranks=3 gates owner on two local alias
   const auto decision = compqsim::pauli_orbit::decide_stage_schedule(
       layout, inner,
       compqsim::pauli_orbit::Mask{std::uint64_t{1} << 13, 0, 0, true}, 3,
-      compqsim::ExecutorPolicy::kRoundRobin, true);
+      compqsim::ExecutorPolicy::kRoundRobin, compqsim::AliasMode::kFull);
   REQUIRE(decision.schedule.pair);
   const StageDistribution distribution(layout, inner, decision.schedule);
   constexpr int me = 1;

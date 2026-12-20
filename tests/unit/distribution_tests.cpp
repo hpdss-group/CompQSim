@@ -273,7 +273,8 @@ TEST_CASE("stage schedule decision: eligibility truth table", "[distribution][al
                          std::uint64_t flip, int ranks, bool allowed = true) {
     compqsim::pauli_orbit::Mask mask{flip, 0, 0, true};
     return compqsim::pauli_orbit::decide_stage_schedule(
-        layout, inner, mask, ranks, ExecutorPolicy::kRoundRobin, allowed);
+        layout, inner, mask, ranks, ExecutorPolicy::kRoundRobin,
+        allowed ? compqsim::AliasMode::kFull : compqsim::AliasMode::kOff);
   };
   // b=12, inner={12}:bit12=组内 slot,bit13=跨组。
   const StateLayout layout(20, 12);
@@ -313,6 +314,173 @@ TEST_CASE("stage schedule decision: eligibility truth table", "[distribution][al
   CHECK_FALSE(none.schedule.pair);
 }
 
+TEST_CASE("alias mode restricts trial and pair geometry consistently",
+          "[distribution][alias][mode]") {
+  const StateLayout layout(20, 12);
+  const std::vector<std::uint32_t> inner{12};
+  const compqsim::pauli_orbit::Mask within{std::uint64_t{1} << 12, 0, 0, true};
+  const compqsim::pauli_orbit::Mask across{std::uint64_t{1} << 13, 0, 0, true};
+  compqsim::ExecutionPlan plan;
+  plan.layout = layout;
+  plan.stages.resize(2);
+  plan.stages[0].inner = inner;
+  plan.stages[1].inner = inner;
+  const auto off = compqsim::pauli_orbit::build_stage_decisions(
+      plan, {within, across}, 2, ExecutorPolicy::kRoundRobin,
+      compqsim::AliasMode::kOff);
+  for (const auto& d : off) {
+    CHECK_FALSE(d.trial_active);
+    CHECK_FALSE(d.schedule.pair);
+  }
+  const auto within_only = compqsim::pauli_orbit::build_stage_decisions(
+      plan, {within, across}, 2, ExecutorPolicy::kRoundRobin,
+      compqsim::AliasMode::kWithinGroupOnly);
+  CHECK(within_only[0].trial_active);
+  CHECK_FALSE(within_only[0].schedule.pair);
+  CHECK_FALSE(within_only[1].trial_active);
+  CHECK_FALSE(within_only[1].schedule.pair);
+  const auto full = compqsim::pauli_orbit::build_stage_decisions(
+      plan, {within, across}, 2, ExecutorPolicy::kRoundRobin,
+      compqsim::AliasMode::kFull);
+  CHECK(full[0].trial_active);
+  CHECK(full[1].trial_active);
+  CHECK(full[1].schedule.pair);
+}
+
+TEST_CASE("three-state alias workspace reservation follows plan decisions",
+          "[distribution][alias][mode]") {
+  compqsim::ExecutionPlan plan;
+  plan.layout = StateLayout(22, 12);
+  plan.stages.resize(2);
+  plan.stages[0].inner = {12};
+  plan.stages[1].inner = {12};
+  const auto workspace = compqsim::workspace_shape(plan);
+  plan.stage_decisions.resize(2);
+  plan.stage_decisions[0].trial_active = true;
+  plan.stage_decisions[0].schedule.group_count = 1;
+  plan.stage_decisions[0].schedule.ranks = 2;
+  plan.stage_decisions[1].trial_active = true;
+  plan.stage_decisions[1].schedule.group_count = 1;
+  plan.stage_decisions[1].schedule.ranks = 2;
+  auto full = plan;
+  full.config.alias_mode = compqsim::AliasMode::kFull;
+  full.stage_decisions[0].schedule.pair = true;
+  const auto full_req = compqsim::pauli_orbit::alias_workspace_requirement(
+      full, full.stage_decisions, workspace, 1);
+  CHECK(full_req.owner_snapshot);
+  CHECK(full_req.storage_blocks == 2);  // blocks_per_group = 2
+  auto within = plan;
+  within.config.alias_mode = compqsim::AliasMode::kWithinGroupOnly;
+  const auto within_req = compqsim::pauli_orbit::alias_workspace_requirement(
+      within, within.stage_decisions, workspace, 1);
+  CHECK_FALSE(within_req.owner_snapshot);
+  CHECK(within_req.storage_blocks == 1);  // min(bpg, scratch) = 1
+  auto off = plan;
+  off.config.alias_mode = compqsim::AliasMode::kOff;
+  const auto off_req = compqsim::pauli_orbit::alias_workspace_requirement(
+      off, off.stage_decisions, workspace, 1);
+  CHECK(off_req.slots == 0);
+  CHECK(off_req.storage_blocks == 0);
+}
+
+TEST_CASE("stable physical placement proves power-of-two residency and stays conservative for non-power-of-two",
+          "[distribution][placement][residency]") {
+  using compqsim::AliasMode;
+  using compqsim::StageSchedule;
+  using compqsim::pauli_orbit::proves_global_residency;
+  // Power-of-two ranks: changing the inner set while preserving the
+  // normalized top-slot expressions keeps every block on the same rank.
+  // Stage 0 activates the top outer bits {5,6,7} (sparse-prefix guard keeps
+  // it flat); stages 1-2 are then contiguous with identical top-2 slots.
+  const StateLayout pow2(8, 2);
+  compqsim::ExecutionPlan pow2_plan;
+  pow2_plan.layout = pow2;
+  pow2_plan.stages.resize(3);
+  pow2_plan.stages[0].inner = {5, 6, 7};
+  pow2_plan.stages[1].inner = {7};
+  pow2_plan.stages[2].inner = {2, 7};
+  const auto decisions = compqsim::pauli_orbit::build_stage_decisions(
+      pow2_plan, {}, 4, ExecutorPolicy::kRoundRobin, AliasMode::kOff);
+  CHECK(decisions[0].schedule.effective_placement() ==
+        compqsim::PlacementMode::kFlat);  // sparse prefix: nothing activated yet
+  REQUIRE(decisions[1].schedule.effective_placement() ==
+          compqsim::PlacementMode::kRankContiguous);
+  REQUIRE(decisions[2].schedule.effective_placement() ==
+          compqsim::PlacementMode::kRankContiguous);
+  REQUIRE_FALSE(proves_global_residency(
+      pow2, {5, 6, 7}, decisions[0].schedule, {7}, decisions[1].schedule, 4));
+  const StageDistribution first(pow2, {7}, decisions[1].schedule);
+  const StageDistribution second(pow2, {2, 7}, decisions[2].schedule);
+  REQUIRE(proves_global_residency(
+      pow2, {7}, decisions[1].schedule, {2, 7}, decisions[2].schedule, 4));
+  for (compqsim::BlockId id = 0; id < pow2.num_blocks(); ++id)
+    CHECK(first.holder(id) == second.holder(id));
+  // Manual identical slot expressions across a stage change must prove.
+  StageSchedule a, b;
+  a.group_count = 32; a.ranks = 4; a.placement = compqsim::PlacementMode::kRankContiguous;
+  b.group_count = 32; b.ranks = 4; b.placement = compqsim::PlacementMode::kRankContiguous;
+  CHECK(proves_global_residency(pow2, {7}, a, {7}, b, 4));
+  // Non-power-of-two ranks are conservatively unprovable (R=3, N=16 units
+  // 5<->6 cross the rank 0/1 balanced-chunk boundary).
+  const StateLayout np_layout(6, 2);
+  StageSchedule np;
+  np.group_count = 16; np.ranks = 3; np.placement = compqsim::PlacementMode::kRankContiguous;
+  np.shift = 0;
+  CHECK_FALSE(proves_global_residency(np_layout, {}, np, {}, np, 3));
+  // Non-slot bits stay in canonical order for non-power-of-two ranks.
+  compqsim::ExecutionPlan np_plan;
+  np_plan.layout = StateLayout(6, 2);  // 16 blocks, N=16 when inner is empty
+  np_plan.stages.resize(1);
+  const auto np_decisions = compqsim::pauli_orbit::build_stage_decisions(
+      np_plan, {}, 3, ExecutorPolicy::kRoundRobin, AliasMode::kOff);
+  REQUIRE(np_decisions.size() == 1);
+  const auto& np_sched = np_decisions[0].schedule;
+  CHECK(np_sched.group_count == 16);
+  // A fresh single stage has no activated top bits, so the sparse-prefix
+  // guard keeps it flat with canonical (identity) placement.
+  CHECK(np_sched.placement_bit_count == 0);
+  CHECK(np_sched.effective_placement() == compqsim::PlacementMode::kFlat);
+}
+
+TEST_CASE("stable placement keeps pair owners and mates on one rank for every rank count",
+          "[distribution][placement][alias]") {
+  using compqsim::AliasMode;
+  const StateLayout layout(16, 12);  // 16 blocks, inner {12} -> 8 groups, 4 pairs
+  compqsim::ExecutionPlan plan;
+  plan.layout = layout;
+  plan.stages.resize(1);
+  plan.stages[0].inner = {12};
+  const compqsim::pauli_orbit::Mask mask{std::uint64_t{1} << 13, 0, 0, true};
+  for (int ranks : {1, 2, 3, 4, 8, 16}) {
+    const auto decisions = compqsim::pauli_orbit::build_stage_decisions(
+        plan, {mask}, ranks, ExecutorPolicy::kRoundRobin, AliasMode::kFull);
+    REQUIRE(decisions.size() == 1);
+    const auto& decision = decisions[0];
+    if (ranks <= 4) {
+      REQUIRE(decision.schedule.pair);
+      CHECK(decision.trial_active);
+      for (std::uint64_t g = 0; g < decision.schedule.group_count; ++g) {
+        const std::uint64_t mate = g ^ decision.schedule.group_xor;
+        if (mate < decision.schedule.group_count)
+          CHECK(decision.schedule.executor(g) == decision.schedule.executor(mate));
+      }
+      for (std::uint64_t v = 0; v < decision.schedule.group_count; ++v)
+        CHECK(decision.schedule.visit_index(decision.schedule.group_at(v)) == v);
+      // Single fresh stage: no top bit activated yet, so the guard keeps
+      // flat round-robin (pair mates still share a rank under flat).
+      if (ranks > 1)
+        CHECK(decision.schedule.effective_placement() == compqsim::PlacementMode::kFlat);
+    } else if (ranks == 8) {
+      CHECK_FALSE(decision.schedule.pair);  // pairs=4 < R
+      CHECK(decision.schedule.effective_placement() == compqsim::PlacementMode::kFlat);
+    } else {
+      // unit_count = 8 < R = 16 falls back to flat placement.
+      CHECK(decision.schedule.effective_placement() == compqsim::PlacementMode::kFlat);
+      CHECK(decision.schedule.placement_bit_count == 0);
+    }
+  }
+}
+
 TEST_CASE("multi-rank within-group orbit alias is scheduled at every stage",
           "[distribution][alias]") {
   const StateLayout layout(20, 12);
@@ -322,19 +490,19 @@ TEST_CASE("multi-rank within-group orbit alias is scheduled at every stage",
   for (std::size_t stage = 0; stage < 3; ++stage) {
     (void)stage;
     const auto in = compqsim::pauli_orbit::decide_stage_schedule(
-        layout, inner, within, 2, ExecutorPolicy::kRoundRobin, true);
+        layout, inner, within, 2, ExecutorPolicy::kRoundRobin, compqsim::AliasMode::kFull);
     CHECK(in.trial_active);
     CHECK_FALSE(in.schedule.pair);
     CHECK(in.schedule.group_xor == 0);
     CHECK(in.slot_xor == 1);
     const auto out = compqsim::pauli_orbit::decide_stage_schedule(
-        layout, inner, across, 2, ExecutorPolicy::kRoundRobin, true);
+        layout, inner, across, 2, ExecutorPolicy::kRoundRobin, compqsim::AliasMode::kFull);
     CHECK(out.trial_active);
     CHECK(out.schedule.pair);
     CHECK(out.schedule.group_xor != 0);
   }
   const auto single = compqsim::pauli_orbit::decide_stage_schedule(
-      layout, inner, within, 1, ExecutorPolicy::kRoundRobin, true);
+      layout, inner, within, 1, ExecutorPolicy::kRoundRobin, compqsim::AliasMode::kFull);
   CHECK(single.trial_active);
 }
 

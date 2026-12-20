@@ -235,6 +235,9 @@ struct PrefetchController {
   State state = State::kIdle;
   WindowSchedule window;               // 下一窗口(已缩)
   WindowFlow flow;                     // 其输入流(计数/撤销信息)
+  // Transient footprints of the prefetched window, computed at its planning
+  // time (before its delivered-owner keys enter the registry).
+  std::vector<std::uint64_t> footprints;
   std::optional<communication::ExchangeOperation> op; // 在途交换(空 = 无)
   std::optional<WindowInputs> ready_inputs;
   std::optional<GroupOperation> ready_group;
@@ -285,8 +288,11 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
   const std::size_t si = run.si;
   const StageMode mode = run.mode;
   const pauli_orbit::StageScheduleDecision& decision = run.decision;
-  const OwnerRegistry* registry = run.registry;
+  OwnerRegistry delivered_storage;
+  if (run.registry) delivered_storage = *run.registry;
+  const OwnerRegistry* registry = &delivered_storage;
   const std::vector<std::pair<BlockId, BlockId>>* alias_table = run.alias_table;
+  const StageAliasPlan* alias_plan = run.alias_plan;
   const char* trace_path = run.trace_path;
   // Derive the attempt facts from the objects already passed: the stage loop
   // must not be able to pair a stale copy with a different iterator/state.
@@ -302,6 +308,11 @@ StagePacketTotals run_window_pipeline(const BlockGroupIterator& it, StageRunCont
   // A controlled attempt publishes each block once into a fresh candidate.
   // Raw updates the source in place and counts its fixed wire size at commit.
   StagePacketTotals packet_totals;
+  const auto session_topology_value = communication::session_topology();
+  const bool no_wire_traffic =
+      pauli_orbit::proves_global_residency(
+          state.layout(), current.iterator().inner(), current.schedule(), it.inner(),
+          decision.schedule, state.shard_size(), session_topology_value.get());
   std::optional<StageLocalIndex> local_index;
   if (state.shard_size() > 1 || controlled) {
     local_index.emplace(StageLocalIndex::build(
@@ -329,7 +340,7 @@ PrefetchController prefetch;
     };
     const AdmissionInputs base_admission{current, state, options, bpg, block_bytes,
                                          window_budget, me, 0, controlled, 0, 0,
-                                         registry, local_ptr};
+                                         registry, local_ptr, alias_plan};
     auto admit = [&](std::uint64_t at_cursor, const WindowDemand& demand) {
       AdmissionInputs inputs = base_admission;
       inputs.coexistence_bytes = demand.coexistence;
@@ -356,6 +367,7 @@ PrefetchController prefetch;
 
     auto collect_inputs = [&](std::vector<compression::CompressedBlock> arrived,
                               const WindowSchedule& window, const WindowFlow& flow) {
+      static_cast<void>(window);
       if (static_cast<std::uint64_t>(arrived.size()) != flow.expected_arrivals) {
         throw_protocol("input exchange: arrived " + std::to_string(arrived.size()) +
                        " blocks, expected " + std::to_string(flow.expected_arrivals) +
@@ -363,41 +375,91 @@ PrefetchController prefetch;
       }
       for (const auto& block : arrived) stats.transfer_payload_bytes += block.meta.payload_len;
       if constexpr (kContractChecks) {
-        // 期望集合:executor==me 的组的块 id 去掉自发输入与登记命中副本。
+        // Unified (BlockId, dst) plan fixes the exact wire arrival set:
+        // ordinary inputs plus first-touch owner-cache packets; local inputs,
+        // cache hits and locally synthesized kAlias metadata never touch wire.
         std::set<BlockId> expected_arrival_ids;
-        for (std::uint64_t i = 0; i < window.group_count(); ++i) {
-          const auto g = window.group_at(i);
-          if (window.executor_at(i) == me) {
-            for (std::uint64_t r = 0; r < bpg; ++r) {
-              const BlockId id = it.block_id(g, r);
-              const bool hit = registry != nullptr && registry->count({id, me}) != 0;
-              if (!hit && flow.local_input_ids.find(id) == flow.local_input_ids.end()) {
-                expected_arrival_ids.insert(id);
-              }
-            }
-          }
+        for (const auto& transfer : flow.transfers) {
+          if (transfer.dst == me && !transfer.local_synthesis)
+            expected_arrival_ids.insert(transfer.id);
         }
         verify_expected_block_set(arrived, expected_arrival_ids, "input exchange");
       }
+      std::set<BlockId> owner_arrivals(flow.owner_arrival_ids.begin(),
+                                       flow.owner_arrival_ids.end());
       WindowInputs inputs;
-      inputs.reserve(arrived.size());
+      inputs.reserve(arrived.size() + flow.synthesized_alias_ids.size());
       for (auto& block : arrived) {
-        inputs.emplace(block.id, std::move(block));
+        const BlockId id = block.id;
+        if (owner_arrivals.count(id) != 0) {
+          // Cached copy serves both the alias reload and any ordinary input
+          // in this or later windows; pointers remain stable in the map.
+          context.store_remote_alias_owner(std::move(block));
+        } else {
+          inputs.emplace(id, std::move(block));
+        }
+      }
+      for (const BlockId id : flow.synthesized_alias_ids) {
+        if (!alias_plan) continue;
+        const auto found = alias_plan->alias_metadata.find(id);
+        if (found == alias_plan->alias_metadata.end())
+          throw_protocol("missing routed orbit alias metadata for local synthesis");
+        compression::CompressedBlock block;
+        block.id = id;
+        block.meta.representation = compression::Representation::kAlias;
+        block.meta.format_version = compression::kFormatVersion;
+        block.meta.scalar_type = compression::ScalarType::kFp32;
+        block.meta.amplitude_count =
+            static_cast<std::uint32_t>(it.layout().block_amplitudes());
+        block.meta.payload_len = 0;
+        block.meta.params = compression::OrbitAliasParams{
+            found->second.owner, found->second.parity, found->second.local_xor,
+            found->second.phase};
+        compression::validate_block_meta(block.meta);
+        inputs.insert_or_assign(id, std::move(block));
       }
       return inputs;
     };
 
+    std::size_t cached_released = 0;
     while (cursor < group_count) {
       // ---- 准入 + 输入交换(预取命中或现在提交)----
       WindowSchedule window;
       WindowFlow flow;
+      std::vector<std::uint64_t> current_footprints;
       std::optional<communication::ExchangeOperation> input_op;
+      const auto footprints_of = [&](const WindowSchedule& w) {
+        return transient_footprints(it, w, current, state, bpg, block_bytes, me, registry,
+                                    local_ptr, alias_plan);
+      };
+      const auto check_no_wire = [&](const WindowFlow& f) {
+        if constexpr (kContractChecks) {
+          if (!f.outbound.empty() || f.expected_arrivals != 0)
+            throw_protocol("residency-proven window unexpectedly has wire traffic");
+        }
+      };
       if (prefetch.adopt_inflight(window, flow, input_op)) {
-        // 上一轮已准入并提交的下一窗口:沿原完成点收尾。
+        // 上一轮已准入并提交的下一窗口:沿原完成点收尾。其瞬态足迹已在
+        // 提交时按登记快照算好(见 prepare_window),直接沿用。
+        current_footprints = std::move(prefetch.footprints);
       } else {
         window = admit_or_throw(cursor);
-        flow = plan_input_flow(it, window, current, state, bpg, me, registry, local_ptr);
-        input_op.emplace(exchange.begin(std::move(flow.outbound)));
+        flow = plan_input_flow(it, window, current, state, bpg, me, registry, local_ptr,
+                               alias_plan);
+        // Price this window's transient footprint against the registry as it
+        // was BEFORE this window's first-touch keys are registered;
+        // otherwise its own owner transfers would hit the registry and be
+        // silently dropped from the coexistence charge below.
+        if (window_budget != 0 || kContractChecks)
+          current_footprints = footprints_of(window);
+        for (const auto& key : flow.delivered_owner_keys)
+          delivered_storage.insert(key);
+        if (no_wire_traffic) {
+          check_no_wire(flow);
+          input_op.emplace(communication::ExchangeOperation::completed());
+        } else {
+          input_op.emplace(exchange.begin(std::move(flow.outbound)));
+        }
       }
       WindowInputs inputs;
       std::optional<GroupOperation> group_op;
@@ -417,10 +479,8 @@ PrefetchController prefetch;
         if (next_cursor >= group_count) return;
         std::uint64_t coexistence = 0, pending_payload = 0, pending_meta = 0;
         if (window_budget != 0 || kContractChecks) {
-          const auto footprints = transient_footprints(it, window, current, state,
-                                                       bpg, block_bytes, me, registry, local_ptr);
-          coexistence = std::accumulate(footprints.begin(), footprints.end(),
-                                       std::uint64_t{0});
+          coexistence = std::accumulate(current_footprints.begin(),
+                                        current_footprints.end(), std::uint64_t{0});
         }
         if (options.host_memory_budget_mb != 0 || kContractChecks) {
           const auto pending_blocks = local_group ? bpg : 0;
@@ -435,9 +495,18 @@ PrefetchController prefetch;
           if (prefetch.state != PrefetchController::State::kIdle)
             throw_protocol("prefetch submit while previous prefetch is not idle");
           prefetch.window = next_res.window;
-          prefetch.flow =
-              plan_input_flow(it, prefetch.window, current, state, bpg, me, registry, local_ptr);
-          prefetch.op.emplace(exchange.begin(std::move(prefetch.flow.outbound)));
+          prefetch.flow = plan_input_flow(it, prefetch.window, current, state, bpg, me,
+                                          registry, local_ptr, alias_plan);
+          if (window_budget != 0 || kContractChecks)
+            prefetch.footprints = footprints_of(prefetch.window);
+          for (const auto& key : prefetch.flow.delivered_owner_keys)
+            delivered_storage.insert(key);
+          if (no_wire_traffic) {
+            check_no_wire(prefetch.flow);
+            prefetch.op.emplace(communication::ExchangeOperation::completed());
+          } else {
+            prefetch.op.emplace(exchange.begin(std::move(prefetch.flow.outbound)));
+          }
           prefetch.state = PrefetchController::State::kExchangeInFlight;
         }
         // 分支二(暂不可容纳):不预取,下一循环在窗口完成后重新准入。
@@ -586,6 +655,19 @@ PrefetchController prefetch;
         if (!retire_early) retire_inputs();
       } else {
         for (const BlockId id : flow.sent_ids) state.retract(id);
+      }
+      // Cached remote owners are erased only after the last window reading
+      // (owner, me) has finished its exchange, group/kernel work and publish.
+      // cached_owner_last_reads is sorted by last visit and windows advance
+      // monotonically, so a single cursor releases each owner exactly once.
+      if (alias_plan) {
+        while (cached_released < alias_plan->cached_owner_last_reads.size() &&
+               alias_plan->cached_owner_last_reads[cached_released].first <
+                   window.visit_end()) {
+          context.release_remote_alias_owner(
+              alias_plan->cached_owner_last_reads[cached_released].second);
+          ++cached_released;
+        }
       }
       // Window completion boundary (outputs published, sources retired):
       // controlled stages count this rank's single executed group and the

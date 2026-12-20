@@ -1,10 +1,8 @@
-// 阶段起始 Owner 定向取包与别名表按 rank 路由(窗口流水线另有 Trial 收尾):
-// 请求由驱动按全局别名表与分布生成并去重登记((owner, dest) 至多一份,
-// 同时供本阶段普通窗口输入复用),每 rank 从同一序列导出发送意图,
-// 集体 begin() 恒匹配。本地 owner 由调用方原地读取,不进本次传输。
+// 阶段起始别名表按 rank 路由(窗口流水线另有 Trial 收尾):29B 路由记录送达
+// owner 源与 alias 目标两方;owner 整包改由窗口首触随窗统一交换送达并缓存
+// (StageAliasPlan),kAlias 元数据在目标 rank 本地合成,不再有阶段起始定向取包。
 #include "runtime/window_driver_internal.hpp"
 
-#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,38 +13,6 @@
 
 namespace compqsim {
 namespace window_detail {
-
-std::vector<compression::CompressedBlock> fetch_owner_blocks(
-    CompressedState& source_state, const StageDistribution& distribution, int me,
-    communication::BlockExchange& exchange,
-    const std::vector<std::pair<BlockId, int>>& requests) {
-  std::map<int, communication::OutboundBlocks> by_dst;
-  std::uint64_t expected = 0;
-  // 请求生成端(price_stage_owners)保证 (owner, requester) 唯一;
-  // 同一 owner 仍可被不同 requester 各取一份,故此处只按对转发、不再去重。
-  for (const auto& [owner, requester] : requests) {
-    const int holder = distribution.holder(owner);
-    if (holder == me && requester != me) {
-      if (!source_state.is_held(owner))
-        throw_protocol("alias owner packet is not held by its holder: " +
-                       std::to_string(owner));
-      by_dst[requester].blocks.push_back(&source_state.read_held(owner));
-    } else if (requester == me && holder != me) {
-      ++expected;
-    }
-  }
-  std::vector<communication::OutboundBlocks> outbound;
-  for (auto& [dst, out] : by_dst) {
-    out.dst = dst;
-    outbound.push_back(std::move(out));
-  }
-  auto operation = exchange.begin(std::move(outbound));
-  auto arrived = operation.complete();
-  if (arrived.size() != expected)
-    throw_protocol("alias owner fetch: arrived " + std::to_string(arrived.size()) +
-                   " blocks, expected " + std::to_string(expected));
-  return arrived;
-}
 
 // Stage 起始别名表:每 Native R>1 stage 把每条 (alias, owner, transform)
 // 记录路由到持有 owner 与下一阶段执行者两方(其余 rank 既不发包也不读 owner)。

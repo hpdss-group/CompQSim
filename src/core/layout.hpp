@@ -62,6 +62,7 @@ class BlockGroupIterator {
   BlockGroupIterator(const StateLayout& layout, std::vector<std::uint32_t> inner);
 
   const StateLayout& layout() const noexcept { return layout_; }
+  const std::vector<std::uint32_t>& inner() const noexcept { return inner_; }
 
   std::uint64_t group_count() const noexcept { return group_count_; }       // 2^(n-b-|inner|)
   std::uint64_t blocks_per_group() const noexcept { return blocks_per_group_; }  // 2^|inner|

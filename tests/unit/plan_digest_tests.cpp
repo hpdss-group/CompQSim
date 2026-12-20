@@ -117,6 +117,29 @@ TEST_CASE("plan fingerprint tracks result-affecting semantics", "[plan][digest]"
   }
 }
 
+TEST_CASE("plan fingerprint tracks alias mode and stage placement decisions",
+          "[plan][digest][alias]") {
+  const auto circuit = CircuitBuilder(8).h(0).cnot(0, 7).h(3).build();
+  Options options;
+  options.block_qubits = 2;
+  options.group_qubits = 4;
+  auto p = compqsim::plan(circuit, options, 2);
+  REQUIRE(p.config.alias_mode != compqsim::AliasMode::kOff);
+  REQUIRE_FALSE(p.stage_decisions.empty());
+  const auto base = compqsim::plan_fingerprint(circuit, p, options);
+  p.config.alias_mode = compqsim::AliasMode::kWithinGroupOnly;
+  CHECK(compqsim::plan_fingerprint(circuit, p, options) != base);
+  p.config.alias_mode = compqsim::AliasMode::kFull;
+  if (p.stage_decisions[0].schedule.placement == compqsim::PlacementMode::kFlat)
+    p.stage_decisions[0].schedule.placement = compqsim::PlacementMode::kRankContiguous;
+  else
+    p.stage_decisions[0].schedule.placement = compqsim::PlacementMode::kFlat;
+  CHECK(compqsim::plan_fingerprint(circuit, p, options) != base);
+  p.stage_decisions[0].schedule.placement_bits[0] = 0;
+  p.stage_decisions[0].schedule.placement_bit_count = 1;
+  CHECK(compqsim::plan_fingerprint(circuit, p, options) != base);
+}
+
 TEST_CASE("plan fingerprint excludes rank-local and performance knobs", "[plan][digest]") {
   const auto circuit = CircuitBuilder(6).h(0).cnot(0, 5).t(2).build();
   Options options;

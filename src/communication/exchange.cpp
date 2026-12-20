@@ -4,10 +4,34 @@
 
 namespace compqsim {
 namespace communication {
+namespace {
+struct CompletedOp final : ExchangeOperation::Impl {
+  bool consumed = false;
+
+  std::vector<compression::CompressedBlock> complete() override {
+    if (consumed)
+      throw std::invalid_argument(
+          "compqsim: exchange: complete() called twice on the same completed operation");
+    consumed = true;
+    finished = true;
+    return {};
+  }
+  bool poll() override { return true; }
+  bool complete_may_block() const override { return false; }
+  void abandon() override { finished = true; }
+};
+}  // namespace
+
 ExchangeOperation ExchangeOperation::make(std::unique_ptr<Impl> impl) {
   ExchangeOperation op;
   op.impl_ = std::move(impl);
   return op;
+}
+
+ExchangeOperation ExchangeOperation::completed() {
+  auto impl = std::make_unique<CompletedOp>();
+  impl->finished = true;  // no pending resources; destruction is a no-op
+  return make(std::move(impl));
 }
 
 ExchangeOperation::~ExchangeOperation() {

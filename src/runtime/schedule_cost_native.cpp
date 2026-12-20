@@ -17,6 +17,17 @@ namespace compqsim::schedule_cost {
 Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLimits& limits,
                      const Options& options, unsigned ranks, TrafficCache& quotes) {
   const auto masks = quotes.stage_masks(circuit, p);
+  // Single decision source: the plan's stage_decisions. Cost probes inside
+  // plan() carry transient stage cuts without decisions; derive those once
+  // through the same builder (with the limits topology) and use them here.
+  const std::vector<pauli_orbit::StageScheduleDecision> derived_decisions =
+      p.stage_decisions.size() == p.stages.size()
+          ? std::vector<pauli_orbit::StageScheduleDecision>{}
+          : pauli_orbit::build_stage_decisions(
+                p, masks, static_cast<int>(ranks), ExecutorPolicy::kRoundRobin,
+                p.config.alias_mode, limits.topology);
+  const std::vector<pauli_orbit::StageScheduleDecision>& decisions =
+      derived_decisions.empty() ? p.stage_decisions : derived_decisions;
   const auto workspace = workspace_shape(p);
   const unsigned b = p.layout.block_qubits;
   const std::uint64_t block_amplitudes = std::uint64_t{1} << b;
@@ -25,8 +36,10 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
   constexpr double kUnitBytes = double(16ull << 20);
   constexpr double kTrafficScale = 32.;
   const bool lossy = options.fidelity_error_budget > 0.;
-  const auto alias = lossy ? pauli_orbit::alias_workspace_requirement(p, workspace, ranks, &masks, alias_batch_blocks)
-                           : pauli_orbit::AliasWorkspaceRequirement{};
+  const auto alias =
+      lossy ? pauli_orbit::alias_workspace_requirement(p, decisions, workspace,
+                                                       alias_batch_blocks)
+            : pauli_orbit::AliasWorkspaceRequirement{};
   // Subtract the mandatory footprint before ranking. Packet storage may
   // spill, but a workspace or a pinned orbit owner cannot.
   auto room_bytes = limits.usable;
@@ -53,18 +66,7 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
   const auto first = controller.proposal();
   std::optional<stage_fidelity::StageOffers> offers;
   if (!first.exact && !p.stages.empty()) {
-    std::uint64_t first_inner = 0;
-    for (auto bit : p.stages.front().inner) first_inner |= std::uint64_t{1} << bit;
-    const std::uint64_t first_outer =
-        ((std::uint64_t{1} << p.layout.num_qubits) - (std::uint64_t{1} << b)) &
-        ~first_inner;
-    const auto first_mode =
-        select_stage_placement(first_outer, 0, static_cast<int>(ranks), limits.topology.get());
-    const auto first_decision = pauli_orbit::decide_stage_schedule(
-        p.layout, p.stages.front().inner,
-        !masks.empty() ? masks.front() : pauli_orbit::Mask{},
-        static_cast<int>(ranks), ExecutorPolicy::kRoundRobin, true,
-        limits.topology, first_mode);
+    const auto& first_decision = decisions.front();
     offers = stage_fidelity::make_stage_offers(
         options.fidelity_error_budget, controller, first, p.stages.size(),
         compression::numeric_bound(
@@ -87,8 +89,8 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
   const unsigned count = !raw && lossy && workspace.max_groups > ranks &&
                          bank <= room_bytes ? 2 : 1;
   double tail = 0.;
-  std::uint64_t previous_outer = 0;
-  PlacementMode previous_mode = PlacementMode::kFlat;
+  std::vector<std::uint32_t> previous_inner;
+  StageSchedule previous_schedule;
   std::array<double, 2> previous_payload{};
   const double headers = std::ldexp(double(compression::kEnvelopePrefixSize), p.layout.num_qubits - b);
   double reload_passes = 0.;
@@ -99,15 +101,12 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
     for (auto bit : s.inner) inner |= std::uint64_t{1} << bit;
     const double all_groups = std::ldexp(1., p.layout.num_qubits - w);
     const auto outer = ((std::uint64_t{1} << p.layout.num_qubits) - (std::uint64_t{1} << b)) & ~inner;
-    const auto stage_mode =
-        select_stage_placement(outer, prior, static_cast<int>(ranks), limits.topology.get());
-    const auto decision = pauli_orbit::decide_stage_schedule(
-        p.layout, s.inner, masks[i], static_cast<int>(ranks),
-        ExecutorPolicy::kRoundRobin, !raw, limits.topology, stage_mode);
-    const PlacementMode actual_mode = decision.schedule.effective_placement();
+    const pauli_orbit::StageScheduleDecision& decision = decisions[i];
     const double groups = static_cast<double>(decision.schedule.max_held_groups());
     const double share = groups / all_groups;
-    const bool paired = decision.trial_active;
+    // Geometry (pairing for ownership) always follows the decision; the
+    // trial payload saving only applies when this stage actually runs lossy.
+    const bool paired = decision.trial_active && !raw;
     const bool cross_group = decision.schedule.pair;
     const auto flip = cross_group ? masks[i].flip & outer : 0;
     double active = groups;
@@ -124,17 +123,14 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
     }
     const double consecutive = count == 1 ? 1. :
         std::min(active, active_run(outer, prior, paired ? flip : 0));
-    const std::uint64_t unit_outer =
-        (cross_group && flip)
-            ? (outer & ~(std::uint64_t{1} << (63 - __builtin_clzll(flip))))
-            : outer;
     const auto moved =
-        i ? moved_fractions(previous_outer, unit_outer, previous_mode, actual_mode, ranks,
-                            limits.topology.get())
+        i ? moved_fractions_for_schedules(p.layout, previous_inner, previous_schedule,
+                                          s.inner, decision.schedule, ranks,
+                                          limits.topology.get())
           : MovedFractions{};
     const double moved_total = moved.intra + moved.inter;
-    previous_outer = unit_outer;
-    previous_mode = actual_mode;
+    previous_inner = s.inner;
+    previous_schedule = decision.schedule;
     const double bytes = std::ldexp(8., w);
     const double batches = std::max(1., bytes / kUnitBytes);
     const auto quote =
@@ -170,6 +166,11 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
       auto& path = paths[m];
       const double run = m ? consecutive : 1.;
       path.cost.gate_passes += active * gate;
+      // No alias work credit here: the packet model already halves the
+      // resident payload of paired groups, and encoding still performs the
+      // full compare/decode work (store/reload passes above). First-touch
+      // owner traffic is charged through the placement-aware exchange term
+      // below via moved_fractions_for_schedules.
       path.cost.work += groups + 2. * active + groups * batches +
           active / run * pipeline_cost(run, reload_passes * batches, gate,
                                        store * batches, path.direct && moved_total == 0.);
@@ -202,6 +203,42 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
   return best;
 }
 
+ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& base,
+                                       const NativePlanLimits& limits, const Options& options,
+                                       unsigned ranks, TrafficCache& quotes) {
+  if (base.stages.empty()) return base;
+  const bool lossy = options.codec == "native" && options.fidelity_error_budget > 0.0;
+  const auto select_off = [&] {
+    ExecutionPlan off = base;
+    off.config.alias_mode = AliasMode::kOff;
+    off.stage_decisions = pauli_orbit::build_stage_decisions(
+        off, {}, static_cast<int>(ranks), ExecutorPolicy::kRoundRobin, AliasMode::kOff,
+        limits.topology);
+    return off;
+  };
+  if (!lossy) return select_off();
+  const auto masks = quotes.stage_masks(circuit, base);
+  const AliasMode modes[] = {AliasMode::kOff, AliasMode::kWithinGroupOnly, AliasMode::kFull};
+  bool have = false;
+  double best_value = 0.;
+  ExecutionPlan best = base;
+  for (const AliasMode mode : modes) {
+    ExecutionPlan trial = base;
+    trial.config.alias_mode = mode;
+    trial.stage_decisions = pauli_orbit::build_stage_decisions(
+        trial, masks, static_cast<int>(ranks), ExecutorPolicy::kRoundRobin, mode,
+        limits.topology);
+    const double value = price(estimate(circuit, trial, limits, options, ranks, quotes));
+    if (!std::isfinite(value)) continue;
+    if (!have || value < best_value) {
+      have = true;
+      best_value = value;
+      best = std::move(trial);
+    }
+  }
+  return have ? best : select_off();
+}
+
 ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
                             const NativePlanLimits& limits) {
   TrafficCache quotes;
@@ -226,16 +263,18 @@ ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
       ceiling,
       std::max({static_cast<unsigned>(kDefaultGroupQubits),
                 ceiling > 2 ? ceiling - 2 : 0u, min_gate_width}));
-  auto best = plan(circuit, options, ranks, score, streamed);
+  auto best = plan(circuit, options, ranks, score, streamed, limits.topology);
   if (best.stages.empty()) return best;
+  best = select_alias_mode(circuit, best, limits, options, ranks, quotes);
   const auto baseline = estimate(circuit, best, limits, options, ranks, quotes);
   best.config.workspace = baseline.workspace;
   if (options.group_qubits || best.config.group_qubits < streamed) return best;
 
   double minimum = price(baseline);
   for (unsigned cap = std::max(streamed, best.config.group_qubits) + 1; cap <= std::min<unsigned>(ceiling, circuit.num_qubits); ++cap) {
-    auto trial = plan(circuit, options, ranks, {}, cap);
+    auto trial = plan(circuit, options, ranks, {}, cap, limits.topology);
     if (trial.config.group_qubits < cap) break;  // rank parallelism limit
+    trial = select_alias_mode(circuit, trial, limits, options, ranks, quotes);
     const auto cost = estimate(circuit, trial, limits, options, ranks, quotes);
     const double value = wide_price(cost, baseline);
     if (value < minimum) {

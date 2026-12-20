@@ -157,6 +157,16 @@ MovedFractions moved_fractions(std::uint64_t before, std::uint64_t after,
                                       unsigned ranks,
                                       const ClusterTopology* topology);
 
+// Placement-aware moved fractions between two stage schedules: when both
+// stages carry provable power-of-two rank-slot expressions (placement_bits
+// included), the fraction is exact (1 - 2^-d over differing slots, split
+// into node/local parts for homogeneous multi-node topologies); otherwise
+// it falls back to the analytic mask-based moved_fractions above.
+MovedFractions moved_fractions_for_schedules(
+    const StateLayout& layout, const std::vector<std::uint32_t>& before_inner,
+    const StageSchedule& before, const std::vector<std::uint32_t>& after_inner,
+    const StageSchedule& after, unsigned ranks, const ClusterTopology* topology);
+
 // A span determines both its minimal inner mask and the preceding mixing
 // mask. Cache fusion quotes only during planning of this one circuit.
 struct TrafficKey {
@@ -270,5 +280,11 @@ Cost estimate(const Circuit& circuit, const ExecutionPlan& p, const NativePlanLi
 
 ExecutionPlan select(const Circuit& circuit, const Options& options, int ranks,
                             const NativePlanLimits& limits);
+
+// Full-circuit three-state alias selection (Off / WithinGroupOnly / Full) over
+// the given fixed stage cuts. Keeps the simplest mode on equal predicted cost.
+ExecutionPlan select_alias_mode(const Circuit& circuit, const ExecutionPlan& plan,
+                                       const NativePlanLimits& limits, const Options& options,
+                                       unsigned ranks, TrafficCache& quotes);
 
 }  // namespace compqsim::schedule_cost

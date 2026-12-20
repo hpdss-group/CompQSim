@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -199,12 +200,38 @@ struct StageSchedule {
   bool pair = false;
   std::shared_ptr<const ClusterTopology> topology;
   PlacementMode placement = PlacementMode::kFlat;
+  // Stable physical-bit placement: coordinate bit position pos (LSB = 0) is
+  // sourced from base bit placement_bits[pos]. Count 0 means canonical
+  // (identity). Unit coordinate bits never exceed the qubit count (<= 63),
+  // so a fixed array keeps StageSchedule copyable without heap allocation.
+  std::array<std::uint8_t, 64> placement_bits{};
+  std::uint8_t placement_bit_count = 0;
 
   bool valid() const noexcept { return ranks >= 1 && group_count >= 1; }
 
   std::uint64_t pairs() const noexcept { return group_count / 2; }
 
   std::uint64_t unit_count() const noexcept { return pair ? pairs() : group_count; }
+
+  // Apply / invert the stable physical-bit permutation on a unit coordinate
+  // (canonical group or pair_index base).
+  std::uint64_t placed_unit(std::uint64_t canonical) const noexcept {
+    if (placement_bit_count == 0) return canonical;
+    std::uint64_t out = 0;
+    for (std::size_t pos = 0; pos < placement_bit_count; ++pos) {
+      if ((canonical >> placement_bits[pos]) & 1u) out |= std::uint64_t{1} << pos;
+    }
+    return out;
+  }
+
+  std::uint64_t canonical_unit(std::uint64_t placed) const noexcept {
+    if (placement_bit_count == 0) return placed;
+    std::uint64_t out = 0;
+    for (std::size_t pos = 0; pos < placement_bit_count; ++pos) {
+      if ((placed >> pos) & 1u) out |= std::uint64_t{1} << placement_bits[pos];
+    }
+    return out;
+  }
 
   PlacementMode effective_placement() const noexcept {
     if (ranks <= 1 || unit_count() < static_cast<std::uint64_t>(ranks)) {
@@ -245,7 +272,7 @@ struct StageSchedule {
     return p * q + std::min<std::uint64_t>(p, rem);
   }
 
-  std::uint64_t unit_at(std::uint64_t unit_visit) const noexcept {
+  std::uint64_t unit_at_placed(std::uint64_t unit_visit) const noexcept {
     const auto mode = effective_placement();
     if (mode == PlacementMode::kFlat) return unit_visit;
     const auto n = unit_count();
@@ -267,21 +294,21 @@ struct StageSchedule {
     return b_u + t * l_u + l;
   }
 
-  std::uint64_t unit_visit_of(std::uint64_t unit) const noexcept {
+  std::uint64_t unit_visit_of_placed(std::uint64_t placed) const noexcept {
     const auto mode = effective_placement();
-    if (mode == PlacementMode::kFlat) return unit;
+    if (mode == PlacementMode::kFlat) return placed;
     const auto n = unit_count();
     const auto r = static_cast<std::uint64_t>(ranks);
     const auto q = n / r;
     const auto rem = n % r;
     if (mode == PlacementMode::kRankContiguous) {
       const auto split = rem * (q + 1);
-      if (unit < split) {
-        const auto s = unit / (q + 1);
-        const auto t = unit % (q + 1);
+      if (placed < split) {
+        const auto s = placed / (q + 1);
+        const auto t = placed % (q + 1);
         return t * r + s;
       }
-      const auto off = unit - split;
+      const auto off = placed - split;
       const auto s = rem + off / q;
       const auto t = off % q;
       return t * r + s;
@@ -290,7 +317,7 @@ struct StageSchedule {
     int hi = topology->node_count;
     while (lo + 1 < hi) {
       const int mid = lo + (hi - lo) / 2;
-      if (node_unit_begin(mid, q, rem) <= unit) {
+      if (node_unit_begin(mid, q, rem) <= placed) {
         lo = mid;
       } else {
         hi = mid;
@@ -298,13 +325,21 @@ struct StageSchedule {
     }
     const int u = lo;
     const auto b_u = node_unit_begin(u, q, rem);
-    const auto off = unit - b_u;
+    const auto off = placed - b_u;
     const auto l_u = static_cast<std::uint64_t>(topology->local_size(u));
     const auto t = off / l_u;
     const auto l = off % l_u;
     const auto s =
         static_cast<std::uint64_t>(topology->node_offsets[static_cast<std::size_t>(u)]) + l;
     return t * r + s;
+  }
+
+  std::uint64_t unit_at(std::uint64_t unit_visit) const noexcept {
+    return canonical_unit(unit_at_placed(unit_visit));
+  }
+
+  std::uint64_t unit_visit_of(std::uint64_t unit) const noexcept {
+    return unit_visit_of_placed(placed_unit(unit));
   }
 
   // 去掉 pivot 位:低位不变、高位右移一位。配对组先规范化到代表组
@@ -328,11 +363,12 @@ struct StageSchedule {
 
   int executor(std::uint64_t group) const noexcept {
     const std::uint64_t base = pair ? pair_index(group) : group;
+    const std::uint64_t placed = placed_unit(base);
     const auto r = static_cast<std::uint64_t>(ranks);
     if (!is_hierarchical()) {
-      return static_cast<int>((base + static_cast<std::uint64_t>(shift)) % r);
+      return static_cast<int>((placed + static_cast<std::uint64_t>(shift)) % r);
     }
-    const auto s = unit_visit_of(base) % r;
+    const auto s = unit_visit_of_placed(placed) % r;
     const auto shifted = (s + static_cast<std::uint64_t>(shift)) % r;
     return use_topology_slots()
                ? topology->slot_to_rank[static_cast<std::size_t>(shifted)]
@@ -412,16 +448,16 @@ struct StageSchedule {
   // 本 rank 的先行组序号(质量切片下标基数):普通为同残差类先行数=floor(g/R)
   // (与 shift 无关);配对为 2*(已完成先行 chunk 数)+phase。
   std::uint64_t local_ordinal(std::uint64_t group) const noexcept {
-    if (!is_hierarchical()) {
-      if (pair) {
-        return 2 * (pair_index(group) / static_cast<std::uint64_t>(ranks)) +
-               (is_mate(group) ? 1 : 0);
-      }
-      return group / static_cast<std::uint64_t>(ranks);
-    }
     const auto r = static_cast<std::uint64_t>(ranks);
     const auto base = pair ? pair_index(group) : group;
-    const auto t = unit_visit_of(base) / r;
+    const auto placed = placed_unit(base);
+    if (!is_hierarchical()) {
+      if (pair) {
+        return 2 * (placed / r) + (is_mate(group) ? 1 : 0);
+      }
+      return placed / r;
+    }
+    const auto t = unit_visit_of_placed(placed) / r;
     return pair ? (2 * t + (is_mate(group) ? 1 : 0)) : t;
   }
 };

@@ -20,6 +20,15 @@ namespace compqsim {
 class CompressedState;
 class StageDistribution;
 
+// Unified owner-lifetime predicate across all five (source, owner_dst,
+// alias_dst) combinations. When true the source registers one owner read in
+// SourceRetirement (local consumption or an independent remote send releases
+// it); when false (alias_dst == owner_dst != source) the first touch sends the
+// owner once and the receiver caches it for reuse.
+inline bool needs_alias_ref(int source, int owner_dst, int alias_dst) noexcept {
+  return alias_dst == source || alias_dst != owner_dst;
+}
+
 class SourceRetirement {
  public:
   // alias_table, when given, lists only locally served (alias, owner) reads.

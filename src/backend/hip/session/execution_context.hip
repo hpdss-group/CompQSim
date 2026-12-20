@@ -185,7 +185,7 @@ NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
   const std::size_t base_batch_blocks =
       std::max<std::size_t>(1, backend::hip::PlanarCodec::kBaseBatchBlocks / chunk_count);
   const auto profile = context_planning::estimate_context_profile(
-      options, block, base_batch_blocks, norm_audit, 1, nullptr);
+      options, block, base_batch_blocks, norm_audit, 1);
   const auto fixed = profile.device_bytes(false) - profile.workspace_bytes;
   return {room > fixed ? room - fixed : 0,
           backend::hip::orbit_alias::Trial::estimate_device_bytes(
@@ -195,10 +195,9 @@ NativePlanLimits native_plan_limits(const Options& options, bool norm_audit) {
 
 ContextMemoryEstimate estimate_context_memory(
     const Options& options, const ExecutionPlan& plan,
-    const ContextMemorySnapshot& snapshot, bool norm_audit,
-    const std::vector<pauli_orbit::Mask>* orbit_masks) {
+    const ContextMemorySnapshot& snapshot, bool norm_audit) {
   const auto allocation = select_context_allocation(
-      options, plan, context_geometry(plan), norm_audit, snapshot.rank_count, orbit_masks,
+      options, plan, context_geometry(plan), norm_audit, snapshot.rank_count,
       [&](std::uint64_t total) { return total <= snapshot.device_room_bytes; },
       [&](std::uint64_t total) { return total <= snapshot.host_room_bytes; });
   ContextMemoryEstimate result;
@@ -210,10 +209,9 @@ ContextMemoryEstimate estimate_context_memory(
 std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
     const std::vector<compression::TemplateHintRecipe>& template_hints,
-    const compression::RuntimeSwitches& runtime_switches, std::size_t rank_count,
-    const std::vector<pauli_orbit::Mask>* orbit_masks) {
+    const compression::RuntimeSwitches& runtime_switches, std::size_t rank_count) {
   return std::make_unique<HipExecutionContext>(
-      options, plan, template_hints, runtime_switches, rank_count, orbit_masks);
+      options, plan, template_hints, runtime_switches, rank_count);
 }
 
 std::unique_ptr<QueryContext> create_query_context(const Options& options,

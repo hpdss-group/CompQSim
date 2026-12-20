@@ -41,13 +41,6 @@ struct StagePacketTotals {
   }
 };
 
-// 定向 owner 取包(每 (owner, requester) 对至多一份,holder 直发):
-// 集体 begin() 的发送意图由各 rank 从同一请求序列导出,调用序恒匹配。
-std::vector<compression::CompressedBlock> fetch_owner_blocks(
-    CompressedState& source_state, const StageDistribution& distribution, int me,
-    communication::BlockExchange& exchange,
-    const std::vector<std::pair<BlockId, int>>& requests);
-
 // Stage 起始别名表(每 Native R>1 stage 按目标 rank 路由相关记录,空表也走集体)。
 std::vector<orbit_alias_table::Record> build_alias_table(
     CompressedState& state, const StageDistribution& current,
@@ -71,6 +64,7 @@ struct StageRunContext {
   const pauli_orbit::StageScheduleDecision& decision;
   const OwnerRegistry* registry = nullptr;
   const std::vector<std::pair<BlockId, BlockId>>* alias_table = nullptr;
+  const StageAliasPlan* alias_plan = nullptr;
   const char* trace_path = nullptr;
 };
 

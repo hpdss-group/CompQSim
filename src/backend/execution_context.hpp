@@ -173,9 +173,13 @@ class ExecutionContext : public QueryContext {
       const compression::CompressedBlock* const* = nullptr) {
     return 0;
   }
-  // Aliases created in an earlier stage keep their owner packet in
-  // this context until the aliases are consumed by the next stage.
+  // First-touch owner transfers cache their packets in this context until the
+  // last actual read of (owner, me) completes. Pointer stability is guaranteed
+  // across insertions/releases of other owners; release only after all GPU
+  // reload/group work consuming the payload has completed.
   virtual void replace_remote_alias_owners(std::vector<compression::CompressedBlock>) {}
+  virtual void store_remote_alias_owner(compression::CompressedBlock) {}
+  virtual void release_remote_alias_owner(BlockId) {}
   virtual const compression::CompressedBlock* remote_alias_owner(BlockId) const {
     return nullptr;
   }
@@ -212,8 +216,7 @@ std::unique_ptr<ExecutionContext> create_execution_context(
     const Options& options, const ExecutionPlan& plan,
     const std::vector<compression::TemplateHintRecipe>& template_hints,
     const compression::RuntimeSwitches& runtime_switches,
-    std::size_t rank_count = 1,
-    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr);
+    std::size_t rank_count = 1);
 
 // 查询用最小上下文工厂:工作集 = 单块(结果查询延迟创建,不借用已销毁
 // Runtime 的资源)。链接期选择语义同上。
@@ -240,8 +243,7 @@ struct ContextMemorySnapshot {
 };
 ContextMemoryEstimate estimate_context_memory(
     const Options& options, const ExecutionPlan& plan,
-    const ContextMemorySnapshot& snapshot, bool norm_audit = false,
-    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr);
+    const ContextMemorySnapshot& snapshot, bool norm_audit = false);
 
 // 可见设备数(HIP 构建来自 hipGetDeviceCount;stub 返回 0)。设备绑定
 // 在进入执行/查询上下文前经 resolve_device_id 一次性解析。

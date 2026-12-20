@@ -17,10 +17,29 @@
 
 #include "compqsim/circuit.hpp"
 #include "core/layout.hpp"
+#include "core/schedule_math.hpp"
 
 namespace compqsim {
 
 inline constexpr unsigned kDefaultGroupQubits = 22;
+
+// Alias optimization scope. kOff disables both within-group and cross-group
+// orbit aliases; kWithinGroupOnly allows only same-group partner aliases;
+// kFull additionally admits cross-group pairing when the stage geometry is
+// eligible. The resolved mode is part of the plan contract and startup digest.
+enum class AliasMode : std::uint8_t { kOff = 0, kWithinGroupOnly = 1, kFull = 2 };
+
+// Per-stage schedule decision: execution geometry (group/pair placement and
+// access order) plus the orbit trial parameters. This is the single source of
+// truth shared by the planner, cost model, memory reservation, startup digest,
+// and execution driver.
+struct StageScheduleDecision {
+  StageSchedule schedule;
+  std::uint64_t slot_xor = 0;
+  std::uint64_t local_xor = 0;
+  std::uint64_t block_xor = 0;  // flip >> b (block-level XOR locating the owner block)
+  bool trial_active = false;
+};
 
 // Automatic is for unpriced plans. The native planner resolves this once
 // against the common capacity, before ranks create their private contexts.
@@ -33,6 +52,7 @@ struct PlanConfig {
   std::uint32_t block_qubits = 0;  // persistent block width b
   std::uint32_t group_qubits = 0;  // working-set width cap b+|inner|
   WorkspaceMode workspace = WorkspaceMode::kAuto;
+  AliasMode alias_mode = AliasMode::kFull;
 };
 
 // select_bits 哨兵:该槽不引用任何 Outer 位。
@@ -75,6 +95,9 @@ struct ExecutionPlan {
   PlanConfig config;
   StateLayout layout;
   std::vector<Stage> stages;
+  // One decision per stage, aligned with `stages` (required; plan() always
+  // fills it. Hand-built plans must call build_stage_decisions themselves).
+  std::vector<StageScheduleDecision> stage_decisions;
 };
 
 // Shared by the first-run cost model and the context allocator. The first

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 #include "compqsim/circuit.hpp"
 #include "compqsim/options.hpp"
@@ -36,7 +37,8 @@ PlanConfig resolve_plan_config(const Options& options, std::size_t num_qubits);
 // Barrier references are assigned only after choosing the final partition.
 using PlanCost = std::function<double(const ExecutionPlan&)>;
 ExecutionPlan plan(const Circuit& circuit, const Options& options, int ranks,
-                   const PlanCost& objective = {}, unsigned automatic_cap = 0);
+                   const PlanCost& objective = {}, unsigned automatic_cap = 0,
+                   const std::shared_ptr<const ClusterTopology>& topology = nullptr);
 
 // 生成期验证(持原始 Circuit):全部非 I 门恰被一个 StageOp 覆盖
 // (对照 Circuit 与 orig_index)、区间覆盖 [0, ops.size())、门语义与

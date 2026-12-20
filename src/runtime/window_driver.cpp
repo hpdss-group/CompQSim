@@ -107,7 +107,6 @@ compression::StageQuality reduce_quality(const std::vector<compression::BlockQua
 
 using window_detail::StageMode;
 using window_detail::build_alias_table;
-using window_detail::fetch_owner_blocks;
 using window_detail::run_window_pipeline;
 using window_detail::StageRunContext;
 
@@ -135,19 +134,20 @@ StagePreparation prepare_stage(
     const ExecutionPlan& plan, std::size_t si, int R,
     int me, bool native_codec, const compression::ErrorController& controller,
     const Options& options,
-    const pauli_orbit::Mask& orbit_mask, ExecutorPolicy policy,
-    std::chrono::steady_clock::time_point& stage_start,
-    const std::shared_ptr<const ClusterTopology>& topology,
-    PlacementMode placement = PlacementMode::kFlat) {
+    const pauli_orbit::StageScheduleDecision& planned_decision,
+    std::chrono::steady_clock::time_point& stage_start) {
   const Stage& stage = plan.stages[si];
   const std::uint32_t b = plan.layout.block_qubits;
   StagePreparation prepared;
   auto& proposal = prepared.proposal;
   proposal = native_codec ? controller.proposal() : compression::TrialProposal{};
-  // 调度决策全模式恒计算(分布与切片几何需要);Trial 仅 NativeLossy 允许。
-  prepared.decision = pauli_orbit::decide_stage_schedule(
-      plan.layout, stage.inner, orbit_mask, R, policy,
-      native_codec && !proposal.exact, topology, placement);
+  // Unique decision source: the plan owns the stage geometry/access schedule;
+  // runtime only lowers trial_active when the codec is exact or the certified
+  // envelope falls back to exact below.
+  prepared.decision = planned_decision;
+  if (!native_codec || proposal.exact) prepared.decision.trial_active = false;
+  if (prepared.decision.schedule.ranks != R)
+    throw std::invalid_argument("compqsim: plan stage decision rank count mismatch");
   // Probe the certified stage quote before mode selection. When the
   // envelope cannot be constructed at this budget, run the exact stage
   // instead: delta (the cumulative loss limit) is retained and only tau is
@@ -177,12 +177,12 @@ StagePreparation prepare_stage(
           options.fidelity_error_budget, controller, proposal, plan.stages.size(),
           prepared.stage_numeric_bound);
       if (!prepared.stage_offers) {
+        // Exact fallback closes only the trial switch; placement/access
+        // geometry and the reserved alias workspace remain unchanged.
         prepared.exact_fallback = true;
         proposal.exact = true;
         proposal.tau = 0.0;
-        prepared.decision = pauli_orbit::decide_stage_schedule(
-            plan.layout, stage.inner, orbit_mask, R, policy, false, topology,
-            placement);
+        prepared.decision.trial_active = false;
         prepared.stage_bmax =
             stage_block_bound(plan.layout, stage.inner, prepared.decision.schedule);
         prepared.stage_numeric_bound =
@@ -371,10 +371,10 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
   compression::ErrorController controller(native_codec ? options.fidelity_error_budget : 0.,
                                           plan.stages.size(), options.fidelity_strategy);
 
-  const auto raw_topology = communication::session_topology();
-  const auto stage_topology =
-      (raw_topology && raw_topology->ranks == R) ? raw_topology : nullptr;
-  std::uint64_t prior_inner = 0;
+  // Unique decision source: plan.stage_decisions (validate_plan_for_execute
+  // above requires one per stage; plan() binds the session topology there).
+  const std::vector<pauli_orbit::StageScheduleDecision>& stage_decisions =
+      plan.stage_decisions;
 
   for (std::size_t si = 0; si < plan.stages.size(); ++si) {
     const float input_reconstruction_gain = state.reconstruction_gain();
@@ -393,22 +393,19 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     //   2 distributed per-peer alias routing (build_alias_table;
     //     collective even when this rank's table is empty, Native
     //     multi-rank stages only)
-    //   3 local pricing + reservation (price_stage_owners, then the
-    //     candidate/begin-stage checks inside the reservation try below)
+    //   3 local pricing + reservation (candidate/begin-stage checks inside
+    //     the reservation try below; window admission now prices first-visit
+    //     owner transfers together with ordinary inputs)
     //   4 coordination reduction (the reservation allreduce_and, as before)
-    //   5 on-demand owner fetch (exchange, only with remote requests)
-    //   6 window execution (run_window_pipeline) and stage commit
+    //   5 window execution (run_window_pipeline) including first-touch owner
+    //     transfers in the unified window exchange, then stage commit
     //     (commit_stage quality/audit/count reductions, unchanged)
-    std::uint64_t stage_inner_mask = 0;
-    for (auto bit : stage.inner) stage_inner_mask |= std::uint64_t{1} << bit;
-    const std::uint64_t stage_outer_mask =
-        ((std::uint64_t{1} << plan.layout.num_qubits) - (std::uint64_t{1} << b)) &
-        ~stage_inner_mask;
-    const PlacementMode placement =
-        select_stage_placement(stage_outer_mask, prior_inner, R, stage_topology.get());
+    auto planned_decision = stage_decisions[si];
+    planned_decision.schedule.shift =
+        scheduler.policy() == ExecutorPolicy::kRoundRobinShifted ? 1 : 0;
     StagePreparation prepared = prepare_stage(
-        plan, si, R, me, native_codec, controller, options, orbit_mask,
-        scheduler.policy(), stage_start, stage_topology, placement);
+        plan, si, R, me, native_codec, controller, options, planned_decision,
+        stage_start);
     auto next_distribution =
         StageDistribution(plan.layout, stage.inner, prepared.decision.schedule);
     auto& proposal = prepared.proposal;
@@ -420,28 +417,19 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     const auto& stage_numeric_bound = prepared.stage_numeric_bound;
     const StageMode mode = prepared.mode;
     const auto& decision = prepared.decision;
-    // Phase 2+3 (alias routing/pricing): the executor of an alias block's
-    // group this stage reloads it, so each remote owner is fetched only to
-    // that rank. The fetch itself happens in phase 5 after the reservation
-    // reduction succeeds; the owner host increment (new receive
-    // leases + frames coexist with still-held previous owners until
-    // replacement) is priced here (locally) and folded into the phase-4
-    // reservation instead of adding a new collective. 请求同时登记为
-    // owner_registry,供本阶段普通窗口输入去重复用同一副本。
+    // Phase 2 (alias routing): the stage-start route record (29 B per alias)
+    // is routed once to the owner source and alias destination. Owner packets
+    // are transferred on first visit inside the unified window exchange and
+    // kAlias metadata is synthesized locally at the destination; needs_ref
+    // entries gate source retirement through SourceRetirement.
     std::vector<std::pair<BlockId, BlockId>> alias_table_refs;
-    std::vector<std::pair<BlockId, int>> stage_owner_requests;
-    OwnerRegistry owner_registry;
-    std::string stage_owner_error;
-    std::uint64_t stage_owner_increment = 0;
-    if (mode != StageMode::kRaw && R > 1) {
+    StageAliasPlan alias_plan;
+    const bool alias_metadata_routed = mode != StageMode::kRaw && R > 1;
+    if (alias_metadata_routed) {
       const auto alias_table = build_alias_table(state, current, next_distribution);
-      StageOwnerPricing pricing = price_stage_owners(
-          alias_table, current, next_distribution, state, options, plan.layout, me);
-      alias_table_refs = std::move(pricing.local_refs);
-      stage_owner_requests = std::move(pricing.requests);
-      owner_registry = std::move(pricing.registry);
-      stage_owner_increment = pricing.increment;
-      stage_owner_error = std::move(pricing.error);
+      alias_plan = build_stage_alias_plan(alias_table, current, next_distribution, it,
+                                          decision.schedule, me);
+      alias_table_refs = alias_plan.retirement_refs;
     }
     compression::NumericBound stage_bound;
     std::unique_ptr<CompressedState> candidate;
@@ -450,8 +438,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
                                                     communication::allocate_run_id());
       std::string reservation_error;
       try {
-        if (!stage_owner_error.empty())
-          throw std::logic_error(stage_owner_error);
         if (!stage_bound_error.empty())
           throw std::logic_error(stage_bound_error);
         const std::uint64_t max_held = next_distribution.schedule().max_held_groups() * bpg;
@@ -476,8 +462,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
           stage_config.amplitudes = plan.layout.num_blocks() * plan.layout.block_amplitudes();
         }
         context.begin_compression_stage(stage_config);
-        if (!stage_owner_fetch_admissible(stage_owner_increment, options))
-          throw std::logic_error("alias owner fetch exceeds the host budget");
         if (!proposal.exact && !context.certified_stage_limits())
           throw std::logic_error("guarded stage was not initialized before window publication");
       } catch (const std::exception& error) {
@@ -490,15 +474,7 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
       }
     }
     CompressedState& destination = mode != StageMode::kRaw ? *candidate : state;
-    // Phase 5: on-demand remote owner fetch (exchange collective; every
-    // rank enters begin() with the same derived request list).
-    if (mode != StageMode::kRaw && R > 1) {
-      std::vector<compression::CompressedBlock> owners;
-      if (!communication::allreduce_and(stage_owner_requests.empty()))
-        owners = fetch_owner_blocks(state, current, me, exchange, stage_owner_requests);
-      for (const auto& owner : owners) stats.transfer_payload_bytes += owner.meta.payload_len;
-      context.replace_remote_alias_owners(std::move(owners));
-    }
+    if (mode != StageMode::kRaw) context.replace_remote_alias_owners({});
     const auto native_before = stats.native_compress_calls;
     const auto native_planes_before = stats.native_planes;
     const auto comp_before = stats.codec_compress_ms;
@@ -513,9 +489,9 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     }
     // Phase 6: window execution, then the stage commit reductions below.
     StageRunContext run_ctx{prep, current, state, destination, options, context, exchange,
-                            scheduler, si, mode, decision,
-                            mode != StageMode::kRaw && R > 1 ? &owner_registry : nullptr,
-                            mode != StageMode::kRaw && R > 1 ? &alias_table_refs : nullptr,
+                            scheduler, si, mode, decision, nullptr,
+                            alias_metadata_routed ? &alias_table_refs : nullptr,
+                            alias_metadata_routed ? &alias_plan : nullptr,
                             trace_path};
     const auto packet_totals = run_window_pipeline(it, run_ctx);
 
@@ -538,7 +514,6 @@ StageDistribution execute_distributed(const ExecutionPlan& plan, CompressedState
     if (stage_capture) stage_capture(stage_capture_user, si, state);
     current = std::move(next_distribution);
     if constexpr (kProfiling) stats.stages++;
-    prior_inner |= stage_inner_mask;
   }
 
   if constexpr (kProfiling) {

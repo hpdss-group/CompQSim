@@ -34,6 +34,7 @@ struct ContextMemoryProfile {
   std::uint64_t pinned_host_bytes = 0;
   std::uint64_t diagnostic_device_bytes = 0;
   std::uint64_t alias_device_bytes = 0;
+  std::uint64_t alias_host_bytes = 0;
   std::uint64_t alias_reload_bytes = 0;
   std::size_t alias_blocks = 0;       // 解码/快照存储容量(块数)
   std::size_t alias_slots = 0;        // 比较/测量元数据容量(最大组槽数)
@@ -45,7 +46,8 @@ struct ContextMemoryProfile {
         alias_device_bytes + alias_reload_bytes;
   }
   std::uint64_t host_bytes() const {
-    return pinned_host_bytes + codec_host_bytes + structure_host_bytes;
+    return pinned_host_bytes + codec_host_bytes + structure_host_bytes +
+           alias_host_bytes;
   }
 };
 
@@ -87,8 +89,7 @@ inline constexpr std::uint64_t staging_slot_bytes(std::uint64_t raw_block_bytes)
 
 inline ContextMemoryProfile estimate_context_profile(
     const Options& options, const ExecutionPlan& plan, std::size_t batch_width,
-    bool norm_audit, std::size_t rank_count = 1,
-    const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr) {
+    bool norm_audit, std::size_t rank_count = 1) {
   ContextMemoryProfile profile;
   const auto workspace_layout = workspace_layout_for_options(options);
   const auto geometry = context_geometry(plan);
@@ -111,13 +112,16 @@ inline ContextMemoryProfile estimate_context_profile(
             : 0;
     const std::size_t scratch =
         std::max({batch_width, structure_cap, std::size_t{1}});
-    const auto alias = pauli_orbit::alias_workspace_requirement(plan, geometry.workspace, rank_count, orbit_masks, scratch);
+    const auto alias = pauli_orbit::alias_workspace_requirement(
+        plan, plan.stage_decisions, geometry.workspace, scratch);
     profile.alias_blocks = alias.storage_blocks;
     profile.alias_slots = alias.slots;
     profile.alias_owner_snapshot = alias.owner_snapshot;
     profile.alias_device_bytes = backend::hip::orbit_alias::Trial::estimate_device_bytes(
         profile.alias_slots, profile.alias_blocks,
         static_cast<std::size_t>(block_amplitudes));
+    profile.alias_host_bytes = backend::hip::orbit_alias::Trial::estimate_host_bytes(
+        profile.alias_slots, static_cast<std::size_t>(block_amplitudes));
     if (batch_width >= 2 && alias.reload_blocks) {
       const auto reload_blocks = std::min<std::size_t>(alias.reload_blocks, batch_width);
       profile.alias_reload_bytes =
@@ -152,7 +156,7 @@ struct ContextAllocation {
 template <class FitsDevice, class FitsHost>
 inline ContextAllocation select_context_allocation(
     const Options& options, const ExecutionPlan& plan, const ContextGeometry& geometry,
-    bool norm_audit, std::size_t ranks, const std::vector<pauli_orbit::Mask>* orbit_masks,
+    bool norm_audit, std::size_t ranks,
     FitsDevice fits_device, FitsHost fits_host) {
   const bool lossy = (options.codec == "native");
   const bool controlled = lossy && options.fidelity_error_budget > 0.0;
@@ -165,7 +169,7 @@ inline ContextAllocation select_context_allocation(
   if (mode == WorkspaceMode::kPipeline) {
     const auto fits_pipeline = [&](std::size_t width) {
       const auto profile = estimate_context_profile(
-          options, plan, width, norm_audit, ranks, orbit_masks);
+          options, plan, width, norm_audit, ranks);
       const auto base = profile.device_bytes(false);
       return profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
              fits_device(base + profile.workspace_bytes) &&
@@ -175,7 +179,7 @@ inline ContextAllocation select_context_allocation(
         lossy, options.fidelity_error_budget, geometry.block_amplitudes,
         geometry.ws_amplitudes, fits_pipeline);
     const auto profile = estimate_context_profile(
-        options, plan, width, norm_audit, ranks, orbit_masks);
+        options, plan, width, norm_audit, ranks);
     const auto base = profile.device_bytes(false);
     const bool second =
         profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base &&
@@ -187,14 +191,14 @@ inline ContextAllocation select_context_allocation(
 
   const auto fits_single = [&](std::size_t width) {
     const auto profile = estimate_context_profile(
-        options, plan, width, norm_audit, ranks, orbit_masks);
+        options, plan, width, norm_audit, ranks);
     return fits_device(profile.device_bytes(false)) && fits_host(profile.host_bytes());
   };
   const std::size_t width = select_batch_width_for(
       lossy, options.fidelity_error_budget, geometry.block_amplitudes,
       geometry.ws_amplitudes, fits_single);
   const auto profile = estimate_context_profile(
-      options, plan, width, norm_audit, ranks, orbit_masks);
+      options, plan, width, norm_audit, ranks);
   const auto base = profile.device_bytes(false);
   const bool second =
       overlap &&
@@ -204,7 +208,7 @@ inline ContextAllocation select_context_allocation(
   if (overlap && !second && width > backend::hip::PlanarCodec::kBaseBatchBlocks) {
     const std::size_t base_width = backend::hip::PlanarCodec::kBaseBatchBlocks;
     const auto base_profile = estimate_context_profile(
-        options, plan, base_width, norm_audit, ranks, orbit_masks);
+        options, plan, base_width, norm_audit, ranks);
     const auto base_dev = base_profile.device_bytes(false);
     if (base_profile.workspace_bytes <= std::numeric_limits<std::uint64_t>::max() - base_dev &&
         fits_device(base_dev + base_profile.workspace_bytes) &&

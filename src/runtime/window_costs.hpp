@@ -38,11 +38,60 @@ struct OwnerRegistryHash {
 };
 using OwnerRegistry = std::unordered_set<std::pair<BlockId, int>, OwnerRegistryHash>;
 
+struct OwnerTransferEvent {
+  BlockId owner = 0;
+  int source = 0;
+  int dst = 0;
+  std::uint64_t trigger_visit = 0;
+};
+
+// Rank-local view of the stage alias table. First-touch owner transfers are
+// triggered by the first window visiting the owner/alias group; routed kAlias
+// metadata is synthesized locally at the destination from the 29-byte stage
+// routing record, avoiding a repeated 41-byte window envelope.
+struct StageAliasPlan {
+  // Source rank: (alias, owner) pairs that register an owner read with
+  // SourceRetirement (needs_alias_ref == true).
+  std::vector<std::pair<BlockId, BlockId>> retirement_refs;
+  // Destination rank: alias id -> routed record for local kAlias synthesis.
+  std::unordered_map<BlockId, orbit_alias_table::Record> alias_metadata;
+  // Unique first-touch owner transfer events relevant to this rank, sorted
+  // by trigger_visit so per-window queries are a binary range scan.
+  std::vector<OwnerTransferEvent> owner_events;
+  // (owner, dst) keys whose received payload must be cached as remote alias
+  // owner data on dst.
+  std::unordered_set<std::pair<BlockId, int>, OwnerRegistryHash> cache_targets;
+  // Destination rank: (last visit reading each cached owner, owner) sorted
+  // by visit ascending (including its own group read when owner_dst == me).
+  // The pipeline releases owners with a monotone cursor over this vector.
+  std::vector<std::pair<std::uint64_t, BlockId>> cached_owner_last_reads;
+
+  bool caches_owner_on(BlockId owner, int dst) const {
+    return cache_targets.count({owner, dst}) != 0;
+  }
+  std::vector<OwnerTransferEvent> transfers_in_window(
+      std::uint64_t visit_begin, std::uint64_t visit_end,
+      const OwnerRegistry* delivered, int me) const;
+};
+
+struct WindowTransfer {
+  BlockId id = 0;
+  int dst = 0;
+  bool owner_cache = false;      // destination caches this packet as alias owner
+  bool local_synthesis = false;  // destination synthesizes kAlias metadata locally
+};
+
 struct WindowFlow {
   std::uint64_t expected_arrivals = 0;  // executor 角色:线格式到达的输入块数
   std::vector<communication::OutboundBlocks> outbound;  // 旧持有者 → executor
   std::vector<BlockId> sent_ids;  // 我作为旧持有者发出的块(发送完成后撤销)
   std::set<BlockId> local_input_ids;  // 源与 executor 都是我(不经线格式)
+  // Unified (BlockId, dst) deduplicated transfer plan consumed by pricing,
+  // exchange execution and lifetime management.
+  std::vector<WindowTransfer> transfers;
+  std::vector<BlockId> owner_arrival_ids;   // wire arrivals cached as owners
+  std::vector<BlockId> synthesized_alias_ids;  // local metadata synthesis
+  std::vector<std::pair<BlockId, int>> delivered_owner_keys;  // first-visit deliveries
 };
 
 // Stage 级本地索引(仅含本 rank 持有或须由本 rank 退休的块,O(num_blocks / R)):
@@ -73,11 +122,17 @@ struct StageLocalIndex {
 // 输入交换的发送意图与流量对价(单计数):到达核对以 expected_arrivals
 // 与交换后块数一致为准;发送意图持有指向本地持有块的非拥有指针,
 // begin() 打包即拷贝;发送完成的块随后撤销(最后一次使用之后)。
+StageAliasPlan build_stage_alias_plan(
+    const std::vector<orbit_alias_table::Record>& alias_table,
+    const StageDistribution& current, const StageDistribution& next,
+    const BlockGroupIterator& it, const StageSchedule& schedule, int me);
+
 WindowFlow plan_input_flow(const BlockGroupIterator& it, const WindowSchedule& window,
                            const StageDistribution& source, CompressedState& state,
                            std::uint64_t bpg, int me,
                            const OwnerRegistry* registry = nullptr,
-                           const StageLocalIndex* local_index = nullptr);
+                           const StageLocalIndex* local_index = nullptr,
+                           const StageAliasPlan* alias_plan = nullptr);
 
 // 单个阶段起始 owner 传输的峰值增量(共用口径):接收侧帧载荷与解包租约同时
 // 存活至 complete(),计 payload + round(payload) + envelope;发送侧
@@ -94,7 +149,8 @@ std::vector<std::uint64_t> transient_footprints(
     const StageDistribution& source, const CompressedState& state,
     std::uint64_t bpg, std::uint64_t capacity_bound,
     int me, const OwnerRegistry* registry = nullptr,
-    const StageLocalIndex* local_index = nullptr);
+    const StageLocalIndex* local_index = nullptr,
+    const StageAliasPlan* alias_plan = nullptr);
 
 struct PersistentPrefixCost {
   // 执行期峰值必须容纳的新输出载荷完整块数与单块取整容量。新输出在旧块
@@ -111,7 +167,8 @@ std::vector<PersistentPrefixCost> persistent_prefix_costs(
     std::uint64_t capacity_bound, int me, bool transactional,
     std::uint64_t pending_payload, std::uint64_t pending_meta,
     const OwnerRegistry* registry = nullptr,
-    const StageLocalIndex* local_index = nullptr);
+    const StageLocalIndex* local_index = nullptr,
+    const StageAliasPlan* alias_plan = nullptr);
 
 // Host 余量:预算为 0 时不限(返回 ∞),否则 max(预算-当前占用, 0)。
 // 准入预检/权威复核/取包计价同口径共用。
@@ -121,10 +178,6 @@ std::uint64_t host_room_bytes(const Options& options);
 // 块数,剩余块必须在 Host 余量内(设备先行、溢出 Host 的可完成路径;
 // Host 预算 0 = 不限)。上界在准入时点一次确定。
 bool persistent_admissible(const PersistentPrefixCost& cost, const Options& options);
-
-// 阶段起始 owner 取包的权威复核:质量缓冲预订后以当前 Host 占用检查
-// 取包峰值增量是否仍在余量内(与取包前的预检合并判断,非两次独立通过)。
-bool stage_owner_fetch_admissible(std::uint64_t increment, const Options& options);
 
 // 纯本地准入计算(无集体、无 trace):瞬态最长可容纳前缀 → 持久前缀
 // 截断 → 预取共存判定。集体决定(MIN/AND)留在 admit_window;本函数可
@@ -150,26 +203,10 @@ struct AdmissionInputs {
   std::uint64_t pending_meta = 0;
   const OwnerRegistry* registry = nullptr;
   const StageLocalIndex* local_index = nullptr;
+  const StageAliasPlan* alias_plan = nullptr;
 };
 
 LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,
                                const AdmissionInputs& in);
-
-// 阶段起始跨卡 owner 计价(纯本地计算):别名表分类为本地引用(执行者
-// 本地读 owner 源态)与远程请求(定向取回),并核算远程取回的新租约+帧
-// 共存增量与 Host 预算 room 的判定。取包本身与预订集体仍由驱动在原
-// 时点执行,本函数不发起交换。
-struct StageOwnerPricing {
-  std::vector<std::pair<BlockId, BlockId>> local_refs;
-  std::vector<std::pair<BlockId, int>> requests;
-  OwnerRegistry registry;  // 去重后的 (owner, dest) 登记,与 requests 同源同内容
-  std::uint64_t increment = 0;
-  std::string error;
-};
-
-StageOwnerPricing price_stage_owners(
-    const std::vector<orbit_alias_table::Record>& alias_table,
-    const StageDistribution& current, const StageDistribution& next, const CompressedState& state,
-    const Options& options, const StateLayout& layout, int me);
 
 }  // namespace compqsim

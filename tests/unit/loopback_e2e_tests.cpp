@@ -184,6 +184,14 @@ TEST_CASE("loopback sharding invariant: shards exactly partition the block space
   }
 }
 
+TEST_CASE("ExchangeOperation::completed is a local no-wire operation", "[loopback][exchange]") {
+  comm::ExchangeOperation op = comm::ExchangeOperation::completed();
+  CHECK(op.poll());
+  CHECK_FALSE(op.complete_may_block());
+  CHECK(op.complete().empty());
+  CHECK_THROWS_AS(op.complete(), std::invalid_argument);
+}
+
 TEST_CASE("loopback detects protocol misuse", "[loopback]") {
   LoopbackNetwork net(3, {}, &loopback_port);
   cf::CompressedBlock block = raw_block(1, std::byte{1}, 32);

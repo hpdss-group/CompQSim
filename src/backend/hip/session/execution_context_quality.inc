@@ -16,18 +16,20 @@
 
   void replace_remote_alias_owners(
       std::vector<compression::CompressedBlock> owners) override {
-    remote_alias_owners_ = std::move(owners);
-    // 同步只读索引(id -> 下标,首次出现优先,与此前线性首匹配一致);
-    // 向量本体在下次替换前不变,指针返回仍指向向量元素。
-    remote_alias_owner_index_.clear();
-    remote_alias_owner_index_.reserve(remote_alias_owners_.size());
-    for (std::size_t i = 0; i < remote_alias_owners_.size(); ++i)
-      remote_alias_owner_index_.emplace(remote_alias_owners_[i].id, i);
+    remote_alias_owners_.clear();
+    for (auto& owner : owners)
+      remote_alias_owners_.insert_or_assign(owner.id, std::move(owner));
+  }
+  void store_remote_alias_owner(compression::CompressedBlock owner) override {
+    const BlockId id = owner.id;
+    remote_alias_owners_.insert_or_assign(id, std::move(owner));
+  }
+  void release_remote_alias_owner(BlockId id) override {
+    remote_alias_owners_.erase(id);
   }
   const compression::CompressedBlock* remote_alias_owner(BlockId id) const override {
-    const auto found = remote_alias_owner_index_.find(id);
-    return found == remote_alias_owner_index_.end() ? nullptr
-                                                    : &remote_alias_owners_[found->second];
+    const auto found = remote_alias_owners_.find(id);
+    return found == remote_alias_owners_.end() ? nullptr : &found->second;
   }
   void observe_orbit_alias_group(std::uint64_t group, const BlockId* ids, std::size_t count) override {
     // 纯检测:预算快照不在此处创建(未启用 alias 的有损组也须建账,

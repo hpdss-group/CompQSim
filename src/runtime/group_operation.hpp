@@ -74,9 +74,9 @@ class GroupOperation {
   // 输出取走(advance 返回 true 后;租约随块转移给调用方)。
   std::vector<compression::CompressedBlock> take_outputs();
 
-  // 质量绑定收口(与 advance 内的 begin_group 成对):恰好一次;
-  // 未 begin(全零跳过经此对象不发生)或已收口时为 no-op。析构对
-  // 仍打开的绑定做安全收口(异常展开路径;契约构建在途析构中止优先)。
+  // 质量绑定收口(与 advance 内的 begin_group 成对):成功路径显式
+  // 调用,提交账本恰好一次;未 begin(全零跳过经此对象不发生)或已收口
+  // 时为 no-op。校验失败时绑定保留给析构取消,不提交余额/窗口计数。
   void end_group();
 
  private:

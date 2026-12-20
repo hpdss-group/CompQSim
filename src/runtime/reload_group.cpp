@@ -43,7 +43,7 @@ std::vector<BlockId> submit_group_reload(
       };
       const auto* owner = resolve_owner(block);
       const auto batch = std::min(inputs.size()-r,context.orbit_alias_batch_width());
-      if (batch > 1 && compression::is_compressed_representation(owner->meta)) {
+      if (batch > 1 && compression::is_batch_reload_representation(owner->meta.representation)) {
         std::vector<const compression::CompressedBlock*> owners{owner};
         std::vector<compression::OrbitAliasParams> aliases{alias};
         for (std::size_t i = 1; i < batch && inputs[r+i]->meta.representation == compqsim::compression::Representation::kAlias; ++i) {
@@ -61,7 +61,7 @@ std::vector<BlockId> submit_group_reload(
         loaded = 1;
       }
     } else {
-      if (compression::is_compressed_representation(block.meta)) {
+      if (compression::is_batch_reload_representation(block.meta.representation)) {
         loaded = context.reload_group_native_bucketed(r, inputs.data()+r, inputs.size()-r);
         if (!loaded) loaded = context.reload_group_native(r, inputs.data()+r, inputs.size()-r);
       }

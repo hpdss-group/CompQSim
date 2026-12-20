@@ -89,6 +89,22 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
   int ipc_ack_tag = detail::kTagIpcAckBase;
   std::vector<int> ipc_sent_peers;  // sorted, deduplicated peers sent IPC1 packets this round
 
+  // Receive buffers carry valid packet bytes only after the posted requests
+  // complete (or when the round posted no MPI requests at all).
+  bool receive_buffers_ready() const noexcept {
+    return !posted_ || requests_done_ || requests.empty();
+  }
+  bool incoming_has_ipc() const noexcept {
+    if (!receive_buffers_ready()) return false;
+    for (const Incoming& in : incoming) {
+      if (ipc_packet_magic_at(in.buffer.data(), in.buffer.size())) return true;
+    }
+    return false;
+  }
+  bool has_ipc_obligations() const noexcept {
+    return !ipc_sent_peers.empty() || incoming_has_ipc();
+  }
+
   // 本轮扩容的发送 slab 回滚(尚无任何对端进入 unpack 打开新 handle
   // 时释放新 slab 并还原旧 slab,避免 retired_ptr 永久残留导致显存
   // 泄漏及对端 IPC 永久禁用)统一经 IpcSlabManager 事务。
@@ -98,7 +114,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
 
   bool complete_may_block() const override {
     if constexpr (kContractChecks) return ex != nullptr && ex->size > 1;
-    return !ipc_sent_peers.empty();
+    return has_ipc_obligations();
   }
 
   std::string ledger_key = "exchange:" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
@@ -196,62 +212,64 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
 
   std::vector<compression::CompressedBlock> unpack_received() {
     std::vector<compression::CompressedBlock> received;
-    if constexpr (kContractChecks) {
-      // 防御:实际到达字节数必须与协商长度一致(不依赖 decode 侧的
-      // 间接症状)。大包按分片到达,逐分片核对后按包汇总。
-      std::vector<std::uint64_t> arrived(incoming.size(), 0);
-      for (std::size_t si = 0; si < segments_.size(); ++si) {
-        const auto& segment = segments_[si];
-        if (!segment.incoming) continue;
-        int actual = 0;
-        if (MPI_Get_count(&statuses_[si], MPI_BYTE, &actual) != MPI_SUCCESS ||
-            actual != segment.length) {
-          throw_exchange("received segment of " + std::to_string(actual) +
-                         " bytes from rank " +
-                         std::to_string(incoming[segment.index].src) +
-                         ", negotiated segment " + std::to_string(segment.length));
-        }
-        arrived[segment.index] += static_cast<std::uint64_t>(actual);
-      }
-      for (std::size_t i = 0; i < incoming.size(); ++i) {
-        if (incoming[i].local) continue;
-        if (arrived[i] != incoming[i].length) {
-          throw_exchange("received " + std::to_string(arrived[i]) + " bytes from rank " +
-                         std::to_string(incoming[i].src) + ", negotiated " +
-                         std::to_string(incoming[i].length));
-        }
-      }
-    }
-    // 解包(按源端点升序、源内保持发送序 —— incoming 已按 (src, 序) 排列)。
-    PayloadTransferPort& port = *ex->port;
-    const bool has_device =
-        ex->cfg.device_id >= 0 && port.device_attached(ex->cfg.device_id);
-
-    // Post 1-byte ack receives for peers we sent IPC1 packets to this round
-    // before doing any local scatter work.
+    const bool has_incoming_ipc = incoming_has_ipc();
+    const bool ipc_obligation = !ipc_sent_peers.empty() || has_incoming_ipc;
+    // Keep the ack receive buffers alive through failure handling: MPI acks
+    // may still be in flight until the protected region aborts the job.
     std::vector<MPI_Request> ack_reqs;
-    std::vector<std::byte> ack_rx_buf(ipc_sent_peers.size());
-    ack_reqs.reserve(ipc_sent_peers.size() + incoming.size());
-    for (std::size_t i = 0; i < ipc_sent_peers.size(); ++i) {
-      MPI_Request req = MPI_REQUEST_NULL;
-      if (MPI_Irecv(&ack_rx_buf[i], 1, MPI_BYTE, ipc_sent_peers[i], ipc_ack_tag, ex->comm,
-                    &req) != MPI_SUCCESS) {
-        fail_job("MPI_Irecv failed while posting IPC ack");
-      }
-      ack_reqs.push_back(req);
-    }
-
-    std::vector<int> ipc_sources_to_ack;
-    bool any_ipc_scatter = false;
-    bool has_incoming_ipc = false;
-    for (const Incoming& in : incoming) {
-      if (ipc_packet_magic_at(in.buffer.data(), in.buffer.size())) {
-        has_incoming_ipc = true;
-        break;
-      }
-    }
+    std::vector<std::byte> ack_rx_buf;
     bool ack_wait_done = false;
     try {
+      if constexpr (kContractChecks) {
+        // 防御:实际到达字节数必须与协商长度一致(不依赖 decode 侧的
+        // 间接症状)。大包按分片到达,逐分片核对后按包汇总。
+        std::vector<std::uint64_t> arrived(incoming.size(), 0);
+        for (std::size_t si = 0; si < segments_.size(); ++si) {
+          const auto& segment = segments_[si];
+          if (!segment.incoming) continue;
+          int actual = 0;
+          if (MPI_Get_count(&statuses_[si], MPI_BYTE, &actual) != MPI_SUCCESS ||
+              actual != segment.length) {
+            throw_exchange("received segment of " + std::to_string(actual) +
+                           " bytes from rank " +
+                           std::to_string(incoming[segment.index].src) +
+                           ", negotiated segment " + std::to_string(segment.length));
+          }
+          arrived[segment.index] += static_cast<std::uint64_t>(actual);
+        }
+        for (std::size_t i = 0; i < incoming.size(); ++i) {
+          if (incoming[i].local) continue;
+          if (arrived[i] != incoming[i].length) {
+            throw_exchange("received " + std::to_string(arrived[i]) + " bytes from rank " +
+                           std::to_string(incoming[i].src) + ", negotiated " +
+                           std::to_string(incoming[i].length));
+          }
+        }
+      }
+      // 解包(按源端点升序、源内保持发送序 —— incoming 已按 (src, 序) 排列)。
+      PayloadTransferPort& port = *ex->port;
+      const bool has_device =
+          ex->cfg.device_id >= 0 && port.device_attached(ex->cfg.device_id);
+
+      // Reserve and post 1-byte ack receives only when this round actually
+      // has IPC obligations; reservation precedes every MPI request post.
+      if (ipc_obligation) {
+        ack_reqs.reserve(ipc_sent_peers.size() + incoming.size());
+      }
+      if (!ipc_sent_peers.empty()) {
+        ack_rx_buf.resize(ipc_sent_peers.size());
+        for (std::size_t i = 0; i < ipc_sent_peers.size(); ++i) {
+          MPI_Request req = MPI_REQUEST_NULL;
+          if (MPI_Irecv(&ack_rx_buf[i], 1, MPI_BYTE, ipc_sent_peers[i], ipc_ack_tag, ex->comm,
+                        &req) != MPI_SUCCESS) {
+            fail_job("MPI_Irecv failed while posting IPC ack");
+          }
+          ack_reqs.push_back(req);
+        }
+      }
+
+      std::vector<int> ipc_sources_to_ack;
+      bool any_ipc_scatter = false;
       for (Incoming& in : incoming) {
         if (!ipc_packet_magic_at(in.buffer.data(), in.buffer.size())) {
           std::vector<compression::CompressedBlock> blocks;
@@ -275,10 +293,12 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         void* rmap_ptr =
             ex->slabs.open_remote(in.src, parsed.handle, parsed.slab_gen);
 
-        std::vector<compression::CompressedBlock> pkt_blocks;
-        pkt_blocks.reserve(parsed.entries.size());
-        std::vector<TransferScatterItem> dev_scatter_items;
-        std::vector<TransferScatterItem> inline_h2d_items;
+        // Store received blocks directly in `received` (declared outside the
+        // protected try) so their payload leases stay alive until failure
+        // handling even when an asynchronous scatter is already in flight.
+        received.reserve(received.size() + parsed.entries.size());
+        std::vector<ScatterItem> dev_scatter_items;
+        std::vector<ScatterItem> inline_h2d_items;
         struct HostSpill {
           std::size_t block_index;
           std::uint64_t slab_offset;
@@ -288,6 +308,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
         for (IpcParsedEntry& entry : parsed.entries) {
           compression::CompressedBlock block = std::move(entry.block);
           const std::uint32_t payload_len = block.meta.payload_len;
+          const std::size_t block_index = received.size();
           if (entry.storage_kind == kIpcKindEmpty) {
             // 无载荷条目:空壳块直接交付。
           } else if (entry.storage_kind == kIpcKindSlab) {
@@ -296,12 +317,12 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
                 payload_len, ex->cfg.device_id, ex->cfg.device_memory_budget_mb);
             if (!handle_dev.null()) {
               block.payload = handle_dev;
-              dev_scatter_items.push_back(TransferScatterItem{
+              dev_scatter_items.push_back(ScatterItem{
                   port.device_write(block.payload, payload_len), entry.slab_offset, payload_len});
             } else {
               block.payload = port.allocate_host_payload(payload_len);
               host_spill_items.push_back(
-                  HostSpill{pkt_blocks.size(), entry.slab_offset, payload_len});
+                  HostSpill{block_index, entry.slab_offset, payload_len});
             }
           } else {  // kIpcKindInlineHost(解析层已校验界)
             compression::validate_host_block_payload(block.meta, entry.inline_payload, payload_len);
@@ -309,7 +330,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
                 payload_len, ex->cfg.device_id, ex->cfg.device_memory_budget_mb);
             if (!handle_dev.null()) {
               block.payload = handle_dev;
-              inline_h2d_items.push_back(TransferScatterItem{
+              inline_h2d_items.push_back(ScatterItem{
                   port.device_write(block.payload, payload_len),
                   static_cast<std::uint64_t>(entry.inline_payload - in.buffer.data()),
                   payload_len});
@@ -319,7 +340,7 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
                           payload_len);
             }
           }
-          pkt_blocks.push_back(std::move(block));
+          received.push_back(std::move(block));
         }
         if (!dev_scatter_items.empty()) {
           port.scatter_d2d(ex->cfg.device_id, rmap_ptr, dev_scatter_items.data(),
@@ -331,21 +352,19 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
           const std::byte* src_ptr =
               static_cast<const std::byte*>(rmap_ptr) + spill.slab_offset;
           std::byte* dst_ptr =
-              port.host_write(pkt_blocks[spill.block_index].payload, spill.payload_len);
-          const TransferGatherItem spill_item{src_ptr, 0, spill.payload_len};
+              port.host_write(received[spill.block_index].payload, spill.payload_len);
+          const GatherItem spill_item{src_ptr, 0, spill.payload_len};
           port.gather_d2h_batch(ex->cfg.device_id, dst_ptr, &spill_item, 1,
                                 ex->scratch_budget());
           compression::validate_host_block_payload(
-              pkt_blocks[spill.block_index].meta,
-              port.host_read(pkt_blocks[spill.block_index].payload, spill.payload_len),
+              received[spill.block_index].meta,
+              port.host_read(received[spill.block_index].payload, spill.payload_len),
               spill.payload_len);
         }
         if (!inline_h2d_items.empty()) {
           port.scatter_h2d_batch(ex->cfg.device_id, in.buffer.data(), inline_h2d_items.data(),
                                  inline_h2d_items.size(), ex->scratch_budget());
         }
-        received.insert(received.end(), std::make_move_iterator(pkt_blocks.begin()),
-                        std::make_move_iterator(pkt_blocks.end()));
         // incoming is sorted by src, so same-src packets are consecutive.
         if (ipc_sources_to_ack.empty() || ipc_sources_to_ack.back() != in.src) {
           ipc_sources_to_ack.push_back(in.src);
@@ -375,12 +394,12 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
       // (and sync_copy_stream above) finished reading the previous generation.
       ex->slabs.release_retired(ipc_sent_peers);
     } catch (...) {
-      // Ack requests may be in flight (or a peer may be waiting for our ack):
+      // A peer may be waiting for our IPC ack (or we still owe/expect acks):
       // unwinding with dangling MPI state is unrecoverable, matching the
-      // protected-region state machine. Plain wire-only failures (no acks
-      // posted, no incoming IPC packet) keep the failed-clean rethrow.
-      if (!ack_wait_done && (!ack_reqs.empty() || has_incoming_ipc)) {
-        fail_job("exception during IPC unpack with ack requests in flight");
+      // protected-region state machine. Plain wire-only failures keep the
+      // failed-clean rethrow.
+      if (ipc_obligation && !ack_wait_done) {
+        fail_job("exception during exchange unpack with IPC obligations outstanding");
       }
       throw;
     }
@@ -421,6 +440,19 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
     //(在途 MPI 请求与接收缓冲不可弃管)—— 诊断后经作业级失败入口
     // 中止,不静默、不带在途请求展开。贴出前(协商/打包阶段失败)保持
     // 原路径:毒化 + 计数兜底 + 契约诊断,允许随后进入作业级失败。
+    if constexpr (kContractChecks) {
+      if (ex->size > 1) {
+        // Every multi-rank contract round ends in a collective readiness
+        // allreduce inside complete(); abandoning before that strands peers,
+        // including ranks that exchanged zero packets (no MPI requests).
+        std::fprintf(stderr,
+                     "[rank %d] compqsim: exchange operation abandoned before "
+                     "multi-rank readiness confirmation (job-level abort)\n",
+                     ex->rank);
+        std::fflush(stderr);
+        fail_job("abandoned exchange operation before readiness confirmation");
+      }
+    }
     if (posted_ && !requests_done_ && !requests.empty()) {
       std::fprintf(stderr,
                    "[rank %d] compqsim: exchange operation abandoned with posted "
@@ -429,10 +461,10 @@ struct MpiBlockExchange::Op : ExchangeOperation::Impl {
       std::fflush(stderr);
       fail_job("abandoned exchange operation with in-flight MPI requests");
     }
-    if (posted_ && requests_done_ && (!ipc_sent_peers.empty() || kContractChecks)) {
-      // Requests completed locally, but peers may still be waiting for our
-      // IPC acknowledgement (or, in contract builds, for the readiness
-      // allreduce in complete()): local cleanup would strand them.
+    if (has_ipc_obligations()) {
+      // Requests completed locally (or no requests were posted), but peers
+      // may still be waiting for our IPC acknowledgement, or we still owe an
+      // ack-receive for an IPC slab we sent: local cleanup would strand them.
       std::fprintf(stderr,
                    "[rank %d] compqsim: exchange operation abandoned after MPI "
                    "completion with IPC acknowledgement outstanding "
@@ -484,11 +516,7 @@ MpiBlockExchange::MpiBlockExchange(ExchangeConfig cfg, PayloadTransferPort& port
 }
 
 MpiBlockExchange::~MpiBlockExchange() {
-  // Never throw: slab teardown runs during stack unwinding as well.
-  try {
-    if (st_) st_->slabs.teardown();
-  } catch (...) {
-  }
+  if (st_) st_->slabs.teardown();
 }
 
 int MpiBlockExchange::rank() const { return st_->rank; }
@@ -507,14 +535,16 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
                    "'s exchange was poisoned by an abandoned operation"
                    " (a job-level failure path must follow)");
   }
+  // Allocate the operation object before registering the round/slot so an
+  // allocation failure before communication protection cannot leave a
+  // half-opened exchange behind.
+  auto op = std::make_unique<Op>();
+  op->ex = st_.get();
   // 交换轮自此开启(含契约构建延迟失败路径);complete/放弃关闭。
   // Open the round before claiming the slot: if the accounting raises
   // (inactive session), the slot must not be left permanently claimed.
   detail::note_exchange_round_open();
   st_->op_open = true;
-
-  auto op = std::make_unique<Op>();
-  op->ex = st_.get();
   st_->slabs.begin_round();
 
   // Empty singleton rounds still own the slot until complete() or abandon().
@@ -568,7 +598,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
       if (use_ipc) {
         std::vector<IpcSendEntry> entries;
         entries.reserve(blocks.size());
-        std::vector<TransferGatherItem> gather_items;
+        std::vector<GatherItem> gather_items;
         std::uint64_t total_slab_bytes = 0;
         for (const auto* block : blocks) {
           if (block->meta.payload_len == 0) {
@@ -576,7 +606,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
           } else if (block->payload.tier == MemoryTier::kDevice) {
             const std::uint64_t slab_offset = total_slab_bytes;
             entries.push_back(IpcSendEntry{block, nullptr, slab_offset, kIpcKindSlab});
-            gather_items.push_back(TransferGatherItem{port.device_read(block->payload),
+            gather_items.push_back(GatherItem{port.device_read(block->payload),
                                                       slab_offset, block->meta.payload_len});
             total_slab_bytes += ipc_align16(block->meta.payload_len);
           } else {
@@ -584,7 +614,7 @@ ExchangeOperation MpiBlockExchange::begin(std::vector<OutboundBlocks> outbound) 
                                            kIpcKindInlineHost});
           }
         }
-        const std::size_t meta_bytes = gather_items.size() * sizeof(TransferGatherItem);
+        const std::size_t meta_bytes = gather_items.size() * sizeof(GatherItem);
         IpcSlabManager::SlabView slab;
         bool grew_this_dst = false;
         use_ipc = st_->slabs.prepare_slab(dst, total_slab_bytes, meta_bytes,

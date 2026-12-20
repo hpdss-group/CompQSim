@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "build_config.hpp"
@@ -379,7 +380,7 @@ TEST_CASE("GroupOperation misuse: taking outputs before completion throws",
   // 正常推进到完成后取走(析构路径随之合法)。
   while (!op.advance()) {
   }
-  context->end_group();
+  op.end_group();
   CHECK(op.take_outputs().size() == it.blocks_per_group());
 }
 
@@ -527,10 +528,10 @@ TEST_CASE("HipDeviceAllocator meta_scratch_peak reports zero at 16 MiB ring wrap
   // Regression (C6): requesting an additional slice <= 16 MiB that wraps the ring
   // after meta_cap_bytes_ == 16 MiB must report {0, 0} (not {32 MiB, 32 MiB}).
   constexpr std::size_t kCap = std::size_t{16} << 20;
-  constexpr std::size_t kItemCount = kCap / sizeof(mem::GatherItem);
+  constexpr std::size_t kItemCount = kCap / sizeof(compqsim::GatherItem);
   void* dst = alloc->allocate(64);
   void* src = alloc->allocate(64);
-  std::vector<mem::GatherItem> items(kItemCount, mem::GatherItem{src, 0, 0});
+  std::vector<compqsim::GatherItem> items(kItemCount, compqsim::GatherItem{src, 0, 0});
   alloc->gather_d2d(dst, items.data(), items.size());
   // Trigger growth up to the exact 16 MiB kMaxMetaCapBytes ceiling (kItemCount*24
   // is 16 bytes shy of 16 MiB), leaving meta_used_bytes_ = 1024 * 24 > 0.
@@ -538,7 +539,7 @@ TEST_CASE("HipDeviceAllocator meta_scratch_peak reports zero at 16 MiB ring wrap
   // Ring is now at kMaxMetaCapBytes with meta_used_bytes_ > 0; querying a slice
   // that exceeds remaining tail (meta_used + aligned > 16 MiB) while fitting in
   // 16 MiB (aligned <= 16 MiB) wraps around after sync with zero new allocation.
-  const mem::ScratchPeak wrap_peak = alloc->meta_scratch_peak(kItemCount * sizeof(mem::GatherItem));
+  const mem::ScratchPeak wrap_peak = alloc->meta_scratch_peak(kItemCount * sizeof(compqsim::GatherItem));
   CHECK(wrap_peak.device == 0);
   CHECK(wrap_peak.host_pinned == 0);
   alloc->sync_copy_stream();
@@ -558,14 +559,45 @@ TEST_CASE("HipDeviceAllocator meta ring rewinds before growing under tight budge
   void* src = alloc->allocate(64);
   // Grow the ring to its first 16 KiB capacity and leave meta_used > 0
   // (gather_d2d is asynchronous; no sync here).
-  std::vector<mem::GatherItem> seed(100, mem::GatherItem{src, 0, 0});
+  std::vector<compqsim::GatherItem> seed(100, compqsim::GatherItem{src, 0, 0});
   alloc->gather_d2d(dst, seed.data(), seed.size());
   // Reject every scratch growth from now on.
   alloc->install_scratch_hooks([](auto, auto, const auto&) { return false; }, nullptr);
   // 600 items * 24 B = 14400 B <= 16 KiB ring, but seed usage (2400 B) makes
   // used + aligned exceed the ring: must sync + rewind + reuse, not grow.
-  std::vector<mem::GatherItem> slice(600, mem::GatherItem{src, 0, 0});
+  std::vector<compqsim::GatherItem> slice(600, compqsim::GatherItem{src, 0, 0});
   REQUIRE_NOTHROW(alloc->gather_d2d(dst, slice.data(), slice.size()));
+  alloc->sync_copy_stream();
+  alloc->deallocate(src);
+  alloc->deallocate(dst);
+}
+
+TEST_CASE("HipDeviceAllocator separates scratch budget rejection from physical OOM",
+          "[memory][hip][scratch]") {
+  static_assert(!std::is_base_of_v<mem::DeviceOOMError, mem::ScratchBudgetError>);
+  static_assert(!std::is_base_of_v<mem::DeviceOOMError, mem::HostOOMError>);
+  auto alloc = mem::create_device_allocator(0);
+  void* dst = alloc->allocate(64);
+  void* src = alloc->allocate(64);
+  alloc->install_scratch_hooks(
+      [](std::uint64_t, std::uint64_t, const compqsim::ScratchBudget&) { return false; },
+      nullptr);
+  // Small local scatter takes the direct-copy shortcut before scratch growth.
+  std::vector<compqsim::ScatterItem> small(4, compqsim::ScatterItem{dst, 0, 8});
+  CHECK_NOTHROW(alloc->scatter_d2d(src, small.data(), small.size(), false));
+  alloc->sync_copy_stream();
+  // Larger metadata growth is a budget rejection, never a device OOM.
+  std::vector<compqsim::GatherItem> large(1024, compqsim::GatherItem{src, 0, 0});
+  bool budget_seen = false, device_oom_seen = false;
+  try {
+    alloc->gather_d2d(dst, large.data(), large.size());
+  } catch (const mem::ScratchBudgetError&) {
+    budget_seen = true;
+  } catch (const mem::DeviceOOMError&) {
+    device_oom_seen = true;
+  }
+  CHECK(budget_seen);
+  CHECK_FALSE(device_oom_seen);
   alloc->sync_copy_stream();
   alloc->deallocate(src);
   alloc->deallocate(dst);

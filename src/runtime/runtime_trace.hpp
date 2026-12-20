@@ -32,7 +32,10 @@ inline void trace_group(const char* event, std::size_t stage_index, std::uint64_
   const int n = std::snprintf(buf, sizeof buf, "%s stage=%zu group=%llu rank=%d\n",
                               event, stage_index, static_cast<unsigned long long>(group), rank);
   if (n > 0) {
-    trace_line(path, buf, static_cast<std::size_t>(n));
+    const std::size_t len = static_cast<std::size_t>(n) < sizeof(buf)
+                                ? static_cast<std::size_t>(n)
+                                : sizeof(buf) - 1;
+    trace_line(path, buf, len);
   }
 }
 
@@ -47,7 +50,10 @@ inline void trace_admit(std::size_t stage_index, std::uint64_t candidate, std::u
                               static_cast<unsigned long long>(candidate),
                               static_cast<unsigned long long>(admitted));
   if (n > 0) {
-    trace_line(path, buf, static_cast<std::size_t>(n));
+    const std::size_t len = static_cast<std::size_t>(n) < sizeof(buf)
+                                ? static_cast<std::size_t>(n)
+                                : sizeof(buf) - 1;
+    trace_line(path, buf, len);
   }
 }
 

@@ -28,6 +28,13 @@ TEST_CASE("meta capacity: growth doubles toward the 16 MiB ceiling", "[memory][s
   // 翻倍不越上限:min(max(aligned, 2*cap), cap_max) 后再与 aligned 取_max。
   CHECK(mem::next_meta_capacity_for(mem::kMetaMaxCapBytes / 2, mem::kMetaMaxCapBytes) ==
         mem::kMetaMaxCapBytes);
+  // Non-16B-aligned slice rounds up before comparing/growing.
+  CHECK(mem::next_meta_capacity_for(16384, 16385) == 32768);
+  CHECK(mem::scratch_align16(1) == 16);
+  CHECK(mem::scratch_align16(17) == 32);
+  // One-sided wrapping/reuse and growth are symmetric across both sides.
+  CHECK(mem::next_meta_capacity_for(16384, 16368) == 0);
+  CHECK(mem::next_meta_capacity_for(16384, 16400) == 32768);
 }
 
 TEST_CASE("staging growth peak prices device and pinned sides independently",
@@ -49,4 +56,11 @@ TEST_CASE("staging growth peak prices device and pinned sides independently",
   const auto capped = mem::staging_growth_peak_for(kCap * 4, 0, 0, kCap);
   CHECK(capped.device == kCap);
   CHECK(capped.host_pinned == kCap);
+  // 仅 pinned 侧欠缺(与 dev_only 对称),以及回绕/零需求复用。
+  const auto host_only = mem::staging_growth_peak_for(8192, 16384, 4096, kCap);
+  CHECK(host_only.device == 0);
+  CHECK(host_only.host_pinned == 8192);
+  const auto reused = mem::staging_growth_peak_for(2048, 4096, 4096, kCap);
+  CHECK(reused.device == 0);
+  CHECK(reused.host_pinned == 0);
 }

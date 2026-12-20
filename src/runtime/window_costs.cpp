@@ -11,7 +11,6 @@
 #include "memory/memory_manager.hpp"
 #include "state/orbit_alias_table.hpp"
 #include "runtime/window_admission.hpp"
-#include "runtime/window_driver.hpp"
 
 namespace compqsim {
 

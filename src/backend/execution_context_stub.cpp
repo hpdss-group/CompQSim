@@ -32,12 +32,11 @@ ContextMemoryEstimate estimate_context_memory(
       "compqsim: HIP backend not built; context memory estimate unavailable");
 }
 
-// 与 query_devices 同口径(Phase 4 统一):计数 = 可查询设备数。
-// CPU 构建为单个宿主伪设备(1);HIP 构建由 context_devices.hip 提供
-// 真实计数。绑定解析放行后由上方工厂以运行期错误拒绝执行(同一
-// 执行类错误边界),不再在解析层产生第二套"无设备"口径。
+// 可执行设备编号计数:CPU 构建没有可执行设备(0);宿主展示项的
+// query_devices() 语义保留在 backend_info 中,不混入执行设备解析。
+// HIP 构建由 context_devices.hip 提供真实可执行设备数。
 int available_device_count() {
-  return static_cast<int>(backend::query_devices().size());
+  return 0;
 }
 
 std::string device_physical_id(int) {

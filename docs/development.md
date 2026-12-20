@@ -67,7 +67,7 @@ CPU-only 构建可以验证控制器、格式、参数和公开头文件；它�
 ## 环境要求
 
 - **两固定构建均为 HIP 构建**：Hygon DTK（本机验证基于 26.04 / HIP 6.3.26113 / Clang 17）+ OpenMPI（本机 5.0.3）。CMake ≥ 3.25、Ninja、GCC ≥ 11（C++17，主机编译器）。
-- 无 DTK 环境只能做源码级检查（`scripts/check_deps.sh`）；CPU 专用 preset 已随两固定构建制度取消，MPI=OFF stub 路径无常驻构建覆盖（外部消费者面，需要时临时配置验证）。
+- 无 DTK 环境可运行 CPU 构建（`cpu-release`/`cpu-debug`）与 `fast` 档，覆盖纯逻辑单元、依赖守卫与 MPI=OFF stub 路径；需要验证契约检查与 MPI 组合时请显式配置 Debug+MPI 构建。
 
 ## 依赖获取
 

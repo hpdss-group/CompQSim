@@ -128,12 +128,17 @@ bool IpcSlabManager::prepare_slab(int dst, std::uint64_t needed, std::size_t met
         needed > kMaxDoublingSlabBytes
             ? needed
             : std::max({needed, slab.capacity * 2, kMinIpcSlabBytes});
+    // Reserve the rollback record before physical allocation: push_back after
+    // a successful allocation could otherwise throw and leak the new slab.
+    if (txn_.size() == txn_.capacity()) {
+      txn_.reserve(std::max<std::size_t>(1, txn_.capacity() * 2));
+    }
     // slab 预算检查、峰值共存与登记统一在 MemoryManager:当前占用
     // 已含旧 slab(扩容后转 retired 至 ACK 返回)与其他 peer 台账,
     // 并预留本轮发送侧 gather meta 扩容峰值。拒绝返回空指针 ——
     // 本轮该目标回落普通 wire 路径,禁止先分配再事后登记超预算。
     std::uint64_t cap_out = 0;
-    IpcHandleBytes new_handle{};
+    IpcMemHandle new_handle{};
     void* new_ptr = port_.try_allocate_ipc_slab(device_id_, budget, ledger_key_, needed,
                                                 desired_cap, meta_bytes, cap_out, new_handle);
     if (new_ptr == nullptr) return false;
@@ -165,7 +170,7 @@ void IpcSlabManager::release_retired(const std::vector<int>& peers) {
   }
 }
 
-void* IpcSlabManager::open_remote(int src, const IpcHandleBytes& handle,
+void* IpcSlabManager::open_remote(int src, const IpcMemHandle& handle,
                                   std::uint64_t generation) {
   auto& rmap = remote_maps_[src];
   if (rmap.ptr == nullptr || rmap.generation != generation) {
@@ -180,35 +185,44 @@ void* IpcSlabManager::open_remote(int src, const IpcHandleBytes& handle,
 }
 
 void IpcSlabManager::teardown() noexcept {
-  if (device_id_ < 0) return;
-  try {
-    if (port_.device_attached(device_id_)) {
-      try {
-        port_.sync_copy_stream(device_id_);
-      } catch (...) {
-      }
-      for (auto& [peer, rmap] : remote_maps_) {
-        (void)peer;
-        if (rmap.ptr != nullptr) port_.close_ipc_buffer(device_id_, rmap.ptr);
-      }
-      for (auto& [peer, slab] : send_slabs_) {
-        (void)peer;
+  if (device_id_ >= 0) {
+    try {
+      if (port_.device_attached(device_id_)) {
         try {
-          if (slab.ptr != nullptr) {
-            port_.release_ipc_slab(device_id_, ledger_key_, slab.capacity, slab.ptr);
-          }
+          port_.sync_copy_stream(device_id_);
         } catch (...) {
         }
-        try {
-          if (slab.retired_ptr != nullptr) {
-            port_.release_ipc_slab(device_id_, ledger_key_, slab.retired_cap, slab.retired_ptr);
+        for (auto& [peer, rmap] : remote_maps_) {
+          (void)peer;
+          if (rmap.ptr == nullptr) continue;
+          void* ptr = rmap.ptr;
+          rmap.ptr = nullptr;
+          try {
+            port_.close_ipc_buffer(device_id_, ptr);
+          } catch (...) {
           }
-        } catch (...) {
+        }
+        const auto release = [&](void* ptr, std::uint64_t cap) noexcept {
+          if (ptr == nullptr) return;
+          try {
+            port_.release_ipc_slab(device_id_, ledger_key_, cap, ptr);
+          } catch (...) {
+          }
+        };
+        for (auto& [peer, slab] : send_slabs_) {
+          (void)peer;
+          release(slab.ptr, slab.capacity);
+          slab.ptr = nullptr;
+          release(slab.retired_ptr, slab.retired_cap);
+          slab.retired_ptr = nullptr;
         }
       }
+    } catch (...) {
     }
-  } catch (...) {
   }
+  remote_maps_.clear();
+  send_slabs_.clear();
+  txn_.clear();
 }
 
 }  // namespace communication

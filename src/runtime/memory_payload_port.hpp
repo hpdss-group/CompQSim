@@ -1,9 +1,9 @@
 // MemoryPayloadPort:PayloadTransferPort 的唯一生产实现
 // (步骤 4d 所有权注入的 runtime 侧适配器)。把 communication 窄
 // 接口转发到 MemoryManager 单例与已挂载的 DeviceAllocator;
-// communication 自此不再包含 memory 头文件。构造时登记 finalize
-// 守卫钩子(sets_empty),使 mpi_session 无需直引 memory 即可在
-// 契约构建下维持存储集合生命周期断言。
+// communication 自此不再包含 memory 头文件。本 TU 固定实现
+// communication::detail::memory_sets_empty(),使 mpi_session 无需直引
+// memory 即可在契约构建下维持存储集合生命周期断言。
 #pragma once
 
 #include "communication/payload_transfer_port.hpp"
@@ -31,27 +31,27 @@ class MemoryPayloadPort final : public communication::PayloadTransferPort {
   std::uint32_t device_physical_id_hash(int device_id) const override;
   bool device_can_access_peer_pci(int device_id, std::uint32_t peer_pci) const override;
   void sync_copy_stream(int device_id) override;
-  void gather_d2h_batch(int device_id, void* host_dst, const communication::TransferGatherItem* items,
+  void gather_d2h_batch(int device_id, void* host_dst, const GatherItem* items,
                         std::size_t count, const ScratchBudget& budget) override;
   void scatter_h2d_batch(int device_id, const void* host_src,
-                         const communication::TransferScatterItem* items, std::size_t count,
+                         const ScatterItem* items, std::size_t count,
                          const ScratchBudget& budget) override;
   void scatter_d2d(int device_id, const void* src_slab,
-                   const communication::TransferScatterItem* items, std::size_t count,
+                   const ScatterItem* items, std::size_t count,
                    bool remote_slab, const ScratchBudget& budget) override;
   bool try_gather_d2d(int device_id, void* dst_slab,
-                      const communication::TransferGatherItem* items, std::size_t count,
+                      const GatherItem* items, std::size_t count,
                       const ScratchBudget& budget) override;
 
   void* try_allocate_ipc_slab(int device_id, const ScratchBudget& budget, const std::string& key,
                               std::uint64_t needed, std::uint64_t desired, std::size_t meta_bytes,
                               std::uint64_t& cap_out,
-                              communication::IpcHandleBytes& handle_out) override;
+                              IpcMemHandle& handle_out) override;
   void release_ipc_slab(int device_id, const std::string& key, std::uint64_t cap,
                         void* ptr) override;
   bool admit_ipc_scratch(int device_id, const ScratchBudget& budget,
                          std::size_t meta_bytes) const override;
-  void* open_ipc_buffer(int device_id, const communication::IpcHandleBytes& handle) override;
+  void* open_ipc_buffer(int device_id, const IpcMemHandle& handle) override;
   void close_ipc_buffer(int device_id, void* ptr) override;
 
   void note_external_host_usage(const std::string& key, std::uint64_t bytes) override;

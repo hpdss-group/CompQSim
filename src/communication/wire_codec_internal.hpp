@@ -51,11 +51,11 @@ struct Reader {
   std::size_t len = 0;
   std::size_t pos = 0;
   // 诊断前缀(如 "compqsim: wire: " / "compqsim: exchange: malformed
-  // IPC1 packet: ");截断报文统一在此格式下报告。
-  std::string err_prefix;
+  // IPC1 packet: ");静态生命周期,正常路径不构造字符串。
+  const char* err_prefix = "";
   std::size_t remaining() const { return len - pos; }
   [[noreturn]] void fail(const std::string& what) const {
-    throw std::runtime_error(err_prefix + what);
+    throw std::runtime_error(std::string(err_prefix) + what);
   }
   void need(std::size_t n) const {
     if (remaining() < n) {
@@ -102,7 +102,7 @@ struct Reader {
 // 无线编码时的完整错误文案(含前缀)。
 inline void write_envelope_header(std::vector<std::byte>& out,
                                   const compression::CompressedBlock& block,
-                                  const std::string& no_encoding_msg) {
+                                  const char* no_encoding_msg) {
   compression::validate_block_meta(block.meta);
   put_u64(out, block.id);
   out.push_back(static_cast<std::byte>(compression::representation_to_code(block.meta.representation)));

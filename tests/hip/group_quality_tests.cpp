@@ -137,6 +137,21 @@ TEST_CASE("lossy groups without alias: begin/end pairing across consecutive grou
   for (const auto& block : quality) CHECK(block.moments.n == 0.0);
 }
 
+TEST_CASE("lossy begin_group failure preserves an existing group binding",
+          "[group-quality]") {
+  auto context = make_context();
+  context->begin_compression_stage(lossy_config(3, 4, 2, 1, 32));
+  context->begin_group(0);
+  // A second begin while group 0 is bound must fail without clearing group 0.
+  CHECK_THROWS_AS(context->begin_group(1), std::logic_error);
+  context->write_zero_quality(0, 2);
+  context->end_group();
+  context->begin_group(1);
+  context->write_zero_quality(1, 2);
+  context->end_group();
+  CHECK(context->take_trial_quality().size() == 4);
+}
+
 TEST_CASE("lossy encode without begin_group throws instead of reading stage balance",
           "[group-quality]") {
   auto context = make_context();

@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -14,6 +15,7 @@
 #include "compression/block_format.hpp"
 #include "core/buffer_handle.hpp"
 #include "memory/host_lease.hpp"
+#include "communication/ipc_slab_manager.hpp"
 #include "memory/memory_manager.hpp"
 #include "support/block_fixture.hpp"
 
@@ -426,4 +428,155 @@ TEST_CASE("host and device ledger leases move without double registration", "[me
     CHECK(mgr.external_host_bytes() == host_base + 8192);
   }
   CHECK(mgr.external_host_bytes() == host_base);  // 析构恰好清零一次
+
+  // Nonzero target lease: move assignment releases the original registration
+  // before taking over the source key, leaving exactly the source bytes.
+  {
+    mem::HostLease first("test:lease-first", 4096);
+    mem::HostLease second("test:lease-second", 8192);
+    CHECK(mgr.external_host_bytes() == host_base + 4096 + 8192);
+    first = std::move(second);
+    CHECK(mgr.external_host_bytes() == host_base + 8192);
+  }
+  CHECK(mgr.external_host_bytes() == host_base);
 }
+
+TEST_CASE("external device ledger handles multiple keys and repeated clears without underflow",
+          "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  constexpr int kDev = 424242;  // isolated device id (no allocator required)
+  const std::uint64_t base = mgr.device_occupied_bytes(kDev);
+  mgr.note_external_device_usage(kDev, "key:a", 4096);
+  mgr.note_external_device_usage(kDev, "key:b", 8192);
+  CHECK(mgr.device_occupied_bytes(kDev) == base + 4096 + 8192);
+  mgr.note_external_device_usage(kDev, "key:a", 6144);
+  CHECK(mgr.device_occupied_bytes(kDev) == base + 6144 + 8192);
+  mgr.note_external_device_usage(kDev, "key:a", 0);
+  CHECK(mgr.device_occupied_bytes(kDev) == base + 8192);
+  mgr.note_external_device_usage(kDev, "key:a", 0);  // idempotent clear
+  CHECK(mgr.device_occupied_bytes(kDev) == base + 8192);
+  mgr.note_external_device_usage(kDev, "key:b", 0);
+  CHECK(mgr.device_occupied_bytes(kDev) == base);
+  mgr.note_external_device_usage(kDev, "key:b", 0);
+  CHECK(mgr.device_occupied_bytes(kDev) == base);
+}
+
+TEST_CASE("external device ledger allocation failures leave summary and detail consistent",
+          "[memory]") {
+  auto& mgr = mem::MemoryManager::instance();
+  constexpr int kSummaryDev = 424243;  // isolated device ids (no allocator required)
+  constexpr int kDetailDev = 424244;
+  CHECK(mgr.device_occupied_bytes(kSummaryDev) == 0);
+  CHECK(mgr.device_occupied_bytes(kDetailDev) == 0);
+
+  // Fail the summary-map allocation on a fresh device.
+  mgr.debug_fail_external_device_ledger_allocation_for_test(0);
+  CHECK_THROWS_AS(mgr.note_external_device_usage(kSummaryDev, "key:sum", 4096),
+                  std::bad_alloc);
+  mgr.debug_fail_external_device_ledger_allocation_for_test(-1);
+  CHECK(mgr.device_occupied_bytes(kSummaryDev) == 0);
+  mgr.note_external_device_usage(kSummaryDev, "key:sum", 4096);
+  CHECK(mgr.device_occupied_bytes(kSummaryDev) == 4096);
+  mgr.note_external_device_usage(kSummaryDev, "key:sum", 0);
+  CHECK(mgr.device_occupied_bytes(kSummaryDev) == 0);
+
+  // Fail the detail-map allocation after the summary entry was created.
+  mgr.debug_fail_external_device_ledger_allocation_for_test(1);
+  CHECK_THROWS_AS(mgr.note_external_device_usage(kDetailDev, "key:detail", 4096),
+                  std::bad_alloc);
+  mgr.debug_fail_external_device_ledger_allocation_for_test(-1);
+  CHECK(mgr.device_occupied_bytes(kDetailDev) == 0);
+  mgr.note_external_device_usage(kDetailDev, "key:detail", 8192);
+  CHECK(mgr.device_occupied_bytes(kDetailDev) == 8192);
+  mgr.note_external_device_usage(kDetailDev, "key:detail", 0);
+  CHECK(mgr.device_occupied_bytes(kDetailDev) == 0);
+}
+
+#if COMPQSIM_TESTS_HAS_MPI
+namespace {
+class SlabTeardownFaultPort final : public compqsim::communication::PayloadTransferPort {
+ public:
+  int close_calls = 0;
+  int release_calls = 0;
+  int alloc_calls = 0;
+  bool fail_close = true;
+  bool fail_release = true;
+
+  const std::byte* block_payload_read(const compqsim::compression::CompressedBlock&) const override {
+    return nullptr;
+  }
+  const std::byte* host_read(const compqsim::BufferHandle&, std::uint64_t) const override {
+    return nullptr;
+  }
+  std::byte* host_write(const compqsim::BufferHandle&, std::uint64_t) override { return nullptr; }
+  const void* device_read(const compqsim::BufferHandle&) const override { return nullptr; }
+  void* device_write(const compqsim::BufferHandle&, std::uint64_t) override { return nullptr; }
+  int device_id_of(const compqsim::BufferHandle&) const override { return -1; }
+  compqsim::BufferHandle allocate_host_payload(std::uint64_t) override { return {}; }
+  compqsim::BufferHandle try_allocate_device_payload(std::uint64_t, int,
+                                                     std::uint64_t) override {
+    return {};
+  }
+  bool device_attached(int) const override { return true; }
+  bool device_supports_ipc(int) const override { return true; }
+  std::uint32_t device_physical_id_hash(int) const override { return 1; }
+  bool device_can_access_peer_pci(int, std::uint32_t) const override { return true; }
+  void sync_copy_stream(int) override {}
+  void gather_d2h_batch(int, void*, const compqsim::GatherItem*, std::size_t,
+                        const compqsim::ScratchBudget&) override {}
+  void scatter_h2d_batch(int, const void*, const compqsim::ScatterItem*, std::size_t,
+                         const compqsim::ScratchBudget&) override {}
+  void scatter_d2d(int, const void*, const compqsim::ScatterItem*, std::size_t, bool,
+                   const compqsim::ScratchBudget&) override {}
+  bool try_gather_d2d(int, void*, const compqsim::GatherItem*, std::size_t,
+                      const compqsim::ScratchBudget&) override {
+    return true;
+  }
+  bool admit_ipc_scratch(int, const compqsim::ScratchBudget&, std::size_t) const override {
+    return true;
+  }
+  void* try_allocate_ipc_slab(int, const compqsim::ScratchBudget&, const std::string&,
+                              std::uint64_t needed, std::uint64_t, std::size_t,
+                              std::uint64_t& cap_out,
+                              compqsim::IpcMemHandle& handle_out) override {
+    ++alloc_calls;
+    cap_out = needed;
+    handle_out.bytes[0] = static_cast<std::byte>(alloc_calls);
+    return reinterpret_cast<void*>(std::uintptr_t{0x1000} * alloc_calls);
+  }
+  void release_ipc_slab(int, const std::string&, std::uint64_t, void*) override {
+    ++release_calls;
+    if (fail_release) throw std::runtime_error("injected slab release failure");
+  }
+  void* open_ipc_buffer(int, const compqsim::IpcMemHandle&) override {
+    return reinterpret_cast<void*>(std::uintptr_t{0x2000} + close_calls);
+  }
+  void close_ipc_buffer(int, void*) override {
+    ++close_calls;
+    if (fail_close) throw std::runtime_error("injected close failure");
+  }
+  void note_external_host_usage(const std::string&, std::uint64_t) override {}
+};
+}  // namespace
+
+TEST_CASE("IpcSlabManager teardown isolates per-map failures and is repeatable",
+          "[memory][slab]") {
+  SlabTeardownFaultPort port;
+  compqsim::communication::IpcSlabManager slabs(port, 0);
+  compqsim::IpcMemHandle handle{};
+  (void)slabs.open_remote(1, handle, 1);
+  (void)slabs.open_remote(2, handle, 1);
+  compqsim::communication::IpcSlabManager::SlabView view;
+  bool grew = false;
+  REQUIRE(slabs.prepare_slab(1, 64, 0, {}, view, grew));
+  REQUIRE(slabs.prepare_slab(1, 128, 0, {}, view, grew));  // grows: old slab retired
+  slabs.teardown();
+  // One close/release failure must not block later maps/slabs.
+  CHECK(port.close_calls == 2);
+  CHECK(port.release_calls == 2);
+  // Repeated teardown is a no-op after containers were reset.
+  slabs.teardown();
+  CHECK(port.close_calls == 2);
+  CHECK(port.release_calls == 2);
+}
+#endif  // COMPQSIM_TESTS_HAS_MPI

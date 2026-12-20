@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -30,8 +31,8 @@ cf::CompressedBlock zero_block(std::uint64_t id) {
   return block;
 }
 
-comm::IpcHandleBytes sample_handle() {
-  comm::IpcHandleBytes handle;
+compqsim::IpcMemHandle sample_handle() {
+  compqsim::IpcMemHandle handle;
   for (std::size_t i = 0; i < handle.bytes.size(); ++i) {
     handle.bytes[i] = static_cast<std::byte>(i * 7 + 1);
   }
@@ -204,4 +205,52 @@ TEST_CASE("ipc1 alias parameters survive the packet", "[ipc1][wire]") {
   CHECK(params->parity == 0x1234);
   CHECK(params->local_xor == 7);
   CHECK(params->phase == 3);
+}
+
+TEST_CASE("ipc1 rejects oversized counts and invalid metadata before allocation",
+          "[ipc1][wire]") {
+  const Sample sample;
+  // A 90-byte header declaring UINT32_MAX entries must fail before reserve.
+  const std::uint64_t header_only = comm::kIpcPacketHeaderSize;
+  CHECK(sample.bytes.size() > header_only);
+  std::vector<std::byte> huge(sample.bytes.begin(), sample.bytes.begin() + header_only);
+  // block_count is the final u32 of the 90-byte header.
+  for (unsigned i = 0; i < 4; ++i)
+    huge[header_only - 4 + i] = std::byte{0xFF};
+  CHECK_THROWS_AS(comm::parse_ipc_packet(huge.data(), huge.size()), std::runtime_error);
+
+  // A multi-block header whose declared count exceeds the remaining minimum
+  // envelope bytes is rejected even when the count is modest.
+  auto count_two = sample.bytes;
+  count_two[header_only - 4] = std::byte{2};
+  CHECK_THROWS_AS(comm::parse_ipc_packet(count_two.data(), count_two.size()),
+                  std::runtime_error);
+
+  // Invalid block metadata is classified as a protocol error preserving the
+  // original reason: scalar_type is the byte after prefix 20 (offset 109).
+  auto bad_meta = sample.bytes;
+  bad_meta[header_only + 19] = std::byte{8};
+  try {
+    (void)comm::parse_ipc_packet(bad_meta.data(), bad_meta.size());
+    FAIL("invalid IPC1 block metadata was accepted");
+  } catch (const std::runtime_error& e) {
+    const std::string what = e.what();
+    CHECK(what.find("malformed IPC1 packet") != std::string::npos);
+    CHECK(what.find("invalid block metadata") != std::string::npos);
+  }
+
+  // Encoder rejects a count that cannot be represented by the u32 field.
+  if constexpr (sizeof(std::size_t) > sizeof(std::uint32_t)) {
+    CHECK_THROWS_AS(comm::encode_ipc_packet(0, sample_handle(), 0, nullptr,
+                                            std::size_t{1} << 32),
+                    std::runtime_error);
+  }
+  // Zero-length inline entry with a null pointer must encode without pointer
+  // arithmetic UB and then be rejected by the parser as an empty inline entry.
+  const cf::CompressedBlock empty = zero_block(77);
+  const comm::IpcSendEntry inline_zero{&empty, nullptr, 0, comm::kIpcKindInlineHost};
+  const auto zero_bytes =
+      comm::encode_ipc_packet(0, sample_handle(), 0, &inline_zero, 1);
+  CHECK_THROWS_AS(comm::parse_ipc_packet(zero_bytes.data(), zero_bytes.size()),
+                  std::runtime_error);
 }

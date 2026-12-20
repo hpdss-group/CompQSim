@@ -194,8 +194,8 @@ bool GroupOperation::advance(GroupOperation* successor,
 
 void GroupOperation::end_group() {
   if (!group_open_) return;
-  group_open_ = false;
   context_->end_group();
+  group_open_ = false;
 }
 
 std::vector<compression::CompressedBlock> GroupOperation::take_outputs() {
@@ -207,14 +207,6 @@ std::vector<compression::CompressedBlock> GroupOperation::take_outputs() {
 }
 
 GroupOperation::~GroupOperation() {
-  // 安全收口:正常路径由流水线在 alias 决议后显式 end_group;异常展开
-  // 到此的在途绑定在此清零(恰好一次,group_open_ 守卫)。析构不抛。
-  if (group_open_ && context_ != nullptr) {
-    try {
-      end_group();
-    } catch (...) {
-    }
-  }
   if constexpr (kContractChecks) {
     if (phase_ != Phase::kDone && phase_ != Phase::kMoved) {
       // 在途操作不支持无接管者丢弃:操作是输入租约/输出预约/在途设备
@@ -226,13 +218,19 @@ GroupOperation::~GroupOperation() {
       std::fflush(stderr);
       std::abort();
     }
-  } else if (phase_ != Phase::kDone && phase_ != Phase::kMoved && context_ != nullptr) {
-    // 异常栈展开:先排干在途异步 D2H,再销毁 outputs_ 释放 Host 租约,
-    // 防止 PinnedStaging::deliver 写入已释放/复用内存。
+  }
+  if (phase_ != Phase::kDone && phase_ != Phase::kMoved && context_ != nullptr) {
+    // 异常栈展开:先排干在途异步 D2H,再取消绑定并销毁 outputs_ 释放
+    // Host 租约,防止 PinnedStaging::deliver 写入已释放/复用内存。
     try {
       context_->synchronize();
     } catch (...) {
     }
+  }
+  if (group_open_ && context_ != nullptr) {
+    // Failure unwind never commits ledger balance/window counts.
+    context_->cancel_group();
+    group_open_ = false;
   }
 }
 

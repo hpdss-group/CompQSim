@@ -24,6 +24,9 @@ TEST_CASE("batch width: non-lossy or zero fidelity budget selects serial width",
 TEST_CASE("batch width: geometry limit caps the logical width", "[batch-width]") {
   // ws 恰容 3 块(block 4096 幅):上限 3,全放行取 3。
   CHECK(cp::select_batch_width_for(true, 1.0, 4096, 3 * 4096, fits_all) == 3);
+  // 上限 3 但仅 2 可用:不得返回 3,回退为 2。
+  const auto fits_two = [](std::size_t w) { return w <= 2; };
+  CHECK(cp::select_batch_width_for(true, 1.0, 4096, 3 * 4096, fits_two) == 2);
   // ws 不足一块:上限 0 → 仍试探 fits(1)(历史语义:单块工作集选择 1)。
   CHECK(cp::select_batch_width_for(true, 1.0, 4096, 2048, fits_all) == 1);
   // 全拒绝:串行 0。
@@ -50,4 +53,11 @@ TEST_CASE("batch width: oversized single block batches one logical block per win
                                    << 16;
   CHECK(cp::select_batch_width_for(true, 1.0, huge_block, huge_block, fits_all) == 1);
   CHECK(cp::select_batch_width_for(true, 1.0, huge_block, huge_block, fits_none) == 0);
+
+  // Multi-subpacket geometry: a b=17 block has two 2^16 subpackets, so the
+  // logical batch width cap is kNativeBatchBlocks / 2 = 32 (not 64).
+  const std::uint64_t n17 = std::uint64_t{1} << 17;
+  CHECK(cp::select_batch_width_for(true, 1.0, n17, n17 * 64, fits_all) == 32);
+  CHECK(cp::select_batch_width_for(true, 1.0, n17, n17 * 3, fits_all) == 3);
+  CHECK(cp::select_batch_width_for(true, 1.0, n17, n17, fits_all) == 1);
 }

@@ -477,6 +477,16 @@ TEST_CASE("malformed messages are rejected", "[wire]") {
   bad_count[7] = std::byte{2};
   CHECK_THROWS_AS(comm::decode_message(bad_count.data(), bad_count.size(), wire_port),
                   std::runtime_error);
+  // Host and device decode reject an impossible declared block count before
+  // reserving storage.
+  std::vector<std::byte> huge_count = bytes;
+  huge_count[7] = std::byte{0xFF};
+  huge_count[8] = std::byte{0xFF};
+  CHECK_THROWS_AS(comm::decode_message(huge_count.data(), huge_count.size(), wire_port),
+                  std::runtime_error);
+  CHECK_THROWS_AS(comm::decode_message_to_tier(huge_count.data(), huge_count.size(), -1,
+                                               0, 0, wire_port),
+                  std::runtime_error);
 }
 
 TEST_CASE("packing honors K, B and the single-block exception", "[wire]") {

@@ -46,44 +46,4 @@ class HostLease {
   bool active_ = false;
 };
 
-// 设备外部登记的作用域租约(与 HostLease 对称):构造时按 (device,key)
-// 计入设备账本,析构清零;可移动。
-class DeviceLedgerLease {
- public:
-  DeviceLedgerLease(int device_id, std::string key, std::uint64_t bytes)
-      : device_id_(device_id), key_(std::move(key)), active_(bytes != 0) {
-    if (active_) {
-      MemoryManager::instance().note_external_device_usage(device_id_, key_, bytes);
-    }
-  }
-  DeviceLedgerLease(const DeviceLedgerLease&) = delete;
-  DeviceLedgerLease& operator=(const DeviceLedgerLease&) = delete;
-  DeviceLedgerLease(DeviceLedgerLease&& other) noexcept
-      : device_id_(other.device_id_), key_(std::move(other.key_)), active_(other.active_) {
-    other.active_ = false;
-  }
-  DeviceLedgerLease& operator=(DeviceLedgerLease&& other) noexcept {
-    if (this != &other) {
-      release();
-      device_id_ = other.device_id_;
-      key_ = std::move(other.key_);
-      active_ = other.active_;
-      other.active_ = false;
-    }
-    return *this;
-  }
-  ~DeviceLedgerLease() { release(); }
-
- private:
-  void release() {
-    if (active_) {
-      MemoryManager::instance().note_external_device_usage(device_id_, key_, 0);
-      active_ = false;
-    }
-  }
-  int device_id_ = -1;
-  std::string key_;
-  bool active_ = false;
-};
-
 }  // namespace compqsim::memory

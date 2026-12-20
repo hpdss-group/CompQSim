@@ -151,6 +151,9 @@ class MemoryManager {
 
   // 测试缝:直接改写槽位代次(代次耗尽分支覆盖);生产代码不得调用。
   void debug_force_generation(const BufferHandle& handle, std::uint64_t generation);
+  // 测试缝:在下一次外部设备账本 map 分配点抛出 std::bad_alloc
+  //(0 = 汇总表,1 = 明细表;-1 关闭);生产代码不得调用。
+  void debug_fail_external_device_ledger_allocation_for_test(int step);
   // 测试缝:注入 free 缓存时钟(免除单测真实 sleep 等待 TTL);
   // 生产代码不得调用,安装后由调用方恢复默认时钟。
   void install_clock_for_test(
@@ -280,7 +283,7 @@ class MemoryManager {
   // ---- 工作区扩容准入(分配器 meta/staging 扩容点复核)----
   // 按峰值增量与当前操作显式预算(ScratchBudget,调用方逐次传递)复核
   // 设备/Host 上界;无任何全局/最近绑定状态。返回 false 时扩容点抛
-  // DeviceOOMError,绝不静默突破预算。
+  // ScratchBudgetError,绝不静默突破预算。
   bool device_scratch_admits(int device_id, std::uint64_t device_growth,
                              std::uint64_t host_growth, const ScratchBudget& budget) const;
 
@@ -414,6 +417,7 @@ class MemoryManager {
 
   std::map<std::pair<int, std::string>, std::uint64_t, ExternalDeviceKeyLess> external_device_;
   std::map<int, std::uint64_t> external_device_totals_;  // 按设备增量汇总(O(1) 查询)
+  int external_device_allocation_failure_ = -1;  // 测试缝:下一次分配失败点
   std::function<std::chrono::steady_clock::time_point()> clock_ = [] {
     return std::chrono::steady_clock::now();
   };

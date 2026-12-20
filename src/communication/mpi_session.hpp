@@ -67,11 +67,9 @@ namespace detail {
 // 使拒绝在全体同结论(参数拒绝而非单 rank 故障)。
 int checked_mpi_count(std::uint64_t bytes, const char* what);
 
-// finalize 存储集合守卫钩子(步骤 4d:会话层不再直引 memory):
-// 由 runtime 侧适配器(MemoryPayloadPort)登记 sets_empty 实现;
-// 未登记时视为集合为空(独立会话/无适配器路径)。交换轮计数声明
-// 已移至 mpi_internal.hpp。
-void install_memory_sets_empty_hook(bool (*hook)());
+// finalize 存储集合守卫查询(步骤 4d:会话层不直引 memory 头文件):
+// 由 runtime 侧适配器(MemoryPayloadPort TU)固定实现 sets_empty 查询。
+// 交换轮计数声明已移至 mpi_internal.hpp。
 bool memory_sets_empty();
 
 }  // namespace detail

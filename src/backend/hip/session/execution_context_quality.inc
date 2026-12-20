@@ -114,9 +114,16 @@
     }
     if (!quality_state_.begin_group(group)) return;
     if (!quality_state_.exact()) {
-      const bool reserve = orbit_alias_trial_.enabled() &&
-                           orbit_alias_trial_.is_cross_group_owner(group);
-      budget_ledger_.begin_group(reserve);
+      try {
+        const bool reserve = orbit_alias_trial_.enabled() &&
+                             orbit_alias_trial_.is_cross_group_owner(group);
+        budget_ledger_.begin_group(reserve);
+      } catch (...) {
+        // budget_ledger_.begin_group validates before mutating its state, so
+        // roll back only the quality binding established by this call.
+        quality_state_.clear_group_binding();
+        throw;
+      }
     }
   }
 
@@ -124,13 +131,21 @@
     if (!quality_state_.bound()) return;
     quality_state_.require_bound_slice_written(
         "compqsim: group quality not fully written");
-    if (budget_ledger_.has_active()) {
-      budget_ledger_.commit();
-    }
     if (refill_.issued && refill_.issued != resident_pending_)
       throw std::logic_error("compqsim: incomplete refill at group end");
     if (!refill_.issued) refill_.inputs.clear();
+    // Commit only after every validation above has passed.
+    if (budget_ledger_.has_active()) {
+      budget_ledger_.commit();
+    }
     quality_state_.clear_group_binding();
+  }
+
+  void cancel_group() noexcept override {
+    // Abort-only: written quality markers for the group remain, so the same
+    // group cannot be retried within the stage.
+    if (budget_ledger_.has_active()) budget_ledger_.cancel_group();
+    if (quality_state_.bound()) quality_state_.clear_group_binding();
   }
 
   void apply_orbit_alias(std::uint64_t rank, const compression::OrbitAliasParams& alias) override {

@@ -2,27 +2,8 @@
 
 #include <utility>
 
-#include "communication/mpi_session.hpp"
-
 namespace compqsim {
 namespace communication {
-namespace detail {
-namespace {
-
-// finalize 存储集合守卫钩子存储(实现置于常建 TU,使 CPU-only 构建的
-// 适配器同样可登记;mpi_session 的 finalize 经此查询)。
-bool (*g_memory_sets_empty_hook)() = nullptr;
-
-}  // namespace
-
-void install_memory_sets_empty_hook(bool (*hook)()) { g_memory_sets_empty_hook = hook; }
-
-bool memory_sets_empty() {
-  return g_memory_sets_empty_hook == nullptr || g_memory_sets_empty_hook();
-}
-
-}  // namespace detail
-
 ExchangeOperation ExchangeOperation::make(std::unique_ptr<Impl> impl) {
   ExchangeOperation op;
   op.impl_ = std::move(impl);

@@ -31,9 +31,21 @@ struct FakeContext : ExecutionContext {
   unsigned bank = 0;
   int pending = -1;
   int poll_waits = 0;
+  int begin_groups = 0, end_groups = 0, cancel_groups = 0, synchronize_calls = 0;
+  bool fail_end = false;
+  bool fail_begin = false;
   std::vector<std::pair<int, int>> audit_pairs;  // (begin_bank, end_bank)
 
   void select_group_workspace(unsigned b) override { bank = b; }
+  void begin_group(std::uint64_t) override {
+    ++begin_groups;
+    if (fail_begin) throw std::runtime_error("injected begin_group failure");
+  }
+  void end_group() override {
+    ++end_groups;
+    if (fail_end) throw std::logic_error("injected end_group validation failure");
+  }
+  void cancel_group() noexcept override { ++cancel_groups; }
   void audit_begin_gate_group() override {
     if (pending < 0) pending = static_cast<int>(bank);
   }
@@ -63,7 +75,7 @@ struct FakeContext : ExecutionContext {
   void persist_async(const EncodedResult&, std::byte*, std::uint64_t) override {}
   bool poll_persists() override { return poll_waits-- > 0; }
   void read_workspace(std::byte*, std::uint64_t) override {}
-  void synchronize() override {}
+  void synchronize() override { ++synchronize_calls; }
   void begin_compression_stage(const compqsim::CompressionStageConfig&) override {}
   void write_zero_quality(std::uint64_t, std::size_t) override {}
   std::vector<compqsim::compression::BlockQuality> take_trial_quality() override { return {}; }
@@ -118,3 +130,74 @@ TEST_CASE("GroupOperation audit pairing under delayed async writeback",
     }
   }
 }
+
+TEST_CASE("GroupOperation commits exactly once and cancels on failed end_group",
+          "[group-operation]") {
+  const StateLayout layout(11, 10);  // bpg=1, two groups
+  const BlockGroupIterator it(layout, {});
+  const Options options;
+  const Stage stage;
+  const compqsim::PreparedGateGroup prep(stage, 10);
+  CompressedBlock x;
+  x.id = 0;
+  auto& manager = compqsim::memory::MemoryManager::instance();
+  x.payload = manager.allocate_payload(8);
+  x.meta.payload_len = 8;
+
+  FakeContext fake;
+  compqsim::GroupOperation op(prep, it, 0, options, fake, {&x}, false, 1.0f, 0);
+  while (!op.advance()) {
+  }
+  op.end_group();
+  op.end_group();  // idempotent: committed once
+  CHECK(fake.begin_groups == 1);
+  CHECK(fake.end_groups == 1);
+  CHECK(fake.cancel_groups == 0);
+  (void)op.take_outputs();
+
+  // Failed end_group validation leaves cancellation to destruction and never
+  // reports a successful commit.
+  FakeContext failing;
+  failing.fail_end = true;
+  {
+    compqsim::GroupOperation bad(prep, it, 0, options, failing, {&x}, false, 1.0f, 0);
+    while (!bad.advance()) {
+    }
+    CHECK_THROWS_AS(bad.end_group(), std::logic_error);
+    CHECK(failing.end_groups == 1);
+    CHECK(failing.cancel_groups == 0);
+  }
+  CHECK(failing.cancel_groups == 1);
+  CHECK(failing.end_groups == 1);
+  CHECK(failing.synchronize_calls == 1);  // normal completion sync; no extra drain
+}
+
+#if !COMPQSIM_CONTRACT_CHECKS
+TEST_CASE("GroupOperation leaves begin_group rollback to the execution context",
+          "[group-operation]") {
+  const StateLayout layout(11, 10);
+  const BlockGroupIterator it(layout, {});
+  const Options options;
+  const Stage stage;
+  const compqsim::PreparedGateGroup prep(stage, 10);
+  CompressedBlock x;
+  x.id = 0;
+  auto& manager = compqsim::memory::MemoryManager::instance();
+  x.payload = manager.allocate_payload(8);
+  x.meta.payload_len = 8;
+
+  FakeContext fake;
+  fake.fail_begin = true;
+  {
+    compqsim::GroupOperation op(prep, it, 0, options, fake, {&x}, false, 1.0f, 0);
+    CHECK_THROWS_AS(op.advance(), std::runtime_error);
+    CHECK(fake.begin_groups == 1);
+    // begin_group owns failure rollback; GroupOperation did not establish a
+    // binding and must neither commit nor cancel on the failed call.
+    CHECK(fake.cancel_groups == 0);
+    CHECK(fake.end_groups == 0);
+  }
+  CHECK(fake.cancel_groups == 0);
+  CHECK(fake.synchronize_calls >= 1);  // Release drains before unwinding
+}
+#endif

@@ -13,36 +13,6 @@ namespace compqsim {
 namespace runtime {
 namespace {
 
-// Transfer 项与 memory 项同布局(静态断言守卫);批量调用直接重解释
-// 指针,零中间分配。
-static_assert(sizeof(communication::TransferGatherItem) == sizeof(memory::GatherItem) &&
-                  std::is_standard_layout_v<communication::TransferGatherItem> &&
-                  std::is_standard_layout_v<memory::GatherItem> &&
-                  offsetof(communication::TransferGatherItem, src) ==
-                      offsetof(memory::GatherItem, src) &&
-                  offsetof(communication::TransferGatherItem, dst_offset) ==
-                      offsetof(memory::GatherItem, dst_offset) &&
-                  offsetof(communication::TransferGatherItem, bytes) ==
-                      offsetof(memory::GatherItem, bytes),
-              "TransferGatherItem must stay layout-identical to memory::GatherItem");
-static_assert(sizeof(communication::TransferScatterItem) == sizeof(memory::ScatterItem) &&
-                  std::is_standard_layout_v<communication::TransferScatterItem> &&
-                  std::is_standard_layout_v<memory::ScatterItem> &&
-                  offsetof(communication::TransferScatterItem, dst) ==
-                      offsetof(memory::ScatterItem, dst) &&
-                  offsetof(communication::TransferScatterItem, src_offset) ==
-                      offsetof(memory::ScatterItem, src_offset) &&
-                  offsetof(communication::TransferScatterItem, bytes) ==
-                      offsetof(memory::ScatterItem, bytes),
-              "TransferScatterItem must stay layout-identical to memory::ScatterItem");
-
-const memory::GatherItem* as_memory(const communication::TransferGatherItem* items) {
-  return reinterpret_cast<const memory::GatherItem*>(items);
-}
-const memory::ScatterItem* as_memory(const communication::TransferScatterItem* items) {
-  return reinterpret_cast<const memory::ScatterItem*>(items);
-}
-
 memory::DeviceAllocator* require_allocator(int device_id) {
   auto* alloc = memory::MemoryManager::instance().device_allocator(device_id);
   if (alloc == nullptr) {
@@ -52,14 +22,9 @@ memory::DeviceAllocator* require_allocator(int device_id) {
   return alloc;
 }
 
-bool sets_empty_hook() { return memory::MemoryManager::instance().sets_empty(); }
-
 }  // namespace
 
-MemoryPayloadPort::MemoryPayloadPort() {
-  // finalize 前置守卫钩子:每个适配器实例登记同一实现(幂等)。
-  communication::detail::install_memory_sets_empty_hook(&sets_empty_hook);
-}
+MemoryPayloadPort::MemoryPayloadPort() = default;
 
 const std::byte* MemoryPayloadPort::block_payload_read(
     const compression::CompressedBlock& block) const {
@@ -107,29 +72,31 @@ void MemoryPayloadPort::sync_copy_stream(int device_id) {
   require_allocator(device_id)->sync_copy_stream();
 }
 void MemoryPayloadPort::gather_d2h_batch(int device_id, void* host_dst,
-                                         const communication::TransferGatherItem* items,
+                                         const GatherItem* items,
                                          std::size_t count, const ScratchBudget& budget) {
-  require_allocator(device_id)->gather_d2h_batch(host_dst, as_memory(items), count, budget);
+  require_allocator(device_id)->gather_d2h_batch(host_dst, items, count, budget);
 }
 void MemoryPayloadPort::scatter_h2d_batch(int device_id, const void* host_src,
-                                          const communication::TransferScatterItem* items,
+                                          const ScatterItem* items,
                                           std::size_t count, const ScratchBudget& budget) {
-  require_allocator(device_id)->scatter_h2d_batch(host_src, as_memory(items), count, budget);
+  require_allocator(device_id)->scatter_h2d_batch(host_src, items, count, budget);
 }
 void MemoryPayloadPort::scatter_d2d(int device_id, const void* src_slab,
-                                    const communication::TransferScatterItem* items,
+                                    const ScatterItem* items,
                                     std::size_t count, bool remote_slab,
                                     const ScratchBudget& budget) {
-  require_allocator(device_id)->scatter_d2d(src_slab, as_memory(items), count, remote_slab, budget);
+  require_allocator(device_id)->scatter_d2d(src_slab, items, count, remote_slab, budget);
 }
 bool MemoryPayloadPort::try_gather_d2d(int device_id, void* dst_slab,
-                                       const communication::TransferGatherItem* items,
+                                       const GatherItem* items,
                                        std::size_t count, const ScratchBudget& budget) {
   try {
-    require_allocator(device_id)->gather_d2d(dst_slab, as_memory(items), count, budget);
+    require_allocator(device_id)->gather_d2d(dst_slab, items, count, budget);
     return true;
-  } catch (const memory::DeviceOOMError&) {
+  } catch (const memory::ScratchBudgetError&) {
     return false;  // 预算类拒绝:调用方回滚新 slab 并回落 wire
+  } catch (const memory::DeviceOOMError&) {
+    return false;  // 设备物理 OOM:同样回滚并回落 wire
   }
 }
 
@@ -137,12 +104,9 @@ void* MemoryPayloadPort::try_allocate_ipc_slab(int device_id, const ScratchBudge
                                                const std::string& key, std::uint64_t needed,
                                                std::uint64_t desired, std::size_t meta_bytes,
                                                std::uint64_t& cap_out,
-                                               communication::IpcHandleBytes& handle_out) {
-  memory::IpcMemHandle handle{};
-  void* ptr = memory::MemoryManager::instance().try_allocate_ipc_slab(
-      device_id, budget, key, needed, desired, meta_bytes, cap_out, handle);
-  handle_out.bytes = handle.bytes;
-  return ptr;
+                                               IpcMemHandle& handle_out) {
+  return memory::MemoryManager::instance().try_allocate_ipc_slab(
+      device_id, budget, key, needed, desired, meta_bytes, cap_out, handle_out);
 }
 void MemoryPayloadPort::release_ipc_slab(int device_id, const std::string& key, std::uint64_t cap,
                                          void* ptr) {
@@ -153,10 +117,8 @@ bool MemoryPayloadPort::admit_ipc_scratch(int device_id, const ScratchBudget& bu
   return memory::MemoryManager::instance().admit_ipc_scratch(device_id, budget, meta_bytes);
 }
 void* MemoryPayloadPort::open_ipc_buffer(int device_id,
-                                         const communication::IpcHandleBytes& handle) {
-  memory::IpcMemHandle mem_handle{};
-  mem_handle.bytes = handle.bytes;
-  return require_allocator(device_id)->open_ipc_buffer(mem_handle);
+                                         const IpcMemHandle& handle) {
+  return require_allocator(device_id)->open_ipc_buffer(handle);
 }
 void MemoryPayloadPort::close_ipc_buffer(int device_id, void* ptr) {
   require_allocator(device_id)->close_ipc_buffer(ptr);
@@ -167,4 +129,12 @@ void MemoryPayloadPort::note_external_host_usage(const std::string& key, std::ui
 }
 
 }  // namespace runtime
+
+namespace communication::detail {
+// Fixed finalize storage-set guard implementation owned by the runtime
+// adapter TU; communication headers stay memory-free.
+bool memory_sets_empty() {
+  return memory::MemoryManager::instance().sets_empty();
+}
+}  // namespace communication::detail
 }  // namespace compqsim

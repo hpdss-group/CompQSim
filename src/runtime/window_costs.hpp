@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <set>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "runtime/distribution.hpp"
 #include "runtime/window_scheduler.hpp"
 #include "state/compressed_state.hpp"
+#include "state/orbit_alias_table.hpp"
 
 namespace compqsim {
 
@@ -123,5 +125,51 @@ bool persistent_admissible(const PersistentPrefixCost& cost, const Options& opti
 // 阶段起始 owner 取包的权威复核:质量缓冲预订后以当前 Host 占用检查
 // 取包峰值增量是否仍在余量内(与取包前的预检合并判断,非两次独立通过)。
 bool stage_owner_fetch_admissible(std::uint64_t increment, const Options& options);
+
+// 纯本地准入计算(无集体、无 trace):瞬态最长可容纳前缀 → 持久前缀
+// 截断 → 预取共存判定。集体决定(MIN/AND)留在 admit_window;本函数可
+// 脱离 MPI 单测。
+struct LocalAdmission {
+  std::uint64_t width = 0;
+  bool prefetch_ok = true;
+};
+
+// 准入计算的共享输入包(阶段内恒定与逐准入需求统一):local_admission
+// 与 admit_window 共用同一事实束,杜绝两处参数序漂移。
+struct AdmissionInputs {
+  const StageDistribution& source;
+  CompressedState& state;
+  const Options& options;
+  std::uint64_t bpg = 0;
+  std::uint64_t capacity_bound = 0;
+  std::uint64_t window_budget = 0;
+  int me = 0;
+  std::uint64_t coexistence_bytes = 0;
+  bool transactional = false;
+  std::uint64_t pending_payload = 0;
+  std::uint64_t pending_meta = 0;
+  const OwnerRegistry* registry = nullptr;
+  const StageLocalIndex* local_index = nullptr;
+};
+
+LocalAdmission local_admission(const BlockGroupIterator& it, const WindowSchedule& candidate,
+                               const AdmissionInputs& in);
+
+// 阶段起始跨卡 owner 计价(纯本地计算):别名表分类为本地引用(执行者
+// 本地读 owner 源态)与远程请求(定向取回),并核算远程取回的新租约+帧
+// 共存增量与 Host 预算 room 的判定。取包本身与预订集体仍由驱动在原
+// 时点执行,本函数不发起交换。
+struct StageOwnerPricing {
+  std::vector<std::pair<BlockId, BlockId>> local_refs;
+  std::vector<std::pair<BlockId, int>> requests;
+  OwnerRegistry registry;  // 去重后的 (owner, dest) 登记,与 requests 同源同内容
+  std::uint64_t increment = 0;
+  std::string error;
+};
+
+StageOwnerPricing price_stage_owners(
+    const std::vector<orbit_alias_table::Record>& alias_table,
+    const StageDistribution& current, const StageDistribution& next, const CompressedState& state,
+    const Options& options, const StateLayout& layout, int me);
 
 }  // namespace compqsim

@@ -303,6 +303,19 @@ class HipDeviceAllocator final : public DeviceAllocator {
                    const ScratchBudget& budget) override {
     if (count == 0) return;
     hip_check(hipSetDevice(device_id_), "hipSetDevice(scatter)");
+    const auto copy_direct = [&] {
+      for (std::size_t i = 0; i < count; ++i) {
+        if (items[i].bytes == 0) continue;
+        hip_check(hipMemcpyAsync(items[i].dst,
+                                 static_cast<const unsigned char*>(src_slab) + items[i].src_offset,
+                                 items[i].bytes, hipMemcpyDeviceToDevice, copy_stream_),
+                  "hipMemcpyAsync(scatter item)");
+      }
+    };
+    if (!remote_slab && count <= kDirectMemcpyThreshold) {
+      copy_direct();
+      return;
+    }
     const auto launch_scatter_slice = [&](const ScatterItem* slice, std::size_t slice_count) {
       const std::size_t meta_bytes = slice_count * sizeof(ScatterItem);
       const std::size_t meta_off = allocate_meta_offset(meta_bytes, budget);
@@ -330,14 +343,8 @@ class HipDeviceAllocator final : public DeviceAllocator {
       }
       return;
     }
-    if ((!remote_slab && count <= kDirectMemcpyThreshold) || !kernel_ok) {
-      for (std::size_t i = 0; i < count; ++i) {
-        if (items[i].bytes == 0) continue;
-        hip_check(hipMemcpyAsync(items[i].dst,
-                                 static_cast<const unsigned char*>(src_slab) + items[i].src_offset,
-                                 items[i].bytes, hipMemcpyDeviceToDevice, copy_stream_),
-                  "hipMemcpyAsync(scatter item)");
-      }
+    if (!kernel_ok) {
+      copy_direct();
       return;
     }
     launch_scatter_slice(items, count);
@@ -514,15 +521,15 @@ class HipDeviceAllocator final : public DeviceAllocator {
   void ensure_meta_buffers(std::size_t new_cap, const ScratchBudget& budget) {
     if (new_cap <= meta_cap_bytes_) return;
     if (scratch_reserve && !scratch_reserve(new_cap, new_cap, budget)) {
-      throw DeviceOOMError("compqsim: HIP meta scratch growth exceeds memory budget");
+      throw ScratchBudgetError("compqsim: HIP meta scratch growth exceeds memory budget");
     }
     void* new_host = nullptr;
     const hipError_t herr = hipHostMalloc(&new_host, new_cap, hipHostMallocDefault);
     if (herr == hipErrorOutOfMemory || herr == hipErrorMemoryAllocation) {
       // 宿主 pinned OOM 是宿主资源失败(普通错误类),不得冒充设备 OOM
       // 触发池恢复/发送回落等设备侧语义。
-      throw std::runtime_error(std::string("compqsim: HIP hipHostMalloc(meta) OOM: ") +
-                               hipGetErrorString(herr));
+      throw HostOOMError(std::string("compqsim: HIP hipHostMalloc(meta) OOM: ") +
+                         hipGetErrorString(herr));
     }
     hip_check(herr, "hipHostMalloc(meta)");
     void* new_dev = nullptr;
@@ -543,7 +550,7 @@ class HipDeviceAllocator final : public DeviceAllocator {
     const ScratchPeak peak = staging_growth_peak(bytes);
     if ((peak.device || peak.host_pinned) && scratch_reserve &&
         !scratch_reserve(peak.device, peak.host_pinned, budget)) {
-      throw DeviceOOMError("compqsim: HIP staging scratch growth exceeds memory budget");
+      throw ScratchBudgetError("compqsim: HIP staging scratch growth exceeds memory budget");
     }
     // Allocate both replacements before committing either: failing the host
     // allocation after swapping the device buffer would leave the device and
@@ -560,8 +567,8 @@ class HipDeviceAllocator final : public DeviceAllocator {
       if (herr != hipSuccess) {
         if (new_dev != nullptr) static_cast<void>(hipFree(new_dev));
         if (herr == hipErrorOutOfMemory || herr == hipErrorMemoryAllocation) {
-          throw std::runtime_error(std::string("compqsim: HIP hipHostMalloc(staging) OOM: ") +
-                                   hipGetErrorString(herr));
+          throw HostOOMError(std::string("compqsim: HIP hipHostMalloc(staging) OOM: ") +
+                             hipGetErrorString(herr));
         }
         hip_check(herr, "hipHostMalloc(staging)");  // throws
       }

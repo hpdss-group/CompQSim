@@ -24,7 +24,7 @@ class IpcSlabManager {
     void* ptr = nullptr;
     std::uint64_t capacity = 0;
     std::uint64_t generation = 0;
-    IpcHandleBytes handle{};
+    IpcMemHandle handle{};
   };
 
   IpcSlabManager(PayloadTransferPort& port, int device_id);
@@ -56,7 +56,7 @@ class IpcSlabManager {
   void release_retired(const std::vector<int>& peers);
 
   // 远端 slab 映射(代次变化时关闭旧映射重开);返回可直读指针。
-  void* open_remote(int src, const IpcHandleBytes& handle, std::uint64_t generation);
+  void* open_remote(int src, const IpcMemHandle& handle, std::uint64_t generation);
 
   // 拆除:同步拷贝流、关闭全部远端映射、释放发送 slab 与退休 slab。
   // 不抛异常(析构/展开路径共用)。
@@ -69,7 +69,7 @@ class IpcSlabManager {
     void* ptr = nullptr;
     std::uint64_t capacity = 0;
     std::uint64_t generation = 0;
-    IpcHandleBytes handle{};
+    IpcMemHandle handle{};
     void* retired_ptr = nullptr;
     std::uint64_t retired_cap = 0;
   };
@@ -82,7 +82,7 @@ class IpcSlabManager {
     void* old_ptr = nullptr;
     std::uint64_t old_cap = 0;
     std::uint64_t old_gen = 0;
-    IpcHandleBytes old_handle{};
+    IpcMemHandle old_handle{};
     void* new_ptr = nullptr;
     std::uint64_t new_cap = 0;
   };

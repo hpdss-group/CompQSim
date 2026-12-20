@@ -11,6 +11,11 @@
   hipStream_t stream;
   int device = 0;
   unsigned blocks;
+  const bool dither_key_replay_;
+  std::uint64_t dither_replay_position_ = 0;
+  std::uint64_t* dither_replay_position() noexcept {
+    return dither_key_replay_ ? &dither_replay_position_ : nullptr;
+  }
   std::uint64_t total_bytes = 0, host_bytes = 0;
   DeviceBuffer trial, packets, concat, reduction;
   DeviceBuffer chunk_buffer, chunk_decoded, generic_payload, batch_scratch;
@@ -51,7 +56,7 @@
         chunk_count(compression::native_chunk_count(static_cast<std::uint32_t>(count))),
         multichunk(chunk_count > 1), workspace_layout(working_layout),
         native_values(2 * chunk_amplitudes), batch_width(width), stream(producing_stream),
-        blocks(partial_count(chunk_amplitudes)) {
+        blocks(partial_count(chunk_amplitudes)), dither_key_replay_(dither_replay) {
     const auto expected = PlanarCodec::estimate_device_bytes(n, workspace_layout, codec, width);
     checked(hipGetDevice(&device), "get device");
     trial.allocate(std::uint64_t(chunk_amplitudes) * sizeof(float2));
@@ -64,7 +69,6 @@
     packets.allocate(capacity);
     if (capacity) {
       scalar = std::make_unique<native_codec::BatchCodecF32>(native_values, 1, stream);
-      scalar->set_dither_replay(dither_replay);
     }
     if (multichunk) {
       // Per-chunk AoS staging and decoded reconstruction scratch.
@@ -91,7 +95,6 @@
       for (auto& slot : batch_slots) {
         slot = std::make_unique<NativeBatchSlot>(native_values,
                                                 blocks_per_slot(batch_streams_window(batch_width, chunk_count)));
-        slot->codec.set_dither_replay(dither_replay);
         total_bytes += slot->device_bytes();
         host_bytes += slot->requirements.host_workspace_bytes;
       }
@@ -389,7 +392,8 @@
       const auto quality = preview_geometry ? quality_output(worker * per_slot, slot->count)
                                             : native_codec::BatchQuality{};
       slot->codec.submit_compression(source, slot->packets.data, slot->count, eb, nullptr,
-                                     preview_geometry, support[worker], quality);
+                                     preview_geometry, support[worker], quality,
+                                     dither_replay_position());
       if (stagger_workers && worker == 0 && batch_slots[1]->count)
         checked(hipEventRecord(encode_ready.event, slot->worker.handle),
                 "stagger wide batch encoders");

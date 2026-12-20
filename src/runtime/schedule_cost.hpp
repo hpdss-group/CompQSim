@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "backend/execution_context.hpp"
+#include "backend/native_plan_limits.hpp"
 #include "planner/pauli_orbit_plan.hpp"
 #include "compression/envelope_format.hpp"
 #include "compression/stage_fidelity.hpp"

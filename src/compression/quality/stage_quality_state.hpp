@@ -138,6 +138,8 @@ class StageQualityState {
     }
   }
 
+  // Clears only the active binding; written markers stay set (abort-only,
+  // no same-stage group retry guarantee).
   void clear_group_binding() noexcept { group_bound_ = false; }
 
   void write_bound(std::uint64_t rank, const compression::BlockQuality& quality) {

@@ -16,8 +16,6 @@
 
 namespace compqsim {
 
-struct Options;  // compqsim/options.hpp(此处仅友元声明需要)
-
 // 试探记录仅在阶段成功提交后生成,故记录本身即已接受的已认证试探
 // (失败试探不生成记录,计数见 RunStats::attempted_groups)——不再设
 // attempt/accepted/feasible 恒定字段误导消费者。
@@ -249,7 +247,6 @@ class SimulationResult {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 
-  friend SimulationResult simulate(const Circuit&, const Options&);
   friend SimulationResult detail::make_simulation_result(
       detail::SimulationResultParts&&);
   explicit SimulationResult(std::unique_ptr<Impl> impl);

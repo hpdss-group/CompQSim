@@ -14,15 +14,13 @@ namespace compqsim::backend::hip::native_codec::detail {
 
 // 熵与重放原语统一在 dither_entropy.hpp(read_dither_entropy/
 // draw_dither_key/replay_dither_key);本 TU 只保留键对组装。
-static void draw_dither_keys(std::uint32_t (&keys)[2], bool replay,
-                             std::uint64_t& replay_position) {
-  if (replay) {
-    keys[0] = replay_dither_key(replay_position);
-    keys[1] = replay_dither_key(replay_position);
+static void draw_dither_keys(std::uint32_t (&keys)[2], std::uint64_t* replay_position) {
+  if (replay_position != nullptr) {
+    keys[0] = replay_quantized_dither_key(*replay_position);
+    keys[1] = replay_quantized_dither_key(*replay_position);
     return;
   }
-  keys[0] = draw_dither_key();
-  keys[1] = draw_dither_key();
+  draw_dither_key_pair(keys);
 }
 
 namespace {
@@ -636,7 +634,7 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
                          std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, float bound, hipStream_t stream, float* preview, int* stock_chunks,
                          int* predictor_models, bool enable_dither_grid,
-                         DitherRuns support, Reduction* partials, bool dither_replay,
+                         DitherRuns support, Reduction* partials,
                          std::uint64_t* replay_position) {
   const dim3 grid(chunks, count);
   const bool shifted = enable_dither_grid && (preview || partials);
@@ -650,9 +648,7 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
     for (unsigned run = 0; run < 2; ++run) {
       if (run ? count <= support.split : !support.split) continue;
       std::uint32_t keys[2];
-      std::uint64_t local_position = replay_position != nullptr ? *replay_position : 0;
-      draw_dither_keys(keys, dither_replay && replay_position != nullptr, local_position);
-      if (replay_position != nullptr) *replay_position = local_position;
+      draw_dither_keys(keys, replay_position);
       scan.a[run] = keys[0];
       scan.b[run] = keys[1];
       need_scan |= !support.flags[run];

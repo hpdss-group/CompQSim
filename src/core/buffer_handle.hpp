@@ -8,6 +8,8 @@
 // 只经设备侧接口(上传/persist/拷贝)移动,不暴露统一裸地址。
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -41,6 +43,25 @@ struct BufferHandle {
 };
 
 inline constexpr BufferHandle kNullBuffer{};
+
+// Opaque 64-byte IPC memory handle (HIP-free; device allocator fills raw bytes).
+struct IpcMemHandle {
+  std::array<std::byte, 64> bytes{};
+};
+
+// Batched device<->host copy descriptors shared by memory, communication and
+// the device allocator. One definition avoids mirrored types and aliasing casts.
+struct GatherItem {
+  const void* src = nullptr;
+  std::uint64_t dst_offset = 0;
+  std::uint64_t bytes = 0;
+};
+
+struct ScatterItem {
+  void* dst = nullptr;
+  std::uint64_t src_offset = 0;
+  std::uint64_t bytes = 0;
+};
 
 // 当前操作所属的显式预算(device/host,MiB;0 = 自动/不限):由每次
 // 工作区操作(交换/编解码)的调用方逐次传递,不再依赖任何全局最近

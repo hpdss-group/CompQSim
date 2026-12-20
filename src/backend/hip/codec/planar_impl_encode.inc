@@ -295,7 +295,7 @@
         auto* reconstruction =
             preview_geometry ? static_cast<float*>(slot->decoded.data) : nullptr;
         slot->codec.submit_compression(source, slot->packets.data, slot->count, eb,
-                                       reconstruction, true);
+                                       reconstruction, true, {}, {}, dither_replay_position());
       }
       if (submitted_streams && early_submit) early_submit(submit_user);
       for (auto& slot : batch_slots) {
@@ -599,7 +599,8 @@
                   "order native encode after producer");
           const auto* source = prepare_pfpl_raw_input(*slot);
           slot->codec.submit_compression(source, slot->packets.data, slot->count, eb,
-                                         static_cast<float*>(slot->decoded.data), true);
+                                         static_cast<float*>(slot->decoded.data), true, {}, {},
+                                         dither_replay_position());
         }
         if (first_submit && early_submit) early_submit(submit_user);
         first_submit = false;

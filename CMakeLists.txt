@@ -224,10 +224,12 @@ if(COMPQSIM_BUILD_HIP)
     src/backend/hip/session/context_devices.hip
     src/backend/hip/session/device_allocator.hip
     src/backend/hip/session/execution_context.hip
-    src/backend/hip/session/hip_backend.hip)
+    src/backend/hip/session/hip_backend.hip
+    src/runtime/schedule_cost_native.cpp)
   target_link_libraries(compqsim_hip
     PUBLIC compqsim::compqsim compqsim_hip_runtime
-    PRIVATE compqsim::hip_gate_ops compqsim::hip_codec_ops compqsim_build_config)
+    PRIVATE compqsim::hip_gate_ops compqsim::hip_codec_ops
+            compqsim::fidelity_ops compqsim_build_config)
 
   set_target_properties(compqsim_hip_gate_ops compqsim_hip_codec_ops
     PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -263,7 +265,11 @@ add_library(compqsim_payload_port STATIC
 add_library(compqsim::payload_port ALIAS compqsim_payload_port)
 target_link_libraries(compqsim_payload_port
   PUBLIC compqsim_comm
-  PRIVATE compqsim::compqsim)
+  PRIVATE compqsim::compqsim compqsim_build_config)
+set_target_properties(compqsim_payload_port PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(compqsim_payload_port PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 # ---------------------------------------------------------------------------
 # Distributed execution layer (COMPQSIM_WITH_MPI=ON)。
@@ -532,6 +538,40 @@ if(COMPQSIM_WITH_TESTS)
                 $<TARGET_FILE:compqsim_device_binding_contract_tests>)
       set_tests_properties(mpi_device_binding_contract_np3 PROPERTIES
         LABELS "premerge;cpu;mpi" PROCESSORS 3 TIMEOUT 30
+        ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    endif()
+    compqsim_add_dist_driver(compqsim_ipc_abandon_abort_driver
+      tests/mpi/ipc_abandon_abort_driver.cpp)
+    add_test(NAME mpi_ipc_abandon_abort
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
+              $<TARGET_FILE:compqsim_ipc_abandon_abort_driver> --
+              "did not abort" "exchange protected region failure")
+    set_tests_properties(mpi_ipc_abandon_abort PROPERTIES
+      LABELS "premerge;mpi;exchange" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
+      ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    add_test(NAME mpi_ipc_unpack_abort
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
+              $<TARGET_FILE:compqsim_ipc_abandon_abort_driver> unpack-error --
+              "did not abort" "exchange protected region failure")
+    set_tests_properties(mpi_ipc_unpack_abort PROPERTIES
+      LABELS "premerge;mpi;exchange" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
+      ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    add_test(NAME mpi_ipc_bidir_unpack_abort
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
+              $<TARGET_FILE:compqsim_ipc_abandon_abort_driver> bidirectional-unpack-error --
+              "did not abort" "exchange protected region failure")
+    set_tests_properties(mpi_ipc_bidir_unpack_abort PROPERTIES
+      LABELS "premerge;mpi;exchange" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
+      ENVIRONMENT "${_compqsim_mpi_test_env20}")
+    if(COMPQSIM_ENABLE_CONTRACT_CHECKS)
+      compqsim_add_dist_driver(compqsim_exchange_abandon_abort_driver
+        tests/mpi/exchange_abandon_abort_driver.cpp)
+      add_test(NAME mpi_exchange_abandon_abort
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mpi/expect_abort.sh 2
+                $<TARGET_FILE:compqsim_exchange_abandon_abort_driver> --
+                "did not abort" "abandoned exchange operation before readiness confirmation")
+      set_tests_properties(mpi_exchange_abandon_abort PROPERTIES
+        LABELS "premerge;mpi;exchange" RESOURCE_LOCK "compqsim_gpu" TIMEOUT 30
         ENVIRONMENT "${_compqsim_mpi_test_env20}")
     endif()
     add_executable(compqsim_mpi_tests

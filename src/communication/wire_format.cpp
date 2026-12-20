@@ -48,6 +48,9 @@ std::uint16_t read_message_header(Reader& r, std::size_t len) {
     throw_wire("unknown message type");
   if (std::uint64_t(payload_len) + kMessageHeaderSize != len)
     throw_wire("payload_len inconsistent with message size");
+  if (std::uint64_t(count) * compression::kEnvelopePrefixSize > r.remaining())
+    throw_wire("block count " + std::to_string(count) +
+               " exceeds remaining envelope bytes");
   return count;
 }
 
@@ -151,7 +154,7 @@ std::vector<std::byte> encode_message(
   put_u16(out, static_cast<std::uint16_t>(blocks.size()));
   const std::size_t payload_len_pos = out.size();
   put_u32(out, 0);  // 占位,信封写完后回填
-  std::map<int, std::vector<TransferGatherItem>> dev_gathers;
+  std::map<int, std::vector<GatherItem>> dev_gathers;
   for (const compression::CompressedBlock* block : blocks) {
     write_envelope_header(out, *block,
                           "compqsim: wire: block representation has no wire encoding");
@@ -163,7 +166,7 @@ std::vector<std::byte> encode_message(
       if (!port.device_attached(dev)) {
         throw_wire("device block in message but no device allocator is attached");
       }
-      dev_gathers[dev].push_back(TransferGatherItem{
+      dev_gathers[dev].push_back(GatherItem{
           port.device_read(block->payload), off, block->meta.payload_len});
     } else {
       std::memcpy(out.data() + off, port.block_payload_read(*block),
@@ -219,7 +222,7 @@ std::vector<compression::CompressedBlock> decode_message_to_tier(
   const auto count = read_message_header(r, len);
   std::vector<compression::CompressedBlock> blocks;
   blocks.reserve(count);
-  std::vector<TransferScatterItem> scatter_items;
+  std::vector<ScatterItem> scatter_items;
   for (std::uint16_t i = 0; i < count; ++i) {
     compression::CompressedBlock block = read_block_envelope(r);
     const std::uint64_t payload_len = block.meta.payload_len;
@@ -233,7 +236,7 @@ std::vector<compression::CompressedBlock> decode_message_to_tier(
       auto handle = port.try_allocate_device_payload(payload_len, device_id, device_budget_mb);
       if (!handle.null()) {
         block.payload = handle;
-        scatter_items.push_back(TransferScatterItem{
+        scatter_items.push_back(ScatterItem{
             port.device_write(block.payload, payload_len), r.pos, payload_len});
       } else {
         block.payload = port.allocate_host_payload(payload_len);

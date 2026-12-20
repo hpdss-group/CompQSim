@@ -315,8 +315,6 @@ struct BatchCodecF32::Impl {
   PinnedBuffer host_results;
   void* mapped_results = nullptr;
   int device = 0;
-  bool dither_replay = false;
-  std::uint64_t dither_position = 0;
   std::size_t active = 0;
   Pending pending = Pending::idle;
 
@@ -370,7 +368,7 @@ struct BatchCodecF32::Impl {
 
   void launch_compression(const float* input, void* packets, std::size_t count, float bound,
                           float* preview, bool enable_dither_grid, DitherRuns support,
-                          BatchQuality quality) {
+                          BatchQuality quality, std::uint64_t* dither_replay_position) {
     active = count;
     pending = Pending::compression;
     const auto stride = memory.packet_stride;
@@ -383,8 +381,8 @@ struct BatchCodecF32::Impl {
                                 memory.input_stride, stride, count, bound, stream, preview,
                                 measured && rice_enabled ? encoded_offsets : nullptr,
                                 measured && predict_enabled ? models : nullptr,
-                                enable_dither_grid, support, quality.partials, dither_replay,
-                                dither_replay ? &dither_position : nullptr);
+                                enable_dither_grid, support, quality.partials,
+                                dither_replay_position);
     const dim3 stripes((chunks + kPackSlots - 1) / kPackSlots, count);
     scan_pack_staged<<<stripes, kCopyThreads, 0, stream>>>(
         scratch_bytes, data, memory.input_stride, stride, bytes, chunks, bound,
@@ -444,22 +442,22 @@ BatchCodecF32::~BatchCodecF32() = default;
 
 BatchMemoryRequirements BatchCodecF32::memory_requirements() const noexcept { return impl_->memory; }
 
-void BatchCodecF32::set_dither_replay(bool enabled) { impl_->dither_replay = enabled; }
-
 void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
                                       float bound) {
-  submit_compression(input, packets, count, bound, nullptr);
+  submit_compression(input, packets, count, bound, nullptr, false, {}, {}, nullptr);
 }
 
 void BatchCodecF32::submit_compression(const float* input, void* packets, std::size_t count,
                                       float bound, float* encoded_preview,
                                       bool enable_dither_grid, DitherRuns support,
-                                      BatchQuality quality) {
+                                      BatchQuality quality,
+                                      std::uint64_t* dither_replay_position) {
   auto& p = *impl_;
   p.require_submit(input, packets, count);
   p.require_preview(input, packets, encoded_preview, quality);
   check_encode_bound(bound);
-  p.launch_compression(input, packets, count, bound, encoded_preview, enable_dither_grid, support, quality);
+  p.launch_compression(input, packets, count, bound, encoded_preview, enable_dither_grid,
+                       support, quality, dither_replay_position);
 }
 
 void BatchCodecF32::finish_compression(std::size_t* lengths, bool defer_invalid_extent) {

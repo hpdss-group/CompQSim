@@ -136,6 +136,14 @@ class WindowBudgetLedger {
     state_ = GroupState::kNone;
   }
 
+  // Abort an active group without committing balance or window count.
+  void cancel_group() noexcept {
+    if (state_ == GroupState::kActive) {
+      active_credit_ = GroupCredit{};
+      state_ = GroupState::kNone;
+    }
+  }
+
  private:
   friend AliasApplyResult apply_alias_proposals(std::vector<CompressedBlock>&,
                                                 BlockQuality*,

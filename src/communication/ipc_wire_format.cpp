@@ -1,6 +1,7 @@
 #include "communication/ipc_wire_format.hpp"
 
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -27,10 +28,14 @@ std::uint64_t ipc_entry_bytes(const IpcSendEntry& entry) {
   return bytes;
 }
 
-std::vector<std::byte> encode_ipc_packet(std::uint64_t slab_gen, const IpcHandleBytes& handle,
+std::vector<std::byte> encode_ipc_packet(std::uint64_t slab_gen, const IpcMemHandle& handle,
                                          std::uint64_t total_slab_bytes,
                                          const IpcSendEntry* entries, std::size_t count) {
   using namespace wire_codec;
+  if (count > std::numeric_limits<std::uint32_t>::max()) {
+    throw std::runtime_error("compqsim: exchange: IPC1 block count " +
+                             std::to_string(count) + " exceeds u32 count field");
+  }
   std::uint64_t exact_bytes = kIpcHeaderBytes;
   for (std::size_t i = 0; i < count; ++i) exact_bytes += ipc_entry_bytes(entries[i]);
   std::vector<std::byte> out;
@@ -49,12 +54,14 @@ std::vector<std::byte> encode_ipc_packet(std::uint64_t slab_gen, const IpcHandle
     if (entry.storage_kind == kIpcKindSlab) {
       put_u64(out, entry.slab_offset);
     } else if (entry.storage_kind == kIpcKindInlineHost) {
-      if (entry.block->meta.payload_len > 0 && entry.inline_payload == nullptr) {
-        throw std::invalid_argument(
-            "compqsim: exchange: IPC1 inline entry needs resolved host payload bytes");
+      const std::uint32_t payload_len = entry.block->meta.payload_len;
+      if (payload_len > 0) {
+        if (entry.inline_payload == nullptr) {
+          throw std::invalid_argument(
+              "compqsim: exchange: IPC1 inline entry needs resolved host payload bytes");
+        }
+        out.insert(out.end(), entry.inline_payload, entry.inline_payload + payload_len);
       }
-      out.insert(out.end(), entry.inline_payload,
-                 entry.inline_payload + entry.block->meta.payload_len);
     }
   }
   return out;
@@ -75,10 +82,23 @@ IpcParsedPacket parse_ipc_packet(const std::byte* data, std::size_t len) {
   if (magic != kIpcWireMagic || version != kIpcWireVersion) {
     fail_ipc("bad magic or version");
   }
+  constexpr std::size_t kMinEntryBytes = compression::kEnvelopePrefixSize + 1;
+  if (std::uint64_t(block_count) * kMinEntryBytes > r.remaining()) {
+    fail_ipc("block count " + std::to_string(block_count) +
+             " exceeds remaining packet bytes");
+  }
   packet.entries.reserve(block_count);
   for (std::uint32_t bi = 0; bi < block_count; ++bi) {
     IpcParsedEntry entry;
-    entry.block = read_block_envelope(r);
+    try {
+      entry.block = read_block_envelope(r);
+    } catch (const std::invalid_argument& e) {
+      fail_ipc(std::string("invalid block metadata: ") + e.what());
+    } catch (const std::exception& e) {
+      const std::string what = e.what();
+      if (what.rfind(kErrPrefix, 0) == 0) throw std::runtime_error(what);
+      fail_ipc(what);
+    }
     entry.storage_kind = r.u8();
     const std::uint32_t payload_len = entry.block.meta.payload_len;
     if (entry.storage_kind == kIpcKindEmpty) {

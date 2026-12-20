@@ -37,6 +37,11 @@ if [[ $rc -eq 0 ]]; then
   sed -n '1,160p' "$log" >&2
   exit 1
 fi
+if [[ $rc -eq 124 ]]; then
+  echo "expect_abort: driver timed out (hanged) instead of aborting" >&2
+  sed -n '1,160p' "$log" >&2
+  exit 1
+fi
 if grep -qF "$forbidden" "$log"; then
   echo "expect_abort: forbidden marker present: $forbidden" >&2
   sed -n '1,160p' "$log" >&2

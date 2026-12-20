@@ -166,12 +166,22 @@ struct CompressedBlock {
 inline bool is_lossy_representation(Representation representation) noexcept {
   return exactness(representation) == Exactness::kLossy;
 }
-// 压缩表示(非 Raw/Zero/Alias 的载荷编码;路由谓词,不是精确性判断):
-// Structural/Quantized/Real。旧 is_lossy_codec 的路由用法由此承接。
-inline bool is_compressed_representation(const BlockMeta& meta) noexcept {
-  const auto family = representation_family(meta.representation);
-  return family == RepresentationFamily::kStructural ||
-         family == RepresentationFamily::kQuantized;
+// 需要载荷编解码器的表示(非 Raw/Zero/Alias):Structural/Quantized/Real。
+// 旧 is_lossy_codec 的路由用法由此承接;明确排除 Zero,载荷解码限制用它。
+inline constexpr bool is_encoded_payload_representation(Representation representation) noexcept {
+  return representation == Representation::kStructural ||
+         representation == Representation::kQuantized ||
+         representation == Representation::kReal;
+}
+inline constexpr bool is_compressed_representation(const BlockMeta& meta) noexcept {
+  return is_encoded_payload_representation(meta.representation);
+}
+
+// 批量/原生重载资格:Zero 有专门的清零路径且 refill 依赖输入序列一致,
+// 因此重载路由必须保留 Zero,不能复用载荷编解码谓词。
+inline constexpr bool is_batch_reload_representation(Representation representation) noexcept {
+  return representation == Representation::kZero ||
+         is_encoded_payload_representation(representation);
 }
 // Native streams retained in a published packet, derived from its final
 // metadata alone: generic native blocks count one stream per 2^16-amplitude

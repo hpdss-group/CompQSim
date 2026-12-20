@@ -86,7 +86,8 @@ void check_mpi(int rc, const char* what) {
                "(asymmetric per-rank failure, no local recovery, MPI_Abort 42)\n",
                what);
   std::fflush(stderr);
-  abort_job(MPI_COMM_WORLD, 42);
+  const MPI_Comm comm = session().comm != MPI_COMM_NULL ? session().comm : MPI_COMM_WORLD;
+  abort_job(comm, 42);
 }
 
 // 节点拓扑:节点代表 = 节点内(SHARED 域)最小全局 rank;全体 Allgather

@@ -497,7 +497,7 @@ void encode_batch_chunks(const float* input, unsigned char* scratch,
                          std::size_t input_stride, std::size_t packet_stride,
                          unsigned count, float eb, hipStream_t stream, float* preview, int* stock_chunks,
                          int* predictor_models, bool enable_dither_grid,
-                         DitherRuns support, Reduction* partials, bool dither_replay = false,
+                         DitherRuns support, Reduction* partials,
                          std::uint64_t* replay_position = nullptr);
 void decode_batch_chunks(const unsigned char* packets, float* output,
                          const int* offsets, int* statuses, int* reported,

@@ -180,7 +180,7 @@ CompressedState execute_test_stage(const Stage& stage, const StateLayout& layout
     // The gain must survive moving a submitted operation before gate launch.
     GroupOperation op(std::move(submitted));
     while (!op.advance()) {}
-    context.end_group();
+    op.end_group();
     for (auto& block : op.take_outputs()) destination.publish(std::move(block));
   }
   return destination;

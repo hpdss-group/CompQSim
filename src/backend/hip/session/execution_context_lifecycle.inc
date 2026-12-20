@@ -7,6 +7,7 @@
                       const std::vector<pauli_orbit::Mask>* orbit_masks = nullptr)
       : options_(options), workspace_layout_(workspace_layout_for_options(options)) {
     options_.validate();
+    dither_key_replay_ = runtime_switches.dither_key_replay;
     // 退役开关的唯一校验点是 simulate 启动时的 describe(单一 env 捕获);
     // 本构造不再重读 env。
     for (auto& counter : gate_plan_hits_) counter.store(0, std::memory_order_relaxed);
@@ -62,7 +63,6 @@
       banks_ = std::make_unique<WorkspaceBanks>(stream_, ws_bytes_, second_bank);
       if (lossy) {
         codecs_.ensure_encoded_io(profile.io_bytes);
-        dither_key_replay_ = runtime_switches.dither_key_replay;
         codecs_.install(std::make_unique<backend::hip::PlanarCodec>(
                             block_amplitudes_, stream_, workspace_layout_, compression::representation_for_options_codec(options_.codec),
                             batch_width_, dither_key_replay_));

@@ -46,7 +46,7 @@ struct IpcSendEntry {
 
 std::uint64_t ipc_entry_bytes(const IpcSendEntry& entry);
 
-std::vector<std::byte> encode_ipc_packet(std::uint64_t slab_gen, const IpcHandleBytes& handle,
+std::vector<std::byte> encode_ipc_packet(std::uint64_t slab_gen, const IpcMemHandle& handle,
                                          std::uint64_t total_slab_bytes,
                                          const IpcSendEntry* entries, std::size_t count);
 
@@ -61,7 +61,7 @@ struct IpcParsedEntry {
 
 struct IpcParsedPacket {
   std::uint64_t slab_gen = 0;
-  IpcHandleBytes handle{};
+  IpcMemHandle handle{};
   std::uint64_t total_slab_bytes = 0;
   std::vector<IpcParsedEntry> entries;
 };

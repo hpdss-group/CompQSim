@@ -188,8 +188,12 @@ class ExecutionContext : public QueryContext {
   // 组质量绑定(与 begin/end 成对):实际编码组在编码前 begin_group,
   // alias 决策后、发布前 end_group(校验写全并清绑定)。默认空实现供
   // 非采集路径;全零跳过组不创建活跃组,直接 write_zero_quality 按组号写。
+  // begin_group 要么成功建立绑定,要么失败后保持进入前状态。
   virtual void begin_group(std::uint64_t /*group*/) {}
   virtual void end_group() {}
+  // Abort an active group without committing its balance/window count.
+  // Abort-only: written quality markers remain (no same-stage group retry).
+  virtual void cancel_group() noexcept {}
   // A skipped canonical-Zero group still contributes one quality record per block.
   virtual void write_zero_quality(std::uint64_t group, std::size_t count) = 0;
   virtual std::vector<compression::BlockQuality> take_trial_quality() = 0;

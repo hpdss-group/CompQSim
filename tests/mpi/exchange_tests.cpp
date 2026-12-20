@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "build_config.hpp"
 #include "communication/exchange.hpp"
 #include "communication/mpi_exchange.hpp"
 #include "communication/mpi_session.hpp"
@@ -176,12 +177,15 @@ TEST_CASE("operation lifecycle: single slot, repeat, move, abandon", "[mpi][exch
   // 完成后槽位已释放:新一轮合法。
   CHECK(ex.begin({}).complete().empty());
 
-  // 放弃 pending 操作(异常展开语义)→ 毒化:后续 begin 拒绝。全体
-  // rank 同序执行(放弃发生在协商集体完成之后,无悬挂集合通信)。
-  {
+  // 放弃 pending 操作(异常展开语义)→ 毒化:后续 begin 拒绝。
+  // 多 rank 契约构建下放弃尚未完成就绪确认的操作(含零收发空轮)统一
+  // 进入作业级失败,由独立 abort 驱动验收;此处仅覆盖允许本地清理的
+  // 单 rank/Release 路径。
+  if (!compqsim::kContractChecks || ex.size() == 1) {
     ExchangeOperation abandoned = ex.begin({});
   }
-  REQUIRE_THROWS_AS(ex.begin({}), std::runtime_error);
+  if (!compqsim::kContractChecks || ex.size() == 1)
+    REQUIRE_THROWS_AS(ex.begin({}), std::runtime_error);
 }
 
 TEST_CASE("begin snapshots outbound blocks; caller storage is free after begin",

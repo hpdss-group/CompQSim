@@ -142,3 +142,24 @@ TEST_CASE("storage statistics track transient peak", "[state]") {
   CHECK(manager.peak_transient(state.storage_set()) == 96);
 }
 #endif  // COMPQSIM_CONTRACT_CHECKS || COMPQSIM_PROFILING
+
+TEST_CASE("representation routing distinguishes payload codecs from batch reload",
+          "[state][format][routing]") {
+  using cf::Representation;
+  constexpr Representation all[] = {
+      Representation::kRaw, Representation::kZero, Representation::kStructural,
+      Representation::kQuantized, Representation::kReal, Representation::kAlias};
+  for (const auto rep : all) {
+    cf::BlockMeta meta;
+    meta.representation = rep;
+    const bool payload = rep == Representation::kStructural ||
+                         rep == Representation::kQuantized ||
+                         rep == Representation::kReal;
+    const bool reload = payload || rep == Representation::kZero;
+    CHECK(cf::is_encoded_payload_representation(rep) == payload);
+    CHECK(cf::is_compressed_representation(meta) == payload);
+    CHECK(cf::is_batch_reload_representation(rep) == reload);
+  }
+  CHECK_FALSE(cf::is_encoded_payload_representation(Representation::kZero));
+  CHECK(cf::is_batch_reload_representation(Representation::kZero));
+}

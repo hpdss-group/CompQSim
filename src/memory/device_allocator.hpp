@@ -26,9 +26,16 @@ class DeviceOOMError : public std::runtime_error {
   explicit DeviceOOMError(const std::string& what) : std::runtime_error(what) {}
 };
 
-// Opaque 64-byte handle wrapping hipIpcMemHandle_t (HIP-free).
-struct IpcMemHandle {
-  std::array<std::byte, 64> bytes{};
+// Scratch growth rejected by the caller's explicit budget (not a physical OOM).
+class ScratchBudgetError : public std::runtime_error {
+ public:
+  explicit ScratchBudgetError(const std::string& what) : std::runtime_error(what) {}
+};
+
+// Host pinned-memory allocation OOM (host resource failure, never device recovery).
+class HostOOMError : public std::runtime_error {
+ public:
+  explicit HostOOMError(const std::string& what) : std::runtime_error(what) {}
 };
 
 // 分配器自有工作区(meta 环/staging 缓冲)扩容的峰值增量:扩容时新缓冲
@@ -37,18 +44,6 @@ struct IpcMemHandle {
 struct ScratchPeak {
   std::uint64_t device = 0;
   std::uint64_t host_pinned = 0;
-};
-
-struct GatherItem {
-  const void* src = nullptr;
-  std::uint64_t dst_offset = 0;
-  std::uint64_t bytes = 0;
-};
-
-struct ScatterItem {
-  void* dst = nullptr;
-  std::uint64_t src_offset = 0;
-  std::uint64_t bytes = 0;
 };
 
 class DeviceAllocator {
@@ -74,7 +69,7 @@ class DeviceAllocator {
   // (当前容量足够时为 0)。准入在分配前调用方登记/预检,扩容点复核同式。
   virtual ScratchPeak meta_scratch_peak(std::size_t /*meta_bytes*/) const { return {}; }
   // 扩容准入钩子安装(MemoryManager 挂载时调用):在新工作区缓冲分配前按
-  // 峰值增量与当前操作显式预算复核,返回 false 时扩容点抛 DeviceOOMError。
+  // 峰值增量与当前操作显式预算复核,返回 false 时扩容点抛 ScratchBudgetError。
   // 未安装(无管理器所有权)时恒通过。钩子字段为 protected,外部经
   // install_scratch_hooks 安装,不得直接改写。
   void install_scratch_hooks(

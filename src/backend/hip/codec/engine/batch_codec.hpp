@@ -62,10 +62,6 @@ class BatchCodecF32 final {
   BatchCodecF32& operator=(const BatchCodecF32&) = delete;
 
   BatchMemoryRequirements memory_requirements() const noexcept;
-  // Deterministic dither key replay (COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY):
-  // when enabled, dither keys come from the splitmix counter stream instead
-  // of kernel entropy, making quantized encodes byte-reproducible.
-  void set_dither_replay(bool enabled);
   void submit_compression(const float* input, void* packets, std::size_t count, float bound);
   // The optional device preview is disjoint and uses the decoded slot stride.
   // enable_dither_grid is the per-submit dithered-grid choice (only takes
@@ -73,10 +69,15 @@ class BatchCodecF32 final {
   // relying on ambient thread-local state. Optional support packs the four
   // zero/active component flags per packet. Empty flags request the device scan.
   // A quality report can replace the decoded preview or accompany it.
+  // Deterministic dither key replay (COMPQSIM_PROOF_REAL_DITHER_KEY_REPLAY):
+  // a non-null dither_replay_position selects the shared Quantized replay
+  // stream; null selects system entropy. The caller owns and advances the
+  // position; it is only consumed when the dithered grid is active.
   void submit_compression(const float* input, void* packets, std::size_t count,
                           float bound, float* encoded_preview,
                           bool enable_dither_grid = false, DitherRuns support = {},
-                          BatchQuality quality = {});
+                          BatchQuality quality = {},
+                          std::uint64_t* dither_replay_position = nullptr);
   // With deferral, zero length requests a caller-owned exact fallback.
   void finish_compression(std::size_t* lengths, bool defer_invalid_extent = false);
   void submit_decompression(const void* packets, const std::size_t* lengths,

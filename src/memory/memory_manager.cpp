@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -989,6 +990,10 @@ void MemoryManager::debug_force_generation(const BufferHandle& handle,
   slots_[handle.slot]->generation = generation;
 }
 
+void MemoryManager::debug_fail_external_device_ledger_allocation_for_test(int step) {
+  external_device_allocation_failure_ = step;
+}
+
 const void* MemoryManager::device_read(const BufferHandle& handle) const {
   const Slot& slot = leased_slot(handle);
   if (slot.tier != MemoryTier::kDevice) {
@@ -1073,20 +1078,69 @@ void MemoryManager::install_clock_for_test(
 
 void MemoryManager::note_external_device_usage(int device_id, const std::string& key,
                                                std::uint64_t bytes) {
-  // Resource teardown also clears this entry, so its lookup must not allocate.
+  // Resource teardown also clears this entry, so lookups must not allocate.
   const auto it = external_device_.find(ExternalDeviceKeyLess::KeyView{device_id, key});
   const std::uint64_t previous = it == external_device_.end() ? 0 : it->second;
   if (bytes == 0) {
     if (it == external_device_.end()) return;
     external_device_.erase(it);
-  } else if (it == external_device_.end()) {
-    external_device_.emplace(std::make_pair(device_id, key), bytes);
+    const auto total_it = external_device_totals_.find(device_id);
+    if constexpr (kContractChecks) {
+      if (total_it == external_device_totals_.end() || total_it->second < previous) {
+        std::fprintf(stderr,
+                     "compqsim: memory: external device ledger underflow on clear "
+                     "(device %d, previous %llu)\n",
+                     device_id, static_cast<unsigned long long>(previous));
+        std::abort();
+      }
+    }
+    total_it->second -= previous;
   } else {
-    if (it->second == bytes) return;
-    it->second = bytes;
+    // Ensure the summary entry exists before committing the detail record:
+    // a failed summary allocation must not leave detail without a total, and
+    // later updates must not allocate after the detail insert succeeded.
+    if (external_device_allocation_failure_ == 0) {
+      external_device_allocation_failure_ = -1;
+      throw std::bad_alloc();
+    }
+    auto [total_it, inserted] = external_device_totals_.try_emplace(device_id, 0);
+    (void)inserted;
+    if (it == external_device_.end()) {
+      if (external_device_allocation_failure_ == 1) {
+        external_device_allocation_failure_ = -1;
+        throw std::bad_alloc();
+      }
+      external_device_.emplace(std::make_pair(device_id, key), bytes);
+    } else {
+      if (it->second == bytes) return;
+      it->second = bytes;
+    }
+    if constexpr (kContractChecks) {
+      if (total_it->second < previous) {
+        std::fprintf(stderr,
+                     "compqsim: memory: external device ledger underflow on update "
+                     "(device %d, total %llu, previous %llu)\n",
+                     device_id, static_cast<unsigned long long>(total_it->second),
+                     static_cast<unsigned long long>(previous));
+        std::abort();
+      }
+    }
+    total_it->second = total_it->second - previous + bytes;
   }
-  external_device_totals_[device_id] =
-      external_device_totals_[device_id] - previous + bytes;
+  if constexpr (kContractChecks) {
+    // Invariant: the per-device summary equals the sum of its detail entries.
+    std::uint64_t sum = 0;
+    for (const auto& entry : external_device_) {
+      if (entry.first.first == device_id) sum += entry.second;
+    }
+    const auto total_it = external_device_totals_.find(device_id);
+    if ((total_it == external_device_totals_.end() && sum != 0) ||
+        (total_it != external_device_totals_.end() && total_it->second != sum)) {
+      std::fprintf(stderr, "compqsim: memory: external device ledger mismatch (device %d)\n",
+                   device_id);
+      std::abort();
+    }
+  }
   // 外部资源变化不经本池,无法用 pool_delta 表达 —— 失效该设备采样,
   // 下一次预算判读强制重采样真实 free。
   device_free_cache_.erase(device_id);

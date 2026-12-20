@@ -6,10 +6,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "backend/executor.hpp"
 #include "backend/hip/gate/complex_f32.hpp"
+#include "backend/hip/gate/mix_program.hpp"
 #include "backend/hip/gate/phase_program.hpp"
 #include "backend/hip/gate/tile_cost.hpp"
 
@@ -38,7 +40,8 @@ TEST_CASE("tile_cost prices splits and streams monotonically", "[gate-program]")
   // streams<=4 位于平台区(与 splits<=2 同式),越过后才计价。
   CHECK(hipg::tile_cost(2, 0, 1) == hipg::tile_cost(2, 0, 0));
   CHECK(hipg::tile_cost(2, 0, 3) > hipg::tile_cost(2, 0, 0));
-  // 等尺寸工作区同口径比较(公式只依赖 width/low/high)。
+  // 显式标定值与同口径比较(公式只依赖 width/low/high)。
+  CHECK(hipg::tile_cost(3, 1, 1) == 63);
   CHECK(hipg::tile_cost(3, 1, 1) == hipg::tile_cost(3, 1, 1));
 }
 
@@ -63,6 +66,9 @@ TEST_CASE("phase prefix preparation carries RZ coefficients per term", "[gate-pr
   const std::size_t used = hipg::prepare_phase_prefix(gates.data(), gates.size(), program);
   CHECK(used == 3);
   CHECK(program.size == 3);
+  CHECK(program.terms[0].mask == (std::uint64_t{1} << 0));
+  CHECK(program.terms[1].mask == (std::uint64_t{1} << 1));
+  CHECK(program.terms[2].mask == (std::uint64_t{1} << 2));
   const auto lo0 = hipg::phase_low(gates[0]);
   CHECK(std::abs(lo0.x - 0.6f) < 1e-6f);
   CHECK(std::abs(lo0.y - 0.8f) < 1e-6f);
@@ -77,10 +83,45 @@ TEST_CASE("phase prefix preparation carries RZ coefficients per term", "[gate-pr
 
 TEST_CASE("complex_f32 layout mirrors float2 pairing", "[gate-program]") {
   static_assert(sizeof(hipg::ComplexF32) == 2 * sizeof(float));
+  static_assert(alignof(hipg::ComplexF32) == 8);
+  static_assert(std::is_trivially_copyable_v<hipg::ComplexF32>);
+  static_assert(std::is_standard_layout_v<hipg::ComplexF32>);
+  static_assert(offsetof(hipg::ComplexF32, x) == 0);
+  static_assert(offsetof(hipg::ComplexF32, y) == sizeof(float));
   const hipg::ComplexF32 value{1.5f, -2.5f};
   CHECK(value.x == 1.5f);
   CHECK(value.y == -2.5f);
   const hipg::ComplexF32 zero{};
   CHECK(zero.x == 0.0f);
   CHECK(zero.y == 0.0f);
+}
+
+TEST_CASE("mix program stores per-axis rotation and phase coefficients",
+          "[gate-program]") {
+  using namespace compqsim;
+  PreparedGate ry = gate(GateType::RY, 0);
+  ry.coeff[0] = 0.6f;  // half cos
+  ry.coeff[1] = 0.8f;  // half sin
+  PreparedGate rz = gate(GateType::RZ, 0);
+  rz.coeff[0] = 0.7f;
+  rz.coeff[1] = 0.2f;
+  rz.coeff[2] = 0.3f;
+  rz.coeff[3] = 0.4f;
+  rz.coeff[4] = 0.5f;
+  rz.coeff[5] = 0.6f;
+  std::vector<PreparedGate> gates{ry, rz};
+  hipg::MixProgram program{};
+  CHECK(hipg::prepare_mix_prefix(gates.data(), gates.size(), program) == 2);
+  REQUIRE(program.width == 1);
+  const auto& axis = program.axis[0];
+  CHECK(axis.mask == ry.mask0);
+  CHECK(axis.type == GateType::RY);
+  CHECK(axis.phase == hipg::MixProgram::Phase::Both);
+  CHECK(axis.a.x == 0.6f);
+  CHECK(axis.a.y == 0.8f);
+  CHECK(axis.lo.x == 0.7f);
+  CHECK(axis.lo.y == 0.2f);
+  CHECK(axis.hi.x == 0.3f);
+  CHECK(axis.hi.y == 0.4f);
+  CHECK(program.targets == ry.mask0);
 }

@@ -105,7 +105,7 @@ class FakeAllocator final : public mem::DeviceAllocator {
   mem::ScratchPeak meta_peak_b{};  // 测试可控注入的 meta 扩容峰值
   mem::ScratchPeak meta_scratch_peak(std::size_t) const override { return meta_peak_b; }
   bool supports_ipc() const override { return ipc_supported; }
-  void* allocate_ipc_buffer(std::uint64_t bytes, mem::IpcMemHandle&) override {
+  void* allocate_ipc_buffer(std::uint64_t bytes, compqsim::IpcMemHandle&) override {
     ++ipc_alloc_calls;
     if (bytes > free_b) throw mem::DeviceOOMError("fake: ipc OOM");
     free_b -= bytes;
@@ -411,6 +411,12 @@ TEST_CASE("R2e free cache expires after the 1s window and resamples", "[memory][
   Fixture fx(kAutoTotal);
   // 注入可控时钟:TTL 到期由假时钟推进触发,不再真实 sleep。
   std::chrono::steady_clock::time_point fake_now = std::chrono::steady_clock::now();
+  struct ClockRestoreGuard {
+    mem::MemoryManager& manager;
+    ~ClockRestoreGuard() {
+      manager.install_clock_for_test([] { return std::chrono::steady_clock::now(); });
+    }
+  } clock_guard{fx.mgr};
   fx.mgr.install_clock_for_test([&fake_now] { return fake_now; });
   (void)fx.mgr.device_budget_bytes(kDev, 0);
   const std::uint64_t samples = fx.fake->free_samples;
@@ -418,7 +424,6 @@ TEST_CASE("R2e free cache expires after the 1s window and resamples", "[memory][
   fake_now += std::chrono::milliseconds(1100);
   (void)fx.mgr.device_budget_bytes(kDev, 0);
   CHECK(fx.fake->free_samples == samples + 1);
-  fx.mgr.install_clock_for_test([] { return std::chrono::steady_clock::now(); });
   fx.mgr.note_external_device_usage(kDev, "ext", 0);
 }
 
@@ -786,7 +791,7 @@ TEST_CASE("ipc slab allocation admits at peak coexistence and registers atomical
   Fixture fx(16 * MIB);
   fx.fake->ipc_supported = true;
   HandleGuard live(fx.mgr, fx.mgr.allocate_payload(512 * KIB, MemoryTier::kDevice, kDev));
-  mem::IpcMemHandle handle{};
+  compqsim::IpcMemHandle handle{};
   std::uint64_t cap = 0;
   void* slab = fx.mgr.try_allocate_ipc_slab(kDev, {1, 0}, "test:slabs", 512 * KIB, 4 * MIB, 0,
                                             cap, handle);
@@ -880,7 +885,7 @@ TEST_CASE("ipc scratch admission is per-round and budgets are caller-scoped",
   CHECK(fx.mgr.admit_ipc_scratch(kDev, {1, 0}, 24));  // 1MiB 预算:余量恰 512K
   fx.fake->meta_peak_b = {512 * KIB + 4096, 0};
   CHECK_FALSE(fx.mgr.admit_ipc_scratch(kDev, {1, 0}, 24));
-  mem::IpcMemHandle handle{};
+  compqsim::IpcMemHandle handle{};
   std::uint64_t cap = 0;
   const std::uint64_t ipc_calls = fx.fake->ipc_alloc_calls;
   CHECK(fx.mgr.try_allocate_ipc_slab(kDev, {1, 0}, "test:slabs", 512 * KIB, 512 * KIB, 24,

@@ -453,15 +453,14 @@ SimulationResult& SimulationResult::operator=(SimulationResult&&) noexcept = def
 namespace detail {
 
 SimulationResult make_simulation_result(SimulationResultParts&& parts) {
-  auto& options = parts.options;
   auto impl = std::make_unique<SimulationResult::Impl>();
   impl->state = std::move(parts.state);
   impl->distribution = std::move(parts.distribution);
   impl->global_phase = parts.global_phase;
-  impl->stats = parts.stats;
-  impl->options = parts.options;
+  impl->stats = std::move(parts.stats);
+  impl->options = std::move(parts.options);
   impl->run_id = parts.run_id;
-  if (options.codec != "raw" && impl->state.shard_size() > 1) {
+  if (impl->options.codec != "raw" && impl->state.shard_size() > 1) {
     const auto local = orbit_alias_table::records_of(impl->state);
     std::vector<orbit_alias_table::Record> local_remote;
     local_remote.reserve(local.size());
@@ -495,7 +494,7 @@ SimulationResult make_simulation_result(SimulationResultParts&& parts) {
             impl->remote_aliases.size());
     if (reservation != 0) {
       impl->index_reservation_.emplace(impl->reservation_key("index"), reservation);
-      check_host_budget(options, 0, 0);
+      check_host_budget(impl->options, 0, 0);
     }
   }
   if (impl->has_remote_aliases) {
